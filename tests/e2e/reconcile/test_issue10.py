@@ -28,12 +28,13 @@ def test_fresh_release_at_trunk_is_published_not_post_hoc(python_exe, tmp_path):
 def test_lazy_support_is_read_only_in_inspect_and_created_in_prepare(python_exe, tmp_path):
     repo = repository(tmp_path, remote=True)
     git(repo, "switch", "-c", "hotfix/1.2.1", "v1.2.0")
-    head = change(repo)
     plan = payload(call(python_exe, repo, "inspect", "--support", "1.2"))["result"]
     assert plan["record_mode"] == "ledgerless"
+    assert plan["previous_version"] == "1.2.0"
     assert not has_ref(repo, "refs/heads/support/1.2")
     prepare(python_exe, repo, "1.2.1", "--support", "1.2")
     assert has_ref(repo, "refs/heads/support/1.2")
+    head = change(repo)
     spec = spec_file(tmp_path, repo, head)
     data = json.loads(spec.read_text())
     data["changes"][0]["release_notes"] = {"Fixed": ["修复维护线行为"]}

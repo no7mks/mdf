@@ -137,7 +137,9 @@ def prepare_records(repo, release, spec, release_date, *, object_confirmations=(
             meta["release_tag"] = release["release_tag"]
     trunk_fixes = original_meta.get("trunk_fixes") or spec.get("trunk_fixes")
     if release["release_line"].startswith("support/"):
-        from mdf_core.reconciliation.validation import checked_trunk_fixes
+        from mdf_core.reconciliation.validation import checked_trunk_fixes, merge_trunk_fixes
+        if not historical:
+            trunk_fixes = merge_trunk_fixes(original_meta.get("trunk_fixes"), spec.get("trunk_fixes"), version)
         trunk_fixes = checked_trunk_fixes(repo, meta, trunk_fixes)
     if trunk_fixes:
         meta["trunk_fixes"] = trunk_fixes
@@ -213,7 +215,25 @@ def validate_writes(repo, writes, removals, version):
     overrides = {repo / rel: metadata(value) for rel, value in writes.items() if rel.endswith("/CHANGE.md")}
     overrides.update({repo / rel: None for rel in removals if rel.endswith("/CHANGE.md")})
     findings = []
-    validate_record_references(repo, findings, change_overrides=overrides)
+    selected = set(overrides)
+    referenced = {identifier for value in overrides.values() if value is not None
+                  for key in ("proposals", "fixed", "closed", "deferred", "adrs") for identifier in value[0].get(key, [])}
+    from mdf_core.inspection.validate_objects import iter_object_files, validate_object
+    from mdf_core.foundation.yamlutil import read_frontmatter
+    for kind in ("proposal", "bug"):
+        for path in iter_object_files(repo, kind):
+            try:
+                item, _ = read_frontmatter(path)
+            except MDFError:
+                continue
+            if item.get("id") in referenced:
+                selected.add(path)
+                validate_object(repo, path, kind, findings)
+    from mdf_core.inspection.validate_records import validate_adrs
+    from mdf_core.foundation.constants import ADR_ROOT
+    validate_adrs(repo, findings, paths={repo / ADR_ROOT / (identifier.removeprefix("adr-") + ".md")
+                                      for identifier in referenced if isinstance(identifier, str) and identifier.startswith("adr-")})
+    validate_record_references(repo, findings, paths=selected, change_overrides=overrides)
     if findings:
         raise MDFError("补账材料的对象或 ADR 引用不符合契约", code="invalid_reconciliation",
                        details={"findings": [f.as_dict() for f in findings]})

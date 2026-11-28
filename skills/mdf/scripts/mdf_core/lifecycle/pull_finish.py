@@ -385,6 +385,11 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None):
         if ready and reconcile_pm and not github:
             from mdf_core.lifecycle.pull_publish import backmerge
             ready = backmerge(repo, state, source.removeprefix("pm/"), source_cleaned=remote_head is None and local is None)
+            if ready and state.get("backmerge"):
+                from mdf_core.lifecycle.publish import remote_contains_merge
+                back = state["backmerge"]
+                if not remote_contains_merge(repo, "develop", back["head"]):
+                    raise MDFError("回合工作区包含未共享提交，保留回合与 source", code="backmerge_pending", details=back)
         if ready:
             if before_cleanup is not None:
                 before_cleanup(repo, state)

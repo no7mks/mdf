@@ -220,7 +220,8 @@ def finish_release(repo, plan, args):
     require_record(repo, plan, version)
     meta, _ = read_frontmatter(repo / "changes" / version / "CHANGE.md")
     require_object_outcomes(repo, meta)
-    state = {key: plan[key] for key in ("release_head", "published", "tag_oid", "merge_commit", "backmerge", "delete_remote_source") if key in plan}
+    state = {key: plan[key] for key in ("release_head", "published", "tag_oid", "merge_commit", "backmerge",
+                                      "delete_remote_source", "source_push_expected") if key in plan}
     support = target.startswith("support/")
     for branch in (target, *(["develop"] if plan["workflow"] == "gitflow" else [])):
         if work := worktree_map(repo).get(branch):
@@ -271,12 +272,25 @@ def finish_release(repo, plan, args):
         remote_source = remote_source_head(repo, source)
         if remote_source and not ancestor(repo, remote_source, head):
             raise MDFError("远端 source 已前进，保留现场重新核对", code="catchup_required")
+        pinned = "source_push_expected" in state
         state.setdefault("delete_remote_source", remote_source is not None)
-        write_json(state_path(repo), {**plan, **state})
-        refs = [f"{merged}:refs/heads/{target}"]
+        state.setdefault("source_push_expected", remote_source)
+        accepted_remote_merge = existing_merge and target_ref.startswith("refs/remotes/")
+        source_already_pushed = accepted_remote_merge and (remote_source == head or (state.get("published") and remote_source is None))
         if state["delete_remote_source"]:
+            expected = state["source_push_expected"]
+            if (expected is None or not ancestor(repo, expected, head)
+                    or (pinned and accepted_remote_merge and not source_already_pushed)
+                    or (not source_already_pushed and remote_source != expected)):
+                raise MDFError("远端 source 与固定推送快照不同，保留现场", code="pull_state_changed")
+        write_json(state_path(repo), {**plan, **state})
+        refs = [] if accepted_remote_merge else [f"{merged}:refs/heads/{target}"]
+        lease = []
+        if state["delete_remote_source"] and not source_already_pushed:
             refs.append(f"{head}:refs/heads/{source}")
-        git(repo, "push", "--atomic", "--no-follow-tags", "origin", *refs)
+            lease = [f"--force-with-lease=refs/heads/{source}:{state['source_push_expected']}"]
+        if refs:
+            git(repo, "push", "--atomic", "--no-follow-tags", *lease, "origin", *refs)
         require_remote_merge(repo, target, merged)
     state["merge_commit"] = merged
     if not early_publish:

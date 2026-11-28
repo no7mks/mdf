@@ -132,6 +132,7 @@ evidence-file 与 fact 使用同一结构：
   未发布的 Gitflow/support 候选完成 apply 刷新记录，再提供当前 evidence。
   已发布的 github-flow release 不再 apply；核验新 HEAD 的增量证据，保留原 release_head、版本材料与 tag。
 - local 的 late publish 只在远端 source 已存在时原子更新它；未创建或更新的 source 不由本次收口删除。
+  已有 source 固定预期 OID 并校验 ancestor，用精确 lease 防止并发删除或回退后被重建；不改写共享历史。
   github-flow release 的 early publish 仍用 source/tag 原子事务保护并发边界。
 - 返回 pr-watch 时沿用 [PR](pr.md) 的 CI/review 等待与修复规则；通过后再次执行 reconcile finish。
 - PR mode 的 backmerge 冲突保留在返回的 worktree，按 [PR 收尾](pr-close-out.md) 解冲突、补审补测后续办。

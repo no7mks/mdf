@@ -5,6 +5,24 @@ from mdf_core.workspace.changelog_sync import section
 from mdf_core.workspace.merge_policy import git, sha
 
 
+def merge_trunk_fixes(previous, incoming, version):
+    merged = {}
+    for rows in (previous, incoming):
+        if rows is not None and not isinstance(rows, list):
+            raise MDFError("trunk_fixes 必须为列表", code="invalid_closeout_spec")
+        seen = set()
+        for row in rows or []:
+            if not isinstance(row, dict) or not isinstance(row.get("bug_id"), str) or row["bug_id"] in seen:
+                raise MDFError("trunk_fixes 的 Bug ID 无效或重复", code="invalid_closeout_spec")
+            identifier = row["bug_id"]
+            seen.add(identifier)
+            value = {**row, "released_in": row.get("released_in", version)}
+            if identifier in merged and merged[identifier] != value:
+                raise MDFError("新旧 trunk_fixes 对同一 Bug 的处置冲突", code="invalid_closeout_spec", details={"id": identifier})
+            merged[identifier] = value
+    return list(merged.values())
+
+
 def checked_trunk_fixes(repo, meta, raw):
     from mdf_core.lifecycle.support_line import normalize_trunk_fixes, verify_trunk_first, trunk_bug
     if meta.get("closed") or meta.get("deferred"):
