@@ -68,7 +68,7 @@ def supplied_changes(repo, release, spec, *, allow_empty=False):
     return snapshots
 
 
-def prepare_records(repo, release, spec, release_date):
+def prepare_records(repo, release, spec, release_date, *, object_confirmations=()):
     version = release["version"]
     historical = release["record_mode"] == "post_hoc"
     head = release.get("release_commit") or release["head"]
@@ -106,7 +106,7 @@ def prepare_records(repo, release, spec, release_date):
                          "proposals": sorted(proposals), "fixed": sorted(fixed), "closed": sorted(closed),
                          "deferred": sorted(deferred), "adrs": sorted(adrs), "evidence": evidence}
             snapshots = {"historical-hotfix": {"CHANGE.md": merge_increment(
-                original_root[f"changes/{version}/CHANGE.md"], document(additions, ""))}}
+                original_root[f"changes/{version}/CHANGE.md"], document(additions, ""), append_only=True)}}
         else:
             for slug, files in incoming.items():
                 if slug in snapshots:
@@ -114,7 +114,7 @@ def prepare_records(repo, release, spec, release_date):
                 snapshots[slug] = files
     metas = [metadata(files["CHANGE.md"])[0] for files in snapshots.values()]
     from mdf_core.reconciliation.objects import require_historical_objects
-    require_historical_objects(repo, release, metas)
+    confirmed = require_historical_objects(repo, release, metas, confirmations=object_confirmations)
     notes, breaking, proposals, fixed, closed, deferred, adrs, evidence = aggregate_change_metadata(metas)
     categories = {key for key, values in notes.items() if values}
     previous = release["previous_version"]
@@ -136,6 +136,9 @@ def prepare_records(repo, release, spec, release_date):
         if release.get("release_tag"):
             meta["release_tag"] = release["release_tag"]
     trunk_fixes = original_meta.get("trunk_fixes") or spec.get("trunk_fixes")
+    if release["release_line"].startswith("support/"):
+        from mdf_core.reconciliation.validation import checked_trunk_fixes
+        trunk_fixes = checked_trunk_fixes(repo, meta, trunk_fixes)
     if trunk_fixes:
         meta["trunk_fixes"] = trunk_fixes
     body = body.replace("发布收口已完成。", "已记录可核实成果；对象状态与发布验收另行核对。")
@@ -155,6 +158,9 @@ def prepare_records(repo, release, spec, release_date):
     reconciliation += f"\n## 当前事实审阅\n\n- commit：`{fact['commit']}`\n- tree：`{fact['tree']}`\n"
     reconciliation += "当前工作区的审阅不作为历史发布快照的验收。\n\n"
     reconciliation += "\n".join(f"- {artifact}" for check in fact["checks"] for artifact in check["artifacts"]) + "\n"
+    if confirmed:
+        reconciliation += "\n## 已确认的对象正文差异\n\n"
+        reconciliation += "\n".join(f"- {item['id']}：`{item['token']}`" for item in confirmed) + "\n"
     writes[f"changes/{version}/release-reconciliation.md"] = reconciliation
     excerpt = section(update_changelog_text("# Changelog\n", version=version, release_date=release_date, notes=notes), version)
     changelog = (repo / "CHANGELOG.md").read_text()
@@ -203,6 +209,14 @@ def validate_writes(repo, writes, removals, version):
                                details={"findings": [f.as_dict() for f in findings]})
     for rel in removals:
         safe(repo, rel)
+    from mdf_core.inspection.validate_records import validate_record_references
+    overrides = {repo / rel: metadata(value) for rel, value in writes.items() if rel.endswith("/CHANGE.md")}
+    overrides.update({repo / rel: None for rel in removals if rel.endswith("/CHANGE.md")})
+    findings = []
+    validate_record_references(repo, findings, change_overrides=overrides)
+    if findings:
+        raise MDFError("补账材料的对象或 ADR 引用不符合契约", code="invalid_reconciliation",
+                       details={"findings": [f.as_dict() for f in findings]})
 
 
 def apply(repo, args):
@@ -243,7 +257,7 @@ def apply(repo, args):
     if plan["record_mode"] == "post_hoc":
         from mdf_core.reconciliation.validation import require_history_source
         require_history_source(repo, release)
-    writes, removals = prepare_records(repo, release, spec, args.release_date)
+    writes, removals = prepare_records(repo, release, spec, args.release_date, object_confirmations=args.confirm_object)
     if plan["record_mode"] == "post_hoc":
         from mdf_core.execution.verification_inputs import input_patterns, is_input
         from mdf_core.workspace.reconcile_channel import MANIFEST

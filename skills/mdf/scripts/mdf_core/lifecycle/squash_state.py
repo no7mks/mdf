@@ -77,7 +77,7 @@ def remap(repo, branch, old_tip, heads, old_tips):
     restored = (receipt.get("restored_completion") is True and receipt.get("old_tip") == old_tip
                 and receipt.get("head") == heads[-1] and catchup_state.get("completed_head") == heads[-1])
     for path, keys in ((catchup, ("base", "completed_head")), (integration, ("base", "accepted_head")),
-                       (consolidation, ("head",))):
+                       (consolidation, ("head", "start_head"))):
         if not path.is_file():
             continue
         state = read_json(path)
@@ -93,6 +93,11 @@ def remap(repo, branch, old_tip, heads, old_tips):
             if mapped:
                 updates[key] = {"before": value, "after": mapped}
                 state[key] = mapped
+            elif (path == consolidation and key == "start_head" and equivalent(consolidated_head)
+                  and ancestor(repo, value, consolidated_head)):
+                # 起点已被段内合并吸收，不能伪造同 tree 映射；保留审计并退回 head 的保守比较。
+                state.pop(key)
+                updates[key] = {"before": value, "after": None}
         if path == catchup and updates and not state.get("completed_head") and state.get("summary"):
             from mdf_core.lifecycle.delivery_state import locate
             from mdf_core.lifecycle.stage_route import parse_items

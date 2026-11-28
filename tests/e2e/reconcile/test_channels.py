@@ -51,6 +51,8 @@ def test_post_hoc_channel_full_matrix(python_exe, tmp_path, monkeypatch, github,
     assert (repo / "changes/1.3.0/CHANGE.md").exists()
     if not github:
         git(repo, "merge-base", "--is-ancestor", "master", "develop")
+        if pr:
+            git(tmp_path / "origin.git", "merge-base", "--is-ancestor", result["merge_commit"], "develop")
     if source != "planning":
         assert not has_ref(repo, f"refs/heads/{source}")
         assert not work.exists()

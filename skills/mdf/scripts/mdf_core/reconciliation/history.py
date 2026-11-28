@@ -151,12 +151,14 @@ def subtract(current, archived):
     return document(now, body)
 
 
-def merge_increment(original, incoming):
+def merge_increment(original, incoming, *, append_only=False):
     """尚未发布的版本追加成果时，保留既有正文、归属和 evidence。"""
     old, body = metadata(original)
     new, _ = metadata(incoming)
     old_notes = old.get("release_notes") if isinstance(old.get("release_notes"), dict) else {}
     notes = new.get("release_notes") if isinstance(new.get("release_notes"), dict) else {}
+    if append_only:
+        notes = {key: list(dict.fromkeys([*old_notes.get(key, []), *notes.get(key, [])])) for key in old_notes.keys() | notes.keys()}
     added = []
     for category, values in old_notes.items():
         if not set(values) <= set(notes.get(category, [])):

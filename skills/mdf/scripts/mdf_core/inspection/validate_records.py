@@ -131,9 +131,13 @@ def _trunk_bug_ids(repo: Path, path: Path, metadata: dict) -> set[str]:
 
 def validate_record_references(
     repo: Path, findings: list[Finding], *, paths: set[Path] | None = None,
-    touched_ids: set[str] | None = None, scan=None,
+    touched_ids: set[str] | None = None, scan=None, change_overrides=None,
 ) -> None:
-    read = scan.frontmatter if scan is not None else read_frontmatter
+    base_read = scan.frontmatter if scan is not None else read_frontmatter
+    overrides = change_overrides or {}
+
+    def read(path):
+        return overrides[path] if path in overrides else base_read(path)
 
     def selected(path, metadata):
         if paths is None or path in paths:
@@ -281,9 +285,11 @@ def validate_record_references(
                     )
 
     changes = repo / "changes"
-    if not changes.is_dir():
-        return
-    for path in changes.rglob("CHANGE.md"):
+    change_paths = set(changes.rglob("CHANGE.md")) if changes.is_dir() else set()
+    change_paths.update(overrides)
+    for path in sorted(change_paths):
+        if path in overrides and overrides[path] is None:
+            continue
         if path.is_symlink() or not path_stays_in_repo(repo, path) or (scan is not None and not scan.contains(path)):
             continue
         try:

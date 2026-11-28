@@ -5,6 +5,23 @@ from mdf_core.workspace.changelog_sync import section
 from mdf_core.workspace.merge_policy import git, sha
 
 
+def checked_trunk_fixes(repo, meta, raw):
+    from mdf_core.lifecycle.support_line import normalize_trunk_fixes, verify_trunk_first, trunk_bug
+    if meta.get("closed") or meta.get("deferred"):
+        raise MDFError("维护线仅记录 fixed/trunk_fixes，不处置 trunk Bug 状态", code="invalid_closure")
+    if raw is not None and not isinstance(raw, list):
+        raise MDFError("trunk_fixes 必须为列表", code="invalid_closeout_spec")
+    for item in raw or []:
+        if isinstance(item, dict) and item.get("released_in", meta["version"]) != meta["version"]:
+            raise MDFError("trunk_fixes 的 released_in 与版本不符", code="invalid_closeout_spec")
+    normalized = normalize_trunk_fixes([
+        {k: v for k, v in item.items() if k != "released_in"} if isinstance(item, dict) else item for item in raw or []
+    ], meta.get("fixed", []))
+    for item in normalized:
+        trunk_bug(repo, item["bug_id"])
+    return verify_trunk_first(repo, normalized, meta["version"], historical=meta.get("record_mode") == "post_hoc")
+
+
 def require_history_source(repo, release):
     historical_head(repo, release)
     for tag_key, oid_key in (("release_tag", "release_tag_oid"), ("previous_tag", "previous_tag_oid")):

@@ -73,7 +73,7 @@ def stable_tags(repo, ref, line):
 
 
 def previous_release(repo, head, version, line):
-    older = [row for row in stable_tags(repo, head, line) if stable_semver(row[0]) < stable_semver(version) and row[2] != head]
+    older = [row for row in stable_tags(repo, head, line) if stable_semver(row[0]) < stable_semver(version)]
     if older:
         return older[-1]
     return None, None, None
@@ -110,6 +110,7 @@ def inspect(repo, args):
     line = f"support/{support}" if support else (source if source.startswith("support/") else trunk_branch(repo))
     details = branch_details(source)
     publishing = details["kind"] in {"release", "hotfix"}
+    support_plan = None
     version = version or details.get("version") or (tag.removeprefix("v") if tag else None)
     if publishing and details.get("version") and version != details["version"]:
         raise MDFError("version 与真实发布分支不符", code="invalid_version")
@@ -117,7 +118,7 @@ def inspect(repo, args):
         require_no_ledger(repo, source, version)
         if is_github_flow(repo) and details["kind"] == "hotfix" and not commit and not tag:
             from mdf_core.lifecycle.support_line import hotfix_base
-            line, _ = hotfix_base(repo, args)
+            line, support_plan = hotfix_base(repo, args)
     elif source not in {line, trunk_branch(repo), "planning"} and not source.startswith("pm/reconcile-"):
         raise MDFError("reconcile 不接管 feature/bugfix 或普通工作分支", code="unsupported_branch")
     if version is not None and stable_semver(version) is None:
@@ -132,18 +133,24 @@ def inspect(repo, args):
         if commit and sha(repo, commit) != tagged:
             raise MDFError("version 的 tag 与显式 commit 不一致", code="tag_conflict")
         tag, commit = f"v{version}", tagged
-    if publishing and not commit and ancestor(repo, "HEAD", line_ref(repo, line)):
+    target_ref = None
+    if publishing and not commit:
+        try:
+            target_ref = line_ref(repo, line)
+        except MDFError as exc:
+            if exc.code != "missing_release_line" or not support_plan or not support_plan.get("create_from"):
+                raise
+            target_ref = f"refs/tags/{support_plan['create_from']}"
+    if publishing and not commit and ancestor(repo, "HEAD", target_ref):
         from mdf_core.lifecycle.publish import find_merge
-        commit = find_merge(repo, line_ref(repo, line), sha(repo, "HEAD")) or sha(repo, "HEAD")
+        commit = find_merge(repo, target_ref, sha(repo, "HEAD"))
     if publishing and not commit and support and (not is_github_flow(repo) or details["kind"] != "hotfix"):
         raise MDFError("新发布只有 github-flow hotfix 可指定 support；其他发布目标固定为 trunk", code="invalid_support")
-    if publishing and not commit and not ancestor(repo, "HEAD", line_ref(repo, line)):
+    if publishing and not commit:
         if not version:
             raise MDFError("slug hotfix 需要 --version", code="invalid_version")
         if is_github_flow(repo) and details["kind"] == "hotfix":
-            from mdf_core.lifecycle.support_line import hotfix_base
-            line, _ = hotfix_base(repo, args)
-            base = git(repo, "merge-base", "HEAD", line_ref(repo, line)).stdout.strip()
+            base = git(repo, "merge-base", "HEAD", target_ref).stdout.strip()
             trunk_base = git(repo, "merge-base", "HEAD", line_ref(repo, trunk_branch(repo))).stdout.strip()
             if not ancestor(repo, trunk_base, base):
                 raise MDFError("hotfix 不属于声明的 support 历史", code="invalid_release_line")
@@ -153,7 +160,8 @@ def inspect(repo, args):
             raise MDFError("support hotfix 缺少已发布基线", code="missing_release_tag")
         return {"record_mode": "ledgerless", "source": source, "version": version, "kind": details["kind"],
                 "release_line": line, "head": head, "base": base, "previous_version": previous or "none",
-                "previous_tag": previous_tag, "settings": configured(repo), "workflow": "github-flow" if is_github_flow(repo) else "gitflow"}
+                "previous_tag": previous_tag, "settings": configured(repo), "support": support_plan,
+                "workflow": "github-flow" if is_github_flow(repo) else "gitflow"}
     if commit and not version:
         raise MDFError("指定 commit 时需要 --version", code="invalid_version")
     if commit:

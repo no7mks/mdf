@@ -1,6 +1,8 @@
 """历史对象归属只读核对；不回滚已演进的当前对象。"""
 from pathlib import Path
 import re
+import hashlib
+import json
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.yamlutil import read_frontmatter
@@ -67,34 +69,54 @@ def require_supplied_source(repo, release, change, meta):
             raise MDFError("历史 PRP 与 feature 的归属或状态不符", code="invalid_reconciliation")
 
 
-def require_historical_objects(repo, release, records):
+def require_historical_objects(repo, release, records, *, confirmations=()):
     if release["record_mode"] != "post_hoc":
-        return
+        if confirmations:
+            raise MDFError("对象正文确认仅用于历史补账", code="invalid_arguments")
+        return []
     keys = ("proposals", "closed", "deferred") if release["release_line"].startswith("support/") else (
         "proposals", "fixed", "closed", "deferred")
     identifiers = {item for record in records for key in keys for item in record.get(key, [])}
     if not identifiers:
-        return
+        if confirmations:
+            raise MDFError("没有与确认摘要对应的历史对象", code="invalid_arguments")
+        return []
     head = release["release_commit"]
-    old, current = {}, {}
+    old, current, old_paths, current_paths = {}, {}, {}, {}
     for rel in git(repo, "ls-tree", "-r", "--name-only", head, "--", "docs/proposals", "docs/bugs").stdout.splitlines():
         if not rel.endswith(".md"):
             continue
         meta, body = metadata(git(repo, "show", f"{head}:{rel}").stdout)
         if meta.get("id") in identifiers:
             old[meta["id"]] = (meta, body)
+            old_paths[meta["id"]] = rel
     for root in (repo / "docs/proposals", repo / "docs/bugs"):
         for path in root.rglob("*.md"):
             meta, body = read_frontmatter(path)
             if meta.get("id") in identifiers:
                 current[meta["id"]] = (meta, body)
+                current_paths[meta["id"]] = path.relative_to(repo).as_posix()
     progression = {"status", "released_in", "fixed_in", "found_in"}
-    for identifier in identifiers:
+    accepted = []
+    for identifier in sorted(identifiers):
         if identifier not in old or identifier not in current:
             raise MDFError("历史对象归属缺失，不能根据当前对象补造", code="ambiguous_release", details={"id": identifier})
         before, old_body = old[identifier]
         now, body = current[identifier]
         same_fields = {k: v for k, v in before.items() if k not in progression} == {k: v for k, v in now.items() if k not in progression}
         reopened = before.get("status") in {"closed", "released", "rejected"} and now.get("status") != before.get("status")
-        if not same_fields or old_body != body or reopened:
+        if not same_fields or reopened:
             raise MDFError("当前对象已继续演进，历史归属须先澄清；不改写当前状态", code="ambiguous_release", details={"id": identifier})
+        if old_body != body:
+            binding = {"id": identifier, "release_commit": head, "historical_path": old_paths[identifier],
+                       "current_path": current_paths[identifier],
+                       "historical_blob": git(repo, "rev-parse", f"{head}:{old_paths[identifier]}").stdout.strip(),
+                       "current_blob": git(repo, "hash-object", "--", current_paths[identifier]).stdout.strip()}
+            token = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+            if token not in confirmations:
+                raise MDFError("对象正文已变化；展示差异并明确确认后，可用绑定摘要继续", code="ambiguous_release",
+                               details={"id": identifier, "confirmation": {**binding, "token": token}})
+            accepted.append({**binding, "token": token})
+    if set(confirmations) - {item["token"] for item in accepted}:
+        raise MDFError("对象确认摘要与本次差异不符", code="invalid_arguments")
+    return accepted

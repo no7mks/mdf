@@ -248,7 +248,7 @@ def recheck_before_publish(repo: Path, source: str, version: str, *, target, hea
     raise MDFError("维护线发布缺少固定 Change", code="trunk_first_required")
 
 
-def verify_trunk_first(repo: Path, fixes: list[dict[str, str]], version: str, *, trunk_ref=None) -> list[dict[str, str]]:
+def verify_trunk_first(repo: Path, fixes: list[dict[str, str]], version: str, *, trunk_ref=None, historical=False) -> list[dict[str, str]]:
     """support 收口门禁：backported 核验 source_commit 在 trunk 可达；例外须附非空 reason。"""
     trunk = trunk_branch(repo)
     checked = []
@@ -261,7 +261,10 @@ def verify_trunk_first(repo: Path, fixes: list[dict[str, str]], version: str, *,
             raise MDFError(f"{disposition} 须附非空 reason", code="trunk_first_required",
                            details={"bug_id": item["bug_id"]})
         if disposition == "urgent_support_first":
-            _require_open_trunk_bug(repo, trunk, item["bug_id"], ref=trunk_ref)
+            if historical:
+                trunk_bug(repo, item["bug_id"], ref=trunk_ref)
+            else:
+                _require_open_trunk_bug(repo, trunk, item["bug_id"], ref=trunk_ref)
         if disposition == "backported":
             commit = item.get("source_commit", "")
             if not SHA_RE.match(commit):

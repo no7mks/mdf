@@ -1,5 +1,8 @@
 # Squash
 
+consolidation 的 head 与可证明段界的 start_head 一起映射。被段内吸收、无法独立映射的起点留在审计映射中，
+不保留为当前端点；后续按 head 保守比较，不把旧起点直接改写为未经证明的提交。
+
 `$mdf squash [--dry-run]` 在交付、角色或 planning 分支上整理本地历史：定地板、定型切段、撰写
 message，默认由 Agent 自主执行 soft reset 多段提交，不逐次询问是否执行或确认计划。
 PR 模式共享动作及 gitflow 的 planning land 前强制检查；local 交付由调用方决定是否激活。

@@ -37,14 +37,29 @@ def require_evidence(repo, value, head, required):
 
 
 def require_object_outcomes(repo, meta):
-    from mdf_core.lifecycle.closeout_objects import active_objects
-    objects = active_objects(repo)
-    expected = {"proposals": {"released"}, "fixed": {"closed"}, "closed": {"closed"}}
+    from mdf_core.inspection.validate_objects import iter_object_files
+    from mdf_core.foundation.yamlutil import read_frontmatter
+    from mdf_core.foundation.constants import BUG_TERMINAL_RESOLUTIONS
+    objects = {}
+    for kind in ("proposal", "bug"):
+        for path in iter_object_files(repo, kind):
+            item, _ = read_frontmatter(path)
+            identifier = item.get("id")
+            if identifier in objects:
+                raise MDFError("对象 ID 不唯一", code="object_evidence_required", details={"id": identifier})
+            objects[identifier] = (kind, item)
+    expected = {"proposals": {"released"}, "fixed": {"closed"}, "closed": {"rejected"}}
     if str(meta.get("release_line", "")).startswith("support/"):
         # support 继续由原 Trunk-First 契约核对 trunk Bug，不修改真源。
         expected.pop("fixed")
     for field, statuses in expected.items():
         for identifier in meta.get(field, []):
-            if identifier not in objects or objects[identifier][2].get("status") not in statuses:
+            kind, item = objects.get(identifier, (None, {}))
+            valid = kind == ("proposal" if field == "proposals" else "bug") and item.get("type") == kind and item.get("status") in statuses
+            if field in {"proposals", "fixed"}:
+                valid = valid and item.get("released_in" if field == "proposals" else "fixed_in") == meta.get("version")
+            else:
+                valid = valid and item.get("reject-reason") in BUG_TERMINAL_RESOLUTIONS
+            if not valid:
                 raise MDFError("对象尚未满足原状态转换门槛；先完成对应验证与审查", code="object_evidence_required",
                                details={"id": identifier, "outcome": field})

@@ -382,20 +382,17 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None):
                     from mdf_core.lifecycle.release_publish import require_published_source
                     state["release_head"] = require_published_source(repo, details["version"], state["release_head"], source=source)
             ready = publish(repo, state, details["version"], source_cleaned=remote_head is None and local is None)
+        if ready and reconcile_pm and not github:
+            from mdf_core.lifecycle.pull_publish import backmerge
+            ready = backmerge(repo, state, source.removeprefix("pm/"), source_cleaned=remote_head is None and local is None)
         if ready:
-            if reconcile_pm and not github:
-                from mdf_core.workspace.gitflow import merge_preserving_checkout
-                work = worktree_map(repo).get("develop") or primary_worktree(repo)
-                ensure_clean(work)
-                if not ancestor(repo, merged, "refs/heads/develop"):
-                    merge_preserving_checkout(work, merged, "develop")
             if before_cleanup is not None:
                 before_cleanup(repo, state)
             cleanup_remote(repo, source, state["head"])
             cleanup(repo, state)
             status = "completed"
         else:
-            status = "published_pending_backmerge"
+            status = "pending_backmerge" if reconcile_pm else "published_pending_backmerge"
     completed = status == "completed"
     emit({"ok": True, "operation": "pr" if phase == "pr" else "finish-gitflow", "mode": "pr", "source": source,
           "completed": completed, "status": status, "pull_request": pull,

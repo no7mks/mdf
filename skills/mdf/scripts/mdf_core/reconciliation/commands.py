@@ -14,6 +14,7 @@ def register(subparsers):
         parser.add_argument(f"--{name}")
     parser.add_argument("--record-only", action="store_true")
     parser.add_argument("--yolo", action="store_true")
+    parser.add_argument("--confirm-object", action="append", default=[], help="apply：确认已展示的历史/当前对象正文差异摘要")
     parser.set_defaults(func=command_reconcile)
 
 
@@ -21,6 +22,9 @@ def command_reconcile(args):
     repo = repo_path(args.repo)
     require_git_root(repo)
     ensure_safe_managed_paths(repo)
+    if args.confirm_object and args.action != "apply":
+        from mdf_core.foundation.errors import MDFError
+        raise MDFError("confirm-object 仅用于 apply", code="invalid_arguments")
     if args.action == "inspect":
         result = inspect(repo, args)
     else:

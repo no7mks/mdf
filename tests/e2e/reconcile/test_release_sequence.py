@@ -70,6 +70,8 @@ def test_release_sequences_preserve_fixed_publication(python_exe, tmp_path, monk
     assert not has_ref(remote, f"refs/heads/{source}")
     if flow.startswith("gitflow"):
         git(repo, "merge-base", "--is-ancestor", result["merge_commit"], "develop")
+        if pr:
+            git(remote, "merge-base", "--is-ancestor", result["merge_commit"], "develop")
     if flow == "support" and pr:
         assert "1.2.0" in git(repo, "show", "master:.mdf/manifest.yaml").stdout
         assert "1.2.1" in git(repo, "show", "master:CHANGELOG.md").stdout

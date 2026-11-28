@@ -227,7 +227,7 @@ github-flow support hotfix 始终用此流程，包括项目启用 PR mode 时�
   - 否则走 1 人增量新一轮 code-review 与所需 suite，再继续收口。
 - release/hotfix 的 publish 创建带本版内容的 annotated tag 并推送。
   - Gitflow 在 merge/pr 后发布实际 merge commit。github-flow release 在集成前发布固定候选，support hotfix 在 merge 后发布实际 merge commit。
-  - close-out 核验远端合入与 tag；Gitflow 再将发布结果合回本地 develop，不推送远端 develop。
+  - close-out 核验远端合入与 tag；Gitflow local 只回合本地 develop，PR mode 回合 origin/develop 后再集成本地 develop。
 - deliver 对可并行的 write-tests 与 implement 按 roster 强制分别分派 subagent。
   - 验证其已有 qa/dev worktree 身份，等待交接后再收敛。
 - design 的 Baseline 与 converge 由各 intent 自行派恰好 1 个 owner subagent，不计入 roster。

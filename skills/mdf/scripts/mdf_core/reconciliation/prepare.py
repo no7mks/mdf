@@ -15,6 +15,9 @@ def prepare(repo, args):
     if plan.get("resume"):
         return plan
     if plan["record_mode"] == "ledgerless":
+        if plan.get("support"):
+            from mdf_core.lifecycle.support_line import ensure_support_branch
+            ensure_support_branch(repo, plan["support"], trunk_branch(repo))
         work, source = repo, plan["source"]
     else:
         releases = plan["releases"]

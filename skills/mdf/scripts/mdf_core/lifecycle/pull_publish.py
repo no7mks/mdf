@@ -48,6 +48,14 @@ def publish(repo, state, version, *, source_cleaned):
         else:
             tag_release(repo, state, version)
         return True
+    return backmerge(repo, state, version, source_cleaned=source_cleaned, published_version=version)
+
+
+def backmerge(repo, state, label, *, source_cleaned=False, published_version=None):
+    """从 origin/develop 回合固定 merge，不推送本地独有提交；冲突留在专用工作区。"""
+    from mdf_core.lifecycle.pull_finish import sync_local
+    from mdf_core.workspace.squash import require_ready
+    merged = state["merge_commit"]
     remote = "refs/remotes/origin/develop"
     from mdf_core.lifecycle.publish import find_merge
     # 远端已有回合时，保留 backmerge worktree 里的后续提交。
@@ -55,16 +63,21 @@ def publish(repo, state, version, *, source_cleaned):
     if source_cleaned and not published:
         raise MDFError("源分支已清理，但远端 develop 缺少回合证据，保留现场", code="pull_state_changed")
     from mdf_core.lifecycle.release_publish import published_head
-    if published_head(repo, version) != merged:
-        raise MDFError("final tag 与 PR merge commit 不符", code="tag_conflict")
-    state["tag"] = f"v{version}"
-    if published:
-        sync_local(repo, "develop", integrate_develop=True)
-        return True
-    branch = f"codex/backmerge/{version}"
+    if published_version is not None:
+        if published_head(repo, published_version) != merged:
+            raise MDFError("final tag 与 PR merge commit 不符", code="tag_conflict")
+        state["tag"] = f"v{published_version}"
+    branch = f"codex/backmerge/{label}"
     tip = local_head(repo, branch)
     work = sibling_worktree(repo, branch)
     occupant = worktree_map(repo).get(branch)
+    if published:
+        if tip is not None:
+            if occupant is not None and occupant != work:
+                raise MDFError("回合 worktree 与预期路径不符", code="pull_state_changed")
+            state["backmerge"] = {"source": branch, "worktree": str(work), "head": tip}
+        sync_local(repo, "develop", integrate_develop=True)
+        return True
     if occupant is None:
         if work.exists():
             raise MDFError("回合 worktree 路径已存在", code="collision")
@@ -96,7 +109,7 @@ def publish(repo, state, version, *, source_cleaned):
             if git_in_progress_head(work):
                 return False
             raise MDFError("无法开始回合 merge，保留现场", code="backmerge_failed")
-        git(work, "commit", "-m", f"chore(release): 合回 {version} 到 develop")
+        git(work, "commit", "-m", f"chore(release): 合回 {label} 到 develop")
     back_merge = find_merge(work, "HEAD", merged)
     if back_merge is None:
         raise MDFError("缺少引入发布提交的双亲回合", code="pull_state_changed")

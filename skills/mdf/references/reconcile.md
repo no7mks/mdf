@@ -14,6 +14,7 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
 - 不接管未 start 的 feature/bugfix。完整 MDF 账本回到 next/deliver/consolidate。
 - delivery.json 或 objectives.md 残缺、损坏时停止，不按无账本处理。
 - 不创建 delivery.json、objectives.md 或 verification-report.json。
+- apply 落盘前校验对象/ADR 引用与 support 的 trunk_fixes；finish 按 canonical 对象（含归档）的 outcome 和版本核验。
 - `--record-only` 只整理记录；没有验收证据时不推进 PRP/Bug 状态，不声称发布完成。
 - `--yolo` 省略发布接管确认，不省略证据核验、对象门槛或增量验收。
 
@@ -35,6 +36,7 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
 
 - release/* 聚合 child Change；hotfix/* 只写版本根 Change。
 - github-flow hotfix 必须属于已发布的 support/<major.minor>；从 trunk 的后续开发历史切出的 hotfix 停止接管。
+- support 尚未建立时，inspect 只读核对 tag 基线，prepare 惰性创建维护线；新增的配置集成仍须补检。
 - 记录整理前核对远端同名分支；远端领先时先同步并完成增量验收。
 - 追加实现后重做对账与 fact，再刷新 apply；进入 finish 前补齐与当前候选一致的外部 evidence。
 
@@ -50,6 +52,9 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
 - 版本内容取 release_commit 的快照；没有 Change 时按固定区间核查 Git diff 和 PR/MR。
 - 快照与当前 unreleased 一致时归档并移除；仅有可分离的 notes/outcomes 追加时留下净增量。
 - 正文、归属或证据交织时停止，不留含混半归档记录；连续版本逐版处理。
+- 仅对象正文变化时，展示历史与当前全文差异，并取得明确确认后，在 Core apply 传 `--confirm-object <token>`。
+  token 来自错误详情，绑定对象 ID、历史 commit、两端路径与 blob；任何内容变化都会失效。
+  确认不覆盖对象身份、元数据或重新开工冲突，不修改当前对象；yolo 也不能代填该确认。
 - 不回滚当前 PRP/Bug，也不把当前事实文档回写成历史实现。
 - support 的 commit 按 support 历史核验；向 trunk 导入只写本版记录与 CHANGELOG，不改其 latest_release 或 Bug 真源。
 
@@ -57,7 +62,7 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
 | --- | --- |
 | github-flow × pr | pm/reconcile-* 临时 worktree，经 PR 与 CI 后清理 |
 | github-flow × local | 临时文档工作区，本地合入 trunk |
-| gitflow × pr | pm/reconcile-* 经 PR 合入 trunk，再本地回合 develop |
+| gitflow × pr | pm/reconcile-* 经 PR 合入 trunk，从 origin/develop 建独立 backmerge，推送后再集成本地 develop |
 | gitflow × local | planning worktree，planning land 合入并同步 develop |
 
 pm/reconcile-* 只接受约定文档路径，且排除实际 source/test/extra_inputs/固定输入。
@@ -123,9 +128,14 @@ evidence-file 与 fact 使用同一结构：
 ## 续办
 
 - apply 会提交记录。后续 evidence 必须绑定提交后的候选；不把旧 fact 结论冒充成新候选的完整验收。
-- finish 返回 integration_required 时，按返回 plan 执行增量 CR、smart verify、FA，必要时刷新记录。
-  发布后的 github-flow release 保留原 release_head 与 tag，不移动 tag。
+- finish 返回 integration_required 时，按返回 plan 执行增量 CR、smart verify、FA。
+  未发布的 Gitflow/support 候选完成 apply 刷新记录，再提供当前 evidence。
+  已发布的 github-flow release 不再 apply；核验新 HEAD 的增量证据，保留原 release_head、版本材料与 tag。
+- local 的 late publish 只在远端 source 已存在时原子更新它；未创建或更新的 source 不由本次收口删除。
+  github-flow release 的 early publish 仍用 source/tag 原子事务保护并发边界。
 - 返回 pr-watch 时沿用 [PR](pr.md) 的 CI/review 等待与修复规则；通过后再次执行 reconcile finish。
+- PR mode 的 backmerge 冲突保留在返回的 worktree，按 [PR 收尾](pr-close-out.md) 解冲突、补审补测后续办。
+  回合以 origin/develop 为基线，不推送本地独有提交；远端回合及本地集成完成后才清理 source。
 - squash 使用原分析及执行入口；不能用 squash 隐藏补账通道中的代码提交。
 - 在途 ledgerless 的 record_head 是 squash floor；其后的未记录尾段仍可整理，不改写固定候选。
 - cleanup 中断仍遵守 record-only 与确认边界；PR 删除 source 前保存 journal，恢复后继续原清理阶段。

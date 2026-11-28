@@ -9,7 +9,7 @@
 | --- | --- | --- |
 | inspect | repo；可选 version/tag/commit/support | 只读返回 ledgerless 候选或 post_hoc 版本队列 |
 | prepare | 与 inspect 相同 | 建立或复用受控工作区与本地操作记录 |
-| apply | repo、version、release-date、record-file | 预检全部材料后写入并提交；不自动推进对象状态 |
+| apply | repo、version、release-date、record-file；可选 confirm-object | 预检全部材料后写入并提交；不自动推进对象状态 |
 | finish | repo；可选 record-only/yolo/evidence-file/source | 记录止步、等待接管确认或推进原发布链 |
 
 所有参数使用 `--` 前缀。`--source` 用于清理中断后的续办或完成状态查询。
