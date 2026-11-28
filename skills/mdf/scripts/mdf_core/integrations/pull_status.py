@@ -1,5 +1,6 @@
 """GitHub 和 GitLab 的 PR/MR、review 与 CI 快照。"""
 from collections import Counter
+from hashlib import sha256
 import re
 from urllib.parse import urlencode, urlsplit
 
@@ -107,11 +108,13 @@ def github_verified_gate_push(run, pull, checks):
     )
 
 
-def github_status(forge, endpoint, raw, origin_runs, known_runs=()):
+def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=None):
     number, head = raw["number"], raw["head"]["sha"]
     project = forge.endpoint.removesuffix("/pulls")
     reviews = {}
-    for review in pages(forge, f"{endpoint}/reviews"):
+    if review_rows is None:
+        review_rows = pages(forge, f"{endpoint}/reviews")
+    for review in review_rows:
         if review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
             reviews[review["user"]["login"]] = {
                 "id": review["id"], "state": review["state"], "head": review.get("commit_id"),
@@ -211,7 +214,7 @@ def gitlab_check(item, kind):
             "status": status, "conclusion": conclusion, "head": item.get("sha")}
 
 
-def gitlab_status(forge, endpoint, raw, origin_runs, known_runs=()):
+def gitlab_status(forge, endpoint, raw, origin_runs, known_runs=(), notes=None):
     project = raw["target_project_id"]
     pipelines_endpoint = f"{forge.endpoint.removesuffix('/merge_requests')}/pipelines"
     head = raw["sha"]
@@ -250,7 +253,9 @@ def gitlab_status(forge, endpoint, raw, origin_runs, known_runs=()):
     requesting = {row["user"]["id"] for row in reviewers if row["state"] == "requested_changes"}
     changes = {}
     if requesting:
-        for note in pages(forge, f"{endpoint}/notes", sort="desc"):
+        if notes is None:
+            notes = pages(forge, f"{endpoint}/notes", sort="desc")
+        for note in notes:
             if note.get("system") and note.get("body") == "requested changes":
                 reviewer = note["author"]["id"]
                 if reviewer in requesting:
@@ -261,14 +266,43 @@ def gitlab_status(forge, endpoint, raw, origin_runs, known_runs=()):
             "conflicts": raw.get("has_conflicts") is True or status == "conflict"}
 
 
-def pull_status(forge, number, origin_runs, known_runs=()):
+def comment_version(kind, row, author, url):
+    body = row["body"]
+    updated = row.get("updated_at") or row["submitted_at"]
+    digest = sha256(body.encode("utf-8")).hexdigest()
+    return {"id": row["id"], "kind": kind, "author": author, "body": body, "url": url,
+            "updated_at": updated, "version": f"{kind}:{row['id']}:{updated}:{digest}"}
+
+
+def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), expected_head=None):
     endpoint = f"{forge.endpoint}/{number}"
     raw = forge.api(endpoint)
     try:
         pull = forge.normalize(raw)
-        if pull["state"] == "closed":
-            return {"pull_request": pull}
-        get_status = github_status if forge.github else gitlab_status
-        return {"pull_request": pull, **get_status(forge, endpoint, raw, origin_runs, known_runs)}
+        if forge.github:
+            project = forge.endpoint.removesuffix("/pulls")
+            rows = list(pages(forge, f"{endpoint}/reviews"))
+            sources = (("issue", pages(forge, f"{project}/issues/{number}/comments")),
+                       ("inline", pages(forge, f"{endpoint}/comments")),
+                       ("review", (row for row in rows if row.get("body") and row["state"] != "PENDING")))
+            comments = [comment_version(kind, row, (row.get("user") or {}).get("login"), row["html_url"])
+                        for kind, items in sources for row in items]
+            get_status = github_status
+        else:
+            rows = list(pages(forge, f"{endpoint}/notes", sort="desc"))
+            comments = [comment_version("note", row, row["author"]["username"], f"{pull['url']}#note_{row['id']}")
+                        for row in rows if not row["system"]]
+            get_status = gitlab_status
+        snapshot = {"pull_request": pull, "comments": [item for item in comments if item["version"] not in handled_comments]}
+        if pull["state"] == "closed" or (expected_head is not None and pull["head"] != expected_head):
+            return snapshot
+        try:
+            status = get_status(forge, endpoint, raw, origin_runs, known_runs, rows)
+        except (MDFError, KeyError, TypeError, AttributeError) as exc:
+            code = exc.code if isinstance(exc, MDFError) else "forge_invalid_response"
+            if not snapshot["comments"] or code not in {"forge_failed", "forge_invalid_response"}:
+                raise
+            return {**snapshot, "status_error": {"code": code, "error": str(exc)}}
+        return {**snapshot, **status}
     except (KeyError, TypeError, AttributeError) as exc:
         raise MDFError("平台状态响应缺少必要字段", code="forge_invalid_response") from exc

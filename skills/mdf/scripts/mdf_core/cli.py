@@ -444,6 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--head")
     watch.add_argument("--origin-run", type=int, action="append", default=[])
     watch.add_argument("--handled-review", action="append", default=[])
+    watch.add_argument("--handled-comment", action="append", default=[])
     watch.add_argument("--allow-skipped", action="store_true")
     watch.set_defaults(func=command_pr_watch)
 

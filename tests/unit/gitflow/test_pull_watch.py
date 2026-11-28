@@ -520,3 +520,130 @@ def test_pagination_rejects_incomplete_platform_results():
 
     with pytest.raises(MDFError, match="分页未覆盖全部结果"):
         list(pull_status.pages(Forge(), "jobs", "jobs"))
+
+
+@pytest.mark.parametrize("github", [True, False])
+def test_watch_hands_comments_to_agent_and_wakes_on_edit(monkeypatch, tmp_path, github, capsys):
+    pull = {**MERGED, "state": "open", "url": "https://forge.example/p/1"}
+    base = "repos/team/project" if github else "projects/7"
+    endpoint = base + ("/pulls" if github else "/merge_requests")
+    path = base + "/issues/1/comments" if github else endpoint + "/1/notes"
+    comment = dict(id=45, body="pending", updated_at="2026-11-28T14:20:00Z",
+                   user=dict(login="ci-bot"), author=dict(username="reviewer"), system=False,
+                   html_url=pull["url"] + "#issuecomment-45")
+
+    class Forge:
+        def api(self, url):
+            if url == endpoint + "/1":
+                return dict(number=1, head=dict(sha=pull["head"], ref=pull["source"]), created_at=comment["updated_at"],
+                            target_project_id=7, sha=pull["head"], state="opened", detailed_merge_status="mergeable")
+            if url.partition("?")[0] == path:
+                return [comment.copy()]
+            if "/actions/runs?" in url:
+                return {"workflow_runs": []}
+            if "/check-runs?" in url:
+                return {"check_runs": []}
+            if "/status?" in url:
+                return {"statuses": []}
+            return []
+
+        def normalize(self, raw):
+            return pull
+
+    forge = Forge()
+    forge.github, forge.endpoint = github, endpoint
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
+
+    def watch(*args, head=None):
+        return pull_watch.watch(tmp_path, pull["source"], forge, [], False, handled_comments=args, expected_head=head)
+
+    def edit(seconds):
+        assert seconds == 120 and comment["body"] == "pending"
+        comment.update(body="validation failed", updated_at="2026-11-28T14:26:10Z")
+
+    monkeypatch.setattr(pull_watch, "sleep", edit)
+    first = watch()
+    assert first["status"] == "comments_updated"
+    old, = first["comments"]
+    assert old["body"] == "pending" and old["author"] == ("ci-bot" if github else "reviewer")
+    assert old["url"].startswith(pull["url"] + "#")
+    second = watch(old["version"])
+    changed, = second["comments"]
+    assert second["status"] == "comments_updated" and changed["body"] == "validation failed"
+    assert changed["version"] != old["version"]
+    assert "120" in capsys.readouterr().err
+    with pytest.raises(MDFError) as exc:
+        watch(old["version"], head="c" * 40)
+    assert exc.value.code == "pull_state_changed"
+    assert exc.value.details["comments"] == [changed]
+    assert exc.value.details["pull_request"]["head"] == pull["head"]
+
+
+@pytest.mark.parametrize("state, expected", [("open", "ci_failed"), ("closed", "closed_without_merge")])
+def test_github_comments_accompany_other_status_and_distinguish_edits(monkeypatch, tmp_path, state, expected):
+    pull = {**MERGED, "state": state}
+    raw = dict(number=1, head=dict(sha=pull["head"], ref=pull["source"]), created_at="2026-11-28T14:00:00Z")
+    comment = dict(id=7, user=dict(login="reviewer"), body="please check this", html_url="https://forge.example/comment",
+                   updated_at="2026-11-28T14:26:10Z")
+    review = dict(id=7, user=comment["user"], body="review summary", html_url="https://forge.example/review",
+                  submitted_at=comment["updated_at"], state="COMMENTED")
+
+    class Forge:
+        endpoint = "repos/team/project/pulls"
+        github = True
+
+        def api(self, path):
+            if path == self.endpoint + "/1":
+                return raw
+            route = path.partition("?")[0]
+            if route.endswith("/reviews"):
+                return [review]
+            if route.endswith("/comments"):
+                return [comment]
+            if route.endswith("/status"):
+                return {"statuses": [dict(id=10, context="verify", state="failure")]}
+            if route.endswith("/check-runs"):
+                return {"check_runs": []}
+            assert route.endswith("/actions/runs")
+            return {"workflow_runs": []}
+
+        def normalize(self, response):
+            return pull
+
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (pull, pull["target"]))
+    first = pull_watch.watch(tmp_path, pull["source"], Forge(), [], False)
+    assert first["status"] == expected
+    versions = {c["version"] for c in first["comments"]}
+    assert len(versions) == 3 and {c["kind"] for c in first["comments"]} == {"issue", "inline", "review"}
+    review["body"] = "updated review summary"
+    second = pull_watch.watch(tmp_path, pull["source"], Forge(), [], False, handled_comments=versions)
+    assert second["status"] == expected
+    edited, = second["comments"]
+    assert edited["kind"] == "review" and edited["body"] == review["body"] and edited["version"] not in versions
+
+
+def test_comments_are_delivered_when_ci_data_is_incomplete(monkeypatch, tmp_path):
+    pull = {**MERGED, "state": "open"}
+
+    class Forge:
+        github = True
+        endpoint = "repos/team/project/pulls"
+
+        def api(self, path):
+            if path.endswith("/pulls/1"):
+                return {"number": 1}  # status 查询缺少 head 字段
+            if "/issues/1/comments?" in path:
+                return [dict(id=3, user=dict(login="human"), body="CI needs attention",
+                             html_url="https://forge.example/#comment-3", updated_at="2026-11-28T14:26:10Z")]
+            return []
+
+        def normalize(self, raw):
+            return pull
+
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (pull, pull["target"]))
+    result = pull_watch.watch(tmp_path, pull["source"], Forge(), [], False)
+    assert result["status"] == "comments_updated" and result["status_error"]["code"] == "forge_invalid_response"
+    comment, = result["comments"]
+    with pytest.raises(MDFError) as exc:
+        pull_status.pull_status(Forge(), 1, [], handled_comments=[comment["version"]])
+    assert exc.value.code == "forge_invalid_response"
