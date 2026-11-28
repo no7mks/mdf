@@ -74,6 +74,8 @@ def prepare_records(repo, release, spec, release_date, *, object_confirmations=(
     head = release.get("release_commit") or release["head"]
     original_root = tree_files(repo, head, f"changes/{version}/CHANGE.md")
     original_meta = metadata(original_root[f"changes/{version}/CHANGE.md"])[0] if original_root else {}
+    if not release["release_line"].startswith("support/") and ("trunk_fixes" in spec or original_meta.get("trunk_fixes")):
+        raise MDFError("trunk_fixes 仅适用于 support/* 发布线", code="invalid_closeout_spec")
     if historical:
         kind = original_meta.get("change_kind") or spec.get("change_kind", release["kind"])
         source = original_meta.get("source_branch") or spec.get("source_branch", release["source"])

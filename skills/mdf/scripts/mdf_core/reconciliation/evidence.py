@@ -43,8 +43,13 @@ def require_object_outcomes(repo, meta):
     objects = {}
     for kind in ("proposal", "bug"):
         for path in iter_object_files(repo, kind):
-            item, _ = read_frontmatter(path)
+            try:
+                item, _ = read_frontmatter(path)
+            except MDFError:
+                continue
             identifier = item.get("id")
+            if not isinstance(identifier, str):
+                continue
             if identifier in objects:
                 raise MDFError("对象 ID 不唯一", code="object_evidence_required", details={"id": identifier})
             objects[identifier] = (kind, item)
