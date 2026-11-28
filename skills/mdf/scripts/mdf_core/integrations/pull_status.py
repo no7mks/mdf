@@ -267,8 +267,10 @@ def gitlab_status(forge, endpoint, raw, origin_runs, known_runs=(), notes=None):
 
 
 def comment_version(kind, row, author, url):
-    body = row["body"]
-    updated = row.get("updated_at") or row["submitted_at"]
+    body = row.get("body")
+    if body is None:
+        body = ""
+    updated = row.get("updated_at") or row.get("submitted_at") or row.get("created_at") or ""
     digest = sha256(body.encode("utf-8")).hexdigest()
     return {"id": row["id"], "kind": kind, "author": author, "body": body, "url": url,
             "updated_at": updated, "version": f"{kind}:{row['id']}:{updated}:{digest}"}
@@ -290,7 +292,7 @@ def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), 
             get_status = github_status
         else:
             rows = list(pages(forge, f"{endpoint}/notes", sort="desc"))
-            comments = [comment_version("note", row, row["author"]["username"], f"{pull['url']}#note_{row['id']}")
+            comments = [comment_version("note", row, (row.get("author") or {}).get("username"), f"{pull['url']}#note_{row['id']}")
                         for row in rows if not row["system"]]
             get_status = gitlab_status
         snapshot = {"pull_request": pull, "comments": [item for item in comments if item["version"] not in handled_comments]}

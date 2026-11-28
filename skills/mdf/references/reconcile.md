@@ -135,6 +135,8 @@ evidence-file 与 fact 使用同一结构：
   已有 source 固定预期 OID 并校验 ancestor，用精确 lease 防止并发删除或回退后被重建；不改写共享历史。
   github-flow release 的 early publish 仍用 source/tag 原子事务保护并发边界。
 - 返回 pr-watch 时沿用 [PR](pr.md) 的 CI/review 等待与修复规则；通过后再次执行 reconcile finish。
+  - 对同一 PR/MR 已处理的每条评论，续办 finish 时各传一次 `--handled-comment <version>`。
+  - `reconcile_ci_pending` 的详情包含本轮状态与未处理的评论。先处理新增或编辑的评论，再带上已处理版本重试；CI 和合并仍须核验通过。
 - PR mode 的 backmerge 冲突保留在返回的 worktree，按 [PR 收尾](pr-close-out.md) 解冲突、补审补测后续办。
   回合以 origin/develop 为基线，不推送本地独有提交；远端回合及本地集成完成后才清理 source。
 - squash 使用原分析及执行入口；不能用 squash 隐藏补账通道中的代码提交。

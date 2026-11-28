@@ -103,9 +103,9 @@ def start_cleanup(repo, plan, state):
     return finish_cleanup(repo, plan)
 
 
-def require_ci(repo, forge, source, pull):
+def require_ci(repo, forge, source, pull, handled_comments):
     from mdf_core.lifecycle.pull_watch import watch
-    result = watch(repo, source, forge, [], False, number=pull["id"], expected_head=pull["head"])
+    result = watch(repo, source, forge, [], False, number=pull["id"], expected_head=pull["head"], handled_comments=handled_comments)
     if result["status"] != "merged":
         raise MDFError("PR 的 CI/review 尚未完成", code="reconcile_ci_pending", details=result)
 
@@ -129,7 +129,7 @@ def finish_records(repo, plan, args):
             return {**result, "next_intent": "pr-watch"}
         from mdf_core.lifecycle import pull_finish
         forge = pull_finish.Forge(repo, pull_finish.origin(repo, plan["settings"]["provider"]))
-        require_ci(repo, forge, source, result["pull_request"])
+        require_ci(repo, forge, source, result["pull_request"], args.handled_comment)
         def journal(at, state):
             save_cleanup(at, plan, {**state, "remote": True})
         closed = captured(_finish, repo, source, plan["settings"], phase="close-out", number=result["pull_request"]["id"], before_cleanup=journal)
@@ -256,7 +256,7 @@ def finish_release(repo, plan, args):
             pull = forge.create(source, target, f"chore(release): 发布 {version}", "经外部 evidence 核验的 reconcile 发布。") if not pull else forge.get(pull["id"])
         if pull["state"] != "merged":
             return {"completed": False, "pull_request": pull, "next_intent": "pr-watch"}
-        require_ci(repo, forge, source, pull)
+        require_ci(repo, forge, source, pull, args.handled_comment)
         git(repo, "fetch", "origin", "--prune")
         merged = verified_merge(repo, pull, source, target, head)
         sync_local(repo, target)
@@ -322,7 +322,7 @@ def finish_release(repo, plan, args):
             if not result.get("completed"):
                 return {**result, "next_intent": "pr-watch"}
             forge = pull_finish.Forge(repo, pull_finish.origin(repo, settings["provider"]))
-            require_ci(repo, forge, sync["source"], result["pull_request"])
+            require_ci(repo, forge, sync["source"], result["pull_request"], args.handled_comment)
             def journal(at, sync_state):
                 save_cleanup(at, {**plan, **state}, {**sync_state, "remote": True}, key="sync_cleanup")
             captured(pull_finish._finish, work, sync["source"], settings, phase="close-out", number=None, before_cleanup=journal)

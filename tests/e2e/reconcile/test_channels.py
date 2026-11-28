@@ -4,7 +4,7 @@ import json
 import pytest
 
 from mdf_test_support import git, payload, mdf
-from support_github_flow import has_ref
+from support_github_flow import error_of, has_ref
 from support_reconcile import repository, change, prepare, spec_file, apply, call, proof
 from support_pull import Platform
 
@@ -15,10 +15,25 @@ def platform_for(repo, tmp_path, monkeypatch):
     platform.repo, platform.remote = repo, tmp_path / "origin.git"
     monkeypatch.setattr(pull_finish, "origin", lambda *_: {})
     monkeypatch.setattr(pull_finish, "Forge", lambda *_: platform)
-    monkeypatch.setattr(pull_watch, "pull_status", lambda forge, number, *_: {
+    platform.comments = []
+    monkeypatch.setattr(pull_watch, "pull_status", lambda forge, number, origins, known, handled, head: {
+        "comments": [item for item in forge.comments if item["version"] not in handled],
         "pull_request": forge.get(number), "checks": [], "change_requests": [], "conflicts": False,
     })
     return platform
+
+
+def finish_after_comments(python_exe, work, platform, evidence):
+    args = ("finish", "--yolo", "--evidence-file", str(evidence))
+    platform.comments = [{"version": "first", "body": "普通评论"}, {"version": "second", "body": "已核实"}]
+    pending = error_of(call(python_exe, work, *args))
+    assert pending["error"] == "reconcile_ci_pending" and pending["details"]["status"] == "comments_updated"
+    assert pending["details"]["comments"] == platform.comments
+    handled = [arg for comment in pending["details"]["comments"] for arg in ("--handled-comment", comment["version"])]
+    platform.comments[1] = {"version": "edited", "body": "已补充验收说明"}
+    edited = error_of(call(python_exe, work, *args, *handled))
+    assert edited["details"]["comments"] == [platform.comments[1]]
+    return payload(call(python_exe, work, *args, *handled, "--handled-comment", "edited"))["result"]
 
 
 @pytest.mark.parametrize("github", [False, True])
@@ -45,7 +60,7 @@ def test_post_hoc_channel_full_matrix(python_exe, tmp_path, monkeypatch, github,
         from mdf_core.inspection.push_audit import audit
         verdict = audit(repo, "master", before, merged, {"pull_requests": [platform.pulls[0]]})
         assert verdict["verdict"] == "pass", verdict
-        result = payload(call(python_exe, work, "finish", "--yolo", "--evidence-file", str(evidence)))["result"]
+        result = finish_after_comments(python_exe, work, platform, evidence)
         assert not has_ref(tmp_path / "origin.git", f"refs/heads/{source}")
     assert result["completed"]
     assert (repo / "changes/1.3.0/CHANGE.md").exists()

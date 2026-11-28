@@ -1,5 +1,5 @@
 """reconcile 四个 CLI 子命令的参数与锁边界。"""
-from mdf_core.foundation.errors import emit
+from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.paths import ensure_safe_managed_paths
 from mdf_core.lifecycle.pull_finish import finish_lock
 from mdf_core.reconciliation.context import inspect
@@ -15,6 +15,7 @@ def register(subparsers):
     parser.add_argument("--record-only", action="store_true")
     parser.add_argument("--yolo", action="store_true")
     parser.add_argument("--confirm-object", action="append", default=[], help="apply：确认已展示的历史/当前对象正文差异摘要")
+    parser.add_argument("--handled-comment", action="append", default=[], help="finish：本 PR/MR 已处理的评论版本，可重复传入")
     parser.set_defaults(func=command_reconcile)
 
 
@@ -23,8 +24,9 @@ def command_reconcile(args):
     require_git_root(repo)
     ensure_safe_managed_paths(repo)
     if args.confirm_object and args.action != "apply":
-        from mdf_core.foundation.errors import MDFError
         raise MDFError("confirm-object 仅用于 apply", code="invalid_arguments")
+    if args.handled_comment and args.action != "finish":
+        raise MDFError("handled-comment 仅用于 finish", code="invalid_arguments")
     if args.action == "inspect":
         result = inspect(repo, args)
     else:

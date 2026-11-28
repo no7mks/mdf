@@ -647,3 +647,38 @@ def test_comments_are_delivered_when_ci_data_is_incomplete(monkeypatch, tmp_path
     with pytest.raises(MDFError) as exc:
         pull_status.pull_status(Forge(), 1, [], handled_comments=[comment["version"]])
     assert exc.value.code == "forge_invalid_response"
+
+
+@pytest.mark.parametrize("kind, fields, timestamp", [
+    ("issue", {"body": None, "updated_at": "updated"}, "updated"),
+    ("inline", {"created_at": "created"}, "created"),
+    ("note", {"author": None, "updated_at": None, "created_at": "created"}, "created"),
+    ("note", {"author": {"username": "reviewer"}, "created_at": "created"}, "created"),
+    ("note", {}, ""),
+])
+def test_comment_optional_fields_preserve_edit_detection(kind, fields, timestamp):
+    github = kind != "note"
+    pull = {**MERGED, "state": "closed", "url": "https://forge.example/p/1"}
+    row = {"id": 1, "system": False, "html_url": pull["url"] + "#comment", **fields}
+    endpoint = "repos/team/project/pulls" if github else "projects/7/merge_requests"
+    path = {"issue": "repos/team/project/issues/1/comments", "inline": endpoint + "/1/comments", "note": endpoint + "/1/notes"}[kind]
+
+    class Forge:
+        def api(self, url):
+            if url == endpoint + "/1":
+                return pull
+            return [row.copy()] if url.partition("?")[0] == path else []
+
+        def normalize(self, raw):
+            return raw
+
+    forge = Forge()
+    forge.github, forge.endpoint = github, endpoint
+    comment, = pull_status.pull_status(forge, 1, [])["comments"]
+    assert comment["kind"] == kind and comment["body"] == "" and comment["updated_at"] == timestamp
+    assert comment["author"] == (fields.get("author") or {}).get("username")
+    handled = [comment["version"]]
+    assert pull_status.pull_status(forge, 1, [], handled_comments=handled)["comments"] == []
+    row["body"] = "补充说明"
+    edited, = pull_status.pull_status(forge, 1, [], handled_comments=handled)["comments"]
+    assert edited["body"] == row["body"] and edited["version"] != comment["version"]
