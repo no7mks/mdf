@@ -268,10 +268,10 @@ $mdf clarify 要不要把缓存放到 Redis
     - 显式 until 为 exclusive，不执行截止 intent；`--stop-at` 为别名。
     - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
     - `--roster` 可转交给 start，仅尚未 start 时有效。
-    - `--design-model` 转交给 start 或 design，指定 Baseline subagent 的模型。
     - strategy / models 可转交给 start、design、code-review：
       `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-      `--write-tests-model`、`--implement-model`、`--code-review-model`。
+      `--design-model`（只转交 start、design）、`--write-tests-model`、
+      `--implement-model`、`--code-review-model`。
     - 允许进入 close-out 时包含其合并及适用的 tag、发版推送，不另加固定 Gitflow 确认。
     - manual slug 按 confidence 策略裁定；squash 默认自主执行，人工工作仍须用户显式勾选。
     - close-out 成功收尾后默认删除临时 owner 和 backmerge worktree，不再单独确认。

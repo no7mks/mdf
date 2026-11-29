@@ -181,11 +181,11 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - `--against <commit>`：只覆盖本轮左端点，与当前 HEAD 比较；不跳过修复；
   - `--read-only`：跳过 Repair 与 Record，不修、不返工、不勾选；
   - `--output <path>`：把经校验的 JSON 结论再写入文件；没有该参数则不写文件。
-- start、deliver 和 design 可带 `--design-model` 指定 Baseline subagent 的模型。
 - start、design、deliver、交付模式的 code-review 可带下列参数，由对应 intent 解析并写入 roster：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-  - `--write-tests-model`、`--implement-model`、`--code-review-model`。
+  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
   - `--*-model` 值为口语描述，可点名一个或多个模型。
+  - `--design-model` 只用于 design 的 Baseline subagent（start、design、deliver 可带）。
 - fact audit 共用核见 `references/fact-audit.md`。不强制 clean。可带：
   - `--against <commit>`：覆盖左端点，与当前工作区比较；
   - `--quick`：只跳过 LLM（仅与 against 组合）；
