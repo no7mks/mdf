@@ -32,6 +32,13 @@ def commit_all(repo: Path, message: str) -> None:
     git(repo, "commit", "-m", message)
 
 
+def add_entry_bytecode(entry: Path) -> Path:
+    cache = entry / "scripts/mdf_core/__pycache__/cli.cpython-314.pyc"
+    cache.parent.mkdir(parents=True)
+    cache.write_bytes(b"bytecode")
+    return cache
+
+
 def launcher_of(source: Path) -> Path:
     return source / "skills/mdf/scripts/mdf_launcher.py"
 
@@ -115,6 +122,7 @@ def test_second_upgrade_updates_tracked_entry_and_drops_old_core(tmp_path: Path)
     assert len(tracked.splitlines()) == 3
     ignore = repo / ".gitignore"
     ignore.write_text(ignore.read_text(encoding="utf-8") + f"/{entry}/\n", encoding="utf-8")
+    add_entry_bytecode(repo / entry)
     marker = core_dir(repo) / first / "OLD-MARKER"
     marker.write_text("old\n", encoding="utf-8")
     (source / "skills" / "mdf" / "SKILL.md").write_text("second\n", encoding="utf-8")
@@ -450,28 +458,45 @@ def test_install_preserves_tracked_entry_files(tmp_path: Path) -> None:
     assert git(repo, "status", "--porcelain").stdout == ""
 
 
-@pytest.mark.parametrize("change", ["staged", "ignored"])
+@pytest.mark.parametrize("change", ["staged", "ignored", "untracked", "symlink"])
 def test_upgrade_preserves_local_changes_to_tracked_entry(tmp_path: Path, change: str) -> None:
     home = tmp_path / "home"
     source = upstream(tmp_path)
     repo = tmp_path / "repo"
     repo.mkdir()
-    (repo / ".gitignore").write_text("private.txt\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("**/mdf_core/__pycache__/\n", encoding="utf-8")
     init_git(repo)
     first = head(source)
     payload(upgrade(home, source, repo, first))
     commit_all(repo, "test: 跟踪项目引导")
     entry = repo / ".agents/skills/mdf"
-    changed = entry / ("SKILL.md" if change == "staged" else "private.txt")
-    changed.write_text("local edit\n", encoding="utf-8")
+    cache = add_entry_bytecode(entry)
+    changed = {
+        "staged": entry / "SKILL.md",
+        "ignored": cache.parent / "本地 note.txt",
+        "untracked": entry / "__pycache__/local.pyc",
+        "symlink": cache.parent / "linked.pyc",
+    }[change]
+    changed.parent.mkdir(exist_ok=True)
+    if change == "symlink":
+        changed.symlink_to(repo / "README.md")
+    else:
+        changed.write_text("local edit\n", encoding="utf-8")
     if change == "staged":
         git(repo, "add", "--", str(changed.relative_to(repo)))
     index = git(repo, "ls-files", "--stage").stdout
     git(source, "commit", "--allow-empty", "-m", "test: 发布下一版")
     second = head(source)
 
-    assert error(upgrade(home, source, repo, second))["error"] == "entry_dirty"
-    assert changed.read_text(encoding="utf-8") == "local edit\n"
+    failed = error(upgrade(home, source, repo, second))
+    assert failed["error"] == "entry_dirty"
+    assert str(changed.relative_to(repo)) in failed["message"]
+    assert str(cache.relative_to(repo)) not in failed["message"]
+    if change == "symlink":
+        assert changed.readlink() == repo / "README.md"
+    else:
+        assert changed.read_text(encoding="utf-8") == "local edit\n"
+    assert cache.read_bytes() == b"bytecode"
     assert git(repo, "ls-files", "--stage").stdout == index
     assert (core_dir(repo) / first).is_dir()
     assert not (core_dir(repo) / second).exists()

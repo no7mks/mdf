@@ -42,7 +42,9 @@ upgrade 把本体装到目标 worktree。薄入口缺指定修订时会自动补
 
 upgrade 在目标 worktree 生成或更新 `.agents/skills/mdf`，由项目提交入口和根 `.gitignore` 的改动。
 首次安装生成 `SKILL.md`、`agents/openai.yaml` 和渲染后的 `mdf_entry.py`。普通 upgrade 保持 Git index 不变。
-更新已跟踪的薄入口时，覆盖会影响本地修改或额外文件则返回 `entry_dirty`。
+更新已跟踪的薄入口时，Git 已忽略的普通文件 `__pycache__/*.pyc` 可随入口一起替换。
+若覆盖会影响本地修改或其他额外文件，upgrade 返回 `entry_dirty` 并列出阻断路径。
+
 `SKILL.md` 运行同目录的 `mdf_entry.py`。脚本从自身路径定位 worktree。
 从 linked worktree 调用时，可运行主 worktree 的 `mdf_entry.py`，也可运行当前 worktree 已跟踪的薄入口。
 在 linked worktree 升级后，运行该 worktree 的薄入口验证。合入入口改动后，由各 worktree 的薄入口按需补装。

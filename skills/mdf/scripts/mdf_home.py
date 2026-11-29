@@ -378,6 +378,25 @@ def _host_matches(dest: Path, files: dict[str, bytes]) -> bool:
     return all((dest / name).read_bytes() == data for name, data in files.items())
 
 
+def _check_entry_changes(project: Path) -> None:
+    status = _run(
+        ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "-uall", "--ignored", "--", str(ENTRY_DIR)],
+        project, text=False,
+    )
+    if status.returncode:
+        raise HomeError(os.fsdecode(status.stderr).strip() or "git status 失败", "command_failed")
+    blockers = []
+    for record in status.stdout.split(b"\0")[:-1]:
+        name = os.fsdecode(record[3:])
+        path = project / name
+        if record.startswith(b"!! ") and path.parent.name == "__pycache__" and path.suffix == ".pyc":
+            if not path.is_symlink() and path.is_file():
+                continue
+        blockers.append(repr(name))
+    if blockers:
+        raise HomeError(f"{ENTRY_DIR} 有本地修改或额外文件，请先处理：{', '.join(blockers)}", "entry_dirty")
+
+
 def install_entry(dest: Path, files: dict[str, bytes]) -> None:
     if _host_matches(dest, files):
         return
@@ -444,11 +463,7 @@ def install_payload(project: Path, revision: str, payload: Path, source: str, *,
     with core_lock(core):
         entry_files = _host_files(payload, revision, source) if entry is not None else {}
         if entry is not None and tracked and not _host_matches(entry, entry_files):
-            status = _git_text(
-                ["git", "--no-optional-locks", "status", "--porcelain", "-uall", "--ignored", "--", str(ENTRY_DIR)], project,
-            )
-            if status:
-                raise HomeError(f"{ENTRY_DIR} 有本地修改或额外文件，请先处理", "entry_dirty")
+            _check_entry_changes(project)
         _clear_staging(core)
         if dest.is_symlink():
             raise HomeError(f"{dest} 不允许 symbolic link", "managed_symlink")

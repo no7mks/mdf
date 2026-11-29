@@ -89,7 +89,7 @@ python3 -B "$MDF_ROOT/scripts/mdf_launcher.py" upgrade --repo "<目标 worktree 
 - 新版本的入口执行安装。旧 Core 损坏时仍可升级。
 - 自检失败则停止，旧版本目录和项目薄入口未变。
 - 若 `.agents/skills/mdf` 是已跟踪的完整 Skill 副本，先通过 `detach` 移除该副本，再重新升级。
-- 若更新薄入口会覆盖本地改动或额外文件，先处理 `entry_dirty` 指出的目录，再重新升级。
+- 若更新薄入口时返回 `entry_dirty`，先处理错误中列出的文件，再重新升级。
 
 ### 报告
 
