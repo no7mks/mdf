@@ -45,12 +45,8 @@ REVIEW_STRATEGIES = ("replicate", "partition")
 COUNT_KEYS = ("qa", "dev", "reviewers")
 STRATEGY_KEYS = ("qa_strategy", "dev_strategy", "review_strategy")
 OPTIONAL_KEYS = ("models",)
-MODEL_INTENTS = ("write-tests", "implement", "code-review")
-MODEL_ARGUMENTS = (
-    ("write-tests", "--write-tests-model"),
-    ("implement", "--implement-model"),
-    ("code-review", "--code-review-model"),
-)
+MODEL_INTENTS = ("design", "write-tests", "implement", "code-review")
+MODEL_ARGUMENTS = tuple((intent, f"--{intent}-model") for intent in MODEL_INTENTS)
 FINGERPRINT_KEYS = (*COUNT_KEYS, "qa_strategy", "dev_strategy")
 
 _ROLE = re.compile(
@@ -101,7 +97,7 @@ def _models(value):
     extra = set(value) - set(MODEL_INTENTS)
     if extra:
         raise MDFError(
-            "roster.models 只接受 write-tests、implement、code-review",
+            f"roster.models 只接受 {'、'.join(MODEL_INTENTS)}",
             code="invalid_roster",
         )
     return {key: _model_value(value[key])

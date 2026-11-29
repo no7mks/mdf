@@ -201,7 +201,7 @@ roster 参数：
   - 一侧为 0 另一侧 ≥1 时把 0 抬成 1。
 - `--qa-strategy` / `--dev-strategy` 默认 `best-of-n`，可选 `partition`。
 - `--review-strategy` 默认 `replicate`，可选 `partition`。
-- `--write-tests-model` / `--implement-model` / `--code-review-model` 各为一句可选口语描述。
+- `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` 各为一句可选口语描述。
   - 可点名一个或多个模型，按 intent 写入 `roster.models`；省略某 flag 则不写该键。
   - 含空格时整句作为一个 token。
 - 这些参数对应 start/design/deliver/code-review 的 intent 参数，由 Agent 传入本命令冻结。

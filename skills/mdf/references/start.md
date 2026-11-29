@@ -222,7 +222,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
   - bugfix 与 hotfix 默认 `solo`。
 - 再叠加本次以下参数与对话中已确认的人数：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`
-  - `--write-tests-model`、`--implement-model`、`--code-review-model`
+  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`
 - 对话里口语点名的模型（可多个、不要求官方 id）写入对应 `--*-model` 一句字符串。
 - 一侧为 0 另一侧 ≥1 时把 0 抬成 1。
 - 未指定细项策略时随 named roster：
@@ -274,7 +274,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
   - 人数以 `--qa`、`--dev`、`--reviewers` 传入。
   - 策略以 `--qa-strategy`、`--dev-strategy`、`--review-strategy` 传入。
   - 有某 intent 的 model 时传对应
-    `--write-tests-model` / `--implement-model` / `--code-review-model`。
+    `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model`。
 - CLI 仍把一侧为 0 另一侧 ≥1 的 0 抬成 1；步骤 3 展示的须是抬成后的值。
 - 未带的 `--*-model` 不写入 roster.models 对应键。
 - `--roster` 只展开为人数与策略，不写入 delivery.json。

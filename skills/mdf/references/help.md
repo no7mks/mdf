@@ -268,6 +268,7 @@ $mdf clarify 要不要把缓存放到 Redis
     - 显式 until 为 exclusive，不执行截止 intent；`--stop-at` 为别名。
     - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
     - `--roster` 可转交给 start，仅尚未 start 时有效。
+    - `--design-model` 转交给 start 或 design，指定 Baseline subagent 的模型。
     - strategy / models 可转交给 start、design、code-review：
       `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
       `--write-tests-model`、`--implement-model`、`--code-review-model`。

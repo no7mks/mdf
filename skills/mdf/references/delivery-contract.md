@@ -241,6 +241,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
 
 - `$mdf start`、`$mdf deliver` 可带 `--roster <name>`，只在尚未 start 时展开；
   已 start 后再带 `--roster` 停止。
+- start、deliver 和 design 可带 `--design-model` 指定 Baseline subagent 的模型。
 - `$mdf start`、`$mdf design`、`$mdf deliver`、`$mdf code-review` 可带下列参数：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`。
   - `--write-tests-model`、`--implement-model`、`--code-review-model`。
@@ -253,7 +254,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
 models 取值：
 
 - 每个 `--*-model` 取随后一个 token（口语整句，可含空格）；未带的 intent 不写、不问、不提。
-- `models` 按 intent 可选，键只允许 `write-tests`、`implement`、`code-review`。
+- `models` 按 intent 可选，键只允许 `design`、`write-tests`、`implement`、`code-review`。
 - 值为一句口语描述：可点名一个或多个模型，不要求官方 id 或固定分隔格式。
 - Agent 分派某 intent 的 subagent 时只读取并写入该键，现场解析并选用。
   - 该路有多名执行者时可把多个模型分给他们。

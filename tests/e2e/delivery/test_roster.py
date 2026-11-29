@@ -247,16 +247,20 @@ def test_delivery_roster_locks_qa_dev_after_design(python_exe, tmp_path):
 
 
 def test_delivery_roster_merges_models_by_intent(python_exe, tmp_path):
-    _started, owner, root, _policy = _design_feature(
-        python_exe, tmp_path, "--write-tests-model", "composer",
+    started, owner, root, _policy = _design_feature(
+        python_exe, tmp_path, "--roster", "solo", "--design-model", "design high",
+        "--write-tests-model", "composer",
+    )
+    assert started["roster"] == frozen(
+        0, 0, 1, models={"design": "design high", "write-tests": "composer"},
     )
     payload(mdf(
         python_exe, "delivery", "roster", "--repo", str(owner),
-        "--code-review-model", "opus",
+        "--design-model", "design fast", "--code-review-model", "opus",
     ))
     identity = json.loads((root / "delivery.json").read_text())
     assert identity["roster"]["models"] == {
-        "write-tests": "composer", "code-review": "opus",
+        "design": "design fast", "write-tests": "composer", "code-review": "opus",
     }
 
 

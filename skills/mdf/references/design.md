@@ -96,9 +96,11 @@ owner 另开第二个。
 分派前：
 
 - 调用可带 `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-  以及 `--write-tests-model`、`--implement-model`、`--code-review-model`。
+  以及 `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
   - 若与已冻结值不同，启动步骤 3 前运行 `delivery roster` 写入。
   - design 已完成后不能改 qa/dev strategy（看 objectives 勾选）。
+- Clarify 确认方案后，读取 `roster.models.design`。若已配置，按该描述选定一个模型，
+  用宿主的 model 参数启动 Baseline subagent，并将该描述写入任务。省略时沿用宿主默认模型。
 - 分派前与结束后运行
   `worktree-check --repo <owner绝对路径> --owner <owner绝对路径> --role owner`。
 - 任务写入 MDF_ROOT、owner 绝对路径与分支、Git common dir，

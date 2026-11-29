@@ -24,7 +24,7 @@ def test_deliver_continues_within_scope_and_preserves_evidence():
         "已有在途交付则报告错误并停止", "不续办、不重新 start",
         "不 start、不改绑", "记入本次剩余开发工作",
                 "--qa-strategy", "--dev-strategy", "--review-strategy",
-        "--write-tests-model", "--implement-model", "--code-review-model",
+        "--design-model", "--write-tests-model", "--implement-model", "--code-review-model",
         "--roster", "已有交付再带 `--roster` 则停止", "原样转交细项",
         "不得把其他 intent 的模型写入本路任务",
         "口语描述", "可多个模型", "现场解析",

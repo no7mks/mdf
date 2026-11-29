@@ -359,6 +359,7 @@ def test_design_and_converge_launch_one_owner_subagent():
     assert table[2][6] == "缺确认回 2；可修正则 3；否则停"
     for rule in (
         "启动恰好 1 个 owner subagent 执行步骤 3",
+        "`roster.models.design`", "用宿主的 model 参数启动 Baseline subagent",
         "不计入 roster，不可配人数",
         "当前 Agent 执行步骤 1–2 与交接核验",
         "不得代写 design.md、底座或勾选 design",
