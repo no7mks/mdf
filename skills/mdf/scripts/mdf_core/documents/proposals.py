@@ -1,5 +1,7 @@
 """Proposal 身份、依赖图和未开工判定。"""
 import json
+import subprocess
+from io import BytesIO
 from pathlib import Path
 
 from mdf_core.foundation.constants import OBJECT_FILE_RE, PRP_ID_RE
@@ -70,10 +72,8 @@ def check_proposals(repo):
     return records(repo)
 
 
-def started_ids(repo):
-    """收集当前工作区、开发主线及全部 feature/发布分支的开工记录所指向的 Proposal ID。"""
+def _worktree_started_ids(root):
     found = set()
-    root = repo / "changes"
     if root.exists():
         for path in root.rglob("delivery.json"):
             if path.is_symlink():
@@ -86,26 +86,77 @@ def started_ids(repo):
                 raise MDFError("工作记录必须是 JSON 对象", code="invalid_delivery")
             if isinstance(data.get("proposal"), str):
                 found.add(data["proposal"])
+    return found
+
+
+def _delivery_refs(repo):
     from mdf_core.workspace.workflow_policy import integration_branch
     names = ("feature/", integration_branch(repo), "release/", "support/")
-    refs = run(["git", "for-each-ref", "--format=%(refname)",
+    return run(["git", "for-each-ref", "--format=%(refname)",
                 *[f"{prefix}/{name}" for prefix in ("refs/heads", "refs/remotes/origin")
                   for name in names]], cwd=repo).stdout.splitlines()
-    for ref in refs:
+
+
+def _collect_branch_proposal(raw, found):
+    try:
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except ValueError as exc:
+        raise MDFError("关联分支的工作记录损坏", code="invalid_delivery") from exc
+    if not isinstance(data, dict):
+        raise MDFError("分支工作记录必须是 JSON 对象", code="invalid_delivery")
+    if isinstance(data.get("proposal"), str):
+        found.add(data["proposal"])
+
+
+def started_ids(repo):
+    """收集当前工作区与关联分支中的全部开工记录，包括已归档的记录。"""
+    found = _worktree_started_ids(repo / "changes")
+    for ref in _delivery_refs(repo):
         paths = run(["git", "ls-tree", "-r", "--name-only", ref, "--", "changes"],
                     cwd=repo).stdout.splitlines()
         for path in paths:
             if not path.endswith("/delivery.json"):
                 continue
             raw = run(["git", "show", f"{ref}:{path}"], cwd=repo).stdout
-            try:
-                data = json.loads(raw)
-                if not isinstance(data, dict):
-                    raise MDFError("分支工作记录必须是 JSON 对象", code="invalid_delivery")
-                if isinstance(data.get("proposal"), str):
-                    found.add(data["proposal"])
-            except ValueError as exc:
-                raise MDFError("关联分支的工作记录损坏", code="invalid_delivery") from exc
+            _collect_branch_proposal(raw, found)
+    return found
+
+
+def _git_bytes(repo, *args, input_bytes=None):
+    result = subprocess.run(["git", *args], cwd=repo, input=input_bytes, capture_output=True)
+    if result.returncode:
+        raise MDFError(result.stderr.decode(errors="replace").strip(), code="command_failed")
+    return result.stdout
+
+
+def in_progress_ids(repo):
+    """Tree 仅从未发布交付读取状态，同一 Git blob 跨 ref 只读取一次。"""
+    scope = "changes/unreleased"
+    if (repo / "changes").is_symlink() or (repo / scope).is_symlink():
+        raise MDFError("工作记录目录不能为符号链接", code="unsafe_path")
+    found = _worktree_started_ids(repo / scope)
+    oids = set()
+    for ref in _delivery_refs(repo):
+        entries = _git_bytes(repo, "ls-tree", "-rz", ref, "--", scope)
+        for entry in entries.split(b"\0"):
+            if entry.endswith(b"/delivery.json"):
+                header, _ = entry.split(b"\t", 1)
+                mode, kind, oid = header.split()
+                if kind != b"blob" or mode == b"120000":
+                    raise MDFError("分支工作记录必须为普通文件", code="invalid_delivery")
+                oids.add(oid)
+    if not oids:
+        return found
+    ordered = sorted(oids)
+    stream = BytesIO(_git_bytes(repo, "cat-file", "--batch", input_bytes=b"\n".join(ordered) + b"\n"))
+    for oid in ordered:
+        header = stream.readline().split()
+        if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+            raise MDFError("Git 工作记录 blob 读取失败", code="command_failed")
+        raw = stream.read(int(header[2]))
+        if stream.read(1) != b"\n":
+            raise MDFError("Git 工作记录 blob 不完整", code="command_failed")
+        _collect_branch_proposal(raw, found)
     return found
 
 

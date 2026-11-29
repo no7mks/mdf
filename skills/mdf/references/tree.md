@@ -61,7 +61,8 @@ CLI 的 stdout 是完整 Markdown，Agent 原样转发。
 - 子节点只挂在 `blocked_by` 里的 active PRP 下。
 - milestone 名画成组头，不画成 PRP 节点；依赖它的 PRP 不挂到其成员下。
 - 重复节点第一次展开，其后用 `↩ <id>` 并保留全部 `blocked_by`。
-- `in_progress` 在标题后标 `*`。
+- 当前 worktree 或相关 ref 的 `changes/unreleased/` 中，若 `delivery.json` 的 `proposal` 等于该 PRP ID，则在标题后标 `*`（`in_progress`）。
+  - 工作区含未提交记录。相关 ref 包括本地及 `origin` 的集成分支、`feature/*`、`release/*` 与 `support/*`。
 - 组内节点省略与组头相同的 `[<值>]`。
   - 嵌套子节点与父相同时也可省略，不同则仍写。
 

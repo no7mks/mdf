@@ -3,7 +3,7 @@ import re
 
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.workspace.gitutil import git_root, repo_path
-from mdf_core.documents.proposals import check_proposals, started_ids
+from mdf_core.documents.proposals import check_proposals, in_progress_ids
 from mdf_core.inspection.validate_records import unsatisfied_depends_on
 
 
@@ -205,7 +205,7 @@ def tree_view(repo, depth):
                for key, value in active.items()}
     prp_waiting = {key: [dep for dep in waiting[key] if dep in active]
                    for key in active}
-    in_progress = started_ids(repo)
+    in_progress = in_progress_ids(repo)
     levels = {}
 
     def level(key):
