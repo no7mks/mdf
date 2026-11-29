@@ -108,20 +108,6 @@ def _collect_branch_proposal(raw, found):
         found.add(data["proposal"])
 
 
-def started_ids(repo):
-    """收集当前工作区与关联分支中的全部开工记录，包括已归档的记录。"""
-    found = _worktree_started_ids(repo / "changes")
-    for ref in _delivery_refs(repo):
-        paths = run(["git", "ls-tree", "-r", "--name-only", ref, "--", "changes"],
-                    cwd=repo).stdout.splitlines()
-        for path in paths:
-            if not path.endswith("/delivery.json"):
-                continue
-            raw = run(["git", "show", f"{ref}:{path}"], cwd=repo).stdout
-            _collect_branch_proposal(raw, found)
-    return found
-
-
 def _git_bytes(repo, *args, input_bytes=None):
     result = subprocess.run(["git", *args], cwd=repo, input=input_bytes, capture_output=True)
     if result.returncode:
@@ -129,11 +115,8 @@ def _git_bytes(repo, *args, input_bytes=None):
     return result.stdout
 
 
-def in_progress_ids(repo):
-    """Tree 仅从未发布交付读取状态，同一 Git blob 跨 ref 只读取一次。"""
-    scope = "changes/unreleased"
-    if (repo / "changes").is_symlink() or (repo / scope).is_symlink():
-        raise MDFError("工作记录目录不能为符号链接", code="unsafe_path")
+def _delivery_proposal_ids(repo, scope):
+    """读取指定范围的开工记录，同一 Git blob 跨 ref 只读取一次。"""
     found = _worktree_started_ids(repo / scope)
     oids = set()
     for ref in _delivery_refs(repo):
@@ -158,6 +141,19 @@ def in_progress_ids(repo):
             raise MDFError("Git 工作记录 blob 不完整", code="command_failed")
         _collect_branch_proposal(raw, found)
     return found
+
+
+def started_ids(repo):
+    """收集当前工作区与关联分支中的全部开工记录，包括已归档的记录。"""
+    return _delivery_proposal_ids(repo, "changes")
+
+
+def in_progress_ids(repo):
+    """Tree 仅从未发布交付读取状态。"""
+    scope = "changes/unreleased"
+    if (repo / "changes").is_symlink() or (repo / scope).is_symlink():
+        raise MDFError("工作记录目录不能为符号链接", code="unsafe_path")
+    return _delivery_proposal_ids(repo, scope)
 
 
 def started(repo, identifier):

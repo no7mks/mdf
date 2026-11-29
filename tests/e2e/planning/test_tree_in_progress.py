@@ -34,7 +34,7 @@ def test_tree_counts_uncommitted_and_branch_deliveries_only(python_exe, tmp_path
     assert {node["id"]: node["in_progress"] for node in data["trees"]} == {PRP_ID: False, "prp-0003": True}
 
 
-def test_tree_batch_reads_each_active_blob_once_as_history_grows(python_exe, tmp_path, monkeypatch):
+def test_tree_and_list_batch_read_each_blob_once_in_scope(python_exe, tmp_path, monkeypatch):
     repo = copy_fixture(tmp_path)
     init_git(repo)
     git(repo, "checkout", "-b", "release/active")
@@ -57,18 +57,20 @@ def test_tree_batch_reads_each_active_blob_once_as_history_grows(python_exe, tmp
         assert args[:2] != ["git", "show"] or not args[-1].endswith("/delivery.json")
         return original(args, **kwargs)
 
-    def check_batch():
+    def check_batch(command, result_key, expected_oids):
         requests.clear()
         with monkeypatch.context() as probe:
             probe.setattr(subprocess, "run", record)
-            data = payload(mdf(python_exe, "tree", "--repo", str(repo)))
-        assert data["trees"][0]["in_progress"]
-        assert len(requests) == 1 and sorted(requests[0]) == sorted([oid, other_oid])
+            data = payload(mdf(python_exe, *command, "--repo", str(repo)))
+        assert data[result_key][0]["in_progress"]
+        assert len(requests) == 1 and sorted(requests[0]) == sorted(expected_oids)
 
-    check_batch()
-    delivery(repo, "1.0.0/archived", "prp-0099")
+    check_batch(["tree"], "trees", [oid, other_oid])
+    archived = delivery(repo, "1.0.0/archived", "prp-0099")
     commit(repo)
-    check_batch()
+    archived_oid = git(repo, "hash-object", str(archived)).stdout.strip().encode()
+    check_batch(["tree"], "trees", [oid, other_oid])
+    check_batch(["list", "--type", "proposal"], "objects", [oid, other_oid, archived_oid])
 
 
 def test_archived_branch_record_still_blocks_start_and_review(python_exe, tmp_path):
@@ -80,6 +82,8 @@ def test_archived_branch_record_still_blocks_start_and_review(python_exe, tmp_pa
 
     tree = payload(mdf(python_exe, "tree", "--repo", str(repo)))
     assert tree["trees"][0]["in_progress"] is False
+    listing = payload(mdf(python_exe, "list", "--repo", str(repo), "--type", "proposal"))
+    assert listing["objects"][0]["in_progress"] is True
     result = mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                  "--proposal", PRP_ID, "--roster", "solo", "--objectives-file", str(write_work_objectives(tmp_path)))
     assert "proposal_started" in result.stderr
