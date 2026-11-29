@@ -60,12 +60,12 @@ def test_provider_normalizes_and_rejects_forks(tmp_path, provider):
 @pytest.mark.parametrize('provider,executable', [('github', 'gh'), ('gitlab', 'glab')])
 def test_provider_uses_stdin_json_and_explicit_hostname(monkeypatch, tmp_path, provider, executable):
     import json
-    import mdf_core.integrations.forge as module
+    import subprocess
     calls = []
     def call(command, **kwargs):
         calls.append((command, kwargs))
         return SimpleNamespace(returncode=0, stdout='{"id":1}', stderr='')
-    monkeypatch.setattr(module.subprocess, 'run', call)
+    monkeypatch.setattr(subprocess, 'run', call)
     forge = Forge(tmp_path, {'provider': provider, 'host': 'internal.example', 'project': 'team/repo'})
     assert forge.api(forge.endpoint, 'POST', {'title': '含 `字面量` 的标题'}) == {'id': 1}
     command, arguments = calls[0]
