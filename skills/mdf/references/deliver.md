@@ -74,7 +74,7 @@ github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 mer
 
 ## 工作流（唯一执行契约）
 
-- PR mode 的 pr 在当前调用内等待平台合并，每 2 分钟查询结果，合并后先完成适用 publish，再按入口确认策略续办 close-out。
+- PR mode 的 pr 在当前调用内等待平台合并，由 pr-watch 有界等待关联 CI 收尾，合并后先完成适用 publish，再按入口确认策略续办 close-out。
   正常等待不属于外部阻塞；`waiting_for_merge` 时不结束当前调用、不进入步骤 5，也不要求用户再次调用。
   completed=false 时不声明交付/Goal 完成；等待与恢复细则见 [PR](pr.md)。
 
@@ -371,6 +371,10 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 等待：
 
+- 用宿主的完成通知或有界阻塞等待已派任务 ID；slot 满时等已有任务完成，不主动 sleep、循环查询或重复派工。
+- 保存任务 ID、worktree、预期分支/head、已收到的报告和绝对截止时间。宿主单次返回后用原句柄和剩余预算续接。
+- 总预算默认一小时。到期保留在途执行者，报告未交接任务和恢复位置；收到续等授权后再开启新预算。
+- 宿主缺少通知或阻塞等待能力时报告阻塞。恢复后核验交接身份，已完成的角色不重派。
 - 主 Agent 等待所有已派阶段完成或明确阻塞，不在任一路仍运行时执行 converge 或删除角色 worktree。
 - 任一路到 until 时，先等其他已派写入者完成或暂停到可交接点，再进入 Report；不跨界续办。
 - 子 intent 的低 confidence decision 返回主 Agent 的步骤 6；保留其任务与精确 resume 位置。

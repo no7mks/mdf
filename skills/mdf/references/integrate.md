@@ -11,7 +11,7 @@ release 联调四选一，objectives 正文只写选定的一种；checklist **�
 | collab-mode | 不打开 | 接手 Agent 直接操作两端 worktree，按专用契约执行 |
 
 同 worktree 不 init、不 poll、不 listen、不 send。步骤 2 建 Goal 后进 4，到步骤 8 收口。
-跨 worktree 写 inbox 并 poll 到用户停止；只 poll 本侧。不得改、操作、启动或终止对端。只传没有步骤 8。
+跨 worktree 写 inbox 并有界等待业务消息；只 poll 本侧。不得改、操作、启动或终止对端。只传没有步骤 8。
 collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤 2–8 只用于同/跨 worktree。
 
 ## 决策树
@@ -157,17 +157,16 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
     - ❌ 不得再启动对端 worktree 的 poll。
       两边同时读同一份 inbox 会拆走消息，通道没有意义。
   - 📌 全局规则：Agent 不得主动停止 poll。任一步中 poll 或 listen 进程退出，
-    都留在当前步，立即使用后台 Shell 重新启动并更新对应会话句柄。
+    意外退出留在当前步，恢复同一等待。总超时报告后等用户决定是否续等。
   - listen 或 poll 占住前台、无法 `send` 时停止。本侧进入停止前，二者保持运行。
 
 📌 通道是双方唯一联调沟通面。
 
 - 本侧还能推进就做并 `send` 进展或结论。
 - 只能等对端时，先 `send` 写明在等什么，再读 poll。
-- 等待对端时，按 15、30、45、60 秒，之后每 60 秒向用户报告「正在等待：<具体内容>」。
-  - 60 秒为上限；`waiting` 只表示 inbox 空，不能代替双方状态确认。
-- poll 每等待 1 分钟向已登记对端发 `heartbeat`；发送失败不停止 poll。
-- 每轮发出或收到 heartbeat 必须执行 [状态确认](integration-heartbeat.md)，双方明确下一步。
+- 空 inbox 与正常 heartbeat 静默。使用宿主阻塞等待或事件通知，禁止 shell sleep 和主动状态轮询。
+- poll 默认每分钟向已建立通道的对端发 heartbeat；连续三个周期未收到对应 heartbeat 时提示一次通道失联。
+- 业务消息证实双方互等时，按[互等处理](integration-heartbeat.md)立即提示主导方，列出两个相互等待的动作。
 - ❌ 不要只 poll 干等，也不用通道外聊天代替。
 
 验收：`.gitignore` 含 `.integration/`，session 含 token，且 poll 在后台运行。
@@ -221,7 +220,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 | 消息 | 处理 |
 | --- | --- |
 | `ping` / `courtesy` / `ack` | courtesy 立刻 ack；然后留在 4 |
-| `heartbeat` 或状态 `send` | 执行 heartbeat 状态确认，不作为角色确认；留在 4 |
+| 状态 `send` | 核对双方声明的依赖，不作为角色确认；留在 4 |
 | 正文为 `relay-only` 的 `send` | 当即走「只传」进 6，不再转发 |
 | 未确认前的每条其它 `send` | 是对方的角色回复或告知，按下方规则判定；仍未确认则留在 4 |
 | `bug-request`、`end`，或缺种类、正文无法读取 | 是「无法处理」，停止 |
@@ -248,7 +247,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 | --- | --- |
 | 计划疑问、计划正文、就绪回复 | 在本步处理 |
 | `ping` / `courtesy` / `ack` | courtesy 立刻 ack；然后留在 5 |
-| `heartbeat` 或状态 `send` | 执行 heartbeat 状态确认，不作为计划确认；留在 5 |
+| 状态 `send` | 核对双方声明的依赖，不作为计划确认；留在 5 |
 | 其它种类 | 不修复、不提交、不视为收口完成，用 `send` 说明计划未就绪，然后留在 5 |
 | 缺种类，或正文无法读取 | 是「无法处理」，停止 |
 
@@ -271,12 +270,13 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
   - 省略 `--kind` 时种类是 `send`，且需要 `--body`。
   - `ping`、`courtesy`、`ack`、`heartbeat`、`bug-request`、`end` 必须写 `--kind`。
   - `ack` 必须带 `--reply-to`。
-- `integrate poll --repo "$REPO_ROOT"`：常驻。stdout 只打可读行。
-  - 一启动就打印「等待」，之后约每 1 分钟再打一次，并向已登记对端发 `heartbeat`。
+- `integrate poll --repo "$REPO_ROOT"`：在本轮截止时间内运行。stdout 只打可读行。
+  - 空 inbox 与正常 heartbeat 均无输出；后台 poll 在 Agent 工作时继续发送 heartbeat。
   - 取出 inbox 消息时打印「收到」：时间、谁发给谁、kind、id 与 reply_to，正文单独成行。
-  - 收到消息、步骤结束、收口完成都不是停止理由；仅用户明确停止会话时才停止 poll，不传 `--timeout`。
+  - 收到消息、步骤结束、收口完成都不是停止理由。处理业务消息后执行 integrate received --repo <本侧> --id <消息ID>。
+  - 未确认消息在进程恢复后按 ID 重放；先核对已产生的业务结果，避免重复回复或写入。
 - `integrate send` 的 stdout 同样打印「发出」行，正文单独成行。
-- `--timeout` 与 `--wait` 仅测试用：到期打印「超时」；`--wait` 改等待/心跳间隔。
+- `--timeout` 指定总秒数，默认 3600；--wait 指定 heartbeat 秒数，默认 60。到期报告并等用户授权 --renew。
 - `integrate listen`：只把 POST 原子写入本机 inbox 并返回已写入。
   - `ping` 不校验 token；其余种类的 `auth` 必须等于本侧 session token。
   - 进程保持服务，`end` 不使它退出。
@@ -295,10 +295,10 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
   - `--target`：对方改用 HTTP 时写该 listen URL，否则写原 target。
 - 此后发往该 HTTP 对端的非 ping 请求带这个 token。
 
-本步只通过已有后台 Shell 会话句柄读取 poll 的 stdout，不另起 poll；退出按步骤 2 重启。
+本步只通过已有后台 Shell 会话句柄读取 poll 的 stdout，不另起 poll；宿主单次到期接回原句柄，进程中断后沿用原截止时间。
 - 📌 只有步骤 6 取到的「收到」行必须进入 7，不得跳过 7 去处理下一条。
-- 发出的 heartbeat 先执行状态确认；其余非「收到」行（含 `waiting`）忽略并续读，不进 7、不停。
-- 用户明确停止整个会话时，才停止 poll 并停掉本侧 listen。
+- 通道失联时报告对端及最近证据；收到业务消息后核对并处理。
+- 用户明确停止整个会话时停掉本侧 poll 和 listen。poll 自行超时时，保留 listen 与待交接状态。
 
 验收：已从 poll 读到一条「收到」。异常与交接：用户明确停止则停止。
 
@@ -315,7 +315,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 | kind | 处理 |
 | --- | --- |
 | `ping` / `courtesy` / `ack` | ping 记 token；courtesy 立刻 ack。非收口 |
-| `heartbeat` 或状态 `send` | 执行 heartbeat 状态确认；非收口 |
+| 状态 `send` | 核对已声明的等待依赖；非收口 |
 | `send` | 按正文处理。测试问题按下方修复规则，去向由该规则决定。其它 send 是非收口 |
 | `bug-request` | 不写 `docs/bugs/`。展示四个字段后走 `$mdf bug create`，再按修复规则提交 |
 | `end` | 「只传」时结束流程，保留 poll/listen；否则按下方收口判定，listen 继续运行 |
@@ -324,7 +324,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 
 「只传」收到任何 `end`：向用户报告后结束本流程；不做收口判定、不回复、不进入 8。
 只传 Goal 在确认已收到 end 后置 complete。
-不停止 poll；listen 继续运行，直到用户明确停止整个会话。
+本轮等待预算内继续使用原 poll；listen 保留到用户停止会话。
 
 `end` 收口判定（非「只传」）：
 
@@ -374,16 +374,16 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 
 - 提交完成后，发送一条 `send` 测试报告，正文写明计划条目、热修复、
   未当场修好的缺陷和结论。
-- 确认 `end` 后、报告前，除 heartbeat 状态确认外，主导方不再发送别的消息。
+- 确认 `end` 后、报告前，主导方停止发送业务消息。
 - 发送非零则留在 8。发送成功后，主导方已满足报告条件，不停止 poll。
 
 被动方：
 
 - 提交完成后继续 poll，不回到 7。
-- 开始等报告时 `send` 一次在等报告，之后读 poll，不要只盯「等待」。
+- 开始等报告时 `send` 一次在等报告，之后在本侧 poll 阻塞等待报告。
 - 测试报告是 `send`，正文须同时写明计划条目、热修复、未当场修好的缺陷和结论。
 - 未取到这份报告时留在 8。取到后已满足报告条件，不停止 poll。
-- 本步的 heartbeat / 状态 send 执行状态确认；其余消息留在 8，不进入 7。
+- 本步的状态 send 核对业务依赖；其余消息留在 8，不进入 7。
 
 双方（含同 worktree）在本侧报告条件满足后：
 
@@ -398,4 +398,4 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 验收：主导方持有发送成功的结果；被动方持有取到的报告消息；objectives integrate 已勾。
 
 异常与交接：提交失败、主导方发送失败，或被动方尚未取到报告，留在 8。
-用户明确停止整个会话时才停止 poll 并停掉本侧 listen。
+用户停止会话时停掉本侧 poll 和 listen；poll 到期后按原等待记录报告。

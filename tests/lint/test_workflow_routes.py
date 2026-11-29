@@ -348,15 +348,25 @@ def test_integrate_forces_goal_and_never_stops_poll():
     assert "不得操作、启动或终止对端的进程或服务" in text
     assert "可以启动本侧联调所需的依赖" in text
     assert "不得改、操作、启动或终止对端" in text
-    assert "15、30、45、60 秒" in text
-    assert "60 秒为上限" in text
+    assert "空 inbox 与正常 heartbeat 静默" in text
+    assert "禁止 shell sleep 和主动状态轮询" in text
     assert "补覆盖" in text
     assert "delivery-contract.md" in text
     assert "正在等待：" in text
     assert "heartbeat" in text
-    assert "每等待 1 分钟" in text
+    assert "连续三个周期" in text and "两个相互等待的动作" in text
     assert "收口完成不是停止理由" in text or "都不是停止理由" in text
     assert "语义结束或用户停止时才停掉" not in text
+
+def test_wait_contracts_keep_ownership_and_resume_evidence():
+    pr = workflow("pr")
+    assert "wait_timeout" in pr and "只有用户明确续等" in pr and "--renew" in pr
+    channel = workflow("integration-heartbeat")
+    assert "立即向主导方指出两个动作" in channel
+    deliver = workflow("deliver")
+    assert "宿主的完成通知或有界阻塞等待已派任务 ID" in deliver
+    assert "原句柄和剩余预算续接" in deliver and "已完成的角色不重派" in deliver
+
 
 def test_prettify_requires_structure_instead_of_suggestions():
     pretty = workflow("prettify")

@@ -73,12 +73,6 @@ def _next_json(proc: subprocess.Popen, timeout: float = 5) -> dict:
     return json.loads(_next_line(proc, timeout=timeout))
 
 
-def _next_wait(proc: subprocess.Popen, timeout: float = 5) -> str:
-    line = _next_line(proc, timeout=timeout)
-    assert "等待" in line, line
-    return line
-
-
 def _next_received(proc: subprocess.Popen, timeout: float = 5) -> str:
     deadline = time.monotonic() + timeout
     header = ""
@@ -123,7 +117,6 @@ def test_local_send_keeps_poll_running(tmp_path: Path, python_exe: str) -> None:
     )
     proc = _poll_proc(python_exe, right)
     try:
-        _next_wait(proc)
         sent = mdf(
             python_exe, "integrate", "send", "--repo", str(left),
             "--to", "right", "--body", "看到超时",
@@ -151,8 +144,6 @@ def test_status_reply_can_use_ids_from_shell_output(tmp_path: Path, python_exe: 
                     "--name", name, "--target", str(target)))
     left_poll, right_poll = _poll_proc(python_exe, left), _poll_proc(python_exe, right)
     try:
-        _next_wait(left_poll)
-        _next_wait(right_poll)
         sent = mdf(python_exe, "integrate", "send", "--repo", str(left), "--to", "right",
                    "--body", "状态询问：本侧在测接口；请确认当前工作")
         assert sent.returncode == 0
@@ -174,11 +165,18 @@ def test_poll_timeout_exits_after_waiting(tmp_path: Path, python_exe: str) -> No
     payload(mdf(python_exe, "integrate", "init", "--repo", str(repo)))
     proc = _poll_proc(python_exe, repo, "--timeout", "0.3")
     try:
-        _next_wait(proc)
         timed_out = _next_line(proc)
         assert "超时" in timed_out
         proc.wait(timeout=2)
         assert proc.returncode == 0
+        checkpoint = repo / ".integration/poll.json"
+        original = json.loads(checkpoint.read_text())["deadline"]
+        for extra in ([], ["--renew"]):
+            result = mdf(python_exe, "integrate", "poll", "--repo", str(repo), "--timeout", "0.1", *extra)
+            assert_ok(result)
+            assert "超时" in result.stdout
+            current = json.loads(checkpoint.read_text())["deadline"]
+            assert (current > original) if extra else (current == original)
     finally:
         _stop(proc)
 
@@ -195,18 +193,16 @@ def test_poll_heartbeats_peer_after_each_wait(tmp_path: Path, python_exe: str) -
         )
     )
     proc = _poll_proc(
-        python_exe, left, "--wait", "0.2", "--timeout", "0.7",
+        python_exe, left, "--wait", "0.2", "--timeout", "1.5",
     )
     try:
-        _next_wait(proc)
-        found = ""
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            line = _next_line(proc, timeout=1)
-            if "发出" in line and "heartbeat" in line:
-                found = line
-                break
-        assert found
+        proc.wait(timeout=4)
+        proc.mdf_reader.join(timeout=2)
+        output = "".join(list(_lines(proc).queue))
+        assert "  发出  " not in output and "  收到  " not in output and "  等待" not in output
+        assert proc.returncode == 0
+        assert "通道失联" in output and "right" in output
+        assert output.count("通道失联") == 1
         inbox = list((right / ".integration" / "inbox").glob("*.yaml"))
         assert inbox
         assert "heartbeat" in inbox[0].read_text(encoding="utf-8")
@@ -397,8 +393,43 @@ def test_http_requires_token_after_ping_and_end_keeps_listen(
                 mdf(python_exe, "integrate", "status", "--repo", str(receiver))
             )
             assert status["listen"] == started["listen"]
-            assert status["pending"] == 0
+            assert status["pending"] == 4
         finally:
             _stop(poller)
     finally:
         _stop(proc)
+
+def test_interrupted_poll_replays_until_received(tmp_path, python_exe):
+    left, right = _repo(tmp_path, "left"), _repo(tmp_path, "right")
+    for repo in (left, right):
+        payload(mdf(python_exe, "integrate", "init", "--repo", str(repo)))
+    payload(mdf(python_exe, "integrate", "peer", "--repo", str(left), "--name", "right", "--target", str(right)))
+    sent = mdf(python_exe, "integrate", "send", "--repo", str(left), "--to", "right", "--body", "等重启")
+    mid = re.search(r" id=([^ ]+)", sent.stdout).group(1)
+    for _ in range(2):
+        proc = _poll_proc(python_exe, right)
+        try:
+            assert mid in _next_received(proc)
+        finally:
+            _stop(proc)
+    payload(mdf(python_exe, "integrate", "received", "--repo", str(right), "--id", mid))
+    assert payload(mdf(python_exe, "integrate", "status", "--repo", str(right)))["pending"] == 0
+
+def test_healthy_channel_is_silent_until_business_message(tmp_path, python_exe):
+    left, right = _repo(tmp_path, "left"), _repo(tmp_path, "right")
+    for repo in (left, right):
+        payload(mdf(python_exe, "integrate", "init", "--repo", str(repo)))
+    for source, dest in ((left, right), (right, left)):
+        payload(mdf(python_exe, "integrate", "peer", "--repo", str(source), "--name", dest.name, "--target", str(dest)))
+    pollers = [_poll_proc(python_exe, repo, "--wait", "0.3") for repo in (left, right)]
+    try:
+        until = time.monotonic() + 8
+        while min(len(list((repo / ".integration/inbox").glob("*.yaml"))) for repo in (left, right)) < 4:
+            assert time.monotonic() < until
+            time.sleep(0.05)
+        assert all(_lines(proc).empty() and proc.poll() is None for proc in pollers)
+        assert_ok(mdf(python_exe, "integrate", "send", "--repo", str(left), "--to", "right", "--body", "可验收"))
+        assert "可验收" in _next_received(pollers[1])
+    finally:
+        for proc in pollers:
+            _stop(proc)

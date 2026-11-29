@@ -446,6 +446,8 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--handled-review", action="append", default=[])
     watch.add_argument("--handled-comment", action="append", default=[])
     watch.add_argument("--allow-skipped", action="store_true")
+    watch.add_argument("--timeout", type=float, default=3600)
+    watch.add_argument("--renew", action="store_true")
     watch.set_defaults(func=command_pr_watch)
 
     finish = subparsers.add_parser("finish-gitflow")
@@ -483,7 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     integrate = subparsers.add_parser("integrate")
     integrate.add_argument(
         "action",
-        choices=("init", "peer", "send", "poll", "listen", "status"),
+        choices=("init", "peer", "send", "poll", "listen", "status", "received"),
     )
     integrate.add_argument("--repo", required=True)
     integrate.add_argument("--name")
@@ -501,6 +503,8 @@ def build_parser() -> argparse.ArgumentParser:
     integrate.add_argument("--repro")
     integrate.add_argument("--impact")
     integrate.add_argument("--timeout", type=float)
+    integrate.add_argument("--renew", action="store_true")
+    integrate.add_argument("--id")
     integrate.add_argument("--wait", type=float)
     integrate.add_argument("--bind", default="127.0.0.1:8765")
     integrate.set_defaults(func=command_integrate)

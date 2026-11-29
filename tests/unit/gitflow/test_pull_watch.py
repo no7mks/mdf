@@ -57,7 +57,7 @@ def test_watch_waits_for_merge_workflow(merged_watch, conclusion, expected):
     finished = [{**pending[0], "conclusion": conclusion}]
     status, sleeps, _, _ = merged_watch(pending, finished, *([finished] if expected == "merged" else []))
     assert status == expected
-    assert sleeps == [120]
+    assert sleeps == [15]
 
 
 @pytest.mark.parametrize("dispatch_conclusion", ["success", "failure", "skipped"])
@@ -107,7 +107,7 @@ def test_watch_accepts_skipped_entry_jobs_and_waits_for_dispatch(monkeypatch, tm
 
     result = pull_watch.watch(tmp_path, MERGED["source"], Forge(), [11], False)
     assert result["status"] == ("merged" if dispatch_conclusion == "success" else "ci_failed")
-    assert sleeps == [120]
+    assert sleeps == [15]
     assert [check["name"] for check in result["checks"]
             if check["kind"] == "job" and check["run_id"] == 10 and check["conclusion"] == "skipped"] == entry_jobs
     if dispatch_conclusion != "success":
@@ -219,7 +219,7 @@ def test_watch_restarts_after_new_run_or_attempt(merged_watch, run_id, attempt, 
     finished = [dict(item, conclusion="success") for item in changed]
     status, sleeps, verified, _ = merged_watch(passing, changed, finished, finished)
     assert status == "merged"
-    assert sleeps == [120]
+    assert sleeps == [15]
     assert verified == [MERGED["merge_commit"]] * 2
 
 
@@ -227,7 +227,7 @@ def test_watch_restarts_after_new_run_or_attempt(merged_watch, run_id, attempt, 
 def test_watch_retries_uncertain_recheck_even_without_visible_ci(merged_watch, code):
     status, sleeps, verified, polls = merged_watch([], MDFError("查询不完整", code=code), [], [])
     assert status == "merged"
-    assert sleeps == [120]
+    assert sleeps == [15]
     assert verified == [MERGED["merge_commit"]] * 2
     assert polls[1]["code"] == code
 
@@ -238,7 +238,7 @@ def test_watch_waits_when_a_previously_associated_run_disappears(merged_watch, i
     first = [{**checks[0], "conclusion": None}] if initially_open else checks
     status, sleeps, _, polls = merged_watch(first, [], [], checks, checks, initially_open=initially_open)
     assert status == "merged"
-    assert sleeps == [120] * (3 if initially_open else 2)
+    assert sleeps == ([15, 30, 60] if initially_open else [15, 30])
     assert sum(poll.get("code") == "forge_invalid_response" for poll in polls) == 2
 
 
@@ -510,7 +510,7 @@ def test_handled_review_only_suppresses_the_same_request(monkeypatch, tmp_path):
     result = pull_watch.watch(tmp_path, pull["source"], None, [], False, handled_reviews=["6"])
     assert result["status"] == "changes_requested"
     assert result["change_requests"] == ["6", "7"]
-    assert sleeps == [120]
+    assert sleeps == [15]
 
 
 def test_pagination_rejects_incomplete_platform_results():
@@ -558,7 +558,7 @@ def test_watch_hands_comments_to_agent_and_wakes_on_edit(monkeypatch, tmp_path, 
         return pull_watch.watch(tmp_path, pull["source"], forge, [], False, handled_comments=args, expected_head=head)
 
     def edit(seconds):
-        assert seconds == 120 and comment["body"] == "pending"
+        assert seconds == 15 and comment["body"] == "pending"
         comment.update(body="validation failed", updated_at="2026-11-28T14:26:10Z")
 
     monkeypatch.setattr(pull_watch, "sleep", edit)
@@ -571,7 +571,7 @@ def test_watch_hands_comments_to_agent_and_wakes_on_edit(monkeypatch, tmp_path, 
     changed, = second["comments"]
     assert second["status"] == "comments_updated" and changed["body"] == "validation failed"
     assert changed["version"] != old["version"]
-    assert "120" in capsys.readouterr().err
+    assert capsys.readouterr().err == ""
     with pytest.raises(MDFError) as exc:
         watch(old["version"], head="c" * 40)
     assert exc.value.code == "pull_state_changed"
@@ -682,3 +682,86 @@ def test_comment_optional_fields_preserve_edit_detection(kind, fields, timestamp
     row["body"] = "补充说明"
     edited, = pull_status.pull_status(forge, 1, [], handled_comments=handled)["comments"]
     assert edited["body"] == row["body"] and edited["version"] != comment["version"]
+
+
+def test_pending_watch_resumes_original_deadline_and_requires_renew(tmp_path, monkeypatch):
+    from mdf_core.lifecycle import pull_watch
+    from mdf_core.foundation import waiting
+
+    clock = [1000.0]
+    state_path = tmp_path / "checkpoint.json"
+    monkeypatch.setattr(waiting.time, "time", lambda: clock[0])
+    pull = dict(MERGED, state="open")
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
+    calls = []
+    def snapshot(forge, number, origins, known, comments, head):
+        calls.append((number, head, set(known)))
+        return {"pull_request": pull, "change_requests": [], "conflicts": False,
+                "checks": [{"kind": "workflow", "id": 17, "conclusion": None}]}
+    monkeypatch.setattr(pull_watch, "pull_status", snapshot)
+    def interrupt(delay):
+        clock[0] += delay
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pull_watch, "sleep", interrupt)
+    def watch(**kw):
+        return pull_watch.watch(tmp_path, pull["source"], None, [], False,
+                                timeout=300, checkpoint=state_path, **kw)
+    with pytest.raises(KeyboardInterrupt):
+        watch()
+    clock[0] = 1299
+    monkeypatch.setattr(pull_watch, "sleep", lambda delay: clock.__setitem__(0, clock[0] + delay))
+    result = watch()
+    assert result["status"] == "wait_timeout" and clock[0] == 1300
+    assert calls[-1] == (pull["id"], pull["head"], {("workflow", None, 17)})
+    count = len(calls)
+    assert watch()["status"] == "wait_timeout" and len(calls) == count
+    pull["state"] = "closed"
+    assert watch(renew=True)["status"] == "closed_without_merge"
+
+def test_watch_stops_after_three_consecutive_query_failures(tmp_path, monkeypatch):
+    pull = dict(MERGED, state="open")
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
+    delays = []
+    monkeypatch.setattr(pull_watch, "sleep", delays.append)
+    def unavailable(*args):
+        raise MDFError("查询失败", code="forge_failed")
+    monkeypatch.setattr(pull_watch, "pull_status", unavailable)
+    result = pull_watch.watch(tmp_path, pull["source"], None, [], False)
+    assert result["status"] == "query_failed" and delays == [15, 30]
+    assert result["number"] == pull["id"] and result["error"] == "查询失败"
+
+
+def test_prior_attempt_cannot_complete_resumed_watch(tmp_path, monkeypatch):
+    pull = dict(MERGED)
+    checkpoint = tmp_path / "watch.json"
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
+    attempt = [2]
+    def snapshot(*args):
+        return {"pull_request": pull, "checks": [{"kind": "workflow", "id": 8, "attempt": attempt[0],
+                "conclusion": "success" if attempt[0] == 1 else None}]}
+    monkeypatch.setattr(pull_watch, "pull_status", snapshot)
+    def interrupt(_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pull_watch, "sleep", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        pull_watch.watch(tmp_path, pull["source"], None, [], False, checkpoint=checkpoint)
+    attempt[0] = 1
+    monkeypatch.setattr(pull_watch, "sleep", lambda delay: None)
+    assert pull_watch.watch(tmp_path, pull["source"], None, [], False, checkpoint=checkpoint)["status"] == "query_failed"
+
+
+def test_remaining_budget_reaches_git_and_platform_subprocesses(monkeypatch, tmp_path):
+    from mdf_core.foundation import waiting
+    from mdf_core.integrations.forge import Forge
+    from mdf_core.workspace.merge_policy import git
+    import subprocess
+    def stalled(command, **kwargs):
+        assert 0 < kwargs["timeout"] <= 2
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+    monkeypatch.setattr(subprocess, "run", stalled)
+    forge = Forge(tmp_path, {"provider": "gitlab", "project": "test/project", "host": "git.example"})
+    with waiting.until(waiting.time.time() + 2):
+        with pytest.raises(waiting.WaitExpired):
+            forge.get(1)
+        with pytest.raises(waiting.WaitExpired):
+            git(tmp_path, "fetch", "origin")

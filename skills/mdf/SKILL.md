@@ -250,7 +250,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - 以下调用均由选择树路由：
   - `$mdf bug <action>`、`$mdf prp <action>`、`$mdf jot promote`；
   - `$mdf init migrate`、`$mdf help <intent>`、`$mdf to <target>` 与 `$mdf integrate`。
-  - integrate 的 init、peer、send、poll、listen、status 不是独立 intent。
+  - integrate 的 init、peer、send、poll、received、listen、status 不是独立 intent。
 - 这些内部材料不是独立 Skill。
 - CLI 形式为 `python3 "$MDF_ROOT/scripts/mdf.py" <command>`；command 与用户 intent 不要求一一对应。
 - CLI 统一解析目标 Git 根，不假设当前目录就是目标仓库。

@@ -6,6 +6,7 @@ import secrets
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from mdf_core.foundation.errors import MDFError
@@ -94,16 +95,6 @@ def render_message(message: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def next_pending(root: Path) -> dict[str, Any] | None:
-    seen = read_seen(root)
-    inbox = root / "inbox"
-    for path in sorted(inbox.glob("*.yaml")):
-        message = read_yaml(path)
-        if str(message.get("id") or "") not in seen:
-            return message
-    return None
-
-
 def pending_count(root: Path) -> int:
     seen = read_seen(root)
     return sum(
@@ -134,6 +125,13 @@ def read_peers(root: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _write_config(path, text):
+    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+        stream.write(text)
+        temp = Path(stream.name)
+    temp.replace(path)
+
+
 def write_peers(root: Path, peers: dict[str, Any]) -> None:
     lines: list[str] = []
     for name in sorted(peers):
@@ -146,12 +144,12 @@ def write_peers(root: Path, peers: dict[str, Any]) -> None:
             lines.append(f"  url: {yaml_quote(str(record['url']))}")
         lines.append(f"  token: {yaml_quote(str(record.get('token') or ''))}")
     text = "\n".join(lines) + ("\n" if lines else "")
-    (root / "peers.yaml").write_text(text, encoding="utf-8")
+    _write_config(root / "peers.yaml", text)
 
 
 def write_session(repo: Path, token: str, listen: str) -> None:
     text = f"token: {yaml_quote(token)}\nlisten: {yaml_quote(listen)}\n"
-    (repo / DIR_NAME / "session.yaml").write_text(text, encoding="utf-8")
+    _write_config(repo / DIR_NAME / "session.yaml", text)
 
 
 def read_yaml(path: Path) -> dict[str, Any]:

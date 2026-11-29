@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
@@ -9,11 +10,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from mdf_core.foundation import waiting
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.integrations.integrate_http import Handler
 from mdf_core.integrations.integrate_store import (
@@ -23,8 +26,8 @@ from mdf_core.integrations.integrate_store import (
     format_channel_entry,
     mark_seen,
     new_id,
-    next_pending,
     now_stamp,
+    read_seen,
     pending_count,
     read_peers,
     read_yaml,
@@ -49,16 +52,27 @@ def command_integrate(args: Any) -> None:
     repo = repo_path(args.repo)
     require_git_root(repo)
     action = args.action
+    if action != "poll" and (args.renew or args.wait is not None or args.timeout is not None):
+        raise MDFError("--renew、--wait 和 --timeout 仅用于 poll", code="invalid_arguments")
+    if args.id is not None and action != "received":
+        raise MDFError("--id 仅用于 received", code="invalid_arguments")
     if action == "init":
         emit(_init(repo))
     elif action == "peer":
         emit(_peer(repo, args))
     elif action == "send":
         print(format_channel_entry("out", _send(repo, args)), end="", flush=True)
+    elif action == "received":
+        root = _root(repo)
+        mid = args.id or ""
+        if not re.fullmatch(r"[0-9]{13}-[0-9a-f]{8}", mid) or not (root / "inbox" / f"{mid}.yaml").is_file():
+            raise MDFError("需要已交付的本地消息 ID", code="bad_message")
+        mark_seen(root, mid)
+        emit({"ok": True, "received": mid})
     elif action == "poll":
         try:
             wait = _WAIT_LOG if args.wait is None else args.wait
-            _poll(repo, args.timeout, wait)
+            _poll(repo, args.timeout, wait, args.renew)
         except KeyboardInterrupt:
             return
     elif action == "listen":
@@ -262,7 +276,7 @@ def _deliver_http(peer: dict[str, Any], message: dict[str, Any]) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=min(30, waiting.remaining() or 30)) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         try:
@@ -276,8 +290,9 @@ def _deliver_http(peer: dict[str, Any], message: dict[str, Any]) -> None:
             ) from exc
         finally:
             exc.close()
-    except urllib.error.URLError as exc:
-        raise MDFError(f"无法连接对端：{exc.reason}", code="peer_unreachable") from exc
+    except (OSError, HTTPException) as exc:
+        waiting.remaining()
+        raise MDFError(f"无法连接对端：{exc}", code="peer_unreachable") from exc
     try:
         body = json.loads(raw.decode("utf-8"))
     except json.JSONDecodeError as exc:
@@ -286,44 +301,88 @@ def _deliver_http(peer: dict[str, Any], message: dict[str, Any]) -> None:
         raise MDFError("对端未确认写入", code="bad_response")
 
 
-_POLL_SLEEP = 0.05
 _WAIT_LOG = 60.0
 
 
-def _heartbeat_peers(repo: Path) -> None:
-    peers = read_peers(_root(repo))
-    for name, peer in peers.items():
-        if not isinstance(peer, dict):
-            continue
-        message = _compose(repo, "heartbeat", name)
-        try:
-            _deliver(peer, message)
-        except MDFError:
-            continue
-        print(format_channel_entry("out", message), end="", flush=True)
+def _peer_token(peer):
+    if peer.get("token") or peer["transport"] == "http":
+        return peer.get("token", "")
+    session = Path(peer["path"]) / DIR_NAME / "session.yaml"
+    return read_yaml(session).get("token", "") if session.is_file() else ""
 
 
-def _poll(repo: Path, timeout: float | None, wait: float = _WAIT_LOG) -> None:
+def _poll(repo, timeout, interval, renew):
     root = _root(repo)
-    deadline = None if timeout is None else time.monotonic() + timeout
-    last_wait = 0.0
-    interval = _WAIT_LOG if wait <= 0 else wait
+    interval = waiting.duration(interval)
+    timeout = waiting.duration(waiting.DEFAULT_TIMEOUT if timeout is None else timeout)
+    checkpoint = root / "poll.json"
+    with waiting.file_lock(root / "poll.lock", "本侧已有 poll 在运行", "watch_busy"):
+        state = waiting.load_wait(checkpoint)
+        now = time.time()
+        if renew and (not state or state["deadline"] > now):
+            raise MDFError("仅可对已超时的等待授权续等", code="invalid_arguments")
+        if not state or renew:
+            state.update(deadline=now + timeout)
+            waiting.save_wait(checkpoint, state)
+        try:
+            with waiting.until(state["deadline"]):
+                _receive_events(repo, root, checkpoint, state, interval)
+        except waiting.WaitExpired:
+            print(f"通道等待超时，恢复记录：{checkpoint}", flush=True)
+
+
+def _receive_events(repo, root, checkpoint, state, interval):
+    consumed = read_seen(root)
+    last_contact = state.setdefault("last_contact", {})
+    alerted = set()
+    next_heartbeat = 0
+    peers = {}
+    delay = 0.05
     while True:
-        now = time.monotonic()
-        if deadline is not None and now >= deadline:
-            print(f"{now_stamp()}  超时\n", end="", flush=True)
-            return
-        message = next_pending(root)
-        if message is not None:
-            mark_seen(root, str(message["id"]))
-            print(format_channel_entry("in", message), end="", flush=True)
-            continue
-        if last_wait == 0.0 or now - last_wait >= interval:
-            print(format_channel_entry("wait"), end="", flush=True)
-            if last_wait != 0.0:
-                _heartbeat_peers(repo)
-            last_wait = now
-        time.sleep(_POLL_SLEEP)
+        waiting.remaining()
+        now = time.time()
+        if now >= next_heartbeat:
+            peers = read_peers(root)
+            for name, peer in peers.items():
+                token = _peer_token(peer)
+                if not token:
+                    continue
+                session_id = hashlib.sha256(token.encode()).hexdigest()
+                if name not in last_contact or last_contact[name]["session"] != session_id:
+                    last_contact[name] = {"session": session_id, "at": now}
+                    alerted.discard(name)
+                if next_heartbeat:
+                    try:
+                        _deliver(peer, _compose(repo, "heartbeat", name))
+                    except MDFError:
+                        pass
+            next_heartbeat = now + interval
+            waiting.save_wait(checkpoint, state)
+        for path in sorted((root / "inbox").glob("*.yaml")):
+            if path.stem in consumed:
+                continue
+            waiting.remaining()
+            message = read_yaml(path)
+            if message["kind"] == "heartbeat":
+                arrived = path.stat().st_mtime
+                session_id = hashlib.sha256(message["token"].encode()).hexdigest()
+                for name, contact in last_contact.items():
+                    if name in peers and session_id == contact["session"]:
+                        contact["at"] = max(contact["at"], arrived)
+                        if now - contact["at"] < 3 * interval:
+                            alerted.discard(name)
+                waiting.save_wait(checkpoint, state)
+                mark_seen(root, path.stem)
+            else:
+                print(format_channel_entry("in", message), end="", flush=True)
+            consumed.add(path.stem)
+            delay = 0.05
+        for name, contact in last_contact.items():
+            if name in peers and name not in alerted and now - contact["at"] >= 3 * interval:
+                print(f"通道失联：{name}；连续三个周期未收到 heartbeat", flush=True)
+                alerted.add(name)
+        time.sleep(min(delay, max(0, next_heartbeat - time.time()), waiting.remaining()))
+        delay = min(1, delay * 2)
 
 
 def _listen(repo: Path, bind: str) -> None:

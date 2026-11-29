@@ -1,10 +1,10 @@
 """通过已登录的 gh/glab 调用同仓 PR/MR API。"""
 import json
 import re
-import subprocess
 from urllib.parse import quote, urlencode, urlsplit
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.foundation.waiting import run_probe
 from mdf_core.workspace.merge_policy import git
 
 
@@ -42,7 +42,7 @@ class Forge:
         if body is not None:
             command += ["--input", "-"]
         try:
-            result = subprocess.run(command, cwd=self.repo, input=json.dumps(body) if body is not None else None,
+            result = run_probe(command, cwd=self.repo, input=json.dumps(body) if body is not None else None,
                                     text=True, capture_output=True, check=False)
         except OSError as exc:
             raise MDFError("请安装并登录 gh/glab", code="forge_unavailable") from exc

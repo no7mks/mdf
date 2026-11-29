@@ -1,9 +1,9 @@
 """用平台 PR/MR 与 Git refs 执行提交、合并核验与清理。"""
 from contextlib import contextmanager
 import json
-import os
 import re
 
+from mdf_core.foundation.waiting import file_lock
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.integrations.forge import Forge, origin
 from mdf_core.lifecycle.roster import resolve_roster, role_branches
@@ -185,21 +185,7 @@ def finish_lock(repo):
     """锁住同一 Git common dir 的 PR 收口；进程退出时由 OS 自动释放。"""
     from mdf_core.workspace.squash import common_dir
     path = common_dir(repo) / "mdf/.finish.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                if path.stat().st_size == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise MDFError("另一个 PR、sync 或 pm 操作正在使用此仓库，请稍后重试", code="finish_busy") from exc
+    with file_lock(path, "另一个 PR、sync 或 pm 操作正在使用此仓库，请稍后重试", "finish_busy"):
         yield
 
 

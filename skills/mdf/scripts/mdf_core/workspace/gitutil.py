@@ -6,6 +6,7 @@ from threading import Lock
 from typing import Any
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.foundation.waiting import run_probe
 from mdf_core.foundation.paths import relative
 from mdf_core.foundation.textutil import slugify, stable_semver
 
@@ -13,7 +14,7 @@ from mdf_core.foundation.textutil import slugify, stable_semver
 def run(
     args: list[str], *, cwd: Path, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    completed = subprocess.run(
+    completed = run_probe(
         args,
         cwd=cwd,
         text=True,

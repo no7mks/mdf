@@ -392,7 +392,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
 - deliver 的 until 排除 integrate 时在委托前返回截止点与当前 resume 位置，不打开通道或启动 poll。
 - 同 worktree 不打开消息通道。跨 worktree 从其步骤 2 打开通道。
 - 从其步骤 2 起强制 Goal。Goal 完成前，用户没让你停，永远不许停下来。
-- 跨 worktree 等待对端按 15、30、45、60 秒输出正在等什么，不得只盯 `waiting`。
+- 跨 worktree 阻塞等业务消息；正常 heartbeat 静默，通道失联或确认互等时报告。
 - 跨 worktree 本侧只 poll 本侧 `--repo`；对端 inbox 由对端自己的 agent 消费。
 - 独立调用：integrate 结束后本 intent 结束。
 - deliver 内部委托：integrate 结束后返回调用方。

@@ -13,8 +13,10 @@
   - 返回 `merged`、`closed_without_merge`、`changes_requested`、`ci_failed`、`merge_conflict` 或 `comments_updated`，附平台快照。
   - `--head` 固定已确认的源 SHA。省略时取初始平台 head，轮询期间变化返回 `pull_state_changed`。
   - `comments` 含各作者的未处理评论版本，包括正文、作者和链接。Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
-  - head 变化的错误详情保留 `expected_head`、当前 PR/MR 和评论。等待进度写 stderr，stdout 保留最终 JSON。
+  - head 变化的错误详情保留 `expected_head`、当前 PR/MR 和评论。等待过程静默，stdout 返回结果。
   - 每次轮询快照写入该次 CLI 日志目录的 `polls.jsonl`。
+  - --timeout 指定总秒数（默认 3600）。中断续接保留原截止时间，到期返回 wait_timeout，用户授权后用 --renew 续等。
+  - 连续三次查询失败返回 query_failed。恢复记录位于 Git common dir 的 mdf/pr-watch/。
   - `--origin-run <id>` 补充已确认的发起 PR/MR 或执行 merge 的 run/pipeline ID，可重复传入。允许 skipped 或 neutral 时使用 `--allow-skipped`。
   - `--handled-review <id>` 可重复传入已完成返工的 `change_requests` ID。平台 review 状态仍保留在快照。
   - `merged` 表示通过 Git 合并核验和关联 CI 即时复查。随后用 `pr` 确认交付现场并交接 close-out。

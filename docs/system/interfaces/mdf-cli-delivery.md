@@ -271,17 +271,18 @@ python3 skills/mdf/scripts/mdf.py integrate status --repo /path/to/repository
 | `peer` | `--target` 接受绝对路径、`http://host:port`，或本仓 worktree 的分支名 |
 | `send` | 省略 `--kind` 时种类为 `send`；本机 path 对端把消息原子写入对方 inbox |
 | `listen` | 默认绑 `127.0.0.1:8765`，只接受 POST，把请求落成 inbox 文件后返回已写入 |
-| `poll` | 常驻，只读本侧 inbox；stdout 打可读行，见下 |
+| `poll` | 有界等待本侧 inbox；stdout 打可读行，见下 |
 
 - `listen` 鉴权：`ping` 不校验 token，其余种类的 `auth` 必须等于本侧 token。
   - listen 保持服务，收到 `end` 不退出。
 - `poll` / `send` 的 stdout：时间、谁发给谁、kind，正文单独成行。
-  - poll 启动即「等待」，约每 1 分钟再打一次并向已登记对端发 `heartbeat`。
+  - 空 inbox 与正常 heartbeat 静默。连续三个周期缺少对端 heartbeat 时提示通道失联。
+  - 用 integrate received --repo <本侧> --id <消息ID> 确认处理结果，中断恢复时重放未确认业务消息。
   - send 打印「发出」。
   - 一个进程只 poll 本侧 `--repo` 的 inbox；不得同时 poll 对端。
-  - `--timeout` / `--wait` 仅测试：到期打印「超时」；`--wait` 改等待/心跳间隔。
+  - --timeout 和 --wait 分别指定总时限与心跳周期（秒），默认 3600 和 60。总超时后由用户授权 --renew。
 - `courtesy` / `ack` / `heartbeat` 可空正文；`ack` 必须带 `--reply-to`。
-- 自动 heartbeat 后，Agent 通过 `send` 执行 [双方状态确认](../../../skills/mdf/references/integration-heartbeat.md)。
+- 业务消息确认互等时，Agent 提示主导方，见[互等处理](../../../skills/mdf/references/integration-heartbeat.md)。
 - `bug-request` 需要 `--observed`、`--expected`、`--repro`、`--impact`。
 - 监听不创建 Bug，也不解释 `send` 正文。
 
