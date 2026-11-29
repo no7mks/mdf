@@ -433,3 +433,32 @@ def test_healthy_channel_is_silent_until_business_message(tmp_path, python_exe):
     finally:
         for proc in pollers:
             _stop(proc)
+
+
+def test_explicit_new_round_starts_fresh_without_resetting_active_poll(tmp_path, python_exe):
+    repo = _repo(tmp_path, "rounds")
+    def invoke(action, *args):
+        return mdf(python_exe, "integrate", action, "--repo", str(repo), *args)
+    token = payload(invoke("init"))["token"]
+    assert_ok(invoke("poll", "--timeout", "0.1"))
+    checkpoint = repo / ".integration/poll.json"
+    expired = json.loads(checkpoint.read_text())["deadline"]
+    assert payload(invoke("init"))["token"] == token
+    assert_ok(invoke("poll", "--timeout", "20"))
+    assert json.loads(checkpoint.read_text())["deadline"] == expired
+    assert payload(invoke("init", "--new-round"))["token"] == token
+    assert not checkpoint.exists()
+    proc = _poll_proc(python_exe, repo, "--timeout", "30")
+    try:
+        deadline = time.monotonic() + 5
+        while not checkpoint.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        active = json.loads(checkpoint.read_text())["deadline"]
+        busy = invoke("init", "--new-round")
+        assert busy.returncode != 0 and "watch_busy" in busy.stderr
+        assert json.loads(checkpoint.read_text())["deadline"] == active > expired
+        assert proc.poll() is None
+    finally:
+        _stop(proc)
+    assert "invalid_arguments" in invoke("poll", "--wait", "0").stderr

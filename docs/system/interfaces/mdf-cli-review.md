@@ -15,7 +15,8 @@
   - `comments` 含各作者的未处理评论版本，包括正文、作者和链接。Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
   - head 变化的错误详情保留 `expected_head`、当前 PR/MR 和评论。等待过程静默，stdout 返回结果。
   - 每次轮询快照写入该次 CLI 日志目录的 `polls.jsonl`。
-  - --timeout 指定总秒数（默认 3600）。中断续接保留原截止时间，到期返回 wait_timeout，用户授权后用 --renew 续等。
+  - `--timeout` 指定总秒数（默认 3600）。中断续接保留原截止时间，到期返回 `wait_timeout`，用户授权后用 `--renew` 续等。
+  - `comments_updated` 暂停等待计时；评论处理后保留关联 CI 证据，继续使用剩余预算。
   - 连续三次查询失败返回 query_failed。恢复记录位于 Git common dir 的 mdf/pr-watch/。
   - `--origin-run <id>` 补充已确认的发起 PR/MR 或执行 merge 的 run/pipeline ID，可重复传入。允许 skipped 或 neutral 时使用 `--allow-skipped`。
   - `--handled-review <id>` 可重复传入已完成返工的 `change_requests` ID。平台 review 状态仍保留在快照。

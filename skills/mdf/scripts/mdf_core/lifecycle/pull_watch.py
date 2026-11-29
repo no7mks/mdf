@@ -40,6 +40,9 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
         raise MDFError("续接的 PR/MR 或 head 与原等待不符", code="pull_state_changed")
     if expected_head is not None and re.fullmatch(r"[0-9a-f]{40}", expected_head) is None:
         raise MDFError("--head 需要完整 commit SHA", code="invalid_arguments")
+    # 评论交接只暂停外部等待。重新进入时仍使用同一份 CI 证据与剩余预算。
+    if "remaining_on_handoff" in state:
+        state["deadline"] = now + state.pop("remaining_on_handoff")
     if renew and (not state or state["deadline"] > now):
         raise MDFError("仅可对已超时的等待授权续等", code="invalid_arguments")
     if not state or renew:
@@ -54,7 +57,6 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
     try:
         with waiting.until(state["deadline"]):
             result = _watch(repo, source, forge, report, checkpoint, state)
-            waiting.remaining()
     except waiting.WaitExpired:
         if report is not None and not state.get("timeout_reported"):
             record_poll(report, {"status": "wait_timeout", "deadline": state["deadline"], "last": state.get("last")})
@@ -66,7 +68,10 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
                 "deadline": state["deadline"], "last": state.get("last"), "log": state.get("log"),
                 "associated_runs": state.get("runs", []), "origin_runs": state["origins"],
                 "error": state.get("error")}
-    if checkpoint is not None and result["status"] != "comments_updated":
+    if result["status"] == "comments_updated":
+        state["remaining_on_handoff"] = max(0, state["deadline"] - waiting.time.time())
+        waiting.save_wait(checkpoint, state)
+    elif checkpoint is not None:
         checkpoint.unlink(missing_ok=True)
     return result
 

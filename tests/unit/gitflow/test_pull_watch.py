@@ -765,3 +765,52 @@ def test_remaining_budget_reaches_git_and_platform_subprocesses(monkeypatch, tmp
             forge.get(1)
         with pytest.raises(waiting.WaitExpired):
             git(tmp_path, "fetch", "origin")
+
+
+def test_comment_handoff_preserves_unused_budget_and_observed_run(tmp_path, monkeypatch):
+    from mdf_core.foundation import waiting
+
+    clock = [1000.0]
+    monkeypatch.setattr(waiting.time, "time", lambda: clock[0])
+    pull = dict(MERGED, state="open")
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
+    calls = []
+    run = {"kind": "workflow", "id": 19, "attempt": 2, "conclusion": None}
+    def snapshot(forge, number, origins, known, comments, head):
+        calls.append((number, head, set(known), set(comments)))
+        clock[0] += 2
+        pending = [] if comments else [{"version": "v1"}]
+        return {"pull_request": pull, "checks": [run], "comments": pending, "conflicts": False, "change_requests": []}
+    monkeypatch.setattr(pull_watch, "pull_status", snapshot)
+    delays = []
+    def advance(delay):
+        delays.append(delay)
+        clock[0] += delay
+    monkeypatch.setattr(pull_watch, "sleep", advance)
+    def watch(**options):
+        return pull_watch.watch(tmp_path, pull["source"], None, [], False, timeout=10,
+                                checkpoint=tmp_path / "watch.json", **options)
+    assert watch()["status"] == "comments_updated"
+    clock[0] = 1200
+    with pytest.raises(MDFError, match="仅可对已超时"):
+        watch(renew=True)
+    result = watch(handled_comments=["v1"])
+    assert result["status"] == "wait_timeout" and result["deadline"] == 1208
+    assert calls[-1] == (pull["id"], pull["head"], {("workflow", None, 19)}, {"v1"})
+    assert result["associated_runs"][0]["attempt"] == 2
+    assert delays == [6]
+
+
+def test_confirmed_merge_at_deadline_is_reported(tmp_path, monkeypatch):
+    from mdf_core.foundation import waiting
+
+    clock = [1000]
+    monkeypatch.setattr(waiting.time, "time", lambda: clock[0])
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (MERGED, MERGED["target"]))
+    def snapshot(*args):
+        clock[0] += 1
+        return {"pull_request": MERGED, "checks": []}
+    monkeypatch.setattr(pull_watch, "pull_status", snapshot)
+    monkeypatch.setattr(pull_watch, "git", lambda *args: None)
+    monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: None)
+    assert pull_watch.watch(tmp_path, MERGED["source"], None, [], False, timeout=2)["status"] == "merged"

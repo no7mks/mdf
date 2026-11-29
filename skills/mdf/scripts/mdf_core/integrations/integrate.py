@@ -52,12 +52,21 @@ def command_integrate(args: Any) -> None:
     repo = repo_path(args.repo)
     require_git_root(repo)
     action = args.action
+    if args.new_round and action != "init":
+        raise MDFError("--new-round 仅用于 init", code="invalid_arguments")
     if action != "poll" and (args.renew or args.wait is not None or args.timeout is not None):
         raise MDFError("--renew、--wait 和 --timeout 仅用于 poll", code="invalid_arguments")
     if args.id is not None and action != "received":
         raise MDFError("--id 仅用于 received", code="invalid_arguments")
     if action == "init":
-        emit(_init(repo))
+        if args.new_round:
+            root = repo / DIR_NAME
+            with waiting.file_lock(root / "poll.lock", "本侧已有 poll 在运行", "watch_busy"):
+                result = _init(repo)
+                (root / "poll.json").unlink(missing_ok=True)
+        else:
+            result = _init(repo)
+        emit(result)
     elif action == "peer":
         emit(_peer(repo, args))
     elif action == "send":

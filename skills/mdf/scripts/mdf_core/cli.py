@@ -503,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     integrate.add_argument("--repro")
     integrate.add_argument("--impact")
     integrate.add_argument("--timeout", type=float)
+    integrate.add_argument("--new-round", action="store_true", help="init：开始另一次独立联调")
     integrate.add_argument("--renew", action="store_true")
     integrate.add_argument("--id")
     integrate.add_argument("--wait", type=float)

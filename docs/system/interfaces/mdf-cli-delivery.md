@@ -277,10 +277,13 @@ python3 skills/mdf/scripts/mdf.py integrate status --repo /path/to/repository
   - listen 保持服务，收到 `end` 不退出。
 - `poll` / `send` 的 stdout：时间、谁发给谁、kind，正文单独成行。
   - 空 inbox 与正常 heartbeat 静默。连续三个周期缺少对端 heartbeat 时提示通道失联。
-  - 用 integrate received --repo <本侧> --id <消息ID> 确认处理结果，中断恢复时重放未确认业务消息。
+  - 用 `integrate received --repo <本侧> --id <消息ID>` 确认处理结果，中断恢复时重放未确认业务消息。
   - send 打印「发出」。
   - 一个进程只 poll 本侧 `--repo` 的 inbox；不得同时 poll 对端。
-  - --timeout 和 --wait 分别指定总时限与心跳周期（秒），默认 3600 和 60。总超时后由用户授权 --renew。
+  - `--timeout` 指定新预算的秒数，默认 3600。恢复时沿用原截止时间，总超时后由用户授权 `--renew`。
+  - `--wait` 指定 heartbeat 周期（秒），省略为 60。显式传值必须是有限正数；`--wait 0` 返回 `invalid_arguments`。
+- 开始独立联调时用 `integrate init --new-round` 清除上一轮等待记录；活跃 poll 持锁时返回 `watch_busy`。
+  普通 `init` 可用于续办。两种入口都保留 token、inbox 和消息确认记录。
 - `courtesy` / `ack` / `heartbeat` 可空正文；`ack` 必须带 `--reply-to`。
 - 业务消息确认互等时，Agent 提示主导方，见[互等处理](../../../skills/mdf/references/integration-heartbeat.md)。
 - `bug-request` 需要 `--observed`、`--expected`、`--repro`、`--impact`。

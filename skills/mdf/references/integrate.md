@@ -129,7 +129,9 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 - 跨 worktree：缺少 `.integration/session.yaml` 时运行 `integrate init --repo "$REPO_ROOT"`。
   - 它创建 inbox，写入本侧 token，并在仓库根 `.gitignore` 加入 `.integration/`。
   - 该行可以提交；目录内容不提交。
-- 已有 session 时 init 保留 token。
+- 续办时普通 `init` 保留 token 和原等待记录。上一场联调已结束、开始独立联调时，使用 `integrate init --new-round --repo "$REPO_ROOT"`。
+  - 新一轮保留通道和未确认消息，以新的等待预算启动；原 poll 仍运行时返回 `watch_busy`。
+  - 用户启动另一场独立联调且上一场已收口时，通过原句柄停掉旧的本侧 poll，再开始新一轮。中断续办仍接回原等待。
 - init 完成后立即创建 Goal；本次 integrate 只创建一次，续办不重建。
   - 同 worktree 不 init，直接创建 Goal。
   - 内部委托已有同一交付的外层 Goal 时复用它，不新建；只回报联调完成，不置外层 complete。
@@ -156,7 +158,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
     - 只启动、只读取本侧 `--repo` 的 poll；对端 inbox 由对端自己的 agent 消费。
     - ❌ 不得再启动对端 worktree 的 poll。
       两边同时读同一份 inbox 会拆走消息，通道没有意义。
-  - 📌 全局规则：Agent 不得主动停止 poll。任一步中 poll 或 listen 进程退出，
+  - 📌 全局规则：Agent 不得主动停止 poll。用户明确切换到新一轮时按上方规则交接。任一步中 poll 或 listen 进程退出，
     意外退出留在当前步，恢复同一等待。总超时报告后等用户决定是否续等。
   - listen 或 poll 占住前台、无法 `send` 时停止。本侧进入停止前，二者保持运行。
 
@@ -273,10 +275,11 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 - `integrate poll --repo "$REPO_ROOT"`：在本轮截止时间内运行。stdout 只打可读行。
   - 空 inbox 与正常 heartbeat 均无输出；后台 poll 在 Agent 工作时继续发送 heartbeat。
   - 取出 inbox 消息时打印「收到」：时间、谁发给谁、kind、id 与 reply_to，正文单独成行。
-  - 收到消息、步骤结束、收口完成都不是停止理由。处理业务消息后执行 integrate received --repo <本侧> --id <消息ID>。
+  - 收到消息、步骤结束、收口完成都不是停止理由。处理业务消息后执行 `integrate received --repo <本侧> --id <消息ID>`。
   - 未确认消息在进程恢复后按 ID 重放；先核对已产生的业务结果，避免重复回复或写入。
 - `integrate send` 的 stdout 同样打印「发出」行，正文单独成行。
-- `--timeout` 指定总秒数，默认 3600；--wait 指定 heartbeat 秒数，默认 60。到期报告并等用户授权 --renew。
+- `--timeout` 指定新预算的总秒数，默认 3600。恢复本轮时沿用原截止时间；到期报告并等用户授权 `--renew`。
+- `--wait` 指定 heartbeat 周期（秒），省略为 60。显式传值必须是有限正数；`--wait 0` 返回 `invalid_arguments`。
 - `integrate listen`：只把 POST 原子写入本机 inbox 并返回已写入。
   - `ping` 不校验 token；其余种类的 `auth` 必须等于本侧 session token。
   - 进程保持服务，`end` 不使它退出。
