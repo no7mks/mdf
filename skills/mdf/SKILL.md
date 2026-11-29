@@ -183,9 +183,9 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - `--output <path>`：把经校验的 JSON 结论再写入文件；没有该参数则不写文件。
 - start、design、deliver、交付模式的 code-review 可带下列参数，由对应 intent 解析并写入 roster：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
+  - `--write-tests-model`、`--implement-model`、`--code-review-model`。
   - `--*-model` 值为口语描述，可点名一个或多个模型。
-  - `--design-model` 只用于 design 的 Baseline subagent（start、design、deliver 可带）。
+- 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
 - fact audit 共用核见 `references/fact-audit.md`。不强制 clean。可带：
   - `--against <commit>`：覆盖左端点，与当前工作区比较；
   - `--quick`：只跳过 LLM（仅与 against 组合）；

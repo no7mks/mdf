@@ -196,7 +196,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 | `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` | 每个 `--*-model` 后跟一个 token |
 
 - 尚未 start 时把 `--roster` 转交给 start；已有交付再带 `--roster` 则停止。
-- 委托 start、design、code-review 时原样转交细项。`--design-model` 只转交给 start 和 design。
+- 按受托 intent 接受的参数原样转交细项。`--design-model` 只转交给 start 和 design。
 - `--manual` 与 target 互斥；已有交付仅当 `manual: true` 时允许沿用该参数，否则停止。
 - 省略 target 时不在此步选型，继续上方既有锁定规则。
 

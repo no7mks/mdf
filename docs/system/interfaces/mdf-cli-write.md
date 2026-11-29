@@ -204,7 +204,7 @@ roster 参数：
 - `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` 各为一句可选口语描述。
   - 可点名一个或多个模型，按 intent 写入 `roster.models`；省略某 flag 则不写该键。
   - 含空格时整句作为一个 token。
-- 这些参数对应 start/design/deliver/code-review 的 intent 参数，由 Agent 传入本命令冻结。
+- Agent 将 start intent 确认的参数传入本命令冻结。各 intent 接受的参数见[交付契约](../../../skills/mdf/references/delivery-contract.md#intent-参数与-models)。
 
 Git config 与材料：
 

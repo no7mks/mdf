@@ -177,9 +177,9 @@ code-review 支持 feature、bugfix、hotfix、release 和 adhoc。dirty 照常�
 - `$mdf start` / `deliver` 可带 `--roster`（solo / min-tdd / competing-pair / coop-pair）。
 - `$mdf start` / `design` / `deliver` / `code-review` 可带以下参数：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`。
-  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`；
+  - `--write-tests-model`、`--implement-model`、`--code-review-model`；
     值为口语描述，可点名一个或多个模型。
-  - `--design-model` 只用于 design 的 Baseline subagent（start、design、deliver 可带）。
+- 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
 
 fact audit 共用核：`resolve-base → diff → must-cover → stale → uncovered → [LLM] → output`。
 见 [Fact Audit](skills/mdf/references/fact-audit.md)。不强制 clean。

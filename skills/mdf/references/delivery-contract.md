@@ -243,13 +243,12 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
   已 start 后再带 `--roster` 停止。
 - `$mdf start`、`$mdf design`、`$mdf deliver`、`$mdf code-review` 可带下列参数：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`。
-  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
-  - `--design-model` 只用于 design 的 Baseline subagent，不用于 converge；
-    start、design、deliver 可带，code-review 不带。
+  - `--write-tests-model`、`--implement-model`、`--code-review-model`。
+- 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
 - 这些是 intent 参数，不是独立 intent。start 冻结；之后由 Agent 调用 `delivery roster` 写入。
 - qa/dev strategy 在 design **完成后**锁定（看 objectives 勾选，不靠 stage gate）。
 - review_strategy 与 `models.code-review` 可在 code-review 覆盖。
-- deliver 把 strategy / models 转交给 start、design、code-review；`--roster` 只转交 start。
+- deliver 按受托 intent 接受的参数转交 strategy / models。`--roster` 只转交 start。
 - 未知 `--` token 停止询问。
 
 models 取值：
