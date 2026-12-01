@@ -271,8 +271,8 @@ gitflow 的规划写入共用一个 `planning` 分支与 worktree。
 - 初始化和发布合并按专门流程执行；只读操作不受写入分支限制。
 - 材料自 start 起位于 `changes/unreleased/<slug>/`。
   - CHANGE.md 在同级目录于交付完成时补齐，再随版本归档。
-  - Gitflow 前留存详细 HTML 设计与开发总结，记录完整交付过程、决策、偏差与证据。
-    格式见 [HTML 工作材料](skills/mdf/references/html-materials.md)。
+  - Gitflow 前留存详细 Markdown 设计与开发总结，记录完整交付过程、决策、偏差与证据。
+    格式见 [交付总结](skills/mdf/references/delivery-summary.md)。
 
 ### 契约与初始化
 

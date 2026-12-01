@@ -30,7 +30,7 @@ def test_close_out_materials_without_embedded_verify_or_fact():
     prepare = workflow("consolidate")
     assert "材料收敛由 consolidate 完成" in finish
     assert "verify --scope" not in finish
-    for term in ("CHANGE.md", "HTML 总结", "PRP", "Bug", "release-closeout", "CHANGELOG", "归档"):
+    for term in ("CHANGE.md", "[交付总结](delivery-summary.md)", "PRP", "Bug", "release-closeout", "CHANGELOG", "归档"):
         assert term in prepare
     assert "implemented" in prepare and "released_in" in prepare and "fixed_in" in prepare
 

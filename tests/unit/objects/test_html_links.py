@@ -1,4 +1,4 @@
-"""HTML 总结搬迁时保留含空格的路径、query、fragment 和 entity。"""
+"""HTML 文档搬迁时保留含空格的路径、query、fragment 和 entity。"""
 from mdf_test_support import *  # noqa: F403
 
 
@@ -7,7 +7,7 @@ def test_html_evidence_links_survive_move_with_spaces_and_entities(tmp_path):
     from mdf_core.documents.moves import replacement_plan, apply_moves_and_rewrites
     from mdf_core.inspection.validate_links import collect_local_link_findings
     repo = tmp_path / "repo"
-    source = repo / "changes/unreleased/1.3.0/delivery-summary.html"
+    source = repo / "changes/unreleased/1.3.0/evidence.html"
     source.parent.mkdir(parents=True)
     target = repo / "src/run book & details.txt"
     target.parent.mkdir()
@@ -20,7 +20,7 @@ def test_html_evidence_links_survive_move_with_spaces_and_entities(tmp_path):
     findings = []
     collect_local_link_findings(repo, source, findings)
     assert findings == []
-    destination = repo / "changes/1.3.0/delivery-summary.html"
+    destination = repo / "changes/1.3.0/evidence.html"
     moves = {source: destination}
     rewrites = replacement_plan(repo, moves)
     apply_moves_and_rewrites(moves, rewrites)

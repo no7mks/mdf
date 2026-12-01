@@ -41,7 +41,7 @@
 PR Prepare 在候选材料提交和必要 squash 完成后、push 前执行。
 
 1. 再核 CI base 与远端集成；目标变化时返回 pr 的集成与补审补测。
-2. 对最终候选跑共用核，覆盖候选 Change、HTML 总结及报告中的事实声明。
+2. 对最终候选跑共用核，覆盖候选 Change、交付总结及报告中的事实声明。
 3. 只返回仓外 JSON 与校验结果，不重写 fact-audit.md、不勾选、不创建提交。
 4. push 前再跑该 context/report 的 report-check；未通过则不 push。
 

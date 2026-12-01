@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 根 | CLI 参数、命令组装与公共命令适配 | `cli`、`commands_misc` |
 | `foundation` | 共享类型、错误、路径、文本与 YAML | `errors`、`paths`、`yamlutil` |
-| `documents` | Proposal、Bug、HTML 工作材料及对象操作 | `proposals`、`prp_split`、`html_documents` |
+| `documents` | Proposal、Bug、文档搬迁及对象操作 | `proposals`、`prp_split`、`moves` |
 | `inspection` | 仓库、事实、evidence、体积与结构检查 | `check --profile entry`、`audit`、`code_size` |
 | `lifecycle` | 交付身份、roster、阶段、版本收口与发布 | `delivery_state`、`roster`、`closeout_stage` |
 | `reconciliation` | 混合流程发布来源、历史快照、外部证据与发布接入 | `context`、`history`、`records`、`finish` |

@@ -263,7 +263,7 @@ def apply_moves_and_rewrites(
 
 
 def managed_delivery_markdown(path: Path) -> bool:
-    if path.name in {"code-review.md", "delivery-summary.html"}:
+    if path.name in {"code-review.md", "delivery-summary.md"}:
         return True
     return (path.name in {"objectives.md", "design.md"}
             and (path.parent / "delivery.json").is_file())

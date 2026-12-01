@@ -9,14 +9,14 @@
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Scope | 约束 | 核对范围与验收；release 核对 PR/MR 和 Git history | objectives、报告、diff、核对记录 | 2 | 补齐当前增量验收后继续 |
-| 2 | Materials | 约束 | 整理 Change、总结、HTML 和对象处置 | 实际交付材料 | 3 | 修订材料后继续 |
+| 2 | Materials | 约束 | 整理 Change、交付总结和对象处置 | 实际交付材料 | 3 | 修订材料后继续 |
 | 3 | Objects | 约束 | 核对 PRP、Bug 状态；发布交付完成 bug close 与 closures | 对象记录、版本关联 | 4 | 实现需修复时回增量验收 |
 | 4 | Consolidate | 脚本 | 调用 consolidate，聚合、归档、校验并提交 | CLI 结果、自勾与 commit | 返回主链 | 保留现场，修复材料后续办 |
 
 ## 材料内容
 
 - 核对 objectives 的验收目标、实际交付范围和关联 Proposal / Bug。
-- 整理 `CHANGE.md`、交付总结和 [HTML 总结](html-materials.md)，按交付契约固化。
+- 整理 `CHANGE.md` 和 [交付总结](delivery-summary.md)，按交付契约固化。
 - 核对 CR、verify、FA 和各轮增量证据；补齐引用、结论与已知偏差。
 - feature / bugfix 的材料位于 `changes/unreleased/<slug>/`，Change 写明成果、outcomes 和证据；`release_notes` 按 [CHANGELOG 编写规范](changelog-writing.md) 选类与过滤 `none`。
 - release 聚合 child Change，生成版本根 Change，更新 CHANGELOG 和 manifest.latest_release。
