@@ -56,6 +56,10 @@ def prepare_release_materials(python_exe, work):
         return
     if hotfix:
         seed_verify_branch(python_exe, work)
+    else:
+        manifest = work / ".mdf/manifest.yaml"
+        version = data["branch"].removeprefix("release/")
+        manifest.write_text(manifest.read_text().replace('latest_release: "1.2.0"', f'latest_release: "{version}"'))
     before, after = text.split(boundary, 1)
     path.write_text(before.replace("- [ ]", "- [x]") + boundary + after)
     commit(work, "test: 完成发布基线")

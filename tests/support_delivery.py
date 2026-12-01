@@ -162,6 +162,9 @@ def seed_consolidation(work, *, mark=False):
             path.write_text(desired)
             commit(work, "test: 完成文档收敛")
     head = git(work, "rev-parse", "HEAD").stdout.strip()
-    write_json(record_path(work, data["branch"]), {"head": head})
+    receipt = {"head": head}
+    if data["branch"].split("/", 1)[0] in {"feature", "bugfix", "release", "hotfix"}:
+        receipt["strict"] = {"head": head, "findings": []}
+    write_json(record_path(work, data["branch"]), receipt)
     from mdf_core.lifecycle.target_integration import state_path
     write_json(state_path(work, data["branch"]), {"base": head, "accepted_head": head})

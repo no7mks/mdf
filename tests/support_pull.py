@@ -97,3 +97,5 @@ def squash_pending(work):
         plan.update(start_commit=plan['floor'], segments=[
             {'tip': plan['old_tip'], 'message': 'test: 整理交付准备'}])
         execute(work.resolve(), plan, False, [])
+        # 平台测试从已验收的候选开始，fixture 的 receipt 绑定最终 HEAD。
+        seed_consolidation(work)

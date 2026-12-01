@@ -144,3 +144,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" consolidate --repo "$REPO_ROOT"
 - 保留已通过的 CR、verify、FA；新增实现先完成本轮增量验收，再收敛材料。
 
 对象处置存在歧义时可选加速使用 Jev，规则见 [common.md](common.md)。
+
+### 交付候选的全库校验
+
+feature、bugfix、release、hotfix 在最后一次 consolidate（含 incremental）后执行 `validate --level strict`。
+local merge、PR push 和合入前的 publish 在交付候选前核对当前 HEAD。error 阻断，warning 可以继续。
+同一 HEAD 复用通过结果；squash、增量集成或返工改变 HEAD 后重新校验。

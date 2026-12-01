@@ -11,6 +11,8 @@ def release(python_exe, tmp_path, monkeypatch):
                           "--objectives-file", str(write_release_objectives(tmp_path))))
     work = Path(started["worktree"])
     write_changelog_release(work, "1.3.0")
+    manifest = work / ".mdf/manifest.yaml"
+    manifest.write_text(manifest.read_text().replace('latest_release: "1.2.0"', 'latest_release: "1.3.0"'))
     commit(work)
     return repo, remote, platform, work
 

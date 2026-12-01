@@ -258,6 +258,9 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head):
         elif not ancestor(repo, remote, head):
             raise MDFError("在工作分支合回最新 target 并增量验收", code="integration_required")
     require_ready(repo, source)
+    if not pm and (pull is None or head != pull["head"]):
+        from mdf_core.lifecycle.consolidation import require_strict_candidate
+        require_strict_candidate(repo, source, head)
     if local_head(repo, source) != head:
         raise MDFError("源分支在提交期间变化", code="pull_state_changed")
     remote_head = remote_source_head(repo, source)

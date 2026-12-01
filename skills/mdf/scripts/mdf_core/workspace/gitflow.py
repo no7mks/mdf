@@ -603,6 +603,8 @@ def finish_local(repo, source, details, args, *, recovered=None):
         if merged is None:
             accepted = require_integrated(repo, source, actual_target)
             source_head = accepted["head"]
+            from mdf_core.lifecycle.consolidation import require_strict_candidate
+            require_strict_candidate(repo, source, source_head)
         if support and not saved_merge.get("closed"):
             tag_ref = f"refs/tags/v{details['version']}"
             if (_exists(repo, tag_ref) or _git(repo, "ls-remote", "origin", tag_ref).stdout.strip()):

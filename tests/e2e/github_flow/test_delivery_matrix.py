@@ -36,7 +36,8 @@ def test_release_delivery_matrix(python_exe, tmp_path, monkeypatch, github, pr):
     sync = payload(mdf(python_exe, "catch-up", "--repo", str(work)))
     payload(mdf(python_exe, "catch-up", "--repo", str(work), "--complete", "--reviewed-head", sync["head"],
                 "--summary", "同名远端同步与增量验收通过"))
-    payload(mdf(python_exe, "consolidate", "--repo", str(work), "--release-date", "2026-11-20"))
+    consolidated = payload(mdf(python_exe, "consolidate", "--repo", str(work), "--release-date", "2026-11-20"))
+    assert consolidated["strict"]["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
     root = work / "changes/1.3.0"
     assert (root / "CHANGE.md").is_file()
     prp = work / "docs/proposals/archive/1.3" / PRP_NAME
@@ -109,7 +110,8 @@ def test_unreleased_delivery_matrix(python_exe, tmp_path, monkeypatch, github, p
     sync = payload(mdf(python_exe, "catch-up", "--repo", str(work)))
     payload(mdf(python_exe, "catch-up", "--repo", str(work), "--complete", "--reviewed-head", sync["head"],
                 "--summary", "同名远端同步验收通过"))
-    payload(mdf(python_exe, "consolidate", "--repo", str(work)))
+    consolidated = payload(mdf(python_exe, "consolidate", "--repo", str(work)))
+    assert consolidated["strict"]["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
     assert "status: fixed" in (work / "docs/bugs" / BUG_NAME).read_text()
     if kind == "feature":
         assert "status: implemented" in (work / "docs/proposals" / PRP_NAME).read_text()
@@ -159,7 +161,8 @@ def test_hotfix_slug_consolidation_keeps_versioned_materials_available(python_ex
                 "--release-date", "2026-11-20"))
     material = payload(mdf(python_exe, "delivery", "status", "--repo", str(work)))["result"]
     assert material["path"] == "changes/1.2.1" and material["delivery"]["version"] == "1.2.1"
-    payload(mdf(python_exe, "consolidate", "--repo", str(work), "--incremental"))
+    consolidated = payload(mdf(python_exe, "consolidate", "--repo", str(work), "--incremental"))
+    assert consolidated["strict"]["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
     if pr:
         squash_pending(work)
         payload(mdf(python_exe, "pr", "--repo", str(work)))

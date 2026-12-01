@@ -60,7 +60,7 @@ python3 skills/mdf/scripts/mdf.py check --repo /path/to/repository --profile dev
 python3 skills/mdf/scripts/mdf.py validate --repo /path/to/repository --level strict
 ```
 
-IG 的全库契约检查。显式 `--level strict` 必填；退出码按固有 `severity` 判定，有 error 返回 2。
+IG 与四类交付分支共用的全库契约检查。显式 `--level strict` 必填；退出码按固有 `severity` 判定，有 error 返回 2。
 冻结规则包含 evidence freshness，链接只检查目标是否存在。文档体裁、散文与覆盖规则由 `check` 和 `fact-audit` 检查。
 
 ## `fact-audit`

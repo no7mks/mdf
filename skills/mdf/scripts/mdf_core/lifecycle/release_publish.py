@@ -118,10 +118,11 @@ def publish_release(repo):
     remote_tag = git(repo, "ls-remote", "origin", ref).stdout.split()
     from mdf_core.lifecycle.catchup import require_synced
     if receipt is None:
-        from mdf_core.lifecycle.consolidation import require_consolidated
+        from mdf_core.lifecycle.consolidation import require_consolidated, require_strict_candidate
         require_consolidated(repo, source)
         if not remote_tag:
             require_synced(repo, source)
+        require_strict_candidate(repo, source, start_head)
         receipt = {"source": source, "version": version, "head": start_head, "published": False, "owned_tag": False}
         write_json(receipt_path, receipt)
     head = receipt["head"]

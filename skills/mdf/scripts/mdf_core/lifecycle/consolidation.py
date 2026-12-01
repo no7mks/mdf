@@ -40,6 +40,31 @@ def require_consolidated(repo, source):
     return head
 
 
+def validate_candidate(repo, source, head):
+    """在已提交的候选上执行与 IG 相同的全库检查。"""
+    from mdf_core.commands_misc import validation_payload
+    from mdf_core.lifecycle.target_integration import require_current_head
+    if branch_details(source)["kind"] not in {"feature", "bugfix", "release", "hotfix"}:
+        return {}
+    require_current_head(repo, source, head)
+    result, code = validation_payload(repo, "strict")
+    require_current_head(repo, source, head)
+    reviewed = {"head": head, "findings": result["findings"]}
+    if code:
+        raise MDFError("交付候选未通过 validate --level strict", code="post_validation_failed", details=reviewed)
+    return reviewed
+
+
+def require_strict_candidate(repo, source, head):
+    if branch_details(source)["kind"] == "adhoc":
+        return
+    path = record_path(repo, source)
+    receipt = read_json(path)
+    if receipt.get("strict", {}).get("head") != head:
+        reviewed = validate_candidate(repo, source, head)
+        write_json(path, {**receipt, "strict": reviewed})
+
+
 def update_child_objects(repo, root, data):
     from mdf_core.foundation.yamlutil import read_frontmatter, set_frontmatter_field
     from mdf_core.lifecycle.closeout_objects import active_objects
@@ -179,14 +204,27 @@ def consolidate(repo, args):
         reopen_attempt(repo, source, start_head)
         raise MDFError("出现本次 consolidate 之外的改动，保留现场", code="unrelated_staged_changes", details={"paths": foreign})
     head = commit_materials(repo, source, start_head, changed)
-    write_json(record_path(repo, source), {"head": head, "start_head": start_head, "version": version, "incremental": args.incremental})
+    receipt = {"head": head, "start_head": start_head, "version": version, "incremental": args.incremental}
+    record = record_path(repo, source)
+    try:
+        reviewed = validate_candidate(repo, source, head)
+    except MDFError as exc:
+        if exc.code == "post_validation_failed":
+            mark_pending(repo, source)
+        else:
+            from mdf_core.lifecycle.catchup import reopen_attempt
+            reopen_attempt(repo, source, start_head)
+        raise
+    if reviewed:
+        receipt["strict"] = reviewed
+    write_json(record, receipt)
     if not args.incremental:
         from mdf_core.lifecycle.target_integration import state_path
         integration_path = state_path(repo, source)
         state = read_json(integration_path) if integration_path.is_file() else {}
         if not state.get("target") or state.get("accepted_head"):
             write_json(integration_path, {"base": head})
-    return {"completed": True, "head": head, "release": result}
+    return {"completed": True, "head": head, "release": result, **({"strict": reviewed} if reviewed else {})}
 
 
 def command_consolidate(args):

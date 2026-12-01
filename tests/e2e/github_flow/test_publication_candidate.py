@@ -47,3 +47,26 @@ def test_empty_version_notes_rejected_before_consolidation_writes(python_exe, tm
     assert not git(work, "status", "--porcelain").stdout
     assert git(work, "rev-parse", "HEAD").stdout == before
     assert not (work / "changes/1.3.0").exists()
+
+
+def test_tag_conflict_cannot_pin_unvalidated_candidate(python_exe, tmp_path, monkeypatch):
+    from mdf_core.foundation.errors import Finding
+    from mdf_core.inspection import strict_validation
+    from mdf_core.lifecycle.release_publish import publication_record_path
+
+    _, remote, work, _ = prepared_release(python_exe, tmp_path, monkeypatch)
+    git(work, "tag", "-a", "v1.3.0", "-m", "错误的发布点")
+    git(work, "push", "origin", "refs/tags/v1.3.0")
+    git(work, "commit", "--allow-empty", "-m", "test: 更换交付候选")
+    head = git(work, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(strict_validation, "collect_findings", lambda repo: [Finding("link.broken", "历史断链", "PROJECT.md")])
+    for existing_tag in (True, False):
+        if not existing_tag:
+            git(work, "push", "origin", ":refs/tags/v1.3.0")
+            git(work, "tag", "-d", "v1.3.0")
+        refs = git(remote, "show-ref").stdout
+        failed = error_of(mdf(python_exe, "publish", "--repo", str(work)))
+        assert failed["error"] == "post_validation_failed"
+        assert failed["details"]["head"] == head
+        assert not publication_record_path(work, "release/1.3.0", "1.3.0").exists()
+        assert git(remote, "show-ref").stdout == refs
