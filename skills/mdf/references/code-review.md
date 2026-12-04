@@ -185,7 +185,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 审查记录写在 `changes/unreleased/<slug>/code-review.md`：
   - PR mode 的 release/hotfix 若已准备 `changes/<version>/delivery.json`，本轮使用该版本目录的材料、objectives 和报告。
     PR/MR 合并前可补审修订；不另建 unreleased 副本。候选流程见 [PR](pr.md)。
-  - feature/adhoc 用 delivery.json 的 slug；bugfix 用 Bug ID 的 kebab-case。
+  - feature/adhoc/bugfix 用 delivery.json 的 slug。
     release 与 SemVer hotfix 用分支版本；slug hotfix 用原 slug。
      已归档 hotfix 使用 `delivery status` 返回的版本目录，见 [Hotfix 版本](hotfix-version.md)。
   - 无该 Markdown 视为无记录。进行中可为带 tip 的草稿；裁定收口后覆盖为无
@@ -271,7 +271,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
   - 📌 联调时（含 collab-mode），进入 2 前须双端验收通过，且已确认计划内开发与联调改动已完成。
     此确认不禁止本轮审查或后续 verify 的代码修复；修复按对应阶段复审与验证。
     未双端验收通过则不派审查。
-- hotfix/bugfix 读取 `objectives.md` checklist 与对应 Bug。
+- hotfix/bugfix 读取 `objectives.md` checklist，有关联 Bug 时一并读取。
 - bugfix 的 `suites.json` 在后续 verify branch 前关联；本步不强制。
 
 ### 独立审查

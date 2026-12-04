@@ -2,7 +2,7 @@
 
 from mdf_test_support import *  # noqa: F403
 from support_delivery import commit
-from support_github_flow import error_of, github_flow_repo
+from support_github_flow import error_of, github_flow_repo, prepare_release_materials
 
 
 def lines_with_fix(tmp_path, kind, *, origin=False, archive_bug=False):
@@ -22,18 +22,19 @@ def lines_with_fix(tmp_path, kind, *, origin=False, archive_bug=False):
         bug.write_text(bug.read_text().replace("status: open", "status: closed\nfixed_in: 1.3.0"))
         bug.rename(archive / bug.name)
     (repo / "repair.txt").write_text("已有修复\n")
-    commit(repo, f"fix: 修复 {BUG_ID}")
+    commit(repo, "fix: 修复超时")
     fix = git(repo, "rev-parse", "HEAD").stdout.strip()
     (repo / "regression.txt").write_text("已有回归用例\n")
-    commit(repo, f"test: 覆盖 {BUG_ID}")
+    commit(repo, "test: 覆盖超时回归")
     test = git(repo, "rev-parse", "HEAD").stdout.strip()
     git(repo, "checkout", "main")
     return repo, base, fix, test
 
 
 @pytest.mark.parametrize("kind", ["hotfix", "bugfix"])
-def test_pick_bypasses_development_and_routes_through_acceptance(python_exe, tmp_path, kind):
-    repo, base, fix, test = lines_with_fix(tmp_path, kind, origin=True, archive_bug=(kind == "hotfix"))
+@pytest.mark.parametrize("bug", [BUG_ID, None])
+def test_pick_bypasses_development_and_routes_through_acceptance(python_exe, tmp_path, kind, bug):
+    repo, base, fix, test = lines_with_fix(tmp_path, kind, origin=True, archive_bug=(kind == "hotfix" and bug is not None))
     if kind == "hotfix":
         git(repo, "push", "origin", "main")
         kind_args = ("--version", "1.2.1")
@@ -49,19 +50,23 @@ def test_pick_bypasses_development_and_routes_through_acceptance(python_exe, tmp
         "## 步骤\n\n- [ ] 修复\n- [ ] converge\n- [x] lint\n- [x] code-review\n"
         "\n## 准备说明\n\n已有环境。\n"
     )
-    started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", kind, "--bug", BUG_ID,
+    bug_args = ("--bug", bug) if bug else ()
+    started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", kind, *bug_args,
                           *kind_args, "--pick-commit", fix, "--pick-commit", test, "--objectives-file", str(objective)))
     work = Path(started["worktree"])
     assert started["base"] == target
     assert started["start_commit"] == base
     assert started["roles"] == {"qa": [], "dev": []}
-    assert started["pick"] == {"bug": BUG_ID, "source_ref": source, "source_head": test, "commits": [fix, test]}
+    assert started["pick"] == {"bug": bug, "source_ref": source, "source_head": test, "commits": [fix, test]}
     assert not (work / "repair.txt").exists()
     from mdf_core.lifecycle.delivery_state import locate
 
     root, identity = locate(work)
     assert identity["pick"] == started["pick"]
     assert identity["needs_design"] is False
+    if kind == "bugfix" and bug is None:
+        assert started["branch"] == f"bugfix/pick-{fix}"
+        assert "bug" not in identity
     path = root / "objectives.md"
     assert "## 准备说明\n\n已有环境。" in path.read_text()
     route = ("delivery", "route", "--repo", str(work))
@@ -71,7 +76,7 @@ def test_pick_bypasses_development_and_routes_through_acceptance(python_exe, tmp
         patch = tmp_path / "fix.patch"
         patch.write_text(git(work, "diff", f"{fix}^", fix, "--", "repair.txt").stdout)
         git(work, "apply", "--3way", "--index", str(patch))
-        git(work, "commit", "-m", f"fix: 移植 {BUG_ID}", "-m", f"来源 {fix}")
+        git(work, "commit", "-m", "fix: 移植超时修复", "-m", f"来源 {fix}")
         git(work, "cherry-pick", "-x", test)
     else:
         git(work, "cherry-pick", "-x", fix, test)
@@ -82,6 +87,11 @@ def test_pick_bypasses_development_and_routes_through_acceptance(python_exe, tmp
     routed = payload(mdf(python_exe, *route))["result"]
     assert routed["next"] == "lint"
     assert routed["pending"] == expected[1:]
+    if kind == "hotfix" and bug is None:
+        prepare_release_materials(python_exe, work)
+        released = work / "changes/1.2.1"
+        assert json.loads((released / "delivery.json").read_text())["pick"] == started["pick"]
+        assert "trunk_fixes:" not in (released / "CHANGE.md").read_text()
 
 
 @pytest.mark.parametrize("source_problem", ["wrong_line", "short_sha", "missing_source", "parallel_roster"])

@@ -45,13 +45,13 @@ def pick_source(repo, args, trunk, *, github):
     if args.kind == "hotfix":
         if source is not None:
             raise MDFError("hotfix pick 的来源固定为 trunk", code="invalid_pick")
-        if not bug or not bug.startswith("bug-") or not OBJECT_ID_RE.fullmatch(bug):
-            raise MDFError("hotfix pick 需要 --bug <Bug-ID>", code="invalid_pick")
+        if bug is not None and (not bug.startswith("bug-") or not OBJECT_ID_RE.fullmatch(bug)):
+            raise MDFError("--bug 需要有效 Bug ID", code="invalid_pick")
         ref, head = _source_tip(repo, trunk)
-        if trunk_bug(repo, bug, ref=head).get("status") == "rejected":
+        if bug and trunk_bug(repo, bug, ref=head).get("status") == "rejected":
             raise MDFError("pick 需要 trunk 上有效的 Bug", code="invalid_pick")
         local_trunk = _local_tip(repo, f"refs/heads/{trunk}")
-        if local_trunk != head:
+        if bug and local_trunk != head:
             trunk_bug(repo, bug, ref=local_trunk)
     else:
         line = (source or "").removeprefix("support/")

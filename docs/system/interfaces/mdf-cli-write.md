@@ -165,6 +165,7 @@ python3 skills/mdf/scripts/mdf.py start --repo /path/to/repository \
 github-flow（manifest 的 `workflow.model`）下基线改为 `workflow.trunk`，没有 develop：
 
 - feature、bugfix、release、adhoc 从 trunk 建分支并回到 trunk；hotfix 使用 support 维护线。to develop 与 `dev-pr` 被拒绝。
+- bugfix / hotfix 移植已有修复时，Bug ID 可选，参数见[交付阶段 CLI](mdf-cli-delivery.md)。
 - `--from-commit <sha>`：release 的历史切点。要求位于 trunk 第一父链且晚于上一发布 tag；创建即冻结，之后不随 trunk 前进，
   publish 在 target 集成前以验收完成的发布 commit 打 tag；随后工作分支可继续集成，close-out 核对 tag 已进入 trunk。
 - `--support <major.minor>`：hotfix 的维护线。多条发布线并存时必须显式指定。

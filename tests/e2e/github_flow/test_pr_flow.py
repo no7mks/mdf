@@ -266,6 +266,31 @@ def test_start_uses_checked_sha_when_pm_commit_advances_trunk(python_exe, tmp_pa
     assert not list((Path(started["worktree"]) / "docs/proposals").glob("prp-0002-*"))
 
 
+def test_hotfix_pick_can_link_bug_added_after_trunk_fix(python_exe, tmp_path, monkeypatch):
+    repo, _, platform = pr_repo(tmp_path, monkeypatch, trunk="main")
+    git(repo, "tag", "v1.2.0")
+    (repo / "repair.txt").write_text("手工修复超时\n")
+    commit(repo, "fix: 修复超时")
+    git(repo, "push", "origin", "main", "--tags")
+    fix = git(repo, "rev-parse", "HEAD").stdout.strip()
+    bug = repo / "docs/bugs/bug-EF56-support-timeout.md"
+    bug.write_text((repo / "docs/bugs" / BUG_NAME).read_text().replace(BUG_ID, "bug-EF56"))
+    git(repo, "add", "docs/bugs")
+    payload(pm_commit(python_exe, repo))
+    start = ("start", "--repo", str(repo), "--kind", "hotfix", "--version", "1.2.1", "--bug", "bug-EF56",
+             "--pick-commit", fix, "--objectives-file", str(write_work_objectives(tmp_path)))
+    assert error_of(mdf(python_exe, *start))["error"] == "trunk_first_required"
+    source = trunk_pr(python_exe, repo)
+    args = ("--repo", str(repo), "--source", source)
+    assert payload(mdf(python_exe, "pr", *args))["status"] == "waiting_for_merge"
+    assert error_of(mdf(python_exe, *start))["error"] == "trunk_first_required"
+    assert not has_ref(repo, "refs/heads/hotfix/1.2.1")
+    merged = platform.merge(1, tmp_path)
+    assert payload(finish_delivery(python_exe, "finish-gitflow", *args))["completed"]
+    pick = payload(mdf(python_exe, *start))["pick"]
+    assert pick == {"bug": "bug-EF56", "commits": [fix], "source_head": merged, "source_ref": "refs/remotes/origin/main"}
+
+
 def test_pm_pr_uses_trunk_worktree_and_blocks_dependent_start(python_exe, tmp_path, monkeypatch):
     repo, remote, platform = pr_repo(tmp_path, monkeypatch)
     head = git(repo, "rev-parse", "HEAD").stdout.strip()

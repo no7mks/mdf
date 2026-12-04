@@ -18,26 +18,30 @@ objectives 委托下表。进度记录在同一份 objectives。
 
 ## 识别来源
 
-在 GitHub Flow 的 bugfix/hotfix start 步骤 2，按 canonical Bug ID 核对另一条线是否
-已有修复。读取该 Bug 的交付记录和相关 Git diff。可用 Bug ID 搜索 commit，再核对
-实际修复及回归测试。branch 名、commit 标题和 Bug 状态只能提供线索。
+在 GitHub Flow 的 bugfix/hotfix start 步骤 2，核对源 commit 的 Git diff、回归测试与目标行为。
+修复可来自手工提交、adhoc 或 MDF 交付。有对应 Bug 时，用 ID 和交付记录辅助定位。
 
 | 本次交付 | 合格来源 | 传给 start CLI |
 | --- | --- | --- |
-| support hotfix | 已进入 workflow.trunk 的同一 Bug 修复 | `--bug <Bug-ID>` |
-| trunk bugfix | 已进入 support 维护线的同一 Bug hotfix | `--bug <Bug-ID> --pick-from <support/线>` |
+| support hotfix | 已进入 workflow.trunk 的修复 | 有 Bug 时加 `--bug <Bug-ID>` |
+| trunk bugfix | 已进入 support 维护线的修复 | `--pick-from support/<major.minor>`，有关联的 open Bug 时加 `--bug <Bug-ID>` |
 
+- trunk → hotfix 没有关联 Bug 时，可建议帮用户补建。用户跳过即可按 SHA 继续。
+  - 用户接受时，先在配置的 trunk（如 main）按 [Bug Create](bug-create.md) 建立并提交 Bug，记录受影响的维护版本与原修复 SHA。
+  - PR mode 接着完成 [$mdf trunk-pr](trunk-pr.md)，包括合并和收口。PR 在途或失败时续办原 PR，暂缓 hotfix start。
+  - local mode 使用本地 trunk；配置了 origin 时，先按项目同步流程共享该记录。
+  - 重新核对来源 trunk 上已有该 Bug 和原修复，再带 Bug ID 和原修复 SHA 继续 pick。
 - 有可信修复时使用 pick。没有修复证据时沿用普通开发。已有候选而无法确认范围时，
   先核实候选或澄清，避免重复实施。
 - 按依赖顺序逐个传完整 SHA：`--pick-commit <SHA>`。确认文本写清移植范围、
   所需回归测试和目标验收。选择 merge commit 时确认其 parent 与所需 diff。
 - 配置 origin 时，核对共享 trunk 或 support 的 tip。若本地缺少该 tip，先 fetch 来源，
-  再确认修复与 Bug 证据。support hotfix 收口还会读取本地 trunk；start 前须同步
-  已共享的修复和 canonical Bug。
+  再确认修复与已关联的 Bug。support hotfix 收口还会读取本地 trunk；start 前须同步
+  已共享的修复及已关联的 Bug。
 - pick 使用 `needs_design: no`、qa/dev `0,0`，reviewers 沿用本次 roster。
   CLI 固定 pick 清单，替代 design、开发与 converge；后续 lint、code-review、
   verify branch、fact audit 均待完成。
-- start 保留目标分支的 `start_commit`。来源 ref、tip SHA、选定 SHA 与 Bug ID
+- start 保留目标分支的 `start_commit`。来源 ref、tip SHA、选定 SHA 与可选 Bug ID
   记录在 `delivery.json` 的 `pick` 字段，后续始终按固定 SHA 取内容。
 
 ## 执行与续办
@@ -54,6 +58,6 @@ objectives 委托下表。进度记录在同一份 objectives。
 - objectives 记录源 SHA 对应的本地 commit、必要适配及等价证据，然后自勾 pick 并提交。
   下一阶段为 lint。后续 code-review、verify branch、fact audit 按目标分支执行，
   来源分支的验收报告留在来源线。
-- support hotfix 收口在 `fixed` / `trunk_fixes` 中登记同一 Bug，
-  以 `backported` 和固定的 trunk 修复 SHA 填写 `source_commit`。trunk bugfix
-  按现有规则维护 canonical Bug 和 named suite 选题。
+- 收口时在 Change 记录源 SHA、目标 commit 或等价证据，以及目标线的验收结果。
+  - support hotfix 只为已关联的 Bug 填写 `fixed` / `trunk_fixes`，处置为 `backported`，`source_commit` 取固定的修复 SHA。
+  - trunk bugfix 保留 named suite 选题，有关联 Bug 时按现有规则维护其状态。

@@ -98,13 +98,13 @@ deliver 委托时继承 `references/deliver-policy.md`；进入内部 intent 前
 一次只要求一个分支的类型和必要标识：
 
 - 普通 feature 要 PRP ID；人工 feature 要 `--manual` 与已确认 slug。
-  bugfix 要 Bug ID，release 要稳定 SemVer；hotfix 接受稳定 SemVer 或 kebab-case slug。
+  普通 bugfix 要 Bug ID，release 要稳定 SemVer；hotfix 接受稳定 SemVer 或 kebab-case slug。
 - 各交付 kind 均须有 objectives checklist（含 `[ ]`/`[x]` 大步骤）；roster `0,0` 也写。
   - 在步骤 2 确认并写入临时文件，步骤 4 由 CLI 经 `--objectives-file` 落入 `objectives.md`。
   - hotfix 始终记录已确认的热修复范围；roster ≥1 可由 design 修订。
 - 普通 feature 必须绑定一个 active ready 且依赖满足、未 start 的 PRP。
   - 分支与交付目录 slug 取自该 PRP 文件名，不得另选，也不得使用对象 ID。
-- bugfix 必须绑定一个 active open Bug；分支名为 `bugfix/<Bug ID>`，不得另选 slug。
+- 普通 bugfix 必须绑定一个 active open Bug；分支名为 `bugfix/<Bug ID>`，不得另选 slug。
   - ⚠️ 已锁定的 release 或 hotfix 上修复 Bug 不走本 intent，不创建 bugfix 分支。
 - github-flow + PR mode 从 trunk tip 开工前，先按 [trunk-pr](trunk-pr.md) 收口本地未共享 commit。
   release 指定的历史切点只须已进入 origin 的 trunk。
@@ -117,9 +117,9 @@ deliver 委托时继承 `references/deliver-policy.md`；进入内部 intent 前
 - 普通修复未指定 Bug 时运行 `list --repo "$REPO_ROOT" --type bug --status open`：
   - 按 `id` 与 `title` 供用户选择；不逐篇翻阅 `docs/bugs/`。
 - GitHub Flow hotfix 要移植已知的 trunk 修复时，按 [来源识别](fix-pick.md#识别来源)
-  定位其 Bug，包括已 fixed 或 closed 的记录。
+  确认源 SHA，可关联已有 Bug（含 fixed 或 closed），也可按该流程建议补建。
 
-验收：明确参数；feature 另确认 PRP，bugfix 另确认 Bug，release 另确认版本。
+验收：明确参数；feature 另确认 PRP，普通 bugfix 另确认 Bug，release 另确认版本。
 
 异常与交接：询问。不得从自然语言猜测版本。
 
@@ -264,7 +264,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
 | --- | --- | --- |
 | 人工 feature | `--manual --name <确认slug> --objectives-file <确认文件>` | 不传 `--proposal` |
 | 普通 feature | `--proposal <PRP-ID> --objectives-file <步骤 2 确认文件>` | 不传 `--name`；CLI 从 PRP 文件名取出 slug |
-| bugfix | `--bug <Bug-ID> --objectives-file <checklist 文件>` | 不传 `--name`；CLI 用该 ID 作为分支名 |
+| bugfix | `--bug <Bug-ID> --objectives-file <checklist 文件>` | 不传 `--name`；无 Bug 的 GitHub Flow pick 省略 `--bug`，分支为 `bugfix/pick-<首个完整 SHA>` |
 | release | `--version <semver> --objectives-file <步骤 2 确认文件>` | — |
 | hotfix | `--version <semver>` 或 `--name <slug>`，均传 `--objectives-file` | slug 可另传 `--version` 提前定版 |
 

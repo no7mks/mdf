@@ -227,15 +227,18 @@ def command_start(args) -> None:
     elif args.kind == "bugfix":
         if args.name:
             raise MDFError(
-                "bugfix 的分支名是 Bug ID，不要传 --name，使用 --bug",
+                "bugfix 分支名由 Bug ID 或 pick 来源决定，不要传 --name",
                 code="unexpected_name",
             )
-        if not args.bug:
+        if args.bug:
+            from mdf_core.documents.bugs import bug_id_on_ref, require_startable_bug
+            suffix = on_base_or_pending(repo, bug_id_on_ref, args.bug, base,
+                                        ref=start_point, check_pending=github and pr_mode)
+        elif pick and args.bug is None:
+            suffix = f"pick-{pick['commits'][0]}"
+        else:
             raise MDFError("bugfix 需要 --bug", code="missing_bug")
         objectives = _read_objectives(args.objectives_file)
-        from mdf_core.documents.bugs import bug_id_on_ref, require_startable_bug
-        suffix = on_base_or_pending(repo, bug_id_on_ref, args.bug, base,
-                                    ref=start_point, check_pending=github and pr_mode)
         _unreleased_collision(repo, start_point, slugify(suffix))
     elif args.kind == "release":
         suffix = _require_version(args.version)
@@ -313,7 +316,7 @@ def command_start(args) -> None:
         work = created[0][1]
         if args.kind == "feature" and not manual:
             require_startable(work, args.proposal)
-        elif args.kind == "bugfix":
+        elif args.kind == "bugfix" and args.bug:
             require_startable_bug(work, args.bug)
         start_commit = _git(work, "rev-parse", "HEAD").stdout.strip()
         _git(work, "config", "--local",
@@ -348,7 +351,7 @@ def command_start(args) -> None:
                 identity["manual"] = True
             elif args.kind == "feature":
                 identity["proposal"] = args.proposal
-            elif args.kind == "bugfix":
+            elif args.kind == "bugfix" and args.bug:
                 identity["bug"] = args.bug
             if pick:
                 identity["pick"] = pick
@@ -368,7 +371,7 @@ def command_start(args) -> None:
             elif args.kind == "release":
                 message = f"docs(delivery): 确认 {args.version} 发布目标"
             elif args.kind == "bugfix":
-                message = f"docs(delivery): 确认 {args.bug} 修复目标"
+                message = f"docs(delivery): 确认 {suffix} 修复目标"
             else:
                 message = f"docs(delivery): 确认 {suffix} 热修复目标"
             _git(work, "commit", "-m", message)

@@ -63,7 +63,7 @@ Proposal 字段为 id、type: proposal、status、depends_on。
   - 绑定 PRP 的 feature 分支与 `changes/unreleased/<slug>/` 使用 PRP 文件名 slug。
   - 人工 feature 不绑定 PRP；slug 在 start clarify 时由用户确认，Change 使用 `proposals: []`。
   - adhoc 不绑定 PRP；Agent 自行选 slug，Change 使用 `proposals: []`。
-  - bugfix 的分支为 `bugfix/<bug-id>`，使用该 Bug 的完整 ID，不使用文件名 slug。
+  - 已关联 Bug 的分支为 `bugfix/<bug-id>`，使用完整 ID。无 Bug 的 [pick](fix-pick.md) 使用 `bugfix/pick-<首个完整 SHA>`。
 
 ### 关联与正文
 
@@ -136,7 +136,7 @@ duplicate_of: bug-<canonical>
 
 ```yaml
 change_kind: feature | bugfix | fix | adhoc
-source_branch: feature/<slug> | bugfix/<bug-id> | adhoc/<slug> | develop
+source_branch: feature/<slug> | bugfix/<分支后缀> | adhoc/<slug> | develop
 proposals: [prp-...]
 fixed: [bug-...]
 closed: [bug-...]
@@ -150,7 +150,7 @@ evidence:
   artifacts: []
 ```
 
-- `source_branch: feature/<slug>` / `bugfix/<bug-id>` / `adhoc/<slug>`：独立分支交付；
+- `source_branch: feature/<slug>` / `bugfix/<分支后缀>` / `adhoc/<slug>`：独立分支交付；
   feature/bugfix 的目录 slug 必须与分支后缀的 kebab 形式对齐，change_kind 与分支类型一致。
   - adhoc 分支也允许 `change_kind: fix`；两种类型均要求 `proposals: []`。
 - 普通分支归 adhoc，source_branch 保留真实名称。主线、`planning`、`support/*`、`pm/*` 和专用交付分支各按自己的流程处理。
