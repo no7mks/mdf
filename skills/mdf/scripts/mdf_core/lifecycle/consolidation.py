@@ -186,11 +186,21 @@ def consolidate(repo, args):
     if versioned:
         from mdf_core.lifecycle.closeout_render import changelog_excerpt
         changelog_excerpt((repo / "CHANGELOG.md").read_text(), version)
+    pending_page = None
+    if versioned and result is None:
+        from mdf_core.documents.release_notes import prepare_release_notes
+        pending_page = prepare_release_notes(repo, str(version), required=details["kind"] == "release")
     if result is None:
         checked, code = check_payload(repo, "closeout", "branch", base=data["start_commit"])
         if code:
             raise MDFError("consolidate 文档检查未通过，保留材料供修复", code="post_validation_failed",
                            details={"findings": checked["findings"]})
+        if pending_page:
+            rel, page = pending_page
+            destination = repo / rel
+            if not destination.is_file() or destination.read_text(encoding="utf-8") != page:
+                destination.write_text(page, encoding="utf-8")
+            owned.add(rel)
     path = root / "objectives.md"
     text = path.read_text()
     item = next(i for i in parse_items(text) if i["name"] == "consolidate")

@@ -24,6 +24,10 @@
 - 发布交付在首次 CLI 聚合后，须按 [CHANGELOG 编写规范](changelog-writing.md) 润色本版 CHANGELOG：
   重排、校准分类、提炼升级注意、翻译内部术语并加反引号，提交后执行 `consolidate --incremental` 锁定。
   hotfix 构造 `--hotfix-change-json` 时遵循同一规范。
+- release 在该锁定轮读取已提交的 `changes/<version>/release-notes.json`，
+  按 [版本说明](release-notes.md) 的固定模板写入 `release-notes.html`。
+  缺少 JSON、条目未覆盖或页面违反 DOM 契约时失败，并且不写页面。
+- hotfix 仅在该 JSON 已存在时生成同一页面。已有 `v<version>` tag 时不改写页面。
 - 本版 CHANGELOG 必须有实际变更条目，publish 据此生成 annotated tag 正文。
 
 ## Release 变更核对

@@ -382,6 +382,8 @@ python3 skills/mdf/scripts/mdf.py consolidate --repo /path/to/repository [--incr
 - feature 的 PRP 准备 implemented；已验证 Bug 准备 fixed。
 - release / hotfix 的版本聚合调用 release-closeout，可传发布日期、closures 和 hotfix 实际结果 JSON。
 - 校验文档与对象一致性，提交本次拥有的路径，自勾 consolidate，保留其他写入者的改动。
+- release 在版本根已存在、且还没有 `v<version>` tag 时，读取 `release-notes.json` 并写入 `release-notes.html`。
+  缺少 JSON 时返回 `release_notes_required`。hotfix 仅在该 JSON 已存在时生成。
 - `--incremental` 用于 merge/pr 内的 incr-consolidate，更新当前交付材料后记录本轮收敛结果。
 - feature、bugfix、release、hotfix 提交材料后对该 HEAD 执行全库 strict 校验。
   成功返回 `strict.head` 与 `strict.findings`；error 返回 `post_validation_failed`，修复后可重试。

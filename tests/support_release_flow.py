@@ -18,6 +18,41 @@ def analyze_history(work):
         execute(work.resolve(), plan, False, [])
 
 
+def write_release_notes_material(work, version):
+    import json
+    from mdf_core.foundation.constants import CHANGELOG_CATEGORIES
+    from mdf_core.lifecycle.closeout_render import aggregate_release_changes
+    from mdf_core.lifecycle.closeout_shape import unreleased_change_slugs
+
+    notes, *_rest = aggregate_release_changes(work, unreleased_change_slugs(work, version))
+    cards = []
+    for category in CHANGELOG_CATEGORIES:
+        for index, _text in enumerate(notes[category], start=1):
+            cards.append({
+                "title": f"{category} {index}",
+                "analogy": "对照技术原文。",
+                "before": "见原文中的旧行为。",
+                "after": "见原文中的新行为。",
+                "tip": "按技术原文执行。",
+                "hot": False,
+                "entries": [f"{category}#{index}"],
+            })
+    if not cards:
+        raise RuntimeError(f"{version} 没有可映射的 release notes")
+    document = {
+        "project": "示例项目",
+        "audience": "研发与测试",
+        "title": "本版变更",
+        "subtitle": "业务阅读页",
+        "summary": "本页覆盖全部原版条目。",
+        "groups": [{"id": "release", "label": "本版变更", "cards": cards}],
+        "checklist": [],
+        "glossary": [],
+    }
+    path = work / "changes" / "unreleased" / version / "release-notes.json"
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def prepared_release(python_exe, tmp_path, monkeypatch, *, github=True, pr=False, consolidate=True):
     repo, remote = (github_flow_repo(tmp_path, origin=True, pr=pr, previous_release=True) if github
                     else start_repo(tmp_path, previous_release=True))
@@ -43,6 +78,7 @@ def prepared_release(python_exe, tmp_path, monkeypatch, *, github=True, pr=False
     objective = work / "changes/unreleased/1.3.0/objectives.md"
     before, after = objective.read_text().split("- [ ] catch-up", 1)
     objective.write_text(before.replace("[ ]", "[x]") + "- [ ] catch-up" + after)
+    write_release_notes_material(work, "1.3.0")
     commit(work)
     analyze_history(work)
     sync = payload(mdf(python_exe, "catch-up", "--repo", str(work)))

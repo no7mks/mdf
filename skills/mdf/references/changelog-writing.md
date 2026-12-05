@@ -11,6 +11,7 @@
 | --- | --- | --- |
 | `changes/<version>/CHANGE.md` 与 child `CHANGE.md` | 机器审计、对象追溯与 SemVer bump 校验 | 完整保留 outcomes、evidence 与 `release_notes` 分类 |
 | 根 `CHANGELOG.md`（与 `publish` tag 正文） | 研发、测试、运维与产品读者 | 覆盖全部应发布事实与已核实 PR/MR 链接，不要求与 YAML 字符串逐字相同 |
+| `changes/<version>/release-notes.html` | 业务读者 | 锁定轮用固定模板生成；技术原文以本版 CHANGELOG 为准，见 [版本说明](release-notes.md) |
 
 ## 准入与过滤
 
@@ -64,4 +65,5 @@
 
 - 已在 `support/*` hotfix 发布的修复后续合入主线发 minor release 时，若 `CHANGELOG.md` 已有该 patch 章节，不重复照抄同一条目；确需提及则在条目中注明「同步自 `v<patch>`」。
 - release 在首次 `consolidate` CLI 聚合后，须按本规范润色本版 `CHANGELOG.md` 章节，提交后执行 `consolidate --incremental` 锁定。
+- 锁定轮按 [版本说明](release-notes.md) 把定稿后的本版章节逐条放进 `release-notes.html`。
 - hotfix 在构造 `--hotfix-change-json` 时即按本规范编写 `release_notes`；必要时在首次生成后润色 `CHANGELOG.md` 并执行 `consolidate --incremental`。
