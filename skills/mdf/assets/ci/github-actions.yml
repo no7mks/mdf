@@ -33,6 +33,19 @@ jobs:
           persist-credentials: ${{ github.event_name == 'push' }}
       - name: 按固定修订取出本体
         run: |
+          if [ -z "${MDF_REVISION:-}" ]; then
+            MDF_REVISION="$(python3 -B - "$GITHUB_WORKSPACE/.agents/skills/mdf/mdf_entry.py" <<'PY'
+          import ast, pathlib, sys
+          tree = ast.parse(pathlib.Path(sys.argv[1]).read_text("utf-8"))
+          rev = next((ast.literal_eval(n.value) for n in tree.body
+                      if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "REVISION" for t in n.targets)), "")
+          if not isinstance(rev, str) or not rev:
+              raise SystemExit("缺少有效的 MDF REVISION")
+          print(rev)
+          PY
+          )"
+          fi
           git init "$RUNNER_TEMP/mdf"
           git -C "$RUNNER_TEMP/mdf" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
           git -C "$RUNNER_TEMP/mdf" checkout --detach FETCH_HEAD

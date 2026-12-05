@@ -69,8 +69,10 @@
 
 - Python3、Git、MDF 为必需依赖；平台采集另需已登录的 gh/glab。
 - LLM 工具执行发生在 runner；模型推理使用所选服务，不要求原生平台 reviewer。
-- `MDF_ROOT` 是 runner 临时目录里按 `MDF_REVISION` 取出的 `skills/mdf`。
-- 第一版支持 origin 同仓；平台权限、分支保护、必需检查与通知由项目负责。
+- `MDF_ROOT` 是 runner 临时目录里按固定修订取出的 `skills/mdf`。
+  未显式设置 `MDF_REVISION` 时，从被检出候选（`B+H` 形成的 `T`）的 `.agents/skills/mdf/mdf_entry.py` 读取 `REVISION`。
+- 第一版支持 origin 同仓，同仓 PR 视为可信任输入，直接以 `B+H`（`T`）的完整内容（含 MDF 本体与配置）验收；不为 PR commit 隔离做无用设计。
+  平台权限、分支保护、必需检查与通知由项目负责。
 - 项目提供 checkout 外已存在且可写的绝对 `CI_ARTIFACT_DIR`；context、audit 与运行日志均置于该目录。
   每次调用 Core 前设置 `MDF_LOG_DIR="$CI_ARTIFACT_DIR/mdf-logs"`，Python 使用 `-B`；不把输入、日志或 bytecode 写进被审 checkout。
 

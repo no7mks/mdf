@@ -18,16 +18,31 @@ mdf-review:
       MDF_OUTPUT="$CI_BUILDS_DIR/mdf-review-$CI_JOB_ID"
       MDF_TREE="$CI_BUILDS_DIR/mdf-$CI_JOB_ID"
       mkdir -p "$MDF_OUTPUT"
-      git init "$MDF_TREE"
-      git -C "$MDF_TREE" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
-      git -C "$MDF_TREE" checkout --detach FETCH_HEAD
-      MDF_ROOT="$MDF_TREE/skills/mdf"
       if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
         git fetch --tags origin
         git fetch origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
         MDF_POLICY="$(git rev-parse FETCH_HEAD)"
         MDF_HEAD="${CI_MERGE_REQUEST_SOURCE_BRANCH_SHA:-$CI_COMMIT_SHA}"
         git checkout --detach "$MDF_HEAD"
+      fi
+      if [ -z "${MDF_REVISION:-}" ]; then
+        MDF_REVISION="$(python3 -B - "$CI_PROJECT_DIR/.agents/skills/mdf/mdf_entry.py" <<'PY'
+      import ast, pathlib, sys
+      tree = ast.parse(pathlib.Path(sys.argv[1]).read_text("utf-8"))
+      rev = next((ast.literal_eval(n.value) for n in tree.body
+                  if isinstance(n, ast.Assign)
+                  and any(isinstance(t, ast.Name) and t.id == "REVISION" for t in n.targets)), "")
+      if not isinstance(rev, str) or not rev:
+          raise SystemExit("缺少有效的 MDF REVISION")
+      print(rev)
+      PY
+      )"
+      fi
+      git init "$MDF_TREE"
+      git -C "$MDF_TREE" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
+      git -C "$MDF_TREE" checkout --detach FETCH_HEAD
+      MDF_ROOT="$MDF_TREE/skills/mdf"
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
         python3 -B "$MDF_ROOT/assets/ci/review.py" --repo "$CI_PROJECT_DIR" \
           --source "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" --head "$MDF_HEAD" \
           --target "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" \
