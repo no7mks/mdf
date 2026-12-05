@@ -19,9 +19,12 @@
 
 本节固化演进过程中必须完整保留的四大内核、仓库事实基线与分阶段推进路线。
 
-- 代码核对基线为 `0550d3a2f3d75c1c7c66f87519200483ed81edeb`：
-  - 已支持 `github-flow` 及 `--against` / `--read-only` / `--output` 外部 `IG` 审阅旁路。
-  - 树内仍保留 `gitflow` 及 `skills/mdf/assets/ci/` 项目侧 CI 示例模板与 `workflow ci` 渲染入口。
+- 代码核对基线为 `fd26ea103cc3c5c55528d5ad28616cf18a2e4921`：
+  - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）、
+    静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）及 `consolidate` 全库 strict 校验。
+  - CI 示例模板（`skills/mdf/assets/ci/`）在未设 `MDF_REVISION` 时，从被检出候选（`B+H` 形成的 `T`）的
+    `.agents/skills/mdf/mdf_entry.py` 单源读取 `REVISION`；树内仍保留 `gitflow` 与 `workflow ci`。
+- **同仓 PR 信任边界**：同仓 PR 视为可信任输入，CI 验收直接使用 `B+H`（`T`）的完整内容（包含其中的 MDF 本体修订与配置），不为隔离 PR commit 增加无用设计。
 - 必须完整保留四大高价值内核，演进目标是卸除防卫过当的流程税而非退回无序开发：
   1. **契约先行 + 角色物理隔离的双盲 TDD**（消除同源偏见；仅无外部契约变化的低风险小改动走轻量快车道）。
   2. **“过程增量账本”与“系统当前事实（SSOT）”严格分离**的文档体系。
@@ -31,10 +34,10 @@
 
 | 阶段 / 梯队 | 任务 | 推进原则 |
 | --- | --- | --- |
-| 第一梯队（长链路止血） | `T03` | 补齐编排硬熔断、派工底线与 `!sudo` 直通 |
-| 第二梯队（日常高频降噪） | `T05` | 开通免过程目录的低风险轻量快车道 |
-| 条件提前项 | `T06` | 常规排第三梯队；启动任何跨模块大体积改造前优先前置实施 |
-| 第三梯队（精治与深水区契约） | `T07`、`T08`、`T09`（及未提前的 `T06`） | 按实际痛点频次推进契约级证据与跨机互认；主干最终历史折叠涉及合并契约最后收尾 |
+| 第一梯队（长链路止血） | `T03` | 补齐编排硬熔断、派工底线与 `!sudo` 直通，清零全仓冲突的“永不停机”条款 |
+| 第二梯队（日常高频降噪） | `T05` → `T07` | 先开通免目录轻量快车道（含薄入口升级），再上移 `evidence` 粒度消除 `consolidate` 文件级连坐 |
+| 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（须先拆分已达 498/500 行的 `code-review.md`） |
+| 第三梯队（深水区契约） | `T08` → `T09`（及未提前的 `T06`） | 先评估 `smoke` 耗时（371s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
 - 只实现最新唯一契约，不引入旧版兼容层、双轨协议或历史识别分支。
 - 本仓库自身仅使用 `master` 分支开发与提交；全局禁用 `rebase`，异名分支禁用 `ff-only` merge。
@@ -56,10 +59,12 @@
 
 - [ ] 为外层自动编排建立阶段返工/压缩硬熔断与结构化挂起交接，并统一注入 Subagent 公共底线与入口 `!sudo` 直通机制。
 - 优先级：第一梯队（长链路止血）；在项目本体缓存之上推进，等待耗时边界沿用 [PR 有界等待](skills/mdf/references/pr.md#当前调用内轮询)。
-- 现状：`deliver-policy.md` 缺单阶段总返工与压缩上限且与 `integrate.md`“永不停机”冲突；独立 Subagent 缺统一底线头；`SKILL.md` 未识别 `!sudo`。
+- 现状：`deliver-policy.md` 缺单阶段总返工与压缩上限，协议文本已达 12,800+ 行（单次 `deliver` 载入超 3,000 行）；
+  “永远不许停下来”仍在 `integrate.md`（3 处）、`collab-mode.md`、`start.md`、`README.md`、`GLOSSARY.md` 共 5 文件 7 处存在；
+  独立 Subagent 缺统一底线头；`SKILL.md` 未识别 `!sudo`。
 - 实施范围：
   - 建立阶段级返工预算（主 Agent 与嵌套委托共用同一计数），同时约束“同一错误连续无进展上限”与“单阶段总返工轮次上限”（覆盖 Flaky 震荡与审查拉锯）。
-  - 接入可观测的上下文膨胀/压缩信号（宿主提供 Compaction 计数时直接读取，否则按交互轮次/累计日志预算触发），修订“永远不许停下来”的冲突条款。
+  - 接入可观测的上下文膨胀/压缩信号（宿主提供 Compaction 计数时直接读取，否则按交互轮次/累计日志预算触发），统一修订全仓 7 处“永远不许停下来”冲突条款。
   - 触线立即停止写入与重试，输出结构化挂起摘要（**已完成项 + 已通过证据 + 已排除死胡同 + 当前阻塞点 + 恢复锚点**），支持换新会话无缝续办。
   - 为 `design`、`write-tests`、`implement`、`converge`、`code-review` 统一建立精简公共派工头，固定注入最小变更、严守范围、真实验证底线及本任务约束/恢复锚点。
   - 在 `SKILL.md`、`common.md`、`deliver-policy.md` 入口显式支持 `!sudo` 直通语义，并与 `--yolo` 严格区分：
@@ -75,15 +80,17 @@
   - [公共规则](skills/mdf/references/common.md)
   - [推进策略](skills/mdf/references/deliver-policy.md)
   - [交付编排](skills/mdf/references/deliver.md)
+  - [联调规则](skills/mdf/references/integrate.md)
 
 ## T05 按影响面分级的免账本轻量快车道
 
 - [ ] 为低风险、小范围、无外部契约变化的改动设立免过程目录与免账本的轻量快车道。
-- 优先级：第二梯队（日常高频降噪）；复用 `check` 静态检查入口。
-- 现状：`$mdf adhoc` 仍建独立材料目录与七项账本；既有分支的无账本收口仍强制创建 `changes/unreleased/<slug>/`、`CHANGE.md` 及全套报告，导致单版本堆积两百余个变更子目录。
+- 优先级：第二梯队（日常高频降噪，2A）；复用 `check` 静态检查入口。
+- 现状：`$mdf adhoc` 仍建独立材料目录与七项账本；既有分支的无账本收口仍强制创建 `changes/unreleased/<slug>/`、`CHANGE.md` 及全套报告；
+  在 `github-flow` PR mode 下，连 1 行 `.agents/skills/mdf/mdf_entry.py` 薄入口升级也被 `trunk-pr` 归入需跑 `smoke` 的重型 `adhoc` PR。
 - 实施范围：
   - 建立基于变更影响面的分级判据（综合公开接口、配置 schema、权限/鉴权、数据迁移与跨模块依赖，而非仅看改动行数）。
-  - 为确认无外部契约变化的低风险小改动（小文案修正、局部非契约配置调整、微小内部修补）开通免账本快车道：
+  - 为确认无外部契约变化的低风险小改动（小文案修正、局部非契约配置调整、微小内部修补，以及 `.agents/skills/mdf/` 薄入口升级等极轻量维护改动）开通免账本快车道：
     - 免建 `changes/unreleased/<slug>/` 过程目录、阶段勾选账本与冗余过程报告。
     - 仅执行必要的针对性测试（如相关 `quick` 用例）与确定性静态检查，单提交直通集成（本地合入或轻量 PR）。
   - 明确完整双盲 TDD 与标准交付流转的边界：触及外部行为契约、高敏路径（权限、安全、计费、存储结构）或跨模块特性仍走标准隔离流程。
@@ -91,17 +98,40 @@
 - 边界与待决策：
   - 快车道准入校验与升级条件在启动时定型；发版说明需汇总时支持从规范化 Git 提交提取，不再强迫每笔微小改动落地独立 `changes/` 子目录。
 - 完成并删除的条件：
-  - 日常小修小补无需创建 `changes/unreleased/<slug>/` 与多份账本即可合规单提交集成，版本下变更子目录堆积显著消除。
+  - 日常小修小补与薄入口升级无需创建 `changes/unreleased/<slug>/` 与多份账本即可合规单提交集成，版本下变更子目录堆积显著消除。
   - 触及公开契约、权限或数据结构的改动即使只有数行也会被准确路由至标准流程。
 - 参考起点：
   - [Adhoc 流程](skills/mdf/references/adhoc.md)
   - [无账本收口](skills/mdf/references/adhoc-change.md)
+  - [Trunk PR 接管](skills/mdf/scripts/mdf_core/workspace/dev_pr.py)
+
+## T07 证据粒度向公开契约层上移
+
+- [ ] 区分内部私有实现微调与外部可感知契约变动，消除文件级连坐引发的机械盖章提交。
+- 优先级：第二梯队（日常高频降噪，2B，位于 `T05` 之后）；复用 `check` 与 `fact-audit` 的分层检查。
+- 现状：`validate_evidence.py` 绑定具体源码路径并按 `commit_is_after` 判 `evidence.stale`；
+  `470948a` 在非 adhoc 交付的 `consolidate` 与交付前强制全库 `validate --level strict` 后，私有重构或改注释引发的连坐会在每次本地收口阻断，逼出应付式盖章提交。
+- 实施范围：
+  - 将事实页 `evidence` 新鲜度锚点上移至文档所述的公开契约与可观察行为（公开接口、CLI 参数、配置键集、schema、错误码与核心行为测试）。
+  - 在收口前增量核验中，若源码内部重构未改变文档所述契约与架构事实，支持通过轻量内容/契约指纹记录“已复核未变”，免除凑数式文档正文提交。
+  - 架构切面页（`docs/system/architecture/`）继续绑定模块职责与依赖边界变化，确保真实结构演进不被漏检。
+- 边界与待决策：
+  - 优先采用语言无关或低维护成本的契约锚定手段（公开契约文件、接口定义、契约测试与结构化摘要指纹），不引入脆弱的重型多语言 AST 解析器。
+  - 接口签名未变但权限、状态流转或错误语义改变时，仍由增量语义审阅识别并要求同步文档。
+- 完成并删除的条件：
+  - 内部私有实现重构与代码注释调整不再迫使开发者或 Agent 追加应付式文档印章提交。
+  - 公开接口、配置键、错误码或模块边界的实际变动仍能可靠触发事实页更新核验。
+- 参考起点：
+  - [evidence 校验](skills/mdf/scripts/mdf_core/inspection/validate_evidence.py)
+  - [consolidate 候选校验](skills/mdf/scripts/mdf_core/lifecycle/consolidation.py)
+  - [fact update 规则](skills/mdf/references/fact-update.md)
 
 ## T06 大体积增量按模块分片审查与边界汇总
 
 - [ ] 当未审增量超过单次有效审阅阈值时，自动由“多人重审整包”切换为“按模块隔离分片审查 + 跨模块边界汇总”。
-- 优先级：条件提前项（常规列第三梯队；启动任何跨模块大体积重构前优先前置实施）；派工底线复用 T03。
-- 现状：冻结 `roster` 默认 `replicate`（多人审同一整包）；无 `roster` 不拆分超大单模块；`assets/ci/review.py` 仅按路径步进轮询，且均缺跨模块边界汇总。
+- 优先级：条件提前项（常规列第三梯队；启动任何跨模块大体积重构前优先前置实施）；派工底线复用 `T03`。
+- 现状：冻结 `roster` 默认 `replicate`（多人审同一整包）；无 `roster` 不拆分超大单模块；`assets/ci/review.py` 仅按路径步进轮询且缺跨模块边界汇总；
+  [code-review.md](skills/mdf/references/code-review.md) 已达 498/500 行硬上限，启动本项前须先按职责拆页至每篇 ≤350 行。
 - 实施范围：
   - 设定单名 Reviewer 有效上下文容量阈值（综合未审净 Diff 体积、文件数与必要上下文）；超阈值自动切换分片审查，不再叠加整包 `replicate` 人数硬抗。
   - 按 `.mdf/modules.yaml` 模块边界与目录内聚度切分局部审查片，单模块仍超阈值时按子包/职责边界二次切分，确保待审路径全覆盖无遗漏。
@@ -118,30 +148,13 @@
   - [审查准备实现](skills/mdf/scripts/mdf_core/reviewing/prepare.py)
   - [项目侧 CI 分派示例](skills/mdf/assets/ci/review.py)
 
-## T07 证据粒度向公开契约层上移
-
-- [ ] 区分内部私有实现微调与外部可感知契约变动，消除文件级连坐引发的机械盖章提交。
-- 优先级：第三梯队（按需精治）；复用 `check` 与 `fact-audit` 的分层检查。
-- 现状：`validate_evidence.py` 绑定具体源码路径并按 `commit_is_after` 判 `evidence.stale`，仅重构私有实现或改注释即判文档过期，逼出无实质信息的应付式盖章。
-- 实施范围：
-  - 将事实页 `evidence` 新鲜度锚点上移至文档所述的公开契约与可观察行为（公开接口、CLI 参数、配置键集、schema、错误码与核心行为测试）。
-  - 在收口前增量核验中，若源码内部重构未改变文档所述契约与架构事实，支持通过轻量内容/契约指纹记录“已复核未变”，免除凑数式文档正文提交。
-  - 架构切面页（`docs/system/architecture/`）继续绑定模块职责与依赖边界变化，确保真实结构演进不被漏检。
-- 边界与待决策：
-  - 优先采用语言无关或低维护成本的契约锚定手段（公开契约文件、接口定义、契约测试与结构化摘要指纹），不引入脆弱的重型多语言 AST 解析器。
-  - 接口签名未变但权限、状态流转或错误语义改变时，仍由增量语义审阅识别并要求同步文档。
-- 完成并删除的条件：
-  - 内部私有实现重构与代码注释调整不再迫使开发者或 Agent 追加应付式文档印章提交。
-  - 公开接口、配置键、错误码或模块边界的实际变动仍能可靠触发事实页更新核验。
-- 参考起点：
-  - [evidence 校验](skills/mdf/scripts/mdf_core/inspection/validate_evidence.py)
-  - [fact update 规则](skills/mdf/references/fact-update.md)
-
 ## T08 验证与审查凭证的跨设备可携带与 `IG` 互认
 
 - [ ] 建立基于内容树与规则指纹的凭证核验底座，打通跨设备增量凭证同步与远端集成门禁（`IG`）互认。
-- 优先级：第三梯队（按需精治，不依赖 T09 历史折叠）；工具修订与凭证规则沿用项目本体缓存：兼容修订保留既有凭证，契约版本看 manifest 的 `schema_version`。
-- 现状：`clear-commits.json` 仅保存在单机本地 `.git/mdf/` 且只存四个 commit SHA，双机切换续办同一分支无法共享已完成的验证与审查基线。
+- 优先级：第三梯队（深水区契约，先于 `T09`；启动前评估 `smoke` 耗时与包体积治理）；
+  工具修订与凭证规则沿用项目本体缓存：兼容修订保留既有凭证，契约版本看 manifest 的 `schema_version`。
+- 现状：`ca06bca` 已通过 [verification_inputs.py](skills/mdf/scripts/mdf_core/execution/verification_inputs.py) 支持单机纯非输入文档改动复用慢测试，
+  但 `clear-commits.json` 仍仅保存在单机本地 `.git/mdf/` 且只存四个 commit SHA，双机切换续办同一分支无法共享已完成的验证与审查基线。
 - 实施范围：
   - 将 `verify`、`code-review`、`fact-audit` 凭证锚定到**内容树（`tree` SHA）+ 生效规则/配置指纹 + 报告摘要指针**，支持跨 commit 与跨端等价核验。
   - 对比轻量远端 Git 引用（如专用命名空间 ref / notes）与远端 `IG` 检查记录的读写成本和离线可用性，选定最小可携带载体。
@@ -154,19 +167,21 @@
   - 内容树、测试配置或审查规则变化，或远端凭证缺失/损坏时，准确回退到所需复检范围，绝不产生假通过。
 - 参考起点：
   - [本地 clear commit](skills/mdf/scripts/mdf_core/workspace/clear_commits.py)
+  - [验证声明输入](skills/mdf/scripts/mdf_core/execution/verification_inputs.py)
   - [远端同步 catch-up](skills/mdf/references/catch-up.md)
 
 ## T09 分支过程留痕与主干最终历史折叠解耦
 
 - [ ] 在敲定已推送分支合并契约的前提下，将汇入主干一跳的过程账本与中间合流折叠为干净业务语义提交，并复用同树凭证免重跑。
-- 优先级：第三梯队（深水区契约收尾）；复用 T08 的同内容树（`tree` SHA）凭证延续机制。
-- 现状：本地 `squash` 不跨 merge；`pull_finish.py` 强制双亲 merge 保留原 `source head`，使 PR 多轮返工已 push 的过程碎提交仍留在主干可达历史中。
+- 优先级：第三梯队（深水区契约收尾，严格在 `T08` 之后）；复用 `T08` 的同内容树（`tree` SHA）凭证延续机制。
+- 现状：`cded1b7` 已通过 [squash_state.py](skills/mdf/scripts/mdf_core/lifecycle/squash_state.py) 支持本地线性尾段 squash 后映射流程端点，
+  但本地 `squash` 仍不跨 merge；`pull_finish.py` 强制双亲 merge 保留原 `source head`，使 PR 多轮返工已 push 的过程碎提交仍留在主干可达历史中。
 - 实施范围：
   - 启动时先敲定“已 push 多轮返工 PR 分支”的外部合并契约（如受控平台 Squash Merge，或从目标主线生成同 `tree` 干净候选分支做双亲 Merge）。
   - 最终集成方式严守全局禁用 `rebase` 与异名分支禁用 `ff-only` 的硬约束。
   - 解耦“开发分支过程留痕”与“受保护主干最终历史”：开发期继续保留细粒度检查点与多角色分支以便中断恢复。
   - 在最终汇入主干一跳，将纯流程账本勾选与未共享/中间角色合流折叠为干净的业务语义提交（允许确有独立回滚价值的大交付保留有限几笔清晰业务提交）。
-  - 复用 T08 基于最终 `tree` SHA + 规则输入指纹的凭证核验：折叠前后内容树与规则输入一致时，已通过的验证与审查凭证直接延续生效，不触发全量重跑。
+  - 复用 `T08` 基于最终 `tree` SHA + 规则输入指纹的凭证核验：折叠前后内容树与规则输入一致时，已通过的验证与审查凭证直接延续生效，不触发全量重跑。
   - 同步更新 `pull_finish.py`、本地 `merge`、release 发布 tag ancestry、hotfix 回合与 close-out 恢复核验逻辑，保留源交付审计追溯链。
 - 边界与待决策：
   - 不改写已进入受保护主干或已打发布 tag 的公共历史；外部合并契约未拍板前不局部放宽 `pull_finish.py` 校验。
@@ -175,4 +190,5 @@
   - 纯历史折叠不触发已通过检查的无意义全量重跑，实质代码或规则改动仍严格触发复检。
 - 参考起点：
   - [本地 squash 规则](skills/mdf/references/squash.md)
+  - [squash 端点映射](skills/mdf/scripts/mdf_core/lifecycle/squash_state.py)
   - [PR 合并核验](skills/mdf/scripts/mdf_core/lifecycle/pull_finish.py)
