@@ -154,8 +154,8 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - 其他 decision 默认自动裁定，confidence < 0.8 请求用户确认；显式 until 不执行截止 intent。
   - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效。详见 deliver。
 - `$mdf fix <bug-id> [--yolo]` 只接受一个 Bug，`--yolo` 可在 bug-id 前或后。缺 ID 时先询问。
-  - 走 deliver 时沿用其确认规则。原地修复时 `--yolo` 仅自动确认内部 clarify。
-  - 两条路径均不跳过红灯或回归验证，也不代替测试门槛批准。
+  - 走 deliver 时沿用其确认与裁定规则。原地修复时 `--yolo` 仅自动确认内部 clarify，不代替测试门槛批准。
+  - 两条路径均不跳过红灯或回归验证。
 - `$mdf bug close <bug-id> --fixed-in <version>`：ID 与稳定 SemVer 必填；
   release 上版本须与分支一致；hotfix 须与已固定发布版本一致，通过验收后关闭 Bug。
 - 人工 feature 的 `$mdf verify smoke` 先按 `references/verify.md` 解析为 branch 主链。
@@ -241,10 +241,11 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 1. 先核对目标根（或该 intent 的豁免）。tree 直接把当前目标目录交给 CLI 定位 Git 根。
    其他 intent 的目标边界不明时，澄清后回到 3。
 2. 对 `fix` 先核对目标仓库的 `.mdf/manifest.yaml`，仅当 `workflow.model: github-flow` 且 `closeout.mode: pr` 时转入交付。
+   - 省略 `workflow` 视同 `gitflow`，省略 `closeout` 视同 `local`；仅在文件缺失、不可读或配置非法时停止并报告。
    - 转入交付时保留完整 Bug ID。简写用 `list --repo "$REPO_ROOT" --type bug` 按去前缀本体或文件名 slug 解析为唯一 Bug 的完整 ID。
      无匹配或有歧义时停止询问。
    - 按 `$mdf deliver <bug-id> [--yolo]` 直接执行 `references/deliver.md`，仅在原调用带 `--yolo` 时传入，不再执行原地修复。
-   - 其他组合执行 `references/fix.md`。无法确定配置时停止并报告。
+   - 其他组合执行 `references/fix.md`。
 3. 完整读取命中 intent，只按其声明条件读取公共引用；缺失材料时停止并报告。
 
 - 按 intent 用 Markdown 与 `manifest` 留下可验证的演进记录。

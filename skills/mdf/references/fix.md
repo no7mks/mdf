@@ -69,7 +69,7 @@ CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py"`。
 本节确定入口前置、Bug 定位与写入边界。
 
 - 解析 `REPO_ROOT` 并运行 `check --profile entry`。验收：`normal_workflows_allowed: true`。
-- 运行 `git branch --show-current`：为 `master` 或为空（detached HEAD）时在任何写入前停止并报告。
+- 运行 `git branch --show-current`：为 `workflow.trunk`（gitflow 默认 `master`）或为空（detached HEAD）时在任何写入前停止并报告。
 - 参数：
   - 位置参数恰好一个 Bug ID；`--yolo` 可在其前或后。
   - 其他 `--` token 按入口未知参数停止。
@@ -94,7 +94,7 @@ CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py"`。
 
 - ❌ 边界：
   - 不读取当前 Gitflow kind，不 start、不创建或切换 worktree。
-  - 写入落点按 `common.md`：master 不直接修改或提交。
+  - 写入落点按 `common.md`：`workflow.trunk`（gitflow 默认 `master`）不直接修改或提交。
   - 不写 child Change，不填 `fixed_in`，不把对象标为 `closed`。
 
 ### 澄清

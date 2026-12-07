@@ -211,7 +211,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
      已有在途交付则报告错误并停止，不续办、不重新 start；以 `list` 的 `in_progress` 为准。
    - 唯一命中 Bug：本地已存在 `bugfix/<Bug ID>` 或其 worktree 时，该 bugfix 为在途交付；
      若当前已锁定另一交付则报告错误并停止，不续办、不重新 start。
-   - 唯一命中 Bug，当前已锁定 release 或 hotfix、Bug 为 active `open` 且无上述 bugfix 分支；
+   - 唯一命中 Bug，当前已锁定 release 或 hotfix、Bug 为 active `open`（或需补齐复现/恢复测试的 `fixed`）且无上述 bugfix 分支；
      此时不 start、不改绑，将该 Bug 记入本次剩余开发工作。
    - 唯一命中 Bug 的其他情况 → bugfix，将该 Bug ID 交给 start。
 
@@ -300,7 +300,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - fact 前的 hook 读取 [pre-gitflow-finish](pre-gitflow-finish.md)；失败仅汇报，
   非文档改动退勾后回到本表补审补测；已执行的 hook 不因补测或 fact 重审而重跑。
-- 直接修复 Bug 时按 [Bug test 契约](known-bug-tests.md) 执行，改生产实现前确认有效红灯，标为 `fixed` 前恢复测试并验证。
+- 修复 Bug 时（含 `bugfix` 交付与 release/hotfix 直接修复）按 [Bug test 契约](known-bug-tests.md) 执行，改生产实现前确认有效红灯，标为 `fixed` 前恢复测试并验证。
 - release/hotfix 可修 Bug：不另开 bugfix，不写 bugfix child Change。
 - 步骤 3 的被委托 intent 完成后返回 2；各 intent 的“结束”只结束该次内部委托，不结束 deliver。
 - merge/pr 的 target 前进、review/CI 反馈与冲突，在该调用内继续 incremental-integration。

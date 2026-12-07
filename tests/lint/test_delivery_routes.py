@@ -155,11 +155,16 @@ def test_fix_dispatches_to_deliver_only_for_github_flow_pr():
     entry = (skill_dir("mdf") / "SKILL.md").read_text(encoding="utf-8")
     dispatch = entry.split("步骤 3 的执行顺序", 1)[1].split("内部路由与 CLI 形式", 1)[0]
     assert "仅当 `workflow.model: github-flow` 且 `closeout.mode: pr`" in dispatch
+    assert "省略 `workflow` 视同 `gitflow`，省略 `closeout` 视同 `local`" in dispatch
     assert "唯一 Bug 的完整 ID" in dispatch
     assert "`$mdf deliver <bug-id> [--yolo]`" in dispatch
     assert "直接执行 `references/deliver.md`" in dispatch
     assert "其他组合执行 `references/fix.md`" in dispatch
-    assert "known-bug-tests.md" in workflow("deliver")
+    assert "原地修复时 `--yolo` 仅自动确认内部 clarify，不代替测试门槛批准" in entry
+    deliver = workflow("deliver")
+    assert "known-bug-tests.md" in deliver
+    assert "含 `bugfix` 交付与 release/hotfix 直接修复" in deliver
+    assert "需补齐复现/恢复测试的 `fixed`" in deliver
     help_fix = workflow("help").split("- `$mdf fix <bug-id>`", 1)[1].split("- `$mdf bug close", 1)[0]
     assert "github-flow + pr" in help_fix and "$mdf deliver <bug-id>" in help_fix
     assert "跳过 pr 和 close-out 的入口确认" in help_fix
@@ -183,7 +188,7 @@ def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():
         "`--yolo` 时主 Agent 依据仓库证据与 Bug",
         "不代替该项批准", "不按分支 kind 选择 smoke 或 release",
         "不调用 `$mdf verify --scope branch`",
-        "master 不直接修改或提交",
+        "`workflow.trunk`（gitflow 默认 `master`）不直接修改或提交",
         "标为 `fixed`",
         "未记录有效红灯不得改生产实现",
         "导入错误、编译失败或环境故障不算有效红灯",
