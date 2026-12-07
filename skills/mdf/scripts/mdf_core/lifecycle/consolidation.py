@@ -164,11 +164,16 @@ def consolidate(repo, args):
     pending = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
     if pending:
         raise MDFError("consolidate 前置未完成", code="stage_prerequisite", details={"pending": pending})
-    from mdf_core.lifecycle.coverage_gate import require
-    require(repo, root, source)
     from mdf_core.lifecycle.catchup import require_completed_attempt
     require_completed_attempt(repo, source)
     details = branch_details(source)
+    if details["kind"] != "adhoc":
+        from mdf_core.execution.coverage import valid_coverage
+        from mdf_core.execution.verification import repo_verification
+        path_report = root / "verification-report.json"
+        report = read_json(path_report) if path_report.is_file() else {}
+        if not valid_coverage(repo_verification(repo), source, report):
+            raise MDFError("coverage 未通过或与当前配置不符", code="verification_report_not_reusable")
     versioned = details["kind"] in {"release", "hotfix"}
     version = details["version"] or data.get("version")
     result = None

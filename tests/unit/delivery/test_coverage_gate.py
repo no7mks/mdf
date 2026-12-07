@@ -1,58 +1,84 @@
-"""交付 coverage 的清单、历史证据与续办状态。"""
+"""所有验证报告消费者共用的 coverage 证据校验。"""
 import json
 
 import pytest
 
-from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle import coverage_gate as gate
+from mdf_core.execution.coverage import summarize_coverage, valid_coverage
+from mdf_core.execution.modules import parse_modules
+from test_coverage import configuration
 
 
-@pytest.mark.parametrize("suffix", ["", "  ", "（自动验收）", " （说明）  "])
-def test_start_parses_the_same_labels_as_route(suffix):
-    steps = f"- [ ] verify branch\n- [ ] coverage{suffix}\n- [ ] fact audit\n"
-    assert gate.start_steps(steps, True) == steps
-    with pytest.raises(MDFError):
-        gate.start_steps(steps.replace("[ ] coverage", "[x] coverage"), True)
-    with pytest.raises(MDFError):
-        gate.start_steps(steps, False)
+def evidence(tmp_path):
+    targets = {"lines": 80}
+    plan = parse_modules(configuration({"targets": targets})).verification()
+    (tmp_path / "coverage.json").write_text(json.dumps({"metrics": {"lines": {"covered": 8, "total": 10}}}))
+    item = dict(plan.plan("smoke")[-1], passed=True, exit_code=0, log="first", coverage=summarize_coverage(tmp_path, targets))
+    return plan, item
 
 
-@pytest.mark.parametrize("names", [
-    ["verify branch", "fact audit"], ["coverage", "verify branch", "fact audit"],
-    ["verify branch", "coverage", "coverage", "fact audit"], ["verify branch", "fact audit", "coverage"],
-])
-def test_position_rejects_missing_misordered_or_duplicate_steps(names):
-    with pytest.raises(MDFError):
-        gate.check_position(names, True)
+@pytest.mark.parametrize("damage", ["coverage", "coverage_targets", "id", "command", "passed", "duplicate", "metric"])
+def test_reject_invalid_or_missing_evidence(tmp_path, damage):
+    plan, item = evidence(tmp_path)
+    report = {"branch": "feature/app", "scope": "branch", "all_passed": True, "results": [item]}
+    assert valid_coverage(plan, "feature/app", report)
+    if damage == "duplicate":
+        report["results"].append(item)
+    elif damage == "metric":
+        item["coverage"]["metrics"]["lines"]["covered"] = 7
+    else:
+        del item[damage]
+    assert not valid_coverage(plan, "feature/app", report)
+    assert valid_coverage(plan, "release/1.0.0", report)
+    assert valid_coverage(plan, "adhoc/app", report)
 
 
-def test_series_needs_passing_baseline_and_current_config():
-    branch = "feature/example"
-    item = {"id": "coverage", "command": "measure", "coverage_targets": {"lines": 90}}
-    result = dict(item, passed=True, exit_code=0, log="logs", report={"all_passed": True})
-    report = dict(branch=branch, results=[result], all_passed=True)
-    old = dict(report, results=[dict(result, command="old")])
-    assert gate.passed(old, branch) and not gate.valid(old, branch, [item])
-    assert gate.valid(report, branch, [item]) and not gate.valid(report, "other", [item])
-    assert not gate.valid_series({gate.REPORTS[1]: report}, branch, [item])
-    assert gate.valid_series({gate.REPORTS[0]: old, gate.REPORTS[1]: report}, branch, [item])
-    for broken in ({"passed": False}, {"exit_code": 1}, {"report": {}}, {"coverage_targets": {"lines": True}}):
-        failed = dict(report, results=[dict(result, **broken)])
-        assert not gate.passed(failed, branch)
-        assert not gate.valid_series({gate.REPORTS[0]: report, gate.REPORTS[1]: failed}, branch, [item])
+def test_incremental_reuse_requires_original_path_or_new_measurement(tmp_path):
+    plan, item = evidence(tmp_path)
+    original = dict(item, passed=False, error="test_report_failed")
+    evidence_data = {"original": original, "reused": [], "runs": []}
+    item["incremental"] = evidence_data
+    report = {"branch": "feature/app", "scope": "branch", "all_passed": True, "results": [item]}
+    assert not valid_coverage(plan, "feature/app", report)
+    evidence_data["reused"].append({"path": "first/coverage.json"})
+    assert valid_coverage(plan, "feature/app", report)
+    original.update(error="verify_command_failed", exit_code=1,
+                    coverage=dict(item["coverage"], command_passed=False, all_passed=False))
+    assert valid_coverage(plan, "feature/app", report)
+    original.update(error="coverage_failed", coverage={"all_passed": False})
+    assert not valid_coverage(plan, "feature/app", report)
+    evidence_data["reused"].clear()
+    evidence_data["runs"].append({"exit_code": 0, "log": "merged", "coverage": item["coverage"]})
+    assert valid_coverage(plan, "feature/app", report)
 
 
-@pytest.mark.parametrize("state,expected", [
-    ({"base": "old"}, False), ({"base": "old", "target": "develop"}, True),
-    ({"target": "develop", "accepted_head": "now"}, False),
-    ({"target": "develop", "accepted_head": "old"}, True),
-])
-def test_resume_distinguishes_initial_receipt_and_rework(tmp_path, monkeypatch, state, expected):
-    from mdf_core.lifecycle import catchup, target_integration
-    from mdf_core.workspace import merge_policy
-    path = tmp_path / "integration.json"
-    path.write_text(json.dumps(state))
-    monkeypatch.setattr(catchup, "pending_attempt", lambda *_: False)
-    monkeypatch.setattr(target_integration, "state_path", lambda *_: path)
-    monkeypatch.setattr(merge_policy, "sha", lambda *_: "now")
-    assert gate.resuming_increment(tmp_path, "feature/example") is expected
+@pytest.mark.parametrize("damage", [{"exit_code": False}, {"exit_code": 0.0}, {"log": True}, {"log": "  "},
+                                    {"details": {"timeout_seconds": 1}}, {"log": "first"}])
+def test_fresh_increment_after_passing_measurement(tmp_path, damage):
+    plan, item = evidence(tmp_path)
+    original = dict(item, passed=False, error="test_report_failed")
+    (tmp_path / "coverage.json").write_text('{"metrics":{"lines":{"covered":9,"total":10}}}')
+    item["coverage"] = summarize_coverage(tmp_path, item["coverage_targets"])
+    run = dict(exit_code=0, log="merged", coverage=item["coverage"])
+    item["incremental"] = {"original": original, "runs": [run], "reused": []}
+    report = dict(branch="feature/app", scope="branch", all_passed=True, results=[item])
+    assert valid_coverage(plan, "feature/app", report)
+    run.update(damage)
+    assert not valid_coverage(plan, "feature/app", report)
+
+
+@pytest.mark.parametrize("damage", [{"log": 3}, {"log": " "}, {"details": {"timeout_seconds": 5}},
+                                    {"error": "coverage_failed"}])
+def test_invalid_original_cannot_supply_coverage(tmp_path, damage):
+    plan, item = evidence(tmp_path)
+    original = {**item, **damage}
+    item["incremental"] = {"original": original, "reused": [f'{original["log"]}/coverage.json']}
+    report = dict(branch="feature/app", scope="branch", all_passed=True, results=[item])
+    assert not valid_coverage(plan, "feature/app", report)
+
+
+@pytest.mark.parametrize("code", [False, 0.0, "0", None])
+def test_exit_code_must_be_integer(tmp_path, code):
+    plan, item = evidence(tmp_path)
+    item["exit_code"] = code
+    report = dict(branch="feature/app", scope="branch", all_passed=True, results=[item])
+    assert not valid_coverage(plan, "feature/app", report)

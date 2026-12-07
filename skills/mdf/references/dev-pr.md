@@ -47,7 +47,7 @@ sync 委托时沿用已确认计划，不另要求用户重复授权。
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Prepare | 脚本 | 按当前 Git 引用保全并对齐 develop | 原 head、base 与 worktree | 首次2；PR恢复3；清理4；无增量结束 | 保留现场并报告 |
-| 2 | Check | 约束 | 补 Change，集成、lint、审查、smoke、适用的 coverage 与 fact | 实际报告与材料 | 3 | 修复并补审补测 |
+| 2 | Check | 约束 | 补 Change，集成、lint、审查、smoke 与 fact | 实际报告与材料 | 3 | 修复并补审补测 |
 | 3 | Pull request | 约束 | 委托 pr 创建或恢复同一 PR/MR | 平台状态与合并核验 | 4 | 沿用 pr 等待与返工 |
 | 4 | Finish | 约束 | 委托 close-out，再返回 sync 或报告 | completed 与同步结果 | 返回调用方 | 保留现场并续办 |
 
@@ -81,10 +81,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" dev-pr --repo "$REPO_ROOT" --slug <slug>
 - 首次整理 commit 后尝试补 `changes/unreleased/<slug>/CHANGE.md`，记录真实成果与范围。
   - 不补造 delivery.json、objectives 或历史阶段完成记录；材料不完整则在本地修正。
   - 材料目录以 adhoc-status 返回值为准，不覆盖继承的其他交付。
-- 必要时 no-ff merge 最新 origin/develop，处理冲突后执行 lint、code-review、verify smoke、已配置的 coverage、fact audit。
+- 必要时 no-ff merge 最新 origin/develop，处理冲突后执行 lint、code-review、verify smoke、fact audit。
   - code-review 沿用无账本 adhoc 的 1 人独立 reviewer 与修复规则。
-  - 本 intent 用 verify smoke 替代普通无账本 adhoc 的 smart；执行全项目 smoke，保留实际报告。
-  - verify smoke 为 named suite，证据与适用的 coverage-report.json 一并写入 Change，不伪造 smart 或 branch verification-report。
+  - 本 intent 用 verify smoke 替代普通无账本 adhoc 的 smart；执行全项目 smoke，按 `smoke.coverage` 校验并保留实际报告，不传 `--no-coverage`。
+  - verify smoke 为 named suite，证据写入 Change，不伪造 smart 或 branch verification-report。
   - hook 与 fact update 沿用原流程；实现变化后补审补测，检查失败不 push、不创建 PR。
 - 完善 Change evidence、validate 并提交后才委托 [pr](pr.md)。
   - pr 的准备与返工继续遵守本页 smoke 要求；目标推进后重新集成、补审补测与 fact。

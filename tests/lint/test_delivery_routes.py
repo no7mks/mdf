@@ -264,7 +264,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
         in contract
     )
     assert "| verify branch（release） | lint、build、quick、release |" in contract
-    assert "主链收口前 | verify branch 与适用 coverage 绿 + fact audit 通过 |" in contract
+    assert "主链收口前 | verify branch 绿 + fact audit 通过 |" in contract
     assert "bugfix 的 `suites.json` 在 verify branch 前关联" in contract
     assert "verify --scope named --suites" in contract and "frontmatter" in contract
     assert "每次运行 suite（含 named suite）都必须产出 JUnit XML 报告" in contract
@@ -282,7 +282,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
     assert "补覆盖" in contract
     assert "补覆盖按" in workflow("integrate")
     assert "按依赖\n拆成多个 test case 分别归入合适的 suite" in contract
-    assert "验证入口为 lint/build/quick/smoke/release 与可选 coverage" in contract
+    assert "验证入口为 lint/build/quick/smoke/release，smoke 与 release 分别校验可选 coverage" in contract
     assert "非 feature 分支变更 modules.yaml 套件入口或新增 named suite：默认模式需用户确认" in contract
     repo_contract = workflow("repository-contract") + workflow("modules")
     assert "验证命令**不在** manifest；写在 `.mdf/modules.yaml`" in repo_contract

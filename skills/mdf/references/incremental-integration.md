@@ -10,7 +10,7 @@ merge/pr 内部的增量验收流程。先把 target 合回工作分支，有 ch
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Integrate | 脚本 | 执行 incremental-integration，合回最新 target | 固定 base、target、plan | 有 change 2；否则 merge/pr | 解决冲突并提交后续办 |
 | 2 | Review | 约束 | incr-cr 审查本轮合入、冲突修复和交互面 | 增量审查结论 | 3 | 修复后续办 2 |
-| 3 | Verify | 脚本 | verify smart 验证受影响范围，按计划重跑 coverage | 独立增量报告 | 4 | 修复后回 2 |
+| 3 | Verify | 脚本 | verify smart 验证受影响范围 | 独立增量报告 | 4 | 修复后回 2 |
 | 4 | Fact | 约束 | incr-fa 核对并更新受影响事实 | paths 事实审阅与补齐 | 5 | 修复后回 2 |
 | 5 | Consolidate | 约束 | 适用时执行 incr-consolidate | 本轮交付材料提交 | 6 | 修订后继续 |
 | 6 | Complete | 脚本 | 确认 reviewed-head、验收结论和最新 target | 增量验收记录 | merge/pr | target 前进回 1 |
@@ -21,13 +21,11 @@ merge/pr 内部的增量验收流程。先把 target 合回工作分支，有 ch
 python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 ```
 
-- 报告提交后若又修改代码、测试或声明输入，须重新采集并提交报告，再执行 `--complete`。
-- coverage.action 为 coverage 时完整执行 verify coverage，另存 incremental-integration-coverage-report.json 并提交；skip 时保留基线。
 - target 为本工作分支准备合入的目标；PR mode fetch 远端 target，local 使用已确定的本地 target。
 - target → 工作分支使用 no-ff merge；冲突保留现场，解决并提交后继续当前步骤。
 - 固定合回前已验收状态为 base。未通过的一轮保留同一 base，范围为 `base..HEAD`。
 - 已通过后 target 再次前进或 PR 反馈引入修复，开启下一轮增量验收。
-- 原 lint、code-review、verify、适用的 coverage、fact audit 及 consolidate 保持完成状态。
+- 原 lint、code-review、verify、fact audit 及 consolidate 保持完成状态。
 - incremental-integration 属于 merge/pr 内部，主链 objectives 记录 catch-up 与 consolidate 等独立阶段。
 
 ## 增量验收
@@ -52,9 +50,20 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT" \
 
 ## 增量规划
 
-`incremental-integration-plan --repo <repo> [--base <sha>]` 按 merge 拓扑独立给出 review、verify、coverage、fact 动作。
+`incremental-integration-plan --repo <repo> [--base <sha>]` 按 merge 拓扑独立给出 review、verify、fact 动作。
 显式 base 优先；当前 merge/pr 已记录基线时使用该基线。无新增影响的检查可按 plan 跳过。
 
 - 上游提交、本分支修复、冲突解决和 module 交互面共同确定检查范围。
 - 原 CR、verify、FA 基线报告继续保留，追加本轮证据，验证使用独立报告。
 - 禁止退勾已通过的基线步骤，禁止全量重跑 verify branch、全分支 CR 或全量 FA。
+
+## 刷新验证证据
+
+catch-up 和增量集成仍按 plan 运行 smart。若合入改变当前交付 suite 的命令、coverage 阈值或启用范围，
+旧证据不再匹配时，在本轮完成或 `consolidate --incremental` 前刷新对应项。adhoc smart 不适用。
+
+1. 保留原 branch 报告及独立 smart 报告。按当前配置核对 smoke 或 release 的 id、命令与 targets。
+2. 仅补验失效项，按 [增量复测](verify-incremental.md) 保留 JUnit、coverage 及实跑来源。
+   顶层 override 用整仓单命令。无法单独执行时运行 `verify smoke --force` 或 `verify release --force`，完成适用的 playbook。
+3. 在 `verification-report.json` 中更新受影响项，按当前计划核对成员、顺序与综合结果，保留 branch、scope 和原始证据。
+   提交更新后继续本轮，不退勾基线，不用 named 或 smart 报告覆盖 branch 报告。已发布的 tag 保持不变。

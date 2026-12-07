@@ -179,12 +179,12 @@ def test_change_only_finish_rejects_unfixed_bug_before_merge(python_exe, tmp_pat
     assert git(work, "branch", "--show-current").stdout.strip() == "chore/readme"
 
 
-def test_change_only_merge_needs_coverage_when_configured(python_exe, tmp_path):
+def test_change_only_merge_skips_coverage_when_configured(python_exe, tmp_path):
     _, work = manual_work(tmp_path)
     status = payload(mdf(python_exe, "adhoc-status", "--repo", str(work)))["result"]
     write_change(work, status["source"], status["slug"])
     config = work / ".mdf/modules.yaml"
-    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
+    config.write_text(config.read_text() + '\nverification:\n  smoke:\n    command: "true"\n    coverage:\n      targets:\n        lines: 80\n')
     commit(work)
     result = finish_delivery(python_exe, "finish-gitflow", "--repo", str(work))
-    assert result.returncode != 0 and "coverage_required" in result.stderr
+    payload(result)

@@ -121,6 +121,4 @@ def complete_change(repo, source, root):
     if metadata.get("source_branch") != source:
         raise MDFError("Change 与 source 不符", code="invalid_change")
     context(repo, source, root.name)
-    from mdf_core.lifecycle.coverage_gate import require
-    require(repo, root, source, ledger=False)
     return freeze_roster("adhoc")

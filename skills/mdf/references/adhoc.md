@@ -124,7 +124,7 @@ PR mode 前置全勾后按 [PR 恢复路由](pr.md#恢复路由与返工上下�
 
 ### 账本与续办
 
-objectives 的步骤止于 consolidate，须同序、完整，已勾项形成连续前缀。表中 merge/pr 与 close-out 是清单后的实际状态路由。
+objectives 的固定七项止于 consolidate，须同序、完整，已勾项形成连续前缀。表中 merge/pr 与 close-out 是清单后的实际状态路由。
 
 | 阶段 | 执行与完成证据 |
 | --- | --- |
@@ -132,7 +132,6 @@ objectives 的步骤止于 consolidate，须同序、完整，已勾项形成连
 | lint | 委托 `references/lint.md`；全部 module 工具报告与自勾 |
 | code-review | 委托 `references/code-review.md`；1 人独立审查，终稿与自勾 |
 | verify smart | 按下节委托 verify；通过的 smart report、自勾与提交 |
-| coverage（已配置） | 委托 verify coverage，独立报告、勾选与提交 |
 | fact audit/update | 按下节审阅，必要时更新；报告结论、自勾与提交 |
 | catch-up | 执行 `references/catch-up.md`；同步同名远端并在本步骤内完成增量验收 |
 | consolidate | 执行 `references/consolidate.md`；收敛 Change、事实更新与实际 evidence |
@@ -163,7 +162,7 @@ objectives 的步骤止于 consolidate，须同序、完整，已勾项形成连
   - 验证期间改动实现、测试或验证配置时，退勾 code-review 及后续项。
     由 verify 的主链小 loop 在修绿后做 1 人增量复审；必要时再验。
   - code-review 内部 smart 不勾主链 verify smart；审查后仍须执行独立的本项。
-- fact audit/update 在 verify smart 和适用 coverage 已勾后执行。
+- fact audit/update 在 verify smart 已勾后执行。
   - 可选 hook 每次交付只执行一次，失败也不重跑。执行状态不明时先读 CLI 日志，仍不明则询问。
   - 未配置 hook 时直接 audit；已配置且未执行时，在 clean owner 运行下面的 CLI。
     `mdf.py pre-gitflow-finish --repo <owner>`。

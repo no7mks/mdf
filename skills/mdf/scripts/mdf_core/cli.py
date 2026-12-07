@@ -291,7 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
     delivery.add_argument("--repo", required=True)
     delivery.add_argument("--version")
     delivery.add_argument("--source", help="route：恢复已收尾的 support hotfix")
-    delivery.add_argument("--stage", choices=(*STAGES, "finish", "verify", "coverage"))
+    delivery.add_argument("--stage", choices=(*STAGES, "finish", "verify"))
     delivery.add_argument("--yolo", action="store_true", help="route：pr/close-out 入口无需确认")
     delivery.add_argument("--summary")
     delivery.add_argument("--policy-file")
@@ -405,7 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument(
         "--suites",
-        help="named 范围：逗号分隔的 suite 名（固定入口、可选 coverage 或 named）",
+        help="named 范围：逗号分隔的 suite 名（固定入口或 named）",
     )
     verify.add_argument(
         "--module",
@@ -425,7 +425,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="smart 额外 test/testcase 命令（Agent+Jev 选题后传入）",
     )
-    verify.add_argument("--report-file", help="smart 或 coverage 结果另存到仓库内路径，替代默认报告")
+    verify.add_argument("--report-file", help="smart 结果另存到仓库内路径，替代默认报告")
+    verify.add_argument("--no-coverage", action="store_true", help="仅限独立 smoke/release 调试，不使用或更新 clear commit")
     verify.add_argument("--force", action="store_true", help="忽略 clear commit，执行请求的 suite")
     verify.add_argument("--record", help="branch/named：收录 pending 报告目录中 Agent 写的 playbook JUnit")
     verify.set_defaults(func=command_verify)

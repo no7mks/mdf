@@ -69,6 +69,7 @@ def _run_one(repo, item, index, total):
             "passed": False,
             "error": exc.code,
             "details": exc.details,
+            **{key: exc.details[key] for key in ("report", "coverage", "log") if key in (exc.details or {})},
         }
 
 

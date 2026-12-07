@@ -9,7 +9,7 @@
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Sync | 脚本 | 执行 catch-up，同步远端同名工作分支 | base、remote、plan | 2 | 解决冲突后续办 1 |
-| 2 | Validate | 约束 | 按 plan 执行增量 CR、smart verify、适用的 coverage、增量 FA | 本轮报告与修复 | 3 | 在本步骤内修复并补检 |
+| 2 | Validate | 约束 | 按 plan 执行增量 CR、smart verify、增量 FA | 本轮报告与修复 | 3 | 在本步骤内修复并补检 |
 | 3 | Complete | 脚本 | 核对 reviewed-head 与远端，完成同步记录 | 自勾与完成 commit | consolidate | 远端前进回 1 |
 
 ## 同步与验收
@@ -18,8 +18,6 @@
 python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT"
 ```
 
-- 报告提交后若又修改代码、测试或声明输入，须重新采集并提交报告，再执行 `--complete`。
-- coverage.action 为 coverage 时，按 [verify](verify.md) 完整运行 coverage，另存 catch-up-coverage-report.json 并提交后再完成验收。
 - 进入前提交本次改动，保持 clean；先完成必要 squash。
 - 远端同名分支存在时 fetch 后合入，线性历史允许 fast-forward，分歧使用 merge。
 - 无 origin 或远端同名分支时，以当前已验收内容继续。
@@ -27,9 +25,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT"
 - 上轮完成后再同步，以 completed_head 为新 base。冲突、修复和本轮新增提交都纳入增量。
 - 同步前先校验基线与增量计划；计划无法建立时保留原完成记录。开始同步后若中断，保留 pending，续办后重新验收。
 - linked worktree 共享 Git common dir 中的本地记录；新 clone 不继承验收记录，不得从 Git 拓扑推导检查通过。
-- 按 plan 的 review、verify、coverage、fact 四路执行适用检查，复用 [incremental-integration](incremental-integration.md) 的补检方法。
-- 原 lint、code-review、verify、适用的 coverage、fact 已勾项保持 `[x]`。新增验收属于 catch-up，报告追加，验证写独立报告。
-- 采用 `catch-up-verification-report.json` 保存本轮验证结果；保留原 verification-report.json。
+- 按 plan 的 review、verify、fact 三路执行适用检查，复用 [incremental-integration](incremental-integration.md) 的补检方法。
+- 原 lint、code-review、verify、fact 已勾项保持 `[x]`。新增验收属于 catch-up，报告追加，验证写独立报告。
+- 采用 `catch-up-verification-report.json` 保存本轮验证结果。保留原 `verification-report.json`；若合入使 coverage 证据失效，
+  在 complete 前按 [刷新验证证据](incremental-integration.md#刷新验证证据) 更新受影响项并提交。
 
 ```bash
 python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \

@@ -12,21 +12,30 @@ def configuration(coverage=None):
     module = {"sourceset": ["src/**"], "lint": "true", "build": "true",
               **{name: {"command": "test", "tests": ["tests/**"]} for name in ("quick", "smoke", "release")}}
     if coverage is not None:
-        module["coverage"] = coverage
+        module["smoke"]["coverage"] = coverage
     return {"modules": {"app": module}}
 
 
-def test_optional_coverage_and_repo_override_do_not_change_branch_plan():
-    raw = configuration()
-    assert parse_modules(raw).verification().coverage_items() == []
-    raw["modules"]["app"]["coverage"] = {"command": "per-module", "targets": {"lines": 80}}
-    raw["verification"] = {"coverage": {"command": "whole-repo", "targets": {"branches": 75}}}
+def test_level_targets_are_independent():
+    raw = configuration({"targets": {"lines": 90}})
     plan = parse_modules(raw).verification()
-    assert plan.coverage_items() == [{
-        "id": "coverage", "entry": "coverage", "command": "whole-repo",
-        "coverage_targets": {"branches": 75}, "budget": None,
-    }]
-    assert all(item["entry"] != "coverage" for item in plan.plan("release"))
+    assert plan.plan("smoke")[-1]["coverage_targets"] == {"lines": 90}
+    assert "coverage_targets" not in plan.plan("release")[-1]
+    raw["modules"]["app"]["release"]["coverage"] = {"targets": {"lines": 70}}
+    assert parse_modules(raw).verification().plan("release")[-1]["coverage_targets"] == {"lines": 70}
+
+
+@pytest.mark.parametrize("where", ["module", "verification", "quick", "smoke"])
+def test_reject_invalid_locations_and_separate_command(where):
+    raw = configuration()
+    module = raw["modules"]["app"]
+    parent = {"module": module, "verification": raw.setdefault("verification", {}), "quick": module["quick"],
+              "smoke": module["smoke"]}[where]
+    parent["coverage"] = {"targets": {"lines": 80}}
+    if where == "smoke":
+        parent["coverage"]["command"] = "separate"
+    with pytest.raises(MDFError):
+        parse_modules(raw)
 
 
 @pytest.mark.parametrize("targets", [{}, {"lines": -1}, {"lines": 101}, {"lines": True},
@@ -34,7 +43,7 @@ def test_optional_coverage_and_repo_override_do_not_change_branch_plan():
                                      {"lines": float("inf")}, {"lines": 10**400}])
 def test_invalid_coverage_targets(targets):
     with pytest.raises(MDFError, match="targets"):
-        parse_coverage({"command": "check", "targets": targets}, "coverage")
+        parse_coverage({"targets": targets}, "coverage")
 
 
 @pytest.mark.parametrize("raw", [None, "check", {}, {"command": "check"},
@@ -68,7 +77,7 @@ def test_all_metrics_must_pass_and_threshold_is_not_rounded(tmp_path):
     assert error.value.details["metrics"]["branches"]["passed"] is True
     result = summarize_coverage(tmp_path, {"lines": 84.999, "branches": 75})
     assert result["all_passed"] is True
-    assert json.loads((tmp_path / "summary.json").read_text()) == result
+    assert json.loads((tmp_path / "coverage-summary.json").read_text()) == result
 
 
 @pytest.mark.parametrize("data", [None, "invalid", {}, {"metrics": {}},
@@ -81,4 +90,52 @@ def test_missing_or_invalid_report_is_persisted_as_failure(tmp_path, data):
         (tmp_path / "coverage.json").write_text(data if isinstance(data, str) else json.dumps(data))
     with pytest.raises(MDFError):
         summarize_coverage(tmp_path, {"lines": 80})
-    assert json.loads((tmp_path / "summary.json").read_text())["all_passed"] is False
+    assert json.loads((tmp_path / "coverage-summary.json").read_text())["all_passed"] is False
+
+
+def test_timeout_overrides_passing_reports(tmp_path):
+    from mdf_core.execution.verify_run import run_verify_command
+
+    command = ("echo '<testsuite><testcase/></testsuite>' > $MDF_REPORT_DIR/r.xml; "
+               """echo '{"metrics":{"lines":{"covered":1,"total":1}}}' > $MDF_REPORT_DIR/coverage.json; """
+               "exec sleep 5")
+    with pytest.raises(MDFError) as failure:
+        run_verify_command(tmp_path, command, entry="smoke", junit=True, coverage_targets={"lines": 80}, timeout=0.5)
+    details = failure.value.details
+    assert details["timeout_seconds"] == 0.5
+    assert details["report"]["passed"] == 1
+    assert details["coverage"]["metrics"]["lines"]["passed"] is True
+    assert details["coverage"]["command_passed"] is False
+    assert details["coverage"]["all_passed"] is False
+
+
+@pytest.mark.parametrize("suite", ["quick", "lint", "build"])
+def test_only_smoke_and_release_accept_mapping_overrides(suite):
+    raw = configuration()
+    raw["verification"] = {suite: {"command": "test"}}
+    with pytest.raises(MDFError):
+        parse_modules(raw)
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_null_coverage_is_invalid(override):
+    raw = configuration()
+    if override:
+        raw["verification"] = {"release": {"command": "test", "coverage": None}}
+    else:
+        raw["modules"]["app"]["release"]["coverage"] = None
+    with pytest.raises(MDFError):
+        parse_modules(raw)
+
+
+@pytest.mark.parametrize("xml,code", [("", "missing_test_report"),
+                                      ("<testsuite><testcase><failure/></testcase></testsuite>", "test_report_failed")])
+def test_double_failure_preserves_junit_error_and_both_reports(tmp_path, xml, code):
+    from mdf_core.execution.verify_run import run_verify_command
+
+    command = f"echo '{xml}' > $MDF_REPORT_DIR/r.xml" if xml else "true"
+    with pytest.raises(MDFError) as failure:
+        run_verify_command(tmp_path, command, entry="smoke", junit=True, coverage_targets={"lines": 80})
+    assert failure.value.code == code
+    assert failure.value.details["report"]["passed"] == 0
+    assert failure.value.details["coverage"]["all_passed"] is False

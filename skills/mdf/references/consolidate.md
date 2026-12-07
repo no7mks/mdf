@@ -15,7 +15,6 @@
 
 ## 材料内容
 
-- 检查已配置的 coverage 勾选及 coverage-report.json，配置与报告须一致。缺失或失败退回验证，不在收口时自动执行。
 - 核对 objectives 的验收目标、实际交付范围和关联 Proposal / Bug。
 - 整理 `CHANGE.md` 和 [交付总结](delivery-summary.md)，按交付契约固化。
 - 核对 CR、verify、FA 和各轮增量证据；补齐引用、结论与已知偏差。

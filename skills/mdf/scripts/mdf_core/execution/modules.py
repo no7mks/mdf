@@ -22,6 +22,7 @@ class SuiteEntry:
     parallel: bool = False
     extra_inputs: tuple[str, ...] = ()
     external_state: bool = False
+    coverage: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,6 @@ class Module:
     release: SuiteEntry
     named: tuple[str, ...]
     size_limits: SizeLimits = field(default_factory=SizeLimits)
-    coverage: dict | None = None
     depends_on: tuple[str, ...] = ()
     build_artifacts: tuple[str, ...] = ()
     extra_inputs: tuple[str, ...] = ()
@@ -103,8 +103,10 @@ class ModulesConfig:
             for name in self.names()
         }
         for name, module in self.modules.items():
-            if module.coverage is not None:
-                module_commands[name]["coverage"] = module.coverage
+            for entry in ("smoke", "release"):
+                suite = module.suite(entry)
+                if suite.coverage:
+                    module_commands[name][entry] = {"command": suite.command, "coverage": suite.coverage}
         budgets = dict(DEFAULT_BUDGETS)
         budgets.update(self.budgets)
         return Verification(module_commands, dict(self.overrides), budgets)
@@ -265,22 +267,14 @@ def _parse_overrides(raw: Any) -> dict[str, str | dict]:
             "verification 必须是 mapping",
             code="modules_invalid",
         )
-    extra = set(raw) - {*ENTRIES, "coverage"}
+    extra = set(raw) - set(ENTRIES)
     if extra:
         raise MDFError(
             f"verification 含未知键: {sorted(extra)}",
             code="modules_invalid",
         )
-    overrides: dict[str, str | dict] = {}
-    for name, value in raw.items():
-        if name == "coverage":
-            from mdf_core.execution.coverage import parse_coverage
-            overrides[name] = parse_coverage(value, "verification.coverage")
-            continue
-        overrides[name] = _nonempty_command(
-            value, f"verification.{name}"
-        )
-    return overrides
+    from mdf_core.execution.verification import parse_override
+    return {name: parse_override(name, value) for name, value in raw.items()}
 
 
 def match(path: str, pattern: str) -> bool:
@@ -335,7 +329,6 @@ def _parse_module(name: str, body: Any, seen_named: set[str]) -> Module:
         "release",
         "named",
         "size_limits",
-        "coverage",
         "depends_on",
         "build_artifacts",
         "extra_inputs",
@@ -383,18 +376,11 @@ def _parse_module(name: str, body: Any, seen_named: set[str]) -> Module:
         release=release,
         named=tuple(named),
         size_limits=_parse_size_limits(name, body.get("size_limits", {})),
-        coverage=_module_coverage(name, body),
         depends_on=tuple(_string_list(body.get("depends_on", []), f"module {name}.depends_on")),
         build_artifacts=tuple(_string_list(body.get("build_artifacts", []), f"module {name}.build_artifacts")),
         extra_inputs=module_extra,
         external_state=module_external,
     )
-
-
-def _module_coverage(name, body):
-    from mdf_core.execution.coverage import parse_coverage
-
-    return parse_coverage(body["coverage"], f"module {name}.coverage") if "coverage" in body else None
 
 
 def _parse_size_limits(name: str, raw: Any) -> SizeLimits:
@@ -455,9 +441,12 @@ def _parse_suite(module: str, suite: str, raw: Any) -> SuiteEntry:
             code="modules_invalid",
         )
     allowed = {"command", "tests", "parallel", "extra_inputs", "external_state"}
+    if suite in ("smoke", "release"):
+        allowed.add("coverage")
     if set(raw) - allowed or "command" not in raw or "tests" not in raw:
         raise MDFError(
-            f"{label} 必须含 command 与 tests，可选 parallel、extra_inputs、external_state",
+            f"{label} 必须含 command 与 tests，可选 parallel、extra_inputs、external_state"
+            + ("、coverage" if "coverage" in allowed else ""),
             code="modules_invalid",
         )
     command = _nonempty_command(raw["command"], f"{label}.command")
@@ -474,7 +463,9 @@ def _parse_suite(module: str, suite: str, raw: Any) -> SuiteEntry:
     if not isinstance(external, bool):
         raise MDFError(f"{label}.external_state 必须为布尔", code="modules_invalid")
     extra = tuple(_string_list(raw.get("extra_inputs", []), f"{label}.extra_inputs"))
-    return SuiteEntry(command=command, tests=tuple(tests), parallel=parallel,
+    from mdf_core.execution.coverage import parse_coverage
+    coverage = parse_coverage(raw["coverage"], f"{label}.coverage") if "coverage" in raw else None
+    return SuiteEntry(command=command, tests=tuple(tests), parallel=parallel, coverage=coverage,
                       extra_inputs=extra, external_state=external)
 
 

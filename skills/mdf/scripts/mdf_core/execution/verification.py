@@ -7,9 +7,8 @@ from mdf_core.foundation.errors import MDFError
 STEPS = ("lint", "build")
 SUITES = ("quick", "smoke", "release")
 ENTRIES = (*STEPS, *SUITES)
-ALL_ENTRIES = (*ENTRIES, "coverage")
 # full 是全部 test case 的概念，没有入口；保留其名不给 named suite。
-RESERVED = (*ALL_ENTRIES, "full")
+RESERVED = (*ENTRIES, "coverage", "full")
 FIXED_INPUTS = (".mdf/modules.yaml", ".mdf/manifest.yaml", "docs/system/testing/**", "tests/playbooks/**")
 LOCKFILES = ("uv.lock", "poetry.lock", "Pipfile.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
              "Cargo.lock", "go.sum", "Gemfile.lock", "composer.lock")
@@ -41,42 +40,24 @@ class Verification:
             items.extend(self._items_for_entry(entry))
         return items
 
-    def coverage_items(self):
-        return self._items_for_entry("coverage")
-
     def _items_for_entry(self, entry: str) -> list[dict]:
         budget = self.budget(entry)
-        if entry == "coverage":
-            entries = [(None, self.overrides[entry])] if entry in self.overrides else [
-                (name, commands[entry]) for name, commands in sorted(self.module_commands.items()) if entry in commands
-            ]
-            return [{"id": f"coverage:{name}" if name else "coverage", "entry": entry,
-                     "command": config["command"], "coverage_targets": config["targets"],
-                     "budget": None, **({"module": name} if name else {})} for name, config in entries]
         if entry in self.overrides:
-            return [
-                {
-                    "id": entry,
-                    "command": self.overrides[entry],
-                    "budget": budget,
-                    "entry": entry,
-                }
-            ]
-        if not self.module_commands:
-            raise MDFError(
-                f"验证入口 {entry} 既无 module 命令也无 repo 覆写",
-                code="invalid_verification",
-            )
-        return [
-            {
-                "id": f"{entry}:{module}",
-                "command": self.module_commands[module][entry],
-                "budget": budget,
-                "entry": entry,
-                "module": module,
-            }
-            for module in sorted(self.module_commands)
-        ]
+            commands = [(None, self.overrides[entry])]
+        else:
+            commands = [(name, entries[entry]) for name, entries in sorted(self.module_commands.items())]
+        if not commands:
+            raise MDFError(f"验证入口 {entry} 既无 module 命令也无 repo 覆写", code="invalid_verification")
+        items = []
+        for module, value in commands:
+            item = {"id": f"{entry}:{module}" if module else entry, "entry": entry, "budget": budget,
+                    "command": value["command"] if isinstance(value, dict) else value}
+            if module:
+                item["module"] = module
+            if isinstance(value, dict) and "coverage" in value:
+                item["coverage_targets"] = value["coverage"]["targets"]
+            items.append(item)
+        return items
 
     def config(self):
         return {
@@ -149,30 +130,34 @@ def parse_suite_names(raw):
     return seen
 
 
+def parse_override(name, value):
+    from mdf_core.execution.coverage import parse_coverage
+
+    label = f"verification.{name}"
+    mapping = name in ("smoke", "release") and isinstance(value, dict)
+    if mapping and set(value) - {"command", "coverage"}:
+        raise MDFError(f"{label} 仅接受 command 与可选 coverage", code="invalid_verification")
+    command = value.get("command") if mapping else value
+    if not isinstance(command, str) or not command.strip():
+        raise MDFError(f"{label} 必须为非空命令", code="invalid_verification")
+    if mapping and "coverage" in value:
+        return {"command": command.strip(), "coverage": parse_coverage(value["coverage"], f"{label}.coverage")}
+    return command.strip()
+
+
 def validate_verification(raw):
     """完整五集命令视图（初始化 CLI 等）；全部视为 repo 覆写，不展开 module。"""
     if (
         not isinstance(raw, dict)
-        or set(raw) - {*ENTRIES, "coverage", "budgets"}
+        or set(raw) - {*ENTRIES, "budgets"}
         or set(ENTRIES) - set(raw)
     ):
         raise MDFError(
             "verification 必须且只能声明 lint、build、quick、smoke、release "
-            "与可选 coverage、budgets" + MIGRATE_HINT,
+            "与可选 budgets" + MIGRATE_HINT,
             code="invalid_verification",
         )
-    overrides = {}
-    for name in ENTRIES:
-        value = raw[name]
-        if not isinstance(value, str) or not value.strip():
-            raise MDFError(
-                f"verification.{name} 必须为非空命令",
-                code="invalid_verification",
-            )
-        overrides[name] = value.strip()
-    if "coverage" in raw:
-        from mdf_core.execution.coverage import parse_coverage
-        overrides["coverage"] = parse_coverage(raw["coverage"], "verification.coverage")
+    overrides = {name: parse_override(name, raw[name]) for name in ENTRIES}
     budgets = raw.get("budgets", {})
     if (
         not isinstance(budgets, dict)

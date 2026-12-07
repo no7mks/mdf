@@ -31,7 +31,7 @@ budgets:
 
 - 每个 module 必须声明 `sourceset`、`lint`、`build`、以及
   `quick`/`smoke`/`release`（含 `command` 与非空 `tests` glob）。
-  - 可选 `ignore`、`named`、`size_limits`、`coverage`、`depends_on`、`build_artifacts`、`extra_inputs` 与 `external_state`。
+  - 可选 `ignore`、`named`、`size_limits`、`depends_on`、`build_artifacts`、`extra_inputs` 与 `external_state`。
   - module 级 `extra_inputs` 将匹配的 tracked 路径纳入 smoke、release 的变化检查。
   - module 级 `external_state: true` 时 smoke、release 始终执行。
 - **ignore**：`pattern` + `reason`，路径与 pattern 均相对 repo 根；可排除源代码、测试源代码与文档。
@@ -58,7 +58,7 @@ budgets:
 - `quick`/`smoke`/`release` mapping 可选 `parallel: true`（按 module 展开的多命令）。
 - **depends_on**：module 名列表，表示本 module 依赖这些 module；名称必须存在且不得成环。
   - `incremental-integration-plan` 据此把受影响 module 沿依赖反向扩展并判定审查交互；未声明时 verify 并入本分支触及的 module。
-- **verify clear commit** 适用于 smoke、release 和可选 coverage。tracked 输入变化或
+- **verify clear commit** 适用于 smoke、release 两个 suite。tracked 输入变化或
   `external_state: true` 时执行 suite；`verify --force` 强制执行。Git 之外的环境变更由调用方用 `--force` 重跑。
 - lint、build、quick 和项目自定义 suite 每次执行，交付材料与 suite 有关时应纳入显式输入。
 - 初始化仍可通过 CLI 传入 `--lint` 等，写入默认 module。
@@ -97,33 +97,40 @@ size_limits:
   - 测试目录需要 override 时也须纳入 `sourceset`，不从 suite 的 `tests` glob 推断归属。
 - module `ignore` 优先；文档上限、文档拆分比例与 `prose.*` 不受 `size_limits` 影响。
 
-## 可选 coverage 入口
+## Smoke 与 release 的 coverage
 
-本节定义与 lint/build 同级的 coverage 配置和项目报告接口。
+两个 suite 可分别省略或设置 `coverage.targets`，阈值之间没有大小约束。quick 不接受 coverage。
+以下片段展示 app 的两个 suite。
 
 ```yaml
 modules:
   app:
-    coverage:
-      command: scripts/coverage.sh
-      targets:
-        lines: 85
-        branches: 75
+    smoke:
+      command: scripts/smoke.sh
+      tests: ["tests/unit/**", "tests/smoke/**"]
+      coverage:
+        targets:
+          lines: 80
+    release:
+      command: scripts/release.sh
+      tests: ["tests/**"]
+      coverage:
+        targets:
+          lines: 90
+          branches: 80
 ```
 
-- coverage 可省略；配置后必须完整提供 command 与非空 targets，metric 名由项目声明。
-- 每个 target 是 0–100 的有限数，不接受布尔值；MDF 按原始比例比较，不四舍五入抬过阈值。
-- 顶层 verification.coverage 可用同一完整定义覆写全部 module；整项替换，只执行一次。
-- command 在本次 `$MDF_REPORT_DIR/coverage.json` 写入统一报告，不读取旧运行目录。
+- `coverage` 仅含非空 `targets`。每个 metric 名非空，阈值是 0–100 的有限数，拒绝布尔值。
+- 顶层 `verification.smoke` 或 `verification.release` 整项替换该 suite 的全部 module 命令和阈值。
+  - 例如 `verification.smoke: scripts/smoke-all.sh` 会关闭上例 app 的 80% 要求。仅含 `command` 的 mapping 效果相同。
+  - 如需校验整仓聚合结果，在顶层该 suite 的 `command` 旁显式声明 `coverage.targets`，只运行一次。
+- 启用时 `MDF_COVERAGE=1`，项目命令同时在本次 `$MDF_REPORT_DIR` 写 JUnit XML 与下面格式的 `coverage.json`。
+  未配置或独立调试跳过时 `MDF_COVERAGE=0`，Core 忽略 coverage 文件。
 
 ```json
-{"metrics":{"lines":{"covered":85,"total":100},"branches":{"covered":3,"total":4}}}
+{"metrics":{"lines":{"covered":92,"total":100},"branches":{"covered":4,"total":5}}}
 ```
 
-- 每个配置 metric 都须有整数 covered/total，满足 0 <= covered <= total 且 total > 0。
-- 命令失败、缺报告、缺 metric、非法计数、零 total 或任一 target 未达标均失败。
-- MDF 写入 summary.json，包含实际比例、target、各 metric 结果或报告错误；完整 stdout/stderr 同目录保存。
-- coverage 不套用 JUnit 解析，不加入 quick/smoke/release 的成员集合，也不计入 quick 的预算。
-- `$mdf verify coverage` 可显式执行；未配置时返回 configured: false，不生成虚假的测量结果。
-- 所有交付在主链 verify 通过后执行已配置的 coverage；与 converge 和 has_dev 无关。
-- coverage 是保留入口名，不得用作 module 名或普通 named suite 名。
+- 每个配置的 metric 都须提供整数 covered/total，满足 0 <= covered <= total 且 total > 0。
+- Core 按原始比例精确比较。命令失败、超时、JUnit 失败、报告缺失或无效、任一 metric 缺失或未达标均失败。
+- `summary.json` 保存 JUnit 汇总，`coverage-summary.json` 保存阈值、命中数、比例与判定或错误。coverage 为保留名称。

@@ -89,6 +89,8 @@ def test_playbook_verification_records_clear_only_for_full_run(python_exe, tmp_p
                           "--version", "1.3.0", "--objectives-file", str(write_release_objectives(tmp_path))))
     work = Path(release["worktree"])
     root = work / "changes/unreleased/1.3.0"
+    from test_coverage_cli import configure
+    configure(work, suite="release")
     _write_playbook(work, "release.md", "[release]", ("S01",))
     set_steps(work, root, [("verify branch", False)])
     command = ("verify", "branch", "--repo", str(work))
@@ -97,7 +99,8 @@ def test_playbook_verification_records_clear_only_for_full_run(python_exe, tmp_p
     _write_junit(work, folder, "release", [("tests/playbooks/release.md", "S01", False)])
     payload(mdf(python_exe, *command, "--record", folder))
     state = repo / ".git/mdf/clear-commits.json"
-    assert not state.exists()
+    snapshot = state.with_name("verify_release.json")
+    assert not state.exists() and not snapshot.exists()
     if incremental:
         report_path = root / "verification-report.json"
         report = json.loads(report_path.read_text())
@@ -107,13 +110,16 @@ def test_playbook_verification_records_clear_only_for_full_run(python_exe, tmp_p
         report_path.write_text(json.dumps(report))
     payload(complete(python_exe, work, "verify"))
     if incremental:
-        assert not state.exists()
+        assert not state.exists() and not snapshot.exists()
         assert "- [x] verify branch" in (root / "objectives.md").read_text()
         return
     head = git(work, "rev-parse", "HEAD").stdout.strip()
     assert json.loads(state.read_text())["verify_release"] == head
     rerun = payload(mdf(python_exe, *command))["result"]
     assert rerun["all_passed"] and rerun["results"][-1]["clear_commit"] == head
+    saved = json.loads(snapshot.read_text())
+    assert saved["commit"] == head
+    assert saved["items"][0]["coverage"] == rerun["results"][-2]["coverage"]
 
 
 def test_verify_requires_matching_scope_branch_and_earlier_steps(python_exe, tmp_path):

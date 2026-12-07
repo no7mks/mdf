@@ -22,7 +22,7 @@
 - smart、branch、named、suite shortcut、人工 feature 的 smoke 与 adhoc smart 均适用。
 - converge、code-review、fix、bug close、incremental-integration 内部的 verify 同样适用。
 - quick、smoke、release、具体 named suite、显式选题和 playbook 使用相同复用原则。
-- coverage 失败或受影响时重跑所有生效项。lint、build 按检查项判断影响；没有 case 粒度的检查只在失败或受影响时重跑该入口。
+- lint、build 按检查项判断影响；没有 case 粒度的检查只在失败或受影响时重跑该入口。
 
 ## 影响范围与选题
 
@@ -62,7 +62,7 @@ Agent 依据修复 diff 和测试依赖判断影响，不以「上一轮通过�
 | 入口 | 复测证据与执行方式 |
 | --- | --- |
 | 测试 case、playbook | runner 或 playbook 报告脚本生成的独立 JUnit，及实际退出状态 |
-| coverage | 用 `verify coverage` 完整重跑所有生效 coverage 项，保留 coverage.json、Core summary.json 与 targets 判定 |
+| coverage | 按下方规则复用首轮结果或补测，保留 coverage.json 与 coverage-summary.json |
 | lint | 用 `verify lint` 重跑受影响入口，保留项目命令和 Core 结构检查结果、summary.json |
 | build | 用 `verify build` 或原 build 命令复测，保留实际退出状态与完整日志，不要求 JUnit |
 
@@ -92,6 +92,21 @@ Agent 在父流程的报告位置保存汇总；named 和无默认文件的 smar
 - 部分复测耗时不能冒充完整 suite 的预算证据；原预算失败须单独解决并验证，不能靠 case 转绿消除。
 - 汇总不更新 clear commit；不把跨轮结果当成 CLI 在当前 commit 完整运行的证据。
 - 主链必要的增量 code-review 继续执行；review 再改代码后仍按本契约补测并更新汇总。
+
+## Smoke 与 release 的增量 coverage
+
+按 module 分别处理。顶层覆写时按整仓单项处理。Core 按当前 targets 重算每个 metric。
+
+- 首轮 `coverage.json` 完整且达标时，即使修复影响该 module 也可直接复用。如已有新实测或合并报告，也可采用新结果。
+  - 复用时保留 `incremental.original` 的 `log` 与 `coverage`，把原 `coverage.json` 路径记入 `incremental.reused` 的 `path`。
+  - 若命令因失败 case 退出非零，保留原始退出状态。复测通过后将原 JSON **复制到新目录**再汇总，计数必须相同。
+    不得覆写首轮目录的 `coverage-summary.json`。
+- 首轮缺少完整报告、`coverage_failed` 或超时中断时，不复用旧 JSON。项目可合并有效 raw data 生成新的 `coverage.json`。
+  超时还须另行验证完整 suite 的预算。
+  无法合并时只重跑该 module 的 suite。其余已达标 module 继续复用。
+- 对新报告调用 Core 的 `mdf_core.execution.coverage.summarize_coverage`，传入运行目录、当前 targets 和命令通过状态。
+  采用新结果时不在 `incremental.reused` 引用旧 JSON。在 `incremental.runs` 记录新 `log`、真实 `exit_code` 和 `coverage`，在结果条目写入最终 `coverage` 与 `coverage_targets`。
+- 汇总不更新 `verify_smoke` 或 `verify_release` clear commit。后续完整验证仍按正常规则执行。
 
 ## Playbook
 

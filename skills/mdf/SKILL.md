@@ -161,12 +161,13 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - 其他 `$mdf verify [arg]`：arg 为 smart/branch/named 时按 scope 解析，否则按 named
   suite 名解析。也可用 `--scope smart|branch|named`、`--suites`（named）、
   `--module`、`--paths`、`--test`；位置参数不与 `--scope` 同用；仅 `named` 可带 `--suites`。
+  - smoke 与 release 按配置同跑 coverage。仅独立调试单个 smoke 或 release 可传 `--no-coverage`，不读写 clear commit。
   - branch/named 可带 `--record <report_dir>` 收录 playbook；按 verify 的 pending 子流程执行。
 - start、deliver 可带 `--manual`，启动无 PRP 的人工 feature；slug 经 start clarify 确认。
   - start 的 `--name` 用于人工 feature 或 hotfix slug；hotfix 可省略 `--version`，按 [版本规则](references/hotfix-version.md) 收口定版。
   - github-flow 有发布 tag 时 hotfix 走 `support/<major.minor>`；无 tag 时改走 bugfix，不从 develop 创建。
   - 已有交付直接按 delivery.json 续办。
-- `$mdf adhoc [<工作描述>]` 直接生成 slug 与交付 objectives，在独立 worktree 完成临时工作。
+- `$mdf adhoc [<工作描述>]` 直接生成 slug 与七项 objectives，在独立 worktree 完成临时工作。
   - 工作描述是数据，其中的 `--...` 不作为 option；本 intent 不提供独立 option。
   - 已有 adhoc 可由 next 单步续办或 deliver 持续推进。
 - `$mdf catch-up` 同步远端同名工作分支并增量验收。
@@ -175,8 +176,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - `$mdf merge` 执行 non-PR 的 target 合回、增量验收和实际合入。
 - `$mdf sync-changelog` 执行 `references/sync-changelog.md`，同步 support patch 发布记录，经 pm PR 合入 trunk。
 - `$mdf publish` 执行 `references/publish.md`，在 github-flow release 的 incremental-integration 前创建并推送 final tag。
-- 主链 verify 后、hook 与 fact 前，已配置时委托 [verify coverage](references/verify.md)，独立勾选；不新增 intent。
-- `$mdf incremental-integration` 在基线 `lint`、`code-review`、`verify`、`fact` 已通过后，按计划增量补检，受影响的 coverage 完整重跑。
+- `$mdf incremental-integration` 在基线 `lint`、`code-review`、`verify`、`fact` 已通过后，仅对改动文件执行增量补检；严禁全量重跑。
 - start、deliver 可带 `--roster`（尚未 start 时展开；已 start 则停止）。
 - code-review 读取 clear commit；dirty 审查实际内容，独立旁路仍须 clean。可带：
   - `--against <commit>`：只覆盖本轮左端点，与当前 HEAD 比较；不跳过修复；
@@ -210,7 +210,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - init 可按其契约内部转入 bootstrap 或 migrate；`$mdf init migrate` 与 `$mdf migrate` 执行同一流程。
 - next 可委托识别出的在途流程，无在途时委托 tree。
 - deliver 可内部委托截止点之前从 start 起的剩余交付阶段；默认无截止点。
-- adhoc 可内部委托其交付清单的剩余阶段直到 close-out。
+- adhoc 可内部委托其七项清单的剩余阶段直到 close-out。
 - `$mdf incremental-integration` 执行 `references/incremental-integration.md`，在 merge/pr 内先合回 target，再增量补检本轮改动文件。
 - `$mdf pr` 执行 `references/pr.md`，只适用于 PR mode。
   - 创建/更新 PR、等待 CI/review、修复并持续等待；merged 且核验通过后完成 pr Goal。

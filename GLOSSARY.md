@@ -120,9 +120,10 @@ reconcile 是混合流程发布入口。ledgerless 接管无交付账本的合�
 
 ## Clear commit
 
-Git common dir 的 `mdf/clear-commits.json` 保存 `verify_smoke`、`verify_release`、`verify_coverage`、
+Git common dir 的 `mdf/clear-commits.json` 保存 `verify_smoke`、`verify_release`、
 `code_review` 和 `fact_audit` 各自最近完整通过的 commit。比较两端内容，无需 ancestor；
 同一 clone 的分支与 worktree 共用。dirty 仍读记录，但执行检查且不更新记录。
+`mdf/verify_smoke.json` 与 `mdf/verify_release.json` 保存绑定对应 commit 的命令、阈值与实测摘要。
 局部审阅和 `fact-audit --quick` 不建立 clear commit。
 
 ## Hermetic
@@ -197,7 +198,7 @@ Change 的 `change_kind: fix` 表示小范围修正，比 feature、bugfix 更�
 临时工作分支，可涉及代码、测试、文档或配置；feature/bugfix/release/hotfix 与 master/main/develop/planning 外的分支均归此类。
 
 - Agent 自行选相关 slug，从 develop 建立 `adhoc/<slug>` 与独立 worktree，不绑定 PRP。
-- `$mdf adhoc` 的 objectives 依次包含工作、lint、code-review、verify smart、可选 coverage、fact audit/update、catch-up、consolidate。
+- `$mdf adhoc` 的 objectives 为七项：工作、lint、code-review、verify smart、fact audit/update、catch-up、consolidate。
   merge/pr 与 close-out 按实际 Git 状态续办。
 - roster 固定 `0,0,1`，`needs_design: false`；工作可由 Agent 完成并勾选。
 - smart 成败均写 verification-report.json；本地 no-ff 合入 develop 并完成收尾后默认删除临时 worktree。
@@ -325,7 +326,7 @@ collab-mode 由接手 Agent 直接调度两端，也不打开消息通道。
 
 ## Coverage
 
-代码覆盖测量。coverage 是按配置启用的独立交付步骤，在主链 verify 通过后调用 `verify coverage`；target 是某个 metric 的最低百分比，covered/total 是命中数与总数。
+代码覆盖测量。smoke 和 release 可分别配置 coverage；target 是某个 metric 的最低百分比，covered/total 是命中数与总数。
 
 ## 修订号
 

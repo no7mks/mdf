@@ -40,7 +40,7 @@ objectives 委托下表。进度记录在同一份 objectives。
   已共享的修复及已关联的 Bug。
 - pick 使用 `needs_design: no`、qa/dev `0,0`，reviewers 沿用本次 roster。
   CLI 固定 pick 清单，替代 design、开发与 converge；后续 lint、code-review、
-  verify branch、适用的 coverage、fact audit 均待完成。
+  verify branch、fact audit 均待完成。
 - start 保留目标分支的 `start_commit`。来源 ref、tip SHA、选定 SHA 与可选 Bug ID
   记录在 `delivery.json` 的 `pick` 字段，后续始终按固定 SHA 取内容。
 
@@ -56,7 +56,7 @@ objectives 委托下表。进度记录在同一份 objectives。
 - 空 patch 或冲突中全部采用目标内容时，核对现有实现和回归测试确已覆盖同一修复，
   才能记录等价并勾 pick。尚未完成的 Git 操作或未提交的修复须先处理。
 - objectives 记录源 SHA 对应的本地 commit、必要适配及等价证据，然后自勾 pick 并提交。
-  下一阶段为 lint。后续 code-review、verify branch、适用的 coverage、fact audit 按目标分支执行，
+  下一阶段为 lint。后续 code-review、verify branch、fact audit 按目标分支执行，
   来源分支的验收报告留在来源线。
 - 收口时在 Change 记录源 SHA、目标 commit 或等价证据，以及目标线的验收结果。
   - support hotfix 只为已关联的 Bug 填写 `fixed` / `trunk_fixes`，处置为 `backported`，`source_commit` 取固定的修复 SHA。

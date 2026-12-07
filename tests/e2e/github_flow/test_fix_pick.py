@@ -126,7 +126,7 @@ def test_hotfix_pick_uses_remote_support_coverage_before_local_branch_exists(pyt
     git(repo, "push", "origin", "main")
     git(repo, "checkout", "support/1.2")
     config = repo / ".mdf/modules.yaml"
-    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
+    config.write_text(config.read_text() + '\nverification:\n  smoke:\n    command: "true"\n    coverage:\n      targets:\n        lines: 80\n')
     commit(repo)
     git(repo, "push", "origin", "support/1.2")
     git(repo, "checkout", "main")
@@ -134,4 +134,4 @@ def test_hotfix_pick_uses_remote_support_coverage_before_local_branch_exists(pyt
     started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "hotfix", "--version", "1.2.1",
                           "--pick-commit", fix, "--pick-commit", test, "--objectives-file", str(write_work_objectives(tmp_path))))
     route = payload(mdf(python_exe, "delivery", "route", "--repo", started["worktree"]))["result"]
-    assert route["pending"] == ["pick", "lint", "code-review", "verify branch", "coverage", "fact audit", "catch-up", "consolidate"]
+    assert route["pending"] == ["pick", "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate"]

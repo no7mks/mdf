@@ -160,36 +160,16 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
             artifacts[root + "/" + name] = raw
     objectives = artifacts.get(root + "/objectives.md", "")
     _, steps, _ = split_objectives_steps(objectives)
-    from mdf_core.lifecycle.coverage_gate import REPORTS, check_position, valid_series
-    from mdf_core.lifecycle.stage_route import parse_items
+    from mdf_core.execution.coverage import valid_coverage
     artifact_config = source_modules(repo, artifact_ref)[0] if publication else scope_config
-    coverage = artifact_config.verification().coverage_items()
-    items = parse_items(objectives)
-    names = [item["name"] for item in items]
-    if coverage or "coverage" in names:
-        try:
-            check_position(names, bool(coverage))
-            checked = items[names.index("coverage")]["checked"]
-        except MDFError:
-            checked = False
-        reports = {}
-        for name in REPORTS:
-            key = root + "/" + name
-            raw = blob(repo, artifact_ref, key, required=False)
-            if raw is not None:
-                artifacts[key] = raw
-                try:
-                    reports[name] = json.loads(raw)
-                except ValueError:
-                    reports[name] = None
-        if not checked or not valid_series(reports, delivery["branch"], coverage):
-            incomplete.append(root + "/" + REPORTS[0])
     if not re.search(r"(?m)^- \[x\] code-review\s*$", steps):
         incomplete.append("本地 code-review 尚未完成")
     try:
         verification = json.loads(artifacts.get(root + "/verification-report.json", "{}"))
         if not isinstance(verification, dict) or verification.get("all_passed") is not True:
             incomplete.append("verification-report.json 未声称通过")
+        elif not valid_coverage(artifact_config.verification(), delivery["branch"], verification):
+            incomplete.append(root + "/verification-report.json")
     except ValueError:
         incomplete.append("verification-report.json 无效")
     if previous is not None:

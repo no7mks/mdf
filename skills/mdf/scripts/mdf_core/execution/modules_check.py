@@ -16,7 +16,6 @@ from mdf_core.execution.modules import (
     modules_path,
 )
 from mdf_core.foundation.paths import path_stays_in_repo
-from mdf_core.execution.verification import DEFAULT_BUDGETS, SUITES
 
 
 def validate_modules(
@@ -136,28 +135,10 @@ def module_commands(
     config: ModulesConfig, names: list[str], entry: str
 ) -> list[dict[str, Any]]:
     """按 module 拆开的入口，供 smart 执行；id 为 entry:module。"""
-    budget = None
-    if entry in SUITES:
-        budget = config.budgets.get(entry, DEFAULT_BUDGETS.get(entry))
-    if entry in config.overrides:
-        return [
-            {
-                "id": entry,
-                "entry": entry,
-                "command": config.overrides[entry],
-                "budget": budget,
-            }
-        ]
-    return [
-        {
-            "id": f"{entry}:{name}",
-            "module": name,
-            "entry": entry,
-            "command": config.get(name).command(entry),
-            "budget": budget,
-        }
-        for name in sorted(names)
-    ]
+    for name in names:
+        config.get(name)
+    return [item for item in config.verification()._items_for_entry(entry)
+            if "module" not in item or item["module"] in names]
 
 
 def _match_tests(tracked: list[str], patterns: tuple[str, ...]) -> set[str]:

@@ -198,7 +198,7 @@ def run_verify_command(
     sinks: list[Any] = [None, None]
     if entry is not None:
         run_dir = new_report_dir(repo, entry)
-        env = {**os.environ, ENV_NAME: str(run_dir)}
+        env = {**os.environ, ENV_NAME: str(run_dir), "MDF_COVERAGE": "1" if coverage_targets is not None else "0"}
         sinks = [open(run_dir / name, "w", encoding="utf-8")
                  for name in ("stdout.log", "stderr.log")]
     display = _progress_label(label if label is not None else command)
@@ -257,19 +257,22 @@ def run_verify_command(
         except MDFError as exc:
             report_error = exc
             result["report"] = exc.details
-    if run_dir is not None and (lint_checks or coverage_targets is not None):
+    command_passed = exit_code == 0 and not timed_out
+    if run_dir is not None and lint_checks:
+        from mdf_core.execution.lint import summarize_lint
         try:
-            if lint_checks:
-                from mdf_core.execution.lint import summarize_lint
-                result["report"] = summarize_lint(repo, run_dir, lint_modules,
-                                                  command_passed=exit_code == 0 and not timed_out)
-            else:
-                from mdf_core.execution.coverage import summarize_coverage
-                result["report"] = summarize_coverage(run_dir, coverage_targets,
-                                                      command_passed=exit_code == 0 and not timed_out)
+            result["report"] = summarize_lint(repo, run_dir, lint_modules, command_passed=command_passed)
         except MDFError as exc:
             report_error = exc
             result["report"] = exc.details
+    if run_dir is not None and coverage_targets is not None:
+        from mdf_core.execution.coverage import summarize_coverage
+        try:
+            result["coverage"] = summarize_coverage(run_dir, coverage_targets, command_passed=command_passed)
+        except MDFError as exc:
+            if report_error is None:
+                report_error = exc
+            result["coverage"] = exc.details
     if timed_out:
         limit = _timeout_value(timeout)
         raise MDFError(
@@ -280,7 +283,7 @@ def run_verify_command(
                 "timeout_seconds": limit,
                 "stdout_tail": stdout_tee.tail[-TAIL_CHARS:],
                 "stderr_tail": stderr_tee.tail[-TAIL_CHARS:],
-                **{key: result[key] for key in ("log", "report") if key in result},
+                **{key: result[key] for key in ("log", "report", "coverage") if key in result},
             },
         )
     if exit_code != 0:
@@ -292,7 +295,7 @@ def run_verify_command(
                 "exit_code": exit_code,
                 "stdout_tail": stdout_tee.tail[-TAIL_CHARS:],
                 "stderr_tail": stderr_tee.tail[-TAIL_CHARS:],
-                **{key: result[key] for key in ("log", "report") if key in result},
+                **{key: result[key] for key in ("log", "report", "coverage") if key in result},
             },
         )
     if report_error is not None:
@@ -300,7 +303,7 @@ def run_verify_command(
             f"{report_error}: {command}",
             code=report_error.code,
             details={"command": command, "exit_code": exit_code,
-                     **{key: result[key] for key in ("log", "report") if key in result}},
+                     **{key: result[key] for key in ("log", "report", "coverage") if key in result}},
         )
     return result
 

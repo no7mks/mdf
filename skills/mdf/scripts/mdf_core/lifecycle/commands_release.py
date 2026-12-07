@@ -61,14 +61,12 @@ def reusable_results(repo: Path, commands: list[str]) -> dict[str, Any] | None:
         return None
     if any("incremental" in item and not incremental_result_passed(item) for item in results):
         return None
+    fields = ("command", "exit_code", "log", "report", "passed", "incremental", "error", "details",
+              "coverage_targets", "coverage", "clear_commit")
     return {
         "path": str(evidence_path(repo).relative_to(repo)),
         "suites": recorded_suites(evidence),
-        "results": [
-            {key: item[key] for key in ("command", "exit_code", "log", "report", "passed", "incremental", "error", "details")
-             if key in item}
-            for item in results
-        ],
+        "results": [{key: item[key] for key in fields if key in item} for item in results],
     }
 
 
@@ -278,16 +276,6 @@ def release_closeout(repo, args) -> None:
         )
         return
 
-    from mdf_core.lifecycle.coverage_gate import require, targets
-    from mdf_core.lifecycle.delivery_state import locate, material_root
-    from mdf_core.workspace.gitutil import unreleased_slug
-    branch = current_branch(repo)
-    root = material_root(repo, unreleased_slug(branch_details(branch)))
-    if targets(repo):
-        require(repo, locate(repo)[0], branch)
-    elif (root / "objectives.md").is_file():
-        # 无账本发布也可附带目标说明；只检查是否残留已激活的 coverage 项。
-        require(repo, root, branch)
     reused = reusable_results(repo, context["validation_commands"])
     if reused is None:
         raise MDFError(

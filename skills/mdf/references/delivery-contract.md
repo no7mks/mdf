@@ -112,10 +112,9 @@ adhoc 先读取 [专用契约](adhoc.md) 的当前阶段条款，使用其固定
 6. lint
 7. code-review
 8. verify branch
-9. [coverage](verify.md#可选-coverage)（已配置时独立执行，通过后单独勾选）
-10. fact audit（必要时 fact update 后重审）；进入前执行可选 pre-gitflow-finish hook
-11. catch-up（同步远端同名工作分支并增量验收）
-12. consolidate（收敛交付材料、对象状态与适用版本归档）
+9. fact audit（必要时 fact update 后重审）；进入前执行可选 pre-gitflow-finish hook
+10. catch-up（同步远端同名工作分支并增量验收）
+11. consolidate（收敛交付材料、对象状态与适用版本归档）
 
 GitHub Flow 的 bugfix/hotfix 可在 start 固定[已有修复的来源](fix-pick.md)。
 该路径在 start 后执行 pick，再从 lint 续行。
@@ -263,7 +262,6 @@ Git 约束：
 | Report | 典型路径 | 谁写 |
 | --- | --- | --- |
 | code-review | `…/code-review.md` 无 commit 终稿 | code-review |
-| coverage（按配置） | `…/coverage-report.json`（无 commit，独立验收） | verify coverage |
 | verify branch / adhoc smart | `…/verification-report.json`（及可选 `verification-report.md`） | verify |
 | fact | 材料目录内审阅报告 / 会话审阅结论 | 调用方（audit 只返回审阅结果） |
 | 测试框架报告 | `.mdf/reports/` 等 | verify |
@@ -372,7 +370,7 @@ Core 判定退出码与测试报告（见下节）。
 | release | 发版所需的 test case，包含 smoke 的全部成员 | 无 | 仅 release 的 verify branch |
 | 项目自定义 suite | 某一功能块的 test case；一 suite 一文档 | 无 | smart 选题，不默认整 suite |
 
-- 验证入口为 lint/build/quick/smoke/release 与可选 coverage；保留名称不得用作 named suite。
+- 验证入口为 lint/build/quick/smoke/release，smoke 与 release 分别校验可选 coverage；保留名称不得用作 named suite。
 - named suite 是自定义 suite 的统称；报告使用实际名称，不把它作为包含全部自定义 suite 的聚合入口。
   - 各 suite 可重叠；自定义 suite 也可含 smoke 之外的成员，完整覆盖后才可复用同一报告。
 - lint 与 build 同 quick 一样必跑：smart 只跑涉及 module；branch 跑全部 module。
@@ -383,7 +381,7 @@ Core 判定退出码与测试报告（见下节）。
 | 开发中 / converge smart | 涉及 module 的 lint、build、quick | 本分支新增/改动测试；可选 named 选题 |
 | verify branch（feature/bugfix/hotfix） | lint、build、quick、smoke | bugfix 另有 `suites.json` 选题记录 |
 | verify branch（release） | lint、build、quick、release | — |
-| 主链收口前 | verify branch 与适用 coverage 绿 + fact audit 通过 | 必要时 fact update |
+| 主链收口前 | verify branch 绿 + fact audit 通过 | 必要时 fact update |
 | 只改事实 / ignore | 不机械重跑业务验证 | — |
 
 named suite：命令在 `docs/system/testing/<name>.md` frontmatter；用 `verify --scope named --suites <名>` 执行。

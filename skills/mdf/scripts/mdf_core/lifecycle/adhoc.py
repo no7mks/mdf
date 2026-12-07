@@ -38,11 +38,9 @@ def prepare(args):
     return slugify(args.name), text
 
 
-def require_objectives(text, *, starting=False, finishing=False, pr_mode=False, coverage=False):
-    index = STEPS.index("fact audit/update")
-    steps = STEPS[:index] + ("coverage",) + STEPS[index:] if coverage else STEPS
+def require_objectives(text, *, starting=False, finishing=False, pr_mode=False):
     items = parse_items(text)
-    if tuple(item["name"] for item in items) != steps:
+    if tuple(item["name"] for item in items) != STEPS:
         raise MDFError("adhoc 必须按配置对应的固定顺序填写步骤", code="invalid_adhoc_objectives")
     checked = [item["checked"] for item in items]
     if starting and any(checked):
@@ -51,7 +49,7 @@ def require_objectives(text, *, starting=False, finishing=False, pr_mode=False, 
         raise MDFError("adhoc 步骤须顺序完成，返工须退勾后续项", code="invalid_adhoc_objectives")
     if finishing and not all(checked):
         raise MDFError("adhoc 尚有未完成步骤", code="adhoc_work_pending")
-    return next((step for step, done in zip(steps, checked) if not done), None)
+    return next((step for step, done in zip(STEPS, checked) if not done), None)
 
 
 def require_identity(data):
@@ -122,10 +120,7 @@ def command_status(args):
         raise MDFError("adhoc objectives 缺失或不可读", code="invalid_adhoc_objectives") from exc
     from mdf_core.workspace.merge_policy import configured
     pr_mode = configured(repo)["mode"] == "pr"
-    from mdf_core.lifecycle.coverage_gate import targets, require, resuming_increment
-    pending = require_objectives(text, pr_mode=pr_mode, coverage=bool(targets(repo)))
-    if pending in (None, "catch-up", "consolidate", "fact audit/update"):
-        require(repo, root, owner, preparing=resuming_increment(repo, owner))
+    pending = require_objectives(text, pr_mode=pr_mode)
     from mdf_core.lifecycle.catchup import pending_attempt
     if pending in (None, "consolidate") and pending_attempt(repo, source):
         pending = "catch-up"
@@ -170,10 +165,8 @@ def completion(repo, source):
         return complete_change(repo, source, root)
     root, data = locate(repo, root.name, owner=source)
     require_finish(repo, root, data)
-    from mdf_core.lifecycle.coverage_gate import require, targets
-    require(repo, root, source)
     from mdf_core.workspace.merge_policy import configured
-    require_objectives((root / "objectives.md").read_text(encoding="utf-8"), finishing=True, coverage=bool(targets(repo)),
+    require_objectives((root / "objectives.md").read_text(encoding="utf-8"), finishing=True,
                        pr_mode=configured(repo)["mode"] == "pr")
     change = root / "CHANGE.md"
     if not change.is_file():

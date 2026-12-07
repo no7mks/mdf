@@ -438,7 +438,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" contract-switch --repo /path/to/repository
 
 - `--manual` 仅支持 feature，与 `--proposal`、`--bug`、`--version` 互斥。
 - `--name` 为已确认的 kebab-case slug；roster 固定 `0,0,1`。
-- objectives 依次为 start、人工工作、lint、code-review、verify smoke、可选 coverage、fact update、catch-up、consolidate。
+- objectives 依次为 start、人工工作、lint、code-review、verify smoke、fact update、catch-up、consolidate。
   start 时仅 start 已勾；人工工作由用户显式勾选。
 - 创建 owner worktree，写入 `manual: true` 与 `needs_design: false`，不写 proposal。
 - merge/pr 要求前置清单完成；人工 feature 的 Change 不引用 PRP，实际合入保持其他 PRP 状态。

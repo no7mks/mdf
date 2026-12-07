@@ -61,9 +61,9 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
 
 本节确定触发位置与一次执行的证据。
 
-- 普通交付：code-review → verify branch → [coverage] → 本 hook → fact audit（必要时 fact update）→ catch-up → consolidate → merge/pr → close-out。
-- 人工 feature：code-review → verify smoke → [coverage] → 本 hook → fact update → catch-up → consolidate → merge/pr → close-out。
-- adhoc：code-review → verify smart → [coverage] → 本 hook → fact audit/update → catch-up → consolidate → merge/pr → close-out。
+- 普通交付：code-review → verify branch → 本 hook → fact audit（必要时 fact update）→ catch-up → consolidate → merge/pr → close-out。
+- 人工 feature：code-review → verify smoke → 本 hook → fact update → catch-up → consolidate → merge/pr → close-out。
+- adhoc：code-review → verify smart → 本 hook → fact audit/update → catch-up → consolidate → merge/pr → close-out。
 - 各交付 kind 共用；在 owner 上执行，不在 qa/dev 或最终 `finish-gitflow` 内执行。
 - 无账本 adhoc 以实际审查、验证报告替代本页勾选前置，不读写 objectives 或依赖 roster。
   - 非文档改动返回 adhoc-change 步骤 3，由 1 人增量补审，再按该步要求补验。
@@ -79,7 +79,7 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
 
 ### 执行与实际改动
 
-1. 确认审查、验证和适用的 coverage 已勾；adhoc 为 verify smart，其余为 branch；提交后要求 owner clean、无未结束 merge。
+1. 确认审查及验证已勾；adhoc 为 verify smart，其余为 branch；提交后要求 owner clean、无未结束 merge。
 2. 未配置时直接进入 fact；已配置且未执行时运行：
 
    ```bash
@@ -103,7 +103,7 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
    | --- | --- |
    | 无改动 | 直接进入 fact |
    | 仅文档 | 复核并提交实际文档改动，直接进入 fact |
-   | 其他改动 | 退勾 code-review、验证及 fact，含适用 coverage；adhoc 补 smart，人工补 smoke，其余补 branch |
+   | 其他改动 | 退勾 code-review、验证及 fact；adhoc 补 smart，人工补 smoke，其余补 branch |
 
    - 文档路径为根目录、`docs/` 或 `changes/` 内的普通 `.md` 文件；不能有执行权限或符号链接。
    - 覆盖已提交、staged、未暂存、新增、删除和 rename 两端；其他路径保守要求补审补测。
@@ -115,7 +115,7 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
    - 有 hook 改动或 objectives 退勾时，复核后提交实际改动；无改动不制造提交。
    - 非文档改动按 code-review 的增量新一轮补审。左端点为原 `before_head`，人数用冻结 roster。
    - 补审后按 [增量验证契约](verify-incremental.md) 补验：adhoc 用 smart，人工用 smoke，其余用 branch。
-     通过后完整重验已配置的 coverage，再进入 fact。
+     汇总通过后进入 fact。
    - 独立推进交付时依同一顺序承办；next 可先交接补审，由后续调用完成补测与 fact。
 
 ### 失败与日志

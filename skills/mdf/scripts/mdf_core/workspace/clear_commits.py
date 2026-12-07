@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from mdf_core.workspace.gitutil import git_is_clean
 from mdf_core.reviewing.worktree import git, sha
 
-KEYS = ("verify_coverage", "verify_smoke", "verify_release", "code_review", "fact_audit")
+KEYS = ("verify_smoke", "verify_release", "code_review", "fact_audit")
 
 
 def state_file(repo):
@@ -43,15 +43,20 @@ def changed_paths(repo, left, right=None, *, dirty=False):
     return set((staged + unstaged + untracked).split("\0")) - {""}
 
 
-def record(repo, key, head, *, expected):
-    return _update(repo, key, head, head, expected)
+def snapshot(repo, key, base):
+    data = _read(state_file(repo).with_name(f"{key}.json"))
+    return data.get("items") if data.get("commit") == base else None
+
+
+def record(repo, key, head, *, expected, items=None):
+    return _update(repo, key, head, head, expected, items)
 
 
 def invalidate(repo, key, head, *, expected):
     return _update(repo, key, head, None, expected)
 
 
-def _update(repo, key, head, value, expected):
+def _update(repo, key, head, value, expected, items=None):
     """只更新同一个 clean HEAD 的记录，保留并行写入的同类结果。"""
     if not git_is_clean(repo):
         return False
@@ -68,14 +73,20 @@ def _update(repo, key, head, value, expected):
             state.pop(key, None)
         else:
             state[key] = value
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
-            temporary = Path(temp.name)
-            try:
-                temp.write(json.dumps(state, indent=2) + "\n")
-                temp.close()
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+        if items is not None:
+            _write(path.with_name(f"{key}.json"), {"commit": head, "items": items})
+        _write(path, state)
     finally:
         os.close(lock)
     return True
+
+
+def _write(path, state):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temp:
+        temporary = Path(temp.name)
+        try:
+            temp.write(json.dumps(state, indent=2) + "\n")
+            temp.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)

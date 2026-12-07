@@ -56,7 +56,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf next [--depth N]` | 续办在途或提示下一步；feature 上走交付；无在途时委托 tree |
 | `$mdf deliver [<target>] [--until <intent>] [--yolo]` | 默认推进至交付完成，可显式指定截止 intent；可并行分派 subagent |
 | `$mdf start` | 按 Gitflow 创建本地交付分支与 `<repo-name>-worktrees/` worktree |
-| `$mdf adhoc [<工作描述>]` | 自动生成交付 objectives，在临时 worktree 完成小工作并收口 |
+| `$mdf adhoc [<工作描述>]` | 自动生成七项 objectives，在临时 worktree 完成小工作并收口 |
 | `$mdf jot` | 追加一条未分诊的随手记录 |
 | `$mdf jot promote` | 提升一条 Jot 为 Proposal 或 Bug 并移除原条目 |
 | `$mdf intake` | 将外部想法或临时来源分诊为 Bug 和/或多个 Proposal |
@@ -106,7 +106,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 
 统一骨架：
 
-`start → [design?] → 开发 → converge → lint → code-review → verify branch → [coverage] → fact`
+`start → [design?] → 开发 → converge → lint → code-review → verify branch → fact`
 
 | 交付类型 | 后段顺序 |
 | --- | --- |
@@ -116,7 +116,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | feature / bugfix | catch-up → consolidate → merge/pr → close-out |
 
 - 是否 design 由 start clarify 冻结的 `needs_design` 决定。
-- converge 做 smart 验收；所有交付在主链 verify 后独立执行已配置的 `$mdf verify coverage`，通过后才进入 hook 与 fact。
+- converge 做 smart 验收。smoke 与 release 可[分别配置 coverage](skills/mdf/references/modules.md)，同一命令同时产出 JUnit XML 与 coverage.json。
 - lint 为独立工具检查阶段；主链 verify 修绿改代码后，做 1 人增量 code-review，按[增量验证契约](skills/mdf/references/verify-incremental.md)补测失败和受影响 case，复用其余通过结果。
 - 可选 `pre-finish` hook 在 fact 前执行；仅文档改动继续，其他改动先补审补测。
   - 支持 command / rule，失败仅汇报；配置见 [契约](skills/mdf/references/hooks/pre-gitflow-finish.md)。
@@ -147,10 +147,10 @@ feature 的起点与合入目标由 workflow 固定：gitflow 为 develop，gith
 
 ### Clear commit 与确定性规划
 
-- Git common dir 的 `mdf/clear-commits.json` 共享 smoke、release、coverage、code-review、fact-audit 各自最近通过的 commit。
+- Git common dir 的 `mdf/clear-commits.json` 共享 smoke、release、code-review、fact-audit 各自最近通过的 commit。
 - 比较记录与当前内容，不要求 ancestor。dirty 照常读取作比较起点，执行检查，保留原记录。
-- `incremental-integration-plan` 按 merge 拓扑独立给出 review、verify、coverage、fact 四路动作；`review-prepare` 给出审查左端点、未审净增量与体积。
-- `delivery route` 返回等待状态；`delivery complete-stage` 只自动完成 verify 与 coverage，且不连带提交无关暂存内容。
+- `incremental-integration-plan` 按 merge 拓扑独立给出 review、verify、fact 三路动作；`review-prepare` 给出审查左端点、未审净增量与体积。
+- `delivery route` 返回等待状态；`delivery complete-stage` 只自动完成 verify，且不连带提交无关暂存内容。
 
 ### code-review 与 roster
 
@@ -347,7 +347,7 @@ python3 -B "$tmp/mdf/skills/mdf/scripts/mdf_launcher.py" upgrade --repo "<项目
 
 - `$mdf start --manual`：无需 PRP，先经 clarify 询问并确认 slug，按 feature 建立 worktree。
 - roster 固定 `0,0,1`；允许 Agent 介入，人工工作必须由用户显式勾选。
-- 主线：`start → 人工工作 → lint → code-review → verify smoke → [coverage] → fact update → catch-up → consolidate → merge/pr → close-out`。
+- 主线：`start → 人工工作 → lint → code-review → verify smoke → fact update → catch-up → consolidate → merge/pr → close-out`。
 
 ### Adhoc 入口
 
@@ -357,8 +357,8 @@ python3 -B "$tmp/mdf/skills/mdf/scripts/mdf_launcher.py" upgrade --repo "<项目
 feature/bugfix/release/hotfix 分支、master/main/develop/planning 与内部角色 workflow 沿用专用规则。
 无账本 adhoc 保留真实分支与工作区，不补造 delivery/objectives。
 
-- slug 由 Agent 自定；直接生成交付 objectives，不另确认目标文本或 roster，不绑定 PRP。
-- 主线：`工作 → lint → code-review → verify smart → [coverage] → fact audit/update → catch-up → consolidate → merge/pr → close-out`。
+- slug 由 Agent 自定；直接生成七项 objectives，不另确认目标文本或 roster，不绑定 PRP。
+- 主线：`工作 → lint → code-review → verify smart → fact audit/update → catch-up → consolidate → merge/pr → close-out`。
 - 工作可由 Agent 完成并勾选；code-review 使用 1 个 reviewer，smart 成败均留存 report。
 - merge 先集成 target 并验收增量，再 no-ff 合入；close-out 核验后删除源分支和临时 worktree。local adhoc 不 push。
 - `$mdf next` 单步续办；已有 adhoc 上的 `$mdf deliver` 持续推进剩余阶段。

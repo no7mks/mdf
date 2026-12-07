@@ -100,9 +100,10 @@ def test_lint_tools_and_coverage_have_separate_responsibilities():
     assert "文档长度、结构与事实一致性留在 fact audit" in lint
     converge = workflow("converge")
     assert "coverage" not in converge.lower()
-    assert "verify coverage" in workflow("verify")
-    assert "coverage 待办" in workflow("deliver")
-    assert "--until coverage" in workflow("deliver-policy")
+    assert "--no-coverage" in workflow("verify")
+    assert "verify coverage" not in workflow("verify")
+    assert "coverage 待办" not in workflow("deliver")
+    assert "--until coverage" not in workflow("deliver-policy")
     assert "verify-incremental.md" in converge
 
 

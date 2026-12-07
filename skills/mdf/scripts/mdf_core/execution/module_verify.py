@@ -20,7 +20,6 @@ from mdf_core.foundation.paths import load_manifest
 from mdf_core.execution.project_verify import associated_suites, run_targets
 from mdf_core.execution.verification import (
     ENTRIES,
-    ALL_ENTRIES,
     NAME_RE,
     RESERVED,
     STEPS,
@@ -89,7 +88,7 @@ def entry_parallel(repo: Path, entry: str) -> bool:
 
 def resolve_named_suite(repo: Path, name: str) -> tuple[list[dict[str, Any]], bool]:
     """解析单个 suite 名为 targets + parallel。"""
-    if name in ALL_ENTRIES:
+    if name in ENTRIES:
         from mdf_core.execution.verification import repo_verification
 
         targets = repo_verification(repo)._items_for_entry(name)
@@ -166,12 +165,14 @@ def valid_branch(repo: Path) -> dict[str, Any] | None:
     path = evidence_file(repo, slug)
     if not path.is_file():
         return None
+    from mdf_core.execution.coverage import valid_coverage
     result = read_json(path)
     if (
         result.get("branch") != branch
         or result.get("scope") != "branch"
         or not suites_cover(recorded_suites(result), required_suites(kind))
         or not result.get("all_passed")
+        or not valid_coverage(load_modules(repo).verification(), branch, result)
     ):
         return None
     return result
@@ -201,8 +202,10 @@ def command_verify(args) -> None:
             "verify 需要 scope 或 named suite 名",
             code="invalid_verify_scope",
         )
-    if getattr(args, "report_file", None) and scope != "smart" and not (scope == "named" and args.suites == "coverage"):
-        raise MDFError("--report-file 仅用于 smart 或 coverage", code="invalid_verify_scope")
+    if args.no_coverage and (scope != "named" or args.record):
+        raise MDFError("--no-coverage 仅限独立 smoke/release 调试", code="invalid_verify_scope")
+    if getattr(args, "report_file", None) and scope != "smart":
+        raise MDFError("--report-file 仅用于 smart", code="invalid_verify_scope")
     if getattr(args, "record", None) and scope == "smart":
         raise MDFError("--record 仅用于 branch 或 named", code="invalid_verify_scope")
     if scope == "named":
@@ -261,29 +264,58 @@ def _run_groups(repo, groups) -> list[dict[str, Any]]:
     return results
 
 
-def _suite_clear(repo, suite, head, clean, force):
+def _suite_clear(repo, suite, head, clean, force, items):
     from mdf_core.execution.verification_inputs import document_path, input_patterns, is_input
 
     key = f"verify_{suite}"
     base = clear_commits.load(repo, key)
     # 只豁免未声明为任何验证输入的文档；未知实现路径仍然失效。
     config = load_modules(repo)
-    external = any(module.external_state or (suite != "coverage" and module.suite(suite).external_state)
+    external = any(module.external_state or module.suite(suite).external_state
                    for module in config.modules.values())
     if base and not external and clean:
         changes = clear_commits.changed_paths(repo, base, head)
         declared = input_patterns(repo, config)
         if all(document_path(path) and not is_input(path, declared) for path in changes):
             if not force:
-                return base, True
+                return base, _reused(items, base, clear_commits.snapshot(repo, key, base))
             # 强制重跑后只接受本轮实跑结果，包括需要稍后收录的 playbook。
             if clear_commits.invalidate(repo, key, head, expected=base):
-                return None, False
-    return base, False
+                return None, None
+    return base, None
 
 
-def _reused(items, base):
-    return [{**item, "passed": True, "exit_code": 0, "clear_commit": base} for item in items]
+def _record_suite(repo, suite, head, base, results):
+    if any("incremental" in r for r in results):
+        return
+    fields = ("id", "command", "coverage_targets", "coverage")
+    items = [{k: r[k] for k in fields if k in r} for r in results if r.get("entry") == suite and "playbook" not in r]
+    clear_commits.record(repo, f"verify_{suite}", head, expected=base, items=items)
+
+
+def _reused(items, base, saved):
+    from mdf_core.execution.coverage import matches, same_targets
+
+    if not isinstance(saved, list) or len(items) != len(saved):
+        return None
+    results = []
+    for item, old in zip(items, saved):
+        if not isinstance(old, dict) or any(old.get(k) != item[k] for k in ("id", "command")):
+            return None
+        targets = item.get("coverage_targets", {})
+        if not same_targets(old.get("coverage_targets", {}), targets):
+            return None
+        result = {**item, "passed": True, "exit_code": 0, "clear_commit": base}
+        if targets:
+            if not matches(old.get("coverage"), targets):
+                return None
+            result["coverage"] = old["coverage"]
+        results.append(result)
+    return results
+
+
+def _reuse_playbooks(repo, suite, base):
+    return [{**item, "passed": True, "exit_code": 0, "clear_commit": base} for item in branch_playbooks(repo, suite)]
 
 
 def _verify_branch(repo, branch, kind, slug, force=False) -> None:
@@ -298,19 +330,19 @@ def _verify_branch(repo, branch, kind, slug, force=False) -> None:
 
     suite = required_suite(kind)
     playbooks = playbooks_for(repo, suite) if suite in PLAYBOOK_SUITES else []
-    base, skip = _suite_clear(repo, suite, head, clean, force)
     groups = _branch_groups(repo, kind)
-    if skip:
+    base, cached = _suite_clear(repo, suite, head, clean, force, groups[-1][0])
+    if cached:
         results = _run_groups(repo, groups[:-1])
-        skip = git_is_clean(repo) and sha(repo, "HEAD") == head
-        if skip:
-            results += _reused(groups[-1][0] + branch_playbooks(repo, suite), base)
+        if git_is_clean(repo) and sha(repo, "HEAD") == head:
+            results += cached + _reuse_playbooks(repo, suite, base)
         else:
+            cached = None
             results += _run_groups(repo, groups[-1:])
     else:
         results = _run_groups(repo, groups)
     result = _branch_result(repo, branch, kind, results)
-    if playbooks and not skip and all(item["passed"] for item in results):
+    if playbooks and not cached and all(item["passed"] for item in results):
         result["pending"] = create_pending(
             repo, scope="branch", suite=suite, branch=branch, playbooks=playbooks, results=results,
             clear_state={"base": base} if clean and git_is_clean(repo) and sha(repo, "HEAD") == head else None,
@@ -318,8 +350,8 @@ def _verify_branch(repo, branch, kind, slug, force=False) -> None:
         write_json(path, result)
         emit({"ok": True, "operation": "verify-pending", "result": result})
         return
-    if clean and not skip and result["all_passed"]:
-        clear_commits.record(repo, f"verify_{suite}", head, expected=base)
+    if clean and not cached and result["all_passed"]:
+        _record_suite(repo, suite, head, base, results)
     _finish_branch(path, result)
 
 
@@ -360,7 +392,7 @@ def record_completed_playbook_clear(repo, report, report_paths):
         return
     reports_only = clear_commits.changed_paths(repo, state["head"]) <= set(report_paths)
     if reports_only:
-        clear_commits.record(repo, f"verify_{suite}", sha(repo, "HEAD"), expected=saved["base"])
+        _record_suite(repo, suite, sha(repo, "HEAD"), saved["base"], report["results"])
 
 
 def _branch_result(repo, branch, kind, results) -> dict[str, Any]:
@@ -495,10 +527,8 @@ def _verify_named(repo, args) -> None:
     )
 
     names = parse_suites_arg(getattr(args, "suites", None))
-    report_path = safe(repo, args.report_file) if getattr(args, "report_file", None) else None
-    from mdf_core.lifecycle.coverage_gate import REPORTS, read_passed
-    if report_path and (report_path.name not in REPORTS or args.record):
-        raise MDFError("coverage 交付报告路径或参数无效", code="invalid_verify_scope")
+    if args.no_coverage and names not in (["smoke"], ["release"]):
+        raise MDFError("--no-coverage 仅限独立 smoke/release 调试", code="invalid_verify_scope")
     results: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     if getattr(args, "record", None):
@@ -512,8 +542,7 @@ def _verify_named(repo, args) -> None:
             )
         results = state["results"] + record_playbooks(repo, report_dir, state)
         if state.get("clear_state") is not None and all(item["passed"] for item in results):
-            clear_commits.record(repo, f"verify_{names[0]}", state["head"],
-                                 expected=state["clear_state"]["base"])
+            _record_suite(repo, names[0], state["head"], state["clear_state"]["base"], results)
     else:
         runs = []
         clean, head = git_is_clean(repo), sha(repo, "HEAD")
@@ -521,20 +550,22 @@ def _verify_named(repo, args) -> None:
             targets, parallel = resolve_named_suite(repo, name)
             playbooks = (
                 playbooks_for(repo, name)
-                if name not in ALL_ENTRIES or name in PLAYBOOK_SUITES else []
+                if name not in ENTRIES or name in PLAYBOOK_SUITES else []
             )
             at_clean_head = clean and git_is_clean(repo) and sha(repo, "HEAD") == head
-            cacheable = name in {"smoke", "release"} or (name == "coverage" and bool(targets))
-            previous = read_passed(report_path, current_branch(repo), targets) if report_path else None
-            force = args.force or (report_path is not None and (not previous or report_path.name != REPORTS[0]))
-            base, skip = (_suite_clear(repo, name, head, at_clean_head, force) if cacheable else (None, False))
-            if skip:
-                suite_results = previous["results"] if report_path else _reused(targets + branch_playbooks(repo, name), base)
+            cacheable = name in {"smoke", "release"} and not args.no_coverage
+            if args.no_coverage:
+                for target in targets:
+                    target.pop("coverage_targets", None)
+            base, cached = (_suite_clear(repo, name, head, at_clean_head, args.force, targets)
+                            if cacheable else (None, None))
+            if cached:
+                suite_results = cached + _reuse_playbooks(repo, name, base)
                 playbooks = []
             else:
                 suite_results = run_targets(repo, targets, parallel=parallel)
             can_record = at_clean_head and git_is_clean(repo) and sha(repo, "HEAD") == head
-            clear_state = {"base": base} if can_record and not skip and cacheable else None
+            clear_state = {"base": base} if can_record and not cached and cacheable else None
             runs.append((name, playbooks, suite_results, clear_state))
         results = [item for _, _, suite_results, _ in runs for item in suite_results]
         if all(item["passed"] for item in results):
@@ -546,9 +577,9 @@ def _verify_named(repo, args) -> None:
                 for name, playbooks, suite_results, clear_state in runs
                 if playbooks
             ]
-            for name, playbooks, _, clear_state in runs:
+            for name, playbooks, suite_results, clear_state in runs:
                 if not playbooks and clear_state is not None:
-                    clear_commits.record(repo, f"verify_{name}", head, expected=clear_state["base"])
+                    _record_suite(repo, name, head, clear_state["base"], suite_results)
     all_passed = not pending and all(item["passed"] for item in results)
     result = {
         "scope": "named",
@@ -560,17 +591,6 @@ def _verify_named(repo, args) -> None:
         result["pending"] = pending
         emit({"ok": True, "operation": "verify-pending", "result": result})
         return
-    if names == ["coverage"]:
-        result["configured"] = bool(results)
-        if report_path:
-            if not results:
-                raise MDFError("未配置 coverage，不能生成交付报告", code="coverage_required")
-            for item in results:
-                if not item["passed"]:
-                    detail = item.get("details") or {}
-                    item.update({key: detail.get(key) for key in ("exit_code", "log", "report")})
-            result["branch"] = current_branch(repo)
-            write_json(report_path, result)
     if not all_passed:
         raise MDFError(
             "named suite 失败",

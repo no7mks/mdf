@@ -122,7 +122,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 - `--yolo` 下 design 为 `ready`；非 yolo 的 design 为 `awaiting_design_approval`。
 - 清单勾完后，`delivery route` 按实际合入、tag 与记录同步返回 merge、pr、publish、sync-changelog 或 close-out。走 pr 时再核平台与关联 CI。
 - local 通过目标合并历史、适用的 tag 和实际 source refs 核验收口。
-- `delivery complete-stage` 只自动完成 verify 或 coverage，且须在 owner worktree、无进行中的 merge。
+- `delivery complete-stage` 只自动完成 verify，且须在 owner worktree、无进行中的 merge。
 
 ### 目标与持续授权
 
@@ -284,9 +284,8 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 | converge 已勾（或无未勾 converge 项）、lint 未勾 | owner 委托 `references/lint.md` |
 | lint 已勾、code-review 未勾 | owner 委托 `code-review.md`（release 另须 integrate 已勾） |
 | code-review 已勾、verify branch 未勾 | 委托 `references/verify.md`（branch；失败现场修到绿） |
-| verify branch 已勾、coverage 待办 | 按 [verify](verify.md) 执行 coverage 或凭有效报告补勾，再回 Select |
-| verify 和适用 coverage 已勾、配置了 hook 但尚未执行 | 按 pre-gitflow-finish 执行；按实际改动补审补测或进入 fact |
-| verify 和适用 coverage 已勾、fact audit 未勾且无待修复结论 | 核 hook 状态；委托 fact-audit，返回 Select |
+| verify branch 已勾、配置了 hook 但尚未执行 | 按 pre-gitflow-finish 执行；按实际改动补审补测或进入 fact |
+| verify branch 已勾、fact audit 未勾且无待修复结论 | 核 hook 状态；委托 fact-audit，返回 Select |
 | fact audit 已报告可修 finding，尚未通过 | 核 until 后委托 fact-update，按其内部审阅交接 |
 | catch-up 未勾 | 委托 `references/catch-up.md`，同步远端同名分支并增量验收 |
 | consolidate 未勾 | 委托 `references/consolidate.md`，收敛材料和对象状态 |

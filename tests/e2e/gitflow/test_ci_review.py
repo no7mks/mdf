@@ -140,31 +140,27 @@ def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, m
 
 def test_review_context_validates_committed_coverage(python_exe, tmp_path, monkeypatch):
     _, work, context = ready_context(python_exe, tmp_path, monkeypatch)
-    root = work / 'changes/unreleased/service-health'
-    key = 'changes/unreleased/service-health/coverage-report.json'
+    key = 'changes/unreleased/service-health/verification-report.json'
     config = work / '.mdf/modules.yaml'
-    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
-    objectives = root / 'objectives.md'
-    objectives.write_text(objectives.read_text().replace('- [x] verify branch', '- [x] verify branch\n- [x] coverage（由 verify coverage 自勾）  '))
+    config.write_text(config.read_text() + '\nverification:\n  smoke:\n    command: "true"\n    coverage:\n      targets:\n        lines: 80\n')
     args = ('review-context', '--repo', str(work), '--source', context['source'], '--head', 'HEAD', '--policy-ref', 'develop')
     commit(work)
     assert key in payload(mdf(python_exe, *args))['result']['incomplete']
-    result = dict(id='coverage', command='true', coverage_targets={'lines': 80}, passed=True, exit_code=0,
-                  log='logs', report={'all_passed': True})
-    (work / key).write_text(json.dumps(dict(branch=context['source'], results=[result], all_passed=True)))
+    from mdf_core.execution.coverage import summarize_coverage
+    (tmp_path / "coverage.json").write_text('{"metrics":{"lines":{"covered":8,"total":10}}}')
+    result = dict(id='smoke', command='true', coverage_targets={'lines': 80}, passed=True, exit_code=0,
+                  coverage=summarize_coverage(tmp_path, {"lines": 80}))
+    report = dict(branch=context['source'], scope="branch", results=[result], all_passed=True)
+    for damage in ({"branch": "feature/other"}, {"scope": "named"}):
+        (work / key).write_text(json.dumps({**report, **damage}))
+        commit(work)
+        assert key in payload(mdf(python_exe, *args))['result']['incomplete']
+    result["incremental"] = {"original": {"command": "true", "log": "original", "error": "coverage_failed"},
+                             "runs": [{"exit_code": 0, "log": "merged", "coverage": result["coverage"]}]}
+    (work / key).write_text(json.dumps(report))
     commit(work)
     config.write_text(config.read_text().replace('lines: 80', 'lines: 90'))
     reviewed = payload(mdf(python_exe, *args))['result']
     assert key in reviewed['artifacts'] and not reviewed['incomplete']
-    original = objectives.read_text()
-    for mutated in (original.replace('- [x] coverage', '- [x] coverage\n- [x] coverage'),
-                    original.replace('- [x] coverage', '- [x] extra\n- [x] coverage')):
-        objectives.write_text(mutated)
-        git(work, 'commit', '-m', 'test: 清单位置异常', '--', str(objectives))
-        assert key in payload(mdf(python_exe, *args))['result']['incomplete']
-    objectives.write_text(original)
-    commit(work)
-    assert key in payload(mdf(python_exe, *args))['result']['incomplete']
-    config.write_text(config.read_text().split('\nverification:')[0])
     commit(work)
     assert key in payload(mdf(python_exe, *args))['result']['incomplete']

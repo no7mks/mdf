@@ -7,7 +7,7 @@
 - **branch**：独立主链 intent（在 code-review 之后）；失败先分诊已知 Bug，其余失败**现场修到绿**。
   - 默认 suite：feature/bugfix/hotfix → smoke；release → release。
   - 进度认 objectives 勾选；报告为落盘证据，不以 commit 对齐审判。
-- **named**：按 `--suites` 跑指定 suite（五个必选入口、可选 coverage 或真 named）；不写 branch 证据。
+- **named**：按 `--suites` 跑指定 suite（五个必选入口或真 named）；不写 branch 证据。
   - 真 named 命令来自 testing 文档 frontmatter；可多命令，默串行，可 `parallel`。
 - release 与 named 可含 playbook（Agent 执行的测试手册），pending 时读取 [Playbook 执行](verify-playbooks.md)。
 
@@ -107,10 +107,9 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 
 本节解析调用上下文，不因退出码或 scope 名称独自推断主链进度。
 
-- 主链委托的 coverage 单独走下方 coverage 步骤 5–6；与独立 named 调用区分。
 - branch 是主链；人工 feature 的 verify smoke 仍映射为 branch。
 - adhoc smart 由主链清单委托，或独立调用且工作、lint、code-review 已勾时，作为主链。
-- 不满足上述主链条件的 smart（含开发、converge、code-review、fix、bug close 内部调用），以及独立 named 都不进入步骤 5–6。
+- 不满足上述主链条件的 smart（含开发、converge、code-review、fix、bug close 内部调用），以及 named 都不进入步骤 5–6。
 - 已打开的 verify 小 loop 优先恢复：code-review 退勾表示待复审，不表示应先离开 verify。
 - 步骤 2 先保存 HEAD 和原验证请求，再按 known-bug-tests 的预检核对并恢复失效排除，最后选命令。
   每次修复前保留最早尚未复审的左端点；预检改动也纳入复审。
@@ -128,7 +127,7 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 - 读 `.mdf/modules.yaml`；smart 的 module 集合不得为空，缺失则停止。
 - smart：当前 checkout 须为 branch；无需 `delivery.json`、`objectives.md` 或交付 slug。
   - 非交付 branch 的结果 `kind: unsupported`；Git、detached HEAD、版本命名或配置错误仍停止。
-- named：从 suite shortcut 或 `--suites` 取得 suite 名；固定入口与可选 coverage 由 modules 解析，
+- named：从 suite shortcut 或 `--suites` 取得 suite 名；固定入口由 modules 解析，
   真 named 按其 testing 文档 frontmatter 解析。名称未知、文档缺失或 command/playbook 均缺失则停止。
 - smart：`--paths` 命中 sourceset（非 ignore）并与 `--module` 合并。
 - branch：全部 module；dirty 时仍执行验证且不更新 clear commit。主链先提交本轮改动，以记录通过的 commit。
@@ -198,16 +197,16 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 - 普通主链完成条件：本 intent 内 branch 已绿且小 loop 完成并勾选提交；adhoc 按其 smart 专用条款完成。
   - ❌ 不以相对下游 intent 的过期审判或 commit 对齐作为本步通行证。
 - adhoc smart：成败均保存 `verification-report.json`；主链前置为工作、lint 与 code-review 已勾。
-  必要复审完成且通过后，在步骤 6 自勾 verify smart 并提交；其他 smart 与独立 named 不勾主链项。
+  必要复审完成且通过后，在步骤 6 自勾 verify smart 并提交；其他 smart/named 不勾主链项。
   CLI 通过读 stdout，失败读 stderr JSON；增量执行另核汇总与来源，失败不宣称通过。
 - smart 可用 `--report-file <仓库内路径>` 将成败结果改写到独立文件，保留默认报告；路径不得越出仓库或含符号链接。
-  incremental-integration 必须使用独立报告；branch 与 coverage 以外的 named 不接受该参数。
+  incremental-integration 必须使用独立报告；branch/named 不接受该参数。
 - quick 复现结论只在 branch 已绿写入 `verification-report.md` 时一并记录。
   - 不写 `code-review.md`（审查轮次的 quick 复现仍由 code-review 自记）。
 
 ### 主链 review/verify 小 loop
 
-coverage 返工按下节的专用顺序执行。本节适用于 branch、人工 feature 的 verify smoke 与 adhoc 的主链 smart，独立调用和 deliver 均执行。
+本节适用于 branch、人工 feature 的 verify smoke 与 adhoc 的主链 smart，独立调用和 deliver 均执行。
 
 1. 步骤 2 保存的原命令与左端点沿用到本轮复审完成；失败先在 4 核报告，再修复并提交后回 3 增量复测。
 2. 步骤 5 修绿后检查相对左端点的净变化，核对 HEAD 及 staged/unstaged/untracked，不能只看已提交 diff；工具生成的业务改动也须纳入。
@@ -228,22 +227,14 @@ coverage 返工按下节的专用顺序执行。本节适用于 branch、人工 
   原请求缺少哪些证据就补哪些；全部缺失时才补完整首轮。
 - 主链 verify 中的架构自查继续保留，不能替代该增量独立审查。
 
-### 可选 coverage
+### 分级 coverage
 
-coverage 是与 lint/build 同级的可选验证入口，不属于 quick/smoke/release 的 test 成员集合。
+smoke 与 release 按 [Module 配置](modules.md) 在同一次命令中验证 JUnit 与 coverage。
 
-- `$mdf verify coverage` 等同 `verify --scope named --suites coverage`，读取 modules.yaml 的完整 coverage 配置。
-- 未配置时返回 configured: false，明确记录未配置；配置后所有 targets 均须达标。
-- 项目 command 写入本次 `$MDF_REPORT_DIR/coverage.json`，MDF 保存 summary 与完整原始日志。
-- coverage 使用统一 metrics JSON，不要求 JUnit；不自动加入 smart、branch 或 code-review 的内部 smart。
-- 独立调用不写交付报告，不进步骤 5–6，不勾清单。主链 verify 通过后、hook 与 fact 前，按以下规则执行。
-- 交付调用使用 `mdf.py verify coverage --repo <owner> --report-file <材料目录>/coverage-report.json`。
-  - 只在已配置时运行。全量执行所有生效项，顶层完整覆写 module。成功失败均落盘，不覆盖 verification-report.json。
-  - 纯文档且未触及声明输入时可复用有效报告和 verify_coverage clear commit；dirty 不记录，`--force` 强制重跑。
-  - 交付基线只复用同分支已有的有效报告。新分支首次生成报告须实跑，保留本分支的日志与 metrics。
-  - 报告不写 commit；核 branch、全部 id/module、command、coverage_targets、逐项 passed 及 all_passed。
-- 步骤 5：失败保留日志与报告，阻断 hook / fact。不得降阈值、缩范围或删除配置；配置变更遵守测试门槛批准规则。
-  - 修改代码、测试或验证配置后提交，先做 1 人增量 code-review，再增量补验 lint 与原 branch/smoke/smart。
-  - 完整重跑 coverage，直到全部通过且无未审改动。中断后先恢复本轮返工，不提前补勾。
-- 步骤 6：有账本时用 `delivery complete-stage --stage coverage` 独立勾选并提交；无账本时将证据写入 Change。
-  - 增量调用按计划完整实跑，另存并提交本轮报告，不改基线。配置已删除但清单仍有 coverage 时阻断。
+- branch 必须执行所选 suite 的全部 targets。已知 Bug 的 test 豁免不豁免 coverage。
+  失败时沿用主链小 loop，改动阈值或测量范围须先获批准。
+- 独立 named smoke 或 release 默认同样执行。仅单个 suite 调试可传 `--no-coverage`，不读取或更新 clear commit。
+- 结果条目以 `report` 保存 JUnit 摘要，以 `coverage_targets` 和 `coverage` 保存阈值与实测摘要。
+  阶段完成、consolidate、release-closeout 和 CI review-context 都按对应配置核验。
+- 命中 clear commit 时，Core 从 Git common dir 读取绑定该 commit 的快照，核对每项 id、command、阈值与实测结果。
+  一致时回填 `coverage` 并标记 `clear_commit`。快照缺失、损坏或不匹配则实跑，不依赖临时报告目录。
