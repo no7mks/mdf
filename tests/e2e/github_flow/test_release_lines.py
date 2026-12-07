@@ -255,8 +255,13 @@ def test_support_hotfix_publishes_to_support_only_and_never_merges_back(python_e
 
 
 @pytest.mark.parametrize("existing", [False, True])
-def test_hotfix_rejects_external_entry_and_restores_support(python_exe, tmp_path, existing):
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_hotfix_rejects_external_entry_and_restores_support(python_exe, linked_root, tmp_path, existing):
     repo, _ = github_flow_repo(tmp_path, origin=True)
+    if linked_root:
+        target = tmp_path / "linked"
+        target.mkdir()
+        repo.with_name(repo.name + "-worktrees").symlink_to(target, target_is_directory=True)
     outside = tmp_path / "external.py"
     marker = tmp_path / "executed"
     outside.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
@@ -272,3 +277,20 @@ def test_hotfix_rejects_external_entry_and_restores_support(python_exe, tmp_path
     assert error_of(result)["error"] == "invalid_entry"
     assert not marker.exists()
     assert git(repo, "show-ref", "--heads").stdout == before
+
+
+def test_support_init_commit_failure_leaves_no_branch_or_worktree(python_exe, tmp_path):
+    repo, _ = github_flow_repo(tmp_path, origin=True)
+    tag_trunk(repo, "v1.2.0")
+    hooks = tmp_path / "reject-commit"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_text("#!/bin/sh\necho support-commit-rejected >&2\nexit 1\n")
+    hook.chmod(0o755)
+    git(repo, "config", "core.hooksPath", str(hooks))
+    before = git(repo, "worktree", "list", "--porcelain").stdout
+    result = hotfix(python_exe, repo, tmp_path, "--version", "1.2.1")
+    assert error_of(result)["error"] == "command_failed"
+    assert "support-commit-rejected" in result.stderr
+    assert not has_ref(repo, "support/1.2")
+    assert git(repo, "worktree", "list", "--porcelain").stdout == before

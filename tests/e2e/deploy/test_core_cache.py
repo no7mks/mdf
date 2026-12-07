@@ -740,11 +740,16 @@ def test_unrendered_entry_template_refuses(tmp_path: Path) -> None:
     assert not (tmp_path / ".mdf").exists()
 
 
-def test_start_installs_core_before_hook_offline(python_exe, tmp_path: Path) -> None:
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_start_installs_core_before_hook_offline(python_exe, linked_root, tmp_path: Path) -> None:
     from mdf_test_support import mdf
     from support_delivery import local_repo
 
     repo = local_repo(tmp_path)
+    if linked_root:
+        target = tmp_path / "linked"
+        target.mkdir()
+        repo.with_name(repo.name + "-worktrees").symlink_to(target, target_is_directory=True)
     git(repo, "checkout", "develop")
     source = upstream(tmp_path)
     revision = head(source)

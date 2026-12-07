@@ -108,12 +108,11 @@ def ensure_support_branch(repo: Path, support: dict[str, Any], trunk: str) -> bo
     if _git(repo, "rev-parse", "--verify", "--quiet", remote, check=False).returncode == 0:
         _git(repo, "branch", "--track", branch, remote)
         return True
-    _git(repo, "branch", branch, f"refs/tags/{tag}^{{commit}}")
     workflow = workflow_config(repo, f"refs/heads/{trunk}")
     closeout = configured(repo, f"refs/heads/{trunk}")
     with tempfile.TemporaryDirectory(prefix="mdf-support-") as temp:
         work = Path(temp) / "work"
-        _git(repo, "worktree", "add", str(work), branch)
+        _git(repo, "worktree", "add", "--detach", str(work), f"refs/tags/{tag}^{{commit}}")
         try:
             path = manifest_path(work)
             text = set_manifest_block(path.read_text(encoding="utf-8"), "workflow", render_workflow_lines(workflow))
@@ -124,8 +123,10 @@ def ensure_support_branch(repo: Path, support: dict[str, Any], trunk: str) -> bo
             _git(work, "add", "--", ".mdf/manifest.yaml")
             if _git(work, "diff", "--cached", "--quiet", check=False).returncode:
                 _git(work, "commit", "-m", f"chore(support): 同步 {trunk} 的 workflow 与 closeout 配置")
+            tip = _git(work, "rev-parse", "HEAD").stdout.strip()
         finally:
             _git(repo, "worktree", "remove", "--force", str(work), check=False)
+    _git(repo, "branch", branch, tip)
     return True
 
 

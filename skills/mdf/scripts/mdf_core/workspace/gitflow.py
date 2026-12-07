@@ -321,6 +321,7 @@ def command_start(args) -> None:
         for name in names:
             path = sibling_worktree(repo, name)
             add_linked_worktree(repo, name, path, start_point)
+            path = path.resolve()
             created.append((name, path))
             entry = path / ".agents/skills/mdf/mdf_entry.py"
             if not path_stays_in_repo(path, entry):
