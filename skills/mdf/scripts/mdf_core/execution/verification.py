@@ -41,6 +41,9 @@ class Verification:
             items.extend(self._items_for_entry(entry))
         return items
 
+    def coverage_items(self):
+        return self._items_for_entry("coverage")
+
     def _items_for_entry(self, entry: str) -> list[dict]:
         budget = self.budget(entry)
         if entry == "coverage":

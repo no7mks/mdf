@@ -57,6 +57,20 @@ def test_backmerge_has_reviewable_fixed_context(python_exe, tmp_path, monkeypatc
     assert result['incomplete'] == []
 
 
+def test_backmerge_coverage_uses_published_config(python_exe, tmp_path, monkeypatch):
+    from pathlib import Path
+    from support_delivery import commit
+    _, _, _, _, record, merged = waiting_backmerge(python_exe, tmp_path, monkeypatch)
+    work = Path(record["worktree"])
+    config = work / ".mdf/modules.yaml"
+    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
+    commit(work)
+    result = payload(mdf(python_exe, "review-context", "--repo", str(work), "--source", record["source"],
+                         "--head", "HEAD", "--policy-ref", "origin/develop"))["result"]
+    assert result["publication"]["merge_commit"] == merged
+    assert result["incomplete"] == []
+
+
 def test_backmerge_pushes_directly_after_develop_advances(python_exe, tmp_path, monkeypatch):
     repo, remote, work, platform, record, merged = waiting_backmerge(python_exe, tmp_path, monkeypatch)
     before = record['head']

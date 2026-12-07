@@ -119,3 +119,19 @@ def test_pick_rejects_unshared_fix_even_when_local_source_contains_it(python_exe
                  "--pick-commit", fix, "--objectives-file", str(write_work_objectives(tmp_path)))
     assert error_of(result)["details"]["commit"] == fix
     assert not git(repo, "branch", "--list", "hotfix/*", "bugfix/*").stdout
+
+
+def test_hotfix_pick_uses_remote_support_coverage_before_local_branch_exists(python_exe, tmp_path):
+    repo, _, fix, test = lines_with_fix(tmp_path, "hotfix", origin=True)
+    git(repo, "push", "origin", "main")
+    git(repo, "checkout", "support/1.2")
+    config = repo / ".mdf/modules.yaml"
+    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
+    commit(repo)
+    git(repo, "push", "origin", "support/1.2")
+    git(repo, "checkout", "main")
+    git(repo, "branch", "-D", "support/1.2")
+    started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "hotfix", "--version", "1.2.1",
+                          "--pick-commit", fix, "--pick-commit", test, "--objectives-file", str(write_work_objectives(tmp_path))))
+    route = payload(mdf(python_exe, "delivery", "route", "--repo", started["worktree"]))["result"]
+    assert route["pending"] == ["pick", "lint", "code-review", "verify branch", "coverage", "fact audit", "catch-up", "consolidate"]

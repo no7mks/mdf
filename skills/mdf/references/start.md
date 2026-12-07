@@ -168,7 +168,8 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
       不得改、操作、启动或终止对端。
     - collab-mode：由接手 Agent 直接调度前后端 worktree；本 Agent 完成本仓 start 后交接。
       交接规则见 [collab-mode](collab-mode.md)；本步只确认本仓范围与已知的对端信息。
-  - 主链收口前为 verify branch → fact audit → catch-up → consolidate，之后按 [交付阶段顺序](delivery-contract.md) 的 workflow 表执行。
+  - Core 从已提交的 start_point 读取 modules.yaml，统一插入适用的 coverage 项，不读取调用方工作区配置。
+  - 主链收口前为 verify branch → [coverage] → fact audit → catch-up → consolidate，之后按 [交付阶段顺序](delivery-contract.md) 的 workflow 表执行。
   - 按 [交付阶段顺序](delivery-contract.md) 执行 publish、merge/pr 和 close-out。
   - ❌ 不得实施新 PRP。
   - ❌ 不得因 roster `0,0` 强行保留未勾的 owner 开发 / converge。

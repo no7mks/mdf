@@ -201,8 +201,8 @@ def command_verify(args) -> None:
             "verify 需要 scope 或 named suite 名",
             code="invalid_verify_scope",
         )
-    if getattr(args, "report_file", None) and scope != "smart":
-        raise MDFError("--report-file 仅用于 smart", code="invalid_verify_scope")
+    if getattr(args, "report_file", None) and scope != "smart" and not (scope == "named" and args.suites == "coverage"):
+        raise MDFError("--report-file 仅用于 smart 或 coverage", code="invalid_verify_scope")
     if getattr(args, "record", None) and scope == "smart":
         raise MDFError("--record 仅用于 branch 或 named", code="invalid_verify_scope")
     if scope == "named":
@@ -268,7 +268,7 @@ def _suite_clear(repo, suite, head, clean, force):
     base = clear_commits.load(repo, key)
     # 只豁免未声明为任何验证输入的文档；未知实现路径仍然失效。
     config = load_modules(repo)
-    external = any(module.external_state or module.suite(suite).external_state
+    external = any(module.external_state or (suite != "coverage" and module.suite(suite).external_state)
                    for module in config.modules.values())
     if base and not external and clean:
         changes = clear_commits.changed_paths(repo, base, head)
@@ -495,6 +495,10 @@ def _verify_named(repo, args) -> None:
     )
 
     names = parse_suites_arg(getattr(args, "suites", None))
+    report_path = safe(repo, args.report_file) if getattr(args, "report_file", None) else None
+    from mdf_core.lifecycle.coverage_gate import REPORTS, read_passed
+    if report_path and (report_path.name not in REPORTS or args.record):
+        raise MDFError("coverage 交付报告路径或参数无效", code="invalid_verify_scope")
     results: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
     if getattr(args, "record", None):
@@ -520,15 +524,17 @@ def _verify_named(repo, args) -> None:
                 if name not in ALL_ENTRIES or name in PLAYBOOK_SUITES else []
             )
             at_clean_head = clean and git_is_clean(repo) and sha(repo, "HEAD") == head
-            base, skip = (_suite_clear(repo, name, head, at_clean_head, args.force)
-                          if name in {"smoke", "release"} else (None, False))
+            cacheable = name in {"smoke", "release"} or (name == "coverage" and bool(targets))
+            previous = read_passed(report_path, current_branch(repo), targets) if report_path else None
+            force = args.force or (report_path is not None and (not previous or report_path.name != REPORTS[0]))
+            base, skip = (_suite_clear(repo, name, head, at_clean_head, force) if cacheable else (None, False))
             if skip:
-                suite_results = _reused(targets + branch_playbooks(repo, name), base)
+                suite_results = previous["results"] if report_path else _reused(targets + branch_playbooks(repo, name), base)
                 playbooks = []
             else:
                 suite_results = run_targets(repo, targets, parallel=parallel)
             can_record = at_clean_head and git_is_clean(repo) and sha(repo, "HEAD") == head
-            clear_state = {"base": base} if can_record and not skip and name in {"smoke", "release"} else None
+            clear_state = {"base": base} if can_record and not skip and cacheable else None
             runs.append((name, playbooks, suite_results, clear_state))
         results = [item for _, _, suite_results, _ in runs for item in suite_results]
         if all(item["passed"] for item in results):
@@ -556,6 +562,15 @@ def _verify_named(repo, args) -> None:
         return
     if names == ["coverage"]:
         result["configured"] = bool(results)
+        if report_path:
+            if not results:
+                raise MDFError("未配置 coverage，不能生成交付报告", code="coverage_required")
+            for item in results:
+                if not item["passed"]:
+                    detail = item.get("details") or {}
+                    item.update({key: detail.get(key) for key in ("exit_code", "log", "report")})
+            result["branch"] = current_branch(repo)
+            write_json(report_path, result)
     if not all_passed:
         raise MDFError(
             "named suite 失败",

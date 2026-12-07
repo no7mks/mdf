@@ -22,7 +22,7 @@
 - smart、branch、named、suite shortcut、人工 feature 的 smoke 与 adhoc smart 均适用。
 - converge、code-review、fix、bug close、incremental-integration 内部的 verify 同样适用。
 - quick、smoke、release、具体 named suite、显式选题和 playbook 使用相同复用原则。
-- lint、build、coverage 按检查项判断影响；没有 case 粒度的检查只在失败或受影响时重跑该入口。
+- coverage 失败或受影响时重跑所有生效项。lint、build 按检查项判断影响；没有 case 粒度的检查只在失败或受影响时重跑该入口。
 
 ## 影响范围与选题
 
@@ -62,7 +62,7 @@ Agent 依据修复 diff 和测试依赖判断影响，不以「上一轮通过�
 | 入口 | 复测证据与执行方式 |
 | --- | --- |
 | 测试 case、playbook | runner 或 playbook 报告脚本生成的独立 JUnit，及实际退出状态 |
-| coverage | 用 `verify coverage` 重跑受影响入口，保留 coverage.json、Core summary.json 与 targets 判定 |
+| coverage | 用 `verify coverage` 完整重跑所有生效 coverage 项，保留 coverage.json、Core summary.json 与 targets 判定 |
 | lint | 用 `verify lint` 重跑受影响入口，保留项目命令和 Core 结构检查结果、summary.json |
 | build | 用 `verify build` 或原 build 命令复测，保留实际退出状态与完整日志，不要求 JUnit |
 

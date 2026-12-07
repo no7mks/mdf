@@ -11,6 +11,7 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
   [--support <major.minor>] [--record-only] [--yolo]
 ```
 
+- ledgerless 发布的 reconcile finish 在配置 coverage 时要求外部 evidence 的 scope 包含 coverage。post_hoc 仍只要求 fact 与 lint。
 - 不接管未 start 的 feature/bugfix。完整 MDF 账本回到 next/deliver/consolidate。
 - delivery.json 或 objectives.md 残缺、损坏时停止，不按无账本处理。
 - 不创建 delivery.json、objectives.md 或 verification-report.json。
@@ -81,7 +82,7 @@ finish 接受 record-only、yolo、evidence-file；清理中断后可用 source 
    条件满足且归属无冲突后，由 Agent 更新并提交对应 PRP/Bug；不得以当前验收代替历史验收。
 4. 外部 evidence 必须包含候选 commit/tree、检查 scope、通过结论和可追溯 artifact。
    Agent 读取 artifact 核实结论；链接存在不等于检查通过。
-5. 发布前覆盖 lint/build/quick、release 或 smoke、code-review、fact。报告缺项或候选变化时补验。
+5. 发布前覆盖 lint/build/quick、release 或 smoke、适用的 coverage、code-review、fact。报告缺项或候选变化时补验。
 
 ### JSON 输入
 

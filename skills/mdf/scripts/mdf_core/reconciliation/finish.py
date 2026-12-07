@@ -209,7 +209,11 @@ def finish_release(repo, plan, args):
                 raise MDFError("实际合入后 source 已变化，保留现场，不发布另一个候选", code="pull_state_changed")
     proof = read_json(Path(args.evidence_file)) if args.evidence_file else None
     suite = "release" if plan["kind"] == "release" else "smoke"
-    require_evidence(repo, proof, head, {"lint", "build", "quick", suite, "code-review", "fact"})
+    from mdf_core.lifecycle.coverage_gate import targets
+    required = {"lint", "build", "quick", suite, "code-review", "fact"}
+    if targets(repo):
+        required.add("coverage")
+    require_evidence(repo, proof, head, required)
     if version not in plan.get("recorded_versions", []):
         raise MDFError("先 apply 记录本版成果", code="reconciliation_required")
     early_publish = plan["workflow"] == "github-flow" and plan["kind"] == "release"

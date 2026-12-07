@@ -1,9 +1,8 @@
 """Adhoc 的固定 objectives 与无 PRP 收口。"""
-import re
 from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.delivery_state import split_objectives_steps
+from mdf_core.lifecycle.stage_route import parse_items
 
 STEPS = ("工作", "lint", "code-review", "verify smart", "fact audit/update", "catch-up", "consolidate")
 
@@ -39,13 +38,13 @@ def prepare(args):
     return slugify(args.name), text
 
 
-def require_objectives(text, *, starting=False, finishing=False, pr_mode=False):
-    steps = STEPS
-    _, checklist, _ = split_objectives_steps(text)
-    items = re.findall(r"(?m)^- \[([ x])\] (.+?)\s*$", checklist)
-    if tuple(name for _, name in items) != steps:
+def require_objectives(text, *, starting=False, finishing=False, pr_mode=False, coverage=False):
+    index = STEPS.index("fact audit/update")
+    steps = STEPS[:index] + ("coverage",) + STEPS[index:] if coverage else STEPS
+    items = parse_items(text)
+    if tuple(item["name"] for item in items) != steps:
         raise MDFError("adhoc 必须按配置对应的固定顺序填写步骤", code="invalid_adhoc_objectives")
-    checked = [mark == "x" for mark, _ in items]
+    checked = [item["checked"] for item in items]
     if starting and any(checked):
         raise MDFError("adhoc 启动时所有步骤均须未勾选", code="invalid_adhoc_objectives")
     if any(checked[index] and not checked[index - 1] for index in range(1, len(checked))):
@@ -123,7 +122,10 @@ def command_status(args):
         raise MDFError("adhoc objectives 缺失或不可读", code="invalid_adhoc_objectives") from exc
     from mdf_core.workspace.merge_policy import configured
     pr_mode = configured(repo)["mode"] == "pr"
-    pending = require_objectives(text, pr_mode=pr_mode)
+    from mdf_core.lifecycle.coverage_gate import targets, require, resuming_increment
+    pending = require_objectives(text, pr_mode=pr_mode, coverage=bool(targets(repo)))
+    if pending in (None, "catch-up", "consolidate", "fact audit/update"):
+        require(repo, root, owner, preparing=resuming_increment(repo, owner))
     from mdf_core.lifecycle.catchup import pending_attempt
     if pending in (None, "consolidate") and pending_attempt(repo, source):
         pending = "catch-up"
@@ -168,8 +170,10 @@ def completion(repo, source):
         return complete_change(repo, source, root)
     root, data = locate(repo, root.name, owner=source)
     require_finish(repo, root, data)
+    from mdf_core.lifecycle.coverage_gate import require, targets
+    require(repo, root, source)
     from mdf_core.workspace.merge_policy import configured
-    require_objectives((root / "objectives.md").read_text(encoding="utf-8"), finishing=True,
+    require_objectives((root / "objectives.md").read_text(encoding="utf-8"), finishing=True, coverage=bool(targets(repo)),
                        pr_mode=configured(repo)["mode"] == "pr")
     change = root / "CHANGE.md"
     if not change.is_file():

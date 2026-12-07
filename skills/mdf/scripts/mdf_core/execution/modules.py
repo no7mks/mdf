@@ -173,6 +173,20 @@ def modules_path(repo: Path) -> Path:
     return repo / MODULES_PATH
 
 
+def source_modules(repo: Path, ref: str) -> tuple[ModulesConfig, str]:
+    """固定提交中的 module 配置与原文，禁止读取工作区或 replacement ref。"""
+    from mdf_core.workspace.gitutil import run
+
+    git = ["git", "--no-replace-objects"]
+    entry = run([*git, "ls-tree", ref, "--", MODULES_PATH], cwd=repo).stdout
+    if not entry:
+        raise MDFError(f"{ref} 缺少 {MODULES_PATH}", code="modules_missing")
+    if not entry.startswith(("100644 blob ", "100755 blob ")):
+        raise MDFError(f"{MODULES_PATH} 必须是普通文件", code="modules_invalid")
+    raw = run([*git, "show", f"{ref}:{MODULES_PATH}"], cwd=repo).stdout
+    return parse_modules(parse_yaml(raw)), raw
+
+
 def load_modules(repo: Path) -> ModulesConfig:
     path = modules_path(repo)
     if not path.is_file():

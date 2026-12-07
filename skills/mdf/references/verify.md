@@ -107,9 +107,10 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 
 本节解析调用上下文，不因退出码或 scope 名称独自推断主链进度。
 
+- 主链委托的 coverage 单独走下方 coverage 步骤 5–6；与独立 named 调用区分。
 - branch 是主链；人工 feature 的 verify smoke 仍映射为 branch。
 - adhoc smart 由主链清单委托，或独立调用且工作、lint、code-review 已勾时，作为主链。
-- 不满足上述主链条件的 smart（含开发、converge、code-review、fix、bug close 内部调用），以及 named 都不进入步骤 5–6。
+- 不满足上述主链条件的 smart（含开发、converge、code-review、fix、bug close 内部调用），以及独立 named 都不进入步骤 5–6。
 - 已打开的 verify 小 loop 优先恢复：code-review 退勾表示待复审，不表示应先离开 verify。
 - 步骤 2 先保存 HEAD 和原验证请求，再按 known-bug-tests 的预检核对并恢复失效排除，最后选命令。
   每次修复前保留最早尚未复审的左端点；预检改动也纳入复审。
@@ -197,16 +198,16 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 - 普通主链完成条件：本 intent 内 branch 已绿且小 loop 完成并勾选提交；adhoc 按其 smart 专用条款完成。
   - ❌ 不以相对下游 intent 的过期审判或 commit 对齐作为本步通行证。
 - adhoc smart：成败均保存 `verification-report.json`；主链前置为工作、lint 与 code-review 已勾。
-  必要复审完成且通过后，在步骤 6 自勾 verify smart 并提交；其他 smart/named 不勾主链项。
+  必要复审完成且通过后，在步骤 6 自勾 verify smart 并提交；其他 smart 与独立 named 不勾主链项。
   CLI 通过读 stdout，失败读 stderr JSON；增量执行另核汇总与来源，失败不宣称通过。
 - smart 可用 `--report-file <仓库内路径>` 将成败结果改写到独立文件，保留默认报告；路径不得越出仓库或含符号链接。
-  incremental-integration 必须使用独立报告；branch/named 不接受该参数。
+  incremental-integration 必须使用独立报告；branch 与 coverage 以外的 named 不接受该参数。
 - quick 复现结论只在 branch 已绿写入 `verification-report.md` 时一并记录。
   - 不写 `code-review.md`（审查轮次的 quick 复现仍由 code-review 自记）。
 
 ### 主链 review/verify 小 loop
 
-本节适用于 branch、人工 feature 的 verify smoke 与 adhoc 的主链 smart，独立调用和 deliver 均执行。
+coverage 返工按下节的专用顺序执行。本节适用于 branch、人工 feature 的 verify smoke 与 adhoc 的主链 smart，独立调用和 deliver 均执行。
 
 1. 步骤 2 保存的原命令与左端点沿用到本轮复审完成；失败先在 4 核报告，再修复并提交后回 3 增量复测。
 2. 步骤 5 修绿后检查相对左端点的净变化，核对 HEAD 及 staged/unstaged/untracked，不能只看已提交 diff；工具生成的业务改动也须纳入。
@@ -235,4 +236,14 @@ coverage 是与 lint/build 同级的可选验证入口，不属于 quick/smoke/r
 - 未配置时返回 configured: false，明确记录未配置；配置后所有 targets 均须达标。
 - 项目 command 写入本次 `$MDF_REPORT_DIR/coverage.json`，MDF 保存 summary 与完整原始日志。
 - coverage 使用统一 metrics JSON，不要求 JUnit；不自动加入 smart、branch 或 code-review 的内部 smart。
-- 自动检查点仅为实际执行的 feature/release converge；定义、targets 与报告接口见 repository-contract。
+- 独立调用不写交付报告，不进步骤 5–6，不勾清单。主链 verify 通过后、hook 与 fact 前，按以下规则执行。
+- 交付调用使用 `mdf.py verify coverage --repo <owner> --report-file <材料目录>/coverage-report.json`。
+  - 只在已配置时运行。全量执行所有生效项，顶层完整覆写 module。成功失败均落盘，不覆盖 verification-report.json。
+  - 纯文档且未触及声明输入时可复用有效报告和 verify_coverage clear commit；dirty 不记录，`--force` 强制重跑。
+  - 交付基线只复用同分支已有的有效报告。新分支首次生成报告须实跑，保留本分支的日志与 metrics。
+  - 报告不写 commit；核 branch、全部 id/module、command、coverage_targets、逐项 passed 及 all_passed。
+- 步骤 5：失败保留日志与报告，阻断 hook / fact。不得降阈值、缩范围或删除配置；配置变更遵守测试门槛批准规则。
+  - 修改代码、测试或验证配置后提交，先做 1 人增量 code-review，再增量补验 lint 与原 branch/smoke/smart。
+  - 完整重跑 coverage，直到全部通过且无未审改动。中断后先恢复本轮返工，不提前补勾。
+- 步骤 6：有账本时用 `delivery complete-stage --stage coverage` 独立勾选并提交；无账本时将证据写入 Change。
+  - 增量调用按计划完整实跑，另存并提交本轮报告，不改基线。配置已删除但清单仍有 coverage 时阻断。

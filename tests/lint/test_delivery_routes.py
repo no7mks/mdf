@@ -264,7 +264,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
         in contract
     )
     assert "| verify branch（release） | lint、build、quick、release |" in contract
-    assert "主链收口前 | verify branch 绿 + fact audit 通过 |" in contract
+    assert "主链收口前 | verify branch 与适用 coverage 绿 + fact audit 通过 |" in contract
     assert "bugfix 的 `suites.json` 在 verify branch 前关联" in contract
     assert "verify --scope named --suites" in contract and "frontmatter" in contract
     assert "每次运行 suite（含 named suite）都必须产出 JUnit XML 报告" in contract

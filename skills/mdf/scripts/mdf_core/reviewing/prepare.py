@@ -139,7 +139,7 @@ def command_review_record(args):
     elif args.head != head or head != sha(repo, "HEAD"):
         reason = "head_mismatch"
     else:
-        from mdf_core.reviewing.scope import source_modules
+        from mdf_core.execution.modules import source_modules
         config, _ = source_modules(repo, head)
         if args.failed:
             if not clear:

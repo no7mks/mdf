@@ -257,7 +257,15 @@ def command_start(args) -> None:
         _unreleased_collision(repo, base, suffix)
     if pick:
         objectives = pick_objectives(objectives)
+    from mdf_core.execution.modules import source_modules
+    from mdf_core.lifecycle.coverage_gate import start_steps
+    config_ref = start_point
+    if creating_support:
+        remote = f"refs/remotes/origin/{base}"
+        config_ref = remote if _exists(repo, remote) else f"refs/tags/{support['create_from']}"
+    enabled = bool(source_modules(repo, config_ref)[0].verification().coverage_items())
     before_steps, checklist, after_steps = split_objectives_steps(objectives)
+    checklist = start_steps(checklist, enabled)
     checklist = re.sub(r"(?m)^- \[[ x]\] close-out(?:（[^\n]*）)?[ \t]*(?:\n|$)", "", checklist)
     for required in ("catch-up", "consolidate"):
         if not re.search(rf"(?m)^- \[[ x]\] {required}(?:（|$)", checklist):
@@ -287,7 +295,7 @@ def command_start(args) -> None:
         raise MDFError("pick 需要 needs_design: no 且 qa/dev 为 0,0", code="invalid_pick")
     if manual:
         from mdf_core.lifecycle.manual import require_manual_objectives
-        require_manual_objectives(objectives, starting=True, pr_mode=pr_mode)
+        require_manual_objectives(objectives, coverage=enabled, starting=True, pr_mode=pr_mode)
     if (roster["qa"] >= 1 or roster["dev"] >= 1) and not needs_design:
         raise MDFError(
             "roster ≥1 时 needs_design 必须为 yes",

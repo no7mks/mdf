@@ -6,7 +6,7 @@ from mdf_core.lifecycle.delivery_state import git, read_json, safe, split_object
 from mdf_core.workspace.merge_policy import sha
 
 ITEM = re.compile(r"(?m)^- \[([ xX])\] (.+?)[ \t]*$")
-AUTO = ("verify",)
+AUTO = ("verify", "coverage")
 
 
 def parse_items(text):
@@ -64,12 +64,22 @@ def _verify_evidence(repo, root, data, item):
 
 def evidence(repo, root, data, item, stage):
     """返回 (证据, (原因, details))；证据为空表示该阶段不可自动完成。"""
+    if stage == "coverage":
+        from mdf_core.lifecycle.coverage_gate import read_passed, targets
+        path = safe(repo, root / "coverage-report.json")
+        if not read_passed(path, data["branch"], targets(repo)):
+            return None, ("coverage-report.json 未通过或配置不符", {"stage": stage})
+        return {"report": path.relative_to(repo).as_posix()}, None
     return _verify_evidence(repo, root, data, item)
 
 
 def route(repo, root, data, yolo=False):
     _, text = _objectives(repo, root)
     items = parse_items(text)
+    from mdf_core.lifecycle.coverage_gate import check_position, targets, require, resuming_increment
+    check_position([i["name"] for i in items], bool(targets(repo)))
+    if any(i["name"] == "coverage" and i["checked"] for i in items):
+        require(repo, root, data["branch"], preparing=resuming_increment(repo, data["branch"]))
     pending = [i for i in items if not i["checked"]]
     result = {"pending": [i["name"] for i in pending], "yolo": yolo, "next": None, "auto_completable": False}
     from mdf_core.lifecycle.catchup import pending_attempt
@@ -220,6 +230,9 @@ def complete_stage(repo, root, data, stage):
     found, reason = evidence(repo, root, data, item, stage)
     if found is None:
         raise MDFError(reason[0], code="stage_evidence_missing", details=reason[1])
+    if stage == "coverage":
+        from mdf_core.lifecycle.coverage_gate import check_position
+        check_position([i["name"] for i in items], True)
     if _already_done(repo, rel, text, item, stage):
         return {"stage": stage, "completed": True, "already_completed": True, "commit": sha(repo, "HEAD")}
     earlier = [i["name"] for i in items[:items.index(item)] if not i["checked"]]

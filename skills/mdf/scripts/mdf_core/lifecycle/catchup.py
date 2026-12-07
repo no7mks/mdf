@@ -74,6 +74,8 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
     version = version or data.get("version")
+    from mdf_core.lifecycle.coverage_gate import require
+    require(repo, root, source, preparing=True)
     objectives = root / "objectives.md"
     relative = objectives.relative_to(repo).as_posix()
     text = git(repo, "show", f"HEAD:{relative}").stdout if complete else objectives.read_text()
@@ -136,6 +138,7 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         root, data = locate(repo)
     plan = build_plan(repo, root, data, explicit_base=state["base"])
     if complete:
+        require(repo, root, source, plan=plan, prefix="catch-up")
         if sha(repo, "HEAD") != head or plan["head"] != head:
             raise MDFError("验收计划期间 HEAD 变化，重新核对增量后完成 catch-up", code="sync_review_required")
         require_completion_worktree(repo, objectives, text, completion_text(text, item, head))

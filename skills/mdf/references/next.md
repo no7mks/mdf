@@ -151,12 +151,12 @@ support hotfix 合入后，以原分支与版本从主 worktree 调用 `delivery
   - 四种 kind 共用主线；续办前读 `references/delivery-contract.md`。
   - 主线前半：start → integrate（仅 release）→ 可选 design → 开发 → converge。
   - 有待办 pick 时，委托 [Pick 已有修复](fix-pick.md)，本次只完成 pick。
-  - 主线后半：lint → code-review → verify branch → fact audit → catch-up → consolidate。
+  - 主线后半：lint → code-review → verify branch → [coverage] → fact audit → catch-up → consolidate。
   - 后续按 [交付阶段顺序](delivery-contract.md) 的 workflow 表执行。
   - 进入 fact 前按 [pre-gitflow-finish](pre-gitflow-finish.md) 执行可选 hook；
     仅文档直接进入 fact，其他改动补审补测，失败仅汇报，续办不重跑已执行 hook。
   - fact 已通过后，同名远端同步只重新打开 `catch-up`，其他分支集成或收尾返工只重新打开 `incremental-integration`。
-    两者在对应步骤内完成增量验收，已通过的基线四项保持 `[x]`。
+    两者在对应步骤内完成增量验收，已通过的基线项（含适用 coverage）保持 `[x]`。
   - checklist 阶段只在有对应未勾项时进入；前置全勾后按 `delivery route` 续办。
   - 是否 design 读 `delivery.json` / objectives 的 `needs_design`；不按 kind 猜。
   - 有无开发 / converge：只看 objectives checklist 勾选与 release 的 `has_dev`；

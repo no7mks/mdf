@@ -18,11 +18,11 @@ def configuration(coverage=None):
 
 def test_optional_coverage_and_repo_override_do_not_change_branch_plan():
     raw = configuration()
-    assert parse_modules(raw).verification()._items_for_entry("coverage") == []
+    assert parse_modules(raw).verification().coverage_items() == []
     raw["modules"]["app"]["coverage"] = {"command": "per-module", "targets": {"lines": 80}}
     raw["verification"] = {"coverage": {"command": "whole-repo", "targets": {"branches": 75}}}
     plan = parse_modules(raw).verification()
-    assert plan._items_for_entry("coverage") == [{
+    assert plan.coverage_items() == [{
         "id": "coverage", "entry": "coverage", "command": "whole-repo",
         "coverage_targets": {"branches": 75}, "budget": None,
     }]

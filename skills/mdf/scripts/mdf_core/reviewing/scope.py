@@ -1,14 +1,6 @@
 """固定 source 的 module 范围与按路径提取的审查 diff。"""
-from mdf_core.execution.modules import parse_modules
-from mdf_core.foundation.yamlutil import parse_yaml
 from pathlib import PurePosixPath
 from mdf_core.reviewing.worktree import git
-
-
-def source_modules(repo, head):
-    from mdf_core.reviewing.context import blob
-    raw = blob(repo, head, '.mdf/modules.yaml')
-    return parse_modules(parse_yaml(raw)), raw
 
 
 def review_document(path):

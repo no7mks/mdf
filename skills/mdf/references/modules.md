@@ -58,7 +58,7 @@ budgets:
 - `quick`/`smoke`/`release` mapping 可选 `parallel: true`（按 module 展开的多命令）。
 - **depends_on**：module 名列表，表示本 module 依赖这些 module；名称必须存在且不得成环。
   - `incremental-integration-plan` 据此把受影响 module 沿依赖反向扩展并判定审查交互；未声明时 verify 并入本分支触及的 module。
-- **verify clear commit** 适用于 smoke、release 两个 suite。tracked 输入变化或
+- **verify clear commit** 适用于 smoke、release 和可选 coverage。tracked 输入变化或
   `external_state: true` 时执行 suite；`verify --force` 强制执行。Git 之外的环境变更由调用方用 `--force` 重跑。
 - lint、build、quick 和项目自定义 suite 每次执行，交付材料与 suite 有关时应纳入显式输入。
 - 初始化仍可通过 CLI 传入 `--lint` 等，写入默认 module。
@@ -125,6 +125,5 @@ modules:
 - MDF 写入 summary.json，包含实际比例、target、各 metric 结果或报告错误；完整 stdout/stderr 同目录保存。
 - coverage 不套用 JUnit 解析，不加入 quick/smoke/release 的成员集合，也不计入 quick 的预算。
 - `$mdf verify coverage` 可显式执行；未配置时返回 configured: false，不生成虚假的测量结果。
-- 自动执行仅属于 feature/release 的实际 converge：smart 通过后执行，未达标不勾 converge。
-- release 的 has_dev: no 仍跳过 converge 与 coverage；其他流程可显式调用。
+- 所有交付在主链 verify 通过后执行已配置的 coverage；与 converge 和 has_dev 无关。
 - coverage 是保留入口名，不得用作 module 名或普通 named suite 名。

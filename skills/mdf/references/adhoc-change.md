@@ -111,6 +111,7 @@
 - 其他 source 按 `verify.md` 执行 smart；按固定范围选 module 与 test，成败均保存报告。
   - 不要求 objectives checkbox；报告须对应真实分支，`scope: smart`、`all_passed: true`。
   - 修复实现、测试或验证配置后补必要审查与验证；已有适用报告可复用，不伪造完成。
+- 各路径验证通过后按 [verify](verify.md) 执行已配置的 coverage，报告存于 adhoc-status 返回的材料目录，并在 Change 引用。
 - hook 沿用 `pre-gitflow-finish` 的一次执行与日志恢复规则；实现改动返回 Check。
 - 按 `fact-audit.md` 共用核，以固定 `range.base` 为 `--against`；必要时执行 fact update。
   - 按 fact 审阅结果保存报告，保存在同一材料目录。

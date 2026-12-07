@@ -161,7 +161,7 @@ closeout:
 - 首次提交及更新 PR 前，核对 catch-up、consolidate 和适用的 publish 已完成。
 - fetch 目标 target，把 target 合回当前工作分支。github-flow 已发布 release 继续使用同一工作分支。
 - 有 change 时，在 pr 内部执行 [incremental-integration](incremental-integration.md)。
-- incr-cr → verify smart → incr-fa → 适用的 incr-consolidate 全部通过后再提交 PR。
+- incr-cr → verify smart → 按计划完整重验 coverage → incr-fa → 适用的 incr-consolidate 全部通过后再提交 PR。
 - 本轮 base 为合回前已验收状态；修复与冲突解决累计在本轮，target 再次前进时循环处理。
 - 保留已通过的基线 CR、verify、FA 与 consolidate 状态；本轮结果追加，验证写独立报告。
 - PR/MR 必须保留源提交并采用 no-ff merge，禁止 rebase 与 force push。

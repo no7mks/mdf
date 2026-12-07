@@ -63,7 +63,7 @@ PR mode 前置全勾后按 [PR 恢复路由](pr.md#恢复路由与返工上下�
 - start 通过 clarify 确认工作范围及 slug；独立调用先询问再建议，deliver 按其 confidence 策略裁定。
 - 从 develop 创建 `feature/<slug>` 与独立 owner worktree；roster 固定为 `0,0,1`。
 - objectives 使用 `assets/templates/manual-objectives.md`。
-  - 顺序：start → 人工工作 → lint → code-review → verify smoke → fact update → catch-up → consolidate → merge/pr → close-out。
+  - 顺序：start → 人工工作 → lint → code-review → verify smoke → [coverage] → fact update → catch-up → consolidate → merge/pr → close-out。
 - start 自勾 start；人工工作仅由用户显式勾选，Agent 不得代勾。
   - 用户可要求 Agent 介入实现与测试；介入不代表人工工作已完成。
   - next / deliver 先恢复未完成的 start 步骤 5；完成后人工工作未勾才交接给用户，不代勾或越过。
@@ -74,8 +74,8 @@ PR mode 前置全勾后按 [PR 恢复路由](pr.md#恢复路由与返工上下�
 - fact update 直接对齐当前事实，沿用其内部审阅与验证，通过后自勾 fact update。
   - deliver 的 until 排除内部 fact audit 时，fact update 返回截止点与未完成步骤，不代勾 fact update。
   - 进入前按 [pre-gitflow-finish](pre-gitflow-finish.md) 执行可选 hook；仅文档继续，
-    其他改动先补 code-review 与 verify smoke；失败仅汇报，续办不重跑。
-- incremental-integration 仅对事实后增量改动文件执行补检（严禁退勾基线四项或全量重跑），通过后记录本轮增量验收完成。
+    其他改动先补 code-review、verify smoke 与适用的 coverage；失败仅汇报，续办不重跑。
+- incremental-integration 保留已勾基线，按增量范围补审补测，不全量重跑 verify branch。受影响的 coverage 完整执行，通过后记录本轮验收。
 - close-out 核对上述前置项及报告；不要求 design、converge 或独立 fact audit 项。
   - Change 的 `proposals: []`；无 PRP 状态更新。
   - local 模式沿用 feature 的 no-ff 合入 develop、源分支删除及 worktree 保留规则。
@@ -105,6 +105,7 @@ PR mode 前置全勾后进入 pr 的 Prepare 或恢复阶段；合并核验与�
 | lint | `references/lint.md` | 全部 module lint 通过、勾选与提交 |
 | code-review | `references/code-review.md` | 1 人审查终稿、勾选与提交 |
 | verify smoke | `references/verify.md`，branch scope | 通过的 branch 报告、必要增量复审、勾选与提交 |
+| coverage（已配置） | 按 [verify](verify.md) 委托 verify coverage | 独立报告、勾选与提交 |
 | fact update | 先可选 hook，再 `references/fact-update.md` | 适用补审补测、事实同步、内部审阅、勾选与提交 |
 | incremental-integration | `references/incremental-integration.md` | 增量改动文件的补检（无增量直通）、勾选与提交 |
 | pr（仅 PR mode） | `references/pr.md` | 实际 merged、合并核验与关联 CI 收尾通过 |

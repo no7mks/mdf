@@ -1,4 +1,4 @@
-"""同一 Git clone 的四个通过节点，各自按两端内容比较。"""
+"""同一 Git clone 的通过节点，各自按两端内容比较。"""
 import fcntl
 import json
 import os
@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from mdf_core.workspace.gitutil import git_is_clean
 from mdf_core.reviewing.worktree import git, sha
 
-KEYS = ("verify_smoke", "verify_release", "code_review", "fact_audit")
+KEYS = ("verify_coverage", "verify_smoke", "verify_release", "code_review", "fact_audit")
 
 
 def state_file(repo):

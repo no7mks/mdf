@@ -22,6 +22,7 @@
 
 ## 步骤
 
+已配置 coverage 时，在 verify 通过后、进入 fact 前独立验收。
 依赖链由上到下；完成一项由对应 intent **自勾** `[x]`。
 进度只认本清单，不以 `gates/*.json` 或 verify/fact 报告当通行证。
 

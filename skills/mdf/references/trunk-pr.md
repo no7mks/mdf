@@ -77,4 +77,5 @@ python3 "$MDF_ROOT/scripts/mdf.py" trunk-pr --repo "$REPO_ROOT" --slug <slug>
   - 文档范围包括根目录、`docs/` 与 `changes/` 下的 Markdown、HTML，以及 `changes/` 下的 JSON。
   - 根 `AGENTS.md`、manifest 配置的 rule 文件和验证固定输入（含 `docs/system/testing/`）按配置处理。
   - rename 同时检查原路径与新路径；source 内 revert 不抵消早先的非文档改动。
+- adhoc/* 的 quick 或 smoke 后完整执行已配置的 coverage，纯文档按 verify_coverage 规则复用。pm/* 纯项目记录豁免。
 - 集成、hook 或返工提交后重新读取 status，按最新结果补验。在 Change 中引用实际执行的 named suite 报告。

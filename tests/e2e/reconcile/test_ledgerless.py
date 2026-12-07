@@ -132,3 +132,18 @@ def test_already_merged_release_without_tag_routes_to_history(python_exe, tmp_pa
     result = payload(call(python_exe, repo, "inspect"))["result"]
     assert result["record_mode"] == "post_hoc"
     assert result["releases"][0]["release_commit"] == merged
+
+
+def test_release_evidence_requires_configured_coverage(python_exe, tmp_path):
+    repo = repository(tmp_path)
+    git(repo, "switch", "-c", "release/1.3.0")
+    config = repo / ".mdf/modules.yaml"
+    config.write_text(config.read_text() + '\nverification:\n  coverage:\n    command: "true"\n    targets:\n      lines: 80\n')
+    head = change(repo)
+    work = prepare(python_exe, repo)
+    payload(apply(python_exe, work, spec_file(tmp_path, work, head)))
+    path = tmp_path / "proof.json"
+    path.write_text(json.dumps(proof(work)))
+    failure = error_of(call(python_exe, work, "finish", "--yolo", "--evidence-file", str(path)))
+    assert failure["error"] == "external_evidence_required"
+    assert failure["details"]["missing"] == ["coverage"]

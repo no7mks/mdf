@@ -34,12 +34,12 @@
 | roster | 更新 strategy / 按 intent 的 models；design 完成后不能改 qa/dev strategy |
 | resolve-version | hotfix owner 固定发布版本；可传 `--version <semver>`，返回 version 与 tag |
 | route | 只读；按 `objectives.md` 首个未勾步骤返回 state、next、pending 与 `auto_completable`；`--yolo` 免 pr/close-out 入口确认 |
-| complete-stage | `--stage verify`；证据充分时自勾并只提交本阶段文件，见下 |
+| complete-stage | `--stage verify` 或 `--stage coverage`；证据充分时自勾并只提交本阶段文件，见下 |
 
 - `objectives.md` 记录 checklist 进度。PR mode 的 pr 与 close-out 按实际状态续办；主链不使用 `record/check` 选型。
 - design record 需要 `--policy-file <JSON>`，必须同时给出 `protected_paths` 与 named suite 列表 `suites`。
   - 例如 `{"protected_paths":["tests/"],"suites":["billing"]}`。
-  - suite 名不得为 lint/build/quick/smoke/release/full。
+  - suite 名不得为 lint/build/quick/smoke/release/coverage/full。
   - 写入的是 **配置快照**，不是进度 gate。
 - converge / roster-join 的测试规则变更需要 `--test-approval <用户确认记录>`。
   - 该文本是授权证据，不是自动授权。
@@ -108,26 +108,28 @@
   - `verify`：`all_passed` 为真，`branch` 等于交付分支，`scope` 与步骤一致。
     - `branch` 还须覆盖必选 suite；`smart` 的 `results` 须非空且逐项通过。
     - 缺失或不符为 `stage_evidence_missing`。`verification-report.md` 存在时随报告一并提交。
+  - `coverage`：独立报告的分支、执行项和当前配置一致，逐项与整体通过。
   - catch-up 与 incremental-integration 使用各自 --complete 入口，并核对 reviewed-head 与验收摘要。
   - 须在 owner worktree 执行。存在 MERGE_HEAD 时返回 `unfinished_merge`。
-  - verify 的前置步骤未全部勾选时为 `stage_prerequisite`（details.pending）。
+  - verify 或 coverage 的前置步骤未全部勾选时为 `stage_prerequisite`（details.pending）。
   - lint、code-review、fact 需要外部执行或 LLM 判断，不属于纯证据阶段，返回 `invalid_stage`。
   - 执行前 index 含本阶段文件之外的暂存改动，立即返回 `unrelated_staged_changes`（details.paths），不改工作区与 index。
-  - 仅暂存并提交本阶段白名单（objectives，verify 另含报告）；暂存集超出白名单时撤回并报错。
+  - 仅暂存并提交本阶段白名单（objectives，verify 与 coverage 各含自己的报告）；暂存集超出白名单时撤回并报错。
   - 已勾选且证据一致返回 `already_completed: true`，不产生空提交。
 
 ### `incremental-integration-plan`
 
-`incremental-integration-plan --repo <仓库> [--base <integration_base>]`：只读，返回 base、head、merges、own_commits、incoming_commits 与三路动作。
+`incremental-integration-plan --repo <仓库> [--base <integration_base>]`：只读，返回 base、head、merges、own_commits、incoming_commits 与四路动作。
 
 - 显式 --base 优先，缺省取当前 incremental-integration 记录。
 - 无记录时依次取 objectives 的 incremental-integration 基线、PR 返工左端点、首次勾 fact 的提交。
 - 无法确定时返回 missing_integration_base。
 - merges 逐个给出 kind（`upstream` 为第二父可达目标分支，其余 `internal`）与 `--remerge-diff` 冲突解决路径；无法取得（含 octopus）记为未知。
-- merges 无法取得冲突解决改动时（含 octopus），`resolution_paths` 退化为 `M^1..M` 的整段改动，三路均按保守处理。
+- merges 无法取得冲突解决改动时（含 octopus），`resolution_paths` 退化为 `M^1..M` 的整段改动，四路均按保守处理。
 - `review`：`skip` 须无冲突解决净改动、无基线后代码改动（含无 module 的根脚本、CI 与 lockfile）、无上游交互、无 module 接口层交互且规则/契约未变；否则 `focused`。
   - module 接口层交互：本分支与上游改动所属 module 同名，或一方沿 `depends_on` 传递依赖另一方（reason `module_interaction`）。
   - `review.interaction` 给出 `files`、`modules` 与本分支落在这些 module 内的 `branch_paths`。
+- `coverage`：未配置或无相关变化时 `skip`，否则为 `coverage`，运行完整配置并单独保存增量报告。
 - `verify`：`smart` 或 `skip`；上游与本分支都有代码或配置（lockfile、`.mdf/*.yaml`、`docs/system/testing/**`、`tests/playbooks/**`）变更时 `smart`。
   - 配置变更时 modules 取全部；否则沿 `depends_on` 反向扩展，未声明依赖时并入本分支触及的 module。
 - `fact`：`skip`、`audit` 或 `update_required`（冲突解决触及事实页，或双方改了同一事实页）；上游规则/契约变化时至少 `audit`，并列出 `rules_changed`。
@@ -170,7 +172,7 @@
 - adhoc 例外：smart 成败均保存 `verification-report.json`，scope 仍为 smart。
   - 只跑涉及 module 的 lint/build/quick 与选题，不要求 smoke 或 branch scope。
   - 包括无账本分支；使用 adhoc-status 的材料目录，允许独立 slug，不创建 delivery/objectives。
-- smoke 与 release 各自从 `clear-commits.json` 读取通过节点。clean 且相关内容相同时，
+- smoke、release 与 coverage 各自从 `clear-commits.json` 读取通过节点。clean 且相关内容相同时，
   命中项返回 `clear_commit`，不再执行该 suite。dirty 或 `--force` 时执行。
   clean 下强制重跑同内容时，旧记录失效，实跑通过后重新记录。
   - 文档仅在不命中任何 module 的 sourceset、tests、extra_inputs、固定输入、规则或 lockfile 时复用。
@@ -179,7 +181,7 @@
   - 入口声明与产物规则见 [modules](../../../skills/mdf/references/modules.md)。
 - `--report-file <路径>`：smart 成败结果仅写入指定文件，替代上述默认写入位置；用于 incremental-integration 保留基线报告。
   - 相对路径以 repo 为根；必须留在仓库内且不含符号链接，执行验证前检查路径。
-  - branch/named 使用该参数返回 `invalid_verify_scope`。
+  - branch 与 coverage 以外的 named 使用该参数返回 `invalid_verify_scope`。
 
 **named**
 
@@ -294,4 +296,9 @@ python3 skills/mdf/scripts/mdf.py integrate status --repo /path/to/repository
 `verify coverage` 调用可选 coverage 入口，配置与统一 JSON 报告见 Skill 的 repository-contract。
 
 - 支持 module 定义与 repo 级完整覆写；未配置返回 configured: false。
+- 交付调用在 verify 后传 `--report-file <材料目录>/coverage-report.json`，成功和失败均写入，不含 commit。独立调用不写交付报告。
+- 增量验收使用 `catch-up-coverage-report.json` 或 `incremental-integration-coverage-report.json`，保留基线。
+- clean 时用 `verify_coverage` 复用未影响验证输入的文档变更，`--force` 可强制执行。
+  - 交付基线仅在同分支已有有效报告时复用。新分支首次生成报告须实跑，以保留真实日志和 metrics。
+  - 未配置时指定 `--report-file` 直接报错，既不创建也不覆盖文件。增量验收始终实跑，提交后再改验证输入须重验。
 - 代码规模检查统一进入 lint；所有 lint 路径保存工具 summary 与完整输出。

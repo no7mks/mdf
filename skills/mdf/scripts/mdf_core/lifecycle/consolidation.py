@@ -164,6 +164,8 @@ def consolidate(repo, args):
     pending = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
     if pending:
         raise MDFError("consolidate 前置未完成", code="stage_prerequisite", details={"pending": pending})
+    from mdf_core.lifecycle.coverage_gate import require
+    require(repo, root, source)
     from mdf_core.lifecycle.catchup import require_completed_attempt
     require_completed_attempt(repo, source)
     details = branch_details(source)

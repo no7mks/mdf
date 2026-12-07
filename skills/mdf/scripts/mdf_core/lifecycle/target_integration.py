@@ -34,6 +34,8 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
     root, data = locate(repo)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
+    from mdf_core.lifecycle.coverage_gate import require
+    require(repo, root, source, preparing=True)
     details = branch_details(source)
     from mdf_core.lifecycle.support_line import support_hotfix
     publishing = details["kind"] in {"release", "hotfix"}
@@ -78,9 +80,10 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
     require_current_head(repo, source, head)
     plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=head)
     require_current_head(repo, source, head)
-    changed = any(plan[key]["action"] != "skip" for key in ("review", "verify", "fact"))
+    changed = any(plan[key]["action"] != "skip" for key in ("review", "verify", "coverage", "fact"))
     changed = changed or (not frozen and bool(git(repo, "diff", "--name-only", state["base"], head).stdout.strip()))
     if complete or not changed:
+        require(repo, root, source, plan=plan, prefix="incremental-integration")
         if not frozen:
             require_consolidated(repo, source)
         require_current_head(repo, source, head)

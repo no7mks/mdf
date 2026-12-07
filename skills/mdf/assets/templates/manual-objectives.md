@@ -14,6 +14,7 @@
 
 ## 步骤
 
+已配置 coverage 时，在 verify 通过后、进入 fact 前独立验收。
 人工工作仅由用户显式勾选；其他步骤由对应 intent 自勾。
 
 - [x] start

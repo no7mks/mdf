@@ -5,9 +5,9 @@ from conftest import skill_dir
 def test_finish_hook_routes_before_fact_and_never_inside_gitflow():
     root = skill_dir("mdf") / "references"
     hook = (root / "pre-gitflow-finish.md").read_text()
-    assert "verify branch → 本 hook → fact audit" in hook
-    assert "verify smoke → 本 hook → fact update" in hook
-    assert "verify smart → 本 hook → fact audit/update" in hook
+    assert "verify branch → [coverage] → 本 hook → fact audit" in hook
+    assert "verify smoke → [coverage] → 本 hook → fact update" in hook
+    assert "verify smart → [coverage] → 本 hook → fact audit/update" in hook
     assert "无论 hook 成功或失败，都按实际改动处理" in hook
     assert "其他改动补审补测" in (root / "delivery-contract.md").read_text()
     assert "已执行（含失败）则不重跑" in hook

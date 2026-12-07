@@ -10,6 +10,7 @@ from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import integration_branch, trunk_branch, target_for
 
 MATERIAL_NAMES = {"objectives.md", "code-review.md", "fact-audit.md", "CHANGE.md", "incremental-integration-verification-report.json"}
+MATERIAL_NAMES.update({"coverage-report.json", "catch-up-coverage-report.json", "incremental-integration-coverage-report.json"})
 CONTRACTS = {".mdf/manifest.yaml", ".mdf/modules.yaml", "AGENTS.md"}
 BASELINE = re.compile(r"(?m)^[ \t]*(?:- )?incremental-integration 基线：([0-9a-f]{40})")
 REWORK = re.compile(r"(?m)^[ \t]*(?:- )?PR 返工：([0-9a-f]{40})\.\.[0-9a-f]{40}")
@@ -168,7 +169,12 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None):
               else "update_required" if conflicting_facts else "audit")
     fact = {"action": action, "implementation": implementation, "facts": facts,
             "conflicting_facts": conflicting_facts, "rules_changed": contract}
-    return {"base": base, "head": head, "target_refs": refs, "merges": merges, "own_commits": own,
+    from mdf_core.execution.verification_inputs import input_patterns, is_input
+    enabled = bool(config.verification().coverage_items())
+    inputs = input_patterns(repo, config) if enabled else ()
+    affected = enabled and (smart or unknown or any(is_input(p, inputs) for p in own_paths | up_paths | set(resolution)))
+    coverage = {"action": "coverage" if affected else "skip"}
+    return {"coverage": coverage, "base": base, "head": head, "target_refs": refs, "merges": merges, "own_commits": own,
             "incoming_commits": sorted(incoming), "review": review, "verify": verify, "fact": fact}
 
 
