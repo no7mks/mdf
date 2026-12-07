@@ -738,3 +738,27 @@ def test_unrendered_entry_template_refuses(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert '"error": "entry_unrendered"' in result.stderr
     assert not (tmp_path / ".mdf").exists()
+
+
+def test_start_installs_core_before_hook_offline(python_exe, tmp_path: Path) -> None:
+    from mdf_test_support import mdf
+    from support_delivery import local_repo
+
+    repo = local_repo(tmp_path)
+    git(repo, "checkout", "develop")
+    source = upstream(tmp_path)
+    revision = head(source)
+    payload(upgrade(tmp_path / "home", source, repo, revision))
+    source.rename(tmp_path / "offline")
+    hook = repo / "check-core.sh"
+    hook.write_text(f"#!/bin/sh\ntest -f .mdf/cache/mdf-core/{revision}/scripts/mdf.py\n")
+    hook.chmod(0o755)
+    manifest = repo / ".mdf/manifest.yaml"
+    manifest.write_text(manifest.read_text() +
+                        "\nhooks:\n  post-start:\n    type: command\n    path: check-core.sh\n")
+    commit_all(repo, "test: 提交薄入口和 hook")
+    objectives = tmp_path / "objectives.md"
+    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n")
+    result = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
+                         "--proposal", "prp-0001", "--objectives-file", str(objectives)))
+    assert result["hook"]["status"] == "success"

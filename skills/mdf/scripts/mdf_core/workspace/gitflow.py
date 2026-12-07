@@ -319,6 +319,9 @@ def command_start(args) -> None:
             path = sibling_worktree(repo, name)
             add_linked_worktree(repo, name, path, start_point)
             created.append((name, path))
+            entry = path / ".agents/skills/mdf/mdf_entry.py"
+            if entry.is_file():
+                run([sys.executable, "-B", str(entry)], cwd=path)
         work = created[0][1]
         if args.kind == "feature" and not manual:
             require_startable(work, args.proposal)
