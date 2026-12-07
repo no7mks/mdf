@@ -100,7 +100,7 @@
 - `$mdf write-tests`：按目标编写可执行测试；不要求全绿
 - `$mdf implement`：按已确认设计实现
 - `$mdf converge`：objectives + smart，循环到达成
-- `$mdf fix <bug-id> [--yolo]`：先确认 failing test，再修复并标为 fixed
+- `$mdf fix <bug-id> [--yolo]`：github-flow + pr 走 deliver，其他模式原地修复
 - `$mdf bug close <bug-id> --fixed-in <version>`：验证与审查 fixed Bug，通过后关闭并写入版本
 - `$mdf verify [arg]`：module 级验证；converge 用 smart，主链在
   code-review 后跑 branch；named 用 `--suites`
@@ -322,11 +322,11 @@ $mdf clarify 要不要把缓存放到 Redis
   - 说明：主链在 converge/工作完成后执行，通过后自勾 lint；项目自行选择和配置 jscpd 等扫描器。
 - `$mdf fix <bug-id>`
   - 用法：`$mdf fix <bug-id>` 或 `$mdf fix <bug-id> --yolo`
-  - 用途：澄清、确认 failing test、修复并验证一个 open Bug，标为 `fixed`。
-  - 说明：
-    - 修复前必须有针对该 Bug 的有效红灯；没有就先写测试并确认失败。
-    - 不切分支、不 start、不 code-review、不 close-out；不标 `closed`。
-    - `--yolo` 自裁定 clarify，不跳过红灯；二次验证走 `$mdf bug close`。
+  - github-flow + pr 下等价于 `$mdf deliver <bug-id> [--yolo]`。新开普通 bugfix 时创建分支和独立 worktree，已有交付按 deliver 规则续办。
+    - 默认在 pr 和 close-out 前分别确认。`--yolo` 跳过 pr 和 close-out 的入口确认。
+  - 其他模式在当前 checkout 修复并标为 `fixed`，不切分支、不 start、不 code-review、不 close-out。
+    - `--yolo` 仅自动确认 clarify。二次验证走 `$mdf bug close`。
+  - 两条路径在修改生产实现前均须确认有效红灯，修复后须通过回归验证。
 - `$mdf bug close <bug-id> --fixed-in <version>`
   - 用法：`$mdf bug close <bug-id> --fixed-in <version>`
   - 用途：验证与审查已 `fixed` 的 Bug，通过后关闭并写入版本。

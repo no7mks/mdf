@@ -157,7 +157,8 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
   - 不内嵌、不委托 verify（branch / smart / named）、fact、bug close 或 release-closeout；缺项交回所属 intent。
 - 开发迭代只用 `$mdf verify --scope smart`；branch 只用于交付验收。
 - release/hotfix 可修已确认 open Bug，标 `fixed`；不另开 bugfix。
-- 独立 `$mdf fix` 不走交付主线，也不由 deliver 内部委托。
+- github-flow + pr 下，`$mdf fix` 由入口转为 `$mdf deliver <bug-id>`。
+  - 其他模式的独立 `$mdf fix` 不走交付主线，也不由 deliver 内部委托。
 - `$mdf bug close` 不作为 deliver 的直接阶段；consolidate 可按本契约内部委托，不改变独立调用的边界。
 - code-review 份数取冻结的 roster.reviewers；incremental-integration 与主链 verify 修绿的增量新一轮为 1。
 #### 触发与协调

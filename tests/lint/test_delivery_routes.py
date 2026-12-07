@@ -151,7 +151,21 @@ def test_start_switches_agent_to_owner_worktree():
     assert "所有 intent（含 help/clarify/upgrade）均适用" in entry
 
 
-def test_fix_is_branch_agnostic_and_stops_at_fixed():
+def test_fix_dispatches_to_deliver_only_for_github_flow_pr():
+    entry = (skill_dir("mdf") / "SKILL.md").read_text(encoding="utf-8")
+    dispatch = entry.split("步骤 3 的执行顺序", 1)[1].split("内部路由与 CLI 形式", 1)[0]
+    assert "仅当 `workflow.model: github-flow` 且 `closeout.mode: pr`" in dispatch
+    assert "唯一 Bug 的完整 ID" in dispatch
+    assert "`$mdf deliver <bug-id> [--yolo]`" in dispatch
+    assert "直接执行 `references/deliver.md`" in dispatch
+    assert "其他组合执行 `references/fix.md`" in dispatch
+    assert "known-bug-tests.md" in workflow("deliver")
+    help_fix = workflow("help").split("- `$mdf fix <bug-id>`", 1)[1].split("- `$mdf bug close", 1)[0]
+    assert "github-flow + pr" in help_fix and "$mdf deliver <bug-id>" in help_fix
+    assert "跳过 pr 和 close-out 的入口确认" in help_fix
+
+
+def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():
     text = workflow("fix")
     table = rows(text)
     assert [row[1] for row in table] == [

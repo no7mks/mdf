@@ -300,6 +300,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - fact 前的 hook 读取 [pre-gitflow-finish](pre-gitflow-finish.md)；失败仅汇报，
   非文档改动退勾后回到本表补审补测；已执行的 hook 不因补测或 fact 重审而重跑。
+- 直接修复 Bug 时按 [Bug test 契约](known-bug-tests.md) 执行，改生产实现前确认有效红灯，标为 `fixed` 前恢复测试并验证。
 - release/hotfix 可修 Bug：不另开 bugfix，不写 bugfix child Change。
 - 步骤 3 的被委托 intent 完成后返回 2；各 intent 的“结束”只结束该次内部委托，不结束 deliver。
 - merge/pr 的 target 前进、review/CI 反馈与冲突，在该调用内继续 incremental-integration。

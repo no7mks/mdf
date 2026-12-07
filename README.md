@@ -69,7 +69,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf write-tests` | 按目标编写可执行测试；不要求全绿 |
 | `$mdf implement` | 按已确认设计实现 |
 | `$mdf converge` | 收敛：前置 objectives 已勾 + smart，自勾 converge |
-| `$mdf fix <bug-id> [--yolo]` | 先确认 failing test，再修复并标为 `fixed` |
+| `$mdf fix <bug-id> [--yolo]` | github-flow + pr 时等价于 `$mdf deliver <bug-id> [--yolo]`，其他模式在当前 checkout 修复并标为 `fixed` |
 | `$mdf bug close <bug-id> --fixed-in <version>` | 验证与审查已 `fixed` 的 Bug，通过后关闭并写入版本 |
 | `$mdf verify [arg]` | module 级验证；开发用 smart，closeout 前用 branch |
 | `$mdf lint` | 运行统一 lint：代码规模与项目工具检查 |
