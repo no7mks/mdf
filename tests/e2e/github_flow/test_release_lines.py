@@ -252,3 +252,23 @@ def test_support_hotfix_publishes_to_support_only_and_never_merges_back(python_e
     resumed = payload(finish_delivery(python_exe, "finish-gitflow", "--repo", str(repo), "--source", data["branch"]))
     assert resumed["targets"] == ["support/1.1"] and resumed["version"] == "1.1.1"
     assert git(remote, "show-ref").stdout == snapshot
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_hotfix_rejects_external_entry_and_restores_support(python_exe, tmp_path, existing):
+    repo, _ = github_flow_repo(tmp_path, origin=True)
+    outside = tmp_path / "external.py"
+    marker = tmp_path / "executed"
+    outside.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    entry = repo / ".agents/skills/mdf/mdf_entry.py"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    entry.symlink_to(outside)
+    commit(repo, "test: 提交越界薄入口")
+    tag_trunk(repo, "v1.2.0")
+    if existing:
+        git(repo, "branch", "support/1.2")
+    before = git(repo, "show-ref", "--heads").stdout
+    result = hotfix(python_exe, repo, tmp_path, "--version", "1.2.1")
+    assert error_of(result)["error"] == "invalid_entry"
+    assert not marker.exists()
+    assert git(repo, "show-ref", "--heads").stdout == before

@@ -8,6 +8,7 @@ import sys
 
 from mdf_core.lifecycle.adhoc import prepare, validate_start
 from mdf_core.foundation.errors import MDFError, emit
+from mdf_core.foundation.paths import path_stays_in_repo
 from mdf_core.workspace.gitutil import (
     add_linked_worktree,
     branch_details,
@@ -311,15 +312,19 @@ def command_start(args) -> None:
             raise MDFError(f"Branch already exists: {name}",
                            code="branch_exists")
     created: list[tuple[str, Path]] = []
+    support_tip = None
     if creating_support:
         from mdf_core.lifecycle.support_line import ensure_support_branch
-        ensure_support_branch(repo, support, trunk)
+        if ensure_support_branch(repo, support, trunk):
+            support_tip = _git(repo, "rev-parse", f"refs/heads/{base}").stdout.strip()
     try:
         for name in names:
             path = sibling_worktree(repo, name)
             add_linked_worktree(repo, name, path, start_point)
             created.append((name, path))
             entry = path / ".agents/skills/mdf/mdf_entry.py"
+            if not path_stays_in_repo(path, entry):
+                raise MDFError("MDF 薄入口指向 worktree 外部", code="invalid_entry")
             if entry.is_file():
                 run([sys.executable, "-B", str(entry)], cwd=path)
         work = created[0][1]
@@ -389,6 +394,9 @@ def command_start(args) -> None:
                 (common_dir(work) / "mdf" / state_kind / (branch + ".json")).unlink(missing_ok=True)
     except MDFError:
         _discard(repo, created)
+        if support_tip and _git(repo, "rev-parse", "--verify", f"refs/heads/{base}",
+                                check=False).stdout.strip() == support_tip:
+            _git(repo, "branch", "-D", base, check=False)
         raise
     created_paths = {name: path for name, path in created}
     payload = {

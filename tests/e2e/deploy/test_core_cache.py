@@ -762,3 +762,36 @@ def test_start_installs_core_before_hook_offline(python_exe, tmp_path: Path) -> 
     result = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                          "--proposal", "prp-0001", "--objectives-file", str(objectives)))
     assert result["hook"]["status"] == "success"
+    for role in ("qa", "dev"):
+        work, = result["roles"][role]
+        assert (core_dir(Path(work["worktree"])) / revision / "scripts/mdf.py").is_file()
+
+
+@pytest.mark.parametrize("failure", ["owner", "dev"])
+def test_start_discards_worktrees_on_entry_failure(python_exe, tmp_path, failure):
+    from mdf_test_support import mdf
+    from support_delivery import local_repo
+
+    repo = local_repo(tmp_path)
+    git(repo, "checkout", "develop")
+    entry = repo / ".agents/skills/mdf/mdf_entry.py"
+    entry.parent.mkdir(parents=True, exist_ok=True)
+    trace = tmp_path / "trace"
+    entry.write_text(
+        "from pathlib import Path\n"
+        f"with open({str(trace)!r}, 'a') as log: print(Path.cwd(), file=log)\n"
+        f"raise SystemExit(1 if {failure!r} == 'owner' or Path.cwd().parents[1].name == 'dev' else 0)\n"
+    )
+    commit_all(repo, "test: 注入入口失败")
+    obj = tmp_path / "objectives.md"
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n测试回滚。\n")
+    before = git(repo, "worktree", "list", "--porcelain").stdout
+    refs = git(repo, "show-ref", "--heads").stdout
+    result = mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
+                 "--proposal", "prp-0001", "--objectives-file", str(obj))
+    assert error(result)["error"] == "command_failed"
+    paths = trace.read_text().splitlines()
+    assert len(paths) == (1 if failure == "owner" else 3)
+    assert all(not Path(path).exists() for path in paths)
+    assert git(repo, "worktree", "list", "--porcelain").stdout == before
+    assert git(repo, "show-ref", "--heads").stdout == refs

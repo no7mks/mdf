@@ -98,16 +98,16 @@ def _align_latest_release(text: str, version: str) -> str:
     return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
 
 
-def ensure_support_branch(repo: Path, support: dict[str, Any], trunk: str) -> None:
+def ensure_support_branch(repo: Path, support: dict[str, Any], trunk: str) -> bool:
     """远端已有同名分支则追踪；否则从 tag 切出，并同步 workflow、closeout 与 latest_release。"""
     from mdf_core.workspace.merge_policy import configured
     branch, tag = support["branch"], support["create_from"]
     if _git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False).returncode == 0:
-        return
+        return False
     remote = f"refs/remotes/origin/{branch}"
     if _git(repo, "rev-parse", "--verify", "--quiet", remote, check=False).returncode == 0:
         _git(repo, "branch", "--track", branch, remote)
-        return
+        return True
     _git(repo, "branch", branch, f"refs/tags/{tag}^{{commit}}")
     workflow = workflow_config(repo, f"refs/heads/{trunk}")
     closeout = configured(repo, f"refs/heads/{trunk}")
@@ -126,6 +126,7 @@ def ensure_support_branch(repo: Path, support: dict[str, Any], trunk: str) -> No
                 _git(work, "commit", "-m", f"chore(support): 同步 {trunk} 的 workflow 与 closeout 配置")
         finally:
             _git(repo, "worktree", "remove", "--force", str(work), check=False)
+    return True
 
 
 def is_support_branch(branch: str) -> bool:

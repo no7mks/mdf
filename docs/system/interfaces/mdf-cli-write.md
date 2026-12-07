@@ -188,7 +188,8 @@ github-flow（manifest 的 `workflow.model`）下基线改为 `workflow.trunk`�
 - 成功 JSON 含该 `worktree`、冻结后的 `roster` 与 `roles` 列表。
 - roster ≥1 时按人数建立 `qa/<owner>`、`dev/<owner>`，第 2 路起为 `qa/2/<owner>`。
 - 创建失败拆除已建 worktree 与分支。
-- 每个新 worktree 如有薄入口，start 在执行 hook 前调用它补装固定修订的 Core。补装失败按 start 失败回滚。
+- 每个新 worktree 如有薄入口，start 在执行 hook 前调用它补装固定修订的 Core。
+  薄入口指向 worktree 外部或补装失败时，回滚本次创建的 worktree 和分支，包括本次新建且未被推进的本地 support 分支。
 - 成功后的可选 hook 见 [post-start](../../../skills/mdf/references/hooks/post-gitflow-start.md)。
   - command 由 Core 执行，rule 以 `hook.status: pending` 交给 Agent；失败只汇报。
 
