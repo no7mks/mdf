@@ -249,6 +249,10 @@ def assemble(data, entries: list[dict]) -> dict:
         })
     if problems:
         raise MDFError("版本说明材料与 CHANGELOG 不一致", code="release_notes_invalid", details={"problems": problems})
+    return _page_model(project, audience, title, subtitle, summary, groups, entries, checklist, glossary)
+
+
+def _page_model(project, audience, title, subtitle, summary, groups, entries, checklist, glossary):
     cards = [card for group in groups for card in group["cards"]]
     return {
         "project": project,
@@ -298,6 +302,9 @@ def _fill_entry(inner: str, entry: dict) -> str:
 
 
 def _fill_card(inner: str, card: dict) -> str:
+    inner = _expand(inner, "BUSINESS", [card] if "analogy" in card else [], lambda body, row: _put(body, {
+        "CARD_" + key.upper(): _esc(row[key]) for key in ("analogy", "before", "after", "tip")
+    }))
     block = _expand(inner, "ENTRY", card["entries"], _fill_entry)
     return _put(block, {
         "CARD_CATEGORY": _esc(card["category"]),
@@ -305,10 +312,6 @@ def _fill_card(inner: str, card: dict) -> str:
         "CARD_INFRA": "true" if card["infra"] else "false",
         "CARD_SEARCH": _esc(card["search"]),
         "CARD_TITLE": _esc(card["title"]),
-        "CARD_ANALOGY": _esc(card["analogy"]),
-        "CARD_BEFORE": _esc(card["before"]),
-        "CARD_AFTER": _esc(card["after"]),
-        "CARD_TIP": _esc(card["tip"]),
         "ENTRY_COUNT": str(len(card["entries"])),
     })
 
@@ -471,27 +474,33 @@ def render_release_page(data, excerpt: str, *, version: str, date: str, previous
     return render_page(model)
 
 
+def _hotfix_model(excerpt: str) -> dict:
+    # 首轮由 release_notes 写入 CHANGELOG，后续以本版定稿为准。
+    entries = parse_entries(excerpt)
+    if not entries:
+        raise MDFError("hotfix 缺少可展示的 CHANGELOG 条目", code="empty_release_notes")
+    cards = [{
+        "title": entry["text"].splitlines()[0], "category": "hotfix", "hot": False,
+        "infra": entry["infra"], "search": entry["text"].lower(), "entries": [entry],
+    } for entry in entries]
+    groups = [{"id": "hotfix", "label": "本版变更", "cards": cards}]
+    return _page_model("Hotfix", "用户与运维人员", "热修复说明", f"本版共 {len(entries)} 条变更",
+                       "展开技术原文可查看完整条目和相关链接。", groups, entries, [], [])
+
+
 def _published(repo: Path, version: str) -> bool:
     from mdf_core.workspace.merge_policy import git
     return git(repo, "rev-parse", "--verify", "--quiet", f"refs/tags/v{version}", check=False).returncode == 0
 
 
 def prepare_release_notes(repo: Path, version: str, *, required: bool):
-    """生成页面文本。已发布 tag、或 hotfix 缺少材料时返回 None。"""
+    """生成页面文本。已有发布 tag 时返回 None。"""
     if _published(repo, version):
         return None
     path = repo / "changes" / version / "release-notes.json"
-    if not path.is_file():
-        if required:
-            raise MDFError(
-                "release 锁定轮需要 changes/<version>/release-notes.json",
-                code="release_notes_required",
-            )
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise MDFError("release-notes.json 不是合法 JSON", code="release_notes_invalid") from exc
+    has_material = path.is_file()
+    if required and not has_material:
+        raise MDFError("release 锁定轮需要 changes/<version>/release-notes.json", code="release_notes_required")
     from mdf_core.foundation.yamlutil import read_frontmatter
     from mdf_core.lifecycle.closeout_render import changelog_excerpt
     excerpt = changelog_excerpt((repo / "CHANGELOG.md").read_text(encoding="utf-8"), version)
@@ -501,5 +510,14 @@ def prepare_release_notes(repo: Path, version: str, *, required: bool):
         previous = "无"
     date_match = DATE_RE.match(excerpt)
     date = date_match.group(1) if date_match else ""
-    page = render_release_page(data, excerpt, version=version, date=date, previous=previous)
-    return f"changes/{version}/release-notes.html", page
+    if has_material:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise MDFError("release-notes.json 不是合法 JSON", code="release_notes_invalid") from exc
+        page = render_release_page(data, excerpt, version=version, date=date, previous=previous)
+    else:
+        model = _hotfix_model(excerpt)
+        model.update(version=version, date=date, previous=previous)
+        page = render_page(model)
+    return f"changes/{version}/release-notes-{version}.html", page

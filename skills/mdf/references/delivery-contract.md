@@ -145,7 +145,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
   - 进入 fact 前按 [pre-gitflow-finish](pre-gitflow-finish.md) 执行可选 hook。
     仅文档改动直接进入 fact；其他改动补审补测。失败仅汇报，仍按实际改动处理；续办不重跑。
 - **consolidate**：收敛交付材料、PRP/Bug 状态与版本归档。
-  - release 锁定轮按固定模板生成 `changes/<version>/release-notes.html`。
+  - release 锁定轮和 hotfix 首次 consolidate 按固定模板生成 `changes/<version>/release-notes-<version>.html`。
   - release/hotfix 的适用 Bug closure 在此委托 bug close，再调用 `release-closeout` 聚合版本材料。
   - github-flow support hotfix 仅记录 fixed/trunk_fixes，Bug 真源保留在 trunk，不改维护线 Bug 副本。
   - `release-closeout` 只复用可复用的 `verification-report.json`，永不执行验证命令。

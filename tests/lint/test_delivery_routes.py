@@ -53,7 +53,7 @@ def test_changelog_writing_contract_wired_into_consolidate_and_publish():
         assert term in guide
     prepare = workflow("consolidate")
     assert "changelog-writing.md" in prepare
-    assert "release-notes.md" in prepare and "release-notes.html" in prepare
+    assert "release-notes.md" in prepare and "release-notes-<version>.html" in prepare
     assert "不要求与 YAML 字符串逐字相同" in prepare
     pub = workflow("publish")
     assert "changelog-writing.md" in pub

@@ -167,7 +167,10 @@ def test_release_lock_requires_material_until_the_tag_exists(tmp_path):
     with pytest.raises(MDFError) as caught:
         prepare_release_notes(repo, "1.2.1", required=True)
     assert caught.value.code == "release_notes_required"
-    assert prepare_release_notes(repo, "1.2.1", required=False) is None
+    (repo / "CHANGELOG.md").write_text("## [1.2.1] - 2026-07-30\n\n### Fixed\n", encoding="utf-8")
+    with pytest.raises(MDFError) as caught:
+        prepare_release_notes(repo, "1.2.1", required=False)
+    assert caught.value.code == "empty_release_notes"
     git(repo, "commit", "--allow-empty", "-m", "init")
     git(repo, "tag", "v1.2.1")
     assert prepare_release_notes(repo, "1.2.1", required=True) is None

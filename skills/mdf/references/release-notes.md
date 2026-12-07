@@ -1,16 +1,17 @@
 # 版本说明
 
 release 的 consolidate 锁定轮把本版 CHANGELOG 做成一份可离线打开的 HTML。
-hotfix 只有在材料已经提交时才生成同一份页面。
+hotfix 首次 consolidate 就生成页面，后续锁定轮按本版 CHANGELOG 更新。
+没有 JSON 时，每条变更生成一张简洁卡片。有 JSON 时使用提交的业务说明。
 
 ## 材料
 
 本节规定人写什么、脚本填什么。
 
-- 在 `changes/<version>/release-notes.json` 写入业务说明，并先于锁定轮提交。
+- release 必填、hotfix 可选。在 `changes/<version>/release-notes.json` 写入业务说明，并先于锁定轮提交。
 - 脚本只从本版 CHANGELOG 读取技术原文、分类、`[运维]` 与已核实的 PR/MR 链接。
 - JSON 用 `Added#1` 这种「分类 + 序号」引用条目。每条原文恰好出现在一张卡片上。
-- 不在 JSON 里写 HTML，也不要手改生成的 `release-notes.html`。
+- 不在 JSON 里写 HTML，也不要手改生成的 `release-notes-<version>.html`。
 
 | 字段 | 必填 | 内容 |
 | --- | --- | --- |
@@ -29,7 +30,7 @@ hotfix 只有在材料已经提交时才生成同一份页面。
 本节规定生成物的位置和不可变契约。
 
 - 模板是 `assets/templates/release-notes.html`。脚本只替换 `{{MDF_*}}` 槽位。
-- 产出是 `changes/<version>/release-notes.html`。页面不引用外链样式、字体或脚本。
+- 产出是 `changes/<version>/release-notes-<version>.html`。页面不引用外链样式、字体或脚本。
 - 每张卡片有 `data-category`、`data-hot`、`data-infra`、`data-search`。
 - 每张卡片有一个 `details.tech-drawer`，里面是对应原文和 PR/MR 链接。
 - 版本 tag `v<version>` 已存在时，consolidate 不再改写该页面。
