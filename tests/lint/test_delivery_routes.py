@@ -163,11 +163,35 @@ def test_fix_dispatches_to_deliver_only_for_github_flow_pr():
     assert "原地修复时 `--yolo` 仅自动确认内部 clarify，不代替测试门槛批准" in entry
     deliver = workflow("deliver")
     assert "known-bug-tests.md" in deliver
-    assert "含 `bugfix` 交付与 release/hotfix 直接修复" in deliver
+    assert "含 `bugfix` 交付与 release / gitflow hotfix 直接修复" in deliver
     assert "需补齐复现/恢复测试的 `fixed`" in deliver
     help_fix = workflow("help").split("- `$mdf fix <bug-id>`", 1)[1].split("- `$mdf bug close", 1)[0]
     assert "github-flow + pr" in help_fix and "$mdf deliver <bug-id>" in help_fix
     assert "跳过 pr 和 close-out 的入口确认" in help_fix
+
+
+def test_support_hotfix_keeps_bug_evidence_on_trunk():
+    deliver = workflow("deliver")
+    target = deliver.split("### target", 1)[1].split("### 截止点", 1)[0]
+    assert target.index("support hotfix") < target.index("需补齐复现/恢复测试的 `fixed`")
+    assert "停止并交回 trunk" in target
+    assert "不改维护线 Bug 副本" in target
+    assert "support hotfix 只读 Bug" in deliver.split("剩余工作与失败处理", 1)[1]
+
+
+def test_fixed_bug_repair_resumes_before_consolidate():
+    material = workflow("consolidate").split("## 对象状态", 1)[1].split("## 执行", 1)[0]
+    assert "缺复现命令或测试未恢复" in material
+    assert "保留 `fixed`，不勾 consolidate" in material
+    deliver = workflow("deliver")
+    selection = deliver.split("| 当前状态 | 后续处理 |", 1)[1]
+    assert selection.index("待补证的 `fixed` Bug") < selection.index("lint 未勾")
+    repair = deliver.split("### 已修复 Bug 补证", 1)[1].split("### ", 1)[0]
+    assert "不改 `has_dev`，不重开开发或 converge" in repair
+    assert "退勾 lint 至 consolidate" in repair
+    assert "不重跑已执行的 hook" in repair
+    assert "回到原 consolidate 续办 bug close" in repair
+    assert "补证失败" in repair and "保留备注" in repair
 
 
 def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():

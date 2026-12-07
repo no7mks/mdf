@@ -121,6 +121,8 @@ release 在步骤 1–2 核对已交付工作，补齐遗漏的 Change；Gitflow
 - 工作分支先准备对象状态并提交，交付完成同时依据实际 merge 和远端 tag。
 - 沿用现有状态枚举；具体字段与约束见 [对象契约](object-contract.md)。
 - 除 support hotfix 的只读 Bug 边界外，待收入 fixed 先委托 bug close，执行 `references/bug-close.md`。bug close 未通过时保留现场。
+  - 首次 consolidate 中，`fixed` Bug 缺复现命令或测试未恢复时，保留 `fixed`，不勾 consolidate。
+    在 objectives 续办备注记录 Bug ID、缺失证据和返回位置，交回 [deliver 补证](deliver.md#已修复-bug-补证)，补验通过后再续办。
 - Bug close 先完成复现验证和修复审查，再关闭 Bug；需要修改实现时交回当前增量验收循环。
 - 准备 closures，覆盖本版 child Change 的对象结果；critical Bug 须 fixed，major 的延期须有接受记录。
 

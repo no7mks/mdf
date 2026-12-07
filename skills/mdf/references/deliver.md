@@ -211,8 +211,10 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
      已有在途交付则报告错误并停止，不续办、不重新 start；以 `list` 的 `in_progress` 为准。
    - 唯一命中 Bug：本地已存在 `bugfix/<Bug ID>` 或其 worktree 时，该 bugfix 为在途交付；
      若当前已锁定另一交付则报告错误并停止，不续办、不重新 start。
-   - 唯一命中 Bug，当前已锁定 release 或 hotfix、Bug 为 active `open`（或需补齐复现/恢复测试的 `fixed`）且无上述 bugfix 分支；
-     此时不 start、不改绑，将该 Bug 记入本次剩余开发工作。
+   - 已锁定 github-flow support hotfix 时不改维护线 Bug 副本。需修改 Bug 或补证时停止并交回 trunk，不切换 worktree。
+     已有 trunk 修复的移植仍按 [Pick 已有修复](fix-pick.md) 续办。
+   - 已锁定 release 或 gitflow hotfix、无上述 bugfix 分支时，不 start、不改绑。
+     将 active `open` Bug 记入本次剩余开发工作。需补齐复现/恢复测试的 `fixed` Bug 交回 Select，按下文「已修复 Bug 补证」处理。
    - 唯一命中 Bug 的其他情况 → bugfix，将该 Bug ID 交给 start。
 
 - 零命中、跨类型或多对象命中时按 confidence 策略裁定；关键事实缺失时停止，不猜测。
@@ -279,6 +281,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 | `needs_design: yes` 且 roster `0,0`，write-tests/implement 未勾 | owner 串行 write-tests → implement |
 | objectives 的 owner 开发项未勾 | owner 按 objectives 完成开发（`has_dev: no` 时该项须已由 start 预勾） |
 | owner 开发（或等价开发项）已勾且 converge 未勾 | 在 owner 委托 `references/converge.md` |
+| release 或 gitflow hotfix 有待补证的 `fixed` Bug，consolidate 未勾 | 在 owner 执行下文「已修复 Bug 补证」，完成后回 Select |
 | release 跨 worktree 联调且对端验收未通过 | 保持通道，send 本端结果并等对端；不进入审查 |
 | release 联调且尚未确认计划内开发与联调改动已完成 | 按所选模式确认两端冻结；collab-mode 由接手 Agent 核实；不进入审查 |
 | converge 已勾（或无未勾 converge 项）、lint 未勾 | owner 委托 `references/lint.md` |
@@ -300,8 +303,8 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - fact 前的 hook 读取 [pre-gitflow-finish](pre-gitflow-finish.md)；失败仅汇报，
   非文档改动退勾后回到本表补审补测；已执行的 hook 不因补测或 fact 重审而重跑。
-- 修复 Bug 时（含 `bugfix` 交付与 release/hotfix 直接修复）按 [Bug test 契约](known-bug-tests.md) 执行，改生产实现前确认有效红灯，标为 `fixed` 前恢复测试并验证。
-- release/hotfix 可修 Bug：不另开 bugfix，不写 bugfix child Change。
+- 修复 Bug 时（含 `bugfix` 交付与 release / gitflow hotfix 直接修复）按 [Bug test 契约](known-bug-tests.md) 执行，改生产实现前确认有效红灯，标为 `fixed` 前恢复测试并验证。
+- release/hotfix 可修 Bug，不另开 bugfix，不写 bugfix child Change。support hotfix 只读 Bug，不执行 Bug 记录写入或补证。
 - 步骤 3 的被委托 intent 完成后返回 2；各 intent 的“结束”只结束该次内部委托，不结束 deliver。
 - merge/pr 的 target 前进、review/CI 反馈与冲突，在该调用内继续 incremental-integration。
   增量验收通过后更新原 PR/MR 或重试本地 merge，保留已通过的基线步骤。
@@ -310,6 +313,18 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 - 内部委托到 until 时逐层返回截止点与未完成子步骤，直接进入 5；不把截止当作失败或自动重试。
 - fact audit 的可修 finding 交回 Select；外部阻塞、缺证据或低 confidence 待确认不擅自启动 fact update。
 - 步骤失败时遵守原流程的恢复和停止条件，不无限重试无进展的失败。
+
+### 已修复 Bug 补证
+
+本节处理 release 或 gitflow hotfix 在首次 consolidate 通过前收到的补证请求，沿用原 owner 和版本。
+已完成 consolidate 的返工仍走原父流程的增量验收，不退勾已完成的主线。
+
+1. 将 target 或 consolidate 交回的 Bug ID、缺失证据和返回位置记入 objectives 续办备注，同一项不重复添加。
+   退勾 lint 至 consolidate，不改 `has_dev`，不重开开发或 converge。
+2. 按 [Bug test 契约](known-bug-tests.md) 在 owner 补齐复现命令或恢复测试，核对红灯证据并完成回归与 smart 验证。
+   仅恢复已通过的测试时不改生产实现。补证失败时保留备注并停止，不重试 consolidate。
+3. 提交补证结果并清除对应待办，提交说明含完整 Bug ID，保留 `fixed`。回 Select 完成 lint、code-review、verify branch、fact 和 catch-up，
+   不重跑已执行的 hook。回到原 consolidate 续办 bug close，通过后才可关闭 Bug。
 
 ### 并行委托与 worktree 身份
 
