@@ -13,7 +13,7 @@ from mdf_core.inspection.doc_size import size_findings, size_role, sizable_docum
 from mdf_core.inspection.impact import contract_findings, link_findings
 from mdf_core.inspection.overview_modules import overview_core_module_findings, project_entry_link_findings
 from mdf_core.inspection.parallel import collect_parallel
-from mdf_core.inspection.scan_context import RepoScanContext
+from mdf_core.inspection.scan_context import RepoScanContext, ancestors
 from mdf_core.inspection.strict_validation import collect_uninitialized_findings, validate_control
 from mdf_core.inspection.validate_evidence import frontmatter_evidence, validate_evidence
 from mdf_core.workspace.gitutil import (
@@ -35,7 +35,7 @@ NON_BEHAVIORAL_NAMES = {
 
 
 def _warnings(scan, sources, documents):
-    covered = set()
+    refs = set()
     mappings = []
     for document in sorted(documents):
         try:
@@ -44,10 +44,8 @@ def _warnings(scan, sources, documents):
             metadata = {}
         evidence = frontmatter_evidence(metadata)
         mappings.append({"document": scan.name(document), "evidence": evidence})
-        refs = {posixpath.normpath(ref) for ref in evidence}
-        covered.update(path for path in sources if any(
-            ref == "." or scan.name(path) == ref or scan.name(path).startswith(ref + "/") for ref in refs
-        ))
+        refs.update(posixpath.normpath(ref) for ref in evidence)
+    covered = {path for path in sources if refs & ancestors({scan.name(path)})}
     warnings = [Finding("audit.uncovered", "implementation file has no fact evidence", scan.name(path), "warning")
                 for path in sorted(set(sources) - covered) if path.name not in NON_BEHAVIORAL_NAMES]
     return mappings, warnings

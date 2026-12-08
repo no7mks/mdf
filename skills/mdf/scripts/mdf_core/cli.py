@@ -111,6 +111,19 @@ def build_parser() -> argparse.ArgumentParser:
     fact_report.add_argument("--report-file", required=True)
     fact_report.set_defaults(func=command_fact_report_check)
 
+    from mdf_core.inspection.evidence_lock import command_evidence_lock
+
+    lock = subparsers.add_parser("evidence-lock").add_subparsers(dest="action", required=True)
+    for action in ("record", "prune", "resolve"):
+        command = lock.add_parser(action)
+        command.add_argument("--repo", required=True)
+        command.set_defaults(func=command_evidence_lock, dry_run=False)
+        if action == "record":
+            for field in ("head", "document", "evidence"):
+                command.add_argument("--" + field, required=True)
+        elif action == "prune":
+            command.add_argument("--dry-run", action="store_true")
+
     fact_record = subparsers.add_parser("fact-audit-record-full")
     fact_record.add_argument("--repo", required=True)
     fact_record.add_argument("--head", required=True)

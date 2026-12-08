@@ -12,8 +12,11 @@ from mdf_core.foundation.textutil import slugify, stable_semver
 
 
 def run(
-    args: list[str], *, cwd: Path, check: bool = True
+    args: list[str], *, cwd: Path, check: bool = True, optional_locks: bool = True
 ) -> subprocess.CompletedProcess[str]:
+    # 只读状态探测不得刷新调用方的 index。
+    if not optional_locks:
+        args = ["git", "--no-optional-locks", *args[1:]]
     completed = run_probe(
         args,
         cwd=cwd,
@@ -86,7 +89,7 @@ def git_in_progress_head(repo: Path) -> str | None:
 def git_is_clean(repo: Path) -> bool:
     if git_in_progress_head(repo) is not None:
         return False
-    result = run(["git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], cwd=repo)
+    result = run(["git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], cwd=repo, optional_locks=False)
     return not result.stdout.strip()
 
 
@@ -302,6 +305,7 @@ class GitPathIndex:
         self._ancestry: dict[tuple[str, str], bool] = {}
         self._ancestry_locks: dict[tuple[str, str], Any] = {}
         self._batch_history = batch_history
+        self._graph = {}
 
     def tracked(self, path: Path) -> bool:
         with self._lock:
@@ -314,12 +318,17 @@ class GitPathIndex:
         with self._lock:
             if self._dirty is None:
                 raw = run(
-                    ["git", "status", "--porcelain", "-z", "--untracked-files=all"],
-                    cwd=self.repo,
-                    check=False,
+                    ["git", "status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+                    cwd=self.repo, optional_locks=False,
                 )
                 self._dirty = _with_parents(_status_paths(raw.stdout))
             return relative(self.repo, path) in self._dirty
+
+    def prefetch(self, names):
+        from mdf_core.workspace.git_history import path_commits
+        if self._batch_history:
+            self._commits.update(path_commits(self.repo, names, graph=self._graph))
+            self._batch_history = False
 
     def last_commit(self, path: Path) -> str | None:
         rel = relative(self.repo, path)
@@ -344,7 +353,9 @@ class GitPathIndex:
             pair_lock = self._ancestry_locks.setdefault(pair, Lock())
         with pair_lock:
             if pair not in self._ancestry:
-                self._ancestry[pair] = commit_is_after(self.repo, newer, older)
+                from mdf_core.workspace.git_history import known_ancestor
+                known = known_ancestor(self._graph, older, newer)
+                self._ancestry[pair] = commit_is_after(self.repo, newer, older) if known is None else known
             return self._ancestry[pair]
 
 

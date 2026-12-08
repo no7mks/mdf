@@ -478,3 +478,17 @@ def test_common_rules_require_logs_before_truncation() -> None:
     assert all(s in text for s in ("完整输出须先落盘再截取", "不以截断命令的退出码为准",
         "不要再用 tee 复制一份", "已有下列产物时，不 tee", 'mdf.py" run --repo',
         "没有任何落盘产物时", "去掉 CSI/OSC"))
+
+
+def test_evidence_lock_and_structure_reaudit_contract():
+    update = intent("fact-update")
+    sequence = ["git add -- <改动事实页>", "evidence-lock prune", "git add -- .mdf/evidence.lock", "单次提交", "再进入 Audit"]
+    order = update.split("每轮审阅前按以下顺序处理", 1)[1].split("```bash", 1)[0]
+    positions = [order.index(part) for part in sequence]
+    assert positions == sorted(positions)
+    for phrase in ("不添加复核注释", "首次 Audit 必须独立完整复核", "仅第 2、3 轮", "仅剩结构 finding",
+                   "实现、规则与配置必须零变更", "原 scope/base 完整运行", "回退完整重审", "复用基线 SHA",
+                   "拆出新页", "路由与链接页", "fact-audit-report-check"):
+        assert phrase in update
+    for name in ("merge", "catch-up", "incremental-integration"):
+        assert "evidence-lock resolve" in intent(name) and "禁止手工改 lock" in intent(name)

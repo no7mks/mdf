@@ -1,4 +1,4 @@
-"""测量 issue #2 的静态检查。运行示例见 docs/system/testing/check-benchmark.md。"""
+"""测量 issue #2 静态检查与 issue #28 的大规模 fact-audit。运行示例见 docs/system/testing/check-benchmark.md。"""
 
 import argparse
 import io
@@ -132,6 +132,11 @@ def compare(root, dataset, prepare, baseline, rounds, env):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--large", action="store_true", help="运行多 merge 的 fact-audit 基准")
+    parser.add_argument("--bloom", action="store_true", help="仅在临时合成仓生成 commit-graph")
+    if "--large" in sys.argv:
+        from benchmark_audit import benchmark
+        return benchmark(ROOT, CLI, git, commit, parser.parse_args().bloom)
     parser.add_argument("--baseline", required=True, help="MDF 实施前 Git commit")
     parser.add_argument("--ig-repo", type=Path, required=True, help="只读使用的 integration-gate Git 仓库")
     parser.add_argument("--ig-revision", default="HEAD")
@@ -139,6 +144,8 @@ def main():
     parser.add_argument("--ig-document", default="docs/system/operations/configuration.md")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
+    if args.bloom:
+        parser.error("--bloom 仅用于 --large")
     if args.rounds < 5:
         parser.error("--rounds 至少为 5")
     fixture = ROOT / "tests/fixtures/mdf/valid_repo"

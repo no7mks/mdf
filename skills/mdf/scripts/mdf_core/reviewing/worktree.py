@@ -1,10 +1,13 @@
 """仓外只读审阅快照：固定 against / HEAD 树，不修改原仓库对象或 index。"""
 import hashlib
+import os
+import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.foundation.paths import is_local_artifact_root
 from mdf_core.workspace.merge_policy import git as repository_git
 
 
@@ -98,35 +101,86 @@ def write_blobs(stream, selected, destination):
         raise MDFError('snapshot blob 响应有多余内容', code='invalid_fact_snapshot')
 
 
-def worktree_files(repo):
+def worktree_files(repo, *, links=None):
     tracked = {entry.split('\t', 1)[1]: entry.split(' ', 1)[0]
                for entry in git(repo, 'ls-tree', '-rz', 'HEAD').stdout.split('\0') if entry}
     present = git(repo, 'ls-files', '--cached', '--others', '--exclude-standard', '-z').stdout.split('\0')
     files = {}
+    checked = set()
     for name in sorted((set(tracked) | set(present)) - {''}):
-        parts = PurePosixPath(name).parts
-        if PurePosixPath(name).is_absolute() or any(p.lower() in {'.git', '..'} for p in parts):
+        parts = name.split('/')
+        if name.startswith('/') or any(p.lower() in {'.git', '..'} for p in parts):
             raise MDFError(f'工作区路径不安全：{name}', code='invalid_review_snapshot')
         path = repo / name
-        if any(repo.joinpath(*parts[:i]).is_symlink() for i in range(1, len(parts) + 1)):
-            raise MDFError(f'工作区不支持 symlink：{name}', code='invalid_review_snapshot')
-        if not path.exists():
+        for i in range(1, len(parts)):
+            parent = '/'.join(parts[:i])
+            if parent not in checked:
+                if (repo / parent).is_symlink():
+                    raise MDFError(f'工作区不支持 symlink：{name}', code='invalid_review_snapshot')
+                checked.add(parent)
+        try:
+            mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
             continue
+        if stat.S_ISLNK(mode):
+            raise MDFError(f'工作区不支持 symlink：{name}', code='invalid_review_snapshot')
         if tracked.get(name) == '160000':
-            continue  # gitlink；不入工作区 snapshot。
-        if path.is_dir() and tracked.get(name) in {'100644', '100755'}:
-            continue  # 已跟踪文件被目录替换；其新文件由 untracked 清单收集。
-        if not path.is_file():
+            if links is not None and stat.S_ISDIR(mode):
+                links.add(name)
+            continue
+        if stat.S_ISDIR(mode) and tracked.get(name) in {'100644', '100755'}:
+            continue
+        if not stat.S_ISREG(mode):
             raise MDFError(f'工作区不支持非普通文件：{name}', code='invalid_review_snapshot')
         data = path.read_bytes()
-        mode = '100755' if path.stat().st_mode & 0o111 else '100644'
+        mode = '100755' if mode & 0o111 else '100644'
         files[name] = (mode, data)
     return files
 
 
+def clean_manifest(repo, head):
+    """仅在普通文件逐字节、mode 与固定树一致时复用 clean checkout。"""
+    ignored = git(repo, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z').stdout
+    if any(not name.endswith('/') or not is_local_artifact_root(repo, repo / name) for name in ignored.split('\0') if name):
+        return None
+    if (git(repo, 'replace', '-l').stdout
+            or git(repo, 'config', '--get-regexp', r'^(filter\.|diff\.|core\.(attributesfile|autocrlf))', check=False).stdout):
+        return None
+    entries = git(repo, 'ls-tree', '-r', '-t', '-z', head).stdout.split('\0')
+    manifest = {}
+    for entry in filter(None, entries):
+        header, name = entry.split('\t', 1)
+        mode, kind, oid = header.split()
+        if name.startswith('/') or any(part.lower() in {'.git', '..'} for part in name.split('/')):
+            raise MDFError(f'工作区路径不安全：{name}', code='invalid_review_snapshot')
+        path = os.path.join(repo, name)
+        if kind == 'tree':
+            if os.path.islink(path):
+                return None
+            continue
+        if mode not in {'100644', '100755'} or name.rsplit('/', 1)[-1] == '.gitattributes':
+            return None
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or bool(info.st_mode & 0o111) != (mode == '100755'):
+                return None
+            with open(path, 'rb') as stream:
+                data = stream.read()
+        except OSError:
+            return None
+        digest = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
+        if digest(f'blob {len(data)}\0'.encode() + data).hexdigest() != oid:
+            return None
+        manifest[name] = {'mode': mode, 'sha256': hashlib.sha256(data).hexdigest()}
+    return manifest
+
+
 def working_snapshot(repo, destination):
     initialize(repo, sha(repo, 'HEAD'), destination)
-    files = worktree_files(repo)
+    links = set()
+    files = worktree_files(repo, links=links)
+    for name in links:
+        (destination / name).mkdir(parents=True, exist_ok=True)
     for name, (mode, data) in files.items():
         path = destination / name
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -272,10 +272,19 @@ evidence:
 - ❌ 不再在 evidence 上声明 `verification`；怎么验归 `.mdf/modules.yaml` 的套件与 `$mdf verify`。
 - `check --profile closeout` 与 IG strict 检查中 `evidence` 在文档之后变更会报 `evidence.stale`。
 - ❌ 发版流程会改写的记录不能作为 evidence（`evidence.record`）：
-  `.mdf/manifest.yaml`、`CHANGELOG.md`、`docs/JOTS.md`；`changes/**`、`docs/proposals/**`、`docs/bugs/**`。
+  `.mdf/evidence.lock`、`.mdf/manifest.yaml`、`CHANGELOG.md`、`docs/JOTS.md`；`changes/**`、`docs/proposals/**`、`docs/bugs/**`。
 - evidence 为另一份当前事实文档时只核对存在与已跟踪，不比较提交先后。
 - 过期只相对实现、测试、配置等非事实文件判定，同一次提交中的文件互不算「晚于」。
 - 无需为消除 warning 把不承载行为的文件写入 evidence；用适用范围内的 `ignore` 排除。
+
+可选的 `.mdf/evidence.lock` 记录已复核的内容，随 Git 提交。无记录时不需要初始化。
+
+- 文件为 UTF-8 JSONL，首行为 `{"format": "evidence-lock", "schema_version": 3}`。
+  其余各行含 `document`、`document_oid`、`evidence`、`evidence_oid`，按规范化路径对严格升序排列。
+- 路径为仓库相对 POSIX 路径。禁止记录 lock 自身或其祖先 `.`、`.mdf`。
+  OID 来自 Git blob、目录 tree 或 submodule gitlink，支持 SHA-1 与 SHA-256。
+- 仅由 [fact update](fact-update.md) 在复核后写入。lock 属于维护记录，排除在实现、代码审查与 module 选择范围外。
+  pre-finish hook 不得代写。冲突必须用 `evidence-lock resolve` 处理。
 
 由脚本生成的文档额外声明 `generated`：
 

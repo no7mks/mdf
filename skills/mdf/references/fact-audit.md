@@ -10,6 +10,11 @@
 - 不强制 clean；against 比较基线与**当前工作区**（可含 dirty）。
 - `must-cover` = `diff(base, 当前工作区) ∩ sourceset ∩ ¬module-ignore` 的实现路径。
   - uncovered：must-cover 每项须有文档覆盖或显式 ignored；只裁定该集合，不是全库。
+- `.mdf/evidence.lock` 的条目增删或修改使对应事实页进入 branch / against 复查范围。
+  - 仅当 lock、页面及 evidence 均已跟踪且 clean，路径对和 HEAD 中双方 OID 完全匹配时，
+    免除该对因提交先后产生的 `evidence.stale`。不免除缺失、无历史或 `generated.stale`。
+  - 非法格式、自引用、symlink、未跟踪或 dirty lock 报错。孤儿记录不报 finding 或 warning。
+  - Audit 和 `--quick` 均不写 lock。结构修复重审仅按 [fact update](fact-update.md) 的条件复用语义结论。
 - stale：检查变更的事实页，以及 `evidence` 或 `generated` 引用命中未被有效 ignore 的 diff 的事实页。
 - 交付与独立 branch：CLI `--scope branch` / Agent resolve-base 后均走 against 核（同一核）。
 - `$mdf fact audit --quick`：仅与 `--against <commit>` 组合，跳过 LLM，保留快照与机械检查。
@@ -399,7 +404,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --quick --a
 
 | 检查 | quick 行为 |
 | --- | --- |
-| evidence 时间关系 | Git ancestry；证据比事实页新或 dirty 时报 stale，不使用 mtime |
+| evidence 时间关系 | Git ancestry 与精确复核记录；dirty 证据仍报 stale，不使用 mtime |
 | generated | 检查 source / generator 的 Git history，不运行 generator |
 | uncovered | 仅对 must-cover 集合；每项须覆盖或显式 ignored |
 | 无法判定 | frontmatter 无法解析、证据缺失、越界、未 tracked 均不通过 |

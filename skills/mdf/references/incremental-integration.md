@@ -4,6 +4,10 @@ merge/pr 内部的增量验收流程。先把 target 合回工作分支，有 ch
 
 树形：not-tree。
 
+`.mdf/evidence.lock` 冲突时，先解决并暂存其他冲突，暂存全部事实页改动，再运行
+`python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock resolve --repo "$REPO_ROOT"`。
+命令按待提交树过滤双方记录并暂存结果。禁止手工改 lock 冲突。
+
 ## 工作流（唯一执行契约）
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |

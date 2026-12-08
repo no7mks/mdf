@@ -4,6 +4,7 @@ from pathlib import Path
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.yamlutil import read_frontmatter
 from mdf_core.inspection.validate_evidence import frontmatter_evidence
+from mdf_core.inspection.scan_context import ancestors
 
 
 def affected_documents(repo: Path, facts: set[Path], changed: list[Path]) -> set[Path]:
@@ -11,6 +12,8 @@ def affected_documents(repo: Path, facts: set[Path], changed: list[Path]) -> set
     documents = facts.intersection(changed)
     if not changed:
         return documents
+    touched = ancestors({path.relative_to(repo).as_posix() for path in changed})
+    resolved = {}
     for document in facts:
         try:
             metadata, _ = read_frontmatter(document)
@@ -23,8 +26,10 @@ def affected_documents(repo: Path, facts: set[Path], changed: list[Path]) -> set
             references += [value for key in ("source", "generator")
                            if isinstance(value := generated.get(key), str)]
         for raw in references:
-            evidence = (repo / raw).resolve()
-            if any(path == evidence or evidence in path.parents for path in changed):
+            if raw not in resolved:
+                path = (repo / raw).resolve()
+                resolved[raw] = path.relative_to(repo).as_posix() if path.is_relative_to(repo) else None
+            if resolved[raw] in touched:
                 documents.add(document)
                 break
     return documents

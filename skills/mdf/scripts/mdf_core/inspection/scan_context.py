@@ -8,7 +8,8 @@ from pathlib import Path, PurePosixPath
 from threading import RLock
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.foundation.paths import path_stays_in_repo
+from mdf_core.foundation.paths import EVIDENCE_LOCK, path_stays_in_repo
+from mdf_core.inspection.evidence_lock import affected as lock_changes
 from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml
 from mdf_core.inspection.validate_evidence import fact_documents, frontmatter_evidence
 from mdf_core.workspace.gitutil import run
@@ -26,6 +27,11 @@ def dependencies(metadata):
         paths.extend(value for key in ("source", "generator")
                      if isinstance(value := generated.get(key), str) and value.strip())
     return {posixpath.normpath(path) for path in paths}
+
+
+def ancestors(names):
+    """非空变更集包含根目录，空集不匹配任何引用。"""
+    return _with_dirs(set(names)) if names else set()
 
 
 def _with_dirs(names):
@@ -48,6 +54,7 @@ class RepoScanContext:
     base: str | None = None
     include_ignored: bool = False
     original_tracked: set[str] | None = None
+    original_staged: set[str] = field(default_factory=set)
     _lock: object = field(default_factory=RLock, init=False, repr=False, compare=False)
 
     @locked_cached_property
@@ -64,6 +71,8 @@ class RepoScanContext:
 
     @locked_cached_property
     def visible_with_dirs(self):
+        if self.original_tracked == self.visible:
+            return self.tracked_with_dirs
         return _with_dirs(self.visible)
 
     @locked_cached_property
@@ -71,9 +80,13 @@ class RepoScanContext:
         return _with_dirs(self.tracked if self.original_tracked is None else self.original_tracked)
 
     @locked_cached_property
+    def tracked_files(self):
+        return {self.repo / name: name for name in self.tracked if self.safe_file(self.repo / name)}
+
+    @locked_cached_property
     def ignore_validation_paths(self):
         if not self.base:
-            return {name for name in self.tracked if self.safe_file(self.repo / name)}
+            return set(self.tracked_files.values())
         # against 与 snapshot 共用 base + 当前候选口径，包含未跟踪文件和 index 删除后仍存在的 HEAD 文件。
         head = self._paths("ls-tree", "-rz", "--name-only", "HEAD")
         current = {name for name in self.visible | head if self.safe_file(self.repo / name)}
@@ -149,33 +162,14 @@ class RepoScanContext:
             is_fact = name.endswith(".md") and any(name.startswith(root + "/") for root in FACT_ROOTS)
             if kind == "blob" and mode != "120000" and (is_fact or name in changed and name.endswith((".md", ".html"))):
                 names[name] = oid
-        if not names:
-            return {}
-        oids = list(dict.fromkeys(names.values()))
-        result = subprocess.run(
-            ["git", "cat-file", "--batch"], cwd=self.repo,
-            input=("\n".join(oids) + "\n").encode(), capture_output=True,
-        )
-        if result.returncode:
-            raise MDFError(result.stderr.decode(errors="replace"), code="command_failed")
-        contents = {}
-        offset = 0
-        for oid in oids:
-            boundary = result.stdout.index(b"\n", offset)
-            header = result.stdout[offset:boundary].split()
-            if len(header) != 3:
-                raise MDFError(f"Git blob 读取失败：{oid}", code="command_failed")
-            length = int(header[2])
-            start = boundary + 1
-            try:
-                contents[oid] = _metadata(result.stdout[start:start + length].decode("utf-8"))[0]
-            except (MDFError, UnicodeError):
-                pass
-            offset = start + length + 1
-        return {name: contents[oid] for name, oid in names.items() if oid in contents}
+        return blob_frontmatter(self.repo, names)
 
     def affected_facts(self, changed, previous):
+        reviewed = lock_changes(self.repo, self.base) if self.base and EVIDENCE_LOCK in changed else set()
+        if reviewed is None:
+            return self.facts.copy()
         affected = set()
+        touched = ancestors(changed)
         for path in self.facts:
             name = self.name(path)
             try:
@@ -183,7 +177,39 @@ class RepoScanContext:
             except (MDFError, UnicodeError):
                 current = {}
             refs = dependencies(current) | dependencies(previous.get(name, {}))
-            if name in changed or any(ref == "." or item == ref or item.startswith(ref + "/")
-                                      for ref in refs for item in changed):
+            if name in changed or name in reviewed or refs & touched:
                 affected.add(path)
         return affected
+
+
+def blob_frontmatter(repo, names, *flags):
+    if not names:
+        return {}
+    oids = list(dict.fromkeys(names.values()))
+    result = subprocess.run(
+        ["git", *flags, "cat-file", "--batch"], cwd=repo,
+        input=("\n".join(oids) + "\n").encode(), capture_output=True,
+    )
+    if result.returncode:
+        raise MDFError(result.stderr.decode(errors="replace"), code="command_failed")
+    contents = {}
+    offset = 0
+    for oid in oids:
+        boundary = result.stdout.find(b"\n", offset)
+        if boundary < 0:
+            raise MDFError("Git blob 响应缺少 header", code="invalid_fact_snapshot")
+        header = result.stdout[offset:boundary].split()
+        if len(header) != 3 or header[:2] != [oid.encode(), b"blob"] or not header[2].isdigit():
+            raise MDFError(f"Git blob 读取失败：{oid}", code="command_failed")
+        length = int(header[2])
+        start = boundary + 1
+        if result.stdout[start + length:start + length + 1] != b"\n":
+            raise MDFError("Git blob 响应截断", code="invalid_fact_snapshot")
+        try:
+            contents[oid] = _metadata(result.stdout[start:start + length].decode("utf-8"))[0]
+        except (MDFError, UnicodeError):
+            pass
+        offset = start + length + 1
+    if offset != len(result.stdout):
+        raise MDFError("Git blob 响应有多余内容", code="invalid_fact_snapshot")
+    return {name: contents[oid] for name, oid in names.items() if oid in contents}

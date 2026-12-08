@@ -56,7 +56,7 @@ def link_findings(scan, changes, documents, *, full=False):
     sources = set(managed_markdown(repo)) | set(documents)
     sources.update(path for path in changes if path.suffix == ".md" and path.is_file())
     sources.update(repo / raw for raw in ("README.md", "AGENTS.md") if scan.safe_file(repo / raw))
-    targets = {path.resolve() for path in changes}
+    targets = set(changes) if scan.original_tracked is not None else {path.resolve() for path in changes}
     for path in sorted(sources):
         if scan.name(path) in scan.visible and scan.safe_file(path):
             collect_local_link_findings(repo, path, findings,

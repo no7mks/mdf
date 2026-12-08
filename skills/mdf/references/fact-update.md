@@ -194,6 +194,21 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 内部委托 fact audit 之前，先提交本次事实页，含新建或拆出的专用叶
 （保证 `fact.untracked` / stale 可判定；不是因为 audit 强制 clean）。
 
+每轮审阅前按以下顺序处理，写入失败时停止并保留现场。
+
+1. Align 完成后，`git add -- <改动事实页>`，含删除、改名和拆页。确认 index 无无关改动。
+2. 对逐项复核后语义未变的页面，保持原文，不添加复核注释。固定复核时的完整 HEAD，
+   对每个需要消除 stale 的页面与 evidence 执行下列命令。双方必须 clean。
+3. 若 lock 存在，执行 `evidence-lock prune`。它与 record 都依据待提交树，已暂存改写页的旧记录在本轮清除。
+4. lock 有变更时执行 `git add -- .mdf/evidence.lock`。将事实页与复核记录单次提交，再进入 Audit。
+   无 diff 时不创建空提交。不得在 Audit 后补写记录。
+
+```bash
+python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock record --repo "$REPO_ROOT" \
+  --head "$REVIEWED_HEAD" --document "$DOCUMENT" --evidence "$EVIDENCE"
+python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock prune --repo "$REPO_ROOT"
+```
+
 - ❌ 内部委托不得带 `--quick`。
 - fact audit 步骤 2 按最新提交重新运行 closeout 静态规则，判定 `fact.untracked` 与 `evidence.stale`。
 - 未提交的同次写入会变成其他未通过，到不了步骤 4。
@@ -239,6 +254,7 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 
 - 有改写则回到 3 重审；`4→3` 最多两次。这次重审不重跑 suite。
   - 重审前再次提交结构改写；仍不得带 `--quick`。
+    先暂存结构改动页，已有 lock 则执行 `evidence-lock prune`，暂存 lock 变更，单次提交后重审。
   - 仅 `--scope paths` 把新建或拆出的页并入 `--document-path`。
   - `branch` 重审仍用原 against SHA；`full` 保持 `--scope full`，不附加路径。
   - 只改本次 audit 范围内的页面。
@@ -253,3 +269,18 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 验收：结构 diff、适用提交；无 fact-update stage gate。
 
 异常与交接：写入失败保留现场并停止，不按无改写结束；提交失败时停止并报告，不声称事实同步完成。
+
+
+### 结构修复后的语义复核
+
+首次 Audit 必须独立完整复核 Align 的写入和实现覆盖。仅第 2、3 轮审阅允许复用上一轮结论。
+
+1. 保存上一轮完整 commit、scope/base、规则指纹、逐页结论、覆盖依据与 warning 处置。
+   上轮必须已完成语义复核且仅剩结构 finding。
+2. 对照上轮 commit 与当前 HEAD，检查完整 diff（含改名两端）与工作区。
+   仅允许结构文档改写及对应 prune 删除的失效记录。实现、规则与配置必须零变更。
+3. 始终按原 scope/base 完整运行确定性 Audit CLI。核对全局链接、体积、prose、契约和覆盖。
+   有新增非结构问题、范围或依赖无法证明、输入漂移或任一前提不成立时，回退完整重审。
+4. LLM 重新核对 diff 触及的文档、拆出新页、受影响的路由与链接页，以及相关声明和覆盖。
+   仅复用未受影响的事实与实现覆盖结论。摘要和审阅报告注明复用基线 SHA、复用项、依据与本轮复核项。
+5. 报告仍使用本轮 context 和完整路径集合，逐条处置 warning；不改变 `fact-audit-report-check` 的校验要求。

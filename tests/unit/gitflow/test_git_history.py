@@ -135,3 +135,70 @@ def test_bulk_history_preserves_gitlink_updates_under_diff_ignore(tmp_path, igno
     git(repo, "config", "diff.ignoreSubmodules", ignore)
     index = assert_equivalent(repo, ["deps/sub", "deps", "."])
     assert index.last_commit(repo / "deps") == tip
+
+
+def assert_stream(repo, names):
+    from mdf_core.workspace.git_history import path_commits
+    from mdf_core.workspace.gitutil import git_last_commit
+    expected = {name: git_last_commit(repo, repo / name) for name in names}
+    assert path_commits(repo, names) == expected
+
+
+@pytest.mark.parametrize("strategy", ["normal", "ours", "same", "conflict"])
+def test_stream_follows_first_treesame_parent_per_path(tmp_path, strategy):
+    repo = copy_fixture(tmp_path)
+    init_git(repo)
+    names = ["src", ".", "src/service.py", "src/a", "src/b", "src/空 白\n文件", "missing"]
+    for i in range(2):
+        branch = f"side-{i}"
+        git(repo, "checkout", "-b", branch)
+        (repo / "src/a").write_text(str(i))
+        (repo / "src/空 白\n文件").write_text(str(i))
+        commit(repo)
+        git(repo, "checkout", "main")
+        if strategy in {"same", "conflict"}:
+            (repo / "src/a").write_text(str(i) if strategy == "same" else f"other{i}")
+        (repo / "src/b").write_text(str(i))
+        commit(repo)
+        extra = ["-s", "ours"] if strategy == "ours" else []
+        merged = run(["git", "merge", "--no-ff", *extra, "-m", "test: 合并", branch], cwd=repo)
+        if strategy == "conflict":
+            assert merged.returncode != 0
+            (repo / "src/a").write_text(f"both{i}")
+            commit(repo)
+        else:
+            assert_ok(merged)
+        assert_stream(repo, names)
+
+
+def test_stream_rename_delete_mode_gitlink_and_budget(tmp_path):
+    from mdf_core.workspace.git_history import path_commits
+    repo = copy_fixture(tmp_path)
+    init_git(repo)
+    initial = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "mv", "src/service.py", "src/new")
+    (repo / "src/new").chmod(0o755)
+    first = commit(repo)
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{initial},vendor/lib")
+    git(repo, "commit", "-m", "test: gitlink")
+    git(repo, "update-index", "--cacheinfo", f"160000,{first},vendor/lib")
+    git(repo, "commit", "-m", "test: 更新依赖")
+    assert_stream(repo, ["src/service.py", "src/new", "src", "vendor", "vendor/lib", ".", "never"])
+    assert set(path_commits(repo, ["vendor", "src", "src/*", ":foo"], limit=1)) == {"vendor"}
+
+
+@pytest.mark.parametrize("kind", ["replace", "graft"])
+def test_stream_obeys_rewritten_parents(tmp_path, kind):
+    repo = copy_fixture(tmp_path)
+    init_git(repo)
+    initial = git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "src/service.py").write_text("new")
+    commit(repo)
+    (repo / "src/other").write_text("other")
+    head = commit(repo)
+    if kind == "replace":
+        git(repo, "replace", "--graft", head, initial)
+    else:
+        (repo / ".git/info").mkdir(exist_ok=True)
+        (repo / ".git/info/grafts").write_text(f"{head} {initial}\n")
+    assert_stream(repo, ["src/other", "src/service.py", "src", "README.md", "."])

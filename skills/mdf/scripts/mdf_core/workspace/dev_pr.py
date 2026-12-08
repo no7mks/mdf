@@ -2,7 +2,7 @@
 from hashlib import sha256
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.foundation.paths import load_manifest
+from mdf_core.foundation.paths import is_evidence_lock, load_manifest
 from mdf_core.foundation.textutil import slugify
 from mdf_core.workspace.gitutil import (
     ensure_clean, primary_worktree, repo_path, require_git_root, sibling_worktree, worktree_map,
@@ -38,7 +38,7 @@ def verification_for_source(repo, source, target, head):
     rules = {"AGENTS.md", *validate_rules(load_manifest(repo)).values()}
 
     def documentation_only(changed):
-        return all(review_document(path) and path not in rules
+        return all((is_evidence_lock(path) or review_document(path)) and path not in rules
                    and not any(match(path, pattern) for pattern in FIXED_INPUTS) for path in changed)
 
     bases = git(repo, "merge-base", "--all", target, head).stdout.split()

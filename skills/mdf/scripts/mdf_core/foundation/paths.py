@@ -82,3 +82,10 @@ def tool_revision() -> str | None:
     lines = path.read_text(encoding="utf-8").splitlines()
     text = lines[0].strip() if lines else ""
     return text or None
+
+
+EVIDENCE_LOCK = ".mdf/evidence.lock"
+
+
+def is_evidence_lock(rel: str) -> bool:
+    return rel == EVIDENCE_LOCK

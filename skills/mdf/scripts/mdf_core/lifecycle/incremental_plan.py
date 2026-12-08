@@ -4,6 +4,7 @@ import re
 from mdf_core.execution.verification import FIXED_INPUTS, LOCKFILES
 from mdf_core.execution.modules import load_modules, match
 from mdf_core.foundation.errors import MDFError, emit
+from mdf_core.foundation.paths import is_evidence_lock
 from mdf_core.lifecycle.delivery_state import locate, safe, split_objectives_steps
 from mdf_core.workspace.gitutil import repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
@@ -20,7 +21,7 @@ def classify(path):
     if path == "GLOSSARY.md" or (path.endswith(".md") and path.startswith(("docs/user-guide/", "docs/system/"))):
         return "fact"
     name = path.rsplit("/", 1)[-1]
-    if (name in MATERIAL_NAMES or path.startswith(("changes/", "docs/")) or ("/" not in path and name.endswith(".md"))):
+    if (is_evidence_lock(path) or name in MATERIAL_NAMES or path.startswith(("changes/", "docs/")) or ("/" not in path and name.endswith(".md"))):
         return "material"
     return "code"
 

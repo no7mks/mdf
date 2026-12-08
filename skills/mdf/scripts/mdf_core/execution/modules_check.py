@@ -43,7 +43,9 @@ def validate_modules(
     except MDFError as exc:
         add_finding(findings, "modules.invalid", str(exc), MODULES_PATH)
         return None
-    tracked = _tracked_relpaths(repo) if paths is None or path in paths else []
+    tracked = []
+    if paths is None or path in paths:
+        tracked = [name.replace("\\", "/") for name in sorted(scan.tracked)] if scan else _tracked_relpaths(repo)
     playbook_suites, playbook_errors = _validate_playbooks(repo, config, findings, paths=paths)
     for module in config.modules.values():
         if paths is None or path in paths:

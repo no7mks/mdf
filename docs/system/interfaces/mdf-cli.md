@@ -84,6 +84,7 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 | `merge-no-ff` | 在当前分支 no-ff 合并指定提交 | [仓库写入命令](mdf-cli-write.md) |
 | `init` | 初始化写入 | [仓库写入命令](mdf-cli-write.md) |
 | `validate` | 确定性校验 | [只读命令](mdf-cli-inspect.md) |
+| `evidence-lock` | 记录复核、清理失效条目与解决冲突 | [仓库写入命令](mdf-cli-write.md) |
 | `fact-audit-report-check` | 独立事实 report 校验 | [只读命令](mdf-cli-inspect.md) |
 | `fact-audit` | 确定性审计与独立 commit context | [只读命令](mdf-cli-inspect.md) |
 | `make-id` | 对象 ID | [只读命令](mdf-cli-inspect.md) |

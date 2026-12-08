@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.foundation.paths import path_stays_in_repo
+from mdf_core.foundation.paths import is_evidence_lock, path_stays_in_repo
 from mdf_core.execution.verification import DEFAULT_BUDGETS, ENTRIES, NAME_RE, RESERVED, SUITES, Verification
 from mdf_core.foundation.yamlutil import parse_yaml
 
@@ -115,6 +115,8 @@ class ModulesConfig:
         hit: set[str] = set()
         for raw in paths:
             rel = raw.replace("\\", "/")
+            if is_evidence_lock(rel):
+                continue
             for module in self.modules.values():
                 if path_ignored(rel, module):
                     continue
@@ -140,9 +142,11 @@ class ModulesConfig:
         return sorted(found)
 
     def owns(self, rel: str) -> bool:
-        return any(match(rel, pattern) for module in self.modules.values() for pattern in module.sourceset)
+        return not is_evidence_lock(rel) and any(match(rel, pattern) for module in self.modules.values() for pattern in module.sourceset)
 
     def is_ignored(self, rel: str) -> bool:
+        if is_evidence_lock(rel):
+            return False
         owners = [m for m in self.modules.values() if any(match(rel, p) for p in m.sourceset)]
         return bool(owners) and all(path_ignored(rel, m) for m in owners)
 

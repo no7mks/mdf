@@ -9,9 +9,17 @@ def review_document(path):
             or suffix == '.json' and path.startswith('changes/'))
 
 
-def selected_diff(repo, base, head, selected):
+def selected_diff(repo, base, head, selected, *, changed=None):
+    if not selected:
+        return ''
+    paths = [':(literal)' + p for p in selected]
+    if changed is not None and len(selected) * 2 > len(changed):
+        # 文件与目录互换时，排除旧文件也会排除同名新目录的内容。
+        excluded = changed.difference(selected)
+        if not any(parent.as_posix() in changed for path in changed for parent in PurePosixPath(path).parents):
+            paths = [':(exclude,literal)' + p for p in sorted(excluded)]
     return git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', base, *([head] if head else []),
-               '--', *(':(literal)' + p for p in selected)).stdout if selected else ''
+               '--', *paths).stdout
 
 
 def review_changes(repo, base, head, config):

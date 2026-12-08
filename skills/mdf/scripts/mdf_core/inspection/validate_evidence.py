@@ -1,4 +1,5 @@
 import os
+import posixpath
 from functools import partial
 from pathlib import Path
 from typing import Any, Iterable
@@ -14,7 +15,8 @@ from mdf_core.foundation.constants import (
 )
 from mdf_core.foundation.errors import Finding, MDFError, add_finding
 from mdf_core.workspace.gitutil import GitPathIndex
-from mdf_core.foundation.paths import path_stays_in_repo, relative
+from mdf_core.inspection.evidence_lock import verified
+from mdf_core.foundation.paths import EVIDENCE_LOCK, path_stays_in_repo, relative
 from mdf_core.foundation.progress import (
     progress, progress_items, register_progress_groups, report_progress, skip_progress_group,
 )
@@ -62,7 +64,7 @@ def fact_documents(repo: Path) -> Iterable[Path]:
     return sorted(found)
 
 
-RECORD_FILES = (".mdf/manifest.yaml", "CHANGELOG.md", "docs/JOTS.md")
+RECORD_FILES = (EVIDENCE_LOCK, ".mdf/manifest.yaml", "CHANGELOG.md", "docs/JOTS.md")
 RECORD_DIRS = ("changes/", "docs/proposals/", "docs/bugs/")
 
 
@@ -89,9 +91,20 @@ def validate_evidence(
             documents = all_documents
     # 小范围继续按需查询；较多页面共享一次有限 history 预取。
     index = GitPathIndex(repo, batch_history=check_staleness and len(documents) >= 8)
+
     def tracked(path):
         return path.relative_to(repo).as_posix() in scan.tracked_with_dirs if scan else index.tracked(path)
 
+    if check_staleness and len(documents) >= 8 and scan:
+        from mdf_core.inspection.scan_context import dependencies
+        names = {scan.name(doc) for doc in documents}
+        for doc in documents:
+            try:
+                names.update(dependencies(scan.frontmatter(doc)[0]))
+            except MDFError:
+                continue
+        index.prefetch(names)
+    reviewed = verified(repo, findings, index, tracked, check_staleness, scan.original_staged if scan else set())
     register_progress_groups(
         [f"evidence：{relative(repo, doc)}" for doc in documents], reason="文档扫描完成",
     )
@@ -187,6 +200,9 @@ def validate_evidence(
                     rel,
                 )
                 continue
+            if posixpath.normpath(evidence_path) == EVIDENCE_LOCK:
+                add_finding(findings, "evidence.record", "复核记录不能作为 evidence", rel)
+                continue
             if not exists(candidate):
                 add_finding(
                     findings,
@@ -223,6 +239,8 @@ def validate_evidence(
                     f"Evidence requires revalidation: {evidence_path}",
                     rel,
                 )
+            elif doc_tracked and (rel, candidate.relative_to(repo).as_posix()) in reviewed and not index.dirty(doc):
+                continue
             elif evidence_commit is not None and index.commit_is_after(
                 evidence_commit, doc_commit
             ):
