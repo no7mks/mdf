@@ -1,0 +1,95 @@
+# 本机 Hub
+
+前提为同机、同一 OS 用户、互信会话。无跨机认证或进程沙箱。
+主仓库 `.mdf/tmp/hub/` 供全部 worktree 共用。单份 `state.json` 决定授权，目录和孤立结果均不授予执行权。
+
+## 决策树
+
+```text
+┌──────────────────────┐
+│ 1 Dispatch           │
+└──────────┬───────────┘
+           ├──── 未获授权 ────→ [停止]
+           ▼ 已授权
+┌──────────────────────┐
+│ 2 Accept             │
+└──────────┬───────────┘
+           ├──── 完成 ────→ [返回]
+           └──── 中断 ────→ [保留现场]
+```
+
+## 工作流（唯一执行契约）
+
+| # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Dispatch | 脚本 | 核对在途并登记资源 | 授权与输入摘要 | 2 | 保留现场 |
+| 2 | Accept | 约束 | 等待交卷，核对阶段证据并释放 | 回执与阶段证据 | 结束 | 按中断规则续办 |
+
+## 选人和续办
+
+命令统一使用 `python3 -B "$MDF_ROOT/scripts/mdf.py" hub <action> --repo "$OWNER"`。
+外部会话按 [Worker](worker.md) 等待。裸 Agent 可直接运行 claim 并按返回的 shared 和 local 执行。
+
+1. 进入 deliver、独立 intent 或单路续办时，先用 `status` 查占用，`workers [--delivery <slug>]` 查在线声明。
+   有在途先找回 task_id 和 attempt，不重派。没有外部 Worker 且未强制外部时，沿用原生人选、流程和账本。
+2. 先按原 intent 决定实际人数、模型和范围。普通增量沿用冻结人数。指定单人增量覆盖本轮全部路径。
+   只给每槽自己的输入，禁止复制兄弟 reviewer 或 best-of-n 的上下文、正文和报告。
+3. 每个 reviewer、qa、dev 和原生 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
+   仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。queued 只等待。找回旧任务时按其状态续办。
+4. `--external reviewer,qa` 或 `--external all` 强制相应可外派槽等待。逐槽拆成匹配的单个参数。
+   无对应槽位、模型不符或与 `--no-external` 同时指定则停止。后者只给新任务选原生，不能绕过已有占用。
+5. 未启用角色树的 owner 开发、design 与 Baseline 沿用原 intent。不得在 Hub 占用的树上穿插写入。
+   交付实例在启动时分配唯一值，续办复用。同 slug 重开使用新值。
+
+## 派发输入
+
+```bash
+python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
+  --kind code-review --slot reviewer-1 --payload-file "$INPUT" --external reviewer
+```
+
+输入为 UTF-8 JSON 对象。放在 checkout 外或已忽略的临时目录。所有字段都计入 input_digest。
+
+| 字段 | 内容 |
+| --- | --- |
+| delivery_slug、instance、round | 交付名、交付实例和本轮标识，均为非空字符串 |
+| instructions | 本槽完整任务、操作顺序、限制、验收要求和报告格式 |
+| design_commit | qa/dev 固定设计 SHA，省略时取当前 owner HEAD |
+| left、head、scope、patch | reviewer 的完整左端 SHA、当前 HEAD、本槽范围和实际 patch 正文 |
+| rules、lint、measurements、previous | 规则原文对象、lint、测量与上轮问题。无适用项给空列表 |
+| reviewers、single_incremental | 无 roster 时的实际人数、是否指定单人增量。指定时 scope 为 full |
+
+`kind/slot` 还可用 `write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
+规则指纹沿用审查协议版本语义。输入另含 HEAD、index、tracked 和未忽略 untracked 内容摘要。
+修改输入时先处理原授权，再开新轮。
+
+## 交接
+
+原生执行者使用 worker_id 为 native，和外部执行者遵循同一交接。Worker 参数为
+`--task <id> --attempt <N> --worker-id <id>`。owner 侧 release 和 pause 省略 worker-id。
+
+1. qa/dev 派发及开工先核身份。在首次合入前调用 `prepare`，仅合入返回的固定 owner SHA。
+   合入后调用 `prepared`，核对设计基线和 owner 祖先关系，再执行原 intent。
+2. `submit --status done --result-file -` 从 stdin 读 JSON。也可用本任务目录下 `staging/` 的文件。
+   写入者加 `--output-sha <实际 HEAD>`。交卷后保持占用，原样重交才幂等。
+3. owner 用 `wait --task <id> [--task <id> ...] [--timeout 3600]` 阻塞等报告。
+   审查按原契约复核范围和静态证据。写入核对 objectives、测试和交接 SHA，多路由 owner 汇总勾选。
+4. 验收后 `release --task <id> --attempt <N>`。reviewer 复核内容快照，qa/dev 再核设计与 handoff。
+   全部只读槽释放后才能修复。回执不代替阶段验收、code-review.md 或验证报告。
+5. converge 在 PR squash 前登记整组写权。用 `delivery roster-join --hub-task <id> --hub-attempt <N>` 合入。
+   squash 计划附 `hub_task` 和整数 `hub_attempt`，使用同一授权。
+   续办沿用同组。仅接受已验证、tree 相同的 PR squash。其余漂移停止，保留现场。完成原验收后交卷并释放。
+
+## 中断
+
+- wait 遇 blocked、failed、暂停确认或超时即返回各路状态、待完成 ID 和剩余秒数。
+  heartbeat 不续期。`wait --renew` 只重置已标记 timed_out 的任务预算。全部未超时时返回 invalid_arguments。共同决策先逐路 pause，等写入者确认 paused。
+- `resume --task <id> --expected-attempt <N> --reason <决议>` 把占用直接交给原执行者的新轮次。
+  验收打回最多两轮。换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
+- 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仍返回原回执。已开工超时仍保留占用，确认停写后才可释放或转交。
+- 失败、超时或预检不通过时，显式外派先阻塞询问。确认后用 `fallback` 加 resume 的参数和 `--confirm`。
+  已开工写入仍须 `--confirm-stopped`。派发带 `--yolo` 时 reviewer 可直接 fallback，由主 Agent 补审。
+  在最终报告与 code-review.md 明示 fallback 的槽位和原因。
+- `status` 返回 active 任务、native 命令占用和 pins 交接记录。native 的 running 表示进程锁是否仍被持有。
+- 原生命令中断后可重试原命令。若放弃续办，确认相关子进程也已停写，再用 `recover-native --key <key> --confirm-stopped` 释放占用。
+- `gc` 清理终结满 7 天且未被交接引用的任务，以及超过 7 天的离线 Worker 声明和空闲锁文件。状态损坏时停止，不得重建空记录。

@@ -4,6 +4,11 @@
 
 Mars Development Flow；面向 Git 仓库的版本化文档与交付流程。
 
+## Hub 与 Worker
+
+Hub 是同一 clone 的本地任务协调目录。Worker 是另一会话中接受某个槽位的执行者。
+`worker_id` 标识会话，`attempt` 标识一次执行授权。交卷后由 owner 按 MDF 证据验收。
+
 ## PR mode 与 CI reviewer
 
 PR mode 使用独立 pr intent 经 GitHub Pull Request 或 GitLab Merge Request 合并，再由 close-out 续办。

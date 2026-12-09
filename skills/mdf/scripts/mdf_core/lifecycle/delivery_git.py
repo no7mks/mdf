@@ -13,7 +13,7 @@ from mdf_core.workspace.gitutil import current_branch, ensure_clean, worktree_ma
 from mdf_core.lifecycle.roster import merge_branches, role_branches
 
 
-def roster_join(repo, root, data, approval, qa_branch=None, dev_branch=None):
+def roster_join(repo, root, data, approval, qa_branch=None, dev_branch=None, *, expected=None):
     ensure_clean(repo)
     current = committed_design(repo, root, data)
     if current_branch(repo) != data["branch"]:
@@ -46,7 +46,7 @@ def roster_join(repo, root, data, approval, qa_branch=None, dev_branch=None):
             if not ref.returncode and ref.stdout.strip() != head:
                 raise MDFError("角色分支在 roster-join 后变化",
                                code="stale_roster_join")
-        return cleanup(repo, expected_names)
+        return cleanup(repo, expected_names, receipt["branches"])
     worktrees = worktree_map(repo)
     for branch in expected_names:
         if git(repo, "show-ref", "--verify", f"refs/heads/{branch}",
@@ -79,16 +79,16 @@ def roster_join(repo, root, data, approval, qa_branch=None, dev_branch=None):
     for branch in merged:
         require_ready(worktrees[branch])
     for branch in qa_merged:
-        merge_role(repo, root, branch)
+        merge_role(repo, root, branch, expected)
     # 多路 qa 的 write-tests 记录冲突时只保留第一路；converge 以合并后的测试为基线。
     tests = fingerprints(repo, root, data)["tests"]
     for branch in dev_merged:
-        merge_role(repo, root, branch)
+        merge_role(repo, root, branch, expected)
     receipt = {
         "design": current["design"],
         "tests": tests,
         "merged": merged,
-        "branches": {
+        "branches": expected or {
             branch: git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
             for branch in expected_names
         },
@@ -96,17 +96,20 @@ def roster_join(repo, root, data, approval, qa_branch=None, dev_branch=None):
     write_json(receipt_path, receipt)
     git(repo, "add", "--", str(receipt_path.relative_to(repo)))
     git(repo, "commit", "-m", "chore(delivery): 固定 roster-join 收据")
-    return cleanup(repo, expected_names)
+    return cleanup(repo, expected_names, receipt["branches"])
 
 
-def merge_role(repo, root, branch):
+def merge_role(repo, root, branch, expected=None):
     from mdf_core.workspace.squash import require_ready
     require_ready(repo)
     require_ready(repo, branch)
+    if expected:
+        from mdf_core.hub.join import verify_tip
+        verify_tip(repo, branch, expected[branch])
     if not git(repo, "merge-base", "--is-ancestor", branch, "HEAD",
                 check=False).returncode:
         return
-    result = git(repo, "merge", "--no-ff", "--no-commit", branch, check=False)
+    result = git(repo, "merge", "--no-ff", "--no-commit", expected[branch] if expected else branch, check=False)
     if result.returncode:
         unmerged = git(repo, "diff", "--name-only", "--diff-filter=U"
                        ).stdout.splitlines()
@@ -123,13 +126,16 @@ def merge_role(repo, root, branch):
     git(repo, "commit", "-m", f"chore(delivery): roster-join {branch}")
 
 
-def cleanup(repo, branches):
+def cleanup(repo, branches, tips):
+    from mdf_core.hub.join import verify_tip
     worktrees = worktree_map(repo)
     for branch in branches:
         if branch in worktrees:
             ensure_clean(worktrees[branch])
+            verify_tip(repo, branch, tips[branch])
             git(repo, "worktree", "remove", str(worktrees[branch]))
         if not git(repo, "show-ref", "--verify", f"refs/heads/{branch}",
                    check=False).returncode:
+            verify_tip(repo, branch, tips[branch])
             git(repo, "branch", "-D", branch)
     return {"joined": list(branches)}

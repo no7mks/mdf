@@ -1,5 +1,7 @@
 # 收敛（Converge）
 
+按 [Hub](hub.md) 先取得 owner 和全部角色的写权，再派发原生执行者。整组授权覆盖 squash、合入与清理续办。
+
 核对 objectives **前置**已勾，跑 **verify smart** 修到达成，再自勾 converge。
 ❌ 此处的「验」不是 verify branch。
 ❌ 不以 `gates/converge.json` 为完成条件或进度账本。

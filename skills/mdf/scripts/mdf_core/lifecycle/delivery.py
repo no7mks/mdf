@@ -222,10 +222,12 @@ def command_delivery(args):
         result = complete_stage(repo, root, data, args.stage)
     elif args.action == "roster-join":
         from mdf_core.lifecycle.delivery_git import roster_join
-        result = roster_join(
-            repo, root, data, args.test_approval,
-            getattr(args, "qa_branch", None), getattr(args, "dev_branch", None),
-        )
+        from mdf_core.hub.join import join_guard
+        with join_guard(repo, root, data, args.hub_task, args.hub_attempt) as expected:
+            result = roster_join(
+                repo, root, data, args.test_approval,
+                getattr(args, "qa_branch", None), getattr(args, "dev_branch", None), expected=expected,
+            )
     else:
         from mdf_core.workspace.gitutil import worktree_map
         trees = worktree_map(repo)

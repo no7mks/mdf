@@ -32,6 +32,7 @@ def test_mdf_is_the_only_public_skill_and_dispatches_commands() -> None:
         "next？",
         "next [--depth N]",
         "deliver [<target>] [--until <intent>] [--yolo]",
+        "worker <slot|role>",
         "start",
         "adhoc [<工作描述>]",
         "jot",

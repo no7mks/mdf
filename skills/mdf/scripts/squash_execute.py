@@ -14,7 +14,8 @@ from mdf_core.workspace.gitutil import branch_details
 
 def execute(repo: Path, plan: dict, verify_only: bool, trace: list) -> dict:
     from mdf_core.lifecycle.pull_finish import finish_lock
-    with finish_lock(repo):
+    from mdf_core.hub.join import squash_guard
+    with finish_lock(repo), squash_guard(repo, plan):
         return execute_plan(repo, plan, verify_only, trace)
 
 

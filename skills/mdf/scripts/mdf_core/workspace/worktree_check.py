@@ -19,6 +19,10 @@ def common_dir(repo):
 
 
 def command_worktree_check(args):
+    emit({"ok": True, "operation": "worktree-check", "result": check_worktree(args)})
+
+
+def check_worktree(args):
     repo, owner = repo_path(args.repo), repo_path(args.owner)
     require_git_root(repo)
     require_git_root(owner)
@@ -66,4 +70,4 @@ def command_worktree_check(args):
             result["head"] = git(repo, "rev-parse", "HEAD").stdout.strip()
     elif args.handoff:
         raise MDFError("交接需要固定设计提交", code="missing_design_commit")
-    emit({"ok": True, "operation": "worktree-check", "result": result})
+    return result

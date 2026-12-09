@@ -1,5 +1,7 @@
 # Deliver
 
+每次派发或续办 qa、dev、reviewer 与 converge 前执行 [Hub](hub.md)。外部 Worker 占用对应 subagent 名额。
+
 github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 merge](merge.md)，目标是冻结的维护线。
 
 ## 决策树

@@ -1,0 +1,165 @@
+"""生成可传输输入与本机绑定，分阶段核对真实 Git 现场。"""
+import os
+import re
+import stat
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+from mdf_core.lifecycle.delivery_state import git, locate, split_objectives_steps
+from mdf_core.lifecycle.roster import role_branch, role_branches, read_roster_config, roster_config_key
+from mdf_core.reviewing.context import rules_fingerprint
+from mdf_core.workspace.gitutil import branch_details, current_branch, worktree_map, require_git_root, unreleased_slug
+from mdf_core.workspace.worktree_check import common_dir, check_worktree
+from .store import canonical, digest, encode, require
+
+ROLES = {"code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge"}
+
+
+def head(repo):
+    return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def identity(path):
+    info = canonical(path).stat()
+    return [info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", 0)]
+
+
+def snapshot(repo):
+    def output(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", *args], cwd=repo)
+
+    index = output("ls-files", "--stage", "-z")
+    files = output("ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    entries = []
+    for name in sorted(set(files.split(b"\0")) - {b""}):
+        path = repo / os.fsdecode(name)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            entries.append([name.hex(), None])
+            continue
+        if stat.S_ISLNK(mode):
+            raw = os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(mode):
+            raw = path.read_bytes()
+        elif stat.S_ISDIR(mode):
+            raw = output("status", "--porcelain", "--", os.fsdecode(name))
+        else:
+            require(False, f"无法检查特殊文件：{path}")
+        entries.append([name.hex(), mode, digest(raw)])
+    return digest(encode([head(repo), digest(index), entries]))
+
+
+def check_role(task, *, design=False, output=None):
+    local = task["local"]
+    return check_worktree(SimpleNamespace(
+        repo=local["target"], owner=local["owner"], role=task["role"], index=task["index"],
+        expected_head=output, design_commit=task["design_commit"] if design else None, handoff=bool(output),
+    ))
+
+
+def binding(task):
+    local = task["local"]
+    owner, target = canonical(local["owner"]), canonical(local["target"])
+    for path, branch, stamp in ((owner, local["owner_branch"], local["identity"]),
+                                (target, local["branch"], local["target_identity"])):
+        require_git_root(path)
+        require(identity(path) == stamp and current_branch(path) == branch
+                and str(common_dir(path)) == local["git_common_dir"], "worktree 绑定已变化", "hub_path")
+    return owner, target
+
+
+def preflight(task):
+    owner, target = binding(task)
+    require(head(owner) == task["input_sha"] and snapshot(owner) == task["snapshot"],
+            "owner 输入已变化", "stale_head")
+    if task["role"] in ("qa", "dev"):
+        check_role(task)
+        require(snapshot(target) == task["target_snapshot"], "角色输入已变化")
+
+
+def handoff(task, output):
+    owner, target = binding(task)
+    require(head(target) == output, "output_sha 与当前 HEAD 不一致", "stale_head")
+    if task["role"] in ("qa", "dev"):
+        require(task.get("prepared"), "缺少合入后的设计核验")
+        check_role(task, design=True, output=output)
+        root, data = locate(target)
+        steps = split_objectives_steps((root / "objectives.md").read_text())[1]
+        if data["roster"][task["role"]] == 1:
+            require(re.search(r"(?m)^[-*]\s+\[[xX]\]\s+" + task["kind"] + r"(?![\w-])", steps),
+                    "objectives 未勾选本阶段", "missing_objectives")
+    elif task["role"] == "converge" and task["local"]["roles"]:
+        require(task.get("joined"), "尚未完成 roster-join")
+
+
+def assemble(repo, kind, slot, payload):
+    role = ROLES[kind]
+    match = re.fullmatch(rf"{role}(?:-([1-9][0-9]*))?", slot)
+    require(match, "槽位与阶段不匹配", "invalid_roster")
+    index = int(match[1] or 1)
+    branch = current_branch(repo)
+    trees = worktree_map(repo)
+    require(trees.get(branch) == repo, "缺少 owner worktree")
+    slug = payload["delivery_slug"]
+    require(isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug), "非法交付名")
+    require(all(isinstance(payload.get(k), str) and payload[k].strip() for k in ("instance", "round", "instructions")),
+            "需要交付实例、轮次和本槽执行说明", "invalid_arguments")
+    roster = None
+    details = branch_details(branch)
+    if details["kind"] in {"feature", "bugfix", "adhoc", "release", "hotfix"}:
+        require(slug == unreleased_slug(details), "交付名与 owner 分支不符")
+    if (repo / "changes/unreleased" / slug / "delivery.json").exists() or role != "reviewer":
+        _, data = locate(repo)
+        require(data["branch"] == branch and data["slug"] == slug, "owner 交付不匹配")
+        roster = data["roster"]
+    elif git(repo, "config", "--get", roster_config_key(branch), check=False).returncode == 0:
+        roster = read_roster_config(repo, branch)
+    count = 1
+    if role == "reviewer":
+        count = roster["reviewers"] if roster else payload.get("reviewers", 1)
+        if payload.get("single_incremental"):
+            count = 1
+            require(payload.get("scope") == "full", "指定单人增量必须覆盖本轮全范围")
+    elif role != "converge":
+        count = roster[role]
+    require(type(count) is int and index <= count, "槽位超出本轮人数", "invalid_roster")
+    model = (roster or {}).get("models", {}).get(kind)
+    require(not model or payload.get("model", model) == model, "模型与冻结 roster 不符", "invalid_roster")
+    if "model" in payload:
+        require(isinstance(payload["model"], str) and payload["model"].strip(), "非法模型名称")
+    owner_sha = head(repo)
+    target_branch = role_branch(role, branch, index) if role in ("dev", "qa") else branch
+    names = role_branches(branch, roster) if role == "converge" else []
+    require(all(b in trees for b in [target_branch, *names]), "缺少角色 worktree")
+    target = canonical(trees[target_branch])
+    roles = {b: str(canonical(trees[b])) for b in names}
+    local = dict(owner=str(repo), target=str(target), branch=target_branch, owner_branch=branch,
+                 git_common_dir=str(common_dir(repo)), identity=identity(repo), target_identity=identity(target),
+                 MDF_ROOT=str(Path(__file__).resolve().parents[3]), roles=roles)
+    rules = payload.get("rules", {})
+    require(isinstance(rules, dict), "rules 必须是对象")
+    patch = payload.get("patch", "")
+    require(isinstance(patch, str), "patch 必须为本槽正文")
+    if role == "reviewer":
+        require("patch" in payload and rules and payload.get("scope"), "审查缺少 patch、规则或范围")
+        left = payload["left"]
+        require(re.fullmatch("[0-9a-f]{40,64}", left)
+                and git(repo, "rev-parse", "--verify", left + "^{commit}").stdout.strip() == left, "无效 left")
+        require(payload.get("head", owner_sha) == owner_sha, "审查 HEAD 已变化")
+    source = git(repo, "remote", "get-url", "origin", check=False).stdout.strip()
+    shared = dict(source=digest((source or local["git_common_dir"]).encode()), delivery_slug=slug,
+                  instance=payload["instance"], round=payload["round"], input_sha=owner_sha, head=owner_sha,
+                  left=payload.get("left"), design_commit=payload.get("design_commit", owner_sha),
+                  kind=kind, role=role, index=index, slot=f"{role}-{index}", model=model or payload.get("model"),
+                  snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
+    if target != repo:
+        shared["target_snapshot"] = snapshot(target)
+        check_role({**shared, "local": local})
+        require(re.fullmatch("[0-9a-f]{40,64}", shared["design_commit"])
+                and not git(repo, "merge-base", "--is-ancestor", shared["design_commit"], owner_sha, check=False).returncode,
+                "设计基线不在 owner 历史")
+    shared["input_digest"] = digest(encode([shared, payload]))
+    return dict(**shared, local=local, read_set=[str(repo)] if role != "converge" else [],
+                write_set=[] if role == "reviewer" else [str(target), *roles.values()])

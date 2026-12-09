@@ -11,6 +11,9 @@
 
 ## 调用约定
 
+同机 [Hub](../../../skills/mdf/references/hub.md) 的 `hub` 子命令在解析参数前绕过 RunLog。
+`hub claim` 空闲或等待超时无 stdout。接单时返回本槽输入和本机执行绑定。
+
 ```bash
 python3 skills/mdf/scripts/mdf.py <command> [options]
 ```
@@ -34,7 +37,7 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
   - 长验证（`verify`、`release-closeout`）期间 stderr 可含进度行与子进程原文。
   - 解析失败时取 stderr 最后一行 JSON；失败细节也可读落盘证据中的
     `stdout_tail` / `stderr_tail`。
-- 调用日志：
+- 调用日志（hub 除外）：
   - 每次调用在主仓库 `.mdf/logs/<时间戳>-<命令>/` 写日志；参数错误也记录。
   内容为 `stdout.log`、`stderr.log` 与 `meta.json`（argv、cwd、退出码、用时、`tool_revision`、`mdf_root`）。
   - 尚无 `.mdf/` 或主仓库日志目录不可写时回退到 `MDF_LOG_DIR`，未设时为 `~/.mdf/logs/`。
@@ -122,6 +125,7 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 | `detach` | 移除仓内 Skill 副本 | [仓库写入命令](mdf-cli-write.md) |
 | `contract-switch` | 只改 schema_version 一行 | [仓库写入命令](mdf-cli-write.md) |
 | `integrate` | 联调 inbox 与可选 HTTP | [交付阶段与验证](mdf-cli-delivery.md) |
+| `hub` | 本机 Worker 派发、交卷、占用查询与恢复 | [Hub](../../../skills/mdf/references/hub.md) |
 
 ## 与 intent 的关系
 

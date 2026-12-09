@@ -19,6 +19,8 @@
 
 ### 派发
 
+按 [Hub](hub.md) 登记本轮各槽。只读 reviewer 仅可经免日志 Hub 接单、心跳和交卷。显式外部等待及降级规则优先于下方补审。
+
 有冻结 roster 时按 roster.reviewers 与 review_strategy。close-out 集成增量轮与主链 verify 修绿轮为 1。
 
 没有 roster 时只统计 diff 行数，不输出 diff 正文。

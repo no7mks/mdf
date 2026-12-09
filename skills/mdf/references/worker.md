@@ -1,0 +1,49 @@
+# Worker
+
+`$mdf worker <slot|role> [--delivery <slug>] [--once]` 只用于本机同一 OS 用户的互信会话。
+角色是 reviewer、qa 或 dev。精确槽位写作 reviewer-1、qa-1 或 dev-2。
+
+## 决策树
+
+```text
+┌──────────────────────┐
+│ 1 Claim              │
+└──────────┬───────────┘
+           ├──── 未获授权 ────→ [停止]
+           ▼ 已授权
+┌──────────────────────┐
+│ 2 Execute            │
+└──────────┬───────────┘
+           ├──── 完成 ────→ [返回]
+           └──── 中断 ────→ [保留现场]
+```
+
+## 工作流（唯一执行契约）
+
+| # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Claim | 脚本 | 阻塞等待本槽授权 | 本轮输入 | 2 | 无任务则结束 |
+| 2 | Execute | 约束 | 按授权执行并交卷 | 交卷回执 | 单次结束，否则 1 | 停写并报告 |
+
+## 接单
+
+1. 确认 clone、Git 根和引导给出的 MDF_ROOT。为本会话生成一次 UUID 作为 worker_id，续办沿用。
+2. 运行下列命令。仅按调用传入 delivery；有模型要求时用 `--model` 如实声明当前模型。
+3. 支持完成通知的宿主在后台运行命令并结束 turn。禁止 LLM sleep 或轮询。
+   无 stdout 表示未获授权。收到 JSON 只执行本次返回的任务，不读其他任务或历史材料。
+
+```bash
+python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
+  --worker-id "$ID" --role "$ROLE" --wait
+```
+
+## 执行
+
+- 按 `result.shared.payload.instructions` 执行，固定 `shared.task_id`、`attempt`、`input_sha` 和 `input_digest`。
+  核对 `local` 的路径、分支和 Git common dir。每个 Worker 只接触本槽上下文。
+- reviewer 严格只读。只可用免日志 Hub 命令，禁止测试、编辑、提交和写入其他日志。
+- qa/dev 在目标树按 [交接步骤](hub.md#交接) 执行。每个写操作前用 heartbeat 核对授权。
+  收到 pausing 时停止所有写入，待子进程停写再用 `heartbeat --paused` 确认。旧授权失效立即停止。
+- 用 `local.submit` 参数数组，替换 worker_id、status 和适用的 SHA。从 stdin 交 JSON 报告。
+  done 表示完成本槽，blocked 报待决事项，failed 报失败原因。失败或阻塞可省略 output-sha。
+- `--once` 交卷后结束。否则用同一 ID 再次阻塞接单。宿主无法隔离任务上下文时只接一单。

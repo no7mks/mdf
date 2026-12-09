@@ -1,5 +1,7 @@
 # Write Tests
 
+独立调用与续办也先执行 [Hub](hub.md) 的占用检查。qa 在授权的角色 worktree 内执行下列步骤。
+
 ## 决策树
 
 ```text

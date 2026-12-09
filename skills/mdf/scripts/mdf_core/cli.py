@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Mars Development Flow deterministic core"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+    from mdf_core.hub.commands import register
+    register(subparsers)
 
     from mdf_core.documents.bug_close import command_bug_close
 
@@ -311,6 +313,8 @@ def build_parser() -> argparse.ArgumentParser:
     delivery.add_argument("--test-approval")
     delivery.add_argument("--qa-branch")
     delivery.add_argument("--dev-branch")
+    delivery.add_argument("--hub-task")
+    delivery.add_argument("--hub-attempt", type=int)
     add_strategy_arguments(delivery)
     delivery.set_defaults(func=command_delivery)
 
@@ -559,15 +563,16 @@ def _drift(args) -> None:
         print(hint, file=sys.stderr)
 
 
-def _run(argv: list[str], log: RunLog) -> int:
+def _run(argv: list[str], log: RunLog | None) -> int:
     try:
         args = build_parser().parse_args(argv)
     except SystemExit as exc:
         if exc.code == 2 and argv and argv[0] in {"check", "validate", "fact-audit"}:
             return _failure("invalid_arguments", "命令参数无效", None, log)
         raise
-    args.log_path = log.path
-    _drift(args)
+    if log is not None:
+        args.log_path = log.path
+        _drift(args)
     try:
         args.func(args)
         return 0
@@ -583,6 +588,8 @@ def _run(argv: list[str], log: RunLog) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["hub"]:
+        return _run(argv, None)
     try:
         log = RunLog(argv)
     except MDFError as exc:

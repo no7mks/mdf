@@ -1,0 +1,185 @@
+"""本机 Transport 在同一事务中完成 claim_intent 和 grant。"""
+import time
+import uuid
+from contextlib import ExitStack
+
+from mdf_core.foundation.errors import MDFError
+from mdf_core.foundation.waiting import file_lock, duration, save_wait
+from .envelope import assemble, identity, preflight
+from .store import canonical, compatible, current, digest, encode, identifier, publish, read, require, task_dir, transaction
+
+
+def workers(root, delivery=None):
+    online = []
+    for path in canonical(root / "workers").glob("*.json"):
+        try:
+            with file_lock(canonical(path.with_suffix(".lock")), "在线", "online"):
+                continue
+        except MDFError as exc:
+            if exc.code != "online":
+                raise
+        item = read(path)
+        if not delivery or item["delivery"] in (None, delivery):
+            online.append(item)
+    return online
+
+
+def same_round(a, b):
+    return all(a[k] == b[k] for k in ("instance", "delivery_slug", "kind", "round")) and (
+        a["local"]["identity"] == b["local"]["identity"])
+
+
+def records(state):
+    return [*state["active"].values(), *state["history"].values()]
+
+
+def candidates(state, task, pool):
+    choices = []
+    for w in pool:
+        wid = w["worker_id"]
+        if w["role"] not in (task["slot"], task["role"]) or w["delivery"] not in (None, task["delivery_slug"]):
+            continue
+        if task.get("excluded") == wid or (task.get("reserved") and task["reserved"] != wid):
+            continue
+        if any(t["worker_id"] == wid and t["status"] in ("active", "pausing", "paused", "timed_out")
+               for t in state["active"].values()):
+            continue
+        if any(same_round(t, task) and t["slot"] != task["slot"] and wid in t["workers"] for t in records(state)):
+            continue
+        choices.append(w)
+    return sorted(choices, key=lambda w: (w["role"] != task["slot"], w["worker_id"]))
+
+
+def select(state, task, pool, strict=False):
+    eligible = candidates(state, task, pool)
+    matching = [w for w in eligible if not task["model"] or task["model"] == w["model"]]
+    require(not strict or not eligible or matching, "在线 Worker 模型不匹配", "invalid_roster")
+    return matching[0]["worker_id"] if matching else None
+
+
+def grant(task, attempt, worker_id, input_sha, input_digest):
+    require(task["status"] == "queued" and task["attempt"] == attempt and task["input_sha"] == input_sha
+            and task["input_digest"] == input_digest, "授权已变化")
+    task.update(worker_id=worker_id, status="active", heartbeat=time.time())
+    if worker_id not in task["workers"]:
+        task["workers"].append(worker_id)
+
+
+def write_envelope(root, task, payload):
+    key = task["task_id"]
+    directory = task_dir(root, key)
+    shared = {k: task[k] for k in (
+        "task_id", "attempt", "source", "delivery_slug", "instance", "round", "input_sha", "head", "left",
+        "design_commit", "kind", "role", "index", "slot", "model", "snapshot", "rules_fingerprint",
+        "patch_sha256", "input_digest",
+    )}
+    local = task["local"]
+    submit = ["python3", local["MDF_ROOT"] + "/scripts/mdf.py", "hub", "submit", "--repo", local["target"],
+              "--task", key, "--attempt", str(task["attempt"]), "--worker-id", "<worker_id>",
+              "--status", "<done|blocked|failed>", "--result-file", "-"]
+    if task["write_set"]:
+        submit.extend(["--output-sha", "<HEAD>"])
+    envelope = dict(shared={**shared, "payload": payload}, local={**local, "submit": submit})
+    path = canonical(directory / "task.json")
+    raw = encode(envelope)
+    publish(directory / f"input-{task['attempt']}-{digest(raw)}.json", raw)
+    canonical(path.with_suffix(".tmp"))
+    save_wait(path, envelope)
+    task["envelope_hash"] = digest(raw)
+
+
+def envelope(root, task):
+    directory = task_dir(root, task["task_id"])
+    path = directory / f"input-{task['attempt']}-{task['envelope_hash']}.json"
+    value = read(path)
+    require(digest(encode(value)) == task["envelope_hash"], "任务输入损坏", "hub_corrupt")
+    return value
+
+
+def dispatch(root, repo, args, payload):
+    with transaction(root) as state:
+        epoch = state["generation"]
+    task = assemble(repo, args.kind, args.slot, payload)
+    external = args.external.split(",") if args.external else []
+    require(not external or set(external) <= {"all", task["role"], task["slot"], args.kind},
+            "外部角色与本次派发不符", "invalid_roster")
+    require(task["role"] != "converge" or not external, "converge 只支持原生执行")
+    with transaction(root) as state:
+        for old in records(state):
+            if old.get("outcome") == "cancelled":
+                continue
+            if same_round(old, task) and old["slot"] == task["slot"]:
+                require(task["input_digest"] == old["input_digest"] and task["local"] == old["local"],
+                        "本轮输入已变化，请核对在途任务或使用新轮次")
+                return dict(task=old, created=False)
+        require(epoch == state["generation"], "派发期间占用变化，请重试")
+        compatible(state, task["read_set"], task["write_set"])
+        if task["role"] == "converge":
+            task["expected"] = {}
+            task["role_identities"] = {}
+            for branch, path in task["local"]["roles"].items():
+                pin = state["pins"].get(path)
+                if pin:
+                    require(pin["identity"] == task["local"]["identity"] and pin["branch"] == branch
+                            and pin["instance"] == task["instance"] and pin["target_identity"] == identity(path),
+                            "交接身份不符")
+                    task["expected"][branch] = pin["sha"]
+                    task["role_identities"][branch] = pin["target_identity"]
+                else:
+                    require(False, f"尚未验收 {branch}")
+        task.update(task_id=uuid.uuid4().hex, attempt=1, status="queued", worker_id=None, workers=[],
+                    rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
+        online = None
+        if not args.no_external and task["role"] != "converge":
+            online = select(state, task, workers(root), strict=bool(external))
+        if not online and not external:
+            grant(task, 1, "native", task["input_sha"], task["input_digest"])
+        write_envelope(root, task, payload)
+        state["active"][task["task_id"]] = task
+        return dict(task=task, created=True)
+
+
+def claim_intent(root, state, worker):
+    online = workers(root)
+    for task in state["active"].values():
+        if task["status"] == "queued" and select(state, task, online) == worker:
+            return task
+    for task in state["active"].values():
+        if task["status"] == "queued" and task["forced"]:
+            select(state, task, [w for w in online if w["worker_id"] == worker], strict=True)
+    return None
+
+
+def claim(root, args):
+    wid = identifier(args.worker_id)
+    require(wid != "native", "native 是保留标识")
+    path = canonical(root / "workers" / (wid + ".json"))
+    end = time.monotonic() + duration(args.timeout)
+    with ExitStack() as session:
+        with transaction(root):
+            lock = canonical(path.with_suffix(".lock"))
+            session.enter_context(file_lock(lock, "Worker 已在线", "hub_busy"))
+            session.callback(lock.touch)
+            canonical(path.with_suffix(".tmp"))
+            save_wait(path, dict(worker_id=wid, role=args.role, delivery=args.delivery, model=args.model))
+        while True:
+            with transaction(root) as state:
+                task = claim_intent(root, state, wid)
+            if task:
+                try:
+                    preflight(task)
+                    value = envelope(root, task)
+                except (MDFError, OSError, ValueError) as exc:
+                    with transaction(root) as state:
+                        live = state["active"].get(task["task_id"])
+                        if live and live["attempt"] == task["attempt"] and live["status"] == "queued":
+                            live.update(status="failed", preflight_error=str(exc))
+                    raise
+                with transaction(root) as state:
+                    live = current(state, task["task_id"], task["attempt"])
+                    if live["status"] == "queued" and select(state, live, workers(root)) == wid:
+                        grant(live, task["attempt"], wid, task["input_sha"], task["input_digest"])
+                        return dict(worker_id=wid, **value)
+            if not args.wait or time.monotonic() >= end:
+                return None
+            time.sleep(min(.2, max(0, end - time.monotonic())))

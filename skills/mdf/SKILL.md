@@ -63,6 +63,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
                  ├──── next? / next？ ────────────────────────────────────→ references/tree.md
                  ├──── next [--depth N] ──────────────────────────────────→ references/next.md
                  ├──── deliver [<target>] [--until <intent>] [--yolo] ────→ references/deliver.md
+                 ├──── worker <slot|role> ────────────────────────────────→ references/worker.md
                  ├──── start ─────────────────────────────────────────────→ references/start.md
                  ├──── adhoc [<工作描述>] ────────────────────────────────→ references/adhoc.md
                  ├──── design ────────────────────────────────────────────→ references/design.md
@@ -143,6 +144,9 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - 按用户指定的 intent 路由；未指定或未知 intent 按 help 执行。
 - 同一任务的澄清、确认与续办沿用已确认的 intent 与范围，无需重复命令。
 - 已知 intent 带未知 `--` token 时停止询问。tree 的所有参数交由 CLI 解析。
+- worker 接受 `--delivery <slug>` 和 `--once`。直接按 [Worker](references/worker.md) 接单，跳过 info 和 common 的日志步骤。
+- deliver、write-tests、implement、code-review 可带互斥的 `--external <roles|all>` 或 `--no-external`。
+  派发与续办执行 [Hub](references/hub.md)。参数只影响本次选人，不写入 roster。
 
 - `next [--depth N]` 与 `tree [--depth N]` 的深度可省略。
   - `$mdf tree`、`$mdf prp tree`、`$mdf next?` 与 `$mdf next？` 执行 `references/tree.md`。

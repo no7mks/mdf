@@ -91,8 +91,10 @@
 - `$mdf clarify <议题>`：压力测试计划、决策或想法
 
 #### 交付
+- `$mdf worker <slot|role> [--delivery <slug>] [--once]`：同机等待并接单，如 `$mdf worker reviewer --once`。
 - `$mdf next [--depth N]`：续办在途；adhoc 使用六项账本，无在途时委托 tree
 - `$mdf deliver [<target>] [--until <intent>] [--yolo]`：默认推进至 close-out 完成，可显式指定截止 intent；可并行阶段强制 subagent 分别执行
+  - owner 可用 `--external reviewer,qa` 或 `--no-external` 选人，见 [Hub](hub.md)。
 - `$mdf start`（可带 `--manual`）：按 Gitflow 创建本地交付分支；始终在
   `<repo-name>-worktrees/` 下建立 worktree
 - `$mdf adhoc [<工作描述>]`：自动命名临时 worktree，按六项 objectives 完成工作并按配置收口
@@ -149,6 +151,7 @@ $mdf deliver bug-CD34 --until code-review
 $mdf deliver --stop-at close-out
 $mdf deliver --yolo
 $mdf deliver --yolo --until close-out
+$mdf worker reviewer --once
 $mdf start
 $mdf adhoc 更新配置说明
 $mdf jot
@@ -191,7 +194,7 @@ $mdf clarify 要不要把缓存放到 Redis
 - 规划：`intake`、`jot`、`jot promote`、`bug create`、`prp create`、`prp review`、`prp split`；
   `tree`、`prp tree`、`clarify`
 - 交付：`next`、`deliver`、`start`、`adhoc`、`design`、`write-tests`、`implement`、`converge`、`lint`；
-  `fix`、`bug close`、`verify`、`code-review`、`squash`、`fact update`、`fact audit`；
+  `worker`、`fix`、`bug close`、`verify`、`code-review`、`squash`、`fact update`、`fact audit`；
   `catch-up`、`consolidate`、`reconcile`、`merge`、`publish`、`sync-changelog`、`incremental-integration`、`pr`、`close-out`
 - 维护：`check`、`archive`、`fact audit`、`prettify`、`upgrade`；
   `to`、`dev-pr`、`trunk-pr`、`sync`、`integrate`、`help`
@@ -252,6 +255,8 @@ $mdf clarify 要不要把缓存放到 Redis
   - 用途：续办在途流程；无在途时委托 tree。
   - 说明：深度省略时默认 3，仅在委托 tree 时生效；一次只续办一个所选 intent。
     普通四种 kind 续办交付主线；adhoc 使用六项账本。`$mdf next?` 见 tree。
+- `$mdf worker <slot|role> [--delivery <slug>] [--once]`
+  - 用途：按 [Worker](worker.md) 在同机另一会话等待 reviewer、qa 或 dev 任务。
 - `$mdf deliver [<target>] [--until <intent>] [--yolo]`
   - 用法：`$mdf deliver`、`$mdf deliver <target>`。
     可带 `--manual`、`--until <intent>`（别名 `--stop-at`）或 `--yolo`。
