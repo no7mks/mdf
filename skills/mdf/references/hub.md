@@ -34,12 +34,15 @@
    有在途先找回 task_id 和 attempt，不重派。没有外部 Worker 且未强制外部时，沿用原生人选、流程和账本。
 2. 先按原 intent 决定实际人数、模型和范围。普通增量沿用冻结人数。指定单人增量覆盖本轮全部路径。
    只给每槽自己的输入，禁止复制兄弟 reviewer 或 best-of-n 的上下文、正文和报告。
-3. 每个 reviewer、qa、dev 和原生 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
+3. 每个 designer、baseline、reviewer、qa、dev 和 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
    仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。queued 只等待。找回旧任务时按其状态续办。
-4. `--external reviewer,qa` 或 `--external all` 强制相应可外派槽等待。逐槽拆成匹配的单个参数。
+4. `--external reviewer,qa` 或 `--external all` 强制相应可外派槽等待。逐槽传入匹配的参数。
+   显式选择一组角色时，其余槽 dispatch 用 `--auto` 恢复自动选人；省略选择则沿用 start 配置。
    无对应槽位、模型不符或与 `--no-external` 同时指定则停止。后者只给新任务选原生，不能绕过已有占用。
-5. 未启用角色树的 owner 开发、design 与 Baseline 沿用原 intent。不得在 Hub 占用的树上穿插写入。
-   交付实例在启动时分配唯一值，续办复用。同 slug 重开使用新值。
+5. start 在本机分支 config 保存交付 instance 和外派选择；独立无账本审查在 payload 自行提供 instance。
+   强制 designer 同时覆盖 baseline。后续调用的显式选择覆盖本次路由。独立 baseline Worker 优先，其次是同轮原 designer，再匹配其他 designer。
+6. 草稿只读。主 Agent 核对报告并确认方案后才派发 baseline，在 payload 提供 confirmed_design 原文。
+   配置 roster.models.design 时，主 Agent 按冻结描述选定具体模型。model_request 传描述原文，model 传解析后的宿主模型标识。Core 核对冻结描述与 Worker 声明。
 
 ## 派发输入
 
@@ -59,7 +62,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 | rules、lint、measurements、previous | 规则原文对象、lint、测量与上轮问题。无适用项给空列表 |
 | reviewers、single_incremental | 无 roster 时的实际人数、是否指定单人增量。指定时 scope 为 full |
 
-`kind/slot` 还可用 `write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
+`kind/slot` 可用 `design/designer`、`baseline/baseline`、`write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
 规则指纹沿用审查协议版本语义。输入另含 HEAD、index、tracked 和未忽略 untracked 内容摘要。
 修改输入时先处理原授权，再开新轮。
 
@@ -76,8 +79,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
    审查按原契约复核范围和静态证据。写入核对 objectives、测试和交接 SHA，多路由 owner 汇总勾选。
 4. 验收后 `release --task <id> --attempt <N>`。reviewer 复核内容快照，qa/dev 再核设计与 handoff。
    全部只读槽释放后才能修复。回执不代替阶段验收、code-review.md 或验证报告。
-5. converge 在 PR squash 前登记整组写权。用 `delivery roster-join --hub-task <id> --hub-attempt <N>` 合入。
-   squash 计划附 `hub_task` 和整数 `hub_attempt`，使用同一授权。
+5. converge 在 PR squash 前登记整组写权。用 `delivery roster-join --hub-task <id> --hub-attempt <N> --hub-worker-id <id>` 合入。
+   squash 计划附 `hub_task` 、整数 `hub_attempt` 和 `hub_worker_id`，使用同一授权。
    续办沿用同组。仅接受已验证、tree 相同的 PR squash。其余漂移停止，保留现场。完成原验收后交卷并释放。
 
 ## 中断
@@ -86,6 +89,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
   heartbeat 不续期。`wait --renew` 只重置已标记 timed_out 的任务预算。全部未超时时返回 invalid_arguments。共同决策先逐路 pause，等写入者确认 paused。
 - `resume --task <id> --expected-attempt <N> --reason <决议>` 把占用直接交给原执行者的新轮次。
   验收打回最多两轮。换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
+- reviewer/designer 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
+- converge 的 release、resume、takeover 与 fallback 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
+- 已获授权的 failed 写任务在 release、resume 前须确认子进程均停写并加 `--confirm-stopped`。
 - 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仍返回原回执。已开工超时仍保留占用，确认停写后才可释放或转交。
 - 失败、超时或预检不通过时，显式外派先阻塞询问。确认后用 `fallback` 加 resume 的参数和 `--confirm`。
   已开工写入仍须 `--confirm-stopped`。派发带 `--yolo` 时 reviewer 可直接 fallback，由主 Agent 补审。

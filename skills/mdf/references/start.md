@@ -97,6 +97,8 @@ deliver 委托时继承 `references/deliver-policy.md`；进入内部 intent 前
 
 一次只要求一个分支的类型和必要标识：
 
+- `$mdf start prp <PRP-ID> --external designer` 启动普通 feature。步骤 3 确认外派角色，步骤 4 原样转交 `--external` 或 `--no-external`。
+  后续 design 再等待 Worker；无需设计时，显式指定 designer 或 baseline 则停止。
 - 普通 feature 要 PRP ID；人工 feature 要 `--manual` 与已确认 slug。
   普通 bugfix 要 Bug ID，release 要稳定 SemVer；hotfix 接受稳定 SemVer 或 kebab-case slug。
 - 各交付 kind 均须有 objectives checklist（含 `[ ]`/`[x]` 大步骤）；roster `0,0` 也写。

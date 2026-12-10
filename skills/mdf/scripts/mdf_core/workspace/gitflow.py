@@ -290,6 +290,15 @@ def command_start(args) -> None:
     if manual and (roster["qa"], roster["dev"], roster["reviewers"]) != (0, 0, 1):
         raise MDFError("人工 feature 的 roster 固定为 0,0,1", code="invalid_manual")
     needs_design = False if manual or adhoc else parse_needs_design(objectives)
+    external = getattr(args, "external", None)
+    if external is not None:
+        roles = set(external.split(","))
+        available = {"all", "reviewer", "converge"}
+        if needs_design:
+            available.update(("designer", "baseline"))
+        available.update(role for role in ("qa", "dev") if roster[role])
+        if not roles <= available:
+            raise MDFError("外派角色与本次交付不匹配", code="invalid_roster")
     if pick and (needs_design or roster["qa"] or roster["dev"]):
         raise MDFError("pick 需要 needs_design: no 且 qa/dev 为 0,0", code="invalid_pick")
     if manual:
@@ -336,6 +345,10 @@ def command_start(args) -> None:
         start_commit = _git(work, "rev-parse", "HEAD").stdout.strip()
         _git(work, "config", "--local",
              f"branch.{branch}.mdf-start-commit", start_commit)
+        from uuid import uuid4
+        _git(work, "config", "--local", f"branch.{branch}.mdf-instance", uuid4().hex)
+        if external or getattr(args, "no_external", False):
+            _git(work, "config", "--local", f"branch.{branch}.mdf-external", external or "none")
         write_roster_config(work, branch, roster)
         write_identity = True
         if write_identity:

@@ -103,6 +103,7 @@ CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py" delivery <action> --repo "$REPO_R
   - 无法执行的自检逐项说明原因及留给 converge 的验证项。
 - 自检发现本阶段可修复的实现问题时原地修复并重查。
   - 可修复指同一失败未满三轮且下一步修复动作明确；否则视为无法完成。
+- 多路 dev 各自交卷，收齐后由 owner 统一勾选 implement。
 - ❌ 目标或设计不明、实现未完成时停止并报告，不勾选通过。
 - 摘要须区分已验证结论与未验证项，不把后续验证项写成已通过。
 - 成功后将 `objectives.md` 的 implement 项改为 `[x]` 并提交（并行多路规则同 write-tests）。

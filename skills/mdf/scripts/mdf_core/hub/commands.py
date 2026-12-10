@@ -29,6 +29,7 @@ def register(subparsers):
     p = command("dispatch", "slot", "payload-file")
     p.add_argument("--kind", choices=ROLES, required=True)
     route = p.add_mutually_exclusive_group()
+    route.add_argument("--auto", action="store_true", help="本槽自动选人，覆盖 start 的路由")
     route.add_argument("--external")
     route.add_argument("--no-external", action="store_true")
     p.add_argument("--yolo", action="store_true")
@@ -37,6 +38,14 @@ def register(subparsers):
     p.add_argument("--model")
     p.add_argument("--wait", action="store_true")
     p.add_argument("--timeout", type=float, default=3600)
+    p = command("serve", "role")
+    p.add_argument("--exec", dest="executor", required=True)
+    p.add_argument("--worker-id")
+    p.add_argument("--delivery")
+    p.add_argument("--model")
+    p.add_argument("--timeout", type=float, default=3600)
+    p.add_argument("--once", action="store_true")
+    p.set_defaults(wait=True)
     p = command("wait")
     p.add_argument("--timeout", type=float, default=3600)
     p.add_argument("--renew", action="store_true")
@@ -50,12 +59,13 @@ def register(subparsers):
         if action == "heartbeat":
             p.add_argument("--paused", action="store_true")
     command("pause", "task", "attempt")
-    command("release", "task", "attempt").add_argument("--confirm-stopped", action="store_true")
+    p = command("release", "task", "attempt")
+    p.add_argument("--discard", action="store_true")
+    p.add_argument("--confirm-stopped", action="store_true")
     for action in ("resume", "takeover", "fallback"):
         p = command(action, "task", "expected-attempt")
         p.add_argument("--reason", required=action != "takeover", default="已确认旧执行者停写")
-        if action != "resume":
-            p.add_argument("--confirm-stopped", action="store_true")
+        p.add_argument("--confirm-stopped", action="store_true")
         if action == "fallback":
             p.add_argument("--confirm", action="store_true")
 
@@ -78,8 +88,11 @@ def execute(args):
         payload = json.loads(Path(args.payload_file).read_text())
         require(isinstance(payload, dict), "需要 JSON 对象")
         return dispatch(root, repo, args, payload)
-    if args.action == "claim":
-        require(re.fullmatch(r"(reviewer|qa|dev)(-[1-9][0-9]*)?", args.role), "非法角色")
+    if args.action in ("claim", "serve"):
+        require(re.fullmatch(r"(reviewer|qa|dev|designer|baseline|converge)(-[1-9][0-9]*)?", args.role), "非法角色")
+        if args.action == "serve":
+            from .serve import serve
+            return serve(root, args)
         return claim(root, args)
     if args.action == "wait":
         return wait(root, args)

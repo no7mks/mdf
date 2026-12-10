@@ -282,7 +282,7 @@ $mdf clarify 要不要把缓存放到 Redis
     - close-out 成功收尾后默认删除临时 owner 和 backmerge worktree，不再单独确认。
       删除后本对话不要再继续，后续工作在主 worktree 开新对话。
 - `$mdf start`
-  - 用法：`$mdf start` 或 `$mdf start --manual`；可带 `--roster`、`--*-strategy`、`--*-model`
+  - 用法：`$mdf start prp <PRP-ID> [--external designer]`、`$mdf start` 或 `$mdf start --manual`；可带 `--roster`、`--*-strategy`、`--*-model`
   - 人工 feature：无 PRP，先经 clarify 询问，再建议并确认 slug；固定 roster `0,0,1`。
     - 顺序：start → 人工工作 → lint → code-review → verify smoke → fact update → catch-up → consolidate → merge/pr → close-out。
     - 人工工作仅由用户显式勾选，允许 Agent 介入。
@@ -305,7 +305,7 @@ $mdf clarify 要不要把缓存放到 Redis
 - `$mdf design`
   - 用法：`$mdf design`；可带与 start 相同的 strategy / models 参数
   - 用途：确认设计、测试策略和共享代码底座。
-  - 说明：Clarify 在当前会话；Baseline 由本 intent 派恰好 1 个 owner subagent
+  - 说明：Clarify 在当前会话确认方案，外部 designer 可提供草稿；Baseline 由本 intent 派恰好 1 个 owner 执行者
     写设计与共用代码底座，不计入 roster。partition 时在 design.md 写明各 index 切片。
 - `$mdf write-tests`
   - 用法：`$mdf write-tests`

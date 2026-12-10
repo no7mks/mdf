@@ -35,8 +35,9 @@
 
 - CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py" delivery <action> --repo "$REPO_ROOT"`。
 - 独立调用只推进当前 intent；deliver 内部委托时完成后返回调用方，由其选择下一阶段。
+- 步骤 2 前按 [Hub](hub.md) 派发 design/designer。原生授权由当前 Agent 起草；外部授权等只读交卷，核对快照并 release 后再确认。
 - 步骤 2 读取并内部执行 `references/clarify.md`；确认的是方案稿，底座文件由步骤 3 写入。
-- 确认后，本 intent 启动恰好 1 个 owner subagent 执行步骤 3。
+- 确认后以同一 round 和已确认方案派发 baseline/baseline。queued 时等待，外部 Worker 占用下述名额，原生路径启动恰好 1 个 owner subagent 执行步骤 3。
   - 该 subagent 按 `assets/templates/design.md` 写入设计、共用代码底座并自勾 objectives。
   - 独立调用与 deliver 委托都如此；不计入 roster，不可配人数。
 
@@ -89,7 +90,7 @@
 
 ### Baseline 分派
 
-当前 Agent 执行步骤 1–2 与交接核验，不得代写 design.md、底座或勾选 design。
+当前 Agent 执行步骤 1–2 与交接核验，使用外部 designer 时读取其草稿后主持确认，不得代写 design.md、底座或勾选 design。
 无法提供 subagent 时停止，不降级代做。已有 Baseline 执行者先等待，不对同一
 owner 另开第二个。
 

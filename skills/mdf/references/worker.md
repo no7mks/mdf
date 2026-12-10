@@ -1,7 +1,7 @@
 # Worker
 
 `$mdf worker <slot|role> [--delivery <slug>] [--once]` 只用于本机同一 OS 用户的互信会话。
-角色是 reviewer、qa 或 dev。精确槽位写作 reviewer-1、qa-1 或 dev-2。
+角色是 designer、baseline、reviewer、qa、dev 或 converge。精确槽位写作 reviewer-1、qa-1 或 dev-2。
 
 ## 决策树
 
@@ -41,9 +41,13 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
 
 - 按 `result.shared.payload.instructions` 执行，固定 `shared.task_id`、`attempt`、`input_sha` 和 `input_digest`。
   核对 `local` 的路径、分支和 Git common dir。每个 Worker 只接触本槽上下文。
+- designer 提交只读草稿与待决问题。baseline 按 confirmed_design 在 owner 提交基线，再以实际 HEAD 交卷。
+- converge 按授权执行 squash、合流与清理，传递当前 Worker 身份和 attempt。
 - reviewer 严格只读。只可用免日志 Hub 命令，禁止测试、编辑、提交和写入其他日志。
 - qa/dev 在目标树按 [交接步骤](hub.md#交接) 执行。每个写操作前用 heartbeat 核对授权。
   收到 pausing 时停止所有写入，待子进程停写再用 `heartbeat --paused` 确认。旧授权失效立即停止。
 - 用 `local.submit` 参数数组，替换 worker_id、status 和适用的 SHA。从 stdin 交 JSON 报告。
   done 表示完成本槽，blocked 报待决事项，failed 报失败原因。失败或阻塞可省略 output-sha。
+- 无头 Worker 使用 `hub serve --repo <root> --role <role> --exec "<程序 参数>" [--once]`。子进程在目标树运行，从 stdin 读取 grant JSON，并用 local.submit 交卷。
+  子进程退出尚未交卷时由 serve 上报 failed。异常后确认后台子进程全部停写再续办或释放。
 - `--once` 交卷后结束。否则用同一 ID 再次阻塞接单。宿主无法隔离任务上下文时只接一单。

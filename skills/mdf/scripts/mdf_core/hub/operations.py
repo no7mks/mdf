@@ -2,9 +2,10 @@
 import json
 import sys
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from mdf_core.foundation.waiting import duration
+from mdf_core.foundation.waiting import duration, file_lock
 from .envelope import binding, check_role, handoff, head, preflight, snapshot
 from .routing import envelope, grant, write_envelope
 from .store import canonical, current, digest, encode, finish, publish, receipt, require, task_dir, transaction
@@ -20,14 +21,15 @@ def result(root, task):
     return json.loads(raw)
 
 
-def submit(root, args):
+def submit(root, args, raw=None):
     directory = task_dir(root, args.task)
-    if args.result_file == "-":
-        raw = sys.stdin.read().encode()
-    else:
-        path = canonical(args.result_file)
-        require(path.parent == directory / "staging", "交卷文件须放在本任务 staging 目录")
-        raw = path.read_bytes()
+    if raw is None:
+        if args.result_file == "-":
+            raw = sys.stdin.read().encode()
+        else:
+            path = canonical(args.result_file)
+            require(path.parent == directory / "staging", "交卷文件须放在本任务 staging 目录")
+            raw = path.read_bytes()
     require(isinstance(json.loads(raw), dict), "交卷须为 JSON 对象")
     sha = digest(raw)
     dest = directory / "results" / (sha + ".json")
@@ -43,7 +45,7 @@ def submit(root, args):
     binding(task)
     if args.status == "done" and task["write_set"]:
         require(args.output_sha and head(Path(task["local"]["target"])) == args.output_sha, "须交接实际 HEAD")
-        require(task["role"] == "converge" or task.get("prepared"), "尚未核验共同设计")
+        require(task["role"] not in ("qa", "dev") or task.get("prepared"), "尚未核验共同设计")
     publish(dest, raw)
     with transaction(root) as state:
         live = state["history"].get(args.task) or current(state, args.task)
@@ -84,7 +86,24 @@ def wait(root, args):
         time.sleep(min(.2, *(budget[k] for k in pending)))
 
 
+@contextmanager
+def converge_guard(root, key):
+    """在更换或释放合流授权前，核对在途 Git 操作已经退出。"""
+    with ExitStack() as locks:
+        with transaction(root) as state:
+            task = state["active"].get(key)
+            if task and task["role"] == "converge":
+                path = canonical(task_dir(root, key) / "join.lock")
+                locks.enter_context(file_lock(path, "合流正在执行", "hub_busy"))
+        yield
+
+
 def release(root, args):
+    with converge_guard(root, args.task):
+        return _release(root, args)
+
+
+def _release(root, args):
     with transaction(root) as state:
         if args.task in state["history"]:
             old = state["history"][args.task]
@@ -92,35 +111,49 @@ def release(root, args):
             return old
         task = current(state, args.task, args.attempt)
         require(task["status"] in DONE | {"blocked", "failed", "queued", "timed_out", "paused"}, "任务仍在执行")
-        if task["status"] == "timed_out" and task["worker_id"]:
+        if args.discard:
+            require(not task["write_set"] and task["status"] in {"failed", "done", "blocked", "timed_out", "paused"} and args.confirm_stopped,
+                    "作废只读报告须确认停止")
+        if task["worker_id"] and (task["status"] == "timed_out" or (task["status"] == "failed" and task["write_set"])):
             require(args.confirm_stopped, "须确认已停写")
     if "result_ref" in task:
         result(root, task)
-    if task["role"] == "reviewer" and task["worker_id"]:
-        preflight(task)
+    if not task["write_set"] and task["worker_id"]:
+        if args.discard:
+            binding(task)
+        else:
+            preflight(task)
     elif task["status"] in DONE:
         handoff(task, task["output_sha"])
     with transaction(root) as state:
         live = current(state, args.task, args.attempt)
         require(live == task, "验收期间状态变化")
-        final = dict(task, finished=time.time(), outcome="accepted" if task["status"] in DONE else "cancelled")
+        final = dict(task, finished=time.time(), outcome="accepted" if task["status"] in DONE and not args.discard else "cancelled")
         publish(receipt(root, args.task, args.attempt), encode(final))
         finish(state, task, final)
         return final
 
 
 def change_attempt(root, args):
+    with converge_guard(root, args.task):
+        return _change_attempt(root, args)
+
+
+
+def _change_attempt(root, args):
     with transaction(root) as state:
         old = current(state, args.task, args.expected_attempt)
         status = old["status"]
         if args.action == "resume":
+            if status == "failed" and old["write_set"]:
+                require(args.confirm_stopped, "须确认已停写")
             require(old["worker_id"] and status in DONE | {"blocked", "failed", "paused"}, "不可续办")
         elif args.action == "fallback":
-            require(old["role"] != "converge" and old["worker_id"] != "native", "不可降级")
+            require(old["worker_id"] != "native", "不可降级")
             require(args.confirm or (old["yolo"] and old["role"] == "reviewer"), "降级需确认")
             require(not old["write_set"] or not old["worker_id"] or args.confirm_stopped, "须确认已停写")
         else:
-            require(args.confirm_stopped and old["worker_id"] and old["role"] != "converge"
+            require(args.confirm_stopped and old["worker_id"]
                     and status not in DONE, "接管须确认已停写，已交卷任务请验收或打回")
     owner, target = binding(old)
     task = dict(old, workers=old["workers"].copy())
@@ -135,7 +168,7 @@ def change_attempt(root, args):
     tip = head(owner)
     task.update(attempt=old["attempt"] + 1, worker_id=None, status="queued", deadline=None,
                 input_sha=tip, head=tip, snapshot=snapshot(owner))
-    if task["role"] == "reviewer":
+    if not task["write_set"]:
         require(task["snapshot"] == old["snapshot"], "审查现场已变化，须重新准备输入")
     if target != owner:
         require(tip == old["input_sha"], "owner 已变化，不能复用原交付输入")

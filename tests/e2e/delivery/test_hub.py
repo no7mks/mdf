@@ -200,12 +200,12 @@ def test_atomic_publication_recovery(tmp_path, monkeypatch):
     assert "hub_corrupt" in invoke(repo, "status").stderr
 
 
-def delivery(tmp_path, *, devs=1, pr=False):
+def delivery(tmp_path, *, devs=1, pr=False, flags=()):
     repo = local_repo(tmp_path)
     obj = tmp_path / "obj.md"
     obj.write_text("# 目标\n\n- needs_design: yes\n\n## 步骤\n\n- [x] design\n- [ ] write-tests\n\n- [ ] implement\n- [ ] converge\n")
     started = payload(mdf(sys.executable, "start", "--repo", str(repo), "--kind", "feature",
-                          "--proposal", "prp-0001", "--objectives-file", str(obj), "--dev", str(devs)))
+                          "--proposal", "prp-0001", "--objectives-file", str(obj), "--dev", str(devs), *flags))
     owner = Path(started["worktree"])
     root = owner / "changes/unreleased/service-health"
     if pr:
@@ -526,6 +526,244 @@ with native_operation(repo / ".mdf/tmp/hub", repo, "squash", [str(repo)]):
     assert not hub(repo, "status")["native"]
     assert route(repo)["status"] == "active"
     assert (root / "state.lock").is_file()
+
+
+@pytest.mark.parametrize("role", ["reviewer", "designer"])
+@pytest.mark.parametrize("status", ["failed", "done", "blocked", "timed_out", "paused"])
+def test_discard_after_readonly_drift(tmp_path, monkeypatch, status, role):
+    repo, _ = delivery(tmp_path)
+    kind = "design" if role == "designer" else "code-review"
+    task = take(repo, route(repo, "--external", role, kind=kind, slot=role), "reader")
+    if status == "timed_out":
+        assert hub(repo, "wait", "--task", task["task_id"], "--timeout", ".01")["tasks"][0]["status"] == status
+    elif status == "paused":
+        hub(repo, "pause", *ids(task))
+        assert hub(repo, "heartbeat", *auth(task), "--paused") == status
+    else:
+        payload(report(repo, task, monkeypatch, status=status))
+    changed = repo / "user-change"
+    changed.write_text("keep")
+    assert "stale_head" in invoke(repo, "release", *ids(task), "--confirm-stopped").stderr
+    assert invoke(repo, "release", *ids(task), "--discard").returncode
+    final = hub(repo, "release", *ids(task), "--discard", "--confirm-stopped")
+    assert final["outcome"] == "cancelled" and changed.read_text() == "keep"
+    assert route(repo, kind=kind, slot=role)["task_id"] != task["task_id"]
+
+
+def test_reopened_start_issues_new_identity(tmp_path):
+    repo = local_repo(tmp_path)
+    objective = tmp_path / "objectives.md"
+    start = ["start", "--repo", str(repo), "--kind", "feature", "--proposal", "prp-0001",
+             "--objectives-file", str(objective), "--roster", "solo", "--external", "designer"]
+    objective.write_text("# 目标\n\n- needs_design: no\n\n## 步骤\n\n- [ ] implement\n")
+    assert "invalid_roster" in mdf(sys.executable, *start).stderr
+    assert "feature/service-health" not in git(repo, "branch", "--list").stdout
+    objective.write_text("# 目标\n\n- needs_design: yes\n\n## 步骤\n\n- [ ] design\n- [ ] implement\n")
+    started = payload(mdf(sys.executable, *start))
+    owner = Path(started["worktree"])
+    original = route(owner, kind="design", slot="designer")
+    assert original["status"] == "queued"
+    hub(owner, "release", *ids(original))
+    git(repo, "worktree", "remove", str(owner))
+    git(repo, "branch", "-D", started["branch"])
+    reopened = payload(mdf(sys.executable, *start))
+    assert Path(reopened["worktree"]) == owner
+    retry = route(owner, kind="design", slot="designer")
+    assert retry["instance"] != original["instance"] and retry["task_id"] != original["task_id"]
+
+
+def test_design_start_policy_and_baseline(tmp_path, monkeypatch):
+    owner, _ = delivery(tmp_path, flags=("--external", "designer", "--design-model", "选择 Astra 或 Sol"))
+    draft = route(owner, kind="design", slot="designer")
+    assert draft["status"] == "queued" and not draft["write_set"]
+    assert route(owner, kind="design", slot="designer", instance="different")["task_id"] == draft["task_id"]
+    draft = take(owner, draft, "author")
+    payload(report(owner, draft, monkeypatch))
+    hub(owner, "release", *ids(draft))
+    opts = ["--kind", "baseline", "--slot", "baseline", "--payload-file"]
+    assert invoke(owner, "dispatch", *opts, inputs(owner, model="Astra")).returncode
+    assert invoke(owner, "dispatch", *opts, inputs(owner, confirmed_design="方案", model="wrong")).returncode
+    baseline = route(owner, kind="baseline", slot="baseline", model="Astra", model_request="选择 Astra 或 Sol", confirmed_design="方案")
+    assert baseline["status"] == "queued" and baseline["write_set"] == [str(owner)]
+    assert "invalid_roster" in invoke(owner, "claim", "--role", "designer", "--model", "wrong", "--worker-id", "author").stderr
+    claimed = hub(owner, "claim", "--role", "designer", "--model", "Astra", "--worker-id", "author")
+    assert claimed["shared"]["task_id"] == baseline["task_id"]
+    baseline["worker_id"] = "author"
+    root = owner / "changes/unreleased/service-health"
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n")
+    commit(owner)
+    payload(report(owner, baseline, monkeypatch, output=sha(owner)))
+    assert hub(owner, "release", *ids(baseline))["outcome"] == "accepted"
+    assert route(owner, "--no-external", kind="design", slot="designer", round="next")["worker_id"] == "native"
+
+
+def test_online_baseline_slot_precedes_original_designer(tmp_path, monkeypatch):
+    owner, _ = delivery(tmp_path)
+    draft = take(owner, route(owner, "--external", "designer", kind="design", slot="designer"), "artist")
+    payload(report(owner, draft, monkeypatch))
+    hub(owner, "release", *ids(draft))
+    claims = []
+    try:
+        for role, wid in (("designer", "artist"), ("baseline", "builder")):
+            claims.append(subprocess.Popen([sys.executable, CLI, "hub", "claim", "--repo", str(owner),
+                                            "--wait", "--timeout", "15", "--role", role, "--worker-id", wid],
+                                           stdout=subprocess.PIPE))
+        deadline = time.monotonic() + 10
+        while len(hub(owner, "workers")) != 2:
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        baseline = route(owner, kind="baseline", slot="baseline", confirmed_design="采用独立执行者")
+        grant = json.loads(claims[1].communicate(timeout=10)[0])["result"]
+        assert grant["worker_id"] == "builder" and grant["shared"]["task_id"] == baseline["task_id"]
+        assert claims[0].poll() is None
+    finally:
+        for process in claims:
+            if process.poll() is None:
+                process.terminate()
+            process.communicate()
+
+
+def test_failed_serve_writer_requires_stop_for_resume_and_release(tmp_path, monkeypatch):
+    owner, _ = delivery(tmp_path)
+    job = route(owner, "--external", "qa", kind="write-tests", slot="qa")
+    assert not invoke(owner, "serve", "--role", "qa", "--worker-id", "robot", "--exec", "/usr/bin/false", "--once").returncode
+    waited = hub(owner, "wait", "--task", job["task_id"])
+    assert waited["tasks"][0]["status"] == "failed"
+    resume = ["--task", job["task_id"], "--expected-attempt", "1", "--reason", "重新执行"]
+    assert invoke(owner, "resume", *resume).returncode
+    assert invoke(owner, "release", *ids(job)).returncode
+    assert hub(owner, "status")["active"][job["task_id"]]["attempt"] == 1
+    retry = hub(owner, "resume", *resume, "--confirm-stopped")
+    retry = take(owner, retry, "robot")
+    payload(report(owner, retry, monkeypatch, "failed"))
+    assert hub(owner, "release", *ids(retry), "--confirm-stopped")["outcome"] == "cancelled"
+
+
+@pytest.mark.parametrize("strategy", ["best-of-n", "partition"])
+def test_external_parallel_handoff_and_converge_takeover(tmp_path, monkeypatch, strategy):
+    from mdf_core.lifecycle import delivery_git
+
+    owner, root = delivery(tmp_path, devs=2, flags=("--qa", "2", "--qa-strategy", strategy, "--dev-strategy", strategy))
+    jobs = []
+    for role, kind in (("qa", "write-tests"), ("dev", "implement")):
+        for index in (1, 2):
+            slot = f"{role}-{index}"
+            job = route(owner, "--external", role, kind=kind, slot=slot)
+            jobs.append(take(owner, job, slot))
+
+    def stage(job):
+        target = Path(job["local"]["target"])
+        cmd = [sys.executable, CLI, "hub"]
+
+        def call(action, *extra, raw=None):
+            run = subprocess.run([*cmd, action, "--repo", str(target), *auth(job), *extra],
+                                 input=raw, text=True, capture_output=True, check=True)
+            return json.loads(run.stdout)["result"]
+
+        git(target, "merge", "--no-ff", "-m", "chore: 同步设计", call("prepare")["merge"])
+        call("prepared")
+        (target / job["slot"]).write_text(job["slot"])
+        commit(target)
+        call("submit", "--status", "done", "--result-file", "-", "--output-sha", sha(target), raw="{}")
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(stage, jobs))
+    for job in jobs:
+        hub(owner, "release", *ids(job))
+    obj = root / "objectives.md"
+    assert "[ ] write-tests" in obj.read_text() and "[ ] implement" in obj.read_text()
+    obj.write_text(obj.read_text().replace("[ ] write-tests", "[x] write-tests").replace("[ ] implement", "[x] implement"))
+    commit(owner)
+    join = take(owner, route(owner, "--external", "converge", kind="converge", slot="converge"), "first")
+    cmd = ["delivery", "roster-join", "--repo", str(owner), "--hub-task", join["task_id"]]
+    winners = ["--qa-branch", jobs[0]["local"]["branch"], "--dev-branch", jobs[2]["local"]["branch"]] if strategy == "best-of-n" else []
+    first = ["--hub-attempt", "1", "--hub-worker-id", "first"]
+    original = delivery_git.merge_role
+
+    def interrupt(repo, material, branch, expected):
+        if branch == jobs[2]["local"]["branch"]:
+            for action in ("takeover", "fallback"):
+                confirm = ["--confirm"] if action == "fallback" else []
+                busy = invoke(owner, action, "--task", join["task_id"], "--expected-attempt", "1",
+                              "--reason", "申请接手", "--confirm-stopped", *confirm)
+                assert "hub_busy" in busy.stderr
+            if strategy == "best-of-n":
+                payload(report(owner, join, monkeypatch, "failed"))
+            else:
+                wait = hub(owner, "wait", "--task", join["task_id"], "--timeout", ".01")
+                assert wait["tasks"][0]["status"] == "timed_out"
+            busy = invoke(owner, "release", *ids(join), "--confirm-stopped")
+            assert "hub_busy" in busy.stderr
+            assert hub(owner, "status")["active"][join["task_id"]]["write_set"] == join["write_set"]
+            raise OSError("模拟 QA 合入后中断")
+        original(repo, material, branch, expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery_git, "merge_role", interrupt)
+        assert "模拟 QA 合入后中断" in mdf(sys.executable, *cmd, *first, *winners).stderr
+    assert (owner / "qa-1").exists() and not (root / "gates/roster-join.json").exists()
+    retry = hub(owner, "takeover", "--task", join["task_id"], "--expected-attempt", "1", "--confirm-stopped")
+    retry = take(owner, retry, "second")
+    second = ["--hub-attempt", "2", "--hub-worker-id", "second"]
+    assert mdf(sys.executable, *cmd, *first, *winners).returncode
+    if winners:
+        assert mdf(sys.executable, *cmd, *second, "--qa-branch", jobs[1]["local"]["branch"], *winners[2:]).returncode
+    payload(mdf(sys.executable, *cmd, *second))
+    for job in jobs:
+        assert not Path(job["local"]["target"]).exists()
+        assert (owner / job["slot"]).exists() == (strategy == "partition" or job["index"] == 1)
+    payload(report(owner, retry, monkeypatch, output=sha(owner)))
+    hub(owner, "release", *ids(retry))
+
+
+def test_killed_serve_keeps_live_child_and_write_authority(tmp_path, monkeypatch):
+    owner, _ = delivery(tmp_path)
+    job = route(owner, "--external", "qa", kind="write-tests", slot="qa")
+    ready, stop, ended = [tmp_path / f"child-{key}" for key in ("ready", "stop", "ended")]
+    program = tmp_path / "child.py"
+    program.write_text(
+        "import json, pathlib, sys, time\n"
+        "grant = json.load(sys.stdin)\n"
+        "ready, stop, ended = map(pathlib.Path, sys.argv[1:])\n"
+        "target = pathlib.Path(grant['local']['target']) / 'working'\n"
+        "while not stop.exists():\n"
+        "    target.write_text(str(time.monotonic()))\n"
+        "    ready.touch()\n"
+        "    time.sleep(.05)\n"
+        "ended.touch()\n"
+    )
+    import shlex
+    executor = shlex.join(list(map(str, (sys.executable, program, ready, stop, ended))))
+    args = [sys.executable, CLI, "hub", "serve", "--repo", str(owner), "--role", "qa",
+            "--worker-id", "robot", "--exec", executor, "--once"]
+    process = subprocess.Popen(args)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(.05)
+        process.kill()
+        process.wait(timeout=5)
+        job["worker_id"] = "robot"
+        payload(report(owner, job, monkeypatch, "failed"))
+        written = Path(job["local"]["target"]) / "working"
+        before = written.stat().st_mtime_ns
+        assert invoke(owner, "release", *ids(job)).returncode
+        assert invoke(owner, "resume", "--task", job["task_id"], "--expected-attempt", "1", "--reason", "续办").returncode
+        while written.stat().st_mtime_ns == before:
+            assert time.monotonic() < deadline
+            time.sleep(.05)
+        assert hub(owner, "status")["active"][job["task_id"]]["attempt"] == 1
+    finally:
+        stop.touch()
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+    deadline = time.monotonic() + 5
+    while not ended.exists():
+        assert time.monotonic() < deadline
+        time.sleep(.05)
+    assert hub(owner, "release", *ids(job), "--confirm-stopped")["outcome"] == "cancelled"
 
 
 def test_gc_missing_task_and_idle_locks(tmp_path, monkeypatch):

@@ -13,7 +13,8 @@ from mdf_core.workspace.gitutil import branch_details, current_branch, worktree_
 from mdf_core.workspace.worktree_check import common_dir, check_worktree
 from .store import canonical, digest, encode, require
 
-ROLES = {"code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge"}
+ROLES = {"code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge",
+         "design": "designer", "baseline": "baseline"}
 
 
 def head(repo):
@@ -90,6 +91,15 @@ def handoff(task, output):
         if data["roster"][task["role"]] == 1:
             require(re.search(r"(?m)^[-*]\s+\[[xX]\]\s+" + task["kind"] + r"(?![\w-])", steps),
                     "objectives 未勾选本阶段", "missing_objectives")
+    elif task["role"] == "baseline":
+        from mdf_core.lifecycle.delivery_state import committed_design
+        require(output != task["design_commit"] and not git(owner, "merge-base", "--is-ancestor", task["design_commit"], output, check=False).returncode,
+                "Baseline 必须在派发提交上完成新的提交")
+        root, data = locate(owner)
+        committed_design(owner, root, data)
+        steps = split_objectives_steps((root / "objectives.md").read_text())[1]
+        require(re.search(r"(?m)^[-*]\s+\[[xX]\]\s+design(?![\w-])", steps), "objectives 未勾选 design")
+        require(not git(owner, "status", "--porcelain").stdout, "Baseline 工作区须干净")
     elif task["role"] == "converge" and task["local"]["roles"]:
         require(task.get("joined"), "尚未完成 roster-join")
 
@@ -104,6 +114,14 @@ def assemble(repo, kind, slot, payload):
     require(trees.get(branch) == repo, "缺少 owner worktree")
     slug = payload["delivery_slug"]
     require(isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug), "非法交付名")
+    if (repo / "changes/unreleased" / slug / "delivery.json").is_file():
+        instance = git(repo, "config", "--local", "--get", f"branch.{branch}.mdf-instance", check=False).stdout.strip()
+        if not instance:
+            # 从其他 clone 检出交付时，采用本分支最近一次创建交付账本的提交。
+            ledger = f"changes/unreleased/{slug}/delivery.json"
+            instance = git(repo, "log", "-1", "--format=%H", "--diff-filter=A", "--", ledger).stdout.strip()
+            require(instance, "缺少已提交的交付身份")
+        payload["instance"] = instance
     require(all(isinstance(payload.get(k), str) and payload[k].strip() for k in ("instance", "round", "instructions")),
             "需要交付实例、轮次和本槽执行说明", "invalid_arguments")
     roster = None
@@ -114,6 +132,10 @@ def assemble(repo, kind, slot, payload):
         _, data = locate(repo)
         require(data["branch"] == branch and data["slug"] == slug, "owner 交付不匹配")
         roster = data["roster"]
+        if role in ("designer", "baseline"):
+            require(data["needs_design"], "交付无需设计")
+        if role == "baseline":
+            require(isinstance(payload.get("confirmed_design"), str) and payload["confirmed_design"].strip(), "需要已确认方案原文")
     elif git(repo, "config", "--get", roster_config_key(branch), check=False).returncode == 0:
         roster = read_roster_config(repo, branch)
     count = 1
@@ -122,10 +144,16 @@ def assemble(repo, kind, slot, payload):
         if payload.get("single_incremental"):
             count = 1
             require(payload.get("scope") == "full", "指定单人增量必须覆盖本轮全范围")
-    elif role != "converge":
+    elif role in ("qa", "dev"):
         count = roster[role]
     require(type(count) is int and index <= count, "槽位超出本轮人数", "invalid_roster")
     model = (roster or {}).get("models", {}).get(kind)
+    if role == "designer":
+        model = None
+    if role == "baseline" and (frozen := roster.get("models", {}).get("design")):
+        model = payload.get("model")
+        require(isinstance(model, str) and model.strip() and payload.get("model_request", model) == frozen,
+                "Baseline 须提供冻结的模型描述和已解析的具体模型", "invalid_roster")
     require(not model or payload.get("model", model) == model, "模型与冻结 roster 不符", "invalid_roster")
     if "model" in payload:
         require(isinstance(payload["model"], str) and payload["model"].strip(), "非法模型名称")
@@ -151,7 +179,7 @@ def assemble(repo, kind, slot, payload):
     source = git(repo, "remote", "get-url", "origin", check=False).stdout.strip()
     shared = dict(source=digest((source or local["git_common_dir"]).encode()), delivery_slug=slug,
                   instance=payload["instance"], round=payload["round"], input_sha=owner_sha, head=owner_sha,
-                  left=payload.get("left"), design_commit=payload.get("design_commit", owner_sha),
+                  left=payload.get("left"), design_commit=owner_sha if role == "baseline" else payload.get("design_commit", owner_sha),
                   kind=kind, role=role, index=index, slot=f"{role}-{index}", model=model or payload.get("model"),
                   snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
     if target != repo:
@@ -162,4 +190,4 @@ def assemble(repo, kind, slot, payload):
                 "设计基线不在 owner 历史")
     shared["input_digest"] = digest(encode([shared, payload]))
     return dict(**shared, local=local, read_set=[str(repo)] if role != "converge" else [],
-                write_set=[] if role == "reviewer" else [str(target), *roles.values()])
+                write_set=[] if role in ("reviewer", "designer") else [str(target), *roles.values()])

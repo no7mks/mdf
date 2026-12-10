@@ -1,6 +1,6 @@
 # Deliver
 
-每次派发或续办 qa、dev、reviewer 与 converge 前执行 [Hub](hub.md)。外部 Worker 占用对应 subagent 名额。
+每次派发或续办 design、baseline、qa、dev、reviewer 与 converge 前执行 [Hub](hub.md)。外部 Worker 占用对应 subagent 名额。
 
 github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 merge](merge.md)，目标是冻结的维护线。
 
@@ -193,6 +193,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 
 | option | 取值 |
 | --- | --- |
+| `--external <roles或all>` / `--no-external` | 互斥；按 Hub 规则转交各 intent，并在已启动交付中覆盖本次选人 |
 | `--roster` | `solo` / `min-tdd` / `competing-pair` / `coop-pair` |
 | `--qa-strategy` / `--dev-strategy` / `--review-strategy` | 后跟一个取值 |
 | `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` | 每个 `--*-model` 后跟一个 token |

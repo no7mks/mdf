@@ -54,7 +54,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf init migrate` | 将已有项目材料与布局收敛到当前 MDF 结构；也可 `$mdf migrate` |
 | `$mdf tree [--depth N]` | 按 milestone 分组画出 draft/ready PRP 依赖树；也可 `$mdf prp tree` 或 `$mdf next?` |
 | `$mdf next [--depth N]` | 续办在途或提示下一步；feature 上走交付；无在途时委托 tree |
-| `$mdf worker <slot\|role> [--delivery <slug>] [--once]` | 在同机另一会话接收 reviewer、qa 或 dev 任务，见 [Hub](skills/mdf/references/hub.md) |
+| `$mdf worker <slot\|role> [--delivery <slug>] [--once]` | 在同机另一会话接收设计、开发、审查或合流任务，见 [Hub](skills/mdf/references/hub.md) |
 | `$mdf deliver [<target>] [--until <intent>] [--yolo]` | 默认推进至交付完成，可显式指定截止 intent；可并行分派 subagent |
 | `$mdf start` | 按 Gitflow 创建本地交付分支与 `<repo-name>-worktrees/` worktree |
 | `$mdf adhoc [<工作描述>]` | 自动生成七项 objectives，在临时 worktree 完成小工作并收口 |

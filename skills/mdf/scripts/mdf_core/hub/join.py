@@ -64,18 +64,18 @@ def revalidate(repo, task, joined):
 
 
 @contextmanager
-def join_guard(repo, material, data, key, attempt):
+def join_guard(repo, material, data, key, attempt, worker="native", winners=(None, None)):
     root = hub_root(repo)
     if not key:
         paths = worktree_map(repo)
         writes = [str(repo), *(str(paths[b]) for b in role_branches(data["branch"], data["roster"]) if b in paths)]
         with native_operation(root, repo, "roster-join", writes):
-            yield {}
+            yield {}, winners
         return
     require(attempt, "缺少 --hub-attempt")
     with file_lock(canonical(task_dir(root, key) / "join.lock"), "合流正在执行", "hub_busy"):
         with transaction(root) as state:
-            task = current(state, key, attempt, "native")
+            task = current(state, key, attempt, worker)
             require(task["role"] == "converge" and task["status"] == "active"
                     and task["local"]["owner"] == str(repo)
                     and set(task["expected"]) == set(role_branches(data["branch"], data["roster"])), "converge 授权不符")
@@ -84,8 +84,18 @@ def join_guard(repo, material, data, key, attempt):
         with transaction(root) as state:
             live = current(state, key, attempt)
             require(live == task, "合流授权已变化")
+            from mdf_core.lifecycle.roster import merge_branches
+            selected = {}
+            effective = []
+            for role, winner in zip(("qa", "dev"), winners):
+                previous = live.get("selected", {}).get(role)
+                if winner is None and previous and data["roster"][role + "_strategy"] == "best-of-n":
+                    winner = previous[0]
+                selected[role] = merge_branches(role, data["branch"], data["roster"], winner)
+                effective.append(winner)
+            require(selected == live.setdefault("selected", selected), "续办时 winner 已变化")
             live["expected"] = expected
-        yield expected
+        yield expected, effective
         with transaction(root) as state:
             current(state, key, attempt)["joined"] = True
 
@@ -113,7 +123,9 @@ def squash_guard(repo, plan):
     require(plan.get("hub_task") == key and plan.get("hub_attempt") == task["attempt"], "squash 缺少本轮授权")
     with file_lock(canonical(task_dir(root, key) / "join.lock"), "合流正在执行", "hub_busy"):
         with transaction(root) as state:
-            live = current(state, key, task["attempt"], "native")
+            worker = plan.get("hub_worker_id", "native")
+            require(isinstance(worker, str) and worker, "缺少 Worker 身份")
+            live = current(state, key, task["attempt"], worker)
             require(live["status"] == "active" and not live.get("joined"), "合流已停止或完成")
         owner, _ = binding(live)
         branch = plan["branch"]

@@ -35,9 +35,15 @@ def records(state):
 
 def candidates(state, task, pool):
     choices = []
+    matched_roles = {task["slot"], task["role"]}
+    previous = set()
+    if task["role"] == "baseline":
+        matched_roles.update(("designer", "designer-1"))
+        previous = {t["worker_id"] for t in records(state) if t["role"] == "designer" and t["instance"] == task["instance"]
+                    and t["round"] == task["round"] and t.get("outcome") == "accepted"}
     for w in pool:
         wid = w["worker_id"]
-        if w["role"] not in (task["slot"], task["role"]) or w["delivery"] not in (None, task["delivery_slug"]):
+        if w["role"] not in matched_roles or w["delivery"] not in (None, task["delivery_slug"]):
             continue
         if task.get("excluded") == wid or (task.get("reserved") and task["reserved"] != wid):
             continue
@@ -47,7 +53,7 @@ def candidates(state, task, pool):
         if any(same_round(t, task) and t["slot"] != task["slot"] and wid in t["workers"] for t in records(state)):
             continue
         choices.append(w)
-    return sorted(choices, key=lambda w: (w["role"] != task["slot"], w["worker_id"]))
+    return sorted(choices, key=lambda w: (w["role"] != task["slot"], w["role"] != task["role"], w["worker_id"] not in previous, w["worker_id"]))
 
 
 def select(state, task, pool, strict=False):
@@ -101,9 +107,16 @@ def dispatch(root, repo, args, payload):
         epoch = state["generation"]
     task = assemble(repo, args.kind, args.slot, payload)
     external = args.external.split(",") if args.external else []
-    require(not external or set(external) <= {"all", task["role"], task["slot"], args.kind},
+    require(not external or set(external) <= ({"all", task["role"], task["slot"], args.kind} | ({"designer"} if args.kind == "baseline" else set())),
             "外部角色与本次派发不符", "invalid_roster")
-    require(task["role"] != "converge" or not external, "converge 只支持原生执行")
+    if not external and not args.no_external and not args.auto:
+        from mdf_core.lifecycle.delivery_state import git
+        branch = task["local"]["owner_branch"]
+        default = git(repo, "config", "--local", "--get", f"branch.{branch}.mdf-external", check=False).stdout.strip()
+        requested = set(default.split(","))
+        args.no_external = default == "none"
+        if requested & {"all", task["role"]} or (task["kind"] == "baseline" and "designer" in requested):
+            external = [task["role"]]
     with transaction(root) as state:
         for old in records(state):
             if old.get("outcome") == "cancelled":
@@ -130,7 +143,7 @@ def dispatch(root, repo, args, payload):
         task.update(task_id=uuid.uuid4().hex, attempt=1, status="queued", worker_id=None, workers=[],
                     rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
         online = None
-        if not args.no_external and task["role"] != "converge":
+        if not args.no_external:
             online = select(state, task, workers(root), strict=bool(external))
         if not online and not external:
             grant(task, 1, "native", task["input_sha"], task["input_digest"])
