@@ -288,6 +288,8 @@ def test_help_catalog_is_grouped_and_read_only():
     assert "$mdf to <target>" in text
     assert "$mdf sync" in text
     assert "未知 intent：" in text
+    catalog = text.split("### 目录", 1)[1].split("### 主题", 1)[0]
+    assert "#### 返工与紧急操作" in catalog and "!sudo" in catalog
 
 def test_to_resolves_planning_aliases_and_enters_worktree():
     text = workflow("to")
