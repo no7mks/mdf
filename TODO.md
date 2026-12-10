@@ -19,9 +19,10 @@
 
 本节固化演进过程中必须完整保留的四大内核、仓库事实基线与分阶段推进路线。
 
-- 代码核对基线为 `fd26ea103cc3c5c55528d5ad28616cf18a2e4921`：
+- 代码核对基线为 `379c24b5b69b838813f2e79081f9c7e306732658`：
   - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）、
-    静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）及 `consolidate` 全库 strict 校验。
+    静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验、
+    受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
   - CI 示例模板（`skills/mdf/assets/ci/`）在未设 `MDF_REVISION` 时，从被检出候选（`B+H` 形成的 `T`）的
     `.agents/skills/mdf/mdf_entry.py` 单源读取 `REVISION`；树内仍保留 `gitflow` 与 `workflow ci`。
 - **同仓 PR 信任边界**：同仓 PR 视为可信任输入，CI 验收直接使用 `B+H`（`T`）的完整内容（包含其中的 MDF 本体修订与配置），不为隔离 PR commit 增加无用设计。
@@ -36,7 +37,7 @@
 | --- | --- | --- |
 | 第一梯队（长链路止血） | `T03` | 补齐编排硬熔断、派工底线与 `!sudo` 直通，清零全仓冲突的“永不停机”条款 |
 | 第二梯队（日常高频降噪） | `T05` → `T07` | 先开通免目录轻量快车道（含薄入口升级），再上移 `evidence` 粒度消除 `consolidate` 文件级连坐 |
-| 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（须先拆分已达 498/500 行的 `code-review.md`） |
+| 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（`code-review.md` 已拆至 350 行，前置完成） |
 | 第三梯队（深水区契约） | `T08` → `T09`（及未提前的 `T06`） | 先评估 `smoke` 耗时（371s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
 - 只实现最新唯一契约，不引入旧版兼容层、双轨协议或历史识别分支。
@@ -59,7 +60,7 @@
 
 - [ ] 为外层自动编排建立阶段返工/压缩硬熔断与结构化挂起交接，并统一注入 Subagent 公共底线与入口 `!sudo` 直通机制。
 - 优先级：第一梯队（长链路止血）；在项目本体缓存之上推进，等待耗时边界沿用 [PR 有界等待](skills/mdf/references/pr.md#当前调用内轮询)。
-- 现状：`deliver-policy.md` 缺单阶段总返工与压缩上限，协议文本已达 12,800+ 行（单次 `deliver` 载入超 3,000 行）；
+- 现状：`deliver-policy.md` 缺单阶段总返工与压缩上限，协议文本已达 13,100+ 行（单次 `deliver` 载入超 3,000 行）；
   “永远不许停下来”仍在 `integrate.md`（3 处）、`collab-mode.md`、`start.md`、`README.md`、`GLOSSARY.md` 共 5 文件 7 处存在；
   独立 Subagent 缺统一底线头；`SKILL.md` 未识别 `!sudo`。
 - 实施范围：
@@ -109,11 +110,11 @@
 
 - [ ] 区分内部私有实现微调与外部可感知契约变动，消除文件级连坐引发的机械盖章提交。
 - 优先级：第二梯队（日常高频降噪，2B，位于 `T05` 之后）；复用 `check` 与 `fact-audit` 的分层检查。
-- 现状：`validate_evidence.py` 绑定具体源码路径并按 `commit_is_after` 判 `evidence.stale`；
-  `470948a` 在非 adhoc 交付的 `consolidate` 与交付前强制全库 `validate --level strict` 后，私有重构或改注释引发的连坐会在每次本地收口阻断，逼出应付式盖章提交。
+- 现状：`56f8087` 已落地受管复核记录 `.mdf/evidence.lock`（按 `(document_oid, evidence_oid)` 记录“已复核未变”），免除了应付式修改文档正文；
+  但 `validate_evidence.py` 仍绑定具体源码路径，私有重构或改注释仍会变更 `evidence_oid` 并在 `consolidate` 全库 strict 校验时触发复核与锁更新。
 - 实施范围：
-  - 将事实页 `evidence` 新鲜度锚点上移至文档所述的公开契约与可观察行为（公开接口、CLI 参数、配置键集、schema、错误码与核心行为测试）。
-  - 在收口前增量核验中，若源码内部重构未改变文档所述契约与架构事实，支持通过轻量内容/契约指纹记录“已复核未变”，免除凑数式文档正文提交。
+  - 已落地：收口前增量核验支持通过 `.mdf/evidence.lock` 记录“已复核未变”，免除凑数式文档正文提交。
+  - 剩余范围：将事实页 `evidence` 新鲜度锚点上移至文档所述的公开契约与可观察行为（公开接口、CLI 参数、配置键集、schema、错误码与核心行为测试），减少文件级变更引发的锁复核噪音。
   - 架构切面页（`docs/system/architecture/`）继续绑定模块职责与依赖边界变化，确保真实结构演进不被漏检。
 - 边界与待决策：
   - 优先采用语言无关或低维护成本的契约锚定手段（公开契约文件、接口定义、契约测试与结构化摘要指纹），不引入脆弱的重型多语言 AST 解析器。
@@ -123,6 +124,7 @@
   - 公开接口、配置键、错误码或模块边界的实际变动仍能可靠触发事实页更新核验。
 - 参考起点：
   - [evidence 校验](skills/mdf/scripts/mdf_core/inspection/validate_evidence.py)
+  - [受管复核记录](skills/mdf/scripts/mdf_core/inspection/evidence_lock.py)
   - [consolidate 候选校验](skills/mdf/scripts/mdf_core/lifecycle/consolidation.py)
   - [fact update 规则](skills/mdf/references/fact-update.md)
 
@@ -131,7 +133,7 @@
 - [ ] 当未审增量超过单次有效审阅阈值时，自动由“多人重审整包”切换为“按模块隔离分片审查 + 跨模块边界汇总”。
 - 优先级：条件提前项（常规列第三梯队；启动任何跨模块大体积重构前优先前置实施）；派工底线复用 `T03`。
 - 现状：冻结 `roster` 默认 `replicate`（多人审同一整包）；无 `roster` 不拆分超大单模块；`assets/ci/review.py` 仅按路径步进轮询且缺跨模块边界汇总；
-  [code-review.md](skills/mdf/references/code-review.md) 已达 498/500 行硬上限，启动本项前须先按职责拆页至每篇 ≤350 行。
+  `379c24b` 已将 [code-review.md](skills/mdf/references/code-review.md) 拆出 [code-review-repair.md](skills/mdf/references/code-review-repair.md) 并降至 350/500 行，拆页前置已完成。
 - 实施范围：
   - 设定单名 Reviewer 有效上下文容量阈值（综合未审净 Diff 体积、文件数与必要上下文）；超阈值自动切换分片审查，不再叠加整包 `replicate` 人数硬抗。
   - 按 `.mdf/modules.yaml` 模块边界与目录内聚度切分局部审查片，单模块仍超阈值时按子包/职责边界二次切分，确保待审路径全覆盖无遗漏。
