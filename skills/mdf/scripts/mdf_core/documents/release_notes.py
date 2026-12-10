@@ -147,7 +147,7 @@ def _object(value, allowed: set[str], label: str, problems: list[str]) -> bool:
     return True
 
 
-def assemble(data, entries: list[dict]) -> dict:
+def assemble(data, entries: list[dict], *, audit_coverage=False) -> dict:
     """校验业务材料，并算出卡片属性与页眉计数。"""
     problems: list[str] = []
     if not entries:
@@ -226,6 +226,8 @@ def assemble(data, entries: list[dict]) -> dict:
             })
         groups.append({"id": group_id, "label": group_label, "cards": cards})
     missing = [entry["id"] for entry in entries if entry["id"] not in used]
+    if missing and audit_coverage:
+        raise MDFError("发布页面漏覆盖 CHANGELOG 条目", code="release_notes_audit", details={"missing": missing})
     if missing:
         _problem(problems, "未覆盖条目 " + ", ".join(missing))
     project = _text(data.get("project"), "project", problems)
@@ -467,9 +469,9 @@ def audit_page(page: str, entries: list[dict]):
         raise MDFError("版本说明页面未通过自检", code="release_notes_audit", details={"problems": problems})
 
 
-def render_release_page(data, excerpt: str, *, version: str, date: str, previous: str) -> str:
+def render_release_page(data, excerpt: str, *, version: str, date: str, previous: str, audit_coverage=False) -> str:
     entries = parse_entries(excerpt)
-    model = assemble(data, entries)
+    model = assemble(data, entries, audit_coverage=audit_coverage)
     model.update(version=version, date=date, previous=previous)
     return render_page(model)
 
@@ -515,7 +517,8 @@ def prepare_release_notes(repo: Path, version: str, *, required: bool):
             data = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise MDFError("release-notes.json 不是合法 JSON", code="release_notes_invalid") from exc
-        page = render_release_page(data, excerpt, version=version, date=date, previous=previous)
+        page = render_release_page(data, excerpt, version=version, date=date, previous=previous,
+                                   audit_coverage=(path.parent / "commit-notes.json").is_file())
     else:
         model = _hotfix_model(excerpt)
         model.update(version=version, date=date, previous=previous)

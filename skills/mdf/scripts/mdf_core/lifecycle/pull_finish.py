@@ -19,13 +19,13 @@ def preflight(repo, source):
     if current_branch(repo) != source:
         raise MDFError("首次提交或更新 PR/MR 必须在源 worktree 执行", code="stage_branch")
     from mdf_core.inspection.validate_records import require_fixed_outcomes
-    kind = branch_details(source)["kind"]
+    kind = branch_details(source, repo=repo)["kind"]
     from mdf_core.workspace.workflow_policy import is_github_flow
     if is_github_flow(repo) and kind in {"release", "hotfix"}:
         from mdf_core.lifecycle.release_publish import require_published_source
         from mdf_core.lifecycle.delivery_state import locate
         _, data = locate(repo)
-        version = branch_details(source)["version"] or data.get("version")
+        version = branch_details(source, repo=repo)["version"] or data.get("version")
         require_published_source(repo, version, "HEAD", source=source)
     require_fixed_outcomes(repo, source)
     if kind == "adhoc":
@@ -191,7 +191,7 @@ def finish_lock(repo):
 
 def require_feature_identity(repo, source, ref):
     """从固定 source commit 校验 feature 身份；恢复不依赖本地分支或 worktree。"""
-    slug = branch_details(source)["slug"]
+    slug = branch_details(source, repo=repo)["slug"]
     record = git(repo, "show", f"{ref}:changes/unreleased/{slug}/delivery.json", check=False)
     if record.returncode:
         raise MDFError("feature 交付记录缺失", code="invalid_delivery")
@@ -213,13 +213,13 @@ def lookup_pull(repo, forge, source, *, number=None):
         if pull["source"] != source:
             raise MDFError("PR/MR 与指定的 source 不符", code="pull_state_changed")
     else:
-        details = branch_details(source)
+        details = branch_details(source, repo=repo)
         exact = head if details["kind"] == "hotfix" and details["version"] is None else None
         pull = forge.find(source, None, head=exact)
     if pull is None:
         return None, target_for(repo, source) if head is not None else None
     ref = pull["head"] if pull["state"] == "merged" else head
-    if branch_details(source)["kind"] == "feature":
+    if branch_details(source, repo=repo)["kind"] == "feature":
         require_feature_identity(repo, source, ref)
     target = target_for(repo, source, ref=ref)
     if pull["source"] != source or pull["target"] != target:
@@ -232,7 +232,7 @@ def finish(repo, source, settings, *, phase="close-out", number=None):
         _finish(repo, source, settings, phase=phase, number=number)
 
 
-def submit(repo, forge, source, target, pull, *, pm, fixed_head):
+def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=None):
     from mdf_core.workspace.squash import require_ready
     head = local_head(repo, source)
     if head is None:
@@ -245,12 +245,16 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head):
     remote = f"refs/remotes/origin/{target}"
     if pull is None and ancestor(repo, head, remote):
         raise MDFError("没有未合入提交；不创建 PR 或删除分支", code="no_pending_commits")
-    if pm:
+    if fast_candidate is not None:
+        if (head != fast_candidate["head"] or sha(repo, remote) != fast_candidate["policy_ref"]
+                or not ancestor(repo, remote, head)):
+            raise MDFError("快车道验收后 source 或 target 已变化", code="pull_state_changed")
+    elif pm:
         require_pm_diff(repo, remote, head, source)
     elif pull is None or head != pull["head"]:
         preflight(repo, source)
         head = sha(repo, f"refs/heads/{source}")
-    if not pm:
+    if not pm and fast_candidate is None:
         if current_branch(repo) == source:
             from mdf_core.lifecycle.target_integration import require_integrated
             accepted = require_integrated(repo, source, target)
@@ -258,7 +262,7 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head):
         elif not ancestor(repo, remote, head):
             raise MDFError("在工作分支合回最新 target 并增量验收", code="integration_required")
     require_ready(repo, source)
-    if not pm and (pull is None or head != pull["head"]):
+    if not pm and fast_candidate is None and (pull is None or head != pull["head"]):
         from mdf_core.lifecycle.consolidation import require_strict_candidate
         require_strict_candidate(repo, source, head)
     if local_head(repo, source) != head:
@@ -288,8 +292,8 @@ def retained_owner(repo, source, head, *, work=None):
     return None
 
 
-def _finish(repo, source, settings, *, phase, number, before_cleanup=None):
-    details = branch_details(source)
+def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_candidate=None):
+    details = branch_details(source, repo=repo)
     if details["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
         require_source(source)
@@ -318,7 +322,9 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None):
     if pull is None or pull["state"] == "open":
         if target is None:
             raise MDFError("源分支不存在，也未发现对应 PR/MR", code="missing_branch")
-        pull = submit(repo, forge, source, target, pull, pm=pm, fixed_head=False)
+        if details["kind"] == "fast" and fast_candidate is None:
+            raise MDFError("请在源 worktree 执行 fast-lane finish 完成验收并提交 PR", code="fast_lane_required")
+        pull = submit(repo, forge, source, target, pull, pm=pm, fixed_head=False, fast_candidate=fast_candidate)
     owner = worktree_map(repo).get(source) or retained_owner(repo, source, pull["head"])
     state = {"source": source, "target": target, "head": pull["head"],
              "retained_worktree": str(owner) if owner is not None else None}

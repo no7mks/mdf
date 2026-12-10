@@ -34,7 +34,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
     root, data = locate(repo)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
-    details = branch_details(source)
+    details = branch_details(source, repo=repo)
     from mdf_core.lifecycle.support_line import support_hotfix
     publishing = details["kind"] in {"release", "hotfix"}
     frozen = publishing and is_github_flow(repo) and not support_hotfix(repo, source, data=data)
@@ -98,7 +98,7 @@ def require_integrated(repo, source, target):
     if pending_attempt(repo, source):
         raise MDFError("本轮文档须重新 consolidate，再继续 merge/pr", code="consolidation_required")
     from mdf_core.workspace.gitutil import branch_details
-    if branch_details(source)["kind"] == "adhoc":
+    if branch_details(source, repo=repo)["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import material
         _, ledger = material(repo, source)
         if not ledger:

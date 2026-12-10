@@ -131,7 +131,8 @@ def validate_closeout_shape(
     ]
     slugs = actual_slugs
     if mode == "release":
-        if not slugs:
+        notes = spec.get("commit_notes") or {}
+        if not slugs and not any(row["disposition"] == "included" for row in notes.get("commits", [])):
             raise MDFError(
                 "release 模式至少需要一个 unreleased feature/bugfix/adhoc Change",
                 code="invalid_closeout_spec",
@@ -203,6 +204,7 @@ def validate_closeout_shape(
         "previous_tuple": previous_tuple,
         "release_date": release_date.isoformat(),
         "release_items": release_items,
+        "commit_notes": spec.get("commit_notes"),
         "hotfix": None,
         "hotfix_change": spec.get("hotfix_change"),
         "closures": closures,

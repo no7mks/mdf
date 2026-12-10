@@ -1,0 +1,32 @@
+# Fast lane
+
+树形：not-tree。每个子命令从当前 Git 对象核对适用条件。
+
+## 工作流（唯一执行契约）
+
+| # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 选择操作 | 约束 | 确认目标、source 及子命令 | 分支、已确认工作内容 | 2 | 明确缺项 |
+| 2 | 运行 CLI | 脚本 | 执行对应的 fast-lane 子命令 | 固定提交、裁定和报告 | 按返回状态续办 | 按原因修复或升舱 |
+
+使用 `python3 -B "$MDF_ROOT/scripts/mdf.py" fast-lane <操作> --repo "$REPO_ROOT"`。
+
+| 操作 | 调用参数 | 结果 |
+| --- | --- | --- |
+| `classify` | `--policy-ref <目标提交> --head <候选> [--source <分支>]` | 返回 `maint`、`code` 或 `standard` 及原因。分级只读 Git 对象和目标策略。 |
+| `start` | `--slug <slug>` | 从集成目标建立 `fast/<slug>` 与独立 worktree。 |
+| `check` | 在已提交的源 worktree 运行 | 对归属 module 及其下游执行 lint、build、quick，并运行 closeout branch check。 |
+| `finish` | `[--message <Conventional Commit>] [--backend codex\|cursor]` | 核验历史、整理未共享段、验证和轻审后，local 用 no-ff 合入，PR mode 创建或更新原 PR。 |
+| `promote` | `--work <工作描述>` | 在原 fast 分支建立标准 adhoc 账本；沿用已有工作和 PR，继续 adhoc 各项检查。 |
+
+### 分级与边界
+
+- Tier 0 适用于 github-flow PR mode 的薄入口升级和根 `.gitignore` 托管段。由 [trunk-pr](trunk-pr.md) 接管。
+- Tier 1 接受单模块内部改动，须逐笔核对全部 source commits。每条源码路径有唯一且相同的 module，允许伴随更新证据锁。
+- Tier 2 采用标准交付。feature、bugfix、release、hotfix、角色分支与已有交付材料优先按原契约续办。
+- 轻审核对可观察行为、公共接口、权限与计费、数据与迁移、跨 module 契约。发现变化时执行 `promote`。
+- 依赖清单、验证配置、指令文件、事实页、模板和高敏路径进入标准流程。路径集与行数护栏从目标提交的 `fast_lane` 读取。
+  可用 `enabled: false` 禁用，或用 `deny_paths` 追加禁区。默认护栏为 5 个文件、150 行。
+- `finish` 保留已共享提交及双亲 merge。验证保存在 `.mdf/reports/fast-lane/`。轻审收据存放于 Git common dir 的 `mdf/fast-lane/`。
+- 测试输入与审查规则分别计算指纹。目标只有无关文档变化时可复用证据，测试、fixture 或生效规则变化时重做对应检查。
+- PR mode 按 [CI 复核](ci-review.md) 在独立目标 checkout 重新审查。合并后执行 `$mdf close-out`。

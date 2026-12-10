@@ -76,11 +76,11 @@ def same_targets(actual, expected):
     return actual == expected and all(type(v) in (int, float) for v in actual.values())
 
 
-def valid_coverage(verification, branch, report):
+def valid_coverage(verification, branch, report, *, kind=None):
     from mdf_core.execution.verification import required_suite
     from mdf_core.workspace.gitutil import branch_details
 
-    kind = branch_details(branch)["kind"]
+    kind = kind or branch_details(branch)["kind"]
     if kind == "adhoc":
         return True
     items = verification._items_for_entry(required_suite(kind))

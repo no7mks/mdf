@@ -32,7 +32,7 @@ def inspect(repo, branch=None, *, refresh=True):
                 and configured(repo, target)['mode'] == 'pr' and not planning_only(repo, target, head)):
             raise MDFError('planning 须先通过完整文档历史检查，不得用 squash 隐藏代码改动', code='pr_required')
     source = branch
-    if branch_details(branch)['kind'] == 'pm':
+    if branch_details(branch, repo=repo)['kind'] == 'pm':
         from mdf_core.workspace.pm import require_pm_diff, rework_source
         from mdf_core.workspace.changelog_sync import sync_version
         from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
@@ -66,7 +66,7 @@ def inspect(repo, branch=None, *, refresh=True):
     role = parse_role_branch(branch)
     if role:
         owner = role[0]
-    if branch_details(branch)['kind'] == 'adhoc' and not role and not branch.startswith('codex/backmerge/'):
+    if branch_details(branch, repo=repo)['kind'] == 'adhoc' and not role and not branch.startswith('codex/backmerge/'):
         from mdf_core.lifecycle.adhoc_context import material
         from mdf_core.foundation.yamlutil import read_frontmatter
         root, ledger = material(repo, branch)
@@ -147,8 +147,8 @@ def require_ready(repo, branch=None):
     if branch != 'planning' and configured(repo)['mode'] != 'pr':
         return
     if not (branch == 'planning'
-            or branch_details(branch)['kind'] == 'pm'
-            or branch_details(branch)['supported']
+            or branch_details(branch, repo=repo)['kind'] == 'pm'
+            or branch_details(branch, repo=repo)['supported']
             or parse_role_branch(branch)):
         return
     plan = inspect(repo, branch)

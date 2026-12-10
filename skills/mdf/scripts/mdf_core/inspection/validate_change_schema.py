@@ -60,6 +60,12 @@ def validate_change_file(
     else:
         try:
             details = branch_details(source_branch)
+            if source_branch.startswith("fast/"):
+                from mdf_core.workspace.gitutil import fast_adhoc_identity
+                ledger = path.parent / "delivery.json"
+                if (not ledger.is_file() or ledger.is_symlink()
+                        or not fast_adhoc_identity(ledger.read_text(encoding="utf-8"), source_branch, expected_slug)):
+                    raise MDFError("fast 分支须先建立匹配的 adhoc 交付身份", code="invalid_delivery")
         except MDFError as exc:
             add_finding(findings, "change.source_branch", str(exc), rel)
         else:

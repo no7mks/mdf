@@ -296,3 +296,9 @@ python3 skills/mdf/scripts/mdf.py integrate status --repo /path/to/repository
 - 业务消息确认互等时，Agent 提示主导方，见[互等处理](../../../skills/mdf/references/integration-heartbeat.md)。
 - `bug-request` 需要 `--observed`、`--expected`、`--repro`、`--impact`。
 - 监听不创建 Bug，也不解释 `send` 正文。
+
+## 单模块快车道
+
+`fast-lane classify --repo <repo> --policy-ref <目标> --head <候选> [--source <分支>]` 输出 tier 与实际依据。
+`start --slug <slug>` 建 worktree，`check` 运行相关 module 的检查，`finish [--message <提交说明>]` 验收并合入或提交 PR。
+`promote --work <描述>` 在原分支建立 adhoc 材料。各操作均接受 `--repo`。见[快车道](../../../skills/mdf/references/fast-lane.md)。

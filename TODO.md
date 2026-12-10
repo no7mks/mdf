@@ -23,9 +23,8 @@
   - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）、
     静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验、
     受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
-  - CI 示例模板（`skills/mdf/assets/ci/`）在未设 `MDF_REVISION` 时，从被检出候选（`B+H` 形成的 `T`）的
-    `.agents/skills/mdf/mdf_entry.py` 单源读取 `REVISION`；树内仍保留 `gitflow` 与 `workflow ci`。
-- **同仓 PR 信任边界**：同仓 PR 视为可信任输入，CI 验收直接使用 `B+H`（`T`）的完整内容（包含其中的 MDF 本体修订与配置），不为隔离 PR commit 增加无用设计。
+  - CI 模板从 runner pin 或目标提交的薄入口读取 Core 修订。PR 使用目标 SHA，push 使用 before。
+- 同仓 PR 的验证对象为候选提交。快车道以目标侧策略准入；独立轻审在目标 checkout 读取规则，候选 diff 作为数据传入。
 - 必须完整保留四大高价值内核，演进目标是卸除防卫过当的流程税而非退回无序开发：
   1. **契约先行 + 角色物理隔离的双盲 TDD**（消除同源偏见；仅无外部契约变化的低风险小改动走轻量快车道）。
   2. **“过程增量账本”与“系统当前事实（SSOT）”严格分离**的文档体系。
@@ -35,7 +34,7 @@
 
 | 阶段 / 梯队 | 任务 | 推进原则 |
 | --- | --- | --- |
-| 第二梯队（日常高频降噪） | `T05` → `T07` | 先开通免目录轻量快车道（含薄入口升级），再上移 `evidence` 粒度消除 `consolidate` 文件级连坐 |
+| 第二梯队（日常高频降噪） | `T07` | 上移 `evidence` 粒度消除 `consolidate` 文件级连坐 |
 | 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（`code-review.md` 已拆至 350 行，前置完成） |
 | 第三梯队（深水区契约） | `T08` → `T09`（及未提前的 `T06`） | 先评估 `smoke` 耗时（371s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
@@ -55,33 +54,10 @@
   - 分开统计进程内退避查询、宿主事件唤醒次数与大模型主动轮询推理轮次。
   - Tokens 区分 `input`、`cached input` 与 `output`，结合返工轮次、压缩次数及新增目录/提交数前后对照。
 
-## T05 按影响面分级的免账本轻量快车道
-
-- [ ] 为低风险、小范围、无外部契约变化的改动设立免过程目录与免账本的轻量快车道。
-- 优先级：第二梯队（日常高频降噪，2A）；复用 `check` 静态检查入口。
-- 现状：`$mdf adhoc` 仍建独立材料目录与七项账本；既有分支的无账本收口仍强制创建 `changes/unreleased/<slug>/`、`CHANGE.md` 及全套报告；
-  在 `github-flow` PR mode 下，连 1 行 `.agents/skills/mdf/mdf_entry.py` 薄入口升级也被 `trunk-pr` 归入需跑 `smoke` 的重型 `adhoc` PR。
-- 实施范围：
-  - 建立基于变更影响面的分级判据（综合公开接口、配置 schema、权限/鉴权、数据迁移与跨模块依赖，而非仅看改动行数）。
-  - 为确认无外部契约变化的低风险小改动（小文案修正、局部非契约配置调整、微小内部修补，以及 `.agents/skills/mdf/` 薄入口升级等极轻量维护改动）开通免账本快车道：
-    - 免建 `changes/unreleased/<slug>/` 过程目录、阶段勾选账本与冗余过程报告。
-    - 仅执行必要的针对性测试（如相关 `quick` 用例）与确定性静态检查，单提交直通集成（本地合入或轻量 PR）。
-  - 明确完整双盲 TDD 与标准交付流转的边界：触及外部行为契约、高敏路径（权限、安全、计费、存储结构）或跨模块特性仍走标准隔离流程。
-  - 快车道实施中一旦检测到影响面越界，平滑升级为标准交付并复用已完成成果。
-- 边界与待决策：
-  - 快车道准入校验与升级条件在启动时定型；发版说明需汇总时支持从规范化 Git 提交提取，不再强迫每笔微小改动落地独立 `changes/` 子目录。
-- 完成并删除的条件：
-  - 日常小修小补与薄入口升级无需创建 `changes/unreleased/<slug>/` 与多份账本即可合规单提交集成，版本下变更子目录堆积显著消除。
-  - 触及公开契约、权限或数据结构的改动即使只有数行也会被准确路由至标准流程。
-- 参考起点：
-  - [Adhoc 流程](skills/mdf/references/adhoc.md)
-  - [无账本收口](skills/mdf/references/adhoc-change.md)
-  - [Trunk PR 接管](skills/mdf/scripts/mdf_core/workspace/dev_pr.py)
-
 ## T07 证据粒度向公开契约层上移
 
 - [ ] 区分内部私有实现微调与外部可感知契约变动，消除文件级连坐引发的机械盖章提交。
-- 优先级：第二梯队（日常高频降噪，2B，位于 `T05` 之后）；复用 `check` 与 `fact-audit` 的分层检查。
+- 优先级：第二梯队（日常高频降噪，2B）；复用 `check` 与 `fact-audit` 的分层检查。
 - 现状：`56f8087` 已落地受管复核记录 `.mdf/evidence.lock`（按 `(document_oid, evidence_oid)` 记录“已复核未变”），免除了应付式修改文档正文；
   但 `validate_evidence.py` 仍绑定具体源码路径，私有重构或改注释仍会变更 `evidence_oid` 并在 `consolidate` 全库 strict 校验时触发复核与锁更新。
 - 实施范围：

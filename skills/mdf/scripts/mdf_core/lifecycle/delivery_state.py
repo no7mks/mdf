@@ -94,7 +94,7 @@ def material_root(repo, slug, *, owner=None):
     """consolidate 后继续使用已归入版本目录的同一份交付材料。"""
     owner = owner if owner is not None else current_branch(repo)
     root = safe(repo, repo / "changes" / "unreleased" / slug)
-    details = branch_details(owner)
+    details = branch_details(owner, repo=repo)
     if details["kind"] == "hotfix" and details["version"] is None:
         from mdf_core.lifecycle.hotfix_version import delivery_record
         record = delivery_record(repo, owner)
@@ -116,7 +116,7 @@ def material_root(repo, slug, *, owner=None):
 def locate(repo, slug=None, *, owner=None):
     owner = owner if owner is not None else owner_branch(current_branch(repo))
     if slug is None:
-        slug = unreleased_slug(branch_details(owner))
+        slug = unreleased_slug(branch_details(owner, repo=repo))
     root = material_root(repo, slug, owner=owner)
     if not (root / "delivery.json").is_file():
         raise MDFError("交付记录缺失", code="invalid_delivery")
@@ -133,7 +133,7 @@ def locate(repo, slug=None, *, owner=None):
         raise MDFError("起点必须为完整 commit hash", code="invalid_delivery")
     if git(repo, "merge-base", "--is-ancestor", base, "HEAD", check=False).returncode:
         raise MDFError("当前分支不包含交付起点", code="invalid_delivery")
-    if owner.startswith("adhoc/"):
+    if owner.startswith(("adhoc/", "fast/")):
         from mdf_core.lifecycle.adhoc import require_identity
         require_identity(data)
     return root, data

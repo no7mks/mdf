@@ -62,7 +62,8 @@ def test_workflows_have_one_complete_table_and_matching_unicode_steps():
                 "contract-switch.md", "code-review-repair.md", "dispatch-header.md",
     }
     workflows = [p for p in documents if p.name not in nonprocedural]
-    assert len(workflows) == 68
+    assert root / "references/fast-lane.md" in workflows
+    assert len(workflows) == 69
     assert not (root / "intents").exists()
     for path in workflows:
         text = path.read_text(encoding="utf-8")

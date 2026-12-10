@@ -88,7 +88,16 @@ def apply_closeout(
             adrs,
             evidence,
         ) = aggregate_release_changes(repo, all_slugs)
+        if context.get("commit_notes"):
+            evidence = {**evidence, "artifacts": [*evidence.get("artifacts", []),
+                        f"changes/{context['version']}/commit-notes.json", f"changes/{context['version']}/release-reconciliation.md"]}
+        for row in (context.get("commit_notes") or {}).get("commits", []):
+            if row["disposition"] == "included":
+                notes[row["category"]].append(row["note"])
+                breaking = breaking or row["breaking"]
         hotfix_body = None
+    from mdf_core.lifecycle.closeout_commit import release_bump
+    bumps = release_bump(context, notes, breaking)
     if context.get("require_release_notes") and not any(notes.values()):
         raise MDFError("发布版本需要实际 release notes", code="empty_release_notes")
     if support and (closed_ids or deferred_ids):
@@ -286,6 +295,7 @@ def apply_closeout(
     return apply_version_closeout(
         repo,
         context,
+        bumps=bumps,
         all_slugs=all_slugs,
         notes=notes,
         breaking=breaking,

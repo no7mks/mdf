@@ -63,9 +63,9 @@ def command_pre_gitflow_finish(args):
     repo = repo_path(args.repo)
     require_git_root(repo)
     branch = current_branch(repo)
-    if not branch_details(branch)["supported"]:
+    if not branch_details(branch, repo=repo)["supported"]:
         raise MDFError("hook 只在 owner 交付分支执行", code="unsupported_branch")
-    if branch_details(branch)["kind"] == "adhoc":
+    if branch_details(branch, repo=repo)["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
         require_source(branch)
     if load_manifest(repo).get("state") != "ready":

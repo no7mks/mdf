@@ -4,6 +4,11 @@
 
 Mars Development Flow；面向 Git 仓库的版本化文档与交付流程。
 
+## Fast lane
+
+按改动影响面选择交付成本。Tier 0（maint）是可逐字节核验的入口维护，Tier 1（code）是单模块内部改动，Tier 2（standard）使用标准交付。
+`policy_ref` 是用于判定准入的固定目标提交。`fast_scope_digest` 绑定改动路径、两端 blob 和文件 mode。
+
 ## Hub 与 Worker
 
 Hub 是同一 clone 的本地任务协调目录。Worker 是另一会话中接受某个槽位的执行者。

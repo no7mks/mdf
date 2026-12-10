@@ -29,7 +29,7 @@ def associated_suites(repo, slug):
 
 def evidence_path(repo):
     branch = current_branch(repo)
-    details = branch_details(branch)
+    details = branch_details(branch, repo=repo)
     slug = unreleased_slug(details)
     return safe(
         repo,

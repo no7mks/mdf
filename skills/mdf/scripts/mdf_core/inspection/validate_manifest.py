@@ -118,6 +118,11 @@ def validate_manifest(
                 f"schema_version must be {SCHEMA_VERSION}；用 $mdf migrate 收敛到当前契约",
                 ".mdf/manifest.yaml",
             )
+    from mdf_core.inspection.fast_lane import validate_fast_lane
+    try:
+        validate_fast_lane(manifest)
+    except MDFError as exc:
+        add_finding(findings, "manifest.fast_lane", str(exc), ".mdf/manifest.yaml")
     from mdf_core.workspace.hooks import validate_hooks
     from mdf_core.workspace.merge_policy import config
     try:

@@ -219,11 +219,17 @@ def derive_closeout_spec(
             "--deferred-acceptance-json 必须是对象",
             code="invalid_closeout_spec",
         )
+    from mdf_core.lifecycle.release_commits import closeout_notes
+    raw = _json_argument(getattr(args, "commit_notes_json", None), name="--commit-notes-json", default=None)
+    if raw is not None and mode != "release":
+        raise MDFError("commit-notes 仅适用于 release", code="invalid_closeout_spec")
+    commit_notes = closeout_notes(repo, raw, previous, version)
     commands = repo_branch_commands(repo, mode)
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": mode,
         "expected_branch": details["name"],
+        "commit_notes": commit_notes,
         "version": version,
         "previous_version": previous,
         "release_date": release_date,

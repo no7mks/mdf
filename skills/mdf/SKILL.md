@@ -66,6 +66,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
                  ├──── deliver [<target>] [--until <intent>] [--yolo] ────→ references/deliver.md
                  ├──── worker <slot|role> ────────────────────────────────→ references/worker.md
                  ├──── start ─────────────────────────────────────────────→ references/start.md
+                 ├──── fast-lane <操作> ──────────────────────────────────→ references/fast-lane.md
                  ├──── adhoc [<工作描述>] ────────────────────────────────→ references/adhoc.md
                  ├──── design ────────────────────────────────────────────→ references/design.md
                  ├──── write-tests ───────────────────────────────────────→ references/write-tests.md

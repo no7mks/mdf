@@ -94,25 +94,25 @@ def gitignore_problem(path: Path) -> str | None:
     return None
 
 
-def project_gitignore_text(text: str) -> str:
+def project_gitignore_text(text: str, *, header=MDF_IGNORE_HEADER, lines=MDF_IGNORE_LINES) -> str:
     """补齐 MDF 本地产物的根目录 ignore。"""
     entry_ignore = f"/{ENTRY_DIR.as_posix()}/"
     raw_lines = [line for line in text.splitlines(keepends=True) if line.rstrip("\r\n ") != entry_ignore]
     stripped = [line.strip() for line in raw_lines]
-    missing = [item for item in MDF_IGNORE_LINES if item not in stripped]
+    missing = [item for item in lines if item not in stripped]
     text = "".join(raw_lines)
     if not missing:
         return text
     block = "".join(f"{item}\n" for item in missing)
     header_at = next(
-        (index for index, line in enumerate(stripped) if line == MDF_IGNORE_HEADER),
+        (index for index, line in enumerate(stripped) if line == header),
         None,
     )
     if header_at is None:
         if not text:
-            return f"{MDF_IGNORE_HEADER}\n{block}"
+            return f"{header}\n{block}"
         prefix = text if text.endswith("\n") else text + "\n"
-        return f"{prefix}\n{MDF_IGNORE_HEADER}\n{block}"
+        return f"{prefix}\n{header}\n{block}"
     end = header_at + 1
     while end < len(stripped) and stripped[end]:
         end += 1
@@ -128,7 +128,7 @@ def read_project_gitignore(repo: Path) -> str:
     if problem:
         raise HomeError(problem, "managed_symlink")
     try:
-        return path.read_text(encoding="utf-8") if path.is_file() else ""
+        return path.read_bytes().decode("utf-8") if path.is_file() else ""
     except UnicodeDecodeError as exc:
         raise HomeError(f".gitignore 不是 UTF-8: {path}", "gitignore_unreadable") from exc
 
@@ -351,17 +351,19 @@ def _render_once(text: str, old: str, new: str, label: str) -> str:
     return text.replace(old, new, 1)
 
 
-def _host_files(tree: Path, revision: str, source: str) -> dict[str, bytes]:
-    skill = tree / "assets" / "host" / "SKILL.md"
-    spec = tree / "agents" / "openai.yaml"
-    entry = tree / "assets" / "host" / "mdf_entry.py"
-    if not skill.is_file() or not spec.is_file() or not entry.is_file():
-        raise HomeError("版本缺少引导指针", "install_missing_host_skill")
-    rendered_entry = _render_once(entry.read_text(encoding="utf-8"), 'REVISION = ""', "REVISION = " + json.dumps(revision), "REVISION")
+def _host_files(tree: Path, revision: str, source: str, *, read_bytes=None) -> dict[str, bytes]:
+    read = read_bytes or (lambda path: (tree / path).read_bytes())
+    try:
+        skill = read("assets/host/SKILL.md")
+        spec = read("agents/openai.yaml")
+        entry = read("assets/host/mdf_entry.py").decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except OSError as exc:
+        raise HomeError("版本缺少引导指针", "install_missing_host_skill") from exc
+    rendered_entry = _render_once(entry, 'REVISION = ""', "REVISION = " + json.dumps(revision), "REVISION")
     rendered_entry = _render_once(rendered_entry, 'SOURCE = ""', "SOURCE = " + json.dumps(source), "SOURCE")
     return {
-        "SKILL.md": skill.read_bytes(),
-        "agents/openai.yaml": spec.read_bytes(),
+        "SKILL.md": skill,
+        "agents/openai.yaml": spec,
         "mdf_entry.py": rendered_entry.encode("utf-8"),
     }
 
@@ -689,6 +691,8 @@ def upgrade(
             if not launcher.is_file():
                 raise HomeError("归档缺少 scripts/mdf_launcher.py", "upgrade_missing_skill")
             installed_payload = _run_payload_install(launcher, project, commit, extracted, source)
+        if not source.startswith(("https://", "ssh://", "git@")):
+            print("本地 SOURCE 升级须走标准交付流程。", file=sys.stderr)
         payload["revision"] = commit
         payload["root"] = str(installed_payload.get("root") or (core_dir(project) / commit).resolve())
         payload["log"] = installed_payload.get("log")

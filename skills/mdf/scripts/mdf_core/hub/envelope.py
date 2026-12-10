@@ -125,7 +125,7 @@ def assemble(repo, kind, slot, payload):
     require(all(isinstance(payload.get(k), str) and payload[k].strip() for k in ("instance", "round", "instructions")),
             "需要交付实例、轮次和本槽执行说明", "invalid_arguments")
     roster = None
-    details = branch_details(branch)
+    details = branch_details(branch, repo=repo)
     if details["kind"] in {"feature", "bugfix", "adhoc", "release", "hotfix"}:
         require(slug == unreleased_slug(details), "交付名与 owner 分支不符")
     if (repo / "changes/unreleased" / slug / "delivery.json").exists() or role != "reviewer":

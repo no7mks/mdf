@@ -97,6 +97,7 @@
   - owner 可用 `--external reviewer,qa` 或 `--no-external` 选人，见 [Hub](hub.md)。
 - `$mdf start`（可带 `--manual`）：按 Gitflow 创建本地交付分支；始终在
   `<repo-name>-worktrees/` 下建立 worktree
+- `$mdf fast-lane <操作>`：分级、启动、验证、完成或升舱单模块内部改动
 - `$mdf adhoc [<工作描述>]`：自动命名临时 worktree，按六项 objectives 完成工作并按配置收口
 - `$mdf design`：确认设计、测试策略和共享代码底座
 - `$mdf write-tests`：按目标编写可执行测试；不要求全绿
@@ -200,7 +201,7 @@ $mdf clarify 要不要把缓存放到 Redis
 - 起步：`bootstrap`、`init`、`init migrate`、`migrate`
 - 规划：`intake`、`jot`、`jot promote`、`bug create`、`prp create`、`prp review`、`prp split`；
   `tree`、`prp tree`、`clarify`
-- 交付：`next`、`deliver`、`start`、`adhoc`、`design`、`write-tests`、`implement`、`converge`、`lint`；
+- 交付：`next`、`deliver`、`start`、`adhoc`、`fast-lane`、`design`、`write-tests`、`implement`、`converge`、`lint`；
   `worker`、`fix`、`bug close`、`verify`、`code-review`、`squash`、`fact update`、`fact audit`；
   `catch-up`、`consolidate`、`reconcile`、`merge`、`publish`、`sync-changelog`、`incremental-integration`、`pr`、`close-out`
 - 维护：`check`、`archive`、`fact audit`、`prettify`、`upgrade`；
@@ -303,6 +304,9 @@ $mdf clarify 要不要把缓存放到 Redis
       不实施新 PRP；无开发则预勾 owner 开发/converge）。
     - collab-mode 在 start 完成本仓准备后交接，由另一 workspace 的接手 Agent 调度两端。
     - bugfix/hotfix 均写 objectives checklist（roster `0,0` 由 start 写入）。
+- `$mdf fast-lane <操作>`
+  - 用法：`$mdf fast-lane start --slug cleanup`。操作与参数见 fast-lane 契约。
+  - 用途：确定性筛选改动，在免账本 worktree 内完成独立轻审、验证与集成。
 - `$mdf adhoc [<工作描述>]`
   - 用法：`$mdf adhoc 更新配置说明`；省略描述时从已有 adhoc 的 work 或已明确对话恢复。
   - 用途：在独立 worktree 连续完成临时小工作；slug 与七项 objectives 直接生成。
@@ -439,7 +443,7 @@ $mdf clarify 要不要把缓存放到 Redis
   - 用法：`$mdf dev-pr [<slug>]`；PR mode 接管 develop 未共享 commits，补材料和检查后 PR。
   - sync 的 non-trivial develop 增量委托同一流程，项目可覆盖默认 trivial 路径规则。
 - `$mdf trunk-pr`
-  - 用法：`$mdf trunk-pr [<slug>]`。仅 github-flow + PR mode，纯项目记录走 `pm/*`，其余整批走 `adhoc/*`。
+  - 用法：`$mdf trunk-pr [<slug>]`。仅 github-flow + PR mode，项目记录与已核验的入口维护走 `pm/*`，其余整批走 `adhoc/*`。
 - `$mdf sync`
   - 用法：`$mdf sync`；展示关系图，确认后先拉后推三大 trunk，多余分支只报告；禁止 force-push。
   - PR mode：master/develop 分叉或本地领先增量无法证明合规时转 PR/MR 计划；

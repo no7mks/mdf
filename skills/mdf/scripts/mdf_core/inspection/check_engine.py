@@ -142,7 +142,7 @@ def _repo_metadata(repo, findings):
             state = "invalid"
     if root == repo:
         try:
-            branch = branch_details(current_branch(repo))
+            branch = branch_details(current_branch(repo), repo=repo)
         except MDFError as exc:
             branch_error = str(exc)
             findings.append(Finding("branch.invalid", branch_error))

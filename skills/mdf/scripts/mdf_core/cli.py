@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Mars Development Flow deterministic core"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
+    from mdf_core.lifecycle.fast_lane_flow import register as register_fast_lane
+    register_fast_lane(subparsers)
     from mdf_core.hub.commands import register
     register(subparsers)
 
@@ -205,7 +207,14 @@ def build_parser() -> argparse.ArgumentParser:
     archive.add_argument("--dry-run", action="store_true")
     archive.set_defaults(func=command_archive)
 
+    from mdf_core.lifecycle.release_commits import command as release_commits
+    commits = subparsers.add_parser("release-commits")
+    for key in ("repo", "base", "head"):
+        commits.add_argument("--" + key, required=True)
+    commits.set_defaults(func=release_commits)
+
     closeout = subparsers.add_parser("release-closeout")
+    closeout.add_argument("--commit-notes-json")
     closeout.add_argument("--repo", required=True)
     closeout.add_argument("--release-date")
     closeout.add_argument("--closures-json")
@@ -224,7 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     consolidate = subparsers.add_parser("consolidate")
     consolidate.add_argument("--repo", required=True)
     consolidate.add_argument("--incremental", action="store_true")
-    for name in ("release-date", "closures-json", "deferred-acceptance-json", "hotfix-change-json"):
+    for name in ("release-date", "closures-json", "deferred-acceptance-json", "hotfix-change-json", "commit-notes-json"):
         consolidate.add_argument(f"--{name}")
     consolidate.set_defaults(func=command_consolidate, dry_run=False)
 

@@ -79,8 +79,10 @@ release 在步骤 1–2 核对已交付工作，补齐遗漏的 Change；Gitflow
 - release 内修复有明确 child 归属时补原 child；独立的 release 工作先记入核对记录，不创建 `source_branch: release/*` 的 child。
   - 首次 CLI 正常聚合、归档后，补入版本根 Change 的成果、`release_notes`、evidence 和 CHANGELOG；提交后再执行 `consolidate --incremental`。
   - 不提前创建版本根 Change，否则 CLI 会跳过首次聚合；上述补齐完成前不得进入 publish 或 merge/pr。
-- 首次 release 聚合仍须至少一份合法 child 及实际 release notes；仅有 release 自身工作而不满足此条件时停止并报告。
-  - 不制造空壳 child、不伪造 source，也不提前造版本根绕过该约束。
+- 运行 `release-commits --repo <repo> --base <sha> --head <sha>` 获取固定区间的落地提交、其成员和归属 child。
+  对未被 child 覆盖的提交提供 `--commit-notes-json`。每个 SHA 恰好出现一次。完整 revert 写排除理由，部分 revert 只写剩余效果。
+  - included 需要 category、note 与布尔 breaking。含 breaking 标记时声明 true 并采用 major。excluded 需要 reason。
+  - 有实际 included 说明时允许无 child 发版。CLI 将 JSON 与对账明细归档至版本目录；锁定轮复用归档，发布页面覆盖这些条目。
 - 已 revert 且无剩余效果的改动、纯项目记录等写明排除理由；部分 revert 按候选保留的实际效果记录。
   - 已在 `support/*` hotfix 发布的条目合入主线后，本版 CHANGELOG 不重复照抄（确需提及则注明同步自原 patch 版本）。
   - 同步修订已有 child 的失效 `release_notes`、Proposal/Bug 引用与 outcomes；无可发布条目时用 `release_notes: none`，保留历史证据。

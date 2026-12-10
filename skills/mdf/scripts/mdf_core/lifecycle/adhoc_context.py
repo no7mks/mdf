@@ -22,7 +22,7 @@ def material(repo, source, slug=None):
     """优先精确身份；默认目录冲突时使用稳定 source hash，绝不覆盖别的交付。"""
     require_source(source)
     parent = safe(repo, repo / "changes/unreleased")
-    default = parent / branch_details(source)["slug"]
+    default = parent / branch_details(source, repo=repo)["slug"]
     matches = []
     for root in sorted(parent.iterdir()) if parent.is_dir() else []:
         root = safe(repo, root)

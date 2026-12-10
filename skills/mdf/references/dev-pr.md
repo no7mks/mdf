@@ -103,3 +103,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" dev-pr --repo "$REPO_ROOT" --slug <slug>
   - 任一 non-trivial 令整串转 dev-pr；不能用最终 diff 或 revert 抵消历史改动。
   - 全 trivial 且可直接 push 时沿用同步；diverged 仍转 dev-pr，避免直接集成受保护 trunk。
   - planning/backmerge 仍沿用其专用例外；远端 branch protection 不受本规则覆盖。
+
+## 维护路径
+
+`closeout.trivial_paths` 用于 gitflow 或 local 维护判断。github-flow PR 的入口维护按 [trunk-pr](trunk-pr.md) 的对象校验放行。

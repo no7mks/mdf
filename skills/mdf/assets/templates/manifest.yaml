@@ -14,6 +14,12 @@ implementation_roots:
 #   mode: pr
 #   provider: github
 #   trivial_paths: [".mdf/*", ".codex/*", "AGENTS.md"] # 可选；替代 MDF 默认 trivial 路径
+# 可选快车道护栏。deny_paths 追加到内置禁区。
+# fast_lane:
+#   enabled: true
+#   deny_paths: []
+#   max_files: 5
+#   max_lines: 150
 # 可选 hooks 配置见 references/hooks/post-gitflow-start.md。
 # fact 前的 hook 见 references/hooks/pre-gitflow-finish.md。
 # 可选项目 rule：与 MDF rule merge，冲突时 project 优先；仅 rule，不支持 command。

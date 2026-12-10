@@ -1,6 +1,8 @@
 # 无账本 Adhoc 收口
 
 本页处理已有分支的实际成果；不创建 `delivery.json`、`objectives.md` 或虚拟 start 记录。
+已有材料按本页核对。普通分支尚无交付材料时，先以固定目标和 source 调用 [fast-lane classify](fast-lane.md)。
+返回 code 时，按快车道完成验证、轻审与集成。
 由 pr 的准备阶段或 local close-out 委托；PR 已 merged 时只执行合并后续办。
 
 ## 决策树

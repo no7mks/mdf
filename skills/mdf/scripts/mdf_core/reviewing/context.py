@@ -86,7 +86,7 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
         raise MDFError("source 与 target 需要唯一 merge-base", code="invalid_review_base")
     merge_base = bases[0]
     publication = backmerge_identity(repo, source, head) if source.startswith("codex/backmerge/") else None
-    details = branch_details(source)
+    details = branch_details(source, repo=repo, ref=head)
     integration_head = None
     if publication:
         details = {"supported": True, "kind": "backmerge", "version": publication["version"]}
@@ -168,7 +168,10 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
         verification = json.loads(artifacts.get(root + "/verification-report.json", "{}"))
         if not isinstance(verification, dict) or verification.get("all_passed") is not True:
             incomplete.append("verification-report.json 未声称通过")
-        elif not valid_coverage(artifact_config.verification(), delivery["branch"], verification):
+        elif (source.startswith("fast/") and (verification.get("branch") != source or verification.get("scope") != "smart"
+                or not verification.get("results") or not all(isinstance(r, dict) and r.get("passed") is True for r in verification["results"]))):
+            incomplete.append(root + "/verification-report.json")
+        elif not valid_coverage(artifact_config.verification(), delivery["branch"], verification, kind=details["kind"] if not publication else None):
             incomplete.append(root + "/verification-report.json")
     except ValueError:
         incomplete.append("verification-report.json 无效")

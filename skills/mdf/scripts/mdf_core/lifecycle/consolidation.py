@@ -44,7 +44,7 @@ def validate_candidate(repo, source, head):
     """在已提交的候选上执行与 IG 相同的全库检查。"""
     from mdf_core.commands_misc import validation_payload
     from mdf_core.lifecycle.target_integration import require_current_head
-    if branch_details(source)["kind"] not in {"feature", "bugfix", "release", "hotfix"}:
+    if branch_details(source, repo=repo)["kind"] not in {"feature", "bugfix", "release", "hotfix"}:
         return {}
     require_current_head(repo, source, head)
     result, code = validation_payload(repo, "strict")
@@ -56,7 +56,7 @@ def validate_candidate(repo, source, head):
 
 
 def require_strict_candidate(repo, source, head):
-    if branch_details(source)["kind"] == "adhoc":
+    if branch_details(source, repo=repo)["kind"] == "adhoc":
         return
     path = record_path(repo, source)
     receipt = read_json(path)
@@ -102,6 +102,8 @@ def update_child_objects(repo, root, data):
 
 def release_paths(repo, result, version):
     owned = {"CHANGELOG.md", ".mdf/manifest.yaml", f"changes/{version}/CHANGE.md", f"changes/{version}/delivery.json"}
+    if (repo / "changes" / version / "commit-notes.json").is_file():
+        owned.update(f"changes/{version}/{name}" for name in ("commit-notes.json", "release-reconciliation.md"))
     owned.update(result.get("rewrites", []))
     from mdf_core.lifecycle.closeout_objects import active_objects
     objects = active_objects(repo)
@@ -166,7 +168,7 @@ def consolidate(repo, args):
         raise MDFError("consolidate 前置未完成", code="stage_prerequisite", details={"pending": pending})
     from mdf_core.lifecycle.catchup import require_completed_attempt
     require_completed_attempt(repo, source)
-    details = branch_details(source)
+    details = branch_details(source, repo=repo)
     if details["kind"] != "adhoc":
         from mdf_core.execution.coverage import valid_coverage
         from mdf_core.execution.verification import repo_verification
@@ -194,6 +196,25 @@ def consolidate(repo, args):
         from mdf_core.lifecycle.closeout_render import changelog_excerpt
         changelog_excerpt((repo / "CHANGELOG.md").read_text(), version)
     pending_page = None
+    if versioned and result is None:
+        archive = root / "commit-notes.json"
+        archive_path = archive.relative_to(repo).as_posix()
+        additions = git(repo, "log", "--reverse", "--diff-filter=A", "--format=%H", "--", archive_path).stdout.split()
+        if archive.is_file() or additions or getattr(args, "commit_notes_json", None):
+            if not archive.is_file() or not additions:
+                raise MDFError("锁定轮缺少首次归档的 commit-notes", code="invalid_reconciliation")
+            from mdf_core.lifecycle.release_commits import validate_notes
+            from mdf_core.foundation.yamlutil import read_frontmatter
+            notes = read_json(archive)
+            previous = read_frontmatter(root / "CHANGE.md")[0]["previous_version"]
+            base = sha(repo, f"refs/tags/v{previous}") if previous != "none" else notes["base"]
+            recorded = additions[0]
+            if (json.loads(git(repo, "show", f"{recorded}:{archive_path}").stdout) != notes
+                    or not ancestor(repo, notes["head"], recorded)):
+                raise MDFError("锁定轮的 commit-notes 与首次归档不符", code="invalid_reconciliation")
+            validate_notes(repo, notes, base, notes["head"])
+            if args.commit_notes_json and json.loads(args.commit_notes_json) != notes:
+                raise MDFError("锁定轮须复用已归档的 commit-notes", code="invalid_reconciliation")
     if versioned and (result is None or details["kind"] == "hotfix"):
         from mdf_core.documents.release_notes import prepare_release_notes
         pending_page = prepare_release_notes(repo, str(version), required=details["kind"] == "release")

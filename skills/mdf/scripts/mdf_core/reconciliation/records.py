@@ -42,7 +42,7 @@ def supplied_changes(repo, release, spec, *, allow_empty=False):
         if (not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug)
                 or slug in snapshots or not isinstance(owned, list) or not owned or not set(owned) <= commits):
             raise MDFError("changes 需要唯一 slug 与区间内 commit", code="invalid_reconciliation")
-        if covered & set(owned):
+        if len(set(owned)) != len(owned) or covered & set(owned):
             raise MDFError("同一 commit 被重复分配到多个 Change", code="invalid_reconciliation")
         covered.update(owned)
         notes = change.get("release_notes")
@@ -63,8 +63,8 @@ def supplied_changes(repo, release, spec, *, allow_empty=False):
         reasons = spec.get("exclusions", {})
         if any(not isinstance(reasons.get(c), str) or not reasons[c].strip() for c in omitted):
             raise MDFError("不生成 Change 的 commit 须逐项说明核对依据", code="invalid_reconciliation")
-    if covered & omitted or covered | omitted != commits:
-        raise MDFError("区间对账未完整覆盖 commits", code="invalid_reconciliation")
+    from mdf_core.lifecycle.release_commits import require_coverage
+    require_coverage(commits, covered, spec.get("excluded_commits", []))
     return snapshots
 
 

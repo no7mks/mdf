@@ -13,38 +13,12 @@ from mdf_core.foundation.errors import MDFError  # noqa: E402
 from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import validate  # noqa: E402
-from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
+from mdf_core.workspace.merge_policy import ancestor, git, sha  # noqa: E402
 from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source  # noqa: E402
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
 
 
-def invoke(repo, backend, prompt, body, schema, prefix):
-    output = prefix.with_suffix('.json')
-    if backend == 'codex':
-        command = ['codex', '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--json',
-                   '--output-schema', str(schema), '-o', str(output), prompt]
-    else:
-        command = ['agent', '-p', '--mode=ask', '--output-format', 'json', prompt]
-    proc = subprocess.run(command, cwd=repo, input=json.dumps(body, ensure_ascii=False),
-                          text=True, capture_output=True, check=False)
-    prefix.with_suffix('.stdout.log').write_text(proc.stdout)
-    prefix.with_suffix('.stderr.log').write_text(proc.stderr)
-    if proc.returncode:
-        raise MDFError(f'{backend} reviewer 执行失败；读取 {prefix}.stderr.log', code='reviewer_failed')
-    try:
-        if backend == 'codex':
-            result = json.loads(output.read_text())
-        else:
-            envelope = json.loads(proc.stdout)
-            if envelope.get('subtype') != 'success' or envelope.get('is_error'):
-                raise ValueError('CLI 返回失败')
-            result = json.loads(envelope['result'])
-            output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
-        if not isinstance(result, dict):
-            raise ValueError('回复不是 JSON object')
-        return result
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise MDFError('reviewer 未返回完整 JSON；保留原始日志', code='invalid_review_report') from exc
+from mdf_core.reviewing.reviewer_cli import invoke
 
 
 def snapshot(repo):
@@ -81,7 +55,9 @@ def run(args):
         (output / 'contract-switch.json').write_text(json.dumps(proof, ensure_ascii=False, indent=2) + '\n')
         return 0
     from mdf_core.workspace.changelog_sync import sync_version
-    if sync_version(args.source or ''):
+    from mdf_core.inspection.fast_lane import is_entry_upgrade
+    entry = is_entry_upgrade(args.source)
+    if entry or sync_version(args.source or ''):
         from mdf_core.workspace.pm import require_pm_diff
         from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
         if not args.head or not args.policy_ref:
@@ -95,8 +71,20 @@ def run(args):
         if snapshot(repo) != original:
             raise MDFError('同步记录审查期间 checkout 已变化', code='reviewer_modified_checkout')
         proof = {'source': args.source, 'target': args.target, 'base': base, 'head': head, 'decision': 'pass'}
-        (output / 'changelog-sync.json').write_text(json.dumps(proof, ensure_ascii=False, indent=2) + '\n')
+        proof_file = 'entry-upgrade.json' if entry else 'changelog-sync.json'
+        (output / proof_file).write_text(json.dumps(proof, ensure_ascii=False, indent=2) + '\n')
         return 0
+    from mdf_core.inspection.fast_lane import classify, ordinary_source
+    from mdf_core.workspace.workflow_policy import integration_branch
+    if args.source and ordinary_source(args.source) and args.head and args.policy_ref:
+        result = classify(repo, args.policy_ref, args.head, source=args.source)
+        if result["tier"] == "code":
+            from mdf_core.reviewing.light_context import light_context, review
+            if (args.target != integration_branch(repo, result["policy_ref"]) or not ancestor(repo, result["policy_ref"], result["head"])
+                    or snapshot(repo) != [result["head"], "", "", ""]):
+                raise MDFError("轻审须绑定干净候选 checkout 与目标分支", code="invalid_review_context")
+            report = review(repo, light_context(repo, result), args.backend, output, invoke)
+            return 0 if report["decision"] == "pass" else 1
     prior_path = getattr(args, 'previous_report', None)
     previous = read_json(Path(prior_path)) if prior_path else None
     ctx = context(repo, args.source, args.head, args.policy_ref, getattr(args, 'review_base', None), previous)

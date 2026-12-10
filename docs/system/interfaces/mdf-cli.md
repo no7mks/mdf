@@ -73,6 +73,8 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 
 | 命令 | 类别 | 页面 |
 | --- | --- | --- |
+| `fast-lane` | 分级、单模块验证与合入 | [交付命令](mdf-cli-delivery.md) |
+| `release-commits` | 固定区间的 commit 清单 | [发布收口](mdf-cli-write.md) |
 | `info` | 版本信息 | [只读命令](mdf-cli-inspect.md) |
 | `run` | 代跑任意命令并落盘 | [只读命令](mdf-cli-inspect.md) |
 | `project-rules` | 项目阶段 rule 原文加载 | [只读命令](mdf-cli-inspect.md) |

@@ -30,26 +30,7 @@ def _trunk_fixes_yaml(context: dict[str, Any]) -> str:
     return render_trunk_fixes(fixes)
 
 
-def apply_version_closeout(
-    repo: Path,
-    context: dict[str, Any],
-    *,
-    all_slugs: list[str],
-    notes: dict[str, list[str]],
-    breaking: bool,
-    evidence: dict[str, list[str]],
-    proposal_ids: set[str],
-    fixed_ids: set[str],
-    closed_ids: set[str],
-    deferred_ids: set[str],
-    adrs: set[str],
-    closed_proposal_resolutions: dict[str, str],
-    objects: dict[str, tuple[str, Path, dict[str, Any]]],
-    closures: list[dict[str, Any]],
-    hotfix_body: str | None,
-) -> dict[str, Any]:
-    from mdf_core.lifecycle.support_line import support_hotfix
-    support = context["mode"] == "hotfix" and support_hotfix(repo, context["source_branch"])
+def release_bump(context, notes, breaking):
     categories = {
         category for category in CHANGELOG_CATEGORIES if notes[category]
     }
@@ -68,7 +49,31 @@ def apply_version_closeout(
             ),
             code="insufficient_bump",
         )
+    return categories, actual_bump, minimum_bump
 
+
+def apply_version_closeout(
+    repo: Path,
+    context: dict[str, Any],
+    *,
+    bumps: tuple,
+    all_slugs: list[str],
+    notes: dict[str, list[str]],
+    breaking: bool,
+    evidence: dict[str, list[str]],
+    proposal_ids: set[str],
+    fixed_ids: set[str],
+    closed_ids: set[str],
+    deferred_ids: set[str],
+    adrs: set[str],
+    closed_proposal_resolutions: dict[str, str],
+    objects: dict[str, tuple[str, Path, dict[str, Any]]],
+    closures: list[dict[str, Any]],
+    hotfix_body: str | None,
+) -> dict[str, Any]:
+    from mdf_core.lifecycle.support_line import support_hotfix
+    support = context["mode"] == "hotfix" and support_hotfix(repo, context["source_branch"])
+    categories, actual_bump, minimum_bump = bumps
     release_dir = repo / "changes" / context["version"]
     moves: dict[Path, Path] = {}
     move_records: list[dict[str, Any]] = []
@@ -144,6 +149,9 @@ def apply_version_closeout(
         review_source.rmdir()
 
     release_dir.mkdir(parents=True, exist_ok=True)
+    if context.get("commit_notes"):
+        from mdf_core.lifecycle.release_commits import archive
+        archive(release_dir, context["commit_notes"])
     if context["mode"] == "hotfix":
         from mdf_core.lifecycle.delivery_state import read_json, write_json
         record = release_dir / "delivery.json"

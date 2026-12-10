@@ -236,7 +236,7 @@ def command_branch(args: argparse.Namespace) -> None:
                 "branch requires --repo or --name", code="missing_argument"
             )
         name = current_branch(repo_path(args.repo))
-    emit({"ok": True, "operation": "branch", **branch_details(name)})
+    emit({"ok": True, "operation": "branch", **branch_details(name, repo=repo_path(args.repo) if args.repo else None)})
 
 
 def command_semver(args: argparse.Namespace) -> None:

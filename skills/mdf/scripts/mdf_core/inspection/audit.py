@@ -82,7 +82,7 @@ def _resolve_base(repo: Path, base: str | None, findings: list[Finding]) -> str 
         role = parse_role_branch(branch)
         owner = role[0] if role else branch
         trunk = trunk_branch(repo)
-        details = branch_details(owner, trunk)
+        details = branch_details(owner, trunk, repo=repo)
         if details["kind"] == "release":
             previous = manifest_at(repo, trunk_branch(repo)).get("versioning", {}).get("latest_release")
             if previous is None:
@@ -95,7 +95,7 @@ def _resolve_base(repo: Path, base: str | None, findings: list[Finding]) -> str 
             except MDFError:
                 start = git(repo, "config", "--local", "--get", f"branch.{owner}.mdf-start-commit", check=False)
                 base = start.stdout.strip() or None
-                if base is None and branch == owner and branch_details(owner)["kind"] == "adhoc":
+                if base is None and branch == owner and branch_details(owner, repo=repo)["kind"] == "adhoc":
                     try:
                         base = adhoc_context(repo, owner)["range"]["base"]
                     except MDFError as exc:

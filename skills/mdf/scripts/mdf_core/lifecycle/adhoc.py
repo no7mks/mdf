@@ -21,6 +21,29 @@ def objectives(work):
     return template.replace("{{MDF_ADHOC_WORK}}", description)
 
 
+def delivery_identity(branch, slug, start, work, roster):
+    return {"branch": branch, "slug": slug, "start_commit": start, "work": work.strip(),
+            "needs_design": False, "roster": roster}
+
+
+def create_ledger(repo, source, slug, base, work, *, target):
+    from mdf_core.lifecycle.delivery_state import safe, write_json
+    from mdf_core.lifecycle.roster import freeze_roster
+    from mdf_core.workspace.merge_policy import git
+    root = safe(repo, f"changes/unreleased/{slug}")
+    if root.exists():
+        raise MDFError("交付目录已存在，保留当前材料", code="collision")
+    identity = delivery_identity(source, slug, base, work, freeze_roster("adhoc"))
+    if target:
+        identity["target"] = target
+    write_json(root / "delivery.json", identity)
+    (root / "objectives.md").write_text(objectives(work), encoding="utf-8")
+    git(repo, "add", "--", str(root.relative_to(repo)))
+    git(repo, "commit", "--only", "-m", f"docs(delivery): 建立 {slug} 标准交付", "--", str(root.relative_to(repo)))
+    git(repo, "config", "--local", f"branch.{source}.mdf-start-commit", base)
+    return identity
+
+
 def prepare(args):
     from mdf_core.foundation.textutil import slugify
 

@@ -14,17 +14,20 @@ concurrency:
 jobs:
   review:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ github.event_name == 'pull_request' && fromJSON('["review","verify"]') || fromJSON('["review"]') }}
+    name: ${{ matrix.task == 'verify' && 'MDF module verification' || 'review' }}
     runs-on: self-hosted
     env:
       MDF_SOURCE: https://github.com/no7mks/mdf.git
       MDF_REVISION: ${{ vars.MDF_REVISION }}
+      MDF_TRUSTED_REF: ${{ vars.MDF_TRUSTED_REF }}
       MDF_BACKEND: codex
       # 首次 release 填已确认的固定基线；增量复核的上轮报告由项目下载为 artifact。
       MDF_REVIEW_BASE: ${{ vars.MDF_REVIEW_BASE }}
       MDF_PREVIOUS_REPORT: ${{ vars.MDF_PREVIOUS_REPORT }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,43 +35,67 @@ jobs:
           fetch-depth: 0
           persist-credentials: ${{ github.event_name == 'push' }}
       - name: 按固定修订取出本体
+        env:
+          MDF_POLICY: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -z "${MDF_REVISION:-}" ]; then
-            MDF_REVISION="$(python3 -B - "$GITHUB_WORKSPACE/.agents/skills/mdf/mdf_entry.py" <<'PY'
-          import ast, pathlib, sys
-          tree = ast.parse(pathlib.Path(sys.argv[1]).read_text("utf-8"))
-          rev = next((ast.literal_eval(n.value) for n in tree.body
-                      if isinstance(n, ast.Assign)
+            MDF_ENTRY="$(mktemp)"
+            git show "$MDF_POLICY:.agents/skills/mdf/mdf_entry.py" > "$MDF_ENTRY" || {
+              echo "目标基线缺少薄入口，请在 runner 配置受信 MDF_REVISION 后重试" >&2
+              exit 1
+            }
+            MDF_REVISION="$(python3 -B - "$MDF_ENTRY" <<'PY'
+          import ast, pathlib, re, sys
+          tree = ast.parse(pathlib.Path(sys.argv[1]).read_bytes())
+          rev = next((ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                       and any(isinstance(t, ast.Name) and t.id == "REVISION" for t in n.targets)), "")
-          if not isinstance(rev, str) or not rev:
-              raise SystemExit("缺少有效的 MDF REVISION")
+          if not isinstance(rev, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", rev):
+              raise SystemExit("目标基线 REVISION 无效，请配置 runner pin")
           print(rev)
           PY
           )"
+            rm -f "$MDF_ENTRY"
           fi
-          git init "$RUNNER_TEMP/mdf"
-          git -C "$RUNNER_TEMP/mdf" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
-          git -C "$RUNNER_TEMP/mdf" checkout --detach FETCH_HEAD
+          MDF_TREE="$(mktemp -d "$RUNNER_TEMP/mdf.XXXXXXXX")"
+          echo "MDF_TREE=$MDF_TREE" >> "$GITHUB_ENV"
+          git init "$MDF_TREE"
+          git -C "$MDF_TREE" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
+          git -C "$MDF_TREE" checkout --detach FETCH_HEAD
       - name: 外部复核
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && matrix.task == 'review'
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          SOURCE: ${{ github.event.pull_request.head.ref }}
+          TARGET: ${{ github.event.pull_request.base.ref }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          POLICY: ${{ github.event.pull_request.base.sha }}
+        run: |
+          MDF_ROOT="$MDF_TREE/skills/mdf"
+          python3 -B "$MDF_ROOT/assets/ci/review.py" \
+            --repo "$GITHUB_WORKSPACE" --source "$SOURCE" --target "$TARGET" --head "$HEAD" \
+            --policy-ref "$POLICY" --backend "$MDF_BACKEND" \
+            --output-dir "$RUNNER_TEMP/mdf-review"
+      - name: 快车道 module 验证
+        if: matrix.task == 'verify'
         env:
           SOURCE: ${{ github.event.pull_request.head.ref }}
           TARGET: ${{ github.event.pull_request.base.ref }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           POLICY: ${{ github.event.pull_request.base.sha }}
         run: |
-          MDF_ROOT="$RUNNER_TEMP/mdf/skills/mdf"
-          python3 -B "$MDF_ROOT/assets/ci/review.py" \
-            --repo "$GITHUB_WORKSPACE" --source "$SOURCE" --target "$TARGET" --head "$HEAD" \
-            --policy-ref "$POLICY" --backend "$MDF_BACKEND" \
-            --output-dir "$RUNNER_TEMP/mdf-review"
+          script="$MDF_TREE/skills/mdf/assets/ci/verify_fast_lane.py"
+          if [ -f "$script" ]; then
+            python3 -B "$script" --repo "$GITHUB_WORKSPACE" --source "$SOURCE" --target "$TARGET" --head "$HEAD" --policy-ref "$POLICY"
+          fi
       - name: Push 审计
         if: github.event_name == 'push'
         env:
+          GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.event.after }}
         run: |
-          MDF_ROOT="$RUNNER_TEMP/mdf/skills/mdf"
+          MDF_ROOT="$MDF_TREE/skills/mdf"
           python3 -B "$MDF_ROOT/scripts/mdf.py" audit-push --repo "$GITHUB_WORKSPACE" \
             --branch "$GITHUB_REF_NAME" --before "$BEFORE" --after "$AFTER" \
             --collect-evidence > "$RUNNER_TEMP/mdf-audit.json"
@@ -76,8 +103,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mdf-review
+          name: ${{ matrix.task == 'verify' && 'mdf-fast-verify' || 'mdf-review' }}
           path: |
             ${{ runner.temp }}/mdf-review/
             ${{ runner.temp }}/mdf-audit.json
+            .mdf/reports/fast-lane/*-verify.json
 # 后续独立 job 持有平台写凭据，可调用 publish.py；通知由项目自行配置。

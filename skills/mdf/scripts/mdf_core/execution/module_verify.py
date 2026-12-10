@@ -44,7 +44,7 @@ def evidence_file(repo: Path, slug: str) -> Path:
 
 def _delivery_slug(repo: Path) -> tuple[str, str, str]:
     branch = current_branch(repo)
-    details = branch_details(branch)
+    details = branch_details(branch, repo=repo)
     kind = details["kind"]
     if kind not in {"feature", "bugfix", "hotfix", "release"}:
         raise MDFError("verify 需要 Gitflow 交付分支", code="stage_branch")
@@ -420,15 +420,22 @@ def _finish_branch(path: Path, result: dict[str, Any]) -> None:
     emit({"ok": True, "operation": "verify-branch-run", "result": result})
 
 
-def _verify_smart(repo, args) -> None:
-    branch = current_branch(repo)
-    kind = branch_details(branch)["kind"]
+def _verify_smart(repo, args, *, source=None, fast_scope=None) -> None:
+    branch = source or current_branch(repo)
+    kind = branch_details(branch, repo=repo, ref="HEAD")["kind"]
     from mdf_core.lifecycle.roster import parse_role_branch
     if parse_role_branch(branch) or branch.startswith("codex/backmerge/"):
         kind = "unsupported"
     report_path = None
     if getattr(args, "report_file", None):
         report_path = safe(repo, args.report_file)
+        if kind == "fast":
+            if not report_path.is_relative_to(repo / ".mdf/reports"):
+                raise MDFError("快车道验证报告须位于 .mdf/reports/", code="invalid_arguments")
+            if fast_scope is None:
+                from mdf_core.lifecycle.fast_lane_flow import code_result, target_ref
+                _, policy = target_ref(repo)
+                fast_scope = code_result(repo, branch, policy)["fast_scope_digest"]
     elif kind == "adhoc":
         from mdf_core.lifecycle.adhoc_context import material
         report_path = material(repo, branch)[0] / "verification-report.json"
@@ -500,6 +507,8 @@ def _verify_smart(repo, args) -> None:
             "paths": list(args.paths or []),
         },
     }
+    if fast_scope is not None:
+        result["fast_scope_digest"] = fast_scope
     if report_path is not None:
         write_json(safe(repo, report_path), result)
     if not all_passed:

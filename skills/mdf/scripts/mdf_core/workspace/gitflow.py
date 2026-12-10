@@ -354,7 +354,7 @@ def command_start(args) -> None:
         if write_identity:
             from mdf_core.lifecycle.delivery_state import safe, write_json
             folder = suffix if args.kind == "feature" else unreleased_slug(
-                branch_details(branch)
+                branch_details(branch, repo=repo)
             )
             target = safe(work, work / "changes/unreleased" / folder)
             if target.exists():
@@ -363,8 +363,10 @@ def command_start(args) -> None:
             identity = {
                 "branch": branch, "roster": roster, "slug": folder,
                 "start_commit": start_commit, "needs_design": needs_design,
-                **({"work": args.work.strip()} if adhoc else {}),
             }
+            if adhoc:
+                from mdf_core.lifecycle.adhoc import delivery_identity
+                identity = delivery_identity(branch, folder, start_commit, args.work, roster)
             if args.kind == "hotfix" and args.name and args.version:
                 identity["version"] = args.version
             if cutpoint:
@@ -501,7 +503,7 @@ def command_finish_gitflow(args) -> None:
     require_git_root(repo)
     ensure_clean(repo)
     source = args.source or current_branch(repo)
-    details = branch_details(source)
+    details = branch_details(source, repo=repo)
     from mdf_core.workspace.workflow_policy import forbid_support_to_trunk
     forbid_support_to_trunk(repo, source)
     from mdf_core.workspace.merge_policy import configured_delivery, local_head
@@ -546,6 +548,8 @@ def finish_local(repo, source, details, args, *, recovered=None):
         from mdf_core.lifecycle.adhoc_finish import finish
         finish(repo, source, recovering=bool(args.source), merging=getattr(args, "phase", "close-out") == "merge")
         return
+    if details["kind"] == "fast":
+        raise MDFError("请运行 fast-lane finish 完成轻审、验证和合入", code="fast_lane_required")
     kind = details["kind"]
     merging = getattr(args, "phase", "close-out") == "merge"
     from mdf_core.workspace.workflow_policy import target_for

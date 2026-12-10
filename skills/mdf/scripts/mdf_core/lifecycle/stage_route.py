@@ -47,7 +47,7 @@ def _verify_evidence(repo, root, data, item):
         from mdf_core.execution.coverage import valid_coverage
         from mdf_core.execution.verification import recorded_suites, repo_verification, required_suites, suites_cover
         from mdf_core.workspace.gitutil import branch_details
-        kind = branch_details(data["branch"])["kind"]
+        kind = branch_details(data["branch"], repo=repo)["kind"]
         if not valid_coverage(repo_verification(repo), data["branch"], report):
             return None, ("coverage 未通过或与当前配置不符", expected)
         if not suites_cover(recorded_suites(report), required_suites(kind)):
@@ -124,7 +124,7 @@ def _after_checklist(repo, root_data, result, yolo):
     merged = find_merge(repo, target_ref, sha(repo, "HEAD")) if exists else None
     if merged is None:
         return gated("pr" if mode == "pr" else "merge")
-    details = branch_details(source)
+    details = branch_details(source, repo=repo)
     versioned = details["kind"] in {"release", "hotfix"}
     if versioned and mode == "local":
         from mdf_core.lifecycle.publish import remote_contains_merge

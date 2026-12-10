@@ -471,3 +471,9 @@ python3 skills/mdf/scripts/mdf.py sync-changelog --repo /path/to/hotfix [--sourc
 - 返回 `source`、`worktree`、`target` 与 `next_intent`；Agent 按 [intent](../../../skills/mdf/references/sync-changelog.md) 执行 PR 轮询与清理。
 - `--complete` 在 PR、关联 CI 与 pm 清理结束后执行，核验远端实际记录并保存完成回执。
 - 全程不改变 Agent root；CLI 的 `--repo` 与外部命令的执行路径须显式指定。
+
+## Commit 来源的发版说明
+
+`release-commits --repo <repo> --base <sha> --head <sha>` 列出落地提交、归属 child 与 breaking 标记。
+`release-closeout` 和 `consolidate` 接受内联 `--commit-notes-json`，对应键为 base、head 和 commits。
+未被 child 覆盖的 SHA 按 included 或 excluded 逐项对账。版本目录归档 `commit-notes.json` 和 `release-reconciliation.md`。

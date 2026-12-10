@@ -118,3 +118,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 
 声明值低于本机工具时，先 contract-switch，再继续 migrate。
 规则见 [contract-switch](contract-switch.md)。
+
+## 入口升级的维护 PR
+
+远端 SOURCE 支持 HTTPS、SSH 与 `git@` 形式。
+本地路径升级走标准交付。受信 ref 默认为 `refs/heads/master`，可在 CI 设 `MDF_TRUSTED_REF`。
+入口的来源、上游祖先关系、schema_version、三个 blob 与根 ignore 经核验后，由 [trunk-pr](trunk-pr.md) 接管。

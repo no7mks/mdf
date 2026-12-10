@@ -20,6 +20,12 @@ def source_kind(repo, github, base, head):
     except MDFError as exc:
         if exc.code not in {"pm_paths_forbidden", "unknown_merge"}:
             raise
+        from mdf_core.inspection.fast_lane import classify
+        result = classify(repo, base, head)
+        if result.get("reason_code") == "entry_standard_pr":
+            return "standard-entry"
+        if result["tier"] == "maint":
+            return "entry-" + result["revision"][:12]
         return "adhoc"
     return "pm"
 
@@ -78,6 +84,13 @@ def prepare(repo, slug=None, *, expected_head=None, expected_base=None):
     trees = worktree_map(repo)
     occupant = trees.get(main)
     kind = source_kind(repo, github, base, head)
+    standard_entry = kind == "standard-entry"
+    if standard_entry:
+        kind = "adhoc"
+    if kind == "pm" and slug.startswith("entry-"):
+        raise MDFError("entry- 前缀保留给确定性入口维护", code="invalid_slug")
+    if kind.startswith("entry-"):
+        slug, kind = kind, "pm"
     if kind == "pm":
         if occupant != repo:
             raise MDFError(f"请在主 worktree 检出 {main}", code="not_on_trunk")
@@ -108,11 +121,16 @@ def prepare(repo, slug=None, *, expected_head=None, expected_base=None):
         git(repo, "config", "--local", f"branch.{source}.mdf-handoff", main)
     if sha(repo, main_ref) != head or sha(repo, source_ref) != head:
         raise MDFError("接管期间 Git ref 已变化，保留现场", code="pull_state_changed")
+    if standard_entry:
+        from mdf_core.lifecycle.adhoc import create_ledger
+        create_ledger(work, source, slug, bases[0], "升级项目 MDF 薄入口", target=main)
+        if sha(repo, main_ref) != head:
+            raise MDFError("建立升级账本期间 trunk 已变化，保留现场", code="pull_state_changed")
     if occupant:
         git(occupant, "reset", "--keep", base)
     else:
         git(repo, "update-ref", main_ref, base, head)
-    return {"source": source, "head": head, "base": base, "merge_base": bases[0], "worktree": str(work),
+    return {"source": source, "head": sha(repo, source_ref), "base": base, "merge_base": bases[0], "worktree": str(work),
             "kind": kind, "status": "trunk_pr_required" if github else "dev_pr_required", "completed": False,
             "next_intent": "trunk-pr" if github else "dev-pr"}
 

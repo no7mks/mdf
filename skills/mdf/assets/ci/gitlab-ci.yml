@@ -1,5 +1,5 @@
 # 由项目配置 self-hosted runner 的 mdf 标签、CLI 依赖、凭据及必需测试。
-mdf-review:
+.mdf-ci:
   tags: [mdf]
   variables:
     GIT_DEPTH: "0"
@@ -26,23 +26,34 @@ mdf-review:
         git checkout --detach "$MDF_HEAD"
       fi
       if [ -z "${MDF_REVISION:-}" ]; then
-        MDF_REVISION="$(python3 -B - "$CI_PROJECT_DIR/.agents/skills/mdf/mdf_entry.py" <<'PY'
-      import ast, pathlib, sys
-      tree = ast.parse(pathlib.Path(sys.argv[1]).read_text("utf-8"))
-      rev = next((ast.literal_eval(n.value) for n in tree.body
-                  if isinstance(n, ast.Assign)
+        MDF_ENTRY="$(mktemp)"
+        git show "${MDF_POLICY:-$CI_COMMIT_BEFORE_SHA}:.agents/skills/mdf/mdf_entry.py" > "$MDF_ENTRY" || {
+          echo "目标基线缺少薄入口，请在 runner 配置受信 MDF_REVISION 后重试" >&2
+          exit 1
+        }
+        MDF_REVISION="$(python3 -B - "$MDF_ENTRY" <<'PY'
+      import ast, pathlib, re, sys
+      tree = ast.parse(pathlib.Path(sys.argv[1]).read_bytes())
+      rev = next((ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                   and any(isinstance(t, ast.Name) and t.id == "REVISION" for t in n.targets)), "")
-      if not isinstance(rev, str) or not rev:
-          raise SystemExit("缺少有效的 MDF REVISION")
+      if not isinstance(rev, str) or not re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", rev):
+          raise SystemExit("目标基线 REVISION 无效，请配置 runner pin")
       print(rev)
       PY
       )"
+        rm -f "$MDF_ENTRY"
       fi
       git init "$MDF_TREE"
       git -C "$MDF_TREE" fetch --depth 1 "$MDF_SOURCE" "$MDF_REVISION"
       git -C "$MDF_TREE" checkout --detach FETCH_HEAD
       MDF_ROOT="$MDF_TREE/skills/mdf"
-      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+      if [ "$CI_JOB_NAME" = "mdf-fast-verify" ]; then
+        unset OPENAI_API_KEY CURSOR_API_KEY GH_TOKEN
+        if [ -f "$MDF_ROOT/assets/ci/verify_fast_lane.py" ]; then
+          python3 -B "$MDF_ROOT/assets/ci/verify_fast_lane.py" --repo "$CI_PROJECT_DIR" \
+            --source "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" --target "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" --head "$MDF_HEAD" --policy-ref "$MDF_POLICY"
+        fi
+      elif [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
         python3 -B "$MDF_ROOT/assets/ci/review.py" --repo "$CI_PROJECT_DIR" \
           --source "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" --head "$MDF_HEAD" \
           --target "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME" \
@@ -58,5 +69,13 @@ mdf-review:
     - if [ -d "$CI_BUILDS_DIR/mdf-review-$CI_JOB_ID" ]; then cp -R "$CI_BUILDS_DIR/mdf-review-$CI_JOB_ID/." .mdf/reports/ci/; fi
   artifacts:
     when: always
-    paths: [.mdf/reports/ci/]
+    paths: [.mdf/reports/ci/, .mdf/reports/fast-lane/]
+
+mdf-review:
+  extends: .mdf-ci
+
+mdf-fast-verify:
+  extends: .mdf-ci
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
 # 默认仅审查；后续 job 可调用 publish.py，approve/merge 必须由项目显式开启。

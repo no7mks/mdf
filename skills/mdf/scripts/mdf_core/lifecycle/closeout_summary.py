@@ -65,6 +65,8 @@ def summarize_closeout(repo: Path, context: dict[str, Any]) -> dict[str, Any]:
         *(item["from"] for item in moves),
         *(item["to"] for item in moves),
     }
+    if context.get("commit_notes"):
+        affected.update(f"changes/{context['version']}/{name}" for name in ("commit-notes.json", "release-reconciliation.md"))
     return {
         "version": context["version"],
         "outcomes": [

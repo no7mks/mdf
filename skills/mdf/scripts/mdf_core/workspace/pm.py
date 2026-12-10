@@ -22,6 +22,9 @@ def require_pm_paths(changed):
 
 
 def require_pm_diff(repo, target, head, source=""):
+    from mdf_core.inspection.fast_lane import is_entry_upgrade, require_entry_diff
+    if is_entry_upgrade(source):
+        return require_entry_diff(repo, target, head, source)
     from mdf_core.workspace.reconcile_channel import is_reconcile, require_history
     if is_reconcile(source):
         require_history(repo, target, head)
@@ -37,6 +40,9 @@ def require_pm_diff(repo, target, head, source=""):
 
 
 def require_pm_merge(repo, first_parent, head, merged, source=""):
+    from mdf_core.inspection.fast_lane import is_entry_upgrade, require_entry_merge
+    if is_entry_upgrade(source):
+        return require_entry_merge(repo, first_parent, head, merged, source)
     from mdf_core.workspace.reconcile_channel import is_reconcile, require_diff
     if is_reconcile(source):
         require_pm_diff(repo, first_parent, head, source)
@@ -148,6 +154,11 @@ def rework(repo, source, *, finish):
     git(repo, "fetch", "origin", "--prune")
     remote = f"refs/remotes/origin/{trunk}"
     merged = ancestor(repo, head, remote)
+    from mdf_core.inspection.fast_lane import is_entry_upgrade
+    if is_entry_upgrade(source):
+        shared = git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{source}", check=False)
+        if not shared.returncode and not ancestor(repo, shared.stdout.strip(), (tip if finish else head) or head):
+            raise MDFError("远端入口 PR 的 source 已变化，保留原分支与返工现场", code="pull_state_changed")
     if finish:
         if tip is not None:
             finish_rework(repo, source, branch, occupant, head, tip, remote, merged)
@@ -156,7 +167,7 @@ def rework(repo, source, *, finish):
     else:
         if merged:
             raise MDFError("pm 分支已合入 trunk，请完成 close-out", code="no_pending_commits")
-        require_pm_diff(repo, remote, head)
+        require_pm_diff(repo, remote, head, source)
         if occupant is None:
             if tip is not None and tip != head:
                 raise MDFError("pm 临时分支与源提交不一致，请核对现场", code="pull_state_changed")
@@ -185,7 +196,15 @@ def finish_rework(repo, source, branch, work, head, tip, remote, merged):
     if not ancestor(repo, head, tip):
         if not verified_squash(repo, branch, head, tip) or not ancestor(repo, inspect(repo, source)["floor"], tip):
             raise MDFError("pm 返工需要保留原提交或提供已核验的 squash 结果", code="pull_state_changed")
-    require_pm_diff(repo, remote, tip)
+    from mdf_core.inspection.fast_lane import is_entry_upgrade
+    if merged and is_entry_upgrade(source):
+        from mdf_core.lifecycle.publish import find_merge
+        landed = find_merge(repo, remote, head)
+        if landed is None:
+            raise MDFError("未找到保留原 source 的双亲 merge", code="invalid_pull_merge")
+        require_pm_merge(repo, landed + "^1", head, landed, source)
+    else:
+        require_pm_diff(repo, remote, tip, source)
     if local_head(repo, branch) != tip:
         raise MDFError("pm 返工分支已变化，保留现场", code="pull_state_changed")
     git(repo, "update-ref", f"refs/heads/{source}", tip, head)

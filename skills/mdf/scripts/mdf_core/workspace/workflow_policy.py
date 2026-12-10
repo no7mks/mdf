@@ -19,7 +19,7 @@ DEFAULT_WORKFLOW = {"model": GITFLOW, "trunk": DEFAULT_TRUNK}
 RESERVED_NAMES = frozenset({"develop", "planning", "pm"})
 RESERVED_PREFIXES = (
     "feature/", "bugfix/", "release/", "hotfix/",
-    "support/", "adhoc/", "qa/", "dev/", "codex/", "pm/",
+    "support/", "adhoc/", "fast/", "qa/", "dev/", "codex/", "pm/",
 )
 GITHUB_FLOW_UNSUPPORTED = "github_flow_unsupported"
 

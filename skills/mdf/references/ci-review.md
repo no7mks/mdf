@@ -70,9 +70,11 @@
 - Python3、Git、MDF 为必需依赖；平台采集另需已登录的 gh/glab。
 - LLM 工具执行发生在 runner；模型推理使用所选服务，不要求原生平台 reviewer。
 - `MDF_ROOT` 是 runner 临时目录里按固定修订取出的 `skills/mdf`。
-  未显式设置 `MDF_REVISION` 时，从被检出候选（`B+H` 形成的 `T`）的 `.agents/skills/mdf/mdf_entry.py` 读取 `REVISION`。
-- 第一版支持 origin 同仓，同仓 PR 视为可信任输入，直接以 `B+H`（`T`）的完整内容（含 MDF 本体与配置）验收；不为 PR commit 隔离做无用设计。
-  平台权限、分支保护、必需检查与通知由项目负责。
+  省略 runner pin `MDF_REVISION` 时，PR 读取目标 SHA 的薄入口，push 读取 before 的薄入口。
+  首次安装或全零 before 需要 runner pin；按提示设置受信 SHA 后重试。
+- 目标为较早的 Core 时，入口升级使用该 Core 的标准审查。新 Core 生效后，入口维护走确定性核验。
+- 单模块轻审在固定 policy_ref 的干净临时 checkout 运行。候选 diff 作为不可信数据传入，规则来自目标侧。
+  模板用独立 job 跑受影响 module、下游验证和 closeout check。将该 job 与轻审设为必需检查，测试 runner 使用独立凭据范围。
 - 项目提供 checkout 外已存在且可写的绝对 `CI_ARTIFACT_DIR`；context、audit 与运行日志均置于该目录。
   每次调用 Core 前设置 `MDF_LOG_DIR="$CI_ARTIFACT_DIR/mdf-logs"`，Python 使用 `-B`；不把输入、日志或 bytecode 写进被审 checkout。
 
@@ -144,7 +146,9 @@ MDF_LOG_DIR="$CI_ARTIFACT_DIR/mdf-logs" python3 -B "$MDF_ROOT/scripts/mdf.py" au
 
 ### 发布 review 与合并
 
-本节的发布示例消费交付模式报告。
+本节的发布示例消费标准交付的 `context.json` 和 `report.json`。
+确定性报告 `workflow-switch.json`、`contract-switch.json`、`changelog-sync.json` 和 `entry-upgrade.json` 直接采用 review.py 的退出码。
+单模块使用 `light-context.json` 与 `light-review.json`，独立 reviewer 返回 pass、changes_requested 或 escalate_standard。
 
 ```bash
 python3 -B "$MDF_ROOT/assets/ci/publish.py" \

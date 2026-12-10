@@ -138,7 +138,45 @@ def _permanent_names(trunk: str | None) -> set[str]:
     return names
 
 
-def branch_details(name: str, trunk: str | None = None) -> dict[str, Any]:
+def fast_adhoc_identity(record, name, folder):
+    import json
+    from mdf_core.lifecycle.adhoc import require_identity
+    from mdf_core.lifecycle.roster import require_roster
+    try:
+        data = json.loads(record)
+        if data["branch"] != name or data["slug"] != folder:
+            return None
+        if (data.get("needs_design") is not False or not isinstance(data.get("start_commit"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", data["start_commit"])):
+            raise ValueError("交付起点或设计声明无效")
+        data["roster"] = require_roster(data["roster"])
+        require_identity(data)
+        return data
+    except (ValueError, TypeError, KeyError) as exc:
+        raise MDFError("fast 交付身份损坏", code="invalid_delivery") from exc
+
+
+def delivery_kind(repo, source, *, ref=None):
+    return branch_details(source, repo=repo, ref=ref)["kind"]
+
+
+def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None) -> dict[str, Any]:
+    if repo is not None and re.fullmatch(r"fast/[a-z0-9]+(?:-[a-z0-9]+)*", name):
+        from mdf_core.reviewing.context import blob
+        from mdf_core.workspace.merge_policy import ancestor, local_head
+        ref = ref or local_head(repo, name) or "HEAD"
+        slug = name.split("/", 1)[1]
+        for folder in (slug, slugify(name)):
+            record = blob(repo, ref, f"changes/unreleased/{folder}/delivery.json", required=False)
+            if record is None:
+                continue
+            data = fast_adhoc_identity(record, name, folder)
+            if data is None:
+                continue
+            if not ancestor(repo, data["start_commit"], ref):
+                raise MDFError("fast 交付起点不属于候选历史", code="invalid_delivery")
+            return {"name": name, "kind": "adhoc", "slug": folder, "version": None, "supported": True}
+        return {"name": name, "kind": "fast", "slug": slug, "version": None, "supported": True}
     match = re.fullmatch(r"(feature|bugfix|adhoc)/(.+)", name)
     if match:
         try:
@@ -394,7 +432,7 @@ def sibling_worktree(repo: Path, name: str) -> Path:
 
 _DELIVERY_PREFIXES = (
     "feature/", "bugfix/", "release/", "hotfix/",
-    "adhoc/", "qa/", "dev/", "codex/", "pm/",
+    "adhoc/", "fast/", "qa/", "dev/", "codex/", "pm/",
 )
 
 

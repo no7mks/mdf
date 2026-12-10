@@ -302,3 +302,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" pr-watch --repo "$REPO_ROOT" --source "$SOURC
   当前 head 的纯轮询、已 merged 核验与合并后 close-out 不适用。
 - squash、bug close、code-review、verify 与 fact 的内部返工也先核 until；被截断返回外层，不绕过边界。
 - 仅 pr 的实际合并核验与关联 CI 收尾均完成才结束其同范围 Goal；随后按原调用边界交接适用的 publish 或 close-out。
+
+## 快车道 PR
+
+`pm/entry-*` 沿用 PM PR 的推送、返工和收口。单模块改动先执行 [fast-lane finish](fast-lane.md)。
+CI 在目标侧 Core 重验；出现外部契约变化时，执行 `fast-lane promote --work <描述>` 并在原 PR 补齐标准证据。

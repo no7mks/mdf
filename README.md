@@ -57,6 +57,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf worker <slot\|role> [--delivery <slug>] [--once]` | 在同机另一会话接收设计、开发、审查或合流任务，见 [Hub](skills/mdf/references/hub.md) |
 | `$mdf deliver [<target>] [--until <intent>] [--yolo]` | 默认推进至交付完成，可显式指定截止 intent；可并行分派 subagent |
 | `$mdf start` | 按 Gitflow 创建本地交付分支与 `<repo-name>-worktrees/` worktree |
+| `$mdf fast-lane <操作>` | 以免账本 worktree 交付单模块内部改动，见[快车道](skills/mdf/references/fast-lane.md) |
 | `$mdf adhoc [<工作描述>]` | 自动生成七项 objectives，在临时 worktree 完成小工作并收口 |
 | `$mdf jot` | 追加一条未分诊的随手记录 |
 | `$mdf jot promote` | 提升一条 Jot 为 Proposal 或 Bug 并移除原条目 |
@@ -78,7 +79,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf check [<path>...] [--scope full\|branch\|paths]` | 按范围运行静态检查 |
 | `$mdf fact update [<path>...] [--scope branch\|full\|paths]` | 按实现对齐当前事实，再修范围内文档结构；closeout 在 verify branch 之后 |
 | `$mdf dev-pr [<slug>]` | 将 develop 未共享工作移到 adhoc，检查通过后创建 PR |
-| `$mdf trunk-pr [<slug>]` | 接管 github-flow 的本地 trunk 提交，纯项目记录走 `pm/*`，其余走 `adhoc/*`，再经 PR |
+| `$mdf trunk-pr [<slug>]` | 接管 github-flow 的本地 trunk 提交，项目记录与已核验的入口维护走 `pm/*`，其余走 `adhoc/*`，再经 PR |
 | `$mdf pr` | PR mode：创建/更新 PR，等待 CI/review 并修复，merged 且关联 CI 收尾通过后完成 Goal |
 | `$mdf catch-up` | 同步远端同名工作分支并增量验收 |
 | `$mdf consolidate` | 收敛交付文档、对象状态和版本材料 |

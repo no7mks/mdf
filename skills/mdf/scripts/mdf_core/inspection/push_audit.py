@@ -119,9 +119,19 @@ def classify(repo, commit, branch, evidence, source_prefix, *, trunk, github):
                 try:
                     require_pm_merge(repo, parents[0], parents[1], commit, pull["source"])
                 except MDFError as exc:
+                    if exc.code == "fast_lane_standard":
+                        return "violation", exc.code, changed
                     if exc.code != "pm_paths_forbidden":
                         raise
                     return "violation", exc.code, exc.details["paths"]
+            if pull["source"].startswith("fast/"):
+                from mdf_core.workspace.gitutil import delivery_kind
+                if delivery_kind(repo, pull["source"], ref=parents[1]) == "fast":
+                    from mdf_core.inspection.fast_lane import classify as fast_classify
+                    lane = fast_classify(repo, parents[0], parents[1], source=pull["source"])
+                    if (lane["tier"] != "code" or not ancestor(repo, parents[0], parents[1])
+                            or paths(repo, parents[1], commit)):
+                        return "violation", "invalid_fast_merge", changed
             return "pass", "platform_merge", changed
         if not github and branch == "develop":
             if _source(repo, parents[1], trunk, evidence, source_prefix) and not changed:
