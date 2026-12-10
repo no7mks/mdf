@@ -36,6 +36,8 @@
    只给每槽自己的输入，禁止复制兄弟 reviewer 或 best-of-n 的上下文、正文和报告。
 3. 每个 designer、baseline、reviewer、qa、dev 和 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
    仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。queued 只等待。找回旧任务时按其状态续办。
+   外派槽由 owner 执行 dispatch、wait、验收与中断处理；用户启动的 Worker 执行 claim。代启新的外部进程须用户单独授权。
+   禁止 owner 为填补 queued 槽调用 `hub serve`、`hub claim` 或自行拉起外部 Agent 进程；`--yolo` 的超时、失败及 fallback 沿用下方中断契约。
 4. `--external reviewer,qa` 或 `--external all` 强制相应可外派槽等待。逐槽传入匹配的参数。
    显式选择一组角色时，其余槽 dispatch 用 `--auto` 恢复自动选人；省略选择则沿用 start 配置。
    无对应槽位、模型不符或与 `--no-external` 同时指定则停止。后者只给新任务选原生，不能绕过已有占用。

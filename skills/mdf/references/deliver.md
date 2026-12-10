@@ -1,6 +1,8 @@
 # Deliver
 
 每次派发或续办 design、baseline、qa、dev、reviewer 与 converge 前执行 [Hub](hub.md)。外部 Worker 占用对应 subagent 名额。
+仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。外派槽由 owner dispatch/wait、用户 Worker claim。代启外部进程须用户单独授权。
+禁止 owner 为填补 queued 槽调用 `hub serve`、`hub claim` 或自行拉起外部 Agent 进程；`--yolo` 的超时、失败及 fallback 沿用 Hub 契约。
 
 github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 merge](merge.md)，目标是冻结的维护线。
 

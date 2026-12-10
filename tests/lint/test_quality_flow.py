@@ -27,6 +27,10 @@ def test_read_only_skips_repair_inside_one_review_chain():
     assert "不固定 1 人" in adhoc and "派 1 个严格只读 reviewer" not in adhoc
     assert "仍为 1 人" not in adhoc
     assert "人数仍按无 roster 的行数规则" in adhoc
+    step_two = review.split("### 独立审查", 1)[1].split("\n### ", 1)[0]
+    assert "才验收为完整报告" in step_two and "仍缺则主 Agent 重审该范围" in step_two
+    for target in ("code-review.md#独立审查", "code-review-repair.md#缺陷复现", "code-review-repair.md#汇总修复与复核"):
+        assert f"({target})" in adhoc
     assert "未覆盖留在 2" in adhoc
     assert "不得写入尚未读完的 path" in protocol
     assert "incomplete 仅在 decision 为 error 时可以非空" in protocol
@@ -52,7 +56,7 @@ def test_read_only_skips_repair_inside_one_review_chain():
 
 
 def test_review_findings_are_reproduced_only_after_readonly_reports_are_complete():
-    review = workflow("code-review")
+    review = workflow("code-review") + "\n" + workflow("code-review-repair")
     assert "reviewer 严格只读" in review
     assert "不修改实现、tests、配置或报告，不运行 tests" in review
     assert "reviewer 通过会话返回报告" in review

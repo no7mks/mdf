@@ -810,3 +810,54 @@ def test_concurrent_gc_removes_expired_task_once(tmp_path):
         results = list(pool.map(lambda _: json.loads(subprocess.check_output(command))["result"], range(2)))
     assert sorted(results) == [[], [key]]
     assert not (root / "tasks" / key).exists()
+
+
+def test_two_external_reviewers_wait_for_late_worker_keeps_attempt(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    claim_cmd = [sys.executable, CLI, "hub", "claim", "--repo", str(repo), "--wait", "--timeout", "10"]
+    wait_cmd = [sys.executable, CLI, "hub", "wait", "--repo", str(repo), "--timeout", "10"]
+    worker_two = subprocess.Popen([*claim_cmd, "--worker-id", "w2", "--role", "reviewer-2"], stdout=subprocess.PIPE)
+    waiter = None
+    try:
+        end = time.monotonic() + 4
+        while not hub(repo, "workers"):
+            assert time.monotonic() < end
+            time.sleep(.02)
+        first = route(repo, "--external", "reviewer", "--yolo", slot="reviewer-1")
+        second = route(repo, "--external", "reviewer", "--yolo", slot="reviewer-2")
+        grant_two = json.loads(worker_two.communicate(timeout=6)[0])["result"]
+        assert grant_two["shared"]["task_id"] == second["task_id"]
+        assert grant_two["shared"]["attempt"] == 1
+        waiter = subprocess.Popen([*wait_cmd, "--task", first["task_id"], "--task", second["task_id"]],
+                                  stdout=subprocess.PIPE)
+        active = hub(repo, "status")["active"]
+        assert active[first["task_id"]]["status"] == "queued"
+        assert active[first["task_id"]]["attempt"] == 1
+        assert active[first["task_id"]]["worker_id"] is None
+        second["worker_id"] = "w2"
+        payload(report(repo, second, monkeypatch, body='{"slot": "reviewer-2"}'))
+        time.sleep(.1)
+        assert waiter.poll() is None
+        still_queued = hub(repo, "status")["active"][first["task_id"]]
+        assert still_queued["status"] == "queued" and still_queued["attempt"] == 1
+        grant_one = hub(repo, "claim", "--role", "reviewer-1", "--worker-id", "w1")
+        assert grant_one["shared"]["task_id"] == first["task_id"]
+        assert grant_one["shared"]["attempt"] == 1
+        assert grant_one["shared"]["input_digest"] == first["input_digest"]
+        first["worker_id"] = "w1"
+        payload(report(repo, first, monkeypatch, body='{"slot": "reviewer-1"}'))
+        done = json.loads(waiter.communicate(timeout=6)[0])["result"]
+        assert done["pending"] == []
+        assert {t["task_id"]: (t["status"], t["attempt"], t["worker_id"]) for t in done["tasks"]} == {
+            first["task_id"]: ("done", 1, "w1"),
+            second["task_id"]: ("done", 1, "w2"),
+        }
+        assert done["results"][first["task_id"]] == {"slot": "reviewer-1"}
+        assert done["results"][second["task_id"]] == {"slot": "reviewer-2"}
+    finally:
+        for proc in (worker_two, waiter):
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+    for task in (first, second):
+        assert hub(repo, "release", *ids(task))["outcome"] == "accepted"

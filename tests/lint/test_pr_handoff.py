@@ -40,7 +40,7 @@ def test_pr_prepare_reuses_committed_candidate():
 
 
 def test_parent_closeout_survives_nested_review_and_verify():
-    for name in ('code-review', 'verify'):
+    for name in ('code-review-repair', 'verify'):
         assert '不得删除父 PR 返工备注' in workflow(name)
     next_text = workflow('next')
     assert '子阶段结束后回到原 pr' in next_text

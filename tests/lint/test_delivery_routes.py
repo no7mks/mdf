@@ -10,7 +10,8 @@ from support_routes import *  # noqa: F403
 
 def test_review_resume_routes_to_repair_without_replacing_initial_head():
     from conftest import skill_dir
-    text = (skill_dir("mdf") / "references/code-review.md").read_text()
+    refs = skill_dir("mdf") / "references"
+    text = (refs / "code-review.md").read_text() + "\n" + (refs / "code-review-repair.md").read_text()
     assert "修复续办 3；否则 2" in text
     assert "已齐审查且修复续办" in text
     assert "保留原 review_head，不覆盖原报告" in text
@@ -341,7 +342,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
     assert "named suite 已文档化" in tests
     assert "收尾前核对每个声明的 named suite 都已文档化且有成员" in tests
     assert "COLLECTIONS" not in (skill_dir("mdf") / "assets/templates/design.md").read_text()
-    review = workflow("code-review")
+    review = workflow("code-review") + "\n" + workflow("code-review-repair")
     assert "必须尝试补一条 quick 复现用例" in review
     assert "quick 复现（已补 <用例位置>" in review
     assert "suites.json" in review or "verify branch" in review or True
@@ -379,6 +380,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
 
 def test_code_review_requires_three_full_reviews_before_owner_repairs():
     text = workflow("code-review")
+    full = text + "\n" + workflow("code-review-repair")
     table = rows(text)
     assert table[1][2] == "约束"
     assert "派不出则主 Agent 审" in table[1][3]
@@ -391,7 +393,7 @@ def test_code_review_requires_three_full_reviews_before_owner_repairs():
         "不强制再次启动审查 subagent", "主 Agent 补审未覆盖范围",
         "不得把未审查写成结论",
     ):
-        assert rule in text
+        assert rule in full
 
 
 def test_design_and_converge_launch_one_owner_subagent():
@@ -444,7 +446,7 @@ def test_design_and_converge_launch_one_owner_subagent():
 
 
 def test_code_review_covers_branch_starts_and_previous_release():
-    text = workflow("code-review")
+    text = workflow("code-review") + "\n" + workflow("code-review-repair")
     for rule in (
         "delivery.json 的 start_commit", "mdf-start-commit",
         "上一正式发布版本的 master commit/tag", "首次发布没有上一版本",

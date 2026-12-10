@@ -38,7 +38,8 @@
 
 审查内容、证据和复核标准与有账本 code-review 相同。
 
-- 读取 [Review 协议](reviewer-protocol.md) 与 code-review 的「独立审查」「缺陷复现」「汇总、修复与复核」条款。
+- 读取 [Review 协议](reviewer-protocol.md) 与[独立审查](code-review.md#独立审查)，按步骤 2 验收分报告。
+  修复时读取[缺陷复现](code-review-repair.md#缺陷复现)和[汇总、修复与复核](code-review-repair.md#汇总修复与复核)。
   使用相同 reviewer opening、范围过滤、finding 裁定与 regression test 要求。
 - 从固定目标 policy_ref 加载项目 rule 与 AGENTS.md，分别传入 base、head、policy_ref、实际工作与 lint 报告。
   不把固定 base 当作最新目标。显式 `--against` 只覆盖左端点；policy 仍取当前 HEAD。`--read-only` 不进入本页。

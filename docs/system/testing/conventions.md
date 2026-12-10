@@ -112,6 +112,9 @@
 
 ## 点名执行
 
+Hub owner 的宿主回归使用已登录的 Codex CLI，单独运行 `python3 -m pytest tests/e2e/delivery/live_hub_owner.py`。
+两个临时仓库分别验证 external 等待和 native reviewer 启动。每个 case 的临时目录保留 `owner.jsonl` 和 `hub-calls.jsonl`。
+
 定位单个 test：`python -m pytest -n0 tests/e2e/delivery/test_roster.py::<test 名>`。
 
 - 修复后的验收只补测失败及受影响 case，复用其余已通过结果；所有 verify variation 统一适用。

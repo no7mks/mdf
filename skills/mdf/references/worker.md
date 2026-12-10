@@ -49,5 +49,6 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
 - 用 `local.submit` 参数数组，替换 worker_id、status 和适用的 SHA。从 stdin 交 JSON 报告。
   done 表示完成本槽，blocked 报待决事项，failed 报失败原因。失败或阻塞可省略 output-sha。
 - 无头 Worker 使用 `hub serve --repo <root> --role <role> --exec "<程序 参数>" [--once]`。子进程在目标树运行，从 stdin 读取 grant JSON，并用 local.submit 交卷。
+  该入口仅由用户或获单独授权的脚本启动，不得由 owner 为填补 queued 槽代启。
   子进程退出尚未交卷时由 serve 上报 failed。异常后确认后台子进程全部停写再续办或释放。
 - `--once` 交卷后结束。否则用同一 ID 再次阻塞接单。宿主无法隔离任务上下文时只接一单。

@@ -21,7 +21,7 @@ def test_common_jev_optional_accelerator_is_non_blocking() -> None:
 def test_hung_intents_keep_optional_accelerator_marker() -> None:
     root = skill_dir("mdf") / "references"
     paths = (
-        "jot.md", "intake.md", "init.md", "prp-review.md", "code-review.md",
+        "jot.md", "intake.md", "init.md", "prp-review.md", "code-review-repair.md",
         "next.md", "deliver.md", "fact-audit.md", "archive.md",
         "bug-close.md", "fix.md", "migrate.md", "consolidate.md",
     )
