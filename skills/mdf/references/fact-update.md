@@ -1,5 +1,7 @@
 # Fact Update
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 工作分支上由主链在 **verify branch 之后、close-out 之前** 于 fact audit 未通过时委托；
 无 fact stage gate。独立调用仍可用。
 

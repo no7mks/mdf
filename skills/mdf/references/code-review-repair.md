@@ -1,5 +1,7 @@
 # Code Review 修复与收口
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 本页承接 [Code Review](code-review.md) 的步骤 3（Repair）与步骤 4（Record），覆盖缺陷复现、
 汇总裁定、修复复核、验证与终稿收口。`--read-only` 跳过步骤 3 与 4，不读取本页。
 

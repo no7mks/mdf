@@ -493,3 +493,12 @@ def test_evidence_lock_and_structure_reaudit_contract():
         assert phrase in update
     for name in ("merge", "catch-up", "incremental-integration"):
         assert "evidence-lock resolve" in intent(name) and "禁止手工改 lock" in intent(name)
+
+def test_owner_override_is_scoped_and_keeps_evidence_honest():
+    skill = skill_dir("mdf")
+    for name in ("SKILL.md", "references/common.md", "references/deliver-policy.md"):
+        text = (skill / name).read_text()
+        for phrase in ("!sudo", "当次", "不泄露密钥/凭据", "不删未备份数据", "不越过宿主沙箱",
+                       "branch protection", "严禁伪造通过证据", "skipped (!sudo)"):
+            assert phrase in text, name
+    assert "`--yolo` 仍遵守阶段、验收与熔断预算" in intent("deliver-policy")

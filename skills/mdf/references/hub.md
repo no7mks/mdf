@@ -53,6 +53,13 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
   --kind code-review --slot reviewer-1 --payload-file "$INPUT" --external reviewer
 ```
 
+`payload.instructions` 必须以填好的 [公共派工头](dispatch-header.md) 开始，后接本槽任务正文。
+
+- 主 Agent 首派在 `payload.decision` 填本 attempt 的 stage_remaining、slot_quota 和已排除路径。
+  若 Owner 明确转授本槽一次性动作，在此列范围与跳过项；instructions 只引用本 attempt 的 decision。
+- resume、takeover、fallback 均用 `--reason` 传入重新结算后的实值和当次决议。Core 用它整体替换 decision。
+  前一 attempt 的权限与额度随之失效。缺当次额度按 0，缺 Owner 当次授权按常规门禁。
+
 输入为 UTF-8 JSON 对象。放在 checkout 外或已忽略的临时目录。所有字段都计入 input_digest。
 
 | 字段 | 内容 |
@@ -91,6 +98,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
   heartbeat 不续期。`wait --renew` 只重置已标记 timed_out 的任务预算。全部未超时时返回 invalid_arguments。共同决策先逐路 pause，等写入者确认 paused。
 - `resume --task <id> --expected-attempt <N> --reason <决议>` 把占用直接交给原执行者的新轮次。
   验收打回最多两轮。换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
+- `status`、`wait` 返回任务累计的 failures 与 rejections。failed 后 resume、takeover、fallback 共用五次失败重试。
+  主 Agent 将新增失败重试和验收打回计入所属阶段返工预算。paused 续办、timed_out 接管或降级不消耗失败重试次数。
+
 - reviewer/designer 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
 - converge 的 release、resume、takeover 与 fallback 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
 - 已获授权的 failed 写任务在 release、resume 前须确认子进程均停写并加 `--confirm-stopped`。

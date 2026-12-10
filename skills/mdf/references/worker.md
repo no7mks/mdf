@@ -41,6 +41,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
 
 - 按 `result.shared.payload.instructions` 执行，固定 `shared.task_id`、`attempt`、`input_sha` 和 `input_digest`。
   核对 `local` 的路径、分支和 Git common dir。每个 Worker 只接触本槽上下文。
+- 经 Hub 获单的执行者只从本 attempt 的 `payload.decision` 取可用返工额度与 Owner 显式授权。
+  缺额度按 0，缺授权按常规门禁；需更多额度先交回主 Agent。交卷报告实耗、失败签名与未用额度。
+
 - designer 提交只读草稿与待决问题。baseline 按 confirmed_design 在 owner 提交基线，再以实际 HEAD 交卷。
 - converge 按授权执行 squash、合流与清理，传递当前 Worker 身份和 attempt。
 - reviewer 严格只读。只可用免日志 Hub 命令，禁止测试、编辑、提交和写入其他日志。

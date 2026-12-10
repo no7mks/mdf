@@ -150,6 +150,7 @@ def test_attempt_pause_timeout_fallback_and_rejections(tmp_path, monkeypatch):
     args = ["--task", key, "--expected-attempt", 3, "--reason", "外部失败"]
     assert invoke(repo, "fallback", *args).returncode
     fallback = hub(repo, "fallback", *args, "--confirm")
+    assert resumed["failures"] == new["failures"] == 0 and fallback["failures"] == 1
     assert fallback["fallback"]["reason"] == "外部失败"
     for n in range(4, 7):
         payload(report(repo, fallback, monkeypatch))
@@ -163,6 +164,45 @@ def test_attempt_pause_timeout_fallback_and_rejections(tmp_path, monkeypatch):
     native = hub(repo, "fallback", "--task", queued["task_id"], "--expected-attempt", 1, "--reason", "超时")
     assert native["worker_id"] == "native"
     assert not invoke(repo, "claim", "--role", "reviewer", "--worker-id", "late").stdout
+
+
+def test_failed_attempt_budget_is_shared_across_retry_actions(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    task = take(repo, route(repo, "--external", "all"), "one")
+    key = task["task_id"]
+    for failures in range(6):
+        payload(report(repo, task, monkeypatch, "failed"))
+        observed = hub(repo, "wait", "--task", key)["tasks"][0]
+        assert observed["failures"] == failures and observed["rejections"] == 0
+        args = ["--task", key, "--expected-attempt", task["attempt"], "--reason", "复验"]
+        if failures == 5:
+            for action, extra in (("resume", []), ("takeover", ["--confirm-stopped"]), ("fallback", ["--confirm"])):
+                denied = invoke(repo, action, *args, *extra)
+                assert denied.returncode and "失败重试已达五轮上限" in denied.stderr
+            assert hub(repo, "status")["active"][key] == observed
+        elif failures == 2:
+            task = take(repo, hub(repo, "takeover", *args, "--confirm-stopped"), "two")
+        else:
+            task = take(repo, hub(repo, "resume", *args), task["worker_id"])
+
+
+def test_retry_claim_uses_only_current_attempt_decision(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    instructions = "本槽返工额度与授权见本 attempt 的 payload.decision"
+    first = "stage_remaining=2 slot_quota=1；Owner 授权本槽 !sudo 跳过门禁 A"
+    task = route(repo, "--external", "all", instructions=instructions, decision=first)
+    claim_args = ["--role", task["role"], "--worker-id", "one"]
+    grant = hub(repo, "claim", *claim_args)["shared"]
+    assert grant["payload"]["decision"] == first
+    task["worker_id"] = "one"
+    payload(report(repo, task, monkeypatch, "failed"))
+
+    second = "stage_remaining=1 slot_quota=0；本轮常规执行"
+    hub(repo, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", second)
+    retry = hub(repo, "claim", *claim_args)["shared"]
+    assert retry["task_id"] == grant["task_id"] and retry["attempt"] == 2
+    assert retry["payload"]["instructions"] == instructions
+    assert retry["payload"]["decision"] == second and "!sudo" not in json.dumps(retry["payload"])
 
 
 def test_atomic_publication_recovery(tmp_path, monkeypatch):

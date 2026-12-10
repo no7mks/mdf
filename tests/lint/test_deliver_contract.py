@@ -228,3 +228,30 @@ def test_sync_and_catch_up_own_incremental_acceptance():
     assert "本步骤内" in sync and "[x]" in sync
     assert "target 合回工作分支" in integration and "merge/pr 内部" in integration
     assert "github-flow feature / bugfix" in integration
+
+def test_rework_limits_and_suspend_handoff():
+    policy = workflow("deliver-policy")
+    for phrase in ("连续 5 轮无进展", "单阶段累计 8 轮", "单阶段累计 10 轮", "跨阶段累计 12 轮",
+                   "压缩次数不触发熔断", "pr-watch", "integrate poll", "hub wait", "comments_updated",
+                   "不消耗返工预算", "Goal 保持 active", "熔断原因", "已完成项", "已通过证据",
+                   "已排除死胡同", "当前阻塞点与恢复锚点", "rework_same_failure", "rework_stage_budget",
+                   "session_rework_budget", "context_unrecoverable", "wait_timeout", "hard_blocker"):
+        assert phrase in policy
+    for name in ("deliver", "next"):
+        assert "*-suspend-<slug>.md" in workflow(name) and "摘要不作 gate" in workflow(name)
+    assert "primary_worktree/.mdf/logs/<时间戳>-suspend-<slug>.md" in workflow("common")
+
+def test_retries_use_shared_allowances_and_current_attempt_authority():
+    policy = workflow("deliver-policy")
+    assert "互不重叠" in policy and "阶段与会话" in policy
+    assert "未用额度" in policy
+    header = workflow("dispatch-header")
+    assert "slot_quota=" in header and "payload.decision" in header
+    for name in ("hub", "worker"):
+        assert "payload.decision" in workflow(name) and "本 attempt" in workflow(name)
+    for name in ("fix", "implement"):
+        assert "同一失败连续无进展未满五轮" in workflow(name)
+        assert "所属阶段尚有预算" in workflow(name)
+    integrate = workflow("integrate")
+    assert "不把控制权交回用户" not in integrate
+    assert "没有 Goal 设施时" in integrate and "同样适用挂起条件" in integrate

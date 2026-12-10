@@ -1,5 +1,7 @@
 # verify
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 按 scope 运行验证；branch 要求交付分支，smart/named 不要求。
 失败修复、增量复测和结果复用统一读取 [增量验证契约](verify-incremental.md)，所有 variation 均适用。
 

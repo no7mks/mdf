@@ -1,5 +1,7 @@
 # PR
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 github-flow 的 PR 目标是 `workflow.trunk`。support hotfix 走 [merge](merge.md)。
 
 <a id="pm-分支"></a>

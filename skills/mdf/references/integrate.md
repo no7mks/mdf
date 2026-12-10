@@ -1,5 +1,7 @@
 # Integrate
 
+联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；达到上限时按五段摘要交接。
+
 release 联调四选一，objectives 正文只写选定的一种；checklist **必须含** integrate 项。
 不联调：start 写入时勾掉该项，不进入本 intent。其余模式由本 intent 收口自勾。
 
@@ -100,7 +102,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 
 完整读取 `references/common.md`。修复时读取 `references/delivery-contract.md`「补覆盖」。
 不要求 manifest ready，不要求 clean worktree。
-从步骤 2 起强制 Goal。Goal 完成前，用户没让你停，永远不许停下来。
+从步骤 2 起强制 Goal。Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -138,8 +140,8 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
     下文置 complete 仅适用于本 intent 自建 Goal；外层 Goal 由调用方收口。
   - objective 写明联调标识与完成判据：联调为步骤 8 完成，只传为步骤 7 收到 end。
   - 等待对端、阻塞或暂停时保持 active，不代用户暂停。
-  - Goal 完成前，用户没让你停，永远不许停下来。
-  - 宿主没有 Goal 设施时仍按同一 goal 持续做，不把控制权交回用户，不结束。
+  - Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
+  - 宿主没有 Goal 设施时同样适用挂起条件；预算内按同一目标继续等待或推进。
 - session 就绪后，使用 Agent 支持的后台 Shell 启动一次 poll（命令见「传输」）。
   - 保留该后台 Shell 的会话句柄；各步通过该句柄读取 stdout 中的「收到」行。
   - release 且为跨 worktree 时，切到 owner 后立即打开本通道，
@@ -192,7 +194,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 
 - 本侧 `--kind courtesy`；对端 `--kind ack --reply-to <该 courtesy 的 id>`。
 - 未收到这条 ack 不得进入 4，也不得用其它消息代替。
-- 留在 3，输出「正在等待：对端 ack」。用户没让你停，永远不许停下来。
+- 留在 3，输出「正在等待：对端 ack」。等待预算耗尽或触发编排熔断时按挂起摘要交接。
 - 收到 courtesy 立刻 ack，再等自己的 ack。「只传」同样先 courtesy。
 
 验收：peers 已登记；HTTP 已持有对方 token；需要时 listen 在后台；本侧 courtesy 已被 ack。
@@ -257,7 +259,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 - 仍未就绪是「尚未沟通清楚」。
 
 就绪后双方把该计划写入当前 Goal，由主导方推进条目。
-没有 Goal 设施时，本会话按同一目标持续做，不把控制权交回用户。
+没有 Goal 设施时沿用步骤 2 的等待预算与挂起条件。
 
 验收：计划已经用户确认，且被动方已回复就绪。
 

@@ -157,6 +157,11 @@ def _change_attempt(root, args):
                     and status not in DONE, "接管须确认已停写，已交卷任务请验收或打回")
     owner, target = binding(old)
     task = dict(old, workers=old["workers"].copy())
+    if status == "failed":
+        failures = old.get("failures", 0)
+        require(failures < 5, "失败重试已达五轮上限")
+        task["failures"] = failures + 1
+
     if args.action == "resume" and status in DONE:
         require(old["rejections"] < 2, "验收打回已达两轮")
         task["rejections"] += 1

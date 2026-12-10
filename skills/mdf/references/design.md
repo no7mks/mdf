@@ -1,5 +1,7 @@
 # Design
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 ## 决策树
 
 ```text
@@ -89,6 +91,8 @@
 - 纯文档改动不制造代码；底座未就绪不得勾选 design 完成。
 
 ### Baseline 分派
+
+步骤 2 的只读 designer 与步骤 3 的可写 baseline 的原生任务与 Hub instructions 均以填好的 [公共派工头](dispatch-header.md) 开始。
 
 当前 Agent 执行步骤 1–2 与交接核验，使用外部 designer 时读取其草稿后主持确认，不得代写 design.md、底座或勾选 design。
 无法提供 subagent 时停止，不降级代做。已有 Baseline 执行者先等待，不对同一

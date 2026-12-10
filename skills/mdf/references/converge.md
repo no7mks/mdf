@@ -32,7 +32,7 @@
                  ├──── 前置未勾或 smart 可修 ────→ 3 Accept
                  ├──── 需测试修改批准 ───────────→ [确认后 resume 回 3]
                  ├──── 拒绝测试修改 ─────────────→ [写阻塞记录并停止]
-                 ├──── 外部阻塞或三轮无进展 ─────→ [记录阻塞并停止]
+                 ├──── 外部阻塞或五轮无进展 ─────→ [记录阻塞并停止]
                  │
                  ▼ 前置已勾且 smart 通过
 ┌──────────────────────────────────┐
@@ -60,6 +60,8 @@ CLI：`python3 "$MDF_ROOT/scripts/mdf.py" delivery <action> --repo "$REPO_ROOT"`
 ## 术语与数据结构
 
 ### 执行者
+
+converge 的原生任务与 Hub instructions 均以填好的 [公共派工头](dispatch-header.md) 开始。
 
 - 独立调用与 deliver 委托均启动恰好 1 个 owner subagent 执行步骤 2–4。
 - 当前 Agent 不得代做 Join、Accept 或 Tick。不计入 roster，不可配人数。
@@ -117,8 +119,8 @@ local 模式下本 intent **不**询问、执行或委托 `$mdf squash`。
 5. 可修实现则修并**提交**相关实现/测试路径后按 [增量验证契约](verify-incremental.md) 补测并汇总 smart；改测试/门槛须批准。
 6. 循环直至前置已勾、smart 通过，或阻塞停止。
 
-阻塞写入 `changes/unreleased/<slug>/converge-blocked.md`
-（目标决定、拒绝测试修改、三轮无进展）。
+待决定目标或测试修改被拒时，按原流程写 `changes/unreleased/<slug>/converge-blocked.md`。
+触发硬熔断时仅由主 Agent 按 [挂起与恢复](deliver-policy.md#挂起与恢复) 保留摘要。
 
 ### Tick
 

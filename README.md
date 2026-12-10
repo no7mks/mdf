@@ -98,6 +98,12 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 
 裸 `$mdf` 与 `$mdf help` 显示帮助目录。
 
+### 返工与紧急操作
+
+- 同一失败连续 5 轮无进展、单阶段累计 8 轮（PR 回流与联调 10 轮）或会话累计 12 轮返工时挂起。正常有界等待不扣轮次。
+- `$mdf !sudo <动作>` 只豁免当次明确范围的 MDF 分支、阶段与门禁，回复列出 `skipped (!sudo)`。引用中的字面量不生效。
+  `--yolo` 仍执行阶段与门禁。密钥、未备份数据与宿主权限始终受保护；严禁伪造证据。见 [推进策略](skills/mdf/references/deliver-policy.md)。
+
 ### 主线流程
 
 主线 intent 由用户手动触发。
@@ -255,7 +261,7 @@ github-flow support hotfix 始终用此流程，包括项目启用 PR mode 时�
   - collab-mode：start Agent 建好本仓 release worktree 后交接；接手 Agent 直接操作前后端 worktree。
     不打开消息通道；两端验收且确认计划内开发与联调改动已完成后才审查。见 [契约](skills/mdf/references/collab-mode.md)。
   - fact audit（必要时 fact update）在 verify branch 之后、close-out 之前。
-    Goal 完成前，用户没让你停，永远不许停下来。
+    Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
   - code-review 基线仍为上一正式发布。
 
 ### 写入分支与提交

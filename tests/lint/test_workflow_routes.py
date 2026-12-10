@@ -59,7 +59,7 @@ def test_workflows_have_one_complete_table_and_matching_unicode_steps():
             "repository-contract.md", "object-contract.md", "doc-structure.md", "delivery-summary.md",
                 "changelog-writing.md", "release-notes.md",
                 "project-rules.md", "temporary-work.md", "reviewer-protocol.md", "ci-review.md",
-                "contract-switch.md", "code-review-repair.md",
+                "contract-switch.md", "code-review-repair.md", "dispatch-header.md",
     }
     workflows = [p for p in documents if p.name not in nonprocedural]
     assert len(workflows) == 68
@@ -325,7 +325,7 @@ def test_common_banner_and_non_cursor_use_bound_worktrees():
     assert "禁止要求用户切换" in common
     assert "git -C <路径>" in common
 
-def test_integrate_forces_goal_and_never_stops_poll():
+def test_integrate_forces_goal_and_bounds_waiting():
     text = workflow("integrate")
     mode = next(line for line in text.splitlines() if line.startswith("| collab-mode |"))
     assert mode.split("|")[2].strip() == "不打开"
@@ -334,7 +334,7 @@ def test_integrate_forces_goal_and_never_stops_poll():
     assert "跨 worktree（跨仓）" in text
     assert "不 init、不 poll、不 listen、不 send" in text
     assert "强制 Goal" in text
-    assert "Goal 完成前，用户没让你停，永远不许停下来" in text
+    assert "Goal 完成前持续推进与有界等待" in text
     assert "正在等待：对端 ack" in text
     assert "--kind courtesy" in text
     assert "--kind ack" in text
@@ -443,3 +443,23 @@ def test_clarify_unavailable_facts_stop_like_cancel():
     table = rows(workflow("clarify"))
     assert "不可得" in table[2][6]
     assert "取消或不可得则停" in table[2][6] and "取消或失败则停" in table[1][6]
+
+def test_bounded_orchestration_and_dispatch_contract():
+    skill = skill_dir("mdf")
+    root = skill.parent.parent
+    prohibited = "永远不许停下来".encode()
+    paths = [root / "README.md", root / "GLOSSARY.md", *(root / "skills").rglob("*")]
+    for path in paths:
+        if path.is_file() and "__pycache__" not in path.parts:
+            assert prohibited not in path.read_bytes(), path
+
+    header = workflow("dispatch-header").split("```text\n", 1)[1].split("```", 1)[0]
+    assert len(header.splitlines()) <= 25
+    for field in ("slot", "access", "MDF_ROOT", "owner_path", "owner_branch", "target_path", "target_branch",
+                  "git_common_dir", "design_commit", "base_commit", "review_head", "orchestration",
+                  "until", "yolo", "stage_remaining", "known_dead_ends", "handoff_fields"):
+        assert field + "=" in header
+    for name in ("design", "write-tests", "implement", "converge", "code-review", "deliver", "hub"):
+        assert "(dispatch-header.md)" in workflow(name), name
+    review = workflow("code-review")
+    assert review.index("(dispatch-header.md)") < review.index("> 以最严苛的白盒测试专家")

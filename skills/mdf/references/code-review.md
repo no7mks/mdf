@@ -280,7 +280,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 ### 独立审查
 
 本节是步骤 2 的派发与审查，只读同样适用。`--read-only` 只跳过步骤 3 与 4。
-主 Agent 派发 subagent 时，以下文为提示词 opening，并附上本次上下文与输出约束：
+主 Agent 为原生 reviewer 与 Hub instructions 先填入 [公共派工头](dispatch-header.md)，紧接下列白盒审查 opening，再附本槽上下文与输出约束：
 
 > 以最严苛的白盒测试专家视角审查实现代码和测试用例，主动挑战实现逻辑与测试的充分性，
 > 寻找隐藏缺陷和覆盖盲区。以证据核实逻辑正确性与测试有效性，不因测试通过就认定实现正确。

@@ -139,6 +139,9 @@ support hotfix 合入后，以原分支与版本从主 worktree 调用 `delivery
 
 ### 续办与交接
 
+锁定同一交付后，只读参考主仓库 `.mdf/logs/` 中该 slug 最新的 `*-suspend-<slug>.md` 的死胡同与恢复锚点。
+新会话按 objectives.md、Git 状态及真实报告核验进度；摘要不作 gate。无新证据或决策时不重试已证伪路径。
+
 完整读取所选 intent 及其要求的公共引用，以其编号工作流、前置条件和失败恢复规则为准。
 
 - 先检查 objectives 准备说明；存在「start 步骤 5 未完成」时，按 [Post-start check](start.md#post-start-check) 恢复。

@@ -1,5 +1,7 @@
 # Incremental integration
 
+返工沿用 [所属阶段的共享预算与挂起规则](deliver-policy.md#返工预算)。
+
 merge/pr 内部的增量验收流程。先把 target 合回工作分支，有 change 时完成本流程，再实际 merge/pr。
 
 树形：not-tree。

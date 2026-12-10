@@ -311,7 +311,7 @@ collab-mode 由接手 Agent 直接调度两端，也不打开消息通道。
   - 双方用通道沟通，不要只 poll 干等。
 - release 的 objectives 必须写明是否走联调通道；工作线只写选中的一条。
   - 跨 worktree 消息模式每侧只改本仓；可启动本侧依赖；不得改、操作、启动或终止对端。
-  - 需要时切到 worktree 后先打开通道。Goal 完成前，用户没让你停，永远不许停下来。
+  - 需要时切到 worktree 后先打开通道。Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
   - 双端验收且确认计划内开发与联调改动已完成后才允许 code-review。
   - fact audit（必要时 fact update）在 verify branch 之后、close-out 之前执行。
 - 联调测试默认由客户端主导。
@@ -341,3 +341,10 @@ collab-mode 由接手 Agent 直接调度两端，也不打开消息通道。
 
 项目 `.agents/skills/mdf` 中的薄入口。它运行同目录的 `mdf_entry.py`。
 该脚本发现当前 worktree 缺少指定修订时自动补装，再输出 `MDF_ROOT`。见[项目入口](docs/system/interfaces/mdf-launcher.md#引导路径)。
+
+## 硬熔断与挂起摘要
+
+- **硬熔断** 在同一失败、阶段或会话的返工预算耗尽时停止写入。Compaction 后按证据恢复上下文。
+- **挂起摘要** 记录原因、已完成项、已通过证据、已排除死胡同及阻塞与恢复锚点。新会话以 Git、objectives 和报告核验进度。
+- **`!sudo`** 是 Owner 的消息级一次性授权，可跳过明确范围的 MDF 门禁。`--yolo` 保留阶段与门禁。
+  三条红线保护密钥、未备份数据与宿主权限。跳过项标记 `skipped (!sudo)`，严禁伪造证据。

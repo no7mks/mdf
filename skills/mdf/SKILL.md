@@ -36,6 +36,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 │ 1 Accept call                    │
 └────────────────┬─────────────────┘
                  │
+                 ├──── Owner 当次明确豁免 ────────────────────→ 3 Dispatch
                  ├──── 裸调用、未知 intent ───────────────────→ [帮助并结束]
                  ├──── 已知非 tree intent 带未知 -- token ────→ [停止询问]
                  │
@@ -111,9 +112,9 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Accept call | 约束 | 解析用户指定的 intent | 选择树所列 intent | 2 | 裸或未知则帮助；非 tree 的未知 option 则询问 |
+| 1 | Accept call | 约束 | 识别当次 Owner 豁免或 intent | 当次授权范围或已知 intent | 豁免直达 3；常规 2 | 裸或未知则帮助；非 tree 的未知 option 则询问 |
 | 2 | Check CLI | 脚本 | 核对引导给出的 MDF_ROOT，运行 info | mdf_root 相同且三个版本为 3 | 3 | 停止 |
-| 3 | Dispatch | 约束 | 先核目标根再按选择树执行 | 目标根或豁免、流程结果 | 按选择树返回 | 不明回 3；缺材料停止并报告 |
+| 3 | Dispatch | 约束 | 执行当次豁免动作或核根后按选择树执行 | 目标根或豁免、流程结果 | 按选择树返回 | 不明回 3；缺材料停止并报告 |
 
 ## 术语与数据结构
 
@@ -140,6 +141,12 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 ### 调用与工具
 
 认可宿主的手动 Skill invocation，无需消息正文包含 `$mdf`。
+
+- 步骤 1 先识别 Owner 在当前消息正文授权的独立词元 `!sudo`。可放在 intent 前后，或随明确动作单独使用。
+  代码块、历史引文与纯只读讨论中的字面量不触发；意图不明时确认。解析时移除修饰符，再处理 intent 和 option。
+- 步骤 3 对当次明确动作直通，挂起适用的 MDF 分支、阶段与门禁约束。授权不持久化，下轮恢复，不自动转授。
+  `--yolo` 仍执行完整阶段与门禁。不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
+- 回复及适用交接或提交说明列出 `skipped (!sudo)` 与实际未验项。严禁伪造通过证据、报告、勾选或 clear commit。
 
 - 按用户指定的 intent 路由；未指定或未知 intent 按 help 执行。
 - 同一任务的澄清、确认与续办沿用已确认的 intent 与范围，无需重复命令。

@@ -1,5 +1,7 @@
 # Collab-mode 契约
 
+联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；达到上限时按五段摘要交接。
+
 本页规定 release 的 collab-mode 如何交接、接管与联调，供 start / integrate / next / deliver 读取。
 
 执行联调前读取 `references/common.md` 与 `references/delivery-contract.md`；当前会话已完整读取则复用。
@@ -149,7 +151,7 @@ start Agent 完成本仓步骤 5 后，将以下材料交给用户或接手 Agen
   - 已有勾选与提交不重复执行；仅两端证据都完整后进入步骤 8。
 - 步骤 8 独立调用报告收口；内部委托返回调用方，按已有 next / deliver 授权继续。
 
-- 从执行联调起强制 Goal。Goal 完成前，用户没让你停，永远不许停下来。
+- 从执行联调起强制 Goal。Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
 - 冻结仅确认计划内改动完成；后续 code-review、verify 等阶段仍可为本版目标修复代码，按对应阶段复审与验证。
 - code-review 仍须等待双端验收、冻结与 integrate 勾选，各仓使用自己的审查基线。
 - 每仓随后执行 verify branch → fact audit → close-out；独立 integrate 不自行执行 close-out。

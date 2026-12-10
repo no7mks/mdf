@@ -7,7 +7,7 @@
 ## 工作流（唯一执行契约）
 
 读取 `references/common.md` 的 Jev 条款；只应用本页条款，不执行 common 的业务工作流。
-本页随 deliver 上下文传给所有内部 intent 与 subagent；独立 intent / 普通 next 不应用。
+deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用下方返工、挂起与 Owner 授权条款；截止点和自动裁定仅用于 deliver。
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -133,7 +133,60 @@
 - 当前允许执行的步骤所必需的凭据、origin 一致性等仓库外条件缺失。
   - start 已确认准备安排、仅后续阶段首次使用的资源不提前阻塞；到首次使用时仍未就绪则停止。
   - 准备安排按 [start 的前置条件盘点](start.md#前置条件盘点) 记录；confidence 与 `--yolo` 不替代实际资源。
-- 同一失败连续三轮无进展。
 - 不改写用户明确禁止的范围就无法继续。
 
 多个在途交付仍无法唯一锁定时也停止；yolo 不凭空补造版本、目标或凭据。
+
+### 返工预算
+
+主 Agent 在本次会话维护阶段和跨阶段计数。独立 intent 自入口计数；deliver 委托、换人、换槽或重入修复窗沿用所属阶段的剩余预算。
+
+- 完整复验、复审或远端回流仍未通过计 1 轮；Hub 失败重跑或验收打回同样计 1 轮。
+  同一返工只计一次，同时计入所属阶段与会话总数。按 task_id、attempt 核对 Hub 计数增量。
+- 修复独立失败用例时的局部单测、正常通过阶段、共同决策的 paused → resume 均不扣预算。
+- `pr-watch`、`integrate poll`、`hub wait` 沿用各自有界等待（默认 3600 秒）。
+  正常等待与 `comments_updated` 中的纯讨论不消耗返工预算；到期按等待超时挂起。
+
+- 主 Agent 在分派或重派前先结算已发生的返工，再从阶段与会话可用余额中为各槽预留互不重叠的额度。
+  同一失败签名的连续无进展计数也共享；并行复验可能命中同一签名时按其剩余额度限流。
+- 每次可能计数的复验先占本槽一轮，实际失败才扣减。成功释放预留；交卷或确认停写后收回未用额度。
+  无可用额度的槽只做无需计数的工作，需返工则交回主 Agent。预留占满时等待结算；实耗达到硬上限才熔断。
+
+| 触发条件 | 硬上限 |
+| --- | --- |
+| 同一根因、用例集、finding 或错误签名连续复验，失败范围未缩小 | 连续 5 轮无进展 |
+| design、implement、converge、code-review、verify、fact-update、fix、bug-close、incremental-integration 等常规阶段 | 单阶段累计 8 轮 |
+| pr 的 review、CI、target 前进引发的返工，或 integrate、collab-mode 联调 | 单阶段累计 10 轮 |
+| 本会话所有阶段的实质返工 | 跨阶段累计 12 轮 |
+
+- 任一计数达到上限即挂起。已有更严的局部限制优先：fact-update 的结构修复最多 2 次，Hub 单任务验收打回最多 2 轮。
+- Compaction 后按 objectives.md、Git 状态、最新报告与有效 until 重核目标及边界，接续本会话的计数。
+  压缩次数不触发熔断；关键约束或用户指令无法从证据重建时立即挂起。
+
+### 挂起与恢复
+
+1. 触线后停止业务写入、commit、push 和重试。在途写入者先到安全停写点，或经 hub pause 确认 paused。
+2. 保留 worktree、index 和现场，Goal 保持 active。主 Agent 仅按 [日志与报告](common.md#logs) 写挂起摘要。
+3. 最终回复输出下列五段，末尾保留工作区横幅。各项填实测值；无适用项标明原因。
+
+| 段 | 交接内容 |
+| --- | --- |
+| 1. 熔断原因 | 阶段、步骤、已用计数与上限，以及下列原因码 |
+| 2. 已完成项 | 已勾 objectives、commit SHA 与摘要、各子路交接状态 |
+| 3. 已通过证据 | 报告和日志路径、lint、coverage、review 结论与 clear commit 状态 |
+| 4. 已排除死胡同 | 逐项列出假设、尝试命令或改动、证伪日志或错误签名 |
+| 5. 当前阻塞点与恢复锚点 | 失败签名或缺项、绝对 worktree、完整分支、HEAD、dirty、在途 task_id 与 attempt、带原 until/yolo 的恢复命令 |
+
+- 原因码：`rework_same_failure`、`rework_stage_budget`、`session_rework_budget`、
+  `context_unrecoverable`、`wait_timeout`、`hard_blocker`。
+- 新会话开启新的跨阶段预算；锁定同一交付后只读参考最新摘要，复核阶段现场与已耗预算。
+  真实进度以 objectives.md、Git 和报告为准。同一阻塞须有新证据或用户决定才再试已证伪路径。
+
+### Owner 当次授权
+
+- 用户消息中的独立词元 `!sudo` 直通当次明确动作，挂起相应的 MDF 分支、阶段、确认与门禁约束，免 decision 评分。
+  `--yolo` 仍遵守阶段、验收与熔断预算。`!sudo` 可明确授权触线后的具体动作，默认仍按上节止损。
+- 只对本条消息指定范围生效；下一轮恢复常规流程。引用、代码块与只读讨论中的字面量不授权。
+- 不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
+- 如实标记 `skipped (!sudo)`，列入回复及适用交接或提交说明。严禁伪造通过证据、勾选、报告或 clear commit。
+  跳过的检查不得调用 review-record、fact-audit-record-full 或篡改 clear-commits.json。

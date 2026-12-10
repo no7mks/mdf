@@ -141,7 +141,7 @@ def dispatch(root, repo, args, payload):
                 else:
                     require(False, f"尚未验收 {branch}")
         task.update(task_id=uuid.uuid4().hex, attempt=1, status="queued", worker_id=None, workers=[],
-                    rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
+                    failures=0, rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
         online = None
         if not args.no_external:
             online = select(state, task, workers(root), strict=bool(external))

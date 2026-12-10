@@ -19,6 +19,16 @@
 返回调用方不解除其他适用约束，完成后继续调用方当前步骤。
 upgrade 不读取本文件。
 
+### Owner 豁免事件
+
+当次消息含明确授权的独立词元 `!sudo` 时，直接执行指定动作并挂起相应 MDF 分支、阶段与门禁约束。
+授权不写入 delivery.json、objectives.md、manifest.yaml 或 git config；下轮恢复常规流程。
+
+- 不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
+- 回复及适用交接或提交说明列出 `skipped (!sudo)` 项与实际未验状态；严禁伪造通过证据、报告、勾选或 clear commit。
+- 默认不向子任务传递豁免；仅转述 Owner 已明确授权给该槽的动作、范围与跳过项。
+- 长循环的独立 intent、嵌套委托与 Hub 执行者均应用 [返工预算与挂起](deliver-policy.md#返工预算)。
+
 ### 工具
 
 需要确定性操作时使用 `python3 "$MDF_ROOT/scripts/mdf.py"`，语义判断留给 intent。
@@ -327,6 +337,10 @@ converge（smart）与 verify branch 共用（详见 `delivery-contract.md`）�
   - 写法如 `set -o pipefail; <命令> 2>&1 | tee <文件> | tail -n 50`。
   - ❌ 不得直接把命令输出管道给截断命令。
   - 判定成败以原命令的退出码为准，不以截断命令的退出码为准。
+- 编排挂起时主 Agent 写 `primary_worktree/.mdf/logs/<时间戳>-suspend-<slug>.md`，使用上方主仓库定位规则。
+  无交付 slug 时用安全分支名（路径分隔符换为短横线）或 session。格式见 [挂起与恢复](deliver-policy.md#挂起与恢复)。
+  code-review --read-only/--against、fact audit --against 等只读旁路仅在会话输出，或写到 checkout 外显式指定的 MDF_LOG_DIR。
+
 - Core 每次运行删除 `.mdf/logs/` 与 `.mdf/reports/` 中 7 天前的条目。
 
 ### 交接

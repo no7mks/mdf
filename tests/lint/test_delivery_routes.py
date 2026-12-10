@@ -204,7 +204,7 @@ def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():
     assert table[1][2] == "约束"
     assert table[2][1] == "Reproduce"
     assert table[2][3] == "确认或编写该 Bug 的有效红灯测试"
-    assert table[3][6] == "未满三轮且下一步明确则 4；否则停"
+    assert table[3][6] == "预算内且下一步明确则 4；否则停"
     assert table[4][5] == "结束"
     for rule in (
         "不切分支", "不 start", "不走交付主线", "不 code-review", "不 close-out",
@@ -222,7 +222,7 @@ def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():
     ):
         assert rule in text
     diagram = text.split("```text\n", 1)[1].split("```", 1)[0]
-    assert re.search(r"未满三轮且下一步明确 ─+→ 4 Repair", diagram)
+    assert re.search(r"预算内且下一步明确 ─+→ 4 Repair", diagram)
     assert re.search(r"有效红灯已记录", diagram)
     assert re.search(r"不修复，停止", diagram)
     help_text = workflow("help")

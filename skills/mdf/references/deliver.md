@@ -98,6 +98,9 @@ github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 mer
 按所选阶段完整读取其 intent 及声明的公共引用，执行原编号工作流，不以本流程摘要替代。
 审查阶段读取 `references/code-review.md`；fact 阶段读取 fact-audit，须修复时另读 fact-update。
 
+步骤 1 锁定同一交付后，只读参考主仓库 `.mdf/logs/` 中该 slug 最新的 `*-suspend-<slug>.md` 的死胡同与恢复锚点。
+新会话按 objectives.md、Git 状态及真实报告核验进度；摘要不作 gate。无新证据或决策时不重试已证伪路径。
+
 本 intent 是持续交付的外层协调者，不新增 deliver CLI、交付阶段 gate 或统一 workflow 状态文件。
 不按 branch kind 另写交付流程；靠 `needs_design`、roster 与 objectives
 checklist 勾选选型（release 另读 `has_dev`；不靠 `0,0` 发明开发阶段）。
@@ -317,7 +320,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - 内部委托到 until 时逐层返回截止点与未完成子步骤，直接进入 5；不把截止当作失败或自动重试。
 - fact audit 的可修 finding 交回 Select；外部阻塞、缺证据或低 confidence 待确认不擅自启动 fact update。
-- 步骤失败时遵守原流程的恢复和停止条件，不无限重试无进展的失败。
+- 步骤失败按 [返工预算与挂起](deliver-policy.md#返工预算) 核实阶段与会话计数，触线即停写并交接五段摘要。
 
 ### 已修复 Bug 补证
 
@@ -361,9 +364,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - 规范化后的 owner、qa、dev 路径必须两两不同，且与 Git worktree 清单中的分支绑定一致。
 - 固定本轮 owner 的 design 基线提交；并行期间不推进 owner，不修改目标、设计或共享底座。
-- 每个任务明确传入下列内容，不能只给相对目录或角色名称：
-  - MDF_ROOT、owner 路径及分支、角色绝对 worktree、预期完整分支名。
-  - Git common dir、设计提交、对应 intent、读写边界与完成证据。
+- 步骤 4 每槽先填 [公共派工头](dispatch-header.md)，传入固定设计提交、阶段余额、本槽独占额度与 intent，再附角色材料。
 
 | subagent | 必须使用的路径与分支 | 写入职责 |
 | --- | --- | --- |
