@@ -5,6 +5,9 @@ from support_github_flow import error_of
 from support_pull import prepare
 
 
+pytestmark = pytest.mark.release_only
+
+
 def test_local_target_race_returns_to_incremental_integration(python_exe, tmp_path, monkeypatch):
     from mdf_core.lifecycle.manual import STEPS
     from mdf_core.workspace import gitflow

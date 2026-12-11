@@ -66,9 +66,16 @@
 
 - quick、smoke、release 是有固定用途的保留 suite；smoke 包含全部 quick，release 包含全部 smoke。
 - `release_only` 是 test case 的成员标记，不是 skip；按测试文件标记完整的重型恢复或竞态矩阵。
-  - 当前覆盖 `test_sync_pr.py`、`test_pr_recovery.py`、`test_pr_remote_cleanup.py` 三个 PR 矩阵文件。
-  - smoke 排除这些文件；release 与完整 gitflow suite 仍执行全部成员，不删除测试或减弱断言。
-  - smoke 保留 `test_pull_finish.py` 的常规 PR 收口，以及 `test_sync_pr_smoke.py` 的 master/GitHub 与 develop/GitLab 主路径。
+  - release 与完整的 gitflow、github_flow suite 仍执行各自的全部成员。
+  - 下表列出各矩阵及其在 smoke 中保留的主路径。
+
+| suite | release_only 文件 | smoke 主路径 |
+| --- | --- | --- |
+| gitflow | `test_sync_pr.py`、`test_pr_recovery.py`、`test_pr_remote_cleanup.py` | `test_pull_finish.py` 常规收口；`test_sync_pr_smoke.py` 覆盖 master/GitHub 与 develop/GitLab |
+| github_flow | `test_changelog_sync_recovery.py` | `test_support_local_merge.py`、`test_release_lines.py`、`test_support_consolidate.py` |
+| github_flow | `test_merge_target_race.py` | `test_local_flow.py`、`test_pr_flow.py`、`test_incremental_delivery.py`、`test_local_merge_publication.py` |
+| github_flow | `test_acceptance_race.py` | `test_pr_flow.py`、`test_catchup.py`、`test_incremental_delivery.py` |
+
 - 调整成员须结合耗时报告和覆盖职责，保留主路径；收口时核对 smoke 的实际耗时，不通过放宽预算解决超时。
 
 ## 项目自定义 suite（named suite）
@@ -102,7 +109,7 @@
 - 先核对 suite 的成员规则、运行命令、退出码与报告完整性；额外过滤、取消或未执行全部成员的运行不算完整覆盖。
   - smoke 失败时先读原报告及捕获输出；不得为查看输出重跑 named suite，也不得把其中失败项报告为通过。
   - 未覆盖的成员，或后续实现、测试、验证配置变化导致结果失效时，只补跑所需范围。
-  - 例如 smoke 只覆盖 gitflow 的非 release_only 成员，须注明部分覆盖；相关改动需完整 gitflow 时只补剩余成员。
+  - smoke 只覆盖 gitflow 与 github_flow 的非 release_only 成员，须注明部分覆盖。验证完整 suite 时只补剩余成员。
 - 按 `<testcase classname>` 的模块路径筛选本页表格对应目录：
   - 例如 gitflow 选取 `tests.unit.gitflow.` 与 `tests.e2e.gitflow.` 前缀；planning 只取 `tests.e2e.planning.`。
   - 保留参数化 test 的每个实例，统计 total、passed、failures、errors、skipped；空集合不得算通过。

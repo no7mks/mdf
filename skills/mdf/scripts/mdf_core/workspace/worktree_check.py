@@ -6,16 +6,13 @@ from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.workspace.gitutil import (
     branch_details,
     current_branch,
+    git_common_dir as common_dir,
     ensure_clean,
     repo_path,
     require_git_root,
     worktree_map,
 )
 from mdf_core.lifecycle.roster import owner_branch, role_branch
-
-
-def common_dir(repo):
-    return Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()).resolve()
 
 
 def command_worktree_check(args):

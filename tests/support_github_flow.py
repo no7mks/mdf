@@ -13,6 +13,10 @@ def set_workflow(repo: Path, model: str = "github-flow", trunk: str = "master") 
 
 def github_flow_repo(tmp_path: Path, *, trunk: str = "master", origin: bool = False, pr: bool = False, previous_release: bool = False):
     """trunk 上无 develop 分支的 github-flow 仓库；origin=True 时附带裸远端。"""
+    return copy_repo_template(tmp_path, _build_github_flow_repo, trunk=trunk, origin=origin, pr=pr, previous_release=previous_release)
+
+
+def _build_github_flow_repo(tmp_path, *, trunk, origin, pr, previous_release):
     repo = copy_fixture(tmp_path)
     set_workflow(repo, trunk=trunk)
     if pr:
@@ -20,7 +24,6 @@ def github_flow_repo(tmp_path: Path, *, trunk: str = "master", origin: bool = Fa
         manifest.write_text(manifest.read_text() + "closeout:\n  mode: pr\n  provider: github\n", encoding="utf-8")
     init_git(repo, previous_release=previous_release)
     git(repo, "branch", "-m", trunk)
-    remote = None
     if origin:
         remote = tmp_path / "origin.git"
         remote.mkdir()
@@ -29,7 +32,6 @@ def github_flow_repo(tmp_path: Path, *, trunk: str = "master", origin: bool = Fa
         git(repo, "remote", "add", "origin", str(remote))
         git(repo, "push", "--all", "--set-upstream", "origin")
         git(repo, "remote", "set-head", "origin", "--auto")
-    return (repo, remote) if origin else repo
 
 
 def error_of(result) -> dict:

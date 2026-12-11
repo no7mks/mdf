@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import io
 import json
@@ -10,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,6 +143,32 @@ def fact_audit_view(data: dict) -> dict:
 def copy_fixture(tmp_path: Path) -> Path:
     repo = tmp_path / "repo"
     shutil.copytree(FIXTURE, repo, ignore=shutil.ignore_patterns("__pycache__"))
+    return repo
+
+
+@cache
+def _template_root(pid: int) -> Path:
+    root = Path(tempfile.mkdtemp(prefix=f"mdf-fixtures-{pid}-", dir=os.environ.get("PYTEST_DEBUG_TEMPROOT")))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
+    return root
+
+
+@cache
+def _repo_template(pid, build, options):
+    root = Path(tempfile.mkdtemp(dir=_template_root(pid)))
+    build(root, **dict(options))
+    return root
+
+
+def copy_repo_template(tmp_path, build, *, origin, **options):
+    template = _repo_template(os.getpid(), build, tuple(sorted({"origin": origin, **options}.items())))
+    repo = tmp_path / "repo"
+    shutil.copytree(template / "repo", repo, symlinks=True)
+    if origin:
+        remote = tmp_path / "origin.git"
+        shutil.copytree(template / "origin.git", remote, symlinks=True)
+        git(repo, "config", "--local", "remote.origin.url", str(remote.resolve()))
+        return repo, remote
     return repo
 
 

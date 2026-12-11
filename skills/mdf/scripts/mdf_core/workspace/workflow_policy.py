@@ -23,16 +23,20 @@ RESERVED_PREFIXES = (
 )
 GITHUB_FLOW_UNSUPPORTED = "github_flow_unsupported"
 
+_TRUNK_FORMAT: dict[str, bool] = {}
+
 
 def _check_trunk(trunk: Any, repo: Path | None) -> str:
     if not isinstance(trunk, str) or not trunk.strip() or trunk != trunk.strip():
         raise MDFError("workflow.trunk 必须为非空分支名", code="invalid_workflow")
     if trunk == "HEAD" or not valid_branch_name(trunk):
         raise MDFError(f"workflow.trunk 不是合法分支名：{trunk}", code="invalid_workflow")
-    if repo is not None and run(
-        ["git", "check-ref-format", "--branch", trunk], cwd=repo, check=False,
-    ).returncode:
-        raise MDFError(f"workflow.trunk 不是合法分支名：{trunk}", code="invalid_workflow")
+    if repo is not None:
+        if trunk not in _TRUNK_FORMAT:
+            result = run(["git", "check-ref-format", "--branch", trunk], cwd=repo, check=False)
+            _TRUNK_FORMAT[trunk] = result.returncode == 0
+        if not _TRUNK_FORMAT[trunk]:
+            raise MDFError(f"workflow.trunk 不是合法分支名：{trunk}", code="invalid_workflow")
     if trunk in RESERVED_NAMES or trunk.startswith(RESERVED_PREFIXES):
         raise MDFError(f"workflow.trunk 与 MDF 保留分支冲突：{trunk}", code="invalid_workflow")
     return trunk

@@ -15,20 +15,21 @@ def attach_origin(repo: Path, tmp_path: Path) -> Path:
     return remote
 
 
-def start_repo(tmp_path: Path, *, previous_release: bool = False) -> tuple[Path, Path]:
+def _build_delivery_repo(tmp_path, *, origin, previous_release):
     repo = copy_fixture(tmp_path)
     init_git(repo, previous_release=previous_release)
     git(repo, "branch", "-m", "master")
     git(repo, "branch", "develop")
-    return repo, attach_origin(repo, tmp_path)
+    if origin:
+        attach_origin(repo, tmp_path)
+
+
+def start_repo(tmp_path: Path, *, previous_release: bool = False) -> tuple[Path, Path]:
+    return copy_repo_template(tmp_path, _build_delivery_repo, origin=True, previous_release=previous_release)
 
 
 def local_repo(tmp_path: Path) -> Path:
-    repo = copy_fixture(tmp_path)
-    init_git(repo)
-    git(repo, "branch", "-m", "master")
-    git(repo, "branch", "develop")
-    return repo
+    return copy_repo_template(tmp_path, _build_delivery_repo, origin=False, previous_release=False)
 
 
 def commit(repo, message="test: 提交当前阶段"):

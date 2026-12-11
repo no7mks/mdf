@@ -1,3 +1,4 @@
+import os
 import re
 import hashlib
 import subprocess
@@ -256,10 +257,66 @@ def unreleased_slug(details: dict[str, Any]) -> str:
     raise MDFError("需要 Gitflow 交付分支", code="unsupported_branch")
 
 
+_GIT_DIR_ENV = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")
+
+
+def _git_path_line(path: Path) -> str:
+    line = path.read_bytes().removesuffix(b"\n").removesuffix(b"\r")
+    if not line or any(char in line for char in (b"\0", b"\n", b"\r")):
+        raise ValueError("Git 路径必须为非空单行")
+    return line.decode("utf-8")
+
+
+def resolve_git_dirs(repo: Path) -> tuple[Path, Path] | None:
+    """仅识别普通 checkout 与 gitdir 文件。特殊布局交由 Git 解析。"""
+    if any(key in os.environ for key in _GIT_DIR_ENV):
+        return None
+    dotgit = repo / ".git"
+    try:
+        if repo.is_symlink() or not repo.is_dir() or dotgit.is_symlink():
+            return None
+        if dotgit.is_dir():
+            if ((dotgit / "HEAD").is_file() and (dotgit / "objects").is_dir()
+                    and not os.path.lexists(dotgit / "commondir")):
+                directory = dotgit.resolve()
+                return directory, directory
+            return None
+        if not dotgit.is_file():
+            return None
+        line = _git_path_line(dotgit)
+        if not line.startswith("gitdir: "):
+            return None
+        target = line.removeprefix("gitdir: ")
+        if not target:
+            return None
+        directory = (repo / target).resolve(strict=True)
+        if not directory.is_dir() or not (directory / "HEAD").is_file():
+            return None
+        pointer = directory / "commondir"
+        common = directory
+        if os.path.lexists(pointer):
+            if pointer.is_symlink() or not pointer.is_file():
+                return None
+            common = (directory / _git_path_line(pointer)).resolve(strict=True)
+        return (directory, common) if (common / "objects").is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def git_directory(repo: Path) -> Path:
-    raw = run(["git", "rev-parse", "--git-dir"], cwd=repo).stdout.strip()
-    path = Path(raw)
-    return (repo / path).resolve() if not path.is_absolute() else path.resolve()
+    dirs = resolve_git_dirs(repo)
+    if dirs is not None:
+        return dirs[0]
+    raw = run(["git", "rev-parse", "--path-format=absolute", "--git-dir"], cwd=repo)
+    return Path(raw.stdout.strip()).resolve()
+
+
+def git_common_dir(repo: Path) -> Path:
+    dirs = resolve_git_dirs(repo)
+    if dirs is not None:
+        return dirs[1]
+    raw = run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=repo)
+    return Path(raw.stdout.strip()).resolve()
 
 
 def git_last_commit(repo: Path, path: Path) -> str | None:
@@ -411,13 +468,7 @@ def worktree_map(repo: Path) -> dict[str, Path]:
 
 
 def primary_worktree(repo: Path) -> Path:
-    raw = run(["git", "rev-parse", "--git-common-dir"], cwd=repo).stdout.strip()
-    path = Path(raw)
-    if not path.is_absolute():
-        path = (repo / path).resolve()
-    else:
-        path = path.resolve()
-    return path.parent
+    return git_common_dir(repo).parent
 
 
 def sibling_worktree(repo: Path, name: str) -> Path:

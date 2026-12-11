@@ -5,6 +5,9 @@ from support_github_flow import error_of
 from support_release_flow import prepared_release
 
 
+pytestmark = pytest.mark.release_only
+
+
 def test_pr_cannot_adopt_source_commit_after_integration_acceptance(python_exe, tmp_path, monkeypatch):
     from mdf_core.lifecycle import target_integration
     _, remote, work, platform = prepared_release(python_exe, tmp_path, monkeypatch, pr=True)

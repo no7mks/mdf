@@ -1,15 +1,11 @@
 """未共享线性尾段的 squash 边界与动作前检查；不决定语义分段。"""
 import hashlib
 import json
-from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.workspace.gitutil import branch_details, current_branch, ensure_clean, worktree_map
+from mdf_core.workspace.gitutil import git_common_dir as common_dir
 from mdf_core.workspace.merge_policy import ancestor, configured, git, planning_only, sha
-
-
-def common_dir(repo):
-    return Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
 
 
 def receipt_path(repo, branch):

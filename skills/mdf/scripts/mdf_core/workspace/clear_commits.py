@@ -6,15 +6,14 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from mdf_core.workspace.gitutil import git_is_clean
+from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from mdf_core.reviewing.worktree import git, sha
 
 KEYS = ("verify_smoke", "verify_release", "code_review", "fact_audit")
 
 
 def state_file(repo):
-    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
-    return Path(common) / "mdf" / "clear-commits.json"
+    return git_common_dir(repo) / "mdf" / "clear-commits.json"
 
 
 def _read(path):

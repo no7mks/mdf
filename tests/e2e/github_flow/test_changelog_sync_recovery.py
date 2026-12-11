@@ -5,6 +5,9 @@ from support_github_flow import error_of
 from test_support_consolidate import prepare_hotfix, consolidate_hotfix
 
 
+pytestmark = pytest.mark.release_only
+
+
 def test_sync_preserves_external_changelog_symlink(python_exe, tmp_path):
     repo, remote, work, change = prepare_hotfix(python_exe, tmp_path, pr=True)
     consolidate_hotfix(python_exe, work, change)

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError, emit
+from mdf_core.workspace.gitutil import git_common_dir
 
 RETENTION_DAYS = 7
 LOGS = ".mdf/logs"
@@ -95,13 +96,9 @@ def _repo_hint(argv):
 
 def _main_repo(repo):
     try:
-        common = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+        return git_common_dir(repo).parent
+    except (OSError, MDFError):
         return repo
-    return Path(common).parent
 
 
 def _is_dir(path: Path) -> bool:
