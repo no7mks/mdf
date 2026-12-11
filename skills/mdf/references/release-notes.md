@@ -19,7 +19,9 @@ hotfix 首次 consolidate 就生成页面，后续锁定轮按本版 CHANGELOG �
 | groups[].id | 是 | 小写短横线，用作 `data-category` |
 | groups[].label | 是 | 分组标题 |
 | groups[].cards[] | 是 | title、analogy、before、after、tip、hot、entries |
-| checklist | 否 | 字符串列表；空则页面写「本版无」 |
+| prerequisites | 否 | 含 label 与 detail 的对象列表。为空时隐藏发布前提及其目录项 |
+| excluded | 否 | 含 title 与 reason 的对象列表。为空时隐藏本版排除项及其目录项 |
+| checklist | 否 | 含 title、priority（P0/P1/P2）、steps、expect 的对象列表。为空时页面写「本版无」 |
 | glossary | 否 | term 与 definition；空则页面写「本版无」 |
 
 - `hot` 是布尔值。`data-infra` 由脚本判断：卡片引用的原文是否全部带 `[运维]`。
@@ -34,6 +36,14 @@ hotfix 首次 consolidate 就生成页面，后续锁定轮按本版 CHANGELOG �
 - 每张卡片有 `data-category`、`data-hot`、`data-infra`、`data-search`。
 - 每张卡片有一个 `details.tech-drawer`，里面是对应原文和 PR/MR 链接。
 - 版本 tag `v<version>` 已存在时，consolidate 不再改写该页面。
+
+## 离线验收
+
+- 侧边栏目录可跳转至对应区块，验收清单旁显示已完成数与总数。深浅色选择保存在当前浏览器。
+- 验收用例按顺序编号为 `QA-01`、`QA-02` 等。可按优先级筛选，也可只看待验和不通过的用例。
+- 每项可标为待验、通过、不通过或跳过。后三种计入已完成数。状态与备注按项目、版本在浏览器本地保存。
+- 点击「复制验收结论 Markdown」可导出全部用例的状态和备注。浏览器限制剪贴板时，通过弹窗手动复制。
+- 点击「重置验收勾选与备注」将本版全部用例恢复为待验，并清空备注。
 
 ## 失败
 

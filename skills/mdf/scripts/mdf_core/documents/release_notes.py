@@ -19,9 +19,13 @@ HEADING_RE = re.compile(r"^###\s+([A-Za-z]+)\s*$")
 TOP_RE = re.compile(r"^- ")
 COMMENT_RE = re.compile(r"^\s*<!--.*?-->\s*$")
 DATE_RE = re.compile(r"^##\s+\[?[^\s\]]+\]?\s+-\s+(\S+)")
-MATERIAL_KEYS = {"project", "audience", "title", "subtitle", "summary", "groups", "checklist", "glossary"}
+MATERIAL_KEYS = {"project", "audience", "title", "subtitle", "summary", "groups", "prerequisites", "excluded", "checklist", "glossary"}
 GROUP_KEYS = {"id", "label", "cards"}
 CARD_KEYS = {"title", "analogy", "before", "after", "tip", "hot", "entries"}
+PREREQ_KEYS = {"label", "detail"}
+EXCLUDED_KEYS = {"title", "reason"}
+CHECK_KEYS = {"title", "priority", "steps", "expect"}
+CHECK_PRIORITIES = {"P0", "P1", "P2"}
 TERM_KEYS = {"term", "definition"}
 
 
@@ -147,6 +151,25 @@ def _object(value, allowed: set[str], label: str, problems: list[str]) -> bool:
     return True
 
 
+def _text_rows(data: dict, name: str, keys: set[str], problems: list[str]) -> list[dict]:
+    values = data.get(name, [])
+    if not isinstance(values, list):
+        _problem(problems, f"{name} 必须是列表")
+        return []
+    rows = []
+    for index, value in enumerate(values, start=1):
+        label = f"{name}[{index}]"
+        if not _object(value, keys, label, problems):
+            continue
+        row = {key: _text(value.get(key), f"{label}.{key}", problems) for key in sorted(keys)}
+        if name == "checklist":
+            priority = value.get("priority")
+            if not isinstance(priority, str) or priority not in CHECK_PRIORITIES:
+                _problem(problems, f"{label}.priority 必须是 P0、P1 或 P2")
+        rows.append(row)
+    return rows
+
+
 def assemble(data, entries: list[dict], *, audit_coverage=False) -> dict:
     """校验业务材料，并算出卡片属性与页眉计数。"""
     problems: list[str] = []
@@ -235,26 +258,17 @@ def assemble(data, entries: list[dict], *, audit_coverage=False) -> dict:
     title = _text(data.get("title"), "title", problems)
     subtitle = _text(data.get("subtitle"), "subtitle", problems)
     summary = _text(data.get("summary"), "summary", problems)
-    checklist = _strings(data.get("checklist", []), "checklist", problems)
-    glossary = []
-    raw_terms = data.get("glossary", [])
-    if not isinstance(raw_terms, list):
-        _problem(problems, "glossary 必须是列表")
-        raw_terms = []
-    for index, raw_term in enumerate(raw_terms, start=1):
-        term_label = f"glossary[{index}]"
-        if not _object(raw_term, TERM_KEYS, term_label, problems):
-            continue
-        glossary.append({
-            "term": _text(raw_term.get("term"), f"{term_label}.term", problems),
-            "definition": _text(raw_term.get("definition"), f"{term_label}.definition", problems),
-        })
+    prerequisites = _text_rows(data, "prerequisites", PREREQ_KEYS, problems)
+    excluded = _text_rows(data, "excluded", EXCLUDED_KEYS, problems)
+    checklist = _text_rows(data, "checklist", CHECK_KEYS, problems)
+    glossary = _text_rows(data, "glossary", TERM_KEYS, problems)
     if problems:
         raise MDFError("版本说明材料与 CHANGELOG 不一致", code="release_notes_invalid", details={"problems": problems})
-    return _page_model(project, audience, title, subtitle, summary, groups, entries, checklist, glossary)
+    return _page_model(project, audience, title, subtitle, summary, groups, entries,
+                       prerequisites=prerequisites, excluded=excluded, checklist=checklist, glossary=glossary)
 
 
-def _page_model(project, audience, title, subtitle, summary, groups, entries, checklist, glossary):
+def _page_model(project, audience, title, subtitle, summary, groups, entries, *, prerequisites, excluded, checklist, glossary):
     cards = [card for group in groups for card in group["cards"]]
     return {
         "project": project,
@@ -263,6 +277,8 @@ def _page_model(project, audience, title, subtitle, summary, groups, entries, ch
         "subtitle": subtitle,
         "summary": summary,
         "groups": groups,
+        "prerequisites": prerequisites,
+        "excluded": excluded,
         "checklist": checklist,
         "glossary": glossary,
         "kpis": [
@@ -277,16 +293,6 @@ def _page_model(project, audience, title, subtitle, summary, groups, entries, ch
         ],
         "entries": entries,
     }
-
-
-def _strings(values, label: str, problems: list[str]) -> list[str]:
-    if not isinstance(values, list):
-        _problem(problems, f"{label} 必须是列表")
-        return []
-    result = []
-    for index, value in enumerate(values, start=1):
-        result.append(_text(value, f"{label}[{index}]", problems))
-    return result
 
 
 def _fill_ref(inner: str, ref: tuple[str, str]) -> str:
@@ -334,6 +340,27 @@ def _optional(page: str, name: str, rows: list, fill) -> str:
     return _expand(_drop(page, name), empty, [None], lambda inner, _row: inner)
 
 
+def _optional_section(page: str, name: str, rows: list) -> str:
+    section, nav = f"{name}_SECTION", f"{name}_NAV"
+    if not rows:
+        return _drop(_drop(page, section), nav)
+    page = _expand(page, nav, [None], lambda inner, _: inner)
+    page = _expand(page, section, [None], lambda inner, _: inner)
+    return _expand(page, name, rows, lambda inner, row: _put(inner, {
+        f"{name}_{key.upper()}": _esc(value) for key, value in row.items()
+    }))
+
+
+def _fill_check(inner: str, indexed: tuple[int, dict]) -> str:
+    index, row = indexed
+    classes = {"P0": "badge-danger", "P1": "badge-warn", "P2": "badge-neutral"}
+    return _put(inner, {
+        "CHECK_ID": _esc(f"QA-{index:02d}"),
+        "CHECK_PRIORITY_CLASS": _esc(classes[row["priority"]]),
+        **{f"CHECK_{key.upper()}": _esc(value) for key, value in row.items()},
+    })
+
+
 def render_page(model: dict) -> str:
     """用模板片段重复填充，再替换页眉槽位。"""
     entries = model["entries"]
@@ -344,9 +371,9 @@ def render_page(model: dict) -> str:
     page = _expand(page, "TAB", model["tabs"], lambda inner, row: _fill_scalar(inner, {
         "THEME_ID": _esc(row["id"]), "THEME_LABEL": _esc(row["label"]), "THEME_COUNT": _esc(row["count"])}))
     page = _expand(page, "GROUP", model["groups"], _fill_group)
-    page = _optional(page, "CHECK", [
-        {"id": str(index), "text": text} for index, text in enumerate(model["checklist"], start=1)
-    ], lambda inner, row: _fill_scalar(inner, {"CHECK_TEXT": _esc(row["text"])}))
+    page = _optional_section(page, "PREREQ", model["prerequisites"])
+    page = _optional_section(page, "EXCLUDED", model["excluded"])
+    page = _optional(page, "CHECK", list(enumerate(model["checklist"], start=1)), _fill_check)
     page = _optional(page, "TERM", model["glossary"], lambda inner, row: _fill_scalar(inner, {
         "TERM": _esc(row["term"]), "TERM_DEFINITION": _esc(row["definition"])}))
     page = _put(page, {
@@ -460,7 +487,8 @@ def audit_page(page: str, entries: list[dict]):
     elif any(text != by_id.get(entry_id) for entry_id, text in found):
         problems.append("entry-text")
     for marker in ("id=\"search\"", "id=\"hide-infra\"", "id=\"toggle-tech\"", "id=\"empty\"",
-                   "id=\"checklist\"", "id=\"glossary\"", "data-filter=\"all\"", "data-filter=\"hot\""):
+                   "id=\"checklist\"", "id=\"glossary\"", "data-filter=\"all\"", "data-filter=\"hot\"",
+                   "id=\"btn-theme\"", "id=\"btn-export-md\""):
         if marker not in page:
             problems.append(marker)
     if f"覆盖全部 {len(entries)} 条原版更新" not in page:
@@ -487,7 +515,8 @@ def _hotfix_model(excerpt: str) -> dict:
     } for entry in entries]
     groups = [{"id": "hotfix", "label": "本版变更", "cards": cards}]
     return _page_model("Hotfix", "用户与运维人员", "热修复说明", f"本版共 {len(entries)} 条变更",
-                       "展开技术原文可查看完整条目和相关链接。", groups, entries, [], [])
+                       "展开技术原文可查看完整条目和相关链接。", groups, entries,
+                       prerequisites=[], excluded=[], checklist=[], glossary=[])
 
 
 def _published(repo: Path, version: str) -> bool:

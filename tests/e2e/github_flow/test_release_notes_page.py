@@ -66,12 +66,17 @@ def test_hotfix_renders_two_notes_then_uses_business_material(python_exe, tmp_pa
     text = page.read_text(encoding="utf-8")
     assert "修复维护线超时" in text and "修复重复通知" in text
     assert 'data-entry="Fixed#2"' in text and "类比：" not in text
+    assert 'href="#prerequisites"' not in text and 'href="#excluded"' not in text
+    assert "已完成 0 / 0 项" in text
     assert not page.with_name("release-notes.json").exists()
     payload(mdf(python_exe, "consolidate", "--repo", str(work), "--incremental"))
     assert page.read_text(encoding="utf-8") == text
     material = {
         "project": "示例项目", "audience": "运维", "title": "维护线修复", "subtitle": "超时",
         "summary": "覆盖本版条目。",
+        "prerequisites": [{"label": "时间窗口", "detail": "夜间流量低于阈值"}],
+        "excluded": [{"title": "旧告警", "reason": "由值班人员处理"}],
+        "checklist": [{"title": "检查通知", "priority": "P1", "steps": "触发一次超时", "expect": "仅收到一条通知"}],
         "groups": [{"id": "release", "label": "修复", "cards": [{
             "title": "超时", "analogy": "像排队过久。", "before": "会超时。", "after": "按时返回。",
             "tip": "观察夜间任务。", "hot": False, "entries": ["Fixed#1", "Fixed#2"],
@@ -82,6 +87,9 @@ def test_hotfix_renders_two_notes_then_uses_business_material(python_exe, tmp_pa
     commit(work)
     accept(python_exe, work)
     payload(mdf(python_exe, "consolidate", "--repo", str(work), "--incremental"))
-    assert "修复维护线超时" in page.read_text(encoding="utf-8")
-    assert 'data-entry="Fixed#1"' in page.read_text(encoding="utf-8")
-    assert "观察夜间任务。" in page.read_text(encoding="utf-8")
+    text = page.read_text(encoding="utf-8")
+    assert "修复维护线超时" in text and 'data-entry="Fixed#1"' in text and "观察夜间任务。" in text
+    assert 'href="#prerequisites"' in text and "夜间流量低于阈值" in text
+    assert 'href="#excluded"' in text and "由值班人员处理" in text
+    assert 'data-qa-id="QA-01" data-priority="P1"' in text and "仅收到一条通知" in text
+    assert "{{MDF_" not in text
