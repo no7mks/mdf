@@ -453,6 +453,9 @@ Conventional Commit。修复某个 Bug 的提交说明必须含该 Bug 的完整
 - converge 修改测试、预期、fixture、跳过规则或任何验证门槛，需用户明确批准并记录理由。
   - deliver 委托时由 converge 执行者按其 confidence 策略裁定并记录。
 - code-review 可以依据既定目标和设计自主修复实现与测试；降低验收、改变目标/契约仍需用户确认。
+- verify 独立调用时，已知 Bug 专门契约之外的改测须用户批准。deliver 委托时先查明原验收目标。
+  - 保持该目标、不削弱覆盖且不改动外部契约的测试探针或验证方式调整，按 [deliver-policy](deliver-policy.md) 裁定并记录依据。
+  - 削弱验收、放宽门槛或变更外部契约仍须用户明确批准。
 - 非 feature 分支变更 modules.yaml 套件入口或新增 named suite：默认模式需用户确认；
   deliver 委托时由主 Agent 按其 confidence 策略裁定并记录依据。
 - 架构优化可以建议；超出当前目标不直接实施。

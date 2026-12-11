@@ -247,6 +247,8 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
   - 允许进入 pr 时，按 [Goal 与持续推进](pr.md#goal-与持续推进) 核验阶段完成或复用父 Goal。
   - 更大范围 Goal 纳入本次收口及完成判据，保留其余目标；close-out 完成不代表父 Goal 完成。
 - 内部委托传入该 Goal，子 intent 不得提前将它置 complete；正常等待保持 active；暂停、预算限制与阻塞按宿主规则处理，不假称完成。
+- verify 失败后，保契约路径尚未穷尽且返工未达上限时，不得将 Goal 标记为 `blocked`。
+  自动续办须核查剩余保契约修复路径，不得仅凭同一份失败报告标记 `blocked`。
 - 仅本次创建或同范围复用的 Goal 可在步骤 5 置 complete：核验允许工作已完成且未越过截止点。
   无截止点时核对 close-out 实际成功后才置 complete；证据不足或部分失败时保持 active。
 - 到 until 仅表示本次范围完成，不声称交付已收口，也不勾选因内部截止而未完成的父 intent。

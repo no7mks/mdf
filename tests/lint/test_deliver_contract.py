@@ -155,6 +155,51 @@ def test_deliver_public_contract_has_no_obsolete_mode():
         assert "--stop-at" in body
 
 
+def test_verify_failure_requires_evidence_before_escalation():
+    policy = workflow("deliver-policy").split("### 自动裁定与 confidence", 1)[1].split("### 返工预算", 1)[0]
+    for rule in (
+        "单条测试失败或首个修复方案与旧接口或外部契约不兼容，均不构成 `hard_blocker`",
+        "不得据此交回用户决策或中止 `--yolo` 交付",
+        "从 `objectives.md`、PRP 或设计、测试代码与 Git 历史查明原验收目标和不变式",
+        "排查所有不削弱验收且不改动无关外部契约的路径",
+        "修复实现", "保留旧接口，用当前权威状态或快照核对同等或更强的不变式",
+        "仅当上述路径均已实证排除，且继续推进必然变更超范围外部契约或削弱验收",
+        "非 yolo 才转步骤 6", "`--yolo` 按 `hard_blocker` 挂起",
+        "预算耗尽时按对应返工原因码挂起", "「已排除死胡同」逐项列出已证伪的假设与依据",
+    ):
+        assert rule in policy
+
+
+def test_resuming_verify_keeps_goal_active_while_repairs_remain():
+    recovery = workflow("deliver-policy").split("### 挂起与恢复", 1)[1].split("### Owner", 1)[0]
+    goal = workflow("deliver").split("### Goal\n", 1)[1].split("\n### ", 1)[0]
+    for section in (recovery, goal):
+        assert "保契约路径尚未穷尽且返工未达上限" in section
+        assert "不得将 Goal 标记为 `blocked`" in section
+        assert "自动续办" in section
+        assert "不得仅凭同一份失败报告标记 `blocked`" in section
+    assert "compaction 恢复" in recovery
+    assert "补查原验收目标" in recovery and "继续实测并修复" in recovery
+    assert "核查剩余保契约修复路径" in goal
+
+
+def test_delegated_verify_may_align_probes_with_existing_acceptance():
+    handling = workflow("verify").split("### 执行与失败处理", 1)[1].split("\n### ", 1)[0]
+    permissions = workflow("delivery-contract").split("各 intent 对测试与验证门槛的权限", 1)[1].split("\n### ", 1)[0]
+    for section in (handling, permissions):
+        for rule in (
+            "独立调用", "改测须用户批准", "deliver 委托", "原验收目标",
+            "不削弱覆盖且不改动外部契约", "测试探针或验证方式",
+            "[deliver-policy](deliver-policy.md) 裁定并记录依据",
+            "削弱验收、放宽门槛或变更外部契约仍须用户明确批准",
+        ):
+            assert rule in section
+    assert "判为不可修或请用户决定测试或接口语义前" in handling
+    assert "排查修复实现或对齐过时测试探针的路径" in handling
+    assert "`--yolo` 由主 Agent 自裁定并记录理由" in handling
+    assert "严禁借此删减断言、降低验收门槛或伪造绿灯" in handling
+
+
 def test_deliver_requires_independent_subagents_and_verified_worktrees():
     text = workflow("deliver")
     for rule in (
