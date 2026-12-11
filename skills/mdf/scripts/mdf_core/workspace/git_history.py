@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 def recent_path_commits(repo: Path) -> dict[str, str]:
     """最多读取 64 个 commit，遇 merge 即停，不推断 path-specific merge simplification。"""
     result = subprocess.run(
-        ["git", "log", "--first-parent", "--max-count=64", "--format=%x00%H%x00%P",
+        ["git", "--no-replace-objects", "log", "--first-parent", "--max-count=64", "--format=%x00%H%x00%P",
          "--name-only", "-z", "--no-renames", "--ignore-submodules=none", "--diff-merges=off", "--no-ext-diff",
          "--no-textconv", "--no-show-signature", "--no-decorate", "--no-color", "--"],
         cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
@@ -92,8 +92,8 @@ def path_commits(repo, paths, *, limit=128, graph=None):
         shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo)
         if shallow.strip() != b"false":
             return {}
-        with subprocess.Popen(["git", "rev-list", "--topo-order", "--parents", "HEAD"], **options) as history, \
-             subprocess.Popen(["git", "diff-tree", "--stdin", "--root", "--no-commit-id", "-r", "-z",
+        with subprocess.Popen(["git", "--no-replace-objects", "rev-list", "--topo-order", "--parents", "HEAD"], **options) as history, \
+             subprocess.Popen(["git", "--no-replace-objects", "diff-tree", "--stdin", "--root", "--no-commit-id", "-r", "-z",
                                "--name-only", "--no-renames", "--ignore-submodules=none", "--no-ext-diff",
                                "--no-textconv"], stdin=subprocess.PIPE, **options) as diff:
             try:

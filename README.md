@@ -189,6 +189,9 @@ code-review 支持 feature、bugfix、hotfix、release 和 adhoc。dirty 照常�
     值为口语描述，可点名一个或多个模型。
 - 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
 
+事实页可引用完整路径、源码区块、配置键及架构拓扑。私有改动仍按 diff 和关联事实页做语义审阅。
+见[证据契约](skills/mdf/references/repository-contract.md#fact-frontmatterevidence-与-generated)。
+
 fact audit 共用核：`resolve-base → diff → must-cover → stale → uncovered → [LLM] → output`。
 见 [Fact Audit](skills/mdf/references/fact-audit.md)。不强制 clean。
 

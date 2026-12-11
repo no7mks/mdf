@@ -2,17 +2,16 @@ import argparse
 from pathlib import Path
 from typing import Any
 
-from mdf_core.inspection.audit_quick import affected_documents, quick_exit_code
+from mdf_core.inspection.audit_quick import quick_exit_code
 from mdf_core.inspection.code_size import is_source
 from mdf_core.inspection.doc_size import sizable_documents, size_role
-from mdf_core.inspection.check_engine import GROUPS, inspect_scope, is_shallow
+from mdf_core.inspection.check_engine import GROUPS, inspect_scope, is_shallow, related_contract_pages
 from mdf_core.inspection.scan_context import RepoScanContext
 from mdf_core.foundation.errors import Finding, MDFError, add_finding, emit, has_errors, serialize_findings
 from mdf_core.workspace.gitutil import repo_path, require_git_root, run
 from mdf_core.foundation.paths import path_stays_in_repo, relative
 from mdf_core.foundation.progress import ProgressPlan, report_progress
 from mdf_core.execution.modules import ModulesConfig, load_modules
-from mdf_core.inspection.validate_evidence import frontmatter_evidence
 from mdf_core.inspection.validate_manifest import implementation_roots
 from mdf_core.foundation.yamlutil import read_frontmatter
 
@@ -44,7 +43,7 @@ def _scope_paths(
             path.is_file()
             and not path.is_symlink()
             and path in tracked_files
-            and (any(root in path.parents for root in roots) or is_source(path) or modules.owns(relative(repo, path)))
+            and (any(root in path.parents for root in roots) or is_source(path) or modules.fact_owns(relative(repo, path)))
         ):
             implementation.append(path)
         else:
@@ -144,29 +143,6 @@ def _changed_paths(repo: Path, base: str) -> list[Path]:
     )
 
 
-def _branch_scope(
-    repo: Path,
-    all_sources: list[Path],
-    facts: set[Path],
-    changed: list[Path],
-) -> tuple[list[Path], list[Path]]:
-    """实现范围是改动到的实现文件；文档范围是改动到的事实页及 evidence 引用这些实现的事实页。"""
-    source_set = set(all_sources)
-    implementation = [path for path in changed if path in source_set]
-    documents = {path for path in changed if path in facts}
-    touched = set(implementation)
-    for document in facts:
-        try:
-            metadata, _ = read_frontmatter(document)
-        except MDFError:
-            continue
-        for raw in frontmatter_evidence(metadata):
-            if (repo / raw).resolve() in touched:
-                documents.add(document)
-                break
-    return implementation, sorted(documents)
-
-
 def _ignored_paths(files, config, ignored_path):
     result = {}
     rules = config.all_ignore_rules()
@@ -188,6 +164,7 @@ def audit_payload(
     base: str | None = None,
     *,
     extra_documents: list[str] = (),
+    related_documents=None,
     ignore_modules: ModulesConfig | None = None,
     ignore_paths: list[str] | None = None,
     scope_changes: list[str] | None = None,
@@ -200,6 +177,7 @@ def audit_payload(
     plan = ProgressPlan("fact-audit", ("解析范围", "检查契约", "检查文档结构", "映射 evidence 与覆盖"),
                         groups=("契约检查", "事实文档", "文档结构检查"))
     findings: list[Finding] = []
+    related = set(related_documents or ())
     scan = prepared_scan or RepoScanContext(repo, original_tracked=original_tracked)
     with plan.stage(1):
         from mdf_core.foundation.paths import load_manifest
@@ -217,7 +195,7 @@ def audit_payload(
             size_config = ModulesConfig()
         ignored_path = ignored_path or size_config.is_ignored
         ignored = _ignored_paths(files, size_config, ignored_path)
-        all_sources = [path for path in all_tracked if size_config.owns(scan.name(path))
+        all_sources = [path for path in all_tracked if size_config.fact_owns(scan.name(path))
                        and size_role(scan.name(path)) is None]
         resolved_base: str | None = None
         sized: list[Path]
@@ -237,16 +215,13 @@ def audit_payload(
             resolved_base = _resolve_base(repo, base, findings)
             changed = ([repo / p for p in scope_changes] if scope_changes is not None
                        else _changed_paths(repo, resolved_base) if resolved_base else [])
-            changed = [p for p in changed if (size_config.owns(scan.name(p))
+            changed = [p for p in changed if (size_config.fact_owns(scan.name(p))
                        or p in facts or size_role(scan.name(p)) is not None)]
             code_paths = [path for path in changed if scan.name(path) in scan.tracked_with_dirs]
             active = [p for p in changed if p not in ignored]
-            if prepared_scan:
-                source_set = set(all_sources)
-                sources = [p for p in active if p in source_set]
-                documents = facts.intersection(active)
-            else:
-                sources, documents = _branch_scope(repo, all_sources, facts, active)
+            source_set = set(all_sources)
+            sources = [p for p in active if p in source_set]
+            documents = facts.intersection(active)
             documents = sorted(set(documents) | {repo / p for p in extra_documents if repo / p in facts})
             sized = documents + [
                 path for path in changed
@@ -269,13 +244,16 @@ def audit_payload(
                 findings,
                 files,
             )
-            affected = [p for p in sources if p not in ignored and size_config.owns(scan.name(p))]
-            documents = sorted(set(documents) | affected_documents(repo, facts, affected))
+            affected = [p for p in sources if p not in ignored and size_config.fact_owns(scan.name(p))]
+            if affected:
+                affected_pages, unchanged = scan.impact({scan.name(p) for p in affected}, {}, None)
+                related.update(unchanged)
+                documents = sorted(set(documents) | affected_pages)
             sized = documents
             code_paths = sources
         # 实现按 module 归属过滤；事实页独立检查自身的 ignore。
         checked_paths = set(sources + code_paths + sized)
-        sources = [path for path in sources if path not in ignored and size_config.owns(scan.name(path))]
+        sources = [path for path in sources if path not in ignored and size_config.fact_owns(scan.name(path))]
         documents = [path for path in documents if path not in ignored]
         sized = [path for path in sized if path not in ignored]
         report_progress(
@@ -290,7 +268,8 @@ def audit_payload(
         changes = {repo / name for name in names if prepared_scan or path_stays_in_repo(repo, repo / name)}
         previous = scan.base_frontmatter(names) if base_metadata is None else base_metadata
         if not prepared_scan:
-            extra = scan.affected_facts({name for name in names if not ignored_path(name)}, previous)
+            extra, unchanged = scan.impact({name for name in names if not ignored_path(name)}, previous, resolved_base)
+            related.update(unchanged)
             documents = sorted(set(documents) | {p for p in extra if not ignored_path(scan.name(p))})
         sized = sorted(set(sized) | set(documents))
     else:
@@ -302,6 +281,8 @@ def audit_payload(
         ignore_modules=size_config, ignore_paths=ignore_paths,
     )
     findings.extend(result)
+    if related_documents is None:
+        related.update(related_contract_pages(scan, size_config, (scan.name(p) for p in sources)))
     payload = {
         "ok": not has_errors(findings),
         "operation": "audit",
@@ -310,6 +291,7 @@ def audit_payload(
         "repo": str(repo),
         "implementation_paths": [scan.name(path) for path in sources],
         "document_paths": [scan.name(path) for path in documents],
+        "related_documents": sorted(p for p in related if not ignored_path(p)),
         "mappings": mappings,
         "ignored": [
             {
@@ -345,7 +327,7 @@ def _branch_fact_context(repo, base, force):
     result, expected = fact_contexts(repo, left, second, include_index=not clean, global_objects=True,
                                      rules_changed=rules_changed, clean_head=head if clean else None)
     trusted = clean and (left == clear or (left != head and _default_base_matches(repo, left)))
-    complete = trusted and all(set(expected.get(key, [])) <= set(result[key]) for key in ("paths", "document_paths"))
+    complete = trusted and all(set(expected.get(key, [])) <= set(result[key]) for key in ("paths", "document_paths", "related_documents"))
     if clean and clear and left != clear:
         baseline_delta = clear_commits.changed_paths(repo, left, clear)
         complete &= not baseline_delta.intersection(expected["paths"])

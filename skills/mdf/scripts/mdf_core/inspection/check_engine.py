@@ -6,6 +6,7 @@ from functools import partial
 from pathlib import Path
 
 from mdf_core.execution.modules import ModulesConfig, load_modules
+from mdf_core.foundation.constants import DOC_TYPES
 from mdf_core.foundation.errors import Finding, MDFError, emit, serialize_findings
 from mdf_core.foundation.paths import is_local_artifact_root, manifest_path, path_stays_in_repo
 from mdf_core.foundation.progress import ProgressPlan, progress, report_count
@@ -15,7 +16,8 @@ from mdf_core.inspection.overview_modules import overview_core_module_findings, 
 from mdf_core.inspection.parallel import collect_parallel
 from mdf_core.inspection.scan_context import RepoScanContext, ancestors
 from mdf_core.inspection.strict_validation import collect_uninitialized_findings, validate_control
-from mdf_core.inspection.validate_evidence import frontmatter_evidence, validate_evidence
+from mdf_core.inspection.evidence_anchors import declarations, document_role
+from mdf_core.inspection.validate_evidence import _is_record, validate_evidence
 from mdf_core.workspace.gitutil import (
     branch_details, current_branch, git_is_clean, git_root, repo_path, require_git_root, run,
 )
@@ -34,20 +36,94 @@ NON_BEHAVIORAL_NAMES = {
 }
 
 
-def _warnings(scan, sources, documents):
-    refs = set()
-    mappings = []
-    for document in sorted(documents):
+def coverage(scan, needed):
+    refs, declared = {}, {}
+    for document in scan.facts:
         try:
             metadata = scan.frontmatter(document)[0]
+            anchors = declarations(metadata)
         except (MDFError, UnicodeError):
-            metadata = {}
-        evidence = frontmatter_evidence(metadata)
+            continue
+        name = scan.name(document)
+        role = metadata.get("doc_type")
+        expected = document_role(name)
+        if role != expected or role not in DOC_TYPES:
+            continue
+        for a in anchors:
+            if a.path not in needed:
+                continue
+            declared.setdefault(a.path, set()).add(name)
+            if a.kind == "topology" or _is_record(a.path) or a.path not in scan.tracked_with_dirs:
+                continue
+            path = scan.repo / a.path
+            if not path.exists() or path.resolve() != path:
+                continue
+            if a.kind != "content":
+                try:
+                    scan.fingerprints.snapshot(None).fingerprint(a)
+                except (MDFError, OSError):
+                    continue
+            refs.setdefault(a.path, set()).add(name)
+    return refs, declared
+
+
+def coverage_for(scan, config, names):
+    from mdf_core.execution.modules import path_ignored
+    from mdf_core.foundation.globutil import glob
+
+    names = set(names)
+    owners = {m.name for name in names for m in config.fact_owners(name)} if any(m.contracts for m in config.modules.values()) else set()
+    needed = set(names)
+    contracts = {}
+    for owner in owners:
+        module = config.modules[owner]
+        if module.contracts:
+            groups = [{n for n in scan.evidence_files if glob(n, pattern) and not path_ignored(n, module)
+                       and n in scan.tracked_with_dirs and scan.safe_file(scan.repo / n)} for pattern in module.contracts]
+            contracts[owner] = groups
+            needed.update(set.union(*groups))
+    refs, declared = coverage(scan, ancestors(needed)) if needed else ({}, {})
+    healthy, pages = set(), {}
+    for owner, groups in contracts.items():
+        documents = set()
+        valid = all(groups)
+        for name in set.union(*groups):
+            parents = ancestors({name})
+            valid &= bool(refs.keys() & parents)
+            for ref in declared.keys() & parents:
+                documents.update(declared[ref])
+        if valid:
+            healthy.add(owner)
+        pages[owner] = documents
+    return refs, healthy, pages
+
+
+def related_contract_pages(scan, config, names):
+    if not any(m.contracts for m in config.modules.values()):
+        return set()
+    names = set(names)
+    _, _, pages = coverage_for(scan, config, names)
+    return {page for name in names for m in config.fact_owners(name) if not m.contract(name)
+            for page in pages.get(m.name, ()) if not config.is_ignored(page)}
+
+
+def _warnings(scan, sources, documents, config):
+    refs, healthy, _ = coverage_for(scan, config, (scan.name(p) for p in sources))
+    mappings, warnings = [], []
+    for document in sorted(documents):
+        try:
+            evidence = [a.display for a in declarations(scan.frontmatter(document)[0])]
+        except (MDFError, UnicodeError):
+            evidence = []
         mappings.append({"document": scan.name(document), "evidence": evidence})
-        refs.update(posixpath.normpath(ref) for ref in evidence)
-    covered = {path for path in sources if refs & ancestors({scan.name(path)})}
-    warnings = [Finding("audit.uncovered", "implementation file has no fact evidence", scan.name(path), "warning")
-                for path in sorted(set(sources) - covered) if path.name not in NON_BEHAVIORAL_NAMES]
+    for path in sorted(sources):
+        name = scan.name(path)
+        if name not in scan.tracked_with_dirs or path.name in NON_BEHAVIORAL_NAMES or refs.keys() & ancestors({name}):
+            continue
+        owners = config.fact_owners(name)
+        if owners and all(m.name in healthy and not m.contract(name) for m in owners):
+            continue
+        warnings.append(Finding("audit.uncovered", "implementation file has no fact evidence", name, "warning"))
     return mappings, warnings
 
 
@@ -97,7 +173,7 @@ def inspect_scope(scan, groups, changes, documents, sized, sources, previous, *,
             [(label, check) for group, label, check in checks if group in groups], label="文档结构检查",
         ))
     with plan.stage(4) if plan else nullcontext():
-        mappings, warnings = _warnings(scan, sources, documents) if "coverage" in groups else ([], [])
+        mappings, warnings = _warnings(scan, sources, documents, ignore_modules or load_modules(repo)) if "coverage" in groups else ([], [])
     return findings, mappings, warnings
 
 
@@ -160,7 +236,7 @@ def _explicit_paths(scan, paths, *, implementation=False, config=None):
         valid = bool(raw) and not Path(raw).is_absolute() and path_stays_in_repo(scan.repo, path)
         if valid and scan.safe_file(path):
             rel = scan.name(path)
-            valid = (rel in scan.tracked and config.owns(rel) if implementation
+            valid = (rel in scan.tracked and config.fact_owns(rel) if implementation
                      else rel in scan.visible and path.suffix == ".md" and rel != "docs/JOTS.md")
         else:
             valid = False
@@ -238,7 +314,10 @@ def check_payload(repo, profile="dev", scope=None, *, base=None, against=None,
         candidates = {repo / name for name in scan.visible}
     else:
         active = {scan.name(path) for path in changes if not config.is_ignored(scan.name(path))}
-        documents = scan.facts & explicit if profile == "objects" else scan.affected_facts(active, previous)
+        if profile == "objects" or scope == "paths" and not impl:
+            documents = scan.facts & explicit
+        else:
+            documents = scan.affected_facts(active, previous, freshness="freshness" in groups)
         sized = documents | explicit | {p for p in changes if size_role(scan.name(p)) and scan.safe_file(p)}
         candidates = changes
     ignored = {p for p in documents | sized | explicit | candidates if config.is_ignored(scan.name(p))}
@@ -247,7 +326,7 @@ def check_payload(repo, profile="dev", scope=None, *, base=None, against=None,
     if profile == "objects":
         sized = {p for p in explicit if scan.name(p).startswith(("docs/proposals/", "docs/bugs/"))
                  and not config.is_ignored(scan.name(p))}
-    sources = {p for p in candidates if config.owns(scan.name(p)) and not size_role(scan.name(p))
+    sources = {p for p in candidates if config.fact_owns(scan.name(p)) and not size_role(scan.name(p))
                and not config.is_ignored(scan.name(p)) and scan.safe_file(p)}
     findings, _, warnings = inspect_scope(
         scan, groups, changes, documents, sized, sources, previous, full=scope == "full",

@@ -157,7 +157,7 @@ def test_linked_worktree_with_readonly_main_repo_falls_back_to_mdf_log_dir(
         fact_keys = (
             "schema_version", "mode", "operation", "against", "worktree_sha256",
             "rules_sha256", "context_sha256", "paths",
-            "implementation_paths", "document_paths",
+            "implementation_paths", "document_paths", "related_documents",
         )
         fact_report = {
             **{k: fact_ctx[k] for k in fact_keys},

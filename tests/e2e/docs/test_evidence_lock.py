@@ -46,7 +46,7 @@ def test_atomic_commit_and_independent_checkout(python_exe, tmp_path):
     assert payload(lock(python_exe, repo, "prune", "--dry-run"))["records"] == 1
     assert len(parse(path.read_bytes())) == 2
     payload(lock(python_exe, repo, "prune"))
-    assert list(parse(path.read_bytes())) == [(B, SRC)]
+    assert list(parse(path.read_bytes())) == [(B, SRC, "content")]
     assert git(repo, "diff", "--cached").stdout == before
     commit(repo)
     ci = tmp_path / "ci"
@@ -112,11 +112,11 @@ def test_merge_resolves_union_against_staged_tree(python_exe, tmp_path):
     assert git(repo, "ls-files", "-u").stdout
     assert payload(lock(python_exe, repo, "resolve"))["records"] == 2
     assert not git(repo, "ls-files", "-u").stdout
-    assert list(parse(git(repo, "show", ":" + EVIDENCE_LOCK).stdout.encode())) == [(A, SRC), (B, SRC)]
+    assert list(parse(git(repo, "show", ":" + EVIDENCE_LOCK).stdout.encode())) == [(A, SRC, "content"), (B, SRC, "content")]
     (repo / A).write_text("rewritten")
     git(repo, "add", A)
     assert payload(lock(python_exe, repo, "resolve"))["records"] == 1
-    assert list(parse(git(repo, "show", ":" + EVIDENCE_LOCK).stdout.encode())) == [(B, SRC)]
+    assert list(parse(git(repo, "show", ":" + EVIDENCE_LOCK).stdout.encode())) == [(B, SRC, "content")]
 
 
 @pytest.mark.parametrize("change", ["add", "delete", "edit", "mode"])
@@ -155,7 +155,7 @@ def test_gitlink_lock_uses_commit_oid(python_exe, tmp_path):
     payload(record(python_exe, repo, changed, ref="vendor/lib"))
     git(repo, "add", EVIDENCE_LOCK)
     git(repo, "commit", "-m", "test: 复核 gitlink")
-    assert parse((repo / EVIDENCE_LOCK).read_bytes())[B, "vendor/lib"][1] == head
+    assert parse((repo / EVIDENCE_LOCK).read_bytes())[B, "vendor/lib", "content"][1] == head
     assert not [f for f in fact_context(repo, changed)["audit"]["findings"] if f.get("path") == B]
     git(repo, "update-index", "--cacheinfo", f"160000,{changed},vendor/lib")
     git(repo, "commit", "-m", "test: 再次更新依赖")
@@ -239,7 +239,7 @@ def test_sha256_tree_and_independent_audit(python_exe, tmp_path):
     head = commit(repo)
     payload(record(python_exe, repo, head, A, "src/service.py"))
     assert payload(lock(python_exe, repo, "prune", "--dry-run"))["records"] == 1
-    assert all(len(oid) == 64 for oid in parse((repo / EVIDENCE_LOCK).read_bytes())[A, "src/service.py"])
+    assert all(len(oid) == 64 for oid in parse((repo / EVIDENCE_LOCK).read_bytes())[A, "src/service.py", "content"])
     commit(repo)
     assert not [f for f in fact_context(repo, base)["audit"]["findings"] if f.get("path") == A]
 

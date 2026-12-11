@@ -13,7 +13,7 @@ def repository(tmp_path):
 def test_unrelated_invalid_fact_is_excluded(tmp_path):
     repo = repository(tmp_path)
     bad = repo / 'docs/system/interfaces/unrelated.md'
-    bad.write_text('invalid fact\n')
+    bad.write_text('---\ndoc_type: invalid\nevidence: [src/unrelated.py]\n---\n')
     git(repo, 'add', '.')
     git(repo, 'commit', '-m', 'test: 基线错误')
     base = git(repo, 'rev-parse', 'HEAD').stdout.strip()

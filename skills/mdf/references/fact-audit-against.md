@@ -44,11 +44,11 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit-report-check \
 | context → report | schema_version / mode / operation | 3 / against / fact-audit |
 | context → report | against / worktree_sha256 | 基线 SHA；当前工作区树指纹 |
 | context | input_identity | HEAD / shallow / 工具指纹 |
-| report | paths / implementation_paths / document_paths | 已复核范围，不超出 context |
+| report | paths / implementation_paths / document_paths / related_documents | 已复核范围，不超出 context |
 | report | findings / warnings / incomplete / decision | 语义与完成状态 |
 
 - report-check 校验指纹与覆盖；输入变化则用原 against 回步骤 2，不复用旧通过结论。
-- 完整覆盖三类范围、处置 warnings、无 finding/incomplete 才能 pass。
+- 完整覆盖四类范围、处置 warnings、无 finding/incomplete 才能 pass。
 - 未传 `--output` 时，报告由会话返回，不写调用方文件，不直接 approve/merge。
 - `--output <path>` 与 `--against <commit>`、`--quick` 组合。传入后先走本旁路。
   - 缺少 `--against <commit>`，或与 scope、base、路径同用时，步骤 1 报 error 并停止，不写文件。
@@ -69,7 +69,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit-report-check \
 ### 确定性校验范围
 
 - against 与解析为 against 的 branch 先解析 diff，再执行影响集契约校验。
-- evidence 仅校验已选事实页及 evidence / generated 路径覆盖 diff 的事实页。
+- 校验受影响页与 dirty evidence。精细锚点未变的关联页进入 related_documents，语义审阅须逐项核对。
 - 链接校验 diff 来源页的出链，以及其他页指向 diff 路径的入链；Markdown/HTML
   目标的 anchor 缺失也报 `link.broken`。
 - 对象与发布记录校验变更来源及受影响的引用约束；读取 inventory 不代表全库校验。

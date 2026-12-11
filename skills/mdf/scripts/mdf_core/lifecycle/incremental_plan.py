@@ -162,7 +162,9 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None):
               else dependents(config, touched_modules),
               "paths": touched_paths if smart else [], "depends_on_declared": declared}
     facts = sorted(p for p in own_paths | up_paths | set(resolution) if classify(p) == "fact")
-    implementation = sorted(set(own_code) | set(res_code) | set(up_code))
+    contract_paths = {p for p in own_paths | up_paths | {p for m in merges for p in m["resolution_paths"]}
+                      if any(module.contract(p) for module in config.modules.values())}
+    implementation = sorted(set(own_code) | set(res_code) | set(up_code) | contract_paths)
     conflicting_facts = sorted(set(facts) & ({p for p in resolution if classify(p) == "fact"}
                                               | (set(p for p in branch_paths if classify(p) == "fact") & up_paths)))
     action = ("skip" if not facts and not implementation and not contract

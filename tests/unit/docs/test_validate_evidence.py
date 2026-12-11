@@ -10,10 +10,10 @@ def test_frontmatter_evidence_accepts_paths_only():
         "src/a.py",
         "src/b.py",
     ]
-    assert frontmatter_evidence(
-        {"evidence": [{"path": "src/a.py", "verification": "ignored"}]}
-    ) == ["src/a.py"]
-    assert frontmatter_evidence(
-        {"evidence": {"paths": ["src/a.py"], "verification": "ignored"}}
-    ) == ["src/a.py"]
-    assert frontmatter_evidence({}) == []
+    from mdf_core.foundation.errors import MDFError
+    import pytest
+    for invalid in ({"evidence": [{"path": "src/a.py", "verification": "ignored"}]},
+                    {"evidence": {"paths": ["src/a.py"]}}, {}):
+        with pytest.raises(MDFError) as exc:
+            frontmatter_evidence(invalid)
+        assert exc.value.code == "evidence.invalid_anchor"

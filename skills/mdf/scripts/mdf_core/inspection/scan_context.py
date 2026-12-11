@@ -11,7 +11,10 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.paths import EVIDENCE_LOCK, path_stays_in_repo
 from mdf_core.inspection.evidence_lock import affected as lock_changes
 from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml
-from mdf_core.inspection.validate_evidence import fact_documents, frontmatter_evidence
+from mdf_core.inspection.validate_evidence import fact_documents
+from mdf_core.inspection.evidence_anchors import declarations
+from mdf_core.inspection.evidence_snapshot import Fingerprints
+from mdf_core.workspace.gitutil import GitPathIndex
 from mdf_core.workspace.gitutil import run
 
 
@@ -20,13 +23,17 @@ def _metadata(text):
     return parse_yaml(text[start:end]), text[body:]
 
 
-def dependencies(metadata):
-    paths = frontmatter_evidence(metadata)
+def generated_paths(metadata):
+    paths = []
     generated = metadata.get("generated")
     if isinstance(generated, dict):
         paths.extend(value for key in ("source", "generator")
                      if isinstance(value := generated.get(key), str) and value.strip())
     return {posixpath.normpath(path) for path in paths}
+
+
+def dependencies(metadata):
+    return generated_paths(metadata) | {a.path for a in declarations(metadata)}
 
 
 def ancestors(names):
@@ -75,9 +82,13 @@ class RepoScanContext:
             return self.tracked_with_dirs
         return _with_dirs(self.visible)
 
+    @property
+    def evidence_files(self):
+        return self.tracked if self.original_tracked is None else self.original_tracked
+
     @locked_cached_property
     def tracked_with_dirs(self):
-        return _with_dirs(self.tracked if self.original_tracked is None else self.original_tracked)
+        return _with_dirs(self.evidence_files)
 
     @locked_cached_property
     def tracked_files(self):
@@ -103,7 +114,9 @@ class RepoScanContext:
     def changed(self):
         flags = ("--name-only", "--no-renames", "--ignore-submodules=none", "-z")
         return (self.untracked | self._paths("diff", *flags, self.base, "--")
-                | self._paths("diff", "--cached", *flags, self.base, "--"))
+                | self._paths("diff", "--cached", *flags, self.base, "--")
+                | self._paths("diff", "--cached", *flags, "HEAD", "--")
+                | self._paths("diff", *flags, "HEAD", "--"))
 
     @locked_cached_property
     def facts(self):
@@ -154,7 +167,7 @@ class RepoScanContext:
             return {}
         from mdf_core.foundation.constants import FACT_ROOTS
 
-        entries = run(["git", "ls-tree", "-rz", self.base], cwd=self.repo).stdout
+        entries = run(["git", "--no-replace-objects", "ls-tree", "-rz", self.base], cwd=self.repo).stdout
         names = {}
         for entry in filter(None, entries.split("\0")):
             header, name = entry.split("\t", 1)
@@ -162,24 +175,55 @@ class RepoScanContext:
             is_fact = name.endswith(".md") and any(name.startswith(root + "/") for root in FACT_ROOTS)
             if kind == "blob" and mode != "120000" and (is_fact or name in changed and name.endswith((".md", ".html"))):
                 names[name] = oid
-        return blob_frontmatter(self.repo, names)
+        return blob_frontmatter(self.repo, names, "--no-replace-objects")
 
-    def affected_facts(self, changed, previous):
-        reviewed = lock_changes(self.repo, self.base) if self.base and EVIDENCE_LOCK in changed else set()
-        if reviewed is None:
-            return self.facts.copy()
-        affected = set()
+    @locked_cached_property
+    def fingerprints(self):
+        return Fingerprints(self.repo, self.original_tracked)
+
+    @locked_cached_property
+    def index(self):
+        return GitPathIndex(self.repo)
+
+    def impact(self, changed, previous, base, *, freshness=True):
+        reviewed = lock_changes(self.repo, base) if base and EVIDENCE_LOCK in changed else set()
+        if freshness and EVIDENCE_LOCK in changed and (EVIDENCE_LOCK in self.original_staged or self.index.dirty(self.repo / EVIDENCE_LOCK)):
+            reviewed = None
+        affected, related = set(), set()
         touched = ancestors(changed)
         for path in self.facts:
             name = self.name(path)
+            if name in changed or reviewed is None or name in reviewed:
+                affected.add(path)
+                continue
             try:
                 current = self.frontmatter(path)[0]
+                versions = [current, previous[name]] if name in previous else [current]
+                refs = {a for metadata in versions for a in declarations(metadata, name)}
             except (MDFError, UnicodeError):
-                current = {}
-            refs = dependencies(current) | dependencies(previous.get(name, {}))
-            if name in changed or name in reviewed or refs & touched:
                 affected.add(path)
-        return affected
+                continue
+            if any(generated_paths(m) & touched for m in versions):
+                affected.add(path)
+            for a in refs:
+                if a.path not in touched:
+                    continue
+                if a.kind == "content":
+                    affected.add(path)
+                    continue
+                dirty = a.path in self.original_staged or self.index.dirty(self.repo / a.path)
+                if freshness and dirty:
+                    affected.add(path)
+                    continue
+                before = base or self.index.last_commit(path)
+                if before and self.fingerprints.unchanged(a, before, None if dirty else "HEAD"):
+                    related.add(name)
+                else:
+                    affected.add(path)
+        return affected, related
+
+    def affected_facts(self, changed, previous, *, freshness=True):
+        return self.impact(changed, previous, self.base, freshness=freshness)[0]
 
 
 def blob_frontmatter(repo, names, *flags):

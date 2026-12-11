@@ -2,8 +2,7 @@
 import hashlib
 import json
 import re
-from fnmatch import fnmatchcase
-from functools import lru_cache
+from mdf_core.foundation.globutil import glob
 from pathlib import PurePosixPath
 
 from mdf_home import ENTRY_PATHS, HomeError
@@ -34,18 +33,6 @@ def validate_fast_lane(manifest):
             or any(type(config[k]) is not int or config[k] <= 0 for k in ("max_files", "max_lines"))):
         denied("fast_lane 须声明布尔 enabled、非空 pattern 的列表及正整数护栏")
     return config
-
-
-def glob(path, pattern):
-    parts, tokens = path.split("/"), pattern.split("/")
-    @lru_cache(maxsize=None)
-    def matches(i, j):
-        if j == len(tokens):
-            return i == len(parts)
-        if tokens[j] == "**":
-            return matches(i, j + 1) or (i < len(parts) and matches(i + 1, j))
-        return i < len(parts) and fnmatchcase(parts[i], tokens[j]) and matches(i + 1, j + 1)
-    return matches(0, 0)
 
 
 def is_entry_upgrade(source):
@@ -94,6 +81,28 @@ def eligible_source(repo, source, head, policy):
     return True
 
 
+def guard_anchors(repo, policy, comparisons):
+    from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml
+    from mdf_core.inspection.evidence_anchors import declarations
+    from mdf_core.inspection.evidence_lock import fact_name
+    from mdf_core.inspection.evidence_snapshot import Fingerprints
+    from mdf_core.inspection.scan_context import ancestors
+    fingerprints = Fingerprints(repo)
+    snapshot = fingerprints.snapshot(policy)
+    pages = [p for p in snapshot.entries if fact_name(p)]
+    snapshot.prefetch(pages)
+    anchors = set()
+    for p in pages:
+        text = snapshot.text(p)
+        start, end, _ = frontmatter_span(text)
+        anchors.update(a for a in declarations(parse_yaml(text[start:end]), p) if a.kind != "content")
+    for before, after, paths in comparisons:
+        touched = ancestors(paths)
+        for a in anchors:
+            if a.path in touched and not fingerprints.unchanged(a, before, after):
+                raise MDFError(f"精细锚点已变化或损坏：{a.display}", code="fast_lane_anchor_changed")
+
+
 def classification(repo, policy, head, fetch, *, source=None):
     manifest = manifest_at(repo, policy)
     config = validate_fast_lane(manifest)
@@ -128,6 +137,12 @@ def classification(repo, policy, head, fetch, *, source=None):
                 or any(glob(path, pattern) for pattern in config["deny_paths"])
                 or (path not in ENTRY_PATHS and any(glob(path, pattern) for pattern in DENY)))
 
+    code = touched - MAINTENANCE - {".mdf/evidence.lock"}
+    if code:
+        modules, _ = source_modules(repo, policy)
+        if any(m.contract(p) for p in touched for m in modules.modules.values()):
+            raise MDFError("历史改动命中 module 契约面", code="fast_lane_contract_touched")
+        guard_anchors(repo, policy, [*history, (base, head, changed)])
     if config_paths(touched) or any(forbidden(p) for p in touched):
         denied("历史包含快车道禁区路径")
     revision = None
@@ -136,7 +151,6 @@ def classification(repo, policy, head, fetch, *, source=None):
             revision = verify(before, commit, actual, final=False)
     if changed & MAINTENANCE:
         revision = verify(base, head, changed)
-    code = touched - MAINTENANCE - {".mdf/evidence.lock"}
     result = {"base": base, "policy_ref": policy, "head": head, "paths": sorted(changed)}
     if not code:
         if (not changed <= MAINTENANCE or not touched <= MAINTENANCE or not is_github_flow(repo, policy)
@@ -150,7 +164,6 @@ def classification(repo, policy, head, fetch, *, source=None):
         denied("历史声明了 breaking change")
     if len(code) > config["max_files"] or not (changed & code):
         denied("源码路径数量不满足护栏")
-    modules, _ = source_modules(repo, policy)
     owners = set()
     for path in code:
         matches = [m for m in modules.modules.values() if any(match(path, p) for p in m.sourceset)]

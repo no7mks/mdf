@@ -90,7 +90,7 @@ stderr 依次报告全量契约校验、范围解析、文档结构检查、evid
 - 普通 CLI 输出 manifest `state`、实现范围、文档—`evidence` 映射、ignore 匹配、warnings 和 findings。
   - direct intent 在语义审阅前要求 `state: ready`；CLI 保留 `initializing` 结果供 migrate 使用。
   - quick 与 against 不增加此字段或 ready 前置。
-- 未被 evidence 覆盖的实现文件是 warning，不会令命令失败。
+- 缺少有效覆盖且未获 module 契约面豁免的实现报告 warning。quick 遇到 warning 返回 2。
 - 结构、范围、证据与 ignorelist 错误是 finding；存在 `severity: error` 时以状态码 `2` 失败。
   - 仅有 warning 时 CLI 成功；完整 Agent audit 仍须逐条处置全部 warning。
 - 它不执行 manifest `verification`，不判断文本语义，也不写入文件。

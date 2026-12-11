@@ -24,11 +24,11 @@ DOC = "docs/system/interfaces/api.md"
 @pytest.mark.parametrize("ref", [".", ".mdf", EVIDENCE_LOCK, "/abs", "src/../file", "../outside"])
 def test_invalid_lock_records(ref):
     with pytest.raises(MDFError):
-        parse(encode({(DOC, ref): ("1" * 40, "2" * 40)}))
+        parse(encode({(DOC, ref, "content"): ("1" * 40, "2" * 40)}))
 
 
 def test_schema_order_unique_fields_and_sha256():
-    records = {(DOC, name): ("a" * 64, "b" * 64) for name in ("src/b", "src/a")}
+    records = {(DOC, name, "content"): ("a" * 64, "b" * 64) for name in ("src/b", "src/a")}
     data = encode(records)
     header, a, b = data.splitlines(keepends=True)
     assert parse(data) == records and list(parse(data)) == sorted(records)
@@ -69,14 +69,19 @@ def test_ancestor_match_preserves_raw_mappings_and_prefix_boundaries(tmp_path):
     repo = copy_fixture(tmp_path)
     scan = RepoScanContext(repo)
     path = repo / DOC
-    refs = ["src/dir/", "./src/dir", "src/dir/", "missing"]
-    path.write_text("---\nevidence: " + json.dumps(refs) + "\n---\n")
+    refs = ["src/dir"]
+    path.write_text("---\ndoc_type: system-interfaces\nevidence: " + json.dumps(refs) + "\n---\n")
     sources = [repo / name for name in ("src/dir/file", "src/directory/file", "src/dir", "src/yarn.lock")]
-    mappings, warnings = _warnings(scan, sources, [path])
+    for source in (sources[0], sources[1], sources[3]):
+        source.parent.mkdir(exist_ok=True)
+        source.touch()
+    init_git(repo)
+    config = load_modules(repo)
+    mappings, warnings = _warnings(scan, sources, [path], config)
     assert mappings == [{"document": DOC, "evidence": refs}]
     assert [item.path for item in warnings] == ["src/directory/file"]
-    path.write_text("---\nevidence: [.]\n---\n")
-    assert not _warnings(RepoScanContext(repo), sources, [path])[1]
+    path.write_text("---\ndoc_type: system-interfaces\nevidence: [.]\n---\n")
+    assert not _warnings(RepoScanContext(repo), sources, [path], config)[1]
 
 
 def test_dual_context_matches_isolated_snapshot_and_single_audit(tmp_path, monkeypatch):
@@ -94,7 +99,7 @@ def test_dual_context_matches_isolated_snapshot_and_single_audit(tmp_path, monke
     git(repo, "add", ".")
     git(repo, "commit", "-m", "test: 变更实现")
     head = git(repo, "rev-parse", "HEAD").stdout.strip()
-    ordinary = context.fact_context(repo, base, global_objects=True)
+    ordinary, _ = context.fact_contexts(repo, base, None, include_index=False, global_objects=True, clean_head=None)
     calls = []
     audit = context.audit_payload
 
@@ -144,7 +149,7 @@ def test_affected_passes_original_blob_bytes_to_parser(tmp_path, monkeypatch):
 
     repo = copy_fixture(tmp_path)
     (repo / ".gitattributes").write_text(".mdf/evidence.lock -text\n")
-    data = encode({(DOC, "src/service.py"): ("a" * 40, "b" * 40)}).replace(b"\n", b"\r\n")
+    data = encode({(DOC, "src/service.py", "content"): ("a" * 40, "b" * 40)}).replace(b"\n", b"\r\n")
     (repo / EVIDENCE_LOCK).write_bytes(data)
     init_git(repo)
     observed = []
@@ -156,3 +161,11 @@ def test_affected_passes_original_blob_bytes_to_parser(tmp_path, monkeypatch):
     monkeypatch.setattr(evidence_lock, "parse", inspect)
     assert evidence_lock.affected(repo, "HEAD") == set()
     assert observed == [data, data]
+
+
+def test_clean_snapshot_rejects_empty_directory_absent_from_tree(tmp_path):
+    from mdf_core.reviewing.worktree import clean_manifest
+    repo = copy_fixture(tmp_path)
+    init_git(repo)
+    (repo / "untracked-empty").mkdir()
+    assert clean_manifest(repo, "HEAD") is None

@@ -1,6 +1,8 @@
 """`.mdf/modules.yaml`：module 的 sourceset、ignore 与分套件验证入口。"""
 from __future__ import annotations
 
+from mdf_core.foundation.globutil import glob
+
 import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +59,11 @@ class Module:
     build_artifacts: tuple[str, ...] = ()
     extra_inputs: tuple[str, ...] = ()
     external_state: bool = False
+
+    contracts: tuple[str, ...] = ()
+
+    def contract(self, path):
+        return any(glob(path, pattern) for pattern in self.contracts)
 
     def suite(self, name: str) -> SuiteEntry:
         if name == "quick":
@@ -144,10 +151,17 @@ class ModulesConfig:
     def owns(self, rel: str) -> bool:
         return not is_evidence_lock(rel) and any(match(rel, pattern) for module in self.modules.values() for pattern in module.sourceset)
 
+    def fact_owners(self, rel):
+        return [m for m in self.modules.values() if (m.contract(rel) or any(match(rel, p) for p in m.sourceset))
+                and not path_ignored(rel, m)]
+
+    def fact_owns(self, rel):
+        return self.owns(rel) or any(m.contract(rel) for m in self.modules.values())
+
     def is_ignored(self, rel: str) -> bool:
         if is_evidence_lock(rel):
             return False
-        owners = [m for m in self.modules.values() if any(match(rel, p) for p in m.sourceset)]
+        owners = [m for m in self.modules.values() if m.contract(rel) or any(match(rel, p) for p in m.sourceset)]
         return bool(owners) and all(path_ignored(rel, m) for m in owners)
 
     def ignore_matches(self, rel: str, owner: str, rule: IgnoreRule) -> bool:
@@ -334,6 +348,7 @@ def _parse_module(name: str, body: Any, seen_named: set[str]) -> Module:
         "named",
         "size_limits",
         "depends_on",
+        "contracts",
         "build_artifacts",
         "extra_inputs",
         "external_state",
@@ -358,6 +373,11 @@ def _parse_module(name: str, body: Any, seen_named: set[str]) -> Module:
             f"module {name}.sourceset 不能为空",
             code="modules_invalid",
         )
+    contracts = body.get("contracts", [])
+    if not isinstance(contracts, list) or any(
+        not isinstance(p, str) or not p.strip() or p.startswith("/") or ".." in p.split("/") for p in contracts
+    ):
+        raise MDFError(f"module {name}.contracts 需要仓库相对 glob 列表", code="modules.contracts_invalid")
     ignore = _parse_ignore(f'module {name}', body.get("ignore", []))
     lint = _nonempty_command(body["lint"], f"module {name}.lint")
     build = _nonempty_command(body["build"], f"module {name}.build")
@@ -372,6 +392,7 @@ def _parse_module(name: str, body: Any, seen_named: set[str]) -> Module:
     return Module(
         name=name,
         sourceset=tuple(sourceset),
+        contracts=tuple(contracts),
         ignore=tuple(ignore),
         lint=lint,
         build=build,

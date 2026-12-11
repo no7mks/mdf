@@ -130,7 +130,7 @@ def test_source_ignore_filters_document_structure_independently(tmp_path, ignore
     assert (not any(row['path'] == rel for row in ctx['ignored'])) != ignored_document
 
 
-@pytest.mark.parametrize('field', ['paths', 'implementation_paths', 'document_paths'])
+@pytest.mark.parametrize('field', ['paths', 'implementation_paths', 'document_paths', 'related_documents'])
 def test_report_rejects_paths_outside_source_ignore_context(tmp_path, field):
     repo, target = repository(tmp_path)
     modules = repo / '.mdf/modules.yaml'

@@ -140,8 +140,8 @@ def worktree_files(repo, *, links=None):
 
 def clean_manifest(repo, head):
     """仅在普通文件逐字节、mode 与固定树一致时复用 clean checkout。"""
-    ignored = git(repo, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z').stdout
-    if any(not name.endswith('/') or not is_local_artifact_root(repo, repo / name) for name in ignored.split('\0') if name):
+    extra = git(repo, 'ls-files', '--others', '--directory', '-z').stdout
+    if any(not name.endswith('/') or not is_local_artifact_root(repo, repo / name) for name in extra.split('\0') if name):
         return None
     if (git(repo, 'replace', '-l').stdout
             or git(repo, 'config', '--get-regexp', r'^(filter\.|diff\.|core\.(attributesfile|autocrlf))', check=False).stdout):

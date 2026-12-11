@@ -5,7 +5,7 @@
 工作分支上由主链在 **verify branch 之后、close-out 之前** 于 fact audit 未通过时委托；
 无 fact stage gate。独立调用仍可用。
 
-evidence 仅为 path 列表；怎么验归 modules 套件与 `$mdf verify`。
+按可观察契约选取 content、region、keys 或架构 topology 锚点。验证方法见 modules 套件与 `$mdf verify`。
 
 ## 决策树
 
@@ -200,7 +200,7 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 
 1. Align 完成后，`git add -- <改动事实页>`，含删除、改名和拆页。确认 index 无无关改动。
 2. 对逐项复核后语义未变的页面，保持原文，不添加复核注释。固定复核时的完整 HEAD，
-   对每个需要消除 stale 的页面与 evidence 执行下列命令。双方必须 clean。
+   对每个需要消除 stale 的页面与 evidence 执行下列命令。双方必须 clean。精细锚点须传 `--anchor` 及页面声明的规范键。
 3. 若 lock 存在，执行 `evidence-lock prune`。它与 record 都依据待提交树，已暂存改写页的旧记录在本轮清除。
 4. lock 有变更时执行 `git add -- .mdf/evidence.lock`。将事实页与复核记录单次提交，再进入 Audit。
    无 diff 时不创建空提交。不得在 Audit 后补写记录。

@@ -9,7 +9,7 @@
 - `validation`（契约校验）：对目录、`manifest`、文档结构、链接、对象关系与
   `evidence`执行的确定性检查，输出 findings。它只校验`验证命令`的配置，不执行
   命令，也不替代`事实复核`。
-- `evidence`：`当前事实文档` 中指向仓库内已跟踪证据路径的元数据（仅 path）。
+- `evidence`：`当前事实文档` 中指向仓库内已跟踪证据路径的元数据，可选契约或拓扑锚点。
 - `基线`：`manifest.baselines` 对八项当前状态主题的声明；每项为有证据的文档，
   或带理由的 `not_applicable`。
 - `验证命令`：`.mdf/modules.yaml` 中按 module 声明的五个入口：`lint`、`build`；
@@ -258,19 +258,35 @@ accepted、superseded 或 deprecated。沟通时写完整 ID，如 `adr-use-sqli
 
 ## Fact frontmatter：evidence 与 generated
 
-每个`当前事实文档`至少声明一条 `evidence`，仅为 path 列表：
+MDF 运行环境为 Python ≥3.11。事实页用非空列表声明锚点。路径必须仓库相对、存在且被 Git 跟踪。
 
 ```yaml
 evidence:
-  - "<repo-relative-path>"
-# 或
-evidence:
-  - path: "<repo-relative-path>"
+  - api/public.proto
+  - path: src/service.py
+    region: error-codes
+  - path: config/defaults.json
+    keys: ["/auth/token_ttl", "/auth/issuer"]
 ```
 
-- `evidence` 路径必须仓库相对、存在且被 Git 跟踪。
-- ❌ 不再在 evidence 上声明 `verification`；怎么验归 `.mdf/modules.yaml` 的套件与 `$mdf verify`。
-- `check --profile closeout` 与 IG strict 检查中 `evidence` 在文档之后变更会报 `evidence.stale`。
+| 声明 | 指纹与适用范围 |
+| --- | --- |
+| 路径或仅含 `path` | `content` 使用文件、目录或 gitlink 的 Git OID |
+| `region: <id>` | UTF-8 文本的成对标记之间的内容。保留空白与注释，统一 CRLF 为 LF |
+| `keys: [<pointer>]` | JSON、TOML 或 MDF 子集 YAML 中全部指定的 RFC 6901 子树，按 pointer 排序规范编码 |
+| `topology: modules` | 仅对 `.mdf/modules.yaml` 投影 module 名与排序后的 sourceset、depends_on、contracts |
+| `topology: dirs/files` | 已跟踪目录内的子目录或文件路径集合，可选正整数 `depth`。直接子项深度为 1 |
+
+- 一个条目只选一种锚点。拒绝未知键、重复锚点及重复 pointer。拓扑仅限 system-boundary、system-architecture 页。
+- region 的独占注释行写 `mdf:contract:start <id>` 和 `mdf:contract:end <id>`。
+  - 前缀可用 `#`、`//`、`/*`、`--`、`;` 或 `<!--`。标识符匹配 `[a-z0-9][a-z0-9._-]{0,63}`。
+  - 每个标识符须有一对有序标记且区块非空。在字符串或 Markdown 围栏内整行匹配也计入。
+- keys 保留显式 null，缺失 pointer 报错。YAML 不接受重复键、多文档、复杂键、块标量、别名、标签、flow mapping 或裸 yes/no/on/off。
+  - 为普通字符串加引号可保留这些字面值。列表项的首个映射键需要显式值。超出子集时改用 JSON、TOML 或 region。
+  - TOML 日期、时间与日期时间有独立类型标签。普通对象的 `$` 前缀键在投影中双写首个 `$`。
+- dirty evidence 须提交后再验。已提交的精细锚点与页面提交中的指纹一致时，freshness 自动通过。
+  - 两个提交分叉时同样比较快照。历史锚点无法解析或指纹已变时，复核页面或记录有效 lock。
+  - 当前锚点损坏时须修复声明或目标。缺失、格式不支持或角色错误均阻断。
 - ❌ 发版流程会改写的记录不能作为 evidence（`evidence.record`）：
   `.mdf/evidence.lock`、`.mdf/manifest.yaml`、`CHANGELOG.md`、`docs/JOTS.md`；`changes/**`、`docs/proposals/**`、`docs/bugs/**`。
 - evidence 为另一份当前事实文档时只核对存在与已跟踪，不比较提交先后。
@@ -280,9 +296,9 @@ evidence:
 可选的 `.mdf/evidence.lock` 记录已复核的内容，随 Git 提交。无记录时不需要初始化。
 
 - 文件为 UTF-8 JSONL，首行为 `{"format": "evidence-lock", "schema_version": 3}`。
-  其余各行含 `document`、`document_oid`、`evidence`、`evidence_oid`，按规范化路径对严格升序排列。
+  每行含 `document`、`document_oid`、`evidence`、`anchor`、`fingerprint`，按 (document, evidence, anchor) 严格升序。
 - 路径为仓库相对 POSIX 路径。禁止记录 lock 自身或其祖先 `.`、`.mdf`。
-  OID 来自 Git blob、目录 tree 或 submodule gitlink，支持 SHA-1 与 SHA-256。
+  content 指纹为 Git OID，与页面 OID 等长。其他指纹为 `sha256:<64hex>`。
 - 仅由 [fact update](fact-update.md) 在复核后写入。lock 属于维护记录，排除在实现、代码审查与 module 选择范围外。
   pre-finish hook 不得代写。冲突必须用 `evidence-lock resolve` 处理。
 

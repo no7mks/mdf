@@ -13,6 +13,7 @@ modules:
   default:
     sourceset:
       - "src/**"
+    # 可选契约面示例：contracts: ["api/**/*.proto"]
     ignore: []
     lint: "true"
     build: "true"

@@ -26,6 +26,8 @@
 
 - 用户命令入口仍为 `skills/mdf/scripts/mdf.py`，由 `mdf_core.cli` 组装命令。
 - `inspection.fast_lane` 分级并复用 `entry_upgrade` 的受信对象核验。`lifecycle.fast_lane_flow` 调度独立轻审、module 验证和升舱。
+- `inspection.evidence_anchors` 负责声明与规范投影，`evidence_snapshot` 从固定 Git tree、index 或受跟踪工作区视图取值。
+  `scan_context` 共享增量影响集，fact-audit 与 fast-lane 复用相同的指纹。
 - `lifecycle.release_commits` 对账版本区间；历史补账共用其完备互斥覆盖检查。
 - `lifecycle.adhoc_context` 统一真实 source、材料目录与固定范围；`adhoc_finish` 管理本地合并及有限恢复。
   无账本使用 Change，已有账本仍核原阶段。

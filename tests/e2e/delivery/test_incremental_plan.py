@@ -311,3 +311,18 @@ def test_feature_plan_ignores_mutable_target_field(python_exe, tmp_path):
     assert actual == expected
     assert [m["kind"] for m in actual["merges"]] == ["internal"]
     assert incoming in actual["own_commits"] and incoming not in actual["incoming_commits"]
+
+
+def test_fact_includes_contract_outside_sourceset(python_exe, tmp_path):
+    _, work, root = started(python_exe, tmp_path)
+    rel = "docs/context/public.proto"
+    target = work / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("message Public {}\n")
+    modules = work / ".mdf/modules.yaml"
+    modules.write_text(modules.read_text().replace("    ignore:", f"    contracts: [{rel}]\n    ignore:", 1))
+    tick_fact(work, root)
+    target.write_text("message Public { string name = 1; }\n")
+    commit(work)
+    fact = plan(python_exe, work)["fact"]
+    assert fact["implementation"] == [rel] and fact["action"] == "audit"

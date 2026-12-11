@@ -41,13 +41,17 @@ def validate_modules(
     try:
         config = load_modules(repo)
     except MDFError as exc:
-        add_finding(findings, "modules.invalid", str(exc), MODULES_PATH)
+        add_finding(findings, exc.code if exc.code == "modules.contracts_invalid" else "modules.invalid", str(exc), MODULES_PATH)
         return None
     tracked = []
     if paths is None or path in paths:
-        tracked = [name.replace("\\", "/") for name in sorted(scan.tracked)] if scan else _tracked_relpaths(repo)
+        tracked = [name.replace("\\", "/") for name in sorted(scan.evidence_files)] if scan else _tracked_relpaths(repo)
+    if not tracked and any(m.contracts for m in config.modules.values()):
+        tracked = scan.evidence_files if scan else _tracked_relpaths(repo)
     playbook_suites, playbook_errors = _validate_playbooks(repo, config, findings, paths=paths)
     for module in config.modules.values():
+        if module.contracts:
+            validate_contracts(repo, module, tracked, findings)
         if paths is None or path in paths:
             _validate_sourceset(module, findings)
             _validate_suite_inclusion(module, tracked, findings)
@@ -181,6 +185,22 @@ def _tracked_relpaths(repo: Path) -> list[str]:
     if result.returncode:
         return []
     return [raw.replace("\\", "/") for raw in result.stdout.split("\0") if raw]
+
+
+def validate_contracts(repo, module, tracked, findings):
+    from mdf_core.foundation.globutil import glob
+    from mdf_core.execution.modules import path_ignored
+    from mdf_core.inspection.check_engine import NON_BEHAVIORAL_NAMES
+    from mdf_core.inspection.validate_evidence import _is_record
+    roots = {"README.md", "PROJECT.md", "AGENTS.md", "GLOSSARY.md"}
+    for pattern in module.contracts:
+        names = [name for name in tracked if glob(name, pattern)]
+        for name in names:
+            if (_is_record(name) or name.startswith(("docs/system/", "docs/user-guide/"))
+                    or name in roots or Path(name).name in NON_BEHAVIORAL_NAMES):
+                add_finding(findings, "modules.contracts_invalid", f"契约面不能引用 {name}", MODULES_PATH)
+        if not any(not path_ignored(n, module) and (repo / n).is_file() and (repo / n).resolve() == repo / n for n in names):
+            add_finding(findings, "modules.contracts_empty", f"{module.name} 的契约 glob 未命中常规文件：{pattern}", MODULES_PATH)
 
 
 def _validate_sourceset(module: Module, findings: list[Finding]) -> None:

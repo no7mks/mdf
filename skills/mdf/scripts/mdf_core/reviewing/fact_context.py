@@ -1,5 +1,4 @@
 """against → 当前工作区的事实审阅 context（允许 dirty）。"""
-import posixpath
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -7,13 +6,13 @@ from tempfile import TemporaryDirectory
 
 from mdf_core.execution.modules import parse_modules
 from mdf_core.foundation.errors import MDFError
-from mdf_core.foundation.paths import EVIDENCE_LOCK
 from mdf_core.foundation.constants import FACT_ROOTS
-from mdf_core.inspection.evidence_lock import affected as lock_changes, fact_name
+from mdf_core.inspection.evidence_lock import fact_name
 from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.inspection.audit import audit_payload
 from mdf_core.inspection.scan_context import RepoScanContext, ancestors, blob_frontmatter
-from mdf_core.inspection.validate_evidence import frontmatter_evidence
+from mdf_core.inspection.evidence_anchors import declarations
+from mdf_core.inspection.check_engine import related_contract_pages
 from mdf_core.reviewing.context import fingerprint
 from mdf_core.reviewing.fact_identity import input_identity
 from mdf_core.reviewing.policy import current_policy
@@ -22,7 +21,10 @@ from mdf_core.reviewing.worktree import clean_manifest, git, sha, snapshot, work
 
 
 def references_of(metadata):
-    refs = frontmatter_evidence(metadata)
+    try:
+        refs = [a.display for a in declarations(metadata)]
+    except MDFError:
+        refs = []
     generated = metadata.get('generated')
     if isinstance(generated, dict):
         refs.extend(value for key in ('source', 'generator')
@@ -54,7 +56,8 @@ def base_inventory(repo, base, changed):
 
 
 def fact_context(repo, against, *, include_index=False, global_objects=False):
-    return fact_contexts(repo, against, None, include_index=include_index, global_objects=global_objects)[0]
+    return fact_contexts(repo, against, None, include_index=include_index, global_objects=global_objects,
+                         clean_head=sha(repo, "HEAD"))[0]
 
 
 def fact_contexts(repo, against, second, *, include_index, global_objects, rules_changed=False, clean_head=None):
@@ -64,6 +67,9 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
     with TemporaryDirectory(prefix='mdf-fact-') as folder:
         after = Path(folder).resolve() / 'worktree'
         files = clean_manifest(repo, clean_head) if clean_head else None
+        if files is not None and git(repo, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain', '-z',
+                                     '--untracked-files=all', '--ignore-submodules=none').stdout:
+            files = None
         if files is None:
             files = working_snapshot(repo, after)
         else:
@@ -73,9 +79,13 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
         if fixed:
             scan.tracked = tracked
             scan.untracked = set()
-        if not fixed and (EVIDENCE_LOCK in files or EVIDENCE_LOCK in tracked):
+        staged_paths, dirty_paths = set(), set()
+        if not fixed:
             staged = git(repo, 'diff', '--cached', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', 'HEAD').stdout
-            scan.original_staged = ancestors(set(staged.split('\0')) - {''})
+            staged_paths = set(staged.split('\0')) - {''}
+            scan.original_staged = ancestors(staged_paths)
+            snapshot_delta = git(after, 'diff', '--cached', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', 'HEAD').stdout
+            dirty_paths = staged_paths | (set(snapshot_delta.split('\0')) - {''})
         new = {}
         for path in sorted(scan.facts):
             try:
@@ -90,13 +100,15 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
                   'repository-documents.md', 'modules.md', 'doc-structure.md')}}
 
         ignored_path = cache(config.is_ignored)
-        owned_path = cache(config.owns)
+        owned_path = cache(config.fact_owns)
         document_path = cache(review_document)
 
         def scope(base):
             changed = git(after, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z',
                           base, *([fixed] if fixed else []), '--').stdout.split('\0')
             changed = [p for p in changed if p]
+            if dirty_paths:
+                changed = sorted(set(changed) | dirty_paths)
             if include_index:
                 from mdf_core.workspace.clear_commits import changed_paths
 
@@ -114,15 +126,12 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
             implementations = [p for p in changed if owned_path(p) and not document_path(p) and p not in ignored]
             owned = set(implementations)
             review_paths = [p for p in changed if (p in owned or document_path(p)) and p not in ignored]
-            touched = ancestors(set(changed) - ignored.keys())
-            changed_set = set(changed)
-            if EVIDENCE_LOCK in changed_set:
-                reviewed = lock_changes(after, base)
-                changed_set.update(old.keys() | new.keys() if reviewed is None else reviewed)
-            documents = sorted(p for p in old.keys() | new.keys()
-                               if not ignored_path(p) and (p in changed_set or any(
-                                   posixpath.normpath(raw) in touched for raw in old.get(p, []) + new.get(p, []))))
-            return {'paths': review_paths, 'document_paths': documents, 'implementation_paths': implementations,
+            changed_set = set(changed) - ignored.keys()
+            affected, related = scan.impact(changed_set, previous, base)
+            documents = {scan.name(p) for p in affected} | (changed_set & (old.keys() - new.keys()))
+            related.update(related_contract_pages(scan, config, implementations))
+            return {'paths': review_paths, 'document_paths': sorted(p for p in documents if not ignored_path(p)),
+                    'related_documents': sorted(p for p in related if not ignored_path(p)), 'implementation_paths': implementations,
                     'ignored': [ignored[p] for p in sorted(ignored)], 'base_mappings': old,
                     'validation_paths': validation_paths, 'previous': previous, 'changed': set(changed),
                     'scope_changes': [p for p in changed if owned_path(p) or document_path(p)]}
@@ -138,7 +147,8 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
             diff = pool.submit(selected_diff, after, base, fixed, review_paths, changed=changed if not include_index else None)
             comparison = pool.submit(scope, second) if second else None
             audit, _ = audit_payload(after, 'branch', [], [], base,
-                                     extra_documents=documents, ignore_modules=config, ignore_paths=validation_paths,
+                                     extra_documents=documents, related_documents=primary["related_documents"],
+                                     ignore_modules=config, ignore_paths=validation_paths,
                                      scope_changes=primary.pop('scope_changes'),
                                      global_objects=global_objects, prepared_scan=scan, base_metadata=previous, ignored_path=ignored_path)
         audit.pop('repo')
@@ -147,7 +157,7 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
                   **primary, 'worktree_mappings': new, 'audit': audit,
                   'diff': diff.result(),
                   'rules': rules, 'rules_sha256': fingerprint(rules), 'incomplete': []}
-        if include_index:
+        if include_index or scan.original_staged:
             result['staged_diff'] = git(repo, 'diff', '--cached', '--no-ext-diff', '--no-textconv',
                                         '--no-renames', '--binary', '--').stdout
         result['context_sha256'] = fingerprint(result)

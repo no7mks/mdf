@@ -110,7 +110,6 @@ def test_key(repo, result):
 
 def verification(repo, result, slug, *, source=None):
     from mdf_core.execution.module_verify import _verify_smart
-    from mdf_core.inspection.check_engine import check_payload
     report = safe(repo, f".mdf/reports/fast-lane/{slug}-verify.json")
     if git(repo, "ls-files", "--", str(report.relative_to(repo))).stdout:
         raise MDFError("候选不得跟踪本机验证收据", code="fast_lane_standard")
@@ -123,13 +122,18 @@ def verification(repo, result, slug, *, source=None):
         saved = read_json(report)
         saved["inputs"] = key
         write_json(report, saved)
-    checked, code = check_payload(repo, "closeout", "branch", base=result["base"])
-    if code:
-        raise MDFError("快车道 closeout check 未通过", code="audit_not_passed", details=checked["findings"])
+    closeout_check(repo, result)
     ensure_clean(repo)
     if sha(repo, "HEAD") != result["head"]:
         raise MDFError("验证期间 HEAD 已变化", code="pull_state_changed")
     return str(report.relative_to(repo))
+
+
+def closeout_check(repo, result):
+    from mdf_core.inspection.check_engine import check_payload
+    checked, code = check_payload(repo, "closeout", "branch", base=result["base"])
+    if code:
+        raise MDFError("快车道 closeout check 未通过", code="audit_not_passed", details=checked["findings"])
 
 
 def normalized_target_merge(repo, source, head, policy):

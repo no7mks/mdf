@@ -10,12 +10,12 @@ from mdf_core.foundation.constants import (
     MARKER_RE,
     MDF_BLOCK_END,
     MDF_BLOCK_START,
-    SYSTEM_DOC_TYPES,
-    USER_GUIDE_DOC_TYPE,
 )
 from mdf_core.foundation.errors import Finding, MDFError, add_finding
 from mdf_core.workspace.gitutil import GitPathIndex
 from mdf_core.inspection.evidence_lock import verified
+from mdf_core.inspection.evidence_anchors import declarations, document_role
+from mdf_core.inspection.evidence_snapshot import Fingerprints
 from mdf_core.foundation.paths import EVIDENCE_LOCK, path_stays_in_repo, relative
 from mdf_core.foundation.progress import (
     progress, progress_items, register_progress_groups, report_progress, skip_progress_group,
@@ -25,24 +25,7 @@ from mdf_core.inspection.parallel import collect_parallel
 
 
 def frontmatter_evidence(metadata: dict[str, Any]) -> list[str]:
-    """evidence 仅为 path 列表（允许字符串或 {path: ...}，忽略其余键）。"""
-    raw = metadata.get("evidence")
-    result: list[str] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if isinstance(item, str) and item.strip():
-                result.append(item.strip())
-            elif isinstance(item, dict) and isinstance(item.get("path"), str):
-                path = item["path"].strip()
-                if path:
-                    result.append(path)
-    elif isinstance(raw, dict):
-        paths = raw.get("paths")
-        if isinstance(paths, list):
-            for path in paths:
-                if isinstance(path, str) and path.strip():
-                    result.append(path.strip())
-    return result
+    return [a.path for a in declarations(metadata)]
 
 
 def fact_documents(repo: Path) -> Iterable[Path]:
@@ -104,6 +87,8 @@ def validate_evidence(
             except MDFError:
                 continue
         index.prefetch(names)
+    fingerprints = scan.fingerprints if scan else Fingerprints(repo)
+    staged = scan.original_staged if scan else set()
     reviewed = verified(repo, findings, index, tracked, check_staleness, scan.original_staged if scan else set())
     register_progress_groups(
         [f"evidence：{relative(repo, doc)}" for doc in documents], reason="文档扫描完成",
@@ -124,7 +109,7 @@ def validate_evidence(
             skip_progress_group(f"evidence：{rel}", "页面无法解析，总量无法确定")
             return findings
         if not freshness_only:
-            if metadata.get("doc_type") not in DOC_TYPES:
+            if not isinstance(metadata.get("doc_type"), str) or metadata["doc_type"] not in DOC_TYPES:
                 add_finding(
                     findings,
                     "fact.doc_type",
@@ -132,13 +117,7 @@ def validate_evidence(
                     rel,
                 )
             else:
-                parts = Path(rel).parts
-                expected_doc_type: str | None = None
-                if len(parts) >= 3 and parts[:2] == ("docs", "user-guide"):
-                    expected_doc_type = USER_GUIDE_DOC_TYPE
-                elif len(parts) >= 3 and parts[:2] == ("docs", "system"):
-                    selector = parts[2]
-                    expected_doc_type = SYSTEM_DOC_TYPES.get(selector)
+                expected_doc_type = document_role(rel)
                 if expected_doc_type is None:
                     add_finding(
                         findings,
@@ -161,15 +140,12 @@ def validate_evidence(
                     "Fact document contains an unresolved template marker",
                     rel,
                 )
-        evidence = frontmatter_evidence(metadata)
+        try:
+            evidence = declarations(metadata, rel)
+        except MDFError as exc:
+            add_finding(findings, exc.code, str(exc), rel)
+            evidence = []
         generated = metadata.get("generated")
-        if not evidence:
-            add_finding(
-                findings,
-                "evidence.missing",
-                "Current-fact document needs at least one evidence path",
-                rel,
-            )
         doc_tracked = tracked(doc) if check_staleness else True
         if check_staleness and not doc_tracked:
             add_finding(
@@ -179,7 +155,8 @@ def validate_evidence(
                 rel,
             )
         doc_commit = index.last_commit(doc) if check_staleness else None
-        for evidence_path in progress_items(f"evidence：{rel}", evidence):
+        for anchor in progress_items(f"evidence：{rel}", evidence, lambda a: a.display):
+            evidence_path = anchor.path
             raw_candidate = Path(evidence_path)
             candidate = (repo / raw_candidate).resolve()
             if raw_candidate.is_absolute():
@@ -206,7 +183,7 @@ def validate_evidence(
             if not exists(candidate):
                 add_finding(
                     findings,
-                    "evidence.missing_path",
+                    "evidence.missing_path" if anchor.kind == "content" else "evidence.anchor_missing",
                     f"Evidence path does not exist: {evidence_path}",
                     rel,
                 )
@@ -221,8 +198,6 @@ def validate_evidence(
                 )
                 continue
             # 事实页之间的引用只是链接；不比较先后。
-            if not check_staleness or candidate in fact_paths:
-                continue
             if not tracked(candidate):
                 add_finding(
                     findings,
@@ -231,25 +206,27 @@ def validate_evidence(
                     rel,
                 )
                 continue
-            evidence_commit = index.last_commit(candidate)
-            if index.dirty(candidate) or doc_commit is None or (freshness_only and evidence_commit is None):
-                add_finding(
-                    findings,
-                    "evidence.stale",
-                    f"Evidence requires revalidation: {evidence_path}",
-                    rel,
-                )
-            elif doc_tracked and (rel, candidate.relative_to(repo).as_posix()) in reviewed and not index.dirty(doc):
+            dirty = anchor.path in staged or (check_staleness and index.dirty(candidate))
+            if anchor.kind != "content":
+                try:
+                    snapshot = fingerprints.snapshot("HEAD" if check_staleness and not dirty else None)
+                    snapshot.fingerprint(anchor)
+                except (MDFError, OSError) as exc:
+                    add_finding(findings, getattr(exc, "code", "evidence.invalid_anchor"), str(exc), rel)
+                    if not dirty:
+                        continue
+            if not check_staleness or candidate in fact_paths:
                 continue
-            elif evidence_commit is not None and index.commit_is_after(
-                evidence_commit, doc_commit
-            ):
-                add_finding(
-                    findings,
-                    "evidence.stale",
-                    f"Evidence changed after this document: {evidence_path}",
-                    rel,
-                )
+            evidence_commit = index.last_commit(candidate)
+            if not dirty and doc_commit and (evidence_commit or not freshness_only):
+                if evidence_commit and (doc_commit == evidence_commit or index.commit_is_after(doc_commit, evidence_commit)):
+                    continue
+                if (anchor.kind != "content" or evidence_commit and not index.commit_is_after(evidence_commit, doc_commit)):
+                    if fingerprints.unchanged(anchor, doc_commit, "HEAD"):
+                        continue
+                if doc_tracked and (rel, anchor.path, anchor.lock_key) in reviewed and rel not in staged and not index.dirty(doc):
+                    continue
+            add_finding(findings, "evidence.stale", f"Evidence requires revalidation: {anchor.display}", rel)
         if isinstance(generated, dict):
             source = generated.get("source")
             generator = generated.get("generator")

@@ -82,6 +82,8 @@ def run(args):
             if (not valid_code_target(repo, result["policy_ref"], result["head"], args.target)
                     or snapshot(repo) != [result["head"], "", "", ""]):
                 raise MDFError("轻审须绑定干净候选 checkout 与目标分支", code="invalid_review_context")
+            from mdf_core.lifecycle.fast_lane_flow import closeout_check
+            closeout_check(repo, result)
             report = review(repo, light_context(repo, result), args.backend, output, invoke)
             return 0 if report["decision"] == "pass" else 1
     prior_path = getattr(args, 'previous_report', None)

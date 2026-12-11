@@ -148,6 +148,8 @@ def test_evidence_documents_overlap(monkeypatch, tmp_path):
     from mdf_core.inspection import validate_evidence
 
     repo = copy_fixture(tmp_path)
+    from mdf_test_support import init_git
+    init_git(repo)
     documents = [repo / "docs/system/interfaces/api.md", repo / "docs/system/data/model.md"]
     monkeypatch.setattr(validate_evidence, "fact_documents", lambda _: documents)
     barrier = Barrier(2, timeout=5)

@@ -25,7 +25,7 @@ def repository(tmp_path):
 
 def report_for(context):
     report = {k: context[k] for k in ('schema_version', 'mode', 'operation', 'against', 'worktree_sha256', 'rules_sha256', 'context_sha256', 'paths',
-                                     'implementation_paths', 'document_paths')}
+                                     'implementation_paths', 'document_paths', 'related_documents')}
     report.update(findings=[], incomplete=[], warnings=[
         {'index': i, 'disposition': 'accepted', 'evidence': '内部常量，无可观察契约'}
         for i, _ in enumerate(context['audit']['warnings'])],

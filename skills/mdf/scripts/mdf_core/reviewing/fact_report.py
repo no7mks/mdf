@@ -15,8 +15,8 @@ def validate_fact_report(context, report):
     schema = Path(__file__).resolve().parents[3] / 'assets/templates/against-fact-audit-report.schema.json'
     check(report, json.loads(schema.read_text(encoding='utf-8')))
     require(isinstance(context, dict) and {'audit', 'rules', 'rules_sha256', 'context_sha256',
-            'implementation_paths', 'document_paths', 'paths', 'incomplete'} <= context.keys(), 'context 缺少字段')
-    for key in ('paths', 'implementation_paths', 'document_paths', 'incomplete'):
+            'implementation_paths', 'document_paths', 'related_documents', 'paths', 'incomplete'} <= context.keys(), 'context 缺少字段')
+    for key in ('paths', 'implementation_paths', 'document_paths', 'related_documents', 'incomplete'):
         require(isinstance(context[key], list) and all(isinstance(p, str) for p in context[key]),
                 f'context {key} 必须为字符串列表')
     audit = context['audit']
@@ -31,7 +31,7 @@ def validate_fact_report(context, report):
                 'rules_sha256', 'context_sha256'):
         require(report[key] == context.get(key), f'报告 {key} 与本轮不符')
     pending = bool(context['incomplete'] or report['incomplete'])
-    for key in ('paths', 'implementation_paths', 'document_paths'):
+    for key in ('paths', 'implementation_paths', 'document_paths', 'related_documents'):
         actual, expected = report[key], context[key]
         require(len(actual) == len(set(actual)) and set(actual) <= set(expected), f'{key} 重复或超出范围')
         pending |= set(actual) != set(expected)

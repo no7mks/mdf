@@ -123,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--repo", required=True)
         command.set_defaults(func=command_evidence_lock, dry_run=False)
         if action == "record":
+            command.add_argument("--anchor", default="content")
             for field in ("head", "document", "evidence"):
                 command.add_argument("--" + field, required=True)
         elif action == "prune":

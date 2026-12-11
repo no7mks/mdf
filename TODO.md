@@ -19,10 +19,11 @@
 
 本节固化演进过程中必须完整保留的四大内核、仓库事实基线与分阶段推进路线。
 
-- 代码核对基线为 `379c24b5b69b838813f2e79081f9c7e306732658`：
+- 本轮证据契约的实施起点为 `70580640f1fc8684a475ef90d344bca19155b9c3`。当前已落地的能力如下。
   - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）、
     静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验、
     受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
+  - 事实页可按公开契约或架构拓扑校验指纹，模块契约面与私有实现的语义复核规则见[证据契约](skills/mdf/references/repository-contract.md)。
   - CI 模板从 runner pin 或目标提交的薄入口读取 Core 修订。PR 使用目标 SHA，push 使用 before。
 - 同仓 PR 的验证对象为候选提交。快车道以目标侧策略准入；独立轻审在目标 checkout 读取规则，候选 diff 作为数据传入。
 - 必须完整保留四大高价值内核，演进目标是卸除防卫过当的流程税而非退回无序开发：
@@ -34,7 +35,6 @@
 
 | 阶段 / 梯队 | 任务 | 推进原则 |
 | --- | --- | --- |
-| 第二梯队（日常高频降噪） | `T07` | 上移 `evidence` 粒度消除 `consolidate` 文件级连坐 |
 | 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（`code-review.md` 已拆至 350 行，前置完成） |
 | 第三梯队（深水区契约） | `T08` → `T09`（及未提前的 `T06`） | 先评估 `smoke` 耗时（371s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
@@ -53,28 +53,6 @@
   - 分开统计工具更新与业务分支 `sync` 频次。
   - 分开统计进程内退避查询、宿主事件唤醒次数与大模型主动轮询推理轮次。
   - Tokens 区分 `input`、`cached input` 与 `output`，结合返工轮次、压缩次数及新增目录/提交数前后对照。
-
-## T07 证据粒度向公开契约层上移
-
-- [ ] 区分内部私有实现微调与外部可感知契约变动，消除文件级连坐引发的机械盖章提交。
-- 优先级：第二梯队（日常高频降噪，2B）；复用 `check` 与 `fact-audit` 的分层检查。
-- 现状：`56f8087` 已落地受管复核记录 `.mdf/evidence.lock`（按 `(document_oid, evidence_oid)` 记录“已复核未变”），免除了应付式修改文档正文；
-  但 `validate_evidence.py` 仍绑定具体源码路径，私有重构或改注释仍会变更 `evidence_oid` 并在 `consolidate` 全库 strict 校验时触发复核与锁更新。
-- 实施范围：
-  - 已落地：收口前增量核验支持通过 `.mdf/evidence.lock` 记录“已复核未变”，免除凑数式文档正文提交。
-  - 剩余范围：将事实页 `evidence` 新鲜度锚点上移至文档所述的公开契约与可观察行为（公开接口、CLI 参数、配置键集、schema、错误码与核心行为测试），减少文件级变更引发的锁复核噪音。
-  - 架构切面页（`docs/system/architecture/`）继续绑定模块职责与依赖边界变化，确保真实结构演进不被漏检。
-- 边界与待决策：
-  - 优先采用语言无关或低维护成本的契约锚定手段（公开契约文件、接口定义、契约测试与结构化摘要指纹），不引入脆弱的重型多语言 AST 解析器。
-  - 接口签名未变但权限、状态流转或错误语义改变时，仍由增量语义审阅识别并要求同步文档。
-- 完成并删除的条件：
-  - 内部私有实现重构与代码注释调整不再迫使开发者或 Agent 追加应付式文档印章提交。
-  - 公开接口、配置键、错误码或模块边界的实际变动仍能可靠触发事实页更新核验。
-- 参考起点：
-  - [evidence 校验](skills/mdf/scripts/mdf_core/inspection/validate_evidence.py)
-  - [受管复核记录](skills/mdf/scripts/mdf_core/inspection/evidence_lock.py)
-  - [consolidate 候选校验](skills/mdf/scripts/mdf_core/lifecycle/consolidation.py)
-  - [fact update 规则](skills/mdf/references/fact-update.md)
 
 ## T06 大体积增量按模块分片审查与边界汇总
 

@@ -4,6 +4,11 @@
 
 Mars Development Flow；面向 Git 仓库的版本化文档与交付流程。
 
+## Evidence anchor
+
+事实页声明的证据锚点。content 比较整个 Git 对象，region、keys 与 topology 分别投影文本区块、结构化键子树与架构拓扑。
+module 的 contracts 列出公开契约文件。related_documents 列出审阅实现 diff 时须对照的事实页。
+
 ## Fast lane
 
 按改动影响面选择交付成本。Tier 0（maint）是可逐字节核验的入口维护，Tier 1（code）是单模块内部改动，Tier 2（standard）使用标准交付。

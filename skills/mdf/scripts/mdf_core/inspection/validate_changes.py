@@ -1,10 +1,12 @@
 import re
+from functools import cache
 from pathlib import Path
 
 from mdf_core.foundation.errors import Finding, MDFError, add_finding
 from mdf_core.foundation.paths import path_stays_in_repo, relative
 from mdf_core.foundation.textutil import stable_semver
 from mdf_core.inspection.validate_change_schema import validate_change_file, validate_version_change_file
+from mdf_core.workspace.workflow_policy import integration_branch
 from mdf_core.foundation.yamlutil import read_frontmatter
 
 
@@ -16,6 +18,8 @@ def validate_changes(repo: Path, findings: list[Finding], *, paths: set[Path] | 
         or not path_stays_in_repo(repo, root)
     ):
         return
+    integration_source = cache(integration_branch)
+
     def present(path):
         return path.is_file() and (scan is None or scan.contains(path))
 
@@ -75,6 +79,7 @@ def validate_changes(repo: Path, findings: list[Finding], *, paths: set[Path] | 
                         change,
                         findings,
                         expected_slug=change_dir.name,
+                        integration_source=integration_source,
                     )
                 elif not present(identity) and not present(review):
                     add_finding(
@@ -201,4 +206,5 @@ def validate_changes(repo: Path, findings: list[Finding], *, paths: set[Path] | 
                     change,
                     findings,
                     expected_slug=change_dir.name,
+                    integration_source=integration_source,
                 )

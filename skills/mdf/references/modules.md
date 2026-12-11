@@ -38,7 +38,7 @@ budgets:
   - `modules.<name>.ignore` 仅在自身 `sourceset` 内生效，不能排除其他 module 或未归属文件。
   - 重叠 `sourceset` 中仍有 module 未忽略该文件时，保留该 module 的验证与检查。
   - verify、lint、check 与审阅共用 module ignore 的归属判断。
-  - fact audit 与 code-review 的实现范围先与 `sourceset` 并集求交，再应用 module ignore。
+  - code-review 按 sourceset 判定归属。fact audit 还纳入 contracts，再应用 module ignore。
   - 未归属实现不进入审阅；事实页、文档入口及交付材料仍按各自契约检查。
   - 命中路径不触发 verify，也不产生 uncovered / `agents.project_content` 类提示。
   - lint 跳过命中文件的代码规模检查，package 计数排除命中文件；fact audit 与 check 跳过其文档规模与结构检查。
@@ -66,7 +66,12 @@ budgets:
 
 例外写在 module `ignore`。
 
-- 未被 `evidence` 引用且未被 ignore 的实现文件会产生 warning，不阻断 audit，但必须在语义审阅中由用户确认。
+- 可选 `contracts` 列出 module 的公开契约，可位于 sourceset 外。`*` 匹配单段，`**` 匹配零或多段。
+  - 例如 `*.proto` 仅匹配仓库根，`api/**/*.proto` 匹配 api 下任意深度。sourceset 与 ignore 沿用原匹配规则。
+  - 每个 pattern 必须命中已跟踪且未忽略的常规文件。禁止引用事实页、记录文件、根文档及非行为配置。
+- 全仓有效 content、region 或 keys 锚点可覆盖契约。仅当所有归属 module 的全部契约文件均有覆盖时，私有文件免报 uncovered。
+  - 缺省或空 contracts 继续按 sourceset 逐文件检查。topology 与损坏的锚点不能提供行为覆盖。
+  - 健康 module 的纯私有改动可通过 quick。完整审阅仍检查实现 diff 与关联契约页。
   - 锁文件、`.gitignore` 与版本钉等不承载行为的文件不产生该 warning。
 
 ### Module 规模 override

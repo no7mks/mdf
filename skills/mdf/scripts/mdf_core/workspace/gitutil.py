@@ -264,7 +264,7 @@ def git_directory(repo: Path) -> Path:
 
 def git_last_commit(repo: Path, path: Path) -> str | None:
     result = run(
-        ["git", "log", "-1", "--format=%H", "--", relative(repo, path)],
+        ["git", "--no-replace-objects", "--literal-pathspecs", "log", "-1", "--format=%H", "--", relative(repo, path)],
         cwd=repo,
         check=False,
     )
@@ -276,7 +276,7 @@ def commit_is_after(repo: Path, newer: str, older: str) -> bool:
     if newer == older:
         return False
     result = run(
-        ["git", "merge-base", "--is-ancestor", older, newer],
+        ["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer],
         cwd=repo,
         check=False,
     )

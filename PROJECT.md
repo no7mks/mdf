@@ -10,7 +10,7 @@
 
 ## 本地验证
 
-MDF 测试只依赖 Python 标准库、Git、pytest 和 pytest-xdist：
+MDF 的最低 Python 版本为 3.11。测试只依赖 Python 标准库、Git、pytest 和 pytest-xdist：
 `python -m pip install -r tests/requirements-test.txt`。
 
 | 入口 | 命令 | 何时跑 |

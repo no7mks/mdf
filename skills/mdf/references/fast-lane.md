@@ -24,6 +24,8 @@
 - Tier 0 适用于 github-flow PR mode 的薄入口升级和根 `.gitignore` 托管段。由 [trunk-pr](trunk-pr.md) 接管。
   入口与托管行可分笔提交。每笔 ignore 改动按对应入口修订核验，最终候选须包含完整托管段。
 - Tier 1 接受单模块内部改动，须逐笔核对全部 source commits。每条源码路径有唯一且相同的 module，允许伴随更新证据锁。
+  - policy_ref 的 contracts 命中历史路径时返回 `fast_lane_contract_touched`。逐笔历史或净 diff 改变、破坏精细锚点时返回 `fast_lane_anchor_changed`。
+  - 私有改动保留契约与锚点指纹时无需盖章。仍有 content 文件或祖先目录引用时，closeout 要求复核锁或升舱。
 - Tier 2 采用标准交付。feature、bugfix、release、hotfix、角色分支与已有交付材料优先按原契约续办。
 - 轻审核对可观察行为、公共接口、权限与计费、数据与迁移、跨 module 契约。发现变化时执行 `promote`。
 - 依赖清单、验证配置、指令文件、事实页、模板和高敏路径进入标准流程。路径集与行数护栏从目标提交的 `fast_lane` 读取。

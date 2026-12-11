@@ -1,20 +1,37 @@
 # 静态检查 Benchmark
 
-## 复现
+## T07 回归基准
 
 ```bash
-python internal/benchmark_check.py --baseline ed6d4d11cbe1543988f39eb605e3e99780ebc732 \
+python -B internal/benchmark_check.py --baseline 7058064 --rounds 5 \
   --ig-repo ../integration-gate --ig-revision e230da1287cbe202cdeab2d2814d0d55e428553f
 ```
 
-- 合成仓在 valid_repo fixture 上增加 200 份源码和 40 页事实，含一次 merge commit。
-  两个分支分别变更一份源码及一页事实，再汇入同一目标。
-- IG 使用指定 commit 的临时 checkout，依次提交 `src/ig_config.py` 与配置事实页的最小改动。
-  兄弟仓库只用于读取 Git 对象。
-- cold 每轮新建 checkout；warm 复用同一 checkout。两者均启动新 Python 进程，保留 OS cache。
-- 每项 5 轮。JSON 输出原始 wall time、median、nearest-rank p95、Python 启动时间、扣除启动后的时间、findings 与退出码。
+- 对照两端运行相同的 entry、dev、closeout、strict、fact-audit quick。dev、closeout 与 quick 使用同一 against。
+- 合成仓在 valid_repo 上增加 200 份源码和 40 页事实，保留双亲 merge。源码与其事实描述在同一提交更新。
+- IG 只读取固定 commit。在临时 clone 修改配置源码并复核所有引用该源码的页面，测量合法候选的端到端检查。
+- 精细锚点样本仅在当前版本运行。在相同规模及 merge 图中仅改 region 外私有注释，保持事实页与 lock 无改动。
+- cold 每轮新建 checkout，warm 复用 checkout。每次命令使用独立 Python 进程，两端从无 pyc 的临时 Core 副本对称预编译，保留 OS cache。
+- JSON 保存全部样本、原始 verdict、median 和 nearest-rank p95。每项须退出 0。
+  两个分位数分别允许相对基线增加 10% 或绝对增加 50ms。任一比较超限时脚本返回非零。
 
-## 实测
+### T07 实测
+
+Python 3.13.18，基线 7058064。每格为当前版本的 median / p95，单位为秒。两组对照的 20 项比较均通过阈值。
+
+| 数据集 | 温度 | entry | dev | closeout | strict | quick |
+| --- | --- | --- | --- | --- | --- | --- |
+| 合成仓 | cold | 0.117 / 0.117 | 0.167 / 0.171 | 0.196 / 0.197 | 0.160 / 0.166 | 0.223 / 0.228 |
+| 合成仓 | warm | 0.118 / 0.119 | 0.166 / 0.169 | 0.200 / 0.206 | 0.157 / 0.158 | 0.226 / 0.233 |
+| IG | cold | 0.177 / 0.191 | 0.374 / 0.379 | 0.480 / 0.496 | 0.610 / 0.613 | 0.483 / 0.484 |
+| IG | warm | 0.176 / 0.182 | 0.373 / 0.381 | 0.476 / 0.483 | 0.609 / 0.638 | 0.493 / 0.500 |
+| region | cold | 0.117 / 0.122 | 0.205 / 0.207 | 0.231 / 0.235 | 0.163 / 0.169 | 0.258 / 0.266 |
+| region | warm | 0.118 / 0.119 | 0.204 / 0.206 | 0.233 / 0.237 | 0.162 / 0.164 | 0.257 / 0.266 |
+
+- 合成仓 warm quick 从 0.279 / 0.283 降至 0.226 / 0.233。clean 候选可直接使用已核验的 HEAD checkout。
+- IG warm closeout 从 0.913 / 0.927 降至 0.476 / 0.483。一次检查内复用各 Change 的集成分支查询。
+
+## Issue #2 历史实测
 
 单位为秒。每格为 median / p95，括号内为扣除 Python 启动时间后的数值。
 

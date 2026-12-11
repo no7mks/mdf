@@ -134,6 +134,12 @@
     },
     "worktree_sha256": {
       "type": "string"
+    },
+    "related_documents": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [
@@ -150,7 +156,8 @@
     "document_paths",
     "warnings",
     "against",
-    "worktree_sha256"
+    "worktree_sha256",
+    "related_documents"
   ],
   "additionalProperties": false
 }

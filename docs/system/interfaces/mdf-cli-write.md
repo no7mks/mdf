@@ -5,15 +5,15 @@
 ## `evidence-lock`
 
 ```bash
-python3 skills/mdf/scripts/mdf.py evidence-lock record --repo <repo> --head <完整SHA> --document <事实页> --evidence <路径>
+python3 skills/mdf/scripts/mdf.py evidence-lock record --repo <repo> --head <完整SHA> --document <事实页> --evidence <路径> [--anchor <规范键>]
 python3 skills/mdf/scripts/mdf.py evidence-lock prune --repo <repo> [--dry-run]
 python3 skills/mdf/scripts/mdf.py evidence-lock resolve --repo <repo>
 ```
 
 - 三者均用临时 Git index 执行 `write-tree`，以已暂存内容决定 OID。输出 `action`、`changed` 与保留记录数 `records`。
-- record 检查 HEAD、页面声明、跟踪状态和双方 clean，幂等更新一对记录。禁止自引用与记录文件。
+- record 检查 HEAD、页面声明、跟踪状态和双方 clean，按锚点幂等更新一条记录，默认 content。禁止自引用与记录文件。
 - prune 和 resolve 都要求先暂存新增、修改或删除的事实页。检查失败时保留 lock 和 index。
-- prune 清除路径消失或 OID 失配的记录，`--dry-run` 只预览。
+- prune 清除目标缺失、指纹失配或已恢复至页面提交指纹的精细记录，`--dry-run` 只预览。
 - resolve 在 merge、cherry-pick 或 revert 冲突时取 stage 2/3 并集，其余冲突须先解决。
   无冲突时过滤当前记录。仅 resolve 自动暂存 `.mdf/evidence.lock`。三者都不提交。
 

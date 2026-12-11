@@ -22,6 +22,7 @@ def validate_change_file(
     *,
     expected_slug: str,
     root: bool = False,
+    integration_source=_integration_source,
 ) -> None:
     rel = relative(repo, path)
     try:
@@ -49,7 +50,7 @@ def validate_change_file(
         )
     elif root and metadata.get("record_mode") == "post_hoc" and source_branch == metadata.get("release_line"):
         pass
-    elif not root and source_branch == _integration_source(repo):
+    elif not root and source_branch == integration_source(repo):
         if change_kind not in {"feature", "bugfix", "fix"}:
             add_finding(
                 findings,

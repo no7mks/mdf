@@ -8,10 +8,10 @@
 
 - 核末尾的 `[output]` 是会话结论，不是调用方文件。调用方文件只由 against 旁路在 report-check 通过后写入。
 - 不强制 clean；against 比较基线与**当前工作区**（可含 dirty）。
-- `must-cover` = `diff(base, 当前工作区) ∩ sourceset ∩ ¬module-ignore` 的实现路径。
-  - uncovered：must-cover 每项须有文档覆盖或显式 ignored；只裁定该集合，不是全库。
+- `must-cover` = `diff(base, 当前工作区) ∩ (sourceset ∪ contracts) ∩ ¬module-ignore` 的实现路径。
+  - uncovered：must-cover 按全仓有效锚点与 module 契约面判定覆盖；只裁定该集合，不是全库。
 - `.mdf/evidence.lock` 的条目增删或修改使对应事实页进入 branch / against 复查范围。
-  - 仅当 lock、页面及 evidence 均已跟踪且 clean，路径对和 HEAD 中双方 OID 完全匹配时，
+  - 仅当 lock、页面及 evidence 均已跟踪且 clean，三元组、页面 OID 与 HEAD 锚点指纹完全匹配时，
     免除该对因提交先后产生的 `evidence.stale`。不免除缺失、无历史或 `generated.stale`。
   - 非法格式、自引用、symlink、未跟踪或 dirty lock 报错。孤儿记录不报 finding 或 warning。
   - Audit 和 `--quick` 均不写 lock。结构修复重审仅按 [fact update](fact-update.md) 的条件复用语义结论。
@@ -34,7 +34,7 @@
 | release | 上一正式发布 master commit/tag |
 | 无账本 adhoc | 固定 `range.base` |
 | 独立 `--scope branch` | resolve-base 后等同 `--against <SHA>` |
-| 独立 `--scope full` | 无 diff 基线；must-cover = 全 sourceset |
+| 独立 `--scope full` | 无 diff 基线；must-cover = 全 sourceset 与 contracts |
 | 独立 `--scope paths` | 调用方 implementation paths 即 must-cover |
 
 报告可另记 CI base；与交付起点分离时不得混称。
@@ -107,7 +107,7 @@
 | 1 | Resolve scope | 约束 | 调用方与 base / `--against` 或 `--scope`；合法 `--output` 只走旁路 | 类型、scope、范围 | 无 output 则 2 | 停止且不写文件 |
 | 2 | Audit CLI | 脚本 | 运行本轮范围的 closeout 静态规则 | 映射、结构、findings | 可审阅→3；quick→6 | 无法审阅则停止 |
 | 3 | Review facts | 约束 | 逐份核对事实与 evidence，并审阅结构 | 事实复核、语义发现、warning | 4 | 无法复核则停止 |
-| 4 | Review coverage | 约束 | 从实现反查用户与系统各面的文档覆盖 | 覆盖、遗漏与错误 | 5 | 无法复核则停止 |
+| 4 | Review coverage | 约束 | 按 diff 和 related_documents 核对行为与覆盖 | 覆盖、遗漏与错误 | 5 | 无法复核则停止 |
 | 5 | Review warnings | 约束 | 逐条审阅 CLI 与步骤 3 的 warning | 逐条处置 | 6 | 无法审阅则停止 |
 | 6 | Report result | 约束 | 按证据与 findings 判定并报告结论 | 摘要、审阅结论 | 审阅通过 | 报告未通过；独立结束，委托返回 |
 
@@ -198,7 +198,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --scope paths 
   `--implementation-path`；两者都不是时停止询问。`full` 不带路径与 `--base`。
 - CLI 按 `repository-documents.md` 的文档体积表检查 size.hard、prose.*；命中 module ignore 时保留排除依据。
 - `implementation_paths`、`document_paths` 与 mappings 仅包含未被有效 ignore 排除的语义审阅范围。
-  - 实现范围与 sourceset 并集求交并排除 module ignore；事实页按未被有效 ignore 的 diff 匹配依赖。
+  - 实现范围与 sourceset、contracts 并集求交并排除 module ignore；事实页按未被有效 ignore 的 diff 匹配依赖。
   - 项目事实页自身变化独立纳入，不要求归属 module；`ignored` 保留排除路径及理由。
 - 代码文件行数与 package 文件数检查由统一 lint 执行；本 intent 不产生 code.size 或 package.size。
 - 范围内的 `docs/system/overview.md` 由 CLI 检查核心模块表，
@@ -313,6 +313,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --scope paths 
 
 #### 覆盖
 
+逐项对照 `related_documents` 审查私有实现 diff，核对权限、状态流转、错误语义及限制与恢复行为。
+报告须完整列出已审关联页。语义未变且锚点指纹相同时无需修改页面或追加 lock。
+
 从实现到文档复核对外可观察行为（`user-guide`）、系统边界、架构、接口、数据与运维实现。
 
 验收：未记录实现、过时/错误陈述、不可验证 evidence 与计划混写 findings。
@@ -406,7 +409,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --quick --a
 | --- | --- |
 | evidence 时间关系 | Git ancestry 与精确复核记录；dirty 证据仍报 stale，不使用 mtime |
 | generated | 检查 source / generator 的 Git history，不运行 generator |
-| uncovered | 仅对 must-cover 集合；每项须覆盖或显式 ignored |
+| uncovered | 仅对 must-cover 集合；用全仓有效覆盖与 module 健康基线判定 |
 | 无法判定 | frontmatter 无法解析、证据缺失、越界、未 tracked 均不通过 |
 | against | 与完整审阅同一 context；`semantic_review=false` |
 | shallow checkout | 返回 audit.shallow；CLI 不自动 fetch |
