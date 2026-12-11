@@ -9,6 +9,8 @@
 
 ## 决策树
 
+按项目现状、配置与启用授权选择初始化步骤。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Check boundary                 │
@@ -84,6 +86,8 @@
 
 ## 工作流（唯一执行契约）
 
+调用方按下表完成项目分流、配置与启用。
+
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Check boundary | 约束 | 写入前核对边界、事实与状态 | 项目根与分流依据 | 返回调用方 | 不明回 1；否则按分流表返回 |
@@ -96,6 +100,8 @@
 | 8 | Prepare branches | 约束 | 按确认方案核对并补齐 master/develop | 本地分支及关系 | 返回调用方完成 | 保留现场并报告 |
 
 ## 术语与数据结构
+
+以下条款说明项目边界、Git 基础与配置验收要求。
 
 ### 项目边界与分流
 
@@ -193,7 +199,7 @@ init、bootstrap 与 migrate 共用该 CLI，不新增 bootstrap 或 migrate CLI
   - lint、build 没有对应检查时可用 `git diff --check` 或 `true`。
   - quick、smoke、release 必须是把 JUnit XML 写进 `$MDF_REPORT_DIR` 的真实运行器命令。
     - 如 `pytest --junitxml="$MDF_REPORT_DIR/junit.xml"`。
-  - suite 语义与预算见 `delivery-contract.md`「验证 suite」。
+  - suite 语义与预算见 [验证 suite](testing-contract.md#验证-suite)。
 - 可选预算覆盖。
 - 可选 `closeout`：未指定且不存在时用 local；已有值默认保留。
   - 用户要求启用或调整 PR/MR 时，确认 mode 与 provider，并读取 [PR](pr.md) 的模式与 [合并后续办](pr-close-out.md) 的 Merge 例外。

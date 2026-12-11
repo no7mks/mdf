@@ -295,7 +295,7 @@ clean 以 `git status --porcelain` 输出为空为准；不为 Skill 写入的�
 
 ### 测试失败工作流
 
-converge（smart）与 verify branch 共用（详见 `delivery-contract.md`）：
+converge（smart）与 verify branch 共用（详见 [测试失败工作流](testing-contract.md#测试失败工作流)）：
 
 1. 测试运行必须有框架自带报告文件（JUnit 等），禁止靠 tee/tail 冒充报告。
 2. verify 的 quick、smoke 失败先按 [已知 Bug test 契约](known-bug-tests.md) 分诊；其他失败先复测单用例。

@@ -8,6 +8,8 @@
 
 ## 决策树
 
+按当前会话是否已接手两端 worktree 选择交接或执行联调。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Resolve role                   │
@@ -95,6 +97,8 @@
 
 ## 术语与数据结构
 
+以下条款界定两端的操作范围、交接材料与验收责任。
+
 ### 责任与范围
 
 collab-mode 由一个接手 Agent 同时操作前后端项目的 release worktree。
@@ -144,7 +148,7 @@ start Agent 完成本仓步骤 5 后，将以下材料交给用户或接手 Agen
   - 已有外层 Goal 时复用；内部联调完成只回报结果，不提前置外层 complete。
 - 步骤 4 沿用 objectives 的已确认内容；计划未确认只澄清，不提前修改代码。
 - 步骤 5 按各端 `needs_design` 与 roster 委托原 design、开发与 converge，不按模式跳过。
-  - 在缺陷所属仓库按 delivery-contract「补覆盖」修复、复测与提交，不用跨仓 `bug-request`。
+  - 在缺陷所属仓库按 [补覆盖与 quick 复现](testing-contract.md#补覆盖与-quick-复现)修复、复测与提交，不用跨仓 `bug-request`。
 - 不能现场修复时按该仓 Bug 流程处理；仍阻断验收则保持未完成，报告阻塞。
 - 步骤 6 分别保存两端报告；单端通过不能代替双端验收，失败不勾 integrate。
 - 步骤 7 核实两端计划内开发与联调改动已完成，提交冻结结论、报告与两仓 objectives 的 integrate `[x]`。

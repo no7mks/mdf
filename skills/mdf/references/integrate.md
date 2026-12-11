@@ -100,7 +100,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 
 ## 工作流（唯一执行契约）
 
-完整读取 `references/common.md`。修复时读取 `references/delivery-contract.md`「补覆盖」。
+完整读取 `references/common.md`。修复时读取 [补覆盖与 quick 复现](testing-contract.md#补覆盖与-quick-复现)。
 不要求 manifest ready，不要求 clean worktree。
 从步骤 2 起强制 Goal。Goal 完成前持续推进与有界等待。用户明确停止、等待预算耗尽、不可恢复阻塞或编排熔断时挂起并输出恢复摘要。
 
@@ -345,7 +345,7 @@ collab-mode 在步骤 1 委托 [专用契约](collab-mode.md) 并返回；步骤
 - 主导方收到无 `--reply-to` 的 `end`，无法处理，停止。
 
 修复规则对双方都适用。本步结束时只走表上的去向。
-补覆盖按 `references/delivery-contract.md`「补覆盖」。
+补覆盖按 [补覆盖与 quick 复现](testing-contract.md#补覆盖与-quick-复现)。
 
 - 能当场修好：
   - 先按「补覆盖」处理。现场修，不建 bug，不发 `bug-request`。

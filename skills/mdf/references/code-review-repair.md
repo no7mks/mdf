@@ -62,7 +62,7 @@
   - 未被收集、仍有临时 test 未裁定或 suite 失败时留在步骤 3 修复；无法继续则保留现场报告，不进入步骤 4。
 - adhoc 按 smart 选题核对覆盖；其余核对 design policy `suites` 或 `suites.json` 覆盖本轮功能块。
   缺漏按问题提出。
-- 审查测试时核对 `delivery-contract.md`「失败语义」：
+- 审查测试时核对 [失败语义](testing-contract.md#失败语义)：
   - 无运行时 skip、提前返回或 xfail。
   - 入口配置能让 warning、skip 与空选择非零退出。
   - 豁免已记录且经用户确认。

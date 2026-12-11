@@ -4,6 +4,8 @@
 
 ## 决策树
 
+按当前 qa 身份和 worktree 状态推进测试编写。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Check                          │
@@ -41,6 +43,8 @@ CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py" delivery <action> --repo "$REPO_R
 | 3 | Record | 约束 | 自勾 objectives 并提交本阶段产出 | 勾选、覆盖摘要、提交 | 结束 | 停止并报告 |
 
 ## 术语与数据结构
+
+以下条款明确 qa 工作区、用例归类与交接证据。
 
 ### 范围与前置条件
 
@@ -97,7 +101,7 @@ qa 的原生任务与 Hub instructions 均以填好的 [公共派工头](dispatc
   - 已记载的当前行为以事实页为准，不从源码重新推断契约。
   - 项目级 kind、失败语义与 skip 以 `docs/system/testing/` 为准，不在 design 复述。
 
-用例归类依据 design 与 `delivery-contract.md`「测试层级与分类」。据此把用例归入 quick、smoke 或
+用例归类依据 design 与 [测试层级与分类](testing-contract.md#测试层级与分类)。据此把用例归入 quick、smoke 或
 design policy `suites` 所列 named suite；归属写在代码里（marker、目录等）。
 
 - design 所列 named suite 尚无文档时，新建独立的 `docs/system/testing/<suite>.md`。

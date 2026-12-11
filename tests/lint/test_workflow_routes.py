@@ -60,6 +60,7 @@ def test_workflows_have_one_complete_table_and_matching_unicode_steps():
                 "changelog-writing.md", "release-notes.md",
                 "project-rules.md", "temporary-work.md", "reviewer-protocol.md", "ci-review.md",
                 "contract-switch.md", "code-review-repair.md", "dispatch-header.md",
+                "testing-contract.md", "help-topics.md",
     }
     workflows = [p for p in documents if p.name not in nonprocedural]
     assert root / "references/fast-lane.md" in workflows
@@ -193,7 +194,7 @@ def test_fact_audit_failure_returns_without_advancing_the_caller():
     assert "无需用户确认" in result
     assert "warning由执行者依据evidence逐条处置" in result
     for name in ("fact-audit", "fact-update", "close-out", "adhoc", "adhoc-change",
-                 "adhoc-close-out", "delivery-contract"):
+                 "adhoc-close-out", "delivery-contract", "testing-contract"):
         contract = workflow(name)
         for obsolete in ("取得当场确认", "未取得用户确认", "确认记录", "fact 确认", "fact-audit 已确认"):
             assert obsolete not in contract, (name, obsolete)
@@ -285,6 +286,7 @@ def test_help_catalog_is_grouped_and_read_only():
     assert "不调用 CLI" in text
     assert "不得改写" in text
     assert "$mdf help <intent>" in text
+    assert "[Help 主题](help-topics.md)" in rows(text)[1][3]
     assert "$mdf upgrade" in text
     assert "$mdf to <target>" in text
     assert "$mdf sync" in text
@@ -354,7 +356,7 @@ def test_integrate_forces_goal_and_bounds_waiting():
     assert "空 inbox 与正常 heartbeat 静默" in text
     assert "禁止 shell sleep 和主动状态轮询" in text
     assert "补覆盖" in text
-    assert "delivery-contract.md" in text
+    assert "testing-contract.md#补覆盖与-quick-复现" in text
     assert "正在等待：" in text
     assert "heartbeat" in text
     assert "连续三个周期" in text and "两个相互等待的动作" in text

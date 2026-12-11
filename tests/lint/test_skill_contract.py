@@ -61,7 +61,7 @@ def test_mdf_is_the_only_public_skill_and_dispatches_commands() -> None:
     commands = [command for route in routes for command in route.split(" / ")]
     assert len(commands) == len(expected_commands)
     assert set(commands) == set(expected_commands)
-    for text in (entry, intent("help"), intent("deliver-policy"), intent("delivery-contract")):
+    for text in (entry, intent("help"), intent("help-topics"), intent("deliver-policy"), intent("delivery-contract"), intent("testing-contract")):
         assert not re.search(r"(?<![\w/-])finish(?![\w/-])", text)
     assert "裸 `$mdf`" in entry
     assert "references/intake.md" in entry

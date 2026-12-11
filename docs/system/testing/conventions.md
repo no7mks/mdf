@@ -1,9 +1,11 @@
 # MDF 仓库测试约定
 
 本页是 MDF 仓库自身测试的唯一说明：层级、kind、失败语义、报告与各 suite。约定本身
-见 `skills/mdf/references/delivery-contract.md`「测试层级与分类」至「验证 suite」。
+见 [测试与验证契约](../../../skills/mdf/references/testing-contract.md)的「测试层级与分类」至「验证 suite」。
 
 ## 层级与 kind
+
+测试文件的目录与调用入口决定其层级和用途。
 
 - test 是 `test_*` 函数；test case 是一个测试文件，报告中的 `classname` 即其模块路径。
 - `tests/lint/`：Skill 文档、契约文本、模板与文件规模检查，属于 lint 入口，不是 suite 成员。
@@ -20,11 +22,13 @@
   - 显式 `--basetemp` 或 `PYTEST_DEBUG_TEMPROOT` 优先；不改用户的全局环境。
 - 共用 helper：
   - `mdf_test_support.py`：fixture 仓库与 CLI 调用。
-  - `support_delivery.py`、`support_upgrade.py`、`support_planning.py`、`support_routes.py`：
+  - `support_hub.py`、`support_delivery.py`、`support_upgrade.py`、`support_planning.py`、`support_routes.py`：
     各功能块 E2E 的准备与文档解析。
   - `fixtures/mdf/valid_repo/`：合成仓库。
 
 ## 失败语义
+
+以下 pytest 配置与检查决定本仓测试是否通过。
 
 - `pytest.ini` 的 `filterwarnings = error` 让 warning、deprecated 失败；
   `--strict-markers` 拒绝未注册 marker；`xfail_strict = true`。
@@ -63,6 +67,8 @@
 全部 test case 的检查命令为 `python -m pytest`，等于 lint 与 release 之和，没有单独入口。
 
 ### smoke 与 release 的成员
+
+通过文件级 marker 区分完整发布矩阵与日常 smoke 验证范围。
 
 - quick、smoke、release 是有固定用途的保留 suite；smoke 包含全部 quick，release 包含全部 smoke。
 - `release_only` 是 test case 的成员标记，不是 skip；按测试文件标记完整的重型恢复或竞态矩阵。
@@ -103,6 +109,8 @@
 | reconcile | 是 | 历史补账、外部 evidence、双 flow 通道与发布顺序；见 [专项目标](reconcile.md) |
 
 ### 复用已有报告
+
+复用 JUnit 结果前须核实本次执行覆盖了所需的 suite 成员。
 
 - 同一代码、测试及验证配置状态下，smoke 或 release 包含所需 suite 的全部成员时，
   必须从该次 JUnit XML 提取结果，不再单独运行该 suite，也不并行重复执行已覆盖的成员。

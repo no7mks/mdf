@@ -1,5 +1,10 @@
 # 仓库与当前事实文档契约
+
+本页规定 MDF 仓库的固定布局、文档职责与事实证据。
+
 ## 核心术语
+
+下列术语用于区分仓库内的文档、对象与验证产物。
 
 - `当前事实文档`：描述当前 checkout 已成立行为的版本化 Markdown 文档。它只能
   陈述可由仓库内 `evidence` 支持的内容，不包含计划、候选方案或工作状态。
@@ -17,11 +22,13 @@
   可用顶层 `verification` 覆写其中一项或多项为单命令。
 - `验证 suite`：test case 的具名集合。全局 suite 由 modules 声明并由 Core 执行；
   named suite 隶属 module，每个 suite 必须有 `docs/system/testing/<name>.md`。
-  - release 与 named suite 可另含 `tests/playbooks/**/*.md` 的 playbook，规则见 delivery-contract「Playbook」。
+  - release 与 named suite 可另含 `tests/playbooks/**/*.md` 的 playbook，规则见 [Playbook](testing-contract.md#playbook)。
 - `module`：`.mdf/modules.yaml` 中的交付单元，含 sourceset、ignore 与分套件命令。
 - `initializing`：`manifest.state` 的初始化态，表示初始化尚未完成。
 - `ready`：`manifest.state` 的就绪态，表示仓库已完成初始化。
 ## 固定布局
+
+下图给出 MDF 管理的仓库路径及其层级。
 
 ```text
 /
@@ -125,6 +132,8 @@ ASD-STE100 写作约定。CLI `check` 与 `fact-audit` 对结构硬限制报 `pr
 
 ## 根文档职责
 
+根据读者与用途选择仓库根文档。
+
 - `README.md` 面向项目用户，说明项目是干什么，并链到用户文档入口（`docs/user-guide/README.md`）。
   - 不写最短可运行路径（住 user-guide 主题叶），不写维护者入口（`AGENTS.md` 已指向 `PROJECT.md`）。
   - 可保留定位性概览，但不重复`当前事实文档`中的用户或系统行为。
@@ -154,6 +163,8 @@ ASD-STE100 写作约定。CLI `check` 与 `fact-audit` 对结构硬限制报 `pr
   不记录实现细节、计划或工作状态。
 
 ## 模板映射
+
+按文档用途选择模板。
 
 | 模板                                | 用途                             |
 | ----------------------------------- | -------------------------------- |
@@ -316,6 +327,8 @@ generated:
 - 模板见 `assets/templates/generated-fact.md`。
 
 ## CHANGELOG
+
+发布记录按版本归集，并保留主线与维护线各自的基线。
 
 - github-flow + PR 的 trunk 汇总 support patch；sync-changelog 只导入本版 `changes/<version>/` 与 CHANGELOG 条目。
 - `previous_version` 是发布时的实际基线；主线基线排除导入的 support patch；已发布维护线以固定 tag 中的祖先版本为准。

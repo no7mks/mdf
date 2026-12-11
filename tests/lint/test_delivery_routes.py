@@ -166,7 +166,7 @@ def test_fix_dispatches_to_deliver_only_for_github_flow_pr():
     assert "known-bug-tests.md" in deliver
     assert "含 `bugfix` 交付与 release / gitflow hotfix 直接修复" in deliver
     assert "需补齐复现/恢复测试的 `fixed`" in deliver
-    help_fix = workflow("help").split("- `$mdf fix <bug-id>`", 1)[1].split("- `$mdf bug close", 1)[0]
+    help_fix = workflow("help-topics").split("- `$mdf fix <bug-id>`", 1)[1].split("- `$mdf bug close", 1)[0]
     assert "github-flow + pr" in help_fix and "$mdf deliver <bug-id>" in help_fix
     assert "跳过 pr 和 close-out 的入口确认" in help_fix
 
@@ -227,7 +227,7 @@ def test_standalone_fix_is_branch_agnostic_and_stops_at_fixed():
     assert re.search(r"不修复，停止", diagram)
     help_text = workflow("help")
     assert "$mdf fix <bug-id> [--yolo]" in help_text
-    keys = help_text.split("### 主题", 1)[1].split("`$mdf bootstrap`", 1)[0]
+    keys = help_text.split("主题键：", 1)[1]
     assert "`fix`" in keys
     contract = workflow("delivery-contract")
     assert "独立 `$mdf fix`" in contract
@@ -266,7 +266,7 @@ def test_verify_fix_is_second_verification_before_closeout():
     assert "bug close 未通过" in material
     help_text = workflow("help")
     assert "$mdf bug close <bug-id> --fixed-in <version>" in help_text
-    keys = help_text.split("### 主题", 1)[1].split("`$mdf bootstrap`", 1)[0]
+    keys = help_text.split("主题键：", 1)[1]
     assert "`bug close`" in keys
 
 
@@ -303,30 +303,31 @@ def test_delivery_forces_worktrees_and_shared_design_base():
     assert "delivery worktree" not in implement
     assert "入口先 no-ff merge owner" in contract
     assert "两路不得各自再写底座" in contract
+    testing = workflow("testing-contract")
     assert (
         "| verify branch（feature/bugfix/hotfix） | lint、build、quick、smoke |"
-        in contract
+        in testing
     )
-    assert "| verify branch（release） | lint、build、quick、release |" in contract
-    assert "主链收口前 | verify branch 绿 + fact audit 通过 |" in contract
-    assert "bugfix 的 `suites.json` 在 verify branch 前关联" in contract
-    assert "verify --scope named --suites" in contract and "frontmatter" in contract
-    assert "每次运行 suite（含 named suite）都必须产出 JUnit XML 报告" in contract
-    assert "即使命令退出码为 0" in contract
-    assert "测试失败工作流" in contract
-    assert "verify branch（feature/bugfix/hotfix）" in contract
+    assert "| verify branch（release） | lint、build、quick、release |" in testing
+    assert "主链收口前 | verify branch 绿 + fact audit 通过 |" in testing
+    assert "bugfix 的 `suites.json` 在 verify branch 前关联" in testing
+    assert "verify --scope named --suites" in testing and "frontmatter" in testing
+    assert "每次运行 suite（含 named suite）都必须产出 JUnit XML 报告" in testing
+    assert "即使命令退出码为 0" in testing
+    assert "测试失败工作流" in testing
+    assert "verify branch（feature/bugfix/hotfix）" in testing
     assert "过期 gatekeeping" in workflow("verify") or "过期 gatekeeping" in contract
-    assert "mock 掉兄弟产品后才算 hermetic" in contract
-    assert "xfail 或 xpass，以及 suite 未选中任何 test" in contract
-    assert "新增或放宽须用户确认" in contract
-    assert "缺覆盖" in contract or "reproduce" in contract
-    assert "优先放入 quick，其次 smoke" in contract
-    assert "优先放入 quick，其次 smoke" in contract
-    assert "缺覆盖则先补 reproduce" in contract or "原来是否缺少覆盖" in contract
-    assert "补覆盖" in contract
+    assert "mock 掉兄弟产品后才算 hermetic" in testing
+    assert "xfail 或 xpass，以及 suite 未选中任何 test" in testing
+    assert "新增或放宽须用户确认" in testing
+    assert "缺覆盖" in testing or "reproduce" in testing
+    assert "优先放入 quick，其次 smoke" in testing
+    assert "优先放入 quick，其次 smoke" in testing
+    assert "缺覆盖则先补 reproduce" in testing or "原来是否缺少覆盖" in testing
+    assert "补覆盖" in testing
     assert "补覆盖按" in workflow("integrate")
-    assert "按依赖\n拆成多个 test case 分别归入合适的 suite" in contract
-    assert "验证入口为 lint/build/quick/smoke/release，smoke 与 release 分别校验可选 coverage" in contract
+    assert "按依赖\n拆成多个 test case 分别归入合适的 suite" in testing
+    assert "验证入口为 lint/build/quick/smoke/release，smoke 与 release 分别校验可选 coverage" in testing
     assert "非 feature 分支变更 modules.yaml 套件入口或新增 named suite：默认模式需用户确认" in contract
     repo_contract = workflow("repository-contract") + workflow("modules")
     assert "验证命令**不在** manifest；写在 `.mdf/modules.yaml`" in repo_contract
@@ -439,7 +440,7 @@ def test_design_and_converge_launch_one_owner_subagent():
     contract = workflow("delivery-contract")
     assert "owner subagent" in contract
     assert "deliver 步骤 4 只覆盖可并行的 qa/dev" in contract
-    help_text = workflow("help")
+    help_text = workflow("help-topics")
     assert "Baseline 由本 intent 派恰好 1 个 owner" in help_text
     assert "本 intent 派恰好 1 个 owner subagent 执行集成、验证与记录" in help_text or "owner subagent" in help_text
     assert "不走 deliver 步骤 4" in help_text

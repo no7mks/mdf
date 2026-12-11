@@ -162,14 +162,22 @@ def test_closeout_never_runs_nested_smart_to_finish_review():
 
 def test_all_public_commands_have_a_discoverable_help_topic():
     help_text = workflow("help")
-    topic_index = help_text.split("主题键：", 1)[1].split('- `$mdf bootstrap`', 1)[0]
+    topic_index = help_text.split("主题键：", 1)[1]
+    catalog = help_text.split("### 目录", 1)[1].split("#### 示例", 1)[0]
+    command_name = re.compile(r"\s+(?:\[|<|--)")
+    catalog_names = {command_name.split(item, maxsplit=1)[0] for item in re.findall(r"`\$mdf ([^`]+)`", catalog)}
+    headings = re.findall(r"^- `\$mdf ([^`]+)`", workflow("help-topics"), re.MULTILINE)
+    topic_names = {command_name.split(item, maxsplit=1)[0] for item in headings}
     topics = set(re.findall(r"`([^`]+)`", topic_index))
     routes = re.findall(r"[├└]──── (.+?) ─+→ references/[a-z-]+\.md", workflow("entry"))
     for route in routes:
         for command in route.split(" / "):
-            canonical = re.split(r"\s+(?:\[|<|--)", command, maxsplit=1)[0]
+            canonical = command_name.split(command, maxsplit=1)[0]
             canonical = {"next?": "tree", "next？": "tree"}.get(canonical, canonical)
             assert canonical in topics, command
+            assert canonical in catalog_names, command
+            topic = "tree" if canonical == "prp tree" else canonical
+            assert topic in topic_names, command
 
 
 def test_fact_audit_output_writes_only_a_checked_report():
@@ -177,7 +185,7 @@ def test_fact_audit_output_writes_only_a_checked_report():
     against = workflow("fact-audit-against")
     audit = workflow("fact-audit")
     readme = (skill_dir("mdf").parents[1] / "README.md").read_text(encoding="utf-8")
-    help_text = workflow("help")
+    help_text = workflow("help-topics")
     params = entry.split("fact audit 共用核", 1)[1].split("- fact update", 1)[0]
     assert "--output <path>" in params
     assert "未传不写文件" in params

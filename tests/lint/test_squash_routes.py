@@ -27,8 +27,10 @@ def test_squash_plans_and_closeout_dry_run_before_heuristic():
     assert "references/squash.md" in contract
     assert "公开 `$mdf squash` 负责" in squash or "公开 `$mdf squash` 承担" in squash
     assert "dry-run 计划" in squash
-    assert "$mdf squash" in workflow("help")
-    assert "[--dry-run]" in workflow("help")
+    for name in ("help", "help-topics"):
+        help_text = workflow(name)
+        assert "$mdf squash" in help_text
+        assert "[--dry-run]" in help_text
     converge = workflow("converge")
     assert "`$mdf squash`" in converge
     assert "询问、执行或委托" in converge

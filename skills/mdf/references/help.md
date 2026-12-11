@@ -5,6 +5,8 @@
 
 ## 决策树
 
+先识别调用形态，再选择输出范围。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Parse call                     │
@@ -32,11 +34,15 @@
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Parse call | 约束 | 识别裸调用、help 或 help 主题 | 调用形态 | 2 | 停止 |
-| 2 | Render output | 约束 | 按目录或主题原样输出固定正文 | 完整展示 | 结束 | 停止 |
+| 2 | Render output | 约束 | 原样输出本页目录或 [Help 主题](help-topics.md) 中的对应条目 | 完整展示 | 结束 | 停止 |
 
 ## 术语与数据结构
 
+以下规则定义输入的解析方式与输出的固定内容。
+
 ### 调用与展示
+
+按调用形态选择展示完整目录或单条主题。
 
 <a id="s1"></a>
 
@@ -45,7 +51,7 @@
 识别本次调用：
 
 - 裸 `$mdf`、未知调用或 `$mdf help`：展示「目录」
-- `$mdf help <intent>`：展示「主题」中对应条目
+- `$mdf help <intent>`：按主题键读取并原样输出 [Help 主题](help-topics.md) 中的对应条目
 - 主题名按空格或连字符等价，如 `fact update` 与 `fact-update`；
   `tree`、`prp tree`、`next?` 与 `next？` 等价
 
@@ -54,31 +60,37 @@
 
 验收：调用形态唯一。
 
-通过条件：进入展示。异常与交接：本文件「目录」或「主题」正文缺失则停止。
+通过条件：进入展示。异常与交接：所需的目录或主题正文缺失则停止。
 
 <a id="s2"></a>
 
 **展示**
 
-先输出本文件「目录」或「主题」正文。保留原分组、标题、列表与示例，
+按调用形态输出本页目录或 [Help 主题](help-topics.md) 中的对应正文。保留原分组、标题、列表与示例，
 不得改写成另一套表，不得补充未写入的命令。主题命中时只输出该条目，
 并附一行 `完整目录：$mdf help`。
 正文结束后按根 SKILL.md 的横幅规则输出当前横幅，作为最后一行。
 
-验收：输出与本文件对应正文一致。
+验收：输出与对应的固定正文一致。
 
 通过条件：结束。异常与交接：正文缺失则停止。
 
 ### 目录
 
-主线：`start → [design?] → work → converge → lint → code-review → verify branch → fact audit → close-out`
+以下目录按工作阶段分组，交付主线为 `start → [design?] → work → converge → lint → code-review → verify branch → fact audit → close-out`。
 
 #### 起步
+
+选择适合新项目或已有项目的接入命令。
+
 - `$mdf bootstrap`：为全新或几乎全新的项目建立 MDF 起点
 - `$mdf init`：接入已有项目或调整配置；新项目转入 bootstrap，已有项目转入 migrate
 - `$mdf init migrate`：将已有项目材料与布局收敛到当前结构；也可 `$mdf migrate`
 
 #### 规划
+
+使用以下命令记录、评审和拆分工作。
+
 - `$mdf intake`：将外部想法分诊为 Bug 和/或多个 Proposal
 - `$mdf jot`：追加一条未分诊的随手记录
 - `$mdf jot promote`：提升一条 Jot 为 Proposal 或 Bug
@@ -91,6 +103,9 @@
 - `$mdf clarify <议题>`：压力测试计划、决策或想法
 
 #### 交付
+
+使用以下命令启动、推进和收口交付。
+
 - `$mdf worker <slot|role> [--delivery <slug>] [--once]`：同机等待并接单，如 `$mdf worker reviewer --once`。
 - `$mdf next [--depth N]`：续办在途；adhoc 使用六项账本，无在途时委托 tree
 - `$mdf deliver [<target>] [--until <intent>] [--yolo]`：默认推进至 close-out 完成，可显式指定截止 intent；可并行阶段强制 subagent 分别执行
@@ -111,6 +126,13 @@
 - `$mdf code-review`：审查并修复；收口为无 commit 的 `code-review.md` 终稿（非 gate）
 - `$mdf fact update [<path>...] [--scope branch|full|paths]`：按实现对齐当前事实，再修范围内结构；
   普通主链在 verify branch 之后，fact audit 未通过时调用，完成后重审
+- `$mdf catch-up`：同步远端同名分支并验收增量
+- `$mdf consolidate`：收敛交付文档、对象状态与版本材料
+- `$mdf reconcile`：接管无账本发布分支或补齐历史发布记录
+- `$mdf incremental-integration`：验收基线之后的集成增量
+- `$mdf merge`：验收 target 增量并本地合入
+- `$mdf publish`：给固定的发布 commit 打 tag 并推送
+- `$mdf sync-changelog`：通过 PR 同步 support patch 的发布记录
 - `$mdf pr`
   - 用法：`$mdf pr`
   - PR mode 专用；创建或更新 PR/MR，等待 CI/review，修复反馈，merged 后完成 Goal。
@@ -118,6 +140,9 @@
 - `$mdf squash [--dry-run]`：定地板与切段并 soft-reset；dry-run 只给建议
 
 #### 维护
+
+使用以下命令维护仓库、事实文档与工作区。
+
 - `$mdf archive`：归档终态 Proposal 及 closed/rejected Bug
 - `$mdf fact audit [<path>...] [--scope branch|full|paths]`：只读审阅覆盖、证据、语义与文档结构；
   主链在 verify branch 之后、close-out 之前
@@ -132,6 +157,8 @@
 - `$mdf help` / `$mdf help <intent>`：目录或单条用法
 
 #### 示例
+
+以下示例展示可直接输入的调用形式。
 
 ```text
 $mdf help
@@ -190,11 +217,15 @@ $mdf clarify 要不要把缓存放到 Redis
 
 #### 返工与紧急操作
 
+返工预算与紧急操作按下列规则处理。
+
 - 同一失败连续 5 轮无进展、单阶段累计 8 轮（PR 回流与联调 10 轮）或会话累计 12 轮返工时挂起。正常有界等待不扣轮次。
 - `$mdf !sudo <动作>` 只豁免当次明确范围的 MDF 分支、阶段与门禁，回复列出 `skipped (!sudo)`。引用中的字面量不生效。
   `--yolo` 仍执行阶段与门禁。密钥、未备份数据与宿主权限始终受保护；严禁伪造证据。见 [推进策略](deliver-policy.md)。
 
 ### 主题
+
+步骤 2 使用以下主题键索引定位 [Help 主题](help-topics.md) 中的单条用法。
 
 主题键：
 
@@ -206,253 +237,3 @@ $mdf clarify 要不要把缓存放到 Redis
   `catch-up`、`consolidate`、`reconcile`、`merge`、`publish`、`sync-changelog`、`incremental-integration`、`pr`、`close-out`
 - 维护：`check`、`archive`、`fact audit`、`prettify`、`upgrade`；
   `to`、`dev-pr`、`trunk-pr`、`sync`、`integrate`、`help`
-- `$mdf bootstrap`
-  - 用法：`$mdf bootstrap`
-  - 用途：为全新或几乎全新的项目建立 MDF 起点。
-  - 说明：不搭建业务工程或测试；已有实现时停止并提示 migrate。
-- `$mdf init`
-  - 用法：`$mdf init`
-  - 用途：接入已有项目或调整 MDF 配置。
-  - 说明：新项目转入 bootstrap，已有项目转入 migrate。
-- `$mdf init migrate`
-  - 用法：`$mdf init migrate` 或 `$mdf migrate`
-  - 用途：将已有项目材料与布局收敛到当前 MDF 结构。
-  - 说明：init 的子 intent；也可由 `$mdf init` 内部委托；新项目停止并提示 bootstrap。
-- `$mdf migrate`
-  - 用法：`$mdf migrate` 或 `$mdf init migrate`
-  - 用途：将已有项目材料与布局收敛到当前 MDF 结构。
-  - 说明：与 `$mdf init migrate` 相同；新项目停止并提示 bootstrap。
-- `$mdf intake`
-  - 用法：`$mdf intake`
-  - 用途：将外部想法或临时来源分诊为 Bug 和/或多个 Proposal。
-  - 说明：按分支模型选择记录写入位置；github-flow 的独立记录在 trunk 编辑。事实未确认不写对象。
-- `$mdf jot`
-  - 用法：`$mdf jot`
-  - 用途：追加一条未分诊的随手记录到 `docs/JOTS.md`。
-  - 说明：Jot 不是 Proposal、Bug 或 Change。
-- `$mdf jot promote`
-  - 用法：`$mdf jot promote`
-  - 用途：提升一条既有 Jot 为 Proposal 或 Bug，并移除原条目。
-  - 说明：同一份待提交改动中完成提升与删除；按分支模型选择记录写入位置。
-- `$mdf bug create`
-  - 用法：`$mdf bug create`
-  - 用途：按已确认内容手动创建一个 open Bug。
-  - 说明：一次只创建一个对象；外部来源应走 intake。不要求 check entry 零 finding。
-- `$mdf prp create`
-  - 用法：`$mdf prp create`
-  - 用途：按已确认内容手动创建一个 draft Proposal。
-  - 说明：一次只创建一个对象；按分支模型创建并提交；随后需 `$mdf prp review`。
-- `$mdf prp review`
-  - 用法：`$mdf prp review`
-  - 用途：修订单个 active Proposal，用户确认 Markdown 后将原文件标为 ready。
-  - 说明：按分支模型选择修订位置；终态或 archive 中的 Proposal 拒绝修改。
-- `$mdf prp split`
-  - 用法：`$mdf prp split`
-  - 用途：拆分未开工 PRP，并完整改写依赖。
-  - 说明：不拆已开工交付；按分支模型选择拆分与提交位置。
-- `$mdf clarify <议题>`
-  - 用法：`$mdf clarify <议题>`
-  - 用途：压力测试计划、决策或想法。
-  - 说明：议题不能为空；不要求 Git 仓库。
-- `$mdf tree [--depth N]`
-  - 用法：`$mdf tree`、`$mdf prp tree`、`$mdf next?` 或 `$mdf tree --depth N`
-  - 用途：画出按 milestone 分组的 draft/ready PRP 混态依赖树与索引。
-  - 说明：深度省略时默认 3；只读。问号版 next 进入本主题，不是 next。
-- `$mdf next [--depth N]`
-  - 用法：`$mdf next` 或 `$mdf next --depth N`
-  - 用途：续办在途流程；无在途时委托 tree。
-  - 说明：深度省略时默认 3，仅在委托 tree 时生效；一次只续办一个所选 intent。
-    普通四种 kind 续办交付主线；adhoc 使用六项账本。`$mdf next?` 见 tree。
-- `$mdf worker <slot|role> [--delivery <slug>] [--once]`
-  - 用途：按 [Worker](worker.md) 在同机另一会话等待 reviewer、qa 或 dev 任务。
-- `$mdf deliver [<target>] [--until <intent>] [--yolo]`
-  - 用法：`$mdf deliver`、`$mdf deliver <target>`。
-    可带 `--manual`、`--until <intent>`（别名 `--stop-at`）或 `--yolo`。
-  - 用途：锁定当前一次交付，必要时先 start，自动运行到截止 intent 之前。
-  - 说明：
-    - target 为位置参数，自动分辨 PRP 或 Bug，按 confidence 策略选择。无 target 时锁定并续办
-      当前在途交付；target 冲突或命中已 in_progress 的 Proposal 时停止。
-    - 支持 feature/bugfix/hotfix/release/adhoc；roster ≥1 且两路可并行时强制分别使用
-      qa/dev worktree 的 subagent。
-    - design 的 Baseline 与 converge 由各 intent 自行派恰好 1 个 owner subagent，不走 deliver 步骤 4。
-    - 除 pr、close-out 入口确认外，其他 decision 由 AI 评分，优先用 Jev，无 Jev 时主 Agent 评分。
-      confidence ≥ 0.8 自动确认，< 0.8 请求用户确认。
-    - 默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
-    - 显式 until 为 exclusive，不执行截止 intent；`--stop-at` 为别名。
-    - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
-    - `--roster` 可转交给 start，仅尚未 start 时有效。
-    - `--design-model` 只转交给 start 和 design。
-    - strategy / models 可转交给 start、design、code-review：
-      `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-      `--write-tests-model`、`--implement-model`、`--code-review-model`。
-    - 允许进入 close-out 时包含其合并及适用的 tag、发版推送，不另加固定 Gitflow 确认。
-    - manual slug 按 confidence 策略裁定；squash 默认自主执行，人工工作仍须用户显式勾选。
-    - close-out 成功收尾后默认删除临时 owner 和 backmerge worktree，不再单独确认。
-      删除后本对话不要再继续，后续工作在主 worktree 开新对话。
-- `$mdf start`
-  - 用法：`$mdf start prp <PRP-ID> [--external designer]`、`$mdf start` 或 `$mdf start --manual`；可带 `--roster`、`--*-strategy`、`--*-model`
-  - 人工 feature：无 PRP，先经 clarify 询问，再建议并确认 slug；固定 roster `0,0,1`。
-    - 顺序：start → 人工工作 → lint → code-review → verify smoke → fact update → catch-up → consolidate → merge/pr → close-out。
-    - 人工工作仅由用户显式勾选，允许 Agent 介入。
-  - 用途：按 Gitflow 创建本地交付分支。
-  - 说明：
-    - 始终在同级 `<repo-name>-worktrees/` 建 worktree，不在当前目录开分支，不 push。
-    - 开分支前确认并冻结 roster（member/strategy/models）；人数 ≥1 时建 qa/dev 角色树。
-    - feature 起点和合入目标由 workflow 固定：gitflow 为 develop，github-flow 为 trunk；不询问分支去向。
-    - roster 默认：feature=min-tdd；release=solo+3 partition reviewer；其他=solo。
-    - release 开分支前确认发布目标（工作线、联调、`has_dev`；checklist 含 integrate；
-      不实施新 PRP；无开发则预勾 owner 开发/converge）。
-    - collab-mode 在 start 完成本仓准备后交接，由另一 workspace 的接手 Agent 调度两端。
-    - bugfix/hotfix 均写 objectives checklist（roster `0,0` 由 start 写入）。
-- `$mdf fast-lane <操作>`
-  - 用法：`$mdf fast-lane start --slug cleanup`。操作与参数见 fast-lane 契约。
-  - 用途：确定性筛选改动，在免账本 worktree 内完成独立轻审、验证与集成。
-- `$mdf adhoc [<工作描述>]`
-  - 用法：`$mdf adhoc 更新配置说明`；省略描述时从已有 adhoc 的 work 或已明确对话恢复。
-  - 用途：在独立 worktree 连续完成临时小工作；slug 与七项 objectives 直接生成。
-  - 顺序：工作 → lint → code-review → verify smart → fact audit/update → catch-up → consolidate → merge/pr → close-out。
-  - 说明：固定 roster `0,0,1`，不绑定 PRP；local 模式本地 no-ff 合入 develop，成功收尾后默认删除临时 worktree。
-    PR mode 提交 PR/MR，实际合并并完成清理后才完成交付。
-- `$mdf design`
-  - 用法：`$mdf design`；可带与 start 相同的 strategy / models 参数
-  - 用途：确认设计、测试策略和共享代码底座。
-  - 说明：Clarify 在当前会话确认方案，外部 designer 可提供草稿；Baseline 由本 intent 派恰好 1 个 owner 执行者
-    写设计与共用代码底座，不计入 roster。partition 时在 design.md 写明各 index 切片。
-- `$mdf write-tests`
-  - 用法：`$mdf write-tests`
-  - 用途：按目标编写测试用例。
-  - 说明：可与 implement 并行；roster ≥1 时在 qa worktree 执行，先 merge owner。
-    写完可执行测试即完成，不要求全绿。
-- `$mdf implement`
-  - 用法：`$mdf implement`
-  - 用途：按已确认设计实现。
-  - 说明：不要求测试先完成；roster ≥1 时在 dev worktree 执行，先 merge owner。
-- `$mdf converge`
-  - 用法：`$mdf converge`
-  - 用途：roster-join（如有）并持续修复到所需 suite 通过。
-  - 说明：本 intent 派恰好 1 个 owner subagent 执行合流、验证与记录；
-    测改批准回主会话，不计入 roster。按 verify smart 验收；branch 验证在 code-review 之后独立执行。
-- `$mdf lint`
-  - 用法：`$mdf lint`
-  - 用途：运行全部 module 的代码规模检查和项目 lint command；文档长度留在 fact audit。
-  - 说明：主链在 converge/工作完成后执行，通过后自勾 lint；项目自行选择和配置 jscpd 等扫描器。
-- `$mdf fix <bug-id>`
-  - 用法：`$mdf fix <bug-id>` 或 `$mdf fix <bug-id> --yolo`
-  - github-flow + pr 下等价于 `$mdf deliver <bug-id> [--yolo]`。新开普通 bugfix 时创建分支和独立 worktree，已有交付按 deliver 规则续办。
-    - 默认在 pr 和 close-out 前分别确认。`--yolo` 跳过 pr 和 close-out 的入口确认。
-  - 其他模式在当前 checkout 修复并标为 `fixed`，不切分支、不 start、不 code-review、不 close-out。
-    - `--yolo` 仅自动确认 clarify。二次验证走 `$mdf bug close`。
-  - 两条路径在修改生产实现前均须确认有效红灯，修复后须通过回归验证。
-- `$mdf bug close <bug-id> --fixed-in <version>`
-  - 用法：`$mdf bug close <bug-id> --fixed-in <version>`
-  - 用途：验证与审查已 `fixed` 的 Bug，通过后关闭并写入版本。
-  - 说明：版本必填且为稳定 SemVer；release 须与分支版本一致，hotfix 须与已固定发布版本一致。
-    验证与审查通过后写 closed 与 fixed_in；close-out 内部委托时传入发布版本。
-- `$mdf verify [arg]`
-  - shortcut：arg 为 smart/branch/named 时按 scope 解析，否则按 named suite 名解析。
-  - 用法：`$mdf verify [arg] [--scope smart|branch|named] [--suites ...]
-    [--module|--paths|--test ...]`
-  - 人工 feature 的 `$mdf verify smoke` 执行 branch scope，并勾选 verify smoke。
-  - 用途：module 级验证；converge/开发用 smart，主链在 code-review 后跑 branch；
-    named 按 `--suites` 跑指定 suite；smoke 与 release 按配置同跑 coverage，独立调试可加 `--no-coverage`。
-  - 参数：arg 与 `--scope` 互斥；`--suites` 仅供 named；`--module` / `--paths` / `--test` 仅供 smart。
-    没有 arg 或 scope 时要求补充，不默认选择；verify named 必须指定 `--suites`。
-  - 说明：branch 写 `verification-report.json`（feature/bugfix/hotfix→smoke，
-    release→release；不含 commit）；smart/named 不写 branch 报告，运行日志与 JUnit 仍落盘；named 命令来自
-    testing 文档 frontmatter。
-  - playbook：release 与 named 可含 `tests/playbooks/` 下由 Agent 执行的测试手册；
-    结果为 pending 时执行手册、写 JUnit，再用 `--record <report_dir>` 收录。
-- `$mdf code-review`
-  - 要求 clean；同一条链，`--read-only` 跳过修复：`$mdf code-review --against <commit> [--read-only] [--output <path>]`。
-  - 交付用法：`$mdf code-review`；可带 `--review-strategy` / `--code-review-model`
-  - 交付用途：审查并修复。`--read-only` 跳过修复。没有 `--output` 不写文件。派不出则主 Agent 审查。
-  - 说明：进行中可记 tip；裁定收口后覆盖为无 commit 的 `code-review.md` 终稿（非
-    gate）。主链在 lint 后、verify branch 前。进度只认 objectives 自勾。
-    首轮按 roster.reviewers；后续增量并复核。默认 replicate；partition 按切片派工。
-    reviewer 严格只读；main Agent 负责核实与 failing test；verify 修绿改代码后做 1 人增量复审。
-- `$mdf fact update`
-  - 用法：`$mdf fact update [<path>...] [--scope branch|full|paths]`
-  - 用途：按实现对齐当前事实，再修范围内结构 finding，并委托事实审阅。
-  - 说明：独立默认 `branch`；`full` 整理知识面全树。主链只用 branch/paths；
-    release `--base` 为上一正式发布。独立调用须 manifest ready。
-- `$mdf catch-up`
-  - 用法：`$mdf catch-up`
-  - 发布前同步远端同名 release，完成新增内容的增量审查、验证和事实补检。
-
-- `$mdf consolidate`
-  - 收敛交付文档、对象状态和版本材料，完成适用的归档与提交。
-- `$mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>] [--support <major.minor>] [--record-only] [--yolo]`
-  - 无账本发布接管或历史补账，保持原验证与发布顺序；见 [Reconcile](reconcile.md)。
-- `$mdf merge`
-  - local 模式与 github-flow support hotfix 先合回 target 并增量验收，再本地合入。
-
-- `$mdf sync-changelog`
-  - 用法：`$mdf sync-changelog`。github-flow + PR 的 support hotfix 发布后同步记录，watch PR 合入并清理，再 close-out。
-- `$mdf publish`
-  - 用法：`$mdf publish`
-  - github-flow release 完成基线后创建并推送 final tag，再进入 incremental-integration 和主线集成。
-
-- `$mdf incremental-integration`
-  - 用法：`$mdf incremental-integration`
-  - 用途：在基线 lint、code-review、verify、fact 已通过后，仅对远端合入或收尾返工的改动文件做增量补检。
-  - 说明：严禁退勾已过基线四项，严禁跑全量 verify branch / 全员 code-review / 全量 fact audit；再次触发更新在 merge/pr 内继续增量验收。
-- `$mdf pr`
-  - 用法：`$mdf pr`
-  - PR mode 专用；创建或更新 PR/MR，等待 CI/review，修复反馈，merged 后完成 Goal。
-- `$mdf close-out`
-  - 用法：`$mdf close-out`
-  - 用途：按 Gitflow 分支完成审计与收口。
-  - 说明：提交不代替用户确认；release/hotfix 收入 `fixed` 前委托 bug close。合入目标
-    主线前先 squash dry-run，再由 Agent 按启发式裁定并自主执行，无需逐次确认。
-    PR mode 只执行 merged 后的发布、backmerge 与清理；提交和等待合并由 pr 承担。
-- `$mdf squash`
-  - 用法：`$mdf squash [--dry-run]`
-  - 用途：定地板、定型切段、写 message；默认自主 soft-reset 多段整理，无需逐次确认。
-  - 说明：激活由调用方决定；gitflow 的 planning land 前须检查；`--dry-run` 只展示建议。失败不硬回滚。
-- `$mdf archive`
-  - 用法：`$mdf archive`
-  - 用途：归档终态 Proposal 及 closed/rejected Bug。
-  - 说明：仅用户要求预览时 dry-run；未要求则实际归档。
-- `$mdf fact audit`
-  - 用法：`$mdf fact audit [<path>...] [--scope branch|full|paths]`
-  - 独立对比：`$mdf fact audit --against <commit> [--quick] [--output <path>]`（与当前工作区比较，可 dirty）。
-    `--quick` 只跳过 LLM。`--output` 不传给 CLI。未传不写文件。
-    report-check 返回 ok 且 valid 为 true 后写入报告 JSON，不是 context 或信封。
-    缺少 `--against` 或混用 scope/base/paths 则不写。
-  - `--scope branch`：resolve-base 后等同 against；`--quick` 只跳过 LLM，不换工作对象。
-  - 用途：只读审阅覆盖、证据、语义与加载质量。
-  - 说明：不执行 `verification`；`size.hard` 阻断。主链 release base 为上一正式发布。
-- `$mdf check`
-  - 用法：`$mdf check [<path>...] [--scope full|branch|paths]`
-  - 说明：默认检查 branch。传入路径时检查 paths；报告 blocking 与 advisory findings。
-
-- `$mdf prettify`
-  - 用法：`$mdf prettify [<path>...] [--scope branch|full|paths]`（省略为 branch）
-  - 用途：按 `doc-structure.md` 改写为大列表/表格/图，不改语义。
-  - 说明：`check` 结构零违例、链接 findings 无新增 且逐份对照语义后提交。
-- `$mdf upgrade`
-  - 用法：`$mdf upgrade [--source <url>]`
-  - 用途：预览并安装本项目的 MDF 本体及 `.agents/skills/mdf` 引导。自检失败时旧版本目录和项目引导不变。
-  - 说明：提交项目薄入口和根 `.gitignore` 的改动。仍跟踪完整 Skill 副本时，建议接着
-    `python3 -B "$MDF_ROOT/scripts/mdf.py" detach --repo <仓库>`。
-- `$mdf to <target>`
-  - 用法：`$mdf to plan|develop|deploy|<分支>`
-  - 用途：进入目标 worktree；缺树时建立。不创建新交付分支。
-  - 说明：gitflow 的 `plan` 进 planning，`develop` 回主树；`deploy` 检出 master 并保留 gitignore config。
-- `$mdf dev-pr`
-  - 用法：`$mdf dev-pr [<slug>]`；PR mode 接管 develop 未共享 commits，补材料和检查后 PR。
-  - sync 的 non-trivial develop 增量委托同一流程，项目可覆盖默认 trivial 路径规则。
-- `$mdf trunk-pr`
-  - 用法：`$mdf trunk-pr [<slug>]`。仅 github-flow + PR mode，项目记录与已核验的入口维护走 `pm/*`，其余整批走 `adhoc/*`。
-- `$mdf sync`
-  - 用法：`$mdf sync`；展示关系图，确认后先拉后推三大 trunk，多余分支只报告；禁止 force-push。
-  - PR mode：master/develop 分叉或本地领先增量无法证明合规时转 PR/MR 计划；
-    平台合并核验后重新确认并继续 sync，不直接 push trunk 绕过限制。
-- `$mdf integrate`
-  - 用法：`$mdf integrate`
-  - 用途：按工作线联调，强制 Goal；collab-mode 由接手 Agent 直接操作前后端 worktree。
-  - 说明：跨 worktree 先 courtesy 等 ack；正常 heartbeat 静默，确认互等时报告两个动作；只改本仓、只 poll 本侧。
-- `$mdf help`
-  - 用法：`$mdf help` 或 `$mdf help <intent>`
-  - 用途：展示意图目录或单条用法要点。
-  - 说明：不检查仓库、不写入；未知主题时回退到完整目录。

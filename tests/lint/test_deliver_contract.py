@@ -148,9 +148,7 @@ def test_deliver_public_contract_has_no_obsolete_mode():
     paths += list((repo / "docs/system/interfaces").glob("mdf-cli*.md"))
     for path in paths:
         assert "--auto-pilot" not in path.read_text(), path
-    for name in ("entry", "help"):
-        path = root / "SKILL.md" if name == "entry" else root / "references/help.md"
-        body = path.read_text()
+    for body in ((root / "SKILL.md").read_text(), workflow("help"), workflow("help-topics")):
         assert "deliver [<target>] [--until <intent>] [--yolo]" in body
         assert "--stop-at" in body
 

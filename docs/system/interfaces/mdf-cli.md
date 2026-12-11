@@ -2,8 +2,8 @@
 
 `skills/mdf/scripts/mdf.py` 是 MDF intent 调用的确定性 CLI，供 MDF 仓库维护者审阅与测试。
 本页给出调用约定与命令总表；各命令的参数和实际效果按类分在
-[只读命令](mdf-cli-inspect.md)、[仓库写入命令](mdf-cli-write.md) 与
-[交付阶段与验证](mdf-cli-delivery.md) 三页。
+[只读命令](mdf-cli-inspect.md)、[仓库写入命令](mdf-cli-write.md)、[交付生命周期与发布命令](mdf-cli-lifecycle.md)、
+[交付阶段与验证](mdf-cli-delivery.md)、[PR 与审查](mdf-cli-review.md) 及 [Reconcile CLI](mdf-cli-reconcile.md)。
 
 它不是安装后交付给最终用户的 Skill 材料，也不是
 `$mdf <intent>` 的用户帮助。后者是用户 intent；本文件中的 command
@@ -71,10 +71,12 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 
 ## 命令表
 
+按命令名查找职责与对应的参数说明。
+
 | 命令 | 类别 | 页面 |
 | --- | --- | --- |
 | `fast-lane` | 分级、单模块验证与合入 | [交付命令](mdf-cli-delivery.md) |
-| `release-commits` | 固定区间的 commit 清单 | [发布收口](mdf-cli-write.md) |
+| `release-commits` | 固定区间的 commit 清单 | [交付生命周期](mdf-cli-lifecycle.md#commit-来源的发版说明) |
 | `info` | 版本信息 | [只读命令](mdf-cli-inspect.md) |
 | `run` | 代跑任意命令并落盘 | [只读命令](mdf-cli-inspect.md) |
 | `project-rules` | 项目阶段 rule 原文加载 | [只读命令](mdf-cli-inspect.md) |
@@ -97,8 +99,8 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 | `branch` | 分支解析 | [只读命令](mdf-cli-inspect.md) |
 | `semver-check` | 版本校验 | [只读命令](mdf-cli-inspect.md) |
 | `archive` | 对象归档 | [仓库写入命令](mdf-cli-write.md) |
-| `release-closeout` | 版本收口 | [仓库写入命令](mdf-cli-write.md) |
-| `start` | 创建分支 | [仓库写入命令](mdf-cli-write.md) |
+| `release-closeout` | 版本收口 | [交付生命周期](mdf-cli-lifecycle.md#release-closeout) |
+| `start` | 创建分支 | [交付生命周期](mdf-cli-lifecycle.md#start) |
 | `list` | 对象清单 | [只读命令](mdf-cli-inspect.md) |
 | `tree` | draft/ready 混态依赖视图 | [交付阶段与验证](mdf-cli-delivery.md) |
 | `prp-split` | 未开工 PRP 拆分 | [交付阶段与验证](mdf-cli-delivery.md) |
@@ -113,17 +115,17 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 | `dev-pr` | 保全 develop 到 adhoc 并 reset 对齐远端 | [PR 与审查](mdf-cli-review.md) |
 | `trunk-pr` | github-flow 下保全 trunk 本地提交并对齐远端 | [PR 与审查](mdf-cli-review.md) |
 | `pr-watch` | 等待 PR/MR、review 与关联 CI，fetch 目标 ref 核验合并 | [PR 与审查](mdf-cli-review.md) |
-| `incremental-integration` | merge/pr 内部合回 target 与增量验收 | [仓库写入命令](mdf-cli-write.md) |
+| `incremental-integration` | merge/pr 内部合回 target 与增量验收 | [交付生命周期](mdf-cli-lifecycle.md#incremental-integration) |
 | `workflow` | 空闲态切换分支模型/trunk、渲染 CI 分支 | [仓库写入命令](mdf-cli-write.md) |
 | `sync` | 三大 trunk 预览确认后同步 | [仓库写入命令](mdf-cli-write.md) |
-| `catch-up` | 同步远端同名分支并增量验收 | [仓库写入命令](mdf-cli-write.md) |
+| `catch-up` | 同步远端同名分支并增量验收 | [同名分支同步](#远端同名分支同步) |
 | `reconcile` | 无账本发布接管与历史补账 | [Reconcile CLI](mdf-cli-reconcile.md) |
-| `consolidate` | 收敛交付文档、对象和版本材料 | [仓库写入命令](mdf-cli-write.md) |
-| `merge` | local target 集成、增量验收与实际合入 | [仓库写入命令](mdf-cli-write.md) |
-| `sync-changelog` | 准备或核验 support patch 的记录同步 PR | [仓库写入命令](mdf-cli-write.md) |
-| `publish` | 发布带本版说明的 annotated tag | [仓库写入命令](mdf-cli-write.md) |
-| `finish-gitflow` | 核验、回合与分支清理 | [仓库写入命令](mdf-cli-write.md) |
-| `pre-gitflow-finish` | fact 前执行 hook 或检查其改动 | [仓库写入命令](mdf-cli-write.md) |
+| `consolidate` | 收敛交付文档、对象和版本材料 | [交付生命周期](mdf-cli-lifecycle.md#consolidate) |
+| `merge` | local target 集成、增量验收与实际合入 | [交付生命周期](mdf-cli-lifecycle.md#merge-与-finish-gitflow) |
+| `sync-changelog` | 准备或核验 support patch 的记录同步 PR | [交付生命周期](mdf-cli-lifecycle.md#sync-changelog) |
+| `publish` | 发布带本版说明的 annotated tag | [交付生命周期](mdf-cli-lifecycle.md#publish) |
+| `finish-gitflow` | 核验、回合与分支清理 | [交付生命周期](mdf-cli-lifecycle.md#merge-与-finish-gitflow) |
+| `pre-gitflow-finish` | fact 前执行 hook 或检查其改动 | [交付生命周期](mdf-cli-lifecycle.md#pre-gitflow-finish) |
 | `detach` | 移除仓内 Skill 副本 | [仓库写入命令](mdf-cli-write.md) |
 | `contract-switch` | 只改 schema_version 一行 | [仓库写入命令](mdf-cli-write.md) |
 | `integrate` | 联调 inbox 与可选 HTTP | [交付阶段与验证](mdf-cli-delivery.md) |
@@ -140,24 +142,24 @@ deliver 是外层 Agent 协调 intent，复用现有 start、delivery 与 close-
 
 CLI 不负责询问用户、判定文档语义或决定交付范围。它由 intent 在完成这些判断后调用：
 
-| intent | 使用的 CLI |
-| --- | --- |
-| `init`、`bootstrap`、`migrate` | `check` 与 `init` |
+| intent | 使用的 CLI | 参考 |
+| --- | --- | --- |
+| `init`、`bootstrap`、`migrate` | `check` 与 `init` | — |
 | `tree` | 只读 `tree` CLI，展示 draft/ready 混态依赖视图 | [交付阶段与验证](mdf-cli-delivery.md) |
-| `intake`、`prp create`、`prp review` 与 `prp split` | `check`、`planning` 或 `pm`、`list` 与 `make-id` |
-| `prp review` | 用 `prp-review` 校验确认稿并更新 Markdown 的状态 |
+| `intake`、`prp create`、`prp review` 与 `prp split` | `check`、`planning` 或 `pm`、`list` 与 `make-id` | — |
+| `prp review` | 用 `prp-review` 校验确认稿并更新 Markdown 的状态 | — |
 | `bug create` | `check`、`list` 与 `make-id` | [交付阶段与验证](mdf-cli-delivery.md) |
 | `jot` | `make-jot-id`；`jot promote` 另用 `list` 查重 | [交付阶段与验证](mdf-cli-delivery.md) |
 | `archive` | `list` 与 `archive` | [仓库写入命令](mdf-cli-write.md) |
-| `start` | `list` 与 `start` | [仓库写入命令](mdf-cli-write.md) |
-| `adhoc` | `start --kind adhoc --name`、`verify smart` 与 `finish-gitflow` |
+| `start` | `list` 与 `start` | [交付生命周期](mdf-cli-lifecycle.md#start) |
+| `adhoc` | `start --kind adhoc --name`、`verify smart` 与 `finish-gitflow` | [交付生命周期](mdf-cli-lifecycle.md#merge-与-finish-gitflow) |
 | `upgrade` | 项目本体 `mdf upgrade`，不经过 `mdf.py` | [项目入口](mdf-launcher.md) |
 | `to` | `to --target`：规划 ensure、develop 复用、deploy 按 workflow 创建或复用、已有分支可建树 | [仓库写入命令](mdf-cli-write.md) |
 | `dev-pr` | 保全 develop 到 adhoc 并 reset 对齐远端 | [PR 与审查](mdf-cli-review.md) |
 | `trunk-pr` | `trunk-pr`：github-flow 下保全 trunk 本地提交并对齐远端 | [PR 与审查](mdf-cli-review.md) |
 | `sync` | `sync`：三大 trunk 预览确认后同步；多余分支只报告 | [仓库写入命令](mdf-cli-write.md) |
 | `pr` | `pr` 提交和核验合并，`pr-watch` 等待平台状态；通过后交给 close-out | [PR mode](mdf-cli-review.md) |
-| `close-out` | 调用 `finish-gitflow` 核验并清理已完成的交付 | [交付阶段与验证](mdf-cli-delivery.md) |
+| `close-out` | 调用 `finish-gitflow` 核验并清理已完成的交付 | [交付生命周期](mdf-cli-lifecycle.md#merge-与-finish-gitflow) |
 
 - `next` intent 在 feature 交付分支上续办该 feature，否则优先续办在途流程，无在途时内部委托 tree。
 - `$mdf next?` 直接进入 tree，不走 next。

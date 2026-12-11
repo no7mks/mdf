@@ -12,6 +12,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 
 ## 决策树
 
+按盘点结果与用户确认的方案推进迁移。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Check entry                    │
@@ -95,7 +97,11 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 
 ## 术语与数据结构
 
+以下条款说明盘点材料、确认方案与启用条件。
+
 ### 入口与盘点
+
+写入前先识别项目入口并盘点已有材料。
 
 <a id="s1"></a>
 
@@ -163,6 +169,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 
 ### 配置与确认方案
 
+根据现有布局与验证配置准备迁移方案。
+
 <a id="s3"></a>
 
 **布局**
@@ -187,7 +195,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 - manifest 字段：
   - `baselines` 键与路径按当前契约重写（含 `user_guide`），`schema_version` 写为当前值。
   - 不符合当前形状的 `verification`（如 `commands` 列表、`suites` 映射）：
-    - 按 `delivery-contract.md`「验证 suite」重新归入 lint、build、quick、smoke、release。
+    - 按 [验证 suite](testing-contract.md#验证-suite)重新归入 lint、build、quick、smoke、release。
   - 原 named 分组只写进 `docs/system/testing/`，不写回 manifest。
 - 既有运行时 skip、提前返回或 xfail 在方案中逐个列出处置，经用户确认后落地。
   - 处置为按依赖拆分 test case、移出 suite 或登记 Bug。
@@ -230,6 +238,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 - 本次完成后的配置调整须再次显式调用 `$mdf init migrate`、`$mdf migrate` 或 `$mdf init`。
 
 ### 落地与启用
+
+实施已确认的迁移方案，核验结果后办理启用。
 
 <a id="s5"></a>
 

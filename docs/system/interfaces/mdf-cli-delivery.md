@@ -90,6 +90,8 @@
 
 ### 批量 ID 与 worktree 核验
 
+交付准备时可批量计算 Proposal ID，并在分派前核验角色 worktree。
+
 - `make-id --type proposal --repo <仓库> --slug <子一> --slug <子二>` 支持重复 slug 参数，
   一次只读计算连续编号。
   - 多项返回 `items`，单项返回 `id` 与 `filename`。
@@ -202,7 +204,7 @@
 **playbook pending 与 `--record`**
 
 - release 与真 named 可含 `tests/playbooks/` 下的 playbook。
-  - 归属与格式见 delivery-contract「Playbook」；格式错误返回 `invalid_playbook`，`validate` 记 `playbooks.invalid`。
+  - 归属与格式见 [Playbook](../../../skills/mdf/references/testing-contract.md#playbook)；格式错误返回 `invalid_playbook`，`validate` 记 `playbooks.invalid`。
 - 全部命令通过且所需 suite 有 playbook 时，输出 `operation: verify-pending`，`all_passed: false`。
   - 为每个此类 suite 新建 `.mdf/reports/<时间戳>-<suite>-playbooks/`，写 `pending.json`：
     scope、suite、branch、HEAD、playbook 步骤清单与命令结果；named 另保存 tracked 状态摘要。
@@ -247,6 +249,8 @@
 
 ### 集成与发布恢复
 
+恢复交付时用已保存的角色提交与 Git 发布状态核验进度。
+
 - `delivery roster-join` 在清理前提交 `gates/roster-join.json`，固定各角色最终提交、
   winner 列表及设计指纹。
   - 重复调用核验同一合流后只完成剩余清理。
@@ -256,6 +260,8 @@
   - 源 worktree 已移除时，可从主 worktree 使用 `--source <原分支>`。涉及同名 PR 时显式传 `--pull <id>`。
 
 ### `integrate`
+
+使用 integrate 建立联调通道并在两端收发消息。
 
 ```bash
 python3 skills/mdf/scripts/mdf.py integrate init --repo /path/to/repository

@@ -15,6 +15,8 @@
 
 ## 决策树
 
+按验证范围、报告与失败原因选择后续步骤。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Resolve modules                │
@@ -105,6 +107,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 
 ## 术语与数据结构
 
+以下条款定义选择测试范围、处理失败和记录结果的规则。
+
 ### 范围与 module
 
 本节解析调用上下文，不因退出码或 scope 名称独自推断主链进度。
@@ -138,6 +142,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
   缺失则 `missing_delivery_suite`。
 
 ### 选题与命令
+
+验证 scope 决定选题范围与执行命令。
 
 **smart**
 
@@ -174,7 +180,7 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 - 结果为 `verify-pending`，或恢复已有 pending 时，读取并执行 [Playbook 执行](verify-playbooks.md)。
   - 子流程成功或测试失败均回步骤 4；pending 失效转增量续办，原请求无法恢复时停止，不勾选。
   - 多个 named suite 须全部完成；单个 suite 的 `all_passed` 不代表原请求整体通过。
-- 遵守「测试失败工作流」：框架报告 → 单用例复测 → 修一个复测一个 → 补测受影响 case 并复用其余通过结果。
+- 遵守[测试失败工作流](testing-contract.md#测试失败工作流)：框架报告 → 单用例复测 → 修一个复测一个 → 补测受影响 case 并复用其余通过结果。
 - 📌 本轮命令**无论成败**都进入 4 Record；不在本步内「修到绿才进 4」。
   - 已知 Bug 的精确成员移除与恢复按专门契约执行。其他失败先在 4 保存结果，运行前缺前置则直接停。
 - 判为不可修或请用户决定测试或接口语义前，先查明失败测试的原验收目标。
@@ -192,6 +198,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 - 本 intent 内出现业务改动（实现/测试/验证配置）：提交或还原后回本步评估影响，只补测所需范围并进 4。
 
 ### 记录与完成
+
+验证范围决定需要保存的证据与进度记录。
 
 - branch：无论成败均写入 `changes/unreleased/<slug>/verification-report.json`；
   **report**，非 gate；不含 commit / head；`all_passed:false` 时 CLI 仍失败。

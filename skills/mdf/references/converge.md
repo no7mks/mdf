@@ -8,6 +8,8 @@
 
 ## 决策树
 
+按角色交接情况与验证结果决定能否完成收敛。
+
 ```text
 ┌──────────────────────────────────┐
 │ 1 Dispatch                       │
@@ -59,6 +61,8 @@ CLI：`python3 "$MDF_ROOT/scripts/mdf.py" delivery <action> --repo "$REPO_ROOT"`
 
 ## 术语与数据结构
 
+以下条款界定收敛执行者、前置条件与验收证据。
+
 ### 执行者
 
 converge 的原生任务与 Hub instructions 均以填好的 [公共派工头](dispatch-header.md) 开始。
@@ -109,13 +113,15 @@ local 模式下本 intent **不**询问、执行或委托 `$mdf squash`。
 
 ### Accept（前置勾选 + smart）
 
+执行者核对前置进度并验证合流后的结果。
+
 1. 核对 `objectives.md`：适用的 design / 开发依赖项须为 `[x]`，按 `needs_design` 与 roster 判断。
    release 联调内部委托时，integrate 的最终收口不是本步前置；不按清单位置要求它先勾选。
    未完成的开发依赖继续开发/勾选，不得虚构完成。
 2. 运行 `$mdf verify --scope smart`（涉及 module 的 lint+build+quick +
    本分支相对 start_commit 新增/改动的测试；可加 Agent/Jev 选题）。
 3. ❌ 不得用 verify branch（smoke/release）冒充本步。
-4. 失败时遵守「测试失败工作流」（单用例复测 → 修一个复测一个 → 再继续）。
+4. 失败时遵守[测试失败工作流](testing-contract.md#测试失败工作流)（单用例复测 → 修一个复测一个 → 再继续）。
 5. 可修实现则修并**提交**相关实现/测试路径后按 [增量验证契约](verify-incremental.md) 补测并汇总 smart；改测试/门槛须批准。
 6. 循环直至前置已勾、smart 通过，或阻塞停止。
 
@@ -123,6 +129,8 @@ local 模式下本 intent **不**询问、执行或委托 `$mdf squash`。
 触发硬熔断时仅由主 Agent 按 [挂起与恢复](deliver-policy.md#挂起与恢复) 保留摘要。
 
 ### Tick
+
+收敛通过后在交付账本记录完成状态。
 
 1. 核对 smart 已通过，再将 `objectives.md` 中 converge 项改为 `[x]`。
 2. 提交 objectives（及本步相关已改产物）。
