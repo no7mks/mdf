@@ -11,9 +11,9 @@ from mdf_core.execution.modules import match, path_ignored, source_modules
 from mdf_core.foundation.errors import MDFError
 from mdf_core.inspection.entry_upgrade import MAINTENANCE, denied, entry_verifier, raw, upstream
 from mdf_core.lifecycle.incremental_plan import config_paths, dependents
-from mdf_core.workspace.merge_policy import commit_paths, configured, git, manifest_at, paths, sha
+from mdf_core.workspace.merge_policy import ancestor, commit_paths, configured, git, manifest_at, paths, sha
 from mdf_core.workspace.project_rules import validate_rules
-from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
+from mdf_core.workspace.workflow_policy import integration_branch, is_github_flow, trunk_branch
 
 DEFAULTS = {"enabled": True, "deny_paths": [], "max_files": 5, "max_lines": 150}
 DENY = ("**/AGENTS.md", "**/CLAUDE.md", "**/.agents/**", "**/.claude/**", "**/.kiro/**", "**/.cursor/**",
@@ -65,11 +65,15 @@ def ordinary_source(source):
             and not parse_role_branch(source))
 
 
-def eligible_source(repo, source, head):
+def valid_code_target(repo, policy, head, target):
+    return target == integration_branch(repo, policy) and ancestor(repo, policy, head)
+
+
+def eligible_source(repo, source, head, policy):
     if not source:
         return True
     from mdf_core.workspace.gitutil import branch_details
-    details = branch_details(source, trunk=trunk_branch(repo, head), repo=repo, ref=head)
+    details = branch_details(source, trunk=trunk_branch(repo, policy), repo=repo, ref=head)
     if details["kind"] not in {"fast", "adhoc"} or not ordinary_source(source):
         return False
     from mdf_core.reviewing.context import blob
@@ -94,7 +98,7 @@ def classification(repo, policy, head, fetch, *, source=None):
     manifest = manifest_at(repo, policy)
     config = validate_fast_lane(manifest)
     entry_source = is_entry_upgrade(source) or (source and source == trunk_branch(repo, policy))
-    if not config["enabled"] or (not entry_source and not eligible_source(repo, source, head)):
+    if not config["enabled"] or (not entry_source and not eligible_source(repo, source, head, policy)):
         denied("已禁用快车道或分支有专用交付材料")
     bases = git(repo, "merge-base", "--all", policy, head).stdout.split()
     if len(bases) != 1:
@@ -109,10 +113,15 @@ def classification(repo, policy, head, fetch, *, source=None):
     touched = set(changed)
     history = []
     for commit in commits:
-        actual = set(commit_paths(repo, commit))
+        parents = git(repo, "show", "-s", "--format=%P", commit).stdout.split()
+        actual = set(commit_paths(repo, commit, parents=parents))
         touched.update(actual)
         if actual:
-            history.append((commit, actual))
+            if not parents:
+                denied("独立根提交须走标准流程")
+            # 合回已知 target 时，以引入的 target 快照核算 source 的冲突解决。
+            before = parents[1] if len(parents) == 2 and ancestor(repo, parents[1], policy) else parents[0]
+            history.append((before, commit, actual))
     def forbidden(path):
         return (path in rules or any(ord(c) < 32 for c in path) or PurePosixPath(path).name in MANIFESTS
                 or (path.startswith(".mdf/") and path != ".mdf/evidence.lock")
@@ -122,9 +131,9 @@ def classification(repo, policy, head, fetch, *, source=None):
     if config_paths(touched) or any(forbidden(p) for p in touched):
         denied("历史包含快车道禁区路径")
     revision = None
-    for commit, actual in history:
+    for before, commit, actual in history:
         if actual & MAINTENANCE:
-            revision = verify(commit + "^1", commit, actual)
+            revision = verify(before, commit, actual, final=False)
     if changed & MAINTENANCE:
         revision = verify(base, head, changed)
     code = touched - MAINTENANCE - {".mdf/evidence.lock"}
@@ -170,9 +179,9 @@ def classification(repo, policy, head, fetch, *, source=None):
         if total > config["max_lines"]:
             denied("diff 超过 max_lines")
     check_size(base, head, changed)
-    for commit, actual in history:
+    for before, commit, actual in history:
         if actual - MAINTENANCE:
-            check_size(commit + "^1", commit, actual)
+            check_size(before, commit, actual)
     return {**result, "tier": "code", "modules": dependents(modules, owners), "module": next(iter(owners)),
             "fast_scope_digest": scope_digest(repo, base, head)}
 

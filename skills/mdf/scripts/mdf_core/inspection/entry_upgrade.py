@@ -147,10 +147,16 @@ def entry_verifier(repo, policy, fetch=upstream):
             files = home._host_files(None, revision, source, read_bytes=read)
             return schema, header, lines, files
 
-    def verify(before, head, changed):
+    def verify(before, head, changed, *, final=True):
         header, lines = home.MDF_IGNORE_HEADER, home.MDF_IGNORE_LINES
         revision = "ignore"
-        if changed & home.ENTRY_PATHS:
+        entry_changed = bool(changed & home.ENTRY_PATHS)
+        use_candidate = entry_changed
+        if not entry_changed and ".gitignore" in changed:
+            # 后续单独提交 ignore 时，采用 source 已升级的入口所固定的规则。
+            fork = git(repo, "merge-base", policy, head).stdout.strip()
+            use_candidate = bool(raw(repo, "diff", "--name-only", fork, head, "--", ENTRY))
+        if use_candidate:
             _, candidate = tree_entry(repo, head, ENTRY)
             _, baseline = tree_entry(repo, policy, ENTRY)
             source, revision = literal(candidate, "SOURCE"), literal(candidate, "REVISION")
@@ -178,10 +184,11 @@ def entry_verifier(repo, policy, fetch=upstream):
             for name, data in files.items():
                 if tree_entry(repo, head, f"{home.ENTRY_DIR}/{name}")[1] != data:
                     denied(f"入口模板字节不符：{name}")
-        old_mode, original = tree_entry(repo, before, ".gitignore")
-        mode, actual = tree_entry(repo, head, ".gitignore")
-        expected = home.project_gitignore_text(original.decode(), header=header, lines=lines).encode()
-        if actual != expected or mode != (old_mode or b"100644"):
-            denied(".gitignore 含托管段以外的改动或缺少托管行")
-        return revision
+        if final or ".gitignore" in changed:
+            old_mode, original = tree_entry(repo, before, ".gitignore")
+            mode, actual = tree_entry(repo, head, ".gitignore")
+            expected = home.project_gitignore_text(original.decode(), header=header, lines=lines).encode()
+            if actual != expected or mode != (old_mode or b"100644"):
+                denied(".gitignore 含托管段以外的改动或缺少托管行")
+        return revision if entry_changed else "ignore"
     return verify

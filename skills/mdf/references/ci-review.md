@@ -142,6 +142,7 @@ MDF_LOG_DIR="$CI_ARTIFACT_DIR/mdf-logs" python3 -B "$MDF_ROOT/scripts/mdf.py" au
 - PR mode 使用 before；即使 after 修改了 closeout mode，也按 before 审查本次 push。
   - trivial 路径使用当前 checkout 的项目定义，缺省为 MDF 默认值，见 [dev-pr](dev-pr.md)。
 - 全零 before、缺对象、无法读取策略或平台故障时 needs-review；trunk 历史改写为 violation。
+- Tier 1 的平台合入按固定 source head 重新分级，覆盖普通无账本分支和 `fast/*`。目标须已合回，merge tree 须与受审 tree 一致。
 - verdict 为 pass、violation、needs-review；调用成功不等于通过，CI 须显式检查 result.verdict。
 
 ### 发布 review 与合并

@@ -266,3 +266,71 @@ def test_target_core_must_implement_entry_channel(upstream, tmp_path, monkeypatc
     from mdf_core.lifecycle.delivery_state import locate
     _, ledger = locate(work)
     assert ledger["branch"] == prepared["source"] and ledger["start_commit"] == revision(repo)
+
+
+@pytest.mark.parametrize("has_ignore", [True, False])
+def test_entry_and_versioned_ignore_can_land_in_separate_commits(tmp_path, upstream, has_ignore):
+    repo = github_flow_repo(tmp_path, pr=True)
+    origin, core, fetch = upstream
+    install(repo, core, revision(origin))
+    ignore = repo / ".gitignore"
+    if not has_ignore:
+        ignore.unlink()
+        commit(repo)
+    base = revision(repo)
+    program = core / "scripts/mdf_home.py"
+    program.write_text(program.read_text().replace('"/.mdf/cache/")', '"/.mdf/cache/", "/.mdf/new/")', 1))
+    commit(origin)
+    home.install_entry(repo / home.ENTRY_DIR, home._host_files(core, revision(origin), home.DEFAULT_SOURCE))
+    commit(repo)
+    assert classify(repo, fetch, base) == "standard"
+    original = ignore.read_text() if has_ignore else ""
+    ignore.write_text(home.project_gitignore_text(original, lines=(*home.MDF_IGNORE_LINES, "/.mdf/new/")))
+    commit(repo)
+    assert classify(repo, fetch, base) == "maint"
+
+
+
+def test_managed_ignore_resolution_preserves_target_lines(tmp_path):
+    repo = github_flow_repo(tmp_path, pr=True)
+    ignore = repo / ".gitignore"
+    ignore.unlink()
+    commit(repo)
+    git(repo, "checkout", "-b", "update-ignore")
+    ignore.write_text(home.project_gitignore_text(""))
+    commit(repo)
+    git(repo, "checkout", "master")
+    ignore.write_text("/local-output/\n")
+    commit(repo)
+    target = revision(repo)
+    expected = home.project_gitignore_text(ignore.read_text())
+    git(repo, "checkout", "update-ignore")
+    import subprocess
+    conflict = subprocess.run(["git", "merge", "--no-ff", "--no-commit", target], cwd=repo, capture_output=True)
+    assert conflict.returncode == 1 and revision(repo, "MERGE_HEAD") == target
+    ignore.write_text(expected)
+    commit(repo)
+    assert fast_lane.classify(repo, target, "HEAD")["tier"] == "maint"
+
+
+
+@pytest.mark.parametrize("change_only", [False, True])
+def test_audit_ordinary_platform_merge_with_or_without_change(tmp_path, change_only):
+    from support_delivery import write_change
+    repo = github_flow_repo(tmp_path, pr=True)
+    base = revision(repo)
+    source = "topic/internal"
+    git(repo, "checkout", "-b", source)
+    (repo / "src/internal.py").write_text("# 内部说明\n")
+    if change_only:
+        write_change(repo, source, "internal")
+    commit(repo)
+    head = revision(repo)
+    expected = "standard" if change_only else "code"
+    assert fast_lane.classify(repo, base, head, source=source)["tier"] == expected
+    git(repo, "checkout", "master")
+    git(repo, "merge", "--no-ff", "--no-edit", head)
+    merged = revision(repo)
+    pull = {"id": 1, "url": "https://forge.invalid/pr/1", "state": "merged", "source": source,
+            "target": "master", "head": head, "merge_commit": merged}
+    assert audit(repo, "master", base, merged, {"pull_requests": [pull]})["verdict"] == "pass"

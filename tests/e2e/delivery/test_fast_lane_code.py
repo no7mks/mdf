@@ -284,3 +284,50 @@ def test_local_target_checkout_and_existing_adhoc_identity(tmp_path, python_exe,
     commit(repo)
     assert delivery_kind(repo, "fast/legacy") == "adhoc"
     assert locate(repo)[1]["slug"] == "fast-legacy"
+
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_finish_resumes_after_resolving_target_conflict(python_exe, tmp_path, monkeypatch, shared):
+    repo, remote = github_flow_repo(tmp_path, origin=True, pr=shared)
+    platform = Platform()
+    platform.repo, platform.remote = repo, remote
+    from mdf_core.lifecycle import pull_finish
+    monkeypatch.setattr(pull_finish, "origin", lambda *_: {})
+    monkeypatch.setattr(pull_finish, "Forge", lambda *_: platform)
+    calls = []
+    monkeypatch.setattr(flow, "invoke", fake_reviewer(calls))
+    file = "src/series.py"
+    (repo / file).write_text("# initial\n")
+    commit(repo)
+    git(repo, "push", "origin", "master")
+    work, _ = start(python_exe, repo)
+    (work / file).write_text("# source\n")
+    commit(work, "refactor: 更新说明")
+    finish = ("fast-lane", "finish", "--repo", str(work))
+    if shared:
+        payload(mdf(python_exe, *finish))
+    extra = "".join(f"# target {i}\n" for i in range(180))
+    (repo / file).write_text("# target\n" + extra)
+    commit(repo)
+    git(repo, "push", "origin", "master")
+    assert mdf(python_exe, *finish).returncode != 0
+    target = git(work, "rev-parse", "MERGE_HEAD").stdout.strip()
+    (work / file).write_text("# resolved\n" + extra)
+    git(work, "add", file)
+    git(work, "commit", "--no-edit")
+    manual = git(work, "rev-parse", "HEAD").stdout.strip()
+    parents = git(work, "show", "-s", "--format=%P", manual).stdout.split()
+    assert parents[1] == target
+    if shared:
+        from mdf_core.workspace.squash import receipt_path
+        receipt_path(work, "fast/micro").unlink()
+    assert classify(work, target, manual, source="fast/micro")["tier"] == "code"
+    completed = payload(mdf(python_exe, *finish))
+    assert calls[-1]["head"] == manual == git(work, "rev-parse", "HEAD").stdout.strip()
+    assert git(work, "show", "-s", "--format=%P", "HEAD").stdout.split() == parents
+    assert git(work, "rev-list", "--count", "--no-merges", target + "..HEAD").stdout.strip() == "1"
+    if shared:
+        assert completed["status"] == "waiting_for_merge"
+    else:
+        assert git(repo, "rev-parse", "master").stdout.strip() == completed["result"]["merge_commit"]

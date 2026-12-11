@@ -13,7 +13,7 @@ from mdf_core.foundation.errors import MDFError  # noqa: E402
 from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import validate  # noqa: E402
-from mdf_core.workspace.merge_policy import ancestor, git, sha  # noqa: E402
+from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source  # noqa: E402
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
 
@@ -74,13 +74,12 @@ def run(args):
         proof_file = 'entry-upgrade.json' if entry else 'changelog-sync.json'
         (output / proof_file).write_text(json.dumps(proof, ensure_ascii=False, indent=2) + '\n')
         return 0
-    from mdf_core.inspection.fast_lane import classify, ordinary_source
-    from mdf_core.workspace.workflow_policy import integration_branch
+    from mdf_core.inspection.fast_lane import classify, ordinary_source, valid_code_target
     if args.source and ordinary_source(args.source) and args.head and args.policy_ref:
         result = classify(repo, args.policy_ref, args.head, source=args.source)
         if result["tier"] == "code":
             from mdf_core.reviewing.light_context import light_context, review
-            if (args.target != integration_branch(repo, result["policy_ref"]) or not ancestor(repo, result["policy_ref"], result["head"])
+            if (not valid_code_target(repo, result["policy_ref"], result["head"], args.target)
                     or snapshot(repo) != [result["head"], "", "", ""]):
                 raise MDFError("轻审须绑定干净候选 checkout 与目标分支", code="invalid_review_context")
             report = review(repo, light_context(repo, result), args.backend, output, invoke)

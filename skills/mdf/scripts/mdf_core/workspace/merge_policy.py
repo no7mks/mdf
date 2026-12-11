@@ -94,8 +94,9 @@ def paths(repo, before, after):
     return [p for p in git(repo, "diff", "--no-renames", "--name-only", "-z", before, after).stdout.split("\0") if p]
 
 
-def commit_paths(repo, commit):
-    parents = git(repo, "show", "-s", "--format=%P", commit).stdout.split()
+def commit_paths(repo, commit, *, parents=None):
+    if parents is None:
+        parents = git(repo, "show", "-s", "--format=%P", commit).stdout.split()
     if len(parents) > 2:
         raise MDFError("不支持 octopus merge 的例外判定", code="unknown_merge")
     if len(parents) == 2:

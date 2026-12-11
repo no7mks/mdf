@@ -16,7 +16,7 @@ from mdf_core.workspace.gitutil import (
     add_linked_worktree, current_branch, delivery_kind, ensure_clean, repo_path, require_git_root, sibling_worktree, worktree_map,
 )
 from mdf_core.workspace.merge_policy import ancestor, configured, git, manifest_at, sha
-from mdf_core.workspace.squash import common_dir, inspect, record_analysis
+from mdf_core.workspace.squash import analysis_receipt, common_dir, inspect, record_analysis
 from mdf_core.workspace.workflow_policy import integration_branch, is_github_flow
 
 
@@ -132,6 +132,23 @@ def verification(repo, result, slug, *, source=None):
     return str(report.relative_to(repo))
 
 
+def normalized_target_merge(repo, source, head, policy):
+    parents = git(repo, "show", "-s", "--format=%P", head).stdout.split()
+    if len(parents) != 2 or not ancestor(repo, parents[1], policy) or ancestor(repo, parents[0], parents[1]):
+        return False
+    # finish 在尝试合回 target 前已整理第一父节点。手工解决冲突后保留实际 merge。
+    receipt = analysis_receipt(repo, source)
+    if receipt.get("reason") == "fast-lane" and receipt.get("head") in (parents[0], head):
+        return True
+    # 新 clone 可从已整理的 source 提交重建此判定。
+    bases = git(repo, "merge-base", "--all", *parents).stdout.split()
+    if len(bases) != 1:
+        return False
+    parent_scope = scope_digest(repo, bases[0], parents[0])
+    trailers = git(repo, "show", "-s", "--format=%(trailers:key=MDF-Fast-Scope,valueonly)", parents[0]).stdout.splitlines()
+    return parent_scope in trailers
+
+
 def normalize(repo, source, result, message):
     head = result["head"]
     info = inspect(repo, source)
@@ -152,6 +169,9 @@ def normalize(repo, source, result, message):
         record_analysis(repo, source, head, reason="fast-lane")
         return
     if not info["commits"]:
+        if normalized_target_merge(repo, source, head, result["policy_ref"]):
+            record_analysis(repo, source, head, reason="fast-lane")
+            return
         raise MDFError("已共享或受保护的历史不能改写；请新增规范返工提交或升舱", code="squash_required")
     subject = message or original.partition("\n")[0]
     if not re.fullmatch(r"[a-z]+(?:\([^\r\n()]+\))?!?: \S[^\r\n]*", subject):
