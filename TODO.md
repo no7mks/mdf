@@ -20,10 +20,11 @@
 本节固化演进过程中必须完整保留的四大内核、仓库事实基线与分阶段推进路线。
 
 - 证据契约的实施起点为 `70580640f1fc8684a475ef90d344bca19155b9c3`。
-- Issue #37 的 `smoke` 优化基线为 `ed14540bd6257ff7a5cbeab7479364bbb4028732`。该基线已落地以下能力。
-  - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）。
+- 当前基线为 `7b6c160d1618f88ee45b393537b225dd2cba2a88`（已闭环 `#36`–`#41` 与 `T06`）。该基线已落地以下能力：
+  - 项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）。
   - 静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验。
-  - 受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
+  - 受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、暖纸杂志风离线版本说明模板与跨 Harness 本地 Hub 派发（`worker`）。
+  - `deliver --yolo` 失败排障约束、`smoke` 耗时治理及 `T06` 大体积增量按模块分片审查与跨模块边界汇总。
   - 事实页可按公开契约或架构拓扑校验指纹，模块契约面与私有实现的语义复核规则见[证据契约](skills/mdf/references/repository-contract.md)。
   - CI 模板从 runner pin 或目标提交的薄入口读取 Core 修订。PR 使用目标 SHA，push 使用 before。
 - 同仓 PR 的验证对象为候选提交。快车道以目标侧策略准入；独立轻审在目标 checkout 读取规则，候选 diff 作为数据传入。
@@ -36,7 +37,7 @@
 
 | 阶段 / 梯队 | 任务 | 推进原则 |
 | --- | --- | --- |
-| 第三梯队（深水区契约） | `T08` → `T09` | 先评估 `smoke` 耗时（343.22s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
+| 第三梯队（深水区契约） | `T08` → `T09` | 先评估 `smoke` 耗时（362.78s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
 - 只实现最新唯一契约，不引入旧版兼容层、双轨协议或历史识别分支。
 - 本仓库自身仅使用 `master` 分支开发与提交；全局禁用 `rebase`，异名分支禁用 `ff-only` merge。
@@ -80,7 +81,7 @@
 
 - [ ] 在敲定已推送分支合并契约的前提下，将汇入主干一跳的过程账本与中间合流折叠为干净业务语义提交，并复用同树凭证免重跑。
 - 优先级：第三梯队（深水区契约收尾，严格在 `T08` 之后）；复用 `T08` 的同内容树（`tree` SHA）凭证延续机制。
-- 现状：`cded1b7` 已通过 [squash_state.py](skills/mdf/scripts/mdf_core/lifecycle/squash_state.py) 支持本地线性尾段 squash 后映射流程端点，
+- 现状：`cded1b7` 已通过 [squash_state.py](skills/mdf/scripts/mdf_core/lifecycle/squash_state.py) 支持本地线性尾段 squash 后映射流程端点。
   但本地 `squash` 仍不跨 merge；`pull_finish.py` 强制双亲 merge 保留原 `source head`，使 PR 多轮返工已 push 的过程碎提交仍留在主干可达历史中。
 - 实施范围：
   - 启动时先敲定“已 push 多轮返工 PR 分支”的外部合并契约（如受控平台 Squash Merge，或从目标主线生成同 `tree` 干净候选分支做双亲 Merge）。
