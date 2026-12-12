@@ -39,13 +39,18 @@ def publish(args):
         raise ValueError('平台 head/source/target/state 已变化，重新审查')
     git(repo, 'fetch', 'origin', '--prune')
     policy = sha(repo, 'refs/remotes/origin/' + pull['target'])
-    current = context(repo, ctx['source'], ctx['review_head'], policy, ctx['review_base'], ctx.get('previous_report'))
-    if current['rules_sha256'] != ctx['rules_sha256'] or policy != ctx['policy_ref']:
+    previous = ctx['previous_report']
+    left = previous['review_head'] if previous else ctx['review_base']
+    current = context(repo, ctx['source'], ctx['review_head'], policy, left, previous)
+    if current['context_sha256'] != ctx['context_sha256'] or policy != ctx['policy_ref']:
         raise ValueError('目标分支或适用规则已变化，重新审查和验证')
+    validate(current, report)
     marker = '<!-- MDF review ' + ctx['context_sha256'] + ' -->'
     body = marker + '\nMDF CI review: ' + report['decision'] + '\n'
     decisions = {item['id']: item for item in report['adjudications']}
-    for reviewer in report['reviewers']:
+    for reviewer in [*report['reviewers'], report['boundary_review']]:
+        for missing in reviewer['incomplete']:
+            body += '\n- 待完成：' + missing
         for item in reviewer['findings']:
             verdict = decisions[item['id']]
             body += (f"\n- [{verdict['decision']}] P{item['priority']} {item['path']}:{item['line']}："

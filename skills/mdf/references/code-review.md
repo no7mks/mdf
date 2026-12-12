@@ -4,7 +4,7 @@
 
 同一次审查走同一条链。`--read-only` 跳过修复与返工。没有 `--output` 时不写结论文件，会话里的结论仍要给出。
 
-`检查 worktree → resolve-base → 统计 diff 行数 → 派发 → 审查 → [Repair] → [Record] → 结论 → [文件]`
+`检查 worktree → resolve-base → 冻结范围与分配 → 派发 → 审查 → [Repair] → [Record] → 结论 → [文件]`
 
 拒绝审查、不审查、以及因 subagent、diff 大小或 path 数量停住，都不是合法结果。
 
@@ -19,20 +19,13 @@
 
 ### 派发
 
-按 [Hub](hub.md) 派发。仅 `created=true` 且 `worker_id=native` 时启动一次原生 reviewer。
-外派槽由 owner dispatch/wait、用户 Worker claim。代启外部进程须单独授权。reviewer 使用免日志 Hub。外派等待及 `--yolo` 降级优先于补审。
+按 [分片与边界汇总](code-review-sharding.md) 执行。以 plan.slots 为准，主 Agent 只读摘要，不输出 diff 正文。
 
-有冻结 roster 时按 roster.reviewers 与 review_strategy。close-out 集成增量轮与主链 verify 修绿轮为 1。
-
-没有 roster 时只统计 diff 行数，不输出 diff 正文。
-行数是过滤后 paths 的 `git diff --numstat` 新增与删除之和。
-人数为 `ceil(行数 / 1000)`；行数为 0 且 paths 为空则不派发，结论为 pass。
-paths 非空而行数为 0（含 numstat 的 `-`）时派 1 人，覆盖全部 paths。人数只决定派几个。
-没有 roster 且人数大于 1 时才切开：按 `.mdf/modules.yaml` 的模块归属分组，同模块不拆开。
-其次按目录相近合并或分开。组数少于人数时少派，不拆模块去凑人数。每人只审自己那组，并集必须盖住全部 paths。
-
-人数优先级：人工 feature、有账本 adhoc，以及指定为 1 的增量轮，然后冻结 roster，然后无 roster 的行数。
-有账本但 roster 未冻结则停止。`--read-only` 读不到冻结 roster 时改按行数，不停止。
+- `.mdf/modules.yaml` 决定模块归属。容量保护优先于 roster，按依赖和目录分组，不按行数切。
+- 有账本但 roster 未冻结则停止。独立 against 与只读使用无 roster 计划。
+- 交付按 [Hub](hub.md) 派发。仅 created=true 且 worker_id=native 时启动一次原生 reviewer。
+  外派由 owner dispatch/wait、用户 Worker claim。代启外部进程须单独授权。外派等待及 `--yolo` 降级优先于补审。
+- 只读使用仓外隔离执行器，禁走 Hub。派发前用 review-context --output-file，不让主 Agent 摄入全量 diff。
 
 派不出 subagent（当前已是 subagent、没有工具或环境限制）时，由主 Agent 审查尚未覆盖的 paths。已经是 subagent 的执行者就地审完自己的一组，不再向下派发。不得因派发失败拒绝审查。
 
@@ -100,9 +93,9 @@ paths 非空而行数为 0（含 numstat 的 `-`）时派 1 人，覆盖全部 p
                  └──── 无 --output ──────────────→ [结束；会话结论已给出]
 ```
 
-步骤 2 先运行 `review-prepare --repo <repo> [--against <commit>] [--initial-base <commit>] [--force]`。
+步骤 2 普通交付先运行 `review-prepare --repo <repo> [--against <commit>] [--initial-base <commit>] [--force]`。
 命令返回实际左端点、未审增量、`numstat`、人数与 project rule。默认按 clear commit 比较两端，
-不要求 ancestor；缺记录或规则变化则回到正常范围。绑定父流程的固定补审范围用 `--against <commit> --force`。
+不要求 ancestor；缺记录或规则变化则回到正常范围。父流程补审按分片契约传固定范围。
 `skip_review: true` 时直接进步骤 4，终稿写明无须复审的依据。dirty 仍 load，按实际 worktree 审查，不能跳过。
 
 仅 `--read-only` 或显式 `--against` 再调用 `review-context`，日志在 checkout 外。
@@ -111,7 +104,7 @@ paths 非空而行数为 0（含 numstat 的 `-`）时派 1 人，覆盖全部 p
 ## 工作流（唯一执行契约）
 
 步骤 1–5 是同一条链。审查规则见 [Review 协议](reviewer-protocol.md)，步骤 3–4 细则见 [修复与收口](code-review-repair.md)。派发只在步骤 2。
-外部报告须核对固定范围、rule、冻结份数和覆盖；不符时仅作补充，不凭 CI pass 自动勾选。
+外部报告须核对固定范围、rule、计划份数和覆盖；不符时仅作补充，不凭 CI pass 自动勾选。
 
 交付模式读取 `references/common.md` 与 `references/delivery-contract.md`；涉及 PRP 或 Bug 时读取 `references/object-contract.md`。
 `--read-only` 只核 Git 根并执行「上下文与报告」，不跑交付前置，审查仍走步骤 2。显式 `--against` 只覆盖左端点，不跳过修复。
@@ -138,7 +131,7 @@ close-out 或主链 verify 已将 code-review 退回 `[ ]` 且传入或保存左
 
 ### 上下文与报告
 
-仅 `--read-only` 或显式 `--against` 在步骤 2 调用 `review-context --repo <repo> --against <commit>`。步骤 5 在会话中给出结论。
+仅 `--read-only` 或显式 `--against` 在步骤 2 调用 `review-context --repo <repo> --against <commit> --output-file <ctx>`。步骤 5 在会话中给出结论。
 CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`；日志与报告在 checkout 外。
 步骤 2 按「派发」审完全部 paths。派不出 subagent 时主 Agent 补审。拒绝审查不是结果。
 步骤 5 在 `--read-only` 时用 [独立报告 schema](../assets/templates/against-review-report.schema.json)。`--read-only` 不进入 Repair，也不读「Findings 与裁定」做 owner 裁定。
@@ -165,7 +158,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 已配置时验收每份报告的 rule 来源与指纹，缺失或不一致不得视为完整报告。
   - 未配置时以无项目 rule 核对，无需内容指纹。
 - 步骤 4 与无新改动出口验收前重新加载核对，变化先停止说明并等待确认。
-- 规则变化确认后走首轮：从固定交付基线审到新 review_head，使用冻结 roster.reviewers。
+- 规则变化确认后走首轮：从固定交付基线审到新 review_head，按冻结 roster 重新规划。
   - 不复用旧报告，不沿用原增量范围或修复窗；旧问题清单仍传入作复核上下文。
 
 ### 范围与前置条件
@@ -182,9 +175,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 先确认目标仓库 ready，再用 `review-prepare` 确定本轮范围。
 - 审查人数见「派发」。有账本时读取冻结 roster：
   - 有 `delivery.json` 时用 `delivery status`，否则读 `branch.<owner>.mdf-roster`；有账本但未冻结则停止。
-  - 本轮应派人数在有 roster 时默认同 roster.reviewers。
-  - close-out 集成或主链 verify 修绿产生的增量新一轮为 1，不改冻结 roster。
-  - 无有效上轮记录而走首轮时仍用 roster.reviewers。
+  - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，同受容量保护。
 - 审查记录写在 `changes/unreleased/<slug>/code-review.md`：
   - PR mode 的 release/hotfix 若已准备 `changes/<version>/delivery.json`，本轮使用该版本目录的材料、objectives 和报告。
     PR/MR 合并前可补审修订；不另建 unreleased 副本。候选流程见 [PR](pr.md)。
@@ -198,7 +189,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 步骤 1 按已有记录判定本轮走向：
 
-- 主链 verify 交接优先识别：已有有效上轮终稿与汇总清单，且传入了修复前左端点时，按 1 人增量处理。
+- 主链 verify 交接优先识别：已有有效上轮终稿与汇总清单，且传入了修复前左端点时，按指定单人增量规划。
   - 来源 verify 的草稿仍待修绿时，返回原 verify 修绿；不得提前派审查。
   - 草稿已待复审时固定 review_head；不能因存在新草稿误判为无首轮记录。
   - 未齐报告只补齐同一范围；无有效上轮时补完整首轮，不以 1 人替代冻结 roster。
@@ -210,18 +201,18 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
   - 报告齐后进入修复窗，由步骤 3 复核原 review_head 以来的改动。
 - 修复窗：本轮应派报告已齐，且修复终点尚未与当前代码指纹对齐。
   - 窗内只修复已记录问题，保留原 review_head，不覆盖原报告。
-  - 直接进入 3。不开增量新一轮，不重派 subagent；不提前跑 verify branch。
+  - 直接进入 3。只复核修复窗改动与关联边界，不重派未触及片；不提前跑 verify branch。
   - 本轮若改了实现/测试/验证配置：步骤 4 按调用方边界处理 smart；失败且可修时只回 3。
 - 修复窗在本轮修复已提交、且（若本轮改过实现、测试或验证配置）smart 已通过时关闭。
   - 此后改实现、测试或验证配置才可进入增量新一轮。
-  - 主链 verify 修绿改动由 verify 记录原左端点，开启 1 人增量新一轮，不复用旧修复窗。
+  - 主链 verify 修绿改动由 verify 记录原左端点，开启指定单人增量新一轮，不复用旧修复窗。
 - 无新改动：按步骤 2 的 `skip_review` 决定是否免派发。已有终稿可作为本交付的裁定记录。
 - 增量新一轮：修复窗已关闭（或终稿已在），且其后改了实现、测试或验证配置时进入
   （含 close-out 集成以及主链 verify 修绿后的增量）。
   - 完整上轮：应派份数报告已齐（或已有终稿）、已采纳与未解决问题清单齐全。
   - 操作左端点由 `review-prepare` 选择；close-out 集成用集成前 HEAD（当场记录）。
     pre-gitflow-finish 补审用其执行时返回的原 `before_head`，可从上下文或 CLI 日志恢复。
-    主链 verify 修绿轮人数为 1；其他普通增量仍为冻结 roster.reviewers。
+    主链 verify 修绿轮按指定单人增量规划，普通增量使用冻结策略。
   - 重新固定 review_head 为当前 HEAD，进入 2。
   - 主链 verify 传入其修复前左端点；从已有草稿续办，不从新终稿提交倒推修复前范围。
   - ❌ 不得从 start_commit 重扫已审区间（走首轮时除外）。
@@ -260,8 +251,8 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 各分支前置条件：
 
-- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；使用 1 个 reviewer。
-- adhoc：工作项已勾即可，不要求 converge；使用 1 个 reviewer。
+- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；容量内使用 1 个 reviewer，超限分片。
+- adhoc：工作项已勾即可，不要求 converge；容量内使用 1 个 reviewer，超限分片。
   - 目标取自 delivery.work；重开审查时退勾 code-review 及后续项，成功后仅勾本项。
 - [修复移植](fix-pick.md)：objectives 的 pick 须已勾；按本次 roster 审查。
 - 其他交付进度只认 `objectives.md`：converge 项须已 `[x]`（含 start 对 `has_dev: no` 的预勾）；
@@ -288,28 +279,23 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 派发：
 
-- 步骤 2 按「派发」的人数优先级启动 subagent。指定为 1 的轮次不为冻结 roster 让路。
-  只有没有 roster 且人数大于 1 时才按模块相近度切开，不按行数切。replicate 不按模块拆分。派不出则主 Agent 审，不得停止。
-- `review_strategy` 默认 `replicate`：
-  - 各审查者收到相同的交付 base_commit、本轮左端点、review_head、工作目录、目标、验收、
-    适用设计材料与相关当前事实页。
-  - 均覆盖本轮范围检查正确性、验收覆盖、测试质量、code smell、架构合理性及非必要复杂度。
-  - 不安排分工，不按文件、模块或领域拆分，不共享其他审查者结论。
-- 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制；仍核对相关旧 finding。
-- 多人 `partition` 时 owner 按 design 已有切片或本步切开的范围派工，每人只审自己那片；
-  仍不共享其他审查者结论。
+- 2A 按 `review-packet` 的 plan.slots 逐槽独立盲审。每人只接收本人输入，按需核对相关当前事实页。
+  - standard 的 replicate 每人覆盖本轮范围，不安排分工，不共享其他审查者结论。sharded 每片 1 人，片间互盲。单文件超限在原槽内分窗读完。
+  - 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制；仍核对相关旧 finding。
+- 2B 在全部 2A 回执验真后执行 `review-packet --stage boundary`，按输出决定是否独立审查边界。
+  核对所有 checks 与边界 findings 后才进入修复。
 - 覆盖冻结值与模型：
   - 调用可带 `--review-strategy` / `--code-review-model` 覆盖冻结值，派工前运行 `delivery roster` 写入。
   - roster.models 含 `code-review` 时写入该值，按口语描述现场解析；
-    可多个模型，可分给本轮多名审查者。没有则不提。
+    可多个模型，按计划轮转。没有则不提。
   - ❌ 不得写入其他 intent 的模型。
 - 增量新一轮还必须带上轮已采纳项与未解决项；不能只看新 diff 假装旧问题消失。
-  - close-out 集成增量轮（1 人）只使用该已汇总清单，
+  - close-out 集成增量轮按路由分配已汇总清单，
     不得把上轮多份独立报告交给本轮 reviewer 自行合并。
 - 已记载的当前行为以事实页为回归基线：与本次目标无关的行为变化按问题报告。
 - 每份任务均包含 `modules.md` 的 ignore 条款以及 lint 工具报告；体积上限按实现变更核对。
   - 本地、against 与交付 CI 均将实现变更与 sourceset 求交，再排除 module ignore。
-  - paths 与 diff 同步过滤；未归属实现不进入强制覆盖；文档与交付材料不进 paths。
+  - paths 与 diff 同步过滤；合流以冻结路径为准，其他未归属实现不进入强制覆盖；文档与交付材料不进 paths。
   - 读取 lint 报告，按 `sourceset` 核对全部适用 module 的 `size_limits`；各字段默认 1000/50/70，未归属文件用默认策略。
   - 单文件行数与触及 package 的完整同类成员数分别满足各配置；package 实现/测试不相加。
   - 源代码/package 超限按各触发配置的 `split_percent` 向下取整验收。

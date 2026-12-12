@@ -125,7 +125,8 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 
 - 是否 design 由 start clarify 冻结的 `needs_design` 决定。
 - converge 做 smart 验收。smoke 与 release 可[分别配置 coverage](skills/mdf/references/modules.md)，同一命令同时产出 JUnit XML 与 coverage.json。
-- lint 为独立工具检查阶段；主链 verify 修绿改代码后，做 1 人增量 code-review，按[增量验证契约](skills/mdf/references/verify-incremental.md)补测失败和受影响 case，复用其余通过结果。
+- lint 为独立工具检查阶段；主链 verify 修绿改代码后，按容量做增量 code-review。
+  按[增量验证契约](skills/mdf/references/verify-incremental.md)补测失败和受影响 case，复用其余通过结果。
 - 可选 `pre-finish` hook 在 fact 前执行；仅文档改动继续，其他改动先补审补测。
   - 支持 command / rule，失败仅汇报；配置见 [契约](skills/mdf/references/hooks/pre-gitflow-finish.md)。
 - 一个 feature 对应一个 PRP；`needs_design: yes` 时 design 提交共用底座。
@@ -163,19 +164,18 @@ feature 的起点与合入目标由 workflow 固定：gitflow 为 develop，gith
 ### code-review 与 roster
 
 code-review 支持 feature、bugfix、hotfix、release 和 adhoc。dirty 照常审查；clean 时可以记录 clear commit。
-审查是一条链。有 roster 按 roster 派发。没有 roster 时用总行数定人数，每 1000 行一人。
-切开按模块相近度，不按行数切。派不出则主 Agent 审查。
+审查按净 diff 行数、文本文件数与字节数规划。超限时按模块和目录分片，独立核对关联边界。
 执行方式见 [code-review](skills/mdf/references/code-review.md)；以下 roster 规则仅用于交付模式。
 
 - `$mdf code-review --against <commit>`：覆盖左端点，与当前 HEAD 比较（仍须 clean）。
 - `$mdf code-review --read-only`：跳过修复与返工。`--output <path>`：把结论再写入文件；没有则只在会话中给出结论。
 - 普通无账本 branch 可直接执行 `$mdf code-review`，完成 lint、按无 roster 规则派发并修复，不自动收口。
 - 手动创建的 `feature/*` 等专用 branch 仍检查对应交付材料，不因缺账本转为 adhoc。
-- 首轮按冻结的 roster.reviewers 个 subagent 覆盖起点到当轮 tip。
+- 首轮使用冻结策略规划，按[分片契约](skills/mdf/references/code-review-sharding.md)派发。
 - 后续增量只审相对上轮闭环 tip 以来的改动，并复核上轮问题；裁定收口时洗成无
   commit 的 `code-review.md` 终稿。
 - 强制覆盖仅为 sourceset 内实现变更；文档可读不进覆盖清单。
-- 默认每人全范围（replicate），也可切片审查（partition）。
+- 容量内默认每人全范围（replicate），也可切片审查（partition）。
 - 主 Agent 汇总裁定、修复并复核。
 - reviewer 严格只读，返回静态证据；main Agent 汇总去重后构建并运行 failing test。
   - main Agent 将有效复现纳入合适的现有或新建 suite，验证修复前失败、修复后通过。
@@ -236,7 +236,7 @@ github-flow support hotfix 始终用此流程，包括项目启用 PR mode 时�
   不自动 abort、reset、stash 或 Commit 他人的工作；无关脏分支不阻断。
 - 集成产生新提交后：
   - 仅非本交付 `docs/` 增量则跳过 code-review 与所需 suite。
-  - 否则走 1 人增量新一轮 code-review 与所需 suite，再继续收口。
+  - 否则走定向增量新一轮 code-review 与所需 suite，再继续收口。
 - release/hotfix 的 publish 创建带本版内容的 annotated tag 并推送。
   - Gitflow 在 merge/pr 后发布实际 merge commit。github-flow release 在集成前发布固定候选，support hotfix 在 merge 后发布实际 merge commit。
   - close-out 核验远端合入与 tag；Gitflow local 只回合本地 develop，PR mode 回合 origin/develop 后再集成本地 develop。
@@ -370,6 +370,6 @@ feature/bugfix/release/hotfix 分支、master/main/develop/planning 与内部角
 
 - slug 由 Agent 自定；直接生成七项 objectives，不另确认目标文本或 roster，不绑定 PRP。
 - 主线：`工作 → lint → code-review → verify smart → fact audit/update → catch-up → consolidate → merge/pr → close-out`。
-- 工作可由 Agent 完成并勾选；code-review 使用 1 个 reviewer，smart 成败均留存 report。
+- 工作可由 Agent 完成并勾选；code-review 默认单人，超限分片，smart 成败均留存 report。
 - merge 先集成 target 并验收增量，再 no-ff 合入；close-out 核验后删除源分支和临时 worktree。local adhoc 不 push。
 - `$mdf next` 单步续办；已有 adhoc 上的 `$mdf deliver` 持续推进剩余阶段。

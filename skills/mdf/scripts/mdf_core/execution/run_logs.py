@@ -116,7 +116,7 @@ def _is_real_dir(path: Path) -> bool:
 
 
 def _log_candidates(argv):
-    standalone = bool(argv and (argv[0] == "fact-audit-report-check" or (
+    standalone = bool(argv and (argv[0] in {"fact-audit-report-check", "review-packet", "review-report-check"} or (
         argv[0] in {"review-context", "fact-audit"} and any(
             token.split("=", 1)[0] == "--against" for token in argv))))
     hint = None if standalone else _repo_hint(argv)

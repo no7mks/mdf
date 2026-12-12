@@ -1,7 +1,7 @@
 """merge/pr 内部的 target 合回与 incremental-integration 循环。"""
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.lifecycle.delivery_state import locate, read_json, write_json
-from mdf_core.lifecycle.incremental_plan import build_plan
+from mdf_core.lifecycle.incremental_plan import build_plan, plan_integration_review
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root, git_in_progress_head
 from mdf_core.workspace.merge_policy import git, sha, ancestor, configured_delivery
 from mdf_core.workspace.squash import common_dir
@@ -77,6 +77,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
             head = sha(repo, "HEAD")
     require_current_head(repo, source, head)
     plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=head)
+    plan_integration_review(repo, plan, data)
     require_current_head(repo, source, head)
     changed = any(plan[key]["action"] != "skip" for key in ("review", "verify", "fact"))
     changed = changed or (not frozen and bool(git(repo, "diff", "--name-only", state["base"], head).stdout.strip()))

@@ -166,14 +166,25 @@ def build_parser() -> argparse.ArgumentParser:
         review_context.add_argument(f"--{name}")
     review_context.add_argument("--review-base")
     review_context.add_argument("--previous-report")
+    review_context.add_argument("--output-file")
     review_context.set_defaults(func=command_context)
 
     from mdf_core.reviewing.prepare import command_review_prepare, command_review_record
     review_prepare = subparsers.add_parser("review-prepare")
-    review_prepare.add_argument("--repo", required=True)
-    review_prepare.add_argument("--against")
-    review_prepare.add_argument("--initial-base")
-    review_prepare.add_argument("--force", action="store_true", help="使用正常审查范围，不跳过 reviewer")
+    from mdf_core.reviewing.local_context import command_packet
+    packet = subparsers.add_parser("review-packet")
+    for review_parser in (review_prepare, packet):
+        review_parser.add_argument("--repo", required=True)
+        review_parser.add_argument("--against")
+        review_parser.add_argument("--initial-base")
+        review_parser.add_argument("--force", action="store_true")
+        review_parser.add_argument("--single-incremental", action="store_true")
+        review_parser.add_argument("--no-capacity-guard", action="store_true")
+        review_parser.add_argument("--paths-file")
+    packet.add_argument("--context-file")
+    packet.add_argument("--output-dir", required=True)
+    packet.add_argument("--stage", choices=("shards", "boundary"), default="shards")
+    packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 
     review_record = subparsers.add_parser("review-record")
@@ -181,6 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
         review_record.add_argument(f"--{name}", required=True)
     review_record.add_argument("--initial-base")
     review_record.add_argument("--failed", action="store_true", help="阻断项使同内容的旧 clear 失效")
+    review_record.add_argument("--run-dir")
     review_record.set_defaults(func=command_review_record)
 
     from mdf_core.lifecycle.incremental_plan import command_incremental_plan

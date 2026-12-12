@@ -43,43 +43,7 @@
     "findings": {
       "type": "array",
       "items": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
-          },
-          "line": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "priority": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 3
-          },
-          "trigger": {
-            "type": "string"
-          },
-          "impact": {
-            "type": "string"
-          },
-          "evidence": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "path",
-          "line",
-          "priority",
-          "trigger",
-          "impact",
-          "evidence"
-        ],
-        "additionalProperties": false
+        "$ref": "#/$defs/finding"
       }
     },
     "against": {
@@ -87,6 +51,23 @@
     },
     "head": {
       "type": "string"
+    },
+    "boundary_review": {
+      "$ref": "#/$defs/boundary_review"
+    },
+    "plan_mode": {
+      "type": "string",
+      "enum": [
+        "skip",
+        "standard",
+        "sharded"
+      ]
+    },
+    "shard_reports": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/reviewer"
+      }
     }
   },
   "required": [
@@ -99,7 +80,185 @@
     "paths",
     "findings",
     "against",
-    "head"
+    "head",
+    "boundary_review",
+    "plan_mode",
+    "shard_reports"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "priority": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "trigger": {
+          "type": "string"
+        },
+        "impact": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "line",
+        "priority",
+        "trigger",
+        "impact",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "reviewer": {
+      "type": "object",
+      "properties": {
+        "slot_id": {
+          "type": "string"
+        },
+        "shard_id": {
+          "type": "string"
+        },
+        "rules_sha256": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        },
+        "handoff_digest": {
+          "type": "object",
+          "properties": {
+            "exported_changes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "boundary_hints": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "exported_changes",
+            "boundary_hints"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "slot_id",
+        "shard_id",
+        "rules_sha256",
+        "paths",
+        "incomplete",
+        "findings",
+        "handoff_digest"
+      ],
+      "additionalProperties": false
+    },
+    "boundary_review": {
+      "type": "object",
+      "properties": {
+        "executed": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string",
+          "enum": [
+            "boundary"
+          ]
+        },
+        "rules_sha256": {
+          "type": "string"
+        },
+        "independence_degraded": {
+          "type": "boolean"
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "boundary_id": {
+                "type": "string"
+              },
+              "result": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "finding",
+                  "not_applicable"
+                ]
+              },
+              "evidence": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "boundary_id",
+              "result",
+              "evidence"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "incomplete": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/finding"
+          }
+        }
+      },
+      "required": [
+        "executed",
+        "id",
+        "rules_sha256",
+        "independence_degraded",
+        "checks",
+        "incomplete",
+        "findings"
+      ],
+      "additionalProperties": false
+    }
+  }
 }

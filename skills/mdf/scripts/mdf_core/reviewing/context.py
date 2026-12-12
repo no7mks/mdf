@@ -5,6 +5,7 @@ import re
 from pathlib import Path, PurePosixPath
 
 from mdf_core.reviewing.scope import review_changes
+from .planning import freeze
 from mdf_core.execution.modules import source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.textutil import stable_semver
@@ -66,13 +67,29 @@ def effective_rules(repo, policy_ref, head):
     agents = blob(repo, policy_ref, "AGENTS.md", required=False)
     protocol = (Path(__file__).resolve().parents[3] / "references/reviewer-protocol.md").read_text(encoding="utf-8")
     scope_config, scope_raw = source_modules(repo, head)
-    return {"mdf": protocol, "project": project, "agents": agents,
-            "modules": blob(repo, policy_ref, ".mdf/modules.yaml", required=False),
-            "scope": {"modules": scope_raw}}, scope_config
+    return {"mdf": protocol, "project": project, "agents": agents, "modules": scope_raw}, scope_config
+
+
+def replay(repo, previous):
+    """按时间顺序从 Git 重建每一轮，历史数组只存报告，不接受外部计划。"""
+    from .report import validate, require
+    prior = plan = None
+    try:
+        history = previous['history']
+        for i, raw in enumerate([*history, previous]):
+            report = dict(raw, history=history[:i])
+            base = prior['review_head'] if prior else report['review_base']
+            ctx = context(repo, report['source'], report['review_head'], report['policy_ref'], base, prior, _prior=plan)
+            validate(ctx, report)
+            require(report['decision'] in {'pass', 'changes_requested'}, '上轮未完整验收')
+            prior, plan = report, ctx['review_plan']
+    except (MDFError, KeyError, TypeError, ValueError) as exc:
+        raise MDFError(f"上轮报告不完整或与固定上下文不符：{exc}", code="invalid_previous_review") from exc
+    return plan
 
 
 def context(repo, source=None, head=None, policy_ref=None, review_base=None, previous=None,
-            *, against=None):
+            *, against=None, _prior=None):
     if against is not None:
         if not against or any(value is not None for value in (source, head, policy_ref, review_base, previous)):
             raise MDFError('against 不能混用交付或增量参数', code='invalid_arguments')
@@ -149,7 +166,8 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
     if review_base and left != base and previous is None:
         raise MDFError("增量复核需要 --previous-report", code="missing_previous_review")
     rules, scope_config = effective_rules(repo, policy_ref, head)
-    review_paths, review_diff = review_changes(repo, left, head, scope_config)
+    prior_plan = None
+    rules_changed = False
     target_paths, target_diff = review_changes(repo, merge_base, policy_ref, scope_config)
     artifacts, incomplete = {}, []
     for name in ("objectives.md", "code-review.md", "verification-report.json", "fact-audit.md", "CHANGE.md"):
@@ -181,11 +199,12 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
         if (previous.get("review_head") != left or previous.get("source") != source
                 or previous.get("delivery_base") != base):
             raise MDFError("上轮报告与增量左端点不符", code="invalid_previous_review")
-        if (previous.get("rules_sha256") != rules_fingerprint(rules) or previous.get("incomplete")
-                or previous.get("decision") not in {"pass", "changes_requested"}
-                or len(previous.get("reviewers", [])) != roster["reviewers"]
-                or any(r.get("incomplete") for r in previous.get("reviewers", []))):
-            raise MDFError("上轮规则已变化或报告不完整；需要完整首轮审查", code="invalid_previous_review")
+        prior_plan = _prior or replay(repo, previous)
+        if previous['rules_sha256'] != rules_fingerprint(rules):
+            rules_changed = True
+            left = base
+    review = freeze(repo, left, head, scope_config, rules, roster=roster, single=bool(previous and not rules_changed and previous["decision"] == "changes_requested"),
+                    previous=previous, prior_plan=prior_plan, rules_changed=rules_changed)
     from mdf_core.workspace.workflow_policy import target_for
     from mdf_core.workspace.workflow_policy import integration_branch
     delivery_target = integration_branch(repo) if publication else target_for(repo, source, data=delivery)
@@ -194,10 +213,9 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
               "scope": "delivery", "merge_base": merge_base,
               "target_paths": target_paths,
               "target_diff": target_diff,
-              "round": "incremental" if previous is not None else "initial", "roster": roster,
+              "round": "incremental" if previous and not rules_changed else "initial", "roster": roster,
               "rules": rules, "rules_sha256": rules_fingerprint(rules), "artifacts": artifacts,
-              "paths": review_paths,
-              "diff": review_diff,
+              **review,
               "incomplete": incomplete, "previous_report": previous,
               "target": delivery_target}
     if publication:
@@ -210,5 +228,13 @@ def command_context(args):
     repo = repo_path(args.repo)
     require_git_root(repo)
     previous = read_json(Path(args.previous_report)) if args.previous_report else None
-    emit({"ok": True, "result": context(repo, args.source, args.head, args.policy_ref, args.review_base, previous,
-                                       against=args.against)})
+    result = context(repo, args.source, args.head, args.policy_ref, args.review_base, previous, against=args.against)
+    if args.output_file:
+        from .local_context import destination, write
+        output = destination(repo, args.output_file, readonly=bool(args.against))
+        output.parent.mkdir(parents=True, exist_ok=True)
+        write(output, result)
+        plan = result['review_plan']
+        result = dict(output_file=str(output), context_sha256=result['context_sha256'], plan_sha256=plan['plan_sha256'],
+                      mode=plan['mode'], size=plan['size'])
+    emit({"ok": True, "result": result})

@@ -107,7 +107,8 @@ def test_same_module_on_disjoint_files_is_a_module_interface_interaction(python_
     result = plan(python_exe, work)
     assert result["review"]["action"] == "focused" and result["review"]["reasons"] == ["upstream_code", "module_interaction"]
     assert result["review"]["paths"] == ["src/other.py"]
-    assert result["review"]["interaction"] == {"files": [], "modules": ["default"], "branch_paths": ["src/own.py"]}
+    assert result["review"]["interaction"] == {"files": [], "modules": ["default"], "branch_paths": ["src/own.py"],
+                                                  "unknown_merges": [], "upstream": ["src/other.py"]}
 
 
 def test_depends_on_between_modules_is_an_interaction_in_either_direction(python_exe, tmp_path):

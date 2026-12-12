@@ -142,10 +142,10 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None):
                                       ("rules_or_contract_changed", contract)) if hit]
     review = {"action": "skip" if not reasons else "focused", "reasons": reasons, "diff_range": f"{base}..{head}",
               "paths": sorted(set(own_code) | set(up_code) | set(res_code) | set(shared) | set(module_files)),
-              "interaction": {"files": shared, "modules": interaction_modules,
+              "interaction": {"files": shared, "modules": interaction_modules, "unknown_merges": unknown, "upstream": up_code,
                               "branch_paths": sorted(p for p in branch_code if set(config.modules_for_paths(repo, [p]))
                                                      & set(interaction_modules))},
-              "unknown_merges": unknown}
+              "unknown_merges": unknown, "own_commits": own, "incoming_commits": sorted(incoming), "merges": merges}
     own_config, up_config = config_paths(own_paths | set(resolution)), config_paths(up_paths)
     upstream_and_branch = bool(up_code or up_config) and bool(branch_code or config_paths(branch_paths))
     config_hit = bool(own_config or up_config)
@@ -187,3 +187,14 @@ def command_incremental_plan(args):
         if path.is_file():
             base = read_json(path)["base"]
     emit({"ok": True, "operation": "incremental-integration-plan", "result": build_plan(repo, root, data, base)})
+
+def plan_integration_review(repo, plan, data):
+    """仅按本轮 review 范围分配；不把 clear 或交付起点替换成合流左端点。"""
+    if plan["review"]["action"] != "skip":
+        from mdf_core.reviewing.context import effective_rules
+        from mdf_core.reviewing.planning import freeze
+        rules, config = effective_rules(repo, plan["head"], plan["head"])
+        ctx = freeze(repo, plan["base"], plan["head"], config, rules, roster=data["roster"],
+                     single=True, frozen=plan["review"])
+        plan["review_plan"] = ctx["review_plan"]
+    return plan

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from conftest import skill_dir
 from support_delivery import git, local_repo, payload
-from support_hub import CLI, hub, inputs, report
+from support_hub import replicated, CLI, hub, inputs, report
 
 
 @contextmanager
@@ -22,8 +22,7 @@ def owner(repo, instruction, *, native=False):
     rules = (refs / "hub.md").read_text()
     source = repo / "src/service.py"
     source.write_text(source.read_text().replace("    return True", '    """返回服务健康状态。"""\n    return True'))
-    task_input = inputs(repo, patch=git(repo, "diff", "HEAD").stdout, instructions="只读审查 src/service.py 的 docstring 改动并交卷。",
-                        reviewers=1 if native else 2)
+    task_input = inputs(repo, instructions="只读审查 src/service.py 的 docstring 改动并交卷。")
     # 记录 owner 及其 adapter 的实际 Hub argv；用户 Worker 仍走原 CLI。
     cli = repo.parent / "owner_mdf.py"
     cli.write_text("import json, os, sys\n"
@@ -62,7 +61,7 @@ def calls(repo):
 
 
 def test_external_owner_waits_for_user_workers(tmp_path, monkeypatch):
-    repo = local_repo(tmp_path)
+    repo = replicated(tmp_path)
     cmd = [sys.executable, CLI, "hub", "claim", "--repo", str(repo), "--role", "reviewer-2", "--worker-id", "w2", "--wait", "--timeout", "240"]
     worker = subprocess.Popen(cmd, stdout=subprocess.PIPE)
     try:

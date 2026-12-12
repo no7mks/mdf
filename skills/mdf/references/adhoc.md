@@ -160,7 +160,7 @@ objectives 的固定七项止于 consolidate，须同序、完整，已勾项形
   - 不改用 branch 或 smoke；CLI 成败均保存 `verification-report.json`，`scope: smart`。
   - 通过且必要增量复审完成后自勾 verify smart 并提交；失败读取报告，可修复则按下条返工，外部阻塞则交接。
   - 验证期间改动实现、测试或验证配置时，退勾 code-review 及后续项。
-    由 verify 的主链小 loop 在修绿后做 1 人增量复审；必要时再验。
+    由 verify 的主链小 loop 在修绿后按[容量契约](code-review-sharding.md)做定向增量复审；必要时再验。
   - code-review 内部 smart 不勾主链 verify smart；审查后仍须执行独立的本项。
 - fact audit/update 在 verify smart 已勾后执行。
   - 可选 hook 每次交付只执行一次，失败也不重跑。执行状态不明时先读 CLI 日志，仍不明则询问。

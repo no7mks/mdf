@@ -9,11 +9,11 @@ from pathlib import Path
 import pytest
 
 from support_delivery import git, local_repo, payload
-from support_hub import CLI, auth, delivery, hub, ids, inputs, invoke, report, route, sha, take
+from support_hub import replicated, CLI, auth, delivery, hub, ids, inputs, invoke, report, route, sha, take
 
 
 def test_idle_exact_slot_and_no_logs(tmp_path, monkeypatch):
-    repo = local_repo(tmp_path)
+    repo = replicated(tmp_path)
     monkeypatch.setenv("MDF_LOG_DIR", str(repo / ".mdf/logs"))
     cmd = [sys.executable, CLI, "hub", "claim", "--repo", str(repo), "--wait", "--timeout"]
     idle = subprocess.run([*cmd, ".1", "--worker-id", "idle", "--role", "qa"], capture_output=True)
@@ -35,11 +35,11 @@ def test_idle_exact_slot_and_no_logs(tmp_path, monkeypatch):
         assert hub(repo, "heartbeat", *auth(task)) == "active"
         payload(report(repo, task, monkeypatch))
         hub(repo, "release", *ids(task))
-        second = route(repo, "--external", "reviewer", slot="reviewer-2", patch="different")
+        second = route(repo, "--external", "reviewer", slot="reviewer-2")
         assert not invoke(repo, "claim", "--role", "reviewer", "--worker-id", "exact").stdout
         other = json.loads(listeners[0].communicate(timeout=6)[0])["result"]
         assert other["shared"]["task_id"] == second["task_id"]
-        assert other["shared"]["payload"]["patch"] == "different"
+        assert other["shared"]["payload"]["packet"]["slot"]["slot_id"] == "r2"
     finally:
         for process in listeners:
             if process.poll() is None:
@@ -154,7 +154,10 @@ def test_retry_claim_uses_only_current_attempt_decision(tmp_path, monkeypatch):
     retry = hub(repo, "claim", *claim_args)["shared"]
     assert retry["task_id"] == grant["task_id"] and retry["attempt"] == 2
     assert retry["payload"]["instructions"] == instructions
-    assert retry["payload"]["decision"] == second and "!sudo" not in json.dumps(retry["payload"])
+    assert retry["payload"]["decision"] == second
+    assert first not in json.dumps(retry["payload"], ensure_ascii=False)
+    assert retry["payload"]["packet"] == grant["payload"]["packet"]
+    assert "!sudo" not in json.dumps({k: v for k, v in retry["payload"].items() if k != "packet"})
 
 
 def test_atomic_publication_recovery(tmp_path, monkeypatch):
@@ -194,7 +197,7 @@ def test_atomic_publication_recovery(tmp_path, monkeypatch):
 
 def test_wait_partial_gc_and_staging(tmp_path, monkeypatch):
     from mdf_core.hub import operations
-    repo = local_repo(tmp_path)
+    repo = replicated(tmp_path)
     one = route(repo)
     two = route(repo, slot="reviewer-2")
     directory = repo / ".mdf/tmp/hub/tasks" / one["task_id"]
@@ -273,7 +276,7 @@ def test_preflight_failure_after_concurrent_cancellation(tmp_path, monkeypatch):
 
 def test_wait_renew_only_expired_members(tmp_path):
     from mdf_core.hub.store import transaction, hub_root
-    repo = local_repo(tmp_path)
+    repo = replicated(tmp_path)
     active = route(repo)["task_id"]
     expiring = route(repo, slot="reviewer-2")["task_id"]
     deadline = time.time() + 100
@@ -392,7 +395,7 @@ def test_concurrent_gc_removes_expired_task_once(tmp_path):
 
 
 def test_two_external_reviewers_wait_for_late_worker_keeps_attempt(tmp_path, monkeypatch):
-    repo = local_repo(tmp_path)
+    repo = replicated(tmp_path)
     claim_cmd = [sys.executable, CLI, "hub", "claim", "--repo", str(repo), "--wait", "--timeout", "10"]
     wait_cmd = [sys.executable, CLI, "hub", "wait", "--repo", str(repo), "--timeout", "10"]
     worker_two = subprocess.Popen([*claim_cmd, "--worker-id", "w2", "--role", "reviewer-2"], stdout=subprocess.PIPE)

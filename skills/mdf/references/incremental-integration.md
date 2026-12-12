@@ -36,7 +36,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 
 ## 增量验收
 
-- incr-cr 按 plan 的 review.paths 派 1 名独立 reviewer，审查本轮改动与冲突修复，复核未解决项。
+- incr-cr 将 plan.review 原样传给[分片规划](code-review-sharding.md)的 `--paths-file`，审查本轮改动与冲突修复，复核未解决项。
   主 Agent 汇总并复核修复，按 [code-review](code-review.md) 的增量规则追加结论。
 - verify smart 按 verify.paths 与 modules 选择目标用例；命令明确传入 `--test`。
   quick 足以覆盖时记录覆盖依据；验证报告写到 `incremental-integration-verification-report.json`。

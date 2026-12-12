@@ -11,6 +11,8 @@ def test_release_integrates_main_in_same_worktree(python_exe, tmp_path, monkeypa
     commit(work)
     published = publish_release(python_exe, work)
     (repo / "src/service.py").write_text("main_change = True\n")
+    (repo / "ci.sh").write_text("echo ok\n")
+    (repo / "uv.lock").write_text("version = 1\n")
     commit(repo)
     git(repo, "push", "origin", "main")
     blocked = error_of(mdf(python_exe, "pr", "--repo", str(work)))
@@ -19,6 +21,14 @@ def test_release_integrates_main_in_same_worktree(python_exe, tmp_path, monkeypa
     pending = payload(mdf(python_exe, "incremental-integration", "--repo", str(work)))
     assert not pending["completed"] and not pending["incr_consolidate"]
     assert pending["plan"]["verify"]["action"] == "smart"
+    review = pending["plan"]["review"]
+    plan = pending["plan"]["review_plan"]
+    assert plan["integration"] == review and plan["single_incremental"]
+    assert {"ci.sh", "uv.lock"} <= {p for slot in plan["slots"] if "_unowned" in slot["buckets"] for p in slot["paths"]}
+    frozen = tmp_path / "review.json"
+    frozen.write_text(json.dumps(review))
+    rebuilt = payload(mdf(python_exe, "review-prepare", "--repo", str(work), "--paths-file", str(frozen)))["result"]
+    assert rebuilt["plan"] == plan
     assert not git(repo, "branch", "--list", "codex/integrate/*").stdout.strip()
     report = "changes/unreleased/1.3.0/incremental-integration-verification-report.json"
     payload(mdf(python_exe, "verify", "--repo", str(work), "--scope", "smart", "--paths", "src/service.py",

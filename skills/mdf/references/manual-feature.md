@@ -68,7 +68,7 @@ PR mode 前置全勾后按 [PR 恢复路由](pr.md#恢复路由与返工上下�
   - 用户可要求 Agent 介入实现与测试；介入不代表人工工作已完成。
   - next / deliver 先恢复未完成的 start 步骤 5；完成后人工工作未勾才交接给用户，不代勾或越过。
   - 用户显式勾选后，由 next 单步续办或 deliver 串联剩余阶段。
-- code-review 用 1 个 reviewer；前置为人工工作已勾，不要求 converge。
+- code-review 默认 1 个 reviewer，超限按[容量契约](code-review-sharding.md)分片。前置为人工工作已勾，不要求 converge。
 - verify smoke 执行 feature 的 branch 验证（lint/build/quick/smoke），
   写入 `verification-report.json`；通过且必要增量复审完成后自勾 verify smoke。
 - fact update 直接对齐当前事实，沿用其内部审阅与验证，通过后自勾 fact update。

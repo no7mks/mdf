@@ -270,7 +270,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 选型含语义 decision 时按上方 confidence 策略评分；objectives 已明确的确定性选型直接查表。
 
 - Execute 已打开 verify 小 loop 时，先恢复其原 scope/选题与待修绿/待复审状态，完成后才返回 Select。
-- 不因 code-review 退勾提前选择该 intent；原 verify 负责先修绿再派 1 人增量审查。
+- 不因 code-review 退勾提前选择该 intent；原 verify 负责先修绿再按[容量契约](code-review-sharding.md)派增量审查。
 - 恢复使用已有调用栈、objectives 续办备注或草稿，不新增 gate；无法恢复原范围时停止报告。
 - PR 已提交但尚未完成收口时，即使 objectives 全勾，也按 PR 恢复路由续办，不进入完成报告。
 - PR 返工上下文优先于普通选择表；每次仍先核当前 until，再补齐该父流程的未完成子步骤。

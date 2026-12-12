@@ -68,7 +68,8 @@
 | GitHub/GitLab CI 和发布示例 | approve/merge policy、平台写身份、通知和 artifact |
 
 - Python3、Git、MDF 为必需依赖；平台采集另需已登录的 gh/glab。
-- LLM 工具执行发生在 runner；模型推理使用所选服务，不要求原生平台 reviewer。
+- LLM 工具在 runner 执行。模型由 runner 上的 Codex 或 Cursor CLI 配置决定。
+  - roster 的模型描述只随审查包传递。CI 不将描述转换为 `--model` 参数。
 - `MDF_ROOT` 是 runner 临时目录里按固定修订取出的 `skills/mdf`。
   省略 runner pin `MDF_REVISION` 时，PR 读取目标 SHA 的薄入口，push 读取 before 的薄入口。
   首次安装或全零 before 需要 runner pin；按提示设置受信 SHA 后重试。
@@ -85,10 +86,10 @@
 ```bash
 MDF_LOG_DIR="$CI_ARTIFACT_DIR/mdf-logs" python3 -B "$MDF_ROOT/scripts/mdf.py" review-context \
   --repo "$REPO_ROOT" --source feature/example --head "$HEAD_SHA" \
-  --policy-ref "$TARGET_SHA" > "$CI_ARTIFACT_DIR/context-output.json"
+  --policy-ref "$TARGET_SHA" --output-file "$CI_ARTIFACT_DIR/context.json"
 ```
 
-- CLI 返回 result；报告校验接受该 result 内容保存为 context.json，不接受整个 envelope。
+- CLI 落盘完整 context.json，stdout 只返回摘要。报告校验读取文件，不接受 envelope。
 - source 决定交付目录；release/hotfix 同时识别已归档版本目录。
 - codex/backmerge/<version> 使用 annotated 发布 tag 和首次回合双亲定位固定 base/M，复用 M 中的交付证据与 roster。
 - delivery_base 来自已提交的 delivery.json；release 来自 policy_ref 所指 manifest 的上一正式版本 tag。
@@ -110,9 +111,10 @@ python3 -B "$MDF_ROOT/assets/ci/review.py" \
 ```
 
 - 项目先运行 lint/tests，保存完整报告；CI checkout 固定在 review_head。
-- controller 保存完整 context.json，按 roster 分别启动独立 reviewer。
-  - 多人 partition 时，仅按派工切片裁剪传给各 reviewer 的 paths 与 diff。保留完整 previous_report 和原 context_sha256。
-- CI owner 接收完整 context 和全部独立报告，按静态证据逐项裁定，需要复现或修复时交回开发侧。
+- controller 依[分片计划](code-review-sharding.md)逐片验收 2A，再独立执行适用的 2B，按页合并 checks。
+  每槽只接收本片证据与路由旧项。增量从已验收报告的 history 逐轮回放，不按位置匹配。
+- CI Owner 仅接收身份、计划摘要、findings 和命中片段。controller 将裁定与原始回执装配为 report.json。
+- publish.py 重建 context，比对 context_sha256 并复验报告后才允许写平台。边界项与片内项同等发布。
 - controller 校验最终报告，保存 checked.json；非 pass 退出非零，保留全部日志。
 
 - backend 可选 codex 或 cursor；Cursor 使用 agent 的 ask print mode，Codex 使用 read-only exec。

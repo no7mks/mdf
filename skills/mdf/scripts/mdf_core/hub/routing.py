@@ -25,12 +25,19 @@ def workers(root, delivery=None):
 
 
 def same_round(a, b):
-    return all(a[k] == b[k] for k in ("instance", "delivery_slug", "kind", "round")) and (
+    related = a["kind"] == b["kind"] or a["role"] == b["role"] == "reviewer"
+    return related and all(a[k] == b[k] for k in ("instance", "delivery_slug", "round")) and (
         a["local"]["identity"] == b["local"]["identity"])
 
 
 def records(state):
     return [*state["active"].values(), *state["history"].values()]
+
+
+def isolated_slots(worker, a, b):
+    return (worker.get("isolated") and a.get("sharded") and b.get("sharded")
+            and a["plan_sha256"] == b["plan_sha256"] and a["snapshot"] == b["snapshot"]
+            and not set(a["review_paths"]).intersection(b["review_paths"]))
 
 
 def candidates(state, task, pool):
@@ -50,7 +57,8 @@ def candidates(state, task, pool):
         if any(t["worker_id"] == wid and t["status"] in ("active", "pausing", "paused", "timed_out")
                for t in state["active"].values()):
             continue
-        if any(same_round(t, task) and t["slot"] != task["slot"] and wid in t["workers"] for t in records(state)):
+        if any(same_round(t, task) and t["slot"] != task["slot"] and wid in t["workers"]
+               and not isolated_slots(w, task, t) for t in records(state)):
             continue
         choices.append(w)
     return sorted(choices, key=lambda w: (w["role"] != task["slot"], w["role"] != task["role"], w["worker_id"] not in previous, w["worker_id"]))
@@ -142,6 +150,9 @@ def dispatch(root, repo, args, payload):
                     require(False, f"尚未验收 {branch}")
         task.update(task_id=uuid.uuid4().hex, attempt=1, status="queued", worker_id=None, workers=[],
                     failures=0, rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
+        if task.get("sharded"):
+            task["deadline"] = next((old["deadline"] for old in records(state) if same_round(old, task)
+                                     and old.get("plan_sha256") == task["plan_sha256"] and old["deadline"]), None)
         online = None
         if not args.no_external:
             online = select(state, task, workers(root), strict=bool(external))
@@ -174,7 +185,7 @@ def claim(root, args):
             session.enter_context(file_lock(lock, "Worker 已在线", "hub_busy"))
             session.callback(lock.touch)
             canonical(path.with_suffix(".tmp"))
-            save_wait(path, dict(worker_id=wid, role=args.role, delivery=args.delivery, model=args.model))
+            save_wait(path, dict(worker_id=wid, role=args.role, delivery=args.delivery, model=args.model, isolated=args.isolated))
         while True:
             with transaction(root) as state:
                 task = claim_intent(root, state, wid)

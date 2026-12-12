@@ -55,3 +55,4 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
   该入口仅由用户或获单独授权的脚本启动，不得由 owner 为填补 queued 槽代启。
   子进程退出尚未交卷时由 serve 上报 failed。异常后确认后台子进程全部停写再续办或释放。
 - `--once` 交卷后结束。否则用同一 ID 再次阻塞接单。宿主无法隔离任务上下文时只接一单。
+  仅能保证任务间隔离的宿主可在 claim 或 serve 加 `--isolated`，按 [Hub](hub.md) 规则复领互斥分片。

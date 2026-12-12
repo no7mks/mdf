@@ -17,23 +17,14 @@ def ready_context(python_exe, tmp_path, monkeypatch):
     (root / 'code-review.md').write_text('# 审查\n\n通过。\n')
     (root / 'fact-audit.md').write_text('# 事实\n\n通过。\n')
     (root / 'verification-report.json').write_text(json.dumps({'all_passed': True}))
+    (work / 'src/service.py').write_text('value = 1\n')
     commit(work)
     result = payload(mdf(python_exe, 'review-context', '--repo', str(work), '--source', 'feature/service-health',
                          '--head', 'HEAD', '--policy-ref', 'develop'))['result']
     return repo, work, result
 
 
-def passing(context):
-    if context.get('mode') == 'against':
-        keys = ('schema_version', 'mode', 'against', 'head',
-                'rules_sha256', 'context_sha256', 'paths')
-        return {**{key: context[key] for key in keys}, 'decision': 'pass', 'incomplete': [], 'findings': []}
-    report = {key: context[key] for key in
-              ('source', 'delivery_base', 'review_base', 'review_head', 'policy_ref', 'rules_sha256', 'context_sha256')}
-    report.update(schema_version=3, decision='pass', incomplete=[], adjudications=[], reviewers=[
-        {'id': 'r1', 'rules_sha256': context['rules_sha256'], 'paths': context['paths'],
-         'incomplete': [], 'findings': [], 'previous_findings': []}])
-    return report
+from support_review import passing
 
 
 def test_context_works_in_detached_clone_without_local_config(python_exe, tmp_path, monkeypatch):
@@ -79,6 +70,9 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
     data = json.loads(delivery.read_text())
     data['roster'].update(reviewers=2, review_strategy='partition')
     delivery.write_text(json.dumps(data))
+    modules = work / '.mdf/modules.yaml'
+    template = modules.read_text().split('  default:', 1)[1]
+    modules.write_text('modules:\n  a:' + template.replace('src/**', 'src/a.py') + '  b:' + template.replace('src/**', 'src/b.py'))
     for name in ('a.py', 'b.py'):
         (work / 'src' / name).write_text('VALUE = 1\n')
     commit(work)
@@ -88,10 +82,10 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))
     report = passing(context)
-    template = report['reviewers'][0]
+    templates = report['reviewers']
 
     def check(first, second):
-        report['reviewers'] = [{**template, 'id': 'r1', 'paths': first}, {**template, 'id': 'r2', 'paths': second}]
+        report['reviewers'] = [{**templates[0], 'id': 'r1', 'paths': first}, {**templates[1], 'id': 'r2', 'paths': second}]
         output.write_text(json.dumps(report))
         return mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output))
 
@@ -117,10 +111,10 @@ def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeyp
     elif damage == 'incomplete':
         report['incomplete'] = ['未核实']
     else:
-        report['reviewers'][0]['findings'] = [{'id': 'r1-f1', 'path': 'src/service.py', 'line': 1, 'priority': 1,
+        report['reviewers'][0]['findings'] = [{'id': 'r1-r1-f1', 'path': 'src/service.py', 'line': 1, 'priority': 1,
             'trigger': '并发调用', 'impact': '数据损坏', 'evidence': '具体代码位置'}]
         if damage == 'reproduction':
-            report['adjudications'] = [{'id': 'r1-f1', 'decision': 'accepted', 'reason': '待复现',
+            report['adjudications'] = [{'id': 'r1-r1-f1', 'decision': 'accepted', 'reason': '待复现',
                 'evidence': ['src/service.py:1'], 'needs_reproduction': True}]
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))

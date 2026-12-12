@@ -15,7 +15,7 @@ from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.workspace.gitutil import require_git_root, repo_path, run
 
 
-def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_ref=None):
+def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_ref=None, *, review=False):
     require_git_root(repo)
 
     def resolve(value):
@@ -23,7 +23,7 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
 
     if policy_ref is not None:
         policy_ref = resolve(policy_ref)
-        raw = run(["git", "show", f"{policy_ref}:.mdf/modules.yaml"], cwd=repo).stdout
+        raw = run(["git", "--no-replace-objects", "show", f"{policy_ref}:.mdf/modules.yaml"], cwd=repo).stdout
         config = parse_modules(parse_yaml(raw))
     else:
         config = load_modules(repo)
@@ -36,17 +36,22 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
             raise MDFError("--path 必须是仓库相对文件或目录", code="invalid_path")
         scopes.append(path.as_posix())
 
+    exact = set(scopes)
+
     def selected(name):
+        if review:
+            return name in exact
         return not scopes or any(scope == "." or name == scope or name.startswith(scope.rstrip("/") + "/")
                                  for scope in scopes)
 
     if ref is not None:
         ref = resolve(ref)
-        entries = run(["git", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
+        entries = run(["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
         names = [entry.split("\t", 1)[1] for entry in entries
                  if entry and entry.split("\t", 1)[0].startswith(("100644 ", "100755 "))]
     else:
-        names = run(["git", "ls-files", "-z"], cwd=repo).stdout.split("\0")
+        extra = ["--cached", "--others", "--exclude-standard"] if review else []
+        names = run(["git", "ls-files", "-z", *extra], cwd=repo).stdout.split("\0")
         names = [name for name in names if name and (repo / name).is_file()
                  and not (repo / name).is_symlink() and path_stays_in_repo(repo, repo / name)]
     names = [name for name in names if is_source(Path(name))]
@@ -55,7 +60,7 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
     for name in names:
         if not selected(name) or config.is_ignored(name):
             continue
-        content = (run(["git", "show", f"{ref}:{name}"], cwd=repo).stdout if ref is not None
+        content = (run(["git", "--no-replace-objects", "show", f"{ref}:{name}"], cwd=repo).stdout if ref is not None
                    else (repo / name).read_text(encoding="utf-8"))
         counts[name] = len(content.splitlines())
     result = code_size_measurements(counts, names, config)

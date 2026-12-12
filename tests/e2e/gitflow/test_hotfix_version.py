@@ -141,6 +141,7 @@ def test_closeout_auto_version_resumes_committed_candidate(python_exe, tmp_path,
         assert done["completed"] and done["tag"] == "v1.2.1"
         back = done["backmerge"]
         review = context(Path(back["worktree"]), back["source"], "HEAD", "master")
+        assert review["review_plan"]["left"] == review["review_base"]
         assert review["publication"]["source"] == "hotfix/fix-login"
         assert review["publication"]["merge_commit"] == merged
     else:

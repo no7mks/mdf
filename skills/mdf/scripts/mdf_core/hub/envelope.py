@@ -13,7 +13,10 @@ from mdf_core.workspace.gitutil import branch_details, current_branch, worktree_
 from mdf_core.workspace.worktree_check import common_dir, check_worktree
 from .store import canonical, digest, encode, require
 
-ROLES = {"code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge",
+# 本地生成 2A 包时为派发身份、指纹和说明留出空间。实际封包仍须整体校验。
+HUB_WRAPPER_BYTES = 1024
+
+ROLES = {"code-review-boundary": "reviewer", "code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge",
          "design": "designer", "baseline": "baseline"}
 
 
@@ -35,9 +38,10 @@ def snapshot(repo):
     entries = []
     for name in sorted(set(files.split(b"\0")) - {b""}):
         path = repo / os.fsdecode(name)
+        require(not any(parent.is_symlink() for parent in path.parents if parent != repo and parent.is_relative_to(repo)), "快照路径经过符号链接")
         try:
             mode = path.lstat().st_mode
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             entries.append([name.hex(), None])
             continue
         if stat.S_ISLNK(mode):
@@ -104,6 +108,45 @@ def handoff(task, output):
         require(task.get("joined"), "尚未完成 roster-join")
 
 
+def authorize_review(repo, payload, kind, index):
+    from mdf_core.lifecycle.delivery_state import read_json
+    from mdf_core.reviewing.local_context import prepare_run, shard_packet, boundary_input, destination
+    require("run_dir" in payload and "boundary_dir" not in payload, "审查需要 run_dir，由 Hub 生成分页路径")
+    root = destination(repo, payload.pop("run_dir"))
+    record = read_json(root / "plan.json")
+    require(not record["context_file"], "只读 context 禁止走 Hub")
+    ctx, _ = prepare_run(repo, root, record["request"], saved=record)
+    plan = ctx["review_plan"]
+    require(payload.get("plan_sha256") == plan["plan_sha256"] and payload.get("left") == plan["left"]
+            and payload.get("head") == plan["head"] and payload.get("snapshot_digest") == record["snapshot_digest"],
+            "审查授权与重算计划不符", "invalid_roster")
+    slots = plan["slots"]
+    require(bool(payload.get("single_incremental")) == plan["single_incremental"], "增量轮设置不符", "invalid_roster")
+    if kind == "code-review-boundary":
+        require(index == len(slots) + 1, "边界槽位越界", "invalid_roster")
+        _, batch = boundary_input(repo, root, ctx)
+        require(batch and read_json(root / "boundary-packet.json") == batch[0], "缺少有效边界派发")
+        packet = batch[0]
+        if len(batch[1]) > 1:
+            for i, page in enumerate(batch[1]):
+                require(read_json(root / f"boundary-{i+1}.json") == page, "边界页与计划不符")
+            payload["boundary_dir"] = str(root)
+        model, paths = slots[0]["model"], []
+    else:
+        require(index <= len(slots), "槽位越界", "invalid_roster")
+        slot = slots[index - 1]
+        model, paths = slot["model"], slot["paths"]
+        packet = shard_packet(repo, ctx, slot)
+        require(read_json(root / f"shard-r{index}.json") == packet, "分片与计划不符")
+    fields = {"delivery_slug", "instance", "round", "instructions", "decision", "model", "left", "head",
+              "plan_sha256", "snapshot_digest", "single_incremental", "boundary_dir"}
+    require(set(payload) <= fields, "不得自报审查范围或正文")
+    from mdf_core.reviewing.capacity import enforce
+    payload["packet"] = packet
+    enforce(payload)
+    return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths)
+
+
 def assemble(repo, kind, slot, payload):
     role = ROLES[kind]
     match = re.fullmatch(rf"{role}(?:-([1-9][0-9]*))?", slot)
@@ -138,16 +181,13 @@ def assemble(repo, kind, slot, payload):
             require(isinstance(payload.get("confirmed_design"), str) and payload["confirmed_design"].strip(), "需要已确认方案原文")
     elif git(repo, "config", "--get", roster_config_key(branch), check=False).returncode == 0:
         roster = read_roster_config(repo, branch)
-    count = 1
-    if role == "reviewer":
-        count = roster["reviewers"] if roster else payload.get("reviewers", 1)
-        if payload.get("single_incremental"):
-            count = 1
-            require(payload.get("scope") == "full", "指定单人增量必须覆盖本轮全范围")
-    elif role in ("qa", "dev"):
-        count = roster[role]
-    require(type(count) is int and index <= count, "槽位超出本轮人数", "invalid_roster")
+    authorization = {}
     model = (roster or {}).get("models", {}).get(kind)
+    if role == "reviewer":
+        model, authorization = authorize_review(repo, payload, kind, index)
+    else:
+        count = roster[role] if role in ("qa", "dev") else 1
+        require(type(count) is int and index <= count, "槽位超出本轮人数", "invalid_roster")
     if role == "designer":
         model = None
     if role == "baseline" and (frozen := roster.get("models", {}).get("design")):
@@ -166,22 +206,19 @@ def assemble(repo, kind, slot, payload):
     local = dict(owner=str(repo), target=str(target), branch=target_branch, owner_branch=branch,
                  git_common_dir=str(common_dir(repo)), identity=identity(repo), target_identity=identity(target),
                  MDF_ROOT=str(Path(__file__).resolve().parents[3]), roles=roles)
-    rules = payload.get("rules", {})
-    require(isinstance(rules, dict), "rules 必须是对象")
-    patch = payload.get("patch", "")
-    require(isinstance(patch, str), "patch 必须为本槽正文")
-    if role == "reviewer":
-        require("patch" in payload and rules and payload.get("scope"), "审查缺少 patch、规则或范围")
-        left = payload["left"]
-        require(re.fullmatch("[0-9a-f]{40,64}", left)
-                and git(repo, "rev-parse", "--verify", left + "^{commit}").stdout.strip() == left, "无效 left")
-        require(payload.get("head", owner_sha) == owner_sha, "审查 HEAD 已变化")
+    packet = payload.get("packet", payload)
+    rules = packet.get("rules", {})
+    patch = packet.get("diff", "")
     source = git(repo, "remote", "get-url", "origin", check=False).stdout.strip()
     shared = dict(source=digest((source or local["git_common_dir"]).encode()), delivery_slug=slug,
                   instance=payload["instance"], round=payload["round"], input_sha=owner_sha, head=owner_sha,
                   left=payload.get("left"), design_commit=owner_sha if role == "baseline" else payload.get("design_commit", owner_sha),
                   kind=kind, role=role, index=index, slot=f"{role}-{index}", model=model or payload.get("model"),
                   snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
+    if authorization:
+        require(shared["snapshot"] == payload["snapshot_digest"], "派发期间输入漂移", "stale_head")
+        shared.update(**authorization)
+        shared["rules_fingerprint"] = packet["rules_sha256"]
     if target != repo:
         shared["target_snapshot"] = snapshot(target)
         check_role({**shared, "local": local})

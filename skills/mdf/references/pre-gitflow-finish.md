@@ -66,7 +66,7 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
 - adhoc：code-review → verify smart → 本 hook → fact audit/update → catch-up → consolidate → merge/pr → close-out。
 - 各交付 kind 共用；在 owner 上执行，不在 qa/dev 或最终 `finish-gitflow` 内执行。
 - 无账本 adhoc 以实际审查、验证报告替代本页勾选前置，不读写 objectives 或依赖 roster。
-  - 非文档改动返回 adhoc-change 步骤 3，由 1 人增量补审，再按该步要求补验。
+  - 非文档改动返回 adhoc-change 步骤 3，按[容量契约](code-review-sharding.md)增量补审，再按该步要求补验。
   - 补验通过才进入 fact；已执行的 hook 不重跑。
 - deliver、next 或用户手动推进交付时，由当前 Agent 在进入 fact 阶段前承办。
   - 独立文档维护、独立 fact audit、migrate 不触发；fact update 内部 Audit 不重复触发。
@@ -113,7 +113,7 @@ deliver 委托时先核外层 fact 的 until，再承办本表；decision 继承
 5. Agent 汇报执行结果、原 `before_head`、路径清单、补审补测要求及 CLI 日志路径。
    - rule 按通用日志契约保留执行证据；无需另写 Markdown 执行记录。
    - 有 hook 改动或 objectives 退勾时，复核后提交实际改动；无改动不制造提交。
-   - 非文档改动按 code-review 的增量新一轮补审。左端点为原 `before_head`，人数用冻结 roster。
+   - 非文档改动按 code-review 的增量新一轮补审。左端点为原 `before_head`，用冻结策略重新规划。
    - 补审后按 [增量验证契约](verify-incremental.md) 补验：adhoc 用 smart，人工用 smoke，其余用 branch。
      汇总通过后进入 fact。
    - 独立推进交付时依同一顺序承办；next 可先交接补审，由后续调用完成补测与 fact。

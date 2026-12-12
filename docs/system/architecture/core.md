@@ -18,7 +18,7 @@
 | `workspace` | Git、worktree、初始化、同步、hook 与仓外切换 | `gitflow`、`gitutil`、`squash`、`init_repo`、`detach` |
 | `integrations` | 跨工作区联调通道 | `integrate` |
 | `hub` | 同机 Worker 派发、占用、交卷与交接核验 | `routing`、`store`、`envelope`、`operations`、`join`、`maintenance` |
-| `reviewing` | 交付 CI 与 against 工作区审阅上下文、报告契约 | `context`、`report`、`fact_context`、`fact_report` |
+| `reviewing` | 审查分片、边界、回执与事实审阅 | `planning`、`local_context`、`context`、`report`、`fact_context`、`fact_report` |
 
 ## 入口与依赖
 

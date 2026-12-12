@@ -74,7 +74,7 @@ def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_pat
     ctx = review(work, initial, explicit)
     assert ('src/new.py' in ctx['paths']) == (owners == 'one')
     assert ('+new = True' in ctx['diff']) == (owners == 'one')
-    assert ctx['rules']['modules' if explicit else 'scope'] == (config if explicit else {'modules': config})
+    assert ctx['rules']['modules'] == config and 'scope' not in ctx['rules']
     modules.write_text(config + '\nbudgets:\n  quick: 60\n')
     if explicit:
         from mdf_core.foundation.errors import MDFError

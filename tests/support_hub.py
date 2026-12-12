@@ -22,9 +22,33 @@ def sha(repo):
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def inputs(repo, **changes):
-    data = dict(instance="run1", round="first", instructions="检查本槽实现", delivery_slug="service-health",
-                left=sha(repo), rules={"mdf": "原文"}, scope="full", patch="diff", reviewers=2)
+def replicated(tmp_path):
+    from mdf_core.lifecycle.roster import freeze_roster
+    repo = local_repo(tmp_path)
+    git(repo, "checkout", "-b", "feature/service-health")
+    root = repo / "changes/unreleased/service-health"
+    root.mkdir(parents=True, exist_ok=True)
+    ledger = dict(branch="feature/service-health", slug="service-health", roster=freeze_roster("feature"), start_commit=sha(repo))
+    (root / "delivery.json").write_text(json.dumps(ledger))
+    (repo / "src/review.py").write_text("changed = True\n")
+    commit(repo)
+    return repo
+
+
+def inputs(repo, *, kind="code-review", **changes):
+    data = dict(instance="run1", round="first", instructions="检查本槽实现", delivery_slug="service-health")
+    if kind.startswith("code-review"):
+        root = repo.parent / "run"
+        opts = [] if (repo / "changes/unreleased/service-health/delivery.json").exists() else ["--against", sha(repo)]
+        if changes.get("single_incremental"):
+            opts.append("--single-incremental")
+        from contextlib import redirect_stdout
+        from mdf_core.cli import build_parser
+        args = build_parser().parse_args(["review-packet", "--repo", str(repo), "--output-dir", str(root), "--force", *opts])
+        with redirect_stdout(io.StringIO()):
+            args.func(args)
+        record = json.loads((root / "plan.json").read_text())
+        data.update(run_dir=str(root), **{k: record[k] for k in ("left", "head", "plan_sha256", "snapshot_digest")})
     data.update(changes)
     path = repo.parent / "input.json"
     path.write_text(json.dumps(data))
@@ -32,7 +56,8 @@ def inputs(repo, **changes):
 
 
 def route(repo, *options, kind="code-review", slot="reviewer-1", **changes):
-    return hub(repo, "dispatch", "--kind", kind, "--slot", slot, "--payload-file", inputs(repo, **changes), *options)["task"]
+    path = inputs(repo, kind=kind, **changes)
+    return hub(repo, "dispatch", "--kind", kind, "--slot", slot, "--payload-file", path, *options)["task"]
 
 
 def ids(task):

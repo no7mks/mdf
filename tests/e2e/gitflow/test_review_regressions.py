@@ -193,18 +193,25 @@ def test_completed_backmerge_stops_if_remote_lost_the_release(python_exe, tmp_pa
 
 
 def incremental_report(state='reopened'):
-    old = {'id': 'r1-f1', 'path': 'src/service.py', 'line': 1, 'priority': 1,
+    old = {'id': 'r1-r1-f1', 'path': 'src/service.py', 'line': 1, 'priority': 1,
            'trigger': '并发访问', 'impact': '数据损坏', 'evidence': '旧审查中的具体代码'}
-    previous = {'reviewers': [{'findings': [old]}]}
+    from support_review import passing
+    from mdf_core.reviewing.context import rules_fingerprint
+    prior = {}
+    slot = dict(slot_id='r1', shard_id='full', paths=[old['path']])
+    plan = dict(mode='standard', round_number=2, slots=[slot], boundaries=[], assigned_previous_findings={
+        'r1': [dict(old, untouched_path=False)], 'boundary': []})
     context = {'source': 'feature/example', 'delivery_base': '0' * 40, 'review_base': 'a' * 40, 'review_head': 'b' * 40,
-               'policy_ref': 'c' * 40, 'rules_sha256': 'rules', 'roster': {'reviewers': 1, 'review_strategy': 'replicate'},
-               'round': 'incremental', 'paths': ['src/service.py'], 'incomplete': [], 'previous_report': previous}
+               'policy_ref': 'c' * 40, 'rules': {}, 'rules_sha256': rules_fingerprint({}), 'roster': {'reviewers': 1, 'review_strategy': 'replicate'},
+               'round': 'incremental', 'paths': slot['paths'], 'incomplete': [], 'previous_report': prior, 'review_plan': plan}
+    previous_plan = dict(plan, round_number=1, assigned_previous_findings={'r1': [], 'boundary': []})
+    prior.update(passing(dict(context, review_plan=previous_plan, previous_report=None, context_sha256='prior')))
+    prior['reviewers'][0]['findings'] = [old]
+    prior.update(decision='changes_requested', adjudications=[dict(id=old['id'], decision='accepted', reason='阻断',
+                                                                  evidence=['src/service.py:1'], needs_reproduction=False)])
     context['context_sha256'] = fingerprint(context)
-    report = {k: context[k] for k in
-              ('source', 'delivery_base', 'review_base', 'review_head', 'policy_ref', 'rules_sha256', 'context_sha256')}
-    report.update(schema_version=3, decision='pass', incomplete=[], adjudications=[], reviewers=[{
-        'id': 'r1', 'rules_sha256': 'rules', 'paths': ['src/service.py'], 'findings': [], 'incomplete': [],
-        'previous_findings': [{'id': old['id'], 'state': state, 'evidence': '本轮复核证据'}]}])
+    report = passing(context)
+    report['reviewers'][0]['previous_findings'][0]['state'] = state
     return context, report, old
 
 
@@ -215,8 +222,12 @@ def test_reopened_old_blocker_cannot_pass_without_adjudication():
 
 
 def test_reopened_old_blocker_can_be_handed_off_as_needs_review():
-    context, report, _ = incremental_report()
+    context, report, finding = incremental_report()
     report['decision'] = 'needs-review'
+    with pytest.raises(MDFError, match='完整 finding'):
+        validate(context, report)
+    report['reviewers'][0]['findings'] = [finding]
+    report['adjudications'] = [dict(id=finding['id'], decision='needs-review', reason='交回开发侧', evidence=['src/service.py:1'], needs_reproduction=True)]
     assert validate(context, report)['decision'] == 'needs-review'
 
 
@@ -256,14 +267,10 @@ def test_ci_runner_accepts_confirmed_initial_release_base(python_exe, tmp_path, 
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     def invoke(repo, backend, prompt, body, schema, prefix):
-        ctx = body['context']
-        if 'reviewers' not in body:
-            return {'id': prefix.name, 'rules_sha256': ctx['rules_sha256'], 'paths': body['assigned_paths'],
-                    'findings': [], 'incomplete': [], 'previous_findings': []}
-        result = {k: ctx[k] for k in
-                  ('source', 'delivery_base', 'review_base', 'review_head', 'policy_ref', 'rules_sha256', 'context_sha256')}
-        result.update(schema_version=3, decision='pass', incomplete=[], adjudications=[], reviewers=body['reviewers'])
-        return result
+        from support_review import shard
+        if 'slot' in body:
+            return shard(body['slot'], body['rules_sha256'])
+        return dict(decision='pass', incomplete=[], adjudications=[])
     monkeypatch.setattr(runner, 'invoke', invoke)
     args = SimpleNamespace(repo=str(work), source='release/1.2.1', head='HEAD', policy_ref=policy,
                            review_base=policy, previous_report=None, backend='codex', output_dir=str(tmp_path / 'ci'))
@@ -292,15 +299,14 @@ def test_first_release_incremental_round_keeps_fixed_base_and_old_blockers(pytho
     git(work, 'merge', '--no-ff', '--no-edit', 'master')
     completed_materials(work)
     policy = git(repo, 'rev-parse', 'master').stdout.strip()
+    from support_review import passing
+    (work / 'src/service.py').write_text('changed = -1\n')
+    commit(work)
     initial = context(work, 'release/1.2.1', 'HEAD', policy, policy)
-    count = initial['roster']['reviewers']
     _, _, finding = incremental_report()
-    previous = {k: initial[k] for k in ('source', 'delivery_base', 'review_base', 'review_head',
-                                       'policy_ref', 'rules_sha256', 'context_sha256')}
-    previous.update(schema_version=3, decision='changes_requested', incomplete=[], reviewers=[
-        {'id': f'r{i + 1}', 'rules_sha256': initial['rules_sha256'], 'paths': initial['paths'][i::count],
-         'findings': [finding] if i == 0 else [], 'incomplete': [], 'previous_findings': []}
-        for i in range(count)], adjudications=[{
+    previous = passing(initial)
+    previous['reviewers'][0]['findings'] = [finding]
+    previous.update(decision='changes_requested', adjudications=[{
             'id': finding['id'], 'decision': 'accepted', 'reason': '已确认的旧阻断项',
             'evidence': ['src/service.py:1'], 'needs_reproduction': False}])
     for round_number in range(2):
@@ -309,13 +315,8 @@ def test_first_release_incremental_round_keeps_fixed_base_and_old_blockers(pytho
         current = context(work, initial['source'], 'HEAD', policy, previous['review_head'], previous)
         assert current['round'] == 'incremental'
         assert current['delivery_base'] == initial['delivery_base']
-        report = {k: current[k] for k in ('source', 'delivery_base', 'review_base', 'review_head',
-                                         'policy_ref', 'rules_sha256', 'context_sha256')}
-        report.update(schema_version=3, decision='pass', incomplete=[], adjudications=[], reviewers=[
-            {'id': f'r{i + 1}', 'rules_sha256': current['rules_sha256'], 'paths': current['paths'][i::count],
-             'findings': [], 'incomplete': [], 'previous_findings': [
-                 {'id': finding['id'], 'state': 'reopened', 'evidence': '旧问题仍然存在'}]}
-            for i in range(count)])
+        report = passing(current)
+        report['reviewers'][0]['previous_findings'][0]['state'] = 'reopened'
         with pytest.raises(MDFError):
             validate(current, report)
         report['reviewers'][0]['findings'] = [finding]

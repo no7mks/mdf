@@ -191,6 +191,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - `$mdf publish` 执行 `references/publish.md`，在 github-flow release 的 incremental-integration 前创建并推送 final tag。
 - `$mdf incremental-integration` 在基线 `lint`、`code-review`、`verify`、`fact` 已通过后，仅对改动文件执行增量补检；严禁全量重跑。
 - start、deliver 可带 `--roster`（尚未 start 时展开；已 start 则停止）。
+- code-review 按[分片计划](references/code-review-sharding.md)派发，2A 后核对适用边界。
 - code-review 读取 clear commit；dirty 审查实际内容，独立旁路仍须 clean。可带：
   - `--against <commit>`：只覆盖本轮左端点，与当前 HEAD 比较；不跳过修复；
   - `--read-only`：跳过 Repair 与 Record，不修、不返工、不勾选；

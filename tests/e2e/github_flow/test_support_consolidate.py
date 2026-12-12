@@ -112,6 +112,7 @@ def test_slug_hotfix_review_base_uses_published_tag(python_exe, tmp_path):
     from mdf_core.reviewing.context import context
     result = context(work, source="hotfix/support-timeout", head=merged, policy_ref=merged)
     assert result["delivery_base"] == published["release_head"]
+    assert result["review_plan"]["left"] == result["delivery_base"] and result["review_plan"]["head"] == merged
 
 
 @pytest.mark.parametrize("mutation", ["unknown", "duplicate", "unmatched", "wrong_identity"])

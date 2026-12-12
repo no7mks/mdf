@@ -69,7 +69,7 @@ def test_commit_report_cannot_forge_pass(python_exe, tmp_path, damage):
     elif damage == 'coverage':
         report['paths'] = []
     elif damage == 'blocking':
-        report['findings'] = [{'id': 'f1', 'path': 'code.py', 'line': 1, 'priority': 1,
+        report['findings'] = [{'id': 'r1-r1-f1', 'path': 'code.py', 'line': 1, 'priority': 1,
                                'trigger': '调用', 'impact': '错误', 'evidence': 'code.py:1'}]
     elif damage == 'incomplete':
         report['incomplete'] = ['缺证据']
@@ -88,8 +88,9 @@ def test_commit_report_accepts_supported_outcomes(tmp_path, decision, priority, 
     ctx = context(repo, against=target)
     report = passing(ctx)
     report.update(decision=decision, incomplete=incomplete, findings=[
-        {'id': 'f1', 'path': 'code.py', 'line': 1, 'priority': priority,
+        {'id': 'r1-r1-f1', 'path': 'code.py', 'line': 1, 'priority': priority,
          'trigger': '调用', 'impact': '错误', 'evidence': 'code.py:1'}])
+    report['shard_reports'][0]['findings'] = report['findings']
     assert validate(ctx, report)['decision'] == decision
 
 

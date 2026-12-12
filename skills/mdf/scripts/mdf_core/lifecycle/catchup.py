@@ -62,7 +62,7 @@ def command_catchup(args):
 
 
 def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
-    from mdf_core.lifecycle.incremental_plan import build_plan
+    from mdf_core.lifecycle.incremental_plan import build_plan, plan_integration_review
     source = current_branch(repo)
     from mdf_core.workspace.gitutil import branch_details, git_in_progress_head
     if git_in_progress_head(repo):
@@ -135,6 +135,7 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
                                details={"base": state["base"], "remote": remote})
         root, data = locate(repo)
     plan = build_plan(repo, root, data, explicit_base=state["base"])
+    plan_integration_review(repo, plan, data)
     if complete:
         if sha(repo, "HEAD") != head or plan["head"] != head:
             raise MDFError("验收计划期间 HEAD 变化，重新核对增量后完成 catch-up", code="sync_review_required")

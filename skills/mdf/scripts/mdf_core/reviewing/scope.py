@@ -1,18 +1,15 @@
 """固定 source 的 module 范围与按路径提取的审查 diff。"""
 import re
+import subprocess
+from collections import defaultdict
+
+from mdf_core.foundation.errors import MDFError
 from pathlib import PurePosixPath
 
 from mdf_core.reviewing.worktree import git
 
 _GIT_ESCAPES = {'"': b'"', '\\': b'\\', 'a': b'\a', 'b': b'\b', 'f': b'\f',
                 'n': b'\n', 'r': b'\r', 't': b'\t', 'v': b'\v'}
-
-
-def assigned_paths(paths, roster):
-    count = roster['reviewers']
-    if roster['review_strategy'] == 'partition' and count > 1:
-        return [paths[index::count] for index in range(count)]
-    return [list(paths) for _ in range(count)]
 
 
 def _unquote_git_path(text):
@@ -57,18 +54,18 @@ def _diff_path(header):
     return None
 
 
+def blocks(diff_text):
+    for block in re.split(r'(?m)(?=^diff )', diff_text):
+        if block:
+            path = _diff_path(block.partition('\n')[0])
+            if path is None:
+                raise MDFError("无法确定 patch 的精确路径", code="invalid_review_diff")
+            yield path, block
+
+
 def filter_diff(diff_text, selected):
-    if not diff_text or not selected:
-        return ''
     selected = set(selected)
-    kept = []
-    for block in re.split(r'(?m)(?=^diff --git )', diff_text):
-        if not block:
-            continue
-        path = _diff_path(block.partition('\n')[0])
-        if path is None or path in selected:  # 未识别的块保留，避免静默漏审。
-            kept.append(block)
-    return ''.join(kept)
+    return ''.join(block for path, block in blocks(diff_text) if path in selected)
 
 
 def review_document(path):
@@ -77,21 +74,98 @@ def review_document(path):
             or suffix == '.json' and path.startswith('changes/'))
 
 
+GIT_OPTIONS = ('--no-optional-locks', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
+               '-c', 'core.quotepath=true', '-c', 'diff.context=3', '-c', 'diff.algorithm=myers',
+               '-c', 'diff.interHunkContext=0', '-c', 'diff.submodule=short')
+DIFF = ('diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--full-index',
+        '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=none')
+
+
+def diff(repo, *args, paths=None, untracked=False):
+    cmd = ['git', '--no-replace-objects', *GIT_OPTIONS, *DIFF, *args]
+    specs = [':(literal)' + p for p in sorted(paths or ())]
+    if sum(len(p.encode()) + 9 for p in specs) > 32768:
+        # diff 在部分 Git 上只接受 argv。用整层 diff + NUL 清单精确过滤，避免 argv 超限。
+        data = ('\0'.join(specs) + '\0').encode()
+        proc = subprocess.run([*cmd, '--pathspec-from-file=-', '--pathspec-file-nul'], cwd=repo, input=data, capture_output=True)
+        if proc.returncode == 129:
+            proc = subprocess.run([*cmd, '--'], cwd=repo, capture_output=True)
+    else:
+        proc = subprocess.run(cmd if untracked else [*cmd, '--', *specs], cwd=repo, capture_output=True)
+    if proc.returncode != (1 if untracked else 0):
+        raise MDFError(proc.stderr.decode(errors='replace') or '无法读取 diff', code='invalid_review_diff')
+    return proc.stdout.decode('utf-8', errors='replace')
+
+
 def selected_diff(repo, base, head, selected, *, changed=None):
     if not selected:
         return ''
-    paths = [':(literal)' + p for p in selected]
-    if changed is not None and len(selected) * 2 > len(changed):
-        # 文件与目录互换时，排除旧文件也会排除同名新目录的内容。
-        excluded = changed.difference(selected)
-        if not any(parent.as_posix() in changed for path in changed for parent in PurePosixPath(path).parents):
-            paths = [':(exclude,literal)' + p for p in sorted(excluded)]
-    return git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', base, *([head] if head else []),
-               '--', *paths).stdout
+    raw = diff(repo, base, *([head] if head else []), paths=selected)
+    return filter_diff(raw, selected)
+
+
+def layers(repo, left, head, dirty):
+    if not dirty:
+        return [(left, head)], []
+    if git(repo, 'ls-files', '-u', '-z').stdout:
+        raise MDFError("冲突 index 须先完成冲突解决", code="invalid_review_diff")
+    names = git(repo, 'ls-files', '--others', '--exclude-standard', '-z').stdout.split('\0')
+    return [('--cached', left), ()], sorted(filter(None, names))
+
+
+def changed_paths(repo, left, head, dirty=False):
+    ranges, others = layers(repo, left, head, dirty)
+    changed = set(others)
+    for args in ranges:
+        changed.update(filter(None, diff(repo, '--name-only', '-z', *args).split('\0')))
+    return changed
+
+
+def collect(repo, left, head, paths, dirty=False):
+    """按 Git 层分别累加。无净 patch 的合流义务保留零值行。"""
+    paths = set(paths)
+    rows = {p: dict(path=p, added=0, deleted=0, is_binary=False) for p in sorted(paths)}
+    patches = defaultdict(str)
+    if not paths:
+        return rows, patches
+    ranges, others = layers(repo, left, head, dirty)
+    for args in ranges:
+        raw = diff(repo, '--numstat', '-z', *args, paths=paths)
+        for line in filter(None, raw.split('\0')):
+            added, deleted, name = line.split('\t', 2)
+            if name in paths:
+                row = rows[name]
+                if added == '-':
+                    row['is_binary'] = True
+                else:
+                    row['added'] += int(added)
+                    row['deleted'] += int(deleted)
+        for name, block in blocks(diff(repo, *args, paths=paths)):
+            if name in paths:
+                patches[name] += block
+    for name in sorted(paths.intersection(others)):
+        args = ('--no-index', '--', '/dev/null', name)
+        added = diff(repo, '--numstat', *args, untracked=True).split('\t', 1)[0]
+        if added == '-':
+            rows[name]['is_binary'] = True
+        else:
+            rows[name]['added'] += int(added)
+        block = diff(repo, *args, untracked=True)
+        if not block or any(p != name for p, _ in blocks(block)):
+            raise MDFError("untracked patch 路径不符", code="invalid_review_diff")
+        patches[name] += block
+    return rows, patches
+
+
+def dirty_selected_diff(repo, left, paths):
+    _, patches = collect(repo, left, None, paths, True)
+    return ''.join(patches[p] for p in sorted(set(paths)))
+
+
+def review_paths(changed, config):
+    return sorted(p for p in changed if config.owns(p) and not review_document(p) and not config.is_ignored(p))
 
 
 def review_changes(repo, base, head, config):
-    changed = git(repo, 'diff', '--no-renames', '--name-only', '-z', base, head, '--').stdout.split('\0')
-    selected = [p for p in changed if p and config.owns(p)
-                and not review_document(p) and not config.is_ignored(p)]
+    selected = review_paths(changed_paths(repo, base, head), config)
     return selected, selected_diff(repo, base, head, selected)

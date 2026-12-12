@@ -136,10 +136,8 @@ def test_ci_light_in_policy_checkout_and_promotion_in_clone(python_exe, tmp_path
     git(clone, "checkout", "--detach", "FETCH_HEAD")
     ctx = context(clone, source, "HEAD", base)
     assert ctx["kind"] == "adhoc" and not ctx["incomplete"]
-    keys = ("source", "delivery_base", "review_base", "review_head", "policy_ref", "rules_sha256", "context_sha256")
-    report = {**{k: ctx[k] for k in keys}, "schema_version": 3, "decision": "pass", "incomplete": [], "adjudications": [],
-              "reviewers": [{"id": "r1", "rules_sha256": ctx["rules_sha256"], "paths": ctx["paths"],
-                             "incomplete": [], "findings": [], "previous_findings": []}]}
+    from support_review import passing
+    report = passing(ctx)
     assert validate(ctx, report)["decision"] == "pass"
 
 

@@ -33,4 +33,5 @@
 - `finish` 保留已共享提交及双亲 merge。验证保存在 `.mdf/reports/fast-lane/`。轻审收据存放于 Git common dir 的 `mdf/fast-lane/`。
 - 合回 target 产生冲突时，解决并提交后重跑 `finish`。它以实际合回的 target 为基线核算净改动，并对解决后的 head 验证和轻审。
 - 测试输入与审查规则分别计算指纹。目标只有无关文档变化时可复用证据，测试、fixture 或生效规则变化时重做对应检查。
+- 轻审没有[标准分片保护](code-review-sharding.md)。放宽 max_files 或 max_lines，或宽行 diff 超出单人容量时，改走标准交付。
 - PR mode 按 [CI 复核](ci-review.md) 在独立目标 checkout 重新审查。合并后执行 `$mdf close-out`。

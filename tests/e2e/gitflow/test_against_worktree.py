@@ -143,3 +143,44 @@ def test_fact_against_tracks_committed_file_to_directory_change(tmp_path):
     ctx = fact_context(repo, base)
     assert 'src/old' in ctx['paths'] or 'src/old/new.py' in ctx['paths']
     assert '+new = True' in ctx['diff']
+
+
+def test_read_only_packets_are_external_and_checked(python_exe, tmp_path):
+    import json
+    from support_delivery import commit
+    repo, base = repository(tmp_path)
+    for i in range(26):
+        (repo / f'src/c{i}.py').write_text('n = 1\n')
+    config = repo / '.mdf/modules.yaml'
+    config.write_text(config.read_text() + '    contracts: ["api.proto"]\n')
+    (repo / 'api.proto').write_text('string name = 1;\n')
+    commit(repo)
+
+    def state():
+        return {str(path.relative_to(repo)): path.read_bytes() for path in repo.rglob('*') if path.is_file()}
+
+    before = state()
+    out, run = tmp_path / 'context.json', tmp_path / 'run'
+    args = ('review-context', '--repo', str(repo), '--against', base, '--output-file')
+    assert mdf(python_exe, *args, str(repo / 'context.json')).returncode
+    summary = payload(mdf(python_exe, *args, str(out)))['result']
+    assert 'diff' not in summary and summary['mode'] == 'sharded'
+    ctx = json.loads(out.read_text())
+    command = ('review-packet', '--repo', str(repo), '--context-file', str(out), '--output-dir')
+    assert mdf(python_exe, *command, str(repo / '.mdf/tmp/run')).returncode
+    payload(mdf(python_exe, *command, str(run)))
+    result = passing(ctx)
+    for row in result['shard_reports']:
+        key = row['slot_id']
+        packet = json.loads((run / f'shard-{key}.json').read_text())
+        assert packet['context_sha256'] == ctx['context_sha256'] and packet['paths'] == row['paths']
+        (run / 'reports' / f'{key}.json').write_text(json.dumps(dict(row, packet_sha256=packet['packet_sha256'])))
+    assert payload(mdf(python_exe, *command, str(run), '--stage', 'boundary'))['result']['boundary_required']
+    target = tmp_path / 'output.json'
+    check = ('review-report-check', '--context-file', str(out), '--report-file', str(target))
+    for bad in (dict(result, shard_reports=[]), dict(result, boundary_review=dict(result['boundary_review'], checks=[]))):
+        target.write_text(json.dumps(bad))
+        assert mdf(python_exe, *check).returncode
+    target.write_text(json.dumps(result))
+    assert payload(mdf(python_exe, *check))['result']['valid']
+    assert state() == before

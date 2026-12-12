@@ -18,7 +18,7 @@ def test_review_resume_routes_to_repair_without_replacing_initial_head():
     assert "首轮未齐时进入 2 补齐" in text
     assert "增量新一轮" in text
     assert "`skip_review: true` 时直接进步骤 4" in text
-    assert "close-out 集成增量轮与主链 verify 修绿轮为 1" in text
+    assert "合流与 verify 修绿用 `--single-incremental`，同受容量保护" in text
     assert "不得把上轮多份独立报告交给本轮" in text
     assert "git diff <操作左端点> <review_head>" in text
     assert "仍解决 / 复开 / 不适用" in text
@@ -379,7 +379,7 @@ def test_delivery_forces_worktrees_and_shared_design_base():
     assert "交付级 suite" not in contract and "下沉" not in contract
 
 
-def test_code_review_requires_three_full_reviews_before_owner_repairs():
+def test_code_review_requires_planned_coverage_before_owner_repairs():
     text = workflow("code-review")
     full = text + "\n" + workflow("code-review-repair")
     table = rows(text)
@@ -391,7 +391,7 @@ def test_code_review_requires_three_full_reviews_before_owner_repairs():
     for rule in (
         "不安排分工", "不共享其他审查者结论", "reviewer 严格只读",
         "报告齐全前不修改", "以证据裁定，不按票数决定",
-        "不强制再次启动审查 subagent", "主 Agent 补审未覆盖范围",
+        "验收受影响分片与边界", "主 Agent 补审未覆盖范围",
         "不得把未审查写成结论",
     ):
         assert rule in full

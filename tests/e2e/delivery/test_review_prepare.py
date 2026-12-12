@@ -23,7 +23,10 @@ def test_delivery_defaults_to_start_commit_and_reports_net_increment(python_exe,
     assert result["left"] == start and result["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
     assert result["net_increment"] == ["src/service.py"] == result["paths"]
     assert result["numstat"] == [{"path": "src/service.py", "added": 2, "deleted": 2}]
-    assert result["size"] == {"lines": 4, "files": 1, "per_reviewer": 1000, "reviewers": 1}
+    size = result["size"]
+    assert size["lines"] == size["diff_lines"] == 4
+    assert size["files"] == size["text_files"] == size["reviewers"] == 1
+    assert size["diff_bytes"] > 0 and size["fixed_overhead_bytes"] > 0 and not size["over_capacity"]
     assert result["skip_review"] is False
     assert len(result["rules_sha256"]) == 64 and result["force"] is False
 
@@ -36,13 +39,23 @@ def test_nothing_to_review_needs_no_reviewer(python_exe, tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_large_increment_scales_reviewers_by_numstat_lines(python_exe, tmp_path, tracked):
+def test_large_file_keeps_one_reviewer_with_hunks(python_exe, tmp_path, tracked):
     _, work, _ = started(python_exe, tmp_path)
     (work / "src/big.py").write_text("".join(f"v{i} = {i}\n" for i in range(2300)))
     if tracked:
         commit(work, "feat: 大文件")
-    size = prepare(python_exe, work)["size"]
-    assert size["lines"] == 2300 and size["reviewers"] == 3
+    result = prepare(python_exe, work)
+    size = result["size"]
+    assert size["lines"] == 2300 and size["reviewers"] == 1 and size["over_capacity"]
+    assert result["plan"]["slots"][0]["hunks"][0]["range"] == "@@ -0,0 +1,2300 @@"
+
+
+def baseline(python_exe, work):
+    skipped = prepare(python_exe, work)
+    assert skipped["skip_review"] and not record(python_exe, work, skipped)
+    (work / "src/seed.py").write_text("SEED = 1\n")
+    commit(work, "test: 建立可审查基线")
+    return prepare(python_exe, work)
 
 
 def record_result(python_exe, work, *, against, head, extra=()):
@@ -83,7 +96,7 @@ def test_release_skips_after_feature_code_is_cherry_picked(python_exe, tmp_path)
 
 def test_dirty_loads_clear_and_includes_index_worktree_and_untracked(python_exe, tmp_path):
     _, work, _ = started(python_exe, tmp_path)
-    first = prepare(python_exe, work)
+    first = baseline(python_exe, work)
     assert record(python_exe, work, first)
     path = work / "src/service.py"
     original = path.read_text()
@@ -101,7 +114,7 @@ def test_dirty_loads_clear_and_includes_index_worktree_and_untracked(python_exe,
 
 def test_narrow_review_cannot_clear_head_and_changed_rules_cannot_skip(python_exe, tmp_path):
     _, work, _ = started(python_exe, tmp_path)
-    first = prepare(python_exe, work)
+    first = baseline(python_exe, work)
     assert record(python_exe, work, first)
     (work / "src/service.py").write_text("VALUE = 3\n")
     commit(work, "feat: 实现")
@@ -133,7 +146,7 @@ def test_requires_explicit_left_outside_delivery(python_exe, tmp_path):
 
 def test_schema_version_change_counts_as_rules_changed(python_exe, tmp_path):
     _, work, _ = started(python_exe, tmp_path)
-    plan = prepare(python_exe, work)
+    plan = baseline(python_exe, work)
     assert record(python_exe, work, plan)
     clear = plan["head"]
     manifest = work / ".mdf" / "manifest.yaml"
@@ -153,7 +166,7 @@ def test_another_tool_revision_reuses_the_clear_commit(python_exe, tmp_path):
     from conftest import skill_dir
 
     _, work, _ = started(python_exe, tmp_path)
-    plan = prepare(python_exe, work)
+    plan = baseline(python_exe, work)
     assert record(python_exe, work, plan)
     copy = tmp_path / "tool-b"
     shutil.copytree(skill_dir("mdf"), copy, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -278,7 +291,7 @@ def test_review_record_rejects_invalid_against_and_rules_changed_with_reasons(py
 
 def test_review_record_protects_dirty_head_mismatch_and_non_delivery_with_reasons(python_exe, tmp_path):
     repo, work, _ = started(python_exe, tmp_path)
-    first = prepare(python_exe, work)
+    first = baseline(python_exe, work)
     assert record(python_exe, work, first)
     (work / "src/service.py").write_text("VALUE = 2\n")
     commit(work, "feat: 实现")
@@ -302,7 +315,7 @@ def test_review_record_reports_clear_changed_on_concurrent_update(python_exe, tm
     from mdf_core.reviewing import prepare as review_prepare
 
     _, work, _ = started(python_exe, tmp_path)
-    first = prepare(python_exe, work)
+    first = baseline(python_exe, work)
     assert record(python_exe, work, first)
     (work / "src/service.py").write_text("VALUE = 2\n")
     commit(work, "feat: 并发目标")
@@ -320,7 +333,7 @@ def test_review_record_reports_clear_changed_on_concurrent_update(python_exe, tm
 
     monkeypatch.setattr(clear_commits, "record", racing_record)
     review_prepare.command_review_record(argparse.Namespace(
-        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False,
+        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False, run_dir=None,
     ))
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True

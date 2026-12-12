@@ -115,6 +115,7 @@ def test_two_readers_block_native_and_external_writers(tmp_path, monkeypatch):
     from mdf_core.hub.store import hub_root
     from mdf_core.foundation.errors import MDFError
     owner, _ = delivery(tmp_path)
+    (owner / "src/pending.py").write_text("value = 1\n")
     first = route(owner, "--no-external")
     second = take(owner, route(owner, "--external", "all", slot="reviewer-2"), "peer")
     root = hub_root(owner)
@@ -156,7 +157,7 @@ def test_post_commit_crash_and_model_validation(tmp_path, monkeypatch):
         assert report(repo, live, patch).returncode
     assert payload(report(repo, live, monkeypatch))["result"]["status"] == "done"
     assert "hub_conflict" in invoke(repo, "dispatch", "--kind", "code-review", "--slot", "reviewer-1",
-                                    "--payload-file", inputs(repo, model="high", rules={"mdf": "改变原文"})).stderr
+                                    "--payload-file", inputs(repo, model="high", instructions="改变原文")).stderr
     with monkeypatch.context() as patch:
         patch.setattr(store, "save_wait", crash)
         assert invoke(repo, "resume", "--task", key, "--expected-attempt", 1, "--reason", "补一项").returncode

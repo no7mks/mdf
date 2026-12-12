@@ -80,7 +80,8 @@ def wait(root, args):
             first = False
             pending = [t["task_id"] for t in tasks if t["status"] in PENDING]
             budget = {t["task_id"]: max(0, t["deadline"] - now) for t in tasks}
-        if not pending or any(t["status"] not in PENDING | DONE for t in tasks):
+        completed_shard = any(t.get("sharded") and t["status"] in DONE for t in tasks)
+        if completed_shard or not pending or any(t["status"] not in PENDING | DONE for t in tasks):
             return dict(tasks=tasks, pending=pending, remaining=budget,
                         results={t["task_id"]: result(root, t) for t in tasks if "result_ref" in t})
         time.sleep(min(.2, *(budget[k] for k in pending)))

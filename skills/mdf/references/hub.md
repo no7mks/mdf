@@ -32,7 +32,7 @@
 
 1. 进入 deliver、独立 intent 或单路续办时，先用 `status` 查占用，`workers [--delivery <slug>]` 查在线声明。
    有在途先找回 task_id 和 attempt，不重派。没有外部 Worker 且未强制外部时，沿用原生人选、流程和账本。
-2. 先按原 intent 决定实际人数、模型和范围。普通增量沿用冻结人数。指定单人增量覆盖本轮全部路径。
+2. 先按原 intent 决定实际人数、模型和范围。审查按[分片计划](code-review-sharding.md)派发。只读旁路禁用 Hub。
    只给每槽自己的输入，禁止复制兄弟 reviewer 或 best-of-n 的上下文、正文和报告。
 3. 每个 designer、baseline、reviewer、qa、dev 和 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
    仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。queued 只等待。找回旧任务时按其状态续办。
@@ -67,9 +67,13 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 | delivery_slug、instance、round | 交付名、交付实例和本轮标识，均为非空字符串 |
 | instructions | 本槽完整任务、操作顺序、限制、验收要求和报告格式 |
 | design_commit | qa/dev 固定设计 SHA，省略时取当前 owner HEAD |
-| left、head、scope、patch | reviewer 的完整左端 SHA、当前 HEAD、本槽范围和实际 patch 正文 |
-| rules、lint、measurements、previous | 规则原文对象、lint、测量与上轮问题。无适用项给空列表 |
-| reviewers、single_incremental | 无 roster 时的实际人数、是否指定单人增量。指定时 scope 为 full |
+| run_dir、left、head | 普通 reviewer 使用的 review-packet 目录及固定端点 |
+| plan_sha256、snapshot_digest | 取自 plan.json，Hub 在 owner 重算计划和快照，按授权槽注入 packet |
+| single_incremental | 与本轮计划一致。禁止自报人数、范围、规则、packet 或 patch |
+
+- 2A 依次用 code-review / reviewer-1 至 reviewer-S。2B 用 code-review-boundary / reviewer-(S+1)，先验收 2A。
+- 分片可分波或逐槽 wait → 验收 → release。wait 有完成片即返回，未完槽继续等，所有片和 2B 共用等待预算。
+- 仅重算为 sharded、槽位互斥且宿主声明隔离时可同轮复领。replicate、best-of-n 仍须独立执行者。
 
 `kind/slot` 可用 `design/designer`、`baseline/baseline`、`write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
 规则指纹沿用审查协议版本语义。输入另含 HEAD、index、tracked 和未忽略 untracked 内容摘要。

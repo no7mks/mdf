@@ -163,7 +163,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
 - github-flow + pr 下，`$mdf fix` 由入口转为 `$mdf deliver <bug-id>`。
   - 其他模式的独立 `$mdf fix` 不走交付主线，也不由 deliver 内部委托。
 - `$mdf bug close` 不作为 deliver 的直接阶段；consolidate 可按本契约内部委托，不改变独立调用的边界。
-- code-review 份数取冻结的 roster.reviewers；incremental-integration 与主链 verify 修绿的增量新一轮为 1。
+- code-review 按[分片计划](code-review-sharding.md)确定实际份数。冻结策略与单人增量均受容量保护。
 #### 触发与协调
 
 用户手动触发主线 intent，或显式调用 next 委托下一阶段。
@@ -345,6 +345,6 @@ fact update / fact audit 可独立运行；交付主链在 verify branch 之后�
 本节定义工具检查与主链修复后的进度约束。
 
 - 所有交付在 code-review 前增加 lint checklist 项；具体执行见 references/lint.md。
-- 主链 verify 修绿后改了业务内容时，内部委托 1 人增量 code-review；完成后才勾验证项。
+- 主链 verify 修绿后改了业务内容时，内部委托容量保护下的增量 code-review；完成后才勾验证项。
 - 增量审查修复后只补测失败和受影响 case，复用未受影响的通过结果；内部 smart 不递归开启 loop。具体范围与续办见 references/verify.md。
 - reviewer 严格只读；main Agent 收齐报告后核实、复现、修复并落盘证据。

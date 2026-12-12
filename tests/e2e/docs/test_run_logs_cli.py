@@ -126,16 +126,8 @@ def test_linked_worktree_with_readonly_main_repo_falls_back_to_mdf_log_dir(
         review_ctx_file = tmp_path / "review-context.json"
         review_report_file = tmp_path / "review-report.json"
         review_ctx_file.write_text(json.dumps(review_ctx), encoding="utf-8")
-        review_keys = (
-            "schema_version", "mode", "against", "head",
-            "rules_sha256", "context_sha256", "paths",
-        )
-        review_report = {
-            **{k: review_ctx[k] for k in review_keys},
-            "decision": "pass",
-            "incomplete": [],
-            "findings": [],
-        }
+        from support_review import passing
+        review_report = passing(review_ctx)
         review_report_file.write_text(json.dumps(review_report), encoding="utf-8")
         review_check = payload(
             mdf(

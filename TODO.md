@@ -1,6 +1,6 @@
 # MDF 演进待办清单
 
-本清单对齐双机实战诊断与仓库代码真值，将同模块强耦合工作合并为 9 项可独立交付闭环的任务。
+本清单对齐双机实战诊断与仓库代码真值，将同模块强耦合工作合并为 2 项可独立交付闭环的任务。
 当前仅记录待办范围与验收目标。项目本体缓存、静态检查分层与外部有界等待已落地，后续按梯队推进。
 
 ## 清单维护规则
@@ -21,9 +21,9 @@
 
 - 证据契约的实施起点为 `70580640f1fc8684a475ef90d344bca19155b9c3`。
 - Issue #37 的 `smoke` 优化基线为 `ed14540bd6257ff7a5cbeab7479364bbb4028732`。该基线已落地以下能力。
-  - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）、
-    静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验、
-    受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
+  - 已落地项目本体缓存（`.mdf/cache/mdf-core/<commit>` 与已跟踪 `.agents/skills/mdf/` 薄入口）。
+  - 静态检查四档分层（`check`）、外部有界等待（`pr-watch` / `integrate poll`）、`consolidate` 全库 strict 校验。
+  - 受管复核记录（`.mdf/evidence.lock`）、`coverage` 分级验证、版本说明页模板及跨 Harness 本地 Hub 派发（`worker`）。
   - 事实页可按公开契约或架构拓扑校验指纹，模块契约面与私有实现的语义复核规则见[证据契约](skills/mdf/references/repository-contract.md)。
   - CI 模板从 runner pin 或目标提交的薄入口读取 Core 修订。PR 使用目标 SHA，push 使用 before。
 - 同仓 PR 的验证对象为候选提交。快车道以目标侧策略准入；独立轻审在目标 checkout 读取规则，候选 diff 作为数据传入。
@@ -36,8 +36,7 @@
 
 | 阶段 / 梯队 | 任务 | 推进原则 |
 | --- | --- | --- |
-| 条件提前项 | `T06` | 常规排第三梯队；大改造前优先前置（`code-review.md` 已拆至 350 行，前置完成） |
-| 第三梯队（深水区契约） | `T08` → `T09`（及未提前的 `T06`） | 先评估 `smoke` 耗时（343.22s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
+| 第三梯队（深水区契约） | `T08` → `T09` | 先评估 `smoke` 耗时（343.22s/500s）与协议/包体积；按痛点先做 `T08`，`T09` 最后收尾 |
 
 - 只实现最新唯一契约，不引入旧版兼容层、双轨协议或历史识别分支。
 - 本仓库自身仅使用 `master` 分支开发与提交；全局禁用 `rebase`，异名分支禁用 `ff-only` merge。
@@ -55,35 +54,13 @@
   - 分开统计进程内退避查询、宿主事件唤醒次数与大模型主动轮询推理轮次。
   - Tokens 区分 `input`、`cached input` 与 `output`，结合返工轮次、压缩次数及新增目录/提交数前后对照。
 
-## T06 大体积增量按模块分片审查与边界汇总
-
-- [ ] 当未审增量超过单次有效审阅阈值时，自动由“多人重审整包”切换为“按模块隔离分片审查 + 跨模块边界汇总”。
-- 优先级：条件提前项（常规列第三梯队；启动任何跨模块大体积重构前优先前置实施）；派工底线复用[公共派工头](skills/mdf/references/dispatch-header.md)。
-- 现状：冻结 `roster` 默认 `replicate`（多人审同一整包）；无 `roster` 不拆分超大单模块；`assets/ci/review.py` 仅按路径步进轮询且缺跨模块边界汇总；
-  `379c24b` 已将 [code-review.md](skills/mdf/references/code-review.md) 拆出 [code-review-repair.md](skills/mdf/references/code-review-repair.md) 并降至 350/500 行，拆页前置已完成。
-- 实施范围：
-  - 设定单名 Reviewer 有效上下文容量阈值（综合未审净 Diff 体积、文件数与必要上下文）；超阈值自动切换分片审查，不再叠加整包 `replicate` 人数硬抗。
-  - 按 `.mdf/modules.yaml` 模块边界与目录内聚度切分局部审查片，单模块仍超阈值时按子包/职责边界二次切分，确保待审路径全覆盖无遗漏。
-  - 每片仅注入该片 Diff、所属模块契约及直接关联接口上下文，避免无关大体积变更稀释注意力。
-  - 各分片独立盲审完成后，执行一次轻量的**跨模块交互边界专项汇总**（聚焦接口契约、数据流转、错误传播与共享状态）。
-  - 对齐本地交付审查、`--against` 旁路与项目侧 CI 审查示例的分片与局部重审范围（修复后仅重审受影响分片及关联边界）。
-- 边界与待决策：
-  - 中小体积常规变更保持现有简洁审查路径；开展大改造前可先落地本地与 `--against` 分片主路径，不必等全套周边一并就绪。
-- 完成并删除的条件：
-  - 百文件、兆级跨模块重构中每位 Reviewer 仅接收容量阈值内的内聚分片，不再因上下文过载漏审或中止审查。
-  - 跨模块边界缺陷能被边界汇总检出，局部修复无需全片重审。
-- 参考起点：
-  - [审查派发与协议](skills/mdf/references/code-review.md)
-  - [审查准备实现](skills/mdf/scripts/mdf_core/reviewing/prepare.py)
-  - [项目侧 CI 分派示例](skills/mdf/assets/ci/review.py)
-
 ## T08 验证与审查凭证的跨设备可携带与 `IG` 互认
 
 - [ ] 建立基于内容树与规则指纹的凭证核验底座，打通跨设备增量凭证同步与远端集成门禁（`IG`）互认。
 - 优先级：第三梯队（深水区契约，先于 `T09`；启动前评估 `smoke` 耗时与包体积治理）；
   工具修订与凭证规则沿用项目本体缓存：兼容修订保留既有凭证，契约版本看 manifest 的 `schema_version`。
-- 现状：`ca06bca` 已通过 [verification_inputs.py](skills/mdf/scripts/mdf_core/execution/verification_inputs.py) 支持单机纯非输入文档改动复用慢测试，
-  但 `clear-commits.json` 仍仅保存在单机本地 `.git/mdf/` 且只存四个 commit SHA，双机切换续办同一分支无法共享已完成的验证与审查基线。
+- 现状：`ca06bca` 已通过 [verification_inputs.py](skills/mdf/scripts/mdf_core/execution/verification_inputs.py) 支持单机纯非输入文档改动复用慢测试。
+  `clear-commits.json` 仍仅保存在单机本地 `.git/mdf/` 且只存四个 commit SHA。双机切换续办同一分支无法共享已完成的验证与审查基线。
 - 实施范围：
   - 将 `verify`、`code-review`、`fact-audit` 凭证锚定到**内容树（`tree` SHA）+ 生效规则/配置指纹 + 报告摘要指针**，支持跨 commit 与跨端等价核验。
   - 对比轻量远端 Git 引用（如专用命名空间 ref / notes）与远端 `IG` 检查记录的读写成本和离线可用性，选定最小可携带载体。

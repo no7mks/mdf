@@ -11,14 +11,14 @@
 - 交付 reviewer 通过回复返回报告。派不出下一级 subagent 时就地审完，不得把未审查交回。
 - reviewer 可以读取和搜索项目文件、读取 Git 对象；权限由调用方落实。
 - 交付 controller 在派发前准备 lint、测量、验证报告，全部独立审查返回前不修改审查对象。
-- `--read-only` 跳过修复与返工，不要求交付材料，不勾 objectives；worktree 必须 clean。有冻结 roster 时按 roster。没有 roster 则按总行数定人数；人数大于 1 才按模块相近度切开。
+- `--read-only` 跳过修复与返工，不要求交付材料，不勾 objectives；worktree 必须 clean。按[分片计划](code-review-sharding.md)派发，全部过程文件在仓外。
 - 未审查不得写入 incomplete，也不得因此把 decision 写成 needs-review。diff 体积、path 数量、任务大小与派发失败同样不得。
 - 下方 reviewers、owner、增量与 delivery 字段仅适用于交付模式；`--read-only` 使用独立报告 schema。
 - 本地完整流程及修复窗继续按 [code-review](code-review.md) 执行。
 
 ## 上下文与范围
 
-本节规定 controller 交付给各 reviewer 的固定输入。
+本节列出 controller 的固定上下文。各 reviewer 仅收到本槽白名单输入。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -39,7 +39,7 @@
 - 审查正确性、验收覆盖、测试质量、code smell、架构合理性与非必要复杂度。
 - MDF rule 与 project rule 原文均须传入；冲突时 project rule 优先。
 - replicate 每人覆盖全部路径。partition 下每位 reviewer 仅接收本人切片的 paths 和 diff，声明的路径须与派工切片一致。所有报告覆盖并集须完整。
-  - CI controller 按 paths 顺序轮流派给各 reviewer，按派工顺序校验报告。增量轮每人仍须复核全部旧 findings。
+  - 2A 按 slot_id、shard_id 校验。增量仅复核 assigned_previous_findings，返回 handoff_digest。
 - 单人覆盖全部范围；同一轮的审查者不共享彼此 findings。
 - `.mdf/modules.yaml` 的 ignore、规模与拆分规则遵循固定策略和测量报告，不手工重复计数。
 - 默认 release 不得因 child 已审而跳过上一正式版本以来的变化；独立 against 按指定历史版本与当前 HEAD。
@@ -54,7 +54,7 @@ mode=against 使用 [独立报告 schema](../assets/templates/against-review-rep
 - 工具失败使用 error；changes_requested 必须有 finding；不因未运行 tests 自动降低优先级。
 - incomplete 仅在 decision 为 error 时可以非空，且只记工具失败。不得写入尚未读完的 path。不将不存在的 MDF 交付材料列为缺项。
 - 未审查不是合法 decision。diff 体积、path 数量、任务大小与派发失败都不得作为 incomplete 或 needs-review。
-- 不要求独立 reviewer 份数、owner 裁定或旧 finding 表；修复后须 clean 提交，再重新完整审查。
+- 按 plan_mode 核验 shard_reports 与 boundary_review，汇总 findings 不得遗漏或改写。不设 CI Owner 裁定层。
 
 ## Findings 与裁定
 
@@ -75,7 +75,7 @@ mode=against 使用 [独立报告 schema](../assets/templates/against-review-rep
 - CI owner 不按票数裁定；未完成裁定或等待复现不得 approve/merge。
 - priority 使用 0–3；P0/P1 为本轮自动批准的阻断项，其他采纳项可作为建议。
 - 增量报告逐项复核旧 finding：resolved、reopened 或 not_applicable，并给证据。
-- reopened 旧项由原 reviewer 在 findings 保留原 ID、完整证据与原级别；缺项或未裁定时只能 needs-review/error。
+- reopened 旧项由路由槽在 findings 保留原 ID、完整证据与原级别，禁止 pass。
 - findings 可交回开发侧；范围、规则与份数符合原 intent 才可复用独立报告。
 - CI 报告保存 SHA；交付终稿正文继续无 SHA，不互相覆盖。父 PR 返工备注按 code-review 的 Record 条款保留。
 - 每轮报告保留固定 delivery_base；增量仅推进 review_base/head，首次 release 的后续轮也不能改变交付基线。
@@ -85,8 +85,8 @@ mode=against 使用 [独立报告 schema](../assets/templates/against-review-rep
 本节只约束项目 CI controller 的启动方式。`code-review` 命令按「派发」执行；启动不了 reviewer 时由主 Agent 审查，不得未审完结束。
 
 - schema 见 [CI 报告 schema](../assets/templates/ci-review-report.schema.json)。
-- 交付 controller 先执行 `review-context`，再独立启动冻结人数份 Codex/Cursor CLI。
-- controller 落盘 reviewer 回复；CI owner 接收全部报告后汇总为 schema 指定的最终 JSON。
+- 交付 controller 先执行 `review-context --output-file`，再按计划独立启动 2A 和适用的 2B。
+- controller 保留回执并装配最终报告。CI Owner 仅返回 decision、incomplete、adjudications。
 - Codex 使用 `codex exec`；Cursor 使用 `agent -p`。两者按项目配置落实只读权限。
 - Cursor 的 JSON envelope 先提取 result；必须为完整 JSON，不猜测或修补损坏输出。
 - controller 执行 `review-report-check`，并核对 checkout、Git diff 及实际 head 未越界变化。

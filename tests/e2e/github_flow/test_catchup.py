@@ -30,6 +30,8 @@ def complete(python_exe, work, head):
 
 def test_remote_release_changes_require_incremental_validation(python_exe, tmp_path, monkeypatch):
     _repo, remote, work, peer = prepared(python_exe, tmp_path, monkeypatch)
+    (peer / "ci.sh").write_text("echo ok\n")
+    (peer / "uv.lock").write_text("version = 1\n")
     incoming = advance(peer)
     synced = payload(mdf(python_exe, "catch-up", "--repo", str(work)))
     assert synced["completed"] is False and synced["remote"] == incoming
@@ -39,6 +41,14 @@ def test_remote_release_changes_require_incremental_validation(python_exe, tmp_p
     assert "- [ ] catch-up" in objectives and "- [ ] consolidate" in objectives
     assert synced["plan"]["review"]["action"] == "focused"
     assert synced["plan"]["verify"]["action"] == "smart"
+    review = synced["plan"]["review"]
+    plan = synced["plan"]["review_plan"]
+    assert plan["integration"] == review and plan["single_incremental"]
+    assert {"ci.sh", "uv.lock"} <= {p for slot in plan["slots"] if "_unowned" in slot["buckets"] for p in slot["paths"]}
+    frozen = tmp_path / "review.json"
+    frozen.write_text(json.dumps(review))
+    rebuilt = payload(mdf(python_exe, "review-prepare", "--repo", str(work), "--paths-file", str(frozen)))["result"]
+    assert rebuilt["plan"] == plan
     assert "src/service.py" in synced["plan"]["verify"]["paths"]
     assert (work / "src/service.py").read_text() == "remote = True\n"
     assert error_of(mdf(python_exe, "publish", "--repo", str(work)))["error"] == "stage_prerequisite"
