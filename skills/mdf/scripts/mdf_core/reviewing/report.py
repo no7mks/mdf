@@ -5,6 +5,7 @@ from pathlib import Path
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.lifecycle.delivery_state import read_json
 from mdf_core.reviewing.context import fingerprint
+from mdf_core.reviewing.scope import assigned_paths
 
 DECISIONS = {"pass", "changes_requested", "needs-review", "error"}
 
@@ -25,6 +26,8 @@ def validate(context, report):
                 "roster", "paths", "incomplete", "round"}
     require(isinstance(context, dict) and required <= set(context), "context 缺少必需字段")
     require(isinstance(context["paths"], list) and all(isinstance(p, str) for p in context["paths"]), "context paths 无效")
+    scope = set(context["paths"])
+    require(len(context["paths"]) == len(scope), "context paths 不得重复")
     require(isinstance(context["incomplete"], list) and isinstance(context["roster"], dict), "context 结构无效")
     require(type(context["roster"].get("reviewers")) is int and context["roster"]["reviewers"] > 0, "context 人数无效")
     require(context["roster"].get("review_strategy") in {"replicate", "partition"}, "context 策略无效")
@@ -43,18 +46,23 @@ def validate(context, report):
     identities, covered, findings, reopened = set(), set(), {}, set()
     previous = context.get("previous_report") or {}
     old_findings = {f["id"]: f for r in previous.get("reviewers", []) for f in r.get("findings", [])}
-    for reviewer in reviewers:
+    expected_slices = assigned_paths(context["paths"], context["roster"])
+    for index, reviewer in enumerate(reviewers):
         require(isinstance(reviewer, dict), "reviewer 必须为 object")
         name = reviewer.get("id")
         require(isinstance(name, str) and name.strip() and name not in identities, "reviewer 身份缺失或重复")
         identities.add(name)
         require(reviewer.get("rules_sha256") == context["rules_sha256"], "reviewer rule 指纹不符")
         require(isinstance(reviewer.get("incomplete"), list), "reviewer 需要 incomplete")
-        require(isinstance(reviewer.get("paths"), list), "reviewer 需要 paths 覆盖声明")
+        require(isinstance(reviewer.get("paths"), list) and all(isinstance(p, str) for p in reviewer["paths"]),
+                "reviewer 需要字符串列表 paths 覆盖声明")
         own = set(reviewer["paths"])
-        require(own <= set(context["paths"]), "reviewer 范围超出本轮")
+        require(len(reviewer["paths"]) == len(own), "reviewer paths 不得重复")
+        require(own <= scope, "reviewer 范围超出本轮")
         if context["roster"]["review_strategy"] == "replicate" or len(reviewers) == 1:
-            require(own == set(context["paths"]), "replicate 或单人必须覆盖本轮全部路径")
+            require(own == scope, "replicate 或单人必须覆盖本轮全部路径")
+        else:
+            require(own == set(expected_slices[index]), "partition 覆盖范围与派工切片不符")
         covered |= own
         require(isinstance(reviewer.get("findings"), list), "reviewer 需要 findings")
         for item in reviewer["findings"]:
@@ -71,7 +79,7 @@ def validate(context, report):
             rows = reviewer["previous_findings"]
             require(len(rows) == len(old_findings) and {f["id"] for f in rows} == set(old_findings), "上轮问题复核表不完整")
             reopened.update(f["id"] for f in rows if f["state"] == "reopened")
-    require(covered == set(context["paths"]), "本轮路径覆盖不完整")
+    require(covered == scope, "本轮路径覆盖不完整")
     adjudications = report.get("adjudications")
     require(isinstance(adjudications, list), "需要 CI owner adjudications")
     adjudicated = set()

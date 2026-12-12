@@ -104,7 +104,7 @@
 | objects | 是 | bugs、archive、moves、jot、make-id、对象校验、yamlutil |
 | docs | 是 | audit、check entry、validate_*、doc_size |
 | init | 是 | init_repo、commands_misc、prepare-git、bootstrap |
-| integrate | 否 | integrate、integrate_http、integrate_store |
+| integrate | 是 | integrate、integrate_http、integrate_store |
 | deploy | 否 | 项目本体 upgrade、detach |
 | reconcile | 是 | 历史补账、外部 evidence、双 flow 通道与发布顺序；见 [专项目标](reconcile.md) |
 

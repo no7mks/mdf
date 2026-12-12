@@ -38,7 +38,8 @@
 - 同时读取必要上下文，不仅审 diff、标题或文件名。
 - 审查正确性、验收覆盖、测试质量、code smell、架构合理性与非必要复杂度。
 - MDF rule 与 project rule 原文均须传入；冲突时 project rule 优先。
-- replicate 每人覆盖全部路径；partition 由 controller 切片，所有报告覆盖并集须完整。
+- replicate 每人覆盖全部路径。partition 下每位 reviewer 仅接收本人切片的 paths 和 diff，声明的路径须与派工切片一致。所有报告覆盖并集须完整。
+  - CI controller 按 paths 顺序轮流派给各 reviewer，按派工顺序校验报告。增量轮每人仍须复核全部旧 findings。
 - 单人覆盖全部范围；同一轮的审查者不共享彼此 findings。
 - `.mdf/modules.yaml` 的 ignore、规模与拆分规则遵循固定策略和测量报告，不手工重复计数。
 - 默认 release 不得因 child 已审而跳过上一正式版本以来的变化；独立 against 按指定历史版本与当前 HEAD。

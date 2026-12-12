@@ -13,6 +13,7 @@ from mdf_core.foundation.errors import MDFError  # noqa: E402
 from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import validate  # noqa: E402
+from mdf_core.reviewing.scope import assigned_paths, filter_diff  # noqa: E402
 from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source  # noqa: E402
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
@@ -100,10 +101,11 @@ def run(args):
     reviewer_schema = output / 'reviewer.schema.json'
     reviewer_schema.write_text(json.dumps(schema['$defs']['reviewer']))
     reviewers = []
-    count = ctx['roster']['reviewers']
-    for index in range(count):
-        assigned = (ctx['paths'][index::count] if ctx['roster']['review_strategy'] == 'partition' and count > 1
-                    else ctx['paths'])
+    slices = assigned_paths(ctx['paths'], ctx['roster'])
+    for index, assigned in enumerate(slices):
+        reviewer_ctx = ctx
+        if ctx['roster']['review_strategy'] == 'partition' and len(slices) > 1:
+            reviewer_ctx = {**ctx, 'paths': assigned, 'diff': filter_diff(ctx.get('diff', ''), assigned)}
         old_reports = (ctx.get('previous_report') or {}).get('reviewers', [])
         owned = old_reports[index]['findings'] if old_reports else []
         prompt = ('按 stdin 中的 MDF 共用 Review 协议执行独立静态审查。只读项目，不运行 tests 或 MDF CLI。'
@@ -112,7 +114,7 @@ def run(args):
                   f'你的 id 为 r{index + 1}，新 findings id 使用 r{index + 1}-fN。'
                   'owned_previous_findings 中重新打开的旧项，须在 findings 保留原 ID、完整证据和原级别。')
         reviewers.append(invoke(repo, args.backend, prompt,
-                                {'context': ctx, 'assigned_paths': assigned, 'owned_previous_findings': owned},
+                                {'context': reviewer_ctx, 'assigned_paths': assigned, 'owned_previous_findings': owned},
                                 reviewer_schema, output / f'reviewer-{index + 1}'))
         if snapshot(repo) != original:
             raise MDFError('reviewer 越过只读边界；保留现场和报告', code='reviewer_modified_checkout')

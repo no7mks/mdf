@@ -73,6 +73,34 @@ def test_report_checker_accepts_both_cli_outputs(python_exe, tmp_path, monkeypat
     assert checked['result']['valid'] and checked['result']['decision'] == 'pass'
 
 
+def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, monkeypatch):
+    _, work, initial = ready_context(python_exe, tmp_path, monkeypatch)
+    delivery = work / 'changes/unreleased/service-health/delivery.json'
+    data = json.loads(delivery.read_text())
+    data['roster'].update(reviewers=2, review_strategy='partition')
+    delivery.write_text(json.dumps(data))
+    for name in ('a.py', 'b.py'):
+        (work / 'src' / name).write_text('VALUE = 1\n')
+    commit(work)
+    context = payload(mdf(python_exe, 'review-context', '--repo', str(work), '--source', initial['source'],
+                          '--head', 'HEAD', '--policy-ref', 'develop'))['result']
+    assert context['paths'] == ['src/a.py', 'src/b.py']
+    ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
+    ctx.write_text(json.dumps(context))
+    report = passing(context)
+    template = report['reviewers'][0]
+
+    def check(first, second):
+        report['reviewers'] = [{**template, 'id': 'r1', 'paths': first}, {**template, 'id': 'r2', 'paths': second}]
+        output.write_text(json.dumps(report))
+        return mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output))
+
+    a, b = context['paths']
+    assert payload(check([a], [b]))['result']['valid']
+    for failed in (check([b], [a]), check([a, b], [])):
+        assert failed.returncode != 0 and 'invalid_review_report' in failed.stderr
+
+
 @pytest.mark.parametrize('damage', ['head', 'rules', 'count', 'paths', 'incomplete', 'unadjudicated', 'reproduction'])
 def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeypatch, damage):
     _, _, context = ready_context(python_exe, tmp_path, monkeypatch)

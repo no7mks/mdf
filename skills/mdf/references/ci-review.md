@@ -110,8 +110,9 @@ python3 -B "$MDF_ROOT/assets/ci/review.py" \
 ```
 
 - 项目先运行 lint/tests，保存完整报告；CI checkout 固定在 review_head。
-- controller 生成 context.json，按 roster 分别启动独立 reviewer，partition 时分配路径切片。
-- CI owner 读取全部独立报告，按静态证据逐项裁定，需要复现或修复时交回开发侧。
+- controller 保存完整 context.json，按 roster 分别启动独立 reviewer。
+  - 多人 partition 时，仅按派工切片裁剪传给各 reviewer 的 paths 与 diff。保留完整 previous_report 和原 context_sha256。
+- CI owner 接收完整 context 和全部独立报告，按静态证据逐项裁定，需要复现或修复时交回开发侧。
 - controller 校验最终报告，保存 checked.json；非 pass 退出非零，保留全部日志。
 
 - backend 可选 codex 或 cursor；Cursor 使用 agent 的 ask print mode，Codex 使用 read-only exec。

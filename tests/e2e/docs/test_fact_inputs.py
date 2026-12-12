@@ -95,6 +95,34 @@ def test_report_check_ignores_history_only_head_change(python_exe, tmp_path):
     assert result['result']['decision'] == 'pass' and 'head' not in ctx['input_identity']
 
 
+def test_fact_inputs_ignore_python_caches(tmp_path, monkeypatch):
+    repo, base = repository(tmp_path)
+    tool_root = tmp_path / 'installed'
+    monkeypatch.setattr(fact_identity, '__file__', str(tool_root / 'scripts/mdf_core/reviewing/fact_identity.py'))
+    caches = []
+    for area in ('scripts', 'assets/ci', 'assets/host', 'references'):
+        folder = tool_root / area
+        (folder / '__pycache__').mkdir(parents=True)
+        (folder / 'tool.py').write_text('VALUE = 1\n')
+        caches.extend(folder / name for name in (
+            '__pycache__/tool.cpython-313.pyc', '__pycache__/tool.cpython-314.pyc',
+            '__pycache__/other.py', 'tool.pyc', 'tool.pyo', 'extra.PYC', 'extra.PyO'))
+    manifest = fact_identity.tool_manifest(tool_root)
+    assert len(manifest) == 4
+    (tool_root / 'scripts/folder.py').mkdir()
+    assert fact_identity.tool_manifest(tool_root) == manifest
+    ctx = context_module.fact_context(repo, base)
+    for data in (b'first', b'changed', None):
+        for path in caches:
+            if data is None:
+                path.unlink()
+            else:
+                path.write_bytes(data)
+        assert fact_identity.tool_manifest(tool_root) == manifest
+        assert fact_identity.input_identity(repo) == ctx['input_identity']
+        fact_identity.check_fact_inputs(repo, ctx)
+
+
 @pytest.mark.parametrize('area', ['scripts', 'references', 'assets'])
 def test_report_check_rejects_changed_mdf_files(tmp_path, monkeypatch, area):
     repo, base = repository(tmp_path)

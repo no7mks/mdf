@@ -8,11 +8,12 @@ from mdf_core.reviewing.worktree import file_manifest, git, sha, worktree_files
 
 
 def tool_manifest(root):
-    paths = set((root / 'scripts').rglob('*.py'))
+    paths = {p for p in (root / 'scripts').rglob('*.py') if p.is_file()}
     for directory in ('references', 'assets'):
         paths.update(p for p in (root / directory).rglob('*') if p.is_file())
     return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(paths)}
+            for p in sorted(paths)
+            if '__pycache__' not in p.relative_to(root).parts and p.suffix.lower() not in {'.pyc', '.pyo'}}
 
 
 def input_identity(repo):

@@ -43,7 +43,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit-report-check \
 | --- | --- | --- |
 | context → report | schema_version / mode / operation | 3 / against / fact-audit |
 | context → report | against / worktree_sha256 | 基线 SHA；当前工作区树指纹 |
-| context | input_identity | HEAD / shallow / 工具指纹 |
+| context | input_identity | shallow / 工具指纹 |
 | report | paths / implementation_paths / document_paths / related_documents | 已复核范围，不超出 context |
 | report | findings / warnings / incomplete / decision | 语义与完成状态 |
 
