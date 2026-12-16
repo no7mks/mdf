@@ -17,11 +17,16 @@ from .store import canonical, digest, encode, require
 HUB_WRAPPER_BYTES = 1024
 
 ROLES = {"code-review-boundary": "reviewer", "code-review": "reviewer", "write-tests": "qa", "implement": "dev", "converge": "converge",
-         "design": "designer", "baseline": "baseline"}
+         "design": "designer", "baseline": "baseline", "design-review": "design-review"}
 
 
 def head(repo):
     return git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def design_checked(root):
+    steps = split_objectives_steps((root / "objectives.md").read_text())[1]
+    return re.search(r"(?m)^[-*]\s+\[[xX]\]\s+design(?![\w-])", steps)
 
 
 def identity(path):
@@ -101,8 +106,7 @@ def handoff(task, output):
                 "Baseline 必须在派发提交上完成新的提交")
         root, data = locate(owner)
         committed_design(owner, root, data)
-        steps = split_objectives_steps((root / "objectives.md").read_text())[1]
-        require(re.search(r"(?m)^[-*]\s+\[[xX]\]\s+design(?![\w-])", steps), "objectives 未勾选 design")
+        require(not design_checked(root), "Baseline 提交不得勾选 design")
         require(not git(owner, "status", "--porcelain").stdout, "Baseline 工作区须干净")
     elif task["role"] == "converge" and task["local"]["roles"]:
         require(task.get("joined"), "尚未完成 roster-join")
@@ -172,13 +176,18 @@ def assemble(repo, kind, slot, payload):
     if details["kind"] in {"feature", "bugfix", "adhoc", "release", "hotfix"}:
         require(slug == unreleased_slug(details), "交付名与 owner 分支不符")
     if (repo / "changes/unreleased" / slug / "delivery.json").exists() or role != "reviewer":
-        _, data = locate(repo)
+        root, data = locate(repo)
         require(data["branch"] == branch and data["slug"] == slug, "owner 交付不匹配")
         roster = data["roster"]
-        if role in ("designer", "baseline"):
+        if role in ("designer", "baseline", "design-review"):
             require(data["needs_design"], "交付无需设计")
-        if role == "baseline":
+        if role in ("baseline", "design-review"):
             require(isinstance(payload.get("confirmed_design"), str) and payload["confirmed_design"].strip(), "需要已确认方案原文")
+        if role == "design-review":
+            from mdf_core.lifecycle.delivery_state import committed_design
+            require(not git(repo, "status", "--porcelain").stdout, "design-review 只审已提交的干净基线")
+            committed_design(repo, root, data)
+            require(not design_checked(root), "design 项须在评审通过后才勾选")
     elif git(repo, "config", "--get", roster_config_key(branch), check=False).returncode == 0:
         roster = read_roster_config(repo, branch)
     authorization = {}
@@ -194,6 +203,16 @@ def assemble(repo, kind, slot, payload):
         model = payload.get("model")
         require(isinstance(model, str) and model.strip() and payload.get("model_request", model) == frozen,
                 "Baseline 须提供冻结的模型描述和已解析的具体模型", "invalid_roster")
+    if role == "design-review":
+        frozen = (roster or {}).get("models", {}).get("design-review")
+        if frozen:
+            model = payload.get("model")
+            require(isinstance(model, str) and model.strip() and payload.get("model_request", model) == frozen,
+                    "design-review 须提供冻结的模型描述和已解析的具体模型", "invalid_roster")
+        else:
+            require("model" not in payload and "model_request" not in payload,
+                    "未配置 design-review 模型时不提模型或 effort", "invalid_roster")
+            model = None
     require(not model or payload.get("model", model) == model, "模型与冻结 roster 不符", "invalid_roster")
     if "model" in payload:
         require(isinstance(payload["model"], str) and payload["model"].strip(), "非法模型名称")
@@ -212,7 +231,7 @@ def assemble(repo, kind, slot, payload):
     source = git(repo, "remote", "get-url", "origin", check=False).stdout.strip()
     shared = dict(source=digest((source or local["git_common_dir"]).encode()), delivery_slug=slug,
                   instance=payload["instance"], round=payload["round"], input_sha=owner_sha, head=owner_sha,
-                  left=payload.get("left"), design_commit=owner_sha if role == "baseline" else payload.get("design_commit", owner_sha),
+                  left=payload.get("left"), design_commit=owner_sha if role in ("baseline", "design-review") else payload.get("design_commit", owner_sha),
                   kind=kind, role=role, index=index, slot=f"{role}-{index}", model=model or payload.get("model"),
                   snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
     if authorization:
@@ -227,4 +246,4 @@ def assemble(repo, kind, slot, payload):
                 "设计基线不在 owner 历史")
     shared["input_digest"] = digest(encode([shared, payload]))
     return dict(**shared, local=local, read_set=[str(repo)] if role != "converge" else [],
-                write_set=[] if role in ("reviewer", "designer") else [str(target), *roles.values()])
+                write_set=[] if role in ("reviewer", "designer", "design-review") else [str(target), *roles.values()])

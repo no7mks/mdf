@@ -25,8 +25,17 @@
                  │
                  ├──── 缺确认 ─────────────────→ 2 Clarify
                  ├──── policy/suite 可修正 ────→ 3 Baseline
-                 ├──── 通过 ───────────────────→ [结束]
-                 └──── 其他失败/缺失 ──────────→ [停止并报告]
+                 ├──── 其他失败/缺失 ──────────→ [停止并报告]
+                 │
+                 ▼ 已提交
+┌──────────────────────────────────┐
+│ 4 Design review                  │
+└────────────────┬─────────────────┘
+                 │
+                 ├──── 产物不符或可修 ────→ 3 Baseline
+                 ├──── 方案有问题 ────────→ [停止并回 2]
+                 ├──── 其他失败/缺失 ─────→ [停止并报告]
+                 └──── 通过 ──────────────→ [勾选并结束]
 ```
 
 ## 工作流（唯一执行契约）
@@ -40,14 +49,20 @@
 - 步骤 2 前按 [Hub](hub.md) 派发 design/designer。原生授权由当前 Agent 起草；外部授权等只读交卷，核对快照并 release 后再确认。
 - 步骤 2 读取并内部执行 `references/clarify.md`；确认的是方案稿，底座文件由步骤 3 写入。
 - 确认后以同一 round 和已确认方案派发 baseline/baseline。queued 时等待，外部 Worker 占用下述名额，原生路径启动恰好 1 个 owner subagent 执行步骤 3。
-  - 该 subagent 按 `assets/templates/design.md` 写入设计、共用代码底座并自勾 objectives。
+  - 该 subagent 按 `assets/templates/design.md` 写入设计、policy 与共用底座并提交。不勾 design。
   - 独立调用与 deliver 委托都如此；不计入 roster，不可配人数。
+- 步骤 3 验收后派发 design-review/design-review，审 Baseline 刚刚提交的那一次。每次进入 design 都派，包括修订。
+  - 恰好 1 个只读 subagent。不可配人数，不建角色 worktree，不计入 roster。没有模型键也派。
+  - 不改文件，不重写方案，不在 subagent 内 grilling。不审实现，也不审 write-tests 的测试。
+- 主 Agent 核实结论。产物与已确认方案不符，或契约缺口可修，回步骤 3。方案本身有问题则停止并回步骤 2。
+  - 通过后才把 objectives 的 design 项改为 `[x]` 并提交。不另加清单项。返工沿用 design 阶段既有预算。
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Check | 约束 | 确认 start、kind 并加载核对项目 rule | start、kind、objectives、rule 原文与指纹 | 2 | 停止并报告 |
 | 2 | Clarify | 约束 | 委托 clarify，确认设计、测试策略及双方共用代码底座 | 用户确认的设计与底座方案 | 3 | 停止并报告 |
-| 3 | Baseline | Subagent | 写设计、底座并提交基线 | design、底座、勾选、提交 | 结束 | 缺确认回 2；可修正则 3；否则停 |
+| 3 | Baseline | Subagent | 写设计、底座并提交基线 | design、底座、提交 | 4 | 缺确认回 2；可修正则 3；否则停 |
+| 4 | Design review | Subagent | 只读审刚提交的设计稿与底座 | 评审结论 | 核实后勾选并结束 | 可修回 3；方案问题停并回 2；其他停 |
 
 ## 术语与数据结构
 
@@ -58,7 +73,8 @@
 - 步骤 2 的 Clarify 使用 merge 后规则，确认稿包含 rule 来源与内容指纹。
 - 步骤 3 分派前再核对规则，向 owner subagent 完整传递适用 MDF rule 与 project rule 原文。
 - subagent 将来源与内容指纹写入 design.md；主 Agent 验收前重新加载核对。
-- 规则变更按项目阶段 rule 契约停止；确认后回步骤 2，不沿用旧方案或旧 Baseline 通过结论。
+- 规则变更按项目阶段 rule 契约停止；确认后回步骤 2，不沿用旧方案、旧 Baseline 或旧 design-review 结论。
+- 步骤 4 分派前再核对规则，把适用 rule 原文与已确认方案交给只读评审。
 
 ### 范围与前置条件
 
@@ -78,9 +94,9 @@
 - 步骤 1 按 kind 核对依据：feature 为 PRP；bugfix 为 Bug；release 为版本与 objectives；
   hotfix 核对分支名称与版本约定，热修复范围在步骤 2 确认；定版见 [Hotfix 版本](hotfix-version.md)。
 - 四种 kind 的 objectives 均由 start 写入，步骤 1 缺失即停止并报告。
-- `needs_design: no` 或人工 feature 不进入本 intent，不添加 design 清单项。
+- `needs_design: no` 或人工 feature 不进入本 intent，不添加 design 清单项，也不派 design-review。
 - design 已勾或 design.md 已存在时（如 release/hotfix 经 target 记入新 Bug），步骤 2 确认修订。
-  - 步骤 3 原地修订 objectives 与 design 并重新勾选/提交。
+  - 步骤 3 原地修订并提交，design 项改回未勾。步骤 4 通过后再勾选。
   - deliver 委托按其 confidence 策略裁定。
 
 结束前必须把 write-tests 与 implement 后续都会依赖的共享代码底座写入仓库，
@@ -92,21 +108,23 @@
 
 ### Baseline 分派
 
-步骤 2 的只读 designer 与步骤 3 的可写 baseline 的原生任务与 Hub instructions 均以填好的 [公共派工头](dispatch-header.md) 开始。
+步骤 2 的只读 designer、步骤 3 的可写 baseline 与步骤 4 的只读 design-review，原生任务与 Hub instructions 均以填好的 [公共派工头](dispatch-header.md) 开始。
 
 当前 Agent 执行步骤 1–2 与交接核验，使用外部 designer 时读取其草稿后主持确认，不得代写 design.md、底座或勾选 design。
 无法提供 subagent 时停止，不降级代做。已有 Baseline 执行者先等待，不对同一
-owner 另开第二个。
+owner 另开第二个。步骤 4 同样不降级代做，也不并进 designer 或 code-review。
 
 分派前：
 
 - 调用可带 `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
-  以及 `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
-  - 若与已冻结值不同，启动步骤 3 前运行 `delivery roster` 写入。
+  以及 `--design-model`、`--design-review-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`。
+  - 若与已冻结值不同，启动步骤 3 或 4 前运行 `delivery roster` 写入。
   - design 已完成后不能改 qa/dev strategy（看 objectives 勾选）。
 - Clarify 确认方案后，读取 `roster.models.design`。若已配置，描述点名多个模型时只选其一
   （Baseline 仅一个 subagent），用宿主的 model 参数启动，并将该描述写入任务。
-  没有该键则不提模型。该键不用于 converge。
+  没有该键则不提模型。该键不用于 converge，也不给 design-review。
+- 派发步骤 4 时只读 `roster.models.design-review`。有则只选其一，用宿主的 model 参数启动，并把该描述写入本槽。
+  没有该键仍派工，不提模型或 effort。不得把其他 intent 的模型写入本槽任务。
 - 分派前与结束后运行
   `worktree-check --repo <owner绝对路径> --owner <owner绝对路径> --role owner`。
 - 任务写入 MDF_ROOT、owner 绝对路径与分支、Git common dir，
@@ -122,10 +140,10 @@ owner 另开第二个。
 - 缺确认则停止该 subagent 并回步骤 2，不在 subagent 内 grilling。
 - policy/suite 可修正时由该 subagent 内部留在步骤 3。
 - deliver 的 confidence 策略适用于步骤 2 与步骤 3 的新 decision；已确认的共同理解直接复用。
-- subagent 只写 design.md、policy、共用代码底座、既有 objectives 的本阶段勾选、可选快照与提交；
-  不代 start 补建缺失的 objectives。
+- subagent 只写 design.md、policy、共用代码底座、把 design 项留在未勾、可选快照与提交；
+  不代 start 补建缺失的 objectives，也不勾 design。
 
-结束后当前 Agent 核对 objectives 的 design 项已勾、底座已进同一基线提交；
+步骤 4 通过并核实后，主 Agent 才勾选 design。底座必须已经在步骤 3 的同一次提交里。
 不以 `delivery check --stage design` 为完成条件。
 
 ### 设计 policy 与基线
@@ -152,11 +170,10 @@ owner 另开第二个。
 
 1. 可选：运行 `delivery record --stage design --policy-file <文件> --summary <摘要>`
    写入 **配置快照**（非进度 gate）。
-2. 将 `objectives.md` 的 design 项改为 `[x]`。
-3. 提交 objectives.md、design.md、delivery.json、design-policy.json 与共享代码底座。
-   可选快照一起提交，形成同一基线。
+2. 提交 design.md、delivery.json、design-policy.json 与共享代码底座。
+   design 项保持未勾；已勾则在该提交中改回未勾。可选快照可一起提交。
 
-底座未写入该基线则不得结束。角色 worktree 已由 start 建立，本步不创建。
+底座未写入该基线则不得结束。角色 worktree 已由 start 建立，步骤 3 与步骤 4 都不创建。
 
 - qa 或 dev 为 `partition` 时，design.md 必须写明各 index 的切片（做什么、不做什么）；
   各路仍互不看代码。

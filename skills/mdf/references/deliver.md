@@ -201,10 +201,10 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 | `--external <roles或all>` / `--no-external` | 互斥；按 Hub 规则转交各 intent，并在已启动交付中覆盖本次选人 |
 | `--roster` | `solo` / `min-tdd` / `competing-pair` / `coop-pair` |
 | `--qa-strategy` / `--dev-strategy` / `--review-strategy` | 后跟一个取值 |
-| `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` | 每个 `--*-model` 后跟一个 token |
+| `--design-model` / `--design-review-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` | 每个 `--*-model` 后跟一个 token |
 
 - 尚未 start 时把 `--roster` 转交给 start；已有交付再带 `--roster` 则停止。
-- 按受托 intent 接受的参数原样转交细项。`--design-model` 只转交给 start 和 design。
+- 按受托 intent 接受的参数原样转交细项。`--design-model` 与 `--design-review-model` 只转交给 start 和 design。
 - `--manual` 与 target 互斥；已有交付仅当 `manual: true` 时允许沿用该参数，否则停止。
 - 省略 target 时不在此步选型，继续上方既有锁定规则。
 
@@ -354,6 +354,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 - 不把有前后依赖的 converge、code-review、fact update、close-out 并行；同一可写 worktree 不并发派工。
   - code-review 的 reviewer 严格只读，通过会话返回独立报告；全部齐全后 main Agent 才核实、修复。
 - design 与 converge 不走步骤 4；由各 intent 自行启动恰好 1 个 owner subagent。
+  - design 在 Baseline 提交后另派恰好 1 个只读 design-review，不建角色 worktree。
   - 主 Agent 委托原 intent 后等待其完成，期间不写入 owner。
 - code-review 内部按其契约的本轮应派人数启动独立 subagent 审查，按其契约执行，主 Agent 汇总修复。
   - reviewer 不写文件、不运行 tests；main Agent 核实 finding 并构建 failing test。

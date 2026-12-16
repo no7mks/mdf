@@ -63,8 +63,9 @@ roster 参数：
   - 一侧为 0 另一侧 ≥1 时把 0 抬成 1。
 - `--qa-strategy` / `--dev-strategy` 默认 `best-of-n`，可选 `partition`。
 - `--review-strategy` 默认 `replicate`，可选 `partition`。
-- `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` 各为一句可选口语描述。
+- `--design-model` / `--design-review-model` / `--write-tests-model` / `--implement-model` / `--code-review-model` 各为一句可选口语描述。
   - 可点名一个或多个模型，按 intent 写入 `roster.models`；省略某 flag 则不写该键。
+  - `--design-review-model` 写入 `design-review`。start 与 `delivery roster` 接受它。没有该键不影响派工。
   - 含空格时整句作为一个 token。
 - Agent 将 start intent 确认的参数传入本命令冻结。各 intent 接受的参数见[交付契约](../../../skills/mdf/references/delivery-contract.md#intent-参数与-models)。
 

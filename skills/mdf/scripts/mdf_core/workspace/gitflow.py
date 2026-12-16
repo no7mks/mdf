@@ -295,7 +295,7 @@ def command_start(args) -> None:
         roles = set(external.split(","))
         available = {"all", "reviewer", "converge"}
         if needs_design:
-            available.update(("designer", "baseline"))
+            available.update(("designer", "baseline", "design-review"))
         available.update(role for role in ("qa", "dev") if roster[role])
         if not roles <= available:
             raise MDFError("外派角色与本次交付不匹配", code="invalid_roster")

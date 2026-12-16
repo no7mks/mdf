@@ -201,6 +201,8 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - `--write-tests-model`、`--implement-model`、`--code-review-model`。
   - `--*-model` 值为口语描述，可点名一个或多个模型。
 - 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
+- 仅 start、design、deliver 接受 `--design-review-model`，写入 `roster.models.design-review`。
+  - 一句口语，可同时点模型和 effort。不复用 `models.design`。没有该键时 design-review 仍派，不提模型。
 - fact audit 共用核见 `references/fact-audit.md`。不强制 clean。可带：
   - `--against <commit>`：覆盖左端点，与当前工作区比较；
   - `--quick`：只跳过 LLM（仅与 against 组合）；

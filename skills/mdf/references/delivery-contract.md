@@ -174,6 +174,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
   - 显式 until 为 exclusive，`--stop-at` 为别名；yolo 跳过入口确认、无 confidence 限制。
   - 显式 until 对 yolo 仍生效；子 intent 的确认与批准统一遵守 deliver-policy 的入口确认与 confidence 策略。
 - design 的 Baseline 与 converge 由各 intent 启动恰好 1 个 owner subagent，不计入 roster。
+- design 在 Baseline 提交后另派恰好 1 个只读 design-review，不建角色 worktree，不可配人数。
 - deliver 步骤 4 只覆盖可并行的 qa/dev。
 - 不新增独立 Owner 调度服务或统一状态协议。
 - 当前执行者承担该阶段的协调与语义审查。
@@ -206,6 +207,7 @@ start 始终从基线在仓库同级 `<repo-name>-worktrees/<worktree-name>` 建
 design 只在 owner 提交共用代码底座；两路不得各自再写底座。
 - design 不创建角色 worktree。
 - Clarify 由当前 Agent 在主会话完成；Baseline 由该 intent 启动恰好 1 个 owner subagent 写入。
+- design-review 由该 intent 启动恰好 1 个只读 subagent。通过并经主 Agent 核实后才勾选 design。
 - converge 由该 intent 启动恰好 1 个 owner subagent 执行 roster-join、验证与记录；测试修改批准回主会话。
 - 均不可配人数；无法启动则停止，不降级由当前 Agent 代做。
 - write-tests 与 implement 在对应角色树上执行，入口先 no-ff merge owner；
@@ -232,6 +234,8 @@ design 只在 owner 提交共用代码底座；两路不得各自再写底座。
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`。
   - `--write-tests-model`、`--implement-model`、`--code-review-model`。
 - 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
+- 仅 start、design、deliver 接受 `--design-review-model`，写入 `roster.models.design-review`。
+  - 语义与 `--design-model` 相同：一句口语，可同时点模型和 effort。不复用 `models.design`。
 - 这些是 intent 参数，不是独立 intent。start 冻结；之后由 Agent 调用 `delivery roster` 写入。
 - qa/dev strategy 在 design **完成后**锁定（看 objectives 勾选，不靠 stage gate）。
 - review_strategy 与 `models.code-review` 可在 code-review 覆盖。
@@ -241,7 +245,7 @@ design 只在 owner 提交共用代码底座；两路不得各自再写底座。
 models 取值：
 
 - 每个 `--*-model` 取随后一个 token（口语整句，可含空格）；未带的 intent 不写、不问、不提。
-- `models` 按 intent 可选，键只允许 `design`、`write-tests`、`implement`、`code-review`。
+- `models` 按 intent 可选，键只允许 `design`、`design-review`、`write-tests`、`implement`、`code-review`。
 - 值为一句口语描述：可点名一个或多个模型，不要求官方 id 或固定分隔格式。
 - Agent 分派某 intent 的 subagent 时只读取并写入该键，现场解析并选用。
   - 该路有多名执行者时可把多个模型分给他们。

@@ -91,7 +91,9 @@ def execute(args):
         require(isinstance(payload, dict), "需要 JSON 对象")
         return dispatch(root, repo, args, payload)
     if args.action in ("claim", "serve"):
-        require(re.fullmatch(r"(reviewer|qa|dev|designer|baseline|converge)(-[1-9][0-9]*)?", args.role), "非法角色")
+        require(re.fullmatch(
+            r"(reviewer|qa|dev|designer|baseline|design-review|converge)(-[1-9][0-9]*)?", args.role,
+        ), "非法角色")
         if args.action == "serve":
             from .serve import serve
             return serve(root, args)

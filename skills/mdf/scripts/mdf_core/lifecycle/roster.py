@@ -45,7 +45,7 @@ REVIEW_STRATEGIES = ("replicate", "partition")
 COUNT_KEYS = ("qa", "dev", "reviewers")
 STRATEGY_KEYS = ("qa_strategy", "dev_strategy", "review_strategy")
 OPTIONAL_KEYS = ("models",)
-MODEL_INTENTS = ("design", "write-tests", "implement", "code-review")
+MODEL_INTENTS = ("design", "design-review", "write-tests", "implement", "code-review")
 MODEL_ARGUMENTS = tuple((intent, f"--{intent}-model") for intent in MODEL_INTENTS)
 FINGERPRINT_KEYS = (*COUNT_KEYS, "qa_strategy", "dev_strategy")
 

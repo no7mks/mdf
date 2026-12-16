@@ -206,12 +206,14 @@ gitflow 专用的 `planning` 分支与 `<repo-name>-worktrees/planning` worktree
   - `partition`：design 派发切片，converge 按 index 全部合入。
 - review 策略：默认 `replicate`（每人覆盖同一份本轮范围），可选 `partition`（切片审查）。
   - owner 汇总裁定，不按票数。
-- `models` 按 intent 可选配置，键只允许 `design`、`write-tests`、`implement`、`code-review`。
+- `models` 按 intent 可选配置，键只允许 `design`、`design-review`、`write-tests`、`implement`、`code-review`。
   - 值为一句口语描述，可点名一个或多个模型，不要求官方 id。
   - Agent 分派该 intent 时现场解析并选用；该路有多名执行者时可把多个模型分给他们。
   - 省略该键则该路不讨论模型。
 - design 的 Baseline 与 converge 各由对应 intent 启动恰好 1 个 owner subagent。
   - 不计入 roster，不可配人数。
+- design-review 是 Baseline 提交后的只读评审，恰好 1 个 subagent，不建角色 worktree。
+  - 通过并经主 Agent 核实后才勾选 design。没有 `models.design-review` 时仍派，不提模型。
 
 ## Fix
 

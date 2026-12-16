@@ -188,6 +188,8 @@ code-review 支持 feature、bugfix、hotfix、release 和 adhoc。dirty 照常�
   - `--write-tests-model`、`--implement-model`、`--code-review-model`；
     值为口语描述，可点名一个或多个模型。
 - 仅 start、design、deliver 接受 `--design-model`，用于指定 design 的 Baseline subagent 模型。
+- 仅 start、design、deliver 接受 `--design-review-model`，写入 `roster.models.design-review`。
+  - 一句口语，可同时点模型和 effort。不复用 `models.design`。没有该键时评审仍跑，不提模型。
 
 事实页可引用完整路径、源码区块、配置键及架构拓扑。私有改动仍按 diff 和关联事实页做语义审阅。
 见[证据契约](skills/mdf/references/repository-contract.md#fact-frontmatterevidence-与-generated)。
@@ -243,6 +245,7 @@ github-flow support hotfix 始终用此流程，包括项目启用 PR mode 时�
 - deliver 对可并行的 write-tests 与 implement 按 roster 强制分别分派 subagent。
   - 验证其已有 qa/dev worktree 身份，等待交接后再收敛。
 - design 的 Baseline 与 converge 由各 intent 自行派恰好 1 个 owner subagent，不计入 roster。
+- design 在 Baseline 提交后另派恰好 1 个只读 design-review。通过并核实后才勾选 design。
 - deliver 尚未 start 时先委托 start。
 - 可传位置参数 target（PRP 或 Bug ID，自动分辨）。
 - 自动裁定与截止点：

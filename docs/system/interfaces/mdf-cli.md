@@ -137,7 +137,7 @@ python3 skills/mdf/scripts/mdf.py <command> [options]
 deliver 是外层 Agent 协调 intent，复用现有 start、delivery 与 close-out 流程，不新增 deliver CLI。
 
 - deliver 负责从尚未 start 起持续委托、并行 subagent 的 worktree 身份核验与结果交接。
-- design 的 Baseline 与 converge 的 owner subagent 由各 intent 启动，CLI 不介入。
+- design 的 Baseline、只读 design-review 与 converge 的 subagent 由各 intent 启动，CLI 不介入。
 - 位置参数 target 与 `--until`（别名 `--stop-at`）、`--yolo` 由 intent 解释，不是 CLI 参数。
   默认走完交付的最后一个阶段。非 yolo 在 pr、close-out 前分别取得用户确认。其他 decision 按 deliver 的 confidence 契约裁定。
 

@@ -34,7 +34,7 @@
    有在途先找回 task_id 和 attempt，不重派。没有外部 Worker 且未强制外部时，沿用原生人选、流程和账本。
 2. 先按原 intent 决定实际人数、模型和范围。审查按[分片计划](code-review-sharding.md)派发。只读旁路禁用 Hub。
    只给每槽自己的输入，禁止复制兄弟 reviewer 或 best-of-n 的上下文、正文和报告。
-3. 每个 designer、baseline、reviewer、qa、dev 和 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
+3. 每个 designer、baseline、design-review、reviewer、qa、dev 和 converge 都先 dispatch。按精确槽位、角色池、原生顺序选人。
    仅 `created=true` 且 `worker_id=native` 时启动一次原生执行者。queued 只等待。找回旧任务时按其状态续办。
    外派槽由 owner 执行 dispatch、wait、验收与中断处理；用户启动的 Worker 执行 claim。代启新的外部进程须用户单独授权。
    禁止 owner 为填补 queued 槽调用 `hub serve`、`hub claim` 或自行拉起外部 Agent 进程；`--yolo` 的超时、失败及 fallback 沿用下方中断契约。
@@ -44,7 +44,9 @@
 5. start 在本机分支 config 保存交付 instance 和外派选择；独立无账本审查在 payload 自行提供 instance。
    强制 designer 同时覆盖 baseline。后续调用的显式选择覆盖本次路由。独立 baseline Worker 优先，其次是同轮原 designer，再匹配其他 designer。
 6. 草稿只读。主 Agent 核对报告并确认方案后才派发 baseline，在 payload 提供 confirmed_design 原文。
-   配置 roster.models.design 时，主 Agent 按冻结描述选定具体模型。model_request 传描述原文，model 传解析后的宿主模型标识。Core 核对冻结描述与 Worker 声明。
+   配置 roster.models.design 时，主 Agent 按冻结描述选定具体模型。model_request 传描述原文，model 传解析后的宿主模型标识。
+   Core 核对冻结描述与 Worker 声明。designer 领取 baseline 时仍按该描述核对，不改用 design-review。
+   Baseline 验收后另派 design-review/design-review。该槽只核对 roster.models.design-review；没有该键则任务不带模型。
 
 ## 派发输入
 
@@ -75,7 +77,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 - 分片可分波或逐槽 wait → 验收 → release。wait 有完成片即返回，未完槽继续等，所有片和 2B 共用等待预算。
 - 仅重算为 sharded、槽位互斥且宿主声明隔离时可同轮复领。replicate、best-of-n 仍须独立执行者。
 
-`kind/slot` 可用 `design/designer`、`baseline/baseline`、`write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
+`kind/slot` 可用 `design/designer`、`baseline/baseline`、`design-review/design-review`、`write-tests/qa-1`、`implement/dev-1`、`converge/converge`。
 规则指纹沿用审查协议版本语义。输入另含 HEAD、index、tracked 和未忽略 untracked 内容摘要。
 修改输入时先处理原授权，再开新轮。
 
@@ -105,7 +107,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 - `status`、`wait` 返回任务累计的 failures 与 rejections。failed 后 resume、takeover、fallback 共用五次失败重试。
   主 Agent 将新增失败重试和验收打回计入所属阶段返工预算。paused 续办、timed_out 接管或降级不消耗失败重试次数。
 
-- reviewer/designer 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
+- reviewer、designer 与 design-review 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
 - converge 的 release、resume、takeover 与 fallback 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
 - 已获授权的 failed 写任务在 release、resume 前须确认子进程均停写并加 `--confirm-stopped`。
 - 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仍返回原回执。已开工超时仍保留占用，确认停写后才可释放或转交。

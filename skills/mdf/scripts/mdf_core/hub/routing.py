@@ -110,6 +110,23 @@ def envelope(root, task):
     return value
 
 
+def require_baseline_head(state, task):
+    accepted = []
+    for old in records(state):
+        if old.get("role") != "baseline" or old.get("outcome") == "cancelled":
+            continue
+        if old["instance"] != task["instance"] or old["delivery_slug"] != task["delivery_slug"]:
+            continue
+        if old.get("outcome") == "accepted":
+            accepted.append(old)
+        elif old["task_id"] in state["active"]:
+            require(False, "Baseline 仍在进行，不能开始 design-review", "invalid_roster")
+    require(accepted, "design-review 需要已验收的 Baseline 提交", "invalid_roster")
+    latest = max(accepted, key=lambda item: item.get("finished") or 0)
+    require(task["input_sha"] == latest.get("output_sha"),
+            "design-review 只审 Baseline 刚刚提交的那一次", "stale_head")
+
+
 def dispatch(root, repo, args, payload):
     with transaction(root) as state:
         epoch = state["generation"]
@@ -133,6 +150,8 @@ def dispatch(root, repo, args, payload):
                 require(task["input_digest"] == old["input_digest"] and task["local"] == old["local"],
                         "本轮输入已变化，请核对在途任务或使用新轮次")
                 return dict(task=old, created=False)
+        if task["role"] == "design-review":
+            require_baseline_head(state, task)
         require(epoch == state["generation"], "派发期间占用变化，请重试")
         compatible(state, task["read_set"], task["write_set"])
         if task["role"] == "converge":
