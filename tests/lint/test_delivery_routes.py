@@ -407,6 +407,9 @@ def test_design_and_converge_launch_one_owner_subagent():
     for rule in (
         "启动恰好 1 个 owner subagent 执行步骤 3",
         "`roster.models.design`", "用宿主的 model 参数启动", "该键不用于 converge",
+        "design-review/design-review", "`roster.models.design-review`", "没有该键仍派工",
+        "不建角色 worktree", "不审实现，也不审 write-tests 的测试",
+        "通过后才把 objectives 的 design 项改为 `[x]`",
         "不计入 roster，不可配人数",
         "当前 Agent 执行步骤 1–2 与交接核验",
         "不得代写 design.md、底座或勾选 design",

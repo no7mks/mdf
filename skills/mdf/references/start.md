@@ -98,7 +98,7 @@ deliver 委托时继承 `references/deliver-policy.md`；进入内部 intent 前
 一次只要求一个分支的类型和必要标识：
 
 - `$mdf start prp <PRP-ID> --external designer` 启动普通 feature。步骤 3 确认外派角色，步骤 4 原样转交 `--external` 或 `--no-external`。
-  后续 design 再等待 Worker；无需设计时，显式指定 designer 或 baseline 则停止。
+  后续 design 再等待 Worker；无需设计时，显式指定 designer、baseline 或 design-review 则停止。
 - 普通 feature 要 PRP ID；人工 feature 要 `--manual` 与已确认 slug。
   普通 bugfix 要 Bug ID，release 要稳定 SemVer；hotfix 接受稳定 SemVer 或 kebab-case slug。
 - 各交付 kind 均须有 objectives checklist（含 `[ ]`/`[x]` 大步骤）；roster `0,0` 也写。
@@ -224,7 +224,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
   - bugfix 与 hotfix 默认 `solo`。
 - 再叠加本次以下参数与对话中已确认的人数：
   - `--qa-strategy`、`--dev-strategy`、`--review-strategy`
-  - `--design-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`
+  - `--design-model`、`--design-review-model`、`--write-tests-model`、`--implement-model`、`--code-review-model`
 - 对话里口语点名的模型（可多个、不要求官方 id）写入对应 `--*-model` 一句字符串。
 - 一侧为 0 另一侧 ≥1 时把 0 抬成 1。
 - 未指定细项策略时随 named roster：
@@ -276,7 +276,7 @@ feature 与 release 另经 clarify 确认目标；bugfix/hotfix 可用精简确�
   - 人数以 `--qa`、`--dev`、`--reviewers` 传入。
   - 策略以 `--qa-strategy`、`--dev-strategy`、`--review-strategy` 传入。
   - 有某 intent 的 model 时传对应
-    `--design-model` / `--write-tests-model` / `--implement-model` / `--code-review-model`。
+    `--design-model` / `--design-review-model` / `--write-tests-model` / `--implement-model` / `--code-review-model`。
 - CLI 仍把一侧为 0 另一侧 ≥1 的 0 抬成 1；步骤 3 展示的须是抬成后的值。
 - 未带的 `--*-model` 不写入 roster.models 对应键。
 - `--roster` 只展开为人数与策略，不写入 delivery.json。

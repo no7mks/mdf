@@ -1,7 +1,7 @@
 # Worker
 
 `$mdf worker <slot|role> [--delivery <slug>] [--once]` 只用于本机同一 OS 用户的互信会话。
-角色是 designer、baseline、reviewer、qa、dev 或 converge。精确槽位写作 reviewer-1、qa-1 或 dev-2。
+角色是 designer、baseline、design-review、reviewer、qa、dev 或 converge。精确槽位写作 reviewer-1、qa-1 或 dev-2。
 
 ## 决策树
 
@@ -45,6 +45,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
   缺额度按 0，缺授权按常规门禁；需更多额度先交回主 Agent。交卷报告实耗、失败签名与未用额度。
 
 - designer 提交只读草稿与待决问题。baseline 按 confirmed_design 在 owner 提交基线，再以实际 HEAD 交卷。
+- design-review 只读审 Baseline 刚提交的设计稿与底座。不改文件，不重写方案，不在槽内 grilling。
 - converge 按授权执行 squash、合流与清理，传递当前 Worker 身份和 attempt。
 - reviewer 严格只读。只可用免日志 Hub 命令，禁止测试、编辑、提交和写入其他日志。
 - qa/dev 在目标树按 [交接步骤](hub.md#交接) 执行。每个写操作前用 heartbeat 核对授权。

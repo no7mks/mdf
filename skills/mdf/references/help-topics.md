@@ -71,13 +71,14 @@
     - 支持 feature/bugfix/hotfix/release/adhoc；roster ≥1 且两路可并行时强制分别使用
       qa/dev worktree 的 subagent。
     - design 的 Baseline 与 converge 由各 intent 自行派恰好 1 个 owner subagent，不走 deliver 步骤 4。
+    - design-review 由 design intent 派恰好 1 个只读 subagent，审 Baseline 刚提交的设计稿与底座。
     - 除 pr、close-out 入口确认外，其他 decision 由 AI 评分，优先用 Jev，无 Jev 时主 Agent 评分。
       confidence ≥ 0.8 自动确认，< 0.8 请求用户确认。
     - 默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
     - 显式 until 为 exclusive，不执行截止 intent；`--stop-at` 为别名。
     - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
     - `--roster` 可转交给 start，仅尚未 start 时有效。
-    - `--design-model` 只转交给 start 和 design。
+    - `--design-model` 与 `--design-review-model` 只转交给 start 和 design。
     - strategy / models 可转交给 start、design、code-review：
       `--qa-strategy`、`--dev-strategy`、`--review-strategy`；
       `--write-tests-model`、`--implement-model`、`--code-review-model`。
@@ -113,7 +114,8 @@
   - 用法：`$mdf design`；可带与 start 相同的 strategy / models 参数
   - 用途：确认设计、测试策略和共享代码底座。
   - 说明：Clarify 在当前会话确认方案，外部 designer 可提供草稿；Baseline 由本 intent 派恰好 1 个 owner 执行者
-    写设计与共用代码底座，不计入 roster。partition 时在 design.md 写明各 index 切片。
+    写设计与共用代码底座并提交，不计入 roster。随后恰好 1 个只读 design-review 审该提交，通过后才勾选 design。
+    partition 时在 design.md 写明各 index 切片。没有 `models.design-review` 时仍派评审，不提模型。
 - `$mdf write-tests`
   - 用法：`$mdf write-tests`
   - 用途：按目标编写测试用例。

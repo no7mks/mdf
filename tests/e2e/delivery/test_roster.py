@@ -264,6 +264,24 @@ def test_delivery_roster_merges_models_by_intent(python_exe, tmp_path):
     }
 
 
+def test_design_review_model_merges_without_replacing_design(python_exe, tmp_path):
+    started, owner, root, _policy = _design_feature(
+        python_exe, tmp_path, "--design-model", "design high",
+        "--design-review-model", "review high",
+    )
+    assert started["roster"]["models"] == {
+        "design": "design high", "design-review": "review high",
+    }
+    payload(mdf(
+        python_exe, "delivery", "roster", "--repo", str(owner),
+        "--design-review-model", "review fast",
+    ))
+    identity = json.loads((root / "delivery.json").read_text())
+    assert identity["roster"]["models"] == {
+        "design": "design high", "design-review": "review fast",
+    }
+
+
 def test_integrate_partition_merges_all_dev_branches(python_exe, tmp_path):
     started, owner, root, policy = _design_feature(
         python_exe, tmp_path, "--qa", "1", "--dev", "2",
