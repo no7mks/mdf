@@ -25,6 +25,15 @@ def split_objectives_steps(text: str) -> tuple[str, str, str]:
     return text[:start], text[start:end], text[end:]
 
 
+def design_checklist_mark(text: str) -> str | None:
+    """返回步骤区 design 清单行的勾选符。没有该行时返回 None。"""
+    found = re.search(
+        r"(?m)^[-*]\s+\[([ xX])\]\s+design(?![\w-])",
+        split_objectives_steps(text)[1],
+    )
+    return found.group(1) if found else None
+
+
 def read_objectives(path: str | None) -> str:
     from mdf_core.foundation.constants import MARKER_RE
 

@@ -53,6 +53,23 @@ def test_route_keeps_confirmation_and_manual_nodes(python_exe, tmp_path, steps, 
     assert result["next"] == (nxt if nxt is not None else next((n for n, done in steps if not done), None))
 
 
+def test_route_stops_when_needs_design_omits_the_design_item(python_exe, tmp_path):
+    from support_hub import delivery
+
+    owner, root = delivery(tmp_path)
+    path = root / "objectives.md"
+    path.write_text(path.read_text().replace("- [x] design", "- [ ] design"))
+    commit(owner)
+    open_design = route(python_exe, owner)
+    assert open_design["next"] == "design" and open_design["state"] == "awaiting_design_approval"
+    path.write_text(path.read_text().replace("- [ ] design\n", ""))
+    commit(owner)
+    failed = mdf(python_exe, "delivery", "route", "--repo", str(owner))
+    assert failed.returncode and "缺少 design" in failed.stderr
+    skipped = mdf(python_exe, "delivery", "route", "--repo", str(owner), "--yolo")
+    assert skipped.returncode and "缺少 design" in skipped.stderr
+
+
 def test_route_marks_verify_auto_completable_only_with_passing_report(python_exe, tmp_path):
     _, work, root = started(python_exe, tmp_path)
     set_steps(work, root, [("verify branch", False)])

@@ -260,6 +260,14 @@ def test_design_review_reads_the_baseline_commit_without_a_model(tmp_path, monke
         owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
         "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", model="Astra", round="leak"),
     ).stderr
+    assert "不提模型" in invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", effort="high", round="effort"),
+    ).stderr
+    assert "原文" in invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="另一方案", round="mismatch"),
+    ).stderr
     queued = route(
         owner, "--external", "design-review", kind="design-review", slot="design-review",
         confirmed_design="方案", round="queued",
@@ -267,16 +275,21 @@ def test_design_review_reads_the_baseline_commit_without_a_model(tmp_path, monke
     assert queued["status"] == "queued" and queued["write_set"] == []
     assert queued["local"]["target"] == str(owner) and queued["design_commit"] == tip
     assert not queued["model"]
+    assert "已有 design-review" in invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", round="parallel"),
+    ).stderr
     assert not invoke(owner, "claim", "--role", "designer", "--worker-id", "artist").stdout
     claimed = hub(owner, "claim", "--role", "design-review", "--worker-id", "reader")
     assert claimed["shared"]["task_id"] == queued["task_id"]
     queued["worker_id"] = "reader"
     payload(report(owner, queued, monkeypatch))
     assert hub(owner, "release", *ids(queued))["outcome"] == "accepted"
-    native = route(owner, kind="design-review", slot="design-review", confirmed_design="方案", round="native")
-    assert native["worker_id"] == "native" and native["write_set"] == [] and native["design_commit"] == tip
-    payload(report(owner, native, monkeypatch))
-    assert hub(owner, "release", *ids(native))["outcome"] == "accepted"
+    rejected = invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", round="native"),
+    )
+    assert rejected.returncode and "已有 design-review" in rejected.stderr
     assert sha(owner) == tip and "- [ ] design" in objectives.read_text()
 
 
@@ -303,6 +316,76 @@ def test_design_review_model_stays_in_its_own_slot(tmp_path, monkeypatch):
         model_request="选择 Nova，effort high", confirmed_design="方案", round="review",
     )
     assert review["model"] == "Nova" and review["write_set"] == [] and review["worker_id"] == "native"
+
+
+def test_baseline_handoff_rejects_more_than_one_commit(tmp_path, monkeypatch):
+    owner, root = delivery(tmp_path)
+    baseline = route(owner, kind="baseline", slot="baseline", confirmed_design="方案")
+    objectives = root / "objectives.md"
+    objectives.write_text(objectives.read_text().replace("- [x] design", "- [ ] design"))
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n")
+    commit(owner)
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n\n再一笔\n")
+    commit(owner)
+    payload(report(owner, baseline, monkeypatch, output=sha(owner)))
+    failed = invoke(owner, "release", *ids(baseline))
+    assert failed.returncode and "直接子提交" in failed.stderr
+
+
+def test_missing_design_item_rejects_baseline_handoff_and_review(tmp_path, monkeypatch):
+    owner, root = delivery(tmp_path)
+    baseline = route(owner, kind="baseline", slot="baseline", confirmed_design="方案")
+    objectives = root / "objectives.md"
+    text = objectives.read_text()
+    assert "- [x] design\n" in text
+    objectives.write_text(text.replace("- [x] design\n", ""))
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n")
+    commit(owner)
+    payload(report(owner, baseline, monkeypatch, output=sha(owner)))
+    failed = invoke(owner, "release", *ids(baseline))
+    assert failed.returncode and "缺少 design" in failed.stderr
+    review = invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案"),
+    )
+    assert review.returncode and "缺少 design" in review.stderr
+
+
+def test_design_review_retries_after_failure_and_new_baseline(tmp_path, monkeypatch):
+    owner, root = delivery(tmp_path)
+    objectives = root / "objectives.md"
+    objectives.write_text(objectives.read_text().replace("- [x] design", "- [ ] design"))
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n")
+    commit(owner)
+    baseline = route(owner, kind="baseline", slot="baseline", confirmed_design="方案", round="base")
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n\n基线\n")
+    commit(owner)
+    tip = sha(owner)
+    payload(report(owner, baseline, monkeypatch, output=tip))
+    assert hub(owner, "release", *ids(baseline))["outcome"] == "accepted"
+    failed = route(owner, kind="design-review", slot="design-review", confirmed_design="方案", round="once")
+    payload(report(owner, failed, monkeypatch, "failed"))
+    retry = route(owner, kind="design-review", slot="design-review", confirmed_design="方案", round="retry")
+    assert retry["task_id"] != failed["task_id"] and retry["input_sha"] == tip
+    assert hub(owner, "release", *ids(failed))["outcome"] == "cancelled"
+    assert "已有 design-review" in invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", round="busy"),
+    ).stderr
+    payload(report(owner, retry, monkeypatch))
+    assert hub(owner, "release", *ids(retry))["outcome"] == "accepted"
+    assert "已有 design-review" in invoke(
+        owner, "dispatch", "--kind", "design-review", "--slot", "design-review",
+        "--payload-file", inputs(owner, kind="design-review", confirmed_design="方案", round="again"),
+    ).stderr
+    revised = route(owner, kind="baseline", slot="baseline", confirmed_design="方案", round="revise")
+    (root / "design.md").write_text("# 已确认设计\n\n方案\n\n修订\n")
+    commit(owner)
+    tip2 = sha(owner)
+    payload(report(owner, revised, monkeypatch, output=tip2))
+    assert hub(owner, "release", *ids(revised))["outcome"] == "accepted"
+    follow = route(owner, kind="design-review", slot="design-review", confirmed_design="方案", round="follow")
+    assert follow["input_sha"] == tip2 and follow["design_commit"] == tip2 and follow["task_id"] != retry["task_id"]
 
 
 def test_online_baseline_slot_precedes_original_designer(tmp_path, monkeypatch):

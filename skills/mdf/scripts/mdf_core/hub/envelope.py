@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from mdf_core.lifecycle.delivery_state import git, locate, split_objectives_steps
+from mdf_core.lifecycle.delivery_state import design_checklist_mark, git, locate, split_objectives_steps
 from mdf_core.lifecycle.roster import role_branch, role_branches, read_roster_config, roster_config_key
 from mdf_core.reviewing.context import rules_fingerprint
 from mdf_core.workspace.gitutil import branch_details, current_branch, worktree_map, require_git_root, unreleased_slug
@@ -24,9 +24,19 @@ def head(repo):
     return git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def design_checked(root):
-    steps = split_objectives_steps((root / "objectives.md").read_text())[1]
-    return re.search(r"(?m)^[-*]\s+\[[xX]\]\s+design(?![\w-])", steps)
+def require_design_open(root, checked_message):
+    mark = design_checklist_mark((root / "objectives.md").read_text())
+    require(mark is not None, "objectives 缺少 design 项", "missing_design_item")
+    require(mark == " ", checked_message)
+
+
+def direct_child_commit(repo, parent, child):
+    if not isinstance(child, str) or not re.fullmatch(r"[0-9a-f]{40,64}", child) or child == parent:
+        return False
+    shown = git(repo, "rev-list", "--parents", "-n", "1", child, check=False)
+    counted = git(repo, "rev-list", "--count", f"{parent}..{child}", check=False)
+    return (shown.returncode == 0 and shown.stdout.split() == [child, parent]
+            and counted.returncode == 0 and counted.stdout.strip() == "1")
 
 
 def identity(path):
@@ -102,11 +112,11 @@ def handoff(task, output):
                     "objectives 未勾选本阶段", "missing_objectives")
     elif task["role"] == "baseline":
         from mdf_core.lifecycle.delivery_state import committed_design
-        require(output != task["design_commit"] and not git(owner, "merge-base", "--is-ancestor", task["design_commit"], output, check=False).returncode,
-                "Baseline 必须在派发提交上完成新的提交")
+        require(direct_child_commit(owner, task["design_commit"], output),
+                "Baseline 必须在派发提交上完成恰好一个直接子提交")
         root, data = locate(owner)
         committed_design(owner, root, data)
-        require(not design_checked(root), "Baseline 提交不得勾选 design")
+        require_design_open(root, "Baseline 提交不得勾选 design")
         require(not git(owner, "status", "--porcelain").stdout, "Baseline 工作区须干净")
     elif task["role"] == "converge" and task["local"]["roles"]:
         require(task.get("joined"), "尚未完成 roster-join")
@@ -187,7 +197,7 @@ def assemble(repo, kind, slot, payload):
             from mdf_core.lifecycle.delivery_state import committed_design
             require(not git(repo, "status", "--porcelain").stdout, "design-review 只审已提交的干净基线")
             committed_design(repo, root, data)
-            require(not design_checked(root), "design 项须在评审通过后才勾选")
+            require_design_open(root, "design 项须在评审通过后才勾选")
     elif git(repo, "config", "--get", roster_config_key(branch), check=False).returncode == 0:
         roster = read_roster_config(repo, branch)
     authorization = {}
@@ -210,7 +220,7 @@ def assemble(repo, kind, slot, payload):
             require(isinstance(model, str) and model.strip() and payload.get("model_request", model) == frozen,
                     "design-review 须提供冻结的模型描述和已解析的具体模型", "invalid_roster")
         else:
-            require("model" not in payload and "model_request" not in payload,
+            require(not any(key in payload for key in ("model", "model_request", "effort")),
                     "未配置 design-review 模型时不提模型或 effort", "invalid_roster")
             model = None
     require(not model or payload.get("model", model) == model, "模型与冻结 roster 不符", "invalid_roster")

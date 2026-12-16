@@ -127,6 +127,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
   子阶段完成后重新 route；只有交付状态 `completed` 才进入步骤 5。
 
 - `--yolo` 下 design 为 `ready`；非 yolo 的 design 为 `awaiting_design_approval`。
+- needs_design 为 yes 且 objectives 没有 design 清单行时，delivery route 停止并说明缺 design 项，不跳到下一项。
 - 清单勾完后，`delivery route` 按实际合入、tag 与记录同步返回 merge、pr、publish、sync-changelog 或 close-out。走 pr 时再核平台与关联 CI。
 - local 通过目标合并历史、适用的 tag 和实际 source refs 核验收口。
 - `delivery complete-stage` 只自动完成 verify，且须在 owner worktree、无进行中的 merge。

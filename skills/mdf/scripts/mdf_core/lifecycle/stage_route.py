@@ -2,7 +2,9 @@
 import re
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.delivery_state import git, read_json, safe, split_objectives_steps
+from mdf_core.lifecycle.delivery_state import (
+    design_checklist_mark, git, read_json, safe, split_objectives_steps,
+)
 from mdf_core.workspace.merge_policy import sha
 
 ITEM = re.compile(r"(?m)^- \[([ xX])\] (.+?)[ \t]*$")
@@ -72,6 +74,8 @@ def evidence(repo, root, data, item, stage):
 
 def route(repo, root, data, yolo=False):
     _, text = _objectives(repo, root)
+    if data.get("needs_design", True) and design_checklist_mark(text) is None:
+        raise MDFError("objectives 缺少 design 项", code="missing_design_item")
     items = parse_items(text)
     pending = [i for i in items if not i["checked"]]
     result = {"pending": [i["name"] for i in pending], "yolo": yolo, "next": None, "auto_completable": False}
