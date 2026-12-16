@@ -47,6 +47,9 @@
    配置 roster.models.design 时，主 Agent 按冻结描述选定具体模型。model_request 传描述原文，model 传解析后的宿主模型标识。
    Core 核对冻结描述与 Worker 声明。designer 领取 baseline 时仍按该描述核对，不改用 design-review。
    Baseline 验收后另派 design-review/design-review。该槽只核对 roster.models.design-review；没有该键则任务不带模型。
+7. design-review 的 confirmed_design 必须与已验收 Baseline 收到的方案原文一致。
+   同一 output SHA 在未 cancelled 且未 failed 时不能再派。这两种结果之后可以再派该 SHA。新的 Baseline 提交可以再派。
+   没有 `roster.models.design-review` 时，payload 不得含 model、model_request 或 effort。
 
 ## 派发输入
 

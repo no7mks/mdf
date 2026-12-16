@@ -53,6 +53,8 @@
   - 独立调用与 deliver 委托都如此；不计入 roster，不可配人数。
 - 步骤 3 验收后派发 design-review/design-review，审 Baseline 刚刚提交的那一次。每次进入 design 都派，包括修订。
   - 恰好 1 个只读 subagent。不可配人数，不建角色 worktree，不计入 roster。没有模型键也派。
+  - confirmed_design 必须与该次已验收 Baseline 收到的方案原文一致。
+  - 同一 output SHA 不能同时有两个 design-review。cancelled 或 failed 之后可再派该 SHA。新的 Baseline 提交可再派。
   - 不改文件，不重写方案，不在 subagent 内 grilling。不审实现，也不审 write-tests 的测试。
 - 主 Agent 核实结论。产物与已确认方案不符，或契约缺口可修，回步骤 3。方案本身有问题则停止并回步骤 2。
   - 通过后才把 objectives 的 design 项改为 `[x]` 并提交。不另加清单项。返工沿用 design 阶段既有预算。
@@ -95,6 +97,8 @@
   hotfix 核对分支名称与版本约定，热修复范围在步骤 2 确认；定版见 [Hotfix 版本](hotfix-version.md)。
 - 四种 kind 的 objectives 均由 start 写入，步骤 1 缺失即停止并报告。
 - `needs_design: no` 或人工 feature 不进入本 intent，不添加 design 清单项，也不派 design-review。
+- needs_design 为 yes 时，objectives 必须有 design 清单行。
+  缺这一行时，Baseline 交接、design-review 派发和 delivery route 都停止。缺行不算未勾，route 不跳到下一项。
 - design 已勾或 design.md 已存在时（如 release/hotfix 经 target 记入新 Bug），步骤 2 确认修订。
   - 步骤 3 原地修订并提交，design 项改回未勾。步骤 4 通过后再勾选。
   - deliver 委托按其 confidence 策略裁定。
@@ -124,7 +128,8 @@ owner 另开第二个。步骤 4 同样不降级代做，也不并进 designer �
   （Baseline 仅一个 subagent），用宿主的 model 参数启动，并将该描述写入任务。
   没有该键则不提模型。该键不用于 converge，也不给 design-review。
 - 派发步骤 4 时只读 `roster.models.design-review`。有则只选其一，用宿主的 model 参数启动，并把该描述写入本槽。
-  没有该键仍派工，不提模型或 effort。不得把其他 intent 的模型写入本槽任务。
+  没有该键仍派工。payload 不得含 model、model_request 或 effort。
+  已配置时 effort 可以写在这句口语描述里。不得把其他 intent 的模型写入本槽任务。
 - 分派前与结束后运行
   `worktree-check --repo <owner绝对路径> --owner <owner绝对路径> --role owner`。
 - 任务写入 MDF_ROOT、owner 绝对路径与分支、Git common dir，
@@ -172,6 +177,8 @@ owner 另开第二个。步骤 4 同样不降级代做，也不并进 designer �
    写入 **配置快照**（非进度 gate）。
 2. 提交 design.md、delivery.json、design-policy.json 与共享代码底座。
    design 项保持未勾；已勾则在该提交中改回未勾。可选快照可一起提交。
+3. 该提交必须是派发时 HEAD 的直接子提交，且这个范围内恰好一个新提交。
+   设计文件与该 HEAD 一致，工作区保持干净。
 
 底座未写入该基线则不得结束。角色 worktree 已由 start 建立，步骤 3 与步骤 4 都不创建。
 
