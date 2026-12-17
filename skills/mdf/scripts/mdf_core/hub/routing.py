@@ -2,6 +2,7 @@
 import time
 import uuid
 from contextlib import ExitStack
+from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.waiting import file_lock, duration, save_wait
@@ -94,6 +95,15 @@ def write_envelope(root, task, payload):
     if task["write_set"]:
         submit.extend(["--output-sha", "<HEAD>"])
     envelope = dict(shared={**shared, "payload": payload}, local={**local, "submit": submit})
+    if task["role"] == "reviewer":
+        from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
+        limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
+        enforce(envelope, limit)
+        if "boundary_dir" in payload:
+            for i in range(payload["packet"]["total_pages"]):
+                page = read(canonical(Path(payload["boundary_dir"]) / f"boundary-{i+1}.json"))
+                # claim 只投递索引封装，执行者随后逐一读取封好的页文件。
+                enforce(page, limit)
     path = canonical(directory / "task.json")
     raw = encode(envelope)
     publish(directory / f"input-{task['attempt']}-{digest(raw)}.json", raw)
@@ -222,6 +232,10 @@ def claim(root, args):
                 try:
                     preflight(task)
                     value = envelope(root, task)
+                    if task["role"] == "reviewer":
+                        from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
+                        limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
+                        enforce(dict(worker_id=wid, **value), limit)
                 except (MDFError, OSError, ValueError) as exc:
                     with transaction(root) as state:
                         live = state["active"].get(task["task_id"])

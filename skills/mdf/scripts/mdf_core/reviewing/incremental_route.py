@@ -25,8 +25,13 @@ def affected_edges(previous, prior_plan, paths, contracts, config):
     result = []
     unresolved = {c['boundary_id'] for c in previous['boundary_review']['checks'] if c['result'] == 'finding'}
     edges = obligations(prior_plan, previous['reviewers'])
+    from .interaction import members
     for edge in edges:
-        if (edge['boundary_id'] in unresolved or edge.get('contract') in affected
+        paths_in_group, peers = members(prior_plan, edge)
+        block = edge.get('interaction', {}).get('block', {})
+        hit = (affected.intersection(paths_in_group) or block.get('module') in touched_modules
+               or any(p['module'] in touched_modules or affected.intersection(prior_plan['indexes'][p['paths_sha256']]) for p in peers))
+        if (hit or edge.get('source') in affected or edge.get('target') in affected or edge['boundary_id'] in unresolved or edge.get('contract') in affected
                 or touched.intersection(edge['slots'])
                 or (edge.get('kind') in {'module_dependency', 'contract_change'}
                     and touched_modules.intersection((edge['source'], edge['target'])))):
@@ -41,15 +46,21 @@ def route(plan, config, previous, moves):
     slots = plan['slots']
     assignments = {s['slot_id']: [] for s in slots}
     assignments['boundary'] = []
+    integration = 'classification' in plan
+    if integration:
+        changed = {p['path'] for p in plan['classification']['paths'] if p['kind'] == 'changed'}
     for origin, finding in old_findings(previous).values():
         path = moves.get(finding['path'], finding['path'])
         owners = {m.name for m in config.fact_owners(path)}
         recipient = next((s for s in slots if path in s['paths']), None)
         if recipient is None:
             recipient = next((s for s in slots if owners.intersection(s['modules'])), None)
-        if plan['boundaries'] and (origin == 'boundary' or recipient is None):
+        untouched = recipient is None
+        if integration:
+            untouched = path not in changed and path not in plan['contract_changes']
+        if (plan['boundaries'] or integration) and (origin == 'boundary' or recipient is None):
             key = 'boundary'
         else:
             key = (recipient or slots[0])['slot_id']
-        assignments[key].append(dict(**finding, untouched_path=recipient is None, current_path=path))
+        assignments[key].append(dict(**finding, untouched_path=untouched, current_path=path))
     return assignments

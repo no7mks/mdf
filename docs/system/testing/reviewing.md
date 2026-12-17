@@ -4,6 +4,8 @@
 
 - `tests/unit/reviewing/` 核对容量边界、dirty 分层、binary、精确移动、快照测量和大路径集。
 - `tests/e2e/reviewing/` 通过 CLI 进程核对自动切分和本地豁免。
+- delivery 的 test_review_integration.py 从真实分叉验证冻结范围、材料间隔、历史链、Hub 复领与两种完成入口。
+- gitflow 的 test_boundary_pages.py 模拟 reviewer backend，验证 CI controller 每页单独调用和总覆盖。
 - 跨流程用例归入 delivery 的本地回执与 Hub、gitflow 的 CI 发布与独立旁路、github_flow 的合流与同步。
 
 运行及报告复用遵循[测试约定](conventions.md)。

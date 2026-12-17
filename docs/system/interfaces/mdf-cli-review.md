@@ -51,7 +51,7 @@
 | review-context | --repo --source --head --policy-ref；可选 --review-base --previous-report --output-file | 指定文件时落盘完整上下文，仅输出摘要 |
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
-| review-packet | --repo --output-dir；可选 --stage shards 或 boundary。用 --context-file 或 prepare 的选项 | 落盘载荷，返回清单与摘要 |
+| review-packet | --repo --output-dir；可选 --stage shards、boundary 或 verify | 落盘载荷，返回清单与摘要 |
 | review-record | --repo --against --head；可选 --initial-base --failed --run-dir | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
@@ -77,6 +77,10 @@
   输出暂存、未暂存和未跟踪改动的审查范围，此时 `skip_review` 为 false。
 - `size.reviewers` 取 plan.slots 长度。载荷、只读目录与收口覆盖门见[审查分片](../../../skills/mdf/references/code-review-sharding.md)。
 - sharded 或提供 --run-dir 时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
+- review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
+  - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
+    plan_sha256、history_verified 和 receipts_sha256。不更新 clear。
+  - 已绑定的 catch-up 与 incremental-integration 在 --complete 时复验全链。详见[合流验收](../../../skills/mdf/references/code-review-sharding.md#合流派发与验收)。
 - review-record 接受合法交付基线的完整审查或规则未变时的完整 clear 增量；不合法 `--against`、
   规则变更后的旧 clear、dirty、HEAD 不一致或并发 clear 更新均返回 `recorded: false` 及 `reason`。
 

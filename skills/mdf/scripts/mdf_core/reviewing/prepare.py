@@ -73,9 +73,12 @@ def options(args):
 
 
 def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None,
-          ref=None, previous=None, prior_plan=None, prior_clear=None):
+          ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
+    from .attempt import authorize, delivery_at
+    if ref and data:
+        data = delivery_at(repo, head, data)[1]
     dirty = not ref and not git_is_clean(repo)
     rules, config = effective_rules(repo, head, head)
     clear = prior_clear if ref else clear_commits.load(repo, "code_review")
@@ -85,8 +88,12 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
         if tip != head or (against and sha(repo, against) != base):
             raise MDFError("合流范围与端点不符", code="invalid_review_base")
         against = base
-    left = (clear if clear and data and not (against or force or changed_rules)
-            else left_endpoint(repo, against, data, initial_base))
+    if saved and not against and data and branch_details(data["branch"])["kind"] == "release":
+        # 历史 release 首轮只使用当时已验收的端点，不跟随 trunk 或版本 tag 漂移。
+        left = sha(repo, saved["left"])
+    else:
+        left = (clear if clear and data and not (against or force or changed_rules)
+                else left_endpoint(repo, against, data, initial_base))
     if not clear and not against and not frozen:
         changed_rules = rule_changes(repo, left, head, dirty)
     if dirty:
@@ -95,9 +102,12 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
                      modules=(repo / ".mdf/modules.yaml").read_text(encoding="utf-8"),
                      agents=(repo / "AGENTS.md").read_text(encoding="utf-8") if (repo / "AGENTS.md").is_file() else None)
     roster = data["roster"] if data and (not against or single) else None
+    snap = authorize(repo, data, frozen, left, head, saved) if frozen is not None else None
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=force, single=single,
+                    review_snapshot=snap, history_verified=history_verified,
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan)
-    return dict(**review, review_base=left, review_head=head, policy_ref=head, rules=rules, rules_sha256=rules_fingerprint(rules),
+    return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,
+                policy_ref=head, rules=rules, rules_sha256=rules_fingerprint(rules),
                 clear_commit=clear, force=force, dirty=dirty, rules_changed=changed_rules)
 
 
@@ -170,6 +180,9 @@ def command_review_record(args):
                 recorded = clear_commits.record(repo, "code_review", head, expected=clear)
                 if not recorded:
                     reason = _record_rejection_reason(repo, head)
+    if recorded or reason == "invalidated":
+        from .history import record_pointer
+        record_pointer(repo, data, head, args.run_dir if recorded else None)
     result = {"recorded": recorded}
     if reason is not None:
         result["reason"] = reason

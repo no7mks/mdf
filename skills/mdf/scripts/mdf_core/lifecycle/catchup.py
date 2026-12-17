@@ -5,6 +5,7 @@ from mdf_core.lifecycle.stage_route import parse_items
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.squash import common_dir
+from mdf_core.reviewing import attempt
 
 
 def state_path(repo, source):
@@ -26,7 +27,9 @@ def reopen_attempt(repo, source, base):
     """保留未验收增量左端；失败记录不得被已勾的 checklist 掩盖。"""
     path = state_path(repo, source)
     state = read_json(path) if path.is_file() else {}
-    state["base"] = state.pop("completed_head", None) or state.get("base") or base
+    if state.get("completed_head"):
+        state = {"base": state["completed_head"], "previous_review": attempt.previous(state)}
+    state["base"] = state.get("base") or base
     state.pop("summary", None)
     write_json(path, state)
     from mdf_core.lifecycle.consolidation import mark_pending
@@ -119,7 +122,8 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
                     publication_record_path(repo, source, version).unlink()
         from mdf_core.lifecycle.consolidation import mark_pending
         mark_pending(repo, source)
-        state.pop("completed_head", None)
+        if state.get("completed_head"):
+            state = {"base": state["base"]}
         state["remote"] = remote
         write_json(path, state)
         consolidated = any(i["name"] == "consolidate" and i["checked"] for i in items)
@@ -129,13 +133,17 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
             git(repo, "add", "--", str(objectives.relative_to(repo)))
             git(repo, "commit", "-m", "docs(release): 重新核对远端同步")
         if remote and not ancestor(repo, remote, "HEAD"):
+            attempt.begin(repo, path, state, remote, sha(repo, "HEAD"))
             merged = git(repo, "merge", "--no-edit", "--ff", "-m", "chore(release): 同步远端同名分支", remote, check=False)
             if merged.returncode:
                 raise MDFError("远端同名工作分支 合并失败；解决冲突并提交后续办 catch-up", code="merge_conflict",
                                details={"base": state["base"], "remote": remote})
         root, data = locate(repo)
-    plan = build_plan(repo, root, data, explicit_base=state["base"])
-    plan_integration_review(repo, plan, data)
+    review_head = head if complete else sha(repo, "HEAD")
+    refs = attempt.inputs(repo, data, state, review_head)
+    plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=review_head, ref_oids=refs)
+    snap = None if complete else attempt.freeze_attempt(repo, path, "catch-up", state, data, plan, refs)
+    plan_integration_review(repo, plan, data, snap)
     if complete:
         if sha(repo, "HEAD") != head or plan["head"] != head:
             raise MDFError("验收计划期间 HEAD 变化，重新核对增量后完成 catch-up", code="sync_review_required")
@@ -143,6 +151,8 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         if state.get("completed_head") == head and state.get("remote") == remote and item["checked"]:
             ensure_clean(repo)
             return {"completed": True, "remote": remote, "plan": plan, "head": head, "next_intent": "consolidate"}
+        attempt.complete_bound(repo, path, state, head, remote)
+        require_completion_worktree(repo, objectives, text, completion_text(text, item, head))
         desired = completion_text(text, item, head)
         if desired != text:
             objectives.write_text(desired)

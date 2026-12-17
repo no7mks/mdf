@@ -38,9 +38,12 @@ def graph(plan, config, contracts, moves, interaction, previous, prior_plan):
             add('cross_shard_move', old, new)
     if interaction and any(interaction.values()):
         add('integration_interaction', 'branch', 'upstream', digest(interaction), interaction=interaction)
-    paths = sorted(index)
+    paths = [row['path'] for row in plan['classification']['paths']] if 'classification' in plan else sorted(index)
     for edge in affected_edges(previous, prior_plan, paths, contracts, config):
         if 'kind' in edge:
+            if 'interaction' in edge:
+                from .interaction import inherit
+                inherit(plan, prior_plan, edge)
             extra = {'interaction': edge['interaction']} if 'interaction' in edge else {}
             add(edge['kind'], edge['source'], edge['target'], edge['contract'], **extra)
         else:
@@ -60,10 +63,11 @@ def obligations(plan, reviewers):
     return edges
 
 
-def pages(ctx, reviewers):
+def pages(ctx, reviewers, submission=None):
     plan = ctx['review_plan']
     edges = obligations(plan, reviewers)
-    if not edges:
+    assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
+    if not edges and not assigned:
         return []
     base = dict(instructions='只读核对接口契约、数据流转、错误传播与共享状态。仅按边或摘要引用查证，允许 grep、'
                              'git diff <left> <head> -- <path> 和 git show <ref>:<path>。禁止改写文件或运行 tests。',
@@ -71,11 +75,15 @@ def pages(ctx, reviewers):
                 rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])
     digests = {r['slot_id']: r['handoff_digest'] for r in reviewers}
-    previous = plan['assigned_previous_findings']['boundary']
+    base.update(plan_sha256=plan.get('plan_sha256'), submission_sha256=submission or digest(reviewers))
+    items = edges + assigned
+    bound = len(items)
 
     headers = {}
 
-    def packet(group, compact=False, first=True):
+    def packet(start, stop, compact=False):
+        group = edges[start:stop]
+        previous = assigned[max(0, start - len(edges)):max(0, stop - len(edges))]
         contracts = {e['contract'] for e in group if e.get('kind') == 'contract_change'}
         patches = {p: ctx['contract_diffs'].get(p, '') for p in sorted(contracts)}
         if compact:
@@ -91,25 +99,34 @@ def pages(ctx, reviewers):
                     row[name].append(digests[slot][name][int(i)])
         return dict(**base, boundaries=group, contracts=patches, expected_boundary_ids=[e['boundary_id'] for e in group],
                     handoff_digest=selected if compact else digests,
-                    assigned_previous_findings=previous if first else [])
+                    assigned_previous_findings=previous, page_index=bound, total_pages=bound)
 
-    limit = MAX_BOUNDARY_BYTES - 256
-    full = packet(edges)
-    if serialized(full) <= limit:
-        return [full]
-    headers.update({p: [h['range'] for h in hunks(raw)] for p, raw in ctx['contract_diffs'].items()})
+    from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
+    limit = MAX_BOUNDARY_BYTES - (HUB_WRAPPER_BYTES if submission else 0)
+
+    def fits(page):
+        return serialized(dict(page, packet_sha256='0' * 64)) <= limit
+
+    full = packet(0, bound)
+    full.update(page_index=1, total_pages=1)
     batches = []
-    start = 0
-    while start < len(edges):
-        low, high = start + 1, len(edges)
-        while low < high:
-            mid = (low + high + 1) // 2
-            if serialized(packet(edges[start:mid], True, not batches)) <= limit:
-                low = mid
-            else:
-                high = mid - 1
-        page = packet(edges[start:low], True, not batches)
+    if fits(full):
+        batches.append(full)
+    else:
+        headers.update({p: [h['range'] for h in hunks(raw)] for p, raw in ctx['contract_diffs'].items()})
+        start = 0
+        while start < bound:
+            low, high = start + 1, bound
+            while low < high:
+                mid = (low + high + 1) // 2
+                if fits(packet(start, mid, True)):
+                    low = mid
+                else:
+                    high = mid - 1
+            batches.append(packet(start, low, True))
+            start = low
+    for i, page in enumerate(batches, 1):
+        page.update(page_index=i, total_pages=len(batches))
+        page['packet_sha256'] = digest(page)
         enforce(page, limit)
-        batches.append(page)
-        start = low
     return batches

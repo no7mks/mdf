@@ -13,6 +13,29 @@
 - verify 修绿、合流及修复窗用 `--single-incremental`。保留父请求、修复前左端点与恢复备注。
 - 规则变化时普通增量回到完整首轮，同时带上可恢复的旧问题。损坏的交付账本必须修正，禁止降为无账本。
 
+## 合流逐路径分配
+
+仅本地 incr-cr 和 catch-up 使用下列分类。入口和 review-prepare 给保守 preview，history_verified 为 false。
+实际派发读取 review-packet 生成的 plan.json。保留原始 review 的 paths、interaction、reasons 和全部 Git 证据。
+
+| classification.paths 的 kind | 依据 | 负责人 |
+| --- | --- | --- |
+| changed | 存在性、类型、mode、OID、Git 分层或 patch 有变化 | 2A |
+| required_zero | 净变化为零，仍有独立义务或证据不足 | 2A |
+| reference | 完整历史、可信双亲、固定端点文本、唯一相同归属和交互检查均已证实 | 独立 2B |
+
+- Core 以本次入口实取的对端、有序双亲和固定 target_ref_oids 重放。仅推进 ref 不改变旧 plan。
+  - pre_left 的原 incoming 触及均早于或等于 base 可达范围，本轮所有父线都无普通修改或 merge 解决触及。
+  - upstream_restore 仅由上游普通文本同 mode 修改后还原。fast-forward、同名远端身份或零字节 patch 不足以证明来源。
+  - 共享、本支修改、冲突、旧问题、契约、规则、ignore、归属歧义和途中结构变化保留逐文件复核。
+- net_increment 和 size.files 仍含全部冻结路径。只用前两类计算容量及 over_capacity_dimensions。
+  - 没有逐文件路径但仍有义务时，保留一个 paths 为空的 standard 证据槽。
+  - commit_evidence 超预算时按 indexes 顺序读 index-<digest>.json，将 items 字符串按序拼接为原始 JSON。
+- 分组在派发前固定。interaction.block 的 paths_sha256 定位本组 index-<digest>.json。
+  - peers 按序指向对端块描述符清单，按同 module 或任一方向传递依赖核对。shared_sha256 定位共享路径。
+  - 无关联对端时仍核对固定 modules、双方路径和依赖。历史组命中时沿用旧 ID 和当时的 Git 锚点。
+  - 交互证据须含本组精确路径加正行号，或完整固定 OID 加冒号与本组路径。仅无路径 merge 组可用组内完整 commit OID。
+
 ## 容量与派发
 
 以 Git 对象计算三维净增量。任一维度严格超过下表阈值就分片。阈值固定在 Core。
@@ -27,7 +50,7 @@
   - binary 仍进覆盖集，核对两端 blob OID、大小与类型。冲突 index 须先解决。
 - 固定协议、项目规则、AGENTS.md 与一份 modules.yaml 计入 `fixed_overhead_bytes`，不参与切片。
   - 输入上限已给输出预留空间。2A 为 256 KiB，2B 每页和 CI Owner 各 128 KiB，计完整 JSON。
-  - 本地 2A 在上限内为 Hub 预留 1 KiB。派发时仍校验含说明和身份的完整载荷。
+  - 本地 2A 和 2B 在各自上限内为 Hub 预留 1 KiB。派发时仍校验含说明和身份的完整载荷。
   - 固定规则本身超限时报工具错误，精简规则或切换大窗口执行器，不截断规则。
 - 本地仅在 Owner 对本次容量保护明确授权 `!sudo` 时使用 `--no-capacity-guard`。
   记录 `capacity_waived: true` 与 `skipped (!sudo)`，不得声称容量合规。CI 不提供豁免。
@@ -85,12 +108,39 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
   - shared_overlap 覆盖重叠归属。cross_shard_move 只接受两端 blob OID 完全相同的跨片移动。
   - integration_interaction 核对合流双方路径、共享改动、上游与未知 merge。
 - `boundary_required: false` 时填 executed=false、空数组。否则独立只读 reviewer 读取 boundary-packet.json。
-  - 超限先将契约 diff 换成路径与 hunk 头，再按边分页。索引列出各页指纹，顺序读 boundary-1.json 等，合并去重。
+  - 超限先将契约 diff 换成路径与 hunk 头，再按边、旧项分页。索引列出有序页指纹或其总摘要。
+  - 只有旧项的页仍须 executed=true、checks=[]。逐页精确覆盖 assigned_previous_findings。
+  - native 每页另开隔离上下文，只交本页 boundary-<i>.json、授权索引、Git 锚点与下一个新 finding 序号。禁止注入前页结论。
   - 只允许核对边与 handoff 引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
   - 核对接口契约、数据流转、错误传播与共享状态。每个 expected_boundary_ids 成员恰有一条 checks，证据含 path:line 或 ref。
     动态条目使用 `hint:rN:0`、`export:rN:0` 起的索引。result 为 ok、finding 或 not_applicable。
-- 主 Agent 兜底时在回执和终稿标记 `independence_degraded: true`。主 Agent 保存 reports/boundary.json，附总 packet_sha256。
+- 主 Agent 兜底时在回执和终稿标记 `independence_degraded: true`。单页保存 reports/boundary.json，附 packet_sha256。
+  - 多页交 reports/boundary-<i>.json，附从 1 开始的 page_index 和本页 packet_sha256。新 finding 连续编号。
+  - Core 在验收时按页序复核并生成绑定总指纹的 reports/boundary.json。先验父轮再进入 repair 或 next。
   任何 2A 补交或重跑后须重新生成边界包并复核，不复用失效回执。
+
+## 合流派发与验收
+
+首轮完整交付即使为 standard，也推荐用独立 run 并以 review-record --run-dir 收口。
+优先放在已忽略的 .mdf/tmp/review/<run>/，也可在仓外保留。直至合流完成都要保留父链和修复链。
+
+1. 从 Git common dir 的 mdf/review-runs/ 实例指针或上次合流已验目录找回末次 repair 或原 run。
+   - 只用成功记录的完整交付根。必须重放全部回执。目录、clear、勾选或摘要不能替代回执。
+   - 允许无 run 的已闭合基线，由主 Agent 核实已提交终稿声称通过、清单齐全、未解决为空、原阶段完成且无在途修复。
+     逐项复查已采纳与待跟进项。使用独立新目录，整条链均无减审资格。缺失必需父轮、清单或边界证据时停止补证。
+2. 执行下列 shards 命令，按本页两阶段验收回执，再执行 verify。repair 后、提交验收结论前及最终完成前按最新 clean HEAD 重验。
+
+```bash
+python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --single-incremental \
+  --against "$BASE" --paths-file review.json --output-dir "$PARENT/next"
+python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage verify --output-dir "$PARENT/next"
+```
+
+- shards 完整落盘才绑定本轮。verification.json 的 valid 仅证明机械覆盖，不替代语义裁定、修复和 smart 验证。
+- 合流 next 与验收尾段逐 commit 仅允许本交付材料、纯事实 Markdown、.mdf/evidence.lock 和根 CHANGELOG.md。
+  - 材料限 objectives.md、code-review.md、fact-audit.md、CHANGE.md，以及 branch、catch-up、incremental-integration 的验证报告。
+  - 禁止 merge、实现、测试、工具或验证配置、规则、契约、可执行或特殊文件。改后撤销也须重审。
+- 合流 untouched_path 按原路径或精确移动目标是否真变更判定。resolved 须引用 changed 或 contract_changes 的准确 path:line。
 
 ## 定向重审与收口
 

@@ -5,6 +5,7 @@ from mdf_core.lifecycle.incremental_plan import build_plan, plan_integration_rev
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root, git_in_progress_head
 from mdf_core.workspace.merge_policy import git, sha, ancestor, configured_delivery
 from mdf_core.workspace.squash import common_dir
+from mdf_core.reviewing import attempt
 
 
 def state_path(repo, source):
@@ -53,7 +54,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
         require_current_head(repo, source, head)
         return {"completed": True, "head": head, "target": target, "target_head": remote}
     if state.get("accepted_head"):
-        state = {"base": state["accepted_head"]}
+        state = {"base": state["accepted_head"], "previous_review": attempt.previous(state)}
     if not ancestor(repo, state["base"], head):
         if git(repo, "diff", "--name-only", state["base"], head).stdout.strip():
             raise MDFError("增量验收基线已被改写", code="invalid_integration_base")
@@ -68,6 +69,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
         write_json(path, state)
         if not ancestor(repo, remote, head):
             require_current_head(repo, source, head)
+            attempt.begin(repo, path, state, remote, head)
             result = git(repo, "merge", "--no-ff", "--no-commit", remote, check=False)
             if result.returncode:
                 raise MDFError("target 合回产生冲突，解决并提交后继续 incremental-integration", code="merge_conflict",
@@ -76,14 +78,20 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
                 git(repo, "commit", "-m", f"chore(integration): 合入 {target} 的最新提交")
             head = sha(repo, "HEAD")
     require_current_head(repo, source, head)
-    plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=head)
-    plan_integration_review(repo, plan, data)
+    refs = attempt.inputs(repo, data, state, head)
+    plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=head, ref_oids=refs)
+    require_current_head(repo, source, head)
+    snap = None if complete else attempt.freeze_attempt(repo, path, "incremental-integration", state, data, plan, refs)
+    plan_integration_review(repo, plan, data, snap)
     require_current_head(repo, source, head)
     changed = any(plan[key]["action"] != "skip" for key in ("review", "verify", "fact"))
     changed = changed or (not frozen and bool(git(repo, "diff", "--name-only", state["base"], head).stdout.strip()))
     if complete or not changed:
         if not frozen:
             require_consolidated(repo, source)
+        require_current_head(repo, source, head)
+        if path.is_file():
+            attempt.complete_bound(repo, path, state, head, remote)
         require_current_head(repo, source, head)
         state.update(accepted_head=head, target=target, target_head=remote, summary=summary)
         write_json(path, state)

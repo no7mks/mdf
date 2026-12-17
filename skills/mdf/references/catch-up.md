@@ -39,6 +39,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \
   --complete --reviewed-head <完整SHA> --summary "本轮增量审查、验证和事实补检结论"
 ```
 
+- 原样保存 plan.review 并按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。远端同名身份不能证明上游来源。
+  - 已绑定 run 时须先通过 review-packet --stage verify。即使没有 reference 或边界也须重验到当前 HEAD。
+  - 仅从未绑定的轮次保留人工确认入口。缺回执或记录时保留 pending，禁止换目录绕过。
 - 验收通过后执行 complete，自勾 catch-up。CLI 核对当前 HEAD 与远端包含关系。
 - 阶段提交失败时，可续办本次精确的 objectives 改动；重复完成保持幂等。
 - hook 或并发提交引入额外内容时，保留现场，本轮仍未完成；next/route 继续 catch-up，consolidate/merge 不能越过。

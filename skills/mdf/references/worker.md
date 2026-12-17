@@ -57,3 +57,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
   子进程退出尚未交卷时由 serve 上报 failed。异常后确认后台子进程全部停写再续办或释放。
 - `--once` 交卷后结束。否则用同一 ID 再次阻塞接单。宿主无法隔离任务上下文时只接一单。
   仅能保证任务间隔离的宿主可在 claim 或 serve 加 `--isolated`，按 [Hub](hub.md) 规则复领互斥分片。
+
+## 边界分页
+
+- code-review-boundary 一次 claim 领取一个逻辑槽。按 boundary_dir 顺序读取 boundary-<i>.json，按 index_dir 读取授权索引。
+- 一次只读取一页，按[边界汇总](code-review-sharding.md#step-2b-边界汇总)核对并连续编号。单页直接交回执，多页提交含有序 pages 数组的 JSON。
+- 每次输入限 128 KiB。同一外部会话不能保证页间上下文重置，单页预算不代表整个会话的累计上限。
