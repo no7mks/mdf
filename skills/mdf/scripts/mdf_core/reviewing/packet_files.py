@@ -64,6 +64,15 @@ def check_inputs(root, boundary):
     require(set(root.glob('boundary-*.json')) == expected, '边界输入文件集合不符')
 
 
+def validate_page(ctx, row, page, number):
+    reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
+    for finding in row['findings']:
+        if finding['id'] not in reopened:
+            require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续')
+            number += 1
+    return number
+
+
 def aggregate_pages(ctx, pages, rows):
     result = empty_boundary(ctx)
     require(len(rows) == len(pages), '分页回执数量不符')
@@ -72,11 +81,7 @@ def aggregate_pages(ctx, pages, rows):
         row = dict(raw)
         require(row.pop('packet_sha256', None) == page['packet_sha256'] and row.pop('page_index', None) == page['page_index']
                 and not row.get('incomplete'), '分页回执失效')
-        reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
-        for finding in row['findings']:
-            if finding['id'] not in reopened:
-                require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续')
-                number += 1
+        number = validate_page(ctx, row, page, number)
         result['executed'] = True
         result['independence_degraded'] |= row['independence_degraded']
         for key in ('checks', 'findings', 'previous_findings', 'incomplete'):

@@ -47,22 +47,33 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
     if ref is not None:
         ref = resolve(ref)
         entries = run(["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
-        names = [entry.split("\t", 1)[1] for entry in entries
-                 if entry and entry.split("\t", 1)[0].startswith(("100644 ", "100755 "))]
+        blobs = {}
+        for entry in entries:
+            if entry.startswith(("100644 ", "100755 ")):
+                meta, name = entry.split("\t", 1)
+                blobs[name] = meta.split()[2]
+        names = list(blobs)
     else:
         extra = ["--cached", "--others", "--exclude-standard"] if review else []
         names = run(["git", "ls-files", "-z", *extra], cwd=repo).stdout.split("\0")
         names = [name for name in names if name and (repo / name).is_file()
                  and not (repo / name).is_symlink() and path_stays_in_repo(repo, repo / name)]
     names = [name for name in names if is_source(Path(name))]
-    ignored = [name for name in names if selected(name) and config.is_ignored(name)]
-    counts = {}
+    chosen, ignored = [], []
     for name in names:
-        if not selected(name) or config.is_ignored(name):
-            continue
-        content = (run(["git", "--no-replace-objects", "show", f"{ref}:{name}"], cwd=repo).stdout if ref is not None
-                   else (repo / name).read_text(encoding="utf-8"))
-        counts[name] = len(content.splitlines())
+        if selected(name):
+            (ignored if config.is_ignored(name) else chosen).append(name)
+    if review and ref is not None and len(chosen) > 1:
+        from mdf_core.reviewing.git_evidence import blob_contents
+        contents = blob_contents(repo, (blobs[name] for name in chosen))
+        sizes = {oid: len(raw.decode("utf-8").splitlines()) for oid, raw in contents}
+        counts = {name: sizes[blobs[name]] for name in chosen}
+    else:
+        counts = {}
+        for name in chosen:
+            content = (run(["git", "--no-replace-objects", "show", f"{ref}:{name}"], cwd=repo).stdout if ref is not None
+                       else (repo / name).read_text(encoding="utf-8"))
+            counts[name] = len(content.splitlines())
     result = code_size_measurements(counts, names, config)
     for key, targets in (("files", file_targets), ("packages", package_targets)):
         if targets:

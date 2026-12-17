@@ -31,3 +31,14 @@ def test_delivery_rejects_removed_actions(action):
 def test_release_cutpoint_and_support_options_remain(kind, option, value, field):
     args = build_parser().parse_args(["start", "--repo", "/repo", "--kind", kind, option, value])
     assert getattr(args, field) == value
+
+
+def test_in_process_parser_does_not_share_mutable_defaults():
+    from mdf_core.cli import _parse_args, _parser
+    first = _parse_args(['check', '--repo', '/one'])
+    parser = _parser()
+    first.implementation_path.append('local.py')
+    second = _parse_args(['check', '--repo', '/two', '--document-path', 'docs/new.md'])
+    assert _parser() is parser
+    assert second.repo == '/two' and second.implementation_path == []
+    assert first.document_path == [] and second.document_path == ['docs/new.md']

@@ -126,3 +126,30 @@ def test_local_shard_reserves_hub_wrapper(tmp_path):
     ctx['rules']['project'] += 'x'
     with pytest.raises(MDFError, match='超限'):
         shard_packet(repo, ctx, slot)
+
+
+def test_review_measurement_reads_only_slot_blobs_in_one_batch(tmp_path, monkeypatch):
+    import measure_code
+    import subprocess
+    repo = local_repo(tmp_path)
+    paths = ['src/first.py', 'src/second.py', 'src/含 空格.py']
+    for name in paths:
+        (repo / name).write_bytes(b'a = 1\r\nb = 2\n')
+    (repo / paths[-1]).write_bytes(b'c = 3')
+    (repo / 'src/hidden.py').write_text('hidden = 1\n')
+    commit(repo)
+    ref = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    expected = {git(repo, 'rev-parse', f'{ref}:{name}').stdout.strip() for name in paths}
+    (repo / paths[0]).write_text('dirty = True\n')
+    calls = []
+    original = subprocess.run
+
+    def observe(cmd, **kwargs):
+        if 'cat-file' in cmd:
+            calls.append((cmd[-2:], kwargs['input'].decode().splitlines()))
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', observe)
+    report = measure_code.measure(repo, paths, ref=ref, policy_ref=ref, review=True)
+    assert calls == [(['cat-file', '--batch'], sorted(expected))] and len(expected) == 2
+    assert {r['path']: r['value'] for r in report['files']} == dict(zip(paths, [2, 2, 1]))

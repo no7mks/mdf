@@ -2,6 +2,8 @@ import argparse
 import json
 import sys
 import traceback
+from copy import deepcopy
+from functools import cache
 from pathlib import Path
 
 from mdf_core.commands_misc import (
@@ -589,9 +591,17 @@ def _drift(args) -> None:
         print(hint, file=sys.stderr)
 
 
+# 进程内只复用静态命令定义。argparse 会直接返回未传参数的可变默认值。
+_parser = cache(build_parser)
+
+
+def _parse_args(argv):
+    return deepcopy(_parser().parse_args(argv))
+
+
 def _run(argv: list[str], log: RunLog | None) -> int:
     try:
-        args = build_parser().parse_args(argv)
+        args = _parse_args(argv)
     except SystemExit as exc:
         if exc.code == 2 and argv and argv[0] in {"check", "validate", "fact-audit"}:
             return _failure("invalid_arguments", "命令参数无效", None, log)

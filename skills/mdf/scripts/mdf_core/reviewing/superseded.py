@@ -125,6 +125,7 @@ def recover(repo, root, last, link):
     # 只传线索。保留已派的旧项以及所有新发现，边界按原图和已提交 handoff 复核。
     prior = dict(superseded=True, reviewers=reviewers, boundary_review=dict(id='boundary', executed=True, findings=findings, checks=checks))
     if ctx.get('previous_report'):
+        prior['local_commits'] = ctx['previous_report'].get('local_commits', [])
         checks.extend(c for c in ctx['previous_report']['boundary_review']['checks'] if c['result'] == 'finding')
     current = old_findings(prior)
     for slot, assigned in plan['assigned_previous_findings'].items():

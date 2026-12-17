@@ -134,6 +134,16 @@ def _record_rejection_reason(repo, head):
     return "clear_changed"
 
 
+def _review_change_reason(repo, base, head, config):
+    if base == head:
+        return None
+    if rule_changes(repo, base, head, False):
+        return "rules_changed"
+    if review_changes(repo, base, head, config)[0]:
+        return "scope_changed"
+    return None
+
+
 def command_review_record(args):
     """由完成语义审查的 owner 调用；只接受完整交付范围或完整 clear 增量。"""
     repo = repo_path(args.repo)
@@ -152,16 +162,20 @@ def command_review_record(args):
         from mdf_core.execution.modules import source_modules
         config, _ = source_modules(repo, head)
         if args.failed:
-            if not clear:
-                reason = "no_clear_commit"
-            elif rule_changes(repo, clear, head, False):
-                reason = "rules_changed"
-            elif review_changes(repo, clear, head, config)[0]:
-                reason = "scope_changed"
-            elif clear_commits.invalidate(repo, "code_review", head, expected=clear):
-                reason = "invalidated"
-            else:
-                reason = _record_rejection_reason(repo, head)
+            from .history import pointer_file
+            # 同一 clone 共享 clear，各实例按自己已记录的端点判断旧指针是否失效。
+            pointer = pointer_file(repo, data)
+            prior = read_json(pointer)["head"] if pointer.is_file() else None
+            reason = _review_change_reason(repo, clear, head, config) if clear else "no_clear_commit"
+            if prior:
+                prior_change = reason if prior == clear else _review_change_reason(repo, prior, head, config)
+                if not prior_change:
+                    pointer.unlink()
+            if not reason:
+                if clear_commits.invalidate(repo, "code_review", head, expected=clear):
+                    reason = "invalidated"
+                else:
+                    reason = _record_rejection_reason(repo, head)
         else:
             if clear and left == clear and not rule_changes(repo, clear, head, False):
                 allowed = True
@@ -180,9 +194,9 @@ def command_review_record(args):
                 recorded = clear_commits.record(repo, "code_review", head, expected=clear)
                 if not recorded:
                     reason = _record_rejection_reason(repo, head)
-    if recorded or reason == "invalidated":
+    if recorded:
         from .history import record_pointer
-        record_pointer(repo, data, head, args.run_dir if recorded else None)
+        record_pointer(repo, data, head, args.run_dir)
     result = {"recorded": recorded}
     if reason is not None:
         result["reason"] = reason

@@ -51,7 +51,7 @@ def classify(repo, left, head, config, review, paths, rows, changed, dirty, snap
                 owners.append(names)
             if owners[0] != owners[1]:
                 reasons.append('ambiguous_owner')
-        proofs = sources(repo, snapshot, review, zeros, rows, rules)
+        proofs = sources(repo, snapshot, review, zeros, rows, rules, previous.get('local_commits', ()))
     groups = defaultdict(list)
     entries = []
     counts = dict(changed=0, required_zero=0, reference=0)

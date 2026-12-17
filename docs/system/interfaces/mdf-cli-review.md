@@ -78,11 +78,14 @@
 - `size.reviewers` 取 plan.slots 长度。载荷、只读目录与收口覆盖门见[审查分片](../../../skills/mdf/references/code-review-sharding.md)。
 - sharded 或提供 --run-dir 时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
+  - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
     plan_sha256、history_verified 和 receipts_sha256。不更新 clear。
   - 已绑定的 catch-up 与 incremental-integration 在 --complete 时复验全链。详见[合流验收](../../../skills/mdf/references/code-review-sharding.md#合流派发与验收)。
 - review-record 接受合法交付基线的完整审查或规则未变时的完整 clear 增量；不合法 `--against`、
   规则变更后的旧 clear、dirty、HEAD 不一致或并发 clear 更新均返回 `recorded: false` 及 `reason`。
+  - --failed 分别核对共享 clear 和本实例指针。审查范围内的代码和规则均未变化时，即使只追加过材料，也撤销对应记录。
+  - 其他 worktree 推进 clear 不影响已固定端点的合流和修复轮续办。
 
 ## 接入与运行证据
 
