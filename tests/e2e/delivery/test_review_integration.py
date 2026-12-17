@@ -184,6 +184,7 @@ def test_pre_left_nested_history_and_git_attributes(python_exe, tmp_path, monkey
     run = full / 'next'
     payload(packet(exe, repo, run, *opts))
     groups = read(run / 'plan.json')['plan']['classification']
+    assert 'AGENTS.md' in read(run / 'shard-r1.json')['commit_evidence']['rule_paths']
     assert groups['counts'] == dict(changed=1, reference=30, required_zero=0)
     assert all(p['reasons'] == ['pre_left'] for p in groups['paths'] if p['kind'] == 'reference')
     worker_round(exe, repo, run, tmp_path, monkeypatch)
@@ -619,6 +620,9 @@ def test_completion_requires_actual_files_and_bound_state(python_exe, tmp_path):
     consolidate(repo)
     state = target_integration.state_path(repo, 'feature/service-health')
     initial = read(state)
+    state.rename(state.with_suffix('.missing'))
+    assert complete(exe, repo).returncode and not state.exists()
+    state.with_suffix('.missing').rename(state)
     for file in (run / 'reports/r1.json', run / 'reports/boundary.json', run / 'verification.json', run):
         moved = file.with_suffix('.missing')
         file.rename(moved)
@@ -657,3 +661,122 @@ def test_continuous_repairs_and_plan_identity(python_exe, tmp_path):
     assert result['review_head'] == result['checked_head'] == sha(repo)
     (run / 'repair/reports/r1.json').unlink()
     assert verify(exe, repo, run).returncode
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_material_tail_after_other_worktree_advances_clear(python_exe, tmp_path, failed):
+    exe = python_exe
+    other, repo, full = prepare(exe, tmp_path, 25)
+    ledger = read(repo / 'changes/unreleased/service-health/delivery.json')
+    own = pointer_file(repo, ledger)
+    assert read(own)['head'] == load(repo, 'code_review') == sha(repo)
+
+    peer = tmp_path / 'peer'
+    git(repo, 'worktree', 'add', '-b', 'feature/peer', str(peer), 'develop')
+    data = dict(ledger, branch='feature/peer', slug='peer', start_commit=sha(peer))
+    write_json(peer / 'changes/unreleased/peer/delivery.json', data)
+    (peer / 'src/peer.py').write_text('peer\n')
+    commit(peer)
+    root = tmp_path / 'peer-run'
+    payload(packet(exe, peer, root, '--force'))
+    save(root / 'reports/r1.json', answer(read(root / 'shard-r1.json')))
+    assert payload(record(exe, peer, root))['result']['recorded']
+    theirs = pointer_file(peer, data)
+    original = theirs.read_bytes()
+    assert theirs != own and load(repo, 'code_review') == sha(peer)
+
+    (repo / 'changes/unreleased/service-health/verification-report.json').write_text('{}')
+    commit(repo)
+    consolidate(repo)
+    if failed:
+        result = payload(mdf(exe, 'review-record', '--repo', str(repo), '--against', ledger['start_commit'], '--head', sha(repo), '--failed'))['result']
+        assert result == dict(recorded=False, reason='scope_changed')
+    assert theirs.read_bytes() == original and load(repo, 'code_review') == sha(peer)
+    incoming(other, 1, 25)
+    _, opts = integrate(exe, repo, tmp_path)
+    run = full / 'next'
+    result = packet(exe, repo, run, *opts)
+    if failed:
+        assert result.returncode, read(run / 'plan.json')['plan']['classification']['counts']
+        assert not own.exists() and not (run / 'plan.json').exists()
+        assert 'review_binding' not in read(target_integration.state_path(repo, ledger['branch']))
+    else:
+        payload(result)
+        plan = read(run / 'plan.json')['plan']
+        assert plan['history_verified'] and plan['classification']['counts'] == dict(changed=1, required_zero=0, reference=25)
+        # 另一实例在派发后更新 clear，已绑定的合流仍按原始端点续办。
+        (peer / 'src/peer.py').write_text('updated\n')
+        commit(peer)
+        assert payload(mdf(exe, 'review-record', '--repo', str(peer), '--against', data['start_commit'], '--head', sha(peer)))['result']['recorded']
+        assert load(repo, 'code_review') == sha(peer)
+        assert payload(packet(exe, repo, run, *opts))['result']['plan_sha256'] == plan['plan_sha256']
+        finish_pages(exe, repo, run)
+        assert payload(verify(exe, repo, run))['result']['history_verified']
+
+
+@pytest.mark.parametrize('path,reason', [('src/own.py', 'scope_changed'), ('AGENTS.md', 'rules_changed')])
+def test_failure_on_changed_content_preserves_prior_run(python_exe, tmp_path, path, reason):
+    _, repo, full = prepare(python_exe, tmp_path, 0)
+    pointer = pointer_file(repo, read(repo / 'changes/unreleased/service-health/delivery.json'))
+    original = pointer.read_bytes()
+    clear = sha(repo)
+    (repo / path).write_text('changed\n')
+    commit(repo)
+    result = mdf(python_exe, 'review-record', '--repo', str(repo), '--against', read(full / 'plan.json')['left'], '--head', sha(repo), '--failed')
+    assert payload(result)['result'] == dict(recorded=False, reason=reason)
+    assert pointer.read_bytes() == original and load(repo, 'code_review') == clear
+
+
+def test_local_side_merged_before_review_then_absorbed(python_exe, tmp_path):
+    exe = python_exe
+    other, repo, _ = started(exe, tmp_path)
+    git(other, 'checkout', '-b', 'side', 'develop')
+    (other / 'src/side.py').write_text('local\n')
+    commit(other)
+    git(repo, 'merge', '--no-ff', '--no-edit', 'side')
+    full = tmp_path / 'full'
+    payload(packet(exe, repo, full))
+    finish_pages(exe, repo, full)
+    assert payload(record(exe, repo, full))['result']['recorded']
+    consolidate(repo)
+    git(other, 'checkout', 'develop')
+    incoming(other, 1, 0)
+    git(other, 'merge', '--no-ff', '--no-edit', 'side')
+    _, opts = integrate(exe, repo, tmp_path)
+    run = full / 'next'
+    original = read(full / 'plan.json')
+    save(full / 'plan.json', dict(original, target_ref_oids={'refs/heads/develop': sha(other)}))
+    assert packet(exe, repo, run, *opts).returncode and not run.exists()
+    save(full / 'plan.json', original)
+    payload(packet(exe, repo, run, *opts))
+    entries = read(run / 'plan.json')['plan']['classification']['paths']
+    side = next(p for p in entries if p['path'] == 'src/side.py')
+    assert side['kind'] == 'required_zero' and 'local_touch' in side['reasons'], side
+
+
+def test_reverted_external_contract_requires_boundary(python_exe, tmp_path):
+    exe = python_exe
+    other, repo, _ = started(exe, tmp_path)
+    config = repo / '.mdf/modules.yaml'
+    config.write_text(config.read_text().replace('    ignore: []', '    contracts: ["docs/schema.json"]\n    ignore: []'))
+    (repo / 'src/own.py').write_text('own\n')
+    commit(repo)
+    full = tmp_path / 'full'
+    payload(packet(exe, repo, full))
+    finish_pages(exe, repo, full)
+    assert payload(record(exe, repo, full))['result']['recorded']
+    consolidate(repo)
+    git(other, 'checkout', 'develop')
+    contract = other / 'docs/schema.json'
+    contract.write_text('{}')
+    commit(other)
+    contract.unlink()
+    incoming(other, 1, 0)
+    _, opts = integrate(exe, repo, tmp_path)
+    run = full / 'next'
+    payload(packet(exe, repo, run, *opts))
+    plan = read(run / 'plan.json')['plan']
+    assert 'docs/schema.json' not in plan['integration']['paths'] and not plan['contract_changes']
+    assert any(e['kind'] == 'contract_change' and e['contract'] == 'docs/schema.json' for e in plan['boundaries'])
+    finish_pages(exe, repo, run)
+    assert payload(verify(exe, repo, run))['result']['valid']

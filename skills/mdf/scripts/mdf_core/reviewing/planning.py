@@ -38,10 +38,19 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     plan.update(left=left, head=head, dirty=dirty, single_incremental=single, contract_changes=contracts, exact_moves=moves,
                 round_number=prior_plan['round_number'] + 1 if prior_plan else 1,
                 rules_changed=rules_changed, integration=evidence)
-    edges = graph(plan, config, contracts, moves, None, previous, prior_plan)
+    boundary_contracts = contracts
+    if review_snapshot and ('rules_or_contract_changed' in evidence['reasons'] or any(m.contracts for m in config.modules.values())):
+        from mdf_core.lifecycle.incremental_plan import rule_paths, surface
+        # 临时修改也要核对，但不能把已撤销的契约当成 resolved 的净变更证据。
+        touched = surface(repo, set(evidence['own_commits']) | set(evidence['incoming_commits']))
+        touched.update(p for m in evidence['merges'] for p in m['resolution_paths'])
+        if 'rules_or_contract_changed' in evidence['reasons']:
+            plan['rule_paths'] = sorted(touched & (rule_paths(repo, left) | rule_paths(repo, head)))
+        boundary_contracts = sorted(set(contracts) | {p for p in touched if any(m.contract(p) for m in config.modules.values())})
+    edges = graph(plan, config, boundary_contracts, moves, None, previous, prior_plan)
     if direct != paths:
         full = plan_review(paths, config, rows, rules, roster=roster, single=True, waive=waive)
-        for edge in graph(full, config, contracts, moves, None, None, None):
+        for edge in graph(full, config, boundary_contracts, moves, None, None, None):
             edge['slots'] = sorted(s['slot_id'] for s in plan['slots'] if
                                    {edge['source'], edge['target'], edge['contract']}.intersection(s['modules'] + s['paths']))
             edges.append(edge)

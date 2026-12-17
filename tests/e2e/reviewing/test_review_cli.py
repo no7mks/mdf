@@ -3,7 +3,7 @@ import json
 import subprocess
 
 from conftest import skill_dir
-from mdf_test_support import git
+from mdf_test_support import git, mdf
 from support_delivery import commit, local_repo
 
 
@@ -28,3 +28,45 @@ def test_standalone_cli_capacity_and_exact_move(tmp_path, python_exe):
     assert waived['mode'] == 'standard' and waived['capacity_waived'] and waived['size']['over_capacity']
     assert not waived['slots'][0]['within_capacity']
     assert subprocess.run([*command, '--previous-plan', 'forged.json'], capture_output=True).returncode != 0
+
+
+def test_detached_against_packet_does_not_authorize_hub(tmp_path, python_exe):
+    repo = local_repo(tmp_path)
+    base = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / 'src/service.py').write_text('detached_change = True\n')
+    commit(repo)
+    git(repo, 'checkout', '--detach')
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    run = tmp_path / 'run'
+    cli = [python_exe, '-B', str(skill_dir('mdf') / 'scripts/mdf.py')]
+    cmd = [*cli, 'review-packet', '--repo', str(repo), '--against', base, '--output-dir', str(run)]
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    saved = json.loads((run / 'plan.json').read_text())
+    packet = json.loads((run / 'shard-r1.json').read_text())
+    assert saved['left'] == base and saved['head'] == head and saved['delivery'] is None
+    assert packet['paths'] == ['src/service.py'] and '+detached_change = True' in packet['diff']
+    assert packet['plan_sha256'] == json.loads(result.stdout)['result']['plan_sha256']
+    payload = tmp_path / 'dispatch.json'
+    payload.write_text(json.dumps(dict(run_dir=str(run), delivery_slug='demo', instance='one', round='first', instructions='只读审查',
+                                       **{k: saved[k] for k in ('left', 'head', 'plan_sha256', 'snapshot_digest')})))
+    dispatch = subprocess.run([*cli, 'hub', 'dispatch', '--repo', str(repo), '--kind', 'code-review', '--slot', 'reviewer-1',
+                               '--payload-file', str(payload), '--no-external'], text=True, capture_output=True)
+    assert dispatch.returncode != 0 and json.loads(dispatch.stderr)['error'] == 'detached_head'
+
+
+def test_review_overhead_propagates_git_failure(tmp_path, python_exe, monkeypatch):
+    from mdf_core.hub import envelope
+    repo = local_repo(tmp_path)
+    root = tmp_path / 'run'
+    original = envelope.git
+
+    def broken_branch(repo, *args, **kwargs):
+        if args == ('branch', '--show-current'):
+            return original(repo, 'branch', '--invalid-option', **kwargs)
+        return original(repo, *args, **kwargs)
+
+    monkeypatch.setattr(envelope, 'git', broken_branch)
+    result = mdf(python_exe, 'review-packet', '--repo', str(repo), '--against', 'HEAD', '--output-dir', str(root))
+    assert result.returncode and json.loads(result.stderr)['error'] == 'command_failed'
+    assert not root.exists()

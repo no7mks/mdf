@@ -47,6 +47,8 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
     if not consolidated.get("head") or consolidated.get("pending"):
         raise MDFError("merge/pr 前须完成 consolidate", code="consolidation_required")
     path = state_path(repo, source)
+    if complete and not path.is_file():
+        raise MDFError("须先取得增量验收计划", code="integration_required")
     state = read_json(path) if path.is_file() else {"base": consolidated["head"]}
     head = sha(repo, "HEAD")
     remote = target_commit(repo, source, target)
@@ -90,8 +92,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
         if not frozen:
             require_consolidated(repo, source)
         require_current_head(repo, source, head)
-        if path.is_file():
-            attempt.complete_bound(repo, path, state, head, remote)
+        attempt.complete_bound(repo, path, state, head, remote)
         require_current_head(repo, source, head)
         state.update(accepted_head=head, target=target, target_head=remote, summary=summary)
         write_json(path, state)
