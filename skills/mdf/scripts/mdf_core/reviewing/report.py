@@ -45,9 +45,11 @@ def anchored(evidence):
     return re.search(r'\S+:[1-9]\d*\b|\b[0-9a-f]{7,64}\b|\b(?:HEAD|refs/[^\s:]+):\S+', evidence, re.ASCII)
 
 
-def references_path(evidence, path, *, line=False):
-    end = r':[1-9]\d*\b' if line else r'(?![\w./-])'
-    return re.search(r'(?<![\w./-])' + re.escape(path) + end, evidence, re.ASCII)
+def references_path(evidence, path, *, line=False, prose=False):
+    if prose:
+        evidence = re.sub(r'^(?:已在|见)', '', evidence)
+    end = r'(?a::[1-9]\d*\b)' if line else r'(?![\w./-])'
+    return re.search(r'(?<![\w./-])' + re.escape(path) + end, evidence)
 
 
 def findings(ctx, row, slot, assigned):
@@ -68,7 +70,7 @@ def findings(ctx, row, slot, assigned):
                 if 'classification' in plan:
                     changed = [item['path'] for item in plan['classification']['paths'] if item['kind'] == 'changed']
                 paths = (*changed, *plan.get('contract_changes', ()))
-                require(any(references_path(evidence, p, line=True) for p in paths),
+                require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
                         'untouched_path 解决证据须引用本轮路径')
     number = ctx['review_plan']['round_number']
     seen = set()

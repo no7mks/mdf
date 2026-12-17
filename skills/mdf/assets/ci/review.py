@@ -166,7 +166,7 @@ def run(args):
             boundary['independence_degraded'] |= row['independence_degraded']
             for key in ('checks', 'findings', 'previous_findings', 'incomplete'):
                 boundary[key].extend(row[key])
-    elif obligations(plan, reviewers):
+    elif obligations(plan, reviewers) or plan['assigned_previous_findings']['boundary']:
         raise MDFError('2A 尚未完成，不能启动边界审查', code='incomplete_review')
     found, reopened = receipts(ctx, reviewers, boundary)
     owner = owner_input(ctx, found, reopened, reviewers, boundary)

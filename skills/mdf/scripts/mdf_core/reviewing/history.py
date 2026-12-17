@@ -113,9 +113,30 @@ def manual_baseline(repo, data, left):
     folder, _ = delivery_at(repo, left, data)
     text = git(repo, 'show', f'{left}:{folder}/code-review.md').stdout
     steps = git(repo, 'show', f'{left}:{folder}/objectives.md').stdout
-    require(re.search(r'(?m)^- \[[xX]\] code-review\s*$', steps) and '通过' in text and '未通过' not in text
-            and '不通过' not in text and '已采纳' in text
-            and re.search(r'未解决[^\n]*?(?:无|为空|无阻断|0 项|\[\])\s*[。.]?\s*$', text, re.M), '须补齐已闭合的审查终稿与清单')
+    from mdf_core.lifecycle.delivery_state import split_objectives_steps
+    checked = re.search(r'(?m)^[-*]\s+\[[xX]\]\s+code-review\s*$', split_objectives_steps(steps)[1])
+    require(checked and closed_report(text), '须补齐已闭合的审查终稿与清单')
+
+
+def closed_report(text):
+    sections = {}
+    current = None
+    for raw in text.splitlines():
+        line = re.sub(r'^[-*]\s+', '', raw.strip()).replace('**', '')
+        label = re.fullmatch(r'(?:#{1,6}\s+)?(结论|已采纳|未解决)(?:问题|项)?(?:清单)?\s*[:：]?\s*(.*)', line)
+        if label:
+            current, line = label.groups()
+            if current in sections:
+                return False
+            sections[current] = []
+        elif line.startswith('#'):
+            current = None
+        if line and current:
+            sections[current].append(line.rstrip('。.'))
+    conclusion = sections.get('结论', [])
+    unresolved = sections.get('未解决', [])
+    return bool(conclusion and re.match(r'^(?:审查)?通过(?:$|[，,。 ])', conclusion[0]) and sections.get('已采纳')
+                and len(unresolved) == 1 and re.fullmatch(r'无|为空|0\s*项|\[\]', unresolved[0]))
 
 
 def verify_parent(repo, parent, anchor, left, data):
@@ -128,7 +149,8 @@ def verify_parent(repo, parent, anchor, left, data):
     if 'replaced' in anchor:
         require(anchor['receipts_sha256'] == checksum and initial['left'] == left and initial.get('review_snapshot')
                 and initial['plan_sha256'] == anchor['replaced']['plan_sha256'], '前一尝试已变化')
-        record, report = verify_run(repo, last, historical=True)
+        from .superseded import recover
+        record, report = recover(repo, root, last, anchor['replaced'])
         return record, report, initial['plan']['history_verified']
     if 'verification' in anchor:
         verification = anchor['verification']
@@ -156,13 +178,21 @@ def verification_result(root, head):
                 history_verified=initial['plan']['history_verified'], receipts_sha256=checksum)
 
 
-def verify_integration(repo, root, head, *, replay=False):
+def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     from .local_context import verify_run, write
     initial = read_json(root / 'plan.json')
     require(initial.get('review_snapshot') and not initial['context_file'], '只接受本轮本地合流根目录')
     attempt = check_binding(repo, root, initial)
     stamp = snapshot(repo)
-    require(git_is_clean(repo) and sha(repo, 'HEAD') == head, '验收需要 clean HEAD')
+
+    def check_scene():
+        require(sha(repo, 'HEAD') == head, '验收期间 HEAD 变化')
+        if replay and retry_check and initial['review_snapshot']['kind'] == 'catch-up':
+            retry_check()
+        else:
+            require(git_is_clean(repo), '验收需要 clean HEAD')
+
+    check_scene()
     last = root
     while (last / 'repair').exists():
         last = last / 'repair'
@@ -170,9 +200,12 @@ def verify_integration(repo, root, head, *, replay=False):
     record, _ = verify_run(repo, last, historical=True, aggregate=not replay)
     material_gap(repo, record['head'], head, locate(repo)[1])
     result = verification_result(root, head)
-    require(attempt == check_binding(repo, root, initial) and snapshot(repo) == stamp and git_is_clean(repo), '验收期间现场变化')
+    check_scene()
+    require(attempt == check_binding(repo, root, initial) and snapshot(repo) == stamp, '验收期间现场变化')
     if replay:
         require(read_json(root / 'verification.json') == result, '须按当前 HEAD 重新验收合流回执')
     else:
+        from .superseded import remember
         write(root / 'verification.json', result)
+        remember(repo, root, initial, verified=True)
     return result

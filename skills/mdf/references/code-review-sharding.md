@@ -50,7 +50,8 @@
   - binary 仍进覆盖集，核对两端 blob OID、大小与类型。冲突 index 须先解决。
 - 固定协议、项目规则、AGENTS.md 与一份 modules.yaml 计入 `fixed_overhead_bytes`，不参与切片。
   - 输入上限已给输出预留空间。2A 为 256 KiB，2B 每页和 CI Owner 各 128 KiB，计完整 JSON。
-  - 本地 2A 和 2B 在各自上限内为 Hub 预留 1 KiB。派发时仍校验含说明和身份的完整载荷。
+  - 本地按 Hub 的实际封装计算路径、submit 参数、身份、指纹和最长 worker_id 开销，再为派发时填写的文字预留 1 KiB。
+    先按剩余字节索引化提交证据或分页。dispatch 和 claim 仍校验完整输入，超长说明无法容纳时须精简说明。
   - 固定规则本身超限时报工具错误，精简规则或切换大窗口执行器，不截断规则。
 - 本地仅在 Owner 对本次容量保护明确授权 `!sudo` 时使用 `--no-capacity-guard`。
   记录 `capacity_waived: true` 与 `skipped (!sudo)`，不得声称容量合规。CI 不提供豁免。
@@ -136,6 +137,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --single-in
 python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage verify --output-dir "$PARENT/next"
 ```
 
+- 已绑定后新增实现或再次合流，重新执行原入口，按原 base 覆盖当前增量。在被替换轮末次目录的 next 继续。
+  - 尚未交齐的槽无需补造回执。复查全部在案旧项与已交的新发现。已验的历史、已观察的回执或索引缺失时先恢复证据。
+  - 请原地保留 run。Core 用内容与 mtime 核对交卷，复制或改写 mtime 会使回执失效。
 - shards 完整落盘才绑定本轮。verification.json 的 valid 仅证明机械覆盖，不替代语义裁定、修复和 smart 验证。
 - 合流 next 与验收尾段逐 commit 仅允许本交付材料、纯事实 Markdown、.mdf/evidence.lock 和根 CHANGELOG.md。
   - 材料限 objectives.md、code-review.md、fact-audit.md、CHANGE.md，以及 branch、catch-up、incremental-integration 的验证报告。

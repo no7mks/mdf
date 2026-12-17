@@ -44,9 +44,10 @@ def page_index(ctx, batches):
         return batches[0]
     packet = dict(rules_sha256=ctx['rules_sha256'], plan_sha256=ctx['review_plan']['plan_sha256'],
                   total_pages=len(batches), pages=[p['packet_sha256'] for p in batches])
-    if serialized(dict(packet, packet_sha256='0' * 64)) > LIMIT:
+    limit = MAX_BOUNDARY_BYTES - ctx.get('hub_overhead', {}).get('boundary_index', HUB_WRAPPER_BYTES)
+    if serialized(dict(packet, packet_sha256='0' * 64)) > limit:
         packet['pages_sha256'] = digest(packet.pop('pages'))
-    return seal(packet, LIMIT)
+    return seal(packet, limit)
 
 
 def check_inputs(root, boundary):

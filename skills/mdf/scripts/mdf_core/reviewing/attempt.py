@@ -71,7 +71,8 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
     elif state.get('review_bound'):
         # 新增合流或实现从原基线重新覆盖，保留上一次派发和已发现问题。
         require(state.get('review_binding'), '原合流绑定缺失')
-        state['superseded'] = state.pop('review_binding')
+        from .superseded import freeze
+        state['superseded'] = freeze(state)
         state['review_bound'] = False
     if not old:
         from .history import pointer_file
@@ -139,7 +140,7 @@ def check_binding(repo, root, record):
     return attempt
 
 
-def complete_bound(repo, path, state, head, remote):
+def complete_bound(repo, path, state, head, remote, *, retry_check=None):
     require(read_json(path) == state, '完成前 pending 发生变化')
     if 'review_snapshot' in state:
         require('review_bound' in state and state.get('snapshot_sha256') == digest(state['review_snapshot']), '本轮绑定状态残缺')
@@ -148,7 +149,7 @@ def complete_bound(repo, path, state, head, remote):
     from .history import verify_integration
     require(state.get('review_bound') and state.get('review_binding') and state['review_remote'] == remote, '本轮合流须完成绑定复核')
     root = Path(state['review_binding']['run_dir'])
-    result = verify_integration(repo, root, head, replay=True)
+    result = verify_integration(repo, root, head, replay=True, retry_check=retry_check)
     require(read_json(path) == state and sha(repo, 'HEAD') == head, '完成期间合流状态变化')
     state['verified_sha256'] = digest(result)
 

@@ -25,6 +25,8 @@ def affected_edges(previous, prior_plan, paths, contracts, config):
     result = []
     unresolved = {c['boundary_id'] for c in previous['boundary_review']['checks'] if c['result'] == 'finding'}
     edges = obligations(prior_plan, previous['reviewers'])
+    if previous.get('superseded'):
+        return edges
     from .interaction import members
     for edge in edges:
         paths_in_group, peers = members(prior_plan, edge)

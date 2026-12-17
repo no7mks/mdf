@@ -40,3 +40,23 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch):
     assert len(seen) == seen[0]['total_pages'] > 1
     report = json.loads((output / 'report.json').read_text())
     assert len(report['boundary_review']['checks']) == len(report['reviewers']) * 60
+
+
+def test_incomplete_shard_with_only_boundary_finding(python_exe, tmp_path, monkeypatch):
+    import pytest
+    from mdf_core.foundation.errors import MDFError
+    _, repo, ctx = ready_context(python_exe, tmp_path, monkeypatch)
+    runner = load('review')
+    plan = ctx['review_plan']
+    assert not plan['boundaries']
+    plan['assigned_previous_findings']['boundary'] = [dict(id='r1-boundary-f1')]
+    monkeypatch.setattr(runner, 'context', lambda *args: ctx)
+
+    def incomplete(repo, backend, prompt, body, schema, prefix):
+        return dict(shard(body['slot'], body['rules_sha256']), incomplete=['缺材料'])
+
+    monkeypatch.setattr(runner, 'invoke', incomplete)
+    args = SimpleNamespace(repo=repo, source=ctx['source'], head='HEAD', policy_ref=ctx['policy_ref'], backend='codex', output_dir=tmp_path / 'ci')
+    with pytest.raises(MDFError) as error:
+        runner.run(args)
+    assert error.value.code == 'incomplete_review'

@@ -18,8 +18,11 @@ def require(condition, message, code="hub_conflict"):
         raise MDFError(message, code=code)
 
 
+MAX_ID_LENGTH = 96
+
+
 def identifier(value):
-    require(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", value),
+    require(isinstance(value, str) and re.fullmatch(rf"[a-zA-Z0-9][a-zA-Z0-9_.-]{{0,{MAX_ID_LENGTH - 1}}}", value),
             "Hub ID 无效", "invalid_arguments")
     return value
 

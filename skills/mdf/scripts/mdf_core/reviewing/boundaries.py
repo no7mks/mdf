@@ -102,7 +102,8 @@ def pages(ctx, reviewers, submission=None):
                     assigned_previous_findings=previous, page_index=bound, total_pages=bound)
 
     from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
-    limit = MAX_BOUNDARY_BYTES - (HUB_WRAPPER_BYTES if submission else 0)
+    reserve = ctx.get('hub_overhead', {}).get('boundary', HUB_WRAPPER_BYTES if submission else 0)
+    limit = MAX_BOUNDARY_BYTES - reserve
 
     def fits(page):
         return serialized(dict(page, packet_sha256='0' * 64)) <= limit

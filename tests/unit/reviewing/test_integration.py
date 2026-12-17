@@ -140,3 +140,17 @@ def test_unknown_merge_is_global(tmp_path, monkeypatch):
     review = dict(incoming_commits=[], merges=[dict(resolution_paths=[], resolution_known=False)])
     reasons = git_evidence.sources(tmp_path, snapshot, review, ['a', 'b'], {}, set())
     assert all('unknown_merge' in values for values in reasons.values())
+
+
+def test_explicit_manual_conclusion_and_exact_unicode_paths():
+    from mdf_core.reviewing.history import closed_report
+    from mdf_core.reviewing.report import references_path
+    text = '# 终稿\n## 结论\n- 通过\n## 已采纳\n- 修复前测试未通过\n## 未解决\n- 无\n'
+    assert closed_report(text)
+    assert not closed_report(text + '- 仍需修复\n')
+    assert not closed_report(text.replace('通过\n##', '不通过\n##', 1))
+    assert not closed_report(text.replace('## 已采纳', '## 摘要'))
+    assert references_path('见 中文/a.py:1', '中文/a.py', line=True)
+    assert not references_path('其他a/b.py:1', 'a/b.py', line=True)
+    assert not references_path('其他中文/a.py:1', '中文/a.py', line=True)
+    assert not references_path('a/b.py副本:1', 'a/b.py')

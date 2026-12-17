@@ -7,7 +7,7 @@ from pathlib import Path
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.waiting import file_lock, duration, save_wait
 from .envelope import assemble, identity, preflight
-from .store import canonical, compatible, current, digest, encode, identifier, publish, read, require, task_dir, transaction
+from .store import MAX_ID_LENGTH, canonical, compatible, current, digest, encode, identifier, publish, read, require, task_dir, transaction
 
 
 def workers(root, delivery=None):
@@ -80,9 +80,8 @@ def grant(task, attempt, worker_id, input_sha, input_digest):
         task["workers"].append(worker_id)
 
 
-def write_envelope(root, task, payload):
+def render_envelope(task, payload):
     key = task["task_id"]
-    directory = task_dir(root, key)
     shared = {k: task[k] for k in (
         "task_id", "attempt", "source", "delivery_slug", "instance", "round", "input_sha", "head", "left",
         "design_commit", "kind", "role", "index", "slot", "model", "snapshot", "rules_fingerprint",
@@ -94,11 +93,20 @@ def write_envelope(root, task, payload):
               "--status", "<done|blocked|failed>", "--result-file", "-"]
     if task["write_set"]:
         submit.extend(["--output-sha", "<HEAD>"])
-    envelope = dict(shared={**shared, "payload": payload}, local={**local, "submit": submit})
+    return dict(shared={**shared, "payload": payload}, local={**local, "submit": submit})
+
+
+def largest_claim(envelope):
+    return dict(worker_id="w" * MAX_ID_LENGTH, **envelope)
+
+
+def write_envelope(root, task, payload):
+    directory = task_dir(root, task["task_id"])
+    envelope = render_envelope(task, payload)
     if task["role"] == "reviewer":
         from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
         limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
-        enforce(envelope, limit)
+        enforce(largest_claim(envelope), limit)
         if "boundary_dir" in payload:
             for i in range(payload["packet"]["total_pages"]):
                 page = read(canonical(Path(payload["boundary_dir"]) / f"boundary-{i+1}.json"))

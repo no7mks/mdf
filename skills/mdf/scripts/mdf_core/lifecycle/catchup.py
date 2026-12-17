@@ -123,7 +123,7 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         from mdf_core.lifecycle.consolidation import mark_pending
         mark_pending(repo, source)
         if state.get("completed_head"):
-            state = {"base": state["base"]}
+            state = {"base": state["base"], "previous_review": attempt.previous(state)}
         state["remote"] = remote
         write_json(path, state)
         consolidated = any(i["name"] == "consolidate" and i["checked"] for i in items)
@@ -151,9 +151,13 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         if state.get("completed_head") == head and state.get("remote") == remote and item["checked"]:
             ensure_clean(repo)
             return {"completed": True, "remote": remote, "plan": plan, "head": head, "next_intent": "consolidate"}
-        attempt.complete_bound(repo, path, state, head, remote)
-        require_completion_worktree(repo, objectives, text, completion_text(text, item, head))
         desired = completion_text(text, item, head)
+
+        def check_worktree():
+            require_completion_worktree(repo, objectives, text, desired)
+
+        attempt.complete_bound(repo, path, state, head, remote, retry_check=check_worktree)
+        check_worktree()
         if desired != text:
             objectives.write_text(desired)
             git(repo, "add", "--", str(objectives.relative_to(repo)))
@@ -189,6 +193,7 @@ def require_completion_worktree(repo, path, original, desired):
     if not dirty:
         return
     relative = path.relative_to(repo).as_posix()
-    if (dirty != {relative} or path.read_text() != desired
+    if (dirty != {relative} or path.is_symlink() or path.read_text() != desired
+            or git(repo, "diff", "--summary", "HEAD", "--", relative).stdout.strip()
             or git(repo, "show", f":{relative}").stdout not in (original, desired)):
         ensure_clean(repo)

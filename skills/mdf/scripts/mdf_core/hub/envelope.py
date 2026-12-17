@@ -165,6 +165,40 @@ def authorize_review(repo, payload, kind, index):
     return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths)
 
 
+def local_binding(repo, branch, target, target_branch, roles):
+    return dict(owner=str(repo), target=str(target), branch=target_branch, owner_branch=branch,
+                git_common_dir=str(common_dir(repo)), identity=identity(repo), target_identity=identity(target),
+                MDF_ROOT=str(Path(__file__).resolve().parents[3]), roles=roles)
+
+
+def review_overhead(repo, root, delivery, slug, plan, stamp):
+    # 复用真实封装。UUID 和 digest 只替换等长值。另留协议规定的 1 KiB 给派发时才确定的文字字段。
+    from uuid import UUID
+    from .routing import render_envelope, largest_claim
+    from mdf_core.reviewing.capacity import serialized
+    branch = current_branch(repo)
+    local = local_binding(repo, branch, repo, branch, {})
+    oid = plan['head']
+    token = digest(b'')
+    fields = dict(delivery_slug=slug, instance=delivery['instance'] if delivery else '', round='', head=oid, left=plan['left'])
+    payload = dict(**fields, instructions='', decision='', index_dir=str(root),
+                   plan_sha256=plan['plan_sha256'], snapshot_digest=stamp, single_incremental=plan['single_incremental'], packet=None)
+
+    def overhead(index, kind, model, **extra):
+        task = dict(**fields, task_id=UUID(int=0).hex, attempt=1, input_sha=oid, design_commit=oid, role='reviewer',
+                    index=index, slot=f'reviewer-{index}', model=model, kind=kind, source=token, input_digest=token,
+                    rules_fingerprint=token, patch_sha256=token, snapshot=stamp, local=local, write_set=[])
+        envelope = render_envelope(task, dict(payload, model=model, **extra))
+        return serialized(largest_claim(envelope)) - serialized(None) + HUB_WRAPPER_BYTES
+
+    slots = plan['slots']
+    costs = {s['slot_id']: overhead(i, 'code-review', s['model']) for i, s in enumerate(slots, 1)}
+    if slots:
+        costs['boundary'] = overhead(len(slots) + 1, 'code-review-boundary', slots[0]['model'])
+        costs['boundary_index'] = overhead(len(slots) + 1, 'code-review-boundary', slots[0]['model'], boundary_dir=str(root))
+    return costs
+
+
 def assemble(repo, kind, slot, payload):
     role = ROLES[kind]
     match = re.fullmatch(rf"{role}(?:-([1-9][0-9]*))?", slot)
@@ -236,9 +270,7 @@ def assemble(repo, kind, slot, payload):
     require(all(b in trees for b in [target_branch, *names]), "缺少角色 worktree")
     target = canonical(trees[target_branch])
     roles = {b: str(canonical(trees[b])) for b in names}
-    local = dict(owner=str(repo), target=str(target), branch=target_branch, owner_branch=branch,
-                 git_common_dir=str(common_dir(repo)), identity=identity(repo), target_identity=identity(target),
-                 MDF_ROOT=str(Path(__file__).resolve().parents[3]), roles=roles)
+    local = local_binding(repo, branch, target, target_branch, roles)
     packet = payload.get("packet", payload)
     rules = packet.get("rules", {})
     patch = packet.get("diff", "")
