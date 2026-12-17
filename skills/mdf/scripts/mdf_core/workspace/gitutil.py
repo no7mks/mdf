@@ -2,6 +2,8 @@ import os
 import re
 import hashlib
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -12,12 +14,44 @@ from mdf_core.foundation.paths import relative
 from mdf_core.foundation.textutil import slugify, stable_semver
 
 
+_review_reads = ContextVar("review_reads", default=None)
+_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
+_FIXED_READ = re.compile(
+    rf"(?:--no-replace-objects )?(?:rev-parse --verify (?:--end-of-options )?{_OID}\^\{{commit\}}"
+    rf"|show {_OID}:(?:\.mdf/(?:modules|manifest)\.yaml|AGENTS\.md|changes/[^ ]+/delivery\.json)"
+    rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)AGENTS\.md)"
+    rf"|rev-list --no-merges {_OID} \^{_OID}"
+    rf"|rev-list (?:--merges --reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
+    rf"|merge-base --is-ancestor {_OID} {_OID})"
+)
+
+
+@contextmanager
+def review_object_reads():
+    """仅在同一次审查回放中复用固定 Git 对象的元数据。"""
+    if _review_reads.get() is not None:
+        yield
+        return
+    token = _review_reads.set({})
+    try:
+        yield
+    finally:
+        _review_reads.reset(token)
+
+
 def run(
     args: list[str], *, cwd: Path, check: bool = True, optional_locks: bool = True
 ) -> subprocess.CompletedProcess[str]:
     # 只读状态探测不得刷新调用方的 index。
     if not optional_locks:
         args = ["git", "--no-optional-locks", *args[1:]]
+    reads = _review_reads.get()
+    key = None
+    if (reads is not None and args[0] == "git" and _FIXED_READ.fullmatch(" ".join(map(str, args[1:])))
+            and not any(k in os.environ for k in _GIT_DIR_ENV)):
+        key = (os.path.abspath(cwd), tuple(args))
+        if key in reads:
+            return subprocess.CompletedProcess(args, 0, *reads[key])
     completed = run_probe(
         args,
         cwd=cwd,
@@ -26,6 +60,8 @@ def run(
         stderr=subprocess.PIPE,
         check=False,
     )
+    if key is not None and not completed.returncode and not completed.stderr:
+        reads[key] = (completed.stdout, completed.stderr)
     if check and completed.returncode:
         raise MDFError(
             completed.stderr.strip() or f"Command failed: {' '.join(args)}",
@@ -107,6 +143,19 @@ def ensure_clean(repo: Path) -> None:
 
 def current_branch(repo: Path) -> str:
     require_git_root(repo)
+    # 普通 loose ref 每次现读。packed、符号引用及特殊布局继续由 Git 判定。
+    dirs = resolve_git_dirs(repo)
+    if dirs:
+        try:
+            head = dirs[0] / "HEAD"
+            raw = _git_path_line(head)
+            name = raw.removeprefix("ref: refs/heads/")
+            if name != raw and valid_branch_name(name) and not head.is_symlink():
+                target = dirs[1] / "refs/heads" / name
+                if not target.is_symlink() and target.is_file() and re.fullmatch(_OID, _git_path_line(target)):
+                    return name
+        except (OSError, UnicodeError, ValueError):
+            pass
     result = run(["git", "branch", "--show-current"], cwd=repo)
     name = result.stdout.strip()
     if not name:

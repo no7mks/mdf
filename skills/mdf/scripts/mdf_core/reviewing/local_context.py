@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.hub.envelope import HUB_WRAPPER_BYTES, snapshot, review_overhead
 from mdf_core.lifecycle.delivery_state import digest, read_json
-from mdf_core.workspace.gitutil import git_is_clean, repo_path, require_git_root
+from mdf_core.workspace.gitutil import git_is_clean, repo_path, require_git_root, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .boundaries import pages
 from . import attempt, history, packet_files, superseded
@@ -93,6 +93,7 @@ def fixed_context(repo, path):
     return value
 
 
+@review_object_reads()
 def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False):
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
     anchor = None
@@ -210,6 +211,7 @@ def boundary_input(repo, root, ctx):
     return reviewers, (packet_files.page_index(ctx, batches), batches) if batches else None
 
 
+@review_object_reads()
 def verify_run(repo, root, *, historical=False, aggregate=False):
     saved = read_json(root / 'plan.json')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')

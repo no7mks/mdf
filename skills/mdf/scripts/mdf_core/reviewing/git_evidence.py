@@ -1,6 +1,6 @@
 """在原始 review 之外按固定 Git 对象证明路径来源。"""
 from collections import defaultdict
-from io import BytesIO
+from tempfile import TemporaryFile
 import subprocess
 
 from mdf_core.foundation.errors import MDFError
@@ -37,20 +37,33 @@ def changes(repo, commits):
     return result
 
 
+def blob_contents(repo, oids, *, prefix=None):
+    """按 OID 去重，一次读取本槽所需的 blob，避免所有大文件同时驻留内存。"""
+    ordered = sorted(set(oids))
+    if not ordered:
+        return
+    with TemporaryFile() as stream:
+        request = ''.join(oid + '\n' for oid in ordered).encode('ascii')
+        proc = subprocess.run(['git', '--no-replace-objects', 'cat-file', '--batch'], cwd=repo,
+                              input=request, stdout=stream, stderr=subprocess.PIPE)
+        if proc.returncode:
+            raise MDFError(proc.stderr.decode(errors='replace') or '无法复核 Git 对象', code='invalid_review_context')
+        stream.seek(0)
+        for oid in ordered:
+            fields = stream.readline(256).split()
+            if len(fields) != 3 or fields[:2] != [oid.encode('ascii'), b'blob'] or not fields[2].isdigit():
+                raise MDFError('审查所需 blob 缺失', code='invalid_review_context')
+            size = int(fields[2])
+            take = size if prefix is None else min(size, prefix)
+            content = stream.read(take)
+            stream.seek(size - take, 1)
+            if len(content) != take or stream.read(1) != b'\n':
+                raise MDFError('审查 blob 被截断', code='invalid_review_context')
+            yield oid, content
+
+
 def binary_objects(repo, oids):
-    if not oids:
-        return set()
-    stream = BytesIO(batch(repo, ['cat-file', '--batch'], oids))
-    binary = set()
-    for oid in sorted(oids):
-        fields = stream.readline().decode().split()
-        if len(fields) != 3 or fields[:2] != [oid, 'blob']:
-            raise MDFError('合流所需 blob 缺失', code='invalid_review_context')
-        size = int(fields[2])
-        if b'\0' in stream.read(min(size, 8000)):
-            binary.add(oid)
-        stream.seek(max(0, size - 8000) + 1, 1)
-    return binary
+    return {oid for oid, raw in blob_contents(repo, oids, prefix=8000) if b'\0' in raw}
 
 
 def attributes(repo, ref, paths):

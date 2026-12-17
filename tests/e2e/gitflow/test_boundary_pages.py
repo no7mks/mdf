@@ -7,9 +7,9 @@ import pytest
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.capacity import serialized, MAX_BOUNDARY_BYTES
 from support_delivery import commit
-from support_review import shard
+from support_review import passing, shard
 from test_ci_review import ready_context
-from test_sharded_ci import accept, finding, load
+from test_sharded_ci import accept, finding, load, modules
 
 
 @pytest.mark.parametrize('jump', [False, True])
@@ -39,8 +39,6 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jum
                 findings = [finding(f'r1-boundary-f{number}', 'src/many0.py')]
             return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False,
                         checks=checks, previous_findings=[], findings=findings, incomplete=[])
-        if jump:
-            return dict(decision='changes_requested', incomplete=[], adjudications=list(map(accept, body['findings'])))
         return dict(decision='pass', incomplete=[], adjudications=[])
 
     monkeypatch.setattr(runner, 'invoke', invoke)
@@ -73,3 +71,51 @@ def test_incomplete_shard_with_only_boundary_finding(python_exe, tmp_path, monke
     with pytest.raises(MDFError) as error:
         runner.run(args)
     assert error.value.code == 'incomplete_review'
+
+
+def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_path, monkeypatch):
+    _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
+    runner = load('review')
+    modules(repo, ['api', 'client'])
+    commit(repo)
+    first = runner.context(repo, initial['source'], 'HEAD', initial['policy_ref'])
+    prior = passing(first)
+    path = 'schemas/api.proto'
+    old = [dict(finding(f'r1-boundary-f{i}', path), impact='证据' * 12000) for i in (1, 2)]
+    prior['boundary_review']['findings'] = old
+    prior.update(adjudications=list(map(accept, old)), decision='changes_requested')
+    previous = tmp_path / 'previous.json'
+    previous.write_text(json.dumps(prior))
+    (repo / path).write_text('string id = 1;\n')
+    commit(repo)
+    seen = []
+
+    def invoke(repo, backend, prompt, body, schema, prefix):
+        if 'slot' in body:
+            return shard(body['slot'], body['rules_sha256'])
+        if 'boundaries' in body:
+            page = body['page_index']
+            assert body['total_pages'] == 2 and serialized(body) <= MAX_BOUNDARY_BYTES
+            assigned, = body['assigned_previous_findings']
+            assert assigned['id'] == old[page - 1]['id']
+            key = f'r2-boundary-f{page}'
+            assert key in prompt
+            seen.append(key)
+            findings = [finding(key, path)]
+            if page == 1:
+                findings.insert(0, old[0])
+            checks = [dict(boundary_id=k, evidence=path + ':1', result='finding') for k in body['expected_boundary_ids']]
+            item = dict(id=assigned['id'], state='reopened' if page == 1 else 'resolved', evidence=path + ':1')
+            return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False,
+                        checks=checks, previous_findings=[item], findings=findings, incomplete=[])
+        assert body['reopened'] == [old[0]['id']]
+        return dict(decision='changes_requested', incomplete=[], adjudications=list(map(accept, body['findings'])))
+
+    monkeypatch.setattr(runner, 'invoke', invoke)
+    args = SimpleNamespace(repo=repo, source=initial['source'], head='HEAD', policy_ref=initial['policy_ref'], backend='codex',
+                           output_dir=tmp_path / 'artifacts', previous_report=previous, review_base=first['review_head'])
+    assert runner.run(args) == 1
+    assert seen == ['r2-boundary-f1', 'r2-boundary-f2']
+    report = json.loads((args.output_dir / 'report.json').read_text())
+    assert [f['id'] for f in report['boundary_review']['findings']] == [old[0]['id'], *seen]
+    assert json.loads((args.output_dir / 'checked.json').read_text())['valid']

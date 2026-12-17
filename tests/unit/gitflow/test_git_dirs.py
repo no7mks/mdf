@@ -80,3 +80,54 @@ def test_missing_objects_preserves_command_error(tmp_path, layout):
         (tmp_path / "common").mkdir()
         (directory / "commondir").write_text("../common\n")
     assert_falls_back_to_git_error(tmp_path)
+
+
+def test_current_branch_tracks_linked_loose_packed_and_detached(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    work = tmp_path / 'linked'
+    git(repo, 'worktree', 'add', '-b', 'feature/alpha', str(work))
+    gitutil.require_git_root(work)
+    gitutil.require_git_root(repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(gitutil, 'run', lambda *a, **kw: pytest.fail('loose ref 不应启动 Git'))
+        assert gitutil.current_branch(work) == 'feature/alpha'
+        git(work, 'checkout', '-b', 'feature/beta')
+        assert gitutil.current_branch(work) == 'feature/beta'
+        assert gitutil.current_branch(repo) == 'master'
+    git(repo, 'pack-refs', '--all')
+    assert gitutil.current_branch(work) == 'feature/beta'
+    git(work, 'checkout', '--detach')
+    with pytest.raises(MDFError) as failure:
+        gitutil.current_branch(work)
+    assert failure.value.code == 'detached_head'
+
+
+def test_review_reads_are_scoped_to_worktree_and_replay(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    work = tmp_path / 'linked'
+    git(repo, 'worktree', 'add', '--detach', str(work))
+    first = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    fixed = ['git', 'rev-parse', '--verify', first + '^{commit}']
+    live = ['git', 'rev-parse', '--verify', 'HEAD^{commit}']
+    missing = ['git', 'rev-parse', '--verify', '0' * 40 + '^{commit}']
+    calls = []
+    original = gitutil.run_probe
+
+    def count(cmd, **kwargs):
+        calls.append((kwargs['cwd'], cmd))
+        return original(cmd, **kwargs)
+
+    monkeypatch.setattr(gitutil, 'run_probe', count)
+    with gitutil.review_object_reads():
+        gitutil.run(fixed, cwd=repo).stdout = 'modified'
+        assert gitutil.run(live, cwd=repo).stdout.strip() == first
+        git(repo, 'commit', '--allow-empty', '-m', 'test: 推进 HEAD')
+        with gitutil.review_object_reads():
+            assert gitutil.run(fixed, cwd=repo).stdout.strip() == first
+            assert gitutil.run(live, cwd=repo).stdout.strip() != first
+            assert gitutil.run(fixed, cwd=work).stdout.strip() == first
+            assert gitutil.run(missing, cwd=repo, check=False).returncode
+            with pytest.raises(MDFError):
+                gitutil.run(missing, cwd=repo)
+    assert gitutil.run(fixed, cwd=repo).stdout.strip() == first
+    assert calls == [(repo, fixed), (repo, live), (repo, live), (work, fixed), (repo, missing), (repo, missing), (repo, fixed)]
