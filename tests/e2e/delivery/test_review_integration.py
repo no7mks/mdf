@@ -620,6 +620,9 @@ def test_completion_requires_actual_files_and_bound_state(python_exe, tmp_path):
     consolidate(repo)
     state = target_integration.state_path(repo, 'feature/service-health')
     initial = read(state)
+    state.rename(state.with_suffix('.missing'))
+    assert complete(exe, repo).returncode and not state.exists()
+    state.with_suffix('.missing').rename(state)
     for file in (run / 'reports/r1.json', run / 'reports/boundary.json', run / 'verification.json', run):
         moved = file.with_suffix('.missing')
         file.rename(moved)

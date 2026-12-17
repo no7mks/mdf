@@ -12,7 +12,8 @@ sys.path.insert(0, str(MDF / 'scripts'))
 from mdf_core.foundation.errors import MDFError  # noqa: E402
 from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
-from mdf_core.reviewing.report import IDENTITY, validate, history, empty_boundary, schema, receipts, validate_boundary, validate_slot
+from mdf_core.reviewing.report import IDENTITY, validate, history, empty_boundary, schema, receipts, validate_slot
+from mdf_core.reviewing.packet_files import validate_page
 from mdf_core.reviewing.schema import check
 from mdf_core.reviewing.boundaries import obligations, pages
 from mdf_core.reviewing.capacity import enforce, serialized, MAX_OWNER_BYTES, MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES
@@ -155,13 +156,14 @@ def run(args):
     boundary = empty_boundary(ctx)
     if not any(r['incomplete'] for r in reviewers):
         batches = pages(ctx, reviewers)
+        number = 1
         for i, page in enumerate(batches):
             prompt = ('独立只读边界审查，不运行 tests，不看本轮其他报告。按边核查接口契约、数据流转、错误传播和共享状态。'
                       '只读 git diff <left> <head> -- <path>、git show <ref>:<path> 或 grep 查证边与 handoff 引用的路径。'
                       '逐条返回带 path:line 或 ref 证据的 checks，复核 assigned_previous_findings。'
-                      f'新 finding 从 r{plan["round_number"]}-boundary-f{len(boundary["findings"])+1} 开始。')
+                      f'新 finding 从 r{plan["round_number"]}-boundary-f{number} 开始。')
             row = call('boundary_review', page, prompt, f'boundary-{i+1}', MAX_BOUNDARY_BYTES)
-            validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
+            number = validate_page(ctx, row, page, number)
             boundary['executed'] = True
             boundary['independence_degraded'] |= row['independence_degraded']
             for key in ('checks', 'findings', 'previous_findings', 'incomplete'):
