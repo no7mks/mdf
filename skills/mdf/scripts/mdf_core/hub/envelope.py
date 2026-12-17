@@ -176,7 +176,8 @@ def review_overhead(repo, root, delivery, slug, plan, stamp):
     from uuid import UUID
     from .routing import render_envelope, largest_claim
     from mdf_core.reviewing.capacity import serialized
-    branch = current_branch(repo)
+    # 独立审查可在 detached HEAD 打包。占位只用于测算，assemble 仍要求实际分支。
+    branch = git(repo, "branch", "--show-current").stdout.strip() or "HEAD"
     local = local_binding(repo, branch, repo, branch, {})
     oid = plan['head']
     token = digest(b'')

@@ -65,8 +65,12 @@ def shard_packet(repo, ctx, slot):
                 snapshot_digest=ctx.get('snapshot_digest'), slot=slot, paths=paths, measurement=measurement,
                 diff='' if slot['oversized_single_file'] else filter_diff(ctx['diff'], paths),
                 assigned_previous_findings=plan['assigned_previous_findings'][key])
+    if 'target_ref_oids' in ctx:
+        body['target_refs_sha256'] = digest(ctx['target_ref_oids'])
     if plan['integration']:
         body['commit_evidence'] = {k: v for k, v in plan['integration'].items() if k in ('own_commits', 'incoming_commits', 'merges', 'reasons')}
+        if plan.get('rule_paths'):
+            body['commit_evidence']['rule_paths'] = plan['rule_paths']
     reserve = ctx.get('hub_overhead', {}).get(key, HUB_WRAPPER_BYTES if ctx.get('snapshot_digest') else 0)
     limit = MAX_PACKET_BYTES - reserve
     if plan['integration'] and serialized(dict(body, packet_sha256='0' * 64)) > limit:
@@ -151,8 +155,10 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
     plan = ctx['review_plan']
     if not context_file:
         ctx['hub_overhead'] = review_overhead(repo, root, delivery, data['slug'] if data else '', plan, stamp)
+    # 已固定端点的合流和显式增量不依赖其他 worktree 的 clear。
+    prior_clear = None if ctx.get('review_snapshot') or (request['single'] and request['against']) else ctx.get('clear_commit')
     record = dict(delivery=delivery, review_snapshot=ctx.get('review_snapshot'), parent=anchor,
-                  plan=plan, request=request, prior_clear=ctx.get('clear_commit'), context_file=context_file, context_sha256=ctx.get('context_sha256'),
+                  plan=plan, request=request, prior_clear=prior_clear, context_file=context_file, context_sha256=ctx.get('context_sha256'),
                   snapshot_digest=stamp, left=plan['left'], head=plan['head'], rules_sha256=plan['rules_sha256'],
                   plan_sha256=plan['plan_sha256'], dirty=plan['dirty'])
     if delivery and not context_file:
@@ -163,6 +169,9 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 record['integration_repair'] = True
                 record['history_verified'] = parent['plan'].get('history_verified', parent.get('history_verified', False))
         elif complete:
+            # 保留当时的目标 refs，防止后续合流把先前的本地侧线重新归为上游。
+            ctx['target_ref_oids'] = saved['target_ref_oids'] if saved else attempt.inputs(repo, data, {}, plan['head'])
+            record['target_ref_oids'] = ctx['target_ref_oids']
             record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
                                           (root.name == 'next' and parent.get('complete_history', False)))
     if saved:
@@ -214,7 +223,14 @@ def verify_run(repo, root, *, historical=False, aggregate=False):
         validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
     require({p.stem for p in reports.glob('*.json')} == expected, '回执与本轮槽位不符')
     receipts(ctx, reviewers, result)
-    return record, dict(reviewers=reviewers, boundary_review=result)
+    own = set((ctx.get('previous_report') or {}).get('local_commits', ()))
+    if historical and 'target_ref_oids' in record:
+        from .git_evidence import reachable
+        refs = record['target_ref_oids'].values()
+        own.update(reachable(repo, '--no-merges', record['head'], '--not', record['delivery']['start'], *refs))
+    if record['review_snapshot']:
+        own.update(record['plan']['integration']['own_commits'])
+    return record, dict(reviewers=reviewers, boundary_review=result, local_commits=sorted(own))
 
 
 def closing_paths(repo):

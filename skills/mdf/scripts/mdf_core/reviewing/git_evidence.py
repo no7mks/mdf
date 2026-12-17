@@ -84,7 +84,7 @@ def topology(repo, snapshot, review):
             and not ancestor(repo, left, other) and not ancestor(repo, other, left))
 
 
-def sources(repo, snapshot, review, zeros, rows, rules):
+def sources(repo, snapshot, review, zeros, rows, rules, local_commits=()):
     from mdf_core.lifecycle.incremental_plan import graph
     left, head = snapshot['base'], snapshot['head']
     result = defaultdict(list)
@@ -109,7 +109,7 @@ def sources(repo, snapshot, review, zeros, rows, rules):
     merge = snapshot['merge']
     upstream = window & reachable(repo, merge['other'], '^' + merge['before'])
     earlier, own, _ = graph(repo, snapshot['start'], snapshot['target_ref_oids'].values(), merge['before'])
-    local = {p for items in changes(repo, set(own)).values() for p in items}
+    local = {p for items in changes(repo, set(own).union(local_commits)).values() for p in items}
     local.update(p for m in earlier for p in m['resolution_paths'])
     first, last = (attributes(repo, ref, zeros) for ref in (left, head))
     blobs = defaultdict(set)
