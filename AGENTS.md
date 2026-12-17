@@ -16,7 +16,16 @@
   - 用 grep、head、tail 等截断时先完整落盘再截取，并以 `pipefail` 保留原命令退出码。
   - ⚠️ 失败时先读日志与报告，不为查看输出而重跑。
 - 遵守当前 MDF 契约，不得引入旧版兼容、迁移、识别或运行时分支。
-- 本仓库自身只使用 `master` 一个 Git 分支，直接在 `master` 上开发与提交。
-  - ❌ 不创建 `develop`、feature/bugfix/release/hotfix 或其他交付分支。
-  - ❌ 不对本仓执行 `$mdf start` / `$mdf close-out` 的 Gitflow。
 - 未经用户明确要求，不得删除目标仓库的 `.mdf/` 或 `docs/` 产出物。
+
+## 本仓库开发与合入
+
+MDF 自身开发直接使用 Git 和 GitHub，通过 PR 合入 `master`，不对本仓执行 `$mdf start` / `$mdf close-out` 的 Gitflow。
+
+1. 可在独立 worktree 的临时分支上开发与提交。禁用 `rebase`，异名分支禁用 `ff-only` merge。
+2. 为避免自动合入未经验证或审查的改动，创建或更新 PR 前须按 `PROJECT.md` 完成验证并通过 review。
+3. 发起 PR 后持续跟进 checks、review 和合并冲突。在临时分支修复问题，复测、复审后更新 PR，继续跟进至自动合入。禁止手动合入。
+4. 确认 GitHub 上 PR 已合入 `master` 后，在主 worktree 核对当前分支为 `master`、工作区干净且可快进。
+   - 满足条件时执行 `git pull --ff-only origin master`。
+   - 无法安全同步时保留现场并报告，不擅自 stash、覆盖或丢弃本地改动。
+5. 核实本地 `master` 和 `origin/master` 都包含 GitHub 记录的 PR 合入 commit。
