@@ -16,7 +16,7 @@ def pointers(slot, config, files, contracts):
 
 
 def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=False, dirty=False, required=False,
-           frozen=None, previous=None, prior_plan=None, rules_changed=False):
+           frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False):
     changed = changed_paths(repo, left, head, dirty)
     contracts = sorted(p for p in changed if any(m.contract(p) for m in config.modules.values()))
     paths = sorted(set(frozen['paths'])) if frozen is not None else review_paths(changed, config)
@@ -24,12 +24,38 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     evidence = frozen or {}
     required = bool(required or dirty or contracts or old_findings(previous) or rules_changed or
                     evidence.get('action') == 'focused' or any(evidence.get('interaction', {}).values()))
-    plan = plan_review(paths, config, rows, rules, roster=roster, single=single, waive=waive, required=required)
+    direct, groups, fields = paths, [], {}
+    if frozen is not None:
+        from .classification import classify, dimensions
+        direct, groups, fields = classify(repo, left, head, config, evidence, paths, rows, changed, dirty,
+                                          review_snapshot, history_verified, previous, prior_plan)
+        required |= bool(groups)
+    plan = plan_review(direct, config, rows, rules, roster=roster, single=single, waive=waive, required=required)
+    if fields:
+        plan.update(**fields, over_capacity_dimensions=dimensions(plan['size']))
+        plan['size']['files'] = len(paths)
     moves = exact_moves({p: rows[p] for p in paths})
     plan.update(left=left, head=head, dirty=dirty, single_incremental=single, contract_changes=contracts, exact_moves=moves,
                 round_number=prior_plan['round_number'] + 1 if prior_plan else 1,
                 rules_changed=rules_changed, integration=evidence)
-    plan['boundaries'] = graph(plan, config, contracts, moves, evidence.get('interaction'), previous, prior_plan)
+    edges = graph(plan, config, contracts, moves, None, previous, prior_plan)
+    if direct != paths:
+        full = plan_review(paths, config, rows, rules, roster=roster, single=True, waive=waive)
+        for edge in graph(full, config, contracts, moves, None, None, None):
+            edge['slots'] = sorted(s['slot_id'] for s in plan['slots'] if
+                                   {edge['source'], edge['target'], edge['contract']}.intersection(s['modules'] + s['paths']))
+            edges.append(edge)
+    from .report import require
+    from .capacity import enforce
+    from .interaction import LIMIT
+    unique = {}
+    for edge in edges + groups:
+        key = edge['boundary_id']
+        if key in unique:
+            require(dict(edge, slots=[]) == dict(unique[key], slots=[]), '边界 ID 冲突')
+            continue
+        unique[key] = edge
+    plan['boundaries'] = list(unique.values())
     # 边上给出稳定的两端查证入口。未变的消费方也需要在固定树中可定位。
     anchors = {}
     for edge in plan['boundaries']:
@@ -44,6 +70,8 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
                     anchors[name] = next((p for p in files if module in config.fact_owners(p)), '.mdf/modules.yaml')
             if name in anchors:
                 edge[side + '_path'] = anchors[name]
+    for edge in plan['boundaries']:
+        enforce(edge, LIMIT)
     plan['assigned_previous_findings'] = route(plan, config, previous, moves)
     for slot in plan['slots']:
         slot['contracts'] = pointers(slot, config, files, contracts)

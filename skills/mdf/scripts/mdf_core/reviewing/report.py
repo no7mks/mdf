@@ -45,9 +45,11 @@ def anchored(evidence):
     return re.search(r'\S+:[1-9]\d*\b|\b[0-9a-f]{7,64}\b|\b(?:HEAD|refs/[^\s:]+):\S+', evidence, re.ASCII)
 
 
-def references_path(evidence, path, *, line=False):
-    end = r':[1-9]\d*\b' if line else r'(?![\w./-])'
-    return re.search(r'(?<![\w./-])' + re.escape(path) + end, evidence, re.ASCII)
+def references_path(evidence, path, *, line=False, prose=False):
+    if prose:
+        evidence = re.sub(r'^(?:已在|见)', '', evidence)
+    end = r'(?a::[1-9]\d*\b)' if line else r'(?![\w./-])'
+    return re.search(r'(?<![\w./-])' + re.escape(path) + end, evidence)
 
 
 def findings(ctx, row, slot, assigned):
@@ -63,8 +65,12 @@ def findings(ctx, row, slot, assigned):
         else:
             require(anchored(evidence), '关闭旧问题需要定位证据')
             if item['state'] == 'resolved' and old[key]['untouched_path']:
-                paths = (*ctx['paths'], *ctx['review_plan'].get('contract_changes', ()))
-                require(any(references_path(evidence, p, line=True) for p in paths),
+                plan = ctx['review_plan']
+                changed = ctx['paths']
+                if 'classification' in plan:
+                    changed = [item['path'] for item in plan['classification']['paths'] if item['kind'] == 'changed']
+                paths = (*changed, *plan.get('contract_changes', ()))
+                require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
                         'untouched_path 解决证据须引用本轮路径')
     number = ctx['review_plan']['round_number']
     seen = set()
@@ -97,12 +103,27 @@ def validate_slot(ctx, slot, row):
 def validate_boundary(ctx, row, expected, assigned):
     check(row, schema(ctx.get('mode') == 'against', 'boundary_review'))
     require(row['rules_sha256'] == ctx['rules_sha256'], '边界规则不符')
-    require(row['executed'] == bool(expected), '边界执行状态不符')
-    if not expected:
+    require(row['executed'] == bool(expected or assigned), '边界执行状态不符')
+    if not expected and not assigned:
         require(row == empty_boundary(ctx), '未触发边界不得填报')
     checks = row['checks']
     require(sorted(c['boundary_id'] for c in checks) == sorted(expected), '边界 checks 缺项或重复')
     require(all(anchored(c['evidence']) for c in checks), '边界检查需要定位证据')
+    from .interaction import members
+    plan = ctx['review_plan']
+    groups = {edge['boundary_id']: edge for edge in plan.get('boundaries', []) if 'interaction' in edge}
+    for check_row in checks:
+        edge = groups.get(check_row['boundary_id'])
+        if not edge:
+            continue
+        text, body = check_row['evidence'], edge['interaction']
+        paths, _ = members(plan, edge)
+        if paths:
+            refs = (body['left'], body['head'])
+            require(any(references_path(text, path, line=True) or any(references_path(text, ref + ':' + path) for ref in refs)
+                        for path in paths), '交互证据不属于当前组')
+        else:
+            require('commit' in body and references_path(text, body['commit']), '须引用本组完整 merge OID')
     require(not any(c['result'] == 'finding' for c in checks) or row['findings'], '边界缺少 finding')
     return findings(ctx, row, 'boundary', assigned)
 
@@ -111,7 +132,15 @@ def receipts(ctx, reviewers, boundary):
     plan = ctx['review_plan']
     slots = plan['slots']
     require(len(slots) == len(reviewers), '独立报告份数与 plan 不符')
-    require(set(ctx['paths']) == {p for s in slots for p in s['paths']} and len(set(ctx['paths'])) == len(ctx['paths']), '本轮覆盖不完整')
+    direct = [p for s in slots for p in s['paths']]
+    references = []
+    if 'classification' in plan:
+        groups = plan['classification']['reference_groups']
+        references = [p for group in groups for p in group['paths']]
+        require(all(g['paths'] for g in groups) and sorted(direct + references) == sorted(ctx['paths']), '合流分组遗漏或重复')
+        actual = {p: g['boundary_id'] for g in groups for p in g['paths']}
+        require(actual == {r['path']: r['boundary_id'] for r in plan['classification']['paths'] if r['kind'] == 'reference'}, '参考组错派')
+    require(sorted(set(direct + references)) == sorted(ctx['paths']), '本轮覆盖不完整')
     reopened = set()
     for slot, row in zip(slots, reviewers):
         reopened.update(validate_slot(ctx, slot, row))

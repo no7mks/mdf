@@ -124,6 +124,24 @@ def _release(root, args):
             binding(task)
         else:
             preflight(task)
+            if task["kind"] == "code-review-boundary" and task["status"] == "done":
+                payload = envelope(root, task)["shared"]["payload"]
+                if "boundary_dir" in payload:
+                    from mdf_core.lifecycle.delivery_state import read_json
+                    from mdf_core.reviewing.local_context import prepare_run, boundary_input
+                    from mdf_core.reviewing.packet_files import aggregate_pages, check_inputs
+                    directory = Path(payload["boundary_dir"])
+                    repo = Path(task["local"]["owner"])
+                    saved = read_json(directory / "plan.json")
+                    ctx, _ = prepare_run(repo, directory, saved["request"], saved=saved)
+                    _, batch = boundary_input(repo, directory, ctx)
+                    check_inputs(directory, batch)
+                    require(batch and payload["packet"] == batch[0], "边界任务已失效")
+                    rows = result(root, task).get("pages")
+                    require(isinstance(rows, list), "多页边界须提交有序 pages")
+                    aggregate_pages(ctx, batch[1], rows)
+                    for i, row in enumerate(rows, 1):
+                        require(read_json(directory / f"reports/boundary-{i}.json") == row, "须先按页落盘验收")
     elif task["status"] in DONE:
         handoff(task, task["output_sha"])
     with transaction(root) as state:

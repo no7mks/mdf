@@ -2,7 +2,7 @@
 import re
 
 from mdf_core.execution.verification import FIXED_INPUTS, LOCKFILES
-from mdf_core.execution.modules import load_modules, match
+from mdf_core.execution.modules import load_modules, match, source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.paths import is_evidence_lock
 from mdf_core.lifecycle.delivery_state import locate, safe, split_objectives_steps
@@ -82,15 +82,17 @@ def graph(repo, left, refs, head):
 
 
 def surface(repo, commits):
-    found = set()
-    for commit in commits:
-        found |= commit_paths(repo, commit)
-    return found
+    from mdf_core.reviewing.git_evidence import batch
+    if not commits:
+        return set()
+    raw = batch(repo, ["diff-tree", "--stdin", "--no-commit-id", "--name-only", "-r", "--root", "--no-renames", "-z"], commits)
+    return set(raw.decode().split("\0")) - {""}
 
 
-def rule_paths(repo):
+def rule_paths(repo, ref=None):
     from mdf_core.foundation.paths import load_manifest
-    rules = load_manifest(repo).get("rules") or {}
+    from mdf_core.workspace.merge_policy import manifest_at
+    rules = (manifest_at(repo, ref) if ref else load_manifest(repo)).get("rules") or {}
     return CONTRACTS | {v for v in rules.values() if isinstance(v, str)}
 
 
@@ -112,15 +114,16 @@ def dependents(config, touched):
     return sorted(result)
 
 
-def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None):
-    config = load_modules(repo)
+def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_oids=None):
+    config = source_modules(repo, explicit_head)[0] if ref_oids is not None else load_modules(repo)
     base, head = resolve_base(repo, root, explicit_base), sha(repo, explicit_head or "HEAD")
     if not ancestor(repo, base, head):
         raise MDFError("incremental-integration 基线不是 HEAD 的祖先", code="invalid_integration_base")
-    refs = target_refs(repo, target_for(repo, data["branch"], data=data))
-    merges, own, incoming = graph(repo, base, refs, head)
+    refs = sorted(ref_oids) if ref_oids is not None else target_refs(repo, target_for(repo, data["branch"], data=data))
+    targets = list(ref_oids.values()) if ref_oids is not None else refs
+    merges, own, incoming = graph(repo, base, targets, head)
     start = data.get("start_commit") or base
-    _, branch_own, _ = graph(repo, start, refs, head) if start != base else (None, own, None)
+    _, branch_own, _ = graph(repo, start, targets, head) if start != base else (None, own, None)
 
     def counted_code(paths):
         """无 module 的根脚本、CI 与 lockfile 同样计入 review、verify 与 fact。"""
@@ -136,7 +139,7 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None):
     interaction_modules = config.interacting(config.modules_for_paths(repo, branch_code),
                                              config.modules_for_paths(repo, up_code))
     module_files = sorted(p for p in up_code if set(config.modules_for_paths(repo, [p])) & set(interaction_modules))
-    contract = sorted((own_paths | up_paths | set(resolution)) & rule_paths(repo))
+    contract = sorted((own_paths | up_paths | set(resolution)) & rule_paths(repo, head if ref_oids is not None else None))
     reasons = [name for name, hit in (("conflict_resolution", resolution or unknown), ("post_base_code", own_code), ("upstream_code", up_code),
                                       ("interaction", shared), ("module_interaction", interaction_modules),
                                       ("rules_or_contract_changed", contract)) if hit]
@@ -188,13 +191,13 @@ def command_incremental_plan(args):
             base = read_json(path)["base"]
     emit({"ok": True, "operation": "incremental-integration-plan", "result": build_plan(repo, root, data, base)})
 
-def plan_integration_review(repo, plan, data):
+def plan_integration_review(repo, plan, data, snapshot=None):
     """仅按本轮 review 范围分配；不把 clear 或交付起点替换成合流左端点。"""
     if plan["review"]["action"] != "skip":
         from mdf_core.reviewing.context import effective_rules
         from mdf_core.reviewing.planning import freeze
         rules, config = effective_rules(repo, plan["head"], plan["head"])
         ctx = freeze(repo, plan["base"], plan["head"], config, rules, roster=data["roster"],
-                     single=True, frozen=plan["review"])
+                     single=True, frozen=plan["review"], review_snapshot=snapshot)
         plan["review_plan"] = ctx["review_plan"]
     return plan

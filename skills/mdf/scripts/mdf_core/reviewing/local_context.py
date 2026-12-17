@@ -1,18 +1,20 @@
 """本地审查的可重算快照、隔离载荷与收口覆盖门。"""
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.hub.envelope import HUB_WRAPPER_BYTES, snapshot
+from mdf_core.hub.envelope import HUB_WRAPPER_BYTES, snapshot, review_overhead
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from mdf_core.workspace.gitutil import git_is_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor
 from .boundaries import pages
-from .capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
+from . import attempt, history, packet_files, superseded
+from .capacity import MAX_PACKET_BYTES, enforce, serialized
 from .context import context
-from .prepare import local, options, rule_changes
-from .report import empty_boundary, receipts, references_path, require, validate_slot
+from .prepare import delivery_of, local, options, rule_changes
+from .report import receipts, references_path, require, validate_slot
 from .scope import changed_paths, filter_diff
 from .worktree import git, sha
 
@@ -65,7 +67,11 @@ def shard_packet(repo, ctx, slot):
                 assigned_previous_findings=plan['assigned_previous_findings'][key])
     if plan['integration']:
         body['commit_evidence'] = {k: v for k, v in plan['integration'].items() if k in ('own_commits', 'incoming_commits', 'merges', 'reasons')}
-    return seal(body, MAX_PACKET_BYTES - HUB_WRAPPER_BYTES if ctx.get('snapshot_digest') else MAX_PACKET_BYTES)
+    reserve = ctx.get('hub_overhead', {}).get(key, HUB_WRAPPER_BYTES if ctx.get('snapshot_digest') else 0)
+    limit = MAX_PACKET_BYTES - reserve
+    if plan['integration'] and serialized(dict(body, packet_sha256='0' * 64)) > limit:
+        packet_files.compact_evidence(body, ctx)
+    return seal(body, limit)
 
 
 def fixed_context(repo, path):
@@ -85,16 +91,36 @@ def fixed_context(repo, path):
 
 def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False):
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
+    anchor = None
+    delivery = None
     if context_file:
         ctx = fixed_context(repo, context_file)
     else:
         extra = {}
-        if root.name in ('repair', 'next') and (root.parent / 'plan.json').is_file():
+        data = delivery_of(repo)
+        if data:
+            delivery = attempt.identity(repo, data)
+        if request['against']:
+            request = dict(request, against=sha(repo, request['against']))
+        frozen = request['frozen']
+        active = attempt.active(repo, data) if frozen is not None and not historical else None
+        snap = saved.get('review_snapshot') if historical else active[1]['review_snapshot'] if active else None
+        if snap:
+            left = snap['base']
+            anchor = saved['parent'] if historical else history.predecessor(repo, data, left)
+            if anchor and 'replaced' in anchor:
+                require(ancestor(repo, read_json(Path(anchor['last']) / 'plan.json')['head'], snap['head']), '被替换轮次不在本次历史中')
+            if anchor:
+                require(root.name == 'next', '须从上轮已验目录的 next 派发')
+                parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data)
+                extra = dict(previous=prior, prior_plan=parent['plan'], history_verified=verified)
+            else:
+                require(root.name not in ('repair', 'next'), '缺少必需父轮')
+                history.manual_baseline(repo, data, left)
+        elif root.name in ('repair', 'next'):
             parent, prior = verify_run(repo, root.parent, historical=True)
-            if request['against']:
-                request = dict(request, against=sha(repo, request['against']))
             if root.name == 'repair':
-                require(request['against'] == parent['head'] and request['single'] and not request['frozen'], '修复窗须从上轮 HEAD 增量复审')
+                require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
             else:
                 from mdf_core.workspace.clear_commits import load
                 base = saved['prior_clear'] if historical else load(repo, 'code_review')
@@ -102,14 +128,55 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 require(left and (parent['head'] == left or closing_only(repo, parent['head'], left)), '历史报告未覆盖本轮左端点')
             extra = dict(previous=prior, prior_plan=parent['plan'])
         ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
-                    prior_clear=saved['prior_clear'] if historical else None)
+                    prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None)
+        if root.name == 'repair':
+            ctx['repair_parent'] = parent
+            if not historical:
+                owner = root.parent
+                while owner.name == 'repair':
+                    owner = owner.parent
+                initial = read_json(owner / 'plan.json')
+                if initial.get('review_snapshot'):
+                    attempt.check_binding(repo, owner, initial)
+        if snap:
+            require(ctx['review_snapshot'] == snap, '待验合流快照发生变化')
+        if anchor:
+            plan = ctx['review_plan']
+            plan.pop('plan_sha256')
+            plan['parent_receipts_sha256'] = anchor.get('verification', anchor)['receipts_sha256']
+            if 'replaced' in anchor:
+                plan['superseded_sha256'] = anchor['replaced']['evidence_sha256']
+            plan['plan_sha256'] = digest(plan)
     ctx['snapshot_digest'] = stamp
     plan = ctx['review_plan']
-    record = dict(plan=plan, request=request, prior_clear=ctx.get('clear_commit'), context_file=context_file, context_sha256=ctx.get('context_sha256'),
+    if not context_file:
+        ctx['hub_overhead'] = review_overhead(repo, root, delivery, data['slug'] if data else '', plan, stamp)
+    record = dict(delivery=delivery, review_snapshot=ctx.get('review_snapshot'), parent=anchor,
+                  plan=plan, request=request, prior_clear=ctx.get('clear_commit'), context_file=context_file, context_sha256=ctx.get('context_sha256'),
                   snapshot_digest=stamp, left=plan['left'], head=plan['head'], rules_sha256=plan['rules_sha256'],
                   plan_sha256=plan['plan_sha256'], dirty=plan['dirty'])
+    if delivery and not context_file:
+        complete = not (request['against'] or request['single'] or request['frozen'])
+        if root.name == 'repair':
+            record['complete_history'] = parent.get('complete_history', False)
+            if parent.get('review_snapshot') or parent.get('integration_repair'):
+                record['integration_repair'] = True
+                record['history_verified'] = parent['plan'].get('history_verified', parent.get('history_verified', False))
+        elif complete:
+            record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
+                                          (root.name == 'next' and parent.get('complete_history', False)))
     if saved:
         require(record == saved, '审查计划或快照漂移')
+        ctx['packets'] = {}
+        for slot in plan['slots']:
+            expected = shard_packet(repo, ctx, slot)
+            ctx['packets'][slot['slot_id']] = expected
+            require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, '分片输入被修改')
+        packet_files.index_files(root, ctx)
+        if record['review_snapshot']:
+            require(set(root.glob('shard-*.json')) == {root / f'shard-{key}.json' for key in ctx['packets']}, '合流分片集合不符')
+        if record['review_snapshot'] and not historical:
+            attempt.check_binding(repo, root, record)
     return ctx, record
 
 
@@ -126,22 +193,15 @@ def boundary_input(repo, root, ctx):
     reviewers = []
     for slot in ctx['review_plan']['slots']:
         key = slot['slot_id']
-        row = receipt(root, key, shard_packet(repo, ctx, slot))
+        row = receipt(root, key, ctx['packets'][key])
         validate_slot(ctx, slot, row)
         reviewers.append(row)
-    batches = pages(ctx, reviewers)
-    # 相同 JSON 重新交卷也使旧边界签收失效。
     stamps = [(root / 'reports' / (row['slot_id'] + '.json')).stat().st_mtime_ns for row in reviewers]
-    if not batches:
-        return reviewers, None
-    for batch in batches:
-        batch['submission_sha256'] = digest(stamps)
-        seal(batch, MAX_BOUNDARY_BYTES)
-    packet = batches[0] if len(batches) == 1 else seal(dict(rules_sha256=ctx['rules_sha256'], pages=[b['packet_sha256'] for b in batches]))
-    return reviewers, (packet, batches)
+    batches = pages(ctx, reviewers, digest(stamps))
+    return reviewers, (packet_files.page_index(ctx, batches), batches) if batches else None
 
 
-def verify_run(repo, root, *, historical=False):
+def verify_run(repo, root, *, historical=False, aggregate=False):
     saved = read_json(root / 'plan.json')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
     ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical)
@@ -149,17 +209,9 @@ def verify_run(repo, root, *, historical=False):
     reviewers, boundary = boundary_input(repo, root, ctx)
     reports = root / 'reports'
     expected = {r['slot_id'] for r in reviewers}
-    if boundary:
-        packet, batches = boundary
-        expected.add('boundary')
-        require(read_json(root / 'boundary-packet.json') == packet, '边界输入失效')
-        if len(batches) > 1:
-            for i, page in enumerate(batches):
-                require(read_json(root / f'boundary-{i+1}.json') == page, '分页输入失效')
-        result = read_json(reports / 'boundary.json')
-        require(result.pop('packet_sha256', None) == packet['packet_sha256'] and not result.get('incomplete'), '边界回执失效')
-    else:
-        result = empty_boundary(ctx)
+    result = packet_files.boundary_result(root, ctx, boundary, expected, aggregate)
+    if 'repair_parent' in ctx:
+        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
     require({p.stem for p in reports.glob('*.json')} == expected, '回执与本轮槽位不符')
     receipts(ctx, reviewers, result)
     return record, dict(reviewers=reviewers, boundary_review=result)
@@ -187,9 +239,32 @@ def repair_paths(plan, report, touched, moves):
         if edge['boundary_id'] in failed:
             related.update(edge[k] for k in ('contract', 'source_path', 'target_path') if edge.get(k))
     # 仅从 Git 给出的仓内变化路径中匹配完整引用，不能凭目录、模块或路径后缀放行。
-    related.update(p for p in touched if any(references_path(text, p) for text in evidence))
+    prose = 'classification' not in plan and not plan.get('indexes')
+    related.update(p for p in touched if any(references_path(text, p, prose=prose) for text in evidence))
     related.update(new for old, new in moves.items() if old in related)
     return related
+
+
+def validate_repair(repo, record, report, repair):
+    from mdf_core.inspection.code_size import is_test_source
+    left, tip = record['head'], repair['head']
+    require(left == repair['left'] and left != tip and ancestor(repo, left, tip), '修复窗端点不符')
+    require(not rule_changes(repo, left, tip, False), '修复窗规则变化')
+    if record.get('review_snapshot') or record.get('integration_repair'):
+        from .git_evidence import changes, reachable
+        from mdf_core.lifecycle.incremental_plan import rule_paths
+        commits = reachable(repo, tip, '^' + left)
+        require(not reachable(repo, '--merges', tip, '^' + left), '修复窗不得包含新合流')
+        rules = rule_paths(repo, left) | rule_paths(repo, tip)
+        touched_all = {p for items in changes(repo, commits).values() for p in items}
+        require(not rules.intersection(touched_all), '修复窗途中规则变化')
+    touched = changed_paths(repo, left, tip)
+    related = repair_paths(record['plan'], report, touched, repair['plan']['exact_moves'])
+    require(touched & related, '修复窗缺少对应 finding')
+    allowed = related | {p for p in touched if is_test_source(Path(p))}
+    if record.get('review_snapshot') or record.get('integration_repair'):
+        require(touched_all <= allowed | closing_paths(repo), '修复窗夹带未审改动')
+    require(touched <= allowed | closing_paths(repo), '修复窗存在无关改动')
 
 
 def coverage_gate(repo, left, head, initial_base, run_dir):
@@ -205,28 +280,68 @@ def coverage_gate(repo, left, head, initial_base, run_dir):
         return None
     root = destination(repo, run_dir)
     saved = read_json(root / 'plan.json')
-    record, report = verify_run(repo, root, historical=saved['head'] != head)
+    record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=True)
     request = record['request']
     require(record['left'] == left, '左端点已变化')
     require(not request['against'] and not request['single'] and request['frozen'] is None, '局部审查不得推进 clear')
     while record['head'] != head:
         left = record['head']
         require(ancestor(repo, left, head) and not rule_changes(repo, left, head, False), '修复窗历史或规则变化')
-        if closing_only(repo, left, head):
+        if closing_only(repo, left, head) and not (root / 'repair').exists():
             return None
         root = root / 'repair'
         tip = read_json(root / 'plan.json')['head']
         require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
-        repair, result = verify_run(repo, root, historical=tip != head)
+        repair, result = verify_run(repo, root, historical=tip != head, aggregate=True)
         require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
-        touched = changed_paths(repo, left, tip)
-        related = repair_paths(record['plan'], report, touched, repair['plan']['exact_moves'])
-        require(touched & related, '修复窗缺少对应 finding')
-        from mdf_core.inspection.code_size import is_test_source
-        allowed = related | {p for p in touched if is_test_source(Path(p))}
-        require(touched <= allowed | closing_paths(repo), '修复窗存在无关改动')
         record, report = repair, result
     return None
+
+
+def publish_shards(repo, root, ctx, record, pending):
+    from tempfile import TemporaryDirectory
+    from mdf_core.lifecycle.delivery_state import write_json
+    packets = {f"shard-{slot['slot_id']}.json": shard_packet(repo, ctx, slot) for slot in record['plan']['slots']}
+    if pending:
+        path, state = pending
+        require(record['review_snapshot'] == state['review_snapshot'] and not record['dirty'], '合流派发须固定 clean HEAD')
+        if state.get('review_bound'):
+            attempt.check_binding(repo, root, record)
+            require(read_json(root / 'plan.json') == record, '仅允许同一输入续办')
+            prepare_run(repo, root, record['request'], saved=record)
+            return list(packets)
+        require(not root.exists() or not any(root.iterdir()), '首次合流派发须使用空目录')
+    elif (root / 'plan.json').is_file():
+        require(not read_json(root / 'plan.json').get('review_snapshot'), '不得覆盖合流记录')
+    else:
+        require(not any(root.glob('boundary-*.json')) and not (root / 'reports/boundary.json').exists(), '输出目录含未归属的边界文件')
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root.parent) as folder:
+        stage = Path(folder)
+        (stage / 'reports').mkdir()
+        packet_files.index_files(stage, ctx, create=True)
+        for name, packet in {**packets, 'plan.json': record}.items():
+            write(stage / name, packet)
+            require(read_json(stage / name) == packet, '派发落盘不完整')
+        require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+        if pending:
+            require(attempt.active(repo, delivery_of(repo)) == pending, '派发期间合流尝试变化')
+            stage.replace(root)
+            try:
+                require(snapshot(repo) == record['snapshot_digest'] and read_json(path) == state, '绑定前快照漂移')
+                if state.get('superseded'):
+                    previous = state['superseded']
+                    require(digest(superseded.observed(Path(previous['run_dir']))) == previous['evidence_sha256'], '派发期间前轮变化')
+                write_json(path, dict(state, review_binding=attempt.binding(root, record), review_bound=True,
+                                      observed=superseded.observed(root), reports_stamp=(root / 'reports').stat().st_mtime_ns))
+            except BaseException:
+                root.replace(stage)
+                raise
+        else:
+            (root / 'reports').mkdir(parents=True, exist_ok=True)
+            for file in stage.glob('*.json'):
+                file.replace(root / file.name)
+    return list(packets)
 
 
 def command_packet(args):
@@ -236,45 +351,51 @@ def command_packet(args):
     reports = root / 'reports'
     require(not reports.is_symlink(), '回执目录不得为 symlink')
     result = dict(output_dir=str(root), stage=args.stage)
+    if args.stage == 'verify':
+        require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
+                         args.single_incremental, args.paths_file)), 'verify 只接受本地合流目录')
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        with finish_lock(repo):
+            result = history.verify_integration(repo, root, sha(repo, 'HEAD'))
+        return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'shards':
+        from mdf_core.lifecycle.pull_finish import finish_lock
         request = options(args)
         path = str(Path(args.context_file).resolve()) if args.context_file else None
         require(not path or not any(v is not None and v is not False for v in request.values()), 'context-file 不接受覆盖参数')
-        ctx, record = prepare_run(repo, root, request, path)
-        if not (root / 'plan.json').is_file():
-            require(not any(root.glob('boundary-*.json')) and not (reports / 'boundary.json').exists(),
-                    '输出目录含未归属的边界文件')
-        reports.mkdir(parents=True, exist_ok=True)
-        write(root / 'plan.json', record)
-        files = []
-        for slot in record['plan']['slots']:
-            packet = shard_packet(repo, ctx, slot)
-            key = slot['slot_id']
-            name = f'shard-{key}.json'
-            write(root / name, packet)
-            files.append(name)
+        with finish_lock(repo) if request['frozen'] is not None or (root.name == 'repair' and not path) else nullcontext():
+            pending = attempt.active(repo, delivery_of(repo)) if request['frozen'] is not None else None
+            ctx, record = prepare_run(repo, root, request, path)
+            files = publish_shards(repo, root, ctx, record, pending)
+            if record.get('integration_repair'):
+                superseded.remember(repo, root, record)
         result.update(files=files, plan_sha256=record['plan_sha256'], snapshot_digest=record['snapshot_digest'])
-        boundary = None
-    else:
-        saved = read_json(root / 'plan.json')
+        return emit(dict(ok=True, operation='review-packet', result=result))
+    saved = read_json(root / 'plan.json')
+    from mdf_core.lifecycle.pull_finish import finish_lock
+    with finish_lock(repo) if saved.get('review_snapshot') or saved.get('integration_repair') else nullcontext():
         if args.context_file:
             require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
         destination(repo, root, readonly=bool(saved['context_file']))
         ctx, record = prepare_run(repo, root, saved['request'], saved['context_file'], saved=saved)
         _, boundary = boundary_input(repo, root, ctx)
         result.update(boundary_required=bool(boundary))
-    require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
-    old = root / 'boundary-packet.json'
-    if not boundary or not old.is_file() or read_json(old) != boundary[0]:
-        (reports / 'boundary.json').unlink(missing_ok=True)
-        for path in root.glob('boundary-*.json'):
-            if path == old or path.stem.removeprefix('boundary-').isdigit():
-                path.unlink()
-    if boundary:
-        packet, batches = boundary
-        if len(batches) > 1:
-            for i, page in enumerate(batches):
-                write(root / f'boundary-{i+1}.json', page)
-        write(old, packet)
-        result.update(packet_sha256=packet['packet_sha256'], pages=len(batches))
+        require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+        old = root / 'boundary-packet.json'
+        if (not boundary and old.is_file()) or (boundary and (not old.is_file() or read_json(old) != boundary[0])):
+            (reports / 'boundary.json').unlink(missing_ok=True)
+            for page in reports.glob('boundary-*.json'):
+                page.unlink()
+            (root / 'verification.json').unlink(missing_ok=True)
+            for path in root.glob('boundary-*.json'):
+                if path == old or path.stem.removeprefix('boundary-').isdigit():
+                    path.unlink()
+        if boundary:
+            packet, batches = boundary
+            if len(batches) > 1:
+                for i, page in enumerate(batches):
+                    write(root / f'boundary-{i+1}.json', page)
+            write(old, packet)
+            result.update(packet_sha256=packet['packet_sha256'], pages=len(batches))
+        superseded.remember(repo, root, record)
     emit(dict(ok=True, operation='review-packet', result=result))
