@@ -42,7 +42,8 @@ def require_published_source(repo, version, ref, *, source):
     head = published_head(repo, version, expected_oid=record.get("tag_oid"))
     if head != record["head"]:
         raise MDFError("final tag 与本轮固定发布 commit 不符", code="tag_conflict")
-    if not ancestor(repo, head, ref):
+    from mdf_core.lifecycle.pull_history import contains
+    if not contains(repo, head, sha(repo, ref)):
         raise MDFError("源分支不包含已发布 commit", code="release_head_changed")
     return head
 

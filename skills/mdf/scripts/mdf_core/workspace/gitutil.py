@@ -217,7 +217,8 @@ def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None, 
     """ref 只定位 fast 候选材料。workflow 取自 policy_ref 或工作区，孤立 trunk 只作保留名。"""
     if repo is not None and re.fullmatch(r"fast/[a-z0-9]+(?:-[a-z0-9]+)*", name):
         from mdf_core.reviewing.context import blob
-        from mdf_core.workspace.merge_policy import ancestor, local_head
+        from mdf_core.workspace.merge_policy import local_head, sha
+        from mdf_core.lifecycle.pull_history import contains
         ref = ref or local_head(repo, name) or "HEAD"
         slug = name.split("/", 1)[1]
         for folder in (slug, slugify(name)):
@@ -227,7 +228,7 @@ def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None, 
             data = fast_adhoc_identity(record, name, folder)
             if data is None:
                 continue
-            if not ancestor(repo, data["start_commit"], ref):
+            if not contains(repo, data["start_commit"], sha(repo, ref)):
                 raise MDFError("fast 交付起点不属于候选历史", code="invalid_delivery")
             return {"name": name, "kind": "adhoc", "slug": folder, "version": None, "supported": True}
         return {"name": name, "kind": "fast", "slug": slug, "version": None, "supported": True}

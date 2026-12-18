@@ -11,7 +11,7 @@ from mdf_core.lifecycle.roster import resolve_roster, role_branches
 from mdf_core.workspace.gitutil import (
     branch_details, current_branch, ensure_clean, git_in_progress_head, primary_worktree, sibling_worktree, worktree_map,
 )
-from mdf_core.workspace.merge_policy import ancestor, git, local_head, sha
+from mdf_core.workspace.merge_policy import git, local_head, sha
 from mdf_core.workspace.pm import require_pm_diff, require_pm_merge, rework_branch
 
 
@@ -64,9 +64,9 @@ def sync_local(repo, branch, *, integrate_develop=False, tip=None):
     if local_head == remote_head:
         return
     if integrate_develop and branch == "develop":
-        if ancestor(repo, remote_head, local_head):
+        if contains(repo, remote_head, local_head):
             return
-        if not ancestor(repo, local_head, remote_head):
+        if not contains(repo, local_head, remote_head):
             if occupant is None:
                 occupant = sibling_worktree(repo, branch)
                 occupant.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +80,7 @@ def sync_local(repo, branch, *, integrate_develop=False, tip=None):
                                details={"worktree": str(occupant), "base": local_head,
                                         "remote_head": remote_head, "error": result.stderr.strip()})
             return
-    if not ancestor(repo, local_head, remote_head):
+    if not contains(repo, local_head, remote_head):
         raise MDFError(f"本地 {branch} 与远端分歧，保留现场", code="upstream_diverged")
     if occupant:
         ensure_clean(occupant)
@@ -238,14 +238,14 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
     if pull and fixed_head and head != pull["head"]:
         raise MDFError("PR 已创建后 release_head 变化", code="release_head_changed",
                        details={"release_head": pull["head"], "head": head})
-    if pull and not ancestor(repo, pull["head"], head):
+    if pull and not contains(repo, pull["head"], head):
         raise MDFError("源分支历史已改写", code="pull_state_changed")
     remote = f"refs/remotes/origin/{target}"
-    if pull is None and ancestor(repo, head, remote):
+    if pull is None and contains(repo, head, sha(repo, remote)):
         raise MDFError("没有未合入提交；不创建 PR 或删除分支", code="no_pending_commits")
     if fast_candidate is not None:
         if (head != fast_candidate["head"] or sha(repo, remote) != fast_candidate["policy_ref"]
-                or not ancestor(repo, remote, head)):
+                or not contains(repo, sha(repo, remote), head)):
             raise MDFError("快车道验收后 source 或 target 已变化", code="pull_state_changed")
     elif pm:
         require_pm_diff(repo, remote, head, source)
@@ -257,7 +257,7 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
             from mdf_core.lifecycle.target_integration import require_integrated
             accepted = require_integrated(repo, source, target)
             head = accepted["head"]
-        elif not ancestor(repo, remote, head):
+        elif not contains(repo, sha(repo, remote), head):
             raise MDFError("在工作分支合回最新 target 并增量验收", code="integration_required")
     require_ready(repo, source)
     if not pm and fast_candidate is None and (pull is None or head != pull["head"]):
@@ -268,7 +268,7 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
     remote_head = remote_source_head(repo, source)
     if pull and remote_head is None:
         raise MDFError("未合并 PR/MR 的远端 source 不存在", code="pull_state_changed")
-    if remote_head and (not ancestor(repo, remote_head, head) or (pull and not ancestor(repo, pull["head"], remote_head))):
+    if remote_head and (not contains(repo, remote_head, head) or (pull and not contains(repo, pull["head"], remote_head))):
         raise MDFError("远端 source 与待提交历史不符", code="pull_state_changed")
     if pull:
         fresh = forge.get(pull["id"])
@@ -316,7 +316,7 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     if not target:
         raise MDFError("缺少对应 PR/MR", code="pr_not_merged" if phase == "close-out" else "missing_branch")
     proof = inspect_pull(repo, pull, source, target, recovery=phase == "close-out") if pull else None
-    details = branch_details(source, repo=repo, ref=pull["head"] if pull else None)
+    details = branch_details(source, repo=repo, ref=pull["head"] if pull else None, policy_ref=proof["target_tip"] if proof else None)
     kind = details["kind"]
     pm = kind == "pm"
     sync_pm = pm and sync_version(source)
@@ -365,20 +365,32 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     actions = state["completed_actions"]
     stage = "preflight"
 
-    def recheck():
+    def recheck(*, deleted=False):
+        nonlocal pull
         fresh = forge.get(pull["id"])
         require_same(pull, fresh)
-        if (refresh(repo, target) != tip or fresh["state"] != pull["state"]
-                or fresh.get("merge_commit") != pull.get("merge_commit")):
+        auto_closed = deleted and pull["state"] == "open" and fresh["state"] == "closed"
+        changed = fresh["state"] != pull["state"] or fresh.get("merge_commit") != pull.get("merge_commit")
+        if refresh(repo, target) != tip or (changed and not auto_closed):
             raise MDFError("远端目标或 PR 状态变化，请重新核验", code="pull_state_changed")
         if origin(repo, settings["provider"]) != identity:
             raise MDFError("origin 已改变", code="pull_state_changed")
         if check_site(repo, state, kind):
             raise MDFError("清理期间 source 锚点消失", code="pull_state_changed")
+        if auto_closed:
+            if state["remote_exists"] or not contains(repo, head, tip):
+                raise MDFError("删除后无法确认原交付", code="pull_state_changed")
+            pull = fresh
+            state["platform_state"] = fresh["state"]
 
     try:
         pm_site()
         done = check_site(repo, state, kind)
+        if not state["local_exists"] and not state["remote_exists"] and state["retained_worktree"]:
+            config = git(repo, "config", "--local", "--get-regexp", rf"^branch\.{re.escape(source)}\.", check=False)
+            if config.returncode not in (0, 1):
+                raise MDFError("无法核对剩余分支配置", code="command_failed")
+            done = config.returncode == 1
         if before_cleanup is not None:
             from mdf_core.reconciliation.finish import check_clean
             check_clean(repo, state)
@@ -452,12 +464,14 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
             state["remote_exists"] = False
             state["remaining_actions"].remove("remote_cleanup")
             stage = "local_cleanup"
-            recheck()
+            recheck(deleted="remote_deleted" in actions)
             if state["remote_exists"]:
                 raise MDFError("远端 source 已重建", code="pull_state_changed")
             cleanup(repo, state)
             state["local_exists"] = False
     except MDFError as exc:
+        if pm and proof["head_source"] == "platform" and stage in {"preflight", "pm_audit"}:
+            state["delivery_succeeded"] = None
         if exc.code == "missing_source_anchor":
             raise
         raise MDFError(str(exc), code=exc.code, details={**state, "blocked_stage": stage, "cause": exc.details}) from exc
