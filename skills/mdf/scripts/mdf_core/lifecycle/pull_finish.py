@@ -316,6 +316,12 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     if not target:
         raise MDFError("缺少对应 PR/MR", code="pr_not_merged" if phase == "close-out" else "missing_branch")
     proof = inspect_pull(repo, pull, source, target, recovery=phase == "close-out") if pull else None
+    if proof and not proof["delivery_succeeded"] and pull["state"] == "closed":
+        if phase == "close-out":
+            raise MDFError("PR/MR 尚未合入", code="pr_not_merged")
+        emit({**proof, "ok": True, "operation": "pr", "mode": "pr", "completed": False,
+              "status": "closed_without_merge", "pull_request": pull, "remote_deleted": False, "pushed": False})
+        return
     details = branch_details(source, repo=repo, ref=pull["head"] if pull else None, policy_ref=proof["target_tip"] if proof else None)
     kind = details["kind"]
     pm = kind == "pm"

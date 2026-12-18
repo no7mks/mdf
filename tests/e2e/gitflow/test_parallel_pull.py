@@ -252,7 +252,7 @@ def test_two_parent_head_is_not_its_own_merge(case):
 
 
 @pytest.mark.parametrize("source", ["feature/demo", "fast/demo", "codex/workflow-switch", "codex/contract-switch", "sync"])
-def test_deleted_squash_head_is_a_graph_negative(case, source):
+def test_deleted_squash_head_is_a_graph_negative(case, source, python_exe):
     from mdf_core.lifecycle.pull_history import inspect_pull
     repo, remote, work, forge, _ = case
     target = "develop"
@@ -276,8 +276,15 @@ def test_deleted_squash_head_is_a_graph_negative(case, source):
     with pytest.raises(MDFError) as err:
         pull_watch.watch(repo, source, forge, [], False, number=1, expected_head=missing)
     assert err.value.code == "head_not_in_target"
+    args = ("--repo", str(repo), "--source", source, "--pull", "1")
+    if source.startswith(("feature/", "fast/")):
+        for op in ("pr", "finish-gitflow"):
+            assert error_of(mdf(python_exe, op, *args))["error"] == "head_not_in_target"
     assert not available(repo, missing)
     forge.raw.update(merged=False, state="closed")
+    if source.startswith(("feature/", "fast/")):
+        assert payload(mdf(python_exe, "pr", *args))["status"] == "closed_without_merge"
+        assert error_of(mdf(python_exe, "finish-gitflow", *args))["error"] == "pr_not_merged"
     assert pull_watch.watch(repo, source, forge, [], False, number=1, expected_head=missing)["status"] == "closed_without_merge"
     forge.raw.update(state="open")
     with pytest.raises(MDFError) as err:
