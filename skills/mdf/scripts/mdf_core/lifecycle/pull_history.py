@@ -132,8 +132,17 @@ def inspect_pull(repo, pull, source, target, *, expected=None, explicit=False, w
     reached = contains(repo, head, tip)
     if reached and proof == "platform" and not recovery:
         missing_anchor(repo, source)
-    if source.startswith("codex/") and not re.fullmatch(r"codex/sync/" + re.escape(target) + r"-[a-f0-9]{40}-[a-f0-9]{40}", source):
-        raise MDFError("内部 source 不符", code="stage_branch")
+    from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source
+    from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source
+    if source in {SWITCH_BRANCH, CONTRACT_BRANCH}:
+        check = valid_switch_source if source == SWITCH_BRANCH else valid_contract_source
+        parents = graph(repo, "show", "-s", "--format=%P", head).stdout.split()
+        if len(parents) != 1 or not check(repo, parents[0], head, target):
+            raise MDFError("专用切换 PR 与目标不匹配", code="pull_state_changed")
+    elif source.startswith("codex/"):
+        match = re.fullmatch(r"codex/sync/" + re.escape(target) + r"-([a-f0-9]{40})-([a-f0-9]{40})", source)
+        if not match or not path(repo, match[1], head):
+            raise MDFError("内部 source 不符", code="stage_branch")
     if source.startswith(("qa/", "dev/", "codex/backmerge/", "support/", "pm/rework/")):
         raise MDFError("内部工作分支不能独立续办", code="stage_branch")
     if source.startswith("fast/") and not commit(repo, head):

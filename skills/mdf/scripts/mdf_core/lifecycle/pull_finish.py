@@ -208,7 +208,18 @@ def lookup_pull(repo, forge, source, *, number=None):
     if pull is None:
         return None, target_for(repo, source) if head is not None else None
     ref = pull["head"]
-    target = target_for(repo, source, ref=ref)
+    from mdf_core.workspace.workflow_switch import SWITCH_BRANCH
+    from mdf_core.workspace.contract_switch import CONTRACT_BRANCH
+    if source in {SWITCH_BRANCH, CONTRACT_BRANCH}:
+        # 变更请求的目标由 H 处的专用切换契约复核，不能从当前工作区推断。
+        target = pull["target"]
+    elif source.startswith("codex/sync/"):
+        from mdf_core.workspace.workflow_policy import sync_trunks
+        target = pull["target"]
+        if target not in sync_trunks(repo) or target == "planning":
+            raise MDFError("sync 目标不属于当前计划", code="pull_state_changed")
+    else:
+        target = target_for(repo, source, ref=ref)
     if pull["source"] != source or pull["target"] != target:
         raise MDFError("PR 的 source 或 target 不符", code="pull_state_changed")
     return pull, target
@@ -296,7 +307,8 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     from mdf_core.lifecycle.release_publish import require_published_source, published_head
     from mdf_core.lifecycle.pull_publish import backmerge
     github, trunk = is_github_flow(repo), trunk_branch(repo)
-    if source.startswith(("pm/rework/", "codex/", "dev/", "qa/")):
+    dedicated = source.startswith("codex/")
+    if source.startswith(("pm/rework/", "dev/", "qa/")) or (dedicated and phase != "pr"):
         raise MDFError("内部通道不能独立收口", code="unsupported_branch")
     identity = origin(repo, settings["provider"])
     forge = Forge(repo, identity)
@@ -319,6 +331,8 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
                 raise MDFError("先完成 pm finish-rework，再续办原 PR", code="pm_rework_pending")
 
     if not proof or not proof["delivery_succeeded"]:
+        if dedicated:
+            raise MDFError("内部通道由原流程准备与提交", code="unsupported_branch")
         if phase == "close-out":
             raise MDFError("PR/MR 尚未合入", code="pr_not_merged")
         if not pull or pull["state"] == "open":

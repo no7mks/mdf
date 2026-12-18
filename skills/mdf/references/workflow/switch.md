@@ -21,6 +21,7 @@ git push origin codex/workflow-switch
 - 在平台向 `target` 创建同仓 PR/MR，审阅配置并完成所需检查，使用双亲的 Merge commit 合并。
   - CI 模板通过 `review.py --target` 校验 source 从当前目标 tip 出发，且只包含 MDF 生成的 manifest 和托管规则改动。
   - 目标前进时，关闭旧 PR/MR，清理旧 source 后从更新的目标 tip 重新准备切换。
+- 先核实固定切换 commit 从新鲜远端 target 可达。合入本身不替代下方实际 push 审计。
 - 合并后同步本地目标 trunk，清理切换 source。用 `workflow ci` 渲染新触发范围，再按项目需要更新 CI 和默认分支。
 
 ## 首次 Push 审计
