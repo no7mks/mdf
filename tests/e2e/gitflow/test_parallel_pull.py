@@ -211,3 +211,41 @@ def test_real_graph_and_shallow_boundary(case, monkeypatch, tmp_path):
         contains(repo, head, tip)
     shallow.write_text(base + "\n")
     assert contains(repo, head, tip)
+
+
+@pytest.mark.parametrize("receipt", [{"review_bound": True}, {"accepted_head": "b" * 40}, {"pending": True}, {"conflicts": ["a.py"]}])
+def test_review_receipt_blocks_cleanup_only(case, receipt):
+    from mdf_core.lifecycle.target_integration import state_path
+    from mdf_core.lifecycle.delivery_state import write_json
+
+    repo, remote, work, forge, call = case
+    pull = forge.get(1)
+    path = state_path(repo, pull["source"])
+    before = git(repo, "rev-parse", "develop").stdout
+    write_json(path, dict(base=pull["head"], **receipt))
+    assert payload(call("pr-watch"))["status"] == payload(call("pr"))["status"] == "merged"
+    blocked = error_of(call("finish-gitflow"))["details"]
+    assert blocked["delivery_succeeded"] and not blocked["completed_actions"]
+    assert git(repo, "rev-parse", "develop").stdout == before
+    assert git(remote, "rev-parse", pull["source"]).stdout.strip() == pull["head"]
+    assert git(work, "branch", "--show-current").stdout.strip() == pull["source"]
+    write_json(path, dict(base=pull["head"], accepted_head=pull["head"]))
+    assert payload(call("finish-gitflow"))["completed"]
+
+
+def test_two_parent_head_is_not_its_own_merge(case):
+    repo, remote, work, forge, call = case
+    pull = forge.get(1)
+    base = git(remote, "rev-parse", "develop^1").stdout.strip()
+    git(work, "fetch", "origin", "develop")
+    git(work, "merge", "--no-ff", "--no-edit", base)
+    new = git(work, "rev-parse", "HEAD").stdout.strip()
+    git(work, "push", "origin", pull["source"])
+    git(remote, "update-ref", "refs/heads/develop", new)
+    forge.raw["head"]["sha"] = forge.raw["merge_commit_sha"] = new
+    from support_delivery import seed_consolidation
+    seed_consolidation(work)
+    for entry in ("pr-watch", "pr", "finish-gitflow"):
+        result = payload(call(entry))
+        assert result["merge_commit"] is None
+        assert result.get("delivery", result)["status"] == "merged"

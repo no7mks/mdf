@@ -379,6 +379,9 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     try:
         pm_site()
         done = check_site(repo, state, kind)
+        if before_cleanup is not None:
+            from mdf_core.reconciliation.finish import check_clean
+            check_clean(repo, state)
         if pm:
             stage = "pm_audit"
             require_merge(repo, state)

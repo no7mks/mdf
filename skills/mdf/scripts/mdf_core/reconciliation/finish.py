@@ -112,6 +112,9 @@ def finish_cleanup(repo, plan):
     if plan["record_mode"] == "ledgerless":
         if published_head(repo, plan["version"], expected_oid=plan["tag_oid"]) != plan["release_head"]:
             raise MDFError("发布记录与 final tag 不符", code="tag_conflict")
+    pr_source = plan["settings"]["mode"] == "pr" and not plan.get("release_line", "").startswith("support/")
+    if pr_source != bool(state.get("pull_id")):
+        raise MDFError("清理记录与交付通道不一致", code="reconcile_state_changed")
     if state.get("pull_id") and (state["source"] != plan["source"] or state["target"] != (plan.get("target") or plan.get("release_line"))):
         raise MDFError("清理来源或目标变化", code="reconcile_state_changed")
     if state.get("pull_id") and plan.get("release_head") and plan["workflow"] == "github-flow" and not ancestor(repo, plan["release_head"], state["head"]):
@@ -344,6 +347,10 @@ def finish_release(repo, plan, args):
         from mdf_core.workspace.changelog_sync import prepare as prepare_sync, trunk_policy, require_synced, complete as complete_sync
         record = {"merge_commit": merged}
         if plan.get("sync_cleanup"):
+            from mdf_core.workspace.changelog_sync import sync_version
+            entry = plan["sync_cleanup"]
+            if not entry.get("pull_id") or sync_version(entry["source"]) != version or entry["target"] != trunk_branch(repo):
+                raise MDFError("记录同步清理身份变化", code="reconcile_state_changed")
             cleanup_state(repo, plan["sync_cleanup"])
             complete_sync(repo, version, record)
             plan = {k: v for k, v in plan.items() if k != "sync_cleanup"}
