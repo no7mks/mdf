@@ -54,6 +54,22 @@ def test_pr_merge_returns_before_publication_or_cleanup(python_exe, tmp_path, mo
 
 
 
+@pytest.mark.parametrize("kind", ["release", "hotfix"])
+def test_remote_tag_conflict_creates_no_local_tag(python_exe, tmp_path, monkeypatch, kind):
+    from support_github_flow import error_of
+    repo, remote, work, platform = prepare(python_exe, tmp_path, monkeypatch, kind)
+    payload(mdf(python_exe, "pr", "--repo", str(work)))
+    platform.merge(1, tmp_path)
+    git(remote, "tag", "v1.2.1", "master^1")
+    before = git(remote, "show-ref").stdout
+    error = error_of(mdf(python_exe, "publish", "--repo", str(work)))
+    assert error["error"] == "tag_conflict"
+    assert error["details"]["status"] == "merged" and error["details"]["blocked_stage"] == "publish"
+    assert not error["details"]["completed_actions"]
+    assert not git(repo, "for-each-ref", "refs/tags/v1.2.1").stdout
+    assert git(remote, "show-ref").stdout == before
+
+
 @pytest.mark.parametrize("mode", ["local", "pr"])
 @pytest.mark.parametrize("kind", ["manual", "adhoc"])
 def test_start_uses_mode_specific_tail_and_pr_rejects_local(python_exe, tmp_path, mode, kind):

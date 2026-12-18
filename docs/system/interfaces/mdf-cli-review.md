@@ -11,7 +11,8 @@
 - `pr --repo <repo> [--source <source>] [--pull <id>]` 创建/更新 PR，返回 waiting_for_merge 或 closed_without_merge。
 - `pr-watch --repo <repo> [--source <source>] [--pull <id>] [--head <sha>]` 查询平台 PR/MR、review 与关联 CI，合并核验时 fetch 目标远端 ref。
   - 返回 `merged`、`closed_without_merge`、`changes_requested`、`ci_failed`、`merge_conflict` 或 `comments_updated`，附平台快照。
-  - `--head` 固定已确认的源 SHA。省略时取初始平台 head，轮询期间变化返回 `pull_state_changed`。
+  - `--head` 固定已确认的完整源 SHA。省略时沿用同一等待中已核实的显式 H，或重核本地来源。
+    仅有平台 head 时可以监控，不能据此确认合入。轮询期间 head 变化返回 `pull_state_changed`。
   - H 未达且 open 时，comments 返回未处理的评论版本、作者和链接。
     Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
   - head 变化立即停止，不混用评论快照。

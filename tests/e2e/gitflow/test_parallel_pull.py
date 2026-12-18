@@ -89,6 +89,11 @@ def test_parallel_pull(python_exe, tmp_path, monkeypatch, ledger):
             assert not git(where, "for-each-ref", f"refs/heads/{pull['source']}").stdout
         assert payload(mdf(python_exe, "pr", *args))["status"] == "merged"
     assert payload(mdf(python_exe, "pr-watch", *args))["status"] == "merged"
+    status = ("adhoc-status", "--source", pull["source"], "--slug", "service-health", "--repo")
+    assert payload(mdf(python_exe, *status, str(work)))["result"]["completed"]
+    unrelated = tmp_path / "unrelated"
+    git(repo, "worktree", "add", "--detach", str(unrelated), pull["head"])
+    assert error_of(mdf(python_exe, *status, str(unrelated)))["error"] == "adhoc_not_finished"
 
 
 @pytest.fixture(scope="module")

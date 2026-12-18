@@ -230,6 +230,9 @@ def publish_gitflow(repo, source, *, number=None):
             if version is None:
                 from mdf_core.lifecycle.hotfix_version import source_version
                 version = source_version(repo, source, ref=pull["head"])
+            ref = f"refs/tags/v{version}"
+            if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode and git(repo, "ls-remote", "--refs", "origin", ref).stdout:
+                raise MDFError("远端已存在 final tag，请先取回并核对后重试", code="tag_conflict")
             tag_release(repo, proof, version)
             if published_head(repo, version) != merged:
                 raise MDFError("发布 tag 不匹配", code="tag_conflict")

@@ -170,7 +170,9 @@ def command_status(args):
         if pending is not None or local_head(repo, owner) is not None or (not pr_mode and merge_commit is None):
             raise MDFError("缺少 adhoc 实际收口证据，保留现场", code="adhoc_not_finished")
         if pr_mode:
+            from mdf_core.lifecycle.adhoc_finish import require_detached_owner
             from mdf_core.lifecycle.pull_finish import remote_source_head
+            require_detached_owner(repo, owner, head)
             local = local_head(repo, target)
             if not merged_remote or not local or not contains(repo, head, local) or remote_source_head(repo, owner) is not None:
                 raise MDFError("按原 source 核验 close-out", code="adhoc_not_finished")

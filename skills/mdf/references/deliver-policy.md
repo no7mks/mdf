@@ -85,7 +85,7 @@ deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用�
   - 调用 deliver 本身不代替入口确认；pr 的确认不授权后续 close-out。
 - 进入前展示当前成果、验证结果、目标分支及该 intent 将执行的操作，然后返回 deliver 步骤 6 等待答复。
   - pr 确认发生在候选材料准备、push、创建或更新 PR/MR、轮询之前。
-  - close-out 确认发生在其材料、发布、backmerge、清理或 Gitflow 操作之前；走 pr 的交付先完成合并与 CI 核验。
+  - close-out 确认发生在其材料、发布、backmerge、清理或 Gitflow 操作之前。走 pr 的交付先确认远端 target 包含已核实的 H。
 - 确认记入现有交接材料，绑定当前交付、intent 与操作范围，不新增状态文件。
   - 同一范围的返工、重试或中断恢复复用已有有效确认，不逐轮重复询问；范围变化须重新确认。
   - 用户未确认或拒绝进入时保留现场并暂停；不得换用 next、独立 intent 或内部委托绕过。
