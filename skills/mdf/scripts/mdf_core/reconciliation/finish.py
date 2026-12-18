@@ -118,7 +118,8 @@ def finish_cleanup(repo, plan):
         raise MDFError("清理记录与交付通道不一致", code="reconcile_state_changed")
     if state.get("pull_id") and (state["source"] != plan["source"] or state["target"] != (plan.get("target") or plan.get("release_line"))):
         raise MDFError("清理来源或目标变化", code="reconcile_state_changed")
-    if state.get("pull_id") and plan.get("release_head") and plan["workflow"] == "github-flow" and not ancestor(repo, plan["release_head"], state["head"]):
+    from mdf_core.lifecycle.pull_history import contains
+    if state.get("pull_id") and plan.get("release_head") and plan["workflow"] == "github-flow" and not contains(repo, plan["release_head"], state["head"]):
         raise MDFError("原 PR 不含固定发布端点", code="release_head_changed")
     check_cleanup(repo, state)
     back = plan.get("backmerge") or state.get("backmerge")
@@ -294,7 +295,11 @@ def finish_release(repo, plan, args):
         check_clean(repo, dict(source=source, head=head))
         if not early_publish:
             refresh(repo, "develop")
-        sync_local(repo, target, tip=delivery["target_tip"])
+        from mdf_core.lifecycle.pull_history import contains
+        from mdf_core.workspace.merge_policy import local_head
+        local = local_head(repo, target)
+        if local and not contains(repo, local, delivery["target_tip"]):
+            raise MDFError("本地目标与远端分歧，保留现场", code="upstream_diverged")
     else:
         existing_merge = find_merge(repo, target_ref, head)
         if existing_merge:
@@ -339,6 +344,8 @@ def finish_release(repo, plan, args):
     if not early_publish:
         # Gitflow 与 support 只给已核验、实际合入的双亲 merge 打 tag。
         publish_candidate(repo, plan, state, merged)
+    if use_pr:
+        sync_local(repo, target, tip=delivery["target_tip"])
     if support:
         from mdf_core.lifecycle.publish import merge_record_path
         write_json(merge_record_path(repo, source, version), {

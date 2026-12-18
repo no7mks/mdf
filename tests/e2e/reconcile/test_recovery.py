@@ -134,3 +134,27 @@ def test_unpublished_candidate_cannot_rewind_new_remote_source(python_exe, tmp_p
     assert error_of(failed)["error"] == "release_head_changed"
     assert git(remote, "rev-parse", "release/1.3.0").stdout.strip() == shared
     assert not has_ref(remote, "refs/tags/v1.3.0")
+
+
+def test_pr_tag_conflict_precedes_target_sync(python_exe, tmp_path, monkeypatch):
+    from test_channels import platform_for
+    from mdf_core.workspace.squash import record_analysis
+    repo = repository(tmp_path, github=False, remote=True, pr=True)
+    remote = tmp_path / "origin.git"
+    platform = platform_for(repo, tmp_path, monkeypatch)
+    source = "release/1.3.0"
+    git(repo, "switch", "-c", source)
+    head = change(repo)
+    work = prepare(python_exe, repo, "1.3.0")
+    payload(apply(python_exe, work, spec_file(tmp_path, work, head), "1.3.0"))
+    record_analysis(work, source, git(work, "rev-parse", "HEAD").stdout.strip(), reason="测试候选")
+    evidence = tmp_path / "proof.json"
+    evidence.write_text(json.dumps(proof(work)))
+    args = ("finish", "--yolo", "--evidence-file", str(evidence))
+    assert not payload(call(python_exe, work, *args))["result"]["completed"]
+    original = git(repo, "rev-parse", "master", "develop", source).stdout
+    platform.merge(1, tmp_path)
+    git(remote, "tag", "v1.3.0", "master^1")
+    assert error_of(call(python_exe, work, *args))["error"] == "tag_conflict"
+    assert git(repo, "rev-parse", "master", "develop", source).stdout == original
+    assert has_ref(remote, "refs/heads/" + source)

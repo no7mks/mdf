@@ -249,3 +249,71 @@ def test_two_parent_head_is_not_its_own_merge(case):
         result = payload(call(entry))
         assert result["merge_commit"] is None
         assert result.get("delivery", result)["status"] == "merged"
+
+
+@pytest.mark.parametrize("source", ["feature/demo", "fast/demo", "codex/workflow-switch", "codex/contract-switch", "sync"])
+def test_deleted_squash_head_is_a_graph_negative(case, source):
+    from mdf_core.lifecycle.pull_history import inspect_pull
+    repo, remote, work, forge, _ = case
+    target = "develop"
+    old = git(remote, "rev-parse", "develop^1").stdout.strip()
+    if source == "sync":
+        source = f"codex/sync/develop-{old}-{old}"
+    # 构造仅在远端出现过的 H，等树 squash 推到目标后删除远端 source。
+    missing = git(remote, "commit-tree", "develop^{tree}", "-p", old, "-m", "原候选").stdout.strip()
+    git(remote, "update-ref", "refs/heads/" + source, missing)
+    squash = git(remote, "commit-tree", "develop^{tree}", "-p", old, "-m", "压缩结果").stdout.strip()
+    git(remote, "update-ref", "refs/heads/develop", squash)
+    git(remote, "update-ref", "-d", "refs/heads/" + source, missing)
+    from mdf_core.lifecycle.pull_history import commit as available
+    assert not available(repo, missing)
+    forge.raw["head"].update(ref=source, sha=missing)
+    forge.raw["merge_commit_sha"] = squash
+    pull = forge.get(1)
+    with pytest.raises(MDFError) as err:
+        inspect_pull(repo, pull, source, target)
+    assert err.value.code == "head_not_in_target"
+    with pytest.raises(MDFError) as err:
+        pull_watch.watch(repo, source, forge, [], False, number=1, expected_head=missing)
+    assert err.value.code == "head_not_in_target"
+    assert not available(repo, missing)
+    forge.raw.update(merged=False, state="closed")
+    assert pull_watch.watch(repo, source, forge, [], False, number=1, expected_head=missing)["status"] == "closed_without_merge"
+    forge.raw.update(state="open")
+    with pytest.raises(MDFError) as err:
+        inspect_pull(repo, forge.get(1), source, target)
+    assert err.value.code in ("invalid_delivery", "incomplete_history")
+
+
+@pytest.mark.parametrize("race", ["none", "head", "repository", "target", "recreate"])
+def test_remote_delete_closes_open_pull(case, monkeypatch, race):
+    repo, remote, work, forge, call = case
+    forge.raw.update(merged=False, state="open")
+    original = pull_finish.cleanup_remote
+    pull = forge.get(1)
+    def remove(at, source, head):
+        removed = original(at, source, head)
+        forge.raw.update(state="closed", merge_commit_sha=None)
+        if race == "head":
+            forge.raw["head"]["sha"] = "e" * 40
+        elif race == "repository":
+            forge.raw["base"]["repo"]["id"] += 1
+        elif race == "target":
+            git(remote, "update-ref", "refs/heads/develop", "develop^1")
+        elif race == "recreate":
+            git(remote, "update-ref", "refs/heads/" + source, head)
+        return removed
+    monkeypatch.setattr(pull_finish, "cleanup_remote", remove)
+    result = call("finish-gitflow")
+    if race == "none":
+        done = payload(result)
+        assert done["completed"] and done["pull_request"]["state"] == done["delivery"]["platform_state"] == "closed"
+        assert done["completed_actions"] == ["synced", "remote_deleted", "detached", "local_deleted"]
+        later = git(remote, "commit-tree", "develop^{tree}", "-p", "develop", "-m", "后续提交").stdout.strip()
+        git(remote, "update-ref", "refs/heads/develop", later)
+        assert payload(call("finish-gitflow"))["completed_actions"] == []
+        assert git(repo, "rev-parse", "develop").stdout.strip() != later
+    else:
+        assert error_of(result)["details"]["blocked_stage"] == "local_cleanup"
+        assert git(work, "branch", "--show-current").stdout.strip() == pull["source"]
+        assert git(repo, "rev-parse", pull["source"]).stdout.strip() == pull["head"]

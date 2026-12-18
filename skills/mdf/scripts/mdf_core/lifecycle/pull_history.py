@@ -134,22 +134,28 @@ def inspect_pull(repo, pull, source, target, *, expected=None, explicit=False, w
         missing_anchor(repo, source)
     from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source
     from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source
-    if source in {SWITCH_BRANCH, CONTRACT_BRANCH}:
-        check = valid_switch_source if source == SWITCH_BRANCH else valid_contract_source
-        parents = graph(repo, "show", "-s", "--format=%P", head).stdout.split()
-        if len(parents) != 1 or not check(repo, parents[0], head, target):
-            raise MDFError("专用切换 PR 与目标不匹配", code="pull_state_changed")
-    elif source.startswith("codex/"):
-        match = re.fullmatch(r"codex/sync/" + re.escape(target) + r"-([a-f0-9]{40})-([a-f0-9]{40})", source)
-        if not match or not path(repo, match[1], head):
+    special = source in {SWITCH_BRANCH, CONTRACT_BRANCH}
+    sync = None
+    if source.startswith("codex/") and not special:
+        sync = re.fullmatch(r"codex/sync/" + re.escape(target) + r"-([a-f0-9]{40})-([a-f0-9]{40})", source)
+        if not sync:
             raise MDFError("内部 source 不符", code="stage_branch")
-    if source.startswith(("qa/", "dev/", "codex/backmerge/", "support/", "pm/rework/")):
+    if source.startswith(("qa/", "dev/", "support/", "pm/rework/")):
         raise MDFError("内部工作分支不能独立续办", code="stage_branch")
-    if source.startswith("fast/") and not commit(repo, head):
-        raise MDFError("无法核实 fast 的交付身份", code="invalid_delivery")
-    kind = branch_details(source, repo=repo, ref=head, policy_ref=tip)["kind"]
-    if kind == "feature":
-        require_feature_identity(repo, source, head)
+    # 完整图已经排除 H。仅终态否定可免读缺失的对象，不能据此认领或更新交付。
+    if reached or pull["state"] == "open" or commit(repo, head):
+        if special:
+            check = valid_switch_source if source == SWITCH_BRANCH else valid_contract_source
+            parents = graph(repo, "show", "-s", "--format=%P", head).stdout.split()
+            if len(parents) != 1 or not check(repo, parents[0], head, target):
+                raise MDFError("专用切换 PR 与目标不匹配", code="pull_state_changed")
+        elif sync and not path(repo, sync[1], head):
+            raise MDFError("内部 source 不符", code="stage_branch")
+        if source.startswith("fast/") and not commit(repo, head):
+            raise MDFError("无法核实 fast 的交付身份", code="invalid_delivery")
+        kind = branch_details(source, repo=repo, ref=head, policy_ref=tip)["kind"]
+        if kind == "feature":
+            require_feature_identity(repo, source, head)
     if not reached and pull["state"] == "merged" and not watch:
         raise MDFError("远端 target 不含本次 PR head", code="head_not_in_target", details={"head": head, "target_tip": tip})
     return dict(source=source, target=target, head=head, head_source=proof, target_tip=tip, pull_id=pull["id"],
