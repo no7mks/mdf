@@ -31,7 +31,7 @@ def preflight(repo, source):
     require_fixed_outcomes(repo, source)
     if kind == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
-        require_source(source)
+        require_source(repo, source)
     if kind == "adhoc":
         from mdf_core.lifecycle.adhoc import completion
         roster = completion(repo, source)
@@ -323,7 +323,7 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     details = branch_details(source, repo=repo)
     if details["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
-        require_source(source)
+        require_source(repo, source)
     from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
     github, trunk = is_github_flow(repo), trunk_branch(repo)
     pm = details["kind"] == "pm"

@@ -21,7 +21,7 @@ def ordinary_adhoc(repo, source, target, base, head):
     if branch_details(source, trunk=trunks[0], repo=repo, ref=head)["kind"] != "adhoc":
         return False
     try:
-        require_source(source)
+        require_source(repo, source)
     except MDFError as exc:
         if exc.code != "stage_branch":
             raise

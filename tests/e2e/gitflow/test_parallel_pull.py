@@ -571,14 +571,31 @@ def test_non_adhoc_uses_original_gate(python_exe, tmp_path, monkeypatch, source)
     merge = git(repo, "rev-parse", "HEAD").stdout.strip()
     git(repo, "push", "origin", source, "develop")
     git(repo, "switch", "master")
+    git(repo, "update-ref", "refs/heads/develop", "master", merge)
+    owner = tmp_path / "repo-worktrees" / source
+    git(repo, "worktree", "add", str(owner), source)
     gate = Gate(repo, source, base, head, merge, tree)
     for module in (pull_finish, pull_watch):
         monkeypatch.setattr(module, "Forge", lambda *_: gate)
         monkeypatch.setattr(module, "origin", lambda *_: gate.identity)
+
+    def state():
+        return (git(repo, "for-each-ref", "refs/heads").stdout, git(remote, "show-ref").stdout,
+                git(repo, "worktree", "list", "--porcelain").stdout)
+
+    before = state()
     for entry in ("pr-watch", "pr", "finish-gitflow"):
+        gate.calls.clear()
         result = mdf(python_exe, entry, "--repo", str(repo), "--source", source, "--pull", "1")
-        assert error_of(result)["error"] == "target_not_integrated"
-    assert not any("/statuses?" in path or path == "graphql" for path in gate.calls)
+        error = error_of(result)
+        if source == "live" and entry != "pr-watch":
+            # 工作区的 trunk 在 source 入口即被拒绝，尚未查询平台。
+            assert error["error"] == "unsupported_branch" and not gate.calls
+        else:
+            assert error["error"] == "target_not_integrated"
+            assert error["details"]["T"] == base and error["details"]["S"] == head
+            assert not any("/statuses?" in path or path == "graphql" for path in gate.calls)
+        assert state() == before and owner.is_dir()
     assert git(remote, "rev-parse", source).stdout.strip() == head
 
 

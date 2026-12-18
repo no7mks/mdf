@@ -212,3 +212,14 @@ def test_empty_commits_can_pass_analyzed_keep_all_noop(repo):
     assert execute(repo.resolve(), body, False, [])['noop']
     assert git(repo, 'rev-parse', 'HEAD').stdout.strip() == tips[-1]
     squash.require_ready(repo)
+
+
+def test_custom_trunk_is_excluded_from_pr_squash(repo):
+    git(repo, 'checkout', '-b', 'stable/2026')
+    manifest = '.mdf/manifest.yaml'
+    commit(repo, manifest, (repo / manifest).read_text() + 'workflow:\n  model: github-flow\n  trunk: stable/2026\n')
+    tip = commit(repo, 'a', 'two')
+    squash.require_ready(repo)
+    with pytest.raises(ValueError, match='当前分支'):
+        execute(repo.resolve(), plan(repo), False, [])
+    assert git(repo, 'rev-parse', 'HEAD').stdout.strip() == tip

@@ -132,7 +132,9 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 
 - 读 `.mdf/modules.yaml`；smart 的 module 集合不得为空，缺失则停止。
 - smart：当前 checkout 须为 branch；无需 `delivery.json`、`objectives.md` 或交付 slug。
-  - 非交付 branch 的结果 `kind: unsupported`；Git、detached HEAD、版本命名或配置错误仍停止。
+  - 按工作区 manifest 分类。常驻分支（含自定义 trunk）返回 `kind: permanent`，不写本分支的交付报告。
+  - 未启用的保留名、qa/dev 角色分支及 backmerge 返回 `kind: unsupported`。
+  - 仅 workflow 无效时按分支名分类。缺 manifest、YAML 损坏、状态非 ready、detached HEAD 或版本命名错误仍停止。
 - named：从 suite shortcut 或 `--suites` 取得 suite 名；固定入口由 modules 解析，
   真 named 按其 testing 文档 frontmatter 解析。名称未知、文档缺失或 command/playbook 均缺失则停止。
 - smart：`--paths` 命中 sourceset（非 ignore）并与 `--module` 合并。

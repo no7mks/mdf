@@ -429,6 +429,12 @@ def _verify_smart(repo, args, *, source=None, fast_scope=None) -> None:
     report_path = None
     if getattr(args, "report_file", None):
         report_path = safe(repo, args.report_file)
+        if kind == "permanent" and report_path.name == "verification-report.json":
+            # 同时保护分支原名与按普通分支名生成的材料目录。
+            root = repo / "changes/unreleased"
+            folders = {branch, branch_details(branch)["slug"]}
+            if report_path.resolve().parent in {root / folder for folder in folders if folder}:
+                raise MDFError("常驻分支不能写本分支的交付报告", code="invalid_arguments")
         if kind == "fast":
             if not report_path.is_relative_to(repo / ".mdf/reports"):
                 raise MDFError("快车道验证报告须位于 .mdf/reports/", code="invalid_arguments")

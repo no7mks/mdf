@@ -110,7 +110,7 @@ def command_status(args):
     if args.slug is not None and (not args.slug or slugify(args.slug) != args.slug):
         raise MDFError("材料 slug 必须为 kebab slug", code="invalid_slug")
     branch = git(repo, "branch", "--show-current").stdout.strip()
-    from mdf_core.lifecycle.adhoc_context import material, require_source
+    from mdf_core.lifecycle.adhoc_context import material
     source = getattr(args, "source", None) or branch
     if not source and args.slug:
         root = safe(repo, repo / "changes/unreleased" / args.slug)
@@ -122,7 +122,6 @@ def command_status(args):
             source = read_frontmatter(safe(repo, root / "CHANGE.md"))[0].get("source_branch")
     if not source:
         raise MDFError("adhoc-status 需要当前 adhoc 或上下文已知的 --slug / --source", code="invalid_slug")
-    require_source(source)
     root, ledger = material(repo, source, args.slug)
     if not ledger:
         from mdf_core.lifecycle.adhoc_finish import status

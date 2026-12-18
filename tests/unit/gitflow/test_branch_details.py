@@ -42,3 +42,52 @@ def test_release_branches_require_stable_semver(name):
     with pytest.raises(MDFError) as error:
         gitutil.branch_details(name)
     assert error.value.code == "bad_release_branch"
+
+
+@pytest.mark.parametrize(("workflow", "active"), [
+    ("", {"master", "develop", "planning"}),
+    ("workflow:\n  model: github-flow", {"master"}),
+    ("workflow:\n  model: github-flow\n  trunk: main", {"main"}),
+    ("workflow:\n  model: github-flow\n  trunk: stable/2026", {"stable/2026"}),
+    ("workflow:\n  model: gitflow\n  trunk: prod", {"prod", "develop", "planning"}),
+])
+def test_workflow_permanent_and_inactive_names(tmp_path, workflow, active):
+    gitutil, _ = core()
+    repo = copy_fixture(tmp_path)
+    with (repo / ".mdf/manifest.yaml").open("a") as manifest:
+        manifest.write(workflow + "\n")
+    for name in active | {"main", "master", "develop", "planning"}:
+        kind = "permanent" if name in active else "unsupported"
+        assert gitutil.branch_details(name, repo=repo) == {
+            "name": name, "kind": kind, "slug": "", "version": None, "supported": False,
+        }
+    assert gitutil.branch_details("scratch", repo=repo)["kind"] == "adhoc"
+
+
+def test_trunk_alone_never_infers_model_or_overrides_prefixes(tmp_path):
+    gitutil, error = core()
+    repo = copy_fixture(tmp_path)
+    for name in ("prod", "develop", "planning", "master"):
+        result = gitutil.branch_details(name, "prod", repo=repo)
+        assert result["kind"] == "unsupported" and not result["supported"]
+    for name, kind in (("support/1.2", "support"), ("pm/setup", "pm"), ("release/1.3.0", "release"), ("feature/x", "feature")):
+        assert gitutil.branch_details(name, name, repo=repo)["kind"] == kind
+    with pytest.raises(error) as caught:
+        gitutil.branch_details("release/1.3", "release/1.3", repo=repo)
+    assert caught.value.code == "bad_release_branch"
+
+
+def test_policy_ref_is_independent_of_candidate_and_worktree(tmp_path):
+    gitutil, _ = core()
+    from mdf_core.inspection.fast_lane import eligible_source
+    repo = copy_fixture(tmp_path)
+    with (repo / ".mdf/manifest.yaml").open("a") as manifest:
+        manifest.write("workflow:\n  model: github-flow\n  trunk: prod\n")
+    init_git(repo)
+    policy = git(repo, "rev-parse", "HEAD").stdout.strip()
+    replace(repo / ".mdf/manifest.yaml", "model: github-flow\n  trunk: prod", "model: gitflow\n  trunk: other")
+    git(repo, "commit", "-am", "test: 切换候选配置")
+    assert not eligible_source(repo, "prod", "HEAD", policy)
+    assert eligible_source(repo, "other", "HEAD", policy)
+    assert gitutil.branch_details("develop", repo=repo, ref="HEAD", policy_ref=policy)["kind"] == "unsupported"
+    assert gitutil.branch_details("develop", repo=repo, ref=policy)["kind"] == "permanent"
