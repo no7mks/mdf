@@ -112,7 +112,8 @@ def finish_cleanup(repo, plan):
     if plan["record_mode"] == "ledgerless":
         if published_head(repo, plan["version"], expected_oid=plan["tag_oid"]) != plan["release_head"]:
             raise MDFError("发布记录与 final tag 不符", code="tag_conflict")
-    pr_source = plan["settings"]["mode"] == "pr" and not plan.get("release_line", "").startswith("support/")
+    support = plan["record_mode"] == "ledgerless" and plan["release_line"].startswith("support/")
+    pr_source = plan["settings"]["mode"] == "pr" and not support
     if pr_source != bool(state.get("pull_id")):
         raise MDFError("清理记录与交付通道不一致", code="reconcile_state_changed")
     if state.get("pull_id") and (state["source"] != plan["source"] or state["target"] != (plan.get("target") or plan.get("release_line"))):
