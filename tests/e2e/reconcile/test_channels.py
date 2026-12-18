@@ -23,17 +23,21 @@ def platform_for(repo, tmp_path, monkeypatch):
     return platform
 
 
+def check_comments(work, platform):
+    from mdf_core.lifecycle.pull_watch import watch
+    source = platform.pulls[0]["source"]
+    platform.comments = [{"version": "first", "body": "普通评论"}, {"version": "second", "body": "已核实"}]
+    pending = watch(work, source, platform, [], False)
+    assert pending["status"] == "comments_updated"
+    assert pending["comments"] == platform.comments
+    platform.comments[1] = {"version": "edited", "body": "已补充验收说明"}
+    edited = watch(work, source, platform, [], False, handled_comments=["first", "second"])
+    assert edited["comments"] == [platform.comments[1]]
+
+
 def finish_after_comments(python_exe, work, platform, evidence):
     args = ("finish", "--yolo", "--evidence-file", str(evidence))
-    platform.comments = [{"version": "first", "body": "普通评论"}, {"version": "second", "body": "已核实"}]
-    pending = error_of(call(python_exe, work, *args))
-    assert pending["error"] == "reconcile_ci_pending" and pending["details"]["status"] == "comments_updated"
-    assert pending["details"]["comments"] == platform.comments
-    handled = [arg for comment in pending["details"]["comments"] for arg in ("--handled-comment", comment["version"])]
-    platform.comments[1] = {"version": "edited", "body": "已补充验收说明"}
-    edited = error_of(call(python_exe, work, *args, *handled))
-    assert edited["details"]["comments"] == [platform.comments[1]]
-    return payload(call(python_exe, work, *args, *handled, "--handled-comment", "edited"))["result"]
+    return payload(call(python_exe, work, *args))["result"]
 
 
 @pytest.mark.parametrize("github", [False, True])
@@ -55,6 +59,7 @@ def test_post_hoc_channel_full_matrix(python_exe, tmp_path, monkeypatch, github,
     if pr:
         assert not result["completed"] and platform.pulls[0]["target"] == "master"
         source_head = platform.pulls[0]["head"]
+        check_comments(work, platform)
         merged = platform.merge(1, tmp_path)
         git(repo, "fetch", "origin")
         from mdf_core.inspection.push_audit import audit

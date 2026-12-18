@@ -10,7 +10,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Prepare | 脚本 | 核发布来源，从远端 trunk 创建或恢复 pm worktree，提取本版记录 | tag、merge、版本与返回路径 | 2 | 保留现场，续办缺失阶段 |
 | 2 | Check | 约束 | 核精确 diff、历史与链接，完成记录校验和审查 | 本版 changes、CHANGELOG 与报告 | 3 | 修复并复验 |
-| 3 | PR | 约束 | 委托 pr，watch 原 PR、修复反馈，直到 merged 且关联 CI 收尾通过 | PR 身份、Git merge 与 CI | 4 | 等待或返工后回 2 |
+| 3 | PR | 约束 | 委托 pr，watch 原 PR、修复反馈，直到远端 trunk 包含已核实的 H | PR 身份与远端历史 | 4 | 等待或返工后回 2 |
 | 4 | Finish | 约束 | 清理 pm 分支与 worktree，核同步结果 | 平台与远端 trunk 内容 | hotfix close-out | 保留现场续办 |
 
 ## 身份与执行目录
@@ -48,7 +48,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" sync-changelog --repo "$HOTFIX_ROOT" --source
 - 默认 CI 对该保留前缀核验固定干净 checkout、trunk policy、精确材料与路径，输出 `changelog-sync.json`。
 
 - 在返回的 pm worktree 用 `pr --repo <pm 路径>`；不运行 trunk-pr，不使用普通 pm rework。
-- 用同一 source 和 PR ID 执行 pr-watch，等待 review、CI 与平台 merge。
+- 用同一 source 和 PR ID 执行 pr-watch。仅在 H 未达且 PR 仍 open 时处理 review 与 CI。
 - 可修反馈在 pm worktree 处理；合回 trunk 用 no-ff merge，保留其他版本条目。
 - 发布材料是固定事实；修复同步遗漏、冲突或检查问题，不重写 final tag 中的内容。
   反馈要求修改发布事实或代码时报告范围冲突，不夹带修改。
@@ -57,9 +57,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" sync-changelog --repo "$HOTFIX_ROOT" --source
 
 ## 完成与清理
 
-1. pr-watch 确认 merged 且关联 CI 收尾通过，再运行 pr 核验实际合并。
-2. 本地 trunk 若有无关脏文件或未共享提交则保留现场；pm 清理以远端合入证据为准，不强制更新 trunk。
-   对 pm source 调用 `finish-gitflow --repo <pm 路径> --source <pm source>`。
+1. pr-watch 返回 merged 后，运行 pr 确认本次交付。
+2. 对 pm source 调用 `finish-gitflow --repo <pm 路径> --source <pm source>`。
+   先核实际双亲 M 和记录范围。本地 trunk 有脏文件或无法安全快进时，保留现场，暂不清理。
 3. 按 [工作区清理](close-out.md#工作区清理) 核验并删除 pm 临时 worktree；不结束父流程。
 4. 从原 hotfix 路径运行：
 
@@ -67,6 +67,5 @@ python3 "$MDF_ROOT/scripts/mdf.py" sync-changelog --repo "$HOTFIX_ROOT" --source
 python3 "$MDF_ROOT/scripts/mdf.py" sync-changelog --repo "$HOTFIX_ROOT" --source "$HOTFIX_SOURCE" --version "$VERSION" --complete
 ```
 
-- CLI 核验平台 merged、精确记录范围、远端 trunk 内容与清理结果，记录完成后返回 close-out。
-- `--complete` 的调用前提是 Agent 已核验关联 CI；平台 merged 本身不代表 CI 完成。
+- CLI 复核原 PR 身份、远端 trunk 上的 H 和 M、精确记录范围、发布材料与清理结果，通过后才写完成记录。
 - 返回原 hotfix 的 close-out，最终核验并清理其分支与 worktree。

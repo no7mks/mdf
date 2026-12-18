@@ -38,7 +38,8 @@ def publish(repo, state, version, *, source_cleaned):
     merged = state["merge_commit"]
     # 调用方刚完成远端 merge 核验，复用同一轮 fetch 的 refs。
     if is_github_flow(repo):
-        if not ancestor(repo, state["release_head"], f"refs/remotes/origin/{state['target']}"):
+        from mdf_core.lifecycle.pull_history import contains
+        if not contains(repo, state["release_head"], sha(repo, f"refs/remotes/origin/{state['target']}")):
             raise MDFError("release_head 不在目标远端历史中，不创建 tag", code="release_head_unreachable")
         if state["source"].startswith(("release/", "hotfix/")):
             from mdf_core.lifecycle.release_publish import published_head
@@ -118,7 +119,8 @@ def backmerge(repo, state, label, *, source_cleaned=False, published_version=Non
     head = sha(work, "HEAD")
     back["head"] = head
     result = git(work, "push", "--no-follow-tags", "origin", f"{head}:refs/heads/develop", check=False)
-    git(repo, "fetch", "origin", "--prune")
+    from mdf_core.lifecycle.pull_history import refresh
+    refresh(repo, "develop")
     if ancestor(repo, merged, remote) and ancestor(repo, head, remote):
         sync_local(repo, "develop", integrate_develop=True)
         return True

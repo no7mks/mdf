@@ -5,13 +5,13 @@ import re
 
 from mdf_core.foundation.waiting import file_lock
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.integrations.forge import Forge, origin
-from mdf_core.lifecycle.parallel_pull import ParallelPull, check_anchor, diagnosis
+from mdf_core.integrations.forge import Forge, origin, require_same
+from mdf_core.lifecycle.pull_history import inspect_pull, refresh, require_merge, contains
 from mdf_core.lifecycle.roster import resolve_roster, role_branches
 from mdf_core.workspace.gitutil import (
     branch_details, current_branch, ensure_clean, git_in_progress_head, primary_worktree, sibling_worktree, worktree_map,
 )
-from mdf_core.workspace.merge_policy import ancestor, git, local_head, sha
+from mdf_core.workspace.merge_policy import git, local_head, sha
 from mdf_core.workspace.pm import require_pm_diff, require_pm_merge, rework_branch
 
 
@@ -32,7 +32,6 @@ def preflight(repo, source):
     if kind == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
         require_source(repo, source)
-    if kind == "adhoc":
         from mdf_core.lifecycle.adhoc import completion
         roster = completion(repo, source)
     else:
@@ -47,48 +46,13 @@ def preflight(repo, source):
     ensure_clean(repo)
 
 
-def merge_facts(repo, pull, source, target):
-    merged = pull["merge_commit"]
-    audit = {"pull_id": pull["id"], "source": source, "target": target, "M": merged, "T": None, "S": None, "tree_m": None}
-    if not isinstance(merged, str) or not re.fullmatch("[0-9a-f]{40}", merged):
-        return audit, []
-    result = git(repo, "show", "-s", "--format=%T %P", merged, check=False)
-    if result.returncode:
-        return audit, []
-    tree, *parents = result.stdout.split()
-    audit.update(tree_m=tree, T=parents[0] if parents else None, S=parents[1] if len(parents) >= 2 else None)
-    return audit, parents
-
-
-def verified_merge(repo, pull, source, target, head, parallel=None):
-    audit, parents = merge_facts(repo, pull, source, target)
-    merged = audit["M"]
-    try:
-        confirm_pull(pull, source, target, head)
-        if pull["state"] != "merged" or len(parents) != 2 or parents[1] != head:
-            raise MDFError("PR/MR 必须保留源提交并使用双亲 merge commit", code="invalid_pull_merge")
-        remote = f"refs/remotes/origin/{target}"
-        if merged not in git(repo, "rev-list", "--first-parent", remote).stdout.split():
-            raise MDFError("merge commit 不在目标远端第一父链", code="pull_state_changed")
-        if not source.startswith(("pm/", "codex/sync/")):
-            if not ancestor(repo, parents[0], head):
-                if parallel is None:
-                    raise MDFError("实际 PR merge 的 target 未先合回工作分支并验收", code="target_not_integrated")
-                parallel.verify(repo, pull, audit)
-            elif git(repo, "diff", "--quiet", head, merged, check=False).returncode:
-                raise MDFError("实际 PR merge 含已验收 source 之外的内容", code="invalid_pull_merge")
-        return merged
-    except MDFError as exc:
-        raise diagnosis(exc, audit) from exc
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        raise diagnosis(MDFError("合并证据缺失或无效", code="forge_invalid_response"), audit) from exc
-
-
-def sync_local(repo, branch, *, integrate_develop=False):
+def sync_local(repo, branch, *, integrate_develop=False, tip=None):
     """默认同名 ff；close-out 可将远端集成到本地 develop，保留未共享工作。"""
     remote = f"refs/remotes/origin/{branch}"
     target = f"refs/heads/{branch}"
     remote_head = sha(repo, remote)
+    if tip and tip != remote_head:
+        raise MDFError("同步前远端 target 已变化", code="pull_state_changed")
     occupant = worktree_map(repo).get(branch)
     if occupant:
         ensure_clean(occupant)
@@ -100,9 +64,9 @@ def sync_local(repo, branch, *, integrate_develop=False):
     if local_head == remote_head:
         return
     if integrate_develop and branch == "develop":
-        if ancestor(repo, remote_head, local_head):
+        if contains(repo, remote_head, local_head):
             return
-        if not ancestor(repo, local_head, remote_head):
+        if not contains(repo, local_head, remote_head):
             if occupant is None:
                 occupant = sibling_worktree(repo, branch)
                 occupant.parent.mkdir(parents=True, exist_ok=True)
@@ -116,11 +80,11 @@ def sync_local(repo, branch, *, integrate_develop=False):
                                details={"worktree": str(occupant), "base": local_head,
                                         "remote_head": remote_head, "error": result.stderr.strip()})
             return
-    if not ancestor(repo, local_head, remote_head):
+    if not contains(repo, local_head, remote_head):
         raise MDFError(f"本地 {branch} 与远端分歧，保留现场", code="upstream_diverged")
     if occupant:
         ensure_clean(occupant)
-        git(occupant, "merge", "--ff-only", remote)
+        git(occupant, "merge", "--ff-only", remote_head)
     else:
         git(repo, "update-ref", target, remote_head, local_head)
 
@@ -132,14 +96,17 @@ def remote_source_head(repo, source):
         return None
     if len(rows) != 1 or len(rows[0].split()) != 2 or rows[0].split()[1] != ref:
         raise MDFError("远端 source 查询结果不明确，保留现场", code="remote_cleanup_uncertain")
-    return rows[0].split()[0]
+    value = rows[0].split()[0]
+    if not re.fullmatch("[0-9a-f]{40}", value):
+        raise MDFError("远端 source 结果无效", code="remote_cleanup_uncertain")
+    return value
 
 
 def cleanup_remote(repo, source, head):
     """源提交须与平台已合并的 head 一致，删除时使用精确 lease。"""
     remote = remote_source_head(repo, source)
     if remote is None:
-        return
+        return False
     if remote != head:
         raise MDFError("远端 source 已变化，保留分支", code="pull_state_changed")
     ref = f"refs/heads/{source}"
@@ -151,6 +118,7 @@ def cleanup_remote(repo, source, head):
     if remaining is not None:
         raise MDFError("远端 source 删除未确认，保留现场", code="remote_cleanup_uncertain",
                        details={"error": result.stderr.strip()})
+    return True
 
 
 def cleanup(repo, state):
@@ -159,19 +127,21 @@ def cleanup(repo, state):
     occupant = worktree_map(repo).get(source)
     if occupant is not None:
         ensure_clean(occupant)
-        if sha(repo, source) != state["head"]:
+        if local_head(repo, source) != state["head"]:
             raise MDFError("源分支已变化，不能清理", code="pull_state_changed")
         git(occupant, "checkout", "--detach", state["head"])
         state["retained_worktree"] = str(occupant)
+        state.setdefault("completed_actions", []).append("detached")
     present = git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{source}", check=False)
     if not present.returncode:
-        if sha(repo, source) != state["head"]:
+        if local_head(repo, source) != state["head"]:
             raise MDFError("源分支已变化，不能删除", code="pull_state_changed")
         if source in worktree_map(repo):
             raise MDFError("源分支已被其他 worktree 占用，保留现场", code="pull_state_changed")
         deleted = git(primary, "update-ref", "-d", f"refs/heads/{source}", state["head"], check=False)
         if deleted.returncode:
             raise MDFError("源分支删除时已变化或被锁定，保留现场", code="pull_state_changed")
+        state.setdefault("completed_actions", []).append("local_deleted")
     remaining = git(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{source}", check=False)
     if remaining.returncode == 0:
         raise MDFError("源分支已被重新创建，保留 ref 和配置", code="pull_state_changed")
@@ -222,35 +192,36 @@ def require_feature_identity(repo, source, ref):
         raise MDFError("feature 交付身份不匹配", code="invalid_delivery")
 
 
-def pull_mismatch(repo, pull, source, target):
-    error = MDFError("PR/MR 与交付的编号、来源或目标不符", code="pull_state_changed")
-    if pull["state"] == "merged":
-        audit, _ = merge_facts(repo, pull, source, target)
-        return diagnosis(error, audit)
-    return error
-
-
 def lookup_pull(repo, forge, source, *, number=None):
     from mdf_core.workspace.workflow_policy import target_for
     head = local_head(repo, source)
-    if number is not None and number <= 0:
+    if number is not None and (type(number) is not int or number <= 0):
         raise MDFError("--pull 需要正整数 ID", code="invalid_arguments")
     if number is not None:
         pull = forge.get(number)
         if pull["id"] != number or pull["source"] != source:
-            raise pull_mismatch(repo, pull, source, pull["target"])
+            raise MDFError("PR 身份不匹配", code="pull_state_changed")
     else:
-        details = branch_details(source, repo=repo)
+        details = branch_details(source)
         exact = head if details["kind"] == "hotfix" and details["version"] is None else None
         pull = forge.find(source, None, head=exact)
     if pull is None:
         return None, target_for(repo, source) if head is not None else None
-    ref = pull["head"] if pull["state"] == "merged" else head
-    if branch_details(source, repo=repo)["kind"] == "feature":
-        require_feature_identity(repo, source, ref)
-    target = target_for(repo, source, ref=ref)
+    ref = pull["head"]
+    from mdf_core.workspace.workflow_switch import SWITCH_BRANCH
+    from mdf_core.workspace.contract_switch import CONTRACT_BRANCH
+    if source in {SWITCH_BRANCH, CONTRACT_BRANCH}:
+        # 变更请求的目标由 H 处的专用切换契约复核，不能从当前工作区推断。
+        target = pull["target"]
+    elif source.startswith("codex/sync/"):
+        from mdf_core.workspace.workflow_policy import sync_trunks
+        target = pull["target"]
+        if target not in sync_trunks(repo) or target == "planning":
+            raise MDFError("sync 目标不属于当前计划", code="pull_state_changed")
+    else:
+        target = target_for(repo, source, ref=ref)
     if pull["source"] != source or pull["target"] != target:
-        raise pull_mismatch(repo, pull, source, target)
+        raise MDFError("PR 的 source 或 target 不符", code="pull_state_changed")
     return pull, target
 
 
@@ -267,14 +238,14 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
     if pull and fixed_head and head != pull["head"]:
         raise MDFError("PR 已创建后 release_head 变化", code="release_head_changed",
                        details={"release_head": pull["head"], "head": head})
-    if pull and not ancestor(repo, pull["head"], head):
+    if pull and not contains(repo, pull["head"], head):
         raise MDFError("源分支历史已改写", code="pull_state_changed")
     remote = f"refs/remotes/origin/{target}"
-    if pull is None and ancestor(repo, head, remote):
+    if pull is None and contains(repo, head, sha(repo, remote)):
         raise MDFError("没有未合入提交；不创建 PR 或删除分支", code="no_pending_commits")
     if fast_candidate is not None:
         if (head != fast_candidate["head"] or sha(repo, remote) != fast_candidate["policy_ref"]
-                or not ancestor(repo, remote, head)):
+                or not contains(repo, sha(repo, remote), head)):
             raise MDFError("快车道验收后 source 或 target 已变化", code="pull_state_changed")
     elif pm:
         require_pm_diff(repo, remote, head, source)
@@ -286,7 +257,7 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
             from mdf_core.lifecycle.target_integration import require_integrated
             accepted = require_integrated(repo, source, target)
             head = accepted["head"]
-        elif not ancestor(repo, remote, head):
+        elif not contains(repo, sha(repo, remote), head):
             raise MDFError("在工作分支合回最新 target 并增量验收", code="integration_required")
     require_ready(repo, source)
     if not pm and fast_candidate is None and (pull is None or head != pull["head"]):
@@ -297,8 +268,17 @@ def submit(repo, forge, source, target, pull, *, pm, fixed_head, fast_candidate=
     remote_head = remote_source_head(repo, source)
     if pull and remote_head is None:
         raise MDFError("未合并 PR/MR 的远端 source 不存在", code="pull_state_changed")
-    if remote_head and (not ancestor(repo, remote_head, head) or (pull and not ancestor(repo, pull["head"], remote_head))):
+    if remote_head and (not contains(repo, remote_head, head) or (pull and not contains(repo, pull["head"], remote_head))):
         raise MDFError("远端 source 与待提交历史不符", code="pull_state_changed")
+    if pull:
+        fresh = forge.get(pull["id"])
+        require_same(pull, fresh)
+        before = sha(repo, remote)
+        proof = inspect_pull(repo, fresh, source, target)
+        if proof["delivery_succeeded"] or fresh["state"] != "open":
+            return fresh
+        if before != proof["target_tip"]:
+            raise MDFError("推送前目标变化，请重新集成", code="pull_state_changed")
     git(repo, "push", "--no-follow-tags", "origin", f"{head}:refs/heads/{source}")
     if pull is None:
         pull = forge.create(source, target, f"chore(delivery): 合入 {source}",
@@ -320,122 +300,195 @@ def retained_owner(repo, source, head, *, work=None):
 
 
 def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_candidate=None):
-    details = branch_details(source, repo=repo)
-    if details["kind"] == "adhoc":
-        from mdf_core.lifecycle.adhoc_context import require_source
-        require_source(repo, source)
     from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
-    github, trunk = is_github_flow(repo), trunk_branch(repo)
-    pm = details["kind"] == "pm"
-    if source.startswith("pm/rework/"):
-        raise MDFError("pm PR 须使用原 source ref", code="unsupported_branch")
     from mdf_core.workspace.changelog_sync import sync_version
-    sync_pm = pm and sync_version(source)
     from mdf_core.workspace.reconcile_channel import is_reconcile
-    reconcile_pm = pm and is_reconcile(source)
-    if sync_pm and phase == "pr" and local_head(repo, source):
-        ensure_clean(worktree_map(repo).get(source) or repo)
-    if pm and not sync_pm and not reconcile_pm:
-        if repo != primary_worktree(repo) or current_branch(repo) != trunk or source in worktree_map(repo):
-            raise MDFError("pm 的 PR 与 close-out 须在主 trunk worktree 执行", code="not_on_trunk")
-        if local_head(repo, rework_branch(source)) is not None:
-            raise MDFError("先完成 pm finish-rework，再续办原 PR", code="pm_rework_pending")
-    forge = Forge(repo, origin(repo, settings["provider"]))
-    git(repo, "fetch", "origin", "--prune")
+    from mdf_core.lifecycle.pull_cleanup import check_site, materials
+    from mdf_core.lifecycle.release_publish import require_published_source, published_head
+    from mdf_core.lifecycle.pull_publish import backmerge
+    github, trunk = is_github_flow(repo), trunk_branch(repo)
+    dedicated = source.startswith("codex/")
+    if source.startswith(("pm/rework/", "dev/", "qa/")) or (dedicated and phase != "pr"):
+        raise MDFError("内部通道不能独立收口", code="unsupported_branch")
+    identity = origin(repo, settings["provider"])
+    forge = Forge(repo, identity)
     pull, target = lookup_pull(repo, forge, source, number=number)
-    if phase == "close-out" and (pull is None or pull["state"] != "merged"):
-        raise MDFError("PR/MR 尚未 merged；由 pr intent 继续推进", code="pr_not_merged")
-    publishes = details["kind"] in {"release", "hotfix"} and (github or target == trunk)
-    if pull is None or pull["state"] == "open":
-        if target is None:
-            raise MDFError("源分支不存在，也未发现对应 PR/MR", code="missing_branch")
-        if details["kind"] == "fast" and fast_candidate is None:
-            raise MDFError("请在源 worktree 执行 fast-lane finish 完成验收并提交 PR", code="fast_lane_required")
-        pull = submit(repo, forge, source, target, pull, pm=pm, fixed_head=False, fast_candidate=fast_candidate)
-    owner = worktree_map(repo).get(source) or retained_owner(repo, source, pull["head"])
-    state = {"source": source, "target": target, "head": pull["head"],
-             "retained_worktree": str(owner) if owner is not None else None}
-    status = "waiting_for_merge" if pull["state"] == "open" else "closed_without_merge"
-    if pull["state"] == "merged":
-        git(repo, "fetch", "--no-tags", "--refmap=", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
-        parallel = ParallelPull(forge) if settings["provider"] == "github" and fast_candidate is None else None
-        merged = verified_merge(repo, pull, source, target, state["head"], parallel)
-        advanced = parallel and parallel.snapshot
-        check_source(repo, state)
-        if pm:
-            require_pm_merge(repo, f"{merged}^1", state["head"], merged, source)
-        if phase == "pr":
-            emit({"ok": True, "operation": "pr", "mode": "pr", "source": source,
-                  "completed": True, "status": "merged", "pull_request": pull,
-                  "merge_commit": merged, "next_intent": "publish" if publishes and not github else "close-out"})
+    if not target:
+        raise MDFError("缺少对应 PR/MR", code="pr_not_merged" if phase == "close-out" else "missing_branch")
+    proof = inspect_pull(repo, pull, source, target, recovery=phase == "close-out") if pull else None
+    if proof and not proof["delivery_succeeded"] and pull["state"] == "closed":
+        if phase == "close-out":
+            raise MDFError("PR/MR 尚未合入", code="pr_not_merged")
+        emit({**proof, "ok": True, "operation": "pr", "mode": "pr", "completed": False,
+              "status": "closed_without_merge", "pull_request": pull, "remote_deleted": False, "pushed": False})
+        return
+    details = branch_details(source, repo=repo, ref=pull["head"] if pull else None, policy_ref=proof["target_tip"] if proof else None)
+    kind = details["kind"]
+    pm = kind == "pm"
+    sync_pm = pm and sync_version(source)
+    reconcile_pm = pm and is_reconcile(source)
+    publishes = kind in {"release", "hotfix"} and (github or target == trunk)
+
+    def pm_site():
+        if pm and not sync_pm and not reconcile_pm:
+            if repo != primary_worktree(repo) or current_branch(repo) != trunk or source in worktree_map(repo):
+                raise MDFError("pm 的 PR 与 close-out 须在主 trunk worktree 执行", code="not_on_trunk")
+            if local_head(repo, rework_branch(source)) is not None:
+                raise MDFError("先完成 pm finish-rework，再续办原 PR", code="pm_rework_pending")
+
+    if not proof or not proof["delivery_succeeded"]:
+        if dedicated:
+            raise MDFError("内部通道由原流程准备与提交", code="unsupported_branch")
+        if phase == "close-out":
+            raise MDFError("PR/MR 尚未合入", code="pr_not_merged")
+        if not pull or pull["state"] == "open":
+            ensure_clean(repo)
+            pm_site()
+            if sync_pm:
+                ensure_clean(worktree_map(repo).get(source) or repo)
+            if not pull:
+                refresh(repo, target)
+            if kind == "fast" and fast_candidate is None:
+                raise MDFError("请先完成 fast-lane finish", code="fast_lane_required")
+            pull = submit(repo, forge, source, target, pull, pm=pm, fixed_head=False, fast_candidate=fast_candidate)
+            proof = inspect_pull(repo, pull, source, target)
+        if not proof["delivery_succeeded"]:
+            status = "waiting_for_merge" if pull["state"] == "open" else "closed_without_merge"
+            emit({"ok": True, "operation": "pr", "mode": "pr", "source": source, "completed": False,
+                  "status": status, "pull_request": pull, "merge_commit": None, "remote_deleted": False, "pushed": True})
             return
-        state["merge_commit"] = merged
-        remote_head = remote_source_head(repo, source)
-        local = local_head(repo, source)
-        if remote_head is not None and (remote_head != state["head"] or (local is None and not advanced)):
-            error = MDFError("远端 source 的归属或 SHA 与本次交付不符，保留现场", code="pull_state_changed")
-            raise diagnosis(error, advanced["candidate"]) if advanced else error
-        if details["kind"] == "adhoc" and (local is not None or advanced):
-            from mdf_core.lifecycle.adhoc_context import material
-            owner = worktree_map(repo).get(source)
-            if advanced and owner is None:
-                owner = retained_owner(repo, source, state["head"])
-            if owner is not None:
-                _, ledger = material(owner, source)
-                if not ledger:
-                    from mdf_core.lifecycle.adhoc import completion
-                    completion(owner, source)
-        if sync_pm:
-            occupant = worktree_map(repo).get(target)
-            local = local_head(repo, target)
-            dirty = occupant and git(occupant, "status", "--porcelain").stdout
-            if not dirty and (local is None or ancestor(repo, local, f"refs/remotes/origin/{target}")):
-                sync_local(repo, target)
-        else:
-            for branch in ([trunk, "develop"] if publishes and not github else [target]):
-                occupant = worktree_map(repo).get(branch)
-                if occupant:
-                    ensure_clean(occupant)
-            sync_local(repo, target, integrate_develop=True)
-        ready = True
+    head, tip, merged = proof["head"], proof["target_tip"], proof["merge_commit"]
+    if phase == "pr":
+        emit({**proof, "ok": True, "operation": "pr", "mode": "pr", "completed": True, "pull_request": pull,
+              "preserve_new_work": local_head(repo, source) not in (None, head),
+              "next_intent": "publish" if publishes and not github else "close-out"})
+        return
+    state = {**proof, "completed": False, "completed_actions": [], "retained_worktree": None,
+             "remaining_actions": ["sync", "remote_cleanup", "local_cleanup"], "repo_id": pull["repo_id"]}
+    if proof["head_source"] == "platform" and kind not in {"pm", "feature", "bugfix", "release", "hotfix"}:
+        from mdf_core.lifecycle.pull_history import missing_anchor
+        missing_anchor(repo, source)
+    actions = state["completed_actions"]
+    stage = "preflight"
+
+    def recheck(*, deleted=False):
+        nonlocal pull
+        fresh = forge.get(pull["id"])
+        require_same(pull, fresh)
+        auto_closed = deleted and pull["state"] == "open" and fresh["state"] == "closed"
+        changed = fresh["state"] != pull["state"] or fresh.get("merge_commit") != pull.get("merge_commit")
+        if refresh(repo, target) != tip or (changed and not auto_closed):
+            raise MDFError("远端目标或 PR 状态变化，请重新核验", code="pull_state_changed")
+        if origin(repo, settings["provider"]) != identity:
+            raise MDFError("origin 已改变", code="pull_state_changed")
+        if check_site(repo, state, kind):
+            raise MDFError("清理期间 source 锚点消失", code="pull_state_changed")
+        if auto_closed:
+            if state["remote_exists"] or not contains(repo, head, tip):
+                raise MDFError("删除后无法确认原交付", code="pull_state_changed")
+            pull = fresh
+            state["platform_state"] = fresh["state"]
+
+    try:
+        pm_site()
+        done = check_site(repo, state, kind)
+        if sync_pm and before_cleanup is not None and not state["local_exists"] and state["remote_exists"]:
+            raise MDFError("补账分支已在本地清理，远端 source 重新出现", code="pull_state_changed")
+        if not state["local_exists"] and not state["remote_exists"] and state["retained_worktree"]:
+            config = git(repo, "config", "--local", "--get-regexp", rf"^branch\.{re.escape(source)}\.", check=False)
+            if config.returncode not in (0, 1):
+                raise MDFError("无法核对剩余分支配置", code="command_failed")
+            done = config.returncode == 1
+        if before_cleanup is not None:
+            from mdf_core.reconciliation.finish import check_clean
+            check_clean(repo, state)
+        if pm:
+            stage = "pm_audit"
+            require_merge(repo, state)
+            require_pm_merge(repo, f"{merged}^1", head, merged, source)
+        if kind in {"adhoc", "fast"}:
+            stage = "materials"
+            materials(repo, state)
+        version = details["version"]
         if publishes:
-            from mdf_core.lifecycle.pull_publish import publish
-            if details["kind"] == "hotfix" and details["version"] is None:
+            stage = "publish"
+            if version is None:
                 from mdf_core.lifecycle.hotfix_version import source_version
-                details["version"] = source_version(repo, source, ref=state["head"])
-            if github:
-                state["release_head"] = state["head"]
-                if details["kind"] in {"release", "hotfix"}:
-                    from mdf_core.lifecycle.release_publish import require_published_source
-                    state["release_head"] = require_published_source(repo, details["version"], state["release_head"], source=source)
-            ready = publish(repo, state, details["version"], source_cleaned=remote_head is None and local is None)
-        if ready and reconcile_pm and not github:
-            from mdf_core.lifecycle.pull_publish import backmerge
-            ready = backmerge(repo, state, source.removeprefix("pm/"), source_cleaned=remote_head is None and local is None)
-            if ready and state.get("backmerge"):
-                from mdf_core.lifecycle.publish import remote_contains_merge
-                back = state["backmerge"]
-                if not remote_contains_merge(repo, "develop", back["head"]):
-                    raise MDFError("回合工作区包含未共享提交，保留回合与 source", code="backmerge_pending", details=back)
-        if ready:
+                version = source_version(repo, source, ref=head)
+            endpoint = require_published_source(repo, version, head, source=source) if github else require_merge(repo, state, release=True)
+            if published_head(repo, version) != endpoint:
+                raise MDFError("final tag 与发布 commit 不符", code="tag_conflict")
+            state["tag"] = f"v{version}"
+        back = not github and (publishes or reconcile_pm)
+        targets = [target] + (["develop"] if back else [])
+        stage = "sync"
+        for branch in targets:
+            if work := worktree_map(repo).get(branch):
+                ensure_clean(work)
+        if back:
+            stage = "backmerge"
+            from mdf_core.lifecycle.publish import find_merge
+            dev_tip = refresh(repo, "develop")
+            label = source.removeprefix("pm/") if reconcile_pm else version
+            branch = "codex/backmerge/" + label
+            owner = worktree_map(repo).get(branch)
+            if owner and owner != sibling_worktree(repo, branch):
+                raise MDFError("回合 worktree 与预期路径不符", code="pull_state_changed")
+            if not state["remote_exists"] and not state["local_exists"] and not find_merge(repo, dev_tip, merged):
+                raise MDFError("source 已清理，远端 develop 缺少回合证据", code="pull_state_changed")
+            if done and not contains(repo, merged, sha(repo, "refs/heads/develop")):
+                raise MDFError("仍需回合", code="backmerge_pending")
+        if done:
+            if not contains(repo, merged if pm or (publishes and not github) else head, sha(repo, f"refs/heads/{target}")):
+                raise MDFError("本地目标缺少合入证据", code="pull_state_changed")
+            if before_cleanup is not None:
+                # refs 已清理，reconcile 在移除保留的 worktree 前仍需保存复核结果。
+                before_cleanup(repo, dict(state, completed=True, remaining_actions=[]))
+        else:
+            stage = "sync"
+            recheck()
+            before = local_head(repo, target)
+            sync_local(repo, target, integrate_develop=True, tip=tip)
+            if before != local_head(repo, target):
+                actions.append("synced")
+            state["remaining_actions"].remove("sync")
+            if back:
+                stage = "backmerge"
+                recheck()
+                require_merge(repo, state, release=publishes)
+                ready = backmerge(repo, state, label, published_version=version if publishes else None)
+                if not ready:
+                    emit({"ok": True, "operation": "finish-gitflow", "mode": "pr", "completed": False,
+                          "status": "pending_backmerge" if reconcile_pm else "published_pending_backmerge",
+                          "backmerge": state.get("backmerge"), "tag": state.get("tag"), "merge_commit": merged,
+                          "pull_request": pull, "source": source, "remote_deleted": False, "delivery": state})
+                    return
+                if reconcile_pm and state.get("backmerge") and not contains(repo, state["backmerge"]["head"], refresh(repo, "develop")):
+                    raise MDFError("回合存在未共享提交", code="backmerge_pending")
+            stage = "remote_cleanup"
+            recheck()
             if before_cleanup is not None:
                 before_cleanup(repo, state)
-            try:
-                if advanced:
-                    check_anchor(repo, source, state["head"])
-                cleanup_remote(repo, source, state["head"])
-                cleanup(repo, state)
-            except MDFError as exc:
-                if advanced:
-                    raise diagnosis(exc, advanced["candidate"]) from exc
-                raise
-            status = "completed"
-        else:
-            status = "pending_backmerge" if reconcile_pm else "published_pending_backmerge"
-    completed = status == "completed"
-    emit({"ok": True, "operation": "pr" if phase == "pr" else "finish-gitflow", "mode": "pr", "source": source,
-          "completed": completed, "status": status, "pull_request": pull,
-          "merge_commit": state.get("merge_commit"), "backmerge": state.get("backmerge"),
-          "tag": state.get("tag"), "targets": [target] + (["develop"] if target == trunk and not github else []),
-          "remote_deleted": completed, "deleted": source if completed else None, "pushed": True,
+            state["remote_exists"] = None
+            if cleanup_remote(repo, source, head):
+                actions.append("remote_deleted")
+            state["remote_exists"] = False
+            state["remaining_actions"].remove("remote_cleanup")
+            stage = "local_cleanup"
+            recheck(deleted="remote_deleted" in actions)
+            if state["remote_exists"]:
+                raise MDFError("远端 source 已重建", code="pull_state_changed")
+            cleanup(repo, state)
+            state["local_exists"] = False
+    except MDFError as exc:
+        if pm and proof["head_source"] == "platform" and stage in {"preflight", "pm_audit"}:
+            state["delivery_succeeded"] = None
+        if exc.code == "missing_source_anchor":
+            raise
+        raise MDFError(str(exc), code=exc.code, details={**state, "blocked_stage": stage, "cause": exc.details}) from exc
+    state.update(remaining_actions=[], completed=True)
+    emit({"ok": True, "operation": "finish-gitflow", "mode": "pr", "source": source, "delivery": state,
+          "completed": True, "status": "completed", "pull_request": pull, "completed_actions": actions,
+          "merge_commit": merged, "backmerge": state.get("backmerge"), "tag": state.get("tag"), "targets": targets,
+          "remote_deleted": True, "remote_exists": False, "local_exists": False, "deleted": source, "pushed": True,
           "retained_worktree": state["retained_worktree"], "primary_worktree": str(primary_worktree(repo))})

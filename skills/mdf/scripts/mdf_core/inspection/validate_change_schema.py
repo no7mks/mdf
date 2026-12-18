@@ -23,10 +23,11 @@ def validate_change_file(
     expected_slug: str,
     root: bool = False,
     integration_source=_integration_source,
+    frozen=None,
 ) -> None:
     rel = relative(repo, path)
     try:
-        metadata, body = read_frontmatter(path)
+        metadata, body = frozen or read_frontmatter(path)
     except MDFError as exc:
         add_finding(findings, "change.frontmatter", str(exc), rel)
         return

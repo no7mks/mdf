@@ -2,7 +2,7 @@
 import json
 import pytest
 
-from mdf_test_support import git, payload
+from mdf_test_support import git, mdf, payload
 from support_reconcile import repository, change, prepare, spec_file, apply, call, proof
 from support_github_flow import error_of
 from test_channels import platform_for
@@ -41,12 +41,7 @@ def test_pr_cleanup_resumes_when_source_deletion_interrupts(python_exe, tmp_path
     assert not work.exists()
 
 
-@pytest.mark.parametrize("advance_trunk", [False, True])
-def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe, tmp_path, monkeypatch, advance_trunk):
-    from mdf_core.lifecycle import pull_finish
-    from mdf_core.foundation.errors import MDFError
-    from mdf_core.reconciliation.context import state_path
-    from support_delivery import commit
+def support_sync_pr(python_exe, tmp_path, monkeypatch):
     repo = repository(tmp_path, pr=True, remote=True)
     git(repo, "branch", "support/1.2", "v1.2.0")
     git(repo, "push", "origin", "support/1.2")
@@ -64,6 +59,65 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
     evidence = tmp_path / "evidence.json"
     evidence.write_text(json.dumps(proof(repo)))
     payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))
+    return repo, platform, evidence
+
+
+@pytest.mark.parametrize("site", ["retained", "removed", "recreated"])
+def test_support_sync_after_separate_pm_cleanup(python_exe, tmp_path, monkeypatch, site):
+    from mdf_core.reconciliation.context import state_path
+    from mdf_core.workspace.gitutil import sibling_worktree
+    from mdf_core.workspace.changelog_sync import state_path as sync_path
+    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch)
+    merged = platform.merge(1, tmp_path)
+    pull = platform.get(1)
+    source = pull["source"]
+    assert source == "pm/patch-record-1.2.1"
+    work = sibling_worktree(repo, source)
+    closed = payload(mdf(python_exe, "finish-gitflow", "--repo", str(work)))
+    assert closed["completed"] and closed["retained_worktree"] == str(work)
+    assert not closed["remote_exists"] and not closed["local_exists"]
+    if site == "removed":
+        git(repo, "worktree", "remove", str(work))
+    assert "sync_cleanup" not in json.loads(state_path(repo).read_text())
+    refs = git(platform.remote, "show-ref").stdout
+    if site == "recreated":
+        from mdf_core.reconciliation import finish
+        original = finish.cleanup_state
+        ref = "refs/heads/" + source
+        git(platform.remote, "update-ref", ref, pull["head"], "0" * 40)
+        blocked = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
+        assert error_of(blocked)["error"] == "pull_state_changed"
+        assert git(platform.remote, "rev-parse", ref).stdout.strip() == pull["head"] and work.exists()
+        git(platform.remote, "update-ref", "-d", ref, pull["head"])
+
+        def recreate(at, state):
+            assert state["source"] == source and state["completed"] and not state["completed_actions"]
+            git(platform.remote, "update-ref", ref, pull["head"], "0" * 40)
+            original(at, state)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(finish, "cleanup_state", recreate)
+            blocked = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
+        assert error_of(blocked)["error"] == "pull_state_changed"
+        assert git(platform.remote, "rev-parse", ref).stdout.strip() == pull["head"]
+        assert work.exists() and not json.loads(sync_path(repo, "1.2.1").read_text()).get("completed")
+        git(platform.remote, "update-ref", "-d", ref, pull["head"])
+    done = payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))["result"]
+    assert done["completed"] and not work.exists()
+    record = json.loads(sync_path(repo, "1.2.1").read_text())
+    assert record["completed"] and record["pull"] == pull["id"] and record["merge_commit"] == merged
+    assert payload(call(python_exe, repo, "finish", "--source", "hotfix/1.2.1", "--yolo"))["result"]["already_completed"]
+    assert len(platform.pulls) == 1 and git(platform.remote, "show-ref").stdout == refs
+    assert not git(repo, "for-each-ref", "refs/heads/" + source).stdout
+
+
+@pytest.mark.parametrize("advance_trunk", [False, True])
+def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe, tmp_path, monkeypatch, advance_trunk):
+    from mdf_core.lifecycle import pull_finish
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.reconciliation.context import state_path
+    from support_delivery import commit
+    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch)
     if advance_trunk:
         peer = tmp_path / "peer"
         git(tmp_path, "clone", str(tmp_path / "origin.git"), str(peer))

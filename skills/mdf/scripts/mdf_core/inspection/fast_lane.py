@@ -74,7 +74,10 @@ def eligible_source(repo, source, head, policy):
         if parts[2] == default:
             return False
         if parts[-1] == "delivery.json":
-            record = json.loads(blob(repo, head, path))
+            try:
+                record = json.loads(blob(repo, head, path))
+            except ValueError as exc:
+                raise MDFError("交付记录损坏", code="invalid_delivery") from exc
             if not isinstance(record, dict) or record.get("branch") == source:
                 return False
         if parts[-1] == "CHANGE.md" and metadata(blob(repo, head, path))[0].get("source_branch") == source:

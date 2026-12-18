@@ -40,8 +40,8 @@
 ## 工作流（唯一执行契约）
 
 走 pr 的交付按 PR 恢复优先规则执行。按 [PR 的恢复路由](pr.md) 只读核已锁定 source 的 Git 和平台状态及返工备注。
-命中时未 merged 恢复父 pr，已 merged 且关联 CI 收尾通过才续办 close-out。
-merged 但关联 CI 未收尾或缺少证据时先恢复 pr；先应用仍在协调的 deliver 边界。
+命中时以固定 H 从新鲜远端 target 可达为准。未达恢复父 pr，已达按 workflow 续办 publish 或 close-out。
+先应用仍在协调的 deliver 边界。
 不先调用普通身份检查，不因 detached 或 source 已删除而另选任务。
 
 adhoc 按 `references/adhoc.md` 的续办条款替代普通主线选型，一次只完成一个阶段。
@@ -70,7 +70,7 @@ adhoc 按 `references/adhoc.md` 的续办条款替代普通主线选型，一次
 清单止于 consolidate，github-flow release 还包含 publish。前置全勾后按 `delivery route` 选择下一阶段。走 pr 的交付还须核对 [PR 恢复状态](pr.md#恢复路由与返工上下文)。
 support hotfix 合入后，以原分支与版本从主 worktree 调用 `delivery route --source <原分支> --version <version>`。
 该路由返回 publish 时，执行 [发布](publish.md)；返回 completed 时报告完成。
-走 pr 的交付在选择 close-out 前须按 [PR 轮询](pr.md#当前调用内轮询) 确认关联 CI 收尾通过。
+走 pr 的交付按 [PR](pr.md) 核实原交付身份与合入。
 已完成收口须有 finish-gitflow 的实际完成证据，不以 checklist 全勾跳过续办。
 
 ### 在途流程识别

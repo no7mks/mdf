@@ -121,9 +121,11 @@ def test_sync_cleanup_preserves_unrelated_trunk_work(python_exe, tmp_path, monke
     squash_pending(pm)
     payload(mdf(python_exe, "pr", "--repo", str(pm)))
     platform.merge(1, tmp_path)
-    payload(mdf(python_exe, "finish-gitflow", "--repo", str(pm)))
-    git(work, "worktree", "remove", str(pm))
-    payload(mdf(python_exe, "sync-changelog", "--repo", str(work), "--complete"))
+    blocked = error_of(mdf(python_exe, "finish-gitflow", "--repo", str(pm)))
+    assert blocked["error"] == ("dirty_worktree" if dirty else "upstream_diverged")
+    assert blocked["details"]["status"] == "merged" and not blocked["details"]["completed_actions"]
+    assert git(pm, "branch", "--show-current").stdout.strip() == prepared["source"]
+    assert git(remote, "rev-parse", prepared["source"]).stdout == git(pm, "rev-parse", "HEAD").stdout
     assert git(repo, "rev-parse", "HEAD").stdout == original
     assert (repo / "local-only.txt").read_text() == "无关工作\n"
 

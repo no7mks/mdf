@@ -42,7 +42,8 @@ def require_published_source(repo, version, ref, *, source):
     head = published_head(repo, version, expected_oid=record.get("tag_oid"))
     if head != record["head"]:
         raise MDFError("final tag 与本轮固定发布 commit 不符", code="tag_conflict")
-    if not ancestor(repo, head, ref):
+    from mdf_core.lifecycle.pull_history import contains
+    if not contains(repo, head, sha(repo, ref)):
         raise MDFError("源分支不包含已发布 commit", code="release_head_changed")
     return head
 
@@ -215,18 +216,31 @@ def publish_gitflow(repo, source, *, number=None):
     version = details["version"]
     settings = configured(repo)
     if settings["mode"] == "pr":
-        from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull, verified_merge
+        from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull
+        from mdf_core.lifecycle.pull_cleanup import check_site
+        from mdf_core.lifecycle.pull_history import inspect_pull, require_merge
         forge = Forge(repo, origin(repo, settings["provider"]))
-        git(repo, "fetch", "origin", "--prune")
         pull, target = lookup_pull(repo, forge, source, number=number)
-        if pull is None or pull["state"] != "merged":
+        proof = inspect_pull(repo, pull, source, target) if pull else None
+        if not proof or not proof["delivery_succeeded"]:
             raise MDFError("先完成 PR merge 再发布", code="pr_not_merged")
-        if version is None:
-            from mdf_core.lifecycle.hotfix_version import source_version
-            version = source_version(repo, source, ref=pull["head"])
-        from mdf_core.lifecycle.pull_finish import check_source
-        check_source(repo, {"source": source, "head": pull["head"]})
-        merged = verified_merge(repo, pull, source, target, pull["head"])
+        try:
+            check_site(repo, proof, details["kind"])
+            merged = require_merge(repo, proof, release=True)
+            if version is None:
+                from mdf_core.lifecycle.hotfix_version import source_version
+                version = source_version(repo, source, ref=pull["head"])
+            ref = f"refs/tags/v{version}"
+            if git(repo, "show-ref", "--verify", "--quiet", ref, check=False).returncode and git(repo, "ls-remote", "--refs", "origin", ref).stdout:
+                raise MDFError("远端已存在 final tag，请先取回并核对后重试", code="tag_conflict")
+            tag_release(repo, proof, version)
+            if published_head(repo, version) != merged:
+                raise MDFError("发布 tag 不匹配", code="tag_conflict")
+        except MDFError as exc:
+            raise MDFError(str(exc), code=exc.code, details={**proof, "completed": False, "blocked_stage": "publish",
+                           "completed_actions": ["created_tag"] if proof.get("created_tag") else [],
+                           "remaining_actions": ["publish", "close-out"], "cause": exc.details}) from exc
+        return {"completed": True, "tag": f"v{version}", "release_head": merged, "next_intent": "close-out", "delivery": proof}
     else:
         from mdf_core.lifecycle.delivery_state import read_json
         from mdf_core.lifecycle.publish import merge_record_path

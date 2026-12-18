@@ -98,7 +98,7 @@ objectives 须与模式对应的固定顺序一致且没有缺项；不符则报
 无上述未完成记录时核对 start 已勾；未勾或人工工作勾选来源不明时停止并询问。
 人工工作未勾时返回用户交接，不委托开发，也不自动勾选。
 人工工作已勾后，先核 PR 与实际收口状态，再按以下阶段表选择；各项前置必须已勾。
-PR mode 前置全勾后进入 pr 的 Prepare 或恢复阶段；合并核验与关联 CI 收尾通过后进入 close-out。
+PR mode 前置全勾后进入 pr 的 Prepare 或恢复阶段。确认远端 target 包含已核实的 H 后进入 close-out。
 
 | 阶段 | 委托 intent | 完成证据 |
 | --- | --- | --- |
@@ -107,7 +107,7 @@ PR mode 前置全勾后进入 pr 的 Prepare 或恢复阶段；合并核验与�
 | verify smoke | `references/verify.md`，branch scope | 通过的 branch 报告、必要增量复审、勾选与提交 |
 | fact update | 先可选 hook，再 `references/fact-update.md` | 适用补审补测、事实同步、内部审阅、勾选与提交 |
 | incremental-integration | `references/incremental-integration.md` | 增量改动文件的补检（无增量直通）、勾选与提交 |
-| pr（仅 PR mode） | `references/pr.md` | 实际 merged、合并核验与关联 CI 收尾通过 |
+| pr（仅 PR mode） | `references/pr.md` | 远端 target 包含已核实的 H |
 | close-out | `references/close-out.md` | Change、实际 Gitflow 结果 |
 
 步骤 3 完整读取所选 intent 后执行；不同时委托多个阶段。

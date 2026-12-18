@@ -24,7 +24,7 @@
 
 - feature / bugfix 已完成 catch-up、consolidate 和实际 merge/pr。
 - Gitflow 发布交付和 github-flow release 还须核对已发布 final tag 及本版 CHANGELOG。
-- 走 pr 的交付由 pr 核对实际 merged 并完成关联 CI 收尾，close-out 依据已确认的平台结果续办。
+- 走 pr 的交付按原 PR 身份核验 H 从远端 target 可达后续办。
 - Gitflow 将固定发布 merge commit 回合 develop；回合冲突在独立回合 worktree 验收后续办。
 - github-flow release 核对已发布内容和后续集成提交均进入目标主线。
 - github-flow support hotfix 核对远端 support merge、final tag 与 PR mode 的记录同步完成，再清理 source。

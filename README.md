@@ -80,7 +80,7 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 | `$mdf fact update [<path>...] [--scope branch\|full\|paths]` | 按实现对齐当前事实，再修范围内文档结构；closeout 在 verify branch 之后 |
 | `$mdf dev-pr [<slug>]` | 将 develop 未共享工作移到 adhoc，检查通过后创建 PR |
 | `$mdf trunk-pr [<slug>]` | 接管 github-flow 的本地 trunk 提交，项目记录与已核验的入口维护走 `pm/*`，其余走 `adhoc/*`，再经 PR |
-| `$mdf pr` | PR mode：创建/更新 PR，等待 CI/review 并修复，merged 且关联 CI 收尾通过后完成 Goal |
+| `$mdf pr` | PR mode：创建/更新 PR，等待 CI/review 并修复，H 从新鲜远端 target 可达后完成 Goal |
 | `$mdf catch-up` | 同步远端同名工作分支并增量验收 |
 | `$mdf consolidate` | 收敛交付文档、对象状态和版本材料 |
 | `$mdf reconcile` | 接管无账本发布分支或补齐外部历史发布记录，见 [契约](skills/mdf/references/reconcile.md) |
@@ -212,7 +212,7 @@ fact audit 共用核：`resolve-base → diff → must-cover → stale → uncov
 项目可选 PR/MR 收口：在 manifest 配置 `closeout: {mode: pr, provider: github}`（或 gitlab）。
 交付清单止于 consolidate，github-flow release 还包含 publish；之后按实际 Git 状态续办。
 pr 创建或复用 Goal，持续创建/更新 PR、等待 CI/review 并修复问题。
-实际 merged、合并核验与关联 CI 收尾均通过后完成 pr；Gitflow 发布交付先完成 publish，close-out 再负责适用 backmerge、清理与最终核验。
+核实 H 从新鲜远端 target 可达后完成 pr；Gitflow 发布交付先完成 publish，close-out 再负责适用 backmerge、清理与最终核验。
 完整交付以 close-out 收尾；github-flow support hotfix 在 publish 后、close-out 前完成 PR mode 的 sync-changelog。默认 deliver 推进到最后一个阶段，显式 until 仍生效。
 完整规则见 [PR](skills/mdf/references/pr.md) 与 [合并后续办](skills/mdf/references/pr-close-out.md)。
 

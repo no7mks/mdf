@@ -108,22 +108,20 @@ def test_pr_tracks_origin_and_merge_runs_and_rechecks_before_completion():
         '--origin-run <id>',
         '全部 job 与 step',
         '非 required checks',
-        'PR 已 merged 但关联运行未结束时，保持 Goal active',
-        '目标远端第一父链，随即复查平台状态',
-        '检查证据一致时立即返回 `merged`',
+        'H 可达立即返回 `merged`',
+        '仅 H 未达且 open 时查询 review、CI 与评论',
         'cancelled、timed_out、action_required',
         '合并后的失败不得向已合入的 source 追加提交',
         '平台各查询均完整返回且已确认的关联范围为空时',
     ):
         assert rule in polling
     goal = text.split('### Goal 与持续推进', 1)[1].split('### 提交前远端集成', 1)[0]
-    assert 'CLI 合并核验与关联 CI 收尾均通过' in goal
-    assert '必要但不充分' in goal
+    assert '不等合入后的 CI' in goal
 
 
 @pytest.mark.parametrize('name', ['pr', 'next', 'deliver', 'pr-close-out'])
-def test_merged_recovery_cannot_bypass_ci_completion(name):
-    assert 'merged 但关联 CI 未收尾或缺少证据时先恢复 pr' in workflow(name)
+def test_recovery_uses_fresh_target(name):
+    assert '以固定 H 从新鲜远端 target 可达为准' in workflow(name)
 
 
 def test_pr_mode_default_completion_and_mandatory_unticked_continuation():
@@ -136,7 +134,7 @@ def test_pr_mode_default_completion_and_mandatory_unticked_continuation():
         assert '前置全勾后按 `delivery route` 选择下一阶段' in workflow(name)
     for name in ('manual-feature', 'adhoc'):
         assert '前置全勾后按 [PR 恢复路由]' in workflow(name)
-    assert '实际 merged、合并核验与关联 CI 收尾均通过后，pr 完成' in workflow('pr')
+    assert 'H 可达后，pr 完成' in workflow('pr')
 
 
 def test_pr_repairs_return_to_pr_and_submission_preserves_deliver_boundaries():

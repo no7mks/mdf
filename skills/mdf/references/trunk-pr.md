@@ -47,7 +47,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | Prepare | 脚本 | 按当前 Git 引用保全并对齐 trunk | 原 head、base 与 worktree | 首次2；PR恢复3；清理4；无增量结束 | 保留现场并报告 |
 | 2 | Check | 约束 | 按下表在返回的 worktree 检查 | 实际校验与审查证据 | 3 | 修复并复验 |
-| 3 | Pull request | 约束 | 用返回的 source 委托完整的 [PR 流程](pr.md)，复用同一 PR/MR 轮询与返工 | 平台状态、关联 CI 与合并核验 | 4 | 沿用 pr 等待与返工 |
+| 3 | Pull request | 约束 | 委托 [PR 流程](pr.md)，复用原 PR/MR | 身份与 H 可达性 | 4 | 沿用 pr 等待与返工 |
 | 4 | Finish | 约束 | 委托 close-out，再返回 sync 或报告 | completed 与同步结果 | 返回调用方 | 保留现场并续办 |
 
 ## 接管与路由

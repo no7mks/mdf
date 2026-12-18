@@ -11,22 +11,23 @@
 - `pr --repo <repo> [--source <source>] [--pull <id>]` 创建/更新 PR，返回 waiting_for_merge 或 closed_without_merge。
 - `pr-watch --repo <repo> [--source <source>] [--pull <id>] [--head <sha>]` 查询平台 PR/MR、review 与关联 CI，合并核验时 fetch 目标远端 ref。
   - 返回 `merged`、`closed_without_merge`、`changes_requested`、`ci_failed`、`merge_conflict` 或 `comments_updated`，附平台快照。
-  - `--head` 固定已确认的源 SHA。省略时取初始平台 head，轮询期间变化返回 `pull_state_changed`。
-  - 已核验的 IG 候选评论直接作为证据消费。`comments` 含各作者的其余未处理评论版本，包括正文、作者和链接。
+  - `--head` 固定已确认的完整源 SHA。省略时沿用同一等待中已核实的显式 H，或重核本地来源。
+    仅有平台 head 时可以监控，不能据此确认合入。轮询期间 head 变化返回 `pull_state_changed`。
+  - H 未达且 open 时，comments 返回未处理的评论版本、作者和链接。
     Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
-  - head 变化的错误详情保留 `expected_head`、当前 PR/MR 和评论。等待过程静默，stdout 返回结果。
+  - head 变化立即停止，不混用评论快照。
   - 每次轮询快照写入该次 CLI 日志目录的 `polls.jsonl`。
   - `--timeout` 指定总秒数（默认 3600）。中断续接保留原截止时间，到期返回 `wait_timeout`，用户授权后用 `--renew` 续等。
   - `comments_updated` 暂停等待计时；评论处理后保留关联 CI 证据，继续使用剩余预算。
   - 连续三次查询失败返回 query_failed。恢复记录位于 Git common dir 的 mdf/pr-watch/。
   - `--origin-run <id>` 补充已确认的发起 PR/MR 或执行 merge 的 run/pipeline ID，可重复传入。允许 skipped 或 neutral 时使用 `--allow-skipped`。
   - `--handled-review <id>` 可重复传入已完成返工的 `change_requests` ID。平台 review 状态仍保留在快照。
-  - `merged` 表示通过 Git 合并核验和关联 CI 即时复查。随后用 `pr` 确认交付现场并交接 close-out。
+  - merged 表示已核实的 H 从新鲜远端 target 可达，可交接 publish 或 close-out。
   核验实际 merged 后返回 completed=true、status=merged；Gitflow 发布交付的 next_intent 为 publish，其余为 close-out。
 - `finish-gitflow --repo <repo> [--source <source>] [--pull <id>]` 在 pr 模式支持所有交付 kind 的恢复。
-- [并行 PR 的合并核验](../../../skills/mdf/references/pr.md#并行-pr-的合并核验)使用 GitHub REST 和 GraphQL。
-  - 三入口在本地同步和清理前核验同一候选。单次调用返回 `ci_pending` 或具体缺证原因，只有 `pr-watch` 等待。
-  - 拒绝时 `details` 包含 `pull_id`、`source`、`target`、可得的 `T/S/M`、`tree_m`、`reason` 和人工复核指引。
+- [PR 的合并核验](../../../skills/mdf/references/pr.md#并行-pr-的合并核验)保留平台态，无法证明真实 M 时 merge_commit 为 null。
+  - 缺少独立来源报 missing_source_anchor。平台声称合并但确认 H 未达时报 head_not_in_target。
+  - 后续失败 details 保留合入结果、blocked_stage、completed_actions 与剩余操作。
 - 返回 mode、completed、status、pull_request、merge_commit、backmerge、tag、deleted、remote_deleted 与工作区路径。
 - finish-gitflow 仅续办 merged 后的操作；未 merged 返回 pr_not_merged，不创建/更新 PR。
 - waiting_for_merge、closed_without_merge、published_pending_backmerge 都是各自 operation 的 completed=false。

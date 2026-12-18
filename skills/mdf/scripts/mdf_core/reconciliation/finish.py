@@ -8,7 +8,7 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.yamlutil import read_frontmatter
 from mdf_core.lifecycle.delivery_state import read_json, write_json
 from mdf_core.lifecycle.pull_finish import (
-    Forge, cleanup, cleanup_remote, origin, remote_source_head, sync_local, verified_merge,
+    Forge, cleanup, cleanup_remote, origin, remote_source_head, sync_local,
 )
 from mdf_core.lifecycle.pull_publish import tag_release
 from mdf_core.lifecycle.publish import find_merge, require_remote_merge
@@ -39,7 +39,7 @@ def merge_local(repo, source, target):
     return merged or sha(repo, target)
 
 
-def clean_worktree(repo, state):
+def check_clean(repo, state):
     from mdf_core.lifecycle.pull_finish import retained_owner
     source = state["source"]
     expected = Path(state["worktree"]) if state.get("worktree") else None
@@ -53,17 +53,54 @@ def clean_worktree(repo, state):
         if foreign:
             raise MDFError("临时工作区仍有需保留的 ignored 文件", code="reconcile_cleanup_required",
                            details={"worktree": str(owner), "paths": foreign})
-    cleanup(repo, state)
+    return owner
+
+
+def clean_worktree(repo, state):
+    owner = check_clean(repo, state)
+    if not state.get("completed"):
+        cleanup(repo, state)
     if owner and owner != primary_worktree(repo):
         git(primary_worktree(repo), "worktree", "remove", str(owner))
 
 
-def cleanup_state(repo, state):
-    if state["remote"]:
+def check_cleanup(repo, state):
+    from mdf_core.lifecycle import pull_finish
+    from mdf_core.lifecycle.pull_history import inspect_pull, require_merge
+    from mdf_core.workspace.pm import require_pm_merge
+    from mdf_core.workspace.merge_policy import configured, local_head
+    owner = check_clean(repo, state)
+    source, head = state["source"], state["head"]
+    local = local_head(repo, source)
+    if local not in (None, head):
+        raise MDFError("清理前 source 发生变化", code="pull_state_changed")
+    if state.get("pull_id"):
+        forge = pull_finish.Forge(repo, pull_finish.origin(repo, configured(repo)["provider"]))
+        pull = forge.get(state["pull_id"])
+        proof = inspect_pull(repo, pull, source, state["target"], expected=head, recovery=True)
+        if not proof["delivery_succeeded"] or pull["repo_id"] != state["repo_id"] or proof["merge_commit"] != state["merge_commit"]:
+            raise MDFError("原 PR 身份或历史变化", code="pull_state_changed")
+        remote = remote_source_head(repo, source)
+        if state.get("completed") and (local or remote or (owner and str(owner) != state.get("worktree"))):
+            raise MDFError("已清理的 PR source 或工作区重新出现，保留现场", code="pull_state_changed")
+        if remote not in (None, head) or (remote and not (owner or local)):
+            raise MDFError("清理缺少对应 source", code="pull_state_changed")
+        if source.startswith("pm/"):
+            merged = require_merge(repo, proof)
+            require_pm_merge(repo, f"{merged}^1", head, merged, source)
+        elif not state["target"].startswith("support/"):
+            from mdf_core.workspace.workflow_policy import is_github_flow
+            if not is_github_flow(repo):
+                require_merge(repo, proof, release=True)
+    elif state["remote"]:
         require_remote_merge(repo, state["target"], state["merge_commit"])
     elif not ancestor(repo, state["merge_commit"], state["target"]):
         raise MDFError("本地目标不再包含已合入提交", code="reconcile_state_changed")
-    if state["remote"] and state.get("delete_remote_source", True):
+
+
+def cleanup_state(repo, state):
+    check_cleanup(repo, state)
+    if state["remote"] and not state.get("completed") and state.get("delete_remote_source", True):
         cleanup_remote(repo, state["source"], state["head"])
     clean_worktree(repo, state)
 
@@ -78,6 +115,16 @@ def finish_cleanup(repo, plan):
     if plan["record_mode"] == "ledgerless":
         if published_head(repo, plan["version"], expected_oid=plan["tag_oid"]) != plan["release_head"]:
             raise MDFError("发布记录与 final tag 不符", code="tag_conflict")
+    support = plan["record_mode"] == "ledgerless" and plan["release_line"].startswith("support/")
+    pr_source = plan["settings"]["mode"] == "pr" and not support
+    if pr_source != bool(state.get("pull_id")):
+        raise MDFError("清理记录与交付通道不一致", code="reconcile_state_changed")
+    if state.get("pull_id") and (state["source"] != plan["source"] or state["target"] != (plan.get("target") or plan.get("release_line"))):
+        raise MDFError("清理来源或目标变化", code="reconcile_state_changed")
+    from mdf_core.lifecycle.pull_history import contains
+    if state.get("pull_id") and plan.get("release_head") and plan["workflow"] == "github-flow" and not contains(repo, plan["release_head"], state["head"]):
+        raise MDFError("原 PR 不含固定发布端点", code="release_head_changed")
+    check_cleanup(repo, state)
     back = plan.get("backmerge") or state.get("backmerge")
     if back:
         cleanup_state(repo, {**back, "target": "develop", "merge_commit": back["head"], "remote": True, "delete_remote_source": False})
@@ -103,13 +150,6 @@ def start_cleanup(repo, plan, state):
     return finish_cleanup(repo, plan)
 
 
-def require_ci(repo, forge, source, pull, handled_comments):
-    from mdf_core.lifecycle.pull_watch import watch
-    result = watch(repo, source, forge, [], False, number=pull["id"], expected_head=pull["head"], handled_comments=handled_comments)
-    if result["status"] != "merged":
-        raise MDFError("PR 的 CI/review 尚未完成", code="reconcile_ci_pending", details=result)
-
-
 def finish_records(repo, plan, args):
     from mdf_core.workspace.reconcile_channel import require_history
     source, target = plan["source"], plan["target"]
@@ -127,9 +167,6 @@ def finish_records(repo, plan, args):
         result = captured(_finish, repo, source, plan["settings"], phase="pr", number=None)
         if not result.get("completed"):
             return {**result, "next_intent": "pr-watch"}
-        from mdf_core.lifecycle import pull_finish
-        forge = pull_finish.Forge(repo, pull_finish.origin(repo, plan["settings"]["provider"]))
-        require_ci(repo, forge, source, result["pull_request"], args.handled_comment)
         def journal(at, state):
             save_cleanup(at, plan, {**state, "remote": True})
         closed = captured(_finish, repo, source, plan["settings"], phase="close-out", number=result["pull_request"]["id"], before_cleanup=journal)
@@ -201,7 +238,7 @@ def finish_release(repo, plan, args):
     from mdf_core.reconciliation.validation import require_record
     require_no_ledger(repo, source, version)
     head = sha(repo, "HEAD")
-    if plan.get("merge_commit"):
+    if plan.get("merge_commit") and plan["settings"]["mode"] != "pr":
         from mdf_core.lifecycle.publish import remote_contains_merge
         if remote_contains_merge(repo, target, plan["merge_commit"]):
             parents = git(repo, "show", "-s", "--format=%P", plan["merge_commit"]).stdout.split()
@@ -233,34 +270,48 @@ def finish_release(repo, plan, args):
         target_ref = f"refs/heads/{target}"
     else:
         git(repo, "fetch", "--no-tags", "origin", f"refs/heads/{target}:{target_ref}")
-    existing_merge = find_merge(repo, target_ref, head)
-    if existing_merge:
-        parents = git(repo, "show", "-s", "--format=%P", existing_merge).stdout.split()
-        if not ancestor(repo, parents[0], head) or git(repo, "diff", "--quiet", head, existing_merge, check=False).returncode:
-            raise MDFError("实际合并未保留已验收的目标集成", code="integration_required")
-        target_head = parents[0]
-    else:
-        target_head = integrate_target(repo, plan, head, target_ref)
     use_pr = plan["settings"]["mode"] == "pr" and not support
     if use_pr:
-        from mdf_core.workspace.squash import require_ready
-        require_ready(repo, source)
         from mdf_core.lifecycle import pull_finish
+        from mdf_core.lifecycle.pull_history import inspect_pull, require_merge, refresh
+        from mdf_core.workspace.squash import require_ready
         forge = pull_finish.Forge(repo, pull_finish.origin(repo, plan["settings"]["provider"]))
         pull = forge.find(source, target)
-        remote = remote_source_head(repo, source)
-        if remote and not ancestor(repo, remote, head):
-            raise MDFError("远端 source 已前进", code="catchup_required")
-        if not pull or pull["state"] == "open":
+        delivery = inspect_pull(repo, pull, source, target) if pull else None
+        if not delivery or not delivery["delivery_succeeded"]:
+            if pull and pull["state"] != "open":
+                raise MDFError("PR 已关闭", code="pr_not_merged")
+            integrate_target(repo, plan, head, target_ref)
+            require_ready(repo, source)
+            remote = remote_source_head(repo, source)
+            if remote and not ancestor(repo, remote, head):
+                raise MDFError("远端 source 已前进", code="catchup_required")
             git(repo, "push", "--no-follow-tags", "origin", f"{head}:refs/heads/{source}")
             pull = forge.create(source, target, f"chore(release): 发布 {version}", "经外部 evidence 核验的 reconcile 发布。") if not pull else forge.get(pull["id"])
-        if pull["state"] != "merged":
+            delivery = inspect_pull(repo, pull, source, target, expected=head)
+        if not delivery["delivery_succeeded"]:
             return {"completed": False, "pull_request": pull, "next_intent": "pr-watch"}
-        require_ci(repo, forge, source, pull, args.handled_comment)
-        git(repo, "fetch", "origin", "--prune")
-        merged = verified_merge(repo, pull, source, target, head)
-        sync_local(repo, target)
+        if delivery["head"] != head:
+            raise MDFError("保留已合入之外的提交", code="pull_state_changed", details=delivery)
+        merged = delivery["merge_commit"] if early_publish else require_merge(repo, delivery, release=True)
+        state.update(pull_id=pull["id"], repo_id=pull["repo_id"], target_tip=delivery["target_tip"])
+        check_clean(repo, dict(source=source, head=head))
+        if not early_publish:
+            refresh(repo, "develop")
+        from mdf_core.lifecycle.pull_history import contains
+        from mdf_core.workspace.merge_policy import local_head
+        local = local_head(repo, target)
+        if local and not contains(repo, local, delivery["target_tip"]):
+            raise MDFError("本地目标与远端分歧，保留现场", code="upstream_diverged")
     else:
+        existing_merge = find_merge(repo, target_ref, head)
+        if existing_merge:
+            parents = git(repo, "show", "-s", "--format=%P", existing_merge).stdout.split()
+            if not ancestor(repo, parents[0], head) or git(repo, "diff", "--quiet", head, existing_merge, check=False).returncode:
+                raise MDFError("实际合并未保留已验收的目标集成", code="integration_required")
+            target_head = parents[0]
+        else:
+            target_head = integrate_target(repo, plan, head, target_ref)
         if target_ref.startswith("refs/remotes/") and not existing_merge and not state.get("merge_commit") and ancestor(repo, target, target_head):
             sync_local(repo, target)
         if sha(repo, target) not in {target_head, state.get("merge_commit")} and not existing_merge:
@@ -296,6 +347,8 @@ def finish_release(repo, plan, args):
     if not early_publish:
         # Gitflow 与 support 只给已核验、实际合入的双亲 merge 打 tag。
         publish_candidate(repo, plan, state, merged)
+    if use_pr:
+        sync_local(repo, target, tip=delivery["target_tip"])
     if support:
         from mdf_core.lifecycle.publish import merge_record_path
         write_json(merge_record_path(repo, source, version), {
@@ -305,6 +358,10 @@ def finish_release(repo, plan, args):
         from mdf_core.workspace.changelog_sync import prepare as prepare_sync, trunk_policy, require_synced, complete as complete_sync
         record = {"merge_commit": merged}
         if plan.get("sync_cleanup"):
+            from mdf_core.workspace.changelog_sync import sync_version
+            entry = plan["sync_cleanup"]
+            if not entry.get("pull_id") or sync_version(entry["source"]) != version or entry["target"] != trunk_branch(repo):
+                raise MDFError("记录同步清理身份变化", code="reconcile_state_changed")
             cleanup_state(repo, plan["sync_cleanup"])
             complete_sync(repo, version, record)
             plan = {k: v for k, v in plan.items() if k != "sync_cleanup"}
@@ -316,13 +373,13 @@ def finish_release(repo, plan, args):
                 raise
             sync = prepare_sync(repo, source, version, record, trunk_policy(repo))
             from mdf_core.lifecycle import pull_finish
-            work = Path(sync["worktree"])
             settings = plan["settings"]
-            result = captured(pull_finish._finish, work, sync["source"], settings, phase="pr", number=None)
-            if not result.get("completed"):
-                return {**result, "next_intent": "pr-watch"}
-            forge = pull_finish.Forge(repo, pull_finish.origin(repo, settings["provider"]))
-            require_ci(repo, forge, sync["source"], result["pull_request"], args.handled_comment)
+            work = repo
+            if sync["next_intent"] == "pr":
+                work = Path(sync["worktree"])
+                result = captured(pull_finish._finish, work, sync["source"], settings, phase="pr", number=None)
+                if not result.get("completed"):
+                    return {**result, "next_intent": "pr-watch"}
             def journal(at, sync_state):
                 save_cleanup(at, {**plan, **state}, {**sync_state, "remote": True}, key="sync_cleanup")
             captured(pull_finish._finish, work, sync["source"], settings, phase="close-out", number=None, before_cleanup=journal)
@@ -345,6 +402,7 @@ def finish_release(repo, plan, args):
         elif not ancestor(repo, merged, "develop"):
             merge_local(repo, merged, "develop")
     result = start_cleanup(repo, {**plan, **state}, {
+        **({key: state[key] for key in ("pull_id", "repo_id")} if use_pr else {}),
         "source": source, "head": head, "target": target, "merge_commit": merged, "remote": True,
         "delete_remote_source": state.get("delete_remote_source", True),
     })

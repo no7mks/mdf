@@ -34,7 +34,7 @@ github-flow 的 PR 收口目标是 `workflow.trunk`。
 
 ## 工作流（唯一执行契约）
 
-本页只由 PR mode 的 close-out 调用；pr 已完成实际合并与关联 CI 收尾，不创建 pr Goal。
+本页由 PR mode 的 close-out 调用，不创建 pr Goal。
 读取 `references/common.md`；遵守调用方 until 与既有授权。
 
 | # | 步骤 | 类型 | 做什么 | 证据 | 通过 → | 失败/缺失 → |
@@ -50,14 +50,14 @@ github-flow 的 PR 收口目标是 `workflow.trunk`。
 close-out 只执行合并后的剩余工作，不创建或更新 PR/MR、不等待 CI。
 
 - 未 merged 时不能调用 finish-gitflow；返回 pr 尚未完成，不绕过 objectives 顺序。
-- merged 但关联 CI 未收尾或缺少证据时先恢复 pr，按 [PR 轮询](pr.md#当前调用内轮询) 核验；通过前不发布或清理。
-- 已 merged 后不重做源分支集成、材料、审查或验证；使用平台确认的固定 M。
-  - 无账本 adhoc 可通过已知的 source 及平台 PR 核对原 tip。target 未合回时须满足[并行 PR 的合并核验](pr.md#并行-pr-的合并核验)。
-  - 核规范 Change、平台 source/target/head、双亲 M 与目标远端第一父链，再记录并续办；未 merged 返回 pr。
+- 以固定 H 从新鲜远端 target 可达为准。按 [PR](pr.md) 重新核对原交付身份和合入结果。
+- 合入后不重做源分支集成、审查或验证。删除远端 source 前说明平台可能自动关闭仍 open 的 PR。
+  - 清理前核实 clean 现场、source 等于 H 或绑定的 detached owner、回执和 H 处的材料。
+  - 同步固定 R 后复核，用精确 lease 删除远端 source，回查缺失后再按 H 删除本地 ref。
 - source 已删除、owner detached 或外部删除时，仍从同一 Git common dir 的主 worktree 恢复。
-- `completed=true` 须同时核对 merge_commit、远端目标、remote_deleted=true 与本地 source 删除。
+- `completed=true` 须核对远端目标、remote_deleted=true 与本地 source 删除。普通交付不要求 M。
   owner 存在时核 detached；owner 已外部删除时如实报告，不重建。
-- Gitflow 发布交付核 tag 指向 M 和远端 develop 的回合；github-flow 核已发布 tag 的 commit 是 M 的 ancestor。
+- Gitflow 发布交付核 tag 指向 M 和远端 develop 的回合。github-flow 核已发布 tag 的 commit 从 H 可达。
 - 部分成功只补剩余动作，不重复发布；finish_busy 等持锁调用结束，不删除 lock。
 - github-flow 的本地 trunk 有未共享 commit 时，`finish-gitflow` 返回 `upstream_diverged` 并保留现场。
   通过显式 [trunk-pr](trunk-pr.md) 或已确认的 sync PR 计划保全这些 commit 并对齐本地 trunk。
@@ -102,7 +102,7 @@ gitflow hotfix 同样合回 trunk。
 
 | CLI 动作 | 证据 | 失败/缺失去向 |
 | --- | --- | --- |
-| 核 release/hotfix 平台合并 | 实际 PR target 第一父链中的双亲 M | 停止并保留现场 |
+| 核 Gitflow release/hotfix 合并 | target 第一父链中的真实双亲 M | 保留合入事实并阻塞发布 |
 | 核对前置 publish 的 annotated tag、目标 commit 与正文 | 远端 tag 与发布记录一致 | 续办 publish |
 | Gitflow 在独立 worktree 将 M no-ff 回合 develop | 远端 develop 包含完整回合 HEAD | 步骤 3 处理 backmerge |
 | 清理远端及本地 source，暂留临时目录供核验 | remote_deleted、deleted、owner 状态 | 步骤 3 核对后默认清理临时目录 |

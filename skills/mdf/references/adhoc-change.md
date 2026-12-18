@@ -133,4 +133,4 @@
 - PR 准备完成后返回 pr，沿用其 Goal、等待、返工与实际 merged 判据。
   - 未 merged 不清理；已 merged 的 close-out 只核平台结果并续办，不重跑本页检查。
   - 外部创建并已 merged 的 PR 可由 close-out 接管：绑定已知 source tip，核规范 Change 与平台事实。
-  - 首次接管仍核 source/target/head、双亲 merge commit 及远端第一父链，不能只凭本地包含关系。
+  - 首次接管核 source/target/head 与新鲜远端 target 的可达性，不凭本地包含关系。

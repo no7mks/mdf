@@ -112,14 +112,14 @@ PR mode 前置全勾后按 [PR 恢复路由](pr.md#恢复路由与返工上下�
 
 - 运行 `mdf.py adhoc-status --repo <owner> [--slug <已知slug>]`，回读 `result`。
   - 活跃分支可省略 slug；detached 时必须显式传入，不从目录名或其他任务猜测。
-  - `delivery` 含 work、roster、start_commit；`next_step` 由账本与实际合并记录给出；进入 PR mode 的 close-out 前由外层 intent 核关联 CI。
+  - `delivery` 含 work、roster、start_commit。next_step 结合账本与 Git 历史。
   - CLI 拒绝缺失工作描述、非 solo、绑定对象、design 或越序勾选，具体差异报告后停止。
-- `completed: true` 须同时满足：
+- local 的 `completed: true` 须同时满足：
   - 账本全勾，源分支已删除。
   - owner 已 detached，HEAD 是 develop 的 no-ff merge 非首父。
   - detached owner 须 clean；有本地改动时停止，不将改过的工作描述或账本当成已交付内容。
   - `merge_commit` 是 develop 第一父链中的实际 merge；返回 primary_worktree 供调用方复核。
-  - 账本全勾且仍在源分支时：local 未合并返回 merge、已合并返回 close-out；PR mode 未核验 merged 返回 pr，已核验则 close-out。
+- PR mode 在清单完成或 detached 时刷新远端 target。可达后走 close-out，完成须 clean detached、两端 source 缺失、两端 target 含 H。
 - 状态只读原有材料与 Git，不创建 gate 或新的 workflow 状态文件。
 
 ### 账本与续办
@@ -136,7 +136,7 @@ objectives 的固定七项止于 consolidate，须同序、完整，已勾项形
 | catch-up | 执行 `references/catch-up.md`；同步同名远端并在本步骤内完成增量验收 |
 | consolidate | 执行 `references/consolidate.md`；收敛 Change、事实更新与实际 evidence |
 | merge（仅 local） | 执行 `references/merge.md`；先将 target 合回，完成必要 incremental-integration，再实际 no-ff 合入 |
-| pr（仅 PR mode） | 执行 `references/pr.md`；实际 merged、合并核验与关联 CI 收尾通过后结束 |
+| pr（仅 PR mode） | 执行 `references/pr.md`，确认 H 从远端 target 可达后结束 |
 | close-out | 执行 `references/adhoc-close-out.md`；核验实际 Git 完成证据并清理 |
 
 - 默认从首个未勾项执行到实际收口；有效的已完成项不重复执行。
@@ -148,7 +148,7 @@ objectives 的固定七项止于 consolidate，须同序、完整，已勾项形
   - deliver 委托时先返回其完成核验，再执行公共清理；其他入口在收尾完成后清理。
 - 其他阶段直调在当前项完成或须补前置时回 3；next / deliver 委托则返回调用方，不在本页继续循环。
   - next 本次报告完成项或返工项后结束；deliver 回自己的 Select，依账本再选下一项。
-- 清单全勾后按本页收口规则续办；PR mode 须等合并核验与关联 CI 收尾通过才进入 close-out。
+- 清单全勾后按本页收口规则续办，PR mode 核实合入后进入 close-out。
   - 不凭全勾宣称完成，不因正常 detached 状态重新 start。
 
 ### Smart 与事实

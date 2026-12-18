@@ -61,7 +61,7 @@ def test_pr_target_race_cannot_publish_or_clean_up(python_exe, tmp_path, monkeyp
     commit(peer)
     git(peer, "push")
     platform.merge(1, tmp_path)
-    assert error_of(mdf(python_exe, "pr", "--repo", str(work)))["error"] == "target_not_integrated"
+    assert payload(mdf(python_exe, "pr", "--repo", str(work)))["status"] == "merged"
     assert error_of(mdf(python_exe, "publish", "--repo", str(work)))["error"] == "target_not_integrated"
     assert not git(remote, "for-each-ref", "refs/tags/v1.2.1").stdout
     assert git(remote, "for-each-ref", "refs/heads/release/1.2.1").stdout

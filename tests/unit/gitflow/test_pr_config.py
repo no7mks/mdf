@@ -43,13 +43,13 @@ def test_provider_normalizes_and_rejects_forks(tmp_path, provider):
     if provider == 'github':
         raw = {'number': 1, 'html_url': 'https://internal/team/repo/pull/1', 'state': 'closed',
                'merged_at': 'today', 'merge_commit_sha': 'merge',
-               'head': {'ref': 'feature/x', 'sha': 'head', 'repo': {'full_name': 'team/repo'}},
-               'base': {'ref': 'develop', 'repo': {'full_name': 'team/repo'}}}
+               'head': {'ref': 'feature/x', 'sha': 'a' * 40, 'repo': {'id': 3, 'full_name': 'team/repo'}},
+               'base': {'ref': 'develop', 'repo': {'id': 3, 'full_name': 'team/repo'}}}
         assert forge.normalize(raw)['state'] == 'merged'
         raw['head']['repo']['full_name'] = 'fork/repo'
     else:
         raw = {'iid': 1, 'web_url': 'https://internal/team/repo/-/merge_requests/1', 'state': 'merged',
-               'source_branch': 'feature/x', 'target_branch': 'develop', 'sha': 'head',
+               'source_branch': 'feature/x', 'target_branch': 'develop', 'sha': 'a' * 40,
                'merge_commit_sha': 'merge', 'source_project_id': 1, 'target_project_id': 1}
         assert forge.normalize(raw)['state'] == 'merged'
         raw['source_project_id'] = 2
@@ -85,18 +85,18 @@ def test_find_hotfix_ignores_completed_other_heads_but_keeps_current_pull(monkey
             return {"number": number, "html_url": "https://internal/pull", "merge_commit_sha": "merge",
                     "state": "closed" if status == "merged" else status,
                     "merged_at": "today" if status == "merged" else None,
-                    "head": {"ref": "hotfix/fix-login", "sha": head, "repo": {"full_name": "team/repo"}},
-                    "base": {"ref": "master", "repo": {"full_name": "team/repo"}}}
+                    "head": {"ref": "hotfix/fix-login", "sha": head, "repo": {"id": 3, "full_name": "team/repo"}},
+                    "base": {"ref": "master", "repo": {"id": 3, "full_name": "team/repo"}}}
         return {"iid": number, "web_url": "https://internal/mr", "merge_commit_sha": "merge",
                 "state": "opened" if status == "open" else status,
                 "source_branch": "hotfix/fix-login", "target_branch": "master", "sha": head,
                 "source_project_id": 1, "target_project_id": 1}
 
-    rows = [raw(1, "previous-head", "merged")]
+    rows = [raw(1, "a" * 40, "merged")]
     monkeypatch.setattr(forge, "api", lambda endpoint: rows if "?" in endpoint else rows[int(endpoint.rsplit("/", 1)[1]) - 1])
-    assert forge.find("hotfix/fix-login", "master", head="current-head") is None
-    rows.append(raw(2, "current-head", state))
-    assert forge.find("hotfix/fix-login", "master", head="current-head")["id"] == 2
+    assert forge.find("hotfix/fix-login", "master", head="b" * 40) is None
+    rows.append(raw(2, "b" * 40, state))
+    assert forge.find("hotfix/fix-login", "master", head="b" * 40)["id"] == 2
     with pytest.raises(MDFError, match="多个 PR/MR"):
         forge.find("hotfix/fix-login", "master")
 

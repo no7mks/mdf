@@ -51,7 +51,7 @@ def test_pr_watch_reuses_original_pull_after_repair(python_exe, tmp_path, monkey
 
     platform.pulls[0]["merge_commit"] = git(repo, "rev-parse", "origin/develop^1").stdout.strip()
     invalid = mdf(python_exe, *request)
-    assert invalid.returncode != 0 and "invalid_pull_merge" in invalid.stderr
+    assert payload(invalid)["status"] == "merged" and payload(invalid)["merge_commit"] is None
 
 
 @pytest.mark.parametrize('kind', ['release', 'hotfix'])
@@ -198,7 +198,7 @@ def test_closed_pull_and_changed_merge_never_publish(python_exe, tmp_path, monke
     assert work.is_dir() and git(work, 'branch', '--show-current').stdout.strip() == result['source']
     platform.pulls[0].update(state='merged', merge_commit=git(repo, 'rev-parse', 'master').stdout.strip())
     failed = mdf(python_exe, 'pr', '--repo', str(work))
-    assert failed.returncode != 0 and 'invalid_pull_merge' in failed.stderr
+    assert failed.returncode != 0 and 'head_not_in_target' in failed.stderr
     assert not git(remote, 'for-each-ref', 'refs/tags').stdout
 
 

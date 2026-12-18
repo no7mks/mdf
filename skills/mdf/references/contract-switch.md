@@ -26,7 +26,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 | 大于本机契约 | 错误 `contract_tool_outdated`，提示 `$mdf upgrade` |
 
 - 提交说明是 `chore(mdf): 切换 MDF 契约到 N`。
-- PR mode 使用分支 `codex/contract-switch`。
+- PR mode 使用分支 `codex/contract-switch`。根据固定 head 从新鲜远端 trunk 可达判定合入，仍须独立核对切换内容。
 - 其他模式直接提交到 trunk。不 push。
 
 ## 快速放行
