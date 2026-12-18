@@ -45,6 +45,8 @@ python3 skills/mdf/scripts/mdf.py check --repo /path/to/repository --profile dev
 - `--only` 仅供 dev，逗号分隔 `contract,links,size,prose,overview,evidence`。
 - 每条 finding 保留 `severity` 并提供 `disposition`。覆盖提示和本地产物 symlink 为 advisory。
 - JSON 的 `executed_checks` 与 `skipped_checks` 列出检查组。
+- 四个 profile 的 `branch` 字段均使用 [branch 的分类规则](#branch)。
+  健康项目在常驻分支上仍可返回 `state: ready` 和 `normal_workflows_allowed: true`。
 - entry 允许未初始化目录；采集成功退出 0，准入看 `normal_workflows_allowed`。
 - 其余 Profile 有 blocking finding 退出 2，无阻断退出 0；参数或执行错误退出 1。
 - 运行期间保持工作区稳定。entry、objects、dev 跳过 Git freshness。
@@ -243,8 +245,18 @@ python3 skills/mdf/scripts/mdf.py make-jot-id
 python3 skills/mdf/scripts/mdf.py branch --name feature/service-health
 ```
 
-以 `--name` 解析分支；未提供时从 `--repo` 的当前分支读取。它会输出是否为
-支持的 Gitflow 分支，以及分支类型、slug 或版本等结构化详情。两者均未提供时失败。
+以 `--name` 解析分支，省略时读取 `--repo` 的当前分支。两者均未提供时失败。
+顶层返回 `name`、`kind`、`slug`、`version`、`supported`。其中 `kind` 表示分支角色，
+`supported` 表示能否作为普通交付 source。
+
+- 指定 `--repo` 且工作区 manifest 可解析出有效 workflow 时，常驻分支返回
+  `kind: permanent`、`slug: ""`、`version: null`、`supported: false`。
+  - github-flow 仅启用配置的 trunk。gitflow 还启用 develop、planning。
+  - 省略 workflow 默认 gitflow，两个模型省略 trunk 均默认 master。
+  - 自定义 trunk（如 `stable/2026`）也不归 adhoc，不能走普通交付的 squash、merge 或 close-out。
+- 未启用的 master、main、develop、planning 返回 `unsupported`、`supported: false`。
+  无 `--repo`、缺 manifest 或解析 workflow 失败时只按名称分类，这四个名称均为 `unsupported`。
+- `pm/*`、`support/*` 各自保留 `pm`、`support`。无专用规则的合法普通分支归 adhoc。
 
 ## `semver-check`
 

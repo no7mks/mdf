@@ -103,7 +103,7 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
         raise MDFError("source 与 target 需要唯一 merge-base", code="invalid_review_base")
     merge_base = bases[0]
     publication = backmerge_identity(repo, source, head) if source.startswith("codex/backmerge/") else None
-    details = branch_details(source, repo=repo, ref=head)
+    details = branch_details(source, repo=repo, ref=head, policy_ref=policy_ref)
     integration_head = None
     if publication:
         details = {"supported": True, "kind": "backmerge", "version": publication["version"]}

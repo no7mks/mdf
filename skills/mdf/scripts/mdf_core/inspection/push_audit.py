@@ -128,7 +128,8 @@ def classify(repo, commit, branch, evidence, source_prefix, *, trunk, github):
             from mdf_core.workspace.gitutil import delivery_kind
             source = pull["source"]
             target, head = parents
-            if ordinary_source(source) and (delivery_kind(repo, source, ref=head) == "fast" or eligible_source(repo, source, head, target)):
+            fast = source.startswith("fast/") and delivery_kind(repo, source, ref=head) == "fast"
+            if ordinary_source(source) and (fast or eligible_source(repo, source, head, target)):
                 lane = fast_classify(repo, target, head, source=source)
                 reviewed_tree, landed_tree = git(repo, "rev-parse", f"{head}^{{tree}}", f"{commit}^{{tree}}").stdout.split()
                 if lane["tier"] != "code" or not valid_code_target(repo, target, head, branch) or reviewed_tree != landed_tree:

@@ -19,9 +19,9 @@ from mdf_core.workspace.workflow_policy import trunk_branch
 
 def delivery_of(repo):
     branch = git(repo, "branch", "--show-current").stdout.strip()
-    if not branch_details(branch)["supported"]:
+    if not branch_details(branch, repo=repo)["supported"]:
         return None
-    branch = owner_branch(branch)
+    branch = owner_branch(repo, branch)
     details = branch_details(branch, repo=repo)
     if details["kind"] not in {"feature", "bugfix", "hotfix", "release", "adhoc"}:
         return None

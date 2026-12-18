@@ -8,7 +8,7 @@ from mdf_core.workspace.workflow_policy import integration_branch
 
 
 def status(repo, source, slug=None):
-    require_source(source)
+    require_source(repo, source)
     integ = integration_branch(repo)
     branch = git(repo, "branch", "--show-current").stdout.strip()
     head = sha(repo, "HEAD")
@@ -53,7 +53,7 @@ def finish(repo, source, *, recovering, merging=False):
     from mdf_core.lifecycle.pull_finish import cleanup, retained_owner
     from mdf_core.workspace.gitflow import merge_preserving_checkout
 
-    require_source(source)
+    require_source(repo, source)
     integ = integration_branch(repo)
     trees = worktree_map(repo)
     source_owner = trees.get(source)

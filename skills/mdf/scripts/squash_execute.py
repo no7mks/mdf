@@ -46,7 +46,7 @@ def execute_plan(repo: Path, plan: dict, verify_only: bool, trace: list) -> dict
     start = commit(plan["start_commit"])
     old_tip = commit(plan["old_tip"])
     branch = plan["branch"]
-    details = branch_details(branch)
+    details = branch_details(branch, repo=repo)
     require(git("branch", "--show-current") == branch
             and (branch == "planning"
                  or details["supported"]
@@ -81,7 +81,7 @@ def execute_plan(repo: Path, plan: dict, verify_only: bool, trace: list) -> dict
         squash.record_analysis(repo, branch, result["head"], reason="已按分析计划完成分段 squash", old_tip=old_tip)
         return result
     require(git("rev-parse", "HEAD") == old_tip, "HEAD 已变化，须重新分析计划")
-    if branch_details(branch, repo=repo)["kind"] == "fast":
+    if details["kind"] == "fast":
         from mdf_core.lifecycle.fast_lane_flow import code_result, target_ref
         _, policy = target_ref(repo)
         code_result(repo, branch, policy)

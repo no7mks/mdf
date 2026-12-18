@@ -164,8 +164,12 @@
 **smart**
 
 - 不要求交付分支或交付材料；detached HEAD 返回 `detached_head`。
-- 结果 `branch` 保留原名；master/main/develop/planning 的 `kind` 为 `unsupported`。
-  `pm/*` 的 `kind` 为 `pm`，其他普通分支归 adhoc。
+- `result.branch` 保留原名，`result.kind` 按[工作区分支规则](mdf-cli-inspect.md#branch)分类。
+  - 常驻分支（含自定义 trunk）为 `permanent`，即使工作区 manifest 尚未提交。
+  - 未启用的保留名、qa/dev 角色分支及 backmerge 为 `unsupported`。
+  - 结果不含 `supported`、`slug`、`version`。
+- 常驻分支不创建或覆盖本分支的 `changes/unreleased/<trunk>/verification-report.json`。
+  `--report-file` 指向该文件或分支名规范化后的同名报告时返回 `invalid_arguments`。
 - 须至少一个 `--module` 或可由 `--paths` 推断的 module。
 - 跑涉及 module 的 lint、build、quick；可选 `--test` 追加点名命令。
 - 不写 `verification-report.json`；stdout 返回结果 JSON。

@@ -222,7 +222,7 @@ Change 的 `change_kind: fix` 表示小范围修正，比 feature、bugfix 更�
 
 ## Adhoc
 
-临时工作分支，可涉及代码、测试、文档或配置；feature/bugfix/release/hotfix 与 master/main/develop/planning 外的分支均归此类。
+临时工作分支，可涉及代码、测试、文档或配置；无专用规则的合法普通分支归此类。配置的 trunk 及 master/main/develop/planning 不归此类。
 
 - Agent 自行选相关 slug，从 develop 建立 `adhoc/<slug>` 与独立 worktree，不绑定 PRP。
 - `$mdf adhoc` 的 objectives 为七项：工作、lint、code-review、verify smart、fact audit/update、catch-up、consolidate。

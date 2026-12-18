@@ -24,9 +24,9 @@ def check_worktree(args):
     require_git_root(repo)
     require_git_root(owner)
     owner_name = current_branch(owner)
-    if not branch_details(owner_name)["supported"]:
+    if not branch_details(owner_name, repo=owner)["supported"]:
         raise MDFError("角色与 owner 交付类型不符", code="stage_branch")
-    if args.role != "owner" and owner_branch(owner_name) != owner_name:
+    if args.role != "owner" and owner_branch(owner, owner_name) != owner_name:
         raise MDFError("角色与 owner 交付类型不符", code="stage_branch")
     index = args.index
     if isinstance(index, bool) or not isinstance(index, int) or index < 1:

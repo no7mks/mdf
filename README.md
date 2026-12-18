@@ -368,7 +368,7 @@ python3 -B "$tmp/mdf/skills/mdf/scripts/mdf_launcher.py" upgrade --repo "<项目
 `$mdf adhoc <工作描述>` 从 develop 创建 `adhoc/<slug>` 与独立临时 worktree。
 
 已有普通分支也可直接执行 `$mdf pr` 或 `$mdf close-out`；无账本时按实际成果生成 Change 并收口。
-feature/bugfix/release/hotfix 分支、master/main/develop/planning 与内部角色 workflow 沿用专用规则。
+feature/bugfix/release/hotfix 分支、配置的 trunk、master/main/develop/planning 与内部角色 workflow 沿用专用规则。
 无账本 adhoc 保留真实分支与工作区，不补造 delivery/objectives。
 
 - slug 由 Agent 自定；直接生成七项 objectives，不另确认目标文本或 roster，不绑定 PRP。
