@@ -52,7 +52,7 @@ def seal(body, limit=MAX_PACKET_BYTES):
     return body
 
 
-def shard_packet(repo, ctx, slot):
+def shard_packet(repo, ctx, slot, *, index_dir=None):
     from .dispatch import overhead, reviewer, budget
     plan = ctx['review_plan']
     key = slot['slot_id']
@@ -76,16 +76,21 @@ def shard_packet(repo, ctx, slot):
         body['commit_evidence'] = {k: v for k, v in plan['integration'].items() if k in ('own_commits', 'incoming_commits', 'merges', 'reasons')}
         if plan.get('rule_paths'):
             body['commit_evidence']['rule_paths'] = plan['rule_paths']
-    reserve = max(ctx.get('hub_overhead', {}).get(key, 0), overhead(reviewer(key, plan['round_number']), 'cursor'))
+
+    def reserve():
+        directory = index_dir if 'item_pages' in body else None
+        prompt = reviewer(key, plan['round_number'], index_dir=directory)
+        return max(ctx.get('hub_overhead', {}).get(key, 0), overhead(prompt, 'cursor'))
+
     def oversized():
-        return serialized(dict(body, packet_sha256='0' * 64)) + reserve > MAX_PACKET_BYTES
+        return serialized(dict(body, packet_sha256='0' * 64)) + reserve() > MAX_PACKET_BYTES
 
     if plan['integration'] and oversized():
         packet_files.compact_evidence(body, ctx)
     if oversized() and slot['items']:
         packet_files.compact_items(body, ctx)
     body['packet_sha256'] = digest(body)
-    budget(body, MAX_PACKET_BYTES, reserve)
+    budget(body, MAX_PACKET_BYTES, reserve())
     return body
 
 
@@ -298,6 +303,7 @@ def closing_only(repo, left, head):
 def basis_of(root, record, report, accepted):
     rows = [*report['reviewers'], report['boundary_review']]
     ids = {f['id'] for row in rows for f in row['findings']}
+    require(isinstance(accepted, list) and all(isinstance(key, str) for key in accepted), '采纳 ID 必须为字符串列表')
     require(accepted and len(set(accepted)) == len(accepted) and set(accepted) <= ids, '采纳 ID 缺失、重复或不属于父轮')
     replies = [(p.name, read_json(p), p.stat().st_mtime_ns) for p in sorted((root / 'reports').glob('*.json'))]
     return dict(parent_plan_sha256=record['plan_sha256'], parent_head=record['head'], root_request_sha256=record['root_request_sha256'],
@@ -308,27 +314,28 @@ def accepted_basis(root, record, report):
     file = root / 'repair-basis.json'
     require(file.is_file() and not file.is_symlink(), '缺少裁定依据')
     bound = read_json(file)
-    require(bound == basis_of(root, record, report, bound['accepted']), '裁定与父轮签收不符')
+    require(bound == basis_of(root, record, report, bound.get('accepted')), '裁定与父轮签收不符')
     return bound
 
 
 def repair_paths(plan, report, accepted, moves):
+    from .attestation import edge_paths
     related = set()
-    failed = set()
+    edges = {e['boundary_id']: e for e in plan['boundaries']}
+    accepted = set(accepted)
     for row in [*report['reviewers'], report['boundary_review']]:
         for finding in row['findings']:
             if finding['id'] in accepted:
                 related.add(finding['path'])
                 related.update(a['path'] for a in finding['anchors'] if a['path'])
         for check in row['checks'] if row['id'] == 'boundary' else row['boundary_checks']:
-            if check['result'] == 'finding' and set(accepted).intersection(check['finding_ids']):
-                failed.add(check['boundary_id'])
-    for edge in plan['boundaries']:
-        if edge['boundary_id'] in failed:
-            if edge.get('kind') == 'contract_change':
-                related.add(edge['contract'])
-            elif edge.get('kind') == 'shared_overlap':
-                related.add(edge['source'])
+            if check['result'] != 'finding' or not accepted.intersection(check['finding_ids']):
+                continue
+            edge = edges.get(check['boundary_id'])
+            if edge:
+                require(isinstance(check.get('locations'), list), '失败边缺少定位清单')
+                # 只使用本份已验回执中的精确定位，不能凭模块首文件、同目录或自由文本授权。
+                related.update(edge_paths(edge).intersection(p['path'] for p in check['locations']))
     for mapping in (plan['exact_moves'], moves):
         related.update(new for old, new in mapping.items() if old in related)
     return related

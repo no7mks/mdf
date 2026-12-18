@@ -13,6 +13,24 @@ def properties(data):
     return dict(size=len(data), binary=b'\0' in data[:8000], lines=data.count(b'\n') + int(bool(data) and not data.endswith(b'\n')))
 
 
+def blob_properties(stream, size):
+    remaining = size
+    first = last = b''
+    lines = 0
+    while remaining:
+        chunk = stream.read(min(remaining, 65536))
+        if not chunk:
+            raise MDFError('冻结的 blob 不完整', code='invalid_review_context')
+        if remaining == size:
+            first = chunk[:8000]
+        remaining -= len(chunk)
+        lines += chunk.count(b'\n')
+        last = chunk[-1:]
+    if stream.read(1) != b'\n':
+        raise MDFError('冻结的 blob 不完整', code='invalid_review_context')
+    return dict(size=size, binary=b'\0' in first, lines=lines + int(bool(size) and last != b'\n'))
+
+
 def objects(repo, trees):
     needed = {v['oid'] for entries in trees for v in entries.values() if v['type'] == 'blob'}
     info = {}
@@ -28,10 +46,7 @@ def objects(repo, trees):
                 fields = proc.stdout.readline().split()
                 if len(fields) != 3 or fields[:2] != [oid.encode(), b'blob']:
                     raise MDFError('冻结的 blob 不可读', code='invalid_review_context')
-                raw = proc.stdout.read(int(fields[2]))
-                if len(raw) != int(fields[2]) or proc.stdout.read(1) != b'\n':
-                    raise MDFError('冻结的 blob 不完整', code='invalid_review_context')
-                info[oid] = properties(raw)
+                info[oid] = blob_properties(proc.stdout, int(fields[2]))
             if proc.wait():
                 raise MDFError('无法核实版本', code='invalid_review_context')
     for entries in trees:
@@ -106,9 +121,13 @@ def freeze_versions(repo, left, head, dirty, rows):
                     layers.append(comparison('unstaged' if staged else 'untracked', staged, work, len(layers) + 1))
             if not layers:
                 layers.append(comparison('staged', old, staged, 1))
-        if not dirty and path in rows and rows[path]['is_binary'] and not any(s and s.get('binary') for s in (old, new)):
-            for side in (old, new):
-                if side and side['type'] == 'blob':
+        layers = layers or [comparison('clean', old, new, 1)]
+        if path in rows and rows[path]['is_binary']:
+            # Git -diff 等属性可将无 NUL 的文件标为 binary。不能让某层的 NUL 抹掉另一层的文本义务。
+            sides = [c[key] for c in layers for key in ('before', 'after') if c[key] and c[key]['type'] == 'blob']
+            if not any(side['binary'] for side in sides):
+                for side in sides:
                     side['binary'] = True
-        versions[path] = layers or [comparison('clean', old, new, 1)]
+                layers = [comparison(c['layer'], c['before'], c['after'], c['comparison']) for c in layers]
+        versions[path] = layers
     return versions

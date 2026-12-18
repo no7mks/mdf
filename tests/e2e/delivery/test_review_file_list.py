@@ -229,3 +229,130 @@ def test_replicas_check_contract_and_repair_only_accepted_consumer(python_exe, t
     assert page['expected_boundary_ids'] == [edge['boundary_id']]
     save(repair / 'reports/boundary.json', respond(page))
     assert payload(record(python_exe, repo, run))['result']['recorded']
+
+
+@pytest.mark.parametrize('kind', ['module_dependency', 'cross_shard_move'])
+@pytest.mark.parametrize('bound', [True, False])
+def test_verified_other_endpoint_only(python_exe, tmp_path, kind, bound):
+    from test_incremental_plan import lib_module
+    from support_review import point
+    from test_review_packets import boundary
+    _, repo, ledger = started(python_exe, tmp_path, extra_module=lib_module('default'))
+    data = read(ledger / 'delivery.json')
+    data['roster'].update(reviewers=2, review_strategy='partition')
+    save(ledger / 'delivery.json', data)
+    (repo / 'lib').mkdir()
+    if kind == 'cross_shard_move':
+        (repo / 'src/service.py').rename(repo / 'lib/call.py')
+    else:
+        (repo / 'src/service.py').write_text('service = 1\n')
+        (repo / 'lib/call.py').write_text('call = 1\n')
+    commit(repo)
+    run = tmp_path / 'parent'
+    payload(packet(python_exe, repo, run))
+    saved = read(run / 'plan.json')
+    ctx, _ = prepare_run(repo, run, saved['request'], saved=saved)
+    for key in ('r1', 'r2'):
+        save(run / f'reports/{key}.json', answer(read(run / f'shard-{key}.json')))
+    payload(stage(python_exe, repo, run))
+    page = read(run / 'boundary-packet.json')
+    row = boundary(page)
+    edge = next(e for e in page['boundaries'] if e['kind'] == kind)
+    check = next(c for c in row['checks'] if c['boundary_id'] == edge['boundary_id'])
+    here, other = 'lib/call.py', 'src/service.py'
+    finding = issue(ctx, 'r1-boundary-f1', here, edge=edge['boundary_id'])
+    row['findings'] = [finding]
+    locations = [point(path, ctx['versions'][path][0]) for path in ([here, other] if bound else [here])]
+    check.update(result='finding', finding_ids=[finding['id']], evidence='lib/call.py:1 src/service.py:1', locations=locations)
+    save(run / 'reports/boundary.json', row)
+    adjudicate(python_exe, repo, run, finding['id'])
+    (repo / other).write_text('repaired = True\n')
+    commit(repo)
+    attempted = packet(python_exe, repo, run / 'repair', '--against', saved['head'], '--single-incremental')
+    if bound:
+        payload(attempted)
+    else:
+        assert attempted.returncode and not (run / 'repair').exists()
+
+
+def test_dirty_link_and_snapshot_substitution(python_exe, tmp_path):
+    _, repo, _ = started(python_exe, tmp_path)
+    outside = tmp_path / 'external.py'
+    outside.write_text('not_in_scope = True\n')
+    (repo / 'linked.py').symlink_to(outside)
+    (repo / 'src/service.py').write_text('print(1)\n')
+    root = tmp_path / 'run'
+    payload(packet(python_exe, repo, root))
+    saved = read(root / 'plan.json')
+    ctx, _ = prepare_run(repo, root, saved['request'], saved=saved)
+    slot, = saved['plan']['slots']
+    row = answer(read(root / 'shard-r1.json'))
+    finding = issue(ctx, 'r1-r1-f1', 'linked.py', cause='src/service.py')
+    assert finding['location_kind'] == 'metadata'
+    row['findings'] = [dict(finding, location_kind='text', attributes='')]
+    with pytest.raises(MDFError, match='文本行'):
+        validate_slot(ctx, slot, row)
+    row['findings'] = [finding]
+    save(root / 'reports/r1.json', row)
+    payload(stage(python_exe, repo, root))
+    snapshot = root / 'versions.json'
+    backup = tmp_path / 'backup.json'
+    snapshot.rename(backup)
+    snapshot.symlink_to(backup)
+    assert stage(python_exe, repo, root).returncode
+    assert outside.read_text() == 'not_in_scope = True\n'
+
+
+def test_dirty_binary_attribute_both_layers(python_exe, tmp_path):
+    _, repo, _ = started(python_exe, tmp_path)
+    (repo / '.gitattributes').write_text('src/service.py -diff\n')
+    (repo / 'src/service.py').write_text('staged\n')
+    git(repo, 'add', '.gitattributes', 'src/service.py')
+    (repo / 'src/service.py').write_text('worktree\n')
+    root = tmp_path / 'run'
+    payload(packet(python_exe, repo, root))
+    layers = read(root / 'versions.json')['versions']['src/service.py']
+    assert [c['review_mode'] for c in layers] == ['metadata_only', 'metadata_only']
+
+
+def test_actual_largest_claim_above_minimum(python_exe, tmp_path, monkeypatch):
+    from mdf_core.hub.envelope import assemble
+    from mdf_core.hub.routing import largest_claim, render_envelope
+    from mdf_core.hub.store import MAX_ID_LENGTH
+    from mdf_core.reviewing.capacity import MAX_PACKET_BYTES, serialized
+    from support_hub import replicated, hub, ids, report
+    parent = tmp_path
+    for _ in range(4):
+        parent /= '"' * 135
+    parent.mkdir(parents=True)
+    repo = replicated(parent)
+    run = parent / 'run'
+    payload(packet(python_exe, repo, run))
+    saved = read(run / 'plan.json')
+    ctx, _ = prepare_run(repo, run, saved['request'], saved=saved)
+    reserve = ctx['hub_overhead']['r1']
+    assert reserve > 8192
+    for delta, label in ((1, 'excess'), (-1, 'below'), (0, 'exact')):
+        data = dict(delivery_slug='service-health', round=label, instructions='核对', run_dir=str(run),
+                    **{k: saved[k] for k in ('left', 'head', 'plan_sha256', 'snapshot_digest')})
+        assembled = deepcopy(data)
+        task = assemble(repo, 'code-review', 'reviewer-1', assembled)
+        task.update(task_id='0' * 32, attempt=1)
+        measured = serialized(largest_claim(render_envelope(task, assembled)))
+        data['instructions'] += 'x' * (MAX_PACKET_BYTES + delta - measured)
+        file = tmp_path / 'payload.json'
+        save(file, data)
+        args = ('dispatch', '--kind', 'code-review', '--slot', 'reviewer-1', '--external', 'all', '--payload-file', file)
+        if delta > 0:
+            assert 'review_capacity' in invoke(repo, *args).stderr
+            continue
+        sent = hub(repo, *args)['task']
+        worker = 'x' * MAX_ID_LENGTH
+        grant = hub(repo, 'claim', '--role', 'reviewer', '--worker-id', worker)
+        assert serialized(grant) == MAX_PACKET_BYTES + delta
+        print(reserve, delta, serialized(grant))
+        task = dict(sent, worker_id=worker)
+        rejected = report(repo, task, monkeypatch, body='{"id": 1, "id": 2}')
+        assert 'invalid_review_report' in rejected.stderr and 'Traceback' not in rejected.stderr
+        payload(report(repo, task, monkeypatch, status='failed'))
+        hub(repo, 'release', *ids(sent))

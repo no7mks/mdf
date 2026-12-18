@@ -326,3 +326,89 @@ def test_owner_excerpts_follow_new_lines_and_external_contracts():
     owner = load('review').owner_input(context, found, set(), [], dict(incomplete=[]))
     assert owner['findings'] == list(found.values()) and 'excerpts' not in owner
     assert 'new1_bug_here' not in json.dumps(owner)
+
+
+def test_indexed_ci_retry_and_failed_last_write(monkeypatch, tmp_path):
+    from mdf_core.reviewing import local_context
+    runner = load('review')
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    output = tmp_path / ('中文"目录' * 12) / 'out'
+    data = ctx(paths=[f'src/{i:04}-' + '长' * 40 + '.py' for i in range(820)])
+    for slot in data['review_plan']['slots']:
+        slot['measurement'] = dict(files=[], packages=[])
+    data['context_sha256'] = fingerprint({k: v for k, v in data.items() if k != 'context_sha256'})
+    monkeypatch.setattr(runner, 'context', lambda *_: data)
+    monkeypatch.setattr(runner, 'snapshot', lambda *_: ['same', '', ''])
+    monkeypatch.setattr(runner, 'sha', lambda *_: data['review_head'])
+    calls = []
+    def invoke(repo, backend, prompt, body, schema, prefix):
+        calls.append(prefix.name)
+        if 'slot' not in body:
+            return dict(decision='pass', incomplete=[], adjudications=[])
+        if 'item_pages' in body:
+            assert str(output / 'indexes') in prompt
+            entries = []
+            for page in body['item_pages']:
+                index = output / 'indexes' / ('index-' + page['sha256'] + '.json')
+                entries.extend(json.loads(index.read_text())['items'])
+            body = dict(body, slot=dict(body['slot'], items=entries))
+        return shard(body)
+    monkeypatch.setattr(runner, 'invoke', invoke)
+    args = SimpleNamespace(repo=repo, output_dir=output, source='feature/x', head='HEAD', policy_ref='develop', backend='cursor')
+    original = local_context.write
+    def fail_last(file, body):
+        if file.name.startswith('index-') and body['items'][-1]['item'] == 819:
+            raise OSError('注入最后一页写入失败')
+        original(file, body)
+    with monkeypatch.context() as patch:
+        patch.setattr(local_context, 'write', fail_last)
+        with pytest.raises(OSError, match='最后一页'):
+            runner.run(args)
+    assert not calls and not (output / 'indexes').exists()
+    assert runner.run(args) == 0
+    files = {p: p.stat().st_mtime_ns for p in (output / 'indexes').iterdir()}
+    assert len(files) > 1
+    assert runner.run(args) == 0
+    assert {p: p.stat().st_mtime_ns for p in files} == files
+    calls.clear()
+    damaged = next(iter(files))
+    damaged.write_text('{}')
+    with pytest.raises(MDFError):
+        runner.run(args)
+    assert not calls and damaged.read_text() == '{}'
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_indexed_shard_reserves_real_cursor_path(tmp_path, delta):
+    from mdf_core.reviewing import dispatch
+    from mdf_core.reviewing.capacity import MAX_PACKET_BYTES, serialized
+    from mdf_core.reviewing.local_context import shard_packet
+    data = ctx(paths=[str(i) + 'x' * 110 for i in range(820)])
+    slot = data['review_plan']['slots'][1]
+    slot['measurement'] = dict(files=[], packages=[])
+    directory = tmp_path / ('索引"路径' * 15) / 'indexes'
+    original = shard_packet(None, data, slot)
+    assert original['item_pages']
+    prompt = dispatch.reviewer(slot['slot_id'], 1) + f' 只读索引目录为 {directory}。'
+    size = serialized(original) + len(prompt.encode()) + 2
+    data['rules']['mdf'] += 'x' * (MAX_PACKET_BYTES - size + delta)
+    if delta > 0:
+        with pytest.raises(MDFError) as err:
+            shard_packet(None, data, slot, index_dir=directory)
+        assert err.value.details['excess'] == 1
+    else:
+        packet = shard_packet(None, data, slot, index_dir=directory)
+        assert serialized(packet) + len(prompt.encode()) + 2 == MAX_PACKET_BYTES + delta
+
+
+@pytest.mark.parametrize('damaged', ['duplicate', 'symlink'])
+def test_publish_rejects_untrusted_json(tmp_path, damaged):
+    path = tmp_path / 'ctx.json'
+    path.write_text('{"a": 1, "a": 2}' if damaged == 'duplicate' else '{}')
+    link = tmp_path / 'link.json'
+    link.symlink_to(path)
+    args = SimpleNamespace(repo=tmp_path, context_file=link if damaged == 'symlink' else path, report_file=tmp_path / 'missing.json')
+    with pytest.raises(MDFError) as err:
+        load('publish').publish(args)
+    assert path.name in str(err.value) or link.name in str(err.value)

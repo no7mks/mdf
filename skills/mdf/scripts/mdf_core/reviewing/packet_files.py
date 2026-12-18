@@ -26,6 +26,7 @@ def version_file(root, ctx, *, create=False):
 
 def index_files(root, ctx, *, create=False):
     from .local_context import write
+    require(not root.is_symlink() and (not root.exists() or root.is_dir()), '索引目录无效')
     files = set()
     for key, entries in indexes(ctx).items():
         value = dict(items=entries, sha256=key)
@@ -101,6 +102,9 @@ def check_inputs(root, boundary):
 
 
 def validate_page(ctx, row, page, number):
+    from .dispatch import boundary, overhead, budget
+    reserve = ctx.get('hub_overhead', {}).get('boundary', 0)
+    budget(page, MAX_BOUNDARY_BYTES, max(reserve, overhead(boundary(page, number), 'cursor')))
     reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
     for finding in row['findings']:
         if finding['id'] not in reopened:

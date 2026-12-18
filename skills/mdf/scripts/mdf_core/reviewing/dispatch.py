@@ -7,11 +7,14 @@ SILENCE = ('调用工具前、中、后不发进度文字。仅最后输出一�
 OWNER = SILENCE + '你是 CI Owner。逐 ID 裁定，证据不足或需要复现时 needs-review，不批准或合并 PR。'
 
 
-def reviewer(slot, number):
-    return (SILENCE + '按 packet.rules、冻结版本与有序清单独立审查。索引按全局序号完整读取。'
+def reviewer(slot, number, *, index_dir=None):
+    prompt = (SILENCE + '按 packet.rules、冻结版本与有序清单独立审查。索引按全局序号完整读取。'
             '只返回 reviewer。回显 packet_sha256 和 list_sha256。逐项报告 reviewed.layer_checks 或 unreviewed，'
             '另交 boundary_checks。保留重开项 ID 和级别。'
             f'id 与 slot_id 为 {slot}，新 finding 从 r{number}-{slot}-f1 开始。')
+    if index_dir is not None:
+        prompt += f' 只读索引目录为 {index_dir}。'
+    return prompt
 
 
 def boundary(page, number):
