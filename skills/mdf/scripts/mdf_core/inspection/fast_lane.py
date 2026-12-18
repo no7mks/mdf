@@ -45,6 +45,7 @@ def scope_digest(repo, base, head):
 
 
 def ordinary_source(source):
+    """仅按名称预筛。交付资格由 eligible_source 使用目标 policy 判定。"""
     from mdf_core.lifecycle.roster import parse_role_branch
     from mdf_core.workspace.gitutil import branch_details
     return (not (source.startswith("fast/") and not re.fullmatch(r"fast/[a-z0-9]+(?:-[a-z0-9]+)*", source))
@@ -60,7 +61,7 @@ def eligible_source(repo, source, head, policy):
     if not source:
         return True
     from mdf_core.workspace.gitutil import branch_details
-    details = branch_details(source, trunk=trunk_branch(repo, policy), repo=repo, ref=head)
+    details = branch_details(source, repo=repo, ref=head, policy_ref=policy)
     if details["kind"] not in {"fast", "adhoc"} or not ordinary_source(source):
         return False
     from mdf_core.reviewing.context import blob

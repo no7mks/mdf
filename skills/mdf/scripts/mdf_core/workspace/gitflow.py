@@ -526,7 +526,7 @@ def command_finish_gitflow(args) -> None:
                        code="unsupported_branch")
     if details["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
-        require_source(source)
+        require_source(repo, source)
     if getattr(args, "version", None) is not None and (
             settings["mode"] == "pr" or details["kind"] != "hotfix" or details["version"] is not None):
         raise MDFError("--version 仅用于本地 slug hotfix 的收口", code="invalid_arguments")

@@ -157,7 +157,7 @@ def roster_patch(args):
 
 def update_roster(repo, args):
     branch = current_branch(repo)
-    owner = owner_branch(branch)
+    owner = owner_branch(repo, branch)
     if owner != branch:
         raise MDFError("仅 owner 可更新 roster", code="stage_branch")
     try:

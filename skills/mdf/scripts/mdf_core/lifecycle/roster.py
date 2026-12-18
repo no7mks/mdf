@@ -255,11 +255,11 @@ def parse_role_branch(branch):
     return match.group("owner"), match.group("role"), index
 
 
-def owner_branch(branch):
+def owner_branch(repo, branch):
     parsed = parse_role_branch(branch)
     if parsed is not None:
         return parsed[0]
-    if branch_details(branch)["supported"]:
+    if branch_details(branch, repo=repo)["supported"]:
         return branch
     raise MDFError("阶段操作需要交付或 qa/dev 角色分支",
                    code="unsupported_branch")

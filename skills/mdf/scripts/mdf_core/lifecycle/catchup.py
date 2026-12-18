@@ -70,9 +70,10 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
     from mdf_core.workspace.gitutil import branch_details, git_in_progress_head
     if git_in_progress_head(repo):
         raise MDFError("先完成进行中的 Git 合并再续办 catch-up", code="unfinished_merge")
-    if not branch_details(source)["supported"]:
+    details = branch_details(source, repo=repo)
+    if not details["supported"]:
         raise MDFError("catch-up 需要工作分支", code="unsupported_branch")
-    version = branch_details(source).get("version")
+    version = details.get("version")
     root, data = locate(repo)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")

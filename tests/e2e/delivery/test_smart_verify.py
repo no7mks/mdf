@@ -3,12 +3,13 @@ from mdf_test_support import *  # noqa: F403
 
 
 @pytest.mark.parametrize(("branch", "kind", "worktree"), [
-    ("develop", "unsupported", False),
-    ("master", "unsupported", False),
-    ("planning", "unsupported", False),
+    ("develop", "permanent", False),
+    ("master", "permanent", False),
+    ("planning", "permanent", False),
     ("codex/fix/bug-CD34", "adhoc", True),
     ("qa/feature/service-health/1", "unsupported", False),
     ("dev/feature/service-health/1", "unsupported", False),
+    ("codex/backmerge/1.3.0", "unsupported", False),
     ("临时修复", "adhoc", False),
     ("feature/service-health", "feature", False),
     ("bugfix/bug-CD34", "bugfix", False),

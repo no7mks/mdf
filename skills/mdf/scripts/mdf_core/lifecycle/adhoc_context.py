@@ -10,19 +10,21 @@ from mdf_core.workspace.merge_policy import ancestor, configured, git, sha
 from mdf_core.workspace.workflow_policy import integration_branch
 
 
-def require_source(source):
+def require_source(repo, source):
     from mdf_core.lifecycle.roster import parse_role_branch
 
-    if (not isinstance(source, str) or branch_details(source)["kind"] != "adhoc" or parse_role_branch(source)
+    details = branch_details(source, repo=repo) if isinstance(source, str) else None
+    if (not details or details["kind"] not in {"adhoc", "fast"} or parse_role_branch(source)
             or source.startswith("codex/backmerge/")):
         raise MDFError("需要独立 adhoc owner；角色与 backmerge 沿用所属 workflow", code="stage_branch")
+    return details
 
 
 def material(repo, source, slug=None):
     """优先精确身份；默认目录冲突时使用稳定 source hash，绝不覆盖别的交付。"""
-    require_source(source)
+    details = require_source(repo, source)
     parent = safe(repo, repo / "changes/unreleased")
-    default = parent / branch_details(source, repo=repo)["slug"]
+    default = parent / details["slug"]
     matches = []
     for root in sorted(parent.iterdir()) if parent.is_dir() else []:
         root = safe(repo, root)

@@ -123,7 +123,7 @@ def material_root(repo, slug, *, owner=None):
 
 
 def locate(repo, slug=None, *, owner=None):
-    owner = owner if owner is not None else owner_branch(current_branch(repo))
+    owner = owner if owner is not None else owner_branch(repo, current_branch(repo))
     if slug is None:
         slug = unreleased_slug(branch_details(owner, repo=repo))
     root = material_root(repo, slug, owner=owner)

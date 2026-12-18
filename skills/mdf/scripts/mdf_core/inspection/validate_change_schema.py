@@ -41,6 +41,7 @@ def validate_change_file(
             rel,
         )
     source_branch = metadata.get("source_branch")
+    adhoc = change_kind == "adhoc"
     if not isinstance(source_branch, str):
         add_finding(
             findings,
@@ -60,8 +61,11 @@ def validate_change_file(
             )
     else:
         try:
-            details = branch_details(source_branch)
-            if source_branch.startswith("fast/"):
+            # fast 的身份由 Change 旁的账本校验，不查当前分支 tip。
+            fast = source_branch.startswith("fast/")
+            details = branch_details(source_branch, repo=None if fast else repo)
+            adhoc = adhoc or details["kind"] == "adhoc"
+            if fast:
                 from mdf_core.workspace.gitutil import fast_adhoc_identity
                 ledger = path.parent / "delivery.json"
                 if (not ledger.is_file() or ledger.is_symlink()
@@ -150,12 +154,6 @@ def validate_change_file(
                 f"{key} must be a list",
                 rel,
             )
-    adhoc = change_kind == "adhoc"
-    if isinstance(source_branch, str):
-        try:
-            adhoc = adhoc or branch_details(source_branch)["kind"] == "adhoc"
-        except MDFError:
-            pass
     if adhoc and metadata.get("proposals") != []:
         add_finding(findings, "change.proposals", "adhoc Change 的 proposals 必须为空列表", rel)
     if "bugs" in metadata:

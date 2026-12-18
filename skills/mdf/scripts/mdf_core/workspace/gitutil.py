@@ -10,7 +10,7 @@ from typing import Any
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.waiting import run_probe
-from mdf_core.foundation.paths import relative
+from mdf_core.foundation.paths import manifest_path, relative
 from mdf_core.foundation.textutil import slugify, stable_semver
 
 
@@ -180,12 +180,15 @@ def valid_branch_name(name: str) -> bool:
             and all(not part.startswith(".") and not part.endswith(".lock") for part in name.split("/")))
 
 
-def _permanent_names(trunk: str | None) -> set[str]:
-    from mdf_core.workspace.workflow_policy import DEFAULT_TRUNK
-    names = {DEFAULT_TRUNK, "main", "develop", "planning"}
-    if trunk:
-        names.add(trunk)
-    return names
+def _is_permanent(name, repo, policy_ref):
+    from mdf_core.workspace.workflow_policy import permanent_trunks
+    try:
+        if repo is None or (policy_ref is None and not manifest_path(repo).is_file()):
+            return False
+        return name in permanent_trunks(repo, policy_ref)
+    except (MDFError, OSError, UnicodeError):
+        # 配置诊断由各入口负责，不能把无效 manifest 报成分支错误。
+        return False
 
 
 def fast_adhoc_identity(record, name, folder):
@@ -210,7 +213,8 @@ def delivery_kind(repo, source, *, ref=None):
     return branch_details(source, repo=repo, ref=ref)["kind"]
 
 
-def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None) -> dict[str, Any]:
+def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None, policy_ref=None) -> dict[str, Any]:
+    """ref 只定位 fast 候选材料。workflow 取自 policy_ref 或工作区，孤立 trunk 只作保留名。"""
     if repo is not None and re.fullmatch(r"fast/[a-z0-9]+(?:-[a-z0-9]+)*", name):
         from mdf_core.reviewing.context import blob
         from mdf_core.workspace.merge_policy import ancestor, local_head
@@ -264,14 +268,13 @@ def branch_details(name: str, trunk: str | None = None, *, repo=None, ref=None) 
     if name.startswith("pm/"):
         return {"name": name, "kind": "pm", "slug": name.removeprefix("pm/"),
                 "version": None, "supported": False}
-    if name.startswith("support/") or name in _permanent_names(trunk):
-        return {
-            "name": name,
-            "kind": "support" if name.startswith("support/") else "unsupported",
-            "slug": name.split("/", 1)[-1] if name.startswith("support/") else "",
-            "version": None,
-            "supported": False,
-        }
+    if name.startswith("support/"):
+        return {"name": name, "kind": "support", "slug": name.removeprefix("support/"),
+                "version": None, "supported": False}
+    permanent = trunk is None and _is_permanent(name, repo, policy_ref)
+    if permanent or name in {"master", "main", "develop", "planning", trunk}:
+        return {"name": name, "kind": "permanent" if permanent else "unsupported",
+                "slug": "", "version": None, "supported": False}
     supported = valid_branch_name(name)
     try:
         slug = slugify(name) if name else ""

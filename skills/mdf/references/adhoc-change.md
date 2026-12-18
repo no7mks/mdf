@@ -75,7 +75,7 @@
 ### 身份、材料与范围
 
 - `feature/*`、`bugfix/*`、`release/*`、`hotfix/*` 沿用各自流程及命名校验。
-- 精确名 master、main、develop、planning 不归 adhoc；其他合法分支均为 adhoc。
+- 配置的 trunk 和保留名 master、main、develop、planning 不归 adhoc。无专用规则的合法普通分支归 adhoc。
   - qa/dev 角色及 backmerge 先按其所属 workflow 路由，不能独立收口。
   - 保留真实分支名与当前 worktree；不改名、不搬走已有工作。
 - Resolve 先识别本次未提交成果；归属明确时按 common 提交相关路径，无法归属时停止，不提交他人工作。
