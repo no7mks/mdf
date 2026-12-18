@@ -151,3 +151,66 @@ def test_explicit_manual_conclusion_and_exact_unicode_paths():
     assert not references_path('其他a/b.py:1', 'a/b.py', line=True)
     assert not references_path('其他中文/a.py:1', '中文/a.py', line=True)
     assert not references_path('a/b.py副本:1', 'a/b.py')
+
+
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+@pytest.mark.parametrize('number', [1, 10, 100])
+def test_single_boundary_cursor_stdin(delta, number):
+    from mdf_core.reviewing.dispatch import boundary
+    from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES
+    old = dict(id='r1-boundary-f1', evidence='')
+    ctx = fixture([], [old])
+    page, = pages(ctx, [], next_finding=number)
+    def size(body):
+        return serialized(body) + len(boundary(body, number).encode()) + 2
+    old['evidence'] = 'x' * (MAX_BOUNDARY_BYTES - size(page) + delta)
+    if delta > 0:
+        with pytest.raises(MDFError) as error:
+            pages(ctx, [], next_finding=number)
+        assert error.value.code == 'review_capacity' and error.value.details['excess'] == delta
+    else:
+        actual, = pages(ctx, [], next_finding=number)
+        assert size(actual) == MAX_BOUNDARY_BYTES + delta
+
+
+@pytest.mark.parametrize('bad', [{}, {'accepted': 'x'}, {'accepted': 3}, {'accepted': [[]]}])
+def test_damaged_repair_basis(tmp_path, bad):
+    import json
+    from mdf_core.reviewing.local_context import accepted_basis
+    (tmp_path / 'repair-basis.json').write_text(json.dumps(bad))
+    report = dict(reviewers=[], boundary_review=dict(findings=[]))
+    with pytest.raises(MDFError) as error:
+        accepted_basis(tmp_path, {}, report)
+    assert error.value.code == 'invalid_review_report'
+
+
+def test_dependency_paths_must_be_real_and_owned_by_the_failed_check():
+    from mdf_core.reviewing.local_context import repair_paths
+    from mdf_core.reviewing.attestation import checks
+    edge = dict(kind='module_dependency', source='web', target='core', source_path='web/use.py',
+                target_path='.mdf/modules.yaml', boundary_id='edge')
+    plan = dict(boundaries=[edge], exact_moves={})
+    paths = ['web/use.py', '.mdf/modules.yaml', 'core/other.py', 'core']
+    ctx = dict(versions={p: [version(p)] for p in paths}, review_plan=plan)
+    check = dict(boundary_id='edge', result='finding', finding_ids=['one'], evidence='web/use.py:1',
+                 locations=[point(p, version(p)) for p in paths])
+    finding = dict(id='one', path='web/use.py', anchors=[])
+    row = dict(id='r1', findings=[finding], boundary_checks=[check])
+    checks(ctx, row, [check], ['edge'])
+    report = dict(reviewers=[row], boundary_review=dict(id='boundary', checks=[], findings=[]))
+    assert repair_paths(plan, report, ['one'], {}) == {'web/use.py'}
+    assert repair_paths(plan, report, [], {}) == set()
+    finding['path'] = 'core'
+    with pytest.raises(MDFError, match='缺少关联'):
+        checks(ctx, row, [check], ['edge'])
+
+
+def test_streamed_blob_measurement_preserves_binary_and_line_boundaries():
+    from io import BytesIO
+    from mdf_core.reviewing.versions import blob_properties, properties
+    class Bounded(BytesIO):
+        def read(self, count):
+            assert 0 < count <= 65536
+            return super().read(count)
+    for raw in (b'', b'\0' * 90000, b'x' * 65535 + b'\n', b'\n' * 65536 + b'x', b'a' * 8000 + b'\0'):
+        assert blob_properties(Bounded(raw + b'\n'), len(raw)) == properties(raw)

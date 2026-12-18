@@ -67,6 +67,20 @@ def cause(ctx, row, finding, slot):
             require(anchor['comparison'] == 0 and anchor['boundary_id'] in ids, '因果边不属于本槽')
 
 
+def edge_paths(edge):
+    kind = edge.get('kind')
+    if kind == 'cross_shard_move':
+        return {edge['source'], edge['target']}
+    if kind == 'shared_overlap':
+        return {edge['source']}
+    if kind in {'contract_change', 'module_dependency'}:
+        paths = {edge.get('source_path'), edge.get('target_path')}
+        if kind == 'contract_change':
+            paths.add(edge['contract'])
+        return paths - {None, '', '.mdf/modules.yaml'}
+    return set()
+
+
 def checks(ctx, row, actual, expected):
     require(sorted(c['boundary_id'] for c in actual) == sorted(expected), '边界 checks 缺项或重复')
     found = {f['id']: f for f in row['findings']}
@@ -80,8 +94,8 @@ def checks(ctx, row, actual, expected):
         for point in points:
             location(ctx, point)
         targets = {p['path'] for p in points}
+        related = edge_paths(edge)
         if edge.get('kind') in ('contract_change', 'shared_overlap', 'cross_shard_move', 'module_dependency'):
-            related = {edge.get(k) for k in ('contract', 'source_path', 'target_path', 'source', 'target')}
             require(targets & related, '边界定位与分配无关')
             if edge['kind'] == 'contract_change' and edge['contract'] in ctx['versions']:
                 require(edge['contract'] in targets, '契约检查必须核对准确的契约路径')
@@ -89,4 +103,4 @@ def checks(ctx, row, actual, expected):
             require(ref in found, '边界发现不属于本回执')
             finding = found[ref]
             require(finding['path'] in targets and (any(a['boundary_id'] == key for a in finding['anchors'])
-                    or finding['path'] in {edge.get('contract'), edge.get('source'), edge.get('target')}), '检查与发现缺少关联')
+                    or finding['path'] in related), '检查与发现缺少关联')

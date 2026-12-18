@@ -5,19 +5,20 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 MDF = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(MDF / 'scripts'))
 
 from mdf_core.foundation.errors import MDFError  # noqa: E402
-from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
+from mdf_core.reviewing.reviewer_cli import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import IDENTITY, validate, history, empty_boundary, schema, receipts, validate_slot
 from mdf_core.reviewing.packet_files import validate_page
 from mdf_core.reviewing.schema import check
 from mdf_core.reviewing.boundaries import obligations, pages
 from mdf_core.reviewing.capacity import enforce, serialized, MAX_OWNER_BYTES, MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES
-from mdf_core.reviewing.local_context import shard_packet
+from mdf_core.reviewing.local_context import shard_packet, write
 from mdf_core.reviewing.scope import GIT_OPTIONS, DIFF
 from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source  # noqa: E402
@@ -111,7 +112,7 @@ def run(args):
     original = snapshot(repo)
     if original[1] or original[2]:
         raise MDFError('CI checkout 必须干净，不能审查未包含于 review_head 的改动', code='dirty_review_checkout')
-    (output / 'context.json').write_text(json.dumps(ctx, ensure_ascii=False, indent=2) + '\n')
+    original_context = ctx
     ctx = dict(ctx)
     def call(part, body, prompt, name, limit):
         dispatch.budget(body, limit, dispatch.overhead(prompt, args.backend))
@@ -129,21 +130,21 @@ def run(args):
 
     reviewers = []
     plan = ctx['review_plan']
-    prepared = [(slot, shard_packet(repo, ctx, slot)) for slot in plan['slots']]
-    from tempfile import TemporaryDirectory
     index_dir = output / 'indexes'
+    prepared = [(slot, shard_packet(repo, ctx, slot, index_dir=index_dir)) for slot in plan['slots']]
     prompts = []
     for slot, packet in prepared:
-        prompt = dispatch.reviewer(slot['slot_id'], plan['round_number'])
-        if 'item_pages' in packet:
-            prompt += f' 只读索引目录为 {index_dir}。'
+        prompt = dispatch.reviewer(slot['slot_id'], plan['round_number'], index_dir=index_dir if 'item_pages' in packet else None)
         dispatch.budget(packet, MAX_PACKET_BYTES, dispatch.overhead(prompt, args.backend))
         prompts.append(prompt)
-    if packet_files.indexes(ctx):
+    if index_dir.exists() or index_dir.is_symlink():
+        packet_files.index_files(index_dir, ctx)
+    elif packet_files.indexes(ctx):
         with TemporaryDirectory(dir=output) as directory:
             pending = Path(directory)
             packet_files.index_files(pending, ctx, create=True)
             pending.replace(index_dir)
+    write(output / 'context.json', original_context)
     for (slot, packet), prompt in zip(prepared, prompts):
         key = slot['slot_id']
         row = call('reviewer', packet, prompt, 'reviewer-' + key[1:], MAX_PACKET_BYTES)

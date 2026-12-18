@@ -53,6 +53,8 @@
   - 未完成路径整体放入 unreviewed，附未核比较号 comparisons 和 reason。两组互斥且并集为本槽全部条目。任一未审均不能通过。
 - 2A 的 boundary_checks 与独立 2B 的 checks 分开签收。按分配的 boundary_id 返回 result、evidence、locations 和 finding_ids。
   仅 finding 可引用本份真实发现且至少一个。ok 和 not_applicable 的 ID 列表为空，说明核对依据。
+  - 失败涉及移动或依赖的另一端时，将两端实际定位写入同一检查的 locations。片内准确命中已核验端点无需重复填写边锚点。
+  - 模块名、配置占位和未定位的查证入口均不授予修复权限。片外发现仍须提供本槽因果锚点。
 - finding 记录真实位置、触发、影响与证据。精确定位填写 path、comparison、layer、side、object_id、location_kind、line、attributes。
   - 文本用 text、真实正行号和空 attributes。metadata 的 line=1 只作占位，attributes 按「旧 mode OID size -> 新 mode OID size」填写，缺失侧写 absent。
   - 片外发现仍由本槽报告，anchors 提供本槽路径和比较号，或本槽边 ID。另一种锚点字段置空，未使用的比较号为 0。
