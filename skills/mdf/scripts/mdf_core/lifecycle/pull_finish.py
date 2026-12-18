@@ -397,7 +397,9 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
             owner = worktree_map(repo).get(branch)
             if owner and owner != sibling_worktree(repo, branch):
                 raise MDFError("回合 worktree 与预期路径不符", code="pull_state_changed")
-            if done and (not find_merge(repo, dev_tip, merged) or not contains(repo, merged, sha(repo, "refs/heads/develop"))):
+            if not state["remote_exists"] and not state["local_exists"] and not find_merge(repo, dev_tip, merged):
+                raise MDFError("source 已清理，远端 develop 缺少回合证据", code="pull_state_changed")
+            if done and not contains(repo, merged, sha(repo, "refs/heads/develop")):
                 raise MDFError("仍需回合", code="backmerge_pending")
         if done:
             if not contains(repo, merged if pm or (publishes and not github) else head, sha(repo, f"refs/heads/{target}")):
