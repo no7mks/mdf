@@ -5,10 +5,9 @@ import re
 from urllib.parse import urlencode, urlsplit
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.integrations import integration_gate as gate
 
-
-INTEGRATION_GATE_BOT = "integration-gate[bot]"
-INTEGRATION_GATE_PUSH_SKIPS = {"Prepare Workspace", "matrix.job_id || 'Checks'", "build", "summary"}
+INTEGRATION_GATE_PUSH_SKIPS = {"Integration Gate", "Prepare Workspace", "matrix.job_id || 'Checks'", "build", "summary"}
 
 
 def pages(forge, endpoint, key=None, **query):
@@ -94,21 +93,45 @@ def github_merge_run_belongs(run, raw, tracked_ids):
     return bool(not pulls and merged_at and created_at and updated_at and created_at < merged_at <= updated_at)
 
 
-def github_verified_gate_push(run, pull, checks):
+def check_failures(checks, allow_skipped=False):
+    accepted = {"success"} | ({"skipped", "neutral"} if allow_skipped else set())
+    entries = {item["id"] for item in checks if item.get("kind") == "workflow"
+               and item.get("event") == "pull_request_target" and item["conclusion"] == "success"}
+    return [
+        item for item in checks if item["conclusion"] is not None and item["conclusion"] not in accepted
+        and not (item["conclusion"] == "skipped" and item.get("kind") in {"job", "step"} and item.get("run_id") in entries)
+        and not (item["conclusion"] == "skipped" and item.get("kind") == "job" and item.get("expected_skip") is True)
+    ]
+
+
+def github_verified_gate_push(run, pull, statuses):
     merge = pull.get("merge_commit_sha")
+    status = statuses.get(gate.CONTEXT, {})
     return (
         pull.get("merged") is True and bool(merge)
-        and (pull.get("merged_by") or {}).get("login") == INTEGRATION_GATE_BOT
+        and gate.bot(pull.get("merged_by"))
         and run.get("event") == "push" and run["status"] == "completed" and run.get("conclusion") == "success"
         and run.get("head_sha") == merge and run.get("head_branch") == pull["base"]["ref"]
-        and (run.get("actor") or {}).get("login") == INTEGRATION_GATE_BOT
-        and run.get("path") == ".github/workflows/integration-gate-checks.yml"
-        and any(check["kind"] == "commit_status" and check["head"] == merge
-                and check["name"] == "integration-gate/verified-merge" and check["conclusion"] == "success" for check in checks)
+        and (run.get("actor") or {}).get("login") == gate.BOT
+        and run.get("path") == gate.WORKFLOW
+        and status.get("context") == gate.CONTEXT and status.get("state") == "success" and gate.bot(status.get("creator"))
     )
 
 
-def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=None):
+def merge_run_required(run, raw, tracked_ids, candidate):
+    if candidate is None:
+        return github_merge_run_belongs(run, raw, tracked_ids)
+    return not (
+        gate.positive(run["id"]) and gate.positive(run["check_suite_id"])
+        and run["id"] != candidate["run"]["id"] and run["id"] not in tracked_ids
+        and gate.dispatch(run, raw["merge_commit_sha"], raw["base"]["ref"])
+        and isinstance(run.get("pull_requests"), list)
+        and not github_run_matches_pull(run["pull_requests"], raw["number"], raw["head"]["sha"])
+        and run.get("created_at") and gate.timestamp(run["created_at"]) >= gate.timestamp(raw["merged_at"])
+    )
+
+
+def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=None, *, candidate=None):
     number, head = raw["number"], raw["head"]["sha"]
     project = forge.endpoint.removesuffix("/pulls")
     reviews = {}
@@ -129,9 +152,12 @@ def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=
     origin_ids = set(origin_runs)
     tracked_ids = origin_ids | known_ids
     runs, excluded_suites = {}, set()
+    statuses = {}
+    if candidate:
+        add_github_run(runs, candidate["run"])
     for sha in heads:
         for run in pages(forge, runs_endpoint, "workflow_runs", head_sha=sha):
-            if sha == head or github_merge_run_belongs(run, raw, tracked_ids):
+            if sha == head or merge_run_required(run, raw, tracked_ids, candidate):
                 add_github_run(runs, run)
             else:
                 excluded_suites.add(run["check_suite_id"])
@@ -158,18 +184,27 @@ def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=
             if (item.get("app") or {}).get("slug") != "github-actions":
                 continue
             run = github_run_from_check(forge, project, runs_endpoint, item)
-            if sha != head and not github_merge_run_belongs(run, raw, tracked_ids):
+            if sha != head and not merge_run_required(run, raw, tracked_ids, candidate):
                 excluded_suites.add(suite)
                 continue
             add_github_run(runs, run)
             workflow_suites.add(suite)
         # Resolve suite ownership before emitting any checks, regardless of page order.
         for suite, item in commit_checks:
+            actions = (item.get("app") or {}).get("slug") == "github-actions"
+            if candidate and not actions:
+                checks.append(github_check(item, "check"))
+                continue
             if sha != head and suite in excluded_suites and suite not in workflow_suites:
                 continue
             if suite not in workflow_suites or item["status"] != "completed":
                 checks.append(github_check(item, "check"))
-        for item in pages(forge, f"{commit}/status", "statuses"):
+        if sha != head and gate.bot(raw.get("merged_by")):
+            statuses = candidate["statuses"] if candidate else gate.latest_statuses(pages(forge, f"{commit}/statuses"))
+            rows = statuses.values()
+        else:
+            rows = pages(forge, f"{commit}/status", "statuses")
+        for item in rows:
             status = item["state"]
             checks.append({"kind": "commit_status", "id": item["id"], "name": item["context"],
                            "url": item.get("target_url"), "status": status, "head": sha,
@@ -182,13 +217,27 @@ def github_status(forge, endpoint, raw, origin_runs, known_runs=(), review_rows=
         attempt = run["run_attempt"]
         checks.append({**github_check(run, "workflow", attempt=attempt), "event": run.get("event")})
         jobs = list(github_jobs(forge, f"{runs_endpoint}/{run_id}", attempt, completed=run["status"] == "completed"))
-        expected_gate_skips = github_verified_gate_push(run, raw, checks) and any(
+        if candidate and run["status"] == "completed":
+            if not jobs or any(job.get("conclusion") == "success" and not isinstance(job.get("steps"), list) for job, _ in jobs):
+                raise MDFError("缺少已结束 run 的 jobs 或 steps", code="forge_invalid_response")
+            if run_id == candidate["run"]["id"]:
+                if (not any(number == attempt for _, number in jobs)
+                        or any(job.get("run_id", run_id) != run_id or job.get("run_attempt", number) != number for job, number in jobs)):
+                    raise MDFError("IG job 缺少最新 attempt 或归属不符", code="forge_invalid_response")
+                names = Counter(job["name"].rsplit(" / ", 1)[-1] for job, _ in jobs)
+                if any(names[name] != 1 for name in candidate["commands"]):
+                    raise MDFError("IG 必需 job 缺失或重名", code="invalid_command_jobs")
+        expected_gate_skips = github_verified_gate_push(run, raw, statuses) and any(
             job["name"] == "ig-entry" and job["status"] == "completed" and job.get("conclusion") == "success" for job, _ in jobs
         )
         for job, job_attempt in jobs:
             job_check = {**github_check(job, "job", attempt=job_attempt), "run_id": run_id}
-            if expected_gate_skips and job_check["conclusion"] == "skipped" and job["name"] in INTEGRATION_GATE_PUSH_SKIPS:
-                job_check["expected_skip"] = True
+            if job_check["conclusion"] == "skipped" and job["name"] in INTEGRATION_GATE_PUSH_SKIPS:
+                if expected_gate_skips:
+                    job_check["expected_skip"] = True
+                elif candidate and run["status"] != "completed" and run.get("event") == "push":
+                    # 等待 run 与 ig-entry 终态后再判定是否属于预期跳过。
+                    job_check["conclusion"] = None
             checks.append(job_check)
             for step in job.get("steps", []):
                 check = github_check(step, "step", url=job.get("html_url"), attempt=job_attempt)
@@ -276,7 +325,7 @@ def comment_version(kind, row, author, url):
             "updated_at": updated, "version": f"{kind}:{row['id']}:{updated}:{digest}"}
 
 
-def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), expected_head=None):
+def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), expected_head=None, verify=None):
     endpoint = f"{forge.endpoint}/{number}"
     raw = forge.api(endpoint)
     try:
@@ -298,6 +347,18 @@ def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), 
         snapshot = {"pull_request": pull, "comments": [item for item in comments if item["version"] not in handled_comments]}
         if pull["state"] == "closed" or (expected_head is not None and pull["head"] != expected_head):
             return snapshot
+        if verify and forge.github and pull["state"] == "merged":
+            try:
+                snapshot["merge_verified"], parallel = verify(pull, raw)
+            except MDFError as exc:
+                if isinstance(exc.details, dict):
+                    exc.details.update(snapshot, expected_head=expected_head)
+                raise
+            if parallel is not None:
+                comment = parallel.pop("result_comment")
+                snapshot["comments"] = [item for item in snapshot["comments"] if not (
+                    item["kind"] == "issue" and item["id"] == comment["id"] and item["body"] == comment["body"])]
+                return {**snapshot, **parallel}
         try:
             status = get_status(forge, endpoint, raw, origin_runs, known_runs, rows)
         except (MDFError, KeyError, TypeError, AttributeError) as exc:

@@ -118,7 +118,7 @@ def test_watch_accepts_skipped_entry_jobs_and_waits_for_dispatch(monkeypatch, tm
 def watch_gate_merge(monkeypatch, tmp_path):
     project = "repos/team/project"
     merge = MERGED["merge_commit"]
-    gate = {"login": "integration-gate[bot]"}
+    gate = {"login": "integration-gate[bot]", "type": "Bot"}
     skipped_names = ("Prepare Workspace", "matrix.job_id || 'Checks'", "build", "summary")
 
     def watch(*, run_fields=None, pull_fields=None, status_head=merge, status_state="success", entry="success",
@@ -151,8 +151,8 @@ def watch_gate_merge(monkeypatch, tmp_path):
                 return [run]
             if path == f"{project}/actions/runs/10/attempts/1/jobs":
                 return [dict(id=20, name="ig-entry", status="completed", conclusion=entry), *skipped_jobs, *extra_jobs]
-            if path == f"{project}/commits/{status_head}/status":
-                return [dict(id=30, context="integration-gate/verified-merge", state=status_state)]
+            if path == f"{project}/commits/{status_head}/statuses":
+                return [dict(id=30, creator=gate, created_at="2026-11-14T00:00:00Z", context="integration-gate/verified-merge", state=status_state)]
             return []
 
         def unexpected_sleep(seconds):
@@ -694,7 +694,7 @@ def test_pending_watch_resumes_original_deadline_and_requires_renew(tmp_path, mo
     pull = dict(MERGED, state="open")
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
     calls = []
-    def snapshot(forge, number, origins, known, comments, head):
+    def snapshot(forge, number, origins, known, comments, head, verify):
         calls.append((number, head, set(known)))
         return {"pull_request": pull, "change_requests": [], "conflicts": False,
                 "checks": [{"kind": "workflow", "id": 17, "conclusion": None}]}
@@ -776,7 +776,7 @@ def test_comment_handoff_preserves_unused_budget_and_observed_run(tmp_path, monk
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
     calls = []
     run = {"kind": "workflow", "id": 19, "attempt": 2, "conclusion": None}
-    def snapshot(forge, number, origins, known, comments, head):
+    def snapshot(forge, number, origins, known, comments, head, verify):
         calls.append((number, head, set(known), set(comments)))
         clock[0] += 2
         pending = [] if comments else [{"version": "v1"}]

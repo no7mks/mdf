@@ -52,7 +52,7 @@ close-out 只执行合并后的剩余工作，不创建或更新 PR/MR、不等�
 - 未 merged 时不能调用 finish-gitflow；返回 pr 尚未完成，不绕过 objectives 顺序。
 - merged 但关联 CI 未收尾或缺少证据时先恢复 pr，按 [PR 轮询](pr.md#当前调用内轮询) 核验；通过前不发布或清理。
 - 已 merged 后不重做源分支集成、材料、审查或验证；使用平台确认的固定 M。
-  - 无账本 adhoc 可通过已知的 source 及平台 PR 核对原 tip。
+  - 无账本 adhoc 可通过已知的 source 及平台 PR 核对原 tip。target 未合回时须满足[并行 PR 的合并核验](pr.md#并行-pr-的合并核验)。
   - 核规范 Change、平台 source/target/head、双亲 M 与目标远端第一父链，再记录并续办；未 merged 返回 pr。
 - source 已删除、owner detached 或外部删除时，仍从同一 Git common dir 的主 worktree 恢复。
 - `completed=true` 须同时核对 merge_commit、远端目标、remote_deleted=true 与本地 source 删除。
