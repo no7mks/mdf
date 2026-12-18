@@ -1,6 +1,7 @@
 """本地清单、分页签收、汇总与精确文件集合。"""
 from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
-from mdf_core.lifecycle.delivery_state import digest, read_json
+from mdf_core.lifecycle.delivery_state import digest
+from .reviewer_cli import read_json
 from .capacity import MAX_BOUNDARY_BYTES, enforce, serialized
 from .report import empty_boundary, require, validate_boundary
 
@@ -8,7 +9,19 @@ LIMIT = MAX_BOUNDARY_BYTES - HUB_WRAPPER_BYTES
 
 
 def indexes(ctx):
-    return {**ctx['review_plan'].get('indexes', {}), **ctx.get('commit_indexes', {})}
+    return {**ctx['review_plan'].get('indexes', {}), **ctx.get('commit_indexes', {}), **ctx.get('item_indexes', {})}
+
+
+def version_file(root, ctx, *, create=False):
+    from .local_context import write
+    path = root / 'versions.json'
+    if ctx['review_plan']['dirty']:
+        value = dict(snapshot=ctx['snapshot_digest'], versions=ctx['versions'])
+        if create:
+            write(path, value)
+        require(not path.is_symlink() and read_json(path) == value, '逐路径快照缺失或变化')
+    else:
+        require(not path.exists(), 'clean 请求不能附加工作树快照')
 
 
 def index_files(root, ctx, *, create=False):
@@ -23,6 +36,29 @@ def index_files(root, ctx, *, create=False):
         require(not file.is_symlink() and read_json(file) == value and digest(entries) == key, '审查索引内容或顺序被修改')
         files.add(file)
     require(set(root.glob('index-*.json')) == files, '审查索引不符')
+
+
+def compact_items(body, ctx):
+    from .interaction import windows
+    slot = body['slot']
+    items = slot.pop('items')
+    slot.pop('paths')
+    slot.pop('binary')
+    table = []
+    for page in windows(items):
+        key = digest(page)
+        enforce(dict(items=page, sha256=key), LIMIT)
+        ctx.setdefault('item_indexes', {})[key] = page
+        table.append(dict(first=page[0]['item'], last=page[-1]['item'], sha256=key))
+    body['item_pages'] = table
+    for name in ('files', 'packages'):
+        pages = []
+        for values in windows(body['measurement'].pop(name)):
+            key = digest(values)
+            enforce(dict(items=values, sha256=key), LIMIT)
+            ctx.setdefault('item_indexes', {})[key] = values
+            pages.append(key)
+        body['measurement'][name + '_indexes'] = pages
 
 
 def compact_evidence(body, ctx):
@@ -44,7 +80,7 @@ def page_index(ctx, batches):
         return batches[0]
     packet = dict(rules_sha256=ctx['rules_sha256'], plan_sha256=ctx['review_plan']['plan_sha256'],
                   total_pages=len(batches), pages=[p['packet_sha256'] for p in batches])
-    limit = MAX_BOUNDARY_BYTES - ctx.get('hub_overhead', {}).get('boundary_index', HUB_WRAPPER_BYTES)
+    limit = MAX_BOUNDARY_BYTES - ctx.get('hub_overhead', {}).get('boundary_index', 0)
     if serialized(dict(packet, packet_sha256='0' * 64)) > limit:
         packet['pages_sha256'] = digest(packet.pop('pages'))
     return seal(packet, limit)

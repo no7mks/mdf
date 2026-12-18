@@ -14,7 +14,7 @@ def test_read_only_skips_repair_inside_one_review_chain():
     dispatch = review.split("### 派发", 1)[1].split("### ", 1)[0]
     assert "同一次审查走同一条链" in kernel
     assert "拒绝审查、不审查" in kernel
-    assert "plan.slots" in dispatch and "容量保护优先于 roster" in dispatch
+    assert "plan.slots" in dispatch and "按冻结人数上限派发" in dispatch
     assert "code-review-sharding.md" in dispatch and "禁走 Hub" in dispatch
     assert ".mdf/modules.yaml" in dispatch and "不按行数切" in review
     assert "有账本但 roster 未冻结则停止" in dispatch
@@ -37,7 +37,7 @@ def test_read_only_skips_repair_inside_one_review_chain():
     assert "进入过 Repair 或 Record 后不重建" in protocol
     assert "证据不足或未完成时 needs-review" not in protocol
     assert "sharded 每片 1 人，片间互盲" in review and "review-packet --stage boundary" in review
-    assert "--single-incremental" in review and "同受容量保护" in review
+    assert "--single-incremental" in review and "固定单槽" in review
     assert "有 roster 时用冻结人数" not in review
     option = next(line for line in kernel.splitlines() if line.startswith("- `$mdf code-review --read-only`"))
     assert "不进入 Repair 与 Record" in option

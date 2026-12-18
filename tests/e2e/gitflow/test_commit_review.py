@@ -41,7 +41,7 @@ def test_commit_context_without_delivery_is_read_only_and_uses_current_policy(py
     assert ctx['mode'] == 'against' and ctx['against'] == target and ctx['head'] == source
     assert ctx['rules']['project']['content'] == '免审\n'
     assert ctx['rules']['agents'] == '后续 Agent 规则\n'
-    assert '+value = 2' in ctx['diff']
+    assert 'diff' not in ctx and ctx['versions']['code.py'][0]['after']['oid'] == git(repo, 'rev-parse', 'HEAD:code.py').stdout.strip()
     assert not {'roster', 'source', 'delivery_base', 'artifacts', 'kind', 'target'} & ctx.keys()
     assert ctx['incomplete'] == []
     context_file, report_file = tmp_path / 'context.json', tmp_path / 'report.json'
@@ -90,6 +90,8 @@ def test_commit_report_accepts_supported_outcomes(tmp_path, decision, priority, 
     report.update(decision=decision, incomplete=incomplete, findings=[
         {'id': 'r1-r1-f1', 'path': 'code.py', 'line': 1, 'priority': priority,
          'trigger': '调用', 'impact': '错误', 'evidence': 'code.py:1'}])
+    from support_review import issue
+    report['findings'] = [issue(ctx, 'r1-r1-f1', 'code.py', priority=priority)]
     report['shard_reports'][0]['findings'] = report['findings']
     assert validate(ctx, report)['decision'] == decision
 
@@ -100,7 +102,7 @@ def test_against_uses_exact_version_instead_of_merge_base(tmp_path):
     # source 是当前 HEAD；对更早的 target 比较，不退回共同祖先以外的语义。
     ctx = context(repo, against=target)
     assert ctx['against'] == target and ctx['head'] == source
-    assert '-value = 1' in ctx['diff'] and '+value = 2' in ctx['diff']
+    assert 'diff' not in ctx and ctx['versions']['code.py'][0]['before']['oid'] != ctx['versions']['code.py'][0]['after']['oid']
 
 
 def test_commit_context_does_not_execute_textconv(tmp_path):
@@ -119,7 +121,7 @@ def test_commit_context_does_not_execute_textconv(tmp_path):
     git(repo, 'config', 'diff.review.textconv', shlex.join([sys.executable, str(driver)]))
     ctx = context(repo, against=target)
     assert not marker.exists()
-    assert '+value = 2' in ctx['diff']
+    assert 'diff' not in ctx and ctx['versions']['code.py'][0]['after']['oid'] == git(repo, 'rev-parse', 'HEAD:code.py').stdout.strip()
 
 
 def test_current_rule_change_updates_fingerprint_without_changing_commit_scope(tmp_path):
@@ -175,4 +177,4 @@ def test_against_ignores_replacement_refs(tmp_path):
     ctx = context(repo, against=target)
     assert ctx['against'] == target and ctx['head'] == source
     assert 'code.py' in ctx['paths']
-    assert '-value = 1' in ctx['diff'] and '+value = 2' in ctx['diff']
+    assert 'diff' not in ctx and ctx['versions']['code.py'][0]['before']['oid'] != ctx['versions']['code.py'][0]['after']['oid']

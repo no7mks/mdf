@@ -42,7 +42,7 @@ def test_code_against_compares_clean_head_to_base(tmp_path):
     assert ctx['against'] == base and ctx['head'] == head and ctx['scope'] == 'head'
     assert ctx['paths'] == ['src/new.py', 'src/service.py']
     assert 'docs/note.md' not in ctx['paths']
-    assert '+updated = 1' in ctx['diff'] and '+added = 1' in ctx['diff']
+    assert 'diff' not in ctx and all(ctx['versions'][p][0]['after'] for p in ctx['paths'])
     report = passing(ctx)
     assert validate(ctx, report)['decision'] == 'pass'
     assert validate(ctx, report)['head'] == head
@@ -164,7 +164,7 @@ def test_read_only_packets_are_external_and_checked(python_exe, tmp_path):
     args = ('review-context', '--repo', str(repo), '--against', base, '--output-file')
     assert mdf(python_exe, *args, str(repo / 'context.json')).returncode
     summary = payload(mdf(python_exe, *args, str(out)))['result']
-    assert 'diff' not in summary and summary['mode'] == 'sharded'
+    assert 'diff' not in summary and summary['mode'] == 'standard'
     ctx = json.loads(out.read_text())
     command = ('review-packet', '--repo', str(repo), '--context-file', str(out), '--output-dir')
     assert mdf(python_exe, *command, str(repo / '.mdf/tmp/run')).returncode
@@ -173,12 +173,12 @@ def test_read_only_packets_are_external_and_checked(python_exe, tmp_path):
     for row in result['shard_reports']:
         key = row['slot_id']
         packet = json.loads((run / f'shard-{key}.json').read_text())
-        assert packet['context_sha256'] == ctx['context_sha256'] and packet['paths'] == row['paths']
+        assert packet['context_sha256'] == ctx['context_sha256'] and packet['list_sha256'] == row['list_sha256']
         (run / 'reports' / f'{key}.json').write_text(json.dumps(dict(row, packet_sha256=packet['packet_sha256'])))
-    assert payload(mdf(python_exe, *command, str(run), '--stage', 'boundary'))['result']['boundary_required']
+    assert not payload(mdf(python_exe, *command, str(run), '--stage', 'boundary'))['result']['boundary_required']
     target = tmp_path / 'output.json'
     check = ('review-report-check', '--context-file', str(out), '--report-file', str(target))
-    for bad in (dict(result, shard_reports=[]), dict(result, boundary_review=dict(result['boundary_review'], checks=[]))):
+    for bad in (dict(result, shard_reports=[]), dict(result, shard_reports=[dict(result['shard_reports'][0], boundary_checks=[])])):
         target.write_text(json.dumps(bad))
         assert mdf(python_exe, *check).returncode
     target.write_text(json.dumps(result))

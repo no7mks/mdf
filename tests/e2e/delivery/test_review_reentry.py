@@ -12,7 +12,8 @@ from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_hub import hub, ids, invoke, report, sha
 from test_review_integration import prepare, packet, integrate, incoming, finish_pages, complete, consolidate, verify, respond
-from test_review_packets import answer, stage, read, save
+from support_review import point, issue
+from test_review_packets import from_packet, answer, stage, read, save
 
 
 def catchup_repo(exe, tmp):
@@ -108,11 +109,11 @@ def test_superseded_retry(python_exe, tmp_path, progress):
     payload(packet(exe, repo, old, *opts))
     if progress != 'none':
         row = answer(read(old / 'shard-r1.json'))
-        path = row['paths'][0]
-        row['findings'] = [dict(id='r2-r1-f1', priority=2, path=path, line=1, trigger='输入', impact='失败', evidence=path + ':1')]
+        body = read(old / 'shard-r1.json')
+        row['findings'] = [from_packet(body, 'r2-r1-f1', body['slot']['paths'][0])]
         save(old / 'reports/r1.json', row)
     if progress in ('boundary', 'complete', 'verified'):
-        save(old / 'reports/r2.json', answer(read(old / 'shard-r2.json')))
+        assert not (old / 'shard-r2.json').exists()
         payload(stage(exe, repo, old))
     if progress in ('complete', 'verified'):
         save(old / 'reports/boundary.json', respond(read(old / 'boundary-packet.json')))
@@ -186,7 +187,7 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
         chunks = [s for key in compact['indexes'] for s in read(root / f'index-{key}.json')['items']]
         restored = json.loads(''.join(chunks))
         assert restored['incoming_commits'] == plan['review']['incoming_commits']
-        assert len(restored['incoming_commits']) == count + 2 and body['packet']['paths'] == []
+        assert len(restored['incoming_commits']) == count + 2 and body['packet']['slot']['paths'] == []
         original = serialized(dict(body['packet'], commit_evidence=restored))
         assert MAX_PACKET_BYTES - 4096 < original <= MAX_PACKET_BYTES - 1024
         print('uncompacted', original)
@@ -204,22 +205,22 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
     payload(packet(exe, repo, root, *opts))
 
     def handoffs(extra):
-        for key in ('r1', 'r2'):
+        for key in ('r1',):
             row = answer(read(root / f'shard-{key}.json'))
             for name in row['handoff_digest']:
-                row['handoff_digest'][name] = ['证' * (120 + extra)] * 30
+                row['handoff_digest'][name] = ['\x01' * (120 + extra)] * 30
             save(root / f'reports/{key}.json', row)
         return payload(stage(exe, repo, root))['result']
 
     assert handoffs(0)['pages'] == 1
     size = serialized(read(root / 'boundary-packet.json'))
     assert handoffs((MAX_BOUNDARY_BYTES - 9000 - size) // 720)['pages'] == 1
-    single, task = claim(repo, root, 'code-review-boundary', 3, MAX_BOUNDARY_BYTES, 'single')
+    single, task = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES, 'single')
     assert serialized(single['packet']) > 120000
     payload(report(repo, task, monkeypatch, body=json.dumps(respond(single['packet']))))
     hub(repo, 'release', *ids(task))
     result = handoffs((MAX_BOUNDARY_BYTES - 1200 - size) // (120 * 2 * 3))
-    body, _ = claim(repo, root, 'code-review-boundary', 3, MAX_BOUNDARY_BYTES)
+    body, _ = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES)
     assert result['pages'] == body['packet']['total_pages'] == 2
     assert all(serialized(read(root / f'boundary-{i}.json')) <= MAX_BOUNDARY_BYTES for i in [1, 2])
 
@@ -230,7 +231,7 @@ def test_superseded_integrity_and_competing_processes(python_exe, tmp_path):
     other, repo, _ = prepare(exe, tmp_path, 1, manual=True)
     incoming(other, 1, 1)
     first, opts = integrate(exe, repo, tmp_path)
-    request = dict(against=first['base'], frozen=first['review'], single=True, force=False, waive=False, initial_base=None)
+    request = dict(against=first['base'], frozen=first['review'], single=True, force=False, initial_base=None)
     dirs = [tmp_path / name for name in ('alpha', 'beta')]
     fingerprints = [prepare_run(repo, root, request)[1]['plan_sha256'] for root in dirs]
     assert len(set(fingerprints)) == 1 and not any(root.exists() for root in dirs)
@@ -310,14 +311,13 @@ def test_mixed_protections_and_both_previous_phases(python_exe, tmp_path):
     commit(repo)
     full = tmp_path / 'full'
     payload(packet(exe, repo, full))
-    slot = answer(read(full / 'shard-r1.json'))
-    item = dict(priority=2, line=1, trigger='触发', impact='影响', evidence='src/old.py:1', path='src/old.py')
-    slot['findings'] = [dict(item, id='r1-r1-f1')]
+    body = read(full / 'shard-r1.json')
+    slot = answer(body)
+    item = from_packet(body, 'r1-r1-f1', 'src/old.py')
+    slot['findings'] = [item]
+    assert slot['boundary_checks']
     save(full / 'reports/r1.json', slot)
-    payload(stage(exe, repo, full))
-    result = respond(read(full / 'boundary-packet.json'))
-    result['findings'] = [dict(item, id='r1-boundary-f1')]
-    save(full / 'reports/boundary.json', result)
+    assert not payload(stage(exe, repo, full))['result']['boundary_required']
     assert payload(record(exe, repo, full))['result']['recorded']
     consolidate(repo)
     for content in ('delta\n', 'base\n'):
@@ -334,17 +334,17 @@ def test_mixed_protections_and_both_previous_phases(python_exe, tmp_path):
     for path, reason in zip(paths, ('ignored', 'ambiguous_owner', 'previous_finding', 'shared', 'upstream_restore', 'contract', 'unowned')):
         assert reason in entries[path]['reasons']
     assert entries['src/ref.py']['kind'] == 'reference'
-    assert [i['id'] for group in plan['assigned_previous_findings'].values() for i in group] == ['r1-r1-f1', 'r1-boundary-f1']
+    assert [i['id'] for group in plan['assigned_previous_findings'].values() for i in group] == ['r1-r1-f1']
     row = answer(read(run / 'shard-r1.json'))
+    location = point('api.proto', read(run / 'shard-r1.json')['contract_versions']['api.proto'][0])
     for bad in ('src/ref.py:1', 'src/old.py:1', '其他api.proto:1'):
-        row['previous_findings'][0]['evidence'] = bad
+        row['previous_findings'][0].update(evidence=bad, locations=[dict(location, path=bad.partition(':')[0])])
         save(run / 'reports/r1.json', row)
         assert stage(exe, repo, run).returncode
-    row['previous_findings'][0]['evidence'] = 'api.proto:1'
+    row['previous_findings'][0].update(evidence='api.proto:1', locations=[location])
     save(run / 'reports/r1.json', row)
     payload(stage(exe, repo, run))
     result = respond(read(run / 'boundary-packet.json'))
-    result['previous_findings'] = [dict(id='r1-boundary-f1', state='resolved', evidence='api.proto:1')]
     save(run / 'reports/boundary.json', result)
     payload(verify(exe, repo, run))
     consolidate(repo)
@@ -421,8 +421,11 @@ def test_boundary_only_pages_reject_misrouted_old_items(python_exe, tmp_path):
     finish_pages(exe, repo, old)
     file = old / 'reports/boundary.json'
     previous = read(file)
-    previous['findings'] = [dict(id=f'r2-boundary-f{i}', priority=2, path='src/new0.py', line=1,
-                                 trigger='触发', impact='后果', evidence='src/new0.py:1 ' + 'x' * 70000) for i in (1, 2)]
+    body = read(old / 'shard-r1.json')
+    key = previous['checks'][0]['boundary_id']
+    versions = {item['path']: item['comparisons'] for item in body['slot']['items']}
+    previous['findings'] = [dict(issue(dict(versions=versions), f'r2-boundary-f{i}', 'src/new0.py', edge=key),
+                                 evidence='src/new0.py:1 ' + 'x' * 70000) for i in (1, 2)]
     save(file, previous)
     payload(verify(exe, repo, old))
     consolidate(repo)
@@ -437,7 +440,10 @@ def test_boundary_only_pages_reject_misrouted_old_items(python_exe, tmp_path):
     for i in (1, 2):
         page = read(root / f'boundary-{i}.json')
         item, = page['assigned_previous_findings']
-        row = dict(respond(page), page_index=i, previous_findings=[dict(id=item['id'], state='resolved', evidence='src/newfix0.py:1')])
+        versions = {i['path']: i['comparisons'] for i in read(root / 'shard-r1.json')['slot']['items']}
+        location = point('src/newfix0.py', versions['src/newfix0.py'][0])
+        closed = dict(id=item['id'], state='resolved', evidence='src/newfix0.py:1', locations=[location])
+        row = dict(respond(page), page_index=i, previous_findings=[closed])
         rows.append(row)
     assert rows[1]['executed'] and rows[1]['checks'] == []
     save(root / 'reports/boundary-1.json', rows[0])

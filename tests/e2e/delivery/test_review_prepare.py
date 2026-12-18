@@ -26,7 +26,7 @@ def test_delivery_defaults_to_start_commit_and_reports_net_increment(python_exe,
     size = result["size"]
     assert size["lines"] == size["diff_lines"] == 4
     assert size["files"] == size["text_files"] == size["reviewers"] == 1
-    assert size["diff_bytes"] > 0 and size["fixed_overhead_bytes"] > 0 and not size["over_capacity"]
+    assert size["diff_bytes"] > 0 and size["fixed_overhead_bytes"] > 0
     assert result["skip_review"] is False
     assert len(result["rules_sha256"]) == 64 and result["force"] is False
 
@@ -39,15 +39,15 @@ def test_nothing_to_review_needs_no_reviewer(python_exe, tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_large_file_keeps_one_reviewer_with_hunks(python_exe, tmp_path, tracked):
+def test_large_file_keeps_one_reviewer_with_identity(python_exe, tmp_path, tracked):
     _, work, _ = started(python_exe, tmp_path)
     (work / "src/big.py").write_text("".join(f"v{i} = {i}\n" for i in range(2300)))
     if tracked:
         commit(work, "feat: 大文件")
     result = prepare(python_exe, work)
     size = result["size"]
-    assert size["lines"] == 2300 and size["reviewers"] == 1 and size["over_capacity"]
-    assert result["plan"]["slots"][0]["hunks"][0]["range"] == "@@ -0,0 +1,2300 @@"
+    assert size["lines"] == 2300 and size["reviewers"] == 1
+    assert result["plan"]["slots"][0]["items"][0]["comparisons"][0]["after"]["lines"] == 2300
 
 
 def baseline(python_exe, work):
@@ -58,7 +58,23 @@ def baseline(python_exe, work):
     return prepare(python_exe, work)
 
 
+def verified_run(exe, work, against):
+    from test_review_packets import save, read, answer
+    from tempfile import mkdtemp
+    run = Path(mkdtemp(dir=work.parent))
+    opts = [] if prepare(exe, work)["left"] == against else ["--force"]
+    payload(mdf(exe, "review-packet", "--repo", str(work), "--output-dir", str(run), *opts))
+    for file in run.glob("shard-*.json"):
+        row = answer(read(file))
+        save(run / "reports" / (row["id"] + ".json"), row)
+    return str(run)
+
+
 def record_result(python_exe, work, *, against, head, extra=()):
+    from mdf_core.reviewing.prepare import delivery_of
+    from mdf_core.workspace.gitutil import git_is_clean
+    if delivery_of(work) and git_is_clean(work) and not prepare(python_exe, work)["skip_review"]:
+        extra = (*extra, "--run-dir", verified_run(python_exe, work, against))
     return payload(mdf(python_exe, "review-record", "--repo", str(work),
                        "--against", against, "--head", head, *extra))["result"]
 
@@ -333,7 +349,7 @@ def test_review_record_reports_clear_changed_on_concurrent_update(python_exe, tm
 
     monkeypatch.setattr(clear_commits, "record", racing_record)
     review_prepare.command_review_record(argparse.Namespace(
-        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False, run_dir=None,
+        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False, run_dir=verified_run(python_exe, work, first["head"]),
     ))
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True

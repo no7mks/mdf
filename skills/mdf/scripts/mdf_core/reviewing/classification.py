@@ -4,15 +4,9 @@ from collections import defaultdict
 from mdf_core.execution.modules import source_modules
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.incremental_plan import rule_paths
-from .capacity import MAX_SHARD_DIFF_BYTES, MAX_SHARD_DIFF_LINES, MAX_SHARD_FILES
 from .git_evidence import sources
 from .incremental_route import old_findings
 from .interaction import interaction_groups
-
-
-def dimensions(size):
-    limits = (('diff_lines', MAX_SHARD_DIFF_LINES), ('text_files', MAX_SHARD_FILES), ('diff_bytes', MAX_SHARD_DIFF_BYTES))
-    return [key for key, limit in limits if size[key] > limit]
 
 
 def classify(repo, left, head, config, review, paths, rows, changed, dirty, snapshot, verified, previous, prior):
@@ -28,7 +22,8 @@ def classify(repo, left, head, config, review, paths, rows, changed, dirty, snap
         rules = rule_paths(repo, left) | rule_paths(repo, head)
         old = {f['path'] for _, f in old_findings(previous).values()}
         old.update({p for k, p in prior['exact_moves'].items() if k in old})
-        unresolved = [c['evidence'] for c in previous['boundary_review']['checks'] if c['result'] == 'finding']
+        unresolved = [c['evidence'] for group in [previous['boundary_review']['checks'], *(r['boundary_checks'] for r in previous['reviewers'])]
+                      for c in group if c['result'] == 'finding']
         for path in zeros:
             reasons = guards[path]
             if path not in primary or path not in interaction['upstream']:
