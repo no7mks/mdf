@@ -58,7 +58,8 @@ def check_clean(repo, state):
 
 def clean_worktree(repo, state):
     owner = check_clean(repo, state)
-    cleanup(repo, state)
+    if not state.get("completed"):
+        cleanup(repo, state)
     if owner and owner != primary_worktree(repo):
         git(primary_worktree(repo), "worktree", "remove", str(owner))
 
@@ -80,6 +81,8 @@ def check_cleanup(repo, state):
         if not proof["delivery_succeeded"] or pull["repo_id"] != state["repo_id"] or proof["merge_commit"] != state["merge_commit"]:
             raise MDFError("原 PR 身份或历史变化", code="pull_state_changed")
         remote = remote_source_head(repo, source)
+        if state.get("completed") and (local or remote or (owner and str(owner) != state.get("worktree"))):
+            raise MDFError("已清理的 PR source 或工作区重新出现，保留现场", code="pull_state_changed")
         if remote not in (None, head) or (remote and not (owner or local)):
             raise MDFError("清理缺少对应 source", code="pull_state_changed")
         if source.startswith("pm/"):
@@ -97,7 +100,7 @@ def check_cleanup(repo, state):
 
 def cleanup_state(repo, state):
     check_cleanup(repo, state)
-    if state["remote"] and state.get("delete_remote_source", True):
+    if state["remote"] and not state.get("completed") and state.get("delete_remote_source", True):
         cleanup_remote(repo, state["source"], state["head"])
     clean_worktree(repo, state)
 
@@ -370,11 +373,13 @@ def finish_release(repo, plan, args):
                 raise
             sync = prepare_sync(repo, source, version, record, trunk_policy(repo))
             from mdf_core.lifecycle import pull_finish
-            work = Path(sync["worktree"])
             settings = plan["settings"]
-            result = captured(pull_finish._finish, work, sync["source"], settings, phase="pr", number=None)
-            if not result.get("completed"):
-                return {**result, "next_intent": "pr-watch"}
+            work = repo
+            if sync["next_intent"] == "pr":
+                work = Path(sync["worktree"])
+                result = captured(pull_finish._finish, work, sync["source"], settings, phase="pr", number=None)
+                if not result.get("completed"):
+                    return {**result, "next_intent": "pr-watch"}
             def journal(at, sync_state):
                 save_cleanup(at, {**plan, **state}, {**sync_state, "remote": True}, key="sync_cleanup")
             captured(pull_finish._finish, work, sync["source"], settings, phase="close-out", number=None, before_cleanup=journal)

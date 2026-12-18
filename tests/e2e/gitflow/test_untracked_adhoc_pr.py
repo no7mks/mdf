@@ -82,3 +82,30 @@ def test_external_merge_is_verified_before_creating_recovery_record(python_exe, 
     result = finish_delivery(python_exe, "finish-gitflow", "--repo", str(work))
     assert result.returncode != 0 and "head_not_in_target" in result.stderr
     assert git(work, "branch", "--show-current").stdout.strip() == "chore/docs"
+
+
+def test_ordinary_source_with_broken_delivery_blocks_before_sync(python_exe, tmp_path, monkeypatch):
+    from support_github_flow import error_of
+    repo, remote, work, platform = prepare_change_only(python_exe, tmp_path, monkeypatch)
+    source = "chore/docs"
+    root = work / "changes/unreleased/service-health"
+    (root / "CHANGE.md").unlink()
+    (root / "delivery.json").write_text("{broken")
+    commit(work)
+    git(work, "push", "origin", source)
+    pull = platform.create(source, "develop", "test: 外部 PR", "")
+    merged = platform.merge(1, tmp_path)
+    before = git(repo, "rev-parse", "develop", source).stdout
+    refs = git(remote, "show-ref").stdout
+    assert payload(mdf(python_exe, "pr", "--repo", str(work)))["status"] == "merged"
+    result = mdf(python_exe, "finish-gitflow", "--repo", str(work))
+    error = error_of(result)
+    assert error["error"] == "invalid_delivery", result.stderr
+    details = error["details"]
+    assert details["status"] == "merged" and details["delivery_succeeded"] and not details["completed"]
+    assert details["blocked_stage"] == "materials" and details["completed_actions"] == []
+    assert details["head"] == pull["head"] and details["target_tip"] == details["merge_commit"] == merged
+    assert details["local_exists"] and details["remote_exists"] and details["retained_worktree"] == str(work)
+    assert git(repo, "rev-parse", "develop", source).stdout == before
+    assert git(remote, "show-ref").stdout == refs
+    assert git(work, "branch", "--show-current").stdout.strip() == source

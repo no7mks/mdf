@@ -392,6 +392,8 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
     try:
         pm_site()
         done = check_site(repo, state, kind)
+        if sync_pm and before_cleanup is not None and not state["local_exists"] and state["remote_exists"]:
+            raise MDFError("补账分支已在本地清理，远端 source 重新出现", code="pull_state_changed")
         if not state["local_exists"] and not state["remote_exists"] and state["retained_worktree"]:
             config = git(repo, "config", "--local", "--get-regexp", rf"^branch\.{re.escape(source)}\.", check=False)
             if config.returncode not in (0, 1):
@@ -439,6 +441,9 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
         if done:
             if not contains(repo, merged if pm or (publishes and not github) else head, sha(repo, f"refs/heads/{target}")):
                 raise MDFError("本地目标缺少合入证据", code="pull_state_changed")
+            if before_cleanup is not None:
+                # refs 已清理，reconcile 在移除保留的 worktree 前仍需保存复核结果。
+                before_cleanup(repo, dict(state, completed=True, remaining_actions=[]))
         else:
             stage = "sync"
             recheck()
