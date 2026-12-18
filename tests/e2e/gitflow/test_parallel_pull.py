@@ -1,10 +1,13 @@
 """并行 PR 的冷启动核验，使用真实 Git remote 与离线 GitHub API。"""
+from copy import deepcopy
 import json
+import shutil
 
 import pytest
 
 from mdf_core.lifecycle import pull_finish, pull_watch
 from mdf_core.foundation import waiting
+from mdf_core.foundation.errors import MDFError
 from support_gate import Gate
 from support_github_flow import error_of
 
@@ -72,12 +75,32 @@ def test_parallel_pull(python_exe, tmp_path, monkeypatch, ledger):
         for where in (repo, remote):
             assert not git(where, "for-each-ref", f"refs/heads/{pull['source']}").stdout
         assert payload(mdf(python_exe, "pr", *args))["status"] == "merged"
+    assert payload(mdf(python_exe, "pr-watch", *args))["status"] == "merged"
+
+
+@pytest.fixture(scope="module")
+def merged_template(python_exe, tmp_path_factory):
+    # 每个 worker 只生成一次双 PR 历史。先解开模板的 worktree，避免副本引用同一 Git common dir。
+    with pytest.MonkeyPatch.context() as patch:
+        repo, remote, work, gate = parallel(python_exe, tmp_path_factory.mktemp("parallel"), patch)
+    git(repo, "worktree", "remove", str(work))
+    return repo, remote, gate
 
 
 @pytest.fixture
-def case(python_exe, tmp_path, monkeypatch):
-    repo, remote, work, gate = parallel(python_exe, tmp_path, monkeypatch)
+def case(python_exe, tmp_path, monkeypatch, merged_template):
+    original, bare, template = merged_template
+    repo = shutil.copytree(original, tmp_path / "repo", symlinks=True)
+    remote = shutil.copytree(bare, tmp_path / "origin.git", symlinks=True)
+    git(repo, "remote", "set-url", "origin", str(remote))
+    gate = deepcopy(template)
+    gate.repo = repo
     pull = gate.get(1)
+    work = tmp_path / "repo-worktrees" / pull["source"]
+    git(repo, "worktree", "add", str(work), pull["source"])
+    for module in (pull_finish, pull_watch):
+        monkeypatch.setattr(module, "Forge", lambda *_: gate)
+        monkeypatch.setattr(module, "origin", lambda *_: gate.identity)
 
     def call(entry, *args):
         return mdf(python_exe, entry, "--repo", str(repo), "--source", pull["source"], "--pull", "1", *args)
@@ -284,6 +307,7 @@ def test_changed_merge_tree_preserves_parents(case, change):
     base, head = gate.run["head_sha"], gate.raw["head"]["sha"]
     if change == "extra":
         peer = repo.parent / "platform-1"
+        git(repo, "clone", "--branch", "develop", str(remote), str(peer))
         (peer / "extra").write_text("额外改动")
         commit(peer)
         git(peer, "push")
@@ -297,3 +321,280 @@ def test_changed_merge_tree_preserves_parents(case, change):
     assert error_of(call("finish-gitflow"))["error"] == "candidate_tree_mismatch"
     assert git(work, "rev-parse", "HEAD").stdout.strip() == head
     assert git(remote, "rev-parse", gate.raw["head"]["ref"]).stdout.strip() == head
+
+def same_tree(repo, remote, gate):
+    head = gate.raw["head"]["sha"]
+    base = git(repo, "rev-parse", "develop").stdout.strip()
+    merge = git(remote, "commit-tree", head + "^{tree}", "-p", base, "-p", head, "-m", "test: 合回后合并").stdout.strip()
+    git(remote, "update-ref", "refs/heads/develop", merge)
+    git(repo, "fetch", "origin")
+    gate.raw["merge_commit_sha"] = gate.push["head_sha"] = merge
+    gate.checks = []
+    api = gate.api
+
+    def responses(path, *args):
+        if path.partition("?")[0].endswith("/issues/1/comments"):
+            return []
+        return api(path, *args)
+
+    gate.api = responses
+
+
+@pytest.mark.parametrize("integrated", [True, False])
+@pytest.mark.parametrize("errors", [1, 3])
+def test_watch_retries_fetch(case, monkeypatch, integrated, errors):
+    repo, remote, work, gate, call = case
+    if integrated:
+        same_tree(repo, remote, gate)
+    original = pull_watch.git
+    fetches, delays = [], []
+
+    def fetch(path, *args, **kwargs):
+        if args[0] == "fetch":
+            fetches.append(args)
+            if len(fetches) <= errors:
+                raise MDFError("fetch 失败", code="command_failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(pull_watch, "git", fetch)
+    monkeypatch.setattr(pull_watch, "sleep", delays.append)
+    result = payload(call("pr-watch"))
+    assert result["status"] == ("merged" if errors == 1 else "query_failed")
+    assert delays == [15, 30][:errors]
+    if errors == 3:
+        assert len(fetches) == 3 and result["error"] == "fetch 失败"
+
+
+@pytest.mark.parametrize("code", ["forge_failed", "forge_invalid_response"])
+@pytest.mark.parametrize("errors", [1, 3])
+def test_watch_retries_evidence(case, monkeypatch, code, errors):
+    repo, remote, work, gate, call = case
+    api = gate.api
+    attempts, delays = [], []
+
+    def interrupted(path, *args):
+        if "/statuses?" in path:
+            attempts.append(path)
+            if len(attempts) <= errors:
+                raise MDFError("证据查询失败", code=code)
+        return api(path, *args)
+
+    gate.api = interrupted
+    monkeypatch.setattr(pull_watch, "sleep", delays.append)
+    result = payload(call("pr-watch"))
+    assert result["status"] == ("merged" if errors == 1 else "query_failed")
+    assert delays == [15, 30][:errors] and len(attempts) == 3
+    if errors == 3:
+        assert result["last"]["details"]["M"] == gate.raw["merge_commit_sha"]
+    assert git(work, "branch", "--show-current").stdout.strip() == gate.raw["head"]["ref"]
+
+
+def test_watch_same_tree_defers_fetch_until_green(case, monkeypatch):
+    repo, remote, work, gate, call = case
+    same_tree(repo, remote, gate)
+    original = pull_watch.git
+    fetches, delays = [], []
+
+    def recorded(path, *args, **kwargs):
+        if args[0] == "fetch":
+            fetches.append(gate.push["status"])
+        return original(path, *args, **kwargs)
+
+    def advance(delay):
+        delays.append(delay)
+        if len(delays) == 2:
+            gate.push.update(status="completed", conclusion="success")
+            gate.jobs[12] = jobs
+
+    gate.push.update(status="in_progress", conclusion=None)
+    jobs, gate.jobs[12] = gate.jobs[12], []
+    monkeypatch.setattr(pull_watch, "git", recorded)
+    monkeypatch.setattr(pull_watch, "sleep", advance)
+    assert payload(call("pr-watch"))["status"] == "merged"
+    assert fetches == ["completed"] and delays == [15, 30]
+    assert payload(call("pr"))["completed"]
+    assert payload(call("finish-gitflow"))["completed"]
+    assert not any(path == "graphql" or "/issues/comments/" in path or "/actions/runs/10" in path for path in gate.calls)
+
+
+def test_wrong_head_precedes_fetch(case, monkeypatch):
+    repo, remote, work, gate, call = case
+
+    def offline(*args, **kwargs):
+        pytest.fail("错误 head 不得触发 fetch")
+
+    monkeypatch.setattr(pull_watch, "git", offline)
+    error = error_of(call("pr-watch", "--head", "0"*40))
+    assert error["error"] == "pull_state_changed"
+    assert error["details"]["M"] == gate.raw["merge_commit_sha"]
+    assert error["details"]["expected_head"] == "0"*40
+
+
+def test_watch_cold_clone_without_source_object(case, python_exe):
+    from _support import run
+    repo, remote, work, gate, call = case
+    cold = repo.parent / "cold"
+    git(repo, "clone", "--no-local", "--single-branch", "--branch", "master", str(remote), str(cold))
+    head = gate.raw["head"]["sha"]
+    assert run(["git", "cat-file", "-e", head], cwd=cold).returncode != 0
+    gate.repo = cold
+    result = payload(mdf(python_exe, "pr-watch", "--repo", str(cold), "--pull", "1",
+                         "--source", gate.raw["head"]["ref"], "--head", head))
+    assert result["status"] == "merged"
+    assert git(cold, "rev-parse", "origin/develop").stdout.strip() == gate.raw["merge_commit_sha"]
+    assert not git(cold, "for-each-ref", "refs/heads/" + gate.raw["head"]["ref"]).stdout
+
+@pytest.mark.parametrize("stage", ["target", "snapshot", "bound"])
+def test_pending_integration_receipt(case, stage):
+    from mdf_core.lifecycle.target_integration import state_path
+    repo, remote, work, gate, call = case
+    head = gate.raw["head"]["sha"]
+    source = gate.raw["head"]["ref"]
+    receipt = {"base": head}
+    path = state_path(repo, source)
+    path.write_text(json.dumps(receipt))
+    assert payload(call("pr"))["completed"]
+    if stage == "target":
+        receipt.update(target="develop", target_head=gate.run["head_sha"])
+    elif stage == "snapshot":
+        receipt.update(review_snapshot={"kind": "incremental-integration", "head": head}, review_bound=False)
+    else:
+        receipt.update(review_bound=True)
+    path.write_text(json.dumps(receipt))
+    before = git(repo, "rev-parse", "develop").stdout
+    for entry in ("pr-watch", "pr", "finish-gitflow"):
+        assert error_of(call(entry))["error"] == "pull_state_changed"
+    assert git(repo, "rev-parse", "develop").stdout == before
+    assert git(work, "branch", "--show-current").stdout.strip() == source
+    assert git(remote, "rev-parse", source).stdout.strip() == head
+
+
+@pytest.mark.parametrize("phase", ["status", "dispatch"])
+def test_pending_human_comment_handoff(case, monkeypatch, phase):
+    repo, remote, work, gate, call = case
+    if phase == "status":
+        gate.statuses[0]["state"] = "pending"
+    else:
+        gate.run.update(status="in_progress", conclusion=None, run_attempt=2)
+    api = gate.api
+
+    def with_comment(path, *args):
+        if "/issues/1/comments?" in path:
+            return [gate.comment, dict(gate.comment, id=101, user={"login": "reviewer"}, body="请核对")]
+        return api(path, *args)
+
+    gate.api = with_comment
+    monkeypatch.setattr(pull_watch, "sleep", lambda _: pytest.fail("先交接新评论"))
+    result = payload(call("pr-watch"))
+    assert result["status"] == "comments_updated"
+    assert any(item["author"] == "reviewer" for item in result["comments"])
+    gate.statuses[0]["state"] = "success"
+    gate.run.update(status="completed", conclusion="success")
+    gate.comment["body"] = gate.comment["body"].replace("**Attempt:** `1`", f"**Attempt:** `{gate.run['run_attempt']}`")
+    handled = [arg for item in result["comments"] for arg in ("--handled-comment", item["version"])]
+    assert payload(call("pr-watch", *handled))["status"] == "merged"
+
+
+def test_open_backoff_does_not_consume_status_window(case, monkeypatch):
+    repo, remote, work, gate, call = case
+    clock, delays = [1000], []
+    statuses, gate.statuses = gate.statuses, []
+    gate.raw.update(merged=False, state="open", merged_at=None)
+    api = gate.api
+
+    def pending(path, *args):
+        if "/issues/1/comments?" in path and not gate.raw["merged"]:
+            return []
+        return api(path, *args)
+
+    def advance(delay):
+        clock[0] += delay
+        delays.append(delay)
+        if len(delays) == 3:
+            gate.raw.update(merged=True, state="closed", merged_at=gate.time)
+        if len(delays) == 4:
+            gate.statuses = statuses
+
+    gate.api = pending
+    monkeypatch.setattr(waiting.time, "time", lambda: clock[0])
+    monkeypatch.setattr(pull_watch, "sleep", advance)
+    assert payload(call("pr-watch"))["status"] == "merged"
+    assert delays == [15, 30, 60, 15]
+
+
+def test_watch_rejects_attempt_regression_then_accepts_bound_rerun(case, monkeypatch):
+    repo, remote, work, gate, call = case
+    delays = []
+    gate.run.update(status="queued", conclusion=None)
+
+    def advance(seconds):
+        delays.append(seconds)
+        if len(delays) == 1:
+            gate.run.update(run_attempt=2, status="in_progress")
+        elif len(delays) == 2:
+            gate.run.update(run_attempt=1, status="completed", conclusion="success")
+        elif len(delays) == 3:
+            gate.run["run_attempt"] = 2
+            gate.comment["body"] = gate.comment["body"].replace("**Attempt:** `1`", "**Attempt:** `2`")
+        else:
+            pytest.fail("已绑定最新 attempt 后仍在等待")
+
+    monkeypatch.setattr(pull_watch, "sleep", advance)
+    result = payload(call("pr-watch"))
+    assert delays == [15, 30, 60] and result["status"] == "merged"
+    assert [item["attempt"] for item in result["checks"] if item["kind"] == "workflow" and item["id"] == 10] == [2]
+
+
+@pytest.mark.parametrize("source", ["prod", "live", "scratch", "fast/test", "feature/test", "bugfix/test"])
+def test_non_adhoc_uses_original_gate(python_exe, tmp_path, monkeypatch, source):
+    from support_delivery import start_repo
+    repo, remote = start_repo(tmp_path)
+    manifest = repo / ".mdf/manifest.yaml"
+    manifest.write_text(manifest.read_text() + "\ncloseout:\n  mode: pr\n  provider: github\nworkflow:\n  trunk: live\n")
+    commit(repo)
+    git(repo, "switch", "-c", source)
+    if source.startswith("feature/"):
+        root = write_change(repo, source, "test")
+        (root / "delivery.json").write_text(json.dumps({"branch": source, "slug": "test"}))
+    elif source in {"prod", "live"}:
+        # 有 Change 后不再符合快车道资格，须独立按 T 或工作区的常驻分支规则排除。
+        write_change(repo, source, source)
+    else:
+        (repo / "src/service.py").write_text("fixed = True\n")
+    commit(repo)
+    git(repo, "switch", "-C", "develop", "master")
+    manifest.write_text(manifest.read_text().replace("trunk: live", "trunk: prod"))
+    commit(repo)
+    base, head = git(repo, "rev-parse", "develop", source).stdout.split()
+    tree = git(repo, "merge-tree", "--write-tree", base, head).stdout.strip()
+    git(repo, "merge", "--no-ff", "--no-edit", source)
+    merge = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "push", "origin", source, "develop")
+    git(repo, "switch", "master")
+    gate = Gate(repo, source, base, head, merge, tree)
+    for module in (pull_finish, pull_watch):
+        monkeypatch.setattr(module, "Forge", lambda *_: gate)
+        monkeypatch.setattr(module, "origin", lambda *_: gate.identity)
+    for entry in ("pr-watch", "pr", "finish-gitflow"):
+        result = mdf(python_exe, entry, "--repo", str(repo), "--source", source, "--pull", "1")
+        assert error_of(result)["error"] == "target_not_integrated"
+    assert not any("/statuses?" in path or path == "graphql" for path in gate.calls)
+    assert git(remote, "rev-parse", source).stdout.strip() == head
+
+
+def test_evidence_success_resets_consecutive_failures(case, monkeypatch):
+    repo, remote, work, gate, call = case
+    api = gate.api
+    attempts, delays = [], []
+
+    def intermittent(path, *args):
+        if "/statuses?" in path:
+            attempts.append(path)
+            if len(attempts) in {1, 2, 4}:
+                raise MDFError("查询失败", code="forge_failed")
+        return api(path, *args)
+
+    gate.api = intermittent
+    monkeypatch.setattr(pull_watch, "sleep", delays.append)
+    assert payload(call("pr-watch"))["status"] == "merged"
+    assert len(attempts) == 6 and delays == [15, 30, 60]

@@ -20,7 +20,12 @@ def ordinary_adhoc(repo, source, target, base, head):
         return False
     if branch_details(source, trunk=trunks[0], repo=repo, ref=head)["kind"] != "adhoc":
         return False
-    require_source(source)
+    try:
+        require_source(source)
+    except MDFError as exc:
+        if exc.code != "stage_branch":
+            raise
+        return False
     ordinary = ordinary_source(source)
     if source.startswith("fast/") and not ordinary:
         return False
@@ -55,7 +60,9 @@ def check_anchor(repo, source, head, explicit_head=None):
     integration = state_path(repo, source)
     if integration.exists():
         receipt = read_json(integration)
-        if receipt.get("pending") or receipt.get("accepted_head", head) != head:
+        # consolidate 仅写 base。开始合流后先记录 target，完成时才写 accepted_head。
+        started = {"target", "target_head", "merge_input", "review_snapshot", "review_bound"} & receipt.keys()
+        if receipt.get("pending") or (started and "accepted_head" not in receipt) or receipt.get("accepted_head", head) != head:
             raise MDFError("增量验收回执与 source 不一致", code="pull_state_changed")
 
 

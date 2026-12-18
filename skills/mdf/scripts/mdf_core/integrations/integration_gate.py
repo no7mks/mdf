@@ -36,7 +36,9 @@ def latest_statuses(rows):
     for row in rows:
         if not positive(row["id"]) or not row["context"]:
             raise MDFError("commit status 身份无效", code="forge_invalid_response")
-        key = row["context"].casefold()
+        # IG 大小写变体不得遮蔽最新记录。第三方 context 按原名独立核验。
+        context = row["context"]
+        key = CONTEXT if context.casefold() == CONTEXT else context
         order = timestamp(row["created_at"]), row["id"]
         if key not in latest or order > latest[key][0]:
             latest[key] = order, row

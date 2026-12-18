@@ -345,21 +345,20 @@ def pull_status(forge, number, origin_runs, known_runs=(), handled_comments=(), 
                         for row in rows if not row["system"]]
             get_status = gitlab_status
         snapshot = {"pull_request": pull, "comments": [item for item in comments if item["version"] not in handled_comments]}
+        if pull["state"] == "closed" or (expected_head is not None and pull["head"] != expected_head):
+            return snapshot
         if verify and forge.github and pull["state"] == "merged":
             try:
-                parallel = verify(pull, raw)
+                snapshot["merge_verified"], parallel = verify(pull, raw)
             except MDFError as exc:
                 if isinstance(exc.details, dict):
                     exc.details.update(snapshot, expected_head=expected_head)
                 raise
-            snapshot["merge_verified"] = True
             if parallel is not None:
                 comment = parallel.pop("result_comment")
                 snapshot["comments"] = [item for item in snapshot["comments"] if not (
                     item["kind"] == "issue" and item["id"] == comment["id"] and item["body"] == comment["body"])]
                 return {**snapshot, **parallel}
-        if pull["state"] == "closed" or (expected_head is not None and pull["head"] != expected_head):
-            return snapshot
         try:
             status = get_status(forge, endpoint, raw, origin_runs, known_runs, rows)
         except (MDFError, KeyError, TypeError, AttributeError) as exc:

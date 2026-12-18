@@ -7,11 +7,12 @@ from time import sleep
 from mdf_core.foundation import waiting
 from mdf_core.workspace.squash import common_dir
 from mdf_core.foundation.errors import MDFError, emit
+from mdf_core.integrations.integration_gate import BOT
 from mdf_core.integrations.pull_status import check_failures, pull_status
-from mdf_core.lifecycle.parallel_pull import ParallelPull
-from mdf_core.lifecycle.pull_finish import Forge, lookup_pull, origin, verified_merge
+from mdf_core.lifecycle.parallel_pull import ParallelPull, diagnosis
+from mdf_core.lifecycle.pull_finish import Forge, lookup_pull, merge_facts, origin, verified_merge
 from mdf_core.workspace.gitutil import current_branch, repo_path, require_git_root
-from mdf_core.workspace.merge_policy import configured_delivery, git
+from mdf_core.workspace.merge_policy import ancestor, configured_delivery, git
 
 
 def record_poll(report, result):
@@ -93,15 +94,24 @@ def _watch(repo, source, forge, report, checkpoint, state, explicit_head):
         return [{"kind": kind, "project_id": project, "id": run_id, "attempt": attempt}
                 for (kind, project, run_id), attempt in known_attempts.items()]
 
+    def fetch_target():
+        git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
+            "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
+
     def verify(pull, raw):
         if pull["id"] != number:
             raise MDFError("平台返回了不同的 PR", code="pull_state_changed")
-        state.setdefault("merged_at", waiting.time.time())
+        if "merged_at" not in state:
+            state.update(merged_at=waiting.time.time(), delay=15)
+        # 已合回的候选仍在 CI 通过后刷新远端并核验。冷启动缺对象时先取回 target。
+        merged = pull.get("merge_commit")
+        if (isinstance(merged, str) and re.fullmatch("[0-9a-f]{40}", merged)
+                and ancestor(repo, f"{merged}^1", expected_head)):
+            return False, None
         parallel = ParallelPull(forge, raw, explicit_head, tuple(state["origins"]), tuple(known_attempts))
-        git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
-            "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
+        fetch_target()
         verified_merge(repo, pull, source, target, expected_head, parallel)
-        return parallel.snapshot
+        return True, parallel.snapshot
 
     def pause(error=None, limit=None):
         state["failures"] = state["failures"] + 1 if error else 0
@@ -152,15 +162,19 @@ def _watch(repo, source, forge, report, checkpoint, state, explicit_head):
                     key = ("workflow", None, run["id"])
                     known_attempts[key] = max(run["attempt"], known_attempts.get(key, 0))
                     state["runs"] = run_attempts()
+                comments = exc.details["comments"]
+                if any(item["author"] != BOT for item in comments):
+                    return {**result, "status": "comments_updated", "pull_request": exc.details["pull_request"], "comments": comments}
                 previous = None
                 pause(limit=limit)
                 continue
+            failure = {"source": source, "error": str(exc), "code": exc.code}
             if isinstance(exc.details, dict) and "tree_m" in exc.details:
-                record_poll(report, {"source": source, "code": exc.code, "error": str(exc), "details": exc.details})
+                failure["details"] = exc.details
+                state["last"] = failure
+            record_poll(report, failure)
+            if exc.code not in {"forge_failed", "forge_invalid_response", "command_failed"}:
                 raise
-            if exc.code not in {"forge_failed", "forge_invalid_response"}:
-                raise
-            record_poll(report, {"source": source, "error": str(exc), "code": exc.code})
             if report is not None:
                 state["log"] = str(report)
             previous = None
@@ -175,8 +189,12 @@ def _watch(repo, source, forge, report, checkpoint, state, explicit_head):
         result = {"source": source, **snapshot}
         record_poll(report, result)
         if pull["head"] != expected_head:
-            raise MDFError("PR/MR 的源提交已变化", code="pull_state_changed",
-                           details={**result, "expected_head": expected_head})
+            changed = MDFError("PR/MR 的源提交已变化", code="pull_state_changed")
+            if pull["state"] == "merged" and pull.get("merge_commit"):
+                audit, _ = merge_facts(repo, pull, source, target)
+                changed = diagnosis(changed, audit)
+            changed.details = {**(changed.details or {}), **result, "expected_head": expected_head}
+            raise changed
         state["log"] = str(report) if report is not None else None
         state["last"] = {"pull": pull, "runs": [
             {key: item.get(key) for key in ("kind", "id", "project_id", "attempt", "conclusion", "url")}
@@ -222,13 +240,10 @@ def _watch(repo, source, forge, report, checkpoint, state, explicit_head):
                 if evidence == previous:
                     return {**result, "status": "merged"}
                 if previous is None:
-                    if merge_verified:
-                        previous = evidence
-                        continue
                     try:
-                        git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
-                            "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
-                        verified_merge(repo, pull, source, target, expected_head)
+                        if not merge_verified:
+                            fetch_target()
+                            verified_merge(repo, pull, source, target, expected_head)
                     except MDFError as exc:
                         if exc.code != "command_failed":
                             raise

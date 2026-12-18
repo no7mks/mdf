@@ -1,4 +1,6 @@
 """并行 PR 的 IG 证据、CI 归属与分支边界。"""
+import json
+
 import pytest
 
 from mdf_core.foundation.errors import MDFError
@@ -177,3 +179,74 @@ def test_scope_excludes_trunks_and_non_adhoc(tmp_path, monkeypatch, source):
         git(tmp_path, "init")
         git(tmp_path, "commit", "--allow-empty", "-m", "test: 建立基线")
     assert not parallel_pull.ordinary_adhoc(tmp_path, source, "staging", "base", "HEAD")
+
+
+def test_third_party_status_contexts_remain_distinct(evidence):
+    gate, verify = evidence
+    gate.statuses.extend([dict(gate.statuses[0], id=8, context="CI", state="failure"),
+                          dict(gate.statuses[0], id=9, context="ci", state="success")])
+    with pytest.raises(MDFError) as caught:
+        verify()
+    assert caught.value.code == "ci_failed"
+
+
+def test_case_variant_cannot_restore_older_ig_success(evidence):
+    gate, verify = evidence
+    gate.statuses.append(dict(gate.statuses[0], id=8, context="Integration-Gate/Verified-Merge", state="failure"))
+    with pytest.raises(MDFError) as caught:
+        verify()
+    assert caught.value.code == "untrusted_status_creator"
+
+
+@pytest.mark.parametrize("source", ["qa/feature/demo", "dev/2/bugfix/demo"])
+def test_role_is_out_of_scope(tmp_path, monkeypatch, source):
+    monkeypatch.setattr(parallel_pull, "permanent_trunks", lambda *_: ("master",))
+    assert not parallel_pull.ordinary_adhoc(tmp_path, source, "develop", "base", "head")
+
+
+@pytest.mark.parametrize("attempt", [
+    {"target": "develop"}, {"target_head": "b"*40}, {"review_snapshot": {"head": "a"*40}}, {"review_bound": True},
+    {"merge_input": {"before": "a"*40, "other": "b"*40}},
+])
+def test_unfinished_integration_needs_acceptance(tmp_path, monkeypatch, attempt):
+    from mdf_core.lifecycle import pull_finish, consolidation, target_integration
+    head = "a"*40
+    monkeypatch.setattr(parallel_pull, "local_head", lambda *_: head)
+    monkeypatch.setattr(parallel_pull, "sibling_worktree", lambda *_: tmp_path / "missing")
+    monkeypatch.setattr(parallel_pull, "worktree_map", lambda *_: {})
+    monkeypatch.setattr(pull_finish, "retained_owner", lambda *_, **kw: None)
+    monkeypatch.setattr(consolidation, "record_path", lambda *_: tmp_path / "missing")
+    receipt = tmp_path / "attempt.json"
+    monkeypatch.setattr(target_integration, "state_path", lambda *_: receipt)
+    receipt.write_text(json.dumps({"base": head}))
+    parallel_pull.check_anchor(tmp_path, "adhoc/demo", head)
+    receipt.write_text(json.dumps({"base": head, **attempt}))
+    with pytest.raises(MDFError) as caught:
+        parallel_pull.check_anchor(tmp_path, "adhoc/demo", head)
+    assert caught.value.code == "pull_state_changed"
+    receipt.write_text(json.dumps({"base": head, **attempt, "accepted_head": head}))
+    parallel_pull.check_anchor(tmp_path, "adhoc/demo", head)
+
+
+def test_wrong_expected_head_does_not_start_verification(evidence):
+    from mdf_core.integrations.pull_status import pull_status
+    gate, _ = evidence
+    result = pull_status(gate, 1, [], expected_head="0"*40, verify=lambda *_: pytest.fail("先核对 head"))
+    assert result["comments"] and "checks" not in result
+
+
+@pytest.mark.parametrize("code", ["forge_failed", "forge_invalid_response", "command_failed"])
+def test_audited_failures_keep_retry_budget(tmp_path, monkeypatch, code):
+    from mdf_core.lifecycle import pull_watch
+    gate = Gate(tmp_path, "adhoc/demo", "a"*40, "b"*40, "c"*40, "d"*40)
+    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (gate.get(1), "develop"))
+    delays = []
+    monkeypatch.setattr(pull_watch, "sleep", delays.append)
+
+    def unavailable(*args):
+        raise MDFError("查询失败", code=code, details={"tree_m": "d"*40})
+
+    monkeypatch.setattr(pull_watch, "pull_status", unavailable)
+    result = pull_watch.watch(tmp_path, "adhoc/demo", gate, [], False)
+    assert result["status"] == "query_failed" and delays == [15, 30]
+    assert result["last"]["details"]["tree_m"] == "d"*40
