@@ -133,7 +133,11 @@ def check_site(repo, state, kind):
     state["local_exists"] = local is not None
     remote = remote_source_head(repo, source)
     state["remote_exists"] = remote is not None
-    if (local not in (None, head) or remote not in (None, head) or (work.exists() and work != occupant and not detached)
+    from mdf_core.workspace.gitutil import resolve_git_dirs, git_common_dir
+    # 两端已清理后，原路径上的另一个独立 clone 既不是 retained owner，也不授予写权限。
+    other = resolve_git_dirs(work) if not local and not remote and not occupant and not detached else None
+    foreign = other and other[1] != git_common_dir(repo)
+    if (local not in (None, head) or remote not in (None, head) or (work.exists() and work != occupant and not detached and not foreign)
             or (occupant and sha(occupant, "HEAD") != head)):
         raise MDFError("源分支或工作区变化，保留现场", code="pull_state_changed")
     for root in {repo, occupant, detached} - {None}:

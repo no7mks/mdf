@@ -192,10 +192,12 @@ def light_receipt(repo, ctx, slug, backend):
     path = common_dir(repo) / "mdf/fast-lane" / (slug + "-review.json")
     saved = read_json(path) if path.is_file() else {}
     policy = saved.pop("policy_ref", None)
-    if (policy == ctx["policy_ref"] and saved.get("decision") == "pass" and saved.get("fast_scope_digest") == ctx["fast_scope_digest"]
+    if (saved.get("decision") == "pass" and saved.get("fast_scope_digest") == ctx["fast_scope_digest"]
             and saved.get("rules_sha256") == ctx["rules_sha256"]):
         previous = {**ctx, "head": saved["head"]}
         validate_light(previous, saved)
+        if policy != ctx["policy_ref"]:
+            write_json(path, dict(saved, policy_ref=ctx["policy_ref"]))
         return
     output = safe(repo, f".mdf/reports/fast-lane/{slug}-review")
     report = review(repo, ctx, backend, output, invoke)
