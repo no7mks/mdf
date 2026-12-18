@@ -12,8 +12,13 @@ def prepare_change_only(python_exe, tmp_path, monkeypatch, source="chore/docs"):
     root = work / "changes/unreleased/service-health"
     (root / "delivery.json").unlink()
     (root / "objectives.md").unlink()
+    # 模拟真正的无账本来源，移除 prepare 为另一交付生成的本地回执。
+    from mdf_core.lifecycle.consolidation import record_path
+    from mdf_core.lifecycle.target_integration import state_path
+    for receipt in (record_path, state_path):
+        receipt(work, "adhoc/service-health").unlink()
     git(work, "branch", "-m", source)
-    write_change(work, source, root.name)
+    write_change(work, source, root.name, fixed=True)
     commit(work)
     squash_pending(work)
     return repo, remote, work, platform
@@ -75,5 +80,5 @@ def test_external_merge_is_verified_before_creating_recovery_record(python_exe, 
     platform.create("chore/docs", "develop", "test: 外部 PR", "")
     platform.pulls[0].update(state="merged", merge_commit=git(repo, "rev-parse", "develop").stdout.strip())
     result = finish_delivery(python_exe, "finish-gitflow", "--repo", str(work))
-    assert result.returncode != 0 and "invalid_pull_merge" in result.stderr
+    assert result.returncode != 0 and "head_not_in_target" in result.stderr
     assert git(work, "branch", "--show-current").stdout.strip() == "chore/docs"

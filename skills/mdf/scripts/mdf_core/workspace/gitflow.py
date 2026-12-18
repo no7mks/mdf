@@ -501,7 +501,6 @@ def merge_preserving_checkout(repo, source, target, snapshot=None):
 def command_finish_gitflow(args) -> None:
     repo = repo_path(args.repo)
     require_git_root(repo)
-    ensure_clean(repo)
     source = args.source or current_branch(repo)
     details = branch_details(source, repo=repo)
     from mdf_core.workspace.workflow_policy import forbid_support_to_trunk
@@ -524,7 +523,7 @@ def command_finish_gitflow(args) -> None:
     if not details["supported"] and not pm_pr:
         raise MDFError("finish requires a Gitflow delivery branch",
                        code="unsupported_branch")
-    if details["kind"] == "adhoc":
+    if settings["mode"] != "pr" and details["kind"] == "adhoc":
         from mdf_core.lifecycle.adhoc_context import require_source
         require_source(repo, source)
     if getattr(args, "version", None) is not None and (
@@ -537,6 +536,7 @@ def command_finish_gitflow(args) -> None:
         finish(repo, source, settings, phase=getattr(args, "phase", "close-out"), number=getattr(args, "pull", None))
         return
     from mdf_core.lifecycle.pull_finish import finish_lock
+    ensure_clean(repo)
     with finish_lock(repo):
         finish_local(repo, source, details, args, recovered=recovered)
 

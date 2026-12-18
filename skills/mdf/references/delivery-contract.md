@@ -31,7 +31,7 @@ catch-up 从远端同名分支同步，incremental-integration 从其他分支�
 objectives 按 manifest.closeout.mode 固定收尾结构，local 使用原有 checklist。
 
 - 交付清单记录 catch-up、consolidate 等合入前工作；github-flow release 在其后记录 publish。
-- pr 按实际 merged、合并核验与关联 CI 收尾判定完成。
+- pr 核验固定 H 从正确远端 target 可达后完成。
 - close-out 按适用的发布、backmerge、source 清理与最终核验判定完成。
 - 完整交付在 pr 完成后继续 close-out；until、暂停与普通 next 的单步边界仍有效。
 

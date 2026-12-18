@@ -8,56 +8,60 @@ from mdf_core.integrations import pull_status
 from mdf_core.lifecycle import pull_watch
 
 
-MERGED = {"id": 1, "state": "merged", "source": "adhoc/docs", "target": "master", "head": "a" * 40, "merge_commit": "b" * 40}
+MERGED = {"repo_id": 1, "id": 1, "state": "merged", "source": "adhoc/docs", "target": "master", "head": "a" * 40, "merge_commit": "b" * 40}
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    from mdf_core.lifecycle.pull_finish import confirm_pull
+    def inspect(repo, pull, source, target, *, expected, **kwargs):
+        confirm_pull(pull, source, target, expected)
+        reached = pull["state"] == "merged"
+        return dict(delivery_succeeded=reached, status="merged" if reached else "unmerged", head_source="local")
+    monkeypatch.setattr(pull_watch, "inspect_pull", inspect)
+    monkeypatch.setattr(pull_watch, "watch_identity", lambda *_: {"repo_id": 1})
+    monkeypatch.setattr(pull_watch, "current_pull", lambda forge, pull: pull)
 
 
 @pytest.fixture
 def merged_watch(monkeypatch, tmp_path):
     sleeps = []
-    verified = []
-    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (MERGED, MERGED["target"]))
     monkeypatch.setattr(pull_watch, "sleep", sleeps.append)
-    monkeypatch.setattr(pull_watch, "git", lambda *args: None)
-    monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: verified.append(args[1]["merge_commit"]))
     report = tmp_path / "polls.jsonl"
 
-    def run(*snapshots, initially_open=False):
-        sequence = iter(snapshots)
-        first = True
+    def run(*snapshots):
+        sequence = list(snapshots)
+        def lookup(*args, **kwargs):
+            pull = dict(MERGED, state="open") if sequence else MERGED
+            return pull, pull["target"]
 
-        def status(*_):
-            nonlocal first
-            checks = next(sequence)
+        def status(*args):
+            checks = sequence.pop(0)
             if isinstance(checks, MDFError):
                 raise checks
-            if initially_open and first:
-                first = False
-                return {"pull_request": {**MERGED, "state": "open"}, "checks": checks, "change_requests": [], "conflicts": False}
-            return {"pull_request": MERGED, "checks": checks}
+            return {"pull_request": dict(MERGED, state="open"), "checks": checks, "change_requests": [], "conflicts": False}
 
+        monkeypatch.setattr(pull_watch, "lookup_pull", lookup)
         monkeypatch.setattr(pull_watch, "pull_status", status)
         result = pull_watch.watch(tmp_path, MERGED["source"], None, [], False, report=report)
-        assert list(sequence) == []
-        return result["status"], sleeps, verified, [json.loads(line) for line in report.read_text().splitlines()]
+        assert not sequence
+        return result["status"], sleeps, [json.loads(line) for line in report.read_text().splitlines()]
 
     return run
 
 
-def test_watch_immediately_rechecks_passing_merge(merged_watch):
-    checks = [{"id": 1, "conclusion": "success"}, {"id": 2, "conclusion": "success"}]
-    status, sleeps, verified, _ = merged_watch(checks, list(reversed(checks)))
-    assert status == "merged"
-    assert sleeps == []
-    assert verified == [MERGED["merge_commit"]]
+def test_watch_reached_before_any_checks(merged_watch):
+    status, sleeps, polls = merged_watch()
+    assert status == "merged" and sleeps == [] and len(polls) == 1
 
 
 @pytest.mark.parametrize("conclusion, expected", [("success", "merged"), ("failure", "ci_failed")])
-def test_watch_waits_for_merge_workflow(merged_watch, conclusion, expected):
+def test_watch_waits_for_open_workflow(merged_watch, conclusion, expected):
     pending = [{"id": 9, "kind": "workflow", "head": "base", "conclusion": None}]
     finished = [{**pending[0], "conclusion": conclusion}]
-    status, sleeps, _, _ = merged_watch(pending, finished, *([finished] if expected == "merged" else []))
+    status, sleeps, _ = merged_watch(pending, finished)
     assert status == expected
-    assert sleeps == [15]
+    assert sleeps == ([15, 30] if conclusion == "success" else [15])
 
 
 @pytest.mark.parametrize("dispatch_conclusion", ["success", "failure", "skipped"])
@@ -100,14 +104,12 @@ def test_watch_accepts_skipped_entry_jobs_and_waits_for_dispatch(monkeypatch, tm
 
     sleeps = []
     monkeypatch.setattr(pull_status, "pages", pages)
-    monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (MERGED, MERGED["target"]))
-    monkeypatch.setattr(pull_watch, "sleep", sleeps.append)
-    monkeypatch.setattr(pull_watch, "git", lambda *args: None)
-    monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: None)
-
-    result = pull_watch.watch(tmp_path, MERGED["source"], Forge(), [11], False)
-    assert result["status"] == ("merged" if dispatch_conclusion == "success" else "ci_failed")
-    assert sleeps == [15]
+    forge = Forge()
+    first = pull_status.pull_status(forge, 1, [11])
+    assert any(check["conclusion"] is None for check in first["checks"])
+    result = pull_status.pull_status(forge, 1, [11])
+    result["failures"] = pull_status.check_failures(result["checks"])
+    assert not result["failures"] if dispatch_conclusion == "success" else result["failures"]
     assert [check["name"] for check in result["checks"]
             if check["kind"] == "job" and check["run_id"] == 10 and check["conclusion"] == "skipped"] == entry_jobs
     if dispatch_conclusion != "success":
@@ -159,11 +161,9 @@ def watch_gate_merge(monkeypatch, tmp_path):
             pytest.fail(f"无需等待时执行了 sleep({seconds})")
 
         monkeypatch.setattr(pull_status, "pages", pages)
-        monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (MERGED, MERGED["target"]))
-        monkeypatch.setattr(pull_watch, "sleep", unexpected_sleep)
-        monkeypatch.setattr(pull_watch, "git", lambda *args: None)
-        monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: None)
-        return pull_watch.watch(tmp_path, MERGED["source"], Forge(), [], allow_skipped)
+        snapshot = pull_status.pull_status(Forge(), 1, [])
+        failures = pull_status.check_failures(snapshot["checks"], allow_skipped)
+        return {**snapshot, "status": "ci_failed" if failures else "merged", "failures": failures}
 
     return watch
 
@@ -217,18 +217,14 @@ def test_watch_restarts_after_new_run_or_attempt(merged_watch, run_id, attempt, 
     if run_id == 10:
         changed = passing + changed
     finished = [dict(item, conclusion="success") for item in changed]
-    status, sleeps, verified, _ = merged_watch(passing, changed, finished, finished)
-    assert status == "merged"
-    assert sleeps == [15]
-    assert verified == [MERGED["merge_commit"]] * 2
+    status, sleeps, _ = merged_watch(passing, changed, finished)
+    assert status == "merged" and sleeps == [15, 30, 60]
 
 
 @pytest.mark.parametrize("code", ["forge_failed", "forge_invalid_response"])
 def test_watch_retries_uncertain_recheck_even_without_visible_ci(merged_watch, code):
-    status, sleeps, verified, polls = merged_watch([], MDFError("查询不完整", code=code), [], [])
-    assert status == "merged"
-    assert sleeps == [15]
-    assert verified == [MERGED["merge_commit"]] * 2
+    status, sleeps, polls = merged_watch([], MDFError("查询不完整", code=code))
+    assert status == "merged" and sleeps == [15, 30]
     assert polls[1]["code"] == code
 
 
@@ -236,14 +232,14 @@ def test_watch_retries_uncertain_recheck_even_without_visible_ci(merged_watch, c
 def test_watch_waits_when_a_previously_associated_run_disappears(merged_watch, initially_open):
     checks = [{"kind": "workflow", "id": 9, "conclusion": "success"}]
     first = [{**checks[0], "conclusion": None}] if initially_open else checks
-    status, sleeps, _, polls = merged_watch(first, [], [], checks, checks, initially_open=initially_open)
+    status, sleeps, polls = merged_watch(first, [], [])
     assert status == "merged"
-    assert sleeps == ([15, 30, 60] if initially_open else [15, 30])
+    assert sleeps == [15, 30, 60]
     assert sum(poll.get("code") == "forge_invalid_response" for poll in polls) == 2
 
 
 def test_watch_rejects_replacement_head(monkeypatch, tmp_path):
-    pull = {"id": 1, "state": "open", "source": "adhoc/docs", "target": "master", "head": "a" * 40}
+    pull = {"repo_id": 1, "id": 1, "state": "open", "source": "adhoc/docs", "target": "master", "head": "a" * 40}
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (pull, pull["target"]))
     snapshots = iter((pull, {**pull, "state": "merged", "head": "b" * 40}))
     monkeypatch.setattr(pull_watch, "pull_status", lambda *_: {
@@ -421,8 +417,6 @@ def test_watch_merges_without_waiting_for_next_gate_run(
         monkeypatch, tmp_path, github_gate_snapshot, conclusion, listed, actions_check_first):
     forge, queried_jobs = github_gate_snapshot("workflow_dispatch", conclusion, listed, actions_check_first=actions_check_first)
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (MERGED, MERGED["target"]))
-    monkeypatch.setattr(pull_watch, "git", lambda *args: None)
-    monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: None)
 
     def unexpected_sleep(seconds):
         pytest.fail(f"已合并的 PR 不应等待其他 PR 的 CI（sleep {seconds}s）")
@@ -430,7 +424,7 @@ def test_watch_merges_without_waiting_for_next_gate_run(
     monkeypatch.setattr(pull_watch, "sleep", unexpected_sleep)
     result = pull_watch.watch(tmp_path, MERGED["source"], forge, [10, 14], False)
     assert result["status"] == "merged"
-    assert queried_jobs == [10, 11, 13, 14] * 2
+    assert queried_jobs == []
 
 
 @pytest.mark.parametrize("visible_link", [True, False])
@@ -499,7 +493,7 @@ def test_github_skipped_step_waits_for_running_job(monkeypatch):
 
 
 def test_handled_review_only_suppresses_the_same_request(monkeypatch, tmp_path):
-    pull = {"id": 1, "state": "open", "source": "adhoc/docs", "target": "master", "head": "tip"}
+    pull = {"repo_id": 1, "id": 1, "state": "open", "source": "adhoc/docs", "target": "master", "head": "tip"}
     requests = iter([["6"], ["6", "7"]])
     sleeps = []
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (pull, pull["target"]))
@@ -575,8 +569,7 @@ def test_watch_hands_comments_to_agent_and_wakes_on_edit(monkeypatch, tmp_path, 
     with pytest.raises(MDFError) as exc:
         watch(old["version"], head="c" * 40)
     assert exc.value.code == "pull_state_changed"
-    assert exc.value.details["comments"] == [changed]
-    assert exc.value.details["pull_request"]["head"] == pull["head"]
+    assert exc.value.details is None
 
 
 @pytest.mark.parametrize("state, expected", [("open", "ci_failed"), ("closed", "closed_without_merge")])
@@ -613,6 +606,9 @@ def test_github_comments_accompany_other_status_and_distinguish_edits(monkeypatc
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *args, **kwargs: (pull, pull["target"]))
     first = pull_watch.watch(tmp_path, pull["source"], Forge(), [], False)
     assert first["status"] == expected
+    if state == "closed":
+        assert "comments" not in first
+        return
     versions = {c["version"] for c in first["comments"]}
     assert len(versions) == 3 and {c["kind"] for c in first["comments"]} == {"issue", "inline", "review"}
     review["body"] = "updated review summary"
@@ -732,12 +728,12 @@ def test_watch_stops_after_three_consecutive_query_failures(tmp_path, monkeypatc
 
 
 def test_prior_attempt_cannot_complete_resumed_watch(tmp_path, monkeypatch):
-    pull = dict(MERGED)
+    pull = dict(MERGED, state="open")
     checkpoint = tmp_path / "watch.json"
     monkeypatch.setattr(pull_watch, "lookup_pull", lambda *a, **kw: (pull, pull["target"]))
     attempt = [2]
     def snapshot(*args):
-        return {"pull_request": pull, "checks": [{"kind": "workflow", "id": 8, "attempt": attempt[0],
+        return {"pull_request": pull, "change_requests": [], "conflicts": False, "checks": [{"kind": "workflow", "id": 8, "attempt": attempt[0],
                 "conclusion": "success" if attempt[0] == 1 else None}]}
     monkeypatch.setattr(pull_watch, "pull_status", snapshot)
     def interrupt(_):
@@ -811,6 +807,4 @@ def test_confirmed_merge_at_deadline_is_reported(tmp_path, monkeypatch):
         clock[0] += 1
         return {"pull_request": MERGED, "checks": []}
     monkeypatch.setattr(pull_watch, "pull_status", snapshot)
-    monkeypatch.setattr(pull_watch, "git", lambda *args: None)
-    monkeypatch.setattr(pull_watch, "verified_merge", lambda *args: None)
     assert pull_watch.watch(tmp_path, MERGED["source"], None, [], False, timeout=2)["status"] == "merged"

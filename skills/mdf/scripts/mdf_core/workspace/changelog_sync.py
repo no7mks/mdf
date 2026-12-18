@@ -201,21 +201,24 @@ def prepare(repo, source, version, record, policy):
 
 
 def complete(repo, version, record):
-    from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull, verified_merge
+    from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull
     path = state_path(repo, version)
     data = read_json(path)
     _, _, settings = sync_policy(repo, version)
     forge = Forge(repo, origin(repo, settings["provider"]))
-    git(repo, "fetch", "origin", "--prune")
+    from mdf_core.lifecycle.pull_history import inspect_pull, require_merge
+    from mdf_core.workspace.pm import require_pm_merge
     pull, target = lookup_pull(repo, forge, data["branch"])
-    if pull is None or pull["state"] != "merged":
+    proof = inspect_pull(repo, pull, data["branch"], target, recovery=True) if pull else None
+    if not proof or not proof["delivery_succeeded"]:
         raise MDFError("发布记录 PR 尚未合入", code="pr_not_merged")
-    merged = verified_merge(repo, pull, data["branch"], target, pull["head"])
+    merged = require_merge(repo, proof)
+    require_pm_merge(repo, f"{merged}^1", pull["head"], merged, data["branch"])
     published = published_head(repo, version)
     if published != record["merge_commit"] or data["published_head"] != published:
         raise MDFError("发布来源已变化", code="tag_conflict")
     require_sync_diff(repo, f"{merged}^1", merged, version)
-    require_material(repo, version, published, f"refs/remotes/origin/{target}")
+    require_material(repo, version, published, proof["target_tip"])
     if local_head(repo, data["branch"]) or sibling_worktree(repo, data["branch"]).exists():
         raise MDFError("先清理已完成的 pm 分支与 worktree", code="changelog_cleanup_required")
     if git(repo, "ls-remote", "origin", f"refs/heads/{data['branch']}").stdout.strip():

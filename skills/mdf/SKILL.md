@@ -232,7 +232,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - 创建/更新 PR、等待 CI/review、修复并持续等待；merged 且核验通过后完成 pr Goal。
 - `$mdf close-out` 执行 `references/close-out.md`。
   - local 完成本地收口；PR mode 仅执行 merged 后的发布、backmerge 与清理。
-  - PR mode 在实际 merged 与 CI 收尾后完成适用 publish，再进入 close-out。
+  - PR mode 在确认 H 从远端 target 可达后完成适用 publish，再进入 close-out。
 - `$mdf squash [--dry-run]` 仍是 squash；`--dry-run` 只产出建议、不改写历史。
 
 帮助与 CLI：

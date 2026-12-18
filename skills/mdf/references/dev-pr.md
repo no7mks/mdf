@@ -60,7 +60,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" dev-pr --repo "$REPO_ROOT" --slug <slug>
 ```
 
 - 从 chat、当前 worktree 或用户指定的 source 核对 Git、worktree 和 PR。身份仍不明确时询问用户。
-  - 已有未合入的 PR 进入步骤 3；已合入且关联 CI 收尾通过后进入步骤 4。
+  - 未合入进入步骤 3，H 从远端 target 可达后进入步骤 4。
 - 新接管可指定 slug，也可使用 CLI 的默认值。重试尚未对齐的接管时使用同一 slug。
 - fetch 后固定 local develop HEAD、origin/develop HEAD 和唯一 merge-base。
   - 无本地独有 commit 返回 no_pending_commits；不创建空分支或 PR。

@@ -78,7 +78,7 @@ github-flow 的交付目标是 `workflow.trunk`。support hotfix 走 [本地 mer
 
 ## 工作流（唯一执行契约）
 
-- PR mode 的 pr 在当前调用内等待平台合并，由 pr-watch 有界等待关联 CI 收尾，合并后先完成适用 publish，再按入口确认策略续办 close-out。
+- PR mode 通过 pr-watch 等待合入，未达时处理 CI/review。合入后先完成适用 publish，再按确认策略续办 close-out。
   正常等待不属于外部阻塞；`waiting_for_merge` 时不结束当前调用、不进入步骤 5，也不要求用户再次调用。
   completed=false 时不声明交付/Goal 完成；等待与恢复细则见 [PR](pr.md)。
 
@@ -117,7 +117,7 @@ checklist 勾选选型（release 另读 `has_dev`；不靠 `0,0` 发明开发阶
 ## 术语与数据结构
 
 清单止于 consolidate，github-flow release 还包含 publish。前置全勾后按 `delivery route` 选择下一阶段。走 pr 的交付还须核对 [PR 恢复状态](pr.md#恢复路由与返工上下文)。
-merged 但关联 CI 未收尾或缺少证据时先恢复 pr，按 [PR 轮询](pr.md#当前调用内轮询) 核验，通过后按 workflow 选择适用 publish 或 close-out。
+以固定 H 从新鲜远端 target 可达为准。通过后按 workflow 选择适用 publish 或 close-out。
 已完成收口须有 finish-gitflow 的实际完成证据，不以 checklist 全勾跳过续办。
 
 Select 读取 `delivery route` 的 `next` 与 `state`：
@@ -128,7 +128,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 
 - `--yolo` 下 design 为 `ready`；非 yolo 的 design 为 `awaiting_design_approval`。
 - needs_design 为 yes 且 objectives 没有 design 清单行时，delivery route 停止并说明缺 design 项，不跳到下一项。
-- 清单勾完后，`delivery route` 按实际合入、tag 与记录同步返回 merge、pr、publish、sync-changelog 或 close-out。走 pr 时再核平台与关联 CI。
+- 清单勾完后 `delivery route` 依据 tracking ref 建议下一阶段，走 pr 时以 CLI 刷新的结果为准。
 - local 通过目标合并历史、适用的 tag 和实际 source refs 核验收口。
 - `delivery complete-stage` 只自动完成 verify，且须在 owner worktree、无进行中的 merge。
 

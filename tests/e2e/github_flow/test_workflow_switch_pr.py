@@ -147,8 +147,8 @@ def test_first_audit_collects_forge_evidence_for_new_trunk(python_exe, tmp_path,
     git(repo, "merge", "--no-ff", "--no-edit", prepared["source"])
     proof = _pull(repo, prepared["source"], "main", 1)
     raw = {"number": 1, "html_url": proof["url"], "merged": True, "merge_commit_sha": proof["merge_commit"],
-           "head": {"sha": proof["head"], "ref": proof["source"], "repo": {"full_name": "test/project"}},
-           "base": {"ref": "main", "repo": {"full_name": "test/project"}}}
+           "head": {"sha": proof["head"], "ref": proof["source"], "repo": {"id": 3, "full_name": "test/project"}},
+           "base": {"ref": "main", "repo": {"id": 3, "full_name": "test/project"}}}
 
     def api(self, endpoint):
         if endpoint == self.endpoint + "/1":

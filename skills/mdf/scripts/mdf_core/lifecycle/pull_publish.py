@@ -118,7 +118,8 @@ def backmerge(repo, state, label, *, source_cleaned=False, published_version=Non
     head = sha(work, "HEAD")
     back["head"] = head
     result = git(work, "push", "--no-follow-tags", "origin", f"{head}:refs/heads/develop", check=False)
-    git(repo, "fetch", "origin", "--prune")
+    from mdf_core.lifecycle.pull_history import refresh
+    refresh(repo, "develop")
     if ancestor(repo, merged, remote) and ancestor(repo, head, remote):
         sync_local(repo, "develop", integrate_develop=True)
         return True

@@ -6,7 +6,7 @@ import pytest
 from mdf_test_support import git, payload
 from support_github_flow import has_ref
 from support_reconcile import repository, change, prepare, spec_file, apply, call, proof
-from test_channels import finish_after_comments, platform_for
+from test_channels import check_comments, finish_after_comments, platform_for
 
 
 @pytest.mark.parametrize("flow", ["github", "gitflow", "gitflow_hotfix", "support"])
@@ -60,6 +60,7 @@ def test_release_sequences_preserve_fixed_publication(python_exe, tmp_path, monk
         else:
             assert platform.pulls[0]["source"].startswith("pm/patch-record-")
             assert has_ref(remote, f"refs/tags/v{version}")
+        check_comments(work, platform)
         platform.merge(1, tmp_path)
         result = finish_after_comments(python_exe, work, platform, evidence)
     assert result["completed"]

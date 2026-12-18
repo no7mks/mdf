@@ -91,9 +91,9 @@ def test_pr_merge_cannot_add_content_outside_accepted_source(python_exe, tmp_pat
     git(platform_work, "push", "--force", "origin", "master")
     platform.pulls[0]["merge_commit"] = git(platform_work, "rev-parse", "HEAD").stdout.strip()
     result = mdf(python_exe, "pr", "--repo", str(work))
-    assert result.returncode != 0
-    assert error_of(result)["error"] == "invalid_pull_merge"
+    assert payload(result)["status"] == "merged"
     result = mdf(python_exe, "publish", "--repo", str(work))
+    assert error_of(result)["error"] == "invalid_pull_merge"
     assert result.returncode != 0
     assert not git(remote, "for-each-ref", "refs/tags/v1.3.0").stdout
 

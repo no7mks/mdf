@@ -9,6 +9,8 @@ from support_delivery import commit, start_repo, write_changelog_release
 class Platform:
     def __init__(self):
         self.pulls = []
+        self.identity = dict(provider="github", host="forge.invalid", project="team/project")
+        self.github = True
 
     def get(self, number):
         item = self.pulls[number - 1]
@@ -26,7 +28,7 @@ class Platform:
 
     def create(self, source, target, title, description):
         head = git(self.repo, 'rev-parse', source).stdout.strip()
-        result = {'id': len(self.pulls) + 1, 'url': 'https://forge.invalid/project/pull/1',
+        result = {'repo_id': 1, 'id': len(self.pulls) + 1, 'url': 'https://forge.invalid/project/pull/1',
                   'source': source, 'target': target, 'head': head, 'state': 'open', 'merge_commit': None}
         self.pulls.append(result)
         return deepcopy(result)

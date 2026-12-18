@@ -65,7 +65,7 @@
 - local 核 `merge_commit` 仍是 target 第一父链上的双亲 merge，第二父为固定 source tip。
   - target 为配置决定的 integration branch；Gitflow 默认 develop，github-flow 为 trunk。
   - 已合并材料缺损时停止报告，不退勾原账本，不补造新提交。
-- PR 核原 PR 的实际合并与关联 CI 收尾，不以本地 detached 或 checklist 全勾代替。
+- PR 核原 PR 身份与 H 从远端 target 可达，不以 detached 或 checklist 全勾代替。
 - 沿用调用方授权；deliver 的非 yolo close-out 入口确认和 until 仍生效，不新增另一轮确认。
 
 ### Finish 与 Report

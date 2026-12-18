@@ -134,7 +134,7 @@ def converge_ready(python_exe, tmp_path):
     return repo, root
 
 
-def write_change(work, source, slug):
+def write_change(work, source, slug, *, fixed=False):
     root = work / "changes/unreleased" / slug
     root.mkdir(parents=True, exist_ok=True)
     (root / "CHANGE.md").write_text(
@@ -143,6 +143,11 @@ def write_change(work, source, slug):
         'evidence:\n  tests: []\n  commands: ["true"]\n  artifacts: []\n---\n'
         "\n# Change\n\n## 结果\n\n完成本次修正。\n\n## 已更新的当前文档\n\n无。\n\n## 已知偏差\n\n无。\n"
     )
+    if fixed:
+        base = git(work, "rev-parse", "origin/develop").stdout.strip()
+        head = git(work, "rev-parse", "HEAD").stdout.strip()
+        path = root / "CHANGE.md"
+        path.write_text(path.read_text().replace("evidence:\n", f"evidence:\n  range:\n    base: {base}\n    source_head: {head}\n"))
     return root
 
 

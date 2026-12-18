@@ -210,7 +210,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" sync --repo "$REPO_ROOT" --pr --confirm "$CON
    - open 为 `waiting_for_merge`；closed 未 merged 为 `closed_without_merge`，保留 refs，不自动重建。
    - 等平台合并后，再执行上述预览及确认；不得自动 approve 或 merge PR/MR。
 4. CLI 核验平台 source/target/head 与当前 Git 引用一致，并 fetch 目标历史。
-   - merge commit 必须为双亲，第二父为本次确认的 source head，且位于目标远端第一父链；原 base 须仍在目标历史。
+   - 单项 PR 以 H 从新鲜远端 target 可达判定合入，不再推送。实际同步仍要求 merge commit 为双亲，第二父为本次确认的 source head，且位于目标远端第一父链；原 base 须仍在目标历史。
    - 恢复时再次 fetch；任一 trunk remote tip 与确认快照不同则返回 `sync_plan_changed`，先重新预览确认。
    - 沿用 PR mode 的 merge commit 契约；squash/rebase/ff merge 均停止，不 reset、改写或丢弃本地历史。
    - 占用 trunk 的 worktree 必须干净；仅允许原 head 或已包含它的远端历史同名 fast-forward。

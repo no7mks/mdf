@@ -125,9 +125,17 @@ def _after_checklist(repo, root_data, result, yolo):
     mode = configured_delivery(repo, source, data=root_data)["mode"]
     target_ref = f"refs/remotes/origin/{target}" if mode == "pr" else f"refs/heads/{target}"
     exists = git(repo, "rev-parse", "--verify", target_ref, check=False).returncode == 0
-    merged = find_merge(repo, target_ref, sha(repo, "HEAD")) if exists else None
-    if merged is None:
-        return gated("pr" if mode == "pr" else "merge")
+    if mode == "pr":
+        from mdf_core.lifecycle.pull_history import path
+        try:
+            if not exists or not path(repo, sha(repo, "HEAD"), sha(repo, target_ref)):
+                return gated("pr")
+        except MDFError:
+            return gated("pr")
+    else:
+        merged = find_merge(repo, target_ref, sha(repo, "HEAD")) if exists else None
+        if not merged:
+            return gated("merge")
     details = branch_details(source, repo=repo)
     versioned = details["kind"] in {"release", "hotfix"}
     if versioned and mode == "local":
@@ -140,7 +148,9 @@ def _after_checklist(repo, root_data, result, yolo):
     if versioned and not is_github_flow(repo):
         from mdf_core.lifecycle.release_publish import published_head
         try:
-            published_head(repo, details["version"] or root_data.get("version"))
+            published = published_head(repo, details["version"] or root_data.get("version"))
+            if not published or (mode == "pr" and not path(repo, sha(repo, "HEAD"), published)):
+                return gated("publish")
         except MDFError:
             return gated("publish")
     return gated("close-out")

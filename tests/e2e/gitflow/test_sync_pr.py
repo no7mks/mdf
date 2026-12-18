@@ -75,8 +75,8 @@ def test_sync_pr_resumes_interrupted_operations(python_exe, tmp_path, monkeypatc
         fired.append(True)
         raise MDFError('模拟 create 响应丢失', code='test_interrupted')
 
-    def interrupt_ff(*args):
-        original_ff(*args)
+    def interrupt_ff(*args, **kwargs):
+        original_ff(*args, **kwargs)
         fired.append(True)
         raise MDFError('模拟 ff 后中断', code='test_interrupted')
 

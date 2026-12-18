@@ -25,7 +25,17 @@ def status(repo, source, slug=None):
                 parents = git(repo, "show", "-s", "--format=%P", introduced[0]).stdout.split()
                 if len(parents) == 2:
                     head = parents[1]
-    merged = find_merge(repo, target, head)
+    if pr:
+        from mdf_core.lifecycle.adhoc_context import material
+        from mdf_core.lifecycle.pull_history import contains, refresh
+        from mdf_core.lifecycle.pull_cleanup import materials
+        root, _ = material(repo, source, slug)
+        tip = refresh(repo, integ) if not branch or (root / "CHANGE.md").is_file() else None
+        merged = tip and contains(repo, head, tip)
+        if merged:
+            materials(repo, dict(head=head, source=source, target_tip=tip))
+    else:
+        merged = find_merge(repo, target, head)
     if branch != source:
         ensure_clean(repo)
         if (branch and (branch != integ or pr)) or (exists is not None and exists != head) or not merged:
@@ -36,11 +46,12 @@ def status(repo, source, slug=None):
     completed = bool(merged and exists is None)
     if pr and completed:
         from mdf_core.lifecycle.pull_finish import remote_source_head
-        completed = remote_source_head(repo, source) is None
-    result.update(completed=completed, merge_commit=merged,
+        local = local_head(repo, integ)
+        completed = bool(local and contains(repo, head, local) and remote_source_head(repo, source) is None)
+    result.update(completed=completed, merge_commit=None if pr else merged,
                   next_step=None if completed else ("close-out" if merged else "pr" if pr else "merge"),
                   owner_worktree=str(repo), primary_worktree=str(primary_worktree(repo)))
-    if not merged and ancestor(repo, head, result["range"]["target_head"]):
+    if not merged and (not pr or not result["has_change"]) and ancestor(repo, head, result["range"]["target_head"]):
         result.update(next_step=None, no_pending_commits=True)
     if result["next_step"] == "pr":
         from mdf_core.workspace.dev_pr import verification_for_source

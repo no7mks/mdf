@@ -150,23 +150,29 @@ def command_status(args):
     if pending is None and consolidation_pending(repo, source):
         pending = "consolidate"
     head = git(repo, "rev-parse", "HEAD").stdout.strip()
-    merge_commit = merged_commit(repo, head)
+    merge_commit = None if pr_mode else merged_commit(repo, head)
     if merge_commit and pending is not None:
         raise MDFError("已合并的 adhoc 账本仍有未完成项，保留现场", code="invalid_delivery")
     from mdf_core.workspace.workflow_policy import integration_branch
     next_step = pending or ("close-out" if merge_commit else "merge")
-    if pr_mode and pending is None:
-        from mdf_core.lifecycle.publish import find_merge
-        merged_remote = find_merge(repo, f"refs/remotes/origin/{integration_branch(repo)}", head)
+    if pr_mode and (pending is None or not branch):
+        from mdf_core.lifecycle.pull_history import contains, refresh
+        from mdf_core.lifecycle.pull_cleanup import materials
+        target = integration_branch(repo)
+        tip = refresh(repo, target)
+        merged_remote = contains(repo, head, tip)
+        if merged_remote:
+            materials(repo, dict(head=head, source=source, target_tip=tip))
         next_step = "close-out" if merged_remote else "pr"
     if not branch:
         ensure_clean(repo)
         from mdf_core.workspace.merge_policy import local_head
-        if pending is not None or local_head(repo, owner) is not None or merge_commit is None:
+        if pending is not None or local_head(repo, owner) is not None or (not pr_mode and merge_commit is None):
             raise MDFError("缺少 adhoc 实际收口证据，保留现场", code="adhoc_not_finished")
         if pr_mode:
             from mdf_core.lifecycle.pull_finish import remote_source_head
-            if merged_remote != merge_commit or remote_source_head(repo, owner) is not None:
+            local = local_head(repo, target)
+            if not merged_remote or not local or not contains(repo, head, local) or remote_source_head(repo, owner) is not None:
                 raise MDFError("按原 source 核验 close-out", code="adhoc_not_finished")
     emit({"ok": True, "operation": "adhoc-status", "result": {
         "material_mode": "ledger", "source": owner,

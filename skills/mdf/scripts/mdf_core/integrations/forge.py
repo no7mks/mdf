@@ -9,7 +9,10 @@ from mdf_core.workspace.merge_policy import git
 
 
 def origin(repo, provider):
-    raw = git(repo, "remote", "get-url", "origin").stdout.strip()
+    urls = git(repo, "remote", "get-url", "--all", "origin").stdout.splitlines()
+    if len(urls) != 1:
+        raise MDFError("origin 必须唯一", code="ambiguous_origin")
+    raw = urls[0]
     push = git(repo, "remote", "get-url", "--push", "--all", "origin").stdout.splitlines()
     if push != [raw]:
         raise MDFError("origin 的 fetch/push 地址必须一致且唯一", code="ambiguous_origin")
@@ -54,26 +57,41 @@ class Forge:
             raise MDFError("平台未返回 JSON", code="forge_invalid_response") from exc
 
     def normalize(self, raw):
+        try:
+            return self._normalize(raw)
+        except (TypeError, AttributeError, KeyError) as exc:
+            raise MDFError("平台响应缺少身份字段", code="forge_invalid_response") from exc
+
+    def _normalize(self, raw):
         if self.github:
             project = self.identity["project"].casefold()
             same = str((raw.get("head", {}).get("repo") or {}).get("full_name", "")).casefold() == project
             same = same and str((raw.get("base", {}).get("repo") or {}).get("full_name", "")).casefold() == project
+            left, right = ((raw[side].get("repo") or {}).get("id") for side in ("head", "base"))
             result = {"id": raw["number"], "url": raw["html_url"], "source": raw["head"]["ref"],
                       "target": raw["base"]["ref"], "head": raw["head"]["sha"],
                       "state": "merged" if raw.get("merged_at") or raw.get("merged") else raw["state"],
                       "merge_commit": raw.get("merge_commit_sha")}
         else:
-            same = raw.get("source_project_id") == raw.get("target_project_id") and raw.get("source_project_id") is not None
+            left, right = raw.get("source_project_id"), raw.get("target_project_id")
+            same = True
             result = {"id": raw["iid"], "url": raw["web_url"], "source": raw["source_branch"],
                       "target": raw["target_branch"], "head": raw["sha"],
                       "state": "open" if raw["state"] == "opened" else raw["state"],
                       "merge_commit": raw.get("merge_commit_sha")}
-        if not same:
+            result["squash_commit"] = raw.get("squash_commit_sha")
+        if not same or type(left) is not int or type(right) is not int or left != right or left <= 0:
             raise MDFError("只支持 origin 同仓 PR/MR", code="foreign_pull_request")
-        return result
+        if (type(result["id"]) is not int or result["id"] <= 0 or not re.fullmatch("[0-9a-f]{40}", result["head"])
+                or result["state"] not in {"open", "closed", "merged"}):
+            raise MDFError("平台 PR 编号、状态或 head 非法", code="pull_state_changed")
+        return {**result, "repo_id": left}
 
     def get(self, number):
-        return self.normalize(self.api(f"{self.endpoint}/{int(number)}"))
+        item = self.normalize(self.api(f"{self.endpoint}/{int(number)}"))
+        if item["id"] != number:
+            raise MDFError("平台 PR 编号不一致", code="pull_state_changed")
+        return item
 
     def find(self, source, target, *, head=None):
         query = ({"state": "all", "head": self.identity["project"].split("/")[0] + ":" + source, "base": target}
@@ -96,10 +114,19 @@ class Forge:
             page += 1
         if len(found) > 1:
             raise MDFError("同一来源和目标有多个 PR/MR，不能自动选择", code="ambiguous_pull_request")
-        return self.get(found[0]["id"]) if found else None
+        if not found:
+            return None
+        detail = self.get(found[0]["id"])
+        require_same(found[0], detail)
+        return detail
 
     def create(self, source, target, title, description):
         body = ({"head": source, "base": target, "title": title, "body": description} if self.github else
                 {"source_branch": source, "target_branch": target, "title": title, "description": description,
                  "remove_source_branch": False, "squash": False})
         return self.normalize(self.api(self.endpoint, "POST", body))
+
+
+def require_same(expected, actual):
+    if any(expected[k] != actual[k] for k in ("repo_id", "id", "source", "target", "head")):
+        raise MDFError("平台 PR/MR 身份或 head 变化", code="pull_state_changed")

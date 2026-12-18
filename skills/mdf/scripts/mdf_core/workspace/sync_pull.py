@@ -3,7 +3,8 @@ import re
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.integrations.forge import Forge, origin
-from mdf_core.lifecycle.pull_finish import confirm_pull, remote_source_head, sync_local, verified_merge
+from mdf_core.lifecycle.pull_finish import confirm_pull, remote_source_head, sync_local
+from mdf_core.lifecycle.pull_history import inspect_pull, require_merge
 from mdf_core.workspace.gitutil import ensure_clean, worktree_map
 from mdf_core.workspace.merge_policy import ancestor, configured, git, local_head, sha
 from mdf_core.workspace.workflow_policy import integration_branch, is_github_flow, sync_trunks
@@ -98,7 +99,8 @@ def advance(repo, plan, remote_tips):
         pull = forge.find(source, None)
         if pull is not None and (pull["source"] != source or pull["target"] != branch):
             _changed("平台 PR/MR 的 source 或 target 已变化")
-        if pull is None or pull["state"] == "open":
+        proof = inspect_pull(repo, pull, source, branch) if pull else None
+        if pull is None or (not proof["delivery_succeeded"] and pull["state"] == "open"):
             remote = remote_source_head(repo, source)
             if remote is not None and not (ancestor(repo, original, remote) and ancestor(repo, remote, head)):
                 _changed("远端 sync source branch 已变化")
@@ -111,20 +113,24 @@ def advance(repo, plan, remote_tips):
                                     "MDF sync；合并时请保留双亲 merge commit。")
             else:
                 pull = forge.get(pull["id"])
+            proof = inspect_pull(repo, pull, source, branch, expected=head)
         confirm_pull(pull, source, branch, head)
         status = "waiting_for_merge" if pull["state"] == "open" else "closed_without_merge"
         merged = None
-        if pull["state"] == "merged":
+        if proof["delivery_succeeded"]:
             git(repo, "fetch", "origin", "--prune")
             if any(sha(repo, f"refs/remotes/origin/{name}") != tip for name, tip in remote_tips.items()):
                 from mdf_core.workspace.sync import _preview
                 raise MDFError("同步期间远端 tip 已变化，请重新确认", code="sync_plan_changed",
                                details=_preview(repo, pr=True))
-            merged = verified_merge(repo, pull, source, branch, head)
+            try:
+                merged = require_merge(repo, proof)
+            except MDFError as exc:
+                raise MDFError(str(exc), code=exc.code, details={**proof, "completed": False, "blocked_stage": "sync"}) from exc
             if not ancestor(repo, base, merged + "^1") or sha(repo, f"refs/heads/{branch}") != original:
                 _changed("目标分支在同步期间变化或历史已改写")
-            sync_local(repo, branch)
+            sync_local(repo, branch, tip=proof["target_tip"])
             status = "completed"
-        results[branch] = {"status": status, "pull_request": pull, "source": source,
+        results[branch] = {"delivery": proof, "status": status, "pull_request": pull, "source": source,
                            "head": head, "merge_commit": merged}
     return results

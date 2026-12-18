@@ -287,7 +287,10 @@ def collect(repo, branch, before, after):
         for row in rows:
             if row.get("merge_commit_sha") not in wanted:
                 continue
-            item = forge.get(row["number"] if forge.github else row["iid"])
+            from mdf_core.integrations.forge import require_same
+            listed = forge.normalize(row)
+            item = forge.get(listed["id"])
+            require_same(listed, item)
             if item["state"] == "merged":
                 evidence["pull_requests"].append(item)
                 wanted.discard(item["merge_commit"])

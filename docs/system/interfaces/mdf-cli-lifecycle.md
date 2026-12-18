@@ -219,7 +219,7 @@ python3 skills/mdf/scripts/mdf.py sync-changelog --repo /path/to/hotfix [--sourc
 - 仅 github-flow + PR 的 support hotfix；merge 与 publish 完成后、hotfix close-out 前执行。
 - 默认核验发布来源，从远端 trunk 创建或恢复 `pm/patch-record-<version>` 与独立 worktree，提交本版记录。
 - 返回 `source`、`worktree`、`target` 与 `next_intent`；Agent 按 [intent](../../../skills/mdf/references/sync-changelog.md) 执行 PR 轮询与清理。
-- `--complete` 在 PR、关联 CI 与 pm 清理结束后执行，核验远端实际记录并保存完成回执。
+- `--complete` 在 PR 合入与 pm 清理结束后执行，核验远端实际记录并保存完成回执。
 - 全程不改变 Agent root；CLI 的 `--repo` 与外部命令的执行路径须显式指定。
 
 ## Commit 来源的发版说明

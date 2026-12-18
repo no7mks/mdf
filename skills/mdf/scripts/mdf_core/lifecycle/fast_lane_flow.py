@@ -48,7 +48,8 @@ def target_ref(repo):
     local = f"refs/heads/{target}"
     remote = f"refs/remotes/origin/{target}"
     if configured(repo, local)["mode"] == "pr":
-        git(repo, "fetch", "origin", "--prune")
+        from mdf_core.lifecycle.pull_history import refresh
+        refresh(repo, target)
         if integration_branch(repo, remote) != target or configured(repo, remote)["mode"] != "pr":
             raise MDFError("本地与远端交付配置不一致", code="pull_state_changed")
         return target, remote
@@ -190,7 +191,8 @@ def normalize(repo, source, result, message):
 def light_receipt(repo, ctx, slug, backend):
     path = common_dir(repo) / "mdf/fast-lane" / (slug + "-review.json")
     saved = read_json(path) if path.is_file() else {}
-    if (saved.get("decision") == "pass" and saved.get("fast_scope_digest") == ctx["fast_scope_digest"]
+    policy = saved.pop("policy_ref", None)
+    if (policy == ctx["policy_ref"] and saved.get("decision") == "pass" and saved.get("fast_scope_digest") == ctx["fast_scope_digest"]
             and saved.get("rules_sha256") == ctx["rules_sha256"]):
         previous = {**ctx, "head": saved["head"]}
         validate_light(previous, saved)
@@ -199,10 +201,19 @@ def light_receipt(repo, ctx, slug, backend):
     report = review(repo, ctx, backend, output, invoke)
     if report["decision"] != "pass":
         raise MDFError(report["summary"], code=report["decision"])
-    write_json(path, report)
+    write_json(path, dict(report, policy_ref=ctx["policy_ref"]))
 
 
 def finish(repo, source, target, ref, args):
+    settings = configured(repo, ref)
+    if settings["mode"] == "pr":
+        from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull, _finish
+        from mdf_core.lifecycle.pull_history import inspect_pull
+        forge = Forge(repo, origin(repo, settings["provider"]))
+        pull, target = lookup_pull(repo, forge, source)
+        if pull and (inspect_pull(repo, pull, source, target)["delivery_succeeded"] or pull["state"] == "closed"):
+            _finish(repo, source, settings, phase="pr", number=pull["id"])
+            return None
     initial = code_result(repo, source, ref)
     normalize(repo, source, initial, args.message)
     policy = sha(repo, ref)
