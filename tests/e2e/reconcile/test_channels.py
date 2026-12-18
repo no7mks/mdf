@@ -16,7 +16,7 @@ def platform_for(repo, tmp_path, monkeypatch):
     monkeypatch.setattr(pull_finish, "origin", lambda *_: {})
     monkeypatch.setattr(pull_finish, "Forge", lambda *_: platform)
     platform.comments = []
-    monkeypatch.setattr(pull_watch, "pull_status", lambda forge, number, origins, known, handled, head: {
+    monkeypatch.setattr(pull_watch, "pull_status", lambda forge, number, origins, known, handled, head, verify: {
         "comments": [item for item in forge.comments if item["version"] not in handled],
         "pull_request": forge.get(number), "checks": [], "change_requests": [], "conflicts": False,
     })

@@ -7,7 +7,8 @@ from time import sleep
 from mdf_core.foundation import waiting
 from mdf_core.workspace.squash import common_dir
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.integrations.pull_status import pull_status
+from mdf_core.integrations.pull_status import check_failures, pull_status
+from mdf_core.lifecycle.parallel_pull import ParallelPull
 from mdf_core.lifecycle.pull_finish import Forge, lookup_pull, origin, verified_merge
 from mdf_core.workspace.gitutil import current_branch, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import configured_delivery, git
@@ -48,7 +49,8 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
     if not state or renew:
         state.pop("timeout_reported", None)
         state.update(deadline=now + duration, failures=0, delay=15, next_check=0)
-    state.update(number=state.get("number") or number, head=state.get("head") or expected_head)
+    state["number"] = state.get("number") or number
+    state.setdefault("head", None)
     if state.setdefault("allow_skipped", allow_skipped) != allow_skipped:
         raise MDFError("续接时的 CI 接受条件发生变化", code="invalid_arguments")
     for key, values in (("origins", origin_runs), ("reviews", handled_reviews), ("comments", handled_comments)):
@@ -56,8 +58,11 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
     waiting.save_wait(checkpoint, state)
     try:
         with waiting.until(state["deadline"]):
-            result = _watch(repo, source, forge, report, checkpoint, state)
+            result = _watch(repo, source, forge, report, checkpoint, state, expected_head)
     except waiting.WaitExpired:
+        last = state.get("last") or {}
+        if last.get("code") == "verified_merge_status_missing":
+            raise MDFError(last["error"], code=last["code"], details=last["details"]) from None
         if report is not None and not state.get("timeout_reported"):
             record_poll(report, {"status": "wait_timeout", "deadline": state["deadline"], "last": state.get("last")})
             state.update(log=str(report), timeout_reported=True)
@@ -76,20 +81,35 @@ def watch(repo, source, forge, origin_runs, allow_skipped, *, number=None, expec
     return result
 
 
-def _watch(repo, source, forge, report, checkpoint, state):
-    accepted = {"success"} | ({"skipped", "neutral"} if state["allow_skipped"] else set())
+def _watch(repo, source, forge, report, checkpoint, state, explicit_head):
     known_attempts = {(run["kind"], run["project_id"], run["id"]): run["attempt"] for run in state.get("runs", [])}
     resume_delay = min(state.get("next_check", 0) - waiting.time.time(), waiting.remaining())
     if resume_delay > 0:
         sleep(resume_delay)
-    expected_head, number = state["head"], state["number"]
+    expected_head, number = state["head"] or explicit_head, state["number"]
     target = previous = None
 
-    def pause(error=None):
+    def run_attempts():
+        return [{"kind": kind, "project_id": project, "id": run_id, "attempt": attempt}
+                for (kind, project, run_id), attempt in known_attempts.items()]
+
+    def verify(pull, raw):
+        if pull["id"] != number:
+            raise MDFError("平台返回了不同的 PR", code="pull_state_changed")
+        state.setdefault("merged_at", waiting.time.time())
+        parallel = ParallelPull(forge, raw, explicit_head, tuple(state["origins"]), tuple(known_attempts))
+        git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
+            "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
+        verified_merge(repo, pull, source, target, expected_head, parallel)
+        return parallel.snapshot
+
+    def pause(error=None, limit=None):
         state["failures"] = state["failures"] + 1 if error else 0
         state["error"] = error
         delay = state["delay"]
         state["delay"] = min(120, delay * 2)
+        if limit is not None:
+            delay = min(delay, limit)
         state["next_check"] = waiting.time.time() + delay
         waiting.save_wait(checkpoint, state)
         if state["failures"] >= 3:
@@ -110,10 +130,34 @@ def _watch(repo, source, forge, report, checkpoint, state):
                     raise MDFError("续接的 PR/MR 目标分支已变化", code="pull_state_changed")
                 number = pull["id"]
                 expected_head = expected_head or pull["head"]
-                state.update(number=number, head=expected_head, target=target)
+                # 未经平台确认的 --head 不得成为后续冷启动的候选。
+                state.update(number=number, head=state["head"] or pull["head"], target=target)
                 waiting.save_wait(checkpoint, state)
-            snapshot = pull_status(forge, number, state["origins"], set(known_attempts), state["comments"], expected_head)
+            snapshot = pull_status(forge, number, state["origins"], set(known_attempts), state["comments"], expected_head, verify)
         except MDFError as exc:
+            if exc.code in {"verified_merge_status_missing", "ci_pending", "ci_failed"}:
+                result = {"source": source, "code": exc.code, "error": str(exc), "details": exc.details}
+                record_poll(report, result)
+                if exc.code == "ci_failed":
+                    return {**result, "status": "ci_failed", "failures": exc.details["cause"] or [],
+                            "pull_request": exc.details["pull_request"], "comments": exc.details["comments"]}
+                limit = None
+                if exc.code == "verified_merge_status_missing":
+                    limit = state["merged_at"] + 75 - waiting.time.time()
+                    if limit <= 0:
+                        raise
+                state["last"] = result
+                if exc.code == "ci_pending" and exc.details.get("cause"):
+                    run = exc.details["cause"]
+                    key = ("workflow", None, run["id"])
+                    known_attempts[key] = max(run["attempt"], known_attempts.get(key, 0))
+                    state["runs"] = run_attempts()
+                previous = None
+                pause(limit=limit)
+                continue
+            if isinstance(exc.details, dict) and "tree_m" in exc.details:
+                record_poll(report, {"source": source, "code": exc.code, "error": str(exc), "details": exc.details})
+                raise
             if exc.code not in {"forge_failed", "forge_invalid_response"}:
                 raise
             record_poll(report, {"source": source, "error": str(exc), "code": exc.code})
@@ -127,6 +171,7 @@ def _watch(repo, source, forge, report, checkpoint, state):
         if (pull["id"] != number or pull["source"] != source or pull["target"] != target
                 or pull["state"] not in {"open", "closed", "merged"}):
             raise MDFError("无法确认 PR/MR 身份或状态", code="forge_invalid_response")
+        merge_verified = snapshot.pop("merge_verified", False)
         result = {"source": source, **snapshot}
         record_poll(report, result)
         if pull["head"] != expected_head:
@@ -142,8 +187,7 @@ def _watch(repo, source, forge, report, checkpoint, state):
         stale_attempt = any(attempt < known_attempts.get(run, 0) for run, attempt in runs.items())
         for run, attempt in runs.items():
             known_attempts[run] = max(attempt, known_attempts.get(run, 0))
-        state["runs"] = [{"kind": kind, "project_id": project, "id": run_id, "attempt": attempt}
-                         for (kind, project, run_id), attempt in known_attempts.items()]
+        state["runs"] = run_attempts()
         waiting.save_wait(checkpoint, state)
         if pull["state"] == "closed":
             return {**result, "status": "closed_without_merge"}
@@ -156,16 +200,7 @@ def _watch(repo, source, forge, report, checkpoint, state):
                 return {"status": "query_failed"}
             continue
         checks = snapshot["checks"]
-        successful_entry_runs = {
-            item["id"] for item in checks if item.get("kind") == "workflow"
-            and item.get("event") == "pull_request_target" and item["conclusion"] == "success"
-        }
-        failures = [
-            item for item in checks if item["conclusion"] is not None and item["conclusion"] not in accepted
-            and not (item["conclusion"] == "skipped" and item.get("kind") in {"job", "step"}
-                     and item.get("run_id") in successful_entry_runs)
-            and not (item["conclusion"] == "skipped" and item.get("kind") == "job" and item.get("expected_skip") is True)
-        ]
+        failures = check_failures(checks, state["allow_skipped"])
         if failures:
             return {**result, "status": "ci_failed", "failures": failures}
         if pull["state"] == "open" and (snapshot.get("review_identity_unknown")
@@ -187,6 +222,9 @@ def _watch(repo, source, forge, report, checkpoint, state):
                 if evidence == previous:
                     return {**result, "status": "merged"}
                 if previous is None:
+                    if merge_verified:
+                        previous = evidence
+                        continue
                     try:
                         git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
                             "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")

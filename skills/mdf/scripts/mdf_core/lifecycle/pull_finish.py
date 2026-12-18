@@ -6,6 +6,7 @@ import re
 from mdf_core.foundation.waiting import file_lock
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.integrations.forge import Forge, origin
+from mdf_core.lifecycle.parallel_pull import ParallelPull, check_anchor, diagnosis
 from mdf_core.lifecycle.roster import resolve_roster, role_branches
 from mdf_core.workspace.gitutil import (
     branch_details, current_branch, ensure_clean, git_in_progress_head, primary_worktree, sibling_worktree, worktree_map,
@@ -46,23 +47,41 @@ def preflight(repo, source):
     ensure_clean(repo)
 
 
-def verified_merge(repo, pull, source, target, head):
-    if pull["source"] != source or pull["target"] != target or pull["head"] != head:
-        raise MDFError("PR/MR 的来源、目标或源提交已变化", code="pull_state_changed")
-    merged = sha(repo, pull["merge_commit"])
-    parents = git(repo, "show", "-s", "--format=%P", merged).stdout.split()
-    if len(parents) != 2 or parents[1] != head:
-        raise MDFError("PR/MR 必须保留源提交并使用双亲 merge commit", code="invalid_pull_merge")
-    if not source.startswith(("pm/", "codex/sync/")):
-        if not ancestor(repo, parents[0], head):
-            raise MDFError("实际 PR merge 的 target 未先合回工作分支并验收", code="target_not_integrated")
-        if git(repo, "diff", "--quiet", head, merged, check=False).returncode:
-            raise MDFError("实际 PR merge 含已验收 source 之外的内容", code="invalid_pull_merge")
-    remote = f"refs/remotes/origin/{target}"
-    first = git(repo, "rev-list", "--first-parent", remote).stdout.split()
-    if merged not in first:
-        raise MDFError("merge commit 不在目标远端第一父链", code="pull_state_changed")
-    return merged
+def merge_facts(repo, pull, source, target):
+    merged = pull["merge_commit"]
+    audit = {"pull_id": pull["id"], "source": source, "target": target, "M": merged, "T": None, "S": None, "tree_m": None}
+    if not isinstance(merged, str) or not re.fullmatch("[0-9a-f]{40}", merged):
+        return audit, []
+    result = git(repo, "show", "-s", "--format=%T %P", merged, check=False)
+    if result.returncode:
+        return audit, []
+    tree, *parents = result.stdout.split()
+    audit.update(tree_m=tree, T=parents[0] if parents else None, S=parents[1] if len(parents) >= 2 else None)
+    return audit, parents
+
+
+def verified_merge(repo, pull, source, target, head, parallel=None):
+    audit, parents = merge_facts(repo, pull, source, target)
+    merged = audit["M"]
+    try:
+        confirm_pull(pull, source, target, head)
+        if pull["state"] != "merged" or len(parents) != 2 or parents[1] != head:
+            raise MDFError("PR/MR 必须保留源提交并使用双亲 merge commit", code="invalid_pull_merge")
+        remote = f"refs/remotes/origin/{target}"
+        if merged not in git(repo, "rev-list", "--first-parent", remote).stdout.split():
+            raise MDFError("merge commit 不在目标远端第一父链", code="pull_state_changed")
+        if not source.startswith(("pm/", "codex/sync/")):
+            if not ancestor(repo, parents[0], head):
+                if parallel is None:
+                    raise MDFError("实际 PR merge 的 target 未先合回工作分支并验收", code="target_not_integrated")
+                parallel.verify(repo, pull, audit)
+            elif git(repo, "diff", "--quiet", head, merged, check=False).returncode:
+                raise MDFError("实际 PR merge 含已验收 source 之外的内容", code="invalid_pull_merge")
+        return merged
+    except MDFError as exc:
+        raise diagnosis(exc, audit) from exc
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        raise diagnosis(MDFError("合并证据缺失或无效", code="forge_invalid_response"), audit) from exc
 
 
 def sync_local(repo, branch, *, integrate_develop=False):
@@ -203,6 +222,14 @@ def require_feature_identity(repo, source, ref):
         raise MDFError("feature 交付身份不匹配", code="invalid_delivery")
 
 
+def pull_mismatch(repo, pull, source, target):
+    error = MDFError("PR/MR 与交付的编号、来源或目标不符", code="pull_state_changed")
+    if pull["state"] == "merged":
+        audit, _ = merge_facts(repo, pull, source, target)
+        return diagnosis(error, audit)
+    return error
+
+
 def lookup_pull(repo, forge, source, *, number=None):
     from mdf_core.workspace.workflow_policy import target_for
     head = local_head(repo, source)
@@ -210,8 +237,8 @@ def lookup_pull(repo, forge, source, *, number=None):
         raise MDFError("--pull 需要正整数 ID", code="invalid_arguments")
     if number is not None:
         pull = forge.get(number)
-        if pull["source"] != source:
-            raise MDFError("PR/MR 与指定的 source 不符", code="pull_state_changed")
+        if pull["id"] != number or pull["source"] != source:
+            raise pull_mismatch(repo, pull, source, pull["target"])
     else:
         details = branch_details(source, repo=repo)
         exact = head if details["kind"] == "hotfix" and details["version"] is None else None
@@ -223,7 +250,7 @@ def lookup_pull(repo, forge, source, *, number=None):
         require_feature_identity(repo, source, ref)
     target = target_for(repo, source, ref=ref)
     if pull["source"] != source or pull["target"] != target:
-        raise MDFError("PR/MR 与交付的来源或目标不符", code="pull_state_changed")
+        raise pull_mismatch(repo, pull, source, target)
     return pull, target
 
 
@@ -330,9 +357,11 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
              "retained_worktree": str(owner) if owner is not None else None}
     status = "waiting_for_merge" if pull["state"] == "open" else "closed_without_merge"
     if pull["state"] == "merged":
+        git(repo, "fetch", "--no-tags", "--refmap=", "origin", f"+refs/heads/{target}:refs/remotes/origin/{target}")
+        parallel = ParallelPull(forge) if settings["provider"] == "github" and fast_candidate is None else None
+        merged = verified_merge(repo, pull, source, target, state["head"], parallel)
+        advanced = parallel and parallel.snapshot
         check_source(repo, state)
-        git(repo, "fetch", "origin", "--prune")
-        merged = verified_merge(repo, pull, source, target, state["head"])
         if pm:
             require_pm_merge(repo, f"{merged}^1", state["head"], merged, source)
         if phase == "pr":
@@ -343,11 +372,14 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
         state["merge_commit"] = merged
         remote_head = remote_source_head(repo, source)
         local = local_head(repo, source)
-        if remote_head is not None and (remote_head != state["head"] or local is None):
-            raise MDFError("远端 source 的归属或 SHA 与本次交付不符，保留现场", code="pull_state_changed")
-        if details["kind"] == "adhoc" and local is not None:
+        if remote_head is not None and (remote_head != state["head"] or (local is None and not advanced)):
+            error = MDFError("远端 source 的归属或 SHA 与本次交付不符，保留现场", code="pull_state_changed")
+            raise diagnosis(error, advanced["candidate"]) if advanced else error
+        if details["kind"] == "adhoc" and (local is not None or advanced):
             from mdf_core.lifecycle.adhoc_context import material
             owner = worktree_map(repo).get(source)
+            if advanced and owner is None:
+                owner = retained_owner(repo, source, state["head"])
             if owner is not None:
                 _, ledger = material(owner, source)
                 if not ledger:
@@ -388,8 +420,15 @@ def _finish(repo, source, settings, *, phase, number, before_cleanup=None, fast_
         if ready:
             if before_cleanup is not None:
                 before_cleanup(repo, state)
-            cleanup_remote(repo, source, state["head"])
-            cleanup(repo, state)
+            try:
+                if advanced:
+                    check_anchor(repo, source, state["head"])
+                cleanup_remote(repo, source, state["head"])
+                cleanup(repo, state)
+            except MDFError as exc:
+                if advanced:
+                    raise diagnosis(exc, advanced["candidate"]) from exc
+                raise
             status = "completed"
         else:
             status = "pending_backmerge" if reconcile_pm else "published_pending_backmerge"

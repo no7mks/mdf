@@ -12,7 +12,8 @@
 - `pr-watch --repo <repo> [--source <source>] [--pull <id>] [--head <sha>]` 查询平台 PR/MR、review 与关联 CI，合并核验时 fetch 目标远端 ref。
   - 返回 `merged`、`closed_without_merge`、`changes_requested`、`ci_failed`、`merge_conflict` 或 `comments_updated`，附平台快照。
   - `--head` 固定已确认的源 SHA。省略时取初始平台 head，轮询期间变化返回 `pull_state_changed`。
-  - `comments` 含各作者的未处理评论版本，包括正文、作者和链接。Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
+  - 已核验的 IG 候选评论直接作为证据消费。`comments` 含各作者的其余未处理评论版本，包括正文、作者和链接。
+    Agent 判断后逐项传 `--handled-comment <version>` 续办；同一评论编辑后再次返回。
   - head 变化的错误详情保留 `expected_head`、当前 PR/MR 和评论。等待过程静默，stdout 返回结果。
   - 每次轮询快照写入该次 CLI 日志目录的 `polls.jsonl`。
   - `--timeout` 指定总秒数（默认 3600）。中断续接保留原截止时间，到期返回 `wait_timeout`，用户授权后用 `--renew` 续等。
@@ -23,6 +24,9 @@
   - `merged` 表示通过 Git 合并核验和关联 CI 即时复查。随后用 `pr` 确认交付现场并交接 close-out。
   核验实际 merged 后返回 completed=true、status=merged；Gitflow 发布交付的 next_intent 为 publish，其余为 close-out。
 - `finish-gitflow --repo <repo> [--source <source>] [--pull <id>]` 在 pr 模式支持所有交付 kind 的恢复。
+- [并行 PR 的合并核验](../../../skills/mdf/references/pr.md#并行-pr-的合并核验)使用 GitHub REST 和 GraphQL。
+  - 三入口在本地同步和清理前核验同一候选。单次调用返回 `ci_pending` 或具体缺证原因，只有 `pr-watch` 等待。
+  - 拒绝时 `details` 包含 `pull_id`、`source`、`target`、可得的 `T/S/M`、`tree_m`、`reason` 和人工复核指引。
 - 返回 mode、completed、status、pull_request、merge_commit、backmerge、tag、deleted、remote_deleted 与工作区路径。
 - finish-gitflow 仅续办 merged 后的操作；未 merged 返回 pr_not_merged，不创建/更新 PR。
 - waiting_for_merge、closed_without_merge、published_pending_backmerge 都是各自 operation 的 completed=false。
