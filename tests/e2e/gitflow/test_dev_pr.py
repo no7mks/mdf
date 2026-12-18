@@ -34,7 +34,7 @@ def test_dev_pr_preserves_work_then_reuses_adhoc_pr(python_exe, tmp_path, monkey
     })
     monkeypatch.setattr(pull_finish, "Forge", lambda *_: platform)
     git(work, "merge", "--no-ff", "origin/develop", "-m", "test: 集成远端")
-    write_change(work, source, source.split("/", 1)[1])
+    write_change(work, source, source.split("/", 1)[1], fixed=True)
     commit(work)
     squash_pending(work)
     assert payload(mdf(python_exe, "pr", "--repo", str(work)))["status"] == "waiting_for_merge"
