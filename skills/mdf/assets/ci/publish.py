@@ -53,7 +53,8 @@ def publish(args):
             body += '\n- 待完成：' + missing
         for item in reviewer['findings']:
             verdict = decisions[item['id']]
-            body += (f"\n- [{verdict['decision']}] P{item['priority']} {item['path']}:{item['line']}："
+            location = f"{item['path']}:{item['line']}" if item['location_kind'] == 'text' else f"{item['path']} {item['attributes']}"
+            body += (f"\n- [{verdict['decision']}] P{item['priority']} {location}："
                      f"{item['trigger']}；{item['impact']}；{item['evidence']}。裁定：{verdict['reason']}")
         for item in reviewer['previous_findings']:
             if item['state'] == 'reopened':

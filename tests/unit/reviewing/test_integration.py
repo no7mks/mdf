@@ -7,7 +7,7 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.reviewing.boundaries import pages
 from mdf_core.reviewing.capacity import serialized
-from mdf_core.reviewing.classification import dimensions
+from support_review import version, point
 from mdf_core.reviewing.interaction import interaction_groups, members
 from mdf_core.reviewing.packet_files import aggregate_pages, page_index, LIMIT
 from mdf_core.reviewing.report import findings, validate_boundary, empty_boundary
@@ -15,16 +15,17 @@ from test_sharding import config
 
 
 def fixture(edges, assigned, indexes=None):
-    plan = dict(boundaries=edges, mode='standard', slots=[dict(model=None)], round_number=2, indexes=indexes or {},
+    plan = dict(independent_boundary_ids=[e['boundary_id'] for e in edges], boundaries=edges,
+                mode='standard', slots=[dict(model=None)], round_number=2, indexes=indexes or {},
                 assigned_previous_findings={'boundary': assigned}, plan_sha256=digest(edges))
-    return dict(review_plan=plan, review_base='a' * 40, review_head='b' * 40, policy_ref='b' * 40, contract_diffs={}, rules_sha256='r')
+    return dict(review_plan=plan, review_base='a' * 40, review_head='b' * 40, policy_ref='b' * 40, versions={'src/new': [version('')]}, rules_sha256='r')
 
 
 def receipt(ctx, page):
     row = empty_boundary(ctx)
     row.update(executed=True, packet_sha256=page['packet_sha256'], page_index=page['page_index'])
-    row['checks'] = [dict(boundary_id=k, result='ok', evidence='src/new:1') for k in page['expected_boundary_ids']]
-    row['previous_findings'] = [dict(id=f['id'], state='resolved', evidence='src/new:1') for f in page['assigned_previous_findings']]
+    row['checks'] = [dict(boundary_id=k, locations=[point('src/new', version(''))], finding_ids=[], result='ok', evidence='src/new:1') for k in page['expected_boundary_ids']]
+    row['previous_findings'] = [dict(id=f['id'], state='resolved', locations=[point('src/new', version(''))], evidence='src/new:1') for f in page['assigned_previous_findings']]
     return row
 
 
@@ -78,7 +79,7 @@ def test_large_interaction_graph_and_exact_anchor(tmp_path):
     row = dict(empty_boundary(ctx), executed=True)
     path = edges[0]['interaction']['block']['first']
     for evidence in [path + ':1', 'a' * 40 + ':' + path]:
-        row['checks'] = [dict(boundary_id=key, evidence=evidence, result='ok')]
+        row['checks'] = [dict(boundary_id=key, locations=[], finding_ids=[], evidence=evidence, result='ok')]
         validate_boundary(ctx, row, [key], [])
     for evidence in ['abcdef0', 'other/' + path + ':1', 'a:1', 'd/no-peer:1']:
         row['checks'][0]['evidence'] = evidence
@@ -88,17 +89,13 @@ def test_large_interaction_graph_and_exact_anchor(tmp_path):
     assert [k for page in pages(ctx, [handoff]) for k in page['expected_boundary_ids']][:-1] == [e['boundary_id'] for e in edges]
 
 
-def test_dimensions_and_old_item_resolution():
-    limits = dict(diff_lines=1000, text_files=25, diff_bytes=65536)
-    assert not dimensions(limits)
-    for key in limits:
-        assert dimensions({**limits, key: limits[key] + 1}) == [key]
-    assert dimensions({k: n + 1 for k, n in limits.items()}) == list(limits)
+def test_old_item_resolution():
     rows = [dict(path=k, kind=k) for k in ['reference', 'required_zero', 'changed']]
     ctx = dict(paths=[r['path'] for r in rows], review_plan=dict(round_number=2, classification=dict(paths=rows), contract_changes=['api/file']))
     old = dict(id='r1-r1-f1', untouched_path=True)
     for path in ['reference', 'required_zero', 'suffix/changed', 'changed', 'api/file']:
-        row = dict(previous_findings=[dict(id=old['id'], state='resolved', evidence=path + ':1')], findings=[])
+        ctx['versions'] = {path: [version(path)]}
+        row = dict(previous_findings=[dict(id=old['id'], state='resolved', locations=[point(path, version(path))], evidence=path + ':1')], findings=[])
         if path in ('changed', 'api/file'):
             findings(ctx, row, 'r1', [old])
         else:
@@ -117,7 +114,7 @@ def test_guarded_zero_and_exact_finding_route(tmp_path, monkeypatch):
     paths = sorted(cases)
     interaction = dict(upstream=[p for p in paths if p != 'src/local'], branch_paths=['src/shared'], files=['src/shared'])
     review = dict(interaction=interaction)
-    previous = dict(reviewers=[dict(id='r1', findings=[dict(path='src/old', id='r1-r1-f1')])],
+    previous = dict(reviewers=[dict(id='r1', boundary_checks=[], findings=[dict(path='src/old', id='r1-r1-f1')])],
                     boundary_review=dict(id='boundary', findings=[dict(path='unowned', id='r1-boundary-f1')], checks=[]))
     prior = dict(plan_sha256='abc', exact_moves={'src/old': 'src/moved'})
     monkeypatch.setattr(classification, 'source_modules', lambda *_: (cfg, ''))
@@ -128,7 +125,7 @@ def test_guarded_zero_and_exact_finding_route(tmp_path, monkeypatch):
     assert direct == paths
     for item in fields['classification']['paths']:
         assert cases[item['path']] in item['reasons']
-    plan = dict(**fields, boundaries=edges, contract_changes=['api.proto'], slots=[dict(slot_id='r1', paths=paths, modules=['root'])])
+    plan = dict(**fields, independent_boundary_ids=[], boundaries=edges, contract_changes=['api.proto'], slots=[dict(slot_id='r1', paths=paths, modules=['root'])])
     assigned = route(plan, cfg, previous, {})
     assert assigned['r1'][0]['untouched_path'] and assigned['boundary'][0]['untouched_path']
 

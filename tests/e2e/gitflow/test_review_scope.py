@@ -49,8 +49,8 @@ def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, monke
     assert 'docs/system/interfaces/api.md' not in ctx['paths']
     assert 'src/generated.py' not in ctx['paths']
     assert not any(p.startswith('.codex/') for p in ctx['paths'])
-    assert '.codex/skills/mdf' not in ctx['diff']
-    assert 'generated = ' not in ctx['diff']
+    assert 'diff' not in ctx
+    assert 'generated = ' not in str(ctx['review_plan'])
     assert ('src/moved.py' in ctx['paths']) == (change == 'move-out')
     assert validate(ctx, passing(ctx))['decision'] == 'pass'
 
@@ -73,7 +73,7 @@ def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_pat
     head = git(work, 'rev-parse', 'HEAD').stdout.strip()
     ctx = review(work, initial, explicit)
     assert ('src/new.py' in ctx['paths']) == (owners == 'one')
-    assert ('+new = True' in ctx['diff']) == (owners == 'one')
+    assert 'diff' not in ctx
     assert ctx['rules']['modules'] == config and 'scope' not in ctx['rules']
     modules.write_text(config + '\nbudgets:\n  quick: 60\n')
     if explicit:
@@ -104,4 +104,4 @@ def test_review_excludes_documents_in_broad_sourceset(python_exe, tmp_path, monk
     ctx = review(work, initial, explicit)
     assert 'src/service.py' in ctx['paths']
     assert not any(p.startswith(('docs/', 'changes/')) for p in ctx['paths'])
-    assert '事实修订' not in ctx['diff']
+    assert 'diff' not in ctx

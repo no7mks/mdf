@@ -15,7 +15,7 @@ def old_findings(previous):
 
 
 def affected_edges(previous, prior_plan, paths, contracts, config):
-    if not previous or not previous['boundary_review']['executed']:
+    if not previous:
         return []
     from .boundaries import obligations
     affected = set(paths) | set(contracts)
@@ -23,8 +23,11 @@ def affected_edges(previous, prior_plan, paths, contracts, config):
     touched = {s['slot_id'] for s in prior_plan['slots']
                if affected.intersection(s['paths']) or touched_modules.intersection(s['modules'])}
     result = []
-    unresolved = {c['boundary_id'] for c in previous['boundary_review']['checks'] if c['result'] == 'finding'}
+    checks = [previous['boundary_review']['checks'], *(row['boundary_checks'] for row in previous['reviewers'])]
+    unresolved = {c['boundary_id'] for group in checks for c in group if c['result'] == 'finding'}
     edges = obligations(prior_plan, previous['reviewers'])
+    seen = {e['boundary_id'] for e in edges}
+    edges.extend(e for e in prior_plan['boundaries'] if e['boundary_id'] not in seen)
     if previous.get('superseded'):
         return edges
     from .interaction import members
@@ -57,10 +60,10 @@ def route(plan, config, previous, moves):
         recipient = next((s for s in slots if path in s['paths']), None)
         if recipient is None:
             recipient = next((s for s in slots if owners.intersection(s['modules'])), None)
-        untouched = recipient is None
+        untouched = not any(path in s["paths"] for s in slots) and path not in plan.get("contract_changes", [])
         if integration:
             untouched = path not in changed and path not in plan['contract_changes']
-        if (plan['boundaries'] or integration) and (origin == 'boundary' or recipient is None):
+        if origin == 'boundary' or ((plan['independent_boundary_ids'] or integration) and recipient is None):
             key = 'boundary'
         else:
             key = (recipient or slots[0])['slot_id']

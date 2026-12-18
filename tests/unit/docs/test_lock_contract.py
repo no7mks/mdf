@@ -49,7 +49,7 @@ def test_all_sourceset_consumers_exclude_lock(tmp_path, monkeypatch):
     assert not config.modules_for_paths(repo, [EVIDENCE_LOCK])
     assert classify(EVIDENCE_LOCK) == "material"
     (repo / EVIDENCE_LOCK).write_bytes(encode({}))
-    assert build(repo, base, False)["paths"] == []
+    assert build(repo, base, False, single=True)["paths"] == []
     git(repo, "add", EVIDENCE_LOCK)
     git(repo, "commit", "-m", "test: 复核")
     head = git(repo, "rev-parse", "HEAD").stdout.strip()

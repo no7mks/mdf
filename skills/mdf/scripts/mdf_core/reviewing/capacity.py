@@ -9,11 +9,8 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.scope import collect
 from mdf_core.reviewing.worktree import git, sha
 
-MAX_SHARD_DIFF_LINES = 1000
-MAX_SHARD_FILES = 25
-MAX_SHARD_DIFF_BYTES = 65536
 MAX_BOUNDARY_BYTES = 128 * 1024
-MAX_PACKET_BYTES = 256 * 1024
+MAX_PACKET_BYTES = 384 * 1024
 MAX_OWNER_BYTES = 128 * 1024
 
 
@@ -23,7 +20,8 @@ def serialized(value):
 
 def enforce(value, limit=MAX_PACKET_BYTES):
     if serialized(value) > limit:
-        raise MDFError("审查载荷超限，请精简规则或改用更大窗口执行器", code="review_capacity")
+        raise MDFError("审查载荷超限", code="review_capacity", details=dict(actual=serialized(value), limit=limit,
+                       excess=serialized(value) - limit))
 
 
 def metrics(rows):
@@ -32,24 +30,7 @@ def metrics(rows):
         lines += row['added'] + row['deleted']
         files += not row['is_binary']
         size += row['diff_bytes']
-    over = lines > MAX_SHARD_DIFF_LINES or files > MAX_SHARD_FILES or size > MAX_SHARD_DIFF_BYTES
-    return dict(diff_lines=lines, text_files=files, diff_bytes=size, over_capacity=over)
-
-
-def hunks(patch):
-    parts = re.split(r'(?m)(?=^@@ -)', patch)
-    result = []
-    offset = 0
-    for part in parts:
-        size = len(part.encode())
-        if part.startswith('@@ '):
-            header = re.match(r'@@ -[0-9,]+ \+[0-9,]+ @@', part)
-            result.append(dict(range=header[0], offset=offset, diff_bytes=size,
-                               long_lines=[dict(line=i, bytes=n, window_bytes=8192)
-                                           for i, line in enumerate(part.split('\n'), 1)
-                                           if (n := len(line.encode())) > 8192]))
-        offset += size
-    return result
+    return dict(diff_lines=lines, text_files=files, diff_bytes=size)
 
 
 def tree(repo, ref):
@@ -92,8 +73,6 @@ def measure_changes(repo, left, head, paths, dirty=False):
             new = working_blob(repo, path, 'sha1' if len(head) == 40 else 'sha256')
         row.update(diff_bytes=len(patch.encode()), diff_sha256=hashlib.sha256(patch.encode()).hexdigest(),
                    before=before.get(path), after=new)
-        if metrics([row])['over_capacity']:
-            row['hunks'] = hunks(patch)
     return rows, patches, sorted(set(before) | set(after) | set(paths))
 
 

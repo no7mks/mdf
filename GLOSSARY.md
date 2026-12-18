@@ -24,13 +24,13 @@ Hub 是同一 clone 的本地任务协调目录。Worker 是另一会话中接�
 PR mode 使用独立 pr intent 经 GitHub Pull Request 或 GitLab Merge Request 合并，再由 close-out 续办。
 CI reviewer 是在项目 runner 上执行共用 Review 协议的审查 Agent。
 显式 `--against` 只覆盖 code-review 左端点。`--read-only` 跳过修复与返工，要求 clean worktree。
-没有 roster 时按容量分片，派不出则主 Agent 审查。fact audit 的 `--against` / `--scope branch` 比较基线与当前工作区
+没有 roster 时默认单人，显式 --max-shards 可限制互斥分片数，派不出则主 Agent 审查。fact audit 的 `--against` / `--scope branch` 比较基线与当前工作区
 （可 dirty）；`--quick` 只跳过 LLM。
 审查不代替本地交付 code-review 的 Repair/Record；approve、merge 与通知由项目 policy 决定。
 
 ## Sharded review
 
-超出单人容量或显式 partition 时，按 module、目录和依赖分片只读盲审。
+显式 partition 或独立上限大于 1 时，按 module、目录和依赖分片只读盲审。
 整包 replicate 切为分片后，单行代码审查冗余度从 N 降至 1，由片间隔离、适用的独立边界汇总与主 Agent 的 failing test 验真保障深度。
 
 ## Boundary synthesis

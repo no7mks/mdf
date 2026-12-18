@@ -26,9 +26,11 @@ def delivery_of(repo):
     if details["kind"] not in {"feature", "bugfix", "hotfix", "release", "adhoc"}:
         return None
     if details["kind"] == "adhoc":
-        ledger = repo / "changes/unreleased" / details["slug"] / "delivery.json"
-        if not ledger.exists():
+        from mdf_core.lifecycle.adhoc_context import material
+        root, ledger = material(repo, branch)
+        if not ledger:
             return None
+        return locate(repo, root.name, owner=branch)[1]
     return locate(repo)[1]
 
 
@@ -68,20 +70,33 @@ def options(args):
             raise MDFError("paths-file 需要 review.paths 与 interaction", code="invalid_arguments")
         if any(not isinstance(p, str) or not p or Path(p).is_absolute() or ".." in Path(p).parts for p in frozen["paths"]):
             raise MDFError("非法审查路径", code="invalid_arguments")
-    return dict(against=args.against, force=args.force, initial_base=args.initial_base,
-                single=args.single_incremental or frozen is not None, waive=args.no_capacity_guard, frozen=frozen)
+    single = args.single_incremental or frozen is not None
+    if args.against is not None and not args.against.strip():
+        raise MDFError("against 不能为空", code="invalid_arguments")
+    if args.max_shards is not None and (single or not args.against or args.force or args.initial_base):
+        raise MDFError("--max-shards 仅用于独立 against", code="invalid_arguments")
+    result = dict(against=args.against, force=args.force, initial_base=args.initial_base, single=single, frozen=frozen)
+    if args.against and not single:
+        result["max_shards"] = args.max_shards or 1
+    return result
 
 
-def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None,
-          ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False):
+def local(repo, against=None, force=False, initial_base=None, *, single=False, max_shards=None, frozen=None,
+          ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False, isolated=False):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
     if ref and data:
         data = delivery_at(repo, head, data)[1]
     dirty = not ref and not git_is_clean(repo)
+    if against and not single:
+        if dirty or force or initial_base:
+            raise MDFError("独立 against 需要 clean 且不可覆盖基线", code="invalid_arguments")
+        max_shards = 1 if max_shards is None else max_shards
+    elif max_shards is not None:
+        raise MDFError("当前请求不接受分片上限", code="invalid_arguments")
     rules, config = effective_rules(repo, head, head)
-    clear = prior_clear if ref else clear_commits.load(repo, "code_review")
+    clear = None if against else prior_clear if ref else clear_commits.load(repo, "code_review")
     changed_rules = bool(not frozen and not against and clear and rule_changes(repo, clear, head, dirty))
     if frozen and frozen.get("diff_range"):
         base, _, tip = frozen["diff_range"].partition("..")
@@ -101,11 +116,11 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
         rules.update(project=load_project_rule(repo, load_manifest(repo), "code-review"),
                      modules=(repo / ".mdf/modules.yaml").read_text(encoding="utf-8"),
                      agents=(repo / "AGENTS.md").read_text(encoding="utf-8") if (repo / "AGENTS.md").is_file() else None)
-    roster = data["roster"] if data and (not against or single) else None
+    roster = data["roster"] if data and not isolated and (not against or single) else None
     snap = authorize(repo, data, frozen, left, head, saved) if frozen is not None else None
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=force, single=single,
                     review_snapshot=snap, history_verified=history_verified,
-                    waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan)
+                    max_shards=max_shards, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan)
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,
                 policy_ref=head, rules=rules, rules_sha256=rules_fingerprint(rules),
                 clear_commit=clear, force=force, dirty=dirty, rules_changed=changed_rules)

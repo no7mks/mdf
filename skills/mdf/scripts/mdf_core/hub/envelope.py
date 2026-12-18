@@ -94,6 +94,22 @@ def preflight(task):
     owner, target = binding(task)
     require(head(owner) == task["input_sha"] and snapshot(owner) == task["snapshot"],
             "owner 输入已变化", "stale_head")
+    if task["role"] == "reviewer":
+        from mdf_core.lifecycle.delivery_state import read_json
+        from mdf_core.reviewing.local_context import prepare_run, boundary_input
+        from mdf_core.reviewing.packet_files import check_inputs
+        root = Path(task["review_dir"])
+        original = read_json(root / "plan.json")
+        require(not original["isolated"] and not original["context_file"], "独立请求禁止 Hub")
+        ctx, _ = prepare_run(owner, root, original["request"], saved=original)
+        if task["kind"] == "code-review-boundary":
+            _, batch = boundary_input(owner, root, ctx)
+            check_inputs(root, batch)
+            require(batch and batch[0]["packet_sha256"] == task["input_packet"], "边界输入变化")
+        else:
+            packet = ctx["packets"][f"r{task['index']}"]
+            require(packet["packet_sha256"] == task["input_packet"], "审查输入变化")
+        require(snapshot(owner) == task["snapshot"], "检查期间工作区变化", "stale_head")
     if task["role"] in ("qa", "dev"):
         check_role(task)
         require(snapshot(target) == task["target_snapshot"], "角色输入已变化")
@@ -128,7 +144,7 @@ def authorize_review(repo, payload, kind, index):
     require("run_dir" in payload and "boundary_dir" not in payload, "审查需要 run_dir，由 Hub 生成分页路径")
     root = destination(repo, payload.pop("run_dir"))
     record = read_json(root / "plan.json")
-    require(not record["context_file"], "只读 context 禁止走 Hub")
+    require(not record["context_file"] and not record["isolated"], "独立 against 禁止走 Hub")
     ctx, _ = prepare_run(repo, root, record["request"], saved=record)
     plan = ctx["review_plan"]
     require(payload.get("plan_sha256") == plan["plan_sha256"] and payload.get("left") == plan["left"]
@@ -158,11 +174,12 @@ def authorize_review(repo, payload, kind, index):
               "plan_sha256", "snapshot_digest", "single_incremental", "boundary_dir"}
     require(set(payload) <= fields, "不得自报审查范围或正文")
     from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
-    if plan.get("indexes") or ctx.get("commit_indexes"):
+    if plan.get("indexes") or ctx.get("commit_indexes") or ctx.get("item_indexes"):
         payload["index_dir"] = str(root)
     payload["packet"] = packet
     enforce(payload, MAX_BOUNDARY_BYTES if kind == "code-review-boundary" else MAX_PACKET_BYTES)
-    return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths)
+    return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths,
+                       review_dir=str(root), input_packet=packet["packet_sha256"])
 
 
 def local_binding(repo, branch, target, target_branch, roles):
@@ -188,9 +205,9 @@ def review_overhead(repo, root, delivery, slug, plan, stamp):
     def overhead(index, kind, model, **extra):
         task = dict(**fields, task_id=UUID(int=0).hex, attempt=1, input_sha=oid, design_commit=oid, role='reviewer',
                     index=index, slot=f'reviewer-{index}', model=model, kind=kind, source=token, input_digest=token,
-                    rules_fingerprint=token, patch_sha256=token, snapshot=stamp, local=local, write_set=[])
+                    rules_fingerprint=token, content_sha256=token, snapshot=stamp, local=local, write_set=[])
         envelope = render_envelope(task, dict(payload, model=model, **extra))
-        return serialized(largest_claim(envelope)) - serialized(None) + HUB_WRAPPER_BYTES
+        return max(8192, serialized(largest_claim(envelope)) - serialized(None) + HUB_WRAPPER_BYTES)
 
     slots = plan['slots']
     costs = {s['slot_id']: overhead(i, 'code-review', s['model']) for i, s in enumerate(slots, 1)}
@@ -283,6 +300,8 @@ def assemble(repo, kind, slot, payload):
                   snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
     if authorization:
         require(shared["snapshot"] == payload["snapshot_digest"], "派发期间输入漂移", "stale_head")
+        shared.pop("patch_sha256")
+        shared["content_sha256"] = packet.get("list_sha256") or packet["packet_sha256"]
         shared.update(**authorization)
         shared["rules_fingerprint"] = packet["rules_sha256"]
     if target != repo:

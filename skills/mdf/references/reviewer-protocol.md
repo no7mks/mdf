@@ -7,7 +7,7 @@
 - 以最严苛的白盒测试专家视角审查实现代码和测试用例，主动挑战实现逻辑与测试的充分性。
 - 以证据核实逻辑正确性与测试有效性，不因测试通过就认定实现正确。
 - 交付步骤 2 的 reviewer subagent 与 CI reviewer 不修改审查对象，不运行 tests，不调用会落盘的 MDF CLI。
-- 主 Agent 在 `--read-only` 或显式 `--against` 时调用 `review-context` 与 `review-report-check`。日志和报告在 checkout 外。subagent 不调用这些命令。
+- 主 Agent 仅在 `--read-only` 时调用 `review-context` 与 `review-report-check`。日志和报告在 checkout 外。subagent 不调用这些命令。
 - 交付 reviewer 通过回复返回报告。派不出下一级 subagent 时就地审完，不得把未审查交回。
 - reviewer 可以读取和搜索项目文件、读取 Git 对象；权限由调用方落实。
 - 交付 controller 在派发前准备 lint、测量、验证报告，全部独立审查返回前不修改审查对象。
@@ -25,30 +25,44 @@
 | source、delivery_base | 交付身份与固定起点；默认 release 为上一正式版本 |
 | review_base、review_head | 本轮实际审查范围；增量复核包括上轮问题 |
 | policy_ref、rules_sha256 | 固定 target commit。指纹含协议版本号，不含协议全文 |
-| merge_base、target_paths、target_diff | 两端共同祖先与 target 独有变化；用于合入影响分析 |
+| merge_base、target_paths | 两端共同祖先与 target 独有变化；用于合入影响分析 |
 | context_sha256 | 本轮输入身份；每份报告必须一致 |
 | roster、paths | 冻结人数、review strategy 与需覆盖路径 |
 | artifacts、incomplete | 现有交付证据与缺项；缺项不能默认为通过 |
 
 - 实现审查与 sourceset 求交后再应用 module ignore；文档与交付材料不进强制 paths，可读不禁。
 - 显式 `--against` 与 `--read-only` 直接比较历史版本与当前 HEAD；worktree 必须 clean；配置与规则均来自当前 HEAD。
-  - against 为完整基线 SHA，head 为当前 HEAD 完整 SHA；paths 与 diff 已过滤。
+  - against 为完整基线 SHA，head 为当前 HEAD 完整 SHA；清单已按范围过滤。
   - 仅 `--read-only` 在复核前核对 HEAD 与 context 指纹；变化后重建 context 并回步骤 2。进入过 Repair 或 Record 后不重建。
 - 交付 CI 模式继续使用固定 source 配置和 target policy，保留 target 上下文与旧 findings。
 - 同时读取必要上下文，不仅审 diff、标题或文件名。
 - 审查正确性、验收覆盖、测试质量、code smell、架构合理性与非必要复杂度。
 - MDF rule 与 project rule 原文均须传入；冲突时 project rule 优先。
-- replicate 每人覆盖全部路径。partition 下每位 reviewer 仅接收本人切片的 paths 和 diff，声明的路径须与派工切片一致。所有报告覆盖并集须完整。
+- replicate 每人覆盖全部路径。partition 下每位 reviewer 仅接收本人切片的版本清单，声明的路径须与派工切片一致。所有报告覆盖并集须完整。
   - 2A 按 slot_id、shard_id 校验。增量仅复核 assigned_previous_findings，返回 handoff_digest。
 - 单人覆盖全部范围；同一轮的审查者不共享彼此 findings。
 - `.mdf/modules.yaml` 的 ignore、规模与拆分规则遵循固定策略和测量报告，不手工重复计数。
 - 默认 release 不得因 child 已审而跳过上一正式版本以来的变化；独立 against 按指定历史版本与当前 HEAD。
 
+## 每槽回执
+
+每次工具调用前、中、后均不输出进度文字。最后只返回一个合法 JSON object。自主读取冻结对象，不按指定工具、顺序或日志判定完成。
+
+- 2A 回显 slot_id、shard_id、rules_sha256、packet_sha256、list_sha256。每项按从 1 开始的全局 item 编号。
+  - reviewed 中的 layer_checks 逐比较填写 comparison、review_mode、location 和非空 evidence。说明实际观察、变化或零值义务的依据。
+  - 未完成路径整体放入 unreviewed，附未核比较号 comparisons 和 reason。两组互斥且并集为本槽全部条目。任一未审均不能通过。
+- 2A 的 boundary_checks 与独立 2B 的 checks 分开签收。按分配的 boundary_id 返回 result、evidence、locations 和 finding_ids。
+  仅 finding 可引用本份真实发现且至少一个。ok 和 not_applicable 的 ID 列表为空，说明核对依据。
+- finding 记录真实位置、触发、影响与证据。精确定位填写 path、comparison、layer、side、object_id、location_kind、line、attributes。
+  - 文本用 text、真实正行号和空 attributes。metadata 的 line=1 只作占位，attributes 按「旧 mode OID size -> 新 mode OID size」填写，缺失侧写 absent。
+  - 片外发现仍由本槽报告，anchors 提供本槽路径和比较号，或本槽边 ID。另一种锚点字段置空，未使用的比较号为 0。
+  - 旧项和边界证据同样使用 locations。只把待核实线索写入 handoff，不把确定缺陷转交其他槽。
+
 ## 独立报告
 
 mode=against 使用 [独立报告 schema](../assets/templates/against-review-report.schema.json)，直接返回审查结果。
 
-- 完整覆盖 paths，记录 against、head、rules_sha256 与 context_sha256。
+- 完整覆盖 paths，记录 max_shards、against、head、rules_sha256 与 context_sha256。
 - findings 仅列有静态证据支持的问题，包含 id、path、line、priority、trigger、impact、evidence。
 - 必须审完全部 paths 才能出结论。无 P0/P1 为 pass；有阻断问题为 changes_requested。已审 finding 仍须人工判断时为 needs-review，且 findings 不得为空。
 - 工具失败使用 error；changes_requested 必须有 finding；不因未运行 tests 自动降低优先级。

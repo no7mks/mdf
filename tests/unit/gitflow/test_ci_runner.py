@@ -14,7 +14,7 @@ from mdf_core.reviewing.report import validate
 from mdf_core.reviewing.scope import filter_diff, selected_diff
 from mdf_test_support import git
 from support_delivery import local_repo
-from support_review import passing, shard
+from support_review import passing, shard, synthetic
 
 
 def load(name):
@@ -34,7 +34,7 @@ def ctx(**overrides):
     result.setdefault('rules', {'mdf': 'protocol'})
     result['rules_sha256'] = rules_fingerprint(result['rules'])
     paths = sorted(set(result['paths']))
-    slots = [dict(slot_id=f'r{i+1}', shard_id=f's{i+1:02}-m', paths=group, shard_digest=str(i), binary=[], oversized_single_file=False)
+    slots = [dict(slot_id=f'r{i+1}', shard_id=f's{i+1:02}-m', paths=group, shard_digest=str(i), binary=[])
              for i, group in enumerate([[paths[0]], paths[1:]] if len(paths) > 1 else [paths])]
     assignments = {slot['slot_id']: [] for slot in slots}
     assignments['boundary'] = []
@@ -46,7 +46,7 @@ def ctx(**overrides):
     result['review_plan'] = dict(slots=slots, mode='sharded', effective_strategy='partition', plan_sha256='digest',
                                  left=result['review_base'], head=result['review_head'], size={}, dirty=False, integration={},
                                  round_number=2 if result['previous_report'] else 1, assigned_previous_findings=assignments, boundaries=[])
-    result.setdefault('diff', '')
+    synthetic(result)
     result['context_sha256'] = fingerprint(result)
     return result
 
@@ -54,7 +54,8 @@ def ctx(**overrides):
 def report(context, reviewers):
     result = passing(context)
     for row, claim in zip(result['reviewers'], reviewers):
-        row['paths'] = claim['paths']
+        items = {v['layer_checks'][0]['location']['path']: v for v in row['reviewed']}
+        row['reviewed'] = [items.get(str(p), dict(item=999, layer_checks=[])) for p in claim['paths']]
     if len(reviewers) > len(result['reviewers']):
         result['reviewers'].extend(reviewers[len(result['reviewers']):])
     return result
@@ -68,8 +69,8 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
     previous = passing(ctx()) if incremental else None
     if incremental:
         for i, row in enumerate(reversed(previous['reviewers']), 1):
-            row['findings'] = [dict(id=f"r1-{row['id']}-f1", path='a.py' if i == 1 else 'b.py', line=1, priority=2,
-                                    trigger='调用', impact='错误', evidence='a.py:1')]
+            from support_review import issue
+            row['findings'] = [issue(ctx(), f"r1-{row['id']}-f1", 'a.py' if i == 1 else 'b.py', priority=2)]
     context = ctx(diff=a + b, target_paths=['other.py'], target_diff='target', artifacts={'CHANGE.md': 'change'},
                   rules={'mdf': 'protocol'}, round='incremental' if incremental else 'initial', previous_report=previous)
     original = deepcopy(context)
@@ -85,17 +86,17 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
         calls.append(body)
         if 'slot' not in body:
             return dict(decision='pass', incomplete=[], adjudications=[])
-        return shard(body['slot'], body['rules_sha256'], assigned=body['assigned_previous_findings'])
+        return shard(body)
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
                            backend='codex', output_dir=str(tmp_path / 'output'))
     assert module.run(args) == 0
     for i, diff in enumerate((a, b)):
         body = calls[i]
-        assert body['diff'] == diff and body['paths'] == [context['paths'][i]]
+        assert 'diff' not in body and body['slot']['paths'] == [context['paths'][i]]
         assert body['context_sha256'] == original['context_sha256']
         assert not {'previous_report', 'artifacts', 'target_diff', 'reviewers'} & body.keys()
-        assert [f['path'] for f in body['assigned_previous_findings']] == (body['paths'] if incremental else [])
+        assert [f['path'] for f in body['assigned_previous_findings']] == (body['slot']['paths'] if incremental else [])
     assert context == json.loads((tmp_path / 'output/context.json').read_text()) == original
     assert len(calls) == 3 and not {'diff', 'reviewers', 'artifacts', 'target_diff'} & calls[2].keys()
     assert calls[2]['context']['context_sha256'] == context['context_sha256']
@@ -306,7 +307,7 @@ def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, ba
 
     def run(command, **kwargs):
         assert command[0] == ('codex' if backend == 'codex' else 'agent')
-        assert '--model' not in command and json.loads(kwargs['input']) == body
+        assert '--model' not in command and json.loads(kwargs['input'].removeprefix('review\n\n')) == body
         if backend == 'codex':
             Path(command[command.index('-o') + 1]).write_text('{}')
         return SimpleNamespace(returncode=0, stdout='{"subtype":"success","result":"{}"}', stderr='')
@@ -322,7 +323,6 @@ def test_owner_excerpts_follow_new_lines_and_external_contracts():
     contract = '@@ -20,2 +20,2 @@\n context\n-bad\n+fixed\n'
     context = ctx(diff=patch, contract_diffs={'schemas/api.proto': contract})
     found = dict(first=dict(path='a.py', line=1), missing=dict(path='a.py', line=4), external=dict(path='schemas/api.proto', line=21))
-    excerpts = load('review').owner_input(context, found, set(), [], dict(incomplete=[]))['excerpts']
-    assert excerpts['first'][4] == '+new1_bug_here'
-    assert 'missing' not in excerpts
-    assert excerpts['external'] == ['@@ -20,2 +20,2 @@', ' context', '-bad', '+fixed']
+    owner = load('review').owner_input(context, found, set(), [], dict(incomplete=[]))
+    assert owner['findings'] == list(found.values()) and 'excerpts' not in owner
+    assert 'new1_bug_here' not in json.dumps(owner)

@@ -28,7 +28,7 @@
   - pre_left 的原 incoming 触及均早于或等于 base 可达范围，本轮所有父线都无普通修改或 merge 解决触及。
   - upstream_restore 仅由上游普通文本同 mode 修改后还原。fast-forward、同名远端身份或零字节 patch 不足以证明来源。
   - 共享、本支修改、冲突、旧问题、契约、规则、ignore、归属歧义和途中结构变化保留逐文件复核。
-- net_increment 和 size.files 仍含全部冻结路径。只用前两类计算容量及 over_capacity_dimensions。
+- net_increment 和 size.files 仍含全部冻结路径。只用前两类计算 2A 的工作量。
   - 没有逐文件路径但仍有义务时，保留一个 paths 为空的 standard 证据槽。
   - commit_evidence 超预算时按 indexes 顺序读 index-<digest>.json，将 items 字符串按序拼接为原始 JSON。
 - 分组在派发前固定。interaction.block 的 paths_sha256 定位本组 index-<digest>.json。
@@ -38,78 +38,67 @@
 
 ## 容量与派发
 
-以 Git 对象计算三维净增量。任一维度严格超过下表阈值就分片。阈值固定在 Core。
+先确定整轮的必审清单 D。只在 clean、D 为空且无规则、旧项或合流义务时 skip。D 为空但仍需审查时派一个 standard 证据槽。
 
-| 指标 | 上限 | 度量 |
-| --- | --- | --- |
-| diff_lines | 1000 | numstat 新增与删除行之和 |
-| text_files | 25 | 非 binary 文件数 |
-| diff_bytes | 65536 | 精确过滤后 unified diff 的 UTF-8 字节数 |
+| D 非空时的请求 | 2A 计划 |
+| --- | --- |
+| single、修复窗、verify 修绿、incr-cr 与 catch-up | 单人审本轮 D |
+| 交付 replicate | N 个 reviewer 各自审完 D |
+| 交付 partition | 最多 N 个互斥槽 |
+| 独立 against、只读、无账本与 IG | 缺省 1 个槽，显式 `--max-shards M` 最多 M 个。M 大于 1 时按 partition |
 
-- dirty 按 left → index、index → worktree、untracked 分层累加。同路径某层为 binary，保留其他层文本行数。
-  - binary 仍进覆盖集，核对两端 blob OID、大小与类型。冲突 index 须先解决。
-- 固定协议、项目规则、AGENTS.md 与一份 modules.yaml 计入 `fixed_overhead_bytes`，不参与切片。
-  - 输入上限已给输出预留空间。2A 为 256 KiB，2B 每页和 CI Owner 各 128 KiB，计完整 JSON。
-  - 本地按 Hub 的实际封装计算路径、submit 参数、身份、指纹和最长 worker_id 开销，再为派发时填写的文字预留 1 KiB。
-    先按剩余字节索引化提交证据或分页。dispatch 和 claim 仍校验完整输入，超长说明无法容纳时须精简说明。
-  - 固定规则本身超限时报工具错误，精简规则或切换大窗口执行器，不截断规则。
-- 本地仅在 Owner 对本次容量保护明确授权 `!sudo` 时使用 `--no-capacity-guard`。
-  记录 `capacity_waived: true` 与 `skipped (!sudo)`，不得声称容量合规。CI 不提供豁免。
-
-| plan.mode | 适用范围 | 分派 |
-| --- | --- | --- |
-| skip | clean、无路径且无审查义务 | 0 人。CI 材料缺失或阻断未清仍不得 pass |
-| standard | 无路径但 dirty、force、规则变化、旧项或其他义务 | 1 人核对证据 |
-| standard | 容量内 replicate | 依冻结人数整包盲审。无 roster 或指定单人增量派 1 人 |
-| sharded | 显式 partition | 以冻结人数为软目标。仅一片且未超限时用 standard |
-| sharded | 任一维度超限 | 容量优先，按 partition 扩展，单文件超限也独占一片 |
-
-切换 replicate 时标记 `auto_switched: true`。实际人数始终为 `size.reviewers = len(plan.slots)`，不得改写交付 roster。
-
-- 单行代码的审查冗余度从 N 降为 1。由片间隔离、适用时独立 2B、主 Agent 的 failing test 验真保障审查深度。
-- 用逗号或顿号分隔的模型描述按槽位轮转，2B 取首项。本地由宿主解析具体模型。
-  - [CI](ci-review.md) 使用 runner 的 CLI 模型配置，不将描述传给 `--model`。
-- 所有非空范围全覆盖。分片两两互斥、没有空片，每个多文件片满足三维上限。
+- 仅实际互斥且非空的多个槽使用 sharded。其他需审计划为 standard。size.reviewers 为实际槽数。
+- 交付模型按槽位轮转，2B 取首项。并发上限只影响排队，不改变计划。
+- 每份 2A 输入上限 384 KiB。每页 2B、索引和 CI Owner 各 128 KiB。交互组和索引分组沿用 64 KiB。
+  - JSON 以 ensure_ascii=False 的 UTF-8 字节计。Cursor 将完整提示、两个换行和 JSON 一起写入 stdin。Codex 的提示走 argv。
+  - 本地 Hub 按真实目录、submit、身份与最长 Worker 计算外壳，至少预留 8192 B，已含 1 KiB 动态说明。
+    独立请求和直接 CI 不扣 Hub 外壳。各消费方式独立计量取最大值。超限停止，不扩槽或截断。
+  - 在首次派发前预检全部槽。逐次按实值复核。超限的 Owner 交人工裁定。
 
 ## 内聚分配
 
-Core 按路径计算分桶和排序。不得按行均切或轮询。
+净 diff 行数、文本文件数与字节数仅用于估计负载。binary 不计文本文件。每个维度总量为零时忽略该维度。
 
-1. 用 sourceset 和 contracts 两种匹配规则确定有效归属，按各 module 的 ignore 去除无效归属。
-   - 重叠路径先比较字面前缀段数，再比较非通配字符数。唯一最高者归该 module，并列归 shared 桶。
-   - 所有重叠均记入 `shared_overlaps`。无归属路径记为 `_unowned`，按顶层目录分组。
-2. 先隔离超限单文件。其余过大模块沿公共目录前缀递归下探，直属文件按路径字典序连续装箱。
-3. 按 depends_on 的 DFS 序、模块名和目录顺序合并相邻单元，未归属放最后。
-   - 合并后至多 4 个 module。显式 partition 保留可用并发度，不拆小模块凑人数。
-4. 槽位依次为 r1、r2 等。standard 的 shard_id 为 full，分片为 s01-… 等。shard_digest 绑定路径与内容。
+1. 按 sourceset 特异性决定有效归属。并列最高归 shared，重叠记入 shared_overlaps。
+   按依赖 DFS、归属桶、父目录和原始路径排序。shared 取最早归属。无归属按顶层目录放最后。
+2. 设 n 为路径数，k 为人数上限与 n 的较小值。每路径权重取各维度 `ceil(n × 本项 / 总量)` 的最大值，至少 1。
+   总权重 T。桶重不超过 `ceil(T/k)` 时整桶为单元。更大时仅按不同父目录分组，同一目录的直属文件保持在一起。
+3. S 取 k 与单元数的较小值。第 j 个切口须给后续槽各留一个单元，使 `abs(S × 前缀权重 − j × T)` 最小。
+   并列优先桶间，再选较早位置。槽按顺序编号 r1、r2 等。文件、目录和模块大小不会增加人数。
 
 ## Step 2A 只读盲审
 
-运行 `python3 -B "$MDF_ROOT/scripts/mdf.py"`，后接以下子命令。每轮使用独立目录，存于仓外或已忽略的 `.mdf/tmp/`。
+主 Agent 固定本轮起点 L、HEAD、规则、原始请求与身份。下列子命令均由 `python3 -B "$MDF_ROOT/scripts/mdf.py"` 执行。
 
-1. 普通交付用与 prepare 相同的参数执行 `review-packet --repo <repo> --output-dir <run>`。
-   - 显式 against 与只读先执行 `review-context --repo <repo> --against <sha> --output-file <ctx>`。
-   - 再用 `review-packet --repo <repo> --context-file <ctx> --output-dir <run>`，所有文件放仓外。只读禁走 Hub。
-2. 主 Agent 仅读摘要与 plan.json。按 [公共派工头](dispatch-header.md) 填入本槽实值，交付对应的 shard-rN.json。
-   - 每槽只接收本片 patch、规则、测量、旧项与契约路径指针。按需查所属模块及直接依赖双方契约。
-   - fixed ref 测量绑定 source 和 policy，包含未改 package 成员。dirty 补测 untracked。
-   - `oversized_single_file` 不内联整份 patch。由同一人按 hunks 行范围、字节偏移和 long_lines 分窗读取并核对文件级不变量。
-     生成物和 lockfile 宜按项目规则配置 ignore。
-3. 主 Agent 将回复写入 `reports/rN.json`，按适用 schema 的 reviewer 加 `packet_sha256`。逐项核对路径、规则和槽位。
-   - handoff_digest 仅含 exported_changes 和 boundary_hints 两个数组。每组至多 30 条，每条 1–240 字符。
-   - 槽间互盲，禁止修改 checkout、运行 tests 或读取其他本轮报告。不得把全量 context 交给任何 reviewer。
+1. 完整交付用与 prepare 相同的参数执行 `review-packet --repo <repo> --output-dir <run>`。目录须独立。
+   - 只读用 `review-context --repo <repo> --against <L> --max-shards M --output-file <ctx>`。
+     再用 `review-packet --repo <repo> --context-file <ctx> --output-dir <run>`，不重复传 M。
+   - 非只读独立根用 `review-packet --repo <repo> --against <L> --max-shards M --output-dir <run>`。
+     保留原始 L、M、HEAD 与交付实例。独立根和修复后代全部位于仓外，均禁走 Hub，不推进 clear。
+2. 按 [公共派工头](dispatch-header.md) 提供本槽 shard-rN.json。只发规则、版本清单、测量、旧项与契约指针。
+   - 若有 item_pages，按顺序读取同目录 index-<sha256>.json。核对全局起止序号、摘要与完整条目数。
+     measurement 的索引同样读取。物理分页和目录不改变逻辑分配。清单不可访问或不完整时停止。
+   - clean 读取 left 与 head 的固定 Git 对象。dirty 分别读 left → stage 0、stage 0 → 工作树、absent → untracked。
+     核对类型、mode、OID 与原始字节。禁止跟随符号链接。删除读旧侧，重建另核新侧，同路径不得分给两人。
+   - 逐比较按 content、deleted_from_left、metadata_only 或 required_zero 取证。固定版本不可读时报告未完成。
+     脏工作区的 versions.json 绑定本次现场。领取、交卷和收口前后复核快照。漂移即停止并重新冻结。
+3. 每槽独立完整交卷一次，主 Agent 保存 reports/rN.json。按 [协议](reviewer-protocol.md) 核对 reviewed、unreviewed 和 boundary_checks。
+   - 每个槽独立完成全部分配，未审项不得通过。复核失败重交整槽，重算 2B，不能拼接多次回复。
+   - handoff_digest 仅含 exported_changes 与 boundary_hints。每组最多 30 条，每条 1–240 字符。
 
 ## Step 2B 边界汇总
 
 全部 2A 齐备后运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 先重算快照和回执。
 
-- 多片遇静态边或任一 handoff 条目时执行。单片有静态义务、历史边界问题或触及上轮已检边界时执行。
+- 先独立分配合流、reference、历史边和边界旧项。新旧同一 ID 只交独立 2B。
+  - standard 的新契约和共享路径由每个全量副本自检。只有这些边或普通 handoff 时不派独立 2B。
+  - sharded 的跨片依赖、移动、契约和共享边由独立 2B 负责。仅 sharded 或存在独立边时追加动态 handoff。
 - 核对以下 5 类静态边。身份只绑定版本、种类、两端和契约或引用，与片号无关。
   - module_dependency 取实际有向依赖。contract_change 保留未变的反向消费方。
   - shared_overlap 覆盖重叠归属。cross_shard_move 只接受两端 blob OID 完全相同的跨片移动。
   - integration_interaction 核对合流双方路径、共享改动、上游与未知 merge。
 - `boundary_required: false` 时填 executed=false、空数组。否则独立只读 reviewer 读取 boundary-packet.json。
-  - 超限先将契约 diff 换成路径与 hunk 头，再按边、旧项分页。索引列出有序页指纹或其总摘要。
+  - 契约仅传固定版本指针。按边和旧项分页。索引列出有序页指纹或其总摘要。
   - 只有旧项的页仍须 executed=true、checks=[]。逐页精确覆盖 assigned_previous_findings。
   - native 每页另开隔离上下文，只交本页 boundary-<i>.json、授权索引、Git 锚点与下一个新 finding 序号。禁止注入前页结论。
   - 只允许核对边与 handoff 引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
@@ -122,13 +111,13 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 
 ## 合流派发与验收
 
-首轮完整交付即使为 standard，也推荐用独立 run 并以 review-record --run-dir 收口。
+首轮完整交付即使为 standard，也必须用独立 run 并以 review-record --run-dir 收口。
 优先放在已忽略的 .mdf/tmp/review/<run>/，也可在仓外保留。直至合流完成都要保留父链和修复链。
 
 1. 从 Git common dir 的 mdf/review-runs/ 实例指针或上次合流已验目录找回末次 repair 或原 run。
    - 只用成功记录的完整交付根。必须重放全部回执。目录、clear、勾选或摘要不能替代回执。
    - 完整交付打包时固定目标 refs。回放保留当时仅在本支可达的提交，防止上游后来吸收侧线导致误减审。
-   - 合流时，撤销过的契约改动仍由 2B 核对。只有净变更可作为旧项的修复依据。
+   - 合流时，撤销过的契约改动仍按分配核对。只有净变更可作为旧项的修复依据。
    - 允许无 run 的已闭合基线，由主 Agent 核实已提交终稿声称通过、清单齐全、未解决为空、原阶段完成且无在途修复。
      逐项复查已采纳与待跟进项。使用独立新目录，整条链均无减审资格。缺失必需父轮、清单或边界证据时停止补证。
 2. 执行下列 shards 命令，按本页两阶段验收回执，再执行 verify。repair 后、提交验收结论前及最终完成前按最新 clean HEAD 重验。
@@ -156,11 +145,13 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   Core 从固定端点重算历史计划并校验回执，核对与本轮左端点之间只有收口记录。分派以本轮 plan.json 为准。
 - 每个新 finding 使用 `r<轮次>-<slot_id>-f<序号>`，边界槽为 boundary。旧项合并两阶段，ID 不得重复。
 - 边界旧项优先交 boundary。其他项按移动目标或原路径、所属模块、计划首槽依次确定唯一复核人。
-  无路径和模块命中时标 untouched_path，优先交本轮适用的边界槽。
+  真实路径本轮未净变时标 untouched_path。无归属命中时优先交适用的独立边界槽。
 - 每项恰好复核一次。resolved 或 not_applicable 要有可定位证据。untouched_path 解决须引用本轮变化路径，含 sourceset 外的契约。
   reopened 保留原 ID、级别和完整证据，不得 pass。
+- 主 Agent 完成逐项裁定后，在修改前用 `review-packet --repo <repo> --output-dir <run> --stage adjudicate --accept <ID>` 冻结采纳依据。
+  - 多项重复 --accept。保留父轮 repair-basis.json、原始请求和全部回执。后续重交、替换裁定或跨父复用均须重新核验。
 - 修复提交后用 `--against <原审查 HEAD> --single-incremental --output-dir <run>/repair` 重走两阶段，只审变化和关联边界。
-  - 修复须触及上轮 finding 或结果为 finding 的边界所指文件，含证据引用、契约、边界两端和精确移动目标。
+  - 修复须触及已采纳 finding 的目标、已核实因果位置、关联失败边的实际文件或精确移动目标。自由文本不授权。
   - 仅可附带测试与收口记录。多轮在上轮目录继续追加 repair。未触及片不重派。验证只跑适用 module 的 smart。
 - 完整交付收口用 `review-record --run-dir <run>` 及 [Record 参数](code-review-repair.md)。保留首次目录至收口。
   - 核对 plan_sha256、全部必需回执、修复窗和终稿记录。不得夹带无关改动。

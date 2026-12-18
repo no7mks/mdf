@@ -18,13 +18,14 @@ from mdf_core.reviewing.schema import check
 from mdf_core.reviewing.boundaries import obligations, pages
 from mdf_core.reviewing.capacity import enforce, serialized, MAX_OWNER_BYTES, MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES
 from mdf_core.reviewing.local_context import shard_packet
-from mdf_core.reviewing.scope import GIT_OPTIONS, DIFF, blocks
+from mdf_core.reviewing.scope import GIT_OPTIONS, DIFF
 from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_source  # noqa: E402
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
 
 
 from mdf_core.reviewing.reviewer_cli import invoke
+from mdf_core.reviewing import dispatch, packet_files
 
 
 def snapshot(repo):
@@ -34,34 +35,13 @@ def snapshot(repo):
 
 
 def owner_input(ctx, found, reopened, reviewers, boundary):
-    import re
     plan = ctx['review_plan']
     summary = {key: plan[key] for key in ('mode', 'effective_strategy', 'plan_sha256', 'size', 'round_number')}
     summary['slots'] = [{k: slot[k] for k in ('slot_id', 'shard_id', 'paths', 'shard_digest')} for slot in plan['slots']]
-    targets = {f['path'] for f in found.values()}
-    patches = {p: patch for p, patch in blocks(ctx['diff']) if p in targets}
-    excerpts = {}
-    for key, item in found.items():
-        path = item['path']
-        patch = patches.get(path) or ctx.get('contract_diffs', {}).get(path, '')
-        for hunk in re.split(r'(?m)(?=^@@ -)', patch):
-            header = re.match(r'@@ -[0-9,]+ \+([0-9]+)', hunk)
-            if not header:
-                continue
-            number = int(header[1])
-            lines = hunk.rstrip('\n').split('\n')
-            for offset, line in enumerate(lines):
-                if not line.startswith((' ', '+')):
-                    continue
-                if number == item['line']:
-                    excerpts[key] = lines[max(0, offset-4):offset+6]
-                    break
-                number += 1
-            if key in excerpts:
-                break
     incomplete = ctx['incomplete'] + [x for row in [*reviewers, boundary] for x in row['incomplete']]
+    incomplete.extend(item['reason'] for row in reviewers for item in row['unreviewed'])
     return dict(context={k: ctx[k] for k in IDENTITY}, review_plan=summary, incomplete=incomplete,
-                findings=list(found.values()), reopened=sorted(reopened), excerpts=excerpts)
+                findings=list(found.values()), reopened=sorted(reopened))
 
 
 def run(args):
@@ -132,36 +112,49 @@ def run(args):
     if original[1] or original[2]:
         raise MDFError('CI checkout 必须干净，不能审查未包含于 review_head 的改动', code='dirty_review_checkout')
     (output / 'context.json').write_text(json.dumps(ctx, ensure_ascii=False, indent=2) + '\n')
+    ctx = dict(ctx)
     def call(part, body, prompt, name, limit):
-        enforce(body, limit)
+        dispatch.budget(body, limit, dispatch.overhead(prompt, args.backend))
+        if snapshot(repo) != original:
+            raise MDFError("派发前快照漂移", code="reviewer_modified_checkout")
+        packet_files.index_files(index_dir, ctx)
         path = output / (part + '.schema.json')
         path.write_text(json.dumps(schema(part=part), ensure_ascii=False))
         result = invoke(repo, args.backend, prompt, body, path, output / name)
         if snapshot(repo) != original:
             raise MDFError('审查越过只读边界；保留现场和报告', code='reviewer_modified_checkout')
+        packet_files.index_files(index_dir, ctx)
         check(result, schema(part=part))
         return result
 
     reviewers = []
     plan = ctx['review_plan']
-    for slot in plan['slots']:
+    prepared = [(slot, shard_packet(repo, ctx, slot)) for slot in plan['slots']]
+    from tempfile import TemporaryDirectory
+    index_dir = output / 'indexes'
+    prompts = []
+    for slot, packet in prepared:
+        prompt = dispatch.reviewer(slot['slot_id'], plan['round_number'])
+        if 'item_pages' in packet:
+            prompt += f' 只读索引目录为 {index_dir}。'
+        dispatch.budget(packet, MAX_PACKET_BYTES, dispatch.overhead(prompt, args.backend))
+        prompts.append(prompt)
+    if packet_files.indexes(ctx):
+        with TemporaryDirectory(dir=output) as directory:
+            pending = Path(directory)
+            packet_files.index_files(pending, ctx, create=True)
+            pending.replace(index_dir)
+    for (slot, packet), prompt in zip(prepared, prompts):
         key = slot['slot_id']
-        packet = shard_packet(repo, ctx, slot)
-        prompt = ('按 stdin 的 MDF 协议独立只读审查，仅采用 packet.rules，不运行 tests 或 MDF CLI，不读其他报告。'
-                  '超限文件按 hunks 分窗读取并复核文件级不变量。复核 assigned_previous_findings，重新打开须保留原 ID、完整证据和级别。'
-                  f'只返回 reviewer JSON。id 与 slot_id 均为 {key}，新 finding 从 r{plan["round_number"]}-{key}-f1 开始。')
         row = call('reviewer', packet, prompt, 'reviewer-' + key[1:], MAX_PACKET_BYTES)
         validate_slot(ctx, slot, row)
         reviewers.append(row)
     boundary = empty_boundary(ctx)
-    if not any(r['incomplete'] for r in reviewers):
+    if not any(r['incomplete'] or r['unreviewed'] for r in reviewers):
         batches = pages(ctx, reviewers)
         number = 1
         for i, page in enumerate(batches):
-            prompt = ('独立只读边界审查，不运行 tests，不看本轮其他报告。按边核查接口契约、数据流转、错误传播和共享状态。'
-                      '只读 git diff <left> <head> -- <path>、git show <ref>:<path> 或 grep 查证边与 handoff 引用的路径。'
-                      '逐条返回带 path:line 或 ref 证据的 checks，复核 assigned_previous_findings。'
-                      f'新 finding 从 r{plan["round_number"]}-boundary-f{number} 开始。')
+            prompt = dispatch.boundary(page, number)
             row = call('boundary_review', page, prompt, f'boundary-{i+1}', MAX_BOUNDARY_BYTES)
             number = validate_page(ctx, row, page, number)
             boundary['executed'] = True
@@ -172,18 +165,17 @@ def run(args):
         raise MDFError('2A 尚未完成，不能启动边界审查', code='incomplete_review')
     found, reopened = receipts(ctx, reviewers, boundary)
     owner = owner_input(ctx, found, reopened, reviewers, boundary)
-    if serialized(owner) > MAX_OWNER_BYTES:
+    if serialized(owner) + dispatch.overhead(dispatch.OWNER, args.backend) > MAX_OWNER_BYTES:
         decision = dict(decision='needs-review', incomplete=['Owner 载荷超限，需人工裁定'],
                         adjudications=[dict(id=k, decision='needs-review', reason='超出裁定预算',
-                                            evidence=[f"{f['path']}:{f['line']}"], needs_reproduction=True) for k, f in found.items()])
+                                            evidence=[f["path"] + " " + f["object_id"]], needs_reproduction=True) for k, f in found.items()])
     else:
-        prompt = ('你是 CI Owner，仅按静态证据逐项裁定。不修改 checkout、不运行 tests，不批准或合并 PR。'
-                  '需复现、未完成或证据不足时 needs-review。仅输出 decision、incomplete 与 adjudications。')
+        prompt = dispatch.OWNER
         decision = call('owner_adjudication', owner, prompt, 'owner', MAX_OWNER_BYTES)
     report = {key: ctx[key] for key in IDENTITY}
     report.update(schema_version=3, reviewers=reviewers, boundary_review=boundary, history=history(ctx), **decision)
     (output / 'report.json').write_text(json.dumps(report, ensure_ascii=False) + '\n')
-    checked = validate(ctx, report)
+    checked = validate({k: v for k, v in ctx.items() if k != "item_indexes"}, report)
     (output / 'checked.json').write_text(json.dumps(checked, ensure_ascii=False, indent=2) + '\n')
     # 非 pass 仍保留报告，退出非零由项目 CI 决定后续动作。
     return 0 if checked['decision'] == 'pass' else 1

@@ -1,7 +1,8 @@
 """同一合流基线重新派发。已观察到的证据不得退回到尚未提交。"""
 from pathlib import Path
 
-from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
+from mdf_core.lifecycle.delivery_state import digest, write_json
+from .reviewer_cli import read_json
 from . import packet_files
 from .incremental_route import old_findings
 from .report import require, validate_boundary, validate_slot
@@ -108,7 +109,7 @@ def recover(repo, root, last, link):
             continue
         expected.add(key)
         row = read_json(file)
-        require(row.pop('packet_sha256', None) == ctx['packets'][key]['packet_sha256'], '前轮分片指纹不符')
+        require(row.get('packet_sha256') == ctx['packets'][key]['packet_sha256'], '前轮分片指纹不符')
         validate_slot(ctx, slot, row)
         reviewers.append(row)
     has_pages = (last / 'boundary-packet.json').exists()
@@ -133,5 +134,5 @@ def recover(repo, root, last, link):
         if slot == 'boundary':
             findings.extend(missing)
         elif missing:
-            reviewers.append(dict(id=slot, slot_id=slot, findings=missing, handoff_digest=dict(boundary_hints=[], exported_changes=[])))
+            reviewers.append(dict(id=slot, slot_id=slot, findings=missing, boundary_checks=[], handoff_digest=dict(boundary_hints=[], exported_changes=[])))
     return record, prior

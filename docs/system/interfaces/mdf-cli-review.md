@@ -55,8 +55,8 @@
 | audit-push | --repo --branch --before --after；可选 --evidence-file 或 --collect-evidence | result.verdict 为 pass/violation/needs-review，退出 0 不代表合规 |
 | review-context | --repo --source --head --policy-ref；可选 --review-base --previous-report --output-file | 指定文件时落盘完整上下文，仅输出摘要 |
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
-| review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
-| review-packet | --repo --output-dir；可选 --stage shards、boundary 或 verify | 落盘载荷，返回清单与摘要 |
+| review-prepare | --repo；可选 --against --initial-base --force --single-incremental --max-shards --paths-file | 固定范围与计划 |
+| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate 或 verify | 落盘载荷，返回清单与摘要 |
 | review-record | --repo --against --head；可选 --initial-base --failed --run-dir | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
@@ -81,9 +81,11 @@
 - `net_increment` 是实际审查范围；`--force` 使用正常左端点。dirty 仍读取 clear commit，
   输出暂存、未暂存和未跟踪改动的审查范围，此时 `skip_review` 为 false。
 - `size.reviewers` 取 plan.slots 长度。载荷、只读目录与收口覆盖门见[审查分片](../../../skills/mdf/references/code-review-sharding.md)。
-- sharded 或提供 --run-dir 时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
+- 成功记录必须传 --run-dir 并完整重放各槽回执。局部轮、skip 和 dirty 起审不记录。
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
-  - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
+  - 独立 --against 接受一次 --max-shards M，正整数，默认 1。只读用 review-context 传上限，再用 --context-file，不得重复覆盖。
+  - 非只读独立根直接传 --against 和上限，连同修复子轮置于仓外，禁止 Hub 与 clear。
+  - adjudicate 用可重复的 --accept ID 绑定父轮采纳依据。repair 以父 head 和 --single-incremental 重放。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
     plan_sha256、history_verified 和 receipts_sha256。不更新 clear。
   - 已绑定的 catch-up 与 incremental-integration 在 --complete 时复验全链。详见[合流验收](../../../skills/mdf/references/code-review-sharding.md#合流派发与验收)。

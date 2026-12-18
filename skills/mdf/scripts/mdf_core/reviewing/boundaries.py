@@ -1,7 +1,7 @@
 """静态边界图、动态 handoff 义务与按边分页。"""
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.incremental_plan import dependents
-from .capacity import MAX_BOUNDARY_BYTES, enforce, hunks, serialized
+from .capacity import MAX_BOUNDARY_BYTES, enforce, serialized
 from .incremental_route import affected_edges
 
 
@@ -45,7 +45,7 @@ def graph(plan, config, contracts, moves, interaction, previous, prior_plan):
                 from .interaction import inherit
                 inherit(plan, prior_plan, edge)
             extra = {'interaction': edge['interaction']} if 'interaction' in edge else {}
-            add(edge['kind'], edge['source'], edge['target'], edge['contract'], **extra)
+            add(edge['kind'], edge['source'], edge['target'], edge['contract'], historical=True, **extra)
         else:
             key = digest(edge)
             edges[key] = dict(edge, boundary_id='prior-' + key[:20], slots=sorted(set(index.values())))
@@ -53,7 +53,8 @@ def graph(plan, config, contracts, moves, interaction, previous, prior_plan):
 
 
 def obligations(plan, reviewers):
-    edges = list(plan['boundaries'])
+    selected = set(plan['independent_boundary_ids'])
+    edges = [edge for edge in plan['boundaries'] if edge['boundary_id'] in selected]
     if edges or plan['mode'] == 'sharded' and len(reviewers) > 1:
         for row in reviewers:
             slot = row['slot_id']
@@ -69,8 +70,8 @@ def pages(ctx, reviewers, submission=None):
     assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
     if not edges and not assigned:
         return []
-    base = dict(instructions='只读核对接口契约、数据流转、错误传播与共享状态。仅按边或摘要引用查证，允许 grep、'
-                             'git diff <left> <head> -- <path> 和 git show <ref>:<path>。禁止改写文件或运行 tests。',
+    from .dispatch import boundary, overhead
+    base = dict(instructions='独立核对本页义务。按冻结版本自主查证，禁止写入、运行测试或读取其他报告。',
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
                 rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])
@@ -79,15 +80,13 @@ def pages(ctx, reviewers, submission=None):
     items = edges + assigned
     bound = len(items)
 
-    headers = {}
 
     def packet(start, stop, compact=False):
         group = edges[start:stop]
         previous = assigned[max(0, start - len(edges)):max(0, stop - len(edges))]
-        contracts = {e['contract'] for e in group if e.get('kind') == 'contract_change'}
-        patches = {p: ctx['contract_diffs'].get(p, '') for p in sorted(contracts)}
-        if compact:
-            patches = {p: headers.get(p, []) for p in patches}
+        contracts = {e.get(k) for e in group if e.get('kind') != 'integration_interaction'
+                     for k in ('contract', 'source', 'target', 'source_path', 'target_path') if e.get(k) in ctx['versions']}
+        pointers = {p: dict(left=plan['left'], head=plan['head'], comparisons=ctx['versions'].get(p, [])) for p in sorted(contracts)}
         # 分页时每条动态边已携带完整原文。只附当前页涉及的条目，避免静态边重复注入所有交接摘要。
         selected = {}
         if compact:
@@ -97,16 +96,17 @@ def pages(ctx, reviewers, submission=None):
                     name = 'boundary_hints' if prefix == 'hint' else 'exported_changes'
                     row = selected.setdefault(slot, dict(boundary_hints=[], exported_changes=[]))
                     row[name].append(digests[slot][name][int(i)])
-        return dict(**base, boundaries=group, contracts=patches, expected_boundary_ids=[e['boundary_id'] for e in group],
+        return dict(**base, boundaries=group, contracts=pointers, expected_boundary_ids=[e['boundary_id'] for e in group],
                     handoff_digest=selected if compact else digests,
                     assigned_previous_findings=previous, page_index=bound, total_pages=bound)
 
-    from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
-    reserve = ctx.get('hub_overhead', {}).get('boundary', HUB_WRAPPER_BYTES if submission else 0)
+    reserve = ctx.get('hub_overhead', {}).get('boundary', 0)
+    if 'delivery_binding' in ctx:
+        base['delivery_binding'] = ctx['delivery_binding']
     limit = MAX_BOUNDARY_BYTES - reserve
 
     def fits(page):
-        return serialized(dict(page, packet_sha256='0' * 64)) <= limit
+        return serialized(dict(page, packet_sha256='0' * 64)) <= MAX_BOUNDARY_BYTES - max(reserve, overhead(boundary(page, 1), 'cursor'))
 
     full = packet(0, bound)
     full.update(page_index=1, total_pages=1)
@@ -114,7 +114,6 @@ def pages(ctx, reviewers, submission=None):
     if fits(full):
         batches.append(full)
     else:
-        headers.update({p: [h['range'] for h in hunks(raw)] for p, raw in ctx['contract_diffs'].items()})
         start = 0
         while start < bound:
             low, high = start + 1, bound
