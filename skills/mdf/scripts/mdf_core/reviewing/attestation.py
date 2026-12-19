@@ -16,8 +16,8 @@ def location(ctx, point):
         return
     require(side and point['layer'] == layer['layer'] and point['object_id'] == side['oid'], '层或对象身份不符')
     if point['location_kind'] == 'text':
-        require(readable(side) and 1 <= point['line'] <= side['lines'] and layer['review_mode'] != 'metadata_only'
-                and not point['attributes'], '文本定位或属性无效')
+        require(readable(side) and 1 <= point['line'] <= side['lines'] and layer['review_mode'] != 'metadata_only', '文本行超出范围')
+        require(not point['attributes'], '文本定位须留空 attributes')
     else:
         require(point['line'] == 1 and (not readable(side) or layer['review_mode'] == 'metadata_only'), '文本不能用元数据定位')
         require(point['attributes'] == attributes(layer), '元数据属性不符')
