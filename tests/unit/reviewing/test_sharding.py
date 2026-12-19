@@ -31,15 +31,18 @@ def test_deterministic_capacity_and_waiver(tmp_path, count, lines, size):
     result = plan_review(paths, cfg, stats, {}, roster=roster)
     random.Random(64).shuffle(paths)
     assert plan_review(paths, cfg, stats, {}, roster=roster) == result
-    assert result['mode'] == 'sharded' and result['auto_switched']
+    assert result['mode'] == 'standard' and not result['auto_switched']
     slots = result['slots']
-    assert [s['model'] for s in slots[:2]] == ['Alpha', 'Beta']
-    assert len({s['shard_id'] for s in slots}) == len(slots) == (101 if count == 101 else 2)
-    assert all(s['within_capacity'] and s['paths'] for s in slots)
-    assert sorted(p for s in slots for p in s['paths']) == sorted(paths)
+    assert [s['model'] for s in slots] == ['Alpha', 'Beta', 'Alpha']
+    assert all(s['shard_id'] == 'full' and not s['within_capacity'] and s['paths'] == sorted(paths) for s in slots)
+    split = plan_review(paths * 2, cfg, stats, {}, roster=dict(roster, review_strategy='partition'))
+    assert len({s['shard_id'] for s in split['slots']}) == len(split['slots']) == min(3, count)
+    assert sorted(p for s in split['slots'] for p in s['paths']) == sorted(paths)
+    assert all(s['paths'] for s in split['slots'])
     waived = plan_review(paths, cfg, stats, {}, roster=roster, waive=True)
     assert waived['capacity_waived'] and len(waived['slots']) == 3 and waived['mode'] == 'standard'
-    assert plan_review(paths, cfg, stats, {}, roster=roster, single=True)['mode'] == 'sharded'
+    for solo in (plan_review(paths, cfg, stats, {}), plan_review(paths, cfg, stats, {}, roster=roster, single=True)):
+        assert solo['mode'] == 'standard' and [s['paths'] for s in solo['slots']] == [sorted(paths)]
     stats[paths[0]]['diff_sha256'] = 'other'
     assert plan_review(paths, cfg, stats, {}, roster=roster) != result
 
@@ -66,7 +69,7 @@ def test_buckets_moves_dfs_oversized_and_order(tmp_path):
     cfg.modules['app'] = replace(cfg.get('app'), depends_on=('lib',))
     paths = ['app/shared', 'src/lib/key', 'src/code', 'ci.sh', 'pkg/lock']
     stats = rows(paths)
-    stats['pkg/lock'].update(diff_bytes=65537, hunks=[])
+    stats['pkg/lock'].update(diff_bytes=65537)
     plan = plan_review(paths, cfg, stats, {}, roster=dict(reviewers=20, review_strategy='partition'))
     assert plan['shared_overlaps'] == {'app/shared': ['app', 'peer'], 'src/lib/key': ['app', 'lib']}
     assert [s['buckets'][0] for s in plan['slots']] == ['module:lib', 'module:app', 'shared:app+peer', '_unowned', '_unowned']
@@ -82,6 +85,21 @@ def test_buckets_moves_dfs_oversized_and_order(tmp_path):
     previous['boundary_review']['findings'].append(dict(id='a', path='elsewhere'))
     with pytest.raises(MDFError, match='重复'):
         route(plan, cfg, previous, {})
+
+
+def test_same_module_partition_binary_and_unchanged_dependency(tmp_path):
+    cfg = config(tmp_path, {'core': ['src/**'], 'api': ['api/**']})
+    cfg.modules['api'] = replace(cfg.get('api'), depends_on=('core',))
+    paths = [f'src/{i}' for i in range(5)]
+    stats = rows(paths, binary=True, lines=0)
+    plan = plan_review(paths * 2, cfg, stats, {}, roster=dict(review_strategy='partition', reviewers=3))
+    assert sorted(len(s['paths']) for s in plan['slots']) == [1, 2, 2]
+    assert sorted(p for s in plan['slots'] for p in s['paths']) == paths
+    plan['boundaries'] = graph(plan, cfg, [], {}, None, None, None)
+    edge, = plan['boundaries']
+    assert edge['kind'] == 'module_dependency' and edge['slots'] == ['r1', 'r2', 'r3']
+    reviewers = [dict(slot_id=s['slot_id'], handoff_digest=dict(boundary_hints=[s['paths'][0]], exported_changes=[])) for s in plan['slots']]
+    assert [e['boundary_id'] for e in obligations(plan, reviewers)] == [edge['boundary_id'], 'hint:r1:0', 'hint:r2:0', 'hint:r3:0']
 
 
 def test_hunks_and_boundary_budget():
@@ -136,7 +154,7 @@ def test_single_delta_rechecks_module_boundary(tmp_path, consumer_changed):
     cfg = config(tmp_path, {'api': ['api/**'], 'core': ['core/**'], 'other': ['other/**']})
     cfg.modules['api'] = replace(cfg.get('api'), depends_on=('core',))
     paths = ['core/c.py', 'api/a.py' if consumer_changed else 'other/x.py']
-    prior = plan_review(paths, cfg, rows(paths, lines=501), {})
+    prior = plan_review(paths, cfg, rows(paths, lines=501), {}, roster=dict(reviewers=2, review_strategy='partition'))
     prior['boundaries'] = graph(prior, cfg, [], {}, None, None, None)
     edge, = prior['boundaries']
     assert edge['kind'] == 'module_dependency' and len(edge['slots']) == (2 if consumer_changed else 1)

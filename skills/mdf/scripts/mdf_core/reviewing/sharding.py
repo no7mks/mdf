@@ -1,14 +1,12 @@
 """只分配已冻结的路径。按依赖、目录和路径全序连续装箱。"""
-import os
+from bisect import bisect_left
+from itertools import accumulate
 import re
-from collections import defaultdict
 
 from mdf_core.execution.modules import match
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest
 from .capacity import enforce, metrics, serialized
-
-MAX_MODULES_PER_SHARD = 4
 
 
 def specificity(pattern):
@@ -45,63 +43,30 @@ def module_order(config):
     return {name: i for i, name in enumerate(ordered)}
 
 
-def split_directory(paths, over):
-    if not paths:
-        return
-    if not over(paths):
-        yield paths
-        return
-    base = os.path.commonpath([os.path.dirname(p) for p in paths])
-    groups = defaultdict(list)
-    for path in paths:
-        first, slash, _ = path.removeprefix(base + '/' if base else '').partition('/')
-        groups[first if slash else ''].append(path)
-    for key, group in sorted(groups.items()):
-        if key:
-            yield from split_directory(group, over)
-            continue
-        pending = []
-        for path in group:
-            if pending and over([*pending, path]):
-                yield pending
-                pending = []
-            pending.append(path)
-        if pending:
-            yield pending
-
-
 def partition(paths, config, rows, labels, target):
-    def over(names):
-        return metrics(rows[p] for p in names)['over_capacity']
-
     order = module_order(config)
-    groups = defaultdict(list)
-    for p in paths:
-        label = labels[p]
-        groups[label, p.split('/')[0] if label == '_unowned' and '/' in p else ''].append(p)
-    atoms = []
-    for (label, _), group in sorted(groups.items()):
+
+    def key(path):
+        label = labels[path]
         rank = order[label[7:]] if label.startswith('module:') else min(
-            (order[m.name] for m in config.fact_owners(group[0])), default=len(order))
-        small = []
-        for p in group:
-            if over([p]):
-                atoms.append((rank, label, [p]))
-            else:
-                small.append(p)
-        atoms.extend((rank, label, unit) for unit in split_directory(small, over))
-    packed = []
-    names = set()
-    for i, (_, label, unit) in enumerate(sorted(atoms)):
-        modules = {m.name for p in unit for m in config.fact_owners(p)}
-        if (packed and len(packed) + len(atoms) - i > target and len(names | modules) <= MAX_MODULES_PER_SHARD
-                and not over(packed[-1] + unit)):
-            packed[-1].extend(unit)
-            names.update(modules)
-        else:
-            packed.append(unit)
-            names = modules
-    return packed
+            (order[m.name] for m in config.fact_owners(path)), default=len(order))
+        return rank, label, path
+
+    # 保持依赖和目录顺序。按剩余工作量选最近切点，等距时优先在 module 间切。
+    ordered = sorted(paths, key=key)
+    weights = [max(1, rows[p]['added'] + rows[p]['deleted'], rows[p]['diff_bytes'] // 64) for p in ordered]
+    total = list(accumulate(weights, initial=0))
+    chunks = []
+    start = 0
+    for remaining in range(min(target, len(paths)), 1, -1):
+        goal = total[start] + (total[-1] - total[start]) / remaining
+        last = len(paths) - remaining + 1
+        end = bisect_left(total, goal, start + 1, last)
+        if end > start + 1:
+            end = min((end, end - 1), key=lambda i: (abs(total[i] - goal), labels[ordered[i-1]] == labels[ordered[i]]))
+        chunks.append(ordered[start:end])
+        start = end
+    return [*chunks, ordered[start:]]
 
 
 def _verify_plan_invariants(paths, plan):
@@ -110,9 +75,8 @@ def _verify_plan_invariants(paths, plan):
         own = set(slot['paths'])
         if ((paths and not own) or len(own) != len(slot['paths']) or
                 (plan['mode'] == 'sharded' and seen & own) or
-                (plan['mode'] == 'standard' and own != set(paths)) or
-                (not plan['capacity_waived'] and not slot['within_capacity'] and len(own) != 1)):
-            raise MDFError('分片覆盖、互斥或容量异常', code='invalid_review_plan')
+                (plan['mode'] == 'standard' and own != set(paths))):
+            raise MDFError('分片覆盖或互斥异常', code='invalid_review_plan')
         seen.update(own)
     if seen != set(paths):
         raise MDFError('分片覆盖不完整', code='invalid_review_plan')
@@ -125,16 +89,15 @@ def plan_review(paths, config, rows, rules, *, roster=None, single=False, waive=
     strategy = 'replicate' if single else roster.get('review_strategy', 'replicate')
     count = 1 if single or not paths else roster.get('reviewers', 1)
     size = metrics(rows[p] for p in paths)
-    automatic = size['over_capacity'] and not waive
     overlaps = {}
     labels = {p: bucket(config, p, overlaps) for p in paths}
     if not paths:
         chunks = [[]] if required else []
-    elif automatic or strategy == 'partition':
-        chunks = partition(paths, config, rows, labels, count if strategy == 'partition' else 1)
+    elif strategy == 'partition':
+        chunks = partition(paths, config, rows, labels, count)
     else:
         chunks = [paths.copy() for _ in range(count)]
-    sharded = automatic or (strategy == 'partition' and len(chunks) > 1)
+    sharded = strategy == 'partition' and len(chunks) > 1
     mode = 'sharded' if sharded else 'standard' if chunks else 'skip'
     request = roster.get('models', {}).get('code-review', '')
     models = [m.strip() for m in re.split('[,，、]', request) if m.strip()] or [None]
@@ -150,7 +113,7 @@ def plan_review(paths, config, rows, rules, *, roster=None, single=False, waive=
                           model=models[i % len(models)], within_capacity=not capacity['over_capacity'],
                           oversized_single_file=oversized, shard_digest=digest([(p, rows[p]['diff_sha256']) for p in chunk]), **capacity))
     plan = dict(mode=mode, slots=slots, shared_overlaps=overlaps, capacity_waived=waive,
-                effective_strategy='partition' if sharded else strategy, auto_switched=automatic and strategy == 'replicate',
+                effective_strategy=strategy, auto_switched=False,
                 size=dict(**size, lines=size['diff_lines'], files=len(paths), fixed_overhead_bytes=serialized(rules), reviewers=len(slots)))
     _verify_plan_invariants(paths, plan)
     return plan

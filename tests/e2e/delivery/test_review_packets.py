@@ -21,7 +21,10 @@ def save(path, value):
 
 
 def make_run(python_exe, tmp_path, *, dirty=False):
-    _, work, _ = started(python_exe, tmp_path)
+    _, work, ledger = started(python_exe, tmp_path)
+    data = read(ledger / 'delivery.json')
+    data['roster'].update(reviewers=2, review_strategy='partition')
+    save(ledger / 'delivery.json', data)
     for i in range(26):
         (work / f'src/file{i:02}.py').write_text(f'value = {i}\n')
     if not dirty:
@@ -87,10 +90,63 @@ def test_coverage_and_dynamic_boundary_invalidation(python_exe, tmp_path):
     assert payload(record(python_exe, repo, run))['result']['recorded']
 
 
+def test_standard_over_capacity_needs_receipt(python_exe, tmp_path):
+    _, repo, _ = started(python_exe, tmp_path)
+    (repo / 'src/large.py').write_text('a = 1\n' * 1100)
+    commit(repo)
+    run = tmp_path / 'run'
+    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run)))
+    plan = read(run / 'plan.json')
+    assert plan['plan']['mode'] == 'standard' and not plan['plan']['boundaries']
+    bare = mdf(python_exe, 'review-record', '--repo', str(repo), '--against', plan['left'], '--head', sha(repo))
+    assert payload(bare)['result'] == dict(recorded=False, reason='run_dir_required')
+    assert record(python_exe, repo, run).returncode and not load(repo, 'code_review')
+    save(run / 'reports/r1.json', answer(read(run / 'shard-r1.json')))
+    assert payload(record(python_exe, repo, run))['result']['recorded']
+
+
+def test_dirty_fixed_layers_without_boundary(python_exe, tmp_path):
+    _, repo, _ = started(python_exe, tmp_path)
+    path = repo / 'src/service.py'
+    path.write_text('staged_only\n')
+    git(repo, 'add', 'src/service.py')
+    path.write_bytes(b'\0binary')
+    path.chmod(0o755)
+    (repo / 'src/link').symlink_to('service.py')
+    (repo / 'src/removed').touch()
+    git(repo, 'add', 'src/removed')
+    (repo / 'src/removed').unlink()
+    run = tmp_path / 'dirty'
+    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run)))
+    packet = read(run / 'shard-r1.json')
+    assert 'diff' not in packet and 'staged_only' not in str(packet)
+    assert packet['run_dir'] == str(run.resolve()) and sorted(packet['layers']) == packet['paths']
+    save(run / 'reports/r1.json', answer(packet))
+    assert not payload(stage(python_exe, repo, run))['result']['boundary_required']
+    for name, key, mode, data in [('service.py', 'index', '100644', b'staged_only\n'), ('service.py', 'worktree', '100755', b'\0binary'),
+                                  ('link', 'untracked', '120000', b'service.py'), ('removed', 'index', '100644', b'')]:
+        layer = packet['layers']['src/' + name][key]
+        blob = run / ('layer-' + layer['oid'])
+        assert not blob.is_symlink() and not blob.stat().st_mode & 0o222 and blob.read_bytes() == data and layer['mode'] == mode
+        blob.chmod(0o600)
+        blob.write_bytes(b'altered')
+        blob.chmod(0o400)
+        assert stage(python_exe, repo, run).returncode
+        blob.chmod(0o600)
+        blob.write_bytes(data)
+        blob.chmod(0o400)
+    assert packet['layers']['src/removed']['worktree'] is None and packet['layers']['src/link']['index'] is None
+    assert not payload(stage(python_exe, repo, run))['result']['boundary_required']
+    git(repo, 'add', 'src/service.py')
+    assert stage(python_exe, repo, run).returncode and not load(repo, 'code_review')
+
+
 def test_dirty_start_and_snapshot_drift(python_exe, tmp_path):
     repo, run = make_run(python_exe, tmp_path, dirty=True)
     for key in ('r1', 'r2'):
-        save(run / f'reports/{key}.json', answer(read(run / f'shard-{key}.json')))
+        packet = read(run / f'shard-{key}.json')
+        assert set(packet['layers']) == set(packet['paths'])
+        save(run / f'reports/{key}.json', answer(packet))
     (repo / 'src/file00.py').write_text('unexpected = True\n')
     assert stage(python_exe, repo, run).returncode
     commit(repo)
@@ -165,7 +221,9 @@ def test_invalid_ledger_and_single_file_increment(python_exe, tmp_path):
     run = tmp_path / 'run'
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run), '--single-incremental'))
     packet = read(run / 'shard-r1.json')
-    assert packet['diff'] == '' and packet['slot']['hunks'][0]['long_lines']
+    assert packet['paths'] == ['src/big.py'] and packet['slot']['oversized_single_file']
+    assert 'diff' not in packet and 'hunks' not in packet['slot'] and 'long_lines' not in str(packet)
+    assert git(repo, 'show', packet['head'] + ':src/big.py').stdout == 'x' * 100000 + '\n'
     save(run / 'reports/r1.json', answer(packet))
     assert record(python_exe, repo, run).returncode and not load(repo, 'code_review')
     (root / 'delivery.json').write_text('invalid')

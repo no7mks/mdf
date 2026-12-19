@@ -135,7 +135,7 @@
 - ❌ 不运行 `delivery record --stage code-review`；不以 gate 文件为进度。
 - 语义审查由 Agent 负责；CLI 不推理各份结论。
 - 首轮未写清已采纳/未解决问题清单时，第二轮不得增量，停止并要求补记录。
-- 主链 verify 修绿改了代码：内部委托本 intent 做容量保护下的增量审查，完成后返回 verify；范围与复跑规则见 verify。
+- 主链 verify 修绿改了代码：内部委托本 intent 做单人增量审查，完成后返回 verify；范围与复跑规则见 verify。
 - 勾选后又改实现/测试/验证配置：终稿作废，重新进入本 intent（增量或首轮），再出新终稿。
 
 close-out 核对：

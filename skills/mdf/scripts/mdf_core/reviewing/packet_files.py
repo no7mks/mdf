@@ -7,6 +7,45 @@ from .report import empty_boundary, require, validate_boundary
 LIMIT = MAX_BOUNDARY_BYTES - HUB_WRAPPER_BYTES
 
 
+def dirty_layers(repo, root, ctx, stage=None):
+    """同一 blob 只存一份。重放时从真实 index 和工作区逐字节核对。"""
+    from .capacity import working_blob
+    from .git_evidence import blob_contents
+    from .worktree import git, sha
+
+    def save(oid, data):
+        file = (stage or root) / f'layer-{oid}'
+        if stage and not file.exists():
+            file.write_bytes(data)
+            file.chmod(0o400)
+        else:
+            require(not file.is_symlink() and file.is_file() and not file.stat().st_mode & 0o222
+                    and file.read_bytes() == data, '审查分层文件缺失或漂移')
+
+    plan = ctx['review_plan']
+    paths = {p for slot in plan['slots'] for p in slot['paths']}
+    index = {}
+    for entry in filter(None, git(repo, 'ls-files', '--stage', '-z').stdout.split('\0')):
+        header, path = entry.split('\t', 1)
+        if path in paths:
+            mode, oid, number = header.split()
+            require(number == '0', '冲突 index 须先完成冲突解决')
+            index[path] = dict(mode=mode, oid=oid)
+    for oid, raw in blob_contents(repo, (v['oid'] for v in index.values() if v['mode'] != '160000')):
+        save(oid, raw)
+    others = set(git(repo, 'ls-files', '--others', '--exclude-standard', '-z').stdout.split('\0'))
+    algorithm = 'sha1' if len(plan['head']) == 40 else 'sha256'
+    ctx['run_dir'] = str(root)
+    ctx['layers'] = {}
+    for path in sorted(paths):
+        staged = index.get(path)
+        current = working_blob(repo, path, algorithm, save) if staged or path in others else None
+        if staged and staged['mode'] == '160000' and not current and (repo / path).is_dir():
+            current = dict(mode='160000', oid=sha(repo / path, 'HEAD')) if (repo / path / '.git').exists() else staged
+        ctx['layers'][path] = dict(index=staged, worktree=None if path in others else current,
+                                   untracked=current if path in others else None)
+
+
 def indexes(ctx):
     return {**ctx['review_plan'].get('indexes', {}), **ctx.get('commit_indexes', {})}
 

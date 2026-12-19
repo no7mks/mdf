@@ -61,7 +61,26 @@ def test_concurrent_dispatch_dirty_inputs_and_release(tmp_path, monkeypatch):
     task = runs[0]["task"]
     assert task["task_id"] == runs[1]["task"]["task_id"] and task["worker_id"] == "native"
     assert not invoke(repo, "claim", "--role", "reviewer", "--worker-id", "late").stdout
-    payload(report(repo, task, monkeypatch))
+    from test_review_packets import answer, read
+    packet = read(repo.parent / 'run/shard-r1.json')
+    body = json.dumps(answer(packet))
+    assert task['patch_sha256'] == packet['slot']['shard_digest']
+    assert report(repo, task, monkeypatch, body=json.dumps(dict(answer(packet), incomplete=['unfinished']))).returncode
+    layer = repo.parent / 'run' / ('layer-' + packet['layers']['src/service.py']['worktree']['oid'])
+    layer.rename(layer.with_suffix('.saved'))
+    assert report(repo, task, monkeypatch, body=body).returncode
+    layer.with_suffix('.saved').rename(layer)
+    tracked.write_text("drift")
+    assert report(repo, task, monkeypatch, body=body).returncode
+    tracked.write_text("dirty")
+    payload(report(repo, task, monkeypatch, body=body))
+    layer.chmod(0o600)
+    layer.write_text("other")
+    layer.chmod(0o400)
+    assert invoke(repo, "release", *ids(task)).returncode
+    layer.chmod(0o600)
+    layer.write_text("dirty")
+    layer.chmod(0o400)
     for change in ("tracked", "untracked", "index"):
         if change == "tracked":
             tracked.write_text("other")

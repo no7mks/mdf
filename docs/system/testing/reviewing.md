@@ -3,7 +3,7 @@
 本 suite 覆盖 `reviewing` 的容量、Git 路径隔离、分配和边界路由。
 
 - `tests/unit/reviewing/` 核对容量边界、dirty 分层、binary、精确移动、快照测量和大路径集。
-- `tests/e2e/reviewing/` 通过 CLI 进程核对自动切分和本地豁免。
+- `tests/e2e/reviewing/` 通过 CLI 进程核对独立单人审查、固定版本与本地容量标记。
 - delivery 的 test_review_integration.py 从真实分叉验证冻结范围、材料间隔、历史链、Hub 复领与两种完成入口。
 - delivery 的 test_review_reentry.py 验证重复绑定、未完工重派、并发竞争、两阶段旧项、超大 Git 证据和 Hub 完整载荷。
 - gitflow 的 test_boundary_pages.py 模拟 reviewer backend，验证 CI controller 每页单独调用和总覆盖。

@@ -112,7 +112,7 @@ def test_superseded_retry(python_exe, tmp_path, progress):
         row['findings'] = [dict(id='r2-r1-f1', priority=2, path=path, line=1, trigger='输入', impact='失败', evidence=path + ':1')]
         save(old / 'reports/r1.json', row)
     if progress in ('boundary', 'complete', 'verified'):
-        save(old / 'reports/r2.json', answer(read(old / 'shard-r2.json')))
+        assert not (old / 'shard-r2.json').exists()
         payload(stage(exe, repo, old))
     if progress in ('complete', 'verified'):
         save(old / 'reports/boundary.json', respond(read(old / 'boundary-packet.json')))
@@ -204,22 +204,22 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
     payload(packet(exe, repo, root, *opts))
 
     def handoffs(extra):
-        for key in ('r1', 'r2'):
-            row = answer(read(root / f'shard-{key}.json'))
-            for name in row['handoff_digest']:
-                row['handoff_digest'][name] = ['证' * (120 + extra)] * 30
-            save(root / f'reports/{key}.json', row)
+        row = answer(read(root / 'shard-r1.json'))
+        for name in row['handoff_digest']:
+            # 单槽用 JSON 转义字符达到相同字节量，仍遵守每条 240 字符的上限。
+            row['handoff_digest'][name] = ['证' + '\x01' * (120 + extra)] * 30
+        save(root / 'reports/r1.json', row)
         return payload(stage(exe, repo, root))['result']
 
     assert handoffs(0)['pages'] == 1
     size = serialized(read(root / 'boundary-packet.json'))
     assert handoffs((MAX_BOUNDARY_BYTES - 9000 - size) // 720)['pages'] == 1
-    single, task = claim(repo, root, 'code-review-boundary', 3, MAX_BOUNDARY_BYTES, 'single')
+    single, task = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES, 'single')
     assert serialized(single['packet']) > 120000
     payload(report(repo, task, monkeypatch, body=json.dumps(respond(single['packet']))))
     hub(repo, 'release', *ids(task))
     result = handoffs((MAX_BOUNDARY_BYTES - 1200 - size) // (120 * 2 * 3))
-    body, _ = claim(repo, root, 'code-review-boundary', 3, MAX_BOUNDARY_BYTES)
+    body, _ = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES)
     assert result['pages'] == body['packet']['total_pages'] == 2
     assert all(serialized(read(root / f'boundary-{i}.json')) <= MAX_BOUNDARY_BYTES for i in [1, 2])
 

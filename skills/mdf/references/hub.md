@@ -77,6 +77,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 | single_incremental | 与本轮计划一致。禁止自报人数、范围、规则、packet 或 patch |
 
 - 2A 依次用 code-review / reviewer-1 至 reviewer-S。2B 用 code-review-boundary / reviewer-(S+1)，先验收 2A。
+  - 2A 的 patch_sha256 取本槽 shard_digest。dirty 交卷与 release 都要复核分层文件和 snapshot_digest。
 - 只按重算的实际计划判定隔离复领。standard 的 1+24 与 1+25 均禁止同一 Worker 从 2A 再领本轮 2B。
   - 强制外派须另派 Worker 或按原授权与等待预算显式 hub fallback。非强制无合适 Worker 走 native，不能省略 2B。
   - 派发前按最长合法 worker_id 核对完整 claim 封装。后续 worker_id 最长 96 个 ASCII 字符，实际领取时再次实测。

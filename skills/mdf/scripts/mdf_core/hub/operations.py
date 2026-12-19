@@ -21,6 +21,22 @@ def result(root, task):
     return json.loads(raw)
 
 
+def check_dirty_review(root, task, row):
+    from mdf_core.lifecycle.delivery_state import read_json
+    from mdf_core.reviewing.local_context import checked_receipt, prepare_run
+    from mdf_core.reviewing.report import validate_slot
+    packet = envelope(root, task)["shared"]["payload"]["packet"]
+    if "layers" not in packet:
+        return
+    directory = canonical(packet["run_dir"])
+    saved = read_json(directory / "plan.json")
+    repo = Path(task["local"]["owner"])
+    ctx, _ = prepare_run(repo, directory, saved["request"], saved=saved)
+    slot = packet["slot"]
+    require(ctx["packets"].get(slot["slot_id"]) == packet and snapshot(repo) == task["snapshot"], "审查输入已变化", "stale_head")
+    validate_slot(ctx, slot, checked_receipt(row, packet))
+
+
 def submit(root, args, raw=None):
     directory = task_dir(root, args.task)
     if raw is None:
@@ -43,6 +59,8 @@ def submit(root, args, raw=None):
             return task
         require(task["status"] in ("active", "pausing"), "当前状态不能交卷")
     binding(task)
+    if args.status == "done" and task["kind"] == "code-review":
+        check_dirty_review(root, task, json.loads(raw))
     if args.status == "done" and task["write_set"]:
         require(args.output_sha and head(Path(task["local"]["target"])) == args.output_sha, "须交接实际 HEAD")
         require(task["role"] not in ("qa", "dev") or task.get("prepared"), "尚未核验共同设计")
@@ -124,6 +142,8 @@ def _release(root, args):
             binding(task)
         else:
             preflight(task)
+            if task["kind"] == "code-review" and task["status"] == "done":
+                check_dirty_review(root, task, result(root, task))
             if task["kind"] == "code-review-boundary" and task["status"] == "done":
                 payload = envelope(root, task)["shared"]["payload"]
                 if "boundary_dir" in payload:

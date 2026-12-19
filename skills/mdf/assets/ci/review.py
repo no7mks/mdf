@@ -148,7 +148,7 @@ def run(args):
         key = slot['slot_id']
         packet = shard_packet(repo, ctx, slot)
         prompt = ('按 stdin 的 MDF 协议独立只读审查，仅采用 packet.rules，不运行 tests 或 MDF CLI，不读其他报告。'
-                  '超限文件按 hunks 分窗读取并复核文件级不变量。复核 assigned_previous_findings，重新打开须保留原 ID、完整证据和级别。'
+                  '逐路径用固定 left、head 自取文件和 diff，缺对象须报错，不得回退 HEAD。复核 assigned_previous_findings，重新打开须保留原 ID、完整证据和级别。'
                   f'只返回 reviewer JSON。id 与 slot_id 均为 {key}，新 finding 从 r{plan["round_number"]}-{key}-f1 开始。')
         row = call('reviewer', packet, prompt, 'reviewer-' + key[1:], MAX_PACKET_BYTES)
         validate_slot(ctx, slot, row)
