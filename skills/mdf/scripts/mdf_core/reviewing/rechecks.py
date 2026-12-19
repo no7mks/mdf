@@ -1,0 +1,430 @@
+"""Verify Recheck 专用派发、逐 commit 覆盖、验收链接与父链回放。"""
+from pathlib import Path
+
+from mdf_core.execution.modules import source_modules
+from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
+from mdf_core.lifecycle.incremental_plan import classify, config_paths, rule_paths
+from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, review_object_reads
+from mdf_core.workspace.merge_policy import ancestor
+from .attempt import identity
+from .git_evidence import changes, reachable
+from .materials import commits_between, fail, material_gap, proven_material, proofs_for_range
+from .report import require
+from .scope import changed_paths, review_paths
+from .worktree import git, sha
+
+
+def chain_path(repo, data, root_sha):
+    return git_common_dir(repo) / 'mdf/review-rechecks' / digest(identity(repo, data)) / f'{root_sha}.json'
+
+
+def empty_chain(repo, data, root_sha):
+    return dict(identity=identity(repo, data), root_sha256=root_sha, links=[], links_sha256=digest([]), archived=False)
+
+
+def chain_key(pointer):
+    if pointer.get('link'):
+        return pointer['link']['root_sha256']
+    if pointer.get('root_sha256') and pointer.get('rechecks') is not None:
+        return pointer['root_sha256']
+    return digest(pointer)
+
+
+def load_chain(repo, data, pointer, *, archived=False):
+    if not pointer:
+        return empty_chain(repo, data, None)
+    key = chain_key(pointer)
+    path = chain_path(repo, data, key)
+    if not path.is_file():
+        return empty_chain(repo, data, key)
+    value = read_json(path)
+    require(value.get('identity') == identity(repo, data) and value.get('root_sha256') == key, 'Recheck 清单身份不符')
+    require(value.get('links_sha256') == digest(value.get('links') or []), 'Recheck 链接摘要不符')
+    if not archived:
+        require(not value.get('archived'), '已归档 Recheck 链不得再消费')
+    return value
+
+
+def init_chain(repo, data, pointer):
+    key = digest(pointer)
+    path = chain_path(repo, data, key)
+    body = empty_chain(repo, data, key)
+    if path.is_file():
+        current = read_json(path)
+        require(current == body or current.get('links') == [], '完整根 Recheck 清单已存在且不符')
+        return current
+    write_json(path, body)
+    return body
+
+
+def archive_chain(repo, data, pointer):
+    if not pointer:
+        return
+    path = chain_path(repo, data, digest(pointer))
+    if path.is_file():
+        value = read_json(path)
+        write_json(path, dict(value, archived=True))
+
+
+def last_parent(repo, data, pointer, *, archived=False):
+    chain = load_chain(repo, data, pointer, archived=archived)
+    if not chain['links']:
+        return pointer
+    link = chain['links'][-1]
+    origin_last = pointer.get('origin_last', pointer['last'])
+    origin_root = pointer.get('origin_root', pointer['root'])
+    return dict(pointer, root=link['root'], last=link['last'], last_plan_sha256=link['last_plan_sha256'],
+                receipts_sha256=link['receipts_sha256'], rechecks=chain['links'],
+                rechecks_sha256=chain['links_sha256'], link=link, root_sha256=chain['root_sha256'],
+                origin_root=origin_root, origin_last=origin_last,
+                origin_receipts_sha256=pointer['receipts_sha256'],
+                origin_last_plan_sha256=pointer['last_plan_sha256'])
+
+
+def window_rows(repo, left, head, data):
+    from .prepare import rule_changes
+    rows, seen = [], {}
+    configs = None
+    require(left != head, 'Recheck 窗须非空')
+    for tip, base in commits_between(repo, left, head):
+        items = changes(repo, {tip}).get(tip, {})
+        touched = set(items)
+        if rule_changes(repo, base, tip, False) or (rule_paths(repo, base) | rule_paths(repo, tip)) & touched:
+            fail('材料区间含实现、规则或契约', left=left, head=head, commit=tip, reason='rules',
+                 next_action='规则或契约变化退回适用的完整 code-review')
+        configs = [source_modules(repo, ref)[0] for ref in (base, tip)]
+        for path in sorted(items):
+            row = items[path]
+            if proven_material(repo, base, tip, path, row, data, left, head):
+                continue
+            if seen.get(path):
+                fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='repeated_path',
+                     next_action='同一 Recheck 窗内对同一非材料文件勿拆成多次提交')
+            seen[path] = tip
+            if any(config.is_ignored(path) for config in configs):
+                fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='ignored',
+                     next_action='未覆盖路径须纳入专用 Recheck，不得跳过')
+            if row['binary'] or {row['old'], row['new']} - {'000000', '100644'}:
+                fail('材料区间含二进制或特殊类型', left=left, head=head, commit=tip, path=path, reason='mode',
+                     next_action='无自动衔接入口，停止并保留现场')
+            for config in configs:
+                if any(module.contract(path) and not config.owns(path) for module in config.modules.values()):
+                    fail('材料区间含实现、规则或契约', left=left, head=head, commit=tip, path=path, reason='external_contract',
+                         next_action='sourceset 外契约须完整审查，专用 Recheck 拒绝')
+            reviewable = classify(path) == 'code' or path in config_paths([path])
+            if not reviewable:
+                fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='inexpressible',
+                     next_action='无法表达的文档或材料须在提交前处理，无自动衔接入口')
+            rows.append(dict(commit=tip, parent=base, path=path, old_mode=row['old'], new_mode=row['new'],
+                             before_oid=row['before'], after_oid=row['after']))
+    net = changes_net(repo, left, head)
+    for row in rows:
+        current = net.get(row['path'])
+        if (not current or current['old'] != row['old_mode'] or current['new'] != row['new_mode']
+                or current['before'] != row['before_oid'] or current['after'] != row['after_oid']):
+            fail('材料区间夹带其他文件', left=left, head=head, commit=row['commit'], path=row['path'], reason='net_mismatch',
+                 next_action='同窗改后还原或多次提交须拆窗独立复审')
+    return rows
+
+
+def changes_net(repo, left, head):
+    if left == head:
+        return {}
+    raw = git(repo, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', left, head).stdout
+    result, fields = {}, iter(raw.split('\0'))
+    for item in fields:
+        if not item:
+            continue
+        old, new, before, after, _status = item[1:].split()
+        result[next(fields)] = dict(old=old, new=new, before=before, after=after)
+    return result
+
+
+def recheck_paths(repo, left, head, data):
+    rows = window_rows(repo, left, head, data)
+    config = source_modules(repo, head)[0]
+    selected = set(review_paths(changed_paths(repo, left, head), config))
+    selected.update(row['path'] for row in rows)
+    return sorted(selected), rows
+
+
+def purpose_of(record):
+    return (record.get('request') or {}).get('purpose') or (record.get('plan') or {}).get('purpose')
+
+
+def is_recheck(record):
+    return purpose_of(record) == 'verify_recheck'
+
+
+def reject_after_merge(repo, data, left):
+    from .attempt import previous, states
+    for _, _, state, done in states(repo, data):
+        if done and previous(state) and ancestor(repo, done, left):
+            fail('局部审查不得作为完整根', left=left, head=sha(repo, 'HEAD'), reason='accepted_merge',
+                 next_action='已验合流后从原增量入口续办，不得另开主链 Recheck')
+        if not done and state.get('review_snapshot'):
+            fail('局部审查不得作为完整根', left=left, head=sha(repo, 'HEAD'), reason='active_merge',
+                 next_action='在途合流期间不得派发 Verify Recheck')
+
+
+def guard_dispatch(repo, root, request, data):
+    require(request.get('single') and request.get('against') and request.get('frozen') is None
+            and not request.get('force') and not request.get('waive') and not request.get('initial_base'),
+            'verify-recheck 只接受单人增量 against')
+    require(git_is_clean(repo), 'verify-recheck 需要 clean HEAD')
+    reject_after_merge(repo, data, request['against'])
+    from .history import instance_pointer
+    pointer = instance_pointer(repo, data)
+    require(pointer, '缺少完整审查根')
+    parent = last_parent(repo, data, pointer)
+    require(root.name == 'next' and str(root.parent) == parent['last'], '须从末次已验目录的 next 派发')
+    require(not root.exists() or not any(root.iterdir()), '首次 Recheck 须使用空 next')
+    left, head = sha(repo, request['against']), sha(repo, 'HEAD')
+    material_gap(repo, parent_checked(parent, pointer), left, data)
+    paths, rows = recheck_paths(repo, left, head, data)
+    require(rows, '无可审变化仅走材料检查，不造空 Recheck')
+    return dict(pointer=pointer, parent=parent, left=left, head=head, paths=paths, rows=rows,
+                parent_sha256=digest(parent.get('link') or pointer))
+
+
+def parent_checked(parent, pointer):
+    if parent.get('link'):
+        return parent['link']['checked_head']
+    return pointer['head']
+
+
+def stamp_plan(plan, guard, request):
+    plan.pop('plan_sha256', None)
+    plan['purpose'] = 'verify_recheck'
+    plan['recheck'] = dict(identity=request['identity'], left=guard['left'], head=guard['head'],
+                           parent_sha256=guard['parent_sha256'], changes_sha256=digest(guard['rows']))
+    plan['plan_sha256'] = digest(plan)
+    return plan
+
+
+def verified_root(root):
+    return (root / 'recheck.json').is_file()
+
+
+def verified_last(root):
+    last = root
+    while (last / 'repair').exists():
+        last = last / 'repair'
+        require(not last.is_symlink(), '修复目录不能是 symlink')
+    return last
+
+
+def protect_write(root):
+    require(not verified_root(root), '不得覆盖已验 Recheck 目录')
+    folder = root.parent
+    while folder != folder.parent:
+        if verified_root(folder):
+            allowed = verified_last(folder) / 'next'
+            require(root == allowed or allowed in root.parents, '不得覆盖已验 Recheck 目录')
+            return
+        folder = folder.parent
+
+
+def inputs_digest(root):
+    rows = []
+    folder = root
+    while True:
+        files = ['plan.json', *sorted(p.name for p in folder.glob('shard-*.json')),
+                 *sorted(p.name for p in folder.glob('index-*.json')),
+                 *sorted(p.name for p in folder.glob('boundary-*.json'))]
+        rows.append([(name, read_json(folder / name)) for name in files if (folder / name).is_file()])
+        if not (folder / 'repair').exists():
+            break
+        folder = folder / 'repair'
+    return digest(rows)
+
+
+def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None):
+    from .history import receipt_digest
+    from .local_context import verify_run
+    chain = load_chain(repo, data, pointer, archived=archived) if links is None else dict(
+        links=links, links_sha256=digest(links), root_sha256=chain_key(pointer))
+    origin_last = pointer.get('origin_last', pointer['last'])
+    origin_head = pointer['head']
+    cursor_head, last_dir, report, record = origin_head, origin_last, None, None
+    tip_head = read_json(Path(origin_last) / 'plan.json')['head']
+    material_gap(repo, tip_head, origin_head, data, proofs=proofs)
+    if last_dir == parent_dir:
+        _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
+        from .local_context import verify_run
+        record, report = verify_run(repo, Path(origin_last), historical=True, aggregate=False)
+        return record, report, chain
+    own = []
+    for index, link in enumerate(chain['links']):
+        require(link['identity'] == identity(repo, data) and link['root_sha256'] == chain['root_sha256'], 'Recheck 链接身份不符')
+        expect_parent = chain['root_sha256'] if index == 0 else digest(chain['links'][index - 1])
+        require(link['parent_sha256'] == expect_parent and link['purpose'] == 'verify_recheck', 'Recheck 链接顺序不符')
+        material_gap(repo, cursor_head, link['left'], data, proofs=proofs)
+        root, last = Path(link['root']), Path(link['last'])
+        marker = read_json(root / 'recheck.json')
+        require(marker == dict(identity=link['identity'], root_sha256=link['root_sha256'], index=index,
+                               link_sha256=digest(link)), 'Recheck 标记与链接不符')
+        checksum, found, tip = receipt_digest(root)
+        require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
+        require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
+        record, report = verify_run(repo, last, historical=True, aggregate=False)
+        require(record['plan'].get('purpose') == 'verify_recheck' or is_recheck(record), '普通 against 包不得追认为 Recheck')
+        replay_windows(repo, root, data)
+        material_gap(repo, link['review_head'], link['checked_head'], data, proofs=proofs)
+        own.extend(reachable(repo, '--no-merges', link['checked_head'], '^' + link['left']))
+        cursor_head, last_dir = link['checked_head'], link['last']
+        nxt = Path(link['last']) / 'next'
+        if index == len(chain['links']) - 1 and nxt.is_dir() and (nxt / 'recheck.json').is_file():
+            require(False, '末端 next 留有未计入的验收标记')
+        if last_dir == parent_dir:
+            _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
+            report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))
+            return record, report, chain
+        if not (ancestor(repo, cursor_head, left) or ancestor(repo, left, cursor_head) or cursor_head == left):
+            fail('材料区间不是祖先链', left=cursor_head, head=left, reason='not_ancestor',
+                 next_action='回到原冻结范围恢复真实证据')
+    require(last_dir == parent_dir, '必须从上一轮末次已验目录继续',
+            details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
+                         reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
+    _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
+    if report:
+        report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))
+    return record, report, chain
+
+
+def replay_windows(repo, root, data):
+    folder = root
+    while True:
+        saved = read_json(folder / 'plan.json')
+        window_rows(repo, saved['left'], saved['head'], data)
+        if not (folder / 'repair').exists():
+            return
+        folder = folder / 'repair'
+        require(not folder.is_symlink(), '修复目录不能是 symlink')
+
+
+def _gap_or_ordinary(repo, checked, left, data, *, proofs=None):
+    if checked == left or ancestor(repo, checked, left):
+        material_gap(repo, checked, left, data, proofs=proofs)
+        return
+    require(ancestor(repo, left, checked), 'Recheck 端点越过本次左端点')
+
+
+def freeze_parent(repo, data, base, *, proofs=None):
+    from .history import instance_pointer, predecessor, verify_parent
+    pred = predecessor(repo, data, base)
+    if pred and ('verification' in pred or 'replaced' in pred):
+        initial = read_json(Path(pred['root']) / 'plan.json')
+        snap = initial.get('review_snapshot') or {}
+        require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
+                '合流父证据缺失')
+        return dict(parent_sha256=snap['parent_sha256'], review_rechecks=snap['review_rechecks'],
+                    review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'])
+    pointer = instance_pointer(repo, data)
+    if not pointer:
+        return dict(parent_sha256=None, review_rechecks=[], review_rechecks_sha256=digest([]), material_proofs=[])
+    chain = load_chain(repo, data, pointer)
+    parent = last_parent(repo, data, pointer)
+    if proofs is None:
+        proofs = proofs_for_range(repo, pointer['head'], base, data)
+    verify_parent(repo, Path(parent['last']), parent, base, data, proofs=proofs)
+    return dict(parent_sha256=digest(pointer), review_rechecks=chain['links'],
+                review_rechecks_sha256=chain['links_sha256'], material_proofs=proofs)
+
+
+def check_frozen_parent(repo, data, snap):
+    from .materials import proof_path
+    require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
+            '合流父证据缺失')
+    require(snap.get('parent_sha256') is not None or snap.get('review_rechecks') == [], '合流父证据缺失')
+    for item in snap.get('material_proofs') or []:
+        path = proof_path(repo, data, item['head'])
+        require(path.is_file() and digest(read_json(path)) == item['sha256'], '合流父证据已变化或丢失')
+    current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'])
+    for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs'):
+        require(snap.get(key) == current[key], '合流父证据已变化或丢失')
+
+
+@review_object_reads()
+def accept_recheck(repo, root):
+    from mdf_core.hub.envelope import snapshot
+    from .history import instance_pointer, receipt_digest
+    from .local_context import verify_run
+    require(root.name != 'repair' and (root / 'plan.json').is_file(), 'stage recheck 只接受 Recheck 根目录')
+    saved = read_json(root / 'plan.json')
+    require(is_recheck(saved) and not saved.get('review_snapshot') and not saved.get('context_file'),
+            'stage recheck 只接受这次 Recheck 根')
+    data = locate(repo)[1]
+    reject_after_merge(repo, data, saved['left'])
+    stamp = snapshot(repo)
+    head = sha(repo, 'HEAD')
+    require(git_is_clean(repo), '验收需要 clean HEAD')
+    pointer = instance_pointer(repo, data)
+    require(pointer, '缺少完整审查根')
+    last = root
+    while (last / 'repair').exists():
+        last = last / 'repair'
+        require(not last.is_symlink(), '修复目录不能是 symlink')
+    record, report = verify_run(repo, last, historical=False, aggregate=True)
+    require(not any(item['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
+                    for item in row['previous_findings']), '复开项未关闭，不得验收 Recheck')
+    material_gap(repo, record['head'], head, data)
+    chain = load_chain(repo, data, pointer)
+    existing = root / 'recheck.json'
+    if existing.is_file():
+        marker = read_json(existing)
+        require(marker.get('index') < len(chain['links']) or marker.get('index') == len(chain['links']), '已验 Recheck 标记不符')
+        if marker.get('index') == len(chain['links']):
+            parent = digest(pointer) if not chain['links'] else digest(chain['links'][-1])
+            checksum, found, tip = receipt_digest(root)
+            link = dict(identity=identity(repo, data), root_sha256=digest(pointer), parent_sha256=parent,
+                        purpose='verify_recheck', left=saved['left'], head=saved['head'], review_head=record['head'],
+                        checked_head=head, root=str(root), last=str(found), plan_sha256=saved['plan_sha256'],
+                        last_plan_sha256=tip['plan_sha256'], receipts_sha256=checksum, inputs_sha256=inputs_digest(root),
+                        proofs=proofs_for_range(repo, record['head'], head, data))
+            require(marker == dict(identity=link['identity'], root_sha256=link['root_sha256'], index=len(chain['links']),
+                                   link_sha256=digest(link)), '已验 Recheck 标记不符')
+            require(snapshot(repo) == stamp and sha(repo, 'HEAD') == head and git_is_clean(repo), '验收期间现场变化')
+            links = [*chain['links'], link]
+            write_json(chain_path(repo, data, digest(pointer)), dict(chain, links=links, links_sha256=digest(links)))
+            return dict(valid=True, root=str(root), last=str(found), review_head=record['head'],
+                        checked_head=head, link_sha256=digest(link))
+        link = chain['links'][marker['index']]
+        checksum, found, tip = receipt_digest(root)
+        require(marker == dict(identity=link['identity'], root_sha256=link['root_sha256'], index=marker['index'],
+                               link_sha256=digest(link)) and link['root'] == str(root) and link['checked_head'] == head
+                and checksum == link['receipts_sha256'] and inputs_digest(root) == link['inputs_sha256']
+                and str(found) == link['last'],
+                '已验 Recheck 链接不符')
+        verify_run(repo, Path(link['last']), historical=True, aggregate=False)
+        return dict(valid=True, root=str(root), last=link['last'], review_head=link['review_head'],
+                    checked_head=head, link_sha256=digest(link))
+    parent = digest(pointer) if not chain['links'] else digest(chain['links'][-1])
+    checksum, found, tip = receipt_digest(root)
+    link = dict(identity=identity(repo, data), root_sha256=digest(pointer), parent_sha256=parent, purpose='verify_recheck',
+                left=saved['left'], head=saved['head'], review_head=record['head'], checked_head=head,
+                root=str(root), last=str(found), plan_sha256=saved['plan_sha256'], last_plan_sha256=tip['plan_sha256'],
+                receipts_sha256=checksum, inputs_sha256=inputs_digest(root),
+                proofs=proofs_for_range(repo, record['head'], head, data))
+    marker = dict(identity=link['identity'], root_sha256=link['root_sha256'], index=len(chain['links']),
+                  link_sha256=digest(link))
+    require(snapshot(repo) == stamp and sha(repo, 'HEAD') == head and git_is_clean(repo), '验收期间现场变化')
+    write_json(existing, marker)
+    links = [*chain['links'], link]
+    write_json(chain_path(repo, data, digest(pointer)),
+               dict(chain, links=links, links_sha256=digest(links)))
+    return dict(valid=True, root=str(root), last=str(found), review_head=record['head'],
+                checked_head=head, link_sha256=digest(link))
+
+
+def ordinary_tail(repo, checked, head, data, covered, *, rules_changed):
+    if rules_changed or checked == head:
+        if not rules_changed:
+            material_gap(repo, checked, head, data)
+        return
+    rows = window_rows(repo, checked, head, data)
+    missing = [row for row in rows if row['path'] not in covered]
+    if missing:
+        row = missing[0]
+        fail('材料区间夹带其他文件', left=checked, head=head, commit=row['commit'], path=row['path'],
+             reason='uncovered', next_action='普通完整增量须覆盖 Recheck 之后的非材料变化')

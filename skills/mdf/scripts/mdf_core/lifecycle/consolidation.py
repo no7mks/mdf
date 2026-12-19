@@ -23,7 +23,8 @@ def pending_attempt(repo, source):
 def mark_pending(repo, source):
     path = record_path(repo, source)
     state = read_json(path) if path.is_file() else {}
-    write_json(path, {**state, "pending": True})
+    kept = {key: state[key] for key in ("identity", "proofs") if key in state}
+    write_json(path, {**state, **kept, "pending": True})
 
 
 def require_consolidated(repo, source):
@@ -255,6 +256,15 @@ def consolidate(repo, args):
         raise
     if reviewed:
         receipt["strict"] = reviewed
+    from mdf_core.lifecycle.consolidate_proof import attach_receipt, inherited_proofs, receipt_identity, write_proof
+    ident = receipt_identity(repo, data)
+    if details["kind"] == "feature" and reviewed and head != start_head:
+        tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+        proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=tree,
+                                    incremental=args.incremental, reviewed=reviewed)
+        attach_receipt(receipt, proofs, ident)
+    else:
+        attach_receipt(receipt, inherited_proofs(repo, source, ident), ident)
     write_json(record, receipt)
     if not args.incremental:
         from mdf_core.lifecycle.target_integration import state_path

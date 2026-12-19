@@ -178,6 +178,8 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 审查人数见「派发」。有账本时读取冻结 roster：
   - 有 `delivery.json` 时用 `delivery status`，否则读 `branch.<owner>.mdf-roster`；有账本但未冻结则停止。
   - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，固定 1 人全审本轮范围。
+  - Verify 修绿后的本地复审使用 `--verify-recheck --single-incremental --against <最早未复审端点>`，从末次已验目录的空 `next` 派发。
+    普通 `--against` 包不能在验收时改标为 Recheck。局部 Recheck 不得当作完整根，也不得推进 clear。
 - 审查记录写在 `changes/unreleased/<slug>/code-review.md`：
   - PR mode 的 release/hotfix 若已准备 `changes/<version>/delivery.json`，本轮使用该版本目录的材料、objectives 和报告。
     PR/MR 合并前可补审修订；不另建 unreleased 副本。候选流程见 [PR](pr.md)。

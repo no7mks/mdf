@@ -128,6 +128,8 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 
 1. 从 Git common dir 的 mdf/review-runs/ 实例指针或上次合流已验目录找回末次 repair 或原 run。
    - 只用成功记录的完整交付根。必须重放全部回执。目录、clear、勾选或摘要不能替代回执。
+   - 完整根之后若有已验 Verify Recheck，从完整根逐段回放链接，父目录取末次已验 Recheck 的 last。局部轮不得提升为完整根。
+   - 父链缺证即停止。已验合流之后不得另开主链 Recheck，改从已验合流目录的 next 按原增量入口续办。
    - 完整交付打包时固定目标 refs。回放保留当时仅在本支可达的提交，防止上游后来吸收侧线导致误减审。
    - 合流时，撤销过的契约改动仍由 2B 核对。只有净变更可作为旧项的修复依据。
    - 允许无 run 的已闭合基线，由主 Agent 核实已提交终稿声称通过、清单齐全、未解决为空、原阶段完成且无在途修复。
@@ -144,8 +146,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 尚未交齐的槽无需补造回执。复查全部在案旧项与已交的新发现。已验的历史、已观察的回执或索引缺失时先恢复证据。失败 check 仍约束合流分类和修复范围。
   - 请原地保留 run。Core 用内容与 mtime 核对交卷，复制或改写 mtime 会使回执失效。
 - shards 完整落盘才绑定本轮。verification.json 的 valid 仅证明机械覆盖，不替代语义裁定、修复和 smart 验证。
-- 合流 next 与验收尾段逐 commit 仅允许本交付材料、纯事实 Markdown、.mdf/evidence.lock 和根 CHANGELOG.md。
+- 合流仍审 C..D，从最后有效父轮 last 下空 next 派发。next 与验收尾段逐 commit 仅允许本交付材料、纯事实 Markdown、.mdf/evidence.lock 和根 CHANGELOG.md。
   - 材料限 objectives.md、code-review.md、fact-audit.md、CHANGE.md，以及 branch、catch-up、incremental-integration 的验证报告。
+    另允许当前交付目录直属的 verification-report.md 与 delivery-summary.md，仅新增或修改。
+  - PRP 的 ready→implemented 只认成功 consolidate 写下的证明原件，按原始 Git blob 核对；不能证明的转换不得算材料。
   - 禁止 merge、实现、测试、工具或验证配置、规则、契约、可执行或特殊文件。改后撤销也须重审。
 - 合流 untouched_path 按原路径或精确移动目标是否真变更判定。resolved 须引用 changed 或 contract_changes 的准确 path:line。
 

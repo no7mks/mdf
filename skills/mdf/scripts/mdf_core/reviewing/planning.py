@@ -16,10 +16,12 @@ def pointers(slot, config, files, contracts):
 
 
 def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=False, dirty=False, required=False,
-           frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False):
+           frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False,
+           selected=None):
     changed = changed_paths(repo, left, head, dirty)
     contracts = sorted(p for p in changed if any(m.contract(p) for m in config.modules.values()))
-    paths = sorted(set(frozen['paths'])) if frozen is not None else review_paths(changed, config)
+    paths = sorted(set(selected)) if selected is not None else (
+        sorted(set(frozen['paths'])) if frozen is not None else review_paths(changed, config))
     rows, patches, files = measure_changes(repo, left, head, set(paths) | set(contracts), dirty)
     evidence = frozen or {}
     required = bool(required or dirty or contracts or old_findings(previous) or rules_changed or

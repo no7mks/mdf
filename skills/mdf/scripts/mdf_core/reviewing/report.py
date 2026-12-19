@@ -13,9 +13,9 @@ from .incremental_route import old_findings
 IDENTITY = ('source', 'delivery_base', 'review_base', 'review_head', 'policy_ref', 'rules_sha256', 'context_sha256')
 
 
-def require(condition, message):
+def require(condition, message, details=None):
     if not condition:
-        raise MDFError(message, code="invalid_review_report")
+        raise MDFError(message, code="invalid_review_report", details=details)
 
 
 def schema(against=False, part=None):

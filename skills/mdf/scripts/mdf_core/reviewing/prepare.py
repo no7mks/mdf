@@ -69,12 +69,16 @@ def options(args):
             raise MDFError("paths-file 需要 review.paths 与 interaction", code="invalid_arguments")
         if any(not isinstance(p, str) or not p or Path(p).is_absolute() or ".." in Path(p).parts for p in frozen["paths"]):
             raise MDFError("非法审查路径", code="invalid_arguments")
-    return dict(against=args.against, force=args.force, initial_base=args.initial_base,
-                single=args.single_incremental or frozen is not None, waive=args.no_capacity_guard, frozen=frozen)
+    result = dict(against=args.against, force=args.force, initial_base=args.initial_base,
+                  single=args.single_incremental or frozen is not None, waive=args.no_capacity_guard, frozen=frozen)
+    if getattr(args, 'verify_recheck', False):
+        result['verify_recheck'] = True
+    return result
 
 
 def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None,
-          ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False):
+          ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
+          verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
@@ -107,9 +111,18 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
                      agents=(repo / "AGENTS.md").read_text(encoding="utf-8") if (repo / "AGENTS.md").is_file() else None)
     roster = data["roster"] if data and (not against or single) else None
     snap = authorize(repo, data, frozen, left, head, saved) if frozen is not None else None
+    selected = None
+    if verify_recheck or purpose == 'verify_recheck':
+        from .rechecks import recheck_paths, stamp_plan
+        selected, rows = recheck_paths(repo, left, head, data)
+        force = True
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=force, single=single,
                     review_snapshot=snap, history_verified=history_verified,
-                    waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan)
+                    waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
+                    selected=selected)
+    if selected is not None:
+        stamp_plan(review['review_plan'], dict(left=left, head=head, parent_sha256=parent_sha256, rows=rows),
+                   dict(identity=identity))
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,
                 policy_ref=head, rules=rules, rules_sha256=rules_fingerprint(rules),
                 clear_commit=clear, preview=bool(pointer and not previous), force=force, dirty=dirty, rules_changed=changed_rules)
@@ -153,6 +166,12 @@ def command_review_record(args):
     """由完成语义审查的 owner 调用；只接受完整交付范围或完整 clear 增量。"""
     repo = repo_path(args.repo)
     require_git_root(repo)
+    from mdf_core.lifecycle.pull_finish import finish_lock
+    with finish_lock(repo):
+        return _review_record(repo, args)
+
+
+def _review_record(repo, args):
     data = delivery_of(repo)
     left, head = sha(repo, args.against), sha(repo, args.head)
     clear = clear_commits.load(repo, "code_review")
@@ -175,6 +194,8 @@ def command_review_record(args):
             if prior:
                 prior_change = reason if prior == clear else _review_change_reason(repo, prior, head, config)
                 if not prior_change:
+                    from .rechecks import archive_chain
+                    archive_chain(repo, data, instance_pointer(repo, data))
                     pointer.unlink()
             if not reason:
                 if clear_commits.invalidate(repo, "code_review", head, expected=clear):
