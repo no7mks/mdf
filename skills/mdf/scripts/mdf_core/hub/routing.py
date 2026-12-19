@@ -77,7 +77,7 @@ def select(state, task, pool, strict=False):
 def grant(task, attempt, worker_id, input_sha, input_digest):
     require(task["status"] == "queued" and task["attempt"] == attempt and task["input_sha"] == input_sha
             and task["input_digest"] == input_digest, "授权已变化")
-    task.update(worker_id=worker_id, status="active", heartbeat=time.time())
+    task.update(worker_id=worker_id, status="active", heartbeat=deadline.now())
     if worker_id not in task["workers"]:
         task["workers"].append(worker_id)
 
@@ -253,16 +253,21 @@ def claim(root, args):
                         limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
                         enforce(dict(worker_id=wid, **value), limit)
                 except (MDFError, OSError, ValueError) as exc:
+                    expired = False
+                    failed = False
                     with transaction(root) as state:
                         live = state["active"].get(task["task_id"])
                         if live and live["attempt"] == task["attempt"]:
                             if timed_out(live) or expire(live):
-                                task = None
+                                expired = True
                             elif live["status"] == "queued":
                                 live.update(status="failed", preflight_error=str(exc))
-                                raise
-                    if task is None:
+                                failed = True
+                    if expired:
+                        task = None
                         continue
+                    if failed:
+                        raise
                     raise
                 with transaction(root) as state:
                     live = current(state, task["task_id"], task["attempt"])

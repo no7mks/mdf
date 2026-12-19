@@ -478,3 +478,88 @@ def test_ordinary_pause_after_resume_does_not_freeze(tmp_path, monkeypatch):
     clock[0] = 1200.0
     waited = hub(owner, "wait", "--task", task["task_id"], "--timeout", "1")
     assert waited["remaining"][task["task_id"]] == 0
+
+
+def test_unexpired_preflight_failure_persists_failed(tmp_path):
+    owner = local_repo(tmp_path)
+    task = route(owner, "--external", "all")
+    (owner / "drift.txt").write_text("changed")
+    claimed = invoke(owner, "claim", "--role", "reviewer", "--worker-id", "first")
+    assert claimed.returncode and "stale_head" in claimed.stderr
+    row = live(owner, task["task_id"])
+    assert row["status"] == "failed" and row.get("preflight_error")
+
+
+def test_report_after_timeout_and_receipts_survive_later_request(tmp_path):
+    owner, task = write_task(tmp_path)
+    set_deadline(owner, task["task_id"], 1.0)
+    hub(owner, "wait", "--task", task["task_id"], "--timeout", "1")
+    late, _ = material(tmp_path, "late")
+    reported = hub(owner, "heartbeat", *auth(task), "--request-file", late)
+    assert reported["state"] == "timed_out" and live(owner, task["task_id"])["status"] == "timed_out"
+    (tmp_path / "r").mkdir()
+    owner2, task2 = write_task(tmp_path / "r")
+    first, body = material(tmp_path / "r", "r1")
+    hub(owner2, "heartbeat", *auth(task2), "--request-file", first)
+    hub(owner2, "resolve", *ids(task2), "--request-id", "r1", "--outcome", "continue", "--reason", "可继续")
+    second, _ = material(tmp_path / "r", "r2")
+    hub(owner2, "heartbeat", *auth(task2), "--request-file", second)
+    replay = hub(owner2, "resolve", *ids(task2), "--request-id", "r1", "--outcome", "continue", "--reason", "可继续")
+    again = hub(owner2, "heartbeat", *auth(task2), "--request-file", first)
+    assert replay["id"] == "r1" and replay["state"] == "resolved"
+    assert again["id"] == "r1" and again["state"] == "resolved"
+    assert live(owner2, task2["task_id"])["request"]["id"] == "r2"
+    conflict = tmp_path / "r" / "r1-conflict.json"
+    conflict.write_text(json.dumps(dict(body, scope="其他")))
+    assert invoke(owner2, "heartbeat", *auth(task2), "--request-file", conflict).returncode
+
+
+def test_illegal_timeout_actions_do_not_settle(tmp_path):
+    owner, _ = delivery(tmp_path)
+    queued = route(owner, "--external", "dev", kind="implement", slot="dev")
+    set_deadline(owner, queued["task_id"], 1.0)
+    denied = invoke(owner, "pause", *ids(queued))
+    assert denied.returncode and live(owner, queued["task_id"])["status"] == "queued"
+    (tmp_path / "y").mkdir()
+    owner2, _ = delivery(tmp_path / "y")
+    yolo = hub(owner2, "dispatch", "--kind", "implement", "--slot", "dev",
+               "--payload-file", inputs(owner2, kind="implement"), "--no-external", "--yolo")["task"]
+    set_deadline(owner2, yolo["task_id"], 1.0)
+    mark, _ = material(tmp_path / "y")
+    rejected = invoke(owner2, "pause", *ids(yolo), "--approval-file", mark)
+    assert rejected.returncode and live(owner2, yolo["task_id"])["status"] == "active"
+    (tmp_path / "p").mkdir()
+    owner3, task = write_task(tmp_path / "p")
+    set_deadline(owner3, task["task_id"], 1.0)
+    confirm = invoke(owner3, "heartbeat", *auth(task), "--paused")
+    assert confirm.returncode and live(owner3, task["task_id"])["status"] == "active"
+
+
+def test_change_attempt_reads_concurrent_timeout(tmp_path, monkeypatch):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.hub import operations
+    owner, task = write_task(tmp_path, external=True)
+
+    def boom(_record):
+        set_deadline(owner, task["task_id"], 1.0, status="timed_out", prior="active")
+        raise MDFError("worktree 绑定已变化", code="hub_path")
+
+    monkeypatch.setattr(operations, "binding", boom)
+    timed = hub(owner, "takeover", "--task", task["task_id"], "--expected-attempt", 1, "--confirm-stopped")
+    row = live(owner, task["task_id"])
+    assert timed["status"] == "timed_out" and row["status"] == "timed_out" and row["attempt"] == 1
+
+
+def test_external_dev_wip_resume_claim(tmp_path, monkeypatch):
+    from support_delivery import git
+    owner, _ = delivery(tmp_path)
+    task = take(owner, route(owner, "--external", "dev", kind="implement", slot="dev"), "writer")
+    work = Path(task["local"]["target"])
+    merge = hub(work, "prepare", *auth(task))
+    git(work, "merge", "--no-ff", "-m", "chore: 合入设计", merge["merge"])
+    hub(work, "prepared", *auth(task))
+    (work / "wip.txt").write_text("wip")
+    approve_pause(owner, task, tmp_path)
+    resumed = hub(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "批准")
+    claimed = take(owner, resumed, "writer")
+    assert claimed["attempt"] == 2 and live(owner, task["task_id"])["status"] == "active"

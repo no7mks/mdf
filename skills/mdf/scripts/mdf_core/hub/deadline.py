@@ -2,7 +2,7 @@
 import time
 
 PENDING = {"queued", "active", "pausing"}
-FREEZE_KEYS = ("approval", "stop_snapshot", "request", "request_ids", "paused_at")
+FREEZE_KEYS = ("approval", "stop_snapshot", "request", "request_ids", "request_receipts", "paused_at")
 
 
 def now():

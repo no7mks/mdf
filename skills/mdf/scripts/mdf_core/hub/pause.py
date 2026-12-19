@@ -27,7 +27,9 @@ def capture_stop(task):
         require(head(owner) == task["input_sha"], "owner tip 已变化")
         check_role(task)
     if task["role"] == "converge":
-        joined = bool(task.get("joined"))
+        root, _ = locate(owner)
+        receipt = root / "gates/roster-join.json"
+        joined = bool(task.get("joined")) or receipt.exists()
         snap.update(joined=joined, selected=task.get("selected"),
                     expected=dict(task.get("expected") or {}),
                     role_identities=dict(task.get("role_identities") or {}))
@@ -35,7 +37,8 @@ def capture_stop(task):
         trees = worktree_map(owner)
         roles = {}
         for branch, path in task["local"]["roles"].items():
-            item = dict(path=path, exists=Path(path).exists(), worktree=trees.get(branch))
+            tree = trees.get(branch)
+            item = dict(path=path, exists=Path(path).exists(), worktree=None if tree is None else str(tree))
             ref = git(owner, "rev-parse", "--verify", "refs/heads/" + branch, check=False)
             item["ref"] = None if ref.returncode else ref.stdout.strip()
             if item["exists"]:
@@ -43,8 +46,6 @@ def capture_stop(task):
                 item["snapshot"] = snapshot(Path(path))
             roles[branch] = item
         snap["roles"] = roles
-        root, _ = locate(owner)
-        receipt = root / "gates/roster-join.json"
         snap["join_receipt"] = receipt.read_text() if receipt.exists() else None
     return snap
 
@@ -60,9 +61,13 @@ def pause(root, args):
     body = load_record(args.approval_file) if getattr(args, "approval_file", None) else None
     with transaction(root) as state:
         task = current(state, args.task, args.attempt)
-        if timed_out(task) or expire(task):
+        if timed_out(task):
             return task
         require(task["status"] == "active", "当前不可请求暂停")
+        if body:
+            require(task.get("write_set") and not task.get("yolo"), "只读或 yolo 任务不能使用审批标记")
+        if expire(task):
+            return task
         if body:
             mark_approval(task, body)
         else:
@@ -80,7 +85,7 @@ def confirm_paused(root, task, args):
         live = current(state, args.task, args.attempt, args.worker_id)
         if live["status"] == "paused":
             return "paused"
-        if timed_out(live) or expire(live):
+        if timed_out(live):
             return "timed_out"
         require(live["status"] == "pausing", "没有暂停请求")
         stamp = deadline.now()

@@ -194,18 +194,21 @@ def settle_attempt_timeout(root, key, attempt):
         task = state["active"].get(key)
         if not task or task["attempt"] != attempt:
             return None
+        if timed_out(task):
+            return task
         if task.get("write_set") and expire(task):
             return task
         return None
 
 
 def change_attempt(root, args):
+    entered = {"timed_out": False}
     try:
         with converge_guard(root, args.task):
-            return _change_attempt(root, args)
+            return _change_attempt(root, args, entered)
     except MDFError as exc:
         timed = settle_attempt_timeout(root, args.task, args.expected_attempt)
-        if timed:
+        if timed and not entered["timed_out"]:
             return timed
         raise exc
 
@@ -214,9 +217,11 @@ def _clone(old):
     return json.loads(encode(old))
 
 
-def _change_attempt(root, args):
+def _change_attempt(root, args, entered=None):
     with transaction(root) as state:
         old = current(state, args.task, args.expected_attempt)
+        if entered is not None:
+            entered["timed_out"] = old["status"] == "timed_out"
         if old["status"] != "timed_out" and old.get("write_set") and expire(old):
             return old
         status = old["status"]
@@ -236,8 +241,7 @@ def _change_attempt(root, args):
     try:
         owner, target = binding(snapshot_old)
         approval_paused = snapshot_old["status"] == "paused" and snapshot_old.get("approval") is not None
-        if approval_paused:
-            verify_stop(snapshot_old)
+        saved = verify_stop(snapshot_old) if approval_paused else None
         task = _clone(snapshot_old)
         task["workers"] = list(snapshot_old["workers"])
         if status == "failed":
@@ -253,9 +257,11 @@ def _change_attempt(root, args):
         payload = json.loads(encode(envelope(root, snapshot_old)["shared"]["payload"]))
         payload["decision"] = args.reason
         if approval_paused:
-            tip = snapshot_old["input_sha"]
+            owner_view = saved["owner"]
             task.update(attempt=snapshot_old["attempt"] + 1, worker_id=None, status="queued",
-                        input_sha=tip, head=snapshot_old.get("head", tip), snapshot=snapshot_old["snapshot"])
+                        input_sha=owner_view["head"], head=owner_view["head"], snapshot=owner_view["snapshot"])
+            if target != owner:
+                task["target_snapshot"] = saved["target"]["snapshot"]
         else:
             tip = head(owner)
             task.update(attempt=snapshot_old["attempt"] + 1, worker_id=None, status="queued",
@@ -276,7 +282,7 @@ def _change_attempt(root, args):
             task["excluded"] = snapshot_old["worker_id"]
     except Exception:
         timed = settle_attempt_timeout(root, args.task, args.expected_attempt)
-        if timed:
+        if timed and snapshot_old["status"] != "timed_out":
             return timed
         raise
     with transaction(root) as state:
@@ -312,13 +318,18 @@ def signal(root, args):
         if args.action == "heartbeat":
             if task["status"] == "paused" and not args.paused:
                 return "paused"
-            if timed_out(task) or expire(task):
-                return "timed_out"
-            require(task["status"] in ("active", "pausing", "paused"), "授权已失效")
             if args.paused:
                 if task["status"] == "paused":
                     return "paused"
+                if timed_out(task):
+                    return "timed_out"
                 require(task["status"] == "pausing", "没有暂停请求")
+                if expire(task):
+                    return "timed_out"
+            elif timed_out(task) or expire(task):
+                return "timed_out"
+            else:
+                require(task["status"] in ("active", "pausing", "paused"), "授权已失效")
         else:
             require(task["status"] in ("active", "pausing"), "授权已失效")
             if expire(task):
