@@ -68,7 +68,10 @@ def findings(ctx, row, slot, assigned):
             require(evidence.strip(), '重新打开需要证据')
         else:
             require(item['locations'], '关闭旧问题需要定位证据')
-            if item['state'] != 'resolved' or old[key]['untouched_path']:
+            if item['state'] == 'resolved' and not old[key]['untouched_path']:
+                # 已核验的位置无需在正文重复，但单独声明未核实不能作为修复证据。
+                require(not re.fullmatch(r'(?:尚未|未能|未|无法|不能)(?:定位|查证|核实|验证)[。.!！]?', evidence.strip()), '旧项缺少修复证据')
+            else:
                 require(anchored(evidence) or any(x['location_kind'] == 'metadata' for x in item['locations']), '关闭旧问题需要定位证据')
             if item['state'] == 'resolved' and old[key]['untouched_path']:
                 plan = ctx['review_plan']

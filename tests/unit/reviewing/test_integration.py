@@ -251,6 +251,11 @@ def test_touched_resolution_uses_verified_location(slot):
     row = dict(previous_findings=[item], findings=[])
     assert not findings(ctx, row, slot, [old])
 
+    for missing in ('无法查证。', ' 尚未核实 ', '未能验证'):
+        with pytest.raises(MDFError, match='修复证据'):
+            findings(ctx, dict(row, previous_findings=[dict(item, evidence=missing)]), slot, [old])
+    item['evidence'] = '重复请求未能写入第二条记录，唯一键已生效。'
+    assert not findings(ctx, row, slot, [old])
     for change in (dict(id='r1-r2-f1'), dict(evidence='  '), dict(evidence='src/new:7', locations=[]),
                    dict(state='reopened'), dict(state='not_applicable')):
         with pytest.raises(MDFError):
