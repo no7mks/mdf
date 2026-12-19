@@ -73,7 +73,8 @@ def test_external_owner_waits_for_user_workers(tmp_path, monkeypatch):
             grant = json.loads(worker.communicate(timeout=180)[0])["result"]["shared"]
             assert (grant["slot"], grant["attempt"]) == ("reviewer-2", 1)
             second = dict(grant, worker_id="w2")
-            payload(report(repo, second, monkeypatch, body='{"slot":"reviewer-2"}'))
+            from support_hub import done_receipt
+            payload(report(repo, second, monkeypatch, body=json.dumps(done_receipt(repo, second))))
             while True:
                 active = hub(repo, "status")["active"].values()
                 first = next((t for t in active if t["slot"] == "reviewer-1"), None)
@@ -84,7 +85,8 @@ def test_external_owner_waits_for_user_workers(tmp_path, monkeypatch):
             assert first["status"] == "queued" and first["attempt"] == 1 and first["worker_id"] is None
             late = hub(repo, "claim", "--role", "reviewer-1", "--worker-id", "w1")["shared"]
             assert (late["task_id"], late["attempt"], late["input_digest"]) == (first["task_id"], 1, first["input_digest"])
-            payload(report(repo, dict(first, worker_id="w1"), monkeypatch, body='{"slot":"reviewer-1"}'))
+            payload(report(repo, dict(first, worker_id="w1"), monkeypatch,
+                           body=json.dumps(done_receipt(repo, dict(first, worker_id="w1")))))
     finally:
         if worker.poll() is None:
             worker.kill()

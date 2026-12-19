@@ -436,7 +436,9 @@ def test_two_external_reviewers_wait_for_late_worker_keeps_attempt(tmp_path, mon
         assert active[first["task_id"]]["attempt"] == 1
         assert active[first["task_id"]]["worker_id"] is None
         second["worker_id"] = "w2"
-        payload(report(repo, second, monkeypatch, body='{"slot": "reviewer-2"}'))
+        from support_hub import done_receipt
+        second_body = done_receipt(repo, second)
+        payload(report(repo, second, monkeypatch, body=json.dumps(second_body)))
         time.sleep(.1)
         assert waiter.poll() is None
         still_queued = hub(repo, "status")["active"][first["task_id"]]
@@ -446,15 +448,16 @@ def test_two_external_reviewers_wait_for_late_worker_keeps_attempt(tmp_path, mon
         assert grant_one["shared"]["attempt"] == 1
         assert grant_one["shared"]["input_digest"] == first["input_digest"]
         first["worker_id"] = "w1"
-        payload(report(repo, first, monkeypatch, body='{"slot": "reviewer-1"}'))
+        first_body = done_receipt(repo, first)
+        payload(report(repo, first, monkeypatch, body=json.dumps(first_body)))
         done = json.loads(waiter.communicate(timeout=6)[0])["result"]
         assert done["pending"] == []
         assert {t["task_id"]: (t["status"], t["attempt"], t["worker_id"]) for t in done["tasks"]} == {
             first["task_id"]: ("done", 1, "w1"),
             second["task_id"]: ("done", 1, "w2"),
         }
-        assert done["results"][first["task_id"]] == {"slot": "reviewer-1"}
-        assert done["results"][second["task_id"]] == {"slot": "reviewer-2"}
+        assert done["results"][first["task_id"]] == first_body
+        assert done["results"][second["task_id"]] == second_body
     finally:
         for proc in (worker_two, waiter):
             if proc and proc.poll() is None:

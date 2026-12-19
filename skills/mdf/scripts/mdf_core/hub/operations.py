@@ -59,8 +59,9 @@ def submit(root, args, raw=None):
             return task
         require(task["status"] in ("active", "pausing"), "当前状态不能交卷")
     binding(task)
-    if args.status == "done" and task["kind"] == "code-review":
-        check_dirty_review(root, task, json.loads(raw))
+    if args.status == "done" and task["kind"] in ("code-review", "code-review-boundary"):
+        from .review_gate import check_submit_review
+        check_submit_review(root, task, json.loads(raw))
     if args.status == "done" and task["write_set"]:
         require(args.output_sha and head(Path(task["local"]["target"])) == args.output_sha, "须交接实际 HEAD")
         require(task["role"] not in ("qa", "dev") or task.get("prepared"), "尚未核验共同设计")

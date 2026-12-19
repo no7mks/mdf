@@ -206,10 +206,9 @@ def receipt(root, key, packet):
     return checked_receipt(read_json(root / 'reports' / f'{key}.json'), packet)
 
 
-def checked_receipt(row, packet):
-    require(row.pop('packet_sha256', None) == packet['packet_sha256'], '回执与分片不符')
-    require(not row.get('incomplete'), '分片尚未完成')
-    return row
+def checked_receipt(row, packet, path="$"):
+    from .report import take_receipt
+    return take_receipt(row, packet, path)
 
 
 def boundary_input(repo, root, ctx):

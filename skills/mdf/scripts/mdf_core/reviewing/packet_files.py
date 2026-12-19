@@ -2,7 +2,8 @@
 from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from .capacity import MAX_BOUNDARY_BYTES, enforce, serialized
-from .report import empty_boundary, require, validate_boundary
+from .report import empty_boundary, fail, object_copy, require, take_receipt, validate_boundary
+from .schema import child
 
 LIMIT = MAX_BOUNDARY_BYTES - HUB_WRAPPER_BYTES
 
@@ -103,24 +104,37 @@ def check_inputs(root, boundary):
     require(set(root.glob('boundary-*.json')) == expected, '边界输入文件集合不符')
 
 
-def validate_page(ctx, row, page, number):
-    reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
-    for finding in row['findings']:
+def validate_page(ctx, row, page, number, *, packet_only=False, path="$"):
+    reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'],
+                                 packet_only=packet_only, path=path)
+    findings_path = child(path, "findings")
+    for index, finding in enumerate(row['findings']):
         if finding['id'] not in reopened:
-            require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续')
+            require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续',
+                    child(f"{findings_path}[{index}]", "id"))
             number += 1
     return number
 
 
-def aggregate_pages(ctx, pages, rows):
+def page_context(ctx, page):
+    plan = dict(ctx['review_plan'])
+    plan['boundaries'] = page.get('boundaries', plan.get('boundaries', []))
+    plan['assigned_previous_findings'] = dict(plan.get('assigned_previous_findings', {}),
+                                              boundary=page['assigned_previous_findings'])
+    return dict(ctx, review_plan=plan, rules_sha256=page.get('rules_sha256', ctx['rules_sha256']))
+
+
+def aggregate_pages(ctx, pages, rows, *, packet_only=False, path="$"):
     result = empty_boundary(ctx)
-    require(len(rows) == len(pages), '分页回执数量不符')
+    pages_path = "$.pages" if path == "$" else child(path, "pages")
+    if not isinstance(rows, list):
+        fail(pages_path, "必须为 array")
+    require(len(rows) == len(pages), '分页回执数量不符', pages_path)
     number = 1
-    for page, raw in zip(pages, rows):
-        row = dict(raw)
-        require(row.pop('packet_sha256', None) == page['packet_sha256'] and row.pop('page_index', None) == page['page_index']
-                and not row.get('incomplete'), '分页回执失效')
-        number = validate_page(ctx, row, page, number)
+    for index, (page, raw) in enumerate(zip(pages, rows)):
+        item_path = f"{pages_path}[{index}]"
+        row = take_receipt(raw, page, item_path, page_index=page['page_index'])
+        number = validate_page(page_context(ctx, page), row, page, number, packet_only=packet_only, path=item_path)
         result['executed'] = True
         result['independence_degraded'] |= row['independence_degraded']
         for key in ('checks', 'findings', 'previous_findings', 'incomplete'):
@@ -137,8 +151,7 @@ def boundary_result(root, ctx, boundary, expected, aggregate):
     expected.add('boundary')
     summary = reports / 'boundary.json'
     if len(pages) == 1:
-        result = read_json(summary)
-        require(result.pop('packet_sha256', None) == packet['packet_sha256'] and not result.get('incomplete'), '边界回执失效')
+        result = take_receipt(read_json(summary), packet)
         return result
     names = [f'boundary-{i+1}' for i in range(len(pages))]
     expected.update(names)
@@ -150,3 +163,13 @@ def boundary_result(root, ctx, boundary, expected, aggregate):
         write(summary, sealed)
     require(read_json(summary) == sealed, '边界汇总不符')
     return result
+
+
+def validate_pages_receipt(ctx, pages, receipt, *, packet_only=False):
+    body = object_copy(receipt)
+    extra = [key for key in body if key != "pages"]
+    if extra:
+        fail(child("$", extra[0]), "为额外字段")
+    if "pages" not in body:
+        fail("$.pages", "缺失")
+    return aggregate_pages(ctx, pages, body["pages"], packet_only=packet_only)
