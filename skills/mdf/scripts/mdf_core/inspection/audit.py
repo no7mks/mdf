@@ -219,7 +219,7 @@ def audit_payload(
                        or p in facts or size_role(scan.name(p)) is not None)]
             code_paths = [path for path in changed if scan.name(path) in scan.tracked_with_dirs]
             active = [p for p in changed if p not in ignored]
-            sources = [p for p in active if size_config.fact_owns(scan.name(p))]
+            sources = [p for p in active if p in files and size_config.fact_owns(scan.name(p))]
             documents = facts.intersection(active)
             documents = sorted(set(documents) | {repo / p for p in extra_documents if repo / p in facts})
             sized = documents + [

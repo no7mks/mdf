@@ -313,22 +313,68 @@ def test_h2_replay_of_h1_report_fails_after_material_commit(python_exe, tmp_path
     assert h1_base
 
 
+def _owned_temp(repo):
+    path = repo / "src/temp_del.py"
+    path.write_text("VALUE = 1\n")
+    return path
+
+
+def test_committed_owned_deletion_keeps_diff_without_inner_coverage(python_exe, tmp_path):
+    repo, _ = repository(tmp_path)
+    target = _owned_temp(repo)
+    base = commit(repo)
+    target.unlink()
+    commit(repo)
+    ctx = payload(mdf(python_exe, "fact-audit", "--repo", str(repo), "--against", base))["result"]
+    assert "src/temp_del.py" in ctx["implementation_paths"]
+    assert "src/temp_del.py" in ctx["paths"] and "src/temp_del.py" in ctx["diff"]
+    assert "src/temp_del.py" not in ctx["audit"]["implementation_paths"]
+    assert ("audit.uncovered", "src/temp_del.py") not in uncovered(ctx)
+
+
+def test_ignored_owned_deletion_does_not_enter_inner_audit(python_exe, tmp_path):
+    repo, _ = repository(tmp_path)
+    modules = repo / ".mdf/modules.yaml"
+    modules.write_text(modules.read_text().replace(
+        "    ignore: []",
+        "    ignore:\n      - pattern: src/temp_del.py\n        reason: 忽略测试",
+    ))
+    target = _owned_temp(repo)
+    base = commit(repo)
+    target.unlink()
+    commit(repo)
+    ctx = payload(mdf(python_exe, "fact-audit", "--repo", str(repo), "--against", base))["result"]
+    assert ctx["implementation_paths"] == []
+    assert ctx["ignored"] == [{"path": "src/temp_del.py", "ignore_path": "src/temp_del.py", "reason": "忽略测试"}]
+    assert "src/temp_del.py" not in ctx["audit"]["implementation_paths"]
+    assert ("audit.uncovered", "src/temp_del.py") not in uncovered(ctx)
+
+
+def test_dirty_owned_deletion_does_not_invent_uncovered(python_exe, tmp_path):
+    repo, _ = repository(tmp_path)
+    target = _owned_temp(repo)
+    base = commit(repo)
+    target.unlink()
+    ctx = payload(mdf(python_exe, "fact-audit", "--repo", str(repo), "--against", base))["result"]
+    assert "src/temp_del.py" in ctx["implementation_paths"]
+    assert "src/temp_del.py" in ctx["paths"] and "src/temp_del.py" in ctx["diff"]
+    assert "src/temp_del.py" not in ctx["audit"]["implementation_paths"]
+    assert ("audit.uncovered", "src/temp_del.py") not in uncovered(ctx)
+
+
 def test_unrelated_bad_bug_blocks_pass(python_exe, tmp_path):
-    repo, base = repository(tmp_path)
+    repo, _ = repository(tmp_path)
     bugs = repo / "docs/bugs"
     bugs.mkdir(parents=True, exist_ok=True)
     (bugs / "bug-0099.md").write_text("# broken\n")
-    commit(repo)
+    base = commit(repo)
     (repo / "AGENTS.md").write_text((repo / "AGENTS.md").read_text() + "\n规则变化。\n")
     commit(repo)
-    ctx = fact_context(repo, base)
+    ctx = payload(mdf(python_exe, "fact-audit", "--repo", str(repo), "--against", base))["result"]
+    assert ctx["audit"]["findings"]
     report = report_for(ctx)
     report["decision"] = "pass"
-    if ctx["audit"]["findings"]:
-        assert check_report(python_exe, repo, tmp_path, ctx, report).returncode != 0
-    else:
-        checked = payload(check_report(python_exe, repo, tmp_path, ctx))
-        assert checked["result"]["valid"] is True
+    assert check_report(python_exe, repo, tmp_path, ctx, report).returncode != 0
 
 
 @pytest.mark.parametrize("setup", ["symlink", "untracked", "blank", "binary", "missing"])
