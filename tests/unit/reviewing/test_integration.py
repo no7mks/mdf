@@ -242,6 +242,30 @@ def test_native_against_page_binding_and_raw_schema():
             aggregate_pages(ctx, batches, bad)
 
 
+@pytest.mark.parametrize('slot', ['r1', 'boundary'])
+def test_touched_resolution_uses_verified_location(slot):
+    ctx = fixture([], [])
+    old = dict(id=f'r1-{slot}-f1', path='src/new', untouched_path=False)
+    location = dict(point(old['path'], version('')), line=7)
+    item = dict(id=old['id'], state='resolved', evidence='第七行现已拒绝重复提交。', locations=[location])
+    row = dict(previous_findings=[item], findings=[])
+    assert not findings(ctx, row, slot, [old])
+
+    for change in (dict(id='r1-r2-f1'), dict(evidence='  '), dict(evidence='src/new:7', locations=[]),
+                   dict(state='reopened'), dict(state='not_applicable')):
+        with pytest.raises(MDFError):
+            findings(ctx, dict(row, previous_findings=[dict(item, **change)]), slot, [old])
+    for change in (dict(path='src/unknown'), dict(object_id='f' * 40), dict(comparison=2), dict(layer='staged'),
+                   dict(side='before'), dict(line=51), dict(attributes='forged')):
+        bad = dict(item, evidence='src/new:7', locations=[location, dict(location, **change)])
+        with pytest.raises(MDFError):
+            findings(ctx, dict(row, previous_findings=[bad]), slot, [old])
+
+    ctx['paths'] = [old['path']]
+    with pytest.raises(MDFError):
+        findings(ctx, row, slot, [dict(old, path='src/elsewhere', untouched_path=True)])
+
+
 def test_untouched_reopen_and_unrelated_resolution():
     from support_review import issue
     ctx = fixture([], [])

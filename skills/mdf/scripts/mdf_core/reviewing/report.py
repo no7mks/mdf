@@ -67,7 +67,9 @@ def findings(ctx, row, slot, assigned):
             reopened.add(key)
             require(evidence.strip(), '重新打开需要证据')
         else:
-            require(item['locations'] and (anchored(evidence) or any(x['location_kind'] == 'metadata' for x in item['locations'])), '关闭旧问题需要定位证据')
+            require(item['locations'], '关闭旧问题需要定位证据')
+            if item['state'] != 'resolved' or old[key]['untouched_path']:
+                require(anchored(evidence) or any(x['location_kind'] == 'metadata' for x in item['locations']), '关闭旧问题需要定位证据')
             if item['state'] == 'resolved' and old[key]['untouched_path']:
                 plan = ctx['review_plan']
                 changed = ctx['paths']
