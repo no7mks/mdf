@@ -50,6 +50,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
 - reviewer 严格只读。只可用免日志 Hub 命令，禁止测试、编辑、提交和写入其他日志。
 - qa/dev 在目标树按 [交接步骤](hub.md#交接) 执行。每个写操作前用 heartbeat 核对授权。
   收到 pausing 时停止所有写入，待子进程停写再用 `heartbeat --paused` 确认。旧授权失效立即停止。
+- 待批动作须立即停下，先完成安全独立工作。无可打断宿主通知时，用 `heartbeat --request-file` 上报，再用 `--await-decision` 有界等待。
+  请求本身不冻结。收到 pausing 后确认 paused。确认丢响应时用原身份读回 paused，不恢复写权。
+- `hub serve` 子进程在上报后须存活至获裁定，并按裁定执行、交卷或确认 paused。已 paused 后退出，父进程不得补报 failed。
 - 用 `local.submit` 参数数组，替换 worker_id、status 和适用的 SHA。从 stdin 交 JSON 报告。
   done 表示完成本槽，blocked 报待决事项，failed 报失败原因。失败或阻塞可省略 output-sha。
 - 无头 Worker 使用 `hub serve --repo <root> --role <role> --exec "<程序 参数>" [--once]`。子进程在目标树运行，从 stdin 读取 grant JSON，并用 local.submit 交卷。

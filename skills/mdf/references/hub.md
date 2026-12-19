@@ -108,15 +108,41 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 
 ## 中断
 
-- wait 遇 blocked、failed、暂停确认或超时即返回各路状态、待完成 ID 和剩余秒数。
-  heartbeat 不续期。`wait --renew` 只重置已标记 timed_out 的任务预算。全部未超时时返回 invalid_arguments。共同决策先逐路 pause，等写入者确认 paused。
+- wait 遇 blocked、failed、暂停确认、pending 待决请求或超时即返回各路状态、待完成 ID 和剩余秒数。
+  任务仍 active 且有 pending 请求时，wait 返回该请求，任务继续计时并留在 pending ID 中。
+  heartbeat 不续期。`wait --renew` 只重置已标记 timed_out 的任务预算。全部未超时时返回 invalid_arguments。
+  `wait` 与 `wait --renew` 都不得给 paused 初始化或改写 deadline。共同决策先逐路 pause，等写入者确认 paused。
+- 非 `--yolo` 的 deliver 在步骤 3、4 进入步骤 6，且写任务已无独立工作时，才使用审批暂停。
+  只读分片、独立 intent、PR 与联调等待、`--yolo` 不引入审批冻结。请求本身不冻结。
+- 当前 active 写入者用 `heartbeat --request-file <JSON>` 上报。JSON 含本 attempt 唯一 `id` 与 `scope`、`return_to`、`evidence`。
+  每个 attempt 同时最多一条 pending。同 id 同内容回读原状态；同 id 异内容、并发第二条或重开已处理 id 均拒绝。
+- Worker 用 `heartbeat --await-decision <id> --timeout <秒>` 有界等待本轮该请求。与上报、`--paused` 互斥。
+  等待不持 state.lock，不起算、不续期。调用时限先到只返回 pending。禁止 sleep 或循环查 status。
+- 无需人工暂停时，主 Agent 用 `resolve --task <id> --attempt <N> --request-id <id> --outcome continue|stop --reason <决议>`。
+  仅匹配的 active pending 可处理。相同裁定重放只读回执，冲突拒绝。任务仍 active，deadline 不变。
+- 须等 Owner 时，对每个受影响写任务执行 `pause --approval-file <JSON>`，保存 approval 并进入 pausing。
+  有 pending 时材料须与该请求一致。无 pending 时须使用本 attempt 未用过的 id。只读或 yolo 任务拒绝审批标记。
+  无该参数是普通 pause，不生成 approval。普通中断优先时将 pending 标为 interrupted。两种 pausing 都仍计时。
+- 原 Worker 确认停写后执行 `heartbeat --paused`。主 Agent 不代签。已 paused 时原身份可读回 paused，不刷新 heartbeat。
+  审批确认写入 stop_snapshot、确认时刻和余额，并清空活动 deadline。普通确认不存审批余额。
+- `queued`/`active`/`pausing` 且 deadline 非空时，`now >= D` 归超时。超时正常返回，exit 0 且 `ok=true`，调用方须检查 result。
+  pause 过期返回 `status=timed_out` 的 task。`heartbeat --paused` 过期返回字符串 `timed_out`。不得把超时当成停写成功。
+- resume、takeover、fallback 在入口和最终切换都检查写任务是否到期。到期不换轮、不重置 D、不授予写权。
+  仅入口已是 timed_out 时，才按原授权 takeover 或 fallback。resume 不能从 timed_out 直接续办。
+- 审批 paused 恢复时按确认余额计算新 deadline。`queued`/`active`/`pausing` 写任务合法转交继承原 D。
+  只读审查分片不套用该继承规则。普通 paused、已交卷、failed 或 blocked 换轮后 D 为空。
+- 每次成功换轮先完整归档旧轮，再清除 approval、stop_snapshot、request、回执、已用 id 与冻结字段。
+  `wait --renew` 保持同一 attempt，不清理这些字段。孤立归档或 envelope 不代表已切换。
+- `claim` 先在独立 transaction 结算全部过期 queued 写任务，再匹配和 forced 的 strict 校验。其他槽报错不得回滚已结算项。
+  过期项不返回 envelope。submit 在接收新交卷和写 result_ref 前检查到期；截止前已成功提交的原样重交仍幂等。
 - `resume --task <id> --expected-attempt <N> --reason <决议>` 把占用直接交给原执行者的新轮次。
   验收打回最多两轮。换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
 - `status`、`wait` 返回任务累计的 failures 与 rejections。failed 后 resume、takeover、fallback 共用五次失败重试。
   主 Agent 将新增失败重试和验收打回计入所属阶段返工预算。paused 续办、timed_out 接管或降级不消耗失败重试次数。
 
 - reviewer、designer 与 design-review 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
-- converge 的 release、resume、takeover 与 fallback 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
+- converge 的 release、resume、takeover、fallback 与 `heartbeat --paused` 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
+  审批 paused 换轮前复核 stop_snapshot，包括未 joined 角色与 winner。现场漂移则停止，保留余额，不写新授权。
 - 已获授权的 failed 写任务在 release、resume 前须确认子进程均停写并加 `--confirm-stopped`。
 - 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仍返回原回执。已开工超时仍保留占用，确认停写后才可释放或转交。
 - 失败、超时或预检不通过时，显式外派先阻塞询问。确认后用 `fallback` 加 resume 的参数和 `--confirm`。

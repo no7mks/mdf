@@ -6,6 +6,7 @@ from pathlib import Path
 from mdf_core.foundation.errors import MDFError, emit
 from .envelope import ROLES
 from .maintenance import collect, recover_native, status
+from .approval import resolve
 from .operations import change_attempt, release, signal, submit, wait
 from .routing import claim, dispatch, workers
 from .store import canonical, hub_root, require, transaction
@@ -60,7 +61,12 @@ def register(subparsers):
             p.add_argument("--output-sha")
         if action == "heartbeat":
             p.add_argument("--paused", action="store_true")
-    command("pause", "task", "attempt")
+            p.add_argument("--request-file")
+            p.add_argument("--await-decision")
+            p.add_argument("--timeout", type=float)
+    p = command("pause", "task", "attempt")
+    p.add_argument("--approval-file")
+    p = command("resolve", "task", "attempt", "request-id", "outcome", "reason")
     p = command("release", "task", "attempt")
     p.add_argument("--discard", action="store_true")
     p.add_argument("--confirm-stopped", action="store_true")
@@ -106,6 +112,8 @@ def execute(args):
         return submit(root, args)
     if args.action in ("resume", "takeover", "fallback"):
         return change_attempt(root, args)
+    if args.action == "resolve":
+        return resolve(root, args)
     return signal(root, args)
 
 

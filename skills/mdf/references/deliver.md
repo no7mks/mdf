@@ -406,6 +406,10 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 - 子 intent 的低 confidence decision 返回主 Agent 的步骤 6；保留其任务与精确 resume 位置。
   - 无依赖的其他路可继续；共用设计、目标或测试契约的 decision 未决时，先暂停受影响的写入者。
   - 用户确认后 resume 同一 subagent，不创建第二个执行者，也不由主 Agent 代写。
+- 非 yolo 的步骤 3、4 进入步骤 6，且 Hub 写任务已无独立工作时，按 Hub 审批暂停冻结该路余额。
+  只读分片、独立 intent、PR 与联调等待、`--yolo` 不冻结。请求、heartbeat 或 blocked 本身不冻结。
+- 原范围获批后复核现场，resume 原执行者，只使用剩余时间。审批耗时本身不要求第二次续等授权。
+- 重入先查 `hub status`。`active[T]` 缺失时停止重放，核实终态；不得凭孤立归档重派或授予写权。
 - 一条失败时保留另一条已完成产物；如需修改共同设计，先暂停所有仍在写入的执行者。
 
 交接：

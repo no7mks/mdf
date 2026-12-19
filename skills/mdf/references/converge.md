@@ -80,6 +80,8 @@ converge 的原生任务与 Hub instructions 均以填好的 [公共派工头](d
 同一 subagent：
   - Join（步骤 2）待批准：确认后带 `--test-approval` 重试 2。
   - Accept（步骤 3）待批准：主会话确认后 resume 回 3。
+- deliver 委托且非 yolo、已无独立工作时，按 [Hub](hub.md#中断) 上报并审批暂停。确认停写后冻结余额。
+  原范围获批且现场复核通过后 resume 原执行者，只使用剩余时间。Join 待批用新 attempt 重试；已合流的 Accept 不重做 Join。
 - deliver 委托时 subagent 按其 confidence 策略裁定并记录批准；低 confidence 回主会话请求用户确认。
 
 ### 范围与前置条件
