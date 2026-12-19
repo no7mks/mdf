@@ -38,7 +38,11 @@
 - 同时读取必要上下文，不仅审 diff、标题或文件名。
 - 审查正确性、验收覆盖、测试质量、code smell、架构合理性与非必要复杂度。
 - MDF rule 与 project rule 原文均须传入；冲突时 project rule 优先。
-- replicate 每人覆盖全部路径。partition 下每位 reviewer 仅接收本人切片的 paths 和 diff，声明的路径须与派工切片一致。所有报告覆盖并集须完整。
+- replicate 每人独立全审。partition 每条路径恰归一人。只审本槽 paths，回执逐路径与清单一致。
+  - 以包内规则为准。逐路径用固定 left、head 自取文件和 diff，缺少必需对象或未读完须报告失败，不得回退当前 HEAD 或工作区。
+  - 用 git --no-replace-objects，按字面路径执行 ls-tree、show <ref>:<path> 和 diff --no-ext-diff --no-textconv --no-renames <left> <head> -- <path>。
+  - dirty 按 layers 逐路径核对 left → index、index → worktree 和 untracked 新增。null 表示缺失，按 mode 核对类型和权限。
+    内容只读 run_dir/layer-<oid>，symlink 只读链接文本，gitlink 比较 OID。缺失或漂移时停止。
   - 2A 按 slot_id、shard_id 校验。增量仅复核 assigned_previous_findings，返回 handoff_digest。
 - 单人覆盖全部范围；同一轮的审查者不共享彼此 findings。
 - `.mdf/modules.yaml` 的 ignore、规模与拆分规则遵循固定策略和测量报告，不手工重复计数。

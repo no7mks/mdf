@@ -90,9 +90,11 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
                            backend='codex', output_dir=str(tmp_path / 'output'))
     assert module.run(args) == 0
-    for i, diff in enumerate((a, b)):
+    for i in range(2):
         body = calls[i]
-        assert body['diff'] == diff and body['paths'] == [context['paths'][i]]
+        assert 'diff' not in body and body['paths'] == [context['paths'][i]]
+        assert (body['left'], body['head']) == (context['review_base'], context['review_head'])
+        assert 'first' not in str(body) and 'second' not in str(body)
         assert body['context_sha256'] == original['context_sha256']
         assert not {'previous_report', 'artifacts', 'target_diff', 'reviewers'} & body.keys()
         assert [f['path'] for f in body['assigned_previous_findings']] == (body['paths'] if incremental else [])
@@ -110,7 +112,8 @@ def test_partition_preserves_group_order_and_replicate_copies():
     rows = {p: dict(added=1, deleted=0, is_binary=False, diff_bytes=10, diff_sha256=p) for p in paths}
     for count in (1, 2):
         plan = plan_review(paths, ModulesConfig(), rows, {}, roster={'review_strategy': 'partition', 'reviewers': count})
-        assert [s['paths'] for s in plan['slots']] == [paths]
+        assert len(plan['slots']) == count
+        assert [p for s in plan['slots'] for p in s['paths']] == paths
     plan = plan_review(paths, ModulesConfig(), rows, {}, roster={'review_strategy': 'replicate', 'reviewers': 2})
     first, second = [s['paths'] for s in plan['slots']]
     assert first == second == paths

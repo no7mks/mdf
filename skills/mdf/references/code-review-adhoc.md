@@ -21,7 +21,7 @@
 - 已有 Change evidence.range 时沿用固定范围；没有时仅在本轮草稿保存端点，不为 review 创建 Change。
   新调用缺少可恢复端点时重新解析并完整审查，不凭旧终稿推断增量范围或收口检查已完成。
 - 恢复未结束的父 PR 时，先读取其备注与原验证请求，再按原范围续办。
-- 不读写 roster 配置；独立调用不接受 roster strategy/model 覆盖参数。人数按 code-review「派发」的无 roster 规则，不固定 1 人。
+- 不读写 roster 配置；独立调用不接受 roster strategy/model 覆盖参数。人数按 code-review「派发」的无 roster 规则，固定 1 人全审。
 
 ## 工作流（唯一执行契约）
 

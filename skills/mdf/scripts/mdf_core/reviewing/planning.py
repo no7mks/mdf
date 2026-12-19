@@ -85,8 +85,6 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     for slot in plan['slots']:
         slot['contracts'] = pointers(slot, config, files, contracts)
         slot['binary'] = [rows[p] for p in slot['paths'] if rows[p]['is_binary']]
-        if slot['oversized_single_file']:
-            slot['hunks'] = rows[slot['paths'][0]]['hunks']
     from .context import rules_fingerprint
     plan['rules_sha256'] = rules_fingerprint(rules)
     plan['plan_sha256'] = digest(plan)

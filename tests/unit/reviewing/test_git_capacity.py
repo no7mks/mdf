@@ -33,7 +33,9 @@ def test_dirty_mixed_layers_and_metadata(tmp_path):
     path.write_text('rebuilt = True\n')
     patch = dirty_selected_diff(repo, left, ['src/service.py'])
     assert 'deleted file mode' in patch and '+rebuilt' in patch and 'src/link' not in patch
+    from mdf_core.reviewing.packet_files import dirty_layers
     ctx = local(repo, left)
+    dirty_layers(repo, tmp_path, ctx, tmp_path)
     packet = shard_packet(repo, ctx, ctx['review_plan']['slots'][0])
     assert any(m['path'] == 'src/empty.py' for m in packet['measurement']['files'])
 

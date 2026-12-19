@@ -166,7 +166,7 @@
   - 交付用途：审查并修复。`--read-only` 跳过修复。没有 `--output` 不写文件。派不出则主 Agent 审查。
   - 说明：进行中可记 tip；裁定收口后覆盖为无 commit 的 `code-review.md` 终稿（非
     gate）。主链在 lint 后、verify branch 前。进度只认 objectives 自勾。
-    默认 replicate，超限自动 partition；按[计划](code-review-sharding.md)分片与汇总边界。
+    默认 replicate，可选 partition；按[计划](code-review-sharding.md)分片与汇总边界。
     reviewer 严格只读；main Agent 负责核实与 failing test；verify 修绿改代码后定向增量复审。
 - `$mdf fact update`
   - 用法：`$mdf fact update [<path>...] [--scope branch|full|paths]`

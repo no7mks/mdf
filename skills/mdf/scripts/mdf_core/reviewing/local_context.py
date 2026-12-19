@@ -15,7 +15,7 @@ from .capacity import MAX_PACKET_BYTES, enforce, serialized
 from .context import context
 from .prepare import delivery_of, local, options, rule_changes
 from .report import receipts, references_path, require, validate_slot
-from .scope import changed_paths, filter_diff
+from .scope import changed_paths
 from .worktree import git, sha
 
 
@@ -63,8 +63,9 @@ def shard_packet(repo, ctx, slot):
                 context_sha256=ctx.get('context_sha256'), plan_sha256=plan['plan_sha256'],
                 left=plan['left'], head=plan['head'], policy_ref=ctx['policy_ref'], round_number=plan['round_number'],
                 snapshot_digest=ctx.get('snapshot_digest'), slot=slot, paths=paths, measurement=measurement,
-                diff='' if slot['oversized_single_file'] else filter_diff(ctx['diff'], paths),
                 assigned_previous_findings=plan['assigned_previous_findings'][key])
+    if plan['dirty']:
+        body.update(run_dir=ctx['run_dir'], layers={p: ctx['layers'][p] for p in paths})
     if 'target_ref_oids' in ctx:
         body['target_refs_sha256'] = digest(ctx['target_ref_oids'])
     if plan['integration']:
@@ -177,6 +178,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                                           (root.name == 'next' and parent.get('complete_history', False)))
     if saved:
         require(record == saved, '审查计划或快照漂移')
+        if plan['dirty']:
+            packet_files.dirty_layers(repo, root, ctx)
         ctx['packets'] = {}
         for slot in plan['slots']:
             expected = shard_packet(repo, ctx, slot)
@@ -193,7 +196,10 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
 def receipt(root, key, packet):
     actual = read_json(root / f'shard-{key}.json')
     require(actual == packet, '分片输入被修改')
-    row = read_json(root / 'reports' / f'{key}.json')
+    return checked_receipt(read_json(root / 'reports' / f'{key}.json'), packet)
+
+
+def checked_receipt(row, packet):
     require(row.pop('packet_sha256', None) == packet['packet_sha256'], '回执与分片不符')
     require(not row.get('incomplete'), '分片尚未完成')
     return row
@@ -293,7 +299,10 @@ def coverage_gate(repo, left, head, initial_base, run_dir):
         plan = normal['review_plan']
         if plan['mode'] == 'skip':
             return 'skip_review'
-        if plan['mode'] == 'sharded' or plan['boundaries']:
+        if plan['mode'] == 'sharded' or plan['boundaries'] or plan['size']['over_capacity']:
+            return 'run_dir_required'
+        slot = plan['slots'][0]
+        if plan['effective_strategy'] == 'partition' and len(slot['buckets']) > 1 and len(slot['modules']) > 4:
             return 'run_dir_required'
         return None
     root = destination(repo, run_dir)
@@ -319,7 +328,7 @@ def coverage_gate(repo, left, head, initial_base, run_dir):
 def publish_shards(repo, root, ctx, record, pending):
     from tempfile import TemporaryDirectory
     from mdf_core.lifecycle.delivery_state import write_json
-    packets = {f"shard-{slot['slot_id']}.json": shard_packet(repo, ctx, slot) for slot in record['plan']['slots']}
+    slots = {f"shard-{slot['slot_id']}.json": slot for slot in record['plan']['slots']}
     if pending:
         path, state = pending
         require(record['review_snapshot'] == state['review_snapshot'] and not record['dirty'], '合流派发须固定 clean HEAD')
@@ -327,7 +336,7 @@ def publish_shards(repo, root, ctx, record, pending):
             attempt.check_binding(repo, root, record)
             require(read_json(root / 'plan.json') == record, '仅允许同一输入续办')
             prepare_run(repo, root, record['request'], saved=record)
-            return list(packets)
+            return list(slots)
         require(not root.exists() or not any(root.iterdir()), '首次合流派发须使用空目录')
     elif (root / 'plan.json').is_file():
         require(not read_json(root / 'plan.json').get('review_snapshot'), '不得覆盖合流记录')
@@ -337,6 +346,9 @@ def publish_shards(repo, root, ctx, record, pending):
     with TemporaryDirectory(dir=root.parent) as folder:
         stage = Path(folder)
         (stage / 'reports').mkdir()
+        if record['dirty']:
+            packet_files.dirty_layers(repo, root, ctx, stage)
+        packets = {name: shard_packet(repo, ctx, slot) for name, slot in slots.items()}
         packet_files.index_files(stage, ctx, create=True)
         for name, packet in {**packets, 'plan.json': record}.items():
             write(stage / name, packet)
@@ -357,6 +369,8 @@ def publish_shards(repo, root, ctx, record, pending):
                 raise
         else:
             (root / 'reports').mkdir(parents=True, exist_ok=True)
+            for file in stage.glob('layer-*'):
+                file.replace(root / file.name)
             for file in stage.glob('*.json'):
                 file.replace(root / file.name)
     return list(packets)

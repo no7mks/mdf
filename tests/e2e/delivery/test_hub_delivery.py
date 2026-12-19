@@ -119,8 +119,10 @@ def test_two_readers_block_native_and_external_writers(tmp_path, monkeypatch):
     first = route(owner, "--no-external")
     second = take(owner, route(owner, "--external", "all", slot="reviewer-2"), "peer")
     root = hub_root(owner)
+    from test_review_packets import answer, read
     for job in (first, second):
-        payload(report(owner, job, monkeypatch))
+        packet = read(owner.parent / 'run' / f"shard-r{job['index']}.json")
+        payload(report(owner, job, monkeypatch, body=json.dumps(answer(packet))))
         with pytest.raises(MDFError, match="占用"):
             with native_operation(root, owner, "squash", [str(owner)]):
                 pytest.fail("读占用期间不能写入")

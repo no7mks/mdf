@@ -53,7 +53,9 @@ def fake_cli(repo, backend, prompt, body, schema, prefix):
     assert not {'artifacts', 'target_diff', 'previous_report', 'reviewers'} & body.keys()
     if 'slot' in body:
         assert serialized(body) <= MAX_PACKET_BYTES
-        assert sorted(p for p, _ in blocks(body['diff'])) == sorted(body['paths'])
+        assert 'diff' not in body and 'MARKER-' not in str(body) and 'hunks' not in body['slot']
+        patch = git(repo, 'diff', body['left'], body['head'], '--', *body['paths']).stdout
+        assert sorted(p for p, _ in blocks(patch)) == sorted(body['paths'])
         return shard(body['slot'], body['rules_sha256'])
     if 'boundaries' in body:
         assert serialized(body) <= MAX_BOUNDARY_BYTES and 'diff' not in body
@@ -99,8 +101,8 @@ def test_boundary_pair_large_ci_and_publish(python_exe, tmp_path, monkeypatch, a
     assert 'schemas/api.proto' not in ctx['paths'] and plan['contract_changes'] == ['schemas/api.proto']
     if adapted:
         assert len(ctx['paths']) >= 120 and plan['size']['diff_bytes'] >= 1.2 * 1024**2
-        assert all(s['diff_lines'] <= 1000 and s['text_files'] <= 25 and s['diff_bytes'] <= 65536 for s in plan['slots'])
-        assert len(plan['slots']) > 20
+        assert len(plan['slots']) == ctx['roster']['reviewers']
+        assert all(s['paths'] == ctx['paths'] and s['over_capacity'] for s in plan['slots'])
     runner = load('review')
     sizes = []
 
@@ -203,7 +205,7 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
     commit(repo)
     third = next_round(fixed)
     result = passing(third)
-    assert len(result['reviewers']) == 2 and not result['boundary_review']['executed']
+    assert len(result['reviewers']) == 3 and not result['boundary_review']['executed']
     assert all(p.startswith('private/') for p in third['paths'])
     assert validate(third, result)['decision'] == 'pass'
     (repo / 'private/1.py').write_text('fix = 2\n')

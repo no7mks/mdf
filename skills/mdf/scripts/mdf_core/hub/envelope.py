@@ -274,13 +274,18 @@ def assemble(repo, kind, slot, payload):
     local = local_binding(repo, branch, target, target_branch, roles)
     packet = payload.get("packet", payload)
     rules = packet.get("rules", {})
-    patch = packet.get("diff", "")
+    if kind == "code-review":
+        patch_sha256 = packet["slot"]["shard_digest"]
+    elif kind == "code-review-boundary":
+        patch_sha256 = packet["packet_sha256"]
+    else:
+        patch_sha256 = digest(packet.get("diff", "").encode())
     source = git(repo, "remote", "get-url", "origin", check=False).stdout.strip()
     shared = dict(source=digest((source or local["git_common_dir"]).encode()), delivery_slug=slug,
                   instance=payload["instance"], round=payload["round"], input_sha=owner_sha, head=owner_sha,
                   left=payload.get("left"), design_commit=owner_sha if role in ("baseline", "design-review") else payload.get("design_commit", owner_sha),
                   kind=kind, role=role, index=index, slot=f"{role}-{index}", model=model or payload.get("model"),
-                  snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=digest(patch.encode()))
+                  snapshot=snapshot(repo), rules_fingerprint=rules_fingerprint(rules), patch_sha256=patch_sha256)
     if authorization:
         require(shared["snapshot"] == payload["snapshot_digest"], "派发期间输入漂移", "stale_head")
         shared.update(**authorization)

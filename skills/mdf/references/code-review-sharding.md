@@ -38,7 +38,7 @@
 
 ## 容量与派发
 
-以 Git 对象计算三维净增量。任一维度严格超过下表阈值就分片。阈值固定在 Core。
+以 Git 对象计算三维净增量。下表阈值保留体积标记和原有回执要求，不决定人数。
 
 | 指标 | 上限 | 度量 |
 | --- | --- | --- |
@@ -52,24 +52,24 @@
   - 输入上限已给输出预留空间。2A 为 256 KiB，2B 每页和 CI Owner 各 128 KiB，计完整 JSON。
   - 本地按 Hub 的实际封装计算路径、submit 参数、身份、指纹和最长 worker_id 开销，再为派发时填写的文字预留 1 KiB。
     先按剩余字节索引化提交证据或分页。dispatch 和 claim 仍校验完整输入，超长说明无法容纳时须精简说明。
-  - 固定规则本身超限时报工具错误，精简规则或切换大窗口执行器，不截断规则。
+  - 2A 清单与必要材料封装后仍超限时报错，不截断、不加片。
 - 本地仅在 Owner 对本次容量保护明确授权 `!sudo` 时使用 `--no-capacity-guard`。
   记录 `capacity_waived: true` 与 `skipped (!sudo)`，不得声称容量合规。CI 不提供豁免。
 
-| plan.mode | 适用范围 | 分派 |
+F 是本轮 2A 逐文件审查的 direct 去重路径数，含 binary。合流只计 changed 与 required_zero。N 取冻结的 roster.reviewers。
+按下表从上到下匹配。可用并发只决定同时开工数。
+
+| 条件 | plan.mode | 分派 |
 | --- | --- | --- |
-| skip | clean、无路径且无审查义务 | 0 人。CI 材料缺失或阻断未清仍不得 pass |
-| standard | 无路径但 dirty、force、规则变化、旧项或其他义务 | 1 人核对证据 |
-| standard | 容量内 replicate | 依冻结人数整包盲审。无 roster 或指定单人增量派 1 人 |
-| sharded | 显式 partition | 以冻结人数为软目标。仅一片且未超限时用 standard |
-| sharded | 任一维度超限 | 容量优先，按 partition 扩展，单文件超限也独占一片 |
+| F = 0 且无义务 | skip | 0 人。CI 材料缺失或阻断未清仍不得 pass |
+| F = 0 且有 dirty、force、规则变化、旧项或其他义务 | standard | 1 人核对证据 |
+| 无 roster、独立 against 或只读、合流、指定单人增量 | standard | 1 人全审本轮 2A 范围 |
+| partition | 多片 sharded，单片 standard | 恰 min(N, F) 个非空片，每人一片，每条路径恰归一人 |
+| replicate | standard | N 人互盲各审全部 F 条路径，即使 F 小于 N |
 
-切换 replicate 时标记 `auto_switched: true`。实际人数始终为 `size.reviewers = len(plan.slots)`，不得改写交付 roster。
-
-- 单行代码的审查冗余度从 N 降为 1。由片间隔离、适用时独立 2B、主 Agent 的 failing test 验真保障审查深度。
+- 实际人数为 size.reviewers = len(plan.slots)，不得改写交付 roster。
 - 用逗号或顿号分隔的模型描述按槽位轮转，2B 取首项。本地由宿主解析具体模型。
   - [CI](ci-review.md) 使用 runner 的 CLI 模型配置，不将描述传给 `--model`。
-- 所有非空范围全覆盖。分片两两互斥、没有空片，每个多文件片满足三维上限。
 
 ## 内聚分配
 
@@ -78,9 +78,8 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 1. 用 sourceset 和 contracts 两种匹配规则确定有效归属，按各 module 的 ignore 去除无效归属。
    - 重叠路径先比较字面前缀段数，再比较非通配字符数。唯一最高者归该 module，并列归 shared 桶。
    - 所有重叠均记入 `shared_overlaps`。无归属路径记为 `_unowned`，按顶层目录分组。
-2. 先隔离超限单文件。其余过大模块沿公共目录前缀递归下探，直属文件按路径字典序连续装箱。
-3. 按 depends_on 的 DFS 序、模块名和目录顺序合并相邻单元，未归属放最后。
-   - 合并后至多 4 个 module。显式 partition 保留可用并发度，不拆小模块凑人数。
+2. 按 depends_on 的 DFS 序、桶和路径排序，未归属放最后。按剩余工作量选连续切点，等距时优先保留 module。
+3. 先满足人数，再兼顾内聚与均衡。单文件不拆。同一小 module 的 5 个文件在 N = 3 时也分 3 片，每片 module 数不限。
 4. 槽位依次为 r1、r2 等。standard 的 shard_id 为 full，分片为 s01-… 等。shard_digest 绑定路径与内容。
 
 ## Step 2A 只读盲审
@@ -91,21 +90,20 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
    - 显式 against 与只读先执行 `review-context --repo <repo> --against <sha> --output-file <ctx>`。
    - 再用 `review-packet --repo <repo> --context-file <ctx> --output-dir <run>`，所有文件放仓外。只读禁走 Hub。
 2. 主 Agent 仅读摘要与 plan.json。按 [公共派工头](dispatch-header.md) 填入本槽实值，交付对应的 shard-rN.json。
-   - 每槽只接收本片 patch、规则、测量、旧项与契约路径指针。按需查所属模块及直接依赖双方契约。
-   - fixed ref 测量绑定 source 和 policy，包含未改 package 成员。dirty 补测 untracked。
-   - `oversized_single_file` 不内联整份 patch。由同一人按 hunks 行范围、字节偏移和 long_lines 分窗读取并核对文件级不变量。
-     生成物和 lockfile 宜按项目规则配置 ignore。
+   - 每槽只接收本槽路径、固定版本、规则、测量、旧项与必要证据引用。controller 保留内部 diff 供 CI Owner 取证。
+   - 按[共用协议](reviewer-protocol.md)逐路径自取固定对象与 diff，按需分窗读完。缺少必需对象不得改读当前 HEAD 或放行。
+   - dirty 以包内规则为准。按 layers 的存在性、mode 与 run_dir 中的只读内容分别核对 left → index、index → worktree 和新增文件。
 3. 主 Agent 将回复写入 `reports/rN.json`，按适用 schema 的 reviewer 加 `packet_sha256`。逐项核对路径、规则和槽位。
    - handoff_digest 仅含 exported_changes 和 boundary_hints 两个数组。每组至多 30 条，每条 1–240 字符。
    - 槽间互盲，禁止修改 checkout、运行 tests 或读取其他本轮报告。不得把全量 context 交给任何 reviewer。
 
 ## Step 2B 边界汇总
 
-全部 2A 齐备后运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 先重算快照和回执。
+无论是否需要 2B，全部 2A 齐备后都运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 重算 snapshot_digest，复核分层文件与回执。漂移、缺失或未审完均拒收。
 
 - 多片遇静态边或任一 handoff 条目时执行。单片有静态义务、历史边界问题或触及上轮已检边界时执行。
 - 核对以下 5 类静态边。身份只绑定版本、种类、两端和契约或引用，与片号无关。
-  - module_dependency 取实际有向依赖。contract_change 保留未变的反向消费方。
+  - module_dependency 取实际有向依赖，包括同一 module 拆片后的未改依赖。contract_change 保留未变的反向消费方。
   - shared_overlap 覆盖重叠归属。cross_shard_move 只接受两端 blob OID 完全相同的跨片移动。
   - integration_interaction 核对合流双方路径、共享改动、上游与未知 merge。
 - `boundary_required: false` 时填 executed=false、空数组。否则独立只读 reviewer 读取 boundary-packet.json。
@@ -122,7 +120,7 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 
 ## 合流派发与验收
 
-首轮完整交付即使为 standard，也推荐用独立 run 并以 review-record --run-dir 收口。
+完整交付的多片、存在边界或超过原分片阈值时，须以 review-record --run-dir 验收回执。超限后为单槽 standard 且无边界也适用。
 优先放在已忽略的 .mdf/tmp/review/<run>/，也可在仓外保留。直至合流完成都要保留父链和修复链。
 
 1. 从 Git common dir 的 mdf/review-runs/ 实例指针或上次合流已验目录找回末次 repair 或原 run。
@@ -166,3 +164,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 核对 plan_sha256、全部必需回执、修复窗和终稿记录。不得夹带无关改动。
   - skip、dirty 起审、只读、显式 against、verify 或合流局部轮均不推进 clear。
   - 终稿去掉全部 commit SHA，保留规则指纹、分片与边界结论、裁定及正式回归证据。不创建 gates/code-review.json。
+
+## 轻量验收
+
+固定版本、范围、roster 与可用并发，对照派发和回执中的片数、规则重复加载、逐路径覆盖与必要 2B 结果。
+
+- 从首次派发起分别量到最后一个 2A 开工、全部 2A 有效交卷、必要 2B 验收完成。区分排队和审查总耗时。
+- 缺失数据标未测。回执只证明申报覆盖，理论批次不能证明提速。

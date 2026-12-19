@@ -18,7 +18,7 @@ def test_review_resume_routes_to_repair_without_replacing_initial_head():
     assert "首轮未齐时进入 2 补齐" in text
     assert "增量新一轮" in text
     assert "`skip_review: true` 时直接进步骤 4" in text
-    assert "合流与 verify 修绿用 `--single-incremental`，同受容量保护" in text
+    assert "合流与 verify 修绿用 `--single-incremental`，固定 1 人全审本轮范围" in text
     assert "不得把上轮多份独立报告交给本轮" in text
     assert "git diff <操作左端点> <review_head>" in text
     assert "仍解决 / 复开 / 不适用" in text

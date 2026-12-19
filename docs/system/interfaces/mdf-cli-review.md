@@ -81,7 +81,7 @@
 - `net_increment` 是实际审查范围；`--force` 使用正常左端点。dirty 仍读取 clear commit，
   输出暂存、未暂存和未跟踪改动的审查范围，此时 `skip_review` 为 false。
 - `size.reviewers` 取 plan.slots 长度。载荷、只读目录与收口覆盖门见[审查分片](../../../skills/mdf/references/code-review-sharding.md)。
-- sharded 或提供 --run-dir 时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
+- sharded、有边界或超过原分片阈值的完整审查需要 --run-dir。提供目录时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
   - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、

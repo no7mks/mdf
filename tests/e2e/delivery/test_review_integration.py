@@ -127,7 +127,7 @@ def test_real_fork_and_hub(python_exe, tmp_path, monkeypatch, changed, restored)
     actual = read(run / 'plan.json')['plan']
     assert actual['classification']['counts'] == dict(changed=changed, required_zero=0, reference=restored)
     assert actual['history_verified'] and actual['size']['files'] == changed + restored
-    assert actual['size']['text_files'] == changed and len(actual['slots']) == (2 if changed == 26 else 1)
+    assert actual['size']['text_files'] == changed and len(actual['slots']) == 1
     assert actual['over_capacity_dimensions'] == (['text_files'] if changed == 26 else [])
     assert not (changed == 0 and actual['slots'][0]['paths'])
     if restored == 25:
@@ -240,7 +240,7 @@ def test_strict_snapshot_and_index(python_exe, tmp_path):
     save(tmp_path / 'review.json', plan['review'])
     payload(packet(exe, repo, run, *opts))
     actual = read(run / 'plan.json')['plan']
-    assert actual['classification']['counts']['required_zero'] == 26 and len(actual['slots']) == 2
+    assert actual['classification']['counts']['required_zero'] == 26 and len(actual['slots']) == 1
     finish_pages(exe, repo, run)
     index = next(f for f in run.glob('index-*.json') if len(read(f)['items']) > 1)
     original = read(index)
@@ -298,7 +298,8 @@ def test_multipage_external_worker_and_replay(python_exe, tmp_path, monkeypatch)
     for file in run.glob('shard-*.json'):
         row = answer(read(file))
         for name in row['handoff_digest']:
-            row['handoff_digest'][name] = [f'src/new{i}.py:1 ' + '证据' * 110 for i in range(30)]
+            # 单槽下用 JSON 转义字符触发分页，保留原有的条数和字符数。
+            row['handoff_digest'][name] = [f'src/new{i}.py:1 ' + '\x01' * 220 for i in range(30)]
         save(run / 'reports' / (row['id'] + '.json'), row)
     size = payload(stage(exe, repo, run))['result']['pages']
     assert size > 1
@@ -423,7 +424,7 @@ def test_atomic_binding_and_pointer_loss(python_exe, tmp_path, monkeypatch):
     save(pointer, value)
 
     def fail_last(file, body):
-        if file.name == 'shard-r2.json':
+        if file.name == 'shard-r1.json':
             raise MDFError('注入末片写失败', code='fault')
         write(file, body)
 

@@ -21,7 +21,7 @@
 
 按 [分片与边界汇总](code-review-sharding.md) 执行。以 plan.slots 为准，主 Agent 只读摘要，不输出 diff 正文。
 
-- `.mdf/modules.yaml` 决定模块归属。容量保护优先于 roster，按依赖和目录分组，不按行数切。
+- `.mdf/modules.yaml` 决定模块归属。容量不改变人数，按依赖和目录分组，不按行数切。
 - 有账本但 roster 未冻结则停止。独立 against 与只读使用无 roster 计划。
 - 交付按 [Hub](hub.md) 派发。仅 created=true 且 worker_id=native 时启动一次原生 reviewer。
   外派由 owner dispatch/wait、用户 Worker claim。代启外部进程须单独授权。外派等待及 `--yolo` 降级优先于补审。
@@ -175,7 +175,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 先确认目标仓库 ready，再用 `review-prepare` 确定本轮范围。
 - 审查人数见「派发」。有账本时读取冻结 roster：
   - 有 `delivery.json` 时用 `delivery status`，否则读 `branch.<owner>.mdf-roster`；有账本但未冻结则停止。
-  - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，同受容量保护。
+  - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，固定 1 人全审本轮范围。
 - 审查记录写在 `changes/unreleased/<slug>/code-review.md`：
   - PR mode 的 release/hotfix 若已准备 `changes/<version>/delivery.json`，本轮使用该版本目录的材料、objectives 和报告。
     PR/MR 合并前可补审修订；不另建 unreleased 副本。候选流程见 [PR](pr.md)。
@@ -251,8 +251,8 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 各分支前置条件：
 
-- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；容量内使用 1 个 reviewer，超限分片。
-- adhoc：工作项已勾即可，不要求 converge；容量内使用 1 个 reviewer，超限分片。
+- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；默认使用 1 个 reviewer 全审。
+- adhoc：工作项已勾即可，不要求 converge；默认使用 1 个 reviewer 全审。
   - 目标取自 delivery.work；重开审查时退勾 code-review 及后续项，成功后仅勾本项。
 - [修复移植](fix-pick.md)：objectives 的 pick 须已勾；按本次 roster 审查。
 - 其他交付进度只认 `objectives.md`：converge 项须已 `[x]`（含 start 对 `has_dev: no` 的预勾）；
@@ -281,7 +281,8 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 - 2A 按 `review-packet` 的 plan.slots 逐槽独立盲审。每人只接收本人输入，按需核对相关当前事实页。
   - standard 的 replicate 每人覆盖本轮范围，不安排分工，不共享其他审查者结论。sharded 每片 1 人，片间互盲。单文件超限在原槽内分窗读完。
-  - 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制；仍核对相关旧 finding。
+  - 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制。
+  - 只交本槽文件清单、固定版本、规则与必要证据。逐路径自取文件和 diff，复核分配的旧 finding。
 - 2B 在全部 2A 回执验真后执行 `review-packet --stage boundary`，按输出决定是否独立审查边界。
   核对所有 checks 与边界 findings 后才进入修复。
 - 覆盖冻结值与模型：
@@ -295,7 +296,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 已记载的当前行为以事实页为回归基线：与本次目标无关的行为变化按问题报告。
 - 每份任务均包含 `modules.md` 的 ignore 条款以及 lint 工具报告；体积上限按实现变更核对。
   - 本地、against 与交付 CI 均将实现变更与 sourceset 求交，再排除 module ignore。
-  - paths 与 diff 同步过滤；合流以冻结路径为准，其他未归属实现不进入强制覆盖；文档与交付材料不进 paths。
+  - controller 同步过滤 paths 与内部 diff；合流以冻结路径为准，其他未归属实现不进入强制覆盖；文档与交付材料不进 paths。
   - 读取 lint 报告，按 `sourceset` 核对全部适用 module 的 `size_limits`；各字段默认 1000/50/70，未归属文件用默认策略。
   - 单文件行数与触及 package 的完整同类成员数分别满足各配置；package 实现/测试不相加。
   - 源代码/package 超限按各触发配置的 `split_percent` 向下取整验收。

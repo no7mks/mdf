@@ -164,7 +164,7 @@ def test_read_only_packets_are_external_and_checked(python_exe, tmp_path):
     args = ('review-context', '--repo', str(repo), '--against', base, '--output-file')
     assert mdf(python_exe, *args, str(repo / 'context.json')).returncode
     summary = payload(mdf(python_exe, *args, str(out)))['result']
-    assert 'diff' not in summary and summary['mode'] == 'sharded'
+    assert 'diff' not in summary and summary['mode'] == 'standard' and summary['size']['reviewers'] == 1
     ctx = json.loads(out.read_text())
     command = ('review-packet', '--repo', str(repo), '--context-file', str(out), '--output-dir')
     assert mdf(python_exe, *command, str(repo / '.mdf/tmp/run')).returncode

@@ -39,7 +39,7 @@ def test_nothing_to_review_needs_no_reviewer(python_exe, tmp_path):
 
 
 @pytest.mark.parametrize("tracked", [False, True])
-def test_large_file_keeps_one_reviewer_with_hunks(python_exe, tmp_path, tracked):
+def test_large_file_keeps_one_reviewer_without_hunks(python_exe, tmp_path, tracked):
     _, work, _ = started(python_exe, tmp_path)
     (work / "src/big.py").write_text("".join(f"v{i} = {i}\n" for i in range(2300)))
     if tracked:
@@ -47,7 +47,7 @@ def test_large_file_keeps_one_reviewer_with_hunks(python_exe, tmp_path, tracked)
     result = prepare(python_exe, work)
     size = result["size"]
     assert size["lines"] == 2300 and size["reviewers"] == 1 and size["over_capacity"]
-    assert result["plan"]["slots"][0]["hunks"][0]["range"] == "@@ -0,0 +1,2300 @@"
+    assert result["plan"]["mode"] == "standard" and "hunks" not in result["plan"]["slots"][0]
 
 
 def baseline(python_exe, work):

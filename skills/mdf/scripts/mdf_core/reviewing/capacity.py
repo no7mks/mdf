@@ -62,7 +62,7 @@ def tree(repo, ref):
     return result
 
 
-def working_blob(repo, path, algorithm):
+def working_blob(repo, path, algorithm, save=None):
     file = repo / path
     if any(parent.is_symlink() for parent in file.parents if parent != repo and parent.is_relative_to(repo)):
         raise MDFError("工作区文件的父目录为符号链接", code="invalid_review_diff")
@@ -77,6 +77,8 @@ def working_blob(repo, path, algorithm):
     else:
         return None
     oid = hashlib.new(algorithm, f'blob {len(data)}\0'.encode() + data).hexdigest()
+    if save:
+        save(oid, data)
     return dict(mode=kind, type='blob', oid=oid, size=len(data))
 
 
@@ -92,8 +94,6 @@ def measure_changes(repo, left, head, paths, dirty=False):
             new = working_blob(repo, path, 'sha1' if len(head) == 40 else 'sha256')
         row.update(diff_bytes=len(patch.encode()), diff_sha256=hashlib.sha256(patch.encode()).hexdigest(),
                    before=before.get(path), after=new)
-        if metrics([row])['over_capacity']:
-            row['hunks'] = hunks(patch)
     return rows, patches, sorted(set(before) | set(after) | set(paths))
 
 

@@ -15,6 +15,10 @@ from test_sharded_ci import accept, finding, load, modules
 @pytest.mark.parametrize('jump', [False, True])
 def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jump):
     _, repo, ctx = ready_context(python_exe, tmp_path, monkeypatch)
+    ledger = repo / 'changes/unreleased/service-health/delivery.json'
+    data = json.loads(ledger.read_text())
+    data['roster'].update(reviewers=5, review_strategy='partition')
+    ledger.write_text(json.dumps(data))
     for i in range(101):
         (repo / f'src/many{i}.py').write_text('value = 1\n')
     commit(repo)
@@ -52,6 +56,7 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jum
     assert runner.run(args) == 0
     assert len(seen) == seen[0]['total_pages'] > 1
     report = json.loads((output / 'report.json').read_text())
+    assert len(report['reviewers']) == 5
     assert len(report['boundary_review']['checks']) == len(report['reviewers']) * 60
 
 

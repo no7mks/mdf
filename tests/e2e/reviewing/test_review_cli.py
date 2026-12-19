@@ -22,8 +22,8 @@ def test_standalone_cli_capacity_and_exact_move(tmp_path, python_exe):
         return json.loads(response)['result']['plan']
 
     plan = prepare([])
-    assert plan['mode'] == 'sharded' and plan['auto_switched']
-    assert [e['kind'] for e in plan['boundaries']] == ['cross_shard_move']
+    assert plan['mode'] == 'standard' and not plan['auto_switched'] and len(plan['slots']) == 1
+    assert plan['exact_moves'] == {'src/service.py': 'src/z.py'} and not plan['boundaries']
     waived = prepare(['--no-capacity-guard'])
     assert waived['mode'] == 'standard' and waived['capacity_waived'] and waived['size']['over_capacity']
     assert not waived['slots'][0]['within_capacity']
@@ -45,7 +45,8 @@ def test_detached_against_packet_does_not_authorize_hub(tmp_path, python_exe):
     saved = json.loads((run / 'plan.json').read_text())
     packet = json.loads((run / 'shard-r1.json').read_text())
     assert saved['left'] == base and saved['head'] == head and saved['delivery'] is None
-    assert packet['paths'] == ['src/service.py'] and '+detached_change = True' in packet['diff']
+    assert packet['paths'] == ['src/service.py'] and 'diff' not in packet and 'detached_change' not in str(packet)
+    assert '+detached_change = True' in git(repo, 'diff', packet['left'], packet['head'], '--', *packet['paths']).stdout
     assert packet['plan_sha256'] == json.loads(result.stdout)['result']['plan_sha256']
     payload = tmp_path / 'dispatch.json'
     payload.write_text(json.dumps(dict(run_dir=str(run), delivery_slug='demo', instance='one', round='first', instructions='只读审查',
@@ -53,6 +54,28 @@ def test_detached_against_packet_does_not_authorize_hub(tmp_path, python_exe):
     dispatch = subprocess.run([*cli, 'hub', 'dispatch', '--repo', str(repo), '--kind', 'code-review', '--slot', 'reviewer-1',
                                '--payload-file', str(payload), '--no-external'], text=True, capture_output=True)
     assert dispatch.returncode != 0 and json.loads(dispatch.stderr)['error'] == 'detached_head'
+
+
+def test_missing_fixed_blob_rejects_complete_receipt(tmp_path, python_exe):
+    from support_review import shard
+    repo = local_repo(tmp_path)
+    base = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / 'src/service.py').write_text('fixed = True\n')
+    commit(repo)
+    run = tmp_path / 'run'
+    cmd = [python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run)]
+    assert not mdf(*cmd, '--against', base).returncode
+    packet = json.loads((run / 'shard-r1.json').read_text())
+    row = shard(packet['slot'], packet['rules_sha256'])
+    (run / 'reports/r1.json').write_text(json.dumps(dict(row, packet_sha256=packet['packet_sha256'])))
+    oid = git(repo, 'rev-parse', packet['head'] + ':src/service.py').stdout.strip()
+    blob = repo / '.git/objects' / oid[:2] / oid[2:]
+    blob.rename(tmp_path / 'saved')
+    try:
+        assert mdf(*cmd, '--stage', 'boundary').returncode
+    finally:
+        (tmp_path / 'saved').rename(blob)
+    assert not mdf(*cmd, '--stage', 'boundary').returncode
 
 
 def test_review_overhead_propagates_git_failure(tmp_path, python_exe, monkeypatch):
