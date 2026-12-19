@@ -13,6 +13,7 @@ from mdf_core.foundation.paths import path_stays_in_repo, relative
 from mdf_core.foundation.semver import bump_kind, required_bump
 from mdf_core.foundation.textutil import stable_semver
 from mdf_core.foundation.yamlutil import read_frontmatter
+from mdf_core.inspection.validate_reconcile import accepts_release_bump
 
 
 def validate_changelog(repo: Path, findings: list[Finding], *, scan=None) -> None:
@@ -317,8 +318,7 @@ def validate_release_history(
         required = required_bump(
             previous_tuple, categories or {"none"}, breaking
         )
-        rank = {"patch": 1, "minor": 2, "major": 3}
-        if rank[actual_bump] < rank[required]:
+        if not accepts_release_bump(repo, release_metadata, version, actual_bump, required):
             add_finding(
                 findings,
                 "release.semver",
