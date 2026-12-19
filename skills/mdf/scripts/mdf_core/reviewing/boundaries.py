@@ -73,7 +73,7 @@ def pages(ctx, reviewers, submission=None):
     from .dispatch import budget
     base = dict(instructions='独立核对本页义务。按冻结版本自主查证，禁止写入、运行测试或读取其他报告。',
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
-                rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
+                rules=ctx['rules'], rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])
     digests = {r['slot_id']: r['handoff_digest'] for r in reviewers}
     base.update(plan_sha256=plan.get('plan_sha256'), submission_sha256=submission or digest(reviewers))

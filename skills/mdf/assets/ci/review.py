@@ -155,7 +155,7 @@ def run(args):
         batches = pages(ctx, reviewers)
         number = 1
         for i, page in enumerate(batches):
-            prompt = dispatch.boundary(page, number)
+            prompt = dispatch.boundary(page, number, index_dir=index_dir)
             row = call('boundary_review', page, prompt, f'boundary-{i+1}', MAX_BOUNDARY_BYTES)
             number = validate_page(ctx, row, page, number)
             boundary['executed'] = True

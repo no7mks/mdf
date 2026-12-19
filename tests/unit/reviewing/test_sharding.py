@@ -86,7 +86,7 @@ def test_boundary_pointer_budget():
     edges = [dict(kind='contract_change', slots=['r1'], contract='x.proto', source='X' * 2048, boundary_id=str(i)) for i in range(90)]
     plan = dict(mode='sharded', left='a', head='b', independent_boundary_ids=[e['boundary_id'] for e in edges], boundaries=edges,
                 slots=[dict(model='first')], assigned_previous_findings={'boundary': []}, round_number=1)
-    ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules_sha256='r', versions={'x.proto': [version('x.proto')]})
+    ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules={}, rules_sha256='r', versions={'x.proto': [version('x.proto')]})
     rows = [dict(slot_id='r1', handoff_digest=dict(boundary_hints=['api:1'], exported_changes=['api:3']))]
     batches = pages(ctx, rows)
     assert len(batches) >= 2 and all(serialized(p) <= MAX_BOUNDARY_BYTES and 'x' * 10000 not in str(p) for p in batches)
@@ -98,7 +98,7 @@ def test_many_hints_on_shared_edge_are_paged_without_loss():
     names = [f'r{i}' for i in range(1, 11)]
     edge = dict(boundary_id='b01-test', slots=names, kind='module_dependency', source='app', target='api')
     plan = dict(mode='sharded', independent_boundary_ids=['b01-test'], boundaries=[edge], slots=[dict(model=None)], assigned_previous_findings={'boundary': []}, round_number=2)
-    ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules_sha256='r', versions={})
+    ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules={}, rules_sha256='r', versions={})
     reports = [dict(slot_id=name, handoff_digest=dict(boundary_hints=['审' * 240] * 30, exported_changes=[])) for name in names]
     batches = pages(ctx, reports)
     assert len(batches) > 1 and all(serialized(p) <= MAX_BOUNDARY_BYTES for p in batches)

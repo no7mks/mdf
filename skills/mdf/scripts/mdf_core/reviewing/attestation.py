@@ -63,6 +63,7 @@ def cause(ctx, row, finding, slot):
     require(finding['path'] in own or anchors, '片外发现缺少本槽因果锚点')
     for anchor in anchors:
         if anchor['path']:
+            require(slot != 'boundary', '2B 只允许本页边或旧项 ID，path 必须为空且 comparison=0')
             require(not anchor['boundary_id'] and 0 < anchor['comparison'] <= len(own.get(anchor['path'], [])), '因果路径不属于本槽')
         else:
             require(anchor['comparison'] == 0 and anchor['boundary_id'] in ids, '因果边不属于本槽')
@@ -103,5 +104,5 @@ def checks(ctx, row, actual, expected):
         for ref in ids:
             require(ref in found, '边界发现不属于本回执')
             finding = found[ref]
-            require(finding['path'] in targets and (any(a['boundary_id'] == key for a in finding['anchors'])
-                    or finding['path'] in related), '检查与发现缺少关联')
+            require(finding['path'] in targets, '检查与发现缺少关联：locations 未包含所引 finding 的路径')
+            require(finding['path'] in related or any(a['boundary_id'] == key for a in finding['anchors']), '检查与发现缺少关联')

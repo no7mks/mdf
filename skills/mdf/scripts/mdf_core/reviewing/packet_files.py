@@ -116,6 +116,7 @@ def validate_page(ctx, row, page, number):
 def bind_boundary(ctx, page, raw, number):
     """主会话先验原始对象，仅为本地副本追加页绑定。"""
     number = validate_page(ctx, raw, page, number)
+    require(not raw['incomplete'], '边界审查尚未完成')
     bound = dict(raw, packet_sha256=page['packet_sha256'])
     if page['total_pages'] > 1:
         bound['page_index'] = page['page_index']

@@ -137,12 +137,17 @@ def validate_boundary(ctx, row, expected, assigned):
             continue
         text, body = check_row['evidence'], edge['interaction']
         paths, _ = members(plan, edge)
-        if paths:
-            refs = (body['left'], body['head'])
-            require(any(references_path(text, path, line=True) or any(references_path(text, ref + ':' + path) for ref in refs)
-                        for path in paths), '交互证据不属于当前组')
-        else:
+        if not paths:
             require('commit' in body and references_path(text, body['commit']), '须引用本组完整 merge OID')
+            continue
+        # verify_checks 已按冻结版本逐个校验定位。提供定位时，文字不能代替本组成员。
+        if check_row['locations']:
+            matched = any(point['path'] in paths for point in check_row['locations'])
+        else:
+            refs = (body['left'], body['head'])
+            matched = any(references_path(text, path, line=True) or any(references_path(text, ref + ':' + path) for ref in refs)
+                          for path in paths)
+        require(matched, '交互证据不属于当前组')
     require(not any(c['result'] == 'finding' for c in checks) or row['findings'], '边界缺少 finding')
     return findings(ctx, row, 'boundary', assigned)
 

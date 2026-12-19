@@ -18,7 +18,7 @@ def fixture(edges, assigned, indexes=None):
     plan = dict(independent_boundary_ids=[e['boundary_id'] for e in edges], boundaries=edges,
                 mode='standard', slots=[dict(model=None)], round_number=2, indexes=indexes or {},
                 assigned_previous_findings={'boundary': assigned}, plan_sha256=digest(edges))
-    return dict(review_plan=plan, review_base='a' * 40, review_head='b' * 40, policy_ref='b' * 40, versions={'src/new': [version('')]}, rules_sha256='r')
+    return dict(review_plan=plan, review_base='a' * 40, review_head='b' * 40, policy_ref='b' * 40, rules={}, versions={'src/new': [version('')]}, rules_sha256='r')
 
 
 def receipt(ctx, page):

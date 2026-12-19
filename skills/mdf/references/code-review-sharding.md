@@ -34,7 +34,8 @@
 - 分组在派发前固定。interaction.block 的 paths_sha256 定位本组 index-<digest>.json。
   - peers 按序指向对端块描述符清单，按同 module 或任一方向传递依赖核对。shared_sha256 定位共享路径。
   - 无关联对端时仍核对固定 modules、双方路径和依赖。历史组命中时沿用旧 ID 和当时的 Git 锚点。
-  - 交互证据须含本组精确路径加正行号，或完整固定 OID 加冒号与本组路径。仅无路径 merge 组可用组内完整 commit OID。
+  - 交互组的 locations 须含本组精确路径和冻结定位，不能用其他组或仅对端的地址替代。无需在正文重复已核实的定位。
+    无结构化定位时，证据须含本组完整 path:line 或固定完整 OID:path。无路径 merge 组必须引用组内完整 commit OID。
 
 ## 容量与派发
 
@@ -121,11 +122,11 @@ PY
   - shared_overlap 覆盖重叠归属。cross_shard_move 只接受两端 blob OID 完全相同的跨片移动。
   - integration_interaction 核对合流双方路径、共享改动、上游与未知 merge。
 - `boundary_required: false` 时填 executed=false、空数组。否则独立只读 reviewer 读取 boundary-packet.json。
-  - 契约仅传固定版本指针。按边和旧项分页。索引列出有序页指纹或其总摘要。
+  - 每页携带完整 rules，计入单页预算。契约用固定版本指针。按边和旧项分页，索引绑定有序页指纹。
   - 只有旧项的页仍须 executed=true、checks=[]。逐页精确覆盖 assigned_previous_findings。
   - native 每页另开隔离上下文，只交本页 boundary-<i>.json、授权索引、Git 锚点与下一个新 finding 序号。禁止注入前页结论。
   - 只允许核对边与 handoff 引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
-  - 核对接口契约、数据流转、错误传播与共享状态。每个 expected_boundary_ids 成员恰有一条 checks，证据含 path:line 或 ref。
+  - 核对接口契约、数据流转、错误传播与共享状态。每个 expected_boundary_ids 成员恰有一条 checks，按[回执协议](reviewer-protocol.md#每槽回执)定位。
     动态条目使用 `hint:rN:0`、`export:rN:0` 起的索引。result 为 ok、finding 或 not_applicable。
 - 原生 2B 只交符合 boundary_review 的纯对象，不传 packet_sha256 或 page_index。主 Agent 兜底须在回执和终稿标记 `independence_degraded: true`。
   - 主会话保留原件，用 packet_files.bind_boundary(ctx, page, raw, number) 验真，取本地副本及下一序号。

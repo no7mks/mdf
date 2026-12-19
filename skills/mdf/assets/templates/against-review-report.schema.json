@@ -51,6 +51,7 @@
         "location_kind": {"type": "string", "enum": ["text", "metadata"]},
         "attributes": {"type": "string"},
         "anchors": {
+          "description": "锚点二选一。路径用本槽 path 和正 comparison，boundary_id 留空。边用 boundary_id，path 留空且 comparison=0。2B 只用本页边或旧项 ID。",
           "type": "array",
           "items": {
             "type": "object",
@@ -175,7 +176,11 @@
         "result": {"type": "string", "enum": ["ok", "finding", "not_applicable"]},
         "evidence": {"type": "string"},
         "finding_ids": {"type": "array", "items": {"type": "string"}},
-        "locations": {"type": "array", "items": {"$ref": "#/$defs/location"}}
+        "locations": {
+          "description": "核对分配的边和每个 finding_ids 所引发现的实际路径。交互组须定位本组成员。",
+          "type": "array",
+          "items": {"$ref": "#/$defs/location"}
+        }
       },
       "required": ["boundary_id", "result", "evidence", "finding_ids", "locations"],
       "additionalProperties": false

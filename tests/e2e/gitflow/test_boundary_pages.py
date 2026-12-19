@@ -27,12 +27,16 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jum
 
     def invoke(repo, backend, prompt, body, schema, prefix):
         if 'slot' in body:
+            assert 'boundary_hints' in prompt and '跨片' in prompt
             row = shard(body)
             for name in row['handoff_digest']:
                 row['handoff_digest'][name] = [f'src/many{i}.py:1 ' + '核对' * 100 for i in range(30)]
             return row
         if 'boundaries' in body:
             assert serialized(body) <= MAX_BOUNDARY_BYTES
+            assert body['rules'] == frozen['rules']
+            assert all(key in body['rules']['mdf'] for key in ('P0 为', 'P1 为', 'boundary_hints', 'comparison=0', 'incomplete'))
+            assert 'packet.rules' in prompt and 'finding_ids' in prompt
             assert not {'checks', 'reviewers', 'findings', 'previous_report'} & body.keys()
             assert body['page_index'] == len(seen) + 1
             seen.append(body)
