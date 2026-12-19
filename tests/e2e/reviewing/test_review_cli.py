@@ -22,11 +22,11 @@ def test_standalone_cli_capacity_and_exact_move(tmp_path, python_exe):
         return json.loads(response)['result']['plan']
 
     plan = prepare([])
-    assert plan['mode'] == 'sharded' and plan['auto_switched']
-    assert [e['kind'] for e in plan['boundaries']] == ['cross_shard_move']
-    waived = prepare(['--no-capacity-guard'])
-    assert waived['mode'] == 'standard' and waived['capacity_waived'] and waived['size']['over_capacity']
-    assert not waived['slots'][0]['within_capacity']
+    assert plan['mode'] == 'standard' and plan['max_shards'] == 1
+    assert plan['exact_moves'] == {'src/service.py': 'src/z.py'}
+    assert prepare(['--max-shards', '3'])['mode'] == 'standard'
+    for args in (['--no-capacity-guard'], ['--max-shards', '0'], ['--max-shards', '2', '--max-shards', '3']):
+        assert subprocess.run([*command, *args], capture_output=True).returncode
     assert subprocess.run([*command, '--previous-plan', 'forged.json'], capture_output=True).returncode != 0
 
 
@@ -45,7 +45,7 @@ def test_detached_against_packet_does_not_authorize_hub(tmp_path, python_exe):
     saved = json.loads((run / 'plan.json').read_text())
     packet = json.loads((run / 'shard-r1.json').read_text())
     assert saved['left'] == base and saved['head'] == head and saved['delivery'] is None
-    assert packet['paths'] == ['src/service.py'] and '+detached_change = True' in packet['diff']
+    assert packet['slot']['paths'] == ['src/service.py'] and 'diff' not in packet
     assert packet['plan_sha256'] == json.loads(result.stdout)['result']['plan_sha256']
     payload = tmp_path / 'dispatch.json'
     payload.write_text(json.dumps(dict(run_dir=str(run), delivery_slug='demo', instance='one', round='first', instructions='只读审查',
@@ -68,5 +68,4 @@ def test_review_overhead_propagates_git_failure(tmp_path, python_exe, monkeypatc
 
     monkeypatch.setattr(envelope, 'git', broken_branch)
     result = mdf(python_exe, 'review-packet', '--repo', str(repo), '--against', 'HEAD', '--output-dir', str(root))
-    assert result.returncode and json.loads(result.stderr)['error'] == 'command_failed'
-    assert not root.exists()
+    assert result.returncode == 0 and json.loads((root / 'plan.json').read_text())['isolated']

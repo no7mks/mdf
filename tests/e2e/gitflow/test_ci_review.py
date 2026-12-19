@@ -51,12 +51,14 @@ def test_policy_rule_is_read_from_target_not_changed_source(python_exe, tmp_path
     assert result['rules_sha256'] == context['rules_sha256']
 
 
-@pytest.mark.parametrize('cursor', [False, True])
-def test_report_checker_accepts_both_cli_outputs(python_exe, tmp_path, monkeypatch, cursor):
+@pytest.mark.parametrize('envelope', ['plain', 'omitted', 'false'])
+def test_report_checker_accepts_offline_outputs(python_exe, tmp_path, monkeypatch, envelope):
     _, _, context = ready_context(python_exe, tmp_path, monkeypatch)
     report = passing(context)
-    if cursor:
-        report = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(report)}
+    if envelope != 'plain':
+        report = {'type': 'result', 'subtype': 'success', 'result': json.dumps(report)}
+        if envelope == 'false':
+            report['is_error'] = False
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))
     output.write_text(json.dumps(report))
@@ -85,7 +87,8 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
     templates = report['reviewers']
 
     def check(first, second):
-        report['reviewers'] = [{**templates[0], 'id': 'r1', 'paths': first}, {**templates[1], 'id': 'r2', 'paths': second}]
+        items = {i['layer_checks'][0]['location']['path']: i for row in templates for i in row['reviewed']}
+        report['reviewers'] = [dict(row, reviewed=[items[p] for p in paths]) for row, paths in zip(templates, (first, second))]
         output.write_text(json.dumps(report))
         return mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output))
 
@@ -111,8 +114,8 @@ def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeyp
     elif damage == 'incomplete':
         report['incomplete'] = ['未核实']
     else:
-        report['reviewers'][0]['findings'] = [{'id': 'r1-r1-f1', 'path': 'src/service.py', 'line': 1, 'priority': 1,
-            'trigger': '并发调用', 'impact': '数据损坏', 'evidence': '具体代码位置'}]
+        from support_review import issue
+        report['reviewers'][0]['findings'] = [issue(context, 'r1-r1-f1', 'src/service.py')]
         if damage == 'reproduction':
             report['adjudications'] = [{'id': 'r1-r1-f1', 'decision': 'accepted', 'reason': '待复现',
                 'evidence': ['src/service.py:1'], 'needs_reproduction': True}]
@@ -141,9 +144,9 @@ def test_diverged_target_is_context_not_source_deletion(python_exe, tmp_path, mo
     assert ctx['review_head'] == source and ctx['policy_ref'] == target
     assert ctx['merge_base'] == original['policy_ref']
     assert 'src/source-only.py' in ctx['paths'] and 'src/target-only.py' not in ctx['paths']
-    assert 'src/target-only.py' not in ctx['diff']
+    assert 'diff' not in ctx
     assert ctx['target_paths'] == ['src/target-only.py']
-    assert '+target_only = True' in ctx['target_diff']
+    assert 'target_diff' not in ctx
     if explicit:
         assert ctx['review_base'] == ctx['merge_base'] and ctx['scope'] == 'merge'
     from mdf_core.reviewing.report import validate

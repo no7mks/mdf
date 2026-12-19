@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import read_json
+from .reviewer_cli import read_json
 from .boundaries import obligations
 from .context import fingerprint, rules_fingerprint
 from .schema import check
@@ -25,7 +25,7 @@ def schema(against=False, part=None):
     if not part:
         return root
     definitions = root['$defs']
-    return {**definitions[part], '$defs': {k: definitions[k] for k in ('finding', 'adjudication') if k in definitions}}
+    return {**definitions[part], '$defs': {k: v for k, v in definitions.items() if k not in ('round_report', 'owner_adjudication', 'reviewer', 'boundary_review')}}
 
 
 def empty_boundary(ctx):
@@ -53,30 +53,52 @@ def references_path(evidence, path, *, line=False, prose=False):
 
 
 def findings(ctx, row, slot, assigned):
+    from .attestation import location, cause
     old = {f['id']: f for f in assigned}
     prior = row.get('previous_findings', [])
     require(len(prior) == len(old) and {f['id'] for f in prior} == set(old), '上轮问题复核表不完整或路由错误')
     reopened = set()
     for item in prior:
         key, evidence = item['id'], item['evidence']
+        for point in item['locations']:
+            location(ctx, point)
+        require(evidence.strip(), '旧项缺少处置证据')
         if item['state'] == 'reopened':
             reopened.add(key)
             require(evidence.strip(), '重新打开需要证据')
         else:
-            require(anchored(evidence), '关闭旧问题需要定位证据')
+            require(item['locations'], '关闭旧问题需要定位证据')
+            if item['state'] == 'resolved' and not old[key]['untouched_path']:
+                # 已核验的位置无需在正文重复，但单独声明未核实不能作为修复证据。
+                require(not re.fullmatch(r'(?:尚未|未能|未|无法|不能)(?:定位|查证|核实|验证)[。.!！]?', evidence.strip()), '旧项缺少修复证据')
+            else:
+                require(anchored(evidence) or any(x['location_kind'] == 'metadata' for x in item['locations']), '关闭旧问题需要定位证据')
             if item['state'] == 'resolved' and old[key]['untouched_path']:
                 plan = ctx['review_plan']
                 changed = ctx['paths']
                 if 'classification' in plan:
                     changed = [item['path'] for item in plan['classification']['paths'] if item['kind'] == 'changed']
-                paths = (*changed, *plan.get('contract_changes', ()))
-                require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
+                paths = set(changed).union(plan.get('contract_changes', ()))
+                anchors = old[key].get('anchors', [])
+                if anchors:
+                    from .attestation import edge_paths
+                    related = {a['path'] for a in anchors if a['path']}
+                    ids = {a['boundary_id'] for a in anchors if a['boundary_id']}
+                    for edge in plan.get('boundaries', []):
+                        if edge['boundary_id'] in ids:
+                            related.update(edge_paths(edge))
+                    if related:
+                        paths.intersection_update(related | {plan.get('exact_moves', {}).get(p) for p in related})
+                require(any(x['path'] in paths and (x['location_kind'] == 'metadata' or references_path(evidence, x['path'], line=True, prose=True))
+                            for x in item['locations']),
                         'untouched_path 解决证据须引用本轮路径')
     number = ctx['review_plan']['round_number']
     seen = set()
     for finding in row['findings']:
         for field in ('id', 'path', 'trigger', 'impact', 'evidence'):
             require(finding[field].strip(), f'finding 需要 {field}')
+        location(ctx, finding)
+        cause(ctx, row, finding, slot)
         key = finding['id']
         require(key not in seen, 'finding id 重复')
         seen.add(key)
@@ -94,7 +116,9 @@ def validate_slot(ctx, slot, row):
     key = slot['slot_id']
     require(row['slot_id'] == key and row.get('id', key) == key and row['shard_id'] == slot['shard_id'], '分片槽位不符')
     require(row['rules_sha256'] == ctx['rules_sha256'], 'reviewer rule 指纹不符')
-    require(sorted(row['paths']) == sorted(slot['paths']), '分片路径与派发不符')
+    from .attestation import coverage, checks
+    coverage(ctx, slot, row)
+    checks(ctx, row, row['boundary_checks'], slot['assigned_boundary_ids'])
     for values in row['handoff_digest'].values():
         require(len(values) <= 30 and all(x.strip() and len(x) <= 240 for x in values), 'handoff_digest 超限或空白')
     return findings(ctx, row, key, ctx['review_plan']['assigned_previous_findings'][key])
@@ -107,8 +131,8 @@ def validate_boundary(ctx, row, expected, assigned):
     if not expected and not assigned:
         require(row == empty_boundary(ctx), '未触发边界不得填报')
     checks = row['checks']
-    require(sorted(c['boundary_id'] for c in checks) == sorted(expected), '边界 checks 缺项或重复')
-    require(all(anchored(c['evidence']) for c in checks), '边界检查需要定位证据')
+    from .attestation import checks as verify_checks
+    verify_checks(ctx, row, checks, expected)
     from .interaction import members
     plan = ctx['review_plan']
     groups = {edge['boundary_id']: edge for edge in plan.get('boundaries', []) if 'interaction' in edge}
@@ -118,12 +142,17 @@ def validate_boundary(ctx, row, expected, assigned):
             continue
         text, body = check_row['evidence'], edge['interaction']
         paths, _ = members(plan, edge)
-        if paths:
-            refs = (body['left'], body['head'])
-            require(any(references_path(text, path, line=True) or any(references_path(text, ref + ':' + path) for ref in refs)
-                        for path in paths), '交互证据不属于当前组')
-        else:
+        if not paths:
             require('commit' in body and references_path(text, body['commit']), '须引用本组完整 merge OID')
+            continue
+        # verify_checks 已按冻结版本逐个校验定位。提供定位时，文字不能代替本组成员。
+        if check_row['locations']:
+            matched = any(point['path'] in paths for point in check_row['locations'])
+        else:
+            refs = (body['left'], body['head'])
+            matched = any(references_path(text, path, line=True) or any(references_path(text, ref + ':' + path) for ref in refs)
+                          for path in paths)
+        require(matched, '交互证据不属于当前组')
     require(not any(c['result'] == 'finding' for c in checks) or row['findings'], '边界缺少 finding')
     return findings(ctx, row, 'boundary', assigned)
 
@@ -133,6 +162,12 @@ def receipts(ctx, reviewers, boundary):
     slots = plan['slots']
     require(len(slots) == len(reviewers), '独立报告份数与 plan 不符')
     direct = [p for s in slots for p in s['paths']]
+    if plan['mode'] == 'sharded':
+        require(len(slots) >= 2 and all(s['paths'] for s in slots) and len(set(direct)) == len(direct), '分片必须非空且互斥')
+    elif plan['mode'] == 'standard':
+        require(slots and all(s['paths'] == slots[0]['paths'] for s in slots), '副本必须独立全覆盖')
+    else:
+        require(not slots and not ctx['paths'], 'skip 不能包含审查范围')
     references = []
     if 'classification' in plan:
         groups = plan['classification']['reference_groups']
@@ -178,7 +213,7 @@ def validate(context, report):
         require(context[key] == report[key], f'报告 {key} 与本轮不符')
     reviewers, boundary = report['reviewers'], report['boundary_review']
     found, reopened = receipts(context, reviewers, boundary)
-    pending = bool(context['incomplete'] or report['incomplete'] or any(r['incomplete'] for r in [*reviewers, boundary]))
+    pending = bool(context['incomplete'] or report['incomplete'] or any(r['incomplete'] or r.get('unreviewed') for r in [*reviewers, boundary]))
     accepted, adjudicated = set(), set()
     for item in report['adjudications']:
         key = item['id']
@@ -204,11 +239,13 @@ def command_report_check(args):
     context = read_json(Path(args.context_file))
     report = read_json(Path(args.report_file))
     if report.get("type") == "result":
-        require(not report.get("is_error") and report.get("subtype") == "success", "Cursor CLI 执行失败")
+        require(report.get("subtype") == "success" and report.get("is_error", False) is False
+                and isinstance(report.get("result"), str), "离线 result envelope 无效")
         try:
-            report = json.loads(report["result"])
+            from .reviewer_cli import unique
+            report = json.loads(report["result"], object_pairs_hook=unique)
         except (KeyError, TypeError, ValueError) as exc:
-            raise MDFError("Cursor result 不是完整 JSON 报告", code="invalid_review_report") from exc
+            raise MDFError("result 不是完整 JSON 报告", code="invalid_review_report") from exc
     require(isinstance(report, dict), "报告必须是 JSON object")
     result = validate(context, report)
     emit({"ok": True, "result": result, "report": report})

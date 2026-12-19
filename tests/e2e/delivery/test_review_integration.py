@@ -11,7 +11,7 @@ from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_hub import hub, ids, invoke, report, sha
 from test_incremental_plan import started, merge
-from test_review_packets import save, read, answer, boundary, stage, record
+from test_review_packets import from_packet, adjudicate, save, read, answer, boundary, stage, record
 
 
 def packet(exe, repo, root, *opts):
@@ -127,8 +127,8 @@ def test_real_fork_and_hub(python_exe, tmp_path, monkeypatch, changed, restored)
     actual = read(run / 'plan.json')['plan']
     assert actual['classification']['counts'] == dict(changed=changed, required_zero=0, reference=restored)
     assert actual['history_verified'] and actual['size']['files'] == changed + restored
-    assert actual['size']['text_files'] == changed and len(actual['slots']) == (2 if changed == 26 else 1)
-    assert actual['over_capacity_dimensions'] == (['text_files'] if changed == 26 else [])
+    assert actual['size']['text_files'] == changed and len(actual['slots']) == 1
+    assert actual['mode'] == 'standard'
     assert not (changed == 0 and actual['slots'][0]['paths'])
     if restored == 25:
         git(other, 'update-ref', 'refs/remotes/origin/develop', sha(repo))
@@ -149,12 +149,15 @@ def finish_pages(exe, repo, run, *, finding=False):
     for file in run.glob('shard-*.json'):
         row = answer(read(file))
         if finding and row['slot_id'] == 'r1':
-            row['findings'] = [dict(id=f"r{read(file)['round_number']}-r1-f1", priority=2, path=row['paths'][0],
-                                    line=1, trigger='输入', impact='错误', evidence=row['paths'][0] + ':1')]
+            packet_data = read(file)
+            key = f"r{packet_data['round_number']}-r1-f1"
+            row['findings'] = [from_packet(packet_data, key, packet_data['slot']['paths'][0])]
         save(run / 'reports' / (row['slot_id'] + '.json'), row)
     if payload(stage(exe, repo, run))['result']['boundary_required']:
         page = read(run / 'boundary-packet.json')
         save(run / 'reports/boundary.json', respond(page))
+    if finding:
+        adjudicate(exe, repo, run, key)
 
 
 def test_pre_left_nested_history_and_git_attributes(python_exe, tmp_path, monkeypatch):
@@ -240,7 +243,7 @@ def test_strict_snapshot_and_index(python_exe, tmp_path):
     save(tmp_path / 'review.json', plan['review'])
     payload(packet(exe, repo, run, *opts))
     actual = read(run / 'plan.json')['plan']
-    assert actual['classification']['counts']['required_zero'] == 26 and len(actual['slots']) == 2
+    assert actual['classification']['counts']['required_zero'] == 26 and len(actual['slots']) == 1
     finish_pages(exe, repo, run)
     index = next(f for f in run.glob('index-*.json') if len(read(f)['items']) > 1)
     original = read(index)
@@ -298,7 +301,7 @@ def test_multipage_external_worker_and_replay(python_exe, tmp_path, monkeypatch)
     for file in run.glob('shard-*.json'):
         row = answer(read(file))
         for name in row['handoff_digest']:
-            row['handoff_digest'][name] = [f'src/new{i}.py:1 ' + '证据' * 110 for i in range(30)]
+            row['handoff_digest'][name] = [f'src/new{i}.py:1 ' + '\x01' * 220 for i in range(30)]
         save(run / 'reports' / (row['id'] + '.json'), row)
     size = payload(stage(exe, repo, run))['result']['pages']
     assert size > 1
@@ -423,7 +426,7 @@ def test_atomic_binding_and_pointer_loss(python_exe, tmp_path, monkeypatch):
     save(pointer, value)
 
     def fail_last(file, body):
-        if file.name == 'shard-r2.json':
+        if file.name == 'shard-r1.json':
             raise MDFError('注入末片写失败', code='fault')
         write(file, body)
 
@@ -587,7 +590,7 @@ def test_pre_left_binary_attribute_and_special_file(python_exe, tmp_path):
     assert plan['classification']['counts'] == dict(changed=1, required_zero=4, reference=1)
     assert plan['classification']['reference_groups'][0]['paths'] == ['src/text.py']
     assert plan['size']['text_files'] == 3
-    assert {b['path'] for b in plan['slots'][0]['binary']} == {'src/nul.py', 'src/attr.py'}
+    assert set(plan['slots'][0]['binary']) == {'src/nul.py', 'src/attr.py'}
     finish_pages(exe, repo, run)
     assert payload(verify(exe, repo, run))['result']['valid']
 
@@ -604,8 +607,8 @@ def test_record_without_run_or_failed_record_cannot_authorize(python_exe, tmp_pa
     assert read(pointer) == original
     (repo / 'src/more.py').write_text('more\n')
     commit(repo)
-    assert payload(mdf(exe, 'review-record', '--repo', str(repo), '--against', original['head'], '--head', sha(repo)))['result']['recorded']
-    assert not pointer.exists()
+    assert not payload(mdf(exe, 'review-record', '--repo', str(repo), '--against', original['head'], '--head', sha(repo)))['result']['recorded']
+    assert read(pointer) == original
 
 
 def test_completion_requires_actual_files_and_bound_state(python_exe, tmp_path):
@@ -642,7 +645,7 @@ def test_continuous_repairs_and_plan_identity(python_exe, tmp_path):
     incoming(other, 1, 1)
     plan, opts = integrate(exe, repo, tmp_path)
     run = full / 'next'
-    request = dict(against=plan['base'], frozen=plan['review'], single=True, force=False, waive=False, initial_base=None)
+    request = dict(against=plan['base'], frozen=plan['review'], single=True, force=False, initial_base=None)
     _, before = prepare_run(repo, run, request)
     assert not run.exists()
     payload(packet(exe, repo, run, *opts))
@@ -707,7 +710,10 @@ def test_material_tail_after_other_worktree_advances_clear(python_exe, tmp_path,
         # 另一实例在派发后更新 clear，已绑定的合流仍按原始端点续办。
         (peer / 'src/peer.py').write_text('updated\n')
         commit(peer)
-        assert payload(mdf(exe, 'review-record', '--repo', str(peer), '--against', data['start_commit'], '--head', sha(peer)))['result']['recorded']
+        peer_run = tmp_path / 'peer-second-run'
+        payload(packet(exe, peer, peer_run, '--force'))
+        finish_pages(exe, peer, peer_run)
+        assert payload(record(exe, peer, peer_run))['result']['recorded']
         assert load(repo, 'code_review') == sha(peer)
         assert payload(packet(exe, repo, run, *opts))['result']['plan_sha256'] == plan['plan_sha256']
         finish_pages(exe, repo, run)

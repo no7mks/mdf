@@ -125,7 +125,7 @@
    左端点 tip、完整或缩写 SHA）。本条仅约束审查正文；父 PR 返工备注单列保留恢复所需 SHA。
 4. 进行中带 tip 的段落不得留在终稿；分报告已合并后不再作为核对对象。
 5. 提交终稿；有账本时将 `objectives.md` 的 code-review 项改为 `[x]` 并提交。
-   - 完整交付提交后调用 `review-record --repo <repo> --against <本轮左端点> --head <最终 HEAD> --run-dir <run>`。
+   - 完整交付的 standard、replicate 和 sharded 均须保留完整 run。提交后调用 `review-record --repo <repo> --against <本轮左端点> --head <最终 HEAD> --run-dir <run>`。
      首次 release 另传 `--initial-base <已确认基线>`。按[分片覆盖门](code-review-sharding.md)核验，局部轮不推进 clear。
    - 必须核验 `result.recorded` 为 `true`，不得仅凭退出码 0 或 `ok: true` 视作完成；为 `false` 时按 `reason` 诊断报告，不误记完成，也不得删改 clear 状态绕过。
    - 跳过、只读或 dirty 轮保持原 clear commit；clean 轮有阻断项时，以本轮固定 HEAD 传 `--failed` 使同内容旧 clear 失效。
@@ -135,7 +135,7 @@
 - ❌ 不运行 `delivery record --stage code-review`；不以 gate 文件为进度。
 - 语义审查由 Agent 负责；CLI 不推理各份结论。
 - 首轮未写清已采纳/未解决问题清单时，第二轮不得增量，停止并要求补记录。
-- 主链 verify 修绿改了代码：内部委托本 intent 做容量保护下的增量审查，完成后返回 verify；范围与复跑规则见 verify。
+- 主链 verify 修绿改了代码：内部委托本 intent 做单人增量审查，完成后返回 verify；范围与复跑规则见 verify。
 - 勾选后又改实现/测试/验证配置：终稿作废，重新进入本 intent（增量或首轮），再出新终稿。
 
 close-out 核对：

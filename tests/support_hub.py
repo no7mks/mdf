@@ -38,8 +38,11 @@ def replicated(tmp_path):
 def inputs(repo, *, kind="code-review", **changes):
     data = dict(instance="run1", round="first", instructions="检查本槽实现", delivery_slug="service-health")
     if kind.startswith("code-review"):
-        root = repo.parent / "run"
+        from mdf_core.hub.envelope import snapshot
+        root = repo.parent / ("run-" + snapshot(repo)[:12] + ("-single" if changes.get("single_incremental") else ""))
         opts = [] if (repo / "changes/unreleased/service-health/delivery.json").exists() else ["--against", sha(repo)]
+        if opts:
+            changes["single_incremental"] = True
         if changes.get("single_incremental"):
             opts.append("--single-incremental")
         from contextlib import redirect_stdout

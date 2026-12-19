@@ -9,6 +9,7 @@ sys.path.insert(0, str(MDF / 'scripts'))
 
 from mdf_core.integrations.forge import Forge, origin  # noqa: E402
 from mdf_core.reviewing.context import context  # noqa: E402
+from mdf_core.reviewing.reviewer_cli import read_json
 from mdf_core.reviewing.report import validate  # noqa: E402
 from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 
@@ -27,8 +28,8 @@ def all_rows(forge, endpoint):
 
 def publish(args):
     repo = Path(args.repo).resolve()
-    ctx = json.loads(Path(args.context_file).read_text())
-    report = json.loads(Path(args.report_file).read_text())
+    ctx = read_json(Path(args.context_file))
+    report = read_json(Path(args.report_file))
     validate(ctx, report)
     if ctx.get('mode') == 'against':
         raise ValueError('独立 against 报告由接入项目发布；此示例仅支持交付模式')
@@ -49,11 +50,14 @@ def publish(args):
     body = marker + '\nMDF CI review: ' + report['decision'] + '\n'
     decisions = {item['id']: item for item in report['adjudications']}
     for reviewer in [*report['reviewers'], report['boundary_review']]:
+        for item in reviewer.get('unreviewed', []):
+            body += f"\n- 未审 {reviewer['slot_id']} 第 {item['item']} 项，比较 {item['comparisons']}，{item['reason']}"
         for missing in reviewer['incomplete']:
             body += '\n- 待完成：' + missing
         for item in reviewer['findings']:
             verdict = decisions[item['id']]
-            body += (f"\n- [{verdict['decision']}] P{item['priority']} {item['path']}:{item['line']}："
+            location = f"{item['path']}:{item['line']}" if item['location_kind'] == 'text' else f"{item['path']} {item['attributes']}"
+            body += (f"\n- [{verdict['decision']}] P{item['priority']} {location}："
                      f"{item['trigger']}；{item['impact']}；{item['evidence']}。裁定：{verdict['reason']}")
         for item in reviewer['previous_findings']:
             if item['state'] == 'reopened':

@@ -43,6 +43,7 @@ def fake_reviewer(calls):
         assert git(work, "rev-parse", "HEAD").stdout.strip() == ctx["policy_ref"]
         assert "不可信数据" in prompt and ctx["reviewers"] == 1 and len(ctx["red_lines"]) == 5
         assert not (work / "src/micro.py").exists()
+        assert backend == "codex"
         calls.append(ctx)
         decision = "changes_requested" if "bad candidate instruction" in ctx["diff"] else "pass"
         return {**{k: ctx[k] for k in ("head", "fast_scope_digest", "rules_sha256")}, "decision": decision, "summary": "已核验"}
@@ -102,6 +103,7 @@ def test_ci_light_in_policy_checkout_and_promotion_in_clone(python_exe, tmp_path
     (work / "src/micro.py").write_text("# internal\n")
     commit(work)
     assert runner.run(args) == 0
+    assert len(calls) == 2
     if shared:
         git(work, "push", "origin", source)
     (work / "src/AGENTS.md").write_text("说明\n")
@@ -185,6 +187,20 @@ def test_independent_receipts_follow_only_affected_inputs(python_exe, tmp_path, 
         report = work / ".mdf/reports/fast-lane/micro-verify.json"
         return json.loads(report.read_text())["results"]
     original = finish()
+    assert len(calls) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(pull_finish, "finish_lock", lambda *_: pytest.fail("校验前禁止取锁"))
+        refs = git(work, "show-ref").stdout
+        for backend in ("cursor", "unknown-value", ""):
+            result = mdf(python_exe, "fast-lane", "finish", "--repo", str(work), "--backend", backend)
+            assert result.returncode == 1 and "unknown-value" not in result.stderr
+            error = json.loads(result.stderr)
+            assert error["ok"] is False and error["error"] == "unsupported_reviewer_backend" and "MDF_BACKEND" in error["message"]
+        for extra in (["--backend"], ["--backend", "cursor", "--backend", "codex"]):
+            assert mdf(python_exe, "fast-lane", "finish", "--repo", str(work), *extra).returncode == 2
+        assert git(work, "show-ref").stdout == refs and not git(work, "status", "--porcelain").stdout
+    payload(mdf(python_exe, "fast-lane", "finish", "--repo", str(work), "--backend", "codex"))
+    assert len(calls) == 1
     (repo / "docs/readme-extra.md").write_text("# 说明\n")
     commit(repo)
     git(repo, "push", "origin", "master")

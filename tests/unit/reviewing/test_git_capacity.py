@@ -33,7 +33,7 @@ def test_dirty_mixed_layers_and_metadata(tmp_path):
     path.write_text('rebuilt = True\n')
     patch = dirty_selected_diff(repo, left, ['src/service.py'])
     assert 'deleted file mode' in patch and '+rebuilt' in patch and 'src/link' not in patch
-    ctx = local(repo, left)
+    ctx = local(repo, left, single=True)
     packet = shard_packet(repo, ctx, ctx['review_plan']['slots'][0])
     assert any(m['path'] == 'src/empty.py' for m in packet['measurement']['files'])
 
@@ -58,7 +58,7 @@ def test_directory_swap_mode_move_and_large_pathspec(tmp_path):
     rows, patches, _ = measure_changes(repo, left, 'HEAD', ['src/service.py'])
     assert 'old mode' in patches['src/service.py'] and rows['src/service.py']['added'] == 0
     (path / 'y').rename(repo / 'src/moved')
-    assert local(repo, 'HEAD')['review_plan']['exact_moves'] == {'src/x/y': 'src/moved'}
+    assert local(repo, 'HEAD', single=True)['review_plan']['exact_moves'] == {'src/x/y': 'src/moved'}
 
 
 def test_fixed_measurement_and_200_binary_files(tmp_path):
@@ -70,8 +70,8 @@ def test_fixed_measurement_and_200_binary_files(tmp_path):
     ctx = local(repo, base)
     slot, = ctx['review_plan']['slots']
     assert len(slot['binary']) == 200 and slot['text_files'] == 0
-    assert all(item['after']['oid'] and item['after']['size'] >= 2 for item in slot['binary'])
-    assert len(shard_packet(repo, ctx, slot)['paths']) == 200
+    assert all(item['after']['oid'] and item['after']['size'] >= 2 for entry in slot['items'] for item in entry['comparisons'])
+    assert len(shard_packet(repo, ctx, slot)['slot']['paths']) == 200
     (repo / 'src/add.py').write_text('v=0\n')
     commit(repo)
     source = git(repo, 'rev-parse', 'HEAD').stdout.strip()
@@ -95,7 +95,7 @@ def test_conflict_index_rejected(tmp_path):
     from mdf_core.reviewing.worktree import git as probe
     assert probe(repo, 'merge', '--no-ff', 'topic', check=False).returncode
     with pytest.raises(MDFError, match='冲突 index'):
-        local(repo, 'HEAD')
+        local(repo, 'HEAD', single=True)
 
 
 def test_dirty_head_ref_and_symlink_repo_root(tmp_path):
@@ -116,11 +116,12 @@ def test_local_shard_reserves_hub_wrapper(tmp_path):
     from mdf_core.hub.envelope import HUB_WRAPPER_BYTES, snapshot
     from mdf_core.reviewing.capacity import MAX_PACKET_BYTES, serialized
     repo = local_repo(tmp_path)
-    ctx = local(repo, 'HEAD', force=True)
+    ctx = local(repo, 'HEAD', single=True, force=True)
     ctx['snapshot_digest'] = snapshot(repo)
     slot, = ctx['review_plan']['slots']
     ctx['rules']['project'] = ''
-    limit = MAX_PACKET_BYTES - HUB_WRAPPER_BYTES
+    ctx['hub_overhead'] = {'r1': 8192}
+    limit = MAX_PACKET_BYTES - 8192
     ctx['rules']['project'] = 'x' * (limit - serialized(shard_packet(repo, ctx, slot)))
     assert serialized(shard_packet(repo, ctx, slot)) == limit
     ctx['rules']['project'] += 'x'
@@ -153,3 +154,46 @@ def test_review_measurement_reads_only_slot_blobs_in_one_batch(tmp_path, monkeyp
     report = measure_code.measure(repo, paths, ref=ref, policy_ref=ref, review=True)
     assert calls == [(['cat-file', '--batch'], sorted(expected))] and len(expected) == 2
     assert {r['path']: r['value'] for r in report['files']} == dict(zip(paths, [2, 2, 1]))
+
+
+def test_clean_deletion_metadata_and_cross_shard_cause(tmp_path):
+    from mdf_core.reviewing.context import context
+    from mdf_core.reviewing.report import validate
+    from support_review import issue, passing
+    repo = local_repo(tmp_path)
+    for path in ('src/remove.py', 'src/helper.py', 'src/mode.py'):
+        (repo / path).write_text('value = 1\n')
+    commit(repo)
+    base = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / 'src/remove.py').unlink()
+    (repo / 'src/mode.py').chmod(0o755)
+    (repo / 'src/bin.py').write_bytes(b'\x00data')
+    (repo / 'src/link').symlink_to('helper.py')
+    (repo / 'src/empty.py').touch()
+    (repo / 'src/other').mkdir()
+    (repo / 'src/other/call.py').write_text('call()\n')
+    git(repo, 'add', '--all')
+    git(repo, 'update-index', '--add', '--cacheinfo', f'160000,{base},src/nested')
+    git(repo, 'commit', '-m', 'test: 核对各种类型')
+    (repo / 'src/nested').mkdir()
+    ctx = context(repo, against=base, max_shards=2)
+    report = passing(ctx)
+    first, second = ctx['review_plan']['slots']
+    assert second['paths'] == ['src/other/call.py']
+    assert ctx['versions']['src/remove.py'][0]['review_mode'] == 'deleted_from_left'
+    findings = report['shard_reports'][0]['findings']
+    for i, path in enumerate(first['paths'], 1):
+        item = issue(ctx, f'r1-r1-f{i}', path, priority=2)
+        if path == 'src/remove.py':
+            assert item['side'] == 'before' and item['location_kind'] == 'text'
+        else:
+            assert item['location_kind'] == 'metadata' and item['attributes'] and item['line'] == 1
+        findings.append(item)
+    for i, path in enumerate(('src/helper.py', 'src/other/call.py'), 10):
+        findings.append(issue(ctx, f'r1-r1-f{i}', path, cause='src/remove.py', priority=2))
+    report['findings'] = findings
+    assert validate(ctx, report)['valid']
+    for bad in (dict(line=2), dict(attributes=''), dict(layer='untracked'), dict(location_kind='text')):
+        with pytest.raises(MDFError):
+            validate(ctx, dict(report, shard_reports=[dict(report['shard_reports'][0], findings=[dict(findings[0], **bad)]),
+                                                      report['shard_reports'][1]], findings=[dict(findings[0], **bad)]))

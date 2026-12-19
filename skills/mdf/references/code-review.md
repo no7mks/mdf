@@ -17,15 +17,26 @@
 - `--against` / `--read-only` / `--output` 可组合；未传 `--against` 时按下方 resolve-base 自动选左端点。
 - 无账本且没有 `--read-only` 时执行 [无账本审查](code-review-adhoc.md) 并返回。单独 `--against` 只覆盖左端点，不因此跳过修复。
 
+- 独立请求可传一次 `--max-shards M`，正十进制整数，省略为 1。拒绝与 --review-strategy、--code-review-model 或专用 single 混用。
+  - 只读无显式基线时先按 resolve-base 固定完整 L。无账本取 adhoc-status 的唯一起点。缺少合法起点时停止。
+  - compaction 后核原始 L、M 和运行目录，不按当前分支重猜。步骤 5 报告独立根和各修复轮实际端点，末轮不代表全量重审。
+
+独立只读示例为 `/mdf code-review --against <L> --read-only --output <仓外报告> --max-shards 3`。
+Codex 使用 `$mdf code-review`。IG 仅发送同一会话命令，不代建 context 或重跑 report-check。
+
+- L 固定为完整 SHA。未指定 M 时取 1。拒绝零、负数、小数、空值、布尔、重复、缺值和越界值。
+- --read-only 和 --output 属于会话，不透传到 CLI。只读的过程目录与输出均在仓外，禁止 Hub、Repair、Record 和更新 clear。
+- 有效 feature 上单独传 --against 和 M 仍做 Repair，按独立请求分配。即使 L 恰好是交付起点也不更新 clear。
+
 ### 派发
 
 按 [分片与边界汇总](code-review-sharding.md) 执行。以 plan.slots 为准，主 Agent 只读摘要，不输出 diff 正文。
 
-- `.mdf/modules.yaml` 决定模块归属。容量保护优先于 roster，按依赖和目录分组，不按行数切。
+- `.mdf/modules.yaml` 决定模块归属。按冻结人数上限派发，按依赖和目录分组，不按行数切。
 - 有账本但 roster 未冻结则停止。独立 against 与只读使用无 roster 计划。
 - 交付按 [Hub](hub.md) 派发。仅 created=true 且 worker_id=native 时启动一次原生 reviewer。
   外派由 owner dispatch/wait、用户 Worker claim。代启外部进程须单独授权。外派等待及 `--yolo` 降级优先于补审。
-- 只读使用仓外隔离执行器，禁走 Hub。派发前用 review-context --output-file，不让主 Agent 摄入全量 diff。
+- 独立 against 和只读使用仓外隔离执行器，禁走 Hub。仅只读用 review-context。非只读 against 直接生成本地根。
 
 派不出 subagent（当前已是 subagent、没有工具或环境限制）时，由主 Agent 审查尚未覆盖的 paths。已经是 subagent 的执行者就地审完自己的一组，不再向下派发。不得因派发失败拒绝审查。
 
@@ -93,13 +104,14 @@
                  └──── 无 --output ──────────────→ [结束；会话结论已给出]
 ```
 
-步骤 2 普通交付先运行 `review-prepare --repo <repo> [--against <commit>] [--initial-base <commit>] [--force]`。
+步骤 2 普通交付先运行 `review-prepare --repo <repo> [--initial-base <commit>] [--force]`。
+非只读独立根用 `review-prepare --repo <repo> --against <L> --max-shards M` 预览，按同一 L、M 直接打包。
 命令返回实际左端点、未审增量、`numstat`、人数与 project rule。默认按 clear commit 比较两端，
 不要求 ancestor；缺记录或规则变化则回到正常范围。父流程补审按分片契约传固定范围。
 `skip_review: true` 时直接进步骤 4，终稿写明无须复审的依据。dirty 仍 load，按实际 worktree 审查，不能跳过。
 
-仅 `--read-only` 或显式 `--against` 再调用 `review-context`，日志在 checkout 外。
-派发按「派发」。未覆盖留在步骤 2，由主 Agent 补审。只读从步骤 2 进入步骤 5。交付审查完成后进入步骤 3。
+仅 `--read-only` 再调用 `review-context`，日志在 checkout 外。
+派发按「派发」。未覆盖留在步骤 2，由主 Agent 补审。非只读独立请求直接打包，不使用 context-file。只读从步骤 2 进入步骤 5。交付审查完成后进入步骤 3。
 
 ## 工作流（唯一执行契约）
 
@@ -110,7 +122,7 @@
 `--read-only` 只核 Git 根并执行「上下文与报告」，不跑交付前置，审查仍走步骤 2。显式 `--against` 只覆盖左端点，不跳过修复。
 
 - 读取 [项目阶段 rule 契约](project-rules.md)，本阶段按 merge 后规则执行，冲突时 project 优先。
-- CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py"`；`--read-only` 或显式 `--against` 的 review-context 用 `python3 -B`。
+- CLI 使用 `python3 "$MDF_ROOT/scripts/mdf.py"`；只读 review-context 与独立 review-packet 使用 `python3 -B`。
 - 独立调用只推进当前 intent；deliver 内部委托时完成后返回调用方，由其选择下一阶段。
 - close-out 内部委托时返回 close-out；需要 smart 时返回待主链外续办，不在该调用内补验或 fact。
 - 主链 verify 内部委托时，本 intent 走完步骤 5 Report 后返回原 verify 的修绿步骤（verify 步骤 5）；不接管父阶段的 branch/smart 勾选。
@@ -131,7 +143,7 @@ close-out 或主链 verify 已将 code-review 退回 `[ ]` 且传入或保存左
 
 ### 上下文与报告
 
-仅 `--read-only` 或显式 `--against` 在步骤 2 调用 `review-context --repo <repo> --against <commit> --output-file <ctx>`。步骤 5 在会话中给出结论。
+仅 `--read-only` 在步骤 2 调用 `review-context --repo <repo> --against <L> --max-shards M --output-file <ctx>`。步骤 5 在会话中给出结论。
 CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`；日志与报告在 checkout 外。
 步骤 2 按「派发」审完全部 paths。派不出 subagent 时主 Agent 补审。拒绝审查不是结果。
 步骤 5 在 `--read-only` 时用 [独立报告 schema](../assets/templates/against-review-report.schema.json)。`--read-only` 不进入 Repair，也不读「Findings 与裁定」做 owner 裁定。
@@ -141,12 +153,12 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 不接受交付、review-base、previous-report 或 backend；无需 ready 或本地交付材料。
 - `--read-only` 不改 HEAD/index/refs/objects；不跑 hooks/filters/tests；不修、不 commit、不勾 objectives。单独 `--against` 仍可进入 Repair。
 - findings 含位置、触发、影响、证据与 P0–P3。未审查不得写入 incomplete，也不得把 decision 写成 needs-review。
-- context/report 记录 against、head、rules_sha256 与 context_sha256。
+- context/report 记录 against、max_shards、head、rules_sha256 与 context_sha256。
 - `rules_sha256` 使用协议版本号，不使用 reviewer-protocol 全文。兼容修订不使上轮报告失效。
-- `--read-only` 在步骤 2 保存 context.json；步骤 5 用原 against 重跑 review-context，核对 context_sha256 与 head。
+- `--read-only` 在步骤 2 保存 context.json；步骤 5 用原 against 和 max_shards 重跑 review-context，核对 context_sha256 与 head。
   - 一致才出报告；否则回 2 重审；不复用旧通过结论；失败读日志报 error。
   - 交付进入过步骤 3 或 4 后，步骤 5 不再重跑 review-context，也不回步骤 2。
-- `review-report-check` 校验最终报告；valid 才返回；`--output` 另存路径；不直接 approve/merge。
+- `review-report-check --context-file <ctx> --report-file <report>` 校验最终报告，核对 result.valid 和 decision 后才另存 --output。
 
 ### 项目 rule 的阶段接入
 
@@ -175,7 +187,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 先确认目标仓库 ready，再用 `review-prepare` 确定本轮范围。
 - 审查人数见「派发」。有账本时读取冻结 roster：
   - 有 `delivery.json` 时用 `delivery status`，否则读 `branch.<owner>.mdf-roster`；有账本但未冻结则停止。
-  - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，同受容量保护。
+  - 首轮和普通增量按冻结策略规划。合流与 verify 修绿用 `--single-incremental`，固定单槽。
 - 审查记录写在 `changes/unreleased/<slug>/code-review.md`：
   - PR mode 的 release/hotfix 若已准备 `changes/<version>/delivery.json`，本轮使用该版本目录的材料、objectives 和报告。
     PR/MR 合并前可补审修订；不另建 unreleased 副本。候选流程见 [PR](pr.md)。
@@ -251,8 +263,8 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 各分支前置条件：
 
-- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；容量内使用 1 个 reviewer，超限分片。
-- adhoc：工作项已勾即可，不要求 converge；容量内使用 1 个 reviewer，超限分片。
+- 人工 feature：仅要求用户显式勾选人工工作，不要求 converge；固定 1 个 reviewer。
+- adhoc：工作项已勾即可，不要求 converge；固定 1 个 reviewer。
   - 目标取自 delivery.work；重开审查时退勾 code-review 及后续项，成功后仅勾本项。
 - [修复移植](fix-pick.md)：objectives 的 pick 须已勾；按本次 roster 审查。
 - 其他交付进度只认 `objectives.md`：converge 项须已 `[x]`（含 start 对 `has_dev: no` 的预勾）；
@@ -280,7 +292,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 派发：
 
 - 2A 按 `review-packet` 的 plan.slots 逐槽独立盲审。每人只接收本人输入，按需核对相关当前事实页。
-  - standard 的 replicate 每人覆盖本轮范围，不安排分工，不共享其他审查者结论。sharded 每片 1 人，片间互盲。单文件超限在原槽内分窗读完。
+  - standard 的 replicate 每人覆盖本轮范围，不安排分工，不共享其他审查者结论。sharded 每片 1 人，片间互盲。同一槽自主安排读取批次。
   - 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制；仍核对相关旧 finding。
 - 2B 在全部 2A 回执验真后执行 `review-packet --stage boundary`，按输出决定是否独立审查边界。
   核对所有 checks 与边界 findings 后才进入修复。
@@ -295,7 +307,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 已记载的当前行为以事实页为回归基线：与本次目标无关的行为变化按问题报告。
 - 每份任务均包含 `modules.md` 的 ignore 条款以及 lint 工具报告；体积上限按实现变更核对。
   - 本地、against 与交付 CI 均将实现变更与 sourceset 求交，再排除 module ignore。
-  - paths 与 diff 同步过滤；合流以冻结路径为准，其他未归属实现不进入强制覆盖；文档与交付材料不进 paths。
+  - 按路径与冻结版本读取；合流以冻结路径为准，其他未归属实现不进入强制覆盖；文档与交付材料不进 paths。
   - 读取 lint 报告，按 `sourceset` 核对全部适用 module 的 `size_limits`；各字段默认 1000/50/70，未归属文件用默认策略。
   - 单文件行数与触及 package 的完整同类成员数分别满足各配置；package 实现/测试不相加。
   - 源代码/package 超限按各触发配置的 `split_percent` 向下取整验收。

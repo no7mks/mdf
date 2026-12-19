@@ -63,7 +63,7 @@ def test_switch_pr_prepares_and_audits_protected_trunk(python_exe, tmp_path, tar
     runner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runner)
     args = SimpleNamespace(repo=str(repo), output_dir=str(tmp_path / "ci"), source=source, target=target,
-                           head=head, policy_ref=base)
+                           head=head, policy_ref=base, backend="codex")
     assert runner.run(args) == 0
     report = json.loads((tmp_path / "ci" / "workflow-switch.json").read_text())
     assert report == {"source": source, "target": target, "head": head, "base": base, "decision": "pass"}

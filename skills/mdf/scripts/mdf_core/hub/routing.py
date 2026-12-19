@@ -85,7 +85,7 @@ def render_envelope(task, payload):
     shared = {k: task[k] for k in (
         "task_id", "attempt", "source", "delivery_slug", "instance", "round", "input_sha", "head", "left",
         "design_commit", "kind", "role", "index", "slot", "model", "snapshot", "rules_fingerprint",
-        "patch_sha256", "input_digest",
+        "content_sha256" if task["role"] == "reviewer" else "patch_sha256", "input_digest",
     )}
     local = task["local"]
     submit = ["python3", local["MDF_ROOT"] + "/scripts/mdf.py", "hub", "submit", "--repo", local["target"],

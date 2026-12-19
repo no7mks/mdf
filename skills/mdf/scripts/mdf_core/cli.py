@@ -24,6 +24,14 @@ from mdf_core.execution.run_logs import RunLog, command_run
 from mdf_core.workspace.gitflow import command_finish_gitflow, command_start
 
 
+class ShardLimit(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if (getattr(namespace, self.dest, None) is not None or not values.isascii() or not values.isdecimal()
+                or len(values) > len(str(sys.maxsize)) or not 1 <= int(values) <= sys.maxsize):
+            parser.error("--max-shards 只接受一次正整数")
+        setattr(namespace, self.dest, int(values))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Mars Development Flow deterministic core"
@@ -161,9 +169,10 @@ def build_parser() -> argparse.ArgumentParser:
     audit_push.set_defaults(func=command_audit_push)
 
     from mdf_core.reviewing.context import command_context
-    review_context = subparsers.add_parser("review-context")
+    review_context = subparsers.add_parser("review-context", allow_abbrev=False)
     review_context.add_argument("--repo", required=True)
     review_context.add_argument("--source")
+    review_context.add_argument("--max-shards", action=ShardLimit)
     for name in ("head", "policy-ref", "against"):
         review_context.add_argument(f"--{name}")
     review_context.add_argument("--review-base")
@@ -174,18 +183,19 @@ def build_parser() -> argparse.ArgumentParser:
     from mdf_core.reviewing.prepare import command_review_prepare, command_review_record
     review_prepare = subparsers.add_parser("review-prepare")
     from mdf_core.reviewing.local_context import command_packet
-    packet = subparsers.add_parser("review-packet")
+    packet = subparsers.add_parser("review-packet", allow_abbrev=False)
     for review_parser in (review_prepare, packet):
         review_parser.add_argument("--repo", required=True)
         review_parser.add_argument("--against")
         review_parser.add_argument("--initial-base")
         review_parser.add_argument("--force", action="store_true")
         review_parser.add_argument("--single-incremental", action="store_true")
-        review_parser.add_argument("--no-capacity-guard", action="store_true")
+        review_parser.add_argument("--max-shards", action=ShardLimit)
         review_parser.add_argument("--paths-file")
     packet.add_argument("--context-file")
+    packet.add_argument("--accept", action="append", default=[])
     packet.add_argument("--output-dir", required=True)
-    packet.add_argument("--stage", choices=("shards", "boundary", "verify"), default="shards")
+    packet.add_argument("--stage", choices=("shards", "boundary", "adjudicate", "verify"), default="shards")
     packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 

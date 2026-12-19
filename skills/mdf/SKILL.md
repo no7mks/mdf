@@ -193,6 +193,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - start、deliver 可带 `--roster`（尚未 start 时展开；已 start 则停止）。
 - code-review 按[分片计划](references/code-review-sharding.md)派发，2A 后核对适用边界。
 - code-review 读取 clear commit；dirty 审查实际内容，独立旁路仍须 clean。可带：
+  - 独立模式接受一次 `--max-shards M`，正整数，缺省 1，不与 roster 覆盖或单人增量混用。
   - `--against <commit>`：只覆盖本轮左端点，与当前 HEAD 比较；不跳过修复；
   - `--read-only`：跳过 Repair 与 Record，不修、不返工、不勾选；
   - `--output <path>`：把经校验的 JSON 结论再写入文件；没有该参数则不写文件。

@@ -4,7 +4,6 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
-from mdf_core.reviewing.scope import review_changes
 from .planning import freeze
 from mdf_core.execution.modules import source_modules
 from mdf_core.foundation.errors import MDFError, emit
@@ -89,13 +88,13 @@ def replay(repo, previous):
 
 
 def context(repo, source=None, head=None, policy_ref=None, review_base=None, previous=None,
-            *, against=None, _prior=None):
+            *, against=None, max_shards=None, _prior=None):
     if against is not None:
         if not against or any(value is not None for value in (source, head, policy_ref, review_base, previous)):
             raise MDFError('against 不能混用交付或增量参数', code='invalid_arguments')
         from mdf_core.reviewing.standalone import against_context
-        return against_context(repo, against)
-    elif not source or not head or not policy_ref:
+        return against_context(repo, against, max_shards)
+    elif max_shards is not None or not source or not head or not policy_ref:
         raise MDFError('需要 source/head/policy-ref 或 against', code='invalid_arguments')
     head, policy_ref = sha(repo, head), sha(repo, policy_ref)
     bases = git(repo, "merge-base", "--all", head, policy_ref, check=False).stdout.split()
@@ -168,7 +167,8 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
     rules, scope_config = effective_rules(repo, policy_ref, head)
     prior_plan = None
     rules_changed = False
-    target_paths, target_diff = review_changes(repo, merge_base, policy_ref, scope_config)
+    from .scope import changed_paths, review_paths
+    target_paths = review_paths(changed_paths(repo, merge_base, policy_ref), scope_config)
     artifacts, incomplete = {}, []
     for name in ("objectives.md", "code-review.md", "verification-report.json", "fact-audit.md", "CHANGE.md"):
         raw = blob(repo, artifact_ref, root + "/" + name, required=False)
@@ -212,7 +212,6 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
               "delivery_base": base, "review_base": left, "review_head": head, "policy_ref": policy_ref,
               "scope": "delivery", "merge_base": merge_base,
               "target_paths": target_paths,
-              "target_diff": target_diff,
               "round": "incremental" if previous and not rules_changed else "initial", "roster": roster,
               "rules": rules, "rules_sha256": rules_fingerprint(rules), "artifacts": artifacts,
               **review,
@@ -228,7 +227,7 @@ def command_context(args):
     repo = repo_path(args.repo)
     require_git_root(repo)
     previous = read_json(Path(args.previous_report)) if args.previous_report else None
-    result = context(repo, args.source, args.head, args.policy_ref, args.review_base, previous, against=args.against)
+    result = context(repo, args.source, args.head, args.policy_ref, args.review_base, previous, against=args.against, max_shards=args.max_shards)
     if args.output_file:
         from .local_context import destination, write
         output = destination(repo, args.output_file, readonly=bool(args.against))
@@ -237,4 +236,6 @@ def command_context(args):
         plan = result['review_plan']
         result = dict(output_file=str(output), context_sha256=result['context_sha256'], plan_sha256=plan['plan_sha256'],
                       mode=plan['mode'], size=plan['size'])
+        if args.against:
+            result['max_shards'] = plan['max_shards']
     emit({"ok": True, "result": result})

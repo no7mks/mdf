@@ -14,7 +14,7 @@ from mdf_core.reviewing.report import validate
 from mdf_core.reviewing.scope import filter_diff, selected_diff
 from mdf_test_support import git
 from support_delivery import local_repo
-from support_review import passing, shard
+from support_review import passing, shard, synthetic
 
 
 def load(name):
@@ -34,7 +34,7 @@ def ctx(**overrides):
     result.setdefault('rules', {'mdf': 'protocol'})
     result['rules_sha256'] = rules_fingerprint(result['rules'])
     paths = sorted(set(result['paths']))
-    slots = [dict(slot_id=f'r{i+1}', shard_id=f's{i+1:02}-m', paths=group, shard_digest=str(i), binary=[], oversized_single_file=False)
+    slots = [dict(slot_id=f'r{i+1}', shard_id=f's{i+1:02}-m', paths=group, shard_digest=str(i), binary=[])
              for i, group in enumerate([[paths[0]], paths[1:]] if len(paths) > 1 else [paths])]
     assignments = {slot['slot_id']: [] for slot in slots}
     assignments['boundary'] = []
@@ -46,7 +46,7 @@ def ctx(**overrides):
     result['review_plan'] = dict(slots=slots, mode='sharded', effective_strategy='partition', plan_sha256='digest',
                                  left=result['review_base'], head=result['review_head'], size={}, dirty=False, integration={},
                                  round_number=2 if result['previous_report'] else 1, assigned_previous_findings=assignments, boundaries=[])
-    result.setdefault('diff', '')
+    synthetic(result)
     result['context_sha256'] = fingerprint(result)
     return result
 
@@ -54,7 +54,8 @@ def ctx(**overrides):
 def report(context, reviewers):
     result = passing(context)
     for row, claim in zip(result['reviewers'], reviewers):
-        row['paths'] = claim['paths']
+        items = {v['layer_checks'][0]['location']['path']: v for v in row['reviewed']}
+        row['reviewed'] = [items.get(str(p), dict(item=999, layer_checks=[])) for p in claim['paths']]
     if len(reviewers) > len(result['reviewers']):
         result['reviewers'].extend(reviewers[len(result['reviewers']):])
     return result
@@ -68,8 +69,8 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
     previous = passing(ctx()) if incremental else None
     if incremental:
         for i, row in enumerate(reversed(previous['reviewers']), 1):
-            row['findings'] = [dict(id=f"r1-{row['id']}-f1", path='a.py' if i == 1 else 'b.py', line=1, priority=2,
-                                    trigger='调用', impact='错误', evidence='a.py:1')]
+            from support_review import issue
+            row['findings'] = [issue(ctx(), f"r1-{row['id']}-f1", 'a.py' if i == 1 else 'b.py', priority=2)]
     context = ctx(diff=a + b, target_paths=['other.py'], target_diff='target', artifacts={'CHANGE.md': 'change'},
                   rules={'mdf': 'protocol'}, round='incremental' if incremental else 'initial', previous_report=previous)
     original = deepcopy(context)
@@ -85,17 +86,17 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
         calls.append(body)
         if 'slot' not in body:
             return dict(decision='pass', incomplete=[], adjudications=[])
-        return shard(body['slot'], body['rules_sha256'], assigned=body['assigned_previous_findings'])
+        return shard(body)
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
                            backend='codex', output_dir=str(tmp_path / 'output'))
     assert module.run(args) == 0
     for i, diff in enumerate((a, b)):
         body = calls[i]
-        assert body['diff'] == diff and body['paths'] == [context['paths'][i]]
+        assert 'diff' not in body and body['slot']['paths'] == [context['paths'][i]]
         assert body['context_sha256'] == original['context_sha256']
         assert not {'previous_report', 'artifacts', 'target_diff', 'reviewers'} & body.keys()
-        assert [f['path'] for f in body['assigned_previous_findings']] == (body['paths'] if incremental else [])
+        assert [f['path'] for f in body['assigned_previous_findings']] == (body['slot']['paths'] if incremental else [])
     assert context == json.loads((tmp_path / 'output/context.json').read_text()) == original
     assert len(calls) == 3 and not {'diff', 'reviewers', 'artifacts', 'target_diff'} & calls[2].keys()
     assert calls[2]['context']['context_sha256'] == context['context_sha256']
@@ -196,11 +197,11 @@ def test_validate_partition_coverage(paths, claims, valid):
 
 @pytest.mark.parametrize('raw', ['invalid JSON', '{"type":"result","subtype":"error"}',
                                  '{"subtype":"success","result":"not JSON"}'])
-def test_cursor_output_failure_keeps_logs(monkeypatch, tmp_path, raw):
+def test_codex_missing_output_keeps_logs(monkeypatch, tmp_path, raw):
     module = load('review')
     monkeypatch.setattr(module.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout=raw, stderr='details'))
     with pytest.raises(MDFError):
-        module.invoke(tmp_path, 'cursor', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
+        module.invoke(tmp_path, 'codex', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
     assert (tmp_path / 'reviewer.stdout.log').read_text() == raw
     assert (tmp_path / 'reviewer.stderr.log').read_text() == 'details'
 
@@ -261,7 +262,7 @@ def test_ci_runner_detects_reviewer_writing_checkout(monkeypatch, tmp_path):
         return {'id': 'r1', 'paths': ['a.py']}
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
-                           backend='cursor', output_dir=str(tmp_path / 'output'))
+                           backend='codex', output_dir=str(tmp_path / 'output'))
     with pytest.raises(MDFError, match='只读边界'):
         module.run(args)
     assert (repo / 'unexpected.txt').exists()
@@ -294,9 +295,8 @@ def test_ci_runner_rejects_against_before_starting_agent(monkeypatch, tmp_path, 
     assert not (tmp_path / 'output').exists()
 
 
-@pytest.mark.parametrize('backend', ['codex', 'cursor'])
 @pytest.mark.parametrize('request_text', ['优先用 最强推理模型，备用另一模型', 'gpt-5.4, claude-opus-4-6'])
-def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, backend, request_text):
+def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, request_text):
     from mdf_core.execution.modules import ModulesConfig
     from mdf_core.reviewing.sharding import plan_review
     module = load('review')
@@ -305,15 +305,14 @@ def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, ba
     slots = plan_review(rows, ModulesConfig(), rows, {}, roster=roster)['slots']
 
     def run(command, **kwargs):
-        assert command[0] == ('codex' if backend == 'codex' else 'agent')
+        assert command[0] == 'codex'
         assert '--model' not in command and json.loads(kwargs['input']) == body
-        if backend == 'codex':
-            Path(command[command.index('-o') + 1]).write_text('{}')
-        return SimpleNamespace(returncode=0, stdout='{"subtype":"success","result":"{}"}', stderr='')
+        Path(command[command.index('-o') + 1]).write_text('{}')
+        return SimpleNamespace(returncode=0, stdout='events', stderr='')
 
     monkeypatch.setattr(module.subprocess, 'run', run)
     for body in [dict(slot=slots[0]), dict(slot=slots[1]), dict(boundaries=[], model=slots[0]['model'])]:
-        assert module.invoke(tmp_path, backend, 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
+        assert module.invoke(tmp_path, 'codex', 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
 
 
 def test_owner_excerpts_follow_new_lines_and_external_contracts():
@@ -322,7 +321,167 @@ def test_owner_excerpts_follow_new_lines_and_external_contracts():
     contract = '@@ -20,2 +20,2 @@\n context\n-bad\n+fixed\n'
     context = ctx(diff=patch, contract_diffs={'schemas/api.proto': contract})
     found = dict(first=dict(path='a.py', line=1), missing=dict(path='a.py', line=4), external=dict(path='schemas/api.proto', line=21))
-    excerpts = load('review').owner_input(context, found, set(), [], dict(incomplete=[]))['excerpts']
-    assert excerpts['first'][4] == '+new1_bug_here'
-    assert 'missing' not in excerpts
-    assert excerpts['external'] == ['@@ -20,2 +20,2 @@', ' context', '-bad', '+fixed']
+    owner = load('review').owner_input(context, found, set(), [], dict(incomplete=[]))
+    assert owner['findings'] == list(found.values()) and 'excerpts' not in owner
+    assert 'new1_bug_here' not in json.dumps(owner)
+
+
+def test_indexed_ci_retry_and_failed_last_write(monkeypatch, tmp_path):
+    from mdf_core.reviewing import local_context
+    runner = load('review')
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    output = tmp_path / ('中文"目录' * 12) / 'out'
+    data = ctx(paths=[f'src/{i:04}-' + '长' * 40 + '.py' for i in range(820)])
+    for slot in data['review_plan']['slots']:
+        slot['measurement'] = dict(files=[], packages=[])
+    data['context_sha256'] = fingerprint({k: v for k, v in data.items() if k != 'context_sha256'})
+    monkeypatch.setattr(runner, 'context', lambda *_: data)
+    monkeypatch.setattr(runner, 'snapshot', lambda *_: ['same', '', ''])
+    monkeypatch.setattr(runner, 'sha', lambda *_: data['review_head'])
+    calls = []
+    def invoke(repo, backend, prompt, body, schema, prefix):
+        calls.append(prefix.name)
+        if 'slot' not in body:
+            return dict(decision='pass', incomplete=[], adjudications=[])
+        if 'item_pages' in body:
+            assert str(output / 'indexes') in prompt
+            entries = []
+            for page in body['item_pages']:
+                index = output / 'indexes' / ('index-' + page['sha256'] + '.json')
+                entries.extend(json.loads(index.read_text())['items'])
+            body = dict(body, slot=dict(body['slot'], items=entries))
+        return shard(body)
+    monkeypatch.setattr(runner, 'invoke', invoke)
+    args = SimpleNamespace(repo=repo, output_dir=output, source='feature/x', head='HEAD', policy_ref='develop', backend='codex')
+    original = local_context.write
+    def fail_last(file, body):
+        if file.name.startswith('index-') and body['items'][-1]['item'] == 819:
+            raise OSError('注入最后一页写入失败')
+        original(file, body)
+    with monkeypatch.context() as patch:
+        patch.setattr(local_context, 'write', fail_last)
+        with pytest.raises(OSError, match='最后一页'):
+            runner.run(args)
+    assert not calls and not (output / 'indexes').exists()
+    assert runner.run(args) == 0
+    files = {p: p.stat().st_mtime_ns for p in (output / 'indexes').iterdir()}
+    assert len(files) > 1
+    assert runner.run(args) == 0
+    assert {p: p.stat().st_mtime_ns for p in files} == files
+    calls.clear()
+    damaged = next(iter(files))
+    damaged.write_text('{}')
+    with pytest.raises(MDFError):
+        runner.run(args)
+    assert not calls and damaged.read_text() == '{}'
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_indexed_shard_excludes_codex_argv(tmp_path, delta):
+    from mdf_core.reviewing import dispatch
+    from mdf_core.reviewing.capacity import MAX_PACKET_BYTES, serialized
+    from mdf_core.reviewing.local_context import shard_packet
+    data = ctx(paths=[str(i) + 'x' * 110 for i in range(820)])
+    slot = data['review_plan']['slots'][1]
+    slot['measurement'] = dict(files=[], packages=[])
+    directory = tmp_path / ('索引"路径' * 15) / 'indexes'
+    original = shard_packet(None, data, slot)
+    assert original['item_pages']
+    prompt = dispatch.reviewer(slot['slot_id'], 1, index_dir=directory)
+    assert str(directory) in prompt
+    size = serialized(original)
+    data['rules']['mdf'] += 'x' * (MAX_PACKET_BYTES - size + delta)
+    if delta > 0:
+        with pytest.raises(MDFError) as err:
+            shard_packet(None, data, slot)
+        assert err.value.details['excess'] == 1
+    else:
+        packet = shard_packet(None, data, slot)
+        assert serialized(packet) == MAX_PACKET_BYTES + delta
+
+
+@pytest.mark.parametrize('damaged', ['duplicate', 'symlink'])
+def test_publish_rejects_untrusted_json(tmp_path, damaged):
+    path = tmp_path / 'ctx.json'
+    path.write_text('{"a": 1, "a": 2}' if damaged == 'duplicate' else '{}')
+    link = tmp_path / 'link.json'
+    link.symlink_to(path)
+    args = SimpleNamespace(repo=tmp_path, context_file=link if damaged == 'symlink' else path, report_file=tmp_path / 'missing.json')
+    with pytest.raises(MDFError) as err:
+        load('publish').publish(args)
+    assert path.name in str(err.value) or link.name in str(err.value)
+
+
+@pytest.mark.parametrize('source', ['codex/workflow-switch', 'codex/contract-switch', 'pm/entry-mdf',
+                                    'pm/patch-record-1.0.0', 'feature/x', 'fast/code', 'ordinary'])
+@pytest.mark.parametrize('backend', ['cursor', 'unknown-untrusted', 'CODEX', ''])
+def test_backend_rejected_before_routing(tmp_path, monkeypatch, capsys, source, backend):
+    runner = load('review')
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    output = tmp_path / 'output'
+    args = ['review.py', '--repo', str(repo), '--source', source, '--target', 'master', '--head', 'HEAD',
+            '--policy-ref', 'master', '--backend', backend, '--output-dir', str(output), '--previous-report', 'missing']
+    monkeypatch.setattr(runner.sys, 'argv', args)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('不得调用 Git 或 reviewer'))
+    assert runner.main() == 1 and not list(repo.iterdir())
+    error, = output.iterdir()
+    assert error.name == 'error.json'
+    body = json.loads(error.read_text())
+    assert body['decision'] == 'error' and body['code'] == 'unsupported_reviewer_backend'
+    assert body['reason'] == capsys.readouterr().err.strip() and 'unknown-untrusted' not in body['reason']
+    if backend == 'cursor':
+        assert body['reason'] == '直接 reviewer 不支持 cursor，仅支持 codex。请检查 workflow 的 MDF_BACKEND、runner 和 --backend 参数。'
+
+
+@pytest.mark.parametrize('args', [[], ['--backend'], ['--backend', 'cursor', '--backend=codex'], ['--backend=codex', '--backend=cursor']])
+def test_backend_syntax_errors(tmp_path, monkeypatch, args):
+    runner = load('review')
+    monkeypatch.setattr(runner.sys, 'argv', ['review.py', '--repo', str(tmp_path), '--output-dir', str(tmp_path / 'out'), *args])
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('不应启动'))
+    with pytest.raises(SystemExit) as error:
+        runner.main()
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+def test_unsafe_error_destination(tmp_path, monkeypatch, capsys):
+    runner = load('review')
+    repo, output = tmp_path / 'repo', tmp_path / 'out'
+    repo.mkdir()
+    output.mkdir()
+    (output / 'error.json').symlink_to(repo / 'error.json')
+    for destination in (repo, repo / 'dir', output, output / 'error.json' / 'dir'):
+        monkeypatch.setattr(runner.sys, 'argv', ['review.py', '--repo', str(repo), '--output-dir', str(destination), '--backend', 'cursor'])
+        assert runner.main() == 1 and capsys.readouterr().err and not list(repo.iterdir())
+
+
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+def test_owner_real_limit(tmp_path, monkeypatch, delta):
+    runner = load('review')
+    data = ctx()
+    monkeypatch.setattr(runner, 'context', lambda *_: data)
+    monkeypatch.setattr(runner, 'sha', lambda *_: data['review_head'])
+    monkeypatch.setattr(runner, 'snapshot', lambda *_: ['same', '', ''])
+    calls = []
+    original = runner.owner_input
+
+    def owner(*args):
+        body = original(*args)
+        body['context']['long'] = '中文'
+        body['context']['long'] += 'x' * (runner.MAX_OWNER_BYTES + delta - runner.serialized(body))
+        return body
+
+    def invoke(repo, backend, prompt, body, schema, prefix):
+        calls.append(prefix.name)
+        if 'slot' in body:
+            return shard(body)
+        assert runner.serialized(body) == runner.MAX_OWNER_BYTES + delta
+        return dict(decision='pass', incomplete=[], adjudications=[])
+
+    monkeypatch.setattr(runner, 'owner_input', owner)
+    monkeypatch.setattr(runner, 'invoke', invoke)
+    args = SimpleNamespace(repo=tmp_path / 'repo', output_dir=tmp_path / 'out', source='feature/x', head='HEAD', policy_ref='develop', backend='codex')
+    assert runner.run(args) == int(delta > 0)
+    assert calls == ['reviewer-1', 'reviewer-2'] + (['owner'] if delta <= 0 else [])
+    assert json.loads((args.output_dir / 'checked.json').read_text())['decision'] == ('pass' if delta <= 0 else 'needs-review')

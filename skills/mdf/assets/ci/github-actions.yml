@@ -65,7 +65,6 @@ jobs:
         if: github.event_name == 'pull_request' && matrix.task == 'review'
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
           SOURCE: ${{ github.event.pull_request.head.ref }}
           TARGET: ${{ github.event.pull_request.base.ref }}
           HEAD: ${{ github.event.pull_request.head.sha }}

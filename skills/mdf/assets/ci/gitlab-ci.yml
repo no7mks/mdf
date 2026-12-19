@@ -13,7 +13,7 @@
   script:
     - |
       # 项目先运行必需的 lint/tests，完整保留报告。
-      # OPENAI_API_KEY 或 CURSOR_API_KEY 由项目变量提供。
+      # Codex 的 OPENAI_API_KEY 由项目变量提供。
       # CLI 脚本由 runner 固定安装，或从目标规则版本提取。
       MDF_OUTPUT="$CI_BUILDS_DIR/mdf-review-$CI_JOB_ID"
       MDF_TREE="$CI_BUILDS_DIR/mdf-$CI_JOB_ID"

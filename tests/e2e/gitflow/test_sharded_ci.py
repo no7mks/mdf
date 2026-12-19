@@ -14,7 +14,7 @@ from mdf_core.reviewing.report import validate
 from mdf_core.reviewing.scope import blocks
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
-from support_review import passing, shard
+from support_review import passing, shard, point, checked, issue
 from test_ci_review import ready_context
 
 
@@ -49,27 +49,43 @@ def accept(item):
     return dict(id=item['id'], decision='accepted', evidence=[item['evidence']], reason='消费方缺少适配', needs_reproduction=False)
 
 
+def partition(repo, count):
+    path = repo / 'changes/unreleased/service-health/delivery.json'
+    data = json.loads(path.read_text())
+    data['roster'].update(review_strategy='partition', reviewers=count)
+    path.write_text(json.dumps(data))
+
+
 def fake_cli(repo, backend, prompt, body, schema, prefix):
     assert not {'artifacts', 'target_diff', 'previous_report', 'reviewers'} & body.keys()
     if 'slot' in body:
         assert serialized(body) <= MAX_PACKET_BYTES
-        assert sorted(p for p, _ in blocks(body['diff'])) == sorted(body['paths'])
-        return shard(body['slot'], body['rules_sha256'])
+        assert "diff" not in body and "items" in body["slot"] and not body['slot']['assigned_boundary_ids']
+        return shard(body)
     if 'boundaries' in body:
         assert serialized(body) <= MAX_BOUNDARY_BYTES and 'diff' not in body
-        assert 'git diff' in prompt and 'git show' in prompt
-        assert any(e['target'] == 'client' and e['source'] == 'api' for e in body['boundaries'])
+        assert '自主选择工具' in prompt
+        edge = next(e for e in body['boundaries'] if e['kind'] == 'contract_change')
+        assert edge['target'] == 'client' and edge['source'] == 'api'
         patch = git(repo, 'diff', body['left'], body['head'], '--', 'client/read.py').stdout
-        field = body['contracts']['schemas/api.proto'].split('+string ')[1].split()[0]
+        pointer = body['contracts']['schemas/api.proto']
+        field = git(repo, 'show', pointer['head'] + ':schemas/api.proto').stdout.split()[1]
         broken = f"record['{field}']" not in patch
-        checks = [dict(boundary_id=key, result='finding' if broken else 'ok', evidence='client/read.py:1 -> schemas/api.proto:1')
-                  for key in body['expected_boundary_ids']]
+        versions = {p: v['comparisons'] for p, v in body['contracts'].items()}
+        checks = [checked(e, versions) for e in body['boundaries']]
+        findings = []
+        if broken:
+            key = 'r1-boundary-f1'
+            check = next(c for c in checks if c['boundary_id'] == edge['boundary_id'])
+            check.update(result='finding', finding_ids=[key])
+            check['locations'].append(point('client/read.py', versions['client/read.py'][0]))
+            findings.append(issue(dict(versions=versions), key, 'client/read.py', edge=edge['boundary_id']))
         return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False, checks=checks,
-                    incomplete=[], previous_findings=[], findings=[finding('r1-boundary-f1', 'client/read.py')] if broken else [])
+                    incomplete=[], previous_findings=[], findings=findings)
     assert serialized(body) <= MAX_OWNER_BYTES and 'diff' not in body and 'diff' not in body['context']
     assert set(json.loads(schema.read_text())['properties']) == {'decision', 'adjudications', 'incomplete'}
     if body['findings']:
-        assert 'r1-boundary-f1' in body['excerpts']
+        assert 'excerpts' not in body and body['findings'][0]['id'] == 'r1-boundary-f1'
     return dict(decision='changes_requested' if body['findings'] else 'pass', incomplete=[], adjudications=list(map(accept, body['findings'])))
 
 
@@ -78,6 +94,8 @@ def test_boundary_pair_large_ci_and_publish(python_exe, tmp_path, monkeypatch, a
     _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
     names = ['api', 'client', 'orders', 'storage', 'payment', 'large']
     modules(repo, names)
+    partition(repo, 3)
+    (repo / 'api/service.py').write_text('version = 1\n')
     field = 'user_id' if adapted else 'id'
     (repo / 'client/read.py').write_text(f"value = record['{field}']\n")
     if adapted:
@@ -99,8 +117,8 @@ def test_boundary_pair_large_ci_and_publish(python_exe, tmp_path, monkeypatch, a
     assert 'schemas/api.proto' not in ctx['paths'] and plan['contract_changes'] == ['schemas/api.proto']
     if adapted:
         assert len(ctx['paths']) >= 120 and plan['size']['diff_bytes'] >= 1.2 * 1024**2
-        assert all(s['diff_lines'] <= 1000 and s['text_files'] <= 25 and s['diff_bytes'] <= 65536 for s in plan['slots'])
-        assert len(plan['slots']) > 20
+        assert len(plan['slots']) == 3
+        assert sum(s['text_files'] for s in plan['slots']) == len(ctx['paths'])
     runner = load('review')
     sizes = []
 
@@ -117,7 +135,7 @@ def test_boundary_pair_large_ci_and_publish(python_exe, tmp_path, monkeypatch, a
     result = payload(mdf(python_exe, 'review-report-check', '--context-file', str(ctx_file), '--report-file', str(report_file)))
     report = result['report']
     boundary = report['boundary_review']
-    assert boundary['executed'] and all(c['result'] == ('ok' if adapted else 'finding') for c in boundary['checks'])
+    assert boundary['executed'] and sum(c['result'] == 'finding' for c in boundary['checks']) == int(not adapted)
     assert result['result']['decision'] == ('pass' if adapted else 'changes_requested')
     writes = []
 
@@ -170,10 +188,14 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
     first = next_round()
     prior = passing(first)
     assert len(prior['reviewers']) == 3
+    edge = next(e for e in first['review_plan']['boundaries'] if e['kind'] == 'module_dependency')
     for row in [prior['reviewers'][0], prior['boundary_review']]:
-        row['findings'] = [finding(f"r1-{row['id']}-f{i}", 'api/code.py') for i in (1, 2)]
+        anchor = edge['boundary_id'] if row['id'] == 'boundary' else ''
+        row['findings'] = [issue(first, f"r1-{row['id']}-f{i}", 'api/code.py', edge=anchor) for i in (1, 2)]
         prior['adjudications'].extend(map(accept, row['findings']))
-    prior['boundary_review']['checks'][0]['result'] = 'finding'
+    check = next(c for c in prior['boundary_review']['checks'] if c['boundary_id'] == edge['boundary_id'])
+    check.update(result='finding', finding_ids=['r1-boundary-f1', 'r1-boundary-f2'])
+    check['locations'].append(point('api/code.py', first['versions']['api/code.py'][0]))
     prior['decision'] = 'changes_requested'
     (repo / 'api/code.py').write_text('a = 2\n')
     commit(repo)
@@ -195,7 +217,7 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
             validate(second, bad)
     bad = deepcopy(fixed)
     bad['boundary_review']['previous_findings'][0]['state'] = 'reopened'
-    bad['boundary_review']['findings'] = [dict(prior['boundary_review']['findings'][0], priority=3)]
+    bad['boundary_review']['findings'] = [issue(second, 'r1-boundary-f1', 'api/code.py', edge=edge['boundary_id'], priority=3)]
     with pytest.raises(MDFError, match='改级'):
         validate(second, bad)
     for i in range(26):
@@ -203,7 +225,7 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
     commit(repo)
     third = next_round(fixed)
     result = passing(third)
-    assert len(result['reviewers']) == 2 and not result['boundary_review']['executed']
+    assert len(result['reviewers']) == 1 and not result['boundary_review']['executed']
     assert all(p.startswith('private/') for p in third['paths'])
     assert validate(third, result)['decision'] == 'pass'
     (repo / 'private/1.py').write_text('fix = 2\n')
@@ -215,7 +237,7 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
 def test_rule_change_rebuilds_first_round_and_retains_previous_findings(python_exe, tmp_path, monkeypatch):
     _, repo, first = ready_context(python_exe, tmp_path, monkeypatch)
     old = passing(first)
-    item = finding('r1-r1-f1', 'src/service.py')
+    item = issue(first, 'r1-r1-f1', 'src/service.py')
     old['reviewers'][0]['findings'] = [item]
     old.update(decision='changes_requested', adjudications=[accept(item)])
     config = repo / '.mdf/modules.yaml'
@@ -239,17 +261,18 @@ def test_missing_material_and_boundary_incomplete_cannot_pass(python_exe, tmp_pa
     current = context(repo, initial['source'], 'HEAD', initial['policy_ref'])
     for damage in ('incomplete', 'duplicate', 'anchor', 'unadjudicated', 'pending'):
         proposed = passing(current)
-        boundary = proposed['boundary_review']
+        boundary = proposed['reviewers'][0]
+        check = boundary['boundary_checks'][0]
         if damage == 'incomplete':
             boundary['incomplete'] = ['missing']
         elif damage == 'duplicate':
-            boundary['checks'] *= 2
+            boundary['boundary_checks'] *= 2
         elif damage == 'anchor':
-            boundary['checks'][0]['evidence'] = '无锚点'
+            check['locations'] = []
         else:
-            item = finding('r1-boundary-f1', 'schemas/api.proto')
+            item = issue(current, 'r1-r1-f1', 'schemas/api.proto', edge=check['boundary_id'])
             boundary['findings'] = [item]
-            boundary['checks'][0]['result'] = 'finding'
+            check.update(result='finding', finding_ids=[item['id']])
             if damage == 'pending':
                 proposed['adjudications'] = [dict(accept(item), needs_reproduction=True)]
         with pytest.raises(MDFError):

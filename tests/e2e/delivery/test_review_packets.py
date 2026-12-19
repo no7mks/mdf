@@ -8,7 +8,7 @@ from mdf_core.workspace.clear_commits import load
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_hub import hub, ids, invoke, report, sha
-from support_review import shard
+from support_review import shard, issue, point, checked
 from test_incremental_plan import started
 
 
@@ -21,9 +21,13 @@ def save(path, value):
 
 
 def make_run(python_exe, tmp_path, *, dirty=False):
-    _, work, _ = started(python_exe, tmp_path)
+    _, work, root = started(python_exe, tmp_path)
+    ledger = read(root / 'delivery.json')
+    ledger['roster'].update(review_strategy='partition', reviewers=2)
+    save(root / 'delivery.json', ledger)
+    (work / 'src/z').mkdir()
     for i in range(26):
-        (work / f'src/file{i:02}.py').write_text(f'value = {i}\n')
+        (work / ('src' if i < 13 else 'src/z') / f'file{i:02}.py').write_text(f'value = {i}\n')
     if not dirty:
         commit(work)
     run = tmp_path / 'run'
@@ -33,7 +37,7 @@ def make_run(python_exe, tmp_path, *, dirty=False):
 
 
 def answer(packet, hint=False):
-    row = shard(packet['slot'], packet['rules_sha256'], assigned=packet['assigned_previous_findings'])
+    row = shard(packet)
     row['packet_sha256'] = packet['packet_sha256']
     if hint:
         row['handoff_digest']['boundary_hints'] = ['src/file00.py:1']
@@ -41,9 +45,20 @@ def answer(packet, hint=False):
 
 
 def boundary(packet):
-    checks = [dict(boundary_id=key, result='ok', evidence='src/file00.py:1') for key in packet['expected_boundary_ids']]
+    versions = {p: v['comparisons'] for p, v in packet['contracts'].items()}
+    checks = [checked(e, versions) for e in packet['boundaries']]
     return dict(packet_sha256=packet['packet_sha256'], id='boundary', rules_sha256=packet['rules_sha256'], checks=checks,
                 executed=True, independence_degraded=False, findings=[], previous_findings=[], incomplete=[])
+
+
+def adjudicate(exe, repo, run, key):
+    return payload(mdf(exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run),
+                       '--stage', 'adjudicate', '--accept', key))['result']
+
+
+def from_packet(packet, key, path, cause=''):
+    versions = {item['path']: item['comparisons'] for item in packet['slot']['items']}
+    return issue(dict(versions=versions), key, path, cause=cause)
 
 
 def stage(exe, repo, run):
@@ -103,9 +118,10 @@ def test_local_repair_delta_closing_materials(python_exe, tmp_path, unrelated):
     for key in ('r1', 'r2'):
         row = answer(read(run / f'shard-{key}.json'))
         if key == 'r1':
-            row['findings'].append(dict(id='r1-r1-f1', priority=2, line=1, path='src/file00.py', trigger='输入', impact='越界', evidence='src/file00.py:1'))
+            row['findings'].append(from_packet(read(run / 'shard-r1.json'), 'r1-r1-f1', 'src/file00.py'))
         save(run / f'reports/{key}.json', row)
     assert not payload(stage(python_exe, repo, run))['result']['boundary_required']
+    adjudicate(python_exe, repo, run, 'r1-r1-f1')
     tip = sha(repo)
     (repo / 'src/file00.py').write_text('fixed = True\n')
     if unrelated:
@@ -113,7 +129,11 @@ def test_local_repair_delta_closing_materials(python_exe, tmp_path, unrelated):
     commit(repo)
     assert record(python_exe, repo, run).returncode
     repair = run / 'repair'
-    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(repair), '--against', tip, '--single-incremental'))
+    attempted = mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(repair), '--against', tip, '--single-incremental')
+    if unrelated:
+        assert attempted.returncode and '无关改动' in attempted.stderr and not repair.exists()
+        return
+    payload(attempted)
     packet = read(repair / 'shard-r1.json')
     assert len(packet['assigned_previous_findings']) == 1 and not (repair / 'shard-r2.json').exists()
     save(repair / 'reports/r1.json', answer(packet))
@@ -121,10 +141,7 @@ def test_local_repair_delta_closing_materials(python_exe, tmp_path, unrelated):
     (repo / 'changes/unreleased/service-health/code-review.md').write_text('# 终稿\n')
     commit(repo)
     result = record(python_exe, repo, run)
-    if unrelated:
-        assert result.returncode and '无关改动' in result.stderr and not load(repo, 'code_review')
-    else:
-        assert payload(result)['result']['recorded'] and load(repo, 'code_review') == sha(repo)
+    assert payload(result)['result']['recorded'] and load(repo, 'code_review') == sha(repo)
 
 
 def test_isolated_worker_reuses_disjoint_shards_and_boundary(python_exe, tmp_path, monkeypatch):
@@ -165,7 +182,7 @@ def test_invalid_ledger_and_single_file_increment(python_exe, tmp_path):
     run = tmp_path / 'run'
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run), '--single-incremental'))
     packet = read(run / 'shard-r1.json')
-    assert packet['diff'] == '' and packet['slot']['hunks'][0]['long_lines']
+    assert 'diff' not in packet and packet['slot']['items'][0]['comparisons'][0]['after']['size'] == 100001
     save(run / 'reports/r1.json', answer(packet))
     assert record(python_exe, repo, run).returncode and not load(repo, 'code_review')
     (root / 'delivery.json').write_text('invalid')
@@ -181,7 +198,7 @@ def test_no_net_patch_integration_evidence(python_exe, tmp_path):
     run = tmp_path / 'run'
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--paths-file', str(path), '--output-dir', str(run)))
     packet = read(run / 'shard-r1.json')
-    assert packet['paths'] == [] and packet['commit_evidence']['merges'][0]['commit'] == tip
+    assert packet['slot']['paths'] == [] and packet['commit_evidence']['merges'][0]['commit'] == tip
     save(run / 'reports/r1.json', answer(packet))
     assert payload(stage(python_exe, repo, run))['result']['boundary_required']
     assert read(run / 'boundary-packet.json')['boundaries'][0]['kind'] == 'integration_interaction'
@@ -198,11 +215,10 @@ def test_accepted_local_round_replays_old_seam_after_clear(python_exe, tmp_path)
     (repo / 'src/file00.py').write_text('changed = True\n')
     commit(repo)
     followup = run / 'next'
-    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(followup), '--against', 'HEAD~1'))
-    assert read(followup / 'plan.json')['request']['against'] == tip
+    assert mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(followup), '--against', 'HEAD~1').returncode
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(followup)))
     packet = read(followup / 'shard-r1.json')
-    assert packet['paths'] == ['src/file00.py'] and packet['left'] == tip and packet['round_number'] == 2
+    assert packet['slot']['paths'] == ['src/file00.py'] and packet['left'] == tip and packet['round_number'] == 2
     save(followup / 'reports/r1.json', answer(packet))
     assert payload(stage(python_exe, repo, followup))['result']['boundary_required']
     assert record(python_exe, repo, followup).returncode and load(repo, 'code_review') == tip
@@ -231,38 +247,41 @@ def test_boundary_repair_related_files_and_short_against(python_exe, tmp_path, f
     commit(repo)
     run = tmp_path / 'run'
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(run)))
-    reviewer = answer(read(run / 'shard-r1.json'))
+    packet = read(run / 'shard-r1.json')
+    reviewer = answer(packet)
     reviewer['handoff_digest']['boundary_hints'] = ['src/other.py:1']
-    save(run / 'reports/r1.json', reviewer)
-    assert payload(stage(python_exe, repo, run))['result']['boundary_required']
-    packet = read(run / 'boundary-packet.json')
-    edge, hint = packet['boundaries']
-    assert hint['boundary_id'] == 'hint:r1:0'
+    edge, = packet['boundaries']
     assert (edge['contract'], edge['source_path'], edge['target_path']) == ('schemas/api.proto', 'src/check.py', 'lib/peer.py')
-    row = boundary(packet)
-    row['checks'][0].update(result='finding', evidence='见src/service.py:1异常')
-    row['checks'][1]['evidence'] = 'src/other.py:1'
-    row['findings'].append(dict(id='r1-boundary-f1', priority=1, path='src/handler.py', line=1, trigger='读取', impact='错误',
-                                evidence='src/handler.py:1 -> src/root.py:1，另见my_src/other.py:1'))
-    save(run / 'reports/boundary.json', row)
+    versions = {i['path']: i['comparisons'] for i in packet['slot']['items']}
+    key = 'r1-r1-f1'
+    check, = reviewer['boundary_checks']
+    check.update(result='finding', finding_ids=[key], evidence='src/handler.py:1')
+    check['locations'].append(point('src/handler.py', versions['src/handler.py'][0]))
+    finding = issue(dict(versions=versions), key, 'src/handler.py', edge=edge['boundary_id'])
+    finding['anchors'].append(dict(path='src/root.py', comparison=1, boundary_id=''))
+    reviewer['findings'].append(finding)
+    save(run / 'reports/r1.json', reviewer)
+    assert not payload(stage(python_exe, repo, run))['result']['boundary_required']
+    adjudicate(python_exe, repo, run, key)
     tip = sha(repo)
     (repo / fix).write_text('fixed\n')
     commit(repo)
     repair = run / 'repair'
     against = tip[:10] if fix == 'schemas/api.proto' else tip
-    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(repair), '--against', against, '--single-incremental'))
+    attempted = mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(repair), '--against', against, '--single-incremental')
+    if fix not in ('schemas/api.proto', 'src/root.py'):
+        assert attempted.returncode and not repair.exists()
+        return
+    payload(attempted)
     save(repair / 'reports/r1.json', answer(read(repair / 'shard-r1.json')))
     assert payload(stage(python_exe, repo, repair))['result']['boundary_required']
-    packet = read(repair / 'boundary-packet.json')
-    assert packet['assigned_previous_findings'][0]['id'] == 'r1-boundary-f1'
-    row = boundary(packet)
-    row['previous_findings'] = [dict(id='r1-boundary-f1', state='resolved', evidence=fix + ':1')]
+    page = read(repair / 'boundary-packet.json')
+    row = boundary(page)
+    if page['assigned_previous_findings']:
+        location = point(fix, page['contracts'][fix]['comparisons'][0])
+        row['previous_findings'] = [dict(id=key, state='resolved', evidence=fix + ':1', locations=[location])]
     save(repair / 'reports/boundary.json', row)
-    result = record(python_exe, repo, run)
-    if fix == 'src/other.py':
-        assert result.returncode and '缺少对应 finding' in result.stderr and not load(repo, 'code_review')
-    else:
-        assert payload(result)['result']['recorded'] and load(repo, 'code_review') == sha(repo)
+    assert payload(record(python_exe, repo, run))['result']['recorded']
 
 
 @pytest.mark.parametrize('rename', [True, False])
@@ -271,9 +290,9 @@ def test_shard_repair_exact_move_or_referenced_root(python_exe, tmp_path, rename
     for key in ('r1', 'r2'):
         row = answer(read(run / f'shard-{key}.json'))
         if key == 'r1':
-            row['findings'].append(dict(id='r1-r1-f1', priority=1, path='src/file00.py', line=1, trigger='读取', impact='错误',
-                                        evidence='src/file00.py:1 -> src/file01.py:1'))
+            row['findings'].append(from_packet(read(run / 'shard-r1.json'), 'r1-r1-f1', 'src/file00.py', 'src/file01.py'))
         save(run / f'reports/{key}.json', row)
+    adjudicate(python_exe, repo, run, 'r1-r1-f1')
     if rename:
         (repo / 'src/file00.py').rename(repo / 'src/renamed.py')
     else:

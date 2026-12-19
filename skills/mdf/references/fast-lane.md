@@ -16,8 +16,15 @@
 | `classify` | `--policy-ref <目标提交> --head <候选> [--source <分支>]` | 返回 `maint`、`code` 或 `standard` 及原因。分级只读 Git 对象和目标策略。 |
 | `start` | `--slug <slug>` | 从集成目标建立 `fast/<slug>` 与独立 worktree。 |
 | `check` | 在已提交的源 worktree 运行 | 对归属 module 及其下游执行 lint、build、quick，并运行 closeout branch check。 |
-| `finish` | `[--message <Conventional Commit>] [--backend codex\|cursor]` | 核验历史、整理未共享段、验证和轻审后，local 用 no-ff 合入，PR mode 创建或更新原 PR。 |
+| `finish` | `[--message <Conventional Commit>] [--backend codex]` | 核验历史、整理未共享段、验证和轻审后，local 用 no-ff 合入，PR mode 创建或更新原 PR。 |
 | `promote` | `--work <工作描述>` | 在原 fast 分支建立标准 adhoc 账本；沿用已有工作和 PR，继续 adhoc 各项检查。 |
+
+finish 只接受一次 --backend codex，省略时也使用 codex。其他值在取锁、续办和复用前报 unsupported_reviewer_backend。
+有效 pass 仍可复用。需要调用时只在 policy_ref 临时 worktree 轻审完整 diff 一次，不可用时停止。
+
+- Cursor-only 项目需要 Tier 1 轻审时，先配置 Codex，再执行 `/mdf fast-lane finish --backend codex`。
+- 符合条件的 clean fast/<slug> 可主动执行 `/mdf fast-lane promote --work <工作描述>`。保留已有 PR，走标准 adhoc 检查。
+  其他分支使用既有标准入口。升舱仍须审查，项目 CI 的 [runner 依赖](ci-review.md#切换-runner) 不变。
 
 ### 分级与边界
 

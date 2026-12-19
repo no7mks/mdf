@@ -204,6 +204,10 @@ def incremental_report(state='reopened'):
     context = {'source': 'feature/example', 'delivery_base': '0' * 40, 'review_base': 'a' * 40, 'review_head': 'b' * 40,
                'policy_ref': 'c' * 40, 'rules': {}, 'rules_sha256': rules_fingerprint({}), 'roster': {'reviewers': 1, 'review_strategy': 'replicate'},
                'round': 'incremental', 'paths': slot['paths'], 'incomplete': [], 'previous_report': prior, 'review_plan': plan}
+    from support_review import synthetic, issue
+    plan.update(left=context['review_base'], head=context['review_head'], integration={}, plan_sha256='a' * 64)
+    synthetic(context)
+    old.update(issue(context, old['id'], old['path']))
     previous_plan = dict(plan, round_number=1, assigned_previous_findings={'r1': [], 'boundary': []})
     prior.update(passing(dict(context, review_plan=previous_plan, previous_report=None, context_sha256='prior')))
     prior['reviewers'][0]['findings'] = [old]
@@ -269,7 +273,7 @@ def test_ci_runner_accepts_confirmed_initial_release_base(python_exe, tmp_path, 
     def invoke(repo, backend, prompt, body, schema, prefix):
         from support_review import shard
         if 'slot' in body:
-            return shard(body['slot'], body['rules_sha256'])
+            return shard(body)
         return dict(decision='pass', incomplete=[], adjudications=[])
     monkeypatch.setattr(runner, 'invoke', invoke)
     args = SimpleNamespace(repo=str(work), source='release/1.2.1', head='HEAD', policy_ref=policy,
@@ -303,7 +307,8 @@ def test_first_release_incremental_round_keeps_fixed_base_and_old_blockers(pytho
     (work / 'src/service.py').write_text('changed = -1\n')
     commit(work)
     initial = context(work, 'release/1.2.1', 'HEAD', policy, policy)
-    _, _, finding = incremental_report()
+    from support_review import issue
+    finding = issue(initial, 'r1-r1-f1', 'src/service.py')
     previous = passing(initial)
     previous['reviewers'][0]['findings'] = [finding]
     previous.update(decision='changes_requested', adjudications=[{
@@ -319,7 +324,7 @@ def test_first_release_incremental_round_keeps_fixed_base_and_old_blockers(pytho
         report['reviewers'][0]['previous_findings'][0]['state'] = 'reopened'
         with pytest.raises(MDFError):
             validate(current, report)
-        report['reviewers'][0]['findings'] = [finding]
+        report['reviewers'][0]['findings'] = [issue(current, finding['id'], finding['path'])]
         report['adjudications'] = previous['adjudications']
         report['decision'] = 'changes_requested'
         assert validate(current, report)['decision'] == 'changes_requested'

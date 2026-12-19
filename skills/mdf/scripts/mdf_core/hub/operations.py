@@ -43,6 +43,14 @@ def submit(root, args, raw=None):
             return task
         require(task["status"] in ("active", "pausing"), "当前状态不能交卷")
     binding(task)
+    if task["role"] == "reviewer" and args.status == "done":
+        from mdf_core.reviewing.reviewer_cli import unique
+        from mdf_core.foundation.errors import MDFError
+        try:
+            json.loads(raw, object_pairs_hook=unique)
+        except ValueError as exc:
+            raise MDFError("reviewer 回执 JSON 无效", code="invalid_review_report") from exc
+        preflight(task)
     if args.status == "done" and task["write_set"]:
         require(args.output_sha and head(Path(task["local"]["target"])) == args.output_sha, "须交接实际 HEAD")
         require(task["role"] not in ("qa", "dev") or task.get("prepared"), "尚未核验共同设计")

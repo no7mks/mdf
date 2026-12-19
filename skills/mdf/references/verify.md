@@ -228,7 +228,7 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 1. 步骤 2 保存的原命令与左端点沿用到本轮复审完成；失败先在 4 核报告，再修复并提交后回 3 增量复测。
 2. 步骤 5 修绿后检查相对左端点的净变化，核对 HEAD 及 staged/unstaged/untracked，不能只看已提交 diff；工具生成的业务改动也须纳入。
 3. 实现、tests、fixtures 或验证配置有改动时，提交相关路径，退勾 code-review、验证及后续项，并保存待复审草稿。
-4. 修绿后将草稿标明待复审，固定左端点到当前 HEAD；委托 `references/code-review.md` 做 1 人增量审查，超限按[容量契约](code-review-sharding.md)分片，不改冻结 roster。
+4. 修绿后将草稿标明待复审，固定左端点到当前 HEAD；委托 `references/code-review.md` 做 1 人增量审查，按[分片契约](code-review-sharding.md)固定单槽，不改冻结 roster。
 5. 增量审查通过后，记录本轮已审 HEAD，推进操作左端点并更新、提交续办备注；交付起点不变，未完成审查不得推进。
 6. 增量审查未改业务且原报告仍匹配原 scope、命令与选题时，沿用刚完成的通过报告进入 6。
 7. 审查修复改了业务，或报告被覆盖/不匹配时，回 3 恢复证据并增量补测；仅对已审终点后的新业务改动再次复审。
