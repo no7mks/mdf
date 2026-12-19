@@ -93,7 +93,8 @@ def recover(repo, root, last, link):
         checked = read_json(root / 'verification.json')
         if checked['review_head'] == read_json(last / 'plan.json')['head']:
             require(checked == verification_result(root, checked['checked_head']), '前轮验收记录不符')
-            return verify_run(repo, last, historical=True)
+            record, prior = verify_run(repo, last, historical=True)
+            return record, retain_assigned(record['plan'], prior)
     saved = read_json(last / 'plan.json')
     ctx, record = prepare_run(repo, last, saved['request'], saved=saved, historical=True)
     if last != root:
@@ -122,16 +123,20 @@ def recover(repo, root, last, link):
     require(expected == {p.stem for p in reports.glob('*.json')}, '前轮回执集合不符')
     if not expected or (has_pages and not any(k.startswith('boundary') for k in expected)):
         require(reports.stat().st_mtime_ns == link['reports_stamp'], '前轮回执已被移除')
-    # 只传线索。保留已派的旧项以及所有新发现，边界按原图和已提交 handoff 复核。
-    prior = dict(superseded=True, reviewers=reviewers, boundary_review=dict(id='boundary', executed=True, findings=findings, checks=checks))
+    # 仅保留已提交的线索。失败 check 约束合流分类和修复路径，不重挂旧边。
+    prior = dict(reviewers=reviewers, boundary_review=dict(id='boundary', executed=True, findings=findings, checks=checks))
     if ctx.get('previous_report'):
         prior['local_commits'] = ctx['previous_report'].get('local_commits', [])
         checks.extend(c for c in ctx['previous_report']['boundary_review']['checks'] if c['result'] == 'finding')
+    return record, retain_assigned(plan, prior)
+
+
+def retain_assigned(plan, prior):
+    # 被替换轮不能关闭在案旧项。按原 ID 合并，保留已复开的完整 finding。
     current = old_findings(prior)
-    for slot, assigned in plan['assigned_previous_findings'].items():
-        missing = [{k: v for k, v in f.items() if k not in ('current_path', 'untouched_path')} for f in assigned if f['id'] not in current]
-        if slot == 'boundary':
-            findings.extend(missing)
-        elif missing:
-            reviewers.append(dict(id=slot, slot_id=slot, findings=missing, handoff_digest=dict(boundary_hints=[], exported_changes=[])))
-    return record, prior
+    for assigned in plan['assigned_previous_findings'].values():
+        for item in assigned:
+            if item['id'] not in current:
+                original = {k: v for k, v in item.items() if k not in ('current_path', 'untouched_path')}
+                prior['boundary_review']['findings'].append(original)
+    return prior

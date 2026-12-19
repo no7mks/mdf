@@ -38,7 +38,7 @@
 - 同时读取必要上下文，不仅审 diff、标题或文件名。
 - 审查正确性、验收覆盖、测试质量、code smell、架构合理性与非必要复杂度。
 - MDF rule 与 project rule 原文均须传入；冲突时 project rule 优先。
-- replicate 每人独立全审。partition 每条路径恰归一人。只审本槽 paths，回执逐路径与清单一致。
+- replicate 每人独立全审。partition 每条路径恰归一人。按本槽 paths 逐路径交卷，可查证未改代码。
   - 以包内规则为准。逐路径用固定 left、head 自取文件和 diff，缺少必需对象或未读完须报告失败，不得回退当前 HEAD 或工作区。
   - 用 git --no-replace-objects，按字面路径执行 ls-tree、show <ref>:<path> 和 diff --no-ext-diff --no-textconv --no-renames <left> <head> -- <path>。
   - dirty 按 layers 逐路径核对 left → index、index → worktree 和 untracked 新增。null 表示缺失，按 mode 核对类型和权限。
@@ -47,6 +47,22 @@
 - 单人覆盖全部范围；同一轮的审查者不共享彼此 findings。
 - `.mdf/modules.yaml` 的 ignore、规模与拆分规则遵循固定策略和测量报告，不手工重复计数。
 - 默认 release 不得因 child 已审而跳过上一正式版本以来的变化；独立 against 按指定历史版本与当前 HEAD。
+
+## 两阶段交接
+
+2A 从每条 diff 追查实际调用方、下游行为、错误传播和共享状态，必要时读取未改代码。按下表交卷。
+
+| 输出 | 内容 |
+| --- | --- |
+| handoff_digest.exported_changes | 记录对外行为变化。standard 只有正向核实全部消费者及其影响后才可省略 hint |
+| handoff_digest.boundary_hints | 无法穷举消费者或排除风险时必须写明位置和原因，包括配置分发及隐式、传递依赖 |
+| findings | 直接报告已确认的缺陷，禁止降为 hint 或只写 export。另有未判清的影响时同时报 hint |
+
+- 非 skip 轮验齐 2A 后都做 boundary 校验。仅本轮静态边、分给 2B 的旧项、任一槽的 hint 或 sharded 多片的 export 触发独立只读 2B。
+- standard 含 replicate。即使其他义务触发 2B，也不为 standard 的 export 加 check。
+- 2B 可查证边、交接摘要和旧项引用的路径。每个 expected_boundary_ids 成员恰有一条带定位证据的 check。旧项另填复核表。
+- 两阶段均须逐一复核分配的旧项，给出定位证据。untouched_path 判 resolved 须引本轮实际变化的 path:line。
+  合流只认 changed 和净契约变化。复开须保留原 ID、级别和完整 finding，禁止 pass。
 
 ## 独立报告
 

@@ -7,6 +7,7 @@
 - delivery 的 test_review_integration.py 从真实分叉验证冻结范围、材料间隔、历史链、Hub 复领与两种完成入口。
 - delivery 的 test_review_reentry.py 验证重复绑定、未完工重派、并发竞争、两阶段旧项、超大 Git 证据和 Hub 完整载荷。
 - gitflow 的 test_boundary_pages.py 模拟 reviewer backend，验证 CI controller 每页单独调用和总覆盖。
+- test_sharded_ci.py 对照本地与 CI 逐轮回放的 2B 义务。test_review_packets.py 验证验父、空路径旧项和完整交付 Record。
 - 跨流程用例归入 delivery 的本地回执与 Hub、gitflow 的 CI 发布与独立旁路、github_flow 的合流与同步。
 
 运行及报告复用遵循[测试约定](conventions.md)。

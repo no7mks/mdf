@@ -57,7 +57,7 @@
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
 | review-packet | --repo --output-dir；可选 --stage shards、boundary 或 verify | 落盘载荷，返回清单与摘要 |
-| review-record | --repo --against --head；可选 --initial-base --failed --run-dir | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
+| review-record | --repo --against --head；记录须 --run-dir，可选 --initial-base。失效用 --failed | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
   - `support/*` 合入 trunk 为 `support_merge_forbidden`。默认离线，显式 collect-evidence 才访问平台。
@@ -81,7 +81,8 @@
 - `net_increment` 是实际审查范围；`--force` 使用正常左端点。dirty 仍读取 clear commit，
   输出暂存、未暂存和未跟踪改动的审查范围，此时 `skip_review` 为 false。
 - `size.reviewers` 取 plan.slots 长度。载荷、只读目录与收口覆盖门见[审查分片](../../../skills/mdf/references/code-review-sharding.md)。
-- sharded、有边界或超过原分片阈值的完整审查需要 --run-dir。提供目录时重算并核验全部回执。局部轮、skip 和 dirty 起审不记录。
+- 本实例有适用父轮时 review-prepare 只供预览。普通增量优先以本实例已验端点为准。按[分片规则](../../../skills/mdf/references/code-review-sharding.md)验父后再判 skip。
+- 完整交付非 skip 首轮和增量都需要 --run-dir。缺 run、父链断开或缺必需回执均拒录。局部轮、skip 和 dirty 起审不记录。
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
   - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、

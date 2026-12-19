@@ -125,7 +125,7 @@
    左端点 tip、完整或缩写 SHA）。本条仅约束审查正文；父 PR 返工备注单列保留恢复所需 SHA。
 4. 进行中带 tip 的段落不得留在终稿；分报告已合并后不再作为核对对象。
 5. 提交终稿；有账本时将 `objectives.md` 的 code-review 项改为 `[x]` 并提交。
-   - 完整交付提交后调用 `review-record --repo <repo> --against <本轮左端点> --head <最终 HEAD> --run-dir <run>`。
+   - 本地 clean 完整交付的非 skip 首轮和增量提交后均调用 `review-record --repo <repo> --against <本轮左端点> --head <最终 HEAD> --run-dir <本轮根目录>`。
      首次 release 另传 `--initial-base <已确认基线>`。按[分片覆盖门](code-review-sharding.md)核验，局部轮不推进 clear。
    - 必须核验 `result.recorded` 为 `true`，不得仅凭退出码 0 或 `ok: true` 视作完成；为 `false` 时按 `reason` 诊断报告，不误记完成，也不得删改 clear 状态绕过。
    - 跳过、只读或 dirty 轮保持原 clear commit；clean 轮有阻断项时，以本轮固定 HEAD 传 `--failed` 使同内容旧 clear 失效。

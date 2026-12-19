@@ -41,6 +41,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" project-rules --repo "$REPO_ROOT" --stage <de
   - 不得只传路径、摘要或依赖会话继承；未配置时明确 project rule 为无。
   - partition 也完整传递，由执行者结合切片判断适用项。
 - code-review 保留固定 opening，之后附完整规则；冲突条款按 project 优先解释。
+- 项目文本要求的独立审查由主 Agent 另行落实，不改变 Core 的 2B 触发条件。
 - 独立调用与 deliver、close-out 等内部委托均由阶段入口加载，不在调用方另建分支。
 
 ## 同轮证据与续办
@@ -54,7 +55,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" project-rules --repo "$REPO_ROOT" --stage <de
 - 新增、删除配置、换路径或内容变化均视为规则变更；缺证据且当前有配置也不能视为一致。
 - 发现变更先停止并说明差异，等用户确认；已确认同一变更则不重复询问。
   - design 确认后返回 Clarify，按新规则重新确认方案并交给 Baseline。
-  - code-review 确认后从固定交付基线到当前 review_head 开新一轮完整审查，不复用旧报告。
+  - code-review 确认后从固定交付基线到当前 review_head 开新一轮完整审查，带齐可恢复的旧项逐一复核。
 - 未配置时以无项目 rule 核对，无需内容指纹；不要求为此补写已有报告。
 - 其他无法恢复本轮原文或核对证据的情况停止报告，不推断一致，不记录通过。
 - rule 在阶段完成后变化，原完成结果不证明符合新规则；再次进入本阶段先按上述规则处理。

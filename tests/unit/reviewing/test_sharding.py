@@ -74,7 +74,7 @@ def test_buckets_moves_dfs_oversized_and_order(tmp_path):
     assert plan['shared_overlaps'] == {'app/shared': ['app', 'peer'], 'src/lib/key': ['app', 'lib']}
     assert [s['buckets'][0] for s in plan['slots']] == ['module:lib', 'module:app', 'shared:app+peer', '_unowned', '_unowned']
     assert plan['slots'][-1]['oversized_single_file'] and not plan['slots'][-1]['within_capacity']
-    edges = graph(plan, cfg, [], {'src/code': 'src/lib/key'}, {'unknown_merges': ['abc']}, None, None)
+    edges = graph(plan, cfg, [], {'src/code': 'src/lib/key'}, {'unknown_merges': ['abc']})
     assert {e['kind'] for e in edges} == {'module_dependency', 'shared_overlap', 'cross_shard_move', 'integration_interaction'}
     plan['boundaries'] = edges
     previous = dict(reviewers=[dict(id='r3', findings=[dict(path='src/code', id='a'), dict(path='src/code', id='b'),
@@ -95,7 +95,7 @@ def test_same_module_partition_binary_and_unchanged_dependency(tmp_path):
     plan = plan_review(paths * 2, cfg, stats, {}, roster=dict(review_strategy='partition', reviewers=3))
     assert sorted(len(s['paths']) for s in plan['slots']) == [1, 2, 2]
     assert sorted(p for s in plan['slots'] for p in s['paths']) == paths
-    plan['boundaries'] = graph(plan, cfg, [], {}, None, None, None)
+    plan['boundaries'] = graph(plan, cfg, [], {}, None)
     edge, = plan['boundaries']
     assert edge['kind'] == 'module_dependency' and edge['slots'] == ['r1', 'r2', 'r3']
     reviewers = [dict(slot_id=s['slot_id'], handoff_digest=dict(boundary_hints=[s['paths'][0]], exported_changes=[])) for s in plan['slots']]
@@ -107,13 +107,13 @@ def test_hunks_and_boundary_budget():
     assert hunks(diff)[0]['long_lines'][0]['window_bytes'] == 8192
     assert hunks(diff)[1]['offset'] == diff.index('@@ -5')
     edges = [dict(kind='contract_change', slots=['r1'], contract='x.proto', source='X' * 2048, boundary_id=str(i)) for i in range(90)]
-    plan = dict(boundaries=edges, slots=[dict(model='first')], assigned_previous_findings={'boundary': []}, round_number=1)
+    plan = dict(mode='standard', boundaries=edges, slots=[dict(model='first')], assigned_previous_findings={'boundary': []}, round_number=1)
     ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules_sha256='r', contract_diffs={'x.proto': diff})
     rows = [dict(slot_id='r1', handoff_digest=dict(boundary_hints=['api:1'], exported_changes=['api:3']))]
     batches = pages(ctx, rows)
     assert len(batches) >= 2 and all(serialized(p) <= MAX_BOUNDARY_BYTES and 'x' * 10000 not in str(p) for p in batches)
-    assert [b for p in batches for b in p['expected_boundary_ids']] == [str(i) for i in range(90)] + ['hint:r1:0', 'export:r1:0']
-    assert not obligations(dict(boundaries=[], mode='standard'), rows)
+    assert [b for p in batches for b in p['expected_boundary_ids']] == [str(i) for i in range(90)] + ['hint:r1:0']
+    assert [e['boundary_id'] for e in obligations(dict(boundaries=[], mode='standard'), rows)] == ['hint:r1:0']
 
 
 def test_many_hints_on_shared_edge_are_paged_without_loss():
@@ -150,25 +150,23 @@ def test_evidence_and_handoff_limits():
 
 
 @pytest.mark.parametrize('consumer_changed', [True, False], ids=['sibling', 'unchanged-consumer'])
-def test_single_delta_rechecks_module_boundary(tmp_path, consumer_changed):
+def test_single_delta_does_not_inherit_module_boundary(tmp_path, consumer_changed):
     cfg = config(tmp_path, {'api': ['api/**'], 'core': ['core/**'], 'other': ['other/**']})
     cfg.modules['api'] = replace(cfg.get('api'), depends_on=('core',))
     paths = ['core/c.py', 'api/a.py' if consumer_changed else 'other/x.py']
     prior = plan_review(paths, cfg, rows(paths, lines=501), {}, roster=dict(reviewers=2, review_strategy='partition'))
-    prior['boundaries'] = graph(prior, cfg, [], {}, None, None, None)
+    prior['boundaries'] = graph(prior, cfg, [], {}, None)
     edge, = prior['boundaries']
     assert edge['kind'] == 'module_dependency' and len(edge['slots']) == (2 if consumer_changed else 1)
     reviewers = [dict(slot_id=s['slot_id'], handoff_digest=dict(boundary_hints=[], exported_changes=[])) for s in prior['slots']]
     if consumer_changed:
         reviewers[1]['handoff_digest']['boundary_hints'] = ['api/a.py:1']
     checks = [dict(boundary_id=e['boundary_id'], result='ok') for e in obligations(prior, reviewers)]
-    previous = dict(reviewers=reviewers, boundary_review=dict(executed=True, checks=checks, findings=[]))
+    assert len(checks) == (2 if consumer_changed else 1)
     delta = ['api/b.py' if consumer_changed else 'api/client.py']
     plan = plan_review(delta, cfg, rows(delta), {}, single=True)
     assert plan['mode'] == 'standard'
-    edges = graph(plan, cfg, [], {}, None, previous, prior)
-    assert edge['boundary_id'] in {e['boundary_id'] for e in edges}
-    assert len(edges) == (2 if consumer_changed else 1)
+    assert graph(plan, cfg, [], {}, None) == []
 
 
 def test_untouched_boundary_resolved_by_external_contract():
@@ -196,3 +194,58 @@ def test_chinese_evidence_and_exact_path_boundaries():
         item['evidence'] = evidence
         with pytest.raises(MDFError):
             findings(ctx, row, 'r1', [old])
+
+
+@pytest.mark.parametrize('strategy', ['partition', 'replicate'])
+@pytest.mark.parametrize('trigger', ['export', 'static', 'hint', 'old'])
+def test_export_checks_only_for_sharded_slots(tmp_path, strategy, trigger):
+    cfg = config(tmp_path, {'core': ['src/**']})
+    paths = ['src/a.py', 'src/b.py']
+    plan = plan_review(paths, cfg, rows(paths), {}, roster=dict(reviewers=2, review_strategy=strategy))
+    plan.update(boundaries=graph(plan, cfg, [], {}, None), round_number=2, assigned_previous_findings={'boundary': []})
+    assert not plan['boundaries']
+    expected = []
+    reports = [dict(slot_id=s['slot_id'], handoff_digest=dict(exported_changes=[], boundary_hints=[])) for s in plan['slots']]
+    reports[1]['handoff_digest']['exported_changes'] = ['src/b.py:1 changed type']
+    if trigger == 'static':
+        plan['boundaries'].append(dict(boundary_id='static'))
+        expected.append('static')
+    if trigger == 'hint':
+        reports[0]['handoff_digest']['boundary_hints'].append('src/a.py:1 unresolved consumer')
+        expected.append('hint:r1:0')
+    if trigger == 'old':
+        plan['assigned_previous_findings']['boundary'].append(dict(id='r1-boundary-f1'))
+    if strategy == 'partition':
+        expected.append('export:r2:0')
+    ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='b', rules_sha256='r', contract_diffs={})
+    batch = pages(ctx, reports)
+    assert bool(batch) == bool(expected or trigger == 'old')
+    assert [key for page in batch for key in page['expected_boundary_ids']] == expected
+
+
+def test_id_origin_and_exact_path_win_over_previous_recipient(tmp_path):
+    cfg = config(tmp_path, {'core': ['src/**']})
+    paths = ['src/a.py', 'src/b.py']
+    plan = plan_review(paths, cfg, rows(paths), {}, roster=dict(reviewers=2, review_strategy='partition'))
+    ordinary = ['r1-r1-f1', 'r0-boundary-f1', 'r1-boundary-f01', 'r1-boundary-f1x']
+    previous = dict(reviewers=[dict(id='r1', findings=[dict(id='r12-boundary-f2', path=paths[0])])],
+                    boundary_review=dict(id='boundary', findings=[dict(id=k, path='src/original.py') for k in ordinary]))
+    previous['boundary_review']['findings'].extend([dict(id='r2-r2-f3', path='src/old.py'), dict(id='r2-r2-f4', path='outside.py')])
+    assigned = route(plan, cfg, previous, {'src/original.py': paths[1]})
+    assert [f['id'] for f in assigned['boundary']] == ['r12-boundary-f2', 'r2-r2-f4']
+    assert [f['id'] for f in assigned['r2']] == ordinary
+    assert all(f['current_path'] == paths[1] and not f['untouched_path'] for f in assigned['r2'])
+    assert [f['id'] for f in assigned['r1']] == ['r2-r2-f3'] and assigned['r1'][0]['untouched_path']
+
+
+def test_standard_transitive_consumers_require_current_hint(tmp_path):
+    cfg = config(tmp_path, {name: [name + '/**'] for name in 'bad'})
+    for name, dep in [('b', 'a'), ('a', 'd')]:
+        cfg.modules[name] = replace(cfg.get(name), depends_on=(dep,))
+    paths = ['b/input.py']
+    plan = plan_review(paths, cfg, rows(paths), {})
+    plan['boundaries'] = graph(plan, cfg, [], {}, None)
+    row = dict(slot_id='r1', handoff_digest=dict(exported_changes=['b/input.py:1 new argument'], boundary_hints=[]))
+    assert not obligations(plan, [row])
+    row['handoff_digest']['boundary_hints'].append('b/input.py:1 configuration may reach D')
+    assert [e['boundary_id'] for e in obligations(plan, [row])] == ['hint:r1:0']
