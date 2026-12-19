@@ -8,6 +8,7 @@ import tempfile
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.semver import bump_kind, required_bump
 from mdf_core.foundation.textutil import stable_semver
+from mdf_core.inspection.validate_reconcile import accepts_release_bump
 from mdf_core.lifecycle.closeout_render import (
     aggregate_change_metadata, render_version_change, update_changelog_text, update_manifest_release,
 )
@@ -122,7 +123,7 @@ def prepare_records(repo, release, spec, release_date, *, object_confirmations=(
     previous = release["previous_version"]
     before = (0, 0, 0) if previous == "none" else stable_semver(previous)
     minimum, actual = required_bump(before, categories or {"none"}, breaking), bump_kind(before, stable_semver(version))
-    if {"patch": 1, "minor": 2, "major": 3}[actual] < {"patch": 1, "minor": 2, "major": 3}[minimum]:
+    if not accepts_release_bump(repo, release, version, actual, minimum):
         raise MDFError("版本提升不满足已查证的变更类别", code="invalid_version")
     is_hotfix = release["kind"] == "hotfix"
     writes, removals = ({}, []) if is_hotfix else plan_archive(repo, release, snapshots)
