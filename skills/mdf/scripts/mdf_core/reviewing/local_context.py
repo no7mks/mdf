@@ -52,8 +52,8 @@ def seal(body, limit=MAX_PACKET_BYTES):
     return body
 
 
-def shard_packet(repo, ctx, slot, *, index_dir=None):
-    from .dispatch import overhead, reviewer, budget
+def shard_packet(repo, ctx, slot):
+    from .dispatch import budget
     plan = ctx['review_plan']
     key = slot['slot_id']
     checks = set(slot['assigned_boundary_ids'])
@@ -77,20 +77,17 @@ def shard_packet(repo, ctx, slot, *, index_dir=None):
         if plan.get('rule_paths'):
             body['commit_evidence']['rule_paths'] = plan['rule_paths']
 
-    def reserve():
-        directory = index_dir if 'item_pages' in body else None
-        prompt = reviewer(key, plan['round_number'], index_dir=directory)
-        return max(ctx.get('hub_overhead', {}).get(key, 0), overhead(prompt, 'cursor'))
+    reserve = ctx.get('hub_overhead', {}).get(key, 0)
 
     def oversized():
-        return serialized(dict(body, packet_sha256='0' * 64)) + reserve() > MAX_PACKET_BYTES
+        return serialized(dict(body, packet_sha256='0' * 64)) + reserve > MAX_PACKET_BYTES
 
     if plan['integration'] and oversized():
         packet_files.compact_evidence(body, ctx)
     if oversized() and slot['items']:
         packet_files.compact_items(body, ctx)
     body['packet_sha256'] = digest(body)
-    budget(body, MAX_PACKET_BYTES, reserve())
+    budget(body, MAX_PACKET_BYTES, reserve)
     return body
 
 

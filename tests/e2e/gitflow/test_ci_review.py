@@ -51,12 +51,14 @@ def test_policy_rule_is_read_from_target_not_changed_source(python_exe, tmp_path
     assert result['rules_sha256'] == context['rules_sha256']
 
 
-@pytest.mark.parametrize('cursor', [False, True])
-def test_report_checker_accepts_both_cli_outputs(python_exe, tmp_path, monkeypatch, cursor):
+@pytest.mark.parametrize('envelope', ['plain', 'omitted', 'false'])
+def test_report_checker_accepts_offline_outputs(python_exe, tmp_path, monkeypatch, envelope):
     _, _, context = ready_context(python_exe, tmp_path, monkeypatch)
     report = passing(context)
-    if cursor:
-        report = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(report)}
+    if envelope != 'plain':
+        report = {'type': 'result', 'subtype': 'success', 'result': json.dumps(report)}
+        if envelope == 'false':
+            report['is_error'] = False
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))
     output.write_text(json.dumps(report))

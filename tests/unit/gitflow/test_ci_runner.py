@@ -197,11 +197,11 @@ def test_validate_partition_coverage(paths, claims, valid):
 
 @pytest.mark.parametrize('raw', ['invalid JSON', '{"type":"result","subtype":"error"}',
                                  '{"subtype":"success","result":"not JSON"}'])
-def test_cursor_output_failure_keeps_logs(monkeypatch, tmp_path, raw):
+def test_codex_missing_output_keeps_logs(monkeypatch, tmp_path, raw):
     module = load('review')
     monkeypatch.setattr(module.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout=raw, stderr='details'))
     with pytest.raises(MDFError):
-        module.invoke(tmp_path, 'cursor', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
+        module.invoke(tmp_path, 'codex', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
     assert (tmp_path / 'reviewer.stdout.log').read_text() == raw
     assert (tmp_path / 'reviewer.stderr.log').read_text() == 'details'
 
@@ -262,7 +262,7 @@ def test_ci_runner_detects_reviewer_writing_checkout(monkeypatch, tmp_path):
         return {'id': 'r1', 'paths': ['a.py']}
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
-                           backend='cursor', output_dir=str(tmp_path / 'output'))
+                           backend='codex', output_dir=str(tmp_path / 'output'))
     with pytest.raises(MDFError, match='只读边界'):
         module.run(args)
     assert (repo / 'unexpected.txt').exists()
@@ -295,9 +295,8 @@ def test_ci_runner_rejects_against_before_starting_agent(monkeypatch, tmp_path, 
     assert not (tmp_path / 'output').exists()
 
 
-@pytest.mark.parametrize('backend', ['codex', 'cursor'])
 @pytest.mark.parametrize('request_text', ['优先用 最强推理模型，备用另一模型', 'gpt-5.4, claude-opus-4-6'])
-def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, backend, request_text):
+def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, request_text):
     from mdf_core.execution.modules import ModulesConfig
     from mdf_core.reviewing.sharding import plan_review
     module = load('review')
@@ -306,15 +305,14 @@ def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, ba
     slots = plan_review(rows, ModulesConfig(), rows, {}, roster=roster)['slots']
 
     def run(command, **kwargs):
-        assert command[0] == ('codex' if backend == 'codex' else 'agent')
-        assert '--model' not in command and json.loads(kwargs['input'].removeprefix('review\n\n')) == body
-        if backend == 'codex':
-            Path(command[command.index('-o') + 1]).write_text('{}')
-        return SimpleNamespace(returncode=0, stdout='{"subtype":"success","result":"{}"}', stderr='')
+        assert command[0] == 'codex'
+        assert '--model' not in command and json.loads(kwargs['input']) == body
+        Path(command[command.index('-o') + 1]).write_text('{}')
+        return SimpleNamespace(returncode=0, stdout='events', stderr='')
 
     monkeypatch.setattr(module.subprocess, 'run', run)
     for body in [dict(slot=slots[0]), dict(slot=slots[1]), dict(boundaries=[], model=slots[0]['model'])]:
-        assert module.invoke(tmp_path, backend, 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
+        assert module.invoke(tmp_path, 'codex', 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
 
 
 def test_owner_excerpts_follow_new_lines_and_external_contracts():
@@ -355,7 +353,7 @@ def test_indexed_ci_retry_and_failed_last_write(monkeypatch, tmp_path):
             body = dict(body, slot=dict(body['slot'], items=entries))
         return shard(body)
     monkeypatch.setattr(runner, 'invoke', invoke)
-    args = SimpleNamespace(repo=repo, output_dir=output, source='feature/x', head='HEAD', policy_ref='develop', backend='cursor')
+    args = SimpleNamespace(repo=repo, output_dir=output, source='feature/x', head='HEAD', policy_ref='develop', backend='codex')
     original = local_context.write
     def fail_last(file, body):
         if file.name.startswith('index-') and body['items'][-1]['item'] == 819:
@@ -380,7 +378,7 @@ def test_indexed_ci_retry_and_failed_last_write(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("delta", [-1, 0, 1])
-def test_indexed_shard_reserves_real_cursor_path(tmp_path, delta):
+def test_indexed_shard_excludes_codex_argv(tmp_path, delta):
     from mdf_core.reviewing import dispatch
     from mdf_core.reviewing.capacity import MAX_PACKET_BYTES, serialized
     from mdf_core.reviewing.local_context import shard_packet
@@ -390,16 +388,17 @@ def test_indexed_shard_reserves_real_cursor_path(tmp_path, delta):
     directory = tmp_path / ('索引"路径' * 15) / 'indexes'
     original = shard_packet(None, data, slot)
     assert original['item_pages']
-    prompt = dispatch.reviewer(slot['slot_id'], 1) + f' 只读索引目录为 {directory}。'
-    size = serialized(original) + len(prompt.encode()) + 2
+    prompt = dispatch.reviewer(slot['slot_id'], 1, index_dir=directory)
+    assert str(directory) in prompt
+    size = serialized(original)
     data['rules']['mdf'] += 'x' * (MAX_PACKET_BYTES - size + delta)
     if delta > 0:
         with pytest.raises(MDFError) as err:
-            shard_packet(None, data, slot, index_dir=directory)
+            shard_packet(None, data, slot)
         assert err.value.details['excess'] == 1
     else:
-        packet = shard_packet(None, data, slot, index_dir=directory)
-        assert serialized(packet) + len(prompt.encode()) + 2 == MAX_PACKET_BYTES + delta
+        packet = shard_packet(None, data, slot)
+        assert serialized(packet) == MAX_PACKET_BYTES + delta
 
 
 @pytest.mark.parametrize('damaged', ['duplicate', 'symlink'])
@@ -412,3 +411,77 @@ def test_publish_rejects_untrusted_json(tmp_path, damaged):
     with pytest.raises(MDFError) as err:
         load('publish').publish(args)
     assert path.name in str(err.value) or link.name in str(err.value)
+
+
+@pytest.mark.parametrize('source', ['codex/workflow-switch', 'codex/contract-switch', 'pm/entry-mdf',
+                                    'pm/patch-record-1.0.0', 'feature/x', 'fast/code', 'ordinary'])
+@pytest.mark.parametrize('backend', ['cursor', 'unknown-untrusted', 'CODEX', ''])
+def test_backend_rejected_before_routing(tmp_path, monkeypatch, capsys, source, backend):
+    runner = load('review')
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    output = tmp_path / 'output'
+    args = ['review.py', '--repo', str(repo), '--source', source, '--target', 'master', '--head', 'HEAD',
+            '--policy-ref', 'master', '--backend', backend, '--output-dir', str(output), '--previous-report', 'missing']
+    monkeypatch.setattr(runner.sys, 'argv', args)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('不得调用 Git 或 reviewer'))
+    assert runner.main() == 1 and not list(repo.iterdir())
+    error, = output.iterdir()
+    assert error.name == 'error.json'
+    body = json.loads(error.read_text())
+    assert body['decision'] == 'error' and body['code'] == 'unsupported_reviewer_backend'
+    assert body['reason'] == capsys.readouterr().err.strip() and 'unknown-untrusted' not in body['reason']
+    if backend == 'cursor':
+        assert body['reason'] == '直接 reviewer 不支持 cursor，仅支持 codex。请检查 workflow 的 MDF_BACKEND、runner 和 --backend 参数。'
+
+
+@pytest.mark.parametrize('args', [[], ['--backend'], ['--backend', 'cursor', '--backend=codex'], ['--backend=codex', '--backend=cursor']])
+def test_backend_syntax_errors(tmp_path, monkeypatch, args):
+    runner = load('review')
+    monkeypatch.setattr(runner.sys, 'argv', ['review.py', '--repo', str(tmp_path), '--output-dir', str(tmp_path / 'out'), *args])
+    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: pytest.fail('不应启动'))
+    with pytest.raises(SystemExit) as error:
+        runner.main()
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+def test_unsafe_error_destination(tmp_path, monkeypatch, capsys):
+    runner = load('review')
+    repo, output = tmp_path / 'repo', tmp_path / 'out'
+    repo.mkdir()
+    output.mkdir()
+    (output / 'error.json').symlink_to(repo / 'error.json')
+    for destination in (repo, repo / 'dir', output, output / 'error.json' / 'dir'):
+        monkeypatch.setattr(runner.sys, 'argv', ['review.py', '--repo', str(repo), '--output-dir', str(destination), '--backend', 'cursor'])
+        assert runner.main() == 1 and capsys.readouterr().err and not list(repo.iterdir())
+
+
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+def test_owner_real_limit(tmp_path, monkeypatch, delta):
+    runner = load('review')
+    data = ctx()
+    monkeypatch.setattr(runner, 'context', lambda *_: data)
+    monkeypatch.setattr(runner, 'sha', lambda *_: data['review_head'])
+    monkeypatch.setattr(runner, 'snapshot', lambda *_: ['same', '', ''])
+    calls = []
+    original = runner.owner_input
+
+    def owner(*args):
+        body = original(*args)
+        body['context']['long'] = '中文'
+        body['context']['long'] += 'x' * (runner.MAX_OWNER_BYTES + delta - runner.serialized(body))
+        return body
+
+    def invoke(repo, backend, prompt, body, schema, prefix):
+        calls.append(prefix.name)
+        if 'slot' in body:
+            return shard(body)
+        assert runner.serialized(body) == runner.MAX_OWNER_BYTES + delta
+        return dict(decision='pass', incomplete=[], adjudications=[])
+
+    monkeypatch.setattr(runner, 'owner_input', owner)
+    monkeypatch.setattr(runner, 'invoke', invoke)
+    args = SimpleNamespace(repo=tmp_path / 'repo', output_dir=tmp_path / 'out', source='feature/x', head='HEAD', policy_ref='develop', backend='codex')
+    assert runner.run(args) == int(delta > 0)
+    assert calls == ['reviewer-1', 'reviewer-2'] + (['owner'] if delta <= 0 else [])
+    assert json.loads((args.output_dir / 'checked.json').read_text())['decision'] == ('pass' if delta <= 0 else 'needs-review')

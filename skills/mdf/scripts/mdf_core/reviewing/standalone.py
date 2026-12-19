@@ -22,7 +22,8 @@ def against_context(repo, against, max_shards=None):
     protocol = Path(__file__).resolve().parents[3] / 'references/reviewer-protocol.md'
     rules = {'modules': local['modules'], 'agents': local['agents'], 'mdf': protocol.read_text(encoding='utf-8'),
              'project': load_project_rule(repo, local['manifest'], 'code-review')}
-    review = freeze(repo, base, head, config, rules, max_shards=max_shards)
+    from .prepare import rule_changes
+    review = freeze(repo, base, head, config, rules, max_shards=max_shards, rules_changed=rule_changes(repo, base, head, False))
     result = {'schema_version': 3, 'mode': 'against', 'scope': 'head',
               'against': base, 'head': head, 'max_shards': max_shards, **review,
               'rules': rules, 'rules_sha256': rules_fingerprint(rules), 'incomplete': []}

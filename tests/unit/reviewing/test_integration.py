@@ -155,21 +155,22 @@ def test_explicit_manual_conclusion_and_exact_unicode_paths():
 
 @pytest.mark.parametrize('delta', [-1, 0, 1])
 @pytest.mark.parametrize('number', [1, 10, 100])
-def test_single_boundary_cursor_stdin(delta, number):
+def test_single_boundary_codex_stdin(delta, number):
     from mdf_core.reviewing.dispatch import boundary
     from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES
     old = dict(id='r1-boundary-f1', evidence='')
     ctx = fixture([], [old])
-    page, = pages(ctx, [], next_finding=number)
+    page, = pages(ctx, [])
     def size(body):
-        return serialized(body) + len(boundary(body, number).encode()) + 2
+        assert f'boundary-f{number}' in boundary(body, number)
+        return serialized(body)
     old['evidence'] = 'x' * (MAX_BOUNDARY_BYTES - size(page) + delta)
     if delta > 0:
         with pytest.raises(MDFError) as error:
-            pages(ctx, [], next_finding=number)
+            pages(ctx, [])
         assert error.value.code == 'review_capacity' and error.value.details['excess'] == delta
     else:
-        actual, = pages(ctx, [], next_finding=number)
+        actual, = pages(ctx, [])
         assert size(actual) == MAX_BOUNDARY_BYTES + delta
 
 
@@ -214,3 +215,51 @@ def test_streamed_blob_measurement_preserves_binary_and_line_boundaries():
             return super().read(count)
     for raw in (b'', b'\0' * 90000, b'x' * 65535 + b'\n', b'\n' * 65536 + b'x', b'a' * 8000 + b'\0'):
         assert blob_properties(Bounded(raw + b'\n'), len(raw)) == properties(raw)
+
+
+def test_native_against_page_binding_and_raw_schema():
+    from mdf_core.reviewing.packet_files import bind_boundary
+    ctx = dict(fixture([dict(boundary_id=str(i), evidence='x' * 70000) for i in range(2)], []), mode='against')
+    batches = pages(ctx, [])
+    assert len(batches) == 2
+    rows = []
+    for page in batches:
+        raw = receipt(ctx, page)
+        for key in ('packet_sha256', 'page_index', 'previous_findings'):
+            raw.pop(key)
+        raw['independence_degraded'] = page['page_index'] == 1
+        for field in ('packet_sha256', 'page_index'):
+            with pytest.raises(MDFError):
+                bind_boundary(ctx, page, dict(raw, **{field: page[field]}), 1)
+        bound, number = bind_boundary(ctx, page, raw, 1)
+        assert number == 1 and not {'page_index', 'packet_sha256'} & raw.keys()
+        rows.append(bound)
+    result = aggregate_pages(ctx, batches, rows)
+    assert result['independence_degraded'] and result['checks'] == [row['checks'][0] for row in rows]
+    assert not {'packet_sha256', 'page_index', 'previous_findings'} & result.keys()
+    for bad in (rows[::-1], rows[:1], [rows[0], dict(rows[1], packet_sha256='bad')]):
+        with pytest.raises(MDFError):
+            aggregate_pages(ctx, batches, bad)
+
+
+def test_untouched_reopen_and_unrelated_resolution():
+    from support_review import issue
+    ctx = fixture([], [])
+    old = dict(issue(ctx, 'r1-r1-f1', 'src/new', cause='src/fix.py'), untouched_path=True)
+    ctx['paths'] = ['src/fix.py', 'src/other.py']
+    ctx['versions'].update({p: [version(p)] for p in ctx['paths']})
+    ctx['review_plan']['slots'] = [dict(slot_id='r1', items=[dict(path=p, comparisons=ctx['versions'][p]) for p in ctx['paths']])]
+    item = dict(id=old['id'], state='reopened', evidence='src/new:1', locations=[point('src/new', version(''))])
+    row = dict(previous_findings=[item], findings=[issue(ctx, old['id'], 'src/new', cause='src/fix.py')], boundary_checks=[])
+    assert findings(ctx, row, 'r1', [old]) == {old['id']}
+    item.update(state='resolved', evidence='src/fix.py:1', locations=[point('src/fix.py', version(''))])
+    row['findings'] = []
+    assert not findings(ctx, row, 'r1', [old])
+    for evidence in ('src/new:1', 'src/other.py:1'):
+        item['evidence'] = evidence
+        with pytest.raises(MDFError, match='untouched_path'):
+            findings(ctx, row, 'r1', [old])
+
+    item['locations'] = [point('src/other.py', version(''))]
+    with pytest.raises(MDFError, match='untouched_path'):
+        findings(ctx, row, 'r1', [old])

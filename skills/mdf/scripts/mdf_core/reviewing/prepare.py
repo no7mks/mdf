@@ -109,7 +109,7 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, m
     else:
         left = (clear if clear and data and not (against or force or changed_rules)
                 else left_endpoint(repo, against, data, initial_base))
-    if not clear and not against and not frozen:
+    if not clear and (not against or not single) and not frozen:
         changed_rules = rule_changes(repo, left, head, dirty)
     if dirty:
         config = load_modules(repo)

@@ -11,7 +11,7 @@ from mdf_core.lifecycle.delivery_state import read_json, safe, write_json
 from mdf_core.lifecycle.incremental_plan import config_paths
 from mdf_core.reviewing.context import fingerprint
 from mdf_core.reviewing.light_context import light_context, review, validate_light
-from mdf_core.reviewing.reviewer_cli import invoke
+from mdf_core.reviewing.reviewer_cli import Backend, invoke, require_codex
 from mdf_core.workspace.gitutil import (
     add_linked_worktree, current_branch, delivery_kind, ensure_clean, repo_path, require_git_root, sibling_worktree, worktree_map,
 )
@@ -35,7 +35,7 @@ def register(parsers):
             p.add_argument("--work", required=True)
         if name == "finish":
             p.add_argument("--message")
-            p.add_argument("--backend", choices=("codex", "cursor"), default="codex")
+            p.add_argument("--backend", action=Backend)
         p.set_defaults(func=command)
 
 
@@ -249,6 +249,10 @@ def receipt_slug(source):
 
 
 def command(args):
+    if args.action == "finish":
+        if args.backend is None:
+            args.backend = "codex"
+        require_codex(args.backend)
     from mdf_core.lifecycle.pull_finish import finish_lock
     repo = repo_path(args.repo)
     require_git_root(repo)

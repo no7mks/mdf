@@ -183,3 +183,24 @@ def test_chinese_evidence_and_exact_path_boundaries():
         item['locations'][0]['path'] = evidence.partition(':')[0]
         with pytest.raises(MDFError):
             findings(ctx, row, 'r1', [old])
+
+
+@pytest.mark.parametrize('count,lines,size', [(26, 26, 100), (2, 1001, 5000), (2, 2, 65537), (26, 1001, 65537), (800, 1000000, 8000000)])
+def test_thresholds_never_expand_requests_or_duplicate_history(count, lines, size):
+    cfg = ModulesConfig()
+    paths = [f'm{i}/file.py' for i in range(count)]
+    stats = rows(paths, lines=0, size=0)
+    stats[paths[0]].update(added=lines, diff_bytes=size)
+    replica = dict(review_strategy='replicate', reviewers=2)
+    plan = plan_review(paths, cfg, stats, {}, roster=replica)
+    assert len(plan['slots']) == 2 and all(s['paths'] == sorted(paths) for s in plan['slots'])
+    previous = dict(reviewers=[dict(id='r1', findings=[dict(path=paths[0], id='old')])], boundary_review=dict(findings=[]))
+    assigned = route(plan, cfg, previous, {})
+    assert len(assigned['r1']) == 1 and not assigned['r2'] and not assigned['boundary']
+    for options in ({}, dict(single=True, roster=replica), dict(max_shards=1)):
+        assert len(plan_review(paths, cfg, stats, {}, **options)['slots']) == 1
+    for options in (dict(max_shards=3), dict(roster=dict(review_strategy='partition', reviewers=3))):
+        slots = plan_review(paths, cfg, stats, {}, **options)['slots']
+        assert len(slots) == min(3, count) and sorted(p for s in slots for p in s['paths']) == sorted(paths)
+    zero = rows(paths, lines=0, binary=True, size=0)
+    assert len(plan_review(paths, cfg, zero, {}, max_shards=2**62)['slots']) == count

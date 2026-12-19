@@ -178,3 +178,39 @@ def test_against_ignores_replacement_refs(tmp_path):
     assert ctx['against'] == target and ctx['head'] == source
     assert 'code.py' in ctx['paths']
     assert 'diff' not in ctx and ctx['versions']['code.py'][0]['before']['oid'] != ctx['versions']['code.py'][0]['after']['oid']
+
+
+def test_offline_envelope_strict_no_publish(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing.context import context
+    from mdf_core.foundation.errors import MDFError
+    import importlib.util
+    from types import SimpleNamespace
+    from mdf_test_support import skill_dir
+    repo, _, base = repository(tmp_path)
+    ctx = context(repo, against=base)
+    report = passing(ctx)
+    frozen, out = tmp_path / 'context.json', tmp_path / 'report.json'
+    frozen.write_text(json.dumps(ctx))
+    spec = importlib.util.spec_from_file_location('ci_publish', skill_dir('mdf') / 'assets/ci/publish.py')
+    publish = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(publish)
+    monkeypatch.setattr(publish, 'Forge', lambda *_: pytest.fail('不得发布'))
+    args = SimpleNamespace(repo=repo, context_file=frozen, report_file=out)
+    envelope = dict(type='result', subtype='success', result=json.dumps(report))
+
+    def check(raw):
+        out.write_text(raw)
+        return mdf(python_exe, 'review-report-check', '--context-file', str(frozen), '--report-file', str(out))
+
+    for good in (report, envelope, dict(envelope, is_error=False)):
+        assert payload(check(json.dumps(good)))['report'] == report
+        with pytest.raises((MDFError, ValueError)):
+            publish.publish(args)
+    bad = [dict(envelope, is_error=x) for x in (True, None, 0, '', [])]
+    bad.extend([dict(envelope, type='other'), dict(envelope, subtype='error'), dict(envelope, result=report)])
+    for raw in ('{', '[]', '{}', 'text ' + json.dumps(report), json.dumps(dict(report, head='wrong')),
+                json.dumps(dict(report, shard_reports=[])), '{"mode":"against",' + json.dumps(report)[1:]):
+        bad.append(dict(envelope, result=raw))
+    for raw in [json.dumps(x) for x in bad] + ['{"type":"result",' + json.dumps(envelope)[1:]]:
+        result = check(raw)
+        assert result.returncode == 1 and 'invalid_review_report' in result.stderr

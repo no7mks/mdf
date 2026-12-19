@@ -169,7 +169,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_push.set_defaults(func=command_audit_push)
 
     from mdf_core.reviewing.context import command_context
-    review_context = subparsers.add_parser("review-context")
+    review_context = subparsers.add_parser("review-context", allow_abbrev=False)
     review_context.add_argument("--repo", required=True)
     review_context.add_argument("--source")
     review_context.add_argument("--max-shards", action=ShardLimit)
@@ -183,7 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     from mdf_core.reviewing.prepare import command_review_prepare, command_review_record
     review_prepare = subparsers.add_parser("review-prepare")
     from mdf_core.reviewing.local_context import command_packet
-    packet = subparsers.add_parser("review-packet")
+    packet = subparsers.add_parser("review-packet", allow_abbrev=False)
     for review_parser in (review_prepare, packet):
         review_parser.add_argument("--repo", required=True)
         review_parser.add_argument("--against")

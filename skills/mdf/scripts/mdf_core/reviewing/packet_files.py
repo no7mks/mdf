@@ -102,15 +102,24 @@ def check_inputs(root, boundary):
 
 
 def validate_page(ctx, row, page, number):
-    from .dispatch import boundary, overhead, budget
+    from .dispatch import budget
     reserve = ctx.get('hub_overhead', {}).get('boundary', 0)
-    budget(page, MAX_BOUNDARY_BYTES, max(reserve, overhead(boundary(page, number), 'cursor')))
+    budget(page, MAX_BOUNDARY_BYTES, reserve)
     reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
     for finding in row['findings']:
         if finding['id'] not in reopened:
             require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续')
             number += 1
     return number
+
+
+def bind_boundary(ctx, page, raw, number):
+    """主会话先验原始对象，仅为本地副本追加页绑定。"""
+    number = validate_page(ctx, raw, page, number)
+    bound = dict(raw, packet_sha256=page['packet_sha256'])
+    if page['total_pages'] > 1:
+        bound['page_index'] = page['page_index']
+    return bound, number
 
 
 def aggregate_pages(ctx, pages, rows):
@@ -125,7 +134,8 @@ def aggregate_pages(ctx, pages, rows):
         result['executed'] = True
         result['independence_degraded'] |= row['independence_degraded']
         for key in ('checks', 'findings', 'previous_findings', 'incomplete'):
-            result[key].extend(row.get(key, []))
+            if key in result:
+                result[key].extend(row[key])
     return result
 
 

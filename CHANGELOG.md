@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- #50 按冻结文件清单分派 2A，逐层验收。独立请求默认单槽，--max-shards 限制互斥片数。全量副本分别自检新契约与共享路径。
+- **破坏性变更**。直接 reviewer 仅支持 Codex CLI。升级 MDF_REVISION 或薄入口 pin 前，先检查 workflow、变量、wrapper 和 runner。
+  - 配好 Codex CLI、模型、只读权限与凭据，设置 MDF_BACKEND=codex，验证模板渲染与审查结果，再升级 pin。
+    旧 workflow 不会自动改变，传 cursor 的 entry-upgrade 等维护 PR 也会失败。详见[切换顺序](skills/mdf/references/ci-review.md#切换-runner)。
+  - Cursor 仍可用 /mdf code-review。Tier 1 需要轻审时配置 Codex 或按[快车道](skills/mdf/references/fast-lane.md)主动升舱。
+    Cursor 仅离线入口契约回归，未实测 IDE 触发或原生 subagent。
+
 - `code-review` 新增按模块与目录内聚的大体积增量分片审查及独立只读跨模块边界汇总（Step 2B），对齐本地、Hub、CI 与定向增量重审契约（#41）。
 - 修复 Fact 指纹缓存跨提交污染、CI 分片裁剪后的报告防篡改校验及测试目录漂移问题（#40）。
 - 升级离线版本说明页模板为暖纸杂志编辑风，支持深浅色切换、侧边目录与交互式验收导出。

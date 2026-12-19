@@ -64,13 +64,13 @@ def obligations(plan, reviewers):
     return edges
 
 
-def pages(ctx, reviewers, submission=None, *, next_finding=1):
+def pages(ctx, reviewers, submission=None):
     plan = ctx['review_plan']
     edges = obligations(plan, reviewers)
     assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
     if not edges and not assigned:
         return []
-    from .dispatch import boundary, overhead, budget
+    from .dispatch import budget
     base = dict(instructions='独立核对本页义务。按冻结版本自主查证，禁止写入、运行测试或读取其他报告。',
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
                 rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
@@ -102,11 +102,8 @@ def pages(ctx, reviewers, submission=None, *, next_finding=1):
     if 'delivery_binding' in ctx:
         base['delivery_binding'] = ctx['delivery_binding']
 
-    def reserved(page):
-        return max(reserve, overhead(boundary(page, next_finding), 'cursor'))
-
     def fits(page):
-        return serialized(dict(page, packet_sha256='0' * 64)) <= MAX_BOUNDARY_BYTES - reserved(page)
+        return serialized(dict(page, packet_sha256='0' * 64)) <= MAX_BOUNDARY_BYTES - reserve
 
     full = packet(0, bound)
     full.update(page_index=1, total_pages=1)
@@ -122,7 +119,7 @@ def pages(ctx, reviewers, submission=None, *, next_finding=1):
                 # 搜索预留最大页数，单项先核对页号与页数的下界，再以实际页表终检。
                 minimum = len(batches) + 1
                 first = dict(smallest, page_index=minimum, total_pages=minimum, packet_sha256='0' * 64)
-                budget(first, MAX_BOUNDARY_BYTES, reserved(first))
+                budget(first, MAX_BOUNDARY_BYTES, reserve)
                 batches.append(smallest)
                 start = low
                 continue
@@ -137,5 +134,5 @@ def pages(ctx, reviewers, submission=None, *, next_finding=1):
     for i, page in enumerate(batches, 1):
         page.update(page_index=i, total_pages=len(batches))
         page['packet_sha256'] = digest(page)
-        budget(page, MAX_BOUNDARY_BYTES, reserved(page))
+        budget(page, MAX_BOUNDARY_BYTES, reserve)
     return batches

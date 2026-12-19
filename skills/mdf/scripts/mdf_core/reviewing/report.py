@@ -73,8 +73,19 @@ def findings(ctx, row, slot, assigned):
                 changed = ctx['paths']
                 if 'classification' in plan:
                     changed = [item['path'] for item in plan['classification']['paths'] if item['kind'] == 'changed']
-                paths = (*changed, *plan.get('contract_changes', ()))
-                require(any(x['path'] in paths for x in item['locations']),
+                paths = set(changed).union(plan.get('contract_changes', ()))
+                anchors = old[key].get('anchors', [])
+                if anchors:
+                    from .attestation import edge_paths
+                    related = {a['path'] for a in anchors if a['path']}
+                    ids = {a['boundary_id'] for a in anchors if a['boundary_id']}
+                    for edge in plan.get('boundaries', []):
+                        if edge['boundary_id'] in ids:
+                            related.update(edge_paths(edge))
+                    if related:
+                        paths.intersection_update(related | {plan.get('exact_moves', {}).get(p) for p in related})
+                require(any(x['path'] in paths and (x['location_kind'] == 'metadata' or references_path(evidence, x['path'], line=True, prose=True))
+                            for x in item['locations']),
                         'untouched_path 解决证据须引用本轮路径')
     number = ctx['review_plan']['round_number']
     seen = set()
@@ -218,12 +229,13 @@ def command_report_check(args):
     context = read_json(Path(args.context_file))
     report = read_json(Path(args.report_file))
     if report.get("type") == "result":
-        require(not report.get("is_error") and report.get("subtype") == "success", "Cursor CLI 执行失败")
+        require(report.get("subtype") == "success" and report.get("is_error", False) is False
+                and isinstance(report.get("result"), str), "离线 result envelope 无效")
         try:
             from .reviewer_cli import unique
             report = json.loads(report["result"], object_pairs_hook=unique)
         except (KeyError, TypeError, ValueError) as exc:
-            raise MDFError("Cursor result 不是完整 JSON 报告", code="invalid_review_report") from exc
+            raise MDFError("result 不是完整 JSON 报告", code="invalid_review_report") from exc
     require(isinstance(report, dict), "报告必须是 JSON object")
     result = validate(context, report)
     emit({"ok": True, "result": result, "report": report})

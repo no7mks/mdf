@@ -50,11 +50,11 @@
 - 仅实际互斥且非空的多个槽使用 sharded。其他需审计划为 standard。size.reviewers 为实际槽数。
 - 交付模型按槽位轮转，2B 取首项。并发上限只影响排队，不改变计划。
 - 每份 2A 输入上限 384 KiB。每页 2B、索引和 CI Owner 各 128 KiB。交互组和索引分组沿用 64 KiB。
-  - JSON 以 ensure_ascii=False 的 UTF-8 字节计。Cursor 将完整提示、两个换行和 JSON 一起写入 stdin。Codex 的提示走 argv。
+  - 按最终顺序及默认分隔符计算 json.dumps(body, ensure_ascii=False) 的 UTF-8 字节 J，含内嵌 header、转义和完整指纹。
   - 本地 Hub 按真实目录、submit、身份与最长 Worker 计算外壳，至少预留 8192 B，已含 1 KiB 动态说明。
     独立请求和直接 CI 不扣 Hub 外壳。各消费方式独立计量取最大值。超限停止，不扩槽或截断。
-  - 在首次派发前预检全部槽。按实际索引目录计入提示。重试时只复用文件集合、顺序与摘要均匹配的索引。
-  - 每页 2B 均计入提示与最终指纹。上一页验收后，用下一 finding 的真实序号复核本页预算再调用。超限的 Owner 交人工裁定。
+  - 在首次派发前预检全部槽。独立原生 packet 和 Codex stdin 仅计 J，Hub 仅加一次适用外壳。重试时只复用文件集合、顺序与摘要均匹配的索引。
+  - Codex argv 提示与 schema 单列实际字节，计入模型窗口。上一页验收后，用下一 finding 的真实序号复核本页预算再调用。超限的 Owner 交人工裁定。
 
 ## 内聚分配
 
@@ -87,6 +87,28 @@
    - 每个槽独立完成全部分配，未审项不得通过。复核失败重交整槽，重算 2B，不能拼接多次回复。
    - handoff_digest 仅含 exported_changes 与 boundary_hints。每组最多 30 条，每条 1–240 字符。
 
+### 只读 against 的原生派发
+
+主 Agent 按安装的 MDF_ROOT 运行下列命令。PACKET 是本槽或本页绝对路径，NEXT 是下一新 finding 序号，初始为 1。
+在填实的公共派工头与白盒 opening 后逐字追加 instructions。每槽或页新开隔离会话，不继承主会话解题过程。
+
+```bash
+PYTHONPATH="$MDF_ROOT/scripts" python3 -B - "$PACKET" "$NEXT" <<'PY'
+import json, sys
+from pathlib import Path
+from mdf_core.reviewing.dispatch import native
+print(json.dumps(native(Path(sys.argv[1]), int(sys.argv[2])), ensure_ascii=False))
+PY
+```
+
+- 使用同一 pin 的 against-review-report.schema.json。按角色提取 schema(against=True, part="reviewer") 或 boundary_review 和所需 $defs。
+  只允许 json.dumps(..., ensure_ascii=False) 的 UTF-8 全文内联，不以地址、摘要或示例代替。
+- 按槽或页记录原始指令、pin、packet_sha256、schema_bytes 与 schema_sha256。实收须匹配全文和授权材料。
+  单列实际派工头、opening、地址、输出约束和 schema 字节，计入模型窗口，不计入 J。不可见封装记未知。
+- 保存未经编辑的原始回复。调用工具前、中、后禁发进度文字。只交单一 JSON object。
+  用 reviewer_cli.read_json 拒绝重复键、前后缀、围栏和截断。按子 schema 验收，禁止剥壳、修补、代签或混合多次提交。
+  2A 原件含 packet_sha256，原样写入 reports/rN.json，逐份对应 shard_reports。
+
 ## Step 2B 边界汇总
 
 全部 2A 齐备后运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 先重算快照和回执。
@@ -105,10 +127,14 @@
   - 只允许核对边与 handoff 引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
   - 核对接口契约、数据流转、错误传播与共享状态。每个 expected_boundary_ids 成员恰有一条 checks，证据含 path:line 或 ref。
     动态条目使用 `hint:rN:0`、`export:rN:0` 起的索引。result 为 ok、finding 或 not_applicable。
-- 主 Agent 兜底时在回执和终稿标记 `independence_degraded: true`。单页保存 reports/boundary.json，附 packet_sha256。
-  - 多页交 reports/boundary-<i>.json，附从 1 开始的 page_index 和本页 packet_sha256。新 finding 连续编号。
+- 原生 2B 只交符合 boundary_review 的纯对象，不传 packet_sha256 或 page_index。主 Agent 兜底须在回执和终稿标记 `independence_degraded: true`。
+  - 主会话保留原件，用 packet_files.bind_boundary(ctx, page, raw, number) 验真，取本地副本及下一序号。
+    单页副本在 reports/boundary.json 只追加本页 packet_sha256。
+  - 多页副本写入 reports/boundary-<i>.json，主会话附从 1 开始的 page_index 和本页 packet_sha256。新 finding 连续编号。
   - Core 在验收时按页序复核并生成绑定总指纹的 reports/boundary.json。先验父轮再进入 repair 或 next。
-  任何 2A 补交或重跑后须重新生成边界包并复核，不复用失效回执。
+  - 只读多页用 packet_files.aggregate_pages(ctx, pages, rows) 校验页序和绑定，降级标记取逻辑或。总表另绑总指纹。
+    against 仅剥离本地追加字段，逐字段对照原件汇总 checks 和全部 findings。无独立义务时用 report.empty_boundary(ctx)。
+  - 任何 2A 补交或重跑后须重新生成边界包并复核，不复用失效回执。
 
 ## 合流派发与验收
 

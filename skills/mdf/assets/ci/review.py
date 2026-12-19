@@ -11,7 +11,7 @@ MDF = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(MDF / 'scripts'))
 
 from mdf_core.foundation.errors import MDFError  # noqa: E402
-from mdf_core.reviewing.reviewer_cli import read_json  # noqa: E402
+from mdf_core.reviewing.reviewer_cli import Backend, invoke, read_json, require_codex  # noqa: E402
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import IDENTITY, validate, history, empty_boundary, schema, receipts, validate_slot
 from mdf_core.reviewing.packet_files import validate_page
@@ -25,7 +25,6 @@ from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_sourc
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
 
 
-from mdf_core.reviewing.reviewer_cli import invoke
 from mdf_core.reviewing import dispatch, packet_files
 
 
@@ -50,6 +49,7 @@ def run(args):
     if output == repo or repo in output.parents:
         raise MDFError('output-dir 必须位于 checkout 外，避免污染审查对象', code='invalid_arguments')
     output.mkdir(parents=True, exist_ok=True)
+    require_codex(args.backend)
     if args.source == SWITCH_BRANCH:
         base, head = sha(repo, args.policy_ref), sha(repo, args.head)
         target = args.target
@@ -115,7 +115,7 @@ def run(args):
     original_context = ctx
     ctx = dict(ctx)
     def call(part, body, prompt, name, limit):
-        dispatch.budget(body, limit, dispatch.overhead(prompt, args.backend))
+        dispatch.budget(body, limit, 0)
         if snapshot(repo) != original:
             raise MDFError("派发前快照漂移", code="reviewer_modified_checkout")
         packet_files.index_files(index_dir, ctx)
@@ -131,11 +131,11 @@ def run(args):
     reviewers = []
     plan = ctx['review_plan']
     index_dir = output / 'indexes'
-    prepared = [(slot, shard_packet(repo, ctx, slot, index_dir=index_dir)) for slot in plan['slots']]
+    prepared = [(slot, shard_packet(repo, ctx, slot)) for slot in plan['slots']]
     prompts = []
     for slot, packet in prepared:
         prompt = dispatch.reviewer(slot['slot_id'], plan['round_number'], index_dir=index_dir if 'item_pages' in packet else None)
-        dispatch.budget(packet, MAX_PACKET_BYTES, dispatch.overhead(prompt, args.backend))
+        dispatch.budget(packet, MAX_PACKET_BYTES, 0)
         prompts.append(prompt)
     if index_dir.exists() or index_dir.is_symlink():
         packet_files.index_files(index_dir, ctx)
@@ -166,7 +166,7 @@ def run(args):
         raise MDFError('2A 尚未完成，不能启动边界审查', code='incomplete_review')
     found, reopened = receipts(ctx, reviewers, boundary)
     owner = owner_input(ctx, found, reopened, reviewers, boundary)
-    if serialized(owner) + dispatch.overhead(dispatch.OWNER, args.backend) > MAX_OWNER_BYTES:
+    if serialized(owner) > MAX_OWNER_BYTES:
         decision = dict(decision='needs-review', incomplete=['Owner 载荷超限，需人工裁定'],
                         adjudications=[dict(id=k, decision='needs-review', reason='超出裁定预算',
                                             evidence=[f["path"] + " " + f["object_id"]], needs_reproduction=True) for k, f in found.items()])
@@ -190,19 +190,24 @@ def main():
         parser.add_argument('--' + name)
     parser.add_argument('--source')
     parser.add_argument('--target')
-    parser.add_argument('--backend', choices=('codex', 'cursor'), required=True)
+    parser.add_argument('--backend', action=Backend, required=True)
     parser.add_argument('--review-base', default=os.environ.get('MDF_REVIEW_BASE') or None)
     parser.add_argument('--previous-report', default=os.environ.get('MDF_PREVIOUS_REPORT') or None)
     args = parser.parse_args()
     try:
         return run(args)
     except (MDFError, OSError, KeyError, TypeError) as exc:
-        output = Path(args.output_dir).resolve()
-        repo = Path(args.repo).resolve()
-        if output != repo and repo not in output.parents:
-            output.mkdir(parents=True, exist_ok=True)
-            (output / 'error.json').write_text(json.dumps({'decision': 'error', 'reason': str(exc)}, ensure_ascii=False) + '\n')
         print(str(exc), file=sys.stderr)
+        try:
+            output = Path(args.output_dir).resolve()
+            repo = Path(args.repo).resolve()
+            if output.is_dir() and not output.is_relative_to(repo):
+                error = dict(decision='error', reason=str(exc))
+                if isinstance(exc, MDFError):
+                    error['code'] = exc.code
+                write(output / 'error.json', error)
+        except (OSError, MDFError) as failure:
+            print(str(failure), file=sys.stderr)
         return 1
 
 

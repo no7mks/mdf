@@ -1,5 +1,5 @@
 import json
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
 import pytest
@@ -8,31 +8,31 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.reviewer_cli import invoke
 
 
-def test_cursor_reads_prompt_and_material_from_stdin(tmp_path):
-    prompt = '只读审查。\nid 与 slot_id 均为 r1。'
-    body = {'diff': '+中文 "材料"\n' * 15000, 'slot': {'paths': ['src/a.py']}}
-    report = {'id': 'r1', 'slot_id': 'r1'}
-    stdout = json.dumps({'subtype': 'success', 'result': json.dumps(report)})
-    with patch('subprocess.run', return_value=CompletedProcess([], 0, stdout, '')) as run:
-        result = invoke(tmp_path, 'cursor', prompt, body, tmp_path / 'schema.json', tmp_path / 'review')
-
-    assert run.call_args.args[0] == ['agent', '-p', '--mode=ask', '--output-format', 'json']
-    assert run.call_args.kwargs['input'] == prompt + '\n\n' + json.dumps(body, ensure_ascii=False)
-    assert result == report == json.loads((tmp_path / 'review.json').read_text())
-    assert (tmp_path / 'review.stdout.log').read_text() == stdout
+@pytest.mark.parametrize('backend', ['cursor', 'Codex', 'codex ', '', None, 'untrusted-value'])
+def test_unsupported_backend_never_starts_process(tmp_path, backend):
+    with patch('subprocess.run') as run, pytest.raises(MDFError) as error:
+        invoke(tmp_path, backend, 'review', {}, tmp_path / 'schema.json', tmp_path / 'review')
+    run.assert_not_called()
+    assert error.value.code == 'unsupported_reviewer_backend'
+    assert 'untrusted-value' not in str(error.value)
+    assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize('status, stdout, code', [
+@pytest.mark.parametrize('status, raw, code', [
     (1, '', 'reviewer_failed'),
-    (0, '{"subtype":"success","is_error":true,"result":"{}"}', 'invalid_review_report'),
-    (0, '{"subtype":"success","result":"invalid"}', 'invalid_review_report'),
+    (0, '{"id":1,"id":2}', 'invalid_review_report'),
+    (0, '[]', 'invalid_review_report'),
+    (0, 'text {}', 'invalid_review_report'),
+    (0, '{"id":', 'invalid_review_report'),
 ])
-def test_cursor_failure_preserves_logs(tmp_path, status, stdout, code):
-    with patch('subprocess.run', return_value=CompletedProcess([], status, stdout, 'details')):
+def test_codex_failure_preserves_logs(tmp_path, status, raw, code):
+    output = tmp_path / 'review.json'
+    output.write_text(raw)
+    with patch('subprocess.run', return_value=CompletedProcess([], status, 'events', 'details')):
         with pytest.raises(MDFError) as error:
-            invoke(tmp_path, 'cursor', '只读审查', {}, tmp_path / 'schema.json', tmp_path / 'review')
-    assert error.value.code == code
-    assert (tmp_path / 'review.stdout.log').read_text() == stdout
+            invoke(tmp_path, 'codex', '只读审查', {}, tmp_path / 'schema.json', tmp_path / 'review')
+    assert error.value.code == code and output.read_text() == raw
+    assert (tmp_path / 'review.stdout.log').read_text() == 'events'
     assert (tmp_path / 'review.stderr.log').read_text() == 'details'
 
 
@@ -48,23 +48,30 @@ def test_codex_keeps_prompt_argument_and_json_stdin(tmp_path):
     assert result == {'id': 'r1'}
 
 
-@pytest.mark.parametrize('backend', ['cursor', 'codex'])
 @pytest.mark.parametrize('kind,limit', [('slot', 393216), ('boundaries', 131072), ('owner', 131072)])
 @pytest.mark.parametrize('offset', [-1, 0, 1])
-def test_actual_stdin_limit(tmp_path, backend, kind, limit, offset):
+def test_actual_stdin_limit(tmp_path, kind, limit, offset):
     from mdf_core.reviewing.dispatch import boundary, reviewer, OWNER
     prompt = {'slot': reviewer('r135', 20), 'boundaries': boundary(dict(page_index=23, total_pages=50, round_number=20), 101),
               'owner': OWNER}[kind]
     body = {kind: {}, 'text': '中文"\\'}
-    overhead = len(prompt.encode()) + 2 if backend == 'cursor' else 0
-    body['text'] += 'x' * (limit + offset - overhead - len(json.dumps(body, ensure_ascii=False).encode()))
+    body['text'] += 'x' * (limit + offset - len(json.dumps(body, ensure_ascii=False).encode()))
     stdout = json.dumps(dict(subtype='success', result='{}'))
     (tmp_path / 'reply.json').write_text('{}')
     with patch('subprocess.run', return_value=CompletedProcess([], 0, stdout, '')) as run:
         if offset > 0:
             with pytest.raises(MDFError, match='超限'):
-                invoke(tmp_path, backend, prompt, body, tmp_path / 'schema.json', tmp_path / 'reply')
+                invoke(tmp_path, 'codex', prompt, body, tmp_path / 'schema.json', tmp_path / 'reply')
             assert not run.called
         else:
-            assert invoke(tmp_path, backend, prompt, body, tmp_path / 'schema.json', tmp_path / 'reply') == {}
+            assert invoke(tmp_path, 'codex', prompt, body, tmp_path / 'schema.json', tmp_path / 'reply') == {}
             assert len(run.call_args.kwargs['input'].encode()) == limit + offset
+
+
+@pytest.mark.parametrize('failure', [FileNotFoundError('codex'), TimeoutExpired(['codex'], 330, output=b'partial', stderr=b'timeout')])
+def test_no_fallback_on_unavailable_codex(tmp_path, failure):
+    with patch('subprocess.run', side_effect=failure) as run, pytest.raises(MDFError) as error:
+        invoke(tmp_path, 'codex', 'review', {}, tmp_path / 'schema.json', tmp_path / 'review')
+    assert run.call_count == 1 and error.value.code == 'reviewer_failed'
+    assert (tmp_path / 'review.stderr.log').read_bytes()
+    assert not (tmp_path / 'review.json').exists()
