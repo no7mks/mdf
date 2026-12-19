@@ -13,6 +13,8 @@
 
 同机 [Hub](../../../skills/mdf/references/hub.md) 的 `hub` 子命令在解析参数前绕过 RunLog。
 `hub claim` 空闲或等待超时无 stdout。接单时返回本槽输入和本机执行绑定。
+审批暂停使用 `pause --approval-file`、`heartbeat --request-file`、`heartbeat --await-decision` 与 `resolve`。
+写任务到期时相关命令仍 exit 0 且 `ok=true`，调用方检查 `result` 中的 `timed_out`。
 
 ```bash
 python3 skills/mdf/scripts/mdf.py <command> [options]
