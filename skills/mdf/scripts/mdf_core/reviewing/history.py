@@ -57,6 +57,27 @@ def accepted(root):
     return dict(root=str(root), last=str(last), verification=value)
 
 
+def _accepted_link(result):
+    return dict(run_dir=result['root'], plan_sha256=result['verification']['plan_sha256'],
+                verified_sha256=digest(result['verification']))
+
+
+def _merge_chain(repo, state, done):
+    rows, seen = [], set()
+    link = previous(state) if done else state.get('previous_review')
+    while link and link.get('run_dir') not in seen:
+        seen.add(link['run_dir'])
+        result = accepted(Path(link['run_dir']))
+        require(result['verification']['plan_sha256'] == link['plan_sha256']
+                and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
+        rows.append((result['verification']['checked_head'], _accepted_link(result)))
+        parent = read_json(Path(result['root']) / 'plan.json').get('parent') or {}
+        if 'verification' not in parent:
+            break
+        link = _accepted_link(parent)
+    return rows
+
+
 def predecessor(repo, data, left):
     candidates = []
     for _, _, state, done in states(repo, data):
@@ -68,19 +89,15 @@ def predecessor(repo, data, left):
                 checksum, last, _ = receipt_digest(root)
                 require(read_json(root / 'plan.json')['plan_sha256'] == link['plan_sha256'], '重建前派发记录不符')
                 return dict(root=str(root), last=str(last), replaced=link, receipts_sha256=checksum)
-        if done and previous(state) and ancestor(repo, done, left):
-            candidates.append((done, previous(state)))
-        if not done and state.get('previous_review'):
-            candidates.append((state['base'], state['previous_review']))
+        for end, link in _merge_chain(repo, state, done):
+            if ancestor(repo, end, left):
+                candidates.append((end, link))
     if candidates:
         end, link = candidates[0]
         for tip, item in candidates[1:]:
             if ancestor(repo, end, tip):
                 end, link = tip, item
-        result = accepted(Path(link['run_dir']))
-        require(result['verification']['plan_sha256'] == link['plan_sha256']
-                and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
-        return result
+        return accepted(Path(link['run_dir']))
     value = instance_pointer(repo, data)
     for _, _, state, done in states(repo, data):
         if not done and state.get('review_snapshot'):
@@ -146,18 +163,23 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
         require(accepted(root) == {k: anchor[k] for k in ('root', 'last', 'verification')} and initial.get('review_snapshot'),
                 '合流父轮验收不符')
         end = verification['checked_head']
-        require(verification == verification_result(root, end), '历史合流验收已失效')
+        expected = verification_result(root, end)
+        if 'material_proofs' in verification:
+            expected['material_proofs'] = verification['material_proofs']
+        require(verification == expected, '历史合流验收已失效')
         verified = initial['plan']['history_verified']
         snap = initial.get('review_snapshot') or {}
         require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
                 '合流父证据缺失')
-        if snap['review_rechecks']:
-            from .rechecks import replay_links
-            parent_anchor = initial.get('parent') or {}
-            replay_links(repo, data, parent_anchor, parent_anchor.get('last'), snap['base'], archived=True,
-                         links=snap['review_rechecks'], proofs=proofs if proofs is not None else snap.get('material_proofs'))
-        material_gap(repo, tip['head'], end, data, proofs=proofs if proofs is not None else snap.get('material_proofs'))
-        material_gap(repo, end, left, data, proofs=proofs if proofs is not None else snap.get('material_proofs'))
+        parent_anchor = initial.get('parent')
+        frozen = proofs if proofs is not None else snap.get('material_proofs')
+        if parent_anchor:
+            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen)
+        else:
+            require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
+        tail = verification.get('material_proofs')
+        material_gap(repo, tip['head'], end, data, proofs=tail if tail is not None else frozen)
+        material_gap(repo, end, left, data, proofs=frozen)
         record, report = verify_run(repo, last, historical=True, aggregate=False)
         return record, report, verified
     from .rechecks import replay_links

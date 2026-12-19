@@ -1,0 +1,308 @@
+"""Issue 61 阻塞项：连续合流、冻结门禁、验收父链、多页回放与覆盖。"""
+import json
+from pathlib import Path
+
+from mdf_core.lifecycle import target_integration
+from mdf_core.lifecycle.delivery_state import digest
+from mdf_core.workspace.gitutil import git_common_dir
+from mdf_test_support import git, mdf, payload
+from support_delivery import commit
+from support_github_flow import error_of
+from test_review_recheck import (answer, boundary, fact_branch, finish, integrate, packet, pointer,
+                                 prepare_materials, read, recheck, record, reviewed, save, sha)
+
+
+def merge_ready(exe, tmp_path):
+    repo, ledger, _ = reviewed(exe, tmp_path)
+    origin = tmp_path / 'repo'
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('fixed\n')
+    commit(repo)
+    root, _ = recheck(exe, repo, left, recorded['last'])
+    fact_branch(exe, repo, ledger)
+    prepare_materials(exe, repo, ledger)
+    payload(mdf(exe, 'consolidate', '--repo', str(repo)))
+    advance_target(origin, 'auth note')
+    return repo, ledger, root, origin, recorded
+
+
+def advance_target(origin, note):
+    git(origin, 'checkout', '-q', 'develop')
+    (origin / 'AGENTS.md').write_text((origin / 'AGENTS.md').read_text() + f'\n# {note}\n')
+    commit(origin, 'docs: ' + note)
+    git(origin, 'checkout', '-q', 'master')
+
+
+def complete_merge(exe, repo, run):
+    finish(exe, repo, run)
+    assert payload(packet(exe, repo, run, '--stage', 'verify'))['result']['valid']
+    payload(mdf(exe, 'consolidate', '--repo', str(repo), '--incremental'))
+    done = mdf(exe, 'incremental-integration', '--repo', str(repo), '--complete',
+               '--reviewed-head', sha(repo), '--summary', '合流机械验收')
+    assert done.returncode == 0 and payload(done)['completed']
+
+
+def chain_file(repo, recorded):
+    ident = digest(dict(branch=recorded['branch'], instance=recorded['instance'], start=recorded['start']))
+    return git_common_dir(repo) / 'mdf/review-rechecks' / ident / (digest(recorded) + '.json')
+
+
+def empty_chain(path):
+    body = json.loads(path.read_text())
+    body['links'] = []
+    body['links_sha256'] = digest([])
+    path.write_text(json.dumps(body))
+
+
+def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path):
+    exe = python_exe
+    repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
+    plan, opts = integrate(exe, repo, tmp_path)
+    run = root / 'next'
+    payload(packet(exe, repo, run, *opts))
+    first = read(target_integration.state_path(repo, 'feature/service-health'))
+    assert first['review_snapshot']['review_rechecks']
+    complete_merge(exe, repo, run)
+    advance_target(origin, 'second note')
+    nxt_plan, nxt_opts = integrate(exe, repo, tmp_path)
+    second = read(target_integration.state_path(repo, 'feature/service-health'))
+    assert second['review_snapshot']['review_rechecks'] == []
+    assert second['review_snapshot']['parent_sha256'] == first['review_snapshot']['parent_sha256']
+    nxt = run / 'next'
+    payload(packet(exe, repo, nxt, *nxt_opts))
+    complete_merge(exe, repo, nxt)
+    advance_target(origin, 'third note')
+    third_plan, third_opts = integrate(exe, repo, tmp_path)
+    third = read(target_integration.state_path(repo, 'feature/service-health'))
+    assert third['review_snapshot']['review_rechecks'] == []
+    payload(packet(exe, repo, nxt / 'next', *third_opts))
+    assert plan['base'] and nxt_plan['base'] and third_plan['base'] and recorded['head']
+
+
+def test_freeze_and_open_merge_reject_tampered_parent_chain(python_exe, tmp_path):
+    exe = python_exe
+    repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
+    path = chain_file(repo, recorded)
+    original = path.read_text()
+    empty_chain(path)
+    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
+    path.write_text(original)
+    plan, opts = integrate(exe, repo, tmp_path)
+    run = root / 'next'
+    payload(packet(exe, repo, run, *opts))
+    empty_chain(path)
+    assert packet(exe, repo, run, *opts).returncode
+    path.write_text(original)
+    complete_merge(exe, repo, run)
+    advance_target(origin, 'second note')
+    integrate(exe, repo, tmp_path)
+    state_path = target_integration.state_path(repo, 'feature/service-health')
+    state = read(state_path)
+    assert state.get('previous_review') and state['review_snapshot']['review_rechecks'] == []
+    snap = dict(state['review_snapshot'])
+    snap['material_proofs'] = list(snap['material_proofs']) + [dict(head='0' * 40, sha256='0' * 64)]
+    state['review_snapshot'] = snap
+    state_path.write_text(json.dumps(state))
+    blocked = packet(exe, repo, run / 'next', '--single-incremental', '--against', snap['base'],
+                     '--paths-file', str(tmp_path / 'review.json'))
+    assert blocked.returncode and plan['base']
+
+
+def test_merge_input_and_previous_review_block_recheck(python_exe, tmp_path):
+    exe = python_exe
+    repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
+    path = chain_file(repo, recorded)
+    original = path.read_text()
+    empty_chain(path)
+    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
+    state = read(target_integration.state_path(repo, 'feature/service-health'))
+    assert state.get('merge_input') and not state.get('review_snapshot')
+    blocked = packet(exe, repo, root / 'next', '--verify-recheck', '--single-incremental', '--against', sha(repo))
+    assert blocked.returncode and error_of(blocked)['details']['reason'] == 'active_merge'
+    path.write_text(original)
+    plan, opts = integrate(exe, repo, tmp_path)
+    run = root / 'next'
+    payload(packet(exe, repo, run, *opts))
+    complete_merge(exe, repo, run)
+    early = packet(exe, repo, run / 'next', '--verify-recheck', '--single-incremental', '--against', recorded['head'])
+    assert early.returncode and error_of(early)['details']['reason'] == 'accepted_merge'
+    advance_target(origin, 'second note')
+    empty_chain(path)
+    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
+    state = read(target_integration.state_path(repo, 'feature/service-health'))
+    assert state.get('previous_review')
+    blocked = packet(exe, repo, run / 'next', '--verify-recheck', '--single-incremental', '--against', plan['base'])
+    assert blocked.returncode and error_of(blocked)['details']['reason'] in {'accepted_merge', 'active_merge'}
+
+
+def test_old_recheck_root_cannot_join_new_full_chain(python_exe, tmp_path):
+    exe = python_exe
+    repo, ledger, full = reviewed(exe, tmp_path)
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('recheck\n')
+    commit(repo)
+    root, _ = recheck(exe, repo, left, recorded['last'])
+    (repo / 'src/own.py').write_text('ordinary\n')
+    commit(repo)
+    nxt = root / 'next'
+    payload(packet(exe, repo, nxt))
+    finish(exe, repo, nxt)
+    assert payload(record(exe, repo, nxt))['result']['recorded']
+    git(repo, 'reset', '--hard', read(root / 'plan.json')['head'])
+    marker = root / 'recheck.json'
+    saved = marker.read_text()
+    marker.unlink()
+    assert packet(exe, repo, root, '--stage', 'recheck').returncode
+    marker.write_text(saved)
+    fresh = pointer(repo, ledger)
+    ident = digest(dict(branch=fresh['branch'], instance=fresh['instance'], start=fresh['start']))
+    current = read(git_common_dir(repo) / 'mdf/review-rechecks' / ident / (digest(fresh) + '.json'))
+    assert current['links'] == [] and full.exists()
+
+
+def _large_findings(round_number=1):
+    prefix = f'r{round_number}-boundary'
+    return [dict(id=f'{prefix}-f1', priority=2, path='src/own.py', line=1, trigger='边界', impact='错误',
+                 evidence='src/own.py:1 ' + 'y' * 70000),
+            dict(id=f'{prefix}-f2', priority=2, path='src/own.py', line=1, trigger='边界', impact='错误',
+                 evidence='src/own.py:1 ' + 'z' * 70000)]
+
+
+def _fill_pages(root, findings=None):
+    body = read(root / 'boundary-packet.json')
+    pages = body.get('total_pages', 1)
+    if pages < 2:
+        save(root / 'reports/boundary.json', dict(boundary(body), findings=findings or []))
+        return pages
+    for i in range(1, pages + 1):
+        item = read(root / f'boundary-{i}.json')
+        previous = [dict(id=f['id'], state='resolved', evidence='src/own.py:1')
+                    for f in item['assigned_previous_findings']]
+        save(root / f'reports/boundary-{i}.json', dict(boundary(item), page_index=i, previous_findings=previous,
+                                                      findings=(findings or []) if i == 1 else []))
+    return pages
+
+
+def test_multipage_recheck_repair_does_not_rewrite_history(python_exe, tmp_path):
+    from test_incremental_plan import started
+    exe = python_exe
+    _, repo, ledger = started(exe, tmp_path)
+    (repo / 'src/own.py').write_text('own\n')
+    commit(repo)
+    full = (tmp_path / 'full').resolve()
+    payload(packet(exe, repo, full))
+    row = answer(read(full / 'shard-r1.json'))
+    row['handoff_digest']['boundary_hints'] = ['src/own.py:1']
+    save(full / 'reports/r1.json', row)
+    payload(packet(exe, repo, full, '--stage', 'boundary'))
+    save(full / 'reports/boundary.json', dict(boundary(read(full / 'boundary-packet.json')), findings=_large_findings()))
+    assert payload(record(exe, repo, full))['result']['recorded']
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('broken\n')
+    commit(repo)
+    root = Path(recorded['last']) / 'next'
+    payload(packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left))
+    row = answer(read(root / 'shard-r1.json'))
+    row['previous_findings'] = [dict(id=item['id'], state='resolved', evidence='src/own.py:1')
+                                for item in read(root / 'plan.json')['plan']['assigned_previous_findings'].get('r1', [])]
+    row['findings'] = [dict(id='r2-r1-f1', priority=2, path='src/own.py', line=1, trigger='输入',
+                            impact='错误', evidence='src/own.py:1')]
+    save(root / 'reports/r1.json', row)
+    payload(packet(exe, repo, root, '--stage', 'boundary'))
+    assigned = read(root / 'plan.json')['plan']['assigned_previous_findings'].get('boundary', [])
+    pages = _fill_pages(root, findings=[])
+    assert pages >= 2 and assigned
+    parent_head = sha(repo)
+    (repo / 'src/own.py').write_text('repaired\n')
+    commit(repo)
+    repair = root / 'repair'
+    payload(packet(exe, repo, repair, '--single-incremental', '--against', parent_head))
+    summary = root / 'reports' / 'boundary.json'
+    assert summary.is_file() and not (root / 'recheck.json').exists()
+    saved_summary = summary.read_text()
+    summary.unlink()
+    assert packet(exe, repo, repair, '--stage', 'boundary').returncode and not summary.exists()
+    summary.write_text(saved_summary)
+    finish(exe, repo, repair)
+    payload(packet(exe, repo, root, '--stage', 'recheck'))
+    page_file = root / 'boundary-1.json'
+    blob = page_file.read_text()
+    page_file.unlink()
+    assert packet(exe, repo, root, '--stage', 'recheck').returncode and not page_file.exists()
+    page_file.write_text(blob)
+    assert summary.is_file()
+    summary.unlink()
+    assert packet(exe, repo, root, '--stage', 'recheck').returncode and not summary.exists()
+
+
+def test_rules_rereview_still_covers_external_tests(python_exe, tmp_path):
+    exe = python_exe
+    repo, ledger, _ = reviewed(exe, tmp_path)
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('recheck\n')
+    commit(repo)
+    root, _ = recheck(exe, repo, left, recorded['last'])
+    (repo / 'AGENTS.md').write_text((repo / 'AGENTS.md').read_text() + '\n# local rule\n')
+    (repo / 'tests').mkdir(exist_ok=True)
+    (repo / 'tests/ext_test.py').write_text('def test_ext():\n    assert True\n')
+    (repo / 'pytest.ini').write_text('[pytest]\n')
+    commit(repo)
+    nxt = root / 'next'
+    dispatched = packet(exe, repo, nxt)
+    if dispatched.returncode:
+        err = error_of(dispatched)
+        assert err['error'] == 'invalid_review_report' and err['details']['reason'] == 'uncovered'
+        assert err['details']['path'] in {'tests/ext_test.py', 'pytest.ini'}
+        return
+    saved = read(nxt / 'plan.json')
+    covered = {path for slot in saved['plan']['slots'] for path in slot['paths']}
+    assert saved['plan']['rules_changed'] and saved['left'] == read(ledger / 'delivery.json')['start_commit']
+    finish(exe, repo, nxt)
+    missing = {'tests/ext_test.py', 'pytest.ini'} - covered
+    failed = record(exe, repo, nxt)
+    assert missing and failed.returncode and error_of(failed)['details']['path'] in missing
+
+
+def test_ordinary_increment_allows_repeated_path(python_exe, tmp_path):
+    exe = python_exe
+    repo, ledger, _ = reviewed(exe, tmp_path)
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('recheck\n')
+    commit(repo)
+    root, _ = recheck(exe, repo, left, recorded['last'])
+    (repo / 'src/own.py').write_text('one\n')
+    commit(repo)
+    (repo / 'src/own.py').write_text('two\n')
+    commit(repo)
+    nxt = root / 'next'
+    payload(packet(exe, repo, nxt))
+    finish(exe, repo, nxt)
+    assert payload(record(exe, repo, nxt))['result']['recorded']
+    assert pointer(repo, ledger)['head'] == sha(repo) and recorded['head']
+
+
+def test_recheck_repair_rejects_restored_non_closing_material(python_exe, tmp_path):
+    exe = python_exe
+    repo, ledger, _ = reviewed(exe, tmp_path)
+    recorded = pointer(repo, ledger)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('broken\n')
+    commit(repo)
+    root = Path(recorded['last']) / 'next'
+    payload(packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left))
+    finish(exe, repo, root, finding=True)
+    parent_head = sha(repo)
+    (ledger / 'fact-audit.md').write_text('# 事实\n\nsneak\n')
+    (ledger / 'verification-report.md').write_text('# Verification Report\n\nscope: branch\n')
+    commit(repo)
+    (ledger / 'fact-audit.md').unlink()
+    (ledger / 'verification-report.md').unlink()
+    (repo / 'src/own.py').write_text('repaired\n')
+    commit(repo)
+    dispatched = packet(exe, repo, root / 'repair', '--single-incremental', '--against', parent_head)
+    assert dispatched.returncode and error_of(dispatched)['error'] == 'invalid_review_report'

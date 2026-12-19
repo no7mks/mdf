@@ -146,7 +146,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             parent_saved = read_json(root.parent / 'plan.json')
             from .rechecks import is_recheck
             recheck_chain = is_recheck(parent_saved)
-            if root.name == 'repair' and recheck_chain and not historical:
+            if root.name == 'repair' and recheck_chain and not historical and not saved:
                 parent, prior = verify_run(repo, root.parent, historical=True, aggregate=True)
             else:
                 parent, prior = verify_run(repo, root.parent, historical=True, aggregate=False)
@@ -335,12 +335,16 @@ def validate_repair(repo, record, report, repair):
     from .rechecks import is_recheck, window_rows
     if is_recheck(record) or (record.get('plan') or {}).get('purpose') == 'verify_recheck':
         from mdf_core.lifecycle.delivery_state import locate
+        from .git_evidence import changes, reachable
         data = locate(repo)[1]
-        rows = window_rows(repo, left, tip, data)
-        extra = {row['path'] for row in rows} - allowed - closing_paths(repo)
-        require(not extra, '修复窗存在无关改动')
-        require(not any(path.endswith('/verification-report.md') or path.endswith('verification-report.md')
-                        for path in touched), '修复窗夹带未审改动')
+        window_rows(repo, left, tip, data)
+        commits = reachable(repo, tip, '^' + left)
+        touched_all = {p for items in changes(repo, commits).values() for p in items}
+        related = repair_paths(record['plan'], report, touched_all, repair['plan']['exact_moves'])
+        allowed = related | {p for p in touched_all if is_test_source(Path(p))}
+        require(touched_all & related, '修复窗缺少对应 finding')
+        require(touched_all <= allowed | closing_paths(repo), '修复窗存在无关改动')
+        require(not any(path.endswith('verification-report.md') for path in touched_all), '修复窗夹带未审改动')
 
 
 def coverage_gate(repo, left, head, pointer, run_dir):
