@@ -6,6 +6,7 @@ from mdf_core.execution.modules import load_modules, match, source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.paths import is_evidence_lock
 from mdf_core.lifecycle.delivery_state import locate, safe, split_objectives_steps
+from mdf_core.reviewing.fact_rules import rule_paths_at
 from mdf_core.workspace.gitutil import repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import integration_branch, trunk_branch, target_for
@@ -140,6 +141,9 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
                                              config.modules_for_paths(repo, up_code))
     module_files = sorted(p for p in up_code if set(config.modules_for_paths(repo, [p])) & set(interaction_modules))
     contract = sorted((own_paths | up_paths | set(resolution)) & rule_paths(repo, head if ref_oids is not None else None))
+    raw_resolution = {p for m in merges for p in m["resolution_paths"]}
+    fact_rules = sorted((own_paths | up_paths | raw_resolution)
+                        & (rule_paths_at(repo, base, required=True) | rule_paths_at(repo, head, required=True)))
     reasons = [name for name, hit in (("conflict_resolution", resolution or unknown), ("post_base_code", own_code), ("upstream_code", up_code),
                                       ("interaction", shared), ("module_interaction", interaction_modules),
                                       ("rules_or_contract_changed", contract)) if hit]
@@ -165,15 +169,18 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
               else dependents(config, touched_modules),
               "paths": touched_paths if smart else [], "depends_on_declared": declared}
     facts = sorted(p for p in own_paths | up_paths | set(resolution) if classify(p) == "fact")
-    contract_paths = {p for p in own_paths | up_paths | {p for m in merges for p in m["resolution_paths"]}
-                      if any(module.contract(p) for module in config.modules.values())}
+    fact_modules = source_modules(repo, head)[0]
+    contract_paths = {p for p in own_paths | up_paths | raw_resolution
+                      if any(module.contract(p) for module in fact_modules.modules.values())}
     implementation = sorted(set(own_code) | set(res_code) | set(up_code) | contract_paths)
     conflicting_facts = sorted(set(facts) & ({p for p in resolution if classify(p) == "fact"}
                                               | (set(p for p in branch_paths if classify(p) == "fact") & up_paths)))
-    action = ("skip" if not facts and not implementation and not contract
-              else "update_required" if conflicting_facts else "audit")
+    action = ("update_required" if conflicting_facts
+              else "audit" if fact_rules or implementation or facts else "skip")
     fact = {"action": action, "implementation": implementation, "facts": facts,
-            "conflicting_facts": conflicting_facts, "rules_changed": contract}
+            "conflicting_facts": conflicting_facts, "rules_changed": fact_rules}
+    if action == "audit" and fact_rules:
+        fact["audit_argv"] = ["fact-audit", "--repo", ".", "--against", base]
     return {"base": base, "head": head, "target_refs": refs, "merges": merges, "own_commits": own,
             "incoming_commits": sorted(incoming), "review": review, "verify": verify, "fact": fact}
 
@@ -189,7 +196,8 @@ def command_incremental_plan(args):
         path = state_path(repo, data["branch"])
         if path.is_file():
             base = read_json(path)["base"]
-    emit({"ok": True, "operation": "incremental-integration-plan", "result": build_plan(repo, root, data, base)})
+    emit({"ok": True, "operation": "incremental-integration-plan",
+          "result": build_plan(repo, root, data, base, explicit_head=sha(repo, "HEAD"))})
 
 def plan_integration_review(repo, plan, data, snapshot=None):
     """仅按本轮 review 范围分配；不把 clear 或交付起点替换成合流左端点。"""
