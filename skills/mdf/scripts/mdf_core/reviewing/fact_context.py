@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from mdf_core.execution.modules import parse_modules
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.constants import FACT_ROOTS
+from mdf_core.inspection.code_size import is_source
 from mdf_core.inspection.evidence_lock import fact_name
 from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.inspection.audit import audit_payload
@@ -15,8 +16,9 @@ from mdf_core.inspection.evidence_anchors import declarations
 from mdf_core.inspection.check_engine import related_contract_pages
 from mdf_core.reviewing.context import fingerprint
 from mdf_core.reviewing.fact_identity import input_identity
+from mdf_core.reviewing.fact_rules import project_rule_evidence, rule_paths_at, rule_paths_worktree
 from mdf_core.reviewing.policy import current_policy
-from mdf_core.reviewing.scope import review_document, selected_diff
+from mdf_core.reviewing.scope import blocks, review_document, selected_diff
 from mdf_core.reviewing.worktree import clean_manifest, git, sha, snapshot, working_snapshot
 
 
@@ -97,11 +99,19 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
         references = Path(__file__).resolve().parents[3] / 'references'
         rules = {**local, 'mdf': {name: (references / name).read_text(encoding='utf-8') for name in
                  ('fact-audit-against.md', 'fact-audit-delivery.md', 'fact-audit.md', 'repository-contract.md',
-                  'repository-documents.md', 'modules.md', 'doc-structure.md')}}
+                  'repository-documents.md', 'modules.md', 'doc-structure.md')},
+                 'project': project_rule_evidence(repo, against, after, tracked)}
+        right_rules = rule_paths_worktree(after)
+        roots = [after / raw for raw in local['manifest'].get('implementation_roots') or [] if isinstance(raw, str)]
 
         ignored_path = cache(config.is_ignored)
         owned_path = cache(config.fact_owns)
         document_path = cache(review_document)
+
+        def paths_entry(path):
+            candidate = after / path
+            return (owned_path(path) or is_source(candidate)
+                    or any(root in candidate.parents for root in roots))
 
         def scope(base):
             changed = git(after, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z',
@@ -123,10 +133,11 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
                     if config.ignore_matches(path, owner, rule):
                         ignored[path] = {'path': path, 'ignore_path': rule.pattern, 'reason': rule.reason}
                         break
-            implementations = [p for p in changed if owned_path(p) and not document_path(p) and p not in ignored]
-            owned = set(implementations)
-            review_paths = [p for p in changed if (p in owned or document_path(p)) and p not in ignored]
-            changed_set = set(changed) - ignored.keys()
+            rule_union = rule_paths_at(repo, base, required=False) | right_rules
+            implementations = sorted(p for p in changed if owned_path(p) and p not in ignored)
+            review_paths = sorted(p for p in changed if p in rule_union
+                                  or ((owned_path(p) or document_path(p) or paths_entry(p)) and p not in ignored))
+            changed_set = (set(changed) - ignored.keys()) | {p for p in changed if p in rule_union}
             affected, related = scan.impact(changed_set, previous, base)
             documents = {scan.name(p) for p in affected} | (changed_set & (old.keys() - new.keys()))
             related.update(related_contract_pages(scan, config, implementations))
@@ -134,7 +145,8 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
                     'related_documents': sorted(p for p in related if not ignored_path(p)), 'implementation_paths': implementations,
                     'ignored': [ignored[p] for p in sorted(ignored)], 'base_mappings': old,
                     'validation_paths': validation_paths, 'previous': previous, 'changed': set(changed),
-                    'scope_changes': [p for p in changed if owned_path(p) or document_path(p)]}
+                    'scope_changes': [p for p in changed if p in rule_union or owned_path(p) or document_path(p)
+                                      or paths_entry(p)]}
 
         primary = scope(base)
         documents = primary['document_paths']
@@ -157,6 +169,12 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
                   **primary, 'worktree_mappings': new, 'audit': audit,
                   'diff': diff.result(),
                   'rules': rules, 'rules_sha256': fingerprint(rules), 'incomplete': []}
+        present = {path for path, _ in blocks(result['diff'])} if result['diff'] else set()
+        net = set(git(after, 'diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z',
+                      base, *([fixed] if fixed else []), '--').stdout.split('\0')) - {''}
+        missing = [path for path in review_paths if path not in present and path in net]
+        if missing:
+            raise MDFError('应有 patch 缺失：' + ', '.join(missing), code='invalid_review_diff')
         if include_index or scan.original_staged:
             result['staged_diff'] = git(repo, 'diff', '--cached', '--no-ext-diff', '--no-textconv',
                                         '--no-renames', '--binary', '--').stdout

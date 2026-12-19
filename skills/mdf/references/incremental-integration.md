@@ -17,7 +17,7 @@ merge/pr 内部的增量验收流程。先把 target 合回工作分支，有 ch
 | 1 | Integrate | 脚本 | 执行 incremental-integration，合回最新 target | 固定 base、target、plan | 有 change 2；否则 merge/pr | 解决冲突并提交后续办 |
 | 2 | Review | 约束 | incr-cr 审查本轮合入、冲突修复和交互面 | 增量审查结论 | 3 | 修复后续办 2 |
 | 3 | Verify | 脚本 | verify smart 验证受影响范围 | 独立增量报告 | 4 | 修复后回 2 |
-| 4 | Fact | 约束 | incr-fa 核对并更新受影响事实 | paths 事实审阅与补齐 | 5 | 修复后回 2 |
+| 4 | Fact | 约束 | incr-fa 核对并更新受影响事实 | 规则变更走 against，否则 paths | 5 | 修复后回 2 |
 | 5 | Consolidate | 约束 | 适用时执行 incr-consolidate | 本轮交付材料提交 | 6 | 修订后继续 |
 | 6 | Complete | 脚本 | 确认 reviewed-head、验收结论和最新 target | 增量验收记录 | merge/pr | target 前进回 1 |
 
@@ -43,8 +43,18 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
   主 Agent 汇总并复核修复，按 [code-review](code-review.md) 的增量规则追加结论。
 - verify smart 按 verify.paths 与 modules 选择目标用例；命令明确传入 `--test`。
   quick 足以覆盖时记录覆盖依据；验证报告写到 `incremental-integration-verification-report.json`。
-- incr-fa 按 [fact-audit](fact-audit.md) 的 paths 范围核对实现、事实页和规则影响。
-  必要时执行 fact update，追加本轮事实审阅证据并保留原报告。
+- incr-fa 只认当前 clean 的正式计划。预览即使可生成也不得派工。
+- `fact.action == audit` 且 `rules_changed` 非空时，执行计划给出的 `audit_argv`：
+  `fact-audit --repo . --against <plan.base 完整 SHA>`。纯规则与混合变更同一入口。
+  禁止改用 paths、full、branch、quick，禁止与 scope/base/路径混用。
+- 无规则变化时仍按 [fact-audit](fact-audit.md) 的 paths 范围核对实现与事实页。
+- 有 `conflicting_facts` 时先逐页 fact update，计划保持 `update_required` 且无 `audit_argv`。
+  更新证据齐全后，有规则仍用同一固定 base 的 against，无规则用 paths。
+- 在 H1=`plan.head` 原地保存仓外 context 与报告，report-check 须同时
+  `ok=true`、`valid=true`、`decision=pass`。仅出 context 或只跑 quick 不算通过。
+- 通过后才追加本轮证据。H1 到完成头 H2 只允许本交付目录既有材料及可核验的
+  `consolidate --incremental` 纯材料变化；夹带事实、规则、实现、contract、测试、配置或 lock 即阻断。
+  Complete 不自动校验 Fact 回执。必要时执行 fact update，保留原报告。
 - Gitflow 包含 incr-consolidate；github-flow feature / bugfix 同样更新本轮交付材料。
 - github-flow 已发布 release / hotfix 追加集成验收记录，final tag 的内容保持固定。
 - 所有适用检查通过后继续实际 merge/pr；失败与修复都在本轮内部循环。

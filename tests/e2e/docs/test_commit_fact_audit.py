@@ -77,6 +77,7 @@ def test_against_checks_evidence_outside_module_sourcesets(python_exe, tmp_path)
     assert ctx['document_paths'] == [doc_path]
     assert [(f['code'], f['path']) for f in ctx['audit']['findings']] == [('evidence.stale', doc_path)]
     assert ctx['implementation_paths'] == ctx['audit']['implementation_paths'] == []
+    assert 'maintenance/bootstrap.py' in ctx['paths'] and 'VERSION = 2' in ctx['diff']
     assert ctx['audit']['warnings'] == []
 
 
@@ -119,7 +120,7 @@ def test_source_module_ignore_excludes_new_implementation(tmp_path):
 
 
 @pytest.mark.parametrize('change', ['modify', 'delete', 'rename', 'move-out', 'move-in'])
-def test_sourceset_excludes_installed_mdf_from_commit_review(python_exe, tmp_path, change):
+def test_against_includes_unowned_installed_mdf_sources(python_exe, tmp_path, change):
     repo, _ = repository(tmp_path)
     installed = '.agents/skills/mdf'
     vendor = repo / installed / 'scripts/tool.py'
@@ -143,11 +144,18 @@ def test_sourceset_excludes_installed_mdf_from_commit_review(python_exe, tmp_pat
     ctx = payload(mdf(python_exe, 'fact-audit', '--repo', str(repo),
                       '--against', target))['result']
     expected = ['src/tool.py'] if change in {'move-out', 'move-in'} else []
+    vendor_paths = {
+        'modify': [f'{installed}/scripts/tool.py'],
+        'delete': [f'{installed}/scripts/tool.py'],
+        'rename': [f'{installed}/scripts/renamed.py', f'{installed}/scripts/tool.py'],
+        'move-out': [f'{installed}/scripts/tool.py', 'src/tool.py'],
+        'move-in': [f'{installed}/scripts/new.py', 'src/tool.py'],
+    }[change]
     assert ctx['implementation_paths'] == expected
-    assert ctx['paths'] == expected
+    assert ctx['paths'] == vendor_paths
     assert ctx['document_paths'] == []
     assert ctx['ignored'] == []
-    assert f'diff --git a/{installed}/' not in ctx['diff']
+    assert f'diff --git a/{installed}/' in ctx['diff']
     context_file, report_file = tmp_path / 'context.json', tmp_path / 'report.json'
     context_file.write_text(json.dumps(ctx))
     report_file.write_text(json.dumps(report_for(ctx)))
@@ -192,7 +200,7 @@ def test_vendor_ignore_keeps_project_code_and_fact_pages_in_review(python_exe, t
         validate_fact_report(ctx, report)
 
 
-def test_unowned_mdf_is_outside_review_even_with_unrelated_module_ignore(tmp_path):
+def test_unowned_mdf_enters_against_paths_without_fake_uncovered(tmp_path):
     repo, _ = repository(tmp_path)
     vendor = repo / '.codex/skills/mdf/tool.py'
     vendor.parent.mkdir(parents=True)
@@ -204,8 +212,12 @@ def test_unowned_mdf_is_outside_review_even_with_unrelated_module_ignore(tmp_pat
     vendor.write_text('VALUE = 2\n')
     commit(repo)
     ctx = fact_context(repo, target)
-    assert ctx['paths'] == ctx['implementation_paths'] == []
+    assert ctx['paths'] == ['.codex/skills/mdf/tool.py']
+    assert ctx['implementation_paths'] == ctx['audit']['implementation_paths'] == []
+    assert 'diff --git a/.codex/skills/mdf/tool.py' in ctx['diff']
     assert ctx['ignored'] == ctx['audit']['ignored'] == []
+    assert not any(row['code'] == 'audit.uncovered' and row['path'] == '.codex/skills/mdf/tool.py'
+                   for row in ctx['audit']['warnings'])
 
 
 @pytest.mark.parametrize('change', ['delete', 'rename', 'target-only', 'invalid-target'])

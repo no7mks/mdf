@@ -24,6 +24,8 @@
 - 旁路 / CI 将 context 与报告草稿写在 checkout 外；交付主链另写 Markdown 摘要。
 - 交付主链按 [交付事实审阅](fact-audit-delivery.md)；旁路见 [旁路与报告](fact-audit-against.md)。
 - CLI `--scope full|paths` 仍为确定性机械入口（无 against 左端点时）。
+- 增量 Fact 在 `rules_changed` 非空时使用固定 base 的 `--against`，不把规则文件塞进 paths。
+  有净差异的规则进入 against 审阅范围；实现、事实页、引用与语义审阅要求保持不变。
 
 ### resolve-base
 
@@ -200,6 +202,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --scope paths 
 - `implementation_paths`、`document_paths` 与 mappings 仅包含未被有效 ignore 排除的语义审阅范围。
   - 实现范围与 sourceset、contracts 并集求交并排除 module ignore；事实页按未被有效 ignore 的 diff 匹配依赖。
   - 项目事实页自身变化独立纳入，不要求归属 module；`ignored` 保留排除路径及理由。
+  - against 中有净差异的规则路径仍进入 `paths` 与 diff；ignore 只保留实现维度效果与理由。
 - 代码文件行数与 package 文件数检查由统一 lint 执行；本 intent 不产生 code.size 或 package.size。
 - 范围内的 `docs/system/overview.md` 由 CLI 检查核心模块表，
   不合则 `overview.core_modules` finding：
@@ -330,7 +333,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --scope paths 
   以及语义审阅记录的 warning（含 `agents.project_content`）。
 - `path.symlink` 等操作提示记录处置理由，不仅因存在 warning 就提升为 error。
 - `.mdf/modules.yaml` `ignore` 在适用范围内已覆盖 `AGENTS.md` 时，
-  不再审阅 `agents.project_content`。
+  不再审阅 `agents.project_content`。该豁免不免除规则变更影响与反向引用核对。
 
 验收：
 

@@ -58,13 +58,17 @@ def test_module_ignore_ownership_uses_source_sourcesets(tmp_path, owners):
     (repo / 'src/new.py').write_text('VALUE = 2\n')
     commit(repo)
     ctx = fact_context(repo, target)
-    excluded = owners in {'all', 'outside'}
-    assert ('src/new.py' not in ctx['paths']) == excluded
-    assert ('src/new.py' not in ctx['implementation_paths']) == excluded
-    assert ('src/new.py' not in ctx['audit']['implementation_paths']) == excluded
-    assert bool(ctx['ignored']) == (owners == 'all')
-    assert ('diff --git a/src/new.py' not in ctx['diff']) == excluded
-    assert (not any(w['path'] == 'src/new.py' for w in ctx['audit']['warnings'])) == excluded
+    ignored_all = owners == 'all'
+    owned = owners == 'one'
+    assert ('src/new.py' not in ctx['paths']) == ignored_all
+    assert ('src/new.py' not in ctx['implementation_paths']) == (not owned)
+    assert ('src/new.py' not in ctx['audit']['implementation_paths']) == (not owned)
+    assert bool(ctx['ignored']) == ignored_all
+    assert ('diff --git a/src/new.py' not in ctx['diff']) == ignored_all
+    if owners == 'outside':
+        assert not any(w['path'] == 'src/new.py' for w in ctx['audit']['warnings'])
+    else:
+        assert (not any(w['path'] == 'src/new.py' for w in ctx['audit']['warnings'])) == ignored_all
 
 
 @pytest.mark.parametrize('change', ['delete', 'rename', 'never-matched'])
@@ -185,5 +189,5 @@ def test_fact_context_uses_current_policy_and_current_scope(tmp_path):
     assert after['rules']['modules'] == modules.read_text()
     assert before['rules_sha256'] != after['rules_sha256']
     assert before['implementation_paths'] == ['src/new.py']
-    assert after['implementation_paths'] == [] and 'src/new.py' not in after['diff']
-    assert 'AGENTS.md' in after['paths']
+    assert after['implementation_paths'] == [] and 'src/new.py' in after['diff']
+    assert 'src/new.py' in after['paths'] and 'AGENTS.md' in after['paths']
