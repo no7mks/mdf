@@ -111,6 +111,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         frozen = request['frozen']
         active = attempt.active(repo, data) if frozen is not None and not historical else None
         snap = saved.get('review_snapshot') if historical else active[1]['review_snapshot'] if active else None
+        if data and not snap and root.name != 'repair' and (not request['against'] or request['single'] or root.name == 'next'):
+            anchor = saved['parent'] if historical else history.instance_pointer(repo, data)
         if snap:
             left = snap['base']
             anchor = saved['parent'] if historical else history.predecessor(repo, data, left)
@@ -123,6 +125,11 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             else:
                 require(root.name not in ('repair', 'next'), '缺少必需父轮')
                 history.manual_baseline(repo, data, left)
+        elif anchor:
+            require(root.name == 'next', '须从本实例上轮已验目录的 next 派发')
+            left = request['against'] or anchor['head']
+            parent, prior, _ = history.verify_parent(repo, root.parent, anchor, left, data)
+            extra = dict(previous=prior, prior_plan=parent['plan'])
         elif root.name in ('repair', 'next'):
             parent, prior = verify_run(repo, root.parent, historical=True)
             if root.name == 'repair':
@@ -284,6 +291,11 @@ def validate_repair(repo, record, report, repair):
         require(not rules.intersection(touched_all), '修复窗途中规则变化')
     touched = changed_paths(repo, left, tip)
     related = repair_paths(record['plan'], report, touched, repair['plan']['exact_moves'])
+    anchor = record.get('parent')
+    if anchor and 'replaced' in anchor:
+        old, prior = superseded.recover(repo, Path(anchor['root']), Path(anchor['last']), anchor['replaced'])
+        failures = dict(reviewers=[], boundary_review=dict(findings=[], checks=prior['boundary_review']['checks']))
+        related.update(repair_paths(old['plan'], failures, touched, repair['plan']['exact_moves']))
     require(touched & related, '修复窗缺少对应 finding')
     allowed = related | {p for p in touched if is_test_source(Path(p))}
     if record.get('review_snapshot') or record.get('integration_repair'):
@@ -291,22 +303,12 @@ def validate_repair(repo, record, report, repair):
     require(touched <= allowed | closing_paths(repo), '修复窗存在无关改动')
 
 
-def coverage_gate(repo, left, head, initial_base, run_dir):
+def coverage_gate(repo, left, head, pointer, run_dir):
     if not run_dir:
-        normal = local(repo, initial_base=initial_base)
-        if normal['review_base'] != left:
-            normal = local(repo, initial_base=initial_base, force=True)
-        plan = normal['review_plan']
-        if plan['mode'] == 'skip':
-            return 'skip_review'
-        if plan['mode'] == 'sharded' or plan['boundaries'] or plan['size']['over_capacity']:
-            return 'run_dir_required'
-        slot = plan['slots'][0]
-        if plan['effective_strategy'] == 'partition' and len(slot['buckets']) > 1 and len(slot['modules']) > 4:
-            return 'run_dir_required'
-        return None
+        return 'run_dir_required'
     root = destination(repo, run_dir)
     saved = read_json(root / 'plan.json')
+    require(saved['parent'] == pointer, '完整交付父轮已变化或断链')
     record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=True)
     request = record['request']
     require(record['left'] == left, '左端点已变化')
@@ -315,13 +317,16 @@ def coverage_gate(repo, left, head, initial_base, run_dir):
         left = record['head']
         require(ancestor(repo, left, head) and not rule_changes(repo, left, head, False), '修复窗历史或规则变化')
         if closing_only(repo, left, head) and not (root / 'repair').exists():
-            return None
+            break
         root = root / 'repair'
         tip = read_json(root / 'plan.json')['head']
         require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
         repair, result = verify_run(repo, root, historical=tip != head, aggregate=True)
         require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
         record, report = repair, result
+    require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
+    require(not any(item['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
+                    for item in row['previous_findings']), '复开项未关闭，不得推进 clear')
     return None
 
 
@@ -410,6 +415,7 @@ def command_packet(args):
             require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
         destination(repo, root, readonly=bool(saved['context_file']))
         ctx, record = prepare_run(repo, root, saved['request'], saved['context_file'], saved=saved)
+        require(record['plan']['mode'] != 'skip', '跳过的轮次不运行 boundary')
         _, boundary = boundary_input(repo, root, ctx)
         result.update(boundary_required=bool(boundary))
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')

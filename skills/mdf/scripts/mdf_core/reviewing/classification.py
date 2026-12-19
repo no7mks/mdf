@@ -26,7 +26,7 @@ def classify(repo, left, head, config, review, paths, rows, changed, dirty, snap
         from .report import references_path
         configs = [config, source_modules(repo, left)[0]]
         rules = rule_paths(repo, left) | rule_paths(repo, head)
-        old = {f['path'] for _, f in old_findings(previous).values()}
+        old = {f['path'] for f in old_findings(previous).values()}
         old.update({p for k, p in prior['exact_moves'].items() if k in old})
         unresolved = [c['evidence'] for c in previous['boundary_review']['checks'] if c['result'] == 'finding']
         for path in zeros:

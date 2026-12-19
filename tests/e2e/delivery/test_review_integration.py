@@ -26,7 +26,7 @@ def consolidate(repo):
     write_json(consolidation.record_path(repo, 'feature/service-health'), {'head': sha(repo)})
 
 
-def prepare(exe, tmp, count, *, manual=False):
+def prepare(exe, tmp, count, *, manual=False, large_old=False):
     other, repo, ledger = started(exe, tmp)
     git(other, 'checkout', '-q', 'develop')
     for i in range(count):
@@ -46,6 +46,9 @@ def prepare(exe, tmp, count, *, manual=False):
         payload(packet(exe, repo, root))
         for file in root.glob('shard-*.json'):
             row = answer(read(file))
+            if large_old:
+                row['findings'] = [dict(id='r1-r1-f1', priority=2, line=1, path='tool.py',
+                                        trigger='调用', impact='异常', evidence='tool.py:1 ' + 'x' * 61000)]
             save(root / 'reports' / (row['slot_id'] + '.json'), row)
         assert payload(record(exe, repo, root))['result']['recorded']
         assert read(pointer_file(repo, read(ledger / 'delivery.json')))['last'] == str(root)
@@ -211,7 +214,8 @@ def test_repair_next_chain_and_material_tail(python_exe, tmp_path, manual):
             commit(repo)
             root = run / 'repair'
             payload(packet(exe, repo, root, '--against', old, '--single-incremental'))
-            assert read(root / 'plan.json')['plan']['boundaries']
+            repair = read(root / 'plan.json')['plan']
+            assert not repair['boundaries'] and repair['assigned_previous_findings']['r1']
             finish_pages(exe, repo, root)
         (repo / 'GLOSSARY.md').write_text(f'术语 {i}\n')
         commit(repo)
@@ -290,7 +294,7 @@ def test_catchup_machine_gate(python_exe, tmp_path, fork, upstream):
 
 def test_multipage_external_worker_and_replay(python_exe, tmp_path, monkeypatch):
     exe = python_exe
-    other, repo, full = prepare(exe, tmp_path, 0)
+    other, repo, full = prepare(exe, tmp_path, 0, large_old=True)
     incoming(other, 101, 0)
     _, opts = integrate(exe, repo, tmp_path)
     run = full / 'next'
@@ -314,7 +318,8 @@ def test_multipage_external_worker_and_replay(python_exe, tmp_path, monkeypatch)
     rows = []
     for i in range(1, size + 1):
         page = read(run / f'boundary-{i}.json')
-        rows.append(dict(respond(page), page_index=i))
+        previous = [dict(id=f['id'], state='not_applicable', evidence='tool.py:1') for f in page['assigned_previous_findings']]
+        rows.append(dict(respond(page), page_index=i, previous_findings=previous))
     payload(report(repo, dict(task, worker_id='pages'), monkeypatch, body=json.dumps(dict(pages=rows))))
     assert invoke(repo, 'release', *ids(task)).returncode
     assert verify(exe, repo, run).returncode
@@ -605,8 +610,9 @@ def test_record_without_run_or_failed_record_cannot_authorize(python_exe, tmp_pa
     assert read(pointer) == original
     (repo / 'src/more.py').write_text('more\n')
     commit(repo)
-    assert payload(mdf(exe, 'review-record', '--repo', str(repo), '--against', original['head'], '--head', sha(repo)))['result']['recorded']
-    assert not pointer.exists()
+    result = payload(mdf(exe, 'review-record', '--repo', str(repo), '--against', original['head'], '--head', sha(repo)))['result']
+    assert result == dict(recorded=False, reason='run_dir_required')
+    assert read(pointer) == original and load(repo, 'code_review') == original['head']
 
 
 def test_completion_requires_actual_files_and_bound_state(python_exe, tmp_path):
@@ -686,6 +692,10 @@ def test_material_tail_after_other_worktree_advances_clear(python_exe, tmp_path,
     original = theirs.read_bytes()
     assert theirs != own and load(repo, 'code_review') == sha(peer)
 
+    # 本实例普通增量的父轮与端点也不能漂移到另一个分支。
+    preview = payload(mdf(exe, 'review-prepare', '--repo', str(repo)))['result']
+    assert preview['left'] == read(own)['head'] and not preview['skip_review']
+    assert packet(exe, repo, tmp_path / 'unrelated').returncode
     (repo / 'changes/unreleased/service-health/verification-report.json').write_text('{}')
     commit(repo)
     consolidate(repo)
@@ -708,7 +718,10 @@ def test_material_tail_after_other_worktree_advances_clear(python_exe, tmp_path,
         # 另一实例在派发后更新 clear，已绑定的合流仍按原始端点续办。
         (peer / 'src/peer.py').write_text('updated\n')
         commit(peer)
-        assert payload(mdf(exe, 'review-record', '--repo', str(peer), '--against', data['start_commit'], '--head', sha(peer)))['result']['recorded']
+        update = root / 'next'
+        payload(packet(exe, peer, update))
+        finish_pages(exe, peer, update)
+        assert payload(record(exe, peer, update))['result']['recorded']
         assert load(repo, 'code_review') == sha(peer)
         assert payload(packet(exe, repo, run, *opts))['result']['plan_sha256'] == plan['plan_sha256']
         finish_pages(exe, repo, run)

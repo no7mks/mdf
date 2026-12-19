@@ -149,6 +149,8 @@ def run(args):
         packet = shard_packet(repo, ctx, slot)
         prompt = ('按 stdin 的 MDF 协议独立只读审查，仅采用 packet.rules，不运行 tests 或 MDF CLI，不读其他报告。'
                   '逐路径用固定 left、head 自取文件和 diff，缺对象须报错，不得回退 HEAD。复核 assigned_previous_findings，重新打开须保留原 ID、完整证据和级别。'
+                  '追查消费者、下游、错误传播和共享状态，必要时读未改代码。exported_changes 记录对外变化。'
+                  '未核实全部消费者和影响须报 boundary_hints，注明位置和原因。确认缺陷直接报 findings，不得降为 hint 或只写 export，另有疑点同时报 hint。'
                   f'只返回 reviewer JSON。id 与 slot_id 均为 {key}，新 finding 从 r{plan["round_number"]}-{key}-f1 开始。')
         row = call('reviewer', packet, prompt, 'reviewer-' + key[1:], MAX_PACKET_BYTES)
         validate_slot(ctx, slot, row)
@@ -159,8 +161,8 @@ def run(args):
         number = 1
         for i, page in enumerate(batches):
             prompt = ('独立只读边界审查，不运行 tests，不看本轮其他报告。按边核查接口契约、数据流转、错误传播和共享状态。'
-                      '只读 git diff <left> <head> -- <path>、git show <ref>:<path> 或 grep 查证边与 handoff 引用的路径。'
-                      '逐条返回带 path:line 或 ref 证据的 checks，复核 assigned_previous_findings。'
+                      '只读 git diff <left> <head> -- <path>、git show <ref>:<path> 或 grep 查证边、handoff 和旧项引用的路径。'
+                      '仅为 expected_boundary_ids 逐项返回带 path:line 或 ref 证据的 checks。复核旧项并定位，复开保留原 ID、级别与完整 finding。'
                       f'新 finding 从 r{plan["round_number"]}-boundary-f{number} 开始。')
             row = call('boundary_review', page, prompt, f'boundary-{i+1}', MAX_BOUNDARY_BYTES)
             number = validate_page(ctx, row, page, number)

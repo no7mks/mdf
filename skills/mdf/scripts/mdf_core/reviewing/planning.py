@@ -47,10 +47,10 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
         if 'rules_or_contract_changed' in evidence['reasons']:
             plan['rule_paths'] = sorted(touched & (rule_paths(repo, left) | rule_paths(repo, head)))
         boundary_contracts = sorted(set(contracts) | {p for p in touched if any(m.contract(p) for m in config.modules.values())})
-    edges = graph(plan, config, boundary_contracts, moves, None, previous, prior_plan)
+    edges = graph(plan, config, boundary_contracts, moves, None)
     if direct != paths:
         full = plan_review(paths, config, rows, rules, roster=roster, single=True, waive=waive)
-        for edge in graph(full, config, boundary_contracts, moves, None, None, None):
+        for edge in graph(full, config, boundary_contracts, moves, None):
             edge['slots'] = sorted(s['slot_id'] for s in plan['slots'] if
                                    {edge['source'], edge['target'], edge['contract']}.intersection(s['modules'] + s['paths']))
             edges.append(edge)

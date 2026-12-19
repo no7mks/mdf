@@ -154,14 +154,16 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
     tmp = tmp_path / ('长路径' * 16) / ('repository-' * 11)
     tmp.mkdir(parents=True)
     exe = python_exe
-    other, repo, full = prepare(exe, tmp, 0)
+    other, repo, full = prepare(exe, tmp, 0, large_old=boundary)
     if not boundary:
         # 先测实际证据槽，再用 fast-import 构造数千个可重放的普通 commit。
         file = tmp / 'range.json'
         facts = dict(paths=[], interaction={}, action='focused', own_commits=[sha(repo)])
         save(file, facts)
         opts = ['--against', sha(repo), '--single-incremental', '--paths-file', str(file)]
-        payload(packet(exe, repo, tmp / 'sample', *opts))
+        assert packet(exe, repo, tmp / 'sample', *opts).returncode
+        payload(packet(exe, repo, full / 'next', *opts))
+        (full / 'next').rename(tmp / 'sample')
         size = serialized(read(tmp / 'sample/shard-r1.json'))
         count = (MAX_PACKET_BYTES - 2100 - size) // (len(sha(repo)) + 4)
         stream = []
@@ -203,22 +205,24 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
     root = full / 'next'
     payload(packet(exe, repo, root, *opts))
 
-    def handoffs(extra):
+    def handoffs(length):
         row = answer(read(root / 'shard-r1.json'))
         for name in row['handoff_digest']:
             # 单槽用 JSON 转义字符达到相同字节量，仍遵守每条 240 字符的上限。
-            row['handoff_digest'][name] = ['证' + '\x01' * (120 + extra)] * 30
+            row['handoff_digest'][name] = ['证' + '\x01' * length] * 30
         save(root / 'reports/r1.json', row)
         return payload(stage(exe, repo, root))['result']
 
-    assert handoffs(0)['pages'] == 1
+    assert handoffs(80)['pages'] == 1
     size = serialized(read(root / 'boundary-packet.json'))
-    assert handoffs((MAX_BOUNDARY_BYTES - 9000 - size) // 720)['pages'] == 1
+    assert handoffs(80 + (MAX_BOUNDARY_BYTES - 9000 - size) // (3 * 30 * 6))['pages'] == 1
     single, task = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES, 'single')
     assert serialized(single['packet']) > 120000
-    payload(report(repo, task, monkeypatch, body=json.dumps(respond(single['packet']))))
+    reply = respond(single['packet'])
+    reply['previous_findings'] = [dict(id='r1-r1-f1', state='not_applicable', evidence='tool.py:1')]
+    payload(report(repo, task, monkeypatch, body=json.dumps(reply)))
     hub(repo, 'release', *ids(task))
-    result = handoffs((MAX_BOUNDARY_BYTES - 1200 - size) // (120 * 2 * 3))
+    result = handoffs(210)
     body, _ = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES)
     assert result['pages'] == body['packet']['total_pages'] == 2
     assert all(serialized(read(root / f'boundary-{i}.json')) <= MAX_BOUNDARY_BYTES for i in [1, 2])
@@ -262,7 +266,8 @@ def test_superseded_integrity_and_competing_processes(python_exe, tmp_path):
     assert packet(exe, repo, old / 'next', *opts).returncode
 
 
-def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_exe, tmp_path):
+@pytest.mark.parametrize('verified', [False, True])
+def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_exe, tmp_path, verified):
     exe = python_exe
     other, repo, full = prepare(exe, tmp_path, 1)
     incoming(other, 1, 1)
@@ -277,6 +282,18 @@ def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_e
     _, opts = integrate(exe, repo, tmp_path)
     unfinished = first / 'next'
     payload(packet(exe, repo, unfinished, *opts))
+    if verified:
+        row = answer(read(unfinished / 'shard-r1.json'))
+        row['previous_findings'][0]['evidence'] = 'src/newmore0.py:1'
+        save(unfinished / 'reports/r1.json', row)
+        payload(stage(exe, repo, unfinished))
+        previous = respond(read(unfinished / 'boundary-packet.json'))
+        previous['checks'][0]['result'] = 'finding'
+        previous['checks'][0]['evidence'] += ' src/ref0.py:1'
+        previous['findings'] = [dict(id='r3-boundary-f1', priority=2, path='src/newmore0.py', line=1,
+                                     trigger='输入', impact='异常', evidence='src/newmore0.py:1')]
+        save(unfinished / 'reports/boundary.json', previous)
+        payload(verify(exe, repo, unfinished))
     (repo / 'src/extra.py').write_text('extra\n')
     commit(repo)
     _, opts = integrate(exe, repo, tmp_path)
@@ -287,7 +304,24 @@ def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_e
     (first / 'missing').rename(previous)
     payload(packet(exe, repo, run, *opts))
     findings = read(run / 'plan.json')['plan']['assigned_previous_findings']
-    assert [item['id'] for group in findings.values() for item in group] == ['r2-r1-f1']
+    assert [item['id'] for item in findings['r1']] == ['r2-r1-f1']
+    assert [item['id'] for item in findings['boundary']] == (['r3-boundary-f1'] if verified else [])
+    if verified:
+        plan = read(run / 'plan.json')['plan']
+        assert any(r['path'] == 'src/ref0.py' and 'previous_finding' in r['reasons'] for r in plan['classification']['paths'])
+        row = answer(read(run / 'shard-r1.json'))
+        row['previous_findings'][0]['evidence'] = 'src/extra.py:1'
+        save(run / 'reports/r1.json', row)
+        payload(stage(exe, repo, run))
+        result = respond(read(run / 'boundary-packet.json'))
+        result['previous_findings'] = [dict(id='r3-boundary-f1', state='not_applicable', evidence='src/newmore0.py:1')]
+        save(run / 'reports/boundary.json', result)
+        (repo / 'src/ref0.py').write_text('fixed\n')
+        commit(repo)
+        repair = run / 'repair'
+        payload(packet(exe, repo, repair, '--against', plan['head'], '--single-incremental'))
+        finish_pages(exe, repo, repair)
+        payload(verify(exe, repo, run))
 
 
 def test_mixed_protections_and_both_previous_phases(python_exe, tmp_path):

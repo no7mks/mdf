@@ -261,3 +261,77 @@ def test_missing_material_and_boundary_incomplete_cannot_pass(python_exe, tmp_pa
     missing = context(repo, initial['source'], 'HEAD', initial['policy_ref'])
     with pytest.raises(MDFError):
         validate(missing, passing(missing))
+
+
+@pytest.mark.parametrize('third', ['client', 'private'])
+def test_local_and_ci_replay_current_obligations(python_exe, tmp_path, monkeypatch, third):
+    _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
+    modules(repo, ['api', 'client', 'private'])
+    (repo / 'schemas/api.proto').unlink()
+    ledger = repo / 'changes/unreleased/service-health/delivery.json'
+    data = json.loads(ledger.read_text())
+    data['roster'].update(reviewers=2, review_strategy='partition')
+    ledger.write_text(json.dumps(data))
+    runner = load('review')
+    run = tmp_path / 'review'
+    previous = None
+    for number, changes in enumerate([['api/a.py'], ['api/a.py', 'client/b.py'], [third + '/b.py'], ['client/b.py'], ['schemas/api.proto']], 1):
+        for path in changes:
+            (repo / path).write_text(f'value = {number}\n')
+        commit(repo)
+        args = ('--repo', str(repo), '--output-dir', str(run))
+        payload(mdf(python_exe, 'review-packet', *args))
+        saved = json.loads((run / 'plan.json').read_text())
+        plan = saved['plan']
+        assert plan['round_number'] == number and (plan['mode'] == 'sharded') == (number == 2)
+        rows = {}
+        for slot in plan['slots']:
+            key = slot['slot_id']
+            packet = json.loads((run / f'shard-{key}.json').read_text())
+            row = rows[key] = shard(slot, saved['rules_sha256'])
+            if number in (1, 4):
+                row['handoff_digest']['boundary_hints'] = [changes[0] + ':1 无法排除消费者影响']
+            if number in (2, 3) and key == 'r1':
+                row['handoff_digest']['exported_changes'] = [slot['paths'][0] + ':1 参数已核实']
+            (run / f'reports/{key}.json').write_text(json.dumps(dict(row, packet_sha256=packet['packet_sha256'])))
+        local = payload(mdf(python_exe, 'review-packet', *args, '--stage', 'boundary'))['result']
+        assert local['boundary_required'] == (number != 3)
+        ids = []
+        if local['boundary_required']:
+            page = json.loads((run / 'boundary-packet.json').read_text())
+            ids = page['expected_boundary_ids']
+            if number in (1, 4):
+                assert ids == ['hint:r1:0']
+            if number == 2:
+                assert [e.get('kind') for e in page['boundaries']] == ['module_dependency', None]
+                assert ids[-1] == 'export:r1:0'
+            if number == 5:
+                assert plan['slots'][0]['paths'] == []
+                edge, = page['boundaries']
+                assert (edge['kind'], edge['source'], edge['target']) == ('contract_change', 'api', 'client')
+            checks = [dict(boundary_id=k, evidence=changes[0] + ':1', result='ok') for k in ids]
+            result = dict(id='boundary', rules_sha256=saved['rules_sha256'], executed=True, checks=checks,
+                          independence_degraded=False, findings=[], incomplete=[], previous_findings=[])
+            (run / 'reports/boundary.json').write_text(json.dumps(dict(result, packet_sha256=page['packet_sha256'])))
+        seen = []
+
+        def invoke(repo, backend, prompt, body, schema, prefix):
+            if 'slot' in body:
+                assert all(k in prompt for k in ('exported_changes', 'boundary_hints', 'findings'))
+                return rows[body['slot']['slot_id']]
+            if 'boundaries' in body:
+                assert '旧项引用' in prompt
+                seen.append(body['expected_boundary_ids'])
+                return result
+            return dict(decision='pass', incomplete=[], adjudications=[])
+
+        monkeypatch.setattr(runner, 'invoke', invoke)
+        output = tmp_path / f'ci{number}'
+        ci = SimpleNamespace(repo=repo, source=initial['source'], head=saved['head'], policy_ref=initial['policy_ref'],
+                             backend='codex', output_dir=output, previous_report=previous, review_base=saved['left'])
+        assert runner.run(ci) == 0
+        assert bool(seen) == local['boundary_required'] and [key for page_ids in seen for key in page_ids] == ids
+        previous = output / 'report.json'
+        recorded = mdf(python_exe, 'review-record', '--repo', str(repo), '--against', saved['left'], '--head', saved['head'], '--run-dir', str(run))
+        assert payload(recorded)['result']['recorded']
+        run = run / 'next'

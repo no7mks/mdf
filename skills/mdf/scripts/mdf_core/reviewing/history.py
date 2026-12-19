@@ -59,12 +59,14 @@ def pointer_file(repo, data):
     return git_common_dir(repo) / 'mdf/review-runs' / (digest(identity(repo, data)) + '.json')
 
 
+def instance_pointer(repo, data):
+    path = pointer_file(repo, data)
+    return read_json(path) if path.is_file() else None
+
+
 def record_pointer(repo, data, head, run_dir):
     from .local_context import destination
     path = pointer_file(repo, data)
-    if not run_dir:
-        path.unlink(missing_ok=True)
-        return
     root = destination(repo, run_dir)
     checksum, last, record = receipt_digest(root)
     initial = read_json(root / 'plan.json')
@@ -101,8 +103,7 @@ def predecessor(repo, data, left):
         require(result['verification']['plan_sha256'] == link['plan_sha256']
                 and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
         return result
-    path = pointer_file(repo, data)
-    value = read_json(path) if path.is_file() else None
+    value = instance_pointer(repo, data)
     for _, _, state, done in states(repo, data):
         if not done and state.get('review_snapshot'):
             require(state['review_pointer'] == (digest(value) if value else None), '完整审查指针已变化或丢失')

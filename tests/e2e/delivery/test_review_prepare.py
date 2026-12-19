@@ -5,6 +5,9 @@ from mdf_test_support import *  # noqa: F403
 from support_delivery import commit
 from support_github_flow import error_of, github_flow_repo
 from test_incremental_plan import started
+from test_review_integration import packet, finish_pages
+from mdf_core.reviewing.history import instance_pointer
+from mdf_core.reviewing.prepare import delivery_of
 
 load_core_module()
 from mdf_core.workspace import clear_commits  # noqa: E402
@@ -63,8 +66,17 @@ def record_result(python_exe, work, *, against, head, extra=()):
                        "--against", against, "--head", head, *extra))["result"]
 
 
+def reviewed_run(exe, work, *options):
+    pointer = instance_pointer(work, delivery_of(work))
+    run = Path(pointer["last"]) / "next" if pointer else work.parent / (work.name + "-review")
+    payload(packet(exe, work, run, *options))
+    finish_pages(exe, work, run)
+    return ("--run-dir", str(run))
+
+
 def record(python_exe, work, plan, *, against=None):
-    return record_result(python_exe, work, against=against or plan["left"], head=plan["head"])["recorded"]
+    extra = () if plan["skip_review"] or plan["dirty"] else reviewed_run(python_exe, work)
+    return record_result(python_exe, work, against=against or plan["left"], head=plan["head"], extra=extra)["recorded"]
 
 
 def test_release_skips_after_feature_code_is_cherry_picked(python_exe, tmp_path):
@@ -208,7 +220,7 @@ def test_release_full_review_records_despite_overlapping_prior_clear_and_continu
     commit(release, "fix: release 改动 C")
     head_c = git(release, "rev-parse", "HEAD").stdout.strip()
 
-    full_res = record_result(python_exe, release, against=base_a, head=head_c)
+    full_res = record_result(python_exe, release, against=base_a, head=head_c, extra=reviewed_run(python_exe, release, '--force'))
     assert full_res == {"recorded": True}
     assert clear_commits.load(release, "code_review") == head_c
 
@@ -217,7 +229,7 @@ def test_release_full_review_records_despite_overlapping_prior_clear_and_continu
     head_d = git(release, "rev-parse", "HEAD").stdout.strip()
     incr_plan = prepare(python_exe, release)
     assert incr_plan["left"] == head_c and incr_plan["head"] == head_d
-    incr_res = record_result(python_exe, release, against=head_c, head=head_d)
+    incr_res = record_result(python_exe, release, against=head_c, head=head_d, extra=reviewed_run(python_exe, release))
     assert incr_res == {"recorded": True}
     assert clear_commits.load(release, "code_review") == head_d
 
@@ -244,7 +256,7 @@ def test_github_flow_main_release_full_review_records_and_continues_incrementall
     head_c = git(release, "rev-parse", "HEAD").stdout.strip()
     assert prepare(python_exe, release, "--force")["left"] == base_a
 
-    full_res = record_result(python_exe, release, against=base_a, head=head_c)
+    full_res = record_result(python_exe, release, against=base_a, head=head_c, extra=reviewed_run(python_exe, release, '--force'))
     assert full_res == {"recorded": True}
     assert clear_commits.load(release, "code_review") == head_c
 
@@ -253,7 +265,7 @@ def test_github_flow_main_release_full_review_records_and_continues_incrementall
     head_d = git(release, "rev-parse", "HEAD").stdout.strip()
     incr_plan = prepare(python_exe, release)
     assert incr_plan["left"] == head_c and incr_plan["head"] == head_d
-    incr_res = record_result(python_exe, release, against=head_c, head=head_d)
+    incr_res = record_result(python_exe, release, against=head_c, head=head_d, extra=reviewed_run(python_exe, release))
     assert incr_res == {"recorded": True}
     assert clear_commits.load(release, "code_review") == head_d
 
@@ -284,7 +296,7 @@ def test_review_record_rejects_invalid_against_and_rules_changed_with_reasons(py
     assert stale_rules == {"recorded": False, "reason": "rules_changed"}
     assert clear_commits.load(work, "code_review") == clear_b
 
-    full_after_rules = record_result(python_exe, work, against=normal, head=head_e)
+    full_after_rules = record_result(python_exe, work, against=normal, head=head_e, extra=reviewed_run(python_exe, work))
     assert full_after_rules == {"recorded": True}
     assert clear_commits.load(work, "code_review") == head_e
 
@@ -333,7 +345,7 @@ def test_review_record_reports_clear_changed_on_concurrent_update(python_exe, tm
 
     monkeypatch.setattr(clear_commits, "record", racing_record)
     review_prepare.command_review_record(argparse.Namespace(
-        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False, run_dir=None,
+        repo=str(work), against=first["head"], head=head, initial_base=None, failed=False, run_dir=reviewed_run(python_exe, work)[1],
     ))
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True

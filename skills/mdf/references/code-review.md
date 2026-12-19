@@ -96,7 +96,9 @@
 步骤 2 普通交付先运行 `review-prepare --repo <repo> [--against <commit>] [--initial-base <commit>] [--force]`。
 命令返回实际左端点、未审增量、`numstat`、人数与 project rule。默认按 clear commit 比较两端，
 不要求 ancestor；缺记录或规则变化则回到正常范围。父流程补审按分片契约传固定范围。
-`skip_review: true` 时直接进步骤 4，终稿写明无须复审的依据。dirty 仍 load，按实际 worktree 审查，不能跳过。
+本实例已有适用父轮时，prepare 仅供预览。先在末次已验目录的 next 或修复窗的 repair 验父并分配全部旧项，以实际计划判定 skip。
+无适用父轮且 `skip_review: true` 时直接进步骤 4。验父后实际计划为 skip 也直接进步骤 4。
+终稿写明依据，不跑 boundary 或 review-record。dirty 按实际 worktree 审查，不能跳过。
 
 仅 `--read-only` 或显式 `--against` 再调用 `review-context`，日志在 checkout 外。
 派发按「派发」。未覆盖留在步骤 2，由主 Agent 补审。只读从步骤 2 进入步骤 5。交付审查完成后进入步骤 3。
@@ -206,7 +208,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - 修复窗在本轮修复已提交、且（若本轮改过实现、测试或验证配置）smart 已通过时关闭。
   - 此后改实现、测试或验证配置才可进入增量新一轮。
   - 主链 verify 修绿改动由 verify 记录原左端点，开启指定单人增量新一轮，不复用旧修复窗。
-- 无新改动：按步骤 2 的 `skip_review` 决定是否免派发。已有终稿可作为本交付的裁定记录。
+- 无新改动：按步骤 2 验父后的计划决定是否免派发。已有终稿可作为本交付的裁定记录。
 - 增量新一轮：修复窗已关闭（或终稿已在），且其后改了实现、测试或验证配置时进入
   （含 close-out 集成以及主链 verify 修绿后的增量）。
   - 完整上轮：应派份数报告已齐（或已有终稿）、已采纳与未解决问题清单齐全。
@@ -283,14 +285,16 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
   - standard 的 replicate 每人覆盖本轮范围，不安排分工，不共享其他审查者结论。sharded 每片 1 人，片间互盲。单文件超限在原槽内分窗读完。
   - 本轮只有 1 人时覆盖整个本轮 diff，不受冻结 partition 切片限制。
   - 只交本槽文件清单、固定版本、规则与必要证据。逐路径自取文件和 diff，复核分配的旧 finding。
+  - 追查实际消费者、下游行为、错误传播和共享状态，必要时读未改代码。按共用协议区分 exported_changes、boundary_hints 与 findings。
+  - 未排除影响须报 hint，给出位置和原因。已确认缺陷直接报 finding，禁止降为 hint 或只写 export。
 - 2B 在全部 2A 回执验真后执行 `review-packet --stage boundary`，按输出决定是否独立审查边界。
-  核对所有 checks 与边界 findings 后才进入修复。
+  允许查证旧项引用路径。核对所有 checks、旧项复核表与边界 findings 后才进入修复。
 - 覆盖冻结值与模型：
   - 调用可带 `--review-strategy` / `--code-review-model` 覆盖冻结值，派工前运行 `delivery roster` 写入。
   - roster.models 含 `code-review` 时写入该值，按口语描述现场解析；
     可多个模型，按计划轮转。没有则不提。
   - ❌ 不得写入其他 intent 的模型。
-- 增量新一轮还必须带上轮已采纳项与未解决项；不能只看新 diff 假装旧问题消失。
+- 增量新一轮必须带上轮两阶段的全部 findings；不能只看新 diff 假装旧问题消失。
   - close-out 集成增量轮按路由分配已汇总清单，
     不得把上轮多份独立报告交给本轮 reviewer 自行合并。
 - 已记载的当前行为以事实页为回归基线：与本次目标无关的行为变化按问题报告。

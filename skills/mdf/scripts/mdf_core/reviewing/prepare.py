@@ -8,7 +8,8 @@ from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.lifecycle.delivery_state import locate, read_json
 from mdf_core.lifecycle.roster import owner_branch
 from mdf_core.reviewing.context import effective_rules, rules_fingerprint
-from mdf_core.reviewing.scope import changed_paths, review_changes
+from mdf_core.reviewing.history import instance_pointer
+from mdf_core.reviewing.scope import changed_paths, review_paths
 from mdf_core.reviewing.planning import freeze
 from mdf_core.workspace import clear_commits
 from mdf_core.workspace.gitutil import branch_details, git_is_clean, repo_path, require_git_root
@@ -82,6 +83,9 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     dirty = not ref and not git_is_clean(repo)
     rules, config = effective_rules(repo, head, head)
     clear = prior_clear if ref else clear_commits.load(repo, "code_review")
+    pointer = instance_pointer(repo, data) if data and not ref and (not against or single) else None
+    if pointer and not against and frozen is None:
+        clear = pointer["head"]
     changed_rules = bool(not frozen and not against and clear and rule_changes(repo, clear, head, dirty))
     if frozen and frozen.get("diff_range"):
         base, _, tip = frozen["diff_range"].partition("..")
@@ -108,14 +112,14 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan)
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,
                 policy_ref=head, rules=rules, rules_sha256=rules_fingerprint(rules),
-                clear_commit=clear, force=force, dirty=dirty, rules_changed=changed_rules)
+                clear_commit=clear, preview=bool(pointer and not previous), force=force, dirty=dirty, rules_changed=changed_rules)
 
 
 def build(repo, against=None, force=False, initial_base=None, **kwargs):
     ctx = local(repo, against, force, initial_base, **kwargs)
     plan = ctx["review_plan"]
     return dict(left=ctx["review_base"], head=ctx["review_head"], policy_ref=ctx["policy_ref"], plan=plan,
-                net_increment=ctx["paths"], skip_review=plan["mode"] == "skip", size=plan["size"],
+                net_increment=ctx["paths"], skip_review=plan["mode"] == "skip" and not ctx["preview"], size=plan["size"],
                 project_rules=ctx["rules"]["project"], **{k: ctx[k] for k in
                 ("paths", "clear_commit", "dirty", "rules_changed", "numstat", "rules_sha256", "force")})
 
@@ -139,7 +143,8 @@ def _review_change_reason(repo, base, head, config):
         return None
     if rule_changes(repo, base, head, False):
         return "rules_changed"
-    if review_changes(repo, base, head, config)[0]:
+    changed = changed_paths(repo, base, head)
+    if review_paths(changed, config) or any(m.contract(p) for p in changed for m in config.modules.values()):
         return "scope_changed"
     return None
 
@@ -177,19 +182,21 @@ def command_review_record(args):
                 else:
                     reason = _record_rejection_reason(repo, head)
         else:
-            if clear and left == clear and not rule_changes(repo, clear, head, False):
+            pointer = instance_pointer(repo, data)
+            base = pointer["head"] if pointer else clear
+            if base and left == base and not rule_changes(repo, base, head, False):
                 allowed = True
             else:
                 normal = left_endpoint(repo, None, data, args.initial_base)
                 if left == normal:
                     allowed = True
-                elif clear and left == clear:
+                elif base and left == base:
                     allowed, reason = False, "rules_changed"
                 else:
                     allowed, reason = False, "invalid_against"
             if allowed:
                 from .local_context import coverage_gate
-                reason = coverage_gate(repo, left, head, args.initial_base, args.run_dir)
+                reason = coverage_gate(repo, left, head, pointer, args.run_dir)
             if allowed and not reason:
                 recorded = clear_commits.record(repo, "code_review", head, expected=clear)
                 if not recorded:

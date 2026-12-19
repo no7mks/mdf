@@ -2,10 +2,9 @@
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.incremental_plan import dependents
 from .capacity import MAX_BOUNDARY_BYTES, enforce, hunks, serialized
-from .incremental_route import affected_edges
 
 
-def graph(plan, config, contracts, moves, interaction, previous, prior_plan):
+def graph(plan, config, contracts, moves, interaction):
     slots = plan['slots']
     index = {p: s['slot_id'] for s in slots for p in s['paths']}
     by_module = {m: set() for m in config.names()}
@@ -38,28 +37,19 @@ def graph(plan, config, contracts, moves, interaction, previous, prior_plan):
             add('cross_shard_move', old, new)
     if interaction and any(interaction.values()):
         add('integration_interaction', 'branch', 'upstream', digest(interaction), interaction=interaction)
-    paths = [row['path'] for row in plan['classification']['paths']] if 'classification' in plan else sorted(index)
-    for edge in affected_edges(previous, prior_plan, paths, contracts, config):
-        if 'kind' in edge:
-            if 'interaction' in edge:
-                from .interaction import inherit
-                inherit(plan, prior_plan, edge)
-            extra = {'interaction': edge['interaction']} if 'interaction' in edge else {}
-            add(edge['kind'], edge['source'], edge['target'], edge['contract'], **extra)
-        else:
-            key = digest(edge)
-            edges[key] = dict(edge, boundary_id='prior-' + key[:20], slots=sorted(set(index.values())))
     return [edges[k] for k in sorted(edges)]
 
 
 def obligations(plan, reviewers):
     edges = list(plan['boundaries'])
-    if edges or plan['mode'] == 'sharded' and len(reviewers) > 1:
-        for row in reviewers:
-            slot = row['slot_id']
-            for name, prefix in [('boundary_hints', 'hint'), ('exported_changes', 'export')]:
-                for i, text in enumerate(row['handoff_digest'][name]):
-                    edges.append(dict(boundary_id=f'{prefix}:{slot}:{i}', slots=[slot], evidence=text))
+    fields = [('boundary_hints', 'hint')]
+    if plan['mode'] == 'sharded' and len(plan['slots']) > 1:
+        fields.append(('exported_changes', 'export'))
+    for row in reviewers:
+        slot = row['slot_id']
+        for name, prefix in fields:
+            for i, text in enumerate(row['handoff_digest'][name]):
+                edges.append(dict(boundary_id=f'{prefix}:{slot}:{i}', slots=[slot], evidence=text))
     return edges
 
 
@@ -69,8 +59,9 @@ def pages(ctx, reviewers, submission=None):
     assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
     if not edges and not assigned:
         return []
-    base = dict(instructions='只读核对接口契约、数据流转、错误传播与共享状态。仅按边或摘要引用查证，允许 grep、'
-                             'git diff <left> <head> -- <path> 和 git show <ref>:<path>。禁止改写文件或运行 tests。',
+    base = dict(instructions='只读核对接口契约、数据流转、错误传播与共享状态。按边、摘要或旧项引用路径查证，允许 grep、'
+                             'git diff <left> <head> -- <path> 和 git show <ref>:<path>。禁止改写文件或运行 tests。'
+                             '只为 expected_boundary_ids 逐项给出带定位证据的 check。旧项另填复核表，未触及却判已修须引本轮变化的 path:line。',
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
                 rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])

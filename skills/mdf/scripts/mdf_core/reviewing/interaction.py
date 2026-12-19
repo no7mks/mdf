@@ -84,11 +84,3 @@ def members(plan, edge):
     paths = indexes[body['block']['paths_sha256']]
     peers = [desc for key in body['peers'] for desc in indexes[key]]
     return paths, peers
-
-
-def inherit(plan, prior, edge):
-    body = edge['interaction']
-    if 'block' in body:
-        _, peers = members(prior, edge)
-        keys = [body['block']['paths_sha256'], body['shared_sha256'], *body['peers'], *(d['paths_sha256'] for d in peers)]
-        plan.setdefault('indexes', {}).update({k: prior['indexes'][k] for k in keys if k})

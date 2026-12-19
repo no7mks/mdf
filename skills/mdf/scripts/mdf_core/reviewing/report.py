@@ -61,7 +61,7 @@ def findings(ctx, row, slot, assigned):
         key, evidence = item['id'], item['evidence']
         if item['state'] == 'reopened':
             reopened.add(key)
-            require(evidence.strip(), '重新打开需要证据')
+            require(anchored(evidence), '重新打开需要定位证据')
         else:
             require(anchored(evidence), '关闭旧问题需要定位证据')
             if item['state'] == 'resolved' and old[key]['untouched_path']:
@@ -83,7 +83,7 @@ def findings(ctx, row, slot, assigned):
         if key in reopened:
             require(finding['priority'] == old[key]['priority'], '重新打开的旧问题不得静默改级')
         else:
-            require(re.fullmatch(rf'r{number}-{slot}-f[1-9]\d*', key), 'finding ID 与轮次或槽位不符')
+            require(re.fullmatch(rf'r{number}-{slot}-f[1-9][0-9]*', key), 'finding ID 与轮次或槽位不符')
     require(reopened <= seen, '重新打开的旧问题需要完整 finding')
     return reopened
 

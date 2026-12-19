@@ -245,7 +245,7 @@ def test_no_net_patch_integration_evidence(python_exe, tmp_path):
     assert read(run / 'boundary-packet.json')['boundaries'][0]['kind'] == 'integration_interaction'
 
 
-def test_accepted_local_round_replays_old_seam_after_clear(python_exe, tmp_path):
+def test_accepted_local_round_leaves_old_seam_in_history(python_exe, tmp_path):
     repo, run = make_run(python_exe, tmp_path)
     for key in ('r1', 'r2'):
         save(run / f'reports/{key}.json', answer(read(run / f'shard-{key}.json'), key == 'r1'))
@@ -262,9 +262,8 @@ def test_accepted_local_round_replays_old_seam_after_clear(python_exe, tmp_path)
     packet = read(followup / 'shard-r1.json')
     assert packet['paths'] == ['src/file00.py'] and packet['left'] == tip and packet['round_number'] == 2
     save(followup / 'reports/r1.json', answer(packet))
-    assert payload(stage(python_exe, repo, followup))['result']['boundary_required']
-    assert record(python_exe, repo, followup).returncode and load(repo, 'code_review') == tip
-    save(followup / 'reports/boundary.json', boundary(read(followup / 'boundary-packet.json')))
+    assert not payload(stage(python_exe, repo, followup))['result']['boundary_required']
+    assert not (followup / 'boundary-packet.json').exists() and load(repo, 'code_review') == tip
     assert payload(record(python_exe, repo, followup))['result']['recorded']
 
 
@@ -339,8 +338,84 @@ def test_shard_repair_exact_move_or_referenced_root(python_exe, tmp_path, rename
     commit(repo)
     repair = run / 'repair'
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(repair), '--against', 'HEAD~1', '--single-incremental'))
-    save(repair / 'reports/r1.json', answer(read(repair / 'shard-r1.json')))
+    response = answer(read(repair / 'shard-r1.json'))
+    if not rename:
+        save(repair / 'reports/r1.json', response)
+        assert 'untouched_path' in stage(python_exe, repo, repair).stderr
+        response['previous_findings'][0]['evidence'] = 'src/file01.py:1'
+    save(repair / 'reports/r1.json', response)
     assert not payload(stage(python_exe, repo, repair))['result']['boundary_required']
     (repo / 'changes/unreleased/service-health/code-review.md').write_text('# 终稿\n')
     commit(repo)
     assert payload(record(python_exe, repo, run))['result']['recorded']
+
+
+@pytest.mark.parametrize('origin', ['r1', 'boundary'])
+def test_standard_hint_then_empty_delta_requires_parent_and_old_only_receipt(python_exe, tmp_path, origin):
+    from mdf_core.reviewing.history import pointer_file
+    exe = python_exe
+    _, repo, ledger = started(exe, tmp_path)
+    pointer = pointer_file(repo, read(ledger / 'delivery.json'))
+    (repo / 'src/old.py').write_text('value = 1\n')
+    commit(repo)
+    run = tmp_path / 'initial'
+
+    def dispatch(root, *extra):
+        return mdf(exe, 'review-packet', '--repo', str(repo), '--output-dir', str(root), *extra)
+
+    def bare(run):
+        result = mdf(exe, 'review-record', '--repo', str(repo), '--against', read(run / 'plan.json')['left'], '--head', sha(repo))
+        assert payload(result)['result'] == dict(recorded=False, reason='run_dir_required')
+
+    payload(dispatch(run))
+    item = dict(id=f'r1-{origin}-f1', path='src/old.py', priority=2, line=1, trigger='输入', impact='失败', evidence='src/old.py:1')
+    row = answer(read(run / 'shard-r1.json'))
+    row['handoff_digest']['boundary_hints'] = ['src/old.py:1 配置分发影响不明']
+    if origin == 'r1':
+        row['findings'] = [item]
+    save(run / 'reports/r1.json', row)
+    assert payload(stage(exe, repo, run))['result']['boundary_required']
+    bare(run)
+    assert record(exe, repo, run).returncode and not pointer.exists() and not load(repo, 'code_review')
+    reply = boundary(read(run / 'boundary-packet.json'))
+    if origin == 'boundary':
+        reply['findings'] = [item]
+    save(run / 'reports/boundary.json', reply)
+    assert payload(record(exe, repo, run))['result']['recorded']
+    before = pointer.read_bytes()
+    assert not payload(mdf(exe, 'review-prepare', '--repo', str(repo)))['result']['skip_review']
+    single = ('--against', sha(repo), '--single-incremental')
+    assert not payload(mdf(exe, 'review-prepare', '--repo', str(repo), *single))['result']['skip_review']
+    assert dispatch(tmp_path / 'verify', *single).returncode
+    assert dispatch(tmp_path / 'bypass').returncode and dispatch(tmp_path / 'force', '--force').returncode
+    follow = run / 'next'
+    payload(dispatch(follow))
+    plan = read(follow / 'plan.json')['plan']
+    slot, = plan['slots']
+    assert slot['paths'] == slot['modules'] == plan['assigned_previous_findings']['r1'] == []
+    save(follow / 'reports/r1.json', answer(read(follow / 'shard-r1.json')))
+    assert payload(stage(exe, repo, follow))['result']['boundary_required']
+    page = read(follow / 'boundary-packet.json')
+    assert page['expected_boundary_ids'] == [] and page['assigned_previous_findings'] == [dict(item, current_path=item['path'], untouched_path=True)]
+    bare(follow)
+    assert record(exe, repo, follow).returncode
+    row = boundary(page)
+    for state in ('resolved', 'reopened', 'not_applicable'):
+        row['findings'] = [item] if state == 'reopened' else []
+        row['previous_findings'] = [dict(id=item['id'], state=state, evidence=item['evidence'] if state != 'not_applicable' else '无位置')]
+        save(follow / 'reports/boundary.json', row)
+        assert record(exe, repo, follow).returncode
+    row['previous_findings'][0]['evidence'] = 'src/old.py:1 不适用'
+    save(follow / 'reports/boundary.json', row)
+    old = run / 'reports/boundary.json'
+    old.rename(run / 'missing')
+    assert record(exe, repo, follow).returncode
+    assert pointer.read_bytes() == before and load(repo, 'code_review') == sha(repo)
+    (run / 'missing').rename(old)
+    assert payload(record(exe, repo, follow))['result']['recorded']
+    before = pointer.read_bytes()
+    skipped = follow / 'next'
+    assert payload(dispatch(skipped))['result']['files'] == []
+    assert read(skipped / 'plan.json')['plan']['mode'] == 'skip'
+    assert stage(exe, repo, skipped).returncode and record(exe, repo, skipped).returncode
+    assert pointer.read_bytes() == before and load(repo, 'code_review') == sha(repo)

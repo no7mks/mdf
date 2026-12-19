@@ -22,7 +22,7 @@ def passing(ctx):
     rows = [shard(s, ctx['rules_sha256'], against, assigned[s['slot_id']]) for s in plan['slots']]
     boundary = empty_boundary(ctx)
     edges = obligations(plan, rows)
-    if edges:
+    if edges or assigned['boundary']:
         boundary.update(executed=True, checks=[dict(boundary_id=e['boundary_id'], result='ok', evidence=plan['head']) for e in edges])
         if not against:
             boundary.update(previous_findings=resolved(assigned['boundary']))

@@ -33,7 +33,7 @@
   - commit_evidence 超预算时按 indexes 顺序读 index-<digest>.json，将 items 字符串按序拼接为原始 JSON。
 - 分组在派发前固定。interaction.block 的 paths_sha256 定位本组 index-<digest>.json。
   - peers 按序指向对端块描述符清单，按同 module 或任一方向传递依赖核对。shared_sha256 定位共享路径。
-  - 无关联对端时仍核对固定 modules、双方路径和依赖。历史组命中时沿用旧 ID 和当时的 Git 锚点。
+  - 无关联对端时仍核对固定 modules、双方路径和依赖。历史组只留在原报告，不带入当前检查集。
   - 交互证据须含本组精确路径加正行号，或完整固定 OID 加冒号与本组路径。仅无路径 merge 组可用组内完整 commit OID。
 
 ## 容量与派发
@@ -99,18 +99,21 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 
 ## Step 2B 边界汇总
 
-无论是否需要 2B，全部 2A 齐备后都运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 重算 snapshot_digest，复核分层文件与回执。漂移、缺失或未审完均拒收。
+每个非 skip 轮在全部 2A 齐备后都运行 `review-packet --repo <repo> --output-dir <run> --stage boundary`。Core 重算 snapshot_digest，复核分层文件与回执。漂移、缺失或未审完均拒收。
 
-- 多片遇静态边或任一 handoff 条目时执行。单片有静态义务、历史边界问题或触及上轮已检边界时执行。
+- 仅以下任一项非空时派独立只读 2B。历史边不自动进入本轮。
+  - 本轮静态边，或分给 2B 的旧 finding。
+  - 任一槽的 boundary_hints。
+  - sharded 多片中任一槽的 exported_changes。standard 含 replicate，即使另有义务也不追加 export 的 check。
 - 核对以下 5 类静态边。身份只绑定版本、种类、两端和契约或引用，与片号无关。
-  - module_dependency 取实际有向依赖，包括同一 module 拆片后的未改依赖。contract_change 保留未变的反向消费方。
+  - module_dependency 仅在 sharded 下取实际有向依赖，包括同一 module 拆片后的未改依赖。contract_change 保留未变的反向消费方。
   - shared_overlap 覆盖重叠归属。cross_shard_move 只接受两端 blob OID 完全相同的跨片移动。
   - integration_interaction 核对合流双方路径、共享改动、上游与未知 merge。
 - `boundary_required: false` 时填 executed=false、空数组。否则独立只读 reviewer 读取 boundary-packet.json。
   - 超限先将契约 diff 换成路径与 hunk 头，再按边、旧项分页。索引列出有序页指纹或其总摘要。
   - 只有旧项的页仍须 executed=true、checks=[]。逐页精确覆盖 assigned_previous_findings。
   - native 每页另开隔离上下文，只交本页 boundary-<i>.json、授权索引、Git 锚点与下一个新 finding 序号。禁止注入前页结论。
-  - 只允许核对边与 handoff 引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
+  - 只允许核对边、handoff 和旧项引用的路径。按需只读 grep、`git diff <left> <head> -- <path>` 或 `git show <ref>:<path>`，包括目标侧独有文件。
   - 核对接口契约、数据流转、错误传播与共享状态。每个 expected_boundary_ids 成员恰有一条 checks，证据含 path:line 或 ref。
     动态条目使用 `hint:rN:0`、`export:rN:0` 起的索引。result 为 ok、finding 或 not_applicable。
 - 主 Agent 兜底时在回执和终稿标记 `independence_degraded: true`。单页保存 reports/boundary.json，附 packet_sha256。
@@ -120,7 +123,7 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 
 ## 合流派发与验收
 
-完整交付的多片、存在边界或超过原分片阈值时，须以 review-record --run-dir 验收回执。超限后为单槽 standard 且无边界也适用。
+本地 clean 完整交付的非 skip 首轮和增量均须用 review-record --run-dir 验收回执。缺 run、断链或缺必需回执均拒录，保留 clear 和实例指针。
 优先放在已忽略的 .mdf/tmp/review/<run>/，也可在仓外保留。直至合流完成都要保留父链和修复链。
 
 1. 从 Git common dir 的 mdf/review-runs/ 实例指针或上次合流已验目录找回末次 repair 或原 run。
@@ -138,7 +141,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
 ```
 
 - 已绑定后新增实现或再次合流，重新执行原入口，按原 base 覆盖当前增量。在被替换轮末次目录的 next 继续。
-  - 尚未交齐的槽无需补造回执。复查全部在案旧项与已交的新发现。已验的历史、已观察的回执或索引缺失时先恢复证据。
+  - 尚未交齐的槽无需补造回执。复查全部在案旧项与已交的新发现。已验的历史、已观察的回执或索引缺失时先恢复证据。失败 check 仍约束合流分类和修复范围。
   - 请原地保留 run。Core 用内容与 mtime 核对交卷，复制或改写 mtime 会使回执失效。
 - shards 完整落盘才绑定本轮。verification.json 的 valid 仅证明机械覆盖，不替代语义裁定、修复和 smart 验证。
 - 合流 next 与验收尾段逐 commit 仅允许本交付材料、纯事实 Markdown、.mdf/evidence.lock 和根 CHANGELOG.md。
@@ -151,13 +154,16 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
 使用已验收的上轮报告和草稿。CI 从 Git 逐轮回放 history 并校验身份、覆盖和裁定。禁止提供外部计划代替证据。
 
 - 本地后续增量在上轮已验收目录内以 next 为输出目录。若有修复，以上轮最后一次 repair 目录为准。
-  Core 从固定端点重算历史计划并校验回执，核对与本轮左端点之间只有收口记录。分派以本轮 plan.json 为准。
-- 每个新 finding 使用 `r<轮次>-<slot_id>-f<序号>`，边界槽为 boundary。旧项合并两阶段，ID 不得重复。
-- 边界旧项优先交 boundary。其他项按移动目标或原路径、所属模块、计划首槽依次确定唯一复核人。
-  无路径和模块命中时标 untouched_path，优先交本轮适用的边界槽。
+  本实例有父轮时，即使其他分支改写共享 clear，也从本实例继续。review-prepare 只供预览，禁止另起无父目录。
+  Core 从固定端点重算历史计划并校验回执。以验父并路由旧项后的 plan.json 判定 skip。skip 不跑 boundary 或 Record，保留 clear 和指针。
+- 每个新 finding 使用 `r<轮次>-<slot_id>-f<序号>`，边界槽为 boundary。旧项合并两阶段全部 findings，不按裁定过滤，ID 不得重复。
+- 原 ID 完整匹配 `r[1-9][0-9]*-boundary-f[1-9][0-9]*` 的恒归 2B。转派和复开不改变来源。
+  - 其余先按精确移动目标或原路径选 2A，再按所属 module 选。同级取首槽，均未命中交可分页的 2B。
+  - module 只用于选人。映射后的路径不在本轮变化的 review paths 和 contract_changes 并集中即为 untouched_path。
+  - 真空 diff 仍有旧项时保留一个空路径、空 module 的 2A 槽。旧项全交 2B，不得判已修。
 - 每项恰好复核一次。resolved 或 not_applicable 要有可定位证据。untouched_path 解决须引用本轮变化路径，含 sourceset 外的契约。
   reopened 保留原 ID、级别和完整证据，不得 pass。
-- 修复提交后用 `--against <原审查 HEAD> --single-incremental --output-dir <run>/repair` 重走两阶段，只审变化和关联边界。
+- 修复提交后用 `--against <原审查 HEAD> --single-incremental --output-dir <run>/repair` 重走两阶段，复核旧项并只审本轮变化及本轮边界。
   - 修复须触及上轮 finding 或结果为 finding 的边界所指文件，含证据引用、契约、边界两端和精确移动目标。
   - 仅可附带测试与收口记录。多轮在上轮目录继续追加 repair。未触及片不重派。验证只跑适用 module 的 smart。
 - 完整交付收口用 `review-record --run-dir <run>` 及 [Record 参数](code-review-repair.md)。保留首次目录至收口。

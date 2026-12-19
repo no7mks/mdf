@@ -93,3 +93,30 @@ def test_review_overhead_propagates_git_failure(tmp_path, python_exe, monkeypatc
     result = mdf(python_exe, 'review-packet', '--repo', str(repo), '--against', 'HEAD', '--output-dir', str(root))
     assert result.returncode and json.loads(result.stderr)['error'] == 'command_failed'
     assert not root.exists()
+
+
+def test_against_export_and_hint_require_exact_checks(tmp_path, python_exe):
+    from mdf_test_support import payload
+    from support_review import passing
+    repo = local_repo(tmp_path)
+    (repo / 'src/service.py').write_text('value = 1\n')
+    commit(repo)
+    ctx = tmp_path / 'context.json'
+    report = tmp_path / 'report.json'
+    payload(mdf(python_exe, 'review-context', '--repo', str(repo), '--against', 'HEAD~1', '--output-file', str(ctx)))
+    value = passing(json.loads(ctx.read_text()))
+    handoff = value['shard_reports'][0]['handoff_digest']
+    handoff['exported_changes'] = ['src/service.py:1 消费者已适配']
+
+    def check():
+        report.write_text(json.dumps(value))
+        return mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(report))
+
+    assert payload(check())['result']['valid'] and not value['boundary_review']['executed']
+    handoff['boundary_hints'] = ['src/service.py:1 动态路由未核实']
+    assert check().returncode
+    checks = [dict(boundary_id='hint:r1:0', result='ok', evidence='src/service.py:1')]
+    value['boundary_review'].update(executed=True, checks=checks)
+    assert payload(check())['result']['valid']
+    checks.append(dict(checks[0], boundary_id='export:r1:0'))
+    assert check().returncode

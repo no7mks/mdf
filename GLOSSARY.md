@@ -34,7 +34,7 @@ partition 按冻结人数与逐文件路径数的较小值分片，每路径只�
 
 ## Boundary synthesis
 
-步骤 2B 的独立只读边界汇总。依据静态边与分片交接摘要逐项核对接口、数据流、错误传播和共享状态。
+步骤 2B 的独立只读边界汇总。依据本轮静态边和交接摘要核对接口、数据流、错误传播和共享状态，并复核分配的旧项。
 见[审查分片](skills/mdf/references/code-review-sharding.md)。
 
 ## Trivial commit
