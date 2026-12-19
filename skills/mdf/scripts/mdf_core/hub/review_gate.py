@@ -78,17 +78,23 @@ def load_pages(task, payload, packet):
     sealed(packet)
     require(isinstance(packet.get("rules_sha256"), str) and isinstance(packet.get("plan_sha256"), str),
             "多页索引缺少规则或计划指纹", "hub_corrupt")
+    require(packet["rules_sha256"] == task.get("rules_fingerprint")
+            and packet["plan_sha256"] == task.get("plan_sha256"),
+            "多页索引与任务规则或计划指纹不符", "hub_corrupt")
     directory = checked_dir(payload.get("boundary_dir"), task["local"]["owner"])
     total = packet["total_pages"]
     names = ["boundary-packet.json", *[f"boundary-{i}.json" for i in range(1, total + 1)]]
     files = [checked_file(directory, name, task["local"]["owner"]) for name in names]
     require({path.name for path in directory.glob("boundary-*.json")} == set(names), "边界输入文件集合不符", "hub_corrupt")
     index = read_object(files[0])
-    require(index == packet, "磁盘索引与授权不符", "hub_corrupt")
+    require(digest(index) == digest(packet), "磁盘索引与授权不符", "hub_corrupt")
     pages = []
     stamps = []
     for i, file in enumerate(files[1:], 1):
         page = sealed(read_object(file), "分页输入损坏")
+        require(isinstance(page.get("expected_boundary_ids"), list)
+                and isinstance(page.get("assigned_previous_findings"), list)
+                and type(page.get("round_number")) is int, "分页输入损坏", "hub_corrupt")
         require(type(page.get("page_index")) is int and page["page_index"] == i
                 and type(page.get("total_pages")) is int and page["total_pages"] == total
                 and page.get("rules_sha256") == packet["rules_sha256"]

@@ -105,8 +105,13 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
             fail(item_path, "须为对象")
         if "id" not in item:
             fail(child(item_path, "id"), "缺失")
-    require(len(prior) == len(old) and {f['id'] for f in prior} == set(old),
-            '上轮问题复核表不完整或路由错误', prior_path)
+    require(len(prior) == len(old), '上轮问题复核表不完整或路由错误', prior_path)
+    seen_old = set()
+    for index, item in enumerate(prior):
+        item_path = f"{prior_path}[{index}]"
+        key = item['id']
+        require(key in old and key not in seen_old, '上轮问题复核表不完整或路由错误', child(item_path, "id"))
+        seen_old.add(key)
     reopened = set()
     for index, item in enumerate(prior):
         item_path = f"{prior_path}[{index}]"
@@ -156,8 +161,10 @@ def validate_slot(ctx, slot, row, *, packet_only=False, path="$"):
     require(sorted(row['paths']) == sorted(slot['paths']), '分片路径与派发不符', child(path, "paths"))
     digest = row['handoff_digest']
     for name, values in digest.items():
-        require(len(values) <= 30 and all(x.strip() and len(x) <= 240 for x in values),
-                'handoff_digest 超限或空白', child(child(path, "handoff_digest"), name))
+        field_path = child(child(path, "handoff_digest"), name)
+        require(len(values) <= 30, 'handoff_digest 超限或空白', field_path)
+        for index, value in enumerate(values):
+            require(value.strip() and len(value) <= 240, 'handoff_digest 超限或空白', f"{field_path}[{index}]")
     assigned = ctx['review_plan']['assigned_previous_findings'][key]
     return findings(ctx, row, key, assigned, packet_only=packet_only, path=path)
 
@@ -175,7 +182,13 @@ def validate_boundary(ctx, row, expected, assigned, *, packet_only=False, path="
             fail(f"{checks_path}[{index}]", "须为对象")
         if "boundary_id" not in check_row:
             fail(child(f"{checks_path}[{index}]", "boundary_id"), "缺失")
-    require(sorted(c['boundary_id'] for c in checks) == sorted(expected), '边界 checks 缺项或重复', checks_path)
+    require(len(checks) == len(expected), '边界 checks 缺项或重复', checks_path)
+    expected_ids, seen_ids = set(expected), set()
+    for index, check_row in enumerate(checks):
+        bid = check_row['boundary_id']
+        require(bid in expected_ids and bid not in seen_ids, '边界 checks 缺项或重复',
+                child(f"{checks_path}[{index}]", "boundary_id"))
+        seen_ids.add(bid)
     for index, check_row in enumerate(checks):
         require(anchored(check_row['evidence']), '边界检查需要定位证据', child(f"{checks_path}[{index}]", "evidence"))
     from .interaction import members

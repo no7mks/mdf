@@ -135,6 +135,68 @@ def test_packet_only_skips_untouched_path_owner_check():
     assert err.details["path"] == "$.previous_findings[0].evidence"
 
 
+def test_item_paths_for_mismatch_duplicate_and_handoff():
+    slot = dict(slot_id="r1", shard_id="full", paths=["src/a.py"])
+    old = [dict(id="r1-r1-f1", path="src/a.py", untouched_path=False, priority=2),
+           dict(id="r1-r1-f2", path="src/a.py", untouched_path=False, priority=2)]
+    ctx = dict(rules_sha256="rules", paths=slot["paths"],
+               review_plan=dict(round_number=2, assigned_previous_findings={"r1": old}))
+    row = shard(slot, "rules", assigned=old)
+    validate_slot(ctx, slot, row, packet_only=True)
+    bad = copy.deepcopy(row)
+    bad["previous_findings"][1]["id"] = "r1-r1-f9"
+    err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
+    assert err.details["path"] == "$.previous_findings[1].id"
+    bad = copy.deepcopy(row)
+    bad["previous_findings"][1]["id"] = bad["previous_findings"][0]["id"]
+    err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
+    assert err.details["path"] == "$.previous_findings[1].id"
+    bad = copy.deepcopy(row)
+    bad["previous_findings"] = bad["previous_findings"][:1]
+    err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
+    assert err.details["path"] == "$.previous_findings"
+    reopen = copy.deepcopy(row)
+    reopen["previous_findings"][0]["state"] = "reopened"
+    err = caught(lambda: validate_slot(ctx, slot, reopen, packet_only=True))
+    assert err.details["path"] == "$.findings"
+    reopen["findings"] = [finding("r1", 1)]
+    reopen["findings"][0]["id"] = "r1-r1-f1"
+    reopen["findings"][0]["priority"] = 1
+    err = caught(lambda: validate_slot(ctx, slot, reopen, packet_only=True))
+    assert err.details["path"] == "$.findings[0].priority"
+    good = copy.deepcopy(row)
+    good["handoff_digest"]["exported_changes"] = ["x" * 240] * 30
+    validate_slot(ctx, slot, good, packet_only=True)
+    bad = copy.deepcopy(row)
+    bad["handoff_digest"]["boundary_hints"] = ["ok", "  "]
+    err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
+    assert err.details["path"] == "$.handoff_digest.boundary_hints[1]"
+    bad = copy.deepcopy(row)
+    bad["handoff_digest"]["exported_changes"] = ["x" * 241]
+    err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
+    assert err.details["path"] == "$.handoff_digest.exported_changes[0]"
+    page = dict(packet_sha256="p1", page_index=1, total_pages=2, rules_sha256="rules", round_number=1,
+                expected_boundary_ids=["a", "b"], assigned_previous_findings=[], boundaries=[])
+    checks = [dict(boundary_id=key, result="ok", evidence="src/a.py:1") for key in ("a", "b")]
+    brow = dict(id="boundary", rules_sha256="rules", executed=True, independence_degraded=False,
+                checks=checks, findings=[], previous_findings=[], incomplete=[])
+    bctx = dict(rules_sha256="rules", review_plan=dict(round_number=1, boundaries=[],
+                                                      assigned_previous_findings={"boundary": []}))
+    validate_boundary(bctx, brow, ["a", "b"], [], packet_only=True, path="$.pages[0]")
+    bad = copy.deepcopy(brow)
+    bad["checks"][1]["boundary_id"] = "other"
+    err = caught(lambda: validate_boundary(bctx, bad, ["a", "b"], [], packet_only=True, path="$.pages[0]"))
+    assert err.details["path"] == "$.pages[0].checks[1].boundary_id"
+    bad = copy.deepcopy(brow)
+    bad["checks"][1]["boundary_id"] = "a"
+    err = caught(lambda: validate_boundary(bctx, bad, ["a", "b"], [], packet_only=True, path="$.pages[0]"))
+    assert err.details["path"] == "$.pages[0].checks[1].boundary_id"
+    bad = copy.deepcopy(brow)
+    bad["checks"] = bad["checks"][:1]
+    err = caught(lambda: validate_boundary(bctx, bad, ["a", "b"], [], packet_only=True, path="$.pages[0]"))
+    assert err.details["path"] == "$.pages[0].checks"
+
+
 def test_against_and_fact_nested_paths():
     schema = dict(type="object", properties=dict(shard_reports=dict(type="array", items=dict(
         type="object", properties=dict(findings=dict(type="array", items=dict(

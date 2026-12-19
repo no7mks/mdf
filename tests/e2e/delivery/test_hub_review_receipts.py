@@ -275,8 +275,8 @@ def test_protocol_guards(tmp_path, monkeypatch):
     (lambda row: row.__setitem__("slot_id", "other"), "$.slot_id"),
     (lambda row: row.__setitem__("paths", []), "$.paths"),
     (lambda row: row["handoff_digest"].__setitem__("exported_changes", ["x"] * 31), "$.handoff_digest.exported_changes"),
-    (lambda row: row["handoff_digest"].__setitem__("boundary_hints", ["x" * 241]), "$.handoff_digest.boundary_hints"),
-    (lambda row: row["handoff_digest"].__setitem__("exported_changes", ["  "]), "$.handoff_digest.exported_changes"),
+    (lambda row: row["handoff_digest"].__setitem__("boundary_hints", ["x" * 241]), "$.handoff_digest.boundary_hints[0]"),
+    (lambda row: row["handoff_digest"].__setitem__("exported_changes", ["  "]), "$.handoff_digest.exported_changes[0]"),
     (lambda row: row.pop("incomplete"), "$.incomplete"),
     (lambda row: row.__setitem__("incomplete", "x"), "$.incomplete"),
     (lambda row: row.__setitem__("incomplete", None), "$.incomplete"),
@@ -306,6 +306,10 @@ def test_boundary_and_input_guards(python_exe, tmp_path):
     reject(repo, task, dict(row, checks=[]), "$.checks")
     repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "dup")
     reject(repo, task, dict(row, checks=row["checks"] + row["checks"][:1]), "$.checks")
+    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "checkid")
+    bad = json.loads(json.dumps(row))
+    bad["checks"][0]["boundary_id"] = "not-assigned"
+    reject(repo, task, bad, "$.checks[0].boundary_id")
     repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "enum")
     bad = json.loads(json.dumps(row))
     bad["checks"][0]["result"] = "maybe"
