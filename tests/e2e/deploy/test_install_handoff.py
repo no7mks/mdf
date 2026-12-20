@@ -44,6 +44,11 @@ def test_completed_upgrade_installs_entry_and_preserves_project_changes(tmp_path
     started = invoke(home, [sys.executable, "-B", upgraded["entry"]], cwd=repo)
     assert started.returncode == 0, started.stderr
     assert started.stdout.strip() == upgraded["root"]
+    root = Path(started.stdout.strip())
+    assert "Cursor 使用 `/mdf`" in (root / "SKILL.md").read_text()
+    assert "move_agent_to_root" in (root / "references/common.md").read_text()
+    assert "worker_id=native" in (root / "references/code-review.md").read_text()
+    assert "--external reviewer" in (root / "references/hub.md").read_text()
     assert git(repo, "ls-files", "--", ".agents/skills/mdf", ".cursor/skills/mdf").stdout == ""
     assert "A\tREADME.md" in git(repo, "diff", "--cached", "--name-status").stdout
     assert (repo / "docs/fact.md").read_text(encoding="utf-8") == "事实\n"

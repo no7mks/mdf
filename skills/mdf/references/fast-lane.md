@@ -16,7 +16,7 @@
 | `classify` | `--policy-ref <目标提交> --head <候选> [--source <分支>]` | 返回 `maint`、`code` 或 `standard` 及原因。分级只读 Git 对象和目标策略。 |
 | `start` | `--slug <slug>` | 从集成目标建立 `fast/<slug>` 与独立 worktree。 |
 | `check` | 在已提交的源 worktree 运行 | 对归属 module 及其下游执行 lint、build、quick，并运行 closeout branch check。 |
-| `finish` | `[--message <Conventional Commit>] [--backend codex\|cursor]` | 核验历史、整理未共享段、验证和轻审后，local 用 no-ff 合入，PR mode 创建或更新原 PR。 |
+| `finish` | `[--message <Conventional Commit>] [--backend codex]` | 核验历史、整理未共享段、验证和轻审后，local 用 no-ff 合入，PR mode 创建或更新原 PR。 |
 | `promote` | `--work <工作描述>` | 在原 fast 分支建立标准 adhoc 账本；沿用已有工作和 PR，继续 adhoc 各项检查。 |
 
 ### 分级与边界
@@ -27,7 +27,7 @@
   - policy_ref 的 contracts 命中历史路径时返回 `fast_lane_contract_touched`。逐笔历史或净 diff 改变、破坏精细锚点时返回 `fast_lane_anchor_changed`。
   - 私有改动保留契约与锚点指纹时无需盖章。仍有 content 文件或祖先目录引用时，closeout 要求复核锁或升舱。
 - Tier 2 采用标准交付。feature、bugfix、release、hotfix、角色分支与已有交付材料优先按原契约续办。
-- 轻审核对可观察行为、公共接口、权限与计费、数据与迁移、跨 module 契约。发现变化时执行 `promote`。
+- 轻审默认且仅使用 Codex CLI，核对可观察行为、公共接口、权限与计费、数据与迁移、跨 module 契约。发现变化时执行 `promote`。
 - 依赖清单、验证配置、指令文件、事实页、模板和高敏路径进入标准流程。路径集与行数护栏从目标提交的 `fast_lane` 读取。
   可用 `enabled: false` 禁用，或用 `deny_paths` 追加禁区。默认护栏为 5 个文件、150 行。
 - 已存在 PR 时先核实 H 从新鲜远端 target 可达。已达即停止续推，不重跑轻审或将合入当作目标侧审计通过。

@@ -5,6 +5,7 @@ from pathlib import Path
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import write_json
 from mdf_core.reviewing.context import effective_rules, fingerprint
+from mdf_core.reviewing.reviewer_cli import require_backend
 from mdf_core.workspace.merge_policy import git
 
 RED_LINES = (
@@ -36,6 +37,7 @@ def validate_light(ctx, report):
 
 
 def review(repo, ctx, backend, output, invoke):
+    require_backend(backend)
     schema = Path(__file__).resolve().parents[3] / "assets/templates/ci-light-review-report.schema.json"
     output.mkdir(parents=True, exist_ok=True)
     write_json(output / "light-context.json", ctx)

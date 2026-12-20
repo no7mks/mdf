@@ -107,8 +107,8 @@ mode=against 使用 [独立报告 schema](../assets/templates/against-review-rep
 - schema 见 [CI 报告 schema](../assets/templates/ci-review-report.schema.json)。
 - 交付 controller 先执行 `review-context --output-file`，再按计划独立启动 2A 和适用的 2B。
 - controller 保留回执并装配最终报告。CI Owner 仅返回 decision、incomplete、adjudications。
-- Codex 使用 `codex exec`；Cursor 使用 `agent -p`。两者按项目配置落实只读权限。
-- Cursor 的 JSON envelope 先提取 result；必须为完整 JSON，不猜测或修补损坏输出。
+- CI controller 使用 `codex exec`，按项目配置落实只读权限。
+- 执行器须直接输出完整 JSON，不猜测或修补损坏输出。
 - controller 执行 `review-report-check`，并核对 checkout、Git diff 及实际 head 未越界变化。
 - 格式通过只表示协议完整；平台动作还须核对当前 head、规则、测试与项目 policy。
 - approve、request changes、merge、notify 由后续持有平台凭据的步骤执行。

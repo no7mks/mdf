@@ -262,6 +262,14 @@ def test_ci_follows_workflow(python_exe, tmp_path, provider, expected):
     data = payload(mdf(python_exe, "workflow", "ci", "--repo", str(repo), "--provider", provider))
     assert data["branches"] == ["master", "support/**"]
     assert expected in data["content"]
+    content = data["content"]
+    assert "MDF_BACKEND: codex" in content and '--backend "$MDF_BACKEND"' in content
+    if provider == "github":
+        assert "secrets.OPENAI_API_KEY" in content and "cursor" not in content.lower()
+    else:
+        assert [line.strip() for line in content.splitlines() if "cursor" in line.lower()] == [
+            "unset OPENAI_API_KEY CURSOR_API_KEY GH_TOKEN"
+        ]
     assert "develop" not in data["content"].split("mdf-review")[0] or provider == "github"
 
 

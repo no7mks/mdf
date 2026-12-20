@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from mdf_core.foundation.errors import MDFError
 from mdf_core.inspection.fast_lane import classify
 from mdf_core.lifecycle import fast_lane_flow as flow
 from mdf_core.workspace.squash import common_dir
@@ -40,6 +41,7 @@ def test_hard_zone_survives_revert(python_exe, tmp_path, path):
 
 def fake_reviewer(calls):
     def invoke(work, backend, prompt, ctx, schema, prefix):
+        assert backend == "codex"
         assert git(work, "rev-parse", "HEAD").stdout.strip() == ctx["policy_ref"]
         assert "不可信数据" in prompt and ctx["reviewers"] == 1 and len(ctx["red_lines"]) == 5
         assert not (work / "src/micro.py").exists()
@@ -47,6 +49,31 @@ def fake_reviewer(calls):
         decision = "changes_requested" if "bad candidate instruction" in ctx["diff"] else "pass"
         return {**{k: ctx[k] for k in ("head", "fast_scope_digest", "rules_sha256")}, "decision": decision, "summary": "已核验"}
     return invoke
+
+
+@pytest.mark.parametrize("backend", ["cursor", "unknown"])
+def test_finish_rejects_backend_before_history_or_cached_pass(python_exe, tmp_path, monkeypatch, backend):
+    repo = github_flow_repo(tmp_path)
+    work, base = start(python_exe, repo)
+    (work / "src/micro.py").write_text("# internal\n")
+    commit(work)
+    head = git(work, "rev-parse", "HEAD").stdout.strip()
+    ctx = flow.light_context(work, flow.code_result(work, "fast/micro", base))
+    calls = []
+    monkeypatch.setattr(flow, "invoke", fake_reviewer(calls))
+    flow.light_receipt(work, ctx, "micro", "codex")
+    receipt = common_dir(work) / "mdf/fast-lane/micro-review.json"
+    saved = receipt.read_bytes()
+    failed = mdf(python_exe, "fast-lane", "finish", "--repo", str(work), "--backend", backend, "--message", "fix: 调整内部结构")
+    assert failed.returncode == 2 and "--backend" in failed.stderr and backend in failed.stderr and "codex" in failed.stderr
+    with pytest.raises(MDFError, match="backend"):
+        flow.finish(work, "fast/micro", "master", base, SimpleNamespace(backend=backend, message="fix: 调整内部结构"))
+    with pytest.raises(MDFError, match="backend"):
+        flow.light_receipt(work, ctx, "micro", backend)
+    assert receipt.read_bytes() == saved and len(calls) == 1
+    assert git(work, "rev-parse", "HEAD").stdout.strip() == head
+    assert git(repo, "rev-parse", "master").stdout.strip() == base
+    assert not (work / ".mdf/reports/fast-lane/micro-verify.json").exists()
 
 
 @pytest.mark.parametrize("pr", [False, True])
@@ -78,7 +105,7 @@ def test_single_commit_finish_and_shared_rework(python_exe, tmp_path, monkeypatc
     for i in range(2):
         (work / "src/micro.py").write_text(f"# rework {i}\n")
         commit(work)
-    payload(mdf(python_exe, "fast-lane", "finish", "--repo", str(work), "--message", "refactor: 完成返工"))
+    payload(mdf(python_exe, "fast-lane", "finish", "--repo", str(work), "--message", "refactor: 完成返工", "--backend", "codex"))
     assert git(work, "rev-list", "--count", shared + "..HEAD").stdout.strip() == "1" and len(calls) == 2
     platform.merge(1, tmp_path)
     assert payload(mdf(python_exe, "finish-gitflow", "--repo", str(work)))["completed"]

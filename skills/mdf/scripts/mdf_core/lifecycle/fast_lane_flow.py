@@ -11,7 +11,7 @@ from mdf_core.lifecycle.delivery_state import read_json, safe, write_json
 from mdf_core.lifecycle.incremental_plan import config_paths
 from mdf_core.reviewing.context import fingerprint
 from mdf_core.reviewing.light_context import light_context, review, validate_light
-from mdf_core.reviewing.reviewer_cli import invoke
+from mdf_core.reviewing.reviewer_cli import BACKENDS, invoke, require_backend
 from mdf_core.workspace.gitutil import (
     add_linked_worktree, current_branch, delivery_kind, ensure_clean, repo_path, require_git_root, sibling_worktree, worktree_map,
 )
@@ -35,7 +35,7 @@ def register(parsers):
             p.add_argument("--work", required=True)
         if name == "finish":
             p.add_argument("--message")
-            p.add_argument("--backend", choices=("codex", "cursor"), default="codex")
+            p.add_argument("--backend", choices=BACKENDS, default="codex")
         p.set_defaults(func=command)
 
 
@@ -189,6 +189,7 @@ def normalize(repo, source, result, message):
 
 
 def light_receipt(repo, ctx, slug, backend):
+    require_backend(backend)
     path = common_dir(repo) / "mdf/fast-lane" / (slug + "-review.json")
     saved = read_json(path) if path.is_file() else {}
     policy = saved.pop("policy_ref", None)
@@ -207,6 +208,7 @@ def light_receipt(repo, ctx, slug, backend):
 
 
 def finish(repo, source, target, ref, args):
+    require_backend(args.backend)
     settings = configured(repo, ref)
     if settings["mode"] == "pr":
         from mdf_core.lifecycle.pull_finish import Forge, origin, lookup_pull, _finish

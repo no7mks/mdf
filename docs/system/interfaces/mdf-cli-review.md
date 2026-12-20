@@ -75,7 +75,7 @@
 - review-context 支持 detached checkout，从已提交 delivery.json 冻结 roster 与基线。
 - 回合 source 从发布 tag 和 no-ff 双亲恢复上下文，kind 为 backmerge；publication 包含固定发布提交与原 source。
 - release 首轮使用 policy_ref 的上一正式发布 tag，首次无版本需显式 --review-base。
-- report-check 支持 Cursor JSON result envelope；不会修补不符合 schema 的模型文本。
+- report-check 直接校验完整报告 JSON；不会修补不符合 schema 的模型文本。
 - report-check 不是语义裁定，也不是交付 gate；不写 objectives 或 code-review.md。
 - review-prepare 有 clear commit 时比较两端，无需 ancestor。正常左端点为交付 start_commit；
   release 用上一正式发布；非交付分支传 `--against`，首次 release 可传 `--initial-base`。
@@ -103,7 +103,7 @@
 - [PR](../../../skills/mdf/references/pr.md)：提交、等待与修复。
 - [合并后续办](../../../skills/mdf/references/pr-close-out.md)：发布、恢复与白名单。
 - [共用 Review 协议](../../../skills/mdf/references/reviewer-protocol.md)：只读 reviewers 和 owner 裁定。
-- [CI 接入](../../../skills/mdf/references/ci-review.md)：Codex/Cursor、workflow、报告和平台发布示例。
+- [CI 接入](../../../skills/mdf/references/ci-review.md)：Codex CLI、workflow、报告和平台发布示例。
 
 ## Develop 与 Trunk 接管
 
