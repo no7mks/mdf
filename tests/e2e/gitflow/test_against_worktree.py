@@ -101,15 +101,26 @@ def test_against_current_sourceset_expansion_and_narrowing(tmp_path, kind):
     git(repo, 'add', '--all')
     git(repo, 'commit', '-m', 'test: 提交 sourceset 探测')
     build = (lambda: context(repo, against=base)) if kind == 'code' else (lambda: fact_context(repo, base))
-    assert 'outside.py' not in build()['paths']
+    first = build()
+    if kind == 'code':
+        assert 'outside.py' not in first['paths']
+    else:
+        assert 'outside.py' in first['paths'] and 'outside.py' not in first['implementation_paths']
     config.write_text(original.replace('"src/**"', '"src/**"\n      - "outside.py"', 1))
     git(repo, 'add', '--all')
     git(repo, 'commit', '-m', 'test: 扩大 sourceset')
-    assert 'outside.py' in build()['paths']
+    expanded = build()
+    assert 'outside.py' in expanded['paths']
+    if kind == 'fact':
+        assert 'outside.py' in expanded['implementation_paths']
     config.write_text(original)
     git(repo, 'add', '--all')
     git(repo, 'commit', '-m', 'test: 收回 sourceset')
-    assert 'outside.py' not in build()['paths']
+    narrowed = build()
+    if kind == 'code':
+        assert 'outside.py' not in narrowed['paths']
+    else:
+        assert 'outside.py' in narrowed['paths'] and 'outside.py' not in narrowed['implementation_paths']
 
 
 @pytest.mark.parametrize('command', ['review-context', 'fact-audit'])

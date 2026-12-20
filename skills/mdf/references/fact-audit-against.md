@@ -29,6 +29,11 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit-report-check \
 - 只读原仓库，不改 HEAD/index/refs/objects；不跑 tests/hooks/filters。
   - `--output` 只在步骤 5 校验通过后写入该路径。步骤 1–4 不创建、不覆盖它。
 - 规则、manifest、modules 来自当前工作区；must-cover 见 fact-audit 审阅核。
+- 两端规则并集中有净差异的路径进入 `paths` 与真实 diff，不受文档角色、module 归属或 ignore 排除。
+  自定义规则两端 stage、规范路径、原文与摘要写入 `result.rules.project`，并纳入指纹。
+- 独立 against 的历史 base 若确认没有 `.mdf/manifest.yaml`，左端规则只取固定 CONTRACTS，不虚构自定义规则。
+  历史文件非法、缺必需目标、symlink、未 tracked、空白或非 UTF-8 仍报错。
+- 普通 against 与 paths 均做 `global_objects` 检查。预存无关对象 finding 列出并阻断 pass。
 - 步骤 3–4 只读 [双向复核标准](fact-audit.md#s3) 至 warnings；不跑普通六步的 scope 默认。
 - `--quick` **只**跳过步骤 3–4 的 LLM，不换工作对象；仍保留 context 内确定性 audit / stale / uncovered。
   - 这些确定性结果仍进入报告，包括写入 `--output` 的报告。不改变它的含义。

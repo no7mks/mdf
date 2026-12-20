@@ -6,6 +6,8 @@ from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.waiting import file_lock, duration, save_wait
+from . import deadline
+from .deadline import expire, settle_queued_writes, timed_out
 from .envelope import assemble, identity, preflight
 from .store import MAX_ID_LENGTH, canonical, compatible, current, digest, encode, identifier, publish, read, require, task_dir, transaction
 
@@ -75,7 +77,7 @@ def select(state, task, pool, strict=False):
 def grant(task, attempt, worker_id, input_sha, input_digest):
     require(task["status"] == "queued" and task["attempt"] == attempt and task["input_sha"] == input_sha
             and task["input_digest"] == input_digest, "授权已变化")
-    task.update(worker_id=worker_id, status="active", heartbeat=time.time())
+    task.update(worker_id=worker_id, status="active", heartbeat=deadline.now())
     if worker_id not in task["workers"]:
         task["workers"].append(worker_id)
 
@@ -221,6 +223,11 @@ def claim_intent(root, state, worker):
     return None
 
 
+def settle_claim_timeouts(root):
+    with transaction(root) as state:
+        settle_queued_writes(state, deadline.now())
+
+
 def claim(root, args):
     wid = identifier(args.worker_id)
     require(wid != "native", "native 是保留标识")
@@ -234,6 +241,7 @@ def claim(root, args):
             canonical(path.with_suffix(".tmp"))
             save_wait(path, dict(worker_id=wid, role=args.role, delivery=args.delivery, model=args.model, isolated=args.isolated))
         while True:
+            settle_claim_timeouts(root)
             with transaction(root) as state:
                 task = claim_intent(root, state, wid)
             if task:
@@ -245,16 +253,31 @@ def claim(root, args):
                         limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
                         enforce(dict(worker_id=wid, **value), limit)
                 except (MDFError, OSError, ValueError) as exc:
+                    expired = False
+                    failed = False
                     with transaction(root) as state:
                         live = state["active"].get(task["task_id"])
-                        if live and live["attempt"] == task["attempt"] and live["status"] == "queued":
-                            live.update(status="failed", preflight_error=str(exc))
+                        if live and live["attempt"] == task["attempt"]:
+                            if timed_out(live) or expire(live):
+                                expired = True
+                            elif live["status"] == "queued":
+                                live.update(status="failed", preflight_error=str(exc))
+                                failed = True
+                    if expired:
+                        task = None
+                        continue
+                    if failed:
+                        raise
                     raise
                 with transaction(root) as state:
                     live = current(state, task["task_id"], task["attempt"])
-                    if live["status"] == "queued" and select(state, live, workers(root)) == wid:
+                    if timed_out(live) or expire(live):
+                        task = None
+                    elif live["status"] == "queued" and select(state, live, workers(root)) == wid:
                         grant(live, task["attempt"], wid, task["input_sha"], task["input_digest"])
                         return dict(worker_id=wid, **value)
+                if task is None:
+                    continue
             if not args.wait or time.monotonic() >= end:
                 return None
             time.sleep(min(.2, max(0, end - time.monotonic())))

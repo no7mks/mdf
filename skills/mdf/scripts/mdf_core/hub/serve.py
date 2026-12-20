@@ -24,6 +24,9 @@ def serve(root, args):
             task = state["active"].get(shared["task_id"])
             unfinished = (task and task["attempt"] == shared["attempt"] and task["worker_id"] == args.worker_id
                           and task["status"] in ("active", "pausing"))
+            paused = task and task["attempt"] == shared["attempt"] and task["status"] == "paused"
+        if paused:
+            unfinished = False
         if unfinished:
             report = SimpleNamespace(task=shared["task_id"], attempt=shared["attempt"], worker_id=args.worker_id,
                                      status="failed", output_sha=None)

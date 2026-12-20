@@ -4,7 +4,7 @@ from pathlib import Path
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from . import packet_files
 from .incremental_route import old_findings
-from .report import require, validate_boundary, validate_slot
+from .report import require, take_receipt, validate_boundary, validate_slot
 
 
 def observed(root):
@@ -75,10 +75,7 @@ def partial_boundary(ctx, root, batch, expected):
         if not file.exists():
             continue
         expected.add(key)
-        row = read_json(file)
-        if len(pages) > 1:
-            require(row.pop('page_index', None) == page['page_index'], '前轮页序不符')
-        require(row.pop('packet_sha256', None) == page['packet_sha256'], '前轮边界指纹不符')
+        row = take_receipt(read_json(file), page, page_index=page['page_index'] if len(pages) > 1 else None, complete=False)
         validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'])
         findings.extend(row['findings'])
         checks.extend(row['checks'])
@@ -119,8 +116,7 @@ def recover(repo, root, last, link):
         if not file.exists():
             continue
         expected.add(key)
-        row = read_json(file)
-        require(row.pop('packet_sha256', None) == ctx['packets'][key]['packet_sha256'], '前轮分片指纹不符')
+        row = take_receipt(read_json(file), ctx['packets'][key], complete=False)
         validate_slot(ctx, slot, row)
         reviewers.append(row)
     has_pages = (last / 'boundary-packet.json').exists()

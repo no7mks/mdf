@@ -40,11 +40,15 @@ budgets:
   - verify、lint、check 与审阅共用 module ignore 的归属判断。
   - code-review 按 sourceset 判定归属。fact audit 还纳入 contracts，再应用 module ignore。
   - 未归属实现不进入审阅；事实页、文档入口及交付材料仍按各自契约检查。
+    against 仍把符合 paths 实现入口的无归属变更源码纳入 `paths` 与 diff，不虚构 uncovered。
   - 命中路径不触发 verify，也不产生 uncovered / `agents.project_content` 类提示。
   - lint 跳过命中文件的代码规模检查，package 计数排除命中文件；fact audit 与 check 跳过其文档规模与结构检查。
   - 命中文件不受长度与 70% 拆分要求约束；审阅不得再按这些规则要求拆分，报告匹配路径与理由。
   - `fact-audit` 的 `ignored` 保留命中路径、pattern 与 reason；未匹配的已跟踪文件仍正常检查。
-  - fact audit 各 scope 均排除有效 ignore 命中的语义审阅路径；项目事实页独立判定。
+  - fact audit 的实现与事实页范围排除有效 ignore 命中路径；项目事实页独立判定。
+    against 的规则路径即使被 ignore 仍进入 `paths` 与 diff。
+  - ignore 对根 `AGENTS.md` 只免 `agents.project_content`，不免规则变更影响与反向引用核对。
+    有净差异的规则路径仍进入 against 的 `paths` 与 diff，并保留 ignored 理由。
   - against 审阅与普通 audit 使用当前工作区的 ignore 与 sourceset；交付 CI context 使用固定 source 配置。
     具体范围与报告约束见 [独立事实审阅](fact-audit-against.md)。
 - **quick ⊆ smoke ⊆ release**：以 `tests` glob 匹配到的已跟踪文件集校验。

@@ -68,7 +68,50 @@ def auth(task):
     return [*ids(task), "--worker-id", task["worker_id"]]
 
 
+def envelope_of(repo, task):
+    from mdf_core.hub.store import hub_root, read
+    root = hub_root(Path(repo).resolve())
+    directory = root / "tasks" / task["task_id"]
+    if task.get("envelope_hash") and task.get("attempt"):
+        return read(directory / f"input-{task['attempt']}-{task['envelope_hash']}.json")
+    return read(directory / "task.json")
+
+
+def done_receipt(repo, task):
+    from support_review import shard
+    payload = envelope_of(repo, task)["shared"]["payload"]
+    packet = payload["packet"]
+    if task["kind"] == "code-review":
+        row = shard(packet["slot"], packet["rules_sha256"], assigned=packet["assigned_previous_findings"])
+        row["packet_sha256"] = packet["packet_sha256"]
+        return row
+    if "boundary_dir" in payload:
+        pages = []
+        root = Path(payload["boundary_dir"])
+        for i in range(1, packet["total_pages"] + 1):
+            page = json.loads((root / f"boundary-{i}.json").read_text())
+            pages.append(boundary_receipt(page, page_index=i))
+        return {"pages": pages}
+    return boundary_receipt(packet)
+
+
+def boundary_receipt(packet, page_index=None):
+    checks = [dict(boundary_id=key, result="ok", evidence="src/file00.py:1") for key in packet["expected_boundary_ids"]]
+    previous = [dict(id=item["id"], state="not_applicable", evidence=(item.get("path") or "tool.py") + ":1")
+                for item in packet["assigned_previous_findings"]]
+    executed = bool(packet["expected_boundary_ids"] or packet["assigned_previous_findings"])
+    row = dict(packet_sha256=packet["packet_sha256"], id="boundary", rules_sha256=packet["rules_sha256"], checks=checks,
+               executed=executed, independence_degraded=False, findings=[], previous_findings=previous, incomplete=[])
+    if page_index is not None:
+        row["page_index"] = page_index
+    if not executed:
+        row.update(executed=False, checks=[], previous_findings=[], findings=[])
+    return row
+
+
 def report(repo, task, monkeypatch, status="done", body="{}", output=None):
+    if status == "done" and body == "{}" and task.get("kind") in ("code-review", "code-review-boundary"):
+        body = json.dumps(done_receipt(repo, task), ensure_ascii=False)
     monkeypatch.setattr(sys, "stdin", io.StringIO(body))
     extra = ["--output-sha", output] if output else []
     return invoke(repo, "submit", *auth(task), "--status", status, "--result-file", "-", *extra)
