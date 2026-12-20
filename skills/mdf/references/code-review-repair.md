@@ -5,6 +5,83 @@
 本页承接 [Code Review](code-review.md) 的步骤 3（Repair）与步骤 4（Record），覆盖缺陷复现、
 汇总裁定、修复复核、验证与终稿收口。`--read-only` 跳过步骤 3 与 4，不读取本页。
 
+## 恢复与独立补审
+
+本节限有账本的 owner worktree。在原 `$mdf deliver` 或 `$mdf next` 续办，保留目标、until/yolo、调用方和返回点。
+
+1. 核对 Git、objectives、摘要、会话、报告与 Hub task/attempt。确认原槽停写，先结清已发生的返工与在途预留。
+2. 运行 `review-recovery --repo <repo>`，展示交付身份、实际阶段、直接父目录及 HEAD P、当前 HEAD H、各层草稿与归属。
+   列出触线原因、实耗、原件缺口、下一步和原恢复命令。不要重领已释放的槽或要求成功 Record。
+3. 由主 Agent 核实 Owner 原话和指代。调额、只读补审、准修可分开、合并或任意顺序决定。已有明确条件满足就执行。
+   `--yolo` 不解限。当次跳过不产生通过证据或持续许可。
+4. 用 `review-recovery --repo <repo> --event-file <仓外 JSON 文件>` 逐项登记。每次响应核对 ok 和 result。
+   丢响应或进程中断先查原事件、结果及在途任务，原样重传。锁忙先核实原进度，不并发接管。
+5. 两项均缺保持挂起。仅调额按原范围继续。仅获准补审可在触限时只读取证，不能修改业务、测试或提交。
+   预算足够且独立支持、准修、采纳均齐时，回步骤 3–4。已核结论在同一现场复用。
+
+### 事件字段与结算
+
+每个事件带 `identity`（查询返回的 branch、instance、start）、`stage`、`head`（完整现场 SHA）、`source_ref`（原件定位）和 `action`。
+调额、核定、许可与续等另带 `message` 原文。用原来源和动作查重，异内容拒绝。记录位于 Git common dir 下
+`mdf/review-recovery/<digest(identity)>/events.json`。事件只追加，供恢复与回放，不替代交付进度。
+
+| action | 其余输入与语义 |
+| --- | --- |
+| open | `session, session_used, used, signature, same_failure, sources`。从原件交叉核实期初，不要求凑齐八份失败回执。 |
+| baseline | 仅原证无法确定连续次数时，open 填 null、`missing, lower_bound`。同签名 `signature` 的 `owner_declared_baseline` 不低于下界。 |
+| raise | `limit` 为严格提高的整数总上限。8/8 提至 20 后仍为 8/20。 |
+| reserve | 按实际阶段传 `session, signature, work`。每个可能计费的槽先互斥预留一轮。Hub 另传 `task_id, attempt`。 |
+| settle | 同一 `work` 和适用的 Hub 身份。`result` 为 failed、passed 或 stopped。确认停写才收回。 |
+| complete | 阶段已实际结束且无预留时登记，后续不得使用该调额。 |
+
+- 只在完整复验或复审失败、应计的重跑或打回时按同一返工计一次。局测、核对、等待和审批不计。沿用[原限制](deliver-policy.md#返工预算)。
+- 预留占满等结算，实耗触线停写。同会话含 compaction 不重置，新会话仅跨阶段从 0 起。不按入口、槽位或窗口换会话。
+- 同一失败已达 5 或会话已达 12 独立挂起。其他计数矛盾先核实，不能以声明替换。缺证不妨碍只读核对。
+
+### 补审输入与只读尝试
+
+- `look`（只读）与 `allow`（准修）分别给出 `paths` 精确路径。首次附 `bundle`，以后可引用返回的 `request`。
+  同条条件授权分别记两个动作。准修在前也要取得补审许可并实审。
+- bundle 含 `run` 直接父目录、`owner, fixer, paths, finding, boundary` 和 `evidence`。
+  evidence 含 `steps, expected, actual, command, log_ref, log_sha256`。本机日志用保留的绝对路径。外部 trace 由主 Agent 核实原件。
+- 每层新 repair 或首次补审前，先验父轮 2A 和全部必需 2B 页。多页齐全才在锁内按序生成缺少的汇总。
+  已有汇总须全等。已验历史只读，缺件拒绝。保留原 ok、原页、回执和时间。待修或 reopened 不提前签过。
+- P 到 H 先逐提交核对原许可。越界、断链或意外合流保留现场回原入口。草稿附 `draft_sources`，逐路径说明归属。
+  index、worktree 和 untracked 分开核对。无关或不明改动交原持有人保全隔离，不 reset 或 stash。
+- 按原隔离、容量和外派约束派非主 Agent、非修复者。只读查看消费者、调用链、测试和实测证据。
+  无需路径在原 diff 或 shard 内，无需先写 test。不得自签，不运行测试，不写业务。
+- `attempt` 带 `request, number, reviewer, task_id, attempt`，首次另传实际等待截止 `deadline`（Unix 秒）。
+  最多两次。进行中继续原有界等待，状态未知先查。到期按 Hub 先结算，不把超时视为停写。
+- `result` 对应原尝试身份。附 `response, status_ref, stopped: true`，保留原响应、时间、任务状态及释放依据。
+  `outcome: reviewed` 时 `opinions` 逐路径列 `decision`（necessary、reject 或 insufficient）及 `basis` 定位依据。
+- 仅确定完全无结论的瞬时失败可填 transient、`reason`（dispatch、crash、disconnect 或 format）及 `no_conclusion: true`。
+  原尝试确认停止且等待有余额，才能以 number 2 再派一次。两次均不扣业务轮次。
+- 有可辨意见的格式错误填 malformed，保留 opinions。仅本人可用 `correct` 按原意补正为 reviewed。
+  否决、缺证或格式异常不得换请求刷结论。新实质证据另核授权。
+- 等待耗尽按 wait_timeout 挂起。仅另获适用续等授权时用 `extend` 传 request 与新 deadline，尝试数不变。
+  写任务审批暂停不为只读任务续时。等待和独立审查期间不持锁。
+
+### 仅本窗准修与复核
+
+1. 原读取者释放后，reserve 另带 request 和 `adopt`（精确路径到采纳依据），仅取准修、独立支持与采纳的交集。
+   有草稿时另传 `adopt_draft` 逐路径说明采纳内容。核对快照未漂移后才续改。用未应用修复的输入证明修前失败。
+2. 按下文完成正式回归。提交前核对 P..H 与拟提交的合并范围。每次提交前暂存后用 `check` 传 work，核对路径及重复提交。
+   保留提交前摘要。暂存内容变更时以新 source_ref 重核。每次实际提交必须匹配对应父端的末次核对。
+   实际 clean R 用 `bind` 传 work 再验 P..H..R。中断重放同一终点。规则变化回适用入口，不当材料或准修例外。
+3. 从直接父执行 `review-packet --against P --single-incremental --output-dir <父目录>/repair`，另传 --repo。
+   实际变化的获准路径即使命中 ignore 或在 sourceset 外也须实审。未变化的许可不能作证，不要求制造原文件的 diff。
+4. 每个旧 ID 仅复核一次。原 boundary finding 仍归 2B。只改 B 时可用真实 B:line 说明如何关闭 untouched_path 的旧项。
+   有分类时必须引用 changed。复开保留原 ID、级别与证据，不得通过。
+5. 主 Agent 对照原 finding、边界与复现核实消费者、事件顺序和回归。2A 已核清给定位，不额外强制 2B。
+   未排除的影响报 boundary_hints，确认的缺陷报 finding。每个非 skip 轮运行 boundary。
+6. 仅静态边、分给 2B 的旧项、hint 或多片 export 触发独立 2B。漏证由本轮责任槽补交。
+   2A 输入或回执一变，重建边界包并重验。已满足的同一义务不重派，缺证不收口。
+7. Verify Recheck 的 P..R 是一窗。重复路径提交前保全草稿，在 clean H 先按 P 交验合法前缀。
+   仍待修从 H 所在轮的 repair 另开新窗，已验收则从末次已验目录的空 next 依 Verify 续办。
+   已重复提交或无合法前缀时回原入口，不签空包、不移动左端或改写历史。
+8. 各层授权不跨窗。保留父链、补审记录、日志和回执供 Record、后继和合流回放。回原 Verify scope 补测。
+   完整重审仍保留实耗、上限、连续次数、旧项及失败边界。规则影响不明时停止并报告，不以 force 代替证据。
+
 ## 缺陷复现
 
 全部独立报告齐全后，由 main Agent 汇总去重，构建并运行 failing test，再裁定 finding。

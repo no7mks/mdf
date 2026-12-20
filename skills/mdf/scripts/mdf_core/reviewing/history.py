@@ -214,6 +214,15 @@ def verification_result(root, head):
     return result
 
 
+def unverified_layer(root, folder, state):
+    previous = root / 'verification.json'
+    if not previous.exists():
+        return not state.get('checked_review')
+    checked = read_json(previous)
+    require(state.get('checked_review') == digest(checked), '原合流验收记录漂移')
+    return checked['review_head'] != read_json(folder / 'plan.json')['head']
+
+
 def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     from .local_context import verify_run, write
     initial = read_json(root / 'plan.json')
@@ -237,7 +246,10 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     from .rechecks import check_frozen_parent
     snap = initial['review_snapshot']
     check_frozen_parent(repo, data, snap)
-    record, _ = verify_run(repo, last, historical=True, aggregate=not replay)
+    first = not replay and unverified_layer(root, last, attempt[1])
+    record, report = verify_run(repo, last, historical=True, aggregate=first)
+    require(not any(f['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
+                    for f in row['previous_findings']), '复开项未关闭，不得验收合流')
     material_gap(repo, record['head'], head, data)
     result = verification_result(root, head)
     from .materials import proofs_for_range

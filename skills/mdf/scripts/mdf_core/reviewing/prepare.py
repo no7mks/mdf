@@ -78,7 +78,7 @@ def options(args):
 
 def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None,
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
-          verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None):
+          verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
@@ -112,15 +112,26 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     roster = data["roster"] if data and (not against or single) else None
     snap = authorize(repo, data, frozen, left, head, saved) if frozen is not None else None
     selected = None
-    if verify_recheck or purpose == 'verify_recheck':
+    supplemental = set(recovery['paths']) if recovery else set()
+    special = verify_recheck or purpose == 'verify_recheck'
+    if special:
         from .rechecks import recheck_paths, stamp_plan
-        selected, rows = recheck_paths(repo, left, head, data)
+        selected, rows = recheck_paths(repo, left, head, data, supplemental)
         force = True
+    elif recovery:
+        changed = changed_paths(repo, left, head)
+        selected = supplemental.intersection(changed) | set(review_paths(changed, config))
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=force, single=single,
                     review_snapshot=snap, history_verified=history_verified,
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
                     selected=selected)
-    if selected is not None:
+    if recovery:
+        plan = review['review_plan']
+        plan.pop('plan_sha256')
+        plan['recovery'] = recovery
+        from mdf_core.lifecycle.delivery_state import digest
+        plan['plan_sha256'] = digest(plan)
+    if special:
         stamp_plan(review['review_plan'], dict(left=left, head=head, parent_sha256=parent_sha256, rows=rows),
                    dict(identity=identity))
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,

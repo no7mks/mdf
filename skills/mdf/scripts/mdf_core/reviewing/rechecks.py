@@ -81,7 +81,7 @@ def last_parent(repo, data, pointer, *, archived=False):
                 origin_last_plan_sha256=pointer['last_plan_sha256'])
 
 
-def window_rows(repo, left, head, data):
+def window_rows(repo, left, head, data, supplemental=()):
     from .prepare import rule_changes
     rows, seen = [], {}
     configs = None
@@ -99,9 +99,9 @@ def window_rows(repo, left, head, data):
                 continue
             if seen.get(path):
                 fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='repeated_path',
-                     next_action='同一 Recheck 窗内对同一非材料文件勿拆成多次提交')
+                     next_action=f'与 {seen[path]} 重复，保留现场并从上次独立验收窗续办')
             seen[path] = tip
-            if any(config.is_ignored(path) for config in configs):
+            if path not in supplemental and any(config.is_ignored(path) for config in configs):
                 fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='ignored',
                      next_action='未覆盖路径须纳入专用 Recheck，不得跳过')
             if row['binary'] or {row['old'], row['new']} - {'000000', '100644'}:
@@ -140,8 +140,8 @@ def changes_net(repo, left, head):
     return result
 
 
-def recheck_paths(repo, left, head, data):
-    rows = window_rows(repo, left, head, data)
+def recheck_paths(repo, left, head, data, supplemental=()):
+    rows = window_rows(repo, left, head, data, supplemental)
     config = source_modules(repo, head)[0]
     selected = set(review_paths(changed_paths(repo, left, head), config))
     selected.update(row['path'] for row in rows)
@@ -300,7 +300,8 @@ def replay_windows(repo, root, data):
     folder = root
     while True:
         saved = read_json(folder / 'plan.json')
-        window_rows(repo, saved['left'], saved['head'], data)
+        # 调用方已通过 verify_run 递归核实每层绑定。
+        window_rows(repo, saved['left'], saved['head'], data, saved['plan'].get('recovery', {}).get('paths', ()))
         if not (folder / 'repair').exists():
             return
         folder = folder / 'repair'

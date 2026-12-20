@@ -158,10 +158,8 @@ def boundary_result(root, ctx, boundary, expected, aggregate):
     rows = [read_json(reports / (key + '.json')) for key in names]
     result = aggregate_pages(ctx, pages, rows)
     sealed = dict(result, packet_sha256=packet['packet_sha256'])
-    if aggregate and not summary.exists():
-        from .local_context import write
-        write(summary, sealed)
-    require(read_json(summary) == sealed, '边界汇总不符')
+    if not aggregate or summary.exists():
+        require(read_json(summary) == sealed, '边界汇总不符')
     return result
 
 

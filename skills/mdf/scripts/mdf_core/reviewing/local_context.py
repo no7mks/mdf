@@ -146,12 +146,15 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             parent_saved = read_json(root.parent / 'plan.json')
             from .rechecks import is_recheck
             recheck_chain = is_recheck(parent_saved)
-            if root.name == 'repair' and recheck_chain and not historical and not saved:
-                parent, prior = verify_run(repo, root.parent, historical=True, aggregate=True)
+            if root.name == 'repair' and not historical and not saved:
+                parent, prior = repair_parent(repo, root.parent, data)
             else:
                 parent, prior = verify_run(repo, root.parent, historical=True, aggregate=False)
             if root.name == 'repair':
                 require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
+                if delivery:
+                    from .recovery import binding
+                    extra['recovery'] = binding(repo, root.parent, parent, prior, saved)
                 if recheck_chain:
                     owner = root.parent
                     while owner.name == 'repair':
@@ -266,8 +269,12 @@ def verify_run(repo, root, *, historical=False, aggregate=False):
     result = packet_files.boundary_result(root, ctx, boundary, expected, aggregate)
     if 'repair_parent' in ctx:
         validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
-    require({p.stem for p in reports.glob('*.json')} == expected, '回执与本轮槽位不符')
+    summary = reports / 'boundary.json'
+    missing = aggregate and boundary and len(boundary[1]) > 1 and not summary.exists()
+    require({p.stem for p in reports.glob('*.json')} == (expected - {'boundary'} if missing else expected), '回执与本轮槽位不符')
     receipts(ctx, reviewers, result)
+    if missing:
+        write(summary, dict(result, packet_sha256=boundary[0]['packet_sha256']))
     own = set((ctx.get('previous_report') or {}).get('local_commits', ()))
     if historical and 'target_ref_oids' in record:
         from .git_evidence import reachable
@@ -276,6 +283,24 @@ def verify_run(repo, root, *, historical=False, aggregate=False):
     if record['review_snapshot']:
         own.update(record['plan']['integration']['own_commits'])
     return record, dict(reviewers=reviewers, boundary_review=result, local_commits=sorted(own))
+
+
+def repair_parent(repo, folder, data, *, first=True):
+    """仅新窗首次验父可补多页汇总。已验及已被子轮使用的输入只读。"""
+    from .rechecks import protect_write
+    protect_write(folder / 'repair')
+    root = folder
+    while root.name == 'repair':
+        root = root.parent
+    pointer = history.instance_pointer(repo, data) if data else None
+    require(str(root) != (pointer or {}).get('root') and not (folder / 'next/plan.json').exists(),
+            '已验或已有后继的父轮只读，请从末次已验目录续办')
+    first = first and not (folder / 'repair/plan.json').exists()
+    initial = read_json(root / 'plan.json')
+    if initial.get('review_snapshot'):
+        _, state = attempt.check_binding(repo, root, initial)
+        first = first and history.unverified_layer(root, folder, state)
+    return verify_run(repo, folder, historical=True, aggregate=first)
 
 
 def closing_paths(repo):
@@ -306,44 +331,55 @@ def repair_paths(plan, report, touched, moves):
     return related
 
 
-def validate_repair(repo, record, report, repair):
-    from mdf_core.inspection.code_size import is_test_source
-    left, tip = record['head'], repair['head']
-    require(left == repair['left'] and left != tip and ancestor(repo, left, tip), '修复窗端点不符')
-    require(not rule_changes(repo, left, tip, False), '修复窗规则变化')
-    if record.get('review_snapshot') or record.get('integration_repair'):
-        from .git_evidence import changes, reachable
-        from mdf_core.lifecycle.incremental_plan import rule_paths
-        commits = reachable(repo, tip, '^' + left)
-        require(not reachable(repo, '--merges', tip, '^' + left), '修复窗不得包含新合流')
-        rules = rule_paths(repo, left) | rule_paths(repo, tip)
-        touched_all = {p for items in changes(repo, commits).values() for p in items}
-        require(not rules.intersection(touched_all), '修复窗途中规则变化')
-    touched = changed_paths(repo, left, tip)
-    related = repair_paths(record['plan'], report, touched, repair['plan']['exact_moves'])
+def related_paths(repo, record, report, touched, moves):
+    related = repair_paths(record['plan'], report, touched, moves)
     anchor = record.get('parent')
     if anchor and 'replaced' in anchor:
         old, prior = superseded.recover(repo, Path(anchor['root']), Path(anchor['last']), anchor['replaced'])
         failures = dict(reviewers=[], boundary_review=dict(findings=[], checks=prior['boundary_review']['checks']))
-        related.update(repair_paths(old['plan'], failures, touched, repair['plan']['exact_moves']))
-    require(touched & related, '修复窗缺少对应 finding')
-    allowed = related | {p for p in touched if is_test_source(Path(p))}
-    if record.get('review_snapshot') or record.get('integration_repair'):
-        require(touched_all <= allowed | closing_paths(repo), '修复窗夹带未审改动')
-    require(touched <= allowed | closing_paths(repo), '修复窗存在无关改动')
+        related.update(repair_paths(old['plan'], failures, touched, moves))
+    return related
+
+
+def validate_repair(repo, record, report, repair, *, prefix=False):
+    from mdf_core.inspection.code_size import is_test_source
+    from mdf_core.lifecycle.delivery_state import locate
+    from .fact_rules import rule_paths_at
+    from .git_evidence import changes
+    from .materials import commits_between
     from .rechecks import is_recheck, window_rows
-    if is_recheck(record) or (record.get('plan') or {}).get('purpose') == 'verify_recheck':
-        from mdf_core.lifecycle.delivery_state import locate
-        from .git_evidence import changes, reachable
-        data = locate(repo)[1]
-        window_rows(repo, left, tip, data)
-        commits = reachable(repo, tip, '^' + left)
-        touched_all = {p for items in changes(repo, commits).values() for p in items}
-        related = repair_paths(record['plan'], report, touched_all, repair['plan']['exact_moves'])
-        allowed = related | {p for p in touched_all if is_test_source(Path(p))}
-        require(touched_all & related, '修复窗缺少对应 finding')
-        require(touched_all <= allowed | closing_paths(repo), '修复窗存在无关改动')
-        require(not any(path.endswith('verification-report.md') for path in touched_all), '修复窗夹带未审改动')
+    left, tip = record['head'], repair['head']
+    moves = repair['plan']['exact_moves']
+    extra = set(repair['plan'].get('recovery', {}).get('paths', []))
+    require(left == repair['left'] and left != tip and ancestor(repo, left, tip), '修复窗端点不符')
+    require(not rule_changes(repo, left, tip, False), '修复窗规则变化')
+    touched = changed_paths(repo, left, tip)
+    closing = closing_paths(repo)
+
+    def check(items, steps=()):
+        related = related_paths(repo, record, report, items, moves) | extra
+        unrelated = items - related - closing - {p for p in items if is_test_source(Path(p))}
+        for commit, names in steps:
+            bad = unrelated.intersection(names)
+            require(not bad, f'修复窗夹带未审改动 {left}..{tip} {commit} {sorted(bad)}，请回原入口')
+        # 在途前缀可先提交相关测试或收口材料，完整窗口仍须命中相关路径。
+        require(prefix or items & related, '修复窗缺少对应 finding')
+        require(not unrelated, f'修复窗存在无关改动 {sorted(unrelated)}')
+
+    if extra or prefix or is_recheck(record) or record.get('review_snapshot') or record.get('integration_repair'):
+        commits = commits_between(repo, left, tip)
+        changed = changes(repo, {c for c, _ in commits})
+        steps = [(c, set(changed[c])) for c, _ in commits]
+        for commit, base in commits:
+            rules = rule_paths_at(repo, base, required=True) | rule_paths_at(repo, commit, required=True)
+            bad = rules.intersection(changed[commit])
+            require(not bad, f'修复窗途中规则变化 {commit} {sorted(bad)}，回完整审查')
+        all_paths = set().union(*(names for _, names in steps))
+        if is_recheck(record):
+            window_rows(repo, left, tip, locate(repo)[1], extra)
+            require(not any(path.endswith('verification-report.md') for path in all_paths), '修复窗夹带未审改动')
+        check(all_paths, steps)
+    check(touched)
 
 
 def coverage_gate(repo, left, head, pointer, run_dir):
@@ -355,7 +391,7 @@ def coverage_gate(repo, left, head, pointer, run_dir):
     data = delivery_of(repo)
     expected = last_parent(repo, data, pointer) if pointer and data else pointer
     require(saved['parent'] == expected, '完整交付父轮已变化或断链')
-    record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=True)
+    record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=not (root / 'repair').exists())
     request = record['request']
     require(record['left'] == left, '左端点已变化')
     require(not request['against'] and not request['single'] and request['frozen'] is None, '局部审查不得推进 clear')
@@ -367,7 +403,7 @@ def coverage_gate(repo, left, head, pointer, run_dir):
         root = root / 'repair'
         tip = read_json(root / 'plan.json')['head']
         require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
-        repair, result = verify_run(repo, root, historical=tip != head, aggregate=True)
+        repair, result = verify_run(repo, root, historical=tip != head, aggregate=not (root / 'repair').exists())
         require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
         record, report = repair, result
     require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
