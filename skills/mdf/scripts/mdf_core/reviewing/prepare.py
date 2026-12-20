@@ -53,8 +53,9 @@ def rule_changes(repo, base, head, dirty):
     old_manifest = git(repo, "show", f"{base}:.mdf/manifest.yaml", check=False)
     old = parse_yaml(old_manifest.stdout) if not old_manifest.returncode else {}
     new = load_manifest(repo) if dirty else manifest_at(repo, head)
-    old_rule = (old.get("rules") or {}).get("code-review")
-    new_rule = (new.get("rules") or {}).get("code-review")
+    from .fact_rules import declared_rule_paths
+    old_rule = dict(declared_rule_paths(old)).get("code-review")
+    new_rule = dict(declared_rule_paths(new)).get("code-review")
     paths.update(p for p in (old_rule, new_rule) if p)
     schema_changed = old.get("schema_version") != new.get("schema_version")
     return schema_changed or old_rule != new_rule or bool(
@@ -78,7 +79,7 @@ def options(args):
 
 def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None,
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
-          verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None):
+          verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None, bound_plan=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
@@ -121,16 +122,51 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     elif recovery:
         changed = changed_paths(repo, left, head)
         selected = supplemental.intersection(changed) | set(review_paths(changed, config))
-    review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=force, single=single,
+    evidence, covered = {}, set()
+    if data and not (dirty or against or single or frozen):
+        from .rechecks import last_parent, parent_checked
+        from .rule_review import direct_rules, policy_diffs, rule_diffs
+        from .design_reviews import KEY, review_segments
+        if not anchor and pointer:
+            anchor = last_parent(repo, data, pointer)
+        checked = parent_checked(anchor, anchor) if anchor else left
+        diffs = rule_diffs(repo, checked, head)
+        if diffs and anchor and not force and not changed_rules:
+            fixed = bound_plan.get(KEY, []) if bound_plan is not None else None
+            reviews, covered = review_segments(repo, checked, head, data, fixed)
+            if reviews:
+                evidence[KEY] = reviews
+            diffs = [d for d in diffs if (d['head'], d['before'].get('path')) not in covered]
+            if diffs:
+                raise MDFError('规则指向或评审依据变化，确认后须用 --force 完整审查', code='invalid_review_report')
+        if diffs:
+            evidence['rule_diffs'] = diffs
+        if diffs or anchor and (anchor.get('link') or changed_rules or force):
+            policies = policy_diffs(repo, checked, head)
+            if policies:
+                evidence['policy_diffs'] = policies
+        if evidence.keys() & {'rule_diffs', 'policy_diffs'}:
+            changed = changed_paths(repo, left, head)
+            selected = set(review_paths(changed, config)) | direct_rules(repo, diffs, changed)
+            from .rule_review import direct_input
+            selected.update(d['path'] for d in evidence.get('policy_diffs', [])
+                            if d['path'] in changed and direct_input(d['path'], [config]))
+    required = force or bool(evidence.keys() & {'rule_diffs', 'policy_diffs'})
+    review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
                     review_snapshot=snap, history_verified=history_verified,
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
                     selected=selected)
+    plan = review['review_plan']
     if recovery:
-        plan = review['review_plan']
-        plan.pop('plan_sha256')
-        plan['recovery'] = recovery
+        evidence['recovery'] = recovery
+    if evidence:
         from mdf_core.lifecycle.delivery_state import digest
+        plan.pop('plan_sha256')
+        plan.update(evidence)
         plan['plan_sha256'] = digest(plan)
+    if anchor and not (against or single or frozen or dirty) and (anchor.get('link') or evidence):
+        from .rechecks import ordinary_tail
+        ordinary_tail(repo, checked, head, data, plan, covered)
     if special:
         stamp_plan(review['review_plan'], dict(left=left, head=head, parent_sha256=parent_sha256, rows=rows),
                    dict(identity=identity))

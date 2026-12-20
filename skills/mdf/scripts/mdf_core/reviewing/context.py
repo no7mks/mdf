@@ -62,8 +62,9 @@ def backmerge_identity(repo, source, head):
 def effective_rules(repo, policy_ref, head):
     """交付审查生效的规则集合及其 module 范围配置；review-prepare 与 context 共用。"""
     manifest = manifest_at(repo, policy_ref)
-    rule = manifest.get("rules", {}).get("code-review")
-    project = {"path": rule, "content": blob(repo, policy_ref, rule)} if rule else None
+    from .fact_rules import declared_rule_paths, load_rule_at_tree
+    rule = dict(declared_rule_paths(manifest)).get("code-review")
+    project = {"path": rule, "content": load_rule_at_tree(repo, policy_ref, "code-review", rule)["content"]} if rule else None
     agents = blob(repo, policy_ref, "AGENTS.md", required=False)
     protocol = (Path(__file__).resolve().parents[3] / "references/reviewer-protocol.md").read_text(encoding="utf-8")
     scope_config, scope_raw = source_modules(repo, head)

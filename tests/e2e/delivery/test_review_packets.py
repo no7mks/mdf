@@ -256,8 +256,9 @@ def test_accepted_local_round_leaves_old_seam_in_history(python_exe, tmp_path):
     (repo / 'src/file00.py').write_text('changed = True\n')
     commit(repo)
     followup = run / 'next'
-    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(followup), '--against', 'HEAD~1'))
-    assert read(followup / 'plan.json')['request']['against'] == tip
+    standalone = tmp_path / 'against'
+    payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(standalone), '--against', 'HEAD~1'))
+    assert read(standalone / 'plan.json')['request']['against'] == tip
     payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(followup)))
     packet = read(followup / 'shard-r1.json')
     assert packet['paths'] == ['src/file00.py'] and packet['left'] == tip and packet['round_number'] == 2
@@ -419,3 +420,33 @@ def test_standard_hint_then_empty_delta_requires_parent_and_old_only_receipt(pyt
     assert read(skipped / 'plan.json')['plan']['mode'] == 'skip'
     assert stage(exe, repo, skipped).returncode and record(exe, repo, skipped).returncode
     assert pointer.read_bytes() == before and load(repo, 'code_review') == sha(repo)
+
+
+def test_against_cannot_be_replaced_in_next(python_exe, tmp_path):
+    repo, run = make_run(python_exe, tmp_path)
+    for key in ('r1', 'r2'):
+        save(run / f'reports/{key}.json', answer(read(run / f'shard-{key}.json'), key == 'r1'))
+    assert payload(stage(python_exe, repo, run))['result']['boundary_required']
+    save(run / 'reports/boundary.json', boundary(read(run / 'boundary-packet.json')))
+    assert payload(record(python_exe, repo, run))['result']['recorded']
+    tip = sha(repo)
+    (repo / 'src/file00.py').write_text('changed = True\n')
+    commit(repo)
+    followup = run / 'next'
+    args = ('review-packet', '--repo', str(repo), '--output-dir', str(followup))
+
+    def originals():
+        return {p.relative_to(followup): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in followup.rglob('*') if p.is_file()}
+
+    dispatched = payload(mdf(python_exe, *args, '--against', 'HEAD~1'))
+    assert read(followup / 'plan.json')['request']['against'] == tip
+    before = originals()
+    blocked = mdf(python_exe, *args)
+    assert blocked.returncode and str(followup) in blocked.stderr and '原请求续办' in blocked.stderr
+    assert originals() == before
+    assert payload(mdf(python_exe, *args, '--against', 'HEAD~1'))['result'] == dispatched['result']
+    assert originals() == before
+    save(followup / 'reports/r1.json', answer(read(followup / 'shard-r1.json')))
+    assert not payload(stage(python_exe, repo, followup))['result']['boundary_required']
+    assert load(repo, 'code_review') == tip

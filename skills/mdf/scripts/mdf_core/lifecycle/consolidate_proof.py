@@ -1,6 +1,6 @@
 """普通 feature consolidate 成功后写入不可变 PRP 证明。"""
-from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml
-from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
+from mdf_core.foundation.errors import MDFError
+from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from mdf_core.reviewing.attempt import identity
 from mdf_core.reviewing.materials import blob_bytes, proof_path, prove_prp_bytes, tree_entry
 from mdf_core.workspace.merge_policy import git
@@ -22,43 +22,18 @@ def inherited_proofs(repo, source, ident):
 def feature_prp_change(repo, data, start_head, head):
     if not data.get('proposal'):
         return None
-    root, _ = locate(repo)
-    folder = root.relative_to(repo).as_posix()
-    change = git(repo, 'show', f'{head}:{folder}/CHANGE.md', check=False)
-    if change.returncode:
+    from mdf_core.reviewing.materials import delivery_folder, fail, proposal_path
+    delta = git(repo, 'diff', '--no-renames', '--name-only', '-z', start_head, head, '--', 'docs/proposals').stdout
+    if not delta:
         return None
-    start, end, _ = frontmatter_span(change.stdout)
-    meta = parse_yaml(change.stdout[start:end])
-    proposal = data['proposal']
-    if meta.get('proposals') != [proposal] or meta.get('source_branch') != data['branch']:
-        return None
-    listing = git(repo, 'ls-tree', '-r', '--name-only', head, '--', 'docs/proposals').stdout.splitlines()
-    found = []
-    for path in listing:
-        if not path.startswith('docs/proposals/') or not path.endswith('.md'):
-            continue
-        raw = git(repo, 'show', f'{head}:{path}', check=False)
-        if raw.returncode:
-            continue
-        try:
-            begin, stop, _ = frontmatter_span(raw.stdout)
-            item = parse_yaml(raw.stdout[begin:stop])
-        except Exception:
-            continue
-        if item.get('id') == proposal and item.get('type') == 'proposal':
-            found.append(path)
-    if len(found) != 1:
-        return None
-    path = found[0]
+    folder, _ = delivery_folder(repo, head, data, start_head, head, head)
+    proposal, path = proposal_path(repo, head, data, folder, start_head, head, head)
     before, after = tree_entry(repo, start_head, path), tree_entry(repo, head, path)
-    if not before or not after or before['oid'] == after['oid']:
-        return None
-    if before['mode'] != '100644' or after['mode'] != '100644':
-        return None
-    try:
-        prove_prp_bytes(blob_bytes(repo, before['oid']), blob_bytes(repo, after['oid']), start_head, head, head, path)
-    except Exception:
-        return None
+    if (proposal != data['proposal'] or not before or not after or before['mode'] != '100644'
+            or after['mode'] != '100644' or path not in delta.split('\0') or before['oid'] == after['oid']):
+        fail('PRP 转换无法证明', left=start_head, head=head, commit=head, path=path, reason='prp_oid',
+             next_action='保留现场，核对原 PRP 两端路径、mode 和 OID 后重验')
+    prove_prp_bytes(blob_bytes(repo, before['oid']), blob_bytes(repo, after['oid']), start_head, head, head, path)
     return dict(proposal=proposal, prp_path=path, before_oid=before['oid'], after_oid=after['oid'])
 
 
@@ -66,8 +41,12 @@ def write_proof(repo, data, *, start_head, head, expected_tree, incremental, rev
     ident = receipt_identity(repo, data)
     changed = feature_prp_change(repo, data, start_head, head)
     proofs = inherited_proofs(repo, data['branch'], ident)
-    if not changed or not reviewed:
+    if not changed:
         return proofs, ident
+    if (not reviewed or reviewed.get('head') != head or any(f.get('severity') == 'error' for f in reviewed['findings'])
+            or git(repo, 'show', '-s', '--format=%P', head).stdout.split() != [start_head]
+            or git(repo, 'rev-parse', f'{head}^{{tree}}').stdout.strip() != expected_tree):
+        raise MDFError('PRP 证明需要本次 strict 与唯一父提交、预期 tree', code='invalid_review_report')
     body = dict(identity=ident, source_branch=data['branch'], start_head=start_head, head=head,
                 expected_tree=expected_tree, incremental=bool(incremental), strict_ok=True,
                 strict=reviewed, **changed)
@@ -76,12 +55,10 @@ def write_proof(repo, data, *, start_head, head, expected_tree, incremental, rev
     if path.is_file():
         current = read_json(path)
         if current != body:
-            from mdf_core.foundation.errors import MDFError
             raise MDFError('consolidate 证明与已有原件不符', code='invalid_review_report')
     else:
         write_json(path, body)
         if read_json(path) != body:
-            from mdf_core.foundation.errors import MDFError
             raise MDFError('consolidate 证明落盘不完整', code='invalid_review_report')
     item = dict(head=head, sha256=digest(body))
     if item not in proofs:

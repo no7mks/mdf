@@ -341,3 +341,17 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
   不得停止，不得把未审查写成结论。
 - 续办只复用同一左端点与 review_head 的完整报告。未覆盖的 paths 不得进入修复；主 Agent 已补审的范围算已覆盖。
   - 增量新一轮不复用上轮分报告去覆盖新 diff；收口终稿另见步骤 4。
+
+## 规则变化后的完整轮
+
+先按[项目规则](project-rules.md)核实适用的确认与 design 重入。完整重审在首次合流冻结前完成。在途或已验合流从原合流入口续办。
+
+1. 取最后已验 Recheck 的 last，无专用轮取完整根的 last。记此目录为 P。首次无根用独立新目录。
+2. 运行 `review-prepare --repo . --force` 和 `review-packet --repo . --force --output-dir P/next`，用本类型完整左端点。
+   不传 against、single 或 paths-file。目录占用见[修复与收口](code-review-repair.md)。
+3. 将 packet 中的 rule_diffs、policy_diffs 和生效规则交给独立 reviewer，逐笔核对旧新原文、指向、相关代码与测试。
+   - 普通完整轮沿第一父链核对差异。merge 按相对第一父提交的实际结果审查，包含侧分支带入和冲突解决的规则及配置变化。
+   - 同文件兼任实现或测试等输入须验直接覆盖。contract 还须核对 contract_changes 与适用的 2B。同提交其他文件独立验覆盖。
+   - 在审查材料中记差异定位、影响和结论。主 Agent 验齐旧项、失败边界、各槽回执与语义结论后才能收口。
+   - uncovered 时补齐真实覆盖。无法表达时报告具体路径并保留现场，禁止删历史或单凭 force 通过。
+4. 用本轮实际左端点和最终 HEAD 做 Record，确认 recorded 为 true。新完整根从空链开始，原链只读。

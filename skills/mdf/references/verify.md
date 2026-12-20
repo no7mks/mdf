@@ -235,6 +235,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
    - 按现行两阶段交卷。必要时从上轮 HEAD 在其 `repair` 子目录复审。repair 只允许触及 finding 相关路径与收口材料
      `code-review.md`、`objectives.md`；`verification-report.md` 留到 repair 链验收后另交。
    - 两阶段完成后执行 `review-packet --stage recheck --output-dir <这次 Recheck 根>`。成功只证明机械覆盖。
+   - 首验按末层 repair 的起审提交重建，无 repair 用根的起审提交。其后到 clean HEAD 逐提交单验材料及[定向审阅](project-rules.md)。
+     首验可按齐全分页生成末层汇总，历史只读。中断按同根同现场恢复，不能把后续 HEAD 作为原验收端点。
    - 同一 Recheck 窗内对同一非材料文件勿拆成多次提交。需要分次修改时按 commit 分窗，每窗独立派发、复审并验收后再继续。
      即使 `v1 → v2 → v3` 未还原也不得合成一窗。无可审变化只走材料检查，不造空 Recheck。
 5. 增量审查通过后，记录本轮已审 HEAD，推进操作左端点并更新、提交续办备注；交付起点不变，未完成审查不得推进。
