@@ -182,6 +182,12 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None)
         if root.name == 'repair':
             ctx['repair_parent'] = parent
+            switched = parent['plan_sha256'] if parent['plan'].get('abandoned') else parent['plan'].get('switch_root_sha256')
+            if switched:
+                plan = ctx['review_plan']
+                plan.pop('plan_sha256')
+                plan['switch_root_sha256'] = switched
+                plan['plan_sha256'] = digest(plan)
             if not historical:
                 owner = root.parent
                 while owner.name == 'repair':

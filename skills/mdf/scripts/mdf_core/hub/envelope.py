@@ -134,7 +134,7 @@ def authorize_review(repo, payload, kind, index):
     require(payload.get("plan_sha256") == plan["plan_sha256"] and payload.get("left") == plan["left"]
             and payload.get("head") == plan["head"] and payload.get("snapshot_digest") == record["snapshot_digest"],
             "审查授权与重算计划不符", "invalid_roster")
-    if plan.get("abandoned"):
+    if plan.get("abandoned") or plan.get("switch_root_sha256"):
         payload["round"] = plan["plan_sha256"]
     slots = plan["slots"]
     require(bool(payload.get("single_incremental")) == plan["single_incremental"], "增量轮设置不符", "invalid_roster")

@@ -9,10 +9,10 @@ from mdf_core.workspace.gitutil import git_common_dir
 from .attempt import delivery_at, identity
 from .fact_report import validate_fact_report
 from .fact_rules import manifest_at_tree
-from .git_evidence import blob_contents, changes
-from .materials import commits_between, fail, material_gap
+from .git_evidence import blob_contents
+from .materials import fail, material_gap
 from .report import require
-from .rule_review import declarations, direct_input, rule_blob
+from .rule_review import declarations, direct_input, ordinary_changes, rule_blob
 from .scope import changed_paths, review_document, selected_diff
 from .worktree import git
 
@@ -82,6 +82,20 @@ def evidence(repo, data, left, head, path, commits):
         ends[side] = {k: rule.pop(k) for k in ('oid', 'mode')}
         ends[side]['sha256'] = rule['sha256']
         require(isinstance(project.get(side), list) and rule in project[side], f'Fact 规则不符 {ref}:{path}')
+    if path not in net:
+        reverted = statement.get('reverted_changes')
+        require(isinstance(reverted, list) and len(reverted) == len(commits),
+                f'{source} 须逐笔提供 {path} 的抵消依据')
+        for row, review in zip(commits, reverted):
+            start, end = row['left'], row['head']
+            patch = selected_diff(repo, start, end, [path])
+            checksum = hashlib.sha256(patch.encode()).hexdigest()
+            require(patch and isinstance(review, dict) and review.get('path') == path
+                    and review.get('left') == start and review.get('head') == end
+                    and review.get('diff_sha256') == checksum
+                    and isinstance(review.get('evidence'), str) and review['evidence'].strip(),
+                    f'{start}..{end} {path} 抵消依据不符，须核对原始 diff 和独立审阅定位')
+            row.update(diff_sha256=checksum, evidence=review['evidence'])
     return dict(identity=ident, left=left, head=head, paths=[path], endpoints=ends, changes=commits,
                 decision='no_impact', reviewer=statement['reviewer'], evidence=statement['evidence'],
                 rationale=statement['rationale'], argv=['fact-audit', '--repo', '.', '--against', left], originals=refs)
@@ -92,14 +106,13 @@ def review_segments(repo, left, head, data, fixed=None, *, proofs=None):
     if fixed is not None:
         require(isinstance(fixed, list) and all(isinstance(row, dict) and 'left' in row and 'head' in row for row in fixed),
                 'design 审阅引用不完整')
-    commits = commits_between(repo, left, head)
-    refs = [left, *(tip for tip, _ in commits)]
+    # 普通轮可包含区间外的 merge。只对选中的 design 区间及调用方指定的材料段执行单亲检查。
+    commits = ordinary_changes(repo, left, head)
+    refs = [left, *(tip for tip, _, _ in commits)]
     found, covered = [], set()
-    items = changes(repo, refs[1:])
     rules = declarations(repo, left) if commits else {}
-    for i, (tip, base) in enumerate(commits, 1):
+    for i, (tip, _, touched) in enumerate(commits, 1):
         old = rules
-        touched = items.get(tip, {})
         if '.mdf/manifest.yaml' in touched:
             rules = declarations(repo, tip)
         path = old.get('design')
@@ -118,7 +131,7 @@ def review_segments(repo, left, head, data, fixed=None, *, proofs=None):
         a, b = candidates[0]
         require(not found or refs.index(found[-1]['head']) <= a, 'design 区间重叠')
         rows = []
-        for end, start in commits[a:b]:
+        for end, start, items in commits[a:b]:
             for ref in (start, end):
                 delivery_at(repo, ref, data)
                 mapping = declarations(repo, ref)
@@ -126,7 +139,7 @@ def review_segments(repo, left, head, data, fixed=None, *, proofs=None):
                 require(mapping.get('design') == path and mapping.get('code-review') != path and path not in CONTRACTS
                         and not direct_input(path, [config]) and not config.fact_owns(path),
                         f'{ref}:{path} 非专属 design 规则，须完整审查')
-            row = items.get(end, {}).get(path)
+            row = items.get(path)
             if row:
                 require(not row['binary'] and row['old'] == row['new'] and row['old'] in {'100644', '100755'},
                         f'{end}:{path} 非普通文本变化')

@@ -175,8 +175,9 @@ def dispatch(root, repo, args, payload):
         if run:
             from mdf_core.reviewing.local_context import destination
             from mdf_core.lifecycle.delivery_state import read_json
-            plan = read_json(destination(repo, run) / "plan.json")
-            require(task["plan_sha256"] == plan["plan_sha256"], "派发期间旧包已隔离", "stale_head")
+            path = destination(repo, run) / "plan.json"
+            require(path.is_file(), "派发期间旧包已隔离或切换中，核对当前派发目录后重试", "stale_head")
+            require(task["plan_sha256"] == read_json(path).get("plan_sha256"), "派发期间旧包已隔离", "stale_head")
         for old in records(state):
             if old.get("outcome") == "cancelled":
                 continue

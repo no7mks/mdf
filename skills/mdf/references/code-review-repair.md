@@ -167,6 +167,14 @@ close-out 核对：
 - 在已验父目录 P 写 `review-stop.json`，记录 `stopped: true`、原 plan.json 的 delivery 作为 identity、原 plan_sha256、
   新完整 HEAD 作为 head、转完整轮的 reason 和可查的停止 evidence。后两项为非空文本。
 - 按[完整轮](code-review.md#规则变化后的完整轮)重入。Core 先核对旧包、旧项和失败边界，准备新包，再整目录保全至 P 下的 abandoned- 前缀目录。
-- `.review-switch.json` 保存切换依据。中断先核实双方，原样重入同一请求。未发布且取消时，仅在原目录空缺、原件与引用均核清后整目录移回。
-  另存切换记录，恢复原现场后再续原请求。冲突时保留双方。不得混写或删除原件。
-- 新计划绑定原包位置和指纹。复核全部旧项，未验包不提供通过证据。新轮次用新 plan_sha256 作为 Hub round。
+- `.review-switch.json` 保存切换依据。中断先核实双方，原样重入同一请求。新包已发布时只能原位续办。
+- 新计划绑定原包位置和指纹。复核全部旧项，未验包不提供通过证据。新完整轮和每层 repair 均用本层 plan_sha256 作为 Hub round。
+
+### 取消尚未发布的切换
+
+1. 暂停本实例所有派发、重入和写入，核清相关 Hub 与 native 任务均已停止。无法排除并发时保留现场。
+2. 核对 `.review-switch.json` 中 abandoned 的 original、archive、stop、plans 和 inventory 与原父、原交付、停止依据及归档一致。
+   - 按 `mdf_core.reviewing.preservation.inventory` 核对全部文件相对路径、原始字节摘要和 mtime_ns。禁止 symlink、验收标记、后继、有效引用或绑定。
+3. 确认原 next 仍不存在，且能独占两个位置。在同一文件系统将 archive 整目录原子改名回 original，禁止覆盖、逐文件复制或删除。
+4. 将切换记录和停止依据另存至未占用位置。按原分支、实例、clean HEAD 和快照复核原请求，再用原参数续办，不重置用量。
+   回移只恢复派发目录。Git 现场不符时先保全并由原工作持有人处理，不改写历史。任一冲突均保留双方并报告路径。

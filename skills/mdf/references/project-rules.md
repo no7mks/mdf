@@ -89,6 +89,21 @@ python3 "$MDF_ROOT/scripts/mdf.py" project-rules --repo "$REPO_ROOT" --stage <de
 | audit、context | 原命令外层输出和 result 文件的仓外绝对路径 |
 | report、receipt | 原报告和检查命令完整输出的仓外绝对路径 |
 
+仅当本区间的 design 路径改后完全还原，交接 JSON 另列 `reverted_changes`。即使 Fact 的净 patch 为空也须核对原始差异。
+
+- 独立审阅者按提交顺序逐笔给出 `path`、父提交 `left`、变更提交 `head`、`diff_sha256` 和 `evidence`。使用规范路径与完整 SHA。
+- `evidence` 写明本笔原文定位和抵消依据。主 Agent 核实独立性、抵消原因及中间变化的影响。无法排除影响时走完整轮。
+- Core 按固定 Git 端点与顺序核对每笔路径和摘要，并绑定非空依据。以下只读示例在仓库根计算每笔 patch 的 SHA-256。
+
+```sh
+PYTHONPATH="$MDF_ROOT/scripts" python3 -B - "$left" "$head" "$path" <<'PY'
+import hashlib, sys
+from pathlib import Path
+from mdf_core.reviewing.scope import selected_diff
+print(hashlib.sha256(selected_diff(Path.cwd(), sys.argv[1], sys.argv[2], [sys.argv[3]]).encode()).hexdigest())
+PY
+```
+
 首次消费处以 `design_rule_reviews` 绑定区间、原件位置与摘要，按原 head 的 Git tree 核对工作区指纹。主 Agent 核实独立性和语义。
 
 - 派发前空档绑定到普通或专用 plan。合流或 catch-up 首次消费时绑定到 review_snapshot。

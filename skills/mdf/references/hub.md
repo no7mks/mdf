@@ -76,6 +76,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 | plan_sha256、snapshot_digest | 取自 plan.json，Hub 在 owner 重算计划和快照，按授权槽注入 packet |
 | single_incremental | 与本轮计划一致。禁止自报人数、范围、规则、packet 或 patch |
 
+- 保全旧审查包后，Hub 对新完整轮和它的每层 repair 分别用本层计划摘要作为 round。
+  同一输入重试继续原任务。派发提交前发现旧包已移动或切换中时返回 stale_head，先核对当前目录和计划再续办。
 - 2A 依次用 code-review / reviewer-1 至 reviewer-S。2B 用 code-review-boundary / reviewer-(S+1)，先验收 2A。
   - 2A 的 patch_sha256 取本槽 shard_digest。dirty 交卷与 release 都要复核分层文件和 snapshot_digest。
 - 只按重算的实际计划判定隔离复领。standard 的 1+24 与 1+25 均禁止同一 Worker 从 2A 再领本轮 2B。
@@ -116,7 +118,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
   只读分片、独立 intent、PR 与联调等待、`--yolo` 不引入审批冻结。请求本身不冻结。
 - 当前 active 写入者用 `heartbeat --request-file <JSON>` 上报。JSON 含本 attempt 唯一 `id` 与 `scope`、`return_to`、`evidence`。
   新请求限 active。原 worker 在 active、pausing、paused 可重传原请求，只读返回请求 state 和当前 status，不代签停写。
-  active 或 pausing 到期优先返回 timed_out，保留首次 prior。保全旧审查包后 Hub 用新计划摘要区分 round。
+- active 或 pausing 到期优先返回 timed_out，保留首次 prior。
   每个 attempt 同时最多一条 pending。同 id 同内容回读原状态；同 id 异内容、并发第二条或重开已处理 id 均拒绝。
 - Worker 用 `heartbeat --await-decision <id> --timeout <秒>` 有界等待本轮该请求。与上报、`--paused` 互斥。
   等待不持 state.lock，不起算、不续期。调用时限先到只返回 pending。禁止 sleep 或循环查 status。

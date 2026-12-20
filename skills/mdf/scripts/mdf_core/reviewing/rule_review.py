@@ -9,7 +9,7 @@ from mdf_core.workspace.merge_policy import ancestor
 from .fact_rules import declared_rule_paths, load_rule_at_tree, manifest_at_tree, tree_entry
 from .git_evidence import changes
 from .materials import fail, tool_input
-from .scope import changed_paths
+from .scope import selected_diff
 from .worktree import git
 
 
@@ -30,22 +30,26 @@ def rule_blob(repo, ref, stage, path):
     return dict(value, oid=oid, mode=mode)
 
 
-def rule_diffs(repo, left, head):
-    """与上一份已验依据比较。途中变更逐笔保留，包括还原和目标切换。"""
+def ordinary_changes(repo, left, head):
+    """完整轮沿第一父链逐步核对。diff-tree 默认省略 merge，逐笔显式指定比较端点。"""
     if left == head:
         return []
     pairs = [(head, left)]
     if ancestor(repo, left, head):
         lines = git(repo, 'rev-list', '--reverse', '--first-parent', '--parents', head, '^' + left).stdout.splitlines()
-        if lines and lines[0].split()[1] == left:
+        if lines and lines[0].split()[1:2] == [left]:
             pairs = [line.split()[:2] for line in lines]
-    items = changes(repo, {tip for tip, _ in pairs})
+    items = changes(repo, {f'{tip} {base}' for tip, base in pairs})
+    return [(tip, base, items.get(tip, {})) for tip, base in pairs]
+
+
+def rule_diffs(repo, left, head):
+    """与上一份已验依据比较。途中变更逐笔保留，包括还原和目标切换。"""
+    if left == head:
+        return []
     old = declarations(repo, left)
     rows = []
-    for tip, base in pairs:
-        touched = items.get(tip)
-        if touched is None or len(pairs) == 1:
-            touched = changed_paths(repo, base, tip)
+    for tip, base, touched in ordinary_changes(repo, left, head):
         new = declarations(repo, tip) if '.mdf/manifest.yaml' in touched else old
         for stage in sorted(old.keys() | new.keys()):
             a, b = old.get(stage), new.get(stage)
@@ -89,11 +93,7 @@ def check_rule(repo, plan, tip, base, path, row, left, head):
 
 
 def policy_diffs(repo, left, head):
-    from .scope import selected_diff
     if left == head or not ancestor(repo, left, head):
         return []
-    lines = git(repo, 'rev-list', '--reverse', '--first-parent', '--parents', head, '^' + left).stdout.splitlines()
-    pairs = [line.split()[:2] for line in lines]
-    items = changes(repo, {tip for tip, _ in pairs})
     return [dict(left=base, head=tip, path=path, diff=selected_diff(repo, base, tip, [path]))
-            for tip, base in pairs for path in sorted(CONTRACTS.intersection(items.get(tip, {})))]
+            for tip, base, items in ordinary_changes(repo, left, head) for path in sorted(CONTRACTS.intersection(items))]

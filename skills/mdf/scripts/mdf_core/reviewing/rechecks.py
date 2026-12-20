@@ -456,10 +456,10 @@ def accept_recheck(repo, root):
 
 
 def ordinary_tail(repo, checked, head, data, plan, reviewed):
-    from .rule_review import check_rule
+    from .rule_review import check_rule, ordinary_changes
+    require(ancestor(repo, checked, head), '完整轮须覆盖末次已验端点以来的变化')
     covered = {p for slot in plan['slots'] for p in slot['paths']}
-    for tip, base in commits_between(repo, checked, head):
-        items = changes(repo, {tip}).get(tip, {})
+    for tip, base, items in ordinary_changes(repo, checked, head):
         rules = rule_paths(repo, base) | rule_paths(repo, tip)
         for path, row in sorted(items.items()):
             if (tip, path) in reviewed:

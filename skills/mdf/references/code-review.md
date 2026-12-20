@@ -350,6 +350,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 2. 运行 `review-prepare --repo . --force` 和 `review-packet --repo . --force --output-dir P/next`，用本类型完整左端点。
    不传 against、single 或 paths-file。目录占用见[修复与收口](code-review-repair.md)。
 3. 将 packet 中的 rule_diffs、policy_diffs 和生效规则交给独立 reviewer，逐笔核对旧新原文、指向、相关代码与测试。
+   - 普通完整轮沿第一父链核对差异。merge 按相对第一父提交的实际结果审查，包含侧分支带入和冲突解决的规则及配置变化。
    - 同文件兼任实现或测试等输入须验直接覆盖。contract 还须核对 contract_changes 与适用的 2B。同提交其他文件独立验覆盖。
    - 在审查材料中记差异定位、影响和结论。主 Agent 验齐旧项、失败边界、各槽回执与语义结论后才能收口。
    - uncovered 时补齐真实覆盖。无法表达时报告具体路径并保留现场，禁止删历史或单凭 force 通过。
