@@ -1,4 +1,5 @@
 """本地有账本交付的恢复入口。锁内查重并提交单个事件，审阅和等待在锁外完成。"""
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 from time import time
@@ -18,7 +19,7 @@ from .fact_rules import rule_paths_at
 from .git_evidence import changes
 from .incremental_route import old_findings
 from .materials import commits_between
-from .rechecks import is_recheck
+from .rechecks import check_ignored, is_recheck
 from .recovery_events import apply, event_key, paths, replay, strings
 from .report import require
 from .scope import changed_paths, diff
@@ -158,7 +159,8 @@ def check_staged(repo, parent, report, src, work, head):
     commits_between(repo, src['H'], head)
     combined = changed_paths(repo, left, head) | touched
     rows = measure_changes(repo, left, head, combined, dirty=True)[0]
-    allowed = related_paths(repo, parent, report, combined, exact_moves(rows)) | set(work['adopt']) | closing_paths(repo)
+    closing = closing_paths(repo)
+    allowed = related_paths(repo, parent, report, combined, exact_moves(rows)) | set(work['adopt']) | closing
     for path in set(work['adopt']) & touched:
         row = rows[path]
         require(not row['is_binary'] and all(not blob or blob['mode'] == '100644' for blob in (row['before'], row['after'])),
@@ -166,8 +168,11 @@ def check_staged(repo, parent, report, src, work, head):
     bad = {p for p in touched - allowed if not is_test_source(Path(p))} | (rule_paths_at(repo, head, required=True) & touched)
     require(not bad, f'拟提交夹带 {sorted(bad)}，请保全并隔离')
     if is_recheck(parent):
+        config = source_modules(repo, head)[0]
+        for path in sorted(touched - closing):
+            check_ignored(path, [config], work['adopt'], left=left, head=head)
         for commit, _ in commits_between(repo, left, head):
-            repeated = (set(changes(repo, {commit})[commit]) & touched) - closing_paths(repo)
+            repeated = (set(changes(repo, {commit})[commit]) & touched) - closing
             require(not repeated, f'repeated_path {commit} {sorted(repeated)}，保全草稿，在 clean H 单独交验前缀')
 
 
@@ -234,7 +239,9 @@ def transact(repo, event=None, *, now=None):
         for case in state['cases'].values():
             if case['attempts']:
                 last = case['attempts'][-1]
-                case['status'] = last.get('outcome') or ('wait_timeout' if now >= case['deadline'] else 'in_flight')
+                case['status'] = last.get('outcome', 'in_flight')
+                if now >= case['deadline'] and (last.get('timed_out') or not last.get('outcome')):
+                    case['status'] = 'wait_timeout'
         return dict(identity=delivery, head=head, dirty=layers(repo, head), **state)
     require(event['identity'] == delivery, '恢复实例不符')
     key = event_key(event)
@@ -257,11 +264,6 @@ def transact(repo, event=None, *, now=None):
         e['request'] = digest(e['input'])
     if 'message' in e:
         e['message_sha256'] = digest(e['message'])
-    if action in ('reserve', 'bind', 'check'):
-        for case in state['cases'].values():
-            last = (case['attempts'] or [{}])[-1]
-            if case['input']['stage'] == e['stage']:
-                require(not last or last.get('outcome'), '先确认原尝试停写，核对等待余额')
     if action == 'attempt':
         require(not any(a['stage'] == e['stage'] for a in state['active'].values()), '先结算在途预留')
     apply(state, e)
@@ -269,12 +271,14 @@ def transact(repo, event=None, *, now=None):
     if 'request' in e:
         case = state['cases'][e['request']]
         result.update(request=e['request'], deadline=case['deadline'])
+        if action in ('result', 'correct') and case['attempts'][-1].get('timed_out'):
+            result['status'] = 'wait_timeout'
         if action in ('attempt', 'reserve', 'allow', 'look') and 'input' not in e:
             parent, report = confirm(repo, data, case)
         if action == 'reserve':
-            from .local_context import related_paths
+            from .local_context import closing_paths, related_paths
             draft = case['input']['draft']
-            allowed = related_paths(repo, parent, report, draft, {}) | set(e['adopt'])
+            allowed = related_paths(repo, parent, report, draft, {}) | set(e['adopt']) | closing_paths(repo)
             for name, layer in draft.items():
                 require(name in allowed or is_test_source(Path(name)), f'无关 dirty {name} {layer}，保全并隔离')
                 strings(e['adopt_draft'], name)
@@ -309,7 +313,7 @@ def command_recovery(args):
     require_git_root(repo)
     event = read_json(Path(args.event_file)) if args.event_file else None
     try:
-        with finish_lock(repo):
+        with finish_lock(repo) if event is not None else nullcontext():
             result = transact(repo, event)
     except (KeyError, TypeError, ValueError, AttributeError) as exc:
         raise MDFError(f'恢复记录缺项或格式错误 {exc}', code='invalid_delivery') from exc

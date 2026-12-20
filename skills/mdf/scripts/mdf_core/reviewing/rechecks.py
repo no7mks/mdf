@@ -81,6 +81,12 @@ def last_parent(repo, data, pointer, *, archived=False):
                 origin_last_plan_sha256=pointer['last_plan_sha256'])
 
 
+def check_ignored(path, configs, supplemental, *, left, head, commit=None):
+    if path not in supplemental and any(config.is_ignored(path) for config in configs):
+        fail('Recheck 路径命中 ignore', left=left, head=head, commit=commit, path=path, reason='ignored',
+             next_action='保全现场，核对本窗补审绑定或回原审查入口')
+
+
 def window_rows(repo, left, head, data, supplemental=()):
     from .prepare import rule_changes
     rows, seen = [], {}
@@ -101,9 +107,7 @@ def window_rows(repo, left, head, data, supplemental=()):
                 fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='repeated_path',
                      next_action=f'与 {seen[path]} 重复，保留现场并从上次独立验收窗续办')
             seen[path] = tip
-            if path not in supplemental and any(config.is_ignored(path) for config in configs):
-                fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='ignored',
-                     next_action='未覆盖路径须纳入专用 Recheck，不得跳过')
+            check_ignored(path, configs, supplemental, left=left, head=head, commit=tip)
             if row['binary'] or {row['old'], row['new']} - {'000000', '100644'}:
                 fail('材料区间含二进制或特殊类型', left=left, head=head, commit=tip, path=path, reason='mode',
                      next_action='无自动衔接入口，停止并保留现场')

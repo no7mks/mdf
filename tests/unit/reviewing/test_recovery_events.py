@@ -181,3 +181,54 @@ def test_hub_and_session_reservations():
     apply(state, settlement)
     assert state['sessions']['one'] == 12
     reserve(state, 2, session='two', task_id='h', attempt=2)
+
+
+@pytest.mark.parametrize('outcome,decision', [('reviewed', 'reject'), ('reviewed', 'necessary'),
+                                              ('malformed', 'necessary'), ('transient', None)])
+def test_expired_result_is_evidence_only(outcome, decision):
+    state = opened(used=7)
+    attempt = case(state)
+    key = attempt['request']
+    result = receipt(attempt, decision, time=10, outcome=outcome)
+    if outcome == 'transient':
+        result.update(opinions={}, reason='disconnect', no_conclusion=True, response=None)
+    for wrong in (dict(stopped=False), dict(reviewer='other'), dict(attempt=2)):
+        with pytest.raises(MDFError):
+            apply(deepcopy(state), dict(result, **wrong))
+    apply(state, result)
+    current = state['cases'][key]
+    last, = current['attempts']
+    assert last['outcome'] == outcome and last['timed_out'] and current['deadline'] == 10
+    if decision:
+        assert last['opinions'][B]['decision'] == decision
+    if outcome == 'malformed':
+        apply(state, dict(result, action='correct', outcome='reviewed', time=11))
+    with pytest.raises(MDFError, match='wait_timeout'):
+        reserve(deepcopy(state), request=key, adopt={B: '已采纳'})
+    retry = dict(attempt, number=2, attempt=2, time=11)
+    with pytest.raises(MDFError, match='wait_timeout'):
+        apply(deepcopy(state), retry)
+    extend = event('extend', request=key, time=11, deadline=15, message='明确续等')
+    if outcome == 'transient':
+        apply(state, extend)
+        apply(state, retry)
+        apply(state, receipt(retry, time=12))
+        reserve(state, request=key, adopt={B: '仅用第二次及时结论'})
+    else:
+        with pytest.raises(MDFError):
+            apply(state, extend)
+    assert state['budgets']['code-review']['used'] == 7
+
+
+def test_complete_waits_for_stopped_attempt():
+    state = opened()
+    attempt = case(state)
+    other = dict(event('open'), stage='verify', session='one', session_used=9, used=0, signature='v', same_failure=0, sources='日志')
+    apply(state, other)
+    apply(state, event('complete', stage='verify'))
+    for now in (2, 10):
+        with pytest.raises(MDFError, match='停写'):
+            apply(state, event('complete', time=now))
+    apply(state, receipt(attempt, 'reject', time=11))
+    apply(state, event('complete', time=12))
+    assert state['budgets']['code-review']['complete']

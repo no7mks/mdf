@@ -69,10 +69,9 @@ def decisions(case, e):
         case['deadline'] = number(e['deadline'], 'deadline', e['time'] + 1)
         return
     require(case['deadline'] is not None, '缺少原尝试')
-    if action != 'correct':
-        require(e['time'] < case['deadline'], 'wait_timeout，先查原任务并核实续等授权')
     strings(e, 'reviewer')
     if action == 'attempt':
+        require(e['time'] < case['deadline'], 'wait_timeout，先查原任务并核实续等授权')
         require(set(case['look']) == set(case['input']['paths']), '缺少补审许可')
         require(e['reviewer'] not in (case['input']['owner'], case['input']['fixer']), '补审须独立')
         require(e['number'] == len(attempts) + 1 <= 2 and (not last or last.get('outcome') == 'transient'),
@@ -107,6 +106,9 @@ def decisions(case, e):
                 strings(item, 'basis')
             require(item['decision'] in ('necessary', 'reject', 'insufficient'), '路径结论无效')
         last['opinions'] = opinions
+    # 到期后只补记原结论和停写证据。格式补正不能改变首次交卷是否超时。
+    if action == 'result' and e['time'] >= case['deadline']:
+        last['timed_out'] = True
     last.update(outcome=outcome, ended=e['time'])
 
 
@@ -134,6 +136,10 @@ def apply(state, e):
     budget = state['budgets'].get(stage)
     if action in ('raise', 'baseline', 'reserve', 'complete'):
         require(budget and not budget.get('complete'), '须先核对该阶段期初记录或阶段已结束')
+    if action in ('reserve', 'bind', 'check', 'complete'):
+        for case in state['cases'].values():
+            if case['input']['stage'] == stage and case['attempts']:
+                require(case['attempts'][-1].get('outcome'), '先确认原尝试停写，核对等待余额')
     if action == 'raise':
         budget['limit'] = number(e['limit'], 'limit', budget['limit'] + 1)
     elif action == 'baseline':
@@ -155,6 +161,7 @@ def apply(state, e):
             run = case['input']['run']
             require(run not in state['bindings'], '同一父轮不可另绑终点')
             last = (case['attempts'] or [{}])[-1]
+            require(not last.get('timed_out'), 'wait_timeout，超时补记的结论不能准修')
             require(last.get('outcome') == 'reviewed', '尚无合格独立结论')
             require(isinstance(e['adopt'], dict) and e['adopt'], '缺少采纳依据')
             for path, reason in e['adopt'].items():
@@ -179,6 +186,7 @@ def apply(state, e):
                 budget['same_failure'] = 0
             del state['active'][e['work']]
         else:
+            require('request' in work, '该预留未绑定补审请求，无需 check/bind，请按原范围结算')
             case = state['cases'][work['request']]
             run = case['input']['run']
             require(run not in state['bindings'], '同一父轮不可另绑终点')

@@ -363,7 +363,8 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
             bad = unrelated.intersection(names)
             require(not bad, f'修复窗夹带未审改动 {left}..{tip} {commit} {sorted(bad)}，请回原入口')
         # 在途前缀可先提交相关测试或收口材料，完整窗口仍须命中相关路径。
-        require(prefix or items & related, '修复窗缺少对应 finding')
+        require(prefix or items & related,
+                f'修复窗缺少对应 finding {left}..{tip} {sorted(items)}，请核对原范围和本窗补审绑定')
         require(not unrelated, f'修复窗存在无关改动 {sorted(unrelated)}')
 
     if extra or prefix or is_recheck(record) or record.get('review_snapshot') or record.get('integration_repair'):

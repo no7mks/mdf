@@ -10,8 +10,9 @@
 本节限有账本的 owner worktree。在原 `$mdf deliver` 或 `$mdf next` 续办，保留目标、until/yolo、调用方和返回点。
 
 1. 核对 Git、objectives、摘要、会话、报告与 Hub task/attempt。确认原槽停写，先结清已发生的返工与在途预留。
-2. 运行 `review-recovery --repo <repo>`，展示交付身份、实际阶段、直接父目录及 HEAD P、当前 HEAD H、各层草稿与归属。
-   列出触线原因、实耗、原件缺口、下一步和原恢复命令。不要重领已释放的槽或要求成功 Record。
+2. 用 `review-recovery --repo <repo>` 只读查询交付身份、当前 HEAD H、各层草稿和已有事件的状态。查询不占用 finish_lock。
+   主 Agent 对照原件汇总实际阶段、直接父目录及 HEAD P、草稿归属、触线原因、实耗、缺口、下一步和原恢复命令。
+   不要重领已释放的槽或要求成功 Record。
 3. 由主 Agent 核实 Owner 原话和指代。调额、只读补审、准修可分开、合并或任意顺序决定。已有明确条件满足就执行。
    `--yolo` 不解限。当次跳过不产生通过证据或持续许可。
 4. 用 `review-recovery --repo <repo> --event-file <仓外 JSON 文件>` 逐项登记。每次响应核对 ok 和 result。
@@ -32,7 +33,7 @@
 | raise | `limit` 为严格提高的整数总上限。8/8 提至 20 后仍为 8/20。 |
 | reserve | 按实际阶段传 `session, signature, work`。每个可能计费的槽先互斥预留一轮。Hub 另传 `task_id, attempt`。 |
 | settle | 同一 `work` 和适用的 Hub 身份。`result` 为 failed、passed 或 stopped。确认停写才收回。 |
-| complete | 阶段已实际结束且无预留时登记，后续不得使用该调额。 |
+| complete | 阶段已实际结束、预留已结清且本阶段只读尝试均已停写结算时登记，后续不得使用该调额。 |
 
 - 只在完整复验或复审失败、应计的重跑或打回时按同一返工计一次。局测、核对、等待和审批不计。沿用[原限制](deliver-policy.md#返工预算)。
 - 预留占满等结算，实耗触线停写。同会话含 compaction 不重置，新会话仅跨阶段从 0 起。不按入口、槽位或窗口换会话。
@@ -59,17 +60,21 @@
 - 有可辨意见的格式错误填 malformed，保留 opinions。仅本人可用 `correct` 按原意补正为 reviewed。
   否决、缺证或格式异常不得换请求刷结论。新实质证据另核授权。
 - 等待耗尽按 wait_timeout 挂起。仅另获适用续等授权时用 `extend` 传 request 与新 deadline，尝试数不变。
-  写任务审批暂停不为只读任务续时。等待和独立审查期间不持锁。
+  原尝试在截止时刻或之后补交 result，仍须核实身份、停写与释放。保留否决、故障和原响应，检查返回的 `status: wait_timeout`。
+  迟到的支持及其格式补正不能用于准修、续等或重试。写任务审批暂停不为只读任务续时。等待和独立审查期间不持锁。
 
 ### 仅本窗准修与复核
 
 1. 原读取者释放后，reserve 另带 request 和 `adopt`（精确路径到采纳依据），仅取准修、独立支持与采纳的交集。
-   有草稿时另传 `adopt_draft` 逐路径说明采纳内容。核对快照未漂移后才续改。用未应用修复的输入证明修前失败。
+   有草稿时另传 `adopt_draft` 逐路径说明采纳内容，包括本次交付的 objectives.md 和 code-review.md。
+   核对快照未漂移后才续改。用未应用修复的输入证明修前失败。
 2. 按下文完成正式回归。提交前核对 P..H 与拟提交的合并范围。每次提交前暂存后用 `check` 传 work，核对路径及重复提交。
+   Verify Recheck 中命中 ignore 的测试也须有本窗准修、独立支持与采纳。
    保留提交前摘要。暂存内容变更时以新 source_ref 重核。每次实际提交必须匹配对应父端的末次核对。
    实际 clean R 用 `bind` 传 work 再验 P..H..R。中断重放同一终点。规则变化回适用入口，不当材料或准修例外。
 3. 从直接父执行 `review-packet --against P --single-incremental --output-dir <父目录>/repair`，另传 --repo。
-   实际变化的获准路径即使命中 ignore 或在 sourceset 外也须实审。未变化的许可不能作证，不要求制造原文件的 diff。
+   普通预留不使用 check 或 bind。仅调额时，派发前由主 Agent 依原 finding 和失败边核对范围。
+   packet 生成成功不证明修改获准，验收会复核。实际变化的获准路径即使命中 ignore 或在 sourceset 外也须实审。未变化的许可不能作证，不要求制造原文件的 diff。
 4. 每个旧 ID 仅复核一次。原 boundary finding 仍归 2B。只改 B 时可用真实 B:line 说明如何关闭 untouched_path 的旧项。
    有分类时必须引用 changed。复开保留原 ID、级别与证据，不得通过。
 5. 主 Agent 对照原 finding、边界与复现核实消费者、事件顺序和回归。2A 已核清给定位，不额外强制 2B。

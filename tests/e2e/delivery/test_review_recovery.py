@@ -6,9 +6,11 @@ import subprocess
 
 import pytest
 
-from mdf_core.reviewing.recovery import journal
+from mdf_core.lifecycle.pull_finish import finish_lock
+from mdf_core.reviewing.recovery import journal, transact
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
+from support_github_flow import error_of
 from test_incremental_plan import started
 from test_review_integration import consolidate, incoming, integrate, prepare, respond, verify
 from test_review_recheck import answer, boundary, finish, packet, read, record, reviewed, save, sha
@@ -99,7 +101,7 @@ def root(exe, tmp, stage, b=B, ignored=False):
     return repo, run
 
 
-def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False):
+def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=()):
     base = site(exe, repo, tmp, stage)
 
     def send(action, reject=False, **fields):
@@ -119,8 +121,9 @@ def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False):
         log.write_text('FAIL rollback: consumer reloaded')
     evidence = dict(steps='订阅后回滚', command='python -B -c ' + repr(PROBE), expected='不重载', actual='重载',
                     log_sha256=sha256(log.read_bytes()).hexdigest(), log_ref=str(log))
+    drafts = [b] if draft else drafts
     bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', evidence=evidence,
-                  paths=[b, C], draft_sources={b: '原作者草稿'} if draft else {})
+                  paths=[b, C], draft_sources={name: '原作者草稿' for name in drafts})
     decision = dict(message='仅补审', paths=[b, C], bundle=bundle)
     request = send('look', **decision)['request']
     assert send('look', **decision)['request'] == request
@@ -132,11 +135,13 @@ def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False):
                   opinions={b: dict(decision='necessary', basis=b + ':1'), C: dict(decision='reject', basis='无交互')})
     send('result', **result)
     work = dict(request=request, session='one', work='fix', signature='rollback', adopt={b: '回滚后消费者误重载'},
-                adopt_draft={b: '采用原草稿'} if draft else {})
+                adopt_draft={name: '采用原草稿' for name in drafts})
     assert 'rework_stage_budget' in send('reserve', reject=True, **work)
     budget = send('raise', message='总上限二十', limit=20)['budget']
     assert (budget['used'], budget['limit']) == (8, 20)
     send('reserve', reject=True, **dict(work, adopt={C: '同目录'}))
+    if drafts:
+        send('reserve', reject=True, **dict(work, adopt_draft={}))
     if draft:
         (repo / C).write_text('unrelated')
         assert '漂移' in send('reserve', reject=True, **work)
@@ -432,3 +437,129 @@ class Delivery(unittest.TestCase):
     receipt['checks'][0]['evidence'] = b + ':1'
     save(child / 'reports/boundary.json', receipt)
     assert payload(record(exe, repo, run))['result']['recorded']
+
+
+def test_declared_closing_drafts(python_exe, tmp_path):
+    exe = python_exe
+    repo, run = root(exe, tmp_path, 'code-review')
+    finding = old_receipts(exe, repo, run, B)
+    names = [f'changes/unreleased/service-health/{name}.md' for name in ('objectives', 'code-review')]
+    for name in names:
+        with (repo / name).open('a') as stream:
+            stream.write('\n进度备注\n')
+    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, drafts=names)
+    (repo / B).write_text('fixed\n')
+    git(repo, 'add', B, *names)
+    send('check', work='fix')
+    commit(repo)
+    base['head'] = sha(repo)
+    send('bind', work='fix')
+
+
+def test_check_rejects_unapproved_ignored_test_before_commit(python_exe, tmp_path):
+    exe = python_exe
+    ignored = 'src/test_ign.py'
+    repo, run = root(exe, tmp_path, 'verify', 'src/test_*.py', ignored=True)
+    approved = 'src/test_consumer.py'
+    finding = old_receipts(exe, repo, run, approved)
+    send, base = supplement(exe, repo, tmp_path, run, 'verify', finding, approved)
+    normal = 'src/service_test.py'
+    for name in (approved, ignored, normal):
+        (repo / name).write_text('test = True\n')
+    git(repo, 'add', approved, ignored, normal)
+    path = journal(repo, base['identity'])
+    before = path.read_bytes()
+    check = dict(base, action='check', source_ref='check', work='fix')
+    reason = error_of(recover(exe, repo, tmp_path, check))['details']
+    assert reason['reason'] == 'ignored' and reason['path'] == ignored
+    assert path.read_bytes() == before and sha(repo) == base['head']
+    git(repo, 'rm', '--cached', ignored)
+    (repo / ignored).rename(tmp_path / 'kept.py')
+    send('check', work='fix')
+    commit(repo)
+    base['head'] = sha(repo)
+    send('bind', work='fix')
+
+
+def test_status_during_finish_lock(python_exe, tmp_path):
+    exe = python_exe
+    _, repo, _ = started(exe, tmp_path)
+    base = site(exe, repo, tmp_path)
+    e = dict(base, action='open', source_ref='summary', used=8, session='one', session_used=9,
+             signature='rollback', same_failure=3, sources='摘要及日志')
+    payload(recover(exe, repo, tmp_path, e))
+    path = journal(repo, base['identity'])
+    before = path.read_bytes()
+    with finish_lock(repo):
+        assert site(exe, repo, tmp_path) == base
+        change = dict(base, action='raise', limit=20, message='总额二十', source_ref='owner')
+        assert error_of(recover(exe, repo, tmp_path, change))['error'] == 'finish_busy'
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('action', ['check', 'bind'])
+def test_plain_work_diagnostic(python_exe, tmp_path, action):
+    exe = python_exe
+    _, repo, _ = started(exe, tmp_path)
+    base = site(exe, repo, tmp_path)
+    opened = dict(base, action='open', source_ref='summary', used=7, session='one', session_used=9,
+                  signature='rollback', same_failure=3, sources='摘要及日志')
+    payload(recover(exe, repo, tmp_path, opened))
+    slot = dict(base, action='reserve', work='fix', session='one', signature='rollback', source_ref='slot')
+    payload(recover(exe, repo, tmp_path, slot))
+    result = recover(exe, repo, tmp_path, dict(base, action=action, work='fix', source_ref=action))
+    assert '未绑定补审请求' in error_of(result)['message']
+    payload(recover(exe, repo, tmp_path, dict(base, action='settle', work='fix', source_ref='done', result='passed')))
+
+
+def test_raise_does_not_authorize_unrelated_repair(python_exe, tmp_path):
+    exe = python_exe
+    repo, run = root(exe, tmp_path, 'code-review')
+    old_receipts(exe, repo, run, B)
+    base = site(exe, repo, tmp_path)
+    opened = dict(base, action='open', source_ref='summary', used=8, session='one', session_used=9,
+                  signature='rollback', same_failure=3, sources='摘要及日志')
+    payload(recover(exe, repo, tmp_path, opened))
+    payload(recover(exe, repo, tmp_path, dict(base, action='raise', source_ref='owner', message='调额', limit=20)))
+    (repo / B).write_text('unauthorized\n')
+    commit(repo)
+    child = run / 'repair'
+    payload(packet(exe, repo, child, '--single-incremental', '--against', base['head']))
+    repair_receipts(exe, repo, child, B, 'r1-r1-f1')
+    message = error_of(record(exe, repo, run))['message']
+    assert '缺少对应 finding' in message and B in message and '补审' in message
+
+
+def test_expired_receipt_replay_preserves_timeout(python_exe, tmp_path):
+    exe = python_exe
+    repo, run = root(exe, tmp_path, 'code-review')
+    finding = old_receipts(exe, repo, run, B)
+    base = site(exe, repo, tmp_path)
+
+    def submit(action, **fields):
+        return recover(exe, repo, tmp_path, dict(base, action=action, source_ref=action, **fields))
+
+    payload(submit('open', used=7, session='one', session_used=9, signature='rollback', same_failure=3, sources='摘要及日志'))
+    evidence = dict(steps='回滚', expected='不重载', actual='误重载', command='check',
+                    log_ref='trace:event', log_sha256=sha256(b'failure').hexdigest())
+    bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', paths=[B], evidence=evidence)
+    request = payload(submit('look', message='补审', paths=[B], bundle=bundle))['result']['request']
+    payload(submit('allow', request=request, message='准修', paths=[B]))
+    task = dict(request=request, number=1, reviewer='peer', task_id='readonly', attempt=1)
+    with finish_lock(repo):
+        transact(repo, dict(base, **task, action='attempt', source_ref='attempt', deadline=10), now=1)
+    assert '停写' in error_of(submit('complete'))['message']
+    result = dict(task, stopped=True, status_ref='原槽已释放', response='支持 B', outcome='reviewed',
+                  opinions={B: dict(decision='necessary', basis=B + ':1')})
+    late = payload(submit('result', **result))['result']
+    assert late['status'] == 'wait_timeout' and late['deadline'] == 10
+    assert 'wait_timeout' in error_of(submit('reserve', work='fix', session='one', signature='rollback',
+                                            request=request, adopt={B: '采纳'}))['message']
+    assert submit('extend', request=request, message='继续', deadline=int(time()) + 100).returncode
+    status = payload(recover(exe, repo, tmp_path))['result']
+    assert status['cases'][request]['status'] == 'wait_timeout'
+    assert status['cases'][request]['attempts'][0]['opinions'] == result['opinions']
+    payload(submit('complete'))
+    path = journal(repo, base['identity'])
+    before = path.read_bytes()
+    assert payload(submit('result', **result))['result'] == late and path.read_bytes() == before
