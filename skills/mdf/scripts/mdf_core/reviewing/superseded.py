@@ -55,7 +55,11 @@ def freeze(state):
     files = observed(root)
     require(state.get('observed') and all(files.get(k) == v for k, v in state.pop('observed').items()), '已检查的合流记录丢失或被修改')
     require(state.pop('checked_review', None) == files.get('verification.json'), '被替换轮的验收记录不符')
-    return dict(link, evidence_sha256=digest(files), reports_stamp=state.pop('reports_stamp'))
+    snap = state.get('review_snapshot') or {}
+    return dict(link, evidence_sha256=digest(files), reports_stamp=state.pop('reports_stamp'),
+                snapshot_sha256=state.get('snapshot_sha256'),
+                review_rechecks_sha256=snap.get('review_rechecks_sha256'),
+                material_proofs_sha256=digest(snap.get('material_proofs') or []))
 
 
 def partial_boundary(ctx, root, batch, expected):
@@ -84,12 +88,19 @@ def recover(repo, root, last, link):
     """重放原始父链。未获验收的本轮只能提供线索，不能关闭旧项或证明覆盖。"""
     from .local_context import boundary_input, prepare_run, validate_repair
     require(digest(observed(root)) == link['evidence_sha256'], '被替换轮次的回执或历史发生变化')
+    saved = read_json(root / 'plan.json')
+    snap = saved.get('review_snapshot') or {}
+    require(link.get('snapshot_sha256') == digest(snap) and link.get('review_rechecks_sha256') == snap.get('review_rechecks_sha256')
+            and link.get('material_proofs_sha256') == digest(snap.get('material_proofs') or []), '被替换轮父证据不符')
     if (root / 'verification.json').exists():
         from .history import verification_result
         from .local_context import verify_run
         checked = read_json(root / 'verification.json')
         if checked['review_head'] == read_json(last / 'plan.json')['head']:
-            require(checked == verification_result(root, checked['checked_head']), '前轮验收记录不符')
+            expected = verification_result(root, checked['checked_head'])
+            if 'material_proofs' in checked:
+                expected['material_proofs'] = checked['material_proofs']
+            require(checked == expected, '前轮验收记录不符')
             record, prior = verify_run(repo, last, historical=True)
             return record, retain_assigned(record['plan'], prior)
     saved = read_json(last / 'plan.json')

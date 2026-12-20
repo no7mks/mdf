@@ -136,6 +136,9 @@
 - 语义审查由 Agent 负责；CLI 不推理各份结论。
 - 首轮未写清已采纳/未解决问题清单时，第二轮不得增量，停止并要求补记录。
 - 主链 verify 修绿改了代码：内部委托本 intent 做单人增量审查，完成后返回 verify；范围与复跑规则见 verify。
+  本地有账本交付的该轮是 Verify Recheck：repair 沿用 `--single-incremental --against <直接父 HEAD>`，从已验证父计划继承 purpose。
+  创建新的非历史 repair 前须先验齐父轮 2A、全部必需 2B 页及其回执，并生成缺少的 `reports/boundary.json`。
+  仅允许收口材料 `code-review.md`、`objectives.md` 随修复提交；其他报告含 `verification-report.md` 留到该 Recheck 验收后另交。
 - 勾选后又改实现/测试/验证配置：终稿作废，重新进入本 intent（增量或首轮），再出新终稿。
 
 close-out 核对：

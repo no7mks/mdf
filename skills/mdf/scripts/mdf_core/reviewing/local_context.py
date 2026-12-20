@@ -112,7 +112,17 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         active = attempt.active(repo, data) if frozen is not None and not historical else None
         snap = saved.get('review_snapshot') if historical else active[1]['review_snapshot'] if active else None
         if data and not snap and root.name != 'repair' and (not request['against'] or request['single'] or root.name == 'next'):
-            anchor = saved['parent'] if historical else history.instance_pointer(repo, data)
+            if saved:
+                anchor = saved['parent']
+            else:
+                pointer = history.instance_pointer(repo, data)
+                from .rechecks import last_parent
+                anchor = last_parent(repo, data, pointer) if pointer else None
+        if request.get('verify_recheck') and not historical and not saved:
+            from .rechecks import guard_dispatch
+            guard = guard_dispatch(repo, root, request, data)
+            request = dict(request, purpose='verify_recheck', identity=delivery, left=guard['left'],
+                           head=guard['head'], parent_sha256=guard['parent_sha256'])
         if snap:
             left = snap['base']
             anchor = saved['parent'] if historical else history.predecessor(repo, data, left)
@@ -120,7 +130,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 require(ancestor(repo, read_json(Path(anchor['last']) / 'plan.json')['head'], snap['head']), '被替换轮次不在本次历史中')
             if anchor:
                 require(root.name == 'next', '须从上轮已验目录的 next 派发')
-                parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data)
+                proofs = (snap or {}).get('material_proofs')
+                parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs)
                 extra = dict(previous=prior, prior_plan=parent['plan'], history_verified=verified)
             else:
                 require(root.name not in ('repair', 'next'), '缺少必需父轮')
@@ -128,20 +139,40 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         elif anchor:
             require(root.name == 'next', '须从本实例上轮已验目录的 next 派发')
             left = request['against'] or anchor['head']
-            parent, prior, _ = history.verify_parent(repo, root.parent, anchor, left, data)
+            proofs = (saved.get('review_snapshot') or {}).get('material_proofs') if historical else None
+            parent, prior, _ = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs)
             extra = dict(previous=prior, prior_plan=parent['plan'])
         elif root.name in ('repair', 'next'):
-            parent, prior = verify_run(repo, root.parent, historical=True)
+            parent_saved = read_json(root.parent / 'plan.json')
+            from .rechecks import is_recheck
+            recheck_chain = is_recheck(parent_saved)
+            if root.name == 'repair' and recheck_chain and not historical and not saved:
+                parent, prior = verify_run(repo, root.parent, historical=True, aggregate=True)
+            else:
+                parent, prior = verify_run(repo, root.parent, historical=True, aggregate=False)
             if root.name == 'repair':
                 require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
+                if recheck_chain:
+                    owner = root.parent
+                    while owner.name == 'repair':
+                        owner = owner.parent
+                    initial = read_json(owner / 'plan.json')
+                    request = dict(request, purpose='verify_recheck', identity=initial['request'].get('identity') or delivery,
+                                   parent_sha256=initial['plan'].get('recheck', {}).get('parent_sha256'))
             else:
                 from mdf_core.workspace.clear_commits import load
                 base = saved['prior_clear'] if historical else load(repo, 'code_review')
                 left = request['against'] or base
                 require(left and (parent['head'] == left or closing_only(repo, parent['head'], left)), '历史报告未覆盖本轮左端点')
-            extra = dict(previous=prior, prior_plan=parent['plan'])
+            extra.update(previous=prior, prior_plan=parent['plan'])
         ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None)
+        if data and not snap and anchor and anchor.get('rechecks') and not request.get('against') and not request.get('single'):
+            from .rechecks import ordinary_tail, parent_checked
+            pointer = history.instance_pointer(repo, data)
+            covered = {path for slot in ctx['review_plan']['slots'] for path in slot['paths']}
+            ordinary_tail(repo, parent_checked(anchor, pointer), ctx['review_head'], data, covered,
+                          rules_changed=ctx['rules_changed'])
         if root.name == 'repair':
             ctx['repair_parent'] = parent
             if not historical:
@@ -300,6 +331,19 @@ def validate_repair(repo, record, report, repair):
     if record.get('review_snapshot') or record.get('integration_repair'):
         require(touched_all <= allowed | closing_paths(repo), '修复窗夹带未审改动')
     require(touched <= allowed | closing_paths(repo), '修复窗存在无关改动')
+    from .rechecks import is_recheck, window_rows
+    if is_recheck(record) or (record.get('plan') or {}).get('purpose') == 'verify_recheck':
+        from mdf_core.lifecycle.delivery_state import locate
+        from .git_evidence import changes, reachable
+        data = locate(repo)[1]
+        window_rows(repo, left, tip, data)
+        commits = reachable(repo, tip, '^' + left)
+        touched_all = {p for items in changes(repo, commits).values() for p in items}
+        related = repair_paths(record['plan'], report, touched_all, repair['plan']['exact_moves'])
+        allowed = related | {p for p in touched_all if is_test_source(Path(p))}
+        require(touched_all & related, '修复窗缺少对应 finding')
+        require(touched_all <= allowed | closing_paths(repo), '修复窗存在无关改动')
+        require(not any(path.endswith('verification-report.md') for path in touched_all), '修复窗夹带未审改动')
 
 
 def coverage_gate(repo, left, head, pointer, run_dir):
@@ -307,7 +351,10 @@ def coverage_gate(repo, left, head, pointer, run_dir):
         return 'run_dir_required'
     root = destination(repo, run_dir)
     saved = read_json(root / 'plan.json')
-    require(saved['parent'] == pointer, '完整交付父轮已变化或断链')
+    from .rechecks import last_parent
+    data = delivery_of(repo)
+    expected = last_parent(repo, data, pointer) if pointer and data else pointer
+    require(saved['parent'] == expected, '完整交付父轮已变化或断链')
     record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=True)
     request = record['request']
     require(record['left'] == left, '左端点已变化')
@@ -332,6 +379,8 @@ def coverage_gate(repo, left, head, pointer, run_dir):
 def publish_shards(repo, root, ctx, record, pending):
     from tempfile import TemporaryDirectory
     from mdf_core.lifecycle.delivery_state import write_json
+    from .rechecks import protect_write
+    protect_write(root)
     slots = {f"shard-{slot['slot_id']}.json": slot for slot in record['plan']['slots']}
     if pending:
         path, state = pending
@@ -387,9 +436,20 @@ def command_packet(args):
     reports = root / 'reports'
     require(not reports.is_symlink(), '回执目录不得为 symlink')
     result = dict(output_dir=str(root), stage=args.stage)
+    from .rechecks import is_recheck, protect_write
+    if args.stage == 'recheck':
+        require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
+                         args.single_incremental, args.paths_file, getattr(args, 'verify_recheck', False))),
+                'stage recheck 只接受这次 Recheck 根')
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        from .rechecks import accept_recheck
+        with finish_lock(repo):
+            result = accept_recheck(repo, root)
+        return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'verify':
         require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
-                         args.single_incremental, args.paths_file)), 'verify 只接受本地合流目录')
+                         args.single_incremental, args.paths_file, getattr(args, 'verify_recheck', False))),
+                'verify 只接受本地合流目录')
         from mdf_core.lifecycle.pull_finish import finish_lock
         with finish_lock(repo):
             result = history.verify_integration(repo, root, sha(repo, 'HEAD'))
@@ -399,7 +459,8 @@ def command_packet(args):
         request = options(args)
         path = str(Path(args.context_file).resolve()) if args.context_file else None
         require(not path or not any(v is not None and v is not False for v in request.values()), 'context-file 不接受覆盖参数')
-        with finish_lock(repo) if request['frozen'] is not None or (root.name == 'repair' and not path) else nullcontext():
+        locked = request['frozen'] is not None or (root.name == 'repair' and not path) or request.get('verify_recheck')
+        with finish_lock(repo) if locked else nullcontext():
             pending = attempt.active(repo, delivery_of(repo)) if request['frozen'] is not None else None
             ctx, record = prepare_run(repo, root, request, path)
             files = publish_shards(repo, root, ctx, record, pending)
@@ -409,7 +470,9 @@ def command_packet(args):
         return emit(dict(ok=True, operation='review-packet', result=result))
     saved = read_json(root / 'plan.json')
     from mdf_core.lifecycle.pull_finish import finish_lock
-    with finish_lock(repo) if saved.get('review_snapshot') or saved.get('integration_repair') else nullcontext():
+    protect_write(root)
+    locked = saved.get('review_snapshot') or saved.get('integration_repair') or is_recheck(saved)
+    with finish_lock(repo) if locked else nullcontext():
         if args.context_file:
             require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
         destination(repo, root, readonly=bool(saved['context_file']))

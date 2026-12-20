@@ -39,6 +39,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 - 入口在 pending 固定本次目标、合流双亲、交付身份和 refs。预览不能直接派工。
 - 按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。已绑定 run 在 --complete 前须复核 verification.json 和当前 HEAD。
   - 即使没有 reference、没有 2B 或历史未验证也须复核。仅从未绑定的轮次保留原人工确认。目标再次前进时先合回并补检。
+  - 首次 freeze 固定完整根、已验 Recheck 链与材料证明。合流包从末次已验目录的空 next 派发，范围仍为冻结的 C..D。
+  - 父链缺证即停止。已绑定或 superseded 不得退成人工或未绑定完成。
 - incr-cr 将 plan.review 原样传给[分片规划](code-review-sharding.md)的 `--paths-file`，审查本轮改动与冲突修复，复核未解决项。
   主 Agent 汇总并复核修复，按 [code-review](code-review.md) 的增量规则追加结论。
 - verify smart 按 verify.paths 与 modules 选择目标用例；命令明确传入 `--test`。

@@ -13,8 +13,10 @@ from .incremental_route import old_findings
 IDENTITY = ('source', 'delivery_base', 'review_base', 'review_head', 'policy_ref', 'rules_sha256', 'context_sha256')
 
 
-def require(condition, message, path="$"):
+def require(condition, message, path="$", *, details=None):
     if not condition:
+        if details is not None:
+            raise MDFError(message, code="invalid_review_report", details=details)
         fail(path, message)
 
 

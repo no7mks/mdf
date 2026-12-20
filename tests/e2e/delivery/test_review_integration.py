@@ -227,8 +227,7 @@ def test_repair_next_chain_and_material_tail(python_exe, tmp_path, manual):
     if not manual:
         (tmp_path / 'full/next/reports/r1.json').unlink()
         incoming(other, 1, 1, suffix='more')
-        _, opts = integrate(exe, repo, tmp_path)
-        assert packet(exe, repo, root / 'next', *opts).returncode
+        assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
 
 
 def test_strict_snapshot_and_index(python_exe, tmp_path):
@@ -345,7 +344,14 @@ def test_material_gap_rejects_transient_change(python_exe, tmp_path, path):
     git(repo, 'revert', '--no-edit', 'HEAD')
     consolidate(repo)
     incoming(other, 1, 1)
-    _, opts = integrate(exe, repo, tmp_path)
+    integrated = mdf(exe, 'incremental-integration', '--repo', str(repo))
+    if integrated.returncode:
+        assert not read(target_integration.state_path(repo, 'feature/service-health')).get('review_binding')
+        return
+    plan = payload(integrated)['plan']
+    path = tmp_path / 'review.json'
+    save(path, plan['review'])
+    opts = ('--single-incremental', '--against', plan['base'], '--paths-file', str(path))
     assert packet(exe, repo, full / 'next', *opts).returncode
     assert not read(target_integration.state_path(repo, 'feature/service-health')).get('review_binding')
 

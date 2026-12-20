@@ -183,9 +183,10 @@ def build_parser() -> argparse.ArgumentParser:
         review_parser.add_argument("--single-incremental", action="store_true")
         review_parser.add_argument("--no-capacity-guard", action="store_true")
         review_parser.add_argument("--paths-file")
+    packet.add_argument("--verify-recheck", action="store_true")
     packet.add_argument("--context-file")
     packet.add_argument("--output-dir", required=True)
-    packet.add_argument("--stage", choices=("shards", "boundary", "verify"), default="shards")
+    packet.add_argument("--stage", choices=("shards", "boundary", "verify", "recheck"), default="shards")
     packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 

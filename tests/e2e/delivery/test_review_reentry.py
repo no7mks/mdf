@@ -441,7 +441,13 @@ def test_cross_delivery_pointer(python_exe, tmp_path):
     assert first['instance'] != read(second)['instance']
     save(second, first)
     incoming(other, 1, 1)
-    _, opts = integrate(python_exe, work, two)
+    integrated = mdf(python_exe, 'incremental-integration', '--repo', str(work))
+    if integrated.returncode:
+        return
+    plan = payload(integrated)['plan']
+    path = two / 'review.json'
+    save(path, plan['review'])
+    opts = ('--single-incremental', '--against', plan['base'], '--paths-file', str(path))
     assert packet(python_exe, work, full / 'next', *opts).returncode
 
 

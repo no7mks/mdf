@@ -142,6 +142,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" consolidate --repo "$REPO_ROOT"
 - 版本聚合执行于 final tag 之前，CHANGELOG、版本根和 manifest 必须一致。
 - 通过后提交材料并自勾 consolidate；下一阶段由 workflow 和分支类型确定。
 - 只记录本次预期 parent 与 tree 对应的材料 commit；hook 或并发内容不算已验收成果。
+- 普通 feature 在 `validate_candidate` 成功且本次实际产生 PRP 转换后，写入不可变 `mdf/consolidate-proofs/<i>/<head>.json`。
+  当前 receipt 按同一交付身份继承 `proofs`。pending、失败、未执行或只刷新 strict 不得补发历史证明。
 - 提交身份或内容变化时保留现场，回到 catch-up 验收新增内容后重试；已勾 consolidate 不能掩盖本轮未完成记录。
 
 ## Incr-consolidate

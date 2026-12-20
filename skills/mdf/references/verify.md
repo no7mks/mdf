@@ -229,7 +229,16 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 2. 步骤 5 修绿后检查相对左端点的净变化，核对 HEAD 及 staged/unstaged/untracked，不能只看已提交 diff；工具生成的业务改动也须纳入。
 3. 实现、tests、fixtures 或验证配置有改动时，提交相关路径，退勾 code-review、验证及后续项，并保存待复审草稿。
 4. 修绿后将草稿标明待复审，固定左端点到当前 HEAD；委托 `references/code-review.md` 做 1 人增量审查，不改冻结 roster。
+   本地有账本交付须走专用 Verify Recheck，不得用普通 `--against` 包在验收时改标签，也不得从终稿反推左端点。
+   - 用原请求保存的最早未复审端点 L 与当前 clean HEAD，从本链末次已验目录 P 的空 `next` 派发：
+     `review-packet --verify-recheck --single-incremental --against L --output-dir P/next`。
+   - 按现行两阶段交卷。必要时从上轮 HEAD 在其 `repair` 子目录复审。repair 只允许触及 finding 相关路径与收口材料
+     `code-review.md`、`objectives.md`；`verification-report.md` 留到 repair 链验收后另交。
+   - 两阶段完成后执行 `review-packet --stage recheck --output-dir <这次 Recheck 根>`。成功只证明机械覆盖。
+   - 同一 Recheck 窗内对同一非材料文件勿拆成多次提交。需要分次修改时按 commit 分窗，每窗独立派发、复审并验收后再继续。
+     即使 `v1 → v2 → v3` 未还原也不得合成一窗。无可审变化只走材料检查，不造空 Recheck。
 5. 增量审查通过后，记录本轮已审 HEAD，推进操作左端点并更新、提交续办备注；交付起点不变，未完成审查不得推进。
+   备注提交失败时保留原操作端点和已验链接，恢复时核对原链接再续办。
 6. 增量审查未改业务且原报告仍匹配原 scope、命令与选题时，沿用刚完成的通过报告进入 6。
 7. 审查修复改了业务，或报告被覆盖/不匹配时，回 3 恢复证据并增量补测；仅对已审终点后的新业务改动再次复审。
 

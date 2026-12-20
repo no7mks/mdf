@@ -2,44 +2,14 @@
 from pathlib import Path
 import re
 
-from mdf_core.execution.modules import source_modules, match
 from mdf_core.hub.envelope import snapshot
 from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
-from mdf_core.lifecycle.incremental_plan import classify, config_paths, rule_paths
 from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import check_binding, delivery_at, identity, previous, states
-from .git_evidence import changes
+from .materials import MATERIAL, material_gap
 from .report import require
 from .worktree import git, sha
-
-MATERIAL = {'objectives.md', 'code-review.md', 'fact-audit.md', 'CHANGE.md', 'verification-report.json',
-            'catch-up-verification-report.json', 'incremental-integration-verification-report.json'}
-
-
-def material_gap(repo, left, head, data):
-    if left == head:
-        return
-    require(ancestor(repo, left, head), '材料区间不是祖先链')
-    lines = git(repo, 'rev-list', '--parents', head, '^' + left).stdout.splitlines()
-    commits = [line.split() for line in lines]
-    require(all(len(c) == 2 for c in commits), '材料区间不能包含 merge')
-    deltas = changes(repo, {c[0] for c in commits})
-    for tip, base in commits:
-        items = deltas.get(tip, {})
-        require(not config_paths(items), '材料区间含验证配置')
-        for ref in (base, tip):
-            folder, _ = delivery_at(repo, ref, data)
-            config = source_modules(repo, ref)[0]
-            rules = rule_paths(repo, ref)
-            allowed = {f'{folder}/{name}' for name in MATERIAL} | {'.mdf/evidence.lock', 'CHANGELOG.md'}
-            for path, row in items.items():
-                require(path in allowed or classify(path) == 'fact', '材料区间夹带其他文件')
-                require(not row['binary'] and {row['old'], row['new']} <= {'000000', '100644'}, '材料区间含二进制或特殊类型')
-                require(path not in rules and not config.fact_owns(path), '材料区间含实现、规则或契约')
-                for module in config.modules.values():
-                    for suite in (module.quick, module.smoke, module.release):
-                        require(not any(match(path, p) for p in (*suite.tests, *suite.extra_inputs, *module.extra_inputs)), '材料区间含测试或工具输入')
 
 
 def receipt_digest(root):
@@ -70,8 +40,14 @@ def record_pointer(repo, data, head, run_dir):
     root = destination(repo, run_dir)
     checksum, last, record = receipt_digest(root)
     initial = read_json(root / 'plan.json')
-    write_json(path, dict(**identity(repo, data), head=head, root=str(root), last=str(last), plan_sha256=initial['plan_sha256'],
-                          last_plan_sha256=record['plan_sha256'], receipts_sha256=checksum))
+    previous = read_json(path) if path.is_file() else None
+    pointer = dict(**identity(repo, data), head=head, root=str(root), last=str(last), plan_sha256=initial['plan_sha256'],
+                   last_plan_sha256=record['plan_sha256'], receipts_sha256=checksum)
+    write_json(path, pointer)
+    from .rechecks import archive_chain, init_chain
+    if previous:
+        archive_chain(repo, data, previous)
+    init_chain(repo, data, pointer)
 
 
 def accepted(root):
@@ -81,32 +57,55 @@ def accepted(root):
     return dict(root=str(root), last=str(last), verification=value)
 
 
+def _accepted_link(result):
+    return dict(run_dir=result['root'], plan_sha256=result['verification']['plan_sha256'],
+                verified_sha256=digest(result['verification']))
+
+
+def _merge_chain(repo, state, done):
+    rows, seen = [], set()
+    link = previous(state) if done else state.get('previous_review')
+    while link and link.get('run_dir') not in seen:
+        seen.add(link['run_dir'])
+        result = accepted(Path(link['run_dir']))
+        require(result['verification']['plan_sha256'] == link['plan_sha256']
+                and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
+        rows.append((result['verification']['checked_head'], _accepted_link(result)))
+        parent = read_json(Path(result['root']) / 'plan.json').get('parent') or {}
+        if 'verification' not in parent:
+            break
+        link = _accepted_link(parent)
+    return rows
+
+
 def predecessor(repo, data, left):
     candidates = []
     for _, _, state, done in states(repo, data):
         if not done and state.get('superseded'):
-            link = state['superseded']
-            root = Path(link['run_dir'])
-            checksum, last, _ = receipt_digest(root)
-            require(read_json(root / 'plan.json')['plan_sha256'] == link['plan_sha256'], '重建前派发记录不符')
-            return dict(root=str(root), last=str(last), replaced=link, receipts_sha256=checksum)
-        if done and previous(state) and ancestor(repo, done, left):
-            candidates.append((done, previous(state)))
-        if not done and state.get('previous_review'):
-            candidates.append((state['base'], state['previous_review']))
+            snap = state.get('review_snapshot') or {}
+            if snap.get('base') == left:
+                link = state['superseded']
+                root = Path(link['run_dir'])
+                checksum, last, _ = receipt_digest(root)
+                require(read_json(root / 'plan.json')['plan_sha256'] == link['plan_sha256'], '重建前派发记录不符')
+                return dict(root=str(root), last=str(last), replaced=link, receipts_sha256=checksum)
+        for end, link in _merge_chain(repo, state, done):
+            if ancestor(repo, end, left):
+                candidates.append((end, link))
     if candidates:
         end, link = candidates[0]
         for tip, item in candidates[1:]:
             if ancestor(repo, end, tip):
                 end, link = tip, item
-        result = accepted(Path(link['run_dir']))
-        require(result['verification']['plan_sha256'] == link['plan_sha256']
-                and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
-        return result
+        return accepted(Path(link['run_dir']))
     value = instance_pointer(repo, data)
     for _, _, state, done in states(repo, data):
         if not done and state.get('review_snapshot'):
             require(state['review_pointer'] == (digest(value) if value else None), '完整审查指针已变化或丢失')
+    if value:
+        from .rechecks import last_parent
+        frozen = any(not done and state.get('review_snapshot') for _, _, state, done in states(repo, data))
+        return last_parent(repo, data, value, archived=frozen)
     return value
 
 
@@ -140,43 +139,79 @@ def closed_report(text):
                 and len(unresolved) == 1 and re.fullmatch(r'无|为空|0\s*项|\[\]', unresolved[0]))
 
 
-def verify_parent(repo, parent, anchor, left, data):
+def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
     from .local_context import verify_run
-    require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续')
-    root = Path(anchor['root'])
-    checksum, last, tip = receipt_digest(root)
-    require(last == parent, '上轮修复链不完整')
-    initial = read_json(root / 'plan.json')
+    require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续',
+            details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
+                         reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
     if 'replaced' in anchor:
+        root = Path(anchor['root'])
+        checksum, last, tip = receipt_digest(root)
+        require(last == parent, '上轮修复链不完整')
+        initial = read_json(root / 'plan.json')
         require(anchor['receipts_sha256'] == checksum and initial['left'] == left and initial.get('review_snapshot')
                 and initial['plan_sha256'] == anchor['replaced']['plan_sha256'], '前一尝试已变化')
         from .superseded import recover
         record, report = recover(repo, root, last, anchor['replaced'])
         return record, report, initial['plan']['history_verified']
     if 'verification' in anchor:
+        root = Path(anchor['root'])
+        checksum, last, tip = receipt_digest(root)
+        require(last == parent, '上轮修复链不完整')
+        initial = read_json(root / 'plan.json')
         verification = anchor['verification']
-        require(accepted(root) == anchor and initial.get('review_snapshot'), '合流父轮验收不符')
+        require(accepted(root) == {k: anchor[k] for k in ('root', 'last', 'verification')} and initial.get('review_snapshot'),
+                '合流父轮验收不符')
         end = verification['checked_head']
-        require(verification == verification_result(root, end), '历史合流验收已失效')
+        expected = verification_result(root, end)
+        if 'material_proofs' in verification:
+            expected['material_proofs'] = verification['material_proofs']
+        require(verification == expected, '历史合流验收已失效')
         verified = initial['plan']['history_verified']
-    else:
-        require(all(anchor[k] == v for k, v in identity(repo, data).items()) and anchor['receipts_sha256'] == checksum
-                and anchor['last_plan_sha256'] == tip['plan_sha256'] and anchor['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
-        request = initial['request']
-        require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
-        end = anchor['head']
-        verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
-    material_gap(repo, tip['head'], end, data)
-    material_gap(repo, end, left, data)
-    record, report = verify_run(repo, last, historical=True)
+        snap = initial.get('review_snapshot') or {}
+        require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
+                '合流父证据缺失')
+        parent_anchor = initial.get('parent')
+        frozen = proofs if proofs is not None else snap.get('material_proofs')
+        if parent_anchor:
+            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen)
+        else:
+            require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
+        tail = verification.get('material_proofs')
+        material_gap(repo, tip['head'], end, data, proofs=tail if tail is not None else frozen)
+        material_gap(repo, end, left, data, proofs=frozen)
+        record, report = verify_run(repo, last, historical=True, aggregate=False)
+        return record, report, verified
+    from .rechecks import replay_links
+    source = anchor
+    require(all(source[k] == v for k, v in identity(repo, data).items()), '完整交付指针已失效')
+    origin_root = Path(source.get('origin_root', source['root']))
+    checksum, last, tip = receipt_digest(origin_root)
+    initial = read_json(origin_root / 'plan.json')
+    origin_receipts = source.get('origin_receipts_sha256', source['receipts_sha256'])
+    origin_last_plan = source.get('origin_last_plan_sha256', source['last_plan_sha256'])
+    require(origin_receipts == checksum and origin_last_plan == tip['plan_sha256']
+            and source['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
+    request = initial['request']
+    require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
+    verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
+    record, report = verify_run(repo, last, historical=True, aggregate=False)
+    links = source.get('rechecks') or []
+    if links:
+        record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs)
+        return record, report, verified
+    require(str(last) == str(parent), '上轮修复链不完整')
+    material_gap(repo, tip['head'], source['head'], data, proofs=proofs)
+    material_gap(repo, source['head'], left, data, proofs=proofs)
     return record, report, verified
 
 
 def verification_result(root, head):
     initial = read_json(root / 'plan.json')
     checksum, _, last = receipt_digest(root)
-    return dict(valid=True, base=initial['left'], review_head=last['head'], checked_head=head, plan_sha256=initial['plan_sha256'],
-                history_verified=initial['plan']['history_verified'], receipts_sha256=checksum)
+    result = dict(valid=True, base=initial['left'], review_head=last['head'], checked_head=head, plan_sha256=initial['plan_sha256'],
+                  history_verified=initial['plan']['history_verified'], receipts_sha256=checksum)
+    return result
 
 
 def verify_integration(repo, root, head, *, replay=False, retry_check=None):
@@ -198,9 +233,17 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     while (last / 'repair').exists():
         last = last / 'repair'
         require(not last.is_symlink(), '修复目录不能是 symlink')
+    data = locate(repo)[1]
+    from .rechecks import check_frozen_parent
+    snap = initial['review_snapshot']
+    check_frozen_parent(repo, data, snap)
     record, _ = verify_run(repo, last, historical=True, aggregate=not replay)
-    material_gap(repo, record['head'], head, locate(repo)[1])
+    material_gap(repo, record['head'], head, data)
     result = verification_result(root, head)
+    from .materials import proofs_for_range
+    tail = proofs_for_range(repo, record['head'], head, data)
+    if tail:
+        result['material_proofs'] = tail
     check_scene()
     require(attempt == check_binding(repo, root, initial) and snapshot(repo) == stamp, '验收期间现场变化')
     if replay:

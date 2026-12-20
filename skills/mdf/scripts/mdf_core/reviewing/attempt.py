@@ -65,7 +65,16 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
             merge = dict(pair, commit=head)
     snap = dict(kind=kind, **identity(repo, data), base=state['base'], head=head,
                 target_ref_oids=refs, merge=merge, review_sha256=digest(plan['review']))
+    from .rechecks import check_frozen_parent, freeze_parent
     old = state.get('review_snapshot')
+    if old:
+        require(all(k in old for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
+                '合流父证据缺失')
+        parent_fields = {k: old[k] for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')}
+        snap.update(parent_fields)
+        check_frozen_parent(repo, data, snap)
+    else:
+        snap.update(freeze_parent(repo, data, state['base']))
     if old and old['head'] == head and state['review_remote'] == remote_of(state):
         require(old == snap, '原合流证据发生漂移')
     elif state.get('review_bound'):
@@ -126,11 +135,15 @@ def authorize(repo, data, review, left, head, saved=None):
     _, fixed = delivery_at(repo, head, data)
     actual = build_plan(repo, None, fixed, left, explicit_head=head, ref_oids=refs)
     require(actual['review'] == review, '冻结合流证据与 Git 不符')
+    from .rechecks import check_frozen_parent
+    check_frozen_parent(repo, data, snap)
     return snap
 
 
 def binding(root, record):
-    return dict(run_dir=str(root), plan_sha256=record['plan_sha256'], parent_plan_sha256=record['plan']['parent_plan_sha256'])
+    snap = record.get('review_snapshot')
+    return dict(run_dir=str(root), plan_sha256=record['plan_sha256'], parent_plan_sha256=record['plan']['parent_plan_sha256'],
+                snapshot_sha256=digest(snap) if snap else None)
 
 
 def check_binding(repo, root, record):
@@ -144,6 +157,8 @@ def complete_bound(repo, path, state, head, remote, *, retry_check=None):
     require(read_json(path) == state, '完成前 pending 发生变化')
     if 'review_snapshot' in state:
         require('review_bound' in state and state.get('snapshot_sha256') == digest(state['review_snapshot']), '本轮绑定状态残缺')
+        from .rechecks import check_frozen_parent
+        check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
     if not (state.get('review_bound') or state.get('review_binding') or state.get('superseded')):
         return
     from .history import verify_integration
