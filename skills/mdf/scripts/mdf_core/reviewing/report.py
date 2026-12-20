@@ -298,12 +298,6 @@ def command_report_check(args):
         report = json.loads(Path(args.report_file).read_text())
     except (OSError, ValueError) as exc:
         raise MDFError(f"无法读取记录: {Path(args.report_file).name}", code="invalid_delivery") from exc
-    if isinstance(report, dict) and report.get("type") == "result":
-        require(not report.get("is_error") and report.get("subtype") == "success", "Cursor CLI 执行失败")
-        try:
-            report = json.loads(report["result"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise MDFError("Cursor result 不是完整 JSON 报告", code="invalid_review_report") from exc
     if not isinstance(report, dict):
         fail("$", "须为对象")
     result = validate(context, report)

@@ -51,17 +51,18 @@ def test_policy_rule_is_read_from_target_not_changed_source(python_exe, tmp_path
     assert result['rules_sha256'] == context['rules_sha256']
 
 
-@pytest.mark.parametrize('cursor', [False, True])
-def test_report_checker_accepts_both_cli_outputs(python_exe, tmp_path, monkeypatch, cursor):
+def test_report_checker_requires_direct_report(python_exe, tmp_path, monkeypatch):
     _, _, context = ready_context(python_exe, tmp_path, monkeypatch)
     report = passing(context)
-    if cursor:
-        report = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(report)}
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))
     output.write_text(json.dumps(report))
     checked = payload(mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output)))
     assert checked['result']['valid'] and checked['result']['decision'] == 'pass'
+    assert checked['report'] == report
+    output.write_text(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': json.dumps(report)}))
+    failed = mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output))
+    assert failed.returncode and 'invalid_review_report' in failed.stderr
 
 
 def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, monkeypatch):

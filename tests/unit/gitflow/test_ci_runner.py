@@ -197,15 +197,45 @@ def test_validate_partition_coverage(paths, claims, valid):
         assert exc.value.code == 'invalid_review_report'
 
 
-@pytest.mark.parametrize('raw', ['invalid JSON', '{"type":"result","subtype":"error"}',
-                                 '{"subtype":"success","result":"not JSON"}'])
-def test_cursor_output_failure_keeps_logs(monkeypatch, tmp_path, raw):
+@pytest.mark.parametrize('raw, status, code', [
+    ('invalid JSON', 0, 'invalid_review_report'),
+    ('[]', 0, 'invalid_review_report'),
+    (None, 0, 'invalid_review_report'),
+    ('{}', 1, 'reviewer_failed'),
+])
+def test_codex_output_failure_keeps_logs(monkeypatch, tmp_path, raw, status, code):
     module = load('review')
-    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout=raw, stderr='details'))
-    with pytest.raises(MDFError):
-        module.invoke(tmp_path, 'cursor', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
-    assert (tmp_path / 'reviewer.stdout.log').read_text() == raw
+
+    def run(command, **kwargs):
+        if raw is not None:
+            Path(command[command.index('-o') + 1]).write_text(raw)
+        return SimpleNamespace(returncode=status, stdout='events', stderr='details')
+
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    with pytest.raises(MDFError) as exc:
+        module.invoke(tmp_path, 'codex', 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
+    assert exc.value.code == code
+    assert (tmp_path / 'reviewer.stdout.log').read_text() == 'events'
     assert (tmp_path / 'reviewer.stderr.log').read_text() == 'details'
+
+
+@pytest.mark.parametrize('backend', ['cursor', 'unknown'])
+def test_reject_backend_before_runner_output_or_process(monkeypatch, tmp_path, capsys, backend):
+    module = load('review')
+    output = tmp_path / 'output'
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **kw: pytest.fail('不得启动进程'))
+    monkeypatch.setattr(module.sys, 'argv', ['review.py', '--repo', str(tmp_path / 'repo'),
+                                           '--output-dir', str(output), '--backend', backend])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert '--backend' in error and backend in error and 'codex' in error
+    with pytest.raises(MDFError, match='backend'):
+        module.run(SimpleNamespace(repo=tmp_path / 'repo', output_dir=output, backend=backend, source=module.SWITCH_BRANCH))
+    with pytest.raises(MDFError, match='backend'):
+        module.invoke(tmp_path, backend, 'review', {}, tmp_path / 'schema', tmp_path / 'reviewer')
+    assert not list(tmp_path.iterdir())
 
 
 def test_ci_runner_rejects_output_directory_in_checkout(tmp_path):
@@ -264,7 +294,7 @@ def test_ci_runner_detects_reviewer_writing_checkout(monkeypatch, tmp_path):
         return {'id': 'r1', 'paths': ['a.py']}
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',
-                           backend='cursor', output_dir=str(tmp_path / 'output'))
+                           backend='codex', output_dir=str(tmp_path / 'output'))
     with pytest.raises(MDFError, match='只读边界'):
         module.run(args)
     assert (repo / 'unexpected.txt').exists()
@@ -297,9 +327,8 @@ def test_ci_runner_rejects_against_before_starting_agent(monkeypatch, tmp_path, 
     assert not (tmp_path / 'output').exists()
 
 
-@pytest.mark.parametrize('backend', ['codex', 'cursor'])
 @pytest.mark.parametrize('request_text', ['优先用 最强推理模型，备用另一模型', 'gpt-5.4, claude-opus-4-6'])
-def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, backend, request_text):
+def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, request_text):
     from mdf_core.execution.modules import ModulesConfig
     from mdf_core.reviewing.sharding import plan_review
     module = load('review')
@@ -308,15 +337,15 @@ def test_ci_uses_backend_model_for_shards_and_boundary(tmp_path, monkeypatch, ba
     slots = plan_review(rows, ModulesConfig(), rows, {}, roster=roster)['slots']
 
     def run(command, **kwargs):
-        assert command[0] == ('codex' if backend == 'codex' else 'agent')
-        assert '--model' not in command and json.loads(kwargs['input']) == body
-        if backend == 'codex':
-            Path(command[command.index('-o') + 1]).write_text('{}')
-        return SimpleNamespace(returncode=0, stdout='{"subtype":"success","result":"{}"}', stderr='')
+        assert command == ['codex', '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--json',
+                           '--output-schema', str(tmp_path / 'schema'), '-o', str(tmp_path / 'reviewer.json'), 'review']
+        assert kwargs['cwd'] == tmp_path and json.loads(kwargs['input']) == body
+        Path(command[command.index('-o') + 1]).write_text('{}')
+        return SimpleNamespace(returncode=0, stdout='events', stderr='')
 
     monkeypatch.setattr(module.subprocess, 'run', run)
     for body in [dict(slot=slots[0]), dict(slot=slots[1]), dict(boundaries=[], model=slots[0]['model'])]:
-        assert module.invoke(tmp_path, backend, 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
+        assert module.invoke(tmp_path, 'codex', 'review', body, tmp_path / 'schema', tmp_path / 'reviewer') == {}
 
 
 def test_owner_excerpts_follow_new_lines_and_external_contracts():

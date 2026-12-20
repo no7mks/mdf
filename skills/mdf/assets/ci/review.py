@@ -24,7 +24,7 @@ from mdf_core.workspace.workflow_switch import SWITCH_BRANCH, valid_switch_sourc
 from mdf_core.workspace.contract_switch import CONTRACT_BRANCH, valid_contract_source  # noqa: E402
 
 
-from mdf_core.reviewing.reviewer_cli import invoke
+from mdf_core.reviewing.reviewer_cli import BACKENDS, invoke, require_backend
 
 
 def snapshot(repo):
@@ -65,6 +65,8 @@ def owner_input(ctx, found, reopened, reviewers, boundary):
 
 
 def run(args):
+    if hasattr(args, 'backend'):
+        require_backend(args.backend)
     repo, output = Path(args.repo).resolve(), Path(args.output_dir).resolve()
     if output == repo or repo in output.parents:
         raise MDFError('output-dir 必须位于 checkout 外，避免污染审查对象', code='invalid_arguments')
@@ -199,7 +201,7 @@ def main():
         parser.add_argument('--' + name)
     parser.add_argument('--source')
     parser.add_argument('--target')
-    parser.add_argument('--backend', choices=('codex', 'cursor'), required=True)
+    parser.add_argument('--backend', choices=BACKENDS, required=True)
     parser.add_argument('--review-base', default=os.environ.get('MDF_REVIEW_BASE') or None)
     parser.add_argument('--previous-report', default=os.environ.get('MDF_PREVIOUS_REPORT') or None)
     args = parser.parse_args()

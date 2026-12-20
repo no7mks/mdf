@@ -5,13 +5,19 @@ import subprocess
 from mdf_core.foundation.errors import MDFError
 
 
+BACKENDS = ('codex',)
+
+
+def require_backend(backend):
+    if backend not in BACKENDS:
+        raise MDFError(f'不支持的 reviewer backend {backend!r}，仅支持 codex', code='invalid_arguments')
+
+
 def invoke(repo, backend, prompt, body, schema, prefix):
+    require_backend(backend)
     output = prefix.with_suffix('.json')
-    if backend == 'codex':
-        command = ['codex', '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--json',
-                   '--output-schema', str(schema), '-o', str(output), prompt]
-    else:
-        command = ['agent', '-p', '--mode=ask', '--output-format', 'json', prompt]
+    command = ['codex', '--ask-for-approval', 'never', 'exec', '--sandbox', 'read-only', '--json',
+               '--output-schema', str(schema), '-o', str(output), prompt]
     proc = subprocess.run(command, cwd=repo, input=json.dumps(body, ensure_ascii=False),
                           text=True, capture_output=True, check=False)
     prefix.with_suffix('.stdout.log').write_text(proc.stdout)
@@ -19,16 +25,9 @@ def invoke(repo, backend, prompt, body, schema, prefix):
     if proc.returncode:
         raise MDFError(f'{backend} reviewer 执行失败；读取 {prefix}.stderr.log', code='reviewer_failed')
     try:
-        if backend == 'codex':
-            result = json.loads(output.read_text())
-        else:
-            envelope = json.loads(proc.stdout)
-            if envelope.get('subtype') != 'success' or envelope.get('is_error'):
-                raise ValueError('CLI 返回失败')
-            result = json.loads(envelope['result'])
-            output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+        result = json.loads(output.read_text())
         if not isinstance(result, dict):
             raise ValueError('回复不是 JSON object')
         return result
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError) as exc:
         raise MDFError('reviewer 未返回完整 JSON；保留原始日志', code='invalid_review_report') from exc

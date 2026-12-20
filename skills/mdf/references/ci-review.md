@@ -64,11 +64,11 @@
 | MDF 提供 | 项目配置 |
 | --- | --- |
 | audit-push、review-context、review-report-check | 事件、runner、完整 fetch 与必需测试 |
-| 共用 Review 协议和报告 schema | Codex/Cursor CLI、模型、登录凭据与只读权限 |
+| 共用 Review 协议和报告 schema | Codex CLI、模型、登录凭据与只读权限 |
 | GitHub/GitLab CI 和发布示例 | approve/merge policy、平台写身份、通知和 artifact |
 
 - Python3、Git、MDF 为必需依赖；平台采集另需已登录的 gh/glab。
-- LLM 工具在 runner 执行。模型由 runner 上的 Codex 或 Cursor CLI 配置决定。
+- LLM 工具在 runner 执行。模型由 runner 上的 Codex CLI 配置决定。
   - roster 的模型描述只随审查包传递。CI 不将描述转换为 `--model` 参数。
 - `MDF_ROOT` 是 runner 临时目录里按固定修订取出的 `skills/mdf`。
   省略 runner pin `MDF_REVISION` 时，PR 读取目标 SHA 的薄入口，push 读取 before 的薄入口。
@@ -117,14 +117,14 @@ python3 -B "$MDF_ROOT/assets/ci/review.py" \
 - publish.py 重建 context，比对 context_sha256 并复验报告后才允许写平台。边界项与片内项同等发布。
 - controller 校验最终报告，保存 checked.json；非 pass 退出非零，保留全部日志。
 
-- backend 可选 codex 或 cursor；Cursor 使用 agent 的 ask print mode，Codex 使用 read-only exec。
+- review.py 必须传入 `--backend codex`，以 `codex exec` 在只读 sandbox 中运行。
 - 输出目录须在 checkout 外；controller 检查每路执行前后 HEAD、status 和 tracked diff。
 - 每路保存 stdout/stderr 和 JSON；不会从无效文本中猜测 JSON。
 - report.json 使用 ci-review-report.schema.json。
 - error.json 是执行失败，不等于有效 review 报告。
 - 供外部执行器接入时，使用 [schema](../assets/templates/ci-review-report.schema.json) 和 [Review 协议](reviewer-protocol.md)。
 - 外部执行器输出可用 `review-report-check --context-file context.json --report-file report.json` 校验。
-- Cursor result envelope 会先解包；仍须通过完整字段、固定范围、规则、人数、覆盖及裁定检查。
+- 直接提交完整报告 JSON，须通过完整字段、固定范围、规则、人数、覆盖及裁定检查。
 - 报告校验只验契约，不推理结论，不授予平台 merge 权限。
 
 ### Push 审计
