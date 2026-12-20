@@ -40,7 +40,7 @@ def check_scene(repo, data, root, info, anchor):
                         f'合流仍引用 {path}，须原入口续办')
 
 
-def collect(repo, source, prior):
+def collect(repo, source, original, prior):
     """逐层验原输入和已有回执，未验收的 resolved 不关闭父轮旧项。"""
     from .local_context import boundary_input, prepare_run, validate_repair
     findings = old_findings(prior)
@@ -49,7 +49,7 @@ def collect(repo, source, prior):
         saved = read_json(folder / 'plan.json')
         require(not saved.get('review_snapshot') and not saved.get('integration_repair')
                 and not saved['context_file'] and not saved['dirty'], f'不能移动在途绑定 {folder}')
-        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True)
+        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True, original=original)
         if folder != source:
             validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
         plans.append(saved['plan_sha256'])
@@ -81,6 +81,7 @@ def collect(repo, source, prior):
         if not (folder / 'repair').exists():
             break
         folder = folder / 'repair'
+        original = original / 'repair'
     previous = dict(prior, reviewers=[], boundary_review=dict(findings=list(findings.values()),
                                                             checks=[v['check'] for v in failed.values()]))
     return previous, plans, list(failed.values())
@@ -105,14 +106,14 @@ def replacement(repo, root, data, anchor, prior, saved):
         stop = root.parent / 'review-stop.json'
         require(stop.is_file() and not stop.is_symlink(), f'{root} 已占用，须原入口续办或提供停止依据 {stop}')
         proof = read_json(stop)
-        require(proof.get('stopped') is True and proof.get('plan_sha256') == old['plan_sha256']
-                and proof.get('identity') == identity(repo, data) and proof.get('head') == sha(repo, 'HEAD')
-                and all(isinstance(proof.get(k), str) and proof[k].strip() for k in ('reason', 'evidence')),
-                f'停止依据或交付身份不符 {stop}')
         archive = root.parent / ('abandoned-' + digest(proof))
         require(not archive.exists() and not archive.is_symlink(), f'保全目录冲突 {archive}')
-        info = dict(original=str(root), archive=str(archive), stop=proof, head=proof['head'])
-    archive = root.parent / ('abandoned-' + digest(info['stop']))
+        info = dict(original=str(root), archive=str(archive), stop=proof, head=sha(repo, 'HEAD'))
+    stop = info['stop']
+    require(stop.get('stopped') is True and stop.get('identity') == identity(repo, data) and stop.get('head') == info['head']
+            and all(isinstance(stop.get(k), str) and stop[k].strip() for k in ('reason', 'evidence')),
+            f"停止依据或交付身份不符 {root.parent / 'review-stop.json'}")
+    archive = root.parent / ('abandoned-' + digest(stop))
     require(info['archive'] == str(archive) and info['original'] == str(root)
             and info['head'] == (saved['head'] if saved else sha(repo, 'HEAD')), '须按原切换现场恢复')
     source = archive if archive.exists() else root
@@ -121,14 +122,16 @@ def replacement(repo, root, data, anchor, prior, saved):
     elif pending:
         require(read_json(root.parent / 'review-stop.json') == info['stop'], '原停止依据已变化')
     stamp = inventory(source)
+    if saved or pending:
+        require(stamp == info['inventory'], f'旧包或停止依据发生变化 {source}')
     old = read_json(source / 'plan.json')
     require(old['parent'] == anchor and old['delivery'] == identity(repo, data)
-            and old['plan_sha256'] == info['stop']['plan_sha256'] and ancestor(repo, old['head'], info['head']),
+            and old['plan_sha256'] == stop.get('plan_sha256') and ancestor(repo, old['head'], info['head']),
             f'未验目录归属不符 {source}')
     from .rule_review import rule_diffs, policy_diffs
     require(rule_diffs(repo, old['head'], info['head']) or policy_diffs(repo, old['head'], info['head']),
             '原请求起审后没有规则变化，须原入口续办')
-    previous, plans, failures = collect(repo, source, prior)
+    previous, plans, failures = collect(repo, source, root, prior)
     actual = dict(info, inventory=stamp, plans=plans, failures=failures)
     if saved or pending:
         require(info == actual, f'旧包或停止依据发生变化 {source}')

@@ -56,7 +56,7 @@ def layers(repo, head):
     return result
 
 
-def parent_stamp(folder, parent, report, finding, boundary):
+def parent_stamp(folder, parent, report, finding, boundary, *, run=None):
     require(finding in old_findings(report), f'缺少父轮 finding {finding}')
     checks = report['boundary_review']['checks']
     require(any(c['boundary_id'] == boundary and c['result'] == 'ok' for c in checks), f'缺少原 ok 边界 {boundary}')
@@ -65,7 +65,7 @@ def parent_stamp(folder, parent, report, finding, boundary):
     pages = [read_json(folder / f'boundary-{i}.json') for i in range(1, count + 1)] if count > 1 else [index]
     page = next(p for p in pages if boundary in p['expected_boundary_ids'])
     reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((folder / 'reports').glob('*.json'))]
-    return dict(P=parent['head'], run=str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
+    return dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
                 receipts_sha256=digest(reports), finding=finding, boundary=boundary, page=page['page_index'],
                 page_sha256=page['packet_sha256'])
 
@@ -176,11 +176,11 @@ def check_staged(repo, parent, report, src, work, head):
             require(not repeated, f'repeated_path {commit} {sorted(repeated)}，保全草稿，在 clean H 单独交验前缀')
 
 
-def verify_window(repo, folder, parent, report, src, window, events):
+def verify_window(repo, folder, parent, report, src, window, events, *, run=None):
     check_log(src['evidence'])
-    require(str(folder) == src['run'] and window['P'] == parent['head'] and src['identity'] == parent['delivery'],
+    require(window['P'] == parent['head'] and src['identity'] == parent['delivery'],
             '补审实例或父轮不符')
-    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'])
+    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], run=run)
     require(all(src[k] == v for k, v in stamp.items()), '补审父证据漂移，请恢复原件')
     if window['P'] != window['H']:
         repair(repo, parent, report, window['H'])
@@ -202,24 +202,28 @@ def verify_window(repo, folder, parent, report, src, window, events):
         require(checked.get(base) == delta(repo, base, commit), f'{base}..{commit} 与提交前 check 不符，保全现场回原入口')
 
 
-def binding(repo, folder, parent, report, saved):
+def binding(repo, folder, run, parent, report, saved):
     """仅从本层原父目录定位唯一一次 bind。回放只消费当时已封印的前缀。"""
     pinned = saved['plan'].get('recovery') if saved else None
     if saved and not pinned:
         return None
     events = load(journal(repo, parent['delivery']))
     for i, row in enumerate(events):
-        if row.get('run') != str(folder):
+        if row.get('run') != run:
             continue
         prefix = events[:i+1]
         state = replay(prefix)
-        window = state['bindings'][str(folder)]
+        window = state['bindings'][run]
+        src = state['cases'][window['request']]['input']
+        # 切换后的同名目录属于新的父计划，不能消费已保全的旧窗。
+        if (parent['plan'].get('abandoned') or parent['plan'].get('switch_root_sha256')) and src['plan_sha256'] != parent['plan_sha256']:
+            continue
         result = dict(window, events_sha256=digest(prefix))
         if saved:
             require(pinned == result and saved['head'] == window['R'], '补审绑定变化，请恢复原件')
         else:
             require(sha(repo, 'HEAD') == window['R'] and git_is_clean(repo), '补审终点漂移，回原 clean R')
-        verify_window(repo, folder, parent, report, state['cases'][window['request']]['input'], window, prefix)
+        verify_window(repo, folder, parent, report, src, window, prefix, run=run)
         return result
     require(not pinned, '缺少原补审记录，恢复原件')
     return None

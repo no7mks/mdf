@@ -98,7 +98,9 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False):
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None):
+    # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
+    original = original or root
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
     anchor = None
     delivery = None
@@ -142,7 +144,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 require(root.name not in ('repair', 'next'), '缺少必需父轮')
                 history.manual_baseline(repo, data, left)
         elif anchor:
-            require(root.name == 'next' or historical and root.name.startswith('abandoned-'), '须从本实例上轮已验目录的 next 派发')
+            require(original.name == 'next', '须从本实例上轮已验目录的 next 派发')
             from .rechecks import parent_checked
             left = request['against'] or parent_checked(anchor, anchor)
             binding = saved['plan'] if saved and request['against'] else None
@@ -161,12 +163,12 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             if root.name == 'repair' and not historical and not saved:
                 parent, prior = repair_parent(repo, root.parent, data)
             else:
-                parent, prior = verify_run(repo, root.parent, historical=True, aggregate=False)
+                parent, prior = verify_run(repo, root.parent, historical=True, original=original.parent)
             if root.name == 'repair':
                 require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
                 if delivery:
                     from .recovery import binding
-                    extra['recovery'] = binding(repo, root.parent, parent, prior, saved)
+                    extra['recovery'] = binding(repo, root.parent, str(original.parent), parent, prior, saved)
                 if recheck_chain:
                     owner = root.parent
                     while owner.name == 'repair':
@@ -237,7 +239,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             ctx['target_ref_oids'] = saved['target_ref_oids'] if saved else attempt.inputs(repo, data, {}, plan['head'])
             record['target_ref_oids'] = ctx['target_ref_oids']
             record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
-                                          (root.name == 'next' and parent.get('complete_history', False)))
+                                          (original.name == 'next' and parent.get('complete_history', False)))
     if saved:
         require(record == saved, '审查计划或快照漂移')
         if plan['dirty']:
@@ -279,10 +281,10 @@ def boundary_input(repo, root, ctx):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False):
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None):
     saved = read_json(root / 'plan.json')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
-    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical)
+    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original)
     require(record['plan']['mode'] != 'skip', '跳过的轮次不得推进 clear')
     reviewers, boundary = boundary_input(repo, root, ctx)
     reports = root / 'reports'
