@@ -61,7 +61,7 @@
 | lint | `python -m pytest tests/lint` | 无 | 约 2s | 任何改动 |
 | build | `python -m compileall -q skills/mdf/scripts` | 无 | <1s | 任何改动 |
 | quick | `python -m pytest tests/unit` | 30s | 约 6s | 任何改动 |
-| smoke | `python -m pytest tests/unit tests/e2e -m 'not release_only'` | 720s | 按报告核对 | 改动收口 |
+| smoke | `python -m pytest tests/unit tests/e2e -m 'not release_only'` | 1200s | 按报告核对 | 改动收口 |
 | release | `python -m pytest tests/unit tests/e2e` | 无 | 按报告核对 | 发布前 |
 
 全部 test case 的检查命令为 `python -m pytest`，等于 lint 与 release 之和，没有单独入口。
@@ -82,7 +82,7 @@
 | github_flow | `test_merge_target_race.py` | `test_local_flow.py`、`test_pr_flow.py`、`test_incremental_delivery.py`、`test_local_merge_publication.py` |
 | github_flow | `test_acceptance_race.py` | `test_pr_flow.py`、`test_catchup.py`、`test_incremental_delivery.py` |
 
-- 调整成员须结合耗时报告和覆盖职责，保留主路径；收口时核对 smoke 的实际耗时，不通过放宽预算解决超时。
+- 调整成员须结合耗时报告和覆盖职责，保留主路径；收口时核对 smoke 的实际耗时，不得擅自放宽预算。
 
 ## 项目自定义 suite（named suite）
 

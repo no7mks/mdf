@@ -190,6 +190,12 @@ def build_parser() -> argparse.ArgumentParser:
     packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 
+    from mdf_core.reviewing.recovery import command_recovery
+    recovery = subparsers.add_parser("review-recovery")
+    recovery.add_argument("--repo", required=True)
+    recovery.add_argument("--event-file")
+    recovery.set_defaults(func=command_recovery)
+
     review_record = subparsers.add_parser("review-record")
     for name in ("repo", "against", "head"):
         review_record.add_argument(f"--{name}", required=True)

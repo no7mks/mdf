@@ -58,13 +58,14 @@ def report(root, args):
         require(task.get("write_set"), "仅当前 active 写入者可上报")
         if timed_out(task):
             return dict(id=body["id"], state="timed_out", status="timed_out")
-        require(task["status"] == "active", "仅当前 active 写入者可上报")
+        require(task["status"] in ("active", "pausing", "paused"), "仅当前 active 写入者可上报")
         if expire(task):
             return dict(id=body["id"], state="timed_out", status="timed_out")
         current_req = lookup(task, body["id"])
         if current_req:
             require(same_body(current_req, body), "同 id 请求内容冲突")
             return dict(id=body["id"], state=current_req["state"], status=task["status"])
+        require(task["status"] == "active", "仅当前 active 写入者可上报")
         require(body["id"] not in used_ids(task), "已处理请求不能重开")
         pending = task.get("request")
         require(not pending or pending.get("state") != "pending", "每个 attempt 同时最多一条 pending")

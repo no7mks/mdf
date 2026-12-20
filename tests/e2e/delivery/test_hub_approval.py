@@ -563,3 +563,46 @@ def test_external_dev_wip_resume_claim(tmp_path, monkeypatch):
     resumed = hub(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "批准")
     claimed = take(owner, resumed, "writer")
     assert claimed["attempt"] == 2 and live(owner, task["task_id"])["status"] == "active"
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_pausing_report_retry(tmp_path, monkeypatch, confirm):
+    owner, task = write_task(tmp_path)
+    clock = [1000.0]
+    freeze_clock(monkeypatch, clock)
+    set_deadline(owner, task["task_id"], 1060.0)
+    path, _ = material(tmp_path)
+    opts = ("heartbeat", *auth(task), "--request-file", path)
+    hub(owner, *opts)
+    hub(owner, "pause", *ids(task), "--approval-file", path)
+    before = live(owner, task["task_id"])
+    assert hub(owner, *opts) == dict(id="r1", state="pausing", status="pausing")
+    assert live(owner, task["task_id"]) == before
+    if confirm:
+        assert hub(owner, "heartbeat", *auth(task), "--paused") == "paused"
+    clock[0] = 1060.0
+    before = live(owner, task["task_id"])
+    for _ in range(2):
+        if confirm:
+            assert hub(owner, *opts) == dict(id="r1", state="pausing", status="paused")
+            assert live(owner, task["task_id"]) == before
+        else:
+            assert hub(owner, *opts) == dict(id="r1", state="timed_out", status="timed_out")
+            assert live(owner, task["task_id"])["prior"] == "pausing"
+
+
+def test_interrupted_request_is_read_only(tmp_path, monkeypatch):
+    repo, task = write_task(tmp_path)
+    clock = [10.0]
+    freeze_clock(monkeypatch, clock)
+    set_deadline(repo, task["task_id"], 60.0)
+    path, _ = material(tmp_path)
+    opts = ("heartbeat", *auth(task), "--request-file")
+    hub(repo, *opts, path)
+    hub(repo, "pause", *ids(task))
+    before = live(repo, task["task_id"])
+    assert hub(repo, *opts, path) == dict(id="r1", state="interrupted", status="pausing")
+    other, _ = material(tmp_path, "r2")
+    blocked = invoke(repo, *opts, other)
+    assert blocked.returncode and "仅当前 active 写入者可上报" in blocked.stderr
+    assert live(repo, task["task_id"]) == before

@@ -100,6 +100,10 @@ def recover(repo, root, last, link):
             expected = verification_result(root, checked['checked_head'])
             if 'material_proofs' in checked:
                 expected['material_proofs'] = checked['material_proofs']
+            from .design_reviews import reviewed_gap
+            from mdf_core.lifecycle.delivery_state import locate
+            expected.update(reviewed_gap(repo, checked['review_head'], checked['checked_head'], locate(repo)[1],
+                                         proofs=checked.get('material_proofs', []), frozen=checked))
             require(checked == expected, '前轮验收记录不符')
             record, prior = verify_run(repo, last, historical=True)
             return record, retain_assigned(record['plan'], prior)
