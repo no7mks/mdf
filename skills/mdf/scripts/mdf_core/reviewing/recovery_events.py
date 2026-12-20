@@ -112,6 +112,18 @@ def decisions(case, e):
     last.update(outcome=outcome, ended=e['time'])
 
 
+def unbound_run(state, case):
+    src = case['input']
+    run = src['run']
+    prior = state['bindings'].get(run)
+    if prior:
+        old = state['cases'][prior['request']]['input']
+        archived = src.get('archived_parent')
+        require(archived and old['run'] == run and old['identity'] == src['identity'] and archived['run'] not in state['bindings']
+                and archived['plan_sha256'] == old['plan_sha256'] != src['plan_sha256'], '同一父轮不可另绑终点')
+    return run
+
+
 def apply(state, e):
     action, stage = e['action'], e['stage']
     strings(e, 'action', 'stage', 'head', 'source_ref')
@@ -158,8 +170,7 @@ def apply(state, e):
         require('request' in e or 'adopt' not in e, '采纳须提供补审请求')
         if 'request' in e:
             case = request_case(state, e)
-            run = case['input']['run']
-            require(run not in state['bindings'], '同一父轮不可另绑终点')
+            run = unbound_run(state, case)
             last = (case['attempts'] or [{}])[-1]
             require(not last.get('timed_out'), 'wait_timeout，超时补记的结论不能准修')
             require(last.get('outcome') == 'reviewed', '尚无合格独立结论')
@@ -188,11 +199,14 @@ def apply(state, e):
         else:
             require('request' in work, '该预留未绑定补审请求，无需 check/bind，请按原范围结算')
             case = state['cases'][work['request']]
-            run = case['input']['run']
-            require(run not in state['bindings'], '同一父轮不可另绑终点')
+            run = unbound_run(state, case)
             require(budget['same_failure'] < 5 and budget['used'] < budget['limit']
                     and state['sessions'][work['session']] < 12, '触及止损，暂停绑定')
             if action == 'bind':
+                if run in state['bindings']:
+                    # 仅在重放视图中按保全位置展示旧窗。原 bind 的事件前缀仍按原 run 查验。
+                    archive = case['input']['archived_parent']['run']
+                    state['bindings'][archive] = state['bindings'].pop(run)
                 state['bindings'][run] = dict(request=work['request'], stage=stage, work=e['work'],
                                              P=case['input']['P'], H=work['head'], R=e['head'], paths=sorted(work['adopt']))
     else:

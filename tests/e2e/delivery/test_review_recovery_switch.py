@@ -1,21 +1,23 @@
 """未验 next 转完整轮，旧 repair 的补审绑定只用于历史回放。"""
+from hashlib import sha256
 from pathlib import Path
+from time import time
 
 import pytest
 
+from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.reviewing.rechecks import freeze_parent
 from mdf_core.reviewing.recovery import journal
+from mdf_core.reviewing.recovery_events import apply, replay
 from mdf_test_support import git, payload
 from support_delivery import commit
 from test_review_recheck import answer, finish, packet, read, record, save, sha
-from test_review_recovery import A, B, old_receipts, repair_receipts, root, supplement
+from test_review_recovery import A, B, old_receipts, recover, repair_receipts, root, site, supplement
 from test_review_rule_history import files
 
 
-@pytest.mark.parametrize('nested', [False, True])
-def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
-    exe = python_exe
+def switch_bound_repair(exe, tmp_path, nested, monkeypatch=None):
     repo, run = root(exe, tmp_path, 'verify')
     ledger = repo / 'changes/unreleased/service-health'
     parent = run
@@ -58,7 +60,7 @@ def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
     archive = run.parent / ('abandoned-' + digest(stop))
     save(run.parent / 'review-stop.json', stop)
     force = (exe, repo, run, '--force')
-    if nested:
+    if nested and monkeypatch:
         rename = Path.rename
 
         def interrupt(path, target):
@@ -78,6 +80,14 @@ def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
     plan = read(run / 'plan.json')['plan']
     assert 'recovery' not in plan and plan['abandoned']['original'] == str(run)
     assert finding in [f['id'] for group in plan['assigned_previous_findings'].values() for f in group]
+    return repo, run, ledger, archive, before, events, original, head, stop
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
+    exe = python_exe
+    repo, run, ledger, archive, before, events, original, head, stop = switch_bound_repair(exe, tmp_path, nested, monkeypatch)
+    force = (exe, repo, run, '--force')
     if not nested:
         path = run / 'plan.json'
         original_plan = path.read_bytes()
@@ -113,3 +123,97 @@ def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
     nxt = run / 'next' if nested else run / 'repair/next'
     payload(packet(exe, repo, nxt))
     assert files(archive) == before and events.read_bytes() == original
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_new_authorization_after_switch(python_exe, tmp_path, nested):
+    exe = python_exe
+    repo, run, ledger, archive, before, events, _, head, _ = switch_bound_repair(exe, tmp_path, nested)
+    parent = run
+    if nested:
+        old_receipts(exe, repo, run, B)
+        item, = read(run / 'reports/r1.json')['findings']
+        (repo / item['path']).write_text('full repair\n')
+        commit(repo)
+        parent = run / 'repair'
+        payload(packet(exe, repo, parent, '--against', head, '--single-incremental'))
+    target = 'src/second.py'
+    finding = old_receipts(exe, repo, parent, target)
+    archived = archive / parent.relative_to(run)
+    old_events = read(events)['events']
+    old = payload(recover(exe, repo, tmp_path))['result']
+    first = old['bindings'][str(parent)]
+    base = site(exe, repo, tmp_path, 'code-review')
+
+    def send(action, reject=False, **fields):
+        response = recover(exe, repo, tmp_path, dict(base, source_ref='new-' + action, action=action, **fields))
+        if reject:
+            assert response.returncode and 'Traceback' not in response.stderr
+            return response.stderr
+        return payload(response)['result']
+
+    send('open', session='two', session_used=0, used=0, signature='second', same_failure=0, sources='完整轮')
+    work = dict(session='two', work='second', signature='second', adopt={target: '独立核实第二处问题'})
+    assert '补审请求' in send('reserve', reject=True, request=first['request'], **work)
+    log = tmp_path / 'second.log'
+    log.write_text('FAIL second consumer\n')
+    evidence = dict(log_ref=str(log), log_sha256=sha256(log.read_bytes()).hexdigest(), steps='回滚', command='probe',
+                    expected='静默', actual='通知')
+    bundle = dict(run=str(parent), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0',
+                  evidence=evidence, paths=[target], draft_sources={})
+    request = send('look', paths=[target], message='新轮补审', bundle=bundle)['request']
+    assert request != first['request']
+    send('allow', paths=[target], request=request, message='仅允许本轮修复')
+    task = dict(request=request, reviewer='peer2', number=1, task_id='readonly2', attempt=1)
+    send('attempt', deadline=int(time()) + 300, **task)
+    send('result', stopped=True, status_ref='已释放', response='支持', outcome='reviewed',
+         opinions={target: dict(decision='necessary', basis=target + ':1')}, **task)
+    reserve = dict(request=request, **work)
+    # 即使请求已获独立支持，切换凭据或真实父计划漂移均不得写入预留。
+    unchanged = events.read_bytes()
+    for path, key in [(run.parent / '.review-switch.json', 'record_sha256'), (parent / 'plan.json', 'plan_sha256')]:
+        raw = path.read_bytes()
+        save(path, dict(read(path), **{key: '0' * 64}))
+        send('reserve', reject=True, **reserve)
+        assert events.read_bytes() == unchanged
+        path.write_bytes(raw)
+    assert send('reserve', **reserve) == send('reserve', **reserve)
+    left = base['head']
+    (repo / target).write_text('second fix\n')
+    git(repo, 'add', target)
+    send('check', work='second')
+    commit(repo)
+    base['head'] = sha(repo)
+    assert send('bind', work='second') == send('bind', work='second')
+    send('settle', work='second', result='passed')
+    duplicate = dict(base, **reserve, action='reserve', source_ref='duplicate', time=int(time()))
+    with pytest.raises(MDFError, match='同一父轮'):
+        apply(replay(read(events)['events']), dict(duplicate, work='duplicate', head=left))
+    child = parent / 'repair'
+    payload(packet(exe, repo, child, '--against', left, '--single-incremental'))
+    current = read(child / 'plan.json')['plan']['recovery']
+    assert current['request'] == request and current['paths'] == [target]
+    repair_receipts(exe, repo, child, target, finding)
+    # 替换为旧子轮的真实绑定，即使重算计划摘要也不得通过。
+    path = child / 'plan.json'
+    raw = path.read_bytes()
+    forged = read(path)
+    plan = forged['plan']
+    plan['recovery'] = read(archived / 'repair/plan.json')['plan']['recovery']
+    plan.pop('plan_sha256')
+    forged['plan_sha256'] = plan['plan_sha256'] = digest(plan)
+    save(path, forged)
+    denied = packet(exe, repo, child, '--stage', 'boundary')
+    assert denied.returncode and '补审绑定变化' in denied.stderr
+    path.write_bytes(raw)
+    assert payload(record(exe, repo, run))['result']['recorded']
+    freeze_parent(repo, read(ledger / 'delivery.json'), sha(repo))
+    (repo / A).write_text('next\n')
+    commit(repo)
+    payload(packet(exe, repo, child / 'next'))
+    state = payload(recover(exe, repo, tmp_path))['result']
+    assert state['bindings'][str(archived)] == first
+    assert state['bindings'][str(parent)]['request'] == request
+    assert state['sessions'] == dict(old['sessions'], two=0)
+    assert state['budgets']['verify'] == old['budgets']['verify'] and state['budgets']['code-review']['used'] == 0
+    assert read(events)['events'][:len(old_events)] == old_events and files(archive) == before

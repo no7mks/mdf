@@ -56,6 +56,27 @@ def layers(repo, head):
     return result
 
 
+def archived_parent(folder, parent):
+    """父计划已经 verify_run 重建。仅认已发布切换中同一层的原计划。"""
+    plan = parent['plan']
+    if not (plan.get('abandoned') or plan.get('switch_root_sha256')):
+        return None
+    root = folder
+    while root.name == 'repair':
+        root = root.parent
+    initial = read_json(root / 'plan.json')
+    info = initial['plan']['abandoned']
+    switch = root.parent / '.review-switch.json'
+    require(not switch.is_symlink() and initial['plan_sha256'] == plan.get('switch_root_sha256', parent['plan_sha256'])
+            and read_json(switch) == dict(abandoned=info, plan_sha256=initial['plan_sha256'], record_sha256=digest(initial)),
+            '完整轮切换依据不符，请恢复原件')
+    relative = folder.relative_to(root)
+    depth = len(relative.parts)
+    if depth >= len(info['plans']):
+        return None
+    return dict(run=str(Path(info['archive']) / relative), plan_sha256=info['plans'][depth])
+
+
 def parent_stamp(folder, parent, report, finding, boundary, *, run=None):
     require(finding in old_findings(report), f'缺少父轮 finding {finding}')
     checks = report['boundary_review']['checks']
@@ -65,9 +86,17 @@ def parent_stamp(folder, parent, report, finding, boundary, *, run=None):
     pages = [read_json(folder / f'boundary-{i}.json') for i in range(1, count + 1)] if count > 1 else [index]
     page = next(p for p in pages if boundary in p['expected_boundary_ids'])
     reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((folder / 'reports').glob('*.json'))]
-    return dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
-                receipts_sha256=digest(reports), finding=finding, boundary=boundary, page=page['page_index'],
-                page_sha256=page['packet_sha256'])
+    stamp = dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
+                 receipts_sha256=digest(reports), finding=finding, boundary=boundary, page=page['page_index'],
+                 page_sha256=page['packet_sha256'])
+    archived = archived_parent(folder, parent)
+    if archived:
+        stamp['archived_parent'] = archived
+    return stamp
+
+
+def matches_stamp(src, stamp):
+    return src.get('archived_parent') == stamp.get('archived_parent') and all(src[k] == v for k, v in stamp.items())
 
 
 def repair(repo, parent, report, tip, extra=None):
@@ -108,8 +137,9 @@ def freeze(repo, data, e, state):
     require(re.fullmatch('[0-9a-f]{64}', evidence['log_sha256']), '需实测日志或 trace 摘要')
     check_log(evidence)
     folder = destination(repo, bundle['run'])
-    first = not any(c['input']['run'] == str(folder) for c in state['cases'].values())
     require(not (folder / 'repair/plan.json').exists(), '已有修复窗，请从直接父轮续办')
+    plan_sha = read_json(folder / 'plan.json')['plan_sha256']
+    first = not any(c['input']['run'] == str(folder) and c['input']['plan_sha256'] == plan_sha for c in state['cases'].values())
     parent, report = repair_parent(repo, folder, data, first=first)
     root = folder
     while root.name == 'repair':
@@ -140,7 +170,7 @@ def confirm(repo, data, case, *, writing=False):
     require(not (folder / 'repair/plan.json').exists(), '修复已派发，回原包续办')
     parent, report = repair_parent(repo, folder, data, first=False)
     stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'])
-    require(all(src[k] == v for k, v in stamp.items()), '补审父轮或回执漂移，恢复原件')
+    require(matches_stamp(src, stamp), '补审父轮或回执漂移，恢复原件')
     if not writing:
         current = layers(repo, src['H'])
         require(src['draft'] == current, f"补审草稿漂移，先保全原件 {sorted(set(src['draft']) | set(current))}")
@@ -181,7 +211,7 @@ def verify_window(repo, folder, parent, report, src, window, events, *, run=None
     require(window['P'] == parent['head'] and src['identity'] == parent['delivery'],
             '补审实例或父轮不符')
     stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], run=run)
-    require(all(src[k] == v for k, v in stamp.items()), '补审父证据漂移，请恢复原件')
+    require(matches_stamp(src, stamp), '补审父证据漂移，请恢复原件')
     if window['P'] != window['H']:
         repair(repo, parent, report, window['H'])
     commits = commits_between(repo, window['H'], window['R'])
@@ -216,7 +246,9 @@ def binding(repo, folder, run, parent, report, saved):
         window = state['bindings'][run]
         src = state['cases'][window['request']]['input']
         # 切换后的同名目录属于新的父计划，不能消费已保全的旧窗。
-        if (parent['plan'].get('abandoned') or parent['plan'].get('switch_root_sha256')) and src['plan_sha256'] != parent['plan_sha256']:
+        if src['plan_sha256'] != parent['plan_sha256']:
+            archived = archived_parent(folder, parent)
+            require(archived and archived['plan_sha256'] == src['plan_sha256'], '补审父计划与切换依据不符')
             continue
         result = dict(window, events_sha256=digest(prefix))
         if saved:
