@@ -203,3 +203,27 @@ def test_missing_base_manifest_rejects_preview_and_formal_plan(python_exe, tmp_p
     preview = mdf(python_exe, "incremental-integration-plan", "--repo", str(plain), "--base", missing)
     assert preview.returncode != 0
     assert "缺少" in (preview.stdout + preview.stderr)
+
+
+@pytest.mark.parametrize("stage", ["design", "code-review"])
+@pytest.mark.parametrize("directory", [".agents/rules", "docs/system"])
+def test_review_verify_and_fact_use_same_rule_target(python_exe, tmp_path, stage, directory):
+    from mdf_core.reviewing.prepare import rule_changes
+    _, work, root = started(python_exe, tmp_path)
+    manifest = work / ".mdf/manifest.yaml"
+    base = manifest.read_text()
+    rule = work / directory / "rule.md"
+    rule.parent.mkdir(parents=True, exist_ok=True)
+    rule.write_text("条款\n")
+    relative = rule.relative_to(work).as_posix()
+    for raw in (relative, "./" + relative, relative.replace("/", "//")):
+        manifest.write_text(base + f"rules:\n  {stage}: {raw}\n")
+        commit(work)
+        left = git(work, "rev-parse", "HEAD").stdout.strip()
+        rule.write_text(rule.read_text() + "新条款\n")
+        commit(work)
+        result = plan(python_exe, work, "--base", left)
+        assert "rules_or_contract_changed" in result["review"]["reasons"]
+        assert result["verify"]["action"] == "smart"
+        assert result["fact"]["rules_changed"] == [relative]
+        assert rule_changes(work, left, result["head"], False) == (stage == "code-review")

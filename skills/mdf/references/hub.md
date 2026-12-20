@@ -115,6 +115,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 - 非 `--yolo` 的 deliver 在步骤 3、4 进入步骤 6，且写任务已无独立工作时，才使用审批暂停。
   只读分片、独立 intent、PR 与联调等待、`--yolo` 不引入审批冻结。请求本身不冻结。
 - 当前 active 写入者用 `heartbeat --request-file <JSON>` 上报。JSON 含本 attempt 唯一 `id` 与 `scope`、`return_to`、`evidence`。
+  新请求限 active。原 worker 在 active、pausing、paused 可重传原请求，只读返回请求 state 和当前 status，不代签停写。
+  active 或 pausing 到期优先返回 timed_out，保留首次 prior。保全旧审查包后 Hub 用新计划摘要区分 round。
   每个 attempt 同时最多一条 pending。同 id 同内容回读原状态；同 id 异内容、并发第二条或重开已处理 id 均拒绝。
 - Worker 用 `heartbeat --await-decision <id> --timeout <秒>` 有界等待本轮该请求。与上报、`--paused` 互斥。
   等待不持 state.lock，不起算、不续期。调用时限先到只返回 pending。禁止 sleep 或循环查 status。

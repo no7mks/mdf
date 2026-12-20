@@ -8,6 +8,7 @@ from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import check_binding, delivery_at, identity, previous, states
 from .materials import MATERIAL, material_gap
+from .design_reviews import reviewed_gap
 from .report import require
 from .worktree import git, sha
 
@@ -139,11 +140,17 @@ def closed_report(text):
                 and len(unresolved) == 1 and re.fullmatch(r'无|为空|0\s*项|\[\]', unresolved[0]))
 
 
-def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
+def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None):
     from .local_context import verify_run
     require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续',
             details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
                          reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
+    if 'replaced' not in anchor:
+        checked = (anchor.get('verification') or anchor.get('link') or {}).get('checked_head') or anchor['head']
+        gap = reviewed_gap(repo, checked, left, data, proofs=proofs, frozen=frozen if bindings is not None else frozen or {})
+        if bindings is not None:
+            bindings.update(gap)
+        left = checked
     if 'replaced' in anchor:
         root = Path(anchor['root'])
         checksum, last, tip = receipt_digest(root)
@@ -166,6 +173,8 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
         expected = verification_result(root, end)
         if 'material_proofs' in verification:
             expected['material_proofs'] = verification['material_proofs']
+        tail = verification.get('material_proofs')
+        expected.update(reviewed_gap(repo, tip['head'], end, data, proofs=tail if tail is not None else proofs, frozen=verification))
         require(verification == expected, '历史合流验收已失效')
         verified = initial['plan']['history_verified']
         snap = initial.get('review_snapshot') or {}
@@ -174,12 +183,9 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
         parent_anchor = initial.get('parent')
         frozen = proofs if proofs is not None else snap.get('material_proofs')
         if parent_anchor:
-            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen)
+            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap)
         else:
             require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
-        tail = verification.get('material_proofs')
-        material_gap(repo, tip['head'], end, data, proofs=tail if tail is not None else frozen)
-        material_gap(repo, end, left, data, proofs=frozen)
         record, report = verify_run(repo, last, historical=True, aggregate=False)
         return record, report, verified
     from .rechecks import replay_links
@@ -198,11 +204,12 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None):
     record, report = verify_run(repo, last, historical=True, aggregate=False)
     links = source.get('rechecks') or []
     if links:
-        record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs)
+        record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs, prefix=prefix)
         return record, report, verified
+    if not prefix:
+        require(not (parent / 'next/recheck.json').exists(), '末端 next 留有未计入的验收标记')
     require(str(last) == str(parent), '上轮修复链不完整')
     material_gap(repo, tip['head'], source['head'], data, proofs=proofs)
-    material_gap(repo, source['head'], left, data, proofs=proofs)
     return record, report, verified
 
 
@@ -238,8 +245,9 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     snap = initial['review_snapshot']
     check_frozen_parent(repo, data, snap)
     record, _ = verify_run(repo, last, historical=True, aggregate=not replay)
-    material_gap(repo, record['head'], head, data)
+    previous_result = read_json(root / 'verification.json') if (root / 'verification.json').exists() else None
     result = verification_result(root, head)
+    result.update(reviewed_gap(repo, record['head'], head, data, frozen=previous_result))
     from .materials import proofs_for_range
     tail = proofs_for_range(repo, record['head'], head, data)
     if tail:

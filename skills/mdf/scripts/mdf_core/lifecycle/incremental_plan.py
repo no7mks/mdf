@@ -6,7 +6,7 @@ from mdf_core.execution.modules import load_modules, match, source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.paths import is_evidence_lock
 from mdf_core.lifecycle.delivery_state import locate, safe, split_objectives_steps
-from mdf_core.reviewing.fact_rules import rule_paths_at
+from mdf_core.reviewing.fact_rules import declared_rule_paths, rule_paths_at
 from mdf_core.workspace.gitutil import repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import integration_branch, trunk_branch, target_for
@@ -93,8 +93,8 @@ def surface(repo, commits):
 def rule_paths(repo, ref=None):
     from mdf_core.foundation.paths import load_manifest
     from mdf_core.workspace.merge_policy import manifest_at
-    rules = (manifest_at(repo, ref) if ref else load_manifest(repo)).get("rules") or {}
-    return CONTRACTS | {v for v in rules.values() if isinstance(v, str)}
+    manifest = manifest_at(repo, ref) if ref else load_manifest(repo)
+    return CONTRACTS | {path for _, path in declared_rule_paths(manifest)}
 
 
 def config_paths(paths):

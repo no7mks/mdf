@@ -164,9 +164,8 @@ def prove_prp_bytes(before, after, left, head, commit, path):
     if meta.get('status') != 'ready' or meta2.get('status') != 'implemented':
         fail('材料区间夹带其他文件', left=left, head=head, commit=commit, path=path, reason='prp_status_parse',
              next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口')
-    keys = [line.split(':', 1)[0] for line in front_old.splitlines() if line and not line.startswith((' ', '\t')) and ':' in line]
-    if keys.count('status') != 1 or any(line.startswith((' status:', '\tstatus:', 'status :')) or 'status:' in line and not line.startswith('status:')
-                                        for line in front_old.splitlines()):
+    status_keys = re.findall(r"""(?m)^[ \t]*(?:-[ \t]+)?(?:status|"status"|'status')[ \t]*:""", front_old)
+    if status_keys != ['status:'] or re.search(r'(?m)^[ \t]*(?:<<[ \t]*:|[&*?]\S*[ \t]+status[ \t]*:)', front_old):
         fail('材料区间夹带其他文件', left=left, head=head, commit=commit, path=path, reason='prp_status_shape',
              next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口')
 
@@ -260,7 +259,7 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
     return True
 
 
-def material_gap(repo, left, head, data, *, proofs=None):
+def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     used = []
     for tip, base in commits_between(repo, left, head):
         items = changes(repo, {tip}).get(tip, {})
@@ -269,6 +268,8 @@ def material_gap(repo, left, head, data, *, proofs=None):
             fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config',
                  next_action='未审配置须独立审查，无自动衔接入口')
         for path in sorted(items):
+            if (tip, path) in reviewed:
+                continue
             if not proven_material(repo, base, tip, path, items[path], data, left, head, proofs=proofs):
                 fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='foreign',
                      next_action='额外诊断或不支持材料无自动衔接入口，停止并保留现场')

@@ -158,6 +158,7 @@ def design_review_open(old, sha):
 def dispatch(root, repo, args, payload):
     with transaction(root) as state:
         epoch = state["generation"]
+    run = payload.get("run_dir") if args.kind in ("code-review", "code-review-boundary") else None
     task = assemble(repo, args.kind, args.slot, payload)
     external = args.external.split(",") if args.external else []
     require(not external or set(external) <= ({"all", task["role"], task["slot"], args.kind} | ({"designer"} if args.kind == "baseline" else set())),
@@ -171,6 +172,11 @@ def dispatch(root, repo, args, payload):
         if requested & {"all", task["role"]} or (task["kind"] == "baseline" and "designer" in requested):
             external = [task["role"]]
     with transaction(root) as state:
+        if run:
+            from mdf_core.reviewing.local_context import destination
+            from mdf_core.lifecycle.delivery_state import read_json
+            plan = read_json(destination(repo, run) / "plan.json")
+            require(task["plan_sha256"] == plan["plan_sha256"], "派发期间旧包已隔离", "stale_head")
         for old in records(state):
             if old.get("outcome") == "cancelled":
                 continue

@@ -257,15 +257,24 @@ def consolidate(repo, args):
     if reviewed:
         receipt["strict"] = reviewed
     from mdf_core.lifecycle.consolidate_proof import attach_receipt, inherited_proofs, receipt_identity, write_proof
-    ident = receipt_identity(repo, data)
-    if details["kind"] == "feature" and reviewed and head != start_head:
-        tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
-        proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=tree,
-                                    incremental=args.incremental, reviewed=reviewed)
+    try:
+        ident = receipt_identity(repo, data)
+        if details["kind"] == "feature" and head != start_head:
+            ensure_clean(repo)
+            if current_branch(repo) != source or sha(repo, "HEAD") != head:
+                raise MDFError("strict 后现场变化", code="consolidation_required")
+            tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+            proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=tree,
+                                        incremental=args.incremental, reviewed=reviewed)
+        else:
+            proofs = inherited_proofs(repo, source, ident)
         attach_receipt(receipt, proofs, ident)
-    else:
-        attach_receipt(receipt, inherited_proofs(repo, source, ident), ident)
-    write_json(record, receipt)
+        write_json(record, receipt)
+    except (MDFError, OSError) as exc:
+        mark_pending(repo, source)
+        paths = sorted(p for p in owned if p.startswith("docs/proposals/"))
+        raise MDFError(f"{start_head}..{head} {paths} 证明或回执写入失败，保留现场并核对原件后增量收敛：{exc}",
+                       code="consolidation_required", details=getattr(exc, "details", None)) from exc
     if not args.incremental:
         from mdf_core.lifecycle.target_integration import state_path
         integration_path = state_path(repo, source)

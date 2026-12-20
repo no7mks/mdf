@@ -71,6 +71,8 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
         require(all(k in old for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
                 '合流父证据缺失')
         parent_fields = {k: old[k] for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')}
+        if 'design_rule_reviews' in old:
+            parent_fields['design_rule_reviews'] = old['design_rule_reviews']
         snap.update(parent_fields)
         check_frozen_parent(repo, data, snap)
     else:
