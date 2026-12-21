@@ -25,6 +25,10 @@ def check(value, schema, root=None, path="$"):
             node = node[key]
         return check(value, node, root, path)
     kind = schema.get("type")
+    if kind == ['integer', 'null']:
+        if value is None:
+            return
+        kind = 'integer'
     valid = {"object": isinstance(value, dict), "array": isinstance(value, list),
              "string": isinstance(value, str), "integer": type(value) is int,
              "boolean": type(value) is bool}.get(kind, True)

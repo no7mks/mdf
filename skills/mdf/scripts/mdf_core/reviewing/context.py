@@ -34,10 +34,10 @@ def fingerprint(value):
 
 
 def rules_fingerprint(rules):
-    """协议全文仍交给 reviewer；指纹只记协议版本，兼容修订不使上轮报告失效。"""
+    """协议全文仍交给 reviewer；指纹显式绑定本次 Review 契约修订。"""
     from mdf_core.foundation.constants import PROTOCOL_VERSION
     stamped = dict(rules)
-    stamped["mdf"] = PROTOCOL_VERSION
+    stamped["mdf"] = [PROTOCOL_VERSION, "review-4"]
     return fingerprint(stamped)
 
 

@@ -199,7 +199,7 @@ def incremental_report(state='reopened'):
     from mdf_core.reviewing.context import rules_fingerprint
     prior = {}
     slot = dict(slot_id='r1', shard_id='full', paths=[old['path']])
-    plan = dict(mode='standard', round_number=2, slots=[slot], boundaries=[], assigned_previous_findings={
+    plan = dict(mode='standard', round_number=2, slots=[slot], boundaries=[], parent_adjudications={'r1': {}, 'boundary': {}}, assigned_previous_findings={
         'r1': [dict(old, untouched_path=False)], 'boundary': []})
     context = {'source': 'feature/example', 'delivery_base': '0' * 40, 'review_base': 'a' * 40, 'review_head': 'b' * 40,
                'policy_ref': 'c' * 40, 'rules': {}, 'rules_sha256': rules_fingerprint({}), 'roster': {'reviewers': 1, 'review_strategy': 'replicate'},
@@ -208,7 +208,10 @@ def incremental_report(state='reopened'):
     prior.update(passing(dict(context, review_plan=previous_plan, previous_report=None, context_sha256='prior')))
     prior['reviewers'][0]['findings'] = [old]
     prior.update(decision='changes_requested', adjudications=[dict(id=old['id'], decision='accepted', reason='阻断',
-                                                                  evidence=['src/service.py:1'], needs_reproduction=False)])
+                                                                  evidence=['src/service.py:1'], needs_reproduction=False,
+                                                                  impact_priority=1, impact_basis='', disposition='must_fix')])
+    from mdf_core.reviewing.adjudication import summaries
+    plan['parent_adjudications']['r1'] = summaries(prior)
     context['context_sha256'] = fingerprint(context)
     report = passing(context)
     report['reviewers'][0]['previous_findings'][0]['state'] = state
@@ -227,7 +230,8 @@ def test_reopened_old_blocker_can_be_handed_off_as_needs_review():
     with pytest.raises(MDFError, match='完整 finding'):
         validate(context, report)
     report['reviewers'][0]['findings'] = [finding]
-    report['adjudications'] = [dict(id=finding['id'], decision='needs-review', reason='交回开发侧', evidence=['src/service.py:1'], needs_reproduction=True)]
+    report['adjudications'] = [dict(id=finding['id'], decision='needs-review', reason='交回开发侧',
+                                     impact_priority=None, disposition='pending', impact_basis='', evidence=['src/service.py:1'], needs_reproduction=True)]
     assert validate(context, report)['decision'] == 'needs-review'
 
 
@@ -235,7 +239,7 @@ def test_reopened_old_blocker_cannot_be_silently_downgraded():
     context, report, finding = incremental_report()
     report['reviewers'][0]['findings'] = [{**finding, 'priority': 3}]
     report['adjudications'] = [{'id': finding['id'], 'decision': 'accepted', 'reason': '改为建议',
-                               'evidence': ['src/service.py:1'], 'needs_reproduction': False}]
+                               'evidence': ['src/service.py:1'], 'impact_priority': 1, 'disposition': 'must_fix', 'impact_basis': '', 'needs_reproduction': False}]
     with pytest.raises(MDFError, match='改级'):
         validate(context, report)
 
@@ -249,7 +253,7 @@ def test_reopened_finding_can_be_adjudicated_as_changes_requested():
     context, report, finding = incremental_report()
     report['reviewers'][0]['findings'] = [finding]
     report['adjudications'] = [{'id': finding['id'], 'decision': 'accepted', 'reason': '旧问题仍然成立',
-                               'evidence': ['src/service.py:1'], 'needs_reproduction': False}]
+                               'evidence': ['src/service.py:1'], 'impact_priority': 1, 'disposition': 'must_fix', 'impact_basis': '', 'needs_reproduction': False}]
     report['decision'] = 'changes_requested'
     assert validate(context, report)['decision'] == 'changes_requested'
 
@@ -270,7 +274,7 @@ def test_ci_runner_accepts_confirmed_initial_release_base(python_exe, tmp_path, 
         from support_review import shard
         if 'slot' in body:
             return shard(body['slot'], body['rules_sha256'])
-        return dict(decision='pass', incomplete=[], adjudications=[])
+        return dict(decision='pass', incomplete=[], closures=[], adjudications=[])
     monkeypatch.setattr(runner, 'invoke', invoke)
     args = SimpleNamespace(repo=str(work), source='release/1.2.1', head='HEAD', policy_ref=policy,
                            review_base=policy, previous_report=None, backend='codex', output_dir=str(tmp_path / 'ci'))
@@ -308,7 +312,7 @@ def test_first_release_incremental_round_keeps_fixed_base_and_old_blockers(pytho
     previous['reviewers'][0]['findings'] = [finding]
     previous.update(decision='changes_requested', adjudications=[{
             'id': finding['id'], 'decision': 'accepted', 'reason': '已确认的旧阻断项',
-            'evidence': ['src/service.py:1'], 'needs_reproduction': False}])
+            'evidence': ['src/service.py:1'], 'impact_priority': 1, 'disposition': 'must_fix', 'impact_basis': '', 'needs_reproduction': False}])
     for round_number in range(2):
         (work / 'src/service.py').write_text(f'changed = {round_number}\n')
         commit(work)

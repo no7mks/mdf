@@ -394,6 +394,7 @@ def test_hub_switch(python_exe, tmp_path, monkeypatch):
 def test_nested_pages_and_material_tail(python_exe, tmp_path):
     from test_review_recheck import answer, boundary
     from test_review_recheck_blockers import _large_findings
+    from support_review import adjudicate
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
     left = sha(repo)
@@ -412,6 +413,7 @@ def test_nested_pages_and_material_tail(python_exe, tmp_path):
     save(mid / 'reports/r1.json', row)
     payload(packet(exe, repo, mid, '--stage', 'boundary'))
     save(mid / 'reports/boundary.json', dict(boundary(read(mid / 'boundary-packet.json')), findings=_large_findings(3)))
+    adjudicate(exe, repo, mid)
     last = mid / 'repair'
     parent = sha(repo)
     (repo / 'src/own.py').write_text('repaired\n')

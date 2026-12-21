@@ -92,6 +92,27 @@
 8. 各层授权不跨窗。保留父链、补审记录、日志和回执供 Record、后继和合流回放。回原 Verify scope 补测。
    完整重审仍保留实耗、上限、连续次数、旧项及失败边界。规则影响不明时停止并报告，不以 force 代替证据。
 
+## 本层裁定
+
+先按下节复现，再依[共用协议](reviewer-protocol.md#findings-与裁定)核实每个 ID。
+有账本且 clean 起审的交付层（含 repair、Verify Recheck、合流）在验齐回执后、实际修复或验收前执行以下命令。
+无 finding 且无须专门核实旧项关闭时省略。dirty、无账本、独立上下文用原草稿或报告。只读不进入本步。
+
+```bash
+python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --output-dir "$RUN" \
+  --stage adjudicate --adjudications-file "$INPUT"
+```
+
+- 仓外 INPUT 也放在本层目录外。JSON 对象含本层 plan_sha256、previous_sha256（首次 null，此后为上次返回的 sha256）、
+  basis（本次依据）、adjudications 和 closures 两个数组。格式见[交付 schema](../assets/templates/ci-review-report.schema.json)。
+- 本地每条 adjudication 另加 reproduction、reproduction_result 和 processing_priority。
+  有有效红测记 failing_test，取原级。无法构造记 unavailable，静态意见记 static。后二者取 min(3, priority + 1)。
+  从原级算一次，记录结果、限制和替代证据。实际影响独立核实，静态可证高影响即使没有红测仍须修复。
+- 用当前层 adjudications.json 的 revisions 逐条保留输入摘要、请求、前项和裁定摘要。原请求可重传，不回退生效版本。
+  仅未封存且无后继时可据新事实追加。补审绑定当时前缀，不扩大修复授权。不得编辑、移除原件或写进 reports。
+- 末层必须 pass。needs-review 先补证或纠正，changes_requested 按真实修复开 repair。可直接验收时不造空提交。
+  隔轮复现须回查历史原 ID、轮次和新事实。终稿无 SHA，保留规则指纹、原 ID、回归证据和待跟进去向。
+
 ## 缺陷复现
 
 全部独立报告齐全后，由 main Agent 汇总去重，构建并运行 failing test，再裁定 finding。
@@ -108,7 +129,7 @@
 | test 或环境错误 | 由 main Agent 在步骤 3 修正复现方法；无法继续则记录尝试、限制及其他证据，交步骤 3 降级裁定。 |
 | 无法构建 test | 说明原因与其他证据，交步骤 3 降级裁定；不得仅报告猜测。 |
 
-- 步骤 3 汇总去重后按合并证据裁定，无有效 failing test 的 finding 按既有优先级降低一级，最低级仍保留。
+- 步骤 3 汇总去重后按合并证据裁定，无有效 failing test 的 finding 只将处理级降低一级，最低级仍保留。
   - 记录原级别、有效级别与降级理由；同一 finding 不因多份报告或续办重复降级，补齐有效 failing test 后按原级别重新裁定。
   - 级别与采纳决定分别记录，不因缺少 test 判为无效或直接不采纳；未定义优先级时按下表处理。
 

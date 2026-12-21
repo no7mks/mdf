@@ -19,16 +19,30 @@ def sealed(packet, message="审查授权输入损坏"):
     return packet
 
 
+def input_stamp(packet):
+    # 逐页列表和同一列表的总摘要是同一授权。单页和 2A 直接绑定原包。
+    sealed(packet)
+    if 'pages' in packet:
+        return digest(packet['pages'])
+    return packet.get('pages_sha256', packet['packet_sha256'])
+
+
+def verify_input(task, packet):
+    require(input_stamp(packet) == task['review_input_sha256'], '审查包与派发授权不符', 'hub_corrupt')
+
+
 def slot_context(packet):
     slot = packet["slot"]
     return dict(rules_sha256=packet["rules_sha256"], paths=list(packet.get("paths", slot["paths"])),
                 review_plan=dict(round_number=packet["round_number"],
+                                 parent_adjudications={slot["slot_id"]: packet["parent_adjudications"]},
                                  assigned_previous_findings={slot["slot_id"]: packet["assigned_previous_findings"]}))
 
 
 def page_context(page):
     return dict(rules_sha256=page["rules_sha256"],
                 review_plan=dict(round_number=page["round_number"], boundaries=page.get("boundaries", []),
+                                 parent_adjudications={"boundary": page["parent_adjudications"]},
                                  assigned_previous_findings={"boundary": page["assigned_previous_findings"]}))
 
 
@@ -93,7 +107,7 @@ def load_pages(task, payload, packet):
     for i, file in enumerate(files[1:], 1):
         page = sealed(read_object(file), "分页输入损坏")
         require(isinstance(page.get("expected_boundary_ids"), list)
-                and isinstance(page.get("assigned_previous_findings"), list)
+                and isinstance(page.get("assigned_previous_findings"), list) and isinstance(page.get("parent_adjudications"), dict)
                 and type(page.get("round_number")) is int, "分页输入损坏", "hub_corrupt")
         require(type(page.get("page_index")) is int and page["page_index"] == i
                 and type(page.get("total_pages")) is int and page["total_pages"] == total
@@ -111,7 +125,7 @@ def load_pages(task, payload, packet):
 def check_slot(packet, row):
     sealed(packet)
     require(isinstance(packet.get("slot"), dict) and "assigned_previous_findings" in packet
-            and "round_number" in packet and "rules_sha256" in packet, "审查授权输入损坏", "hub_corrupt")
+            and isinstance(packet.get("parent_adjudications"), dict) and "round_number" in packet and "rules_sha256" in packet, "审查授权输入损坏", "hub_corrupt")
     body = take_receipt(row, packet)
     validate_slot(slot_context(packet), packet["slot"], body, packet_only=True)
 
@@ -128,7 +142,7 @@ def check_boundary(task, payload, packet, row):
             "单页边界授权形态无效", "hub_corrupt")
     sealed(packet)
     require("expected_boundary_ids" in packet and "assigned_previous_findings" in packet
-            and "round_number" in packet and "rules_sha256" in packet, "审查授权输入损坏", "hub_corrupt")
+            and isinstance(packet.get("parent_adjudications"), dict) and "round_number" in packet and "rules_sha256" in packet, "审查授权输入损坏", "hub_corrupt")
     if isinstance(row, dict):
         if "page_index" in row:
             fail(child("$", "page_index"), "为额外字段")
@@ -142,6 +156,7 @@ def check_boundary(task, payload, packet, row):
 def check_submit_review(root, task, row):
     payload = envelope(root, task)["shared"]["payload"]
     packet = payload.get("packet")
+    verify_input(task, packet)
     if task["kind"] == "code-review":
         require(isinstance(packet, dict), "审查授权输入损坏", "hub_corrupt")
         if "layers" in packet:

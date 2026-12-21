@@ -105,11 +105,12 @@ def check_inputs(root, boundary):
 
 
 def validate_page(ctx, row, page, number, *, packet_only=False, path="$"):
-    reopened = validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'],
+    validate_boundary(ctx, row, page['expected_boundary_ids'], page['assigned_previous_findings'],
                                  packet_only=packet_only, path=path)
+    retained = {item['id'] for item in row.get('previous_findings', [])}
     findings_path = child(path, "findings")
     for index, finding in enumerate(row['findings']):
-        if finding['id'] not in reopened:
+        if finding['id'] not in retained:
             require(finding['id'] == f"r{page['round_number']}-boundary-f{number}", '跨页 finding 序号不连续',
                     child(f"{findings_path}[{index}]", "id"))
             number += 1
@@ -121,6 +122,7 @@ def page_context(ctx, page):
     plan['boundaries'] = page.get('boundaries', plan.get('boundaries', []))
     plan['assigned_previous_findings'] = dict(plan.get('assigned_previous_findings', {}),
                                               boundary=page['assigned_previous_findings'])
+    plan['parent_adjudications'] = dict(boundary=page['parent_adjudications'])
     return dict(ctx, review_plan=plan, rules_sha256=page.get('rules_sha256', ctx['rules_sha256']))
 
 

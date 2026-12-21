@@ -107,7 +107,8 @@ def test_hunks_and_boundary_budget():
     assert hunks(diff)[0]['long_lines'][0]['window_bytes'] == 8192
     assert hunks(diff)[1]['offset'] == diff.index('@@ -5')
     edges = [dict(kind='contract_change', slots=['r1'], contract='x.proto', source='X' * 2048, boundary_id=str(i)) for i in range(90)]
-    plan = dict(mode='standard', boundaries=edges, slots=[dict(model='first')], assigned_previous_findings={'boundary': []}, round_number=1)
+    plan = dict(mode='standard', boundaries=edges, slots=[dict(model='first')], parent_adjudications={'boundary': {}},
+                assigned_previous_findings={'boundary': []}, round_number=1)
     ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules_sha256='r', contract_diffs={'x.proto': diff})
     rows = [dict(slot_id='r1', handoff_digest=dict(boundary_hints=['api:1'], exported_changes=['api:3']))]
     batches = pages(ctx, rows)
@@ -119,7 +120,8 @@ def test_hunks_and_boundary_budget():
 def test_many_hints_on_shared_edge_are_paged_without_loss():
     names = [f'r{i}' for i in range(1, 11)]
     edge = dict(boundary_id='b01-test', slots=names, kind='module_dependency', source='app', target='api')
-    plan = dict(mode='sharded', boundaries=[edge], slots=[dict(model=None)], assigned_previous_findings={'boundary': []}, round_number=2)
+    plan = dict(mode='sharded', boundaries=[edge], slots=[dict(model=None)], parent_adjudications={'boundary': {}},
+                assigned_previous_findings={'boundary': []}, round_number=2)
     ctx = dict(review_plan=plan, review_base='a', review_head='b', policy_ref='c', rules_sha256='r', contract_diffs={})
     reports = [dict(slot_id=name, handoff_digest=dict(boundary_hints=['审' * 240] * 30, exported_changes=[])) for name in names]
     batches = pages(ctx, reports)
@@ -202,7 +204,8 @@ def test_export_checks_only_for_sharded_slots(tmp_path, strategy, trigger):
     cfg = config(tmp_path, {'core': ['src/**']})
     paths = ['src/a.py', 'src/b.py']
     plan = plan_review(paths, cfg, rows(paths), {}, roster=dict(reviewers=2, review_strategy=strategy))
-    plan.update(boundaries=graph(plan, cfg, [], {}, None), round_number=2, assigned_previous_findings={'boundary': []})
+    plan.update(boundaries=graph(plan, cfg, [], {}, None), round_number=2, parent_adjudications={'boundary': {}},
+                assigned_previous_findings={'boundary': []})
     assert not plan['boundaries']
     expected = []
     reports = [dict(slot_id=s['slot_id'], handoff_digest=dict(exported_changes=[], boundary_hints=[])) for s in plan['slots']]
