@@ -144,7 +144,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 - `--read-only` 不改 HEAD/index/refs/objects；不跑 hooks/filters/tests；不修、不 commit、不勾 objectives。单独 `--against` 仍可进入 Repair。
 - findings 含位置、触发、影响、证据与 P0–P3。未审查不得写入 incomplete，也不得把 decision 写成 needs-review。
 - context/report 记录 against、head、rules_sha256 与 context_sha256。
-- `rules_sha256` 使用协议版本号，不使用 reviewer-protocol 全文。兼容修订不使上轮报告失效。
+- `rules_sha256` 使用协议版本号，不使用 reviewer-protocol 全文。历史还须重算计划与原包，文案变化也会失配。
 - `--read-only` 在步骤 2 保存 context.json；步骤 5 用原 against 重跑 review-context，核对 context_sha256 与 head。
   - 一致才出报告；否则回 2 重审；不复用旧通过结论；失败读日志报 error。
   - 交付进入过步骤 3 或 4 后，步骤 5 不再重跑 review-context，也不回步骤 2。
@@ -275,11 +275,11 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 ### 独立审查
 
 本节是步骤 2 的派发与审查，只读同样适用。`--read-only` 只跳过步骤 3 与 4。
-主 Agent 为原生 reviewer 与 Hub instructions 先填入 [公共派工头](dispatch-header.md)，紧接下列白盒审查 opening，再附本槽上下文与输出约束：
-
-> 以最严苛的白盒测试专家视角审查实现代码和测试用例，主动挑战实现逻辑与测试的充分性，
-> 寻找隐藏缺陷和覆盖盲区。以证据核实逻辑正确性与测试有效性，不因测试通过就认定实现正确。
-> 严格只读 worktree，不写文件、不运行 tests；返回位置、触发条件、影响、静态证据和建议优先级，由主 Agent 核实。
+主 Agent 按 [公共派工头](dispatch-header.md) → [Code Review opening](reviewer-protocol.md#code-review-opening) →
+[轮次指令](reviewer-protocol.md#轮次指令) → 角色约束和本槽材料派工。
+原生任务填实头字段，2A 按共用协议原文提取前两段，接上其余规则。交付包已分离前两段，只读包须自行分离。
+2B 页内附「影响与复核」，不再重复。
+Hub 自动组装，instructions 只传本槽正文。保留完整包核验，交给模型的每段只出现一次。
 
 派发：
 
@@ -326,7 +326,7 @@ CLI 只提供确定性 context；前缀 `python3 -B "$MDF_ROOT/scripts/mdf.py"`�
 
 - 每份报告均声明审查种类（首轮 | 增量）、派发所用 tip（base / 左端点 /
   review_head）、已完成的审查范围及未完成项；无未完成项时明确写无。
-- 增量轮次须有上轮问题复核表，逐项写明仍解决 / 复开 / 不适用。
+- 增量轮次须有上轮问题复核表，逐项写明已解决 / 延后 / 复开 / 不适用。
 - 发现问题时列出问题位置、触发条件、影响与证据；无问题时明确说明未发现问题。
 - reviewer 为 finding 附建议原级别和静态证据；行为复现与降级记录由 main Agent 在步骤 3 补入草稿与终稿。
   - reviewer 没有 failing test 不影响报告完整性，也不提前触发降级。

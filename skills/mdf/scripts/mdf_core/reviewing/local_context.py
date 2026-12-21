@@ -10,7 +10,7 @@ from mdf_core.lifecycle.delivery_state import digest, read_json
 from mdf_core.workspace.gitutil import git_is_clean, repo_path, require_git_root, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .boundaries import pages
-from . import attempt, history, packet_files, superseded
+from . import attempt, history, packet_files, superseded, verdicts
 from .capacity import MAX_PACKET_BYTES, enforce, serialized
 from .context import context
 from .prepare import delivery_of, local, options, rule_changes
@@ -40,11 +40,6 @@ def write(path, value):
     Path(stream.name).replace(path)
 
 
-def header():
-    path = Path(__file__).resolve().parents[3] / 'references/dispatch-header.md'
-    return path.read_text().split('```text\n', 1)[1].split('\n```', 1)[0]
-
-
 def seal(body, limit=MAX_PACKET_BYTES):
     body['packet_sha256'] = digest(body)
     enforce(body, limit)
@@ -59,10 +54,15 @@ def shard_packet(repo, ctx, slot):
     ref = None if plan['dirty'] else plan['head']
     measurement = measure(repo, text, ref=ref, policy_ref=ctx['policy_ref'] if ref else None, review=True)
     key = slot['slot_id']
-    body = dict(dispatch_header=header(), rules=ctx['rules'], rules_sha256=ctx['rules_sha256'],
+    from .prompts import remaining_rules
+    rules = ctx['rules']
+    if ctx.get('hub_overhead'):
+        rules = dict(rules, mdf=remaining_rules(rules['mdf']))
+    body = dict(rules=rules, rules_content_sha256=digest(ctx['rules']), rules_sha256=ctx['rules_sha256'],
                 context_sha256=ctx.get('context_sha256'), plan_sha256=plan['plan_sha256'],
                 left=plan['left'], head=plan['head'], policy_ref=ctx['policy_ref'], round_number=plan['round_number'],
                 snapshot_digest=ctx.get('snapshot_digest'), slot=slot, paths=paths, measurement=measurement,
+                parent_adjudications=plan['parent_adjudications'][key],
                 assigned_previous_findings=plan['assigned_previous_findings'][key])
     for field in ('rule_diffs', 'policy_diffs'):
         if field in plan:
@@ -76,6 +76,9 @@ def shard_packet(repo, ctx, slot):
         if plan.get('rule_paths'):
             body['commit_evidence']['rule_paths'] = plan['rule_paths']
     reserve = ctx.get('hub_overhead', {}).get(key, HUB_WRAPPER_BYTES if ctx.get('snapshot_digest') else 0)
+    if not ctx.get('snapshot_digest'):
+        from .prompts import reviewer_prompt
+        reserve = len(reviewer_prompt(plan['round_number'], key).encode())
     limit = MAX_PACKET_BYTES - reserve
     if plan['integration'] and serialized(dict(body, packet_sha256='0' * 64)) > limit:
         packet_files.compact_evidence(body, ctx)
@@ -241,14 +244,14 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
                                           (original.name == 'next' and parent.get('complete_history', False)))
     if saved:
-        require(record == saved, '审查计划或快照漂移')
+        require(record == saved, f'{root} 审查计划或快照漂移，轮次 {plan["round_number"]}，规则 {plan["rules_sha256"]}')
         if plan['dirty']:
             packet_files.dirty_layers(repo, root, ctx)
         ctx['packets'] = {}
         for slot in plan['slots']:
             expected = shard_packet(repo, ctx, slot)
             ctx['packets'][slot['slot_id']] = expected
-            require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, '分片输入被修改')
+            require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, f'{root} 分片输入被修改，槽位 {slot["slot_id"]}')
         packet_files.index_files(root, ctx)
         if record['review_snapshot'] or record['delivery']:
             require(set(root.glob('shard-*.json')) == {root / f'shard-{key}.json' for key in ctx['packets']}, '分片集合不符')
@@ -281,7 +284,7 @@ def boundary_input(repo, root, ctx):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False, original=None):
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False):
     saved = read_json(root / 'plan.json')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
     ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original)
@@ -305,7 +308,9 @@ def verify_run(repo, root, *, historical=False, aggregate=False, original=None):
         own.update(reachable(repo, '--no-merges', record['head'], '--not', record['delivery']['start'], *refs))
     if record['review_snapshot']:
         own.update(record['plan']['integration']['own_commits'])
-    return record, dict(reviewers=reviewers, boundary_review=result, local_commits=sorted(own))
+    report = dict(reviewers=reviewers, boundary_review=result, local_commits=sorted(own))
+    verdicts.replay(root, ctx, record, report, writing=writing)
+    return record, report
 
 
 def repair_parent(repo, folder, data, *, first=True):
@@ -436,8 +441,7 @@ def coverage_gate(repo, left, head, pointer, run_dir):
         require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
         record, report = repair, result
     require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
-    require(not any(item['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
-                    for item in row['previous_findings']), '复开项未关闭，不得推进 clear')
+    verdicts.require_pass(report)
     return None
 
 
@@ -477,6 +481,7 @@ def publish_shards(repo, root, ctx, record, pending):
     elif (root / 'plan.json').is_file():
         old = read_json(root / 'plan.json')
         require(not old.get('review_snapshot'), '不得覆盖合流记录')
+        require(not (root / verdicts.NAME).exists(), '已有裁定记录，不得覆盖派发输入')
         require(root.name not in ('next', 'repair') or not old.get('delivery'), '不得覆盖本地交付记录')
     else:
         require(not any(root.glob('boundary-*.json')) and not (root / 'reports/boundary.json').exists(), '输出目录含未归属的边界文件')
@@ -531,6 +536,15 @@ def command_packet(args):
     require(not reports.is_symlink(), '回执目录不得为 symlink')
     result = dict(output_dir=str(root), stage=args.stage)
     from .rechecks import is_recheck, protect_write
+    source = getattr(args, 'adjudications_file', None)
+    require(bool(source) == (args.stage == 'adjudicate'), 'adjudicate 须且仅可搭配 --adjudications-file')
+    if args.stage == 'adjudicate':
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
+                         args.single_incremental, args.paths_file, args.verify_recheck)), 'adjudicate 只接受已派发的当前层')
+        with finish_lock(repo):
+            result.update(verdicts.append(repo, root, source))
+        return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'recheck':
         require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
                          args.single_incremental, args.paths_file, getattr(args, 'verify_recheck', False))),
@@ -565,7 +579,7 @@ def command_packet(args):
     saved = read_json(root / 'plan.json')
     from mdf_core.lifecycle.pull_finish import finish_lock
     protect_write(root)
-    locked = saved.get('review_snapshot') or root.name in ('next', 'repair') or is_recheck(saved)
+    locked = saved.get('delivery') or root.name in ('next', 'repair') or is_recheck(saved)
     with finish_lock(repo) if locked else nullcontext():
         protect_write(root)
         require(read_json(root / 'plan.json') == saved, '原包已移动')
@@ -579,6 +593,8 @@ def command_packet(args):
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
         old = root / 'boundary-packet.json'
         if (not boundary and old.is_file()) or (boundary and (not old.is_file() or read_json(old) != boundary[0])):
+            if (root / verdicts.NAME).exists():
+                verdicts.writable(repo, root)
             (reports / 'boundary.json').unlink(missing_ok=True)
             for page in reports.glob('boundary-*.json'):
                 page.unlink()

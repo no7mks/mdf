@@ -45,7 +45,8 @@ def ctx(**overrides):
                 assignments[key].append(dict(finding, untouched_path=False))
     result['review_plan'] = dict(slots=slots, mode='sharded', effective_strategy='partition', plan_sha256='digest',
                                  left=result['review_base'], head=result['review_head'], size={}, dirty=False, integration={},
-                                 round_number=2 if result['previous_report'] else 1, assigned_previous_findings=assignments, boundaries=[])
+                                 round_number=2 if result['previous_report'] else 1, assigned_previous_findings=assignments,
+                                 parent_adjudications={k: {} for k in assignments}, boundaries=[])
     result.setdefault('diff', '')
     result['context_sha256'] = fingerprint(result)
     return result
@@ -84,7 +85,7 @@ def test_ci_runner_keeps_independent_partition_and_owner_boundary(monkeypatch, t
     def invoke(repo, backend, prompt, body, schema, prefix):
         calls.append(body)
         if 'slot' not in body:
-            return dict(decision='pass', incomplete=[], adjudications=[])
+            return dict(decision='pass', incomplete=[], closures=[], adjudications=[])
         return shard(body['slot'], body['rules_sha256'], assigned=body['assigned_previous_findings'])
     monkeypatch.setattr(module, 'invoke', invoke)
     args = SimpleNamespace(repo=str(repo), source='feature/x', head='HEAD', policy_ref='develop',

@@ -33,6 +33,50 @@ def same_round(a, b):
         a["local"]["identity"] == b["local"]["identity"])
 
 
+def same_group(a, b):
+    return same_round(a, b) or (a['role'] == b['role'] == 'reviewer'
+                                and all(a[k] == b[k] for k in ('instance', 'delivery_slug', 'plan_sha256', 'snapshot'))
+                                and a['local']['identity'] == b['local']['identity'])
+
+
+def correction(root, state, source, run, task, external, yolo):
+    from .operations import result
+    from mdf_core.reviewing.local_context import destination
+    from mdf_core.reviewing.verdicts import writable
+    require(isinstance(source, str) and source in state['history'], '纠正须引用已释放的原任务')
+    old = state['history'][source]
+    require(old.get('outcome') == 'accepted' and old['role'] == task['role'] == 'reviewer'
+            and old['plan_sha256'] == task['plan_sha256'] and old['snapshot'] == task['snapshot']
+            and old['local'] == task['local'] and old['review_dir'] == task['review_dir'] and same_group(old, task), '纠正须沿用原计划和快照')
+    result(root, old)
+    repo = Path(task['local']['owner'])
+    folder = destination(repo, run)
+    writable(repo, folder)
+    require(old['slot'] == task['slot'] or (old['kind'] == 'code-review' and task['kind'] == 'code-review-boundary'),
+            '仅可纠正原槽及受影响的边界槽')
+    token = digest(encode([task['plan_sha256'], source, old['attempt'], old['result_sha256']]))
+    group = [t for t in records(state) if t['role'] == 'reviewer' and same_group(t, task)
+             and all(t[k] == task[k] for k in ('review_dir', 'plan_sha256', 'snapshot'))]
+    if old['kind'] == 'code-review' and task['kind'] == 'code-review-boundary':
+        accepted = next((t for t in group if t['round'] == token and t['slot'] == old['slot']
+                         and t.get('correction_task') == source and t.get('outcome') == 'accepted'), None)
+        path = folder / 'reports' / f"r{old['index']}.json"
+        require(accepted and path.is_file() and read(path) == result(root, accepted),
+                '须先验收并落盘本轮 2A 纠正回执，再重建边界包')
+    prior = [t for t in group if t['slot'] == task['slot'] and t.get('outcome') == 'accepted']
+    prior = max(prior, key=lambda t: t['finished'], default=old)
+    require(not prior['forced'] or external, '纠正不得放宽原外派要求')
+    previous = [t for t in group if t['round'] == token and t['slot'] == task['slot'] and t.get('correction_task') == source]
+    if previous:
+        # 任务按 ID 落盘，顺序不代表时间。两项累计实耗都不能因作废后重派而回退。
+        task.update(correction_task=source, failures=max(t['failures'] for t in previous),
+                    rejections=max(t['rejections'] for t in previous))
+        return token
+    require(yolo or prior['rejections'] < 4, '验收打回已达四轮')
+    task.update(correction_task=source, failures=prior['failures'], rejections=prior['rejections'] + 1)
+    return token
+
+
 def records(state):
     return [*state["active"].values(), *state["history"].values()]
 
@@ -60,7 +104,7 @@ def candidates(state, task, pool):
         if any(t["worker_id"] == wid and t["status"] in ("active", "pausing", "paused", "timed_out")
                for t in state["active"].values()):
             continue
-        if any(same_round(t, task) and t["slot"] != task["slot"] and wid in t["workers"]
+        if any(same_group(t, task) and t["slot"] != task["slot"] and wid in t["workers"]
                and not isolated_slots(w, task, t) for t in records(state)):
             continue
         choices.append(w)
@@ -146,6 +190,7 @@ def require_baseline_head(root, state, task, payload):
     require(task["input_sha"] == latest.get("output_sha"),
             "design-review 只审 Baseline 刚刚提交的那一次", "stale_head")
     body = envelope(root, latest)["shared"]["payload"]
+    require(payload.get('project_rule') == body.get('project_rule'), '设计规则已变化，回 Clarify 重新确认')
     require(payload.get("confirmed_design") == body.get("confirmed_design"),
             "design-review 的方案必须与已验收 Baseline 收到的原文一致", "invalid_roster")
 
@@ -159,6 +204,9 @@ def dispatch(root, repo, args, payload):
     with transaction(root) as state:
         epoch = state["generation"]
     run = payload.get("run_dir") if args.kind in ("code-review", "code-review-boundary") else None
+    source = payload.pop('correction_task', None)
+    if source is not None:
+        payload['round'] = payload.get('plan_sha256')
     task = assemble(repo, args.kind, args.slot, payload)
     external = args.external.split(",") if args.external else []
     require(not external or set(external) <= ({"all", task["role"], task["slot"], args.kind} | ({"designer"} if args.kind == "baseline" else set())),
@@ -178,6 +226,10 @@ def dispatch(root, repo, args, payload):
             path = destination(repo, run) / "plan.json"
             require(path.is_file(), "派发期间旧包已隔离或切换中，核对当前派发目录后重试", "stale_head")
             require(task["plan_sha256"] == read_json(path).get("plan_sha256"), "派发期间旧包已隔离", "stale_head")
+        if source is not None:
+            require(run, '纠正仅用于 Code Review')
+            payload['round'] = task['round'] = correction(root, state, source, run, task, bool(external), args.yolo)
+            task['input_digest'] = digest(encode([task['input_digest'], source, task['round']]))
         for old in records(state):
             if old.get("outcome") == "cancelled":
                 continue
@@ -207,9 +259,9 @@ def dispatch(root, repo, args, payload):
                 else:
                     require(False, f"尚未验收 {branch}")
         task.update(task_id=uuid.uuid4().hex, attempt=1, status="queued", worker_id=None, workers=[],
-                    failures=0, rejections=0, yolo=args.yolo, forced=bool(external), deadline=None)
+                    failures=task.get('failures', 0), rejections=task.get('rejections', 0), yolo=args.yolo, forced=bool(external), deadline=None)
         if task.get("sharded"):
-            task["deadline"] = next((old["deadline"] for old in records(state) if same_round(old, task)
+            task["deadline"] = next((old["deadline"] for old in records(state) if same_group(old, task)
                                      and old.get("plan_sha256") == task["plan_sha256"] and old["deadline"]), None)
         online = None
         if not args.no_external:
@@ -260,6 +312,8 @@ def claim(root, args):
                     if task["role"] == "reviewer":
                         from mdf_core.reviewing.capacity import MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES, enforce
                         limit = MAX_BOUNDARY_BYTES if task["kind"] == "code-review-boundary" else MAX_PACKET_BYTES
+                        from .review_gate import verify_input
+                        verify_input(task, value['shared']['payload']['packet'])
                         enforce(dict(worker_id=wid, **value), limit)
                 except (MDFError, OSError, ValueError) as exc:
                     expired = False

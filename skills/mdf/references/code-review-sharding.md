@@ -89,7 +89,7 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 1. 普通交付用与 prepare 相同的参数执行 `review-packet --repo <repo> --output-dir <run>`。
    - 显式 against 与只读先执行 `review-context --repo <repo> --against <sha> --output-file <ctx>`。
    - 再用 `review-packet --repo <repo> --context-file <ctx> --output-dir <run>`，所有文件放仓外。只读禁走 Hub。
-2. 主 Agent 仅读摘要与 plan.json。按 [公共派工头](dispatch-header.md) 填入本槽实值，交付对应的 shard-rN.json。
+2. 主 Agent 仅读摘要与 plan.json。按[独立审查](code-review.md#独立审查)组装本槽任务，保留对应的 shard-rN.json。
    - 每槽只接收本槽路径、固定版本、规则、测量、旧项与必要证据引用。controller 保留内部 diff 供 CI Owner 取证。
    - 按[共用协议](reviewer-protocol.md)逐路径自取固定对象与 diff，按需分窗读完。缺少必需对象不得改读当前 HEAD 或放行。
    - dirty 以包内规则为准。按 layers 的存在性、mode 与 run_dir 中的只读内容分别核对 left → index、index → worktree 和新增文件。
@@ -161,12 +161,14 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   本实例有父轮时，即使其他分支改写共享 clear，也从本实例继续。review-prepare 只供预览，禁止另起无父目录。
   Core 从固定端点重算历史计划并校验回执。以验父并路由旧项后的 plan.json 判定 skip。skip 不跑 boundary 或 Record，保留 clear 和指针。
 - 每个新 finding 使用 `r<轮次>-<slot_id>-f<序号>`，边界槽为 boundary。旧项合并两阶段全部 findings，不按裁定过滤，ID 不得重复。
+  保全旧包后完整重审沿用轮次。新项避开已交 ID，不能以关闭旧项再用原 ID 表示新项。
 - 原 ID 完整匹配 `r[1-9][0-9]*-boundary-f[1-9][0-9]*` 的恒归 2B。转派和复开不改变来源。
   - 其余先按精确移动目标或原路径选 2A，再按所属 module 选。同级取首槽，均未命中交可分页的 2B。
   - module 只用于选人。映射后的路径不在本轮变化的 review paths 和 contract_changes 并集中即为 untouched_path。
   - 真空 diff 仍有旧项时保留一个空路径、空 module 的 2A 槽。旧项全交 2B，不得判已修。
 - 每项恰好复核一次。resolved 或 not_applicable 要有可定位证据。untouched_path 解决须引用本轮变化路径，含 sourceset 外的契约。
-  reopened 保留原 ID、级别和完整证据，不得 pass。
+  deferred 与 reopened 均保留原 ID、级别和完整证据，不占新序号。仅前者可按[裁定规则](reviewer-protocol.md#影响与复核)继续延后。
+  各槽或页的 parent_adjudications 与旧项并列，按 ID 提供父裁定摘要，单条最多 512 B。未决和缺失不等于已延后。
 - 修复提交后用 `--against <原审查 HEAD> --single-incremental --output-dir <run>/repair` 重走两阶段，复核旧项并只审本轮变化及本轮边界。
   - 修复须触及上轮 finding 或结果为 finding 的边界所指文件，含证据引用、契约、边界两端和精确移动目标。
   - [独立补审](code-review-repair.md#恢复与独立补审)核准的路径也计入本窗相关范围。

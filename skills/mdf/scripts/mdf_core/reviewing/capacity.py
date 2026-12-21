@@ -22,8 +22,9 @@ def serialized(value):
 
 
 def enforce(value, limit=MAX_PACKET_BYTES):
-    if serialized(value) > limit:
-        raise MDFError("审查载荷超限，请精简规则或改用更大窗口执行器", code="review_capacity")
+    size = serialized(value)
+    if size > limit:
+        raise MDFError(f"审查载荷超限，需要 {size} B，可用 {limit} B", code="review_capacity")
 
 
 def metrics(rows):

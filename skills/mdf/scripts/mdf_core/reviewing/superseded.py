@@ -14,7 +14,7 @@ def observed(root):
     while True:
         reports = folder / 'reports'
         require(reports.is_dir() and not reports.is_symlink(), '合流回执目录丢失')
-        for path in [folder / 'plan.json', *folder.glob('boundary-*.json'), *reports.glob('*.json')]:
+        for path in [folder / 'plan.json', *folder.glob('adjudications.json'), *folder.glob('boundary-*.json'), *reports.glob('*.json')]:
             stamp = path.stat().st_mtime_ns if path.parent == reports else None
             files[str(path.relative_to(root))] = digest([read_json(path), stamp])
         if not (folder / 'repair').exists():
@@ -36,6 +36,13 @@ def remember(repo, folder, record, *, verified=False):
         root = root.parent
     path, state = check_binding(repo, root, read_json(root / 'plan.json'))
     evidence = observed(root)
+    for key, value in state['observed'].items():
+        if key.endswith('adjudications.json'):
+            require(key in evidence, f'已观察裁定缺失 {key}')
+            if evidence[key] != value:
+                from .verdicts import revisions
+                rows = revisions((root / key).parent)
+                require(len(rows) > 1 and digest([dict(revisions=rows[:-1]), None]) == value, f'已观察裁定前缀变化 {key}')
     require(read_json(path) == state, '记录回执期间合流尝试发生变化')
     if 'verification.json' in state['observed'] and 'verification.json' not in evidence:
         require(any(k.startswith('reports/r') and evidence.get(k) != v for k, v in state['observed'].items()),
@@ -134,6 +141,12 @@ def recover(repo, root, last, link):
     require(expected == {p.stem for p in reports.glob('*.json')}, '前轮回执集合不符')
     if not expected or (has_pages and not any(k.startswith('boundary') for k in expected)):
         require(reports.stat().st_mtime_ns == link['reports_stamp'], '前轮回执已被移除')
+    if (last / 'adjudications.json').exists():
+        from .local_context import verify_run
+        record, prior = verify_run(repo, last, historical=True)
+        if ctx.get('previous_report'):
+            prior['boundary_review']['checks'].extend(c for c in ctx['previous_report']['boundary_review']['checks'] if c['result'] == 'finding')
+        return record, retain_assigned(plan, prior)
     # 仅保留已提交的线索。失败 check 约束合流分类和修复路径，不重挂旧边。
     prior = dict(reviewers=reviewers, boundary_review=dict(id='boundary', executed=True, findings=findings, checks=checks))
     if ctx.get('previous_report'):
@@ -145,6 +158,8 @@ def recover(repo, root, last, link):
 def retain_assigned(plan, prior):
     # 被替换轮不能关闭在案旧项。按原 ID 合并，保留已复开的完整 finding。
     current = old_findings(prior)
+    prior['retained_adjudications'] = {k: v for group in plan['parent_adjudications'].values()
+                                       for k, v in group.items() if k not in current}
     for assigned in plan['assigned_previous_findings'].values():
         for item in assigned:
             if item['id'] not in current:

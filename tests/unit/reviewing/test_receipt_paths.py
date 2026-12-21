@@ -94,7 +94,7 @@ def test_slot_priority_incomplete_and_no_mutation():
 
 def test_boundary_and_pages_paths():
     page = dict(packet_sha256="p1", page_index=1, total_pages=2, rules_sha256="rules", round_number=1,
-                expected_boundary_ids=["edge"], assigned_previous_findings=[], boundaries=[])
+                expected_boundary_ids=["edge"], assigned_previous_findings=[], parent_adjudications={}, boundaries=[])
     row = dict(packet_sha256="p1", page_index=1, id="boundary", rules_sha256="rules", executed=True,
                independence_degraded=False, checks=[dict(boundary_id="edge", result="ok", evidence="src/a.py:1")],
                findings=[], previous_findings=[], incomplete=[])
@@ -176,7 +176,7 @@ def test_item_paths_for_mismatch_duplicate_and_handoff():
     err = caught(lambda: validate_slot(ctx, slot, bad, packet_only=True))
     assert err.details["path"] == "$.handoff_digest.exported_changes[0]"
     page = dict(packet_sha256="p1", page_index=1, total_pages=2, rules_sha256="rules", round_number=1,
-                expected_boundary_ids=["a", "b"], assigned_previous_findings=[], boundaries=[])
+                expected_boundary_ids=["a", "b"], assigned_previous_findings=[], parent_adjudications={}, boundaries=[])
     checks = [dict(boundary_id=key, result="ok", evidence="src/a.py:1") for key in ("a", "b")]
     brow = dict(id="boundary", rules_sha256="rules", executed=True, independence_degraded=False,
                 checks=checks, findings=[], previous_findings=[], incomplete=[])

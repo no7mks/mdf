@@ -237,7 +237,7 @@ def inputs_digest(root):
     rows = []
     folder = root
     while True:
-        files = ['plan.json', *sorted(p.name for p in folder.glob('shard-*.json')),
+        files = ['plan.json', 'adjudications.json', *sorted(p.name for p in folder.glob('shard-*.json')),
                  *sorted(p.name for p in folder.glob('index-*.json')),
                  *sorted(p.name for p in folder.glob('boundary-*.json'))]
         rows.append([(name, read_json(folder / name)) for name in files if (folder / name).is_file()])
@@ -250,6 +250,7 @@ def inputs_digest(root):
 def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None, prefix=False):
     from .history import receipt_digest
     from .local_context import verify_run
+    from .verdicts import require_pass
     stored = load_chain(repo, data, pointer, archived=archived)
     if prefix and links is not None:
         require(stored['links'][:len(links)] == links, 'Recheck 历史前缀不符')
@@ -267,6 +268,7 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
         from .local_context import verify_run
         record, report = verify_run(repo, Path(origin_last), historical=True, aggregate=False)
+        require_pass(report)
         return record, report, chain
     own = []
     for index, link in enumerate(chain['links']):
@@ -285,6 +287,7 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
         record, report = verify_run(repo, last, historical=True, aggregate=False)
+        require_pass(report)
         require(record['plan'].get('purpose') == 'verify_recheck' or is_recheck(record), '普通 against 包不得追认为 Recheck')
         replay_windows(repo, root, data)
         require(record['head'] == link['review_head'], 'Recheck 末层端点不符')
@@ -429,8 +432,8 @@ def accept_recheck(repo, root):
     last_saved = read_json(last / 'plan.json')
     record, report = verify_run(repo, last, historical=marker is not None or last_saved['head'] != head,
                                 aggregate=marker is None)
-    require(not any(item['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
-                    for item in row['previous_findings']), '复开项未关闭，不得验收 Recheck')
+    from .verdicts import require_pass
+    require_pass(report)
     prior = chain['links'][marker['index']] if marker and marker['index'] < n else None
     tail = reviewed_gap(repo, record['head'], head, data, frozen=prior)
     index = marker['index'] if marker is not None else n

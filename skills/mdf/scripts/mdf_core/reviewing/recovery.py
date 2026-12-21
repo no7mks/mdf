@@ -77,7 +77,12 @@ def archived_parent(folder, parent):
     return dict(run=str(Path(info['archive']) / relative), plan_sha256=info['plans'][depth])
 
 
-def parent_stamp(folder, parent, report, finding, boundary, *, run=None):
+def parent_stamp(folder, parent, report, finding, boundary, *, run=None, prefix=None):
+    from .verdicts import revisions
+    rows = revisions(folder)
+    if prefix is not None:
+        require(type(prefix) is int and 0 <= prefix <= len(rows), '补审父裁定前缀不符')
+        rows = rows[:prefix]
     require(finding in old_findings(report), f'缺少父轮 finding {finding}')
     checks = report['boundary_review']['checks']
     require(any(c['boundary_id'] == boundary and c['result'] == 'ok' for c in checks), f'缺少原 ok 边界 {boundary}')
@@ -87,7 +92,7 @@ def parent_stamp(folder, parent, report, finding, boundary, *, run=None):
     page = next(p for p in pages if boundary in p['expected_boundary_ids'])
     reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((folder / 'reports').glob('*.json'))]
     stamp = dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
-                 receipts_sha256=digest(reports), finding=finding, boundary=boundary, page=page['page_index'],
+                 receipts_sha256=digest([reports, rows]), revision_count=len(rows), finding=finding, boundary=boundary, page=page['page_index'],
                  page_sha256=page['packet_sha256'])
     archived = archived_parent(folder, parent)
     if archived:
@@ -169,7 +174,7 @@ def confirm(repo, data, case, *, writing=False):
     folder = Path(src['run'])
     require(not (folder / 'repair/plan.json').exists(), '修复已派发，回原包续办')
     parent, report = repair_parent(repo, folder, data, first=False)
-    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'])
+    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], prefix=src['revision_count'])
     require(matches_stamp(src, stamp), '补审父轮或回执漂移，恢复原件')
     if not writing:
         current = layers(repo, src['H'])
@@ -210,7 +215,7 @@ def verify_window(repo, folder, parent, report, src, window, events, *, run=None
     check_log(src['evidence'])
     require(window['P'] == parent['head'] and src['identity'] == parent['delivery'],
             '补审实例或父轮不符')
-    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], run=run)
+    stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], run=run, prefix=src['revision_count'])
     require(matches_stamp(src, stamp), '补审父证据漂移，请恢复原件')
     if window['P'] != window['H']:
         repair(repo, parent, report, window['H'])

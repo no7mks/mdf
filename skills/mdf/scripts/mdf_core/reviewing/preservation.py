@@ -43,6 +43,9 @@ def check_scene(repo, data, root, info, anchor):
 def collect(repo, source, original, prior):
     """逐层验原输入和已有回执，未验收的 resolved 不关闭父轮旧项。"""
     from .local_context import boundary_input, prepare_run, validate_repair
+    from .adjudication import summaries
+    from .local_context import verify_run
+    retained = summaries(prior)
     findings = old_findings(prior)
     plans, failed, folder = [], {}, source
     while True:
@@ -78,11 +81,14 @@ def collect(repo, source, original, prior):
         else:
             require(not any(folder.glob('boundary-*.json')), '旧包缺少边界索引')
         require(expected == {p.stem for p in reports.glob('*.json')}, '旧包回执无法归属')
+        if (folder / 'adjudications.json').exists():
+            _, report = verify_run(repo, folder, historical=True, original=original)
+            retained.update(summaries(report))
         if not (folder / 'repair').exists():
             break
         folder = folder / 'repair'
         original = original / 'repair'
-    previous = dict(prior, reviewers=[], boundary_review=dict(findings=list(findings.values()),
+    previous = dict(prior, reviewers=[], adjudications=[], retained_adjudications=retained, boundary_review=dict(findings=list(findings.values()),
                                                             checks=[v['check'] for v in failed.values()]))
     return previous, plans, list(failed.values())
 

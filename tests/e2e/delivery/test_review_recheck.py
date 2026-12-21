@@ -1,5 +1,6 @@
 """Verify Recheck 父链、交付材料与合流空 next 衔接。"""
 import json
+from support_review import adjudicate, new_id
 from pathlib import Path
 
 from mdf_core.lifecycle import consolidation, target_integration
@@ -46,7 +47,7 @@ def finish(exe, repo, run, *, finding=False):
     for file in run.glob('shard-*.json'):
         row = answer(read(file))
         if finding and row['slot_id'] == 'r1' and row['paths']:
-            row['findings'] = [dict(id=f"r{read(file)['round_number']}-r1-f1", priority=2, path=row['paths'][0],
+            row['findings'] = [dict(id=new_id(read(file)), priority=2, path=row['paths'][0],
                                     line=1, trigger='输入', impact='错误', evidence=row['paths'][0] + ':1')]
         save(run / 'reports' / (row['slot_id'] + '.json'), row)
     staged = payload(packet(exe, repo, run, '--stage', 'boundary'))['result']
@@ -60,6 +61,8 @@ def finish(exe, repo, run, *, finding=False):
                 save(run / f'reports/boundary-{i}.json', dict(boundary(item), page_index=i, previous_findings=previous))
         else:
             save(run / 'reports/boundary.json', boundary(page))
+    if finding:
+        adjudicate(exe, repo, run)
 
 
 def record(exe, repo, run):
