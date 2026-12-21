@@ -1,5 +1,6 @@
 """本地两阶段落盘、Hub 分波与本轮 clear 的完整交接。"""
 import json
+from support_review import adjudicate
 from pathlib import Path
 
 import pytest
@@ -162,6 +163,7 @@ def test_local_repair_delta_closing_materials(python_exe, tmp_path, unrelated):
             row['findings'].append(dict(id='r1-r1-f1', priority=2, line=1, path='src/file00.py', trigger='输入', impact='越界', evidence='src/file00.py:1'))
         save(run / f'reports/{key}.json', row)
     assert not payload(stage(python_exe, repo, run))['result']['boundary_required']
+    adjudicate(python_exe, repo, run)
     tip = sha(repo)
     (repo / 'src/file00.py').write_text('fixed = True\n')
     if unrelated:
@@ -303,6 +305,7 @@ def test_boundary_repair_related_files_and_short_against(python_exe, tmp_path, f
     row['findings'].append(dict(id='r1-boundary-f1', priority=1, path='src/handler.py', line=1, trigger='读取', impact='错误',
                                 evidence='src/handler.py:1 -> src/root.py:1，另见my_src/other.py:1'))
     save(run / 'reports/boundary.json', row)
+    adjudicate(python_exe, repo, run)
     tip = sha(repo)
     (repo / fix).write_text('fixed\n')
     commit(repo)
@@ -332,6 +335,7 @@ def test_shard_repair_exact_move_or_referenced_root(python_exe, tmp_path, rename
             row['findings'].append(dict(id='r1-r1-f1', priority=1, path='src/file00.py', line=1, trigger='读取', impact='错误',
                                         evidence='src/file00.py:1 -> src/file01.py:1'))
         save(run / f'reports/{key}.json', row)
+    adjudicate(python_exe, repo, run)
     if rename:
         (repo / 'src/file00.py').rename(repo / 'src/renamed.py')
     else:
@@ -382,6 +386,7 @@ def test_standard_hint_then_empty_delta_requires_parent_and_old_only_receipt(pyt
     if origin == 'boundary':
         reply['findings'] = [item]
     save(run / 'reports/boundary.json', reply)
+    adjudicate(exe, repo, run)
     assert payload(record(exe, repo, run))['result']['recorded']
     before = pointer.read_bytes()
     assert not payload(mdf(exe, 'review-prepare', '--repo', str(repo)))['result']['skip_review']
@@ -408,6 +413,8 @@ def test_standard_hint_then_empty_delta_requires_parent_and_old_only_receipt(pyt
         assert record(exe, repo, follow).returncode
     row['previous_findings'][0]['evidence'] = 'src/old.py:1 不适用'
     save(follow / 'reports/boundary.json', row)
+    assert record(exe, repo, follow).returncode
+    adjudicate(exe, repo, follow)
     old = run / 'reports/boundary.json'
     old.rename(run / 'missing')
     assert record(exe, repo, follow).returncode

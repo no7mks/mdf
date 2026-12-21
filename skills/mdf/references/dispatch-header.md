@@ -26,7 +26,8 @@ handoff_fields=实际路径、分支、最终 SHA、dirty、报告路径、实�
 - 基线字段填写适用的固定 SHA，不适用项填 none。standalone 同样填写实际剩余预算。
 - 普通模式 stage_remaining、slot_quota 均为非负整数，后者由本槽独占。仅有效 yolo 委托两项均填 `unlimited`。
   缺额度按 0，普通模式不能凭字符串免限。
-- 直接分派时当次填实值。通过 Hub 分派时（含 native 槽），派工头的动态值填写「见本 attempt 的 payload.decision」；主 Agent 按 [派发输入](hub.md#派发输入) 提供实值。
+- 直接分派时当次填实值。通过 Hub 分派时（含 native 槽），
+  Code Review 和 design-review 由 Hub 填头。派工头的动态值填写「见本 attempt 的 payload.decision」；主 Agent 按 [派发输入](hub.md#派发输入) 提供实值。
   本 attempt 的一次性授权也只从该 decision 读取。可复用的 instructions 不写实际豁免或数值额度。
 
 - 只传本槽的切片和证据，保持角色间隔离。写入任务的交接报告由主 Agent 按原 intent 验收。

@@ -1,6 +1,7 @@
 """审查验收分界、共用入口路径与完整报告诊断。"""
 import json
 
+from support_review import adjudicate
 from mdf_test_support import mdf, payload
 from support_delivery import commit
 from support_hub import hub, sha
@@ -25,6 +26,7 @@ def test_acceptance_boundary_untouched_and_merge(python_exe, tmp_path, monkeypat
                                         impact="错误", evidence="src/file00.py:1"))
         save(run / f"reports/{key}.json", row)
     assert not payload(stage(python_exe, repo, run))["result"]["boundary_required"]
+    adjudicate(python_exe, repo, run)
     (repo / "src/file01.py").write_text("fixed\n")
     commit(repo)
     follow = run / "next"
@@ -54,6 +56,7 @@ def test_acceptance_boundary_untouched_and_merge(python_exe, tmp_path, monkeypat
                                         impact="错误", evidence="src/file00.py:1"))
         save(dirty_run / f"reports/{key}.json", row)
     assert not payload(stage(python_exe, dirty_repo, dirty_run))["result"]["boundary_required"]
+    adjudicate(python_exe, dirty_repo, dirty_run, downgrade=True)
     (dirty_repo / "changes/unreleased/service-health/code-review.md").write_text("# 终稿\n")
     commit(dirty_repo)
     payload(mdf(python_exe, "review-record", "--repo", str(dirty_repo), "--against",
@@ -119,6 +122,7 @@ def test_boundary_untouched_path_and_block_evidence(python_exe, tmp_path):
     reply = boundary(read(run / "boundary-packet.json"))
     reply["findings"] = [item]
     save(run / "reports/boundary.json", reply)
+    adjudicate(python_exe, repo, run)
     payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", read(run / "plan.json")["left"],
                 "--head", sha(repo), "--run-dir", str(run)))
     follow = run / "next"

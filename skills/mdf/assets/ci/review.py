@@ -12,10 +12,12 @@ sys.path.insert(0, str(MDF / 'scripts'))
 from mdf_core.foundation.errors import MDFError  # noqa: E402
 from mdf_core.lifecycle.delivery_state import read_json  # noqa: E402
 from mdf_core.reviewing.context import context
+from mdf_core.reviewing.adjudication import conflict
 from mdf_core.reviewing.report import IDENTITY, validate, history, empty_boundary, schema, receipts, validate_slot
 from mdf_core.reviewing.packet_files import validate_page
 from mdf_core.reviewing.schema import check
-from mdf_core.reviewing.boundaries import obligations, pages
+from mdf_core.reviewing.prompts import boundary_prompt, protocol, reviewer_prompt
+from mdf_core.reviewing.boundaries import enforce_page, obligations, pages
 from mdf_core.reviewing.capacity import enforce, serialized, MAX_OWNER_BYTES, MAX_BOUNDARY_BYTES, MAX_PACKET_BYTES
 from mdf_core.reviewing.local_context import shard_packet
 from mdf_core.reviewing.scope import GIT_OPTIONS, DIFF, blocks
@@ -60,7 +62,11 @@ def owner_input(ctx, found, reopened, reviewers, boundary):
             if key in excerpts:
                 break
     incomplete = ctx['incomplete'] + [x for row in [*reviewers, boundary] for x in row['incomplete']]
-    return dict(context={k: ctx[k] for k in IDENTITY}, review_plan=summary, incomplete=incomplete,
+    prior = [item for row in [*reviewers, boundary] for item in row.get('previous_findings', [])]
+    closed = {f['id'] for f in prior if f['state'] in ('resolved', 'not_applicable')}
+    original = [f for group in plan['assigned_previous_findings'].values() for f in group if f['id'] in closed]
+    return dict(context={k: ctx[k] for k in IDENTITY}, review_plan=summary, incomplete=incomplete, closing_findings=original,
+                previous_findings=prior, parent_adjudications={k: v for group in plan['parent_adjudications'].values() for k, v in group.items()},
                 findings=list(found.values()), reopened=sorted(reopened), excerpts=excerpts)
 
 
@@ -135,7 +141,8 @@ def run(args):
         raise MDFError('CI checkout 必须干净，不能审查未包含于 review_head 的改动', code='dirty_review_checkout')
     (output / 'context.json').write_text(json.dumps(ctx, ensure_ascii=False, indent=2) + '\n')
     def call(part, body, prompt, name, limit):
-        enforce(body, limit)
+        check_size = enforce_page if part == 'boundary_review' else enforce
+        check_size(body, limit - len(prompt.encode()))
         path = output / (part + '.schema.json')
         path.write_text(json.dumps(schema(part=part), ensure_ascii=False))
         result = invoke(repo, args.backend, prompt, body, path, output / name)
@@ -149,11 +156,7 @@ def run(args):
     for slot in plan['slots']:
         key = slot['slot_id']
         packet = shard_packet(repo, ctx, slot)
-        prompt = ('按 stdin 的 MDF 协议独立只读审查，仅采用 packet.rules，不运行 tests 或 MDF CLI，不读其他报告。'
-                  '逐路径用固定 left、head 自取文件和 diff，缺对象须报错，不得回退 HEAD。复核 assigned_previous_findings，重新打开须保留原 ID、完整证据和级别。'
-                  '追查消费者、下游、错误传播和共享状态，必要时读未改代码。exported_changes 记录对外变化。'
-                  '未核实全部消费者和影响须报 boundary_hints，注明位置和原因。确认缺陷直接报 findings，不得降为 hint 或只写 export，另有疑点同时报 hint。'
-                  f'只返回 reviewer JSON。id 与 slot_id 均为 {key}，新 finding 从 r{plan["round_number"]}-{key}-f1 开始。')
+        prompt = reviewer_prompt(plan['round_number'], key)
         row = call('reviewer', packet, prompt, 'reviewer-' + key[1:], MAX_PACKET_BYTES)
         validate_slot(ctx, slot, row)
         reviewers.append(row)
@@ -162,10 +165,7 @@ def run(args):
         batches = pages(ctx, reviewers)
         number = 1
         for i, page in enumerate(batches):
-            prompt = ('独立只读边界审查，不运行 tests，不看本轮其他报告。按边核查接口契约、数据流转、错误传播和共享状态。'
-                      '只读 git diff <left> <head> -- <path>、git show <ref>:<path> 或 grep 查证边、handoff 和旧项引用的路径。'
-                      '仅为 expected_boundary_ids 逐项返回带 path:line 或 ref 证据的 checks。复核旧项并定位，复开保留原 ID、级别与完整 finding。'
-                      f'新 finding 从 r{plan["round_number"]}-boundary-f{number} 开始。')
+            prompt = boundary_prompt(plan['round_number'], number)
             row = call('boundary_review', page, prompt, f'boundary-{i+1}', MAX_BOUNDARY_BYTES)
             number = validate_page(ctx, row, page, number)
             boundary['executed'] = True
@@ -176,14 +176,32 @@ def run(args):
         raise MDFError('2A 尚未完成，不能启动边界审查', code='incomplete_review')
     found, reopened = receipts(ctx, reviewers, boundary)
     owner = owner_input(ctx, found, reopened, reviewers, boundary)
-    if serialized(owner) > MAX_OWNER_BYTES:
-        decision = dict(decision='needs-review', incomplete=['Owner 载荷超限，需人工裁定'],
+    prompt = ('你是 CI Owner，只按静态证据裁定。不修改 checkout、不运行 tests，不批准或合并 PR。返回 Owner JSON。\n'
+              + protocol('影响与复核') + '\n' + protocol('Findings 与裁定'))
+    limit = MAX_OWNER_BYTES - len(prompt.encode())
+    if serialized(owner) > limit:
+        owner.pop('excerpts')
+        for slot in owner['review_plan']['slots']:
+            slot.pop('paths')
+    if serialized(owner) > limit:
+        reason = f'Owner 载荷超限，需要 {serialized(owner)} B，可用 {limit} B'
+        incomplete = [reason] + [f"{p['id']} not_applicable 尚待核实" for p in owner['previous_findings'] if p['state'] == 'not_applicable']
+        decision = dict(decision='needs-review', incomplete=incomplete, closures=[],
                         adjudications=[dict(id=k, decision='needs-review', reason='超出裁定预算',
+                                            impact_priority=None, impact_basis='', disposition='pending',
                                             evidence=[f"{f['path']}:{f['line']}"], needs_reproduction=True) for k, f in found.items()])
     else:
-        prompt = ('你是 CI Owner，仅按静态证据逐项裁定。不修改 checkout、不运行 tests，不批准或合并 PR。'
-                  '需复现、未完成或证据不足时 needs-review。仅输出 decision、incomplete 与 adjudications。')
         decision = call('owner_adjudication', owner, prompt, 'owner', MAX_OWNER_BYTES)
+    # Owner 与保留状态矛盾时保留两个原件，不能向平台发布错误的批准或请求修改。
+    old = {item['id']: item for item in owner['previous_findings']}
+    for item in decision['adjudications']:
+        prior = old.get(item['id'])
+        if not prior:
+            continue
+        state = prior['state']
+        if conflict(state, item):
+            decision['decision'] = 'needs-review'
+            decision['incomplete'].append(f"{item['id']} {state} 与 {item['disposition']} 矛盾，{prior['evidence']}，{item['reason']}")
     report = {key: ctx[key] for key in IDENTITY}
     report.update(schema_version=3, reviewers=reviewers, boundary_review=boundary, history=history(ctx), **decision)
     (output / 'report.json').write_text(json.dumps(report, ensure_ascii=False) + '\n')

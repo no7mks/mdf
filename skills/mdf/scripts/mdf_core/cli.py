@@ -186,7 +186,8 @@ def build_parser() -> argparse.ArgumentParser:
     packet.add_argument("--verify-recheck", action="store_true")
     packet.add_argument("--context-file")
     packet.add_argument("--output-dir", required=True)
-    packet.add_argument("--stage", choices=("shards", "boundary", "verify", "recheck"), default="shards")
+    packet.add_argument("--adjudications-file")
+    packet.add_argument("--stage", choices=("shards", "boundary", "verify", "recheck", "adjudicate"), default="shards")
     packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 

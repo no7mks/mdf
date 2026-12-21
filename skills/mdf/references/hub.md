@@ -64,6 +64,16 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 ```
 
 `payload.instructions` 必须以填好的 [公共派工头](dispatch-header.md) 开始，后接本槽任务正文。
+Code Review 和 design-review 仅传本槽正文，Hub 按 [Code](code-review.md#独立审查) 或 [Design](design.md#design-review-opening) 自动填头和固定段。
+首派 decision 写清 orchestration、until、yolo、额度和已排除路径。派工头不能替代已核实的父裁定。
+
+错标保留 ID、原回执和反证，禁止代改。直接原生由责任槽纠正。Hub 未 release 且现场不变时 resume 原槽并计实耗。
+漂移须确认停写，适用时 release --discard --confirm-stopped，重新准备，不刷新额度。
+
+- 已 release 为 accepted 且未封存时，在原固定输入上派发纠正。payload.correction_task 指向错标槽已释放的 task_id。
+  Hub 按原计划与该 task、attempt、回执摘要派生 round，重试复用。保留旧任务、历史与用量，沿用隔离、外派和预算。
+- 2A 改交后重建 boundary，受影响的已释放 2B 使用同一 correction_task 重验，再裁定。不要重领旧任务、空修复或代改状态。
+- 已封存或输入变化时保留原链，回原入口重审。
 
 - 主 Agent 首派在 `payload.decision` 填本 attempt 的 stage_remaining、slot_quota 和已排除路径。
   若 Owner 明确转授本槽一次性动作，在此列范围与跳过项；instructions 只引用本 attempt 的 decision。

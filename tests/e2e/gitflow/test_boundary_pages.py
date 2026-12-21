@@ -43,7 +43,7 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jum
                 findings = [finding(f'r1-boundary-f{number}', 'src/many0.py')]
             return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False,
                         checks=checks, previous_findings=[], findings=findings, incomplete=[])
-        return dict(decision='pass', incomplete=[], adjudications=[])
+        return dict(decision='pass', incomplete=[], closures=[], adjudications=[])
 
     monkeypatch.setattr(runner, 'invoke', invoke)
     output = tmp_path / 'artifacts'
@@ -114,7 +114,7 @@ def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_
             return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False,
                         checks=checks, previous_findings=[item], findings=findings, incomplete=[])
         assert body['reopened'] == [old[0]['id']]
-        return dict(decision='changes_requested', incomplete=[], adjudications=list(map(accept, body['findings'])))
+        return dict(decision='changes_requested', incomplete=[], closures=[], adjudications=list(map(accept, body['findings'])))
 
     monkeypatch.setattr(runner, 'invoke', invoke)
     args = SimpleNamespace(repo=repo, source=initial['source'], head='HEAD', policy_ref=initial['policy_ref'], backend='codex',

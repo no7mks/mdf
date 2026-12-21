@@ -116,7 +116,7 @@ def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeyp
             'trigger': '并发调用', 'impact': '数据损坏', 'evidence': '具体代码位置'}]
         if damage == 'reproduction':
             report['adjudications'] = [{'id': 'r1-r1-f1', 'decision': 'accepted', 'reason': '待复现',
-                'evidence': ['src/service.py:1'], 'needs_reproduction': True}]
+                'evidence': ['src/service.py:1'], 'impact_priority': 1, 'disposition': 'must_fix', 'impact_basis': '', 'needs_reproduction': True}]
     ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
     ctx.write_text(json.dumps(context))
     output.write_text(json.dumps(report))

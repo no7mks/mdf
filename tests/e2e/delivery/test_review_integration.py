@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from support_review import adjudicate
 from mdf_core.lifecycle import consolidation, target_integration
 from mdf_core.lifecycle.delivery_state import write_json
 from mdf_core.reviewing.history import pointer_file
@@ -50,6 +51,8 @@ def prepare(exe, tmp, count, *, manual=False, large_old=False):
                 row['findings'] = [dict(id='r1-r1-f1', priority=2, line=1, path='tool.py',
                                         trigger='调用', impact='异常', evidence='tool.py:1 ' + 'x' * 61000)]
             save(root / 'reports' / (row['slot_id'] + '.json'), row)
+        if large_old:
+            adjudicate(exe, repo, root)
         assert payload(record(exe, repo, root))['result']['recorded']
         assert read(pointer_file(repo, read(ledger / 'delivery.json')))['last'] == str(root)
     consolidate(repo)
@@ -158,6 +161,8 @@ def finish_pages(exe, repo, run, *, finding=False):
     if payload(stage(exe, repo, run))['result']['boundary_required']:
         page = read(run / 'boundary-packet.json')
         save(run / 'reports/boundary.json', respond(page))
+    if finding:
+        adjudicate(exe, repo, run)
 
 
 def test_pre_left_nested_history_and_git_attributes(python_exe, tmp_path, monkeypatch):
@@ -325,6 +330,8 @@ def test_multipage_external_worker_and_replay(python_exe, tmp_path, monkeypatch)
     for i, row in enumerate(rows, 1):
         save(run / f'reports/boundary-{i}.json', row)
     hub(repo, 'release', *ids(task))
+    assert 'adjudications.json' in verify(exe, repo, run).stderr
+    adjudicate(exe, repo, run)
     payload(verify(exe, repo, run))
     summary = run / 'reports/boundary.json'
     assert len(read(summary)['checks']) == sum(len(row['checks']) for row in rows)

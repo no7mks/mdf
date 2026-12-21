@@ -164,7 +164,9 @@ def authorize_review(repo, payload, kind, index):
         payload["index_dir"] = str(root)
     payload["packet"] = packet
     enforce(payload, MAX_BOUNDARY_BYTES if kind == "code-review-boundary" else MAX_PACKET_BYTES)
-    return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths)
+    from .review_gate import input_stamp
+    return model, dict(plan_sha256=plan["plan_sha256"], sharded=plan["mode"] == "sharded", review_paths=paths,
+                       review_dir=str(root), review_input_sha256=input_stamp(packet))
 
 
 def local_binding(repo, branch, target, target_branch, roles):
@@ -183,15 +185,16 @@ def review_overhead(repo, root, delivery, slug, plan, stamp):
     local = local_binding(repo, branch, repo, branch, {})
     oid = plan['head']
     token = digest(b'')
-    fields = dict(delivery_slug=slug, instance=delivery['instance'] if delivery else '', round='', head=oid, left=plan['left'])
+    fields = dict(delivery_slug=slug, instance=delivery['instance'] if delivery else '', round=token, head=oid, left=plan['left'])
     payload = dict(**fields, instructions='', decision='', index_dir=str(root),
                    plan_sha256=plan['plan_sha256'], snapshot_digest=stamp, single_incremental=plan['single_incremental'], packet=None)
 
     def overhead(index, kind, model, **extra):
-        task = dict(**fields, task_id=UUID(int=0).hex, attempt=1, input_sha=oid, design_commit=oid, role='reviewer',
+        task = dict(**fields, task_id=UUID(int=0).hex, attempt=15, input_sha=oid, design_commit=oid, role='reviewer',
                     index=index, slot=f'reviewer-{index}', model=model, kind=kind, source=token, input_digest=token,
                     rules_fingerprint=token, patch_sha256=token, snapshot=stamp, local=local, write_set=[], yolo=False)
-        envelope = render_envelope(task, dict(payload, model=model, **extra))
+        from mdf_core.reviewing.prompts import instructions
+        envelope = render_envelope(task, dict(payload, instructions=instructions(task, ''), model=model, **extra))
         return serialized(largest_claim(envelope)) - serialized(None) + HUB_WRAPPER_BYTES
 
     slots = plan['slots']
@@ -233,6 +236,11 @@ def assemble(repo, kind, slot, payload):
         if role in ("designer", "baseline", "design-review"):
             require(data["needs_design"], "交付无需设计")
         if role in ("baseline", "design-review"):
+            from mdf_core.foundation.paths import load_manifest
+            from mdf_core.workspace.project_rules import load_project_rule
+            rule = load_project_rule(repo, load_manifest(repo), 'design')
+            if rule:
+                payload['project_rule'] = rule
             require(isinstance(payload.get("confirmed_design"), str) and payload["confirmed_design"].strip(), "需要已确认方案原文")
         if role == "design-review":
             from mdf_core.lifecycle.delivery_state import committed_design
@@ -298,6 +306,9 @@ def assemble(repo, kind, slot, payload):
         require(re.fullmatch("[0-9a-f]{40,64}", shared["design_commit"])
                 and not git(repo, "merge-base", "--is-ancestor", shared["design_commit"], owner_sha, check=False).returncode,
                 "设计基线不在 owner 历史")
+    if role in ("reviewer", "design-review"):
+        from mdf_core.reviewing.prompts import instructions
+        payload["instructions"] = instructions(dict(shared, local=local), payload["instructions"])
     shared["input_digest"] = digest(encode([shared, payload]))
     return dict(**shared, local=local, read_set=[str(repo)] if role != "converge" else [],
                 write_set=[] if role in ("reviewer", "designer", "design-review") else [str(target), *roles.values()])

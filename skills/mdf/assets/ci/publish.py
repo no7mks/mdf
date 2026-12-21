@@ -1,5 +1,6 @@
 """项目侧发布示例；默认只发布 review，approve/merge 必须显式开启。"""
 import argparse
+from hashlib import sha256
 import json
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ sys.path.insert(0, str(MDF / 'scripts'))
 
 from mdf_core.integrations.forge import Forge, origin  # noqa: E402
 from mdf_core.reviewing.context import context  # noqa: E402
+from mdf_core.reviewing.adjudication import conflict, previous
 from mdf_core.reviewing.report import validate  # noqa: E402
 from mdf_core.workspace.merge_policy import git, sha  # noqa: E402
 
@@ -39,25 +41,39 @@ def publish(args):
         raise ValueError('平台 head/source/target/state 已变化，重新审查')
     git(repo, 'fetch', 'origin', '--prune')
     policy = sha(repo, 'refs/remotes/origin/' + pull['target'])
-    previous = ctx['previous_report']
-    left = previous['review_head'] if previous else ctx['review_base']
-    current = context(repo, ctx['source'], ctx['review_head'], policy, left, previous)
+    parent = ctx['previous_report']
+    left = parent['review_head'] if parent else ctx['review_base']
+    current = context(repo, ctx['source'], ctx['review_head'], policy, left, parent)
     if current['context_sha256'] != ctx['context_sha256'] or policy != ctx['policy_ref']:
         raise ValueError('目标分支或适用规则已变化，重新审查和验证')
     validate(current, report)
-    marker = '<!-- MDF review ' + ctx['context_sha256'] + ' -->'
+    stamp = sha256(json.dumps(report, sort_keys=True).encode()).hexdigest()
+    marker = '<!-- MDF review ' + ctx['context_sha256'] + ' ' + stamp + ' -->'
     body = marker + '\nMDF CI review: ' + report['decision'] + '\n'
+    statuses = previous(report)
     decisions = {item['id']: item for item in report['adjudications']}
+    prior = {f['id']: f for group in current['review_plan']['assigned_previous_findings'].values() for f in group}
+    parents = {key: v for group in current['review_plan']['parent_adjudications'].values() for key, v in group.items()}
     for reviewer in [*report['reviewers'], report['boundary_review']]:
         for missing in reviewer['incomplete']:
             body += '\n- 待完成：' + missing
         for item in reviewer['findings']:
             verdict = decisions[item['id']]
-            body += (f"\n- [{verdict['decision']}] P{item['priority']} {item['path']}:{item['line']}："
-                     f"{item['trigger']}；{item['impact']}；{item['evidence']}。裁定：{verdict['reason']}")
+            grade = verdict['impact_priority']
+            impact = '未核定' if grade is None else f'P{grade}'
+            state = statuses.get(item['id'], {}).get('state')
+            pending = verdict['needs_reproduction'] or verdict['decision'] == 'needs-review' or conflict(state, verdict)
+            disposition = '待核' if pending else verdict['disposition']
+            body += (f"\n- {item['id']} [{verdict['decision']}] P{item['priority']} → {impact} {disposition} "
+                     f"{item['path']}:{item['line']}，{item['trigger']}，{item['impact']}，{item['evidence']}。"
+                     f"{verdict['reason']} {verdict['impact_basis']} {' '.join(verdict['evidence'])}")
         for item in reviewer['previous_findings']:
-            if item['state'] == 'reopened':
-                body += f"\n- 旧问题重新打开 {item['id']}：{item['evidence']}"
+            key = item['id']
+            impact = parents[key]['impact_priority']
+            grade = f'P{impact}' if impact is not None else '未核定'
+            body += f"\n- {key} 父轮 P{prior[key]['priority']} → {grade}，复核回执 {item['state']}，{item['evidence']}"
+    for item in report['closures']:
+        body += f"\n- {item['id']} 已核实不适用，{item['reason']} {' '.join(item['evidence'])}"
     for missing in ctx['incomplete'] + report['incomplete']:
         body += '\n- 待完成：' + missing
     if forge.github:

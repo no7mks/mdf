@@ -29,19 +29,10 @@
       "type": "string"
     },
     "decision": {
-      "type": "string",
-      "enum": [
-        "pass",
-        "changes_requested",
-        "needs-review",
-        "error"
-      ]
+      "$ref": "#/$defs/decision"
     },
     "incomplete": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
+      "$ref": "#/$defs/incomplete"
     },
     "reviewers": {
       "type": "array",
@@ -63,6 +54,12 @@
       "items": {
         "$ref": "#/$defs/round_report"
       }
+    },
+    "closures": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/closure"
+      }
     }
   },
   "required": [
@@ -79,7 +76,8 @@
     "reviewers",
     "adjudications",
     "boundary_review",
-    "history"
+    "history",
+    "closures"
   ],
   "additionalProperties": false,
   "$defs": {
@@ -144,10 +142,7 @@
           }
         },
         "incomplete": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/$defs/incomplete"
         },
         "findings": {
           "type": "array",
@@ -178,32 +173,7 @@
           "additionalProperties": false
         },
         "previous_findings": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string",
-                "enum": [
-                  "resolved",
-                  "reopened",
-                  "not_applicable"
-                ]
-              },
-              "evidence": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "state",
-              "evidence"
-            ],
-            "additionalProperties": false
-          }
+          "$ref": "#/$defs/previous_findings"
         }
       },
       "required": [
@@ -266,10 +236,7 @@
           }
         },
         "incomplete": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/$defs/incomplete"
         },
         "findings": {
           "type": "array",
@@ -278,32 +245,7 @@
           }
         },
         "previous_findings": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string",
-                "enum": [
-                  "resolved",
-                  "reopened",
-                  "not_applicable"
-                ]
-              },
-              "evidence": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "state",
-              "evidence"
-            ],
-            "additionalProperties": false
-          }
+          "$ref": "#/$defs/previous_findings"
         }
       },
       "required": [
@@ -343,6 +285,26 @@
         },
         "needs_reproduction": {
           "type": "boolean"
+        },
+        "impact_priority": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 3
+        },
+        "disposition": {
+          "type": "string",
+          "enum": [
+            "must_fix",
+            "follow_up",
+            "disproved",
+            "pending"
+          ]
+        },
+        "impact_basis": {
+          "type": "string"
         }
       },
       "required": [
@@ -350,7 +312,10 @@
         "decision",
         "reason",
         "evidence",
-        "needs_reproduction"
+        "needs_reproduction",
+        "impact_priority",
+        "disposition",
+        "impact_basis"
       ],
       "additionalProperties": false
     },
@@ -358,31 +323,29 @@
       "type": "object",
       "properties": {
         "decision": {
-          "type": "string",
-          "enum": [
-            "pass",
-            "changes_requested",
-            "needs-review",
-            "error"
-          ]
+          "$ref": "#/$defs/decision"
         },
         "incomplete": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/$defs/incomplete"
         },
         "adjudications": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/adjudication"
           }
+        },
+        "closures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/closure"
+          }
         }
       },
       "required": [
         "decision",
         "incomplete",
-        "adjudications"
+        "adjudications",
+        "closures"
       ],
       "additionalProperties": false
     },
@@ -417,19 +380,10 @@
           "type": "string"
         },
         "decision": {
-          "type": "string",
-          "enum": [
-            "pass",
-            "changes_requested",
-            "needs-review",
-            "error"
-          ]
+          "$ref": "#/$defs/decision"
         },
         "incomplete": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
+          "$ref": "#/$defs/incomplete"
         },
         "reviewers": {
           "type": "array",
@@ -445,6 +399,12 @@
         },
         "boundary_review": {
           "$ref": "#/$defs/boundary_review"
+        },
+        "closures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/closure"
+          }
         }
       },
       "required": [
@@ -460,9 +420,77 @@
         "incomplete",
         "reviewers",
         "adjudications",
-        "boundary_review"
+        "boundary_review",
+        "closures"
       ],
       "additionalProperties": false
+    },
+    "closure": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "reason",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "previous_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "resolved",
+              "reopened",
+              "not_applicable",
+              "deferred"
+            ]
+          },
+          "evidence": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "evidence"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "changes_requested",
+        "needs-review",
+        "error"
+      ]
+    },
+    "incomplete": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   }
 }

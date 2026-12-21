@@ -284,6 +284,10 @@ def test_design_review_reads_the_baseline_commit_without_a_model(tmp_path, monke
     assert not invoke(owner, "claim", "--role", "designer", "--worker-id", "artist").stdout
     claimed = hub(owner, "claim", "--role", "design-review", "--worker-id", "reader")
     assert claimed["shared"]["task_id"] == queued["task_id"]
+    from mdf_core.reviewing.prompts import opening
+    text = claimed['shared']['payload']['instructions']
+    assert text.startswith('公共工程底线') and text.index('handoff_fields=') < text.index(opening('design-review'))
+    assert '以资深软件工程师' not in text and text.count('首轮审完') == 1
     queued["worker_id"] = "reader"
     payload(report(owner, queued, monkeypatch))
     assert hub(owner, "release", *ids(queued))["outcome"] == "accepted"

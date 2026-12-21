@@ -1,7 +1,9 @@
 """静态边界图、动态 handoff 义务与按边分页。"""
+from sys import maxsize
+
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.incremental_plan import dependents
-from .capacity import MAX_BOUNDARY_BYTES, enforce, hunks, serialized
+from .capacity import MAX_BOUNDARY_BYTES, hunks, serialized
 
 
 def graph(plan, config, contracts, moves, interaction):
@@ -59,7 +61,8 @@ def pages(ctx, reviewers, submission=None):
     assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
     if not edges and not assigned:
         return []
-    base = dict(instructions='只读核对接口契约、数据流转、错误传播与共享状态。按边、摘要或旧项引用路径查证，允许 grep、'
+    from .prompts import protocol
+    base = dict(instructions=protocol('影响与复核') + '\n' + '只读核对接口契约、数据流转、错误传播与共享状态。按边、摘要或旧项引用路径查证，允许 grep、'
                              'git diff <left> <head> -- <path> 和 git show <ref>:<path>。禁止改写文件或运行 tests。'
                              '只为 expected_boundary_ids 逐项给出带定位证据的 check。旧项另填复核表，未触及却判已修须引本轮变化的 path:line。',
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
@@ -88,30 +91,45 @@ def pages(ctx, reviewers, submission=None):
                     name = 'boundary_hints' if prefix == 'hint' else 'exported_changes'
                     row = selected.setdefault(slot, dict(boundary_hints=[], exported_changes=[]))
                     row[name].append(digests[slot][name][int(i)])
+        prior = plan['parent_adjudications']['boundary']
         return dict(**base, boundaries=group, contracts=patches, expected_boundary_ids=[e['boundary_id'] for e in group],
                     handoff_digest=selected if compact else digests,
+                    parent_adjudications={f['id']: prior[f['id']] for f in previous if f['id'] in prior},
                     assigned_previous_findings=previous, page_index=bound, total_pages=bound)
 
     from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
     reserve = ctx.get('hub_overhead', {}).get('boundary', HUB_WRAPPER_BYTES if submission else 0)
+    if not submission:
+        from .prompts import boundary_prompt
+        reserve = len(boundary_prompt(plan['round_number'], 1).encode())
     limit = MAX_BOUNDARY_BYTES - reserve
 
-    def fits(page):
-        return serialized(dict(page, packet_sha256='0' * 64)) <= limit
+    # 首个新 ID 固定为 1。后页合并条目时按聚合列表的最大长度预留起号，单项不可拆，CI 派发时用实际起号复核。
+    later = limit if submission else MAX_BOUNDARY_BYTES - len(boundary_prompt(plan['round_number'], maxsize + 1).encode())
+
+    def fits(page, available):
+        return serialized(dict(page, packet_sha256='0' * 64)) <= available
 
     full = packet(0, bound)
     full.update(page_index=1, total_pages=1)
     batches = []
-    if fits(full):
+    if fits(full, limit):
         batches.append(full)
     else:
         headers.update({p: [h['range'] for h in hunks(raw)] for p, raw in ctx['contract_diffs'].items()})
+        # Hub 多页时 claim 只带索引。每个独立授权页不重复计算索引和 claim 外壳。
+        compact = packet(0, bound, True)
+        compact.update(page_index=1, total_pages=1)
+        if fits(compact, limit):
+            return [dict(compact, packet_sha256=digest(compact))]
+        if submission and bound > 1:
+            limit = later = MAX_BOUNDARY_BYTES
         start = 0
         while start < bound:
-            low, high = start + 1, bound
+            low, high = start + 1, bound - 1 if start == 0 and bound > 1 else bound
             while low < high:
                 mid = (low + high + 1) // 2
-                if fits(packet(start, mid, True)):
+                if fits(packet(start, mid, True), later if start else limit):
                     low = mid
                 else:
                     high = mid - 1
@@ -120,5 +138,13 @@ def pages(ctx, reviewers, submission=None):
     for i, page in enumerate(batches, 1):
         page.update(page_index=i, total_pages=len(batches))
         page['packet_sha256'] = digest(page)
-        enforce(page, limit)
+        enforce_page(page, limit)
     return batches
+
+
+def enforce_page(page, limit):
+    size = serialized(page)
+    if size > limit:
+        from mdf_core.foundation.errors import MDFError
+        key = (page['expected_boundary_ids'] or [page['assigned_previous_findings'][0]['id']])[0]
+        raise MDFError(f"边界项 {key} 超限，需要 {size} B，可用 {limit} B", code="review_capacity")

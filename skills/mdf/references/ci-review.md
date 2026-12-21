@@ -176,3 +176,11 @@ python3 -B "$MDF_ROOT/assets/ci/publish.py" \
 - GitLab findings note 本身不保证阻断；项目必须把 review CI 配成所需检查。
 - notify、自动关闭 PR/MR、部署不在示例中启用；项目自行配置。
 - 模板见 [GitHub Actions](../assets/ci/github-actions.yml) 与 [GitLab CI](../assets/ci/gitlab-ci.yml)。
+
+## Review 修订与回放
+
+交付使用当前 Review 指纹。已有 run_dir、任务、补审、repair、Recheck、合流、CI history 和发布须按同一修订完成。
+文案变化即使等长也能使原包或 context 失配，不能通过完整重审跳过验父。轻审按全文和 RED_LINES 重算，仍只查五项。
+保留失配链和实耗，报告受影响路径、轮次与指纹，仅停止依赖操作。CI 无可用历史时从固定交付基线完整审查。
+单次 job 发现语义错标按[裁定](reviewer-protocol.md#findings-与裁定)输出 needs-review，仅 COMMENT。
+开发侧从原有效基线和最后合格父报告另起 job，不沿用待核报告，不新增人工批准。
