@@ -1,6 +1,6 @@
 # Collab-mode 契约
 
-联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；达到上限时按五段摘要交接。
+联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；普通模式达到上限时按五段摘要交接。有效 yolo 委托免业务轮数限制，仍记实耗并有界等待。
 
 本页规定 release 的 collab-mode 如何交接、接管与联调，供 start / integrate / next / deliver 读取。
 

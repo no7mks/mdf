@@ -53,6 +53,11 @@
 
 ## 派发输入
 
+- dispatch 仅在有效委托时加 `--yolo`，默认普通模式。同轮同槽、输入、local 与模式均相同才原样返回 `created=false`。
+  模式冲突时核对返回的任务身份与状态，不改在途 attempt。已验收保留回执，queued 可按原规则取消再派，禁止为刷新计数重建任务。
+- `shared.yolo` 是当前 attempt 的布尔值。直接派工、Hub native 与外部 Worker 的额度表示一致。
+  普通模式两项均为非负整数，yolo 均为 `unlimited`，不能据此扩大权限。
+
 ```bash
 python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
   --kind code-review --slot reviewer-1 --payload-file "$INPUT" --external reviewer
@@ -63,9 +68,9 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 - 主 Agent 首派在 `payload.decision` 填本 attempt 的 stage_remaining、slot_quota 和已排除路径。
   若 Owner 明确转授本槽一次性动作，在此列范围与跳过项；instructions 只引用本 attempt 的 decision。
 - resume、takeover、fallback 均用 `--reason` 传入重新结算后的实值和当次决议。Core 用它整体替换 decision。
-  前一 attempt 的权限与额度随之失效。缺当次额度按 0，缺 Owner 当次授权按常规门禁。
+  前一 attempt 的权限与额度随之失效。缺额度按 0，缺 Owner 当次授权按常规门禁。
 
-输入为 UTF-8 JSON 对象。放在 checkout 外或已忽略的临时目录。所有字段都计入 input_digest。
+输入为 UTF-8 JSON 对象。放在 checkout 外或已忽略的临时目录。payload 的所有字段都计入 input_digest，模式单独比对。
 
 | 字段 | 内容 |
 | --- | --- |
@@ -140,17 +145,22 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub dispatch --repo "$OWNER" \
 - `claim` 先在独立 transaction 结算全部过期 queued 写任务，再匹配和 forced 的 strict 校验。其他槽报错不得回滚已结算项。
   过期项不返回 envelope。submit 在接收新交卷和写 result_ref 前检查到期；截止前已成功提交的原样重交仍幂等。
 - `resume --task <id> --expected-attempt <N> --reason <决议>` 把占用直接交给原执行者的新轮次。
-  验收打回最多两轮。换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
-- `status`、`wait` 返回任务累计的 failures 与 rejections。failed 后 resume、takeover、fallback 共用五次失败重试。
+  换人使用 `takeover` 和相同参数，并在确认停写后加 `--confirm-stopped`。
+- `status`、`wait` 返回任务累计的 failures 与 rejections。普通模式 failed 后 resume、takeover、fallback 共用 10 次失败重跑。
+  done 或 done_pending_accept 经 resume 打回最多 4 次。只检查本次动作对应计数，成功换轮才递增。
+  yolo 两项免限，仍记录实耗。切回普通按累计值判断，不影响验收、查询、停写或释放。
   主 Agent 将新增失败重试和验收打回计入所属阶段返工预算。paused 续办、timed_out 接管或降级不消耗失败重试次数。
 
+- resume、takeover、fallback 可传互斥的 `--yolo` 或 `--no-yolo`。省略时沿用原任务模式。
+  新委托接管或模式变化必须显式选择，普通接管旧 yolo 用 `--no-yolo`。不得从 `--reason` 推断模式。
+  仍须核验原停写与审批快照、锁、轮次和 deadline。新 attempt 按本次模式判断额度、审批和 fallback。失败不切换、不扣费。
 - reviewer、designer 与 design-review 在 done、failed、blocked、timed_out 或 paused 时快照漂移，确认停止后用 `release --discard --confirm-stopped` 作废报告并释放。
 - converge 的 release、resume、takeover、fallback 与 `heartbeat --paused` 和在途合流、squash 共用 join.lock；锁忙时保留原授权。
   审批 paused 换轮前复核 stop_snapshot，包括未 joined 角色与 winner。现场漂移则停止，保留余额，不写新授权。
 - 已获授权的 failed 写任务在 release、resume 前须确认子进程均停写并加 `--confirm-stopped`。
-- 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仍返回原回执。已开工超时仍保留占用，确认停写后才可释放或转交。
+- 排队取消用 release。同轮同槽可重新 dispatch，已验收的任务仅同模式复用原回执。已开工超时仍保留占用，确认停写后才可释放或转交。
 - 失败、超时或预检不通过时，显式外派先阻塞询问。确认后用 `fallback` 加 resume 的参数和 `--confirm`。
-  已开工写入仍须 `--confirm-stopped`。派发带 `--yolo` 时 reviewer 可直接 fallback，由主 Agent 补审。
+  已开工写入仍须 `--confirm-stopped`。仅本次有效模式为 yolo 时 reviewer 可直接 fallback，由主 Agent 补审。
   在最终报告与 code-review.md 明示 fallback 的槽位和原因。
 - `status` 返回 active 任务、native 命令占用和 pins 交接记录。native 的 running 表示进程锁是否仍被持有。
 - 原生命令中断后可重试原命令。若放弃续办，确认相关子进程也已停写，再用 `recover-native --key <key> --confirm-stopped` 释放占用。

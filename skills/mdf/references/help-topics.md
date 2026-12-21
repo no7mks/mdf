@@ -76,7 +76,7 @@
       confidence ≥ 0.8 自动确认，< 0.8 请求用户确认。
     - 默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
     - 显式 until 为 exclusive，不执行截止 intent；`--stop-at` 为别名。
-    - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
+    - `--yolo` 跳过两个入口确认、无 confidence 限制。有效委托链免业务返工轮数限制，保留实耗。显式 until 仍生效，死硬阻塞仍停止。
     - `--roster` 可转交给 start，仅尚未 start 时有效。
     - `--design-model` 与 `--design-review-model` 只转交给 start 和 design。
     - strategy / models 可转交给 start、design、code-review：
@@ -137,9 +137,9 @@
 - `$mdf fix <bug-id>`
   - 用法：`$mdf fix <bug-id>` 或 `$mdf fix <bug-id> --yolo`
   - github-flow + pr 下等价于 `$mdf deliver <bug-id> [--yolo]`。新开普通 bugfix 时创建分支和独立 worktree，已有交付按 deliver 规则续办。
-    - 默认在 pr 和 close-out 前分别确认。`--yolo` 跳过 pr 和 close-out 的入口确认。
+    - 默认在 pr 和 close-out 前分别确认。`--yolo` 跳过 pr 和 close-out 的入口确认，沿用 deliver 的返工豁免。
   - 其他模式在当前 checkout 修复并标为 `fixed`，不切分支、不 start、不 code-review、不 close-out。
-    - `--yolo` 仅自动确认 clarify。二次验证走 `$mdf bug close`。
+    - `--yolo` 仅自动确认 clarify，仍按普通返工配额。二次验证走 `$mdf bug close`。
   - 两条路径在修改生产实现前均须确认有效红灯，修复后须通过回归验证。
 - `$mdf bug close <bug-id> --fixed-in <version>`
   - 用法：`$mdf bug close <bug-id> --fixed-in <version>`
@@ -181,6 +181,7 @@
   - 收敛交付文档、对象状态和版本材料，完成适用的归档与提交。
 - `$mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>] [--support <major.minor>] [--record-only] [--yolo]`
   - 无账本发布接管或历史补账，保持原验证与发布顺序；见 [Reconcile](reconcile.md)。
+  - `--yolo` 仅免发布接管确认，仍按普通返工配额。
 - `$mdf merge`
   - local 模式与 github-flow support hotfix 先合回 target 并增量验收，再本地合入。
 

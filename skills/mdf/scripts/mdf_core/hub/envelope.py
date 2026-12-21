@@ -190,7 +190,7 @@ def review_overhead(repo, root, delivery, slug, plan, stamp):
     def overhead(index, kind, model, **extra):
         task = dict(**fields, task_id=UUID(int=0).hex, attempt=1, input_sha=oid, design_commit=oid, role='reviewer',
                     index=index, slot=f'reviewer-{index}', model=model, kind=kind, source=token, input_digest=token,
-                    rules_fingerprint=token, patch_sha256=token, snapshot=stamp, local=local, write_set=[])
+                    rules_fingerprint=token, patch_sha256=token, snapshot=stamp, local=local, write_set=[], yolo=False)
         envelope = render_envelope(task, dict(payload, model=model, **extra))
         return serialized(largest_claim(envelope)) - serialized(None) + HUB_WRAPPER_BYTES
 

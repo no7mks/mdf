@@ -226,13 +226,14 @@ def _change_attempt(root, args, entered=None):
         if old["status"] != "timed_out" and old.get("write_set") and expire(old):
             return old
         status = old["status"]
+        yolo = old["yolo"] if args.yolo is None else args.yolo
         if args.action == "resume":
             if status == "failed" and old["write_set"]:
                 require(args.confirm_stopped, "须确认已停写")
             require(old["worker_id"] and status in DONE | {"blocked", "failed", "paused"}, "不可续办")
         elif args.action == "fallback":
             require(old["worker_id"] != "native", "不可降级")
-            require(args.confirm or (old["yolo"] and old["role"] == "reviewer"), "降级需确认")
+            require(args.confirm or (yolo and old["role"] == "reviewer"), "降级需确认")
             require(not old["write_set"] or not old["worker_id"] or args.confirm_stopped, "须确认已停写")
         else:
             require(args.confirm_stopped and old["worker_id"]
@@ -245,12 +246,13 @@ def _change_attempt(root, args, entered=None):
         saved = verify_stop(snapshot_old) if approval_paused else None
         task = _clone(snapshot_old)
         task["workers"] = list(snapshot_old["workers"])
+        task["yolo"] = yolo
         if status == "failed":
             failures = snapshot_old.get("failures", 0)
-            require(failures < 5, "失败重试已达五轮上限")
+            require(yolo or failures < 10, "失败重试已达十轮上限")
             task["failures"] = failures + 1
         if args.action == "resume" and status in DONE:
-            require(snapshot_old["rejections"] < 2, "验收打回已达两轮")
+            require(yolo or snapshot_old["rejections"] < 4, "验收打回已达四轮")
             task["rejections"] = snapshot_old.get("rejections", 0) + 1
         for key in ("result_ref", "result_status", "result_sha256", "output_sha", "heartbeat", "prior", "reserved", "excluded",
                     "preflight_error", "merge_authorized", *FREEZE_KEYS):

@@ -42,7 +42,8 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" hub claim --repo "$REPO_ROOT" \
 - 按 `result.shared.payload.instructions` 执行，固定 `shared.task_id`、`attempt`、`input_sha` 和 `input_digest`。
   核对 `local` 的路径、分支和 Git common dir。每个 Worker 只接触本槽上下文。
 - 经 Hub 获单的执行者只从本 attempt 的 `payload.decision` 取可用返工额度与 Owner 显式授权。
-  缺额度按 0，缺授权按常规门禁；需更多额度先交回主 Agent。交卷报告实耗、失败签名与未用额度。
+  核对 `shared.yolo`。普通模式两项为非负整数，仅 true 时两项均为 `unlimited` 才免业务轮数限制。
+  缺额度按 0，缺授权按常规门禁。需更多额度或模式不符先交回主 Agent。交卷报告实耗、失败签名、未用额度与未决项。
 
 - designer 提交只读草稿与待决问题。baseline 按 confirmed_design 在 owner 提交基线，再以实际 HEAD 交卷。
 - design-review 只读审 Baseline 刚提交的设计稿与底座。不改文件，不重写方案，不在槽内 grilling。

@@ -243,7 +243,8 @@ Change 的 `change_kind: fix` 表示小范围修正，比 feature、bugfix 更�
 
 ## Yolo
 
-`$mdf deliver --yolo`：无默认 until，跳过 pr、close-out 入口确认，无 confidence 限制；显式 until 仍生效。
+`$mdf deliver --yolo`：无默认 until，跳过 pr、close-out 入口确认，无 confidence 限制。显式 until 仍生效。
+本次交付及有效委托链免业务返工轮数限制，保留实耗与等待时限。
 不可恢复的死硬阻塞仍停止，既有验收要求不变。
 
 ## ADR
@@ -365,7 +366,7 @@ collab-mode 由接手 Agent 直接调度两端，也不打开消息通道。
 
 ## 硬熔断与挂起摘要
 
-- **硬熔断** 在同一失败、阶段或会话的返工预算耗尽时停止写入。Compaction 后按证据恢复上下文。
+- **硬熔断** 在普通模式下，当同一失败、阶段或会话的返工预算耗尽时停止写入。Compaction 后按证据恢复上下文。
 - **挂起摘要** 记录原因、已完成项、已通过证据、已排除死胡同及阻塞与恢复锚点。新会话以 Git、objectives 和报告核验进度。
-- **`!sudo`** 是 Owner 的消息级一次性授权，可跳过明确范围的 MDF 门禁。`--yolo` 保留阶段与门禁。
+- **`!sudo`** 是 Owner 的消息级一次性授权，可跳过明确范围的 MDF 门禁。`--yolo` 保留阶段与门禁，不产生该授权。
   三条红线保护密钥、未备份数据与宿主权限。跳过项标记 `skipped (!sudo)`，严禁伪造证据。

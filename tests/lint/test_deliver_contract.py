@@ -163,7 +163,7 @@ def test_verify_failure_requires_evidence_before_escalation():
         "修复实现", "保留旧接口，用当前权威状态或快照核对同等或更强的不变式",
         "仅当上述路径均已实证排除，且继续推进必然变更超范围外部契约或削弱验收",
         "非 yolo 才转步骤 6", "`--yolo` 按 `hard_blocker` 挂起",
-        "预算耗尽时按对应返工原因码挂起", "「已排除死胡同」逐项列出已证伪的假设与依据",
+        "普通模式预算耗尽时按对应返工原因码挂起", "「已排除死胡同」逐项列出已证伪的假设与依据",
     ):
         assert rule in policy
 
@@ -172,7 +172,7 @@ def test_resuming_verify_keeps_goal_active_while_repairs_remain():
     recovery = workflow("deliver-policy").split("### 挂起与恢复", 1)[1].split("### Owner", 1)[0]
     goal = workflow("deliver").split("### Goal\n", 1)[1].split("\n### ", 1)[0]
     for section in (recovery, goal):
-        assert "保契约路径尚未穷尽且返工未达上限" in section
+        assert "保契约路径尚未穷尽且满足任一条件（普通模式未触线或有效 yolo 委托）" in section
         assert "不得将 Goal 标记为 `blocked`" in section
         assert "自动续办" in section
         assert "不得仅凭同一份失败报告标记 `blocked`" in section
@@ -274,7 +274,7 @@ def test_sync_and_catch_up_own_incremental_acceptance():
 
 def test_rework_limits_and_suspend_handoff():
     policy = workflow("deliver-policy")
-    for phrase in ("连续 5 轮无进展", "单阶段累计 8 轮", "单阶段累计 10 轮", "跨阶段累计 12 轮",
+    for phrase in ("连续 10 轮无进展", "单阶段累计 16 轮", "单阶段累计 20 轮", "跨阶段累计 24 轮",
                    "压缩次数不触发熔断", "pr-watch", "integrate poll", "hub wait", "comments_updated",
                    "不消耗返工预算", "Goal 保持 active", "熔断原因", "已完成项", "已通过证据",
                    "已排除死胡同", "当前阻塞点与恢复锚点", "rework_same_failure", "rework_stage_budget",
@@ -293,8 +293,27 @@ def test_retries_use_shared_allowances_and_current_attempt_authority():
     for name in ("hub", "worker"):
         assert "payload.decision" in workflow(name) and "本 attempt" in workflow(name)
     for name in ("fix", "implement"):
-        assert "同一失败连续无进展未满五轮" in workflow(name)
+        assert "同一失败连续无进展未满十轮" in workflow(name)
         assert "所属阶段尚有预算" in workflow(name)
     integrate = workflow("integrate")
     assert "不把控制权交回用户" not in integrate
     assert "没有 Goal 设施时" in integrate and "同样适用挂起条件" in integrate
+
+
+def test_effective_yolo_delegation_and_charge_boundaries():
+    policy = workflow("deliver-policy")
+    for phrase in ("正常通过阶段", "仅 `deliver --yolo` 及其有效委托链免业务返工轮数限制",
+                   "github-flow + pr 转入该入口的 fix", "普通 deliver、独立 intent", "切回普通模式按累计实耗判断",
+                   "保留实耗、失败签名、预留归属与结算", "不得将数字止损改称", "独立只读补审最多两次",
+                   "实际所属阶段计费", "独立 incremental-integration 用常规档", "独立 audit 只读"):
+        assert phrase in policy
+    assert "原地 `fix --yolo` 沿用普通模式返工配额" in workflow("fix")
+    assert "仍按普通返工配额" in workflow("reconcile")
+    assert "仅有证据续办原 `deliver --yolo` 委托期间" in workflow("next")
+    assert "普通模式连续十轮无进展或累计 16 轮" in workflow("bug-close")
+    assert "普通模式连续十轮无进展" in workflow("converge")
+    for name in ("hub", "worker", "dispatch-header"):
+        assert "unlimited" in workflow(name) and "缺额度按 0" in workflow(name)
+    repair = workflow("code-review-repair")
+    for phrase in ("必填 JSON boolean", "不补值、不迁移", "max(limit, used) + 1", "两次均不扣业务轮次"):
+        assert phrase in repair

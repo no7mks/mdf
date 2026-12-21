@@ -234,6 +234,7 @@ Select 读取 `delivery route` 的 `next` 与 `state`：
 
 入口先读取 `references/deliver-policy.md`，解析 until / stop-at / yolo，再执行任何委托。
 在每次内部委托、并行分派和 decision 前应用同一策略；传入当前事件、调用栈与有效截止点。
+同步传递本次有效 yolo 模式、阶段实耗、目标和返回点，直至接管、审批返回及嵌套返工结束。
 Jev 可选加速与 confidence 的输入、阈值、fallback 和确认返回均由该策略规定。
 
 ### Goal
@@ -248,7 +249,7 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
   - 允许进入 pr 时，按 [Goal 与持续推进](pr.md#goal-与持续推进) 核验阶段完成或复用父 Goal。
   - 更大范围 Goal 纳入本次收口及完成判据，保留其余目标；close-out 完成不代表父 Goal 完成。
 - 内部委托传入该 Goal，子 intent 不得提前将它置 complete；正常等待保持 active；暂停、预算限制与阻塞按宿主规则处理，不假称完成。
-- verify 失败后，保契约路径尚未穷尽且返工未达上限时，不得将 Goal 标记为 `blocked`。
+- verify 失败后，保契约路径尚未穷尽且满足任一条件（普通模式未触线或有效 yolo 委托）时，不得将 Goal 标记为 `blocked`。
   自动续办须核查剩余保契约修复路径，不得仅凭同一份失败报告标记 `blocked`。
 - 仅本次创建或同范围复用的 Goal 可在步骤 5 置 complete：核验允许工作已完成且未越过截止点。
   无截止点时核对 close-out 实际成功后才置 complete；证据不足或部分失败时保持 active。
@@ -323,7 +324,8 @@ Goal 指宿主提供的目标/待办设施（如 Cursor 的 CreateGoal/UpdateGoa
 
 - 内部委托到 until 时逐层返回截止点与未完成子步骤，直接进入 5；不把截止当作失败或自动重试。
 - fact audit 的可修 finding 交回 Select；外部阻塞、缺证据或低 confidence 待确认不擅自启动 fact update。
-- 步骤失败按 [返工预算与挂起](deliver-policy.md#返工预算) 核实阶段与会话计数，触线即停写并交接五段摘要。
+- 步骤失败按 [返工预算与挂起](deliver-policy.md#返工预算) 核实阶段与会话计数，普通模式触线即停写并交接五段摘要。
+  yolo 继续记录实耗，免业务返工轮数限制。等待到期、用户停止、不可恢复阻塞和上下文缺失仍按原规则挂起。
 
 ### 已修复 Bug 补证
 

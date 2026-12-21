@@ -413,12 +413,12 @@ def test_audit_is_reused_without_delivery_logic() -> None:
     update = intent("fact-update")
     assert "五类专用叶" in update
     assert "`system-configuration.md`" in update
-    assert "`4→3` 最多两次" in update
+    assert "`4→3` 最多四次" in update
     assert "在 `PROJECT.md` 写入" in update
     assert "无 fact-update stage gate" in update or "结构 diff" in update
     assert "强制五类表" not in migrate
     assert "核心模块表" in migrate
-    assert "同一项两轮后仍在" in migrate
+    assert "同一项四轮后仍在" in migrate
 
 
 
@@ -489,6 +489,8 @@ def test_evidence_lock_and_structure_reaudit_contract():
     positions = [order.index(part) for part in sequence]
     assert positions == sorted(positions)
     for phrase in ("不添加复核注释", "首次 Audit 必须独立完整复核", "仅第 2、3 轮", "仅剩结构 finding",
+                   "第 4 轮起每轮完整语义复核", "含第五轮审阅已通过", "不进入第六轮", "有效 yolo 委托第六轮及以后仍可继续",
+                   "不叠加独立改写额度",
                    "实现、规则与配置必须零变更", "原 scope/base 完整运行", "回退完整重审", "复用基线 SHA",
                    "拆出新页", "路由与链接页", "fact-audit-report-check"):
         assert phrase in update
@@ -502,4 +504,16 @@ def test_owner_override_is_scoped_and_keeps_evidence_honest():
         for phrase in ("!sudo", "当次", "不泄露密钥/凭据", "不删未备份数据", "不越过宿主沙箱",
                        "branch protection", "严禁伪造通过证据", "skipped (!sudo)"):
             assert phrase in text, name
-    assert "`--yolo` 仍遵守阶段、验收与熔断预算" in intent("deliver-policy")
+    assert "`--yolo` 仍遵守阶段、验收与安全约束" in intent("deliver-policy")
+
+
+def test_standalone_rewrite_and_initialization_limits():
+    pretty = intent("prettify")
+    for phrase in ("最多执行四次，含首次改写", "第四次通过则进入步骤 5", "已改写四次时停止并报告"):
+        assert phrase in pretty
+    for name in ("init", "bootstrap", "migrate", "initialization", "prettify"):
+        assert "--yolo" not in intent(name)
+    for name in ("bootstrap", "migrate", "initialization"):
+        page = intent(name)
+        assert "第四轮通过则" in page and "停止并报告" in page
+    assert intent("initialization").count("同一项最多四轮修正重验") == 2

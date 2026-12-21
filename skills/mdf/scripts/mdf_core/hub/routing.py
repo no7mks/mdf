@@ -87,7 +87,7 @@ def render_envelope(task, payload):
     shared = {k: task[k] for k in (
         "task_id", "attempt", "source", "delivery_slug", "instance", "round", "input_sha", "head", "left",
         "design_commit", "kind", "role", "index", "slot", "model", "snapshot", "rules_fingerprint",
-        "patch_sha256", "input_digest",
+        "patch_sha256", "input_digest", "yolo",
     )}
     local = task["local"]
     submit = ["python3", local["MDF_ROOT"] + "/scripts/mdf.py", "hub", "submit", "--repo", local["target"],
@@ -182,6 +182,8 @@ def dispatch(root, repo, args, payload):
             if old.get("outcome") == "cancelled":
                 continue
             if same_round(old, task) and old["slot"] == task["slot"]:
+                require(args.yolo == old["yolo"],
+                        f"任务 {old['task_id']} attempt {old['attempt']} 模式冲突，原 yolo={old['yolo']}，请核对状态后合法换轮")
                 require(task["input_digest"] == old["input_digest"] and task["local"] == old["local"],
                         "本轮输入已变化，请核对在途任务或使用新轮次")
                 return dict(task=old, created=False)

@@ -146,7 +146,8 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
 - 步骤 1 先识别 Owner 在当前消息正文授权的独立词元 `!sudo`。可放在 intent 前后，或随明确动作单独使用。
   代码块、历史引文与纯只读讨论中的字面量不触发；意图不明时确认。解析时移除修饰符，再处理 intent 和 option。
 - 步骤 3 对当次明确动作直通，挂起适用的 MDF 分支、阶段与门禁约束。授权不持久化，下轮恢复，不自动转授。
-  `--yolo` 仍执行完整阶段与门禁。不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
+  `--yolo` 仍执行完整阶段与门禁，不授予 `!sudo`。
+  不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
 - 回复及适用交接或提交说明列出 `skipped (!sudo)` 与实际未验项。严禁伪造通过证据、报告、勾选或 clear commit。
 
 - 按用户指定的 intent 路由；未指定或未知 intent 按 help 执行。
@@ -164,9 +165,9 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
   - option 可在 target 前或后；`--stop-at` 是 `--until` 的别名，值不算 target。
   - 默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
   - 其他 decision 默认自动裁定，confidence < 0.8 请求用户确认；显式 until 不执行截止 intent。
-  - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效。详见 deliver。
+  - `--yolo` 跳过两个入口确认、无 confidence 限制。仅本次交付及有效委托链免业务返工轮数限制，仍记实耗。显式 until 仍生效。
 - `$mdf fix <bug-id> [--yolo]` 只接受一个 Bug，`--yolo` 可在 bug-id 前或后。缺 ID 时先询问。
-  - 走 deliver 时沿用其确认与裁定规则。原地修复时 `--yolo` 仅自动确认内部 clarify，不代替测试门槛批准。
+  - 走 deliver 时沿用其确认、裁定与返工规则。原地修复时 `--yolo` 仅自动确认内部 clarify，不代替测试门槛批准。
   - 两条路径均不跳过红灯或回归验证。
 - `$mdf bug close <bug-id> --fixed-in <version>`：ID 与稳定 SemVer 必填；
   release 上版本须与分支一致；hotfix 须与已固定发布版本一致，通过验收后关闭 Bug。
@@ -260,6 +261,7 @@ python3 -B "<已替换副本>/scripts/mdf_launcher.py" complete-upgrade \
    - 转入交付时保留完整 Bug ID。简写用 `list --repo "$REPO_ROOT" --type bug` 按去前缀本体或文件名 slug 解析为唯一 Bug 的完整 ID。
      无匹配或有歧义时停止询问。
    - 按 `$mdf deliver <bug-id> [--yolo]` 直接执行 `references/deliver.md`，仅在原调用带 `--yolo` 时传入，不再执行原地修复。
+   - 原地 fix 与 reconcile 即使带 `--yolo` 也使用普通返工配额。
    - 其他组合执行 `references/fix.md`。
 3. 完整读取命中 intent，只按其声明条件读取公共引用；缺失材料时停止并报告。
 

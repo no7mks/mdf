@@ -123,13 +123,19 @@ def test_attempt_pause_timeout_fallback_and_rejections(tmp_path, monkeypatch):
     fallback = hub(repo, "fallback", *args, "--confirm")
     assert resumed["failures"] == new["failures"] == 0 and fallback["failures"] == 1
     assert fallback["fallback"]["reason"] == "外部失败"
-    for n in range(4, 7):
+    for n in range(4, 9):
         payload(report(repo, fallback, monkeypatch))
         retry = invoke(repo, "resume", "--task", key, "--expected-attempt", n, "--reason", "补审")
-        if n < 6:
+        if n < 8:
             fallback = payload(retry)["result"]
+            assert fallback["rejections"] == n - 3
         else:
-            assert retry.returncode
+            assert retry.returncode and "验收打回已达四轮" in retry.stderr
+    fallback = hub(repo, "resume", "--task", key, "--expected-attempt", 8, "--yolo", "--reason", "继续补审")
+    assert fallback["rejections"] == 5 and fallback["failures"] == 1 and fallback["yolo"]
+    payload(report(repo, fallback, monkeypatch))
+    denied = invoke(repo, "resume", "--task", key, "--expected-attempt", 9, "--no-yolo", "--reason", "补审")
+    assert denied.returncode and "验收打回已达四轮" in denied.stderr
     hub(repo, "release", *ids(fallback))
     queued = route(repo, "--external", "all", "--yolo", round="next")
     native = hub(repo, "fallback", "--task", queued["task_id"], "--expected-attempt", 1, "--reason", "超时")
@@ -141,16 +147,26 @@ def test_failed_attempt_budget_is_shared_across_retry_actions(tmp_path, monkeypa
     repo = local_repo(tmp_path)
     task = take(repo, route(repo, "--external", "all"), "one")
     key = task["task_id"]
-    for failures in range(6):
+    for failures in range(11):
         payload(report(repo, task, monkeypatch, "failed"))
         observed = hub(repo, "wait", "--task", key)["tasks"][0]
         assert observed["failures"] == failures and observed["rejections"] == 0
         args = ["--task", key, "--expected-attempt", task["attempt"], "--reason", "复验"]
-        if failures == 5:
+        if failures == 10:
             for action, extra in (("resume", []), ("takeover", ["--confirm-stopped"]), ("fallback", ["--confirm"])):
                 denied = invoke(repo, action, *args, *extra)
-                assert denied.returncode and "失败重试已达五轮上限" in denied.stderr
+                assert denied.returncode and "失败重试已达十轮上限" in denied.stderr
             assert hub(repo, "status")["active"][key] == observed
+            task = hub(repo, "fallback", *args, "--yolo")
+            assert task["failures"] == 11 and task["yolo"] and task["worker_id"] == "native"
+            payload(report(repo, task, monkeypatch, "failed"))
+            retry = ["resume", "--task", key, "--expected-attempt", task["attempt"], "--reason", "继续"]
+            assert "失败重试已达十轮上限" in invoke(repo, *retry, "--no-yolo").stderr
+            resumed = hub(repo, *retry)
+            assert resumed["yolo"] and resumed["failures"] == 12
+            payload(report(repo, resumed, monkeypatch))
+            ordinary = hub(repo, "resume", "--task", key, "--expected-attempt", resumed["attempt"], "--reason", "补审", "--no-yolo")
+            assert not ordinary["yolo"] and ordinary["failures"] == 12 and ordinary["rejections"] == 1
         elif failures == 2:
             task = take(repo, hub(repo, "takeover", *args, "--confirm-stopped"), "two")
         else:
@@ -164,7 +180,7 @@ def test_retry_claim_uses_only_current_attempt_decision(tmp_path, monkeypatch):
     task = route(repo, "--external", "all", instructions=instructions, decision=first)
     claim_args = ["--role", task["role"], "--worker-id", "one"]
     grant = hub(repo, "claim", *claim_args)["shared"]
-    assert grant["payload"]["decision"] == first
+    assert grant["yolo"] is False and grant["payload"]["decision"] == first
     task["worker_id"] = "one"
     payload(report(repo, task, monkeypatch, "failed"))
 
@@ -173,10 +189,68 @@ def test_retry_claim_uses_only_current_attempt_decision(tmp_path, monkeypatch):
     retry = hub(repo, "claim", *claim_args)["shared"]
     assert retry["task_id"] == grant["task_id"] and retry["attempt"] == 2
     assert retry["payload"]["instructions"] == instructions
-    assert retry["payload"]["decision"] == second
+    assert retry["yolo"] is False and retry["payload"]["decision"] == second
     assert first not in json.dumps(retry["payload"], ensure_ascii=False)
     assert retry["payload"]["packet"] == grant["payload"]["packet"]
     assert "!sudo" not in json.dumps({k: v for k, v in retry["payload"].items() if k != "packet"})
+
+    payload(report(repo, dict(task, attempt=2), monkeypatch, "failed"))
+    decision = "stage_remaining=unlimited slot_quota=unlimited"
+    hub(repo, "resume", "--task", task["task_id"], "--expected-attempt", 2, "--reason", decision, "--yolo")
+    third = hub(repo, "claim", *claim_args)["shared"]
+    assert third["yolo"] is True and third["payload"]["decision"] == decision
+    assert second not in json.dumps(third["payload"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("yolo", [False, True])
+def test_dispatch_and_fallback_mode(tmp_path, yolo):
+    repo = local_repo(tmp_path)
+    args = ["dispatch", "--kind", "code-review", "--slot", "reviewer-1", "--payload-file", inputs(repo), "--external", "all"]
+    mode = ["--yolo"] if yolo else []
+    task = hub(repo, *args, *mode)["task"]
+    key = task["task_id"]
+    assert hub(repo, *args, *mode) == dict(task=task, created=False)
+    conflict = invoke(repo, *args, *([] if yolo else ["--yolo"]))
+    assert conflict.returncode and key in conflict.stderr and "模式冲突" in conflict.stderr
+    retry = ["fallback", "--task", key, "--reason", "仅说明 --yolo"]
+    assert invoke(repo, *retry, "--expected-attempt", 2, "--yolo").returncode
+    retry.extend(["--expected-attempt", 1])
+    assert invoke(repo, *retry, "--yolo", "--no-yolo").returncode
+    assert "降级需确认" in invoke(repo, *retry, "--no-yolo").stderr
+    assert hub(repo, "status")["active"][key] == task
+    moved = hub(repo, *retry, *(["--no-yolo", "--confirm"] if yolo else ["--yolo"]))
+    assert moved["yolo"] is not yolo and moved["worker_id"] == "native"
+
+
+def test_claim_mode_capacity(tmp_path, monkeypatch):
+    from mdf_core.hub import routing
+    from mdf_core.reviewing import capacity
+    from support_hub import envelope_of
+    repo = local_repo(tmp_path)
+    captured = []
+    render = routing.render_envelope
+
+    def observe(task, body):
+        if body.get("packet") is None:
+            captured.append(task["yolo"])
+        return render(task, body)
+
+    monkeypatch.setattr(routing, "render_envelope", observe)
+    task = route(repo, "--external", "all")
+    assert captured and not any(captured)
+    envelope = envelope_of(repo, task)
+    size = capacity.serialized(routing.largest_claim(envelope))
+    envelope["shared"]["yolo"] = True
+    assert capacity.serialized(routing.largest_claim(envelope)) == size - 1
+    args = ["fallback", "--task", task["task_id"], "--expected-attempt", 1, "--confirm", "--reason", "继续"]
+    body = dict(envelope["shared"]["payload"], decision="继续")
+    next_size = capacity.serialized(routing.largest_claim(render(dict(task, attempt=2), body)))
+    monkeypatch.setattr(capacity, "MAX_PACKET_BYTES", next_size - 1)
+    assert "review_capacity" in invoke(repo, *args).stderr
+    assert hub(repo, "status")["active"][task["task_id"]] == task
+    monkeypatch.setattr(capacity, "MAX_PACKET_BYTES", next_size)
+    moved = hub(repo, *args)
+    assert capacity.serialized(routing.largest_claim(envelope_of(repo, moved))) == next_size
 
 
 def test_atomic_publication_recovery(tmp_path, monkeypatch):
@@ -255,7 +329,9 @@ def test_cancelled_slot_can_dispatch_again(tmp_path, monkeypatch, queued):
     assert new["task_id"] != old["task_id"] and new["worker_id"] == "native" and new["yolo"]
     payload(report(repo, new, monkeypatch))
     hub(repo, "release", *ids(new))
-    assert route(repo)["task_id"] == new["task_id"]
+    conflict = invoke(repo, "dispatch", "--kind", "code-review", "--slot", "reviewer-1", "--payload-file", inputs(repo))
+    assert conflict.returncode and "模式冲突" in conflict.stderr
+    assert route(repo, "--yolo")["task_id"] == new["task_id"]
 
 
 def test_takeover_after_archive_crash_and_heartbeat(tmp_path, monkeypatch):

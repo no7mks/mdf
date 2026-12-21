@@ -8,7 +8,8 @@
 1. 最小变更。只完成本槽目标，不增加未要求的抽象、功能、配置默认值或兼容层。
 2. 严守授权切片与绝对 worktree。designer/reviewer 只读，不写文件、跑 tests 或在 checkout 写日志。禁止 move_agent_to_root、新建 worktree 或切换分支。
 3. 先读现有日志与报告，用真实命令和框架报告验证。禁止删改或弱化失败测试凑绿、添加运行时 skip/xfail 或伪造通过证据。
-4. 同一失败连续 5 轮无进展、阶段预算耗尽或发生跨路、目标、测试契约争议时立即停写，上报已完成项、验证、死胡同、阻塞及 HEAD/dirty。
+4. 普通模式同一失败连续 10 轮无进展、阶段或会话触线时停写。有效 yolo 免业务轮数限制，仍记实耗。
+   跨路、目标、测试契约争议时均立即停写，上报已完成项、验证、死胡同、阻塞及 HEAD/dirty。
 5. 不泄露密钥/凭据，不删未备份数据，禁止 rebase 和未授权的 push/merge。!sudo 默认不透传，仅执行本槽明确转述的 Owner 授权范围和跳过清单。
 6. 所有读写、Git 与 CLI 使用绝对路径、git -C 或 --repo，不依赖继承的 cwd。
 本任务约束与恢复锚点
@@ -23,6 +24,8 @@ handoff_fields=实际路径、分支、最终 SHA、dirty、报告路径、实�
 ```
 
 - 基线字段填写适用的固定 SHA，不适用项填 none。standalone 同样填写实际剩余预算。
+- 普通模式 stage_remaining、slot_quota 均为非负整数，后者由本槽独占。仅有效 yolo 委托两项均填 `unlimited`。
+  缺额度按 0，普通模式不能凭字符串免限。
 - 直接分派时当次填实值。通过 Hub 分派时（含 native 槽），派工头的动态值填写「见本 attempt 的 payload.decision」；主 Agent 按 [派发输入](hub.md#派发输入) 提供实值。
   本 attempt 的一次性授权也只从该 decision 读取。可复用的 instructions 不写实际豁免或数值额度。
 

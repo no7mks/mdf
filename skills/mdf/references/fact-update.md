@@ -36,9 +36,9 @@
 │ 4 Refine structure               │
 └────────────────┬─────────────────┘
                  │
-                 ├──── 第三次仍有结构 finding ────→ [停止并报告]
-                 ├──── 失败/缺失 ─────────────────→ [停止并报告]
-                 ├──── 有改写 ────────────────────→ 3 Audit
+                 ├──── 普通第五轮仍有结构 finding ────→ [停止并报告]
+                 ├──── 失败/缺失 ─────────────────────→ [停止并报告]
+                 ├──── 有改写 ────────────────────────→ 3 Audit
                  │
                  ▼ 无结构 finding
                  [结束]
@@ -68,7 +68,7 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 | 1 | Check and scope | 脚本 | 运行 check entry，确定 scope 与 resolve-base | check entry、调用方、scope、路径 | 2 | 写入前停止并报告 |
 | 2 | Align facts | 约束 | 按实现同步范围内当前事实、五类专用叶及 evidence | 事实 diff | 3 | 停止并报告 |
 | 3 | Audit | 约束 | 提交后委托 fact audit 共用核；按变更验证 | 审阅、验证 | 通过或仅结构则 4 | 其他未通过或验证失败则停 |
-| 4 | Refine structure | 约束 | 修结构；人工成功后自勾 | diff、提交 | 可重审3；无 finding 结束 | 超次或无法改则停 |
+| 4 | Refine structure | 约束 | 修结构；人工成功后自勾 | diff、提交 | 改写后回 3；无 finding 结束 | 普通第五轮仍有 finding 或无法改则停 |
 
 人工 feature 的本步成功后，当前执行者将 objectives 的 fact update 项自勾 `[x]` 并提交。
 提交或勾选失败保留现场，返回未完成；不要求调用方代勾，不影响普通交付后续 fact audit 账目。
@@ -82,7 +82,7 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
   - 本流程有页面对齐 1 组计数；内部 Audit 每轮有文档复核、实现覆盖、warning 审阅 3 组计数。
   - 结构修复按 finding 单列 1 组，仅需要时启用；各组 n/n 不表示整个 fact update 完成。
   - 内部 Audit 保留父阶段，子阶段沿用 fact-audit 共用核进度（against/交付外壳或 full/paths 机械入口）。
-  - 结构修复后重审显示返回阶段 3/4 与第几轮/最多 3 轮。
+  - 结构修复后重审显示返回阶段 3/4 与当前轮次与上限（普通最多 5 轮，yolo 无上限）。
   - 重审沿用组名称并附轮次，以新编号追加本轮执行实例；保留已执行组，不重置总数与完成数。
   - 重审触发时说明轮次与原因；CLI 计数组由其 stderr 进度输出，不手工维护汇总。
 - scope 确定后列出本次实现与文档范围，报告实际路径数量。
@@ -96,12 +96,12 @@ deliver 委托时在内部 Audit 前应用 `references/deliver-policy.md`；到 
 - 长阶段按 `common.md` 的 60 秒要求播报上述实际计数与剩余项，短页面可合并播报。
   - 单项迟迟未完成时保持计数，说明当前核对内容或等待的命令，不虚构百分比或预计完成时间。
 - 提交前说明本次提交路径；提交后报告实际结果，再进入 Audit。
-- Audit 报告第几轮/最多 3 轮，并沿用同一 resolve-base（against SHA 或 full/paths 范围）。
+- Audit 报告当前轮次与上限（普通最多 5 轮，yolo 无上限），并沿用同一 resolve-base（against SHA 或 full/paths 范围）。
   - 文档复核、实现覆盖与 warning 分开计数，不把 CLI 检查结束计为语义审阅完成。
   - 运行 validation 或所需 suite 前说明实际命令；等待期间转述已取得的具体进度。
 - 结构修复报告当前页面、finding、已改写页数与剩余未处理 finding。
   - 改写完成但尚未重审时标为待复核；只有重审结果才能证明 finding 已消除。
-  - 每次重审说明轮次、原因与新增页面；原有两次重审上限不变。
+  - 每次重审说明轮次、原因与新增页面；保留各轮结果。
 - 按内部 Audit 的证据与 findings 判定审阅结论，无需用户确认；全部完成后才报告 fact update 完成。
   以上计数只在会话中播报，不新增进度文件或 gate。
 
@@ -254,14 +254,15 @@ python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock prune --repo "$REPO_ROOT"
 
 不改承诺的行为，不改范围外页面，不为「顺手」重排文档树。
 
-- 有改写则回到 3 重审；`4→3` 最多两次。这次重审不重跑 suite。
+- 有改写则回到 3 重审；普通模式 `4→3` 最多四次，含首次 Audit 共五轮。有效 yolo 委托不限重审次数。
+  只引用 prettify 的改写规则，不叠加独立改写额度。这次重审不重跑 suite。
   - 重审前再次提交结构改写；仍不得带 `--quick`。
     先暂存结构改动页，已有 lock 则执行 `evidence-lock prune`，暂存 lock 变更，单次提交后重审。
   - 仅 `--scope paths` 把新建或拆出的页并入 `--document-path`。
   - `branch` 重审仍用原 against SHA；`full` 保持 `--scope full`，不附加路径。
   - 只改本次 audit 范围内的页面。
-- 第三次仍有结构 finding（表中的超次 finding）则停止并报告，即使本步已经改写也不回 3。
-- 无结构 finding 时无改写结束，含第三次审阅已通过。
+- 普通模式第五轮仍有结构 finding 则停止并报告，不进入第六轮。有效 yolo 委托第六轮及以后仍可继续。
+- 无结构 finding 时无改写结束，含第五轮审阅已通过。
 - 仍有结构 finding 却无法改写时停止并报告，不按无改写结束。
 - 无改写或重审通过后，事实页应已在审阅前提交。
   - 主链委托时不把事实页留到调用方。
@@ -275,7 +276,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock prune --repo "$REPO_ROOT"
 
 ### 结构修复后的语义复核
 
-首次 Audit 必须独立完整复核 Align 的写入和实现覆盖。仅第 2、3 轮审阅允许复用上一轮结论。
+首次 Audit 必须独立完整复核 Align 的写入和实现覆盖。仅第 2、3 轮审阅允许按下列条件复用上一轮结论。
+第 4 轮起每轮完整语义复核，包括 yolo 后续轮次。每轮均按原 scope/base 完整运行确定性 Audit CLI。
 
 1. 保存上一轮完整 commit、scope/base、规则指纹、逐页结论、覆盖依据与 warning 处置。
    上轮必须已完成语义复核且仅剩结构 finding。

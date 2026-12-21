@@ -74,6 +74,9 @@ def register(subparsers):
         p = command(action, "task", "expected-attempt")
         p.add_argument("--reason", required=action != "takeover", default="已确认旧执行者停写")
         p.add_argument("--confirm-stopped", action="store_true")
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument("--yolo", action="store_true", default=None)
+        mode.add_argument("--no-yolo", dest="yolo", action="store_false")
         if action == "fallback":
             p.add_argument("--confirm", action="store_true")
 
