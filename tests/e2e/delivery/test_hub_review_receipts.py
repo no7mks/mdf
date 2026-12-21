@@ -2,7 +2,10 @@
 import io
 import json
 import os
+import stat
 import sys
+from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -136,12 +139,30 @@ def reject(repo, task, body, path, *, staging=False, code="invalid_review_report
     return err
 
 
+def regular_bytes(path):
+    assert stat.S_ISREG(path.lstat().st_mode), path
+    return path.read_bytes()
+
+
+def entries(directory):
+    assert directory.resolve(strict=True) == directory and stat.S_ISDIR(directory.lstat().st_mode)
+    return {path.name for path in directory.iterdir()}
+
+
 def succeed(repo, task, body, *, staging=False):
     raw = json.dumps(body, ensure_ascii=False).encode()
-    payload(submit_raw(repo, task, raw, staging=staging))
-    stored = results(repo, task)[0].read_bytes()
-    assert stored == raw and digest(stored) == live(repo, task)["result_sha256"]
-    payload(submit_raw(repo, task, raw, staging=staging))
+    folder = hub_root(repo) / "tasks" / task["task_id"] / "results"
+    name = digest(raw) + ".json"
+    for _ in range(2):
+        payload(submit_raw(repo, task, raw, staging=staging))
+        assert entries(folder) == {name}
+        stored = regular_bytes(folder / name)
+        row = live(repo, task)
+        assert stored == raw and digest(stored) == row["result_sha256"]
+        assert row["status"] == row["result_status"] == "done"
+        assert row["result_ref"] == f"tasks/{task['task_id']}/results/{name}"
+        for key in ("task_id", "worker_id", "attempt"):
+            assert encode(row[key]) == encode(task[key])
     return raw
 
 
@@ -297,175 +318,227 @@ def test_slot_field_mutations(tmp_path, mutate, path):
         dict(findings_for(other[2], 1)[0], priority=3)]))))
 
 
-def test_boundary_and_input_guards(python_exe, tmp_path):
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "page")
-    reject(repo, task, dict(row, page_index=1), "$.page_index")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "pages")
-    reject(repo, task, dict(row, pages=[]), "$.pages")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "checks")
-    reject(repo, task, dict(row, checks=[]), "$.checks")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "dup")
-    reject(repo, task, dict(row, checks=row["checks"] + row["checks"][:1]), "$.checks")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "checkid")
-    bad = json.loads(json.dumps(row))
-    bad["checks"][0]["boundary_id"] = "not-assigned"
-    reject(repo, task, bad, "$.checks[0].boundary_id")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "enum")
-    bad = json.loads(json.dumps(row))
-    bad["checks"][0]["result"] = "maybe"
-    reject(repo, task, bad, "$.checks[0].result")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "anchor")
-    bad = json.loads(json.dumps(row))
-    bad["checks"][0]["evidence"] = "no-anchor"
-    reject(repo, task, bad, "$.checks[0].evidence")
-    repo, task, packet, row, _ = single_boundary(python_exe, tmp_path / "finding")
-    bad = json.loads(json.dumps(row))
-    bad["checks"][0]["result"] = "finding"
-    reject(repo, task, bad, "$.findings")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "extra")
-    reject(repo, task, dict(body, packet_sha256=packet["packet_sha256"]), "$.packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "wrong")
-    reject(repo, task, dict(body, packet_sha256="0" * 64), "$.packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "key")
-    reject(repo, task, dict(body, extra=1), "$.extra")
-    for index, (mutated, path) in enumerate((({}, "$.pages"), ({"pages": "oops"}, "$.pages"),
-                                             ({"pages": None}, "$.pages"), ({"pages": []}, "$.pages"))):
-        repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / f"pages{index}")
-        reject(repo, task, mutated, path)
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "short")
-    reject(repo, task, {"pages": body["pages"][:-1]}, "$.pages")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "long")
-    reject(repo, task, {"pages": body["pages"] + body["pages"][:1]}, "$.pages")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "strpage")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0] = "x"
-    reject(repo, task, bad, "$.pages[0]")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "nullpage")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0] = None
-    reject(repo, task, bad, "$.pages[0]")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "pairpage")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0] = list(bad["pages"][0].items())
-    reject(repo, task, bad, "$.pages[0]")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "trueidx")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0]["page_index"] = True
-    reject(repo, task, bad, "$.pages[0].page_index")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "floatidx")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0]["page_index"] = 1.0
-    reject(repo, task, bad, "$.pages[0].page_index")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "swap")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][0], bad["pages"][1] = bad["pages"][1], bad["pages"][0]
-    reject(repo, task, bad, "$.pages[0].page_index")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "dupage")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1] = json.loads(json.dumps(bad["pages"][0]))
-    reject(repo, task, bad, "$.pages[1].page_index")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "missfp")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1].pop("packet_sha256")
-    reject(repo, task, bad, "$.pages[1].packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "typefp")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1]["packet_sha256"] = 1
-    reject(repo, task, bad, "$.pages[1].packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "crossfp")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1]["packet_sha256"] = bad["pages"][0]["packet_sha256"]
-    reject(repo, task, bad, "$.pages[1].packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "wrongfp")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1]["packet_sha256"] = "0" * 64
-    reject(repo, task, bad, "$.pages[1].packet_sha256")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "pageextra")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1]["extra"] = 1
-    reject(repo, task, bad, "$.pages[1].extra")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "pageinc")
-    bad = json.loads(json.dumps(body))
-    bad["pages"][1]["incomplete"] = ["x"]
-    reject(repo, task, bad, "$.pages[1].incomplete")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "pagepri")
-    bad = json.loads(json.dumps(body))
-    path = pages[1]["assigned_previous_findings"][0]["path"] if pages[1]["assigned_previous_findings"] else "tool.py"
-    bad["pages"][1]["findings"] = [dict(id="r2-boundary-f1", path=path, line=1, trigger="t", impact="i",
-                                        evidence=path + ":1")]
-    reject(repo, task, bad, "$.pages[1].findings[0].priority")
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "release")
+class BoundaryAttempt:
+    """只复用本进程内同形态、尚未提交成功的授权。"""
+
+    def __init__(self, shape, worker, root):
+        self.shape, self.worker, self.root = shape, worker, root
+        self.nodeids = []
+        self.task = {}
+
+    def trace(self, event, reason=None):
+        print("boundary-attempt", json.dumps(dict(
+            event=event, reason=reason, xdist=self.worker, pid=os.getpid(), shape=self.shape,
+            worker_id=self.task.get("worker_id"), task_id=self.task.get("task_id"), attempt=self.task.get("attempt"),
+            root=str(self.root), nodeids=self.nodeids,
+        ), ensure_ascii=False))
+
+    def prepare(self, python_exe):
+        if self.shape == "S":
+            self.repo, self.task, self.packet, self.good, self.run = single_boundary(python_exe, self.root)
+            self.pages = []
+            assert self.good["checks"] and self.good["findings"] == []
+            assert self.packet["total_pages"] == 1
+        else:
+            self.repo, self.task, self.packet, self.good, self.run, self.pages = multi_boundary(python_exe, self.root)
+            assert len(self.good["pages"]) == len(self.pages) == self.packet["total_pages"] >= 2
+        self.directory = hub_root(self.repo) / "tasks" / self.task["task_id"]
+        self.original = encode([self.good, self.packet, self.pages])
+        self.files = self.snapshot_files()
+        self.active = live(self.repo, self.task)
+        assert self.active["status"] == "active"
+        assert self.active["deadline"] is None and self.active["rejections"] == self.active["failures"] == 0
+        for key in ("task_id", "attempt", "worker_id", "deadline", "rejections", "failures", "envelope_hash"):
+            assert encode(self.active[key]) == encode(self.task[key])
+        assert not {"result_ref", "result_sha256", "result_status", "output_sha"}.intersection(self.active)
+
+    def snapshot_files(self):
+        # 先检查磁盘，避免 status 的 transaction 恢复终态 receipt、改变异常现场。
+        names = entries(self.directory)
+        empty = {name: entries(self.directory / name) for name in ("results", "receipts") if name in names}
+        assert not any(empty.values()), empty
+        inputs = {name: regular_bytes(self.directory / name) for name in names
+                  if name == "task.json" or (name.startswith("input-") and name.endswith(".json"))}
+        raw = inputs[f"input-{self.task['attempt']}-{self.task['envelope_hash']}.json"]
+        assert digest(raw) == self.task["envelope_hash"]
+        assert encode(json.loads(inputs["task.json"])) == raw
+        shared = json.loads(raw)["shared"]
+        for key in ("task_id", "attempt"):
+            assert encode(shared[key]) == encode(self.task[key])
+        grant = shared["payload"]
+        assert encode(grant["packet"]) == encode(self.packet)
+        if self.pages:
+            assert grant["boundary_dir"] == str(self.run)
+        else:
+            assert "boundary_dir" not in grant
+        files = {name: digest(data) for name, data in inputs.items()}
+        for name in entries(self.run) - {"reports"}:
+            files[f"run/{name}"] = digest(regular_bytes(self.run / name))
+        for name in entries(self.run / "reports"):
+            files[f"reports/{name}"] = digest(regular_bytes(self.run / "reports" / name))
+        assert "run/boundary-packet.json" in files
+        for index in range(1, len(self.pages) + 1):
+            assert f"run/boundary-{index}.json" in files
+        return empty, files
+
+    def check(self):
+        assert encode([self.good, self.packet, self.pages]) == self.original
+        assert self.snapshot_files() == self.files
+        assert encode(live(self.repo, self.task)) == encode(self.active)
+
+    def finish(self):
+        self.trace("teardown")
+        try:
+            self.check()
+            succeed(self.repo, self.task, deepcopy(self.good))
+        except BaseException as exc:
+            self.trace("failed", str(exc))
+            raise
+        self.trace("done")
+
+
+@pytest.fixture(scope="session")
+def boundary_attempts():
+    healthy = {}
+    yield healthy
+    # 某份授权收尾失败时，仍要检查其他健康授权。
+    with ExitStack() as stack:
+        for attempt in healthy.values():
+            stack.callback(attempt.finish)
+
+
+def swap_pages(body, attempt):
+    pages = body["pages"]
+    pages[0], pages[1] = pages[1], pages[0]
+
+
+def omit_priority(body, attempt):
+    assigned = attempt.pages[1]["assigned_previous_findings"]
+    path = assigned[0]["path"] if assigned else "tool.py"
+    body["pages"][1]["findings"] = [dict(id="r2-boundary-f1", path=path, line=1, trigger="t", impact="i", evidence=path + ":1")]
+
+
+def receipt(label, mutate, path, reason):
+    return pytest.param(label[0], mutate, path, reason, id=label)
+
+
+@pytest.mark.parametrize("shape,mutate,path,reason", [
+    receipt("S-page", lambda b, a: b.update(page_index=1), "$.page_index", "为额外字段"),
+    receipt("S-pages", lambda b, a: b.update(pages=[]), "$.pages", "为额外字段"),
+    receipt("S-checks", lambda b, a: b.update(checks=[]), "$.checks", "边界 checks 缺项或重复"),
+    receipt("S-dup", lambda b, a: b["checks"].append(b["checks"][0]), "$.checks", "边界 checks 缺项或重复"),
+    receipt("S-checkid", lambda b, a: b["checks"][0].update(boundary_id="not-assigned"), "$.checks[0].boundary_id", "边界 checks 缺项或重复"),
+    receipt("S-enum", lambda b, a: b["checks"][0].update(result="maybe"), "$.checks[0].result", "不在允许值内"),
+    receipt("S-anchor", lambda b, a: b["checks"][0].update(evidence="no-anchor"), "$.checks[0].evidence", "边界检查需要定位证据"),
+    receipt("S-finding", lambda b, a: b["checks"][0].update(result="finding"), "$.findings", "边界缺少 finding"),
+    receipt("M-extra", lambda b, a: b.update(packet_sha256=a.packet["packet_sha256"]), "$.packet_sha256", "为额外字段"),
+    receipt("M-wrong", lambda b, a: b.update(packet_sha256="0" * 64), "$.packet_sha256", "为额外字段"),
+    receipt("M-key", lambda b, a: b.update(extra=1), "$.extra", "为额外字段"),
+    receipt("M-pages0", lambda b, a: b.pop("pages"), "$.pages", "缺失"),
+    receipt("M-pages1", lambda b, a: b.update(pages="oops"), "$.pages", "必须为 array"),
+    receipt("M-pages2", lambda b, a: b.update(pages=None), "$.pages", "必须为 array"),
+    receipt("M-pages3", lambda b, a: b.update(pages=[]), "$.pages", "分页回执数量不符"),
+    receipt("M-short", lambda b, a: b["pages"].pop(), "$.pages", "分页回执数量不符"),
+    receipt("M-long", lambda b, a: b["pages"].append(b["pages"][0]), "$.pages", "分页回执数量不符"),
+    receipt("M-strpage", lambda b, a: b["pages"].__setitem__(0, "x"), "$.pages[0]", "须为对象"),
+    receipt("M-nullpage", lambda b, a: b["pages"].__setitem__(0, None), "$.pages[0]", "须为对象"),
+    receipt("M-pairpage", lambda b, a: b["pages"].__setitem__(0, list(b["pages"][0].items())), "$.pages[0]", "须为对象"),
+    receipt("M-trueidx", lambda b, a: b["pages"][0].update(page_index=True), "$.pages[0].page_index", "必须为 integer"),
+    receipt("M-floatidx", lambda b, a: b["pages"][0].update(page_index=1.0), "$.pages[0].page_index", "必须为 integer"),
+    receipt("M-swap", swap_pages, "$.pages[0].page_index", "与授权页序不符"),
+    receipt("M-dupage", lambda b, a: b["pages"].__setitem__(1, deepcopy(b["pages"][0])), "$.pages[1].page_index", "与授权页序不符"),
+    receipt("M-missfp", lambda b, a: b["pages"][1].pop("packet_sha256"), "$.pages[1].packet_sha256", "缺失"),
+    receipt("M-typefp", lambda b, a: b["pages"][1].update(packet_sha256=1), "$.pages[1].packet_sha256", "必须为 string"),
+    receipt("M-crossfp", lambda b, a: b["pages"][1].update(packet_sha256=b["pages"][0]["packet_sha256"]), "$.pages[1].packet_sha256", "与授权指纹不符"),
+    receipt("M-wrongfp", lambda b, a: b["pages"][1].update(packet_sha256="0" * 64), "$.pages[1].packet_sha256", "与授权指纹不符"),
+    receipt("M-pageextra", lambda b, a: b["pages"][1].update(extra=1), "$.pages[1].extra", "为额外字段"),
+    receipt("M-pageinc", lambda b, a: b["pages"][1].update(incomplete=["x"]), "$.pages[1].incomplete", "须为空数组"),
+    receipt("M-pagepri", omit_priority, "$.pages[1].findings[0].priority", "缺失"),
+])
+def test_boundary_receipt_reject(request, python_exe, worker_id, tmp_path_factory, boundary_attempts, shape, mutate, path, reason):
+    # 先取出，整项通过才放回。任一异常都不会让旧任务被重用或成功提交。
+    attempt = boundary_attempts.pop(shape, None)
+    if attempt is None:
+        attempt = BoundaryAttempt(shape, worker_id, tmp_path_factory.mktemp(f"boundary-{shape}"))
+    attempt.nodeids.append(request.node.nodeid)
+    try:
+        if not attempt.task:
+            attempt.prepare(python_exe)
+        attempt.check()
+        body = deepcopy(attempt.good)
+        mutate(body, attempt)
+        err = error(submit_raw(attempt.repo, attempt.task, json.dumps(body, ensure_ascii=False)))
+        assert err["error"] == "invalid_review_report"
+        assert err["details"]["path"] == path
+        assert path in err["message"] and reason in err["message"]
+        attempt.check()
+    except BaseException as exc:
+        attempt.trace("invalidated", str(exc))
+        raise
+    boundary_attempts[shape] = attempt
+
+
+def test_boundary_release_missing_reports(python_exe, tmp_path):
+    repo, task, _, body, _, _ = multi_boundary(python_exe, tmp_path)
     payload(submit_raw(repo, task, json.dumps(body)))
     assert invoke(repo, "release", *ids(task)).returncode
 
-    def fail_input(label, mutate, code):
-        repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / label)
-        mutate(repo, task, run)
-        err = error(submit_raw(repo, task, json.dumps(body)))
-        assert err["error"] == code
-        assert live(repo, task)["status"] == "active" and not results(repo, task)
 
-    fail_input("symlink", lambda repo, task, run: ((run / "boundary-1.json").rename(run / "saved.json"),
-                                                   (run / "boundary-1.json").symlink_to(run / "saved.json")), "hub_path")
-    fail_input("dangling", lambda repo, task, run: ((run / "boundary-1.json").unlink(),
-                                                    (run / "boundary-1.json").symlink_to(run / "missing.json")), "hub_path")
-    fail_input("indexlink", lambda repo, task, run: ((run / "boundary-packet.json").rename(run / "saved-index.json"),
-                                                     (run / "boundary-packet.json").symlink_to(run / "saved-index.json")),
-               "hub_path")
-    fail_input("subdir", lambda repo, task, run: ((run / "boundary-1.json").unlink(), (run / "boundary-1.json").mkdir()),
-               "hub_path")
-    fail_input("indexdir", lambda repo, task, run: ((run / "boundary-packet.json").unlink(),
-                                                    (run / "boundary-packet.json").mkdir()), "hub_path")
-    fail_input("fifo", lambda repo, task, run: ((run / "boundary-2.json").unlink(), os.mkfifo(run / "boundary-2.json")),
-               "hub_path")
-    fail_input("missing", lambda repo, task, run: (run / "boundary-2.json").unlink(), "hub_corrupt")
-    fail_input("missindex", lambda repo, task, run: (run / "boundary-packet.json").unlink(), "hub_corrupt")
-    fail_input("extrafile", lambda repo, task, run: (run / "boundary-9.json").write_text("{}"), "hub_corrupt")
-    fail_input("json", lambda repo, task, run: (run / "boundary-1.json").write_text("{"), "hub_corrupt")
-    fail_input("mismatch", lambda repo, task, run: save(run / "boundary-packet.json", dict(read(run / "boundary-packet.json"),
-                                                                                         rules_sha256="0" * 64)),
-               "hub_corrupt")
-
-    def reseal_page(repo, task, run):
-        page = read(run / "boundary-1.json")
-        page["rules_sha256"] = "0" * 64
-        save(run / "boundary-1.json", reseal(page))
-
-    fail_input("reseal", reseal_page, "hub_corrupt")
-
-    def relative_dir(repo, task, run):
-        rewrite_payload(repo, task, lambda payload: payload.__setitem__("boundary_dir", "relative-run"))
-
-    fail_input("relative", relative_dir, "hub_path")
-
-    def missing_dir_field(repo, task, run):
-        rewrite_payload(repo, task, lambda payload: payload.pop("boundary_dir"))
-
-    fail_input("nodir", missing_dir_field, "hub_corrupt")
-
-    def empty_dir_field(repo, task, run):
-        rewrite_payload(repo, task, lambda payload: payload.__setitem__("boundary_dir", ""))
-
-    fail_input("emptydir", empty_dir_field, "hub_corrupt")
-
-    def gone_dir(repo, task, run):
-        run.rename(run.with_name(run.name + "-gone"))
-
-    fail_input("gonedir", gone_dir, "hub_corrupt")
-
-    def file_dir(repo, task, run):
-        gone = run.with_name(run.name + "-file")
-        run.rename(gone)
-        run.write_text("not-a-dir")
-
-    fail_input("filedir", file_dir, "hub_corrupt")
-
-    def dir_symlink(repo, task, run):
-        real = run.with_name(run.name + "-real")
-        run.rename(real)
-        run.symlink_to(real)
-
-    fail_input("dirlink", dir_symlink, "hub_path")
+@pytest.mark.parametrize("label,code", [
+    pytest.param(label, code, id=label)
+    for code, labels in (
+        ("hub_path", ("symlink", "dangling", "indexlink", "subdir", "indexdir", "fifo", "relative", "dirlink")),
+        ("hub_corrupt", ("missing", "missindex", "extrafile", "json", "mismatch", "reseal", "nodir", "emptydir", "gonedir", "filedir")),
+    )
+    for label in labels
+])
+def test_boundary_input_guard(python_exe, tmp_path, label, code):
+    repo, task, _, body, run, _ = multi_boundary(python_exe, tmp_path)
+    first, second, index = run / "boundary-1.json", run / "boundary-2.json", run / "boundary-packet.json"
+    match label:
+        case "symlink" | "indexlink":
+            path = first if label == "symlink" else index
+            saved = path.rename(run / ("saved.json" if path == first else "saved-index.json"))
+            path.symlink_to(saved)
+        case "dangling":
+            first.unlink()
+            first.symlink_to(run / "missing.json")
+        case "subdir" | "indexdir":
+            path = first if label == "subdir" else index
+            path.unlink()
+            path.mkdir()
+        case "fifo":
+            second.unlink()
+            os.mkfifo(second)
+        case "missing":
+            second.unlink()
+        case "missindex":
+            index.unlink()
+        case "extrafile":
+            (run / "boundary-9.json").write_text("{}")
+        case "json":
+            first.write_text("{")
+        case "mismatch":
+            save(index, dict(read(index), rules_sha256="0" * 64))
+        case "reseal":
+            save(first, reseal(dict(read(first), rules_sha256="0" * 64)))
+        case "relative":
+            rewrite_payload(repo, task, lambda payload: payload.update(boundary_dir="relative-run"))
+        case "nodir":
+            rewrite_payload(repo, task, lambda payload: payload.pop("boundary_dir"))
+        case "emptydir":
+            rewrite_payload(repo, task, lambda payload: payload.update(boundary_dir=""))
+        case "gonedir":
+            run.rename(run.with_name(run.name + "-gone"))
+        case "filedir":
+            run.rename(run.with_name(run.name + "-file"))
+            run.write_text("not-a-dir")
+        case "dirlink":
+            real = run.rename(run.with_name(run.name + "-real"))
+            run.symlink_to(real)
+    err = error(submit_raw(repo, task, json.dumps(body)))
+    assert err["error"] == code
+    assert live(repo, task)["status"] == "active" and not results(repo, task)
 
 
 def test_pages_sha256_index_and_dirty_guards(python_exe, tmp_path):
