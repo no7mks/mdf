@@ -27,7 +27,8 @@ def schema(against=False, part=None):
     if not part:
         return root
     definitions = root['$defs']
-    return {**definitions[part], '$defs': {k: definitions[k] for k in ('finding', 'adjudication') if k in definitions}}
+    parts = ('finding', 'adjudication', 'closure', 'previous_findings', 'decision', 'incomplete')
+    return {**definitions[part], '$defs': {k: definitions[k] for k in parts if k in definitions}}
 
 
 def empty_boundary(ctx):
@@ -114,14 +115,20 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
         key = item['id']
         require(key in old and key not in seen_old, '上轮问题复核表不完整或路由错误', child(item_path, "id"))
         seen_old.add(key)
-    reopened = set()
+    retained = set()
     for index, item in enumerate(prior):
         item_path = f"{prior_path}[{index}]"
         key, evidence = item['id'], item['evidence']
         evidence_path = child(item_path, "evidence")
-        if item['state'] == 'reopened':
-            reopened.add(key)
-            require(anchored(evidence), '重新打开需要定位证据', evidence_path)
+        if item['state'] in ('reopened', 'deferred'):
+            if item['state'] == 'deferred':
+                from .adjudication import follow_up
+                prior_item = ctx['review_plan']['parent_adjudications'][slot].get(key)
+                location = re.fullmatch(r'[^\s，。；：]+:\d+(?:\s*[-–—]\s*\d+)?', evidence.strip())
+                require(not location, f'{key} 延后须说明理由', evidence_path)
+                require(follow_up(prior_item), f'{key} 无合格的父轮待跟进裁定', item_path)
+            retained.add(key)
+            require(anchored(evidence), '保留旧项需要定位证据', evidence_path)
         else:
             require(anchored(evidence), '关闭旧问题需要定位证据', evidence_path)
             if item['state'] == 'resolved' and old[key]['untouched_path'] and not packet_only:
@@ -144,12 +151,12 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
         key = finding['id']
         require(key not in seen, 'finding id 重复', child(item_path, "id"))
         seen.add(key)
-        if key in reopened:
-            require(finding['priority'] == old[key]['priority'], '重新打开的旧问题不得静默改级', child(item_path, "priority"))
+        if key in retained:
+            require(finding['priority'] == old[key]['priority'], '保留的旧问题不得静默改级', child(item_path, "priority"))
         else:
-            require(re.fullmatch(rf'r{number}-{slot}-f[1-9][0-9]*', key), 'finding ID 与轮次或槽位不符', child(item_path, "id"))
-    require(reopened <= seen, '重新打开的旧问题需要完整 finding', findings_path)
-    return reopened
+            require(key not in old and re.fullmatch(rf'r{number}-{slot}-f[1-9][0-9]*', key), 'finding ID 与轮次或槽位不符', child(item_path, "id"))
+    require(retained <= seen, '保留的旧问题需要完整 finding', findings_path)
+    return {f['id'] for f in prior if f['state'] == 'reopened'}
 
 
 def validate_slot(ctx, slot, row, *, packet_only=False, path="$"):
@@ -242,6 +249,12 @@ def receipts(ctx, reviewers, boundary):
         previous = old_findings(ctx['previous_report'])
         assigned = [f['id'] for row in [*reviewers, boundary] for f in row['previous_findings']]
         require(sorted(assigned) == sorted(previous), '上轮 finding 未唯一复核')
+        if 'history' in ctx['previous_report']:
+            from .adjudication import summaries
+            parent = summaries(ctx['previous_report'])
+            for slot, values in plan['assigned_previous_findings'].items():
+                expected = {f['id']: parent[f['id']] for f in values if f['id'] in parent}
+                require(plan['parent_adjudications'][slot] == expected, f'{slot} 父裁定与原件不符')
     found = {}
     for row in [*reviewers, boundary]:
         for item in row['findings']:
@@ -269,26 +282,13 @@ def validate(context, report):
     for key in IDENTITY:
         require(context[key] == report[key], f'报告 {key} 与本轮不符')
     reviewers, boundary = report['reviewers'], report['boundary_review']
-    found, reopened = receipts(context, reviewers, boundary)
+    receipts(context, reviewers, boundary)
     pending = bool(context['incomplete'] or report['incomplete'] or any(r['incomplete'] for r in [*reviewers, boundary]))
-    accepted, adjudicated = set(), set()
-    for item in report['adjudications']:
-        key = item['id']
-        require(key in found and key not in adjudicated, '裁定引用不存在或重复的 finding')
-        require(item['reason'].strip() and item['evidence'] and all(e.strip() for e in item['evidence']), '裁定需要理由与证据指针')
-        adjudicated.add(key)
-        pending |= item['decision'] == 'needs-review' or item['needs_reproduction']
-        if item['decision'] == 'accepted':
-            accepted.add(key)
-    require(adjudicated == set(found), '仍有未裁定 finding')
+    from .adjudication import outcome
+    expected = outcome(context['review_plan'], report, pending=pending)
     decision = report['decision']
-    if pending:
-        require(decision in {'needs-review', 'error'}, '未完成或待复现时不能批准或拒绝')
-    elif any(found[key]['priority'] <= 1 for key in accepted):
-        require(decision == 'changes_requested', '已采纳阻断项不能批准')
-    elif decision == 'changes_requested':
-        require(accepted, 'request changes 需要已采纳问题')
-    require(not reopened or decision != 'pass', '重新打开项不能批准')
+    require(decision == expected or (decision == 'error' and expected == 'needs-review'),
+            f'裁定不一致，复开或未决项不得放行，应为 {expected}')
     return dict(valid=True, decision=decision, review_head=context['review_head'])
 
 

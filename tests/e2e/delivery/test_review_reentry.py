@@ -1,5 +1,6 @@
 """#43 合流重入、未完工替换与 Hub 实际投递。"""
 import json
+from support_review import adjudicate
 from concurrent.futures import ThreadPoolExecutor
 import subprocess
 
@@ -117,6 +118,7 @@ def test_superseded_retry(python_exe, tmp_path, progress):
     if progress in ('complete', 'verified'):
         save(old / 'reports/boundary.json', respond(read(old / 'boundary-packet.json')))
     if progress == 'verified':
+        adjudicate(exe, repo, old)
         payload(verify(exe, repo, old))
     incoming(other, 1, 0, suffix='again')
     replacement, opts = integrate(exe, repo, tmp_path)
@@ -215,7 +217,10 @@ def test_hub_real_limits(tmp_path, python_exe, boundary, monkeypatch):
 
     assert handoffs(80)['pages'] == 1
     size = serialized(read(root / 'boundary-packet.json'))
-    assert handoffs(80 + (MAX_BOUNDARY_BYTES - 9000 - size) // (3 * 30 * 6))['pages'] == 1
+    from mdf_core.hub.envelope import review_overhead
+    current = read(root / 'plan.json')
+    estimate = review_overhead(repo, root, current['delivery'], 'service-health', current['plan'], current['snapshot_digest'])
+    assert handoffs(80 + (MAX_BOUNDARY_BYTES - estimate['boundary'] - size) // (3 * 30 * 6))['pages'] == 1
     single, task = claim(repo, root, 'code-review-boundary', 2, MAX_BOUNDARY_BYTES, 'single')
     assert serialized(single['packet']) > 120000
     reply = respond(single['packet'])
@@ -293,6 +298,7 @@ def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_e
         previous['findings'] = [dict(id='r3-boundary-f1', priority=2, path='src/newmore0.py', line=1,
                                      trigger='输入', impact='异常', evidence='src/newmore0.py:1')]
         save(unfinished / 'reports/boundary.json', previous)
+        adjudicate(exe, repo, unfinished)
         payload(verify(exe, repo, unfinished))
     (repo / 'src/extra.py').write_text('extra\n')
     commit(repo)
@@ -316,6 +322,7 @@ def test_superseded_preserves_inherited_item_and_rejects_missing_parent(python_e
         result = respond(read(run / 'boundary-packet.json'))
         result['previous_findings'] = [dict(id='r3-boundary-f1', state='not_applicable', evidence='src/newmore0.py:1')]
         save(run / 'reports/boundary.json', result)
+        adjudicate(exe, repo, run)
         (repo / 'src/ref0.py').write_text('fixed\n')
         commit(repo)
         repair = run / 'repair'
@@ -352,6 +359,7 @@ def test_mixed_protections_and_both_previous_phases(python_exe, tmp_path):
     result = respond(read(full / 'boundary-packet.json'))
     result['findings'] = [dict(item, id='r1-boundary-f1')]
     save(full / 'reports/boundary.json', result)
+    adjudicate(exe, repo, full)
     assert payload(record(exe, repo, full))['result']['recorded']
     consolidate(repo)
     for content in ('delta\n', 'base\n'):
@@ -464,6 +472,7 @@ def test_boundary_only_pages_reject_misrouted_old_items(python_exe, tmp_path):
     previous['findings'] = [dict(id=f'r2-boundary-f{i}', priority=2, path='src/new0.py', line=1,
                                  trigger='触发', impact='后果', evidence='src/new0.py:1 ' + 'x' * 70000) for i in (1, 2)]
     save(file, previous)
+    adjudicate(exe, repo, old)
     payload(verify(exe, repo, old))
     consolidate(repo)
     payload(complete(exe, repo))

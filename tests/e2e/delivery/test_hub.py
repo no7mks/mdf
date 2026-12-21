@@ -188,11 +188,17 @@ def test_retry_claim_uses_only_current_attempt_decision(tmp_path, monkeypatch):
     hub(repo, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", second)
     retry = hub(repo, "claim", *claim_args)["shared"]
     assert retry["task_id"] == grant["task_id"] and retry["attempt"] == 2
-    assert retry["payload"]["instructions"] == instructions
+    from mdf_core.reviewing.prompts import opening
+    reusable = grant["payload"]["instructions"]
+    assert reusable.startswith("公共工程底线") and reusable.endswith(opening("code-review") + "\n" + instructions)
+    assert retry["payload"]["instructions"] == reusable
     assert retry["yolo"] is False and retry["payload"]["decision"] == second
     assert first not in json.dumps(retry["payload"], ensure_ascii=False)
     assert retry["payload"]["packet"] == grant["payload"]["packet"]
-    assert "!sudo" not in json.dumps({k: v for k, v in retry["payload"].items() if k != "packet"})
+    # 固定派工头必须明确禁止透传，其他正文与本次决议不得保留上轮授权。
+    content = json.dumps({k: v for k, v in retry["payload"].items() if k != "packet"}, ensure_ascii=False)
+    warning = "!sudo 默认不透传，仅执行本槽明确转述的 Owner 授权范围和跳过清单。"
+    assert content.count(warning) == 1 and "!sudo" not in content.replace(warning, "")
 
     payload(report(repo, dict(task, attempt=2), monkeypatch, "failed"))
     decision = "stage_remaining=unlimited slot_quota=unlimited"

@@ -21,7 +21,7 @@ def test_review_resume_routes_to_repair_without_replacing_initial_head():
     assert "合流与 verify 修绿用 `--single-incremental`，固定 1 人全审本轮范围" in text
     assert "不得把上轮多份独立报告交给本轮" in text
     assert "git diff <操作左端点> <review_head>" in text
-    assert "仍解决 / 复开 / 不适用" in text
+    assert "已解决 / 延后 / 复开 / 不适用" in text
     assert "changes/unreleased/<slug>/code-review.md" in text
     assert "终稿不得出现任何 commit hash" in text
     assert "裁定收口" in text

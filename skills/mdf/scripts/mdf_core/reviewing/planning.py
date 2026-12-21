@@ -84,6 +84,13 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     for edge in plan['boundaries']:
         enforce(edge, LIMIT)
     plan['assigned_previous_findings'] = route(plan, config, previous, moves)
+    from .adjudication import summaries
+    prior = summaries(previous)
+    plan['parent_adjudications'] = {
+        key: {f['id']: prior[f['id']] for f in items if f['id'] in prior}
+        for key, items in plan['assigned_previous_findings'].items()}
+    if previous:
+        plan['parent_report_sha256'] = digest({k: v for k, v in previous.items() if k not in ('history', 'local_commits')})
     for slot in plan['slots']:
         slot['contracts'] = pointers(slot, config, files, contracts)
         slot['binary'] = [rows[p] for p in slot['paths'] if rows[p]['is_binary']]

@@ -1,6 +1,7 @@
 """补齐审查回执路径、多页输入完整性与 A2/A3/A4 缺口。"""
 import json
 
+from support_review import adjudicate
 from mdf_core.lifecycle.delivery_state import digest
 from mdf_test_support import mdf, payload
 from support_delivery import commit
@@ -22,6 +23,7 @@ def incremental_slot(python_exe, tmp_path):
                                         impact="错误", evidence="src/file00.py:1"))
         save(run / f"reports/{key}.json", row)
     assert not payload(stage(python_exe, repo, run))["result"]["boundary_required"]
+    adjudicate(python_exe, repo, run)
     (repo / "src/file01.py").write_text("fixed\n")
     commit(repo)
     follow = run / "next"
@@ -53,6 +55,7 @@ def old_only_boundary(python_exe, tmp_path):
     reply = boundary(read(run / "boundary-packet.json"))
     reply["findings"] = [item]
     save(run / "reports/boundary.json", reply)
+    adjudicate(python_exe, repo, run)
     payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", read(run / "plan.json")["left"],
                 "--head", sha(repo), "--run-dir", str(run)))
     follow = run / "next"

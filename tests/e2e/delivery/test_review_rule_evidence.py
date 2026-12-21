@@ -1,6 +1,7 @@
 """完整轮的合并差异、定向审阅的抵消依据和切换时的 Hub 交接。"""
 import hashlib
 import json
+from support_review import adjudicate
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,8 @@ def test_switched_repair_hub_round(python_exe, tmp_path, monkeypatch):
         assert hub(repo, 'release', *ids(task))['outcome'] == 'accepted'
         assert not hub(repo, *opts)['created']
         payload(packet(exe, repo, child, '--stage', 'boundary'))
+        if depth == 1:
+            adjudicate(exe, repo, child)
         return task['round']
 
     left = sha(repo)

@@ -19,7 +19,8 @@ def receipt_digest(root):
         record = read_json(root / 'plan.json')
         reports = [(p.name, read_json(p), p.stat().st_mtime_ns) for p in sorted((root / 'reports').glob('*.json'))]
         pages = [(p.name, read_json(p)) for p in sorted(root.glob('boundary-*.json'))]
-        rows.append([record['plan_sha256'], pages, reports])
+        from .verdicts import revisions
+        rows.append([record['plan_sha256'], pages, reports, revisions(root)])
         if not (root / 'repair').exists():
             return digest(rows), root, record
         root = root / 'repair'
@@ -142,6 +143,7 @@ def closed_report(text):
 
 def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None):
     from .local_context import verify_run
+    from .verdicts import require_pass
     require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续',
             details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
                          reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
@@ -187,6 +189,7 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
         else:
             require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
         record, report = verify_run(repo, last, historical=True, aggregate=False)
+        require_pass(report)
         return record, report, verified
     from .rechecks import replay_links
     source = anchor
@@ -202,6 +205,7 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
     require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
     verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
     record, report = verify_run(repo, last, historical=True, aggregate=False)
+    require_pass(report)
     links = source.get('rechecks') or []
     if links:
         record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs, prefix=prefix)
@@ -255,8 +259,8 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     check_frozen_parent(repo, data, snap)
     first = not replay and unverified_layer(root, last, attempt[1])
     record, report = verify_run(repo, last, historical=True, aggregate=first)
-    require(not any(f['state'] == 'reopened' for row in [*report['reviewers'], report['boundary_review']]
-                    for f in row['previous_findings']), '复开项未关闭，不得验收合流')
+    from .verdicts import require_pass
+    require_pass(report)
     previous_result = read_json(root / 'verification.json') if (root / 'verification.json').exists() else None
     result = verification_result(root, head)
     result.update(reviewed_gap(repo, record['head'], head, data, frozen=previous_result))

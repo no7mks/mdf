@@ -1,4 +1,5 @@
 """#68 从已释放的 2A/2B 原件恢复，不改父结论或重新领取原槽。"""
+from support_review import adjudicate, new_id
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
@@ -43,7 +44,7 @@ def old_receipts(exe, repo, run, b, *, large=False):
     a = row['paths'][0]
     for check in row['previous_findings']:
         check['evidence'] = a + ':1'
-    finding = f"r{shard['round_number']}-r1-f1"
+    finding = new_id(shard)
     row['findings'] = [dict(id=finding, priority=2, path=a, line=1, trigger='回滚', impact='误重载', evidence=a + ':1')]
     row['handoff_digest']['boundary_hints'] = [b + ':1']
     save(run / 'reports/r1.json', row)
@@ -61,6 +62,8 @@ def old_receipts(exe, repo, run, b, *, large=False):
             receipt.update(page_index=i, previous_findings=[dict(id=f['id'], state='resolved', evidence=a + ':1')
                                                            for f in page['assigned_previous_findings']])
         save(run / 'reports' / (f'boundary-{i}.json' if multi else 'boundary.json'), receipt)
+    if not multi:
+        adjudicate(exe, repo, run)
     return finding
 
 
@@ -193,6 +196,15 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
     if draft:
         (repo / b).write_text('draft')
     send, base = supplement(exe, repo, tmp_path, run, stage, finding, b, draft=draft)
+    if stage == 'code-review' and not prefix and not draft:
+        from support_review import local_request, submit_verdict
+        request = local_request(run)
+        previous, = read(run / 'adjudications.json')['revisions']
+        request.update(previous_sha256=previous['sha256'], basis='独立补审补充失败证据')
+        request['adjudications'][0].update(reason='回滚后消费者误重载，本轮必须修', disposition='must_fix')
+        verdict = payload(submit_verdict(exe, repo, run, request))['result']
+        assert verdict['decision'] == 'changes_requested'
+        assert read(run / 'adjudications.json')['revisions'][0] == previous
     (repo / b).write_text('fixed\n')
     git(repo, 'add', b)
     send('check', work='fix')
@@ -290,8 +302,6 @@ def test_first_aggregate_direct_parent(python_exe, tmp_path, stage):
     original = read(page)
     left = sha(repo)
     a = read(run / 'shard-r1.json')['paths'][0]
-    (repo / a).write_text('fix\n')
-    commit(repo)
     child = run / 'repair'
     args = (exe, repo, child, '--against', left, '--single-incremental')
     page.unlink()
@@ -302,6 +312,9 @@ def test_first_aggregate_direct_parent(python_exe, tmp_path, stage):
     save(summary, {})
     assert packet(*args).returncode and read(summary) == {}
     summary.unlink()
+    adjudicate(exe, repo, run)
+    (repo / a).write_text('fix\n')
+    commit(repo)
     payload(packet(*args))
     assert summary.exists() and not (run / 'recheck.json').exists() and not (run / 'verification.json').exists()
     stamp = summary.stat().st_mtime_ns

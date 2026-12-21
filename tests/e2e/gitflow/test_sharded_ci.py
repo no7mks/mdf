@@ -46,7 +46,8 @@ def finding(key, path):
 
 
 def accept(item):
-    return dict(id=item['id'], decision='accepted', evidence=[item['evidence']], reason='消费方缺少适配', needs_reproduction=False)
+    return dict(id=item['id'], decision='accepted', impact_priority=item['priority'], impact_basis='', disposition='must_fix',
+                evidence=[item['evidence']], reason='消费方缺少适配', needs_reproduction=False)
 
 
 def fake_cli(repo, backend, prompt, body, schema, prefix):
@@ -69,10 +70,10 @@ def fake_cli(repo, backend, prompt, body, schema, prefix):
         return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False, checks=checks,
                     incomplete=[], previous_findings=[], findings=[finding('r1-boundary-f1', 'client/read.py')] if broken else [])
     assert serialized(body) <= MAX_OWNER_BYTES and 'diff' not in body and 'diff' not in body['context']
-    assert set(json.loads(schema.read_text())['properties']) == {'decision', 'adjudications', 'incomplete'}
+    assert set(json.loads(schema.read_text())['properties']) == {'decision', 'adjudications', 'incomplete', 'closures'}
     if body['findings']:
         assert 'r1-boundary-f1' in body['excerpts']
-    return dict(decision='changes_requested' if body['findings'] else 'pass', incomplete=[], adjudications=list(map(accept, body['findings'])))
+    return dict(decision='changes_requested' if body['findings'] else 'pass', incomplete=[], closures=[], adjudications=list(map(accept, body['findings'])))
 
 
 @pytest.mark.parametrize('adapted', [True, False])
@@ -323,7 +324,7 @@ def test_local_and_ci_replay_current_obligations(python_exe, tmp_path, monkeypat
                 assert '旧项引用' in prompt
                 seen.append(body['expected_boundary_ids'])
                 return result
-            return dict(decision='pass', incomplete=[], adjudications=[])
+            return dict(decision='pass', incomplete=[], closures=[], adjudications=[])
 
         monkeypatch.setattr(runner, 'invoke', invoke)
         output = tmp_path / f'ci{number}'

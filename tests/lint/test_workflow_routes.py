@@ -467,4 +467,17 @@ def test_bounded_orchestration_and_dispatch_contract():
     for name in ("design", "write-tests", "implement", "converge", "code-review", "deliver", "hub"):
         assert "(dispatch-header.md)" in workflow(name), name
     review = workflow("code-review")
-    assert review.index("(dispatch-header.md)") < review.index("> 以最严苛的白盒测试专家")
+    from hashlib import sha256
+    from mdf_core.reviewing.prompts import opening, protocol
+    design = workflow("design")
+    assert review.index("(dispatch-header.md)") < review.index("Code Review opening") < review.index("轮次指令")
+    assert design.index("(dispatch-header.md)") < design.index("Design Review opening") < design.index("共用轮次指令")
+    assert "最严苛" not in opening("code-review")
+    assert "最严苛" in opening("design-review")
+    for role, expected in (
+        ("design-review", "d6c7e335cb89681dd638c4ee88de2c93f00d7a85fbfab787370c7e0344f05bc2"),
+        ("code-review", "3804ae0dc86ddd5575e856a14598b2fbca6ac6e158b422b1c44c31af9ff2ae83"),
+    ):
+        text = opening(role)
+        assert text.endswith(protocol("轮次指令"))
+        assert sha256(text.encode()).hexdigest() == expected

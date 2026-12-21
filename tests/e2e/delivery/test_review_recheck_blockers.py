@@ -1,5 +1,6 @@
 """Issue 61 阻塞项：连续合流、冻结门禁、验收父链、多页回放与覆盖。"""
 import json
+from support_review import adjudicate
 from pathlib import Path
 
 from mdf_core.lifecycle import target_integration
@@ -198,6 +199,7 @@ def test_multipage_recheck_repair_does_not_rewrite_history(python_exe, tmp_path)
     save(full / 'reports/r1.json', row)
     payload(packet(exe, repo, full, '--stage', 'boundary'))
     save(full / 'reports/boundary.json', dict(boundary(read(full / 'boundary-packet.json')), findings=_large_findings()))
+    adjudicate(exe, repo, full)
     assert payload(record(exe, repo, full))['result']['recorded']
     recorded = pointer(repo, ledger)
     left = sha(repo)
@@ -215,6 +217,7 @@ def test_multipage_recheck_repair_does_not_rewrite_history(python_exe, tmp_path)
     assigned = read(root / 'plan.json')['plan']['assigned_previous_findings'].get('boundary', [])
     pages = _fill_pages(root, findings=[])
     assert pages >= 2 and assigned
+    adjudicate(exe, repo, root)
     parent_head = sha(repo)
     (repo / 'src/own.py').write_text('repaired\n')
     commit(repo)
