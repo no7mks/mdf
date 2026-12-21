@@ -80,13 +80,22 @@ def _stop(process):
     process.wait()
 
 
-def path_commits(repo, paths, *, limit=128, graph=None):
+def path_commits(repo, paths, *, limit=None, graph=None):
     """各路径独立跟随首个 TREESAME parent；未定案的路径留给 git log。"""
     pending = {p for p in paths if plain_history_path(p)}
     if not pending:
         return {}
+    total = len(pending)
     resolved = {}
     waiting = {}
+
+    def exhausted(count):
+        nonlocal limit
+        # 任一预算耗完首段时，按未决路径数一次性定两项上限，避免少数旧引用拖长扫描。
+        if limit is None and count >= 128:
+            limit = min(4096, max(128, total - len(resolved)))
+        return limit is not None and count >= limit
+
     options = dict(cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo)
@@ -97,9 +106,9 @@ def path_commits(repo, paths, *, limit=128, graph=None):
                                "--name-only", "--no-renames", "--ignore-submodules=none", "--no-ext-diff",
                                "--no-textconv"], stdin=subprocess.PIPE, **options) as diff:
             try:
-                budget = limit
+                requests = 0
                 for step, row in enumerate(history.stdout):
-                    if step >= limit:
+                    if exhausted(step):
                         break
                     commit, *parents = row.decode("ascii").split()
                     if graph is not None:
@@ -108,9 +117,9 @@ def path_commits(repo, paths, *, limit=128, graph=None):
                     if not active:
                         continue
                     for parent in parents or [None]:
-                        if not budget:
+                        if exhausted(requests):
                             return resolved
-                        budget -= 1
+                        requests += 1
                         changed = _changed(diff, commit, parent)
                         same = active - changed
                         if same:

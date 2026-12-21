@@ -202,3 +202,95 @@ def test_stream_obeys_rewritten_parents(tmp_path, kind):
         (repo / ".git/info").mkdir(exist_ok=True)
         (repo / ".git/info/grafts").write_text(f"{head} {initial}\n")
     assert_stream(repo, ["src/other", "src/service.py", "src", "README.md", "."])
+
+
+def test_partial_graph_proves_only_known_relationships(tmp_path, monkeypatch):
+    from mdf_core.workspace import git_history, gitutil
+
+    graph = {"tip": ["left", "right"], "left": ["root"], "root": []}
+    assert git_history.known_ancestor(graph, "tip", "tip") is True
+    assert git_history.known_ancestor(graph, "root", "tip") is True
+    assert git_history.known_ancestor(graph, "tip", "root") is False
+    assert git_history.known_ancestor(graph, "other", "tip") is None
+    calls = []
+
+    def failed(args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 128, "", "unknown commit")
+
+    monkeypatch.setattr(gitutil, "run", failed)
+    index = gitutil.GitPathIndex(tmp_path)
+    index._graph = graph
+    assert not index.commit_is_after("tip", "tip")
+    assert not index.commit_is_after("tip", "other")
+    assert calls == [["git", "--no-replace-objects", "merge-base", "--is-ancestor", "other", "tip"]]
+
+
+def test_interrupted_and_shallow_streams_fall_back(tmp_path, monkeypatch):
+    from mdf_core.workspace import git_history, gitutil
+
+    repo = copy_fixture(tmp_path)
+    init_git(repo)
+    names = ["src/service.py", "src", "missing"]
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    def interrupt(*args):
+        raise EOFError
+
+    for shallow in (False, True):
+        if shallow:
+            (repo / ".git/shallow").write_text(head + "\n")
+        with monkeypatch.context() as patch:
+            if not shallow:
+                patch.setattr(git_history, "_changed", interrupt)
+            index = gitutil.GitPathIndex(repo, batch_history=True)
+            index.prefetch(names)
+            assert index._commits == {}
+            for name in names:
+                assert index.last_commit(repo / name) == gitutil.git_last_commit(repo, repo / name)
+
+
+def test_stream_special_names_and_no_history(tmp_path):
+    from mdf_core.workspace.git_history import path_commits
+    from mdf_core.workspace.gitutil import GitPathIndex
+
+    repo = copy_fixture(tmp_path)
+    git(repo, "init", "-b", "main")
+    index = GitPathIndex(repo, batch_history=True)
+    index.prefetch(["src/service.py"])
+    assert index.last_commit(repo / "src/service.py") is None
+    names = ["src/空 格", "src/line\nfile", "src/cr\rfile", "src/tab\tfile"]
+    patterns = ["src/a*", "src/ab?", "src/[abc]", ":literal"]
+    for name in names + patterns:
+        (repo / name).write_text("x")
+    commit(repo)
+    assert_stream(repo, names)
+    assert path_commits(repo, patterns) == {}
+
+
+def test_batch_expands_only_for_many_unresolved_paths(tmp_path):
+    from mdf_core.workspace.git_history import path_commits
+
+    repo = copy_fixture(tmp_path)
+    old = [f"src/old-{i}" for i in range(140)]
+    for name in old:
+        (repo / name).touch()
+    init_git(repo)
+    root = git(repo, "rev-parse", "HEAD").stdout.strip()
+    # 以一次 fast-import 将初始文件移到第 130 步；末笔提交另外含 140 个新路径。
+    stream = []
+    for i in range(129):
+        stream.append(f"commit refs/heads/main\ncommitter Test <test@example.org> {1700000000+i} +0000\ndata 1\nx\n")
+        if i == 0:
+            stream.append(f"from {root}\n")
+        stream.append(f"M 100644 inline src/tick\ndata {len(str(i))}\n{i}\n")
+        if i == 128:
+            stream.extend(f"M 100644 inline src/new-{n}\ndata 1\nx\n" for n in range(140))
+        stream.append("\n")
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=repo, input="".join(stream), text=True, check=True)
+    recent = {f"src/new-{n}" for n in range(140)}
+    assert not path_commits(repo, old, limit=128)
+    assert path_commits(repo, old) == dict.fromkeys(old, root)
+    assert path_commits(repo, [*old, "src/tick"])[old[0]] == root
+    assert path_commits(repo, old[:129]) == {}
+    assert set(path_commits(repo, [old[0], *recent])) == recent

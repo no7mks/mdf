@@ -1,5 +1,7 @@
 # 静态检查 Benchmark
 
+长历史、分散引用及独立 B/T 计时见 [#74 strict benchmark](strict-benchmark.md)。
+
 ## T07 回归基准
 
 ```bash
