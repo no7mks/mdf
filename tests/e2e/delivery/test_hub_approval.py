@@ -131,7 +131,8 @@ def test_overdue_change_attempt_does_not_switch(tmp_path, monkeypatch):
     freeze_clock(monkeypatch, clock)
     set_deadline(owner, task["task_id"], 1150.0)
     clock[0] = 1150.0
-    timed = hub(owner, "takeover", "--task", task["task_id"], "--expected-attempt", 1, "--confirm-stopped")
+    timed = hub(owner, "takeover", "--task", task["task_id"], "--expected-attempt", 1, "--confirm-stopped", "--yolo")
+    assert not timed["yolo"]
     assert timed["status"] == "timed_out" and timed["prior"] == "active" and timed["attempt"] == 1
     assert timed["deadline"] == 1150.0
     assert invoke(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "续").returncode
@@ -204,13 +205,14 @@ def test_pause_and_confirm_at_deadline_are_timeouts(tmp_path, monkeypatch):
     assert row["status"] == "timed_out" and row["prior"] == "pausing" and "approval" not in row
 
 
-def test_snapshot_drift_blocks_approval_resume(tmp_path):
+@pytest.mark.parametrize("mode", [[], ["--yolo"]])
+def test_snapshot_drift_blocks_approval_resume(tmp_path, mode):
     owner, task = write_task(tmp_path)
     set_deadline(owner, task["task_id"], __import__("time").time() + 60)
     approve_pause(owner, task, tmp_path)
     target = Path(task["local"]["target"])
     (target / "drift.txt").write_text("changed")
-    failed = invoke(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "批准")
+    failed = invoke(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "批准", *mode)
     assert failed.returncode
     row = live(owner, task["task_id"])
     assert row["status"] == "paused" and row["attempt"] == 1 and row["approval"]["remaining"] > 0
@@ -606,3 +608,27 @@ def test_interrupted_request_is_read_only(tmp_path, monkeypatch):
     blocked = invoke(repo, *opts, other)
     assert blocked.returncode and "仅当前 active 写入者可上报" in blocked.stderr
     assert live(repo, task["task_id"]) == before
+
+
+def test_mode_switch_respects_approval_and_write_confirmation(tmp_path, monkeypatch):
+    owner, task = write_task(tmp_path, external=True)
+    freeze_clock(monkeypatch, 1000.0)
+    key = task["task_id"]
+    set_deadline(owner, key, 1100.0)
+    approve_pause(owner, task, tmp_path)
+    args = ["fallback", "--task", key, "--expected-attempt", 1, "--reason", "批准", "--yolo"]
+    assert "降级需确认" in invoke(owner, *args, "--confirm-stopped").stderr
+    assert "须确认已停写" in invoke(owner, *args, "--confirm").stderr
+    assert live(owner, key)["yolo"] is False
+    moved = hub(owner, *args, "--confirm", "--confirm-stopped")
+    assert moved["yolo"] and moved["deadline"] == 1100.0
+    request, _ = material(tmp_path, "r2")
+    assert hub(owner, "heartbeat", *auth(moved), "--request-file", request)["state"] == "pending"
+    assert invoke(owner, "pause", *ids(moved), "--approval-file", request).returncode
+    hub(owner, "pause", *ids(moved))
+    assert hub(owner, "heartbeat", *auth(moved), "--paused") == "paused"
+    ordinary = hub(owner, "resume", "--task", key, "--expected-attempt", 2, "--reason", "恢复", "--no-yolo")
+    assert not ordinary["yolo"] and ordinary["deadline"] is None and ordinary["failures"] == 0
+    set_deadline(owner, key, 1100.0)
+    approve_pause(owner, ordinary, tmp_path, "r3")
+    assert live(owner, key)["approval"]["remaining"] == 100.0

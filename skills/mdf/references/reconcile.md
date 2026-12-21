@@ -16,7 +16,7 @@ $mdf reconcile [--version <semver>] [--tag <tag>] [--commit <sha>]
 - 不创建 delivery.json、objectives.md 或 verification-report.json。
 - apply 落盘前校验对象/ADR 引用与 support 的 trunk_fixes；finish 按 canonical 对象（含归档）的 outcome 和版本核验。
 - `--record-only` 只整理记录；没有验收证据时不推进 PRP/Bug 状态，不声称发布完成。
-- `--yolo` 省略发布接管确认，不省略证据核验、对象门槛或增量验收。
+- `--yolo` 省略发布接管确认，不省略证据核验、对象门槛或增量验收。仍按普通返工配额。
 
 ## 工作流（唯一执行契约）
 

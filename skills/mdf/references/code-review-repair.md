@@ -7,37 +7,42 @@
 
 ## 恢复与独立补审
 
-本节限有账本的 owner worktree。在原 `$mdf deliver` 或 `$mdf next` 续办，保留目标、until/yolo、调用方和返回点。
+本节限有账本的 owner worktree。在原 `$mdf deliver` 或 `$mdf next` 续办，保留目标、有效 until、调用方和返回点，核实本次委托模式。
 
 1. 核对 Git、objectives、摘要、会话、报告与 Hub task/attempt。确认原槽停写，先结清已发生的返工与在途预留。
 2. 用 `review-recovery --repo <repo>` 只读查询交付身份、当前 HEAD H、各层草稿和已有事件的状态。查询不占用 finish_lock。
    主 Agent 对照原件汇总实际阶段、直接父目录及 HEAD P、草稿归属、触线原因、实耗、缺口、下一步和原恢复命令。
    不要重领已释放的槽或要求成功 Record。
 3. 由主 Agent 核实 Owner 原话和指代。调额、只读补审、准修可分开、合并或任意顺序决定。已有明确条件满足就执行。
-   `--yolo` 不解限。当次跳过不产生通过证据或持续许可。
+   有效 yolo 委托仅免业务轮数限制，无需先调额，不替代独立补审与准修。当次跳过不产生通过证据或持续许可。
 4. 用 `review-recovery --repo <repo> --event-file <仓外 JSON 文件>` 逐项登记。每次响应核对 ok 和 result。
    丢响应或进程中断先查原事件、结果及在途任务，原样重传。锁忙先核实原进度，不并发接管。
-5. 两项均缺保持挂起。仅调额按原范围继续。仅获准补审可在触限时只读取证，不能修改业务、测试或提交。
-   预算足够且独立支持、准修、采纳均齐时，回步骤 3–4。已核结论在同一现场复用。
+5. 普通模式仍触及任一适用上限时保持挂起，获准补审只读取证。调额或有效 yolo 均只按原范围继续。
+   普通模式预算足够或处于有效 yolo 委托时，独立支持、准修、采纳均齐才回步骤 3–4。已核结论在同一现场复用。
 
 ### 事件字段与结算
 
-每个事件带 `identity`（查询返回的 branch、instance、start）、`stage`、`head`（完整现场 SHA）、`source_ref`（原件定位）和 `action`。
-调额、核定、许可与续等另带 `message` 原文。用原来源和动作查重，异内容拒绝。记录位于 Git common dir 下
+每个事件带 `identity`（查询返回的 branch、instance、start）、`stage`、`head`（完整现场 SHA）、`source_ref`（原件定位）、`action` 和 `yolo`。
+`yolo` 必填 JSON boolean，按当次有效模式填 true 或 false。查询无需传模式。回放按每条原事件判断，历史 bind 只读当时前缀。
+缺字段时报 events.json 路径、事件位置和缺项，停止依赖该事件的回放，原件不变。不补值、不迁移，不影响无关交付。
+同键改模式也算异内容。调额、核定、许可与续等另带 `message` 原文。用原来源和动作查重，异内容拒绝。记录位于 Git common dir 下
 `mdf/review-recovery/<digest(identity)>/events.json`。事件只追加，供恢复与回放，不替代交付进度。
 
 | action | 其余输入与语义 |
 | --- | --- |
-| open | `session, session_used, used, signature, same_failure, sources`。从原件交叉核实期初，不要求凑齐八份失败回执。 |
+| open | `session, session_used, used, signature, same_failure, sources`。从原件交叉核实期初，不要求凑齐固定份数的失败回执。 |
 | baseline | 仅原证无法确定连续次数时，open 填 null、`missing, lower_bound`。同签名 `signature` 的 `owner_declared_baseline` 不低于下界。 |
-| raise | `limit` 为严格提高的整数总上限。8/8 提至 20 后仍为 8/20。 |
+| raise | `limit` 须有 Owner 依据，整数至少为 `max(limit, used) + 1`。16/16 提至 20 后为 16/20。 |
 | reserve | 按实际阶段传 `session, signature, work`。每个可能计费的槽先互斥预留一轮。Hub 另传 `task_id, attempt`。 |
 | settle | 同一 `work` 和适用的 Hub 身份。`result` 为 failed、passed 或 stopped。确认停写才收回。 |
 | complete | 阶段已实际结束、预留已结清且本阶段只读尝试均已停写结算时登记，后续不得使用该调额。 |
 
 - 只在完整复验或复审失败、应计的重跑或打回时按同一返工计一次。局测、核对、等待和审批不计。沿用[原限制](deliver-policy.md#返工预算)。
-- 预留占满等结算，实耗触线停写。同会话含 compaction 不重置，新会话仅跨阶段从 0 起。不按入口、槽位或窗口换会话。
-- 同一失败已达 5 或会话已达 12 独立挂起。其他计数矛盾先核实，不能以声明替换。缺证不妨碍只读核对。
+- 两种模式均保留普通有限上限（常规 16，pr、integrate、collab-mode 为 20）及有效调额。yolo 实耗可超过上限。
+  普通模式 reserve 预留占满等结算，实耗触线停写并暂停 reserve、check、bind。settle 仍按原预留所属会话结算一次。
+- 每次 reserve 仅初始化未登记的会话。同会话含 compaction 不重置，新会话只重开跨阶段累计。不按入口、槽位或窗口换会话。
+  两种模式均须核定缺失的连续次数后才能预留，不重复占用 work 或 Hub task/attempt。同一直接父轮同时最多一个在途修复窗。
+- 普通模式同一失败已达 10 或会话已达 24 独立挂起，阶段调额不解除。其他计数矛盾先核实，不能以声明替换。缺证不妨碍只读核对。
 
 ### 补审输入与只读尝试
 

@@ -1,11 +1,14 @@
 """#68 从已释放的 2A/2B 原件恢复，不改父结论或重新领取原槽。"""
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from pathlib import Path
 from time import time
+import json
 import subprocess
 
 import pytest
 
+from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.pull_finish import finish_lock
 from mdf_core.reviewing.recovery import journal, transact
 from mdf_test_support import git, mdf, payload
@@ -31,7 +34,7 @@ def recover(exe, repo, tmp, e=None):
 
 def site(exe, repo, tmp, stage='code-review'):
     status = payload(recover(exe, repo, tmp))['result']
-    return dict(identity=status['identity'], head=status['head'], stage=stage)
+    return dict(identity=status['identity'], head=status['head'], stage=stage, yolo=False)
 
 
 def old_receipts(exe, repo, run, b, *, large=False):
@@ -101,7 +104,7 @@ def root(exe, tmp, stage, b=B, ignored=False):
     return repo, run
 
 
-def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=()):
+def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=(), yolo=False):
     base = site(exe, repo, tmp, stage)
 
     def send(action, reject=False, **fields):
@@ -112,7 +115,7 @@ def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=()
             return response.stderr
         return payload(response)['result']
 
-    send('open', session='one', session_used=9, used=8, same_failure=None, signature='rollback', lower_bound=2,
+    send('open', session='one', session_used=9, used=18 if yolo else 16, same_failure=None, signature='rollback', lower_bound=2,
          sources='挂起摘要及旧 Git 日志', missing='首次失败次数不明')
     send('baseline', reject=True, message='按一次', signature='rollback', owner_declared_baseline=1)
     send('baseline', message='按三次', signature='rollback', owner_declared_baseline=3)
@@ -137,8 +140,11 @@ def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=()
     work = dict(request=request, session='one', work='fix', signature='rollback', adopt={b: '回滚后消费者误重载'},
                 adopt_draft={name: '采用原草稿' for name in drafts})
     assert 'rework_stage_budget' in send('reserve', reject=True, **work)
-    budget = send('raise', message='总上限二十', limit=20)['budget']
-    assert (budget['used'], budget['limit']) == (8, 20)
+    if yolo:
+        base['yolo'] = True
+    else:
+        budget = send('raise', message='总上限二十', limit=20)['budget']
+        assert (budget['used'], budget['limit']) == (16, 20)
     send('reserve', reject=True, **dict(work, adopt={C: '同目录'}))
     if drafts:
         send('reserve', reject=True, **dict(work, adopt_draft={}))
@@ -200,7 +206,7 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
     assert (plan.get('purpose') == 'verify_recheck') == (stage == 'verify')
     assert plan['recovery']['paths'] == [b]
     assert repair_receipts(exe, repo, child, b, finding)['untouched_path'] == (not prefix)
-    assert send('settle', work='fix', result='passed')['budget']['used'] == 8
+    assert send('settle', work='fix', result='passed')['budget']['used'] == 16
     send('complete')
     if stage == 'code-review':
         assert payload(record(exe, repo, run))['result']['recorded']
@@ -229,11 +235,12 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
     assert packet(exe, repo, child, '--stage', 'boundary').returncode
 
 
-def test_concurrent_last_slot(python_exe, tmp_path):
+@pytest.mark.parametrize('used,shared', [(15, 9), (7, 23)])
+def test_concurrent_last_slot(python_exe, tmp_path, used, shared):
     exe = python_exe
     _, repo, _ = started(exe, tmp_path)
     base = site(exe, repo, tmp_path)
-    opened = dict(base, action='open', source_ref='summary', used=7, session='one', session_used=9,
+    opened = dict(base, action='open', source_ref='summary', used=used, session='one', session_used=shared,
                   signature='rollback', same_failure=3, sources='摘要及日志')
     with ThreadPoolExecutor(2) as pool:
         sent = list(pool.map(lambda e: recover(exe, repo, tmp_path, e), (opened, dict(opened, source_ref='conflict'))))
@@ -250,7 +257,7 @@ def test_concurrent_last_slot(python_exe, tmp_path):
     settled = dict(base, action='settle', source_ref='failed', work=job['work'], result='failed')
     for _ in range(2):
         result = payload(recover(exe, repo, tmp_path, settled))['result']
-        assert result['budget']['used'] == 8 and result['sessions']['one'] == 10
+        assert result['budget']['used'] == used + 1 and result['sessions']['one'] == shared + 1
 
 
 @pytest.mark.parametrize('stage', ['code-review', 'verify', 'incremental-integration'])
@@ -563,3 +570,75 @@ def test_expired_receipt_replay_preserves_timeout(python_exe, tmp_path):
     path = journal(repo, base['identity'])
     before = path.read_bytes()
     assert payload(submit('result', **result))['result'] == late and path.read_bytes() == before
+
+
+def test_over_limit_binding_and_return_to_normal(python_exe, tmp_path):
+    exe = python_exe
+    repo, run = root(exe, tmp_path, 'code-review')
+    finding = old_receipts(exe, repo, run, B)
+    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, yolo=True)
+    parent = base['head']
+    (repo / B).write_text('fixed\n')
+    git(repo, 'add', B)
+    base['yolo'] = False
+    assert '触及止损' in send('check', work='fix', reject=True)
+    base['yolo'] = True
+    send('check', work='fix')
+    commit(repo)
+    base['head'] = sha(repo)
+    base['yolo'] = False
+    assert '触及止损' in send('bind', work='fix', reject=True)
+    base['yolo'] = True
+    bound = send('bind', work='fix')
+    result = send('settle', work='fix', result='failed')
+    assert result['budget']['used'] == 19 and result['budget']['limit'] == 16
+    path = journal(repo, base['identity'])
+    before = path.read_bytes()
+    assert send('bind', work='fix') == bound
+    assert send('settle', work='fix', result='failed') == result
+    base['yolo'] = False
+    assert '同键异内容' in send('bind', work='fix', reject=True)
+    status = payload(recover(exe, repo, tmp_path))['result']
+    assert status['bindings'][str(run)]['R'] == base['head']
+    assert 'rework_stage_budget' in send('reserve', work='next', session='one', signature='rollback', reject=True)
+    assert path.read_bytes() == before
+    send('raise', limit=20, message='总上限二十')
+    child = run / 'repair'
+    payload(packet(exe, repo, child, '--against', parent, '--single-incremental'))
+    assert read(child / 'plan.json')['plan']['recovery']['R'] == base['head']
+    assert read(path)['events'][:-1] == json.loads(before)['events']
+
+
+def test_missing_mode_is_local_to_dependent_replay(python_exe, tmp_path):
+    from mdf_core.lifecycle.manual import STEPS
+    exe = python_exe
+    primary, repo, _ = started(exe, tmp_path)
+    base = site(exe, repo, tmp_path)
+    opened = dict(base, action='open', source_ref='summary', used=1, session='one', session_used=1,
+                  signature='rollback', same_failure=1, sources='摘要及日志')
+    for bad in (None, 0, 1, 'true', 'false'):
+        assert 'yolo' in error_of(recover(exe, repo, tmp_path, dict(opened, yolo=bad)))['message']
+    assert '缺少 yolo' in error_of(recover(exe, repo, tmp_path, {k: v for k, v in opened.items() if k != 'yolo'}))['message']
+    payload(recover(exe, repo, tmp_path, opened))
+    path = journal(repo, base['identity'])
+    data = read(path)
+    row, = data['events']
+    del row['event']['yolo']
+    row['content'] = digest({k: v for k, v in row['event'].items() if k != 'time'})
+    data['sha256'] = digest(data['events'])
+    save(path, data)
+    original = path.read_bytes()
+    slot = dict(base, action='reserve', source_ref='slot', session='one', signature='rollback', work='one')
+    for event in (None, opened, slot, dict(slot, yolo=True)):
+        message = error_of(recover(exe, repo, tmp_path, event))['message']
+        assert str(path) in message and 'events[0]' in message and '缺少 yolo' in message
+    # 同一 Git common dir 的另一条完整事件链可正常续办。
+    obj = tmp_path / 'manual.md'
+    obj.write_text('# 目标\n\n' + ''.join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
+    other = Path(payload(mdf(exe, 'start', '--repo', str(primary), '--kind', 'feature', '--manual',
+                             '--name', 'another', '--objectives-file', str(obj)))['worktree'])
+    other_base = site(exe, other, tmp_path)
+    for event in (opened, slot, dict(base, action='settle', source_ref='end', work='one', result='passed')):
+        payload(recover(exe, other, tmp_path, dict(event, **other_base)))
+    assert not payload(recover(exe, other, tmp_path))['result']['active']
+    assert path.read_bytes() == original

@@ -478,8 +478,9 @@ def test_external_parallel_handoff_and_converge_takeover(tmp_path, monkeypatch, 
             for action in ("takeover", "fallback"):
                 confirm = ["--confirm"] if action == "fallback" else []
                 busy = invoke(owner, action, "--task", join["task_id"], "--expected-attempt", "1",
-                              "--reason", "申请接手", "--confirm-stopped", *confirm)
+                              "--reason", "申请接手", "--confirm-stopped", "--yolo", *confirm)
                 assert "hub_busy" in busy.stderr
+                assert not hub(owner, "status")["active"][join["task_id"]]["yolo"]
             if strategy == "best-of-n":
                 payload(report(owner, join, monkeypatch, "failed"))
             else:

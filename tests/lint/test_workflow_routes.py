@@ -462,7 +462,7 @@ def test_bounded_orchestration_and_dispatch_contract():
     assert len(header.splitlines()) <= 25
     for field in ("slot", "access", "MDF_ROOT", "owner_path", "owner_branch", "target_path", "target_branch",
                   "git_common_dir", "design_commit", "base_commit", "review_head", "orchestration",
-                  "until", "yolo", "stage_remaining", "known_dead_ends", "handoff_fields"):
+                  "until", "yolo", "stage_remaining", "slot_quota", "known_dead_ends", "handoff_fields"):
         assert field + "=" in header
     for name in ("design", "write-tests", "implement", "converge", "code-review", "deliver", "hub"):
         assert "(dispatch-header.md)" in workflow(name), name

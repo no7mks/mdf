@@ -56,7 +56,7 @@
 | review-context | --repo --source --head --policy-ref；可选 --review-base --previous-report --output-file | 指定文件时落盘完整上下文，仅输出摘要 |
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
-| review-recovery | --repo，可选 --event-file | 查询现场或登记[恢复事件](../../../skills/mdf/references/code-review-repair.md#恢复与独立补审) |
+| review-recovery | --repo，可选 --event-file | 查询现场或登记必带布尔值 `yolo` 的[恢复事件](../../../skills/mdf/references/code-review-repair.md#恢复与独立补审) |
 | review-packet | --repo --output-dir；可选 --stage shards、boundary、verify 或 recheck；可选 --verify-recheck | 落盘载荷，返回清单与摘要 |
 | review-record | --repo --against --head；记录须 --run-dir，可选 --initial-base。失效用 --failed | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 

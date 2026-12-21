@@ -20,7 +20,7 @@ from .git_evidence import changes
 from .incremental_route import old_findings
 from .materials import commits_between
 from .rechecks import check_ignored, is_recheck
-from .recovery_events import apply, event_key, paths, replay, strings
+from .recovery_events import apply, event_key, paths, replay, strings, validate_mode
 from .report import require
 from .scope import changed_paths, diff
 from .worktree import git, sha
@@ -237,12 +237,13 @@ def binding(repo, folder, run, parent, report, saved):
     pinned = saved['plan'].get('recovery') if saved else None
     if saved and not pinned:
         return None
-    events = load(journal(repo, parent['delivery']))
+    path = journal(repo, parent['delivery'])
+    events = load(path)
     for i, row in enumerate(events):
         if row.get('run') != run:
             continue
         prefix = events[:i+1]
-        state = replay(prefix)
+        state = replay(prefix, path)
         window = state['bindings'][run]
         src = state['cases'][window['request']]['input']
         # 切换后的同名目录属于新的父计划，不能消费已保全的旧窗。
@@ -271,7 +272,7 @@ def transact(repo, event=None, *, now=None):
     now = int(time()) if now is None else now
     head = sha(repo, 'HEAD')
     if event is None:
-        state = replay(events)
+        state = replay(events, path)
         for case in state['cases'].values():
             if case['attempts']:
                 last = case['attempts'][-1]
@@ -280,15 +281,17 @@ def transact(repo, event=None, *, now=None):
                     case['status'] = 'wait_timeout'
         return dict(identity=delivery, head=head, dirty=layers(repo, head), **state)
     require(event['identity'] == delivery, '恢复实例不符')
+    validate_mode(event, '恢复事件')
     key = event_key(event)
-    for row in events:
+    for index, row in enumerate(events):
         if row['key'] == key:
+            validate_mode(row['event'], f'{path} events[{index}]')
             require(row['content'] == digest(event), '同键异内容，先查原结果')
             return row['result']
     require(event['head'] == head, '恢复 HEAD 漂移，请重核现场')
     require(not {'time', 'input', 'message_sha256', 'staged_sha256'} & set(event), '不得自填时间或冻结输入')
     e = dict(event, time=now)
-    state = replay(events)
+    state = replay(events, path)
     action = e['action']
     if action in ('raise', 'baseline', 'reserve', 'bind', 'check', 'complete', 'settle'):
         prior = next((r['event'] for r in reversed(events) if r['event']['stage'] == e['stage']

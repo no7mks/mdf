@@ -288,7 +288,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" contract-switch --repo "$REPO_ROOT"
 异常与交接：
 
 - 未确认的语义问题继续澄清。
-- 其他 finding 修正后重验，同一项两轮后仍在则无法继续。
+- 其他 finding 修正后重验，同一项四轮后仍在则停止并报告，第四轮通过则继续。
 - 无法继续时保留现场并报告。
 - 提交不替代事实复核或用户确认。
 

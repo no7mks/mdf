@@ -5,6 +5,9 @@ import re
 from mdf_core.lifecycle.delivery_state import digest
 from .report import require
 
+SAME_FAILURE_LIMIT = 10
+SESSION_LIMIT = 24
+
 
 def strings(row, *keys):
     for key in keys:
@@ -41,18 +44,26 @@ def task(e):
     return [e['task_id'], number(e['attempt'], 'attempt', 1)]
 
 
-def check_budget(state, budget, session, signature):
-    active = list(state['active'].values())
+def validate_mode(e, location):
+    require('yolo' in e, f'{location} 缺少 yolo')
+    require(type(e['yolo']) is bool, f'{location} 的 yolo 须为布尔值')
+
+
+def check_budget(state, budget, e):
+    session, signature = e['session'], e['signature']
     require(not budget.get('complete'), '阶段已完成')
     require(budget['same_failure'] is not None, '同一失败次数缺证，需核定下界')
-    require(budget['same_failure'] < 5, 'rework_same_failure')
     used = state['sessions'].setdefault(session, 0)
-    require(used < 12, 'session_rework_budget')
+    if e['yolo']:
+        return
+    active = list(state['active'].values())
+    require(budget['same_failure'] < SAME_FAILURE_LIMIT, 'rework_same_failure')
+    require(used < SESSION_LIMIT, 'session_rework_budget')
     require(budget['used'] < budget['limit'], 'rework_stage_budget')
     same = [a for a in active if a['stage'] == budget['stage']]
     count = budget['same_failure'] if signature == budget['signature'] else 0
-    require(used + sum(a['session'] == session for a in active) < 12 and budget['used'] + len(same) < budget['limit']
-            and count + sum(a['signature'] == signature for a in same) < 5, '额度已预留，等待结算')
+    require(used + sum(a['session'] == session for a in active) < SESSION_LIMIT and budget['used'] + len(same) < budget['limit']
+            and count + sum(a['signature'] == signature for a in same) < SAME_FAILURE_LIMIT, '额度已预留，等待结算')
 
 
 def decisions(case, e):
@@ -124,7 +135,8 @@ def unbound_run(state, case):
     return run
 
 
-def apply(state, e):
+def apply(state, e, location='恢复事件'):
+    validate_mode(e, location)
     action, stage = e['action'], e['stage']
     strings(e, 'action', 'stage', 'head', 'source_ref')
     if action in ('raise', 'look', 'allow', 'baseline', 'extend'):
@@ -141,7 +153,7 @@ def apply(state, e):
             number(e['lower_bound'], 'lower_bound')
         else:
             number(count, 'same_failure', number(e.get('lower_bound', 0), 'lower_bound'))
-        limit = 10 if stage in ('pr', 'integrate', 'collab-mode') else 8
+        limit = 20 if stage in ('pr', 'integrate', 'collab-mode') else 16
         state['budgets'][stage] = dict(stage=stage, used=used, limit=limit, signature=e['signature'],
                                        same_failure=count, lower_bound=e.get('lower_bound', 0))
         return
@@ -153,7 +165,7 @@ def apply(state, e):
             if case['input']['stage'] == stage and case['attempts']:
                 require(case['attempts'][-1].get('outcome'), '先确认原尝试停写，核对等待余额')
     if action == 'raise':
-        budget['limit'] = number(e['limit'], 'limit', budget['limit'] + 1)
+        budget['limit'] = number(e['limit'], 'limit', max(budget['limit'], budget['used']) + 1)
     elif action == 'baseline':
         require(budget['same_failure'] is None and budget['signature'] == e['signature'], '已知计数不可覆盖或签名不符')
         budget['same_failure'] = number(e['owner_declared_baseline'], 'owner_declared_baseline', budget['lower_bound'])
@@ -163,7 +175,8 @@ def apply(state, e):
         budget.update(complete=True)
     elif action == 'reserve':
         strings(e, 'work', 'session', 'signature')
-        check_budget(state, budget, e['session'], e['signature'])
+        require(e['work'] not in state['active'], 'work 已预留')
+        check_budget(state, budget, e)
         if 'task_id' in e or 'attempt' in e:
             require(task(e) not in state['tasks'], 'Hub task/attempt 已预留')
             state['tasks'].append(task(e))
@@ -200,8 +213,9 @@ def apply(state, e):
             require('request' in work, '该预留未绑定补审请求，无需 check/bind，请按原范围结算')
             case = state['cases'][work['request']]
             run = unbound_run(state, case)
-            require(budget['same_failure'] < 5 and budget['used'] < budget['limit']
-                    and state['sessions'][work['session']] < 12, '触及止损，暂停绑定')
+            if not e['yolo']:
+                require(budget['same_failure'] < SAME_FAILURE_LIMIT and budget['used'] < budget['limit']
+                        and state['sessions'][work['session']] < SESSION_LIMIT, '触及止损，暂停绑定')
             if action == 'bind':
                 if run in state['bindings']:
                     # 仅在重放视图中按保全位置展示旧窗。原 bind 的事件前缀仍按原 run 查验。
@@ -235,8 +249,8 @@ def request_case(state, e):
     return case
 
 
-def replay(events):
+def replay(events, path='events.json'):
     state = dict(budgets={}, sessions={}, active={}, cases={}, bindings={}, tasks=[])
-    for row in events:
-        apply(state, row['event'])
+    for index, row in enumerate(events):
+        apply(state, row['event'], f'{path} events[{index}]')
     return state

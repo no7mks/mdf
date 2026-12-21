@@ -101,7 +101,8 @@ MDF 只发布一个 Skill，由用户通过宿主手动调用：Codex 使用 `$m
 
 ### 返工与紧急操作
 
-- 同一失败连续 5 轮无进展、单阶段累计 8 轮（PR 回流与联调 10 轮）或会话累计 12 轮返工时挂起。正常有界等待不扣轮次。
+- 普通模式同一失败连续 10 轮无进展、单阶段累计 16 轮（PR 回流与联调 20 轮）或会话累计 24 轮返工时挂起。
+- 仅 `deliver --yolo` 及其有效委托链免业务返工轮数限制，仍记实耗。等待有时限，不扣轮次。显式 until、范围、权限和验收不变。
 - `$mdf !sudo <动作>` 只豁免当次明确范围的 MDF 分支、阶段与门禁，回复列出 `skipped (!sudo)`。引用中的字面量不生效。
   `--yolo` 仍执行阶段与门禁。密钥、未备份数据与宿主权限始终受保护；严禁伪造证据。见 [推进策略](skills/mdf/references/deliver-policy.md)。
 
@@ -252,7 +253,7 @@ github-flow support hotfix 始终用此流程，包括项目启用 PR mode 时�
   - 除 pr、close-out 入口确认外，其他 decision 由 AI 计算 confidence，优先用 Jev；不可用时主 Agent 评分。
   - confidence ≥ 0.8 自动确认，低于 0.8 请求用户确认；不降低验收要求。
   - `--until <intent>` 为 exclusive；`--stop-at` 是别名，默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
-  - `--yolo` 跳过两个入口确认、无 confidence 限制；显式 until 仍生效，死硬阻塞仍停止。
+  - `--yolo` 跳过两个入口确认、无 confidence 限制，免业务返工轮数限制。显式 until 仍生效，死硬阻塞仍停止。
   - manual slug 等 decision 也适用；squash 默认自主执行，人工工作仍须用户完成并勾选。
   - close-out 成功收尾后默认删除临时 owner 和 backmerge worktree，不再单独确认；随后结束本对话。
     后续工作在主 worktree 开新对话。完整规则见 [deliver](skills/mdf/references/deliver.md)。

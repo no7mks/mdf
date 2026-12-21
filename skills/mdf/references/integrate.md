@@ -1,6 +1,6 @@
 # Integrate
 
-联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；达到上限时按五段摘要交接。
+联调返工共用 [阶段与会话预算](deliver-policy.md#返工预算)；普通模式达到上限时按五段摘要交接。有效 yolo 委托免业务轮数限制，仍记实耗并有界等待。
 
 release 联调四选一，objectives 正文只写选定的一种；checklist **必须含** integrate 项。
 不联调：start 写入时勾掉该项，不进入本 intent。其余模式由本 intent 收口自勾。

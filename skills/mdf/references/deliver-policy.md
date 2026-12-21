@@ -141,13 +141,23 @@ deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用�
 - 不改写用户明确禁止的范围就无法继续。
 - 对 verify 或测试失败，仅当上述路径均已实证排除，且继续推进必然变更超范围外部契约或削弱验收，
   非 yolo 才转步骤 6 请求用户裁定，`--yolo` 按 `hard_blocker` 挂起。
-  - 预算耗尽时按对应返工原因码挂起。挂起摘要在「已排除死胡同」逐项列出已证伪的假设与依据。
+  - 普通模式预算耗尽时按对应返工原因码挂起。挂起摘要在「已排除死胡同」逐项列出已证伪的假设与依据。
 
 多个在途交付仍无法唯一锁定时也停止；yolo 不凭空补造版本、目标或凭据。
 
 ### 返工预算
 
-主 Agent 在本次会话维护阶段和跨阶段计数。独立 intent 自入口计数；deliver 委托、换人、换槽或重入修复窗沿用所属阶段的剩余预算。
+仅 `deliver --yolo` 及其有效委托链免业务返工轮数限制，包括 github-flow + pr 转入该入口的 fix。
+普通 deliver、独立 intent、原地 `fix --yolo` 和 `reconcile --yolo` 仍有限额。独立 prettify 与初始化遵守各自局部限制。
+
+- 主 Agent 在本会话维护阶段和跨阶段计数，独立 intent 自入口计数。只读重放不扣费。
+- 主 Agent 根据当前调用、锁定交付、原调用栈、明确续办指令与恢复证据判定模式。旧摘要、旧 task 或上次 yolo 本身不授权。
+  Core 校验显式输入与现场一致性。切换前先核对执行者和预留，结算已发生工作。切回普通模式按累计实耗判断。
+- 传递目标、有效 until、模式、所属阶段、调用方和返回点。换人、换槽、子 intent 和重入修复窗不重置计数。
+  - 覆盖 start、design、write-tests、implement、converge 及原生 subagent、Hub native、外部 Worker、接管和审批返回。
+  - verify 修复后经增量 code-review、smart 返回原 verify。fact audit 有修复权才委托 fact update 并重审，独立 audit 只读。
+  - catch-up 的增量验收、merge/pr 的 incremental-integration 与补审补测均返回原调用方。PR 回流更新原 PR。
+  - integrate、collab-mode、close-out 的 backmerge 返工同样传递。按实际所属阶段计费，独立 incremental-integration 用常规档。
 
 - 完整复验、复审或远端回流仍未通过计 1 轮；Hub 失败重跑或验收打回同样计 1 轮。
   同一返工只计一次，同时计入所属阶段与会话总数。按 task_id、attempt 核对 Hub 计数增量。
@@ -156,19 +166,24 @@ deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用�
 - `pr-watch`、`integrate poll`、`hub wait` 沿用各自有界等待（默认 3600 秒）。
   正常等待与 `comments_updated` 中的纯讨论不消耗返工预算；真实等待超时仍按 `wait_timeout` 挂起。
 
-- 主 Agent 在分派或重派前先结算已发生的返工，再从阶段与会话可用余额中为各槽预留互不重叠的额度。
+- 普通模式分派或重派前先结算已发生的返工，再从阶段与会话可用余额中为各槽预留互不重叠的额度。
   同一失败签名的连续无进展计数也共享；并行复验可能命中同一签名时按其剩余额度限流。
-- 每次可能计数的复验先占本槽一轮，实际失败才扣减。成功释放预留；交卷或确认停写后收回未用额度。
+- 普通模式每次可能计数的复验先占本槽一轮，实际失败才扣减。成功释放预留；交卷或确认停写后收回未用额度。
   无可用额度的槽只做无需计数的工作，需返工则交回主 Agent。预留占满时等待结算；实耗达到硬上限才熔断。
 
-| 触发条件 | 硬上限 |
-| --- | --- |
-| 同一根因、用例集、finding 或错误签名连续复验，失败范围未缩小 | 连续 5 轮无进展 |
-| design、implement、converge、code-review、verify、fact-update、fix、bug-close、incremental-integration 等常规阶段 | 单阶段累计 8 轮 |
-| pr 的 review、CI、target 前进引发的返工，或 integrate、collab-mode 联调 | 单阶段累计 10 轮 |
-| 本会话所有阶段的实质返工 | 跨阶段累计 12 轮 |
+- 有效 yolo 保留实耗、失败签名、预留归属与结算，按[派工头](dispatch-header.md)传 unlimited。不得因数字上限或余额停写。
+  执行互斥、权限、验收、用户停止、显式 until、等待到期、上下文不可恢复与真实阻塞仍生效。不得将数字止损改称 `hard_blocker`。
 
-- 任一计数达到上限即挂起。已有更严的局部限制优先：fact-update 的结构修复最多 2 次，Hub 单任务验收打回最多 2 轮。
+| 触发条件 | 普通模式硬上限 |
+| --- | --- |
+| 同一根因、用例集、finding 或错误签名连续复验，失败范围未缩小 | 连续 10 轮无进展 |
+| design、implement、converge、code-review、verify、fact-update、fix、bug-close、incremental-integration 等常规阶段 | 单阶段累计 16 轮 |
+| pr 的 review、CI、target 前进引发的返工，或 integrate、collab-mode 联调 | 单阶段累计 20 轮 |
+| 本会话所有阶段的实质返工 | 跨阶段累计 24 轮 |
+
+- 普通模式先触发的适用上限决定挂起原因。同一失败、阶段、会话分别用 `rework_same_failure`、`rework_stage_budget`、`session_rework_budget`。
+  fact-update 结构修复重审最多 4 次。Hub 单任务失败重跑最多 10 次、验收打回最多 4 次。
+  独立只读补审最多两次，零业务扣费，两种模式均不放宽。
 - Compaction 后按 objectives.md、Git 状态、最新报告与有效 until 重核目标及边界，接续本会话的计数。
   压缩次数不触发熔断；关键约束或用户指令无法从证据重建时立即挂起。
 
@@ -180,9 +195,9 @@ deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用�
 
 ### 挂起与恢复
 
-- verify 失败仍可修、保契约路径尚未穷尽且返工未达上限时，不得将 Goal 标记为 `blocked` 或提前结束交付。
+- verify 失败仍可修、保契约路径尚未穷尽且满足任一条件（普通模式未触线或有效 yolo 委托）时，不得将 Goal 标记为 `blocked` 或提前结束交付。
 - 自动续办或 compaction 恢复时，不得仅凭同一份失败报告标记 `blocked`。
-  前轮未查清目标时先补查原验收目标。预算内仍有保契约路径时，继续实测并修复。
+  前轮未查清目标时先补查原验收目标。有效 yolo 或普通模式预算内仍有保契约路径时，继续实测并修复。
 
 1. 触线后停止业务写入、commit、push 和重试。在途写入者先到安全停写点，或经 hub pause 确认 paused。
 2. 保留 worktree、index 和现场，Goal 保持 active。主 Agent 仅按 [日志与报告](common.md#logs) 写挂起摘要。
@@ -198,13 +213,13 @@ deliver 将本页传给内部 intent 与执行者。独立 intent 同样应用�
 
 - 原因码：`rework_same_failure`、`rework_stage_budget`、`session_rework_budget`、
   `context_unrecoverable`、`wait_timeout`、`hard_blocker`。
-- 新会话开启新的跨阶段预算；锁定同一交付后只读参考最新摘要，复核阶段现场与已耗预算。
+- 新会话仅重开跨阶段预算，保留阶段实耗、同一失败次数、Hub 计数与有效调额；锁定同一交付后只读参考最新摘要，复核阶段现场与已耗预算。
   真实进度以 objectives.md、Git 和报告为准。同一阻塞须有新证据或用户决定才再试已证伪路径。
 
 ### Owner 当次授权
 
 - 用户消息中的独立词元 `!sudo` 直通当次明确动作，挂起相应的 MDF 分支、阶段、确认与门禁约束，免 decision 评分。
-  `--yolo` 仍遵守阶段、验收与熔断预算。`!sudo` 可明确授权触线后的具体动作，默认仍按上节止损。
+  `--yolo` 仍遵守阶段、验收与安全约束，免业务返工轮数限制仅适用于 deliver 委托链。`!sudo` 可明确授权触线后的具体动作，默认仍按上节止损。
 - 只对本条消息指定范围生效；下一轮恢复常规流程。引用、代码块与只读讨论中的字面量不授权。
 - 不泄露密钥/凭据，不删未备份数据，不越过宿主沙箱、OS 权限或远端 branch protection。
 - 如实标记 `skipped (!sudo)`，列入回复及适用交接或提交说明。严禁伪造通过证据、勾选、报告或 clear commit。

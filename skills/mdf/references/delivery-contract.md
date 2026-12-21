@@ -172,6 +172,7 @@ merge/pr 内部先把 target 合回工作分支；有变化时完成 incremental
   - 除 pr、close-out 入口确认外，默认自动裁定其他 decision，confidence 低于 0.8 请求用户确认；默认用 Jev 评分，无 Jev 时主 Agent 评分。
   - 默认无截止点，直到交付的最后一个阶段完成；非 yolo 在 pr、close-out 前分别取得用户确认。
   - 显式 until 为 exclusive，`--stop-at` 为别名；yolo 跳过入口确认、无 confidence 限制。
+  - 有效 yolo 委托链免业务返工轮数限制，仍按实际阶段记账并返回原调用方。
   - 显式 until 对 yolo 仍生效；子 intent 的确认与批准统一遵守 deliver-policy 的入口确认与 confidence 策略。
 - design 的 Baseline 与 converge 由各 intent 启动恰好 1 个 owner subagent，不计入 roster。
 - design 在 Baseline 提交后另派恰好 1 个只读 design-review，不建角色 worktree，不可配人数。
