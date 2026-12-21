@@ -95,7 +95,7 @@ def verify_calls(out, name, probe):
 if __name__ == "__main__":
     environment()
     output = Path(sys.argv[1]).resolve()
-    sys.path.insert(0, str(output / "A1/skills/mdf/scripts"))
+    sys.path.insert(0, str(output / "A/skills/mdf/scripts"))
     revisions = json.loads((output / "inputs.json").read_text())["revisions"]
     assert set(git(output / "long", "diff", "--name-only", revisions["base"], revisions["long"]).splitlines()) == set(TARGETS)
     for key in ("long", "base"):

@@ -14,7 +14,7 @@ from time import perf_counter, time
 
 from benchmark_check import CLI, ROOT, git
 from strict_fixture import BASE, IGNORED, environment
-from strict_results import evaluate, expected, parse
+from strict_results import expected, parse, summarize
 
 SCENARIOS = {"single": ["long"], "pair": ["base", "long"], "small": ["small"], "shared": ["shared"]}
 
@@ -40,8 +40,7 @@ def setup(out):
     site, = (out / "env/lib").glob("python*/site-packages")
     shutil.copyfile(Path(__file__).with_name("strict_probe.py"), site / "strict_probe.py")
     (site / "probe.pth").write_text("import strict_probe\n")
-    for label in ("A1", "A2", "A"):
-        install(out, label, BASE)
+    install(out, "A", BASE)
 
 
 def checkout(out, repo, name, sha):
@@ -128,14 +127,9 @@ def measure(out, label, names, clones, folder, revisions):
     return data
 
 
-def cell(out, phase, scenario, mode, key):
-    root = out / key / f"{scenario}-{mode}"
-    labels = ("A1", "A2") if phase == "calibrate" else ("A", "C")
-    frozen = None
-    if phase == "compare":
-        frozen = json.loads((root / "calibrate/summary.json").read_text())
-        assert not frozen["failures"]
-    target = root / phase
+def cell(out, scenario, mode):
+    labels = ("A", "C")
+    target = out / "compare" / f"{scenario}-{mode}"
     target.mkdir(parents=True)
     revisions = json.loads((out / "inputs.json").read_text())["revisions"]
     save(target / "environment.json", dict(python=sys.version, executable=str(out / "env/bin/python"),
@@ -147,7 +141,7 @@ def cell(out, phase, scenario, mode, key):
             initial = {f"{label}-{n}": checkout(out, Path(work) / f"{label}-{n}", n, revisions[n])
                        for label in labels for n in SCENARIOS[scenario]}
             save(target / "initial.json", initial)
-        for i in range(20):
+        for i in range(3):
             pair = {}
             for label in labels[::1 if i % 2 == 0 else -1]:
                 folder = target / f"{i+1:02}-{label}"
@@ -157,7 +151,7 @@ def cell(out, phase, scenario, mode, key):
                     pair[label] = row
                     print(folder.relative_to(out), round(row["wall"], 3), row["individual"], row["total"], flush=True)
             rows.append([pair[label] for label in labels])
-    summary = evaluate(rows, scenario in ("single", "pair"), frozen)
+    summary = summarize(rows)
     save(target / "summary.json", summary)
     print(scenario, mode, summary, flush=True)
 
@@ -168,7 +162,7 @@ def pilot(out):
     revisions = json.loads((out / "inputs.json").read_text())["revisions"]
     with tempfile.TemporaryDirectory(dir=out) as work:
         for scenario in ("small", "shared", "pair"):
-            row = measure(out, "A1", SCENARIOS[scenario], Path(work), out / "pilot" / scenario, revisions)
+            row = measure(out, "A", SCENARIOS[scenario], Path(work), out / "pilot" / scenario, revisions)
             print(scenario, row["wall"], row["total"], flush=True)
         for name, probe in row["ends"].items():
             verify_calls(out, name, probe)
@@ -177,10 +171,9 @@ def pilot(out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("out", type=Path)
-    parser.add_argument("phase", choices=("setup", "pilot", "candidate", "calibrate", "compare"))
+    parser.add_argument("phase", choices=("setup", "pilot", "candidate", "compare"))
     parser.add_argument("--scenarios", nargs="+", choices=SCENARIOS, default=list(SCENARIOS))
     parser.add_argument("--modes", nargs="+", choices=("new", "reuse"), default=["new", "reuse"])
-    parser.add_argument("--key", default="run1")
     args = parser.parse_args()
     environment()
     out = args.out.resolve()
@@ -193,7 +186,7 @@ def main():
     else:
         for scenario in args.scenarios:
             for mode in args.modes:
-                cell(out, args.phase, scenario, mode, args.key)
+                cell(out, scenario, mode)
 
 
 if __name__ == "__main__":

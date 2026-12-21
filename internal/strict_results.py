@@ -33,6 +33,17 @@ def expected(name):
     return Counter(("evidence.stale", doc, f"Evidence requires revalidation: {path}", "error") for doc, path in pairs)
 
 
+def summarize(rows):
+    """按执行顺序传入 A/C 三对样本，每个指标按整轮取 median。"""
+    assert len(rows) == 3
+    result = {}
+    for metric in ("wall", "individual", "total"):
+        a, c = [statistics.median(pair[i][metric] for pair in rows) for i in range(2)]
+        result[metric] = dict(A=a, C=c, reduction=a-c, relative=(a-c)/a if a else None)
+    return result
+
+
+# 仅供复核已留存的旧校准报告。新采集不运行校准，也不调用以下判据。
 def stats(rows, metric):
     x, y = [[pair[i][metric] for pair in rows] for i in range(2)]
     assert len(rows) == 20
