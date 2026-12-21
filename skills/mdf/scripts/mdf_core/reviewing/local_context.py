@@ -46,14 +46,14 @@ def seal(body, limit=MAX_PACKET_BYTES):
     return body
 
 
-def shard_packet(repo, ctx, slot):
+def shard_packet(repo, ctx, slot, *, inputs=None):
     from measure_code import measure
     plan = ctx['review_plan']
     paths = slot['paths']
     text = sorted(set(paths) - {row['path'] for row in slot['binary']})
     ref = None if plan['dirty'] else plan['head']
-    measurement = measure(repo, text, ref=ref, policy_ref=ctx['policy_ref'] if ref else None, review=True)
     key = slot['slot_id']
+    measurement = history.git_input(inputs, (ref, key), measure, repo, text, ref=ref, policy_ref=ctx['policy_ref'] if ref else None, review=True)
     from .prompts import remaining_rules
     rules = ctx['rules']
     if ctx.get('hub_overhead'):
@@ -101,11 +101,12 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None):
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, inputs=None, pair=None):
     # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
     original = original or root
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
     anchor = None
+    shared = None
     delivery = None
     if context_file:
         ctx = fixed_context(repo, context_file)
@@ -141,7 +142,12 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             if anchor:
                 require(root.name == 'next', '须从上轮已验目录的 next 派发')
                 proofs = (snap or {}).get('material_proofs')
-                parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs, frozen=snap)
+                if pair and historical and original == root:
+                    shared = pair.consume(repo, root, anchor, data, snap)
+                parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs, frozen=snap, inputs=shared)
+                if shared:
+                    shared.observations.clear()
+                    shared.records.clear()
                 extra = dict(previous=prior, prior_plan=parent['plan'], history_verified=verified)
             else:
                 require(root.name not in ('repair', 'next'), '缺少必需父轮')
@@ -166,7 +172,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             if root.name == 'repair' and not historical and not saved:
                 parent, prior = repair_parent(repo, root.parent, data)
             else:
-                parent, prior = verify_run(repo, root.parent, historical=True, original=original.parent)
+                parent, prior = verify_run(repo, root.parent, historical=True, original=original.parent,
+                                           inputs=inputs if root.name == 'repair' else None, pair=pair if root.name == 'repair' else None)
             if root.name == 'repair':
                 require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
                 if delivery:
@@ -185,7 +192,9 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 left = request['against'] or base
                 require(left and (parent['head'] == left or closing_only(repo, parent['head'], left)), '历史报告未覆盖本轮左端点')
             extra.update(previous=prior, prior_plan=parent['plan'])
-        ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
+        if inputs and (delivery != saved['delivery'] or not inputs.matches(root, saved)):
+            inputs = None
+        ctx = local(repo, **request, **extra, inputs=inputs, shared=shared, ref=saved['head'] if historical else None,
                     anchor=anchor, bound_plan=saved['plan'] if saved else None,
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None)
         if root.name == 'repair':
@@ -249,7 +258,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             packet_files.dirty_layers(repo, root, ctx)
         ctx['packets'] = {}
         for slot in plan['slots']:
-            expected = shard_packet(repo, ctx, slot)
+            expected = shard_packet(repo, ctx, slot, inputs=inputs)
             ctx['packets'][slot['slot_id']] = expected
             require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, f'{root} 分片输入被修改，槽位 {slot["slot_id"]}')
         packet_files.index_files(root, ctx)
@@ -284,10 +293,12 @@ def boundary_input(repo, root, ctx):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False):
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, inputs=None, pair=None):
     saved = read_json(root / 'plan.json')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
-    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original)
+    if not historical or aggregate or writing or original and original != root:
+        inputs = pair = None
+    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original, inputs=inputs, pair=pair)
     require(record['plan']['mode'] != 'skip', '跳过的轮次不得推进 clear')
     reviewers, boundary = boundary_input(repo, root, ctx)
     reports = root / 'reports'

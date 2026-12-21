@@ -122,7 +122,7 @@ def active(repo, data):
     return path, state
 
 
-def authorize(repo, data, review, left, head, saved=None):
+def authorize(repo, data, review, left, head, saved=None, *, shared=None):
     if saved is None:
         attempt = active(repo, data)
         snap = attempt[1]['review_snapshot'] if attempt else None
@@ -138,7 +138,7 @@ def authorize(repo, data, review, left, head, saved=None):
     actual = build_plan(repo, None, fixed, left, explicit_head=head, ref_oids=refs)
     require(actual['review'] == review, '冻结合流证据与 Git 不符')
     from .rechecks import check_frozen_parent
-    check_frozen_parent(repo, data, snap)
+    check_frozen_parent(repo, data, snap, shared=shared)
     return snap
 
 

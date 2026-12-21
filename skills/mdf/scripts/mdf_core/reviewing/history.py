@@ -1,6 +1,8 @@
 """本机已验目录定位、逐段衔接与合流验收。指针不替代实际回放。"""
-from pathlib import Path
+import os
 import re
+from copy import deepcopy
+from pathlib import Path
 
 from mdf_core.hub.envelope import snapshot
 from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
@@ -141,7 +143,56 @@ def closed_report(text):
                 and len(unresolved) == 1 and re.fullmatch(r'无|为空|0\s*项|\[\]', unresolved[0]))
 
 
-def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None):
+class ParentInputs:
+    """只配对历史合流的显式验父与该层重建。授权仍从现场另选父轮。"""
+
+    def __init__(self, repo, root, anchor, data, snap):
+        self.source = repo, root, anchor, data, snap
+        self.env = os.environ.copy()
+        self.records = {}
+        self.observations = {}
+        self.reading = False
+
+    def consume(self, repo, root, anchor, data, snap):
+        if not self.reading and self.source == (repo, root, anchor, data, snap):
+            self.reading = True
+            return self
+
+    def matches(self, root, saved):
+        # repair 链逐层使用原目录、原计划和固定 commit。无法判等时仍走原查询。
+        refs = (saved.get('head'), saved.get('left'))
+        if not all(isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', ref) for ref in refs):
+            return False
+        if self.reading:
+            return self.records.get(root) == saved
+        self.records[root] = saved
+        return True
+
+    def confirm(self, selected):
+        # 授权对实际选中的父轮重新取证。改选其他父轮时也须独立复核原锚点。
+        repo, root, anchor, data, snap = self.source
+        if selected != [anchor]:
+            verify_parent(repo, root.parent, anchor, snap['base'], data, proofs=snap['material_proofs'], frozen=snap)
+
+
+def git_input(inputs, key, query, *args, **kwargs):
+    """成对回放中，只有固定端点的同一取证调用能消费一次先前结果。"""
+    if inputs is None or inputs.env != os.environ:
+        return query(*args, **kwargs)
+    slot = query, key
+    params = args, kwargs
+    if inputs.reading:
+        prior = inputs.observations.pop(slot, None)
+        if prior and prior[0] == params:
+            return prior[1]
+    result = query(*args, **kwargs)
+    if not inputs.reading:
+        # 绑定和修复窗会向 plan 添字段，隔离两次消费。
+        inputs.observations[slot] = params, deepcopy(result)
+    return result
+
+
+def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None, inputs=None):
     from .local_context import verify_run
     from .verdicts import require_pass
     require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续',
@@ -184,11 +235,14 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
                 '合流父证据缺失')
         parent_anchor = initial.get('parent')
         frozen = proofs if proofs is not None else snap.get('material_proofs')
+        pair = None
         if parent_anchor:
-            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap)
+            if isinstance(parent_anchor, dict) and 'replaced' not in parent_anchor and not parent_anchor.get('rechecks') and frozen == snap['material_proofs']:
+                pair = ParentInputs(repo, root, parent_anchor, data, snap)
+            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap, inputs=pair)
         else:
             require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
-        record, report = verify_run(repo, last, historical=True, aggregate=False)
+        record, report = verify_run(repo, last, historical=True, aggregate=False, inputs=inputs, pair=pair)
         require_pass(report)
         return record, report, verified
     from .rechecks import replay_links
@@ -204,7 +258,7 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
     request = initial['request']
     require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
     verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
-    record, report = verify_run(repo, last, historical=True, aggregate=False)
+    record, report = verify_run(repo, last, historical=True, aggregate=False, inputs=inputs)
     require_pass(report)
     links = source.get('rechecks') or []
     if links:
