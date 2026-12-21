@@ -68,7 +68,7 @@ def change(repo, case):
         elif case.endswith(("staged", "unstaged")):
             target, mode = case.split("-")
             path = {"page": page, "source": source, "lock": lock}[target]
-            path.write_text(path.read_text() + " ")
+            path.write_text(" " + path.read_text() if target == "lock" else path.read_text() + " ")
             if mode == "staged":
                 git(repo, "add", path.relative_to(repo).as_posix())
     return repo
@@ -116,6 +116,8 @@ def main(out):
         assert a == c, (case, a, c)
         if case != "exception":
             assert (code in {k[0] for k in a} if code else not a), (case, a)
+            if case.startswith("lock-"):
+                assert any(k[0] == "evidence_lock.invalid" and "未提交改动" in k[2] for k in a)
             if case == "warning":
                 assert a.total() == 1 and next(iter(a))[-1] == "warning"
             if case == "remove":
