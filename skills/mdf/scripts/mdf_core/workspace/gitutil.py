@@ -21,7 +21,7 @@ _FIXED_READ = re.compile(
     rf"|show {_OID}:(?:\.mdf/(?:modules|manifest)\.yaml|AGENTS\.md|changes/[^ ]+/delivery\.json)"
     rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)AGENTS\.md)"
     rf"|rev-list --no-merges {_OID} \^{_OID}"
-    rf"|rev-list (?:--merges --reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
+    rf"|rev-list (?:--reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
     rf"|merge-base --is-ancestor {_OID} {_OID})"
 )
 
