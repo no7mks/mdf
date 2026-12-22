@@ -2,7 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 
-from mdf_test_support import copy_repo_template, git, mdf, payload, write_release_objectives, write_work_objectives
+from mdf_test_support import git, mdf, payload, write_release_objectives, write_work_objectives
 from support_delivery import commit, start_repo, write_changelog_release
 
 
@@ -43,17 +43,13 @@ class Platform:
         return pull['merge_commit']
 
 
-def _pull_base(tmp_path, *, origin):
-    repo, _ = start_repo(tmp_path)
+def prepare(python_exe, tmp_path, monkeypatch, kind='hotfix', *, hotfix_name=None):
+    repo, remote = start_repo(tmp_path)
     manifest = repo / '.mdf/manifest.yaml'
     manifest.write_text(manifest.read_text() + '\ncloseout:\n  mode: pr\n  provider: github\n')
     commit(repo)
     git(repo, 'branch', '-f', 'develop', 'master')
     git(repo, 'push', 'origin', 'master', 'develop')
-
-
-def prepare(python_exe, tmp_path, monkeypatch, kind='hotfix', *, hotfix_name=None):
-    repo, remote = copy_repo_template(tmp_path, _pull_base, origin=True)
     platform = Platform()
     platform.repo, platform.remote = repo, remote
     from mdf_core.lifecycle import pull_finish
