@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from mdf_test_support import (
-    BUG_NAME, git, mdf, payload, replace, seed_verify_branch, write_release_objectives, write_unreleased_change,
+    BUG_NAME, copy_repo_template, git, mdf, payload, replace, seed_verify_branch, write_release_objectives, write_unreleased_change,
 )
 from support_delivery import commit, start_repo
 from support_github_flow import github_flow_repo
@@ -53,9 +53,9 @@ def write_release_notes_material(work, version):
     path.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def prepared_release(python_exe, tmp_path, monkeypatch, *, github=True, pr=False, consolidate=True):
-    repo, remote = (github_flow_repo(tmp_path, origin=True, pr=pr, previous_release=True) if github
-                    else start_repo(tmp_path, previous_release=True))
+def _release_base(tmp_path, *, origin, github, pr):
+    repo, _ = (github_flow_repo(tmp_path, origin=origin, pr=pr, previous_release=True) if github
+               else start_repo(tmp_path, previous_release=True))
     if pr and not github:
         manifest = repo / ".mdf/manifest.yaml"
         manifest.write_text(manifest.read_text() + "\ncloseout:\n  mode: pr\n  provider: github\n")
@@ -65,6 +65,10 @@ def prepared_release(python_exe, tmp_path, monkeypatch, *, github=True, pr=False
     if not github:
         git(repo, "branch", "-f", "develop", "master")
     git(repo, "push", "origin", "--all")
+
+
+def prepared_release(python_exe, tmp_path, monkeypatch, *, github=True, pr=False, consolidate=True):
+    repo, remote = copy_repo_template(tmp_path, _release_base, origin=True, github=github, pr=pr)
     platform = Platform()
     platform.repo, platform.remote = repo, remote
     from mdf_core.lifecycle import pull_finish
