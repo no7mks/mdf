@@ -6,7 +6,7 @@ from mdf_test_support import mdf, payload
 from support_delivery import commit
 from support_hub import hub, sha
 from support_review import passing
-from test_hub_review_receipts import error, multi_boundary, submit_raw
+from test_hub_review_receipts import error, multi_boundary, paged_boundary, submit_raw
 from test_incremental_plan import started
 from test_review_integration import incoming, integrate, prepare, respond
 from test_review_packets import answer, boundary, make_run, read, save, stage
@@ -195,7 +195,7 @@ def test_shared_cli_paths_and_report_roots(python_exe, tmp_path):
                         "--head", sha(repo), "--run-dir", str(run)))
     assert err["error"] == "invalid_review_report" and err["details"]["path"] == "$.packet_sha256"
 
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "record")
+    repo, task, packet, body, run, pages = paged_boundary(python_exe, tmp_path / "record")
     save(run / "reports/boundary-1.json", dict(body["pages"][0], page_index=2))
     save(run / "reports/boundary-2.json", body["pages"][1])
     err = cli_error(mdf(python_exe, "review-record", "--repo", str(repo), "--against", read(run / "plan.json")["left"],
