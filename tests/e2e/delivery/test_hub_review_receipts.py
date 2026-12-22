@@ -12,11 +12,12 @@ import pytest
 
 from mdf_core.hub.store import digest, encode, hub_root, transaction
 from mdf_core.lifecycle.delivery_state import digest as stamp
-from mdf_test_support import mdf, payload
-from support_delivery import local_repo
-from support_hub import auth, envelope_of, hub, ids, invoke, report, replicated, route, take
+from mdf_core.lifecycle.roster import freeze_roster
+from mdf_test_support import git, mdf, payload
+from support_delivery import commit, local_repo
+from support_hub import auth, envelope_of, hub, ids, invoke, report, replicated, route, sha, take
 from test_review_integration import incoming, integrate, prepare, respond
-from test_review_packets import answer, boundary, make_run, read, save, stage
+from test_review_packets import answer, boundary, read, save, stage
 
 
 def error(result):
@@ -74,20 +75,79 @@ def dirty_slot(tmp_path):
     return repo, task, packet, answer(packet)
 
 
+def _review_repo(tmp_path, *, reviewers, strategy, files):
+    repo = local_repo(tmp_path)
+    git(repo, "checkout", "-b", "feature/service-health")
+    root = repo / "changes/unreleased/service-health"
+    root.mkdir(parents=True, exist_ok=True)
+    roster = freeze_roster("feature")
+    roster.update(reviewers=reviewers, review_strategy=strategy)
+    ledger = dict(branch="feature/service-health", slug="service-health", roster=roster, start_commit=sha(repo))
+    (root / "delivery.json").write_text(json.dumps(ledger))
+    for rel, text in files.items():
+        (repo / rel).write_text(text)
+    commit(repo)
+    return repo
+
+
+def _page_receipt(packet, evidence, *, page_index=None):
+    row = boundary(packet)
+    for check in row["checks"]:
+        check["evidence"] = evidence
+    if page_index is not None:
+        row["page_index"] = page_index
+    return row
+
+
 def single_boundary(python_exe, tmp_path):
-    repo, run = make_run(python_exe, tmp_path)
-    save(run / "reports/r1.json", answer(read(run / "shard-r1.json"), True))
-    save(run / "reports/r2.json", answer(read(run / "shard-r2.json")))
-    assert payload(stage(python_exe, repo, run))["result"]["boundary_required"]
+    repo = _review_repo(tmp_path, reviewers=1, strategy="replicate", files={"src/review.py": "changed = True\n"})
+    run = tmp_path / "run"
+    payload(mdf(python_exe, "review-packet", "--repo", str(repo), "--output-dir", str(run)))
+    row = answer(read(run / "shard-r1.json"))
+    row["handoff_digest"]["boundary_hints"] = ["src/review.py:1"]
+    save(run / "reports/r1.json", row)
+    staged = payload(stage(python_exe, repo, run))["result"]
+    assert staged["boundary_required"] and staged["pages"] == 1
     saved = read(run / "plan.json")
     path = tmp_path / "dispatch.json"
     save(path, dict(delivery_slug="service-health", round="first", instructions="边界", run_dir=str(run),
                     **{k: saved[k] for k in ("left", "head", "snapshot_digest", "plan_sha256")}))
-    task = hub(repo, "dispatch", "--kind", "code-review-boundary", "--slot", "reviewer-3", "--external", "all",
+    task = hub(repo, "dispatch", "--kind", "code-review-boundary", "--slot", "reviewer-2", "--external", "all",
                "--payload-file", path)["task"]
     hub(repo, "claim", "--worker-id", "bound", "--role", "reviewer")
     packet = read(run / "boundary-packet.json")
-    return repo, dict(task, worker_id="bound"), packet, boundary(packet), run
+    return repo, dict(task, worker_id="bound"), packet, _page_receipt(packet, "src/review.py:1"), run
+
+
+def paged_boundary(python_exe, tmp_path):
+    """单轮双槽真实分页，仍经真实 review-packet、stage 与 Hub 生成多页边界授权。"""
+    repo = _review_repo(tmp_path, reviewers=2, strategy="partition",
+                        files={"src/a.py": "a = 1\n", "src/b.py": "b = 2\n"})
+    run = tmp_path / "run"
+    payload(mdf(python_exe, "review-packet", "--repo", str(repo), "--output-dir", str(run)))
+    for file in sorted(run.glob("shard-*.json")):
+        pkt = read(file)
+        row = answer(pkt)
+        target = pkt["paths"][0]
+        for name in row["handoff_digest"]:
+            row["handoff_digest"][name] = [f"{target}:1 " + "\x01" * 220 for _ in range(20)]
+        save(run / "reports" / (row["id"] + ".json"), row)
+    size = payload(stage(python_exe, repo, run))["result"]["pages"]
+    assert size >= 2
+    saved = read(run / "plan.json")
+    path = tmp_path / "dispatch.json"
+    save(path, dict(delivery_slug="service-health", round="paged", instructions="逐页核对", run_dir=str(run),
+                    **{k: saved[k] for k in ("left", "head", "snapshot_digest", "plan_sha256")}))
+    slot = "reviewer-" + str(len(saved["plan"]["slots"]) + 1)
+    task = hub(repo, "dispatch", "--kind", "code-review-boundary", "--slot", slot, "--external", "all",
+               "--payload-file", path)["task"]
+    hub(repo, "claim", "--worker-id", "pages", "--role", "reviewer")
+    rows, pages = [], []
+    for i in range(1, size + 1):
+        page = read(run / f"boundary-{i}.json")
+        pages.append(page)
+        rows.append(_page_receipt(page, "src/a.py:1", page_index=i))
+    return repo, dict(task, worker_id="pages"), read(run / "boundary-packet.json"), {"pages": rows}, run, pages
 
 
 def multi_boundary(python_exe, tmp_path, *, changed=101):
@@ -218,7 +278,11 @@ def test_four_forms_reject_then_repair(python_exe, tmp_path, staging):
     succeed(repo, task, row, staging=staging)
     hub(repo, "release", *ids(task))
 
-    repo, task, packet, body, run, _ = multi_boundary(python_exe, tmp_path / "multi")
+    # staging=True 保留原始跨流程多页边界正例（incremental-integration + previous_findings + release）。
+    if staging:
+        repo, task, packet, body, run, _ = multi_boundary(python_exe, tmp_path / "multi", changed=30)
+    else:
+        repo, task, packet, body, run, _ = paged_boundary(python_exe, tmp_path / "multi")
     bad = json.loads(json.dumps(body))
     bad["pages"][1].pop("packet_sha256")
     reject(repo, task, bad, "$.pages[1].packet_sha256", staging=staging)
@@ -343,7 +407,7 @@ class BoundaryAttempt:
             assert self.good["checks"] and self.good["findings"] == []
             assert self.packet["total_pages"] == 1
         else:
-            self.repo, self.task, self.packet, self.good, self.run, self.pages = multi_boundary(python_exe, self.root)
+            self.repo, self.task, self.packet, self.good, self.run, self.pages = paged_boundary(python_exe, self.root)
             assert len(self.good["pages"]) == len(self.pages) == self.packet["total_pages"] >= 2
         self.directory = hub_root(self.repo) / "tasks" / self.task["task_id"]
         self.original = encode([self.good, self.packet, self.pages])
@@ -417,8 +481,10 @@ def swap_pages(body, attempt):
 
 def omit_priority(body, attempt):
     assigned = attempt.pages[1]["assigned_previous_findings"]
-    path = assigned[0]["path"] if assigned else "tool.py"
-    body["pages"][1]["findings"] = [dict(id="r2-boundary-f1", path=path, line=1, trigger="t", impact="i", evidence=path + ":1")]
+    path = assigned[0]["path"] if assigned else "src/a.py"
+    rnd = attempt.pages[1]["round_number"]
+    body["pages"][1]["findings"] = [dict(id=f"r{rnd}-boundary-f1", path=path, line=1, trigger="t", impact="i",
+                                         evidence=path + ":1")]
 
 
 def receipt(label, mutate, path, reason):
@@ -482,7 +548,7 @@ def test_boundary_receipt_reject(request, python_exe, worker_id, tmp_path_factor
 
 
 def test_boundary_release_missing_reports(python_exe, tmp_path):
-    repo, task, _, body, _, _ = multi_boundary(python_exe, tmp_path)
+    repo, task, _, body, _, _ = paged_boundary(python_exe, tmp_path)
     payload(submit_raw(repo, task, json.dumps(body)))
     assert invoke(repo, "release", *ids(task)).returncode
 
@@ -496,8 +562,8 @@ def test_boundary_release_missing_reports(python_exe, tmp_path):
     for label in labels
 ])
 def test_boundary_input_guard(python_exe, tmp_path, label, code):
-    # 保留 handoff 引用的全部 30 个路径，仍由真实 stage 生成多页。
-    repo, task, _, body, run, _ = multi_boundary(python_exe, tmp_path, changed=30)
+    # 每项保留独立 tmp_path 现场与独立目录破坏，仍由真实 stage 生成多页边界授权。
+    repo, task, _, body, run, _ = paged_boundary(python_exe, tmp_path)
     first, second, index = run / "boundary-1.json", run / "boundary-2.json", run / "boundary-packet.json"
     match label:
         case "symlink" | "indexlink":
@@ -546,7 +612,7 @@ def test_boundary_input_guard(python_exe, tmp_path, label, code):
 
 
 def test_pages_sha256_index_and_dirty_guards(python_exe, tmp_path):
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "digest")
+    repo, task, packet, body, run, pages = paged_boundary(python_exe, tmp_path / "digest")
     stamps = packet["pages"]
 
     def to_digest(payload):
@@ -558,7 +624,7 @@ def test_pages_sha256_index_and_dirty_guards(python_exe, tmp_path):
 
     rewrite_payload(repo, task, to_digest)
     payload(submit_raw(repo, task, json.dumps(body)))
-    repo, task, packet, body, run, pages = multi_boundary(python_exe, tmp_path / "digestbad")
+    repo, task, packet, body, run, pages = paged_boundary(python_exe, tmp_path / "digestbad")
     stamps = packet["pages"]
 
     def bad_digest(payload):
