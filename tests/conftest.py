@@ -82,3 +82,36 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if (any(stats.get(key) for key in ("skipped", "xfailed", "xpassed"))
             and exitstatus == pytest.ExitCode.OK):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_xdist_auto_num_workers(config):
+    """只调整 auto。保留 xdist 的 CPU 探测、显式覆盖和非实测平台的原上限。"""
+    workers = yield
+    if config.option.numprocesses != "auto" or os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS"):
+        return workers
+    import resource
+    import subprocess
+
+    cap = 4
+    try:
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            values = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.activecpu", "hw.memsize"], timeout=2)
+            active, memory = map(int, values.split())
+            cap = min(active, memory // (2 * 1024**3))
+        elif sys.platform == "linux":
+            quota = Path("/sys/fs/cgroup/cpu.max")
+            if quota.is_file():
+                limit, period = quota.read_text().split()
+                if limit != "max":
+                    cap = min(cap, int(limit) // int(period))
+            memory = Path("/sys/fs/cgroup/memory.max")
+            if memory.is_file() and (limit := memory.read_text().strip()) != "max":
+                cap = min(cap, int(limit) // (2 * 1024**3))
+        for key, reserve in [(resource.RLIMIT_NOFILE, 32), (resource.RLIMIT_NPROC, 16)]:
+            limit = resource.getrlimit(key)[0]
+            if limit != resource.RLIM_INFINITY:
+                cap = min(cap, limit // reserve)
+    except (OSError, ValueError, subprocess.SubprocessError, ZeroDivisionError):
+        cap = min(cap, 4)
+    return max(1, min(workers, cap))

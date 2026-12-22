@@ -52,8 +52,10 @@
 
 ## 入口
 
-在仓库根执行；pytest 默认 `-n auto --maxprocesses=4 --dist worksteal` 并行。
-并发上限为 4，减少大量 Git 子进程并发时的资源竞争；如需提高，须同时指定 `-n N --maxprocesses=N`。
+在仓库根执行；pytest 默认 `-n auto --maxprocesses=10 --dist worksteal` 并行。
+macOS arm64 默认最多 10 个 worker，其他平台或资源未知时最多 4 个。
+auto 还按可用 CPU、内存、进程及文件描述符限制下调，Linux 读取 cgroup v2 的配额。
+手动提高上限须同时指定 `-n N --maxprocesses=N`。
 用时为本机并行实测。
 
 | 入口 | 命令 | 预算 | 实测 | 何时跑 |
