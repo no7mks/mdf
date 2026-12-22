@@ -145,7 +145,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
                 with observed.reading():
                     parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs, frozen=snap)
                 extra = dict(previous=prior, prior_plan=parent['plan'], history_verified=verified)
-                if observed.nodes and 'replaced' not in anchor:
+                if observed.nodes:
                     extra['observed'] = observed
             else:
                 require(root.name not in ('repair', 'next'), '缺少必需父轮')

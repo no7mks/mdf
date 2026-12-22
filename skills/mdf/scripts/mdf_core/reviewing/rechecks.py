@@ -340,7 +340,7 @@ def _merge_proofs(prior, extra):
     return rows
 
 
-def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None):
+def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
     pred = predecessor(repo, data, base)
@@ -355,10 +355,15 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
             checksum, last, _ = receipt_digest(Path(pred['root']))
             require(str(last) == pred['last'] and checksum == pred['receipts_sha256'], '重建前派发记录不符')
             parent_anchor = initial.get('parent')
+            # 外层重选须验被替换轮的分片原件。回放该轮自身时只沿原父继续。
+            check_replaced = replaced is not None and replaced != parent_anchor
+            if check_replaced:
+                verify_parent(repo, last, pred, base, data, proofs=frozen, frozen=frozen_snapshot)
+                selected.append(pred)
             if parent_anchor:
                 verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap)
                 # 被替换轮回放时，实际复核的是它原来的父轮。
-                if selected is not None:
+                if selected is not None and not check_replaced:
                     selected.append(parent_anchor)
             pointer = instance_pointer(repo, data)
             if pointer and snap['review_rechecks']:
@@ -398,8 +403,9 @@ def check_frozen_parent(repo, data, snap, *, anchor=None):
     for item in snap.get('material_proofs') or []:
         path = proof_path(repo, data, item['head'])
         require(path.is_file() and digest(read_json(path)) == item['sha256'], '合流父证据已变化或丢失')
-    selected = [] if anchor and 'replaced' not in anchor else None
-    current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected)
+    selected = [] if anchor else None
+    replaced = anchor if anchor and 'replaced' in anchor else None
+    current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected, replaced=replaced)
     if selected is not None and selected != [anchor]:
         from .history import Evaluation, verify_parent
         with Evaluation().reading(independent=True):

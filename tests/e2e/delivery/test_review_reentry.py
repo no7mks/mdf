@@ -100,7 +100,7 @@ def test_multiline_manual_baseline(python_exe, tmp_path):
 
 
 @pytest.mark.parametrize('progress', ['none', 'partial', 'boundary', 'complete', 'verified'])
-def test_superseded_retry(python_exe, tmp_path, progress):
+def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
     exe = python_exe
     other, repo, full = prepare(exe, tmp_path, 1)
     incoming(other, 26, 1)
@@ -124,7 +124,33 @@ def test_superseded_retry(python_exe, tmp_path, progress):
     replacement, opts = integrate(exe, repo, tmp_path)
     assert replacement['base'] == plan['base']
     run = old / 'next'
-    payload(packet(exe, repo, run, *opts))
+    if progress == 'none':
+        from mdf_core.reviewing import superseded
+        state = target_integration.state_path(repo, 'feature/service-health')
+        pending = state.read_bytes()
+        shard = old / 'shard-r1.json'
+        original = shard.read_bytes()
+        recover = superseded.recover
+        injected = False
+
+        def corrupt(*args, **kwargs):
+            nonlocal injected
+            result = recover(*args, **kwargs)
+            if not injected:
+                shard.write_text('{}')
+                injected = True
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(superseded, 'recover', corrupt)
+            denied = packet(exe, repo, run, *opts)
+        assert injected and denied.returncode and '分片输入被修改' in denied.stderr
+        assert not run.exists() and state.read_bytes() == pending
+        shard.write_bytes(original)
+        first = payload(packet(exe, repo, run, *opts))
+        assert payload(packet(exe, repo, run, *opts)) == first
+    else:
+        payload(packet(exe, repo, run, *opts))
     assigned = read(run / 'plan.json')['plan']['assigned_previous_findings']
     assert [f['id'] for items in assigned.values() for f in items] == ([] if progress == 'none' else ['r2-r1-f1'])
     finish_pages(exe, repo, run)

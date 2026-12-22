@@ -103,7 +103,10 @@ def test_history_rechecks_receipts_and_git_before_binding(python_exe, tmp_path, 
         assert injections and denied.returncode
         error = json.loads(denied.stderr)
         assert error['error'] == 'invalid_review_report'
-        assert ('合流父证据已变化或丢失' if mode in ('proof', 'moved') else '完整交付指针已失效') in error['message']
+        if mode == 'multiple':
+            assert any(text in error['message'] for text in ('完整交付指针已失效', '审查计划或快照漂移'))
+        else:
+            assert ('合流父证据已变化或丢失' if mode in ('proof', 'moved') else '完整交付指针已失效') in error['message']
         assert not nxt.exists() and state.read_bytes() == pending
         if mode == 'moved':
             assert alternate in rebuilt and full in rebuilt[rebuilt.index(alternate) + 1:]
