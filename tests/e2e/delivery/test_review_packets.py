@@ -457,3 +457,105 @@ def test_against_cannot_be_replaced_in_next(python_exe, tmp_path):
     save(followup / 'reports/r1.json', answer(read(followup / 'shard-r1.json')))
     assert not payload(stage(python_exe, repo, followup))['result']['boundary_required']
     assert load(repo, 'code_review') == tip
+
+
+@pytest.mark.parametrize('depth', [0, 1, 3])
+def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
+    import os
+    from mdf_core.reviewing import local_context, planning
+    from support_review import new_id
+
+    repo, run = make_run(python_exe, tmp_path)
+    layer = run
+    for index in range(depth + 1):
+        for file in layer.glob('shard-*.json'):
+            packet = read(file)
+            row = answer(packet)
+            key = packet['slot']['slot_id']
+            if index < depth and key == 'r1':
+                row['findings'].append(dict(id=new_id(packet), priority=2, line=1, path='src/file00.py',
+                                            trigger='输入', impact='越界', evidence='src/file00.py:1'))
+            save(layer / f'reports/{key}.json', row)
+        assert not payload(stage(python_exe, repo, layer))['result']['boundary_required']
+        if index < depth:
+            adjudicate(python_exe, repo, layer)
+            tip = sha(repo)
+            (repo / 'src/file00.py').write_text(f'fixed = {index}\n')
+            commit(repo)
+            layer /= 'repair'
+            payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(layer),
+                        '--against', tip, '--single-incremental'))
+
+    if depth == 3:
+        closing = local_context.closing_only
+        receipt = run / 'reports/r1.json'
+        raw = receipt.read_bytes()
+        stamp = receipt.stat()
+
+        attrs = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'info/attributes').stdout.strip())
+        attrs.parent.mkdir(exist_ok=True)
+        first = read(run / 'plan.json')['head']
+        oid = git(repo, 'rev-parse', first + ':src/file00.py').stdout.strip()
+        blob = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', f'objects/{oid[:2]}/{oid[2:]}').stdout.strip())
+        hidden = blob.with_suffix('.hidden')
+        assert not attrs.exists() and blob.is_file()
+        read_text = Path.read_text
+
+        def check_access(path, *args, **kwargs):
+            if path == receipt:
+                raise PermissionError(path)
+            return read_text(path, *args, **kwargs)
+
+        for mode in ('receipt', 'permission', 'mtime', 'attributes', 'missing'):
+            changed = []
+
+            def change_after_parent(*args):
+                result = closing(*args)
+                if args[1] == read(layer.parent / 'plan.json')['head']:
+                    changed.append(mode)
+                    if mode == 'receipt':
+                        save(receipt, dict(read(receipt), packet_sha256='wrong'))
+                    elif mode == 'permission':
+                        patch.setattr(Path, 'read_text', check_access)
+                    elif mode == 'mtime':
+                        os.utime(receipt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+                    elif mode == 'attributes':
+                        attrs.write_text('src/file01.py -diff\n')
+                    else:
+                        blob.rename(hidden)
+                return result
+
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(local_context, 'closing_only', change_after_parent)
+                    denied = record(python_exe, repo, run)
+                    assert changed == [mode] and denied.returncode and 'Traceback' not in denied.stderr, (mode, denied)
+                    if mode == 'permission':
+                        assert '无法读取记录: r1.json' in denied.stderr
+                    assert not load(repo, 'code_review')
+            finally:
+                if hidden.exists():
+                    hidden.rename(blob)
+                attrs.unlink(missing_ok=True)
+                receipt.write_bytes(raw)
+                os.utime(receipt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    visits = []
+    verify = local_context.verify_run
+
+    def visit(repo, root, **kwargs):
+        visits.append(root)
+        return verify(repo, root, **kwargs)
+
+    monkeypatch.setattr(local_context, 'verify_run', visit)
+    plans = []
+    plan = planning.plan_review
+
+    def count(*args, **kwargs):
+        plans.append(args[0])
+        return plan(*args, **kwargs)
+
+    monkeypatch.setattr(planning, 'plan_review', count)
+    assert payload(record(python_exe, repo, run))['result']['recorded']
+    assert visits == [run.joinpath(*(['repair'] * i)) for i in range(depth + 1)]
+    assert len(plans) == depth + 1

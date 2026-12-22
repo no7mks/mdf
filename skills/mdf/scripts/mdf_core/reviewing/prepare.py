@@ -80,7 +80,7 @@ def options(args):
 def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None, observed=None,
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
-          bound_plan=None, repair=False):
+          bound_plan=None, repair=False, planned=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
@@ -156,7 +156,7 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
                     review_snapshot=snap, history_verified=history_verified,
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
-                    selected=selected, repair=repair)
+                    selected=selected, repair=repair, planned=planned)
     plan = review['review_plan']
     if recovery:
         evidence['recovery'] = recovery
