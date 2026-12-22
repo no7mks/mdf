@@ -1,4 +1,6 @@
 """将调用方的固定范围、Git 数据与执行计划绑定为一份可重算的审查输入。"""
+from copy import deepcopy
+
 from mdf_core.lifecycle.delivery_state import digest
 from .boundaries import graph
 from .capacity import exact_moves, measure_changes
@@ -18,7 +20,7 @@ def pointers(slot, config, files, contracts):
 
 def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=False, dirty=False, required=False,
            frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False,
-           selected=None, repair=False):
+           selected=None, repair=False, planned=None):
     changed = changed_paths(repo, left, head, dirty)
     contracts = sorted(p for p in changed if any(m.contract(p) for m in config.modules.values()))
     selected_paths = sorted(set(selected)) if selected is not None else (
@@ -28,6 +30,15 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
         added = added_paths(repo, left, head, config, changed, selected_paths, contracts, previous)
     paths = sorted(set(selected_paths) | set(added))
     rows, patches, files = measure_changes(repo, left, head, set(paths) | set(contracts), dirty)
+    # 只复用普通历史层的纯计算。diff、属性、树项和补审范围必须先重新取证。
+    if planned is not None and frozen is None and not review_snapshot:
+        inputs = (config, tuple(config.modules), digest([left, head, rules, roster, single, waive, dirty, required,
+                  previous, rules_changed, prior_plan['round_number'] if prior_plan else None,
+                  contracts, selected_paths, added, rows, files]))
+        if planned.get('inputs') == inputs:
+            return materialize(repo, deepcopy(planned['plan']), paths, rows, patches, contracts, added)
+    else:
+        planned = None
     evidence = frozen or {}
     required = bool(required or dirty or contracts or old_findings(previous) or rules_changed or
                     evidence.get('action') == 'focused' or any(evidence.get('interaction', {}).values()))
@@ -104,8 +115,14 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     from .context import rules_fingerprint
     plan['rules_sha256'] = rules_fingerprint(rules)
     plan['plan_sha256'] = digest(plan)
+    if planned is not None:
+        planned.update(inputs=inputs, plan=deepcopy(plan))
+    return materialize(repo, plan, paths, rows, patches, contracts, added)
+
+
+def materialize(repo, plan, paths, rows, patches, contracts, added):
     result = dict(paths=paths, diff=''.join(patches[p] for p in paths), contract_diffs={p: patches[p] for p in contracts},
                   review_plan=plan, numstat=[{k: rows[p][k] for k in ('path', 'added', 'deleted')} for p in paths])
     if added:
-        result.update(repair_added=added, repair_lines=change_index(repo, left, head, rows, patches))
+        result.update(repair_added=added, repair_lines=change_index(repo, plan['left'], plan['head'], rows, patches))
     return result

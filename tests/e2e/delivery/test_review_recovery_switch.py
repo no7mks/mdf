@@ -126,7 +126,7 @@ def test_switch_bound_repair(python_exe, tmp_path, monkeypatch, nested):
 
 
 @pytest.mark.parametrize('nested', [False, True])
-def test_new_authorization_after_switch(python_exe, tmp_path, nested):
+def test_new_authorization_after_switch(python_exe, tmp_path, nested, monkeypatch):
     exe = python_exe
     repo, run, ledger, archive, before, events, _, head, _ = switch_bound_repair(exe, tmp_path, nested)
     parent = run
@@ -206,6 +206,26 @@ def test_new_authorization_after_switch(python_exe, tmp_path, nested):
     denied = packet(exe, repo, child, '--stage', 'boundary')
     assert denied.returncode and '补审绑定变化' in denied.stderr
     path.write_bytes(raw)
+    if not nested:
+        import os
+        from mdf_core.reviewing import local_context
+        closing = local_context.closing_only
+        old_plan = archive / 'plan.json'
+        stamp = old_plan.stat()
+        unchanged = events.read_bytes()
+
+        def touch_archive(*args):
+            result = closing(*args)
+            if args[1] == left:
+                os.utime(old_plan, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(local_context, 'closing_only', touch_archive)
+            denied = record(exe, repo, run)
+        assert denied.returncode and '旧包或停止依据发生变化' in denied.stderr
+        assert events.read_bytes() == unchanged
+        os.utime(old_plan, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     assert payload(record(exe, repo, run))['result']['recorded']
     freeze_parent(repo, read(ledger / 'delivery.json'), sha(repo))
     (repo / A).write_text('next\n')

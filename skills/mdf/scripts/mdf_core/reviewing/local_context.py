@@ -101,7 +101,31 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None):
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None):
+    layer = _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix)
+    pending = []
+    prepared = next(layer)
+    while prepared is None:
+        pending.append((root, layer))
+        root = root.parent
+        saved = saved_layer(root)
+        layer = _prepare_layer(repo, root, saved['request'], None, saved, True, None, None, prefix)
+        prepared = next(layer)
+    # 每次读取仍从子到父，复核从父到子。只有调用方可为目标层写汇总。
+    while pending:
+        parent = verify_prepared(repo, root, *prepared, historical=True)
+        root, layer = pending.pop()
+        prepared = layer.send(parent)
+    return prepared
+
+
+def saved_layer(root):
+    saved = read_json(root / 'plan.json')
+    require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
+    return saved
+
+
+def _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix):
     # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
     original = original or root
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
@@ -172,6 +196,9 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             elif prior_repair is not None:
                 parent, prior = prior_repair
                 require(historical and root.name == 'repair' and parent_saved == parent, '修复父轮已变化')
+            elif prefix is not None and root.parent in prefix and root.name == 'repair':
+                # 保留从子到父的读取和首错顺序，等父层复核完再继续。
+                parent, prior = yield None
             else:
                 parent, prior = verify_run(repo, root.parent, historical=True, original=original.parent)
             if root.name == 'repair':
@@ -195,6 +222,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
                     anchor=anchor, bound_plan=saved['plan'] if saved else None,
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None,
+                    planned=prefix.setdefault(root, {}) if prefix is not None and historical else None,
                     repair=bool(delivery and original.name == 'repair'))
         if root.name == 'repair':
             ctx['repair_parent'] = parent
@@ -265,7 +293,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             require(set(root.glob('shard-*.json')) == {root / f'shard-{key}.json' for key in ctx['packets']}, '分片集合不符')
         if record['review_snapshot'] and not historical:
             attempt.check_binding(repo, root, record)
-    return ctx, record
+    yield ctx, record
 
 
 def receipt(root, key, packet):
@@ -292,10 +320,9 @@ def boundary_input(repo, root, ctx):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False):
-    saved = read_json(root / 'plan.json')
-    require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
-    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original)
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None):
+    saved = saved_layer(root)
+    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original, prefix=prefix)
     return verify_prepared(repo, root, ctx, record, historical=historical, aggregate=aggregate, writing=writing)
 
 
@@ -437,7 +464,8 @@ def coverage_gate(repo, left, head, pointer, run_dir):
     data = delivery_of(repo)
     expected = last_parent(repo, data, pointer) if pointer and data else pointer
     require(saved['parent'] == expected, '完整交付父轮已变化或断链')
-    record, report = verify_run(repo, root, historical=saved['head'] != head, aggregate=not (root / 'repair').exists())
+    prefix = {}
+    record, report = verify_run(repo, root, prefix=prefix, historical=saved['head'] != head, aggregate=not (root / 'repair').exists())
     request = record['request']
     require(record['left'] == left, '左端点已变化')
     require(not request['against'] and not request['single'] and request['frozen'] is None, '局部审查不得推进 clear')
@@ -449,7 +477,7 @@ def coverage_gate(repo, left, head, pointer, run_dir):
         root = root / 'repair'
         tip = read_json(root / 'plan.json')['head']
         require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
-        repair, result = verify_run(repo, root, historical=tip != head, aggregate=not (root / 'repair').exists())
+        repair, result = verify_run(repo, root, prefix=prefix, historical=tip != head, aggregate=not (root / 'repair').exists())
         require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
         record, report = repair, result
     require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
