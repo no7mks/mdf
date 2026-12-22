@@ -277,6 +277,7 @@ close-out 核对：
   - 将整目录只读保全移出原位，保留原件字节与 mtime。
   - 在同一直接父轮按当前契约重跑
     `review-packet --against P --single-incremental --output-dir <直接父目录>/repair`。
+  - 旧归档中已报出的新问题由主 Agent 纳入人工复核线索，不继承旧 `resolved` / `pass` 结论。
 - 对仍留在原位的旧窄包直接验收或同参重试时，Core 报计划不匹配，不改写原件。
 
 显式 against 使用独立目录，勿占用正式交付的 next。即使端点和路径相同且尚无回执，也不能把独立派发包改成正式轮。
