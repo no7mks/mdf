@@ -1,4 +1,5 @@
 """静态边界图、动态 handoff 义务与按边分页。"""
+from copy import deepcopy
 from sys import maxsize
 
 from mdf_core.lifecycle.delivery_state import digest
@@ -55,7 +56,7 @@ def obligations(plan, reviewers):
     return edges
 
 
-def pages(ctx, reviewers, submission=None):
+def pages(ctx, reviewers, submission=None, *, checked=None):
     plan = ctx['review_plan']
     edges = obligations(plan, reviewers)
     assigned = sorted(plan['assigned_previous_findings']['boundary'], key=lambda f: f['id'])
@@ -70,8 +71,32 @@ def pages(ctx, reviewers, submission=None):
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])
     digests = {r['slot_id']: r['handoff_digest'] for r in reviewers}
     base.update(plan_sha256=plan.get('plan_sha256'), submission_sha256=submission or digest(reviewers))
-    items = edges + assigned
-    bound = len(items)
+    from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
+    reserve = ctx.get('hub_overhead', {}).get('boundary', HUB_WRAPPER_BYTES if submission else 0)
+    if not submission:
+        from .prompts import boundary_prompt
+        reserve = len(boundary_prompt(plan['round_number'], 1).encode())
+    limit = MAX_BOUNDARY_BYTES - reserve
+
+    # 首个新 ID 固定为 1。后页合并条目时按聚合列表的最大长度预留起号，单项不可拆，CI 派发时用实际起号复核。
+    later = limit if submission else MAX_BOUNDARY_BYTES - len(boundary_prompt(plan['round_number'], maxsize + 1).encode())
+
+    if checked is not None:
+        # base 包含本次重读的协议、回执摘要和交卷时间摘要。
+        inputs = digest([base, edges, assigned, plan['parent_adjudications']['boundary'], ctx['contract_diffs'],
+                         limit, later, MAX_BOUNDARY_BYTES, bool(submission)])
+        prior = checked.get('pages')
+        if prior and prior[0] == inputs:
+            return deepcopy(prior[1])
+    batches = _paginate(ctx, edges, assigned, base, digests, limit, later, submission)
+    if checked is not None:
+        checked['pages'] = inputs, deepcopy(batches)
+    return batches
+
+
+def _paginate(ctx, edges, assigned, base, digests, limit, later, submission):
+    plan = ctx['review_plan']
+    bound = len(edges) + len(assigned)
 
     headers = {}
 
@@ -96,16 +121,6 @@ def pages(ctx, reviewers, submission=None):
                     handoff_digest=selected if compact else digests,
                     parent_adjudications={f['id']: prior[f['id']] for f in previous if f['id'] in prior},
                     assigned_previous_findings=previous, page_index=bound, total_pages=bound)
-
-    from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
-    reserve = ctx.get('hub_overhead', {}).get('boundary', HUB_WRAPPER_BYTES if submission else 0)
-    if not submission:
-        from .prompts import boundary_prompt
-        reserve = len(boundary_prompt(plan['round_number'], 1).encode())
-    limit = MAX_BOUNDARY_BYTES - reserve
-
-    # 首个新 ID 固定为 1。后页合并条目时按聚合列表的最大长度预留起号，单项不可拆，CI 派发时用实际起号复核。
-    later = limit if submission else MAX_BOUNDARY_BYTES - len(boundary_prompt(plan['round_number'], maxsize + 1).encode())
 
     def fits(page, available):
         return serialized(dict(page, packet_sha256='0' * 64)) <= available

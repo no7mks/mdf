@@ -77,12 +77,15 @@ def test_rule_identity_and_packet_text(tmp_path, monkeypatch):
     before = rules_fingerprint(rules)
     light = fingerprint([rules, RED_LINES])
     packet = shard_packet(repo, ctx, slot)
+    checked = {}
+    assert shard_packet(repo, ctx, slot, checked=checked) == packet
     for modified in (original.replace('白盒', '静态'), original + '改动'):
         changed = deepcopy(ctx)
         changed['rules']['mdf'] = modified
         assert rules_fingerprint(changed['rules']) == before
         assert fingerprint([changed['rules'], RED_LINES]) != light
         updated = shard_packet(repo, changed, slot)
+        assert shard_packet(repo, changed, slot, checked=checked) == updated
         assert packet['packet_sha256'] != updated['packet_sha256']
         assert (serialized(updated) == serialized(packet)) == (len(modified) == len(original))
     monkeypatch.setattr(constants, 'PROTOCOL_VERSION', constants.PROTOCOL_VERSION + 1)
@@ -175,3 +178,28 @@ def test_indivisible_later_page_uses_actual_prompt_size(start):
     old[1]['evidence'] += 'x'
     with pytest.raises(MDFError, match=f"r1-boundary-f2 超限，需要 {available + 1} B，可用 {available} B"):
         enforce_page(pages(ctx, [])[1], available)
+
+
+def test_replayed_boundary_isolated_and_rechecks_contract_and_budget():
+    path = 'schemas/api.proto'
+    ctx = fixture([dict(boundary_id='edge', kind='contract_change', contract=path)], [])
+    ctx['contract_diffs'][path] = 'old'
+    checked = {}
+
+    def replay():
+        page, = pages(ctx, [], 'stamp', checked=checked)
+        return page
+
+    original = pages(ctx, [], 'stamp')
+    for _ in range(2):
+        page = replay()
+        assert page == original[0]
+        page['contracts'][path] = 'mutated'
+        page['expected_boundary_ids'].clear()
+    assert replay() == original[0]
+    ctx['contract_diffs'][path] = 'new'
+    assert replay()['contracts'][path] == 'new'
+    assert replay()['packet_sha256'] != original[0]['packet_sha256']
+    ctx['hub_overhead'] = dict(boundary=MAX_BOUNDARY_BYTES)
+    with pytest.raises(MDFError, match='超限'):
+        replay()

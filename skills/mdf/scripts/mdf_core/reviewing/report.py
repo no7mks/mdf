@@ -1,5 +1,6 @@
 """本地与 CI 共用的回执、边界证据与历史项复核。"""
 import json
+from hashlib import sha256
 import re
 from pathlib import Path
 
@@ -166,9 +167,19 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
     return {f['id'] for f in prior if f['state'] == 'reopened'}
 
 
-def validate_slot(ctx, slot, row, *, packet_only=False, path="$"):
+def check_receipt(row, rules, path, checked, key):
+    # 每个检查点都重新读取 schema。JSON 区分 true 和 1，仅成功的结构校验可复用。
+    if checked is None:
+        return check(row, rules, path=path)
+    stamp = sha256(json.dumps([rules, row]).encode()).digest()
+    if checked.get(('schema', key)) != stamp:
+        check(row, rules, path=path)
+        checked['schema', key] = stamp
+
+
+def validate_slot(ctx, slot, row, *, packet_only=False, path="$", checked=None):
     against = ctx.get('mode') == 'against'
-    check(row, schema(against, 'reviewer'), path=path)
+    check_receipt(row, schema(against, 'reviewer'), path, checked, slot['slot_id'])
     key = slot['slot_id']
     require(row['slot_id'] == key, '分片槽位不符', child(path, "slot_id"))
     require(row.get('id', key) == key, '分片槽位不符', child(path, "id") if "id" in row else path)
@@ -185,8 +196,8 @@ def validate_slot(ctx, slot, row, *, packet_only=False, path="$"):
     return findings(ctx, row, key, assigned, packet_only=packet_only, path=path)
 
 
-def validate_boundary(ctx, row, expected, assigned, *, packet_only=False, path="$"):
-    check(row, schema(ctx.get('mode') == 'against', 'boundary_review'), path=path)
+def validate_boundary(ctx, row, expected, assigned, *, packet_only=False, path="$", checked=None):
+    check_receipt(row, schema(ctx.get('mode') == 'against', 'boundary_review'), path, checked, 'boundary')
     require(row['rules_sha256'] == ctx['rules_sha256'], '边界规则不符', child(path, "rules_sha256"))
     require(row['executed'] == bool(expected or assigned), '边界执行状态不符', child(path, "executed"))
     if not expected and not assigned:
@@ -232,7 +243,7 @@ def validate_boundary(ctx, row, expected, assigned, *, packet_only=False, path="
     return findings(ctx, row, 'boundary', assigned, packet_only=packet_only, path=path)
 
 
-def receipts(ctx, reviewers, boundary):
+def receipts(ctx, reviewers, boundary, *, checked=None):
     plan = ctx['review_plan']
     slots = plan['slots']
     require(len(slots) == len(reviewers), '独立报告份数与 plan 不符')
@@ -247,11 +258,11 @@ def receipts(ctx, reviewers, boundary):
     require(sorted(set(direct + references)) == sorted(ctx['paths']), '本轮覆盖不完整')
     reopened = set()
     for index, (slot, row) in enumerate(zip(slots, reviewers)):
-        reopened.update(validate_slot(ctx, slot, row, path=f"$.reviewers[{index}]" if ctx.get('mode') != 'against'
+        reopened.update(validate_slot(ctx, slot, row, checked=checked, path=f"$.reviewers[{index}]" if ctx.get('mode') != 'against'
                                       else f"$.shard_reports[{index}]"))
     edges = obligations(plan, reviewers)
     reopened.update(validate_boundary(ctx, boundary, [e['boundary_id'] for e in edges],
-                                      plan['assigned_previous_findings']['boundary'], path="$.boundary_review"))
+                                      plan['assigned_previous_findings']['boundary'], path="$.boundary_review", checked=checked))
     if ctx.get('previous_report'):
         previous = old_findings(ctx['previous_report'])
         assigned = [f['id'] for row in [*reviewers, boundary] for f in row['previous_findings']]
