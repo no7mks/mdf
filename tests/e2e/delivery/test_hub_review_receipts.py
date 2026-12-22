@@ -90,9 +90,9 @@ def single_boundary(python_exe, tmp_path):
     return repo, dict(task, worker_id="bound"), packet, boundary(packet), run
 
 
-def multi_boundary(python_exe, tmp_path):
+def multi_boundary(python_exe, tmp_path, *, changed=101):
     other, repo, full = prepare(python_exe, tmp_path, 0, large_old=True)
-    incoming(other, 101, 0)
+    incoming(other, changed, 0)
     _, opts = integrate(python_exe, repo, tmp_path)
     run = full / "next"
     payload(mdf(python_exe, "review-packet", "--repo", str(repo), "--output-dir", str(run), *opts))
@@ -313,7 +313,10 @@ def test_slot_field_mutations(tmp_path, mutate, path):
     reject(repo, task, body, path)
     good = dict(answer(packet), findings=[dict(findings_for(packet, 1)[0], priority=0)])
     payload(submit_raw(repo, task, json.dumps(good)))
-    other = clean_slot(tmp_path / "p3")
+
+
+def test_slot_priority_three(tmp_path):
+    other = clean_slot(tmp_path)
     payload(submit_raw(other[0], other[1], json.dumps(dict(answer(other[2]), findings=[
         dict(findings_for(other[2], 1)[0], priority=3)]))))
 
@@ -493,7 +496,8 @@ def test_boundary_release_missing_reports(python_exe, tmp_path):
     for label in labels
 ])
 def test_boundary_input_guard(python_exe, tmp_path, label, code):
-    repo, task, _, body, run, _ = multi_boundary(python_exe, tmp_path)
+    # 保留 handoff 引用的全部 30 个路径，仍由真实 stage 生成多页。
+    repo, task, _, body, run, _ = multi_boundary(python_exe, tmp_path, changed=30)
     first, second, index = run / "boundary-1.json", run / "boundary-2.json", run / "boundary-packet.json"
     match label:
         case "symlink" | "indexlink":
