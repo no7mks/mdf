@@ -82,6 +82,10 @@
    packet 生成成功不证明修改获准，验收会复核。实际变化的获准路径即使命中 ignore 或在 sourceset 外也须实审。未变化的许可不能作证，不要求制造原文件的 diff。
 4. 每个旧 ID 仅复核一次。原 boundary finding 仍归 2B。只改 B 时可用真实 B:line 说明如何关闭 untouched_path 的旧项。
    有分类时必须引用 changed。复开保留原 ID、级别与证据，不得通过。
+   - 因本窗补入自身路径而变为可审的旧项，完整验收仍须引用本轮入审净变化路径或净契约的实际变化行。
+   - 纯删除引用 P 侧删除行。自身改名到未入审路径时，CLI 不因未入审同 blob 副本拒绝仅引用原路径删除行。
+   - 搬移是否仍存缺陷，以及引用了与原 finding 无因果关系的真实变化行，由独立 reviewer 与主 Agent 裁定。
+     对照 trigger、impact、真实 patch 与回归；无因果的 resolved 打回，问题仍在则按原 ID 报 reopened。
 5. 主 Agent 对照原 finding、边界与复现核实消费者、事件顺序和回归。2A 已核清给定位，不额外强制 2B。
    未排除的影响报 boundary_hints，确认的缺陷报 finding。每个非 skip 轮运行 boundary。
 6. 仅静态边、分给 2B 的旧项、hint 或多片 export 触发独立 2B。漏证由本轮责任槽补交。
@@ -267,6 +271,13 @@ close-out 核对：
 ## 未验目录续办
 
 同输入重试原派发，不重写分片和回执。只追加材料后直接验收。已验、有 marker、被引用或绑定合流的目录须按原入口续办。
+
+- 升级前已派发、尚未验收、无 `adjudications.json`、无后继且未被验收指针引用的漏选 `repair/`：
+  - 先确认关联 native / Hub 槽已停止并释放。
+  - 将整目录只读保全移出原位，保留原件字节与 mtime。
+  - 在同一直接父轮按当前契约重跑
+    `review-packet --against P --single-incremental --output-dir <直接父目录>/repair`。
+- 对仍留在原位的旧窄包直接验收或同参重试时，Core 报计划不匹配，不改写原件。
 
 显式 against 使用独立目录，勿占用正式交付的 next。即使端点和路径相同且尚无回执，也不能把独立派发包改成正式轮。
 

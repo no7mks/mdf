@@ -194,7 +194,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
             extra.update(previous=prior, prior_plan=parent['plan'])
         ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
                     anchor=anchor, bound_plan=saved['plan'] if saved else None,
-                    prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None)
+                    prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None,
+                    repair=bool(delivery and original.name == 'repair'))
         if root.name == 'repair':
             ctx['repair_parent'] = parent
             switched = parent['plan_sha256'] if parent['plan'].get('abandoned') else parent['plan'].get('switch_root_sha256')
@@ -361,7 +362,7 @@ def repair_paths(plan, report, touched, moves):
     boundary = report['boundary_review']
     findings = [f for row in [*report['reviewers'], boundary] for f in row['findings']]
     related = {f['path'] for f in findings}
-    related.update(new for old, new in plan['exact_moves'].items() if old in related)
+    related.update(new for old, new in plan.get('permission_moves', plan['exact_moves']).items() if old in related)
     evidence = [f['evidence'] for f in findings]
     failed = {c['boundary_id']: c['evidence'] for c in boundary['checks'] if c['result'] == 'finding'}
     evidence.extend(failed.values())
@@ -393,7 +394,7 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
     from .materials import commits_between
     from .rechecks import is_recheck, window_rows
     left, tip = record['head'], repair['head']
-    moves = repair['plan']['exact_moves']
+    moves = repair['plan'].get('permission_moves', repair['plan']['exact_moves'])
     extra = set(repair['plan'].get('recovery', {}).get('paths', []))
     require(left == repair['left'] and left != tip and ancestor(repo, left, tip), '修复窗端点不符')
     require(not rule_changes(repo, left, tip, False), '修复窗规则变化')
