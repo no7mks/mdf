@@ -459,10 +459,7 @@ def test_against_cannot_be_replaced_in_next(python_exe, tmp_path):
     assert load(repo, 'code_review') == tip
 
 
-@pytest.mark.parametrize('depth', [0, 1, 3])
-def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
-    import os
-    from mdf_core.reviewing import local_context, planning
+def repair_chain(python_exe, tmp_path, depth, *, with_boundary=False):
     from support_review import new_id
 
     repo, run = make_run(python_exe, tmp_path)
@@ -470,13 +467,18 @@ def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
     for index in range(depth + 1):
         for file in layer.glob('shard-*.json'):
             packet = read(file)
-            row = answer(packet)
             key = packet['slot']['slot_id']
+            assert packet['paths']
+            row = answer(packet, hint=with_boundary and key == 'r1')
             if index < depth and key == 'r1':
                 row['findings'].append(dict(id=new_id(packet), priority=2, line=1, path='src/file00.py',
                                             trigger='输入', impact='越界', evidence='src/file00.py:1'))
             save(layer / f'reports/{key}.json', row)
-        assert not payload(stage(python_exe, repo, layer))['result']['boundary_required']
+        assert payload(stage(python_exe, repo, layer))['result']['boundary_required'] is with_boundary
+        if with_boundary:
+            page = read(layer / 'boundary-packet.json')
+            assert page['expected_boundary_ids'] == ['hint:r1:0']
+            save(layer / 'reports/boundary.json', boundary(page))
         if index < depth:
             adjudicate(python_exe, repo, layer)
             tip = sha(repo)
@@ -486,6 +488,15 @@ def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
             payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(layer),
                         '--against', tip, '--single-incremental'))
 
+    return repo, run, layer
+
+
+@pytest.mark.parametrize('depth', [0, 1, 3])
+def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
+    import os
+    from mdf_core.reviewing import local_context, planning
+
+    repo, run, layer = repair_chain(python_exe, tmp_path, depth)
     if depth == 3:
         closing = local_context.closing_only
         receipt = run / 'reports/r1.json'
@@ -559,3 +570,97 @@ def test_record_repair_prefix(python_exe, tmp_path, monkeypatch, depth):
     assert payload(record(python_exe, repo, run))['result']['recorded']
     assert visits == [run.joinpath(*(['repair'] * i)) for i in range(depth + 1)]
     assert len(plans) == depth + 1
+
+
+def test_record_reuses_verified_packets(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import boundaries, local_context, report
+
+    repo, run, tip = repair_chain(python_exe, tmp_path, 3, with_boundary=True)
+    layers = [run, tip.parent.parent, tip.parent, tip]
+    shards = sum(len(read(folder / 'plan.json')['plan']['slots']) for folder in layers)
+    calls = dict(shard=0, page=0, schema=0)
+    seal, enforce, check = local_context.seal, boundaries.enforce_page, report.check
+
+    def count_shard(body, limit):
+        if 'slot' in body:
+            calls['shard'] += 1
+        return seal(body, limit)
+
+    def count_page(page, limit):
+        assert page['expected_boundary_ids']
+        calls['page'] += 1
+        return enforce(page, limit)
+
+    def count_schema(value, schema, **kwargs):
+        if 'slot_id' in value or value.get('id') == 'boundary':
+            calls['schema'] += 1
+        return check(value, schema, **kwargs)
+
+    monkeypatch.setattr(local_context, 'seal', count_shard)
+    monkeypatch.setattr(boundaries, 'enforce_page', count_page)
+    monkeypatch.setattr(report, 'check', count_schema)
+    assert payload(record(python_exe, repo, run))['result']['recorded']
+    assert calls == dict(shard=shards, page=len(layers), schema=shards + len(layers))
+
+
+def test_record_rechecks_packet_inputs_before_child(python_exe, tmp_path, monkeypatch):
+    import os
+    import measure_code
+    from mdf_core.reviewing import local_context, prompts
+    from test_review_rule_history import files
+
+    repo, run, child = repair_chain(python_exe, tmp_path, 1, with_boundary=True)
+    original = files(run)
+    closing = local_context.closing_only
+    overhead = local_context.review_overhead
+    protocol = prompts.protocol
+    measure = measure_code.measure
+    receipt = run / 'reports/r1.json'
+    stamp = receipt.stat()
+
+    def smaller_limit(*args):
+        return dict(overhead(*args), r1=local_context.MAX_PACKET_BYTES)
+
+    def changed_protocol(title):
+        return protocol(title) + ('!' if title == '影响与复核' else '')
+
+    def changed_measurement(*args, **kwargs):
+        row = measure(*args, **kwargs)
+        row['files'][0]['value'] += 1
+        return row
+
+    for mode, message in [('capacity', '审查载荷超限'), ('measurement', '分片输入被修改'),
+                          ('protocol', '边界输入失效'), ('mtime', '边界输入失效'), ('multiple', 'findings[0].line 必须为 integer')]:
+        observed = []
+
+        def change(*args):
+            result = closing(*args)
+            if mode == 'capacity':
+                patch.setattr(local_context, 'review_overhead', smaller_limit)
+            elif mode == 'measurement':
+                patch.setattr(measure_code, 'measure', changed_measurement)
+            elif mode == 'protocol':
+                patch.setattr(prompts, 'protocol', changed_protocol)
+            elif mode == 'mtime':
+                os.utime(receipt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+            else:
+                # True 与原行号 1 在 Python 中相等，但类型错误须先于边界和子轮错误报告。
+                row = read(receipt)
+                row['findings'][0]['line'] = True
+                save(receipt, row)
+                save(run / 'boundary-packet.json', {})
+                save(child / 'shard-r1.json', {})
+            observed.append(files(run))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(local_context, 'closing_only', change)
+            denied = record(python_exe, repo, run)
+        assert denied.returncode and message in denied.stderr, (mode, denied.stderr)
+        assert observed == [files(run)] and not load(repo, 'code_review')
+        for path, (raw, mtime) in original.items():
+            if observed[0][path] != (raw, mtime):
+                (run / path).write_bytes(raw)
+                os.utime(run / path, ns=(mtime, mtime))
+    assert files(run) == original
+    assert payload(record(python_exe, repo, run))['result']['recorded']

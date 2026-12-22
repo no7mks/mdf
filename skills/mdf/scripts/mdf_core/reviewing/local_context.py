@@ -46,7 +46,7 @@ def seal(body, limit=MAX_PACKET_BYTES):
     return body
 
 
-def shard_packet(repo, ctx, slot):
+def shard_packet(repo, ctx, slot, *, checked=None):
     from measure_code import measure
     plan = ctx['review_plan']
     paths = slot['paths']
@@ -80,6 +80,15 @@ def shard_packet(repo, ctx, slot):
         from .prompts import reviewer_prompt
         reserve = len(reviewer_prompt(plan['round_number'], key).encode())
     limit = MAX_PACKET_BYTES - reserve
+    if checked is not None and not plan['integration']:
+        # rules_content_sha256 绑定原文，另记是否按 Hub 协议裁剪。只复用签名，不共享可变载荷。
+        inputs = digest([limit, bool(ctx.get('hub_overhead')), {k: v for k, v in body.items() if k != 'rules'}])
+        prior = checked.get(('shard', key))
+        if prior and prior[0] == inputs:
+            return dict(body, packet_sha256=prior[1])
+        packet = seal(body, limit)
+        checked['shard', key] = inputs, packet['packet_sha256']
+        return packet
     if plan['integration'] and serialized(dict(body, packet_sha256='0' * 64)) > limit:
         packet_files.compact_evidence(body, ctx)
     return seal(body, limit)
@@ -113,7 +122,7 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         prepared = next(layer)
     # 每次读取仍从子到父，复核从父到子。只有调用方可为目标层写汇总。
     while pending:
-        parent = verify_prepared(repo, root, *prepared, historical=True)
+        parent = verify_prepared(repo, root, *prepared, historical=True, checked=prefix[root])
         root, layer = pending.pop()
         prepared = layer.send(parent)
     return prepared
@@ -128,6 +137,7 @@ def saved_layer(root):
 def _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix):
     # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
     original = original or root
+    checked = prefix.setdefault(root, {}) if prefix is not None and historical else None
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
     anchor = None
     delivery = None
@@ -222,7 +232,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
         ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
                     anchor=anchor, bound_plan=saved['plan'] if saved else None,
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None,
-                    planned=prefix.setdefault(root, {}) if prefix is not None and historical else None,
+                    planned=checked,
                     repair=bool(delivery and original.name == 'repair'))
         if root.name == 'repair':
             ctx['repair_parent'] = parent
@@ -285,7 +295,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
             packet_files.dirty_layers(repo, root, ctx)
         ctx['packets'] = {}
         for slot in plan['slots']:
-            expected = shard_packet(repo, ctx, slot)
+            expected = shard_packet(repo, ctx, slot, checked=checked)
             ctx['packets'][slot['slot_id']] = expected
             require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, f'{root} 分片输入被修改，槽位 {slot["slot_id"]}')
         packet_files.index_files(root, ctx)
@@ -307,15 +317,15 @@ def checked_receipt(row, packet, path="$"):
     return take_receipt(row, packet, path)
 
 
-def boundary_input(repo, root, ctx):
+def boundary_input(repo, root, ctx, *, checked=None):
     reviewers = []
     for slot in ctx['review_plan']['slots']:
         key = slot['slot_id']
         row = receipt(root, key, ctx['packets'][key])
-        validate_slot(ctx, slot, row)
+        validate_slot(ctx, slot, row, checked=checked)
         reviewers.append(row)
     stamps = [(root / 'reports' / (row['slot_id'] + '.json')).stat().st_mtime_ns for row in reviewers]
-    batches = pages(ctx, reviewers, digest(stamps))
+    batches = pages(ctx, reviewers, digest(stamps), checked=checked)
     return reviewers, (packet_files.page_index(ctx, batches), batches) if batches else None
 
 
@@ -323,12 +333,13 @@ def boundary_input(repo, root, ctx):
 def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None):
     saved = saved_layer(root)
     ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original, prefix=prefix)
-    return verify_prepared(repo, root, ctx, record, historical=historical, aggregate=aggregate, writing=writing)
+    checked = prefix.get(root, {}) if prefix else None
+    return verify_prepared(repo, root, ctx, record, historical=historical, aggregate=aggregate, writing=writing, checked=checked)
 
 
-def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, writing=False):
+def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, writing=False, checked=None):
     require(record['plan']['mode'] != 'skip', '跳过的轮次不得推进 clear')
-    reviewers, boundary = boundary_input(repo, root, ctx)
+    reviewers, boundary = boundary_input(repo, root, ctx, checked=checked)
     reports = root / 'reports'
     expected = {r['slot_id'] for r in reviewers}
     result = packet_files.boundary_result(root, ctx, boundary, expected, aggregate)
@@ -337,7 +348,7 @@ def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, wri
     summary = reports / 'boundary.json'
     missing = aggregate and boundary and len(boundary[1]) > 1 and not summary.exists()
     require({p.stem for p in reports.glob('*.json')} == (expected - {'boundary'} if missing else expected), '回执与本轮槽位不符')
-    receipts(ctx, reviewers, result)
+    receipts(ctx, reviewers, result, checked=checked)
     if missing:
         write(summary, dict(result, packet_sha256=boundary[0]['packet_sha256']))
     own = set((ctx.get('previous_report') or {}).get('local_commits', ()))
