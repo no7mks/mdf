@@ -256,14 +256,20 @@ def test_ac3_owner_gate_changed_lines_and_close_exits(python_exe, tmp_path):
     assert repair_receipts(python_exe, repo, repair, 'r1-r1-f1', B + ':1').returncode == 0
     assert load(repo, 'code_review') is None
     reason = 'B:1 与原 finding 无因果关系，resolved 打回'
-    repair_receipts(python_exe, repo, repair, 'r1-r1-f1', B + ':1', state='reopened')
     request = local_request(repair)
     request['basis'] = reason
-    request['adjudications'][0]['reason'] = reason
+    submitted = submit_verdict(python_exe, repo, repair, request)
+    assert submitted.returncode == 0, submitted.stderr
+    saved = read(repair / 'adjudications.json')['revisions'][-1]['request']
+    assert saved['basis'] == reason
+    assert load(repo, 'code_review') is None
+    repair_receipts(python_exe, repo, repair, 'r1-r1-f1', B + ':1', state='reopened')
+    request = local_request(repair)
+    request.update(previous_sha256=read(repair / 'adjudications.json')['revisions'][-1]['sha256'],
+                   basis='问题仍在，按原 ID 改报 reopened')
+    request['adjudications'][0]['reason'] = '问题仍在，按原 ID 改报 reopened'
     verdict = payload(submit_verdict(python_exe, repo, repair, request))['result']
     assert verdict['decision'] == 'changes_requested'
-    saved = read(repair / 'adjudications.json')['revisions'][-1]['request']
-    assert saved['basis'] == reason and saved['adjudications'][0]['reason'] == reason
     assert record(python_exe, repo, run).returncode
     assert load(repo, 'code_review') is None
 
