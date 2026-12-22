@@ -1,12 +1,14 @@
 """本机已验目录定位、逐段衔接与合流验收。指针不替代实际回放。"""
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 
 from mdf_core.hub.envelope import snapshot
 from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
-from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
+from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import check_binding, delivery_at, identity, previous, states
 from .materials import MATERIAL, material_gap
@@ -143,57 +145,100 @@ def closed_report(text):
                 and len(unresolved) == 1 and re.fullmatch(r'无|为空|0\s*项|\[\]', unresolved[0]))
 
 
-class ParentInputs:
-    """只配对历史合流的显式验父与该层重建。授权仍从现场另选父轮。"""
-
-    def __init__(self, repo, root, anchor, data, snap):
-        self.source = repo, root, anchor, data, snap
-        self.env = os.environ.copy()
-        self.records = {}
-        self.observations = {}
-        self.reading = False
-
-    def consume(self, repo, root, anchor, data, snap):
-        if not self.reading and self.source == (repo, root, anchor, data, snap):
-            self.reading = True
-            return self
-
-    def matches(self, root, saved):
-        # repair 链逐层使用原目录、原计划和固定 commit。无法判等时仍走原查询。
-        refs = (saved.get('head'), saved.get('left'))
-        if not all(isinstance(ref, str) and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', ref) for ref in refs):
-            return False
-        if self.reading:
-            return self.records.get(root) == saved
-        self.records[root] = saved
-        return True
-
-    def confirm(self, selected):
-        # 授权对实际选中的父轮重新取证。改选其他父轮时也须独立复核原锚点。
-        repo, root, anchor, data, snap = self.source
-        if selected != [anchor]:
-            verify_parent(repo, root.parent, anchor, snap['base'], data, proofs=snap['material_proofs'], frozen=snap)
+_evaluation = ContextVar('history_evaluation', default=None)
 
 
-def git_input(inputs, key, query, *args, **kwargs):
-    """成对回放中，只有固定端点的同一取证调用能消费一次先前结果。"""
-    if inputs is None or inputs.env != os.environ:
-        return query(*args, **kwargs)
-    slot = query, key
-    params = args, kwargs
-    if inputs.reading:
-        prior = inputs.observations.pop(slot, None)
-        if prior and prior[0] == params:
-            return prior[1]
-    result = query(*args, **kwargs)
-    if not inputs.reading:
-        # 绑定和修复窗会向 plan 添字段，隔离两次消费。
-        inputs.observations[slot] = params, deepcopy(result)
-    return result
+class Evaluation:
+    """只在同一历史取证阶段共享重建。授权选父、衔接证明与绑定仍逐边检查。"""
+
+    def __init__(self):
+        self.nodes = {}
+        self.active = set()
+        self.shared = False
+        self.dependencies = {}
+        self.visiting = set()
+
+    @contextmanager
+    def reading(self, *, independent=False):
+        if not independent and _evaluation.get() is not None:
+            yield
+            return
+        token = _evaluation.set(self)
+        try:
+            with review_object_reads(fresh=True):
+                yield
+        finally:
+            _evaluation.reset(token)
+
+    def evidence(self):
+        # 现行账本和历史端点的账本可合法不同。各自独立重建后只比较原件和回放结果。
+        return {key: [(initial, checksum, result) for (_, initial, checksum, _), result in rows]
+                for key, rows in self.nodes.items()}
+
+    def dependency(self, repo, root, anchor, data, proofs, snap):
+        # 相同子轮再入时仍验当前入边，已展开的出边仅在完整输入相同时合并。
+        key = repo, root
+        source = anchor, data, proofs, snap, os.environ.copy()
+        if source in self.dependencies.get(key, ()):
+            self.shared = True
+            return
+        require(key not in self.visiting, '上轮修复链不完整')
+        self.visiting.add(key)
+        try:
+            verify_parent(repo, Path(anchor['last']), anchor, snap['base'], data, proofs=proofs, frozen=snap)
+            self.dependencies.setdefault(key, []).append(deepcopy(source))
+        finally:
+            self.visiting.remove(key)
+
+    def rebuild(self, repo, last, data, initial, checksum):
+        from .local_context import verify_run
+        # 调用者已逐边核过原件、端点和证明。回放只依赖这里的实参和现场，
+        # 不消费边上的 proofs、prefix 或 bindings。只处理原目录、非汇总的历史轮。
+        key = repo, last
+        source = data, initial, checksum, os.environ.copy()
+        for prior, result in self.nodes.get(key, ()):
+            if prior == source:
+                self.shared = True
+                return deepcopy(result)
+        require(key not in self.active, '上轮修复链不完整')
+        self.active.add(key)
+        try:
+            result = verify_run(repo, last, historical=True, aggregate=False)
+            self.nodes.setdefault(key, []).append((deepcopy(source), deepcopy(result)))
+            return result
+        finally:
+            self.active.remove(key)
 
 
-def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None, inputs=None):
-    from .local_context import verify_run
+def rebuild(repo, last, data, initial, checksum):
+    stage = _evaluation.get()
+    if stage is None:
+        from .local_context import verify_run
+        return verify_run(repo, last, historical=True, aggregate=False)
+    return stage.rebuild(repo, last, data, initial, checksum)
+
+
+def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None):
+    args = repo, parent, anchor, left, data
+    opts = dict(proofs=proofs, prefix=prefix, frozen=frozen, bindings=bindings)
+    if _evaluation.get() is not None or not anchor or 'replaced' in anchor or 'verification' not in anchor:
+        return _parent(*args, **opts)
+
+    first = Evaluation()
+    with first.reading():
+        result = _parent(*args, **opts)
+    if not first.shared:
+        return result
+    second = Evaluation()
+    if bindings is not None:
+        opts['bindings'] = {}
+    with second.reading():
+        checked = _parent(*args, **opts)
+    require(first.evidence() == second.evidence() and result == checked and bindings == opts['bindings'], '审查计划或快照漂移')
+    return checked
+
+
+def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, bindings):
     from .verdicts import require_pass
     require(anchor and str(parent) == anchor['last'], '必须从上一轮末次已验目录继续',
             details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
@@ -235,14 +280,11 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
                 '合流父证据缺失')
         parent_anchor = initial.get('parent')
         frozen = proofs if proofs is not None else snap.get('material_proofs')
-        pair = None
         if parent_anchor:
-            if isinstance(parent_anchor, dict) and 'replaced' not in parent_anchor and not parent_anchor.get('rechecks') and frozen == snap['material_proofs']:
-                pair = ParentInputs(repo, root, parent_anchor, data, snap)
-            verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap, inputs=pair)
+            _evaluation.get().dependency(repo, root, parent_anchor, data, frozen, snap)
         else:
             require(snap.get('parent_sha256') is None and snap.get('review_rechecks') == [], '合流父证据缺失')
-        record, report = verify_run(repo, last, historical=True, aggregate=False, inputs=inputs, pair=pair)
+        record, report = rebuild(repo, last, data, initial, checksum)
         require_pass(report)
         return record, report, verified
     from .rechecks import replay_links
@@ -258,7 +300,7 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
     request = initial['request']
     require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
     verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
-    record, report = verify_run(repo, last, historical=True, aggregate=False, inputs=inputs)
+    record, report = rebuild(repo, last, data, initial, checksum)
     require_pass(report)
     links = source.get('rechecks') or []
     if links:
@@ -310,7 +352,9 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     data = locate(repo)[1]
     from .rechecks import check_frozen_parent
     snap = initial['review_snapshot']
-    check_frozen_parent(repo, data, snap)
+    # 下方 verify_run 从原件重建，并在授权时再次独立选父。
+    with Evaluation().reading():
+        check_frozen_parent(repo, data, snap)
     first = not replay and unverified_layer(root, last, attempt[1])
     record, report = verify_run(repo, last, historical=True, aggregate=first)
     from .verdicts import require_pass

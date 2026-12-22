@@ -1,7 +1,9 @@
 import os
 import re
 import hashlib
+import shutil
 import subprocess
+from functools import lru_cache
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -21,22 +23,92 @@ _FIXED_READ = re.compile(
     rf"|show {_OID}:(?:\.mdf/(?:modules|manifest)\.yaml|AGENTS\.md|changes/[^ ]+/delivery\.json)"
     rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)AGENTS\.md)"
     rf"|rev-list --no-merges {_OID} \^{_OID}"
-    rf"|rev-list (?:--merges --reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
+    rf"|rev-list (?:--reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
     rf"|merge-base --is-ancestor {_OID} {_OID})"
 )
 
 
 @contextmanager
-def review_object_reads():
+def review_object_reads(*, fresh=False):
     """仅在同一次审查回放中复用固定 Git 对象的元数据。"""
-    if _review_reads.get() is not None:
+    if not fresh and _review_reads.get() is not None:
         yield
         return
-    token = _review_reads.set({})
+    token = _review_reads.set((os.environ.copy(), {}))
     try:
         yield
     finally:
         _review_reads.reset(token)
+
+
+def _current_reads():
+    state = _review_reads.get()
+    if state is not None and state[0] == os.environ:
+        return state[1]
+    return None
+
+
+@lru_cache(maxsize=8)
+def _supports_objectmode(executable):
+    # 只探测 Git 可执行文件的格式支持，不请求对象或缓存仓库内容。
+    result = run_probe([executable, "cat-file", "--batch-check=%(objectmode)"], input=b"", capture_output=True)
+    return not result.returncode and not result.stderr
+
+
+def policy_file(repo, ref, path, *, replace=True, check=True):
+    """固定配置文件。返回 None 表示无路径，否则返回是否普通文件和 Git 文本。"""
+    prefix = ["git"] if replace else ["git", "--no-replace-objects"]
+    spec = f"{ref}:{path}"
+    literal = f":(literal){path}" if replace else path
+    listing = [*prefix, "ls-tree", ref, "--", literal]
+    show = [*prefix, "show", spec]
+    reads = _current_reads()
+    # 只有固定的仓库根相对路径能使用单行 cat-file 请求。
+    fixed = (path in ("AGENTS.md", ".mdf/manifest.yaml", ".mdf/modules.yaml")
+             and re.fullmatch(_OID, ref) and not any(k in os.environ for k in _GIT_DIR_ENV)
+             and not any(k in os.environ for k in ("GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"))
+             and _GIT_ROOTS.get(repo) == repo)
+    executable = shutil.which("git") if fixed else None
+    missing = False
+    if executable and os.path.isabs(executable) and _supports_objectmode(executable):
+        key = repo, tuple(prefix), spec
+        if reads is not None and key in reads:
+            return reads[key]
+        args = [*prefix, "cat-file", "--batch=%(objectmode) %(objecttype) %(objectsize)"]
+        proc = run_probe(args, cwd=repo, input=spec.encode() + b"\n", capture_output=True)
+        if proc.returncode:
+            if not check:
+                # check=False 只针对正文。严格复查树项，已失败的合读不能补成成功。
+                entry = run(listing, cwd=repo).stdout
+                if entry:
+                    return entry.startswith(("100644 blob ", "100755 blob ")), None
+            raise MDFError(proc.stderr.decode(errors="replace") or f"无法读取 {spec}", code="command_failed")
+        header, _, body = proc.stdout.partition(b"\n")
+        missing = proc.stdout == spec.encode() + b" missing\n"
+        if not missing:
+            fields = re.fullmatch(rb"([0-7]+) (\w+) ([0-9]+)", header)
+            if not fields or len(body) != int(fields[3]) + 1 or not body.endswith(b"\n"):
+                raise MDFError(f"Git 对象输出不完整 {spec}", code="command_failed")
+            if fields[1] not in (b"100644", b"100755") or fields[2] != b"blob":
+                return False, None
+            text = body[:-1].decode().replace("\r\n", "\n").replace("\r", "\n")
+            if reads is not None and not proc.stderr:
+                reads[key] = True, text
+                reads[os.path.abspath(repo), tuple(show)] = text, ""
+            return True, text
+
+    # missing 既可能是路径不存在，也可能是对象丢失。沿原路径取得诊断，不能据此补过。
+    entry = run(listing, cwd=repo).stdout
+    if not entry:
+        return None
+    if not entry.startswith(("100644 blob ", "100755 blob ")):
+        return False, None
+    shown = run(show, cwd=repo, check=check)
+    if missing:
+        if check:
+            raise MDFError(f"Git 对象已丢失 {spec}", code="command_failed")
+        return True, None
+    return True, None if shown.returncode else shown.stdout
 
 
 def run(
@@ -45,7 +117,7 @@ def run(
     # 只读状态探测不得刷新调用方的 index。
     if not optional_locks:
         args = ["git", "--no-optional-locks", *args[1:]]
-    reads = _review_reads.get()
+    reads = _current_reads()
     key = None
     if (reads is not None and args[0] == "git" and _FIXED_READ.fullmatch(" ".join(map(str, args[1:])))
             and not any(k in os.environ for k in _GIT_DIR_ENV)):
@@ -141,8 +213,8 @@ def ensure_clean(repo: Path) -> None:
     )
 
 
-def current_branch(repo: Path) -> str:
-    require_git_root(repo)
+def branch_name(repo: Path) -> str:
+    """与 git branch --show-current 一致，detached HEAD 返回空串。"""
     # 普通 loose ref 每次现读。packed、符号引用及特殊布局继续由 Git 判定。
     dirs = resolve_git_dirs(repo)
     if dirs:
@@ -157,7 +229,12 @@ def current_branch(repo: Path) -> str:
         except (OSError, UnicodeError, ValueError):
             pass
     result = run(["git", "branch", "--show-current"], cwd=repo)
-    name = result.stdout.strip()
+    return result.stdout.strip()
+
+
+def current_branch(repo: Path) -> str:
+    require_git_root(repo)
+    name = branch_name(repo)
     if not name:
         raise MDFError("Detached HEAD is unsupported", code="detached_head")
     return name

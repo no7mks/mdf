@@ -38,18 +38,19 @@ def tree_entry(repo, ref, path):
 def manifest_at_tree(repo, ref, *, required):
     """读取固定树中的 manifest。required 时缺失即报错；独立 against 左端缺失则返回 None。"""
     commit = sha(repo, ref)
-    entry = tree_entry(repo, commit, MANIFEST)
-    if not entry:
+    from mdf_core.workspace.gitutil import policy_file
+    item = policy_file(repo, commit, MANIFEST, check=False)
+    if item is None:
         if required:
             raise MDFError(f"{commit} 缺少 {MANIFEST}", code="not_initialized")
         return None
-    if not entry.startswith(("100644 blob ", "100755 blob ")):
+    plain, raw = item
+    if not plain:
         raise MDFError(f"{MANIFEST} 必须是普通文件", code="invalid_rules")
-    shown = git(repo, "show", f"{commit}:{MANIFEST}", check=False)
-    if shown.returncode:
+    if raw is None:
         raise MDFError(f"无法读取 {commit}:{MANIFEST}", code="invalid_rules")
     try:
-        return parse_yaml(shown.stdout)
+        return parse_yaml(raw)
     except MDFError:
         raise
     except Exception as exc:

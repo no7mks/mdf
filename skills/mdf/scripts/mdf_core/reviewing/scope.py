@@ -130,7 +130,13 @@ def collect(repo, left, head, paths, dirty=False):
         return rows, patches
     ranges, others = layers(repo, left, head, dirty)
     for args in ranges:
-        raw = diff(repo, '--numstat', '-z', *args, paths=paths)
+        # --no-renames 使每条 numstat 只有一个路径。Git 以额外 NUL 分隔 patch。
+        combined = diff(repo, '--numstat', '-z', '--patch', *args, paths=paths)
+        if not combined:
+            continue
+        raw, separator, patch = combined.partition('\0\0')
+        if not separator:
+            raise MDFError("无法分隔 numstat 与 patch", code="invalid_review_diff")
         for line in filter(None, raw.split('\0')):
             added, deleted, name = line.split('\t', 2)
             if name in paths:
@@ -140,7 +146,7 @@ def collect(repo, left, head, paths, dirty=False):
                 else:
                     row['added'] += int(added)
                     row['deleted'] += int(deleted)
-        for name, block in blocks(diff(repo, *args, paths=paths)):
+        for name, block in blocks(patch):
             if name in paths:
                 patches[name] += block
     for name in sorted(paths.intersection(others)):

@@ -82,3 +82,52 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if (any(stats.get(key) for key in ("skipped", "xfailed", "xpassed"))
             and exitstatus == pytest.ExitCode.OK):
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_xdist_auto_num_workers(config):
+    """只调整 auto。保留 xdist 的 CPU 探测、显式覆盖和非实测平台的原上限。"""
+    workers = yield
+    if config.option.numprocesses != "auto" or os.environ.get("PYTEST_XDIST_AUTO_NUM_WORKERS"):
+        return workers
+    import resource
+    import subprocess
+
+    caps = [workers]
+
+    def probe(query):
+        try:
+            caps.append(query())
+        except (OSError, ValueError, subprocess.SubprocessError, ZeroDivisionError):
+            caps.append(4)
+
+    def cgroup(name):
+        path = Path("/sys/fs/cgroup") / name
+        return path.read_text().strip() if path.is_file() else "max"
+
+    def quota():
+        limit, *period = cgroup("cpu.max").split()
+        if limit == "max":
+            return workers
+        interval, = period
+        return int(limit) // int(interval)
+
+    def rlimit(key, reserve):
+        limit = resource.getrlimit(key)[0]
+        return workers if limit == resource.RLIM_INFINITY else limit // reserve
+
+    if sys.platform == "darwin":
+        def sysctl(key):
+            return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", key], timeout=2))
+
+        probe(lambda: workers if os.uname().machine == "arm64" else 4)
+        probe(lambda: sysctl("hw.activecpu"))
+        probe(lambda: sysctl("hw.memsize") // (2 * 1024**3))
+    else:
+        caps.append(4)
+        if sys.platform == "linux":
+            probe(quota)
+            probe(lambda: workers if (limit := cgroup("memory.max")) == "max" else int(limit) // (2 * 1024**3))
+    probe(lambda: rlimit(resource.RLIMIT_NOFILE, 32))
+    probe(lambda: rlimit(resource.RLIMIT_NPROC, 16))
+    return max(1, min(caps))

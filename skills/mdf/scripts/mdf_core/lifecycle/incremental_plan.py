@@ -65,9 +65,13 @@ def upstream_merge(repo, parents, refs):
 
 def graph(repo, left, refs, head):
     """left..HEAD 的 merge 与普通提交划分：上游并入集、本分支自身提交、各 merge 冲突解决净改动。"""
-    merges, incoming = [], set()
-    for line in git(repo, "rev-list", "--merges", "--reverse", "--parents", f"{left}..{head}").stdout.splitlines():
+    merges, incoming, ordinary = [], set(), []
+    # 同一次 Git 遍历中保留原生顺序和双亲顺序，不在 Python 中推断可达性。
+    for line in git(repo, "rev-list", "--reverse", "--parents", f"{left}..{head}").stdout.splitlines():
         commit, *parents = line.split()
+        if len(parents) < 2:
+            ordinary.append(commit)
+            continue
         kind = "upstream" if upstream_merge(repo, parents, refs) else "internal"
         if kind == "upstream":
             incoming |= set(git(repo, "rev-list", "--no-merges", commit, f"^{parents[0]}").stdout.split())
@@ -77,8 +81,7 @@ def graph(repo, left, refs, head):
             if not known else [x for x in merged.stdout.split("\0") if x]
         merges.append({"commit": commit, "kind": kind, "parents": len(parents),
                        "resolution_known": known, "resolution_paths": sorted(resolution)})
-    own = [c for c in git(repo, "rev-list", "--no-merges", "--reverse", f"{left}..{head}").stdout.split()
-           if c not in incoming]
+    own = [c for c in ordinary if c not in incoming]
     return merges, own, incoming
 
 
@@ -133,7 +136,7 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     own_paths, up_paths = surface(repo, own), surface(repo, incoming)
     resolution = sorted({p for m in merges for p in m["resolution_paths"] if classify(p) != "material"})
     unknown = [m["commit"] for m in merges if not m["resolution_known"]]
-    branch_paths = surface(repo, branch_own)
+    branch_paths = own_paths if branch_own == own else surface(repo, branch_own)
     own_code, res_code, up_code = counted_code(own_paths), counted_code(resolution), counted_code(up_paths)
     branch_code = counted_code(branch_paths)
     shared = sorted(set(branch_code) & set(up_code))
@@ -142,8 +145,10 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     module_files = sorted(p for p in up_code if set(config.modules_for_paths(repo, [p])) & set(interaction_modules))
     contract = sorted((own_paths | up_paths | set(resolution)) & rule_paths(repo, head if ref_oids is not None else None))
     raw_resolution = {p for m in merges for p in m["resolution_paths"]}
-    fact_rules = sorted((own_paths | up_paths | raw_resolution)
-                        & (rule_paths_at(repo, base, required=True) | rule_paths_at(repo, head, required=True)))
+    endpoint_rules = rule_paths_at(repo, base, required=True)
+    if base != head:
+        endpoint_rules |= rule_paths_at(repo, head, required=True)
+    fact_rules = sorted((own_paths | up_paths | raw_resolution) & endpoint_rules)
     reasons = [name for name, hit in (("conflict_resolution", resolution or unknown), ("post_base_code", own_code), ("upstream_code", up_code),
                                       ("interaction", shared), ("module_interaction", interaction_modules),
                                       ("rules_or_contract_changed", contract)) if hit]
@@ -169,7 +174,7 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
               else dependents(config, touched_modules),
               "paths": touched_paths if smart else [], "depends_on_declared": declared}
     facts = sorted(p for p in own_paths | up_paths | set(resolution) if classify(p) == "fact")
-    fact_modules = source_modules(repo, head)[0]
+    fact_modules = config if ref_oids is not None and explicit_head == head else source_modules(repo, head)[0]
     contract_paths = {p for p in own_paths | up_paths | raw_resolution
                       if any(module.contract(p) for module in fact_modules.modules.values())}
     implementation = sorted(set(own_code) | set(res_code) | set(up_code) | contract_paths)

@@ -248,8 +248,7 @@ def inputs_digest(root):
 
 
 def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None, prefix=False):
-    from .history import receipt_digest
-    from .local_context import verify_run
+    from .history import receipt_digest, rebuild
     from .verdicts import require_pass
     stored = load_chain(repo, data, pointer, archived=archived)
     if prefix and links is not None:
@@ -286,7 +285,7 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         checksum, found, tip = receipt_digest(root)
         require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
-        record, report = verify_run(repo, last, historical=True, aggregate=False)
+        record, report = rebuild(repo, last, data, initial, checksum)
         require_pass(report)
         require(record['plan'].get('purpose') == 'verify_recheck' or is_recheck(record), '普通 against 包不得追认为 Recheck')
         replay_windows(repo, root, data)
@@ -341,7 +340,7 @@ def _merge_proofs(prior, extra):
     return rows
 
 
-def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None):
+def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
     pred = predecessor(repo, data, base)
@@ -356,8 +355,16 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
             checksum, last, _ = receipt_digest(Path(pred['root']))
             require(str(last) == pred['last'] and checksum == pred['receipts_sha256'], '重建前派发记录不符')
             parent_anchor = initial.get('parent')
+            # 外层重选须验被替换轮的分片原件。回放该轮自身时只沿原父继续。
+            check_replaced = replaced is not None and replaced != parent_anchor
+            if check_replaced:
+                verify_parent(repo, last, pred, base, data, proofs=frozen, frozen=frozen_snapshot)
+                selected.append(pred)
             if parent_anchor:
                 verify_parent(repo, Path(parent_anchor['last']), parent_anchor, snap['base'], data, proofs=frozen, frozen=snap)
+                # 被替换轮回放时，实际复核的是它原来的父轮。
+                if selected is not None and not check_replaced:
+                    selected.append(parent_anchor)
             pointer = instance_pointer(repo, data)
             if pointer and snap['review_rechecks']:
                 chain = load_chain(repo, data, pointer, archived=True)
@@ -388,7 +395,7 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
                 review_rechecks_sha256=chain['links_sha256'], material_proofs=proofs, **bindings)
 
 
-def check_frozen_parent(repo, data, snap, *, shared=None):
+def check_frozen_parent(repo, data, snap, *, anchor=None):
     from .materials import proof_path
     require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
             '合流父证据缺失')
@@ -396,10 +403,14 @@ def check_frozen_parent(repo, data, snap, *, shared=None):
     for item in snap.get('material_proofs') or []:
         path = proof_path(repo, data, item['head'])
         require(path.is_file() and digest(read_json(path)) == item['sha256'], '合流父证据已变化或丢失')
-    selected = [] if shared else None
-    current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected)
-    if shared:
-        shared.confirm(selected)
+    selected = [] if anchor else None
+    replaced = anchor if anchor and 'replaced' in anchor else None
+    current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected, replaced=replaced)
+    if selected is not None and selected != [anchor]:
+        from .history import Evaluation, verify_parent
+        with Evaluation().reading(independent=True):
+            verify_parent(repo, Path(anchor['last']), anchor, snap['base'], data, proofs=snap['material_proofs'], frozen=snap)
+        require(False, '合流父证据已变化或丢失')
     for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs', KEY):
         require(snap.get(key) == current.get(key), '合流父证据已变化或丢失')
 

@@ -8,18 +8,18 @@ from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.lifecycle.delivery_state import locate, read_json
 from mdf_core.lifecycle.roster import owner_branch
 from mdf_core.reviewing.context import effective_rules, rules_fingerprint
-from mdf_core.reviewing.history import git_input, instance_pointer
+from mdf_core.reviewing.history import instance_pointer
 from mdf_core.reviewing.scope import changed_paths, review_paths
 from mdf_core.reviewing.planning import freeze
 from mdf_core.workspace import clear_commits
-from mdf_core.workspace.gitutil import branch_details, git_is_clean, repo_path, require_git_root
+from mdf_core.workspace.gitutil import branch_details, branch_name, git_is_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import git, manifest_at, sha
 from mdf_core.workspace.project_rules import load_project_rule
 from mdf_core.workspace.workflow_policy import trunk_branch
 
 
 def delivery_of(repo):
-    branch = git(repo, "branch", "--show-current").stdout.strip()
+    branch = branch_name(repo)
     if not branch_details(branch, repo=repo)["supported"]:
         return None
     branch = owner_branch(repo, branch)
@@ -77,7 +77,7 @@ def options(args):
     return result
 
 
-def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None, inputs=None, shared=None,
+def local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None, observed=None,
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
           bound_plan=None, repair=False):
@@ -112,7 +112,7 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
                      modules=(repo / ".mdf/modules.yaml").read_text(encoding="utf-8"),
                      agents=(repo / "AGENTS.md").read_text(encoding="utf-8") if (repo / "AGENTS.md").is_file() else None)
     roster = data["roster"] if data and (not against or single) else None
-    snap = authorize(repo, data, frozen, left, head, saved, shared=shared) if frozen is not None else None
+    snap = authorize(repo, data, frozen, left, head, saved, observed=observed, anchor=anchor) if frozen is not None else None
     selected = None
     supplemental = set(recovery['paths']) if recovery else set()
     special = verify_recheck or purpose == 'verify_recheck'
@@ -131,7 +131,7 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
         if not anchor and pointer:
             anchor = last_parent(repo, data, pointer)
         checked = parent_checked(anchor, anchor) if anchor else left
-        diffs = git_input(inputs if not anchor else None, head, rule_diffs, repo, checked, head)
+        diffs = rule_diffs(repo, checked, head)
         if diffs and anchor and not force and not changed_rules:
             fixed = bound_plan.get(KEY, []) if bound_plan is not None else None
             reviews, covered = review_segments(repo, checked, head, data, fixed)
@@ -153,10 +153,10 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
             selected.update(d['path'] for d in evidence.get('policy_diffs', [])
                             if d['path'] in changed and direct_input(d['path'], [config]))
     required = force or bool(evidence.keys() & {'rule_diffs', 'policy_diffs'})
-    review = git_input(inputs, head, freeze, repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
-                         review_snapshot=snap, history_verified=history_verified,
-                         waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
-                         selected=selected, repair=repair)
+    review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
+                    review_snapshot=snap, history_verified=history_verified,
+                    waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
+                    selected=selected, repair=repair)
     plan = review['review_plan']
     if recovery:
         evidence['recovery'] = recovery
