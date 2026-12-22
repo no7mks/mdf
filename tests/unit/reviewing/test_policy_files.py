@@ -1,0 +1,86 @@
+"""固定模块和审查规则的 Git 对象读取。"""
+import subprocess
+
+import pytest
+
+from mdf_core.execution.modules import source_modules
+from mdf_core.foundation.errors import MDFError
+from mdf_core.reviewing.context import blob
+from mdf_core.reviewing.fact_rules import manifest_at_tree
+from mdf_core.workspace import gitutil
+from mdf_test_support import git
+from support_delivery import commit, local_repo
+
+
+def test_policy_reads_preserve_mode_and_view(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    agents = repo / 'AGENTS.md'
+    agents.write_bytes('甲\r\n乙\r\n'.encode())
+    agents.chmod(0o755)
+    commit(repo)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    raw = git(repo, 'show', head + ':.mdf/modules.yaml').stdout
+    old = git(repo, 'rev-parse', head + ':AGENTS.md').stdout.strip()
+    module = git(repo, 'rev-parse', head + ':.mdf/modules.yaml').stdout.strip()
+    with gitutil.review_object_reads():
+        assert blob(repo, head, 'AGENTS.md') == '甲\n乙\n'
+        assert source_modules(repo, head)[1] == raw
+    git(repo, 'replace', old, module)
+    with gitutil.review_object_reads():
+        assert blob(repo, head, 'AGENTS.md') == raw
+        with monkeypatch.context() as patch:
+            patch.setenv('GIT_NO_REPLACE_OBJECTS', '1')
+            assert blob(repo, head, 'AGENTS.md') == '甲\n乙\n'
+        assert blob(repo, head, 'AGENTS.md') == raw
+    git(repo, 'replace', '-d', old)
+    git(repo, 'replace', module, old)
+    assert source_modules(repo, head)[1] == raw
+    agents.unlink()
+    agents.symlink_to('.mdf/modules.yaml')
+    commit(repo)
+    linked = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    with pytest.raises(MDFError, match='普通文件'):
+        blob(repo, linked, 'AGENTS.md')
+    agents.unlink()
+    commit(repo)
+    missing = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    assert blob(repo, missing, 'AGENTS.md', required=False) is None
+    with pytest.raises(MDFError, match='固定提交缺少'):
+        blob(repo, missing, 'AGENTS.md')
+    monkeypatch.setattr(gitutil, '_supports_objectmode', lambda *_: False)
+    assert blob(repo, head, 'AGENTS.md') == '甲\n乙\n'
+    assert source_modules(repo, head)[1] == raw
+
+
+def test_policy_read_cannot_hide_lost_or_truncated_objects(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    oid = git(repo, 'rev-parse', head + ':.mdf/manifest.yaml').stdout.strip()
+    path = repo / '.git/objects' / oid[:2] / oid[2:]
+    with gitutil.review_object_reads():
+        expected = manifest_at_tree(repo, head, required=True)
+        saved = path.rename(tmp_path / 'save')
+        try:
+            with gitutil.review_object_reads(fresh=True), pytest.raises(MDFError, match='无法读取'):
+                manifest_at_tree(repo, head, required=False)
+        finally:
+            saved.rename(path)
+    assert manifest_at_tree(repo, head, required=True) == expected
+    run = gitutil.run_probe
+    calls = []
+
+    def truncated(args, **kwargs):
+        if 'cat-file' in args:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, b'100644 blob 5\nabc\n', b'')
+        return run(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gitutil, '_supports_objectmode', lambda *_: True)
+        patch.setattr(gitutil, 'run_probe', truncated)
+        with pytest.raises(MDFError, match='输出不完整'):
+            source_modules(repo, head)
+    assert len(calls) == 1
+    assert source_modules(repo, head)[1]

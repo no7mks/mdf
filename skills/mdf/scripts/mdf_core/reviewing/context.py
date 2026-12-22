@@ -19,14 +19,16 @@ def blob(repo, ref, path, *, required=True):
     parts = PurePosixPath(path).parts
     if not parts or path.startswith("/") or ".." in parts:
         raise MDFError("审查材料路径必须位于仓库内", code="invalid_review_context")
-    entry = git(repo, "ls-tree", ref, "--", f":(literal){path}").stdout
-    if not entry:
+    from mdf_core.workspace.gitutil import policy_file
+    item = policy_file(repo, ref, path)
+    if item is None:
         if required:
             raise MDFError(f"固定提交缺少 {path}", code="missing_review_artifact")
         return None
-    if not entry.startswith(("100644 blob ", "100755 blob ")):
+    plain, text = item
+    if not plain:
         raise MDFError(f"审查材料必须为普通文件：{path}", code="invalid_review_context")
-    return git(repo, "show", f"{ref}:{path}").stdout
+    return text
 
 
 def fingerprint(value):
