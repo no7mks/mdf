@@ -93,25 +93,41 @@ def pytest_xdist_auto_num_workers(config):
     import resource
     import subprocess
 
-    cap = 4
-    try:
-        if sys.platform == "darwin" and os.uname().machine == "arm64":
-            values = subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.activecpu", "hw.memsize"], timeout=2)
-            active, memory = map(int, values.split())
-            cap = min(active, memory // (2 * 1024**3))
-        elif sys.platform == "linux":
-            quota = Path("/sys/fs/cgroup/cpu.max")
-            if quota.is_file():
-                limit, period = quota.read_text().split()
-                if limit != "max":
-                    cap = min(cap, int(limit) // int(period))
-            memory = Path("/sys/fs/cgroup/memory.max")
-            if memory.is_file() and (limit := memory.read_text().strip()) != "max":
-                cap = min(cap, int(limit) // (2 * 1024**3))
-        for key, reserve in [(resource.RLIMIT_NOFILE, 32), (resource.RLIMIT_NPROC, 16)]:
-            limit = resource.getrlimit(key)[0]
-            if limit != resource.RLIM_INFINITY:
-                cap = min(cap, limit // reserve)
-    except (OSError, ValueError, subprocess.SubprocessError, ZeroDivisionError):
-        cap = min(cap, 4)
-    return max(1, min(workers, cap))
+    caps = [workers]
+
+    def probe(query):
+        try:
+            caps.append(query())
+        except (OSError, ValueError, subprocess.SubprocessError, ZeroDivisionError):
+            caps.append(4)
+
+    def cgroup(name):
+        path = Path("/sys/fs/cgroup") / name
+        return path.read_text().strip() if path.is_file() else "max"
+
+    def quota():
+        limit, *period = cgroup("cpu.max").split()
+        if limit == "max":
+            return workers
+        interval, = period
+        return int(limit) // int(interval)
+
+    def rlimit(key, reserve):
+        limit = resource.getrlimit(key)[0]
+        return workers if limit == resource.RLIM_INFINITY else limit // reserve
+
+    if sys.platform == "darwin":
+        def sysctl(key):
+            return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", key], timeout=2))
+
+        probe(lambda: workers if os.uname().machine == "arm64" else 4)
+        probe(lambda: sysctl("hw.activecpu"))
+        probe(lambda: sysctl("hw.memsize") // (2 * 1024**3))
+    else:
+        caps.append(4)
+        if sys.platform == "linux":
+            probe(quota)
+            probe(lambda: workers if (limit := cgroup("memory.max")) == "max" else int(limit) // (2 * 1024**3))
+    probe(lambda: rlimit(resource.RLIMIT_NOFILE, 32))
+    probe(lambda: rlimit(resource.RLIMIT_NPROC, 16))
+    return max(1, min(caps))
