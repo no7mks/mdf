@@ -60,6 +60,7 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
     prefix = ["git"] if replace else ["git", "--no-replace-objects"]
     spec = f"{ref}:{path}"
     literal = f":(literal){path}" if replace else path
+    listing = [*prefix, "ls-tree", ref, "--", literal]
     show = [*prefix, "show", spec]
     reads = _current_reads()
     # 只有固定的仓库根相对路径能使用单行 cat-file 请求。
@@ -77,7 +78,10 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
         proc = run_probe(args, cwd=repo, input=spec.encode() + b"\n", capture_output=True)
         if proc.returncode:
             if not check:
-                return True, None
+                # check=False 只针对正文。严格复查树项，已失败的合读不能补成成功。
+                entry = run(listing, cwd=repo).stdout
+                if entry:
+                    return entry.startswith(("100644 blob ", "100755 blob ")), None
             raise MDFError(proc.stderr.decode(errors="replace") or f"无法读取 {spec}", code="command_failed")
         header, _, body = proc.stdout.partition(b"\n")
         missing = proc.stdout == spec.encode() + b" missing\n"
@@ -94,7 +98,7 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
             return True, text
 
     # missing 既可能是路径不存在，也可能是对象丢失。沿原路径取得诊断，不能据此补过。
-    entry = run([*prefix, "ls-tree", ref, "--", literal], cwd=repo).stdout
+    entry = run(listing, cwd=repo).stdout
     if not entry:
         return None
     if not entry.startswith(("100644 blob ", "100755 blob ")):

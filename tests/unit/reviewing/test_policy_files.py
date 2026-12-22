@@ -68,6 +68,24 @@ def test_policy_read_cannot_hide_lost_or_truncated_objects(tmp_path, monkeypatch
         finally:
             saved.rename(path)
     assert manifest_at_tree(repo, head, required=True) == expected
+    tree = git(repo, 'rev-parse', head + ':.mdf').stdout.strip()
+    tree_path = repo / '.git/objects' / tree[:2] / tree[2:]
+    for obj, code in ((tree_path, 'command_failed'), (path, 'invalid_rules')):
+        saved = obj.rename(tmp_path / 'original')
+        try:
+            data = saved.read_bytes()
+            obj.write_bytes(data[:len(data) // 2])
+            with pytest.raises(MDFError) as failed:
+                manifest_at_tree(repo, head, required=False)
+            assert failed.value.code == code
+            if obj == tree_path:
+                assert tree in str(failed.value) and str(obj.relative_to(repo)) in str(failed.value)
+            else:
+                assert str(failed.value) == f'无法读取 {head}:.mdf/manifest.yaml'
+        finally:
+            saved.replace(obj)
+        assert manifest_at_tree(repo, head, required=True) == expected
+
     run = gitutil.run_probe
     calls = []
 
