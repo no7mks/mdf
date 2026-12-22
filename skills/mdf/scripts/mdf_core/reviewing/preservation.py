@@ -4,7 +4,7 @@ from pathlib import Path
 
 from mdf_core.hub.store import hub_root, transaction
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
-from mdf_core.workspace.gitutil import git_is_clean
+from mdf_core.workspace.gitutil import git_is_clean, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import identity, states
 from .incremental_route import old_findings
@@ -44,15 +44,16 @@ def collect(repo, source, original, prior):
     """逐层验原输入和已有回执，未验收的 resolved 不关闭父轮旧项。"""
     from .local_context import boundary_input, prepare_run, validate_repair
     from .adjudication import summaries
-    from .local_context import verify_run
+    from .local_context import verify_prepared
     retained = summaries(prior)
     findings = old_findings(prior)
     plans, failed, folder = [], {}, source
+    parent = None
     while True:
         saved = read_json(folder / 'plan.json')
         require(not saved.get('review_snapshot') and not saved.get('integration_repair')
                 and not saved['context_file'] and not saved['dirty'], f'不能移动在途绑定 {folder}')
-        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True, original=original)
+        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent)
         if folder != source:
             validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
         plans.append(saved['plan_sha256'])
@@ -81,10 +82,14 @@ def collect(repo, source, original, prior):
         else:
             require(not any(folder.glob('boundary-*.json')), '旧包缺少边界索引')
         require(expected == {p.stem for p in reports.glob('*.json')}, '旧包回执无法归属')
-        if (folder / 'adjudications.json').exists():
-            _, report = verify_run(repo, folder, historical=True, original=original)
-            retained.update(summaries(report))
-        if not (folder / 'repair').exists():
+        # 子窗只接收已完整回放的直接父层。末层缺少裁定时仍按部分回执处理。
+        decided = (folder / 'adjudications.json').exists()
+        child = (folder / 'repair').exists()
+        if decided or child:
+            parent = verify_prepared(repo, folder, ctx, record, historical=True)
+            if decided:
+                retained.update(summaries(parent[1]))
+        if not child:
             break
         folder = folder / 'repair'
         original = original / 'repair'
@@ -137,7 +142,12 @@ def replacement(repo, root, data, anchor, prior, saved):
     from .rule_review import rule_diffs, policy_diffs
     require(rule_diffs(repo, old['head'], info['head']) or policy_diffs(repo, old['head'], info['head']),
             '原请求起审后没有规则变化，须原入口续办')
-    previous, plans, failures = collect(repo, source, root, prior)
+    initial = collect(repo, source, root, prior)
+    with review_object_reads(fresh=True):
+        checked = collect(repo, source, root, prior)
+    require(initial == checked, f'旧包或停止依据发生变化 {source}')
+    previous, plans, failures = checked
+    require(inventory(source) == stamp, f'旧包或停止依据发生变化 {source}')
     actual = dict(info, inventory=stamp, plans=plans, failures=failures)
     if saved or pending:
         require(info == actual, f'旧包或停止依据发生变化 {source}')

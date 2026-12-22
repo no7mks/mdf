@@ -27,9 +27,9 @@ _FIXED_READ = re.compile(
 
 
 @contextmanager
-def review_object_reads():
+def review_object_reads(*, fresh=False):
     """仅在同一次审查回放中复用固定 Git 对象的元数据。"""
-    if _review_reads.get() is not None:
+    if not fresh and _review_reads.get() is not None:
         yield
         return
     token = _review_reads.set({})
@@ -141,8 +141,8 @@ def ensure_clean(repo: Path) -> None:
     )
 
 
-def current_branch(repo: Path) -> str:
-    require_git_root(repo)
+def branch_name(repo: Path) -> str:
+    """与 git branch --show-current 一致，detached HEAD 返回空串。"""
     # 普通 loose ref 每次现读。packed、符号引用及特殊布局继续由 Git 判定。
     dirs = resolve_git_dirs(repo)
     if dirs:
@@ -157,7 +157,12 @@ def current_branch(repo: Path) -> str:
         except (OSError, UnicodeError, ValueError):
             pass
     result = run(["git", "branch", "--show-current"], cwd=repo)
-    name = result.stdout.strip()
+    return result.stdout.strip()
+
+
+def current_branch(repo: Path) -> str:
+    require_git_root(repo)
+    name = branch_name(repo)
     if not name:
         raise MDFError("Detached HEAD is unsupported", code="detached_head")
     return name

@@ -122,7 +122,7 @@ def active(repo, data):
     return path, state
 
 
-def authorize(repo, data, review, left, head, saved=None, *, shared=None):
+def authorize(repo, data, review, left, head, saved=None, *, observed=None, anchor=None):
     if saved is None:
         attempt = active(repo, data)
         snap = attempt[1]['review_snapshot'] if attempt else None
@@ -138,7 +138,14 @@ def authorize(repo, data, review, left, head, saved=None, *, shared=None):
     actual = build_plan(repo, None, fixed, left, explicit_head=head, ref_oids=refs)
     require(actual['review'] == review, '冻结合流证据与 Git 不符')
     from .rechecks import check_frozen_parent
-    check_frozen_parent(repo, data, snap, shared=shared)
+    if observed is None:
+        check_frozen_parent(repo, data, snap, anchor=anchor)
+    else:
+        from .history import Evaluation
+        confirmation = Evaluation()
+        with confirmation.reading():
+            check_frozen_parent(repo, data, snap, anchor=anchor)
+        require(confirmation.evidence() == observed.evidence(), '合流父证据已变化或丢失')
     return snap
 
 
@@ -160,7 +167,12 @@ def complete_bound(repo, path, state, head, remote, *, retry_check=None):
     if 'review_snapshot' in state:
         require('review_bound' in state and state.get('snapshot_sha256') == digest(state['review_snapshot']), '本轮绑定状态残缺')
         from .rechecks import check_frozen_parent
-        check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
+        if state.get('review_bound'):
+            from .history import Evaluation
+            with Evaluation().reading():
+                check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
+        else:
+            check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
     if not (state.get('review_bound') or state.get('review_binding') or state.get('superseded')):
         return
     from .history import verify_integration
