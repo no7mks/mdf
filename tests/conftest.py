@@ -131,3 +131,43 @@ def pytest_xdist_auto_num_workers(config):
     probe(lambda: rlimit(resource.RLIMIT_NOFILE, 32))
     probe(lambda: rlimit(resource.RLIMIT_NPROC, 16))
     return max(1, min(caps))
+
+
+def pytest_configure_node(node):
+    # xdist 会把 worker 本地的 dist 重置为 no。
+    if node.config.option.dist == "worksteal":
+        node.workerinput["mdf_worksteal"] = True
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """将长 Review 链放在 worksteal 各初始队列前端，其余用例保持相对顺序。"""
+    worker = getattr(config, "workerinput", {})
+    if not worker.get("mdf_worksteal") or worker["workercount"] < 2:
+        return
+    chains = (
+        "test_new_authorization_after_switch",
+        "test_switched_repair_hub_round",
+        "test_repair_next_chain_and_material_tail",
+        "test_consecutive_merges_verify_e_and_drop_old_rechecks",
+        "test_switch_bound_repair",
+        "test_merge_design_snapshot_and_tail",
+        "test_recheck_materials_and_merge_handoff",
+        "test_superseded_preserves_inherited_item_and_rejects_missing_parent",
+    )
+    priority, rest = [], []
+    for item in items:
+        if getattr(item, "originalname", None) in chains:
+            priority.append(item)
+        else:
+            rest.append(item)
+    if not priority:
+        return
+    priority.sort(key=lambda item: chains.index(item.originalname))
+    # xdist 依次将剩余项数整除以剩余 worker 数，余数留给后面的队列。
+    count = min(worker["workercount"], len(items))
+    start = 0
+    for i in range(count):
+        rest[start:start] = priority[i::count]
+        start += (len(items) - start) // (count - i)
+    items[:] = rest

@@ -53,6 +53,7 @@
 ## 入口
 
 在仓库根执行；pytest 默认 `-n auto --maxprocesses=10 --dist worksteal` 并行。
+worksteal 按实际 worker 数把耗时较长的 Review 链分散到各队列前端，其余项保持相对顺序。调度不读取历史报告。
 macOS arm64 默认最多 10 个 worker，其他平台或资源未知时最多 4 个。
 auto 还按可用 CPU、内存、进程及文件描述符限制下调，Linux 读取 cgroup v2 的配额。
 手动提高上限须同时指定 `-n N --maxprocesses=N`。
