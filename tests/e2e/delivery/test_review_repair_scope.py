@@ -5,7 +5,7 @@ from mdf_core.workspace.clear_commits import load
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_hub import hub, ids, report
-from support_review import adjudicate
+from support_review import adjudicate, local_request, submit_verdict
 from test_incremental_plan import started
 from test_review_packets import answer, boundary, read, record, save, stage
 from test_review_integration import respond
@@ -19,6 +19,7 @@ MOVED = 'src/moved.test.py'
 IMPL = 'src/impl.py'
 OWN = 'src/own.py'
 RENAMED = 'src/renamed.py'
+BIN = 'scripts/process-tests/payload.bin'
 BOTH = A + ':1 ' + B + ':1'
 
 
@@ -254,8 +255,15 @@ def test_ac3_owner_gate_changed_lines_and_close_exits(python_exe, tmp_path):
         assert not load(repo, 'code_review')
     assert repair_receipts(python_exe, repo, repair, 'r1-r1-f1', B + ':1').returncode == 0
     assert load(repo, 'code_review') is None
+    reason = 'B:1 与原 finding 无因果关系，resolved 打回'
     repair_receipts(python_exe, repo, repair, 'r1-r1-f1', B + ':1', state='reopened')
-    adjudicate(python_exe, repo, repair)
+    request = local_request(repair)
+    request['basis'] = reason
+    request['adjudications'][0]['reason'] = reason
+    verdict = payload(submit_verdict(python_exe, repo, repair, request))['result']
+    assert verdict['decision'] == 'changes_requested'
+    saved = read(repair / 'adjudications.json')['revisions'][-1]['request']
+    assert saved['basis'] == reason and saved['adjudications'][0]['reason'] == reason
     assert record(python_exe, repo, run).returncode
     assert load(repo, 'code_review') is None
 
@@ -299,6 +307,26 @@ def test_ac3_owner_gate_changed_lines_and_close_exits(python_exe, tmp_path):
     assert plan['exact_moves'].get(A) == MOVED
     assert repair_receipts(python_exe, repo, repair, 'r1-r1-f1', A + ':1').returncode == 0
     assert repair_receipts(python_exe, repo, repair, 'r1-r1-f1', MOVED + ':1').returncode == 0
+
+    _, repo, _ = started(python_exe, tmp_path / 'binary')
+    seed(repo)
+    (repo / BIN).write_bytes(b'\xff\xfe\x00v1')
+    commit(repo)
+    run = tmp_path / 'binary-run'
+    parent = first_round(python_exe, repo, run, [finding('r1-r1-f1', BIN, evidence=BIN + ':1 ' + B + ':1')])
+    (repo / BIN).write_bytes(b'\xff\xfe\x00v2')
+    write(repo, B, 'value = 2\nkeep\n')
+    commit(repo)
+    repair = run / 'repair'
+    payload(packet(python_exe, repo, repair, '--against', parent, '--single-incremental'))
+    assert BIN in read(repair / 'plan.json')['plan']['slots'][0]['paths']
+    for evidence in (BIN + ':999', B + ':999', B + ':2'):
+        failed = repair_receipts(python_exe, repo, repair, 'r1-r1-f1', evidence)
+        if not failed.returncode:
+            failed = record(python_exe, repo, run)
+        assert failed.returncode and 'invalid_review_report' in failed.stderr
+        assert not load(repo, 'code_review')
+    assert payload(close_ok(python_exe, repo, run, repair, 'r1-r1-f1', B + ':1'))['result']['recorded']
 
 
 def test_ac4_scope_and_permission_isolation(python_exe, tmp_path):

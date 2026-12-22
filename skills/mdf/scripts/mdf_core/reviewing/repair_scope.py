@@ -26,10 +26,10 @@ def _hunk_lines(patch):
             continue
         if old is None:
             continue
-        if line.startswith('+') and not line.startswith('+++'):
+        if line.startswith('+'):
             added.add(new)
             new += 1
-        elif line.startswith('-') and not line.startswith('---'):
+        elif line.startswith('-'):
             deleted.add(old)
             old += 1
         elif line.startswith(' '):
@@ -39,7 +39,10 @@ def _hunk_lines(patch):
 
 
 def _blob_lines(repo, ref, path):
-    shown = git(repo, 'show', f'{ref}:{path}', check=False)
+    try:
+        shown = git(repo, 'show', f'{ref}:{path}', check=False)
+    except UnicodeDecodeError:
+        return 0
     if shown.returncode:
         return 0
     text = shown.stdout
@@ -52,9 +55,11 @@ def change_index(repo, left, head, rows, patches):
     index = {}
     for path, row in rows.items():
         added, deleted = _hunk_lines(patches.get(path, ''))
-        textless = bool(row['is_binary'] or (row['added'] == 0 and row['deleted'] == 0 and not added and not deleted))
+        binary = bool(row['is_binary'])
+        textless = bool(binary or (row['added'] == 0 and row['deleted'] == 0 and not added and not deleted))
         index[path] = dict(added=sorted(added), deleted=sorted(deleted), textless=textless,
-                           left_count=_blob_lines(repo, left, path), head_count=_blob_lines(repo, head, path))
+                           left_count=0 if binary else _blob_lines(repo, left, path),
+                           head_count=0 if binary else _blob_lines(repo, head, path))
     return index
 
 
@@ -77,5 +82,14 @@ def added_resolved_ok(evidence, finding_path, reviewed, lines):
         return False
     own = lines.get(finding_path) or {}
     if own.get('textless'):
-        return any(path in lines for path, _ in hits)
+        return any(_textless_hit(finding_path, path, line, lines) for path, line in hits)
     return any(_changed_line(lines[path], line) for path, line in hits if path in lines)
+
+
+def _textless_hit(finding_path, path, line, lines):
+    info = lines.get(path)
+    if not info:
+        return False
+    if path == finding_path:
+        return 1 <= line <= max(info['left_count'], info['head_count'])
+    return _changed_line(info, line)
