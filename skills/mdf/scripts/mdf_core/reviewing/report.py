@@ -131,14 +131,21 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
             require(anchored(evidence), '保留旧项需要定位证据', evidence_path)
         else:
             require(anchored(evidence), '关闭旧问题需要定位证据', evidence_path)
-            if item['state'] == 'resolved' and old[key]['untouched_path'] and not packet_only:
-                plan = ctx['review_plan']
-                changed = ctx['paths']
-                if 'classification' in plan:
-                    changed = [entry['path'] for entry in plan['classification']['paths'] if entry['kind'] == 'changed']
-                paths = (*changed, *plan.get('contract_changes', ()))
-                require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
-                        'untouched_path 解决证据须引用本轮路径', evidence_path)
+            if item['state'] == 'resolved' and not packet_only:
+                added = ctx.get('repair_added') or ()
+                if (added and old[key].get('path') in added) or old[key]['untouched_path']:
+                    plan = ctx['review_plan']
+                    changed = ctx['paths']
+                    if 'classification' in plan:
+                        changed = [entry['path'] for entry in plan['classification']['paths'] if entry['kind'] == 'changed']
+                    paths = (*changed, *plan.get('contract_changes', ()))
+                    if added and old[key].get('path') in added:
+                        from .repair_scope import added_resolved_ok
+                        require(added_resolved_ok(evidence, old[key]['path'], paths, ctx.get('repair_lines', {})),
+                                '新增项解决证据须引用本轮入审净变化路径的实际变化行', evidence_path)
+                    else:
+                        require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
+                                'untouched_path 解决证据须引用本轮路径', evidence_path)
     number = ctx['review_plan']['round_number']
     seen = set()
     findings_path = child(path, "findings")

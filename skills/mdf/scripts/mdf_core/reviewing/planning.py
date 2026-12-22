@@ -3,6 +3,7 @@ from mdf_core.lifecycle.delivery_state import digest
 from .boundaries import graph
 from .capacity import exact_moves, measure_changes
 from .incremental_route import old_findings, route
+from .repair_scope import added_paths, change_index
 from .scope import changed_paths, review_paths
 from .sharding import plan_review
 
@@ -17,11 +18,15 @@ def pointers(slot, config, files, contracts):
 
 def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=False, dirty=False, required=False,
            frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False,
-           selected=None):
+           selected=None, repair=False):
     changed = changed_paths(repo, left, head, dirty)
     contracts = sorted(p for p in changed if any(m.contract(p) for m in config.modules.values()))
-    paths = sorted(set(selected)) if selected is not None else (
+    selected_paths = sorted(set(selected)) if selected is not None else (
         sorted(set(frozen['paths'])) if frozen is not None else review_paths(changed, config))
+    added = []
+    if repair and not dirty and previous and frozen is None:
+        added = added_paths(repo, left, head, config, changed, selected_paths, contracts, previous)
+    paths = sorted(set(selected_paths) | set(added))
     rows, patches, files = measure_changes(repo, left, head, set(paths) | set(contracts), dirty)
     evidence = frozen or {}
     required = bool(required or dirty or contracts or old_findings(previous) or rules_changed or
@@ -40,6 +45,8 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     plan.update(left=left, head=head, dirty=dirty, single_incremental=single, contract_changes=contracts, exact_moves=moves,
                 round_number=prior_plan['round_number'] + 1 if prior_plan else 1,
                 rules_changed=rules_changed, integration=evidence)
+    if added:
+        plan['permission_moves'] = exact_moves({p: rows[p] for p in selected_paths})
     boundary_contracts = contracts
     if review_snapshot and ('rules_or_contract_changed' in evidence['reasons'] or any(m.contracts for m in config.modules.values())):
         from mdf_core.lifecycle.incremental_plan import rule_paths, surface
@@ -97,5 +104,8 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
     from .context import rules_fingerprint
     plan['rules_sha256'] = rules_fingerprint(rules)
     plan['plan_sha256'] = digest(plan)
-    return dict(paths=paths, diff=''.join(patches[p] for p in paths), contract_diffs={p: patches[p] for p in contracts},
-                review_plan=plan, numstat=[{k: rows[p][k] for k in ('path', 'added', 'deleted')} for p in paths])
+    result = dict(paths=paths, diff=''.join(patches[p] for p in paths), contract_diffs={p: patches[p] for p in contracts},
+                  review_plan=plan, numstat=[{k: rows[p][k] for k in ('path', 'added', 'deleted')} for p in paths])
+    if added:
+        result.update(repair_added=added, repair_lines=change_index(repo, left, head, rows, patches))
+    return result

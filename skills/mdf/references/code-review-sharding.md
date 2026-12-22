@@ -173,6 +173,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 修复须触及上轮 finding 或结果为 finding 的边界所指文件，含证据引用、契约、边界两端和精确移动目标。
   - [独立补审](code-review-repair.md#恢复与独立补审)核准的路径也计入本窗相关范围。
     实际净变化强制纳入分片与回执，含 sourceset 外或命中 ignore 的可审文件。专用根不享受此例外。
+  - 本地交付 clean `repair` 另将直接父轮 finding 自身在本窗净变化、且原本未入选的可审路径补入本轮 `paths`。
+    规则路径、文档、收口材料与 module `ignore` 不自动补入。补入后对应旧项 `untouched_path=false`。
+    `exact_moves` 按扩围后的入审路径计算路由；仅当发生补入时另记 `permission_moves`，准修仍按原选集，扩围映射不反向授权。
   - 仅可附带测试与收口记录。多轮在上轮目录继续追加 repair。未触及片不重派。验证只跑适用 module 的 smart。
 - 完整交付收口用 `review-record --run-dir <run>` 及 [Record 参数](code-review-repair.md)。保留首次目录至收口。
   - 核对 plan_sha256、全部必需回执、修复窗和终稿记录。不得夹带无关改动。
