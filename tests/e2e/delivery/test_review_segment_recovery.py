@@ -225,3 +225,105 @@ def test_extended_boundary_isolated_from_original_hub_worker(python_exe, tmp_pat
     check['evidence'] = 'lib/use.py:1'
     save(last / 'reports/boundary.json', final)
     assert advance(exe, repo, root)['action'] == 'accept'
+
+
+def test_extension_revalidates_parent_inside_hub_transaction(python_exe, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from mdf_core.hub import store
+    exe = python_exe
+    repo, root, left, second = two_steps(exe, tmp_path)
+    finish(exe, repo, second)
+    assert advance(exe, repo, root)['action'] == 'accept'
+    original = read(root / 'plan.json')
+    (repo / 'src/own.py').write_text('third\n')
+    commit(repo)
+    parent = root.parent / 'reports/r1.json'
+    backup = tmp_path / 'saved-parent'
+    transaction = store.transaction
+
+    @contextmanager
+    def move_parent(path):
+        with transaction(path) as hub:
+            parent.rename(backup)
+            yield hub
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, 'transaction', move_parent)
+        failed = packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left)
+        assert failed.returncode and backup.is_file()
+    assert read(root / 'plan.json') == original
+    assert not list(root.parent.glob('recheck-source-*'))
+    backup.rename(parent)
+    assert dispatch(exe, repo, root, left)['recheck']['index'] == 2
+
+
+def test_extension_journal_and_missing_source_recover_without_reissue(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import segments
+    exe = python_exe
+    repo, root, left, second = two_steps(exe, tmp_path)
+    finish(exe, repo, second)
+    assert advance(exe, repo, root)['action'] == 'accept'
+    before = read(root / 'segments.json')
+    (repo / 'src/own.py').write_text('third\n')
+    commit(repo)
+    opts = ('--verify-recheck', '--single-incremental', '--against', left)
+    replace = Path.replace
+
+    def stop_publish(path, dest):
+        if dest == root:
+            raise OSError('发布新层前中断')
+        return replace(path, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'replace', stop_publish)
+        assert packet(exe, repo, root, *opts).returncode
+    assert not root.exists() and (root.parent / '.next-extension.json').is_file()
+
+    def stop_step(*args):
+        raise OSError('发布后首段前中断')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(segments, 'publish', stop_step)
+        assert packet(exe, repo, root, *opts).returncode
+    assert not (root.parent / '.next-extension.json').exists()
+    ref = root / 'source.json'
+    backup = ref.rename(tmp_path / 'saved-source')
+    failed = packet(exe, repo, root, *opts)
+    assert failed.returncode and not (root / 'segments/0').exists()
+    assert error_of(failed)['details']['missing_receipt'] == str(ref)
+    backup.rename(ref)
+    resumed = dispatch(exe, repo, root, left)['recheck']
+    assert resumed['index'] == 2 and resumed['action'] == 'review_2a'
+    finish(exe, repo, Path(resumed['run_dir']))
+    assert advance(exe, repo, root)['action'] == 'accept'
+    after = read(root / 'segments.json')
+    assert [s['sha256'] for s in after['seals'][:2]] == [s['sha256'] for s in before['seals']]
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['valid']
+
+
+def test_recheck_correction_needs_latest_adjudication_and_restores_sealed_shard(python_exe, tmp_path):
+    from support_review import local_request, submit_verdict
+    exe = python_exe
+    repo, root, left, second = two_steps(exe, tmp_path)
+    finish(exe, repo, second, finding=True)
+    old, = read(second / 'adjudications.json')['revisions']
+    receipt = read(second / 'reports/r1.json')
+    receipt['findings'][0]['impact'] = '实际路径已复核'
+    save(second / 'reports/r1.json', receipt)
+    payload(packet(exe, repo, second, '--stage', 'boundary'))
+    assert advance(exe, repo, root)['action'] == 'adjudicate'
+    assert not (second / 'seal.json').exists()
+    request = dict(local_request(second), previous_sha256=old['sha256'], basis='复核实际调用点后的补充裁定')
+    request['adjudications'][0]['reason'] = '实际调用点仅诊断日志受影响'
+    payload(submit_verdict(exe, repo, second, request))
+    assert advance(exe, repo, root)['action'] == 'accept'
+    accepted = payload(packet(exe, repo, root, '--stage', 'recheck'))['result']
+    shard = second / 'shard-r1.json'
+    backup = shard.rename(tmp_path / 'saved-shard')
+    failure = error_of(packet(exe, repo, root, '--stage', 'recheck'))
+    details = failure['details']
+    assert failure['error'] == 'invalid_review_report' and details['missing_receipt'] == str(shard)
+    assert details['left'] == left and details['commit'] == sha(repo)
+    assert '--stage recheck ' in details['next_action'] and str(root) in details['next_action']
+    backup.rename(shard)
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
