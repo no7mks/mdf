@@ -115,31 +115,48 @@ def test_freeze_and_open_merge_reject_tampered_parent_chain(python_exe, tmp_path
     assert blocked.returncode and plan['base']
 
 
+def blocked_recheck(exe, repo, state_path, run, left, reason):
+    before = state_path.read_bytes()
+    error = error_of(packet(exe, repo, run, '--verify-recheck', '--single-incremental', '--against', left))
+    assert error['error'] == 'invalid_review_report' and error['details']['reason'] == reason
+    assert error['details']['left'] == left and error['details']['head'] == sha(repo)
+    assert state_path.read_bytes() == before and not run.exists()
+
+
 def test_merge_input_and_previous_review_block_recheck(python_exe, tmp_path):
     exe = python_exe
     repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
     path = chain_file(repo, recorded)
     original = path.read_text()
     empty_chain(path)
-    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
-    state = read(target_integration.state_path(repo, 'feature/service-health'))
-    assert state.get('merge_input') and not state.get('review_snapshot')
-    blocked = packet(exe, repo, root / 'next', '--verify-recheck', '--single-incremental', '--against', sha(repo))
-    assert blocked.returncode and error_of(blocked)['details']['reason'] == 'active_merge'
+    error = error_of(mdf(exe, 'incremental-integration', '--repo', str(repo)))
+    assert error['error'] == 'invalid_review_report' and error['details']['reason'] == 'foreign'
+    assert error['details']['path'] == 'src/own.py'
+    state_path = target_integration.state_path(repo, 'feature/service-health')
+    state = read(state_path)
+    assert state['merge_input']['before'] == state['base'] and 'review_snapshot' not in state
+    assert 'accepted_head' not in state
+    run = root / 'next'
+    blocked_recheck(exe, repo, state_path, run, sha(repo), 'active_merge')
     path.write_text(original)
     plan, opts = integrate(exe, repo, tmp_path)
-    run = root / 'next'
+    assert plan['base'] == state['base']
     payload(packet(exe, repo, run, *opts))
     complete_merge(exe, repo, run)
-    early = packet(exe, repo, run / 'next', '--verify-recheck', '--single-incremental', '--against', recorded['head'])
-    assert early.returncode and error_of(early)['details']['reason'] == 'accepted_merge'
+    accepted = read(state_path)
+    blocked_recheck(exe, repo, state_path, run / 'next', recorded['head'], 'accepted_merge')
     advance_target(origin, 'second note')
     empty_chain(path)
-    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
-    state = read(target_integration.state_path(repo, 'feature/service-health'))
-    assert state.get('previous_review')
-    blocked = packet(exe, repo, run / 'next', '--verify-recheck', '--single-incremental', '--against', plan['base'])
-    assert blocked.returncode and error_of(blocked)['details']['reason'] in {'accepted_merge', 'active_merge'}
+    error = error_of(mdf(exe, 'incremental-integration', '--repo', str(repo)))
+    assert error['error'] == 'invalid_review_report' and 'Recheck 链接摘要不符' in error['message']
+    pending = read(state_path)
+    assert pending['base'] == accepted['accepted_head'] and pending['previous_review']['run_dir'] == str(run)
+    assert pending['previous_review']['verified_sha256'] == accepted['verified_sha256']
+    assert not {'accepted_head', 'review_snapshot', 'snapshot_sha256', 'review_binding'} & pending.keys()
+    blocked_recheck(exe, repo, state_path, run / 'next', plan['base'], 'active_merge')
+    path.write_text(original)
+    resumed, _ = integrate(exe, repo, tmp_path)
+    assert resumed['base'] == pending['base'] and read(state_path)['review_snapshot']['base'] == resumed['base']
 
 
 def test_old_recheck_root_cannot_join_new_full_chain(python_exe, tmp_path):
