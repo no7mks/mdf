@@ -298,8 +298,8 @@ def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, e
     assert json.loads(output.read_text()) == valid
 
 
-def test_review_context_validates_committed_coverage(python_exe, tmp_path, monkeypatch):
-    _, work, context = ready_context(python_exe, tmp_path, monkeypatch)
+def test_review_context_validates_committed_coverage(python_exe, tmp_path):
+    work, context = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     key = 'changes/unreleased/service-health/verification-report.json'
     config = work / '.mdf/modules.yaml'
     config.write_text(config.read_text() + '\nverification:\n  smoke:\n    command: "true"\n    coverage:\n      targets:\n        lines: 80\n')
