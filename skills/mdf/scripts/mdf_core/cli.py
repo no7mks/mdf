@@ -42,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
     bug_close.add_argument("bug_id")
     bug_close.add_argument("--repo", required=True)
     bug_close.add_argument("--fixed-in", required=True)
+    bug_close.add_argument("--delivery-record")
+    bug_close.add_argument("--reproduction", action="append", default=[])
+    bug_close.add_argument("--review", action="append", default=[])
     bug_close.set_defaults(func=command_bug_close)
 
     info = subparsers.add_parser("info")
@@ -338,11 +341,15 @@ def build_parser() -> argparse.ArgumentParser:
     delivery = subparsers.add_parser("delivery")
     delivery.add_argument(
         "action",
-        choices=("status", "check", "record", "roster-join", "roster", "resolve-version",
+        choices=("status", "check", "record", "roster-join", "roster", "resolve-version", "seal-materials",
                  "route", "complete-stage"),
     )
     delivery.add_argument("--repo", required=True)
     delivery.add_argument("--version")
+    delivery.add_argument("--prepare-closed")
+    delivery.add_argument("--delivery-record")
+    delivery.add_argument("--reproduction", action="append", default=[])
+    delivery.add_argument("--review", action="append", default=[])
     delivery.add_argument("--source", help="route：恢复已收尾的 support hotfix")
     delivery.add_argument("--stage", choices=(*STAGES, "finish", "verify"))
     delivery.add_argument("--yolo", action="store_true", help="route：pr/close-out 入口无需确认")

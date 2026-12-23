@@ -32,6 +32,19 @@ def command_bug_close(args) -> None:
     start, end, _ = frontmatter_span(text)
     frontmatter = _set_field(text[start:end], "fixed_in", version)
     frontmatter = _set_field(frontmatter, "status", "closed")
-    path.write_text(text[:start] + frontmatter + text[end:], encoding="utf-8")
-    emit({"ok": True, "operation": "bug-close", "id": args.bug_id,
-          "status": "closed", "fixed_in": version})
+    expected = text[:start] + frontmatter + text[end:]
+    output = dict(ok=True, operation="bug-close", id=args.bug_id, status="closed", fixed_in=version)
+    if args.delivery_record or args.review or args.reproduction:
+        from mdf_core.lifecycle.delivery_state import locate
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        from mdf_core.reviewing.material_pending import prepare_bug, finish_bug
+        if not args.delivery_record:
+            raise MDFError("缺少关闭记录", code="invalid_arguments")
+        with finish_lock(repo):
+            root, data = locate(repo)
+            pending = prepare_bug(repo, root, data, args, args.bug_id, path, version, expected)
+            path.write_text(expected, encoding="utf-8")
+            finish_bug(repo, pending, path, output)
+    else:
+        path.write_text(expected, encoding="utf-8")
+    emit(output)

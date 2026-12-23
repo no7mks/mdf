@@ -55,3 +55,67 @@ def test_fact_entry_requires_real_checked_round(python_exe, tmp_path, authorized
     assert packet(exe, repo, run, '--stage', 'recheck').returncode
     backup.rename(saved)
     assert payload(packet(exe, repo, run, '--stage', 'recheck'))['result']['valid']
+
+
+def test_hotfix_preparation_survives_later_commit_and_missing_result(python_exe, tmp_path):
+    from mdf_test_support import write_work_objectives
+    from mdf_core.workspace.gitutil import git_common_dir
+    from support_delivery import local_repo
+    exe = python_exe
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(exe, 'start', '--repo', str(origin), '--kind', 'hotfix', '--name', 'fix-login',
+                            '--objectives-file', str(write_work_objectives(tmp_path))))['worktree'])
+    command = ('delivery', 'seal-materials', '--repo', str(repo))
+    assert payload(mdf(exe, 'delivery', 'resolve-version', '--repo', str(repo)))['result']['version'] == '1.2.1'
+    commit(repo)
+    fixed = sha(repo)
+    (repo / 'src/new.py').write_text('value = 1\n')
+    commit(repo)
+    storage, = (git_common_dir(repo) / 'mdf/review-materials').iterdir()
+    result, = storage.glob('pending/*/resolve_version/*/*.result.json')
+    backup = result.rename(tmp_path / 'saved-result.json')
+    assert mdf(exe, *command).returncode and not (storage / 'index.json').exists()
+    backup.rename(result)
+    ref, = payload(mdf(exe, *command))['result']['sealed']
+    assert ref['kind'] == 'resolve_version' and ref['head'] == fixed
+    before = (storage / 'index.json').stat().st_mtime_ns
+    assert payload(mdf(exe, *command))['result']['sealed'] == []
+    assert (storage / 'index.json').stat().st_mtime_ns == before
+
+
+def test_close_bug_and_recheck_use_original_commit(python_exe, tmp_path):
+    from mdf_test_support import BUG_NAME, write_release_objectives
+    from support_delivery import local_repo
+    from mdf_core.execution.verify_run import run_verify_command
+    exe = python_exe
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(exe, 'start', '--repo', str(origin), '--kind', 'release', '--version', '1.3.0',
+                            '--objectives-file', str(write_release_objectives(tmp_path))))['worktree'])
+    bug = repo / 'docs/bugs' / BUG_NAME
+    bug.write_text(bug.read_text().replace('status: open', 'status: fixed'))
+    (repo / 'src/timeout.py').write_text('TIMEOUT = 2\n')
+    commit(repo)
+    fix = sha(repo)
+    record = repo / 'changes/unreleased/1.3.0/bug-close.md'
+    results = []
+    for i in range(2):
+        with record.open('a') as stream:
+            stream.write(f'# bug-CD34 第 {i+1} 次核验\n\n核对超时上限。\n')
+        test = run_verify_command(repo, f"'{exe}' -B -c 'from src.timeout import TIMEOUT; assert TIMEOUT == 2'", entry='quick')
+        save(tmp_path / 'test.json', dict(test, id='bug-CD34', case='timeout', passed=True))
+        review = dict(id='bug-CD34', reviewed_head=sha(repo), fix_commits=[fix], review_paths=['src/timeout.py'],
+                      decision='pass', evidence='src/timeout.py:1')
+        opts = ['--repo', str(repo), '--delivery-record', str(record), '--reproduction', str(tmp_path / 'test.json'),
+                '--review', str(tmp_path / 'review.json')]
+        args = ['bug', 'close', 'bug-CD34', '--fixed-in', '1.3.0'] if not i else ['delivery', 'seal-materials', '--prepare-closed', 'bug-CD34']
+        save(tmp_path / 'review.json', dict(review, unresolved=['timeout']))
+        assert mdf(exe, *args, *opts).returncode
+        save(tmp_path / 'review.json', review)
+        payload(mdf(exe, *args, *opts))
+        commit(repo)
+        results.append(sha(repo))
+    refs = payload(mdf(exe, 'delivery', 'seal-materials', '--repo', str(repo)))['result']['sealed']
+    assert [r['head'] for r in refs] == results and all(r['kind'] == 'bug_close' for r in refs)
+    assert 'fixed_in: 1.3.0' in bug.read_text()

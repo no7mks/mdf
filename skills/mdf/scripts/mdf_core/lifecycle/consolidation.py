@@ -156,6 +156,8 @@ def consolidate(repo, args):
     source = current_branch(repo)
     start_head = sha(repo, "HEAD")
     root, data = locate(repo)
+    from mdf_core.reviewing.material_pending import seal
+    seal(repo, data)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
     path = root / "objectives.md"

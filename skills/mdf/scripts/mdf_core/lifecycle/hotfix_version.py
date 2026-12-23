@@ -127,6 +127,10 @@ def freeze_version(repo, root, data, requested=None):
         raise MDFError("hotfix 已固定版本，不得重新定版", code="hotfix_version_changed")
     version = fixed or requested or next_patch(repo, data["branch"])
     if details["version"] is None and data.get("version") is None:
+        from mdf_core.reviewing.material_pending import prepare_version, finish
+        pending = prepare_version(repo, root, data, version, requested)
         data["version"] = version
-        write_json(safe(repo, root / "delivery.json"), data)
+        path = safe(repo, root / "delivery.json")
+        write_json(path, data)
+        finish(repo, pending, path, dict(ok=True, operation='delivery-resolve-version', result=dict(version=version, tag='v' + version)))
     return {"version": version, "tag": f"v{version}"}

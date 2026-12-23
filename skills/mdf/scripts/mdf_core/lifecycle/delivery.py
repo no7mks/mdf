@@ -14,7 +14,7 @@ from mdf_core.lifecycle.delivery_state import (
     write_json,
 )
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.workspace.gitutil import current_branch, repo_path, require_git_root
+from mdf_core.workspace.gitutil import branch_details, current_branch, repo_path, require_git_root
 from mdf_core.foundation.paths import load_manifest
 from mdf_core.lifecycle.roster import (
     apply_roster_patch,
@@ -203,13 +203,31 @@ def command_delivery(args):
         emit({"ok": True, "operation": "delivery-route", "result": result})
         return
     root, data = locate(repo)
-    if args.action == "resolve-version":
+    if args.action == "seal-materials":
+        from .pull_finish import finish_lock
+        from mdf_core.reviewing.material_pending import seal, prepare_bug, finish_bug
+        with finish_lock(repo):
+            if args.prepare_closed:
+                from .closeout_objects import active_objects
+                item = active_objects(repo).get(args.prepare_closed)
+                version = branch_details(data['branch'])['version'] or data.get('version')
+                if not item or item[0] != 'bug' or item[2].get('status') != 'closed' or not version or item[2].get('fixed_in') != version or not args.delivery_record:
+                    raise MDFError("已关闭 Bug 的版本或记录不符", code="invalid_arguments")
+                path = item[1]
+                pending = prepare_bug(repo, root, data, args, args.prepare_closed, path, version, path.read_text())
+                result = dict(prepared=pending.stem)
+                finish_bug(repo, pending, path, dict(ok=True, result=result))
+            else:
+                result = dict(sealed=seal(repo, data))
+    elif args.action == "resolve-version":
         from mdf_core.lifecycle.hotfix_version import freeze_version
         from mdf_core.workspace.gitutil import ensure_clean
         ensure_clean(repo)
         if current_branch(repo) != data["branch"]:
             raise MDFError("仅 owner 可固定 hotfix 版本", code="stage_branch")
-        result = freeze_version(repo, root, data, args.version)
+        from .pull_finish import finish_lock
+        with finish_lock(repo):
+            result = freeze_version(repo, root, data, args.version)
     elif args.action == "record":
         result = record_stage(repo, root, data, args)
     elif args.action == "check":
