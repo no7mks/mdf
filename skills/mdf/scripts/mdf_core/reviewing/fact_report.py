@@ -84,6 +84,15 @@ def _check(repo, args, materials):
         previous, pending = gate(repo, context, report, args)
         if previous:
             return emit(previous)
+    output = {'ok': True, 'result': result, 'report': report}
+    if materials:
+        complete(repo, pending, context, output)
+    else:
+        update_clear(repo, context, result)
+    emit(output)
+
+
+def update_clear(repo, context, result):
     if context.get('clear_state'):
         from mdf_core.workspace import clear_commits
 
@@ -93,7 +102,3 @@ def _check(repo, args, materials):
             result['recorded'] = clear_commits.record(repo, 'fact_audit', head, expected=base)
         elif result['decision'] == 'changes_requested' and state['same_scope']:
             clear_commits.invalidate(repo, 'fact_audit', head, expected=base)
-    output = {'ok': True, 'result': result, 'report': report}
-    if materials:
-        complete(repo, pending, context, output)
-    emit(output)

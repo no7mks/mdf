@@ -59,12 +59,36 @@ def gate(repo, ctx, report, args):
         require(item['path'] in ctx['paths'], '交付依据超出本轮实际审阅范围')
         basis.append(store(root, 'basis', path.read_bytes()))
     path = safe(folder / (digest(report) + '.json'))
+    journal = safe(path.with_suffix('.publishing'))
+    if journal.exists():
+        transaction = read_json(journal)
+        prior = transaction['row']
+        require(prior['basis'] == basis and prior['audit'] == audit['audit'] and json.loads(original(root, prior['report'])) == report,
+                '未完成的 Fact 发布与本次输入不符')
+        finish_publication(repo, data, root, path, transaction)
+        return json.loads(original(root, prior['receipt'])), None
     if path.exists():
         prior = read_json(path)
         require(prior['basis'] == basis and prior['audit'] == audit['audit'] and json.loads(original(root, prior['report'])) == report,
                 '原 Fact 回执已存在，恢复相同输入')
         return json.loads(original(root, prior['receipt'])), None
     return None, (data, root, path, audit, basis)
+
+
+def finish_publication(repo, data, root, path, transaction):
+    from .material_pending import open_scene
+    row = transaction['row']
+    if transaction['records']:
+        open_scene(repo, data)
+    series = safe(root / 'fact' / (row['requested_base'] + '.json'))
+    refs = read_json(series)['rounds'] if series.exists() else []
+    ref = store(root, 'fact_round', row)
+    require(refs in (transaction['before'], [*transaction['before'], ref]), 'Fact 轮次变化，恢复原发布现场')
+    immutable(path, row)
+    if refs == transaction['before']:
+        write_json(series, dict(rounds=[*refs, ref]))
+    publish(repo, data, transaction['records'])
+    path.with_suffix('.publishing').unlink()
 
 
 def complete(repo, pending, context, output):
@@ -86,6 +110,7 @@ def complete(repo, pending, context, output):
                previous_round_sha256=earlier[-1][0]['sha256'] if earlier else None, basis=basis, dispositions=report['warnings'])
     ref = store(root, 'fact_round', row)
     rounds = [*earlier, (ref, row)]
+    records = []
     if row['decision'] == 'pass' and any(r['basis'] for _, r in rounds):
         require(not any(not done and (state.get('merge_input') or state.get('review_snapshot')) for _, _, state, done in states(repo, data)),
                 '已合回或冻结，不能补签 Fact')
@@ -98,11 +123,12 @@ def complete(repo, pending, context, output):
             checked = parent_checked(last_parent(repo, data, pointer), pointer)
             if ancestor(repo, checked, audit['head']) and ancestor(repo, cursor, checked):
                 cursor = checked
-        findings = set()
+        findings = {}
         for round_ref, current in rounds:
             ctx, old = verify_round(repo, root, current)
-            require(current['decision'] in ('changes_requested', 'pass'), '历史 Fact 缺少完整结论')
             originals.extend([round_ref, *(current[k] for k in ('audit', 'context', 'report', 'receipt')), *current['basis']])
+            if current['decision'] not in ('changes_requested', 'pass'):
+                continue
             reasons = {}
             for source in current['basis']:
                 item = json.loads(original(root, source))
@@ -110,12 +136,15 @@ def complete(repo, pending, context, output):
                 role = ENTRIES.get(name)
                 if name.startswith('docs/context/adr/') and name.endswith('.md'):
                     role = 'structure'
-                    require(item['source'] in findings and any(p.startswith('docs/system/architecture/') for p in ctx['paths']),
-                            'ADR 只允许已有结构问题和架构页改链')
+                    prior = findings.get((item.get('round_sha256'), item['source']))
+                    require(prior and prior['path'] == name and item.get('target') in ctx['paths']
+                            and item.get('constraint') and item['constraint'] in prior['evidence'],
+                            'ADR 须引用同路径原结构问题、轮次与实际迁移约束')
                 require(role and item['role'] == role and name in ctx['paths'] and name not in reasons, '入口职责、范围或依据不符')
                 reasons[name] = source
-            findings.update(f['id'] for f in old['findings'])
-            if ancestor(repo, cursor, current['head']):
+            if old['decision'] == 'changes_requested':
+                findings.update({(round_ref['sha256'], f['id']): f for f in old['findings']})
+            if reasons and ancestor(repo, cursor, current['head']):
                 seen = set()
                 for tip, base in commits_between(repo, cursor, current['head']):
                     selected = reasons.keys() & changes(repo, {tip})[tip].keys()
@@ -140,9 +169,23 @@ def complete(repo, pending, context, output):
             published = {entry['head'] for entry in refs_for(repo, data, [s['head'] for s in steps]) if entry['kind'] == 'fact'}
             steps = [s for s in steps if s['head'] not in published]
             if steps:
-                publish(repo, data, [record(repo, data, 'fact', steps, originals, payload)])
-    immutable(path, row)
-    write_json(series, dict(rounds=[*refs, ref]))
+                records.append(record(repo, data, 'fact', steps, originals, payload))
+    from .fact_report import update_clear
+    require(scene(repo, context)[0] == data, '发布前 Fact 输入漂移')
+    update_clear(repo, context, output['result'])
+    prior_receipt = row['receipt']
+    row['receipt'] = store(root, 'receipt', output)
+    final = store(root, 'fact_round', row)
+    for body in records:
+        body['originals'] = [final if r == ref else row['receipt'] if r == prior_receipt else r for r in body['originals']]
+        body['payload']['round_refs'][-1] = final
+        body['payload']['final_round_sha256'] = final['sha256']
+        for change in body['payload']['coverage']:
+            if change['review_ref'] == ref:
+                change['review_ref'] = final
+    transaction = dict(row=row, before=refs, records=records)
+    immutable(path.with_suffix('.publishing'), transaction)
+    finish_publication(repo, data, root, path, transaction)
 
 
 def structural_rewrite(repo, path, base, tip, basis):
@@ -152,13 +195,14 @@ def structural_rewrite(repo, path, base, tip, basis):
     from posixpath import dirname, relpath
     target = basis.get('target', '')
     moved, link = basis.get('constraint'), basis.get('link')
+    import re
     require(target.startswith('docs/system/architecture/') and target in changes(repo, {tip})[tip] and target.endswith('.md')
             and isinstance(moved, str) and moved.strip() and isinstance(link, str)
-            and ('](' + relpath(target, dirname(path)) + ')') in link, '缺少结构修复的原约束、目标或替换链接')
+            and re.fullmatch(r'\[[^\]\n]+\]\(' + re.escape(relpath(target, dirname(path))) + r'\)', link), '缺少结构修复的原约束、目标或替换链接')
     before = content(repo, base, path).decode()
     after = content(repo, tip, path).decode()
     require(before.count(moved) == 1 and before.replace(moved, link, 1) == after
-            and moved in content(repo, tip, target).decode(), 'ADR 必须只替换已迁入架构页的约束，保留其他决策字节')
+            and moved in content(repo, tip, target).decode() and moved not in content(repo, base, target).decode(), 'ADR 必须只替换已迁入架构页的约束，保留其他决策字节')
 
 
 def verify_round(repo, root, row):
