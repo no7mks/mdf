@@ -170,3 +170,13 @@ def test_detached_archived_release_reads_only_fixed_blobs(python_exe, tmp_path):
     commit(clone)
     bad = mdf(exe, "review-context", "--repo", str(clone), "--source", data["branch"], "--head", sha(clone), "--policy-ref", "master")
     assert bad.returncode and "invalid_review_context" in bad.stderr
+
+
+def test_hidden_closing_parenthesis_never_proves_review(python_exe, tmp_path):
+    repo, _, path, data = original(python_exe, tmp_path, "feature")
+    path.write_text("## 步骤\n- [x] code-review（说明 <!-- 示例）\n-->\n- [ ] verify branch\n")
+    commit(repo)
+    ctx = context(python_exe, tmp_path, repo, data, sha(repo))
+    assert any("缺少 code-review" in gap for gap in ctx["incomplete"])
+    with pytest.raises(MDFError, match="清单"):
+        manual_baseline(repo, data, sha(repo))

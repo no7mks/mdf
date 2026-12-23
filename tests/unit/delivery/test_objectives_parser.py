@@ -72,3 +72,24 @@ def test_construct_tail_without_erasing_existing_work():
     assert start_steps(text, True) == first + "- [ ] catch-up\n" + tail
     with pytest.raises(MDFError, match="catch-up"):
         start_steps(first + "- [x] consolidate\n- [ ] catch-up\n", False)
+
+
+def test_comment_cannot_close_annotation_or_expose_hidden_tasks():
+    body = "## 步骤\n- [x] code-review（说明 <!-- 示例）\n* [x] design\n-->\n- [ ] lint\n"
+    items = parse_items(body)
+    assert not unique(items, "code-review", required=False)
+    assert not unique(items, "design", required=False)
+    literal = "## 步骤\n- [x] code-review（说明 `<!--`）\n* [ ] design\n"
+    assert [i["name"] for i in parse_items(literal)] == ["code-review", "design"]
+
+
+def test_pick_keeps_inline_comment_block_intact():
+    from mdf_core.lifecycle.fix_pick import pick_objectives
+
+    example = "<!--\r\n* [x] 示例\r\n## 步骤\r\n-->\r\n"
+    source = "## 步骤\r\n- [ ] 修复 " + example + "- [X] lint\r\n## 准备\r\n说明\r\n"
+    picked = pick_objectives(source)
+    assert example in picked and picked.endswith("## 准备\r\n说明\r\n")
+    assert [i["name"] for i in parse_items(picked)] == [
+        "确认目标与约束", "pick", "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate",
+    ]

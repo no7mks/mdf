@@ -184,3 +184,24 @@ def test_start_respects_existing_tail_and_rejects_missing_section(python_exe, tm
     work = Path(payload(mdf(python_exe, *command))["worktree"])
     expected = text.replace("* [X] close-out （清理）", "- [ ] publish（创建并推送 final tag）")
     assert (work / "changes/unreleased/1.3.0/objectives.md").read_text() == expected
+
+
+@pytest.mark.parametrize("early", ["catch-up", "fact audit", "code-review"])
+def test_release_orders_present_steps_before_creating_worktree(python_exe, tmp_path, early):
+    repo = github_flow_repo(tmp_path)
+    file = official_objectives(tmp_path, "release")
+    command = ("start", "--repo", str(repo), "--kind", "release", "--version", "1.3.0", "--objectives-file", str(file))
+    original = file.read_text().replace("- [ ] verify branch", "* [X] 自定义任务\n- [ ] verify branch")
+    row = next(line for line in original.splitlines(keepends=True) if line.startswith("- [ ] " + early))
+    target = "- [ ] lint" if early == "code-review" else "- [ ] verify branch"
+    file.write_text(original.replace(row, "").replace(target, row + target))
+    refs = git(repo, "for-each-ref").stdout
+    trees = git(repo, "worktree", "list", "--porcelain").stdout
+    config = git(repo, "config", "--local", "--list").stdout
+    assert error_of(mdf(python_exe, *command))["error"] == "invalid_objectives"
+    assert git(repo, "for-each-ref").stdout == refs
+    assert git(repo, "worktree", "list", "--porcelain").stdout == trees
+    assert git(repo, "config", "--local", "--list").stdout == config
+    file.write_text(original)
+    work = Path(payload(mdf(python_exe, *command))["worktree"])
+    assert (work / "changes/unreleased/1.3.0/objectives.md").read_text().startswith(original)

@@ -199,3 +199,33 @@ def test_named_hotfix_does_not_modify_prior_instance(python_exe, tmp_path):
     assert (owner / old.relative_to(repo)).read_bytes() == old.read_bytes()
     (root / "delivery.json").unlink()
     rejected(python_exe, owner, "invalid_delivery", "--code-review-model", "new")
+
+
+@pytest.mark.parametrize("change", ["removed", "staged", "moved"])
+def test_second_clone_checks_current_hotfix_before_updating_archive(python_exe, tmp_path, change):
+    repo = local_repo(tmp_path)
+    source = "hotfix/repair"
+    old = repo / "changes/1.2.1/delivery.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps(dict(branch=source, slug="repair", version="1.2.1", start_commit=sha(repo),
+                                   roster=freeze_roster("hotfix"), needs_design=False)))
+    commit(repo)
+    payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "hotfix", "--name", "repair",
+                "--version", "1.2.2", "--objectives-file", str(write_work_objectives(tmp_path))))
+    other = tmp_path / "clone"
+    git(tmp_path, "clone", "--no-local", "--branch", source, str(repo), str(other))
+    assert "mdf-start-commit" not in git(other, "config", "--local", "--list").stdout
+    current = other / "changes/unreleased/repair/delivery.json"
+    previous = other / old.relative_to(repo)
+    assert json.loads(current.read_text())["start_commit"] != json.loads(previous.read_text())["start_commit"]
+    if change == "moved":
+        target = other / "changes/1.2.2"
+        current.parent.rename(target)
+        git(other, "add", "--all")
+        assert accepted(python_exe, other, target, "--code-review-model", "new")["models"] == {"code-review": "new"}
+    else:
+        current.unlink()
+        if change == "staged":
+            git(other, "add", "--", str(current))
+        rejected(python_exe, other, "invalid_delivery", "--code-review-model", "new")
+    assert previous.read_bytes() == old.read_bytes()
