@@ -42,6 +42,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \
 
 - 原样保存 plan.review 并按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。远端同名身份不能证明上游来源。
   - 首次 freeze 固定父证据 `parent_sha256`、`review_rechecks` 与 `material_proofs`。即使尚未绑定也禁止补链、换根或重选目录。
+  - 即使 review.action 为 skip，也先按[派发响应](code-review-sharding.md#派发响应)读 `result.skip_review`。
+    true 时不读包、不绑定、不做 packet 验收。按原条件完成其余补检、远端核对和 --complete。
   - 已绑定 run 时须先通过 review-packet --stage verify。即使没有 reference 或边界也须重验到当前 HEAD。
   - 仅从未绑定的轮次保留人工确认入口。缺回执或记录时保留 pending，禁止换目录绕过。
   - 已验合流后的返工从原 accepted_head 或 completed_head 起审，父目录取已验目录的 next，不得把 Recheck 挂回完整根。

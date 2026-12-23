@@ -232,6 +232,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
    本地有账本交付须走专用 Verify Recheck，不得用普通 `--against` 包在验收时改标签，也不得从终稿反推左端点。
    - 用原请求保存的最早未复审端点 L 与当前 clean HEAD，从本链末次已验目录 P 的空 `next` 派发：
      `review-packet --verify-recheck --single-incremental --against L --output-dir P/next`。
+   - 先按[派发响应](code-review-sharding.md#派发响应)确认 `result.skip_review` 为 false，再读包。
+     普通轮的 skip 不占 next，也不能作为修绿后的复审证明。
    - 按现行两阶段交卷。必要时从上轮 HEAD 在其 `repair` 子目录复审。repair 只允许触及 finding 相关路径与收口材料
      `code-review.md`、`objectives.md`；`verification-report.md` 留到 repair 链验收后另交。
    - 两阶段完成后执行 `review-packet --stage recheck --output-dir <这次 Recheck 根>`。成功只证明机械覆盖。

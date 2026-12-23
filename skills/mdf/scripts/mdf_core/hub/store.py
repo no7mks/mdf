@@ -90,7 +90,7 @@ def compatible(state, reads, writes):
 
 
 @contextmanager
-def transaction(root):
+def transaction(root, *, readonly=False):
     lock = canonical(root / "state.lock")
     path = canonical(root / "state.json")
     with ExitStack() as stack:
@@ -112,6 +112,9 @@ def transaction(root):
         else:
             require(not (root / "tasks").exists(), "Hub 权威状态丢失", "hub_corrupt")
             state = {"active": {}, "native": {}, "history": {}, "pins": {}, "generation": 0}
+        if readonly:
+            yield state
+            return
         original = encode(state)
         # release 在写完回执后崩溃时，仅完成同一 attempt 的释放。
         for key, task in list(state["active"].items()):

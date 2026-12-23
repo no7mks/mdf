@@ -5,6 +5,7 @@
 - `tests/unit/reviewing/` 核对容量边界、dirty 分层、binary、精确移动、快照测量和大路径集。
 - `tests/e2e/reviewing/` 通过 CLI 进程核对独立单人审查、固定版本与本地容量标记。
 - delivery 的 test_review_integration.py 从真实分叉验证冻结范围、材料间隔、历史链、Hub 复领与两种完成入口。
+- delivery 的 test_review_skip.py 验证验父后不占 next、旧项分页、并发重试和合流绑定。
 - delivery 的 test_review_recheck.py 验证 Verify Recheck 父链、交付材料与 PRP 证明、合流空 next 衔接。
 - delivery 的 test_review_recheck_reject.py 与 test_review_recheck_chain.py 覆盖材料拒绝、repair、规则重审与已验合流后续办。
 - delivery 的 test_review_reentry.py 验证重复绑定、未完工重派、并发竞争、两阶段旧项、超大 Git 证据和 Hub 完整载荷。
