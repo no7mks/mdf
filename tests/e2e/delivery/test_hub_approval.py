@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from support_delivery import local_repo, payload
+from support_github_flow import error_of
 from support_hub import auth, delivery, hub, ids, inputs, invoke, route, take
 from mdf_core.hub import deadline
 from mdf_core.hub.store import digest, encode, hub_root, transaction
@@ -206,16 +207,29 @@ def test_pause_and_confirm_at_deadline_are_timeouts(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", [[], ["--yolo"]])
-def test_snapshot_drift_blocks_approval_resume(tmp_path, mode):
+def test_snapshot_drift_blocks_approval_resume(tmp_path, monkeypatch, mode):
     owner, task = write_task(tmp_path)
-    set_deadline(owner, task["task_id"], __import__("time").time() + 60)
+    key = task["task_id"]
+    clock = [1000.0]
+    freeze_clock(monkeypatch, clock)
+    set_deadline(owner, key, 1060.0)
     approve_pause(owner, task, tmp_path)
-    target = Path(task["local"]["target"])
-    (target / "drift.txt").write_text("changed")
-    failed = invoke(owner, "resume", "--task", task["task_id"], "--expected-attempt", 1, "--reason", "批准", *mode)
-    assert failed.returncode
-    row = live(owner, task["task_id"])
-    assert row["status"] == "paused" and row["attempt"] == 1 and row["approval"]["remaining"] > 0
+    paused = live(owner, key)
+    assert paused["status"] == "paused" and paused["attempt"] == 1 and paused["deadline"] is None
+    assert paused["approval"]["remaining"] == 60.0 and paused["stop_snapshot"]["target"]["snapshot"]
+    drift = Path(task["local"]["target"]) / "drift.txt"
+    drift.write_text("changed")
+    request = ("resume", "--task", key, "--expected-attempt", 1, "--reason", "批准", *mode)
+    error = error_of(invoke(owner, *request))
+    assert error["error"] == "stale_head" and "暂停后现场已变化" in error["message"]
+    assert live(owner, key) == paused and drift.read_text() == "changed"
+
+    drift.unlink()
+    clock[0] = 1100.0
+    resumed = hub(owner, *request)
+    assert resumed == live(owner, key) and resumed["status"] == "active" and resumed["attempt"] == 2
+    assert resumed["deadline"] == clock[0] + paused["approval"]["remaining"] and resumed["yolo"] == bool(mode)
+    assert resumed["worker_id"] == task["worker_id"] and "stop_snapshot" not in resumed and "approval" not in resumed
 
 
 def test_reentry_missing_active_does_not_grant_from_archive(tmp_path):
