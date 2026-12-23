@@ -172,6 +172,9 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
         from .rechecks import ordinary_tail
         ordinary_tail(repo, checked, head, data, plan, covered)
     if special:
+        from .material_records import refs_for, binding
+        from .materials import commits_between
+        plan.update(binding(refs_for(repo, data, (tip for tip, _ in commits_between(repo, left, head)))))
         stamp_plan(review['review_plan'], dict(left=left, head=head, parent_sha256=parent_sha256, rows=rows),
                    dict(identity=identity))
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,

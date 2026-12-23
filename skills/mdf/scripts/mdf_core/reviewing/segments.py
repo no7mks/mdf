@@ -37,7 +37,8 @@ def container(repo, left, head, rows, rules, previous, prior_plan, identity, par
             items.append(dict(parent=base, commit=tip, path=path, old_mode=row['old'], new_mode=row['new'],
                               before_oid=row['before'], after_oid=row['after'], diff_sha256=sha256(patches[path].encode()).hexdigest()))
         items.sort(key=lambda r: r['path'])
-        refs = proofs_for_range(repo, base, tip, data) if materials else []
+        from .material_records import refs_for
+        refs = proofs_for_range(repo, base, tip, data) + refs_for(repo, data, [tip]) if materials else []
         body = dict(changes=items, materials=sorted(materials), material_refs=refs)
         bodies.append(body)
         tip_tree = git(repo, 'rev-parse', tip + '^{tree}').stdout.strip()

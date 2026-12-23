@@ -374,7 +374,16 @@ def _merge_proofs(prior, extra):
     return rows
 
 
-def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
+def freeze_parent(repo, data, base, **options):
+    from .material_records import binding, verify_refs
+    parent = _freeze_parent(repo, data, base, **options)
+    parent.update(binding(parent.get('material_refs', [])))
+    if options.get('frozen_snapshot'):
+        verify_refs(repo, data, options['frozen_snapshot'])
+    return parent
+
+
+def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
     pred = predecessor(repo, data, base)
@@ -405,7 +414,8 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
                 require(chain['links'] == snap['review_rechecks']
                         and chain['links_sha256'] == snap['review_rechecks_sha256'], '合流父证据已变化或丢失')
             return dict(parent_sha256=snap['parent_sha256'], review_rechecks=snap['review_rechecks'],
-                        review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'], **({KEY: snap[KEY]} if KEY in snap else {}))
+                        review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'], material_refs=snap['material_refs'],
+                        **({KEY: snap[KEY]} if KEY in snap else {}))
         verify_parent(repo, Path(pred['last']), pred, base, data, proofs=frozen, frozen=frozen_snapshot, bindings=bindings)
         if selected is not None:
             selected.append(pred)
@@ -445,7 +455,7 @@ def check_frozen_parent(repo, data, snap, *, anchor=None):
         with Evaluation().reading(independent=True):
             verify_parent(repo, Path(anchor['last']), anchor, snap['base'], data, proofs=snap['material_proofs'], frozen=snap)
         require(False, '合流父证据已变化或丢失')
-    for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs', KEY):
+    for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs', 'material_refs', 'material_refs_sha256', KEY):
         require(snap.get(key) == current.get(key), '合流父证据已变化或丢失')
 
 

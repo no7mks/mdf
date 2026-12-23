@@ -268,6 +268,9 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
         if anchor:
             plan = ctx['review_plan']
             plan.pop('plan_sha256')
+            if plan.get('material_refs') and bindings.get('material_refs'):
+                from .material_records import binding as material_binding
+                bindings.update(material_binding(bindings['material_refs'] + plan['material_refs']))
             plan.update(bindings)
             if abandoned:
                 require(plan.get('rule_diffs') or plan.get('policy_diffs'), '转完整轮须实际审查规则变化')

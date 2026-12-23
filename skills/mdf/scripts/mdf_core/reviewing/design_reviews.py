@@ -156,4 +156,12 @@ def reviewed_gap(repo, left, head, data, *, proofs=None, frozen=None):
     fixed = frozen.get(KEY, []) if frozen is not None else None
     found, covered = review_segments(repo, left, head, data, fixed, proofs=proofs)
     material_gap(repo, left, head, data, proofs=proofs, reviewed=covered)
-    return {KEY: found} if found else {}
+    from .material_records import refs_for, binding
+    from .materials import commits_between
+    refs = refs_for(repo, data, (c for c, _ in commits_between(repo, left, head)))
+    if frozen is not None and 'material_refs' in frozen:
+        require(all(r in frozen['material_refs'] for r in refs), '冻结后不得增加材料证明')
+    result = {KEY: found} if found else {}
+    if refs:
+        result.update(binding(refs))
+    return result
