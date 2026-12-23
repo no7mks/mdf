@@ -371,8 +371,14 @@ def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_pa
     from test_playbooks import _write_junit, _write_playbook, PLAYBOOK
     from support_github_flow import error_of
     exe = python_exe
-    _, repo, ledger = started(exe, tmp_path)
-    _write_playbook(repo, 'env/deploy.md', '[smoke]')
+    from mdf_test_support import write_release_objectives
+    from support_delivery import local_repo
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(exe, 'start', '--repo', str(origin), '--kind', 'release', '--version', '1.3.0',
+                            '--objectives-file', str(write_release_objectives(tmp_path))))['worktree'])
+    ledger = repo / 'changes/unreleased/1.3.0'
+    _write_playbook(repo, 'env/deploy.md', '[release]')
     (repo / 'src/own.py').write_text('before\n')
     commit(repo)
     root = complete_root(exe, repo, tmp_path)
@@ -383,7 +389,7 @@ def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_pa
     finish(exe, repo, root)
     pending = payload(mdf(exe, 'verify', 'branch', '--repo', str(repo)))['result']['pending']
     directory = pending['report_dir']
-    _write_junit(repo, directory, 'smoke', [(PLAYBOOK, 'S01', True), (PLAYBOOK, 'S02', False)])
+    _write_junit(repo, directory, 'release', [(PLAYBOOK, 'S01', True), (PLAYBOOK, 'S02', False)])
     assert mdf(exe, 'verify', 'branch', '--record', directory, '--repo', str(repo)).returncode == 1
     path = ledger / 'verification-report.json'
     report = read(path)
