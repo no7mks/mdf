@@ -31,13 +31,24 @@ def test_forged_proof_fields_block_merge_freeze(python_exe, tmp_path):
     path = proof_path(repo, data, head)
     original = path.read_text()
     body = json.loads(original)
+    state_path = target_integration.state_path(repo, 'feature/service-health')
+    pending = None
     for key, value in (('expected_tree', '0' * 40), ('start_head', '1' * 40), ('after_oid', '2' * 40),
                        ('before_oid', '3' * 40)):
         path.write_text(json.dumps(dict(body, **{key: value})))
         failed = mdf(exe, 'incremental-integration', '--repo', str(repo))
-        assert failed.returncode, key
+        error = error_of(failed)
+        assert error['error'] == 'invalid_review_report' and error['details']['reason'] == 'proof_digest', key
+        assert error['details']['commit'] == head and read(path) == dict(body, **{key: value}), key
+        state = read(state_path)
+        assert state['merge_input']['before'] == head and 'review_snapshot' not in state, key
+        if pending is None:
+            pending = state, sha(repo)
+        else:
+            assert (state, sha(repo)) == pending, key
         path.write_text(original)
     plan, opts = integrate(exe, repo, tmp_path)
+    assert plan['head'] == pending[1] and read(state_path)['review_snapshot']['material_proofs'] == receipt['proofs']
     payload(packet(exe, repo, root / 'next', *opts))
     assert plan['base'] and recorded['head'] and origin.exists() and ledger.exists()
 
@@ -54,13 +65,20 @@ def test_catchup_freeze_then_reconsolidate_keeps_proofs(python_exe, tmp_path):
     git(repo, 'clone', str(remote), str(peer))
     incoming(peer, 1, 0, suffix='cu')
     git(peer, 'push', 'origin', 'HEAD')
+    receipt = consolidation.record_path(repo, 'feature/service-health')
+    proofs = read(receipt)['proofs']
     payload(mdf(exe, 'catch-up', '--repo', str(repo)))
     state_path = catchup.state_path(repo, 'feature/service-health')
     frozen = list(read(state_path)['review_snapshot']['material_proofs'])
+    assert frozen and frozen == proofs
     (ledger / 'delivery-summary.md').write_text('# summary\n\ncatch-up C2\n')
     commit(repo, 'docs: delivery-summary')
+    before = state_path.read_bytes(), receipt.read_bytes(), sha(repo)
     blocked = mdf(exe, 'consolidate', '--repo', str(repo), '--incremental')
-    assert blocked.returncode and read(state_path)['review_snapshot']['material_proofs'] == frozen
+    error = error_of(blocked)
+    assert error['error'] == 'stage_prerequisite' and error['details']['pending'] == ['catch-up']
+    assert (state_path.read_bytes(), receipt.read_bytes(), sha(repo)) == before
+    assert read(state_path)['review_snapshot']['material_proofs'] == frozen
     plan = payload(mdf(exe, 'catch-up', '--repo', str(repo)))['plan']
     assert read(state_path)['review_snapshot']['material_proofs'] == frozen
     file = tmp_path / 'review.json'
@@ -73,6 +91,7 @@ def test_catchup_freeze_then_reconsolidate_keeps_proofs(python_exe, tmp_path):
     assert done.returncode == 0 and payload(done)['completed']
     payload(mdf(exe, 'consolidate', '--repo', str(repo), '--incremental'))
     assert read(state_path)['review_snapshot']['material_proofs'] == frozen
+    assert read(receipt)['proofs'] == frozen and read(receipt)['incremental']
     assert recorded['head'] and origin.exists()
 
 
@@ -221,7 +240,10 @@ def test_superseded_partial_and_destroyed_old_chain(python_exe, tmp_path):
     body['links'] = []
     body['links_sha256'] = digest([])
     path.write_text(json.dumps(body))
-    assert packet(exe, repo, old / 'next', *opts).returncode
+    state = target_integration.state_path(repo, 'feature/service-health')
+    before = state.read_bytes()
+    assert error_of(packet(exe, repo, old / 'next', *opts))['error'] == 'invalid_review_report'
+    assert state.read_bytes() == before and not (old / 'next/plan.json').exists()
     path.write_text(original)
     payload(packet(exe, repo, old / 'next', *opts))
     assert ledger.exists()
@@ -257,8 +279,15 @@ def test_consecutive_catchup_blocks_destroyed_old_chain(python_exe, tmp_path):
     body['links'] = []
     body['links_sha256'] = digest([])
     path.write_text(json.dumps(body))
-    assert mdf(exe, 'catch-up', '--repo', str(repo)).returncode
+    failed = mdf(exe, 'catch-up', '--repo', str(repo))
+    assert error_of(failed)['error'] == 'invalid_review_report'
+    state = catchup.state_path(repo, 'feature/service-health')
+    pending = read(state)
+    assert pending['previous_review']['run_dir'] == str(first) and 'review_snapshot' not in pending
+    assert 'completed_head' not in pending
     path.write_text(original)
+    resumed = payload(mdf(exe, 'catch-up', '--repo', str(repo)))['plan']
+    assert resumed['base'] == pending['base'] and read(state)['previous_review'] == pending['previous_review']
     assert origin.exists() and recorded['head']
 
 
