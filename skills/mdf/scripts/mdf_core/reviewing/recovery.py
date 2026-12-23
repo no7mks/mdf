@@ -72,9 +72,9 @@ def archived_parent(folder, parent):
             '完整轮切换依据不符，请恢复原件')
     relative = folder.relative_to(root)
     depth = len(relative.parts)
-    if depth >= len(info['plans']):
+    if depth >= len(info['layer_plans']):
         return None
-    return dict(run=str(Path(info['archive']) / relative), plan_sha256=info['plans'][depth])
+    return dict(run=str(Path(info['archive']) / relative), plan_sha256=info['layer_plans'][depth])
 
 
 def parent_stamp(folder, parent, report, finding, boundary, *, run=None, prefix=None):

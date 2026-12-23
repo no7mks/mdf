@@ -47,7 +47,7 @@ def collect(repo, source, original, prior):
     from .local_context import verify_prepared
     retained = summaries(prior)
     findings = old_findings(prior)
-    plans, failed, folder = [], {}, source
+    plans, failed, folder = [], [], source
     parent = None
     while True:
         saved = read_json(folder / 'plan.json')
@@ -70,7 +70,8 @@ def collect(repo, source, original, prior):
                 for check in report['boundary_review']['checks']:
                     if check['result'] == 'finding':
                         key = check['boundary_id']
-                        failed[key] = dict(edge=next(e for e in edges if e['boundary_id'] == key), check=check)
+                        failed.append(dict(edge=next(e for e in edges if e['boundary_id'] == key), check=check,
+                                           plan_sha256=child_record['plan_sha256']))
             if (folder / 'segments.json').exists():
                 verify_summary(repo, original, folder / 'segments.json', record, *state[:4], False)
                 if not (folder / 'repair').exists():
@@ -108,7 +109,7 @@ def collect(repo, source, original, prior):
                     key = check['boundary_id']
                     from .boundaries import obligations
                     edge = next(e for e in obligations(ctx['review_plan'], reviewers) if e['boundary_id'] == key)
-                    failed[key] = dict(edge=edge, check=check)
+                    failed.append(dict(edge=edge, check=check, plan_sha256=saved['plan_sha256']))
         else:
             require(not any(folder.glob('boundary-*.json')), '旧包缺少边界索引')
         require(expected == {p.stem for p in reports.glob('*.json')}, '旧包回执无法归属')
@@ -124,8 +125,8 @@ def collect(repo, source, original, prior):
         folder = folder / 'repair'
         original = original / 'repair'
     previous = dict(prior, reviewers=[], adjudications=[], retained_adjudications=retained, boundary_review=dict(findings=list(findings.values()),
-                                                            checks=[v['check'] for v in failed.values()]))
-    return previous, plans, list(failed.values())
+                                                            checks=[v['check'] for v in failed]))
+    return previous, plans, failed
 
 
 def replacement(repo, root, data, anchor, prior, saved):
@@ -178,7 +179,12 @@ def replacement(repo, root, data, anchor, prior, saved):
     require(initial == checked, f'旧包或停止依据发生变化 {source}')
     previous, plans, failures = checked
     require(inventory(source) == stamp, f'旧包或停止依据发生变化 {source}')
-    actual = dict(info, inventory=stamp, plans=plans, failures=failures)
+    layers = [old['plan_sha256']]
+    layer = source
+    while (layer / 'repair').exists():
+        layer = layer / 'repair'
+        layers.append(read_json(layer / 'plan.json')['plan_sha256'])
+    actual = dict(info, inventory=stamp, plans=plans, layer_plans=layers, failures=failures)
     if saved or pending:
         require(info == actual, f'旧包或停止依据发生变化 {source}')
     return previous, actual

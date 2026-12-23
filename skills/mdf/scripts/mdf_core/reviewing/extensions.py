@@ -98,7 +98,8 @@ def inherit_pending(child, folder, step):
 
 def carry_edges(plan, failures):
     for item in failures:
-        edge = dict(item['edge'], boundary_id='old-' + digest(item), previous_check=item['check'])
+        edge = dict(item['edge'], boundary_id='old-' + digest(item), previous_check=item['check'],
+                    previous_plan_sha256=item['plan_sha256'])
         plan['boundaries'].append(edge)
 
 

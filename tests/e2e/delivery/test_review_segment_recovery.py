@@ -370,7 +370,19 @@ def test_rule_switch_preserves_repeated_hint_and_real_repair_depth(python_exe, t
     info = switched['plan']['abandoned']
     assert [row['check']['boundary_id'] for row in info['failures']] == ['hint:r1:0', 'hint:r1:0']
     assert len({e['boundary_id'] for e in switched['plan']['boundaries'] if 'previous_check' in e}) == 2
-    parent = dict(plan=dict(switch_root_sha256=switched['plan_sha256']), plan_sha256=switched['plan_sha256'])
+    payload(packet(exe, repo, root, '--force'))
+    row = answer(read(root / 'shard-r1.json'))
+    row['findings'] = [dict(id='r2-r1-f1', priority=1, path='src/own.py', line=1, trigger='入口', impact='错误', evidence='src/own.py:1')]
+    save(root / 'reports/r1.json', row)
+    payload(packet(exe, repo, root, '--stage', 'boundary'))
+    page = read(root / 'boundary-packet.json')
+    receipt = boundary(page)
+    receipt['previous_findings'] = [dict(id=f['id'], state='resolved', evidence='src/own.py:1') for f in page['assigned_previous_findings']]
+    save(root / 'reports/boundary.json', receipt)
+    adjudicate(exe, repo, root)
+    (repo / 'src/own.py').write_text('reviewed again\n')
+    commit(repo)
+    payload(packet(exe, repo, root / 'repair', '--single-incremental', '--against', switched['head']))
+    parent = read(root / 'repair/plan.json')
     assert archived_parent(root / 'repair', parent)['plan_sha256'] == real
     assert archived_parent(root / 'repair/repair', parent) is None
-    payload(packet(exe, repo, root, '--force'))

@@ -205,7 +205,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                 prior, abandoned = replacement(repo, root, data, anchor, prior, saved)
             extra = dict(previous=prior, prior_plan=parent['plan'])
         elif root.name in ('repair', 'next'):
-            parent_saved = read_json(root.parent / 'plan.json')
+            parent_saved = read_json(storage.parent / 'plan.json')
             from .rechecks import is_recheck
             recheck_chain = is_recheck(parent_saved)
             if root.name == 'repair' and not historical and not saved:
@@ -224,7 +224,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                     from .recovery import binding
                     extra['recovery'] = binding(repo, root.parent, str(original.parent), parent, prior, saved)
                 if recheck_chain:
-                    owner = root.parent
+                    owner = storage.parent
                     while owner.name == 'repair':
                         owner = owner.parent
                     initial = read_json(owner / 'plan.json')
@@ -271,10 +271,8 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
             if abandoned:
                 require(plan.get('rule_diffs') or plan.get('policy_diffs'), '转完整轮须实际审查规则变化')
                 plan['abandoned'] = abandoned
-                for item in abandoned['failures']:
-                    edge = item['edge']
-                    if not any(e['boundary_id'] == edge['boundary_id'] for e in plan['boundaries']):
-                        plan['boundaries'].append(dict(edge, boundary_id='old-' + digest(item), previous_check=item['check']))
+                from .extensions import carry_edges
+                carry_edges(plan, abandoned['failures'])
             plan['parent_receipts_sha256'] = anchor.get('verification', anchor)['receipts_sha256']
             if 'replaced' in anchor:
                 plan['superseded_sha256'] = anchor['replaced']['evidence_sha256']
