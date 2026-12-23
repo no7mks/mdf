@@ -9,7 +9,7 @@ from support_github_flow import error_of
 from test_review_recheck import finish, packet, read, reviewed, save, sha
 
 
-def fact_approval(exe, repo, tmp, base, path, role):
+def fact_approval(exe, repo, tmp, base, path, role, *, finding=False):
     audit = payload(mdf(exe, 'fact-audit', '--scope', 'branch', '--base', base, '--force', '--delivery-materials', '--repo', str(repo)))
     ctx = audit['result']
     assert audit['semantic_review'] and path in ctx['paths']
@@ -17,6 +17,9 @@ def fact_approval(exe, repo, tmp, base, path, role):
                                   'context_sha256', 'paths', 'implementation_paths', 'document_paths', 'related_documents')}
     report.update(decision='pass', findings=[], incomplete=[], warnings=[
         dict(index=i, disposition='accepted', evidence='核对入口与目标页一致') for i in range(len(ctx['audit']['warnings']))])
+    if finding:
+        report.update(decision='changes_requested', findings=[dict(id='route-1', path=path, line=1, priority=2,
+                                                                  trigger='查找使用入口', impact='路由次序不符', evidence=path + ':1')])
     save(tmp / 'ctx.json', ctx)
     save(tmp / 'report.json', report)
     save(tmp / 'basis.json', dict(path=path, role=role, source='用户入口职责', evidence='指向当前指南'))
@@ -24,6 +27,7 @@ def fact_approval(exe, repo, tmp, base, path, role):
             '--report-file', str(tmp / 'report.json'), '--delivery-materials', '--material-basis', str(tmp / 'basis.json')]
     receipt = payload(mdf(exe, *args))
     assert receipt['result']['valid'] and payload(mdf(exe, *args)) == receipt
+    return receipt['result']['decision']
 
 
 @pytest.mark.parametrize('authorized', [False, True])
@@ -194,3 +198,36 @@ def test_release_and_lock_proofs_survive_replay(python_exe, tmp_path, monkeypatc
     commit(repo)
     with pytest.raises(MDFError):
         material_gap(repo, locked, sha(repo), data)
+
+
+def test_fact_rounds_keep_superseded_versions_and_refuse_missing_receipt(python_exe, tmp_path):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.delivery_state import locate
+    from mdf_core.reviewing.material_records import directory
+    from mdf_core.reviewing.materials import material_gap
+    exe = python_exe
+    repo, _, _ = reviewed(exe, tmp_path)
+    _, data = locate(repo)
+    left = sha(repo)
+    name = 'docs/README.md'
+    file = repo / name
+    old = file.read_text()
+    file.write_text(old + '\n- [架构](system/architecture/current.md)\n')
+    commit(repo)
+    first = sha(repo)
+    assert fact_approval(exe, repo, tmp_path, left, name, 'routing', finding=True) == 'changes_requested'
+    with pytest.raises(MDFError):
+        material_gap(repo, left, first, data)
+    file.write_text(old.replace('# Documentation', '# 当前文档') + '\n- [架构](system/architecture/current.md)\n')
+    commit(repo)
+    assert fact_approval(exe, repo, tmp_path, left, name, 'routing') == 'pass'
+    material_gap(repo, left, sha(repo), data)
+    root = directory(repo, data)
+    entries = read(root / 'index.json')['entries']
+    assert [row['head'] for row in entries] == [first, sha(repo)]
+    receipt, = [p for p in (root / 'fact' / first).glob('*/*.json') if p.name != 'audit.json']
+    backup = receipt.rename(tmp_path / 'receipt.json')
+    with pytest.raises(MDFError):
+        material_gap(repo, left, sha(repo), data)
+    backup.rename(receipt)
+    material_gap(repo, left, sha(repo), data)
