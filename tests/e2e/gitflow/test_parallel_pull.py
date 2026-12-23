@@ -165,11 +165,15 @@ def test_advanced_and_dirty_owner_blocks_only_writes(case):
 
 def test_explicit_watch_cold_clone(case, python_exe, tmp_path):
     repo, remote, work, forge, call = case
+    from mdf_core.lifecycle.pull_history import commit as available
     cold = tmp_path / "cold"
-    git(tmp_path, "clone", "--single-branch", "--branch", "master", str(remote), str(cold))
+    git(tmp_path, "clone", "--no-local", "--no-tags", "--single-branch", "--branch", "master", str(remote), str(cold))
     pull = forge.get(1)
     args = ("--repo", str(cold), "--source", pull["source"], "--pull", "1")
+    assert not available(cold, pull["head"])
     assert payload(mdf(python_exe, "pr-watch", *args, "--head", pull["head"]))["status"] == "merged"
+    assert available(cold, pull["head"])
+    git(cold, "merge-base", "--is-ancestor", pull["head"], "refs/remotes/origin/develop")
     assert error_of(mdf(python_exe, "pr", *args))["error"] == "missing_source_anchor"
     assert not git(cold, "for-each-ref", "refs/heads/" + pull["source"]).stdout
 

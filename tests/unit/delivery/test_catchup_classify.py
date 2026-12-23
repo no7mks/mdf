@@ -92,3 +92,25 @@ def test_ignore_precedes_interaction_and_preserves_other_owners():
     assert selection(own=[gen], upstream=["a/x.py"])["paths"] == ["a/x.py"]
     assert selection(upstream=[gen], overlap=True)["modules"] == ["d"]
     assert selection(upstream=["a/shared.py"], overlap=True)["modules"] == list("abcd")
+
+
+def test_fixed_head_missing_manifest_never_uses_worktree(tmp_path):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.incremental_plan import build_plan
+    from mdf_core.workspace.workflow_policy import target_for
+
+    repo = copy_fixture(tmp_path)
+    manifest = repo / ".mdf/manifest.yaml"
+    original = manifest.read_bytes()
+    manifest.unlink()
+    init_git(repo)
+    head = git(repo, "rev-parse", "HEAD").stdout.strip()
+    manifest.write_bytes(original)
+    branch = "feature/demo"
+    assert target_for(repo, branch, ref=head) == "develop"
+    with pytest.raises(MDFError) as missing:
+        target_for(repo, branch, policy_ref=head)
+    assert missing.value.code == "not_initialized"
+    with pytest.raises(MDFError) as missing:
+        build_plan(repo, None, {"branch": branch}, head, explicit_head=head, ref_oids={})
+    assert missing.value.code == "not_initialized"

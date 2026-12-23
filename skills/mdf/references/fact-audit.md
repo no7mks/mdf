@@ -196,7 +196,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" fact-audit --repo "$REPO_ROOT" --scope paths 
   `--force` 使用正常基线，`--quick` 只做机械检查。显式 `--against` 用固定范围。
 - 完成 full 范围的语义审阅和静态检查且通过后，在 clean worktree 执行
   `fact-audit-record-full --repo <repo> --head <本轮审阅的 HEAD>`。dirty、quick、paths 均不调用。
-- `paths` 每个路径一个参数，至少一个：当前事实文档传 `--document-path`，module sourceset 内的已跟踪实现文件（含配置与测试）传
+- 独立 `paths` 每个路径一个参数，至少一个。当前事实文档传 `--document-path`，module sourceset 内的已跟踪实现文件（含配置与测试）传
   `--implementation-path`；两者都不是时停止询问。`full` 不带路径与 `--base`。
 - CLI 按 `repository-documents.md` 的文档体积表检查 size.hard、prose.*；命中 module ignore 时保留排除依据。
 - `implementation_paths`、`document_paths` 与 mappings 仅包含未被有效 ignore 排除的语义审阅范围。

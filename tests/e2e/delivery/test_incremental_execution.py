@@ -2,11 +2,13 @@
 from copy import deepcopy
 import json
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
 from _support import run
 from mdf_core.execution.module_verify import plan_smart
+from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.target_integration import state_path
 from mdf_test_support import FIXTURE, PRP_ID, git, mdf, payload, write_work_objectives
 from support_delivery import commit, local_repo
@@ -106,6 +108,13 @@ def current(repo, plan):
     assert git(repo, "rev-parse", "develop").stdout.strip() == state["target_head"] == snap["target_ref_oids"]["refs/heads/develop"]
 
 
+class SmartRun(NamedTuple):
+    head: str
+    path: Path
+    result_sha256: str
+    report: dict
+
+
 def smart(exe, repo, plan, test, *, paths_only=False):
     current(repo, plan)
     scope = plan["verify"]
@@ -116,11 +125,13 @@ def smart(exe, repo, plan, test, *, paths_only=False):
         argv.extend("--module=" + name for name in scope["modules"])
     argv.extend("--paths=" + path for path in scope["paths"])
     result = payload(cli(exe, repo, *argv, "--test", test, "--report-file", str(report)))
-    assert read(report) == result["result"]
-    return read(report)
+    saved = read(report)
+    assert saved == result["result"]
+    return SmartRun(sha(repo), report, digest(result["result"]), saved)
 
 
-def check_smart(repo, plan, test, report):
+def check_smart(repo, plan, test, evidence):
+    report = evidence.report
     scope = plan["verify"]
     current(repo, plan)
     assert report["all_passed"] and report["scope"] == "smart" and report["branch"] == BRANCH
@@ -132,6 +143,9 @@ def check_smart(repo, plan, test, report):
             summary = item.get("report", {})
             assert summary.get("passed") == summary.get("tests") == 1
             assert read(repo / summary["path"] / "summary.json")["passed"] == 1
+    assert evidence.head == plan["head"], "smart 报告来自其他 head"
+    assert evidence.path == repo / ".mdf/reports" / plan["head"] / "smart" / REPORT
+    assert digest(report) == evidence.result_sha256 == digest(read(evidence.path))
 
 
 def audit(exe, repo, plan, *, updated=()):
@@ -181,9 +195,11 @@ def receipt(exe, repo, tmp, ctx, report):
     return cli(exe, repo, "fact-audit-report-check", "--repo", ".", "--context-file", str(context), "--report-file", str(draft))
 
 
-def require_evidence(plan, checked, reviewed, pending=()):
+def require_evidence(plan, ctx, checked, reviewed, pending=()):
     assert checked["ok"] and checked["result"]["valid"] and checked["result"]["decision"] == "pass"
-    assert checked["result"]["against"] == plan["base"]
+    assert checked["result"]["against"] == ctx["against"] == plan["base"]
+    assert checked["result"]["worktree_sha256"] == ctx["worktree_sha256"], "Fact 回执来自其他工作树快照"
+    assert checked["report"]["context_sha256"] == ctx["context_sha256"], "Fact 回执与本轮 context 不符"
     fact = plan["fact"]
     touched = set(fact["implementation"] + fact["facts"] + fact["rules_changed"])
     assert not pending and touched == set(reviewed)
@@ -208,11 +224,12 @@ def test_fixed_plan_and_missing_dependent(python_exe, tmp_path):
     assert not original["all_passed"] and not original["results"][-1]["passed"]
     assert integrate(exe, repo, base, sha(other))["verify"] == plan["verify"]
     short = smart(exe, repo, plan, test, paths_only=True)
-    assert short["modules"] == ["a"]
+    assert short.report["modules"] == ["a"]
     with pytest.raises(AssertionError):
         check_smart(repo, plan, test, short)
-    report = smart(exe, repo, plan, test)
-    check_smart(repo, plan, test, report)
+    evidence = smart(exe, repo, plan, test)
+    check_smart(repo, plan, test, evidence)
+    report = evidence.report
     assert read(failed_path) == original
     assert [r["id"] for r in report["results"]] == ["lint", "build:a", "build:b", "build:c", "quick:a", "quick:b", "quick:c", "test:1"]
     for missing in ("test", "junit"):
@@ -222,7 +239,7 @@ def test_fixed_plan_and_missing_dependent(python_exe, tmp_path):
         else:
             del bad["results"][-2]["report"]
         with pytest.raises((AssertionError, ValueError)):
-            check_smart(repo, plan, test, bad)
+            check_smart(repo, plan, test, evidence._replace(report=bad))
     preview = ["incremental-integration-plan", "--repo", ".", "--base", base]
     clean = payload(cli(exe, repo, *preview))["result"]
     assert all(plan[k] == clean[k] for k in ("verify", "review", "fact"))
@@ -246,7 +263,7 @@ def test_fixed_plan_and_missing_dependent(python_exe, tmp_path):
     assert "VALUE = 2" in ctx["diff"]
     review = report_for(ctx, "仅用于内部自检，unit.py 没有改变服务接口。")
     checked = payload(receipt(exe, repo, tmp_path, ctx, review))
-    require_evidence(plan, checked, ["src/unit.py"])
+    require_evidence(plan, ctx, checked, ["src/unit.py"])
     write(other, "client/unit.py", "VALUE = 3\n")
     commit(other)
     with pytest.raises(AssertionError):
@@ -261,7 +278,52 @@ def test_fixed_plan_and_missing_dependent(python_exe, tmp_path):
     paths, ctx = audit(exe, repo, resumed)
     assert paths["implementation_paths"] == ctx["implementation_paths"] == ["client/unit.py", "src/unit.py"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "两次内部自检的值与命令一致。")))
-    require_evidence(resumed, checked, ["client/unit.py", "src/unit.py"])
+    require_evidence(resumed, ctx, checked, ["client/unit.py", "src/unit.py"])
+
+
+def test_same_scope_new_head_rejects_old_smart_and_fact_receipts(python_exe, tmp_path):
+    exe = python_exe
+    name = "src/unit.py"
+    other, repo, _ = begin(exe, tmp_path, {name: "VALUE = 1\n"})
+    base = sha(repo)
+    test = "python3 -B -c 'from src.unit import VALUE; assert VALUE > 1'"
+    write(other, name, "VALUE = 2\n")
+    commit(other)
+    first = integrate(exe, repo, base, sha(other))
+    old = smart(exe, repo, first, test)
+    check_smart(repo, first, test, old)
+    quick, = (item for item in old.report["results"] if item.get("entry") == "quick")
+    directory = repo / quick["report"]["path"]
+    junit = {p: p.read_bytes() for p in directory.rglob("*.xml")}
+    assert junit
+    _, old_ctx = audit(exe, repo, first)
+    old_report = report_for(old_ctx, "内部值 2 满足大于 1 的约束。")
+    prior = payload(receipt(exe, repo, tmp_path, old_ctx, old_report))
+    require_evidence(first, old_ctx, prior, [name])
+
+    write(other, name, "VALUE = 3\n")
+    commit(other)
+    plan = payload(cli(exe, repo, "incremental-integration", "--repo", "."))["plan"]
+    current(repo, plan)
+    assert plan["base"] == base and plan["head"] != first["head"]
+    assert git(repo, "show", "-s", "--format=%P", "HEAD").stdout.split() == [first["head"], sha(other)]
+    assert plan["verify"] == first["verify"] and plan["fact"] == first["fact"]
+    with pytest.raises(AssertionError, match="smart 报告来自其他 head"):
+        check_smart(repo, plan, test, old)
+    fresh = smart(exe, repo, plan, test)
+    check_smart(repo, plan, test, fresh)
+    assert old.path != fresh.path and read(old.path) == old.report
+    assert all(path.read_bytes() == body for path, body in junit.items())
+
+    _, ctx = audit(exe, repo, plan)
+    assert all(ctx[key] == old_ctx[key] for key in GROUPS)
+    assert "+VALUE = 3" in ctx["diff"] and "+VALUE = 2" in old_ctx["diff"]
+    with pytest.raises(AssertionError, match="Fact 回执来自其他工作树快照"):
+        require_evidence(plan, ctx, prior, [name])
+    stale = error_of(receipt(exe, repo, tmp_path, old_ctx, old_report))
+    assert stale["error"] == "invalid_review_report" and "工作区文件已变化" in stale["message"]
+    checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "内部值 3 满足大于 1 的约束。")))
+    require_evidence(plan, ctx, checked, [name])
 
 
 @pytest.mark.parametrize("stage,path,extra", [
@@ -293,14 +355,15 @@ def test_declared_rule_with_unchanged_manifest(python_exe, tmp_path, stage, path
         row, = ctx["rules"]["project"][side]
         assert row["stage"] == stage and row["path"] == path and row["content"].strip() == text and row["sha256"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "提交约束与测试入口一致，内部示例无接口变更。")))
-    require_evidence(plan, checked, ctx["paths"])
+    require_evidence(plan, ctx, checked, ctx["paths"])
 
 
 @pytest.mark.parametrize("new", ["other/new [id].py", None])
 def test_historical_paths_never_become_current_arguments(python_exe, tmp_path, new):
     exe = python_exe
     old = "src/old.py"
-    other, repo, _ = begin(exe, tmp_path, {old: "VALUE = 41\n"}, modules=True)
+    neighbor = "other/new i.py"
+    other, repo, _ = begin(exe, tmp_path, {old: "VALUE = 41\n", neighbor: "VALUE = 99\n"}, modules=True)
     base = sha(repo)
     if new:
         (other / old).rename(other / new)
@@ -323,13 +386,14 @@ def test_historical_paths_never_become_current_arguments(python_exe, tmp_path, n
     assert old not in ctx["audit"]["implementation_paths"]
     if new:
         assert paths["implementation_paths"] == [new] and new in ctx["diff"]
+        assert neighbor not in ctx["diff"] and (repo / neighbor).read_text() == "VALUE = 99\n"
         assert git(repo, "show", f"HEAD:{new}").stdout == "VALUE = 41\n"
     else:
         assert paths is None
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "已核旧文件与 API，内部常量没有外部引用。")))
     with pytest.raises(AssertionError):
-        require_evidence(plan, checked, [new] if new else [])
-    require_evidence(plan, checked, scope["paths"])
+        require_evidence(plan, ctx, checked, [new] if new else [])
+    require_evidence(plan, ctx, checked, scope["paths"])
 
 
 @pytest.mark.parametrize("kind", ["lock", "ci", "temporary", "restored", "ignored", "mixed"])
@@ -380,7 +444,7 @@ def test_report_check_alone_does_not_cover_increment(python_exe, tmp_path, kind)
     checked = payload(receipt(exe, repo, tmp_path, ctx, review))
     assert checked["result"]["valid"] and checked["result"]["decision"] == "pass"
     with pytest.raises(AssertionError):
-        require_evidence(plan, checked, ctx["paths"])
+        require_evidence(plan, ctx, checked, ctx["paths"])
     assert not read(state_path(repo, BRANCH)).get("accepted_head")
     assert git(repo, "show", f"{first}:{path}").stdout == value
     assert first in plan["incoming_commits"]
@@ -393,9 +457,9 @@ def test_report_check_alone_does_not_cover_increment(python_exe, tmp_path, kind)
     reviewed = [*ctx["paths"], path]
     if paths and paths["warnings"]:
         with pytest.raises(AssertionError):
-            require_evidence(plan, checked, reviewed, paths["warnings"])
+            require_evidence(plan, ctx, checked, reviewed, paths["warnings"])
         assert all(w["code"] == "audit.uncovered" and w["path"] == "src/unit.py" for w in paths["warnings"])
-    require_evidence(plan, checked, reviewed)
+    require_evidence(plan, ctx, checked, reviewed)
     for bad in (dict(review, paths=["fabricated.py"]), dict(review, context_sha256="0" * 64)):
         assert receipt(exe, repo, tmp_path, ctx, bad).returncode
 
@@ -426,7 +490,7 @@ def test_outside_module_stale_then_repair(python_exe, tmp_path, name, old, new, 
     checked = payload(receipt(exe, repo, tmp_path, ctx, review))
     assert checked["result"]["valid"] and checked["result"]["decision"] == "changes_requested"
     with pytest.raises(AssertionError):
-        require_evidence(plan, checked, [name])
+        require_evidence(plan, ctx, checked, [name])
     assert receipt(exe, repo, tmp_path, ctx, dict(review, decision="pass")).returncode
     write(repo, BOOK, text.replace("41", "42"))
     commit(repo)
@@ -435,7 +499,7 @@ def test_outside_module_stale_then_repair(python_exe, tmp_path, name, old, new, 
     paths, ctx = audit(exe, repo, updated)
     assert BOOK in paths["document_paths"] and "42" in ctx["diff"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "命令输出、锁定值与手册一致。")))
-    require_evidence(updated, checked, [name, BOOK])
+    require_evidence(updated, ctx, checked, [name, BOOK])
 
 
 @pytest.mark.parametrize("rules", [False, True])
@@ -472,7 +536,7 @@ def test_conflicting_fact_requires_update_before_supplement(python_exe, tmp_path
     assert (paths is None) == rules and API in ctx["document_paths"]
     assert "服务正常时返回布尔值 True" in ctx["diff"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "已核双方原文、健康检查实现与更新后的页面。")))
-    require_evidence(updated, checked, [API, "AGENTS.md"] if rules else [API])
+    require_evidence(updated, ctx, checked, [API, "AGENTS.md"] if rules else [API])
 
 
 def test_moved_fact_and_glossary_keep_old_baseline(python_exe, tmp_path):
@@ -503,7 +567,7 @@ def test_moved_fact_and_glossary_keep_old_baseline(python_exe, tmp_path):
     _, ctx = audit(exe, repo, current)
     assert API in ctx["diff"] and new in ctx["diff"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "已更新接口基线，核对迁移前后内容与术语。")))
-    require_evidence(current, checked, [API, new, "GLOSSARY.md", ".mdf/manifest.yaml", guide])
+    require_evidence(current, ctx, checked, [API, new, "GLOSSARY.md", ".mdf/manifest.yaml", guide])
 
 
 def test_bound_integration_from_plan_to_complete(python_exe, tmp_path):
@@ -527,13 +591,14 @@ def test_bound_integration_from_plan_to_complete(python_exe, tmp_path):
     assert read(state_path(repo, BRANCH))["review_bound"]
     bad = cli(exe, repo, "verify", "--repo", ".", "--scope", "smart", "--test", HEALTH)
     assert error_of(bad)["error"] == "verify_modules"
-    report = smart(exe, repo, plan, HEALTH)
-    check_smart(repo, plan, HEALTH, report)
+    evidence = smart(exe, repo, plan, HEALTH)
+    check_smart(repo, plan, HEALTH, evidence)
+    report = evidence.report
     _, ctx = audit(exe, repo, plan)
     assert ctx["paths"] == ["AGENTS.md"] and "提交前须运行健康检查" in ctx["diff"]
     review = report_for(ctx, "已检查规则、健康检查实现与执行结果。")
     checked = payload(receipt(exe, repo, tmp_path, ctx, review))
-    require_evidence(plan, checked, ["AGENTS.md"])
+    require_evidence(plan, ctx, checked, ["AGENTS.md"])
     save(ledger / REPORT, report)
     commit(repo, "test: 保存本轮独立验证报告")
     payload(cli(exe, repo, "consolidate", "--repo", ".", "--incremental"))
@@ -544,7 +609,7 @@ def test_bound_integration_from_plan_to_complete(python_exe, tmp_path):
     assert git(repo, "ls-tree", h2, "--", (ledger / REPORT).relative_to(repo).as_posix()).stdout.startswith("100644 blob ")
     assert receipt(exe, repo, tmp_path, ctx, review).returncode
     with pytest.raises(AssertionError):
-        check_smart(repo, plan, HEALTH, report)
+        check_smart(repo, plan, HEALTH, evidence)
     verified = payload(packet(exe, repo, root, "--stage", "verify"))["result"]
     assert verified["valid"] and verified["checked_head"] == h2 and verified["review_head"] == h1
     assert sha(other) == target and not git(repo, "status", "--porcelain").stdout
@@ -582,7 +647,7 @@ def test_automatic_fact_merge_and_resolution_ignore(python_exe, tmp_path):
     paths, ctx = audit(exe, repo, plan, updated=[API])
     assert API in paths["document_paths"] and paths["ignored"] == ctx["ignored"]
     checked = payload(receipt(exe, repo, tmp_path, ctx, report_for(ctx, "合入页面保留双方事实，生成文件具有有效排除。")))
-    require_evidence(plan, checked, [API, "src/gen.py"])
+    require_evidence(plan, ctx, checked, [API, "src/gen.py"])
 
 
 def test_referenced_deletion_is_not_an_empty_audit(python_exe, tmp_path):

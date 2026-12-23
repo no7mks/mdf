@@ -54,7 +54,7 @@ def resolve_base(repo, root, explicit):
 
 
 def target_refs(repo, data, head):
-    target = target_for(repo, data["branch"], data=data, ref=head)
+    target = target_for(repo, data["branch"], data=data, policy_ref=head)
     names = {target, integration_branch(repo, head), trunk_branch(repo, head)} - {None}
     refs = [f"refs/{kind}/{name}" for name in sorted(names) for kind in ("remotes/origin", "heads")]
     result = {}

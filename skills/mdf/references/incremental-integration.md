@@ -85,6 +85,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
  "--report-file",".mdf/reports/smart/incremental-integration-verification-report.json"]
 ```
 
+- 随本轮记录实际 head、独立报告路径与结果摘要。核对来源后再验收，范围与命令相同也不能沿用旧行为的报告。
 - 成败都保留基线报告。catch-up 用[专用报告](catch-up.md#同步与验收)。按需[刷新验证证据](#刷新验证证据)。
 - 落盘使工作区变脏时先按材料流程处理，再以原 base 取 clean 计划。逐提交证明只有材料变化并核原范围仍匹配。
   行为变化回 Review 并补验，禁止复用旧报告证明新行为或反复提交同一证明。
@@ -104,6 +105,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 - 无规则时只用重算后的 fact.path_inputs。分别将 implementation 和 documents 逐项传给
   `fact-audit --repo . --scope paths` 的 `--implementation-path` 和 `--document-path`。
   两列表都空才说明原因并省去 paths。GLOSSARY.md 不属于 document-path。历史记录不能直接充当当前参数。
+- 未归属源码按正式 path_inputs 原样传参。即使 paths 结果未列入实现，也要核对 against 的行为变化和影响页。
 - 固定比较统一用 `["fact-audit","--repo",".","--against","<plan.base 完整 SHA>"]`。
   规则混改存在差项时在同一 H1 另查适用的 paths，例如仍存在但已撤销的普通实现。不得将规则冒充实现。
 
@@ -127,6 +129,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 | 撤销或中间存在 | 逐提交核改动与抵消、merge 解决、最终内容及引用。现存项另核 paths 独有的 warning |
 | ignore | 逐 owner 核固定配置、pattern、reason、其他身份与两次 ignored。历史项未列出时补充提交证据 |
 
+- 核对本轮 context 与回执的 worktree_sha256、报告的 context_sha256。两边重复的 audit.uncovered 按 (code, path) 对账，分别保留原件。
 - 用 `git --literal-pathspecs diff --no-renames --name-status -z <base> <H1> --` 核净差，另查每个提交与双亲。
   - 随本轮记录 base、H1、目标、路径、提交、两端 mode 与 blob 或缺席证明、patch 位置、未入组原因、影响页和结论。
   - 独立证据留在调用方。禁止篡改 context、指纹或四组。缺证记 incomplete，实质问题记 finding。
@@ -154,6 +157,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT" \
 - 上游提交、本分支修复、冲突解决和 module 交互面共同确定检查范围。
 - 原 CR、verify、FA 基线报告继续保留，追加本轮证据，验证使用独立报告。
 - 禁止退勾已通过的基线步骤，禁止全量重跑 verify branch、全分支 CR 或全量 FA。
+
+<a id="刷新验证证据"></a>
 
 ## 刷新验证证据
 
