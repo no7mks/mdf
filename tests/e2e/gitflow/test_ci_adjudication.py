@@ -18,8 +18,8 @@ def next_round(repo, base, prior=None):
     return context(repo, base['source'], 'HEAD', base['policy_ref'], prior and prior['review_head'], prior)
 
 
-def test_ci_defer_escalate_and_history(python_exe, tmp_path, monkeypatch):
-    _, repo, base = ready_context(python_exe, tmp_path, monkeypatch)
+def test_ci_defer_escalate_and_history(python_exe, tmp_path):
+    repo, base = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     path = 'src/value.py'
     (repo / path).write_text('accept = n > 0\n')
     commit(repo)
@@ -163,7 +163,7 @@ def test_ci_wrong_closure_is_comment_then_rerun(python_exe, tmp_path, monkeypatc
 
 def test_real_owner_budget_and_no_silent_drop(python_exe, tmp_path, monkeypatch):
     from mdf_core.reviewing.capacity import MAX_OWNER_BYTES, serialized
-    _, repo, base = ready_context(python_exe, tmp_path, monkeypatch)
+    repo, base = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     runner = load('review')
     args = SimpleNamespace(repo=repo, source=base['source'], head='HEAD', policy_ref=base['policy_ref'], backend='codex')
     item = finding('r1-r1-f1', 'src/service.py')
