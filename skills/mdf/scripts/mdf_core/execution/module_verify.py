@@ -330,7 +330,9 @@ def _verify_branch(repo, branch, kind, slug, force=False) -> None:
 
     suite = required_suite(kind)
     playbooks = playbooks_for(repo, suite) if suite in PLAYBOOK_SUITES else []
+    from . import verify_history
     groups = _branch_groups(repo, kind)
+    run = verify_history.begin(repo, path, head, clean)
     base, cached = _suite_clear(repo, suite, head, clean, force, groups[-1][0])
     if cached:
         results = _run_groups(repo, groups[:-1])
@@ -347,11 +349,13 @@ def _verify_branch(repo, branch, kind, slug, force=False) -> None:
             repo, scope="branch", suite=suite, branch=branch, playbooks=playbooks, results=results,
             clear_state={"base": base} if clean and git_is_clean(repo) and sha(repo, "HEAD") == head else None,
         )
+        verify_history.preserve(repo, run, result)
         write_json(path, result)
         emit({"ok": True, "operation": "verify-pending", "result": result})
         return
     if clean and not cached and result["all_passed"]:
         _record_suite(repo, suite, head, base, results)
+    verify_history.preserve(repo, run, result)
     _finish_branch(path, result)
 
 
@@ -367,8 +371,12 @@ def _record_branch(repo, branch, kind, slug, raw) -> None:
             "pending 的分支或 suite 与当前交付不一致",
             code="invalid_playbook_report",
         )
+    from . import verify_history
+    run = verify_history.begin(repo, evidence, state["head"], git_is_clean(repo))
     results = state["results"] + record_playbooks(repo, report_dir, state)
-    _finish_branch(evidence, _branch_result(repo, branch, kind, results))
+    result = _branch_result(repo, branch, kind, results)
+    verify_history.preserve(repo, run, result)
+    _finish_branch(evidence, result)
 
 
 def record_completed_playbook_clear(repo, report, report_paths):

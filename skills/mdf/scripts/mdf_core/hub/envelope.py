@@ -134,7 +134,7 @@ def authorize_review(repo, payload, kind, index):
     require(payload.get("plan_sha256") == plan["plan_sha256"] and payload.get("left") == plan["left"]
             and payload.get("head") == plan["head"] and payload.get("snapshot_digest") == record["snapshot_digest"],
             "审查授权与重算计划不符", "invalid_roster")
-    if plan.get("abandoned") or plan.get("switch_root_sha256"):
+    if plan.get("abandoned") or plan.get("switch_root_sha256") or plan.get("segment"):
         payload["round"] = plan["plan_sha256"]
     slots = plan["slots"]
     require(bool(payload.get("single_incremental")) == plan["single_incremental"], "增量轮设置不符", "invalid_roster")
@@ -308,7 +308,10 @@ def assemble(repo, kind, slot, payload):
                 "设计基线不在 owner 历史")
     if role in ("reviewer", "design-review"):
         from mdf_core.reviewing.prompts import instructions
-        payload["instructions"] = instructions(dict(shared, local=local), payload["instructions"])
+        prompt = dict(shared, local=local)
+        if authorization:
+            prompt["head"] = payload["head"]
+        payload["instructions"] = instructions(prompt, payload["instructions"])
     shared["input_digest"] = digest(encode([shared, payload]))
     return dict(**shared, local=local, read_set=[str(repo)] if role != "converge" else [],
                 write_set=[] if role in ("reviewer", "designer", "design-review") else [str(target), *roles.values()])

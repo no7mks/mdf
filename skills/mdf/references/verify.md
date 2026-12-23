@@ -226,7 +226,7 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
 本节适用于 branch、人工 feature 的 verify smoke 与 adhoc 的主链 smart，独立调用和 deliver 均执行。
 
 1. 步骤 2 保存的原命令与左端点沿用到本轮复审完成；失败先在 4 核报告，再修复并提交后回 3 增量复测。
-2. 步骤 5 修绿后检查相对左端点的净变化，核对 HEAD 及 staged/unstaged/untracked，不能只看已提交 diff；工具生成的业务改动也须纳入。
+2. 步骤 5 修绿后检查相对左端点的净变化，并逐提交检查抵消的修改。核对 HEAD、staged、unstaged、untracked 与工具生成的业务改动。
 3. 实现、tests、fixtures 或验证配置有改动时，提交相关路径，退勾 code-review、验证及后续项，并保存待复审草稿。
 4. 修绿后将草稿标明待复审，固定左端点到当前 HEAD；委托 `references/code-review.md` 做 1 人增量审查，不改冻结 roster。
    本地有账本交付须走专用 Verify Recheck，不得用普通 `--against` 包在验收时改标签，也不得从终稿反推左端点。
@@ -239,8 +239,10 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
    - 两阶段完成后执行 `review-packet --stage recheck --output-dir <这次 Recheck 根>`。成功只证明机械覆盖。
    - 首验按末层 repair 的起审提交重建，无 repair 用根的起审提交。其后到 clean HEAD 逐提交单验材料及[定向审阅](project-rules.md)。
      首验可按齐全分页生成末层汇总，历史只读。中断按同根同现场恢复，不能把后续 HEAD 作为原验收端点。
-   - 同一 Recheck 窗内对同一非材料文件勿拆成多次提交。需要分次修改时按 commit 分窗，每窗独立派发、复审并验收后再继续。
-     即使 `v1 → v2 → v3` 未还原也不得合成一窗。无可审变化只走材料检查，不造空 Recheck。
+   - 首修仍红时沿原请求继续修复、提交和复测。同一文件可多次提交，即使父轮无 finding，也不移动 L、不创建 repair。
+     核对失败来源和准修范围，变更测试或验收标准时仍遵守原审批要求。
+   - 若返回 `result.recheck`，主 Agent 自动[逐段复审](code-review.md#逐段复审)，完成所有实审段才验收。
+     无可审变化只走材料检查，不造空 Recheck。
 5. 增量审查通过后，记录本轮已审 HEAD，推进操作左端点并更新、提交续办备注；交付起点不变，未完成审查不得推进。
    备注提交失败时保留原操作端点和已验链接，恢复时核对原链接再续办。
 6. 增量审查未改业务且原报告仍匹配原 scope、命令与选题时，沿用刚完成的通过报告进入 6。

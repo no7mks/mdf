@@ -178,8 +178,9 @@ def test_recheck_rejects_external_contract_and_restore(python_exe, tmp_path):
     (repo / 'src/own.py').write_text('own\n')
     (repo / 'src/extra.py').write_text('extra\n')
     commit(repo)
-    failed = packet(exe, repo, Path(last) / 'next', '--verify-recheck', '--single-incremental', '--against', left)
-    assert failed.returncode and error_of(failed)['details']['reason'] in {'net_mismatch', 'repeated_path'}
+    first = payload(packet(exe, repo, Path(last) / 'next', '--verify-recheck', '--single-incremental', '--against', left))['result']['recheck']
+    assert (first['index'], first['total'], first['action']) == (0, 2, 'review_2a')
+    assert not (Path(last) / 'next' / 'segments/1').exists()
     assert packet(exe, repo, Path(last) / 'next', '--stage', 'recheck').returncode
 
 
@@ -194,8 +195,9 @@ def test_restore_rejected_at_recheck_accept_and_merge_replay(python_exe, tmp_pat
     (repo / 'src/more.py').write_text('more\n')
     commit(repo)
     root = Path(recorded['last']) / 'next'
-    failed = packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left)
-    assert failed.returncode and error_of(failed)['details']['reason'] in {'net_mismatch', 'repeated_path'}
+    first = payload(packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left))['result']['recheck']
+    assert (first['index'], first['total'], first['action']) == (0, 2, 'review_2a')
+    assert not (root / 'segments/1').exists()
     assert packet(exe, repo, root, '--stage', 'recheck').returncode
     fact_branch(exe, repo, ledger)
     prepare_materials(exe, repo, ledger)
@@ -208,6 +210,7 @@ def test_restore_rejected_at_recheck_accept_and_merge_replay(python_exe, tmp_pat
     state = target_integration.state_path(repo, 'feature/service-health')
     if state.exists():
         state.unlink()
+    root.rename(tmp_path / 'incomplete-recheck')
     git(repo, 'reset', '--hard', left)
     (repo / 'src/own.py').write_text('fixed\n')
     commit(repo)

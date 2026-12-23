@@ -235,6 +235,25 @@ def material_candidate(path, folder):
             or path.startswith('docs/proposals/') and path.endswith('.md'))
 
 
+def check_failure_source(repo, data, path, row, left, head, tip):
+    import json
+    from mdf_core.execution.verify_history import contradicts_failure
+    try:
+        report = json.loads(blob_bytes(repo, row['after']))
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(report, dict) or not isinstance(report.get('results'), list):
+        return
+    try:
+        conflict = contradicts_failure(repo, identity(repo, data), report)
+    except MDFError as exc:
+        fail('已登记的失败来源漂移', left=left, head=head, commit=tip, path=path, reason='failure_source',
+             missing_receipt=exc.details['missing_receipt'], next_action=str(exc))
+    if conflict:
+        fail('失败原件不能记作通过', left=left, head=head, commit=tip, path=path, reason='failed_run',
+             next_action='从原 Verify 失败日志补测并保留真实结果')
+
+
 def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None):
     folders = [delivery_folder(repo, ref, data, left, head, tip) for ref in (base, tip)]
     if folders[0][0] != folders[1][0]:
@@ -254,6 +273,8 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
     if added_material(path, folder) and (row['new'] != '100644' or row['status'] not in {'A', 'M'}):
         fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='added_material',
              next_action='新增材料只允许当前交付目录直属文件的新增或修改')
+    if path == f'{folder}/verification-report.json' and row['new'] != '000000':
+        check_failure_source(repo, data, path, row, left, head, tip)
     if path.startswith('docs/proposals/') and path.endswith('.md'):
         verify_prp(repo, base, tip, path, row, data, folder, proofs, left, head)
     return True

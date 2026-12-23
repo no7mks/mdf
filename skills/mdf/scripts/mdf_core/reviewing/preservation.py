@@ -13,9 +13,9 @@ from .superseded import partial_boundary
 from .worktree import sha
 
 
-def inventory(root):
+def inventory(root, *, files=None):
     require(root.is_dir() and not root.is_symlink(), f'须恢复原目录 {root}')
-    files = {}
+    files = {} if files is None else files
     for p in root.rglob('*'):
         require(not p.is_symlink() and (p.is_file() or p.is_dir()), f'保全目录含特殊路径 {p}')
         require(p.name not in {'next', 'verification.json', 'recheck.json'}, f'已验或已有后继，须原入口续办 {p}')
@@ -47,16 +47,52 @@ def collect(repo, source, original, prior):
     from .local_context import verify_prepared
     retained = summaries(prior)
     findings = old_findings(prior)
-    plans, failed, folder = [], {}, source
+    plans, failed, folder = [], [], source
     parent = None
     while True:
         saved = read_json(folder / 'plan.json')
         require(not saved.get('review_snapshot') and not saved.get('integration_repair')
                 and not saved['context_file'] and not saved['dirty'], f'不能移动在途绑定 {folder}')
-        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent)
+        ctx, record = prepare_run(repo, original, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent, storage=folder)
+        if ctx.get('inherited_failures') is not None:
+            inherited = ctx['previous_report']
+            findings.update(old_findings(inherited))
+            retained.update(summaries(inherited))
+            failed.extend(ctx['inherited_failures'])
         if folder != source:
-            validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
+            validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
         plans.append(saved['plan_sha256'])
+        if saved['plan']['mode'] == 'segmented':
+            from .segments import scan, verify_summary
+            from .boundaries import obligations
+            observed = []
+            state = scan(repo, original, ctx, record, storage=folder, prefix_only=True, observed=observed)
+            for _, child_ctx, child_record, report in observed:
+                plans.append(child_record['plan_sha256'])
+                retained.update(summaries(report))
+                findings.update(old_findings(report))
+                edges = obligations(child_ctx['review_plan'], report['reviewers'])
+                for check in report['boundary_review']['checks']:
+                    if check['result'] == 'finding':
+                        key = check['boundary_id']
+                        failed.append(dict(edge=next(e for e in edges if e['boundary_id'] == key), check=check,
+                                           plan_sha256=child_record['plan_sha256']))
+            if (folder / 'segments.json').exists():
+                verify_summary(repo, original, folder / 'segments.json', record, *state[:4], False)
+                if not (folder / 'repair').exists():
+                    break
+                parent = verify_prepared(repo, folder, ctx, record, historical=True)
+                folder = folder / 'repair'
+                original = original / 'repair'
+                continue
+            require(not (folder / 'repair').exists(), '未封存层不能有修复窗')
+            active = folder / 'segments' / str(len(state[0]))
+            if not active.is_dir():
+                break
+            ctx, record = scan(repo, original, ctx, record, storage=folder, target=active)
+            folder = active
+            saved = record
+            plans.append(saved['plan_sha256'])
         expected = set()
         reports = folder / 'reports'
         require(reports.is_dir(), f'缺失回执目录 {reports}')
@@ -77,8 +113,8 @@ def collect(repo, source, original, prior):
                 if check['result'] == 'finding':
                     key = check['boundary_id']
                     from .boundaries import obligations
-                    edge = next(e for e in obligations(saved['plan'], reviewers) if e['boundary_id'] == key)
-                    failed[key] = dict(edge=edge, check=check)
+                    edge = next(e for e in obligations(ctx['review_plan'], reviewers) if e['boundary_id'] == key)
+                    failed.append(dict(edge=edge, check=check, plan_sha256=saved['plan_sha256']))
         else:
             require(not any(folder.glob('boundary-*.json')), '旧包缺少边界索引')
         require(expected == {p.stem for p in reports.glob('*.json')}, '旧包回执无法归属')
@@ -93,9 +129,10 @@ def collect(repo, source, original, prior):
             break
         folder = folder / 'repair'
         original = original / 'repair'
+    failed = list({digest(item): item for item in failed}.values())
     previous = dict(prior, reviewers=[], adjudications=[], retained_adjudications=retained, boundary_review=dict(findings=list(findings.values()),
-                                                            checks=[v['check'] for v in failed.values()]))
-    return previous, plans, list(failed.values())
+                                                            checks=[v['check'] for v in failed]))
+    return previous, plans, failed
 
 
 def replacement(repo, root, data, anchor, prior, saved):
@@ -148,7 +185,12 @@ def replacement(repo, root, data, anchor, prior, saved):
     require(initial == checked, f'旧包或停止依据发生变化 {source}')
     previous, plans, failures = checked
     require(inventory(source) == stamp, f'旧包或停止依据发生变化 {source}')
-    actual = dict(info, inventory=stamp, plans=plans, failures=failures)
+    layers = [old['plan_sha256']]
+    layer = source
+    while (layer / 'repair').exists():
+        layer = layer / 'repair'
+        layers.append(read_json(layer / 'plan.json')['plan_sha256'])
+    actual = dict(info, inventory=stamp, plans=plans, layer_plans=layers, failures=failures)
     if saved or pending:
         require(info == actual, f'旧包或停止依据发生变化 {source}')
     return previous, actual

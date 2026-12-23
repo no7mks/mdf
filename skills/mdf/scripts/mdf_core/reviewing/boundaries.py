@@ -44,7 +44,7 @@ def graph(plan, config, contracts, moves, interaction):
 
 
 def obligations(plan, reviewers):
-    edges = list(plan['boundaries'])
+    edges = [e for e in plan['boundaries'] if 'cumulative' not in e]
     fields = [('boundary_hints', 'hint')]
     if plan['mode'] == 'sharded' and len(plan['slots']) > 1:
         fields.append(('exported_changes', 'export'))
@@ -53,7 +53,7 @@ def obligations(plan, reviewers):
         for name, prefix in fields:
             for i, text in enumerate(row['handoff_digest'][name]):
                 edges.append(dict(boundary_id=f'{prefix}:{slot}:{i}', slots=[slot], evidence=text))
-    return edges
+    return edges + [e for e in plan['boundaries'] if 'cumulative' in e]
 
 
 def pages(ctx, reviewers, submission=None, *, checked=None):
@@ -69,6 +69,8 @@ def pages(ctx, reviewers, submission=None, *, checked=None):
                 left=ctx['review_base'], head=ctx['review_head'], policy_ref=ctx['policy_ref'],
                 rules_sha256=ctx['rules_sha256'], round_number=plan['round_number'],
                 receipts_sha256=digest(reviewers), model=plan['slots'][0]['model'])
+    if plan.get('segment'):
+        base['instructions'] += ' 累计边限本边 origins 和 anchors，引用准确 path:line 或 ref:path。纯 chmod 引完整 commit、路径和新旧 mode。'
     digests = {r['slot_id']: r['handoff_digest'] for r in reviewers}
     base.update(plan_sha256=plan.get('plan_sha256'), submission_sha256=submission or digest(reviewers))
     from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
@@ -103,10 +105,13 @@ def _paginate(ctx, edges, assigned, base, digests, limit, later, submission):
     def packet(start, stop, compact=False):
         group = edges[start:stop]
         previous = assigned[max(0, start - len(edges)):max(0, stop - len(edges))]
-        contracts = {e['contract'] for e in group if e.get('kind') == 'contract_change'}
+        contracts = {e['contract'] for e in group if e.get('kind') == 'contract_change' and 'cumulative' not in e}
         patches = {p: ctx['contract_diffs'].get(p, '') for p in sorted(contracts)}
         if compact:
             patches = {p: headers.get(p, []) for p in patches}
+            group = [dict(e, cumulative=dict(e['cumulative'], contract_diffs={
+                p: [h['range'] for h in hunks(raw)] for p, raw in e['cumulative']['contract_diffs'].items()
+            })) if 'cumulative' in e else e for e in group]
         # 分页时每条动态边已携带完整原文。只附当前页涉及的条目，避免静态边重复注入所有交接摘要。
         selected = {}
         if compact:

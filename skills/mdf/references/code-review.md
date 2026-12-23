@@ -359,3 +359,27 @@ Hub 自动组装，instructions 只传本槽正文。保留完整包核验，交
    - 在审查材料中记差异定位、影响和结论。主 Agent 验齐旧项、失败边界、各槽回执与语义结论后才能收口。
    - uncovered 时补齐真实覆盖。无法表达时报告具体路径并保留现场，禁止删历史或单凭 force 通过。
 4. 用本轮实际左端点和最终 HEAD 做 Record，确认 recorded 为 true。新完整根从空链开始，原链只读。
+
+## 逐段复审
+
+专用 Verify Recheck 和它的 repair 保持原单人增量入口。多笔修改各自不同路径时仍交同一包。
+同一路径多次修改或还原时，Core 从原左端逐笔固定 Git 对象。主 Agent 读取 result.recheck，自动执行以下循环。
+
+1. 保存 root 和 layer。按 action 在 run_dir 办理，完成后用原 repo 执行
+   `review-packet --stage recheck-next --output-dir <layer>`。只取返回的首个未完成动作。
+2. review_2a 按段交卷，boundary 在段目录执行原 --stage boundary，review_2b 按实际页逐边交卷。
+   adjudicate 在该段按原协议裁定或纠正。保留真实轮号、原 ID、级别和处置，后续段仍须逐一复核。
+3. repair 从本层 HEAD 和 layer/repair 续办。accept 仅表示已收齐，回原 root 执行 --stage recheck。
+   材料步无任务或独立轮号。只有最终验收成功才更新续办备注。
+
+### 输入与恢复
+
+- Native 和 Hub 核对实际 owner 的 HEAD 与 snapshot_digest，按段 plan 的 left、head、tree 读取 Git 原件。
+  禁止切换工作区或用当前文件代替历史对象。普通文本核对两端路径、OID、patch 和 100644、100755 执行位。
+  纯 chmod 的旧项证据引用完整 commit、路径和新旧 mode，不虚构变化行。材料仍限 100644。
+- 末段 2B 仅补未覆盖的累计交互。按每条 cumulative 的 origins、anchors 和 contract_diffs 只读查证，
+  证据引用本边 path:line 或固定 ref:path。按页连续编号，finding 引用原边和来源，不扩大 2A、旧项关闭范围或写权。
+- 回复丢失或中断时重传原请求。已验收只重验原根。已封存的回执和时间只读，损坏时恢复原件和 mtime。
+  未绑定层线性前进时先结清在途任务，从原左端重传。保留 source 引用的旧层，不能用延伸绕过 repair。
+- 从未建根且尚未合流时，在独立空目录按真实完整基线执行 review-prepare 和 review-packet 的 --force 完整轮。
+  主 Agent 将原 L 后被净差掩盖的修改逐笔加入完整轮审阅清单和回执，验齐后才 review-record。已建根损坏须恢复原件。

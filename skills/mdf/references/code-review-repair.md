@@ -93,9 +93,9 @@
    未排除的影响报 boundary_hints，确认的缺陷报 finding。每个非 skip 轮运行 boundary。
 6. 仅静态边、分给 2B 的旧项、hint 或多片 export 触发独立 2B。漏证由本轮责任槽补交。
    2A 输入或回执一变，重建边界包并重验。已满足的同一义务不重派，缺证不收口。
-7. Verify Recheck 的 P..R 是一窗。重复路径提交前保全草稿，在 clean H 先按 P 交验合法前缀。
-   仍待修从 H 所在轮的 repair 另开新窗，已验收则从末次已验目录的空 next 依 Verify 续办。
-   已重复提交或无合法前缀时回原入口，不签空包、不移动左端或改写历史。
+7. Verify Recheck 的 P..R 仍是一窗。授权内多次修改同一路径，每笔按实际 parent 和独立 source_ref 做 check。
+   重新暂存须用新 source_ref；同一 work 在 clean R 绑定一次。按[逐段复审](code-review.md#逐段复审)交卷。
+   分段不增加权限、不重置或重复结算额度。未决项从本层实际 HEAD 开 repair。纯撤回不能冒充修复。
 8. 各层授权不跨窗。保留父链、补审记录、日志和回执供 Record、后继和合流回放。回原 Verify scope 补测。
    完整重审仍保留实耗、上限、连续次数、旧项及失败边界。规则影响不明时停止并报告，不以 force 代替证据。
 
