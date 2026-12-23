@@ -346,8 +346,7 @@ def test_incremental_recheck_keeps_failed_log_and_requires_case_coverage(python_
     report['all_passed'] = True
     for item in failed:
         snapshot = deepcopy(item)
-        case = ElementTree.parse(repo / item['log'] / 'r.xml').find(".//testcase[@name='test_constant']")
-        reused = dict(case=case.get('classname') + '::test_constant', report=item['log'], reason='常量断言不依赖 version')
+        reused = dict(case='tests/test_version.py::test_constant', report=item['log'], reason='常量断言不依赖 version')
         item.update(passed=True, incremental=dict(original=snapshot, runs=runs, reused=[reused], reason='失败项与同实现消费方'))
     for missing in ([], runs[:1], runs[1:]):
         incomplete = deepcopy(report)
@@ -359,13 +358,19 @@ def test_incremental_recheck_keeps_failed_log_and_requires_case_coverage(python_
     changed = deepcopy(report)
     next(item for item in changed['results'] if item['id'] == 'quick:default')['details']['exit_code'] = 0
     assert contradicts_failure(repo, delivery, changed)
+    save(path, report)
+    commit(repo)
+    first = dispatch(exe, repo, root, left)
     removed = deepcopy(report)
     item = next(item for item in removed['results'] if item['id'] == 'quick:default')
     del item['log'], item['incremental']
     assert contradicts_failure(repo, delivery, removed)
-    save(path, report)
-    commit(repo)
-    first = dispatch(exe, repo, root, left)
+    junit = deepcopy(report)
+    for item in junit['results']:
+        if 'incremental' in item:
+            case = ElementTree.parse(repo / item['log'] / 'r.xml').find(".//testcase[@name='test_constant']")
+            item['incremental']['reused'][0]['case'] = case.get('classname') + '::test_constant'
+    assert not contradicts_failure(repo, delivery, junit)
     for i, run in enumerate(runs):
         (repo / run['log']).rename(tmp_path / f'pruned-{i}')
     assert dispatch(exe, repo, root, left) == first
