@@ -147,16 +147,29 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
     from mdf_core.lifecycle import pull_finish
     from mdf_core.foundation.errors import MDFError
     from mdf_core.reconciliation.context import state_path
+    from mdf_core.workspace.changelog_sync import state_path as sync_path
+    from mdf_core.workspace.gitutil import sibling_worktree
     from support_delivery import commit
     repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch, direct=advance_trunk)
+    pull = platform.get(1)
+    source, target = pull["source"], pull["target"]
+    assert source == "pm/patch-record-1.2.1" and target == "master"
+    work = sibling_worktree(repo, source)
+    assert git(work, "branch", "--show-current").stdout.strip() == source
+    ref = "refs/heads/" + source
+    for site in (repo, platform.remote):
+        assert git(site, "rev-parse", ref).stdout.strip() == pull["head"]
     if advance_trunk:
         peer = tmp_path / "peer"
         git(tmp_path, "clone", str(tmp_path / "origin.git"), str(peer))
         bug = peer / "docs/bugs/bug-CD34-unreleased-timeout.md"
         bug.write_text(bug.read_text().replace("status: open", "status: closed\nfixed_in: 1.3.0"))
         commit(peer)
+        advanced = git(peer, "rev-parse", "HEAD").stdout.strip()
         git(peer, "push", "origin", "master")
     merged = platform.merge(1, tmp_path)
+    path = state_path(repo, "hotfix/1.2.1")
+    sync = sync_path(repo, "1.2.1")
     original = pull_finish.cleanup
 
     def interrupt(repo, state):
@@ -166,16 +179,29 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
     with monkeypatch.context() as patch:
         patch.setattr(pull_finish, "cleanup", interrupt)
         failed = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
-    assert error_of(failed)["error"] == "test_cleanup_interrupted"
-    journal = json.loads(state_path(repo).read_text()).get("sync_cleanup")
-    assert journal
-    if advance_trunk:
-        assert journal["pull_id"] == 1 and journal["merge_commit"] == merged
+    error = error_of(failed)
+    assert error["error"] == "test_cleanup_interrupted" and error["details"]["blocked_stage"] == "local_cleanup"
+    pending = json.loads(path.read_text())
+    journal = pending["sync_cleanup"]
+    assert journal["pull_id"] == pull["id"] == 1 and journal["repo_id"] == pull["repo_id"]
+    assert journal["source"] == source and journal["target"] == target and journal["head"] == pull["head"]
+    assert journal["merge_commit"] == merged and journal["worktree"] == str(work)
+    assert not pending.get("completed") and not json.loads(sync.read_text()).get("completed")
+    assert not git(work, "branch", "--show-current").stdout.strip()
+    assert git(work, "rev-parse", "HEAD").stdout.strip() == pull["head"]
+    for site in (repo, platform.remote):
+        assert not git(site, "for-each-ref", ref).stdout
+
     done = payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))["result"]
-    assert done["completed"]
+    closed = json.loads(path.read_text())
+    assert done["completed"] and closed["completed"] and "sync_cleanup" not in closed
     assert "1.2.1" in git(repo, "show", "master:CHANGELOG.md").stdout
+    assert not work.exists() and platform.pulls == [dict(pull, state="merged", merge_commit=merged)]
+    record = json.loads(sync.read_text())
+    assert record["completed"] and record["pull"] == pull["id"] and record["merge_commit"] == merged
+    assert record["branch"] == source and record["target"] == target
+    for site in (repo, platform.remote):
+        assert not git(site, "for-each-ref", ref).stdout
+        assert git(site, "rev-parse", target).stdout.strip() == merged
     if advance_trunk:
-        from mdf_core.workspace.changelog_sync import state_path as sync_path
-        record = json.loads(sync_path(repo, "1.2.1").read_text())
-        assert record["completed"] and record["pull"] == 1 and record["merge_commit"] == merged
-        assert "sync_cleanup" not in json.loads(state_path(repo, "hotfix/1.2.1").read_text())
+        assert git(repo, "rev-parse", merged + "^1").stdout.strip() == advanced

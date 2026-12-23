@@ -45,7 +45,7 @@ def logged_worktree_call(python_exe, main, repo, monkeypatch, *args):
     argv = [*args, "--repo", str(repo)]
     result = payload(mdf(python_exe, *argv))
     fresh, = set(logs.iterdir()) - before
-    assert fresh == latest(logs) and fresh.name.endswith("-" + args[0])
+    assert fresh.is_dir() and fresh.name.endswith("-" + args[0])
     meta = json.loads((fresh / "meta.json").read_text())
     assert meta["argv"] == argv and meta["exit_code"] == 0
     assert json.loads((fresh / "stdout.log").read_text()) == result

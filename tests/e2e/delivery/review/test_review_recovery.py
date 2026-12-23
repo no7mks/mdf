@@ -9,7 +9,8 @@ import subprocess
 
 import pytest
 
-from mdf_core.lifecycle.delivery_state import digest
+from mdf_core.lifecycle.delivery_state import digest, locate
+from mdf_core.reviewing.history import pointer_file
 from mdf_core.lifecycle.pull_finish import finish_lock
 from mdf_core.reviewing.recovery import journal, transact
 from mdf_test_support import git, mdf, payload
@@ -18,7 +19,7 @@ from support_github_flow import error_of
 from test_incremental_plan import started
 from test_review_integration import consolidate, incoming, integrate, prepare, respond, verify
 from test_review_recheck import answer, boundary, finish, packet, read, record, reviewed, save, sha
-from .test_review_recheck_blockers import _large_findings
+from .test_review_recheck_blockers import _large_findings, chain_file
 
 A, B, C = 'src/own.py', 'src/consumer.py', 'src/other.py'
 PROBE = 'from src.own import publish; assert not publish(False); assert publish(True)'
@@ -202,6 +203,45 @@ def repair_receipts(exe, repo, child, b, finding):
     return assigned[0]
 
 
+def reject_damaged_journal(path, *request):
+    original = path.read_bytes()
+    events = read(path)
+    assert events['sha256'] == digest(events['events'])
+    events['events'][0]['event']['used'] = 0
+    assert events['sha256'] != digest(events['events'])
+    save(path, events)
+    error = error_of(packet(*request))
+    assert error['error'] == 'invalid_review_report' and f'恢复记录损坏 {path}' in error['message']
+    assert read(path) == events
+    path.write_bytes(original)
+
+
+def accept_after_restore(exe, repo, run, path, originals):
+    pointer = pointer_file(repo, locate(repo)[1])
+    chain = chain_file(repo, read(pointer))
+    marker = run / 'recheck.json'
+    request = (exe, repo, run, '--stage', 'recheck')
+    before, recorded = chain.read_bytes(), pointer.read_bytes()
+    assert not marker.exists() and read(chain)['links'] == []
+    reject_damaged_journal(path, *request)
+    assert not marker.exists() and chain.read_bytes() == before and pointer.read_bytes() == recorded
+    for receipt, original in originals.items():
+        assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == original
+
+    result = payload(packet(*request))['result']
+    child = run / 'repair'
+    assert result['valid'] and result['last'] == str(child)
+    accepted = read(chain)
+    link, = accepted['links']
+    assert accepted['links_sha256'] == digest([link])
+    assert (link['root'], link['last']) == (str(run), str(child))
+    assert read(marker)['index'] == 0 and read(marker)['link_sha256'] == digest(link) == result['link_sha256']
+    sealed = {p: p.read_bytes() for p in (path, marker, chain)}
+    error = error_of(packet(exe, repo, child, '--stage', 'boundary'))
+    assert error['error'] == 'invalid_review_report' and '不得覆盖已验 Recheck 目录' in error['message']
+    assert pointer.read_bytes() == recorded and all(p.read_bytes() == raw for p, raw in sealed.items())
+
+
 @pytest.mark.parametrize('stage,b,ignored,prefix,draft', [
     ('code-review', B, False, False, True), ('code-review', B, True, False, False),
     ('code-review', 'external.py', False, True, False), ('verify', B, False, True, False), ('verify', B, True, False, False),
@@ -242,10 +282,11 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
     assert repair_receipts(exe, repo, child, b, finding)['untouched_path'] == (not prefix)
     assert send('settle', work='fix', result='passed')['budget']['used'] == 16
     send('complete')
+    path = journal(repo, base['identity'])
     if stage == 'code-review':
         assert payload(record(exe, repo, run))['result']['recorded']
     elif stage == 'verify':
-        assert payload(packet(exe, repo, run, '--stage', 'recheck'))['result']['valid']
+        accept_after_restore(exe, repo, run, path, originals)
     else:
         assert payload(verify(exe, repo, run))['result']['valid']
         (repo / 'src/extra.py').write_text('additional\n')
@@ -253,20 +294,19 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
         consolidate(repo)
         _, opts = integrate(exe, repo, tmp_path)
         payload(packet(exe, repo, child / 'next', *opts))
-    for path, original in originals.items():
-        assert (path.read_bytes(), path.stat().st_mtime_ns) == original
-    path = journal(repo, base['identity'])
+    for receipt, original in originals.items():
+        assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == original
     if draft:
-        assert packet(exe, repo, child / 'repair', '--against', sha(repo), '--single-incremental').returncode
+        error = error_of(packet(exe, repo, child / 'repair', '--against', sha(repo), '--single-incremental'))
+        assert error['error'] == 'invalid_review_report' and '已验或已有后继的父轮只读' in error['message']
         log = tmp_path / 'before.log'
         before = log.read_bytes()
         log.write_bytes(b'changed')
-        assert packet(exe, repo, child, '--stage', 'boundary').returncode
+        error = error_of(packet(exe, repo, child, '--stage', 'boundary'))
+        assert error['error'] == 'invalid_review_report' and f'复现日志缺失或变化 {log}' in error['message']
         log.write_bytes(before)
-    events = read(path)
-    events['events'][0]['event']['used'] = 0
-    save(path, events)
-    assert packet(exe, repo, child, '--stage', 'boundary').returncode
+    if stage != 'verify':
+        reject_damaged_journal(path, exe, repo, child, '--stage', 'boundary')
 
 
 @pytest.mark.parametrize('used,shared', [(15, 9), (7, 23)])

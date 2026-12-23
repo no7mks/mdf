@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from support_delivery import commit, git, git_primary, local_repo, mdf, payload
-from support_hub import CLI, auth, delivery, hub, ids, inputs, invoke, report, route, sha, take, writer
+from support_hub import CLI, assert_occupied, auth, delivery, hub, ids, inputs, invoke, report, route, sha, take, writer
 
 
 def test_mixed_handoff_drift_and_join_recovery(tmp_path, monkeypatch):
@@ -19,7 +19,7 @@ def test_mixed_handoff_drift_and_join_recovery(tmp_path, monkeypatch):
     qa = take(owner, qa, "tester")
     dev = route(owner, "--no-external", kind="implement", slot="dev")
     assert dev["worker_id"] == "native"
-    assert "hub_busy" in mdf(sys.executable, "delivery", "roster-join", "--repo", str(owner)).stderr
+    assert_occupied(mdf(sys.executable, "delivery", "roster-join", "--repo", str(owner)))
     qa_path = writer(owner, qa, monkeypatch)
     dev_path = writer(owner, dev, monkeypatch)
     assert not git(git_primary(owner), "status", "--porcelain").stdout
@@ -123,16 +123,18 @@ def test_two_readers_block_native_and_external_writers(tmp_path, monkeypatch):
     for job in (first, second):
         packet = read(owner.parent / 'run' / f"shard-r{job['index']}.json")
         payload(report(owner, job, monkeypatch, body=json.dumps(answer(packet))))
-        with pytest.raises(MDFError, match="占用"):
+        with pytest.raises(MDFError, match="worktree 已占用") as blocked:
             with native_operation(root, owner, "squash", [str(owner)]):
                 pytest.fail("读占用期间不能写入")
-        assert "hub_busy" in invoke(owner, "dispatch", "--kind", "converge", "--slot", "converge",
-                                    "--payload-file", inputs(owner, kind="converge")).stderr
+        assert blocked.value.code == "hub_busy"
+        assert_occupied(invoke(owner, "dispatch", "--kind", "converge", "--slot", "converge",
+                               "--payload-file", inputs(owner, kind="converge")))
         hub(owner, "release", *ids(job))
     with native_operation(root, owner, "squash", [str(owner)]):
         for args in (("--no-external",), ("--external", "all")):
-            assert "hub_busy" in invoke(owner, "dispatch", "--kind", "code-review", "--slot", "reviewer-1",
-                                        "--payload-file", inputs(owner, round="another"), *args).stderr
+            assert_occupied(invoke(owner, "dispatch", "--kind", "code-review", "--slot", "reviewer-1",
+                                   "--payload-file", inputs(owner, round="another"), *args))
+    assert not hub(owner, "status")["active"]
 
 
 def test_post_commit_crash_and_model_validation(tmp_path, monkeypatch):

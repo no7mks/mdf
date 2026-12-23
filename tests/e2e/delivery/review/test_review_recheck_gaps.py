@@ -245,10 +245,16 @@ def test_superseded_partial_and_destroyed_old_chain(python_exe, tmp_path):
     path.write_text(json.dumps(body))
     state = target_integration.state_path(repo, 'feature/service-health')
     before = state.read_bytes()
-    assert error_of(packet(exe, repo, old / 'next', *opts))['error'] == 'invalid_review_report'
-    assert state.read_bytes() == before and not (old / 'next/plan.json').exists()
+    run = old / 'next'
+    receipt = (old / 'reports/r1.json').read_bytes()
+    error = error_of(packet(exe, repo, run, *opts))
+    assert error['error'] == 'invalid_review_report' and 'Recheck 链接摘要不符' in error['message']
+    assert state.read_bytes() == before and not run.exists()
+    assert (old / 'reports/r1.json').read_bytes() == receipt and pointer(repo, ledger) == recorded
     path.write_text(original)
-    payload(packet(exe, repo, old / 'next', *opts))
+    result = payload(packet(exe, repo, run, *opts))['result']
+    assert read(run / 'plan.json')['left'] == plan['base']
+    assert read(state)['review_binding']['plan_sha256'] == result['plan_sha256']
     assert ledger.exists()
 
 
@@ -282,15 +288,22 @@ def test_consecutive_catchup_blocks_destroyed_old_chain(python_exe, tmp_path):
     body['links'] = []
     body['links_sha256'] = digest([])
     path.write_text(json.dumps(body))
-    failed = mdf(exe, 'catch-up', '--repo', str(repo))
-    assert error_of(failed)['error'] == 'invalid_review_report'
     state = catchup.state_path(repo, 'feature/service-health')
+    completed = read(state)
+    failed = mdf(exe, 'catch-up', '--repo', str(repo))
+    error = error_of(failed)
+    assert error['error'] == 'invalid_review_report' and 'Recheck 链接摘要不符' in error['message']
     pending = read(state)
-    assert pending['previous_review']['run_dir'] == str(first) and 'review_snapshot' not in pending
-    assert 'completed_head' not in pending
+    assert pending['base'] == completed['completed_head'] and pending['merge_input']['other'] == sha(peer)
+    assert pending['previous_review']['run_dir'] == str(first)
+    assert pending['previous_review']['verified_sha256'] == completed['verified_sha256']
+    assert not {'completed_head', 'review_snapshot', 'snapshot_sha256', 'review_binding'} & pending.keys()
+    assert not (first / 'next').exists() and pointer(repo, ledger) == recorded
     path.write_text(original)
     resumed = payload(mdf(exe, 'catch-up', '--repo', str(repo)))['plan']
-    assert resumed['base'] == pending['base'] and read(state)['previous_review'] == pending['previous_review']
+    current = read(state)
+    assert resumed['base'] == pending['base'] and current['previous_review'] == pending['previous_review']
+    assert current['review_snapshot']['base'] == resumed['base'] and 'completed_head' not in current
     assert origin.exists() and recorded['head']
 
 

@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 from mdf_core.lifecycle import consolidation
-from mdf_core.lifecycle.delivery_state import read_json
+from mdf_core.lifecycle.delivery_state import digest, read_json
+from mdf_core.reviewing import rechecks
 from mdf_core.reviewing.history import material_gap
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import locate
@@ -95,7 +96,8 @@ def test_recheck_covers_owned_and_external_tests(python_exe, tmp_path):
     payload(packet(exe, repo, root, '--stage', 'recheck'))
 
 
-def test_freeze_blocks_chain_rewrite_and_keeps_c2_material(python_exe, tmp_path):
+def test_freeze_blocks_chain_rewrite_and_keeps_c2_material(python_exe, tmp_path, monkeypatch):
+    from .test_review_recheck_blockers import chain_file, parent_files
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
     origin = tmp_path / 'repo'
@@ -114,20 +116,52 @@ def test_freeze_blocks_chain_rewrite_and_keeps_c2_material(python_exe, tmp_path)
     plan, opts = integrate(exe, repo, tmp_path)
     from mdf_core.lifecycle import target_integration
     state_path = target_integration.state_path(repo, 'feature/service-health')
+    clean = state_path.read_bytes()
     state = read(state_path)
-    frozen = list(state['review_snapshot']['review_rechecks'])
-    assert frozen
-    state['review_snapshot']['review_rechecks'] = []
-    state['review_snapshot']['review_rechecks_sha256'] = '0' * 64
-    Path(state_path).write_text(json.dumps(state))
-    assert packet(exe, repo, root / 'next', *opts).returncode
-    state['review_snapshot']['review_rechecks'] = frozen
-    from mdf_core.lifecycle.delivery_state import digest
-    state['review_snapshot']['review_rechecks_sha256'] = digest(frozen)
-    state['snapshot_sha256'] = digest(state['review_snapshot'])
-    Path(state_path).write_text(json.dumps(state))
+    snap = state['review_snapshot']
+    frozen = snap['review_rechecks']
+    assert frozen and digest(snap) == state['snapshot_sha256']
+    assert not state['review_bound'] and 'review_binding' not in state
     run = root / 'next'
-    payload(packet(exe, repo, run, *opts))
+    before = parent_files(repo, recorded)
+    changed = dict(snap, review_rechecks=[], review_rechecks_sha256='0' * 64)
+    state_path.write_text(json.dumps(dict(state, review_snapshot=changed)))
+    damaged = state_path.read_bytes()
+    error = error_of(packet(exe, repo, run, *opts))
+    assert error['error'] == 'invalid_review_report' and '合流尝试不符' in error['message']
+    assert state_path.read_bytes() == damaged and not run.exists() and parent_files(repo, recorded) == before
+    state_path.write_bytes(clean)
+
+    # 只改链清单，重复末项使末端目录仍与请求一致，快照、marker 和回执保持原件。
+    path = chain_file(repo, recorded)
+    raw = path.read_bytes()
+    chain = read(path)
+    assert chain['links'] == frozen and chain['links_sha256'] == snap['review_rechecks_sha256'] == digest(frozen)
+    links = [*frozen, frozen[-1]]
+    altered = dict(chain, links=links, links_sha256=digest(links))
+    path.write_text(json.dumps(altered))
+    rebuilt = []
+    freeze = rechecks.freeze_parent
+
+    def observe(*args, **kwargs):
+        result = freeze(*args, **kwargs)
+        if kwargs.get('frozen_snapshot') == snap:
+            rebuilt.append((result, kwargs['selected']))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, 'freeze_parent', observe)
+        error = error_of(packet(exe, repo, run, *opts))
+    assert error['error'] == 'invalid_review_report' and '合流父证据已变化或丢失' in error['message']
+    (current, [selected]), = rebuilt
+    assert selected['last'] == str(root) and selected['rechecks'] == links
+    assert current['review_rechecks'] == links and current['review_rechecks_sha256'] == digest(links)
+    assert {key for key, value in current.items() if value != snap.get(key)} == {'review_rechecks', 'review_rechecks_sha256'}
+    assert read(path) == altered and state_path.read_bytes() == clean
+    assert not run.exists() and parent_files(repo, recorded) == before
+    path.write_bytes(raw)
+    result = payload(packet(exe, repo, run, *opts))['result']
+    assert read(state_path)['review_binding']['plan_sha256'] == result['plan_sha256']
     finish(exe, repo, run)
     assert payload(packet(exe, repo, run, '--stage', 'verify'))['result']['valid']
     assert plan['base']
