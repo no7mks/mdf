@@ -81,3 +81,77 @@ def test_contract_consumer_removed_uses_window_trees(python_exe, tmp_path, tempo
     save(second / 'reports/boundary.json', row)
     assert advance(exe, repo, root)['action'] == 'accept'
     assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['valid']
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_extend_single_packet_keeps_old_findings(python_exe, tmp_path, same):
+    exe = python_exe
+    repo, _, full = reviewed(exe, tmp_path)
+    root, left = full / 'next', sha(repo)
+    (repo / 'src/own.py').write_text('first\n')
+    commit(repo)
+    dispatch(exe, repo, root, left)
+    finish(exe, repo, root, finding=True)
+    original = (root / 'reports/r1.json').read_bytes()
+    (repo / ('src/own.py' if same else 'src/other.py')).write_text('second\n')
+    commit(repo)
+    assert packet(exe, repo, root, '--single-incremental', '--against', left).returncode
+    sent = dispatch(exe, repo, root, left)
+    assert sent == dispatch(exe, repo, root, left)
+    folder = Path(sent['recheck']['run_dir']) if same else root
+    shard = read(folder / 'shard-r1.json')
+    assert [item['id'] for item in shard['assigned_previous_findings']] == ['r2-r1-f1']
+    assert shard['round_number'] == 3
+    key = read(root / 'source.json')['layer_plan_sha256']
+    archived = full / ('recheck-source-' + key)
+    assert (archived / 'reports/r1.json').read_bytes() == original
+    finish(exe, repo, folder)
+    if same:
+        finish(exe, repo, Path(advance(exe, repo, root)['run_dir']))
+        assert advance(exe, repo, root)['action'] == 'accept'
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['valid']
+
+
+def two_steps(exe, tmp_path):
+    repo, _, full = reviewed(exe, tmp_path)
+    left, root = sha(repo), full / 'next'
+    for version in ('first', 'second'):
+        (repo / 'src/own.py').write_text(version + '\n')
+        commit(repo)
+    finish(exe, repo, Path(dispatch(exe, repo, root, left)['recheck']['run_dir']))
+    second = Path(advance(exe, repo, root)['run_dir'])
+    return repo, root, left, second
+
+
+@pytest.mark.parametrize('must_fix', [True, False])
+def test_extend_unsealed_boundary_never_drops_verdict(python_exe, tmp_path, must_fix):
+    from support_review import adjudicate
+    exe = python_exe
+    repo, root, left, second = two_steps(exe, tmp_path)
+    row = answer(read(second / 'shard-r1.json'))
+    row['handoff_digest']['boundary_hints'] = ['src/own.py:1']
+    save(second / 'reports/r1.json', row)
+    payload(packet(exe, repo, second, '--stage', 'boundary'))
+    receipt = boundary(read(second / 'boundary-packet.json'))
+    receipt['checks'][0]['result'] = 'finding'
+    receipt['findings'] = [dict(id='r3-boundary-f1', priority=1 if must_fix else 2, path='src/own.py',
+                                line=1, trigger='回滚', impact='误加载', evidence='src/own.py:1')]
+    save(second / 'reports/boundary.json', receipt)
+    adjudicate(exe, repo, second)
+    original = (second / 'adjudications.json').read_bytes()
+    assert not (second / 'seal.json').exists()
+    (repo / 'src/other.py').write_text('after\n')
+    commit(repo)
+    next_step = dispatch(exe, repo, root, left)['recheck']
+    if must_fix:
+        assert next_step['action'] == 'repair'
+        assert (second / 'adjudications.json').read_bytes() == original
+        assert packet(exe, repo, root, '--stage', 'recheck').returncode
+        return
+    assert next_step['index'] == 2
+    third = Path(next_step['run_dir'])
+    old, = read(third / 'plan.json')['plan']['assigned_previous_findings']['boundary']
+    assert old['id'] == 'r3-boundary-f1'
+    assert read(third / 'plan.json')['plan']['parent_adjudications']['boundary'][old['id']]['disposition'] == 'follow_up'
+    key = read(root / 'source.json')['layer_plan_sha256']
+    assert (root.parent / ('recheck-source-' + key) / 'segments/1/adjudications.json').read_bytes() == original
