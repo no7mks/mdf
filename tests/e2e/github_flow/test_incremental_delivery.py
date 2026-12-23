@@ -51,8 +51,12 @@ def test_target_advancement_loops_inside_pr_without_resetting_baseline(python_ex
                     "--reviewed-head", pending["head"], "--summary", "已审查")
         assert error_of(early)["error"] == "consolidation_required"
         report = root / "incremental-integration-verification-report.json"
-        payload(mdf(python_exe, "verify", "--scope", "smart", "--repo", str(work), "--paths", "src/target.py",
-                    "--report-file", str(report)))
+        scope = pending["plan"]["verify"]
+        result = payload(mdf(python_exe, "verify", "--scope", "smart", "--repo", str(work),
+                             *("--module=" + name for name in scope["modules"]), *("--paths=" + p for p in scope["paths"]),
+                             "--test", f"python3 -B -c 'from src.target import value; assert value == {index}'",
+                             "--report-file", str(report)))["result"]
+        assert result["modules"] == scope["modules"] and result["selection_hint"]["paths"] == scope["paths"]
         commit(work)
         payload(mdf(python_exe, "consolidate", "--repo", str(work), "--incremental"))
         head = git(work, "rev-parse", "HEAD").stdout.strip()

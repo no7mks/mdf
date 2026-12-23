@@ -130,9 +130,9 @@
 - `review`：`skip` 须无冲突解决净改动、无基线后代码改动（含无 module 的根脚本、CI 与 lockfile）、无上游交互、无 module 接口层交互且规则/契约未变；否则 `focused`。
   - module 接口层交互：本分支与上游改动所属 module 同名，或一方沿 `depends_on` 传递依赖另一方（reason `module_interaction`）。
   - `review.interaction` 给出 `files`、`modules` 与本分支落在这些 module 内的 `branch_paths`。
-- `verify`：`smart` 或 `skip`；上游与本分支都有代码或配置（lockfile、`.mdf/*.yaml`、`docs/system/testing/**`、`tests/playbooks/**`）变更时 `smart`。
-  - 配置变更时 modules 取全部；否则沿 `depends_on` 反向扩展，未声明依赖时并入本分支触及的 module。
-- `fact`：`skip`、`audit` 或 `update_required`（冲突解决触及事实页，或双方改了同一事实页）；上游规则/契约变化时至少 `audit`，并列出 `rules_changed`。
+- `verify` 给出 action、modules、paths、depends_on_declared 和 reasons。
+- `fact` 给出 action、implementation、facts、rules_changed 与 conflicting_facts，按条件返回 path_inputs 或 audit_argv。
+- 预览不可派工。正式计划的分派、参数和证据对账见[增量验收](../../../skills/mdf/references/incremental-integration.md#增量验收)。
 
 ### `verify`
 

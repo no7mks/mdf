@@ -41,6 +41,9 @@ def test_remote_release_changes_require_incremental_validation(python_exe, tmp_p
     assert "- [ ] catch-up" in objectives and "- [ ] consolidate" in objectives
     assert synced["plan"]["review"]["action"] == "focused"
     assert synced["plan"]["verify"]["action"] == "smart"
+    assert synced["plan"]["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
+    assert dict(kind="unowned", path="ci.sh") in synced["plan"]["verify"]["reasons"]
+    assert synced["plan"]["fact"]["path_inputs"]["implementation"] == ["ci.sh", "src/service.py"]
     review = synced["plan"]["review"]
     plan = synced["plan"]["review_plan"]
     assert plan["integration"] == review and plan["single_incremental"]

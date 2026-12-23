@@ -24,7 +24,7 @@
 - 旁路 / CI 将 context 与报告草稿写在 checkout 外；交付主链另写 Markdown 摘要。
 - 交付主链按 [交付事实审阅](fact-audit-delivery.md)；旁路见 [旁路与报告](fact-audit-against.md)。
 - CLI `--scope full|paths` 仍为确定性机械入口（无 against 左端点时）。
-- 增量 Fact 在 `rules_changed` 非空时使用固定 base 的 `--against`，不把规则文件塞进 paths。
+- 合流中的路径分派、固定比较和报告对账见[增量验收](incremental-integration.md#增量验收)。
   有净差异的规则进入 against 审阅范围；实现、事实页、引用与语义审阅要求保持不变。
 
 ### resolve-base

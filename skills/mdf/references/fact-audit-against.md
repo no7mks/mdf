@@ -53,7 +53,7 @@ python3 -B "$MDF_ROOT/scripts/mdf.py" fact-audit-report-check \
 | report | findings / warnings / incomplete / decision | 语义与完成状态 |
 
 - report-check 校验指纹与覆盖；输入变化则用原 against 回步骤 2，不复用旧通过结论。
-- 完整覆盖四类范围、处置 warnings、无 finding/incomplete 才能 pass。
+- 完整覆盖四类范围、处置 warnings、无 finding/incomplete 才能 pass。合流还须按[增量验收](incremental-integration.md#增量验收)逐项对账。
 - 未传 `--output` 时，报告由会话返回，不写调用方文件，不直接 approve/merge。
 - `--output <path>` 与 `--against <commit>`、`--quick` 组合。传入后先走本旁路。
   - 缺少 `--against <commit>`，或与 scope、base、路径同用时，步骤 1 报 error 并停止，不写文件。

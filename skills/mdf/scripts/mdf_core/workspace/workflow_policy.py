@@ -178,9 +178,9 @@ def target_for(repo, source, *, data=None, ref=None):
     from mdf_core.workspace.gitutil import branch_details
     from mdf_core.workspace.reconcile_channel import is_reconcile
     if is_reconcile(source):
-        return trunk_branch(repo)
+        return trunk_branch(repo, ref)
     kind = branch_details(source)["kind"]
-    if is_github_flow(repo):
+    if is_github_flow(repo, ref):
         if kind == "hotfix":
             if data is None:
                 from mdf_core.lifecycle.hotfix_version import delivery_record
@@ -191,6 +191,6 @@ def target_for(repo, source, *, data=None, ref=None):
                     external = external_record(repo, source, ref or f"refs/heads/{source}")
                     if external:
                         return external["release_line"]
-            return data.get("base_branch") or trunk_branch(repo)
-        return trunk_branch(repo)
-    return trunk_branch(repo) if kind in {"release", "hotfix"} else "develop"
+            return data.get("base_branch") or trunk_branch(repo, ref)
+        return trunk_branch(repo, ref)
+    return trunk_branch(repo, ref) if kind in {"release", "hotfix"} else "develop"

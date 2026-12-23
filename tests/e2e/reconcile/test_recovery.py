@@ -28,7 +28,11 @@ def test_target_advance_requires_incremental_acceptance_without_moving_tag(pytho
     git(peer, "push", "origin", "master")
     failed = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
     assert error_of(failed)["error"] == "integration_required"
-    assert error_of(failed)["details"]["verify"]["action"] == "smart"
+    plan = error_of(failed)["details"]
+    assert plan["verify"]["action"] == "smart" and plan["verify"]["modules"]
+    assert plan["base"] == fixed and plan["head"] == git(repo, "rev-parse", "HEAD").stdout.strip()
+    assert git(repo, "show", "-s", "--format=%P", plan["head"]).stdout.split() == [fixed, incoming]
+    assert "src/target_advance.py" in plan["fact"]["path_inputs"]["implementation"]
     pending = payload(call(python_exe, repo, "inspect"))["result"]
     assert pending["resume"] and pending["record_mode"] == "ledgerless"
     assert payload(call(python_exe, repo, "prepare"))["result"]["source"] == "release/1.3.0"

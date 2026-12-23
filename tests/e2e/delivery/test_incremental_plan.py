@@ -327,3 +327,24 @@ def test_fact_includes_contract_outside_sourceset(python_exe, tmp_path):
     commit(work)
     fact = plan(python_exe, work)["fact"]
     assert fact["implementation"] == [rel] and fact["action"] == "audit"
+
+
+def test_fixed_tree_projection_preserves_dual_roles_and_rejects_links(python_exe, tmp_path):
+    _, work, root = started(python_exe, tmp_path)
+    page = "docs/system/interfaces/api.md"
+    modules = work / ".mdf/modules.yaml"
+    modules.write_text(modules.read_text().replace("    ignore:", f"    contracts: [{page}]\n    ignore:"))
+    base = tick_fact(work, root)
+    (work / page).write_text((work / page).read_text() + "\n补充接口说明。\n")
+    (work / "src/value.dat").write_text("data\n")
+    (work / "helper.sh").write_text("echo ok\n")
+    (work / "helper.sh").chmod(0o755)
+    commit(work)
+    result = plan(python_exe, work, "--base", base)
+    assert result["fact"]["path_inputs"] == dict(implementation=[page, "helper.sh", "src/value.dat"], documents=[page])
+    (work / "src/value.dat").unlink()
+    (work / "src/value.dat").symlink_to("service.py")
+    assert plan(python_exe, work, "--base", base) == result
+    commit(work)
+    failed = mdf(python_exe, "incremental-integration-plan", "--repo", str(work), "--base", base)
+    assert failed.returncode and "src/value.dat" in failed.stderr and "audit.scope_path" in failed.stderr
