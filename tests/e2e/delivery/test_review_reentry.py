@@ -108,6 +108,10 @@ def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
     plan, opts = integrate(exe, repo, tmp_path)
     old = full / 'next'
     payload(packet(exe, repo, old, *opts))
+    state = target_integration.state_path(repo, 'feature/service-health')
+    original_binding = read(state)['review_binding']
+    assert original_binding['plan_sha256'] == read(old / 'plan.json')['plan_sha256']
+    assert original_binding['parent_plan_sha256'] == read(full / 'plan.json')['plan_sha256']
     if progress != 'none':
         row = answer(read(old / 'shard-r1.json'))
         path = row['paths'][0]
@@ -127,7 +131,6 @@ def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
     run = old / 'next'
     if progress == 'none':
         from mdf_core.reviewing import superseded
-        state = target_integration.state_path(repo, 'feature/service-health')
         pending = state.read_bytes()
         shard = old / 'shard-r1.json'
         original = shard.read_bytes()
@@ -152,7 +155,13 @@ def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
         assert payload(packet(exe, repo, run, *opts)) == first
     else:
         payload(packet(exe, repo, run, *opts))
-    assigned = read(run / 'plan.json')['plan']['assigned_previous_findings']
+    current = read(run / 'plan.json')
+    replaced = current['parent']['replaced']
+    assert all(replaced[key] == value for key, value in original_binding.items())
+    assert current['plan']['history_verified'] and current['plan']['parent_plan_sha256'] == original_binding['plan_sha256']
+    binding = read(state)['review_binding']
+    assert binding['run_dir'] == str(run) and binding['plan_sha256'] == current['plan_sha256']
+    assigned = current['plan']['assigned_previous_findings']
     assert [f['id'] for items in assigned.values() for f in items] == ([] if progress == 'none' else ['r2-r1-f1'])
     finish_pages(exe, repo, run)
     payload(verify(exe, repo, run))
