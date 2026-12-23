@@ -183,6 +183,10 @@ def test_local_repair_delta_closing_materials(python_exe, tmp_path, unrelated):
         assert result.returncode and '无关改动' in result.stderr and not load(repo, 'code_review')
     else:
         assert payload(result)['result']['recorded'] and load(repo, 'code_review') == sha(repo)
+        nxt = repair / 'next'
+        skipped = payload(mdf(python_exe, 'review-packet', '--repo', str(repo), '--output-dir', str(nxt)))['result']
+        assert skipped['skip_review'] is True and skipped['parent']['last'] == str(repair)
+        assert skipped['plan']['round_number'] == 3 and not nxt.exists()
 
 
 def test_isolated_worker_reuses_disjoint_shards_and_boundary(python_exe, tmp_path, monkeypatch):
@@ -423,10 +427,21 @@ def test_standard_hint_then_empty_delta_requires_parent_and_old_only_receipt(pyt
     assert payload(record(exe, repo, follow))['result']['recorded']
     before = pointer.read_bytes()
     skipped = follow / 'next'
-    assert payload(dispatch(skipped))['result']['files'] == []
-    assert read(skipped / 'plan.json')['plan']['mode'] == 'skip'
-    assert stage(exe, repo, skipped).returncode and record(exe, repo, skipped).returncode
+    result = payload(dispatch(skipped))['result']
+    assert result['skip_review'] is True and result['files'] == [] and result['plan']['mode'] == 'skip'
+    assert payload(dispatch(skipped))['result'] == result and not skipped.exists()
+    assert stage(exe, repo, skipped).returncode
+    assert mdf(exe, 'review-record', '--repo', str(repo), '--against', result['left'],
+               '--head', result['head'], '--run-dir', str(skipped)).returncode
     assert pointer.read_bytes() == before and load(repo, 'code_review') == sha(repo)
+    (repo / 'src/old.py').write_text('value = 2\n')
+    commit(repo)
+    assert payload(dispatch(skipped))['result']['skip_review'] is False
+    assert read(skipped / 'shard-r1.json')['paths'] == ['src/old.py']
+    assert read(skipped / 'plan.json')['plan']['round_number'] == 3
+    save(skipped / 'reports/r1.json', answer(read(skipped / 'shard-r1.json')))
+    assert not payload(stage(exe, repo, skipped))['result']['boundary_required']
+    assert payload(record(exe, repo, skipped))['result']['recorded']
 
 
 def test_against_cannot_be_replaced_in_next(python_exe, tmp_path):

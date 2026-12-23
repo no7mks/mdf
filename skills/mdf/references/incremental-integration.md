@@ -38,6 +38,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 
 - 入口在 pending 固定本次目标、合流双亲、交付身份和 refs。预览不能直接派工。
 - 按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。已绑定 run 在 --complete 前须复核 verification.json 和当前 HEAD。
+  - 先按[派发响应](code-review-sharding.md#派发响应)读 `result.skip_review`，不能只看 review.action。
+    true 时不读包、不绑定、不做 packet 验收。继续适用的 Verify、Fact、增量收敛与目标核查，不产生新父轮。
   - 即使没有 reference、没有 2B 或历史未验证也须复核。仅从未绑定的轮次保留原人工确认。目标再次前进时先合回并补检。
   - 首次冻结及验收尾段按[项目规则](project-rules.md)分别绑定定向审阅。重入和 complete 核对原件，即使尚未绑定派发也验冻结前缀。
     这不豁免 incr-fa。H1 后改规则须按原 base 重验到新 H1。
