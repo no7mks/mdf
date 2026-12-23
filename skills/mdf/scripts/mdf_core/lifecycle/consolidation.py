@@ -278,6 +278,9 @@ def consolidate(repo, args):
                 prior = {}
             receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior, receipt)
         write_json(record, receipt)
+        if versioned:
+            from mdf_core.reviewing.material_records import retain_receipt
+            retain_receipt(repo, data, receipt)
     except (MDFError, OSError) as exc:
         mark_pending(repo, source)
         paths = sorted(p for p in owned if p.startswith("docs/proposals/"))

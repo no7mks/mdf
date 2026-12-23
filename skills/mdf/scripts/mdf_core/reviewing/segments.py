@@ -21,7 +21,7 @@ def segmented(record):
     return 'segments' in record.get('plan', {}).get('recheck', {})
 
 
-def container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data):
+def container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data, used):
     from .scope import changed_paths, collect
     steps, bodies = [], []
     commits = commits_between(repo, left, head)
@@ -53,6 +53,8 @@ def container(repo, left, head, rows, rules, previous, prior_plan, identity, par
                 round_number=prior_plan['round_number'] + sum(s['review_required'] for s in steps))
     if recovery:
         plan['recovery'] = recovery
+    from .material_records import binding as material_binding
+    plan.update(material_binding(used))
     plan['plan_sha256'] = digest(plan)
     return dict(review_plan=plan, previous_report=previous, prior_plan=prior_plan, bodies=bodies, rules=rules, review_snapshot=None)
 

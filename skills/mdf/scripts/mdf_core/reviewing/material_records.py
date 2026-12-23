@@ -1,4 +1,6 @@
 """交付材料的不可变原件、逐提交记录和同实例索引。调用方持有 finish_lock。"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from pathlib import Path
 import json
@@ -145,9 +147,35 @@ def publish(repo, data, records):
     return refs
 
 
+_selection = ContextVar('material_selection', default=None)
+
+
+@contextmanager
+def selected(repo, data, saved):
+    frozen = None
+    if saved is not None and 'material_refs' in saved:
+        verify_refs(repo, data, saved)
+        frozen = saved['material_refs']
+    used = []
+    token = _selection.set((frozen, used))
+    try:
+        yield used
+    finally:
+        _selection.reset(token)
+
+
+def retain_receipt(repo, data, receipt):
+    root = directory(repo, data)
+    for ref in receipt.get('input_proofs', []):
+        body = load(root, receipt['identity'], ref)
+        if body['payload']['consumer_head'] == receipt['head']:
+            immutable(root / 'receipts' / (ref['sha256'] + '.json'), receipt)
+
+
 def refs_for(repo, data, commits):
     root = directory(repo, data)
-    entries = index(root, identity(repo, data))
+    selection = _selection.get()
+    entries = selection[0] if selection and selection[0] is not None else index(root, identity(repo, data))
     return [ref for tip in commits for ref in entries if ref['head'] == tip]
 
 
@@ -166,11 +194,21 @@ def certified(repo, data, base, tip, path):
             replay(repo, root, body)
         if ref['kind'] == 'release_input':
             from mdf_core.lifecycle.consolidation import record_path
-            receipt = read_json(record_path(repo, data['branch']))
+            receipt = read_json(safe(root / 'receipts' / (ref['sha256'] + '.json')))
+            require(receipt['head'] == body['payload']['consumer_head'], '材料未由该消费轮发布')
+            live_path = record_path(repo, data['branch'])
+            selected_refs = _selection.get()
+            if not selected_refs or selected_refs[0] is None:
+                live = read_json(live_path)
+                if live.get('identity') == ident:
+                    require(ref in live.get('input_proofs', []), '当前实例未发布此准备材料')
             require(receipt.get('identity') == ident and ref in receipt.get('input_proofs', []), '须恢复实际收敛回执')
             validation = json.loads(original(root, body['payload']['validation_ref']))
             require(validation['head'] == body['payload']['consumer_head'] and not any(f.get('severity') == 'error' for f in validation['findings']),
                     '版本输入缺少对应 strict')
+        selection = _selection.get()
+        if selection and ref not in selection[1]:
+            selection[1].append(ref)
         return True
     return False
 

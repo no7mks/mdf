@@ -351,7 +351,9 @@ def replay_windows(repo, root, data):
     while True:
         saved = read_json(folder / 'plan.json')
         # 调用方已通过 verify_run 递归核实每层绑定。
-        window_rows(repo, saved['left'], saved['head'], data, saved['plan'].get('recovery', {}).get('paths', ()))
+        from .material_records import selected
+        with selected(repo, data, saved['plan']):
+            window_rows(repo, saved['left'], saved['head'], data, saved['plan'].get('recovery', {}).get('paths', ()))
         if not (folder / 'repair').exists():
             return
         folder = folder / 'repair'
