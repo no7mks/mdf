@@ -2,6 +2,8 @@
 import re
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.foundation.waiting import run_probe
+from mdf_core.workspace.merge_policy import git
 
 VERIFY = {"verify branch", "verify smoke", "verify smart"}
 _TASK = re.compile(r"[-*][ \t]+\[([ xX])\][ \t]+([^ \t].*?)[ \t]*$")
@@ -145,14 +147,32 @@ def read_text(path):
         raise MDFError(f"无法读取 {path}", code="invalid_objectives") from exc
 
 
-def git_text(repo, spec):
-    """git show 的 text 模式会吞掉 CR，原文比对须保留它。"""
-    from mdf_core.foundation.waiting import run_probe
-
-    result = run_probe(["git", "show", spec], cwd=repo, capture_output=True)
+def git_text(repo, spec, *, checkout=False):
+    """从固定对象读取原始字节，恢复工作区时让 Git 按该路径的 checkout 规则转换。"""
+    command = ["cat-file", "--filters", spec] if checkout else ["show", spec]
+    result = run_probe(["git", *command], cwd=repo, capture_output=True)
     if result.returncode:
         raise MDFError(f"无法读取 {spec}", code="command_failed")
     return result.stdout.decode("utf-8")
+
+
+def _blob(repo, relative, text):
+    """按 git add 的路径规则计算期望 blob，不写 index 或对象库。"""
+    result = run_probe(["git", "hash-object", "--stdin", f"--path={relative}"], cwd=repo,
+                       input=text.encode("utf-8"), capture_output=True)
+    if result.returncode:
+        raise MDFError(f"无法核对 {relative} 的 Git 内容", code="command_failed")
+    return result.stdout.decode("ascii").strip()
+
+
+def retry_index(repo, relative, original, desired):
+    head, staged = git(repo, "rev-parse", f"HEAD:{relative}", f":{relative}").stdout.splitlines()
+    return head == _blob(repo, relative, original) and (staged == head or staged == _blob(repo, relative, desired))
+
+
+def recorded(repo, relative, desired, ref="HEAD"):
+    actual = git(repo, "rev-parse", f"{ref}:{relative}", f":{relative}").stdout.splitlines()
+    return read_text(repo / relative) == desired and actual == [_blob(repo, relative, desired)] * 2
 
 
 def write_change(path, original, desired):
@@ -167,7 +187,7 @@ def write_change(path, original, desired):
 
 
 def check_commit(repo, relative, desired):
-    if git_text(repo, f"HEAD:{relative}") != desired or read_text(repo / relative) != desired:
+    if not recorded(repo, relative, desired):
         _fail("清单提交与预期不符")
 
 

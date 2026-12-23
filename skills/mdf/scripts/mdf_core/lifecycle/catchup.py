@@ -1,7 +1,7 @@
 """同步远端同名工作分支，并固定同步增量验收的 commit。"""
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.lifecycle.delivery_state import locate, read_json, safe, write_json
-from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, unique, write_change
+from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, recorded, retry_index, unique, write_change
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.squash import common_dir
@@ -80,7 +80,9 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
     version = version or data.get("version")
     objectives = safe(repo, root / "objectives.md")
     relative = objectives.relative_to(repo).as_posix()
-    text = git_text(repo, f"HEAD:{relative}") if complete else read_text(objectives)
+    text = read_text(objectives)
+    if complete and not recorded(repo, relative, text):
+        text = git_text(repo, f"HEAD:{relative}", checkout=True)
     items = parse_items(text)
     item = prerequisite(items, "catch-up")
     consolidate = unique(items, "consolidate", required=False) if item["checked"] and not complete else None
@@ -166,8 +168,7 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         if desired != text:
             parents = git(repo, "show", "-s", "--format=%P", completed).stdout.split()
             changed = set(git(repo, "diff", "--name-only", head, completed).stdout.splitlines())
-            recorded = git_text(repo, f"{completed}:{relative}")
-            if parents != [head] or changed != {relative} or recorded != desired:
+            if parents != [head] or changed != {relative} or not recorded(repo, relative, desired, completed):
                 raise MDFError("同步记录提交夹带未验收变化，保留现场重新验收", code="sync_review_required")
         elif completed != head:
             raise MDFError("验收完成前 HEAD 变化", code="sync_review_required")
@@ -197,5 +198,5 @@ def require_completion_worktree(repo, path, original, desired):
     relative = path.relative_to(repo).as_posix()
     if (dirty != {relative} or path.is_symlink() or read_text(path) != desired
             or git(repo, "diff", "--summary", "HEAD", "--", relative).stdout.strip()
-            or git_text(repo, f":{relative}") not in (original, desired)):
+            or not retry_index(repo, relative, original, desired)):
         ensure_clean(repo)

@@ -2,7 +2,7 @@
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import git, read_json, safe
 from mdf_core.lifecycle.objectives import (
-    VERIFY, check_commit, design_item, git_text, mark, parse_items, read_text, unambiguous, verify_item, write_change,
+    VERIFY, check_commit, design_item, git_text, mark, parse_items, read_text, retry_index, unambiguous, verify_item, write_change,
 )
 from mdf_core.workspace.merge_policy import sha
 
@@ -229,11 +229,11 @@ def complete_stage(repo, root, data, stage):
                        code="unrelated_staged_changes", details={"paths": unrelated})
     desired = mark(text, item)
     if git(repo, "status", "--porcelain", "--", rel).stdout.strip():
-        original = git_text(repo, f"HEAD:{rel}")
+        original = git_text(repo, f"HEAD:{rel}", checkout=True)
         target = verify_item(parse_items(original))
         if (not target or not item["checked"] or (mark(original, target) != text and mark(text, item, False) != original)
                 or git(repo, "diff", "--summary", "HEAD", "--", rel).stdout.strip()
-                or git_text(repo, f":{rel}") not in (original, desired)):
+                or not retry_index(repo, rel, original, desired)):
             raise MDFError("objectives.md 存在未提交改动，不代为提交", code="dirty_stage_files")
     else:
         write_change(path, text, desired)

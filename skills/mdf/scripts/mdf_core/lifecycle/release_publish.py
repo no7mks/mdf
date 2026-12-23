@@ -1,7 +1,7 @@
 """github-flow release 在主线集成前发布固定 commit。"""
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.lifecycle.delivery_state import locate, read_json, safe, write_json
-from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, write_change
+from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, retry_index, write_change
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import is_github_flow
@@ -187,13 +187,12 @@ def recover_publication_record(repo, root, source):
     relative = path.relative_to(repo).as_posix()
     if dirty != {relative}:
         ensure_clean(repo)
-    text = git_text(repo, f"HEAD:{relative}")
+    text = git_text(repo, f"HEAD:{relative}", checkout=True)
     item = prerequisite(parse_items(text), "publish")
     if item["checked"]:
         ensure_clean(repo)
     desired = mark(text, item)
-    staged = git_text(repo, f":{relative}")
-    if (read_text(path) != desired or staged not in (text, desired)
+    if (read_text(path) != desired or not retry_index(repo, relative, text, desired)
             or git(repo, "diff", "--summary", "HEAD", "--", relative).stdout.strip()):
         ensure_clean(repo)
     from mdf_core.workspace.gitutil import branch_details
