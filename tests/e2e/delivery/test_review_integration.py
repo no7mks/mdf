@@ -405,11 +405,16 @@ def test_git_batch_and_text_proof(python_exe, tmp_path, monkeypatch):
     assert evidence.binary_objects(repo, {binary, plain}) == {binary}
     with pytest.raises(MDFError):
         evidence.binary_objects(repo, {'0' * 40})
-    commits = set()
-    for i in range(100):
-        (other / 'src/多 行.py').write_text(str(i))
-        commit(other)
-        commits.add(sha(other))
+    base = sha(other)
+    path = other / 'src/多 行.py'
+    path.write_text('0')
+    commit(other)
+    # 仍逐次提交同一路径，待历史完整后一次取回所有 OID。
+    for i in range(1, 100):
+        path.write_text(str(i))
+        git(other, 'commit', '-am', 'test: 提交当前阶段')
+    commits = set(git(other, 'rev-list', f'{base}..HEAD').stdout.splitlines())
+    assert len(commits) == 100
     calls = []
     run = evidence.subprocess.run
 
