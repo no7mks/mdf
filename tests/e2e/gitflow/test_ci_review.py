@@ -221,12 +221,46 @@ def test_diverged_target_is_context_not_source_deletion(python_exe, tmp_path, mo
 
 @pytest.mark.parametrize('extra', [{'source': 'feature/x'}, {'head': 'HEAD'}, {'policy_ref': 'develop'},
                                   {'review_base': 'HEAD'}, {'previous': {}}])
-def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, monkeypatch, extra):
-    _, work, _ = ready_context(python_exe, tmp_path, monkeypatch)
+def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, extra):
     from mdf_core.reviewing.context import context
+    from mdf_core.reviewing.report import validate
     from mdf_core.foundation.errors import MDFError
-    with pytest.raises(MDFError, match='不能混用'):
-        context(work, against='HEAD', **extra)
+
+    message = 'against 不能混用交付或增量参数'
+    # 空目录不能解析 HEAD，互斥判断必须先于 Git 和交付材料读取。
+    with pytest.raises(MDFError) as error:
+        context(tmp_path, against='HEAD', **extra)
+    assert error.value.code == 'invalid_arguments' and str(error.value) == message
+    assert not list(tmp_path.iterdir())
+
+    work = local_repo(tmp_path)
+    head = git(work, 'rev-parse', 'HEAD').stdout.strip()
+    key, value = next(iter(extra.items()))
+    option = '--' + key.replace('_', '-')
+    if key == 'previous':
+        previous = tmp_path / 'previous.json'
+        previous.write_text(json.dumps(value))
+        option, value = '--previous-report', str(previous)
+    output = tmp_path / 'context.json'
+    args = ('review-context', '--repo', str(work), '--against', 'HEAD')
+    failed = mdf(python_exe, *args, option, value, '--output-file', str(output))
+    assert failed.returncode == 1 and failed.stdout == ''
+    failure = json.loads(failed.stderr)
+    assert failure['error'] == 'invalid_arguments' and failure['message'] == message
+    assert failure['details'] is None and not output.exists()
+    if key == 'previous':
+        assert previous.read_text() == '{}'
+    assert not git(work, 'status', '--porcelain').stdout
+    assert git(work, 'rev-parse', 'HEAD').stdout.strip() == head
+
+    valid = context(work, against='HEAD')
+    assert valid['mode'] == 'against' and valid['against'] == valid['head'] == head
+    assert valid['paths'] == [] and not valid['diff'] and valid['incomplete'] == []
+    assert validate(valid, passing(valid))['decision'] == 'pass'
+    retry = mdf(python_exe, *args, '--output-file', str(output))
+    summary = payload(retry)['result']
+    assert retry.stderr == '' and summary['context_sha256'] == valid['context_sha256']
+    assert json.loads(output.read_text()) == valid
 
 
 def test_review_context_validates_committed_coverage(python_exe, tmp_path, monkeypatch):
