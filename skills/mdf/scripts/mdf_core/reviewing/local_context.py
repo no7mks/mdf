@@ -249,6 +249,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                     repair=bool(delivery and original.name == 'repair'))
         if root.name == 'repair':
             ctx['repair_parent'] = parent
+            ctx['repair_report'] = prior
             switched = parent['plan_sha256'] if parent['plan'].get('abandoned') else parent['plan'].get('switch_root_sha256')
             if switched:
                 plan = ctx['review_plan']
@@ -375,7 +376,7 @@ def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, wri
     expected = {r['slot_id'] for r in reviewers}
     result = packet_files.boundary_result(root, ctx, boundary, expected, aggregate)
     if 'repair_parent' in ctx:
-        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
+        validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
     summary = reports / 'boundary.json'
     missing = aggregate and boundary and len(boundary[1]) > 1 and not summary.exists()
     require({p.stem for p in reports.glob('*.json')} == (expected - {'boundary'} if missing else expected), '回执与本轮槽位不符')

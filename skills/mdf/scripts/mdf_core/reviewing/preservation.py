@@ -60,7 +60,7 @@ def collect(repo, source, original, prior):
             retained.update(summaries(inherited))
             failed.extend(ctx['inherited_failures'])
         if folder != source:
-            validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
+            validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
         plans.append(saved['plan_sha256'])
         if saved['plan']['mode'] == 'segmented':
             from .segments import scan, verify_summary

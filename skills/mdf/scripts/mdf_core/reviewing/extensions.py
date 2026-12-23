@@ -176,7 +176,7 @@ def extend(repo, layer, request, ctx, record):
         require(not archive.is_symlink() and archive.exists() == (saved is None), '来源层冲突或缺失')
         ctx, record = prepare_run(repo, layer, dict(request, extension=ref))
         if 'repair_parent' in ctx:
-            validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
+            validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
         binding = dict(record=digest(record), source=ref)
         with TemporaryDirectory(dir=layer.parent) as temp:
             stage = Path(temp)

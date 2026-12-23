@@ -220,7 +220,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
     from .cumulative import collect_coverage
     storage = storage or layer
     if 'repair_parent' in ctx:
-        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], outer)
+        validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], outer)
     plan = outer['plan']
     steps = plan['recheck']['segments']
     last = max(s['index'] for s in steps if s['review_required'])
@@ -384,7 +384,7 @@ def dispatch(repo, layer, ctx, record):
     from .local_context import write, validate_repair
     current(repo, layer, record)
     if 'repair_parent' in ctx:
-        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
+        validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
     if (layer / 'plan.json').exists():
         require(read_json(layer / 'plan.json') == record, '原分段计划漂移')
     else:
