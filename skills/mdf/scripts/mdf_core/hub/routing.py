@@ -104,6 +104,9 @@ def candidates(state, task, pool):
         if any(t["worker_id"] == wid and t["status"] in ("active", "pausing", "paused", "timed_out")
                for t in state["active"].values()):
             continue
+        if any(state['history'][key]['attempt'] == attempt and wid in state['history'][key]['workers']
+               for key, attempt in task.get('reused_reviewers', [])):
+            continue
         if any(same_group(t, task) and t["slot"] != task["slot"] and wid in t["workers"]
                and not isolated_slots(w, task, t) for t in records(state)):
             continue
@@ -231,6 +234,16 @@ def dispatch(root, repo, args, payload):
                 from mdf_core.reviewing.rechecks import protect_write
                 protect_write(path.parent)
                 require(task['snapshot'] == saved['snapshot_digest'], '段所属现场已变化', 'stale_head')
+                if task['kind'] == 'code-review-boundary':
+                    # 现场和 round 可能已变，复用分片仍须隔离原 task 的所有参与者。
+                    shard = read_json(path.parent / 'shard-r1.json')
+                    reused = sorted([t['task_id'], t['attempt']] for t in state['history'].values()
+                                    if t['kind'] == 'code-review' and t.get('outcome') == 'accepted'
+                                    and t.get('review_dir') == str(path.parent) and t.get('plan_sha256') == task['plan_sha256']
+                                    and t['snapshot'] != task['snapshot'] and t['review_input_sha256'] == shard['packet_sha256'])
+                    if reused:
+                        task['reused_reviewers'] = reused
+                        task['input_digest'] = digest(encode([task['input_digest'], reused]))
                 if source is None and task['kind'] == 'code-review-boundary':
                     old = [t for t in state['history'].values() if t.get('outcome') == 'accepted'
                            and t.get('review_dir') == str(path.parent) and t.get('plan_sha256') == task['plan_sha256']
