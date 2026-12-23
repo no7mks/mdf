@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from mdf_test_support import BUG_NAME, PRP_ID, git, mdf, payload, write_release_objectives, write_unreleased_change, write_work_objectives
+from mdf_test_support import BUG_NAME, PRP_ID, git, mdf, official_objectives, payload, write_release_objectives, write_unreleased_change, write_work_objectives
 from support_delivery import commit, start_repo, write_change
 from support_github_flow import github_flow_repo
 from test_review_delivery_materials import fact_approval
@@ -66,7 +66,11 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
     git(origin, 'push', 'origin', '--tags')
     opts = {'feature': ['--proposal', PRP_ID, '--roster', 'solo'], 'bugfix': ['--bug', 'bug-CD34'],
             'release': ['--version', '1.3.0'], 'hotfix': ['--name', 'fix-login']}[kind]
-    objectives = (write_release_objectives if kind == 'release' else write_work_objectives)(tmp_path)
+    template = github and kind in ('feature', 'release')
+    if template:
+        objectives = official_objectives(tmp_path, kind, needs_design=False)
+    else:
+        objectives = (write_release_objectives if kind == 'release' else write_work_objectives)(tmp_path)
     opened = payload(mdf(exe, 'start', '--repo', str(origin), '--kind', kind, *opts, '--objectives-file', str(objectives)))
     repo = Path(opened['worktree'])
     from mdf_core.lifecycle.delivery_state import locate
@@ -86,6 +90,9 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
         if not i:
             left = sha(repo)
             run = complete_root(exe, repo, tmp_path)
+            if template and kind == 'feature':
+                from review.test_review_skip import twice
+                assert twice(exe, repo, run)['head'] == left
         verify = mdf(exe, 'verify', 'branch', '--repo', str(repo))
         assert verify.returncode == (0 if value == 2 else 1), verify.stderr
         assert read(root / 'verification-report.json')['all_passed'] == (value == 2)
@@ -97,6 +104,17 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
         request = advance(exe, repo, run)
     assert request['action'] == 'accept'
     assert payload(packet(exe, repo, run, '--stage', 'recheck'))['result']['valid']
+    if template:
+        obj = root / 'objectives.md'
+        before, after = obj.read_text().split('- [ ] verify branch', 1)
+        obj.write_text(before.replace('- [ ]', '- [x]') + '- [ ] verify branch' + after)
+        commit(repo)
+        route = ('delivery', 'route', '--repo', str(repo))
+        assert payload(mdf(exe, *route))['result']['next'] == 'verify branch'
+        original = obj.read_text()
+        done = payload(mdf(exe, 'delivery', 'complete-stage', '--repo', str(repo), '--stage', 'verify'))['result']
+        assert done['commit'] == sha(repo) and obj.read_text() == original.replace('- [ ] verify branch', '- [x] verify branch')
+        assert payload(mdf(exe, *route))['result']['next'] == 'fact audit'
     base = sha(repo)
     (repo / 'README.md').write_text('# 使用入口\n\n[使用指南](docs/user-guide/README.md)\n')
     commit(repo)
@@ -152,6 +170,13 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
         payload(mdf(exe, 'consolidate', '--repo', str(repo), '--incremental'))
         if github:
             payload(mdf(exe, 'publish', '--repo', str(repo)))
+    if template:
+        material, _ = locate(repo)
+        text = (material / 'objectives.md').read_text()
+        for name in ('code-review', 'verify branch', 'fact audit', 'catch-up', 'consolidate'):
+            line = next(row for row in objectives.read_text().splitlines() if row.startswith('- [ ] ' + name))
+            assert line.replace('[ ]', '[x]') in text
+        assert payload(mdf(exe, *route))['result']['next'] == 'merge'
     git(origin, 'checkout', '-q', target)
     agents = origin / 'AGENTS.md'
     agents.write_text('# 主线说明\n' + agents.read_text())
