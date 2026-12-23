@@ -120,7 +120,10 @@ def test_detached_support_doctor_rejects_invalid_trunk_reference(python_exe, tmp
     _repo, _remote, work, change = prepare_hotfix(python_exe, tmp_path)
     from mdf_core.inspection.validate_records import validate_record_references
 
-    consolidate_hotfix(python_exe, work, change)
+    # detached 校验读取归档后的 Change 和交付身份。完整 consolidate 交接由上面的 trunk 真源用例覆盖。
+    payload(mdf(python_exe, "release-closeout", "--repo", str(work), "--release-date", "2026-11-21",
+                "--hotfix-change-json", json.dumps(change)))
+    commit(work)
     root = work / "changes/1.2.1/CHANGE.md"
     text = root.read_text()
     assert "修复维护线超时" in text
