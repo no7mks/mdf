@@ -40,7 +40,7 @@ from mdf_core.lifecycle.delivery_state import (
     parse_needs_design,
     read_objectives as _read_objectives,
 )
-from mdf_core.lifecycle.objectives import start_steps
+from mdf_core.lifecycle.objectives import require_release_order, start_steps
 
 
 ORIGIN = "origin"
@@ -298,6 +298,7 @@ def command_start(args) -> None:
         )
     if args.kind == "release":
         parse_has_dev(objectives)
+        require_release_order(objectives)
     if args.kind in {"release", "hotfix"}:
         for kind in ("release", "hotfix"):
             if kind != args.kind and _exists(repo, f"refs/heads/{kind}/{suffix}"):

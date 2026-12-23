@@ -236,3 +236,13 @@ def start_steps(text, publish):
     if steps[-1] != tail[-1] or [s for s in steps if s in {*tail, "publish"}] != tail:
         _fail("清单须依次以 " + "、".join(tail) + " 结束", [i["line"] for i in items if i["name"] in tail])
     return text
+
+
+def require_release_order(text):
+    """只核对已列出的发布步骤，不推断跳过状态或改变联调的勾选时机。"""
+    order = ("确认工作线与范围", "integrate", "design", "完成预发布工作", "owner 开发", "converge",
+             "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate", "publish")
+    steps = [i for i in parse_items(text) if i["name"] in order]
+    for previous, current in zip(steps, steps[1:]):
+        if order.index(previous["name"]) > order.index(current["name"]):
+            _fail(f"发布步骤 {current['name']} 须在 {previous['name']} 之前", [previous["line"], current["line"]])
