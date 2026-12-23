@@ -158,6 +158,14 @@ def test_extend_unsealed_boundary_never_drops_verdict(python_exe, tmp_path, must
 
 
 def test_extended_boundary_isolated_from_original_hub_worker(python_exe, tmp_path, monkeypatch):
+    hub_extension(python_exe, tmp_path, monkeypatch, False)
+
+
+def test_extend_recovers_accepted_hub_finding(python_exe, tmp_path, monkeypatch):
+    hub_extension(python_exe, tmp_path, monkeypatch, True)
+
+
+def hub_extension(python_exe, tmp_path, monkeypatch, finding):
     import json
     from support_hub import hub, ids, invoke, report
     exe = python_exe
@@ -203,9 +211,29 @@ def test_extended_boundary_isolated_from_original_hub_worker(python_exe, tmp_pat
     for check in original['checks']:
         check['evidence'] = 'lib/use.py:1'
     # 已释放，但回复尚未由 owner 落盘。延伸后旧累计边须按新消费方重建。
+    if finding:
+        next(c for c in original['checks'] if c['boundary_id'].startswith('cum:'))['result'] = 'finding'
+        original['findings'] = [dict(id='r3-boundary-f1', priority=2, path='lib/use.py', line=1,
+                                     trigger='消费方', impact='错误', evidence='lib/use.py:1')]
     release(old, 'two', original)
     (repo / 'lib/use.py').write_text('latest\n')
     commit(repo)
+    if finding:
+        from mdf_core.hub.store import hub_root, task_dir
+        from support_review import adjudicate
+        directory = task_dir(hub_root(repo), old['task_id']) / 'results'
+        file, = directory.glob('*.json')
+        backup = file.rename(tmp_path / 'saved-result')
+        denied = packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left)
+        assert denied.returncode and not (root / 'source.json').exists()
+        backup.rename(file)
+        assert dispatch(exe, repo, root, left)['recheck']['action'] == 'adjudicate'
+        assert read(folder / 'reports/boundary.json') == original
+        adjudicate(exe, repo, folder)
+        last = Path(advance(exe, repo, root)['run_dir'])
+        old_item, = read(last / 'plan.json')['plan']['assigned_previous_findings']['boundary']
+        assert old_item['id'] == 'r3-boundary-f1'
+        return
     assert dispatch(exe, repo, root, left)['recheck']['action'] == 'boundary'
     payload(packet(exe, repo, folder, '--stage', 'boundary'))
     new = send('code-review-boundary', 'reviewer-2')
@@ -494,3 +522,89 @@ def test_extend_complete_pages_before_summary_then_record(python_exe, tmp_path, 
     assert read(nxt / 'plan.json')['plan']['round_number'] == 6
     finish(exe, repo, nxt)
     assert payload(record(exe, repo, nxt))['result']['recorded']
+
+
+@pytest.mark.parametrize('partial', [False, True])
+def test_twice_extended_single_keeps_unreviewed_id_and_edge(python_exe, tmp_path, partial):
+    from support_review import adjudicate
+    exe = python_exe
+    repo, _, full = reviewed(exe, tmp_path)
+    root, left = full / 'next', sha(repo)
+    (repo / 'src/own.py').write_text('first\n')
+    commit(repo)
+    dispatch(exe, repo, root, left)
+    row = answer(read(root / 'shard-r1.json'))
+    row['handoff_digest']['boundary_hints'] = ['src/own.py:1']
+    save(root / 'reports/r1.json', row)
+    payload(packet(exe, repo, root, '--stage', 'boundary'))
+    receipt = boundary(read(root / 'boundary-packet.json'))
+    receipt['checks'][0]['result'] = 'finding'
+    receipt['findings'] = [dict(id='r2-boundary-f1', priority=2, path='src/own.py', line=1,
+                                trigger='调用', impact='错误', evidence='src/own.py:1')]
+    save(root / 'reports/boundary.json', receipt)
+    adjudicate(exe, repo, root)
+    (repo / 'src/b.py').write_text('b\n')
+    commit(repo)
+    dispatch(exe, repo, root, left)
+    if partial:
+        save(root / 'reports/r1.json', answer(read(root / 'shard-r1.json')))
+    (repo / ('src/own.py' if partial else 'src/c.py')).write_text('third\n')
+    commit(repo)
+    sent = dispatch(exe, repo, root, left)
+    folder = Path(sent['recheck']['run_dir']) if partial else root
+    plan = read(folder / 'plan.json')['plan']
+    old, = plan['assigned_previous_findings']['boundary']
+    assert old['id'] == 'r2-boundary-f1'
+    assert plan['parent_adjudications']['boundary'][old['id']]['disposition'] == 'follow_up'
+    edge, = plan['boundaries']
+    assert edge['previous_check']['boundary_id'] == 'hint:r1:0'
+    save(folder / 'reports/r1.json', answer(read(folder / 'shard-r1.json')))
+    payload(packet(exe, repo, folder, '--stage', 'boundary'))
+    response = boundary(read(folder / 'boundary-packet.json'))
+    save(folder / 'reports/boundary.json', response)
+    stage = 'recheck-next' if partial else 'recheck'
+    assert packet(exe, repo, root, '--stage', stage).returncode
+    response['previous_findings'] = [dict(id=old['id'], state='resolved', evidence='src/own.py:1')]
+    save(folder / 'reports/boundary.json', response)
+    if partial:
+        for _ in range(2):
+            finish(exe, repo, Path(advance(exe, repo, root)['run_dir']))
+        assert advance(exe, repo, root)['action'] == 'accept'
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['valid']
+
+
+@pytest.mark.parametrize('authorized', [False, True])
+def test_repair_extension_uses_only_direct_parent_authority(python_exe, tmp_path, authorized):
+    from support_review import adjudicate
+    exe = python_exe
+    repo, _, full = reviewed(exe, tmp_path)
+    root, left = full / 'next', sha(repo)
+    a = repo / 'src/own.py'
+    a.write_text('broken\n')
+    commit(repo)
+    dispatch(exe, repo, root, left)
+    parent = sha(repo)
+    child = root / 'repair'
+    for i, folder in enumerate((root, child), 2):
+        row = answer(read(folder / 'shard-r1.json'))
+        evidence = 'src/own.py:1 src/b.py:1' if authorized or i == 3 else 'src/own.py:1'
+        row['findings'] = [dict(id=f'r{i}-r1-f1', priority=2, path='src/own.py', line=1, trigger='调用', impact='错误', evidence=evidence)]
+        save(folder / 'reports/r1.json', row)
+        payload(packet(exe, repo, folder, '--stage', 'boundary'))
+        adjudicate(exe, repo, folder)
+        if i == 2:
+            a.write_text('fixed\n')
+            commit(repo)
+            payload(packet(exe, repo, child, '--single-incremental', '--against', parent))
+    old = read(child / 'plan.json')
+    (repo / 'src/b.py').write_text('unrelated\n')
+    commit(repo)
+    result = packet(exe, repo, child, '--single-incremental', '--against', parent)
+    if not authorized:
+        assert result.returncode and 'src/b.py' in error_of(result)['message']
+        assert read(child / 'plan.json') == old
+        return
+    payload(result)
+    assert {f['id'] for f in read(child / 'shard-r1.json')['assigned_previous_findings']} == {'r2-r1-f1', 'r3-r1-f1'}
+    finish(exe, repo, child)
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['valid']

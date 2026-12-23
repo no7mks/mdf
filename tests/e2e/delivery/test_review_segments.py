@@ -426,3 +426,98 @@ def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_pa
     assert not (root / 'recheck.json').exists()
     saved = list((git_common_dir(repo) / 'mdf/verify-runs').glob('*/*/.mdf/reports/*/agent.xml'))
     assert len(saved) == 1 and saved[0].read_bytes() == (repo / directory / 'agent.xml').read_bytes()
+
+
+@pytest.mark.parametrize('regressed', [True, False])
+def test_incremental_latest_case_result_and_readonly_replay(python_exe, tmp_path, regressed):
+    from copy import deepcopy
+    from mdf_core.execution.verify_run import run_verify_command
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.workspace.gitutil import git_common_dir
+    exe = python_exe
+    _, repo, ledger = started(exe, tmp_path)
+    modules = repo / '.mdf/modules.yaml'
+    runner = f"'{exe}' -B -m pytest -p no:cacheprovider --junitxml=$MDF_REPORT_DIR/r.xml tests/test_pair.py"
+    modules.write_text(modules.read_text().replace("echo '<testsuite><testcase/></testsuite>' > $MDF_REPORT_DIR/r.xml", runner, 1))
+    (repo / 'tests').mkdir(exist_ok=True)
+    (repo / 'tests/test_pair.py').write_text('from src.own import a, b\n\ndef test_a():\n    assert a\n\ndef test_b():\n    assert b\n')
+    source = repo / 'src/own.py'
+    source.write_text('a = b = False\n')
+    commit(repo)
+    root = complete_root(exe, repo, tmp_path)
+    left = sha(repo)
+    assert mdf(exe, 'verify', 'branch', '--repo', str(repo)).returncode == 1
+    path = ledger / 'verification-report.json'
+    report = read(path)
+    quick = next(item for item in report['results'] if item['id'] == 'quick:default')
+    assert quick['report']['failed'] == 2
+    runs = []
+
+    def retry(a, b, selector, exit_code):
+        source.write_text(f'a = {a}\nb = {b}\n')
+        commit(repo)
+        try:
+            run = run_verify_command(repo, runner + selector, entry='quick', junit=True)
+        except MDFError as exc:
+            run = exc.details
+        assert run['exit_code'] == exit_code
+        runs.append(run)
+
+    retry(True, False, '::test_a' if regressed else '', 0 if regressed else 1)
+    if regressed:
+        retry(False, False, '::test_a', 1)
+    retry(not regressed, True, '::test_b', 0)
+    reuse = dict(case='tests/test_pair.py::test_a', report=runs[0]['log'], reason='末次只改 b')
+    quick.update(passed=True, incremental=dict(original=deepcopy(quick), runs=runs, reused=[reuse], reason='逐项复测'))
+    save(path, dict(report, all_passed=True))
+    commit(repo)
+    first = packet(exe, repo, root, '--verify-recheck', '--single-incremental', '--against', left)
+    if regressed:
+        from support_github_flow import error_of
+        assert first.returncode and error_of(first)['details']['reason'] == 'failed_run'
+        return
+    current = payload(first)['result']['recheck']
+    while current['action'] == 'review_2a':
+        finish(exe, repo, Path(current['run_dir']))
+        current = advance(exe, repo, root)
+    assert current['action'] == 'accept'
+    opts = ('--stage', 'recheck')
+    accepted = payload(packet(exe, repo, root, *opts))['result']
+    history = git_common_dir(repo) / 'mdf/verify-runs'
+    saved, = history.glob('*/*/incremental-*')
+    index, = history.glob('*/failures/*.json')
+    for target in (saved, index):
+        backup = target.rename(tmp_path / target.name)
+        assert packet(exe, repo, root, *opts).returncode and not target.exists()
+        backup.rename(target)
+        assert payload(packet(exe, repo, root, *opts))['result'] == accepted
+    for i, run in enumerate(runs):
+        (repo / run['log']).rename(tmp_path / f'cleaned-{i}')
+    assert payload(packet(exe, repo, root, *opts))['result'] == accepted
+
+
+@pytest.mark.parametrize('entry', ['build', 'lint'])
+def test_incremental_non_test_needs_real_logs(python_exe, tmp_path, entry):
+    from copy import deepcopy
+    from mdf_core.execution.verify_history import contradicts_failure
+    from mdf_core.execution.verify_run import run_verify_command
+    from mdf_core.reviewing.attempt import identity
+    _, repo, ledger = started(python_exe, tmp_path)
+    modules = repo / '.mdf/modules.yaml'
+    modules.write_text(modules.read_text().replace(f'{entry}: "true"', f'{entry}: "test -f src/ready.py"'))
+    commit(repo)
+    assert mdf(python_exe, 'verify', 'branch', '--repo', str(repo)).returncode == 1
+    report = read(ledger / 'verification-report.json')
+    delivery = identity(repo, read(ledger / 'delivery.json'))
+    item = next(row for row in report['results'] if row['entry'] == entry)
+    assert not item['passed']
+    (repo / 'src/ready.py').write_text('ready = True\n')
+    commit(repo)
+    fresh = run_verify_command(repo, item['command'], entry=entry, lint_checks=entry == 'lint')
+    item.update(passed=True, incremental=dict(original=deepcopy(item), runs=[dict(fresh, log='.mdf/reports/missing')], reused=[], reason='已修复'))
+    report['all_passed'] = True
+    assert contradicts_failure(repo, delivery, report)
+    item['incremental']['runs'] = [fresh]
+    assert not contradicts_failure(repo, delivery, report)
+    (repo / fresh['log']).rename(tmp_path / 'pruned-log')
+    assert not contradicts_failure(repo, delivery, report)
