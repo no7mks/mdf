@@ -13,10 +13,30 @@
 - verify 修绿、合流及修复窗用 `--single-incremental`。保留父请求、修复前左端点与恢复备注。
 - 规则变化时普通增量回到完整首轮，同时带上可恢复的旧问题。损坏的交付账本必须修正，禁止降为无账本。
 
+## 派发响应
+
+仅对本地有账本、未传 `--context-file` 的以下两类 `review-packet` shards 请求检查 `result.skip_review`。
+
+- 交付链的 next 和 repair，包括显式 against 指到有效父轮的 next。
+- catch-up 或 incremental-integration 正式冻结的合流，包括无 run 人工基线的独立新目录。
+
+核对成功、operation 和 stage 后先读严格布尔值。字段缺失、错型或与响应矛盾时停止。
+无父普通首轮、独立目录的单独 against、只读、无账本和 CI 沿用各自响应，不要求该字段。
+
+| 值 | 行动 |
+| --- | --- |
+| true | 直接核对 result 中的计划、请求、快照和父证据。files 为空，output_dir 只回显位置。禁止读包、派 Hub 或 native、跑 boundary、verify、recheck 或 Record |
+| false | 从实际目录读 plan.json 与分片，按原请求派工或复用已交回执。repair 与 Verify Recheck 只能走这一行 |
+
+- 先验父并分配旧项。仅 clean、无待审变化、无旧项和其他义务时可以 skip。不得从空 diff、files 或上层 review.action 推断。
+- skip 不建目录、预览、绑定或验收记录。重试仍从同一父目录重算，保留 clear、指针与已验轮号。
+- 目录须不存在或为真实空目录。已有 skip 包或异常绑定时保留现场，不自动解锁。锁忙稍后重试。
+  真实包按原请求续办。规则切换和合流替换仍须保全原证据并独立授权。
+
 ## 合流逐路径分配
 
 仅本地 incr-cr 和 catch-up 使用下列分类。入口和 review-prepare 给保守 preview，history_verified 为 false。
-实际派发读取 review-packet 生成的 plan.json。保留原始 review 的 paths、interaction、reasons 和全部 Git 证据。
+按[派发响应](#派发响应)取实际计划。保留原始 review 的 paths、interaction、reasons 和全部 Git 证据。
 
 | classification.paths 的 kind | 依据 | 负责人 |
 | --- | --- | --- |
@@ -89,7 +109,7 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
 1. 普通交付用与 prepare 相同的参数执行 `review-packet --repo <repo> --output-dir <run>`。
    - 显式 against 与只读先执行 `review-context --repo <repo> --against <sha> --output-file <ctx>`。
    - 再用 `review-packet --repo <repo> --context-file <ctx> --output-dir <run>`，所有文件放仓外。只读禁走 Hub。
-2. 主 Agent 仅读摘要与 plan.json。按[独立审查](code-review.md#独立审查)组装本槽任务，保留对应的 shard-rN.json。
+2. 按[派发响应](#派发响应)分流。有包时主 Agent 仅读摘要与 plan.json。按[独立审查](code-review.md#独立审查)组装本槽任务，保留对应的 shard-rN.json。
    - 每槽只接收本槽路径、固定版本、规则、测量、旧项与必要证据引用。controller 保留内部 diff 供 CI Owner 取证。
    - 按[共用协议](reviewer-protocol.md)逐路径自取固定对象与 diff，按需分窗读完。缺少必需对象不得改读当前 HEAD 或放行。
    - dirty 以包内规则为准。按 layers 的存在性、mode 与 run_dir 中的只读内容分别核对 left → index、index → worktree 和新增文件。
@@ -134,11 +154,17 @@ Core 按路径计算分桶和排序。不得按行均切或轮询。
    - 合流时，撤销过的契约改动仍由 2B 核对。只有净变更可作为旧项的修复依据。
    - 允许无 run 的已闭合基线，由主 Agent 核实已提交终稿声称通过、清单齐全、未解决为空、原阶段完成且无在途修复。
      逐项复查已采纳与待跟进项。使用独立新目录，整条链均无减审资格。缺失必需父轮、清单或边界证据时停止补证。
-2. 执行下列 shards 命令，按本页两阶段验收回执，再执行 verify。repair 后、提交验收结论前及最终完成前按最新 clean HEAD 重验。
+2. 执行下列 shards 命令。按[派发响应](#派发响应)分流。true 时回原入口继续 Verify、Fact、收敛与目标核查。
+   false 时按本页两阶段验收回执，再执行 verify。repair 后、提交验收结论前及最终完成前按最新 clean HEAD 重验。
 
 ```bash
 python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --single-incremental \
   --against "$BASE" --paths-file review.json --output-dir "$PARENT/next"
+```
+
+仅在 `result.skip_review` 为 false 且已交齐回执时执行下列命令。
+
+```bash
 python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage verify --output-dir "$PARENT/next"
 ```
 
@@ -159,7 +185,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
 
 - 本地后续增量在上轮已验收目录内以 next 为输出目录。若有修复，以上轮最后一次 repair 目录为准。
   本实例有父轮时，即使其他分支改写共享 clear，也从本实例继续。review-prepare 只供预览，禁止另起无父目录。
-  Core 从固定端点重算历史计划并校验回执。以验父并路由旧项后的 plan.json 判定 skip。skip 不跑 boundary 或 Record，保留 clear 和指针。
+  Core 从固定端点重算历史计划并校验回执。以验父并路由旧项后的 `result.skip_review` 判定是否派工。
 - 每个新 finding 使用 `r<轮次>-<slot_id>-f<序号>`，边界槽为 boundary。旧项合并两阶段全部 findings，不按裁定过滤，ID 不得重复。
   保全旧包后完整重审沿用轮次。新项避开已交 ID，不能以关闭旧项再用原 ID 表示新项。
 - 原 ID 完整匹配 `r[1-9][0-9]*-boundary-f[1-9][0-9]*` 的恒归 2B。转派和复开不改变来源。

@@ -57,7 +57,7 @@
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
 | review-recovery | --repo，可选 --event-file | 查询现场或登记必带布尔值 `yolo` 的[恢复事件](../../../skills/mdf/references/code-review-repair.md#恢复与独立补审) |
-| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify、recheck-next 或 recheck；可选 --verify-recheck | 落盘载荷，返回清单与摘要 |
+| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify、recheck-next 或 recheck；可选 --verify-recheck | 真实派发落盘，验父后 skip 直接返回依据 |
 | review-record | --repo --against --head；记录须 --run-dir，可选 --initial-base。失效用 --failed | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
@@ -95,6 +95,17 @@
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
     plan_sha256、history_verified 和 receipts_sha256。不更新 clear。
   - 已绑定的 catch-up 与 incremental-integration 在 --complete 时复验全链。详见[合流验收](../../../skills/mdf/references/code-review-sharding.md#合流派发与验收)。
+- 仅本地有账本且未传 context 的 next、repair 和正式冻结合流按[派发响应](../../../skills/mdf/references/code-review-sharding.md#派发响应)分流。
+  包括误用 next 的显式 against 和人工合流基线的新目录。其他请求不要求 `skip_review`。
+  - 核对 ok、operation 与 stage 后先读严格布尔 `result.skip_review`。缺失、错型或矛盾时停止。
+  - false 时仅返回 stage、output_dir、skip_review、files、plan_sha256、snapshot_digest。此时才读取 plan.json 和验收。
+  - true 时 files 为空，output_dir 只回显绝对位置。直接读 result 同级展开的完整 record，不派工或验收。
+    包括 plan、left、head、rules_sha256、dirty、delivery、parent、request、prior_clear、review_snapshot、context_file 和 context_sha256。
+    完整请求另含 target_ref_oids 和 complete_history。轮号与历史只描述这次输入。
+  - parent 取完整指针、含 link 的 Recheck 父、已验合流父或人工基线的 null。
+    分别核对父回执、合流末层计划和冻结前缀摘要。Recheck 端点读 link.checked_head，合流端点读 verification.checked_head。
+- 长期回看请保存 stdout。standalone 日志写入 MDF_LOG_DIR 或默认 ~/.mdf/logs/，保留 7 天。成功响应不附日志路径。
+  现场变化后重跑无法证明原结论。skip 不另存预览，仍保留正常日志和锁。
 - review-record 接受合法交付基线的完整审查或规则未变时的完整 clear 增量；不合法 `--against`、
   规则变更后的旧 clear、dirty、HEAD 不一致或并发 clear 更新均返回 `recorded: false` 及 `reason`。
   - --failed 分别核对共享 clear 和本实例指针。审查范围内的代码和规则均未变化时，即使只追加过材料，也撤销对应记录。

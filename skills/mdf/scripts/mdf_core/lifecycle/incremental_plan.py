@@ -1,18 +1,18 @@
 """incremental-integration-plan：按 base..HEAD 的拓扑图（0/1/多次 merge）独立判定 review/verify/fact 动作；只读。"""
 import re
+from pathlib import PurePosixPath
 
 from mdf_core.execution.verification import FIXED_INPUTS, LOCKFILES
-from mdf_core.execution.modules import load_modules, match, source_modules
+from mdf_core.execution.modules import match, source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.paths import is_evidence_lock
 from mdf_core.lifecycle.delivery_state import locate, safe, split_objectives_steps
-from mdf_core.reviewing.fact_rules import declared_rule_paths, rule_paths_at
+from mdf_core.reviewing.fact_rules import CONTRACTS, declared_rule_paths, manifest_at_tree, rule_paths_at
 from mdf_core.workspace.gitutil import repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import integration_branch, trunk_branch, target_for
 
 MATERIAL_NAMES = {"objectives.md", "code-review.md", "fact-audit.md", "CHANGE.md", "incremental-integration-verification-report.json"}
-CONTRACTS = {".mdf/manifest.yaml", ".mdf/modules.yaml", "AGENTS.md"}
 BASELINE = re.compile(r"(?m)^[ \t]*(?:- )?incremental-integration 基线：([0-9a-f]{40})")
 REWORK = re.compile(r"(?m)^[ \t]*(?:- )?PR 返工：([0-9a-f]{40})\.\.[0-9a-f]{40}")
 
@@ -53,10 +53,18 @@ def resolve_base(repo, root, explicit):
     raise MDFError("无法确定 incremental-integration 基线，请用 --base 指定", code="missing_integration_base")
 
 
-def target_refs(repo, target):
-    names = {target, integration_branch(repo), trunk_branch(repo)} - {None}
+def target_refs(repo, data, head):
+    target = target_for(repo, data["branch"], data=data, policy_ref=head)
+    names = {target, integration_branch(repo, head), trunk_branch(repo, head)} - {None}
     refs = [f"refs/{kind}/{name}" for name in sorted(names) for kind in ("remotes/origin", "heads")]
-    return [r for r in refs if git(repo, "rev-parse", "--verify", "-q", r, check=False).returncode == 0]
+    result = {}
+    for ref in refs:
+        resolved = git(repo, "--no-replace-objects", "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False)
+        if not resolved.returncode:
+            result[ref] = resolved.stdout.strip()
+        elif resolved.returncode != 1:
+            raise MDFError(f"无法核对增量目标 {ref}", code="command_failed")
+    return result
 
 
 def upstream_merge(repo, parents, refs):
@@ -118,13 +126,125 @@ def dependents(config, touched):
     return sorted(result)
 
 
+def verify_scope(repo, config, local, upstream, branch, rules):
+    """只过滤 Verify 的普通实现。配置与规则仍按各自身份触发。"""
+    reasons, excluded = [], set()
+    declared = any(m.depends_on for m in config.modules.values())
+    up_config = config_paths(upstream)
+    configs = set(config_paths(local)) | set(up_config)
+    branch_config = config_paths(branch)
+    local, upstream, branch = ({p for p in paths if classify(p) == "code"} for paths in (local, upstream, branch))
+    if declared or not (upstream or up_config):
+        branch = set()
+    owners = {}
+    ignore_rules = config.all_ignore_rules()
+    for path in sorted(local | upstream | branch | rules | configs):
+        owners[path] = config.modules_for_paths(repo, [path])
+        matches = sorted({(name, rule.pattern, rule.reason) for name, rule in ignore_rules
+                          if config.ignore_matches(path, name, rule)})
+        for name, pattern, reason in matches:
+            reasons.append(dict(kind="ignore", path=path, module=name, pattern=pattern, reason=reason))
+        if matches and not owners[path]:
+            excluded.add(path)
+
+    paths = ((local | upstream) - excluded) | configs
+    selected = set()
+    for path in sorted(paths | rules):
+        if path in rules:
+            reasons.append(dict(kind="rule", path=path, modules=owners[path]))
+        if path in configs:
+            reasons.append(dict(kind="config", path=path))
+        elif not owners[path]:
+            reasons.append(dict(kind="unowned", path=path))
+        selected.update(config.modules if path in configs or not owners[path] else owners[path])
+    if not declared and (upstream - excluded or up_config) and (branch - excluded or branch_config):
+        for path in sorted(branch - excluded):
+            if owners[path]:
+                reasons.append(dict(kind="branch", path=path, modules=owners[path]))
+                selected.update(owners[path])
+    if not selected:
+        reasons.append(dict(kind="skip", reason="本轮没有需要验证的代码、配置或直接规则变动"))
+    return dict(action="smart" if selected else "skip", modules=dependents(config, selected),
+                paths=sorted(paths), depends_on_declared=declared, reasons=reasons)
+
+
+def current_files(repo, base, head, paths, merges):
+    """按 literal 路径分批核实文件及父目录，区分历史缺席和异常对象。"""
+    from mdf_core.reviewing.git_evidence import batch, reachable
+
+    parents = set()
+    for path in paths:
+        item = PurePosixPath(path)
+        if item.is_absolute() or not item.parts or item.as_posix() != path or any(part.lower() in {"..", ".git"} for part in item.parts):
+            raise MDFError(f"非法增量路径：{path}", code="audit.scope_path")
+        parents.update(str(parent) for parent in item.parents if parent.parts)
+    names = paths | parents
+    entries, links = {}, set()
+    ordered = sorted(names)
+    for start in range(0, len(ordered), 128):
+        rows = _lines(repo, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", head, "--", *ordered[start:start + 128])
+        for row in rows:
+            meta, path = row.split("\t", 1)
+            mode, kind, oid = meta.split()
+            if path not in names or (mode == "040000" and kind == "tree"):
+                continue
+            if mode == "120000" and kind == "blob" and path not in parents:
+                links.add(path)
+            elif mode not in {"100644", "100755"} or kind != "blob":
+                raise MDFError(f"{head}:{path} 不是普通文件或目录", code="audit.scope_path")
+            if path in paths:
+                entries[path] = oid
+    if entries:
+        oids = sorted(set(entries.values()))
+        info = batch(repo, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], oids)
+        verified = set(info.decode().splitlines())
+        for path, oid in entries.items():
+            if f"{oid} blob" not in verified:
+                raise MDFError(f"{head}:{path} 无法核对文件对象 {oid}", code="audit.scope_path")
+    if links:
+        # 嵌套 merge 的 incoming 可含 base 已有的提交。仅历史触及的链接仍留在审查与 Fact 原集合。
+        touched = surface(repo, reachable(repo, "--no-merges", head, "^" + base))
+        for path in sorted(links):
+            before = _lines(repo, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", base, "--", path)
+            if (before != [f"120000 blob {entries[path]}\t{path}"] or path in touched
+                    or any(not m["resolution_known"] or path in m["resolution_paths"] for m in merges)):
+                raise MDFError(f"{head}:{path} 无法证明 symlink 仅在基线前触及", code="audit.scope_path")
+    return entries.keys() - links
+
+
+def path_inputs(repo, base, head, manifest, config, fact, merges):
+    """只投影固定树中能给 paths 的普通文件，原始列表仍用于历史对账。"""
+    from mdf_core.foundation.constants import FACT_ROOTS
+    from mdf_core.inspection.code_size import is_source
+
+    roots = manifest.get("implementation_roots")
+    if not isinstance(roots, list) or not roots or any(
+            not isinstance(r, str) or not r.strip() or PurePosixPath(r).is_absolute() or ".." in PurePosixPath(r).parts for r in roots):
+        raise MDFError(f"{head} 的 implementation_roots 非法", code="invalid_manifest")
+    roots = {PurePosixPath(r) for r in roots}
+    implementation, facts = set(fact["implementation"]), set(fact["facts"])
+    files = current_files(repo, base, head, implementation | facts, merges)
+
+    def applicable(name):
+        path = PurePosixPath(name)
+        return roots.intersection(path.parents) or is_source(path) or config.fact_owns(name)
+
+    return dict(implementation=sorted(p for p in implementation & files if applicable(p)),
+                documents=sorted(p for p in facts & files if p.endswith(".md")
+                                 and any(p.startswith(root + "/") for root in FACT_ROOTS)))
+
+
 def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_oids=None):
-    config = source_modules(repo, explicit_head)[0] if ref_oids is not None else load_modules(repo)
-    base, head = resolve_base(repo, root, explicit_base), sha(repo, explicit_head or "HEAD")
+    head = sha(repo, explicit_head or "HEAD")
+    base = resolve_base(repo, root, explicit_base)
+    config = source_modules(repo, head)[0]
+    manifest = manifest_at_tree(repo, head, required=True)
+    rules = CONTRACTS | {path for _, path in declared_rule_paths(manifest)}
     if not ancestor(repo, base, head):
         raise MDFError("incremental-integration 基线不是 HEAD 的祖先", code="invalid_integration_base")
-    refs = sorted(ref_oids) if ref_oids is not None else target_refs(repo, target_for(repo, data["branch"], data=data))
-    targets = list(ref_oids.values()) if ref_oids is not None else refs
+    if ref_oids is None:
+        ref_oids = target_refs(repo, data, head)
+    refs, targets = sorted(ref_oids), list(ref_oids.values())
     merges, own, incoming = graph(repo, base, targets, head)
     start = data.get("start_commit") or base
     _, branch_own, _ = graph(repo, start, targets, head) if start != base else (None, own, None)
@@ -143,11 +263,9 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     interaction_modules = config.interacting(config.modules_for_paths(repo, branch_code),
                                              config.modules_for_paths(repo, up_code))
     module_files = sorted(p for p in up_code if set(config.modules_for_paths(repo, [p])) & set(interaction_modules))
-    contract = sorted((own_paths | up_paths | set(resolution)) & rule_paths(repo, head if ref_oids is not None else None))
+    contract = sorted((own_paths | up_paths | set(resolution)) & rules)
     raw_resolution = {p for m in merges for p in m["resolution_paths"]}
-    endpoint_rules = rule_paths_at(repo, base, required=True)
-    if base != head:
-        endpoint_rules |= rule_paths_at(repo, head, required=True)
+    endpoint_rules = rules if base == head else rules | rule_paths_at(repo, base, required=True)
     fact_rules = sorted((own_paths | up_paths | raw_resolution) & endpoint_rules)
     reasons = [name for name, hit in (("conflict_resolution", resolution or unknown), ("post_base_code", own_code), ("upstream_code", up_code),
                                       ("interaction", shared), ("module_interaction", interaction_modules),
@@ -158,25 +276,10 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
                               "branch_paths": sorted(p for p in branch_code if set(config.modules_for_paths(repo, [p]))
                                                      & set(interaction_modules))},
               "unknown_merges": unknown, "own_commits": own, "incoming_commits": sorted(incoming), "merges": merges}
-    own_config, up_config = config_paths(own_paths | set(resolution)), config_paths(up_paths)
-    upstream_and_branch = bool(up_code or up_config) and bool(branch_code or config_paths(branch_paths))
-    config_hit = bool(own_config or up_config)
-    touched_paths = sorted(set(own_code) | set(res_code) | set(up_code) | set(own_config)
-                           | (set(up_config) if config_hit else set()))
-    smart = bool(own_code or up_code or res_code or upstream_and_branch or config_hit or contract
-                 or ".mdf/modules.yaml" in up_paths)
-    declared = any(m.depends_on for m in config.modules.values())
-    touched_modules = set(config.modules_for_paths(repo, touched_paths))
-    if upstream_and_branch and not declared:
-        touched_modules |= set(config.modules_for_paths(repo, branch_code))
-    verify = {"action": "smart" if smart else "skip",
-              "modules": sorted(config.modules) if config_hit or ".mdf/modules.yaml" in up_paths
-              else dependents(config, touched_modules),
-              "paths": touched_paths if smart else [], "depends_on_declared": declared}
+    verify = verify_scope(repo, config, own_paths | set(resolution), up_paths, branch_paths, set(contract))
     facts = sorted(p for p in own_paths | up_paths | set(resolution) if classify(p) == "fact")
-    fact_modules = config if ref_oids is not None and explicit_head == head else source_modules(repo, head)[0]
     contract_paths = {p for p in own_paths | up_paths | raw_resolution
-                      if any(module.contract(p) for module in fact_modules.modules.values())}
+                      if any(module.contract(p) for module in config.modules.values())}
     implementation = sorted(set(own_code) | set(res_code) | set(up_code) | contract_paths)
     conflicting_facts = sorted(set(facts) & ({p for p in resolution if classify(p) == "fact"}
                                               | (set(p for p in branch_paths if classify(p) == "fact") & up_paths)))
@@ -184,6 +287,8 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
               else "audit" if fact_rules or implementation or facts else "skip")
     fact = {"action": action, "implementation": implementation, "facts": facts,
             "conflicting_facts": conflicting_facts, "rules_changed": fact_rules}
+    if not fact_rules and action != "skip":
+        fact["path_inputs"] = path_inputs(repo, base, head, manifest, config, fact, merges)
     if action == "audit" and fact_rules:
         fact["audit_argv"] = ["fact-audit", "--repo", ".", "--against", base]
     return {"base": base, "head": head, "target_refs": refs, "merges": merges, "own_commits": own,

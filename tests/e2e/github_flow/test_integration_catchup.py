@@ -31,8 +31,12 @@ def test_release_integrates_main_in_same_worktree(python_exe, tmp_path, monkeypa
     assert rebuilt["plan"] == plan
     assert not git(repo, "branch", "--list", "codex/integrate/*").stdout.strip()
     report = "changes/unreleased/1.3.0/incremental-integration-verification-report.json"
-    payload(mdf(python_exe, "verify", "--repo", str(work), "--scope", "smart", "--paths", "src/service.py",
-                "--report-file", report))
+    scope = pending["plan"]["verify"]
+    result = payload(mdf(python_exe, "verify", "--repo", str(work), "--scope", "smart",
+                         *("--module=" + name for name in scope["modules"]), *("--paths=" + p for p in scope["paths"]),
+                         "--test", "grep -F 'main_change = True' src/service.py && grep -F 'echo ok' ci.sh && grep -F 'version = 1' uv.lock",
+                         "--report-file", report))["result"]
+    assert result["modules"] == scope["modules"] and result["selection_hint"]["paths"] == scope["paths"]
     commit(work)
     head = git(work, "rev-parse", "HEAD").stdout.strip()
     payload(mdf(python_exe, "incremental-integration", "--repo", str(work), "--complete", "--reviewed-head", head,

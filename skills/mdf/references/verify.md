@@ -217,7 +217,7 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
   必要复审完成且通过后，在步骤 6 自勾 verify smart 并提交；其他 smart/named 不勾主链项。
   CLI 通过读 stdout，失败读 stderr JSON；增量执行另核汇总与来源，失败不宣称通过。
 - smart 可用 `--report-file <仓库内路径>` 将成败结果改写到独立文件，保留默认报告；路径不得越出仓库或含符号链接。
-  incremental-integration 必须使用独立报告；branch/named 不接受该参数。
+  合流的选测、参数和独立报告见[增量验收](incremental-integration.md#增量验收)。branch/named 不接受该参数。
 - quick 复现结论只在 branch 已绿写入 `verification-report.md` 时一并记录。
   - 不写 `code-review.md`（审查轮次的 quick 复现仍由 code-review 自记）。
 
@@ -232,6 +232,8 @@ adhoc 的主链执行 smart；Core 成败均保存 smart report，Agent 在步�
    本地有账本交付须走专用 Verify Recheck，不得用普通 `--against` 包在验收时改标签，也不得从终稿反推左端点。
    - 用原请求保存的最早未复审端点 L 与当前 clean HEAD，从本链末次已验目录 P 的空 `next` 派发：
      `review-packet --verify-recheck --single-incremental --against L --output-dir P/next`。
+   - 先按[派发响应](code-review-sharding.md#派发响应)确认 `result.skip_review` 为 false，再读包。
+     普通轮的 skip 不占 next，也不能作为修绿后的复审证明。
    - 按现行两阶段交卷。必要时从上轮 HEAD 在其 `repair` 子目录复审。repair 只允许触及 finding 相关路径与收口材料
      `code-review.md`、`objectives.md`；`verification-report.md` 留到 repair 链验收后另交。
    - 两阶段完成后执行 `review-packet --stage recheck --output-dir <这次 Recheck 根>`。成功只证明机械覆盖。

@@ -29,8 +29,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT"
 - 上轮完成后再同步，以 completed_head 为新 base。冲突、修复和本轮新增提交都纳入增量。
 - 同步前先校验基线与增量计划；计划无法建立时保留原完成记录。开始同步后若中断，保留 pending，续办后重新验收。
 - linked worktree 共享 Git common dir 中的本地记录；新 clone 不继承验收记录，不得从 Git 拓扑推导检查通过。
-- 按 plan 的 review、verify、fact 三路执行适用检查，复用 [incremental-integration](incremental-integration.md) 的补检方法。
-  Fact 分派与 H1 原地核验、H2 材料交接相同：有规则走固定 base 的 against，无规则走 paths。
+- 按[增量验收](incremental-integration.md#增量验收)执行三路检查、报告对账与材料交接。
 - 同步前预检失败时保留原完成记录。同步后以实际 head 为审阅右端，未完成轮保持原 base。
 - 原 lint、code-review、verify、fact 已勾项保持 `[x]`。新增验收属于 catch-up，报告追加，验证写独立报告。
 - 采用 `catch-up-verification-report.json` 保存本轮验证结果。保留原 `verification-report.json`；若合入使 coverage 证据失效，
@@ -43,6 +42,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \
 
 - 原样保存 plan.review 并按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。远端同名身份不能证明上游来源。
   - 首次 freeze 固定父证据 `parent_sha256`、`review_rechecks` 与 `material_proofs`。即使尚未绑定也禁止补链、换根或重选目录。
+  - 即使 review.action 为 skip，也先按[派发响应](code-review-sharding.md#派发响应)读 `result.skip_review`。
+    true 时不读包、不绑定、不做 packet 验收。按原条件完成其余补检、远端核对和 --complete。
   - 已绑定 run 时须先通过 review-packet --stage verify。即使没有 reference 或边界也须重验到当前 HEAD。
   - 仅从未绑定的轮次保留人工确认入口。缺回执或记录时保留 pending，禁止换目录绕过。
   - 已验合流后的返工从原 accepted_head 或 completed_head 起审，父目录取已验目录的 next，不得把 Recheck 挂回完整根。

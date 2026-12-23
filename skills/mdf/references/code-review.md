@@ -97,8 +97,12 @@
 命令返回实际左端点、未审增量、`numstat`、人数与 project rule。默认按 clear commit 比较两端，
 不要求 ancestor；缺记录或规则变化则回到正常范围。父流程补审按分片契约传固定范围。
 本实例已有适用父轮时，prepare 仅供预览。先在末次已验目录的 next 或修复窗的 repair 验父并分配全部旧项，以实际计划判定 skip。
-无适用父轮且 `skip_review: true` 时直接进步骤 4。验父后实际计划为 skip 也直接进步骤 4。
-终稿写明依据，不跑 boundary 或 review-record。dirty 按实际 worktree 审查，不能跳过。
+
+- 无适用父轮且 prepare 给出 `skip_review: true` 时直接进步骤 4。dirty 必须审查。
+- 本地有账本且未传 context 的 next、repair 和正式合流按[派发响应](code-review-sharding.md#派发响应)先读 `result.skip_review`。
+  普通交付为 true 时直接进步骤 4。保存 stdout 供回看，不派工、不跑 boundary 或 review-record。
+- 终稿说明如何验父、为何无待审变化、旧项或其他义务。标明规则指纹和适用的父回执摘要各自用途。
+  完整 commit SHA 留在原始证据中。重复 skip 不创建空提交。
 
 仅 `--read-only` 或显式 `--against` 再调用 `review-context`，日志在 checkout 外。
 派发按「派发」。未覆盖留在步骤 2，由主 Agent 补审。只读从步骤 2 进入步骤 5。交付审查完成后进入步骤 3。
