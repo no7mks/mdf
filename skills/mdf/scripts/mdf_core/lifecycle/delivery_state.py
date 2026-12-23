@@ -175,9 +175,12 @@ def roster_delivery(repo, owner):
         frozen = git(repo, "config", "--local", "--get", f"branch.{owner}.mdf-start-commit", check=False)
         if frozen.returncode not in (0, 1) or (not frozen.returncode and frozen.stdout.strip() != data["start_commit"]):
             raise MDFError("交付起点与冻结值不符", code="invalid_delivery")
-        return root, data
+        if not named_hotfix or record.relative_to(repo).as_posix() == current:
+            return root, data
+    else:
+        data = None
 
-    # ls-tree 成功且没有路径才是缺失。不能把 show 失败当作无账本。
+    # 无账本或只找到同名归档时，本地 config 不能证明 HEAD 中的实例归属。
     paths = ["changes"] if named_hotfix else sorted(candidates)
     head = git(repo, "rev-parse", "--verify", "HEAD^{commit}", check=False)
     if head.returncode or not head.stdout.strip():
@@ -186,20 +189,32 @@ def roster_delivery(repo, owner):
     listing = git(repo, "ls-tree", "-rz", "--name-only", ref, "--", *paths, check=False)
     if listing.returncode:
         raise MDFError("无法核对 HEAD 的交付记录", code="invalid_delivery")
+    records = []
     for path in listing.stdout.split("\0"):
         if not path:
             continue
-        if named_hotfix and path != current:
-            parts = path.split("/")
-            if len(parts) != 3 or parts[-1] != "delivery.json" or not stable_semver(parts[1]):
-                continue
-            try:
-                data = json.loads(git(repo, "show", f"{ref}:{path}").stdout)
-            except (ValueError, MDFError) as exc:
-                raise MDFError(f"无法核对 HEAD:{path}", code="invalid_delivery") from exc
-            if isinstance(data, dict) and data.get("branch") and data["branch"] != owner:
-                continue
-        raise MDFError(f"HEAD 已跟踪 {path}，工作区缺失", code="invalid_delivery")
+        if not named_hotfix:
+            raise MDFError(f"HEAD 已跟踪 {path}，工作区缺失", code="invalid_delivery")
+        parts = path.split("/")
+        if path != current and (len(parts) != 3 or parts[-1] != "delivery.json" or not stable_semver(parts[1])):
+            continue
+        try:
+            fixed = json.loads(git(repo, "show", f"{ref}:{path}").stdout)
+        except (ValueError, MDFError) as exc:
+            raise MDFError(f"无法核对 HEAD:{path}", code="invalid_delivery") from exc
+        if path != current and isinstance(fixed, dict) and fixed.get("branch") and fixed["branch"] != owner:
+            continue
+        if (not isinstance(fixed, dict) or fixed.get("branch") != owner or fixed.get("slug") != slug
+                or (path != current and fixed.get("version") != parts[1])):
+            raise MDFError(f"HEAD:{path} 交付身份不符", code="invalid_delivery")
+        records.append((path, fixed))
+    if named_hotfix:
+        from .hotfix_version import select_record
+        selected = select_record(records)
+        if data and selected and selected[1].get("start_commit") == data["start_commit"]:
+            return root, data
+        if data or selected:
+            raise MDFError("同名 hotfix 归档与 HEAD 中的本次交付不符", code="invalid_delivery")
     return None, None
 
 
