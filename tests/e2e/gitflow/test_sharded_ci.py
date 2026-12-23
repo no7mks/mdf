@@ -13,9 +13,9 @@ from mdf_core.reviewing.context import context, fingerprint
 from mdf_core.reviewing.report import validate
 from mdf_core.reviewing.scope import blocks
 from mdf_test_support import git, mdf, payload
-from support_delivery import commit
+from support_delivery import commit, local_repo
 from support_review import passing, shard
-from test_ci_review import ready_context
+from test_ci_review import feature_context, ready_context
 
 
 def load(name):
@@ -156,8 +156,8 @@ def test_boundary_pair_large_ci_and_publish(python_exe, tmp_path, monkeypatch, a
     assert not writes
 
 
-def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch):
-    _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path):
+    repo, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     modules(repo, ['api', 'client', 'private'])
     for name in ['api', 'client', 'private']:
         (repo / name / 'code.py').write_text('a = 1\n')
@@ -215,8 +215,8 @@ def test_three_rounds_route_seams_and_blockers(python_exe, tmp_path, monkeypatch
     assert last['paths'] == ['private/1.py'] and not passing(last)['boundary_review']['executed']
 
 
-def test_rule_change_rebuilds_first_round_and_retains_previous_findings(python_exe, tmp_path, monkeypatch):
-    _, repo, first = ready_context(python_exe, tmp_path, monkeypatch)
+def test_rule_change_rebuilds_first_round_and_retains_previous_findings(python_exe, tmp_path):
+    repo, first = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     old = passing(first)
     item = finding('r1-r1-f1', 'src/service.py')
     old['reviewers'][0]['findings'] = [item]
@@ -235,8 +235,8 @@ def test_rule_change_rebuilds_first_round_and_retains_previous_findings(python_e
     assert third['round'] == 'incremental' and third['paths'] == ['src/test.py']
 
 
-def test_missing_material_and_boundary_incomplete_cannot_pass(python_exe, tmp_path, monkeypatch):
-    _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_missing_material_and_boundary_incomplete_cannot_pass(python_exe, tmp_path):
+    repo, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     modules(repo, ['api', 'client'])
     commit(repo)
     current = context(repo, initial['source'], 'HEAD', initial['policy_ref'])
