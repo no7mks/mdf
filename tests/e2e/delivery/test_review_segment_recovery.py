@@ -386,3 +386,111 @@ def test_rule_switch_preserves_repeated_hint_and_real_repair_depth(python_exe, t
     parent = read(root / 'repair/plan.json')
     assert archived_parent(root / 'repair', parent)['plan_sha256'] == real
     assert archived_parent(root / 'repair/repair', parent) is None
+
+
+def test_same_work_restage_and_two_checks_with_mode_evidence(python_exe, tmp_path):
+    from mdf_test_support import git
+    from test_review_recovery import old_receipts, root as prepare_root, supplement, recover
+    exe = python_exe
+    repo, root = prepare_root(exe, tmp_path, 'verify')
+    parent = sha(repo)
+    name = 'src/service.py'
+    script = repo / name
+    finding = old_receipts(exe, repo, root, name)
+    send, base = supplement(exe, repo, tmp_path, root, 'verify', finding, name)
+    original = script.read_bytes()
+    script.write_text('temporary\n')
+    git(repo, 'add', name)
+    first = send('check', work='fix')
+    script.write_bytes(original)
+    script.chmod(0o755)
+    git(repo, 'add', name)
+    assert '暂存内容漂移' in send('check', work='fix', reject=True)
+    corrected = dict(base, action='check', work='fix', source_ref='restaged')
+    second = payload(recover(exe, repo, tmp_path, corrected))['result']
+    assert second['staged_sha256'] != first['staged_sha256']
+    assert payload(recover(exe, repo, tmp_path, corrected))['result'] == second
+    commit(repo)
+    base['head'] = sha(repo)
+    script.chmod(0o644)
+    (repo / 'src/own.py').write_text('fixed\n')
+    git(repo, 'add', name, 'src/own.py')
+    assert send('check', work='fix')['segmented']
+    commit(repo)
+    base['head'] = sha(repo)
+    send('bind', work='fix')
+    child = root / 'repair'
+    sent = payload(packet(exe, repo, child, '--single-incremental', '--against', parent))['result']['recheck']
+    folder = Path(sent['run_dir'])
+    shard = read(folder / 'shard-r1.json')
+    assert shard['assigned_previous_findings'][0]['untouched_path']
+    row = answer(shard)
+    row['previous_findings'][0]['evidence'] = f"{shard['head']} {name} 100644"
+    save(folder / 'reports/r1.json', row)
+    assert packet(exe, repo, folder, '--stage', 'boundary').returncode
+    row['previous_findings'][0]['evidence'] += ' -> 100755'
+    save(folder / 'reports/r1.json', row)
+    payload(packet(exe, repo, folder, '--stage', 'boundary'))
+    last = Path(advance(exe, repo, child)['run_dir'])
+    assert read(last / 'shard-r1.json')['changes'][-1]['new_mode'] == '100644'
+    finish(exe, repo, last)
+    assert advance(exe, repo, child)['action'] == 'accept'
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result']['last'] == str(child)
+
+
+def test_extend_complete_pages_before_summary_then_record(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import rechecks
+    from support_review import adjudicate
+    from test_review_recheck import record, pointer
+    from test_review_recheck_blockers import _fill_pages, _large_findings, chain_file
+    exe = python_exe
+    repo, ledger, full = reviewed(exe, tmp_path)
+    origin = pointer(repo, ledger)
+    left, root = sha(repo), full / 'next'
+    for i in range(2):
+        (repo / 'src/own.py').write_text(f'v{i}\n')
+        commit(repo)
+    first = Path(dispatch(exe, repo, root, left)['recheck']['run_dir'])
+    row = answer(read(first / 'shard-r1.json'))
+    row['handoff_digest']['boundary_hints'] = ['src/own.py:1']
+    save(first / 'reports/r1.json', row)
+    payload(packet(exe, repo, first, '--stage', 'boundary'))
+    _fill_pages(first, _large_findings(2))
+    adjudicate(exe, repo, first)
+    second = Path(advance(exe, repo, root)['run_dir'])
+    save(second / 'reports/r1.json', answer(read(second / 'shard-r1.json')))
+    payload(packet(exe, repo, second, '--stage', 'boundary'))
+    assert _fill_pages(second) >= 2 and not (second / 'reports/boundary.json').exists()
+    for i in (2, 3):
+        (repo / 'src/own.py').write_text(f'v{i}\n')
+        commit(repo)
+        new = dispatch(exe, repo, root, left)['recheck']
+        assert new['index'] == i
+        finish(exe, repo, Path(new['run_dir']))
+        assert advance(exe, repo, root)['action'] == 'accept'
+    summary = read(root / 'segments.json')
+    key = summary['seals'][1]['source']['layer_plan_sha256']
+    original = root.parent / ('recheck-source-' + key) / 'segments/1/reports/boundary.json'
+    assert len(read(original)['previous_findings']) == 2
+    chain = chain_file(repo, origin)
+    write = rechecks.write_json
+
+    def stop(path, value):
+        if path == chain:
+            raise OSError('marker 后中断')
+        write(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, 'write_json', stop)
+        assert packet(exe, repo, root, '--stage', 'recheck').returncode
+    assert (root / 'recheck.json').is_file() and not read(chain)['links']
+    accepted = payload(packet(exe, repo, root, '--stage', 'recheck'))['result']
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
+    assert len(read(chain)['links']) == 1
+    (repo / 'src/own.py').write_text('ordinary\n')
+    commit(repo)
+    nxt = root / 'next'
+    payload(packet(exe, repo, nxt))
+    assert read(nxt / 'plan.json')['plan']['round_number'] == 6
+    finish(exe, repo, nxt)
+    assert payload(record(exe, repo, nxt))['result']['recorded']
