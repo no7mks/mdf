@@ -117,7 +117,7 @@ def recover(repo, root, last, link):
     saved = read_json(last / 'plan.json')
     ctx, record = prepare_run(repo, last, saved['request'], saved=saved, historical=True)
     if last != root:
-        validate_repair(repo, ctx['repair_parent'], ctx['repair_report'], record)
+        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
     reports = last / 'reports'
     plan = record['plan']
     expected, reviewers = set(), []

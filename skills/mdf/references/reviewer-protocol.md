@@ -55,7 +55,6 @@
 - replicate 每人独立全审。partition 每条路径恰归一人。按本槽 paths 逐路径交卷，可查证未改代码。
   - 以包内规则为准。逐路径用固定 left、head 自取文件和 diff，缺少必需对象或未读完须报告失败，不得回退当前 HEAD 或工作区。
   - 用 git --no-replace-objects，按字面路径执行 ls-tree、show <ref>:<path> 和 diff --no-ext-diff --no-textconv --no-renames <left> <head> -- <path>。
-  - Verify 的 changes 逐端核对 mode、OID 和 patch，包括纯 chmod。Hub 的 owner HEAD 只定位现场，读取对象用包内端点。
   - dirty 按 layers 逐路径核对 left → index、index → worktree 和 untracked 新增。null 表示缺失，按 mode 核对类型和权限。
     内容只读 run_dir/layer-<oid>，symlink 只读链接文本，gitlink 比较 OID。缺失或漂移时停止。
   - 2A 按 slot_id、shard_id 校验。增量仅复核 assigned_previous_findings，返回 handoff_digest。
@@ -76,9 +75,7 @@
 - 非 skip 轮验齐 2A 后都做 boundary 校验。仅本轮静态边、分给 2B 的旧项、任一槽的 hint 或 sharded 多片的 export 触发独立只读 2B。
 - standard 含 replicate。即使其他义务触发 2B，也不为 standard 的 export 加 check。
 - 2B 可查证边、交接摘要和旧项引用的路径。每个 expected_boundary_ids 成员恰有一条带定位证据的 check。旧项另填复核表。
-- Verify 末段的累计边只按本边 origins、anchors 与 contract_diffs 查证，引用 path:line 或固定 ref:path。不可扩展到其他段。
 - 两阶段均须逐一复核分配的旧项，给出定位证据。untouched_path 判 resolved 须引本轮实际变化的 path:line。
-  Verify 纯 chmod 引完整 commit、路径与新旧 mode，核实因果。
   合流只认 changed 和净契约变化。复开须保留原 ID、级别和完整 finding，禁止 pass。
 
 ## 影响与复核

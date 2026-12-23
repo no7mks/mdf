@@ -190,14 +190,3 @@ PR mode 由 pr 的材料准备委托，完成或补验交接返回 pr 步骤 2�
 
 对象状态写入后，对每个变更的 PRP 或 Bug 传入一个 `--document-path`，
 运行 `check --repo "$REPO_ROOT" --profile objects --scope paths`。
-
-## 主链交付的原件
-
-主 Agent 在提交前按 ID 追加当前交付的 bug-close.md，并向原关闭命令附加
-`--delivery-record <记录路径> --reproduction <复现原件> --review <审查原件>`。后两项允许重复传入。
-
-- 复现 JSON 引用本次实际 id、case、command、exit_code、passed 和 log 或原生 report。未实际通过不能关闭。
-- 审查 JSON 保存 id、reviewed_head、fix_commits、review_paths、decision 和 evidence。未解决或待补验先回原入口。
-- 已关闭的同版本重验只追加记录，使用 `delivery seal-materials --prepare-closed <id>`，附相同原件和 --repo。
-- 保持原对象检查和提交职责。提交后由主 Agent 调用 `delivery seal-materials --repo <owner>`。
-  中断时从原准备件和已提交对象续办，不重复关闭、不重写历史。独立无账本入口仍按原命令执行。

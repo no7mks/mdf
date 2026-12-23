@@ -59,7 +59,7 @@ def test_recheck_rejects_wrong_parent_and_forbidden_flags(python_exe, tmp_path):
     assert again['valid']
 
 
-def test_recheck_window_requires_both_steps_and_rejects_rules(python_exe, tmp_path):
+def test_recheck_window_rejects_repeat_and_rules(python_exe, tmp_path):
     exe = python_exe
     repo, ledger, _ = reviewed(exe, tmp_path)
     left = sha(repo)
@@ -68,10 +68,8 @@ def test_recheck_window_requires_both_steps_and_rejects_rules(python_exe, tmp_pa
     (repo / 'src/own.py').write_text('v3\n')
     commit(repo)
     last = pointer(repo, ledger)['last']
-    first = payload(packet(exe, repo, Path(last) / 'next', '--verify-recheck', '--single-incremental', '--against', left))['result']['recheck']
-    assert (first['index'], first['total'], first['action']) == (0, 2, 'review_2a')
-    assert not (Path(last) / 'next' / 'segments/1').exists()
-    assert packet(exe, repo, Path(last) / 'next', '--stage', 'recheck').returncode
+    failed = packet(exe, repo, Path(last) / 'next', '--verify-recheck', '--single-incremental', '--against', left)
+    assert failed.returncode and error_of(failed)['details']['reason'] == 'repeated_path'
     git(repo, 'reset', '--hard', left)
     (repo / 'AGENTS.md').write_text((repo / 'AGENTS.md').read_text() + '\n# local\n')
     commit(repo)

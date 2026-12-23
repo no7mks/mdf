@@ -57,7 +57,7 @@
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
 | review-recovery | --repo，可选 --event-file | 查询现场或登记必带布尔值 `yolo` 的[恢复事件](../../../skills/mdf/references/code-review-repair.md#恢复与独立补审) |
-| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify、recheck-next 或 recheck；可选 --verify-recheck | 真实派发落盘，验父后 skip 直接返回依据 |
+| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify 或 recheck；可选 --verify-recheck | 真实派发落盘，验父后 skip 直接返回依据 |
 | review-record | --repo --against --head；记录须 --run-dir，可选 --initial-base。失效用 --failed | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
@@ -89,8 +89,6 @@
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
   - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
   - `--verify-recheck` 只用于本地 shards，且须同时 `--single-incremental --against`。从末次已验目录的空 next 派发 Verify Recheck。
-  - 分段派发返回 `result.recheck`。主 Agent 用 `--stage recheck-next --repo <repo> --output-dir <层目录>` 逐段推进。
-    返回 root、layer、left、head、total、index、run_dir、action。完成推进仍须单独验收。见[逐段复审](../../../skills/mdf/references/code-review.md#逐段复审)。
   - `--stage recheck` 只接受 --repo 与这次 Recheck 根 --output-dir，成功追加验收链接，不更新完整指针或 clear。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
     plan_sha256、history_verified 和 receipts_sha256。不更新 clear。
@@ -147,10 +145,3 @@ code-review against 要求 clean；fact audit against / `--scope branch` 比较�
 - github-flow 发布后，review-context 继续使用原 release 分支与其材料。
 - delivery_base 为已发布 final tag 的 commit，审查覆盖发布后在原分支完成的 target 集成增量。
 - incremental-integration、smart verify 和增量报告均在原工作分支执行与提交。
-
-## 本地交付材料
-
-- 正式 branch Fact 的两条命令共用 `--delivery-materials`。校验可重复传 `--material-basis`，见[交付取证](../../../skills/mdf/references/fact-audit-delivery.md#交付材料取证)。
-- Git common dir 下 `mdf/review-materials/<实例摘要>` 保存 originals、records、pending 和 index.json。
-  独立 against 与 quick 不发布证明。原件或索引缺失先恢复对应记录。
-- 合流首次冻结保存 material_refs、material_refs_sha256 和 material_proofs。重验从原件复核，不在合回后补写。

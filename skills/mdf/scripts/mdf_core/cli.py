@@ -42,9 +42,6 @@ def build_parser() -> argparse.ArgumentParser:
     bug_close.add_argument("bug_id")
     bug_close.add_argument("--repo", required=True)
     bug_close.add_argument("--fixed-in", required=True)
-    bug_close.add_argument("--delivery-record")
-    bug_close.add_argument("--reproduction", action="append", default=[])
-    bug_close.add_argument("--review", action="append", default=[])
     bug_close.set_defaults(func=command_bug_close)
 
     info = subparsers.add_parser("info")
@@ -106,7 +103,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--scope", choices=("full", "branch", "paths"), default=None
     )
     audit.add_argument("--base")
-    audit.add_argument("--delivery-materials", action="store_true")
     audit.add_argument("--against")
     audit.add_argument("--quick", action="store_true")
     audit.add_argument("--force", action="store_true")
@@ -119,8 +115,6 @@ def build_parser() -> argparse.ArgumentParser:
     fact_report.add_argument("--repo", required=True)
     fact_report.add_argument("--context-file", required=True)
     fact_report.add_argument("--report-file", required=True)
-    fact_report.add_argument("--delivery-materials", action="store_true")
-    fact_report.add_argument("--material-basis", action="append", default=[])
     fact_report.set_defaults(func=command_fact_report_check)
 
     from mdf_core.inspection.evidence_lock import command_evidence_lock
@@ -193,7 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
     packet.add_argument("--context-file")
     packet.add_argument("--output-dir", required=True)
     packet.add_argument("--adjudications-file")
-    packet.add_argument("--stage", choices=("shards", "boundary", "verify", "recheck", "recheck-next", "adjudicate"), default="shards")
+    packet.add_argument("--stage", choices=("shards", "boundary", "verify", "recheck", "adjudicate"), default="shards")
     packet.set_defaults(func=command_packet)
     review_prepare.set_defaults(func=command_review_prepare)
 
@@ -341,15 +335,11 @@ def build_parser() -> argparse.ArgumentParser:
     delivery = subparsers.add_parser("delivery")
     delivery.add_argument(
         "action",
-        choices=("status", "check", "record", "roster-join", "roster", "resolve-version", "seal-materials",
+        choices=("status", "check", "record", "roster-join", "roster", "resolve-version",
                  "route", "complete-stage"),
     )
     delivery.add_argument("--repo", required=True)
     delivery.add_argument("--version")
-    delivery.add_argument("--prepare-closed")
-    delivery.add_argument("--delivery-record")
-    delivery.add_argument("--reproduction", action="append", default=[])
-    delivery.add_argument("--review", action="append", default=[])
     delivery.add_argument("--source", help="route：恢复已收尾的 support hotfix")
     delivery.add_argument("--stage", choices=(*STAGES, "finish", "verify"))
     delivery.add_argument("--yolo", action="store_true", help="route：pr/close-out 入口无需确认")

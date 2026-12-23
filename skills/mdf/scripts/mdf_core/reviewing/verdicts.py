@@ -88,8 +88,6 @@ def evaluate(record, report, request, previous):
 
 def replay(root, ctx, record, report, *, writing=False):
     rows = revisions(root)
-    inherited = ctx.get('prior_segment', [])
-    require(rows[:len(inherited)] == [row for _, row in inherited], '来源裁定前缀漂移')
     if not rows:
         if not writing and record['delivery'] and (old_findings(report) or closures(record['plan'], report)):
             require(False, f'缺少 {root / NAME}，请先在本层 --stage adjudicate')
@@ -103,10 +101,9 @@ def replay(root, ctx, record, report, *, writing=False):
         saved = row['receipts']
         current = saved == files
         require(writing or i < len(rows) - 1 or current, f'{where} 输入摘要漂移，核实纠正依据')
-        source = report if current and i == len(rows) - 1 else original(ctx, saved)
-        bound = inherited[i][0] if i < len(inherited) else record
-        evaluate(bound, source, row['request'], previous)
-        require(row == revision(bound, saved, row['request'], source['decision']), f'{where} 输入或裁定摘要漂移')
+        source = report if current else original(ctx, saved)
+        evaluate(record, source, row['request'], previous)
+        require(row == revision(record, saved, row['request'], source['decision']), f'{where} 输入或裁定摘要漂移')
         previous = row
     report['adjudications_sha256'] = previous['sha256']
 
@@ -148,9 +145,8 @@ def append(repo, root, path):
     require(not path.is_relative_to(repo) and not path.is_relative_to(root), '裁定输入须在 checkout 和本层之外')
     request = read_json(path)
     saved = read_json(root / 'plan.json')
-    require(saved['plan']['mode'] != 'segmented', '须在实际段裁定')
     require(saved['delivery'] and not saved['dirty'] and not saved['context_file']
-            and (not saved['request']['against'] or root.name in ('repair', 'next') or saved['review_snapshot'] or 'segment' in saved['plan']),
+            and (not saved['request']['against'] or root.name in ('repair', 'next') or saved['review_snapshot']),
             '仅限 clean 有账本交付层')
     rows = revisions(root)
     match = next((row for row in rows if isinstance(row, dict) and digest(row.get('request')) == digest(request)), None)

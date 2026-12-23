@@ -4,7 +4,7 @@ import io
 import json
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import digest, locate, read_json, safe, write_json
+from mdf_core.lifecycle.delivery_state import locate, read_json, safe, write_json
 from mdf_core.lifecycle.objectives import check_commit, mark, parse_items, prerequisite, read_text, write_change
 from mdf_core.workspace.gitutil import branch_details, current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import git, sha, ancestor
@@ -77,12 +77,6 @@ def update_child_objects(repo, root, data):
         raise MDFError("Change 与交付分支不符", code="invalid_change")
     objects = active_objects(repo)
     owned = set()
-    if any(key not in objects or objects[key][0] != 'bug' or objects[key][2].get('status') not in ('open', 'fixed', 'closed')
-           for key in change.get('fixed', [])):
-        raise MDFError("修复 outcome 与 Bug 状态不符", code="invalid_change")
-    if any(objects[key][2]['status'] == 'open' for key in change.get('fixed', [])):
-        from .archive_proof import verify_fixed_report
-        verify_fixed_report(repo, data, sha(repo, 'HEAD'), read_json(root / 'verification-report.json'))
     proposal = data.get("proposal")
     if proposal:
         if change.get("proposals") != [proposal] or proposal not in objects:
@@ -153,7 +147,7 @@ def commit_materials(repo, source, start_head, changed):
     except Exception:
         reopen_attempt(repo, source, start_head)
         raise
-    return head, expected_tree if changed else None
+    return head
 
 
 def consolidate(repo, args):
@@ -162,11 +156,9 @@ def consolidate(repo, args):
     source = current_branch(repo)
     start_head = sha(repo, "HEAD")
     root, data = locate(repo)
-    from mdf_core.reviewing.material_pending import seal
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
     prerequisite(parse_items(read_text(safe(repo, root / "objectives.md"))), "consolidate")
-    seal(repo, data)
     from mdf_core.lifecycle.catchup import require_completed_attempt
     require_completed_attempt(repo, source)
     details = branch_details(source, repo=repo)
@@ -181,19 +173,6 @@ def consolidate(repo, args):
     version = details["version"] or data.get("version")
     result = None
     owned = set()
-    reviewed_start = None
-    if versioned and args.incremental:
-        from mdf_core.reviewing.attempt import active
-        from mdf_core.reviewing.history import verify_integration
-        pending = active(repo, data)
-        if pending and pending[1].get('checked_review') and pending[1].get('review_bound'):
-            from pathlib import Path
-            state = pending[1]
-            run = Path(state['review_binding']['run_dir'])
-            verified = read_json(run / 'verification.json')
-            if verified['checked_head'] == start_head and digest(verified) == state['checked_review']:
-                verify_integration(repo, run, start_head, replay=True)
-                reviewed_start = start_head
     if versioned:
         if not (repo / "changes" / str(version) / "CHANGE.md").exists():
             from mdf_core.lifecycle.commands_release import release_closeout
@@ -258,7 +237,7 @@ def consolidate(repo, args):
         from mdf_core.lifecycle.catchup import reopen_attempt
         reopen_attempt(repo, source, start_head)
         raise MDFError("出现本次 consolidate 之外的改动，保留现场", code="unrelated_staged_changes", details={"paths": foreign})
-    head, expected_tree = commit_materials(repo, source, start_head, changed)
+    head = commit_materials(repo, source, start_head, changed)
     check_commit(repo, relative, desired)
     receipt = {"head": head, "start_head": start_head, "version": version, "incremental": args.incremental}
     record = record_path(repo, source)
@@ -276,34 +255,21 @@ def consolidate(repo, args):
     from mdf_core.lifecycle.consolidate_proof import attach_receipt, inherited_proofs, receipt_identity, write_proof
     try:
         ident = receipt_identity(repo, data)
-        if details["kind"] in {"feature", "bugfix", "release", "hotfix"} and head != start_head:
+        if details["kind"] == "feature" and head != start_head:
             ensure_clean(repo)
             if current_branch(repo) != source or sha(repo, "HEAD") != head:
                 raise MDFError("strict 后现场变化", code="consolidation_required")
-            proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=expected_tree,
-                                        incremental=args.incremental, reviewed=reviewed, release=result, page=pending_page,
-                                        kind=details["kind"], version=version, args=args)
+            tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
+            proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=tree,
+                                        incremental=args.incremental, reviewed=reviewed)
         else:
             proofs = inherited_proofs(repo, source, ident)
         attach_receipt(receipt, proofs, ident)
-        if versioned:
-            from .archive_proof import release_inputs
-            prior = read_json(record) if record.exists() else {}
-            if prior.get('identity') != ident:
-                prior = {}
-            if reviewed_start:
-                prior = dict(prior, head=reviewed_start)
-            receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior, receipt)
         write_json(record, receipt)
-        if versioned:
-            from mdf_core.reviewing.material_records import retain_receipt
-            retain_receipt(repo, data, receipt)
     except (MDFError, OSError) as exc:
         mark_pending(repo, source)
         paths = sorted(p for p in owned if p.startswith("docs/proposals/"))
-        details = getattr(exc, "details", None) or {}
-        left, right = details.get('left', start_head), details.get('head', head)
-        raise MDFError(f"{left}..{right} {paths} 证明或回执写入失败，保留现场并核对原件后增量收敛：{exc}",
+        raise MDFError(f"{start_head}..{head} {paths} 证明或回执写入失败，保留现场并核对原件后增量收敛：{exc}",
                        code="consolidation_required", details=getattr(exc, "details", None)) from exc
     if not args.incremental:
         from mdf_core.lifecycle.target_integration import state_path

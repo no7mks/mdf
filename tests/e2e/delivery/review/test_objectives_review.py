@@ -180,3 +180,77 @@ def test_hidden_closing_parenthesis_never_proves_review(python_exe, tmp_path):
     assert any("缺少 code-review" in gap for gap in ctx["incomplete"])
     with pytest.raises(MDFError, match="清单"):
         manual_baseline(repo, data, sha(repo))
+
+
+@pytest.mark.parametrize("kind", ["feature", "release"])
+def test_template_checklist_to_merge(python_exe, tmp_path, kind):
+    from mdf_test_support import BUG_NAME, replace, write_unreleased_change
+    from support_github_flow import github_flow_repo
+    from support_release_flow import write_release_notes_material
+    from test_review_recheck import fact_branch, finish, read, recheck, record
+    from test_stage_route import complete, route
+    from .test_review_skip import twice
+
+    exe = python_exe
+    release = kind == "release"
+    primary, _ = github_flow_repo(tmp_path, origin=True, previous_release=release)
+    if release:
+        write_unreleased_change(primary, "service-health")
+        replace(primary / "docs/bugs" / BUG_NAME, "status: open", "status: closed\nfixed_in: 1.3.0")
+        commit(primary)
+        git(primary, "push", "origin", "--all")
+        git(primary, "push", "origin", "--tags")
+    template = official_objectives(tmp_path, kind, needs_design=False)
+    args = ("--version", "1.3.0") if release else ("--proposal", "prp-0001", "--roster", "solo")
+    opened = payload(mdf(exe, "start", "--repo", str(primary), "--kind", kind, *args, "--objectives-file", str(template)))
+    repo = Path(opened["worktree"])
+    root, data = locate(repo)
+    obj = root / "objectives.md"
+    source = repo / "src/own.py"
+    source.write_text("value = 1\n")
+    commit(repo)
+    full = tmp_path.resolve() / "full"
+    if not release:
+        left = sha(repo)
+        payload(packet(exe, repo, full))
+        finish(exe, repo, full)
+        assert payload(record(exe, repo, full))["result"]["recorded"]
+        assert twice(exe, repo, full / "next")["head"] == left
+        source.write_text("value = 2\n")
+        commit(repo)
+        _, accepted = recheck(exe, repo, left, full)
+        assert accepted["checked_head"] == sha(repo)
+    before, after = obj.read_text().split("- [ ] verify branch", 1)
+    obj.write_text(before.replace("- [ ]", "- [x]") + "- [ ] verify branch" + after)
+    (root / "code-review.md").write_text(CLOSED)
+    commit(repo)
+    assert route(exe, repo)["next"] == "verify branch"
+    original = obj.read_text()
+    payload(mdf(exe, "verify", "branch", "--repo", str(repo)))
+    assert read(root / "verification-report.json")["all_passed"]
+    done = payload(complete(exe, repo, "verify"))["result"]
+    assert done["commit"] == sha(repo) and obj.read_text() == original.replace("- [ ] verify branch", "- [x] verify branch")
+    assert route(exe, repo)["next"] == "fact audit"
+    fact_branch(exe, repo, root)
+    if release:
+        write_release_notes_material(repo, "1.3.0")
+    else:
+        change = write_change(repo, data["branch"], data["slug"]) / "CHANGE.md"
+        change.write_text(change.read_text().replace("change_kind: fix", "change_kind: feature").replace("proposals: []", "proposals: [prp-0001]"))
+    commit(repo)
+    assert route(exe, repo)["next"] == "catch-up"
+    assert payload(complete(exe, repo, "catch-up"))["completed"]
+    assert route(exe, repo)["next"] == "consolidate"
+    options = ("--release-date", "2026-11-20") if release else ()
+    base = payload(mdf(exe, "consolidate", "--repo", str(repo), *options))["head"]
+    if release:
+        assert route(exe, repo)["next"] == "publish"
+        payload(mdf(exe, "publish", "--repo", str(repo)))
+        root, _ = locate(repo)
+        assert root == repo / "changes/1.3.0"
+    manual_baseline(repo, data, base)
+    text = (root / "objectives.md").read_text()
+    for name in ("code-review", "verify branch", "fact audit", "catch-up", "consolidate"):
+        line = next(row for row in template.read_text().splitlines() if row.startswith("- [ ] " + name))
+        assert line.replace("[ ]", "[x]") in text
+    assert route(exe, repo)["next"] == "merge"
