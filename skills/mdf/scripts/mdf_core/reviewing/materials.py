@@ -242,7 +242,14 @@ def check_failure_source(repo, data, path, row, left, head, tip):
         report = json.loads(blob_bytes(repo, row['after']))
     except (ValueError, UnicodeError):
         return
-    if isinstance(report, dict) and isinstance(report.get('results'), list) and contradicts_failure(repo, identity(repo, data), report):
+    if not isinstance(report, dict) or not isinstance(report.get('results'), list):
+        return
+    try:
+        conflict = contradicts_failure(repo, identity(repo, data), report)
+    except MDFError as exc:
+        fail('已登记的失败来源漂移', left=left, head=head, commit=tip, path=path, reason='failure_source',
+             missing_receipt=exc.details['missing_receipt'], next_action=str(exc))
+    if conflict:
         fail('失败原件不能记作通过', left=left, head=head, commit=tip, path=path, reason='failed_run',
              next_action='从原 Verify 失败日志补测并保留真实结果')
 

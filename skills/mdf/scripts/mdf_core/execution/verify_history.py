@@ -97,9 +97,10 @@ def _reused(key, evidence, log):
         if not isinstance(row, dict) or not row.get('reason') or row.get('report') != log:
             continue
         case = row.get('case')
-        if isinstance(case, str):
-            module, _, member = case.partition('::')
-            if member == test and (module == name or module.removesuffix('.py').replace('/', '.') == name):
+        if isinstance(case, str) and case.endswith('::' + test):
+            module = case.removesuffix('::' + test)
+            file, *classes = module.split('::')
+            if module == name or '.'.join([file.removesuffix('.py').replace('/', '.'), *classes]) == name:
                 return True
     return False
 
@@ -159,32 +160,39 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
     return all(key in fresh or status == 'passed' and _reused(key, evidence, log) for key, status in previous.items())
 
 
-def _verified_increment(repo, delivery, item, index):
-    if not incremental_result_passed(item):
-        return False
+def _failure(index, delivery, log, playbook):
     ref = read_json(index)
     folder = index.parent.parent / ref['run']
     if folder.parent != index.parent.parent or folder.resolve() != folder:
-        return False
+        raise ValueError('失败来源目录漂移')
     meta = read_json(folder / 'run.json')
     checksum = meta.pop('sha256')
     report = read_json(folder / 'verification-report.json')
     if not (meta['identity'] == delivery and digest(meta) == checksum == ref['sha256'] and digest(report) == meta['report_sha256']):
+        raise ValueError('失败来源摘要漂移')
+    original, = [row for row in report['results'] if row['passed'] is False and row.get('playbook') == playbook
+                 and (row.get('log') or (row.get('report') or {}).get('path')) == log]
+    for name, expected in meta['originals'].items():
+        if name.startswith(log + '/'):
+            path = folder / name
+            with path.open('rb') as stream:
+                if path.resolve() != path or file_digest(stream, 'sha256').hexdigest() != expected:
+                    raise ValueError(f'原件不符 {path}')
+    return original, folder
+
+
+def _verified_increment(repo, item, original, folder):
+    if not incremental_result_passed(item) or item.get('id') != original['id']:
         return False
-    original = item['incremental']['original']
-    if not any(digest(original) == digest(row) for row in report['results']) or original['passed'] is not False or original['id'] != item['id']:
+    first = item['incremental']['original']
+    if first.get('passed', False) is not False or first['command'] != original['command']:
         return False
     for key in ('log', 'exit_code', 'report', 'error', 'details'):
-        if original.get(key) != item.get(key):
+        if digest(first.get(key)) != digest(original.get(key)) or digest(item.get(key)) != digest(original.get(key)):
             return False
     targets = original.get('coverage_targets')
-    if targets and not (matches(item.get('coverage'), targets) and valid_increment(item, targets)):
+    if targets and not (first.get('coverage') == original.get('coverage') and matches(item.get('coverage'), targets) and valid_increment(item, targets)):
         return False
-    for name, expected in meta['originals'].items():
-        if name.startswith((original.get('log') or original['report']['path']) + '/'):
-            with (folder / name).open('rb') as stream:
-                if file_digest(stream, 'sha256').hexdigest() != expected:
-                    return False
     # 首次核对时保全选测 JUnit，重试和历史回放不依赖会过期的 runner 目录。
     saved = folder / ('incremental-' + digest(item))
     if saved.exists():
@@ -216,7 +224,11 @@ def contradicts_failure(repo, delivery, report):
                 if not index.is_file():
                     continue
                 try:
-                    if not _verified_increment(repo, delivery, item, index):
+                    original, folder = _failure(index, delivery, log, item.get('playbook'))
+                except (KeyError, TypeError, ValueError, OSError, MDFError) as exc:
+                    raise MDFError(f'恢复失败索引及保全原件 {index}', code='invalid_review_report', details={'missing_receipt': str(index)}) from exc
+                try:
+                    if not _verified_increment(repo, item, original, folder):
                         return True
                 except (KeyError, TypeError, ValueError, OSError, MDFError):
                     return True

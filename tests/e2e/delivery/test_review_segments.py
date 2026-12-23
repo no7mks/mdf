@@ -379,6 +379,14 @@ def test_incremental_recheck_keeps_failed_log_and_requires_case_coverage(python_
     assert accepted['valid'] and payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
     assert read(path) == report
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in logs} == originals
+    from mdf_core.workspace.gitutil import git_common_dir
+    from support_github_flow import error_of
+    source = next((git_common_dir(repo) / 'mdf/verify-runs').glob('*/*/.mdf/reports/*/r.xml'))
+    backup = source.rename(tmp_path / 'saved-original.xml')
+    drift = error_of(packet(exe, repo, root, '--stage', 'recheck'))
+    assert drift['details']['reason'] == 'failure_source' and drift['details']['missing_receipt']
+    backup.rename(source)
+    assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
 
 
 def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_path):
