@@ -87,7 +87,7 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
     manifests = [root / 'CHANGE.md']
     if details['kind'] == 'release':
         manifests.extend((repo / 'changes/unreleased').glob('*/CHANGE.md'))
-    declared = [read_frontmatter(p)[0] for p in set(manifests) if p.is_file()]
+    declared = [read_frontmatter(safe(p))[0] for p in set(manifests) if p.is_file()]
     if declared or details['kind'] in ('feature', 'bugfix'):
         require(any(identifier in item.get('fixed', []) for item in declared), 'Bug 不在本次待收入清单')
     name = path.relative_to(repo).as_posix()
@@ -117,6 +117,12 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
         if log:
             folder = safe(repo / log)
             require(folder.is_relative_to(repo / '.mdf/reports'), '复现日志须属于本次仓库')
+            native = result.get('report')
+            if isinstance(native, str):
+                source_file = safe((repo / native).absolute())
+                require(source_file.is_relative_to(folder), '报告与复现日志来源不一致')
+            elif isinstance(native, dict):
+                require(native.get('path') == log, '报告与复现日志目录不一致')
             for filename in ('stdout.log', 'stderr.log'):
                 evidence.append(store(storage, filename, safe(folder / filename).read_bytes()))
             for xml in sorted(folder.rglob('*.xml')):
@@ -159,7 +165,8 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
         paths.update(review['review_paths'])
         reviews.append(store(storage, 'review', source.read_bytes()))
     require(evidence and reviews, '须同时保全复现和审查')
-    payload = dict(id=identifier, path=name, before_oid=before['oid'], after_oid=oid(repo, expected.encode()), mode='100644',
+    payload = dict(id=identifier, change_oids={p.relative_to(repo).as_posix(): oid(repo, p.read_bytes()) for p in manifests if p.is_file()},
+                   path=name, before_oid=before['oid'], after_oid=oid(repo, expected.encode()), mode='100644',
                    fixed_in=version, record_path=record_path, record_before_oid=previous and previous['oid'], record_after_oid=oid(repo, raw),
                    reproduction_refs=evidence, review_refs=reviews, reviewed_head=head, fix_commits=sorted(commits),
                    review_paths=sorted(paths))
@@ -218,6 +225,9 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
         if body['path'] in items:
             covered[body['path']] = kind
         if kind == 'bug_close':
+            for change, expected_oid in body['change_oids'].items():
+                actual = tree_entry(repo, tip, change)
+                require(actual and actual['oid'] == expected_oid and actual['mode'] == '100644', f'关闭清单漂移 {change}')
             check = result['object_check']
             require(body['id'] == name.name and check and not any(f.get('severity') == 'error' for f in check['findings']), '关闭检查无效')
             records.append((original(storage, body['record_ref']), body['id']))
