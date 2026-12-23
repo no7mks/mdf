@@ -158,6 +158,9 @@ def certified(repo, data, base, tip, path):
             from mdf_core.lifecycle.consolidation import record_path
             receipt = read_json(record_path(repo, data['branch']))
             require(receipt.get('identity') == ident and ref in receipt.get('input_proofs', []), '须恢复实际收敛回执')
+            validation = json.loads(original(root, body['payload']['validation_ref']))
+            require(validation['head'] == body['payload']['consumer_head'] and not any(f.get('severity') == 'error' for f in validation['findings']),
+                    '版本输入缺少对应 strict')
         return True
     return False
 

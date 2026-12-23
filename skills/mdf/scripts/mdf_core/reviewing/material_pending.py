@@ -153,7 +153,17 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
             if not result_path.is_file():
                 continue
             result = read_json(result_path)
-            require(result['prepared_sha256'] == path.stem and result['after_oid'] == actual['oid'] and result['output']['ok'], '写后结果不符')
+            require(result['prepared_sha256'] == path.stem and result['after_oid'] == actual['oid'] and result['output']['ok'] is True, '写后结果不符')
+            if kind == 'resolve_version':
+                require(result['output']['result'] == dict(version=body['version'], tag=body['tag']), '定版结果不符')
+                old = json.loads(blob_bytes(repo, before['oid']))
+                new = json.loads(blob_bytes(repo, actual['oid']))
+                require(old.get('version') is None and dict(old, version=body['version']) == new, '定版夹带其他字段')
+            elif body['before_oid'] == body['after_oid']:
+                require(result['output'].get('result') == dict(prepared=path.stem), '重验记录不符')
+            else:
+                require(result['output'] == dict(ok=True, operation='bug-close', id=body['id'], status='closed',
+                                                  fixed_in=body['fixed_in']), '关闭结果不符')
             matches.append((body, result))
         require(len(matches) == 1, f'{tip} {name.name} 无唯一完整准备件和成功结果')
         body, result = matches[0]
@@ -211,8 +221,31 @@ def seal(repo, data):
         return []
     ensure_clean(repo)
     open_scene(repo, data)
+    from .history import instance_pointer
+    from .rechecks import last_parent, parent_checked
+    from .materials import fail
+    from mdf_core.foundation.errors import MDFError
+    pointer = instance_pointer(repo, data)
+    left = data['start_commit']
+    if pointer:
+        parent = last_parent(repo, data, pointer)
+        left = parent_checked(parent, pointer)
+        run = Path(parent['last']) / 'next' / 'plan.json'
+        if run.is_file():
+            left = read_json(run)['head']
+    for _, _, state, done in states(repo, data):
+        if done and state.get('review_snapshot') and ancestor(repo, left, done):
+            left = done
     completed = []
     for _, base, tip, group in sorted(candidates, reverse=True):
         commits_between(repo, base, head)
-        completed.append(seal_group(repo, data, root, base, tip, group.name, group))
+        try:
+            require(ancestor(repo, left, base), '已验前缀不能重新补签')
+            completed.append(seal_group(repo, data, root, base, tip, group.name, group))
+        except MDFError as exc:
+            fail(str(exc), left=left, head=head, commit=tip, path=group.name, missing_receipt=str(group),
+                 reason='pending_material', next_action=f'恢复 {group} 的原件后执行 delivery seal-materials --repo {repo}')
+    open_scene(repo, data)
+    ensure_clean(repo)
+    require(sha(repo, 'HEAD') == head, '补封期间 HEAD 漂移')
     return publish(repo, data, completed)
