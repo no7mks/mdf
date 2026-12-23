@@ -155,3 +155,73 @@ def test_extend_unsealed_boundary_never_drops_verdict(python_exe, tmp_path, must
     assert read(third / 'plan.json')['plan']['parent_adjudications']['boundary'][old['id']]['disposition'] == 'follow_up'
     key = read(root / 'source.json')['layer_plan_sha256']
     assert (root.parent / ('recheck-source-' + key) / 'segments/1/adjudications.json').read_bytes() == original
+
+
+def test_extended_boundary_isolated_from_original_hub_worker(python_exe, tmp_path, monkeypatch):
+    import json
+    from support_hub import hub, ids, invoke, report
+    exe = python_exe
+    _, repo, _ = started(exe, tmp_path, extra_module=lib_module('default'))
+    modules = repo / '.mdf/modules.yaml'
+    modules.write_text(modules.read_text().replace('    ignore: []', '    contracts: ["src/api.py"]\n    ignore: []', 1))
+    (repo / 'lib').mkdir(exist_ok=True)
+    (repo / 'lib/use.py').write_text('old\n')
+    (repo / 'src/api.py').write_text('old\n')
+    commit(repo)
+    root = complete_root(exe, repo, tmp_path)
+    left = sha(repo)
+    for i, path in enumerate(('src/api.py', 'lib/use.py')):
+        (repo / path).write_text('new\n')
+        (repo / 'other.py').write_text(f'{i}\n')
+        commit(repo)
+    finish(exe, repo, Path(dispatch(exe, repo, root, left)['recheck']['run_dir']))
+    folder = Path(advance(exe, repo, root)['run_dir'])
+
+    def send(kind, slot):
+        plan = read(folder / 'plan.json')
+        path = tmp_path / 'hub.json'
+        save(path, dict(delivery_slug='service-health', round=plan['head'], instructions='只读', run_dir=str(folder),
+                        single_incremental=True, **{k: plan[k] for k in ('left', 'head', 'snapshot_digest', 'plan_sha256')}))
+        return hub(repo, 'dispatch', '--kind', kind, '--slot', slot, '--external', 'all', '--payload-file', path)['task']
+
+    def claim(worker):
+        return hub(repo, 'claim', '--worker-id', worker, '--role', 'reviewer', '--isolated')['shared']['payload']['packet']
+
+    def release(task, worker, row):
+        payload(report(repo, dict(task, worker_id=worker), monkeypatch, body=json.dumps(row)))
+        hub(repo, 'release', *ids(task))
+
+    first = send('code-review', 'reviewer-1')
+    row = answer(claim('one'))
+    row['handoff_digest']['boundary_hints'] = ['lib/use.py:1']
+    save(folder / 'reports/r1.json', row)
+    release(first, 'one', row)
+    payload(packet(exe, repo, folder, '--stage', 'boundary'))
+    old = send('code-review-boundary', 'reviewer-2')
+    original = boundary(claim('two'))
+    assert len(original['checks']) == 2
+    for check in original['checks']:
+        check['evidence'] = 'lib/use.py:1'
+    # 已释放，但回复尚未由 owner 落盘。延伸后旧累计边须按新消费方重建。
+    release(old, 'two', original)
+    (repo / 'lib/use.py').write_text('latest\n')
+    commit(repo)
+    assert dispatch(exe, repo, root, left)['recheck']['action'] == 'boundary'
+    payload(packet(exe, repo, folder, '--stage', 'boundary'))
+    new = send('code-review-boundary', 'reviewer-2')
+    assert new['round'] != old['round'] and new['input_sha'] == sha(repo) != old['input_sha']
+    assert not invoke(repo, 'claim', '--worker-id', 'one', '--role', 'reviewer', '--isolated').stdout
+    reply = boundary(claim('three'))
+    assert len(reply['checks']) == 1
+    assert report(repo, dict(new, worker_id='three'), monkeypatch, body=json.dumps(original)).returncode
+    release(new, 'three', reply)
+    save(folder / 'reports/boundary.json', reply)
+    last = Path(advance(exe, repo, root)['run_dir'])
+    save(last / 'reports/r1.json', answer(read(last / 'shard-r1.json')))
+    payload(packet(exe, repo, last, '--stage', 'boundary'))
+    final = boundary(read(last / 'boundary-packet.json'))
+    check, = final['checks']
+    assert check['boundary_id'].startswith('cum:')
+    check['evidence'] = 'lib/use.py:1'
+    save(last / 'reports/boundary.json', final)
+    assert advance(exe, repo, root)['action'] == 'accept'
