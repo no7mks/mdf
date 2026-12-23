@@ -77,6 +77,12 @@ def update_child_objects(repo, root, data):
         raise MDFError("Change 与交付分支不符", code="invalid_change")
     objects = active_objects(repo)
     owned = set()
+    if any(key not in objects or objects[key][0] != 'bug' or objects[key][2].get('status') not in ('open', 'fixed', 'closed')
+           for key in change.get('fixed', [])):
+        raise MDFError("修复 outcome 与 Bug 状态不符", code="invalid_change")
+    if any(objects[key][2]['status'] == 'open' for key in change.get('fixed', [])):
+        from .archive_proof import verify_fixed_report
+        verify_fixed_report(repo, data, sha(repo, 'HEAD'), read_json(root / 'verification-report.json'))
     proposal = data.get("proposal")
     if proposal:
         if change.get("proposals") != [proposal] or proposal not in objects:

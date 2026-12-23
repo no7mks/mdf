@@ -44,7 +44,9 @@ def write_proof(repo, data, *, start_head, head, expected_tree, incremental, rev
     ident = receipt_identity(repo, data)
     paths = changes(repo, {head})[head]
     changed = feature_prp_change(repo, data, start_head, head) if kind == 'feature' else None
-    bugs = fixed_bugs(repo, data, start_head, head, paths) if kind in ('feature', 'bugfix') else []
+    from mdf_core.execution.verify_history import verify_sources
+    with verify_sources(repo, ident) as sources:
+        bugs = fixed_bugs(repo, data, start_head, head, paths) if kind in ('feature', 'bugfix') else []
     versioned = release is not None or page and page[0] in paths
     proofs = inherited_proofs(repo, data['branch'], ident)
     if not (changed or bugs or versioned):
@@ -58,7 +60,7 @@ def write_proof(repo, data, *, start_head, head, expected_tree, incremental, rev
     body = dict(identity=ident, source_branch=data['branch'], start_head=start_head, head=head,
                 kind=kind, steps=[step(repo, start_head, head, dict.fromkeys(paths, kind))], originals=refs, bugs=bugs, release=fields,
                 expected_tree=expected_tree, incremental=bool(incremental), strict_ok=True,
-                strict=reviewed, **(changed or {}))
+                strict=reviewed, verify_sources=sources, **(changed or {}))
     verify_output(repo, data, start_head, head, body)
     path = proof_path(repo, data, head)
     if path.resolve() != path:

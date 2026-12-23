@@ -28,6 +28,34 @@ def front(raw):
     return parse_yaml(text[start:end])
 
 
+def verify_fixed_report(repo, data, base, evidence):
+    from mdf_core.execution.coverage import valid_coverage
+    from mdf_core.execution.verification import required_suite, required_suites, incremental_result_passed
+    from mdf_core.execution.verify_history import contradicts_failure
+    from mdf_core.reviewing.attempt import identity
+    from mdf_core.workspace.gitutil import branch_details
+    kind = branch_details(data['branch'])['kind']
+    config = source_modules(repo, base)[0]
+    verification = config.verification()
+    plan = verification.plan(required_suite(kind))
+    results = evidence.get('results')
+    require(evidence.get('kind') == kind and evidence.get('branch') == data['branch'] and evidence.get('scope') == 'branch'
+            and evidence.get('modules') == config.names() and evidence.get('suites') == required_suites(kind)
+            and evidence.get('all_passed') is True and isinstance(results, list) and len(results) == len(plan),
+            'fixed 必须覆盖原交付全部验证成员')
+    for expected, actual in zip(plan, results):
+        require(isinstance(actual, dict) and actual.get('passed') is True
+                and all(actual.get(key) == expected.get(key) for key in ('id', 'command', 'entry', 'module')), 'fixed 验证命令或成员不符')
+        if 'incremental' in actual:
+            evidence_rows = actual['incremental']
+            require(incremental_result_passed(actual) and (evidence_rows.get('runs') or evidence_rows.get('reused')), '增量执行证据缺失')
+        else:
+            require(type(actual.get('exit_code')) is int and actual['exit_code'] == 0 and not actual.get('error')
+                    and not (actual.get('details') or {}).get('timeout_seconds'), '原实跑失败或超时')
+    require(valid_coverage(verification, data['branch'], evidence, kind=kind)
+            and not contradicts_failure(repo, identity(repo, data), evidence), '验证原件或覆盖率不符')
+
+
 def fixed_bugs(repo, data, base, head, paths):
     result = []
     bugs = sorted(p for p in paths if p.startswith('docs/bugs/'))
@@ -38,6 +66,7 @@ def fixed_bugs(repo, data, base, head, paths):
     report = folder + '/verification-report.json'
     meta = front(content(repo, head, change))
     evidence = json.loads(content(repo, head, report))
+    verify_fixed_report(repo, data, base, evidence)
     require(meta['source_branch'] == data['branch'] and evidence.get('branch') == data['branch'] and evidence.get('scope') == 'branch'
             and evidence.get('all_passed') is True and evidence.get('results') and all(r.get('passed') is True for r in evidence['results']),
             '本次 fixed 缺少通过的交付报告')
@@ -211,7 +240,9 @@ def verify_output(repo, data, base, head, proof):
         for ref, name, fixed in ((base, 'source', 'parent_delivery'), (head, 'destination', 'delivery')):
             require(delivery_at(repo, ref, data) == (release[name], release[fixed]), '版本归档账本漂移')
     else:
-        require(proof['bugs'] == fixed_bugs(repo, data, base, head, paths), 'Bug 证明与原件不符')
+        from mdf_core.execution.verify_history import verify_sources
+        with verify_sources(repo, identity(repo, data), proof['verify_sources']):
+            require(proof['bugs'] == fixed_bugs(repo, data, base, head, paths), 'Bug 证明与原件不符')
 
 
 def release_inputs(repo, data, start, head, version, result, page, strict, prior, receipt):
