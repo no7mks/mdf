@@ -222,7 +222,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                 require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
                 if delivery:
                     from .recovery import binding
-                    extra['recovery'] = binding(repo, root.parent, str(original.parent), parent, prior, saved)
+                    extra['recovery'] = binding(repo, storage.parent, str(original.parent), parent, prior, saved)
                 if recheck_chain:
                     owner = storage.parent
                     while owner.name == 'repair':
