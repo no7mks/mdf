@@ -418,13 +418,13 @@ def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selec
             return dict(parent_sha256=snap['parent_sha256'], review_rechecks=snap['review_rechecks'],
                         review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'], material_refs=snap['material_refs'],
                         **({KEY: snap[KEY]} if KEY in snap else {}))
-        verify_parent(repo, Path(pred['last']), pred, base, data, proofs=frozen, frozen=frozen_snapshot, bindings=bindings)
-        if selected is not None:
-            selected.append(pred)
         start = pred['verification']['checked_head']
         extra = proofs_for_range(repo, start, base, data, proofs=proofs)
         used = proofs if proofs is not None else _merge_proofs(snap['material_proofs'], extra)
         used = _merge_proofs(used, pred['verification'].get('material_proofs'))
+        verify_parent(repo, Path(pred['last']), pred, base, data, proofs=used, frozen=frozen_snapshot, bindings=bindings)
+        if selected is not None:
+            selected.append(pred)
         return dict(parent_sha256=snap['parent_sha256'], review_rechecks=[],
                     review_rechecks_sha256=digest([]), material_proofs=used, **bindings)
     pointer = instance_pointer(repo, data)
