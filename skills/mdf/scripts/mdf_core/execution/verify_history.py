@@ -1,12 +1,17 @@
 """主链 branch 每次运行独立留存。仅作原始证据，不推进 clear 或替代最终复测。"""
 import sys
 from hashlib import file_digest
+from pathlib import Path
 from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from mdf_core.workspace.gitutil import git_common_dir
+from .coverage import valid_increment, matches
+from .reports import _collect
 from .run_logs import REPORTS, unique_dir
+from .verification import incremental_result_passed
 
 
 def begin(repo, report, head, clean):
@@ -46,7 +51,7 @@ def preserve(repo, run, result):
 def _save(repo, folder, fields, result):
     originals = {}
     for item in result['results']:
-        log = item.get('log')
+        log = item.get('log') or (item.get('report') or {}).get('path')
         if not log:
             continue
         directory = repo / log
@@ -67,15 +72,152 @@ def _save(repo, folder, fields, result):
     write_json(folder / 'run.json', dict(fields, sha256=digest(fields)))
     # 各入口均有独立运行目录。仅索引实跑失败，缺少原始结果不能反推通过。
     for item in result['results']:
-        if not item['passed'] and item.get('log'):
-            path = folder.parent / 'failures' / (digest(item['log']) + '.json')
+        log = item.get('log') or (item.get('report') or {}).get('path')
+        if not item['passed'] and log:
+            path = folder.parent / 'failures' / (digest([log, item.get('playbook')]) + '.json')
             write_json(path, dict(run=folder.name, sha256=digest(fields)))
+
+
+def _cases(files):
+    cases = {}
+    for path in files:
+        _collect(path, cases)
+    result = {}
+    for name, case in cases.items():
+        for test in case['tests']:
+            key = (name, test['name'])
+            if result.get(key, 'passed') == 'passed':
+                result[key] = test['result']
+    return result
+
+
+def _reused(key, evidence, log):
+    name, test = key
+    for row in evidence.get('reused', []):
+        if not isinstance(row, dict) or not row.get('reason') or row.get('report') != log:
+            continue
+        case = row.get('case')
+        if isinstance(case, str):
+            module, _, member = case.partition('::')
+            if member == test and (module == name or module.removesuffix('.py').replace('/', '.') == name):
+                return True
+    return False
+
+
+def _covered(repo, item, original, folder, archived, *, replay=False):
+    evidence = item['incremental']
+    entry = original['entry']
+    log = original.get('log') or original['report']['path']
+    runs = evidence.get('runs')
+    if not isinstance(runs, list) or not isinstance(evidence.get('reused', []), list):
+        return False
+    fresh = {}
+    for index, run in enumerate(runs):
+        if (not isinstance(run, dict) or not isinstance(run.get('command'), str) or not run['command'].strip()
+                or type(run.get('exit_code')) is not int or run['exit_code'] or run.get('passed') is False):
+            continue
+        if entry == 'build':
+            return bool(run.get('log') and run['log'] != log)
+        report = run.get('report')
+        if entry == 'lint':
+            return isinstance(report, dict) and report.get('all_passed') is True and run.get('log') != log
+        raw = report.get('path') if isinstance(report, dict) else report
+        if not isinstance(raw, str) or not raw or raw == log:
+            continue
+        source = repo / raw
+        if not source.is_relative_to(repo / REPORTS) or source.resolve() != source:
+            return False
+        dest = archived / str(index)
+        if not replay:
+            files = sorted(source.rglob('*.xml')) if source.is_dir() else [source]
+            dest.mkdir()
+            for n, path in enumerate(files):
+                if path.resolve() != path or path.suffix != '.xml' or not path.is_file():
+                    return False
+                copyfile(path, dest / f'{n}.xml')
+        files = sorted(dest.glob('*.xml'))
+        hashes = {}
+        for path in files:
+            if path.resolve() != path:
+                return False
+            with path.open('rb') as stream:
+                hashes[path.name] = file_digest(stream, 'sha256').hexdigest()
+        if replay:
+            if hashes != read_json(dest / 'hashes.json'):
+                return False
+        else:
+            write_json(dest / 'hashes.json', hashes)
+        results = _cases(files)
+        if not results or any(status != 'passed' for status in results.values()):
+            return False
+        fresh.update(results)
+    if not fresh:
+        return False
+    previous = _cases((folder / log).rglob('*.xml'))
+    if original.get('playbook'):
+        previous = {k: v for k, v in previous.items() if k[0] == original['playbook']}
+    return all(key in fresh or status == 'passed' and _reused(key, evidence, log) for key, status in previous.items())
+
+
+def _verified_increment(repo, delivery, item, index):
+    if not incremental_result_passed(item):
+        return False
+    ref = read_json(index)
+    folder = index.parent.parent / ref['run']
+    if folder.parent != index.parent.parent or folder.resolve() != folder:
+        return False
+    meta = read_json(folder / 'run.json')
+    checksum = meta.pop('sha256')
+    report = read_json(folder / 'verification-report.json')
+    if not (meta['identity'] == delivery and digest(meta) == checksum == ref['sha256'] and digest(report) == meta['report_sha256']):
+        return False
+    original = item['incremental']['original']
+    if not any(digest(original) == digest(row) for row in report['results']) or original['passed'] is not False or original['id'] != item['id']:
+        return False
+    for key in ('log', 'exit_code', 'report', 'error', 'details'):
+        if original.get(key) != item.get(key):
+            return False
+    targets = original.get('coverage_targets')
+    if targets and not (matches(item.get('coverage'), targets) and valid_increment(item, targets)):
+        return False
+    for name, expected in meta['originals'].items():
+        if name.startswith((original.get('log') or original['report']['path']) + '/'):
+            with (folder / name).open('rb') as stream:
+                if file_digest(stream, 'sha256').hexdigest() != expected:
+                    return False
+    # 首次核对时保全选测 JUnit，重试和历史回放不依赖会过期的 runner 目录。
+    saved = folder / ('incremental-' + digest(item))
+    if saved.exists():
+        return _covered(repo, item, original, folder, saved, replay=True)
+    with TemporaryDirectory(dir=folder) as temp:
+        stage = Path(temp)
+        if not _covered(repo, item, original, folder, stage):
+            return False
+        stage.replace(saved)
+    return True
 
 
 def contradicts_failure(repo, delivery, report):
     root = git_common_dir(repo) / 'mdf/verify-runs' / digest(delivery) / 'failures'
     for item in report.get('results', []):
-        if isinstance(item, dict) and item.get('log') and (item.get('passed') or report.get('all_passed')):
-            if (root / (digest(item['log']) + '.json')).is_file():
-                return True
+        if not isinstance(item, dict) or not (item.get('passed') or report.get('all_passed')):
+            continue
+        seen = set()
+        for source in (item, item.get('details')):
+            if not isinstance(source, dict):
+                continue
+            native = source.get('report')
+            refs = (source.get('log'), native.get('path') if isinstance(native, dict) else None)
+            for log in refs:
+                if not isinstance(log, str) or not log or log in seen:
+                    continue
+                seen.add(log)
+                index = root / (digest([log, item.get('playbook')]) + '.json')
+                if not index.is_file():
+                    continue
+                try:
+                    if not _verified_increment(repo, delivery, item, index):
+                        return True
+                except (KeyError, TypeError, ValueError, OSError, MDFError):
+                    return True
     return False

@@ -371,8 +371,12 @@ def _record_branch(repo, branch, kind, slug, raw) -> None:
             "pending 的分支或 suite 与当前交付不一致",
             code="invalid_playbook_report",
         )
+    from . import verify_history
+    run = verify_history.begin(repo, evidence, state["head"], git_is_clean(repo))
     results = state["results"] + record_playbooks(repo, report_dir, state)
-    _finish_branch(evidence, _branch_result(repo, branch, kind, results))
+    result = _branch_result(repo, branch, kind, results)
+    verify_history.preserve(repo, run, result)
+    _finish_branch(evidence, result)
 
 
 def record_completed_playbook_clear(repo, report, report_paths):

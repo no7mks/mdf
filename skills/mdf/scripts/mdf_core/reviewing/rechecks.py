@@ -88,19 +88,6 @@ def check_ignored(path, configs, supplemental, *, left, head, commit=None):
              next_action='保全现场，核对本窗补审绑定或回原审查入口')
 
 
-def check_failure_source(repo, data, path, row, left, head, tip):
-    import json
-    from mdf_core.execution.verify_history import contradicts_failure
-    from .materials import blob_bytes
-    try:
-        report = json.loads(blob_bytes(repo, row['after']))
-    except (ValueError, UnicodeError):
-        return
-    if isinstance(report, dict) and isinstance(report.get('results'), list) and contradicts_failure(repo, identity(repo, data), report):
-        fail('失败原件不能记作通过', left=left, head=head, commit=tip, path=path, reason='failed_run',
-             next_action='从原 Verify 失败日志补测并保留真实结果')
-
-
 def window_rows(repo, left, head, data, supplemental=()):
     from .prepare import rule_changes
     rows = []
@@ -120,8 +107,6 @@ def window_rows(repo, left, head, data, supplemental=()):
         for path in sorted(items):
             row = items[path]
             if proven_material(repo, base, tip, path, row, data, left, head):
-                if path.endswith('/verification-report.json') and row['new'] != '000000':
-                    check_failure_source(repo, data, path, row, left, head, tip)
                 continue
             check_ignored(path, configs, supplemental, left=left, head=head, commit=tip)
             if row['binary'] or {row['old'], row['new']} - {'000000', '100644', '100755'}:
