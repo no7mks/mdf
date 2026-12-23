@@ -114,7 +114,33 @@ def check_open(repo, layer, record, hub):
         require(not (run and Path(run).is_relative_to(layer)) and str(repo) not in task.get('write_set', []), '须先结清在途任务')
 
 
-def prepare_source(repo, layer, ctx, record, saved):
+def recover_boundary(repo, hub, folder, record, batch):
+    from mdf_core.hub.operations import result
+    from mdf_core.hub.review_gate import check_submit_review, input_stamp
+    from .local_context import write
+    if not batch or len(batch[1]) != 1 or (folder / 'reports/boundary.json').exists():
+        return False
+    matches = [task for task in hub['history'].values()
+               if task.get('kind') == 'code-review-boundary' and task.get('outcome') == 'accepted'
+               and task['review_dir'] == str(folder) and task['plan_sha256'] == record['plan_sha256']
+               and task['instance'] == record['delivery']['instance'] and task['snapshot'] == record['snapshot_digest']
+               and task['review_input_sha256'] == input_stamp(batch[0])]
+    if not matches:
+        return False
+    task = max(matches, key=lambda t: t['finished'])
+    root = store.hub_root(repo)
+    receipt = store.receipt(root, task['task_id'], task['attempt'])
+    require(read_json(receipt) == task, f'须恢复原 Hub 验收记录 {receipt}')
+    row = result(root, task)
+    check_submit_review(root, task, row)
+    # 变更后的累计范围仍须独立判断。只有带发现或旧项的原交卷须先接续原段裁定。
+    if not row.get('findings') and not row.get('previous_findings'):
+        return False
+    write(folder / 'reports/boundary.json', row)
+    return True
+
+
+def prepare_source(repo, layer, ctx, record, saved, hub):
     from .local_context import prepare_run, verify_prepared
     from .rechecks import window_rows
     from .prepare import delivery_of
@@ -136,9 +162,14 @@ def prepare_source(repo, layer, ctx, record, saved):
             from .local_context import boundary_input
             from .superseded import partial_boundary
             active = Path(result['run_dir'])
-            child, _ = scan(repo, layer, old_ctx, old, target=active)
+            child, child_record = scan(repo, layer, old_ctx, old, target=active)
             _, batch = boundary_input(repo, active, child)
-            partial_boundary(child, active, batch, set())
+            if recover_boundary(repo, hub, active, child_record, batch):
+                result = scan(repo, layer, old_ctx, old, finalize=True)
+                if result and result['action'] == 'repair':
+                    return None
+            else:
+                partial_boundary(child, active, batch, set())
         seals = scan(repo, layer, old_ctx, old, prefix_only=True)[0]
     elif verdicts.revisions(layer):
         _, report = verify_prepared(repo, layer, old_ctx, old, historical=True)
@@ -167,7 +198,7 @@ def extend(repo, layer, request, ctx, record):
             journal.unlink()
             return fresh, rebuilt, None
         if saved:
-            ref = prepare_source(repo, layer, fresh, rebuilt, saved)
+            ref = prepare_source(repo, layer, fresh, rebuilt, saved, hub)
             if ref is None:
                 return ctx, saved, status(layer, saved, 'repair')
         else:
