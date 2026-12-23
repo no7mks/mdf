@@ -7,11 +7,11 @@ def without_gates(python_exe, tmp_path):
     owner, root, _ = setup_delivery(python_exe, tmp_path)
     shutil.rmtree(root / "gates")
     path = root / "objectives.md"
-    path.write_text(path.read_text() + (
-        "\n- [x] design\n\n设计已确认。\n\n"
+    path.write_text(path.read_text().replace("- [ ] design\n", (
+        "- [x] design\n\n设计已确认。\n\n"
         "- [ ] write-tests\n\n测试负责验收。\n\n"
         "- [ ] implement\n\n实现负责交付。\n"
-    ))
+    )))
     commit(owner)
     design = git(owner, "rev-parse", "HEAD").stdout.strip()
     qa, dev = sync_roles(python_exe, owner)
