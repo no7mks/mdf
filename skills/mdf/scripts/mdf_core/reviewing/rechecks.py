@@ -309,7 +309,6 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         initial = read_json(Path(link['root']) / 'plan.json')
         require(initial['left'] == link['left'] and initial['head'] == link['head']
                 and initial['plan_sha256'] == link['plan_sha256'], 'Recheck 根端点不符')
-        reviewed_gap(repo, cursor_head, link['left'], data, proofs=proofs, frozen=initial['plan'])
         root, last = Path(link['root']), Path(link['last'])
         marker = read_json(root / 'recheck.json')
         require(isinstance(link.get('verify_sources'), dict), 'Recheck 验证来源缺失')
@@ -319,6 +318,7 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
         with verify_sources(repo, link['identity'], link['verify_sources']):
+            reviewed_gap(repo, cursor_head, link['left'], data, proofs=proofs, frozen=initial['plan'])
             record, report = rebuild(repo, last, data, initial, checksum)
             require_pass(report)
             require(record['plan'].get('purpose') == 'verify_recheck' or is_recheck(record), '普通 against 包不得追认为 Recheck')
