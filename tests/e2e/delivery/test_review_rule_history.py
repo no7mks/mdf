@@ -342,15 +342,28 @@ def test_shared_role(python_exe, tmp_path, raw):
         assert payload(record(exe, repo, full))['result']['recorded']
     root, _ = dispatch(exe, repo, full)
     payload(packet(exe, repo, root, '--stage', 'recheck'))
+    left = sha(repo)
     rule.write_text('# 新要求\n')
     commit(repo)
     nxt = root / 'next'
+    # 兼任测试或实现也不能把规则变化当作普通代码补审。
+    blocked = error_of(packet(exe, repo, nxt, '--verify-recheck', '--single-incremental', '--against', left))
+    assert blocked['error'] == 'invalid_review_report'
+    assert blocked['details']['reason'] == 'rules' and blocked['details']['path'] == raw
+    assert not nxt.exists()
     payload(packet(exe, repo, nxt, '--force'))
     plan = read(nxt / 'plan.json')['plan']
+    shard = read(nxt / 'shard-r1.json')
+    change, = plan['rule_diffs']
+    assert shard['rule_diffs'] == [change]
+    assert change['stage'] == 'design' and change['left'] == left and change['head'] == sha(repo)
+    assert change['before']['path'] == change['after']['path'] == raw
+    assert change['before']['content'] == '# 原规则\n' and change['after']['content'] == '# 新要求\n'
     if raw.startswith('docs/'):
         assert raw in plan['contract_changes'] and plan['boundaries']
+        assert any(edge['kind'] == 'contract_change' and edge['contract'] == raw for edge in plan['boundaries'])
     else:
-        assert raw in read(nxt / 'shard-r1.json')['paths']
+        assert raw in shard['paths']
     finish(exe, repo, nxt)
     assert payload(record(exe, repo, nxt))['result']['recorded']
 
