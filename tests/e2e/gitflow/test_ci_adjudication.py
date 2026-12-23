@@ -8,9 +8,9 @@ import pytest
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.context import context, replay
 from mdf_core.reviewing.report import validate
-from support_delivery import commit
+from support_delivery import commit, local_repo
 from support_review import passing
-from test_ci_review import ready_context
+from test_ci_review import feature_context, ready_context
 from test_sharded_ci import accept, finding, load
 
 
@@ -71,8 +71,8 @@ def test_ci_defer_escalate_and_history(python_exe, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('priority', [0, 1, 2, 3])
-def test_checked_impact_and_pending_precedence(python_exe, tmp_path, monkeypatch, priority):
-    _, repo, base = ready_context(python_exe, tmp_path, monkeypatch)
+def test_checked_impact_and_pending_precedence(python_exe, tmp_path, priority):
+    _, base = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     row = passing(base)
     item = dict(finding('r1-r1-f1', 'src/service.py'), priority=priority)
     row['reviewers'][0]['findings'] = [item]
@@ -85,9 +85,14 @@ def test_checked_impact_and_pending_precedence(python_exe, tmp_path, monkeypatch
     extra = dict(item, id='r1-r1-f2', priority=3)
     row['reviewers'][0]['findings'].append(extra)
     row['adjudications'].append(dict(accept(extra), disposition='follow_up', needs_reproduction=True))
-    with pytest.raises(MDFError):
+    before = deepcopy((base, row))
+    with pytest.raises(MDFError) as error:
         validate(base, row)
-    assert validate(base, dict(row, decision='needs-review'))['valid']
+    assert error.value.code == 'invalid_review_report'
+    assert str(error.value) == '$ 裁定不一致，复开或未决项不得放行，应为 needs-review'
+    assert (base, row) == before
+    checked = validate(base, dict(row, decision='needs-review'))
+    assert checked['valid'] and checked['decision'] == 'needs-review'
 
 
 def test_ci_wrong_closure_is_comment_then_rerun(python_exe, tmp_path, monkeypatch):
