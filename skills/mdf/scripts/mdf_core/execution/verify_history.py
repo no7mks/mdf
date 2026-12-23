@@ -1,5 +1,7 @@
 """主链 branch 每次运行独立留存。仅作原始证据，不推进 clear 或替代最终复测。"""
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copyfile
@@ -12,6 +14,40 @@ from .coverage import valid_increment, matches
 from .reports import _collect
 from .run_logs import REPORTS, unique_dir
 from .verification import incremental_result_passed
+
+
+_sources = ContextVar('verify_sources', default=None)
+
+
+def _fingerprint(path):
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f'原件路径不符 {path}')
+    with path.open('rb') as stream:
+        return file_digest(stream, 'sha256').hexdigest()
+
+
+def _check_files(root, files):
+    for name, expected in files.items():
+        path = root / name
+        try:
+            if Path(name).is_absolute() or '..' in Path(name).parts or not path.is_relative_to(root) or _fingerprint(path) != expected:
+                raise ValueError(name)
+        except (ValueError, OSError) as exc:
+            raise MDFError(f'恢复原件 {path}，按原请求重验', code='invalid_review_report',
+                           details=dict(reason='failure_source', missing_receipt=str(path))) from exc
+
+
+@contextmanager
+def verify_sources(repo, delivery, frozen=None):
+    root = git_common_dir(repo) / 'mdf/verify-runs' / digest(delivery)
+    files = {}
+    if frozen is not None:
+        _check_files(root, frozen)
+    token = _sources.set((files, frozen))
+    try:
+        yield files
+    finally:
+        _sources.reset(token)
 
 
 def begin(repo, report, head, clean):
@@ -117,37 +153,41 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
         if (not isinstance(run, dict) or not isinstance(run.get('command'), str) or not run['command'].strip()
                 or type(run.get('exit_code')) is not int or 'timeout_seconds' in run or 'timeout_seconds' in (run.get('details') or {})):
             return False
-        if entry == 'build':
-            return bool(run.get('log') and run['log'] != log)
         report = run.get('report')
-        if entry == 'lint':
-            return isinstance(report, dict) and report.get('all_passed') is True and run.get('log') != log
-        raw = report.get('path') if isinstance(report, dict) else report
+        command = entry in ('build', 'lint')
+        raw = run.get('log') if command else report.get('path') if isinstance(report, dict) else report
         if not isinstance(raw, str) or not raw or raw == log:
             return False
         source = repo / raw
-        if not source.is_relative_to(repo / REPORTS) or source.resolve() != source:
+        if not source.is_relative_to(repo / REPORTS) or not replay and source.resolve() != source:
             return False
         dest = archived / str(index)
         if not replay:
-            files = sorted(source.rglob('*.xml')) if source.is_dir() else [source]
             dest.mkdir()
+            if command:
+                files = [source / 'stdout.log', source / 'stderr.log']
+                if entry == 'lint':
+                    files.append(source / 'summary.json')
+            else:
+                files = sorted(source.rglob('*.xml')) if source.is_dir() else [source]
             for n, path in enumerate(files):
-                if path.resolve() != path or path.suffix != '.xml' or not path.is_file():
+                if path.resolve() != path or not path.is_file() or not command and path.suffix != '.xml':
                     return False
-                copyfile(path, dest / f'{n}.xml')
-        files = sorted(dest.glob('*.xml'))
-        hashes = {}
-        for path in files:
-            if path.resolve() != path:
-                return False
-            with path.open('rb') as stream:
-                hashes[path.name] = file_digest(stream, 'sha256').hexdigest()
+                copyfile(path, dest / (path.name if command else f'{n}.xml'))
+        files = sorted(p for p in dest.iterdir() if p.name != 'hashes.json')
+        hashes = {p.name: _fingerprint(p) for p in files}
         if replay:
             if hashes != read_json(dest / 'hashes.json'):
                 return False
         else:
             write_json(dest / 'hashes.json', hashes)
+        if command:
+            passed = run['exit_code'] == 0 and run.get('passed') is not False
+            if entry == 'lint':
+                summary = read_json(dest / 'summary.json')
+                passed = passed and summary == report and summary.get('all_passed') is True and summary.get('structure_passed') is True
+            fresh[entry] = passed
+            continue
         results = _cases(files)
         failed = any(status != 'passed' for status in results.values())
         if not results or (not failed and (run['exit_code'] != 0 or run.get('passed') is False)):
@@ -157,6 +197,8 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
             fresh[key] = status == 'passed' and (not failed or _reused(key, evidence, raw))
     if not fresh or not all(fresh.values()):
         return False
+    if entry in ('build', 'lint'):
+        return True
     previous = _cases((folder / log).rglob('*.xml'))
     if original.get('playbook'):
         previous = {k: v for k, v in previous.items() if k[0] == original['playbook']}
@@ -178,9 +220,8 @@ def _failure(index, delivery, log, playbook):
     for name, expected in meta['originals'].items():
         if name.startswith(log + '/'):
             path = folder / name
-            with path.open('rb') as stream:
-                if path.resolve() != path or file_digest(stream, 'sha256').hexdigest() != expected:
-                    raise ValueError(f'原件不符 {path}')
+            if _fingerprint(path) != expected:
+                raise ValueError(f'原件不符 {path}')
     return original, folder
 
 
@@ -200,6 +241,8 @@ def _verified_increment(repo, item, original, folder):
     saved = folder / ('incremental-' + digest(item))
     if saved.exists():
         return _covered(repo, item, original, folder, saved, replay=True)
+    if _sources.get() and _sources.get()[1] is not None:
+        return False
     with TemporaryDirectory(dir=folder) as temp:
         stage = Path(temp)
         if not _covered(repo, item, original, folder, stage):
@@ -226,6 +269,9 @@ def contradicts_failure(repo, delivery, report):
                 index = root / (digest([log, item.get('playbook')]) + '.json')
                 if not index.is_file():
                     continue
+                capture = _sources.get()
+                if capture and capture[1] is not None and index.relative_to(root.parent).as_posix() not in capture[1]:
+                    continue
                 try:
                     original, folder = _failure(index, delivery, log, item.get('playbook'))
                 except (KeyError, TypeError, ValueError, OSError, MDFError) as exc:
@@ -233,6 +279,11 @@ def contradicts_failure(repo, delivery, report):
                 try:
                     if not _verified_increment(repo, item, original, folder):
                         return True
+                    if capture:
+                        saved = folder / ('incremental-' + digest(item))
+                        paths = [index, folder / 'run.json', folder / 'verification-report.json',
+                                 *(p for p in saved.rglob('*') if p.is_file())]
+                        capture[0].update({p.relative_to(root.parent).as_posix(): _fingerprint(p) for p in paths})
                 except (KeyError, TypeError, ValueError, OSError, MDFError):
                     return True
     return False
