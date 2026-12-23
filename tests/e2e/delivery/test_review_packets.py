@@ -622,7 +622,7 @@ def test_record_rechecks_packet_inputs_before_child(python_exe, tmp_path, monkey
     import os
     import measure_code
     from mdf_core.reviewing import local_context, prompts
-    from test_review_rule_history import files
+    from review.test_review_rule_history import files
 
     repo, run, child = repair_chain(python_exe, tmp_path, 1, with_boundary=True)
     original = files(run)

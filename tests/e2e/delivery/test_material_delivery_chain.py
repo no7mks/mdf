@@ -10,7 +10,7 @@ from support_github_flow import github_flow_repo
 from test_review_delivery_materials import fact_approval
 from test_review_integration import complete, finish_pages
 from test_review_recheck import finish, packet, read, save, sha
-from test_review_segments import advance, complete_root, dispatch
+from review.test_review_segments import advance, complete_root, dispatch
 
 
 def incremental(exe, repo, previous, command, tmp):

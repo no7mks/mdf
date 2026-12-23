@@ -10,7 +10,7 @@ from support_delivery import commit
 from test_incremental_plan import started, lib_module
 from test_review_recheck import (answer, boundary, fact_branch, finish, hub_round, integrate, packet, pointer, prepare_materials,
                                  read, record, reviewed, save, sha)
-from test_review_recheck_blockers import advance_target, chain_file, complete_merge
+from .test_review_recheck_blockers import advance_target, chain_file, complete_merge
 
 
 def dispatch(exe, repo, root, left):

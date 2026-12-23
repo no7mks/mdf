@@ -14,7 +14,7 @@ from support_github_flow import error_of
 from test_review_integration import incoming
 from test_review_recheck import (fact_branch, finish, integrate, packet, pointer, prepare_materials, read,
                                  recheck, record, reviewed, save, sha)
-from test_review_recheck_blockers import advance_target, chain_file, complete_merge, merge_ready
+from .test_review_recheck_blockers import advance_target, chain_file, complete_merge, merge_ready
 
 
 def arm_catchup(ledger):

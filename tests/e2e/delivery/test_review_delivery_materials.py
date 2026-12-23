@@ -130,7 +130,7 @@ def test_real_feature_fact_bug_prp_then_target(python_exe, tmp_path):
     from mdf_core.reviewing.materials import proof_path
     from mdf_core.lifecycle.delivery_state import locate
     from test_review_recheck import recheck, prepare_materials, integrate
-    from test_review_recheck_blockers import advance_target, complete_merge
+    from review.test_review_recheck_blockers import advance_target, complete_merge
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
     initial = sha(repo)

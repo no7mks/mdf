@@ -546,7 +546,7 @@ def test_old_items_override_catchup_skip(python_exe, tmp_path):
 
 
 def test_previous_binding_and_pending_drift(python_exe, tmp_path, monkeypatch):
-    from test_review_reentry import catchup_repo, sync
+    from .test_review_reentry import catchup_repo, sync
     exe = python_exe
     repo, full, _, peer = catchup_repo(exe, tmp_path)
     first = full / 'next'

@@ -18,7 +18,7 @@ from support_github_flow import error_of
 from test_incremental_plan import started
 from test_review_integration import consolidate, incoming, integrate, prepare, respond, verify
 from test_review_recheck import answer, boundary, finish, packet, read, record, reviewed, save, sha
-from test_review_recheck_blockers import _large_findings
+from .test_review_recheck_blockers import _large_findings
 
 A, B, C = 'src/own.py', 'src/consumer.py', 'src/other.py'
 PROBE = 'from src.own import publish; assert not publish(False); assert publish(True)'

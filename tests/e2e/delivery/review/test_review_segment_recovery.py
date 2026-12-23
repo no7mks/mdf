@@ -8,7 +8,7 @@ from support_delivery import commit
 from support_github_flow import error_of
 from test_incremental_plan import lib_module, started
 from test_review_recheck import answer, boundary, finish, packet, read, reviewed, save, sha
-from test_review_segments import advance, complete_root, dispatch
+from .test_review_segments import advance, complete_root, dispatch
 
 
 @pytest.mark.parametrize('late', [True, False])
@@ -359,7 +359,7 @@ def test_recheck_correction_needs_latest_adjudication_and_restores_sealed_shard(
 
 def test_rule_switch_preserves_repeated_hint_and_real_repair_depth(python_exe, tmp_path):
     from support_review import adjudicate
-    from test_review_rule_history import with_rules
+    from .test_review_rule_history import with_rules
     from mdf_core.reviewing.recovery import archived_parent
     exe = python_exe
     repo, _, full, rule = with_rules(exe, tmp_path, ['code-review'], './.agents/review.md')
@@ -418,7 +418,7 @@ def test_rule_switch_preserves_repeated_hint_and_real_repair_depth(python_exe, t
 
 def test_same_work_restage_and_two_checks_with_mode_evidence(python_exe, tmp_path):
     from mdf_test_support import git
-    from test_review_recovery import old_receipts, root as prepare_root, supplement, recover
+    from .test_review_recovery import old_receipts, root as prepare_root, supplement, recover
     exe = python_exe
     repo, root = prepare_root(exe, tmp_path, 'verify')
     parent = sha(repo)
@@ -470,7 +470,7 @@ def test_extend_complete_pages_before_summary_then_record(python_exe, tmp_path, 
     from mdf_core.reviewing import rechecks
     from support_review import adjudicate
     from test_review_recheck import record, pointer
-    from test_review_recheck_blockers import _fill_pages, _large_findings, chain_file
+    from .test_review_recheck_blockers import _fill_pages, _large_findings, chain_file
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
     origin = pointer(repo, ledger)

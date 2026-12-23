@@ -16,7 +16,7 @@ from support_delivery import commit
 from support_github_flow import error_of
 from support_hub import hub, ids, invoke, report
 from test_review_recheck import answer, finish, packet, read, record, reviewed, save, sha
-from test_review_rule_history import dispatch, files, sign, with_rules
+from .test_review_rule_history import dispatch, files, sign, with_rules
 
 
 @pytest.mark.parametrize('conflict', [False, True])
