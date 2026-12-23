@@ -112,12 +112,12 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None):
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None, storage=None):
     if saved and 'segment' in saved['plan']:
         from .segments import resume
         require(root.parent.name == 'segments', '段目录不符')
         return resume(repo, root.parent.parent, target=root)
-    layer = _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix)
+    layer = _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix, storage)
     pending = []
     prepared = next(layer)
     while prepared is None:
@@ -140,9 +140,10 @@ def saved_layer(root):
     return saved
 
 
-def _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix):
+def _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix, storage=None):
     # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
     original = original or root
+    storage = storage or root
     checked = prefix.setdefault(root, {}) if prefix is not None and historical else None
     stamp = saved['snapshot_digest'] if historical else snapshot(repo)
     anchor = None
@@ -235,7 +236,13 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                 left = request['against'] or base
                 require(left and (parent['head'] == left or closing_only(repo, parent['head'], left)), '历史报告未覆盖本轮左端点')
             extra.update(previous=prior, prior_plan=parent['plan'])
-        ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
+        options = dict(request)
+        ref = options.pop('extension', None)
+        if ref:
+            from .extensions import bind_source
+            require(request.get('purpose') == 'verify_recheck', '仅专用 Recheck 可延伸')
+            failures = bind_source(repo, original, storage, request, extra, saved)
+        ctx = local(repo, **options, **extra, ref=saved['head'] if historical else None,
                     anchor=anchor, bound_plan=saved['plan'] if saved else None,
                     prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None,
                     planned=checked,
@@ -272,6 +279,16 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
             if 'replaced' in anchor:
                 plan['superseded_sha256'] = anchor['replaced']['evidence_sha256']
             plan['plan_sha256'] = digest(plan)
+        if ref:
+            from .extensions import carry_edges
+            plan = ctx['review_plan']
+            plan.pop('plan_sha256')
+            plan['source_sha256'] = digest(ref)
+            if plan['mode'] == 'segmented':
+                ctx['carried_edges'] = failures
+            else:
+                carry_edges(plan, failures)
+            plan['plan_sha256'] = digest(plan)
     ctx['snapshot_digest'] = stamp
     plan = ctx['review_plan']
     if not context_file:
@@ -299,6 +316,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
         record['container_plan_sha256'] = digest(record)
     if saved:
         require(record == saved, f'{root} 审查计划或快照漂移，轮次 {plan["round_number"]}，规则 {plan["rules_sha256"]}')
+        root = storage
         if plan['dirty']:
             packet_files.dirty_layers(repo, root, ctx)
         ctx['packets'] = {}
@@ -675,8 +693,18 @@ def command_packet(args):
         locked = not path and (root.name in ('next', 'repair') or request['frozen'] is not None)
         with finish_lock(repo) if locked else nullcontext():
             pending = attempt.active(repo, delivery_of(repo)) if request['frozen'] is not None else None
+            if locked and request['single'] and request['against'] and not pending:
+                from .extensions import resume_request
+                request = resume_request(root, request, sha(repo, 'HEAD'))
             ctx, record = prepare_run(repo, root, request, path)
-            if record['plan']['mode'] == 'segmented':
+            stop = None
+            if is_recheck(record):
+                from .extensions import extend
+                ctx, record, stop = extend(repo, root, request, ctx, record)
+            if stop:
+                result['recheck'] = stop
+                files = []
+            elif record['plan']['mode'] == 'segmented':
                 from .segments import dispatch
                 result['recheck'] = dispatch(repo, root, ctx, record)
                 files = []

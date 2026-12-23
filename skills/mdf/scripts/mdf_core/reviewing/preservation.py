@@ -53,7 +53,7 @@ def collect(repo, source, original, prior):
         saved = read_json(folder / 'plan.json')
         require(not saved.get('review_snapshot') and not saved.get('integration_repair')
                 and not saved['context_file'] and not saved['dirty'], f'不能移动在途绑定 {folder}')
-        ctx, record = prepare_run(repo, folder, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent)
+        ctx, record = prepare_run(repo, original, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent, storage=folder)
         if folder != source:
             validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
         plans.append(saved['plan_sha256'])

@@ -65,7 +65,7 @@ def owner(layer):
 def current(repo, layer, record):
     from .prepare import delivery_of
     protect_write(layer)
-    require(owner(layer).name == 'next' and segmented(record), '只接受已登记的分段层')
+    require(owner(layer).name == 'next' and record['plan'].get('purpose') == 'verify_recheck', '只接受已登记的分段层')
     from .history import instance_pointer
     from .rechecks import last_parent
     data = delivery_of(repo)
@@ -79,12 +79,12 @@ def current(repo, layer, record):
 
 
 def stable_parent(record, ctx):
-    request = {k: v for k, v in record['request'].items() if k != 'head'}
+    request = {k: v for k, v in record['request'].items() if k not in ('head', 'extension')}
     parent = ctx.get('repair_parent') or record['parent']
-    return digest([record['delivery'], request, record['left'], parent, ctx['previous_report']])
+    return digest([record['delivery'], request, record['left'], parent])
 
 
-def prepare_step(repo, layer, outer, step, previous, prior, predecessor, parent_key):
+def prepare_step(repo, layer, outer, step, previous, prior, predecessor, parent_key, failures):
     from .prepare import local, delivery_of
     from .local_context import shard_packet
     data = delivery_of(repo)
@@ -96,6 +96,9 @@ def prepare_step(repo, layer, outer, step, previous, prior, predecessor, parent_
     ctx = local(repo, **request, ref=step['commit'], previous=previous, prior_plan=prior, recovery=recovery)
     plan = ctx['review_plan']
     plan.pop('plan_sha256')
+    if failures:
+        from .extensions import carry_edges
+        carry_edges(plan, failures)
     plan['segment'] = dict(parent_layer_sha256=parent_key, index=i, left=step['parent'], head=step['commit'],
                            step_sha256=digest(step), previous_seal_sha256=predecessor, authorization_sha256=digest(recovery or request))
     plan['plan_sha256'] = digest(plan)
@@ -133,6 +136,12 @@ def publish(folder, body, ctx, record, archived=None):
                         row = take_receipt(read_json(path), ctx['packets'][key])
                         validate_slot(ctx, slot, row)
                         copy2(path, stage / 'reports' / path.name)
+                # 已交的页或裁定仍属于原输入，未交的新义务只在新末段补齐。
+                if 'prior_segment' in ctx:
+                    for path in [*archived.glob('boundary-*.json'), *(archived / 'reports').glob('boundary*.json'),
+                                 archived / 'handoff.json', archived / verdicts.NAME]:
+                        if path.is_file():
+                            copy2(path, stage / path.relative_to(archived))
         stage.replace(folder)
 
 
@@ -193,7 +202,7 @@ def status(layer, record, action, i=None, folder=None):
                 total=len(record['plan']['recheck']['segments']), index=i, run_dir=str(folder) if folder else None, action=action)
 
 
-def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, prefix_only=False, observed=None):
+def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, prefix_only=False, observed=None, finalize=False):
     from .local_context import verify_prepared, validate_repair
     from .adjudication import closures
     from .cumulative import collect_coverage
@@ -208,7 +217,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
     predecessor = digest(ctx.get('repair_parent') or outer['parent'])
     seals, coverage, origins = [], {}, []
     summary = storage / 'segments.json'
-    writing = advance and not summary.exists()
+    writing = (advance or finalize) and not summary.exists()
     require(not (storage / 'plan.json').is_symlink() and read_json(storage / 'plan.json') == outer, '分段原计划漂移')
     require(not (storage / 'segments').is_symlink() and not summary.is_symlink() and not (storage / 'source.json').is_symlink(),
             '分段目录不得为 symlink')
@@ -216,26 +225,39 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
             and not (storage / 'reports').exists() and not (storage / verdicts.NAME).exists(), '整层不得伪造单包')
     source = storage / 'source.json'
     archive = None
-    if source.exists():
+    if 'source_sha256' in plan:
+        require(source.is_file() and digest(read_json(source)) == plan['source_sha256'], f'延伸来源缺失或漂移，恢复 {source}')
+    else:
+        require(not source.exists(), '多余来源')
+    if source.exists() and read_json(source)['segmented']:
         seals, coverage, origins, previous, prior, predecessor = replay_source(repo, layer, outer, source, observed)
         archive = source_path(layer, read_json(source)['layer_plan_sha256'])
     offset = len(seals)
     paths = storage / 'segments'
-    require(not paths.exists() or all(p.is_dir() and p.name in {str(i) for i in range(offset, len(steps))}
-                                      for p in paths.iterdir()), '分段目录额外或重复')
+    if paths.exists():
+        names = {p.name for p in paths.iterdir()}
+        require(offset + len(names) <= len(steps) and names == {str(i) for i in range(offset, offset + len(names))}, '段目录断开或重复')
     for step, body in zip(steps[len(seals):], ctx['bodies'][len(seals):]):
         i = step['index']
         folder = storage / 'segments' / str(i)
         seal = folder / 'seal.json'
+        if finalize and not folder.exists():
+            return None
         if prefix_only and not seal.exists():
             break
         require(not folder.is_symlink() and not any(p.is_symlink() for p in folder.rglob('*')), '分段原件不得为 symlink')
         child = record = None
         if step['review_required']:
-            child, record = prepare_step(repo, layer, outer, step, previous, prior, predecessor, parent_key)
+            failures = ctx.get('carried_edges') if not origins else None
+            child, record = prepare_step(repo, layer, outer, step, previous, prior, predecessor, parent_key, failures)
+        archived = archive / 'segments' / str(i) if i == offset and archive else None
+        if record:
+            child['segment_range'] = (repo, outer, step, last, coverage, origins)
+            if archived and archived.exists() and (any((archived / 'reports').glob('boundary*.json')) or (archived / verdicts.NAME).exists()):
+                from .extensions import inherit_pending
+                inherit_pending(child, archived, step)
         if not folder.exists() and writing:
             current(repo, layer, outer)
-            archived = archive / 'segments' / str(i) if i == offset and archive else None
             publish(folder, body, child, record, archived)
         verify_file(folder / 'changes.json', body, False, outer, step)
         active = writing and not seal.exists()
@@ -245,7 +267,6 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
             verify_file(seal, None, False, outer, step)
         if record:
             check_step(folder, child, record)
-            child['segment_range'] = (repo, outer, step, last, coverage, origins)
             if folder == target:
                 require(not seal.exists() and not summary.exists() and not (folder.parent / str(i + 1)).exists(), '段已封存或已有后继')
                 return child, record
@@ -256,7 +277,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
             _, report = verify_prepared(repo, folder, child, record, historical=True, aggregate=active, writing=active)
             if active:
                 if ((old_findings(report) or closures(record['plan'], report)) and not verdicts.revisions(folder)
-                        or report['decision'] == 'needs-review'):
+                        or report.get('decision') in (None, 'needs-review')):
                     return status(layer, outer, 'adjudicate', i, folder)
                 _, report = verify_prepared(repo, folder, child, record, historical=True)
             collect_coverage(child, folder, coverage, origins)
@@ -266,7 +287,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
         else:
             require({p.name for p in folder.iterdir()} <= {'changes.json', 'seal.json'}, '纯材料步不得派发')
         value = seal_step(folder, step, body, record, previous, predecessor)
-        if active:
+        if active and not finalize:
             current(repo, layer, outer)
         verify_file(seal, value, active, outer, step)
         predecessor = digest(value)
@@ -277,8 +298,9 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
         return seals, coverage, origins, previous, prior, predecessor
     require(target is None, '目标段未登记')
     verify_summary(summary, outer, seals, coverage, origins, previous, writing)
-    if advance:
-        current(repo, layer, outer)
+    if advance or finalize:
+        if not finalize:
+            current(repo, layer, outer)
         return status(layer, outer, 'accept' if previous['decision'] == 'pass' else 'repair')
     # repair 只使用末段实际入审范围，累计来源不授予写权。
     previous = dict(previous, terminal_boundaries=[e for e in prior['boundaries'] if 'cumulative' not in e],
@@ -320,7 +342,7 @@ def replay_source(repo, layer, outer, source, observed):
     require(inventory(archive) == ref['inventory'], f'{archive} 保全原件漂移，恢复原件和时间')
     saved = read_json(archive / 'plan.json')
     require(saved['container_plan_sha256'] == key, '来源层摘要不符')
-    ctx, old = prepare_run(repo, layer, saved['request'], saved=saved, historical=True)
+    ctx, old = prepare_run(repo, layer, saved['request'], saved=saved, historical=True, storage=archive)
     require(segmented(old), '来源须为已登记的分段层')
     steps = old['plan']['recheck']['segments']
     current_steps = outer['plan']['recheck']['segments']
@@ -341,74 +363,18 @@ def replay_source(repo, layer, outer, source, observed):
     return state
 
 
-def extend(repo, layer, ctx, record, saved, journal):
-    from mdf_core.hub.store import hub_root, transaction
-    from .preservation import inventory
-    from .local_context import prepare_run
-    require(segmented(saved) and not (layer / 'repair').exists() and not (layer / 'next').exists(), '仅可延伸未绑定的分段层')
-    from .recovery import journal as event_log, load
-    events = load(event_log(repo, record['delivery']))
-    require(not any(row.get('run') == str(layer) for row in events), '已有补审绑定，须从原层开 repair')
-    old_ctx, old = prepare_run(repo, layer, saved['request'], saved=saved, historical=True)
-    steps = old['plan']['recheck']['segments']
-    new = record['plan']['recheck']['segments']
-    require(stable_parent(old, old_ctx) == stable_parent(record, ctx) and len(new) > len(steps)
-            and new[:len(steps)] == steps and any(s['review_required'] for s in new[len(steps):])
-            and not old['plan'].get('recovery'), '原输入不同或仅材料尾段，请从原请求验收')
-    key = old['container_plan_sha256']
-    archive = source_path(layer, key)
-    require(not archive.exists() and not archive.is_symlink(), '来源层已存在')
-    before = inventory(layer)
-    state = scan(repo, layer, old_ctx, old, prefix_only=True)
-    if len(state[0]) < len(steps):
-        folder = layer / 'segments' / str(len(state[0]))
-        if folder.exists():
-            child, prior = scan(repo, layer, old_ctx, old, target=folder)
-            check_step(folder, child, prior)
-            if any(folder.glob('boundary-*.json')) or (folder / verdicts.NAME).exists():
-                from .local_context import boundary_input
-                _, batch = boundary_input(repo, folder, child)
-                packet_files.check_inputs(folder, batch)
-    if (layer / 'segments.json').exists():
-        verify_summary(layer / 'segments.json', old, *state[:4], False)
-    if len(state[0]) == len(steps):
-        verdicts.require_pass(state[3])
-    source = dict(layer_plan_sha256=key, inventory=before, seals=digest(state[0]))
-    with transaction(hub_root(repo)) as hub:
-        for task in [*hub['active'].values(), *hub['native'].values()]:
-            require(not str(task.get('review_dir', '')).startswith(str(layer) + '/') and str(repo) not in task.get('write_set', []),
-                    '须先结清在途任务')
-        current(repo, layer, record)
-        require(inventory(layer) == before, '保全期间原件漂移')
-        binding = dict(container=record['container_plan_sha256'], source=source)
-        verify_file(journal, binding, True, record, steps[0])
-        layer.rename(archive)
-
-
 @review_object_reads()
 def dispatch(repo, layer, ctx, record):
     from .local_context import write, validate_repair
     current(repo, layer, record)
     if 'repair_parent' in ctx:
         validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
-    journal = layer.parent / ('.' + layer.name + '-extension.json')
-    require(not journal.is_symlink() and not (layer / 'plan.json').is_symlink(), '派发路径不得为 symlink')
     if (layer / 'plan.json').exists():
-        saved = read_json(layer / 'plan.json')
-        if saved != record:
-            extend(repo, layer, ctx, record, saved, journal)
-    if not (layer / 'plan.json').exists():
+        require(read_json(layer / 'plan.json') == record, '原分段计划漂移')
+    else:
         require(not layer.exists() or not any(layer.iterdir()), '须从空目录派发')
         with TemporaryDirectory(dir=layer.parent) as temp:
             stage = Path(temp)
             write(stage / 'plan.json', record)
-            if journal.exists():
-                binding = read_json(journal)
-                require(binding['container'] == record['container_plan_sha256'], '请续办原线性延伸')
-                write(stage / 'source.json', binding['source'])
             stage.replace(layer)
-    if journal.exists():
-        require(read_json(journal) == dict(container=record['container_plan_sha256'], source=read_json(layer / 'source.json')),
-                '延伸请求不符')
-        journal.unlink()
     return scan(repo, layer, ctx, record, advance=True)
