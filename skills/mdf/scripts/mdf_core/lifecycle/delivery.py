@@ -10,6 +10,7 @@ from mdf_core.lifecycle.delivery_state import (
     read_json,
     require_design,
     require_finish,
+    roster_delivery,
     safe,
     write_json,
 )
@@ -160,23 +161,17 @@ def update_roster(repo, args):
     owner = owner_branch(repo, branch)
     if owner != branch:
         raise MDFError("仅 owner 可更新 roster", code="stage_branch")
-    try:
-        root, data = locate(repo)
-    except MDFError as exc:
-        if exc.code != "invalid_delivery":
-            raise
-        updated = apply_roster_patch(
-            read_roster_config(repo, owner), roster_patch(args),
-            locked_qa_dev=False,
-        )
-        write_roster_config(repo, owner, updated)
-        return updated
-    locked = (root / "gates" / "design.json").exists()
-    updated = apply_roster_patch(
-        data["roster"], roster_patch(args), locked_qa_dev=locked,
-    )
-    data["roster"] = updated
-    write_json(safe(repo, root / "delivery.json"), data)
+    root, data = roster_delivery(repo, owner)
+    current = data["roster"] if data else read_roster_config(repo, owner)
+    updated = apply_roster_patch(current, roster_patch(args))
+    if data:
+        if data["needs_design"] and any(updated[key] != current[key] for key in ("qa_strategy", "dev_strategy")):
+            from .objectives import design_item, parse_items, read_text
+            text = read_text(safe(repo, root / "objectives.md"))
+            if design_item(parse_items(text))["checked"]:
+                raise MDFError("design 后不能改 qa/dev strategy", code="roster_locked")
+        data["roster"] = updated
+        write_json(safe(repo, root / "delivery.json"), data)
     write_roster_config(repo, owner, updated)
     return updated
 

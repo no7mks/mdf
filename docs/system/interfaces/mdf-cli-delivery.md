@@ -40,6 +40,8 @@
   - 完整文件只读唯一的 `## 步骤` 区，止于下一个 H1 或 H2。顶格 `-` 或 `*` 后接 `[ ]`、`[x]` 或 `[X]`。
     名称区分大小写，允许一段完整全角括号尾注。保留原说明，只改勾符。
   - route 遇到空区、重复步骤或缺少适用的 design 时停止。CI 和合流人工基线分别读取固定提交中的清单。
+- 仅在 qa/dev strategy 改值且需要 design 时，roster 检查 owner 当前清单。勾选锁定，退勾解锁，同值、review 和 model 调整不受此锁限制。
+  - 只有工作区与 HEAD 均无本次账本时，才可仅更新冻结的分支配置。账本丢失、损坏或归属不明时停止。
 - design record 需要 `--policy-file <JSON>`，必须同时给出 `protected_paths` 与 named suite 列表 `suites`。
   - 例如 `{"protected_paths":["tests/"],"suites":["billing"]}`。
   - suite 名不得为 lint/build/quick/smoke/release/coverage/full。

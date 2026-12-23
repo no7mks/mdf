@@ -202,7 +202,7 @@ def add_named_roster_argument(parser):
     parser.add_argument("--roster", choices=tuple(NAMED_ROSTERS))
 
 
-def apply_roster_patch(current, patch, *, locked_qa_dev):
+def apply_roster_patch(current, patch):
     current = require_roster(current)
     if not patch:
         raise MDFError("未指定要更新的 roster 字段", code="invalid_roster")
@@ -210,11 +210,6 @@ def apply_roster_patch(current, patch, *, locked_qa_dev):
     if extra:
         raise MDFError("roster 更新只接受 strategy 与 models",
                        code="invalid_roster")
-    if locked_qa_dev:
-        for key in ("qa_strategy", "dev_strategy"):
-            if key in patch and patch[key] != current[key]:
-                raise MDFError("design 后不能改 qa/dev strategy",
-                               code="roster_locked")
     merged = dict(current)
     for key, value in patch.items():
         if key == "models":
