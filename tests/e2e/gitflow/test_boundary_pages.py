@@ -1,11 +1,12 @@
 """大 handoff 逐页独立调用，所有动态项在同一份 CI 回执中聚合。"""
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.reviewing.capacity import serialized, MAX_BOUNDARY_BYTES
+from mdf_core.reviewing.capacity import serialized, MAX_BOUNDARY_BYTES, MAX_OWNER_BYTES
 from support_delivery import commit, local_repo
 from support_review import passing, shard
 from test_ci_review import feature_context
@@ -79,6 +80,14 @@ def test_incomplete_shard_with_only_boundary_finding(python_exe, tmp_path, monke
 
 
 def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_path, monkeypatch):
+    reopened_pages(python_exe, tmp_path, monkeypatch, oversized=True)
+
+
+def test_reopened_boundary_findings_reach_owner(python_exe, tmp_path, monkeypatch):
+    reopened_pages(python_exe, tmp_path, monkeypatch, oversized=False)
+
+
+def reopened_pages(python_exe, tmp_path, monkeypatch, *, oversized):
     repo, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     runner = load('review')
     modules(repo, ['api', 'client'])
@@ -86,21 +95,25 @@ def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_
     first = runner.context(repo, initial['source'], 'HEAD', initial['policy_ref'])
     prior = passing(first)
     path = 'schemas/api.proto'
-    old = [dict(finding(f'r1-boundary-f{i}', path), impact='证据' * 12000) for i in (1, 2)]
+    old = [dict(finding(f'r1-boundary-f{i}', path), impact='证据' * (12000 if oversized else 9000)) for i in (1, 2)]
     prior['boundary_review']['findings'] = old
     prior.update(adjudications=list(map(accept, old)), decision='changes_requested')
     previous = tmp_path / 'previous.json'
     previous.write_text(json.dumps(prior))
     (repo / path).write_text('string id = 1;\n')
     commit(repo)
-    seen = []
+    seen, owners = [], []
 
     def invoke(repo, backend, prompt, body, schema, prefix):
         if 'slot' in body:
-            return shard(body['slot'], body['rules_sha256'])
+            row = shard(body['slot'], body['rules_sha256'])
+            if not oversized and row['slot_id'] == 'r1':
+                # 动态边的原文在压缩页保留，Owner 只需要 findings 和复核结论。
+                row['handoff_digest']['boundary_hints'] = [f'{path}:1 消费方 {i} ' + '核对字段兼容性' * 26 for i in range(30)]
+            return row
         if 'boundaries' in body:
             page = body['page_index']
-            assert body['total_pages'] == 2 and serialized(body) <= MAX_BOUNDARY_BYTES
+            assert body['total_pages'] == 2 and len(prompt.encode()) + serialized(body) <= MAX_BOUNDARY_BYTES
             assigned, = body['assigned_previous_findings']
             assert assigned['id'] == old[page - 1]['id']
             key = f'r2-boundary-f{page}'
@@ -113,7 +126,7 @@ def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_
             item = dict(id=assigned['id'], state='reopened' if page == 1 else 'resolved', evidence=path + ':1')
             return dict(id='boundary', rules_sha256=body['rules_sha256'], executed=True, independence_degraded=False,
                         checks=checks, previous_findings=[item], findings=findings, incomplete=[])
-        assert body['reopened'] == [old[0]['id']]
+        owners.append((prompt, body))
         return dict(decision='changes_requested', incomplete=[], closures=[], adjudications=list(map(accept, body['findings'])))
 
     monkeypatch.setattr(runner, 'invoke', invoke)
@@ -122,5 +135,24 @@ def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_
     assert runner.run(args) == 1
     assert seen == ['r2-boundary-f1', 'r2-boundary-f2']
     report = json.loads((args.output_dir / 'report.json').read_text())
-    assert [f['id'] for f in report['boundary_review']['findings']] == [old[0]['id'], *seen]
-    assert json.loads((args.output_dir / 'checked.json').read_text())['valid']
+    checked = json.loads((args.output_dir / 'checked.json').read_text())
+    boundary = report['boundary_review']
+    assert [(f['id'], f['state']) for f in boundary['previous_findings']] == [(old[0]['id'], 'reopened'), (old[1]['id'], 'resolved')]
+    ids = [old[0]['id'], *seen]
+    assert [f['id'] for f in boundary['findings']] == ids
+    assert [a['id'] for a in report['adjudications']] == ids
+    assert checked['valid'] and checked['decision'] == report['decision']
+    if oversized:
+        assert not owners and report['decision'] == 'needs-review'
+        reason, = report['incomplete']
+        match = re.fullmatch(r'Owner 载荷超限，需要 ([0-9]+) B，可用 ([0-9]+) B', reason)
+        assert match and int(match[1]) > MAX_OWNER_BYTES > int(match[2]) > 0
+        assert all(a['decision'] == 'needs-review' for a in report['adjudications'])
+    else:
+        (prompt, body), = owners
+        assert len(prompt.encode()) + serialized(body) <= MAX_OWNER_BYTES
+        assert body['reopened'] == [old[0]['id']]
+        assert [f['id'] for f in body['closing_findings']] == [old[1]['id']]
+        assert body['findings'] == boundary['findings']
+        assert report['adjudications'] == list(map(accept, body['findings']))
+        assert report['incomplete'] == [] and report['decision'] == 'changes_requested'
