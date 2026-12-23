@@ -33,17 +33,27 @@ def _visible(text):
         hidden = comment
         if comment or "<!--" in line:
             # 行内代码中的注释示例不开启跨行注释。
-            rest = line
-            while rest:
+            pos = 0
+            opening = None
+            while pos < len(line):
                 if comment:
-                    _, end, rest = rest.partition("-->")
-                    comment = not end
+                    end = line.find("-->", pos)
+                    if end < 0:
+                        break
+                    comment = False
+                    pos = end + 3
                 else:
-                    token = re.search(r"(`+).*?\1|<!--", rest)
+                    token = re.search(r"(`+).*?\1|<!--", line[pos:])
                     if not token:
                         break
-                    comment = token[0] == "<!--"
-                    rest = rest[token.end():]
+                    if token[0] == "<!--":
+                        comment = True
+                        opening = pos + token.start()
+                    pos += token.end()
+            if comment and opening is not None and line.startswith(("-", "*")):
+                # 注释里的字不能补齐名称或尾注。整行替换也须留下注释起点。
+                line = line[:opening]
+                offset = start + opening
         if not hidden:
             yield number, start, offset, line
 
