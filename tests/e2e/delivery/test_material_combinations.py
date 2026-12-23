@@ -133,3 +133,62 @@ def test_fact_retry_after_round_interruption(python_exe, tmp_path, monkeypatch, 
     assert fact_approval(exe, repo, tmp_path, base, 'README.md', 'user') == 'pass'
     assert len(read(series)['rounds']) == 2
     material_gap(repo, base, sha(repo), locate(repo)[1])
+
+
+@pytest.mark.parametrize('abandon', [False, True])
+def test_seal_finds_commit_not_pending_directory(python_exe, tmp_path, abandon):
+    from support_delivery import local_repo
+    from mdf_test_support import write_work_objectives
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(python_exe, 'start', '--repo', str(origin), '--kind', 'hotfix', '--name', 'fix-login',
+                            '--objectives-file', str(write_work_objectives(tmp_path))))['worktree'])
+    ledger, data = locate(repo)
+    root = directory(repo, data)
+    parent = sha(repo)
+    raw = (ledger / 'delivery.json').read_bytes()
+    payload(mdf(python_exe, 'delivery', 'resolve-version', '--repo', str(repo)))
+    if abandon:
+        (ledger / 'delivery.json').write_bytes(raw)
+        (ledger / 'fact-audit.md').write_text('未修改版本\n')
+    commit(repo)
+    args = ('delivery', 'seal-materials', '--repo', str(repo))
+    if abandon:
+        assert not payload(mdf(python_exe, *args))['result']['sealed']
+        return
+    pending = root / 'pending' / parent
+    backup = pending.rename(tmp_path / 'saved')
+    assert mdf(python_exe, *args).returncode and not (root / 'index.json').exists()
+    backup.rename(pending)
+    assert payload(mdf(python_exe, *args))['result']['sealed'][0]['head'] == sha(repo)
+
+
+@pytest.mark.parametrize('status', ['failure', 'skipped', 'wrong', 'duplicate', 'passed'])
+def test_bug_close_reads_reproduction_case(python_exe, tmp_path, status):
+    from mdf_test_support import BUG_NAME, write_release_objectives
+    from support_delivery import local_repo
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(python_exe, 'start', '--repo', str(origin), '--kind', 'release', '--version', '1.3.0',
+                            '--objectives-file', str(write_release_objectives(tmp_path))))['worktree'])
+    bug = repo / 'docs/bugs' / BUG_NAME
+    bug.write_text(bug.read_text().replace('status: open', 'status: fixed'))
+    (repo / 'src/timeout.py').write_text('TIMEOUT = 2\n')
+    commit(repo)
+    before = bug.read_bytes()
+    ledger = repo / 'changes/unreleased/1.3.0/bug-close.md'
+    ledger.write_text('# bug-CD34\n\n验证超时上限。\n')
+    xml = tmp_path / 'test.xml'
+    case = 'other' if status == 'wrong' else 'timeout'
+    inner = f'<{status}/>' if status in ('failure', 'skipped') else ''
+    row = f'<testcase name="{case}" classname="service">{inner}</testcase>'
+    xml.write_text('<testsuite>' + row * (2 if status == 'duplicate' else 1) + '</testsuite>')
+    save(tmp_path / 'result', dict(id='bug-CD34', command='pytest', exit_code=0, case='timeout', passed=True, report=str(xml)))
+    save(tmp_path / 'review', dict(id='bug-CD34', reviewed_head=sha(repo), fix_commits=[sha(repo)], review_paths=['src/timeout.py'],
+                                  decision='pass', evidence='src/timeout.py:1'))
+    answer = mdf(python_exe, 'bug', 'close', 'bug-CD34', '--fixed-in', '1.3.0', '--repo', str(repo), '--delivery-record', str(ledger),
+                 '--reproduction', str(tmp_path / 'result'), '--review', str(tmp_path / 'review'))
+    if status != 'passed':
+        assert answer.returncode and bug.read_bytes() == before
+    else:
+        assert payload(answer)['status'] == 'closed'
