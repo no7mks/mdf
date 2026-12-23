@@ -4,7 +4,10 @@ from support_review import adjudicate
 from pathlib import Path
 
 from mdf_core.lifecycle import target_integration
-from mdf_core.lifecycle.delivery_state import digest
+from mdf_core.lifecycle.delivery_state import digest, locate
+from mdf_core.reviewing import rechecks
+from mdf_core.reviewing.history import pointer_file
+from mdf_core.reviewing.materials import proof_path
 from mdf_core.workspace.gitutil import git_common_dir
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
@@ -86,33 +89,93 @@ def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path)
     assert plan['base'] and nxt_plan['base'] and third_plan['base'] and recorded['head']
 
 
-def test_freeze_and_open_merge_reject_tampered_parent_chain(python_exe, tmp_path):
+def parent_files(repo, recorded):
+    pointer_path = pointer_file(repo, locate(repo)[1])
+    assert read(pointer_path) == recorded
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns)
+            for p in [pointer_path, *Path(recorded['root']).rglob('*')] if p.is_file()}
+
+
+def test_freeze_and_open_merge_reject_tampered_parent_chain(python_exe, tmp_path, monkeypatch):
     exe = python_exe
     repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
     path = chain_file(repo, recorded)
     original = path.read_text()
+    state_path = target_integration.state_path(repo, 'feature/service-health')
+    run = root / 'next'
+    before = parent_files(repo, recorded)
     empty_chain(path)
-    assert mdf(exe, 'incremental-integration', '--repo', str(repo)).returncode
+    error = error_of(mdf(exe, 'incremental-integration', '--repo', str(repo)))
+    assert error['error'] == 'invalid_review_report' and error['details']['reason'] == 'foreign'
+    assert error['details']['path'] == 'src/own.py'
+    pending = read(state_path)
+    assert pending['merge_input']['before'] == pending['base']
+    assert not {'review_snapshot', 'review_binding', 'accepted_head'} & pending.keys()
+    assert not run.exists() and parent_files(repo, recorded) == before
     path.write_text(original)
     plan, opts = integrate(exe, repo, tmp_path)
-    run = root / 'next'
-    payload(packet(exe, repo, run, *opts))
+    assert plan['base'] == pending['base']
+    issued = payload(packet(exe, repo, run, *opts))['result']
+    bound = state_path.read_bytes()
+    before = parent_files(repo, recorded)
     empty_chain(path)
-    assert packet(exe, repo, run, *opts).returncode
+    error = error_of(packet(exe, repo, run, *opts))
+    assert error['error'] == 'invalid_review_report' and error['details']['reason'] == 'parent_dir'
+    assert state_path.read_bytes() == bound and parent_files(repo, recorded) == before
     path.write_text(original)
+    assert payload(packet(exe, repo, run, *opts))['result'] == issued
     complete_merge(exe, repo, run)
     advance_target(origin, 'second note')
-    integrate(exe, repo, tmp_path)
-    state_path = target_integration.state_path(repo, 'feature/service-health')
+    second, opts = integrate(exe, repo, tmp_path)
     state = read(state_path)
-    assert state.get('previous_review') and state['review_snapshot']['review_rechecks'] == []
-    snap = dict(state['review_snapshot'])
-    snap['material_proofs'] = list(snap['material_proofs']) + [dict(head='0' * 40, sha256='0' * 64)]
-    state['review_snapshot'] = snap
-    state_path.write_text(json.dumps(state))
-    blocked = packet(exe, repo, run / 'next', '--single-incremental', '--against', snap['base'],
-                     '--paths-file', str(tmp_path / 'review.json'))
-    assert blocked.returncode and plan['base']
+    snap = state['review_snapshot']
+    assert state.get('previous_review') and snap['review_rechecks'] == []
+    assert second['base'] == snap['base'] and digest(snap) == state['snapshot_sha256']
+    assert not state['review_bound'] and 'review_binding' not in state
+    before = parent_files(repo, recorded)
+    request = (exe, repo, run / 'next', *opts)
+    clean = state_path.read_bytes()
+    changed = dict(snap, material_proofs=[*snap['material_proofs'], dict(head='0' * 40, sha256='0' * 64)])
+    save(state_path, dict(state, review_snapshot=changed))
+    damaged = state_path.read_bytes()
+    error = error_of(packet(*request))
+    assert error['error'] == 'invalid_review_report' and '合流尝试不符' in error['message']
+    assert state_path.read_bytes() == damaged and parent_files(repo, recorded) == before
+    assert not (run / 'next').exists()
+    state_path.write_bytes(clean)
+
+    # 保持冻结快照原样。派发先验父轮材料，合流重入直接按快照复核证明原件。
+    item = snap['material_proofs'][0]
+    proof = proof_path(repo, locate(repo)[1], item['head'])
+    raw = proof.read_bytes()
+    assert digest(read(proof)) == item['sha256']
+    altered = dict(read(proof), strict_ok=False)
+    assert digest(altered) != item['sha256']
+    save(proof, altered)
+    error = error_of(packet(*request))
+    assert error['error'] == 'invalid_review_report' and error['details']['reason'] == 'proof_digest'
+    assert error['details']['commit'] == item['head']
+    assert state_path.read_bytes() == clean and parent_files(repo, recorded) == before
+    reads = []
+    read_json = rechecks.read_json
+
+    def observe(file):
+        value = read_json(file)
+        if file == proof:
+            reads.append(digest(value))
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, 'read_json', observe)
+        error = error_of(mdf(exe, 'incremental-integration', '--repo', str(repo)))
+    assert error['error'] == 'invalid_review_report' and '合流父证据已变化或丢失' in error['message']
+    assert reads == [digest(altered)] and read(proof) == altered
+    assert read(state_path) == state and parent_files(repo, recorded) == before and not (run / 'next').exists()
+    proof.write_bytes(raw)
+    resumed, _ = integrate(exe, repo, tmp_path)
+    assert resumed['base'] == second['base'] and read(state_path)['review_snapshot'] == snap
+    result = payload(packet(*request))['result']
+    assert read(state_path)['review_binding']['plan_sha256'] == result['plan_sha256']
 
 
 def blocked_recheck(exe, repo, state_path, run, left, reason):
