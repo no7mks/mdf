@@ -176,6 +176,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 材料限 objectives.md、code-review.md、fact-audit.md、CHANGE.md，以及 branch、catch-up、incremental-integration 的验证报告。
     另允许当前交付目录直属的 verification-report.md 与 delivery-summary.md，仅新增或修改。
   - PRP 的 ready→implemented 只认成功 consolidate 写下的证明原件，按原始 Git blob 核对；不能证明的转换不得算材料。
+  - 已证明的入口与结构修复、关闭记录、定版及收敛归档按固定原件回放。只在整笔归档证明内认可 manifest 的唯一版本字段变更。
   - 禁止 merge、实现、测试、工具或验证配置、规则、契约、可执行或特殊文件。改后撤销也须重审。
 - 合流 untouched_path 按原路径或精确移动目标是否真变更判定。resolved 须引用 changed 或 contract_changes 的准确 path:line。
 

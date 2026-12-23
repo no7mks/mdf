@@ -288,3 +288,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" evidence-lock prune --repo "$REPO_ROOT"
 4. LLM 重新核对 diff 触及的文档、拆出新页、受影响的路由与链接页，以及相关声明和覆盖。
    仅复用未受影响的事实与实现覆盖结论。摘要和审阅报告注明复用基线 SHA、复用项、依据与本轮复核项。
 5. 报告仍使用本轮 context 和完整路径集合，逐条处置 warning；不改变 `fact-audit-report-check` 的校验要求。
+
+## 有账本交付的入口改动
+
+主链依[交付材料取证](fact-audit-delivery.md#交付材料取证)保存每轮原件和处置依据。
+每次修订仍使用原请求基线。入口和 ADR 只审本次有据可查的改动，保留原问题直到逐项确认关闭。
