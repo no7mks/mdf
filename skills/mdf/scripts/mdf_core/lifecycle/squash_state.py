@@ -100,9 +100,11 @@ def remap(repo, branch, old_tip, heads, old_tips):
                 updates[key] = {"before": value, "after": None}
         if path == catchup and updates and not state.get("completed_head") and state.get("summary"):
             from mdf_core.lifecycle.delivery_state import locate
-            from mdf_core.lifecycle.stage_route import parse_items
+            from mdf_core.lifecycle.objectives import parse_items, unique
             root, _ = locate(repo)
-            checked = {item["name"] for item in parse_items((root / "objectives.md").read_text()) if item["checked"]}
+            items = parse_items((root / "objectives.md").read_text())
+            checked = {name for name in ("catch-up", "consolidate")
+                       if (item := unique(items, name, required=False)) and item["checked"]}
             if (consolidated.get("pending") and equivalent(consolidated_head) == heads[-1]
                     and state["base"] == heads[-1] and {"catch-up", "consolidate"} <= checked):
                 state["completed_head"] = heads[-1]

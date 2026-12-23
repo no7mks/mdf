@@ -37,6 +37,9 @@
 | complete-stage | `--stage verify`；证据充分时自勾并只提交本阶段文件，见下 |
 
 - `objectives.md` 记录 checklist 进度。PR mode 的 pr 与 close-out 按实际状态续办；主链不使用 `record/check` 选型。
+  - 完整文件只读唯一的 `## 步骤` 区，止于下一个 H1 或 H2。顶格 `-` 或 `*` 后接 `[ ]`、`[x]` 或 `[X]`。
+    名称区分大小写，允许一段完整全角括号尾注。保留原说明，只改勾符。
+  - route 遇到空区、重复步骤或缺少适用的 design 时停止。CI 和合流人工基线分别读取固定提交中的清单。
 - design record 需要 `--policy-file <JSON>`，必须同时给出 `protected_paths` 与 named suite 列表 `suites`。
   - 例如 `{"protected_paths":["tests/"],"suites":["billing"]}`。
   - suite 名不得为 lint/build/quick/smoke/release/coverage/full。
@@ -108,6 +111,7 @@
   - local 核对目标 Git 历史。
 - `complete-stage` 仅支持纯证据可判定的阶段，其余返回 `invalid_stage`：
   - `verify`：`all_passed` 为真，`branch` 等于交付分支，`scope` 与步骤一致。
+    - `verify branch` 与人工 feature 的 `verify smoke` 都用 branch scope。adhoc 的 `verify smart` 用 smart scope。
     - `branch` 还须覆盖必选 suite；`smart` 的 `results` 须非空且逐项通过。
     - 缺失或不符为 `stage_evidence_missing`。`verification-report.md` 存在时随报告一并提交。
   - catch-up 与 incremental-integration 使用各自 --complete 入口，并核对 reviewed-head 与验收摘要。

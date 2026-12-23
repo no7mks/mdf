@@ -4,8 +4,8 @@ import io
 import json
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
-from mdf_core.lifecycle.stage_route import parse_items, _tick
+from mdf_core.lifecycle.delivery_state import digest, locate, read_json, safe, write_json
+from mdf_core.lifecycle.objectives import check_commit, mark, parse_items, prerequisite, read_text, write_change
 from mdf_core.workspace.gitutil import branch_details, current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import git, sha, ancestor
 from mdf_core.workspace.squash import common_dir
@@ -163,18 +163,10 @@ def consolidate(repo, args):
     start_head = sha(repo, "HEAD")
     root, data = locate(repo)
     from mdf_core.reviewing.material_pending import seal
-    seal(repo, data)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
-    path = root / "objectives.md"
-    text = path.read_text()
-    items = parse_items(text)
-    item = next((i for i in items if i["name"] == "consolidate"), None)
-    if item is None:
-        raise MDFError("objectives 缺少 consolidate", code="invalid_objectives")
-    pending = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
-    if pending:
-        raise MDFError("consolidate 前置未完成", code="stage_prerequisite", details={"pending": pending})
+    prerequisite(parse_items(read_text(safe(repo, root / "objectives.md"))), "consolidate")
+    seal(repo, data)
     from mdf_core.lifecycle.catchup import require_completed_attempt
     require_completed_attempt(repo, source)
     details = branch_details(source, repo=repo)
@@ -251,11 +243,14 @@ def consolidate(repo, args):
         if not destination.is_file() or destination.read_text(encoding="utf-8") != page:
             destination.write_text(page, encoding="utf-8")
         owned.add(rel)
-    path = root / "objectives.md"
-    text = path.read_text()
-    item = next(i for i in parse_items(text) if i["name"] == "consolidate")
-    path.write_text(_tick(text, item, "consolidate", {}))
-    owned.add(path.relative_to(repo).as_posix())
+    path = safe(repo, root / "objectives.md")
+    text = read_text(path)
+    item = prerequisite(parse_items(text), "consolidate")
+    desired = mark(text, item)
+    if text != desired:
+        write_change(path, text, desired)
+    relative = path.relative_to(repo).as_posix()
+    owned.add(relative)
     from mdf_core.lifecycle.commands_release import written_paths
     changed = written_paths(repo)
     foreign = sorted(set(changed) - owned)
@@ -264,6 +259,7 @@ def consolidate(repo, args):
         reopen_attempt(repo, source, start_head)
         raise MDFError("出现本次 consolidate 之外的改动，保留现场", code="unrelated_staged_changes", details={"paths": foreign})
     head, expected_tree = commit_materials(repo, source, start_head, changed)
+    check_commit(repo, relative, desired)
     receipt = {"head": head, "start_head": start_head, "version": version, "incremental": args.incremental}
     record = record_path(repo, source)
     try:

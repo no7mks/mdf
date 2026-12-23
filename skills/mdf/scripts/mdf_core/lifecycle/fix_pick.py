@@ -1,10 +1,9 @@
 """在 GitHub Flow 开工时冻结已有修复的移植来源。"""
 
-import re
-
 from mdf_core.foundation.constants import EPOCH_RE, OBJECT_ID_RE
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.delivery_state import git, split_objectives_steps
+from mdf_core.lifecycle.delivery_state import git
+from mdf_core.lifecycle.objectives import parse_items, replace_lines
 from mdf_core.lifecycle.support_line import SHA_RE, trunk_bug
 from mdf_core.workspace.merge_policy import ancestor
 from mdf_core.workspace.workflow_policy import support_branch
@@ -72,10 +71,9 @@ def pick_source(repo, args, trunk, *, github):
 
 def pick_objectives(text):
     """只替换步骤清单，保留已确认的目标、约束、验收与准备说明。"""
-    before, steps, after = split_objectives_steps(text)
-    prose = re.sub(r"(?m)^- \[[ xX]\][ \t]+[^\n]*(?:\n|$)", "", steps).strip("\n")
+    items = parse_items(text)
+    newline = "\r\n" if "\r\n" in text else "\n"
     start = "- [x] 确认目标与约束（start）"
     pending = ("pick", "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate")
-    checklist = "\n".join((start, *(f"- [ ] {step}" for step in pending)))
-    sections = (before.rstrip("\n"), prose, checklist, after.rstrip("\n"))
-    return "\n\n".join(part for part in sections if part) + "\n"
+    checklist = newline.join((start, *(f"- [ ] {step}" for step in pending)))
+    return replace_lines(text, items, checklist + newline)

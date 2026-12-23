@@ -1,6 +1,7 @@
 """github-flow release 在主线集成前发布固定 commit。"""
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import locate, read_json, write_json
+from mdf_core.lifecycle.delivery_state import locate, read_json, safe, write_json
+from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, write_change
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.workflow_policy import is_github_flow
@@ -94,7 +95,6 @@ def publish_support(repo, receipt):
 
 def publish_release(repo):
     from mdf_core.lifecycle.pull_publish import tag_release
-    from mdf_core.lifecycle.stage_route import parse_items
     source = current_branch(repo)
     from mdf_core.workspace.gitutil import branch_details
     if branch_details(source)["kind"] not in {"release", "hotfix"}:
@@ -103,15 +103,9 @@ def publish_release(repo):
     recover_publication_record(repo, root, source)
     ensure_clean(repo)
     version = branch_details(source)["version"] or data.get("version")
-    path = root / "objectives.md"
-    text = path.read_text()
-    items = parse_items(text)
-    item = next((item for item in items if item["name"] == "publish"), None)
-    if item is None:
-        raise MDFError("objectives 缺少 publish", code="invalid_objectives")
-    pending = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
-    if pending:
-        raise MDFError("publish 前置未完成", code="stage_prerequisite", details={"pending": pending})
+    path = safe(repo, root / "objectives.md")
+    text = read_text(path)
+    item = prerequisite(parse_items(text), "publish")
     ref = f"refs/tags/v{version}"
     start_head = sha(repo, "HEAD")
     receipt_path = publication_record_path(repo, source, version)
@@ -171,11 +165,13 @@ def publish_release(repo):
     if sha(repo, "HEAD") != start_head:
         raise MDFError("tag 已发布，工作分支同时前进；保留现场后续办发布记录", code="pull_state_changed")
     ensure_clean(repo)
-    if not item["checked"]:
-        text = text.replace(f"- [ ] {item['label']}", f"- [x] {item['label']}", 1)
-        path.write_text(text)
-        git(repo, "add", "--", str(path.relative_to(repo)))
-        git(repo, "commit", "--only", "-m", "docs(release): 记录 final tag 发布完成", "--", str(path.relative_to(repo)))
+    relative = path.relative_to(repo).as_posix()
+    desired = mark(text, item)
+    if text != desired:
+        write_change(path, text, desired)
+        git(repo, "add", "--", relative)
+        git(repo, "commit", "--only", "-m", "docs(release): 记录 final tag 发布完成", "--", relative)
+    check_commit(repo, relative, desired)
     from mdf_core.workspace.merge_policy import configured_delivery
     mode = configured_delivery(repo, source, data=data)["mode"]
     return {"completed": True, "tag": state["tag"], "release_head": head, "next_intent": "pr" if mode == "pr" else "merge"}
@@ -183,27 +179,29 @@ def publish_release(repo):
 
 def recover_publication_record(repo, root, source):
     """仅续办已发布事务留下的精确 objectives 勾选改动。"""
-    from mdf_core.lifecycle.stage_route import _dirty_names, _tick, parse_items
+    from mdf_core.lifecycle.stage_route import _dirty_names
     dirty = set(_dirty_names(repo))
     if not dirty:
         return
-    path = root / "objectives.md"
+    path = safe(repo, root / "objectives.md")
     relative = path.relative_to(repo).as_posix()
     if dirty != {relative}:
         ensure_clean(repo)
-    text = git(repo, "show", f"HEAD:{relative}").stdout
-    item = next((i for i in parse_items(text) if i["name"] == "publish"), None)
-    if item is None or item["checked"]:
+    text = git_text(repo, f"HEAD:{relative}")
+    item = prerequisite(parse_items(text), "publish")
+    if item["checked"]:
         ensure_clean(repo)
-    desired = _tick(text, item, "publish", {})
-    staged = git(repo, "show", f":{relative}").stdout
-    if path.read_text() != desired or staged not in (text, desired):
+    desired = mark(text, item)
+    staged = git_text(repo, f":{relative}")
+    if (read_text(path) != desired or staged not in (text, desired)
+            or git(repo, "diff", "--summary", "HEAD", "--", relative).stdout.strip()):
         ensure_clean(repo)
     from mdf_core.workspace.gitutil import branch_details
     _, data = locate(repo)
     require_published_source(repo, branch_details(source)["version"] or data.get("version"), "HEAD", source=source)
     git(repo, "add", "--", relative)
     git(repo, "commit", "-m", "docs(release): 续办 final tag 发布记录", "--", relative)
+    check_commit(repo, relative, desired)
 
 
 def publish_gitflow(repo, source, *, number=None):

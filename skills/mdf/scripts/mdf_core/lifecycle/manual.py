@@ -1,12 +1,12 @@
 """人工 feature 的固定 objectives 清单。"""
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.stage_route import parse_items
+from mdf_core.lifecycle.objectives import parse_fragment, parse_items
 
 STEPS = ("start", "人工工作", "lint", "code-review", "verify smoke", "fact update", "catch-up", "consolidate")
 
 
-def require_manual_objectives(text, *, starting=False, finishing=False, pr_mode=False):
-    items = parse_items(text)
+def require_manual_objectives(text, *, starting=False, finishing=False, pr_mode=False, fragment=False):
+    items = parse_fragment(text) if fragment else parse_items(text)
     if tuple(item["name"] for item in items) != STEPS:
         raise MDFError("人工 feature 必须按配置对应的固定顺序填写步骤", code="invalid_manual_objectives")
     checked = [item["checked"] for item in items]

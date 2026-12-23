@@ -121,8 +121,12 @@ def manual_baseline(repo, data, left):
     folder, _ = delivery_at(repo, left, data)
     text = git(repo, 'show', f'{left}:{folder}/code-review.md').stdout
     steps = git(repo, 'show', f'{left}:{folder}/objectives.md').stdout
-    from mdf_core.lifecycle.delivery_state import split_objectives_steps
-    checked = re.search(r'(?m)^[-*]\s+\[[xX]\]\s+code-review\s*$', split_objectives_steps(steps)[1])
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.objectives import parse_items, unique
+    try:
+        checked = unique(parse_items(steps), 'code-review')['checked']
+    except MDFError as exc:
+        require(False, f'须补齐已闭合的审查终稿与清单：{exc}')
     require(checked and closed_report(text), '须补齐已闭合的审查终稿与清单')
 
 

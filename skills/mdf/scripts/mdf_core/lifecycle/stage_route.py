@@ -1,29 +1,17 @@
 """delivery route / complete-stage：按 objectives 清单路由，并只自动完成纯证据可判定的阶段。"""
-import re
-
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.delivery_state import (
-    design_checklist_mark, git, read_json, safe, split_objectives_steps,
+from mdf_core.lifecycle.delivery_state import git, read_json, safe
+from mdf_core.lifecycle.objectives import (
+    VERIFY, check_commit, design_item, git_text, mark, parse_items, read_text, unambiguous, write_change,
 )
 from mdf_core.workspace.merge_policy import sha
 
-ITEM = re.compile(r"(?m)^- \[([ xX])\] (.+?)[ \t]*$")
 AUTO = ("verify",)
-
-
-def parse_items(text):
-    _, steps, _ = split_objectives_steps(text)
-    return [{"checked": mark != " ", "label": label, "name": label.split("（", 1)[0].strip()}
-            for mark, label in ITEM.findall(steps)]
-
-
-def _is(item, stage):
-    return item["name"] == stage or item["name"].startswith(stage + " ")
 
 
 def _objectives(repo, root):
     path = safe(repo, root / "objectives.md")
-    return path, path.read_text(encoding="utf-8")
+    return path, read_text(path)
 
 
 def _verify_evidence(repo, root, data, item):
@@ -74,9 +62,9 @@ def evidence(repo, root, data, item, stage):
 
 def route(repo, root, data, yolo=False):
     _, text = _objectives(repo, root)
-    if data.get("needs_design", True) and design_checklist_mark(text) is None:
-        raise MDFError("objectives 缺少 design 项", code="missing_design_item")
-    items = parse_items(text)
+    items = unambiguous(parse_items(text))
+    if data.get("needs_design", True):
+        design_item(items)
     pending = [i for i in items if not i["checked"]]
     result = {"pending": [i["name"] for i in pending], "yolo": yolo, "next": None, "auto_completable": False}
     from mdf_core.lifecycle.catchup import pending_attempt
@@ -101,9 +89,8 @@ def route(repo, root, data, yolo=False):
         return {**result, "state": "awaiting_manual_work"}
     if head["name"] in {"pr", "close-out"} and not yolo:
         return {**result, "state": "awaiting_decision_confirmation"}
-    stage = next((s for s in AUTO if _is(head, s)), None)
-    if stage:
-        found, _ = evidence(repo, root, data, head, stage)
+    if head["name"] in VERIFY:
+        found, _ = evidence(repo, root, data, head, "verify")
         result["auto_completable"] = found is not None
     return {**result, "state": "ready"}
 
@@ -189,14 +176,6 @@ def _staged(repo):
     return {p for p in git(repo, "diff", "--cached", "--name-only", "-z").stdout.split("\0") if p}
 
 
-def _tick(text, item, stage, found):
-    label = item["label"]
-    step = rf"(?m)^- \[[ xX]\] {re.escape(label)}[ \t]*$"
-    checked = f"- [x] {label}"
-    before, steps, after = split_objectives_steps(text)
-    return before + re.sub(step, lambda _: checked, steps, count=1) + after
-
-
 def _already_done(repo, rel, text, item, stage):
     if not item["checked"]:
         return False
@@ -230,8 +209,8 @@ def complete_stage(repo, root, data, stage):
         raise MDFError(f"{stage} 不是纯证据可判定的阶段，仅支持 {', '.join(AUTO)}", code="invalid_stage")
     path, text = _objectives(repo, root)
     rel = path.relative_to(repo).as_posix()
-    items = parse_items(text)
-    item = next((i for i in items if _is(i, stage)), None)
+    items = unambiguous(parse_items(text))
+    item = next((i for i in items if i["name"] in VERIFY), None)
     if item is None:
         raise MDFError(f"objectives 中没有 {stage} 步骤", code="invalid_stage")
     found, reason = evidence(repo, root, data, item, stage)
@@ -248,12 +227,17 @@ def complete_stage(repo, root, data, stage):
     if unrelated:
         raise MDFError("index 存在本阶段之外的已暂存改动，已保留现场未做任何修改",
                        code="unrelated_staged_changes", details={"paths": unrelated})
-    desired = _tick(text, item, stage, found)
+    desired = mark(text, item)
     if git(repo, "status", "--porcelain", "--", rel).stdout.strip():
-        if path.read_text(encoding="utf-8") != desired:
+        original = git_text(repo, f"HEAD:{rel}")
+        prior = unambiguous(parse_items(original))
+        target = next((i for i in prior if i["name"] == item["name"]), None)
+        if (not target or not item["checked"] or (mark(original, target) != text and mark(text, item, False) != original)
+                or git(repo, "diff", "--summary", "HEAD", "--", rel).stdout.strip()
+                or git_text(repo, f":{rel}") not in (original, desired)):
             raise MDFError("objectives.md 存在未提交改动，不代为提交", code="dirty_stage_files")
     else:
-        path.write_text(desired, encoding="utf-8")
+        write_change(path, text, desired)
     changed = [p for p in sorted(owned) if git(repo, "status", "--porcelain", "--", p).stdout.strip()]
     git(repo, "add", "--", *changed)
     extra = sorted(_staged(repo) - owned)
@@ -261,6 +245,7 @@ def complete_stage(repo, root, data, stage):
         git(repo, "reset", "-q", "--", *changed)
         raise MDFError("暂存集超出本阶段白名单", code="unrelated_staged_changes", details={"paths": extra})
     git(repo, "commit", "-q", "-m", f"docs(delivery): 完成 {stage} 阶段", "--", *changed)
+    check_commit(repo, rel, desired)
     if stage == "verify" and item["name"] != "verify smart":
         from mdf_core.execution.module_verify import record_completed_playbook_clear
 
