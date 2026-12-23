@@ -1,5 +1,6 @@
 """交付材料的不可变原件、逐提交记录和同实例索引。调用方持有 finish_lock。"""
 from hashlib import sha256
+from pathlib import Path
 import json
 import re
 
@@ -38,8 +39,17 @@ def store(root, kind, value):
     path = safe(root / 'originals' / key)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        with path.open('xb') as stream:
+        import os
+        from tempfile import NamedTemporaryFile
+        with NamedTemporaryFile(dir=path.parent) as stream:
             stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            require(sha256(Path(stream.name).read_bytes()).hexdigest() == key, '原件写入不完整')
+            try:
+                os.link(stream.name, path)
+            except FileExistsError:
+                pass
     require(path.read_bytes() == raw, f'原件漂移 {path}')
     return dict(kind=kind, sha256=key)
 

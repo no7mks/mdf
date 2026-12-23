@@ -107,6 +107,12 @@ def derive_closeout_spec(
     if mode == "hotfix" and version is None:
         from mdf_core.lifecycle.hotfix_version import source_version
         version = source_version(repo, details["name"], ref="HEAD", auto=True)
+        if getattr(args, 'require_release_notes', False):
+            from mdf_core.lifecycle.delivery_state import locate
+            from mdf_core.reviewing.material_pending import version_inputs
+            _, data = locate(repo)
+            if not data.get('version'):
+                args.version_selection = version_inputs(repo, data, version, None)
     manifest = load_manifest(repo)
     versioning = manifest.get("versioning")
     previous = (

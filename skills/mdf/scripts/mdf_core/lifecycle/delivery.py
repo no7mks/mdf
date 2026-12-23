@@ -207,6 +207,7 @@ def command_delivery(args):
         from .pull_finish import finish_lock
         from mdf_core.reviewing.material_pending import seal, prepare_bug, finish_bug
         with finish_lock(repo):
+            root, data = locate(repo)
             if args.prepare_closed:
                 from .closeout_objects import active_objects
                 item = active_objects(repo).get(args.prepare_closed)
@@ -227,6 +228,10 @@ def command_delivery(args):
             raise MDFError("仅 owner 可固定 hotfix 版本", code="stage_branch")
         from .pull_finish import finish_lock
         with finish_lock(repo):
+            ensure_clean(repo)
+            root, data = locate(repo)
+            if current_branch(repo) != data['branch']:
+                raise MDFError("仅 owner 可固定 hotfix 版本", code="stage_branch")
             result = freeze_version(repo, root, data, args.version)
     elif args.action == "record":
         result = record_stage(repo, root, data, args)

@@ -113,8 +113,8 @@ def release_fields(repo, data, base, head, version, result, page, args, paths):
                   notes=notes, manifest=tree_entry(repo, head, '.mdf/manifest.yaml'),
                   change=tree_entry(repo, head, dest + '/CHANGE.md'), changelog=tree_entry(repo, head, 'CHANGELOG.md'))
     if before != after and before.get('version') is None and data['slug'] != version:
-        from mdf_core.reviewing.material_pending import version_inputs
-        fields['resolution'] = version_inputs(repo, data, version, None)
+        fields['resolution'] = args.version_selection
+        require(fields['resolution']['version'] == version, '归档版本与选择时的输入不符')
     return fields, refs
 
 

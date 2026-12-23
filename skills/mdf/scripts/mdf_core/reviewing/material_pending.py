@@ -39,6 +39,8 @@ def prepare(repo, data, kind, name, payload):
 
 def finish(repo, pending, path, output, check=None):
     body = read_json(pending)
+    from mdf_core.lifecycle.delivery_state import locate
+    require(identity(repo, locate(repo)[1]) == body['identity'], '写入期间交付身份漂移')
     require(sha(repo, 'HEAD') == body['parent'] and oid(repo, safe(path).read_bytes()) == body['after_oid'], '准备后实际写入不符')
     result = dict(prepared_sha256=pending.stem, after_oid=body['after_oid'], output=output, object_check=check)
     immutable(pending.with_suffix('.result.json'), result)
@@ -49,7 +51,10 @@ def version_inputs(repo, data, version, requested):
     base = _tag_base(repo, data['branch'])
     target = sha(repo, 'refs/heads/' + base)
     tags = git(repo, 'tag', '--merged', target, '--list', 'v*').stdout.splitlines()
-    inputs = {tag: sha(repo, 'refs/tags/' + tag) for tag in tags if stable_semver(tag[1:]) is not None}
+    inputs = {tag: git(repo, 'rev-parse', '--verify', 'refs/tags/' + tag).stdout.strip()
+              for tag in tags if stable_semver(tag[1:]) is not None}
+    if base.startswith('support/'):
+        require(version.rsplit('.', 1)[0] == base.removeprefix('support/'), 'Hotfix 版本必须属于当前维护线')
     if not requested:
         major, minor, patch = max(stable_semver(tag[1:]) for tag in inputs)
         require(version == f'{major}.{minor}.{patch + 1}', '定版输入漂移')
@@ -68,6 +73,18 @@ def prepare_version(repo, root, data, version, requested):
 
 
 def prepare_bug(repo, root, data, args, identifier, path, version, expected):
+    from mdf_core.lifecycle.support_line import support_hotfix
+    from mdf_core.foundation.yamlutil import read_frontmatter
+    from mdf_core.workspace.gitutil import branch_details
+    require(not support_hotfix(repo, data['branch'], data=data), '维护线不得改写 Bug 副本')
+    details = branch_details(data['branch'])
+    require(details['kind'] in ('release', 'hotfix') and (details['version'] or data.get('version')) == version, '关闭版本不是交付版本')
+    manifests = [root / 'CHANGE.md']
+    if details['kind'] == 'release':
+        manifests.extend((repo / 'changes/unreleased').glob('*/CHANGE.md'))
+    declared = [read_frontmatter(p)[0] for p in set(manifests) if p.is_file()]
+    if declared:
+        require(any(identifier in item.get('fixed', []) for item in declared), 'Bug 不在本次待收入清单')
     name = path.relative_to(repo).as_posix()
     before = tree_entry(repo, 'HEAD', name)
     require(before and before['mode'] == '100644' and blob_bytes(repo, before['oid']) == path.read_bytes(), 'Bug 与提交前原件不符')
@@ -89,16 +106,36 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
         require(type(result['exit_code']) is int and not result.get('timeout_seconds') and not result.get('unresolved'),
                 '复现未完成或已超时')
         log = result.get('log')
+        from mdf_core.execution.reports import _collect
+        cases = {}
+        require(not result.get('excluded') and not result.get('skipped'), '复现项仍在排除或跳过')
         if log:
             folder = safe(repo / log)
             require(folder.is_relative_to(repo / '.mdf/reports'), '复现日志须属于本次仓库')
             for filename in ('stdout.log', 'stderr.log'):
                 evidence.append(store(storage, filename, safe(folder / filename).read_bytes()))
             for xml in sorted(folder.rglob('*.xml')):
-                evidence.append(store(storage, 'junit', safe(xml).read_bytes()))
+                _collect(safe(xml), cases)
+                evidence.append(store(storage, 'junit', xml.read_bytes()))
+            summary = safe(folder / 'summary.json')
+            if summary.exists():
+                summary_body = read_json(summary)
+                require(not summary_body.get('fully_exempted'), '排除项不能证明复现通过')
+                if not cases:
+                    cases = {c['name']: c for c in summary_body['cases']}
+                evidence.append(store(storage, 'summary', summary.read_bytes()))
         else:
             require(result.get('report') and isinstance(result['report'], str), '复现须关联原始日志或报告')
-            evidence.append(store(storage, 'native', safe((repo / result['report']).absolute()).read_bytes()))
+            file = safe((repo / result['report']).absolute())
+            _collect(file, cases)
+            evidence.append(store(storage, 'native', file.read_bytes()))
+        if cases:
+            selected = result['case']
+            tests = [test['result'] for key, case in cases.items() for test in case['tests']
+                     if selected in (test['name'], key + '::' + test['name'])]
+            require(tests == ['passed'], '复现 test 必须唯一且实际通过')
+        else:
+            require(log and result['case'] in result['command'] and not result.get('report'), '点名命令未覆盖该复现 test')
         evidence.append(store(storage, 'reproduction', source.read_bytes()))
     for value in args.review:
         source = safe(Path(value).absolute())
@@ -138,6 +175,10 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
     values, covered, originals, records = [], {}, [], []
     for name in sorted(folder.iterdir()):
         require(safe(name).is_dir(), '准备件目录异常')
+        if kind == 'bug_close':
+            entry = tree_entry(repo, tip, f"changes/unreleased/{data['slug']}/bug-close.md")
+            if entry and name.name.encode() not in blob_bytes(repo, entry['oid']):
+                continue
         matches = []
         for path in sorted(name.glob('*.json')):
             if path.name.endswith('.result.json'):
@@ -150,8 +191,8 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
             if not actual or actual['mode'] != '100644' or actual['oid'] != body['after_oid'] or not before or before['oid'] != body['before_oid']:
                 continue
             result_path = safe(path.with_suffix('.result.json'))
-            if not result_path.is_file():
-                continue
+            require(result_path.is_file(), f'缺少原始写后结果 {result_path}',
+                    details=dict(path=body['path'], missing_receipt=str(result_path), reason='missing_result'))
             result = read_json(result_path)
             require(result['prepared_sha256'] == path.stem and result['after_oid'] == actual['oid'] and result['output']['ok'] is True, '写后结果不符')
             if kind == 'resolve_version':
@@ -174,7 +215,7 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
         if kind == 'bug_close':
             check = result['object_check']
             require(body['id'] == name.name and check and not any(f.get('severity') == 'error' for f in check['findings']), '关闭检查无效')
-            records.append(original(storage, body['record_ref']))
+            records.append((original(storage, body['record_ref']), body['id']))
             originals.extend([body['record_ref'], *body['reproduction_refs'], *body['review_refs']])
             covered[body['record_path']] = kind
             values.append(dict(id=body['id'], prepared_sha256=refs[0]['sha256'], output_sha256=refs[1]['sha256'],
@@ -183,10 +224,13 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
             require(body['slug'] == name.name and body['path'] in items, '定版未提交')
             values.append(body)
     if records:
-        records.sort(key=len)
-        require(all(b.startswith(a) for a, b in zip(records, records[1:])), '多 Bug 记录未按原前缀连续追加')
+        records.sort(key=lambda pair: len(pair[0]))
+        prefix = blob_bytes(repo, body['record_before_oid']) or b''
+        for raw, identifier in records:
+            require(raw.startswith(prefix) and identifier.encode() in raw[len(prefix):], '多 Bug 记录未按 ID 逐次追加')
+            prefix = raw
         entry = tree_entry(repo, tip, body['record_path'])
-        require(entry and entry['oid'] == oid(repo, records[-1]), '记录内容未按准备件提交')
+        require(entry and entry['oid'] == oid(repo, prefix), '记录内容未按准备件提交')
         require(not any(p.startswith('docs/bugs/') and p not in covered for p in items), '同笔有未核验的 Bug')
     require(values and covered, '准备范围为空')
     return record(repo, data, kind, [step(repo, base, tip, covered)], originals, values)
@@ -195,32 +239,9 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
 def seal(repo, data):
     root = directory(repo, data)
     pending = safe(root / 'pending')
-    if not pending.exists():
-        return []
     ident = identity(repo, data)
     entries = index(root, ident)
     head = sha(repo, 'HEAD')
-    candidates = []
-    for folder in pending.iterdir():
-        require(safe(folder).is_dir() and len(folder.name) == len(head) and all(c in '0123456789abcdef' for c in folder.name), '准备件 parent 非法')
-        if folder.name == head or not ancestor(repo, folder.name, head):
-            continue
-        commits = git(repo, 'rev-list', '--reverse', '--first-parent', head, '^' + folder.name).stdout.splitlines()
-        if not commits:
-            continue
-        tip = commits[0]
-        for group in safe(folder).iterdir():
-            require(group.name in ('bug_close', 'resolve_version') and safe(group).is_dir(), '准备件种类非法')
-            sealed = [r for r in entries if r['head'] == tip and r['kind'] == group.name]
-            if sealed:
-                for ref in sealed:
-                    load(root, ident, ref)
-                continue
-            candidates.append((len(commits), folder.name, tip, safe(group)))
-    if not candidates:
-        return []
-    ensure_clean(repo)
-    open_scene(repo, data)
     from .history import instance_pointer
     from .rechecks import last_parent, parent_checked
     from .materials import fail
@@ -236,15 +257,48 @@ def seal(repo, data):
     for _, _, state, done in states(repo, data):
         if done and state.get('review_snapshot') and ancestor(repo, left, done):
             left = done
+    if left == head or not ancestor(repo, left, head):
+        return []
+    prefix = f"changes/unreleased/{data['slug']}/"
+    ledger, audit = prefix + 'delivery.json', prefix + 'bug-close.md'
+    lines = git(repo, 'rev-list', '--first-parent', '--reverse', '--parents', head, '^' + left).stdout.splitlines()
+    pairs = [line.split() for line in lines if len(line.split()) == 2]
+    delta = changes(repo, {tip for tip, _ in pairs})
     completed = []
-    for _, base, tip, group in sorted(candidates, reverse=True):
-        commits_between(repo, base, head)
-        try:
-            require(ancestor(repo, left, base), '已验前缀不能重新补签')
-            completed.append(seal_group(repo, data, root, base, tip, group.name, group))
-        except MDFError as exc:
-            fail(str(exc), left=left, head=head, commit=tip, path=group.name, missing_receipt=str(group),
-                 reason='pending_material', next_action=f'恢复 {group} 的原件后执行 delivery seal-materials --repo {repo}')
+    for tip, base in pairs:
+        rows = delta[tip]
+        needed = {}
+        if audit in rows and rows[audit]['new'] != '000000':
+            needed['bug_close'] = audit
+        if ledger in rows and rows[ledger]['status'] == 'M':
+            old, new = [json.loads(blob_bytes(repo, rows[ledger][side])) for side in ('before', 'after')]
+            if old.get('version') is None and new.get('version') and data['branch'].startswith('hotfix/'):
+                needed['resolve_version'] = ledger
+        for name, row in rows.items():
+            if name.startswith('docs/bugs/') and row['status'] == 'M' and name.endswith('.md'):
+                from mdf_core.lifecycle.archive_proof import front
+                if front(blob_bytes(repo, row['before'])).get('status') == 'fixed' and front(blob_bytes(repo, row['after'])).get('status') == 'closed':
+                    needed['bug_close'] = name
+        for kind, name in needed.items():
+            refs = [r for r in entries if r['head'] == tip and r['kind'] == kind]
+            if refs:
+                for ref in refs:
+                    load(root, ident, ref)
+                continue
+            group = safe(pending / base / kind)
+            try:
+                open_scene(repo, data)
+                commits_between(repo, base, head)
+                require(group.is_dir(), f'缺少提交前准备件 {group}')
+                completed.append(seal_group(repo, data, root, base, tip, kind, group))
+            except MDFError as exc:
+                details = exc.details or {}
+                missing = details.get('missing_receipt', str(group))
+                fail(str(exc), left=left, head=head, commit=tip, path=details.get('path', name) if details.get('missing_receipt') else name,
+                     missing_receipt=missing, reason=details.get('reason', 'pending_material'),
+                     next_action=f'恢复 {missing} 的原件后执行 delivery seal-materials --repo {repo}')
+    if not completed:
+        return []
     open_scene(repo, data)
     ensure_clean(repo)
     require(sha(repo, 'HEAD') == head, '补封期间 HEAD 漂移')
