@@ -179,7 +179,11 @@ def roster_delivery(repo, owner):
 
     # ls-tree 成功且没有路径才是缺失。不能把 show 失败当作无账本。
     paths = ["changes"] if named_hotfix else sorted(candidates)
-    listing = git(repo, "ls-tree", "-rz", "--name-only", "HEAD", "--", *paths, check=False)
+    head = git(repo, "rev-parse", "--verify", "HEAD^{commit}", check=False)
+    if head.returncode or not head.stdout.strip():
+        raise MDFError("无法解析交付分支 HEAD", code="invalid_delivery")
+    ref = head.stdout.strip()
+    listing = git(repo, "ls-tree", "-rz", "--name-only", ref, "--", *paths, check=False)
     if listing.returncode:
         raise MDFError("无法核对 HEAD 的交付记录", code="invalid_delivery")
     for path in listing.stdout.split("\0"):
@@ -190,7 +194,7 @@ def roster_delivery(repo, owner):
             if len(parts) != 3 or parts[-1] != "delivery.json" or not stable_semver(parts[1]):
                 continue
             try:
-                data = json.loads(git(repo, "show", f"HEAD:{path}").stdout)
+                data = json.loads(git(repo, "show", f"{ref}:{path}").stdout)
             except (ValueError, MDFError) as exc:
                 raise MDFError(f"无法核对 HEAD:{path}", code="invalid_delivery") from exc
             if isinstance(data, dict) and data.get("branch") and data["branch"] != owner:

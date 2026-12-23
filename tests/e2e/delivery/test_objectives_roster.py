@@ -168,15 +168,17 @@ def test_actual_config_only_and_failed_head_read(python_exe, tmp_path, monkeypat
     calls = []
 
     def unavailable(directory, *args, **kwargs):
-        if args[0] == "ls-tree":
+        if args[0] == operation:
             calls.append(args)
             return SimpleNamespace(returncode=128, stdout="", stderr="无法解析 HEAD")
         return original(directory, *args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(delivery_state, "git", unavailable)
-        rejected(python_exe, repo, "invalid_delivery", "--code-review-model", "new")
-        assert calls
+    for operation in ("rev-parse", "ls-tree"):
+        calls.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(delivery_state, "git", unavailable)
+            rejected(python_exe, repo, "invalid_delivery", "--code-review-model", "new")
+            assert calls
     updated = accepted(python_exe, repo, None, "--review-strategy", "partition", "--code-review-model", "new")
     assert updated["models"] == {"code-review": "new"} and updated["review_strategy"] == "partition"
     assert not list((repo / "changes").rglob("delivery.json")) and not list((repo / "changes").rglob("objectives.md"))
