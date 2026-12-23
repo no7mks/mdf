@@ -298,3 +298,70 @@ def test_fact_publication_resumes_without_second_clear(python_exe, tmp_path, mon
     receipt = payload(mdf(exe, *args))
     assert payload(mdf(exe, *args)) == receipt and len(calls) == before
     assert len(read(root / 'index.json')['entries']) == 1
+
+
+def test_frozen_release_input_uses_original_receipt(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing.design_reviews import reviewed_gap
+    _, _, repo, _ = prepared_release(python_exe, tmp_path, monkeypatch, consolidate=False)
+    _, data = locate(repo)
+    parent = sha(repo)
+    path = repo / 'changes/unreleased/1.3.0/release-reconciliation.md'
+    path.write_text('# 对账\n\n已核对发布范围。\n')
+    commit(repo)
+    tip = sha(repo)
+    payload(mdf(python_exe, 'consolidate', '--repo', str(repo), '--release-date', '2026-11-20'))
+    frozen = reviewed_gap(repo, parent, tip, data)
+    ref, = frozen['material_refs']
+    live = record_path(repo, data['branch'])
+    save(live, dict(identity=dict(read(live)['identity'], instance='other'), input_proofs=[]))
+    assert reviewed_gap(repo, parent, tip, data, frozen=frozen) == frozen
+    receipt = directory(repo, data) / 'receipts' / (ref['sha256'] + '.json')
+    backup = receipt.rename(tmp_path / 'receipt')
+    with pytest.raises(MDFError):
+        reviewed_gap(repo, parent, tip, data, frozen=frozen)
+    backup.rename(receipt)
+    assert reviewed_gap(repo, parent, tip, data, frozen=frozen) == frozen
+
+
+def test_multi_bug_seal_missing_first_parent_blocks_later_index(python_exe, tmp_path):
+    from mdf_test_support import BUG_NAME, write_release_objectives
+    from support_delivery import local_repo
+    from mdf_core.execution.verify_run import run_verify_command
+    origin = local_repo(tmp_path)
+    git(origin, 'tag', 'v1.2.0', 'master')
+    repo = Path(payload(mdf(python_exe, 'start', '--repo', str(origin), '--kind', 'release', '--version', '1.3.0',
+                            '--objectives-file', str(write_release_objectives(tmp_path))))['worktree'])
+    bug = repo / 'docs/bugs' / BUG_NAME
+    bug.write_text(bug.read_text().replace('status: open', 'status: fixed'))
+    (bug.parent / 'bug-EF56-timeout.md').write_text(bug.read_text().replace('bug-CD34', 'bug-EF56'))
+    (repo / 'src/timeout.py').write_text('TIMEOUT = 2\n')
+    commit(repo)
+    fix = sha(repo)
+    ledger, data = locate(repo)
+    root = directory(repo, data)
+    record_file = ledger / 'bug-close.md'
+    for i, name in enumerate(('bug-CD34', 'bug-EF56', 'bug-CD34')):
+        with record_file.open('a') as stream:
+            stream.write(f'# {name} 第 {i+1} 次核验\n\n核对超时上限。\n')
+        test = run_verify_command(repo, f"'{python_exe}' -B -c 'from src.timeout import TIMEOUT; assert TIMEOUT == 2'", entry='quick')
+        save(tmp_path / 'test', dict(test, id=name, case='timeout', passed=True))
+        save(tmp_path / 'review', dict(id=name, reviewed_head=sha(repo), fix_commits=[fix], review_paths=['src/timeout.py'],
+                                       decision='pass', evidence='src/timeout.py:1'))
+        args = ['bug', 'close', name, '--fixed-in', '1.3.0'] if i < 2 else ['delivery', 'seal-materials', '--prepare-closed', name]
+        payload(mdf(python_exe, *args, '--repo', str(repo), '--delivery-record', str(record_file),
+                    '--reproduction', str(tmp_path / 'test'), '--review', str(tmp_path / 'review')))
+        if i == 1:
+            commit(repo)
+            first = sha(repo)
+    commit(repo)
+    folder = root / 'pending' / fix
+    backup = folder.rename(tmp_path / 'saved')
+    args = ('delivery', 'seal-materials', '--repo', str(repo))
+    failed = mdf(python_exe, *args)
+    from support_github_flow import error_of
+    assert failed.returncode and error_of(failed)['details']['commit'] == first and not (root / 'index.json').exists()
+    backup.rename(folder)
+    refs = payload(mdf(python_exe, *args))['result']['sealed']
+    assert [r['head'] for r in refs] == [first, sha(repo)]
+    assert len(read(root / 'records' / (refs[0]['sha256'] + '.json'))['payload']) == 2
+    assert not payload(mdf(python_exe, *args))['result']['sealed']
