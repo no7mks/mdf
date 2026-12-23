@@ -228,7 +228,8 @@ def integrate_target(repo, plan, head, target_ref):
     if result.returncode:
         raise MDFError("目标集成冲突；保留现场解决后补验", code="merge_conflict")
     from mdf_core.lifecycle.incremental_plan import build_plan
-    increment = build_plan(repo, repo, {"branch": plan["source"], "start_commit": plan["head"]}, explicit_base=head)
+    data = {"branch": plan["source"], "start_commit": plan["head"], "base_branch": target}
+    increment = build_plan(repo, repo, data, explicit_base=head, explicit_head=sha(repo, "HEAD"))
     raise MDFError("目标已集成；按增量 plan 补审补验并刷新记录及外部证据", code="integration_required", details=increment)
 
 

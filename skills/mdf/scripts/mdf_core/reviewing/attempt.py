@@ -5,7 +5,6 @@ from pathlib import Path
 from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
 from mdf_core.lifecycle.incremental_plan import build_plan, target_refs
 from mdf_core.workspace.gitutil import current_branch
-from mdf_core.workspace.workflow_policy import target_for
 from .report import require
 from .worktree import git, sha
 
@@ -47,8 +46,7 @@ def inputs(repo, data, state, head):
     old = state.get('review_snapshot')
     if old and old['head'] == head and old['base'] == state['base'] and state['review_remote'] == remote_of(state):
         return old['target_ref_oids']
-    refs = target_refs(repo, target_for(repo, data['branch'], data=data))
-    return {name: sha(repo, name) for name in sorted(refs)}
+    return target_refs(repo, data, head)
 
 
 def freeze_attempt(repo, path, kind, state, data, plan, refs):

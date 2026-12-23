@@ -671,10 +671,17 @@ def test_pre_left_binary_attribute_and_special_file(python_exe, tmp_path):
     incoming(other, 1, 0)
     merge(other)
     git(other, 'branch', '-f', 'develop', sha(other))
-    _, opts = integrate(exe, repo, tmp_path)
+    increment, opts = integrate(exe, repo, tmp_path)
+    link = 'src/link.py'
+    assert link in increment['review']['paths'] and link in increment['verify']['paths']
+    fact = increment['fact']
+    assert fact['action'] == 'audit' and link in fact['implementation']
+    assert fact['path_inputs']['implementation'] == sorted(set(fact['implementation']) - {link})
     run = full / 'next'
     payload(packet(exe, repo, run, *opts))
     plan = read(run / 'plan.json')['plan']
+    row, = (item for item in plan['classification']['paths'] if item['path'] == link)
+    assert row['kind'] == 'required_zero' and 'non_text_or_structural' in row['reasons']
     assert plan['classification']['counts'] == dict(changed=1, required_zero=4, reference=1)
     assert plan['classification']['reference_groups'][0]['paths'] == ['src/text.py']
     assert plan['size']['text_files'] == 3
