@@ -15,7 +15,7 @@ STAGES = ("design", "write-tests", "implement", "converge")
 
 
 def split_objectives_steps(text: str) -> tuple[str, str, str]:
-    """返回步骤区的前文、正文与后文。直接传入 checklist 时正文是全文。"""
+    """仅供 Fact 历史选点。缺标题时保留全文检索。"""
     heading = re.search(r"(?m)^## 步骤[ \t]*(?:\n|$)", text)
     if heading is None:
         return "", text, ""
@@ -25,21 +25,13 @@ def split_objectives_steps(text: str) -> tuple[str, str, str]:
     return text[:start], text[start:end], text[end:]
 
 
-def design_checklist_mark(text: str) -> str | None:
-    """返回步骤区 design 清单行的勾选符。没有该行时返回 None。"""
-    found = re.search(
-        r"(?m)^[-*]\s+\[([ xX])\]\s+design(?![\w-])",
-        split_objectives_steps(text)[1],
-    )
-    return found.group(1) if found else None
-
-
 def read_objectives(path: str | None) -> str:
     from mdf_core.foundation.constants import MARKER_RE
 
     if not path:
         raise MDFError("需要 --objectives-file", code="missing_objectives")
-    text = Path(path).read_text(encoding="utf-8")
+    from .objectives import read_text
+    text = read_text(Path(path))
     if not text.strip() or MARKER_RE.search(text):
         raise MDFError("objectives 不能为空", code="missing_objectives")
     return text
@@ -146,6 +138,84 @@ def locate(repo, slug=None, *, owner=None):
         from mdf_core.lifecycle.adhoc import require_identity
         require_identity(data)
     return root, data
+
+
+def roster_delivery(repo, owner):
+    """仅在工作区与 HEAD 都没有本次交付时才允许只改冻结配置。"""
+    import stat
+    from mdf_core.foundation.textutil import stable_semver
+
+    details = branch_details(owner, repo=repo)
+    slug = unreleased_slug(details)
+    current = f"changes/unreleased/{slug}/delivery.json"
+    candidates = {current}
+    named_hotfix = details["kind"] == "hotfix" and not details["version"]
+    if details["kind"] in {"release", "hotfix"} and details["version"]:
+        candidates.add(f"changes/{slug}/delivery.json")
+
+    try:
+        if named_hotfix:
+            changes = safe(repo, repo / "changes")
+            if changes.is_dir():
+                candidates.update(f"changes/{p.name}/delivery.json" for p in changes.iterdir() if stable_semver(p.name))
+        for path in candidates:
+            try:
+                mode = safe(repo, repo / path).stat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                raise MDFError(f"{path} 不是普通文件", code="invalid_delivery")
+    except OSError as exc:
+        raise MDFError("无法定位交付记录", code="invalid_delivery") from exc
+
+    root = material_root(repo, slug, owner=owner)
+    record = root / "delivery.json"
+    if record.is_file():
+        root, data = locate(repo, slug, owner=owner)
+        frozen = git(repo, "config", "--local", "--get", f"branch.{owner}.mdf-start-commit", check=False)
+        if frozen.returncode not in (0, 1) or (not frozen.returncode and frozen.stdout.strip() != data["start_commit"]):
+            raise MDFError("交付起点与冻结值不符", code="invalid_delivery")
+        if not named_hotfix or record.relative_to(repo).as_posix() == current:
+            return root, data
+    else:
+        data = None
+
+    # 无账本或只找到同名归档时，本地 config 不能证明 HEAD 中的实例归属。
+    paths = ["changes"] if named_hotfix else sorted(candidates)
+    head = git(repo, "rev-parse", "--verify", "HEAD^{commit}", check=False)
+    if head.returncode or not head.stdout.strip():
+        raise MDFError("无法解析交付分支 HEAD", code="invalid_delivery")
+    ref = head.stdout.strip()
+    listing = git(repo, "ls-tree", "-rz", "--name-only", ref, "--", *paths, check=False)
+    if listing.returncode:
+        raise MDFError("无法核对 HEAD 的交付记录", code="invalid_delivery")
+    records = []
+    for path in listing.stdout.split("\0"):
+        if not path:
+            continue
+        if not named_hotfix:
+            raise MDFError(f"HEAD 已跟踪 {path}，工作区缺失", code="invalid_delivery")
+        parts = path.split("/")
+        if path != current and (len(parts) != 3 or parts[-1] != "delivery.json" or not stable_semver(parts[1])):
+            continue
+        try:
+            fixed = json.loads(git(repo, "show", f"{ref}:{path}").stdout)
+        except (ValueError, MDFError) as exc:
+            raise MDFError(f"无法核对 HEAD:{path}", code="invalid_delivery") from exc
+        if path != current and isinstance(fixed, dict) and fixed.get("branch") and fixed["branch"] != owner:
+            continue
+        if (not isinstance(fixed, dict) or fixed.get("branch") != owner or fixed.get("slug") != slug
+                or (path != current and fixed.get("version") != parts[1])):
+            raise MDFError(f"HEAD:{path} 交付身份不符", code="invalid_delivery")
+        records.append((path, fixed))
+    if named_hotfix:
+        from .hotfix_version import select_record
+        selected = select_record(records)
+        if data and selected and selected[1].get("start_commit") == data["start_commit"]:
+            return root, data
+        if data or selected:
+            raise MDFError("同名 hotfix 归档与 HEAD 中的本次交付不符", code="invalid_delivery")
+    return None, None
 
 
 def digest(value):

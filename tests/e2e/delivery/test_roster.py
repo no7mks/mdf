@@ -19,7 +19,7 @@ def frozen(qa, dev, reviewers, **extra):
 def test_start_feature_zero_roster_has_no_role_trees(python_exe, tmp_path):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     result = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -38,7 +38,7 @@ def test_start_feature_zero_roster_has_no_role_trees(python_exe, tmp_path):
 def test_start_feature_two_devs_creates_indexed_branches(python_exe, tmp_path):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     result = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -67,7 +67,7 @@ def test_start_bugfix_can_set_reviewers_and_roles(python_exe, tmp_path):
 def test_start_named_roster_expands_and_overlays(python_exe, tmp_path):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     coop = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -82,7 +82,7 @@ def test_start_named_roster_expands_and_overlays(python_exe, tmp_path):
     (tmp_path / "overlay").mkdir()
     repo2 = local_repo(tmp_path / "overlay")
     obj2 = tmp_path / "overlay-objectives.md"
-    obj2.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj2.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     mixed = payload(mdf(
         python_exe, "start", "--repo", str(repo2), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj2),
@@ -95,7 +95,7 @@ def test_start_named_roster_expands_and_overlays(python_exe, tmp_path):
 def test_start_freezes_strategy_and_models(python_exe, tmp_path):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     result = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -120,7 +120,7 @@ def test_start_freezes_strategy_and_models(python_exe, tmp_path):
 def test_write_tests_on_owner_when_roster_zero(python_exe, tmp_path):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     started = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -151,7 +151,7 @@ def test_integrate_two_devs_merges_winner_and_deletes_loser(
 ):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     started = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -200,7 +200,7 @@ def test_integrate_two_devs_merges_winner_and_deletes_loser(
 def _design_feature(python_exe, tmp_path, *start_args):
     repo = local_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n交付健康接口。\n\n## 步骤\n\n- [ ] design\n")
     started = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj), *start_args,
@@ -228,6 +228,8 @@ def test_delivery_roster_locks_qa_dev_after_design(python_exe, tmp_path):
         python_exe, "delivery", "record", "--repo", str(owner), "--stage",
         "design", "--policy-file", str(policy), "--summary", "确认设计",
     ))
+    objectives = root / "objectives.md"
+    objectives.write_text(objectives.read_text().replace("[ ] design", "[x] design"))
     commit(owner)
     locked = mdf(
         python_exe, "delivery", "roster", "--repo", str(owner),

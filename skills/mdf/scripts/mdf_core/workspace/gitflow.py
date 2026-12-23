@@ -39,8 +39,8 @@ from mdf_core.lifecycle.delivery_state import (
     parse_has_dev,
     parse_needs_design,
     read_objectives as _read_objectives,
-    split_objectives_steps,
 )
+from mdf_core.lifecycle.objectives import require_release_order, start_steps
 
 
 ORIGIN = "origin"
@@ -264,21 +264,8 @@ def command_start(args) -> None:
         remote = f"refs/remotes/origin/{base}"
         config_ref = remote if _exists(repo, remote) else f"refs/tags/{support['create_from']}"
     source_modules(repo, config_ref)
-    before_steps, checklist, after_steps = split_objectives_steps(objectives)
-    checklist = re.sub(r"(?m)^- \[[ x]\] close-out(?:（[^\n]*）)?[ \t]*(?:\n|$)", "", checklist)
-    for required in ("catch-up", "consolidate"):
-        if not re.search(rf"(?m)^- \[[ x]\] {required}(?:（|$)", checklist):
-            checklist = checklist.rstrip() + f"\n- [ ] {required}\n"
     publish_before_merge = github and args.kind in {"release", "hotfix"} and not support
-    if publish_before_merge:
-        if not re.search(r"(?m)^- \[[ x]\] publish(?:（|$)", checklist):
-            checklist = checklist.rstrip() + "\n- [ ] publish（创建并推送 final tag）\n"
-    items = re.findall(r"(?m)^- \[[ x]\] (.+?)[ \t]*$", checklist)
-    steps = [item.split("（", 1)[0] for item in items]
-    expected_last = "publish" if publish_before_merge else "consolidate"
-    if not steps or steps[-1] != expected_last or "catch-up" not in steps or "consolidate" not in steps:
-        raise MDFError(f"交付清单须依次包含 catch-up、consolidate，并以 {expected_last} 结束", code="invalid_objectives")
-    objectives = before_steps + checklist + after_steps
+    objectives = start_steps(objectives, publish_before_merge)
     branch = f"{args.kind}/{suffix}"
     roster = freeze_roster(
         args.kind, args.qa, args.dev, args.reviewers,
@@ -311,6 +298,7 @@ def command_start(args) -> None:
         )
     if args.kind == "release":
         parse_has_dev(objectives)
+        require_release_order(objectives)
     if args.kind in {"release", "hotfix"}:
         for kind in ("release", "hotfix"):
             if kind != args.kind and _exists(repo, f"refs/heads/{kind}/{suffix}"):

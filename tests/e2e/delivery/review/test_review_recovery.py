@@ -725,7 +725,7 @@ def test_missing_mode_is_local_to_dependent_replay(python_exe, tmp_path):
         assert str(path) in message and 'events[0]' in message and '缺少 yolo' in message
     # 同一 Git common dir 的另一条完整事件链可正常续办。
     obj = tmp_path / 'manual.md'
-    obj.write_text('# 目标\n\n' + ''.join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
+    obj.write_text('# 目标\n\n## 步骤\n\n' + ''.join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
     other = Path(payload(mdf(exe, 'start', '--repo', str(primary), '--kind', 'feature', '--manual',
                              '--name', 'another', '--objectives-file', str(obj)))['worktree'])
     other_base = site(exe, other, tmp_path)

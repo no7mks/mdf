@@ -135,3 +135,73 @@ def test_hotfix_pick_uses_remote_support_coverage_before_local_branch_exists(pyt
                           "--pick-commit", fix, "--pick-commit", test, "--objectives-file", str(write_work_objectives(tmp_path))))
     route = payload(mdf(python_exe, "delivery", "route", "--repo", started["worktree"]))["result"]
     assert route["pending"] == ["pick", "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate"]
+
+
+@pytest.mark.parametrize("kind", ["hotfix", "bugfix"])
+def test_pick_replaces_only_visible_rows_after_validating_section(python_exe, tmp_path, kind):
+    repo, _, fix, _ = lines_with_fix(tmp_path, kind)
+    args = ("--pick-from", "support/1.2") if kind == "bugfix" else ("--version", "1.2.1")
+    if kind == "hotfix":
+        git(repo, "branch", "-D", "support/1.2")
+    obj = tmp_path / "pick.md"
+    command = ("start", "--repo", str(repo), "--kind", kind, *args, "--pick-commit", fix, "--objectives-file", str(obj))
+    before = "# 已确认\n移植范围\n- needs_design: no\n- [x] 区外\n"
+    after = "说明\n```\n* [x] 例子\n```\n## 准备说明\n环境\n"
+    old = "* [X] lint （说明）\n- [x] code-review\n* [x] pick\n"
+
+    def snapshot():
+        return (git(repo, "for-each-ref").stdout, git(repo, "worktree", "list", "--porcelain").stdout,
+                git(repo, "config", "--local", "--list").stdout)
+
+    for header in ("", "## 步骤\n## 步骤\n"):
+        obj.write_text(before + header + old + after)
+        state = snapshot()
+        assert error_of(mdf(python_exe, *command))["error"] == "invalid_objectives"
+        assert snapshot() == state
+    obj.write_text(before + "## 步骤\n" + old + after)
+    work = Path(payload(mdf(python_exe, *command))["worktree"])
+    from mdf_core.lifecycle.delivery_state import locate
+    root, data = locate(work)
+    pending = ["pick", "lint", "code-review", "verify branch", "fact audit", "catch-up", "consolidate"]
+    generated = "- [x] 确认目标与约束（start）\n" + "".join("- [ ] " + name + "\n" for name in pending)
+    assert (root / "objectives.md").read_text() == before + "## 步骤\n" + generated + after
+    assert data["needs_design"] is False and not data["roster"]["qa"] and not data["roster"]["dev"]
+    assert payload(mdf(python_exe, "delivery", "route", "--repo", str(work)))["result"]["pending"] == pending
+    assert payload(mdf(python_exe, "delivery", "roster", "--repo", str(work), "--qa-strategy", "partition"))["result"]["qa"] == 0
+
+
+def test_start_respects_existing_tail_and_rejects_missing_section(python_exe, tmp_path):
+    repo = github_flow_repo(tmp_path)
+    file = write_release_objectives(tmp_path)
+    command = ("start", "--repo", str(repo), "--kind", "release", "--version", "1.3.0", "--objectives-file", str(file))
+    text = file.read_text().replace("- [ ] catch-up", "* [X] catch-up  （完成）").replace("- [ ] consolidate", "* [ ] consolidate")
+    text = text.replace("- [ ] close-out", "* [X] close-out （清理）")
+    for header in ("", "## 步骤\n## 步骤"):
+        file.write_text(text.replace("## 步骤", header))
+        assert error_of(mdf(python_exe, *command))["error"] == "invalid_objectives"
+        assert not git(repo, "branch", "--list", "release/*").stdout
+    file.write_text(text)
+    work = Path(payload(mdf(python_exe, *command))["worktree"])
+    expected = text.replace("* [X] close-out （清理）", "- [ ] publish（创建并推送 final tag）")
+    assert (work / "changes/unreleased/1.3.0/objectives.md").read_text() == expected
+
+
+@pytest.mark.parametrize("early", ["catch-up", "fact audit", "code-review"])
+def test_release_orders_present_steps_before_creating_worktree(python_exe, tmp_path, early):
+    repo = github_flow_repo(tmp_path)
+    file = official_objectives(tmp_path, "release")
+    command = ("start", "--repo", str(repo), "--kind", "release", "--version", "1.3.0", "--objectives-file", str(file))
+    original = file.read_text().replace("- [ ] verify branch", "* [X] 自定义任务\n- [ ] verify branch")
+    row = next(line for line in original.splitlines(keepends=True) if line.startswith("- [ ] " + early))
+    target = "- [ ] lint" if early == "code-review" else "- [ ] verify branch"
+    file.write_text(original.replace(row, "").replace(target, row + target))
+    refs = git(repo, "for-each-ref").stdout
+    trees = git(repo, "worktree", "list", "--porcelain").stdout
+    config = git(repo, "config", "--local", "--list").stdout
+    assert error_of(mdf(python_exe, *command))["error"] == "invalid_objectives"
+    assert git(repo, "for-each-ref").stdout == refs
+    assert git(repo, "worktree", "list", "--porcelain").stdout == trees
+    assert git(repo, "config", "--local", "--list").stdout == config
+    file.write_text(original)
+    work = Path(payload(mdf(python_exe, *command))["worktree"])
+    assert (work / "changes/unreleased/1.3.0/objectives.md").read_text().startswith(original)

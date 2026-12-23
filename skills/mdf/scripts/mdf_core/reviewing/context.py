@@ -1,7 +1,6 @@
 """从固定 Git 对象提取审查上下文，不读取开发机配置。"""
 import hashlib
 import json
-import re
 from pathlib import Path, PurePosixPath
 
 from mdf_core.reviewing.scope import review_changes
@@ -9,7 +8,8 @@ from .planning import freeze
 from mdf_core.execution.modules import source_modules
 from mdf_core.foundation.errors import MDFError, emit
 from mdf_core.foundation.textutil import stable_semver
-from mdf_core.lifecycle.delivery_state import read_json, split_objectives_steps
+from mdf_core.lifecycle.delivery_state import read_json
+from mdf_core.lifecycle.objectives import parse_items, unique
 from mdf_core.lifecycle.roster import require_roster
 from mdf_core.workspace.gitutil import branch_details, repo_path, require_git_root, unreleased_slug
 from mdf_core.workspace.merge_policy import ancestor, git, manifest_at, sha
@@ -180,11 +180,14 @@ def context(repo, source=None, head=None, policy_ref=None, review_base=None, pre
         else:
             artifacts[root + "/" + name] = raw
     objectives = artifacts.get(root + "/objectives.md", "")
-    _, steps, _ = split_objectives_steps(objectives)
     from mdf_core.execution.coverage import valid_coverage
     artifact_config = source_modules(repo, artifact_ref)[0] if publication else scope_config
-    if not re.search(r"(?m)^- \[x\] code-review\s*$", steps):
-        incomplete.append("本地 code-review 尚未完成")
+    try:
+        review = unique(parse_items(objectives), "code-review")
+        if not review["checked"]:
+            incomplete.append(f"本地 code-review 尚未完成（objectives.md 第 {review['line']} 行未勾选）")
+    except MDFError as exc:
+        incomplete.append(f"本地 code-review 尚未完成（{exc}）")
     try:
         verification = json.loads(artifacts.get(root + "/verification-report.json", "{}"))
         if not isinstance(verification, dict) or verification.get("all_passed") is not True:

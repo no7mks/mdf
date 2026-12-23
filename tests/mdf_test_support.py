@@ -31,6 +31,24 @@ BUG_ID_RE = re.compile(r"^bug-[A-HJ-NP-Z0-9]{4}$")
 JOT_ID_RE = re.compile(r"^jot-[A-HJ-NP-Z0-9]{4}$")
 
 
+def official_objectives(tmp_path, kind, *, needs_design=True):
+    """保留模板的步骤与说明，仅填充参数并勾选 start 和跳过项。"""
+    release = kind == "release"
+    name = "release-objectives.md" if release else "objectives.md"
+    text = (skill_dir("mdf") / "assets/templates" / name).read_text()
+    fields = {"NEEDS_DESIGN": "yes" if needs_design else "no", "HAS_DEV": "yes", "RELEASE_WORK_LINE": "不联调",
+              "RELEASE_INTEGRATE": "不联调", "PRERELEASE_WORK": "无", "PROPOSAL_REFERENCE": "prp-0001"}
+    text = re.sub(r"\{\{MDF_([A-Z_]+)\}\}", lambda m: fields.get(m[1], "交付并验收健康状态接口。"), text)
+    checked = ["确认工作线与范围", "integrate", "完成预发布工作"] if release else ["确认目标与约束"]
+    if not needs_design:
+        checked += ["design", "write-tests", "implement"]
+    for step in checked:
+        text = text.replace("- [ ] " + step, "- [x] " + step)
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
 def write_release_objectives(
     tmp_path: Path, name: str = "release-objectives.md",
 ) -> Path:
@@ -64,7 +82,7 @@ def write_work_objectives(
 ) -> Path:
     path = tmp_path / name
     path.write_text(
-        "# 目标\n\n- needs_design: no\n\n"
+        "# 目标\n\n- needs_design: no\n\n## 步骤\n\n"
         "- [ ] 修复\n- [ ] converge\n- [ ] verify branch\n- [ ] fact audit\n- [ ] catch-up\n- [ ] consolidate\n",
         encoding="utf-8",
     )

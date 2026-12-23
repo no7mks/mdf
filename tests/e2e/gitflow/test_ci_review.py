@@ -143,7 +143,7 @@ def report_context(python_exe, tmp_path):
     delivery = dict(branch=source, start_commit=base, roster=named_roster('solo'))
     (root / 'delivery.json').write_text(json.dumps(delivery))
     (root / 'CHANGE.md').write_text(f'---\nchange_kind: feature\nsource_branch: {source}\nproposals: [prp-0001]\n---\n')
-    (root / 'objectives.md').write_text('# 目标\n\n- [ ] 修复\n')
+    (root / 'objectives.md').write_text('# 目标\n\n## 步骤\n\n- [ ] 修复\n')
     context = commit_review_context(python_exe, work)
     assert context['merge_base'] == context['delivery_base'] == base
     assert context['policy_ref'] != base and context['rules']['project'] == {'path': '.mdf/review.md', 'content': rule}

@@ -110,7 +110,7 @@ def configured_start(python_exe, tmp_path, *, covered=85, kind="feature", dirty=
     elif kind == "manual":
         obj = tmp_path / "manual.md"
         steps = ("人工工作", "lint", "code-review", "verify smoke", "fact update", "catch-up", "consolidate")
-        obj.write_text("# 交付目标\n\n- [x] start\n" + "".join(f"- [ ] {step}\n" for step in steps))
+        obj.write_text("# 交付目标\n\n## 步骤\n\n- [x] start\n" + "".join(f"- [ ] {step}\n" for step in steps))
         args = ("--manual", "--name", "sample", "--objectives-file", str(obj))
         kind = "feature"
     elif kind == "release":

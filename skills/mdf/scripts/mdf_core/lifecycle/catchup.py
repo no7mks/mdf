@@ -1,7 +1,7 @@
 """同步远端同名工作分支，并固定同步增量验收的 commit。"""
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import locate, read_json, write_json
-from mdf_core.lifecycle.stage_route import parse_items
+from mdf_core.lifecycle.delivery_state import locate, read_json, safe, write_json
+from mdf_core.lifecycle.objectives import check_commit, git_text, mark, parse_items, prerequisite, read_text, recorded, retry_index, unique, write_change
 from mdf_core.workspace.gitutil import current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import ancestor, git, sha
 from mdf_core.workspace.squash import common_dir
@@ -78,16 +78,14 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
     version = version or data.get("version")
-    objectives = root / "objectives.md"
+    objectives = safe(repo, root / "objectives.md")
     relative = objectives.relative_to(repo).as_posix()
-    text = git(repo, "show", f"HEAD:{relative}").stdout if complete else objectives.read_text()
+    text = read_text(objectives)
+    if complete and not recorded(repo, relative, text):
+        text = git_text(repo, f"HEAD:{relative}", checkout=True)
     items = parse_items(text)
-    item = next((i for i in items if i["name"] == "catch-up"), None)
-    if item is None:
-        raise MDFError("objectives 缺少 catch-up", code="invalid_objectives")
-    pending = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
-    if pending:
-        raise MDFError("catch-up 前置未完成", code="stage_prerequisite", details={"pending": pending})
+    item = prerequisite(items, "catch-up")
+    consolidate = unique(items, "consolidate", required=False) if item["checked"] and not complete else None
     path = state_path(repo, source)
     if complete and not path.is_file():
         raise MDFError("先执行 catch-up 取得增量验收计划", code="catchup_required")
@@ -130,12 +128,12 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
             state = {"base": state["base"], "previous_review": attempt.previous(state)}
         state["remote"] = remote
         write_json(path, state)
-        consolidated = any(i["name"] == "consolidate" and i["checked"] for i in items)
-        if item["checked"] and not consolidated:
-            text = text.replace(f"- [x] {item['label']}", f"- [ ] {item['label']}", 1)
-            objectives.write_text(text)
-            git(repo, "add", "--", str(objectives.relative_to(repo)))
+        if item["checked"] and not (consolidate and consolidate["checked"]):
+            reopened = mark(text, item, False)
+            write_change(objectives, text, reopened)
+            git(repo, "add", "--", relative)
             git(repo, "commit", "-m", "docs(release): 重新核对远端同步")
+            check_commit(repo, relative, reopened)
         if remote and not ancestor(repo, remote, "HEAD"):
             attempt.begin(repo, path, state, remote, sha(repo, "HEAD"))
             merged = git(repo, "merge", "--no-edit", "--ff", "-m", "chore(release): 同步远端同名分支", remote, check=False)
@@ -163,15 +161,14 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         attempt.complete_bound(repo, path, state, head, remote, retry_check=check_worktree)
         check_worktree()
         if desired != text:
-            objectives.write_text(desired)
+            write_change(objectives, text, desired)
             git(repo, "add", "--", str(objectives.relative_to(repo)))
             git(repo, "commit", "-m", "docs(release): 完成远端同步与增量验收")
         completed = sha(repo, "HEAD")
         if desired != text:
             parents = git(repo, "show", "-s", "--format=%P", completed).stdout.split()
             changed = set(git(repo, "diff", "--name-only", head, completed).stdout.splitlines())
-            recorded = git(repo, "show", f"{completed}:{relative}").stdout
-            if parents != [head] or changed != {relative} or recorded != desired:
+            if parents != [head] or changed != {relative} or not recorded(repo, relative, desired, completed):
                 raise MDFError("同步记录提交夹带未验收变化，保留现场重新验收", code="sync_review_required")
         elif completed != head:
             raise MDFError("验收完成前 HEAD 变化", code="sync_review_required")
@@ -184,11 +181,13 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
 
 def completion_text(text, item, head):
     import re
-    from mdf_core.lifecycle.stage_route import _tick
     baseline_pattern = re.compile(r"(?m)^[ \t]*(?:- )?catch-up 基线：[0-9a-f]{40}")
-    desired = _tick(text, item, "catch-up", {})
+    desired = mark(text, item)
     baseline = f"catch-up 基线：{head}"
-    return baseline_pattern.sub(baseline, desired) if baseline_pattern.search(desired) else desired.rstrip() + "\n\n" + baseline + "\n"
+    if baseline_pattern.search(desired):
+        return baseline_pattern.sub(baseline, desired)
+    newline = "\r\n" if "\r\n" in desired else "\n"
+    return desired + (newline if desired.endswith("\n") else newline * 2) + baseline + newline
 
 
 def require_completion_worktree(repo, path, original, desired):
@@ -197,7 +196,7 @@ def require_completion_worktree(repo, path, original, desired):
     if not dirty:
         return
     relative = path.relative_to(repo).as_posix()
-    if (dirty != {relative} or path.is_symlink() or path.read_text() != desired
+    if (dirty != {relative} or path.is_symlink() or read_text(path) != desired
             or git(repo, "diff", "--summary", "HEAD", "--", relative).stdout.strip()
-            or git(repo, "show", f":{relative}").stdout not in (original, desired)):
+            or not retry_index(repo, relative, original, desired)):
         ensure_clean(repo)

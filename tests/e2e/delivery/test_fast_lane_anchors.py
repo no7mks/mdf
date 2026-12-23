@@ -79,7 +79,7 @@ def test_finish_and_following_consolidate(python_exe, tmp_path, monkeypatch, mix
     payload(finished)
     assert not (repo / ".mdf/evidence.lock").exists()
     obj = tmp_path / "manual.md"
-    obj.write_text("# 目标\n\n" + "".join(f"- [{'x' if step == 'start' else ' '}] {step}\n" for step in STEPS))
+    obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [{'x' if step == 'start' else ' '}] {step}\n" for step in STEPS))
     started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature", "--manual",
                           "--name", "downstream", "--objectives-file", str(obj)))
     owner = Path(started["worktree"])

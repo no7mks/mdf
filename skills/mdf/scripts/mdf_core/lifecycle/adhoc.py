@@ -2,7 +2,7 @@
 from pathlib import Path
 
 from mdf_core.foundation.errors import MDFError
-from mdf_core.lifecycle.stage_route import parse_items
+from mdf_core.lifecycle.objectives import parse_items
 
 STEPS = ("工作", "lint", "code-review", "verify smart", "fact audit/update", "catch-up", "consolidate")
 
@@ -36,8 +36,10 @@ def create_ledger(repo, source, slug, base, work, *, target):
     identity = delivery_identity(source, slug, base, work, freeze_roster("adhoc"))
     if target:
         identity["target"] = target
+    text = objectives(work)
+    require_objectives(text, starting=True)
     write_json(root / "delivery.json", identity)
-    (root / "objectives.md").write_text(objectives(work), encoding="utf-8")
+    (root / "objectives.md").write_text(text, encoding="utf-8")
     git(repo, "add", "--", str(root.relative_to(repo)))
     git(repo, "commit", "--only", "-m", f"docs(delivery): 建立 {slug} 标准交付", "--", str(root.relative_to(repo)))
     git(repo, "config", "--local", f"branch.{source}.mdf-start-commit", base)

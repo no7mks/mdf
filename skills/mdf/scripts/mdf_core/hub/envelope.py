@@ -6,7 +6,8 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from mdf_core.lifecycle.delivery_state import design_checklist_mark, git, locate, split_objectives_steps
+from mdf_core.lifecycle.delivery_state import git, locate
+from mdf_core.lifecycle.objectives import design_item, parse_items, unique
 from mdf_core.lifecycle.roster import role_branch, role_branches, read_roster_config, roster_config_key
 from mdf_core.reviewing.context import rules_fingerprint
 from mdf_core.workspace.gitutil import branch_details, current_branch, worktree_map, require_git_root, unreleased_slug
@@ -25,9 +26,8 @@ def head(repo):
 
 
 def require_design_open(root, checked_message):
-    mark = design_checklist_mark((root / "objectives.md").read_text())
-    require(mark is not None, "objectives 缺少 design 项", "missing_design_item")
-    require(mark == " ", checked_message)
+    design = design_item(parse_items((root / "objectives.md").read_text()))
+    require(not design["checked"], checked_message)
 
 
 def direct_child_commit(repo, parent, child):
@@ -106,10 +106,10 @@ def handoff(task, output):
         require(task.get("prepared"), "缺少合入后的设计核验")
         check_role(task, design=True, output=output)
         root, data = locate(target)
-        steps = split_objectives_steps((root / "objectives.md").read_text())[1]
         if data["roster"][task["role"]] == 1:
-            require(re.search(r"(?m)^[-*]\s+\[[xX]\]\s+" + task["kind"] + r"(?![\w-])", steps),
-                    "objectives 未勾选本阶段", "missing_objectives")
+            text = git(target, "show", f"{output}:{(root / 'objectives.md').relative_to(target)}").stdout
+            item = unique(parse_items(text), task["kind"], code="missing_objectives")
+            require(item["checked"], "objectives 未勾选本阶段", "missing_objectives")
     elif task["role"] == "baseline":
         from mdf_core.lifecycle.delivery_state import committed_design
         require(direct_child_commit(owner, task["design_commit"], output),

@@ -11,7 +11,7 @@ def start_finishable(python_exe, tmp_path, kind):
     if kind == "feature":
         from mdf_core.lifecycle.manual import STEPS
         obj = tmp_path / "manual.md"
-        obj.write_text("# 目标\n\n" + "".join(
+        obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(
             f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS
         ))
         extra = ["--manual", "--name", "manual-work"]
@@ -24,7 +24,7 @@ def start_finishable(python_exe, tmp_path, kind):
     work = Path(data["worktree"])
     if kind == "feature":
         root = work / "changes/unreleased/manual-work"
-        (root / "objectives.md").write_text("# 目标\n\n" + "".join(
+        (root / "objectives.md").write_text("# 目标\n\n## 步骤\n\n" + "".join(
             f"- [x] {name}\n" for name in STEPS
         ))
         (root / "CHANGE.md").write_text(

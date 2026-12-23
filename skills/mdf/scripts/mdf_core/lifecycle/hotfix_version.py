@@ -47,11 +47,15 @@ def delivery_record(repo, source, *, ref=None):
         if not path.startswith("changes/unreleased/") and version != path.split("/")[1]:
             raise MDFError("hotfix 归档版本与目录不符", code="invalid_delivery")
         records.append((path, data))
+    return select_record(records)
+
+
+def select_record(records):
+    """优先在途实例，否则选最高版本归档。同一起点不能出现两份。"""
     if not records:
         return None
-    selected = records[0] if records[0][0].startswith("changes/unreleased/") else max(
-        records, key=lambda item: stable_semver(item[1]["version"]),
-    )
+    active = next((row for row in records if row[0].startswith("changes/unreleased/")), None)
+    selected = active or max(records, key=lambda item: stable_semver(item[1]["version"]))
     if sum(data.get("start_commit") == selected[1].get("start_commit") for _, data in records) > 1:
         raise MDFError("hotfix 交付材料存在多个目录", code="invalid_delivery")
     return selected

@@ -14,7 +14,7 @@ from support_delivery import *  # noqa: F403
 def test_design_requires_named_suites(python_exe, tmp_path, policy):
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n实现健康状态接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n实现健康状态接口。\n\n## 步骤\n\n- [ ] design\n")
     data = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                        "--proposal", "prp-0001", "--objectives-file", str(obj)))
     work = Path(data["worktree"])
