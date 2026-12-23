@@ -127,7 +127,7 @@ def test_two_readers_block_native_and_external_writers(tmp_path, monkeypatch):
             with native_operation(root, owner, "squash", [str(owner)]):
                 pytest.fail("读占用期间不能写入")
         assert "hub_busy" in invoke(owner, "dispatch", "--kind", "converge", "--slot", "converge",
-                                    "--payload-file", inputs(owner)).stderr
+                                    "--payload-file", inputs(owner, kind="converge")).stderr
         hub(owner, "release", *ids(job))
     with native_operation(root, owner, "squash", [str(owner)]):
         for args in (("--no-external",), ("--external", "all")):
