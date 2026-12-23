@@ -5,12 +5,16 @@ import json
 import pytest
 
 from mdf_test_support import git, mdf, payload
-from support_delivery import commit
+from support_delivery import commit, local_repo
 from support_pull import prepare
 
 
 def ready_context(python_exe, tmp_path, monkeypatch):
     repo, _, work, _ = prepare(python_exe, tmp_path, monkeypatch, 'feature')
+    return repo, work, commit_review_context(python_exe, work)
+
+
+def commit_review_context(python_exe, work):
     root = work / 'changes/unreleased/service-health'
     objectives = root / 'objectives.md'
     objectives.write_text(objectives.read_text().replace('[ ]', '[x]') + '\n- [x] lint\n- [x] code-review\n')
@@ -21,7 +25,7 @@ def ready_context(python_exe, tmp_path, monkeypatch):
     commit(work)
     result = payload(mdf(python_exe, 'review-context', '--repo', str(work), '--source', 'feature/service-health',
                          '--head', 'HEAD', '--policy-ref', 'develop'))['result']
-    return repo, work, result
+    return result
 
 
 from support_review import passing
@@ -96,10 +100,62 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
         assert failed.returncode != 0 and 'invalid_review_report' in failed.stderr
 
 
-@pytest.mark.parametrize('damage', ['head', 'rules', 'count', 'paths', 'incomplete', 'unadjudicated', 'reproduction'])
-def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeypatch, damage):
-    _, _, context = ready_context(python_exe, tmp_path, monkeypatch)
-    report = passing(context)
+def report_context(python_exe, tmp_path):
+    from mdf_core.lifecycle.roster import named_roster
+
+    work = local_repo(tmp_path)
+    base = git(work, 'rev-parse', 'master').stdout.strip()
+    git(work, 'checkout', 'develop')
+    manifest = work / '.mdf/manifest.yaml'
+    manifest.write_text(manifest.read_text() + '\nrules:\n  code-review: .mdf/review.md\n')
+    rule = '核对并发调用时的数据一致性。\n'
+    (work / '.mdf/review.md').write_text(rule)
+    commit(work)
+
+    source = 'feature/service-health'
+    git(work, 'checkout', '-b', source, base)
+    root = work / 'changes/unreleased/service-health'
+    root.mkdir(parents=True)
+    delivery = dict(branch=source, start_commit=base, roster=named_roster('solo'))
+    (root / 'delivery.json').write_text(json.dumps(delivery))
+    (root / 'CHANGE.md').write_text(f'---\nchange_kind: feature\nsource_branch: {source}\nproposals: [prp-0001]\n---\n')
+    (root / 'objectives.md').write_text('# 目标\n\n- [ ] 修复\n')
+    context = commit_review_context(python_exe, work)
+    assert context['merge_base'] == context['delivery_base'] == base
+    assert context['policy_ref'] != base and context['rules']['project'] == {'path': '.mdf/review.md', 'content': rule}
+    assert context['paths'] == ['src/service.py'] and not context['incomplete']
+    return context
+
+
+REPORT_ERRORS = {
+    'head': '报告 review_head 与本轮不符',
+    'rules': '$.reviewers[0].rules_sha256 reviewer rule 指纹不符',
+    'count': '独立报告份数与 plan 不符',
+    'paths': '$.reviewers[0].paths 分片路径与派发不符',
+    'incomplete': '应为 needs-review',
+    'unadjudicated': "仍有未裁定 finding ['r1-r1-f1']",
+    'reproduction': '应为 needs-review',
+}
+
+
+@pytest.mark.parametrize('damage', list(REPORT_ERRORS))
+def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, damage):
+    context = report_context(python_exe, tmp_path)
+    ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
+    original = json.dumps(context)
+    ctx.write_text(original)
+    args = ('review-report-check', '--context-file', str(ctx), '--report-file', str(output))
+
+    def check_valid(value):
+        output.write_text(json.dumps(value))
+        checked = payload(mdf(python_exe, *args))
+        assert checked['result']['valid'] and checked['result']['decision'] == value['decision']
+        assert checked['report'] == value
+
+    control = passing(context)
+    assert control['decision'] == 'pass'
+    check_valid(control)
+    report = copy.deepcopy(control)
     if damage == 'head':
         report['review_head'] = '0' * 40
     elif damage == 'rules':
@@ -107,7 +163,6 @@ def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeyp
     elif damage == 'count':
         report['reviewers'] = []
     elif damage == 'paths':
-        # 空 paths 在 context 无实现变更时仍合法；用越界路径强制失败。
         report['reviewers'][0]['paths'] = ['not-in-review-scope.py']
     elif damage == 'incomplete':
         report['incomplete'] = ['未核实']
@@ -117,11 +172,24 @@ def test_invalid_or_incomplete_reports_cannot_pass(python_exe, tmp_path, monkeyp
         if damage == 'reproduction':
             report['adjudications'] = [{'id': 'r1-r1-f1', 'decision': 'accepted', 'reason': '待复现',
                 'evidence': ['src/service.py:1'], 'impact_priority': 1, 'disposition': 'must_fix', 'impact_basis': '', 'needs_reproduction': True}]
-    ctx, output = tmp_path / 'context.json', tmp_path / 'report.json'
-    ctx.write_text(json.dumps(context))
-    output.write_text(json.dumps(report))
-    failed = mdf(python_exe, 'review-report-check', '--context-file', str(ctx), '--report-file', str(output))
+            # 同一 must_fix 在无需复现时应要求修改，待复现时必须转为 needs-review。
+            resolved = copy.deepcopy(report)
+            resolved['adjudications'][0]['needs_reproduction'] = False
+            resolved['decision'] = 'changes_requested'
+            check_valid(resolved)
+            check_valid({**report, 'decision': 'needs-review'})
+        else:
+            rejected = dict(id='r1-r1-f1', decision='rejected', reason='该行只赋常量', evidence=['src/service.py:1'],
+                            impact_priority=None, disposition='disproved', impact_basis='', needs_reproduction=False)
+            check_valid({**report, 'adjudications': [rejected]})
+
+    damaged = json.dumps(report)
+    output.write_text(damaged)
+    failed = mdf(python_exe, *args)
     assert failed.returncode != 0 and 'invalid_review_report' in failed.stderr
+    assert REPORT_ERRORS[damage] in failed.stderr
+    assert not failed.stdout and ctx.read_text() == original and output.read_text() == damaged
+    check_valid(control)
 
 
 @pytest.mark.parametrize('explicit', [False])

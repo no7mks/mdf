@@ -36,13 +36,34 @@ def test_usage_errors_are_logged(python_exe, tmp_path):
     assert json.loads((run / "meta.json").read_text())["exit_code"] == 1
 
 
-def test_worktree_calls_log_to_main_repository(python_exe, tmp_path):
-    repo, root, _ = setup_delivery(python_exe, tmp_path)
-    payload(mdf(python_exe, "delivery", "status", "--repo", str(repo)))
-    main = Path(git(repo, "rev-parse", "--path-format=absolute",
-                    "--git-common-dir").stdout.strip()).parent
-    assert latest(main / ".mdf/logs").name.endswith("-delivery")
-    assert not (repo / ".mdf/logs").exists()
+def logged_worktree_call(python_exe, main, repo, monkeypatch, *args):
+    assert (repo / ".git").is_file() and git_primary(repo) == main.resolve()
+    fallback = main.parent / "fallback"
+    monkeypatch.setenv("MDF_LOG_DIR", str(fallback))
+    logs = main / ".mdf/logs"
+    before = set(logs.glob("*"))
+    argv = [*args, "--repo", str(repo)]
+    result = payload(mdf(python_exe, *argv))
+    fresh, = set(logs.iterdir()) - before
+    assert fresh == latest(logs) and fresh.name.endswith("-" + args[0])
+    meta = json.loads((fresh / "meta.json").read_text())
+    assert meta["argv"] == argv and meta["exit_code"] == 0
+    assert json.loads((fresh / "stdout.log").read_text()) == result
+    assert (fresh / "stderr.log").is_file()
+    assert not (repo / ".mdf/logs").exists() and not fallback.exists()
+    return result
+
+
+def test_worktree_calls_log_to_main_repository(python_exe, tmp_path, monkeypatch):
+    main = local_repo(tmp_path)
+    data = payload(mdf(python_exe, "start", "--repo", str(main), "--kind", "feature",
+                       "--proposal", PRP_ID, "--roster", "solo", "--objectives-file", str(write_work_objectives(tmp_path))))
+    repo = Path(data["worktree"])
+    assert repo == main.resolve().parent / "repo-worktrees/feature/service-health"
+    delivery = repo / "changes/unreleased/service-health/delivery.json"
+    assert json.loads(delivery.read_text())["start_commit"] == data["start_commit"]
+    status = logged_worktree_call(python_exe, main, repo, monkeypatch, "delivery", "status")
+    assert status["result"]["worktrees"]["owner"]["path"] == str(repo)
 
 
 def test_unmanaged_directory_logs_to_fallback(python_exe, tmp_path, monkeypatch):
@@ -55,20 +76,31 @@ def test_unmanaged_directory_logs_to_fallback(python_exe, tmp_path, monkeypatch)
     assert latest(fallback).name.endswith("-check")
 
 
-def test_verify_keeps_full_output_of_every_entry(python_exe, tmp_path):
-    repo, root = converge_ready(python_exe, tmp_path)
+def test_verify_keeps_full_output_of_every_entry(python_exe, tmp_path, monkeypatch):
+    main = local_repo(tmp_path)
+    repo = tmp_path / "repo-worktrees/feature/service-health"
+    git(main, "worktree", "add", "-b", "feature/service-health", str(repo), "develop")
+    root = repo / "changes/unreleased/service-health"
     patch_module_command(
         repo, "lint", lambda _: "python3 -c 'print(9000 * chr(120))'"
     )
     commit(repo, "test: lint 长输出")
-    payload(mdf(python_exe, "verify", "--scope", "branch", "--repo", str(repo)))
+    result = logged_worktree_call(python_exe, main, repo, monkeypatch, "verify", "--scope", "branch")
     evidence = json.loads((root / "verification-report.json").read_text())
-    logs = {item["id"]: item["log"] for item in evidence["results"]}
-    assert set(logs) == {
+    assert result["operation"] == "verify-branch-run" and evidence == result["result"]
+    assert evidence["all_passed"] and evidence["branch"] == "feature/service-health"
+    entries = evidence["results"]
+    assert [item["id"] for item in entries] == [
         "lint:default", "build:default", "quick:default", "smoke:default",
-    }
-    assert (repo / logs["lint:default"] / "stdout.log").read_text() == 9000 * "x" + "\n"
-    assert (repo / logs["build:default"] / "stderr.log").is_file()
+    ]
+    assert len({item["log"] for item in entries}) == 4
+    for item in entries:
+        assert item["passed"] and item["exit_code"] == 0 and "clear_commit" not in item
+        log = repo / item["log"]
+        assert log.parent == repo / ".mdf/reports"
+        assert (log / "stdout.log").is_file() and (log / "stderr.log").is_file()
+        if item["id"] == "lint:default":
+            assert (log / "stdout.log").read_bytes() == b"x" * 9000 + b"\n"
 
 
 @pytest.mark.parametrize("existing_logs", [False, True])

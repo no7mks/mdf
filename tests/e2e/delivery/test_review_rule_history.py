@@ -207,12 +207,16 @@ def test_design_history(python_exe, tmp_path, via):
         source = Path(read(statement)['audit'])
         original = source.read_bytes()
         save(source, dict(read(source), mode='quick', semantic_review=False))
-        with pytest.raises(MDFError):
+        with pytest.raises(MDFError, match='提供原 fact-audit --against'):
             freeze_parent(repo, data, sha(repo))
         source.write_bytes(original)
         binding = freeze_parent(repo, data, sha(repo))
-    assert binding['design_rule_reviews'][0]['head'] == right
-    snap = dict(base=sha(repo), **freeze_parent(repo, data, sha(repo)))
+    review, = binding['design_rule_reviews']
+    assert review['left'] == left and review['head'] == right
+    assert review['paths'] == ['.agents/rules/design.md']
+    # freeze 直接复查首次成功冻结的快照，其他入口须另取合流父证据。
+    base = sha(repo)
+    snap = dict(base=base, **(binding if via == 'freeze' else freeze_parent(repo, data, base)))
     check_frozen_parent(repo, data, snap)
     original = read(statement)
     save(statement, dict(original, decision='unknown'))
@@ -342,15 +346,28 @@ def test_shared_role(python_exe, tmp_path, raw):
         assert payload(record(exe, repo, full))['result']['recorded']
     root, _ = dispatch(exe, repo, full)
     payload(packet(exe, repo, root, '--stage', 'recheck'))
+    left = sha(repo)
     rule.write_text('# 新要求\n')
     commit(repo)
     nxt = root / 'next'
+    # 兼任测试或实现也不能把规则变化当作普通代码补审。
+    blocked = error_of(packet(exe, repo, nxt, '--verify-recheck', '--single-incremental', '--against', left))
+    assert blocked['error'] == 'invalid_review_report'
+    assert blocked['details']['reason'] == 'rules' and blocked['details']['path'] == raw
+    assert not nxt.exists()
     payload(packet(exe, repo, nxt, '--force'))
     plan = read(nxt / 'plan.json')['plan']
+    shard = read(nxt / 'shard-r1.json')
+    change, = plan['rule_diffs']
+    assert shard['rule_diffs'] == [change]
+    assert change['stage'] == 'design' and change['left'] == left and change['head'] == sha(repo)
+    assert change['before']['path'] == change['after']['path'] == raw
+    assert change['before']['content'] == '# 原规则\n' and change['after']['content'] == '# 新要求\n'
     if raw.startswith('docs/'):
         assert raw in plan['contract_changes'] and plan['boundaries']
+        assert any(edge['kind'] == 'contract_change' and edge['contract'] == raw for edge in plan['boundaries'])
     else:
-        assert raw in read(nxt / 'shard-r1.json')['paths']
+        assert raw in shard['paths']
     finish(exe, repo, nxt)
     assert payload(record(exe, repo, nxt))['result']['recorded']
 

@@ -162,6 +162,6 @@ def writer(owner, task, monkeypatch, *, split=False):
     payload(report(work, task, monkeypatch, output=sha(work)))
     assert hub(owner, "wait", "--task", task["task_id"])["tasks"][0]["status"] == "done_pending_accept"
     assert "hub_busy" in invoke(owner, "dispatch", "--kind", label, "--slot", task["slot"],
-                                "--payload-file", inputs(owner, round="again"), "--no-external").stderr
+                                "--payload-file", inputs(owner, kind=label, round="again"), "--no-external").stderr
     hub(owner, "release", *ids(task))
     return work

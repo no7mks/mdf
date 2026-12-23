@@ -5,7 +5,7 @@ import pytest
 
 from support_review import adjudicate
 from mdf_core.lifecycle import consolidation, target_integration
-from mdf_core.lifecycle.delivery_state import write_json
+from mdf_core.lifecycle.delivery_state import digest, write_json
 from mdf_core.reviewing.history import pointer_file
 from mdf_core.workspace.clear_commits import load
 from mdf_test_support import git, mdf, payload
@@ -405,11 +405,16 @@ def test_git_batch_and_text_proof(python_exe, tmp_path, monkeypatch):
     assert evidence.binary_objects(repo, {binary, plain}) == {binary}
     with pytest.raises(MDFError):
         evidence.binary_objects(repo, {'0' * 40})
-    commits = set()
-    for i in range(100):
-        (other / 'src/多 行.py').write_text(str(i))
-        commit(other)
-        commits.add(sha(other))
+    base = sha(other)
+    path = other / 'src/多 行.py'
+    path.write_text('0')
+    commit(other)
+    # 仍逐次提交同一路径，待历史完整后一次取回所有 OID。
+    for i in range(1, 100):
+        path.write_text(str(i))
+        git(other, 'commit', '-am', 'test: 提交当前阶段')
+    commits = set(git(other, 'rev-list', f'{base}..HEAD').stdout.splitlines())
+    assert len(commits) == 100
     calls = []
     run = evidence.subprocess.run
 
@@ -468,27 +473,94 @@ def test_atomic_binding_and_pointer_loss(python_exe, tmp_path, monkeypatch):
 def test_bound_retry_and_superseding_implementation(python_exe, tmp_path):
     exe = python_exe
     other, repo, full = prepare(exe, tmp_path, 1)
+    pointer = pointer_file(repo, read(repo / 'changes/unreleased/service-health/delivery.json'))
+    original = read(pointer)
+    state = target_integration.state_path(repo, 'feature/service-health')
+    assert original['root'] == original['last'] == str(full)
+    assert original['head'] == load(repo, 'code_review') == sha(repo)
+    assert original['plan_sha256'] == read(full / 'plan.json')['plan_sha256']
+
+    def check_binding(folder, summary, parent_sha, old_ids):
+        current = read(state)
+        saved = read(folder / 'plan.json')
+        plan = saved['plan']
+        shard = read(folder / 'shard-r1.json')
+        assert read(pointer) == original and current['review_pointer'] == digest(original)
+        assert current['review_bound'] and 'accepted_head' not in current
+        assert saved['review_snapshot'] == current['review_snapshot']
+        assert saved['head'] == current['review_snapshot']['head'] == sha(repo)
+        assert summary['result']['snapshot_digest'] == saved['snapshot_digest'] == shard['snapshot_digest']
+        assert summary['result']['plan_sha256'] == saved['plan_sha256'] == plan['plan_sha256'] == shard['plan_sha256']
+        assert current['review_binding'] == dict(run_dir=str(folder), plan_sha256=saved['plan_sha256'],
+                                                 parent_plan_sha256=parent_sha, snapshot_sha256=digest(saved['review_snapshot']))
+        assert plan['history_verified'] and plan['parent_plan_sha256'] == parent_sha
+        assert [f['id'] for items in plan['assigned_previous_findings'].values() for f in items] == old_ids
+        assert [f['id'] for f in shard['assigned_previous_findings']] == old_ids
+        return current, saved, shard
+
     incoming(other, 1, 1)
     first, opts = integrate(exe, repo, tmp_path)
     run = full / 'next'
+    pending = read(state)
+    assert not pending['review_bound'] and not pending.get('review_binding')
+    assert first['base'] == original['head'] and pending['review_pointer'] == digest(original)
     summary = payload(packet(exe, repo, run, *opts))
+    bound, saved, shard = check_binding(run, summary, original['plan_sha256'], [])
+    assert saved['review_snapshot']['merge']['commit'] == first['head']
+    classification = saved['plan']['classification']
+    assert classification['counts'] == dict(changed=1, required_zero=0, reference=1)
+    assert sorted((p['path'], p['kind'], p['reasons']) for p in classification['paths']) == [
+        ('src/new0.py', 'changed', ['git_delta']),
+        ('src/ref0.py', 'reference', ['upstream_restore']),
+    ]
+    assert bound['review_snapshot'] == pending['review_snapshot']
     assert payload(packet(exe, repo, run, *opts)) == summary
+    assert read(state) == bound and read(pointer) == original
+    assert read(run / 'plan.json') == saved and read(run / 'shard-r1.json') == shard
     finish_pages(exe, repo, run, finding=True)
-    payload(verify(exe, repo, run))
+    old_ids = ['r2-r1-f1']
+    assert [f['id'] for f in read(run / 'reports/r1.json')['findings']] == old_ids
+    verified = payload(verify(exe, repo, run))['result']
+    assert verified['valid'] and verified['history_verified'] and verified['checked_head'] == first['head']
+    prior = read(state)
     (repo / 'src/extra.py').write_text('extra\n')
     commit(repo)
     consolidate(repo)
-    assert complete(exe, repo).returncode
-    assert verify(exe, repo, run).returncode
+
+    def check_stale(failed):
+        assert failed.returncode and 'invalid_review_report' in failed.stderr
+        assert '材料区间夹带其他文件' in failed.stderr and 'src/extra.py' in failed.stderr
+        assert read(state) == prior and read(run / 'verification.json') == verified and read(pointer) == original
+
+    check_stale(complete(exe, repo))
+    check_stale(verify(exe, repo, run))
     replacement, opts = integrate(exe, repo, tmp_path)
     assert replacement['base'] == first['base'] and 'src/extra.py' in replacement['review']['paths']
-    assert complete(exe, repo).returncode
+    pending = read(state)
+    assert not pending['review_bound'] and not pending.get('review_binding')
+    assert all(pending['superseded'][key] == value for key, value in prior['review_binding'].items())
+    failed = complete(exe, repo)
+    assert failed.returncode and '本轮合流须完成绑定复核' in failed.stderr
+    assert read(state) == pending and read(pointer) == original
     next_run = run / 'next'
-    payload(packet(exe, repo, next_run, *opts))
-    assert read(next_run / 'shard-r1.json')['assigned_previous_findings']
+    updated = payload(packet(exe, repo, next_run, *opts))
+    assert updated['result']['plan_sha256'] != verified['plan_sha256']
+    _, rebound, _ = check_binding(next_run, updated, verified['plan_sha256'], old_ids)
+    # 父链仍已验证，但新增实现后的 HEAD 不再是原双亲合流提交。
+    assert rebound['review_snapshot']['merge'] is None
+    classification = rebound['plan']['classification']
+    assert classification['counts'] == dict(changed=2, required_zero=1, reference=0)
+    assert sorted((p['path'], p['kind'], p['reasons']) for p in classification['paths']) == [
+        ('src/extra.py', 'changed', ['git_delta']),
+        ('src/new0.py', 'changed', ['git_delta']),
+        ('src/ref0.py', 'required_zero', ['topology_unverified']),
+    ]
     finish_pages(exe, repo, next_run)
-    payload(verify(exe, repo, next_run))
+    assert [(f['id'], f['state']) for f in read(next_run / 'reports/r1.json')['previous_findings']] == [('r2-r1-f1', 'resolved')]
+    result = payload(verify(exe, repo, next_run))['result']
+    assert result['valid'] and result['history_verified'] and result['checked_head'] == replacement['head']
     assert payload(complete(exe, repo))['completed']
+    assert read(state)['accepted_head'] == replacement['head'] and read(pointer) == original
 
 
 @pytest.mark.parametrize('external', [False, True])
