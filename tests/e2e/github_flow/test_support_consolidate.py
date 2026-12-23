@@ -165,3 +165,32 @@ def test_support_rejects_rewrite_of_protected_bug_link(python_exe, tmp_path):
     assert git(work, "status", "--porcelain").stdout == ""
     assert (work / "docs/proposals" / PRP_NAME).is_file()
     assert not (work / "changes/1.2.1").exists()
+
+
+@pytest.mark.parametrize("slug", [False, True])
+def test_support_archive_proof_binds_original_owner_and_page(python_exe, tmp_path, slug):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.delivery_state import locate, read_json
+    from mdf_core.reviewing.materials import material_gap, proof_path
+    _, _, repo, change = prepare_hotfix(python_exe, tmp_path, slug=slug)
+    parent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    result = consolidate_hotfix(python_exe, repo, change)
+    head = result['head']
+    _, data = locate(repo)
+    path = proof_path(repo, data, head)
+    proof = read_json(path)
+    release = proof['release']
+    assert release['version'] == '1.2.1' and release['destination'] == 'changes/1.2.1'
+    assert release['target'] == 'support/1.2' and release['notes']['input'] is None
+    assert release['notes']['output']['path'] == 'changes/1.2.1/release-notes-1.2.1.html'
+    assert not any(row['path'].startswith('docs/bugs/') for row in proof['steps'][0]['rows'])
+    if slug:
+        assert release['resolution']['source'] == 'patch' and release['resolution']['base_ref'] == 'support/1.2'
+    material_gap(repo, parent, head, data)
+    original = path.read_bytes()
+    path.write_text(json.dumps(dict(proof, expected_tree='0' * 40)))
+    with pytest.raises(MDFError) as error:
+        material_gap(repo, parent, head, data)
+    assert error.value.details['reason'] == 'proof_digest'
+    path.write_bytes(original)
+    material_gap(repo, parent, head, data)

@@ -32,7 +32,7 @@ def test_fact_entry_requires_real_checked_round(python_exe, tmp_path, authorized
     repo, _, full = reviewed(exe, tmp_path)
     left = sha(repo)
     with (repo / 'README.md').open('a') as stream:
-        stream.write('\n[文档](docs/README.md)\n')
+        stream.write('# 使用入口\n\n[文档](docs/README.md)\n')
     commit(repo)
     if authorized:
         fact_approval(exe, repo, tmp_path, left, 'README.md', 'user')
@@ -135,13 +135,17 @@ def test_real_feature_fact_bug_prp_then_target(python_exe, tmp_path):
     root, _ = recheck(exe, repo, initial, full)
     base = sha(repo)
     with (repo / 'README.md').open('a') as stream:
-        stream.write('\n[使用指南](docs/user-guide/README.md)\n')
+        stream.write('# 使用入口\n\n[使用指南](docs/user-guide/README.md)\n')
     commit(repo)
     fact_approval(exe, repo, tmp_path, base, 'README.md', 'user')
     prepare_materials(exe, repo, ledger)
     change = ledger / 'CHANGE.md'
     change.write_text(change.read_text().replace('fixed: []', 'fixed: [bug-CD34]'))
+    objectives = ledger / 'objectives.md'
+    objectives.write_text(objectives.read_text().replace('- [x] catch-up', '- [ ] catch-up'))
     commit(repo)
+    sync = payload(mdf(exe, 'catch-up', '--repo', str(repo)))
+    payload(mdf(exe, 'catch-up', '--repo', str(repo), '--complete', '--reviewed-head', sync['head'], '--summary', '核对本次交付材料'))
     result = payload(mdf(exe, 'consolidate', '--repo', str(repo)))
     _, data = locate(repo)
     receipt = read(record_path(repo, data['branch']))
@@ -151,6 +155,11 @@ def test_real_feature_fact_bug_prp_then_target(python_exe, tmp_path):
     advance_target(tmp_path / 'repo', 'advance after fact')
     _, opts = integrate(exe, repo, tmp_path)
     run = root / 'next'
+    from mdf_core.workspace.gitutil import git_common_dir
+    index, = (git_common_dir(repo) / 'mdf/review-materials').glob('*/index.json')
+    backup = index.rename(tmp_path / 'original-index.json')
+    assert packet(exe, repo, run, *opts).returncode and not (run / 'plan.json').exists()
+    backup.rename(index)
     payload(packet(exe, repo, run, *opts))
     snap = read(run / 'plan.json')['review_snapshot']
     assert snap['material_proofs'] == receipt['proofs'] and snap['material_refs'][0]['kind'] == 'fact'
