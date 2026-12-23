@@ -243,21 +243,32 @@ def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, e
         option, value = '--previous-report', str(previous)
     output = tmp_path / 'context.json'
     args = ('review-context', '--repo', str(work), '--against', 'HEAD')
-    failed = mdf(python_exe, *args, option, value, '--output-file', str(output))
+    # 空 JSON 对象再经过独立进程的参数解析和文件读取，其他四项走进程内 CLI。
+    def invoke(*extra_args):
+        if key == 'previous':
+            from _support import run
+            from conftest import skill_dir
+            return run([python_exe, '-B', str(skill_dir('mdf') / 'scripts/mdf.py'), *args, *extra_args, '--output-file', str(output)])
+        return mdf(python_exe, *args, *extra_args, '--output-file', str(output))
+
+    def state():
+        return {p: p.read_bytes() for p in work.rglob('*') if p.is_file()}
+
+    before = state()
+    failed = invoke(option, value)
     assert failed.returncode == 1 and failed.stdout == ''
     failure = json.loads(failed.stderr)
     assert failure['error'] == 'invalid_arguments' and failure['message'] == message
     assert failure['details'] is None and not output.exists()
     if key == 'previous':
         assert previous.read_text() == '{}'
-    assert not git(work, 'status', '--porcelain').stdout
-    assert git(work, 'rev-parse', 'HEAD').stdout.strip() == head
+    assert state() == before
 
     valid = context(work, against='HEAD')
     assert valid['mode'] == 'against' and valid['against'] == valid['head'] == head
     assert valid['paths'] == [] and not valid['diff'] and valid['incomplete'] == []
     assert validate(valid, passing(valid))['decision'] == 'pass'
-    retry = mdf(python_exe, *args, '--output-file', str(output))
+    retry = invoke()
     summary = payload(retry)['result']
     assert retry.stderr == '' and summary['context_sha256'] == valid['context_sha256']
     assert json.loads(output.read_text()) == valid
