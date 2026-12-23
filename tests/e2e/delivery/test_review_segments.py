@@ -430,6 +430,14 @@ def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_pa
 
 @pytest.mark.parametrize('regressed', [True, False])
 def test_incremental_latest_case_result_and_readonly_replay(python_exe, tmp_path, regressed):
+    pair_history(python_exe, tmp_path, regressed, mixed=not regressed)
+
+
+def test_incremental_bound_sources_never_regenerated(python_exe, tmp_path):
+    pair_history(python_exe, tmp_path, False, mixed=False)
+
+
+def pair_history(python_exe, tmp_path, regressed, *, mixed):
     from copy import deepcopy
     from mdf_core.execution.verify_run import run_verify_command
     from mdf_core.foundation.errors import MDFError
@@ -463,7 +471,7 @@ def test_incremental_latest_case_result_and_readonly_replay(python_exe, tmp_path
         assert run['exit_code'] == exit_code
         runs.append(run)
 
-    retry(True, False, '::test_a' if regressed else '', 0 if regressed else 1)
+    retry(True, False, '' if mixed else '::test_a', 1 if mixed else 0)
     if regressed:
         retry(False, False, '::test_a', 1)
     retry(not regressed, True, '::test_b', 0)
