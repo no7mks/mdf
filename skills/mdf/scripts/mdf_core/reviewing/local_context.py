@@ -278,6 +278,7 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
                 plan['superseded_sha256'] = anchor['replaced']['evidence_sha256']
             plan['plan_sha256'] = digest(plan)
         if ref:
+            ctx['inherited_failures'] = failures
             from .extensions import carry_edges
             plan = ctx['review_plan']
             plan.pop('plan_sha256')

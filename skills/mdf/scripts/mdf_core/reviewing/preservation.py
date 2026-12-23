@@ -54,6 +54,11 @@ def collect(repo, source, original, prior):
         require(not saved.get('review_snapshot') and not saved.get('integration_repair')
                 and not saved['context_file'] and not saved['dirty'], f'不能移动在途绑定 {folder}')
         ctx, record = prepare_run(repo, original, saved['request'], saved=saved, historical=True, original=original, prior_repair=parent, storage=folder)
+        if ctx.get('inherited_failures') is not None:
+            inherited = ctx['previous_report']
+            findings.update(old_findings(inherited))
+            retained.update(summaries(inherited))
+            failed.extend(ctx['inherited_failures'])
         if folder != source:
             validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
         plans.append(saved['plan_sha256'])
@@ -124,6 +129,7 @@ def collect(repo, source, original, prior):
             break
         folder = folder / 'repair'
         original = original / 'repair'
+    failed = list({digest(item): item for item in failed}.values())
     previous = dict(prior, reviewers=[], adjudications=[], retained_adjudications=retained, boundary_review=dict(findings=list(findings.values()),
                                                             checks=[v['check'] for v in failed]))
     return previous, plans, failed
