@@ -529,10 +529,6 @@ def confirm_skip(repo, raw, root, location, request, record, active):
         require(not root.exists() or not any(root.iterdir()), f'{root} 非空，保留现场，真实派发请按原请求续办')
 
     vacant()
-    # 用新一次验父重算，不能拿已保存的 parent 代替当前实例指针和冻结前缀。
-    with review_object_reads(fresh=True):
-        _, current = prepare_run(repo, root, request)
-    require(current == record, '验父后审查输入变化，请按原入口重试')
     runs = {str(root)}
     if record['parent']:
         runs.update((record['parent']['root'], record['parent']['last']))
@@ -540,6 +536,10 @@ def confirm_skip(repo, raw, root, location, request, record, active):
         for task in (*state['active'].values(), *state['native'].values()):
             require(str(repo) not in task.get('write_set', []) and task.get('review_dir') not in runs
                     and task.get('plan_sha256') != record['plan_sha256'], f'{root} 仍有在途任务，请按原入口结清')
+        # 等待 Hub 锁期间，仓外回执和实例指针都可能变化。取得锁后再独立验父。
+        with review_object_reads(fresh=True):
+            _, current = prepare_run(repo, root, request)
+        require(current == record, '验父后审查输入变化，请按原入口重试')
         require(git_is_clean(repo) and sha(repo, 'HEAD') == record['head'] and snapshot(repo) == record['snapshot_digest'],
                 '验父后 HEAD 或工作区快照漂移')
         data = delivery_of(repo)
@@ -548,6 +548,55 @@ def confirm_skip(repo, raw, root, location, request, record, active):
         if active:
             require(digest(read_json(path)) == digest(active[1]), f'{path} 合流记录发生变化')
         vacant()
+
+
+def published_file(path):
+    import hashlib
+    import stat
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode), f'{path} 不是普通派发文件，保留现场')
+    return info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, hashlib.sha256(path.read_bytes()).digest()
+
+
+def withdraw_unbound(root, pending, binding, published, files, existed):
+    from os.path import samestat
+    from tempfile import mkdtemp
+    path, state = pending
+    directory, receipts = published
+    if read_json(path).get('review_binding') == binding:
+        return
+
+    def unchanged(folder):
+        require(samestat(folder.lstat(), directory) and read_json(path) == state, f'{root} 目录或绑定发生变化，保留现场')
+        require({p.name for p in folder.iterdir()} == {*files, 'reports'}, f'{root} 派发文件集合变化，保留现场')
+        reports = folder / 'reports'
+        require(samestat(reports.lstat(), receipts) and not any(reports.iterdir()), f'{root}/reports 已变化，保留现场')
+        for name, stamp in files.items():
+            require(published_file(folder / name) == stamp, f'{root / name} 已变化，保留现场')
+
+    unchanged(root)
+    # 先隔离公开位置，再复核 rename 期间的写入。不得把公开过的目录交给递归清理。
+    private = Path(mkdtemp(dir=root.parent))
+    try:
+        root.replace(private)
+    except BaseException:
+        private.rmdir()
+        raise
+    try:
+        unchanged(private)
+        for name, stamp in files.items():
+            file = private / name
+            require(published_file(file) == stamp, f'{root / name} 撤回期间变化，保留现场')
+            file.unlink()
+        (private / 'reports').rmdir()
+        private.rmdir()
+    except BaseException as exc:
+        if root.exists() or root.is_symlink():
+            raise MDFError(f'{root} 已占用，撤回现场保留在 {private}', code='invalid_review_report') from exc
+        private.rename(root)
+        raise MDFError(f'{root} 撤回期间变化，已保留现场：{exc}', code='invalid_review_report') from exc
+    if existed:
+        root.mkdir()
 
 
 def publish_shards(repo, root, ctx, record, pending, raw, location):
@@ -615,7 +664,9 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
                 with history.Evaluation().reading():
                     check_frozen_parent(repo, delivery_of(repo), record['review_snapshot'], anchor=record['parent'])
             require(not root.exists() or not any(root.iterdir()), f'{root} 合流派发期间目录已占用')
-            published = stage.stat()
+            published = stage.stat(), (stage / 'reports').stat()
+            names = [*packets, 'plan.json', *(f'index-{key}.json' for key in packet_files.indexes(ctx))]
+            files = {name: published_file(stage / name) for name in names}
             binding = attempt.binding(root, record)
             stage.replace(root)
             try:
@@ -626,11 +677,7 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
                 write_json(path, dict(state, review_binding=binding, review_bound=True,
                                       observed=superseded.observed(root), reports_stamp=(root / 'reports').stat().st_mtime_ns))
             except BaseException:
-                # 仅撤回本次发布的目录，不能移走其他进程的成功结果。
-                if root.exists() and root.lstat().st_ino == published.st_ino and read_json(path).get('review_binding') != binding:
-                    root.replace(stage)
-                    if location[1] is not None:
-                        root.mkdir()
+                withdraw_unbound(root, pending, binding, published, files, location[1] is not None)
                 raise
         elif switch:
             from .preservation import isolate

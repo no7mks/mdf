@@ -576,8 +576,8 @@ def test_previous_binding_and_pending_drift(python_exe, tmp_path, monkeypatch):
     assert payload(complete(exe, repo, 'catch-up'))['completed']
 
 
-@pytest.mark.parametrize('competitor', [False, True])
-def test_binding_failure_preserves_winner(python_exe, tmp_path, monkeypatch, competitor):
+@pytest.mark.parametrize('competitor,empty', [(False, False), (False, True), (True, True)])
+def test_binding_failure_preserves_winner(python_exe, tmp_path, monkeypatch, competitor, empty):
     from mdf_core.foundation.errors import MDFError
     from mdf_core.lifecycle import delivery_state
     from test_review_integration import incoming
@@ -587,7 +587,8 @@ def test_binding_failure_preserves_winner(python_exe, tmp_path, monkeypatch, com
     _, opts = integrate(exe, repo, tmp_path)
     path = target_integration.state_path(repo, BRANCH)
     run = full / 'next'
-    run.mkdir()
+    if empty:
+        run.mkdir()
     previous = evidence(full, path)
     original = delivery_state.write_json
     winner = {}
@@ -606,7 +607,9 @@ def test_binding_failure_preserves_winner(python_exe, tmp_path, monkeypatch, com
     if competitor:
         assert winner and evidence(full, path) == winner
     else:
-        assert evidence(full, path) == previous and run.is_dir() and not list(run.iterdir())
+        assert evidence(full, path) == previous and run.exists() == empty
+        if empty:
+            assert run.is_dir() and not list(run.iterdir())
     shards(exe, repo, run, *opts)
     assert read(path)['review_binding'] == attempt.binding(run, read(run / 'plan.json'))
     if competitor:
