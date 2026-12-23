@@ -364,3 +364,36 @@ def test_incremental_recheck_keeps_failed_log_and_requires_case_coverage(python_
     assert accepted['valid'] and payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
     assert read(path) == report
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in logs} == originals
+
+
+def test_recheck_tail_checks_final_playbook_failure_by_report(python_exe, tmp_path):
+    from mdf_core.workspace.gitutil import git_common_dir
+    from test_playbooks import _write_junit, _write_playbook, PLAYBOOK
+    from support_github_flow import error_of
+    exe = python_exe
+    _, repo, ledger = started(exe, tmp_path)
+    _write_playbook(repo, 'env/deploy.md', '[smoke]')
+    (repo / 'src/own.py').write_text('before\n')
+    commit(repo)
+    root = complete_root(exe, repo, tmp_path)
+    left = sha(repo)
+    (repo / 'src/own.py').write_text('after\n')
+    commit(repo)
+    dispatch(exe, repo, root, left)
+    finish(exe, repo, root)
+    pending = payload(mdf(exe, 'verify', 'branch', '--repo', str(repo)))['result']['pending']
+    directory = pending['report_dir']
+    _write_junit(repo, directory, 'smoke', [(PLAYBOOK, 'S01', True), (PLAYBOOK, 'S02', False)])
+    assert mdf(exe, 'verify', 'branch', '--record', directory, '--repo', str(repo)).returncode == 1
+    path = ledger / 'verification-report.json'
+    report = read(path)
+    item = report['results'][-1]
+    assert item['playbook'] == PLAYBOOK and not item['passed'] and 'log' not in item
+    item['passed'] = True
+    save(path, dict(report, all_passed=True))
+    commit(repo)
+    refused = packet(exe, repo, root, '--stage', 'recheck')
+    assert refused.returncode and error_of(refused)['details']['reason'] == 'failed_run'
+    assert not (root / 'recheck.json').exists()
+    saved = list((git_common_dir(repo) / 'mdf/verify-runs').glob('*/*/.mdf/reports/*/agent.xml'))
+    assert len(saved) == 1 and saved[0].read_bytes() == (repo / directory / 'agent.xml').read_bytes()
