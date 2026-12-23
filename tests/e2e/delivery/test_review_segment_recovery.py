@@ -327,3 +327,50 @@ def test_recheck_correction_needs_latest_adjudication_and_restores_sealed_shard(
     assert '--stage recheck ' in details['next_action'] and str(root) in details['next_action']
     backup.rename(shard)
     assert payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
+
+
+def test_rule_switch_preserves_repeated_hint_and_real_repair_depth(python_exe, tmp_path):
+    from support_review import adjudicate
+    from test_review_rule_history import with_rules
+    from mdf_core.reviewing.recovery import archived_parent
+    exe = python_exe
+    repo, _, full, rule = with_rules(exe, tmp_path, ['code-review'], './.agents/review.md')
+    left, root = sha(repo), full / 'next'
+    for value in ('changed', 'changed twice'):
+        (repo / 'src/own.py').write_text(value + '\n')
+        commit(repo)
+    current = dispatch(exe, repo, root, left)['recheck']
+    old = read(root / 'plan.json')
+    for i in (2, 3):
+        folder = Path(current['run_dir'])
+        row = answer(read(folder / 'shard-r1.json'))
+        row['handoff_digest']['boundary_hints'] = ['src/own.py:1']
+        save(folder / 'reports/r1.json', row)
+        payload(packet(exe, repo, folder, '--stage', 'boundary'))
+        page = read(folder / 'boundary-packet.json')
+        receipt = boundary(page)
+        receipt['previous_findings'] = [dict(id=f['id'], state='resolved', evidence='src/own.py:1') for f in page['assigned_previous_findings']]
+        receipt['checks'][0]['result'] = 'finding'
+        receipt['findings'] = [dict(id=f'r{i}-boundary-f1', priority=1, path='src/own.py',
+                                    line=1, trigger='调用', impact='出错', evidence='src/own.py:1')]
+        save(folder / 'reports/boundary.json', receipt)
+        adjudicate(exe, repo, folder)
+        current = advance(exe, repo, root)
+    assert current['action'] == 'repair'
+    (repo / 'src/own.py').write_text('repair\n')
+    commit(repo)
+    payload(packet(exe, repo, root / 'repair', '--single-incremental', '--against', old['head']))
+    real = read(root / 'repair/plan.json')['plan_sha256']
+    rule.write_text('# 规则变化\n')
+    commit(repo)
+    save(full / 'review-stop.json', dict(stopped=True, identity=old['delivery'], plan_sha256=old['plan_sha256'],
+                                         head=sha(repo), reason='规则变化', evidence='全部原槽已停写'))
+    payload(packet(exe, repo, root, '--force'))
+    switched = read(root / 'plan.json')
+    info = switched['plan']['abandoned']
+    assert [row['check']['boundary_id'] for row in info['failures']] == ['hint:r1:0', 'hint:r1:0']
+    assert len({e['boundary_id'] for e in switched['plan']['boundaries'] if 'previous_check' in e}) == 2
+    parent = dict(plan=dict(switch_root_sha256=switched['plan_sha256']), plan_sha256=switched['plan_sha256'])
+    assert archived_parent(root / 'repair', parent)['plan_sha256'] == real
+    assert archived_parent(root / 'repair/repair', parent) is None
+    payload(packet(exe, repo, root, '--force'))
