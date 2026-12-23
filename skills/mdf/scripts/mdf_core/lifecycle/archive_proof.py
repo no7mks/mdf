@@ -293,6 +293,9 @@ def release_inputs(repo, data, start, head, version, result, page, strict, prior
         candidates.add(incoming)
     elif deferred and not page:
         receipt['pending_notes'] = deferred
+    # 只在确有需要新发证的提交时枚举材料区间。已核的集成不作为单亲材料重放。
+    if not git(repo, 'rev-list', '--no-merges', '-1', start, '^' + left, '--', *sorted(candidates)).stdout.strip():
+        left = start
     for tip, base in commits_between(repo, left, start):
         paths = changes(repo, {tip})[tip]
         names = candidates.intersection(paths)

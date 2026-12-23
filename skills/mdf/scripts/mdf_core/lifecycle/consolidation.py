@@ -4,7 +4,7 @@ import io
 import json
 
 from mdf_core.foundation.errors import MDFError, emit
-from mdf_core.lifecycle.delivery_state import locate, read_json, write_json
+from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
 from mdf_core.lifecycle.stage_route import parse_items, _tick
 from mdf_core.workspace.gitutil import branch_details, current_branch, ensure_clean, repo_path, require_git_root
 from mdf_core.workspace.merge_policy import git, sha, ancestor
@@ -189,6 +189,19 @@ def consolidate(repo, args):
     version = details["version"] or data.get("version")
     result = None
     owned = set()
+    reviewed_start = None
+    if versioned and args.incremental:
+        from mdf_core.reviewing.attempt import active
+        from mdf_core.reviewing.history import verify_integration
+        pending = active(repo, data)
+        if pending and pending[1].get('checked_review') and pending[1].get('review_bound'):
+            from pathlib import Path
+            state = pending[1]
+            run = Path(state['review_binding']['run_dir'])
+            verified = read_json(run / 'verification.json')
+            if verified['checked_head'] == start_head and digest(verified) == state['checked_review']:
+                verify_integration(repo, run, start_head, replay=True)
+                reviewed_start = start_head
     if versioned:
         if not (repo / "changes" / str(version) / "CHANGE.md").exists():
             from mdf_core.lifecycle.commands_release import release_closeout
@@ -282,6 +295,8 @@ def consolidate(repo, args):
             prior = read_json(record) if record.exists() else {}
             if prior.get('identity') != ident:
                 prior = {}
+            if reviewed_start:
+                prior = dict(prior, head=reviewed_start)
             receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior, receipt)
         write_json(record, receipt)
         if versioned:
@@ -290,7 +305,9 @@ def consolidate(repo, args):
     except (MDFError, OSError) as exc:
         mark_pending(repo, source)
         paths = sorted(p for p in owned if p.startswith("docs/proposals/"))
-        raise MDFError(f"{start_head}..{head} {paths} 证明或回执写入失败，保留现场并核对原件后增量收敛：{exc}",
+        details = getattr(exc, "details", None) or {}
+        left, right = details.get('left', start_head), details.get('head', head)
+        raise MDFError(f"{left}..{right} {paths} 证明或回执写入失败，保留现场并核对原件后增量收敛：{exc}",
                        code="consolidation_required", details=getattr(exc, "details", None)) from exc
     if not args.incremental:
         from mdf_core.lifecycle.target_integration import state_path
