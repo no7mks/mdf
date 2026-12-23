@@ -535,6 +535,8 @@ def test_target_switch_and_equivalent_spelling(python_exe, tmp_path):
 
 
 def test_recheck_live_last_and_hidden_code(python_exe, tmp_path):
+    from stat import S_IMODE
+
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
     left = sha(repo)
@@ -548,13 +550,19 @@ def test_recheck_live_last_and_hidden_code(python_exe, tmp_path):
     own.write_text('fixed\n')
     commit(repo)
     run = root / 'repair'
+    own.chmod(0o644)
+    before = S_IMODE(own.lstat().st_mode)
+    assert before == 0o644
     payload(packet(exe, repo, run, '--single-incremental', '--against', parent))
     finish(exe, repo, run)
-    before = own.stat().st_mode
     own.chmod(0o600)
+    assert S_IMODE(own.lstat().st_mode) == 0o600
     opts = ('--stage', 'recheck')
-    assert packet(exe, repo, root, *opts).returncode
+    error = error_of(packet(exe, repo, root, *opts))
+    assert error['error'] == 'invalid_review_report' and f'{run} 审查计划或快照漂移' in error['message']
+    assert not (root / 'recheck.json').exists()
     own.chmod(before)
+    assert S_IMODE(own.lstat().st_mode) == before
     own.write_text('hidden\n')
     commit(repo)
     own.write_text('fixed\n')
