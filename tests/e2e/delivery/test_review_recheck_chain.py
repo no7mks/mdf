@@ -2,8 +2,11 @@
 import os
 from pathlib import Path
 
-from mdf_core.lifecycle import consolidation
-from mdf_core.lifecycle.delivery_state import locate, read_json
+from mdf_core.lifecycle import consolidation, target_integration
+from mdf_core.lifecycle.delivery_state import digest, locate, read_json
+from mdf_core.reviewing.history import pointer_file
+from mdf_core.reviewing.rechecks import chain_path
+from mdf_core.workspace.gitutil import git_common_dir
 from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_github_flow import error_of
@@ -125,9 +128,22 @@ def test_touch_report_fails_but_touch_plan_passes(python_exe, tmp_path):
     payload(packet(exe, repo, root, '--stage', 'recheck'))
 
 
+def accepted_evidence(repo, ledger, full, run):
+    data = read(ledger / 'delivery.json')
+    pointer_path = pointer_file(repo, data)
+    chain = chain_path(repo, data, digest(read(pointer_path)))
+    state = target_integration.state_path(repo, 'feature/service-health')
+    assert read(state)['review_binding']['run_dir'] == str(run)
+    receipt = consolidation.record_path(repo, 'feature/service-health')
+    proofs = git_common_dir(repo) / 'mdf/consolidate-proofs' / digest(read(receipt)['identity'])
+    assert any(proofs.glob('*.json'))
+    files = [pointer_path, chain, state, receipt, *full.rglob('*'), *proofs.rglob('*')]
+    return {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in files if not path.is_dir()}
+
+
 def test_accepted_merge_rejects_recheck_and_continues_from_e(python_exe, tmp_path, monkeypatch):
     exe = python_exe
-    repo, ledger, _ = reviewed(exe, tmp_path)
+    repo, ledger, full = reviewed(exe, tmp_path)
     origin = tmp_path / 'repo'
     recorded = pointer(repo, ledger)
     left = sha(repo)
@@ -150,19 +166,31 @@ def test_accepted_merge_rejects_recheck_and_continues_from_e(python_exe, tmp_pat
     done = mdf(exe, 'incremental-integration', '--repo', str(repo), '--complete',
                '--reviewed-head', sha(repo), '--summary', '合流机械验收')
     assert done.returncode == 0 and payload(done)['completed']
-    blocked = packet(exe, repo, run / 'next', '--verify-recheck', '--single-incremental', '--against', plan['base'])
-    assert blocked.returncode
+    nxt = run / 'next'
+    assert not nxt.exists() and not nxt.is_symlink()
+    head = sha(repo)
+    refs = git(repo, 'show-ref', '--head').stdout
+    before = accepted_evidence(repo, ledger, full, run)
+    blocked = packet(exe, repo, nxt, '--verify-recheck', '--single-incremental', '--against', plan['base'])
+    error = error_of(blocked)
+    assert error['error'] == 'invalid_review_report'
+    details = error['details']
+    assert details['reason'] == 'accepted_merge'
+    assert (details['left'], details['head']) == (plan['base'], head)
+    assert details['next_action'] == '已验合流后从原增量入口续办，不得另开主链 Recheck'
+    assert not nxt.exists() and not nxt.is_symlink()
+    assert accepted_evidence(repo, ledger, full, run) == before
+    assert git(repo, 'show-ref', '--head').stdout == refs
     git(origin, 'checkout', '-q', 'develop')
     (origin / 'AGENTS.md').write_text((origin / 'AGENTS.md').read_text() + '\n# second note\n')
     commit(origin, 'docs: authorize again')
     git(origin, 'checkout', '-q', 'master')
     nxt_plan, nxt_opts = integrate(exe, repo, tmp_path)
-    nxt = run / 'next'
     payload(packet(exe, repo, nxt, *nxt_opts))
     assert read(nxt / 'plan.json')['parent']['last'] == str(run)
     finish(exe, repo, nxt)
     assert payload(packet(exe, repo, nxt, '--stage', 'verify'))['result']['valid']
-    assert nxt_plan['base']
+    assert nxt_plan['base'] == head
 
 
 def test_mark_pending_keeps_identity_and_proofs(python_exe, tmp_path):
