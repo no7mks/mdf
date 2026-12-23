@@ -702,3 +702,45 @@ def test_binding_failure_preserves_concurrent_files(python_exe, tmp_path, monkey
         assert evidence(run) == saved
     assert str(run) in failed.stderr
     assert evidence(full, path).items() >= prior.items()
+
+
+def test_against_paths_without_integration(python_exe, tmp_path):
+    exe = python_exe
+    repo, ledger, full = reviewed(exe, tmp_path)
+    root = full / 'next'
+    file = tmp_path / 'scope.json'
+    opts = ('--against', sha(repo), '--single-incremental', '--paths-file', str(file))
+    scope = dict(paths=[], interaction={}, action='focused')
+    save(file, dict(scope, action='skip'))
+    assert packet(exe, repo, root, *opts).returncode and not root.exists()
+    save(file, scope)
+    assert packet(exe, repo, tmp_path / 'other', *opts).returncode
+    result = shards(exe, repo, root, *opts)
+    saved = read(root / 'plan.json')
+    assert saved['parent'] == pointer(repo, ledger) and saved['request']['frozen'] == scope
+    assert saved['review_snapshot'] is None and saved['plan']['history_verified'] is False
+    assert read(root / 'shard-r1.json')['paths'] == []
+    prior = evidence(root)
+    assert shards(exe, repo, root, *opts) == result
+    assert verify(exe, repo, root).returncode and evidence(root) == prior
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_paths_require_current_integration(python_exe, tmp_path, manual):
+    exe = python_exe
+    _, repo, full = prepare(exe, tmp_path, 0, manual=manual)
+    ready(repo, repo / 'changes/unreleased/service-health')
+    root = tmp_path / 'manual' if manual else full / 'next'
+    plan, opts = freeze_sync(exe, repo, tmp_path)
+    path = catchup.state_path(repo, BRANCH)
+    before = evidence(path)
+    save(tmp_path / 'review.json', dict(paths=[], interaction={}, action='focused'))
+    assert packet(exe, repo, root, *opts).returncode and not root.exists()
+    save(tmp_path / 'review.json', plan['review'])
+    result = shards(exe, repo, root, *opts, skip=True)
+    assert result['review_snapshot'] == read(path)['review_snapshot'] and evidence(path) == before
+    assert payload(complete(exe, repo, 'catch-up'))['completed']
+    done = evidence(path)
+    rejected = error_of(packet(exe, repo, root, *opts))
+    assert rejected['error'] == 'invalid_review_report' and '缺少活动尝试' in rejected['message']
+    assert not root.exists() and evidence(path) == done

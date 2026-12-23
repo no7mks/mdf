@@ -744,8 +744,9 @@ def command_packet(args):
             active = attempt.active(repo, data) if data else None
             pending = active if request['frozen'] is not None else None
             managed = bool(data and (root.name in ('next', 'repair') or pending))
-            if managed:
-                require(request['frozen'] is None or pending, '合流派发缺少活动尝试')
+            # paths-file 也可只限定普通 against 的范围。带合流端点的计划不能降为普通请求。
+            if data and request['frozen'] is not None and 'diff_range' in request['frozen']:
+                require(pending, '合流派发缺少活动尝试')
             ctx, record = prepare_run(repo, root, request, path)
             if data:
                 require(record['delivery'] == identity and record['review_snapshot'] == (pending[1]['review_snapshot'] if pending else None),
