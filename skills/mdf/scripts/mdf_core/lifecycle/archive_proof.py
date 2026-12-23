@@ -8,7 +8,7 @@ from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml, set_front
 from mdf_core.reviewing.attempt import delivery_at
 from mdf_core.reviewing.git_evidence import changes
 from mdf_core.reviewing.material_records import directory, original, step, store
-from mdf_core.reviewing.materials import MATERIAL, blob_bytes, blocked_material, ordinary_text, tree_entry
+from mdf_core.reviewing.materials import MATERIAL, blob_bytes, blocked_material, ordinary_text, tree_entry, tool_input
 from mdf_core.reviewing.report import require
 from mdf_core.reviewing.worktree import git
 from .closeout_render import update_manifest_release
@@ -60,7 +60,9 @@ def safe_paths(repo, base, head, paths):
         rules = rule_paths(repo, ref)
         for path, row in paths.items():
             require(ordinary_text(row, row['new'] != '000000'), f'{head} {path} 材料类型不符')
-            if path != '.mdf/manifest.yaml':
+            if path == '.mdf/manifest.yaml':
+                require(not config.fact_owns(path) and not tool_input(config, path), f'{head} {path} 兼任实现、契约或验证输入')
+            else:
                 require(not blocked_material(repo, ref, path, config, rules), f'{head} {path} 同时承担实现、规则或验证输入')
 
 
@@ -76,54 +78,10 @@ def release_fields(repo, data, base, head, version, result, page, args, paths):
     after = json.loads(content(repo, head, dest + '/delivery.json'))
     if before != after:
         require(not before.get('version') and dict(before, version=version) == after, '归档账本有其他变化')
-    inputs = getattr(args, 'material_inputs', {})
+    inputs = dict(getattr(args, 'material_inputs', {}), writer=result)
     storage = directory(repo, data)
     refs = [store(storage, 'release_inputs', inputs)]
-    moves = []
-    if result:
-        require(result['version'] == version and source == 'changes/unreleased/' + data['slug'], '首次归档来源不符')
-        manifest = '.mdf/manifest.yaml'
-        prior = content(repo, base, manifest).decode()
-        require(len(re.findall(r'(?m)^\s*latest_release\s*:', prior)) == 1
-                and update_manifest_release(prior, version).encode() == content(repo, head, manifest), 'manifest 只允许更新 latest_release')
-        for pair in result['moves']:
-            prefix, target = pair['from'], pair['to']
-            names = git(repo, 'ls-tree', '-r', '--name-only', '-z', base, '--', prefix).stdout.split('\0')
-            for name in filter(None, names):
-                moved = target + name[len(prefix):]
-                require(name in paths and moved in paths and paths[name]['new'] == '000000' and paths[moved]['old'] == '000000',
-                        f'{name} → {moved} 移动端不完整')
-                if name.startswith('changes/'):
-                    require(Path(name).name in MATERIAL | {'delivery.json', 'design.md', 'design-policy.json', 'suites.json', 'bug-close.md',
-                            'test-approval.json', 'commit-notes.json', 'release-notes.json', 'release-reconciliation.md'}, f'未归属的交付输入 {name}')
-                moves.append(dict(source=name, path=moved, before_oid=paths[name]['before'], after_oid=paths[moved]['after'],
-                                  old_mode=paths[name]['old'], new_mode=paths[moved]['new']))
-        rewrites = {r['path']: r for r in inputs['rewrites']}
-        for move in moves:
-            name, moved = move['source'], move['path']
-            if name.startswith('changes/') and moved not in rewrites and moved not in (dest + '/CHANGE.md', dest + '/objectives.md', dest + '/delivery.json'):
-                require(move['before_oid'] == move['after_oid'], f'{name} 移动夹带其他修改')
-        objects = {item['path']: item for item in inputs.get('objects', [])}
-        destinations = {m['source']: m['path'] for m in moves}
-        for name, obj in objects.items():
-            from .closeout_objects import close_object_text
-            require(content(repo, base, name) == obj['before'].encode()
-                    and close_object_text(obj['before'], kind=obj['kind'], closure=obj['closure'], version=version) == obj['after'],
-                    f'{name} 对象处置与固定父树不符')
-            target = destinations.get(name, name)
-            if target not in rewrites:
-                require(content(repo, head, target) == obj['after'].encode(), f'{target} 对象正文变化')
-        for rewrite in inputs['rewrites']:
-            name, path = rewrite['source'], rewrite['path']
-            text = objects[name]['after'] if name in objects else content(repo, base, name).decode()
-            require(text == rewrite['before'], f'{name} 链接原文与父树不符')
-            for change in reversed(rewrite['edits']):
-                a, b = change['start'], change['end']
-                require(text[a:b] == change['before'], f'{name} 链接原位置不符')
-                text = text[:a] + change['after'] + text[b:]
-            require(text == rewrite['after'], f'{name} 夹带非链接改写')
-            if path not in (dest + '/CHANGE.md', dest + '/objectives.md'):
-                require(content(repo, head, path) == rewrite['after'].encode(), f'{path} 改链夹带正文')
+    moves = reconstruct(repo, base, head, version, source, dest, result, inputs, paths)
     if support_hotfix(repo, data['branch']):
         require(not any(p.startswith('docs/bugs/') for p in paths), '维护线不能修改 Bug 副本')
     notes = None
@@ -160,6 +118,63 @@ def release_fields(repo, data, base, head, version, result, page, args, paths):
     return fields, refs
 
 
+def reconstruct(repo, base, head, version, source, dest, result, inputs, paths):
+    moves = []
+    if result:
+        require(result['version'] == version and source.startswith('changes/unreleased/'), '首次归档来源不符')
+        manifest = '.mdf/manifest.yaml'
+        prior = content(repo, base, manifest).decode()
+        require(len(re.findall(r'(?m)^\s*latest_release\s*:', prior)) == 1
+                and update_manifest_release(prior, version).encode() == content(repo, head, manifest), 'manifest 只允许更新 latest_release')
+        for pair in result['moves']:
+            prefix, target = pair['from'], pair['to']
+            names = git(repo, 'ls-tree', '-r', '--name-only', '-z', base, '--', prefix).stdout.split('\0')
+            for name in filter(None, names):
+                moved = target + name[len(prefix):]
+                require(name in paths and moved in paths and paths[name]['new'] == '000000' and paths[moved]['old'] == '000000',
+                        f'{name} → {moved} 移动端不完整')
+                if name.startswith('changes/'):
+                    require(Path(name).name in MATERIAL | {'delivery.json', 'design.md', 'design-policy.json', 'suites.json', 'bug-close.md',
+                            'test-approval.json', 'commit-notes.json', 'release-notes.json', 'release-reconciliation.md'}, f'未归属的交付输入 {name}')
+                moves.append(dict(source=name, path=moved, before_oid=paths[name]['before'], after_oid=paths[moved]['after'],
+                                  old_mode=paths[name]['old'], new_mode=paths[moved]['new']))
+        rewrites = {r['path']: r for r in inputs['rewrites']}
+        from .release_commits import render_reconciliation
+        notes_data = inputs['spec'].get('commit_notes')
+        reconciliation = dest + '/release-reconciliation.md'
+        for move in moves:
+            name, moved = move['source'], move['path']
+            if moved == reconciliation and notes_data:
+                text = rewrites[moved]['after'] if moved in rewrites else content(repo, base, name).decode()
+                require(content(repo, head, moved) == render_reconciliation(text, notes_data).encode(), '发布对账追加内容与已验说明不符')
+            elif name.startswith('changes/') and moved not in rewrites and moved not in (dest + '/CHANGE.md', dest + '/objectives.md', dest + '/delivery.json'):
+                require(move['before_oid'] == move['after_oid'], f'{name} 移动夹带其他修改')
+        objects = {item['path']: item for item in inputs.get('objects', [])}
+        destinations = {m['source']: m['path'] for m in moves}
+        for name, obj in objects.items():
+            from .closeout_objects import close_object_text
+            require(content(repo, base, name) == obj['before'].encode()
+                    and close_object_text(obj['before'], kind=obj['kind'], closure=obj['closure'], version=version) == obj['after'],
+                    f'{name} 对象处置与固定父树不符')
+            target = destinations.get(name, name)
+            if target not in rewrites:
+                require(content(repo, head, target) == obj['after'].encode(), f'{target} 对象正文变化')
+        for rewrite in inputs['rewrites']:
+            name, path = rewrite['source'], rewrite['path']
+            text = objects[name]['after'] if name in objects else content(repo, base, name).decode()
+            require(text == rewrite['before'], f'{name} 链接原文与父树不符')
+            for change in reversed(rewrite['edits']):
+                a, b = change['start'], change['end']
+                require(text[a:b] == change['before'], f'{name} 链接原位置不符')
+                text = text[:a] + change['after'] + text[b:]
+            require(text == rewrite['after'], f'{name} 夹带非链接改写')
+            if path == reconciliation and notes_data:
+                text = render_reconciliation(text, notes_data)
+            if path not in (dest + '/CHANGE.md', dest + '/objectives.md'):
+                require(content(repo, head, path) == text.encode(), f'{path} 改链夹带正文')
+    return moves
+
+
 def verify_output(repo, data, base, head, proof):
     from mdf_core.reviewing.attempt import identity
     require(proof.get('identity') == identity(repo, data) and proof.get('source_branch') == data['branch']
@@ -174,13 +189,32 @@ def verify_output(repo, data, base, head, proof):
         original(directory(repo, data), ref)
     if proof.get('release'):
         release = proof['release']
+        inputs = json.loads(original(directory(repo, data), proof['originals'][0]))
+        require(release['inputs'] == proof['originals'][0], '归档原始输入不符')
+        dest, version = release['destination'], release['version']
+        require(dest == 'changes/' + version and release['manifest'] == tree_entry(repo, head, '.mdf/manifest.yaml')
+                and release['change'] == tree_entry(repo, head, dest + '/CHANGE.md')
+                and release['changelog'] == tree_entry(repo, head, 'CHANGELOG.md'), '归档清单或 Change 不符')
+        moves = reconstruct(repo, base, head, version, release['source'], dest, inputs['writer'], inputs, paths)
+        require(moves == release['moves'], '归档移动与原件不符')
+        edits = [dict(source=r['source'], path=r['path'], edits=r['edits'], before=tree_entry(repo, base, r['source']),
+                      after=tree_entry(repo, head, r['path'])) for r in inputs.get('rewrites', [])]
+        require(edits == release['rewrites'] and inputs.get('closures', []) == release['closures'], '改链或对象处置不符')
+        if release['notes']:
+            notes = release['notes']
+            from .closeout_render import changelog_excerpt
+            excerpt = changelog_excerpt(content(repo, head, 'CHANGELOG.md').decode(), version)
+            require(notes['output'] == tree_entry(repo, head, f'{dest}/release-notes-{version}.html')
+                    and notes['input'] == tree_entry(repo, head, dest + '/release-notes.json') and notes['excerpt'] == excerpt
+                    and notes['excerpt_sha256'] == digest(excerpt) and notes['template'] == proof['originals'][1]
+                    and notes['renderer'] == proof['originals'][2] and notes['audit'] is True, '发布页或生成依据不符')
         for ref, name, fixed in ((base, 'source', 'parent_delivery'), (head, 'destination', 'delivery')):
             require(delivery_at(repo, ref, data) == (release[name], release[fixed]), '版本归档账本漂移')
     else:
         require(proof['bugs'] == fixed_bugs(repo, data, base, head, paths), 'Bug 证明与原件不符')
 
 
-def release_inputs(repo, data, start, head, version, result, page, strict, prior):
+def release_inputs(repo, data, start, head, version, result, page, strict, prior, receipt):
     """仅给本次 writer 实际消费、可以按 Git 字节追溯的输入签名。"""
     from mdf_core.reviewing.history import instance_pointer
     from mdf_core.reviewing.rechecks import last_parent, parent_checked
@@ -194,31 +228,53 @@ def release_inputs(repo, data, start, head, version, result, page, strict, prior
         left = parent_checked(last_parent(repo, data, pointer), pointer)
     if not left:
         left = data['start_commit']
-    if left == start or not ancestor(repo, left, start):
+    from .catchup import state_path
+    from .delivery_state import read_json
+    state = state_path(repo, data['branch'])
+    completed = read_json(state).get('completed_head') if state.is_file() else None
+    if completed and ancestor(repo, left, completed) and ancestor(repo, completed, start):
+        # 已验双亲及其之前的交互不属于新准备区间。无合并时仍核查早先提交的准备输入。
+        if git(repo, 'rev-list', '--merges', completed, '^' + left).stdout.strip():
+            left = completed
+    if not ancestor(repo, left, start):
         return refs
-    notes = f'changes/{version}/release-notes.json'
-    candidates = {notes} if page and tree_entry(repo, start, notes) else set()
-    incoming = f"changes/unreleased/{data['slug']}/release-notes.json"
-    if result and tree_entry(repo, start, incoming):
-        require(content(repo, start, incoming) == content(repo, head, notes), '首轮 release-notes 输入发生变化')
-        candidates.add(incoming)
-    for slug in (result or {}).get('release_set', []):
-        candidates.add(f'changes/unreleased/{slug}/CHANGE.md')
-    if not candidates:
-        return refs
-    ids = git(repo, 'rev-list', '--reverse', start, '^' + left, '--', *sorted(candidates)).stdout.splitlines()
-    if not ids:
-        return refs
+    dest = f'changes/{version}'
+    source = f"changes/unreleased/{data['slug']}"
+    notes = dest + '/release-notes.json'
+    incoming = source + '/release-notes.json'
+    candidates = {source + '/release-reconciliation.md'} if result else {dest + '/release-reconciliation.md'}
+    if result:
+        candidates.update(f'changes/unreleased/{slug}/CHANGE.md' for slug in result['release_set'])
+        if tree_entry(repo, start, incoming):
+            require(content(repo, start, incoming) == content(repo, head, notes), '首轮 release-notes 输入发生变化')
+            candidates.add(incoming)
+    elif page:
+        candidates.update((notes, 'CHANGELOG.md', dest + '/CHANGE.md'))
+        meta = front(content(repo, start, dest + '/CHANGE.md'))
+        for slug in meta.get('included_changes', []):
+            child = f'{dest}/{slug}/CHANGE.md'
+            require(Path(str(slug)).name == slug and tree_entry(repo, start, child), f'未找到本版 child {slug}')
+            candidates.add(child)
     steps = []
+    deferred = prior.get('pending_notes')
+    if deferred and page and deferred['oid'] == tree_entry(repo, start, notes)['oid']:
+        steps.append(step(repo, deferred['parent'], deferred['head'], {incoming: 'release_input'}))
+        candidates.add(incoming)
+    elif deferred and not page:
+        receipt['pending_notes'] = deferred
     for tip, base in commits_between(repo, left, start):
-        if tip not in ids:
-            continue
         paths = changes(repo, {tip})[tip]
         names = candidates.intersection(paths)
+        if not result:
+            names.discard(incoming)
         for path in names:
             require(tree_entry(repo, tip, path) == tree_entry(repo, start, path) and paths[path]['new'] == '100644',
                     f'{tip} {path} 中间输入未被本轮实际消费')
+        if incoming in names and not page:
+            receipt['pending_notes'] = dict(parent=base, head=tip, oid=paths[incoming]['after'])
+            names.remove(incoming)
         if names:
+            safe_paths(repo, base, tip, {k: paths[k] for k in names})
             steps.append(step(repo, base, tip, dict.fromkeys(names, 'release_input')))
     if steps:
         validation = store(directory(repo, data), 'release_validation', strict)

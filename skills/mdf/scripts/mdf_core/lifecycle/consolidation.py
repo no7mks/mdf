@@ -276,7 +276,7 @@ def consolidate(repo, args):
             prior = read_json(record) if record.exists() else {}
             if prior.get('identity') != ident:
                 prior = {}
-            receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior)
+            receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior, receipt)
         write_json(record, receipt)
     except (MDFError, OSError) as exc:
         mark_pending(repo, source)
