@@ -66,6 +66,8 @@ def safe_paths(repo, base, head, paths):
 
 def release_fields(repo, data, base, head, version, result, page, args, paths):
     from .support_line import support_hotfix
+    from mdf_core.workspace.workflow_policy import target_for, is_github_flow
+    from mdf_core.workspace.gitutil import branch_details
     source, old = delivery_at(repo, base, data)
     dest, new = delivery_at(repo, head, data)
     require(dest == 'changes/' + version and old['roster'] == new['roster'], '归档目录或 roster 不符')
@@ -101,8 +103,25 @@ def release_fields(repo, data, base, head, version, result, page, args, paths):
             name, moved = move['source'], move['path']
             if name.startswith('changes/') and moved not in rewrites and moved not in (dest + '/CHANGE.md', dest + '/objectives.md', dest + '/delivery.json'):
                 require(move['before_oid'] == move['after_oid'], f'{name} 移动夹带其他修改')
+        objects = {item['path']: item for item in inputs.get('objects', [])}
+        destinations = {m['source']: m['path'] for m in moves}
+        for name, obj in objects.items():
+            from .closeout_objects import close_object_text
+            require(content(repo, base, name) == obj['before'].encode()
+                    and close_object_text(obj['before'], kind=obj['kind'], closure=obj['closure'], version=version) == obj['after'],
+                    f'{name} 对象处置与固定父树不符')
+            target = destinations.get(name, name)
+            if target not in rewrites:
+                require(content(repo, head, target) == obj['after'].encode(), f'{target} 对象正文变化')
         for rewrite in inputs['rewrites']:
-            path = rewrite['path']
+            name, path = rewrite['source'], rewrite['path']
+            text = objects[name]['after'] if name in objects else content(repo, base, name).decode()
+            require(text == rewrite['before'], f'{name} 链接原文与父树不符')
+            for change in reversed(rewrite['edits']):
+                a, b = change['start'], change['end']
+                require(text[a:b] == change['before'], f'{name} 链接原位置不符')
+                text = text[:a] + change['after'] + text[b:]
+            require(text == rewrite['after'], f'{name} 夹带非链接改写')
             if path not in (dest + '/CHANGE.md', dest + '/objectives.md'):
                 require(content(repo, head, path) == rewrite['after'].encode(), f'{path} 改链夹带正文')
     if support_hotfix(repo, data['branch']):
@@ -114,12 +133,26 @@ def release_fields(repo, data, base, head, version, result, page, args, paths):
         require(content(repo, head, path) == rendered.encode(), '发布页与本轮生成不符')
         template = release_notes.tool_root() / 'assets/templates/release-notes.html'
         refs.extend([store(storage, 'template', template.read_bytes()), store(storage, 'renderer', Path(release_notes.__file__).read_bytes())])
+        from .closeout_render import changelog_excerpt
+        excerpt = changelog_excerpt(content(repo, head, 'CHANGELOG.md').decode(), version)
+        info = front(content(repo, head, dest + '/CHANGE.md'))
         notes = dict(path=path, output=tree_entry(repo, head, path), input=tree_entry(repo, head, dest + '/release-notes.json'),
+                     excerpt=excerpt, excerpt_sha256=digest(excerpt), previous=info.get('previous_version'),
+                     date=info.get('release_date'),
                      template=refs[-2], renderer=refs[-1], audit=True)
     fields = dict(version=version, source=source, destination=dest, parent_delivery=old, delivery=new, moves=moves,
+                  workflow='github-flow' if is_github_flow(repo, base) else 'gitflow',
+                  kind=branch_details(data['branch'])['kind'], slug=data['slug'], source_branch=data['branch'],
+                  target=target_for(repo, data['branch'], data=data, policy_ref=base),
+                  previous_version=front(content(repo, head, dest + '/CHANGE.md')).get('previous_version'),
+                  version_source='archive' if before != after else 'fixed',
+                  delivery_before=tree_entry(repo, base, source + '/delivery.json'), delivery_after=tree_entry(repo, head, dest + '/delivery.json'),
+                  objects=[{k: item[k] for k in ('id', 'path', 'kind', 'closure')} for item in inputs.get('objects', [])],
                   inputs=refs[0], children=inputs.get('children', []), closures=inputs.get('closures', []),
                   outcomes=(result or {}).get('outcomes', {}), archived=(result or {}).get('archived', []),
-                  rewrites=(result or {}).get('rewrites', []), notes=notes, manifest=tree_entry(repo, head, '.mdf/manifest.yaml'),
+                  rewrites=[dict(source=r['source'], path=r['path'], edits=r['edits'], before=tree_entry(repo, base, r['source']),
+                                 after=tree_entry(repo, head, r['path'])) for r in inputs.get('rewrites', [])],
+                  notes=notes, manifest=tree_entry(repo, head, '.mdf/manifest.yaml'),
                   change=tree_entry(repo, head, dest + '/CHANGE.md'), changelog=tree_entry(repo, head, 'CHANGELOG.md'))
     if before != after and before.get('version') is None and data['slug'] != version:
         from mdf_core.reviewing.material_pending import version_inputs
