@@ -9,7 +9,7 @@ def start(python_exe, repo, tmp_path, kind, *extra, objectives=None):
     from mdf_core.lifecycle.manual import STEPS
     if kind == "feature":
         obj = tmp_path / "manual.md"
-        obj.write_text("# 目标\n\n" + "".join(f"- [{'x' if n == 'start' else ' '}] {n}\n" for n in STEPS))
+        obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [{'x' if n == 'start' else ' '}] {n}\n" for n in STEPS))
         extra = ("--manual", "--name", "manual-work", *extra)
     else:
         obj = objectives or (write_release_objectives(tmp_path) if kind == "release" else write_work_objectives(tmp_path))
@@ -29,7 +29,7 @@ def finishable(python_exe, tmp_path, kind, version="1.2.1"):
     if kind == "feature":
         from mdf_core.lifecycle.manual import STEPS
         root = work / "changes/unreleased/manual-work"
-        (root / "objectives.md").write_text("# 目标\n\n" + "".join(f"- [x] {n}\n" for n in STEPS))
+        (root / "objectives.md").write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [x] {n}\n" for n in STEPS))
         (root / "CHANGE.md").write_text(
             "---\nchange_kind: feature\nsource_branch: feature/manual-work\nproposals: []\n---\n成果\n")
     elif kind == "release":

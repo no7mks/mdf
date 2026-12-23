@@ -13,7 +13,7 @@ def test_local_target_race_returns_to_incremental_integration(python_exe, tmp_pa
     from mdf_core.workspace import gitflow
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "manual.md"
-    obj.write_text("# 目标\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
+    obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
     started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature", "--manual", "--name", "race",
                           "--objectives-file", str(obj)))
     work = Path(started["worktree"])
@@ -102,7 +102,7 @@ def prepared_local_merge(python_exe, tmp_path, kind):
     extra = ["--work", "核对合并竞态"]
     if kind == "feature":
         obj = tmp_path / "manual.md"
-        obj.write_text("# 目标\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
+        obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
         extra = ["--manual", "--objectives-file", str(obj)]
     started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", kind, "--name", "race", *extra))
     work = Path(started["worktree"])

@@ -24,7 +24,7 @@ def test_start_command_hook(python_exe, tmp_path, exit_code, binary_output):
                         '    type: command\n    path: "post start.sh"\n')
     commit(repo, "test: 配置 hook")
     objectives = tmp_path / "objectives.md"
-    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n")
+    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n\n## 步骤\n\n- [ ] design\n")
     response = mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                    "--proposal", "prp-0001", "--objectives-file", str(objectives))
     result = payload(response)
@@ -52,7 +52,7 @@ def test_start_rule_hook_is_handed_to_agent(python_exe, tmp_path, name):
                         '    type: rule\n    path: rule.md\n')
     commit(repo, "test: 配置 rule")
     objectives = tmp_path / "objectives.md"
-    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n")
+    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n\n## 步骤\n\n- [ ] design\n")
     result = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                          "--proposal", "prp-0001", "--objectives-file", str(objectives)))
     assert result["hook"]["status"] == "pending"

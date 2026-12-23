@@ -64,7 +64,7 @@ def write_work_objectives(
 ) -> Path:
     path = tmp_path / name
     path.write_text(
-        "# 目标\n\n- needs_design: no\n\n"
+        "# 目标\n\n- needs_design: no\n\n## 步骤\n\n"
         "- [ ] 修复\n- [ ] converge\n- [ ] verify branch\n- [ ] fact audit\n- [ ] catch-up\n- [ ] consolidate\n",
         encoding="utf-8",
     )

@@ -6,7 +6,7 @@ STEPS = ("start", "人工工作", "lint", "code-review", "verify smoke", "fact u
 
 
 def objectives(done=False):
-    return "# 交付目标\n\n" + "".join(
+    return "# 交付目标\n\n## 步骤\n\n" + "".join(
         f"- [{'x' if done or name == 'start' else ' '}] {name}\n" for name in STEPS
     )
 

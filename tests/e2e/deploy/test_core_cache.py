@@ -763,7 +763,7 @@ def test_start_installs_core_before_hook_offline(python_exe, linked_root, tmp_pa
                         "\nhooks:\n  post-start:\n    type: command\n    path: check-core.sh\n")
     commit_all(repo, "test: 提交薄入口和 hook")
     objectives = tmp_path / "objectives.md"
-    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n")
+    objectives.write_text("# 目标\n\n- needs_design: yes\n\n测试 hook。\n\n## 步骤\n\n- [ ] design\n")
     result = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",
                          "--proposal", "prp-0001", "--objectives-file", str(objectives)))
     assert result["hook"]["status"] == "success"
@@ -789,7 +789,7 @@ def test_start_discards_worktrees_on_entry_failure(python_exe, tmp_path, failure
     )
     commit_all(repo, "test: 注入入口失败")
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n测试回滚。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n测试回滚。\n\n## 步骤\n\n- [ ] design\n")
     before = git(repo, "worktree", "list", "--porcelain").stdout
     refs = git(repo, "show-ref", "--heads").stdout
     result = mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature",

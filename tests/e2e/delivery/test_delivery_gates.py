@@ -221,7 +221,7 @@ def test_design_fingerprint_stable_across_sibling_href_spelling(python_exe, tmp_
 def test_start_requires_needs_design(python_exe, tmp_path):
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n没有 needs_design 字段。\n")
+    obj.write_text("# 目标\n\n没有 needs_design 字段。\n\n## 步骤\n\n- [ ] lint\n")
     result = mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -233,7 +233,7 @@ def test_start_requires_needs_design(python_exe, tmp_path):
 def test_start_release_requires_has_dev(python_exe, tmp_path):
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 发布目标\n\n- needs_design: no\n\n缺少 has_dev。\n")
+    obj.write_text("# 发布目标\n\n- needs_design: no\n\n缺少 has_dev。\n\n## 步骤\n\n- [ ] lint\n")
     result = mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "release",
         "--version", "1.3.0", "--objectives-file", str(obj),
@@ -245,7 +245,7 @@ def test_start_release_requires_has_dev(python_exe, tmp_path):
 def test_roster_requires_needs_design_yes(python_exe, tmp_path):
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: no\n\n实现。\n")
+    obj.write_text("# 目标\n\n- needs_design: no\n\n实现。\n\n## 步骤\n\n- [ ] lint\n")
     result = mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),
@@ -259,7 +259,7 @@ def test_record_design_rejects_repo_root_style_links(
 ):
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "objectives.md"
-    obj.write_text("# 目标\n\n- needs_design: yes\n\n实现健康状态接口。\n")
+    obj.write_text("# 目标\n\n- needs_design: yes\n\n实现健康状态接口。\n\n## 步骤\n\n- [ ] design\n")
     data = payload(mdf(
         python_exe, "start", "--repo", str(repo), "--kind", "feature",
         "--proposal", "prp-0001", "--objectives-file", str(obj),

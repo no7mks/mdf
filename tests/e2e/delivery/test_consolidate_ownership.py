@@ -9,7 +9,7 @@ def test_consolidate_preserves_concurrent_unrelated_changes(python_exe, tmp_path
     from mdf_core.inspection import check_engine
     repo, _ = start_repo(tmp_path)
     obj = tmp_path / "manual.md"
-    obj.write_text("# 目标\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
+    obj.write_text("# 目标\n\n## 步骤\n\n" + "".join(f"- [{'x' if name == 'start' else ' '}] {name}\n" for name in STEPS))
     started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "feature", "--manual",
                           "--name", "material-test", "--objectives-file", str(obj)))
     work = Path(started["worktree"])

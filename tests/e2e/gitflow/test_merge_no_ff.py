@@ -47,7 +47,7 @@ def test_merge_no_ff_reads_only_committed_develop_tip(python_exe, tmp_path):
     develop = local_repo(tmp_path)
     git(develop, "switch", "develop")
     objectives = tmp_path / "objectives.md"
-    objectives.write_text("# 目标\n\n- needs_design: yes\n")
+    objectives.write_text("# 目标\n\n- needs_design: yes\n\n## 步骤\n\n- [ ] design\n")
     started = payload(mdf(python_exe, "start", "--repo", str(develop), "--kind", "feature",
                           "--proposal", "prp-0001", "--objectives-file", str(objectives)))
     owner = Path(started["worktree"])
