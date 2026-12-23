@@ -169,7 +169,13 @@ def retain_receipt(repo, data, receipt):
     for ref in receipt.get('input_proofs', []):
         body = load(root, receipt['identity'], ref)
         if body['payload']['consumer_head'] == receipt['head']:
-            immutable(root / 'receipts' / (ref['sha256'] + '.json'), receipt)
+            path = safe(root / 'receipts' / (ref['sha256'] + '.json'))
+            if path.exists():
+                prior = read_json(path)
+                require(prior['identity'] == receipt['identity'] and prior['head'] == receipt['head']
+                        and ref in prior['input_proofs'], '原消费回执不符')
+            else:
+                immutable(path, receipt)
 
 
 def refs_for(repo, data, commits):

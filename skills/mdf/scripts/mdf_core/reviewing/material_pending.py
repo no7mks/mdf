@@ -46,29 +46,33 @@ def finish(repo, pending, path, output, check=None):
     immutable(pending.with_suffix('.result.json'), result)
 
 
-def version_inputs(repo, data, version, requested):
+def version_inputs(repo, data, requested):
     from mdf_core.lifecycle.hotfix_version import _tag_base
     base = _tag_base(repo, data['branch'])
     target = sha(repo, 'refs/heads/' + base)
-    tags = git(repo, 'tag', '--merged', target, '--list', 'v*').stdout.splitlines()
-    inputs = {tag: git(repo, 'rev-parse', '--verify', 'refs/tags/' + tag).stdout.strip()
-              for tag in tags if stable_semver(tag[1:]) is not None}
+    tags = git(repo, 'for-each-ref', '--merged=' + target, '--format=%(refname:strip=2) %(objectname)', 'refs/tags/v*').stdout
+    inputs = {tag: obj for tag, obj in (line.split() for line in tags.splitlines()) if stable_semver(tag[1:]) is not None}
+    version = requested
+    if not requested:
+        from mdf_core.foundation.errors import MDFError
+        if not inputs:
+            raise MDFError(f'{base} 没有有效发布 tag，请显式指定 --version', code='missing_release_tag')
+        major, minor, patch = max(stable_semver(tag[1:]) for tag in inputs)
+        version = f'{major}.{minor}.{patch + 1}'
     if base.startswith('support/'):
         require(version.rsplit('.', 1)[0] == base.removeprefix('support/'), 'Hotfix 版本必须属于当前维护线')
-    if not requested:
-        major, minor, patch = max(stable_semver(tag[1:]) for tag in inputs)
-        require(version == f'{major}.{minor}.{patch + 1}', '定版输入漂移')
     return dict(slug=data['slug'], version=version, tag='v' + version, source='explicit' if requested else 'patch',
                 base_ref=base, base_oid=target, tag_inputs=inputs)
 
 
-def prepare_version(repo, root, data, version, requested):
+def prepare_version(repo, root, data, selection):
+    version = selection['version']
     path = (root / 'delivery.json').relative_to(repo).as_posix()
     before = tree_entry(repo, 'HEAD', path)
     require(before and before['mode'] == '100644', '定版缺少原交付账本')
     raw = (json.dumps(dict(data, version=version), ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode()
     payload = dict(path=path, before_oid=before['oid'], after_oid=oid(repo, raw), mode='100644',
-                   **version_inputs(repo, data, version, requested))
+                   **selection)
     return prepare(repo, data, 'resolve_version', data['slug'], payload)
 
 

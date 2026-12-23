@@ -125,10 +125,12 @@ def freeze_version(repo, root, data, requested=None):
         raise MDFError("--version 必须为稳定 SemVer", code="invalid_version")
     if requested is not None and fixed is not None and requested != fixed:
         raise MDFError("hotfix 已固定版本，不得重新定版", code="hotfix_version_changed")
-    version = fixed or requested or next_patch(repo, data["branch"])
-    if details["version"] is None and data.get("version") is None:
-        from mdf_core.reviewing.material_pending import prepare_version, finish
-        pending = prepare_version(repo, root, data, version, requested)
+    version = fixed
+    if not fixed:
+        from mdf_core.reviewing.material_pending import prepare_version, finish, version_inputs
+        selection = version_inputs(repo, data, requested)
+        version = selection['version']
+        pending = prepare_version(repo, root, data, selection)
         data["version"] = version
         path = safe(repo, root / "delivery.json")
         write_json(path, data)

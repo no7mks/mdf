@@ -35,6 +35,7 @@ def unreleased_change_slugs(repo: Path, version: str) -> list[str]:
 def validate_closeout_shape(
     repo: Path,
     spec: dict[str, Any],
+    *, selection=None,
 ) -> dict[str, Any]:
     if (
         type(spec.get("schema_version")) is not int
@@ -120,7 +121,8 @@ def validate_closeout_shape(
     review_slug = unreleased_slug(details)
     if mode == "hotfix" and details["version"] is None:
         from mdf_core.lifecycle.hotfix_version import source_version
-        if source_version(repo, expected_branch, ref="HEAD", auto=True) != version:
+        selected = selection['version'] if selection else source_version(repo, expected_branch, ref="HEAD", auto=True)
+        if selected != version:
             raise MDFError("hotfix 收口版本与交付身份不符", code="hotfix_version_changed")
         if (repo / "changes/unreleased" / review_slug / "CHANGE.md").exists():
             raise MDFError("hotfix 不接受 child Change", code="hotfix_unreleased_present")
