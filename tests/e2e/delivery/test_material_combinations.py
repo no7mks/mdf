@@ -365,3 +365,55 @@ def test_multi_bug_seal_missing_first_parent_blocks_later_index(python_exe, tmp_
     assert [r['head'] for r in refs] == [first, sha(repo)]
     assert len(read(root / 'records' / (refs[0]['sha256'] + '.json'))['payload']) == 2
     assert not payload(mdf(python_exe, *args))['result']['sealed']
+
+
+@pytest.mark.parametrize('source', ['wrong_round', 'wrong_path', 'valid'])
+def test_fact_structure_links_exact_finding(python_exe, tmp_path, source):
+    from mdf_core.workspace import clear_commits
+    exe = python_exe
+    repo, _, _ = reviewed(exe, tmp_path)
+    name = 'docs/context/adr/check-input.md'
+    target = 'docs/system/architecture/current.md'
+    constraint = '处理数据前必须校验所有输入。'
+    link = '[架构](../../system/architecture/current.md)'
+    adr = repo / name
+    adr.parent.mkdir(parents=True, exist_ok=True)
+    adr.write_text('---\nid: adr-check-input\ntype: adr\nstatus: accepted\n---\n\n# 校验\n\n保留原决策。\n\n' + constraint + '\n')
+    commit(repo)
+    base = sha(repo)
+    with (repo / 'docs/README.md').open('a') as stream:
+        stream.write('\n- [架构](system/architecture/current.md)\n')
+    commit(repo)
+    args = ('fact-audit', '--repo', str(repo), '--scope', 'branch', '--base', base, '--force', '--delivery-materials')
+    check = ('fact-audit-report-check', '--repo', str(repo), '--delivery-materials', '--context-file', str(tmp_path / 'ctx'),
+             '--report-file', str(tmp_path / 'report'))
+
+    def audit(decision):
+        ctx = payload(mdf(exe, *args))['result']
+        save(tmp_path / 'ctx', ctx)
+        report = {k: ctx[k] for k in ('schema_version', 'mode', 'operation', 'against', 'worktree_sha256', 'rules_sha256',
+                                      'context_sha256', 'paths', 'implementation_paths', 'document_paths', 'related_documents')}
+        report.update(decision=decision, incomplete=[], warnings=[
+            dict(index=i, disposition='accepted', evidence='核对入口') for i in range(len(ctx['audit']['warnings']))], findings=[])
+        if decision == 'changes_requested':
+            report['findings'] = [dict(id='f1', priority=2, line=9, path='docs/README.md' if source == 'wrong_path' else name,
+                                       trigger='结构复核', impact='当前约束缺失', evidence=constraint)]
+        save(tmp_path / 'report', report)
+
+    audit('changes_requested')
+    payload(mdf(exe, *check))
+    series = directory(repo, locate(repo)[1]) / 'fact' / (base + '.json')
+    key = read(series)['rounds'][0]['sha256']
+    adr.write_text(adr.read_text().replace(constraint, link))
+    with (repo / target).open('a') as stream:
+        stream.write('\n' + constraint + '\n')
+    commit(repo)
+    audit('pass')
+    save(tmp_path / 'basis', dict(path=name, role='structure', source='f1', evidence='迁移原约束', constraint=constraint,
+                                  link=link, target=target, round_sha256='0' * 64 if source == 'wrong_round' else key))
+    clear = clear_commits.load(repo, 'fact_audit')
+    result = mdf(exe, *check, '--material-basis', str(tmp_path / 'basis'))
+    if source == 'valid':
+        assert payload(result)['result']['valid']
+    else:
+        assert result.returncode and clear_commits.load(repo, 'fact_audit') == clear
