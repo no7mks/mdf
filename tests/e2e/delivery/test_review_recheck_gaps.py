@@ -24,7 +24,7 @@ def arm_catchup(ledger):
 
 def test_forged_proof_fields_block_merge_freeze(python_exe, tmp_path):
     exe = python_exe
-    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path)
+    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path, separate_fact_commit=False)
     _, data = locate(repo)
     receipt = read_json(consolidation.record_path(repo, 'feature/service-health'))
     head = receipt['proofs'][0]['head']
@@ -55,7 +55,7 @@ def test_forged_proof_fields_block_merge_freeze(python_exe, tmp_path):
 
 def test_catchup_freeze_then_reconsolidate_keeps_proofs(python_exe, tmp_path):
     exe = python_exe
-    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path)
+    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path, separate_fact_commit=False)
     arm_catchup(ledger / 'objectives.md')
     commit(repo)
     remote = tmp_path / 'origin.git'
@@ -224,7 +224,7 @@ def test_restore_rejected_at_recheck_accept_and_merge_replay(python_exe, tmp_pat
 
 def test_superseded_partial_and_destroyed_old_chain(python_exe, tmp_path):
     exe = python_exe
-    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path)
+    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path, separate_fact_commit=False)
     plan, opts = integrate(exe, repo, tmp_path)
     old = root / 'next'
     payload(packet(exe, repo, old, *opts))
@@ -251,7 +251,7 @@ def test_superseded_partial_and_destroyed_old_chain(python_exe, tmp_path):
 
 def test_consecutive_catchup_blocks_destroyed_old_chain(python_exe, tmp_path):
     exe = python_exe
-    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path)
+    repo, ledger, root, origin, recorded = merge_ready(exe, tmp_path, separate_fact_commit=False)
     arm_catchup(ledger / 'objectives.md')
     commit(repo)
     remote = tmp_path / 'origin.git'

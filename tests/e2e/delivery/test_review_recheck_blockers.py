@@ -13,7 +13,7 @@ from test_review_recheck import (answer, boundary, fact_branch, finish, integrat
                                  prepare_materials, read, recheck, record, reviewed, save, sha)
 
 
-def merge_ready(exe, tmp_path):
+def merge_ready(exe, tmp_path, *, separate_fact_commit=True):
     repo, ledger, _ = reviewed(exe, tmp_path)
     origin = tmp_path / 'repo'
     recorded = pointer(repo, ledger)
@@ -21,7 +21,12 @@ def merge_ready(exe, tmp_path):
     (repo / 'src/own.py').write_text('fixed\n')
     commit(repo)
     root, _ = recheck(exe, repo, left, recorded['last'])
-    fact_branch(exe, repo, ledger)
+    if separate_fact_commit:
+        fact_branch(exe, repo, ledger)
+    else:
+        # 仍在干净的 Recheck 终点核对事实，随其余材料一次提交 fact-audit.md 和 objectives。
+        audited = mdf(exe, 'fact-audit', '--repo', str(repo), '--scope', 'branch')
+        assert audited.returncode == 0, audited.stderr
     prepare_materials(exe, repo, ledger)
     payload(mdf(exe, 'consolidate', '--repo', str(repo)))
     advance_target(origin, 'auth note')
