@@ -115,7 +115,8 @@ def test_support_sync_after_separate_pm_cleanup(python_exe, tmp_path, monkeypatc
         ref = "refs/heads/" + source
         git(platform.remote, "update-ref", ref, pull["head"], "0" * 40)
         blocked = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
-        assert error_of(blocked)["error"] == "pull_state_changed"
+        failure = error_of(blocked)
+        assert failure["error"] == "pull_state_changed" and "远端 source 重新出现" in failure["message"]
         assert git(platform.remote, "rev-parse", ref).stdout.strip() == pull["head"] and work.exists()
         git(platform.remote, "update-ref", "-d", ref, pull["head"])
 
@@ -127,7 +128,8 @@ def test_support_sync_after_separate_pm_cleanup(python_exe, tmp_path, monkeypatc
         with monkeypatch.context() as patch:
             patch.setattr(finish, "cleanup_state", recreate)
             blocked = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
-        assert error_of(blocked)["error"] == "pull_state_changed"
+        failure = error_of(blocked)
+        assert failure["error"] == "pull_state_changed" and "已清理的 PR source 或工作区重新出现" in failure["message"]
         assert git(platform.remote, "rev-parse", ref).stdout.strip() == pull["head"]
         assert work.exists() and not json.loads(sync_path(repo, "1.2.1").read_text()).get("completed")
         git(platform.remote, "update-ref", "-d", ref, pull["head"])
@@ -154,7 +156,7 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
         bug.write_text(bug.read_text().replace("status: open", "status: closed\nfixed_in: 1.3.0"))
         commit(peer)
         git(peer, "push", "origin", "master")
-    platform.merge(1, tmp_path)
+    merged = platform.merge(1, tmp_path)
     original = pull_finish.cleanup
 
     def interrupt(repo, state):
@@ -165,7 +167,15 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
         patch.setattr(pull_finish, "cleanup", interrupt)
         failed = call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence))
     assert error_of(failed)["error"] == "test_cleanup_interrupted"
-    assert json.loads(state_path(repo).read_text()).get("sync_cleanup")
+    journal = json.loads(state_path(repo).read_text()).get("sync_cleanup")
+    assert journal
+    if advance_trunk:
+        assert journal["pull_id"] == 1 and journal["merge_commit"] == merged
     done = payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))["result"]
     assert done["completed"]
     assert "1.2.1" in git(repo, "show", "master:CHANGELOG.md").stdout
+    if advance_trunk:
+        from mdf_core.workspace.changelog_sync import state_path as sync_path
+        record = json.loads(sync_path(repo, "1.2.1").read_text())
+        assert record["completed"] and record["pull"] == 1 and record["merge_commit"] == merged
+        assert "sync_cleanup" not in json.loads(state_path(repo, "hotfix/1.2.1").read_text())
