@@ -64,6 +64,8 @@ def shard_packet(repo, ctx, slot, *, checked=None):
                 snapshot_digest=ctx.get('snapshot_digest'), slot=slot, paths=paths, measurement=measurement,
                 parent_adjudications=plan['parent_adjudications'][key],
                 assigned_previous_findings=plan['assigned_previous_findings'][key])
+    if plan.get('recheck', {}).get('changes'):
+        body['changes'] = plan['recheck']['changes']
     for field in ('rule_diffs', 'policy_diffs'):
         if field in plan:
             body[field] = plan[field]
@@ -111,6 +113,10 @@ def fixed_context(repo, path):
 
 @review_object_reads()
 def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None):
+    if saved and 'segment' in saved['plan']:
+        from .segments import resume
+        require(root.parent.name == 'segments', '段目录不符')
+        return resume(repo, root.parent.parent, target=root)
     layer = _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix)
     pending = []
     prepared = next(layer)
@@ -289,6 +295,8 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
             record['target_ref_oids'] = ctx['target_ref_oids']
             record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
                                           (original.name == 'next' and parent.get('complete_history', False)))
+    if plan['mode'] == 'segmented':
+        record['container_plan_sha256'] = digest(record)
     if saved:
         require(record == saved, f'{root} 审查计划或快照漂移，轮次 {plan["round_number"]}，规则 {plan["rules_sha256"]}')
         if plan['dirty']:
@@ -325,6 +333,9 @@ def boundary_input(repo, root, ctx, *, checked=None):
         validate_slot(ctx, slot, row, checked=checked)
         reviewers.append(row)
     stamps = [(root / 'reports' / (row['slot_id'] + '.json')).stat().st_mtime_ns for row in reviewers]
+    if 'segment_range' in ctx:
+        from .cumulative import build
+        build(ctx, reviewers)
     batches = pages(ctx, reviewers, digest(stamps), checked=checked)
     return reviewers, (packet_files.page_index(ctx, batches), batches) if batches else None
 
@@ -338,6 +349,9 @@ def verify_run(repo, root, *, historical=False, aggregate=False, original=None, 
 
 
 def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, writing=False, checked=None):
+    if record['plan']['mode'] == 'segmented':
+        from .segments import scan
+        return scan(repo, root, ctx, record)
     require(record['plan']['mode'] != 'skip', '跳过的轮次不得推进 clear')
     reviewers, boundary = boundary_input(repo, root, ctx, checked=checked)
     reports = root / 'reports'
@@ -367,6 +381,7 @@ def repair_parent(repo, folder, data, *, first=True):
     """仅新窗首次验父可补多页汇总。已验及已被子轮使用的输入只读。"""
     from .rechecks import protect_write
     protect_write(folder / 'repair')
+    require('segment' not in read_json(folder / 'plan.json')['plan'], '不能从历史段另开修复窗')
     root = folder
     while root.name == 'repair':
         root = root.parent
@@ -400,11 +415,12 @@ def repair_paths(plan, report, touched, moves):
     boundary = report['boundary_review']
     findings = [f for row in [*report['reviewers'], boundary] for f in row['findings']]
     related = {f['path'] for f in findings}
-    related.update(new for old, new in plan.get('permission_moves', plan['exact_moves']).items() if old in related)
+    parent_moves = report.get('terminal_moves', plan.get('permission_moves', plan['exact_moves']))
+    related.update(new for old, new in parent_moves.items() if old in related)
     evidence = [f['evidence'] for f in findings]
-    failed = {c['boundary_id']: c['evidence'] for c in boundary['checks'] if c['result'] == 'finding'}
+    failed = {c['boundary_id']: c['evidence'] for c in boundary['checks'] if c['result'] == 'finding' and not c['boundary_id'].startswith('cum:')}
     evidence.extend(failed.values())
-    for edge in plan['boundaries']:
+    for edge in report.get('terminal_boundaries', plan['boundaries']):
         if edge['boundary_id'] in failed:
             related.update(edge[k] for k in ('contract', 'source_path', 'target_path') if edge.get(k))
     # 仅从 Git 给出的仓内变化路径中匹配完整引用，不能凭目录、模块或路径后缀放行。
@@ -600,6 +616,14 @@ def command_packet(args):
         with finish_lock(repo):
             result.update(verdicts.append(repo, root, source))
         return emit(dict(ok=True, operation='review-packet', result=result))
+    if args.stage == 'recheck-next':
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        from .segments import resume
+        require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
+                         args.single_incremental, args.paths_file, args.verify_recheck)), 'recheck-next 只接受分段层目录')
+        with finish_lock(repo):
+            result['recheck'] = resume(repo, root)
+        return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'recheck':
         require(not any((args.context_file, args.against, args.initial_base, args.force, args.no_capacity_guard,
                          args.single_incremental, args.paths_file, getattr(args, 'verify_recheck', False))),
@@ -619,6 +643,8 @@ def command_packet(args):
         return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'shards':
         from mdf_core.lifecycle.pull_finish import finish_lock
+        require(not any(p.name == 'segments' and (p.parent / 'plan.json').is_file() for p in root.parents),
+                '分段目录仅由 recheck-next 派发')
         request = options(args)
         path = str(Path(args.context_file).resolve()) if args.context_file else None
         require(not path or not any(v is not None and v is not False for v in request.values()), 'context-file 不接受覆盖参数')
@@ -626,7 +652,12 @@ def command_packet(args):
         with finish_lock(repo) if locked else nullcontext():
             pending = attempt.active(repo, delivery_of(repo)) if request['frozen'] is not None else None
             ctx, record = prepare_run(repo, root, request, path)
-            files = publish_shards(repo, root, ctx, record, pending)
+            if record['plan']['mode'] == 'segmented':
+                from .segments import dispatch
+                result['recheck'] = dispatch(repo, root, ctx, record)
+                files = []
+            else:
+                files = publish_shards(repo, root, ctx, record, pending)
             if record.get('integration_repair'):
                 superseded.remember(repo, root, record)
         result.update(files=files, plan_sha256=record['plan_sha256'], snapshot_digest=record['snapshot_digest'])
@@ -643,6 +674,7 @@ def command_packet(args):
         destination(repo, root, readonly=bool(saved['context_file']))
         ctx, record = prepare_run(repo, root, saved['request'], saved['context_file'], saved=saved)
         require(record['plan']['mode'] != 'skip', '跳过的轮次不运行 boundary')
+        require(record['plan']['mode'] != 'segmented', '仅实际审查段运行 boundary')
         _, boundary = boundary_input(repo, root, ctx)
         result.update(boundary_required=bool(boundary))
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
@@ -661,8 +693,16 @@ def command_packet(args):
             packet, batches = boundary
             if len(batches) > 1:
                 for i, page in enumerate(batches):
-                    write(root / f'boundary-{i+1}.json', page)
-            write(old, packet)
+                    page_file = root / f'boundary-{i+1}.json'
+                    if not page_file.exists() or read_json(page_file) != page:
+                        write(page_file, page)
+            if not old.exists() or read_json(old) != packet:
+                write(old, packet)
             result.update(packet_sha256=packet['packet_sha256'], pages=len(batches))
+        if 'segment' in record['plan'] and not boundary:
+            path = root / 'handoff.json'
+            handoff = dict(boundary_required=False, receipts_sha256=digest(verdicts.inputs(root)))
+            if not path.exists() or read_json(path) != handoff:
+                write(path, handoff)
         superseded.remember(repo, root, record)
     emit(dict(ok=True, operation='review-packet', result=result))

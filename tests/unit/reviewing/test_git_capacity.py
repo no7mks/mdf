@@ -155,3 +155,20 @@ def test_review_measurement_reads_only_slot_blobs_in_one_batch(tmp_path, monkeyp
     report = measure_code.measure(repo, paths, ref=ref, policy_ref=ref, review=True)
     assert calls == [(['cat-file', '--batch'], sorted(expected))] and len(expected) == 2
     assert {r['path']: r['value'] for r in report['files']} == dict(zip(paths, [2, 2, 1]))
+
+
+def test_identical_blobs_never_choose_a_move_for_repair(tmp_path):
+    from mdf_core.reviewing.capacity import exact_moves
+    repo = local_repo(tmp_path)
+    names = ['src/a.py', 'src/b.py', 'src/new.py']
+    for name in names[:2]:
+        (repo / name).write_text('same\n')
+    commit(repo)
+    left = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / names[0]).rename(repo / names[2])
+    (repo / names[2]).chmod(0o755)
+    (repo / names[1]).unlink()
+    commit(repo)
+    rows = measure_changes(repo, left, 'HEAD', names)[0]
+    assert rows[names[2]]['after']['mode'] == '100755'
+    assert exact_moves(rows) == {}

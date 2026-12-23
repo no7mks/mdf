@@ -57,7 +57,7 @@
 | review-report-check | --context-file --report-file | 通过返回 result.valid 和规范化 report；坏格式或不完整契约非零 |
 | review-prepare | --repo；可选 --against --initial-base --force --single-incremental --no-capacity-guard --paths-file | 固定范围与计划 |
 | review-recovery | --repo，可选 --event-file | 查询现场或登记必带布尔值 `yolo` 的[恢复事件](../../../skills/mdf/references/code-review-repair.md#恢复与独立补审) |
-| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify 或 recheck；可选 --verify-recheck | 落盘载荷，返回清单与摘要 |
+| review-packet | --repo --output-dir；可选 --stage shards、boundary、adjudicate、verify、recheck-next 或 recheck；可选 --verify-recheck | 落盘载荷，返回清单与摘要 |
 | review-record | --repo --against --head；记录须 --run-dir，可选 --initial-base。失效用 --failed | 完整审查后记录 clean HEAD。--failed 使同内容旧记录失效 |
 
 - audit-push 从 `before` 读取 workflow。gitflow 接受 trunk 与 develop；github-flow 接受 trunk 与 `support/*`。
@@ -89,6 +89,8 @@
 - review-packet 的 shards 接受 --context-file 或 prepare 参数。boundary 从同一目录重算。合流 --paths-file 只传原样 plan.review。
   - detached HEAD 可用 --against 独立打包。Hub 派发仍要求实际工作分支。
   - `--verify-recheck` 只用于本地 shards，且须同时 `--single-incremental --against`。从末次已验目录的空 next 派发 Verify Recheck。
+  - 分段派发返回 `result.recheck`。主 Agent 用 `--stage recheck-next --repo <repo> --output-dir <层目录>` 逐段推进。
+    返回 root、layer、left、head、total、index、run_dir、action。完成推进仍须单独验收。见[逐段复审](../../../skills/mdf/references/code-review.md#逐段复审)。
   - `--stage recheck` 只接受 --repo 与这次 Recheck 根 --output-dir，成功追加验收链接，不更新完整指针或 clear。
   - verify 只接受 --repo 和合流根 --output-dir，写 verification.json。返回 valid、base、review_head、checked_head、
     plan_sha256、history_verified 和 receipts_sha256。不更新 clear。

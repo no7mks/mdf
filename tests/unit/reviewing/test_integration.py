@@ -155,3 +155,33 @@ def test_explicit_manual_conclusion_and_exact_unicode_paths():
     assert not references_path('其他a/b.py:1', 'a/b.py', line=True)
     assert not references_path('其他中文/a.py:1', '中文/a.py', line=True)
     assert not references_path('a/b.py副本:1', 'a/b.py')
+
+
+def test_cumulative_pages_keep_exact_anchors_and_contract_headers():
+    edges = []
+    for i in range(2):
+        path = f'src/api{i}.py'
+        item = dict(left='a' * 40, head='b' * 40, coverage_key=digest(i),
+                    anchors=[dict(ref='b' * 40, path=path, mode='100755', oid='c' * 40)],
+                    origins=[dict(index=i, paths=[path], inputs_sha256='x' * 70000)],
+                    contract_diffs={path: '@@ -1 +1 @@\n-old\n+' + 'y' * 65000})
+        edges.append(dict(boundary_id='cum:' + digest(item), kind='contract_change', contract=path, slots=['r1'], cumulative=item))
+    ctx = fixture(edges, [])
+    batch = pages(ctx, [], 'stamp')
+    assert len(batch) == 2
+    rows = []
+    for i, page in enumerate(batch):
+        assert serialized(page) <= 128 * 1024
+        assert page['expected_boundary_ids'] == [edges[i]['boundary_id']]
+        edge, = page['boundaries']
+        assert edge['cumulative']['contract_diffs'] == {edge['contract']: ['@@ -1 +1 @@']}
+        assert edge['cumulative']['origins'][0]['index'] == i
+        row = receipt(ctx, page)
+        row['checks'][0]['evidence'] = 'b' * 40 + ':' + edge['contract']
+        rows.append(row)
+    assert len(aggregate_pages(ctx, batch, rows)['checks']) == 2
+    with pytest.raises(MDFError):
+        aggregate_pages(ctx, batch, rows[:-1])
+    rows[0]['checks'][0]['evidence'] = rows[1]['checks'][0]['evidence']
+    with pytest.raises(MDFError, match='累计交互证据'):
+        aggregate_pages(ctx, batch, rows)

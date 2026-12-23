@@ -6,6 +6,7 @@
 - `tests/e2e/reviewing/` 通过 CLI 进程核对独立单人审查、固定版本与本地容量标记。
 - delivery 的 test_review_integration.py 从真实分叉验证冻结范围、材料间隔、历史链、Hub 复领与两种完成入口。
 - delivery 的 test_review_recheck.py 验证 Verify Recheck 父链、交付材料与 PRP 证明、合流空 next 衔接。
+- delivery 的 test_review_segments.py 覆盖两次真实失败后修绿、逐段执行位、累计契约检查和延伸回放。
 - delivery 的 test_review_recheck_reject.py 与 test_review_recheck_chain.py 覆盖材料拒绝、repair、规则重审与已验合流后续办。
 - delivery 的 test_review_reentry.py 验证重复绑定、未完工重派、并发竞争、两阶段旧项、超大 Git 证据和 Hub 完整载荷。
 - gitflow 的 test_boundary_pages.py 模拟 reviewer backend，验证 CI controller 每页单独调用和总覆盖。

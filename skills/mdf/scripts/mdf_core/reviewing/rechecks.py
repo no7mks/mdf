@@ -88,12 +88,28 @@ def check_ignored(path, configs, supplemental, *, left, head, commit=None):
              next_action='保全现场，核对本窗补审绑定或回原审查入口')
 
 
+def check_failure_source(repo, data, path, row, left, head, tip):
+    import json
+    from mdf_core.execution.verify_history import contradicts_failure
+    from .materials import blob_bytes
+    try:
+        report = json.loads(blob_bytes(repo, row['after']))
+    except (ValueError, UnicodeError):
+        return
+    if isinstance(report, dict) and isinstance(report.get('results'), list) and contradicts_failure(repo, identity(repo, data), report):
+        fail('失败原件不能记作通过', left=left, head=head, commit=tip, path=path, reason='failed_run',
+             next_action='从原 Verify 失败日志补测并保留真实结果')
+
+
 def window_rows(repo, left, head, data, supplemental=()):
     from .prepare import rule_changes
-    rows, seen = [], {}
+    rows = []
+    cursor = left
     configs = None
     require(left != head, 'Recheck 窗须非空')
     for tip, base in commits_between(repo, left, head):
+        require(base == cursor, 'Recheck 提交链断开')
+        cursor = tip
         items = changes(repo, {tip}).get(tip, {})
         touched = set(items)
         rules = (rule_paths(repo, base) | rule_paths(repo, tip)) & touched
@@ -104,13 +120,11 @@ def window_rows(repo, left, head, data, supplemental=()):
         for path in sorted(items):
             row = items[path]
             if proven_material(repo, base, tip, path, row, data, left, head):
+                if path.endswith('/verification-report.json') and row['new'] != '000000':
+                    check_failure_source(repo, data, path, row, left, head, tip)
                 continue
-            if seen.get(path):
-                fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='repeated_path',
-                     next_action=f'与 {seen[path]} 重复，保留现场，从上次已验窗口续办，不得移动左端点')
-            seen[path] = tip
             check_ignored(path, configs, supplemental, left=left, head=head, commit=tip)
-            if row['binary'] or {row['old'], row['new']} - {'000000', '100644'}:
+            if row['binary'] or {row['old'], row['new']} - {'000000', '100644', '100755'}:
                 fail('材料区间含二进制或特殊类型', left=left, head=head, commit=tip, path=path, reason='mode',
                      next_action='无自动衔接入口，停止并保留现场')
             for config in configs:
@@ -123,14 +137,35 @@ def window_rows(repo, left, head, data, supplemental=()):
                      next_action='无法表达的文档或材料须在提交前处理，无自动衔接入口')
             rows.append(dict(commit=tip, parent=base, path=path, old_mode=row['old'], new_mode=row['new'],
                              before_oid=row['before'], after_oid=row['after']))
+    require(cursor == head, 'Recheck 末端不符')
+    from .capacity import measure_changes
+    from .git_evidence import binary_objects
+    grouped = {}
+    for row in rows:
+        grouped.setdefault((row['parent'], row['commit']), []).append(row)
+    for (base, tip), group in grouped.items():
+        measured = measure_changes(repo, base, tip, {r['path'] for r in group})[0]
+        binary = binary_objects(repo, [r[k] for r in group for k in ('before_oid', 'after_oid') if r[k].strip('0')])
+        for row in group:
+            item = measured[row['path']]
+            if item['is_binary'] or binary.intersection((row['before_oid'], row['after_oid'])):
+                fail('二进制不可审', left=left, head=head, commit=tip, path=row['path'], reason='mode',
+                     next_action='保留原件，回完整审查')
+            row['diff_sha256'] = item['diff_sha256']
+        check_net(repo, base, tip, group)
+    if len({r['path'] for r in rows}) == len(rows):
+        check_net(repo, left, head, rows)
+    return rows
+
+
+def check_net(repo, left, head, rows):
     net = changes_net(repo, left, head)
     for row in rows:
         current = net.get(row['path'])
         if (not current or current['old'] != row['old_mode'] or current['new'] != row['new_mode']
                 or current['before'] != row['before_oid'] or current['after'] != row['after_oid']):
             fail('材料区间夹带其他文件', left=left, head=head, commit=row['commit'], path=row['path'], reason='net_mismatch',
-                 next_action='同窗改后还原或多次提交须拆窗独立复审')
-    return rows
+                 next_action='核对固定 Git 对象和逐步差异')
 
 
 def changes_net(repo, left, head):
@@ -206,6 +241,7 @@ def stamp_plan(plan, guard, request):
     plan['purpose'] = 'verify_recheck'
     plan['recheck'] = dict(identity=request['identity'], left=guard['left'], head=guard['head'],
                            parent_sha256=guard['parent_sha256'], changes_sha256=digest(guard['rows']))
+    plan['recheck']['changes'] = guard['rows']
     plan['plan_sha256'] = digest(plan)
     return plan
 
@@ -223,6 +259,11 @@ def verified_last(root):
 
 
 def protect_write(root):
+    if root.parent.name == 'segments' and (root.parent.parent / 'plan.json').is_file():
+        require(not (root / 'seal.json').exists() and not (root.parent.parent / 'segments.json').exists()
+                and not (root.name.isdecimal() and (root.parent / str(int(root.name) + 1)).exists()),
+                '已封存段不可写')
+    require(not any(p.name.startswith('recheck-source-') for p in (root, *root.parents)), '保全原件只读')
     require(not verified_root(root), '不得覆盖已验 Recheck 目录')
     folder = root.parent
     while folder != folder.parent:
@@ -237,10 +278,14 @@ def inputs_digest(root):
     rows = []
     folder = root
     while True:
-        files = ['plan.json', 'adjudications.json', *sorted(p.name for p in folder.glob('shard-*.json')),
+        files = ['plan.json', 'segments.json', 'adjudications.json', *sorted(p.name for p in folder.glob('shard-*.json')),
                  *sorted(p.name for p in folder.glob('index-*.json')),
                  *sorted(p.name for p in folder.glob('boundary-*.json'))]
         rows.append([(name, read_json(folder / name)) for name in files if (folder / name).is_file()])
+        if (folder / 'segments.json').is_file():
+            for name in ('plan.json', 'segments.json', 'source.json'):
+                if (folder / name).is_file():
+                    rows.append([name, read_json(folder / name), (folder / name).stat().st_mtime_ns])
         if not (folder / 'repair').exists():
             break
         folder = folder / 'repair'
@@ -420,7 +465,7 @@ def accept_recheck(repo, root):
     from mdf_core.hub.envelope import snapshot
     from .history import instance_pointer, receipt_digest
     from .local_context import verify_run
-    require(root.name != 'repair' and (root / 'plan.json').is_file(), 'stage recheck 只接受 Recheck 根目录')
+    require(root.name == 'next' and (root / 'plan.json').is_file(), 'stage recheck 只接受 Recheck 根目录')
     saved = read_json(root / 'plan.json')
     require(is_recheck(saved) and not saved.get('review_snapshot') and not saved.get('context_file'),
             'stage recheck 只接受这次 Recheck 根')

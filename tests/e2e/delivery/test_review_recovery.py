@@ -389,13 +389,30 @@ def test_window_boundaries(python_exe, tmp_path, scenario):
     if scenario == 'repeat':
         (repo / A).write_text('second\n')
         git(repo, 'add', A, B)
-        assert 'repeated_path' in send('check', reject=True, work='fix')
+        (repo / B).chmod(0o755)
+        git(repo, 'add', B)
+        checked = send('check', work='fix')
+        assert checked['segmented'] and send('check', work='fix') == checked
     commit(repo)
     base['head'] = sha(repo)
     if scenario == 'dirty':
         (repo / C).write_text('unrelated')
         send('bind', reject=True, work='fix')
         assert (repo / C).read_text() == 'unrelated'
+    elif scenario == 'repeat':
+        send('bind', work='fix')
+        child = run / 'repair'
+        first = payload(packet(exe, repo, child, '--against', parent, '--single-incremental'))['result']['recheck']
+        assert first['total'] == 2 and first['index'] == 0
+        repair_receipts(exe, repo, Path(first['run_dir']), A, finding)
+        second = payload(packet(exe, repo, child, '--stage', 'recheck-next'))['result']['recheck']
+        assert second['index'] == 1
+        current = Path(second['run_dir'])
+        assert set(read(current / 'shard-r1.json')['paths']) == {A, B}
+        finish(exe, repo, current)
+        assert payload(packet(exe, repo, child, '--stage', 'recheck-next'))['result']['recheck']['action'] == 'accept'
+        assert packet(exe, repo, child, '--stage', 'recheck').returncode
+        assert payload(packet(exe, repo, run, '--stage', 'recheck'))['result']['last'] == str(child)
     elif scenario == 'nested':
         send('bind', work='fix')
         child = run / 'repair'
@@ -409,8 +426,6 @@ def test_window_boundaries(python_exe, tmp_path, scenario):
         error = send('bind', reject=True, work='fix')
         if scenario == 'drift':
             assert 'check' in error
-        elif scenario == 'repeat':
-            assert 'repeated_path' in error
         else:
             assert C in error and bad in error
 

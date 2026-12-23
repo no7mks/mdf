@@ -145,8 +145,9 @@ def append(repo, root, path):
     require(not path.is_relative_to(repo) and not path.is_relative_to(root), '裁定输入须在 checkout 和本层之外')
     request = read_json(path)
     saved = read_json(root / 'plan.json')
+    require(saved['plan']['mode'] != 'segmented', '须在实际段裁定')
     require(saved['delivery'] and not saved['dirty'] and not saved['context_file']
-            and (not saved['request']['against'] or root.name in ('repair', 'next') or saved['review_snapshot']),
+            and (not saved['request']['against'] or root.name in ('repair', 'next') or saved['review_snapshot'] or 'segment' in saved['plan']),
             '仅限 clean 有账本交付层')
     rows = revisions(root)
     match = next((row for row in rows if isinstance(row, dict) and digest(row.get('request')) == digest(request)), None)

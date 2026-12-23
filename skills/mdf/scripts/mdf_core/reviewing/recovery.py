@@ -79,18 +79,22 @@ def archived_parent(folder, parent):
 
 def parent_stamp(folder, parent, report, finding, boundary, *, run=None, prefix=None):
     from .verdicts import revisions
-    rows = revisions(folder)
+    receipts = folder
+    if parent['plan']['mode'] == 'segmented':
+        last = read_json(folder / 'segments.json')['last_review_index']
+        receipts = folder / 'segments' / str(last)
+    rows = revisions(receipts)
     if prefix is not None:
         require(type(prefix) is int and 0 <= prefix <= len(rows), '补审父裁定前缀不符')
         rows = rows[:prefix]
     require(finding in old_findings(report), f'缺少父轮 finding {finding}')
     checks = report['boundary_review']['checks']
     require(any(c['boundary_id'] == boundary and c['result'] == 'ok' for c in checks), f'缺少原 ok 边界 {boundary}')
-    index = read_json(folder / 'boundary-packet.json')
+    index = read_json(receipts / 'boundary-packet.json')
     count = index['total_pages']
-    pages = [read_json(folder / f'boundary-{i}.json') for i in range(1, count + 1)] if count > 1 else [index]
+    pages = [read_json(receipts / f'boundary-{i}.json') for i in range(1, count + 1)] if count > 1 else [index]
     page = next(p for p in pages if boundary in p['expected_boundary_ids'])
-    reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((folder / 'reports').glob('*.json'))]
+    reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((receipts / 'reports').glob('*.json'))]
     stamp = dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
                  receipts_sha256=digest([reports, rows]), revision_count=len(rows), finding=finding, boundary=boundary, page=page['page_index'],
                  page_sha256=page['packet_sha256'])
@@ -186,29 +190,42 @@ def delta(repo, *refs):
     return digest(diff(repo, '--raw', '--no-abbrev', '-z', *refs))
 
 
-def check_staged(repo, parent, report, src, work, head):
+def checked_prefix(repo, commits, events, work):
+    checked = {e['head']: e['staged_sha256'] for row in events if (e := row['event'])['action'] == 'check'
+               and e['work'] == work}
+    for commit, base in commits:
+        require(checked.get(base) == delta(repo, base, commit), f'{base}..{commit} 与提交前 check 不符，保全现场回原入口')
+
+
+def check_staged(repo, parent, report, src, work, head, events):
     from .local_context import related_paths, closing_paths
     touched = set(filter(None, diff(repo, '--cached', '--name-only', '-z').split('\0')))
     require(touched and not diff(repo, '--name-only') and set(layers(repo, head)) == touched, '请先核对所有待提交层')
     left = src['P']
-    commits_between(repo, src['H'], head)
+    checked_prefix(repo, commits_between(repo, src['H'], head), events, work['work'])
     combined = changed_paths(repo, left, head) | touched
     rows = measure_changes(repo, left, head, combined, dirty=True)[0]
     closing = closing_paths(repo)
     allowed = related_paths(repo, parent, report, combined, exact_moves(rows)) | set(work['adopt']) | closing
-    for path in set(work['adopt']) & touched:
-        row = rows[path]
-        require(not row['is_binary'] and all(not blob or blob['mode'] == '100644' for blob in (row['before'], row['after'])),
+    direct = touched - closing if is_recheck(parent) else set(work['adopt']) & touched
+    staged = measure_changes(repo, head, head, direct, dirty=True)[0]
+    for path in sorted(direct):
+        row = staged[path]
+        require(not row['is_binary'] and all(not blob or blob['mode'] in {'100644', '100755'} for blob in (row['before'], row['after'])),
                 f'{path} 二进制或特殊类型无法表达，回完整审查')
     bad = {p for p in touched - allowed if not is_test_source(Path(p))} | (rule_paths_at(repo, head, required=True) & touched)
     require(not bad, f'拟提交夹带 {sorted(bad)}，请保全并隔离')
     if is_recheck(parent):
         config = source_modules(repo, head)[0]
+        eligible(repo, head, touched - closing)
         for path in sorted(touched - closing):
             check_ignored(path, [config], work['adopt'], left=left, head=head)
-        for commit, _ in commits_between(repo, left, head):
-            repeated = (set(changes(repo, {commit})[commit]) & touched) - closing
-            require(not repeated, f'repeated_path {commit} {sorted(repeated)}，保全草稿，在 clean H 单独交验前缀')
+        if left != head:
+            from .rechecks import window_rows
+            prior = window_rows(repo, left, head, locate(repo)[1], work['adopt'])
+            paths = [row['path'] for row in prior]
+            return bool(set(paths) & touched or len(paths) != len(set(paths)))
+    return False
 
 
 def verify_window(repo, folder, parent, report, src, window, events, *, run=None):
@@ -228,13 +245,10 @@ def verify_window(repo, folder, parent, report, src, window, events, *, run=None
             eligible(repo, ref, names)
         for name in names:
             row = actual[commit][name]
-            require(not row['binary'] and {row['old'], row['new']} <= {'000000', '100644'},
+            require(not row['binary'] and {row['old'], row['new']} <= {'000000', '100644', '100755'},
                     f'{commit} {name} 二进制或特殊类型无法表达，回完整审查')
     repair(repo, parent, report, window['R'], window)
-    checked = {e['head']: e['staged_sha256'] for row in events if (e := row['event'])['action'] == 'check'
-               and e['work'] == window['work']}
-    for commit, base in commits:
-        require(checked.get(base) == delta(repo, base, commit), f'{base}..{commit} 与提交前 check 不符，保全现场回原入口')
+    checked_prefix(repo, commits, events, window['work'])
 
 
 def binding(repo, folder, run, parent, report, saved):
@@ -292,6 +306,8 @@ def transact(repo, event=None, *, now=None):
         if row['key'] == key:
             validate_mode(row['event'], f'{path} events[{index}]')
             require(row['content'] == digest(event), '同键异内容，先查原结果')
+            if event['action'] == 'check' and event['head'] == head:
+                require(delta(repo, '--cached', head) == row['event']['staged_sha256'], '暂存内容漂移，使用本次实际 source_ref')
             return row['result']
     require(event['head'] == head, '恢复 HEAD 漂移，请重核现场')
     require(not {'time', 'input', 'message_sha256', 'staged_sha256'} & set(event), '不得自填时间或冻结输入')
@@ -334,7 +350,8 @@ def transact(repo, event=None, *, now=None):
         parent, report = confirm(repo, data, case, writing=True)
         if action == 'check':
             e['staged_sha256'] = delta(repo, '--cached', head)
-            check_staged(repo, parent, report, src, work, head)
+            if check_staged(repo, parent, report, src, work, head, events):
+                result['segmented'] = True
             require(delta(repo, '--cached', head) == e['staged_sha256'], '暂存内容漂移')
             result.update(staged_sha256=e['staged_sha256'])
         else:

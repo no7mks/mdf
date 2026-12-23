@@ -119,6 +119,9 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     if special:
         from .rechecks import recheck_paths, stamp_plan
         selected, rows = recheck_paths(repo, left, head, data, supplemental)
+        if len({r['path'] for r in rows}) < len(rows):
+            from .segments import container
+            return container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data)
         force = True
     elif recovery:
         changed = changed_paths(repo, left, head)
