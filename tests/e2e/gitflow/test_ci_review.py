@@ -1,10 +1,11 @@
 """固定上下文、CLI envelope、owner 裁定及覆盖校验。"""
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
-from mdf_test_support import git, mdf, payload
+from mdf_test_support import git, mdf, payload, write_work_objectives
 from support_delivery import commit, local_repo
 from support_pull import prepare
 
@@ -12,6 +13,24 @@ from support_pull import prepare
 def ready_context(python_exe, tmp_path, monkeypatch):
     repo, _, work, _ = prepare(python_exe, tmp_path, monkeypatch, 'feature')
     return repo, work, commit_review_context(python_exe, work)
+
+
+def feature_context(python_exe, tmp_path, repo):
+    from mdf_core.lifecycle.delivery_state import locate
+    from mdf_core.lifecycle.consolidation import update_child_objects
+
+    result = payload(mdf(python_exe, 'start', '--repo', str(repo), '--kind', 'feature',
+                         '--proposal', 'prp-0001', '--roster', 'solo',
+                         '--objectives-file', str(write_work_objectives(tmp_path))))
+    work = Path(result['worktree'])
+    root, data = locate(work)
+    (root / 'CHANGE.md').write_text(
+        '---\nchange_kind: feature\nsource_branch: feature/service-health\nproposals: [prp-0001]\n---\n')
+    update_child_objects(work, root, data)
+    initial = commit_review_context(python_exe, work)
+    assert initial['delivery_base'] == initial['policy_ref'] == result['start_commit']
+    assert initial['incomplete'] == [] and initial['paths'] == ['src/service.py']
+    return work, initial
 
 
 def commit_review_context(python_exe, work):
@@ -69,8 +88,8 @@ def test_report_checker_requires_direct_report(python_exe, tmp_path, monkeypatch
     assert failed.returncode and 'invalid_review_report' in failed.stderr
 
 
-def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, monkeypatch):
-    _, work, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path):
+    work, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     delivery = work / 'changes/unreleased/service-health/delivery.json'
     data = json.loads(delivery.read_text())
     data['roster'].update(reviewers=2, review_strategy='partition')
@@ -96,8 +115,13 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
 
     a, b = context['paths']
     assert payload(check([a], [b]))['result']['valid']
-    for failed in (check([b], [a]), check([a, b], [])):
-        assert failed.returncode != 0 and 'invalid_review_report' in failed.stderr
+    for first, second in (([b], [a]), ([a, b], [])):
+        failed = check(first, second)
+        assert failed.returncode == 1 and not failed.stdout
+        error = json.loads(failed.stderr)
+        assert error['error'] == 'invalid_review_report' and error['message'] == '$.reviewers[0].paths 分片路径与派发不符'
+        assert json.loads(ctx.read_text()) == context and json.loads(output.read_text()) == report
+        assert payload(check([a], [b]))['report'] == report
 
 
 def report_context(python_exe, tmp_path):
@@ -221,16 +245,61 @@ def test_diverged_target_is_context_not_source_deletion(python_exe, tmp_path, mo
 
 @pytest.mark.parametrize('extra', [{'source': 'feature/x'}, {'head': 'HEAD'}, {'policy_ref': 'develop'},
                                   {'review_base': 'HEAD'}, {'previous': {}}])
-def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, monkeypatch, extra):
-    _, work, _ = ready_context(python_exe, tmp_path, monkeypatch)
+def test_against_rejects_delivery_and_incremental_inputs(python_exe, tmp_path, extra):
     from mdf_core.reviewing.context import context
+    from mdf_core.reviewing.report import validate
     from mdf_core.foundation.errors import MDFError
-    with pytest.raises(MDFError, match='不能混用'):
-        context(work, against='HEAD', **extra)
+
+    message = 'against 不能混用交付或增量参数'
+    # 空目录不能解析 HEAD，互斥判断必须先于 Git 和交付材料读取。
+    with pytest.raises(MDFError) as error:
+        context(tmp_path, against='HEAD', **extra)
+    assert error.value.code == 'invalid_arguments' and str(error.value) == message
+    assert not list(tmp_path.iterdir())
+
+    work = local_repo(tmp_path)
+    head = git(work, 'rev-parse', 'HEAD').stdout.strip()
+    key, value = next(iter(extra.items()))
+    option = '--' + key.replace('_', '-')
+    if key == 'previous':
+        previous = tmp_path / 'previous.json'
+        previous.write_text(json.dumps(value))
+        option, value = '--previous-report', str(previous)
+    output = tmp_path / 'context.json'
+    args = ('review-context', '--repo', str(work), '--against', 'HEAD')
+    # 空 JSON 对象再经过独立进程的参数解析和文件读取，其他四项走进程内 CLI。
+    def invoke(*extra_args):
+        if key == 'previous':
+            from _support import run
+            from conftest import skill_dir
+            return run([python_exe, '-B', str(skill_dir('mdf') / 'scripts/mdf.py'), *args, *extra_args, '--output-file', str(output)])
+        return mdf(python_exe, *args, *extra_args, '--output-file', str(output))
+
+    def state():
+        return {p: p.read_bytes() for p in work.rglob('*') if p.is_file()}
+
+    before = state()
+    failed = invoke(option, value)
+    assert failed.returncode == 1 and failed.stdout == ''
+    failure = json.loads(failed.stderr)
+    assert failure['error'] == 'invalid_arguments' and failure['message'] == message
+    assert failure['details'] is None and not output.exists()
+    if key == 'previous':
+        assert previous.read_text() == '{}'
+    assert state() == before
+
+    valid = context(work, against='HEAD')
+    assert valid['mode'] == 'against' and valid['against'] == valid['head'] == head
+    assert valid['paths'] == [] and not valid['diff'] and valid['incomplete'] == []
+    assert validate(valid, passing(valid))['decision'] == 'pass'
+    retry = invoke()
+    summary = payload(retry)['result']
+    assert retry.stderr == '' and summary['context_sha256'] == valid['context_sha256']
+    assert json.loads(output.read_text()) == valid
 
 
-def test_review_context_validates_committed_coverage(python_exe, tmp_path, monkeypatch):
-    _, work, context = ready_context(python_exe, tmp_path, monkeypatch)
+def test_review_context_validates_committed_coverage(python_exe, tmp_path):
+    work, context = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     key = 'changes/unreleased/service-health/verification-report.json'
     config = work / '.mdf/modules.yaml'
     config.write_text(config.read_text() + '\nverification:\n  smoke:\n    command: "true"\n    coverage:\n      targets:\n        lines: 80\n')

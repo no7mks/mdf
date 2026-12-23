@@ -6,15 +6,15 @@ import pytest
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.capacity import serialized, MAX_BOUNDARY_BYTES
-from support_delivery import commit
+from support_delivery import commit, local_repo
 from support_review import passing, shard
-from test_ci_review import ready_context
+from test_ci_review import feature_context
 from test_sharded_ci import accept, finding, load, modules
 
 
 @pytest.mark.parametrize('jump', [False, True])
 def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jump):
-    _, repo, ctx = ready_context(python_exe, tmp_path, monkeypatch)
+    repo, ctx = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     ledger = repo / 'changes/unreleased/service-health/delivery.json'
     data = json.loads(ledger.read_text())
     data['roster'].update(reviewers=5, review_strategy='partition')
@@ -61,7 +61,7 @@ def test_independent_boundary_invocations(python_exe, tmp_path, monkeypatch, jum
 
 
 def test_incomplete_shard_with_only_boundary_finding(python_exe, tmp_path, monkeypatch):
-    _, repo, ctx = ready_context(python_exe, tmp_path, monkeypatch)
+    repo, ctx = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     runner = load('review')
     plan = ctx['review_plan']
     assert not plan['boundaries']
@@ -79,7 +79,7 @@ def test_incomplete_shard_with_only_boundary_finding(python_exe, tmp_path, monke
 
 
 def test_reopened_boundary_finding_keeps_new_numbers_contiguous(python_exe, tmp_path, monkeypatch):
-    _, repo, initial = ready_context(python_exe, tmp_path, monkeypatch)
+    repo, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     runner = load('review')
     modules(repo, ['api', 'client'])
     commit(repo)

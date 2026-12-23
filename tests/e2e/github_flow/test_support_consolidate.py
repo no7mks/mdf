@@ -118,9 +118,15 @@ def test_slug_hotfix_review_base_uses_published_tag(python_exe, tmp_path):
 @pytest.mark.parametrize("mutation", ["unknown", "duplicate", "unmatched", "wrong_identity"])
 def test_detached_support_doctor_rejects_invalid_trunk_reference(python_exe, tmp_path, mutation):
     _repo, _remote, work, change = prepare_hotfix(python_exe, tmp_path)
-    consolidate_hotfix(python_exe, work, change)
+    from mdf_core.inspection.validate_records import validate_record_references
+
+    # detached 校验读取归档后的 Change 和交付身份。完整 consolidate 交接由上面的 trunk 真源用例覆盖。
+    payload(mdf(python_exe, "release-closeout", "--repo", str(work), "--release-date", "2026-11-21",
+                "--hotfix-change-json", json.dumps(change)))
+    commit(work)
     root = work / "changes/1.2.1/CHANGE.md"
     text = root.read_text()
+    assert "修复维护线超时" in text
     if mutation == "unknown":
         root.write_text(text.replace("bug-EF56", "bug-GH78"))
     elif mutation == "duplicate":
@@ -134,10 +140,21 @@ def test_detached_support_doctor_rejects_invalid_trunk_reference(python_exe, tmp
         identity.write_text(json.dumps(data))
     commit(work)
     git(work, "checkout", "--detach")
-    from mdf_core.inspection.validate_records import validate_record_references
+    head = git(work, "rev-parse", "HEAD").stdout
     findings = []
     validate_record_references(work, findings)
-    assert any(item.code == "change.record_missing" for item in findings)
+    missing = "bug-GH78" if mutation == "unknown" else "bug-EF56"
+    assert [(item.code, item.path, item.message) for item in findings] == [
+        ("change.record_missing", "changes/1.2.1/CHANGE.md", f"Unknown fixed record: {missing}"),
+    ]
+    assert git(work, "rev-parse", "HEAD").stdout == head
+    assert not git(work, "status", "--porcelain").stdout
+
+    git(work, "revert", "--no-edit", "HEAD")
+    assert not git(work, "branch", "--show-current").stdout.strip()
+    restored = []
+    validate_record_references(work, restored)
+    assert restored == []
 
 
 def test_support_rejects_rewrite_of_protected_bug_link(python_exe, tmp_path):
