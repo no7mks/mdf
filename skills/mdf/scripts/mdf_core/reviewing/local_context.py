@@ -440,6 +440,26 @@ def related_paths(repo, record, report, touched, moves):
     return related
 
 
+def authorized_moves(repo, parent, report, commits, extra, staged=None):
+    from mdf_core.inspection.code_size import is_test_source
+    from .capacity import exact_moves, measure_changes
+    from .git_evidence import changes
+    rows = changes(repo, {c for c, _ in commits})
+    closing = closing_paths(repo)
+    moved = set()
+    for commit, base in commits:
+        paths = set(rows[commit])
+        permitted = related_paths(repo, parent, report, paths, {}) | moved
+        pairs = exact_moves(measure_changes(repo, base, commit, paths)[0])
+        moved.update(new for old, new in pairs.items() if old in permitted)
+        bad = paths - permitted - moved - extra - closing - {p for p in paths if is_test_source(Path(p))}
+        require(not bad, f'修复窗夹带未审改动 {base}..{commit} {sorted(bad)}，请回原入口')
+    if staged:
+        permitted = related_paths(repo, parent, report, set(staged), {}) | moved
+        moved.update(new for old, new in exact_moves(staged).items() if old in permitted)
+    return moved
+
+
 def validate_repair(repo, record, report, repair, *, prefix=False):
     from mdf_core.inspection.code_size import is_test_source
     from mdf_core.lifecycle.delivery_state import locate
@@ -455,8 +475,10 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
     touched = changed_paths(repo, left, tip)
     closing = closing_paths(repo)
 
+    moved = set()
+
     def check(items, steps=()):
-        related = related_paths(repo, record, report, items, moves) | extra
+        related = related_paths(repo, record, report, items, moves) | extra | moved
         unrelated = items - related - closing - {p for p in items if is_test_source(Path(p))}
         for commit, names in steps:
             bad = unrelated.intersection(names)
@@ -477,6 +499,8 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
         all_paths = set().union(*(names for _, names in steps))
         if is_recheck(record):
             window_rows(repo, left, tip, locate(repo)[1], extra)
+            moved = authorized_moves(repo, record, report, commits, extra)
+            moves = {}
             require(not any(path.endswith('verification-report.md') for path in all_paths), '修复窗夹带未审改动')
         check(all_paths, steps)
     check(touched)

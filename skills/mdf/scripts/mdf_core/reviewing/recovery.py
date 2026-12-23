@@ -204,11 +204,17 @@ def check_staged(repo, parent, report, src, work, head, events):
     left = src['P']
     checked_prefix(repo, commits_between(repo, src['H'], head), events, work['work'])
     combined = changed_paths(repo, left, head) | touched
-    rows = measure_changes(repo, left, head, combined, dirty=True)[0]
     closing = closing_paths(repo)
-    allowed = related_paths(repo, parent, report, combined, exact_moves(rows)) | set(work['adopt']) | closing
     direct = touched - closing if is_recheck(parent) else set(work['adopt']) & touched
     staged = measure_changes(repo, head, head, direct, dirty=True)[0]
+    if is_recheck(parent):
+        from .local_context import authorized_moves
+        moved = authorized_moves(repo, parent, report, commits_between(repo, left, head), set(work['adopt']), staged)
+        allowed = related_paths(repo, parent, report, touched, {}) | moved
+    else:
+        rows = measure_changes(repo, left, head, combined, dirty=True)[0]
+        allowed = related_paths(repo, parent, report, combined, exact_moves(rows))
+    allowed |= set(work['adopt']) | closing
     for path in sorted(direct):
         row = staged[path]
         require(not row['is_binary'] and all(not blob or blob['mode'] in {'100644', '100755'} for blob in (row['before'], row['after'])),

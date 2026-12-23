@@ -9,8 +9,10 @@ def inputs(repo, edge, left, head, rules, changed):
     config = source_modules(repo, head)[0]
     consumer = config.get(edge['target'])
     paths = sorted(p for p in changed if consumer in config.fact_owners(p) and p != edge['contract'])
-    if not paths and edge.get('target_path'):
-        paths = [edge['target_path']]
+    if not paths:
+        from .capacity import tree
+        files = sorted(tree(repo, left).keys() | tree(repo, head).keys())
+        paths = [next((p for p in files if consumer in config.fact_owners(p)), '.mdf/modules.yaml')]
     sides = [('contract', edge['contract']), *(('consumer', p) for p in paths)]
     rows, patches, _ = measure_changes(repo, left, head, {p for _, p in sides})
     anchors, evidence = [], []
@@ -56,6 +58,7 @@ def build(ctx, reviewers):
         if key in coverage or key in keys:
             continue
         relevant = {a['path'] for a in anchors}
+        relevant.add(edge.get('target_path'))
         refs = []
         for source in sources:
             row = source['origin']
@@ -68,7 +71,7 @@ def build(ctx, reviewers):
         cumulative = dict(left=left, head=head, coverage_key=key, origins=refs, anchors=anchors,
                           contract_diffs={edge['contract']: patch})
         bid = 'cum:' + digest([outer['delivery'], plan['segment']['parent_layer_sha256'], last, cumulative])
-        extra[key] = dict(edge, boundary_id=bid, cumulative=cumulative)
+        extra[key] = dict(edge, boundary_id=bid, cumulative=cumulative, source_path=edge['contract'], target_path=anchors[1]['path'])
         keys[key] = bid
     if extra:
         regular = [e for e in plan['boundaries'] if 'cumulative' not in e]
