@@ -496,7 +496,61 @@ def coverage_gate(repo, left, head, pointer, run_dir):
     return None
 
 
-def publish_shards(repo, root, ctx, record, pending):
+def dispatch_location(repo, raw, root):
+    require(not raw.is_symlink() and not raw.parent.is_symlink() and destination(repo, raw) == root,
+            f'{raw} 派发位置变化或经过 symlink，保留原目录')
+    identity = []
+    for folder in (root.parent, root, root / 'reports'):
+        require(not folder.is_symlink() and (not folder.exists() or folder.is_dir()), f'{folder} 须为真实目录')
+        info = folder.stat() if folder.exists() else None
+        identity.append((info.st_dev, info.st_ino) if info else None)
+    return identity
+
+
+def confirm_skip(repo, raw, root, location, request, record, active):
+    from mdf_core.hub.store import hub_root, transaction
+    from .rechecks import protect_write
+    require(root.name != 'repair' and not request.get('verify_recheck'), '修复窗或 Verify Recheck 必须有实际审查义务')
+    require(not record['dirty'] and not record['plan']['slots'] and not record['plan']['boundaries'], '仍有待审义务')
+    if active:
+        path, state = active
+        require(record['review_snapshot'] == state['review_snapshot'] and state.get('review_bound') is False
+                and 'review_binding' not in state and 'superseded' not in state and 'replaced' not in (record['parent'] or {}),
+                f'{path} 已有合流义务或绑定异常，保留现场，按原合流入口续办')
+    else:
+        require(record['parent'] and request['frozen'] is None, '缺少已验父轮或活动合流尝试')
+
+    def vacant():
+        require(dispatch_location(repo, raw, root) == location, f'{root} 派发目录已被替换')
+        protect_write(root)
+        if root.name == 'next' and record['parent']:
+            journal = root.parent / '.review-switch.json'
+            require(not journal.exists() and not journal.is_symlink(), f'{journal} 请续办原完整轮切换')
+        require(not root.exists() or not any(root.iterdir()), f'{root} 非空，保留现场，真实派发请按原请求续办')
+
+    vacant()
+    # 用新一次验父重算，不能拿已保存的 parent 代替当前实例指针和冻结前缀。
+    with review_object_reads(fresh=True):
+        _, current = prepare_run(repo, root, request)
+    require(current == record, '验父后审查输入变化，请按原入口重试')
+    runs = {str(root)}
+    if record['parent']:
+        runs.update((record['parent']['root'], record['parent']['last']))
+    with transaction(hub_root(repo), readonly=True) as state:
+        for task in (*state['active'].values(), *state['native'].values()):
+            require(str(repo) not in task.get('write_set', []) and task.get('review_dir') not in runs
+                    and task.get('plan_sha256') != record['plan_sha256'], f'{root} 仍有在途任务，请按原入口结清')
+        require(git_is_clean(repo) and sha(repo, 'HEAD') == record['head'] and snapshot(repo) == record['snapshot_digest'],
+                '验父后 HEAD 或工作区快照漂移')
+        data = delivery_of(repo)
+        require(data and attempt.identity(repo, data) == record['delivery'] and attempt.active(repo, data) == active,
+                '验父后交付或活动合流尝试变化')
+        if active:
+            require(digest(read_json(path)) == digest(active[1]), f'{path} 合流记录发生变化')
+        vacant()
+
+
+def publish_shards(repo, root, ctx, record, pending, raw, location):
     from tempfile import TemporaryDirectory
     from mdf_core.lifecycle.delivery_state import write_json
     from .rechecks import protect_write
@@ -509,6 +563,7 @@ def publish_shards(repo, root, ctx, record, pending):
         require(record['review_snapshot'] == state['review_snapshot'] and not record['dirty'], '合流派发须固定 clean HEAD')
         if state.get('review_bound'):
             attempt.check_binding(repo, root, record)
+            require(not any(p.is_symlink() for p in root.rglob('*')), f'合流输入不得含 symlink {root}')
             require(read_json(root / 'plan.json') == record, '仅允许同一输入续办')
             prepare_run(repo, root, record['request'], saved=record)
             return list(slots)
@@ -537,6 +592,8 @@ def publish_shards(repo, root, ctx, record, pending):
     else:
         require(not any(root.glob('boundary-*.json')) and not (root / 'reports/boundary.json').exists(), '输出目录含未归属的边界文件')
     root.parent.mkdir(parents=True, exist_ok=True)
+    if location and location[0] is None:
+        location[0] = dispatch_location(repo, raw, root)[0]
     with TemporaryDirectory(dir=root.parent) as folder:
         stage = Path(folder)
         (stage / 'reports').mkdir()
@@ -548,22 +605,32 @@ def publish_shards(repo, root, ctx, record, pending):
             write(stage / name, packet)
             require(read_json(stage / name) == packet, '派发落盘不完整')
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+        if location:
+            require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
+            protect_write(root)
         if pending:
             require(attempt.active(repo, delivery_of(repo)) == pending, '派发期间合流尝试变化')
             if record['parent']:
                 from .rechecks import check_frozen_parent
                 with history.Evaluation().reading():
                     check_frozen_parent(repo, delivery_of(repo), record['review_snapshot'], anchor=record['parent'])
+            require(not root.exists() or not any(root.iterdir()), f'{root} 合流派发期间目录已占用')
+            published = stage.stat()
+            binding = attempt.binding(root, record)
             stage.replace(root)
             try:
                 require(snapshot(repo) == record['snapshot_digest'] and read_json(path) == state, '绑定前快照漂移')
                 if state.get('superseded'):
                     previous = state['superseded']
                     require(digest(superseded.observed(Path(previous['run_dir']))) == previous['evidence_sha256'], '派发期间前轮变化')
-                write_json(path, dict(state, review_binding=attempt.binding(root, record), review_bound=True,
+                write_json(path, dict(state, review_binding=binding, review_bound=True,
                                       observed=superseded.observed(root), reports_stamp=(root / 'reports').stat().st_mtime_ns))
             except BaseException:
-                root.replace(stage)
+                # 仅撤回本次发布的目录，不能移走其他进程的成功结果。
+                if root.exists() and root.lstat().st_ino == published.st_ino and read_json(path).get('review_binding') != binding:
+                    root.replace(stage)
+                    if location[1] is not None:
+                        root.mkdir()
                 raise
         elif switch:
             from .preservation import isolate
@@ -624,9 +691,35 @@ def command_packet(args):
         require(not path or not any(v is not None and v is not False for v in request.values()), 'context-file 不接受覆盖参数')
         locked = not path and (root.name in ('next', 'repair') or request['frozen'] is not None)
         with finish_lock(repo) if locked else nullcontext():
-            pending = attempt.active(repo, delivery_of(repo)) if request['frozen'] is not None else None
+            data = delivery_of(repo) if locked else None
+            location = dispatch_location(repo, raw, root) if data else None
+            identity = attempt.identity(repo, data) if data else None
+            active = attempt.active(repo, data) if data else None
+            pending = active if request['frozen'] is not None else None
+            managed = bool(data and (root.name in ('next', 'repair') or pending))
+            if managed:
+                require(request['frozen'] is None or pending, '合流派发缺少活动尝试')
             ctx, record = prepare_run(repo, root, request, path)
-            files = publish_shards(repo, root, ctx, record, pending)
+            if data:
+                require(record['delivery'] == identity and record['review_snapshot'] == (pending[1]['review_snapshot'] if pending else None),
+                        '派发期间交付或合流尝试变化')
+            if managed:
+                require(not active or pending or root.name == 'repair', '请按在途合流原请求续办')
+                protect_write(root)
+                prior = root / 'plan.json'
+                require(not prior.is_symlink(), f'{prior} 不得为 symlink')
+                if prior.is_file():
+                    plan = read_json(prior).get('plan')
+                    require(isinstance(plan, dict), f'{prior} 计划残缺，保留现场')
+                    require(plan.get('mode') != 'skip',
+                            f'{root} 已有 skip 占位，保留原包与绑定，不自动解锁')
+                    require(reports.is_dir(), f'{reports} 回执目录缺失，请恢复原件')
+                result['skip_review'] = record['plan']['mode'] == 'skip'
+                if result['skip_review']:
+                    confirm_skip(repo, raw, root, location, request, record, active)
+                    result.update(record, files=[])
+                    return emit(dict(ok=True, operation='review-packet', result=result))
+            files = publish_shards(repo, root, ctx, record, pending, raw, location)
             if record.get('integration_repair'):
                 superseded.remember(repo, root, record)
         result.update(files=files, plan_sha256=record['plan_sha256'], snapshot_digest=record['snapshot_digest'])

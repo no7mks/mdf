@@ -78,6 +78,8 @@
    保留提交前摘要。暂存内容变更时以新 source_ref 重核。每次实际提交必须匹配对应父端的末次核对。
    实际 clean R 用 `bind` 传 work 再验 P..H..R。中断重放同一终点。规则变化回适用入口，不当材料或准修例外。
 3. 从直接父执行 `review-packet --against P --single-incremental --output-dir <父目录>/repair`，另传 --repo。
+   本地有账本时先按[派发响应](code-review-sharding.md#派发响应)确认 `result.skip_review` 为 false，再读包。
+   空 repair 会被拒绝。保留原父轮和授权，核实实际修复范围再续办。
    普通预留不使用 check 或 bind。仅调额时，派发前由主 Agent 依原 finding 和失败边核对范围。
    packet 生成成功不证明修改获准，验收会复核。实际变化的获准路径即使命中 ignore 或在 sourceset 外也须实审。未变化的许可不能作证，不要求制造原文件的 diff。
 4. 每个旧 ID 仅复核一次。原 boundary finding 仍归 2B。只改 B 时可用真实 B:line 说明如何关闭 untouched_path 的旧项。

@@ -87,7 +87,7 @@ Code Review 和 design-review 仅传本槽正文，Hub 按 [Code](code-review.md
 | delivery_slug、instance、round | 交付名、交付实例和本轮标识，均为非空字符串 |
 | instructions | 本槽完整任务、操作顺序、限制、验收要求和报告格式 |
 | design_commit | qa/dev 固定设计 SHA，省略时取当前 owner HEAD |
-| run_dir、left、head | 普通 reviewer 使用的 review-packet 目录及固定端点 |
+| run_dir、left、head | 仅实际派发后使用的 review-packet 目录及固定端点，先按[派发响应](code-review-sharding.md#派发响应)分流 |
 | plan_sha256、snapshot_digest | 取自 plan.json，Hub 在 owner 重算计划和快照，按授权槽注入 packet |
 | single_incremental | 与本轮计划一致。禁止自报人数、范围、规则、packet 或 patch |
 

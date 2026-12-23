@@ -780,6 +780,10 @@ def test_material_tail_after_other_worktree_advances_clear(python_exe, tmp_path,
     # 本实例普通增量的父轮与端点也不能漂移到另一个分支。
     preview = payload(mdf(exe, 'review-prepare', '--repo', str(repo)))['result']
     assert preview['left'] == read(own)['head'] and not preview['skip_review']
+    skipped = payload(packet(exe, repo, full / 'next'))['result']
+    assert skipped['skip_review'] is True and skipped['parent'] == read(own)
+    assert skipped['prior_clear'] == read(own)['head'] and not (full / 'next').exists()
+    assert load(repo, 'code_review') == sha(peer) and theirs.read_bytes() == original
     assert packet(exe, repo, tmp_path / 'unrelated').returncode
     (repo / 'changes/unreleased/service-health/verification-report.json').write_text('{}')
     commit(repo)
