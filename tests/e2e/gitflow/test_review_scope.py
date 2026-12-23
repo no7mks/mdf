@@ -34,13 +34,32 @@ def review(work, original, explicit):
     return context(work, original['source'], 'HEAD', original['policy_ref'])
 
 
+def assert_scope(work, ctx, left, head, paths):
+    plan = ctx['review_plan']
+    assert plan['left'] == left and plan['head'] == head
+    assert ctx['paths'] == paths and ctx['incomplete'] == []
+    assert ctx['rules']['modules'] == (work / '.mdf/modules.yaml').read_text()
+    assert plan['rules_sha256'] == ctx['rules_sha256']
+    assert [(s['slot_id'], s['shard_id'], s['paths']) for s in plan['slots']] == [('r1', 'full', paths)]
+    assert ctx['diff'] == git(work, 'diff', '--full-index', '--no-renames', left, head, '--', *paths).stdout
+
+
 @pytest.mark.parametrize('explicit', [False, True])
 @pytest.mark.parametrize('change', ['modify', 'delete', 'move-in', 'move-out'])
 def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, explicit, change):
     repo = local_repo(tmp_path)
+    # 保留原来的先增后删，另在真正的左端点跟踪文件，才能触发删除和跨界 rename。
+    tracked = '.codex/skills/mdf/tracked.py'
+    owned = 'src/tracked.py'
+    if change != 'modify':
+        git(repo, 'checkout', 'develop')
+        original = repo / (owned if change == 'move-in' else tracked)
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_text('tracked = 42\n')
+        commit(repo)
     work, initial = feature_context(python_exe, tmp_path, repo)
     vendor = work / '.codex/skills/mdf/tool.py'
-    vendor.parent.mkdir(parents=True)
+    vendor.parent.mkdir(parents=True, exist_ok=True)
     vendor.write_text('vendor = 1\n')
     vendor.with_name('SKILL.md').write_text('# Installed MDF\n')
     project = work / 'src/moved.py'
@@ -54,10 +73,13 @@ def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, expli
     commit(work)
     if change == 'delete':
         vendor.unlink()
+        (work / tracked).unlink()
     elif change == 'move-in':
         project.rename(vendor.with_name('new.py'))
+        (work / owned).rename(work / tracked)
     elif change == 'move-out':
         vendor.rename(project)
+        (work / tracked).rename(work / owned)
     else:
         vendor.write_text('vendor = 2\n')
     generated.write_text('generated = 2\n')
@@ -65,6 +87,24 @@ def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, expli
     document = work / 'docs/system/interfaces/api.md'
     document.write_text(document.read_text() + '\n项目事实变更。\n')
     commit(work)
+    base = initial['policy_ref']
+    head = git(work, 'rev-parse', 'HEAD').stdout.strip()
+    changes = git(work, 'diff', '--name-status', '-M100%', base, head, '--', tracked, owned, str(vendor)).stdout.splitlines()
+    # tool.py 在起点尚不存在，modify 和 move-in 到 HEAD 都是新增。
+    added_tool = 'A\t.codex/skills/mdf/tool.py'
+    if change == 'modify':
+        assert changes == [added_tool]
+    elif change == 'delete':
+        assert changes == [f'D\t{tracked}']
+    elif change == 'move-in':
+        assert changes == [added_tool, f'R100\t{owned}\t{tracked}']
+    elif change == 'move-out':
+        assert changes == [f'R100\t{tracked}\t{owned}']
+    expected = ['src/service.py']
+    if change in ('move-in', 'move-out'):
+        expected.append(owned)
+    if change == 'move-out':
+        expected.append('src/moved.py')
     ctx = review(work, initial, explicit)
     assert 'src/service.py' in ctx['paths']
     assert 'docs/system/interfaces/api.md' not in ctx['paths']
@@ -73,6 +113,7 @@ def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, expli
     assert '.codex/skills/mdf' not in ctx['diff']
     assert 'generated = ' not in ctx['diff']
     assert ('src/moved.py' in ctx['paths']) == (change == 'move-out')
+    assert_scope(work, ctx, base, head, sorted(expected))
     assert validate(ctx, passing(ctx))['decision'] == 'pass'
 
 
