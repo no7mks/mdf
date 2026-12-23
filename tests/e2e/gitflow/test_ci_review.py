@@ -1,10 +1,11 @@
 """固定上下文、CLI envelope、owner 裁定及覆盖校验。"""
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
-from mdf_test_support import git, mdf, payload
+from mdf_test_support import git, mdf, payload, write_work_objectives
 from support_delivery import commit, local_repo
 from support_pull import prepare
 
@@ -12,6 +13,24 @@ from support_pull import prepare
 def ready_context(python_exe, tmp_path, monkeypatch):
     repo, _, work, _ = prepare(python_exe, tmp_path, monkeypatch, 'feature')
     return repo, work, commit_review_context(python_exe, work)
+
+
+def feature_context(python_exe, tmp_path, repo):
+    from mdf_core.lifecycle.delivery_state import locate
+    from mdf_core.lifecycle.consolidation import update_child_objects
+
+    result = payload(mdf(python_exe, 'start', '--repo', str(repo), '--kind', 'feature',
+                         '--proposal', 'prp-0001', '--roster', 'solo',
+                         '--objectives-file', str(write_work_objectives(tmp_path))))
+    work = Path(result['worktree'])
+    root, data = locate(work)
+    (root / 'CHANGE.md').write_text(
+        '---\nchange_kind: feature\nsource_branch: feature/service-health\nproposals: [prp-0001]\n---\n')
+    update_child_objects(work, root, data)
+    initial = commit_review_context(python_exe, work)
+    assert initial['delivery_base'] == initial['policy_ref'] == result['start_commit']
+    assert initial['incomplete'] == [] and initial['paths'] == ['src/service.py']
+    return work, initial
 
 
 def commit_review_context(python_exe, work):
@@ -69,8 +88,8 @@ def test_report_checker_requires_direct_report(python_exe, tmp_path, monkeypatch
     assert failed.returncode and 'invalid_review_report' in failed.stderr
 
 
-def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, monkeypatch):
-    _, work, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path):
+    work, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     delivery = work / 'changes/unreleased/service-health/delivery.json'
     data = json.loads(delivery.read_text())
     data['roster'].update(reviewers=2, review_strategy='partition')
@@ -96,8 +115,13 @@ def test_report_checker_binds_partition_to_dispatch_order(python_exe, tmp_path, 
 
     a, b = context['paths']
     assert payload(check([a], [b]))['result']['valid']
-    for failed in (check([b], [a]), check([a, b], [])):
-        assert failed.returncode != 0 and 'invalid_review_report' in failed.stderr
+    for first, second in (([b], [a]), ([a, b], [])):
+        failed = check(first, second)
+        assert failed.returncode == 1 and not failed.stdout
+        error = json.loads(failed.stderr)
+        assert error['error'] == 'invalid_review_report' and error['message'] == '$.reviewers[0].paths 分片路径与派发不符'
+        assert json.loads(ctx.read_text()) == context and json.loads(output.read_text()) == report
+        assert payload(check([a], [b]))['report'] == report
 
 
 def report_context(python_exe, tmp_path):

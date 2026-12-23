@@ -1,33 +1,14 @@
 """代码审查按固定 source 的 module 归属过滤；文档不进强制 paths。"""
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 
-from mdf_test_support import git, mdf, payload, write_work_objectives
+from mdf_test_support import git
 from support_delivery import commit, local_repo
-from test_ci_review import commit_review_context, passing
+from test_ci_review import feature_context, passing
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import validate
-
-
-def feature_context(python_exe, tmp_path, repo):
-    from mdf_core.lifecycle.delivery_state import locate
-    from mdf_core.lifecycle.consolidation import update_child_objects
-
-    result = payload(mdf(python_exe, 'start', '--repo', str(repo), '--kind', 'feature',
-                         '--proposal', 'prp-0001', '--roster', 'solo',
-                         '--objectives-file', str(write_work_objectives(tmp_path))))
-    work = Path(result['worktree'])
-    root, data = locate(work)
-    (root / 'CHANGE.md').write_text(
-        '---\nchange_kind: feature\nsource_branch: feature/service-health\nproposals: [prp-0001]\n---\n')
-    update_child_objects(work, root, data)
-    initial = commit_review_context(python_exe, work)
-    assert initial['delivery_base'] == initial['policy_ref'] == result['start_commit']
-    assert initial['incomplete'] == [] and initial['paths'] == ['src/service.py']
-    return work, initial
 
 
 def review(work, original, explicit):
