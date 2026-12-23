@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from conftest import skill_dir
+from support_github_flow import error_of
 from support_delivery import commit, git, local_repo, mdf, payload, record
 
 CLI = str(skill_dir("mdf") / "scripts/mdf.py")
@@ -142,7 +143,13 @@ def delivery(tmp_path, *, devs=1, pr=False, flags=()):
     return owner, root
 
 
+def assert_occupied(response):
+    error = error_of(response)
+    assert error["error"] == "hub_busy" and "worktree 已占用" in error["message"]
+
+
 def writer(owner, task, monkeypatch, *, split=False):
+    from mdf_core.hub.store import hub_root, task_dir
     work = Path(task["local"]["target"])
     merge = hub(work, "prepare", *auth(task))
     git(work, "merge", "--no-ff", "-m", "chore: 合入设计", merge["merge"])
@@ -158,10 +165,30 @@ def writer(owner, task, monkeypatch, *, split=False):
         (work / "tests").mkdir(exist_ok=True)
         (work / "tests/test_example.py").write_text("def test_value(): assert True\n")
     commit(work)
-    assert report(work, task, monkeypatch, output=sha(owner)).returncode
-    payload(report(work, task, monkeypatch, output=sha(work)))
-    assert hub(owner, "wait", "--task", task["task_id"])["tasks"][0]["status"] == "done_pending_accept"
-    assert "hub_busy" in invoke(owner, "dispatch", "--kind", label, "--slot", task["slot"],
-                                "--payload-file", inputs(owner, kind=label, round="again"), "--no-external").stderr
-    hub(owner, "release", *ids(task))
+    wrong, actual = sha(owner), sha(work)
+    assert wrong != actual
+    key, root = task["task_id"], hub_root(owner)
+    results = task_dir(root, key) / "results"
+    before = hub(owner, "status")
+    active = before["active"][key]
+    assert active["prepared"] and active["status"] == "active" and auth(active) == auth(task)
+    assert not {"result_ref", "output_sha", "result_status", "result_sha256"} & active.keys()
+    error = error_of(report(work, task, monkeypatch, output=wrong))
+    assert error["error"] == "hub_conflict" and "须交接实际 HEAD" in error["message"]
+    assert not list(results.glob("*")) and hub(owner, "status") == before
+
+    submitted = payload(report(work, task, monkeypatch, output=actual))["result"]
+    assert auth(submitted) == auth(task) and submitted["output_sha"] == actual
+    assert submitted["status"] == "done_pending_accept" and submitted["result_status"] == "done"
+    result, = results.iterdir()
+    assert result == root / submitted["result_ref"] and result.read_bytes() == b"{}"
+    waited = hub(owner, "wait", "--task", key)
+    assert waited["tasks"] == [submitted] and waited["results"][key] == {}
+    assert_occupied(invoke(owner, "dispatch", "--kind", label, "--slot", task["slot"],
+                           "--payload-file", inputs(owner, kind=label, round="again"), "--no-external"))
+    assert hub(owner, "release", *ids(task))["outcome"] == "accepted"
+    released = hub(owner, "status")
+    assert key not in released["active"]
+    pin = released["pins"][str(work)]
+    assert pin["sha"] == actual and pin["task_id"] == key
     return work
