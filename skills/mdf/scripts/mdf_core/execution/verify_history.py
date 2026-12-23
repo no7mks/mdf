@@ -115,8 +115,8 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
     fresh = {}
     for index, run in enumerate(runs):
         if (not isinstance(run, dict) or not isinstance(run.get('command'), str) or not run['command'].strip()
-                or type(run.get('exit_code')) is not int or run['exit_code'] or run.get('passed') is False):
-            continue
+                or type(run.get('exit_code')) is not int or 'timeout_seconds' in run or 'timeout_seconds' in (run.get('details') or {})):
+            return False
         if entry == 'build':
             return bool(run.get('log') and run['log'] != log)
         report = run.get('report')
@@ -124,7 +124,7 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
             return isinstance(report, dict) and report.get('all_passed') is True and run.get('log') != log
         raw = report.get('path') if isinstance(report, dict) else report
         if not isinstance(raw, str) or not raw or raw == log:
-            continue
+            return False
         source = repo / raw
         if not source.is_relative_to(repo / REPORTS) or source.resolve() != source:
             return False
@@ -149,10 +149,13 @@ def _covered(repo, item, original, folder, archived, *, replay=False):
         else:
             write_json(dest / 'hashes.json', hashes)
         results = _cases(files)
-        if not results or any(status != 'passed' for status in results.values()):
+        failed = any(status != 'passed' for status in results.values())
+        if not results or (not failed and (run['exit_code'] != 0 or run.get('passed') is False)):
             return False
-        fresh.update(results)
-    if not fresh:
+        # 逐项覆盖，后一次红测同样替换先前的通过。混合批次的绿项需有本次复用依据。
+        for key, status in results.items():
+            fresh[key] = status == 'passed' and (not failed or _reused(key, evidence, raw))
+    if not fresh or not all(fresh.values()):
         return False
     previous = _cases((folder / log).rglob('*.xml'))
     if original.get('playbook'):
