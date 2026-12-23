@@ -103,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scope", choices=("full", "branch", "paths"), default=None
     )
     audit.add_argument("--base")
+    audit.add_argument("--delivery-materials", action="store_true")
     audit.add_argument("--against")
     audit.add_argument("--quick", action="store_true")
     audit.add_argument("--force", action="store_true")
@@ -115,6 +116,8 @@ def build_parser() -> argparse.ArgumentParser:
     fact_report.add_argument("--repo", required=True)
     fact_report.add_argument("--context-file", required=True)
     fact_report.add_argument("--report-file", required=True)
+    fact_report.add_argument("--delivery-materials", action="store_true")
+    fact_report.add_argument("--material-basis", action="append", default=[])
     fact_report.set_defaults(func=command_fact_report_check)
 
     from mdf_core.inspection.evidence_lock import command_evidence_lock

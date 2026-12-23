@@ -66,10 +66,24 @@ def validate_fact_report(context, report):
 def command_fact_report_check(args):
     repo = repo_path(args.repo)
     require_git_root(repo)
+    if getattr(args, 'delivery_materials', False):
+        from mdf_core.lifecycle.pull_finish import finish_lock
+        with finish_lock(repo):
+            return _check(repo, args, True)
+    require(not getattr(args, 'material_basis', None), '--material-basis 需要 --delivery-materials')
+    return _check(repo, args, False)
+
+
+def _check(repo, args, materials):
     context = read_json(Path(args.context_file))
     report = read_json(Path(args.report_file))
     result = validate_fact_report(context, report)
     check_fact_inputs(repo, context)
+    if materials:
+        from .fact_materials import gate, complete
+        previous, pending = gate(repo, context, report, args)
+        if previous:
+            return emit(previous)
     if context.get('clear_state'):
         from mdf_core.workspace import clear_commits
 
@@ -79,4 +93,7 @@ def command_fact_report_check(args):
             result['recorded'] = clear_commits.record(repo, 'fact_audit', head, expected=base)
         elif result['decision'] == 'changes_requested' and state['same_scope']:
             clear_commits.invalidate(repo, 'fact_audit', head, expected=base)
-    emit({'ok': True, 'result': result, 'report': report})
+    output = {'ok': True, 'result': result, 'report': report}
+    if materials:
+        complete(repo, pending, context, output)
+    emit(output)
