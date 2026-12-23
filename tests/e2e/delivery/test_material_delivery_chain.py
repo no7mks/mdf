@@ -73,15 +73,8 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
     from mdf_core.workspace.workflow_policy import target_for
     root, data = locate(repo)
     target = target_for(repo, opened['branch'], data=data)
-    if kind in ('feature', 'bugfix'):
-        write_change(repo, opened['branch'], root.name)
-        change = root / 'CHANGE.md'
-        text = change.read_text().replace('change_kind: fix', f'change_kind: {kind}').replace('fixed: []', 'fixed: [bug-CD34]')
-        if kind == 'feature':
-            text = text.replace('proposals: []', 'proposals: [prp-0001]')
-        else:
-            save(root / 'suites.json', {'suites': ['billing']})
-        change.write_text(text)
+    if kind == 'bugfix':
+        save(root / 'suites.json', {'suites': ['billing']})
     modules = repo / '.mdf/modules.yaml'
     runner = f"'{exe}' -B -m pytest -p no:cacheprovider --junitxml=$MDF_REPORT_DIR/r.xml tests/test_version.py"
     modules.write_text(modules.read_text().replace("echo '<testsuite><testcase/></testsuite>' > $MDF_REPORT_DIR/r.xml", runner))
@@ -108,6 +101,13 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
     (repo / 'README.md').write_text('# 使用入口\n\n[使用指南](docs/user-guide/README.md)\n')
     commit(repo)
     assert fact_approval(exe, repo, tmp_path, base, 'README.md', 'user') == 'pass'
+    if kind in ('feature', 'bugfix'):
+        write_change(repo, opened['branch'], root.name)
+        change = root / 'CHANGE.md'
+        text = change.read_text().replace('change_kind: fix', f'change_kind: {kind}').replace('fixed: []', 'fixed: [bug-CD34]')
+        if kind == 'feature':
+            text = text.replace('proposals: []', 'proposals: [prp-0001]')
+        change.write_text(text)
     obj = root / 'objectives.md'
     before, after = obj.read_text().split('- [ ] catch-up', 1)
     obj.write_text(before.replace('- [ ]', '- [x]') + '- [ ] catch-up' + after)
@@ -139,7 +139,7 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
         if github:
             change['trunk_fixes'] = [dict(bug_id='bug-EF56', trunk_disposition='urgent_support_first', reason='维护线紧急修复')]
         args.extend(['--hotfix-change-json', json.dumps(change)])
-    payload(mdf(exe, 'consolidate', '--repo', str(repo), *args))
+    initial = payload(mdf(exe, 'consolidate', '--repo', str(repo), *args))['head']
     if kind == 'release':
         from mdf_core.foundation.yamlutil import read_frontmatter
         version = repo / 'changes/1.3.0'
@@ -159,3 +159,7 @@ def test_real_material_chain(python_exe, tmp_path, kind, github):
     git(origin, 'push', 'origin', target)
     run = incremental(exe, repo, run, 'incremental-integration', tmp_path)
     assert read(run / 'verification.json')['checked_head'] == sha(repo)
+    if kind == 'release':
+        snap = read(run / 'plan.json')['review_snapshot']
+        assert snap['base'] == initial and initial in {r['head'] for r in snap['material_proofs']}
+        assert any(r['kind'] == 'release_input' for r in snap['material_refs'])
