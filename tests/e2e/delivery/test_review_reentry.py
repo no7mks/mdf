@@ -1,4 +1,5 @@
 """#43 合流重入、未完工替换与 Hub 实际投递。"""
+import hashlib
 import json
 from support_review import adjudicate
 from concurrent.futures import ThreadPoolExecutor
@@ -495,32 +496,63 @@ def test_boundary_only_pages_reject_misrouted_old_items(python_exe, tmp_path):
     finish_pages(exe, repo, old)
     file = old / 'reports/boundary.json'
     previous = read(file)
-    previous['findings'] = [dict(id=f'r2-boundary-f{i}', priority=2, path='src/new0.py', line=1,
-                                 trigger='触发', impact='后果', evidence='src/new0.py:1 ' + 'x' * 70000) for i in (1, 2)]
+    findings = [dict(id=f'r2-boundary-f{i}', priority=2, path='src/new0.py', line=1,
+                     trigger='触发', impact='后果', evidence='src/new0.py:1 ' + 'x' * 70000) for i in (1, 2)]
+    expected = [dict(id=item['id'], state='resolved', evidence='src/newfix0.py:1') for item in findings]
+    previous['findings'] = findings
     save(file, previous)
     adjudicate(exe, repo, old)
-    payload(verify(exe, repo, old))
+    verified = payload(verify(exe, repo, old))['result']
+    assert verified['history_verified'] and verified['plan_sha256'] == read(old / 'plan.json')['plan_sha256']
     consolidate(repo)
-    payload(complete(exe, repo))
+    assert payload(complete(exe, repo))['completed']
     incoming(other, 1, 1, suffix='fix')
     _, opts = integrate(exe, repo, tmp_path)
     root = old / 'next'
     payload(packet(exe, repo, root, *opts))
-    save(root / 'reports/r1.json', answer(read(root / 'shard-r1.json')))
+    record = read(root / 'plan.json')
+    assert record['parent']['verification'] == verified
+    assert record['plan']['history_verified'] and record['plan']['parent_plan_sha256'] == verified['plan_sha256']
+    reports = root / 'reports'
+    save(reports / 'r1.json', answer(read(root / 'shard-r1.json')))
     assert payload(stage(exe, repo, root))['result']['pages'] == 2
+
+    def fingerprint(packet):
+        body = {key: value for key, value in packet.items() if key != 'packet_sha256'}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    index = read(root / 'boundary-packet.json')
+    assert index['total_pages'] == 2 and index['packet_sha256'] == fingerprint(index)
     rows = []
-    for i in (1, 2):
+    for i, resolution in enumerate(expected, 1):
         page = read(root / f'boundary-{i}.json')
-        item, = page['assigned_previous_findings']
-        row = dict(respond(page), page_index=i, previous_findings=[dict(id=item['id'], state='resolved', evidence='src/newfix0.py:1')])
-        rows.append(row)
-    assert rows[1]['executed'] and rows[1]['checks'] == []
-    save(root / 'reports/boundary-1.json', rows[0])
-    assert verify(exe, repo, root).returncode
-    for key in ('page_index', 'packet_sha256', 'previous_findings'):
-        save(root / 'reports/boundary-2.json', {**rows[1], key: rows[0][key]})
-        assert verify(exe, repo, root).returncode
-        assert not (root / 'reports/boundary.json').exists()
-    save(root / 'reports/boundary-2.json', rows[1])
-    payload(verify(exe, repo, root))
-    assert len(read(root / 'reports/boundary.json')['previous_findings']) == 2
+        assert page['page_index'] == i and page['total_pages'] == 2
+        assert [item['id'] for item in page['assigned_previous_findings']] == [resolution['id']]
+        assert page['packet_sha256'] == fingerprint(page)
+        rows.append(dict(respond(page), page_index=i, previous_findings=[resolution]))
+    assert index['pages'] == [row['packet_sha256'] for row in rows]
+    assert rows[0]['packet_sha256'] != rows[1]['packet_sha256']
+    assert rows[1]['executed'] is True and rows[1]['checks'] == []
+    summary = reports / 'boundary.json'
+    second = reports / 'boundary-2.json'
+
+    def rejected(message):
+        result = verify(exe, repo, root)
+        assert result.returncode and message in result.stderr, result.stderr
+        assert not summary.exists() and not (root / 'verification.json').exists()
+
+    save(reports / 'boundary-1.json', rows[0])
+    rejected('无法读取记录: boundary-2.json')
+    for change, message in (
+        (dict(page_index=rows[0]['page_index']), 'page_index 与授权页序不符'),
+        (dict(packet_sha256=rows[0]['packet_sha256']), 'packet_sha256 与授权指纹不符'),
+        (dict(previous_findings=[]), 'previous_findings 上轮问题复核表不完整或路由错误'),
+        (dict(previous_findings=rows[0]['previous_findings']), 'previous_findings[0].id 上轮问题复核表不完整或路由错误'),
+    ):
+        save(second, {**rows[1], **change})
+        rejected('$.pages[1].' + message)
+    save(second, rows[1])
+    assert payload(verify(exe, repo, root))['result']['valid']
+    result = read(summary)
+    assert result['packet_sha256'] == index['packet_sha256']
+    assert result['previous_findings'] == expected
