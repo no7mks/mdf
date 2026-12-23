@@ -55,8 +55,14 @@ def logged_worktree_call(python_exe, main, repo, monkeypatch, *args):
 
 
 def test_worktree_calls_log_to_main_repository(python_exe, tmp_path, monkeypatch):
-    repo, root, _ = setup_delivery(python_exe, tmp_path)
-    status = logged_worktree_call(python_exe, tmp_path / "repo", repo, monkeypatch, "delivery", "status")
+    main = local_repo(tmp_path)
+    data = payload(mdf(python_exe, "start", "--repo", str(main), "--kind", "feature",
+                       "--proposal", PRP_ID, "--roster", "solo", "--objectives-file", str(write_work_objectives(tmp_path))))
+    repo = Path(data["worktree"])
+    assert repo == main.resolve().parent / "repo-worktrees/feature/service-health"
+    delivery = repo / "changes/unreleased/service-health/delivery.json"
+    assert json.loads(delivery.read_text())["start_commit"] == data["start_commit"]
+    status = logged_worktree_call(python_exe, main, repo, monkeypatch, "delivery", "status")
     assert status["result"]["worktrees"]["owner"]["path"] == str(repo)
 
 
@@ -71,12 +77,15 @@ def test_unmanaged_directory_logs_to_fallback(python_exe, tmp_path, monkeypatch)
 
 
 def test_verify_keeps_full_output_of_every_entry(python_exe, tmp_path, monkeypatch):
-    repo, root = converge_ready(python_exe, tmp_path)
+    main = local_repo(tmp_path)
+    repo = tmp_path / "repo-worktrees/feature/service-health"
+    git(main, "worktree", "add", "-b", "feature/service-health", str(repo), "develop")
+    root = repo / "changes/unreleased/service-health"
     patch_module_command(
         repo, "lint", lambda _: "python3 -c 'print(9000 * chr(120))'"
     )
     commit(repo, "test: lint 长输出")
-    result = logged_worktree_call(python_exe, tmp_path / "repo", repo, monkeypatch, "verify", "--scope", "branch")
+    result = logged_worktree_call(python_exe, main, repo, monkeypatch, "verify", "--scope", "branch")
     evidence = json.loads((root / "verification-report.json").read_text())
     assert result["operation"] == "verify-branch-run" and evidence == result["result"]
     assert evidence["all_passed"] and evidence["branch"] == "feature/service-health"
