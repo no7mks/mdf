@@ -13,9 +13,9 @@ from .superseded import partial_boundary
 from .worktree import sha
 
 
-def inventory(root):
+def inventory(root, *, files=None):
     require(root.is_dir() and not root.is_symlink(), f'须恢复原目录 {root}')
-    files = {}
+    files = {} if files is None else files
     for p in root.rglob('*'):
         require(not p.is_symlink() and (p.is_file() or p.is_dir()), f'保全目录含特殊路径 {p}')
         require(p.name not in {'next', 'verification.json', 'recheck.json'}, f'已验或已有后继，须原入口续办 {p}')
@@ -72,7 +72,7 @@ def collect(repo, source, original, prior):
                         key = check['boundary_id']
                         failed[key] = dict(edge=next(e for e in edges if e['boundary_id'] == key), check=check)
             if (folder / 'segments.json').exists():
-                verify_summary(folder / 'segments.json', record, *state[:4], False)
+                verify_summary(repo, original, folder / 'segments.json', record, *state[:4], False)
                 if not (folder / 'repair').exists():
                     break
                 parent = verify_prepared(repo, folder, ctx, record, historical=True)

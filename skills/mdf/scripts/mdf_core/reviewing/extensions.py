@@ -2,7 +2,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from mdf_core.hub.store import hub_root, transaction
+from mdf_core.hub import store
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from mdf_core.workspace.gitutil import review_object_reads
 from . import packet_files, verdicts
@@ -31,13 +31,29 @@ def resume_request(layer, request, head):
 def bind_source(repo, layer, disk, request, extra, saved):
     """单包变化须重新审阅。已有 finding、失败边和裁定只能作为旧项传入。"""
     from .preservation import collect
+    from .segments import evidence_error
+    from .worktree import sha
     ref = request['extension']
+    record = saved or dict(left=request['against'], head=sha(repo, 'HEAD'))
     if saved or ((disk / 'plan.json').is_file() and read_json(disk / 'plan.json')['request'].get('extension') == ref):
         path = disk / 'source.json'
-        require(path.is_file() and not path.is_symlink() and read_json(path) == ref, f'须恢复原来源 {path}')
+        if not path.is_file() or path.is_symlink() or read_json(path) != ref:
+            evidence_error(repo, layer, record, path)
     archive = source_path(layer, ref['layer_plan_sha256'])
     source = archive if saved or archive.exists() else layer
-    require(inventory(source) == ref['inventory'], f'{source} 原件或时间漂移')
+    files = {}
+    if not source.is_dir():
+        evidence_error(repo, layer, record, source)
+    if inventory(source, files=files) != ref['inventory']:
+        names = sorted(files.keys() | ref['files'].keys())
+        name = next((n for n in names if files.get(n) != ref['files'].get(n)), 'plan.json')
+        parts = Path(name).parts
+        step = None
+        if parts[0] == 'segments' and len(parts) > 1 and parts[1].isdecimal():
+            steps = record.get('plan', {}).get('recheck', {}).get('segments', [])
+            if int(parts[1]) < len(steps):
+                step = steps[int(parts[1])]
+        evidence_error(repo, layer, record, source / name, step)
     old = read_json(source / 'plan.json')
     if ref['segmented']:
         require(old.get('container_plan_sha256') == ref['layer_plan_sha256'] and segmented(old), '来源层不符')
@@ -126,8 +142,9 @@ def prepare_source(repo, layer, ctx, record, saved):
     elif verdicts.revisions(layer):
         _, report = verify_prepared(repo, layer, old_ctx, old, historical=True)
         verdicts.require_pass(report)
-    return dict(layer_plan_sha256=old.get('container_plan_sha256') or digest(old), inventory=inventory(layer),
-                seals=digest(seals), segmented=segmented(old))
+    files = {}
+    return dict(layer_plan_sha256=old.get('container_plan_sha256') or digest(old), inventory=inventory(layer, files=files),
+                files=files, seals=digest(seals), segmented=segmented(old))
 
 
 def extend(repo, layer, request, ctx, record):
@@ -139,7 +156,7 @@ def extend(repo, layer, request, ctx, record):
     saved = read_json(path) if path.is_file() else None
     if not journal.exists() and (not saved or saved == record):
         return ctx, record, None
-    with transaction(hub_root(repo)) as hub, review_object_reads(fresh=True):
+    with store.transaction(store.hub_root(repo)) as hub, review_object_reads(fresh=True):
         check_open(repo, layer, record, hub)
         require(sha(repo, 'HEAD') == record['head'], '延伸现场已变化')
         fresh, rebuilt = prepare_run(repo, layer, request)

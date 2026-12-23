@@ -18,7 +18,7 @@ from .worktree import git, sha
 
 
 def segmented(record):
-    return 'segments' in record['plan'].get('recheck', {})
+    return 'segments' in record.get('plan', {}).get('recheck', {})
 
 
 def container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data):
@@ -186,15 +186,27 @@ def seal_step(folder, step, body, record, report, predecessor):
                 previous_seal_sha256=predecessor, material_refs=body['material_refs'], outstanding_ids=sorted(old_findings(report)))
 
 
-def verify_file(path, value, writing, record, step):
+def evidence_error(repo, layer, record, path, step=None):
+    from shlex import quote
+    root = owner(layer)
+    accepted = (root / 'recheck.json').is_file() or (layer / 'repair').exists()
+    stage, directory = ('recheck', root) if accepted else ('recheck-next', layer)
+    if not accepted and not segmented(record):
+        command = f"--verify-recheck --single-incremental --against {record['left']}"
+    else:
+        command = '--stage ' + stage
+    where = f"第 {step['index']} 段" if step else '来源层'
+    action = f'恢复{where}原件 {path} 和原 mtime，按原现场执行 review-packet {command} --repo {quote(str(repo))} --output-dir {quote(str(directory))}'
+    fail('分段原件缺失或漂移', left=record['left'], head=record['head'], commit=step['commit'] if step else None,
+         missing_receipt=str(path), reason='drift' if path.exists() else 'missing', next_action=action)
+
+
+def verify_file(repo, layer, path, value, writing, record, step):
     from .local_context import write
     if not path.exists() and writing:
         write(path, value)
     if not path.is_file() or read_json(path) != value:
-        layer = path.parent if path.name == 'segments.json' else path.parent.parent.parent
-        fail('分段原件缺失或漂移', left=record['left'], head=record['head'], commit=step['commit'],
-             missing_receipt=str(path), reason='drift' if path.exists() else 'missing',
-             next_action=f'恢复第 {step["index"]} 段原件和 mtime 后执行 review-packet --stage recheck-next --output-dir {layer}')
+        evidence_error(repo, layer, record, path, step)
 
 
 def status(layer, record, action, i=None, folder=None):
@@ -259,13 +271,17 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
         if not folder.exists() and writing:
             current(repo, layer, outer)
             publish(folder, body, child, record, archived)
-        verify_file(folder / 'changes.json', body, False, outer, step)
+        verify_file(repo, layer, folder / 'changes.json', body, False, outer, step)
         active = writing and not seal.exists()
         if active:
             require(not (folder.parent / str(i + 1)).exists(), f'{folder} 已有后继，须恢复原 seal')
         elif not seal.is_file() and folder != target:
-            verify_file(seal, None, False, outer, step)
+            verify_file(repo, layer, seal, None, False, outer, step)
         if record:
+            for key, packet in child['packets'].items():
+                verify_file(repo, layer, folder / f'shard-{key}.json', packet, False, outer, step)
+                if seal.exists() and not (folder / 'reports' / (key + '.json')).is_file():
+                    evidence_error(repo, layer, outer, folder / 'reports' / (key + '.json'), step)
             check_step(folder, child, record)
             if folder == target:
                 require(not seal.exists() and not summary.exists() and not (folder.parent / str(i + 1)).exists(), '段已封存或已有后继')
@@ -289,7 +305,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
         value = seal_step(folder, step, body, record, previous, predecessor)
         if active and not finalize:
             current(repo, layer, outer)
-        verify_file(seal, value, active, outer, step)
+        verify_file(repo, layer, seal, value, active, outer, step)
         predecessor = digest(value)
         seals.append(dict(index=i, sha256=predecessor, mtime_ns=seal.stat().st_mtime_ns))
     if prefix_only:
@@ -297,7 +313,7 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
                 '封存前缀断开')
         return seals, coverage, origins, previous, prior, predecessor
     require(target is None, '目标段未登记')
-    verify_summary(summary, outer, seals, coverage, origins, previous, writing)
+    verify_summary(repo, layer, summary, outer, seals, coverage, origins, previous, writing)
     if advance or finalize:
         if not finalize:
             current(repo, layer, outer)
@@ -308,14 +324,14 @@ def scan(repo, layer, ctx, outer, *, advance=False, target=None, storage=None, p
     return outer, previous
 
 
-def verify_summary(summary, outer, seals, coverage, origins, previous, writing):
+def verify_summary(repo, layer, summary, outer, seals, coverage, origins, previous, writing):
     steps = outer['plan']['recheck']['segments']
     require(len(seals) == len(steps) and origins, '封存列表断开，恢复原件')
     keys = sorted(set(origins[-1]['keys']))
     require(set(keys) <= coverage.keys(), '累计交互覆盖不完整')
     result = dict(container_plan_sha256=outer['container_plan_sha256'], seals=seals, last_review_index=origins[-1]['origin']['index'],
                   terminal_report_sha256=digest(previous), coverage_refs=[coverage[k] for k in keys])
-    verify_file(summary, result, writing, outer, steps[-1])
+    verify_file(repo, layer, summary, result, writing, outer, steps[-1])
 
 
 @review_object_reads()
@@ -353,7 +369,7 @@ def replay_source(repo, layer, outer, source, observed):
     seals, coverage, origins, previous, prior, predecessor = state
     require(ref['seals'] == digest(seals), '来源封存前缀漂移')
     if (archive / 'segments.json').exists():
-        verify_summary(archive / 'segments.json', old, seals, coverage, origins, previous, False)
+        verify_summary(repo, layer, archive / 'segments.json', old, seals, coverage, origins, previous, False)
     if len(seals) == len(steps):
         verdicts.require_pass(previous)
     for seal in seals:
