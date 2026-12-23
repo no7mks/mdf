@@ -20,7 +20,10 @@ from support_pull import prepare, squash_pending
 def completed_materials(work, version='1.2.1'):
     root = work / 'changes/unreleased' / version
     objectives = root / 'objectives.md'
-    objectives.write_text(objectives.read_text().replace('[ ]', '[x]') + '\n- [x] code-review\n')
+    text = objectives.read_text().replace('[ ]', '[x]')
+    if '- [x] code-review' not in text:
+        text = text.replace('- [x] verify branch', '* [X] code-review（已核实）\n- [x] verify branch')
+    objectives.write_text(text)
     (root / 'code-review.md').write_text('# 审查\n\n通过。\n')
     (root / 'fact-audit.md').write_text('# 事实\n\n通过。\n')
     (root / 'verification-report.json').write_text(json.dumps({'all_passed': True}))
