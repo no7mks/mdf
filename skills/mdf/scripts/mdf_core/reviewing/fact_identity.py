@@ -19,8 +19,16 @@ def tool_manifest(root):
 def input_identity(repo):
     root = Path(__file__).resolve().parents[3]
     shallow = repo / git(repo, 'rev-parse', '--git-path', 'shallow').stdout.strip()
-    return {'shallow_sha256': hashlib.sha256(shallow.read_bytes()).hexdigest() if shallow.is_file() else None,
-            'tool_sha256': fingerprint(tool_manifest(root))}
+    result = {'shallow_sha256': hashlib.sha256(shallow.read_bytes()).hexdigest() if shallow.is_file() else None,
+              'tool_sha256': fingerprint(tool_manifest(root))}
+    from mdf_core.workspace.workflow_policy import is_github_flow, trunk_branch
+    if is_github_flow(repo) and any(p.is_file() and p.resolve() == p and b'trunk_fixes:' in p.read_bytes()
+                                   for p in (repo / 'changes').glob('*/CHANGE.md')):
+        ref = 'refs/heads/' + trunk_branch(repo)
+        tip = git(repo, 'rev-parse', '--verify', '--quiet', ref + '^{commit}', check=False)
+        if not tip.returncode:
+            result['trunk'] = dict(ref=ref, oid=tip.stdout.strip())
+    return result
 
 
 def check_fact_inputs(repo, context):
