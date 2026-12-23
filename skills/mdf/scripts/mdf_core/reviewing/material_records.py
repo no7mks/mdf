@@ -153,6 +153,8 @@ def publish(repo, data, records):
                                     for s in other['steps']), f"{item['head']} 材料重复归属")
             entries.append(ref)
     if before != entries:
+        from mdf_core.lifecycle.delivery_state import locate
+        require(identity(repo, locate(repo)[1]) == ident, '材料发布期间交付身份漂移')
         require(index(root, ident) == before, '材料索引并发变化')
         safe(root / 'index.tmp')
         write_json(root / 'index.json', dict(identity=ident, entries=entries, entries_sha256=digest(entries)))

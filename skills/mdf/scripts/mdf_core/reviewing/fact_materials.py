@@ -80,6 +80,7 @@ def finish_publication(repo, data, root, path, transaction):
     row = transaction['row']
     if transaction['records']:
         open_scene(repo, data)
+    require(scene(repo, json.loads(original(root, row['context'])))[0] == data, 'Fact 发布期间身份漂移')
     series = safe(root / 'fact' / (row['requested_base'] + '.json'))
     refs = read_json(series)['rounds'] if series.exists() else []
     ref = store(root, 'fact_round', row)
@@ -88,6 +89,7 @@ def finish_publication(repo, data, root, path, transaction):
     if refs == transaction['before']:
         write_json(series, dict(rounds=[*refs, ref]))
     publish(repo, data, transaction['records'])
+    path.with_suffix('.intent').unlink(missing_ok=True)
     path.with_suffix('.publishing').unlink()
 
 
@@ -171,8 +173,22 @@ def complete(repo, pending, context, output):
             if steps:
                 records.append(record(repo, data, 'fact', steps, originals, payload))
     from .fact_report import update_clear
+    from mdf_core.workspace import clear_commits
     require(scene(repo, context)[0] == data, '发布前 Fact 输入漂移')
-    update_clear(repo, context, output['result'])
+    intent = safe(path.with_suffix('.intent'))
+    state = context['clear_state']
+    if intent.exists():
+        saved = read_json(intent)
+        require(saved['row'] == row and saved['before'] == refs, '上次 Fact 清理点输入漂移')
+    else:
+        saved = dict(row=row, before=refs, clear=clear_commits.load(repo, 'fact_audit'))
+        immutable(intent, saved)
+    current = clear_commits.load(repo, 'fact_audit')
+    if (row['decision'] == 'pass' and state['complete'] and current == state['head']
+            and saved['clear'] == state['base'] and current != saved['clear']):
+        output['result']['recorded'] = True
+    elif row['decision'] != 'changes_requested' or current is not None:
+        update_clear(repo, context, output['result'])
     prior_receipt = row['receipt']
     row['receipt'] = store(root, 'receipt', output)
     final = store(root, 'fact_round', row)
@@ -196,7 +212,7 @@ def structural_rewrite(repo, path, base, tip, basis):
     target = basis.get('target', '')
     moved, link = basis.get('constraint'), basis.get('link')
     import re
-    require(target.startswith('docs/system/architecture/') and target in changes(repo, {tip})[tip] and target.endswith('.md')
+    require(isinstance(target, str) and target.startswith('docs/system/architecture/') and target in changes(repo, {tip})[tip] and target.endswith('.md')
             and isinstance(moved, str) and moved.strip() and isinstance(link, str)
             and re.fullmatch(r'\[[^\]\n]+\]\(' + re.escape(relpath(target, dirname(path))) + r'\)', link), '缺少结构修复的原约束、目标或替换链接')
     before = content(repo, base, path).decode()
