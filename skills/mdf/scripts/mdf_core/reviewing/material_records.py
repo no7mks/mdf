@@ -56,13 +56,24 @@ def store(root, kind, value):
     return dict(kind=kind, sha256=key)
 
 
-def original(root, ref):
+def checked_file(path, *, commit=None, business=None):
+    from .materials import fail
+    if not path.is_file() or path.resolve() != path:
+        fail('已绑定材料原件缺失或路径漂移', left=None, head=commit, commit=commit, path=business,
+             missing_receipt=str(path), reason='missing_material' if not path.exists() else 'material_drift',
+             next_action=f'恢复原件 {path} 后重验原请求，禁止补签')
+    return path
+
+
+def original(root, ref, *, commit=None, business=None):
     key = ref['sha256']
     require(re.fullmatch('[0-9a-f]{64}', key), '原件摘要非法')
-    path = safe(root / 'originals' / key)
-    require(path.is_file(), f'须恢复原件 {path}')
+    path = checked_file(root / 'originals' / key, commit=commit, business=business)
     raw = path.read_bytes()
-    require(sha256(raw).hexdigest() == key, f'原件摘要不符 {path}')
+    if sha256(raw).hexdigest() != key:
+        from .materials import fail
+        fail('原件摘要漂移', left=None, head=commit, commit=commit, path=business, missing_receipt=str(path),
+             reason='material_drift', next_action=f'恢复 {path} 原始字节，核对 SHA256 {key} 后重验原请求')
     return raw
 
 
@@ -106,13 +117,14 @@ def record(repo, data, kind, steps, originals, payload):
 def load(root, ident, ref):
     key = ref['sha256']
     require(re.fullmatch('[a-f0-9]{64}', key), '材料摘要非法')
-    path = safe(root / 'records' / (key + '.json'))
-    require(path.is_file(), f'须恢复已签材料 {path}')
+    path = checked_file(root / 'records' / (key + '.json'), commit=ref['head'])
     body = read_json(path)
     require(digest(body) == key and body['kind'] == ref['kind'] and body['identity'] == ident
             and body['source_branch'] == ident['branch'], f'材料身份或内容漂移 {path}')
+    names = sorted(p for item in body['steps'] if item['head'] == ref['head'] for p in coverage(item))
+    require(names, '记录未覆盖索引提交')
     for source in body['originals']:
-        original(root, source)
+        original(root, source, commit=ref['head'], business=names[0])
     return body
 
 
@@ -230,5 +242,8 @@ def verify_refs(repo, data, saved):
     ident = identity(repo, data)
     entries = index(root, ident)
     for ref in refs:
-        require(ref in entries, f"恢复 {ref['head']} 的原索引")
+        if ref not in entries:
+            from .materials import fail
+            fail('冻结材料索引缺项', left=None, head=ref['head'], commit=ref['head'], missing_receipt=str(root / 'index.json'),
+                 reason='missing_material', next_action=f"恢复 {root / 'index.json'} 的原引用 {ref['sha256']} 后重验")
         load(root, ident, ref)

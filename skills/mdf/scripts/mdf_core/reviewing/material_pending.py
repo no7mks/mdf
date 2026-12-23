@@ -82,12 +82,13 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
     from mdf_core.workspace.gitutil import branch_details
     require(not support_hotfix(repo, data['branch'], data=data), '维护线不得改写 Bug 副本')
     details = branch_details(data['branch'])
-    require(details['kind'] in ('release', 'hotfix') and (details['version'] or data.get('version')) == version, '关闭版本不是交付版本')
+    require(details['kind'] in ('feature', 'bugfix') or (details['kind'] in ('release', 'hotfix')
+            and (details['version'] or data.get('version')) == version), '关闭版本不是交付版本')
     manifests = [root / 'CHANGE.md']
     if details['kind'] == 'release':
         manifests.extend((repo / 'changes/unreleased').glob('*/CHANGE.md'))
     declared = [read_frontmatter(p)[0] for p in set(manifests) if p.is_file()]
-    if declared:
+    if declared or details['kind'] in ('feature', 'bugfix'):
         require(any(identifier in item.get('fixed', []) for item in declared), 'Bug 不在本次待收入清单')
     name = path.relative_to(repo).as_posix()
     before = tree_entry(repo, 'HEAD', name)
@@ -279,7 +280,8 @@ def seal(repo, data):
             if old.get('version') is None and new.get('version') and data['branch'].startswith('hotfix/'):
                 needed['resolve_version'] = ledger
         for name, row in rows.items():
-            if name.startswith('docs/bugs/') and row['status'] == 'M' and name.endswith('.md'):
+            if (data['branch'].startswith(('hotfix/', 'release/')) and Path(name).parent == Path('docs/bugs')
+                    and Path(name).name.startswith('bug-') and row['status'] == 'M' and name.endswith('.md')):
                 from mdf_core.lifecycle.archive_proof import front
                 if front(blob_bytes(repo, row['before'])).get('status') == 'fixed' and front(blob_bytes(repo, row['after'])).get('status') == 'closed':
                     needed['bug_close'] = name

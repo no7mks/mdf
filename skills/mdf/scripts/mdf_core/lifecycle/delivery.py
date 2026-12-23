@@ -211,7 +211,7 @@ def command_delivery(args):
             if args.prepare_closed:
                 from .closeout_objects import active_objects
                 item = active_objects(repo).get(args.prepare_closed)
-                version = branch_details(data['branch'])['version'] or data.get('version')
+                version = branch_details(data['branch'])['version'] or data.get('version') or args.version
                 if not item or item[0] != 'bug' or item[2].get('status') != 'closed' or not version or item[2].get('fixed_in') != version or not args.delivery_record:
                     raise MDFError("已关闭 Bug 的版本或记录不符", code="invalid_arguments")
                 path = item[1]
