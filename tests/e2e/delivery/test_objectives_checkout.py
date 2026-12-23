@@ -30,7 +30,7 @@ def checkout(repo, path):
     commit(repo)
     expected = path.read_bytes().replace(b"\n", b"\r\n")
     path.unlink()
-    git(repo, "checkout-index", "--", str(path.relative_to(repo)))
+    git(repo, "checkout-index", "-u", "--", str(path.relative_to(repo)))
     exact(repo, path, expected)
     assert not git(repo, "status", "--porcelain").stdout
     return expected
