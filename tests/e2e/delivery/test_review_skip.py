@@ -611,3 +611,91 @@ def test_binding_failure_preserves_winner(python_exe, tmp_path, monkeypatch, com
     assert read(path)['review_binding'] == attempt.binding(run, read(run / 'plan.json'))
     if competitor:
         assert winner == evidence(full, path)
+
+
+@pytest.mark.parametrize('drift', ['receipt', 'pointer', 'none'])
+def test_skip_after_hub_wait(python_exe, tmp_path, monkeypatch, drift):
+    from contextlib import contextmanager
+    from mdf_core.hub import store
+    repo, ledger, full = reviewed(python_exe, tmp_path)
+    root = full / 'next'
+    hub = hub_root(repo)
+    with transaction(hub):
+        pass
+    state = hub / 'state.json'
+    before = evidence(state)
+    moved = tmp_path / 'moved'
+    entered = []
+
+    @contextmanager
+    def after_wait(folder, *, readonly=False):
+        assert readonly and not entered
+        with transaction(folder, readonly=True) as active:
+            entered.append(folder)
+            if drift == 'receipt':
+                (full / 'reports/r1.json').rename(moved)
+            elif drift == 'pointer':
+                pointer_file(repo, read(ledger / 'delivery.json')).rename(moved)
+            yield active
+
+    monkeypatch.setattr(store, 'transaction', after_wait)
+    result = packet(python_exe, repo, root)
+    assert entered == [hub] and evidence(state) == before and not root.exists()
+    if drift == 'none':
+        assert payload(result)['result']['skip_review'] is True
+    else:
+        assert moved.is_file() and result.returncode
+
+
+@pytest.mark.parametrize('change', ['receipt', 'edit', 'replace', 'late'])
+def test_binding_failure_preserves_concurrent_files(python_exe, tmp_path, monkeypatch, change):
+    from pathlib import Path
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle import delivery_state
+    from test_review_integration import incoming
+    exe = python_exe
+    other, repo, full = prepare(exe, tmp_path, 0)
+    incoming(other, 1, 0)
+    _, opts = integrate(exe, repo, tmp_path)
+    path = target_integration.state_path(repo, BRANCH)
+    prior = evidence(full, path)
+    run = full / 'next'
+    run.mkdir()
+    receipt = run / 'reports/unknown.json'
+    shard = run / 'shard-r1.json'
+    original = delivery_state.write_json
+    saved = {}
+
+    def fail(file, value):
+        if file != path or not value.get('review_bound'):
+            return original(file, value)
+        if change == 'receipt':
+            receipt.write_text('other')
+        elif change == 'edit':
+            shard.write_text('other')
+        elif change == 'replace':
+            replacement = tmp_path / 'replacement'
+            replacement.write_bytes(shard.read_bytes())
+            replacement.replace(shard)
+        else:
+            # 在开始撤回的第一条 rename 前插入回执，不能依赖更早的一次目录扫描。
+            replace = Path.replace
+
+            def intercept(src, dst):
+                if not receipt.exists() and (src == run or src.parent == run):
+                    receipt.write_text('other')
+                return replace(src, dst)
+
+            monkeypatch.setattr(Path, 'replace', intercept)
+        saved.update(evidence(run))
+        raise MDFError('注入绑定失败', code='fault')
+
+    monkeypatch.setattr(delivery_state, 'write_json', fail)
+    failed = packet(exe, repo, run, *opts)
+    assert failed.returncode and saved and evidence(path) == {path: prior[path]}
+    if change == 'late':
+        assert receipt.read_text() == 'other'
+    else:
+        assert evidence(run) == saved
+    assert str(run) in failed.stderr
+    assert evidence(full, path).items() >= prior.items()
