@@ -294,10 +294,11 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
         consolidate(repo)
         _, opts = integrate(exe, repo, tmp_path)
         payload(packet(exe, repo, child / 'next', *opts))
-    for path, original in originals.items():
-        assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+    for receipt, original in originals.items():
+        assert (receipt.read_bytes(), receipt.stat().st_mtime_ns) == original
     if draft:
-        assert packet(exe, repo, child / 'repair', '--against', sha(repo), '--single-incremental').returncode
+        error = error_of(packet(exe, repo, child / 'repair', '--against', sha(repo), '--single-incremental'))
+        assert error['error'] == 'invalid_review_report' and '已验或已有后继的父轮只读' in error['message']
         log = tmp_path / 'before.log'
         before = log.read_bytes()
         log.write_bytes(b'changed')
