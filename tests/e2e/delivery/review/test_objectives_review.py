@@ -144,3 +144,29 @@ def test_context_explains_incomplete_steps_and_keeps_other_checks(python_exe, tm
     assert all(any(name in gap for gap in missing) for name in ("code-review.md", "未勾选", "verification-report.json"))
     with pytest.raises(MDFError):
         manual_baseline(repo, data, sha(repo))
+
+
+def test_detached_archived_release_reads_only_fixed_blobs(python_exe, tmp_path):
+    exe = python_exe
+    repo, _, path, data = original(exe, tmp_path, "release")
+    archive = repo / "changes/1.3.0"
+    path.parent.rename(archive)
+    saved = archive / "objectives.md"
+    saved.write_text(saved.read_text().replace("- [ ] " + REVIEW, "* [X] " + REVIEW))
+    commit(repo)
+    fixed = sha(repo)
+    clone = tmp_path / "detached"
+    git(tmp_path, "clone", "--no-local", str(repo), str(clone))
+    git(clone, "checkout", "--detach", fixed)
+    git(clone, "branch", "master", "origin/master")
+    current = clone / saved.relative_to(repo)
+    current.write_text("## 步骤\n- [ ] code-review\n")
+    git(clone, "add", "--", str(current))
+    ctx = context(exe, tmp_path, clone, data, fixed)
+    assert not ctx["incomplete"] and ctx["artifacts"]["changes/1.3.0/objectives.md"] == saved.read_text()
+    manual_baseline(clone, data, fixed)
+    current.unlink()
+    current.symlink_to("code-review.md")
+    commit(clone)
+    bad = mdf(exe, "review-context", "--repo", str(clone), "--source", data["branch"], "--head", sha(clone), "--policy-ref", "master")
+    assert bad.returncode and "invalid_review_context" in bad.stderr

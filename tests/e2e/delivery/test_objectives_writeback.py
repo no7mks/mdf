@@ -214,3 +214,26 @@ def test_squash_only_restores_real_completed_pair(python_exe, tmp_path, case):
         squash_state.remap(repo, SOURCE, old, [head], [old])
     assert json.loads(sync.read_text()).get("completed_head") == (head if case == "both" else None)
     assert bool(json.loads(result.read_text()).get("pending")) == (case != "both")
+
+
+def test_missing_write_cannot_advance_verify_or_clear(python_exe, tmp_path, monkeypatch):
+    from mdf_core.execution import module_verify
+    from pathlib import Path
+
+    _, work, root = started(python_exe, tmp_path)
+    path = root / "objectives.md"
+    original = "## 步骤\n* [ ] verify branch\n"
+    path.write_text(original)
+    commit(work)
+    before = sha(work)
+    passing_report(root)
+    actual = Path.write_bytes
+
+    def lost_write(file, content):
+        return len(content) if file == path else actual(file, content)
+
+    monkeypatch.setattr(Path, "write_bytes", lost_write)
+    monkeypatch.setattr(module_verify, "record_completed_playbook_clear", lambda *_: pytest.fail("不得推进 clear"))
+    assert error_of(complete(python_exe, work, "verify"))["error"] == "invalid_objectives"
+    assert sha(work) == before and path.read_text() == original
+    assert not git(work, "diff", "--cached", "--name-only").stdout

@@ -182,3 +182,20 @@ def test_actual_config_only_and_failed_head_read(python_exe, tmp_path, monkeypat
     updated = accepted(python_exe, repo, None, "--review-strategy", "partition", "--code-review-model", "new")
     assert updated["models"] == {"code-review": "new"} and updated["review_strategy"] == "partition"
     assert not list((repo / "changes").rglob("delivery.json")) and not list((repo / "changes").rglob("objectives.md"))
+
+
+def test_named_hotfix_does_not_modify_prior_instance(python_exe, tmp_path):
+    repo = local_repo(tmp_path)
+    old = repo / "changes/1.2.1/delivery.json"
+    old.parent.mkdir(parents=True)
+    old.write_text(json.dumps(dict(branch="hotfix/repair", slug="repair", version="1.2.1",
+                                   start_commit=sha(repo), roster=freeze_roster("hotfix"), needs_design=False)))
+    commit(repo)
+    started = payload(mdf(python_exe, "start", "--repo", str(repo), "--kind", "hotfix", "--name", "repair",
+                          "--objectives-file", str(write_work_objectives(tmp_path))))
+    owner = Path(started["worktree"])
+    root = owner / "changes/unreleased/repair"
+    accepted(python_exe, owner, root, "--dev-strategy", "partition")
+    assert (owner / old.relative_to(repo)).read_bytes() == old.read_bytes()
+    (root / "delivery.json").unlink()
+    rejected(python_exe, owner, "invalid_delivery", "--code-review-model", "new")
