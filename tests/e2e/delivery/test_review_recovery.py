@@ -107,20 +107,38 @@ def root(exe, tmp, stage, b=B, ignored=False):
     return repo, run
 
 
-def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=(), yolo=False):
+def check_reserve_rejections(send, repo, work, drafts, draft):
+    assert f'缺少准修、独立支持或采纳依据 {C}' in send('reserve', reject=True, **dict(work, adopt={C: '同目录'}))
+    if drafts:
+        error = send('reserve', reject=True, **dict(work, adopt_draft={}))
+        assert any(f'缺少 {name}' in error for name in drafts)
+    if draft:
+        (repo / C).write_text('unrelated')
+        assert '漂移' in send('reserve', reject=True, **work)
+        assert (repo / C).read_text() == 'unrelated'
+        (repo / C).unlink()
+
+
+def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=(), yolo=False, check_rejections=False):
+    """每个现场独立走完授权。相同阶段和授权状态的拒绝只在代表用例中验证。"""
     base = site(exe, repo, tmp, stage)
+    path = journal(repo, base['identity'])
 
     def send(action, reject=False, **fields):
         e = dict(base, action=action, source_ref=action, **fields)
+        if reject:
+            before = path.read_bytes()
         response = recover(exe, repo, tmp, e)
         if reject:
             assert response.returncode and 'Traceback' not in response.stderr, response.stdout
+            assert path.read_bytes() == before
             return response.stderr
         return payload(response)['result']
 
     send('open', session='one', session_used=9, used=18 if yolo else 16, same_failure=None, signature='rollback', lower_bound=2,
          sources='挂起摘要及旧 Git 日志', missing='首次失败次数不明')
-    send('baseline', reject=True, message='按一次', signature='rollback', owner_declared_baseline=1)
+    if check_rejections:
+        assert 'owner_declared_baseline' in send('baseline', reject=True, message='按一次', signature='rollback', owner_declared_baseline=1)
     send('baseline', message='按三次', signature='rollback', owner_declared_baseline=3)
     log = tmp / 'before.log'
     if not log.exists():
@@ -131,32 +149,36 @@ def supplement(exe, repo, tmp, run, stage, finding, b, *, draft=False, drafts=()
     bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', evidence=evidence,
                   paths=[b, C], draft_sources={name: '原作者草稿' for name in drafts})
     decision = dict(message='仅补审', paths=[b, C], bundle=bundle)
-    request = send('look', **decision)['request']
-    assert send('look', **decision)['request'] == request
+    looked = send('look', **decision)
+    request = looked['request']
+    if check_rejections:
+        before = path.read_bytes()
+        assert send('look', **decision) == looked
+        assert path.read_bytes() == before
     send('allow', request=request, paths=[b, C], message='独立支持时准修')
     task = dict(request=request, number=1, reviewer='peer', task_id='readonly', attempt=1)
     send('attempt', **task, deadline=int(time()) + 300)
-    send('attempt', reject=True, **dict(task, number=2, attempt=2))
+    if check_rejections:
+        assert '在途尝试' in send('attempt', reject=True, **dict(task, number=2, attempt=2))
     result = dict(task, stopped=True, status_ref='已释放', response='支持 B，拒绝 C', outcome='reviewed',
                   opinions={b: dict(decision='necessary', basis=b + ':1'), C: dict(decision='reject', basis='无交互')})
     send('result', **result)
     work = dict(request=request, session='one', work='fix', signature='rollback', adopt={b: '回滚后消费者误重载'},
                 adopt_draft={name: '采用原草稿' for name in drafts})
-    assert 'rework_stage_budget' in send('reserve', reject=True, **work)
+    if check_rejections:
+        assert 'rework_stage_budget' in send('reserve', reject=True, **work)
     if yolo:
         base['yolo'] = True
     else:
         budget = send('raise', message='总上限二十', limit=20)['budget']
         assert (budget['used'], budget['limit']) == (16, 20)
-    send('reserve', reject=True, **dict(work, adopt={C: '同目录'}))
-    if drafts:
-        send('reserve', reject=True, **dict(work, adopt_draft={}))
-    if draft:
-        (repo / C).write_text('unrelated')
-        assert '漂移' in send('reserve', reject=True, **work)
-        assert (repo / C).read_text() == 'unrelated'
-        (repo / C).unlink()
-    send('reserve', **work)
+    if check_rejections:
+        check_reserve_rejections(send, repo, work, drafts, draft)
+    assert send('reserve', **work)['request'] == request
+    actions = ['open', 'baseline', 'look', 'allow', 'attempt', 'result']
+    if not yolo:
+        actions.append('raise')
+    assert [row['event']['action'] for row in read(path)['events']] == actions + ['reserve']
     return send, base
 
 
@@ -195,7 +217,7 @@ def test_supplement_replay(python_exe, tmp_path, stage, b, ignored, prefix, draf
         commit(repo)
     if draft:
         (repo / b).write_text('draft')
-    send, base = supplement(exe, repo, tmp_path, run, stage, finding, b, draft=draft)
+    send, base = supplement(exe, repo, tmp_path, run, stage, finding, b, draft=draft, check_rejections=True)
     if stage == 'code-review' and not prefix and not draft:
         from support_review import local_request, submit_verdict
         request = local_request(run)
@@ -351,7 +373,8 @@ def test_window_boundaries(python_exe, tmp_path, scenario):
         response = recover(exe, repo, tmp_path, e)
         assert response.returncode and B in response.stderr and sha(repo) in response.stderr
         return
-    send, base = supplement(exe, repo, tmp_path, run, stage, finding, B)
+    # dirty 在预留时仍是干净的普通 code-review，首次无关写入发生在 bind 前。
+    send, base = supplement(exe, repo, tmp_path, run, stage, finding, B, check_rejections=scenario == 'dirty')
     if scenario == 'revert':
         (repo / C).write_text('foreign\n')
         commit(repo)
@@ -467,7 +490,7 @@ def test_declared_closing_drafts(python_exe, tmp_path):
     for name in names:
         with (repo / name).open('a') as stream:
             stream.write('\n进度备注\n')
-    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, drafts=names)
+    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, drafts=names, check_rejections=True)
     (repo / B).write_text('fixed\n')
     git(repo, 'add', B, *names)
     send('check', work='fix')
@@ -482,7 +505,7 @@ def test_check_rejects_unapproved_ignored_test_before_commit(python_exe, tmp_pat
     repo, run = root(exe, tmp_path, 'verify', 'src/test_*.py', ignored=True)
     approved = 'src/test_consumer.py'
     finding = old_receipts(exe, repo, run, approved)
-    send, base = supplement(exe, repo, tmp_path, run, 'verify', finding, approved)
+    send, base = supplement(exe, repo, tmp_path, run, 'verify', finding, approved, check_rejections=True)
     normal = 'src/service_test.py'
     for name in (approved, ignored, normal):
         (repo / name).write_text('test = True\n')
@@ -589,7 +612,7 @@ def test_over_limit_binding_and_return_to_normal(python_exe, tmp_path):
     exe = python_exe
     repo, run = root(exe, tmp_path, 'code-review')
     finding = old_receipts(exe, repo, run, B)
-    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, yolo=True)
+    send, base = supplement(exe, repo, tmp_path, run, 'code-review', finding, B, yolo=True, check_rejections=True)
     parent = base['head']
     (repo / B).write_text('fixed\n')
     git(repo, 'add', B)
