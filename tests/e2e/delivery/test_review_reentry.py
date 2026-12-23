@@ -104,9 +104,7 @@ def test_multiline_manual_baseline(python_exe, tmp_path):
 def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
     exe = python_exe
     other, repo, full = prepare(exe, tmp_path, 1)
-    # 仅进入边界阶段的三例还要验证超容量时不拆出第二个槽。
-    reaches_boundary = progress in ('boundary', 'complete', 'verified')
-    incoming(other, 26 if reaches_boundary else 1, 1)
+    incoming(other, 26, 1)
     plan, opts = integrate(exe, repo, tmp_path)
     old = full / 'next'
     payload(packet(exe, repo, old, *opts))
@@ -119,7 +117,7 @@ def test_superseded_retry(python_exe, tmp_path, progress, monkeypatch):
         path = row['paths'][0]
         row['findings'] = [dict(id='r2-r1-f1', priority=2, path=path, line=1, trigger='输入', impact='失败', evidence=path + ':1')]
         save(old / 'reports/r1.json', row)
-    if reaches_boundary:
+    if progress in ('boundary', 'complete', 'verified'):
         assert not (old / 'shard-r2.json').exists()
         payload(stage(exe, repo, old))
     if progress in ('complete', 'verified'):
