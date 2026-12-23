@@ -21,15 +21,35 @@ def identity(repo, data):
 
 def delivery_at(repo, head, data):
     from mdf_core.lifecycle.roster import require_roster
-    for folder in ('changes/unreleased', 'changes'):
-        name = f"{folder}/{data['slug']}"
-        raw = git(repo, 'show', f'{head}:{name}/delivery.json', check=False)
-        if not raw.returncode:
-            fixed = json.loads(raw.stdout)
-            require(all(fixed[k] == data[k] for k in ('branch', 'slug', 'start_commit')), '历史交付身份不符')
-            fixed['roster'] = require_roster(fixed['roster'])
-            return name, fixed
-    require(False, '历史交付材料缺失')
+    from mdf_core.foundation.textutil import stable_semver
+    from mdf_core.workspace.gitutil import branch_details
+    slug = data['slug']
+    names = [f'changes/unreleased/{slug}', f'changes/{slug}']
+    if branch_details(data['branch'])['kind'] == 'hotfix' and stable_semver(slug) is None:
+        names.extend('changes/' + value for value in git(repo, 'ls-tree', '-d', '--name-only', head + ':changes').stdout.splitlines()
+                     if stable_semver(value))
+    candidates = []
+    for name in names:
+        path = name + '/delivery.json'
+        raw = git(repo, 'show', f'{head}:{path}', check=False)
+        if raw.returncode:
+            continue
+        fixed = json.loads(raw.stdout)
+        if fixed.get('branch') != data['branch'] and name not in names[:2]:
+            continue
+        if fixed.get('start_commit') != data['start_commit'] and name not in names[:2]:
+            prior = git(repo, 'show', f"{data['start_commit']}:{path}", check=False)
+            version = name.split('/')[-1]
+            tag = git(repo, 'show', f'v{version}:{path}', check=False)
+            if not prior.returncode and not tag.returncode and prior.stdout == raw.stdout == tag.stdout:
+                continue
+        require(all(fixed.get(k) == data[k] for k in ('branch', 'slug', 'start_commit')), '历史交付身份不符')
+        if name not in names[:2]:
+            require(fixed.get('version') == name.split('/')[-1], '历史归档版本不符')
+        fixed['roster'] = require_roster(fixed['roster'])
+        candidates.append((name, fixed))
+    require(len(candidates) == 1, '历史交付材料缺失或重复')
+    return candidates[0]
 
 
 def remote_of(state):

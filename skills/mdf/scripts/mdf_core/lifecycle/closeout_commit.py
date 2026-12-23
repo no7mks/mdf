@@ -144,6 +144,11 @@ def apply_version_closeout(
     if protected:
         raise MDFError("维护线文档移动将改写 Bug 真源链接", code="bug_source_forbidden",
                        details={"paths": protected})
+    if "material_inputs" in context:
+        context["material_inputs"]["rewrites"] = [
+            dict(source=relative(repo, path), path=relative(repo, moved_destination(path, moves)),
+                 before=path.read_text(encoding="utf-8"), after=content) for path, content in rewrites.items()
+        ]
     apply_moves_and_rewrites(moves, rewrites)
     if review_source.is_dir() and not any(review_source.iterdir()):
         review_source.rmdir()

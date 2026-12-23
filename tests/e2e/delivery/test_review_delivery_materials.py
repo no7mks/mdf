@@ -119,3 +119,69 @@ def test_close_bug_and_recheck_use_original_commit(python_exe, tmp_path):
     refs = payload(mdf(exe, 'delivery', 'seal-materials', '--repo', str(repo)))['result']['sealed']
     assert [r['head'] for r in refs] == results and all(r['kind'] == 'bug_close' for r in refs)
     assert 'fixed_in: 1.3.0' in bug.read_text()
+
+
+def test_real_feature_fact_bug_prp_then_target(python_exe, tmp_path):
+    from mdf_core.lifecycle.consolidation import record_path
+    from mdf_core.reviewing.materials import proof_path
+    from mdf_core.lifecycle.delivery_state import locate
+    from test_review_recheck import recheck, prepare_materials, integrate
+    from test_review_recheck_blockers import advance_target, complete_merge
+    exe = python_exe
+    repo, ledger, full = reviewed(exe, tmp_path)
+    initial = sha(repo)
+    (repo / 'src/own.py').write_text('fixed\n')
+    commit(repo)
+    root, _ = recheck(exe, repo, initial, full)
+    base = sha(repo)
+    with (repo / 'README.md').open('a') as stream:
+        stream.write('\n[使用指南](docs/user-guide/README.md)\n')
+    commit(repo)
+    fact_approval(exe, repo, tmp_path, base, 'README.md', 'user')
+    prepare_materials(exe, repo, ledger)
+    change = ledger / 'CHANGE.md'
+    change.write_text(change.read_text().replace('fixed: []', 'fixed: [bug-CD34]'))
+    commit(repo)
+    result = payload(mdf(exe, 'consolidate', '--repo', str(repo)))
+    _, data = locate(repo)
+    receipt = read(record_path(repo, data['branch']))
+    proof = read(proof_path(repo, data, result['head']))
+    assert proof['proposal'] == 'prp-0001' and [r['id'] for r in proof['bugs']] == ['bug-CD34']
+    assert receipt['strict']['head'] == result['head'] and len(receipt['proofs']) == 1
+    advance_target(tmp_path / 'repo', 'advance after fact')
+    _, opts = integrate(exe, repo, tmp_path)
+    run = root / 'next'
+    payload(packet(exe, repo, run, *opts))
+    snap = read(run / 'plan.json')['review_snapshot']
+    assert snap['material_proofs'] == receipt['proofs'] and snap['material_refs'][0]['kind'] == 'fact'
+    complete_merge(exe, repo, run)
+
+
+@pytest.mark.parametrize('github', [False, True])
+def test_release_and_lock_proofs_survive_replay(python_exe, tmp_path, monkeypatch, github):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.delivery_state import locate
+    from mdf_core.lifecycle.consolidation import record_path
+    from mdf_core.reviewing.materials import material_gap, proof_path
+    from support_release_flow import prepared_release
+    exe = python_exe
+    _, _, repo, _ = prepared_release(exe, tmp_path, monkeypatch, github=github, consolidate=False)
+    before = sha(repo)
+    first = payload(mdf(exe, 'consolidate', '--repo', str(repo), '--release-date', '2026-11-20'))['head']
+    _, data = locate(repo)
+    proof = read(proof_path(repo, data, first))
+    assert proof['release']['version'] == '1.3.0' and proof['release']['moves']
+    assert {item['id'] for item in proof['release']['archived']} >= {'prp-0001', 'bug-CD34'}
+    material_gap(repo, before, first, data)
+    locked = payload(mdf(exe, 'consolidate', '--repo', str(repo), '--incremental'))['head']
+    assert locked != first
+    receipt = read(record_path(repo, data['branch']))
+    assert [r['head'] for r in receipt['proofs']] == [first, locked]
+    page = read(proof_path(repo, data, locked))['release']['notes']
+    assert page['input']['oid'] and page['output']['mode'] == '100644'
+    material_gap(repo, before, locked, data, proofs=receipt['proofs'])
+    path = repo / page['path']
+    path.write_text(path.read_text() + '\n<!-- manual -->\n')
+    commit(repo)
+    with pytest.raises(MDFError):
+        material_gap(repo, locked, sha(repo), data)

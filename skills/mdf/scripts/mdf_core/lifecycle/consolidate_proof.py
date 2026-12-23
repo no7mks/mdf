@@ -1,4 +1,4 @@
-"""普通 feature consolidate 成功后写入不可变 PRP 证明。"""
+"""本次 strict 成功后发布唯一的逐提交收敛证明。"""
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from mdf_core.reviewing.attempt import identity
@@ -37,20 +37,32 @@ def feature_prp_change(repo, data, start_head, head):
     return dict(proposal=proposal, prp_path=path, before_oid=before['oid'], after_oid=after['oid'])
 
 
-def write_proof(repo, data, *, start_head, head, expected_tree, incremental, reviewed):
+def write_proof(repo, data, *, start_head, head, expected_tree, incremental, reviewed, release, page, kind, version, args):
+    from mdf_core.reviewing.git_evidence import changes
+    from mdf_core.reviewing.material_records import step
+    from .archive_proof import fixed_bugs, release_fields, verify_output
     ident = receipt_identity(repo, data)
-    changed = feature_prp_change(repo, data, start_head, head)
+    paths = changes(repo, {head})[head]
+    changed = feature_prp_change(repo, data, start_head, head) if kind == 'feature' else None
+    bugs = fixed_bugs(repo, data, start_head, head, paths) if kind in ('feature', 'bugfix') else []
+    versioned = release is not None or page and page[0] in paths
     proofs = inherited_proofs(repo, data['branch'], ident)
-    if not changed:
+    if not (changed or bugs or versioned):
         return proofs, ident
     if (not reviewed or reviewed.get('head') != head or any(f.get('severity') == 'error' for f in reviewed['findings'])
             or git(repo, 'show', '-s', '--format=%P', head).stdout.split() != [start_head]
             or git(repo, 'rev-parse', f'{head}^{{tree}}').stdout.strip() != expected_tree):
         raise MDFError('PRP 证明需要本次 strict 与唯一父提交、预期 tree', code='invalid_review_report')
+    fields, refs = (release_fields(repo, data, start_head, head, version, release, page, args, paths)
+                    if versioned else (None, []))
     body = dict(identity=ident, source_branch=data['branch'], start_head=start_head, head=head,
+                kind=kind, steps=[step(repo, start_head, head, dict.fromkeys(paths, kind))], originals=refs, bugs=bugs, release=fields,
                 expected_tree=expected_tree, incremental=bool(incremental), strict_ok=True,
-                strict=reviewed, **changed)
+                strict=reviewed, **(changed or {}))
+    verify_output(repo, data, start_head, head, body)
     path = proof_path(repo, data, head)
+    if path.resolve() != path:
+        raise MDFError('收敛证明目录不可经过 symlink', code='invalid_review_report')
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file():
         current = read_json(path)

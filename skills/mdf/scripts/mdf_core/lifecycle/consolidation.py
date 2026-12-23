@@ -147,7 +147,7 @@ def commit_materials(repo, source, start_head, changed):
     except Exception:
         reopen_attempt(repo, source, start_head)
         raise
-    return head
+    return head, expected_tree if changed else None
 
 
 def consolidate(repo, args):
@@ -244,7 +244,7 @@ def consolidate(repo, args):
         from mdf_core.lifecycle.catchup import reopen_attempt
         reopen_attempt(repo, source, start_head)
         raise MDFError("出现本次 consolidate 之外的改动，保留现场", code="unrelated_staged_changes", details={"paths": foreign})
-    head = commit_materials(repo, source, start_head, changed)
+    head, expected_tree = commit_materials(repo, source, start_head, changed)
     receipt = {"head": head, "start_head": start_head, "version": version, "incremental": args.incremental}
     record = record_path(repo, source)
     try:
@@ -261,16 +261,22 @@ def consolidate(repo, args):
     from mdf_core.lifecycle.consolidate_proof import attach_receipt, inherited_proofs, receipt_identity, write_proof
     try:
         ident = receipt_identity(repo, data)
-        if details["kind"] == "feature" and head != start_head:
+        if details["kind"] in {"feature", "bugfix", "release", "hotfix"} and head != start_head:
             ensure_clean(repo)
             if current_branch(repo) != source or sha(repo, "HEAD") != head:
                 raise MDFError("strict 后现场变化", code="consolidation_required")
-            tree = git(repo, "rev-parse", f"{head}^{{tree}}").stdout.strip()
-            proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=tree,
-                                        incremental=args.incremental, reviewed=reviewed)
+            proofs, ident = write_proof(repo, data, start_head=start_head, head=head, expected_tree=expected_tree,
+                                        incremental=args.incremental, reviewed=reviewed, release=result, page=pending_page,
+                                        kind=details["kind"], version=version, args=args)
         else:
             proofs = inherited_proofs(repo, source, ident)
         attach_receipt(receipt, proofs, ident)
+        if versioned:
+            from .archive_proof import release_inputs
+            prior = read_json(record) if record.exists() else {}
+            if prior.get('identity') != ident:
+                prior = {}
+            receipt['input_proofs'] = release_inputs(repo, data, start_head, head, version, result, pending_page, reviewed, prior)
         write_json(record, receipt)
     except (MDFError, OSError) as exc:
         mark_pending(repo, source)

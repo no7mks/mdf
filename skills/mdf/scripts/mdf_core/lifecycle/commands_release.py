@@ -294,6 +294,9 @@ def release_closeout(repo, args) -> None:
     spec["verify_command_results"] = command_results
     context = validate_closeout_shape(repo, spec)
     context["require_release_notes"] = getattr(args, "require_release_notes", False)
+    if getattr(args, "require_release_notes", False):
+        args.material_inputs = dict(spec=spec, children=context["release_items"], closures=context["closures"])
+        context["material_inputs"] = args.material_inputs
     result = apply_closeout(repo, context)
 
     post_check, code = check_payload(repo, "closeout", scope, base=base)

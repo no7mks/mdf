@@ -106,6 +106,8 @@ def added_material(path, folder):
 
 def load_proof(repo, data, head, proofs, left, tip):
     path = proof_path(repo, data, head)
+    if path.resolve() != path:
+        fail('收敛证明不能经过 symlink', left=left, head=tip, commit=head, reason='proof_fields', next_action='恢复原件')
     if proofs is not None:
         item = next((row for row in proofs if row['head'] == head), None)
         if not item or not path.is_file():
@@ -119,7 +121,7 @@ def load_proof(repo, data, head, proofs, left, tip):
     from mdf_core.lifecycle.consolidation import record_path
     receipt = record_path(repo, data['branch'])
     state = read_json(receipt) if receipt.is_file() else {}
-    listed = {row['head']: row['sha256'] for row in state.get('proofs', [])}
+    listed = {row['head']: row['sha256'] for row in state.get('proofs', [])} if state.get('identity') == identity(repo, data) else {}
     if head not in listed or not path.is_file():
         fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='missing_proof',
              next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口')
@@ -288,6 +290,16 @@ def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     used = []
     for tip, base in commits_between(repo, left, head):
         items = changes(repo, {tip}).get(tip, {})
+        if proof_path(repo, data, tip).exists() or any(r['head'] == tip for r in proofs or []):
+            proof = load_proof(repo, data, tip, proofs, left, head)
+            from mdf_core.lifecycle.archive_proof import verify_output
+            verify_output(repo, data, base, tip, proof)
+            if proof.get('release'):
+                used.extend(sorted(items))
+                continue
+            for bug in proof['bugs']:
+                used.append(bug['path'])
+                reviewed = [*reviewed, (tip, bug['path'])]
         if config_paths(items):
             path = config_paths(items)[0]
             fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config',
