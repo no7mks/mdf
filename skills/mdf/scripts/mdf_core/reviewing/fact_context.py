@@ -74,10 +74,6 @@ def fact_contexts(repo, against, second, *, include_index, global_objects, rules
             files = None
         if files is None:
             files = working_snapshot(repo, after)
-            # 维护线的 Bug 真源只在 trunk。临时仓共享原对象库，但没有原仓 refs。
-            if identity.get('trunk'):
-                fixed_trunk = identity['trunk']
-                git(after, 'update-ref', fixed_trunk['ref'], fixed_trunk['oid'])
         else:
             after = repo
         fixed = clean_head if after == repo else None

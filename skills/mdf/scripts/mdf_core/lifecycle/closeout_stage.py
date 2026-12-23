@@ -290,9 +290,6 @@ def apply_closeout(
             closure=closure,
             version=context["version"],
         )
-        if 'material_inputs' in context:
-            context['material_inputs'].setdefault('objects', []).append(dict(
-                id=identifier, path=path.relative_to(repo).as_posix(), kind=kind, closure=closure, before=original, after=updated))
         path.write_text(updated, encoding="utf-8")
 
     return apply_version_closeout(

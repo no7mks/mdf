@@ -93,9 +93,6 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         require_completion_worktree(repo, objectives, text, completion_text(text, item, sha(repo, "HEAD")))
     else:
         ensure_clean(repo)
-    if not complete:
-        from mdf_core.reviewing.material_pending import seal
-        seal(repo, data)
     state = read_json(path) if path.is_file() else {"base": sha(repo, "HEAD")}
     if state.get("completed_head"):
         state["base"] = state["completed_head"]

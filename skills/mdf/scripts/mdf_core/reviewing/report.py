@@ -145,12 +145,7 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
                         require(added_resolved_ok(evidence, old[key]['path'], paths, ctx.get('repair_lines', {})),
                                 '新增项解决证据须引用本轮入审净变化路径的实际变化行', evidence_path)
                     else:
-                        mode_paths = {r['path']: r for r in plan.get('recheck', {}).get('changes', [])
-                                      if r['before_oid'] == r['after_oid'] and r['old_mode'] != r['new_mode']}
-                        mode_ref = any(references_path(evidence, p) and all(r[k] in evidence for k in ('commit', 'old_mode', 'new_mode'))
-                                       for p, r in mode_paths.items())
-                        require(mode_ref or any(references_path(evidence, p, line=True, prose='classification' not in plan)
-                                                for p in paths if p not in mode_paths),
+                        require(any(references_path(evidence, p, line=True, prose='classification' not in plan) for p in paths),
                                 'untouched_path 解决证据须引用本轮路径', evidence_path)
     number = ctx['review_plan']['round_number']
     seen = set()
@@ -226,14 +221,6 @@ def validate_boundary(ctx, row, expected, assigned, *, packet_only=False, path="
     from .interaction import members
     plan = ctx['review_plan']
     edges = plan.get('boundaries', [])
-    cumulative = {e['boundary_id']: e['cumulative'] for e in edges if 'cumulative' in e}
-    for entry in checks:
-        item = cumulative.get(entry['boundary_id'])
-        if item:
-            evidence = entry['evidence']
-            require(any(re.search(r'(?<![\w./:-])' + re.escape(a['path']) + r':[1-9]\d*\b', evidence)
-                        or references_path(evidence, a['ref'] + ':' + a['path'])
-                        for a in item['anchors']), '累计交互证据不属于当前边')
     groups = {edge['boundary_id']: edge for edge in edges if 'interaction' in edge}
     for index, check_row in enumerate(checks):
         edge = groups.get(check_row['boundary_id'])

@@ -35,9 +35,6 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
     root, data = locate(repo)
     if data["branch"] != source:
         raise MDFError("该阶段须在交付 owner 工作分支执行", code="stage_branch")
-    if not complete:
-        from mdf_core.reviewing.material_pending import seal
-        seal(repo, data)
     details = branch_details(source, repo=repo)
     from mdf_core.lifecycle.support_line import support_hotfix
     publishing = details["kind"] in {"release", "hotfix"}

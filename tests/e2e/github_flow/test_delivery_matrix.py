@@ -113,13 +113,6 @@ def test_unreleased_delivery_matrix(python_exe, tmp_path, monkeypatch, github, p
     consolidated = payload(mdf(python_exe, "consolidate", "--repo", str(work)))
     assert consolidated["strict"]["head"] == git(work, "rev-parse", "HEAD").stdout.strip()
     assert "status: fixed" in (work / "docs/bugs" / BUG_NAME).read_text()
-    from mdf_core.lifecycle.delivery_state import locate, read_json
-    from mdf_core.reviewing.materials import material_gap, proof_path
-    _, delivery = locate(work)
-    proof = read_json(proof_path(work, delivery, consolidated['head']))
-    assert [item['id'] for item in proof['bugs']] == [BUG_ID]
-    assert (proof.get('proposal') == PRP_ID) == (kind == 'feature')
-    material_gap(work, proof['start_head'], consolidated['head'], delivery)
     if kind == "feature":
         assert "status: implemented" in (work / "docs/proposals" / PRP_NAME).read_text()
     if pr:

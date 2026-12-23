@@ -106,4 +106,4 @@ def exact_moves(rows):
             deleted.setdefault(old['oid'], []).append(path)
         if new and not old and new['type'] == 'blob':
             added.setdefault(new['oid'], []).append(path)
-    return {names[0]: added[oid][0] for oid, names in deleted.items() if len(names) == len(added.get(oid, [])) == 1}
+    return {old: new for oid, names in deleted.items() for old, new in zip(names, added.get(oid, []))}

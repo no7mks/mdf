@@ -356,8 +356,6 @@ def command_fact_record_full(args):
 def command_audit(args: argparse.Namespace) -> None:
     repo = repo_path(args.repo)
     require_git_root(repo)
-    if getattr(args, 'delivery_materials', False) and (args.scope != 'branch' or args.quick or args.against):
-        raise MDFError('交付材料仅适用正式 branch Fact', code='invalid_arguments')
     if args.quick and (not args.against or args.scope is not None or args.base is not None
                        or args.document_path or args.implementation_path or args.force):
         raise MDFError("quick 仅接受 --against <commit>", code="invalid_arguments")
@@ -390,14 +388,8 @@ def command_audit(args: argparse.Namespace) -> None:
                 code=findings[0].code if findings else 'audit.base',
             )
         result, clear, skip = _branch_fact_context(repo, base, args.force)
-        output = {'ok': True, 'result': result, 'semantic_review': not skip,
-                  'mode': 'against', 'clear_commit': clear, 'skip_audit': skip}
-        if getattr(args, 'delivery_materials', False):
-            from mdf_core.lifecycle.pull_finish import finish_lock
-            from mdf_core.reviewing.fact_materials import capture
-            with finish_lock(repo):
-                capture(repo, base, args, output)
-        emit(output)
+        emit({'ok': True, 'result': result, 'semantic_review': not skip,
+              'mode': 'against', 'clear_commit': clear, 'skip_audit': skip})
         return
     payload, exit_code = audit_payload(
         repo,

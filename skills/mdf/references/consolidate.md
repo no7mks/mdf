@@ -163,12 +163,3 @@ python3 "$MDF_ROOT/scripts/mdf.py" consolidate --repo "$REPO_ROOT"
 feature、bugfix、release、hotfix 在最后一次 consolidate（含 incremental）后执行 `validate --level strict`。
 local merge、PR push 和合入前的 publish 在交付候选前核对当前 HEAD。error 阻断，warning 可以继续。
 同一 HEAD 复用通过结果；squash、增量集成或返工改变 HEAD 后重新校验。
-
-## 收敛证明
-
-Core 在提交前固定预期 tree。当前候选通过 strict 后，按实际提交写不可变证明并以成功 receipt 发布。
-
-- Feature 和 Bugfix 按实际变化核对 PRP、每个 Bug 和验证报告，保留同实例已成功的证明。
-- 发布轮核对唯一交付目录、child、对象处置、归档移动、逐处链接改写和版本字段。维护线不改 Bug 副本。
-- 首轮和锁定轮分别绑定实际输入、生成页和模板原件。历史按生成时的原件复核，保持发布顺序和固定 tag。
-- 提交后失败时保留 pending 与旧证明。不得从无变更的后续成功轮推定旧收敛通过。

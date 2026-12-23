@@ -25,8 +25,6 @@ def receipt_digest(root):
         pages = [(p.name, read_json(p)) for p in sorted(root.glob('boundary-*.json'))]
         from .verdicts import revisions
         rows.append([record['plan_sha256'], pages, reports, revisions(root)])
-        if 'segments' in record['plan'].get('recheck', {}):
-            rows.append(read_json(root / 'segments.json'))
         if not (root / 'repair').exists():
             return digest(rows), root, record
         root = root / 'repair'

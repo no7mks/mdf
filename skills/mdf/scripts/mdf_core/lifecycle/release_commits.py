@@ -105,15 +105,11 @@ def archive(directory, data):
     write_json(directory / "commit-notes.json", data)
     path = directory / "release-reconciliation.md"
     original = path.read_text(encoding="utf-8").rstrip() if path.is_file() else "# 发布区间对账"
-    path.write_text(render_reconciliation(original, data), encoding="utf-8")
-
-
-def render_reconciliation(original, data):
-    lines = [original.rstrip(), "", "## Commit 说明", "", f"- 基线 `{data['base']}`", f"- 候选 `{data['head']}`", ""]
+    lines = [original, "", "## Commit 说明", "", f"- 基线 `{data['base']}`", f"- 候选 `{data['head']}`", ""]
     for row in data["commits"]:
         text = row["reason"] if row["disposition"] == "excluded" else row["category"] + " · " + row["note"]
         lines.append(f"- `{row['sha']}` {row['disposition']} · {text}")
-    return "\n".join(lines) + "\n"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def command(args):

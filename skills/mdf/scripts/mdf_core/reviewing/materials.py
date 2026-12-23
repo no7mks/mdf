@@ -106,8 +106,6 @@ def added_material(path, folder):
 
 def load_proof(repo, data, head, proofs, left, tip):
     path = proof_path(repo, data, head)
-    if path.resolve() != path:
-        fail('收敛证明不能经过 symlink', left=left, head=tip, commit=head, reason='proof_fields', next_action='恢复原件')
     if proofs is not None:
         item = next((row for row in proofs if row['head'] == head), None)
         if not item or not path.is_file():
@@ -121,7 +119,7 @@ def load_proof(repo, data, head, proofs, left, tip):
     from mdf_core.lifecycle.consolidation import record_path
     receipt = record_path(repo, data['branch'])
     state = read_json(receipt) if receipt.is_file() else {}
-    listed = {row['head']: row['sha256'] for row in state.get('proofs', [])} if state.get('identity') == identity(repo, data) else {}
+    listed = {row['head']: row['sha256'] for row in state.get('proofs', [])}
     if head not in listed or not path.is_file():
         fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='missing_proof',
              next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口')
@@ -237,34 +235,13 @@ def material_candidate(path, folder):
             or path.startswith('docs/proposals/') and path.endswith('.md'))
 
 
-def check_failure_source(repo, data, path, row, left, head, tip):
-    import json
-    from mdf_core.execution.verify_history import contradicts_failure
-    try:
-        report = json.loads(blob_bytes(repo, row['after']))
-    except (ValueError, UnicodeError):
-        return
-    if not isinstance(report, dict) or not isinstance(report.get('results'), list):
-        return
-    try:
-        conflict = contradicts_failure(repo, identity(repo, data), report)
-    except MDFError as exc:
-        fail('已登记的失败来源漂移', left=left, head=head, commit=tip, path=path, reason='failure_source',
-             missing_receipt=exc.details['missing_receipt'], next_action=str(exc))
-    if conflict:
-        fail('失败原件不能记作通过', left=left, head=head, commit=tip, path=path, reason='failed_run',
-             next_action='从原 Verify 失败日志补测并保留真实结果')
-
-
 def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None):
     folders = [delivery_folder(repo, ref, data, left, head, tip) for ref in (base, tip)]
     if folders[0][0] != folders[1][0]:
         fail('材料区间夹带其他文件', left=left, head=head, commit=tip, reason='delivery_dir',
              next_action='核对交付身份与目录后重验')
     folder = folders[0][0]
-    from .material_records import certified
-    recorded = certified(repo, data, base, tip, path)
-    if not recorded and not material_candidate(path, folder):
+    if not material_candidate(path, folder):
         return False
     configs = [source_modules(repo, ref)[0] for ref in (base, tip)]
     rules = rule_paths(repo, base) | rule_paths(repo, tip)
@@ -274,13 +251,9 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
     if any(blocked_material(repo, ref, path, config, rules) for ref, config in zip((base, tip), configs)):
         fail('材料区间含实现、规则或契约', left=left, head=head, commit=tip, path=path, reason='implementation',
              next_action='未审代码或配置须独立审查，无自动衔接入口')
-    if recorded:
-        return True
     if added_material(path, folder) and (row['new'] != '100644' or row['status'] not in {'A', 'M'}):
         fail('材料区间夹带其他文件', left=left, head=head, commit=tip, path=path, reason='added_material',
              next_action='新增材料只允许当前交付目录直属文件的新增或修改')
-    if path == f'{folder}/verification-report.json' and row['new'] != '000000':
-        check_failure_source(repo, data, path, row, left, head, tip)
     if path.startswith('docs/proposals/') and path.endswith('.md'):
         verify_prp(repo, base, tip, path, row, data, folder, proofs, left, head)
     return True
@@ -290,16 +263,6 @@ def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     used = []
     for tip, base in commits_between(repo, left, head):
         items = changes(repo, {tip}).get(tip, {})
-        if proof_path(repo, data, tip).exists() or any(r['head'] == tip for r in proofs or []):
-            proof = load_proof(repo, data, tip, proofs, left, head)
-            from mdf_core.lifecycle.archive_proof import verify_output
-            verify_output(repo, data, base, tip, proof)
-            if proof.get('release'):
-                used.extend(sorted(items))
-                continue
-            for bug in proof['bugs']:
-                used.append(bug['path'])
-                reviewed = [*reviewed, (tip, bug['path'])]
         if config_paths(items):
             path = config_paths(items)[0]
             fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config',
