@@ -165,3 +165,67 @@ def test_support_rejects_rewrite_of_protected_bug_link(python_exe, tmp_path):
     assert git(work, "status", "--porcelain").stdout == ""
     assert (work / "docs/proposals" / PRP_NAME).is_file()
     assert not (work / "changes/1.2.1").exists()
+
+
+@pytest.mark.parametrize("slug", [False, True])
+def test_support_archive_proof_binds_original_owner_and_page(python_exe, tmp_path, slug):
+    from mdf_core.foundation.errors import MDFError
+    from mdf_core.lifecycle.delivery_state import locate, read_json
+    from mdf_core.reviewing.materials import material_gap, proof_path
+    _, _, repo, change = prepare_hotfix(python_exe, tmp_path, slug=slug)
+    parent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    result = consolidate_hotfix(python_exe, repo, change)
+    head = result['head']
+    _, data = locate(repo)
+    path = proof_path(repo, data, head)
+    proof = read_json(path)
+    release = proof['release']
+    assert release['version'] == '1.2.1' and release['destination'] == 'changes/1.2.1'
+    assert release['target'] == 'support/1.2' and release['notes']['input'] is None
+    assert release['notes']['output']['path'] == 'changes/1.2.1/release-notes-1.2.1.html'
+    assert not any(row['path'].startswith('docs/bugs/') for row in proof['steps'][0]['rows'])
+    if slug:
+        assert release['resolution']['source'] == 'patch' and release['resolution']['base_ref'] == 'support/1.2'
+    material_gap(repo, parent, head, data)
+    original = path.read_bytes()
+    path.write_text(json.dumps(dict(proof, expected_tree='0' * 40)))
+    with pytest.raises(MDFError) as error:
+        material_gap(repo, parent, head, data)
+    assert error.value.details['reason'] == 'proof_digest'
+    path.write_bytes(original)
+    material_gap(repo, parent, head, data)
+
+
+def test_version_choice_bound_before_archive_and_rejects_foreign_line(python_exe, tmp_path, monkeypatch):
+    from mdf_core.lifecycle import consolidation
+    from mdf_core.lifecycle.delivery_state import locate, read_json
+    from mdf_core.reviewing.materials import proof_path
+    _, _, work, change = prepare_hotfix(python_exe, tmp_path, slug=True)
+    ledger, _ = locate(work)
+    before = (ledger / 'delivery.json').read_bytes()
+    assert mdf(python_exe, 'delivery', 'resolve-version', '--repo', str(work), '--version', '2.0.1').returncode
+    assert (ledger / 'delivery.json').read_bytes() == before
+    validate = consolidation.validate_candidate
+
+    def advance_tag(repo, source, head):
+        result = validate(repo, source, head)
+        git(repo, 'tag', 'v1.2.9', 'v1.2.0^{commit}')
+        return result
+
+    monkeypatch.setattr(consolidation, 'validate_candidate', advance_tag)
+    result = consolidate_hotfix(python_exe, work, change)
+    proof = read_json(proof_path(work, locate(work)[1], result['head']))
+    selected = proof['release']['resolution']
+    assert selected['version'] == '1.2.1' and 'v1.2.9' not in selected['tag_inputs']
+    assert selected['tag_inputs']['v1.2.0'] == git(work, 'rev-parse', 'refs/tags/v1.2.0').stdout.strip()
+
+
+def test_support_bug_copy_is_read_only_before_close(python_exe, tmp_path):
+    _, _, work, _ = prepare_hotfix(python_exe, tmp_path, slug=True)
+    bug = work / 'docs/bugs' / BUG_NAME
+    bug.write_text(bug.read_text().replace('status: open', 'status: fixed'))
+    commit(work)
+    before = bug.read_bytes()
+    denied = mdf(python_exe, 'bug', 'close', BUG_ID, '--repo', str(work), '--fixed-in', '1.2.1')
+    assert error_of(denied)['error'] == 'bug_source_forbidden'
+    assert bug.read_bytes() == before

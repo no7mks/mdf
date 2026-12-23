@@ -127,9 +127,10 @@ def apply_version_closeout(
                 "to": relative(repo, destination),
             }
         )
+    link_edits = {}
     rewrites = replacement_plan(
         repo,
-        moves,
+        moves, link_edits=link_edits if 'material_inputs' in context else None,
         rewrite_inside_sources=False,
         rewrite_inside_filter=lambda path: (
             path.name == "CHANGE.md" or managed_delivery_markdown(path)
@@ -144,6 +145,12 @@ def apply_version_closeout(
     if protected:
         raise MDFError("维护线文档移动将改写 Bug 真源链接", code="bug_source_forbidden",
                        details={"paths": protected})
+    if "material_inputs" in context:
+        context["material_inputs"]["rewrites"] = [
+            dict(source=relative(repo, path), path=relative(repo, moved_destination(path, moves)),
+                 before=path.read_text(encoding="utf-8"), after=content, edits=link_edits[relative(repo, path)])
+            for path, content in rewrites.items()
+        ]
     apply_moves_and_rewrites(moves, rewrites)
     if review_source.is_dir() and not any(review_source.iterdir()):
         review_source.rmdir()

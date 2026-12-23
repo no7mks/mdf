@@ -174,3 +174,9 @@ catch-up 和增量集成仍按 plan 运行 smart。若合入改变当前交付 s
    顶层 override 用整仓单命令。无法单独执行时运行 `verify smoke --force` 或 `verify release --force`，完成适用的 playbook。
 3. 在 `verification-report.json` 中更新受影响项，按当前计划核对成员、顺序与综合结果，保留 branch、scope 和原始证据。
    提交更新后继续本轮，不退勾基线，不用 named 或 smart 报告覆盖 branch 报告。已发布的 tag 保持不变。
+
+## 材料证据恢复
+
+主 Agent 在首次合回前沿原请求补封已提交的关闭或定版结果。Core 在写 merge_input 或首次冻结前核实原件。
+已冻结的 material_refs、material_proofs、原审查根与 Recheck 链只读。仍按实际计划的 base 和 head 审阅。
+不得移动左端、跨 merge 补证，或在尚未绑定时改签冻结记录。

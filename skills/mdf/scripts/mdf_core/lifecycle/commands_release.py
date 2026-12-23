@@ -106,7 +106,16 @@ def derive_closeout_spec(
     version = details["version"]
     if mode == "hotfix" and version is None:
         from mdf_core.lifecycle.hotfix_version import source_version
-        version = source_version(repo, details["name"], ref="HEAD", auto=True)
+        if getattr(args, 'require_release_notes', False):
+            from mdf_core.lifecycle.delivery_state import locate
+            from mdf_core.reviewing.material_pending import version_inputs
+            _, data = locate(repo)
+            version = data.get('version')
+            if not version:
+                args.version_selection = version_inputs(repo, data, None)
+                version = args.version_selection['version']
+        else:
+            version = source_version(repo, details["name"], ref="HEAD", auto=True)
     manifest = load_manifest(repo)
     versioning = manifest.get("versioning")
     previous = (
@@ -260,7 +269,7 @@ def release_closeout(repo, args) -> None:
             code="manifest_not_ready",
         )
     spec = derive_closeout_spec(repo, args)
-    context = validate_closeout_shape(repo, spec)
+    context = validate_closeout_shape(repo, spec, selection=getattr(args, 'version_selection', None))
     previous = spec["previous_version"]
     base = f"refs/tags/v{previous}" if previous else None
     scope = "branch" if base else "full"
@@ -292,8 +301,11 @@ def release_closeout(repo, args) -> None:
     command_results = reused["results"]
     ensure_clean(repo)
     spec["verify_command_results"] = command_results
-    context = validate_closeout_shape(repo, spec)
+    context = validate_closeout_shape(repo, spec, selection=getattr(args, 'version_selection', None))
     context["require_release_notes"] = getattr(args, "require_release_notes", False)
+    if getattr(args, "require_release_notes", False):
+        args.material_inputs = dict(spec=spec, children=context["release_items"], closures=context["closures"])
+        context["material_inputs"] = args.material_inputs
     result = apply_closeout(repo, context)
 
     post_check, code = check_payload(repo, "closeout", scope, base=base)

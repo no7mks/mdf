@@ -129,6 +129,7 @@ def replacement_plan(
     *,
     rewrite_inside_sources: bool = True,
     rewrite_inside_filter: Callable[[Path], bool] | None = None,
+    link_edits=None,
 ) -> dict[Path, str]:
     replacements: dict[Path, str] = {}
     text_extensions = {".md", ".html", ".yaml", ".yml"}
@@ -195,6 +196,10 @@ def replacement_plan(
                 new_raw = rewrite_link_raw(raw, rewritten)
             if new_raw != raw:
                 edits.append((link_start, link_end, new_raw))
+                if link_edits is not None:
+                    link_edits.setdefault(relative(repo, path), []).append(dict(
+                        start=link_start, end=link_end, before=raw, after=new_raw, target=relative(repo, absolute),
+                        destination=relative(repo, destination)))
         if edits:
             chunks: list[str] = []
             cursor = 0

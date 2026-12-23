@@ -154,6 +154,11 @@ def review_segments(repo, left, head, data, fixed=None, *, proofs=None):
 
 def reviewed_gap(repo, left, head, data, *, proofs=None, frozen=None):
     fixed = frozen.get(KEY, []) if frozen is not None else None
-    found, covered = review_segments(repo, left, head, data, fixed, proofs=proofs)
-    material_gap(repo, left, head, data, proofs=proofs, reviewed=covered)
-    return {KEY: found} if found else {}
+    from .material_records import selected, binding
+    with selected(repo, data, frozen) as refs:
+        found, covered = review_segments(repo, left, head, data, fixed, proofs=proofs)
+        material_gap(repo, left, head, data, proofs=proofs, reviewed=covered)
+    result = {KEY: found} if found else {}
+    if refs:
+        result.update(binding(refs))
+    return result

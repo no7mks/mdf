@@ -12,7 +12,7 @@ from support_delivery import commit
 from support_github_flow import error_of
 from test_incremental_plan import started
 from test_review_recheck import finish, packet, pointer, read, record, reviewed, save, sha
-from test_review_recheck_blockers import chain_file
+from .test_review_recheck_blockers import chain_file
 
 
 def dispatch(exe, repo, full):
@@ -410,7 +410,7 @@ def test_hub_switch(python_exe, tmp_path, monkeypatch):
 
 def test_nested_pages_and_material_tail(python_exe, tmp_path):
     from test_review_recheck import answer, boundary
-    from test_review_recheck_blockers import _large_findings
+    from .test_review_recheck_blockers import _large_findings
     from support_review import adjudicate
     exe = python_exe
     repo, ledger, full = reviewed(exe, tmp_path)
@@ -464,7 +464,7 @@ def test_invalid_status_shape(bad):
 def test_merge_design_snapshot_and_tail(python_exe, tmp_path):
     from mdf_core.lifecycle.target_integration import state_path
     from test_review_recheck import prepare_materials, integrate
-    from test_review_recheck_blockers import advance_target
+    from .test_review_recheck_blockers import advance_target
     from test_review_integration import complete
     exe = python_exe
     repo, ledger, full, rule = with_rules(exe, tmp_path, ['design'], './.agents/design.md')

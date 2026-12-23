@@ -55,3 +55,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \
 - 已勾 checklist 不覆盖未完成的本轮记录；再次验收新增内容后才可继续，不退勾原 CR、verify、FA。
 - 远端再次前进时，在本步骤内重新同步与验收，再进入 consolidate。
 - catch-up 完成后允许 consolidate 产生已核验的材料提交。publish 继续核对远端同名分支是否有未纳入的提交。
+
+## 材料证据恢复
+
+主 Agent 在首次合回前沿原请求补封已提交的关闭或定版结果。Core 在写 merge_input 或首次冻结前核实原件。
+已冻结的 material_refs、material_proofs、原审查根与 Recheck 链只读。仍按实际计划的 base 和 head 审阅。
+不得移动左端、跨 merge 补证，或在尚未绑定时改签冻结记录。

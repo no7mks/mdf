@@ -118,10 +118,12 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     special = verify_recheck or purpose == 'verify_recheck'
     if special:
         from .rechecks import recheck_paths, stamp_plan
-        selected, rows = recheck_paths(repo, left, head, data, supplemental)
-        if len({r['path'] for r in rows}) < len(rows):
-            from .segments import container
-            return container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data)
+        from .material_records import selected as select_materials, binding
+        with select_materials(repo, data, bound_plan) as refs:
+            selected, rows = recheck_paths(repo, left, head, data, supplemental)
+            if len({r['path'] for r in rows}) < len(rows):
+                from .segments import container
+                return container(repo, left, head, rows, rules, previous, prior_plan, identity, parent_sha256, recovery, data, refs)
         force = True
     elif recovery:
         changed = changed_paths(repo, left, head)
@@ -170,8 +172,16 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
         plan['plan_sha256'] = digest(plan)
     if anchor and not (against or single or frozen or dirty) and (anchor.get('link') or evidence):
         from .rechecks import ordinary_tail
-        ordinary_tail(repo, checked, head, data, plan, covered)
+        from .material_records import selected as select_materials, binding
+        from mdf_core.lifecycle.delivery_state import digest
+        with select_materials(repo, data, bound_plan) as refs:
+            ordinary_tail(repo, checked, head, data, plan, covered)
+        if refs:
+            plan.pop('plan_sha256')
+            plan.update(binding(refs))
+            plan['plan_sha256'] = digest(plan)
     if special:
+        plan.update(binding(refs))
         stamp_plan(review['review_plan'], dict(left=left, head=head, parent_sha256=parent_sha256, rows=rows),
                    dict(identity=identity))
     return dict(**review, review_snapshot=snap, previous_report=previous, review_base=left, review_head=head,

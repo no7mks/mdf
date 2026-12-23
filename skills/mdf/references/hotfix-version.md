@@ -64,3 +64,9 @@ github-flow 在已有发布 tag 时从 `support/<major.minor>` 创建：
 - 发布和恢复读取固定源提交中的版本；不得因 master 或 tags 后续前进而重新计算。
 - slug 的发布记录按 start_commit 隔离；完成清理并移除保留 worktree 后，可再次 start 同一 slug。
   - 新交付不复用旧 PR 或版本；源分支删除后按最近一次 start 的固定起点恢复。
+
+### 主链提交后的恢复
+
+单独定版时 Core 在修改前固定 parent、版本、目标分支和可达 tag 原件。主 Agent 提交后执行
+`delivery seal-materials --repo <owner>`，中断时沿单亲历史核实原结果。已固定的版本不因 tag 前进而重选。
+无需先关闭 Bug 且未单独定版时，可在实际归档提交中一次确定版本。维护线沿用 support 基线。

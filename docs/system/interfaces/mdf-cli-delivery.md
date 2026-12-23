@@ -312,3 +312,10 @@ python3 skills/mdf/scripts/mdf.py integrate status --repo /path/to/repository
 `fast-lane classify --repo <repo> --policy-ref <目标> --head <候选> [--source <分支>]` 输出 tier 与实际依据。
 `start --slug <slug>` 建 worktree，`check` 运行相关 module 的检查，`finish [--message <提交说明>]` 验收并合入或提交 PR。
 `promote --work <描述>` 在原分支建立 adhoc 材料。各操作均接受 `--repo`。见[快车道](../../../skills/mdf/references/fast-lane.md)。
+
+## 提交后核对材料
+
+- `delivery resolve-version` 自动准备 slug 定版证明。交付 Bug 关闭使用[关闭原件](../../../skills/mdf/references/bug-close.md#主链交付的原件)。
+- `delivery seal-materials --repo <owner>` 在 clean 提交后核对实际 Git 变化，只发布尚未关联的准备件。
+  `--prepare-closed <id>` 仅用于同版本已关闭对象的记录追加，附 --delivery-record、--reproduction 和 --review。
+- 合回前补封只用原始成功结果。consolidate 按本次 strict 与提交树另行发布证明。两类记录不可互相补签。

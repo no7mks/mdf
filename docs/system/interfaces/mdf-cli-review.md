@@ -147,3 +147,10 @@ code-review against 要求 clean；fact audit against / `--scope branch` 比较�
 - github-flow 发布后，review-context 继续使用原 release 分支与其材料。
 - delivery_base 为已发布 final tag 的 commit，审查覆盖发布后在原分支完成的 target 集成增量。
 - incremental-integration、smart verify 和增量报告均在原工作分支执行与提交。
+
+## 本地交付材料
+
+- 正式 branch Fact 的两条命令共用 `--delivery-materials`。校验可重复传 `--material-basis`，见[交付取证](../../../skills/mdf/references/fact-audit-delivery.md#交付材料取证)。
+- Git common dir 下 `mdf/review-materials/<实例摘要>` 保存 originals、records、pending 和 index.json。
+  独立 against 与 quick 不发布证明。原件或索引缺失先恢复对应记录。
+- 合流首次冻结保存 material_refs、material_refs_sha256 和 material_proofs。重验从原件复核，不在合回后补写。

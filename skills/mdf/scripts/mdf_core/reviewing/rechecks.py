@@ -351,7 +351,9 @@ def replay_windows(repo, root, data):
     while True:
         saved = read_json(folder / 'plan.json')
         # 调用方已通过 verify_run 递归核实每层绑定。
-        window_rows(repo, saved['left'], saved['head'], data, saved['plan'].get('recovery', {}).get('paths', ()))
+        from .material_records import selected
+        with selected(repo, data, saved['plan']):
+            window_rows(repo, saved['left'], saved['head'], data, saved['plan'].get('recovery', {}).get('paths', ()))
         if not (folder / 'repair').exists():
             return
         folder = folder / 'repair'
@@ -374,7 +376,16 @@ def _merge_proofs(prior, extra):
     return rows
 
 
-def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
+def freeze_parent(repo, data, base, **options):
+    from .material_records import binding, verify_refs
+    parent = _freeze_parent(repo, data, base, **options)
+    parent.update(binding(parent.get('material_refs', [])))
+    if options.get('frozen_snapshot'):
+        verify_refs(repo, data, options['frozen_snapshot'])
+    return parent
+
+
+def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
     pred = predecessor(repo, data, base)
@@ -405,14 +416,15 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
                 require(chain['links'] == snap['review_rechecks']
                         and chain['links_sha256'] == snap['review_rechecks_sha256'], '合流父证据已变化或丢失')
             return dict(parent_sha256=snap['parent_sha256'], review_rechecks=snap['review_rechecks'],
-                        review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'], **({KEY: snap[KEY]} if KEY in snap else {}))
-        verify_parent(repo, Path(pred['last']), pred, base, data, proofs=frozen, frozen=frozen_snapshot, bindings=bindings)
-        if selected is not None:
-            selected.append(pred)
+                        review_rechecks_sha256=snap['review_rechecks_sha256'], material_proofs=snap['material_proofs'], material_refs=snap['material_refs'],
+                        **({KEY: snap[KEY]} if KEY in snap else {}))
         start = pred['verification']['checked_head']
         extra = proofs_for_range(repo, start, base, data, proofs=proofs)
         used = proofs if proofs is not None else _merge_proofs(snap['material_proofs'], extra)
         used = _merge_proofs(used, pred['verification'].get('material_proofs'))
+        verify_parent(repo, Path(pred['last']), pred, base, data, proofs=used, frozen=frozen_snapshot, bindings=bindings)
+        if selected is not None:
+            selected.append(pred)
         return dict(parent_sha256=snap['parent_sha256'], review_rechecks=[],
                     review_rechecks_sha256=digest([]), material_proofs=used, **bindings)
     pointer = instance_pointer(repo, data)
@@ -445,7 +457,7 @@ def check_frozen_parent(repo, data, snap, *, anchor=None):
         with Evaluation().reading(independent=True):
             verify_parent(repo, Path(anchor['last']), anchor, snap['base'], data, proofs=snap['material_proofs'], frozen=snap)
         require(False, '合流父证据已变化或丢失')
-    for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs', KEY):
+    for key in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs', 'material_refs', 'material_refs_sha256', KEY):
         require(snap.get(key) == current.get(key), '合流父证据已变化或丢失')
 
 

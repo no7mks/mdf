@@ -13,8 +13,8 @@ from mdf_core.reviewing.recovery_events import apply, replay
 from mdf_test_support import git, payload
 from support_delivery import commit
 from test_review_recheck import answer, finish, packet, read, record, save, sha
-from test_review_recovery import A, B, old_receipts, recover, repair_receipts, root, site, supplement
-from test_review_rule_history import files
+from .test_review_recovery import A, B, old_receipts, recover, repair_receipts, root, site, supplement
+from .test_review_rule_history import files
 
 
 def switch_bound_repair(exe, tmp_path, nested, monkeypatch=None):

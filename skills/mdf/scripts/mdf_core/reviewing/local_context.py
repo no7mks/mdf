@@ -268,6 +268,9 @@ def _prepare_layer(repo, root, request, context_file, saved, historical, origina
         if anchor:
             plan = ctx['review_plan']
             plan.pop('plan_sha256')
+            if plan.get('material_refs') and bindings.get('material_refs'):
+                from .material_records import binding as material_binding
+                bindings.update(material_binding(bindings['material_refs'] + plan['material_refs']))
             plan.update(bindings)
             if abandoned:
                 require(plan.get('rule_diffs') or plan.get('policy_diffs'), '转完整轮须实际审查规则变化')
@@ -815,6 +818,9 @@ def command_packet(args):
             # paths-file 也可只限定普通 against 的范围。带合流端点的计划不能降为普通请求。
             if data and request['frozen'] is not None and 'diff_range' in request['frozen']:
                 require(pending, '合流派发缺少活动尝试')
+            if data and not active and root.name == 'next' and not (root / 'plan.json').exists() and git_is_clean(repo):
+                from .material_pending import seal as seal_materials
+                seal_materials(repo, data)
             if locked and request['single'] and request['against'] and not pending:
                 from .extensions import resume_request
                 request = resume_request(root, request, sha(repo, 'HEAD'))

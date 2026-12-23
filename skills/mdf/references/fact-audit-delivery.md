@@ -47,3 +47,17 @@ PR Prepare 在候选材料提交和必要 squash 完成后、push 前执行。
 
 - 首次 push、更新 source、会话恢复和 squash_required 重试均适用。
 - CI 独立审阅同一候选；不得把本地 Markdown 摘要当作 CI 自动通过凭据。
+
+## 交付材料取证
+
+有账本的主链 Fact Update 在 clean owner 上给 branch audit 和 report-check 都附加 `--delivery-materials`。
+保持原 base，记录实际 against、输入摘要和审阅结果。独立审阅、quick、paths 和合流 against 保持各自原入口。
+
+- 复用本轮处置原件。主 Agent 在 report-check 上按路径重复传 `--material-basis <仓外 JSON 文件>`。
+  每份含 path、role、source、evidence，依次说明路径、职责、原问题或入口要求、实际改动依据。
+  README.md 用 user，PROJECT.md 用 project，docs/README.md 用 routing。仅核准本次所需的入口变化。
+- 结构修复才可用 structure。source 填原 finding ID，round_sha256 引用原轮摘要，另列 target 架构页、constraint 原约束和 link 替换链接。
+  同一提交把原文字移到架构页，只在 ADR 原位留链接。保留历史、决策和理由，不按实现改写 ADR。
+- 每笔提交后按同一 base 复核。中间 changes_requested 留作依据，最终完整 pass 后才可使用相应证明。
+  无新增入口义务不增加审阅。原 paths 未覆盖所需范围时，已有正式同范围原件优先，否则合回前补正式 branch 复核。
+- 复用已验原件，不从最后一轮净差推断中间通过。丢响应重传原请求。缺原件先恢复，不在合回后补签。
