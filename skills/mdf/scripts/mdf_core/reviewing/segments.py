@@ -1,5 +1,6 @@
 """Verify 连续修复。容器固定全窗，逐段从同一父链重建单人增量。"""
 from hashlib import sha256
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from mdf_core.hub.envelope import review_overhead, snapshot
