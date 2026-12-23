@@ -7,7 +7,7 @@ from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.objectives import design_item, mark, parse_fragment, parse_items, start_steps, unambiguous, unique
 
 
-@pytest.mark.parametrize("bullet,state,note", product("-*", " xX", ("", " \t（由 `$mdf code-review` 自勾；报告见 code-review.md）")))
+@pytest.mark.parametrize("bullet,state,note", tuple(product("-*", " xX", ("", " \t（由 `$mdf code-review` 自勾；报告见 code-review.md）"))))
 def test_exact_positions_with_crlf(bullet, state, note):
     line = f"{bullet}\t [{state}]\t code-review{note}\t \r\n"
     before = line + "<!--\r\n## 步骤\r\n-->\r\n## 步骤 \t\r\n### 小节\r\n"
