@@ -207,12 +207,16 @@ def test_design_history(python_exe, tmp_path, via):
         source = Path(read(statement)['audit'])
         original = source.read_bytes()
         save(source, dict(read(source), mode='quick', semantic_review=False))
-        with pytest.raises(MDFError):
+        with pytest.raises(MDFError, match='提供原 fact-audit --against'):
             freeze_parent(repo, data, sha(repo))
         source.write_bytes(original)
         binding = freeze_parent(repo, data, sha(repo))
-    assert binding['design_rule_reviews'][0]['head'] == right
-    snap = dict(base=sha(repo), **freeze_parent(repo, data, sha(repo)))
+    review, = binding['design_rule_reviews']
+    assert review['left'] == left and review['head'] == right
+    assert review['paths'] == ['.agents/rules/design.md']
+    # freeze 直接复查首次成功冻结的快照，其他入口须另取合流父证据。
+    base = sha(repo)
+    snap = dict(base=base, **(binding if via == 'freeze' else freeze_parent(repo, data, base)))
     check_frozen_parent(repo, data, snap)
     original = read(statement)
     save(statement, dict(original, decision='unknown'))
