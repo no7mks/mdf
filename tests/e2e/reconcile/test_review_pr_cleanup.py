@@ -41,7 +41,7 @@ def test_pr_cleanup_resumes_when_source_deletion_interrupts(python_exe, tmp_path
     assert not work.exists()
 
 
-def support_sync_pr(python_exe, tmp_path, monkeypatch):
+def support_sync_pr(python_exe, tmp_path, monkeypatch, *, direct=False):
     repo = repository(tmp_path, pr=True, remote=True)
     git(repo, "branch", "support/1.2", "v1.2.0")
     git(repo, "push", "origin", "support/1.2")
@@ -58,8 +58,37 @@ def support_sync_pr(python_exe, tmp_path, monkeypatch):
     payload(apply(python_exe, repo, spec, "1.2.1"))
     evidence = tmp_path / "evidence.json"
     evidence.write_text(json.dumps(proof(repo)))
-    payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))
+    if direct:
+        prepare_sync_pull(repo, platform)
+    else:
+        payload(call(python_exe, repo, "finish", "--yolo", "--evidence-file", str(evidence)))
     return repo, platform, evidence
+
+
+def prepare_sync_pull(repo, platform):
+    from mdf_core.lifecycle.publish import require_support_merge
+    from mdf_core.lifecycle.pull_finish import finish_lock, remote_source_head
+    from mdf_core.reconciliation.context import state_path
+    from mdf_core.reconciliation.finish import publish_candidate
+    from mdf_core.workspace.changelog_sync import prepare as prepare_sync, trunk_policy
+
+    with finish_lock(repo):
+        plan = json.loads(state_path(repo).read_text())
+        source, target = plan["source"], plan["release_line"]
+        head = git(repo, "rev-parse", "HEAD").stdout.strip()
+        assert head == plan["record_head"] and remote_source_head(repo, source) is None
+        git(repo, "switch", target)
+        git(repo, "merge", "--no-ff", "--no-edit", source)
+        merged = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "push", "origin", target)
+        git(repo, "switch", source)
+        require_support_merge(repo, dict(target=target, head=head, merge_commit=merged))
+        state = dict(merge_commit=merged, delete_remote_source=False, source_push_expected=None)
+        publish_candidate(repo, plan, state, merged)
+        sync = prepare_sync(repo, source, plan["version"], state, trunk_policy(repo))
+        assert sync["next_intent"] == "pr"
+        git(repo, "push", "origin", sync["source"])
+        platform.create(sync["source"], sync["target"], "同步发布记录", "")
 
 
 @pytest.mark.parametrize("site", ["retained", "removed", "recreated"])
@@ -67,7 +96,7 @@ def test_support_sync_after_separate_pm_cleanup(python_exe, tmp_path, monkeypatc
     from mdf_core.reconciliation.context import state_path
     from mdf_core.workspace.gitutil import sibling_worktree
     from mdf_core.workspace.changelog_sync import state_path as sync_path
-    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch)
+    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch, direct=site == "recreated")
     merged = platform.merge(1, tmp_path)
     pull = platform.get(1)
     source = pull["source"]
@@ -117,7 +146,7 @@ def test_support_sync_cleanup_journal_resumes_before_hotfix_closeout(python_exe,
     from mdf_core.foundation.errors import MDFError
     from mdf_core.reconciliation.context import state_path
     from support_delivery import commit
-    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch)
+    repo, platform, evidence = support_sync_pr(python_exe, tmp_path, monkeypatch, direct=advance_trunk)
     if advance_trunk:
         peer = tmp_path / "peer"
         git(tmp_path, "clone", str(tmp_path / "origin.git"), str(peer))
