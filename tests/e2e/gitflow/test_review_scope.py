@@ -6,7 +6,7 @@ import pytest
 
 from mdf_test_support import git, mdf, payload, write_work_objectives
 from support_delivery import commit, local_repo
-from test_ci_review import commit_review_context, ready_context, passing
+from test_ci_review import commit_review_context, passing
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.context import context
 from mdf_core.reviewing.report import validate
@@ -175,8 +175,8 @@ def test_review_excludes_unowned_and_ignored_changes(python_exe, tmp_path, expli
 
 @pytest.mark.parametrize('explicit', [False, True])
 @pytest.mark.parametrize('owners', ['outside', 'one', 'all'])
-def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_path, monkeypatch, explicit, owners):
-    _, work, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_path, explicit, owners):
+    work, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     modules = work / '.mdf/modules.yaml'
     module = modules.read_text().split('  default:\n', 1)[1]
     ignored = module.replace('    ignore: []',
@@ -195,8 +195,11 @@ def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_pat
     assert ctx['rules']['modules'] == config and 'scope' not in ctx['rules']
     modules.write_text(config + '\nbudgets:\n  quick: 60\n')
     if explicit:
-        with pytest.raises(MDFError, match='clean|dirty_worktree'):
+        with pytest.raises(MDFError, match='clean|dirty_worktree') as error:
             context(work, against=initial['policy_ref'])
+        assert error.value.code == 'dirty_worktree'
+        assert modules.read_text() == config + '\nbudgets:\n  quick: 60\n'
+        assert git(work, 'rev-parse', 'HEAD').stdout.strip() == head
         commit(work)
         repeated = context(work, against=initial['policy_ref'])
         assert repeated['paths'] == ctx['paths']
@@ -210,8 +213,8 @@ def test_review_uses_source_ownership_and_overlapping_ignore(python_exe, tmp_pat
 
 
 @pytest.mark.parametrize('explicit', [False, True])
-def test_review_excludes_documents_in_broad_sourceset(python_exe, tmp_path, monkeypatch, explicit):
-    _, work, initial = ready_context(python_exe, tmp_path, monkeypatch)
+def test_review_excludes_documents_in_broad_sourceset(python_exe, tmp_path, explicit):
+    work, initial = feature_context(python_exe, tmp_path, local_repo(tmp_path))
     modules = work / '.mdf/modules.yaml'
     modules.write_text(modules.read_text().replace('"src/**"', '"**"'))
     doc = work / 'docs/system/interfaces/api.md'
