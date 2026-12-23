@@ -192,3 +192,109 @@ def test_bug_close_reads_reproduction_case(python_exe, tmp_path, status):
         assert answer.returncode and bug.read_bytes() == before
     else:
         assert payload(answer)['status'] == 'closed'
+
+
+def test_partial_original_never_becomes_visible(tmp_path, monkeypatch):
+    import os
+    from mdf_core.reviewing.material_records import store
+    raw = b'original content'
+    seen = []
+
+    def interrupt(src, dest):
+        seen.append(Path(dest))
+        assert Path(src).read_bytes() == raw
+        raise OSError('发布前中断')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'link', interrupt)
+        with pytest.raises(OSError):
+            store(tmp_path, 'report', raw)
+    assert not seen[0].exists()
+    ref = store(tmp_path, 'report', raw)
+    stamp = seen[0].stat().st_mtime_ns
+    assert store(tmp_path, 'report', raw) == ref and seen[0].stat().st_mtime_ns == stamp
+    seen[0].write_bytes(b'bad')
+    with pytest.raises(MDFError):
+        store(tmp_path, 'report', raw)
+
+
+def test_manifest_cannot_also_drive_suite(tmp_path):
+    from support_delivery import local_repo
+    from mdf_core.lifecycle.archive_proof import safe_paths
+    from mdf_core.reviewing.git_evidence import changes
+    repo = local_repo(tmp_path)
+    modules = repo / '.mdf/modules.yaml'
+    modules.write_text(modules.read_text().replace('    ignore: []', '    ignore: []\n    extra_inputs: [".mdf/manifest.yaml"]'))
+    commit(repo)
+    base = sha(repo)
+    manifest = repo / '.mdf/manifest.yaml'
+    manifest.write_text(manifest.read_text().replace('1.2.0', '1.3.0'))
+    commit(repo)
+    head = sha(repo)
+    with pytest.raises(MDFError, match='兼任'):
+        safe_paths(repo, base, head, changes(repo, {head})[head])
+
+
+def test_adr_structural_link_only(tmp_path):
+    from support_delivery import local_repo
+    from mdf_core.reviewing.fact_materials import structural_rewrite
+    repo = local_repo(tmp_path)
+    name = 'docs/context/adr/adr-0001.md'
+    target = 'docs/system/architecture/current.md'
+    constraint = '调用必须先完成校验。'
+    link = '[架构](../../system/architecture/current.md)'
+    adr = repo / name
+    adr.parent.mkdir(parents=True, exist_ok=True)
+    adr.write_text('# 决策\n\n保留历史。\n\n' + constraint + '\n')
+    commit(repo)
+    left = sha(repo)
+    with (repo / target).open('a') as stream:
+        stream.write('\n' + constraint + '\n')
+    adr.write_text(adr.read_text().replace(constraint, link))
+    commit(repo)
+    basis = dict(target=target, constraint=constraint, link=link)
+    structural_rewrite(repo, name, left, sha(repo), basis)
+    adr.write_text(adr.read_text().replace(link, link + '替换原决策。'))
+    commit(repo)
+    with pytest.raises(MDFError):
+        structural_rewrite(repo, name, left, sha(repo), dict(basis, link=link + '替换原决策。'))
+
+
+@pytest.mark.parametrize('stop_at', ['round', 'index'])
+def test_fact_publication_resumes_without_second_clear(python_exe, tmp_path, monkeypatch, stop_at):
+    from mdf_core.reviewing import fact_materials
+    from mdf_core.workspace import clear_commits
+    exe = python_exe
+    repo, _, _ = reviewed(exe, tmp_path)
+    base = sha(repo)
+    (repo / 'README.md').write_text('# 入口\n\n[文档](docs/README.md)\n')
+    commit(repo)
+    root = directory(repo, locate(repo)[1])
+    immutable = fact_materials.immutable
+    calls = []
+    update = clear_commits.record
+
+    def count(*args, **kwargs):
+        calls.append(args)
+        return update(*args, **kwargs)
+
+    def stop(path, body):
+        if 'previous_round_sha256' in body:
+            raise OSError('单轮发布前中断')
+        return immutable(path, body)
+
+    def stop_publish(*args):
+        raise OSError('索引发布前中断')
+
+    monkeypatch.setattr(clear_commits, 'record', count)
+    with monkeypatch.context() as patch:
+        patch.setattr(fact_materials, 'immutable' if stop_at == 'round' else 'publish', stop if stop_at == 'round' else stop_publish)
+        with pytest.raises(AssertionError):
+            fact_approval(exe, repo, tmp_path, base, 'README.md', 'user')
+    assert not (root / 'index.json').exists()
+    before = len(calls)
+    args = ('fact-audit-report-check', '--repo', str(repo), '--delivery-materials', '--context-file', str(tmp_path / 'ctx.json'),
+            '--report-file', str(tmp_path / 'report.json'), '--material-basis', str(tmp_path / 'basis.json'))
+    receipt = payload(mdf(exe, *args))
+    assert payload(mdf(exe, *args)) == receipt and len(calls) == before
+    assert len(read(root / 'index.json')['entries']) == 1
