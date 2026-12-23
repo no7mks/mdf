@@ -14,11 +14,9 @@ _TITLE = re.compile(r"## 步骤[ \t]*")
 def _visible(text):
     fence = None
     comment = False
-    offset = 0
-    for number, raw in enumerate(text.splitlines(keepends=True), 1):
-        start = offset
-        offset += len(raw)
-        line = raw.removesuffix("\n").removesuffix("\r")
+    for number, row in enumerate(re.finditer(r"[^\n]*(?:\n|$)", text), 1):
+        start, offset = row.span()
+        line = row[0].removesuffix("\n").removesuffix("\r")
         if fence:
             if fence.fullmatch(line):
                 fence = None
@@ -103,17 +101,21 @@ def design_item(items):
     return unique(items, "design", code="missing_design_item")
 
 
+def verify_item(items):
+    matches = [item for item in items if item["name"] in VERIFY]
+    if len(matches) > 1:
+        _fail("Verify 步骤重复：" + "、".join(i["name"] for i in matches), [i["line"] for i in matches])
+    return matches[0] if matches else None
+
+
 def unambiguous(items):
+    verify_item(items)
     seen = set()
     for item in items:
         name = item["name"]
-        key = None if name in VERIFY else name
-        if key in seen:
-            if key is None:
-                matches = [i for i in items if i["name"] in VERIFY]
-                _fail("Verify 步骤重复：" + "、".join(i["name"] for i in matches), [i["line"] for i in matches])
+        if name in seen:
             unique(items, name)
-        seen.add(key)
+        seen.add(name)
     return items
 
 
@@ -165,7 +167,7 @@ def write_change(path, original, desired):
 
 
 def check_commit(repo, relative, desired):
-    if git_text(repo, f"HEAD:{relative}") != desired:
+    if git_text(repo, f"HEAD:{relative}") != desired or read_text(repo / relative) != desired:
         _fail("清单提交与预期不符")
 
 

@@ -2,7 +2,7 @@
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import git, read_json, safe
 from mdf_core.lifecycle.objectives import (
-    VERIFY, check_commit, design_item, git_text, mark, parse_items, read_text, unambiguous, write_change,
+    VERIFY, check_commit, design_item, git_text, mark, parse_items, read_text, unambiguous, verify_item, write_change,
 )
 from mdf_core.workspace.merge_policy import sha
 
@@ -209,8 +209,8 @@ def complete_stage(repo, root, data, stage):
         raise MDFError(f"{stage} 不是纯证据可判定的阶段，仅支持 {', '.join(AUTO)}", code="invalid_stage")
     path, text = _objectives(repo, root)
     rel = path.relative_to(repo).as_posix()
-    items = unambiguous(parse_items(text))
-    item = next((i for i in items if i["name"] in VERIFY), None)
+    items = parse_items(text)
+    item = verify_item(items)
     if item is None:
         raise MDFError(f"objectives 中没有 {stage} 步骤", code="invalid_stage")
     found, reason = evidence(repo, root, data, item, stage)
@@ -218,7 +218,7 @@ def complete_stage(repo, root, data, stage):
         raise MDFError(reason[0], code="stage_evidence_missing", details=reason[1])
     if _already_done(repo, rel, text, item, stage):
         return {"stage": stage, "completed": True, "already_completed": True, "commit": sha(repo, "HEAD")}
-    earlier = [i["name"] for i in items[:items.index(item)] if not i["checked"]]
+    earlier = [i["name"] for i in unambiguous(items[:items.index(item)]) if not i["checked"]]
     if earlier:
         raise MDFError(f"{stage} 前置未完成: {', '.join(earlier)}", code="stage_prerequisite",
                        details={"stage": stage, "pending": earlier})
@@ -230,8 +230,7 @@ def complete_stage(repo, root, data, stage):
     desired = mark(text, item)
     if git(repo, "status", "--porcelain", "--", rel).stdout.strip():
         original = git_text(repo, f"HEAD:{rel}")
-        prior = unambiguous(parse_items(original))
-        target = next((i for i in prior if i["name"] == item["name"]), None)
+        target = verify_item(parse_items(original))
         if (not target or not item["checked"] or (mark(original, target) != text and mark(text, item, False) != original)
                 or git(repo, "diff", "--summary", "HEAD", "--", rel).stdout.strip()
                 or git_text(repo, f":{rel}") not in (original, desired)):
