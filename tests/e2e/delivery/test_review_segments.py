@@ -304,3 +304,63 @@ def test_failed_run_cannot_be_relabelled(python_exe, tmp_path):
     from support_github_flow import error_of
     assert refused.returncode and error_of(refused)['details']['reason'] == 'failed_run'
     assert not root.exists()
+
+
+def test_incremental_recheck_keeps_failed_log_and_requires_case_coverage(python_exe, tmp_path):
+    from copy import deepcopy
+    from mdf_core.execution.verify_history import contradicts_failure
+    from mdf_core.execution.verify_run import run_verify_command
+    from mdf_core.reviewing.attempt import identity
+
+    exe = python_exe
+    _, repo, ledger = started(exe, tmp_path)
+    modules = repo / '.mdf/modules.yaml'
+    runner = f"'{exe}' -B -m pytest -p no:cacheprovider --junitxml=$MDF_REPORT_DIR/r.xml tests/test_version.py"
+    modules.write_text(modules.read_text().replace("echo '<testsuite><testcase/></testsuite>' > $MDF_REPORT_DIR/r.xml", runner, 2))
+    (repo / 'tests').mkdir(exist_ok=True)
+    (repo / 'tests/test_version.py').write_text(
+        'from src.own import version\n\n'
+        'def test_failed():\n    assert version() == 2\n\n'
+        'def test_affected():\n    assert version() > 0\n\n'
+        'def test_constant():\n    assert 1 + 1 == 2\n')
+    source = repo / 'src/own.py'
+    source.write_text('def version():\n    return 1\n')
+    commit(repo)
+    root = complete_root(exe, repo, tmp_path)
+    left = sha(repo)
+    assert mdf(exe, 'verify', '--repo', str(repo), '--scope', 'branch').returncode == 1
+    path = ledger / 'verification-report.json'
+    report = read(path)
+    delivery = identity(repo, read(ledger / 'delivery.json'))
+    failed = [item for item in report['results'] if not item['passed']]
+    assert {item['id'] for item in failed} == {'quick:default', 'smoke:default'}
+    logs = {repo / item['log'] / 'r.xml' for item in failed}
+    originals = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in logs}
+    for item in failed:
+        assert item['details']['exit_code'] == 1 and item['report']['failed'] == 1 and item['report']['passed'] == 2
+    source.write_text('def version():\n    return 2\n')
+    commit(repo)
+    # 两套请求选题相同。每次只跑一个受影响 test，共用两份独立结果，未受影响项复用首轮。
+    runs = [run_verify_command(repo, runner + '::' + name, entry='quick', junit=True) for name in ('test_failed', 'test_affected')]
+    assert all(run['exit_code'] == 0 and run['report']['tests'] == 1 for run in runs)
+    report['all_passed'] = True
+    for item in failed:
+        snapshot = deepcopy(item)
+        reused = dict(case='tests/test_version.py::test_constant', report=item['log'], reason='常量断言不依赖 version')
+        item.update(passed=True, incremental=dict(original=snapshot, runs=runs, reused=[reused], reason='失败项与同实现消费方'))
+    for missing in ([], runs[:1], runs[1:]):
+        incomplete = deepcopy(report)
+        next(item for item in incomplete['results'] if item['id'] == 'quick:default')['incremental']['runs'] = missing
+        assert contradicts_failure(repo, delivery, incomplete)
+    forged = deepcopy(report)
+    next(item for item in forged['results'] if item['id'] == 'quick:default')['incremental']['original']['passed'] = True
+    assert contradicts_failure(repo, delivery, forged)
+    save(path, report)
+    commit(repo)
+    first = dispatch(exe, repo, root, left)
+    assert dispatch(exe, repo, root, left) == first
+    finish(exe, repo, root)
+    accepted = payload(packet(exe, repo, root, '--stage', 'recheck'))['result']
+    assert accepted['valid'] and payload(packet(exe, repo, root, '--stage', 'recheck'))['result'] == accepted
+    assert read(path) == report
+    assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in logs} == originals
