@@ -133,7 +133,9 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
 - 用 `git --literal-pathspecs diff --no-renames --name-status -z <base> <H1> --` 核净差，另查每个提交与双亲。
   - 随本轮记录 base、H1、目标、路径、提交、两端 mode 与 blob 或缺席证明、patch 位置、未入组原因、影响页和结论。
   - 独立证据留在调用方。禁止篡改 context、指纹或四组。缺证记 incomplete，实质问题记 finding。
-  - 无法还原、越界或 symlink、gitlink 无法证明普通文件身份时停止。经核实的抵消和排除允许完成。
+  - 嵌套合流带入的基线前 symlink 若两端 mode 和 blob 相同，且本轮无普通提交或合流解决触及，保留逐文件审查和 Fact 对账。
+    禁止跟随链接或传给 paths。取得计划不代表已通过验收。
+  - 无法还原、越界或 symlink、gitlink 无法证明普通文件身份时停止依赖该路径的验收。经核实的抵消和排除允许完成。
 - H2 可等于 H1。否则核祖先关系、逐提交唯一 parent、类型、归属与实际 patch，只接受本轮报告和已证明的增量收敛材料。
   - 夹带实现、规则、事实、contract、测试、配置或 lock 即使撤销也回原 base 重验。禁止在新树重放旧报告。
   - 分别核原绑定和最新头。Complete 不自动校验 Fact 回执，通过上述核对后才提交完成请求。

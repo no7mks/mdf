@@ -168,17 +168,18 @@ def verify_scope(repo, config, local, upstream, branch, rules):
                 paths=sorted(paths), depends_on_declared=declared, reasons=reasons)
 
 
-def current_files(repo, head, paths):
+def current_files(repo, base, head, paths, merges):
     """按 literal 路径分批核实文件及父目录，区分历史缺席和异常对象。"""
-    from mdf_core.reviewing.git_evidence import batch
+    from mdf_core.reviewing.git_evidence import batch, reachable
 
-    names = set(paths)
+    parents = set()
     for path in paths:
         item = PurePosixPath(path)
         if item.is_absolute() or not item.parts or item.as_posix() != path or any(part.lower() in {"..", ".git"} for part in item.parts):
             raise MDFError(f"非法增量路径：{path}", code="audit.scope_path")
-        names.update(str(parent) for parent in item.parents if parent.parts)
-    entries = {}
+        parents.update(str(parent) for parent in item.parents if parent.parts)
+    names = paths | parents
+    entries, links = {}, set()
     ordered = sorted(names)
     for start in range(0, len(ordered), 128):
         rows = _lines(repo, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", head, "--", *ordered[start:start + 128])
@@ -187,7 +188,9 @@ def current_files(repo, head, paths):
             mode, kind, oid = meta.split()
             if path not in names or (mode == "040000" and kind == "tree"):
                 continue
-            if mode not in {"100644", "100755"} or kind != "blob":
+            if mode == "120000" and kind == "blob" and path not in parents:
+                links.add(path)
+            elif mode not in {"100644", "100755"} or kind != "blob":
                 raise MDFError(f"{head}:{path} 不是普通文件或目录", code="audit.scope_path")
             if path in paths:
                 entries[path] = oid
@@ -198,10 +201,18 @@ def current_files(repo, head, paths):
         for path, oid in entries.items():
             if f"{oid} blob" not in verified:
                 raise MDFError(f"{head}:{path} 无法核对文件对象 {oid}", code="audit.scope_path")
-    return entries
+    if links:
+        # 嵌套 merge 的 incoming 可含 base 已有的提交。仅历史触及的链接仍留在审查与 Fact 原集合。
+        touched = surface(repo, reachable(repo, "--no-merges", head, "^" + base))
+        for path in sorted(links):
+            before = _lines(repo, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", base, "--", path)
+            if (before != [f"120000 blob {entries[path]}\t{path}"] or path in touched
+                    or any(not m["resolution_known"] or path in m["resolution_paths"] for m in merges)):
+                raise MDFError(f"{head}:{path} 无法证明 symlink 仅在基线前触及", code="audit.scope_path")
+    return entries.keys() - links
 
 
-def path_inputs(repo, head, manifest, config, implementation, facts):
+def path_inputs(repo, base, head, manifest, config, fact, merges):
     """只投影固定树中能给 paths 的普通文件，原始列表仍用于历史对账。"""
     from mdf_core.foundation.constants import FACT_ROOTS
     from mdf_core.inspection.code_size import is_source
@@ -211,14 +222,15 @@ def path_inputs(repo, head, manifest, config, implementation, facts):
             not isinstance(r, str) or not r.strip() or PurePosixPath(r).is_absolute() or ".." in PurePosixPath(r).parts for r in roots):
         raise MDFError(f"{head} 的 implementation_roots 非法", code="invalid_manifest")
     roots = {PurePosixPath(r) for r in roots}
-    entries = current_files(repo, head, set(implementation) | set(facts))
+    implementation, facts = set(fact["implementation"]), set(fact["facts"])
+    files = current_files(repo, base, head, implementation | facts, merges)
 
     def applicable(name):
         path = PurePosixPath(name)
         return roots.intersection(path.parents) or is_source(path) or config.fact_owns(name)
 
-    return dict(implementation=sorted(p for p in set(implementation) & entries.keys() if applicable(p)),
-                documents=sorted(p for p in set(facts) & entries.keys() if p.endswith(".md")
+    return dict(implementation=sorted(p for p in implementation & files if applicable(p)),
+                documents=sorted(p for p in facts & files if p.endswith(".md")
                                  and any(p.startswith(root + "/") for root in FACT_ROOTS)))
 
 
@@ -276,7 +288,7 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     fact = {"action": action, "implementation": implementation, "facts": facts,
             "conflicting_facts": conflicting_facts, "rules_changed": fact_rules}
     if not fact_rules and action != "skip":
-        fact["path_inputs"] = path_inputs(repo, head, manifest, config, implementation, facts)
+        fact["path_inputs"] = path_inputs(repo, base, head, manifest, config, fact, merges)
     if action == "audit" and fact_rules:
         fact["audit_argv"] = ["fact-audit", "--repo", ".", "--against", base]
     return {"base": base, "head": head, "target_refs": refs, "merges": merges, "own_commits": own,

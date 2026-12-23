@@ -348,3 +348,14 @@ def test_fixed_tree_projection_preserves_dual_roles_and_rejects_links(python_exe
     commit(work)
     failed = mdf(python_exe, "incremental-integration-plan", "--repo", str(work), "--base", base)
     assert failed.returncode and "src/value.dat" in failed.stderr and "audit.scope_path" in failed.stderr
+
+    # 两端 mode 和 blob 相同仍须拒绝本轮内改动又撤销的链接。
+    left = git(work, "rev-parse", "HEAD").stdout.strip()
+    link = work / "src/value.dat"
+    link.unlink()
+    link.symlink_to("../helper.sh")
+    commit(work)
+    git(work, "revert", "--no-edit", "HEAD")
+    assert git(work, "ls-tree", left, "--", "src/value.dat").stdout == git(work, "ls-tree", "HEAD", "--", "src/value.dat").stdout
+    restored = mdf(python_exe, "incremental-integration-plan", "--repo", str(work), "--base", left)
+    assert restored.returncode and "src/value.dat" in restored.stderr and "audit.scope_path" in restored.stderr
