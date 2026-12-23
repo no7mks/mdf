@@ -68,7 +68,6 @@ def gate(repo, ctx, report, args):
 
 
 def complete(repo, pending, context, output):
-    from .fact_report import validate_fact_report
     data, root, path, audit, basis = pending
     require(scene(repo, context)[0] == data, '交付现场漂移')
     series = safe(root / 'fact' / (audit['requested_base'] + '.json'))
@@ -101,11 +100,8 @@ def complete(repo, pending, context, output):
                 cursor = checked
         findings = set()
         for round_ref, current in rounds:
-            ctx = json.loads(original(root, current['context']))
-            old = json.loads(original(root, current['report']))
-            result = validate_fact_report(ctx, old)
-            require(result['decision'] in ('changes_requested', 'pass') and tree_digest(repo, current['head']) == ctx['worktree_sha256']
-                    and current['tree'] == tree(repo, current['head']), '历史 Fact 树或结论漂移')
+            ctx, old = verify_round(repo, root, current)
+            require(current['decision'] in ('changes_requested', 'pass'), '历史 Fact 缺少完整结论')
             originals.extend([round_ref, *(current[k] for k in ('audit', 'context', 'report', 'receipt')), *current['basis']])
             reasons = {}
             for source in current['basis']:
@@ -120,21 +116,74 @@ def complete(repo, pending, context, output):
                 reasons[name] = source
             findings.update(f['id'] for f in old['findings'])
             if ancestor(repo, cursor, current['head']):
+                seen = set()
                 for tip, base in commits_between(repo, cursor, current['head']):
                     selected = reasons.keys() & changes(repo, {tip})[tip].keys()
                     if not selected:
                         continue
+                    require(not seen.intersection(selected), '同一入口多个版本需要逐次原审阅依据')
+                    seen.update(selected)
                     require(ancestor(repo, ctx['against'], base), 'Fact 实际 against 未覆盖该提交')
                     part = step(repo, base, tip, dict.fromkeys(selected, 'fact'))
                     for change in part['rows']:
                         name = change['path']
                         if name in selected:
                             require(change['new_mode'] == '100644', '入口必须存在')
+                            if name.startswith('docs/context/adr/'):
+                                structural_rewrite(repo, name, base, tip, json.loads(original(root, reasons[name])))
                             covered.append(dict(commit=tip, path=name, basis_ref=reasons[name], review_ref=round_ref, diff_sha256=change['diff_sha256']))
                     steps.append(part)
                 cursor = current['head']
         if steps:
             payload = dict(requested_base=audit['requested_base'], round_refs=[r for r, _ in rounds], final_round_sha256=ref['sha256'], coverage=covered)
-            publish(repo, data, [record(repo, data, 'fact', steps, originals, payload)])
+            from .material_records import refs_for
+            published = {entry['head'] for entry in refs_for(repo, data, [s['head'] for s in steps]) if entry['kind'] == 'fact'}
+            steps = [s for s in steps if s['head'] not in published]
+            if steps:
+                publish(repo, data, [record(repo, data, 'fact', steps, originals, payload)])
     immutable(path, row)
     write_json(series, dict(rounds=[*refs, ref]))
+
+
+def structural_rewrite(repo, path, base, tip, basis):
+    """只允许原结构问题点名的文字移到架构页并在 ADR 原位留链接。"""
+    from mdf_core.lifecycle.archive_proof import content
+    from .git_evidence import changes
+    from posixpath import dirname, relpath
+    target = basis.get('target', '')
+    moved, link = basis.get('constraint'), basis.get('link')
+    require(target.startswith('docs/system/architecture/') and target in changes(repo, {tip})[tip] and target.endswith('.md')
+            and isinstance(moved, str) and moved.strip() and isinstance(link, str)
+            and ('](' + relpath(target, dirname(path)) + ')') in link, '缺少结构修复的原约束、目标或替换链接')
+    before = content(repo, base, path).decode()
+    after = content(repo, tip, path).decode()
+    require(before.count(moved) == 1 and before.replace(moved, link, 1) == after
+            and moved in content(repo, tip, target).decode(), 'ADR 必须只替换已迁入架构页的约束，保留其他决策字节')
+
+
+def verify_round(repo, root, row):
+    from .fact_report import validate_fact_report
+    ctx, audit, report, receipt = [json.loads(original(root, row[k])) for k in ('context', 'audit', 'report', 'receipt')]
+    checked = validate_fact_report(ctx, report)
+    require(audit['ok'] and audit['semantic_review'] and not audit['skip_audit'] and audit['result'] == ctx
+            and receipt['ok'] and receipt['report'] == report and all(receipt['result'].get(k) == v for k, v in checked.items())
+            and row['head'] == ctx['clear_state']['head'] and row['tree'] == tree(repo, row['head'])
+            and tree_digest(repo, row['head']) == ctx['worktree_sha256'] and row['decision'] == checked['decision']
+            and all(ctx[k] == row[k] for k in ('against', 'context_sha256', 'rules_sha256', 'worktree_sha256', 'input_identity')),
+            'Fact 历史轮次原件不符')
+    return ctx, report
+
+
+def replay(repo, root, body):
+    previous = None
+    payload = body['payload']
+    for ref in payload['round_refs']:
+        row = json.loads(original(root, ref))
+        require(row['identity'] == body['identity'] and row['requested_base'] == payload['requested_base']
+                and row['previous_round_sha256'] == previous, 'Fact 历史轮次断链')
+        verify_round(repo, root, row)
+        folder = root / 'fact' / row['head'] / row['context_sha256']
+        require(read_json(safe(folder / (digest(json.loads(original(root, row['report']))) + '.json'))) == row,
+                'Fact 历史回执已变化')
+        previous = ref['sha256']
+    require(previous == payload['final_round_sha256'] and row['decision'] == 'pass', '缺少最终 Fact 通过回执')

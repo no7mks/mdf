@@ -90,6 +90,7 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
                 '合流父证据缺失')
         parent_fields = {k: old[k] for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')}
         for key in ('material_refs', 'material_refs_sha256'):
+            require(key in old, '合流材料引用缺失')
             parent_fields[key] = old[key]
         if 'design_rule_reviews' in old:
             parent_fields['design_rule_reviews'] = old['design_rule_reviews']

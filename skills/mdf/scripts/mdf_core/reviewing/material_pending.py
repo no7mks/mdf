@@ -86,6 +86,19 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
         result = read_json(source)
         require(result.get('id') == identifier and result.get('command') and result.get('exit_code') == 0
                 and result.get('passed') is True and result.get('case'), '复现结果须含原命令、通过的 case、真实退出码和 Bug ID')
+        require(type(result['exit_code']) is int and not result.get('timeout_seconds') and not result.get('unresolved'),
+                '复现未完成或已超时')
+        log = result.get('log')
+        if log:
+            folder = safe(repo / log)
+            require(folder.is_relative_to(repo / '.mdf/reports'), '复现日志须属于本次仓库')
+            for filename in ('stdout.log', 'stderr.log'):
+                evidence.append(store(storage, filename, safe(folder / filename).read_bytes()))
+            for xml in sorted(folder.rglob('*.xml')):
+                evidence.append(store(storage, 'junit', safe(xml).read_bytes()))
+        else:
+            require(result.get('report') and isinstance(result['report'], str), '复现须关联原始日志或报告')
+            evidence.append(store(storage, 'native', safe((repo / result['report']).absolute()).read_bytes()))
         evidence.append(store(storage, 'reproduction', source.read_bytes()))
     for value in args.review:
         source = safe(Path(value).absolute())
@@ -93,19 +106,21 @@ def prepare_bug(repo, root, data, args, identifier, path, version, expected):
         require(review.get('id') == identifier and review.get('reviewed_head') == head and review.get('decision') == 'pass'
                 and not review.get('unresolved') and not review.get('incomplete') and review.get('evidence'), '修复审查缺失或未通过')
         require(review.get('fix_commits') and review.get('review_paths'), '修复范围缺失')
+        reviewed = set()
         for fix in review['fix_commits']:
             require(sha(repo, fix) == fix and ancestor(repo, fix, head), '修复提交不在本次历史')
             touched = set(changes(repo, {fix})[fix])
             require(touched.intersection(review['review_paths']), '修复提交无已审路径')
-            paths.update(touched)
+            reviewed.update(touched)
             commits.add(fix)
-        require(set(review['review_paths']) <= paths and not any(p.startswith(('docs/', 'changes/')) for p in review['review_paths']), '修复路径不符')
+        require(set(review['review_paths']) <= reviewed and not any(p.startswith(('docs/', 'changes/')) for p in review['review_paths']), '修复路径不符')
+        paths.update(review['review_paths'])
         reviews.append(store(storage, 'review', source.read_bytes()))
     require(evidence and reviews, '须同时保全复现和审查')
     payload = dict(id=identifier, path=name, before_oid=before['oid'], after_oid=oid(repo, expected.encode()), mode='100644',
                    fixed_in=version, record_path=record_path, record_before_oid=previous and previous['oid'], record_after_oid=oid(repo, raw),
                    reproduction_refs=evidence, review_refs=reviews, reviewed_head=head, fix_commits=sorted(commits),
-                   review_paths=sorted({p for r in reviews for p in json.loads(original(storage, r))['review_paths']}))
+                   review_paths=sorted(paths))
     payload['expected_after_oid'] = payload['after_oid']
     payload['record_ref'] = store(storage, 'bug_record', raw)
     return prepare(repo, data, 'bug_close', identifier, payload)
@@ -160,7 +175,8 @@ def seal_group(repo, data, storage, base, tip, kind, folder):
     if records:
         records.sort(key=len)
         require(all(b.startswith(a) for a, b in zip(records, records[1:])), '多 Bug 记录未按原前缀连续追加')
-        require(tree_entry(repo, tip, body['record_path'])['oid'] == oid(repo, records[-1]), '记录内容未按准备件提交')
+        entry = tree_entry(repo, tip, body['record_path'])
+        require(entry and entry['oid'] == oid(repo, records[-1]), '记录内容未按准备件提交')
         require(not any(p.startswith('docs/bugs/') and p not in covered for p in items), '同笔有未核验的 Bug')
     require(values and covered, '准备范围为空')
     return record(repo, data, kind, [step(repo, base, tip, covered)], originals, values)
@@ -176,6 +192,7 @@ def seal(repo, data):
     head = sha(repo, 'HEAD')
     candidates = []
     for folder in pending.iterdir():
+        require(safe(folder).is_dir() and len(folder.name) == len(head) and all(c in '0123456789abcdef' for c in folder.name), '准备件 parent 非法')
         if folder.name == head or not ancestor(repo, folder.name, head):
             continue
         commits = git(repo, 'rev-list', '--reverse', '--first-parent', head, '^' + folder.name).stdout.splitlines()
@@ -183,6 +200,7 @@ def seal(repo, data):
             continue
         tip = commits[0]
         for group in safe(folder).iterdir():
+            require(group.name in ('bug_close', 'resolve_version') and safe(group).is_dir(), '准备件种类非法')
             sealed = [r for r in entries if r['head'] == tip and r['kind'] == group.name]
             if sealed:
                 for ref in sealed:

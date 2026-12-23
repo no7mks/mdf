@@ -1,6 +1,5 @@
 """交付材料的不可变原件、逐提交记录和同实例索引。调用方持有 finish_lock。"""
 from hashlib import sha256
-from pathlib import Path
 import json
 import re
 
@@ -27,6 +26,7 @@ def safe(path):
 def immutable(path, body):
     safe(path)
     if not path.exists():
+        safe(path.with_suffix('.tmp'))
         write_json(path, body)
     require(read_json(path) == body, f'恢复原始材料 {path}')
     return digest(body)
@@ -130,6 +130,7 @@ def publish(repo, data, records):
             entries.append(ref)
     if before != entries:
         require(index(root, ident) == before, '材料索引并发变化')
+        safe(root / 'index.tmp')
         write_json(root / 'index.json', dict(identity=ident, entries=entries, entries_sha256=digest(entries)))
     return refs
 
@@ -150,6 +151,9 @@ def certified(repo, data, base, tip, path):
         if path not in paths:
             continue
         require(step(repo, base, tip, paths) == item, f'{tip} {path} 提交内容漂移')
+        if ref['kind'] == 'fact':
+            from .fact_materials import replay
+            replay(repo, root, body)
         if ref['kind'] == 'release_input':
             from mdf_core.lifecycle.consolidation import record_path
             receipt = read_json(record_path(repo, data['branch']))
