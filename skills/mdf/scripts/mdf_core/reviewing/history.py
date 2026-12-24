@@ -11,14 +11,14 @@ from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_j
 from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import check_binding, delivery_at, identity, previous, states
-from .evidence import current_session, json_equal, pause_session, read_recorded_json
+from .evidence import current_session, json_equal, pause_session, read_recorded_json, validate_before_stamps
 from .materials import MATERIAL, material_gap
 from .design_reviews import reviewed_gap
 from .report import require
 from .worktree import git, sha
 
 
-def receipt_digest(root):
+def receipt_digest(root, *, pending_stamps=None):
     session = current_session()
     rows = []
     while True:
@@ -29,7 +29,7 @@ def receipt_digest(root):
         reports_dir = root / 'reports'
         report_paths = sorted(reports_dir.glob('*.json'))
         page_paths = sorted(root.glob('boundary-*.json'))
-        reports = [(p.name, read_recorded_json(p, session, consumer='receipt_files'), p.stat().st_mtime_ns)
+        reports = [(p.name, read_recorded_json(p, session, consumer='receipt_files', pending_stamps=pending_stamps), p.stat().st_mtime_ns)
                    for p in report_paths]
         pages = [(p.name, read_recorded_json(p, session, consumer='receipt_files')) for p in page_paths]
         if session is not None:
@@ -398,13 +398,14 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
     source = anchor
     require(all(source[k] == v for k, v in identity(repo, data).items()), '完整交付指针已失效')
     origin_root = Path(source.get('origin_root', source['root']))
-    checksum, last, tip = receipt_digest(origin_root)
-    initial = read_json(origin_root / 'plan.json')
-    origin_receipts = source.get('origin_receipts_sha256', source['receipts_sha256'])
-    origin_last_plan = source.get('origin_last_plan_sha256', source['last_plan_sha256'])
-    require(origin_receipts == checksum and origin_last_plan == tip['plan_sha256']
-            and source['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
     session = current_session(repo)
+    with validate_before_stamps(session) as pending:
+        checksum, last, tip = receipt_digest(origin_root, pending_stamps=pending)
+        initial = read_json(origin_root / 'plan.json')
+        origin_receipts = source.get('origin_receipts_sha256', source['receipts_sha256'])
+        origin_last_plan = source.get('origin_last_plan_sha256', source['last_plan_sha256'])
+        require(origin_receipts == checksum and origin_last_plan == tip['plan_sha256']
+                and source['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
     if session is not None:
         session.record_receipt_check(origin_root, expected_last=str(last), expected_sha256=origin_receipts, message='完整交付指针已失效')
     request = initial['request']

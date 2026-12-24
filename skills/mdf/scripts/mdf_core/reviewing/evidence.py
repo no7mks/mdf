@@ -35,7 +35,7 @@ from .evidence_verify import (
 __all__ = [
     "EDGE_OBLIGATIONS", "EdgeCheck", "EvidenceSession", "FactRecord", "OriginalCheck", "OriginalManifest",
     "current_session", "is_oid", "json_equal", "pause_session", "read_recorded_json",
-    "require_same_evidence", "verify_originals",
+    "require_same_evidence", "validate_before_stamps", "verify_originals",
 ]
 
 _OID_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -46,7 +46,20 @@ def is_oid(value: Any) -> bool:
     return isinstance(value, str) and bool(_OID_RE.fullmatch(value))
 
 
-def read_recorded_json(path: Path, session: EvidenceSession | None, *, consumer: str, include_mtime: bool = True) -> dict:
+@contextmanager
+def validate_before_stamps(session: EvidenceSession | None):
+    """先核本次读取的业务值。业务通过后仍须核对每个原件的完整指纹。"""
+    if session is None:
+        yield None
+        return
+    pending = []
+    yield pending
+    for target, stamp, consumer in pending:
+        session._record_stamp(target, stamp, consumer)
+
+
+def read_recorded_json(path: Path, session: EvidenceSession | None, *, consumer: str, include_mtime: bool = True,
+                       pending_stamps: list[tuple[Path, FileStamp, str]] | None = None) -> dict:
     """同一次业务读取用同一份原始字节解析和登记指纹，后续检查仍独立打开原件。"""
     target = Path(path)
     require(not target.is_symlink(), f"{target} 不得为 symlink")
@@ -61,7 +74,11 @@ def read_recorded_json(path: Path, session: EvidenceSession | None, *, consumer:
     meta = file_stat_key(target, include_mtime=include_mtime)
     require(meta == (before.st_dev, before.st_ino, before.st_mode, len(raw), before.st_mtime_ns if include_mtime else None)
             and before.st_size == len(raw), f"{target} 观察期间内容或属性发生变化")
-    session._record_stamp(target, (*meta, hashlib.sha256(raw).hexdigest()), consumer)
+    stamp = (*meta, hashlib.sha256(raw).hexdigest())
+    if pending_stamps is not None and str(target) in session._files:
+        pending_stamps.append((target, stamp, consumer))
+    else:
+        session._record_stamp(target, stamp, consumer)
     return value
 
 

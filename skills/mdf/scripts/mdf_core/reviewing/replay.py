@@ -14,7 +14,7 @@ from mdf_core.workspace.merge_policy import ancestor
 from . import attempt, history, packet_files, superseded, verdicts
 from .evidence import (
     EvidenceSession, OriginalManifest, current_session, is_oid, json_equal, pause_session,
-    read_recorded_json, require_same_evidence, verify_originals,
+    read_recorded_json, require_same_evidence, validate_before_stamps, verify_originals,
 )
 from .prepare import delivery_of, rule_changes
 from .report import receipts, require, take_receipt, validate_slot
@@ -247,8 +247,9 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
         key = slot["slot_id"]
         expected_packet = local_context.shard_packet(repo, ctx, slot, checked=checked)
         ctx["packets"][key] = expected_packet
-        actual_shard = read_recorded_json(root / f"shard-{key}.json", session, consumer="shard_files")
-        require(json_equal(actual_shard, expected_packet), f'{root} 分片输入被修改，槽位 {slot["slot_id"]}')
+        with validate_before_stamps(session) as pending:
+            actual_shard = read_recorded_json(root / f"shard-{key}.json", session, consumer="shard_files", pending_stamps=pending)
+            require(json_equal(actual_shard, expected_packet), f'{root} 分片输入被修改，槽位 {key}')
     packet_files.index_files(root, ctx)
     index_files, shard_files = sorted(root.glob("index-*.json")), sorted(root.glob("shard-*.json"))
     if session is not None:
