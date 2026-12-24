@@ -39,11 +39,15 @@ disable-model-invocation: true
 
 ## 2. 本地工作区与开发实现（Worktree & Development）
 
-- **状态**：预留槽位（由 Step 2B 填充）。
-- **规划职责**：`start`、`to`、`design`、`implement`、`clarify`、`squash` 与安全 worktree 清理。
-- **并行锚点**：本槽位保留独立上下文窗口，避免与其他波次改动产生合并冲突。
-- **当前可用**：现阶段请使用原生 Git worktree 与 `mdf help`。
-- **边界约束**：保持 `tree` 一致性，严禁 `git rebase` 与非同名分支 `ff-only` merge。
+- **`$mdf start <branch> [--from <ref>] [--issue <ref>]`**：从基线（默认 `trunk`，可用 `--from` 指定）创建独立交付分支与同级绝对路径 `<repo>-worktrees/<slug>`（支持普通仓、linked worktree 与 bare 仓，杜绝嵌套 `-worktrees`），并在 `<git-common-dir>/mdf/deliveries/<slug>.json` 的 `"worktree"` section 写入最小交付身份（损坏时自动重建，不阻塞）。禁止以常驻分支（`trunk`、`support/<M.m>`）或保留槽位 `deploy` 开树。
+- **`$mdf to <target>` 与 `$mdf to deploy`**：定位并复用已有分支或 worktree（已有本地分支缺树时补建同级树，永不新建分支；`trunk` 在无同名分支时映射到配置 `trunk`）。内置常驻 `$mdf to deploy` 维护 `<repo>-worktrees/deploy` 的 detached HEAD，重入零 `checkout`/零 `reset`、绝不随 `trunk` 漂移当前部署提交，完整保留 `.env*`/`*.key` 等私有配置；若误切具名分支，仅在干净非 unborn 时原位 `--detach`。
+- **被动开发准备（`clarify` / `design` / `implement`）**：全程 100% 只读且仅输出 `dispatch_hint`（零外部 Agent CLI 调用，`--model <hint>` 仅内存覆写）：
+  - `$mdf clarify [--against <ref>] [--model <hint>] <topic...>`：生成只读质疑提示，优先委托宿主 `grilling` 技能或独立质疑者压测需求。
+  - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
+  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：列出受波及模块的 `test_cmd`/`lint_cmd`，指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
+  - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
+- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前本地交付分支的安全未共享第一父线性尾段，使用 `git commit-tree -F -` + CAS `git update-ref` 并强验 `HEAD^{tree}` 一致。通过 Git 原生全父链可达性区分已发布历史（`refs/remotes/**`、peeled `refs/tags/**`）与本地共享引用（其他 `refs/heads/*`、其他 worktree `HEAD`），在 merge commit 与保护地板 `P` 处停靠。安全尾段 `< 2` 笔时默认零写入返回 `ok: true, noop: true` 并附原因；显式 `--base` 越界拒绝返回 `ERR_SQUASH_UNSAFE`。全程零 `git rebase`、零 `force-push`、禁非同名分支 `ff-only` merge。
+- **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
 <!-- SLOT:2:END -->
 
