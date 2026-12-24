@@ -418,6 +418,16 @@ def verify_originals(
                 with pause_session():
                     checksum, found, _ = receipt_digest(Path(check.path))
                 require(str(found) == expected_last and checksum == expected_sha, meta["message"])
+            elif check.kind == "bound_file":
+                target = Path(check.path)
+                require(
+                    target.is_file() and not target.is_symlink()
+                    and hashlib.sha256(target.read_bytes()).hexdigest() == check.expected,
+                    meta["message"],
+                )
+                stamp = meta.get("stamp")
+                if stamp is not None:
+                    require(file_stamp(target, include_mtime=stamp[4] is not None) == stamp, message)
     else:
         for (raw_log, _, _), expected_hash in originals.logs:
             target = Path(raw_log)

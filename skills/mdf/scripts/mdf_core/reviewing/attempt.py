@@ -162,7 +162,7 @@ def authorize(repo, data, review, left, head, saved=None, *, observed=None, anch
     else:
         from .history import Evaluation
         confirmation = Evaluation()
-        with confirmation.reading():
+        with confirmation.reading(independent=True):
             check_frozen_parent(repo, data, snap, anchor=anchor)
         require(confirmation.evidence() == observed.evidence(), '合流父证据已变化或丢失')
     if session is not None:
@@ -198,7 +198,7 @@ def complete_bound(repo, path, state, head, remote, *, retry_check=None):
         from .rechecks import check_frozen_parent
         if state.get('review_bound'):
             from .history import Evaluation
-            with Evaluation().reading():
+            with Evaluation().reading(independent=True):
                 check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
         else:
             check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])

@@ -88,32 +88,42 @@ def _saved_layer(root: Path, session: EvidenceSession | None, *, consumer: str) 
     return saved
 
 
-def _observed_boundary_names(repo: Path, root: Path, record: dict | None, session: EvidenceSession | None) -> list[str]:
-    """按真实合流绑定与当前相对层读取已观察到的 boundary-*.json 名称，区分从未生成与已观察后缺失。"""
+def _observed_layer_entries(repo: Path, root: Path, record: dict | None, session: EvidenceSession | None) -> dict[str, Any]:
+    """按真实合流绑定与当前相对层读取已观察原件清单，区分从未生成与已观察后缺失。"""
+    empty: dict[str, Any] = dict(owner=None, boundaries=[], reports={}, adjudications=None, verification=None)
     if not record or not (record.get("review_snapshot") or record.get("integration_repair")):
-        return []
+        return empty
     owner = root
     while owner.name == "repair":
         owner = owner.parent
     initial = record if owner == root else read_recorded_json(owner / "plan.json", session, consumer="integration_bound")
     if not initial.get("review_snapshot"):
-        return []
+        return empty
     _, state = attempt.check_binding(repo, owner, initial)
     if state.get("review_bound") is not True:
-        return []
+        return empty
     binding_dir = (state.get("review_binding") or {}).get("run_dir")
     if not binding_dir or Path(binding_dir).resolve() != owner.resolve():
-        return []
+        return empty
     observed = state.get("observed") or {}
     prefix = "" if root == owner else f"{root.relative_to(owner).as_posix()}/"
-    names = []
-    for key in observed:
+    boundaries: list[str] = []
+    observed_reports: dict[str, str] = {}
+    for key, value in observed.items():
         if not key.startswith(prefix):
             continue
         rest = key[len(prefix):]
         if "/" not in rest and rest.startswith("boundary-") and rest.endswith(".json"):
-            names.append(rest)
-    return sorted(names)
+            boundaries.append(rest)
+        elif rest.startswith("reports/") and "/" not in rest[len("reports/"):] and rest.endswith(".json"):
+            observed_reports[rest[len("reports/"):]] = value
+    return dict(
+        owner=owner,
+        boundaries=sorted(boundaries),
+        reports=dict(sorted(observed_reports.items())),
+        adjudications=observed.get(prefix + verdicts.NAME),
+        verification=observed.get("verification.json"),
+    )
 
 
 def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict | None = None,
@@ -130,7 +140,9 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
         session.record_dir_members(root, "boundary-*.json", [p.name for p in boundary_files], consumer="redispatch_target")
         session.record_dir_members(reports, "*.json", [p.name for p in report_files], consumer="redispatch_target")
 
-    observed_boundaries = _observed_boundary_names(repo, root, record, session)
+    observed_info = _observed_layer_entries(repo, root, record, session)
+    observed_boundaries = observed_info["boundaries"]
+    observed_reports = observed_info["reports"]
     if boundary_files or observed_boundaries or any(p.name.startswith("boundary") for p in report_files):
         reviewers, batch = local_context.boundary_input(repo, root, ctx, checked=checked)
         packet_files.check_inputs(root, batch)
@@ -141,6 +153,9 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
         expected = {row["slot_id"] for row in reviewers}
         if batch:
             superseded.partial_boundary(ctx, root, batch, expected)
+        for name in observed_reports:
+            file = reports / name
+            require(not file.is_symlink() and file.is_file(), f"已观察回执缺失 {file}，请恢复原件")
         if session is not None:
             for file in (*boundary_files, *report_files):
                 session.record_file(file, consumer="redispatch_target")
@@ -157,18 +172,41 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
                 row = read_recorded_json(file, session, consumer="redispatch_target")
                 validate_slot(ctx, slot, take_receipt(row, ctx["packets"][key], complete=False), checked=checked)
                 expected.add(key)
-            elif session is not None:
-                session.record_absence("slot_receipt_absent", str(file), consumer="redispatch_target")
+            else:
+                require(f"{key}.json" not in observed_reports, f"已观察回执缺失 {file}，请恢复原件")
+                if session is not None:
+                    session.record_absence("slot_receipt_absent", str(file), consumer="redispatch_target")
+        for name in observed_reports:
+            file = reports / name
+            require(not file.is_symlink() and file.is_file(), f"已观察回执缺失 {file}，请恢复原件")
         require(expected == {p.stem for p in report_files}, "回执与本轮槽位不符")
 
     verdict_file = root / verdicts.NAME
     require(not verdict_file.is_symlink(), f"{verdict_file} 不能是 symlink")
+    if observed_info["adjudications"] is not None:
+        require(verdict_file.is_file(), f"已观察裁定缺失 {verdict_file}")
     if verdict_file.exists():
         verdicts.revisions(root)
         if session is not None:
             session.record_file(verdict_file, consumer="redispatch_target")
     elif session is not None:
         session.record_absence("no_adjudications", str(verdict_file), consumer="redispatch_target")
+
+    if observed_info["verification"] is not None and observed_info["owner"] is not None:
+        verif_file = observed_info["owner"] / "verification.json"
+        require(not verif_file.is_symlink() and verif_file.is_file(), f"已观察验收记录缺失 {verif_file}")
+        verif_body = read_recorded_json(verif_file, session, consumer="redispatch_target")
+        require(isinstance(verif_body, dict) and digest(verif_body) == observed_info["verification"], "已观察验收记录已变化")
+        if session is not None:
+            stamp = session._files.get(str(verif_file))
+            if stamp is not None:
+                session.record_bound_file(
+                    verif_file,
+                    expected_sha256=stamp[5],
+                    stamp=stamp,
+                    message="已观察验收记录已变化",
+                    consumer="redispatch_target",
+                )
 
 
 def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, session: EvidenceSession | None = None,

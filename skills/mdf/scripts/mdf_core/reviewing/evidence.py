@@ -363,6 +363,23 @@ class EvidenceSession:
             (("message", message),),
         ))
 
+    def record_bound_file(
+        self,
+        path: Path,
+        *,
+        expected_sha256: str,
+        message: str,
+        stamp: FileStamp | None = None,
+        consumer: str = "bound_file",
+    ) -> None:
+        self._consumers[("bound_file", str(path))].add(consumer)
+        self._record_check(OriginalCheck(
+            "bound_file",
+            str(path),
+            expected_sha256,
+            (("message", message), ("stamp", stamp)),
+        ))
+
     def record_absence(self, kind: str, target: str, *, consumer: str) -> None:
         self._absences.add((kind, target))
         self._consumers[("absence", kind, target)].add(consumer)

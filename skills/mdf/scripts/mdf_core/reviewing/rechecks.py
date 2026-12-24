@@ -446,9 +446,12 @@ def check_frozen_parent(repo, data, snap, *, anchor=None):
     require(all(k in snap for k in ('parent_sha256', 'review_rechecks', 'review_rechecks_sha256', 'material_proofs')),
             '合流父证据缺失')
     require(snap.get('parent_sha256') is not None or snap.get('review_rechecks') == [], '合流父证据缺失')
+    session = current_session(repo)
     for item in snap.get('material_proofs') or []:
         path = proof_path(repo, data, item['head'])
-        require(path.is_file() and digest(read_json(path)) == item['sha256'], '合流父证据已变化或丢失')
+        require(path.is_file() and not path.is_symlink()
+                and digest(read_recorded_json(path, session, consumer='material_proof')) == item['sha256'],
+                '合流父证据已变化或丢失')
     selected = [] if anchor else None
     replaced = anchor if anchor and 'replaced' in anchor else None
     current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected, replaced=replaced)

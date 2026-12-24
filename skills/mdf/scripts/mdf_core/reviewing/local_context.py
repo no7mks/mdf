@@ -609,6 +609,8 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                 file.replace(root / file.name)
             for file in stage.glob('*.json'):
                 file.replace(root / file.name)
+    if record.get('integration_repair'):
+        superseded.remember(repo, root, record)
     return list(packets)
 
 
@@ -727,8 +729,6 @@ def command_packet(args):
                 pure_memo=pure_memo,
                 parent_summary=parent_summary_box[0] if parent_summary_box else None,
             )
-            if record.get('integration_repair'):
-                superseded.remember(repo, root, record)
         result.update(files=files, plan_sha256=record['plan_sha256'], snapshot_digest=record['snapshot_digest'])
         return emit(dict(ok=True, operation='review-packet', result=result))
     saved = read_json(root / 'plan.json')
@@ -736,34 +736,33 @@ def command_packet(args):
     protect_write(root)
     locked = saved.get('delivery') or root.name in ('next', 'repair') or is_recheck(saved)
     with finish_lock(repo) if locked else nullcontext():
-        with EvidenceSession(repo, phase='A', two_pass=False):
-            protect_write(root)
-            require(json_equal(read_json(root / 'plan.json'), saved), '原包已移动')
-            if args.context_file:
-                require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
-            destination(repo, root, readonly=bool(saved['context_file']))
-            ctx, record = prepare_run(repo, root, saved['request'], saved['context_file'], saved=saved)
-            require(record['plan']['mode'] != 'skip', '跳过的轮次不运行 boundary')
-            _, boundary = boundary_input(repo, root, ctx)
-            result.update(boundary_required=bool(boundary))
-            require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
-            old = root / 'boundary-packet.json'
-            if (not boundary and old.is_file()) or (boundary and (not old.is_file() or not json_equal(read_json(old), boundary[0]))):
-                if (root / verdicts.NAME).exists():
-                    verdicts.writable(repo, root)
-                (reports / 'boundary.json').unlink(missing_ok=True)
-                for page in reports.glob('boundary-*.json'):
-                    page.unlink()
-                (root / 'verification.json').unlink(missing_ok=True)
-                for path in root.glob('boundary-*.json'):
-                    if path == old or path.stem.removeprefix('boundary-').isdigit():
-                        path.unlink()
-            if boundary:
-                packet, batches = boundary
-                if len(batches) > 1:
-                    for i, page in enumerate(batches):
-                        write(root / f'boundary-{i+1}.json', page)
-                write(old, packet)
-                result.update(packet_sha256=packet['packet_sha256'], pages=len(batches))
-            superseded.remember(repo, root, record)
+        protect_write(root)
+        require(json_equal(read_json(root / 'plan.json'), saved), '原包已移动')
+        if args.context_file:
+            require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
+        destination(repo, root, readonly=bool(saved['context_file']))
+        ctx, record = prepare_run(repo, root, saved['request'], saved['context_file'], saved=saved)
+        require(record['plan']['mode'] != 'skip', '跳过的轮次不运行 boundary')
+        _, boundary = boundary_input(repo, root, ctx)
+        result.update(boundary_required=bool(boundary))
+        require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+        old = root / 'boundary-packet.json'
+        if (not boundary and old.is_file()) or (boundary and (not old.is_file() or not json_equal(read_json(old), boundary[0]))):
+            if (root / verdicts.NAME).exists():
+                verdicts.writable(repo, root)
+            (reports / 'boundary.json').unlink(missing_ok=True)
+            for page in reports.glob('boundary-*.json'):
+                page.unlink()
+            (root / 'verification.json').unlink(missing_ok=True)
+            for path in root.glob('boundary-*.json'):
+                if path == old or path.stem.removeprefix('boundary-').isdigit():
+                    path.unlink()
+        if boundary:
+            packet, batches = boundary
+            if len(batches) > 1:
+                for i, page in enumerate(batches):
+                    write(root / f'boundary-{i+1}.json', page)
+            write(old, packet)
+            result.update(packet_sha256=packet['packet_sha256'], pages=len(batches))
+        superseded.remember(repo, root, record)
     emit(dict(ok=True, operation='review-packet', result=result))
