@@ -148,7 +148,9 @@ def test_conflict_resolution_is_net_change_that_blocks_review_skip(python_exe, t
     assert result["review"]["action"] == "focused" and "conflict_resolution" in result["review"]["reasons"]
 
 
-def test_consecutive_merges_aggregate_all_incoming_commits(python_exe, tmp_path):
+def test_consecutive_merges_aggregate_all_incoming_commits(python_exe, tmp_path, monkeypatch):
+    from mdf_core.lifecycle import incremental_plan
+
     repo, work, root = started(python_exe, tmp_path, extra_module=lib_module())
     (work / "src/own.py").write_text("own = 1\n")
     commit(work, "feat: 本分支代码")
@@ -157,10 +159,30 @@ def test_consecutive_merges_aggregate_all_incoming_commits(python_exe, tmp_path)
     merge(work)
     upstream(repo, "lib/two.py", "two = 1\n")
     merge(work)
+
+    original = incremental_plan.git
+    resolutions = []
+
+    def observe(repo, *args, **kwargs):
+        if "--remerge-diff" in args:
+            resolutions.append(args[-1])
+        return original(repo, *args, **kwargs)
+
+    monkeypatch.setattr(incremental_plan, "git", observe)
     result = plan(python_exe, work)
     assert len(result["merges"]) == 2 and len(result["incoming_commits"]) == 2
     assert result["verify"]["paths"] == ["lib/one.py", "lib/two.py"]
     assert result["review"]["action"] == "focused"
+    assert resolutions == [item["commit"] for item in result["merges"]]
+    data = json.loads((root / "delivery.json").read_text())
+    head = result["head"]
+    refs = incremental_plan.target_refs(work, data, head).values()
+    args = work, data["start_commit"], refs, head
+    # 与完整图同源的分支划分保留 own 顺序和 incoming 集合。
+    resolutions.clear()
+    partition = incremental_plan._partition_commits(*args)
+    assert not resolutions
+    assert partition == incremental_plan.graph(*args)[1:]
 
 
 def test_upstream_rule_or_contract_change_blocks_review_skip(python_exe, tmp_path):
