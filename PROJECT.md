@@ -1,83 +1,79 @@
 # PROJECT.md
 
-本文件面向 MDF 维护者，记录本仓库的开发、验证与维护约束。
+本文件面向 MDF v4 维护者，记录本仓库的构建、测试、覆盖率实测、分层依赖与 CI 合入规程。
 
-## 项目边界
+## 1. 环境与工具链
 
-- MDF 正常运行只使用当前契约。已确认的 upgrade 可一次性将 Git 跟踪的仓内 Skill
-  副本切换到当前安装布局。交接完成后使用当前入口和 Core。
-- 不符合当前契约的项目产出物只按当前初始化写入流程处理；不得推断或保留旧版语义。
+- **最低 Go 版本**：`go >= 1.23`（`go.mod` 固定声明 `go 1.23`，零第三方依赖）。
+- **生产构建**：统一使用 `CGO_ENABLED=0` 产出单静态二进制，构建产物默认写入仓外临时目录，避免污染工作树。
 
-## 本地验证
+## 2. 基础检查组成项与两档测试
 
-MDF 的最低 Python 版本为 3.11。测试只依赖 Python 标准库、Git、pytest 和 pytest-xdist：
-`python -m pip install -r tests/requirements-test.txt`。
+### 2.1 基础检查组成项
 
-| 入口 | 命令 | 何时跑 |
+| 检查项 | 命令 | 预算 / 判据 |
 | --- | --- | --- |
-| lint | `python -m pytest tests/lint` | 任何改动 |
-| build | `python -m compileall -q skills/mdf/scripts` | 任何改动 |
-| quick | `python -m pytest tests/unit` | 任何改动 |
-| smoke | `python -m pytest tests/unit tests/e2e -m 'not release_only'` | 改动收口 |
-| release | `python -m pytest tests/unit tests/e2e` | 发布前 |
+| **生产静态构建** | `OUT=$(mktemp -d) && CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf && "$OUT/mdf" help` | 零 CGO 依赖，退出码 `0` |
+| **静态分析** | `go vet ./...` | 零告警，退出码 `0` |
+| **基础测试套件** | `CGO_ENABLED=0 go test -count=1 -timeout=20s ./...` | 外部 wall time **`< 20s`**，全绿 |
+| **纯逻辑单测** | `CGO_ENABLED=0 go test -count=1 -skip '^TestGit\|^TestE2E' ./...` | 外部 wall time **`< 5s`**，覆盖率目标 `≥ 90%` |
+| **临时 Git 集成** | `CGO_ENABLED=0 go test -count=1 -run '^TestGit' ./...` | 外部 wall time **`< 15s`**，全绿 |
+| **竞态检查（`race`）** | `CGO_ENABLED=1 go test -race -count=1 ./internal/...`（`release` 档运行 `./...`） | 零 Data Race 报告 |
 
-named suite 指 gitflow、planning 等具体的自定义 suite，不是一个聚合入口。
-改动某功能块时须验证相应 suite；smoke 或 release 已完整覆盖时不重复运行，从同一份 JUnit 提取结果。
-smoke 未覆盖的 release_only 成员不得声称通过；确需验证时只补跑缺失范围。成员、复用规则与预算见
-[docs/system/testing/conventions.md](docs/system/testing/conventions.md)。
-`pytest.ini` 默认 `-n auto --maxprocesses=10` 并行。macOS arm64 以外或资源未知时默认最多 4 个 worker。只在点名调试时用 `-n0`。
+### 2.2 持续衡量的两档测试（仅作用于 MDF 自身）
 
-## 发布与安装
+| 档位 | 执行时机 | 外部 Wall Time 预算 | Line / Branch 覆盖率目标 | 覆盖范围 |
+| --- | --- | --- | --- | --- |
+| **`smoke`** | 每个 Step 与每个 PR | 硬上限 `120s`，日常目标 `≤ 60s`（含 coverage 采集） | 各争取 `≥ 80%`（持续优化目标） | 基础单测、核心边界、`#103` 成对负例、`TestGit...`、仓外 `$OUT/mdf` E2E + Line/Branch 采集 |
+| **`release`** | 每个 Wave 收尾与发版候选验收 | 硬上限 `500s`，日常目标 `≤ 250s`（已含完整 `smoke`、全量 `race` 与 coverage 采集） | 各争取 `≥ 95%`（持续优化目标） | `MDF_TEST_TIER=release` 扩展 E2E + 6 平台交叉静态编译 + `CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...` + Line/Branch 采集 |
 
-- 只关注当前 MDF 发布后的可用性，不保留、解释、检测或兼容历史版本。
-- upgrade 把本体装到目标 worktree。已跟踪的薄入口在自身所在的 worktree 补装本体。
-- 每个安装目录 `.mdf/cache/mdf-core/` 只保留当前修订。
-- `$mdf upgrade` 在自检通过后写入 `<commit>` 目录并发布项目薄入口，再删除其他版本。自检失败时旧版本目录和项目引导不变。
-  - 目标仓跟踪 `.agents/skills/mdf` 引导，根 `.gitignore` 排除本地 Core 和运行产物。
-- `mdf.py detach` 移除业务仓里已跟踪的完整 Skill 副本，保留薄入口。
-- ❌ upgrade 与 detach 都不得删除目标仓库的 `.mdf/` 或 `docs/`。
+- 覆盖率是**持续优化目标**：未达标须如实记录缺口与改进计划，严禁凑数、删除测试或引入无用生产抽象。
+- 超时必须重构测试设计，禁止删减行为覆盖、放松断言或抬高上限。
 
-## 文件规模
+## 3. Line 与 Branch 覆盖率独立实测规程
 
-- Skill、脚本、测试及其手写文本只设硬限制，字符按显示宽度计，中文及其他全角、宽字符算 2 个：
-  - 单行最多 180 字符。
-  - 源代码、测试源代码单文件最多 1000 行；其他手写文本最多 500 行。
-  - package 按目录直属文件计数，实现与测试分开；每类最多 50 个，超限按设计职责拆至每类最多 35 个。
-  - HTML 不受文件行数限制。事实主题叶声明 `doc_style: reference` 时，使用共享体裁规则与 1200 行上限。
-- 文件拆分遵守 `skills/mdf/references/repository-contract.md` 的职责与结构规则。
-  - 代码从职责、依赖方向与适用的设计模式确定边界；文档从主题、读者与信息结构确定边界。
-  - 不得按行数机械切成 `part1`、`part2`，也不得仅改名掩盖机械切分。
-  - 合理设计允许迁移入口，不强求在原位置保留 facade；同步更新调用方、测试与文档引用。
-- 超限必须拆分，拆分后的每个结果不得超过对应硬限制的 70%，整数向下取整。
-  - 单行拆分后最多 126 字符；代码文件拆分后每个最多 700 行；其他文本最多 350 行。
-  - 不允许用删除空行、压缩内容或声明不拆分理由来规避拆分。
-- lint 检查当前硬限制（含 package 文件数）；审查按修改前内容复核超限后的拆分结果。
+严禁以 Go 原生 `go tool cover -func` 的 `(statements)` 冒充 Line 或 Branch 覆盖率。Line 与 Branch 共用基于 Go import path 的全仓生产包列表（排除 `_test.go` 专用包 `internal/testutil`，零 `pwd` 依赖）：
 
-## 文档结构
+```bash
+MOD="$(go list -m)"
+PROD_PKGS="$(go list ./... | grep -Fxv "${MOD}/internal/testutil")"
+PROD_COMMA="$(printf '%s\n' "$PROD_PKGS" | paste -sd, -)"
 
-MDF 自身的 Markdown 与目标仓库文档共用一套结构规则，定义见
-`skills/mdf/references/doc-structure.md`。MDF 自身范围包括 Skill、intent、模板、`docs/` 与根文档。
+TOOL_BIN="$(mktemp -d)"
+REPORT_DIR="$(mktemp -d)"
+GOBIN="$TOOL_BIN" go install github.com/jandelgado/gcov2lcov@v1.1.1
+GOBIN="$TOOL_BIN" go install github.com/rillig/gobco@v1.3.4
 
-- 文档格式与表达尽量遵循 ASD-STE100；简体中文的适用方式与写作约定见上述规则。
-- 硬限制由 `tests/lint/test_prose_structure.py` 检查，与目标仓库 fact audit 的
-  `prose.*` finding 使用同一分析器。
-- 尚未改写的文件列在 `tests/lint/prose_baseline.txt`，只减不增：
-  - 不在清单中的文件必须满足硬限制。
-  - 清单中的文件一旦达标，lint 要求把它移出清单。
-- 内容形态与超限后的 70% 拆分要求由审查确认。
+# 1) Line Coverage (LF / LH)
+CGO_ENABLED=0 MDF_TEST_TIER="${TIER:-smoke}" go test -count=1 -timeout=120s \
+  -covermode=count -coverpkg="$PROD_COMMA" -coverprofile="$REPORT_DIR/cover.out" ./...
+"$TOOL_BIN/gcov2lcov" -infile="$REPORT_DIR/cover.out" -outfile="$REPORT_DIR/lcov.info"
 
-## 文案语言
+# 2) Branch Coverage (gobco -branch, per production package)
+while IFS= read -r pkg; do
+  [ -n "$pkg" ] || continue
+  rel="./${pkg#${MOD}/}"
+  [ "$pkg" = "$MOD" ] && rel="."
+  key="$(printf '%s' "$pkg" | tr '/.' '__')"
+  rm -f "$REPORT_DIR/gobco-${key}.json"
+  CGO_ENABLED=0 MDF_TEST_TIER="${TIER:-smoke}" \
+    "$TOOL_BIN/gobco" -branch -list-all -stats "$REPORT_DIR/gobco-${key}.json" "$rel"
+done <<< "$PROD_PKGS"
+```
 
-- 面向读者的说明性文本使用简体中文；schema 键、命令、路径、文件名和代码标识符
-  保持原样。
-- 常用英文可以保留；不属于此范围的领域英文术语必须在 `GLOSSARY.md` 中定义。
+### 已知工具盲区（报告须明示）
 
-## 文档地图
+1. **`gcov2lcov@v1.1.1`**：按 Go 基本块起止行展开统计（块内注释/空行/闭合 `}` 随基本块计入 `LF`）；同行多基本块取乐观并集（依赖 `gobco -branch` 补抓）；纯声明文件（如 `skills/mdf/embed_core.go`）`LF = 0`；`cmd/mdf/main.go` 单行 `os.Exit(execute(...))` 在进程内单测不执行（由子进程 E2E 验证）。
+2. **`gobco@v1.3.4 -branch`**：按单包目录逐次插桩（不跨包累计，属保守下界）；各包须用独立 `-stats` JSON；不插桩 `for ... range`、`select` 及非控制流位置的独立布尔返回表达式；复合条件 `a && b` 在 `-branch` 模式下按整体真/假 2 分支计数。
 
-- [README.md](README.md)：面向使用者的项目入口。
-- [GLOSSARY.md](GLOSSARY.md)：MDF 领域术语。
-- [Core 职责边界](docs/system/architecture/core.md)：源码 package 划分与依赖入口。
-- [docs/system/interfaces/mdf-cli.md](docs/system/interfaces/mdf-cli.md)：本仓库
-  `mdf.py` 的调用约定与命令总表，分页记录参数与实际副作用；不随 Skill 安装。
-- [docs/system/testing/conventions.md](docs/system/testing/conventions.md)：测试层级、
-  失败语义、报告与各 suite。
+## 4. 5 层严格无环依赖约束
+
+详见 [`docs/system/overview.md`](docs/system/overview.md)：
+- 仅允许低层被高层单向引用（`Layer 0 → Layer 4`），禁止循环依赖。
+- `internal/testutil` 属于 Layer 4 测试专用辅助包，**严禁任何生产代码（如 `./cmd/mdf`、`./internal/errcode`、`./skills/mdf`）import**。
+
+## 5. CI 与 `workflow` PR 合入说明
+
+- `.github/workflows/ci.yml` 的 `test` job 覆盖 `push`（`v4`、`master`、`release/**`、`support/**`）与 `pull_request`（`v4`、`master`、`support/**`，含 Draft）。
+- 演进期 `auto-merge` job 仅在 `needs: [test]` 通过、`base == v4`、非 Draft、同仓 Owner 时，以精确 `head.sha` 执行 `merge_method=merge`（禁用 rebase/squash/ff-only）。
+- 当 PR 触及 `.github/workflows/*`（含重命名迁入或迁出）时，`auto-merge` 会打印指引并 `exit 0` 安全跳过，由维护者凭 `workflow` scope 手动执行 `gh pr merge <PR> --merge`。

@@ -1,33 +1,42 @@
 # AGENTS.md
 
-本文件仅面向在本仓库中工作的 Agent。维护工作所需的项目资料见
-[`PROJECT.md`](PROJECT.md)。
+本文件面向在 `no7mks/mdf`（MDF v4 Go Core）仓库中工作的 Agent。详细构建与验证规程见 [`PROJECT.md`](PROJECT.md)，术语定义见 [`GLOSSARY.md`](GLOSSARY.md)，架构分层见 [`docs/system/overview.md`](docs/system/overview.md)。
 
-## Agent 行为
+## 1. SOUL 与五条反重型化铁律
 
-- 开始工作前读取 `README.md`；维护工作再读取 `PROJECT.md`，遇到领域术语时查阅
-  `GLOSSARY.md`。
-- 按 `PROJECT.md` 中的验证要求执行检查。
-- 执行的每条命令都要留下完整日志或报告：
-  - 优先读工具或系统自己写的日志与报告，不另 tee。
-  - 测试读 `.test-reports/` 的 JUnit 报告。
-  - 没有任何落盘产物时，才把 stdout 与 stderr tee 进
-    `.test-reports/<时间戳>-<名称>.log`；落盘去掉终端控制符。
-  - 用 grep、head、tail 等截断时先完整落盘再截取，并以 `pipefail` 保留原命令退出码。
-  - ⚠️ 失败时先读日志与报告，不为查看输出而重跑。
-- MDF 的检查应便于核实事实。设计、实现和 Review 时都应避免堆叠阻断条件。
-  - 新增或修改检查时，也要验证正常流程能走通，防止因遗漏合法情形而误拦。
-- 遵守当前 MDF 契约，不得引入旧版兼容、迁移、识别或运行时分支。
-- 未经用户明确要求，不得删除目标仓库的 `.mdf/` 或 `docs/` 产出物。
+- **信任善意 Collaborator**：绝不引入防篡改哈希链、转换证明（Proof）、回执锁、本地 `.lock` / `fcntl` 文件锁或历史过程回放门禁。
+- **防线 100% 聚焦四大真实风险**：Over-design（过度设计）、Performance Regression（性能退化）、End-user Product Security（跨边界安全风险）、契约失真与假绿测试。
+- **五条反重型化铁律**：
+  1. **空集即绿灯**：待检业务义务为空时 `0ms` 静默通过。
+  2. **缺口重算优于拒绝**：手改、`commit --amend`、`squash` 或缓存缺失时直接回退净 diff 重算缺口，永不拒绝续办。
+  3. **文档与代码硬隔离**：`docs/**`、`changes/**`、`CHANGELOG.md`、通用 `AGENTS.md` 与薄入口维护文件默认排除在应用 `verify` 与业务 `code_digest` 之外。
+  4. **零自定义 Git 证明链**：平台能力或权限受限时明示事实并优雅降级，永不锁死本地工作区。
+  5. **远端合入即终局**：变更经远端 CI 合入目标分支后，本地收口零重跑测试或审查。
+- **正常返工与止损**：正常返工随时可原位续办；仅在**同一输入与同一根因假设连续 3 轮无实质进展**时停下汇总已排除路径并请求对齐（更换已证伪的根因假设或缩小失败范围均算进展；等待 CI 或外部授权不计轮次）。
 
-## 本仓库开发与合入
+## 2. 本仓库开发、Git 与 PR 红线
 
-MDF 自身开发直接使用 Git 和 GitHub，通过 PR 合入 `master`，不对本仓执行 `$mdf start` / `$mdf close-out` 的 Gitflow。
+- **无 v3 自举**：本仓使用原生 Git 与 GitHub 开发，全程不运行旧版 Python `mdf.py`、`pytest` 或旧 `$mdf` 技能。
+- **Git 铁律**：
+  - 提交信息使用 Conventional Commit Message（描述用简体中文）。
+  - **禁用 `git rebase`**。
+  - **非同名分支禁用 `ff-only` merge**。
+  - 在独立 worktree 的临时分支上开发；不动主线 `master` worktree，也不直接清零或污染独立 base `v4` worktree。
+- **PR 目标与方案 A 演进红线**：
+  - PR 默认指向当前仓库配置的 `trunk`；**当前 v4 演进期固定显式指定 `--base v4`**。
+  - **本轮严禁**推送正式 tag、发布 GitHub Release、向 `master` 提任何 PR（含 Draft）或合入 `master`。
+  - CI `auto-merge` 仅在 `test` 全绿、同仓 Owner、非 Draft、精确 `HEAD_SHA` 且 `base == v4` 时按 `--merge` 自动合入；若 PR 触及 `.github/workflows/*`，CI 会明示提示并 `exit 0` 让路，由维护者凭 `workflow` scope 手动执行 `gh pr merge --merge`。
+- **不引入旧版兼容**：严格遵守当前 v4 契约，不添加旧版兼容层或运行时兼容分支；未经用户明确要求，不删除目标仓库的 `.mdf/` 或 `docs/` 产出物。
 
-1. 可在独立 worktree 的临时分支上开发与提交。禁用 `rebase`，异名分支禁用 `ff-only` merge。
-2. 为避免自动合入未经验证或审查的改动，创建或更新 PR 前须按 `PROJECT.md` 完成验证并通过 review。
-3. 发起 PR 后持续跟进 checks、review 和合并冲突。在临时分支修复问题，复测、复审后更新 PR，继续跟进至自动合入。禁止手动合入。
-4. 确认 GitHub 上 PR 已合入 `master` 后，在主 worktree 核对当前分支为 `master`、工作区干净且可快进。
-   - 满足条件时执行 `git pull --ff-only origin master`。
-   - 无法安全同步时保留现场并报告，不擅自 stash、覆盖或丢弃本地改动。
-5. 核实本地 `master` 和 `origin/master` 都包含 GitHub 记录的 PR 合入 commit。
+## 3. 测试契约（`#103`）与验证日志纪律
+
+- **`#103` 成对负例红线**：所有拒绝/错误路径测试必须同时验证：
+  1. **精确机器错误码**（进程内 `testutil.AssertErrCode` / 子进程 `testutil.AssertExitErrCode`，且错误路径 `stdout == ""`），禁止仅凭 `exitCode != 0` 或宽泛子串匹配；
+  2. **全目录与 `.git/**` 零副作用**（`testutil.SnapshotDir` + `testutil.AssertRepoUnchanged`）；
+  3. **成对合法恢复调用**在同一现场继续成功。
+- **覆盖率与两档测试纪律**：
+  - 按 `PROJECT.md` 执行构建、基础套件、竞态检查及 `smoke` / `release` 两档验证。
+  - Line 与 Branch 覆盖率分别独立实测与披露，**严禁用 Go 原生 Statement 顶替 Line 或 Branch**，严禁删除测试凑绿、放松断言或为刷覆盖率引入无用生产抽象。
+- **日志与报告纪律**：
+  - 每次验证命令均保留完整日志或报告（仓外临时目录或 `.test-reports/`）；失败时先读完整日志与报告，不为看输出而盲目重跑。
+  - 构建产物与覆盖率中间文件默认落仓外临时目录，保持 Git 工作区干净。

@@ -1,14 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-
-# Test caches and virtual environments
-.pytest_cache/
-.test-reports/
+# Local build & runtime artifacts
+/mdf
+/mdf.exe
 /.mdf/tmp/
-.venv/
-venv/
+/.test-reports/
 
-# OS
+# Coverage outputs
+*.cover
+*.lcov
+
+# OS metadata
 .DS_Store
-Thumbs.db

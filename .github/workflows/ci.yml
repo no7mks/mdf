@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - v4
+      - master
+      - 'release/**'
+      - 'support/**'
+  pull_request:
+    branches:
+      - v4
+      - master
+      - 'support/**'
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build static binary & smoke help
+        run: |
+          OUT="$(mktemp -d)"
+          CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
+          "$OUT/mdf" help
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run base test suite (< 20s)
+        run: CGO_ENABLED=0 go test -count=1 -timeout=20s ./...
+
+      - name: Run race detector on internal packages
+        run: CGO_ENABLED=1 go test -race -count=1 ./internal/...
+
+  auto-merge:
+    needs: [test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.base.ref == 'v4' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner
+    steps:
+      - name: Auto-merge PR into v4
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+
+          if [ "$BASE_REF" != "v4" ]; then
+            echo "Skip auto-merge: evolution phase only auto-merges into base v4 (got $BASE_REF)."
+            exit 0
+          fi
+
+          FILES="$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
+
+          if grep -E '^\.github/workflows/' <<< "$FILES" >/dev/null; then
+            echo "Skip auto-merge: PR #$PR_NUMBER touches .github/workflows/*; merge manually with workflow scope via 'gh pr merge $PR_NUMBER --merge'."
+            exit 0
+          fi
+
+          gh api --method PUT "repos/$GH_REPO/pulls/$PR_NUMBER/merge" \
+            -f commit_title="chore(delivery): 合入 PR #$PR_NUMBER" \
+            -f merge_method=merge \
+            -f sha="$HEAD_SHA"
