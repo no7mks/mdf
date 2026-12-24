@@ -91,6 +91,31 @@ def _supports_objectmode(executable, repo=None):
     return not result.returncode and not result.stderr and not result.stdout
 
 
+class ReviewFrameError:
+    """仅在正式回放消费对应视图和对象时报告，不把失败当作预取结果。"""
+
+    def __init__(self, prefix, spec, message):
+        self.message = f"{message} {spec}"
+        self.prefix = prefix
+        self.spec = spec
+
+    def defer(self, repo):
+        reads = _current_reads()
+        if reads is not None:
+            commands = [("show",)]
+            if self.spec.endswith("^{commit}"):
+                commands = [("rev-parse", "--verify"), ("rev-parse", "--verify", "--end-of-options")]
+            for command in commands:
+                reads["frame_error", os.path.abspath(repo), (*self.prefix, *command, self.spec)] = self.message
+        return self.message
+
+
+def _check_frame(reads, cwd, argv):
+    message = reads.get(("frame_error", cwd, argv))
+    if message:
+        raise MDFError(message, code="command_failed")
+
+
 def _read_review_batch(stream, requests, repo, prefix):
     """完整读完每一帧。普通缺席或特殊模式不合用，损坏的帧须在发布前报错。"""
     results = {}
@@ -103,15 +128,17 @@ def _read_review_batch(stream, requests, repo, prefix):
             usable = False
             continue
         fields = header.removesuffix(b"\n").split(b"|")
-        if (not header.endswith(b"\n") or len(fields) != 5 or fields[0] != str(index).encode()
-                or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", fields[1]) or not fields[3].isdigit()):
+        if fields[0] != str(index).encode():
             raise ValueError(f"Git 批读顺序或头部不符 {spec}")
+        if (not header.endswith(b"\n") or len(fields) != 5
+                or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", fields[1]) or not fields[3].isdigit()):
+            return ReviewFrameError(prefix, spec, "Git 批读顺序或头部不符")
         size = int(fields[3])
         if size > total - stream.tell() - 1:
-            raise ValueError(f"Git 对象输出不完整 {spec}")
+            return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
         if path is None:
             if fields[2] != b"commit" or fields[4]:
-                raise ValueError(f"Git 批读 commit 类型或模式不符 {spec}")
+                return ReviewFrameError(prefix, spec, "Git 批读 commit 类型或模式不符")
             if fields[1] != ref.encode():
                 usable = False
             # 只消费 commit 的长度和终止符，不把提交正文载入内存。
@@ -119,15 +146,15 @@ def _read_review_batch(stream, requests, repo, prefix):
             results[os.path.abspath(repo), (*prefix, "rev-parse", "--verify", spec)] = ref + "\n", ""
         elif fields[4] not in (b"100644", b"100755"):
             if (fields[2], fields[4]) not in ((b"blob", b"120000"), (b"tree", b"040000"), (b"commit", b"160000")):
-                raise ValueError(f"Git 批读树项模式不符 {spec}")
+                return ReviewFrameError(prefix, spec, "Git 批读树项模式不符")
             usable = False
             stream.seek(size, os.SEEK_CUR)
         else:
             if fields[2] != b"blob":
-                raise ValueError(f"Git 批读 blob 类型不符 {spec}")
+                return ReviewFrameError(prefix, spec, "Git 批读 blob 类型不符")
             body = stream.read(size)
             if len(body) != size:
-                raise ValueError(f"Git 对象输出不完整 {spec}")
+                return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
             try:
                 text = body.decode().replace("\r\n", "\n").replace("\r", "\n")
             except UnicodeError:
@@ -136,7 +163,7 @@ def _read_review_batch(stream, requests, repo, prefix):
                 results[repo, prefix, spec] = True, text
                 results[os.path.abspath(repo), (*prefix, "show", spec)] = text, ""
         if stream.read(1) != b"\n":
-            raise ValueError(f"Git 对象输出不完整 {spec}")
+            return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
     if stream.read(1):
         raise ValueError("Git 批读输出含多余内容")
     return results if usable else None
@@ -177,6 +204,10 @@ def _prefetch_view(repo, reads, prefix, endpoints):
             values = _read_review_batch(output, requests, repo, prefix)
     except (OSError, ValueError) as exc:
         return str(exc) or "Git 批读失败"
+    if isinstance(values, ReviewFrameError):
+        if proc.stderr:
+            values.message += "\n" + proc.stderr.decode(errors="replace").strip()
+        return values
     if values is not None and not proc.stderr:
         if any(key in reads and reads[key] != value for key, value in values.items()):
             return "Git 固定对象在观察期间变化"
@@ -200,8 +231,10 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
     executable = shutil.which("git") if fixed else None
     missing = False
     key = repo, tuple(prefix), spec
-    if fixed and reads is not None and key in reads:
-        return reads[key]
+    if fixed and reads is not None:
+        _check_frame(reads, os.path.abspath(repo), tuple(show))
+        if key in reads:
+            return reads[key]
     if executable and os.path.isabs(executable) and _supports_objectmode(executable):
         args = [*prefix, "cat-file", "--batch=%(objectmode) %(objecttype) %(objectsize)"]
         proc = run_probe(args, cwd=repo, input=spec.encode() + b"\n", capture_output=True)
@@ -285,6 +318,7 @@ def run(
     if (reads is not None and args[0] == "git" and _FIXED_READ.fullmatch(" ".join(map(str, args[1:])))
             and not any(k in os.environ for k in _GIT_DIR_ENV)):
         key = (os.path.abspath(cwd), tuple(args))
+        _check_frame(reads, *key)
         if key in reads:
             return subprocess.CompletedProcess(args, 0, *reads[key])
     completed = run_probe(

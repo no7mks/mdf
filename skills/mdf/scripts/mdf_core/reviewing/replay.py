@@ -9,7 +9,7 @@ from typing import Any, Callable
 from mdf_core.foundation.errors import MDFError
 from mdf_core.hub.envelope import snapshot
 from mdf_core.lifecycle.delivery_state import digest, read_json
-from mdf_core.workspace.gitutil import git_is_clean
+from mdf_core.workspace.gitutil import ReviewFrameError, git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
 from . import attempt, history, packet_files, superseded, verdicts
 from .evidence import (
@@ -652,6 +652,8 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
         session.record_absence("no_repair", str(first_repair), consumer="full_root")
 
     batch_error = _record_objects(repo_dir, data, expected_parent, left, head, saved["head"])
+    if isinstance(batch_error, ReviewFrameError):
+        batch_error = batch_error.defer(repo_dir)
     if session.phase == "A":
         current = local_context.verify_run(
             repo_dir, root_dir, historical=saved["head"] != head, aggregate=aggregate_leaf and not has_child,
@@ -709,7 +711,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     require(not tail_repair.is_symlink() and not tail_repair.exists(), "修复链末端与 HEAD 不符")
     session.record_absence("no_repair", str(tail_repair), consumer="repair" if len(layers) > 1 else "full_root")
     verdicts.require_pass(current.report)
-    # 单项原语和上游业务先按原顺序给出首错。真实批读失败不得因单项重读成功而放行。
+    # 不能归属到具体对象或尚未消费的错误仍须在发布前拒绝。
     if batch_error:
         raise MDFError(batch_error, code="command_failed")
     session.record_edge("entry", str(root_dir), None, head=head)

@@ -777,3 +777,51 @@ def test_record_rejects_failed_or_truncated_policy_batch_before_publish(python_e
 
     assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
     assert clear_commits.load(repo, "code_review") == head and pointer.is_file()
+
+
+@pytest.mark.parametrize("depth", [0, 1])
+def test_record_reports_truncated_agents_at_consumption(python_exe, tmp_path, monkeypatch, depth):
+    """同层先读规则再验分片。子轮规则虽已预取，也不能抢在父轮缺件之前。"""
+    from mdf_core.workspace import gitutil
+
+    repo, run, _ = repair_chain(python_exe, tmp_path, depth)
+    head = sha(repo)
+    target = f"{head}:AGENTS.md"
+    shard = run / "shard-r1.json"
+    saved = shard.rename(tmp_path / "saved-shard.json")
+    pointer = pointer_file(repo, delivery_of(repo))
+    original = gitutil.run_probe
+    supports = gitutil._supports_objectmode
+    fired = []
+
+    def truncate_agents(args, **kwargs):
+        request = kwargs.get("input", b"")
+        if gitutil._REVIEW_BATCH in args and f"{target} ".encode() in request:
+            stream = kwargs["stdout"]
+            for line in request.decode().splitlines():
+                spec, index = line.split()
+                oid = spec.split(":")[0].split("^")[0]
+                kind, mode = ("commit", "") if "^" in spec else ("blob", "100644")
+                stream.write(f"{index}|{oid}|{kind}|1|{mode}\nx".encode())
+                if spec == target:
+                    fired.append(spec)
+                    return subprocess.CompletedProcess(args, 0, None, b"")
+                stream.write(b"\n")
+        return original(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gitutil, "_supports_objectmode", lambda exe, cwd=None: True if cwd == repo else supports(exe))
+        patch.setattr(gitutil, "run_probe", truncate_agents)
+        denied = record(python_exe, repo, run)
+    assert fired == [target] and denied.returncode == 1
+    error = error_of(denied)
+    if depth:
+        assert error["error"] == "invalid_delivery" and "无法读取记录: shard-r1.json" in error["message"]
+    else:
+        assert error["error"] == "command_failed" and target in error["message"]
+    assert clear_commits.load(repo, "code_review") is None and not pointer.exists()
+    assert not record_publish.journal_path(repo).exists() and not list((pointer.parent.parent / "review-rechecks").rglob("*.json"))
+
+    saved.rename(shard)
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    assert clear_commits.load(repo, "code_review") == head and pointer.is_file()
