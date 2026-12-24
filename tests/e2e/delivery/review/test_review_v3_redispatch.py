@@ -11,11 +11,12 @@ import pytest
 from mdf_core.foundation.errors import MDFError
 from mdf_core.hub import store
 from mdf_core.hub.store import transaction
+from mdf_core.lifecycle import target_integration
 from mdf_core.lifecycle.delivery_state import digest
-from mdf_core.reviewing import history, local_context, preservation, replay
+from mdf_core.reviewing import attempt, history, local_context, preservation, replay
 from mdf_core.workspace import clear_commits
 from mdf_core.workspace.gitutil import git_common_dir
-from mdf_test_support import git, payload
+from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_github_flow import error_of
 from support_review import adjudicate
@@ -30,10 +31,22 @@ from test_review_integration import (
     verify,
 )
 from test_review_packets import stage
-from test_review_recheck import answer, finish, packet, read, reviewed, save, sha
+from test_review_recheck import (
+    answer,
+    finish,
+    integrate as integrate_recheck,
+    packet,
+    prepare_materials,
+    read,
+    record,
+    reviewed,
+    save,
+    sha,
+)
+from .test_review_recheck_blockers import advance_target
 from .test_review_recovery import B, old_receipts, repair_receipts, root, supplement
 from .test_review_recovery_switch import switch_bound_repair
-from .test_review_rule_history import files
+from .test_review_rule_history import dispatch, files, note, sign, with_rules
 
 
 def _write_clear_state(repo: Path, state: dict[str, str]) -> None:
@@ -533,3 +546,228 @@ def test_verify_chain_two_pass_and_originals_on_switched_repair_chain(python_exe
         replay.verify_chain_originals(repo, outcome)
     log.write_bytes(orig_log)
     replay.verify_chain_originals(repo, outcome)
+
+
+def test_boundary_independent_parent_confirmation_single_drift_and_two_layer_chain(python_exe, tmp_path, monkeypatch):
+    """未切换 --stage boundary 独立二次验父：单层拦截父 shard 原位篡改且零写入，双层连续 Record 合法合流不误拒。"""
+    exe = python_exe
+
+    # --- 1. 单页合流：在最外层 attempt.authorize 入口原位改坏 full/shard-r1.json，须拒绝且不写 boundary 或 pending ---
+    one_dir = tmp_path / "single"
+    one_dir.mkdir()
+    other, repo, full = prepare(exe, one_dir, 1)
+    incoming(other, 1, 1)
+    _, opts = integrate(exe, repo, one_dir)
+    run = full / "next"
+    payload(packet(exe, repo, run, *opts))
+    save(run / "reports" / "r1.json", answer(read(run / "shard-r1.json")))
+
+    pending_path = target_integration.state_path(repo, "feature/service-health")
+    before_pending, before_pending_st = pending_path.read_bytes(), pending_path.lstat()
+    parent_shard = full / "shard-r1.json"
+    orig_shard, orig_shard_st = parent_shard.read_bytes(), parent_shard.lstat()
+    orig_authorize = attempt.authorize
+    fired = False
+
+    def tamper_parent_shard_at_authorize(*args, **kwargs):
+        nonlocal fired
+        if not fired:
+            fired = True
+            parent_shard.write_bytes(b"{}")
+        return orig_authorize(*args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(attempt, "authorize", tamper_parent_shard_at_authorize)
+            denied = stage(exe, repo, run)
+        assert fired and denied.returncode != 0
+        err = error_of(denied)
+        assert err["error"] == "invalid_review_report"
+        assert "分片输入被修改" in err["message"]
+        assert not (run / "boundary-packet.json").exists()
+        assert pending_path.read_bytes() == before_pending
+        assert pending_path.lstat().st_ino == before_pending_st.st_ino
+    finally:
+        _restore_file(parent_shard, orig_shard, orig_shard_st)
+
+    staged = payload(stage(exe, repo, run))["result"]
+    assert staged["boundary_required"] is True and staged["pages"] == 1
+
+    # --- 2. 合法两层链（full -> Q=full/next -> Q/next）：无注入执行 --stage boundary 必须通过 ---
+    two_dir = tmp_path / "double"
+    two_dir.mkdir()
+    repo2, ledger2, full2 = reviewed(exe, two_dir)
+    (repo2 / "src/own.py").write_text("second-round\n", encoding="utf-8")
+    commit(repo2)
+    q_dir = full2 / "next"
+    payload(packet(exe, repo2, q_dir))
+    finish(exe, repo2, q_dir)
+    assert payload(record(exe, repo2, q_dir))["result"]["recorded"]
+
+    origin2 = two_dir / "repo"
+    prepare_materials(exe, repo2, ledger2)
+    payload(mdf(exe, "consolidate", "--repo", str(repo2)))
+    git(origin2, "checkout", "-q", "develop")
+    (origin2 / "AGENTS.md").write_text((origin2 / "AGENTS.md").read_text(encoding="utf-8") + "\n# auth note\n", encoding="utf-8")
+    commit(origin2, "docs: authorize note")
+    git(origin2, "checkout", "-q", "master")
+    _, opts2 = integrate_recheck(exe, repo2, two_dir)
+    run2 = q_dir / "next"
+    payload(packet(exe, repo2, run2, *opts2))
+    save(run2 / "reports" / "r1.json", answer(read(run2 / "shard-r1.json")))
+    staged2 = payload(stage(exe, repo2, run2))["result"]
+    assert staged2["boundary_required"] is False
+    assert payload(packet(exe, repo2, run2, "--stage", "verify"))["result"]["valid"]
+
+
+def test_bound_integration_repair_redispatch_preserves_observed_and_pending_inode(python_exe, tmp_path):
+    """已绑定合流 repair 重派：保留未交与首次交卷合法路径，拒绝已观察回执/裁定/verification 丢失且不写 pending。"""
+    exe = python_exe
+    other, repo, full = prepare(exe, tmp_path, 1)
+    incoming(other, 1, 1, suffix="0")
+    _, opts = integrate(exe, repo, tmp_path)
+    run = full / "next"
+    payload(packet(exe, repo, run, *opts))
+    finish_pages(exe, repo, run, finding=True)
+
+    pending_path = target_integration.state_path(repo, "feature/service-health")
+
+    def pending_meta() -> tuple[bytes, int, int]:
+        st = pending_path.lstat()
+        return pending_path.read_bytes(), st.st_ino, st.st_mtime_ns
+
+    # 1. owner 上已观察的 adjudications.json 丢失须拒绝，且 pending 内容/inode/mtime 均不变。
+    owner_meta = pending_meta()
+    verdict_file = run / "adjudications.json"
+    verdict_backup = tmp_path / "owner-adjudications.backup.json"
+    verdict_file.rename(verdict_backup)
+    denied_adj = packet(exe, repo, run, *opts)
+    assert denied_adj.returncode != 0 and "已观察裁定缺失" in denied_adj.stderr
+    assert pending_meta() == owner_meta
+    verdict_backup.rename(verdict_file)
+    payload(packet(exe, repo, run, *opts))
+    assert pending_meta() == owner_meta
+
+    # 2. 发布无 2B 的合流 repair：未交槽位与首次交卷重派均合法且不改写 pending。
+    old = sha(repo)
+    (repo / "src/new00.py").write_text("fixed\n", encoding="utf-8")
+    commit(repo)
+    repair_dir = run / "repair"
+    repair_opts = ("--against", old, "--single-incremental")
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert not read(repair_dir / "plan.json")["plan"]["boundaries"]
+
+    before_submit_meta = pending_meta()
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert pending_meta() == before_submit_meta
+
+    r1_path = repair_dir / "reports" / "r1.json"
+    save(r1_path, answer(read(repair_dir / "shard-r1.json")))
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert pending_meta() == before_submit_meta
+
+    # 3. 执行 --stage boundary 后 repair/reports/r1.json 进入 observed；稳定重派与移走拒绝/恢复重试均须保 pending 原样。
+    staged = payload(stage(exe, repo, repair_dir))["result"]
+    assert staged["boundary_required"] is False
+    assert "repair/reports/r1.json" in read(pending_path)["observed"]
+    observed_meta = pending_meta()
+
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert pending_meta() == observed_meta
+
+    r1_backup = tmp_path / "repair-r1.backup.json"
+    r1_path.rename(r1_backup)
+    denied_r1 = packet(exe, repo, repair_dir, *repair_opts)
+    assert denied_r1.returncode != 0
+    assert error_of(denied_r1)["error"] == "invalid_review_report"
+    assert "已观察回执缺失" in denied_r1.stderr
+    assert pending_meta() == observed_meta
+
+    r1_backup.rename(r1_path)
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert pending_meta() == observed_meta
+
+    # 4. --stage verify 后 owner/verification.json 进入 observed；移走须拒绝，恢复重试通过且 pending 不变。
+    payload(verify(exe, repo, run))
+    assert "verification.json" in read(pending_path)["observed"]
+    verified_meta = pending_meta()
+    verif_path = run / "verification.json"
+    verif_backup = tmp_path / "owner-verification.backup.json"
+    verif_path.rename(verif_backup)
+    denied_verif = packet(exe, repo, repair_dir, *repair_opts)
+    assert denied_verif.returncode != 0 and "已观察验收记录缺失" in denied_verif.stderr
+    assert pending_meta() == verified_meta
+    verif_backup.rename(verif_path)
+    payload(packet(exe, repo, repair_dir, *repair_opts))
+    assert pending_meta() == verified_meta
+
+
+def test_parent_verification_and_design_originals_enter_final_check(python_exe, tmp_path, monkeypatch):
+    """已验父轮 verification.json 与已绑定 design 原件进入 A/B 登记与终检，且空 verification 结构化拒绝。"""
+    exe = python_exe
+    repo, ledger, full, rule = with_rules(exe, tmp_path, ["design"], "./.agents/design.md")
+    root, _ = dispatch(exe, repo, full)
+    payload(packet(exe, repo, root, "--stage", "recheck"))
+    left = sha(repo)
+    rule.write_text("# 新标题\n", encoding="utf-8")
+    note(repo, ledger)
+    sign(exe, repo, ledger, left, tmp_path)
+    prepare_materials(exe, repo, ledger)
+    payload(mdf(exe, "consolidate", "--repo", str(repo)))
+    advance_target(tmp_path / "repo", "one")
+    _, opts = integrate_recheck(exe, repo, tmp_path)
+    run = root / "next"
+    payload(packet(exe, repo, run, *opts))
+    finish(exe, repo, run)
+    start = sha(repo)
+    rule.write_text("# 另一标题\n", encoding="utf-8")
+    commit(repo)
+    tail_statement = sign(exe, repo, ledger, start, tmp_path)
+    payload(packet(exe, repo, run, "--stage", "verify"))
+    payload(mdf(exe, "consolidate", "--repo", str(repo), "--incremental"))
+    assert payload(complete(exe, repo))["completed"]
+    advance_target(tmp_path / "repo", "two")
+    _, opts2 = integrate_recheck(exe, repo, tmp_path)
+    run2 = run / "next"
+    payload(packet(exe, repo, run2, *opts2))
+
+    verif_path = run / "verification.json"
+    audit_path = Path(read(tail_statement)["audit"])
+    orig_verif, orig_verif_st = verif_path.read_bytes(), verif_path.lstat()
+    orig_audit, orig_audit_st = audit_path.read_bytes(), audit_path.lstat()
+    orig_stmt, orig_stmt_st = tail_statement.read_bytes(), tail_statement.lstat()
+    initial_run2 = files(run2)
+
+    def inject_and_check(target_attr: str, target_file: Path, orig_bytes: bytes, orig_st: os.stat_result, expected_msg: str):
+        orig_fn = getattr(replay, target_attr)
+        fired = False
+
+        def wrapped(*args, **kwargs):
+            nonlocal fired
+            if not fired:
+                fired = True
+                target_file.write_bytes(b"{}")
+            return orig_fn(*args, **kwargs)
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(replay, target_attr, wrapped)
+                denied = packet(exe, repo, run2, *opts2)
+            assert fired and denied.returncode != 0
+            err = error_of(denied)
+            assert err["error"] == "invalid_review_report"
+            assert expected_msg in err["message"]
+            assert files(run2) == initial_run2
+        finally:
+            _restore_file(target_file, orig_bytes, orig_st)
+        payload(packet(exe, repo, run2, *opts2))
+        assert files(run2) == initial_run2
+
+    # 1. Pass B 前父 verification.json 原位写成 {}：须结构化报 invalid_review_report，不得 KeyError。
+    inject_and_check("reverify_redispatch", verif_path, orig_verif, orig_verif_st, "上一轮合流回执已变化")
+    # 2. 终检 verify_originals 前父 verification.json 原位写成 {}：须被终检拦截。
+    inject_and_check("verify_originals", verif_path, orig_verif, orig_verif_st, "上一轮合流回执已变化")
+    # 3. 终检 verify_originals 前已绑定仓外 design audit 原位写成 {}：须被终检拦截。
+    inject_and_check("verify_originals", audit_path, orig_audit, orig_audit_st, "须恢复仓外原件")
+    # 4. 终检 verify_originals 前已绑定 design statement 原位写成 {}：须被终检拦截。
+    inject_and_check("verify_originals", tail_statement, orig_stmt, orig_stmt_st, "须恢复 design 交接原件")

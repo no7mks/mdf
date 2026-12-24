@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -443,6 +444,7 @@ def test_verify_originals_pointer_absence_pending_summary_and_log_priority(tmp_p
     ptr.unlink()
 
     # 2. 并发赢家抢先落盘 reports/boundary.json：summary_written=False 须拒绝覆盖赢家。
+    orig_reports_st = reports.lstat()
     write_json(summary_path, sealed_body)
     with pytest.raises(MDFError):
         verify_originals(repo, originals, pending_summary=(summary_path, sealed_body), summary_written=False)
@@ -452,22 +454,28 @@ def test_verify_originals_pointer_absence_pending_summary_and_log_priority(tmp_p
     with pytest.raises(MDFError):
         verify_originals(repo, originals, pending_summary=(summary_path, sealed_body), summary_written=True)
     summary_path.unlink()
+    os.utime(reports, ns=(orig_reports_st.st_atime_ns, orig_reports_st.st_mtime_ns))
 
     # 3. 双异常顺序：before.log 与 shard-r1.json 同时损坏，须先报复现日志。
-    orig_shard = (run / "shard-r1.json").read_bytes()
+    shard_path = run / "shard-r1.json"
+    orig_shard = shard_path.read_bytes()
+    orig_shard_st = shard_path.lstat()
     log_path.write_bytes(b"bad-log")
-    (run / "shard-r1.json").write_bytes(b'{"slot_id": "tampered"}')
+    shard_path.write_bytes(b'{"slot_id": "tampered"}')
     with pytest.raises(MDFError, match="复现日志缺失或变化"):
         verify_originals(repo, originals, require_clean=True)
     log_path.write_bytes(b"orig-log")
-    (run / "shard-r1.json").write_bytes(orig_shard)
+    shard_path.write_bytes(orig_shard)
+    os.utime(shard_path, ns=(orig_shard_st.st_atime_ns, orig_shard_st.st_mtime_ns))
+    assert shard_path.lstat().st_ino == orig_shard_st.st_ino
+    assert shard_path.lstat().st_mtime_ns == orig_shard_st.st_mtime_ns
 
     # 4. require_clean=False 允许 dirty 工作区，但修改 shard 原件仍须拒绝。
     (repo / "src" / "a.py").write_text("dirty = True\n", encoding="utf-8")
     with pytest.raises(MDFError):
         verify_originals(repo, originals, require_clean=True)
     verify_originals(repo, originals, require_clean=False)
-    (run / "shard-r1.json").write_bytes(b'{"slot_id": "tampered"}')
+    shard_path.write_bytes(b'{"slot_id": "tampered"}')
     with pytest.raises(MDFError):
         verify_originals(repo, originals, require_clean=False)
 
@@ -513,11 +521,15 @@ def test_verify_originals_preserves_business_order_proof_and_parent_errors(tmp_p
     verify_originals(repo, originals, require_clean=True)
 
     # 1. merge-final 双异常（父 r1 与 proof 同时缺失）：无论目录字典序如何，须先报 missing_proof 及完整 details。
+    backup_dir = tmp_path / "_backup"
+    backup_dir.mkdir()
     r1_file = parent_dir / "reports" / "r1.json"
-    orig_r1 = r1_file.read_bytes()
-    orig_proof = proof_file.read_bytes()
-    r1_file.unlink()
-    proof_file.unlink()
+    r1_backup = backup_dir / "r1.json"
+    proof_backup = backup_dir / "proof.json"
+    orig_r1_st = r1_file.lstat()
+    orig_proof_st = proof_file.lstat()
+    r1_file.rename(r1_backup)
+    proof_file.rename(proof_backup)
     with pytest.raises(MDFError) as exc_info:
         verify_originals(repo, originals, require_clean=True)
     assert exc_info.value.code == "invalid_review_report"
@@ -531,29 +543,37 @@ def test_verify_originals_preserves_business_order_proof_and_parent_errors(tmp_p
         "next_action": "合回后缺历史证明只允许恢复原冻结范围的真实证据",
     }
 
-    # 2. proof-final 单缺失：保留同样结构化 missing_proof。
-    r1_file.write_bytes(orig_r1)
+    # 2. proof-final 单缺失：保留同样结构化 missing_proof（按原 inode/mode/时间恢复 r1）。
+    r1_backup.rename(r1_file)
+    restored_r1 = r1_file.lstat()
+    assert (restored_r1.st_ino, restored_r1.st_mode, restored_r1.st_mtime_ns) == (
+        orig_r1_st.st_ino, orig_r1_st.st_mode, orig_r1_st.st_mtime_ns,
+    )
     with pytest.raises(MDFError) as exc_info:
         verify_originals(repo, originals, require_clean=True)
     assert exc_info.value.code == "invalid_review_report"
     assert exc_info.value.details["reason"] == "missing_proof"
 
-    # 3. proof_digest 篡改：保留 proof_digest 与恢复原件指引。
+    # 3. proof_digest 篡改：独立构造篡改件，不覆盖保存件；保留 proof_digest 与恢复原件指引。
     write_json(proof_file, {"head": c2, "strict_ok": False})
     with pytest.raises(MDFError) as exc_info:
         verify_originals(repo, originals, require_clean=True)
     assert exc_info.value.code == "invalid_review_report"
     assert exc_info.value.details["reason"] == "proof_digest"
     assert exc_info.value.details["commit"] == c2
-    proof_file.write_bytes(orig_proof)
+    proof_backup.replace(proof_file)
+    restored_proof = proof_file.lstat()
+    assert (restored_proof.st_ino, restored_proof.st_mode, restored_proof.st_mtime_ns) == (
+        orig_proof_st.st_ino, orig_proof_st.st_mode, orig_proof_st.st_mtime_ns,
+    )
 
     # 4. parent-final 单坏（仅父 r1 缺失）：须报 Recheck 回执已变化而非裸 invalid_delivery。
-    r1_file.unlink()
+    r1_file.rename(r1_backup)
     with pytest.raises(MDFError) as exc_info:
         verify_originals(repo, originals, require_clean=True)
     assert exc_info.value.code == "invalid_review_report"
     assert "Recheck 回执已变化" in str(exc_info.value)
-    r1_file.write_bytes(orig_r1)
+    r1_backup.rename(r1_file)
     verify_originals(repo, originals, require_clean=True)
 
 
@@ -581,3 +601,103 @@ def test_stat_drifted_files_is_local_zero_read_bytes(tmp_path, monkeypatch):
         # 本层 shard 修改被 O(1) lstat 立即检出，同样零 read_bytes。
         write_json(root / "shard-r1.json", {"slot_id": "r1", "tampered": True})
         assert session.stat_drifted_files(root) == [str(root / "shard-r1.json")]
+
+
+def test_independent_evaluation_isolates_outer_session_and_single_pass_nodes(tmp_path, monkeypatch):
+    """非 two_pass 会话不得跨 Evaluation 共享节点；independent=True 始终隔离外层会话与缓存。"""
+    from mdf_core.reviewing import history, local_context
+
+    repo, _, _ = _init_repo(tmp_path)
+    run = tmp_path / "run"
+    _seed_layer_files(run, plan_sha="p1")
+    calls = 0
+
+    def fake_verify_run(target_repo, folder, *, historical=False, aggregate=False):
+        nonlocal calls
+        calls += 1
+        return {"plan_sha256": f"p-{calls}"}, {"decision": "pass"}
+
+    monkeypatch.setattr(local_context, "verify_run", fake_verify_run)
+    data = {"branch": "master", "slug": "demo", "start_commit": "0" * 40}
+    initial = {"plan_sha256": "p1"}
+
+    # 1. two_pass=False：不同 Evaluation 必须各自独立调用 verify_run，不共享 session._nodes。
+    with EvidenceSession(repo, phase="A", two_pass=False):
+        first = history.Evaluation()
+        with first.reading():
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-1"
+        second = history.Evaluation()
+        with second.reading():
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-2"
+        third = history.Evaluation()
+        with third.reading(independent=True):
+            assert current_session(repo) is None
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-3"
+    assert calls == 3
+
+    # 2. two_pass=True：同轮普通 Evaluation 复用节点，但 independent=True 必须脱离外层会话独立重读。
+    with EvidenceSession(repo, phase="A", two_pass=True):
+        pass_eval_1 = history.Evaluation()
+        with pass_eval_1.reading():
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-4"
+        pass_eval_2 = history.Evaluation()
+        with pass_eval_2.reading():
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-4"
+        indep = history.Evaluation()
+        with indep.reading(independent=True):
+            assert current_session(repo) is None
+            assert history.rebuild(repo, run, data, initial, "c1")[0]["plan_sha256"] == "p-5"
+    assert calls == 5
+
+
+def test_verify_originals_bound_file_catches_inplace_tamper_and_missing(tmp_path):
+    """bound_file 终检覆盖 verification.json 与仓外 design 原件的原位篡改和缺失，并保留原业务消息。"""
+    repo, _, c2 = _init_repo(tmp_path)
+    run = tmp_path / "run"
+    run.mkdir()
+    verif_file = run / "verification.json"
+    audit_file = tmp_path / "external.audit.json"
+    write_json(verif_file, {"valid": True, "receipts_sha256": "abc"})
+    write_json(audit_file, {"ok": True, "mode": "against"})
+
+    with EvidenceSession(repo, phase="B", two_pass=True) as sb:
+        read_recorded_json(verif_file, sb, consumer="accepted_verification")
+        vstamp = sb._files[str(verif_file)]
+        sb.record_bound_file(
+            verif_file, expected_sha256=vstamp[5], stamp=vstamp,
+            message="上一轮合流回执已变化", consumer="accepted_verification",
+        )
+        read_recorded_json(audit_file, sb, consumer="design_review")
+        astamp = sb._files[str(audit_file)]
+        sb.record_bound_file(
+            audit_file, expected_sha256=astamp[5], stamp=astamp,
+            message=f"须恢复仓外原件 {audit_file}", consumer="design_review",
+        )
+        originals = sb.export_originals(head=c2, delivery=None)
+
+    verify_originals(repo, originals, require_clean=True)
+
+    # 原位改写 verification.json（不换 inode，目录 mtime 不变）必须被终检拦截。
+    orig_v, orig_v_st = verif_file.read_bytes(), verif_file.lstat()
+    verif_file.write_bytes(b"{}")
+    with pytest.raises(MDFError, match="上一轮合流回执已变化"):
+        verify_originals(repo, originals, require_clean=True)
+    verif_file.write_bytes(orig_v)
+    os.utime(verif_file, ns=(orig_v_st.st_atime_ns, orig_v_st.st_mtime_ns))
+    verify_originals(repo, originals, require_clean=True)
+
+    # 原位改写与移走仓外 audit 原件均须被终检拦截，同盘恢复后通过。
+    orig_a, orig_a_st = audit_file.read_bytes(), audit_file.lstat()
+    audit_file.write_bytes(b"{}")
+    with pytest.raises(MDFError, match="须恢复仓外原件"):
+        verify_originals(repo, originals, require_clean=True)
+    audit_file.write_bytes(orig_a)
+    os.utime(audit_file, ns=(orig_a_st.st_atime_ns, orig_a_st.st_mtime_ns))
+    verify_originals(repo, originals, require_clean=True)
+
+    backup = tmp_path / "audit.backup.json"
+    audit_file.rename(backup)
+    with pytest.raises(MDFError, match="须恢复仓外原件"):
+        verify_originals(repo, originals, require_clean=True)
+    backup.rename(audit_file)
+    verify_originals(repo, originals, require_clean=True)
