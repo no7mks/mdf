@@ -744,3 +744,31 @@ def test_review_environment_checks_all_contents_and_mapping_replacement(tmp_path
             del os.environ[key]
             check(False)
         check(True)
+
+
+def test_recorded_json_hashes_the_parsed_bytes_and_reopens_each_time(tmp_path, monkeypatch):
+    path = tmp_path / "plan.json"
+    raw = b'{\r\n  "field": 1\r\n}\r\n'
+    path.write_bytes(raw)
+    opened = []
+    original = Path.open
+
+    def observe(self, *args, **kwargs):
+        if self == path:
+            opened.append(self)
+        return original(self, *args, **kwargs)
+
+    with EvidenceSession(tmp_path) as session:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", observe)
+            for name in ("plan_file", "receipt_files"):
+                assert read_recorded_json(path, session, consumer=name) == {"field": 1}
+        assert opened == [path, path]
+        assert session._files[str(path)][-1] == hashlib.sha256(raw).hexdigest()
+        saved = path.stat()
+        path.write_bytes(raw.replace(b"1", b"2"))
+        os.utime(path, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+        with pytest.raises(MDFError, match="观察期间内容或属性发生变化"):
+            read_recorded_json(path, session, consumer="plan_file")
+    with EvidenceSession(tmp_path, phase="B") as fresh:
+        assert read_recorded_json(path, fresh, consumer="plan_file") == {"field": 2}

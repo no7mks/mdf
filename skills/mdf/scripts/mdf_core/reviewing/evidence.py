@@ -47,12 +47,21 @@ def is_oid(value: Any) -> bool:
 
 
 def read_recorded_json(path: Path, session: EvidenceSession | None, *, consumer: str, include_mtime: bool = True) -> dict:
-    """先经标准 read_json 读取以保留既有诊断，再向当前观察会话登记原件指纹。"""
+    """同一次业务读取用同一份原始字节解析和登记指纹，后续检查仍独立打开原件。"""
     target = Path(path)
     require(not target.is_symlink(), f"{target} 不得为 symlink")
-    value = read_json(target)
-    if session is not None:
-        session.record_file(target, consumer=consumer, include_mtime=include_mtime)
+    if session is None:
+        return read_json(target)
+    try:
+        before = target.lstat()
+        raw = target.read_bytes()
+    except OSError as exc:
+        raise MDFError(f"无法读取记录: {target.name}", code="invalid_delivery") from exc
+    value = read_json(target, raw=raw)
+    meta = file_stat_key(target, include_mtime=include_mtime)
+    require(meta == (before.st_dev, before.st_ino, before.st_mode, len(raw), before.st_mtime_ns if include_mtime else None)
+            and before.st_size == len(raw), f"{target} 观察期间内容或属性发生变化")
+    session._record_stamp(target, (*meta, hashlib.sha256(raw).hexdigest()), consumer)
     return value
 
 
@@ -234,7 +243,9 @@ class EvidenceSession:
 
     def record_file(self, path: Path, *, consumer: str, include_mtime: bool = True) -> FileStamp:
         target = Path(path)
-        stamp = file_stamp(target, include_mtime=include_mtime)
+        return self._record_stamp(target, file_stamp(target, include_mtime=include_mtime), consumer)
+
+    def _record_stamp(self, target: Path, stamp: FileStamp, consumer: str) -> FileStamp:
         resolved = str(target)
         prior = self._files.get(resolved)
         require(prior is None or prior == stamp, f"{target} 观察期间内容或属性发生变化")
