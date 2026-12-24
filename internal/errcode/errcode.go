@@ -12,6 +12,16 @@ const (
 	ErrInvalidUsage Code = "ERR_INVALID_USAGE"
 	// ErrInternal indicates an unexpected runtime or I/O failure.
 	ErrInternal Code = "ERR_INTERNAL"
+	// ErrConfigInvalid indicates invalid YAML syntax, cross-scope config keys, path escapes, or dependency cycles.
+	ErrConfigInvalid Code = "ERR_CONFIG_INVALID"
+	// ErrPinMismatch indicates missing or mismatched symmetric pin anchors between config and thin entry scripts.
+	ErrPinMismatch Code = "ERR_PIN_MISMATCH"
+	// ErrNotGitRepo indicates the target directory is not inside a valid Git repository or worktree.
+	ErrNotGitRepo Code = "ERR_NOT_GIT_REPO"
+	// ErrShallowHistory indicates a shallow clone lacks history to compute merge-base against the target ref.
+	ErrShallowHistory Code = "ERR_SHALLOW_HISTORY"
+	// ErrMergeConflict indicates unresolved merge conflicts in the working tree or index.
+	ErrMergeConflict Code = "ERR_MERGE_CONFLICT"
 )
 
 // Error is a structured error carrying a stable machine Code.

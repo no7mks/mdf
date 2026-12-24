@@ -1,0 +1,90 @@
+trunk: v4
+merge_mode: pr
+source_roots:
+  - cmd
+  - internal
+  - skills
+fact_roots:
+  - docs/system
+modules:
+  errcode:
+    path: internal/errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/errcode"
+    lint_cmd: "go vet ./internal/errcode"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  dispatch:
+    path: internal/dispatch
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/dispatch"
+    lint_cmd: "go vet ./internal/dispatch"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  skillassets:
+    path: skills/mdf
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./skills/mdf"
+    lint_cmd: "go vet ./skills/mdf"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  config:
+    path: internal/config
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/config"
+    lint_cmd: "go vet ./internal/config"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  gitprobe:
+    path: internal/gitprobe
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/gitprobe"
+    lint_cmd: "go vet ./internal/gitprobe"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  store:
+    path: internal/store
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/store"
+    lint_cmd: "go vet ./internal/store"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  scope:
+    path: internal/scope
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/scope"
+    lint_cmd: "go vet ./internal/scope"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  cli:
+    path: cmd/mdf
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
+    lint_cmd: "go vet ./cmd/mdf"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  testutil:
+    path: internal/testutil
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/testutil"
+    lint_cmd: "go vet ./internal/testutil"
+    docs: none
+    parallel: true

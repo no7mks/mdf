@@ -5,28 +5,31 @@ MDF v4 是面向 Git 仓库的高性能被动辅助型开发与文档交付内�
 ## 核心架构特征
 
 - **单静态二进制**：纯 Go 标准库实现，`CGO_ENABLED=0` 零外部依赖、零动态库开销。
-- **被动探针原则**：CLI 永不启动外部 Agent 进程，也不托管模型 API 凭据。
+- **被动探针原则**：CLI 永不启动外部 Agent 进程，也不托管模型 API 凭据；仅在输出中附带只读 `dispatch_hint`。
+- **两波 `O(1)` 只读 Git 探针**：全程 `--no-optional-locks` 零 `.git` 写入，常规路径 `<= 5` 次、全组合极值 `<= 8` 次，`1→1,000` 受管文件调用数恒定。
 - **编译期资源内嵌**：宿主技能契约 `skills/mdf/SKILL.md` 与 `skills/mdf/agents/openai.yaml` 通过同目录 `//go:embed` 编译内嵌，并硬约束 `len(SkillMD) < 30 KB`。
 - **严格 5 层无环包架构**：`Layer 0 → Layer 4` 单向依赖，分文件命令自注册支撑并行演进。
 - **精确契约与零副作用**：所有拒绝路径返回稳定机器错误码 `errcode.Code` 且不写入任何仓库文件或 `.git/**` 状态。
 
-## 当前可用命令（Step 0 骨架）
+## 当前可用命令（Wave 0 · Step 0–1）
 
-从源码静态构建至仓外临时目录并查看帮助：
+从源码静态构建至仓外临时目录并检视当前仓库状态：
 
 ```bash
 OUT="$(mktemp -d)"
 CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 "$OUT/mdf" help
-"$OUT/mdf" help help
+"$OUT/mdf" status
+"$OUT/mdf" status --against v4
 ```
 
 | 命令 | 说明 |
 | --- | --- |
 | `mdf` / `mdf help` / `mdf -h` / `mdf --help` | 输出分组命令目录与基本用法 |
 | `mdf help <command>` | 输出指定已注册命令的详细用法 |
+| `mdf status [--against <ref>]` | 以只读探针输出当前仓库分支分类、基线拓扑与工作树/提交树各域待检范围（JSON） |
 
-> 其余交付、探测、审查与发布子命令将按 `#115` 路线图在后续 Step 逐步落地，不在当前阶段预埋空壳命令。
+> 其余交付、验证、审查与发布子命令将按 `#115` 路线图在后续 Wave 逐步落地，不在当前阶段预埋空壳命令。
 
 ## 文档导航
 

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"os/exec"
 	"strings"
 	"testing"
@@ -169,14 +171,100 @@ func TestExecuteBrokenStdoutReturnsInternalError(t *testing.T) {
 }
 
 func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", `{{join .Deps "\n"}}`, ".")
+	const modPrefix = "github.com/no7mks/mdf/"
+	const testutilPkg = modPrefix + "internal/testutil"
+
+	cmd := exec.Command("go", "list", "-json", "github.com/no7mks/mdf/...")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go list deps failed: %v\n%s", err, out)
+		t.Fatalf("go list -json ./... failed: %v\n%s", err, out)
 	}
-	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if dep == "testing" || dep == "github.com/no7mks/mdf/internal/testutil" {
-			t.Errorf("production package cmd/mdf must not depend on %q", dep)
+
+	type goPkg struct {
+		ImportPath string
+		Imports    []string
+		Deps       []string
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(out))
+	pkgs := make(map[string]goPkg)
+	for {
+		var p goPkg
+		if err := dec.Decode(&p); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("decode go list json: %v", err)
+		}
+		pkgs[p.ImportPath] = p
+	}
+
+	internalDeps := func(list []string) map[string]bool {
+		m := make(map[string]bool)
+		for _, d := range list {
+			if strings.HasPrefix(d, modPrefix) {
+				m[d] = true
+			}
+		}
+		return m
+	}
+
+	for path, p := range pkgs {
+		if path == testutilPkg {
+			continue
+		}
+		// 1) No production package may depend on testing or internal/testutil.
+		for _, dep := range p.Deps {
+			if dep == "testing" || dep == testutilPkg {
+				t.Errorf("production package %s must not depend on %q", path, dep)
+			}
+		}
+	}
+
+	// 2) Layer 0a: absolute zero internal module dependencies; dispatch also forbids os/exec and net.
+	for _, layer0a := range []string{modPrefix + "internal/errcode", modPrefix + "internal/dispatch", modPrefix + "skills/mdf"} {
+		p, ok := pkgs[layer0a]
+		if !ok {
+			t.Fatalf("expected package %s in go list", layer0a)
+		}
+		if got := internalDeps(p.Deps); len(got) != 0 {
+			t.Errorf("Layer 0a package %s must have zero internal deps, got %v", layer0a, got)
+		}
+		if layer0a == modPrefix+"internal/dispatch" {
+			for _, dep := range p.Deps {
+				if dep == "os/exec" || dep == "net" {
+					t.Errorf("internal/dispatch must not depend on %q", dep)
+				}
+			}
+		}
+	}
+
+	// 3) Layer 0b & Layer 1 leaf packages: internal deps must equal {internal/errcode} exactly.
+	wantErrOnly := map[string]bool{modPrefix + "internal/errcode": true}
+	for _, leaf := range []string{modPrefix + "internal/config", modPrefix + "internal/gitprobe", modPrefix + "internal/store"} {
+		p, ok := pkgs[leaf]
+		if !ok {
+			t.Fatalf("expected package %s in go list", leaf)
+		}
+		got := internalDeps(p.Deps)
+		if len(got) != len(wantErrOnly) || !got[modPrefix+"internal/errcode"] {
+			t.Errorf("package %s internal deps = %v, want exactly {internal/errcode}", leaf, got)
+		}
+	}
+
+	// 4) internal/scope internal deps must be a subset of {errcode, config, gitprobe}.
+	scopeAllowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/gitprobe": true,
+	}
+	scopePkg, ok := pkgs[modPrefix+"internal/scope"]
+	if !ok {
+		t.Fatalf("expected package internal/scope in go list")
+	}
+	for dep := range internalDeps(scopePkg.Deps) {
+		if !scopeAllowed[dep] {
+			t.Errorf("internal/scope has forbidden internal dependency %q", dep)
 		}
 	}
 }

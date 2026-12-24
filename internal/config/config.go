@@ -1,0 +1,697 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"github.com/no7mks/mdf/internal/errcode"
+)
+
+// DefaultFactRoots is the default fact documentation roots when fact_roots is omitted.
+var DefaultFactRoots = []string{"docs/system", "docs/user-guide"}
+
+// ReviewPolicy holds repository-level team review settings (never personal model prefs).
+type ReviewPolicy struct {
+	MinReviewers       int  `json:"min_reviewers,omitempty"`
+	RequireIndependent bool `json:"require_independent,omitempty"`
+}
+
+// ModuleConfig declares a single repository module under Repo-Scope .mdf/config.yaml.
+type ModuleConfig struct {
+	Path        string   `json:"path"`
+	DependsOn   []string `json:"depends_on,omitempty"`
+	ExtraInputs []string `json:"extra_inputs,omitempty"`
+	TestCmd     string   `json:"test_cmd,omitempty"`
+	LintCmd     string   `json:"lint_cmd,omitempty"`
+	CoverageCmd string   `json:"coverage_cmd,omitempty"`
+	DocsNone    bool     `json:"docs_none,omitempty"`
+	Docs        []string `json:"docs,omitempty"`
+	Parallel    bool     `json:"parallel,omitempty"`
+}
+
+// RepoConfig represents the repository-scoped configuration loaded from .mdf/config.yaml.
+type RepoConfig struct {
+	Present            bool                    `json:"present"`
+	MDFVersion         string                  `json:"mdf_version,omitempty"`
+	MDFChecksumsSHA256 string                  `json:"mdf_checksums_sha256,omitempty"`
+	Trunk              string                  `json:"trunk"`
+	MergeMode          string                  `json:"merge_mode"`
+	SourceRoots        []string                `json:"source_roots,omitempty"`
+	FactRoots          []string                `json:"fact_roots,omitempty"`
+	Contracts          []string                `json:"contracts,omitempty"`
+	TrustBoundaries    []string                `json:"trust_boundaries,omitempty"`
+	ReviewRules        []string                `json:"review_rules,omitempty"`
+	DisposableIgnored  []string                `json:"disposable_ignored,omitempty"`
+	ReviewPolicy       ReviewPolicy            `json:"review_policy,omitempty"`
+	Modules            map[string]ModuleConfig `json:"modules,omitempty"`
+}
+
+// AgentPref represents a user-scoped agent execution preference for a stage.
+type AgentPref struct {
+	Harness string `json:"harness"`
+	Model   string `json:"model"`
+	Effort  string `json:"effort,omitempty"`
+}
+
+// InteractionPrefs holds optional user-scoped interaction preferences.
+type InteractionPrefs struct {
+	Language    string `json:"language,omitempty"`
+	ConfirmMode string `json:"confirm_mode,omitempty"`
+}
+
+// UserConfig represents the user-private configuration loaded from User-Scope config.yaml.
+type UserConfig struct {
+	Present     bool                   `json:"present"`
+	Path        string                 `json:"path,omitempty"`
+	Stages      map[string][]AgentPref `json:"stages,omitempty"`
+	Interaction InteractionPrefs       `json:"interaction,omitempty"`
+}
+
+// Overrides carries one-shot CLI overrides applied in memory only.
+type Overrides struct {
+	TargetRef   string   `json:"target_ref,omitempty"`
+	ModelHint   string   `json:"model_hint,omitempty"`
+	NarrowPaths []string `json:"narrow_paths,omitempty"`
+}
+
+// EffectiveConfig is the merged read-only configuration view for a single invocation.
+type EffectiveConfig struct {
+	Repo             RepoConfig     `json:"repo"`
+	User             UserConfig     `json:"user"`
+	Overrides        Overrides      `json:"overrides"`
+	ThinEntry        ThinEntryState `json:"thin_entry"`
+	TargetRef        string         `json:"target_ref"`
+	NarrowDiagnostic bool           `json:"narrow_diagnostic"`
+}
+
+// DefaultRepoConfig returns the default RepoConfig when .mdf/config.yaml does not exist.
+func DefaultRepoConfig() RepoConfig {
+	return RepoConfig{
+		Present:   false,
+		Trunk:     "main",
+		MergeMode: "pr",
+		FactRoots: append([]string(nil), DefaultFactRoots...),
+		Modules:   map[string]ModuleConfig{},
+	}
+}
+
+// NormalizeRepoPath validates and normalizes a repository-relative POSIX path.
+func NormalizeRepoPath(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid repo path %q", raw))
+	}
+	if strings.ContainsRune(raw, '\x00') || strings.ContainsRune(raw, '\\') {
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("repo path %q must use POSIX '/' separators without NUL", raw))
+	}
+	if strings.HasPrefix(raw, "/") || (len(raw) >= 2 && raw[1] == ':' && isASCIIAlpha(raw[0])) {
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("repo path %q must be relative", raw))
+	}
+	clean := path.Clean(raw)
+	if clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("repo path %q escapes repository root", raw))
+	}
+	return clean, nil
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// ValidateTargetRef validates a CLI --against <ref> override to prevent flag injection.
+func ValidateTargetRef(ref string) error {
+	if ref == "" {
+		return errcode.New(errcode.ErrInvalidUsage, "--against ref must not be empty")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("--against ref %q must not start with '-'", ref))
+	}
+	for i := 0; i < len(ref); i++ {
+		b := ref[i]
+		if b <= 0x20 || b == 0x7f {
+			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("--against ref %q contains whitespace or control characters", ref))
+		}
+	}
+	return nil
+}
+
+// ParseRepoConfigBytes parses and validates Repo-Scope YAML bytes.
+func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
+	root, err := parseYAML(data)
+	if err != nil {
+		return RepoConfig{}, err
+	}
+	if root.kind != yamlMap {
+		return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, "repo config root must be a YAML mapping")
+	}
+
+	cfg := DefaultRepoConfig()
+	cfg.Present = true
+	factRootsSet := false
+
+	for _, k := range root.keys {
+		v := root.fields[k]
+		switch k {
+		case "harness", "model", "effort", "stages", "interaction":
+			return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in Repo-Scope config", v.line, k))
+		case "mdf_version":
+			s, err := yamlAsString(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.MDFVersion = s
+		case "mdf_checksums_sha256":
+			s, err := yamlAsString(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.MDFChecksumsSHA256 = s
+		case "trunk":
+			s, err := yamlAsString(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			if s == "" || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\r\n") {
+				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: invalid trunk branch %q", v.line, s))
+			}
+			cfg.Trunk = s
+		case "merge_mode":
+			s, err := yamlAsString(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			if s != "pr" && s != "local" {
+				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: merge_mode must be 'pr' or 'local', got %q", v.line, s))
+			}
+			cfg.MergeMode = s
+		case "source_roots":
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.SourceRoots = list
+		case "fact_roots":
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.FactRoots = list
+			factRootsSet = true
+		case "contracts":
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.Contracts = list
+		case "trust_boundaries":
+			list, err := yamlAsStringSlice(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.TrustBoundaries = list
+		case "review_rules":
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.ReviewRules = list
+		case "disposable_ignored":
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.DisposableIgnored = list
+		case "review_policy":
+			rp, err := parseReviewPolicy(v)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.ReviewPolicy = rp
+		case "modules":
+			mods, err := parseModules(v)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.Modules = mods
+		default:
+			return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown Repo-Scope key %q", v.line, k))
+		}
+	}
+
+	if !factRootsSet {
+		cfg.FactRoots = append([]string(nil), DefaultFactRoots...)
+	}
+	if err := validateModuleDependencies(cfg.Modules); err != nil {
+		return RepoConfig{}, err
+	}
+	return cfg, nil
+}
+
+func parseRepoPathList(n *yamlNode, field string) ([]string, error) {
+	raw, err := yamlAsStringSlice(n, field)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		norm, err := NormalizeRepoPath(p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
+func parseReviewPolicy(n *yamlNode) (ReviewPolicy, error) {
+	if n.kind != yamlMap {
+		return ReviewPolicy{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: review_policy must be a mapping", n.line))
+	}
+	var rp ReviewPolicy
+	for _, k := range n.keys {
+		v := n.fields[k]
+		switch k {
+		case "harness", "model", "effort":
+			return ReviewPolicy{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in review_policy", v.line, k))
+		case "min_reviewers":
+			val, err := yamlAsInt(v, "review_policy.min_reviewers")
+			if err != nil {
+				return ReviewPolicy{}, err
+			}
+			if val < 0 {
+				return ReviewPolicy{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: review_policy.min_reviewers must be >= 0", v.line))
+			}
+			rp.MinReviewers = val
+		case "require_independent":
+			val, err := yamlAsBool(v, "review_policy.require_independent")
+			if err != nil {
+				return ReviewPolicy{}, err
+			}
+			rp.RequireIndependent = val
+		default:
+			return ReviewPolicy{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown review_policy key %q", v.line, k))
+		}
+	}
+	return rp, nil
+}
+
+func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
+	if n.kind != yamlMap {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: modules must be a mapping", n.line))
+	}
+	mods := make(map[string]ModuleConfig, len(n.keys))
+	for _, modName := range n.keys {
+		mv := n.fields[modName]
+		if mv.kind != yamlMap {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must be a mapping", mv.line, modName))
+		}
+		var mc ModuleConfig
+		for _, k := range mv.keys {
+			v := mv.fields[k]
+			switch k {
+			case "harness", "model", "effort":
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in module %q", v.line, k, modName))
+			case "path":
+				s, err := yamlAsString(v, "modules."+modName+".path")
+				if err != nil {
+					return nil, err
+				}
+				norm, err := NormalizeRepoPath(s)
+				if err != nil {
+					return nil, err
+				}
+				mc.Path = norm
+			case "depends_on":
+				list, err := yamlAsStringSlice(v, "modules."+modName+".depends_on")
+				if err != nil {
+					return nil, err
+				}
+				mc.DependsOn = list
+			case "extra_inputs":
+				list, err := parseRepoPathList(v, "modules."+modName+".extra_inputs")
+				if err != nil {
+					return nil, err
+				}
+				mc.ExtraInputs = list
+			case "test_cmd":
+				s, err := yamlAsString(v, "modules."+modName+".test_cmd")
+				if err != nil {
+					return nil, err
+				}
+				mc.TestCmd = s
+			case "lint_cmd":
+				s, err := yamlAsString(v, "modules."+modName+".lint_cmd")
+				if err != nil {
+					return nil, err
+				}
+				mc.LintCmd = s
+			case "coverage_cmd":
+				s, err := yamlAsString(v, "modules."+modName+".coverage_cmd")
+				if err != nil {
+					return nil, err
+				}
+				mc.CoverageCmd = s
+			case "docs":
+				if v.kind == yamlScalar {
+					if v.scalar != "none" {
+						return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q docs scalar must be 'none', got %q", v.line, modName, v.scalar))
+					}
+					mc.DocsNone = true
+				} else {
+					list, err := parseRepoPathList(v, "modules."+modName+".docs")
+					if err != nil {
+						return nil, err
+					}
+					mc.Docs = list
+				}
+			case "parallel":
+				b, err := yamlAsBool(v, "modules."+modName+".parallel")
+				if err != nil {
+					return nil, err
+				}
+				mc.Parallel = b
+			default:
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown key %q in module %q", v.line, k, modName))
+			}
+		}
+		if mc.Path == "" {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must declare non-empty 'path'", mv.line, modName))
+		}
+		mods[modName] = mc
+	}
+	return mods, nil
+}
+
+func validateModuleDependencies(mods map[string]ModuleConfig) error {
+	names := make([]string, 0, len(mods))
+	for name := range mods {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		for _, dep := range mods[name].DependsOn {
+			if _, ok := mods[dep]; !ok {
+				return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module %q depends_on unknown module %q", name, dep))
+			}
+		}
+	}
+
+	// 3-color DFS: 0=unvisited, 1=visiting, 2=done
+	color := make(map[string]int, len(mods))
+	var stack []string
+	var dfs func(u string) error
+	dfs = func(u string) error {
+		color[u] = 1
+		stack = append(stack, u)
+		for _, dep := range mods[u].DependsOn {
+			switch color[dep] {
+			case 1:
+				start := 0
+				for i, s := range stack {
+					if s == dep {
+						start = i
+						break
+					}
+				}
+				cycle := append(append([]string(nil), stack[start:]...), dep)
+				return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module depends_on cycle detected: %s", strings.Join(cycle, " -> ")))
+			case 0:
+				if err := dfs(dep); err != nil {
+					return err
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		color[u] = 2
+		return nil
+	}
+
+	for _, name := range names {
+		if color[name] == 0 {
+			if err := dfs(name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// LoadRepoConfig loads <repoRoot>/.mdf/config.yaml; when absent, returns DefaultRepoConfig().
+func LoadRepoConfig(repoRoot string) (RepoConfig, error) {
+	cfgPath := filepath.Join(repoRoot, ".mdf", "config.yaml")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DefaultRepoConfig(), nil
+		}
+		return RepoConfig{}, errcode.Wrap(errcode.ErrInternal, "read .mdf/config.yaml", err)
+	}
+	return ParseRepoConfigBytes(data)
+}
+
+var allowedUserStages = map[string]struct{}{
+	"rfc_review":    {},
+	"design_review": {},
+	"code_review":   {},
+	"implement":     {},
+	"fact_audit":    {},
+	"clarify":       {},
+}
+
+var repoOnlyKeys = map[string]struct{}{
+	"mdf_version":          {},
+	"mdf_checksums_sha256": {},
+	"trunk":                {},
+	"merge_mode":           {},
+	"source_roots":         {},
+	"fact_roots":           {},
+	"contracts":            {},
+	"trust_boundaries":     {},
+	"review_rules":         {},
+	"disposable_ignored":   {},
+	"review_policy":        {},
+	"modules":              {},
+}
+
+// ParseUserConfigBytes parses and validates User-Scope YAML bytes.
+func ParseUserConfigBytes(data []byte) (UserConfig, error) {
+	root, err := parseYAML(data)
+	if err != nil {
+		return UserConfig{}, err
+	}
+	if root.kind != yamlMap {
+		return UserConfig{}, errcode.New(errcode.ErrConfigInvalid, "user config root must be a YAML mapping")
+	}
+
+	uc := UserConfig{
+		Present: true,
+		Stages:  map[string][]AgentPref{},
+	}
+
+	for _, k := range root.keys {
+		v := root.fields[k]
+		if _, forbidden := repoOnlyKeys[k]; forbidden {
+			return UserConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: repo-scope key %q is forbidden in User-Scope config", v.line, k))
+		}
+		switch k {
+		case "stages":
+			stages, err := parseUserStages(v)
+			if err != nil {
+				return UserConfig{}, err
+			}
+			uc.Stages = stages
+		case "interaction":
+			inter, err := parseInteractionPrefs(v)
+			if err != nil {
+				return UserConfig{}, err
+			}
+			uc.Interaction = inter
+		default:
+			return UserConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown User-Scope key %q", v.line, k))
+		}
+	}
+	return uc, nil
+}
+
+func parseUserStages(n *yamlNode) (map[string][]AgentPref, error) {
+	if n.kind != yamlMap {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stages must be a mapping", n.line))
+	}
+	out := make(map[string][]AgentPref, len(n.keys))
+	for _, stage := range n.keys {
+		if _, ok := allowedUserStages[stage]; !ok {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown user stage %q", n.fields[stage].line, stage))
+		}
+		sv := n.fields[stage]
+		if sv.kind != yamlSeq {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stage %q must be a sequence of agent preferences", sv.line, stage))
+		}
+		prefs := make([]AgentPref, 0, len(sv.items))
+		for _, item := range sv.items {
+			if item.kind != yamlMap {
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stage %q entry must be a mapping", item.line, stage))
+			}
+			var pref AgentPref
+			for _, pk := range item.keys {
+				pv := item.fields[pk]
+				switch pk {
+				case "harness":
+					s, err := yamlAsString(pv, "stages."+stage+".harness")
+					if err != nil {
+						return nil, err
+					}
+					pref.Harness = s
+				case "model":
+					s, err := yamlAsString(pv, "stages."+stage+".model")
+					if err != nil {
+						return nil, err
+					}
+					pref.Model = s
+				case "effort":
+					s, err := yamlAsString(pv, "stages."+stage+".effort")
+					if err != nil {
+						return nil, err
+					}
+					pref.Effort = s
+				default:
+					return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown agent pref key %q in stage %q", pv.line, pk, stage))
+				}
+			}
+			if pref.Harness == "" || pref.Model == "" {
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stage %q agent preference requires non-empty harness and model", item.line, stage))
+			}
+			prefs = append(prefs, pref)
+		}
+		out[stage] = prefs
+	}
+	return out, nil
+}
+
+func parseInteractionPrefs(n *yamlNode) (InteractionPrefs, error) {
+	if n.kind != yamlMap {
+		return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: interaction must be a mapping", n.line))
+	}
+	var p InteractionPrefs
+	for _, k := range n.keys {
+		v := n.fields[k]
+		switch k {
+		case "language":
+			s, err := yamlAsString(v, "interaction.language")
+			if err != nil {
+				return InteractionPrefs{}, err
+			}
+			p.Language = s
+		case "confirm_mode":
+			s, err := yamlAsString(v, "interaction.confirm_mode")
+			if err != nil {
+				return InteractionPrefs{}, err
+			}
+			if s != "ask" && s != "yolo" {
+				return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: interaction.confirm_mode must be 'ask' or 'yolo', got %q", v.line, s))
+			}
+			p.ConfirmMode = s
+		default:
+			return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown interaction key %q", v.line, k))
+		}
+	}
+	return p, nil
+}
+
+// ResolveUserConfigPath computes the User-Scope config.yaml lookup path.
+func ResolveUserConfigPath() string {
+	return resolveUserConfigPath(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
+func resolveUserConfigPath(goos string, getenv func(string) string, userHome func() (string, error)) string {
+	if v := strings.TrimSpace(getenv("MDF_CONFIG_HOME")); v != "" {
+		return filepath.Join(v, "config.yaml")
+	}
+	if v := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); v != "" {
+		return filepath.Join(v, "mdf", "config.yaml")
+	}
+	if goos == "windows" {
+		if v := strings.TrimSpace(getenv("APPDATA")); v != "" {
+			return filepath.Join(v, "mdf", "config.yaml")
+		}
+	}
+	if home, err := userHome(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "mdf", "config.yaml")
+	}
+	return ""
+}
+
+// LoadUserConfig loads the User-Scope config.yaml; when absent, returns an empty UserConfig.
+func LoadUserConfig() (UserConfig, error) {
+	p := ResolveUserConfigPath()
+	if p == "" {
+		return UserConfig{Stages: map[string][]AgentPref{}}, nil
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return UserConfig{Path: p, Stages: map[string][]AgentPref{}}, nil
+		}
+		return UserConfig{}, errcode.Wrap(errcode.ErrInternal, "read user config", err)
+	}
+	uc, err := ParseUserConfigBytes(data)
+	if err != nil {
+		return UserConfig{}, err
+	}
+	uc.Path = p
+	return uc, nil
+}
+
+// LoadEffective loads Repo-Scope and User-Scope configurations, verifies symmetric
+// pin consistency, and applies one-shot CLI overrides in memory.
+func LoadEffective(repoRoot string, ov Overrides) (EffectiveConfig, error) {
+	if ov.TargetRef != "" {
+		if err := ValidateTargetRef(ov.TargetRef); err != nil {
+			return EffectiveConfig{}, err
+		}
+	}
+	normNarrow := make([]string, 0, len(ov.NarrowPaths))
+	for _, p := range ov.NarrowPaths {
+		norm, err := NormalizeRepoPath(p)
+		if err != nil {
+			return EffectiveConfig{}, err
+		}
+		normNarrow = append(normNarrow, norm)
+	}
+	ov.NarrowPaths = normNarrow
+
+	repoCfg, err := LoadRepoConfig(repoRoot)
+	if err != nil {
+		return EffectiveConfig{}, err
+	}
+	thin, err := InspectThinEntry(repoRoot)
+	if err != nil {
+		return EffectiveConfig{}, err
+	}
+	if err := ValidateSymmetricPin(repoCfg, thin); err != nil {
+		return EffectiveConfig{}, err
+	}
+	userCfg, err := LoadUserConfig()
+	if err != nil {
+		return EffectiveConfig{}, err
+	}
+
+	target := repoCfg.Trunk
+	if ov.TargetRef != "" {
+		target = ov.TargetRef
+	}
+
+	return EffectiveConfig{
+		Repo:             repoCfg,
+		User:             userCfg,
+		Overrides:        ov,
+		ThinEntry:        thin,
+		TargetRef:        target,
+		NarrowDiagnostic: len(ov.NarrowPaths) > 0,
+	}, nil
+}
