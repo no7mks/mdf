@@ -8,6 +8,7 @@ from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.lifecycle.delivery_state import locate, read_json
 from mdf_core.lifecycle.roster import owner_branch
 from mdf_core.reviewing.context import effective_rules, rules_fingerprint
+from mdf_core.reviewing.evidence import current_session
 from mdf_core.reviewing.history import instance_pointer
 from mdf_core.reviewing.scope import changed_paths, review_paths
 from mdf_core.reviewing.planning import freeze
@@ -19,6 +20,13 @@ from mdf_core.workspace.workflow_policy import trunk_branch
 
 
 def delivery_of(repo):
+    session = current_session(repo)
+    if session is not None:
+        return session.live_delivery(lambda: _delivery_of(repo, session), consumer="prepare.delivery_of")
+    return _delivery_of(repo, None)
+
+
+def _delivery_of(repo, session):
     branch = branch_name(repo)
     if not branch_details(branch, repo=repo)["supported"]:
         return None
@@ -30,6 +38,8 @@ def delivery_of(repo):
         ledger = repo / "changes/unreleased" / details["slug"] / "delivery.json"
         if not ledger.exists():
             return None
+    if session is not None:
+        return session.live_locate(lambda: locate(repo), consumer="prepare.delivery_of")[1]
     return locate(repo)[1]
 
 
@@ -50,8 +60,18 @@ def left_endpoint(repo, against, data, initial_base=None):
 
 def rule_changes(repo, base, head, dirty):
     paths = {".mdf/modules.yaml", "AGENTS.md"}
-    old_manifest = git(repo, "show", f"{base}:.mdf/manifest.yaml", check=False)
-    old = parse_yaml(old_manifest.stdout) if not old_manifest.returncode else {}
+    session = current_session(repo)
+    if session is not None and not dirty:
+        base_oid = sha(repo, base)
+        raw_old = session.manifest_show_optional(
+            base_oid,
+            lambda: (lambda p: None if p.returncode else p.stdout)(git(repo, "show", f"{base_oid}:.mdf/manifest.yaml", check=False)),
+            consumer="prepare.rule_changes",
+        )
+        old = parse_yaml(raw_old) if raw_old is not None else {}
+    else:
+        old_manifest = git(repo, "show", f"{base}:.mdf/manifest.yaml", check=False)
+        old = parse_yaml(old_manifest.stdout) if not old_manifest.returncode else {}
     new = load_manifest(repo) if dirty else manifest_at(repo, head)
     from .fact_rules import declared_rule_paths
     old_rule = dict(declared_rule_paths(old)).get("code-review")
@@ -86,7 +106,9 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     from .attempt import authorize, delivery_at
     if ref and data:
         data = delivery_at(repo, head, data)[1]
-    dirty = not ref and not git_is_clean(repo)
+    session = current_session(repo)
+    clean = session.live_clean(lambda: git_is_clean(repo), consumer="prepare.local") if (session is not None and not ref) else (True if ref else git_is_clean(repo))
+    dirty = not ref and not clean
     rules, config = effective_rules(repo, head, head)
     clear = prior_clear if ref else clear_commits.load(repo, "code_review")
     pointer = instance_pointer(repo, data) if data and not ref and (not against or single) else None
