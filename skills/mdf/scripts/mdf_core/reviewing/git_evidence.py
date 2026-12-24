@@ -5,6 +5,7 @@ import subprocess
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.workspace.merge_policy import ancestor
+from .evidence import current_session
 from .worktree import git
 
 REGULAR = {'100644', '100755'}
@@ -18,9 +19,7 @@ def batch(repo, args, values, sep='\n'):
     return b'' if args[0] == 'check-attr' and proc.stderr else proc.stdout
 
 
-def changes(repo, commits):
-    if not commits:
-        return {}
+def _changes_raw(repo, commits):
     raw = batch(repo, ['diff-tree', '--stdin', '-r', '--root', '--raw', '--numstat', '--no-renames', '-z',
                        '--no-abbrev', '--no-ext-diff', '--no-textconv'], commits)
     result = defaultdict(dict)
@@ -35,6 +34,19 @@ def changes(repo, commits):
         elif item:
             commit = item
     return result
+
+
+def changes(repo, commits):
+    if not commits:
+        return {}
+    session = current_session(repo)
+    if session is not None:
+        items = list(commits)
+        if all(' ' in item for item in items):
+            return session.diff_tree_explicit(items, lambda missing: _changes_raw(repo, missing), consumer='git_evidence.changes')
+        if all(' ' not in item for item in items):
+            return session.diff_tree_default(items, lambda missing: _changes_raw(repo, missing), consumer='git_evidence.changes')
+    return _changes_raw(repo, commits)
 
 
 def blob_contents(repo, oids, *, prefix=None):
@@ -81,6 +93,9 @@ def text_attributes(values):
 
 
 def reachable(repo, *args):
+    session = current_session(repo)
+    if session is not None:
+        return session.reachable(args, lambda: set(git(repo, 'rev-list', *args).stdout.split()), consumer='git_evidence.reachable')
     return set(git(repo, 'rev-list', *args).stdout.split())
 
 

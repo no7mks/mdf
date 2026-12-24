@@ -3,6 +3,7 @@ from pathlib import Path
 
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from .adjudication import closures, outcome
+from .evidence import current_session, json_equal
 from .incremental_route import old_findings
 from .report import require
 
@@ -20,10 +21,16 @@ def revisions(root):
     return rows
 
 
-def inputs(root):
+def inputs(root, *, pending_summary=None):
     # 与 boundary_input 同样绑定 2A 交卷时间。保留原始逐页回执，纠正不能使旧裁定失去依据。
-    return [[p.name, read_json(p), p.stat().st_mtime_ns if p.name.startswith('r') else None]
+    rows = [[p.name, read_json(p), p.stat().st_mtime_ns if p.name.startswith('r') else None]
             for p in sorted((root / 'reports').glob('*.json'))]
+    if pending_summary is not None:
+        summary_path, sealed_body = pending_summary
+        if not any(row[0] == summary_path.name for row in rows):
+            rows.append([summary_path.name, sealed_body, None])
+            rows.sort(key=lambda item: item[0])
+    return rows
 
 
 def original(ctx, files):
@@ -86,24 +93,31 @@ def evaluate(record, report, request, previous):
     report['decision'] = outcome(record['plan'], report, local=True)
 
 
-def replay(root, ctx, record, report, *, writing=False):
+def replay(root, ctx, record, report, *, writing=False, pending_summary=None):
+    session = current_session()
     rows = revisions(root)
+    path = root / NAME
+    if session is not None:
+        if path.exists():
+            session.record_file(path, consumer='adjudications')
+        else:
+            session.record_absence('no_adjudications', str(path), consumer='adjudications')
     if not rows:
         if not writing and record['delivery'] and (old_findings(report) or closures(record['plan'], report)):
             require(False, f'缺少 {root / NAME}，请先在本层 --stage adjudicate')
         report.update(adjudications=[], closures=[], decision='pass')
         return
-    files = inputs(root)
+    files = inputs(root, pending_summary=pending_summary)
     previous = None
     for i, row in enumerate(rows):
         where = f'{root / NAME} revisions[{i}]'
         require(isinstance(row, dict) and {'request', 'receipts'} <= row.keys(), f'{where} 字段缺失')
         saved = row['receipts']
-        current = saved == files
+        current = json_equal(saved, files)
         require(writing or i < len(rows) - 1 or current, f'{where} 输入摘要漂移，核实纠正依据')
         source = report if current else original(ctx, saved)
         evaluate(record, source, row['request'], previous)
-        require(row == revision(record, saved, row['request'], source['decision']), f'{where} 输入或裁定摘要漂移')
+        require(json_equal(row, revision(record, saved, row['request'], source['decision'])), f'{where} 输入或裁定摘要漂移')
         previous = row
     report['adjudications_sha256'] = previous['sha256']
 

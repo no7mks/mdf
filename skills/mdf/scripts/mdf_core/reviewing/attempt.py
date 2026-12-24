@@ -5,11 +5,19 @@ from pathlib import Path
 from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_json
 from mdf_core.lifecycle.incremental_plan import build_plan, target_refs
 from mdf_core.workspace.gitutil import current_branch
+from .evidence import current_session, json_equal, read_recorded_json
 from .report import require
 from .worktree import git, sha
 
 
 def identity(repo, data):
+    session = current_session(repo)
+    if session is not None:
+        return session.live_identity(data, lambda: _identity(repo, data), consumer='attempt.identity')
+    return _identity(repo, data)
+
+
+def _identity(repo, data):
     branch = data['branch']
     instance = git(repo, 'config', '--local', '--get', f'branch.{branch}.mdf-instance', check=False).stdout.strip()
     if not instance:
@@ -20,6 +28,13 @@ def identity(repo, data):
 
 
 def delivery_at(repo, head, data):
+    session = current_session(repo)
+    if session is not None:
+        return session.delivery_at(head, data, lambda: _delivery_at(repo, head, data), consumer='attempt.delivery_at')
+    return _delivery_at(repo, head, data)
+
+
+def _delivery_at(repo, head, data):
     from mdf_core.lifecycle.roster import require_roster
     for folder in ('changes/unreleased', 'changes'):
         name = f"{folder}/{data['slug']}"
@@ -84,9 +99,9 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
         state['superseded'] = freeze(state)
         state['review_bound'] = False
     if not old:
-        from .history import pointer_file
-        pointer = pointer_file(repo, data)
-        state['review_pointer'] = digest(read_json(pointer)) if pointer.is_file() else None
+        from .history import instance_pointer
+        pointer = instance_pointer(repo, data)
+        state['review_pointer'] = digest(pointer) if pointer is not None else None
     state.update(review_snapshot=snap, review_remote=remote_of(state), snapshot_sha256=digest(snap))
     require(read_json(path) == expected and sha(repo, 'HEAD') == head, '合流期间 HEAD 漂移')
     write_json(path, state)
@@ -95,11 +110,15 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
 
 def states(repo, data):
     from mdf_core.lifecycle import catchup, target_integration
+    session = current_session(repo)
     for kind, module, done in [('catch-up', catchup, 'completed_head'), ('incremental-integration', target_integration, 'accepted_head')]:
         path = module.state_path(repo, data['branch'])
         if path.is_file():
-            value = read_json(path)
+            value = read_recorded_json(path, session, consumer='integration_bound')
             yield path, kind, value, value.get(done)
+        elif session is not None:
+            require(not path.is_symlink(), f'{path} 不得为 symlink')
+            session.record_absence('attempt_state_absent', str(path), consumer='integration_bound')
 
 
 def active(repo, data):
@@ -121,9 +140,10 @@ def active(repo, data):
 
 
 def authorize(repo, data, review, left, head, saved=None, *, observed=None, anchor=None):
+    current = None
     if saved is None:
-        attempt = active(repo, data)
-        snap = attempt[1]['review_snapshot'] if attempt else None
+        current = active(repo, data)
+        snap = current[1]['review_snapshot'] if current else None
     else:
         snap = saved.get('review_snapshot')
     if not snap:
@@ -136,14 +156,23 @@ def authorize(repo, data, review, left, head, saved=None, *, observed=None, anch
     actual = build_plan(repo, None, fixed, left, explicit_head=head, ref_oids=refs)
     require(actual['review'] == review, '冻结合流证据与 Git 不符')
     from .rechecks import check_frozen_parent
-    if observed is None:
+    session = current_session(repo)
+    if observed is None or (session is not None and session.two_pass):
         check_frozen_parent(repo, data, snap, anchor=anchor)
     else:
         from .history import Evaluation
         confirmation = Evaluation()
-        with confirmation.reading():
+        with confirmation.reading(independent=True):
             check_frozen_parent(repo, data, snap, anchor=anchor)
         require(confirmation.evidence() == observed.evidence(), '合流父证据已变化或丢失')
+    if session is not None:
+        session.record_edge(
+            'integration_bound', f'{left}..{head}', anchor['last'] if anchor else None,
+            historical=saved is not None,
+            attempt_path=str(current[0]) if current else None,
+            left=left, head=head, branch=data['branch'], slug=data['slug'], start=data['start_commit'],
+            ref_oids=tuple(sorted(set(refs.values()))),
+        )
     return snap
 
 
@@ -154,9 +183,11 @@ def binding(root, record):
 
 
 def check_binding(repo, root, record):
-    attempt = active(repo, locate(repo)[1])
-    require(attempt and attempt[1]['review_snapshot'] == record['review_snapshot']
-            and attempt[1].get('review_binding') == binding(root, record), '当前合流绑定与派发不符')
+    session = current_session(repo)
+    data = session.live_locate(lambda: locate(repo), consumer='attempt.check_binding')[1] if session is not None else locate(repo)[1]
+    attempt = active(repo, data)
+    require(attempt and json_equal(attempt[1]['review_snapshot'], record['review_snapshot'])
+            and json_equal(attempt[1].get('review_binding'), binding(root, record)), '当前合流绑定与派发不符')
     return attempt
 
 
@@ -167,7 +198,7 @@ def complete_bound(repo, path, state, head, remote, *, retry_check=None):
         from .rechecks import check_frozen_parent
         if state.get('review_bound'):
             from .history import Evaluation
-            with Evaluation().reading():
+            with Evaluation().reading(independent=True):
                 check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])
         else:
             check_frozen_parent(repo, locate(repo)[1], state['review_snapshot'])

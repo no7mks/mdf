@@ -10,6 +10,7 @@ from mdf_core.lifecycle.incremental_plan import classify, config_paths, rule_pat
 from mdf_core.workspace.gitutil import git_common_dir
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import delivery_at, identity
+from .evidence import current_session, read_recorded_json
 from .git_evidence import blob_contents, changes
 from .worktree import git
 
@@ -53,6 +54,13 @@ def tree_entry(repo, ref, path):
 def commits_between(repo, left, head):
     if left == head:
         return []
+    session = current_session(repo)
+    if session is not None:
+        return session.commits_between(left, head, lambda: _commits_between(repo, left, head), consumer='materials.commits_between')
+    return _commits_between(repo, left, head)
+
+
+def _commits_between(repo, left, head):
     if not ancestor(repo, left, head):
         fail('材料区间不是祖先链', left=left, head=head, reason='not_ancestor',
              next_action='回到原冻结范围恢复真实证据')
@@ -106,27 +114,41 @@ def added_material(path, folder):
 
 def load_proof(repo, data, head, proofs, left, tip):
     path = proof_path(repo, data, head)
+    session = current_session(repo)
     if proofs is not None:
         item = next((row for row in proofs if row['head'] == head), None)
         if not item or not path.is_file():
             fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='missing_proof',
                  next_action='合回后缺历史证明只允许恢复原冻结范围的真实证据')
-        body = read_json(path)
+        body = read_recorded_json(path, session, consumer='material_proof')
         if digest(body) != item['sha256']:
             fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='proof_digest',
                  next_action='恢复原 consolidate 证明原件再重验')
+        if session is not None:
+            session.record_material_proof(
+                path, item['sha256'], left=left, head=tip, commit=head,
+                missing_next_action='合回后缺历史证明只允许恢复原冻结范围的真实证据',
+                stamp=session._files.get(str(path)),
+            )
         return body
     from mdf_core.lifecycle.consolidation import record_path
     receipt = record_path(repo, data['branch'])
-    state = read_json(receipt) if receipt.is_file() else {}
+    state = read_recorded_json(receipt, session, consumer='material_proof') if receipt.is_file() else {}
     listed = {row['head']: row['sha256'] for row in state.get('proofs', [])}
     if head not in listed or not path.is_file():
         fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='missing_proof',
              next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口')
-    body = read_json(path)
+    body = read_recorded_json(path, session, consumer='material_proof')
     if digest(body) != listed[head]:
         fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='proof_digest',
              next_action='恢复原 consolidate 证明原件再重验')
+    if session is not None:
+        session.record_material_proof(
+            path, listed[head], left=left, head=tip, commit=head,
+            missing_next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口',
+            receipt_path=str(receipt),
+            stamp=session._files.get(str(path)),
+        )
     return body
 
 
@@ -261,8 +283,10 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
 
 def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     used = []
-    for tip, base in commits_between(repo, left, head):
-        items = changes(repo, {tip}).get(tip, {})
+    commits = commits_between(repo, left, head)
+    all_changes = changes(repo, {tip for tip, _ in commits}) if commits else {}
+    for tip, base in commits:
+        items = all_changes.get(tip, {})
         if config_paths(items):
             path = config_paths(items)[0]
             fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config',

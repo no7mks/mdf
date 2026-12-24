@@ -386,6 +386,135 @@ def test_first_aggregate_direct_parent(python_exe, tmp_path, stage):
     assert packet(exe, repo, child, '--stage', 'boundary').returncode and not summary.exists()
 
 
+def test_first_supplement_rechecks_parent_after_exclusive_summary(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import record_publish
+
+    repo, full = root(python_exe, tmp_path, 'code-review')
+    old_receipts(python_exe, repo, full, B, large=True)
+    assert payload(record(python_exe, repo, full))['result']['recorded']
+    (repo / A).write_text('updated\n')
+    commit(repo)
+    run = full / 'next'
+    payload(packet(python_exe, repo, run))
+    finding = old_receipts(python_exe, repo, run, B)
+    assert (run / 'reports/boundary-2.json').exists()
+    adjudicate(python_exe, repo, run)
+    summary = run / 'reports/boundary.json'
+    expected = read(summary)
+    summary.unlink()
+    log = tmp_path / 'before.log'
+    log.write_bytes(b'failure')
+    evidence = dict(steps='回滚', expected='不重载', actual='误重载', command='check', log_ref=str(log),
+                    log_sha256=sha256(log.read_bytes()).hexdigest())
+    bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', paths=[B], evidence=evidence)
+    look = dict(site(python_exe, repo, tmp_path), action='look', source_ref='look', message='只读', paths=[B], bundle=bundle)
+    allow = dict(look, action='allow', source_ref='allow', message='准修')
+    events = journal(repo, look['identity'])
+    write = record_publish._write_summary_exclusive
+    winner = []
+
+    def compete(path, value):
+        save(path, {'winner': True})
+        winner.append(path.stat().st_ino)
+        write(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, '_write_summary_exclusive', compete)
+        assert '拒绝覆盖赢家' in recover(python_exe, repo, tmp_path, look).stderr
+    assert not events.exists() and read(summary) == {'winner': True} and winner == [summary.stat().st_ino]
+    summary.unlink()
+
+    moved = tmp_path / 'moved.json'
+    for event, original in ((look, run / 'reports/r1.json'), (allow, run / 'adjudications.json')):
+        def drop(path, value):
+            write(path, value)
+            original.rename(moved)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(record_publish, '_write_summary_exclusive', drop)
+            denied = recover(python_exe, repo, tmp_path, event)
+        assert denied.returncode and original.name in denied.stderr
+        assert not events.exists() and read(summary) == expected
+        moved.rename(original)
+        summary.unlink()
+
+    request = payload(recover(python_exe, repo, tmp_path, look))['result']['request']
+    assert read(summary) == expected and len(read(events)['events']) == 1
+    summary.rename(moved)
+    denied = recover(python_exe, repo, tmp_path, allow)
+    assert denied.returncode and not summary.exists() and len(read(events)['events']) == 1
+    moved.rename(summary)
+    assert payload(recover(python_exe, repo, tmp_path, allow))['result']['request'] == request
+
+
+@pytest.mark.parametrize('action', ['look', 'allow', 'repair'])
+def test_summary_recheck_reads_each_marker_once_after_write(python_exe, tmp_path, monkeypatch, action):
+    from mdf_core.reviewing import rechecks
+    from test_review_packets import repair_chain
+    from test_review_recheck import recheck
+    from .test_review_record_v3 import _make_multipage_layer
+
+    repo, full, last = repair_chain(python_exe, tmp_path, 0)
+    assert payload(record(python_exe, repo, full))['result']['recorded']
+    markers = []
+    for n in range(3):
+        left = sha(repo)
+        (repo / 'src/file01.py').write_text(f'recheck = {n}\n')
+        commit(repo)
+        last, _ = recheck(python_exe, repo, left, last)
+        markers.append(last / 'recheck.json')
+    for n in range(26):
+        (repo / f'src/file{n:02}.py').write_text(f'updated = {n}\n')
+    commit(repo)
+    run = last / 'next'
+    payload(packet(python_exe, repo, run))
+    summary = _make_multipage_layer(python_exe, repo, run, with_finding=True)
+    adjudicate(python_exe, repo, run)
+    expected = read(summary)
+    summary.unlink()
+
+    if action == 'repair':
+        left = sha(repo)
+        (repo / 'src/file00.py').write_text('fixed = 2\n')
+        commit(repo)
+        published = run / 'repair/plan.json'
+        args = ('review-packet', '--repo', str(repo), '--output-dir', str(run / 'repair'), '--against', left, '--single-incremental')
+    else:
+        log = tmp_path / 'before.log'
+        log.write_bytes(b'failure')
+        evidence = dict(steps='回滚', expected='不重载', actual='误重载', command='check', log_ref=str(log),
+                        log_sha256=sha256(log.read_bytes()).hexdigest())
+        finding = read(run / 'reports/r1.json')['findings'][0]['id']
+        bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', paths=[B], evidence=evidence)
+        event = tmp_path / 'event.json'
+        base = site(python_exe, repo, tmp_path)
+        save(event, dict(base, action=action, source_ref=action, message='只读' if action == 'look' else '准修', paths=[B], bundle=bundle))
+        published = journal(repo, base['identity'])
+        args = ('review-recovery', '--repo', str(repo), '--event-file', str(event))
+
+    before, after = set(), []
+    original = rechecks.read_recorded_json
+
+    def observe(path, session, **kwargs):
+        if path.name == 'recheck.json':
+            if summary.exists():
+                after.append((session, path))
+            else:
+                before.add(session)
+        return original(path, session, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, 'read_recorded_json', observe)
+        result = payload(mdf(python_exe, *args))['result']
+    assert read(summary) == expected and after
+    fresh = after[0][0]
+    assert fresh is not None and fresh not in before and not fresh.two_pass
+    assert after == [(fresh, marker) for marker in markers]
+    stamps = [p.stat().st_mtime_ns for p in (summary, published)]
+    assert payload(mdf(python_exe, *args))['result'] == result
+    assert [p.stat().st_mtime_ns for p in (summary, published)] == stamps
+
+
 @pytest.mark.parametrize('scenario', ['prefix', 'revert', 'repeat', 'dirty', 'drift', 'nested'])
 def test_window_boundaries(python_exe, tmp_path, scenario):
     exe = python_exe

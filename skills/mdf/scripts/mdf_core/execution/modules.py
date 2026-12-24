@@ -195,15 +195,32 @@ def modules_path(repo: Path) -> Path:
 
 def source_modules(repo: Path, ref: str) -> tuple[ModulesConfig, str]:
     """固定提交中的 module 配置与原文，禁止读取工作区或 replacement ref。"""
+    from mdf_core.reviewing.evidence import current_session
     from mdf_core.workspace.gitutil import policy_file
 
-    item = policy_file(repo, ref, MODULES_PATH, replace=False)
-    if item is None:
-        raise MDFError(f"{ref} 缺少 {MODULES_PATH}", code="modules_missing")
-    plain, raw = item
-    if not plain:
-        raise MDFError(f"{MODULES_PATH} 必须是普通文件", code="modules_invalid")
-    return parse_modules(parse_yaml(raw)), raw
+    def _load() -> tuple[ModulesConfig, str]:
+        if session is not None:
+            item = session.policy_file(
+                ref,
+                MODULES_PATH,
+                replace=False,
+                check=True,
+                loader=lambda: policy_file(repo, ref, MODULES_PATH, replace=False),
+                consumer="modules.source_modules",
+            )
+        else:
+            item = policy_file(repo, ref, MODULES_PATH, replace=False)
+        if item is None:
+            raise MDFError(f"{ref} 缺少 {MODULES_PATH}", code="modules_missing")
+        plain, raw = item
+        if not plain:
+            raise MDFError(f"{MODULES_PATH} 必须是普通文件", code="modules_invalid")
+        return parse_modules(parse_yaml(raw)), raw
+
+    session = current_session(repo)
+    if session is not None:
+        return session.source_modules(ref, _load, consumer="modules.source_modules")
+    return _load()
 
 
 def load_modules(repo: Path) -> ModulesConfig:

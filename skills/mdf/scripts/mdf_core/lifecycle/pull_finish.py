@@ -1,5 +1,6 @@
 """用平台 PR/MR 与 Git refs 执行提交、合并核验与清理。"""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 
@@ -169,13 +170,26 @@ def check_source(repo, state):
         raise MDFError("已合并 PR/MR 之外仍有源提交，保留现场", code="pull_state_changed")
 
 
+_HELD_FINISH_LOCKS = ContextVar("held_finish_locks", default=frozenset())
+
+
+def holding_finish_lock(repo) -> bool:
+    from mdf_core.workspace.gitutil import git_common_dir
+    return git_common_dir(repo).resolve() in _HELD_FINISH_LOCKS.get()
+
+
 @contextmanager
 def finish_lock(repo):
     """锁住同一 Git common dir 的 PR 收口；进程退出时由 OS 自动释放。"""
     from mdf_core.workspace.squash import common_dir
-    path = common_dir(repo) / "mdf/.finish.lock"
+    common = common_dir(repo).resolve()
+    path = common / "mdf/.finish.lock"
     with file_lock(path, "另一个 PR、sync 或 pm 操作正在使用此仓库，请稍后重试", "finish_busy"):
-        yield
+        token = _HELD_FINISH_LOCKS.set(_HELD_FINISH_LOCKS.get() | {common})
+        try:
+            yield
+        finally:
+            _HELD_FINISH_LOCKS.reset(token)
 
 
 def require_feature_identity(repo, source, ref):

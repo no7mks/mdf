@@ -64,7 +64,28 @@ def empty_chain(path):
     path.write_text(json.dumps(body))
 
 
-def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path):
+def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import history, replay
+
+    def check_redispatch(child, options, parents):
+        # 只统计候选链发现读取。选中的直接父、验权和发布前复核各自仍需实读。
+        seen = []
+        accepted, discover = history.accepted, history._merge_chain
+
+        def observe(folder):
+            seen.append((history.current_session(repo).phase, folder))
+            return accepted(folder)
+
+        def counted(*args):
+            with monkeypatch.context() as patch:
+                patch.setattr(history, 'accepted', observe)
+                return discover(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(history, '_merge_chain', counted)
+            payload(packet(exe, repo, child, *options))
+        assert seen == [(phase, parent) for phase in ('A', 'B') for parent in parents]
+
     exe = python_exe
     repo, _, root, origin, recorded = merge_ready(exe, tmp_path)
     plan, opts = integrate(exe, repo, tmp_path)
@@ -80,6 +101,7 @@ def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path)
     assert second['review_snapshot']['parent_sha256'] == first['review_snapshot']['parent_sha256']
     nxt = run / 'next'
     payload(packet(exe, repo, nxt, *nxt_opts))
+    check_redispatch(nxt, nxt_opts, [run])
     complete_merge(exe, repo, nxt)
     advance_target(origin, 'third note')
     third_plan, third_opts = integrate(exe, repo, tmp_path)
@@ -87,6 +109,25 @@ def test_consecutive_merges_verify_e_and_drop_old_rechecks(python_exe, tmp_path)
     assert third['review_snapshot']['review_rechecks'] == []
     payload(packet(exe, repo, nxt / 'next', *third_opts))
     assert plan['base'] and nxt_plan['base'] and third_plan['base'] and recorded['head']
+
+    # 在 A 和 B 之间移走最早的 verification，B 必须由真实状态重新发现并拒绝。
+    oldest = run / 'verification.json'
+    moved = tmp_path / 'missing-verification.json'
+    pending = target_integration.state_path(repo, 'feature/service-health')
+    before = pending.read_bytes(), parent_files(repo, recorded)
+    reverify = replay.reverify_redispatch
+
+    def drop_oldest(*args, **kwargs):
+        oldest.rename(moved)
+        return reverify(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(replay, 'reverify_redispatch', drop_oldest)
+        error = error_of(packet(exe, repo, nxt / 'next', *third_opts))
+    assert error['error'] == 'invalid_delivery' and '无法读取记录: verification.json' in error['message']
+    moved.rename(oldest)
+    check_redispatch(nxt / 'next', third_opts, [nxt, run])
+    assert (pending.read_bytes(), parent_files(repo, recorded)) == before
 
 
 def parent_files(repo, recorded):

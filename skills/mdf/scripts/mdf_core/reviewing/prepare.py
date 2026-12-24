@@ -8,6 +8,7 @@ from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.lifecycle.delivery_state import locate, read_json
 from mdf_core.lifecycle.roster import owner_branch
 from mdf_core.reviewing.context import effective_rules, rules_fingerprint
+from mdf_core.reviewing.evidence import current_session
 from mdf_core.reviewing.history import instance_pointer
 from mdf_core.reviewing.scope import changed_paths, review_paths
 from mdf_core.reviewing.planning import freeze
@@ -19,6 +20,13 @@ from mdf_core.workspace.workflow_policy import trunk_branch
 
 
 def delivery_of(repo):
+    session = current_session(repo)
+    if session is not None:
+        return session.live_delivery(lambda: _delivery_of(repo, session), consumer="prepare.delivery_of")
+    return _delivery_of(repo, None)
+
+
+def _delivery_of(repo, session):
     branch = branch_name(repo)
     if not branch_details(branch, repo=repo)["supported"]:
         return None
@@ -30,6 +38,8 @@ def delivery_of(repo):
         ledger = repo / "changes/unreleased" / details["slug"] / "delivery.json"
         if not ledger.exists():
             return None
+    if session is not None:
+        return session.live_locate(lambda: locate(repo), consumer="prepare.delivery_of")[1]
     return locate(repo)[1]
 
 
@@ -50,8 +60,18 @@ def left_endpoint(repo, against, data, initial_base=None):
 
 def rule_changes(repo, base, head, dirty):
     paths = {".mdf/modules.yaml", "AGENTS.md"}
-    old_manifest = git(repo, "show", f"{base}:.mdf/manifest.yaml", check=False)
-    old = parse_yaml(old_manifest.stdout) if not old_manifest.returncode else {}
+    session = current_session(repo)
+    if session is not None and not dirty:
+        base_oid = sha(repo, base)
+        raw_old = session.manifest_show_optional(
+            base_oid,
+            lambda: (lambda p: None if p.returncode else p.stdout)(git(repo, "show", f"{base_oid}:.mdf/manifest.yaml", check=False)),
+            consumer="prepare.rule_changes",
+        )
+        old = parse_yaml(raw_old) if raw_old is not None else {}
+    else:
+        old_manifest = git(repo, "show", f"{base}:.mdf/manifest.yaml", check=False)
+        old = parse_yaml(old_manifest.stdout) if not old_manifest.returncode else {}
     new = load_manifest(repo) if dirty else manifest_at(repo, head)
     from .fact_rules import declared_rule_paths
     old_rule = dict(declared_rule_paths(old)).get("code-review")
@@ -81,14 +101,44 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
           bound_plan=None, repair=False, planned=None):
+    if ref is None:
+        from .record_publish import read_consistent
+        return read_consistent(
+            repo,
+            lambda: _local(
+                repo, against, force, initial_base, single=single, waive=waive, frozen=frozen, observed=observed,
+                ref=ref, previous=previous, prior_plan=prior_plan, prior_clear=prior_clear, saved=saved,
+                history_verified=history_verified, verify_recheck=verify_recheck, purpose=purpose, identity=identity,
+                left=left, head=head, parent_sha256=parent_sha256, recovery=recovery, anchor=anchor,
+                bound_plan=bound_plan, repair=repair, planned=planned,
+            ),
+        )
+    return _local(
+        repo, against, force, initial_base, single=single, waive=waive, frozen=frozen, observed=observed,
+        ref=ref, previous=previous, prior_plan=prior_plan, prior_clear=prior_clear, saved=saved,
+        history_verified=history_verified, verify_recheck=verify_recheck, purpose=purpose, identity=identity,
+        left=left, head=head, parent_sha256=parent_sha256, recovery=recovery, anchor=anchor,
+        bound_plan=bound_plan, repair=repair, planned=planned,
+    )
+
+
+def _local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None, observed=None,
+           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
+           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
+           bound_plan=None, repair=False, planned=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
     if ref and data:
         data = delivery_at(repo, head, data)[1]
-    dirty = not ref and not git_is_clean(repo)
+    session = current_session(repo)
+    clean = session.live_clean(lambda: git_is_clean(repo), consumer="prepare.local") if (session is not None and not ref) else (True if ref else git_is_clean(repo))
+    dirty = not ref and not clean
     rules, config = effective_rules(repo, head, head)
-    clear = prior_clear if ref else clear_commits.load(repo, "code_review")
+    clear = prior_clear if ref else (
+        session.live_clear("code_review", lambda: clear_commits.load(repo, "code_review"), consumer="prepare.local")
+        if session is not None else clear_commits.load(repo, "code_review")
+    )
     pointer = instance_pointer(repo, data) if data and not ref and (not against or single) else None
     if pointer and not against and frozen is None:
         clear = pointer["head"]
@@ -216,12 +266,54 @@ def command_review_record(args):
     require_git_root(repo)
     from mdf_core.lifecycle.pull_finish import finish_lock
     with finish_lock(repo):
-        return _review_record(repo, args)
+        try:
+            return _review_record(repo, args)
+        except clear_commits.ClearLockWaited as waited:
+            # 已释放 clear 锁并清除本次未生效的 journal。完整重选一次，连续争用交还原入口。
+            return _review_record(repo, args, retry=waited)
 
 
-def _review_record(repo, args):
+def _record_intent(repo, data, left, head, args):
+    if args.failed or not data or not args.run_dir or args.head != head:
+        return None
+    from .attempt import identity
+    from .local_context import destination
+    try:
+        return dict(
+            repo=str(repo),
+            identity=identity(repo, data),
+            left=left,
+            head=head,
+            initial_base=args.initial_base,
+            run_dir=str(destination(repo, args.run_dir)),
+        )
+    except MDFError:
+        return None
+
+
+def _review_record(repo, args, *, retry=None):
+    from contextlib import ExitStack
+    from mdf_core.workspace.gitutil import review_object_reads
+
+    # 固定对象从入口读到 A 结束。遇到恢复或幂等重验，先退出本次读取范围。
+    with ExitStack() as entry:
+        if not args.failed:
+            entry.enter_context(review_object_reads(fresh=True))
+        return _record_request(repo, args, retry, entry)
+
+
+def _record_request(repo, args, retry, entry):
+    from .record_publish import is_already_recorded, journal_path, publish_record, reconcile_pending, verify_idempotent_record
+
     data = delivery_of(repo)
     left, head = sha(repo, args.against), sha(repo, args.head)
+    jpath = journal_path(repo)
+    if jpath.exists() or jpath.is_symlink():
+        entry.close()
+        entry = None
+        if reconcile_pending(repo, holding_finish_lock=True, match_intent=_record_intent(repo, data, left, head, args)):
+            emit({"ok": True, "operation": "review-record", "result": {"recorded": True}})
+            return
     clear = clear_commits.load(repo, "code_review")
     recorded, reason = False, None
     if not data:
@@ -230,20 +322,23 @@ def _review_record(repo, args):
         reason = "dirty_worktree"
     elif args.head != head or head != sha(repo, "HEAD"):
         reason = "head_mismatch"
+    elif retry is not None and clear != retry.expected_clear:
+        reason = "clear_changed"
     else:
         from mdf_core.execution.modules import source_modules
         config, _ = source_modules(repo, head)
         if args.failed:
             from .history import pointer_file
             # 同一 clone 共享 clear，各实例按自己已记录的端点判断旧指针是否失效。
+            current_pointer = instance_pointer(repo, data)
             pointer = pointer_file(repo, data)
-            prior = read_json(pointer)["head"] if pointer.is_file() else None
+            prior = current_pointer["head"] if current_pointer else None
             reason = _review_change_reason(repo, clear, head, config) if clear else "no_clear_commit"
             if prior:
                 prior_change = reason if prior == clear else _review_change_reason(repo, prior, head, config)
                 if not prior_change:
                     from .rechecks import archive_chain
-                    archive_chain(repo, data, instance_pointer(repo, data))
+                    archive_chain(repo, data, current_pointer)
                     pointer.unlink()
             if not reason:
                 if clear_commits.invalidate(repo, "code_review", head, expected=clear):
@@ -252,27 +347,50 @@ def _review_record(repo, args):
                     reason = _record_rejection_reason(repo, head)
         else:
             pointer = instance_pointer(repo, data)
-            base = pointer["head"] if pointer else clear
-            if base and left == base and not rule_changes(repo, base, head, False):
-                allowed = True
+            if args.run_dir and is_already_recorded(repo, data, left=left, head=head, run_dir=args.run_dir,
+                                                    expected_clear=clear, pointer=pointer):
+                if entry is not None:
+                    entry.close()
+                recorded = verify_idempotent_record(repo, data, left=left, head=head, initial_base=args.initial_base,
+                                                    run_dir=args.run_dir, pointer=pointer)
             else:
-                normal = left_endpoint(repo, None, data, args.initial_base)
-                if left == normal:
+                base = pointer["head"] if pointer else clear
+                if base and left == base and not rule_changes(repo, base, head, False):
                     allowed = True
-                elif base and left == base:
-                    allowed, reason = False, "rules_changed"
                 else:
-                    allowed, reason = False, "invalid_against"
-            if allowed:
-                from .local_context import coverage_gate
-                reason = coverage_gate(repo, left, head, pointer, args.run_dir)
-            if allowed and not reason:
-                recorded = clear_commits.record(repo, "code_review", head, expected=clear)
-                if not recorded:
-                    reason = _record_rejection_reason(repo, head)
-    if recorded:
-        from .history import record_pointer
-        record_pointer(repo, data, head, args.run_dir)
+                    normal = left_endpoint(repo, None, data, args.initial_base)
+                    if left == normal:
+                        allowed = True
+                    elif base and left == base:
+                        allowed, reason = False, "rules_changed"
+                    else:
+                        allowed, reason = False, "invalid_against"
+                outcome = None
+                if allowed:
+                    if not args.run_dir:
+                        reason = "run_dir_required"
+                    else:
+                        from .local_context import ClearChangedError, verify_record_chain
+                        try:
+                            outcome = verify_record_chain(
+                                repo, left, head, pointer, args.run_dir,
+                                expected_clear=clear, check_clear=True, entry_scope=entry,
+                            )
+                        except ClearChangedError:
+                            reason = _record_rejection_reason(repo, head)
+                if allowed and not reason:
+                    from .replay import verify_chain_originals
+                    recorded = publish_record(
+                        repo, data, left=left, head=head, initial_base=args.initial_base,
+                        run_dir=args.run_dir, expected_clear=clear, expected_pointer=pointer,
+                        pending_summary=outcome.pending_summary,
+                        pre_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
+                        post_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=True),
+                        pre_commit_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
+                        originals_outcome=outcome,
+                    )
+                    if not recorded:
+                        reason = _record_rejection_reason(repo, head)
     result = {"recorded": recorded}
     if reason is not None:
         result["reason"] = reason

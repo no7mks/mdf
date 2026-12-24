@@ -6,6 +6,7 @@ from mdf_core.execution.modules import source_modules
 from mdf_core.inspection.code_size import is_test_source
 from mdf_core.lifecycle.incremental_plan import CONTRACTS, config_paths
 from mdf_core.workspace.merge_policy import ancestor
+from .evidence import current_session
 from .fact_rules import declared_rule_paths, load_rule_at_tree, manifest_at_tree, tree_entry
 from .git_evidence import changes
 from .materials import fail, tool_input
@@ -34,6 +35,13 @@ def ordinary_changes(repo, left, head):
     """完整轮沿第一父链逐步核对。diff-tree 默认省略 merge，逐笔显式指定比较端点。"""
     if left == head:
         return []
+    session = current_session(repo)
+    if session is not None:
+        return session.ordinary_changes(left, head, lambda: _ordinary_changes(repo, left, head), consumer='rule_review.ordinary_changes')
+    return _ordinary_changes(repo, left, head)
+
+
+def _ordinary_changes(repo, left, head):
     pairs = [(head, left)]
     if ancestor(repo, left, head):
         lines = git(repo, 'rev-list', '--reverse', '--first-parent', '--parents', head, '^' + left).stdout.splitlines()

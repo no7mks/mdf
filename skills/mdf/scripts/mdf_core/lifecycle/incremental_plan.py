@@ -73,7 +73,14 @@ def upstream_merge(repo, parents, refs):
 
 def graph(repo, left, refs, head):
     """left..HEAD 的 merge 与普通提交划分：上游并入集、本分支自身提交、各 merge 冲突解决净改动。"""
-    merges, incoming, ordinary = [], set(), []
+    merges = []
+    own, incoming = _partition_commits(repo, left, refs, head, merges=merges)
+    return merges, own, incoming
+
+
+def _partition_commits(repo, left, refs, head, *, merges=None):
+    """按当前目标划分普通提交，仅在调用方需要 merge 明细时读取冲突解决。"""
+    incoming, ordinary = set(), []
     # 同一次 Git 遍历中保留原生顺序和双亲顺序，不在 Python 中推断可达性。
     for line in git(repo, "rev-list", "--reverse", "--parents", f"{left}..{head}").stdout.splitlines():
         commit, *parents = line.split()
@@ -83,6 +90,8 @@ def graph(repo, left, refs, head):
         kind = "upstream" if upstream_merge(repo, parents, refs) else "internal"
         if kind == "upstream":
             incoming |= set(git(repo, "rev-list", "--no-merges", commit, f"^{parents[0]}").stdout.split())
+        if merges is None:
+            continue
         merged = git(repo, "show", "--remerge-diff", "--format=", "--name-only", "--no-renames", "-z", commit, check=False)
         known = not merged.returncode and len(parents) == 2
         resolution = _lines(repo, "diff", "--name-only", "--no-renames", "-z", f"{commit}^1", commit) \
@@ -90,7 +99,7 @@ def graph(repo, left, refs, head):
         merges.append({"commit": commit, "kind": kind, "parents": len(parents),
                        "resolution_known": known, "resolution_paths": sorted(resolution)})
     own = [c for c in ordinary if c not in incoming]
-    return merges, own, incoming
+    return own, incoming
 
 
 def surface(repo, commits):
@@ -247,7 +256,7 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     refs, targets = sorted(ref_oids), list(ref_oids.values())
     merges, own, incoming = graph(repo, base, targets, head)
     start = data.get("start_commit") or base
-    _, branch_own, _ = graph(repo, start, targets, head) if start != base else (None, own, None)
+    branch_own = own if start == base else _partition_commits(repo, start, targets, head)[0]
 
     def counted_code(paths):
         """无 module 的根脚本、CI 与 lockfile 同样计入 review、verify 与 fact。"""

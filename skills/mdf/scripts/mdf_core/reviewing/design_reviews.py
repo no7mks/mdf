@@ -3,10 +3,11 @@ import hashlib
 from pathlib import Path
 
 from mdf_core.execution.modules import source_modules
-from mdf_core.lifecycle.delivery_state import digest, read_json
+from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.lifecycle.incremental_plan import CONTRACTS
 from mdf_core.workspace.gitutil import git_common_dir
 from .attempt import delivery_at, identity
+from .evidence import current_session, read_recorded_json
 from .fact_report import validate_fact_report
 from .fact_rules import manifest_at_tree
 from .git_evidence import blob_contents
@@ -40,10 +41,12 @@ def tree_digest(repo, ref):
 def evidence(repo, data, left, head, path, commits):
     source = folder(repo, data) / f'{left}..{head}.json'
     require(source.is_file() and source.resolve() == source, f'须恢复 design 交接原件 {source}')
-    statement = read_json(source)
+    session = current_session(repo)
+    statement = read_recorded_json(source, session, consumer='design_review')
     ident = identity(repo, data)
-    require(statement.get('identity') == ident and statement.get('left') == left and statement.get('head') == head
-            and statement.get('decision') == 'no_impact', f'design 结论或端点不符 {source}')
+    require(isinstance(statement, dict) and statement.get('identity') == ident and statement.get('left') == left
+            and statement.get('head') == head and statement.get('decision') == 'no_impact',
+            f'design 结论或端点不符 {source}')
     for key in ('reviewer', 'evidence', 'rationale', 'audit', 'context', 'report', 'receipt'):
         require(isinstance(statement.get(key), str) and statement[key].strip(), f'{source} 缺少 {key}')
     originals = {'statement': source}
@@ -52,15 +55,26 @@ def evidence(repo, data, left, head, path, commits):
         require(file.is_absolute() and file.resolve() == file and file.is_file()
                 and not file.is_relative_to(repo), f'须恢复仓外原件 {file}')
         originals[key] = file
-    refs = {k: dict(path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for k, p in originals.items()}
-    audit, context, report, receipt = (read_json(originals[k]) for k in ('audit', 'context', 'report', 'receipt'))
-    require(audit.get('ok') is True and audit.get('mode') == 'against' and audit.get('semantic_review') is True
+    audit, context, report, receipt = (
+        read_recorded_json(originals[k], session, consumer='design_review')
+        for k in ('audit', 'context', 'report', 'receipt')
+    )
+    refs = {
+        k: dict(
+            path=str(p),
+            sha256=session._files[str(p)][5] if session is not None and str(p) in session._files
+            else hashlib.sha256(p.read_bytes()).hexdigest(),
+        )
+        for k, p in originals.items()
+    }
+    require(isinstance(audit, dict) and isinstance(context, dict) and audit.get('ok') is True
+            and audit.get('mode') == 'against' and audit.get('semantic_review') is True
             and audit.get('skip_audit') is False and audit.get('result') == context and 'clear_state' not in context
             and context.get('against') == left and context.get('worktree_sha256') == tree_digest(repo, head),
             f'须在 {head} 提供原 fact-audit --against {left} 结果')
     result = validate_fact_report(context, report)
-    require(receipt.get('ok') is True and receipt.get('result') == result and receipt.get('report') == report
-            and result['decision'] == 'pass', f'Fact 回执不符 {source}')
+    require(isinstance(receipt, dict) and receipt.get('ok') is True and receipt.get('result') == result
+            and receipt.get('report') == report and result['decision'] == 'pass', f'Fact 回执不符 {source}')
     net = changed_paths(repo, left, head)
     # 已逐项验过材料。除规则本身，只有未忽略的文档或实现根下的材料进入 Fact patch。
     config, modules = source_modules(repo, head)
@@ -96,6 +110,16 @@ def evidence(repo, data, left, head, path, commits):
                     and isinstance(review.get('evidence'), str) and review['evidence'].strip(),
                     f'{start}..{end} {path} 抵消依据不符，须核对原始 diff 和独立审阅定位')
             row.update(diff_sha256=checksum, evidence=review['evidence'])
+    if session is not None:
+        for k, p in originals.items():
+            msg = f'须恢复 design 交接原件 {p}' if k == 'statement' else f'须恢复仓外原件 {p}'
+            session.record_bound_file(
+                p,
+                expected_sha256=refs[k]['sha256'],
+                stamp=session._files.get(str(p)),
+                message=msg,
+                consumer='design_review',
+            )
     return dict(identity=ident, left=left, head=head, paths=[path], endpoints=ends, changes=commits,
                 decision='no_impact', reviewer=statement['reviewer'], evidence=statement['evidence'],
                 rationale=statement['rationale'], argv=['fact-audit', '--repo', '.', '--against', left], originals=refs)

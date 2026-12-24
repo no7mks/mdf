@@ -3,6 +3,7 @@ from pathlib import Path
 
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from . import packet_files
+from .evidence import current_session, read_recorded_json
 from .incremental_route import old_findings
 from .report import require, take_receipt, validate_boundary, validate_slot
 
@@ -27,6 +28,11 @@ def observed(root):
     return files
 
 
+def check_appended_revision(rows, observed_digest, key):
+    # append 先写一条修订，再更新 observed。中断时只有最后一条尚未登记。
+    require(len(rows) > 1 and digest([dict(revisions=rows[:-1]), None]) == observed_digest, f'已观察裁定前缀变化 {key}')
+
+
 def remember(repo, folder, record, *, verified=False):
     from .attempt import check_binding
     if not record.get('review_snapshot') and not record.get('integration_repair'):
@@ -42,7 +48,7 @@ def remember(repo, folder, record, *, verified=False):
             if evidence[key] != value:
                 from .verdicts import revisions
                 rows = revisions((root / key).parent)
-                require(len(rows) > 1 and digest([dict(revisions=rows[:-1]), None]) == value, f'已观察裁定前缀变化 {key}')
+                check_appended_revision(rows, value, key)
     require(read_json(path) == state, '记录回执期间合流尝试发生变化')
     if 'verification.json' in state['observed'] and 'verification.json' not in evidence:
         require(any(k.startswith('reports/r') and evidence.get(k) != v for k, v in state['observed'].items()),
@@ -102,7 +108,20 @@ def recover(repo, root, last, link):
     if (root / 'verification.json').exists():
         from .history import verification_result
         from .local_context import verify_run
-        checked = read_json(root / 'verification.json')
+        session = current_session(repo)
+        verif_path = root / 'verification.json'
+        checked = read_recorded_json(verif_path, session, consumer='accepted_verification')
+        require(isinstance(checked, dict) and 'review_head' in checked and 'checked_head' in checked, '前轮验收记录不符')
+        if session is not None:
+            stamp = session._files.get(str(verif_path))
+            if stamp is not None:
+                session.record_bound_file(
+                    verif_path,
+                    expected_sha256=stamp[5],
+                    stamp=stamp,
+                    message='前轮验收记录不符',
+                    consumer='accepted_verification',
+                )
         if checked['review_head'] == read_json(last / 'plan.json')['head']:
             expected = verification_result(root, checked['checked_head'])
             if 'material_proofs' in checked:

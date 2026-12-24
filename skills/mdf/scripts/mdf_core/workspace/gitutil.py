@@ -3,6 +3,7 @@ import re
 import hashlib
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -21,11 +22,32 @@ _OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 _FIXED_READ = re.compile(
     rf"(?:--no-replace-objects )?(?:rev-parse --verify (?:--end-of-options )?{_OID}\^\{{commit\}}"
     rf"|show {_OID}:(?:\.mdf/(?:modules|manifest)\.yaml|AGENTS\.md|changes/[^ ]+/delivery\.json)"
-    rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)AGENTS\.md)"
+    rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)(?:AGENTS\.md|\.mdf/manifest\.yaml))"
     rf"|rev-list --no-merges {_OID} \^{_OID}"
     rf"|rev-list (?:--reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
     rf"|merge-base --is-ancestor {_OID} {_OID})"
 )
+
+
+class ReviewEnvironment:
+    """每次核对全部变量。仅在原生可逆字节映射上使用 dict 的精确比较。"""
+
+    def __init__(self):
+        env = os.environ
+        self._text = env.copy()
+        self._native = None
+        if (sys.implementation.name == "cpython" and os.name == "posix"
+                and sys.getfilesystemencoding() in ("utf-8", "ascii") and sys.getfilesystemencodeerrors() == "surrogateescape"
+                and type(env) is getattr(os, "_Environ", None)
+                and type(getattr(env, "_data", None)) is dict and env._data is getattr(getattr(os, "environb", None), "_data", None)):
+            self._native = env
+            self._raw = {os.fsencode(k): os.fsencode(v) for k, v in self._text.items()}
+
+    def matches(self):
+        env = os.environ
+        if self._native is not None and env is self._native:
+            return env._data == self._raw
+        return env == self._text
 
 
 @contextmanager
@@ -34,7 +56,7 @@ def review_object_reads(*, fresh=False):
     if not fresh and _review_reads.get() is not None:
         yield
         return
-    token = _review_reads.set((os.environ.copy(), {}))
+    token = _review_reads.set((ReviewEnvironment(), {}))
     try:
         yield
     finally:
@@ -43,16 +65,154 @@ def review_object_reads(*, fresh=False):
 
 def _current_reads():
     state = _review_reads.get()
-    if state is not None and state[0] == os.environ:
+    if state is not None and state[0].matches():
         return state[1]
     return None
 
 
+# --batch 按空白拆分 spec 和序号，--batch-command 会把序号也当作路径的一部分。
+_REVIEW_BATCH = "--batch=%(rest)|%(objectname)|%(objecttype)|%(objectsize)|%(objectmode)"
+
+
 @lru_cache(maxsize=8)
-def _supports_objectmode(executable):
-    # 只探测 Git 可执行文件的格式支持，不请求对象或缓存仓库内容。
+def _single_objectmode(executable):
     result = run_probe([executable, "cat-file", "--batch-check=%(objectmode)"], input=b"", capture_output=True)
     return not result.returncode and not result.stderr
+
+
+def _supports_objectmode(executable, repo=None):
+    if repo is None:
+        return _single_objectmode(executable)
+    # 批读在目标仓内按轮探测。仓外单项探测的结果不能代表本轮工具。
+    try:
+        result = run_probe([executable, "cat-file", _REVIEW_BATCH], cwd=repo, input=b"", capture_output=True)
+    except OSError:
+        return False
+    return not result.returncode and not result.stderr and not result.stdout
+
+
+class ReviewFrameError:
+    """仅在正式回放消费对应视图和对象时报告，不把失败当作预取结果。"""
+
+    def __init__(self, prefix, spec, message):
+        self.message = f"{message} {spec}"
+        self.prefix = prefix
+        self.spec = spec
+
+    def defer(self, repo):
+        reads = _current_reads()
+        if reads is not None:
+            commands = [("show",)]
+            if self.spec.endswith("^{commit}"):
+                commands = [("rev-parse", "--verify"), ("rev-parse", "--verify", "--end-of-options")]
+            for command in commands:
+                reads["frame_error", os.path.abspath(repo), (*self.prefix, *command, self.spec)] = self.message
+        return self.message
+
+
+def _check_frame(reads, cwd, argv):
+    message = reads.get(("frame_error", cwd, argv))
+    if message:
+        raise MDFError(message, code="command_failed")
+
+
+def _read_review_batch(stream, requests, repo, prefix):
+    """完整读完每一帧。普通缺席或特殊模式不合用，损坏的帧须在发布前报错。"""
+    results = {}
+    usable = True
+    total = os.fstat(stream.fileno()).st_size
+    for index, (ref, path) in enumerate(requests):
+        spec = f"{ref}^{{commit}}" if path is None else f"{ref}:{path}"
+        header = stream.readline(256)
+        if header in (f"{spec} missing\n".encode(), f"{spec} {index} missing\n".encode()):
+            usable = False
+            continue
+        fields = header.removesuffix(b"\n").split(b"|")
+        if fields[0] != str(index).encode():
+            raise ValueError(f"Git 批读顺序或头部不符 {spec}")
+        if (not header.endswith(b"\n") or len(fields) != 5
+                or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", fields[1]) or not fields[3].isdigit()):
+            return ReviewFrameError(prefix, spec, "Git 批读顺序或头部不符")
+        size = int(fields[3])
+        if size > total - stream.tell() - 1:
+            return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
+        if path is None:
+            if fields[2] != b"commit" or fields[4]:
+                return ReviewFrameError(prefix, spec, "Git 批读 commit 类型或模式不符")
+            if fields[1] != ref.encode():
+                usable = False
+            # 只消费 commit 的长度和终止符，不把提交正文载入内存。
+            stream.seek(size, os.SEEK_CUR)
+            results[os.path.abspath(repo), (*prefix, "rev-parse", "--verify", spec)] = ref + "\n", ""
+        elif fields[4] not in (b"100644", b"100755"):
+            if (fields[2], fields[4]) not in ((b"blob", b"120000"), (b"tree", b"040000"), (b"commit", b"160000")):
+                return ReviewFrameError(prefix, spec, "Git 批读树项模式不符")
+            usable = False
+            stream.seek(size, os.SEEK_CUR)
+        else:
+            if fields[2] != b"blob":
+                return ReviewFrameError(prefix, spec, "Git 批读 blob 类型不符")
+            body = stream.read(size)
+            if len(body) != size:
+                return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
+            try:
+                text = body.decode().replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeError:
+                usable = False
+            else:
+                results[repo, prefix, spec] = True, text
+                results[os.path.abspath(repo), (*prefix, "show", spec)] = text, ""
+        if stream.read(1) != b"\n":
+            return ReviewFrameError(prefix, spec, "Git 对象输出不完整")
+    if stream.read(1):
+        raise ValueError("Git 批读输出含多余内容")
+    return results if usable else None
+
+
+def prefetch_review_objects(repo, policies, modules):
+    """只预取已发现的固定输入。任何批次不可用时，留给原单项命令按需读取和诊断。"""
+    reads = _current_reads()
+    executable = shutil.which("git")
+    if (reads is None or not executable or not os.path.isabs(executable) or _GIT_ROOTS.get(repo) != repo
+            or any(k in os.environ for k in _GIT_DIR_ENV)
+            or any(k in os.environ for k in ("GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"))
+            or not _supports_objectmode(executable, repo)):
+        return
+    return (_prefetch_view(repo, reads, ("git",), policies)
+            or _prefetch_view(repo, reads, ("git", "--no-replace-objects"), modules))
+
+
+def _prefetch_view(repo, reads, prefix, endpoints):
+    from tempfile import TemporaryFile
+
+    requests = [(ref, path) for ref, paths in endpoints.items() for path in paths]
+    lines = []
+    for index, (ref, path) in enumerate(requests):
+        if not re.fullmatch(_OID, ref) or (path is not None and not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)):
+            return
+        spec = f"{ref}^{{commit}}" if path is None else f"{ref}:{path}"
+        if len(spec) + len(str(index)) + len("  missing\n") > 256:
+            return
+        lines.append(f"{spec} {index}\n")
+    try:
+        with TemporaryFile() as output:
+            proc = run_probe([*prefix, "cat-file", _REVIEW_BATCH], cwd=repo, input="".join(lines).encode(),
+                             stdout=output, stderr=subprocess.PIPE)
+            if proc.returncode:
+                return proc.stderr.decode(errors="replace").strip() or f"git cat-file 退出码 {proc.returncode}"
+            output.seek(0)
+            values = _read_review_batch(output, requests, repo, prefix)
+    except (OSError, ValueError) as exc:
+        return str(exc) or "Git 批读失败"
+    if isinstance(values, ReviewFrameError):
+        if proc.stderr:
+            values.message += "\n" + proc.stderr.decode(errors="replace").strip()
+        return values
+    if values is not None and not proc.stderr:
+        if any(key in reads and reads[key] != value for key, value in values.items()):
+            return "Git 固定对象在观察期间变化"
+        reads.update(values)
+    return None
 
 
 def policy_file(repo, ref, path, *, replace=True, check=True):
@@ -70,10 +230,12 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
              and _GIT_ROOTS.get(repo) == repo)
     executable = shutil.which("git") if fixed else None
     missing = False
-    if executable and os.path.isabs(executable) and _supports_objectmode(executable):
-        key = repo, tuple(prefix), spec
-        if reads is not None and key in reads:
+    key = repo, tuple(prefix), spec
+    if fixed and reads is not None:
+        _check_frame(reads, os.path.abspath(repo), tuple(show))
+        if key in reads:
             return reads[key]
+    if executable and os.path.isabs(executable) and _supports_objectmode(executable):
         args = [*prefix, "cat-file", "--batch=%(objectmode) %(objecttype) %(objectsize)"]
         proc = run_probe(args, cwd=repo, input=spec.encode() + b"\n", capture_output=True)
         if proc.returncode:
@@ -98,12 +260,46 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
             return True, text
 
     # missing 既可能是路径不存在，也可能是对象丢失。沿原路径取得诊断，不能据此补过。
-    entry = run(listing, cwd=repo).stdout
+    # 已成功从此提交读取 manifest 后，合读同一 replacement 视图的两个固定路径的 mode。
+    manifest = ".mdf/manifest.yaml"
+    if (fixed and reads is not None and replace and path == "AGENTS.md" and not missing
+            and (os.path.abspath(repo), ("git", "show", f"{ref}:{manifest}")) in reads):
+        listed = run([*listing, f":(literal){manifest}"], cwd=repo)
+        # manifest 必须在结果中。不能将截断、未知或重复行当作 AGENTS.md 缺席。
+        entries = {}
+        for row in listed.stdout.splitlines(keepends=True):
+            item = re.fullmatch(rf"[0-7]+ (?:blob|tree|commit) {_OID}\t(AGENTS\.md|\.mdf/manifest\.yaml)\n", row)
+            if not item or item[1] in entries:
+                raise MDFError(f"Git 树项输出不完整 {ref}", code="command_failed")
+            entries[item[1]] = row
+        if manifest not in entries:
+            raise MDFError(f"Git 树项输出缺少 {ref}:{manifest}", code="command_failed")
+        entry = entries.get(path, "")
+        if not entry:
+            # 合读可能恰在 manifest 的换行处截断。用独立的原路径查询确认缺席。
+            with review_object_reads(fresh=True):
+                if run(listing, cwd=repo).stdout:
+                    raise MDFError(f"Git 树项输出不完整 {spec}", code="command_failed")
+        if not listed.stderr:
+            reads[os.path.abspath(repo), ("git", "ls-tree", ref, "--", f":(literal){manifest}")] = entries[manifest], ""
+    else:
+        listed = run(listing, cwd=repo)
+        entry = listed.stdout
     if not entry:
         return None
     if not entry.startswith(("100644 blob ", "100755 blob ")):
         return False, None
+    # 各端点仍查路径与 mode。相同视图、同一路径的普通 blob 在本轮只取一次正文。
+    blob_key = None
+    if fixed and reads is not None and not missing and not listed.stderr:
+        match = re.fullmatch(rf"100(?:644|755) blob ({_OID})\t{re.escape(path)}\n", entry)
+        if match:
+            blob_key = ("policy_blob", repo, replace, check, path, match[1])
+            if blob_key in reads:
+                return True, reads[blob_key]
     shown = run(show, cwd=repo, check=check)
+    if blob_key is not None and not shown.returncode and not shown.stderr:
+        reads[blob_key] = shown.stdout
     if missing:
         if check:
             raise MDFError(f"Git 对象已丢失 {spec}", code="command_failed")
@@ -122,6 +318,7 @@ def run(
     if (reads is not None and args[0] == "git" and _FIXED_READ.fullmatch(" ".join(map(str, args[1:])))
             and not any(k in os.environ for k in _GIT_DIR_ENV)):
         key = (os.path.abspath(cwd), tuple(args))
+        _check_frame(reads, *key)
         if key in reads:
             return subprocess.CompletedProcess(args, 0, *reads[key])
     completed = run_probe(
@@ -134,6 +331,14 @@ def run(
     )
     if key is not None and not completed.returncode and not completed.stderr:
         reads[key] = (completed.stdout, completed.stderr)
+    # HEAD 和 clear 每次仍实读。只有无诊断且成功的 commit 解析才能证明同视图的固定端点。
+    if (reads is not None and not completed.returncode and not completed.stderr and args[0] == "git" and "rev-parse" in args
+            and not any(k in os.environ for k in _GIT_DIR_ENV) and re.fullmatch(_OID + r"\n", completed.stdout)):
+        prefix = args[:2] if args[1:2] == ["--no-replace-objects"] else args[:1]
+        verify = ["rev-parse", "--verify"]
+        fixed = completed.stdout.strip() + "^{commit}"
+        if args[len(prefix):] in ([*verify, "HEAD^{commit}"], [*verify, "--quiet", fixed]):
+            reads[os.path.abspath(cwd), (*prefix, *verify, fixed)] = completed.stdout, ""
     if check and completed.returncode:
         raise MDFError(
             completed.stderr.strip() or f"Command failed: {' '.join(args)}",

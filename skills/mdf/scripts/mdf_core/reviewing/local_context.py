@@ -13,6 +13,7 @@ from .boundaries import pages
 from . import attempt, history, packet_files, superseded, verdicts
 from .capacity import MAX_PACKET_BYTES, enforce, serialized
 from .context import context
+from .evidence import EvidenceSession, current_session, json_equal, read_recorded_json, require_same_evidence, verify_originals
 from .prepare import delivery_of, local, options, rule_changes
 from .report import receipts, references_path, require, validate_slot
 from .scope import changed_paths
@@ -110,206 +111,49 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None):
-    layer = _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix)
-    pending = []
-    prepared = next(layer)
-    while prepared is None:
-        pending.append((root, layer))
-        root = root.parent
-        saved = saved_layer(root)
-        layer = _prepare_layer(repo, root, saved['request'], None, saved, True, None, None, prefix)
-        prepared = next(layer)
-    # 每次读取仍从子到父，复核从父到子。只有调用方可为目标层写汇总。
-    while pending:
-        parent = verify_prepared(repo, root, *prepared, historical=True, checked=prefix[root])
-        root, layer = pending.pop()
-        prepared = layer.send(parent)
-    return prepared
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None, parent_summary_out=None):
+    from . import replay
+
+    session = current_session(repo)
+    direct_parent = prior_repair
+    if direct_parent is None and not context_file and root.name == 'repair' and (historical or saved is not None):
+        parent_outcome = replay.replay_repair_ancestry(
+            repo,
+            root.parent,
+            session=session,
+            historical=True,
+            aggregate=False,
+            write_summary=False,
+            original=original.parent if original is not None else None,
+            pure_memo=prefix,
+        )
+        direct_parent = (parent_outcome.record, parent_outcome.report)
+    return replay.prepare_layer(
+        repo,
+        root,
+        request,
+        context_file,
+        session=session,
+        saved=saved,
+        historical=historical,
+        original=original,
+        direct_parent=direct_parent,
+        pure_memo=prefix,
+        parent_summary_out=parent_summary_out,
+    )
 
 
 def saved_layer(root):
-    saved = read_json(root / 'plan.json')
+    saved = read_recorded_json(root / 'plan.json', current_session(), consumer='plan_file')
     require(not saved['context_file'] and not saved['dirty'], '只读或 dirty 起审不可记录')
     return saved
 
 
-def _prepare_layer(repo, root, request, context_file, saved, historical, original, prior_repair, prefix):
-    # 保全回放按原目录核对身份，所有文件仍从实际目录读取。
-    original = original or root
-    checked = prefix.setdefault(root, {}) if prefix is not None and historical else None
-    stamp = saved['snapshot_digest'] if historical else snapshot(repo)
-    anchor = None
-    delivery = None
-    if context_file:
-        ctx = fixed_context(repo, context_file)
-    else:
-        extra = {}
-        bindings = {}
-        abandoned = None
-        data = delivery_of(repo)
-        if data:
-            delivery = attempt.identity(repo, data)
-        if request['against']:
-            request = dict(request, against=sha(repo, request['against']))
-        frozen = request['frozen']
-        active = attempt.active(repo, data) if frozen is not None and not historical else None
-        snap = saved.get('review_snapshot') if historical else active[1]['review_snapshot'] if active else None
-        if data and not snap and root.name != 'repair' and (not request['against'] or request['single'] or root.name == 'next'):
-            if saved:
-                anchor = saved['parent']
-            else:
-                pointer = history.instance_pointer(repo, data)
-                from .rechecks import last_parent
-                anchor = last_parent(repo, data, pointer) if pointer else None
-        if request.get('verify_recheck') and not historical and not saved:
-            from .rechecks import guard_dispatch
-            guard = guard_dispatch(repo, root, request, data)
-            request = dict(request, purpose='verify_recheck', identity=delivery, left=guard['left'],
-                           head=guard['head'], parent_sha256=guard['parent_sha256'])
-        if snap:
-            left = snap['base']
-            anchor = saved['parent'] if historical else history.predecessor(repo, data, left)
-            if anchor and 'replaced' in anchor:
-                require(ancestor(repo, read_json(Path(anchor['last']) / 'plan.json')['head'], snap['head']), '被替换轮次不在本次历史中')
-            if anchor:
-                require(root.name == 'next', '须从上轮已验目录的 next 派发')
-                proofs = (snap or {}).get('material_proofs')
-                observed = history.Evaluation()
-                with observed.reading():
-                    parent, prior, verified = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs, frozen=snap)
-                extra = dict(previous=prior, prior_plan=parent['plan'], history_verified=verified)
-                if observed.nodes:
-                    extra['observed'] = observed
-            else:
-                require(root.name not in ('repair', 'next'), '缺少必需父轮')
-                history.manual_baseline(repo, data, left)
-        elif anchor:
-            require(original.name == 'next', '须从本实例上轮已验目录的 next 派发')
-            from .rechecks import parent_checked
-            left = request['against'] or parent_checked(anchor, anchor)
-            binding = saved['plan'] if saved and request['against'] else None
-            proofs = (saved.get('review_snapshot') or {}).get('material_proofs') if historical else None
-            parent, prior, _ = history.verify_parent(repo, root.parent, anchor, left, data, proofs=proofs,
-                                                      prefix=historical and request.get('verify_recheck'),
-                                                      frozen=binding, bindings=bindings)
-            if request['force'] and not request['against'] and not request['single']:
-                from .preservation import replacement
-                prior, abandoned = replacement(repo, root, data, anchor, prior, saved)
-            extra = dict(previous=prior, prior_plan=parent['plan'])
-        elif root.name in ('repair', 'next'):
-            parent_saved = read_json(root.parent / 'plan.json')
-            from .rechecks import is_recheck
-            recheck_chain = is_recheck(parent_saved)
-            if root.name == 'repair' and not historical and not saved:
-                parent, prior = repair_parent(repo, root.parent, data)
-            elif prior_repair is not None:
-                parent, prior = prior_repair
-                require(historical and root.name == 'repair' and parent_saved == parent, '修复父轮已变化')
-            elif prefix is not None and root.parent in prefix and root.name == 'repair':
-                # 保留从子到父的读取和首错顺序，等父层复核完再继续。
-                parent, prior = yield None
-            else:
-                parent, prior = verify_run(repo, root.parent, historical=True, original=original.parent)
-            if root.name == 'repair':
-                require(request['against'] == parent['head'] and request['single'] and frozen is None, '修复窗须从上轮 HEAD 增量复审')
-                if delivery:
-                    from .recovery import binding
-                    extra['recovery'] = binding(repo, root.parent, str(original.parent), parent, prior, saved)
-                if recheck_chain:
-                    owner = root.parent
-                    while owner.name == 'repair':
-                        owner = owner.parent
-                    initial = read_json(owner / 'plan.json')
-                    request = dict(request, purpose='verify_recheck', identity=initial['request'].get('identity') or delivery,
-                                   parent_sha256=initial['plan'].get('recheck', {}).get('parent_sha256'))
-            else:
-                from mdf_core.workspace.clear_commits import load
-                base = saved['prior_clear'] if historical else load(repo, 'code_review')
-                left = request['against'] or base
-                require(left and (parent['head'] == left or closing_only(repo, parent['head'], left)), '历史报告未覆盖本轮左端点')
-            extra.update(previous=prior, prior_plan=parent['plan'])
-        ctx = local(repo, **request, **extra, ref=saved['head'] if historical else None,
-                    anchor=anchor, bound_plan=saved['plan'] if saved else None,
-                    prior_clear=saved['prior_clear'] if historical else None, saved=saved if historical else None,
-                    planned=checked,
-                    repair=bool(delivery and original.name == 'repair'))
-        if root.name == 'repair':
-            ctx['repair_parent'] = parent
-            switched = parent['plan_sha256'] if parent['plan'].get('abandoned') else parent['plan'].get('switch_root_sha256')
-            if switched:
-                plan = ctx['review_plan']
-                plan.pop('plan_sha256')
-                plan['switch_root_sha256'] = switched
-                plan['plan_sha256'] = digest(plan)
-            if not historical:
-                owner = root.parent
-                while owner.name == 'repair':
-                    owner = owner.parent
-                initial = read_json(owner / 'plan.json')
-                if initial.get('review_snapshot'):
-                    attempt.check_binding(repo, owner, initial)
-        if snap:
-            require(ctx['review_snapshot'] == snap, '待验合流快照发生变化')
-        if anchor:
-            plan = ctx['review_plan']
-            plan.pop('plan_sha256')
-            plan.update(bindings)
-            if abandoned:
-                require(plan.get('rule_diffs') or plan.get('policy_diffs'), '转完整轮须实际审查规则变化')
-                plan['abandoned'] = abandoned
-                for item in abandoned['failures']:
-                    edge = item['edge']
-                    if not any(e['boundary_id'] == edge['boundary_id'] for e in plan['boundaries']):
-                        plan['boundaries'].append(dict(edge, boundary_id='old-' + digest(item), previous_check=item['check']))
-            plan['parent_receipts_sha256'] = anchor.get('verification', anchor)['receipts_sha256']
-            if 'replaced' in anchor:
-                plan['superseded_sha256'] = anchor['replaced']['evidence_sha256']
-            plan['plan_sha256'] = digest(plan)
-    ctx['snapshot_digest'] = stamp
-    plan = ctx['review_plan']
-    if not context_file:
-        ctx['hub_overhead'] = review_overhead(repo, root, delivery, data['slug'] if data else '', plan, stamp)
-    # 已固定端点的合流和显式增量不依赖其他 worktree 的 clear。
-    prior_clear = None if ctx.get('review_snapshot') or (request['single'] and request['against']) else ctx.get('clear_commit')
-    record = dict(delivery=delivery, review_snapshot=ctx.get('review_snapshot'), parent=anchor,
-                  plan=plan, request=request, prior_clear=prior_clear, context_file=context_file, context_sha256=ctx.get('context_sha256'),
-                  snapshot_digest=stamp, left=plan['left'], head=plan['head'], rules_sha256=plan['rules_sha256'],
-                  plan_sha256=plan['plan_sha256'], dirty=plan['dirty'])
-    if delivery and not context_file:
-        complete = not (request['against'] or request['single'] or request['frozen'])
-        if root.name == 'repair':
-            record['complete_history'] = parent.get('complete_history', False)
-            if parent.get('review_snapshot') or parent.get('integration_repair'):
-                record['integration_repair'] = True
-                record['history_verified'] = parent['plan'].get('history_verified', parent.get('history_verified', False))
-        elif complete:
-            # 保留当时的目标 refs，防止后续合流把先前的本地侧线重新归为上游。
-            ctx['target_ref_oids'] = saved['target_ref_oids'] if saved else attempt.inputs(repo, data, {}, plan['head'])
-            record['target_ref_oids'] = ctx['target_ref_oids']
-            record['complete_history'] = (plan['left'] == delivery['start'] or not ctx['clear_commit'] or request['force'] or ctx['rules_changed'] or
-                                          (original.name == 'next' and parent.get('complete_history', False)))
-    if saved:
-        require(record == saved, f'{root} 审查计划或快照漂移，轮次 {plan["round_number"]}，规则 {plan["rules_sha256"]}')
-        if plan['dirty']:
-            packet_files.dirty_layers(repo, root, ctx)
-        ctx['packets'] = {}
-        for slot in plan['slots']:
-            expected = shard_packet(repo, ctx, slot, checked=checked)
-            ctx['packets'][slot['slot_id']] = expected
-            require(read_json(root / f"shard-{slot['slot_id']}.json") == expected, f'{root} 分片输入被修改，槽位 {slot["slot_id"]}')
-        packet_files.index_files(root, ctx)
-        if record['review_snapshot'] or record['delivery']:
-            require(set(root.glob('shard-*.json')) == {root / f'shard-{key}.json' for key in ctx['packets']}, '分片集合不符')
-        if record['review_snapshot'] and not historical:
-            attempt.check_binding(repo, root, record)
-    yield ctx, record
-
-
 def receipt(root, key, packet):
-    actual = read_json(root / f'shard-{key}.json')
-    require(actual == packet, '分片输入被修改')
-    return checked_receipt(read_json(root / 'reports' / f'{key}.json'), packet)
+    session = current_session()
+    actual = read_recorded_json(root / f'shard-{key}.json', session, consumer='shard_files')
+    require(json_equal(actual, packet), '分片输入被修改')
+    return checked_receipt(read_recorded_json(root / 'reports' / f'{key}.json', session, consumer='receipt_files'), packet)
 
 
 def checked_receipt(row, packet, path="$"):
@@ -330,41 +174,44 @@ def boundary_input(repo, root, ctx, *, checked=None):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None):
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None,
+               direct_parent=None, write_summary=True, return_outcome=False):
+    from . import replay
+
     saved = saved_layer(root)
-    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original, prefix=prefix)
-    checked = prefix.get(root, {}) if prefix else None
-    return verify_prepared(repo, root, ctx, record, historical=historical, aggregate=aggregate, writing=writing, checked=checked)
+    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical,
+                              original=original, prior_repair=direct_parent, prefix=prefix)
+    checked = prefix.get(root) if prefix is not None else None
+    rec, rep, pending = replay.verify_prepared_layer(
+        repo, root, ctx, record, session=current_session(repo), historical=historical,
+        aggregate=aggregate, write_summary=write_summary, writing=writing, checked=checked,
+    )
+    if return_outcome:
+        return replay.LayerOutcome(root=root, ctx=ctx, record=rec, report=rep, pending_summary=pending)
+    return rec, rep
 
 
 def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, writing=False, checked=None):
-    require(record['plan']['mode'] != 'skip', '跳过的轮次不得推进 clear')
-    reviewers, boundary = boundary_input(repo, root, ctx, checked=checked)
-    reports = root / 'reports'
-    expected = {r['slot_id'] for r in reviewers}
-    result = packet_files.boundary_result(root, ctx, boundary, expected, aggregate)
-    if 'repair_parent' in ctx:
-        validate_repair(repo, ctx['repair_parent'], ctx['previous_report'], record)
-    summary = reports / 'boundary.json'
-    missing = aggregate and boundary and len(boundary[1]) > 1 and not summary.exists()
-    require({p.stem for p in reports.glob('*.json')} == (expected - {'boundary'} if missing else expected), '回执与本轮槽位不符')
-    receipts(ctx, reviewers, result, checked=checked)
-    if missing:
-        write(summary, dict(result, packet_sha256=boundary[0]['packet_sha256']))
-    own = set((ctx.get('previous_report') or {}).get('local_commits', ()))
-    if historical and 'target_ref_oids' in record:
-        from .git_evidence import reachable
-        refs = record['target_ref_oids'].values()
-        own.update(reachable(repo, '--no-merges', record['head'], '--not', record['delivery']['start'], *refs))
-    if record['review_snapshot']:
-        own.update(record['plan']['integration']['own_commits'])
-    report = dict(reviewers=reviewers, boundary_review=result, local_commits=sorted(own))
-    verdicts.replay(root, ctx, record, report, writing=writing)
-    return record, report
+    from . import replay
+
+    rec, rep, _ = replay.verify_prepared_layer(
+        repo,
+        root,
+        ctx,
+        record,
+        session=current_session(repo),
+        historical=historical,
+        aggregate=aggregate,
+        write_summary=True,
+        writing=writing,
+        checked=checked,
+    )
+    return rec, rep
 
 
-def repair_parent(repo, folder, data, *, first=True):
-    """仅新窗首次验父可补多页汇总。已验及已被子轮使用的输入只读。"""
+def repair_parent_deferred(repo, folder, data, *, first=True):
+    """仅新窗首次验父可补多页汇总，返回 pending_summary 延后到 Pass B 确认后再落盘。"""
+    from . import replay
     from .rechecks import protect_write
     protect_write(folder / 'repair')
     root = folder
@@ -374,16 +221,38 @@ def repair_parent(repo, folder, data, *, first=True):
     require(str(root) != (pointer or {}).get('root') and not (folder / 'next/plan.json').exists(),
             '已验或已有后继的父轮只读，请从末次已验目录续办')
     first = first and not (folder / 'repair/plan.json').exists()
-    initial = read_json(root / 'plan.json')
+    initial = read_recorded_json(root / 'plan.json', current_session(repo), consumer='repair')
     if initial.get('review_snapshot'):
         _, state = attempt.check_binding(repo, root, initial)
         first = first and history.unverified_layer(root, folder, state)
-    return verify_run(repo, folder, historical=True, aggregate=first)
+    outcome = replay.replay_repair_ancestry(
+        repo, folder, session=current_session(repo), historical=True, aggregate=first, write_summary=False,
+    )
+    return outcome.record, outcome.report, outcome.pending_summary
+
+
+def repair_parent(repo, folder, data, *, first=True):
+    """仅新窗首次验父可补多页汇总。已验及已被子轮使用的输入只读。"""
+    rec, rep, pending = repair_parent_deferred(repo, folder, data, first=first)
+    if pending is None:
+        return rec, rep
+    from .record_publish import _write_summary_exclusive
+    _write_summary_exclusive(*pending)
+    session = current_session(repo)
+    if session is not None:
+        session.invalidate_live()
+    # 补审登记只能绑定实际写入后的完整回执和裁定。复核时禁止再次补写。
+    with EvidenceSession(repo, phase='post_summary', two_pass=False):
+        parent, report, _ = repair_parent_deferred(repo, folder, data, first=False)
+    require(json_equal(parent, rec) and json_equal(report, rep), '补写汇总后父轮原件变化')
+    return parent, report
 
 
 def closing_paths(repo):
     from mdf_core.lifecycle.delivery_state import locate
-    folder = locate(repo)[0].relative_to(repo)
+    session = current_session(repo)
+    located = session.live_locate(lambda: locate(repo), consumer='closing_paths')[0] if session is not None else locate(repo)[0]
+    folder = located.relative_to(repo)
     return {(folder / name).as_posix() for name in ('code-review.md', 'objectives.md')}
 
 
@@ -460,40 +329,45 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
             require(not bad, f'修复窗途中规则变化 {commit} {sorted(bad)}，回完整审查')
         all_paths = set().union(*(names for _, names in steps))
         if is_recheck(record):
-            window_rows(repo, left, tip, locate(repo)[1], extra)
+            session = current_session(repo)
+            located_data = session.live_locate(lambda: locate(repo), consumer='validate_repair')[1] if session is not None else locate(repo)[1]
+            window_rows(repo, left, tip, located_data, extra)
             require(not any(path.endswith('verification-report.md') for path in all_paths), '修复窗夹带未审改动')
         check(all_paths, steps)
     check(touched)
 
 
-def coverage_gate(repo, left, head, pointer, run_dir):
-    if not run_dir:
-        return 'run_dir_required'
-    root = destination(repo, run_dir)
-    saved = read_json(root / 'plan.json')
-    from .rechecks import last_parent
-    data = delivery_of(repo)
-    expected = last_parent(repo, data, pointer) if pointer and data else pointer
-    require(saved['parent'] == expected, '完整交付父轮已变化或断链')
-    prefix = {}
-    record, report = verify_run(repo, root, prefix=prefix, historical=saved['head'] != head, aggregate=not (root / 'repair').exists())
-    request = record['request']
-    require(record['left'] == left, '左端点已变化')
-    require(not request['against'] and not request['single'] and request['frozen'] is None, '局部审查不得推进 clear')
-    while record['head'] != head:
-        left = record['head']
-        require(ancestor(repo, left, head) and not rule_changes(repo, left, head, False), '修复窗历史或规则变化')
-        if closing_only(repo, left, head) and not (root / 'repair').exists():
-            break
-        root = root / 'repair'
-        tip = read_json(root / 'plan.json')['head']
-        require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
-        repair, result = verify_run(repo, root, prefix=prefix, historical=tip != head, aggregate=not (root / 'repair').exists())
-        require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
-        record, report = repair, result
-    require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
-    verdicts.require_pass(report)
-    return None
+class ClearChangedError(MDFError):
+    """取证期间共享 clear_commit 并发变化；内部调用仍按 invalid_review_report 拒绝，CLI 边界映射为 clear_changed。"""
+
+    def __init__(self, message='clear_commit 在取证期间已变化'):
+        super().__init__(message, code='invalid_review_report')
+
+
+def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected_clear=None,
+                        check_clear=False, aggregate_leaf=True, before_pass_b=None, layer_hook=None, entry_scope=None):
+    """Record 专属两轮只读取证适配器：委托共享 verify_chain_two_pass，并保持 expected_clear 跨轮一致。"""
+    from mdf_core.workspace import clear_commits
+    from . import replay
+
+    def check_between_passes():
+        if entry_scope is not None:
+            entry_scope.close()
+        if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+            raise ClearChangedError()
+        if before_pass_b is not None:
+            before_pass_b()
+            if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+                raise ClearChangedError()
+
+    outcome = replay.verify_chain_two_pass(
+        repo, run_dir, left=left, head=head, expected_pointer=expected_pointer,
+        expected_clear=expected_clear if check_clear else replay.UNSET,
+        aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook, entry_reads=entry_scope is not None,
+    )
+    if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+        raise ClearChangedError()
+    return outcome
 
 
 def dispatch_location(repo, raw, root):
@@ -507,14 +381,14 @@ def dispatch_location(repo, raw, root):
     return identity
 
 
-def confirm_skip(repo, raw, root, location, request, record, active):
+def confirm_skip(repo, raw, root, location, request, record, active, *, pass_a_session=None, pure_memo=None):
     from mdf_core.hub.store import hub_root, transaction
     from .rechecks import protect_write
     require(root.name != 'repair' and not request.get('verify_recheck'), '修复窗或 Verify Recheck 必须有实际审查义务')
     require(not record['dirty'] and not record['plan']['slots'] and not record['plan']['boundaries'], '仍有待审义务')
     if active:
         path, state = active
-        require(record['review_snapshot'] == state['review_snapshot'] and state.get('review_bound') is False
+        require(json_equal(record['review_snapshot'], state['review_snapshot']) and state.get('review_bound') is False
                 and 'review_binding' not in state and 'superseded' not in state and 'replaced' not in (record['parent'] or {}),
                 f'{path} 已有合流义务或绑定异常，保留现场，按原合流入口续办')
     else:
@@ -536,15 +410,24 @@ def confirm_skip(repo, raw, root, location, request, record, active):
         for task in (*state['active'].values(), *state['native'].values()):
             require(str(repo) not in task.get('write_set', []) and task.get('review_dir') not in runs
                     and task.get('plan_sha256') != record['plan_sha256'], f'{root} 仍有在途任务，请按原入口结清')
-        # 等待 Hub 锁期间，仓外回执和实例指针都可能变化。取得锁后再独立验父。
-        with review_object_reads(fresh=True):
-            _, current = prepare_run(repo, root, request)
-        require(current == record, '验父后审查输入变化，请按原入口重试')
+        # 等待 Hub 锁期间，仓外回执、指针、clear、规则与属性都可能变化。取得锁后在全新空会话执行独立 Pass B。
+        with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
+            session_b.record_git_attributes(consumer='git_facts')
+            data = delivery_of(repo)
+            live_ident = attempt.identity(repo, data) if data else None
+            live_active = attempt.active(repo, data) if data else None
+            _, current = prepare_run(repo, root, request, prefix=pure_memo)
+            require(json_equal(current, record), '验父后审查输入变化，请按原入口重试')
+            require(data and json_equal(live_ident, record['delivery']) and json_equal(live_active, active),
+                    '验父后交付或活动合流尝试变化')
+            session_b.assert_obligations()
+            if pass_a_session is not None:
+                require_same_evidence(pass_a_session, session_b, exact=True, message='验父后审查输入变化，请按原入口重试')
+            originals = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+        # 返回 skip 前实读核对关键原件、外部日志、clear、HEAD、工作区快照与空位。
+        verify_originals(repo, originals, require_clean=True, message='验父后审查输入变化，请按原入口重试')
         require(git_is_clean(repo) and sha(repo, 'HEAD') == record['head'] and snapshot(repo) == record['snapshot_digest'],
                 '验父后 HEAD 或工作区快照漂移')
-        data = delivery_of(repo)
-        require(data and attempt.identity(repo, data) == record['delivery'] and attempt.active(repo, data) == active,
-                '验父后交付或活动合流尝试变化')
         if active:
             require(digest(read_json(path)) == digest(active[1]), f'{path} 合流记录发生变化')
         vacant()
@@ -599,9 +482,10 @@ def withdraw_unbound(root, pending, binding, published, files, existed):
         root.mkdir()
 
 
-def publish_shards(repo, root, ctx, record, pending, raw, location):
+def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_session=None, request=None, pure_memo=None, parent_summary=None):
     from tempfile import TemporaryDirectory
     from mdf_core.lifecycle.delivery_state import write_json
+    from . import replay
     from .rechecks import protect_write
     protect_write(root)
     slots = {f"shard-{slot['slot_id']}.json": slot for slot in record['plan']['slots']}
@@ -609,23 +493,34 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
     switch = record['plan'].get('abandoned')
     if pending:
         path, state = pending
-        require(record['review_snapshot'] == state['review_snapshot'] and not record['dirty'], '合流派发须固定 clean HEAD')
+        require(json_equal(record['review_snapshot'], state['review_snapshot']) and not record['dirty'], '合流派发须固定 clean HEAD')
         if state.get('review_bound'):
             attempt.check_binding(repo, root, record)
             require(not any(p.is_symlink() for p in root.rglob('*')), f'合流输入不得含 symlink {root}')
-            require(read_json(root / 'plan.json') == record, '仅允许同一输入续办')
-            prepare_run(repo, root, record['request'], saved=record)
+            require(json_equal(read_json(root / 'plan.json'), record), '仅允许同一输入续办')
+            if pass_a_session is not None:
+                replay.reverify_redispatch(
+                    repo, raw, root, location, request or record['request'], record['context_file'],
+                    pass_a_session=pass_a_session, pass_a_record=record, pending=pending, pure_memo=pure_memo,
+                )
+            else:
+                resumed, _ = prepare_run(repo, root, record['request'], saved=record)
+                replay.verify_existing_artifacts(repo, root, resumed, record=record)
             return list(slots)
         require(not root.exists() or not any(root.iterdir()), '首次合流派发须使用空目录')
     elif managed:
         if (root / 'plan.json').is_file():
             require(not any(p.is_symlink() for p in root.rglob('*')), f'派发输入不得含 symlink {root}')
             old = read_json(root / 'plan.json')
-            if old == record:
-                resumed, _ = prepare_run(repo, root, record['request'], saved=record)
-                if any(root.glob('boundary-*.json')) or any((root / 'reports').glob('boundary*.json')):
-                    _, batch = boundary_input(repo, root, resumed)
-                    packet_files.check_inputs(root, batch)
+            if json_equal(old, record):
+                if pass_a_session is not None:
+                    replay.reverify_redispatch(
+                        repo, raw, root, location, request or record['request'], record['context_file'],
+                        pass_a_session=pass_a_session, pass_a_record=record, pending=None, pure_memo=pure_memo,
+                    )
+                else:
+                    resumed, _ = prepare_run(repo, root, record['request'], saved=record)
+                    replay.verify_existing_artifacts(repo, root, resumed, record=record)
                 return list(slots)
             require(switch and old.get('plan_sha256') == switch['plans'][0],
                     f'{root} 输入不同，须按原请求续办，转完整轮先保全旧包')
@@ -646,23 +541,35 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
     with TemporaryDirectory(dir=root.parent) as folder:
         stage = Path(folder)
         (stage / 'reports').mkdir()
-        if record['dirty']:
-            packet_files.dirty_layers(repo, root, ctx, stage)
-        packets = {name: shard_packet(repo, ctx, slot) for name, slot in slots.items()}
-        packet_files.index_files(stage, ctx, create=True)
+        with EvidenceSession(repo, phase='stage', two_pass=False):
+            if record['dirty']:
+                packet_files.dirty_layers(repo, root, ctx, stage)
+            packets = {name: shard_packet(repo, ctx, slot) for name, slot in slots.items()}
+            packet_files.index_files(stage, ctx, create=True)
         for name, packet in {**packets, 'plan.json': record}.items():
             write(stage / name, packet)
-            require(read_json(stage / name) == packet, '派发落盘不完整')
+            require(json_equal(read_json(stage / name), packet), '派发落盘不完整')
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
         if location:
             require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
             protect_write(root)
         if pending:
-            require(attempt.active(repo, delivery_of(repo)) == pending, '派发期间合流尝试变化')
-            if record['parent']:
-                from .rechecks import check_frozen_parent
-                with history.Evaluation().reading():
-                    check_frozen_parent(repo, delivery_of(repo), record['review_snapshot'], anchor=record['parent'])
+            from mdf_core.workspace import clear_commits
+            with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
+                session_b.record_git_attributes(consumer='git_facts')
+                live_data = delivery_of(repo)
+                require(live_data and json_equal(attempt.identity(repo, live_data), record['delivery']), '派发期间交付或合流尝试变化')
+                require(json_equal(attempt.active(repo, live_data), pending), '派发期间合流尝试变化')
+                session_b.live_clear('code_review', lambda: clear_commits.load(repo, 'code_review'), consumer='publish_shards')
+                if record['parent']:
+                    from .rechecks import check_frozen_parent
+                    with history.Evaluation().reading():
+                        check_frozen_parent(repo, live_data, record['review_snapshot'], anchor=record['parent'])
+                session_b.assert_obligations()
+                if pass_a_session is not None:
+                    require_same_evidence(pass_a_session, session_b, exact=False, message='审查计划或快照漂移')
+                originals_b = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+            verify_originals(repo, originals_b, require_clean=True, message='派发期间合流尝试变化')
             require(not root.exists() or not any(root.iterdir()), f'{root} 合流派发期间目录已占用')
             published = stage.stat(), (stage / 'reports').stat()
             names = [*packets, 'plan.json', *(f'index-{key}.json' for key in packet_files.indexes(ctx))]
@@ -670,7 +577,7 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
             binding = attempt.binding(root, record)
             stage.replace(root)
             try:
-                require(snapshot(repo) == record['snapshot_digest'] and read_json(path) == state, '绑定前快照漂移')
+                require(snapshot(repo) == record['snapshot_digest'] and json_equal(read_json(path), state), '绑定前快照漂移')
                 if state.get('superseded'):
                     previous = state['superseded']
                     require(digest(superseded.observed(Path(previous['run_dir']))) == previous['evidence_sha256'], '派发期间前轮变化')
@@ -681,8 +588,48 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
                 raise
         elif switch:
             from .preservation import isolate
-            isolate(repo, root, delivery_of(repo), record, stage)
+            isolate(
+                repo, root, delivery_of(repo), record, stage,
+                pass_a_session=pass_a_session, request=request or record['request'], raw=raw, location=location,
+            )
         elif managed:
+            if pass_a_session is not None and (record['parent'] or root.name == 'repair'):
+                with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
+                    session_b.record_git_attributes(consumer='git_facts')
+                    live_data = delivery_of(repo)
+                    require(live_data and json_equal(attempt.identity(repo, live_data), record['delivery']), '派发期间交付或合流尝试变化')
+                    live_active = attempt.active(repo, live_data)
+                    require(not live_active or root.name == 'repair', '请按在途合流原请求续办')
+                    parent_summary_b = []
+                    _, record_b = replay.prepare_layer(
+                        repo, root, request or record['request'], record['context_file'],
+                        session=session_b, saved=None, historical=False, pure_memo=pure_memo,
+                        parent_summary_out=parent_summary_b,
+                    )
+                    require(json_equal(record_b, record), '审查计划或快照漂移')
+                    require(json_equal(parent_summary_b[0] if parent_summary_b else None, parent_summary), '审查计划或快照漂移')
+                    session_b.assert_obligations()
+                    require_same_evidence(pass_a_session, session_b, exact=True, message='审查计划或快照漂移')
+                    originals_b = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+                verify_originals(repo, originals_b, require_clean=not record['dirty'], message='落盘期间快照漂移')
+                require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+                if parent_summary is not None:
+                    from .record_publish import _write_summary_exclusive
+                    require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
+                    require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
+                    _write_summary_exclusive(*parent_summary)
+                    # 写前的 Git 视图已失效。按原请求重选父轮和授权，再核对实际暂存的子包。
+                    with EvidenceSession(repo, phase='post_summary', two_pass=False, staging_parent=root.parent) as fresh:
+                        missing = []
+                        current, rebuilt = prepare_run(repo, root, request or record['request'], parent_summary_out=missing)
+                        require(not missing and json_equal(rebuilt, record) and all(
+                            json_equal(current[key], ctx[key]) for key in ('diff', 'contract_diffs', 'numstat')
+                        ), '补写汇总后修复计划或差异变化')
+                        replay.verify_existing_pack(repo, stage, current, rebuilt, session=fresh, run_dir=root)
+                    verify_originals(repo, originals_b, pending_summary=parent_summary, summary_written=True,
+                                     require_clean=not record['dirty'], message='补写汇总后父轮原件变化')
+                    require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+                    require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
             require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
             stage.replace(root)
         else:
@@ -691,6 +638,8 @@ def publish_shards(repo, root, ctx, record, pending, raw, location):
                 file.replace(root / file.name)
             for file in stage.glob('*.json'):
                 file.replace(root / file.name)
+    if record.get('integration_repair'):
+        superseded.remember(repo, root, record)
     return list(packets)
 
 
@@ -733,43 +682,76 @@ def command_packet(args):
         return emit(dict(ok=True, operation='review-packet', result=result))
     if args.stage == 'shards':
         from mdf_core.lifecycle.pull_finish import finish_lock
+        from . import replay
         request = options(args)
         path = str(Path(args.context_file).resolve()) if args.context_file else None
         require(not path or not any(v is not None and v is not False for v in request.values()), 'context-file 不接受覆盖参数')
         locked = not path and (root.name in ('next', 'repair') or request['frozen'] is not None)
         with finish_lock(repo) if locked else nullcontext():
-            data = delivery_of(repo) if locked else None
-            location = dispatch_location(repo, raw, root) if data else None
-            identity = attempt.identity(repo, data) if data else None
-            active = attempt.active(repo, data) if data else None
-            pending = active if request['frozen'] is not None else None
-            managed = bool(data and (root.name in ('next', 'repair') or pending))
-            # paths-file 也可只限定普通 against 的范围。带合流端点的计划不能降为普通请求。
-            if data and request['frozen'] is not None and 'diff_range' in request['frozen']:
-                require(pending, '合流派发缺少活动尝试')
-            ctx, record = prepare_run(repo, root, request, path)
-            if data:
-                require(record['delivery'] == identity and record['review_snapshot'] == (pending[1]['review_snapshot'] if pending else None),
-                        '派发期间交付或合流尝试变化')
-            if managed:
-                require(not active or pending or root.name == 'repair', '请按在途合流原请求续办')
-                protect_write(root)
-                prior = root / 'plan.json'
-                require(not prior.is_symlink(), f'{prior} 不得为 symlink')
-                if prior.is_file():
-                    plan = read_json(prior).get('plan')
-                    require(isinstance(plan, dict), f'{prior} 计划残缺，保留现场')
-                    require(plan.get('mode') != 'skip',
-                            f'{root} 已有 skip 占位，保留原包与绑定，不自动解锁')
-                    require(reports.is_dir(), f'{reports} 回执目录缺失，请恢复原件')
-                result['skip_review'] = record['plan']['mode'] == 'skip'
-                if result['skip_review']:
-                    confirm_skip(repo, raw, root, location, request, record, active)
-                    result.update(record, files=[])
-                    return emit(dict(ok=True, operation='review-packet', result=result))
-            files = publish_shards(repo, root, ctx, record, pending, raw, location)
-            if record.get('integration_repair'):
-                superseded.remember(repo, root, record)
+            pure_memo = {}
+            parent_summary_box = []
+            with EvidenceSession(repo, phase='A', two_pass=locked, staging_parent=root.parent if locked else None) as session_a:
+                session_a.record_git_attributes(consumer='git_facts')
+                data = delivery_of(repo) if locked else None
+                location = dispatch_location(repo, raw, root) if data else None
+                identity = attempt.identity(repo, data) if data else None
+                active = attempt.active(repo, data) if data else None
+                pending = active if request['frozen'] is not None else None
+                managed = bool(data and (root.name in ('next', 'repair') or pending))
+                # paths-file 也可只限定普通 against 的范围。带合流端点的计划不能降为普通请求。
+                if data and request['frozen'] is not None and 'diff_range' in request['frozen']:
+                    require(pending, '合流派发缺少活动尝试')
+                ctx, record = prepare_run(repo, root, request, path, prefix=pure_memo, parent_summary_out=parent_summary_box)
+                if data:
+                    require(json_equal(record['delivery'], identity)
+                            and json_equal(record['review_snapshot'], pending[1]['review_snapshot'] if pending else None),
+                            '派发期间交付或合流尝试变化')
+                if managed:
+                    require(not active or pending or root.name == 'repair', '请按在途合流原请求续办')
+                    protect_write(root)
+                    prior = root / 'plan.json'
+                    require(not prior.is_symlink(), f'{prior} 不得为 symlink')
+                    if prior.is_file():
+                        plan = read_json(prior).get('plan')
+                        require(isinstance(plan, dict), f'{prior} 计划残缺，保留现场')
+                        require(plan.get('mode') != 'skip',
+                                f'{root} 已有 skip 占位，保留原包与绑定，不自动解锁')
+                        require(reports.is_dir(), f'{reports} 回执目录缺失，请恢复原件')
+                    result['skip_review'] = record['plan']['mode'] == 'skip'
+                    if not result['skip_review']:
+                        is_resume_bound = bool(pending and pending[1].get('review_bound'))
+                        is_resume_managed = bool(not pending and prior.is_file() and json_equal(read_json(prior), record))
+                        if is_resume_bound or is_resume_managed:
+                            if is_resume_bound:
+                                require(json_equal(record['review_snapshot'], pending[1]['review_snapshot']) and not record['dirty'],
+                                        '合流派发须固定 clean HEAD')
+                                attempt.check_binding(repo, root, record)
+                                require(not any(p.is_symlink() for p in root.rglob('*')), f'合流输入不得含 symlink {root}')
+                                require(json_equal(read_json(prior), record), '仅允许同一输入续办')
+                            replay.verify_existing_pack(
+                                repo, root, ctx, record, session=session_a, checked=pure_memo.get(root),
+                                historical=False, check_artifacts=True,
+                            )
+                            require(not (root / 'repair').exists() and not (root / 'repair').is_symlink(), f'{root} 已有后继，须原入口续办')
+                            require(not (root / 'next').exists() and not (root / 'next').is_symlink(), f'{root} 已有后继，须原入口续办')
+                            session_a.record_absence('no_repair', str(root / 'repair'), consumer='redispatch_target')
+                            session_a.record_absence('no_next', str(root / 'next'), consumer='redispatch_target')
+                            session_a.record_edge(
+                                'redispatch_target', str(root), str(root.parent),
+                                left=record['left'], head=record['head'], dirty=record['dirty'],
+                            )
+                session_a.assert_obligations()
+            if managed and result.get('skip_review'):
+                confirm_skip(repo, raw, root, location, request, record, active, pass_a_session=session_a, pure_memo=pure_memo)
+                result.update(record, files=[])
+                return emit(dict(ok=True, operation='review-packet', result=result))
+            files = publish_shards(
+                repo, root, ctx, record, pending, raw, location,
+                pass_a_session=session_a if locked else None,
+                request=request,
+                pure_memo=pure_memo,
+                parent_summary=parent_summary_box[0] if parent_summary_box else None,
+            )
         result.update(files=files, plan_sha256=record['plan_sha256'], snapshot_digest=record['snapshot_digest'])
         return emit(dict(ok=True, operation='review-packet', result=result))
     saved = read_json(root / 'plan.json')
@@ -778,7 +760,7 @@ def command_packet(args):
     locked = saved.get('delivery') or root.name in ('next', 'repair') or is_recheck(saved)
     with finish_lock(repo) if locked else nullcontext():
         protect_write(root)
-        require(read_json(root / 'plan.json') == saved, '原包已移动')
+        require(json_equal(read_json(root / 'plan.json'), saved), '原包已移动')
         if args.context_file:
             require(str(Path(args.context_file).resolve()) == saved['context_file'], 'context-file 与 2A 不符')
         destination(repo, root, readonly=bool(saved['context_file']))
@@ -788,7 +770,7 @@ def command_packet(args):
         result.update(boundary_required=bool(boundary))
         require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
         old = root / 'boundary-packet.json'
-        if (not boundary and old.is_file()) or (boundary and (not old.is_file() or read_json(old) != boundary[0])):
+        if (not boundary and old.is_file()) or (boundary and (not old.is_file() or not json_equal(read_json(old), boundary[0]))):
             if (root / verdicts.NAME).exists():
                 verdicts.writable(repo, root)
             (reports / 'boundary.json').unlink(missing_ok=True)

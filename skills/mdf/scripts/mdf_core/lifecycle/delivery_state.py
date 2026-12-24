@@ -1,6 +1,7 @@
 """交付材料定位、稳定基线与内容指纹。"""
 import fnmatch
 import hashlib
+import io
 import json
 import re
 from pathlib import Path
@@ -74,9 +75,15 @@ def safe(repo, path):
     return path
 
 
-def read_json(path):
+def read_json(path, *, raw=None):
     try:
-        value = json.loads(path.read_text())
+        if raw is None:
+            text = path.read_text()
+        else:
+            # 与 Path.read_text 的默认编码、换行和解码错误语义一致。
+            with io.TextIOWrapper(io.BytesIO(raw)) as stream:
+                text = stream.read()
+        value = json.loads(text)
     except (ValueError, OSError) as exc:
         raise MDFError(f"无法读取记录: {path.name}", code="invalid_delivery") from exc
     if not isinstance(value, dict):
