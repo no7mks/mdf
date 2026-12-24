@@ -616,6 +616,14 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                     require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
                     require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
                     _write_summary_exclusive(*parent_summary)
+                    # 写前的 Git 视图已失效。按原请求重选父轮和授权，再核对实际暂存的子包。
+                    with EvidenceSession(repo, phase='B', two_pass=False, staging_parent=root.parent) as fresh:
+                        missing = []
+                        current, rebuilt = prepare_run(repo, root, request or record['request'], parent_summary_out=missing)
+                        require(not missing and json_equal(rebuilt, record) and all(
+                            json_equal(current[key], ctx[key]) for key in ('diff', 'contract_diffs', 'numstat')
+                        ), '补写汇总后修复计划或差异变化')
+                        replay.verify_existing_pack(repo, stage, current, rebuilt, session=fresh, run_dir=root)
                     verify_originals(repo, originals_b, pending_summary=parent_summary, summary_written=True,
                                      require_clean=not record['dirty'], message='补写汇总后父轮原件变化')
                     require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')

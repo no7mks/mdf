@@ -223,7 +223,8 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
 
 
 def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, session: EvidenceSession | None = None,
-                         checked: dict | None = None, historical: bool = False, check_artifacts: bool = False) -> None:
+                         checked: dict | None = None, historical: bool = False, check_artifacts: bool = False,
+                         run_dir: Path | None = None) -> None:
     """校验已落盘 plan、切换绑定、分片、索引与（可选）当前阶段回执/边界文件。"""
     from . import local_context
 
@@ -238,6 +239,9 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
         require(json_equal(switch_body, expected_switch), "完整轮切换依据不符，请恢复原件")
     if plan["dirty"]:
         packet_files.dirty_layers(repo, root, ctx)
+        if run_dir is not None:
+            # 暂存目录只存放原件，dirty 分片中的 run_dir 绑定最终派发位置。
+            ctx["run_dir"] = str(run_dir)
     ctx["packets"] = {}
     for slot in plan["slots"]:
         key = slot["slot_id"]

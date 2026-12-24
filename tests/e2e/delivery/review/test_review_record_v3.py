@@ -224,6 +224,39 @@ def test_first_repair_checks_parent_after_exclusive_summary(python_exe, tmp_path
     assert (child / "plan.json").is_file()
 
 
+def test_first_repair_rechecks_git_after_parent_summary(python_exe, tmp_path, monkeypatch):
+    repo, parent = make_run(python_exe, tmp_path)
+    attrs = tmp_path / "outside.attributes"
+    attrs.write_text("")
+    git(repo, "config", "--local", "core.attributesFile", str(attrs))
+    summary = _make_multipage_layer(python_exe, repo, parent, with_finding=True)
+    adjudicate(python_exe, repo, parent)
+    expected = read(summary)
+    summary.unlink()
+    tip = sha(repo)
+    # 只让子轮新增的路径切换为 binary，父轮 diff 不受影响。
+    (repo / "src/file00.py").rename(repo / "src/renamed.py")
+    commit(repo)
+    child = parent / "repair"
+    args = (python_exe, repo, child, "--against", tip, "--single-incremental")
+    write = record_publish._write_summary_exclusive
+
+    def change_diff(path, value):
+        write(path, value)
+        attrs.write_text("src/renamed.py -diff\n")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_summary_exclusive", change_diff)
+        denied = packet(*args)
+    assert denied.returncode and error_of(denied)["error"] == "invalid_review_report"
+    assert not child.exists() and read(summary) == expected
+    attrs.write_text("")
+    summary.unlink()
+    payload(packet(*args))
+    slot = read(child / "shard-r1.json")["slot"]
+    assert read(summary) == expected and "src/renamed.py" in slot["paths"] and not slot["binary"]
+
+
 def test_record_v3_historical_layer_missing_multipage_summary_rejected_readonly(python_exe, tmp_path):
     """历史父层缺少多页 boundary.json 时，Record 拒绝补写并保持历史层严格只读。"""
     repo, parent_dir = make_run(python_exe, tmp_path)
