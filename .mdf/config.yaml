@@ -66,6 +66,19 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  verify:
+    path: internal/verify
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/verify"
+    lint_cmd: "go vet ./internal/verify"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   cli:
     path: cmd/mdf
     depends_on:
@@ -75,6 +88,7 @@ modules:
       - gitprobe
       - scope
       - store
+      - verify
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:

@@ -1,0 +1,322 @@
+package verify
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+}
+
+func isolateUserCfg(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("MDF_CONFIG_HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+}
+
+func probeAndOpts(t *testing.T, repoDir string) (gitprobe.RepoInfo, config.EffectiveConfig, gitprobe.ProbeResult) {
+	t.Helper()
+	repo, err := gitprobe.DiscoverRepo(repoDir)
+	if err != nil {
+		t.Fatalf("DiscoverRepo: %v", err)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+	if err != nil {
+		t.Fatalf("LoadEffective: %v", err)
+	}
+	probe, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:       eff.TargetRef,
+		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:    []string{".mdf/config.yaml"},
+	})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	return repo, eff, probe
+}
+
+func initTwoModRepo(t *testing.T, cfgYAML string) string {
+	t.Helper()
+	isolateUserCfg(t)
+	dir := testutil.InitTempGitRepo(t)
+	runGit(t, dir, "branch", "-M", "v4")
+	writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+	writeFileRel(t, dir, "pkg/b/b.go", "package b\n")
+	writeFileRel(t, dir, "docs/spec.md", "v1\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+	runGit(t, dir, "checkout", "-b", "feat/test")
+	return dir
+}
+
+func TestGitVerifyRootMakefileConservativeExpand(t *testing.T) {
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "Makefile", "all:\n\techo hi\n")
+
+	repo, eff, probe := probeAndOpts(t, dir)
+	rep, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("Run failed: err=%v rep=%+v", err, rep)
+	}
+	if !rep.ConservativeAll || rep.ExpansionReason != "conservative_unowned_or_config" {
+		t.Fatalf("expected conservative expansion, got %+v", rep)
+	}
+	if strings.Join(rep.RequiredModules, ",") != "a,b" || strings.Join(rep.UnownedPaths, ",") != "Makefile" {
+		t.Fatalf("unexpected modules/unowned: %v / %v", rep.RequiredModules, rep.UnownedPaths)
+	}
+
+	// Repo with 0 runnable commands modifying Makefile -> ErrVerifyFailed (no empty-scope spoof).
+	dirEmpty := testutil.InitTempGitRepo(t)
+	runGit(t, dirEmpty, "branch", "-M", "v4")
+	runGit(t, dirEmpty, "checkout", "-b", "feat/empty-mod")
+	writeFileRel(t, dirEmpty, "Makefile", "all:\n\techo hi\n")
+	repoE, effE, probeE := probeAndOpts(t, dirEmpty)
+	repE, err := Run(context.Background(), Options{Repo: repoE, EffectiveConfig: effE, Probe: probeE})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if repE.Reason != "no_runnable_verify_commands" {
+		t.Fatalf("expected no_runnable_verify_commands, got %+v", repE)
+	}
+}
+
+func TestGitVerifyDocsAndThinEntryZeroDispatch(t *testing.T) {
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"false\"\n"
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "docs/guide.md", "# guide\n")
+	writeFileRel(t, dir, "CHANGELOG.md", "# log\n")
+	writeFileRel(t, dir, "changes/a.md", "# change\n")
+	writeFileRel(t, dir, "AGENTS.md", "# agents\n")
+	writeFileRel(t, dir, "sub/AGENTS.md", "# sub agents\n")
+	writeFileRel(t, dir, ".agents/skills/mdf/SKILL.md", "# thin\n")
+
+	before := testutil.SnapshotDir(t, dir)
+	repo, eff, probe := probeAndOpts(t, dir)
+	runner := &mockRunner{}
+	rep, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: runner,
+	})
+	if err != nil || !rep.OK || !rep.EmptyScope || rep.DispatchedCommands != 0 || len(runner.Calls()) != 0 {
+		t.Fatalf("docs/thin-entry must zero-dispatch pass: err=%v rep=%+v calls=%d", err, rep, len(runner.Calls()))
+	}
+	testutil.AssertRepoUnchanged(t, dir, before)
+}
+
+func TestGitVerifyExtraInputsLocalRecompute(t *testing.T) {
+	cfgYAML := `trunk: v4
+modules:
+  a:
+    path: pkg/a
+    extra_inputs:
+      - docs/spec.md
+    test_cmd: "true"
+  b:
+    path: pkg/b
+    depends_on: [a]
+    test_cmd: "true"
+  c:
+    path: pkg/c
+    test_cmd: "true"
+`
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "pkg/c/c.go", "package c\n")
+	runGit(t, dir, "add", "pkg/c/c.go")
+	runGit(t, dir, "commit", "-m", "add c")
+
+	// Warm full cache for all 3 modules.
+	repo, eff, probe := probeAndOpts(t, dir)
+	rWarm := &mockRunner{}
+	repWarm, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true, Runner: rWarm,
+	})
+	if err != nil || !repWarm.OK || len(rWarm.Calls()) != 3 {
+		t.Fatalf("warm full failed: err=%v rep=%+v calls=%d", err, repWarm, len(rWarm.Calls()))
+	}
+
+	// Modify docs/spec.md (extra_inputs of module a ONLY).
+	writeFileRel(t, dir, "docs/spec.md", "v2\n")
+	repo2, eff2, probe2 := probeAndOpts(t, dir)
+	rInc := &mockRunner{}
+	repInc, err := Run(context.Background(), Options{
+		Repo: repo2, EffectiveConfig: eff2, Probe: probe2, Runner: rInc,
+	})
+	if err != nil || !repInc.OK {
+		t.Fatalf("extra_inputs incremental run failed: err=%v rep=%+v", err, repInc)
+	}
+	// Module a must re-run (1 dispatch); reverse dependent b hits cache (0 dispatch); c untouched (0 dispatch).
+	if repInc.DispatchedCommands != 1 || len(rInc.Calls()) != 1 {
+		t.Fatalf("expected exactly 1 dispatch for mod a, got rep=%+v calls=%d", repInc, len(rInc.Calls()))
+	}
+	byName := map[string]ModuleReport{}
+	for _, m := range repInc.Modules {
+		byName[m.Name] = m
+	}
+	if byName["a"].Status != "passed" || byName["b"].Status != "cached" {
+		t.Fatalf("expected a=passed b=cached, got a=%+v b=%+v", byName["a"], byName["b"])
+	}
+}
+
+func TestGitVerifyInFlightMutationSkipsCache(t *testing.T) {
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n"
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\n// v2\n")
+
+	// Run 1: test command mutates pkg/a/a.go and reverts content with newer mtime -> exit 0, but cache MUST be denied!
+	repo1, eff1, probe1 := probeAndOpts(t, dir)
+	mutRunner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		p := filepath.Join(dir, "pkg", "a", "a.go")
+		_ = os.WriteFile(p, []byte("package a\n// mutated\n"), 0o644)
+		_ = os.WriteFile(p, []byte("package a\n// v2\n"), 0o644)
+		future := time.Now().Add(2 * time.Second)
+		_ = os.Chtimes(p, future, future)
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	rep1, err := Run(context.Background(), Options{Repo: repo1, EffectiveConfig: eff1, Probe: probe1, Runner: mutRunner})
+	if err != nil || !rep1.OK {
+		t.Fatalf("run 1 failed: err=%v rep=%+v", err, rep1)
+	}
+	if rep1.Modules[0].CacheGranted || rep1.Modules[0].CacheDenyReason != "input_changed_during_run" {
+		t.Fatalf("expected input_changed_during_run cache deny, got %+v", rep1.Modules[0])
+	}
+
+	// Run 2: stable run -> must execute (not cached) and grant cache.
+	repo2, eff2, probe2 := probeAndOpts(t, dir)
+	r2 := &mockRunner{}
+	rep2, err := Run(context.Background(), Options{Repo: repo2, EffectiveConfig: eff2, Probe: probe2, Runner: r2})
+	if err != nil || !rep2.OK || len(r2.Calls()) != 1 || !rep2.Modules[0].CacheGranted {
+		t.Fatalf("run 2 should execute and cache: err=%v calls=%d mod=%+v", err, len(r2.Calls()), rep2.Modules[0])
+	}
+
+	// Run 3: stable run -> hits cache with 0 dispatches!
+	repo3, eff3, probe3 := probeAndOpts(t, dir)
+	r3 := &mockRunner{}
+	rep3, err := Run(context.Background(), Options{Repo: repo3, EffectiveConfig: eff3, Probe: probe3, Runner: r3})
+	if err != nil || !rep3.OK || len(r3.Calls()) != 0 || !rep3.Modules[0].CacheHit {
+		t.Fatalf("run 3 should hit cache: err=%v calls=%d mod=%+v", err, len(r3.Calls()), rep3.Modules[0])
+	}
+}
+
+func TestGitVerifyHeadCandidateRealGit(t *testing.T) {
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\n// committed\n")
+	runGit(t, dir, "add", "pkg/a/a.go")
+	runGit(t, dir, "commit", "-m", "commit a")
+
+	// Dirty unrelated module b in W; verify --candidate head on a should succeed & cache H.
+	writeFileRel(t, dir, "pkg/b/b.go", "package b\n// dirty b\n")
+	repo1, eff1, probe1 := probeAndOpts(t, dir)
+	r1 := &mockRunner{}
+	rep1, err := Run(context.Background(), Options{
+		Repo: repo1, EffectiveConfig: eff1, Probe: probe1, Candidate: CandidateHead, Runner: r1,
+	})
+	if err != nil || !rep1.OK || len(r1.Calls()) != 1 || !rep1.Modules[0].CacheGranted {
+		t.Fatalf("candidate head with clean module a should pass & cache: err=%v calls=%d rep=%+v", err, len(r1.Calls()), rep1)
+	}
+
+	// Now dirty module a in W too: because H is already cached, --candidate head MUST still 0ms hit cache!
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\n// dirty a\n")
+	repo2, eff2, probe2 := probeAndOpts(t, dir)
+	r2 := &mockRunner{}
+	rep2, err := Run(context.Background(), Options{
+		Repo: repo2, EffectiveConfig: eff2, Probe: probe2, Candidate: CandidateHead, Runner: r2,
+	})
+	if err != nil || !rep2.OK || len(r2.Calls()) != 0 || !rep2.Modules[0].CacheHit {
+		t.Fatalf("cached candidate head must 0ms hit despite dirty W: err=%v calls=%d rep=%+v", err, len(r2.Calls()), rep2)
+	}
+
+	// With --no-cache and dirty a in W, --candidate head MUST refuse spoofing!
+	r3 := &mockRunner{}
+	rep3, err := Run(context.Background(), Options{
+		Repo: repo2, EffectiveConfig: eff2, Probe: probe2, Candidate: CandidateHead, NoCache: true, Runner: r3,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if rep3.Reason != "worktree_diverged_from_head" || len(r3.Calls()) != 0 {
+		t.Fatalf("expected worktree_diverged_from_head: rep=%+v calls=%d", rep3, len(r3.Calls()))
+	}
+
+	// Corrupted HEAD .mdf/config.yaml while W has valid config -> ERR_CONFIG_INVALID (H2).
+	writeFileRel(t, dir, ".mdf/config.yaml", "modules:\n  a:\n    path: pkg/a\n    coverage_min: NaN\n")
+	runGit(t, dir, "add", ".mdf/config.yaml")
+	runGit(t, dir, "commit", "-m", "commit corrupted config")
+	writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+	repo4, eff4, probe4 := probeAndOpts(t, dir)
+	_, err = Run(context.Background(), Options{
+		Repo: repo4, EffectiveConfig: eff4, Probe: probe4, Candidate: CandidateHead, Runner: &mockRunner{},
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+}
+
+func TestGitVerifySynthGitCallBudgetAndReleaseBench(t *testing.T) {
+	isolateUserCfg(t)
+	dir := t.TempDir()
+	testutil.BuildSynthRepo(t, dir, 5, 10)
+	// Add a module definition for m000 so verify has a target module.
+	writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  m000:\n    path: pkg/m000\n    test_cmd: \"true\"\n")
+	runGit(t, dir, "add", ".mdf/config.yaml")
+	runGit(t, dir, "commit", "-m", "add module m000")
+
+	// Warm cache once.
+	repo, eff, probe := probeAndOpts(t, dir)
+	if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe}); err != nil {
+		t.Fatalf("warm cache failed: %v", err)
+	}
+
+	counter := testutil.NewGitCallCounter(t)
+	before := testutil.SnapshotDir(t, dir)
+	counter.WithPATH(t, func() {
+		r, e, p := probeAndOpts(t, dir)
+		rep, err := Run(context.Background(), Options{Repo: r, EffectiveConfig: e, Probe: p})
+		if err != nil || !rep.OK || rep.DispatchedCommands != 0 {
+			t.Fatalf("hot cache verify failed: err=%v rep=%+v", err, rep)
+		}
+	})
+	calls := counter.ReadAndReset()
+	if len(calls) > 8 {
+		t.Fatalf("hot-cache verify spawned %d git calls (>8): %v", len(calls), calls)
+	}
+	testutil.AssertRepoUnchanged(t, dir, before)
+}
+
+func TestGitVerifyReleaseTierStress(t *testing.T) {
+	testutil.RequireReleaseTier(t)
+	isolateUserCfg(t)
+	dir := t.TempDir()
+	testutil.BuildSynthRepo(t, dir, 100, 100)
+	writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  m000:\n    path: pkg/m000\n    test_cmd: \"true\"\n")
+	runGit(t, dir, "add", ".mdf/config.yaml")
+	runGit(t, dir, "commit", "-m", "register m000")
+
+	repo, eff, probe := probeAndOpts(t, dir)
+	if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe}); err != nil {
+		t.Fatalf("warm 10k cache: %v", err)
+	}
+	for i := 0; i < 10; i++ {
+		r, e, p := probeAndOpts(t, dir)
+		rep, err := Run(context.Background(), Options{Repo: r, EffectiveConfig: e, Probe: p})
+		if err != nil || !rep.OK || rep.DispatchedCommands != 0 {
+			t.Fatalf("iter %d failed: err=%v rep=%+v", i, err, rep)
+		}
+	}
+}

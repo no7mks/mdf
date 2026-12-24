@@ -30,6 +30,7 @@ type ModuleConfig struct {
 	TestCmd     string   `json:"test_cmd,omitempty"`
 	LintCmd     string   `json:"lint_cmd,omitempty"`
 	CoverageCmd string   `json:"coverage_cmd,omitempty"`
+	CoverageMin float64  `json:"coverage_min,omitempty"`
 	DocsNone    bool     `json:"docs_none,omitempty"`
 	Docs        []string `json:"docs,omitempty"`
 	Parallel    bool     `json:"parallel,omitempty"`
@@ -346,6 +347,15 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 					return nil, err
 				}
 				mc.Parallel = b
+			case "coverage_min":
+				f, err := yamlAsFloat(v, fieldPath)
+				if err != nil {
+					return nil, err
+				}
+				if f < 0 || f > 100 {
+					return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
+				}
+				mc.CoverageMin = f
 			default:
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown key %q in module %q", v.line, k, modName))
 			}
