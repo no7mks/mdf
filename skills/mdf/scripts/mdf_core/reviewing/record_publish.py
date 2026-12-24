@@ -515,9 +515,9 @@ def _raw_parent_pointer(parent):
 
 def _verify_chain_and_pointer(repo, data, *, left, head, initial_base, run_dir, expected_clear,
                               expected_pointer, target_pointer, archived_override, label):
-    """共享真实取证核心：独立核对左端点、覆盖门、重算指针与现场。"""
+    """共享真实取证核心：委托两轮共享归约核对左端点、覆盖门、重算指针与现场。"""
     from .attempt import identity
-    from .local_context import coverage_gate
+    from .local_context import verify_record_chain
     from .prepare import delivery_of, left_endpoint, rule_changes
 
     base = expected_pointer["head"] if expected_pointer else expected_clear
@@ -537,8 +537,7 @@ def _verify_chain_and_pointer(repo, data, *, left, head, initial_base, run_dir, 
     )
     token = _RECOVERY_VIEW.set(view)
     try:
-        reason = coverage_gate(repo, left, head, expected_pointer, run_dir)
-        require(reason is None, f"{label}证据复核失败 ({reason})，已保留现场")
+        verify_record_chain(repo, left, head, expected_pointer, run_dir, aggregate_leaf=False)
     finally:
         _RECOVERY_VIEW.reset(token)
 
@@ -761,10 +760,26 @@ def read_consistent(repo, reader):
     raise MDFError("Record 发布持续进行中，请稍后重试", code="finish_busy")
 
 
+def _write_summary_exclusive(path, value):
+    """原子不覆盖写入末层边界汇总，拒绝覆盖并发赢家。"""
+    require(not path.is_symlink(), "输出文件不得为 symlink")
+    with NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            stream.close()
+            try:
+                os.link(str(temp), str(path))
+            except FileExistsError as exc:
+                raise MDFError("末层边界汇总已被并发写入，拒绝覆盖赢家", code="invalid_review_report") from exc
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 def _write_pending_summary(repo, data, pending_summary, head, expected_clear, expected_pointer, pre_check=None):
     from mdf_core.workspace import clear_commits
     from .history import pointer_file
-    from .local_context import write
     from .verdicts import revisions
 
     require(git_is_clean(repo) and sha(repo, "HEAD") == head, "写入末层汇总前现场变化")
@@ -774,20 +789,19 @@ def _write_pending_summary(repo, data, pending_summary, head, expected_clear, ex
     cur_ptr = read_json(ptr_file) if ptr_file.is_file() else None
     require(_json_equal(cur_ptr, expected_pointer), "写入末层汇总前实例指针变化")
     summary_path, sealed_body = pending_summary
-    layer = summary_path.parent.parent
-    reports = summary_path.parent
+    layer, reports = summary_path.parent.parent, summary_path.parent
     require(not summary_path.exists() and not summary_path.is_symlink(), "末层边界汇总已存在或非法")
     require(revisions(layer) == [], "末层裁定在汇总前变化")
     if pre_check is not None:
         pre_check()
     before_members = {p.stem for p in reports.glob("*.json")}
     require("boundary" not in before_members, "末层边界汇总已被并发写入，拒绝覆盖赢家")
-    write(summary_path, sealed_body)
+    _write_summary_exclusive(summary_path, sealed_body)
     require(_json_equal(read_json(summary_path), sealed_body), "末层边界汇总落盘不完整")
     require({p.stem for p in reports.glob("*.json")} == before_members | {"boundary"}, "末层回执集合在汇总后变化")
     require(revisions(layer) == [], "末层裁定在汇总后变化")
     require(git_is_clean(repo) and sha(repo, "HEAD") == head, "写入末层汇总后现场变化")
-    return True
+    return clear_commits._load_unlocked(repo, "code_review") == expected_clear
 
 
 def is_already_recorded(repo, data, *, left, head, run_dir, expected_clear, pointer):
@@ -862,8 +876,8 @@ def _verify_precommit_targets(body, paths, resolved_targets):
 
 
 def publish_record(repo, data, *, left, head, initial_base, run_dir, expected_clear, expected_pointer,
-                   pending_summary=None, pre_summary_check=None, post_summary_check=None):
-    """按暂存 -> clear 生效点（含独立完成标记与归属复核）-> 逐项重核发布 -> 清理日志顺序提交。"""
+                   pending_summary=None, pre_summary_check=None, post_summary_check=None, pre_commit_check=None):
+    """按末层汇总（如有）-> 提交前原件复核 -> 暂存 -> clear CAS -> 逐项重核发布 -> 清理日志顺序提交。"""
     from mdf_core.workspace import clear_commits
     from .attempt import identity
     from .local_context import destination
@@ -874,6 +888,11 @@ def publish_record(repo, data, *, left, head, initial_base, run_dir, expected_cl
             return False
         if post_summary_check is not None:
             post_summary_check()
+    else:
+        if clear_commits._load_unlocked(repo, "code_review") != expected_clear:
+            return False
+        if pre_commit_check is not None:
+            pre_commit_check()
 
     ident = identity(repo, data)
     root = destination(repo, run_dir)

@@ -315,33 +315,31 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
     check(touched)
 
 
+def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected_clear=None,
+                        check_clear=False, aggregate_leaf=True, before_pass_b=None, layer_hook=None):
+    """Record 专属两轮只读取证适配器：委托共享 verify_chain_two_pass，并保持 expected_clear 跨轮一致。"""
+    from mdf_core.workspace import clear_commits
+    from . import replay
+
+    def check_between_passes():
+        if check_clear:
+            require(clear_commits._load_unlocked(repo, 'code_review') == expected_clear, 'clear_commit 在取证期间已变化')
+        if before_pass_b is not None:
+            before_pass_b()
+
+    outcome = replay.verify_chain_two_pass(
+        repo, run_dir, left=left, head=head, expected_pointer=expected_pointer,
+        aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook,
+    )
+    if check_clear:
+        require(clear_commits._load_unlocked(repo, 'code_review') == expected_clear, 'clear_commit 在取证期间已变化')
+    return outcome
+
+
 def coverage_gate(repo, left, head, pointer, run_dir):
     if not run_dir:
         return 'run_dir_required'
-    root = destination(repo, run_dir)
-    saved = read_json(root / 'plan.json')
-    from .rechecks import last_parent
-    data = delivery_of(repo)
-    expected = last_parent(repo, data, pointer) if pointer and data else pointer
-    require(saved['parent'] == expected, '完整交付父轮已变化或断链')
-    prefix = {}
-    record, report = verify_run(repo, root, prefix=prefix, historical=saved['head'] != head, aggregate=not (root / 'repair').exists())
-    request = record['request']
-    require(record['left'] == left, '左端点已变化')
-    require(not request['against'] and not request['single'] and request['frozen'] is None, '局部审查不得推进 clear')
-    while record['head'] != head:
-        left = record['head']
-        require(ancestor(repo, left, head) and not rule_changes(repo, left, head, False), '修复窗历史或规则变化')
-        if closing_only(repo, left, head) and not (root / 'repair').exists():
-            break
-        root = root / 'repair'
-        tip = read_json(root / 'plan.json')['head']
-        require(tip != left and ancestor(repo, left, tip) and ancestor(repo, tip, head), '修复窗端点不符')
-        repair, result = verify_run(repo, root, prefix=prefix, historical=tip != head, aggregate=not (root / 'repair').exists())
-        require(repair['left'] == left and repair['head'] == tip, '修复窗端点不符')
-        record, report = repair, result
-    require(not (root / 'repair').exists(), '修复链末端与 HEAD 不符')
-    verdicts.require_pass(report)
+    verify_record_chain(repo, left, head, pointer, run_dir)
     return None
 
 

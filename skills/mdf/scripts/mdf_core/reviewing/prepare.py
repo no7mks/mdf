@@ -316,13 +316,25 @@ def _review_record(repo, args):
                         allowed, reason = False, "rules_changed"
                     else:
                         allowed, reason = False, "invalid_against"
+                outcome = None
                 if allowed:
-                    from .local_context import coverage_gate
-                    reason = coverage_gate(repo, left, head, pointer, args.run_dir)
+                    if not args.run_dir:
+                        reason = "run_dir_required"
+                    else:
+                        from .local_context import verify_record_chain
+                        outcome = verify_record_chain(
+                            repo, left, head, pointer, args.run_dir,
+                            expected_clear=clear, check_clear=True,
+                        )
                 if allowed and not reason:
+                    from .replay import verify_chain_originals
                     recorded = publish_record(
                         repo, data, left=left, head=head, initial_base=args.initial_base,
                         run_dir=args.run_dir, expected_clear=clear, expected_pointer=pointer,
+                        pending_summary=outcome.pending_summary,
+                        pre_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
+                        post_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=True),
+                        pre_commit_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
                     )
                     if not recorded:
                         reason = _record_rejection_reason(repo, head)
