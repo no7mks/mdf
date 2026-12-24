@@ -110,7 +110,10 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
     clean = session.live_clean(lambda: git_is_clean(repo), consumer="prepare.local") if (session is not None and not ref) else (True if ref else git_is_clean(repo))
     dirty = not ref and not clean
     rules, config = effective_rules(repo, head, head)
-    clear = prior_clear if ref else clear_commits.load(repo, "code_review")
+    clear = prior_clear if ref else (
+        session.live_clear("code_review", lambda: clear_commits.load(repo, "code_review"), consumer="prepare.local")
+        if session is not None else clear_commits.load(repo, "code_review")
+    )
     pointer = instance_pointer(repo, data) if data and not ref and (not against or single) else None
     if pointer and not against and frozen is None:
         clear = pointer["head"]

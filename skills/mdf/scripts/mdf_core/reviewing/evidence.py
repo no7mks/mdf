@@ -115,6 +115,7 @@ class EvidenceSession:
         self._diff_tree_explicit: dict[str, dict[str, Any]] = {}
         self._pointer_states: dict[str, FileStamp | None] = {}
         self._chain_states: dict[str, FileStamp | None] = {}
+        self._clear_states: dict[str, str | None] = {}
 
     def __enter__(self) -> EvidenceSession:
         self._reads_cm = review_object_reads(fresh=True)
@@ -136,7 +137,8 @@ class EvidenceSession:
             self._values.pop(key, None)
             self._facts.pop(key, None)
         for store in (self._files, self._dirs, self._dir_members, self._logs, self._journal_prefixes,
-                      self._absent_bindings, self._absences, self._nodes, self._edges, self._pointer_states, self._chain_states):
+                      self._absent_bindings, self._absences, self._nodes, self._edges,
+                      self._pointer_states, self._chain_states, self._clear_states):
             store.clear()
 
     def _digest_value(self, value: Any) -> str:
@@ -216,8 +218,12 @@ class EvidenceSession:
         return self._get(("live.snapshot", self.repo_abs), "git+fs", "live:no-optional-locks", loader, consumer=consumer)
 
     def live_clear(self, clear_key: str, loader: Callable[[], str | None], *, consumer: str = "entry") -> str | None:
-        return self._get(("live.clear", self.repo_abs, clear_key), "git+fs", "live:no-replace", loader,
-                         consumer=consumer, present_fn=lambda v: v is not None)
+        value = self._get(("live.clear", self.repo_abs, clear_key), "git+fs", "live:no-replace", loader,
+                          consumer=consumer, present_fn=lambda v: v is not None)
+        prior = self._clear_states.get(clear_key, ... )
+        require(prior is ... or prior == value, f"{clear_key} clear 观察期间发生变化")
+        self._clear_states[clear_key] = value
+        return value
 
     # --- 文件、目录、精确成员、外部日志、journal 前缀与否定事实 ---
 
@@ -531,6 +537,7 @@ class EvidenceSession:
             "edges": sorted((e.edge_type, e.node_id, e.parent_id) for e in self._edges),
             "pointer_states": dict(sorted(self._pointer_states.items())),
             "chain_states": dict(sorted(self._chain_states.items())),
+            "clear_states": dict(sorted(self._clear_states.items())),
         }
 
     def export_originals(self, *, head: str, delivery: dict[str, Any] | None) -> OriginalManifest:

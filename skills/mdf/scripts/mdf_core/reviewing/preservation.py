@@ -152,6 +152,11 @@ def collect_chain(repo, source, original, prior, *, session=None):
         if not child:
             if active is not None:
                 active.record_absence('no_repair', str(repair_dir), consumer='preserved_switch')
+                if not decided:
+                    active.record_edge(
+                        'preserved_leaf', str(folder), str(folder.parent) if folder != source else None,
+                        left=record['left'], head=record['head'], dirty=record['dirty'], is_repair=(folder != source),
+                    )
             break
         folder = repair_dir
         orig = orig / 'repair'
@@ -227,16 +232,18 @@ def inspect_preserved_switch(repo, root, data, anchor, prior, saved, *, session=
     require(rule_diffs(repo, old['head'], info['head']) or policy_diffs(repo, old['head'], info['head']),
             '原请求起审后没有规则变化，须原入口续办')
     previous, plans, failures = collect_chain(repo, source, root, prior, session=active)
-    tail_dir = source
-    while (tail_dir / 'repair').exists():
-        tail_dir = tail_dir / 'repair'
+    chain_dirs = [source]
+    while (chain_dirs[-1] / 'repair').exists():
+        chain_dirs.append(chain_dirs[-1] / 'repair')
+    tail_dir = chain_dirs[-1]
     actual = dict(info, inventory=stamp, plans=plans, failures=failures)
     if saved or pending:
         require(json_equal(info, actual), f'旧包或停止依据发生变化 {source}')
     if active is not None:
         active.record_edge(
             'preserved_switch', str(source), str(root.parent),
-            stop_file=str(stop_file), tail_dir=str(tail_dir), old_head=old['head'], new_head=info['head'],
+            stop_file=str(stop_file), tail_dir=str(tail_dir), chain_dirs=tuple(str(d) for d in chain_dirs),
+            old_head=old['head'], new_head=info['head'],
         )
     return previous, actual
 

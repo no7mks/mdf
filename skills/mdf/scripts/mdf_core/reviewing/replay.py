@@ -274,7 +274,10 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
                                    parent_sha256=initial["plan"].get("recheck", {}).get("parent_sha256"))
             else:
                 from mdf_core.workspace.clear_commits import load
-                base = saved["prior_clear"] if historical else load(repo, "code_review")
+                base = saved["prior_clear"] if historical else (
+                    session.live_clear("code_review", lambda: load(repo, "code_review"), consumer="prepare.next")
+                    if session is not None else load(repo, "code_review")
+                )
                 left = request["against"] or base
                 require(left and (parent["head"] == left or local_context.closing_only(repo, parent["head"], left)), "历史报告未覆盖本轮左端点")
             extra.update(previous=prior, prior_plan=parent["plan"])
@@ -472,6 +475,8 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     session.record_git_attributes(consumer="git_facts")
 
     require(session.live_clean(lambda: git_is_clean(repo_dir), consumer="entry") and sha(repo_dir, "HEAD") == head, "审查计划或快照漂移")
+    from mdf_core.workspace import clear_commits
+    session.live_clear("code_review", lambda: clear_commits.load(repo_dir, "code_review"), consumer="entry")
     data = delivery_of(repo_dir)
     delivery = attempt.identity(repo_dir, data) if data else None
     pointer = history.instance_pointer(repo_dir, data) if data else None

@@ -16,12 +16,13 @@ from .schema import fail
 FileStamp = tuple[int, int, int, int, int | None, str]
 
 EDGE_OBLIGATIONS: dict[str, tuple[str, ...]] = {
-    "entry": ("live_head", "live_clean_or_snapshot", "live_delivery", "git_attributes"),
+    "entry": ("live_head", "live_clean_or_snapshot", "live_delivery", "live_clear", "git_attributes"),
     "full_root": ("plan_file", "shard_files", "receipt_files", "adjudications_or_absent", "git_facts"),
     "recheck_link": ("chain_file", "recheck_marker", "receipt_files", "git_facts"),
     "repair": ("direct_parent", "plan_file", "shard_files", "receipt_files", "repair_window"),
     "recovery_binding": ("journal_prefix", "external_log", "parent_stamp", "window_commits"),
     "preserved_switch": ("stop_proof", "archive_inventory", "switch_rule_diff", "preserved_chain"),
+    "preserved_leaf": ("plan_file", "shard_files", "partial_receipts", "unadjudicated_tail", "git_facts"),
     "integration_bound": ("active_attempt_or_historical", "frozen_snapshot", "git_facts"),
     "redispatch_target": (
         "existing_plan", "existing_shards", "existing_boundary_or_absent",
@@ -87,6 +88,7 @@ class OriginalManifest:
     absences: tuple[tuple[str, str], ...]
     pointer_states: tuple[tuple[str, FileStamp | None], ...] = ()
     chain_states: tuple[tuple[str, FileStamp | None], ...] = ()
+    clear_states: tuple[tuple[str, str | None], ...] = ()
 
 
 def _all_members_recorded(session: Any, folder: Path, pattern: str) -> bool:
@@ -132,6 +134,8 @@ def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
         deliv = facts.get(("live.delivery", repo_abs))
         if deliv is None or (deliv.present and not any(k[:2] == ("live.identity", repo_abs) for k in facts)):
             missing.append("live_delivery")
+        if ("live.clear", repo_abs, "code_review") not in facts or "code_review" not in session._clear_states:
+            missing.append("live_clear")
         if attrs not in session._files and ("git_attributes_absent", attrs) not in session._absences:
             missing.append("git_attributes")
     elif kind in ("full_root", "repair"):
@@ -188,14 +192,41 @@ def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
         ):
             missing.append("switch_rule_diff")
         tail = Path(tail_raw) if tail_raw else None
+        chain_dirs = [Path(p) for p in (coords.get("chain_dirs") or ())]
         if (
             tail is None
-            or (str(source / "reports"), "*.json") not in session._dir_members
-            or str(tail / "plan.json") not in session._files
-            or (str(tail / "reports"), "*.json") not in session._dir_members
+            or not chain_dirs
+            or chain_dirs[0] != source
+            or chain_dirs[-1] != tail
+            or any(str(d / "plan.json") not in session._files or (str(d / "reports"), "*.json") not in session._dir_members for d in chain_dirs)
             or ("no_repair", str(tail / "repair")) not in session._absences
         ):
             missing.append("preserved_chain")
+    elif kind == "preserved_leaf":
+        folder = Path(edge.node_id)
+        left, head, dirty = coords.get("left"), coords.get("head"), bool(coords.get("dirty"))
+        is_repair = bool(coords.get("is_repair"))
+        if is_repair and (not edge.parent_id or str(Path(edge.parent_id) / "plan.json") not in session._files):
+            missing.append("direct_parent")
+        if str(folder / "plan.json") not in session._files or str(folder) not in session._dirs:
+            missing.append("plan_file")
+        if not _all_members_recorded(session, folder, "shard-*.json"):
+            missing.append("shard_files")
+        bnames = session._dir_members.get((str(folder), "boundary-*.json"))
+        if (
+            not _all_members_recorded(session, folder / "reports", "*.json")
+            or bnames is None
+            or (bnames and not all(str(folder / n) in session._files for n in bnames))
+            or (not bnames and ("boundary_packet_absent", str(folder / "boundary-packet.json")) not in session._absences)
+        ):
+            missing.append("partial_receipts")
+        if (
+            ("no_adjudications", str(folder / "adjudications.json")) not in session._absences
+            or ("no_repair", str(folder / "repair")) not in session._absences
+        ):
+            missing.append("unadjudicated_tail")
+        if not _has_layer_git_facts(session, left, head, dirty=dirty, need_ancestor=is_repair):
+            missing.append("git_facts")
     elif kind == "recheck_link":
         folder = Path(edge.node_id)
         cpath = str(coords.get("chain_path", ""))
@@ -263,6 +294,7 @@ def build_originals(session: Any, *, head: str, delivery: dict[str, Any] | None)
         absences=tuple(sorted(session._absences)),
         pointer_states=tuple(sorted(session._pointer_states.items())),
         chain_states=tuple(sorted(session._chain_states.items())),
+        clear_states=tuple(sorted(session._clear_states.items())),
     )
 
 
@@ -272,7 +304,7 @@ def require_same_evidence(first: Any, second: Any, *, exact: bool = True, messag
     if exact:
         require(json_equal(a, b), message)
         return
-    for section in ("facts", "files", "dirs", "dir_members", "logs", "journal_prefixes", "pointer_states", "chain_states"):
+    for section in ("facts", "files", "dirs", "dir_members", "logs", "journal_prefixes", "pointer_states", "chain_states", "clear_states"):
         for key, value in b[section].items():
             if key in a[section]:
                 require(json_equal(a[section][key], value), message)
@@ -291,6 +323,7 @@ def verify_originals(
     message: str = "提交前关键原件已变化",
 ) -> None:
     """在提交前（或写入 pending_summary 后）核对真实磁盘与活态 Git 仍与 Pass B 一致。"""
+    from mdf_core.workspace import clear_commits
     from .attempt import identity
     from .evidence import pause_session
     from .prepare import delivery_of
@@ -303,6 +336,8 @@ def verify_originals(
         require(git_is_clean(repo_dir) and sha(repo_dir, "HEAD") == originals.head, message)
         data = delivery_of(repo_dir)
         require(json_equal(identity(repo_dir, data) if data else None, originals.delivery), message)
+        for clear_key, expected_clear in originals.clear_states:
+            require(clear_commits.load(repo_dir, clear_key) == expected_clear, message)
 
     summary_path = Path(pending_summary[0]) if pending_summary is not None else None
     summary_body = pending_summary[1] if pending_summary is not None else None
