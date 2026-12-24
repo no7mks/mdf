@@ -89,18 +89,6 @@ def instance_pointer(repo, data):
     return read_consistent(repo, _read)
 
 
-def record_pointer(repo, data, head, run_dir):
-    from .record_publish import build_pointer
-    path = pointer_file(repo, data)
-    previous = read_json(path) if path.is_file() else None
-    pointer = build_pointer(repo, data, head, run_dir)
-    write_json(path, pointer)
-    from .rechecks import archive_chain, init_chain
-    if previous:
-        archive_chain(repo, data, previous)
-    init_chain(repo, data, pointer)
-
-
 def accepted(root):
     value = read_json(root / 'verification.json')
     checksum, last, tip = receipt_digest(root)
@@ -130,6 +118,11 @@ def _merge_chain(repo, state, done):
 
 
 def predecessor(repo, data, left):
+    from .record_publish import read_consistent
+    return read_consistent(repo, lambda: _predecessor(repo, data, left))
+
+
+def _predecessor(repo, data, left):
     candidates = []
     for _, _, state, done in states(repo, data):
         if not done and state.get('superseded'):
@@ -383,7 +376,11 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
         record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs, prefix=prefix)
         return record, report, verified
     if not prefix:
-        require(not (parent / 'next/recheck.json').exists(), '末端 next 留有未计入的验收标记')
+        marker = parent / 'next/recheck.json'
+        require(not marker.is_symlink() and not marker.exists(), '末端 next 留有未计入的验收标记')
+        session = current_session(repo)
+        if session is not None:
+            session.record_absence('no_unrecorded_recheck', str(marker), consumer='full_root')
     require(str(last) == str(parent), '上轮修复链不完整')
     material_gap(repo, tip['head'], source['head'], data, proofs=proofs)
     return record, report, verified

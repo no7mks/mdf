@@ -315,6 +315,13 @@ def validate_repair(repo, record, report, repair, *, prefix=False):
     check(touched)
 
 
+class ClearChangedError(MDFError):
+    """取证期间共享 clear_commit 并发变化；内部调用仍按 invalid_review_report 拒绝，CLI 边界映射为 clear_changed。"""
+
+    def __init__(self, message='clear_commit 在取证期间已变化'):
+        super().__init__(message, code='invalid_review_report')
+
+
 def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected_clear=None,
                         check_clear=False, aggregate_leaf=True, before_pass_b=None, layer_hook=None):
     """Record 专属两轮只读取证适配器：委托共享 verify_chain_two_pass，并保持 expected_clear 跨轮一致。"""
@@ -322,25 +329,20 @@ def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected
     from . import replay
 
     def check_between_passes():
-        if check_clear:
-            require(clear_commits._load_unlocked(repo, 'code_review') == expected_clear, 'clear_commit 在取证期间已变化')
+        if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+            raise ClearChangedError()
         if before_pass_b is not None:
             before_pass_b()
+        if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+            raise ClearChangedError()
 
     outcome = replay.verify_chain_two_pass(
         repo, run_dir, left=left, head=head, expected_pointer=expected_pointer,
         aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook,
     )
-    if check_clear:
-        require(clear_commits._load_unlocked(repo, 'code_review') == expected_clear, 'clear_commit 在取证期间已变化')
+    if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+        raise ClearChangedError()
     return outcome
-
-
-def coverage_gate(repo, left, head, pointer, run_dir):
-    if not run_dir:
-        return 'run_dir_required'
-    verify_record_chain(repo, left, head, pointer, run_dir)
-    return None
 
 
 def dispatch_location(repo, raw, root):

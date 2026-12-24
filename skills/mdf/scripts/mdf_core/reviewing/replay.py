@@ -471,6 +471,18 @@ def _check_pass_b_layer_drift(layer_root: Path, session_b: EvidenceSession, pass
                 require(actual == expected, "审查计划或快照漂移")
 
 
+def _require_no_unregistered_next(folder: Path, session: EvidenceSession, *, consumer: str) -> None:
+    """核对当前待发布链各层不存在未登记 next 后继或 next/recheck.json，并记录显式否定事实。"""
+    nxt = folder / "next"
+    require(not nxt.is_symlink(), f"{nxt} 不得为 symlink")
+    if nxt.exists():
+        marker = nxt / "recheck.json"
+        if marker.is_symlink() or marker.exists():
+            require(False, "末端 next 留有未计入的验收标记")
+        require(False, f"{folder} 已有未登记后继，须原入口续办")
+    session.record_absence("no_next", str(nxt), consumer=consumer)
+
+
 def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET,
                  session: EvidenceSession, aggregate_leaf: bool = True, write_summary: bool = False,
                  pure_memo: dict[Any, Any] | None = None, layer_hook: Callable[[LayerOutcome], Any] | None = None,
@@ -515,6 +527,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     request = current.record["request"]
     require(current.record["left"] == left, "左端点已变化")
     require(not request["against"] and not request["single"] and request["frozen"] is None, "局部审查不得推进 clear")
+    _require_no_unregistered_next(root_dir, session, consumer="full_root")
     if layer_hook is not None:
         layer_hook(current)
 
@@ -549,6 +562,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
                                  direct_parent=(current.record, current.report), pure_memo=pure_memo)
             _check_pass_b_layer_drift(next_dir, session, _pass_a_files)
         require(child.record["left"] == prev_head and child.record["head"] == tip, "修复窗端点不符")
+        _require_no_unregistered_next(next_dir, session, consumer="repair")
         if layer_hook is not None:
             layer_hook(child)
         layers.append(child)

@@ -60,18 +60,6 @@ def load_chain(repo, data, pointer, *, archived=False):
     return read_consistent(repo, _read)
 
 
-def init_chain(repo, data, pointer):
-    key = digest(pointer)
-    path = chain_path(repo, data, key)
-    body = empty_chain(repo, data, key)
-    if path.is_file():
-        current = read_json(path)
-        require(current == body or current.get('links') == [], '完整根 Recheck 清单已存在且不符')
-        return current
-    write_json(path, body)
-    return body
-
-
 def archive_chain(repo, data, pointer):
     if not pointer:
         return
@@ -82,6 +70,11 @@ def archive_chain(repo, data, pointer):
 
 
 def last_parent(repo, data, pointer, *, archived=False):
+    from .record_publish import read_consistent
+    return read_consistent(repo, lambda: _last_parent(repo, data, pointer, archived=archived))
+
+
+def _last_parent(repo, data, pointer, *, archived=False):
     chain = load_chain(repo, data, pointer, archived=archived)
     if not chain['links']:
         return pointer
@@ -385,6 +378,22 @@ def _merge_proofs(prior, extra):
 
 
 def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
+    from .record_publish import read_consistent
+
+    def _run():
+        chosen = [] if selected is not None else None
+        result = _freeze_parent(
+            repo, data, base, proofs=proofs, frozen_snapshot=frozen_snapshot, selected=chosen, replaced=replaced,
+        )
+        return result, chosen
+
+    result, chosen = read_consistent(repo, _run)
+    if selected is not None and chosen is not None:
+        selected.extend(chosen)
+    return result
+
+
+def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
     pred = predecessor(repo, data, base)

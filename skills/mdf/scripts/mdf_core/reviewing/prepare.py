@@ -101,6 +101,31 @@ def local(repo, against=None, force=False, initial_base=None, *, single=False, w
           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
           bound_plan=None, repair=False, planned=None):
+    if ref is None:
+        from .record_publish import read_consistent
+        return read_consistent(
+            repo,
+            lambda: _local(
+                repo, against, force, initial_base, single=single, waive=waive, frozen=frozen, observed=observed,
+                ref=ref, previous=previous, prior_plan=prior_plan, prior_clear=prior_clear, saved=saved,
+                history_verified=history_verified, verify_recheck=verify_recheck, purpose=purpose, identity=identity,
+                left=left, head=head, parent_sha256=parent_sha256, recovery=recovery, anchor=anchor,
+                bound_plan=bound_plan, repair=repair, planned=planned,
+            ),
+        )
+    return _local(
+        repo, against, force, initial_base, single=single, waive=waive, frozen=frozen, observed=observed,
+        ref=ref, previous=previous, prior_plan=prior_plan, prior_clear=prior_clear, saved=saved,
+        history_verified=history_verified, verify_recheck=verify_recheck, purpose=purpose, identity=identity,
+        left=left, head=head, parent_sha256=parent_sha256, recovery=recovery, anchor=anchor,
+        bound_plan=bound_plan, repair=repair, planned=planned,
+    )
+
+
+def _local(repo, against=None, force=False, initial_base=None, *, single=False, waive=False, frozen=None, observed=None,
+           ref=None, previous=None, prior_plan=None, prior_clear=None, saved=None, history_verified=False,
+           verify_recheck=False, purpose=None, identity=None, left=None, head=None, parent_sha256=None, recovery=None, anchor=None,
+           bound_plan=None, repair=False, planned=None):
     data = delivery_of(repo)
     head = sha(repo, ref or "HEAD")
     from .attempt import authorize, delivery_at
@@ -321,11 +346,14 @@ def _review_record(repo, args):
                     if not args.run_dir:
                         reason = "run_dir_required"
                     else:
-                        from .local_context import verify_record_chain
-                        outcome = verify_record_chain(
-                            repo, left, head, pointer, args.run_dir,
-                            expected_clear=clear, check_clear=True,
-                        )
+                        from .local_context import ClearChangedError, verify_record_chain
+                        try:
+                            outcome = verify_record_chain(
+                                repo, left, head, pointer, args.run_dir,
+                                expected_clear=clear, check_clear=True,
+                            )
+                        except ClearChangedError:
+                            reason = _record_rejection_reason(repo, head)
                 if allowed and not reason:
                     from .replay import verify_chain_originals
                     recorded = publish_record(
@@ -335,6 +363,7 @@ def _review_record(repo, args):
                         pre_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
                         post_summary_check=lambda: verify_chain_originals(repo, outcome, summary_written=True),
                         pre_commit_check=lambda: verify_chain_originals(repo, outcome, summary_written=False),
+                        originals_outcome=outcome,
                     )
                     if not recorded:
                         reason = _record_rejection_reason(repo, head)
