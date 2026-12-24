@@ -36,8 +36,11 @@ def pointer_file(repo, data):
 
 
 def instance_pointer(repo, data):
-    from .record_publish import read_consistent
+    from .record_publish import read_consistent, recovery_pointer_override
     path = pointer_file(repo, data)
+    overridden, value = recovery_pointer_override(repo, path)
+    if overridden:
+        return value
     return read_consistent(repo, lambda: read_json(path) if path.is_file() else None)
 
 

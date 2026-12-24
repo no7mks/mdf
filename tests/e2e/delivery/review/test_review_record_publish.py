@@ -1,6 +1,8 @@
 """Record 多文件发布的崩溃恢复、并发赢家与读写一致性回归测试。"""
 import json
 import os
+import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,7 +15,7 @@ from mdf_core.reviewing.history import instance_pointer, pointer_file
 from mdf_core.reviewing.prepare import delivery_of
 from mdf_core.reviewing.rechecks import chain_path, load_chain
 from mdf_core.workspace import clear_commits
-from mdf_test_support import git, mdf, payload
+from mdf_test_support import git, mdf, payload, skill_dir
 from support_delivery import commit
 from support_github_flow import error_of
 from support_review import adjudicate, new_id
@@ -35,6 +37,23 @@ def _crash_after_clear_replace(monkeypatch, repo, run, python_exe):
     assert result.returncode == 9
 
 
+def _crash_after_pointer_publish(monkeypatch, repo, run, python_exe):
+    data = delivery_of(repo)
+    ptr_path = pointer_file(repo, data).resolve()
+    orig_business = record_publish._write_business_json
+
+    def crash(path, value, *, exclusive=False, tag="pub"):
+        written = orig_business(path, value, exclusive=exclusive, tag=tag)
+        if Path(path).resolve() == ptr_path:
+            raise SystemExit(9)
+        return written
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_business_json", crash)
+        result = record(python_exe, repo, run)
+    assert result.returncode == 9
+
+
 def _finish_single_layer(python_exe, repo, layer, *, with_finding=False):
     for file in layer.glob("shard-*.json"):
         pkt = read(file)
@@ -48,6 +67,23 @@ def _finish_single_layer(python_exe, repo, layer, *, with_finding=False):
     assert not payload(stage(python_exe, repo, layer))["result"]["boundary_required"]
     if with_finding:
         adjudicate(python_exe, repo, layer)
+
+
+def _start_second_round(python_exe, repo, layer, *, with_repair=True):
+    (repo / "src/file00.py").write_text("round2 = 1\n")
+    commit(repo)
+    nxt = layer / "next"
+    payload(packet(python_exe, repo, nxt))
+    _finish_single_layer(python_exe, repo, nxt, with_finding=with_repair)
+    if not with_repair:
+        return nxt, nxt
+    tip = sha(repo)
+    (repo / "src/file00.py").write_text("round2_fixed = 2\n")
+    commit(repo)
+    nxt_repair = nxt / "repair"
+    payload(packet(python_exe, repo, nxt_repair, "--against", tip, "--single-incremental"))
+    _finish_single_layer(python_exe, repo, nxt_repair, with_finding=False)
+    return nxt, nxt_repair
 
 
 def test_split_after_clear_recovers_on_reader_and_idempotent_retry(python_exe, tmp_path, monkeypatch):
@@ -92,31 +128,20 @@ def test_split_after_old_chain_archive_recovers_on_direct_retry(python_exe, tmp_
     assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
     data = delivery_of(repo)
     old_ptr = instance_pointer(repo, data)
-    old_chain = chain_path(repo, data, digest(old_ptr))
+    old_chain = chain_path(repo, data, digest(old_ptr)).resolve()
     assert old_chain.is_file() and read(old_chain)["archived"] is False
 
-    (repo / "src/file00.py").write_text("round2 = 1\n")
-    commit(repo)
-    nxt = layer / "next"
-    payload(packet(python_exe, repo, nxt))
-    _finish_single_layer(python_exe, repo, nxt, with_finding=True)
+    nxt, nxt_repair = _start_second_round(python_exe, repo, layer, with_repair=True)
+    orig_business = record_publish._write_business_json
 
-    tip = sha(repo)
-    (repo / "src/file00.py").write_text("round2_fixed = 2\n")
-    commit(repo)
-    nxt_repair = nxt / "repair"
-    payload(packet(python_exe, repo, nxt_repair, "--against", tip, "--single-incremental"))
-    _finish_single_layer(python_exe, repo, nxt_repair, with_finding=False)
-
-    orig_atomic = record_publish._atomic_json
-
-    def crash_after_archive(path, value):
-        orig_atomic(path, value)
-        if path == old_chain:
+    def crash_after_archive(path, value, *, exclusive=False, tag="pub"):
+        written = orig_business(path, value, exclusive=exclusive, tag=tag)
+        if Path(path).resolve() == old_chain:
             raise SystemExit(9)
+        return written
 
     with monkeypatch.context() as patch:
-        patch.setattr(record_publish, "_atomic_json", crash_after_archive)
+        patch.setattr(record_publish, "_write_business_json", crash_after_archive)
         crashed = record(python_exe, repo, nxt)
     assert crashed.returncode == 9
 
@@ -133,6 +158,145 @@ def test_split_after_old_chain_archive_recovers_on_direct_retry(python_exe, tmp_
     assert fresh_ptr["head"] == sha(repo)
     new_chain = chain_path(repo, data, digest(fresh_ptr))
     assert new_chain.is_file() and read(new_chain)["links"] == [] and read(new_chain)["archived"] is False
+    assert payload(record(python_exe, repo, nxt))["result"] == {"recorded": True}
+    assert read(new_chain)["archived"] is False
+
+
+def test_post_pointer_crash_rejects_missing_evidence_on_first_reader_and_retry(python_exe, tmp_path, monkeypatch):
+    """all_target 状态下缺回执：首次读者与首次同请求 Record 均须拒绝并保留恢复原件，还原后成功。"""
+    repo, run, layer = repair_chain(python_exe, tmp_path, 1)
+    data = delivery_of(repo)
+    ptr_path = pointer_file(repo, data)
+    jpath = record_publish.journal_path(repo)
+
+    _crash_after_pointer_publish(monkeypatch, repo, run, python_exe)
+    assert jpath.is_file() and ptr_path.is_file()
+    body = read(jpath)["body"]
+    marker = Path(body["done_marker"])
+    staged = Path(body["stage_dir"])
+    assert marker.is_file() and staged.is_dir()
+
+    receipt = run / "reports/r1.json"
+    saved_bytes = receipt.read_bytes()
+    stamp = receipt.stat()
+    receipt.unlink()
+
+    denied_reader = mdf(python_exe, "review-prepare", "--repo", str(repo))
+    assert denied_reader.returncode == 1
+    assert error_of(denied_reader)["error"] == "invalid_delivery"
+    assert jpath.is_file() and marker.is_file() and staged.is_dir()
+
+    denied_record = record(python_exe, repo, run)
+    assert denied_record.returncode == 1
+    assert error_of(denied_record)["error"] == "invalid_delivery"
+    assert jpath.is_file() and marker.is_file() and staged.is_dir()
+
+    receipt.write_bytes(saved_bytes)
+    os.utime(receipt, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    recovered = payload(record(python_exe, repo, run))["result"]
+    assert recovered == {"recorded": True}
+    assert not jpath.exists() and not marker.exists() and not staged.exists()
+    ptr = read(ptr_path)
+    assert ptr["last"] == str(layer.resolve())
+    chain_file = chain_path(repo, data, digest(ptr))
+    assert read(chain_file)["archived"] is False and read(chain_file)["links"] == []
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    assert read(chain_file)["archived"] is False
+
+
+@pytest.mark.parametrize("with_repair", [False, True])
+def test_post_pointer_crash_with_existing_old_pointer_verifies_parent_and_recovers(python_exe, tmp_path, monkeypatch, with_repair):
+    """已有旧 pointer 的增量二次 Record（含单层 0-repair 与多层 repair）：pointer 落盘后中断仍验直接父并安全恢复。"""
+    repo, run, layer = repair_chain(python_exe, tmp_path, 0)
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    data = delivery_of(repo)
+    old_ptr = instance_pointer(repo, data)
+    old_chain = chain_path(repo, data, digest(old_ptr))
+    nxt, nxt_last = _start_second_round(python_exe, repo, layer, with_repair=with_repair)
+
+    _crash_after_pointer_publish(monkeypatch, repo, nxt, python_exe)
+    jpath = record_publish.journal_path(repo)
+    assert jpath.is_file()
+    marker = Path(read(jpath)["body"]["done_marker"])
+    new_ptr = read(pointer_file(repo, data))
+    assert new_ptr["root"] == str(nxt.resolve()) and new_ptr != old_ptr
+    assert read(old_chain)["archived"] is True
+
+    parent_r1 = run / "reports/r1.json"
+    raw = parent_r1.read_bytes()
+    stamp = parent_r1.stat()
+    save(parent_r1, dict(read(parent_r1), packet_sha256="0" * 64))
+
+    for call in (mdf(python_exe, "review-prepare", "--repo", str(repo)), record(python_exe, repo, nxt)):
+        assert call.returncode == 1 and error_of(call)["error"] == "invalid_review_report"
+        assert jpath.is_file() and marker.is_file()
+
+    parent_r1.write_bytes(raw)
+    os.utime(parent_r1, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    assert payload(record(python_exe, repo, nxt))["result"] == {"recorded": True}
+    assert not jpath.exists() and not marker.exists()
+    assert instance_pointer(repo, data)["last"] == str(nxt_last.resolve())
+    new_chain = chain_path(repo, data, digest(new_ptr))
+    assert read(old_chain)["archived"] is True
+    assert read(new_chain)["archived"] is False and read(new_chain)["links"] == []
+    assert payload(record(python_exe, repo, nxt))["result"] == {"recorded": True}
+    assert read(new_chain)["archived"] is False
+
+
+def test_bad_stage_last_item_rejects_before_any_business_write(python_exe, tmp_path, monkeypatch):
+    """末项暂存体损坏或缺失时，须在创建任何新链目录或归档旧链前整体拒绝并保留现场。"""
+    repo, run, layer = repair_chain(python_exe, tmp_path, 0)
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    data = delivery_of(repo)
+    old_ptr = instance_pointer(repo, data)
+    old_chain = chain_path(repo, data, digest(old_ptr))
+    nxt, _ = _start_second_round(python_exe, repo, layer, with_repair=False)
+
+    _crash_after_clear_replace(monkeypatch, repo, nxt, python_exe)
+    jpath = record_publish.journal_path(repo)
+    body = read(jpath)["body"]
+    marker = Path(body["done_marker"])
+    staged_ptr = Path(body["stage_dir"]) / "pointer.json"
+    new_chain = Path(next(t["path"] for t in body["targets"] if t["role"] == "new_chain"))
+    orig_staged = staged_ptr.read_bytes()
+
+    staged_ptr.write_text("{}\n", encoding="utf-8")
+    for call in (mdf(python_exe, "review-prepare", "--repo", str(repo)), record(python_exe, repo, nxt)):
+        assert call.returncode == 1 and error_of(call)["error"] == "invalid_review_report"
+        assert read(old_chain)["archived"] is False
+        assert not new_chain.exists()
+        assert read(pointer_file(repo, data)) == old_ptr
+        assert jpath.is_file() and marker.is_file()
+
+    staged_ptr.unlink()
+    denied_missing = record(python_exe, repo, nxt)
+    assert denied_missing.returncode == 1 and error_of(denied_missing)["error"] == "invalid_review_report"
+    assert read(old_chain)["archived"] is False and not new_chain.exists() and jpath.is_file()
+
+    staged_ptr.write_bytes(orig_staged)
+    assert payload(record(python_exe, repo, nxt))["result"] == {"recorded": True}
+    assert not jpath.exists() and not marker.exists()
+    assert read(old_chain)["archived"] is True and new_chain.is_file()
+
+    repo2, run2, _ = repair_chain(python_exe, tmp_path / "fresh", 0)
+    _crash_after_clear_replace(monkeypatch, repo2, run2, python_exe)
+    jpath2 = record_publish.journal_path(repo2)
+    body2 = read(jpath2)["body"]
+    new_chain2 = Path(next(t["path"] for t in body2["targets"] if t["role"] == "new_chain"))
+    staged_ptr2 = Path(body2["stage_dir"]) / "pointer.json"
+    orig_staged2 = staged_ptr2.read_bytes()
+    assert not new_chain2.parent.exists()
+
+    staged_ptr2.write_text("{}\n", encoding="utf-8")
+    denied2 = mdf(python_exe, "review-prepare", "--repo", str(repo2))
+    assert denied2.returncode == 1 and error_of(denied2)["error"] == "invalid_review_report"
+    assert not new_chain2.exists() and not new_chain2.parent.exists() and jpath2.is_file()
+
+    staged_ptr2.write_bytes(orig_staged2)
+    assert payload(record(python_exe, repo2, run2))["result"] == {"recorded": True}
+    assert new_chain2.is_file() and not jpath2.exists()
 
 
 def test_split_with_tampered_evidence_refuses_reader_and_preserves_scene(python_exe, tmp_path, monkeypatch):
@@ -183,15 +347,15 @@ def test_equal_clear_distinguishes_pre_and_post_commit_via_done_marker(python_ex
     assert prepared["clear_commit"] == head and prepared["skip_review"] is True
     assert not jpath.exists() and not ptr_path.exists()
 
-    orig_atomic = record_publish._atomic_json
+    orig_private = record_publish._write_private_json
 
     def crash_after_marker(path, value):
-        orig_atomic(path, value)
+        orig_private(path, value)
         if path.parent.name == "review-record-done":
             raise SystemExit(9)
 
     with monkeypatch.context() as patch:
-        patch.setattr(record_publish, "_atomic_json", crash_after_marker)
+        patch.setattr(record_publish, "_write_private_json", crash_after_marker)
         crashed = record(python_exe, repo, run)
     assert crashed.returncode == 9
     assert jpath.is_file()
@@ -203,6 +367,165 @@ def test_equal_clear_distinguishes_pre_and_post_commit_via_done_marker(python_ex
     assert not jpath.exists() and not post_marker.exists() and ptr_path.is_file()
     assert read(ptr_path)["last"] == str(layer.resolve())
     assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+
+
+def test_core_peer_rechecks_journal_inside_clear_lock_after_marker_crash(python_exe, tmp_path, monkeypatch):
+    """真实 Core clear_commits.record 在 clear_lock 内二次核对 journal 归属，不让过期预检穿透并按序清理前提交。"""
+    repo, run, _ = repair_chain(python_exe, tmp_path, 0)
+    data = delivery_of(repo)
+    head = sha(repo)
+    peer = tmp_path / "peer-detach"
+    git(repo, "worktree", "add", "--detach", str(peer), head)
+    assert clear_commits.record(repo, "verify_smoke", read(run / "plan.json")["left"], expected=None)
+
+    orig_private = record_publish._write_private_json
+
+    def crash_after_marker_before_clear(path, value):
+        orig_private(path, value)
+        if path.parent.name == "review-record-done":
+            raise SystemExit(9)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_private_json", crash_after_marker_before_clear)
+        crashed = record(python_exe, repo, run)
+    assert crashed.returncode == 9
+
+    jpath = record_publish.journal_path(repo)
+    marker = Path(read(jpath)["body"]["done_marker"])
+    assert jpath.is_file() and marker.is_file()
+    assert clear_commits._load_unlocked(repo, "code_review") is None
+
+    reconcile_calls = []
+    orig_reconcile = record_publish.reconcile_pending
+
+    def skip_first_precheck(target_repo, **kwargs):
+        reconcile_calls.append(len(reconcile_calls) + 1)
+        if len(reconcile_calls) == 1:
+            return False
+        return orig_reconcile(target_repo, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "reconcile_pending", skip_first_precheck)
+        assert clear_commits.record(peer, "code_review", head, expected=None) is True
+
+    assert len(reconcile_calls) == 2
+    assert not jpath.exists() and not marker.exists()
+    assert not pointer_file(repo, data).exists()
+    state = read(clear_commits.state_file(repo))
+    assert state["code_review"] == head and state["verify_smoke"] == read(run / "plan.json")["left"]
+
+
+def test_unlocked_concurrent_pointer_preserves_same_content_inode_and_refuses_other(python_exe, tmp_path, monkeypatch):
+    """未持 finish_lock 的并发写者在 new_chain 落盘后放入 pointer：同内容保留原 inode/权限，异内容拒绝并保留现场。"""
+    repo, run, _ = repair_chain(python_exe, tmp_path, 0)
+    data = delivery_of(repo)
+    ptr_path = pointer_file(repo, data)
+    _crash_after_clear_replace(monkeypatch, repo, run, python_exe)
+    jpath = record_publish.journal_path(repo)
+    body = read(jpath)["body"]
+    expected_ptr = next(t["target"] for t in body["targets"] if t["role"] == "pointer")
+    new_chain = Path(next(t["path"] for t in body["targets"] if t["role"] == "new_chain")).resolve()
+
+    placed = {}
+    orig_business = record_publish._write_business_json
+
+    def place_same_after_new_chain(path, value, *, exclusive=False, tag="pub"):
+        written = orig_business(path, value, exclusive=exclusive, tag=tag)
+        if Path(path).resolve() == new_chain and not placed:
+            ptr_path.parent.mkdir(parents=True, exist_ok=True)
+            ptr_path.write_text(json.dumps(expected_ptr, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(ptr_path, 0o644)
+            info = ptr_path.lstat()
+            placed["ino"] = info.st_ino
+            placed["mode"] = stat.S_IMODE(info.st_mode)
+        return written
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_business_json", place_same_after_new_chain)
+        assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+
+    after_info = ptr_path.lstat()
+    assert after_info.st_ino == placed["ino"]
+    assert stat.S_IMODE(after_info.st_mode) == placed["mode"] == 0o644
+    assert not jpath.exists()
+
+    repo2, run2, _ = repair_chain(python_exe, tmp_path / "other", 0)
+    data2 = delivery_of(repo2)
+    ptr_path2 = pointer_file(repo2, data2)
+    _crash_after_clear_replace(monkeypatch, repo2, run2, python_exe)
+    jpath2 = record_publish.journal_path(repo2)
+    body2 = read(jpath2)["body"]
+    new_chain2 = Path(next(t["path"] for t in body2["targets"] if t["role"] == "new_chain")).resolve()
+    winner_body = dict(next(t["target"] for t in body2["targets"] if t["role"] == "pointer"), head="0" * 40)
+    other_info = {}
+
+    def place_other_after_new_chain(path, value, *, exclusive=False, tag="pub"):
+        written = orig_business(path, value, exclusive=exclusive, tag=tag)
+        if Path(path).resolve() == new_chain2 and not other_info:
+            ptr_path2.parent.mkdir(parents=True, exist_ok=True)
+            ptr_path2.write_text(json.dumps(winner_body, indent=2) + "\n", encoding="utf-8")
+            other_info["ino"] = ptr_path2.lstat().st_ino
+        return written
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_business_json", place_other_after_new_chain)
+        denied = record(python_exe, repo2, run2)
+    assert denied.returncode == 1 and error_of(denied)["error"] == "invalid_review_report"
+    assert ptr_path2.lstat().st_ino == other_info["ino"]
+    assert read(ptr_path2) == winner_body
+    assert jpath2.is_file()
+
+    # 覆盖 _classify_target 与 os.link 之间的微秒级竞态：FileExistsError 不改并发文件 inode/权限。
+    race_target = tmp_path / "link-race.json"
+    race_body = {"k": "v"}
+    race_target.write_text(json.dumps(race_body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(race_target, 0o644)
+    race_ino = race_target.lstat().st_ino
+    assert record_publish._write_business_json(race_target, race_body, exclusive=True, tag="race") is False
+    assert race_target.lstat().st_ino == race_ino and stat.S_IMODE(race_target.lstat().st_mode) == 0o644
+
+
+def test_business_files_follow_process_umask_and_private_files_stay_0600(python_exe, tmp_path):
+    """正常与恢复发布的业务文件遵循进程 umask（022->0644, 077->0600），clear/journal/marker/stage 保持 0600。"""
+    scripts = str((skill_dir("mdf") / "scripts").resolve())
+    for mask_str, expected_mode in (("022", 0o644), ("077", 0o600)):
+        repo, run, _ = repair_chain(python_exe, tmp_path / f"umask-{mask_str}", 0)
+        data = delivery_of(repo)
+        left = read(run / "plan.json")["left"]
+        head = sha(repo)
+        crash_script = "\n".join([
+            f"import os, sys; sys.path.insert(0, {scripts!r}); os.umask(0o{mask_str})",
+            "from mdf_core import cli; from mdf_core.workspace import clear_commits",
+            "orig = clear_commits._write",
+            "def boom(p, s):",
+            "    orig(p, s)",
+            "    raise SystemExit(9)",
+            "clear_commits._write = boom",
+            f"sys.exit(cli.main(['review-record', '--repo', {str(repo)!r}, '--against', {left!r}, '--head', {head!r}, '--run-dir', {str(run)!r}]))",
+        ])
+        crashed = subprocess.run([str(python_exe), "-c", crash_script], capture_output=True, text=True, check=False)
+        assert crashed.returncode == 9, crashed.stderr
+        jpath = record_publish.journal_path(repo)
+        body = read(jpath)["body"]
+        assert stat.S_IMODE(jpath.lstat().st_mode) == 0o600
+        assert stat.S_IMODE(Path(body["done_marker"]).lstat().st_mode) == 0o600
+        assert stat.S_IMODE((Path(body["stage_dir"]) / "pointer.json").lstat().st_mode) == 0o600
+        assert stat.S_IMODE(clear_commits.state_file(repo).lstat().st_mode) == 0o600
+
+        recover_script = (
+            f"import os, sys; sys.path.insert(0, {scripts!r}); os.umask(0o{mask_str}); "
+            "from mdf_core import cli; "
+            f"sys.exit(cli.main(['review-record', '--repo', {str(repo)!r}, '--against', {left!r}, "
+            f"'--head', {head!r}, '--run-dir', {str(run)!r}]))"
+        )
+        proc = subprocess.run([str(python_exe), "-c", recover_script], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+        ptr_path = pointer_file(repo, data)
+        ptr = read(ptr_path)
+        chain_file = chain_path(repo, data, digest(ptr))
+        assert stat.S_IMODE(ptr_path.lstat().st_mode) == expected_mode
+        assert stat.S_IMODE(chain_file.lstat().st_mode) == expected_mode
+        assert stat.S_IMODE(clear_commits.state_file(repo).lstat().st_mode) == 0o600
 
 
 def test_concurrent_winner_with_same_target_head_is_not_treated_as_committed(python_exe, tmp_path, monkeypatch):

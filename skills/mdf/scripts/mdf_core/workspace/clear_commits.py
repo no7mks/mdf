@@ -16,8 +16,8 @@ _COMMIT_HOOKS = ContextVar("clear_commit_hooks", default=None)
 
 
 @contextmanager
-def commit_hooks(*, before_write=None, after_write=None):
-    token = _COMMIT_HOOKS.set((before_write, after_write))
+def commit_hooks(*, before_write=None, after_write=None, journal_op_id=None):
+    token = _COMMIT_HOOKS.set((before_write, after_write, journal_op_id))
     try:
         yield
     finally:
@@ -79,35 +79,49 @@ def invalidate(repo, key, head, *, expected):
 
 def _update(repo, key, head, value, expected, items=None):
     """只更新同一个 clean HEAD 的记录，保留并行写入的同类结果。"""
-    if key == "code_review":
-        from mdf_core.reviewing.record_publish import reconcile_pending
-        reconcile_pending(repo)
-    if not git_is_clean(repo):
-        return False
+    hooks = _COMMIT_HOOKS.get()
+    owner_op_id = hooks[2] if hooks and key == "code_review" else None
     path = state_file(repo)
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock = os.open(path.parent, os.O_RDONLY)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if sha(repo, "HEAD") != head or not git_is_clean(repo) or _load_unlocked(repo, key) != expected:
+    for _ in range(4):
+        if key == "code_review" and owner_op_id is None:
+            from mdf_core.reviewing.record_publish import reconcile_pending
+            reconcile_pending(repo)
+        if not git_is_clean(repo):
             return False
-        state = _read(path)
-        state = {name: state[name] for name in KEYS if name in state}
-        if value is None:
-            state.pop(key, None)
-        else:
-            state[key] = value
-        if items is not None:
-            _write(path.with_name(f"{key}.json"), {"commit": head, "items": items})
-        hooks = _COMMIT_HOOKS.get()
-        if hooks and hooks[0] is not None:
-            hooks[0]()
-        _write(path, state)
-        if hooks and hooks[1] is not None:
-            hooks[1]()
-    finally:
-        os.close(lock)
-    return True
+        retry_reconcile = False
+        lock = os.open(path.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if key == "code_review":
+                from mdf_core.reviewing.record_publish import verify_clear_lock_journal
+                status = verify_clear_lock_journal(repo, owner_op_id)
+                if status == "reconcile":
+                    retry_reconcile = True
+                elif status != "ok":
+                    return False
+            if not retry_reconcile:
+                if sha(repo, "HEAD") != head or not git_is_clean(repo) or _load_unlocked(repo, key) != expected:
+                    return False
+                state = _read(path)
+                state = {name: state[name] for name in KEYS if name in state}
+                if value is None:
+                    state.pop(key, None)
+                else:
+                    state[key] = value
+                if items is not None:
+                    _write(path.with_name(f"{key}.json"), {"commit": head, "items": items})
+                if hooks and hooks[0] is not None:
+                    hooks[0]()
+                _write(path, state)
+                if hooks and hooks[1] is not None:
+                    hooks[1]()
+                return True
+        finally:
+            os.close(lock)
+        if retry_reconcile:
+            continue
+    return False
 
 
 def _write(path, state):

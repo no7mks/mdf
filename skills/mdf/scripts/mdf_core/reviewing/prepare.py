@@ -220,7 +220,7 @@ def command_review_record(args):
 
 
 def _record_intent(repo, data, left, head, args):
-    if args.failed or not data or not args.run_dir:
+    if args.failed or not data or not args.run_dir or args.head != head:
         return None
     from .attempt import identity
     from .local_context import destination
