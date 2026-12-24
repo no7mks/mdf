@@ -21,16 +21,17 @@ Layer 1（共享只读探针、域投影、分段存储与平台接口 — 同�
   ├── internal/store            [已落位 · Step 1]   <git-common-dir>/mdf/deliveries/<slug>.json 单进程 Mutex + 原子 Rename
   ├── internal/factindex        [后续 Step 2A]
   ├── internal/changelog        [后续 Step 2A]
-  └── internal/forge            [后续 Step 2D / 5A / 6A]
+  └── internal/forge            [已落位 · Step 2D]  只读 ExecRunner、RepoRef 安全解析、PRClient 及 github (gh api) 适配（5A/6A 扩展）
 
 Layer 2（正交垂直领域包 — 彼此零互相 import）
-  └── check / worktree / verify / review / fact / pr / workitem / release / dist [后续 Wave 1–4]
+  ├── internal/pr               [已落位 · Step 2D]  [→ errcode, forge] 纯 Go 零 Token PR 盯盘引擎（虚拟时钟指数退避、IG 下游守卫、防假绿、评论交接）
+  └── check / worktree / verify / review / fact / workitem / release / dist [后续 Wave 1–4]
 
 Layer 3（单一权威路由与一次性迁移器）
   └── internal/route / internal/importv3 [后续 Wave 3 / 5]
 
 Layer 4（薄 CLI 接线与测试专用底座）
-  ├── cmd/mdf                   [已落位 · Step 0/1] main.go + Registry + 分文件自注册 cmd_help.go / cmd_status.go
+  ├── cmd/mdf                   [已落位 · Step 0/1/2D] main.go + Registry + 分文件自注册 cmd_help.go / cmd_status.go / cmd_pr_watch.go
   └── internal/testutil         [已落位 · Step 0/1] 仅限 _test.go：精确错误码断言、全目录/.git 快照、临时/合成 Git 仓与 PATH 计数
 ```
 
@@ -45,7 +46,9 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | [`internal/gitprobe`](../../internal/gitprobe/probe.go) | Layer 1 | 纯 Go `.git`/`commondir`/`shallow` 发现与默认 `PATH` `git` 两波 `O(1)` 只读批量探针（常规 `<= 5`、极值 `<= 8`、`1→1,000` 不递增、零 `.git` 写入），构造共享底座的 `B / H / W` `TreeView`。 |
 | [`internal/scope`](../../internal/scope/scope.go) | Layer 1 | `permanent`/`deploy`/`delivery` 分支分类、文档/下游薄入口 `.agents/skills/mdf/**` 硬隔离（不误伤本仓 `skills/mdf/**`）、历史损坏配置保守回退、`code_digest`/`verify`/`fact`/`check` 四域投影。 |
 | [`internal/store`](../../internal/store/store.go) | Layer 1 | `<git-common-dir>/mdf/deliveries/<slug>.json` 按规范路径归并 `sync.Mutex` + 同目录临时文件原子 `os.Rename` 分段读写（零 `.lock`/`fcntl`、只读不建目录、损坏 JSON 自动重建）。 |
-| [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry` 与分文件 `init()` 自注册命令（`help`、`status`）。 |
+| [`internal/forge`](../../internal/forge/forge.go) | Layer 1 | 定义可注入 `ExecRunner` / `OSExecRunner`、`RepoRef` 与 GitHub remote URL 安全解析、瞬态错误标记、只读 PR 领域模型及最小只读 `PRClient` 接口；子包 [`internal/forge/github`](../../internal/forge/github/client.go) 基于 `gh api` 实现完整分页校验、四通道 `pull_request_target`/`IG` `workflow_dispatch` 关联、Attempt 阶段感知归并及精确错误分类。 |
+| [`internal/pr`](../../internal/pr/watch.go) | Layer 2 | 纯 Go 零 LLM Token 盯盘引擎（仅依赖 `errcode`/`forge`）：`Clock` 指数退避、旧 `head`/旧 `attempt` 防假绿、`IG` 下游守卫、单轮确定性裁决状态机与 `comments_updated` 暂停续接。 |
+| [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry` 与分文件 `init()` 自注册命令（`help`、`status`、`pr`）。 |
 | [`internal/testutil`](../../internal/testutil/testutil.go) | Layer 4 | 测试专用：`AssertErrCode`、`AssertExitErrCode`、`SnapshotDir`、`AssertRepoUnchanged`、`InitTempGitRepo`、`BuildSynthRepo`、`GitCallCounter`、`RequireReleaseTier`；生产代码严禁引用。 |
 | [`.mdf/config.yaml`](../../.mdf/config.yaml) | Config | 本仓自身 Repo-Scope 配置（`trunk: v4`，`merge_mode: pr`，声明 9 个模块，无薄入口、无 pin）。 |
 | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | CI | `test`（构建/`vet`/基础套件/`race`）与 `auto-merge`（`needs: [test]`、仅 `base == v4`、精确 SHA、`workflow` 变更安全让路）。 |
