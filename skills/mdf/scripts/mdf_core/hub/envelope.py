@@ -181,7 +181,12 @@ def review_overhead(repo, root, delivery, slug, plan, stamp):
     from .routing import render_envelope, largest_claim
     from mdf_core.reviewing.capacity import serialized
     # 独立审查可在 detached HEAD 打包。占位只用于测算，assemble 仍要求实际分支。
-    branch = git(repo, "branch", "--show-current").stdout.strip() or "HEAD"
+    from mdf_core.reviewing.evidence import current_session
+    session = current_session(repo)
+    if session is not None:
+        branch = session.live_branch(lambda: git(repo, "branch", "--show-current").stdout.strip() or "HEAD", consumer="hub.review_overhead")
+    else:
+        branch = git(repo, "branch", "--show-current").stdout.strip() or "HEAD"
     local = local_binding(repo, branch, repo, branch, {})
     oid = plan['head']
     token = digest(b'')

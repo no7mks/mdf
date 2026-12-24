@@ -31,7 +31,17 @@ def config(manifest):
 
 
 def manifest_at(repo, ref):
-    return parse_yaml(git(repo, "show", f"{sha(repo, ref)}:.mdf/manifest.yaml").stdout)
+    commit = sha(repo, ref)
+    from mdf_core.reviewing.evidence import current_session
+    session = current_session(repo)
+    if session is not None:
+        raw = session.manifest_show(
+            commit,
+            lambda: git(repo, "show", f"{commit}:.mdf/manifest.yaml").stdout,
+            consumer="merge_policy.manifest_at",
+        )
+        return parse_yaml(raw)
+    return parse_yaml(git(repo, "show", f"{commit}:.mdf/manifest.yaml").stdout)
 
 
 def configured(repo, ref=None):
@@ -57,6 +67,15 @@ def configured_delivery(repo, source, *, data=None, ref=None):
 
 
 def sha(repo, ref):
+    from mdf_core.reviewing.evidence import current_session
+    session = current_session(repo)
+    if session is not None:
+        return session.commit_oid(
+            ref,
+            "replace",
+            lambda: git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip(),
+            consumer="merge_policy.sha",
+        )
     return git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.strip()
 
 
@@ -68,6 +87,14 @@ def local_head(repo, branch):
 
 
 def ancestor(repo, older, newer):
+    from mdf_core.reviewing.evidence import current_session
+    session = current_session(repo)
+    if session is not None:
+        def _probe():
+            proc = git(repo, "merge-base", "--is-ancestor", older, newer, check=False)
+            return proc.returncode, proc.stderr
+
+        return session.is_ancestor(older, newer, "replace", _probe, consumer="merge_policy.ancestor")
     return git(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
 

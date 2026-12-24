@@ -11,6 +11,7 @@ from mdf_core.lifecycle.delivery_state import digest, locate, read_json, write_j
 from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, review_object_reads
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import check_binding, delivery_at, identity, previous, states
+from .evidence import current_session, json_equal, pause_session, read_recorded_json
 from .materials import MATERIAL, material_gap
 from .design_reviews import reviewed_gap
 from .report import require
@@ -18,17 +19,38 @@ from .worktree import git, sha
 
 
 def receipt_digest(root):
+    session = current_session()
     rows = []
     while True:
-        record = read_json(root / 'plan.json')
-        reports = [(p.name, read_json(p), p.stat().st_mtime_ns) for p in sorted((root / 'reports').glob('*.json'))]
-        pages = [(p.name, read_json(p)) for p in sorted(root.glob('boundary-*.json'))]
-        from .verdicts import revisions
-        rows.append([record['plan_sha256'], pages, reports, revisions(root)])
-        if not (root / 'repair').exists():
-            return digest(rows), root, record
-        root = root / 'repair'
         require(not root.is_symlink(), '修复目录不能是 symlink')
+        if session is not None:
+            session.record_dir_identity(root, consumer='receipt_files')
+        record = read_recorded_json(root / 'plan.json', session, consumer='receipt_files')
+        reports_dir = root / 'reports'
+        report_paths = sorted(reports_dir.glob('*.json'))
+        page_paths = sorted(root.glob('boundary-*.json'))
+        reports = [(p.name, read_recorded_json(p, session, consumer='receipt_files'), p.stat().st_mtime_ns)
+                   for p in report_paths]
+        pages = [(p.name, read_recorded_json(p, session, consumer='receipt_files')) for p in page_paths]
+        if session is not None:
+            session.record_dir_members(reports_dir, '*.json', [p.name for p in report_paths], consumer='receipt_files')
+            session.record_dir_members(root, 'boundary-*.json', [p.name for p in page_paths], consumer='receipt_files')
+        from .verdicts import NAME as VERDICT_NAME, revisions
+        verdict_rows = revisions(root)
+        if session is not None:
+            verdict_path = root / VERDICT_NAME
+            if verdict_path.exists():
+                session.record_file(verdict_path, consumer='receipt_files')
+            else:
+                session.record_absence('no_adjudications', str(verdict_path), consumer='receipt_files')
+        rows.append([record['plan_sha256'], pages, reports, verdict_rows])
+        repair_dir = root / 'repair'
+        require(not repair_dir.is_symlink(), '修复目录不能是 symlink')
+        if not repair_dir.exists():
+            if session is not None:
+                session.record_absence('no_repair', str(repair_dir), consumer='receipt_files')
+            return digest(rows), root, record
+        root = repair_dir
 
 
 def pointer_file(repo, data):
@@ -37,6 +59,17 @@ def pointer_file(repo, data):
 
 def instance_pointer(repo, data):
     path = pointer_file(repo, data)
+    session = current_session(repo)
+    if session is not None:
+        require(not path.is_symlink(), f'{path} 不得为 symlink')
+        if path.is_file():
+            value = read_json(path)
+            stamp = session.record_file(path, consumer='pointer')
+            session.set_pointer_state(path, stamp)
+            return value
+        session.record_absence('pointer_absent', str(path), consumer='pointer')
+        session.set_pointer_state(path, None)
+        return None
     return read_json(path) if path.is_file() else None
 
 
@@ -169,8 +202,14 @@ class Evaluation:
             return
         token = _evaluation.set(self)
         try:
-            with review_object_reads(fresh=True):
+            if independent:
+                with pause_session(), review_object_reads(fresh=True):
+                    yield
+            elif current_session() is not None:
                 yield
+            else:
+                with review_object_reads(fresh=True):
+                    yield
         finally:
             _evaluation.reset(token)
 
@@ -204,10 +243,20 @@ class Evaluation:
             if prior == source:
                 self.shared = True
                 return deepcopy(result)
+        session = current_session(repo)
+        node_key = ('history.node', os.path.abspath(repo), str(last), digest([data, initial, checksum]))
+        if session is not None:
+            cached = session.verified_node(node_key)
+            if cached is not None:
+                self.shared = True
+                self.nodes.setdefault(key, []).append((deepcopy(source), deepcopy(cached)))
+                return cached
         require(key not in self.active, '上轮修复链不完整')
         self.active.add(key)
         try:
             result = verify_run(repo, last, historical=True, aggregate=False)
+            if session is not None:
+                session.remember_node(node_key, result)
             self.nodes.setdefault(key, []).append((deepcopy(source), deepcopy(result)))
             return result
         finally:
@@ -216,10 +265,19 @@ class Evaluation:
 
 def rebuild(repo, last, data, initial, checksum):
     stage = _evaluation.get()
-    if stage is None:
+    if stage is not None:
+        return stage.rebuild(repo, last, data, initial, checksum)
+    session = current_session(repo)
+    if session is not None:
+        node_key = ('history.node', os.path.abspath(repo), str(last), digest([data, initial, checksum]))
+        cached = session.verified_node(node_key)
+        if cached is not None:
+            return cached
         from .local_context import verify_run
-        return verify_run(repo, last, historical=True, aggregate=False)
-    return stage.rebuild(repo, last, data, initial, checksum)
+        result = verify_run(repo, last, historical=True, aggregate=False)
+        return session.remember_node(node_key, result)
+    from .local_context import verify_run
+    return verify_run(repo, last, historical=True, aggregate=False)
 
 
 def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False, frozen=None, bindings=None):
@@ -231,14 +289,16 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
     first = Evaluation()
     with first.reading():
         result = _parent(*args, **opts)
-    if not first.shared:
+    session = current_session(repo)
+    if not first.shared or (session is not None and session.two_pass):
         return result
     second = Evaluation()
     if bindings is not None:
         opts['bindings'] = {}
     with second.reading():
         checked = _parent(*args, **opts)
-    require(first.evidence() == second.evidence() and result == checked and bindings == opts['bindings'], '审查计划或快照漂移')
+    require(first.evidence() == second.evidence() and json_equal(result, checked) and json_equal(bindings, opts['bindings']),
+            '审查计划或快照漂移')
     return checked
 
 

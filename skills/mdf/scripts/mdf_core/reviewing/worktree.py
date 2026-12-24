@@ -17,6 +17,15 @@ def git(repo, *args, check=True):
 
 
 def sha(repo, ref):
+    from .evidence import current_session
+    session = current_session(repo)
+    if session is not None:
+        return session.commit_oid(
+            ref,
+            'no-replace',
+            lambda: git(repo, 'rev-parse', '--verify', f'{ref}^{{commit}}').stdout.strip(),
+            consumer='worktree.sha',
+        )
     return git(repo, 'rev-parse', '--verify', f'{ref}^{{commit}}').stdout.strip()
 
 

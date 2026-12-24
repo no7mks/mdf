@@ -4,6 +4,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 from mdf_core.reviewing.scope import review_changes
+from .evidence import current_session
 from .planning import freeze
 from mdf_core.execution.modules import source_modules
 from mdf_core.foundation.errors import MDFError, emit
@@ -20,7 +21,18 @@ def blob(repo, ref, path, *, required=True):
     if not parts or path.startswith("/") or ".." in parts:
         raise MDFError("审查材料路径必须位于仓库内", code="invalid_review_context")
     from mdf_core.workspace.gitutil import policy_file
-    item = policy_file(repo, ref, path)
+    session = current_session(repo)
+    if session is not None:
+        item = session.policy_file(
+            ref,
+            path,
+            replace=True,
+            check=True,
+            loader=lambda: policy_file(repo, ref, path),
+            consumer="context.blob",
+        )
+    else:
+        item = policy_file(repo, ref, path)
     if item is None:
         if required:
             raise MDFError(f"固定提交缺少 {path}", code="missing_review_artifact")

@@ -9,6 +9,7 @@ from mdf_core.foundation.paths import load_manifest, path_stays_in_repo
 from mdf_core.foundation.yamlutil import parse_yaml
 from mdf_core.workspace.merge_policy import git, sha
 from mdf_core.workspace.project_rules import STAGES, validate_rules
+from .evidence import current_session
 
 CONTRACTS = {".mdf/manifest.yaml", ".mdf/modules.yaml", "AGENTS.md"}
 MANIFEST = ".mdf/manifest.yaml"
@@ -32,14 +33,34 @@ def declared_rule_paths(manifest):
 
 
 def tree_entry(repo, ref, path):
-    return git(repo, "ls-tree", sha(repo, ref), "--", f":(literal){path}").stdout.strip()
+    commit = sha(repo, ref)
+    session = current_session(repo)
+    if session is not None:
+        return session.tree_entry(
+            commit,
+            path,
+            lambda: git(repo, "ls-tree", commit, "--", f":(literal){path}").stdout.strip(),
+            consumer="fact_rules.tree_entry",
+        )
+    return git(repo, "ls-tree", commit, "--", f":(literal){path}").stdout.strip()
 
 
 def manifest_at_tree(repo, ref, *, required):
     """读取固定树中的 manifest。required 时缺失即报错；独立 against 左端缺失则返回 None。"""
     commit = sha(repo, ref)
     from mdf_core.workspace.gitutil import policy_file
-    item = policy_file(repo, commit, MANIFEST, check=False)
+    session = current_session(repo)
+    if session is not None:
+        item = session.policy_file(
+            commit,
+            MANIFEST,
+            replace=True,
+            check=False,
+            loader=lambda: policy_file(repo, commit, MANIFEST, check=False),
+            consumer="fact_rules.manifest_at_tree",
+        )
+    else:
+        item = policy_file(repo, commit, MANIFEST, check=False)
     if item is None:
         if required:
             raise MDFError(f"{commit} 缺少 {MANIFEST}", code="not_initialized")
@@ -95,6 +116,19 @@ def _blob_bytes(repo, spec, label):
 
 def load_rule_at_tree(repo, ref, stage, path):
     commit = sha(repo, ref)
+    session = current_session(repo)
+    if session is not None:
+        return session.rule_at_tree(
+            commit,
+            stage,
+            path,
+            lambda: _load_rule_at_tree(repo, commit, stage, path),
+            consumer="fact_rules.load_rule_at_tree",
+        )
+    return _load_rule_at_tree(repo, commit, stage, path)
+
+
+def _load_rule_at_tree(repo, commit, stage, path):
     parts = PurePosixPath(path).parts
     for index in range(1, len(parts) + 1):
         entry = tree_entry(repo, commit, "/".join(parts[:index]))

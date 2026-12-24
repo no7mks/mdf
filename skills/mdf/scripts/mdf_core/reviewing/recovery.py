@@ -15,6 +15,7 @@ from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, repo_path, 
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import identity
 from .capacity import exact_moves, measure_changes, working_blob
+from .evidence import current_session, json_equal, read_recorded_json
 from .fact_rules import rule_paths_at
 from .git_evidence import changes
 from .incremental_route import old_findings
@@ -61,14 +62,16 @@ def archived_parent(folder, parent):
     plan = parent['plan']
     if not (plan.get('abandoned') or plan.get('switch_root_sha256')):
         return None
+    session = current_session()
     root = folder
     while root.name == 'repair':
         root = root.parent
-    initial = read_json(root / 'plan.json')
+    initial = read_recorded_json(root / 'plan.json', session, consumer='preserved_switch')
     info = initial['plan']['abandoned']
     switch = root.parent / '.review-switch.json'
-    require(not switch.is_symlink() and initial['plan_sha256'] == plan.get('switch_root_sha256', parent['plan_sha256'])
-            and read_json(switch) == dict(abandoned=info, plan_sha256=initial['plan_sha256'], record_sha256=digest(initial)),
+    switch_body = read_recorded_json(switch, session, consumer='preserved_switch')
+    require(initial['plan_sha256'] == plan.get('switch_root_sha256', parent['plan_sha256'])
+            and json_equal(switch_body, dict(abandoned=info, plan_sha256=initial['plan_sha256'], record_sha256=digest(initial))),
             '完整轮切换依据不符，请恢复原件')
     relative = folder.relative_to(root)
     depth = len(relative.parts)
@@ -78,19 +81,28 @@ def archived_parent(folder, parent):
 
 
 def parent_stamp(folder, parent, report, finding, boundary, *, run=None, prefix=None):
-    from .verdicts import revisions
+    from .verdicts import NAME as VERDICT_NAME, revisions
+    session = current_session()
     rows = revisions(folder)
+    if session is not None:
+        vpath = folder / VERDICT_NAME
+        if vpath.exists():
+            session.record_file(vpath, consumer='recovery_binding')
+        else:
+            session.record_absence('no_adjudications', str(vpath), consumer='recovery_binding')
     if prefix is not None:
         require(type(prefix) is int and 0 <= prefix <= len(rows), '补审父裁定前缀不符')
         rows = rows[:prefix]
     require(finding in old_findings(report), f'缺少父轮 finding {finding}')
     checks = report['boundary_review']['checks']
     require(any(c['boundary_id'] == boundary and c['result'] == 'ok' for c in checks), f'缺少原 ok 边界 {boundary}')
-    index = read_json(folder / 'boundary-packet.json')
+    index = read_recorded_json(folder / 'boundary-packet.json', session, consumer='recovery_binding')
     count = index['total_pages']
-    pages = [read_json(folder / f'boundary-{i}.json') for i in range(1, count + 1)] if count > 1 else [index]
+    pages = [read_recorded_json(folder / f'boundary-{i}.json', session, consumer='recovery_binding')
+             for i in range(1, count + 1)] if count > 1 else [index]
     page = next(p for p in pages if boundary in p['expected_boundary_ids'])
-    reports = [(p.name, digest(read_json(p)), p.stat().st_mtime_ns) for p in sorted((folder / 'reports').glob('*.json'))]
+    reports = [(p.name, digest(read_recorded_json(p, session, consumer='recovery_binding')), p.stat().st_mtime_ns)
+               for p in sorted((folder / 'reports').glob('*.json'))]
     stamp = dict(P=parent['head'], run=run or str(folder), plan_sha256=parent['plan_sha256'], rules_sha256=parent['rules_sha256'],
                  receipts_sha256=digest([reports, rows]), revision_count=len(rows), finding=finding, boundary=boundary, page=page['page_index'],
                  page_sha256=page['packet_sha256'])
@@ -126,10 +138,14 @@ def eligible(repo, head, names):
                 f'{name} 为外部契约，回完整审查')
 
 
-def check_log(evidence):
+def check_log(evidence, *, parent_plan_sha256='', run=''):
     path = Path(evidence['log_ref'])
     if path.is_absolute():
-        require(path.is_file() and sha256(path.read_bytes()).hexdigest() == evidence['log_sha256'],
+        session = current_session()
+        if session is not None:
+            session.record_external_log(path, evidence['log_sha256'], parent_plan_sha256=parent_plan_sha256, run=run)
+            return
+        require(path.is_file() and not path.is_symlink() and sha256(path.read_bytes()).hexdigest() == evidence['log_sha256'],
                 f'复现日志缺失或变化 {path}，请恢复原件')
 
 
@@ -183,6 +199,10 @@ def confirm(repo, data, case, *, writing=False):
 
 
 def delta(repo, *refs):
+    session = current_session(repo)
+    if session is not None and len(refs) == 2:
+        return session.delta(refs[0], refs[1], lambda: digest(diff(repo, '--raw', '--no-abbrev', '-z', *refs)),
+                             consumer='recovery.delta')
     return digest(diff(repo, '--raw', '--no-abbrev', '-z', *refs))
 
 
@@ -212,8 +232,8 @@ def check_staged(repo, parent, report, src, work, head):
 
 
 def verify_window(repo, folder, parent, report, src, window, events, *, run=None):
-    check_log(src['evidence'])
-    require(window['P'] == parent['head'] and src['identity'] == parent['delivery'],
+    check_log(src['evidence'], parent_plan_sha256=parent['plan_sha256'], run=run or str(folder))
+    require(window['P'] == parent['head'] and json_equal(src['identity'], parent['delivery']),
             '补审实例或父轮不符')
     stamp = parent_stamp(folder, parent, report, src['finding'], src['boundary'], run=run, prefix=src['revision_count'])
     require(matches_stamp(src, stamp), '补审父证据漂移，请恢复原件')
@@ -242,6 +262,7 @@ def binding(repo, folder, run, parent, report, saved):
     pinned = saved['plan'].get('recovery') if saved else None
     if saved and not pinned:
         return None
+    session = current_session(repo)
     path = journal(repo, parent['delivery'])
     events = load(path)
     for i, row in enumerate(events):
@@ -258,12 +279,25 @@ def binding(repo, folder, run, parent, report, saved):
             continue
         result = dict(window, events_sha256=digest(prefix))
         if saved:
-            require(pinned == result and saved['head'] == window['R'], '补审绑定变化，请恢复原件')
+            require(json_equal(pinned, result) and saved['head'] == window['R'], '补审绑定变化，请恢复原件')
         else:
             require(sha(repo, 'HEAD') == window['R'] and git_is_clean(repo), '补审终点漂移，回原 clean R')
         verify_window(repo, folder, parent, report, src, window, prefix, run=run)
+        if session is not None:
+            session.record_journal_prefix(path, run, parent['plan_sha256'], len(prefix), result['events_sha256'])
+            session.record_edge(
+                'recovery_binding',
+                f'{folder}:{run}',
+                str(folder),
+                journal_path=str(path),
+                run=run,
+                parent_plan_sha256=parent['plan_sha256'],
+                log_path=src['evidence']['log_ref'],
+            )
         return result
     require(not pinned, '缺少原补审记录，恢复原件')
+    if session is not None:
+        session.record_absent_binding(path, run, parent['plan_sha256'])
     return None
 
 

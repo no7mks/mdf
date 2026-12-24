@@ -17,13 +17,31 @@ from mdf_core.workspace.gitutil import require_git_root, repo_path, run
 
 def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_ref=None, *, review=False):
     require_git_root(repo)
+    session = None
+    if review:
+        from mdf_core.reviewing.evidence import current_session
+        session = current_session(repo)
 
     def resolve(value):
+        if session is not None:
+            return session.commit_oid(
+                value,
+                "replace",
+                lambda: run(["git", "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"], cwd=repo).stdout.strip(),
+                consumer="measure.resolve",
+            )
         return run(["git", "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"], cwd=repo).stdout.strip()
 
     if policy_ref is not None:
         policy_ref = resolve(policy_ref)
-        raw = run(["git", "--no-replace-objects", "show", f"{policy_ref}:.mdf/modules.yaml"], cwd=repo).stdout
+        if session is not None:
+            raw = session.modules_show(
+                policy_ref,
+                lambda: run(["git", "--no-replace-objects", "show", f"{policy_ref}:.mdf/modules.yaml"], cwd=repo).stdout,
+                consumer="measure.modules",
+            )
+        else:
+            raw = run(["git", "--no-replace-objects", "show", f"{policy_ref}:.mdf/modules.yaml"], cwd=repo).stdout
         config = parse_modules(parse_yaml(raw))
     else:
         config = load_modules(repo)
@@ -46,12 +64,24 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
 
     if ref is not None:
         ref = resolve(ref)
-        entries = run(["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
-        blobs = {}
-        for entry in entries:
-            if entry.startswith(("100644 ", "100755 ")):
-                meta, name = entry.split("\t", 1)
-                blobs[name] = meta.split()[2]
+        if session is not None:
+            def _load_tree_full():
+                entries = run(["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
+                found = {}
+                for entry in entries:
+                    if entry.startswith(("100644 ", "100755 ")):
+                        meta, name = entry.split("\t", 1)
+                        found[name] = meta.split()[2]
+                return found
+
+            blobs = session.tree_full(ref, _load_tree_full, consumer="measure.tree_full")
+        else:
+            entries = run(["git", "--no-replace-objects", "ls-tree", "-r", "-z", "--full-tree", ref], cwd=repo).stdout.split("\0")
+            blobs = {}
+            for entry in entries:
+                if entry.startswith(("100644 ", "100755 ")):
+                    meta, name = entry.split("\t", 1)
+                    blobs[name] = meta.split()[2]
         names = list(blobs)
     else:
         extra = ["--cached", "--others", "--exclude-standard"] if review else []
@@ -65,14 +95,33 @@ def measure(repo, paths, ref=None, file_targets=(), package_targets=(), policy_r
             (ignored if config.is_ignored(name) else chosen).append(name)
     if review and ref is not None and len(chosen) > 1:
         from mdf_core.reviewing.git_evidence import blob_contents
-        contents = blob_contents(repo, (blobs[name] for name in chosen))
-        sizes = {oid: len(raw.decode("utf-8").splitlines()) for oid, raw in contents}
+        oids = tuple(sorted({blobs[name] for name in chosen}))
+        if session is not None:
+            sizes = session.blob_line_counts(
+                ref,
+                oids,
+                lambda: {oid: len(raw.decode("utf-8").splitlines()) for oid, raw in blob_contents(repo, oids)},
+                consumer="measure.blob_line_counts",
+            )
+        else:
+            contents = blob_contents(repo, oids)
+            sizes = {oid: len(raw.decode("utf-8").splitlines()) for oid, raw in contents}
         counts = {name: sizes[blobs[name]] for name in chosen}
     else:
         counts = {}
         for name in chosen:
-            content = (run(["git", "--no-replace-objects", "show", f"{ref}:{name}"], cwd=repo).stdout if ref is not None
-                       else (repo / name).read_text(encoding="utf-8"))
+            if ref is not None:
+                if session is not None:
+                    content = session.blob_text(
+                        ref,
+                        name,
+                        lambda n=name: run(["git", "--no-replace-objects", "show", f"{ref}:{n}"], cwd=repo).stdout,
+                        consumer="measure.blob_text",
+                    )
+                else:
+                    content = run(["git", "--no-replace-objects", "show", f"{ref}:{name}"], cwd=repo).stdout
+            else:
+                content = (repo / name).read_text(encoding="utf-8")
             counts[name] = len(content.splitlines())
     result = code_size_measurements(counts, names, config)
     for key, targets in (("files", file_targets), ("packages", package_targets)):

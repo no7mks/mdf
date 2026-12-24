@@ -7,6 +7,7 @@ from mdf_core.foundation.errors import MDFError
 from pathlib import PurePosixPath
 
 from mdf_core.reviewing.worktree import git
+from .evidence import current_session
 
 _GIT_ESCAPES = {'"': b'"', '\\': b'\\', 'a': b'\a', 'b': b'\b', 'f': b'\f',
                 'n': b'\n', 'r': b'\r', 't': b'\t', 'v': b'\v'}
@@ -100,6 +101,15 @@ def diff(repo, *args, paths=None, untracked=False):
 def selected_diff(repo, base, head, selected, *, changed=None):
     if not selected:
         return ''
+    session = current_session(repo)
+    if session is not None and head:
+        return session.selected_diff(
+            base,
+            head,
+            selected,
+            lambda: filter_diff(diff(repo, base, head, paths=selected), selected),
+            consumer='scope.selected_diff',
+        )
     raw = diff(repo, base, *([head] if head else []), paths=selected)
     return filter_diff(raw, selected)
 
@@ -114,6 +124,14 @@ def layers(repo, left, head, dirty):
 
 
 def changed_paths(repo, left, head, dirty=False):
+    session = current_session(repo)
+    if session is not None and not dirty:
+        return session.changed_paths(
+            left,
+            head,
+            lambda: set(filter(None, diff(repo, '--name-only', '-z', left, head).split('\0'))),
+            consumer='scope.changed_paths',
+        )
     ranges, others = layers(repo, left, head, dirty)
     changed = set(others)
     for args in ranges:
@@ -124,10 +142,23 @@ def changed_paths(repo, left, head, dirty=False):
 def collect(repo, left, head, paths, dirty=False):
     """按 Git 层分别累加。无净 patch 的合流义务保留零值行。"""
     paths = set(paths)
+    if not paths:
+        return {}, defaultdict(str)
+    session = current_session(repo)
+    if session is not None and not dirty:
+        return session.collect_diff(
+            left,
+            head,
+            paths,
+            lambda: _collect(repo, left, head, paths, False),
+            consumer='scope.collect',
+        )
+    return _collect(repo, left, head, paths, dirty)
+
+
+def _collect(repo, left, head, paths, dirty):
     rows = {p: dict(path=p, added=0, deleted=0, is_binary=False) for p in sorted(paths)}
     patches = defaultdict(str)
-    if not paths:
-        return rows, patches
     ranges, others = layers(repo, left, head, dirty)
     for args in ranges:
         # --no-renames 使每条 numstat 只有一个路径。Git 以额外 NUL 分隔 patch。

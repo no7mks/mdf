@@ -8,6 +8,7 @@ from mdf_core.workspace.gitutil import git_common_dir, git_is_clean, review_obje
 from mdf_core.workspace.merge_policy import ancestor
 from .attempt import identity
 from .design_reviews import KEY, reviewed_gap
+from .evidence import current_session, json_equal, read_recorded_json
 from .git_evidence import changes, reachable
 from .materials import commits_between, fail, material_gap, proven_material, proofs_for_range
 from .report import require
@@ -36,10 +37,17 @@ def load_chain(repo, data, pointer, *, archived=False):
         return empty_chain(repo, data, None)
     key = chain_key(pointer)
     path = chain_path(repo, data, key)
+    session = current_session(repo)
     if not path.is_file():
+        if session is not None:
+            require(not path.is_symlink(), f'{path} 不得为 symlink')
+            session.record_absence('chain_absent', str(path), consumer='recheck_link')
+            session.set_chain_state(path, None)
         return empty_chain(repo, data, key)
-    value = read_json(path)
-    require(value.get('identity') == identity(repo, data) and value.get('root_sha256') == key, 'Recheck 清单身份不符')
+    value = read_recorded_json(path, session, consumer='recheck_link')
+    if session is not None:
+        session.set_chain_state(path, session._files[str(path)])
+    require(json_equal(value.get('identity'), identity(repo, data)) and value.get('root_sha256') == key, 'Recheck 清单身份不符')
     require(value.get('links_sha256') == digest(value.get('links') or []), 'Recheck 链接摘要不符')
     if not archived:
         require(not value.get('archived'), '已归档 Recheck 链不得再消费')
@@ -89,12 +97,25 @@ def check_ignored(path, configs, supplemental, *, left, head, commit=None):
 
 
 def window_rows(repo, left, head, data, supplemental=()):
+    session = current_session(repo)
+    if session is not None:
+        return session.window_rows(
+            left, head, data, supplemental,
+            lambda: _window_rows(repo, left, head, data, supplemental),
+            consumer='rechecks.window_rows',
+        )
+    return _window_rows(repo, left, head, data, supplemental)
+
+
+def _window_rows(repo, left, head, data, supplemental=()):
     from .prepare import rule_changes
     rows, seen = [], {}
     configs = None
     require(left != head, 'Recheck 窗须非空')
-    for tip, base in commits_between(repo, left, head):
-        items = changes(repo, {tip}).get(tip, {})
+    commits = commits_between(repo, left, head)
+    all_changes = changes(repo, {tip for tip, _ in commits}) if commits else {}
+    for tip, base in commits:
+        items = all_changes.get(tip, {})
         touched = set(items)
         rules = (rule_paths(repo, base) | rule_paths(repo, tip)) & touched
         if rules or rule_changes(repo, base, tip, False):
@@ -136,6 +157,13 @@ def window_rows(repo, left, head, data, supplemental=()):
 def changes_net(repo, left, head):
     if left == head:
         return {}
+    session = current_session(repo)
+    if session is not None:
+        return session.changes_net(left, head, lambda: _changes_net(repo, left, head), consumer='rechecks.changes_net')
+    return _changes_net(repo, left, head)
+
+
+def _changes_net(repo, left, head):
     raw = git(repo, 'diff', '--raw', '--no-abbrev', '--no-renames', '-z', left, head).stdout
     result, fields = {}, iter(raw.split('\0'))
     for item in fields:
@@ -250,12 +278,13 @@ def inputs_digest(root):
 def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None, prefix=False):
     from .history import receipt_digest, rebuild
     from .verdicts import require_pass
+    session = current_session(repo)
     stored = load_chain(repo, data, pointer, archived=archived)
     if prefix and links is not None:
-        require(stored['links'][:len(links)] == links, 'Recheck 历史前缀不符')
+        require(json_equal(stored['links'][:len(links)], links), 'Recheck 历史前缀不符')
         stored = dict(stored, links=links, links_sha256=digest(links))
     if links is not None:
-        require(stored['links'] == links and stored['links_sha256'] == digest(links), 'Recheck 链接摘要不符')
+        require(json_equal(stored['links'], links) and stored['links_sha256'] == digest(links), 'Recheck 链接摘要不符')
     chain = stored
     require(pointer.get('head') and pointer.get('last'), '合流父证据缺失')
     origin_last = pointer.get('origin_last', pointer['last'])
@@ -279,9 +308,9 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
                 and initial['plan_sha256'] == link['plan_sha256'], 'Recheck 根端点不符')
         reviewed_gap(repo, cursor_head, link['left'], data, proofs=proofs, frozen=initial['plan'])
         root, last = Path(link['root']), Path(link['last'])
-        marker = read_json(root / 'recheck.json')
-        require(type(marker.get('index')) is int and marker == dict(identity=link['identity'], root_sha256=link['root_sha256'], index=index,
-                               link_sha256=digest(link)), 'Recheck 标记与链接不符')
+        marker = read_recorded_json(root / 'recheck.json', session, consumer='recheck_link')
+        require(type(marker.get('index')) is int and json_equal(marker, dict(identity=link['identity'], root_sha256=link['root_sha256'], index=index,
+                               link_sha256=digest(link))), 'Recheck 标记与链接不符')
         checksum, found, tip = receipt_digest(root)
         require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
@@ -294,8 +323,13 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         own.extend(reachable(repo, '--no-merges', link['checked_head'], '^' + link['left']))
         cursor_head, last_dir = link['checked_head'], link['last']
         nxt = Path(link['last']) / 'next'
-        if not prefix and index == len(chain['links']) - 1 and nxt.is_dir() and (nxt / 'recheck.json').is_file():
-            require(False, '末端 next 留有未计入的验收标记')
+        if not prefix and index == len(chain['links']) - 1:
+            if nxt.is_dir() and (nxt / 'recheck.json').is_file():
+                require(False, '末端 next 留有未计入的验收标记')
+            if session is not None:
+                session.record_absence('no_unrecorded_recheck', str(nxt / 'recheck.json'), consumer='recheck_link')
+        if session is not None:
+            session.record_edge('recheck_link', str(root), str(root.parent))
         if last_dir == parent_dir:
             _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
             report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))

@@ -8,6 +8,7 @@ import stat
 from mdf_core.foundation.errors import MDFError
 from mdf_core.reviewing.scope import collect
 from mdf_core.reviewing.worktree import git, sha
+from .evidence import current_session
 
 MAX_SHARD_DIFF_LINES = 1000
 MAX_SHARD_FILES = 25
@@ -54,6 +55,13 @@ def hunks(patch):
 
 
 def tree(repo, ref):
+    session = current_session(repo)
+    if session is not None:
+        return session.tree_rlz(ref, lambda: _tree(repo, ref), consumer='capacity.tree')
+    return _tree(repo, ref)
+
+
+def _tree(repo, ref):
     result = {}
     for entry in git(repo, 'ls-tree', '-rlz', ref).stdout.split('\0'):
         if entry:
