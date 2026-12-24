@@ -13,7 +13,7 @@ from mdf_core.workspace.gitutil import git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
 from . import attempt, history, packet_files, superseded, verdicts
 from .evidence import (
-    EvidenceSession, OriginalManifest, current_session, json_equal,
+    EvidenceSession, OriginalManifest, current_session, json_equal, pause_session,
     read_recorded_json, require_same_evidence, verify_originals,
 )
 from .prepare import delivery_of, local, rule_changes
@@ -528,8 +528,10 @@ def _check_parent_stat_drift(repo: Path, layer: LayerOutcome, session: EvidenceS
         key = slot["slot_id"]
         require(json_equal(read_json(layer.root / f"shard-{key}.json"), layer.ctx["packets"][key]),
                 f"{layer.root} 分片输入被修改，槽位 {key}")
-    verify_prepared_layer(repo, layer.root, layer.ctx, layer.record, session=None, historical=True,
-                          aggregate=False, write_summary=False, checked=None, repair_validated=True)
+    # receipt 和裁定也读取隐式会话。让原件按业务顺序报错，避免旧指纹先拦截。
+    with pause_session():
+        verify_prepared_layer(repo, layer.root, layer.ctx, layer.record, session=None, historical=True,
+                              aggregate=False, write_summary=False, checked=None, repair_validated=True)
     require(False, f"{layer.root} 审查计划或快照漂移")
 
 
