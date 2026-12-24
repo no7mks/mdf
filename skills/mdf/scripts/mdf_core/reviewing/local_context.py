@@ -242,7 +242,7 @@ def repair_parent(repo, folder, data, *, first=True):
     if session is not None:
         session.invalidate_live()
     # 补审登记只能绑定实际写入后的完整回执和裁定。复核时禁止再次补写。
-    with EvidenceSession(repo, phase='B', two_pass=False):
+    with EvidenceSession(repo, phase='post_summary', two_pass=False):
         parent, report, _ = repair_parent_deferred(repo, folder, data, first=False)
     require(json_equal(parent, rec) and json_equal(report, rep), '补写汇总后父轮原件变化')
     return parent, report
@@ -617,7 +617,7 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                     require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
                     _write_summary_exclusive(*parent_summary)
                     # 写前的 Git 视图已失效。按原请求重选父轮和授权，再核对实际暂存的子包。
-                    with EvidenceSession(repo, phase='B', two_pass=False, staging_parent=root.parent) as fresh:
+                    with EvidenceSession(repo, phase='post_summary', two_pass=False, staging_parent=root.parent) as fresh:
                         missing = []
                         current, rebuilt = prepare_run(repo, root, request or record['request'], parent_summary_out=missing)
                         require(not missing and json_equal(rebuilt, record) and all(

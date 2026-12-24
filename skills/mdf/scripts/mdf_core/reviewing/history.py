@@ -394,8 +394,9 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
     require_pass(report)
     links = source.get('rechecks') or []
     if links:
-        # 普通 next 已从完整根验至此处。冻结证明或独立合流评估仍按各自的入边验权。
-        direct = session is not None and session.two_pass and proofs is None and _evaluation.get() is None
+        # 补写汇总后的独立复核也已验完整根。仅沿本轮直接前驱推进，不跨确认复用节点。
+        direct = (session is not None and (session.two_pass or session.phase == 'post_summary')
+                  and proofs is None and _evaluation.get() is None)
         if direct:
             require(str(last) == source.get('origin_last'), '上轮修复链不完整')
         record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links,

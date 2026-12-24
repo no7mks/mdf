@@ -447,6 +447,74 @@ def test_first_supplement_rechecks_parent_after_exclusive_summary(python_exe, tm
     assert payload(recover(python_exe, repo, tmp_path, allow))['result']['request'] == request
 
 
+@pytest.mark.parametrize('action', ['look', 'allow', 'repair'])
+def test_summary_recheck_reads_each_marker_once_after_write(python_exe, tmp_path, monkeypatch, action):
+    from mdf_core.reviewing import rechecks
+    from test_review_packets import repair_chain
+    from test_review_recheck import recheck
+    from .test_review_record_v3 import _make_multipage_layer
+
+    repo, full, last = repair_chain(python_exe, tmp_path, 0)
+    assert payload(record(python_exe, repo, full))['result']['recorded']
+    markers = []
+    for n in range(3):
+        left = sha(repo)
+        (repo / 'src/file01.py').write_text(f'recheck = {n}\n')
+        commit(repo)
+        last, _ = recheck(python_exe, repo, left, last)
+        markers.append(last / 'recheck.json')
+    for n in range(26):
+        (repo / f'src/file{n:02}.py').write_text(f'updated = {n}\n')
+    commit(repo)
+    run = last / 'next'
+    payload(packet(python_exe, repo, run))
+    summary = _make_multipage_layer(python_exe, repo, run, with_finding=True)
+    adjudicate(python_exe, repo, run)
+    expected = read(summary)
+    summary.unlink()
+
+    if action == 'repair':
+        left = sha(repo)
+        (repo / 'src/file00.py').write_text('fixed = 2\n')
+        commit(repo)
+        published = run / 'repair/plan.json'
+        args = ('review-packet', '--repo', str(repo), '--output-dir', str(run / 'repair'), '--against', left, '--single-incremental')
+    else:
+        log = tmp_path / 'before.log'
+        log.write_bytes(b'failure')
+        evidence = dict(steps='回滚', expected='不重载', actual='误重载', command='check', log_ref=str(log),
+                        log_sha256=sha256(log.read_bytes()).hexdigest())
+        finding = read(run / 'reports/r1.json')['findings'][0]['id']
+        bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', paths=[B], evidence=evidence)
+        event = tmp_path / 'event.json'
+        base = site(python_exe, repo, tmp_path)
+        save(event, dict(base, action=action, source_ref=action, message='只读' if action == 'look' else '准修', paths=[B], bundle=bundle))
+        published = journal(repo, base['identity'])
+        args = ('review-recovery', '--repo', str(repo), '--event-file', str(event))
+
+    before, after = set(), []
+    original = rechecks.read_recorded_json
+
+    def observe(path, session, **kwargs):
+        if path.name == 'recheck.json':
+            if summary.exists():
+                after.append((session, path))
+            else:
+                before.add(session)
+        return original(path, session, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, 'read_recorded_json', observe)
+        result = payload(mdf(python_exe, *args))['result']
+    assert read(summary) == expected and after
+    fresh = after[0][0]
+    assert fresh is not None and fresh not in before and not fresh.two_pass
+    assert after == [(fresh, marker) for marker in markers]
+    stamps = [p.stat().st_mtime_ns for p in (summary, published)]
+    assert payload(mdf(python_exe, *args))['result'] == result
+    assert [p.stat().st_mtime_ns for p in (summary, published)] == stamps
+
+
 @pytest.mark.parametrize('scenario', ['prefix', 'revert', 'repeat', 'dirty', 'drift', 'nested'])
 def test_window_boundaries(python_exe, tmp_path, scenario):
     exe = python_exe
