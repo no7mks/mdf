@@ -186,7 +186,12 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
     if observed_info["adjudications"] is not None:
         require(verdict_file.is_file(), f"已观察裁定缺失 {verdict_file}")
     if verdict_file.exists():
-        verdicts.revisions(root)
+        rows = verdicts.revisions(root)
+        observed = observed_info["adjudications"]
+        if observed is not None and digest([dict(revisions=rows), None]) != observed:
+            superseded.check_appended_revision(rows, observed, verdict_file)
+            verify_prepared_layer(repo, root, ctx, record, session=session, historical=False,
+                                  write_summary=False, checked=checked)
         if session is not None:
             session.record_file(verdict_file, consumer="redispatch_target")
     elif session is not None:

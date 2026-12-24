@@ -620,6 +620,39 @@ def test_boundary_independent_parent_confirmation_single_drift_and_two_layer_cha
     assert payload(packet(exe, repo2, run2, "--stage", "verify"))["result"]["valid"]
 
 
+def test_bound_redispatch_validates_observed_revision_and_interrupted_append(python_exe, tmp_path):
+    from support_review import submit_verdict
+
+    other, repo, full = prepare(python_exe, tmp_path, 1)
+    incoming(other, 1, 1, suffix="0")
+    _, opts = integrate(python_exe, repo, tmp_path)
+    run = full / "next"
+    payload(packet(python_exe, repo, run, *opts))
+    finish_pages(python_exe, repo, run, finding=True)
+    pending = target_integration.state_path(repo, "feature/service-health")
+    verdict = run / "adjudications.json"
+    original, state = verdict.read_bytes(), pending.read_bytes()
+    changed = read(verdict)
+    changed["revisions"][0]["request"]["basis"] = "改写已观察的依据"
+    save(verdict, changed)
+    before, stamp = files(run), pending.stat()
+    denied = packet(python_exe, repo, run, *opts)
+    assert denied.returncode and "已观察裁定前缀变化" in denied.stderr
+    assert files(run) == before and pending.read_bytes() == state
+    assert (pending.stat().st_ino, pending.stat().st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
+
+    verdict.write_bytes(original)
+    row = read(verdict)["revisions"][0]
+    request = dict(row["request"], previous_sha256=row["sha256"], basis="复核可选诊断路径")
+    request["adjudications"][0]["reason"] = "该路径仅影响诊断展示，主流程仍能完成"
+    payload(submit_verdict(python_exe, repo, run, request))
+    pending.write_bytes(state)  # 模拟写完裁定、尚未更新 observed 时中断。
+    before, stamp = files(run), pending.stat()
+    payload(packet(python_exe, repo, run, *opts))
+    assert files(run) == before and pending.read_bytes() == state
+    assert (pending.stat().st_ino, pending.stat().st_mtime_ns) == (stamp.st_ino, stamp.st_mtime_ns)
+
+
 def test_bound_integration_repair_redispatch_preserves_observed_and_pending_inode(python_exe, tmp_path):
     """已绑定合流 repair 重派：保留未交与首次交卷合法路径，拒绝已观察回执/裁定/verification 丢失且不写 pending。"""
     exe = python_exe

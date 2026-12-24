@@ -346,10 +346,10 @@ def _write_summary_exclusive(path, value):
             temp.unlink(missing_ok=True)
 
 
-def _write_pending_summary(repo, data, pending_summary, head, expected_clear, expected_pointer, pre_check=None):
+def _write_pending_summary(repo, data, pending_summary, head, expected_clear, expected_pointer, pre_check):
     from mdf_core.workspace import clear_commits
     from .history import pointer_file
-    from .verdicts import revisions
+    from .verdicts import inputs, revisions
 
     require(git_is_clean(repo) and sha(repo, "HEAD") == head, "写入末层汇总前现场变化")
     if clear_commits._load_unlocked(repo, "code_review") != expected_clear:
@@ -360,15 +360,17 @@ def _write_pending_summary(repo, data, pending_summary, head, expected_clear, ex
     summary_path, sealed_body = pending_summary
     layer, reports = summary_path.parent.parent, summary_path.parent
     require(not summary_path.exists() and not summary_path.is_symlink(), "末层边界汇总已存在或非法")
-    require(revisions(layer) == [], "末层裁定在汇总前变化")
-    if pre_check is not None:
-        pre_check()
+    # Pass B 已用拟写汇总验证完整裁定。写前比对原件，写后以实际汇总复核同一组输入。
+    rows = revisions(layer)
+    pre_check()
     before_members = {p.stem for p in reports.glob("*.json")}
     require("boundary" not in before_members, "末层边界汇总已被并发写入，拒绝覆盖赢家")
     _write_summary_exclusive(summary_path, sealed_body)
     require(json_equal(read_json(summary_path), sealed_body), "末层边界汇总落盘不完整")
     require({p.stem for p in reports.glob("*.json")} == before_members | {"boundary"}, "末层回执集合在汇总后变化")
-    require(revisions(layer) == [], "末层裁定在汇总后变化")
+    require(json_equal(revisions(layer), rows), "末层裁定在汇总后变化")
+    if rows:
+        require(json_equal(inputs(layer), rows[-1]["receipts"]), "末层裁定输入在汇总后变化")
     require(git_is_clean(repo) and sha(repo, "HEAD") == head, "写入末层汇总后现场变化")
     return clear_commits._load_unlocked(repo, "code_review") == expected_clear
 
@@ -382,7 +384,7 @@ def _verify_precommit_targets(body, paths, resolved_targets):
 
 
 def publish_record(repo, data, *, left, head, initial_base, run_dir, expected_clear, expected_pointer,
-                   pending_summary=None, pre_summary_check=None, post_summary_check=None, pre_commit_check=None,
+                   pre_summary_check, pending_summary=None, post_summary_check=None, pre_commit_check=None,
                    originals_outcome=None):
     """按末层汇总（如有）-> 暂存 -> clear_lock 内原件与目标终检 -> clear CAS -> 逐项发布 -> 清理前终检顺序提交。"""
     from mdf_core.workspace import clear_commits

@@ -28,6 +28,11 @@ def observed(root):
     return files
 
 
+def check_appended_revision(rows, observed_digest, key):
+    # append 先写一条修订，再更新 observed。中断时只有最后一条尚未登记。
+    require(len(rows) > 1 and digest([dict(revisions=rows[:-1]), None]) == observed_digest, f'已观察裁定前缀变化 {key}')
+
+
 def remember(repo, folder, record, *, verified=False):
     from .attempt import check_binding
     if not record.get('review_snapshot') and not record.get('integration_repair'):
@@ -43,7 +48,7 @@ def remember(repo, folder, record, *, verified=False):
             if evidence[key] != value:
                 from .verdicts import revisions
                 rows = revisions((root / key).parent)
-                require(len(rows) > 1 and digest([dict(revisions=rows[:-1]), None]) == value, f'已观察裁定前缀变化 {key}')
+                check_appended_revision(rows, value, key)
     require(read_json(path) == state, '记录回执期间合流尝试发生变化')
     if 'verification.json' in state['observed'] and 'verification.json' not in evidence:
         require(any(k.startswith('reports/r') and evidence.get(k) != v for k, v in state['observed'].items()),

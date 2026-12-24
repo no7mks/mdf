@@ -169,6 +169,18 @@ def test_record_v3_leaf_pending_summary_refuses_winner_and_prewrite_drift(python
     assert summary.lstat().st_ino == winner_ino["ino"] and read(summary) == winner_body
 
 
+def test_record_v3_restores_adjudicated_leaf_summary(python_exe, tmp_path):
+    repo, layer = make_run(python_exe, tmp_path)
+    summary = _make_multipage_layer(python_exe, repo, layer, with_finding=True)
+    assert adjudicate(python_exe, repo, layer)["decision"] == "pass"
+    verdict = layer / "adjudications.json"
+    original, expected = verdict.read_bytes(), read(summary)
+    summary.unlink()
+    assert payload(record(python_exe, repo, layer))["result"] == {"recorded": True}
+    assert read(summary) == expected and verdict.read_bytes() == original
+    assert clear_commits.load(repo, "code_review") == sha(repo)
+
+
 def test_record_v3_historical_layer_missing_multipage_summary_rejected_readonly(python_exe, tmp_path):
     """历史父层缺少多页 boundary.json 时，Record 拒绝补写并保持历史层严格只读。"""
     repo, parent_dir = make_run(python_exe, tmp_path)
