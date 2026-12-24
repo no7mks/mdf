@@ -13,7 +13,7 @@ from .boundaries import pages
 from . import attempt, history, packet_files, superseded, verdicts
 from .capacity import MAX_PACKET_BYTES, enforce, serialized
 from .context import context
-from .evidence import EvidenceSession, current_session, json_equal, read_recorded_json, require_same_evidence
+from .evidence import EvidenceSession, current_session, json_equal, read_recorded_json, require_same_evidence, verify_originals
 from .prepare import delivery_of, local, options, rule_changes
 from .report import receipts, references_path, require, validate_slot
 from .scope import changed_paths
@@ -394,7 +394,7 @@ def confirm_skip(repo, raw, root, location, request, record, active, *, pass_a_s
         for task in (*state['active'].values(), *state['native'].values()):
             require(str(repo) not in task.get('write_set', []) and task.get('review_dir') not in runs
                     and task.get('plan_sha256') != record['plan_sha256'], f'{root} 仍有在途任务，请按原入口结清')
-        # 等待 Hub 锁期间，仓外回执、指针、规则与属性都可能变化。取得锁后在全新空会话执行独立 Pass B。
+        # 等待 Hub 锁期间，仓外回执、指针、clear、规则与属性都可能变化。取得锁后在全新空会话执行独立 Pass B。
         with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
             session_b.record_git_attributes(consumer='git_facts')
             data = delivery_of(repo)
@@ -402,16 +402,19 @@ def confirm_skip(repo, raw, root, location, request, record, active, *, pass_a_s
             live_active = attempt.active(repo, data) if data else None
             _, current = prepare_run(repo, root, request, prefix=pure_memo)
             require(json_equal(current, record), '验父后审查输入变化，请按原入口重试')
-            require(git_is_clean(repo) and sha(repo, 'HEAD') == record['head'] and snapshot(repo) == record['snapshot_digest'],
-                    '验父后 HEAD 或工作区快照漂移')
             require(data and json_equal(live_ident, record['delivery']) and json_equal(live_active, active),
                     '验父后交付或活动合流尝试变化')
-            if active:
-                require(digest(read_json(path)) == digest(active[1]), f'{path} 合流记录发生变化')
-            vacant()
             session_b.assert_obligations()
             if pass_a_session is not None:
                 require_same_evidence(pass_a_session, session_b, exact=True, message='验父后审查输入变化，请按原入口重试')
+            originals = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+        # 返回 skip 前实读核对关键原件、外部日志、clear、HEAD、工作区快照与空位。
+        verify_originals(repo, originals, require_clean=True, message='验父后审查输入变化，请按原入口重试')
+        require(git_is_clean(repo) and sha(repo, 'HEAD') == record['head'] and snapshot(repo) == record['snapshot_digest'],
+                '验父后 HEAD 或工作区快照漂移')
+        if active:
+            require(digest(read_json(path)) == digest(active[1]), f'{path} 合流记录发生变化')
+        vacant()
 
 
 def published_file(path):
@@ -486,7 +489,7 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                 )
             else:
                 resumed, _ = prepare_run(repo, root, record['request'], saved=record)
-                replay.verify_existing_artifacts(repo, root, resumed)
+                replay.verify_existing_artifacts(repo, root, resumed, record=record)
             return list(slots)
         require(not root.exists() or not any(root.iterdir()), '首次合流派发须使用空目录')
     elif managed:
@@ -501,7 +504,7 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                     )
                 else:
                     resumed, _ = prepare_run(repo, root, record['request'], saved=record)
-                    replay.verify_existing_artifacts(repo, root, resumed)
+                    replay.verify_existing_artifacts(repo, root, resumed, record=record)
                 return list(slots)
             require(switch and old.get('plan_sha256') == switch['plans'][0],
                     f'{root} 输入不同，须按原请求续办，转完整轮先保全旧包')
@@ -535,10 +538,13 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
             require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
             protect_write(root)
         if pending:
+            from mdf_core.workspace import clear_commits
             with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
                 session_b.record_git_attributes(consumer='git_facts')
                 live_data = delivery_of(repo)
+                require(live_data and json_equal(attempt.identity(repo, live_data), record['delivery']), '派发期间交付或合流尝试变化')
                 require(json_equal(attempt.active(repo, live_data), pending), '派发期间合流尝试变化')
+                session_b.live_clear('code_review', lambda: clear_commits.load(repo, 'code_review'), consumer='publish_shards')
                 if record['parent']:
                     from .rechecks import check_frozen_parent
                     with history.Evaluation().reading():
@@ -546,6 +552,8 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                 session_b.assert_obligations()
                 if pass_a_session is not None:
                     require_same_evidence(pass_a_session, session_b, exact=False, message='审查计划或快照漂移')
+                originals_b = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+            verify_originals(repo, originals_b, require_clean=True, message='派发期间合流尝试变化')
             require(not root.exists() or not any(root.iterdir()), f'{root} 合流派发期间目录已占用')
             published = stage.stat(), (stage / 'reports').stat()
             names = [*packets, 'plan.json', *(f'index-{key}.json' for key in packet_files.indexes(ctx))]
@@ -586,6 +594,9 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                     require(json_equal(parent_summary_b[0] if parent_summary_b else None, parent_summary), '审查计划或快照漂移')
                     session_b.assert_obligations()
                     require_same_evidence(pass_a_session, session_b, exact=True, message='审查计划或快照漂移')
+                    originals_b = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+                verify_originals(repo, originals_b, require_clean=not record['dirty'], message='落盘期间快照漂移')
+                require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
             require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
             if parent_summary is not None:
                 summary_path, sealed_body = parent_summary

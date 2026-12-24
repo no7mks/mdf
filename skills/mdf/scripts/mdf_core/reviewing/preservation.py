@@ -7,13 +7,14 @@ from mdf_core.hub.store import hub_root, transaction
 from mdf_core.lifecycle.delivery_state import digest, read_json, write_json
 from mdf_core.workspace.gitutil import git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
-from .attempt import identity, states
+from .attempt import active as active_attempt, identity, states
 from .evidence import (
     EvidenceSession,
     current_session,
     json_equal,
     read_recorded_json,
     require_same_evidence,
+    verify_originals,
 )
 from .incremental_route import old_findings
 from .report import require, take_receipt, validate_slot
@@ -291,13 +292,10 @@ def isolate(repo, root, data, record, stage, *, pass_a_session=None, request=Non
         # 取得 Hub 锁后再在全新空会话执行独立 Pass B，重选父、重读日志/回执/规则并比对。
         source = archive if archive.exists() else root
         with EvidenceSession(repo, phase='B', two_pass=True, staging_parent=root.parent) as session_b:
+            session_b.record_git_attributes(consumer='git_facts')
             live_data = delivery_of(repo)
             require(live_data and json_equal(identity(repo, live_data), record['delivery']), '转完整轮现场已变化')
-            check_scene(repo, live_data, root, info, record['parent'])
-            require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
-            if raw is not None and location is not None:
-                require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
-                protect_write(root)
+            require(not active_attempt(repo, live_data), '请按在途合流原请求续办')
             _, record_b = prepare_layer(
                 repo,
                 root,
@@ -311,6 +309,14 @@ def isolate(repo, root, data, record, stage, *, pass_a_session=None, request=Non
             session_b.assert_obligations()
             if pass_a_session is not None:
                 require_same_evidence(pass_a_session, session_b, exact=True, message=f'隔离前旧包已变化 {source}')
+            originals = session_b.export_originals(head=record['head'], delivery=record['delivery'])
+        # 首次隔离写入前实读核对关键原件、外部日志、clear、现场绑定与目录位置。
+        verify_originals(repo, originals, require_clean=True, message=f'隔离前旧包已变化 {source}')
+        check_scene(repo, delivery_of(repo), root, info, record['parent'])
+        require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+        if raw is not None and location is not None:
+            require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
+            protect_write(root)
         if not journal.exists():
             require(not archive.exists() and not archive.is_symlink(), f'保全目录冲突 {archive}')
             write_json(journal, binding)

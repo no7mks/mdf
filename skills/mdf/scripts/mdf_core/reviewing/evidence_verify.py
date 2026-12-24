@@ -320,9 +320,10 @@ def verify_originals(
     *,
     pending_summary: tuple[Path, dict[str, Any]] | None = None,
     summary_written: bool = False,
+    require_clean: bool = True,
     message: str = "提交前关键原件已变化",
 ) -> None:
-    """在提交前（或写入 pending_summary 后）核对真实磁盘与活态 Git 仍与 Pass B 一致。"""
+    """在提交/返回前（或写入 pending_summary 后）从真实磁盘与活态 Git 核对原件仍与 Pass B 一致。"""
     from mdf_core.workspace import clear_commits
     from .attempt import identity
     from .evidence import pause_session
@@ -333,7 +334,9 @@ def verify_originals(
 
     repo_dir = Path(repo).resolve()
     with pause_session():
-        require(git_is_clean(repo_dir) and sha(repo_dir, "HEAD") == originals.head, message)
+        if require_clean:
+            require(git_is_clean(repo_dir), message)
+        require(sha(repo_dir, "HEAD") == originals.head, message)
         data = delivery_of(repo_dir)
         require(json_equal(identity(repo_dir, data) if data else None, originals.delivery), message)
         for clear_key, expected_clear in originals.clear_states:
@@ -342,6 +345,29 @@ def verify_originals(
     summary_path = Path(pending_summary[0]) if pending_summary is not None else None
     summary_body = pending_summary[1] if pending_summary is not None else None
     summary_parent = str(summary_path.parent) if summary_path is not None else None
+
+    # 外部复现日志与已绑定 journal 前缀优先于当前包分片，保留既定双异常首错顺序。
+    for (raw_log, _, _), expected_hash in originals.logs:
+        target = Path(raw_log)
+        require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash,
+                f"复现日志缺失或变化 {target}，请恢复原件")
+
+    loaded_journals: dict[str, list[dict]] = {}
+    for (raw_journal, _, _), (prefix_index, prefix_sha) in originals.journal_prefixes:
+        events = loaded_journals.setdefault(raw_journal, load_journal(Path(raw_journal)))
+        require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
+
+    for raw_journal, run, parent_sha in originals.absent_bindings:
+        jpath = Path(raw_journal)
+        if not jpath.exists():
+            continue
+        events = loaded_journals.setdefault(raw_journal, load_journal(jpath))
+        for i, row in enumerate(events):
+            if row.get("run") != run:
+                continue
+            state = replay_journal(events[: i + 1], jpath)
+            window = state["bindings"][run]
+            require(state["cases"][window["request"]]["input"]["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")
 
     for raw_path, expected in (*originals.pointer_states, *originals.chain_states):
         target = Path(raw_path)
@@ -379,25 +405,3 @@ def verify_originals(
             continue
         target = Path(raw_target)
         require(not target.is_symlink() and not target.exists(), message)
-
-    for (raw_log, _, _), expected_hash in originals.logs:
-        target = Path(raw_log)
-        require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash,
-                f"复现日志缺失或变化 {target}，请恢复原件")
-
-    loaded_journals: dict[str, list[dict]] = {}
-    for (raw_journal, _, _), (prefix_index, prefix_sha) in originals.journal_prefixes:
-        events = loaded_journals.setdefault(raw_journal, load_journal(Path(raw_journal)))
-        require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
-
-    for raw_journal, run, parent_sha in originals.absent_bindings:
-        jpath = Path(raw_journal)
-        if not jpath.exists():
-            continue
-        events = loaded_journals.setdefault(raw_journal, load_journal(jpath))
-        for i, row in enumerate(events):
-            if row.get("run") != run:
-                continue
-            state = replay_journal(events[: i + 1], jpath)
-            window = state["bindings"][run]
-            require(state["cases"][window["request"]]["input"]["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")

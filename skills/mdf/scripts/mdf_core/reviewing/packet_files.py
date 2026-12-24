@@ -1,4 +1,5 @@
 """本地清单、分页签收、汇总与精确文件集合。"""
+from mdf_core.foundation.errors import MDFError
 from mdf_core.hub.envelope import HUB_WRAPPER_BYTES
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from .capacity import MAX_BOUNDARY_BYTES, enforce, serialized
@@ -91,18 +92,25 @@ def page_index(ctx, batches):
     return seal(packet, limit)
 
 
+def _read_boundary_input(file):
+    require(not file.is_symlink(), f'边界输入不得为 symlink {file.name}')
+    if not file.exists():
+        raise MDFError(f'无法读取记录: {file.name}，请恢复原件或重跑 --stage boundary', code='invalid_delivery')
+    return read_json(file)
+
+
 def check_inputs(root, boundary):
     expected = set()
     if boundary:
         packet, batches = boundary
         expected.add(root / 'boundary-packet.json')
-        require(json_equal(read_json(root / 'boundary-packet.json'), packet),
+        require(json_equal(_read_boundary_input(root / 'boundary-packet.json'), packet),
                 '边界输入失效，请恢复原件或重跑 --stage boundary')
         if len(batches) > 1:
             for page in batches:
                 file = root / f"boundary-{page['page_index']}.json"
                 expected.add(file)
-                require(json_equal(read_json(file), page),
+                require(json_equal(_read_boundary_input(file), page),
                         '分页输入失效，请恢复原件或重跑 --stage boundary')
     require(set(root.glob('boundary-*.json')) == expected,
             '边界输入文件集合不符，请恢复原件或重跑 --stage boundary')

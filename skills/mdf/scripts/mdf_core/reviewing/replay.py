@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from mdf_core.foundation.errors import MDFError
 from mdf_core.hub.envelope import snapshot
 from mdf_core.lifecycle.delivery_state import digest, read_json
 from mdf_core.workspace.gitutil import git_is_clean
@@ -87,7 +88,36 @@ def _saved_layer(root: Path, session: EvidenceSession | None, *, consumer: str) 
     return saved
 
 
-def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, session: EvidenceSession | None = None, checked: dict | None = None) -> None:
+def _observed_boundary_names(repo: Path, root: Path, record: dict | None, session: EvidenceSession | None) -> list[str]:
+    """按真实合流绑定与当前相对层读取已观察到的 boundary-*.json 名称，区分从未生成与已观察后缺失。"""
+    if not record or not (record.get("review_snapshot") or record.get("integration_repair")):
+        return []
+    owner = root
+    while owner.name == "repair":
+        owner = owner.parent
+    initial = record if owner == root else read_recorded_json(owner / "plan.json", session, consumer="integration_bound")
+    if not initial.get("review_snapshot"):
+        return []
+    _, state = attempt.check_binding(repo, owner, initial)
+    if state.get("review_bound") is not True:
+        return []
+    binding_dir = (state.get("review_binding") or {}).get("run_dir")
+    if not binding_dir or Path(binding_dir).resolve() != owner.resolve():
+        return []
+    observed = state.get("observed") or {}
+    prefix = "" if root == owner else f"{root.relative_to(owner).as_posix()}/"
+    names = []
+    for key in observed:
+        if not key.startswith(prefix):
+            continue
+        rest = key[len(prefix):]
+        if "/" not in rest and rest.startswith("boundary-") and rest.endswith(".json"):
+            names.append(rest)
+    return sorted(names)
+
+
+def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict | None = None,
+                              session: EvidenceSession | None = None, checked: dict | None = None) -> None:
     """校验已发布目录的现有回执与单页/多页边界输入；未进入边界阶段时登记显式缺席。"""
     from . import local_context
 
@@ -100,9 +130,14 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, session: Evi
         session.record_dir_members(root, "boundary-*.json", [p.name for p in boundary_files], consumer="redispatch_target")
         session.record_dir_members(reports, "*.json", [p.name for p in report_files], consumer="redispatch_target")
 
-    if boundary_files or any(p.name.startswith("boundary") for p in report_files):
+    observed_boundaries = _observed_boundary_names(repo, root, record, session)
+    if boundary_files or observed_boundaries or any(p.name.startswith("boundary") for p in report_files):
         reviewers, batch = local_context.boundary_input(repo, root, ctx, checked=checked)
         packet_files.check_inputs(root, batch)
+        if not batch and observed_boundaries:
+            missing_name = next((name for name in observed_boundaries if not (root / name).is_file()), None)
+            if missing_name is not None:
+                raise MDFError(f"无法读取记录: {missing_name}，请恢复原件或重跑 --stage boundary", code="invalid_delivery")
         expected = {row["slot_id"] for row in reviewers}
         if batch:
             superseded.partial_boundary(ctx, root, batch, expected)
@@ -172,7 +207,7 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
     if record["review_snapshot"] and not historical:
         attempt.check_binding(repo, root, record)
     if check_artifacts:
-        verify_existing_artifacts(repo, root, ctx, session=session, checked=checked)
+        verify_existing_artifacts(repo, root, ctx, record=record, session=session, checked=checked)
 
 
 def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | None = None, *,
@@ -617,4 +652,13 @@ def reverify_redispatch(repo: Path, raw: Path, root: Path, location: list, reque
         )
         session_b.assert_obligations()
         require_same_evidence(pass_a_session, session_b, exact=True, message="审查计划或快照漂移")
-        return ctx_b, record_b
+        originals = session_b.export_originals(head=record_b["head"], delivery=record_b["delivery"])
+
+    # 返回前从真实磁盘与活态 Git 复核关键原件、外部日志、clear、绑定位置与工作区快照，避免 B 末段漂移逃逸。
+    verify_originals(repo, originals, require_clean=not record_b["dirty"], message="返回前关键原件已变化")
+    require(snapshot(repo) == record_b["snapshot_digest"], "落盘期间快照漂移")
+    require(local_context.dispatch_location(repo, raw, root) == location, f"{root} 派发期间目录变化")
+    protect_write(root)
+    if pending is not None:
+        attempt.check_binding(repo, root, record_b)
+    return ctx_b, record_b
