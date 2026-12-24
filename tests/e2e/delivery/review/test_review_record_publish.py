@@ -374,9 +374,12 @@ def test_core_peer_rechecks_journal_inside_clear_lock_after_marker_crash(python_
     repo, run, _ = repair_chain(python_exe, tmp_path, 0)
     data = delivery_of(repo)
     head = sha(repo)
+    left = read(run / "plan.json")["left"]
     peer = tmp_path / "peer-detach"
+    smoke_peer = tmp_path / "smoke-detach"
     git(repo, "worktree", "add", "--detach", str(peer), head)
-    assert clear_commits.record(repo, "verify_smoke", read(run / "plan.json")["left"], expected=None)
+    git(repo, "worktree", "add", "--detach", str(smoke_peer), left)
+    assert clear_commits.record(smoke_peer, "verify_smoke", left, expected=None)
 
     orig_private = record_publish._write_private_json
 
