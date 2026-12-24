@@ -15,7 +15,7 @@ from typing import Any
 
 from mdf_core.foundation.errors import MDFError
 from mdf_core.lifecycle.delivery_state import digest, read_json
-from mdf_core.workspace.gitutil import git_common_dir, review_object_reads
+from mdf_core.workspace.gitutil import ReviewEnvironment, git_common_dir, review_object_reads
 from .evidence_verify import (
     EDGE_OBLIGATIONS,
     EdgeCheck,
@@ -70,7 +70,7 @@ class FactRecord:
 
 def current_session(repo: Path | str | None = None) -> EvidenceSession | None:
     session = _SESSION.get()
-    if session is None or os.environ != session.env_snapshot:
+    if session is None or not session.env_snapshot.matches():
         return None
     if repo is not None and os.path.abspath(repo) != session.repo_abs:
         return None
@@ -98,7 +98,7 @@ class EvidenceSession:
         self.two_pass = two_pass
         self._entry_reads = entry_reads
         self._staging_parent = str(Path(staging_parent).resolve()) if staging_parent is not None else None
-        self.env_snapshot = os.environ.copy()
+        self.env_snapshot = ReviewEnvironment()
         self._token = None
         self._reads_cm = None
         self._seq = 0

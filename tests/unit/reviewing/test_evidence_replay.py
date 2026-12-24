@@ -712,3 +712,35 @@ def test_verify_originals_bound_file_catches_inplace_tamper_and_missing(tmp_path
         verify_originals(repo, originals, require_clean=True)
     backup.rename(audit_file)
     verify_originals(repo, originals, require_clean=True)
+
+
+def test_review_environment_checks_all_contents_and_mapping_replacement(tmp_path, monkeypatch):
+    from mdf_core.workspace import gitutil
+
+    key = "MDF_REVIEW_OTHER_VALUE"
+    monkeypatch.setenv(key, "first")
+    with EvidenceSession(tmp_path) as session:
+        reads = gitutil._current_reads()
+
+        def check(active):
+            assert current_session(tmp_path) is (session if active else None)
+            assert gitutil._current_reads() is (reads if active else None)
+
+        assert reads is not None
+        check(True)
+        monkeypatch.setenv(key, "other")
+        check(False)
+        monkeypatch.delenv(key)
+        check(False)
+        monkeypatch.setenv(key, "first")
+        check(True)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "environ", os.environ.copy())
+            check(True)
+            os.environ[key] = "other"
+            check(False)
+            os.environ[key] = "first"
+            check(True)
+            del os.environ[key]
+            check(False)
+        check(True)

@@ -3,6 +3,7 @@ import re
 import hashlib
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -28,13 +29,34 @@ _FIXED_READ = re.compile(
 )
 
 
+class ReviewEnvironment:
+    """每次核对全部变量。仅在原生可逆字节映射上使用 dict 的精确比较。"""
+
+    def __init__(self):
+        env = os.environ
+        self._text = env.copy()
+        self._native = None
+        if (sys.implementation.name == "cpython" and os.name == "posix"
+                and sys.getfilesystemencoding() in ("utf-8", "ascii") and sys.getfilesystemencodeerrors() == "surrogateescape"
+                and type(env) is getattr(os, "_Environ", None)
+                and type(getattr(env, "_data", None)) is dict and env._data is getattr(getattr(os, "environb", None), "_data", None)):
+            self._native = env
+            self._raw = {os.fsencode(k): os.fsencode(v) for k, v in self._text.items()}
+
+    def matches(self):
+        env = os.environ
+        if self._native is not None and env is self._native:
+            return env._data == self._raw
+        return env == self._text
+
+
 @contextmanager
 def review_object_reads(*, fresh=False):
     """仅在同一次审查回放中复用固定 Git 对象的元数据。"""
     if not fresh and _review_reads.get() is not None:
         yield
         return
-    token = _review_reads.set((os.environ.copy(), {}))
+    token = _review_reads.set((ReviewEnvironment(), {}))
     try:
         yield
     finally:
@@ -43,7 +65,7 @@ def review_object_reads(*, fresh=False):
 
 def _current_reads():
     state = _review_reads.get()
-    if state is not None and state[0] == os.environ:
+    if state is not None and state[0].matches():
         return state[1]
     return None
 
