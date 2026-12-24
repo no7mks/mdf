@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
@@ -1541,4 +1542,181 @@ func TestGitprobeMeaningfulEdgeBehaviors(t *testing.T) {
 		return GitResult{}, transportErr
 	}}, workDir, []string{"stay2.txt", "gone2.txt"})
 	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+}
+
+func TestGitSynthRepoHotIndexAndMutations(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "synth-hot")
+	testutil.BuildSynthRepo(t, repo, 4, 5) // 20 .go + 3 root/config files = 23 tracked entries
+
+	rep := testutil.InspectGitIndexRacy(t, repo)
+	if rep.Entries != 23 {
+		t.Fatalf("index entries = %d, want 23", rep.Entries)
+	}
+	if rep.RacySecCount != 0 || rep.RacyNSCount != 0 || rep.DiskRacySecCount != 0 || rep.SmudgedSizeZeroCount != 0 {
+		t.Fatalf("BuildSynthRepo left racy/smudged entries: %+v", rep)
+	}
+
+	info, err := DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		TargetRef:       "v4",
+		ManagedPrefixes: []string{"pkg", ".mdf"},
+	}
+
+	snapClean := testutil.SnapshotDir(t, repo)
+	cleanRes, err := Probe(info, opts)
+	if err != nil {
+		t.Fatalf("Probe(clean) failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapClean)
+	if cleanRes.W.Len() != 23 {
+		t.Fatalf("clean W.Len() = %d, want 23", cleanRes.W.Len())
+	}
+	if diffs := DiffTree(cleanRes.B, cleanRes.W); len(diffs) != 1 || diffs[0].Path != "pkg/m000/f000.go" {
+		t.Fatalf("clean DiffTree(B,W) = %+v, want only pkg/m000/f000.go", diffs)
+	}
+	if diffs := DiffTree(cleanRes.H, cleanRes.W); len(diffs) != 0 {
+		t.Fatalf("clean DiffTree(H,W) = %+v, want empty", diffs)
+	}
+
+	// Real dirty (equal-size + size-changing) and real untracked (existing dir + new dir).
+	writeFile(t, filepath.Join(repo, "pkg", "m000", "f000.go"),
+		[]byte("package m000\n\nfunc F000() int { return 77777 }\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "pkg", "m001", "f002.go"),
+		[]byte("package m001\n// extra line\nfunc F002() int { return 123456 }\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "pkg", "m002", "untracked.go"),
+		[]byte("package m002\n\nfunc Untracked() {}\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "pkg", "m_added", "untracked2.go"),
+		[]byte("package m_added\n\nfunc Untracked2() {}\n"), 0o644)
+
+	snapDirty := testutil.SnapshotDir(t, repo)
+	dirtyRes, err := Probe(info, opts)
+	if err != nil {
+		t.Fatalf("Probe(dirty) failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapDirty)
+
+	wantChanged := []string{
+		"pkg/m000/f000.go",
+		"pkg/m001/f002.go",
+		"pkg/m002/untracked.go",
+		"pkg/m_added/untracked2.go",
+	}
+	diffsHW := DiffTree(dirtyRes.H, dirtyRes.W)
+	if len(diffsHW) != len(wantChanged) {
+		t.Fatalf("DiffTree(H,W) len = %d (%+v), want %d (%v)", len(diffsHW), diffsHW, len(wantChanged), wantChanged)
+	}
+	for i, p := range wantChanged {
+		if diffsHW[i].Path != p {
+			t.Fatalf("diffsHW[%d].Path = %q, want %q", i, diffsHW[i].Path, p)
+		}
+		wantOID := strings.TrimSpace(mustGit(t, repo, "hash-object", p))
+		got, ok := dirtyRes.W.Get(p)
+		if !ok || got.OID != wantOID {
+			t.Fatalf("W[%q] = %+v (ok=%v), want OID %s", p, got, ok, wantOID)
+		}
+	}
+}
+
+func TestGitSameSecondEqualSizeModificationRegression(t *testing.T) {
+	t.Run("exact_index_mtime_equal_size", func(t *testing.T) {
+		repo := initRepo(t)
+		// Disable trustctime locally so detection cannot rely on ctime drift and must
+		// genuinely exercise Git's same-second racy-git content recheck.
+		mustGit(t, repo, "config", "--local", "core.trustctime", "false")
+		target := filepath.Join(repo, "pkg", "racy.go")
+		origContent := []byte("package pkg\n\nvar V = 1111\n")
+		newContent := []byte("package pkg\n\nvar V = 2222\n")
+		if len(origContent) != len(newContent) {
+			t.Fatalf("test setup error: content lengths differ")
+		}
+
+		// Commit within the same wall-clock second as .git/index so entry_mtime.sec == index_mtime.sec.
+		var origMTime time.Time
+		sameSec := false
+		for attempt := 0; attempt < 3; attempt++ {
+			writeFile(t, target, origContent, 0o644)
+			st, err := os.Lstat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origMTime = st.ModTime()
+			mustGit(t, repo, "add", "pkg/racy.go")
+			if attempt == 0 {
+				mustGit(t, repo, "commit", "-m", "seed racy file")
+			} else {
+				mustGit(t, repo, "commit", "--amend", "--no-edit")
+			}
+			idxInfo, err := os.Stat(filepath.Join(repo, ".git", "index"))
+			if err != nil {
+				t.Fatalf("stat .git/index: %v", err)
+			}
+			if origMTime.Unix() == idxInfo.ModTime().Unix() {
+				sameSec = true
+				break
+			}
+		}
+		if !sameSec {
+			t.Fatalf("failed to land seed commit and .git/index within the same second after 3 attempts")
+		}
+
+		// Overwrite with identical byte length and restore exact origMTime so size and mtime
+		// both match the index entry (pure racy-git boundary without touching .git/index).
+		writeFile(t, target, newContent, 0o644)
+		if err := os.Chtimes(target, origMTime, origMTime); err != nil {
+			t.Fatalf("chtimes racy target: %v", err)
+		}
+
+		info, err := DiscoverRepo(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := testutil.SnapshotDir(t, repo)
+		res, err := Probe(info, Options{TargetRef: "v4", ManagedPrefixes: []string{"pkg"}})
+		if err != nil {
+			t.Fatalf("Probe(racy same-second) failed: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap)
+
+		diffsHW := DiffTree(res.H, res.W)
+		if len(diffsHW) != 1 || diffsHW[0].Path != "pkg/racy.go" {
+			t.Fatalf("expected pkg/racy.go detected in DiffTree(H,W), got %+v", diffsHW)
+		}
+		wantNewOID := strings.TrimSpace(mustGit(t, repo, "hash-object", "pkg/racy.go"))
+		gotW, ok := res.W.Get("pkg/racy.go")
+		gotH, okH := res.H.Get("pkg/racy.go")
+		if !ok || !okH || gotW.OID != wantNewOID || gotW.OID == gotH.OID {
+			t.Fatalf("same-second modification mismatch: W=%+v H=%+v wantNewOID=%s", gotW, gotH, wantNewOID)
+		}
+	})
+
+	t.Run("immediate_unadjusted_same_second_write", func(t *testing.T) {
+		repo := initRepo(t)
+		target := filepath.Join(repo, "pkg", "live.go")
+		writeFile(t, target, []byte("package pkg\n\nvar Live = 1001\n"), 0o644)
+		mustGit(t, repo, "add", "pkg/live.go")
+		mustGit(t, repo, "commit", "-m", "seed live file")
+
+		// Immediately overwrite with same byte length without sleeping or touching mtime.
+		writeFile(t, target, []byte("package pkg\n\nvar Live = 2002\n"), 0o644)
+
+		info, err := DiscoverRepo(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := testutil.SnapshotDir(t, repo)
+		res, err := Probe(info, Options{TargetRef: "v4", ManagedPrefixes: []string{"pkg"}})
+		if err != nil {
+			t.Fatalf("Probe(immediate same-second) failed: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap)
+
+		wantNewOID := strings.TrimSpace(mustGit(t, repo, "hash-object", "pkg/live.go"))
+		gotW, ok := res.W.Get("pkg/live.go")
+		if !ok || gotW.OID != wantNewOID {
+			t.Fatalf("immediate same-second modification missed: W=%+v want=%s", gotW, wantNewOID)
+		}
+	})
 }
