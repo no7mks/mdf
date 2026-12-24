@@ -7,10 +7,11 @@ import (
 	"strings"
 )
 
-// Context holds the I/O streams and command registry passed to a command handler.
+// Context holds the I/O streams, optional working directory, and command registry passed to a command handler.
 type Context struct {
 	Stdout   io.Writer
 	Stderr   io.Writer
+	WorkDir  string
 	Registry *Registry
 }
 

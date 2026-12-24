@@ -1,0 +1,657 @@
+package scope_test
+
+import (
+	"reflect"
+	"testing"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
+)
+
+func sampleConfig() config.RepoConfig {
+	return config.RepoConfig{
+		Present:         true,
+		Trunk:           "v4",
+		MergeMode:       "pr",
+		SourceRoots:     []string{"cmd", "internal", "skills"},
+		FactRoots:       []string{"docs/system"},
+		Contracts:       []string{"docs/contracts/api.yaml"},
+		TrustBoundaries: []string{"cli-args", "internal/config/yaml.go"},
+		ReviewRules:     []string{"docs/review/rules.md"},
+		Modules: map[string]config.ModuleConfig{
+			"errcode":     {Path: "internal/errcode", Docs: []string{"docs/system/overview.md"}},
+			"config":      {Path: "internal/config", DependsOn: []string{"errcode"}, ExtraInputs: []string{"docs/extra-input.md"}},
+			"gitprobe":    {Path: "internal/gitprobe", DependsOn: []string{"errcode"}},
+			"scope":       {Path: "internal/scope", DependsOn: []string{"errcode", "config", "gitprobe"}},
+			"skillassets": {Path: "skills/mdf", Docs: []string{"docs/system/overview.md"}},
+			"cli":         {Path: "cmd/mdf", DependsOn: []string{"errcode", "config", "gitprobe", "scope"}},
+		},
+	}
+}
+
+func TestScopePermanentBranches(t *testing.T) {
+	cfg := sampleConfig()
+	tests := []struct {
+		name     string
+		branch   string
+		detached bool
+		unborn   bool
+		repoRoot string
+		want     scope.BranchKind
+	}{
+		{"trunk v4", "v4", false, false, "/repo/mdf", scope.BranchPermanent},
+		{"support 4.0", "support/4.0", false, false, "/repo/mdf", scope.BranchPermanent},
+		{"support invalid non-digits", "support/4.x", false, false, "/repo/mdf", scope.BranchDelivery},
+		{"support invalid 3 parts", "support/4.0.1", false, false, "/repo/mdf", scope.BranchDelivery},
+		{"delivery feature branch", "no7mks/mdf-115-step-1", false, false, "/repo/mdf", scope.BranchDelivery},
+		{"deploy worktree detached", "", true, false, "/work/mdf-worktrees/deploy", scope.BranchDeploy},
+		{"regular detached", "", true, false, "/repo/mdf", scope.BranchDetached},
+		{"unborn repo", "v4", false, true, "/repo/mdf", scope.BranchUnborn},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := scope.ClassifyBranch(tc.branch, tc.detached, tc.unborn, tc.repoRoot, cfg); got != tc.want {
+				t.Errorf("ClassifyBranch = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopeThinEntryVsSelfRepoSkills(t *testing.T) {
+	cfg := sampleConfig()
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":            {Mode: "100644", OID: "111"},
+		".agents/skills/mdf/SKILL.md": {Mode: "100644", OID: "222"},
+		"skills/mdf/SKILL.md":         {Mode: "100644", OID: "333"},
+		"docs/system/overview.md":     {Mode: "100644", OID: "444"},
+		"CHANGELOG.md":                {Mode: "100644", OID: "555"},
+		"AGENTS.md":                   {Mode: "100644", OID: "666"},
+		"sub/AGENTS.md":               {Mode: "100644", OID: "777"},
+		"changes/frag.md":             {Mode: "100644", OID: "888"},
+	})
+
+	// 1) Modifying only isolated docs + downstream .agents/skills/mdf/** + pin-only .mdf/config.yaml -> EmptyScope for code_review & verify!
+	baseCfgYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: v4.0.0\nmdf_checksums_sha256: " + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "\n")
+	curPinCfg := config.RepoConfig{
+		Present:            true,
+		Trunk:              "v4",
+		MergeMode:          "pr",
+		FactRoots:          append([]string(nil), config.DefaultFactRoots...),
+		MDFVersion:         "v4.0.1",
+		MDFChecksumsSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Modules:            map[string]config.ModuleConfig{},
+	}
+	wIsolated := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":            {Mode: "100644", OID: "111-new"},
+		".agents/skills/mdf/SKILL.md": {Mode: "100644", OID: "222-new"},
+		"skills/mdf/SKILL.md":         {Mode: "100644", OID: "333"},
+		"docs/system/overview.md":     {Mode: "100644", OID: "444-new"},
+		"CHANGELOG.md":                {Mode: "100644", OID: "555-new"},
+		"AGENTS.md":                   {Mode: "100644", OID: "666-new"},
+		"sub/AGENTS.md":               {Mode: "100644", OID: "777-new"},
+		"changes/frag.md":             {Mode: "100644", OID: "888-new"},
+		"docs/context/adr/0001.md":    {Mode: "100644", OID: "999"},
+	})
+	projIso := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo/target",
+		Config:           curPinCfg,
+		BaseConfigBytes:  baseCfgYAML,
+		BaseConfigExists: true,
+		Probe: gitprobe.ProbeResult{
+			Branch: "feat/upgrade-pin",
+			B:      baseTree,
+			H:      wIsolated,
+			W:      wIsolated,
+		},
+	})
+	if !projIso.PinOnlyConfigChange {
+		t.Errorf("expected PinOnlyConfigChange = true")
+	}
+	if !projIso.Worktree.CodeReview.EmptyScope || !projIso.Worktree.Verify.EmptyScope {
+		t.Errorf("expected empty CodeReview & Verify scopes for isolated/pin-only edits, got cr=%+v verify=%+v", projIso.Worktree.CodeReview, projIso.Worktree.Verify)
+	}
+	if projIso.Worktree.Fact.EmptyScope || !reflect.DeepEqual(projIso.Worktree.Fact.ChangedFactDocs, []string{"docs/system/overview.md"}) {
+		t.Errorf("expected docs/system/overview.md in FactScope (excluding ADR), got %+v", projIso.Worktree.Fact)
+	}
+
+	// 2) Modifying MDF source repo's own skills/mdf/SKILL.md MUST enter P_our and skillassets verify!
+	wSelfSkill := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":            {Mode: "100644", OID: "111"},
+		".agents/skills/mdf/SKILL.md": {Mode: "100644", OID: "222"},
+		"skills/mdf/SKILL.md":         {Mode: "100644", OID: "333-edited"},
+		"docs/system/overview.md":     {Mode: "100644", OID: "444"},
+		"CHANGELOG.md":                {Mode: "100644", OID: "555"},
+		"AGENTS.md":                   {Mode: "100644", OID: "666"},
+		"sub/AGENTS.md":               {Mode: "100644", OID: "777"},
+		"changes/frag.md":             {Mode: "100644", OID: "888"},
+	})
+	projSelf := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo/mdf",
+		Config:   cfg,
+		Probe: gitprobe.ProbeResult{
+			Branch: "feat/skill-edit",
+			B:      baseTree,
+			H:      baseTree,
+			W:      wSelfSkill,
+		},
+	})
+	if projSelf.HeadMatchesWorktree {
+		t.Errorf("expected HeadMatchesWorktree = false")
+	}
+	if projSelf.Worktree.CodeReview.EmptyScope || len(projSelf.Worktree.CodeReview.Changed) != 1 || projSelf.Worktree.CodeReview.Changed[0].Path != "skills/mdf/SKILL.md" {
+		t.Errorf("expected skills/mdf/SKILL.md in P_our, got %+v", projSelf.Worktree.CodeReview)
+	}
+	if projSelf.Worktree.Verify.EmptyScope || !reflect.DeepEqual(projSelf.Worktree.Verify.RequiredModules, []string{"skillassets"}) {
+		t.Errorf("expected skillassets in VerifyScope, got %+v", projSelf.Worktree.Verify)
+	}
+
+	// 3) Corrupted historical .mdf/config.yaml in B must NOT fail; degrades to conservative non-pin-only.
+	wFixCfg := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":            {Mode: "100644", OID: "111-fixed"},
+		".agents/skills/mdf/SKILL.md": {Mode: "100644", OID: "222"},
+		"skills/mdf/SKILL.md":         {Mode: "100644", OID: "333"},
+		"docs/system/overview.md":     {Mode: "100644", OID: "444"},
+		"CHANGELOG.md":                {Mode: "100644", OID: "555"},
+		"AGENTS.md":                   {Mode: "100644", OID: "666"},
+		"sub/AGENTS.md":               {Mode: "100644", OID: "777"},
+		"changes/frag.md":             {Mode: "100644", OID: "888"},
+	})
+	projCorrupt := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo/mdf",
+		Config:           cfg,
+		BaseConfigBytes:  []byte(":::corrupted\t\tyaml"),
+		BaseConfigExists: true,
+		Probe: gitprobe.ProbeResult{
+			Branch: "fix/config",
+			B:      baseTree,
+			H:      wFixCfg,
+			W:      wFixCfg,
+		},
+	})
+	if !projCorrupt.BaseConfigCorrupted || projCorrupt.PinOnlyConfigChange || !projCorrupt.Worktree.Verify.ConservativeAll {
+		t.Errorf("expected corrupted historical config to degrade conservatively, got %+v", projCorrupt)
+	}
+}
+
+func TestScopeVerifyClosuresExtraInputsAndUnownedRoot(t *testing.T) {
+	cfg := sampleConfig()
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"internal/config/config.go": {Mode: "100644", OID: "c1"},
+		"docs/contracts/api.yaml":   {Mode: "100644", OID: "ct1"},
+		"docs/review/rules.md":      {Mode: "100644", OID: "rr1"},
+		"go.mod":                    {Mode: "100644", OID: "gm1"},
+	})
+
+	// 1) Editing internal/config/config.go -> reverse closure {config, scope, cli}, forward closure {errcode, config, gitprobe, scope, cli}.
+	wConfig := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"internal/config/config.go": {Mode: "100644", OID: "c2"},
+		"docs/contracts/api.yaml":   {Mode: "100644", OID: "ct1"},
+		"docs/review/rules.md":      {Mode: "100644", OID: "rr1"},
+		"go.mod":                    {Mode: "100644", OID: "gm1"},
+	})
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo/mdf",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/cfg", B: baseTree, H: wConfig, W: wConfig},
+	})
+	wantReq := []string{"cli", "config", "scope"}
+	wantCache := []string{"cli", "config", "errcode", "gitprobe", "scope"}
+	if !reflect.DeepEqual(proj.Worktree.Verify.RequiredModules, wantReq) {
+		t.Errorf("RequiredModules = %v, want %v", proj.Worktree.Verify.RequiredModules, wantReq)
+	}
+	if !reflect.DeepEqual(proj.Worktree.Verify.CacheInputModules, wantCache) {
+		t.Errorf("CacheInputModules = %v, want %v", proj.Worktree.Verify.CacheInputModules, wantCache)
+	}
+	if len(proj.Worktree.CodeReview.BaseContracts) != 1 || len(proj.Worktree.CodeReview.ReviewRules) != 1 {
+		t.Errorf("expected contracts & review_rules attached to CodeReviewScope, got %+v", proj.Worktree.CodeReview)
+	}
+
+	// 2) Editing extra_inputs doc triggers only config (+ dependents) verify without entering code_digest.
+	wExtra := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"internal/config/config.go": {Mode: "100644", OID: "c1"},
+		"docs/extra-input.md":       {Mode: "100644", OID: "e1"},
+		"docs/contracts/api.yaml":   {Mode: "100644", OID: "ct1"},
+		"docs/review/rules.md":      {Mode: "100644", OID: "rr1"},
+		"go.mod":                    {Mode: "100644", OID: "gm1"},
+	})
+	projExtra := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo/mdf",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/extra", B: baseTree, H: wExtra, W: wExtra},
+	})
+	if !projExtra.Worktree.CodeReview.EmptyScope {
+		t.Errorf("extra_inputs doc must not pollute code_digest, got %+v", projExtra.Worktree.CodeReview)
+	}
+	if !reflect.DeepEqual(projExtra.Worktree.Verify.DirectModules, []string{"config"}) {
+		t.Errorf("extra_inputs must trigger config verify, got %+v", projExtra.Worktree.Verify)
+	}
+
+	// 3) Unowned root file go.mod triggers ConservativeAll=true (#81) and excludes *_test.go from FactScope.
+	wRoot := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"internal/config/config.go":      {Mode: "100644", OID: "c1"},
+		"internal/config/config_test.go": {Mode: "100644", OID: "t1"},
+		"docs/contracts/api.yaml":        {Mode: "100644", OID: "ct2"},
+		"docs/review/rules.md":           {Mode: "100644", OID: "rr2"},
+		"go.mod":                         {Mode: "100644", OID: "gm2"},
+	})
+	projRoot := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo/mdf",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/gomod", B: baseTree, H: wRoot, W: wRoot},
+	})
+	if !projRoot.Worktree.Verify.ConservativeAll || len(projRoot.Worktree.Verify.RequiredModules) != len(cfg.Modules) {
+		t.Errorf("expected ConservativeAll on go.mod/contract change, got %+v", projRoot.Worktree.Verify)
+	}
+	if len(projRoot.Worktree.Fact.ChangedBehaviorSources) != 0 {
+		t.Errorf("expected *_test.go excluded from ChangedBehaviorSources, got %v", projRoot.Worktree.Fact.ChangedBehaviorSources)
+	}
+	if len(projRoot.Worktree.Fact.ChangedContracts) != 1 || len(projRoot.Worktree.Fact.ChangedReviewRules) != 1 {
+		t.Errorf("expected contract & review rule in FactScope, got %+v", projRoot.Worktree.Fact)
+	}
+
+	// 4) ManagedPrefixes includes source_roots, fact_roots, contracts, review_rules, module paths, extra_inputs, .mdf/.github/docs/changes.
+	prefixes := scope.ManagedPrefixes(cfg)
+	if len(prefixes) == 0 {
+		t.Fatal("expected non-empty ManagedPrefixes")
+	}
+}
+
+func TestScopeTwoVersionConfigDiffAndEdgeBranches(t *testing.T) {
+	baseYAML := []byte(`trunk: v4
+merge_mode: pr
+source_roots: [internal]
+fact_roots: [docs/system]
+contracts: [internal/config/api.yaml]
+modules:
+  errcode:
+    path: internal/errcode
+  config:
+    path: internal/config
+    depends_on: [errcode]
+    test_cmd: "go test ./internal/config"
+  extra:
+    path: internal/extra
+`)
+	baseCfg, err := config.ParseRepoConfigBytes(baseYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":        {Mode: "100644", OID: "cfg1"},
+		"internal/config/api.yaml": {Mode: "100644", OID: "api1"},
+	})
+	candTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":        {Mode: "100644", OID: "cfg2"},
+		"internal/config/api.yaml": {Mode: "100644", OID: "api2"},
+	})
+
+	// 1) Modifying only config module test_cmd + owned contract triggers ONLY config (not extra, not ConservativeAll).
+	modCfg := baseCfg
+	modCfg.Modules = map[string]config.ModuleConfig{
+		"errcode": baseCfg.Modules["errcode"],
+		"config":  {Path: "internal/config", DependsOn: []string{"errcode"}, TestCmd: "go test -v ./internal/config"},
+		"extra":   baseCfg.Modules["extra"],
+	}
+	projMod := scope.Project(scope.ProjectInput{
+		RepoRoot:         "",
+		Config:           modCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "support/", Detached: true, B: baseTree, H: candTree, W: candTree},
+	})
+	if projMod.Worktree.Verify.ConservativeAll || !reflect.DeepEqual(projMod.Worktree.Verify.RequiredModules, []string{"config"}) {
+		t.Errorf("module-only config diff should only require [config], got %+v", projMod.Worktree.Verify)
+	}
+	if projMod.BranchKind != scope.BranchDetached {
+		t.Errorf("expected detached branch kind for empty repoRoot, got %q", projMod.BranchKind)
+	}
+
+	// 2) Removing a module triggers ConservativeAll.
+	rmCfg := baseCfg
+	rmCfg.Modules = map[string]config.ModuleConfig{
+		"errcode": baseCfg.Modules["errcode"],
+		"config":  baseCfg.Modules["config"],
+	}
+	projRm := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           rmCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/rm-mod", B: baseTree, H: candTree, W: candTree},
+	})
+	if !projRm.Worktree.Verify.ConservativeAll {
+		t.Errorf("removing a module must trigger ConservativeAll, got %+v", projRm.Worktree.Verify)
+	}
+
+	// 3) Changing top-level source_roots triggers ConservativeAll.
+	topCfg := baseCfg
+	topCfg.SourceRoots = []string{"internal", "cmd"}
+	projTop := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           topCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/top", B: baseTree, H: candTree, W: candTree},
+	})
+	if !projTop.Worktree.Verify.ConservativeAll {
+		t.Errorf("top-level config change must trigger ConservativeAll, got %+v", projTop.Worktree.Verify)
+	}
+
+	// 4) Module with path "." and empty SourceRoots covers root prefix and module-based behavioral source check.
+	rootModCfg := config.RepoConfig{
+		Present: true,
+		Trunk:   "v4",
+		Modules: map[string]config.ModuleConfig{
+			"root": {Path: "."},
+		},
+	}
+	projRootMod := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   rootModCfg,
+		Probe: gitprobe.ProbeResult{
+			Branch: "support/4.",
+			B:      gitprobe.NewTreeView(nil),
+			H:      gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"main.go": {Mode: "100644", OID: "1"}}),
+			W:      gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"main.go": {Mode: "100644", OID: "1"}}),
+		},
+	})
+	if projRootMod.BranchKind != scope.BranchDelivery || len(projRootMod.Worktree.Fact.ChangedBehaviorSources) != 1 {
+		t.Errorf("unexpected root module projection: %+v", projRootMod)
+	}
+}
+
+func TestScopeContractsInDocsAndDirectoryPrefixes(t *testing.T) {
+	// B3 regression:
+	// 1) Explicit contract under docs/ MUST enter CodeReview.Changed while normal docs stay isolated.
+	// 2) Directory-prefix contracts & review_rules cover add, modify, and delete.
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		MergeMode:   "pr",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Contracts:   []string{"docs/contracts"},
+		ReviewRules: []string{"docs/review"},
+		Modules: map[string]config.ModuleConfig{
+			"api": {Path: "pkg/api"},
+		},
+	}
+
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/api/a.go":            {Mode: "100644", OID: "a1"},
+		"docs/contracts/api.yaml": {Mode: "100644", OID: "ct1"},
+		"docs/review/r1.md":       {Mode: "100644", OID: "rr1"},
+		"docs/guide/intro.md":     {Mode: "100644", OID: "g1"},
+	})
+
+	// 1) Modify explicit contract under docs/ -> enters CodeReview, Verify, Fact.
+	wModContract := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/api/a.go":            {Mode: "100644", OID: "a1"},
+		"docs/contracts/api.yaml": {Mode: "100644", OID: "ct2"},
+		"docs/review/r1.md":       {Mode: "100644", OID: "rr1"},
+		"docs/guide/intro.md":     {Mode: "100644", OID: "g1"},
+	})
+	projMod := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/contract-mod", B: baseTree, H: wModContract, W: wModContract},
+	})
+	if projMod.Worktree.CodeReview.EmptyScope || len(projMod.Worktree.CodeReview.Changed) != 1 || projMod.Worktree.CodeReview.Changed[0].Path != "docs/contracts/api.yaml" {
+		t.Errorf("modified contract under docs/ must enter CodeReview.Changed, got %+v", projMod.Worktree.CodeReview)
+	}
+	if len(projMod.Worktree.CodeReview.BaseContracts) != 1 || projMod.Worktree.CodeReview.BaseContracts[0].Path != "docs/contracts/api.yaml" || projMod.Worktree.CodeReview.BaseContracts[0].OID != "ct1" {
+		t.Errorf("directory-prefix BaseContracts mismatch: %+v", projMod.Worktree.CodeReview.BaseContracts)
+	}
+	if len(projMod.Worktree.CodeReview.ReviewRules) != 1 || projMod.Worktree.CodeReview.ReviewRules[0].Path != "docs/review/r1.md" || projMod.Worktree.CodeReview.ReviewRules[0].OID != "rr1" {
+		t.Errorf("directory-prefix ReviewRules mismatch: %+v", projMod.Worktree.CodeReview.ReviewRules)
+	}
+
+	// 2) Add new contract + add new review rule under directory prefixes.
+	wAdd := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/api/a.go":            {Mode: "100644", OID: "a1"},
+		"docs/contracts/api.yaml": {Mode: "100644", OID: "ct1"},
+		"docs/contracts/new.yaml": {Mode: "100644", OID: "ct-new"},
+		"docs/review/r1.md":       {Mode: "100644", OID: "rr1"},
+		"docs/review/r2.md":       {Mode: "100644", OID: "rr2"},
+		"docs/guide/intro.md":     {Mode: "100644", OID: "g1"},
+	})
+	projAdd := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/contract-add", B: baseTree, H: wAdd, W: wAdd},
+	})
+	if projAdd.Worktree.CodeReview.EmptyScope || len(projAdd.Worktree.CodeReview.Changed) != 1 || projAdd.Worktree.CodeReview.Changed[0].Path != "docs/contracts/new.yaml" {
+		t.Errorf("added contract under docs/ must enter CodeReview.Changed, got %+v", projAdd.Worktree.CodeReview)
+	}
+	if len(projAdd.Worktree.CodeReview.ReviewRules) != 2 || projAdd.Worktree.CodeReview.ReviewRules[1].Path != "docs/review/r2.md" {
+		t.Errorf("added review rule under dir prefix must appear in ReviewRules, got %+v", projAdd.Worktree.CodeReview.ReviewRules)
+	}
+	if !reflect.DeepEqual(projAdd.Worktree.Fact.ChangedContracts, []string{"docs/contracts/new.yaml"}) || !reflect.DeepEqual(projAdd.Worktree.Fact.ChangedReviewRules, []string{"docs/review/r2.md"}) {
+		t.Errorf("FactScope add mismatch: %+v", projAdd.Worktree.Fact)
+	}
+
+	// 3) Delete contract + delete review rule under directory prefixes.
+	wDel := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/api/a.go":        {Mode: "100644", OID: "a1"},
+		"docs/guide/intro.md": {Mode: "100644", OID: "g1"},
+	})
+	projDel := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/contract-del", B: baseTree, H: wDel, W: wDel},
+	})
+	if projDel.Worktree.CodeReview.EmptyScope || len(projDel.Worktree.CodeReview.Changed) != 1 || projDel.Worktree.CodeReview.Changed[0].Path != "docs/contracts/api.yaml" || projDel.Worktree.CodeReview.Changed[0].CandOID != "" {
+		t.Errorf("deleted contract under docs/ must enter CodeReview.Changed, got %+v", projDel.Worktree.CodeReview)
+	}
+	if len(projDel.Worktree.CodeReview.BaseContracts) != 1 || projDel.Worktree.CodeReview.BaseContracts[0].OID != "ct1" {
+		t.Errorf("deleted contract must still appear in BaseContracts, got %+v", projDel.Worktree.CodeReview.BaseContracts)
+	}
+	if len(projDel.Worktree.CodeReview.ReviewRules) != 0 {
+		t.Errorf("deleted review rule must be absent from ReviewRules, got %+v", projDel.Worktree.CodeReview.ReviewRules)
+	}
+	if !reflect.DeepEqual(projDel.Worktree.Fact.ChangedContracts, []string{"docs/contracts/api.yaml"}) || !reflect.DeepEqual(projDel.Worktree.Fact.ChangedReviewRules, []string{"docs/review/r1.md"}) {
+		t.Errorf("FactScope delete mismatch: %+v", projDel.Worktree.Fact)
+	}
+
+	// 4) Ordinary doc under docs/ (not contract) remains hard-isolated.
+	wNormalDoc := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/api/a.go":            {Mode: "100644", OID: "a1"},
+		"docs/contracts/api.yaml": {Mode: "100644", OID: "ct1"},
+		"docs/review/r1.md":       {Mode: "100644", OID: "rr1"},
+		"docs/guide/intro.md":     {Mode: "100644", OID: "g2"},
+	})
+	projDoc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/normal-doc", B: baseTree, H: wNormalDoc, W: wNormalDoc},
+	})
+	if !projDoc.Worktree.CodeReview.EmptyScope || !projDoc.Worktree.Verify.EmptyScope {
+		t.Errorf("ordinary docs must stay hard-isolated, got cr=%+v verify=%+v", projDoc.Worktree.CodeReview, projDoc.Worktree.Verify)
+	}
+}
+
+func TestScopeHeadAndWorktreeIndependentConfigPinAndDeps(t *testing.T) {
+	// B2 unit regression: B->H and B->W compute config, pinOnly, and depends_on independently.
+	sha1 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sha2 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	baseYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: v4.0.0\nmdf_checksums_sha256: " + sha1 + "\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo v1\"\n  b:\n    path: pkg/b\n")
+	pinOnlyYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: v4.0.1\nmdf_checksums_sha256: " + sha2 + "\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo v1\"\n  b:\n    path: pkg/b\n")
+	modAYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: v4.0.0\nmdf_checksums_sha256: " + sha1 + "\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo v2\"\n  b:\n    path: pkg/b\n")
+	depYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: v4.0.0\nmdf_checksums_sha256: " + sha1 + "\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    depends_on: [b]\n    test_cmd: \"echo v1\"\n  b:\n    path: pkg/b\n")
+
+	baseCfg, err := config.ParseRepoConfigBytes(baseYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinOnlyCfg, err := config.ParseRepoConfigBytes(pinOnlyYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modACfg, err := config.ParseRepoConfigBytes(modAYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+	})
+
+	// Case 1: H is pin-only, W changes module a test_cmd -> H isolated, W triggers a.
+	hPinTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg-pin"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+	})
+	wModTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg-mod"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+	})
+	p1 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           modACfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		HeadConfigBytes:  pinOnlyYAML,
+		HeadConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div1", B: bTree, H: hPinTree, W: wModTree},
+	})
+	if !p1.Head.CodeReview.EmptyScope || !p1.Head.Verify.EmptyScope {
+		t.Errorf("Case 1: H is pin-only so Head CR/Verify must be empty, got %+v", p1.Head)
+	}
+	if p1.Worktree.CodeReview.EmptyScope || !reflect.DeepEqual(p1.Worktree.Verify.DirectModules, []string{"a"}) {
+		t.Errorf("Case 1: W changed module a, got %+v", p1.Worktree)
+	}
+
+	// Case 2: W is pin-only, H changes module a test_cmd -> W isolated, H triggers a.
+	p2 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           pinOnlyCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		HeadConfigBytes:  modAYAML,
+		HeadConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div2", B: bTree, H: wModTree, W: hPinTree},
+	})
+	if !p2.PinOnlyConfigChange || !p2.Worktree.CodeReview.EmptyScope || !p2.Worktree.Verify.EmptyScope {
+		t.Errorf("Case 2: W is pin-only so Worktree CR/Verify must be empty, got %+v", p2.Worktree)
+	}
+	if p2.Head.CodeReview.EmptyScope || !reflect.DeepEqual(p2.Head.Verify.DirectModules, []string{"a"}) {
+		t.Errorf("Case 2: H changed module a, got %+v", p2.Head)
+	}
+
+	// Case 3: H adds depends_on:[b] to module a & both H and W edit pkg/b/b.go, while W reverts config to B.
+	hDepTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg-dep"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b2"},
+	})
+	wRevertTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b2"},
+	})
+	p3 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           baseCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		HeadConfigBytes:  depYAML,
+		HeadConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div3", B: bTree, H: hDepTree, W: wRevertTree},
+	})
+	if !reflect.DeepEqual(p3.Head.Verify.RequiredModules, []string{"a", "b"}) {
+		t.Errorf("Case 3: H has a->b dep so Head.Verify.RequiredModules must be [a b], got %v", p3.Head.Verify.RequiredModules)
+	}
+	if !reflect.DeepEqual(p3.Worktree.Verify.RequiredModules, []string{"b"}) {
+		t.Errorf("Case 3: W reverted config so Worktree.Verify.RequiredModules must be [b], got %v", p3.Worktree.Verify.RequiredModules)
+	}
+
+	// Case 4: Corrupted HeadConfigBytes degrades Head.Verify to ConservativeAll without failing.
+	p4 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           baseCfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		HeadConfigBytes:  []byte(":::corrupted\t\tyaml"),
+		HeadConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div4", B: bTree, H: hDepTree, W: wRevertTree},
+	})
+	if !p4.Head.Verify.ConservativeAll || p4.Head.Verify.EmptyScope {
+		t.Errorf("Case 4: corrupted H config must trigger ConservativeAll on Head.Verify, got %+v", p4.Head.Verify)
+	}
+
+	// Case 5: HeadConfigExists=false fallback paths (H==B while W changed; !hOK && wOK; H!=B && H!=W without bytes).
+	p5 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           modACfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div5", B: bTree, H: bTree, W: wModTree},
+	})
+	if !p5.Head.Verify.EmptyScope || !reflect.DeepEqual(p5.Worktree.Verify.DirectModules, []string{"a"}) {
+		t.Errorf("Case 5 (H==B, W changed): unexpected projections H=%+v W=%+v", p5.Head.Verify, p5.Worktree.Verify)
+	}
+
+	noCfgTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/b/b.go": {Mode: "100644", OID: "b1"}})
+	p6 := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   baseCfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/div6", B: noCfgTree, H: noCfgTree, W: bTree},
+	})
+	if !p6.Head.Verify.EmptyScope {
+		t.Errorf("Case 6 (!hOK && wOK): expected empty Head.Verify, got %+v", p6.Head.Verify)
+	}
+
+	p7 := scope.Project(scope.ProjectInput{
+		RepoRoot:         "/repo",
+		Config:           modACfg,
+		BaseConfigBytes:  baseYAML,
+		BaseConfigExists: true,
+		Probe:            gitprobe.ProbeResult{Branch: "feat/div7", B: bTree, H: hDepTree, W: wModTree},
+	})
+	if !p7.Head.Verify.ConservativeAll {
+		t.Errorf("Case 7 (H!=B!=W without HeadConfigBytes): expected ConservativeAll on Head, got %+v", p7.Head.Verify)
+	}
+
+	// Case 8: Non-isolated unowned root file listed in module extra_inputs triggers ONLY that module (not ConservativeAll).
+	extraCfg := config.RepoConfig{
+		Present: true,
+		Trunk:   "v4",
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a", ExtraInputs: []string{"custom.cfg"}},
+			"b": {Path: "pkg/b"},
+		},
+	}
+	p8 := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   extraCfg,
+		Probe: gitprobe.ProbeResult{
+			Branch: "feat/extra-root",
+			B:      gitprobe.NewTreeView(nil),
+			H:      gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"custom.cfg": {Mode: "100644", OID: "1"}}),
+			W:      gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"custom.cfg": {Mode: "100644", OID: "1"}}),
+		},
+	})
+	if p8.Worktree.Verify.ConservativeAll || !reflect.DeepEqual(p8.Worktree.Verify.RequiredModules, []string{"a"}) {
+		t.Errorf("Case 8: extra_inputs root file must trigger only [a] without ConservativeAll, got %+v", p8.Worktree.Verify)
+	}
+
+	// Case 9: Automatic fallback to Probe.HistoryBlobs["B:.mdf/config.yaml"] and ["H:.mdf/config.yaml"]
+	// when BaseConfigExists/HeadConfigExists are omitted by caller.
+	p9 := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   baseCfg,
+		Probe: gitprobe.ProbeResult{
+			Branch: "feat/history-fallback",
+			B:      bTree,
+			H:      wModTree,
+			W:      bTree,
+			HistoryBlobs: map[string][]byte{
+				"B:.mdf/config.yaml": baseYAML,
+				"H:.mdf/config.yaml": modAYAML,
+			},
+		},
+	})
+	if !p9.Worktree.Verify.EmptyScope || !reflect.DeepEqual(p9.Head.Verify.DirectModules, []string{"a"}) {
+		t.Errorf("Case 9: HistoryBlobs fallback mismatch: W=%+v H=%+v", p9.Worktree.Verify, p9.Head.Verify)
+	}
+}
