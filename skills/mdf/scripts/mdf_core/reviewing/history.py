@@ -90,9 +90,23 @@ def instance_pointer(repo, data):
 
 
 def accepted(root):
-    value = read_json(root / 'verification.json')
+    session = current_session()
+    verif_path = root / 'verification.json'
+    value = read_recorded_json(verif_path, session, consumer='accepted_verification')
     checksum, last, tip = receipt_digest(root)
-    require(value['receipts_sha256'] == checksum and value['review_head'] == tip['head'], '上一轮合流回执已变化')
+    require(isinstance(value, dict) and value.get('receipts_sha256') == checksum and value.get('review_head') == tip['head'],
+            '上一轮合流回执已变化')
+    if session is not None:
+        stamp = session._files.get(str(verif_path))
+        if stamp is not None:
+            session.record_bound_file(
+                verif_path,
+                expected_sha256=stamp[5],
+                stamp=stamp,
+                message='上一轮合流回执已变化',
+                consumer='accepted_verification',
+            )
+        session.record_receipt_check(root, expected_last=str(last), expected_sha256=value['receipts_sha256'], message='上一轮合流回执已变化')
     return dict(root=str(root), last=str(last), verification=value)
 
 
@@ -103,14 +117,15 @@ def _accepted_link(result):
 
 def _merge_chain(repo, state, done):
     rows, seen = [], set()
+    session = current_session(repo)
     link = previous(state) if done else state.get('previous_review')
     while link and link.get('run_dir') not in seen:
         seen.add(link['run_dir'])
         result = accepted(Path(link['run_dir']))
-        require(result['verification']['plan_sha256'] == link['plan_sha256']
+        require(result['verification'].get('plan_sha256') == link['plan_sha256']
                 and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
         rows.append((result['verification']['checked_head'], _accepted_link(result)))
-        parent = read_json(Path(result['root']) / 'plan.json').get('parent') or {}
+        parent = read_recorded_json(Path(result['root']) / 'plan.json', session, consumer='integration_bound').get('parent') or {}
         if 'verification' not in parent:
             break
         link = _accepted_link(parent)
@@ -250,7 +265,7 @@ class Evaluation:
                 return deepcopy(result)
         session = current_session(repo)
         node_key = ('history.node', os.path.abspath(repo), str(last), digest([data, initial, checksum]))
-        if session is not None:
+        if session is not None and session.two_pass:
             cached = session.verified_node(node_key)
             if cached is not None:
                 self.shared = True
@@ -260,7 +275,7 @@ class Evaluation:
         self.active.add(key)
         try:
             result = verify_run(repo, last, historical=True, aggregate=False)
-            if session is not None:
+            if session is not None and session.two_pass:
                 session.remember_node(node_key, result)
             self.nodes.setdefault(key, []).append((deepcopy(source), deepcopy(result)))
             return result
@@ -273,7 +288,7 @@ def rebuild(repo, last, data, initial, checksum):
     if stage is not None:
         return stage.rebuild(repo, last, data, initial, checksum)
     session = current_session(repo)
-    if session is not None:
+    if session is not None and session.two_pass:
         node_key = ('history.node', os.path.abspath(repo), str(last), digest([data, initial, checksum]))
         cached = session.verified_node(node_key)
         if cached is not None:
@@ -300,7 +315,7 @@ def verify_parent(repo, parent, anchor, left, data, *, proofs=None, prefix=False
     second = Evaluation()
     if bindings is not None:
         opts['bindings'] = {}
-    with second.reading():
+    with second.reading(independent=True):
         checked = _parent(*args, **opts)
     require(first.evidence() == second.evidence() and json_equal(result, checked) and json_equal(bindings, opts['bindings']),
             '审查计划或快照漂移')
@@ -325,6 +340,9 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
         initial = read_json(root / 'plan.json')
         require(anchor['receipts_sha256'] == checksum and initial['left'] == left and initial.get('review_snapshot')
                 and initial['plan_sha256'] == anchor['replaced']['plan_sha256'], '前一尝试已变化')
+        session = current_session(repo)
+        if session is not None:
+            session.record_receipt_check(root, expected_last=str(last), expected_sha256=anchor['receipts_sha256'], message='前一尝试已变化')
         from .superseded import recover
         record, report = recover(repo, root, last, anchor['replaced'])
         return record, report, initial['plan']['history_verified']
@@ -366,6 +384,9 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
     origin_last_plan = source.get('origin_last_plan_sha256', source['last_plan_sha256'])
     require(origin_receipts == checksum and origin_last_plan == tip['plan_sha256']
             and source['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
+    session = current_session(repo)
+    if session is not None:
+        session.record_receipt_check(origin_root, expected_last=str(last), expected_sha256=origin_receipts, message='完整交付指针已失效')
     request = initial['request']
     require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
     verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)
@@ -395,12 +416,26 @@ def verification_result(root, head):
 
 
 def unverified_layer(root, folder, state):
+    session = current_session()
     previous = root / 'verification.json'
     if not previous.exists():
+        if session is not None:
+            require(not previous.is_symlink(), f'{previous} 不得为 symlink')
+            session.record_absence('verification_absent', str(previous), consumer='accepted_verification')
         return not state.get('checked_review')
-    checked = read_json(previous)
-    require(state.get('checked_review') == digest(checked), '原合流验收记录漂移')
-    return checked['review_head'] != read_json(folder / 'plan.json')['head']
+    checked = read_recorded_json(previous, session, consumer='accepted_verification')
+    require(isinstance(checked, dict) and state.get('checked_review') == digest(checked), '原合流验收记录漂移')
+    if session is not None:
+        stamp = session._files.get(str(previous))
+        if stamp is not None:
+            session.record_bound_file(
+                previous,
+                expected_sha256=stamp[5],
+                stamp=stamp,
+                message='原合流验收记录漂移',
+                consumer='accepted_verification',
+            )
+    return checked.get('review_head') != read_recorded_json(folder / 'plan.json', session, consumer='repair')['head']
 
 
 def verify_integration(repo, root, head, *, replay=False, retry_check=None):
@@ -426,7 +461,7 @@ def verify_integration(repo, root, head, *, replay=False, retry_check=None):
     from .rechecks import check_frozen_parent
     snap = initial['review_snapshot']
     # 下方 verify_run 从原件重建，并在授权时再次独立选父。
-    with Evaluation().reading():
+    with Evaluation().reading(independent=True):
         check_frozen_parent(repo, data, snap)
     first = not replay and unverified_layer(root, last, attempt[1])
     record, report = verify_run(repo, last, historical=True, aggregate=first)
