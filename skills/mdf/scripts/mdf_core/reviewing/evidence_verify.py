@@ -341,8 +341,7 @@ def verify_originals(
     from .history import receipt_digest
     from .materials import fail as materials_fail
     from .prepare import delivery_of
-    from .recovery import load as load_journal
-    from .recovery_events import replay as replay_journal
+    from .recovery import binding_history
     from .worktree import sha
 
     repo_dir = Path(repo).resolve()
@@ -360,7 +359,18 @@ def verify_originals(
     summary_parent = str(summary_path.parent) if summary_path is not None else None
 
     # 按 Pass B 真实业务消费次序复核受约束材料，保留结构化业务首错，不依赖文件名排序。
-    loaded_journals: dict[str, list[dict]] = {}
+    loaded_journals = {}
+
+    def check_prefix(path, expected):
+        length, checksum = expected
+        events = binding_history(Path(path), loaded_journals).events
+        require(len(events) >= length and digest(events[:length]) == checksum, "补审绑定变化，请恢复原件")
+
+    def check_absent(path, run, parent_sha):
+        history = binding_history(Path(path), loaded_journals)
+        for _, _, src in history.bindings(run):
+            require(src["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")
+
     if originals.checks:
         for check in originals.checks:
             meta = dict(check.meta)
@@ -398,21 +408,9 @@ def verify_originals(
                         and hashlib.sha256(target.read_bytes()).hexdigest() == check.expected,
                         f"复现日志缺失或变化 {target}，请恢复原件")
             elif check.kind == "journal_prefix":
-                prefix_index, prefix_sha = check.expected
-                events = loaded_journals.setdefault(check.path, load_journal(Path(check.path)))
-                require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
+                check_prefix(check.path, check.expected)
             elif check.kind == "absent_binding":
-                jpath = Path(check.path)
-                if not jpath.exists():
-                    continue
-                events = loaded_journals.setdefault(check.path, load_journal(jpath))
-                for i, row in enumerate(events):
-                    if row.get("run") != meta["run"]:
-                        continue
-                    state = replay_journal(events[: i + 1], jpath)
-                    window = state["bindings"][meta["run"]]
-                    require(state["cases"][window["request"]]["input"]["plan_sha256"] != meta["parent_plan_sha256"],
-                            "补审绑定变化，请恢复原件")
+                check_absent(check.path, meta["run"], meta["parent_plan_sha256"])
             elif check.kind == "receipt_digest":
                 expected_last, expected_sha = check.expected
                 with pause_session():
@@ -434,21 +432,10 @@ def verify_originals(
             require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash,
                     f"复现日志缺失或变化 {target}，请恢复原件")
 
-        for (raw_journal, _, _), (prefix_index, prefix_sha) in originals.journal_prefixes:
-            events = loaded_journals.setdefault(raw_journal, load_journal(Path(raw_journal)))
-            require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
-
+        for (raw_journal, _, _), expected in originals.journal_prefixes:
+            check_prefix(raw_journal, expected)
         for raw_journal, run, parent_sha in originals.absent_bindings:
-            jpath = Path(raw_journal)
-            if not jpath.exists():
-                continue
-            events = loaded_journals.setdefault(raw_journal, load_journal(jpath))
-            for i, row in enumerate(events):
-                if row.get("run") != run:
-                    continue
-                state = replay_journal(events[: i + 1], jpath)
-                window = state["bindings"][run]
-                require(state["cases"][window["request"]]["input"]["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")
+            check_absent(raw_journal, run, parent_sha)
 
     for raw_path, expected in (*originals.pointer_states, *originals.chain_states):
         target = Path(raw_path)

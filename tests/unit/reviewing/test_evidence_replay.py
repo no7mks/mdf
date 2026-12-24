@@ -311,7 +311,7 @@ def test_dual_layer_edge_obligation_forbids_cross_node_fact_leakage(tmp_path):
             s.assert_obligations()
 
 
-def test_same_name_journal_prefix_and_external_log_isolation(tmp_path):
+def test_same_name_journal_prefix_and_external_log_isolation(tmp_path, monkeypatch):
     """同名目录新旧两条补审绑定（before.log 与 second.log）按前缀独立校验，合法后缀不误拒。"""
     repo, _, c2 = _init_repo(tmp_path)
     jpath = tmp_path / "events.json"
@@ -338,12 +338,23 @@ def test_same_name_journal_prefix_and_external_log_isolation(tmp_path):
         session_b.record_journal_prefix(jpath, run_str, "new_plan", 2, digest(events[:2]))
         originals = session_b.export_originals(head=c2, delivery=None)
 
+    from mdf_core.reviewing import recovery
+    load = recovery.load
+    reads = []
+
+    def observe(path):
+        reads.append(path)
+        return load(path)
+
+    monkeypatch.setattr(recovery, "load", observe)
     verify_originals(repo, originals, require_clean=True)
+    assert reads == [jpath]
 
     # 合法追加后缀事件（前缀不变）必须通过。
     with_suffix = [*events, {"key": "later", "event": {"action": "open"}}]
     write_json(jpath, {"events": with_suffix, "sha256": digest(with_suffix)})
     verify_originals(repo, originals, require_clean=True)
+    assert reads == [jpath, jpath]
 
     # 篡改前缀必须拒绝。
     tampered = [{"key": "old-bind", "run": run_str, "event": {"action": "bind", "plan": "mutated"}}, *with_suffix[1:]]

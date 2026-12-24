@@ -107,6 +107,7 @@ class EvidenceSession:
         self._dirs: dict[str, tuple[int, int, int | None]] = {}
         self._dir_members: dict[tuple[str, str], tuple[str, ...]] = {}
         self._logs: dict[tuple[str, str, str], str] = {}
+        self.journals: dict[Path, Any] = {}
         self._journal_prefixes: dict[tuple[str, str, str], tuple[int, str]] = {}
         self._absent_bindings: set[tuple[str, str, str]] = set()
         self._absences: set[tuple[str, str]] = set()
@@ -138,7 +139,7 @@ class EvidenceSession:
         for key in [k for k in self._values if k[0].startswith("live.")]:
             self._values.pop(key, None)
             self._facts.pop(key, None)
-        for store in (self._files, self._dirs, self._dir_members, self._logs, self._journal_prefixes,
+        for store in (self._files, self._dirs, self._dir_members, self._logs, self.journals, self._journal_prefixes,
                       self._absent_bindings, self._absences, self._nodes, self._edges,
                       self._pointer_states, self._chain_states, self._clear_states, self._checks):
             store.clear()

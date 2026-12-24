@@ -40,6 +40,42 @@ def load(path):
     return events
 
 
+class BindingHistory:
+    """同一观察轮只读一次 journal，只推进到当前边所需的 bind，保留同名旧窗。"""
+
+    def __init__(self, path):
+        self.path = path
+        self.events = load(path)
+        self.positions = {}
+        for index, row in enumerate(self.events):
+            if isinstance(row, dict) and isinstance(row.get('run'), str):
+                self.positions.setdefault(row['run'], []).append(index)
+        self.state = replay([])
+        self.cursor = 0
+        self.windows = {}
+
+    def bindings(self, run):
+        for index in self.positions.get(run, ()):
+            while self.cursor <= index:
+                row = self.events[self.cursor]
+                apply(self.state, row['event'], f'{self.path} events[{self.cursor}]')
+                name = row.get('run')
+                if isinstance(name, str) and name in self.state['bindings']:
+                    # 同名新窗会改动 bindings 的索引。只保存当时的绑定和原始输入。
+                    window = self.state['bindings'][name]
+                    self.windows[self.cursor] = window, self.state['cases'][window['request']]['input']
+                self.cursor += 1
+            require(index in self.windows, f'补审绑定变化，请恢复原件 {self.path} events[{index}]')
+            window, src = self.windows[index]
+            yield index, window, src
+
+
+def binding_history(path, histories):
+    if path not in histories:
+        histories[path] = BindingHistory(path)
+    return histories[path]
+
+
 def layers(repo, head):
     names = changed_paths(repo, head, head, dirty=True)
     if not names:
@@ -265,19 +301,14 @@ def binding(repo, folder, run, parent, report, saved):
         return None
     session = current_session(repo)
     path = journal(repo, parent['delivery'])
-    events = load(path)
-    for i, row in enumerate(events):
-        if row.get('run') != run:
-            continue
-        prefix = events[:i+1]
-        state = replay(prefix, path)
-        window = state['bindings'][run]
-        src = state['cases'][window['request']]['input']
+    history = binding_history(path, session.journals if session is not None else {})
+    for i, window, src in history.bindings(run):
         # 切换后的同名目录属于新的父计划，不能消费已保全的旧窗。
         if src['plan_sha256'] != parent['plan_sha256']:
             archived = archived_parent(folder, parent)
             require(archived and archived['plan_sha256'] == src['plan_sha256'], '补审父计划与切换依据不符')
             continue
+        prefix = history.events[:i+1]
         result = dict(window, events_sha256=digest(prefix))
         if saved:
             require(json_equal(pinned, result) and saved['head'] == window['R'], '补审绑定变化，请恢复原件')
