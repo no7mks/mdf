@@ -8,11 +8,16 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from mdf_core.foundation.errors import MDFError
 from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from mdf_core.reviewing.worktree import git, sha
 
 KEYS = ("verify_smoke", "verify_release", "code_review", "fact_audit")
 _COMMIT_HOOKS = ContextVar("clear_commit_hooks", default=None)
+
+
+class ClearLockWaited(MDFError):
+    """等待 clear 锁使 Record 的 Git 取证失效，须在释放锁后重选输入。"""
 
 
 @contextmanager
@@ -92,7 +97,15 @@ def _update(repo, key, head, value, expected, items=None):
         retry_reconcile = False
         lock = os.open(path.parent, os.O_RDONLY)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            waited = False
+            if owner_op_id is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    waited = True
             if key == "code_review":
                 from mdf_core.reviewing.record_publish import verify_clear_lock_journal
                 status = verify_clear_lock_journal(repo, owner_op_id)
@@ -103,6 +116,8 @@ def _update(repo, key, head, value, expected, items=None):
             if not retry_reconcile:
                 if sha(repo, "HEAD") != head or not git_is_clean(repo) or _load_unlocked(repo, key) != expected:
                     return False
+                if waited:
+                    raise ClearLockWaited("等待 clear 锁后须重新核验审查输入，请重试", code="finish_busy")
                 state = _read(path)
                 state = {name: state[name] for name in KEYS if name in state}
                 if value is None:

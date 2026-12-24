@@ -266,7 +266,13 @@ def command_review_record(args):
     require_git_root(repo)
     from mdf_core.lifecycle.pull_finish import finish_lock
     with finish_lock(repo):
-        return _review_record(repo, args)
+        try:
+            return _review_record(repo, args)
+        except clear_commits.ClearLockWaited:
+            # 已释放 clear 锁并清除本次未生效的 journal。完整重选一次，连续争用交还原入口。
+            from mdf_core.workspace.gitutil import review_object_reads
+            with review_object_reads(fresh=True):
+                return _review_record(repo, args)
 
 
 def _record_intent(repo, data, left, head, args):

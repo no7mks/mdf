@@ -438,6 +438,35 @@ def _forge_old_chain_journal(repo, orig_body, mutated_old_target):
     return marker, staged
 
 
+def test_record_v3_reobserves_git_after_clear_lock_contention(python_exe, tmp_path, monkeypatch):
+    repo, run, _ = repair_chain(python_exe, tmp_path, 1)
+    attrs = tmp_path / "outside.attributes"
+    attrs.write_text("")
+    git(repo, "config", "--local", "core.attributesFile", str(attrs))
+    journal = record_publish.journal_path(repo)
+    flock = fcntl.flock
+    attempts = []
+
+    def contend(fd, op):
+        if journal.exists() and op == (fcntl.LOCK_EX | fcntl.LOCK_NB) and not attempts:
+            attempts.append(op)
+            raise BlockingIOError()
+        if journal.exists() and op == fcntl.LOCK_EX:
+            attempts.append(op)
+            attrs.write_text("src/file00.py -diff\n")
+        flock(fd, op)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fcntl, "flock", contend)
+        denied = record(python_exe, repo, run)
+    assert attempts == [fcntl.LOCK_EX | fcntl.LOCK_NB, fcntl.LOCK_EX]
+    assert denied.returncode and error_of(denied)["error"] == "invalid_review_report"
+    assert not journal.exists() and not pointer_file(repo, delivery_of(repo)).exists()
+    assert clear_commits.load(repo, "code_review") is None
+    attrs.write_text("")
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+
+
 def test_record_v3_rechecks_originals_and_identity_inside_clear_lock(python_exe, tmp_path, monkeypatch):
     """P1-1: 等待 clear_lock 后移走父回执、切到同 OID detached HEAD 或篡改已写汇总，均在锁内拒绝且不推进状态。"""
     repo, run, _ = repair_chain(python_exe, tmp_path / "wait-parent", 1)
@@ -456,7 +485,7 @@ def test_record_v3_rechecks_originals_and_identity_inside_clear_lock(python_exe,
 
         def hook_flock(fd, op):
             orig_flock(fd, op)
-            if not fired and op == fcntl.LOCK_EX and target_jpath.is_file():
+            if not fired and op == (fcntl.LOCK_EX | fcntl.LOCK_NB) and target_jpath.is_file():
                 fired.append(1)
                 mutate()
 
