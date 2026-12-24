@@ -181,6 +181,49 @@ def test_record_v3_restores_adjudicated_leaf_summary(python_exe, tmp_path):
     assert clear_commits.load(repo, "code_review") == sha(repo)
 
 
+def test_first_repair_checks_parent_after_exclusive_summary(python_exe, tmp_path, monkeypatch):
+    repo, parent = make_run(python_exe, tmp_path)
+    summary = _make_multipage_layer(python_exe, repo, parent, with_finding=True)
+    adjudicate(python_exe, repo, parent)
+    expected = read(summary)
+    summary.unlink()
+    tip = sha(repo)
+    (repo / "src/file00.py").write_text("fixed = 2\n")
+    commit(repo)
+    child = parent / "repair"
+    receipt = parent / "reports/r1.json"
+    moved = tmp_path / "moved.json"
+    write = record_publish._write_summary_exclusive
+
+    def dispatch():
+        return packet(python_exe, repo, child, "--against", tip, "--single-incremental")
+
+    def compete(path, value):
+        save(path, {"winner": True})
+        winner.append(path.stat().st_ino)
+        write(path, value)
+
+    winner = []
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_summary_exclusive", compete)
+        assert "拒绝覆盖赢家" in dispatch().stderr
+    assert not child.exists() and read(summary) == {"winner": True} and winner == [summary.stat().st_ino]
+    summary.unlink()
+
+    def drop_receipt(path, value):
+        write(path, value)
+        receipt.rename(moved)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, "_write_summary_exclusive", drop_receipt)
+        denied = dispatch()
+    assert denied.returncode and "无法读取记录: r1.json" in denied.stderr
+    assert read(summary) == expected and not child.exists()
+    moved.rename(receipt)
+    payload(dispatch())
+    assert (child / "plan.json").is_file()
+
+
 def test_record_v3_historical_layer_missing_multipage_summary_rejected_readonly(python_exe, tmp_path):
     """历史父层缺少多页 boundary.json 时，Record 拒绝补写并保持历史层严格只读。"""
     repo, parent_dir = make_run(python_exe, tmp_path)

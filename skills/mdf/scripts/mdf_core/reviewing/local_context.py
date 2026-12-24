@@ -111,7 +111,7 @@ def fixed_context(repo, path):
 
 
 @review_object_reads()
-def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None):
+def prepare_run(repo, root, request, context_file=None, *, saved=None, historical=False, original=None, prior_repair=None, prefix=None, parent_summary_out=None):
     from . import replay
 
     session = current_session(repo)
@@ -139,10 +139,8 @@ def prepare_run(repo, root, request, context_file=None, *, saved=None, historica
         original=original,
         direct_parent=direct_parent,
         pure_memo=prefix,
+        parent_summary_out=parent_summary_out,
     )
-
-
-_ORIGINAL_PREPARE_RUN = prepare_run
 
 
 def saved_layer(root):
@@ -608,11 +606,16 @@ def publish_shards(repo, root, ctx, record, pending, raw, location, *, pass_a_se
                     originals_b = session_b.export_originals(head=record['head'], delivery=record['delivery'])
                 verify_originals(repo, originals_b, require_clean=not record['dirty'], message='落盘期间快照漂移')
                 require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+                if parent_summary is not None:
+                    from .record_publish import _write_summary_exclusive
+                    require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
+                    require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
+                    _write_summary_exclusive(*parent_summary)
+                    verify_originals(repo, originals_b, pending_summary=parent_summary, summary_written=True,
+                                     require_clean=not record['dirty'], message='补写汇总后父轮原件变化')
+                    require(snapshot(repo) == record['snapshot_digest'], '落盘期间快照漂移')
+                    require(dispatch_location(repo, raw, root) == location, f'{root} 派发期间目录变化')
             require(not root.exists() or not any(root.iterdir()), f'派发期间目录已占用 {root}')
-            if parent_summary is not None:
-                summary_path, sealed_body = parent_summary
-                require(not summary_path.is_symlink() and not summary_path.exists(), f'{summary_path} 已存在，拒绝覆盖')
-                write(summary_path, sealed_body)
             stage.replace(root)
         else:
             (root / 'reports').mkdir(parents=True, exist_ok=True)
@@ -683,13 +686,7 @@ def command_packet(args):
                 # paths-file 也可只限定普通 against 的范围。带合流端点的计划不能降为普通请求。
                 if data and request['frozen'] is not None and 'diff_range' in request['frozen']:
                     require(pending, '合流派发缺少活动尝试')
-                if locked and root.name == 'repair' and not (root / 'plan.json').is_file() and prepare_run is _ORIGINAL_PREPARE_RUN:
-                    ctx, record = replay.prepare_layer(
-                        repo, root, request, path, session=session_a, saved=None, historical=False,
-                        pure_memo=pure_memo, parent_summary_out=parent_summary_box,
-                    )
-                else:
-                    ctx, record = prepare_run(repo, root, request, path, prefix=pure_memo)
+                ctx, record = prepare_run(repo, root, request, path, prefix=pure_memo, parent_summary_out=parent_summary_box)
                 if data:
                     require(json_equal(record['delivery'], identity)
                             and json_equal(record['review_snapshot'], pending[1]['review_snapshot'] if pending else None),
