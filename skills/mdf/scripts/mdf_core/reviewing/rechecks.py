@@ -483,9 +483,9 @@ def check_frozen_parent(repo, data, snap, *, anchor=None):
     session = current_session(repo)
     for item in snap.get('material_proofs') or []:
         path = proof_path(repo, data, item['head'])
-        require(path.is_file() and not path.is_symlink()
-                and digest(read_recorded_json(path, session, consumer='material_proof')) == item['sha256'],
-                '合流父证据已变化或丢失')
+        require(path.is_file() and not path.is_symlink(), '合流父证据已变化或丢失')
+        proof = read_json(path) if session is None else read_recorded_json(path, session, consumer='material_proof')
+        require(digest(proof) == item['sha256'], '合流父证据已变化或丢失')
     selected = [] if anchor else None
     replaced = anchor if anchor and 'replaced' in anchor else None
     current = freeze_parent(repo, data, snap['base'], proofs=snap['material_proofs'], frozen_snapshot=snap, selected=selected, replaced=replaced)
