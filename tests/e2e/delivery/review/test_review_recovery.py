@@ -386,6 +386,67 @@ def test_first_aggregate_direct_parent(python_exe, tmp_path, stage):
     assert packet(exe, repo, child, '--stage', 'boundary').returncode and not summary.exists()
 
 
+def test_first_supplement_rechecks_parent_after_exclusive_summary(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import record_publish
+
+    repo, full = root(python_exe, tmp_path, 'code-review')
+    old_receipts(python_exe, repo, full, B, large=True)
+    assert payload(record(python_exe, repo, full))['result']['recorded']
+    (repo / A).write_text('updated\n')
+    commit(repo)
+    run = full / 'next'
+    payload(packet(python_exe, repo, run))
+    finding = old_receipts(python_exe, repo, run, B)
+    assert (run / 'reports/boundary-2.json').exists()
+    adjudicate(python_exe, repo, run)
+    summary = run / 'reports/boundary.json'
+    expected = read(summary)
+    summary.unlink()
+    log = tmp_path / 'before.log'
+    log.write_bytes(b'failure')
+    evidence = dict(steps='回滚', expected='不重载', actual='误重载', command='check', log_ref=str(log),
+                    log_sha256=sha256(log.read_bytes()).hexdigest())
+    bundle = dict(run=str(run), owner='main', fixer='dev', finding=finding, boundary='hint:r1:0', paths=[B], evidence=evidence)
+    look = dict(site(python_exe, repo, tmp_path), action='look', source_ref='look', message='只读', paths=[B], bundle=bundle)
+    allow = dict(look, action='allow', source_ref='allow', message='准修')
+    events = journal(repo, look['identity'])
+    write = record_publish._write_summary_exclusive
+    winner = []
+
+    def compete(path, value):
+        save(path, {'winner': True})
+        winner.append(path.stat().st_ino)
+        write(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(record_publish, '_write_summary_exclusive', compete)
+        assert '拒绝覆盖赢家' in recover(python_exe, repo, tmp_path, look).stderr
+    assert not events.exists() and read(summary) == {'winner': True} and winner == [summary.stat().st_ino]
+    summary.unlink()
+
+    moved = tmp_path / 'moved.json'
+    for event, original in ((look, run / 'reports/r1.json'), (allow, run / 'adjudications.json')):
+        def drop(path, value):
+            write(path, value)
+            original.rename(moved)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(record_publish, '_write_summary_exclusive', drop)
+            denied = recover(python_exe, repo, tmp_path, event)
+        assert denied.returncode and original.name in denied.stderr
+        assert not events.exists() and read(summary) == expected
+        moved.rename(original)
+        summary.unlink()
+
+    request = payload(recover(python_exe, repo, tmp_path, look))['result']['request']
+    assert read(summary) == expected and len(read(events)['events']) == 1
+    summary.rename(moved)
+    denied = recover(python_exe, repo, tmp_path, allow)
+    assert denied.returncode and not summary.exists() and len(read(events)['events']) == 1
+    moved.rename(summary)
+    assert payload(recover(python_exe, repo, tmp_path, allow))['result']['request'] == request
+
+
 @pytest.mark.parametrize('scenario', ['prefix', 'revert', 'repeat', 'dirty', 'drift', 'nested'])
 def test_window_boundaries(python_exe, tmp_path, scenario):
     exe = python_exe

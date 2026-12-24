@@ -234,13 +234,18 @@ def repair_parent_deferred(repo, folder, data, *, first=True):
 def repair_parent(repo, folder, data, *, first=True):
     """仅新窗首次验父可补多页汇总。已验及已被子轮使用的输入只读。"""
     rec, rep, pending = repair_parent_deferred(repo, folder, data, first=first)
-    if pending is not None:
-        summary, sealed = pending
-        write(summary, sealed)
-        session = current_session(repo)
-        if session is not None:
-            session.invalidate_live()
-    return rec, rep
+    if pending is None:
+        return rec, rep
+    from .record_publish import _write_summary_exclusive
+    _write_summary_exclusive(*pending)
+    session = current_session(repo)
+    if session is not None:
+        session.invalidate_live()
+    # 补审登记只能绑定实际写入后的完整回执和裁定。复核时禁止再次补写。
+    with EvidenceSession(repo, phase='B', two_pass=False):
+        parent, report, _ = repair_parent_deferred(repo, folder, data, first=False)
+    require(json_equal(parent, rec) and json_equal(report, rep), '补写汇总后父轮原件变化')
+    return parent, report
 
 
 def closing_paths(repo):
