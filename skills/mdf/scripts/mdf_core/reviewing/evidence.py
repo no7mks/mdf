@@ -20,6 +20,7 @@ from .evidence_verify import (
     EDGE_OBLIGATIONS,
     EdgeCheck,
     FileStamp,
+    OriginalCheck,
     OriginalManifest,
     assert_session_obligations,
     build_originals,
@@ -32,7 +33,7 @@ from .evidence_verify import (
 )
 
 __all__ = [
-    "EDGE_OBLIGATIONS", "EdgeCheck", "EvidenceSession", "FactRecord", "OriginalManifest",
+    "EDGE_OBLIGATIONS", "EdgeCheck", "EvidenceSession", "FactRecord", "OriginalCheck", "OriginalManifest",
     "current_session", "is_oid", "json_equal", "pause_session", "read_recorded_json",
     "require_same_evidence", "verify_originals",
 ]
@@ -116,6 +117,7 @@ class EvidenceSession:
         self._pointer_states: dict[str, FileStamp | None] = {}
         self._chain_states: dict[str, FileStamp | None] = {}
         self._clear_states: dict[str, str | None] = {}
+        self._checks: list[OriginalCheck] = []
 
     def __enter__(self) -> EvidenceSession:
         self._reads_cm = review_object_reads(fresh=True)
@@ -138,7 +140,7 @@ class EvidenceSession:
             self._facts.pop(key, None)
         for store in (self._files, self._dirs, self._dir_members, self._logs, self._journal_prefixes,
                       self._absent_bindings, self._absences, self._nodes, self._edges,
-                      self._pointer_states, self._chain_states, self._clear_states):
+                      self._pointer_states, self._chain_states, self._clear_states, self._checks):
             store.clear()
 
     def _digest_value(self, value: Any) -> str:
@@ -287,6 +289,10 @@ class EvidenceSession:
         require(key not in self._chain_states or self._chain_states[key] == stamp, "Recheck 链接摘要不符")
         self._chain_states[key] = stamp
 
+    def _record_check(self, item: OriginalCheck) -> None:
+        if item not in self._checks:
+            self._checks.append(item)
+
     def record_external_log(self, path: Path, expected_sha256: str, *, parent_plan_sha256: str = "", run: str = "", consumer: str = "recovery_binding") -> str:
         target = Path(path)
         require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_sha256,
@@ -294,6 +300,7 @@ class EvidenceSession:
         key = (str(target), parent_plan_sha256, run)
         self._logs[key] = expected_sha256
         self._consumers[("log", *key)].add(consumer)
+        self._record_check(OriginalCheck("external_log", str(target), expected_sha256, (("parent_plan_sha256", parent_plan_sha256), ("run", run))))
         return expected_sha256
 
     def record_journal_prefix(self, path: Path, run: str, parent_plan_sha256: str, prefix_index: int, prefix_sha256: str, *, consumer: str = "recovery_binding") -> None:
@@ -303,11 +310,58 @@ class EvidenceSession:
         require(prior is None or prior == value, "补审绑定变化，请恢复原件")
         self._journal_prefixes[key] = value
         self._consumers[("journal_prefix", *key)].add(consumer)
+        self._record_check(OriginalCheck("journal_prefix", str(path), value, (("run", run), ("parent_plan_sha256", parent_plan_sha256))))
 
     def record_absent_binding(self, path: Path, run: str, parent_plan_sha256: str, *, consumer: str = "recovery_binding") -> None:
         item = (str(path), run, parent_plan_sha256)
         self._absent_bindings.add(item)
         self._consumers[("absent_binding", *item)].add(consumer)
+        self._record_check(OriginalCheck("absent_binding", str(path), None, (("run", run), ("parent_plan_sha256", parent_plan_sha256))))
+
+    def record_material_proof(
+        self,
+        path: Path,
+        expected_sha256: str,
+        *,
+        left: str,
+        head: str,
+        commit: str,
+        missing_next_action: str,
+        receipt_path: str | None = None,
+        stamp: FileStamp | None = None,
+        consumer: str = "material_proof",
+    ) -> None:
+        self._consumers[("material_proof", str(path), commit)].add(consumer)
+        self._record_check(OriginalCheck(
+            "material_proof",
+            str(path),
+            expected_sha256,
+            (
+                ("left", left),
+                ("head", head),
+                ("commit", commit),
+                ("missing_next_action", missing_next_action),
+                ("receipt_path", receipt_path),
+                ("stamp", stamp),
+            ),
+        ))
+
+    def record_receipt_check(
+        self,
+        root: Path,
+        *,
+        expected_last: str,
+        expected_sha256: str,
+        message: str,
+        consumer: str = "receipt_files",
+    ) -> None:
+        self._consumers[("receipt_digest", str(root))].add(consumer)
+        self._record_check(OriginalCheck(
+            "receipt_digest",
+            str(root),
+            (str(expected_last), expected_sha256),
+            (("message", message),),
+        ))
 
     def record_absence(self, kind: str, target: str, *, consumer: str) -> None:
         self._absences.add((kind, target))

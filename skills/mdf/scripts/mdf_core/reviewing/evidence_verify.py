@@ -75,6 +75,15 @@ class EdgeCheck:
 
 
 @dataclass(frozen=True)
+class OriginalCheck:
+    """按 Pass B 真实业务消费顺序记录的受约束原件复核项，保留业务首错与结构化 details。"""
+    kind: str
+    path: str
+    expected: Any
+    meta: tuple[tuple[str, Any], ...] = ()
+
+
+@dataclass(frozen=True)
 class OriginalManifest:
     """由 Pass B 导出的不可变关键原件清单，供提交前锁内复核，不暴露会话对象。"""
     head: str
@@ -89,6 +98,7 @@ class OriginalManifest:
     pointer_states: tuple[tuple[str, FileStamp | None], ...] = ()
     chain_states: tuple[tuple[str, FileStamp | None], ...] = ()
     clear_states: tuple[tuple[str, str | None], ...] = ()
+    checks: tuple[OriginalCheck, ...] = ()
 
 
 def _all_members_recorded(session: Any, folder: Path, pattern: str) -> bool:
@@ -285,16 +295,17 @@ def build_originals(session: Any, *, head: str, delivery: dict[str, Any] | None)
     return OriginalManifest(
         head=head,
         delivery=deepcopy(delivery),
-        files=tuple(sorted(session._files.items())),
-        dirs=tuple(sorted(session._dirs.items())),
-        dir_members=tuple(sorted(session._dir_members.items())),
-        logs=tuple(sorted(session._logs.items())),
-        journal_prefixes=tuple(sorted(session._journal_prefixes.items())),
+        files=tuple(session._files.items()),
+        dirs=tuple(session._dirs.items()),
+        dir_members=tuple(session._dir_members.items()),
+        logs=tuple(session._logs.items()),
+        journal_prefixes=tuple(session._journal_prefixes.items()),
         absent_bindings=tuple(sorted(session._absent_bindings)),
         absences=tuple(sorted(session._absences)),
-        pointer_states=tuple(sorted(session._pointer_states.items())),
-        chain_states=tuple(sorted(session._chain_states.items())),
-        clear_states=tuple(sorted(session._clear_states.items())),
+        pointer_states=tuple(session._pointer_states.items()),
+        chain_states=tuple(session._chain_states.items()),
+        clear_states=tuple(session._clear_states.items()),
+        checks=tuple(session._checks),
     )
 
 
@@ -327,6 +338,8 @@ def verify_originals(
     from mdf_core.workspace import clear_commits
     from .attempt import identity
     from .evidence import pause_session
+    from .history import receipt_digest
+    from .materials import fail as materials_fail
     from .prepare import delivery_of
     from .recovery import load as load_journal
     from .recovery_events import replay as replay_journal
@@ -346,28 +359,86 @@ def verify_originals(
     summary_body = pending_summary[1] if pending_summary is not None else None
     summary_parent = str(summary_path.parent) if summary_path is not None else None
 
-    # 外部复现日志与已绑定 journal 前缀优先于当前包分片，保留既定双异常首错顺序。
-    for (raw_log, _, _), expected_hash in originals.logs:
-        target = Path(raw_log)
-        require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash,
-                f"复现日志缺失或变化 {target}，请恢复原件")
-
+    # 按 Pass B 真实业务消费次序复核受约束材料，保留结构化业务首错，不依赖文件名排序。
     loaded_journals: dict[str, list[dict]] = {}
-    for (raw_journal, _, _), (prefix_index, prefix_sha) in originals.journal_prefixes:
-        events = loaded_journals.setdefault(raw_journal, load_journal(Path(raw_journal)))
-        require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
+    if originals.checks:
+        for check in originals.checks:
+            meta = dict(check.meta)
+            if check.kind == "material_proof":
+                target = Path(check.path)
+                expected_sha = check.expected
+                receipt_raw = meta.get("receipt_path")
+                if receipt_raw is not None:
+                    rec_file = Path(receipt_raw)
+                    rec_state = read_json(rec_file) if rec_file.is_file() else {}
+                    listed = {row["head"]: row["sha256"] for row in rec_state.get("proofs", [])}
+                    if meta["commit"] not in listed:
+                        materials_fail(
+                            "材料区间夹带其他文件", left=meta["left"], head=meta["head"], commit=meta["commit"],
+                            reason="missing_proof", next_action=meta["missing_next_action"],
+                        )
+                    expected_sha = listed[meta["commit"]]
+                if not target.is_file() or target.is_symlink():
+                    materials_fail(
+                        "材料区间夹带其他文件", left=meta["left"], head=meta["head"], commit=meta["commit"],
+                        reason="missing_proof", next_action=meta["missing_next_action"],
+                    )
+                body = read_json(target)
+                if digest(body) != expected_sha or digest(body) != check.expected:
+                    materials_fail(
+                        "材料区间夹带其他文件", left=meta["left"], head=meta["head"], commit=meta["commit"],
+                        reason="proof_digest", next_action="恢复原 consolidate 证明原件再重验",
+                    )
+                stamp = meta.get("stamp")
+                if stamp is not None:
+                    require(file_stamp(target, include_mtime=stamp[4] is not None) == stamp, message)
+            elif check.kind == "external_log":
+                target = Path(check.path)
+                require(target.is_file() and not target.is_symlink()
+                        and hashlib.sha256(target.read_bytes()).hexdigest() == check.expected,
+                        f"复现日志缺失或变化 {target}，请恢复原件")
+            elif check.kind == "journal_prefix":
+                prefix_index, prefix_sha = check.expected
+                events = loaded_journals.setdefault(check.path, load_journal(Path(check.path)))
+                require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
+            elif check.kind == "absent_binding":
+                jpath = Path(check.path)
+                if not jpath.exists():
+                    continue
+                events = loaded_journals.setdefault(check.path, load_journal(jpath))
+                for i, row in enumerate(events):
+                    if row.get("run") != meta["run"]:
+                        continue
+                    state = replay_journal(events[: i + 1], jpath)
+                    window = state["bindings"][meta["run"]]
+                    require(state["cases"][window["request"]]["input"]["plan_sha256"] != meta["parent_plan_sha256"],
+                            "补审绑定变化，请恢复原件")
+            elif check.kind == "receipt_digest":
+                expected_last, expected_sha = check.expected
+                with pause_session():
+                    checksum, found, _ = receipt_digest(Path(check.path))
+                require(str(found) == expected_last and checksum == expected_sha, meta["message"])
+    else:
+        for (raw_log, _, _), expected_hash in originals.logs:
+            target = Path(raw_log)
+            require(target.is_file() and not target.is_symlink() and hashlib.sha256(target.read_bytes()).hexdigest() == expected_hash,
+                    f"复现日志缺失或变化 {target}，请恢复原件")
 
-    for raw_journal, run, parent_sha in originals.absent_bindings:
-        jpath = Path(raw_journal)
-        if not jpath.exists():
-            continue
-        events = loaded_journals.setdefault(raw_journal, load_journal(jpath))
-        for i, row in enumerate(events):
-            if row.get("run") != run:
+        for (raw_journal, _, _), (prefix_index, prefix_sha) in originals.journal_prefixes:
+            events = loaded_journals.setdefault(raw_journal, load_journal(Path(raw_journal)))
+            require(len(events) >= prefix_index and digest(events[:prefix_index]) == prefix_sha, "补审绑定变化，请恢复原件")
+
+        for raw_journal, run, parent_sha in originals.absent_bindings:
+            jpath = Path(raw_journal)
+            if not jpath.exists():
                 continue
-            state = replay_journal(events[: i + 1], jpath)
-            window = state["bindings"][run]
-            require(state["cases"][window["request"]]["input"]["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")
+            events = loaded_journals.setdefault(raw_journal, load_journal(jpath))
+            for i, row in enumerate(events):
+                if row.get("run") != run:
+                    continue
+                state = replay_journal(events[: i + 1], jpath)
+                window = state["bindings"][run]
+                require(state["cases"][window["request"]]["input"]["plan_sha256"] != parent_sha, "补审绑定变化，请恢复原件")
 
     for raw_path, expected in (*originals.pointer_states, *originals.chain_states):
         target = Path(raw_path)

@@ -93,6 +93,9 @@ def accepted(root):
     value = read_json(root / 'verification.json')
     checksum, last, tip = receipt_digest(root)
     require(value['receipts_sha256'] == checksum and value['review_head'] == tip['head'], '上一轮合流回执已变化')
+    session = current_session()
+    if session is not None:
+        session.record_receipt_check(root, expected_last=str(last), expected_sha256=value['receipts_sha256'], message='上一轮合流回执已变化')
     return dict(root=str(root), last=str(last), verification=value)
 
 
@@ -320,6 +323,9 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
         initial = read_json(root / 'plan.json')
         require(anchor['receipts_sha256'] == checksum and initial['left'] == left and initial.get('review_snapshot')
                 and initial['plan_sha256'] == anchor['replaced']['plan_sha256'], '前一尝试已变化')
+        session = current_session(repo)
+        if session is not None:
+            session.record_receipt_check(root, expected_last=str(last), expected_sha256=anchor['receipts_sha256'], message='前一尝试已变化')
         from .superseded import recover
         record, report = recover(repo, root, last, anchor['replaced'])
         return record, report, initial['plan']['history_verified']
@@ -361,6 +367,9 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
     origin_last_plan = source.get('origin_last_plan_sha256', source['last_plan_sha256'])
     require(origin_receipts == checksum and origin_last_plan == tip['plan_sha256']
             and source['plan_sha256'] == initial['plan_sha256'], '完整交付指针已失效')
+    session = current_session(repo)
+    if session is not None:
+        session.record_receipt_check(origin_root, expected_last=str(last), expected_sha256=origin_receipts, message='完整交付指针已失效')
     request = initial['request']
     require(not request['single'] and not request['against'] and request['frozen'] is None, '局部审查不得作为完整根')
     verified = initial['left'] == data['start_commit'] or initial.get('complete_history', False)

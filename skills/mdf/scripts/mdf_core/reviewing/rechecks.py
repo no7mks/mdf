@@ -313,6 +313,11 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
                                link_sha256=digest(link))), 'Recheck 标记与链接不符')
         checksum, found, tip = receipt_digest(root)
         require(str(found) == link['last'] and checksum == link['receipts_sha256'], 'Recheck 回执已变化')
+        if session is not None:
+            session.record_receipt_check(
+                root, expected_last=link['last'], expected_sha256=link['receipts_sha256'],
+                message='Recheck 回执已变化', consumer='recheck_link',
+            )
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
         record, report = rebuild(repo, last, data, initial, checksum)
         require_pass(report)
@@ -392,6 +397,9 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
             from .history import receipt_digest
             checksum, last, _ = receipt_digest(Path(pred['root']))
             require(str(last) == pred['last'] and checksum == pred['receipts_sha256'], '重建前派发记录不符')
+            session = current_session(repo)
+            if session is not None:
+                session.record_receipt_check(Path(pred['root']), expected_last=pred['last'], expected_sha256=pred['receipts_sha256'], message='重建前派发记录不符')
             parent_anchor = initial.get('parent')
             # 外层重选须验被替换轮的分片原件。回放该轮自身时只沿原父继续。
             check_replaced = replaced is not None and replaced != parent_anchor

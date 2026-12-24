@@ -124,6 +124,12 @@ def load_proof(repo, data, head, proofs, left, tip):
         if digest(body) != item['sha256']:
             fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='proof_digest',
                  next_action='恢复原 consolidate 证明原件再重验')
+        if session is not None:
+            session.record_material_proof(
+                path, item['sha256'], left=left, head=tip, commit=head,
+                missing_next_action='合回后缺历史证明只允许恢复原冻结范围的真实证据',
+                stamp=session._files.get(str(path)),
+            )
         return body
     from mdf_core.lifecycle.consolidation import record_path
     receipt = record_path(repo, data['branch'])
@@ -136,6 +142,13 @@ def load_proof(repo, data, head, proofs, left, tip):
     if digest(body) != listed[head]:
         fail('材料区间夹带其他文件', left=left, head=tip, commit=head, reason='proof_digest',
              next_action='恢复原 consolidate 证明原件再重验')
+    if session is not None:
+        session.record_material_proof(
+            path, listed[head], left=left, head=tip, commit=head,
+            missing_next_action='不能证明的 PRP 转换须独立审查，无自动衔接入口',
+            receipt_path=str(receipt),
+            stamp=session._files.get(str(path)),
+        )
     return body
 
 
