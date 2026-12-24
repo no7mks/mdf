@@ -612,7 +612,7 @@ def _record_objects(repo, data, parent, left, head, root_head):
     for ref in [head, *endpoints]:
         policies[ref] = (None, ".mdf/manifest.yaml", "AGENTS.md")
         modules[ref] = (".mdf/modules.yaml", ledger) if ref != head else (".mdf/modules.yaml",)
-    prefetch_review_objects(repo, policies, modules)
+    return prefetch_review_objects(repo, policies, modules)
 
 
 def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET, expected_clear: Any = UNSET,
@@ -651,7 +651,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     if not has_child:
         session.record_absence("no_repair", str(first_repair), consumer="full_root")
 
-    _record_objects(repo_dir, data, expected_parent, left, head, saved["head"])
+    batch_error = _record_objects(repo_dir, data, expected_parent, left, head, saved["head"])
     if session.phase == "A":
         current = local_context.verify_run(
             repo_dir, root_dir, historical=saved["head"] != head, aggregate=aggregate_leaf and not has_child,
@@ -709,6 +709,9 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     require(not tail_repair.is_symlink() and not tail_repair.exists(), "修复链末端与 HEAD 不符")
     session.record_absence("no_repair", str(tail_repair), consumer="repair" if len(layers) > 1 else "full_root")
     verdicts.require_pass(current.report)
+    # 单项原语和上游业务先按原顺序给出首错。真实批读失败不得因单项重读成功而放行。
+    if batch_error:
+        raise MDFError(batch_error, code="command_failed")
     session.record_edge("entry", str(root_dir), None, head=head)
     return ChainOutcome(
         layers=tuple(layers), leaf_dir=folder, leaf_record=current.record, leaf_report=current.report,

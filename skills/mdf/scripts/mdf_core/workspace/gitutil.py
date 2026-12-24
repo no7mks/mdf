@@ -70,7 +70,8 @@ def _current_reads():
     return None
 
 
-_REVIEW_BATCH = "--batch-command=%(rest)|%(objectname)|%(objecttype)|%(objectsize)|%(objectmode)"
+# --batch 按空白拆分 spec 和序号，--batch-command 会把序号也当作路径的一部分。
+_REVIEW_BATCH = "--batch=%(rest)|%(objectname)|%(objecttype)|%(objectsize)|%(objectmode)"
 
 
 @lru_cache(maxsize=8)
@@ -91,41 +92,54 @@ def _supports_objectmode(executable, repo=None):
 
 
 def _read_review_batch(stream, requests, repo, prefix):
-    """只收完整有序的普通文件和已解析的 commit。缺件或特殊类型交原调用点判断。"""
+    """完整读完每一帧。普通缺席或特殊模式不合用，损坏的帧须在发布前报错。"""
     results = {}
+    usable = True
     total = os.fstat(stream.fileno()).st_size
     for index, (ref, path) in enumerate(requests):
+        spec = f"{ref}^{{commit}}" if path is None else f"{ref}:{path}"
         header = stream.readline(256)
-        if header.endswith(b" missing\n"):
-            return None
+        if header in (f"{spec} missing\n".encode(), f"{spec} {index} missing\n".encode()):
+            usable = False
+            continue
         fields = header.removesuffix(b"\n").split(b"|")
         if (not header.endswith(b"\n") or len(fields) != 5 or fields[0] != str(index).encode()
                 or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", fields[1]) or not fields[3].isdigit()):
-            return None
-        if path is None:
-            if fields[1] != ref.encode() or fields[2] != b"commit":
-                return None
-            argv = (*prefix, "rev-parse", "--verify", f"{ref}^{{commit}}")
-            results[os.path.abspath(repo), argv] = ref + "\n", ""
-            continue
-        if fields[2] != b"blob" or fields[4] not in (b"100644", b"100755"):
-            return None
+            raise ValueError(f"Git 批读顺序或头部不符 {spec}")
         size = int(fields[3])
         if size > total - stream.tell() - 1:
-            return None
-        body = stream.read(size)
-        if len(body) != size or stream.read(1) != b"\n":
-            return None
-        try:
-            text = body.decode().replace("\r\n", "\n").replace("\r", "\n")
-        except UnicodeError:
-            return None
-        spec = f"{ref}:{path}"
-        results[repo, prefix, spec] = True, text
-        results[os.path.abspath(repo), (*prefix, "show", spec)] = text, ""
+            raise ValueError(f"Git 对象输出不完整 {spec}")
+        if path is None:
+            if fields[2] != b"commit" or fields[4]:
+                raise ValueError(f"Git 批读 commit 类型或模式不符 {spec}")
+            if fields[1] != ref.encode():
+                usable = False
+            # 只消费 commit 的长度和终止符，不把提交正文载入内存。
+            stream.seek(size, os.SEEK_CUR)
+            results[os.path.abspath(repo), (*prefix, "rev-parse", "--verify", spec)] = ref + "\n", ""
+        elif fields[4] not in (b"100644", b"100755"):
+            if (fields[2], fields[4]) not in ((b"blob", b"120000"), (b"tree", b"040000"), (b"commit", b"160000")):
+                raise ValueError(f"Git 批读树项模式不符 {spec}")
+            usable = False
+            stream.seek(size, os.SEEK_CUR)
+        else:
+            if fields[2] != b"blob":
+                raise ValueError(f"Git 批读 blob 类型不符 {spec}")
+            body = stream.read(size)
+            if len(body) != size:
+                raise ValueError(f"Git 对象输出不完整 {spec}")
+            try:
+                text = body.decode().replace("\r\n", "\n").replace("\r", "\n")
+            except UnicodeError:
+                usable = False
+            else:
+                results[repo, prefix, spec] = True, text
+                results[os.path.abspath(repo), (*prefix, "show", spec)] = text, ""
+        if stream.read(1) != b"\n":
+            raise ValueError(f"Git 对象输出不完整 {spec}")
     if stream.read(1):
-        return None
-    return results
+        raise ValueError("Git 批读输出含多余内容")
+    return results if usable else None
 
 
 def prefetch_review_objects(repo, policies, modules):
@@ -137,8 +151,8 @@ def prefetch_review_objects(repo, policies, modules):
             or any(k in os.environ for k in ("GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"))
             or not _supports_objectmode(executable, repo)):
         return
-    _prefetch_view(repo, reads, ("git",), policies)
-    _prefetch_view(repo, reads, ("git", "--no-replace-objects"), modules)
+    return (_prefetch_view(repo, reads, ("git",), policies)
+            or _prefetch_view(repo, reads, ("git", "--no-replace-objects"), modules))
 
 
 def _prefetch_view(repo, reads, prefix, endpoints):
@@ -149,20 +163,25 @@ def _prefetch_view(repo, reads, prefix, endpoints):
     for index, (ref, path) in enumerate(requests):
         if not re.fullmatch(_OID, ref) or (path is not None and not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)):
             return
-        command = f"info {ref}^{{commit}}" if path is None else f"contents {ref}:{path}"
-        lines.append(f"{command} {index}\n")
+        spec = f"{ref}^{{commit}}" if path is None else f"{ref}:{path}"
+        if len(spec) + len(str(index)) + len("  missing\n") > 256:
+            return
+        lines.append(f"{spec} {index}\n")
     try:
         with TemporaryFile() as output:
             proc = run_probe([*prefix, "cat-file", _REVIEW_BATCH], cwd=repo, input="".join(lines).encode(),
                              stdout=output, stderr=subprocess.PIPE)
-            if proc.returncode or proc.stderr:
-                return
+            if proc.returncode:
+                return proc.stderr.decode(errors="replace").strip() or f"git cat-file 退出码 {proc.returncode}"
             output.seek(0)
             values = _read_review_batch(output, requests, repo, prefix)
-    except OSError:
-        return
-    if values is not None and all(key not in reads or reads[key] == value for key, value in values.items()):
+    except (OSError, ValueError) as exc:
+        return str(exc) or "Git 批读失败"
+    if values is not None and not proc.stderr:
+        if any(key in reads and reads[key] != value for key, value in values.items()):
+            return "Git 固定对象在观察期间变化"
         reads.update(values)
+    return None
 
 
 def policy_file(repo, ref, path, *, replace=True, check=True):

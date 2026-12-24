@@ -734,3 +734,46 @@ def test_failed_rerecord_reactivates_archived_empty_chain_and_rejects_corrupt_ch
     no_run = payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", original_ptr["head"], "--head", sha(repo)))["result"]
     assert no_run == {"recorded": False, "reason": "run_dir_required"}
     assert read(ptr_path) == original_ptr and clear_commits.load(repo, "code_review") == original_ptr["head"]
+
+
+def test_record_rejects_failed_or_truncated_policy_batch_before_publish(python_exe, tmp_path, monkeypatch):
+    from mdf_core.workspace import gitutil
+
+    repo, run, _ = repair_chain(python_exe, tmp_path, 0)
+    head = sha(repo)
+    data = delivery_of(repo)
+    pointer = pointer_file(repo, data)
+    chains = pointer.parent.parent / "review-rechecks"
+    original = gitutil.run_probe
+    supports = gitutil._supports_objectmode
+
+    def fail_once(args, **kwargs):
+        request = kwargs.get("input", b"")
+        if not fired and gitutil._REVIEW_BATCH in args and f"{head}:AGENTS.md ".encode() in request:
+            fired.append(True)
+            if fault == "exit":
+                return subprocess.CompletedProcess(args, 128, None, b"git failed on AGENTS.md\n")
+            stream = kwargs["stdout"]
+            for index, line in enumerate(request.decode().splitlines()):
+                spec, _ = line.split()
+                oid = spec.split(":")[0].split("^")[0]
+                kind, mode = ("commit", "") if "^" in spec else ("blob", "100644")
+                stream.write(f"{index}|{oid}|{kind}|1|{mode}\nx\n".encode())
+            stream.truncate(stream.tell() - 1)
+            return subprocess.CompletedProcess(args, 0, None, b"")
+        return original(args, **kwargs)
+
+    for fault, message in (("exit", "git failed on AGENTS.md"), ("truncated", f"{head}:AGENTS.md")):
+        fired = []
+        with monkeypatch.context() as patch:
+            patch.setattr(gitutil, "_supports_objectmode", lambda exe, cwd=None: True if cwd == repo else supports(exe))
+            patch.setattr(gitutil, "run_probe", fail_once)
+            denied = record(python_exe, repo, run)
+        assert fired and denied.returncode
+        error = error_of(denied)
+        assert error["error"] == "command_failed" and message in error["message"]
+        assert clear_commits.load(repo, "code_review") is None and not pointer.exists()
+        assert not record_publish.journal_path(repo).exists() and not list(chains.rglob("*.json"))
+
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    assert clear_commits.load(repo, "code_review") == head and pointer.is_file()

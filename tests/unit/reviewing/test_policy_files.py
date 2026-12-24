@@ -242,7 +242,7 @@ def test_record_batches_are_independent_and_preserve_native_views(tmp_path, monk
         batches.clear()
         singles.clear()
         with EvidenceSession(repo, phase=phase):
-            _record_objects(repo, data, None, head, head, head)
+            assert _record_objects(repo, data, None, head, head, head) is None
             rules, _ = effective_rules(repo, head, head)
             assert rules['agents'] == expected and rules['modules'] == raw
             assert manifest_at_tree(repo, head, required=True)
@@ -256,7 +256,7 @@ def test_record_batches_are_independent_and_preserve_native_views(tmp_path, monk
     commit(repo)
     absent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
     with EvidenceSession(repo):
-        _record_objects(repo, data, None, head, absent, absent)
+        assert _record_objects(repo, data, None, head, absent, absent) is None
         assert effective_rules(repo, absent, absent)[0]['agents'] is None
 
 
@@ -277,7 +277,8 @@ def test_record_batch_discards_incomplete_or_failed_prefetch(tmp_path, monkeypat
     data = dict(start_commit=head, slug='example')
     original = gitutil.run_probe
     monkeypatch.setattr(gitutil, '_supports_objectmode', lambda exe, cwd=None: cwd == repo)
-    bad = f'0|{head}|commit|1|000000\n1|{head}|blob|3|100644\nbad\n'.encode()
+    commit_frame = f'0|{head}|commit|1|\nx\n'.encode()
+    bad = commit_frame + f'1|{head}|blob|3|100644\nbad\n'.encode()
     last = f'2|{head}|blob|4|100644\nfake\n'.encode()
 
     def inject(args, **kwargs):
@@ -287,7 +288,7 @@ def test_record_batch_discards_incomplete_or_failed_prefetch(tmp_path, monkeypat
         return original(args, **kwargs)
 
     monkeypatch.setattr(gitutil, 'run_probe', inject)
-    for output, rc, stderr in ((bad, 0, b''), (bad + last[:-1], 0, b''), (bad + last.replace(b'2|', b'1|', 1), 0, b''),
+    for output, rc, stderr in ((commit_frame[:-1], 0, b''), (bad, 0, b''), (bad + last[:-1], 0, b''), (bad + last.replace(b'2|', b'1|', 1), 0, b''),
                                (bad + last, 1, b'failed'), (bad + last, 0, b'warning'), (bad + b'absent missing\n', 0, b'')):
         with EvidenceSession(repo):
             _record_objects(repo, data, None, head, head, head)
