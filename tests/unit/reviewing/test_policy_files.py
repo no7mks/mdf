@@ -204,3 +204,104 @@ def test_review_policy_confirms_missing_agents_after_complete_line(tmp_path, mon
             assert effective_rules(repo, absent, absent)[0]['agents'] is None
     with EvidenceSession(repo):
         assert effective_rules(repo, head, head)[0]['agents'] == 'rules\n'
+
+
+def test_record_batches_are_independent_and_preserve_native_views(tmp_path, monkeypatch):
+    from mdf_core.reviewing.context import effective_rules
+    from mdf_core.reviewing.evidence import EvidenceSession
+    from mdf_core.reviewing.replay import _record_objects
+
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    (repo / 'AGENTS.md').write_text('rules\n')
+    commit(repo)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    old = git(repo, 'rev-parse', head + ':AGENTS.md').stdout.strip()
+    module = git(repo, 'rev-parse', head + ':.mdf/modules.yaml').stdout.strip()
+    raw = git(repo, 'show', head + ':.mdf/modules.yaml').stdout
+    data = dict(start_commit=head, slug='example')
+    original = gitutil.run_probe
+    probes, batches, singles = [], [], []
+
+    def observe(args, **kwargs):
+        result = original(args, **kwargs)
+        if gitutil._REVIEW_BATCH in args:
+            assert kwargs['cwd'] == repo
+            if not kwargs['input']:
+                probes.append(not result.returncode and not result.stdout and not result.stderr)
+            else:
+                batches.append('--no-replace-objects' in args)
+        elif 'show' in args or 'ls-tree' in args or 'cat-file' in args:
+            singles.append(args)
+        return result
+
+    monkeypatch.setattr(gitutil, 'run_probe', observe)
+    for phase, expected in [('A', 'rules\n'), ('B', raw)]:
+        if phase == 'B':
+            git(repo, 'replace', old, module)
+        batches.clear()
+        singles.clear()
+        with EvidenceSession(repo, phase=phase):
+            _record_objects(repo, data, None, head, head, head)
+            rules, _ = effective_rules(repo, head, head)
+            assert rules['agents'] == expected and rules['modules'] == raw
+            assert manifest_at_tree(repo, head, required=True)
+        if probes[-1]:
+            assert batches == [False, True] and not singles
+        else:
+            assert not batches and singles
+    assert len(probes) == 2
+    agents = repo / 'AGENTS.md'
+    agents.unlink()
+    commit(repo)
+    absent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    with EvidenceSession(repo):
+        _record_objects(repo, data, None, head, absent, absent)
+        assert effective_rules(repo, absent, absent)[0]['agents'] is None
+
+
+def test_record_batch_discards_incomplete_or_failed_prefetch(tmp_path, monkeypatch):
+    from mdf_core.reviewing.context import effective_rules
+    from mdf_core.reviewing.evidence import EvidenceSession
+    from mdf_core.reviewing.replay import _record_objects
+
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    agents = repo / 'AGENTS.md'
+    agents.write_text('real\n')
+    commit(repo)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    agents.unlink()
+    commit(repo)
+    absent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    data = dict(start_commit=head, slug='example')
+    original = gitutil.run_probe
+    monkeypatch.setattr(gitutil, '_supports_objectmode', lambda exe, cwd=None: cwd == repo)
+    bad = f'0|{head}|commit|1|000000\n1|{head}|blob|3|100644\nbad\n'.encode()
+    last = f'2|{head}|blob|4|100644\nfake\n'.encode()
+
+    def inject(args, **kwargs):
+        if gitutil._REVIEW_BATCH in args:
+            kwargs['stdout'].write(output)
+            return subprocess.CompletedProcess(args, rc, None, stderr)
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(gitutil, 'run_probe', inject)
+    for output, rc, stderr in ((bad, 0, b''), (bad + last[:-1], 0, b''), (bad + last.replace(b'2|', b'1|', 1), 0, b''),
+                               (bad + last, 1, b'failed'), (bad + last, 0, b'warning'), (bad + b'absent missing\n', 0, b'')):
+        with EvidenceSession(repo):
+            _record_objects(repo, data, None, head, head, head)
+            assert effective_rules(repo, head, head)[0]['agents'] == 'real\n'
+    with EvidenceSession(repo):
+        _record_objects(repo, data, None, head, absent, absent)
+        assert effective_rules(repo, absent, absent)[0]['agents'] is None
+    obj = git(repo, 'rev-parse', head + ':AGENTS.md').stdout.strip()
+    path = repo / '.git/objects' / obj[:2] / obj[2:]
+    moved = path.rename(tmp_path / 'saved')
+    try:
+        with EvidenceSession(repo), pytest.raises(MDFError) as failure:
+            _record_objects(repo, data, None, head, head, head)
+            effective_rules(repo, head, head)
+        assert failure.value.code == 'command_failed'
+    finally:
+        moved.rename(path)

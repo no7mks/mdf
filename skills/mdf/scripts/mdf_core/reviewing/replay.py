@@ -13,7 +13,7 @@ from mdf_core.workspace.gitutil import git_is_clean
 from mdf_core.workspace.merge_policy import ancestor
 from . import attempt, history, packet_files, superseded, verdicts
 from .evidence import (
-    EvidenceSession, OriginalManifest, current_session, json_equal, pause_session,
+    EvidenceSession, OriginalManifest, current_session, is_oid, json_equal, pause_session,
     read_recorded_json, require_same_evidence, verify_originals,
 )
 from .prepare import delivery_of, local, rule_changes
@@ -590,6 +590,31 @@ def _require_no_unregistered_next(folder: Path, session: EvidenceSession, *, con
     session.record_absence("no_next", str(nxt), consumer=consumer)
 
 
+def _record_objects(repo, data, parent, left, head, root_head):
+    """本轮已选出的固定端点只提供读取位置，计划、历史和每条边仍按原顺序实核。"""
+    from mdf_core.workspace.gitutil import prefetch_review_objects
+
+    if not data:
+        return
+    endpoints = [root_head]
+    if parent:
+        links = parent.get("rechecks", [])
+        if not isinstance(links, list) or not all(isinstance(link, dict) for link in links):
+            return
+        endpoints.append(parent.get("head"))
+        endpoints.extend(link.get("head") for link in links)
+    refs = [data["start_commit"], left, head, *endpoints]
+    if not all(is_oid(ref) for ref in refs):
+        return
+    policies = {ref: (None, ".mdf/manifest.yaml") for ref in refs}
+    modules = {}
+    ledger = f"changes/unreleased/{data['slug']}/delivery.json"
+    for ref in [head, *endpoints]:
+        policies[ref] = (None, ".mdf/manifest.yaml", "AGENTS.md")
+        modules[ref] = (".mdf/modules.yaml", ledger) if ref != head else (".mdf/modules.yaml",)
+    prefetch_review_objects(repo, policies, modules)
+
+
 def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET, expected_clear: Any = UNSET,
                  session: EvidenceSession, aggregate_leaf: bool = True, write_summary: bool = False,
                  pure_memo: dict[Any, Any] | None = None, layer_hook: Callable[[LayerOutcome], Any] | None = None,
@@ -626,6 +651,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     if not has_child:
         session.record_absence("no_repair", str(first_repair), consumer="full_root")
 
+    _record_objects(repo_dir, data, expected_parent, left, head, saved["head"])
     if session.phase == "A":
         current = local_context.verify_run(
             repo_dir, root_dir, historical=saved["head"] != head, aggregate=aggregate_leaf and not has_child,

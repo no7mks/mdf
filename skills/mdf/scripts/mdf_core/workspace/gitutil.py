@@ -70,11 +70,99 @@ def _current_reads():
     return None
 
 
+_REVIEW_BATCH = "--batch-command=%(rest)|%(objectname)|%(objecttype)|%(objectsize)|%(objectmode)"
+
+
 @lru_cache(maxsize=8)
-def _supports_objectmode(executable):
-    # 只探测 Git 可执行文件的格式支持，不请求对象或缓存仓库内容。
+def _single_objectmode(executable):
     result = run_probe([executable, "cat-file", "--batch-check=%(objectmode)"], input=b"", capture_output=True)
     return not result.returncode and not result.stderr
+
+
+def _supports_objectmode(executable, repo=None):
+    if repo is None:
+        return _single_objectmode(executable)
+    # 批读在目标仓内按轮探测。仓外单项探测的结果不能代表本轮工具。
+    try:
+        result = run_probe([executable, "cat-file", _REVIEW_BATCH], cwd=repo, input=b"", capture_output=True)
+    except OSError:
+        return False
+    return not result.returncode and not result.stderr and not result.stdout
+
+
+def _read_review_batch(stream, requests, repo, prefix):
+    """只收完整有序的普通文件和已解析的 commit。缺件或特殊类型交原调用点判断。"""
+    results = {}
+    total = os.fstat(stream.fileno()).st_size
+    for index, (ref, path) in enumerate(requests):
+        header = stream.readline(256)
+        if header.endswith(b" missing\n"):
+            return None
+        fields = header.removesuffix(b"\n").split(b"|")
+        if (not header.endswith(b"\n") or len(fields) != 5 or fields[0] != str(index).encode()
+                or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", fields[1]) or not fields[3].isdigit()):
+            return None
+        if path is None:
+            if fields[1] != ref.encode() or fields[2] != b"commit":
+                return None
+            argv = (*prefix, "rev-parse", "--verify", f"{ref}^{{commit}}")
+            results[os.path.abspath(repo), argv] = ref + "\n", ""
+            continue
+        if fields[2] != b"blob" or fields[4] not in (b"100644", b"100755"):
+            return None
+        size = int(fields[3])
+        if size > total - stream.tell() - 1:
+            return None
+        body = stream.read(size)
+        if len(body) != size or stream.read(1) != b"\n":
+            return None
+        try:
+            text = body.decode().replace("\r\n", "\n").replace("\r", "\n")
+        except UnicodeError:
+            return None
+        spec = f"{ref}:{path}"
+        results[repo, prefix, spec] = True, text
+        results[os.path.abspath(repo), (*prefix, "show", spec)] = text, ""
+    if stream.read(1):
+        return None
+    return results
+
+
+def prefetch_review_objects(repo, policies, modules):
+    """只预取已发现的固定输入。任何批次不可用时，留给原单项命令按需读取和诊断。"""
+    reads = _current_reads()
+    executable = shutil.which("git")
+    if (reads is None or not executable or not os.path.isabs(executable) or _GIT_ROOTS.get(repo) != repo
+            or any(k in os.environ for k in _GIT_DIR_ENV)
+            or any(k in os.environ for k in ("GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS"))
+            or not _supports_objectmode(executable, repo)):
+        return
+    _prefetch_view(repo, reads, ("git",), policies)
+    _prefetch_view(repo, reads, ("git", "--no-replace-objects"), modules)
+
+
+def _prefetch_view(repo, reads, prefix, endpoints):
+    from tempfile import TemporaryFile
+
+    requests = [(ref, path) for ref, paths in endpoints.items() for path in paths]
+    lines = []
+    for index, (ref, path) in enumerate(requests):
+        if not re.fullmatch(_OID, ref) or (path is not None and not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)):
+            return
+        command = f"info {ref}^{{commit}}" if path is None else f"contents {ref}:{path}"
+        lines.append(f"{command} {index}\n")
+    try:
+        with TemporaryFile() as output:
+            proc = run_probe([*prefix, "cat-file", _REVIEW_BATCH], cwd=repo, input="".join(lines).encode(),
+                             stdout=output, stderr=subprocess.PIPE)
+            if proc.returncode or proc.stderr:
+                return
+            output.seek(0)
+            values = _read_review_batch(output, requests, repo, prefix)
+    except OSError:
+        return
+    if values is not None and all(key not in reads or reads[key] == value for key, value in values.items()):
+        reads.update(values)
 
 
 def policy_file(repo, ref, path, *, replace=True, check=True):
@@ -92,10 +180,10 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
              and _GIT_ROOTS.get(repo) == repo)
     executable = shutil.which("git") if fixed else None
     missing = False
+    key = repo, tuple(prefix), spec
+    if fixed and reads is not None and key in reads:
+        return reads[key]
     if executable and os.path.isabs(executable) and _supports_objectmode(executable):
-        key = repo, tuple(prefix), spec
-        if reads is not None and key in reads:
-            return reads[key]
         args = [*prefix, "cat-file", "--batch=%(objectmode) %(objecttype) %(objectsize)"]
         proc = run_probe(args, cwd=repo, input=spec.encode() + b"\n", capture_output=True)
         if proc.returncode:
