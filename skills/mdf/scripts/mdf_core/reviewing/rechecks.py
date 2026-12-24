@@ -32,18 +32,24 @@ def chain_key(pointer):
 
 
 def load_chain(repo, data, pointer, *, archived=False):
+    from .record_publish import read_consistent, recovery_unarchived_chain
     if not pointer:
+        read_consistent(repo, lambda: None)
         return empty_chain(repo, data, None)
     key = chain_key(pointer)
     path = chain_path(repo, data, key)
-    if not path.is_file():
-        return empty_chain(repo, data, key)
-    value = read_json(path)
-    require(value.get('identity') == identity(repo, data) and value.get('root_sha256') == key, 'Recheck 清单身份不符')
-    require(value.get('links_sha256') == digest(value.get('links') or []), 'Recheck 链接摘要不符')
-    if not archived:
-        require(not value.get('archived'), '已归档 Recheck 链不得再消费')
-    return value
+
+    def _read():
+        if not path.is_file():
+            return empty_chain(repo, data, key)
+        value = read_json(path)
+        require(value.get('identity') == identity(repo, data) and value.get('root_sha256') == key, 'Recheck 清单身份不符')
+        require(value.get('links_sha256') == digest(value.get('links') or []), 'Recheck 链接摘要不符')
+        if not archived and not recovery_unarchived_chain(path):
+            require(not value.get('archived'), '已归档 Recheck 链不得再消费')
+        return value
+
+    return read_consistent(repo, _read)
 
 
 def init_chain(repo, data, pointer):

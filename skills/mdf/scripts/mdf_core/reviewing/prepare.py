@@ -219,9 +219,34 @@ def command_review_record(args):
         return _review_record(repo, args)
 
 
+def _record_intent(repo, data, left, head, args):
+    if args.failed or not data or not args.run_dir:
+        return None
+    from .attempt import identity
+    from .local_context import destination
+    try:
+        return dict(
+            repo=str(repo),
+            identity=identity(repo, data),
+            left=left,
+            head=head,
+            initial_base=args.initial_base,
+            run_dir=str(destination(repo, args.run_dir)),
+        )
+    except MDFError:
+        return None
+
+
 def _review_record(repo, args):
+    from .record_publish import is_already_recorded, journal_path, publish_record, reconcile_pending, verify_idempotent_record
+
     data = delivery_of(repo)
     left, head = sha(repo, args.against), sha(repo, args.head)
+    jpath = journal_path(repo)
+    if jpath.exists() or jpath.is_symlink():
+        if reconcile_pending(repo, holding_finish_lock=True, match_intent=_record_intent(repo, data, left, head, args)):
+            emit({"ok": True, "operation": "review-record", "result": {"recorded": True}})
+            return
     clear = clear_commits.load(repo, "code_review")
     recorded, reason = False, None
     if not data:
@@ -236,14 +261,15 @@ def _review_record(repo, args):
         if args.failed:
             from .history import pointer_file
             # 同一 clone 共享 clear，各实例按自己已记录的端点判断旧指针是否失效。
+            current_pointer = instance_pointer(repo, data)
             pointer = pointer_file(repo, data)
-            prior = read_json(pointer)["head"] if pointer.is_file() else None
+            prior = current_pointer["head"] if current_pointer else None
             reason = _review_change_reason(repo, clear, head, config) if clear else "no_clear_commit"
             if prior:
                 prior_change = reason if prior == clear else _review_change_reason(repo, prior, head, config)
                 if not prior_change:
                     from .rechecks import archive_chain
-                    archive_chain(repo, data, instance_pointer(repo, data))
+                    archive_chain(repo, data, current_pointer)
                     pointer.unlink()
             if not reason:
                 if clear_commits.invalidate(repo, "code_review", head, expected=clear):
@@ -252,27 +278,32 @@ def _review_record(repo, args):
                     reason = _record_rejection_reason(repo, head)
         else:
             pointer = instance_pointer(repo, data)
-            base = pointer["head"] if pointer else clear
-            if base and left == base and not rule_changes(repo, base, head, False):
-                allowed = True
+            if args.run_dir and is_already_recorded(repo, data, left=left, head=head, run_dir=args.run_dir,
+                                                    expected_clear=clear, pointer=pointer):
+                recorded = verify_idempotent_record(repo, data, left=left, head=head, initial_base=args.initial_base,
+                                                    run_dir=args.run_dir, pointer=pointer)
             else:
-                normal = left_endpoint(repo, None, data, args.initial_base)
-                if left == normal:
+                base = pointer["head"] if pointer else clear
+                if base and left == base and not rule_changes(repo, base, head, False):
                     allowed = True
-                elif base and left == base:
-                    allowed, reason = False, "rules_changed"
                 else:
-                    allowed, reason = False, "invalid_against"
-            if allowed:
-                from .local_context import coverage_gate
-                reason = coverage_gate(repo, left, head, pointer, args.run_dir)
-            if allowed and not reason:
-                recorded = clear_commits.record(repo, "code_review", head, expected=clear)
-                if not recorded:
-                    reason = _record_rejection_reason(repo, head)
-    if recorded:
-        from .history import record_pointer
-        record_pointer(repo, data, head, args.run_dir)
+                    normal = left_endpoint(repo, None, data, args.initial_base)
+                    if left == normal:
+                        allowed = True
+                    elif base and left == base:
+                        allowed, reason = False, "rules_changed"
+                    else:
+                        allowed, reason = False, "invalid_against"
+                if allowed:
+                    from .local_context import coverage_gate
+                    reason = coverage_gate(repo, left, head, pointer, args.run_dir)
+                if allowed and not reason:
+                    recorded = publish_record(
+                        repo, data, left=left, head=head, initial_base=args.initial_base,
+                        run_dir=args.run_dir, expected_clear=clear, expected_pointer=pointer,
+                    )
+                    if not recorded:
+                        reason = _record_rejection_reason(repo, head)
     result = {"recorded": recorded}
     if reason is not None:
         result["reason"] = reason

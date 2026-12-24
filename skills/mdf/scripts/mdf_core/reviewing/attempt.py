@@ -84,9 +84,9 @@ def freeze_attempt(repo, path, kind, state, data, plan, refs):
         state['superseded'] = freeze(state)
         state['review_bound'] = False
     if not old:
-        from .history import pointer_file
-        pointer = pointer_file(repo, data)
-        state['review_pointer'] = digest(read_json(pointer)) if pointer.is_file() else None
+        from .history import instance_pointer
+        pointer = instance_pointer(repo, data)
+        state['review_pointer'] = digest(pointer) if pointer is not None else None
     state.update(review_snapshot=snap, review_remote=remote_of(state), snapshot_sha256=digest(snap))
     require(read_json(path) == expected and sha(repo, 'HEAD') == head, '合流期间 HEAD 漂移')
     write_json(path, state)

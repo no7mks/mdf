@@ -1,4 +1,6 @@
 """同一 Git clone 的通过节点，各自按两端内容比较。"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import json
 import os
@@ -10,6 +12,16 @@ from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from mdf_core.reviewing.worktree import git, sha
 
 KEYS = ("verify_smoke", "verify_release", "code_review", "fact_audit")
+_COMMIT_HOOKS = ContextVar("clear_commit_hooks", default=None)
+
+
+@contextmanager
+def commit_hooks(*, before_write=None, after_write=None):
+    token = _COMMIT_HOOKS.set((before_write, after_write))
+    try:
+        yield
+    finally:
+        _COMMIT_HOOKS.reset(token)
 
 
 def state_file(repo):
@@ -24,12 +36,22 @@ def _read(path):
     return state if isinstance(state, dict) else {}
 
 
-def load(repo, key):
+def _load_unlocked(repo, key):
     value = _read(state_file(repo)).get(key)
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
         return None
     found = git(repo, "rev-parse", "--verify", "--quiet", f"{value}^{{commit}}", check=False)
     return value if not found.returncode and found.stdout.strip() == value else None
+
+
+def load(repo, key):
+    if key == "code_review":
+        from mdf_core.reviewing.record_publish import read_consistent, recovery_clear_override
+        overridden, value = recovery_clear_override(repo)
+        if overridden:
+            return value
+        return read_consistent(repo, lambda: _load_unlocked(repo, key))
+    return _load_unlocked(repo, key)
 
 
 def changed_paths(repo, left, right=None, *, dirty=False):
@@ -57,6 +79,9 @@ def invalidate(repo, key, head, *, expected):
 
 def _update(repo, key, head, value, expected, items=None):
     """只更新同一个 clean HEAD 的记录，保留并行写入的同类结果。"""
+    if key == "code_review":
+        from mdf_core.reviewing.record_publish import reconcile_pending
+        reconcile_pending(repo)
     if not git_is_clean(repo):
         return False
     path = state_file(repo)
@@ -64,7 +89,7 @@ def _update(repo, key, head, value, expected, items=None):
     lock = os.open(path.parent, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if sha(repo, "HEAD") != head or not git_is_clean(repo) or load(repo, key) != expected:
+        if sha(repo, "HEAD") != head or not git_is_clean(repo) or _load_unlocked(repo, key) != expected:
             return False
         state = _read(path)
         state = {name: state[name] for name in KEYS if name in state}
@@ -74,7 +99,12 @@ def _update(repo, key, head, value, expected, items=None):
             state[key] = value
         if items is not None:
             _write(path.with_name(f"{key}.json"), {"commit": head, "items": items})
+        hooks = _COMMIT_HOOKS.get()
+        if hooks and hooks[0] is not None:
+            hooks[0]()
         _write(path, state)
+        if hooks and hooks[1] is not None:
+            hooks[1]()
     finally:
         os.close(lock)
     return True

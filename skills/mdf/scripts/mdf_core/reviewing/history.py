@@ -36,19 +36,16 @@ def pointer_file(repo, data):
 
 
 def instance_pointer(repo, data):
+    from .record_publish import read_consistent
     path = pointer_file(repo, data)
-    return read_json(path) if path.is_file() else None
+    return read_consistent(repo, lambda: read_json(path) if path.is_file() else None)
 
 
 def record_pointer(repo, data, head, run_dir):
-    from .local_context import destination
+    from .record_publish import build_pointer
     path = pointer_file(repo, data)
-    root = destination(repo, run_dir)
-    checksum, last, record = receipt_digest(root)
-    initial = read_json(root / 'plan.json')
     previous = read_json(path) if path.is_file() else None
-    pointer = dict(**identity(repo, data), head=head, root=str(root), last=str(last), plan_sha256=initial['plan_sha256'],
-                   last_plan_sha256=record['plan_sha256'], receipts_sha256=checksum)
+    pointer = build_pointer(repo, data, head, run_dir)
     write_json(path, pointer)
     from .rechecks import archive_chain, init_chain
     if previous:
