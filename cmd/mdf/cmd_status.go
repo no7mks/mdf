@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -126,11 +127,14 @@ func runStatus(ctx *Context, args []string) error {
 	}
 
 	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
+	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
 	proj := scope.Project(scope.ProjectInput{
 		RepoRoot:         repo.Root,
 		Config:           eff.Repo,
 		BaseConfigBytes:  baseCfgBytes,
 		BaseConfigExists: baseCfgExists,
+		HeadConfigBytes:  headCfgBytes,
+		HeadConfigExists: headCfgExists,
 		Probe:            probeRes,
 	})
 
@@ -241,9 +245,25 @@ func buildStatusHint(userCfg config.UserConfig, cand scope.CandidateScope) *disp
 		}
 	}
 	if !cand.Fact.EmptyScope {
+		seen := make(map[string]struct{})
+		for _, list := range [][]string{
+			cand.Fact.ChangedFactDocs,
+			cand.Fact.ChangedContracts,
+			cand.Fact.ChangedReviewRules,
+			cand.Fact.ChangedBehaviorSources,
+		} {
+			for _, p := range list {
+				seen[p] = struct{}{}
+			}
+		}
+		factScope := make([]string, 0, len(seen))
+		for p := range seen {
+			factScope = append(factScope, p)
+		}
+		sort.Strings(factScope)
 		return &dispatch.Hint{
 			Role:     "fact_audit",
-			Scope:    cand.Fact.ChangedFactDocs,
+			Scope:    factScope,
 			ReadOnly: true,
 			Agents:   mapAgentPrefs(userCfg.Stages["fact_audit"]),
 		}

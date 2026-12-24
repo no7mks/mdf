@@ -40,7 +40,10 @@ func InspectThinEntry(repoRoot string) (ThinEntryState, error) {
 	psPath := filepath.Join(repoRoot, ".agents", "skills", "mdf", "boot.ps1")
 	if data, err := os.ReadFile(psPath); err == nil {
 		st.BootPs1Present = true
-		st.BootPs1Version, st.BootPs1Checksums = extractPowerShellPin(string(data))
+		st.BootPs1Version, st.BootPs1Checksums = extractPinFromScript(string(data),
+			[]string{"$MdfVersion", "$MDF_VERSION"},
+			[]string{"$MdfChecksumsSha256", "$MDF_CHECKSUMS_SHA256"},
+		)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ThinEntryState{}, errcode.Wrap(errcode.ErrInternal, "read boot.ps1", err)
 	}
@@ -49,33 +52,21 @@ func InspectThinEntry(repoRoot string) (ThinEntryState, error) {
 }
 
 func extractShellPin(content string) (version, checksums string) {
-	for _, raw := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if v, ok := parseAssignValue(line, "MDF_VERSION"); ok {
-			version = v
-		}
-		if v, ok := parseAssignValue(line, "MDF_CHECKSUMS_SHA256"); ok {
-			checksums = v
-		}
-	}
-	return version, checksums
+	return extractPinFromScript(content, []string{"MDF_VERSION"}, []string{"MDF_CHECKSUMS_SHA256"})
 }
 
-func extractPowerShellPin(content string) (version, checksums string) {
+func extractPinFromScript(content string, verKeys, sumKeys []string) (version, checksums string) {
 	for _, raw := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		for _, key := range []string{"$MdfVersion", "$MDF_VERSION"} {
+		for _, key := range verKeys {
 			if v, ok := parseAssignValue(line, key); ok {
 				version = v
 			}
 		}
-		for _, key := range []string{"$MdfChecksumsSha256", "$MDF_CHECKSUMS_SHA256"} {
+		for _, key := range sumKeys {
 			if v, ok := parseAssignValue(line, key); ok {
 				checksums = v
 			}

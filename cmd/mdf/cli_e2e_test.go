@@ -35,16 +35,35 @@ func runCLI(t *testing.T, bin, dir string, args ...string) (int, string, string)
 	return runCLIWithEnv(t, bin, dir, nil, args...)
 }
 
+func mergeEnv(base []string, overrides ...string) []string {
+	keys := make(map[string]struct{}, len(overrides))
+	for _, kv := range overrides {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			keys[kv[:eq]] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			if _, drop := keys[kv[:eq]]; drop {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return append(out, overrides...)
+}
+
 func runCLIWithEnv(t *testing.T, bin, dir string, extraEnv []string, args ...string) (int, string, string) {
 	t.Helper()
 	isoCfg := filepath.Join(t.TempDir(), "user-cfg")
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	env := append(os.Environ(),
+	env := mergeEnv(os.Environ(),
 		"MDF_CONFIG_HOME="+isoCfg,
 		"XDG_CONFIG_HOME="+isoCfg,
 	)
-	cmd.Env = append(env, extraEnv...)
+	cmd.Env = mergeEnv(env, extraEnv...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

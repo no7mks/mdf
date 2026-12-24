@@ -154,78 +154,56 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 	cfg.Present = true
 	factRootsSet := false
 
+	strFields := map[string]*string{
+		"mdf_version":          &cfg.MDFVersion,
+		"mdf_checksums_sha256": &cfg.MDFChecksumsSHA256,
+		"trunk":                &cfg.Trunk,
+		"merge_mode":           &cfg.MergeMode,
+	}
+	pathListFields := map[string]*[]string{
+		"source_roots":       &cfg.SourceRoots,
+		"fact_roots":         &cfg.FactRoots,
+		"contracts":          &cfg.Contracts,
+		"review_rules":       &cfg.ReviewRules,
+		"disposable_ignored": &cfg.DisposableIgnored,
+	}
+
 	for _, k := range root.keys {
 		v := root.fields[k]
+		if dst, ok := strFields[k]; ok {
+			s, err := yamlAsString(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			if k == "trunk" && (s == "" || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\r\n")) {
+				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: invalid trunk branch %q", v.line, s))
+			}
+			if k == "merge_mode" && s != "pr" && s != "local" {
+				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: merge_mode must be 'pr' or 'local', got %q", v.line, s))
+			}
+			*dst = s
+			continue
+		}
+		if dst, ok := pathListFields[k]; ok {
+			list, err := parseRepoPathList(v, k)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			*dst = list
+			if k == "fact_roots" {
+				factRootsSet = true
+			}
+			continue
+		}
 		switch k {
 		case "harness", "model", "effort", "stages", "interaction":
 			return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in Repo-Scope config", v.line, k))
-		case "mdf_version":
-			s, err := yamlAsString(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.MDFVersion = s
-		case "mdf_checksums_sha256":
-			s, err := yamlAsString(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.MDFChecksumsSHA256 = s
-		case "trunk":
-			s, err := yamlAsString(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			if s == "" || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " \t\r\n") {
-				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: invalid trunk branch %q", v.line, s))
-			}
-			cfg.Trunk = s
-		case "merge_mode":
-			s, err := yamlAsString(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			if s != "pr" && s != "local" {
-				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: merge_mode must be 'pr' or 'local', got %q", v.line, s))
-			}
-			cfg.MergeMode = s
-		case "source_roots":
-			list, err := parseRepoPathList(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.SourceRoots = list
-		case "fact_roots":
-			list, err := parseRepoPathList(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.FactRoots = list
-			factRootsSet = true
-		case "contracts":
-			list, err := parseRepoPathList(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.Contracts = list
 		case "trust_boundaries":
 			list, err := yamlAsStringSlice(v, k)
 			if err != nil {
 				return RepoConfig{}, err
 			}
 			cfg.TrustBoundaries = list
-		case "review_rules":
-			list, err := parseRepoPathList(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.ReviewRules = list
-		case "disposable_ignored":
-			list, err := parseRepoPathList(v, k)
-			if err != nil {
-				return RepoConfig{}, err
-			}
-			cfg.DisposableIgnored = list
 		case "review_policy":
 			rp, err := parseReviewPolicy(v)
 			if err != nil {
@@ -311,51 +289,44 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must be a mapping", mv.line, modName))
 		}
 		var mc ModuleConfig
+		modStrFields := map[string]*string{
+			"path":         &mc.Path,
+			"test_cmd":     &mc.TestCmd,
+			"lint_cmd":     &mc.LintCmd,
+			"coverage_cmd": &mc.CoverageCmd,
+		}
 		for _, k := range mv.keys {
 			v := mv.fields[k]
+			fieldPath := "modules." + modName + "." + k
+			if dst, ok := modStrFields[k]; ok {
+				s, err := yamlAsString(v, fieldPath)
+				if err != nil {
+					return nil, err
+				}
+				if k == "path" {
+					s, err = NormalizeRepoPath(s)
+					if err != nil {
+						return nil, err
+					}
+				}
+				*dst = s
+				continue
+			}
 			switch k {
 			case "harness", "model", "effort":
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in module %q", v.line, k, modName))
-			case "path":
-				s, err := yamlAsString(v, "modules."+modName+".path")
-				if err != nil {
-					return nil, err
-				}
-				norm, err := NormalizeRepoPath(s)
-				if err != nil {
-					return nil, err
-				}
-				mc.Path = norm
 			case "depends_on":
-				list, err := yamlAsStringSlice(v, "modules."+modName+".depends_on")
+				list, err := yamlAsStringSlice(v, fieldPath)
 				if err != nil {
 					return nil, err
 				}
 				mc.DependsOn = list
 			case "extra_inputs":
-				list, err := parseRepoPathList(v, "modules."+modName+".extra_inputs")
+				list, err := parseRepoPathList(v, fieldPath)
 				if err != nil {
 					return nil, err
 				}
 				mc.ExtraInputs = list
-			case "test_cmd":
-				s, err := yamlAsString(v, "modules."+modName+".test_cmd")
-				if err != nil {
-					return nil, err
-				}
-				mc.TestCmd = s
-			case "lint_cmd":
-				s, err := yamlAsString(v, "modules."+modName+".lint_cmd")
-				if err != nil {
-					return nil, err
-				}
-				mc.LintCmd = s
-			case "coverage_cmd":
-				s, err := yamlAsString(v, "modules."+modName+".coverage_cmd")
-				if err != nil {
-					return nil, err
-				}
-				mc.CoverageCmd = s
 			case "docs":
 				if v.kind == yamlScalar {
 					if v.scalar != "none" {
@@ -363,14 +334,14 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 					}
 					mc.DocsNone = true
 				} else {
-					list, err := parseRepoPathList(v, "modules."+modName+".docs")
+					list, err := parseRepoPathList(v, fieldPath)
 					if err != nil {
 						return nil, err
 					}
 					mc.Docs = list
 				}
 			case "parallel":
-				b, err := yamlAsBool(v, "modules."+modName+".parallel")
+				b, err := yamlAsBool(v, fieldPath)
 				if err != nil {
 					return nil, err
 				}
@@ -538,30 +509,22 @@ func parseUserStages(n *yamlNode) (map[string][]AgentPref, error) {
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stage %q entry must be a mapping", item.line, stage))
 			}
 			var pref AgentPref
+			prefFields := map[string]*string{
+				"harness": &pref.Harness,
+				"model":   &pref.Model,
+				"effort":  &pref.Effort,
+			}
 			for _, pk := range item.keys {
 				pv := item.fields[pk]
-				switch pk {
-				case "harness":
-					s, err := yamlAsString(pv, "stages."+stage+".harness")
-					if err != nil {
-						return nil, err
-					}
-					pref.Harness = s
-				case "model":
-					s, err := yamlAsString(pv, "stages."+stage+".model")
-					if err != nil {
-						return nil, err
-					}
-					pref.Model = s
-				case "effort":
-					s, err := yamlAsString(pv, "stages."+stage+".effort")
-					if err != nil {
-						return nil, err
-					}
-					pref.Effort = s
-				default:
+				dst, ok := prefFields[pk]
+				if !ok {
 					return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown agent pref key %q in stage %q", pv.line, pk, stage))
 				}
+				s, err := yamlAsString(pv, "stages."+stage+"."+pk)
+				if err != nil {
+					return nil, err
+				}
+				*dst = s
 			}
 			if pref.Harness == "" || pref.Model == "" {
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: stage %q agent preference requires non-empty harness and model", item.line, stage))
@@ -578,27 +541,24 @@ func parseInteractionPrefs(n *yamlNode) (InteractionPrefs, error) {
 		return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: interaction must be a mapping", n.line))
 	}
 	var p InteractionPrefs
+	interFields := map[string]*string{
+		"language":     &p.Language,
+		"confirm_mode": &p.ConfirmMode,
+	}
 	for _, k := range n.keys {
 		v := n.fields[k]
-		switch k {
-		case "language":
-			s, err := yamlAsString(v, "interaction.language")
-			if err != nil {
-				return InteractionPrefs{}, err
-			}
-			p.Language = s
-		case "confirm_mode":
-			s, err := yamlAsString(v, "interaction.confirm_mode")
-			if err != nil {
-				return InteractionPrefs{}, err
-			}
-			if s != "ask" && s != "yolo" {
-				return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: interaction.confirm_mode must be 'ask' or 'yolo', got %q", v.line, s))
-			}
-			p.ConfirmMode = s
-		default:
+		dst, ok := interFields[k]
+		if !ok {
 			return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown interaction key %q", v.line, k))
 		}
+		s, err := yamlAsString(v, "interaction."+k)
+		if err != nil {
+			return InteractionPrefs{}, err
+		}
+		if k == "confirm_mode" && s != "ask" && s != "yolo" {
+			return InteractionPrefs{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: interaction.confirm_mode must be 'ask' or 'yolo', got %q", v.line, s))
+		}
+		*dst = s
 	}
 	return p, nil
 }

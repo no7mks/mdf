@@ -17,8 +17,28 @@ var (
 	pathLocks   = make(map[string]*sync.Mutex)
 )
 
-func lockForPath(absPath string) *sync.Mutex {
+func canonicalizePath(absPath string) string {
 	clean := filepath.Clean(absPath)
+	cur := clean
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func lockForPath(absPath string) *sync.Mutex {
+	clean := canonicalizePath(absPath)
 	pathLocksMu.Lock()
 	defer pathLocksMu.Unlock()
 	mu, ok := pathLocks[clean]
@@ -175,19 +195,19 @@ func (s *Store) UpdateSection(section string, fn func(existing json.RawMessage, 
 
 	next, err := fn(existingCopy, existed)
 	if err != nil {
-		return rebuilt, err
+		return false, err
 	}
 	if len(next) == 0 {
 		delete(sections, section)
 	} else {
 		if !json.Valid(next) {
-			return rebuilt, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("section %q update produced invalid JSON", section))
+			return false, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("section %q update produced invalid JSON", section))
 		}
 		sections[section] = append(json.RawMessage(nil), next...)
 	}
 
 	if err := s.writeAllLocked(sections); err != nil {
-		return rebuilt, err
+		return false, err
 	}
 	return rebuilt, nil
 }

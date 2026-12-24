@@ -109,6 +109,86 @@ func TestStoreCorruptedJSONRebuildsSafely(t *testing.T) {
 	if err != nil || !exists || corrupted || compactJSON(t, raw) != `{"round":1}` {
 		t.Fatalf("ReadSection(after rebuild) = (%s, %v, %v, %v)", raw, exists, corrupted, err)
 	}
+
+	// S3: On corrupted file, failed callback / invalid JSON / write error must return rebuilt=false.
+	if err := os.WriteFile(st.Path(), []byte("{broken again"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if reb, cbErr := st.UpdateSection("review", func(json.RawMessage, bool) (json.RawMessage, error) {
+		return nil, errors.New("abort")
+	}); reb || cbErr == nil {
+		t.Fatalf("expected rebuilt=false on callback error, got (%v, %v)", reb, cbErr)
+	}
+	if reb, invErr := st.UpdateSection("review", func(json.RawMessage, bool) (json.RawMessage, error) {
+		return json.RawMessage(`{bad`), nil
+	}); reb || invErr == nil {
+		t.Fatalf("expected rebuilt=false on invalid JSON, got (%v, %v)", reb, invErr)
+	}
+}
+
+func TestStoreSymlinkAliasConcurrencyAndMkdirError(t *testing.T) {
+	// S3: Symlink path alias must resolve to the same mutex and serialize concurrent increments.
+	realDir := t.TempDir()
+	linkDir := filepath.Join(t.TempDir(), "common-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	sReal, err := store.Open(realDir, "alias-slug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sLink, err := store.Open(linkDir, "alias-slug")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 40)
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		inc := func(s *store.Store) {
+			defer wg.Done()
+			_, uErr := s.UpdateSection("n", func(existing json.RawMessage, existed bool) (json.RawMessage, error) {
+				var v int
+				if existed {
+					if err := json.Unmarshal(existing, &v); err != nil {
+						return nil, err
+					}
+				}
+				return json.Marshal(v + 1)
+			})
+			if uErr != nil {
+				errCh <- uErr
+			}
+		}
+		go inc(sReal)
+		go inc(sLink)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("symlink concurrent error: %v", e)
+	}
+	raw, ok, cor, err := sReal.ReadSection("n")
+	if err != nil || !ok || cor || compactJSON(t, raw) != "40" {
+		t.Fatalf("symlink alias counter = (%s, ok=%v, cor=%v, err=%v), want 40", raw, ok, cor, err)
+	}
+
+	// Non-directory "mdf" file causes StatSlug and UpdateSection MkdirAll to return ERR_INTERNAL.
+	blocked := t.TempDir()
+	if err := os.WriteFile(filepath.Join(blocked, "mdf"), []byte("not a dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = store.StatSlug(blocked, "x")
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	sBlocked, err := store.Open(blocked, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = sBlocked.UpdateSection("v", func(json.RawMessage, bool) (json.RawMessage, error) {
+		return json.RawMessage(`{"ok":true}`), nil
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
 }
 
 func TestStoreNegativePairedAndNoSideEffects(t *testing.T) {

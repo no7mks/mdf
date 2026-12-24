@@ -86,48 +86,68 @@ func parseYAML(data []byte) (*yamlNode, error) {
 	return node, nil
 }
 
+type yamlQuoteState struct {
+	inSingle bool
+	inDouble bool
+	escaped  bool
+}
+
+func (q *yamlQuoteState) open() bool {
+	return q.inSingle || q.inDouble
+}
+
+func (q *yamlQuoteState) step(s string, i int) (inQuote bool, skipNext bool) {
+	ch := s[i]
+	if q.inDouble {
+		if q.escaped {
+			q.escaped = false
+			return true, false
+		}
+		if ch == '\\' {
+			q.escaped = true
+			return true, false
+		}
+		if ch == '"' {
+			q.inDouble = false
+		}
+		return true, false
+	}
+	if q.inSingle {
+		if ch == '\'' {
+			if i+1 < len(s) && s[i+1] == '\'' {
+				return true, true
+			}
+			q.inSingle = false
+		}
+		return true, false
+	}
+	switch ch {
+	case '"':
+		q.inDouble = true
+		return true, false
+	case '\'':
+		q.inSingle = true
+		return true, false
+	}
+	return false, false
+}
+
 func stripYAMLComment(s string, lineNum int) (string, error) {
-	inSingle := false
-	inDouble := false
-	escaped := false
+	var qs yamlQuoteState
 	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
+		inQ, skip := qs.step(s, i)
+		if skip {
+			i++
 			continue
 		}
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
+		if inQ {
 			continue
 		}
-		switch ch {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case '#':
-			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
-				return s[:i], nil
-			}
+		if s[i] == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+			return s[:i], nil
 		}
 	}
-	if inSingle || inDouble {
+	if qs.open() {
 		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: unclosed quote", lineNum))
 	}
 	return s, nil
@@ -169,31 +189,31 @@ func parseYAMLMap(lines []yamlLine, idx, indent int) (*yamlNode, int, error) {
 		}
 		idx++
 
-		var valNode *yamlNode
-		if valText == "" {
-			if idx < len(lines) && lines[idx].indent > indent {
-				childIndent := lines[idx].indent
-				if childIndent != indent+2 {
-					return nil, idx, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: expected indentation %d, got %d", lines[idx].num, indent+2, childIndent))
-				}
-				valNode, idx, err = parseYAMLBlock(lines, idx, childIndent)
-				if err != nil {
-					return nil, idx, err
-				}
-			} else {
-				valNode = &yamlNode{kind: yamlScalar, line: ln.num, scalar: ""}
-			}
-		} else {
-			valNode, err = parseYAMLInlineValue(valText, ln.num)
-			if err != nil {
-				return nil, idx, err
-			}
+		valNode, nextIdx, err := parseYAMLMapValue(lines, idx, indent, ln.num, valText)
+		if err != nil {
+			return nil, idx, err
 		}
+		idx = nextIdx
 
 		node.keys = append(node.keys, key)
 		node.fields[key] = valNode
 	}
 	return node, idx, nil
+}
+
+func parseYAMLMapValue(lines []yamlLine, idx, mapIndent, lineNum int, valText string) (*yamlNode, int, error) {
+	if valText != "" {
+		v, err := parseYAMLInlineValue(valText, lineNum)
+		return v, idx, err
+	}
+	if idx < len(lines) && lines[idx].indent > mapIndent {
+		childIndent := lines[idx].indent
+		if childIndent != mapIndent+2 {
+			return nil, idx, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: expected indentation %d, got %d", lines[idx].num, mapIndent+2, childIndent))
+		}
+		return parseYAMLBlock(lines, idx, childIndent)
+	}
+	return &yamlNode{kind: yamlScalar, line: lineNum, scalar: ""}, idx, nil
 }
 
 func parseYAMLSeq(lines []yamlLine, idx, indent int) (*yamlNode, int, error) {
@@ -268,21 +288,9 @@ func parseYAMLSeqInlineMap(lines []yamlLine, idx, mapIndent, firstLineNum int, f
 		line:   firstLineNum,
 		fields: make(map[string]*yamlNode),
 	}
-	var firstVal *yamlNode
-	if valText == "" {
-		if idx < len(lines) && lines[idx].indent > mapIndent {
-			firstVal, idx, err = parseYAMLBlock(lines, idx, lines[idx].indent)
-			if err != nil {
-				return nil, idx, err
-			}
-		} else {
-			firstVal = &yamlNode{kind: yamlScalar, line: firstLineNum, scalar: ""}
-		}
-	} else {
-		firstVal, err = parseYAMLInlineValue(valText, firstLineNum)
-		if err != nil {
-			return nil, idx, err
-		}
+	firstVal, idx, err := parseYAMLMapValue(lines, idx, mapIndent, firstLineNum, valText)
+	if err != nil {
+		return nil, idx, err
 	}
 	m.keys = append(m.keys, key)
 	m.fields[key] = firstVal
@@ -304,61 +312,30 @@ func parseYAMLSeqInlineMap(lines []yamlLine, idx, mapIndent, firstLineNum int, f
 	return m, idx, nil
 }
 
+func findYAMLColon(s string) int {
+	var qs yamlQuoteState
+	for i := 0; i < len(s); i++ {
+		inQ, skip := qs.step(s, i)
+		if skip {
+			i++
+			continue
+		}
+		if !inQ && s[i] == ':' && (i == len(s)-1 || s[i+1] == ' ') {
+			return i
+		}
+	}
+	return -1
+}
+
 func hasYAMLKeyValue(s string) bool {
-	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") || strings.HasPrefix(s, "\"") || strings.HasPrefix(s, "'") {
+	if strings.HasPrefix(s, "[") || strings.HasPrefix(s, "{") {
 		return false
 	}
-	colon := strings.IndexByte(s, ':')
-	if colon <= 0 {
-		return false
-	}
-	return colon == len(s)-1 || s[colon+1] == ' '
+	return findYAMLColon(s) > 0
 }
 
 func splitYAMLKeyValue(s string, lineNum int) (string, string, error) {
-	colon := -1
-	inSingle := false
-	inDouble := false
-	escaped := false
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
-		case ':':
-			if i == len(s)-1 || s[i+1] == ' ' {
-				colon = i
-				goto found
-			}
-		}
-	}
-found:
+	colon := findYAMLColon(s)
 	if colon <= 0 {
 		return "", "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: expected 'key: value' mapping entry", lineNum))
 	}
@@ -370,8 +347,7 @@ found:
 	if key == "" {
 		return "", "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: empty mapping key", lineNum))
 	}
-	valText := strings.TrimSpace(s[colon+1:])
-	return key, valText, nil
+	return key, strings.TrimSpace(s[colon+1:]), nil
 }
 
 func parseYAMLInlineValue(s string, lineNum int) (*yamlNode, error) {
@@ -410,40 +386,17 @@ func parseYAMLInlineArray(s string, lineNum int) (*yamlNode, error) {
 
 	var parts []string
 	start := 0
-	inSingle := false
-	inDouble := false
-	escaped := false
+	var qs yamlQuoteState
 	for i := 0; i < len(inner); i++ {
-		ch := inner[i]
-		if inDouble {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inDouble = false
-			}
+		inQ, skip := qs.step(inner, i)
+		if skip {
+			i++
 			continue
 		}
-		if inSingle {
-			if ch == '\'' {
-				if i+1 < len(inner) && inner[i+1] == '\'' {
-					i++
-					continue
-				}
-				inSingle = false
-			}
+		if inQ {
 			continue
 		}
-		switch ch {
-		case '"':
-			inDouble = true
-		case '\'':
-			inSingle = true
+		switch inner[i] {
 		case '[', ']':
 			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: nested inline arrays are not supported", lineNum))
 		case ',':
@@ -451,7 +404,7 @@ func parseYAMLInlineArray(s string, lineNum int) (*yamlNode, error) {
 			start = i + 1
 		}
 	}
-	if inSingle || inDouble {
+	if qs.open() {
 		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("yaml line %d: unclosed quote in inline array", lineNum))
 	}
 	parts = append(parts, strings.TrimSpace(inner[start:]))

@@ -481,3 +481,65 @@ func TestConfigAdditionalValidationAndYAMLBranches(t *testing.T) {
 	_, err = LoadUserConfig()
 	testutil.AssertErrCode(t, err, errcode.ErrInternal)
 }
+
+func TestParseYAMLQuotedKeysAndInlineMapIndent(t *testing.T) {
+	// S2 regression: sequence inline maps with quoted keys and strict mapIndent+2 validation.
+	userYAML := "stages:\n  code_review:\n    - \"harness\": codex\n      model: gpt-5\n    - 'harness': claude\n      model: opus\n"
+	uc, err := ParseUserConfigBytes([]byte(userYAML))
+	if err != nil {
+		t.Fatalf("ParseUserConfigBytes with quoted inline map keys failed: %v", err)
+	}
+	if len(uc.Stages["code_review"]) != 2 || uc.Stages["code_review"][0].Harness != "codex" || uc.Stages["code_review"][1].Harness != "claude" {
+		t.Fatalf("unexpected parsed prefs: %+v", uc.Stages["code_review"])
+	}
+
+	// Quoted scalar containing ': ' inside a sequence must remain a scalar, not a mapping.
+	repoYAML := "trust_boundaries:\n  - \"http: boundary\"\n  - 'single: boundary'\n"
+	rc, err := ParseRepoConfigBytes([]byte(repoYAML))
+	if err != nil {
+		t.Fatalf("ParseRepoConfigBytes with quoted colon scalar failed: %v", err)
+	}
+	if len(rc.TrustBoundaries) != 2 || rc.TrustBoundaries[0] != "http: boundary" || rc.TrustBoundaries[1] != "single: boundary" {
+		t.Fatalf("unexpected trust_boundaries: %+v", rc.TrustBoundaries)
+	}
+
+	// Sequence inline map with over-indented nested block (jump 4 spaces instead of +2) must fail.
+	badIndent := "stages:\n  code_review:\n    - harness:\n          bad: 1\n"
+	_, err = ParseUserConfigBytes([]byte(badIndent))
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+
+	// Diamond DAG (revisiting done node) passes, and non-root cycle (a -> b -> c -> b) fails with ERR_CONFIG_INVALID.
+	diamondYAML := "modules:\n  a:\n    path: a\n    depends_on: [b, c]\n  b:\n    path: b\n    depends_on: [d]\n  c:\n    path: c\n    depends_on: [d]\n  d:\n    path: d\n"
+	if _, err := ParseRepoConfigBytes([]byte(diamondYAML)); err != nil {
+		t.Fatalf("diamond DAG should succeed: %v", err)
+	}
+	nonRootCycle := "modules:\n  a:\n    path: a\n    depends_on: [b]\n  b:\n    path: b\n    depends_on: [c]\n  c:\n    path: c\n    depends_on: [b]\n"
+	_, err = ParseRepoConfigBytes([]byte(nonRootCycle))
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+
+	// Windows empty APPDATA falls back to home dir; LoadEffective propagates repo/thin/pin/user errors.
+	if got := resolveUserConfigPath("windows", func(string) string { return "" }, func() (string, error) { return "/h", nil }); got != filepath.Join("/h", ".config", "mdf", "config.yaml") {
+		t.Errorf("windows empty APPDATA fallback = %q", got)
+	}
+	errRepo := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(errRepo, ".mdf"), 0o755)
+	_ = os.WriteFile(filepath.Join(errRepo, ".mdf", "config.yaml"), []byte("bad_key: 1\n"), 0o644)
+	_, err = LoadEffective(errRepo, Overrides{})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+
+	_ = os.WriteFile(filepath.Join(errRepo, ".mdf", "config.yaml"), []byte("mdf_version: v4.0.0\n"), 0o644)
+	_, err = LoadEffective(errRepo, Overrides{})
+	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+
+	_ = os.WriteFile(filepath.Join(errRepo, ".mdf", "config.yaml"), []byte("trunk: v4\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(errRepo, ".agents", "skills", "mdf", "boot.sh"), 0o755)
+	_, err = LoadEffective(errRepo, Overrides{})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	_ = os.RemoveAll(filepath.Join(errRepo, ".agents"))
+
+	badUser := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badUser, "config.yaml"), []byte("trunk: v4\n"), 0o644)
+	t.Setenv("MDF_CONFIG_HOME", badUser)
+	_, err = LoadEffective(errRepo, Overrides{})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+}

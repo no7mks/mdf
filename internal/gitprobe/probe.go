@@ -43,32 +43,38 @@ type GitRunner interface {
 // ExecGitRunner invokes git via standard PATH lookup (exec.LookPath("git")).
 type ExecGitRunner struct {
 	gitBin string
-}
-
-func (r ExecGitRunner) resolveGit() (string, error) {
-	if r.gitBin != "" {
-		return r.gitBin, nil
-	}
-	gitBin, err := exec.LookPath("git")
-	if err != nil {
-		return "", errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
-	}
-	return gitBin, nil
+	env    []string
 }
 
 func gitEnv() []string {
 	return append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 }
 
-// Run executes git with optional stdin bytes and captures stdout/stderr.
-func (r ExecGitRunner) Run(dir string, stdin []byte, args ...string) (GitResult, error) {
-	gitBin, err := r.resolveGit()
-	if err != nil {
-		return GitResult{}, err
+func (r ExecGitRunner) prepareCmd(dir string, args []string) (*exec.Cmd, error) {
+	gitBin := r.gitBin
+	if gitBin == "" {
+		var err error
+		gitBin, err = exec.LookPath("git")
+		if err != nil {
+			return nil, errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
+		}
 	}
 	cmd := exec.Command(gitBin, args...)
 	cmd.Dir = dir
-	cmd.Env = gitEnv()
+	if len(r.env) > 0 {
+		cmd.Env = r.env
+	} else {
+		cmd.Env = gitEnv()
+	}
+	return cmd, nil
+}
+
+// Run executes git with optional stdin bytes and captures stdout/stderr.
+func (r ExecGitRunner) Run(dir string, stdin []byte, args ...string) (GitResult, error) {
+	cmd, err := r.prepareCmd(dir, args)
+	if err != nil {
+		return GitResult{}, err
+	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -88,13 +94,10 @@ func (r ExecGitRunner) Run(dir string, stdin []byte, args ...string) (GitResult,
 
 // RunStream launches git and streams stdout directly into parse while the subprocess runs.
 func (r ExecGitRunner) RunStream(dir string, args []string, parse func(r io.Reader) error) (int, []byte, error) {
-	gitBin, err := r.resolveGit()
+	cmd, err := r.prepareCmd(dir, args)
 	if err != nil {
 		return -1, nil, err
 	}
-	cmd := exec.Command(gitBin, args...)
-	cmd.Dir = dir
-	cmd.Env = gitEnv()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return -1, nil, errcode.Wrap(errcode.ErrInternal, "open git stdout pipe", err)
@@ -153,7 +156,7 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 		if err != nil {
 			return ProbeResult{}, errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
 		}
-		runner = ExecGitRunner{gitBin: gitBin}
+		runner = ExecGitRunner{gitBin: gitBin, env: gitEnv()}
 	}
 	target := opts.TargetRef
 	if target == "" {
@@ -450,6 +453,7 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 	// Wave 2 Slot ① (only when multi-base) or O(|diff|) delta overlay B construction.
 	var bBase *map[string]TreeEntry
 	var bOverlay map[string]treeDelta
+	var diffPaths map[string]struct{}
 	switch {
 	case res.BaseOID == "":
 		// Empty B tree.
@@ -477,7 +481,9 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 		for k, v := range hOverlay {
 			bOverlay[k] = v
 		}
+		diffPaths = make(map[string]struct{}, len(diffRecs))
 		for _, d := range diffRecs {
+			diffPaths[d.Path] = struct{}{}
 			if d.MB == "000000" {
 				bOverlay[d.Path] = treeDelta{present: false}
 			} else {
@@ -510,15 +516,15 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 	}
 	var historyReqs []historyReq
 	for _, p := range opts.HistoryPaths {
+		wEntry, wOK := wView.Get(p)
+		hEntry, hOK := hView.Get(p)
 		if bEntry, ok := bView.Get(p); ok && bEntry.OID != "" {
-			wEntry, wOK := wView.Get(p)
-			if !wOK || wEntry.OID != bEntry.OID {
+			if !wOK || wEntry.OID != bEntry.OID || !hOK || hEntry.OID != bEntry.OID {
 				addQuery(bEntry.OID)
 				historyReqs = append(historyReqs, historyReq{key: "B:" + p, query: bEntry.OID})
 			}
 		}
-		if hEntry, ok := hView.Get(p); ok && hEntry.OID != "" {
-			wEntry, wOK := wView.Get(p)
+		if hOK && hEntry.OID != "" {
 			if !wOK || wEntry.OID != hEntry.OID {
 				addQuery(hEntry.OID)
 				historyReqs = append(historyReqs, historyReq{key: "H:" + p, query: hEntry.OID})
@@ -546,11 +552,10 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 		for _, p := range ambiguousEmptyDeletes {
 			if item, ok := items["HEAD:"+p]; ok && item.Missing {
 				hOverlay[p] = treeDelta{present: false}
-				if res.BaseOID != "" && res.BaseOID == res.HeadOID {
-					if bOverlay == nil {
-						bOverlay = make(map[string]treeDelta)
+				if !needMultiBaseLsTree && res.BaseOID != "" {
+					if _, inDiff := diffPaths[p]; res.BaseOID == res.HeadOID || !inDiff {
+						bOverlay[p] = treeDelta{present: false}
 					}
-					bOverlay[p] = treeDelta{present: false}
 				}
 			}
 		}

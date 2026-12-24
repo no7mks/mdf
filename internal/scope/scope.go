@@ -198,6 +198,8 @@ type ProjectInput struct {
 	Config           config.RepoConfig
 	BaseConfigBytes  []byte
 	BaseConfigExists bool
+	HeadConfigBytes  []byte
+	HeadConfigExists bool
 	Probe            gitprobe.ProbeResult
 }
 
@@ -212,9 +214,21 @@ type Projection struct {
 	Head                 CandidateScope `json:"head"`
 }
 
+type resolvedConfig struct {
+	cfg       config.RepoConfig
+	valid     bool
+	corrupted bool
+}
+
 // Project computes the full multi-domain hard-isolated projections for W and H.
 func Project(in ProjectInput) Projection {
-	pinOnly, baseCfg, baseValid, baseCorrupted := analyzeBaseConfig(in.BaseConfigBytes, in.BaseConfigExists, in.Config, in.Probe)
+	base := resolveBaseConfig(in.BaseConfigBytes, in.BaseConfigExists, in.Config, in.Probe)
+	work := resolvedConfig{cfg: in.Config, valid: true}
+	head := resolveHeadConfig(in.HeadConfigBytes, in.HeadConfigExists, in.Config, base, in.Probe)
+
+	wPinOnly := isPinOnlyChange(base, work, in.Probe.B, in.Probe.W)
+	hPinOnly := isPinOnlyChange(base, head, in.Probe.B, in.Probe.H)
+
 	hwDiffs := gitprobe.DiffTree(in.Probe.H, in.Probe.W)
 	diverged := make([]string, 0, len(hwDiffs))
 	for _, d := range hwDiffs {
@@ -225,30 +239,76 @@ func Project(in ProjectInput) Projection {
 		BranchKind:           ClassifyBranch(in.Probe.Branch, in.Probe.Detached, in.Probe.Unborn, in.RepoRoot, in.Config),
 		HeadMatchesWorktree:  len(hwDiffs) == 0,
 		WorktreeDivergedPath: diverged,
-		PinOnlyConfigChange:  pinOnly,
-		BaseConfigCorrupted:  baseCorrupted,
-		Worktree:             projectCandidate(in.Config, baseCfg, baseValid, pinOnly, in.Probe.B, in.Probe.W),
-		Head:                 projectCandidate(in.Config, baseCfg, baseValid, pinOnly, in.Probe.B, in.Probe.H),
+		PinOnlyConfigChange:  wPinOnly,
+		BaseConfigCorrupted:  base.corrupted,
+		Worktree:             projectCandidate(work, base, wPinOnly, in.Probe.B, in.Probe.W),
+		Head:                 projectCandidate(head, base, hPinOnly, in.Probe.B, in.Probe.H),
 	}
 }
 
-func analyzeBaseConfig(baseBytes []byte, baseExists bool, curCfg config.RepoConfig, probe gitprobe.ProbeResult) (pinOnly bool, baseCfg config.RepoConfig, baseValid bool, baseCorrupted bool) {
+func resolveBaseConfig(baseBytes []byte, baseExists bool, curCfg config.RepoConfig, probe gitprobe.ProbeResult) resolvedConfig {
+	if !baseExists {
+		if blob, ok := probe.HistoryBlobs["B:.mdf/config.yaml"]; ok {
+			baseBytes = blob
+			baseExists = true
+		}
+	}
+	if baseExists {
+		parsed, err := config.ParseRepoConfigBytes(baseBytes)
+		if err != nil {
+			// Corrupted historical config in B must never block status/scope: conservatively treat as non-pin-only.
+			return resolvedConfig{cfg: config.DefaultRepoConfig(), valid: false, corrupted: true}
+		}
+		return resolvedConfig{cfg: parsed, valid: true}
+	}
 	bEntry, bOK := probe.B.Get(".mdf/config.yaml")
 	wEntry, wOK := probe.W.Get(".mdf/config.yaml")
-
 	// If .mdf/config.yaml did not change between B and W (and exists), current config equals base config.
-	if bOK && wOK && bEntry.OID == wEntry.OID && !baseExists {
-		return false, curCfg, true, false
+	if bOK && wOK && bEntry.OID == wEntry.OID {
+		return resolvedConfig{cfg: curCfg, valid: true}
 	}
-	if !baseExists {
-		return false, config.DefaultRepoConfig(), false, false
+	return resolvedConfig{cfg: config.DefaultRepoConfig(), valid: false}
+}
+
+func resolveHeadConfig(headBytes []byte, headExists bool, curCfg config.RepoConfig, base resolvedConfig, probe gitprobe.ProbeResult) resolvedConfig {
+	if !headExists {
+		if blob, ok := probe.HistoryBlobs["H:.mdf/config.yaml"]; ok {
+			headBytes = blob
+			headExists = true
+		}
 	}
-	parsed, err := config.ParseRepoConfigBytes(baseBytes)
-	if err != nil {
-		// Corrupted historical config in B must never block status/scope: conservatively treat as non-pin-only.
-		return false, config.DefaultRepoConfig(), false, true
+	if headExists {
+		parsed, err := config.ParseRepoConfigBytes(headBytes)
+		if err != nil {
+			return resolvedConfig{cfg: config.DefaultRepoConfig(), valid: false, corrupted: true}
+		}
+		return resolvedConfig{cfg: parsed, valid: true}
 	}
-	return equalIgnoringPin(parsed, curCfg), parsed, true, false
+	hEntry, hOK := probe.H.Get(".mdf/config.yaml")
+	wEntry, wOK := probe.W.Get(".mdf/config.yaml")
+	if (!hOK && !wOK) || (hOK && wOK && hEntry.OID == wEntry.OID) {
+		return resolvedConfig{cfg: curCfg, valid: true}
+	}
+	bEntry, bOK := probe.B.Get(".mdf/config.yaml")
+	if hOK && bOK && hEntry.OID == bEntry.OID {
+		return base
+	}
+	if !hOK {
+		return resolvedConfig{cfg: config.DefaultRepoConfig(), valid: true}
+	}
+	return resolvedConfig{cfg: config.DefaultRepoConfig(), valid: false}
+}
+
+func isPinOnlyChange(base, cand resolvedConfig, baseTree, candTree gitprobe.TreeView) bool {
+	if !base.valid || !cand.valid {
+		return false
+	}
+	bEntry, bOK := baseTree.Get(".mdf/config.yaml")
+	cEntry, cOK := candTree.Get(".mdf/config.yaml")
+	if !bOK || !cOK || bEntry.OID == cEntry.OID {
+		return false
+	}
+	return equalIgnoringPin(base.cfg, cand.cfg)
 }
 
 func equalIgnoringPin(a, b config.RepoConfig) bool {
@@ -269,20 +329,49 @@ func equalModulesOnly(a, b config.RepoConfig) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func projectCandidate(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, baseTree, candTree gitprobe.TreeView) CandidateScope {
+func projectCandidate(cand, base resolvedConfig, pinOnly bool, baseTree, candTree gitprobe.TreeView) CandidateScope {
 	diffs := gitprobe.DiffTree(baseTree, candTree)
 	return CandidateScope{
-		CodeReview: projectCodeReview(curCfg, pinOnly, diffs, baseTree, candTree),
-		Verify:     projectVerify(curCfg, baseCfg, baseValid, pinOnly, diffs),
-		Fact:       projectFact(curCfg, pinOnly, diffs),
-		Check:      projectCheck(curCfg, diffs),
+		CodeReview: projectCodeReview(cand.cfg, base.cfg, base.valid, pinOnly, diffs, baseTree, candTree),
+		Verify:     projectVerify(cand.cfg, base.cfg, base.valid && cand.valid, pinOnly, diffs),
+		Fact:       projectFact(cand.cfg, base.cfg, base.valid, pinOnly, diffs),
+		Check:      projectCheck(cand.cfg, base.cfg, base.valid, diffs),
 	}
 }
 
-func projectCodeReview(cfg config.RepoConfig, pinOnly bool, diffs []gitprobe.TreeDiff, baseTree, candTree gitprobe.TreeView) CodeReviewScope {
+func isContractPath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
+	return matchesAnyPrefix(p, curCfg.Contracts) || (baseValid && matchesAnyPrefix(p, baseCfg.Contracts))
+}
+
+func isReviewRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
+	return matchesAnyPrefix(p, curCfg.ReviewRules) || (baseValid && matchesAnyPrefix(p, baseCfg.ReviewRules))
+}
+
+func collectTreeRefs(tree gitprobe.TreeView, prefixes []string) []TreeRef {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	seen := make(map[string]TreeRef)
+	for _, pref := range sortedUnique(prefixes) {
+		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
+			seen[p] = TreeRef{Path: p, Mode: e.Mode, OID: e.OID}
+		})
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]TreeRef, 0, len(seen))
+	for _, ref := range seen {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+func projectCodeReview(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, diffs []gitprobe.TreeDiff, baseTree, candTree gitprobe.TreeView) CodeReviewScope {
 	var changed []CodeReviewEntry
 	for _, d := range diffs {
-		if IsHardIsolated(d.Path, pinOnly) {
+		if !isContractPath(d.Path, curCfg, baseCfg, baseValid) && IsHardIsolated(d.Path, pinOnly) {
 			continue
 		}
 		changed = append(changed, CodeReviewEntry{
@@ -299,24 +388,16 @@ func projectCodeReview(cfg config.RepoConfig, pinOnly bool, diffs []gitprobe.Tre
 		return CodeReviewScope{EmptyScope: true}
 	}
 
-	var baseContracts []TreeRef
-	for _, cp := range sortedUnique(cfg.Contracts) {
-		if e, ok := baseTree.Get(cp); ok {
-			baseContracts = append(baseContracts, TreeRef{Path: cp, Mode: e.Mode, OID: e.OID})
-		}
-	}
-	var reviewRules []TreeRef
-	for _, rp := range sortedUnique(cfg.ReviewRules) {
-		if e, ok := candTree.Get(rp); ok {
-			reviewRules = append(reviewRules, TreeRef{Path: rp, Mode: e.Mode, OID: e.OID})
-		}
+	contractPrefixes := curCfg.Contracts
+	if baseValid && len(baseCfg.Contracts) > 0 {
+		contractPrefixes = append(append([]string(nil), curCfg.Contracts...), baseCfg.Contracts...)
 	}
 
 	return CodeReviewScope{
 		EmptyScope:    false,
 		Changed:       changed,
-		BaseContracts: baseContracts,
-		ReviewRules:   reviewRules,
+		BaseContracts: collectTreeRefs(baseTree, contractPrefixes),
+		ReviewRules:   collectTreeRefs(candTree, curCfg.ReviewRules),
 	}
 }
 
@@ -408,7 +489,11 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 
 	var required []string
 	if conservative {
-		required = allModuleNamesSorted(curCfg.Modules)
+		if len(curCfg.Modules) > 0 {
+			required = allModuleNamesSorted(curCfg.Modules)
+		} else if len(baseCfg.Modules) > 0 {
+			required = allModuleNamesSorted(baseCfg.Modules)
+		}
 	} else {
 		required = reverseClosure(direct, curCfg.Modules)
 	}
@@ -424,20 +509,20 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 	}
 }
 
-func projectFact(cfg config.RepoConfig, pinOnly bool, diffs []gitprobe.TreeDiff) FactScope {
+func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, diffs []gitprobe.TreeDiff) FactScope {
 	var factDocs, contracts, rules, sources []string
 	for _, d := range diffs {
 		p := d.Path
-		if matchesAnyPrefix(p, cfg.FactRoots) && !isADRPath(p) {
+		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) {
 			factDocs = append(factDocs, p)
 		}
-		if matchesAnyPrefix(p, cfg.Contracts) {
+		if isContractPath(p, curCfg, baseCfg, baseValid) {
 			contracts = append(contracts, p)
 		}
-		if matchesAnyPrefix(p, cfg.ReviewRules) {
+		if isReviewRulePath(p, curCfg, baseCfg, baseValid) {
 			rules = append(rules, p)
 		}
-		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, cfg) {
+		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) {
 			sources = append(sources, p)
 		}
 	}
@@ -451,16 +536,16 @@ func projectFact(cfg config.RepoConfig, pinOnly bool, diffs []gitprobe.TreeDiff)
 	}
 }
 
-func projectCheck(cfg config.RepoConfig, diffs []gitprobe.TreeDiff) CheckScope {
+func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []gitprobe.TreeDiff) CheckScope {
 	var paths []string
 	for _, d := range diffs {
 		p := d.Path
-		if (matchesAnyPrefix(p, cfg.FactRoots) && !isADRPath(p)) ||
-			matchesAnyPrefix(p, cfg.Contracts) ||
-			matchesAnyPrefix(p, cfg.ReviewRules) ||
+		if (matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p)) ||
+			isContractPath(p, curCfg, baseCfg, baseValid) ||
+			isReviewRulePath(p, curCfg, baseCfg, baseValid) ||
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, cfg)) {
+			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg)) {
 			paths = append(paths, p)
 		}
 	}
@@ -521,65 +606,42 @@ func pathMatchesPrefix(p, prefix string) bool {
 }
 
 func reverseClosure(seeds []string, mods map[string]config.ModuleConfig) []string {
-	if len(seeds) == 0 {
-		return nil
-	}
 	rev := make(map[string][]string, len(mods))
 	for name, mod := range mods {
 		for _, dep := range mod.DependsOn {
 			rev[dep] = append(rev[dep], name)
 		}
 	}
-	visited := make(map[string]struct{}, len(seeds))
-	queue := make([]string, 0, len(seeds))
-	for _, s := range seeds {
-		if _, ok := mods[s]; !ok {
-			continue
-		}
-		if _, seen := visited[s]; !seen {
-			visited[s] = struct{}{}
-			queue = append(queue, s)
-		}
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, parent := range rev[cur] {
-			if _, seen := visited[parent]; !seen {
-				visited[parent] = struct{}{}
-				queue = append(queue, parent)
-			}
-		}
-	}
-	return mapKeysSorted(visited)
+	return traverseClosure(seeds, mods, func(cur string) []string { return rev[cur] })
 }
 
 func forwardClosure(seeds []string, mods map[string]config.ModuleConfig) []string {
+	return traverseClosure(seeds, mods, func(cur string) []string { return mods[cur].DependsOn })
+}
+
+func traverseClosure(seeds []string, mods map[string]config.ModuleConfig, neighbors func(string) []string) []string {
 	if len(seeds) == 0 {
 		return nil
 	}
 	visited := make(map[string]struct{}, len(seeds))
 	queue := make([]string, 0, len(seeds))
+	enqueue := func(m string) {
+		if _, ok := mods[m]; !ok {
+			return
+		}
+		if _, seen := visited[m]; !seen {
+			visited[m] = struct{}{}
+			queue = append(queue, m)
+		}
+	}
 	for _, s := range seeds {
-		if _, ok := mods[s]; !ok {
-			continue
-		}
-		if _, seen := visited[s]; !seen {
-			visited[s] = struct{}{}
-			queue = append(queue, s)
-		}
+		enqueue(s)
 	}
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		for _, dep := range mods[cur].DependsOn {
-			if _, ok := mods[dep]; !ok {
-				continue
-			}
-			if _, seen := visited[dep]; !seen {
-				visited[dep] = struct{}{}
-				queue = append(queue, dep)
-			}
+		for _, next := range neighbors(cur) {
+			enqueue(next)
 		}
 	}
 	return mapKeysSorted(visited)

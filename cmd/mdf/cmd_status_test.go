@@ -97,6 +97,13 @@ func TestParseStatusArgsAndHelpers(t *testing.T) {
 	if hintFact == nil || hintFact.Role != "fact_audit" {
 		t.Errorf("expected fact_audit hint, got %+v", hintFact)
 	}
+	hintFactRulesOnly := buildStatusHint(config.UserConfig{}, scope.CandidateScope{
+		CodeReview: scope.CodeReviewScope{EmptyScope: true},
+		Fact:       scope.FactScope{EmptyScope: false, ChangedReviewRules: []string{"docs/review/rules.md"}},
+	})
+	if hintFactRulesOnly == nil || hintFactRulesOnly.Role != "fact_audit" || len(hintFactRulesOnly.Scope) != 1 || hintFactRulesOnly.Scope[0] != "docs/review/rules.md" {
+		t.Errorf("S4: expected non-empty fact_audit hint scope when only review_rules changed, got %+v", hintFactRulesOnly)
+	}
 	if hintNil := buildStatusHint(config.UserConfig{}, scope.CandidateScope{
 		CodeReview: scope.CodeReviewScope{EmptyScope: true},
 		Fact:       scope.FactScope{EmptyScope: true},
@@ -189,5 +196,57 @@ func TestRunStatusInProcessFullPaths(t *testing.T) {
 	var selfOut bytes.Buffer
 	if err := runStatus(&Context{Stdout: &selfOut, Stderr: &bytes.Buffer{}, Registry: defaultRegistry}, nil); err != nil {
 		t.Fatalf("runStatus on current repo failed: %v", err)
+	}
+}
+
+func TestRunStatusHeadConfigDivergedFromWorktree(t *testing.T) {
+	// B2 regression: .mdf/config.yaml modified in H, reverted to B in W -> Head.Verify MUST NOT be wiped by W.
+	isolateUserConfig(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitStatusTest(t, repo, "branch", "-M", "v4")
+
+	baseCfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo v1\"\n"
+	headCfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo v2\"\n"
+	if err := os.MkdirAll(filepath.Join(repo, ".mdf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "pkg", "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(baseCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "a", "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitStatusTest(t, repo, "add", ".")
+	runGitStatusTest(t, repo, "commit", "-m", "base")
+
+	runGitStatusTest(t, repo, "checkout", "-b", "feat/cfg-revert")
+	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(headCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitStatusTest(t, repo, "add", ".")
+	runGitStatusTest(t, repo, "commit", "-m", "change module a test_cmd")
+	// Revert W back to B without committing.
+	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(baseCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := runStatus(&Context{Stdout: &stdout, Stderr: &stderr, WorkDir: repo, Registry: defaultRegistry}, nil); err != nil {
+		t.Fatalf("runStatus failed: %v", err)
+	}
+	var env struct {
+		Data statusOutputData `json:"data"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, stdout.String())
+	}
+	if !env.Data.Scope.Worktree.Verify.EmptyScope {
+		t.Errorf("expected Worktree.Verify.EmptyScope=true (W reverted to B), got %+v", env.Data.Scope.Worktree.Verify)
+	}
+	if env.Data.Scope.Head.Verify.EmptyScope || len(env.Data.Scope.Head.Verify.DirectModules) != 1 || env.Data.Scope.Head.Verify.DirectModules[0] != "a" {
+		t.Errorf("expected Head.Verify.DirectModules=[a], got %+v", env.Data.Scope.Head.Verify)
 	}
 }

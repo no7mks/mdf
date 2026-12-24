@@ -83,7 +83,7 @@ func lookupPackedRef(packedPath, ref string) string {
 }
 
 // readEffectiveFileMode resolves [core] filemode across global gitconfig,
-// CommonDir/config, GitDir/config, and GitDir/config.worktree (highest precedence wins).
+// CommonDir/config, GitDir/config, and (only when extensions.worktreeConfig=true) GitDir/config.worktree.
 func readEffectiveFileMode(repo RepoInfo) bool {
 	val := runtime.GOOS != "windows"
 
@@ -100,30 +100,39 @@ func readEffectiveFileMode(repo RepoInfo) bool {
 			cfgFiles = append(cfgFiles, filepath.Join(home, ".gitconfig"))
 		}
 	}
+	worktreeCfgEnabled := false
 	if repo.CommonDir != "" {
-		cfgFiles = append(cfgFiles, filepath.Join(repo.CommonDir, "config"))
+		commonCfg := filepath.Join(repo.CommonDir, "config")
+		cfgFiles = append(cfgFiles, commonCfg)
+		if v, ok := parseGitConfigBool(commonCfg, "extensions", "worktreeconfig"); ok {
+			worktreeCfgEnabled = v
+		}
 	}
 	if repo.GitDir != "" && repo.GitDir != repo.CommonDir {
-		cfgFiles = append(cfgFiles, filepath.Join(repo.GitDir, "config"))
+		gitCfg := filepath.Join(repo.GitDir, "config")
+		cfgFiles = append(cfgFiles, gitCfg)
+		if v, ok := parseGitConfigBool(gitCfg, "extensions", "worktreeconfig"); ok {
+			worktreeCfgEnabled = v
+		}
 	}
-	if repo.GitDir != "" {
+	if worktreeCfgEnabled && repo.GitDir != "" {
 		cfgFiles = append(cfgFiles, filepath.Join(repo.GitDir, "config.worktree"))
 	}
 
 	for _, f := range cfgFiles {
-		if v, ok := parseCoreFileModeFromFile(f); ok {
+		if v, ok := parseGitConfigBool(f, "core", "filemode"); ok {
 			val = v
 		}
 	}
 	return val
 }
 
-func parseCoreFileModeFromFile(cfgPath string) (bool, bool) {
+func parseGitConfigBool(cfgPath, wantSection, wantKey string) (bool, bool) {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return false, false
 	}
-	inCore := false
+	inSection := false
 	found := false
 	val := false
 	for _, rawLine := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
@@ -134,22 +143,22 @@ func parseCoreFileModeFromFile(cfgPath string) (bool, bool) {
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			sec := strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			inCore = (sec == "core")
+			inSection = (sec == wantSection)
 			continue
 		}
-		if !inCore {
+		if !inSection {
 			continue
 		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 0 {
-			if strings.EqualFold(line, "filemode") {
+			if strings.EqualFold(line, wantKey) {
 				found = true
 				val = true
 			}
 			continue
 		}
 		key := strings.TrimSpace(line[:eq])
-		if !strings.EqualFold(key, "filemode") {
+		if !strings.EqualFold(key, wantKey) {
 			continue
 		}
 		v := strings.TrimSpace(line[eq+1:])

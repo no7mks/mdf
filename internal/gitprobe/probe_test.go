@@ -571,6 +571,102 @@ func TestGitIntentToAddAndStagedCancellation(t *testing.T) {
 	}
 }
 
+func TestGitIntentToAddDeletedOnFeatureBranchDoesNotPolluteBase(t *testing.T) {
+	// B1 regression: B != HEAD, git add -N + rm for (a) brand-new ghost.go and (b) deleted_from_b.go
+	// which existed in B, was deleted in a commit on the feature branch, then add -N + rm.
+	repo := initRepo(t)
+	writeFile(t, filepath.Join(repo, "base.go"), []byte("package p\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "deleted_from_b.go"), []byte("package p\n// was in B\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "base")
+
+	mustGit(t, repo, "checkout", "-b", "feat/b1-ghost")
+	writeFile(t, filepath.Join(repo, "feat.go"), []byte("package p\n"), 0o644)
+	mustGit(t, repo, "rm", "deleted_from_b.go")
+	mustGit(t, repo, "add", "feat.go")
+	mustGit(t, repo, "commit", "-m", "feat commit")
+
+	writeFile(t, filepath.Join(repo, "ghost.go"), []byte("package p\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "deleted_from_b.go"), []byte("package p\n"), 0o644)
+	mustGit(t, repo, "add", "-N", "ghost.go", "deleted_from_b.go")
+	if err := os.Remove(filepath.Join(repo, "ghost.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "deleted_from_b.go")); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.SnapshotDir(t, repo)
+	res, err := Probe(info, Options{TargetRef: "v4"})
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	if res.BaseOID == res.HeadOID {
+		t.Fatalf("expected B != HEAD")
+	}
+	wantB := lsTreeTruth(t, repo, "v4")
+	wantH := lsTreeTruth(t, repo, "HEAD")
+	if !maps.Equal(res.B.Entries(), wantB) {
+		t.Fatalf("B polluted vs ls-tree v4:\ngot:  %v\nwant: %v", res.B.Entries(), wantB)
+	}
+	if !maps.Equal(res.H.Entries(), wantH) {
+		t.Fatalf("H mismatch vs ls-tree HEAD:\ngot:  %v\nwant: %v", res.H.Entries(), wantH)
+	}
+	if _, ok := res.W.Get("ghost.go"); ok {
+		t.Errorf("ghost.go must not exist in W")
+	}
+	if _, ok := res.W.Get("deleted_from_b.go"); ok {
+		t.Errorf("deleted_from_b.go must not exist in W")
+	}
+	for _, d := range DiffTree(res.B, res.W) {
+		if d.Path == "ghost.go" {
+			t.Errorf("ghost.go must not appear in DiffTree(B, W): %+v", d)
+		}
+	}
+}
+
+func TestGitWorktreeConfigRequiresExtension(t *testing.T) {
+	// S1 regression: config.worktree must only apply when extensions.worktreeConfig = true.
+	repo := initRepo(t)
+	mustGit(t, repo, "config", "--local", "core.fileMode", "true")
+	writeFile(t, filepath.Join(repo, "base.txt"), []byte("x\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "base")
+
+	writeFile(t, filepath.Join(repo, ".git", "config.worktree"), []byte("[core]\n\tfilemode = false\n"), 0o644)
+	execPath := filepath.Join(repo, "run.sh")
+	writeFile(t, execPath, []byte("#!/bin/sh\necho hi\n"), 0o755)
+	_ = os.Chmod(execPath, 0o755)
+
+	info, err := DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := Probe(info, Options{TargetRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := res1.W.Get("run.sh"); !ok || e.Mode != "100755" {
+		t.Errorf("without extensions.worktreeConfig, W[run.sh].Mode = %q, want 100755", e.Mode)
+	}
+
+	// Now enable extensions.worktreeConfig = true -> config.worktree takes effect.
+	mustGit(t, repo, "config", "--local", "extensions.worktreeConfig", "true")
+	res2, err := Probe(info, Options{TargetRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := res2.W.Get("run.sh"); !ok || e.Mode != "100644" {
+		t.Errorf("with extensions.worktreeConfig=true, W[run.sh].Mode = %q, want 100644", e.Mode)
+	}
+}
+
 func TestGitFoldedUntrackedDirNarrowing(t *testing.T) {
 	repo := initRepo(t)
 	writeFile(t, filepath.Join(repo, ".gitignore"), []byte("*.ignored\n"), 0o644)
@@ -809,14 +905,18 @@ func TestParseHelpersAndRunnerErrorPaths(t *testing.T) {
 		}
 	}
 
-	// Effective core.fileMode precedence (config.worktree overrides CommonDir/config).
+	// Effective core.fileMode precedence: config.worktree is ignored unless extensions.worktreeConfig=true.
 	cfgDir := t.TempDir()
 	wtGitDir := filepath.Join(cfgDir, "worktrees", "wt1")
 	writeFile(t, filepath.Join(cfgDir, "config"), []byte("[core]\n\tfilemode = false # comment\n"), 0o644)
 	writeFile(t, filepath.Join(wtGitDir, "config.worktree"), []byte("[core]\n\tfilemode = true ; override\n"), 0o644)
 	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(cfgDir, "missing-global"))
+	if readEffectiveFileMode(RepoInfo{CommonDir: cfgDir, GitDir: wtGitDir}) {
+		t.Errorf("config.worktree must be ignored when extensions.worktreeConfig is not enabled")
+	}
+	writeFile(t, filepath.Join(cfgDir, "config"), []byte("[core]\n\tfilemode = false # comment\n[extensions]\n\tworktreeConfig = true\n"), 0o644)
 	if !readEffectiveFileMode(RepoInfo{CommonDir: cfgDir, GitDir: wtGitDir}) {
-		t.Errorf("expected config.worktree filemode=true to override CommonDir/config false")
+		t.Errorf("expected config.worktree filemode=true to override CommonDir/config false when extensions.worktreeConfig=true")
 	}
 
 	// Packed-refs lookup in resolveSubmoduleHEAD.
@@ -980,9 +1080,9 @@ func TestGitprobeAdditionalCoverageBranches(t *testing.T) {
 	} {
 		p := filepath.Join(cfgDir, "cfg")
 		writeFile(t, p, []byte(tc.body), 0o644)
-		got, ok := parseCoreFileModeFromFile(p)
+		got, ok := parseGitConfigBool(p, "core", "filemode")
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("parseCoreFileModeFromFile(%q) = (%v, %v), want (%v, %v)", tc.body, got, ok, tc.want, tc.ok)
+			t.Errorf("parseGitConfigBool(%q) = (%v, %v), want (%v, %v)", tc.body, got, ok, tc.want, tc.ok)
 		}
 	}
 	if got := narrowFoldedDirs(cfgDir, []string{"a/", ""}, nil); len(got) != 1 || got[0] != "a" {
@@ -1102,5 +1202,343 @@ func TestGitprobeAdditionalCoverageBranches(t *testing.T) {
 	_, err = batchHashRegularFiles(fakeRunner{runFn: func(string, []byte, ...string) (GitResult, error) {
 		return GitResult{ExitCode: 128, Stderr: []byte("always fail")}, nil
 	}}, cfgDir, []string{"stay.txt", "vanished.txt"})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+func TestGitprobeMeaningfulEdgeBehaviors(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	sha2 := strings.Repeat("b", 40)
+
+	// 1) TreeView.ForEachPrefix across empty prefix, exact hit, dir prefix, "." match-all, overlay overrides, nil base.
+	baseM := map[string]TreeEntry{
+		"docs/contracts/a.yaml": {Mode: "100644", OID: "a1"},
+		"docs/contracts/b.yaml": {Mode: "100644", OID: "b1"},
+		"pkg/x.go":              {Mode: "100644", OID: "x1"},
+	}
+	ov := map[string]treeDelta{
+		"docs/contracts/b.yaml": {present: false},
+		"docs/contracts/c.yaml": {present: true, entry: TreeEntry{Mode: "100644", OID: "c1"}},
+		"pkg/y.go":              {present: true, entry: TreeEntry{Mode: "100644", OID: "y1"}},
+	}
+	tv := newOverlayTreeView(&baseM, ov)
+	collect := func(v TreeView, pref string) map[string]string {
+		out := make(map[string]string)
+		v.ForEachPrefix(pref, func(p string, e TreeEntry) { out[p] = e.OID })
+		return out
+	}
+	if len(collect(tv, "")) != 0 {
+		t.Errorf("empty prefix must yield nothing")
+	}
+	if got := collect(tv, "docs/contracts/a.yaml"); len(got) != 1 || got["docs/contracts/a.yaml"] != "a1" {
+		t.Errorf("exact match failed: %v", got)
+	}
+	if got := collect(tv, "docs/contracts"); len(got) != 2 || got["docs/contracts/a.yaml"] != "a1" || got["docs/contracts/c.yaml"] != "c1" {
+		t.Errorf("dir prefix over base+overlay failed: %v", got)
+	}
+	if got := collect(tv, "."); len(got) != 4 {
+		t.Errorf("match-all '.' failed: %v", got)
+	}
+	nilBaseTV := newOverlayTreeView(nil, map[string]treeDelta{
+		"docs/contracts/d.yaml": {present: true, entry: TreeEntry{Mode: "100644", OID: "d1"}},
+	})
+	if got := collect(nilBaseTV, "docs/contracts"); len(got) != 1 || got["docs/contracts/d.yaml"] != "d1" {
+		t.Errorf("nil-base ForEachPrefix failed: %v", got)
+	}
+	if nilBaseTV.Len() != 1 {
+		t.Errorf("nilBaseTV.Len() = %d, want 1", nilBaseTV.Len())
+	}
+
+	// 2) Streaming parser I/O error propagation & long record without trailing NUL & leading-quote path.
+	ioErr := errors.New("stream read failed")
+	if _, err := parseStatusV2(errReader{err: ioErr}); err == nil {
+		t.Error("expected parseStatusV2 reader error")
+	}
+	if _, _, err := parseLsFilesStage(errReader{err: ioErr}); err == nil {
+		t.Error("expected parseLsFilesStage reader error")
+	}
+	if _, err := parseDiffRaw(errReader{err: ioErr}); err == nil {
+		t.Error("expected parseDiffRaw reader error")
+	}
+	if _, err := parseDiffRaw(io.MultiReader(strings.NewReader(":100644 100644 "+sha+" "+sha+" M\x00"), errReader{err: ioErr})); err == nil {
+		t.Error("expected parseDiffRaw path reader error")
+	}
+	if _, err := parseLsTree(errReader{err: ioErr}); err == nil {
+		t.Error("expected parseLsTree reader error")
+	}
+	if _, err := parseNulStrings(errReader{err: ioErr}); err == nil {
+		t.Error("expected parseNulStrings reader error")
+	}
+	longNoNul := strings.Repeat("z", 70*1024)
+	if recs, err := parseNulStrings(strings.NewReader(longNoNul)); err != nil || len(recs) != 1 || len(recs[0]) != len(longNoNul) {
+		t.Fatalf("long record EOF without NUL failed: len=%d err=%v", len(recs), err)
+	}
+	if _, err := parseNulStrings(io.MultiReader(strings.NewReader(strings.Repeat("z", 70*1024)), errReader{err: ioErr})); err == nil {
+		t.Error("expected long record stream error")
+	}
+	if got := quoteGitStdinPath(`"leading`); got != `"\"leading"` {
+		t.Errorf("quoteGitStdinPath leading quote = %q", got)
+	}
+
+	// 3) resolveSubmoduleHEAD boundary states (broken gitfile, bad commondir, missing HEAD, bad detached/ref, unborn).
+	subBase := t.TempDir()
+	badGF := filepath.Join(subBase, "bad-gf")
+	writeFile(t, filepath.Join(badGF, ".git"), []byte("garbage\n"), 0o644)
+	if got := resolveSubmoduleHEAD(badGF, "fb"); got != "fb" {
+		t.Errorf("bad gitfile fallback = %q", got)
+	}
+	badCommonSub := filepath.Join(subBase, "bad-common")
+	writeFile(t, filepath.Join(badCommonSub, ".git", "commondir"), []byte("./nope\n"), 0o644)
+	if got := resolveSubmoduleHEAD(badCommonSub, "fb"); got != "fb" {
+		t.Errorf("missing HEAD fallback = %q", got)
+	}
+	badDetached := filepath.Join(subBase, "bad-detached")
+	writeFile(t, filepath.Join(badDetached, ".git", "HEAD"), []byte("not-40-hex\n"), 0o644)
+	if got := resolveSubmoduleHEAD(badDetached, "fb"); got != "fb" {
+		t.Errorf("bad detached HEAD fallback = %q", got)
+	}
+	emptyRef := filepath.Join(subBase, "empty-ref")
+	writeFile(t, filepath.Join(emptyRef, ".git", "HEAD"), []byte("ref:   \n"), 0o644)
+	if got := resolveSubmoduleHEAD(emptyRef, "fb"); got != "fb" {
+		t.Errorf("empty ref fallback = %q", got)
+	}
+	unbornSub := filepath.Join(subBase, "unborn-sub")
+	writeFile(t, filepath.Join(unbornSub, ".git", "HEAD"), []byte("ref: refs/heads/v4\n"), 0o644)
+	writeFile(t, filepath.Join(unbornSub, ".git", "refs", "heads", "v4"), []byte("short\n"), 0o644)
+	writeFile(t, filepath.Join(unbornSub, ".git", "packed-refs"), []byte(sha+" refs/heads/other\n"), 0o644)
+	if got := resolveSubmoduleHEAD(unbornSub, "fb"); got != "fb" {
+		t.Errorf("unborn/bad-ref submodule fallback = %q", got)
+	}
+
+	// 4) readEffectiveFileMode via XDG_CONFIG_HOME, GitDir/config extensions.worktreeConfig, and unknown keys/values.
+	xdgDir := t.TempDir()
+	writeFile(t, filepath.Join(xdgDir, "git", "config"), []byte("[core]\n\tbare\n\tfilemode = maybe\n\tfilemode = false\n"), 0o644)
+	t.Setenv("GIT_CONFIG_GLOBAL", "")
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	if readEffectiveFileMode(RepoInfo{}) {
+		t.Errorf("expected XDG git config filemode=false to apply")
+	}
+	commonCfgDir := t.TempDir()
+	gitCfgDir := t.TempDir()
+	writeFile(t, filepath.Join(gitCfgDir, "config"), []byte("[extensions]\n\tworktreeConfig = true\n"), 0o644)
+	writeFile(t, filepath.Join(gitCfgDir, "config.worktree"), []byte("[core]\n\tfilemode = true\n"), 0o644)
+	if !readEffectiveFileMode(RepoInfo{CommonDir: commonCfgDir, GitDir: gitCfgDir}) {
+		t.Errorf("expected GitDir/config extensions.worktreeConfig to activate config.worktree")
+	}
+
+	// 5) narrowFoldedDirs non-existent narrowed target + empty dir entry.
+	if got := narrowFoldedDirs(subBase, []string{"", "parent/"}, []string{"parent/nonexistent"}); len(got) != 0 {
+		t.Errorf("non-existent narrowed prefix must yield empty, got %v", got)
+	}
+
+	// 6) repo.go: commondir being a directory causes non-IsNotExist ReadFile error -> ERR_NOT_GIT_REPO.
+	badCommonDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badCommonDir, ".git", "commondir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(badCommonDir, ".git", "HEAD"), []byte("ref: refs/heads/v4\n"), 0o644)
+	_, err := DiscoverRepo(badCommonDir)
+	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
+
+	// 7) ExecGitRunner zero-value, missing PATH git, invalid dir, and RunStream parse error.
+	zeroRunner := ExecGitRunner{}
+	resVer, err := zeroRunner.Run(subBase, nil, "--version")
+	if err != nil || resVer.ExitCode != 0 {
+		t.Fatalf("ExecGitRunner{}.Run(--version) failed: (%+v, %v)", resVer, err)
+	}
+	_, err = zeroRunner.Run(filepath.Join(subBase, "no-such-dir"), nil, "--version")
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	_, _, err = zeroRunner.RunStream(filepath.Join(subBase, "no-such-dir"), []string{"--version"}, func(io.Reader) error { return nil })
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	_, _, err = zeroRunner.RunStream(subBase, []string{"--version"}, func(io.Reader) error { return errcode.New(errcode.ErrInternal, "parse boom") })
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+
+	origPath := os.Getenv("PATH")
+	t.Setenv("PATH", t.TempDir())
+	_, err = zeroRunner.Run(subBase, nil, "--version")
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	_, _, err = zeroRunner.RunStream(subBase, []string{"--version"}, func(io.Reader) error { return nil })
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	_, err = Probe(RepoInfo{Root: subBase}, Options{})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	t.Setenv("PATH", origPath)
+
+	// 8) Probe transport/edge paths via fakeRunner: unborn staged file, multi-base BaseOID==HeadOID,
+	// HistoryPaths unchanged/missing, submodule dirty without commit change, vanished/non-regular tracked/untracked,
+	// unborn nested repo, and transport errors on Wave 1 & Wave 2 slots.
+	workDir := t.TempDir()
+	unbornNested := filepath.Join(workDir, "nested-unborn")
+	writeFile(t, filepath.Join(unbornNested, ".git", "HEAD"), []byte("ref: refs/heads/v4\n"), 0o644)
+	if err := os.MkdirAll(filepath.Join(workDir, "not-regular-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, "untracked-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// FIFO/directory or missing file for tracked regular/symlink vanished paths.
+	baseRun := func(args []string) (GitResult, error) {
+		switch args[1] {
+		case "status":
+			return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x00")}, nil
+		case "ls-files":
+			return GitResult{Stdout: []byte("100644 " + sha + " 0\t.mdf/config.yaml\x00")}, nil
+		case "diff":
+			return GitResult{}, nil
+		case "merge-base":
+			return GitResult{Stdout: []byte(sha + "\n")}, nil
+		default:
+			return GitResult{}, nil
+		}
+	}
+
+	// Unborn repo with staged file & .D intent-to-add (BaseOID == "").
+	resUnborn, err := Probe(RepoInfo{Root: workDir}, Options{
+		HistoryPaths: []string{".mdf/config.yaml", "missing.yaml"},
+		Runner: fakeRunner{runFn: func(_ string, _ []byte, args ...string) (GitResult, error) {
+			if args[1] == "status" {
+				st := "# branch.oid (initial)\x00# branch.head v4\x00" +
+					"1 A. N... 000000 100644 100644 " + strings.Repeat("0", 40) + " " + sha + " staged.go\x00" +
+					"1 .M N... 100644 100644 100644 " + sha + " " + sha + " vanished.go\x00" +
+					"1 .M N... 120000 120000 120000 " + sha + " " + sha + " vanished.link\x00" +
+					"1 .M S.M. 160000 160000 160000 " + sha + " " + sha + " dirty-sub\x00" +
+					"? /\x00" +
+					"? vanished-untracked.go\x00" +
+					"? nested-unborn/\x00"
+				return GitResult{Stdout: []byte(st)}, nil
+			}
+			return baseRun(args)
+		}},
+	})
+	if err != nil || !resUnborn.Unborn || resUnborn.H.Len() != 0 {
+		t.Fatalf("unborn complex probe failed: (%+v, %v)", resUnborn, err)
+	}
+	if sub, ok := resUnborn.W.Get("dirty-sub"); !ok || !sub.SubmoduleDirty || sub.OID != sha {
+		t.Errorf("dirty-sub without commit change mismatch: (%+v, %v)", sub, ok)
+	}
+
+	// HistoryPaths unchanged + multi-base where BaseOID == HeadOID + cat-file missing history blob.
+	resMultiSame, err := Probe(RepoInfo{Root: workDir}, Options{
+		HistoryPaths: []string{".mdf/config.yaml", "missing.yaml"},
+		Runner: fakeRunner{runFn: func(_ string, _ []byte, args ...string) (GitResult, error) {
+			if args[1] == "merge-base" {
+				return GitResult{Stdout: []byte(sha + "\n" + sha2 + "\n")}, nil
+			}
+			return baseRun(args)
+		}},
+	})
+	if err != nil || resMultiSame.BaseOID != sha || len(resMultiSame.HistoryBlobs) != 0 {
+		t.Fatalf("multi-base BaseOID==HeadOID failed: (%+v, %v)", resMultiSame, err)
+	}
+
+	// Missing history blob in cat-file --batch + ambiguous .D in disjoint repo (BaseOID == "").
+	resMissBlob, err := Probe(RepoInfo{Root: workDir}, Options{
+		HistoryPaths: []string{".mdf/config.yaml"},
+		Runner: fakeRunner{runFn: func(_ string, _ []byte, args ...string) (GitResult, error) {
+			switch args[1] {
+			case "status":
+				return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x001 .D N... 100644 100644 000000 " + emptyBlobOID + " " + emptyBlobOID + " gone.txt\x001 .D N... 100644 100644 000000 " + sha + " " + sha + " .mdf/config.yaml\x00")}, nil
+			case "merge-base":
+				return GitResult{ExitCode: 1}, nil
+			case "cat-file":
+				return GitResult{Stdout: []byte("HEAD:gone.txt missing\n" + sha + " missing\n")}, nil
+			default:
+				return baseRun(args)
+			}
+		}},
+	})
+	if err != nil || resMissBlob.BaseState != BaseDisjoint || len(resMissBlob.HistoryBlobs) != 0 {
+		t.Fatalf("missing history blob + disjoint .D failed: (%+v, %v)", resMissBlob, err)
+	}
+
+	// Transport & parse errors across Wave 1 & Wave 2 slots.
+	transportErr := errcode.New(errcode.ErrInternal, "transport")
+	for _, tc := range []struct {
+		name string
+		fn   func(dir string, stdin []byte, args ...string) (GitResult, error)
+	}{
+		{"ls-files transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "ls-files" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"merge-base transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "merge-base" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"diff transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "diff" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"ls-files --others transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "status" {
+				return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x00? dir/\x00")}, nil
+			}
+			if args[1] == "ls-files" && len(args) > 2 && args[2] == "--others" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"ls-tree transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "merge-base" {
+				return GitResult{Stdout: []byte(sha2 + "\n" + strings.Repeat("c", 40) + "\n")}, nil
+			}
+			if args[1] == "ls-tree" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"cat-file transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "status" {
+				return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x001 .D N... 100644 100644 000000 " + emptyBlobOID + " " + emptyBlobOID + " g.txt\x00")}, nil
+			}
+			if args[1] == "cat-file" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+		{"cat-file malformed output", func(d string, in []byte, args ...string) (GitResult, error) {
+			if args[1] == "status" {
+				return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x001 .D N... 100644 100644 000000 " + emptyBlobOID + " " + emptyBlobOID + " g.txt\x00")}, nil
+			}
+			if args[1] == "cat-file" {
+				return GitResult{Stdout: []byte("bad-batch-header\n")}, nil
+			}
+			return baseRun(args)
+		}},
+		{"hash-object transport err", func(d string, in []byte, args ...string) (GitResult, error) {
+			writeFile(t, filepath.Join(workDir, "hashme.txt"), []byte("x\n"), 0o644)
+			if args[1] == "status" {
+				return GitResult{Stdout: []byte("# branch.oid " + sha + "\x00# branch.head feat\x00? hashme.txt\x00")}, nil
+			}
+			if len(args) > 3 && args[3] == "hash-object" {
+				return GitResult{}, transportErr
+			}
+			return baseRun(args)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pErr := Probe(RepoInfo{Root: workDir}, Options{TargetRef: "v4", Runner: fakeRunner{runFn: tc.fn}})
+			testutil.AssertErrCode(t, pErr, errcode.ErrInternal)
+		})
+	}
+
+	// batchHashRegularFiles retry transport error.
+	retryCall := 0
+	writeFile(t, filepath.Join(workDir, "stay2.txt"), []byte("ok\n"), 0o644)
+	_, err = batchHashRegularFiles(fakeRunner{runFn: func(string, []byte, ...string) (GitResult, error) {
+		retryCall++
+		if retryCall == 1 {
+			return GitResult{ExitCode: 128, Stderr: []byte("vanished")}, nil
+		}
+		return GitResult{}, transportErr
+	}}, workDir, []string{"stay2.txt", "gone2.txt"})
 	testutil.AssertErrCode(t, err, errcode.ErrInternal)
 }

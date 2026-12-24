@@ -56,6 +56,38 @@ func (t TreeView) Get(p string) (TreeEntry, bool) {
 	return e, ok
 }
 
+// ForEachPrefix invokes fn for every entry matching prefix (exact path or directory prefix)
+// without materializing a copy of the full tree.
+func (t TreeView) ForEachPrefix(prefix string, fn func(path string, e TreeEntry)) {
+	if prefix == "" {
+		return
+	}
+	if e, ok := t.Get(prefix); ok {
+		fn(prefix, e)
+		return
+	}
+	matchAll := prefix == "."
+	dirPrefix := prefix + "/"
+	if t.base != nil {
+		for k, v := range *t.base {
+			if _, overridden := t.overlay[k]; overridden {
+				continue
+			}
+			if matchAll || strings.HasPrefix(k, dirPrefix) {
+				fn(k, v)
+			}
+		}
+	}
+	for k, d := range t.overlay {
+		if !d.present {
+			continue
+		}
+		if matchAll || strings.HasPrefix(k, dirPrefix) {
+			fn(k, d.entry)
+		}
+	}
+}
+
 // Len returns the number of entries in the tree.
 func (t TreeView) Len() int {
 	n := 0
@@ -309,7 +341,7 @@ func parseStatusV2(r io.Reader) (statusData, error) {
 
 func parseLsFilesStage(r io.Reader) (map[string]TreeEntry, []string, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
-	entries := make(map[string]TreeEntry, 1024)
+	entries := make(map[string]TreeEntry, 10240)
 	var conflicts []string
 	for {
 		rec, ok, err := readNulRecord(br)
@@ -384,7 +416,7 @@ func parseDiffRaw(r io.Reader) ([]diffRecord, error) {
 
 func parseLsTree(r io.Reader) (map[string]TreeEntry, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
-	entries := make(map[string]TreeEntry, 1024)
+	entries := make(map[string]TreeEntry, 10240)
 	for {
 		rec, ok, err := readNulRecord(br)
 		if err != nil {
