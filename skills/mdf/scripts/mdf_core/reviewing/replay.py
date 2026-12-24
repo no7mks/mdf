@@ -559,7 +559,7 @@ def _require_no_unregistered_next(folder: Path, session: EvidenceSession, *, con
     session.record_absence("no_next", str(nxt), consumer=consumer)
 
 
-def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET,
+def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET, expected_clear: Any = UNSET,
                  session: EvidenceSession, aggregate_leaf: bool = True, write_summary: bool = False,
                  pure_memo: dict[Any, Any] | None = None, layer_hook: Callable[[LayerOutcome], Any] | None = None,
                  _pass_a_files: dict[str, Any] | None = None) -> ChainOutcome:
@@ -576,7 +576,9 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
 
     require(session.live_clean(lambda: git_is_clean(repo_dir), consumer="entry") and sha(repo_dir, "HEAD") == head, "审查计划或快照漂移")
     from mdf_core.workspace import clear_commits
-    session.live_clear("code_review", lambda: clear_commits.load(repo_dir, "code_review"), consumer="entry")
+    clear = session.live_clear("code_review", lambda: clear_commits.load(repo_dir, "code_review"), consumer="entry")
+    if expected_clear is not UNSET and clear != expected_clear:
+        raise local_context.ClearChangedError()
     data = delivery_of(repo_dir)
     delivery = attempt.identity(repo_dir, data) if data else None
     pointer = history.instance_pointer(repo_dir, data) if data else None
@@ -657,7 +659,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     )
 
 
-def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head: str, expected_pointer: Any = UNSET,
+def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head: str, expected_pointer: Any = UNSET, expected_clear: Any = UNSET,
                           aggregate_leaf: bool = True, before_pass_b: Callable[[], Any] | None = None,
                           layer_hook: Callable[[LayerOutcome], Any] | None = None) -> TwoPassChainOutcome:
     """只读两轮独立取证：Pass A 与 Pass B 各自独立发现、选父、验权与回放，绝不暴露会话。"""
@@ -666,7 +668,7 @@ def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head
     pure_memo: dict[Any, Any] = {}
 
     with EvidenceSession(repo_dir, phase="A", two_pass=True) as session_a:
-        pass_a = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer,
+        pass_a = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer, expected_clear=expected_clear,
                               session=session_a, aggregate_leaf=aggregate_leaf, write_summary=False,
                               pure_memo=pure_memo, layer_hook=layer_hook)
         session_a.assert_obligations()
@@ -675,7 +677,7 @@ def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head
         before_pass_b()
 
     with EvidenceSession(repo_dir, phase="B", two_pass=True) as session_b:
-        pass_b = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer,
+        pass_b = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer, expected_clear=expected_clear,
                               session=session_b, aggregate_leaf=aggregate_leaf, write_summary=False,
                               pure_memo=pure_memo, layer_hook=None, _pass_a_files=session_a._files)
         session_b.assert_obligations()

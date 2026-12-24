@@ -61,10 +61,14 @@ def _filtered_originals(originals, skip_paths=()):
     )
 
 
-def verify_originals_checked(repo, outcome, *, summary_written=False, skip_paths=()):
+def verify_originals_checked(repo, outcome, *, summary_written=False, skip_paths=(), committed=False):
     """共享最终原件复核：校验 Pass B 全部关键原件、外部日志、恢复前缀与活态 Git 身份。"""
     require(outcome is not None and outcome._originals is not None, "缺少 Pass B 关键原件清单")
     manifest = _filtered_originals(outcome._originals, skip_paths)
+    if committed:
+        # 旧 clear 仅用于重建原计划。提交点之后应实读并核对本次发布的 HEAD，保留其他原件约束。
+        states = tuple((key, manifest.head if key == "code_review" else value) for key, value in manifest.clear_states)
+        manifest = replace(manifest, clear_states=states)
     verify_originals(repo, manifest, pending_summary=outcome.pending_summary, summary_written=summary_written)
 
 
@@ -128,7 +132,7 @@ def verify_chain_and_pointer(repo, data, *, left, head, initial_base, run_dir, e
     ident = identity(repo, data)
     view = dict(
         common=git_common_dir(repo).resolve(),
-        clear_expected=expected_clear,
+        clear_expected=expected_clear, clear_target=head,
         pointer_path=str(under_common(repo, "mdf", "review-runs", f"{digest(ident)}.json")),
         pointer_expected=expected_pointer,
         archived_chain=str(archived_override) if archived_override else None,
@@ -138,7 +142,7 @@ def verify_chain_and_pointer(repo, data, *, left, head, initial_base, run_dir, e
 
     fresh_pointer = build_pointer(repo, data, head, run_dir)
     require(json_equal(fresh_pointer, target_pointer), f"{label}指针与当前回执原件不符，已保留现场")
-    verify_originals_checked(repo, outcome, summary_written=False)
+    verify_originals_checked(repo, outcome, committed=True)
     require(
         git_is_clean(repo) and sha(repo, "HEAD") == head and json_equal(identity(repo, delivery_of(repo)), ident),
         f"{label}复核后现场已变化，已保留现场",
@@ -299,7 +303,7 @@ def verify_final_published_state(intent_repo, body, paths, resolved_targets, out
     verify_pointer_matches_receipts(Path(body["run_dir"]), ptr_target)
     if outcome is not None:
         verify_originals_checked(
-            intent_repo, outcome, summary_written=summary_written, skip_paths=resolved_targets.values(),
+            intent_repo, outcome, summary_written=summary_written, skip_paths=resolved_targets.values(), committed=True,
         )
 
 
@@ -370,5 +374,5 @@ def verify_idempotent_record(repo, data, *, left, head, initial_base, run_dir, p
         and valid_empty_chain(read_json(new_chain), ident, new_key, allow_archived=False),
         "幂等重试期间 Recheck 链已变化",
     )
-    verify_originals_checked(repo, outcome, summary_written=False)
+    verify_originals_checked(repo, outcome, committed=True)
     return True

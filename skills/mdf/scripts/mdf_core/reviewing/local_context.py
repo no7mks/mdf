@@ -357,6 +357,7 @@ def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected
 
     outcome = replay.verify_chain_two_pass(
         repo, run_dir, left=left, head=head, expected_pointer=expected_pointer,
+        expected_clear=expected_clear if check_clear else replay.UNSET,
         aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook,
     )
     if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:

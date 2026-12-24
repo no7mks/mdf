@@ -251,7 +251,7 @@ def _reconcile_locked(repo, match_intent):
     re_committed, re_clear = classify_commit(repo, body, re_paths)
     re_states = {item["role"]: classify_target(re_targets[item["role"]], item) for item in body["targets"]}
     require(re_committed and re_clear == "TARGET" and re_states == states, "Record 恢复期间状态变化，已保留现场")
-    verify_originals_checked(intent_repo, outcome, summary_written=False)
+    verify_originals_checked(intent_repo, outcome, committed=True)
 
     _apply_targets_checked(repo, body, re_paths, re_targets)
     verify_final_published_state(

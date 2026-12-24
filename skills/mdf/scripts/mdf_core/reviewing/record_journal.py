@@ -45,6 +45,9 @@ def recovery_view(view):
 def recovery_clear_override(repo):
     view = _RECOVERY_VIEW.get()
     if view is not None and view["common"] == git_common_dir(repo).resolve():
+        from mdf_core.workspace import clear_commits
+        # 两轮各自确认已经生效的真实值，再向计划重放提供提交前的值。
+        require(clear_commits._load_unlocked(repo, "code_review") == view["clear_target"], "Record 复核期间 clear_commit 已变化")
         return True, view["clear_expected"]
     return False, None
 
