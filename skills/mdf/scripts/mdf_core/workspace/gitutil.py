@@ -113,6 +113,11 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
         if manifest not in entries:
             raise MDFError(f"Git 树项输出缺少 {ref}:{manifest}", code="command_failed")
         entry = entries.get(path, "")
+        if not entry:
+            # 合读可能恰在 manifest 的换行处截断。用独立的原路径查询确认缺席。
+            with review_object_reads(fresh=True):
+                if run(listing, cwd=repo).stdout:
+                    raise MDFError(f"Git 树项输出不完整 {spec}", code="command_failed")
         if not listed.stderr:
             reads[os.path.abspath(repo), ("git", "ls-tree", ref, "--", f":(literal){manifest}")] = entries[manifest], ""
     else:

@@ -165,3 +165,42 @@ def test_review_commit_resolution_keeps_clear_live_and_views_separate(tmp_path, 
         with gitutil.review_object_reads(fresh=True):
             assert gitutil.run(raw, cwd=repo).stdout.strip() == head
     assert calls == [clear, fixed, clear, raw]
+
+
+def test_review_policy_confirms_missing_agents_after_complete_line(tmp_path, monkeypatch):
+    from mdf_core.reviewing.context import effective_rules
+    from mdf_core.reviewing.evidence import EvidenceSession
+
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    agents = repo / 'AGENTS.md'
+    agents.write_text('rules\n')
+    commit(repo)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    agents.unlink()
+    commit(repo)
+    absent = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    monkeypatch.setattr(gitutil, '_supports_objectmode', lambda *_: False)
+    original = gitutil.run_probe
+    truncated = []
+
+    def first_line(args, **kwargs):
+        result = original(args, **kwargs)
+        if 'ls-tree' in args and ':(literal)AGENTS.md' in args and ':(literal).mdf/manifest.yaml' in args:
+            rows = result.stdout.splitlines(keepends=True)
+            assert rows[0].endswith('\t.mdf/manifest.yaml\n')
+            if len(rows) == 2:
+                truncated.append(rows[1])
+                result.stdout = rows[0]
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gitutil, 'run_probe', first_line)
+        with EvidenceSession(repo), pytest.raises(MDFError) as failure:
+            effective_rules(repo, head, head)
+        assert len(truncated) == 1 and truncated[0].endswith('\tAGENTS.md\n')
+        assert failure.value.code == 'command_failed' and f'{head}:AGENTS.md' in str(failure.value)
+        with EvidenceSession(repo):
+            assert effective_rules(repo, absent, absent)[0]['agents'] is None
+    with EvidenceSession(repo):
+        assert effective_rules(repo, head, head)[0]['agents'] == 'rules\n'
