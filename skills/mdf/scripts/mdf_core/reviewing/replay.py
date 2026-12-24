@@ -16,7 +16,7 @@ from .evidence import (
     EvidenceSession, OriginalManifest, current_session, is_oid, json_equal, pause_session,
     read_recorded_json, require_same_evidence, verify_originals,
 )
-from .prepare import delivery_of, local, rule_changes
+from .prepare import delivery_of, rule_changes
 from .report import receipts, require, take_receipt, validate_slot
 from .worktree import sha
 
@@ -382,9 +382,11 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
                 require(left and (parent["head"] == left or local_context.closing_only(repo, parent["head"], left)), "历史报告未覆盖本轮左端点")
             extra.update(previous=prior, prior_plan=parent["plan"])
 
-        ctx = local(repo, **request, **extra, ref=saved["head"] if historical else None, anchor=anchor,
-                    bound_plan=saved["plan"] if saved else None, prior_clear=saved["prior_clear"] if historical else None,
-                    saved=saved if historical else None, planned=checked, repair=bool(delivery and original.name == "repair"))
+        ctx = local_context.local(
+            repo, **request, **extra, ref=saved["head"] if historical else None, anchor=anchor,
+            bound_plan=saved["plan"] if saved else None, prior_clear=saved["prior_clear"] if historical else None,
+            saved=saved if historical else None, planned=checked, repair=bool(delivery and original.name == "repair"),
+        )
         if root.name == "repair":
             ctx["repair_parent"] = parent
             switched = parent["plan_sha256"] if parent["plan"].get("abandoned") else parent["plan"].get("switch_root_sha256")
