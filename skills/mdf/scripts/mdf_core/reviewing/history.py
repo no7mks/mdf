@@ -116,20 +116,40 @@ def _accepted_link(result):
 
 
 def _merge_chain(repo, state, done):
-    rows, seen = [], set()
     session = current_session(repo)
     link = previous(state) if done else state.get('previous_review')
+    if not link:
+        return ()
+    # 每次从真实 state 选入口。候选顺序按完整入边区分，不保存对 left 的判权结果。
+    shared = session is not None and session.two_pass
+    if shared:
+        binding = digest(link)
+        if binding in session.merge_candidates:
+            return session.merge_candidates[binding]
+    links = session.merge_links if shared else {}
+    rows, seen = [], set()
     while link and link.get('run_dir') not in seen:
-        seen.add(link['run_dir'])
-        result = accepted(Path(link['run_dir']))
-        require(result['verification'].get('plan_sha256') == link['plan_sha256']
-                and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
-        rows.append((result['verification']['checked_head'], _accepted_link(result)))
-        parent = read_recorded_json(Path(result['root']) / 'plan.json', session, consumer='integration_bound').get('parent') or {}
-        if 'verification' not in parent:
-            break
-        link = _accepted_link(parent)
-    return rows
+        name = link['run_dir']
+        seen.add(name)
+        if name not in links:
+            result = accepted(Path(name))
+            require(result['verification'].get('plan_sha256') == link['plan_sha256']
+                    and link['verified_sha256'] == digest(result['verification']), '已验合流指纹不符')
+            end, actual = result['verification']['checked_head'], _accepted_link(result)
+            parent = read_recorded_json(Path(result['root']) / 'plan.json', session, consumer='integration_bound').get('parent') or {}
+            prior = _accepted_link(parent) if 'verification' in parent else None
+            links[name] = end, actual, prior
+        else:
+            # 相同目录可由另一状态或另一父边引用，须独立核对入边指纹。
+            end, actual, prior = links[name]
+            require(actual['plan_sha256'] == link['plan_sha256'] and actual['verified_sha256'] == link['verified_sha256'],
+                    '已验合流指纹不符')
+        rows.append((end, actual))
+        link = prior
+    ordered = tuple(rows)
+    if shared:
+        session.merge_candidates[binding] = ordered
+    return ordered
 
 
 def predecessor(repo, data, left):

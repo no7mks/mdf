@@ -772,3 +772,26 @@ def test_recorded_json_hashes_the_parsed_bytes_and_reopens_each_time(tmp_path, m
             read_recorded_json(path, session, consumer="plan_file")
     with EvidenceSession(tmp_path, phase="B") as fresh:
         assert read_recorded_json(path, fresh, consumer="plan_file") == {"field": 2}
+
+
+def test_merge_candidates_check_each_binding_and_expire_with_observation(tmp_path):
+    from mdf_core.reviewing import history
+
+    run = tmp_path / "merge"
+    _seed_layer_files(run)
+    write_json(run / "plan.json", {"head": "tip", "plan_sha256": "plan"})
+    verification = run / "verification.json"
+    write_json(verification, dict(plan_sha256="plan", checked_head="end", review_head="tip", receipts_sha256=history.receipt_digest(run)[0]))
+    link = history._accepted_link(history.accepted(run))
+    state = dict(previous_review=link)
+    with EvidenceSession(tmp_path) as session:
+        assert list(history._merge_chain(tmp_path, state, False)) == [("end", link)]
+        for key in ("plan_sha256", "verified_sha256"):
+            with pytest.raises(MDFError, match="已验合流指纹不符"):
+                history._merge_chain(tmp_path, dict(previous_review=dict(link, **{key: "other"})), False)
+        verification.unlink()
+        with history.Evaluation().reading(independent=True), pytest.raises(MDFError, match="verification.json"):
+            history._merge_chain(tmp_path, state, False)
+        session.invalidate_live()
+        with pytest.raises(MDFError, match="verification.json"):
+            history._merge_chain(tmp_path, state, False)
