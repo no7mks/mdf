@@ -19,10 +19,12 @@ from mdf_core.workspace.gitutil import git_common_dir, review_object_reads
 from .evidence_verify import (
     EDGE_OBLIGATIONS,
     EdgeCheck,
+    FileStamp,
     OriginalManifest,
     assert_session_obligations,
     build_originals,
     file_stamp,
+    file_stat_key,
     json_equal,
     require,
     require_same_evidence,
@@ -100,7 +102,7 @@ class EvidenceSession:
         self._facts: dict[tuple[Any, ...], FactRecord] = {}
         self._values: dict[tuple[Any, ...], Any] = {}
         self._consumers: dict[tuple[Any, ...], set[str]] = defaultdict(set)
-        self._files: dict[str, tuple[int, int, int, int | None, str]] = {}
+        self._files: dict[str, FileStamp] = {}
         self._dirs: dict[str, tuple[int, int, int | None]] = {}
         self._dir_members: dict[tuple[str, str], tuple[str, ...]] = {}
         self._logs: dict[tuple[str, str, str], str] = {}
@@ -111,8 +113,8 @@ class EvidenceSession:
         self._nodes: dict[tuple[Any, ...], Any] = {}
         self._diff_tree_default: dict[str, dict[str, Any]] = {}
         self._diff_tree_explicit: dict[str, dict[str, Any]] = {}
-        self._pointer_states: dict[str, tuple[int, int, int, int | None, str] | None] = {}
-        self._chain_states: dict[str, tuple[int, int, int, int | None, str] | None] = {}
+        self._pointer_states: dict[str, FileStamp | None] = {}
+        self._chain_states: dict[str, FileStamp | None] = {}
 
     def __enter__(self) -> EvidenceSession:
         self._reads_cm = review_object_reads(fresh=True)
@@ -219,7 +221,7 @@ class EvidenceSession:
 
     # --- 文件、目录、精确成员、外部日志、journal 前缀与否定事实 ---
 
-    def record_file(self, path: Path, *, consumer: str, include_mtime: bool = True) -> tuple[int, int, int, int | None, str]:
+    def record_file(self, path: Path, *, consumer: str, include_mtime: bool = True) -> FileStamp:
         target = Path(path)
         stamp = file_stamp(target, include_mtime=include_mtime)
         resolved = str(target)
@@ -269,12 +271,12 @@ class EvidenceSession:
         else:
             self.record_absence("git_attributes_absent", str(attrs), consumer=consumer)
 
-    def set_pointer_state(self, path: Path, stamp: tuple[int, int, int, int | None, str] | None) -> None:
+    def set_pointer_state(self, path: Path, stamp: FileStamp | None) -> None:
         key = str(path)
         require(key not in self._pointer_states or self._pointer_states[key] == stamp, "完整交付指针已失效")
         self._pointer_states[key] = stamp
 
-    def set_chain_state(self, path: Path, stamp: tuple[int, int, int, int | None, str] | None) -> None:
+    def set_chain_state(self, path: Path, stamp: FileStamp | None) -> None:
         key = str(path)
         require(key not in self._chain_states or self._chain_states[key] == stamp, "Recheck 链接摘要不符")
         self._chain_states[key] = stamp
@@ -313,16 +315,22 @@ class EvidenceSession:
     def assert_obligations(self) -> None:
         assert_session_obligations(self)
 
-    def drifted_files(self) -> list[str]:
-        """零 Git 调用检测同轮已核查原件是否发生内容或属性漂移。"""
+    def stat_drifted_files(self, folder: Path) -> list[str]:
+        """仅对单层直接受影响文件做 O(1) lstat 元数据探测，零字节重读，避免前缀平方读取。"""
+        base = str(folder)
+        prefix = base + os.sep
+        child_prefix = str(folder / "repair") + os.sep
+        next_prefix = str(folder / "next") + os.sep
         drifted: list[str] = []
         for raw_path, expected in self._files.items():
+            if not (raw_path.startswith(prefix) and not raw_path.startswith(child_prefix) and not raw_path.startswith(next_prefix)):
+                continue
             try:
-                actual = file_stamp(Path(raw_path), include_mtime=expected[3] is not None)
+                actual = file_stat_key(Path(raw_path), include_mtime=expected[4] is not None)
             except MDFError:
                 drifted.append(raw_path)
                 continue
-            if actual != expected:
+            if actual != expected[:5]:
                 drifted.append(raw_path)
         return drifted
 

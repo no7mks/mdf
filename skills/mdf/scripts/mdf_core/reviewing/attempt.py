@@ -140,9 +140,10 @@ def active(repo, data):
 
 
 def authorize(repo, data, review, left, head, saved=None, *, observed=None, anchor=None):
+    current = None
     if saved is None:
-        attempt = active(repo, data)
-        snap = attempt[1]['review_snapshot'] if attempt else None
+        current = active(repo, data)
+        snap = current[1]['review_snapshot'] if current else None
     else:
         snap = saved.get('review_snapshot')
     if not snap:
@@ -165,7 +166,13 @@ def authorize(repo, data, review, left, head, saved=None, *, observed=None, anch
             check_frozen_parent(repo, data, snap, anchor=anchor)
         require(confirmation.evidence() == observed.evidence(), '合流父证据已变化或丢失')
     if session is not None:
-        session.record_edge('integration_bound', f'{left}..{head}', anchor['last'] if anchor else None, historical=saved is not None)
+        session.record_edge(
+            'integration_bound', f'{left}..{head}', anchor['last'] if anchor else None,
+            historical=saved is not None,
+            attempt_path=str(current[0]) if current else None,
+            left=left, head=head, branch=data['branch'], slug=data['slug'], start=data['start_commit'],
+            ref_oids=tuple(sorted(set(refs.values()))),
+        )
     return snap
 
 

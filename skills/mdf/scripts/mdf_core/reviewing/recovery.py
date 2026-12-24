@@ -255,6 +255,7 @@ def verify_window(repo, folder, parent, report, src, window, events, *, run=None
                and e['work'] == window['work']}
     for commit, base in commits:
         require(checked.get(base) == delta(repo, base, commit), f'{base}..{commit} 与提交前 check 不符，保全现场回原入口')
+    return tuple((base, commit) for commit, base in commits)
 
 
 def binding(repo, folder, run, parent, report, saved):
@@ -282,7 +283,7 @@ def binding(repo, folder, run, parent, report, saved):
             require(json_equal(pinned, result) and saved['head'] == window['R'], '补审绑定变化，请恢复原件')
         else:
             require(sha(repo, 'HEAD') == window['R'] and git_is_clean(repo), '补审终点漂移，回原 clean R')
-        verify_window(repo, folder, parent, report, src, window, prefix, run=run)
+        window_commits = verify_window(repo, folder, parent, report, src, window, prefix, run=run)
         if session is not None:
             session.record_journal_prefix(path, run, parent['plan_sha256'], len(prefix), result['events_sha256'])
             session.record_edge(
@@ -293,6 +294,9 @@ def binding(repo, folder, run, parent, report, saved):
                 run=run,
                 parent_plan_sha256=parent['plan_sha256'],
                 log_path=src['evidence']['log_ref'],
+                window_h=window['H'],
+                window_r=window['R'],
+                window_commits=window_commits,
             )
         return result
     require(not pinned, '缺少原补审记录，恢复原件')

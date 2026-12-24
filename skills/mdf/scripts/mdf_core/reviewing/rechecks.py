@@ -329,7 +329,11 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
             if session is not None:
                 session.record_absence('no_unrecorded_recheck', str(nxt / 'recheck.json'), consumer='recheck_link')
         if session is not None:
-            session.record_edge('recheck_link', str(root), str(root.parent))
+            session.record_edge(
+                'recheck_link', str(root), str(root.parent),
+                chain_path=str(chain_path(repo, data, chain['root_sha256'])),
+                left=link['left'], review_head=link['review_head'], checked_head=link['checked_head'],
+            )
         if last_dir == parent_dir:
             _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
             report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))

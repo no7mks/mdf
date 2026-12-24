@@ -394,10 +394,11 @@ def verify_prepared_layer(repo: Path, root: Path, ctx: dict, record: dict, *, se
     verdicts.replay(root, ctx, record, report, writing=writing, pending_summary=pending_summary)
 
     if session is not None and not wrote_summary:
+        edge_coords = dict(left=record["left"], head=record["head"], dirty=record["dirty"])
         if "repair_parent" in ctx:
-            session.record_edge("repair", str(root), str(root.parent))
+            session.record_edge("repair", str(root), str(root.parent), **edge_coords)
         else:
-            session.record_edge("full_root", str(root), str(root.parent) if record.get("parent") else None)
+            session.record_edge("full_root", str(root), str(root.parent) if record.get("parent") else None, **edge_coords)
     return record, report, pending_summary
 
 
@@ -440,25 +441,20 @@ def replay_repair_ancestry(repo: Path, folder: Path, *, session: EvidenceSession
     return last_outcome
 
 
-def _check_prefix_file_drift(repo: Path, layers: list[LayerOutcome], session: EvidenceSession) -> None:
-    """推进子层前零 Git 核对已验前序层原件；若中途被改写，按父优先报出确定首错。"""
-    drifted = session.drifted_files()
-    if not drifted:
+def _check_parent_stat_drift(repo: Path, layer: LayerOutcome, session: EvidenceSession) -> None:
+    """推进直接子层前仅对本层受影响原件做 O(1) lstat；若被改写则按父优先重核本层，其余交由 Pass B。"""
+    if not session.stat_drifted_files(layer.root):
         return
-    for layer in layers:
-        prefix = str(layer.root) + os.sep
-        if any(path == str(layer.root) or path.startswith(prefix) for path in drifted):
-            saved_now = read_json(layer.root / "plan.json")
-            require(json_equal(saved_now, layer.record),
-                    f'{layer.root} 审查计划或快照漂移，轮次 {layer.record["plan"]["round_number"]}，规则 {layer.record["plan"]["rules_sha256"]}')
-            for slot in layer.record["plan"]["slots"]:
-                key = slot["slot_id"]
-                require(json_equal(read_json(layer.root / f"shard-{key}.json"), layer.ctx["packets"][key]),
-                        f"{layer.root} 分片输入被修改，槽位 {key}")
-            verify_prepared_layer(repo, layer.root, layer.ctx, layer.record, session=None, historical=True,
-                                  aggregate=False, write_summary=False, checked=None, repair_validated=True)
-            require(False, f"{layer.root} 审查计划或快照漂移")
-    require(False, "审查计划或快照漂移")
+    saved_now = read_json(layer.root / "plan.json")
+    require(json_equal(saved_now, layer.record),
+            f'{layer.root} 审查计划或快照漂移，轮次 {layer.record["plan"]["round_number"]}，规则 {layer.record["plan"]["rules_sha256"]}')
+    for slot in layer.record["plan"]["slots"]:
+        key = slot["slot_id"]
+        require(json_equal(read_json(layer.root / f"shard-{key}.json"), layer.ctx["packets"][key]),
+                f"{layer.root} 分片输入被修改，槽位 {key}")
+    verify_prepared_layer(repo, layer.root, layer.ctx, layer.record, session=None, historical=True,
+                          aggregate=False, write_summary=False, checked=None, repair_validated=True)
+    require(False, f"{layer.root} 审查计划或快照漂移")
 
 
 def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET,
@@ -509,7 +505,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
         if local_context.closing_only(repo_dir, prev_head, head) and not next_dir.exists():
             session.record_absence("no_repair", str(next_dir), consumer="repair")
             break
-        _check_prefix_file_drift(repo_dir, layers, session)
+        _check_parent_stat_drift(repo_dir, current, session)
         saved_child = _saved_layer(next_dir, session, consumer="repair")
         session.record_dir_identity(next_dir, consumer="repair")
         tip = saved_child["head"]
@@ -532,7 +528,7 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     require(not tail_repair.is_symlink() and not tail_repair.exists(), "修复链末端与 HEAD 不符")
     session.record_absence("no_repair", str(tail_repair), consumer="repair" if len(layers) > 1 else "full_root")
     verdicts.require_pass(current.report)
-    session.record_edge("entry", str(root_dir), None)
+    session.record_edge("entry", str(root_dir), None, head=head)
     return ChainOutcome(
         layers=tuple(layers), leaf_dir=folder, leaf_record=current.record, leaf_report=current.report,
         expected_parent=expected_parent, pointer=pointer, delivery=delivery, pending_summary=current.pending_summary,
@@ -590,15 +586,18 @@ def reverify_redispatch(repo: Path, raw: Path, root: Path, location: list, reque
     from . import local_context
     from .rechecks import protect_write
 
-    with EvidenceSession(repo, phase="B", two_pass=True) as session_b:
+    with EvidenceSession(repo, phase="B", two_pass=True, staging_parent=root.parent) as session_b:
         session_b.record_git_attributes(consumer="git_facts")
         require(local_context.dispatch_location(repo, raw, root) == location, f"{root} 派发期间目录变化")
         protect_write(root)
         data = delivery_of(repo)
         require(json_equal(attempt.identity(repo, data) if data else None, pass_a_record["delivery"]), "派发期间交付或合流尝试变化")
+        current_active = attempt.active(repo, data) if data else None
         if pending is not None:
-            require(json_equal(attempt.active(repo, data), pending), "派发期间合流尝试变化")
+            require(json_equal(current_active, pending), "派发期间合流尝试变化")
             attempt.check_binding(repo, root, pass_a_record)
+        else:
+            require(not current_active or root.name == "repair", "请按在途合流原请求续办")
         ctx_b, record_b = prepare_layer(repo, root, request, context_file, session=session_b, saved=None, historical=False, pure_memo=pure_memo)
         require(json_equal(record_b, pass_a_record), "审查计划或快照漂移")
         checked = pure_memo.get(root) if pure_memo is not None else None
@@ -607,7 +606,10 @@ def reverify_redispatch(repo: Path, raw: Path, root: Path, location: list, reque
         require(not (root / "next").exists() and not (root / "next").is_symlink(), f"{root} 已有后继，须原入口续办")
         session_b.record_absence("no_repair", str(root / "repair"), consumer="redispatch_target")
         session_b.record_absence("no_next", str(root / "next"), consumer="redispatch_target")
-        session_b.record_edge("redispatch_target", str(root), str(root.parent))
+        session_b.record_edge(
+            "redispatch_target", str(root), str(root.parent),
+            left=record_b["left"], head=record_b["head"], dirty=record_b["dirty"],
+        )
         session_b.assert_obligations()
         require_same_evidence(pass_a_session, session_b, exact=True, message="审查计划或快照漂移")
         return ctx_b, record_b

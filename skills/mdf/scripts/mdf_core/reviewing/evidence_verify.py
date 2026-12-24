@@ -13,6 +13,8 @@ from mdf_core.lifecycle.delivery_state import digest, read_json
 from mdf_core.workspace.gitutil import git_common_dir, git_is_clean
 from .schema import fail
 
+FileStamp = tuple[int, int, int, int, int | None, str]
+
 EDGE_OBLIGATIONS: dict[str, tuple[str, ...]] = {
     "entry": ("live_head", "live_clean_or_snapshot", "live_delivery", "git_attributes"),
     "full_root": ("plan_file", "shard_files", "receipt_files", "adjudications_or_absent", "git_facts"),
@@ -23,7 +25,7 @@ EDGE_OBLIGATIONS: dict[str, tuple[str, ...]] = {
     "integration_bound": ("active_attempt_or_historical", "frozen_snapshot", "git_facts"),
     "redispatch_target": (
         "existing_plan", "existing_shards", "existing_boundary_or_absent",
-        "existing_reports", "no_successors", "live_preconditions",
+        "existing_reports", "no_successors", "live_preconditions", "git_facts",
     ),
 }
 
@@ -44,17 +46,23 @@ def json_equal(left: Any, right: Any) -> bool:
     return left == right
 
 
-def file_stamp(target: Path, *, include_mtime: bool = True) -> tuple[int, int, int, int | None, str]:
+def file_stat_key(target: Path, *, include_mtime: bool = True) -> tuple[int, int, int, int, int | None]:
+    """零字节读取的文件元数据指纹，用于 O(1) 变更探测。"""
     try:
         info = target.lstat()
     except OSError as exc:
         raise MDFError(f"无法读取记录: {target.name}", code="invalid_delivery") from exc
     require(not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode), f"{target} 不是普通文件")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns if include_mtime else None)
+
+
+def file_stamp(target: Path, *, include_mtime: bool = True) -> FileStamp:
+    meta = file_stat_key(target, include_mtime=include_mtime)
     try:
         raw_hash = hashlib.sha256(target.read_bytes()).hexdigest()
     except OSError as exc:
         raise MDFError(f"无法读取记录: {target.name}", code="invalid_delivery") from exc
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns if include_mtime else None, raw_hash)
+    return (*meta, raw_hash)
 
 
 @dataclass(frozen=True)
@@ -70,19 +78,15 @@ class OriginalManifest:
     """由 Pass B 导出的不可变关键原件清单，供提交前锁内复核，不暴露会话对象。"""
     head: str
     delivery: dict[str, Any] | None
-    files: tuple[tuple[str, tuple[int, int, int, int | None, str]], ...]
+    files: tuple[tuple[str, FileStamp], ...]
     dirs: tuple[tuple[str, tuple[int, int, int | None]], ...]
     dir_members: tuple[tuple[tuple[str, str], tuple[str, ...]], ...]
     logs: tuple[tuple[tuple[str, str, str], str], ...]
     journal_prefixes: tuple[tuple[tuple[str, str, str], tuple[int, str]], ...]
     absent_bindings: tuple[tuple[str, str, str], ...]
     absences: tuple[tuple[str, str], ...]
-    pointer_states: tuple[tuple[str, tuple[int, int, int, int | None, str] | None], ...] = ()
-    chain_states: tuple[tuple[str, tuple[int, int, int, int | None, str] | None], ...] = ()
-
-
-def _has_fact_prefix(session: Any, prefix: str) -> bool:
-    return any(k[0].startswith(prefix) for k in session._facts)
+    pointer_states: tuple[tuple[str, FileStamp | None], ...] = ()
+    chain_states: tuple[tuple[str, FileStamp | None], ...] = ()
 
 
 def _all_members_recorded(session: Any, folder: Path, pattern: str) -> bool:
@@ -90,24 +94,49 @@ def _all_members_recorded(session: Any, folder: Path, pattern: str) -> bool:
     return names is not None and all(str(folder / name) in session._files for name in names)
 
 
+def _has_layer_git_facts(session: Any, left: Any, head: Any, *, dirty: bool = False, need_ancestor: bool = False) -> bool:
+    if not (isinstance(left, str) and left and isinstance(head, str) and head):
+        return False
+    repo_abs = session.repo_abs
+    facts = session._facts
+    if ("fixed.tree_rlz", repo_abs, "no-replace", left) not in facts:
+        return False
+    if ("fixed.tree_rlz", repo_abs, "no-replace", head) not in facts:
+        return False
+    if not dirty:
+        if ("fixed.changed_paths", repo_abs, "no-replace:diff", left, head) not in facts:
+            return False
+        if ("fixed.source_modules", repo_abs, "no-replace", head) not in facts:
+            return False
+    if need_ancestor and ("fixed.ancestor", repo_abs, "replace", left, head) not in facts:
+        return False
+    return True
+
+
 def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
-    """核对本轮该节点实际落表的文件、成员、日志、前缀、缺席与 Git 读取，绝不接受空声明。"""
+    """按具体节点路径、端点与读取视图核对本轮真实落表记录，严禁无关层串用或空声明。"""
     coords = dict(edge.coords)
     kind = edge.edge_type
+    repo_abs = session.repo_abs
+    facts = session._facts
     missing: list[str] = []
+
     if kind == "entry":
         attrs = str(git_common_dir(session.repo) / "info" / "attributes")
-        if not any(k[:2] == ("live.head", session.repo_abs) for k in session._facts):
+        head_key = ("live.head", repo_abs, "no-replace")
+        expected_head = coords.get("head")
+        if head_key not in facts or (expected_head and session._values.get(head_key) != expected_head):
             missing.append("live_head")
-        if ("live.clean", session.repo_abs) not in session._facts and ("live.snapshot", session.repo_abs) not in session._facts:
+        if ("live.clean", repo_abs) not in facts and ("live.snapshot", repo_abs) not in facts:
             missing.append("live_clean_or_snapshot")
-        deliv = session._facts.get(("live.delivery", session.repo_abs))
-        if deliv is None or (deliv.present and not any(k[:2] == ("live.identity", session.repo_abs) for k in session._facts)):
+        deliv = facts.get(("live.delivery", repo_abs))
+        if deliv is None or (deliv.present and not any(k[:2] == ("live.identity", repo_abs) for k in facts)):
             missing.append("live_delivery")
         if attrs not in session._files and ("git_attributes_absent", attrs) not in session._absences:
             missing.append("git_attributes")
     elif kind in ("full_root", "repair"):
         folder = Path(edge.node_id)
+        left, head, dirty = coords.get("left"), coords.get("head"), bool(coords.get("dirty"))
         if kind == "repair" and (not edge.parent_id or str(Path(edge.parent_id) / "plan.json") not in session._files):
             missing.append("direct_parent")
         if str(folder / "plan.json") not in session._files or str(folder) not in session._dirs:
@@ -120,9 +149,9 @@ def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
             vfile = str(folder / "adjudications.json")
             if vfile not in session._files and ("no_adjudications", vfile) not in session._absences:
                 missing.append("adjudications_or_absent")
-            if not _has_fact_prefix(session, "fixed."):
+            if not _has_layer_git_facts(session, left, head, dirty=dirty):
                 missing.append("git_facts")
-        elif not (_has_fact_prefix(session, "fixed.changed_paths") or _has_fact_prefix(session, "fixed.commits_between")):
+        elif not _has_layer_git_facts(session, left, head, dirty=dirty, need_ancestor=True):
             missing.append("repair_window")
     elif kind == "recovery_binding":
         jpath = str(coords.get("journal_path", ""))
@@ -135,39 +164,65 @@ def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
             missing.append("external_log")
         if not edge.parent_id or str(Path(edge.parent_id) / "boundary-packet.json") not in session._files:
             missing.append("parent_stamp")
-        if not (_has_fact_prefix(session, "fixed.commits_between") and _has_fact_prefix(session, "fixed.delta")):
+        win_h, win_r = coords.get("window_h"), coords.get("window_r")
+        win_commits = coords.get("window_commits") or ()
+        if (
+            not (isinstance(win_h, str) and isinstance(win_r, str) and win_commits)
+            or ("fixed.commits_between", repo_abs, "no-replace:rev-list-parents", win_h, win_r) not in facts
+            or not all(("fixed.delta", repo_abs, "no-replace:diff-raw", base, tip) in facts for base, tip in win_commits)
+        ):
             missing.append("window_commits")
     elif kind == "preserved_switch":
         source = Path(edge.node_id)
         stop_file = str(coords.get("stop_file", ""))
+        tail_raw = str(coords.get("tail_dir", ""))
+        old_head, new_head = coords.get("old_head"), coords.get("new_head")
         if not stop_file or stop_file not in session._files:
             missing.append("stop_proof")
         if str(source) not in session._dirs or str(source / "plan.json") not in session._files:
             missing.append("archive_inventory")
-        if not (_has_fact_prefix(session, "fixed.ordinary_changes") or _has_fact_prefix(session, "fixed.policy_file")):
+        if (
+            not (isinstance(old_head, str) and isinstance(new_head, str))
+            or ("fixed.ancestor", repo_abs, "replace", old_head, new_head) not in facts
+            or ("fixed.ordinary_changes", repo_abs, "no-replace:first-parent", old_head, new_head) not in facts
+        ):
             missing.append("switch_rule_diff")
-        if (str(source / "reports"), "*.json") not in session._dir_members or not any(k == "no_repair" for k, _ in session._absences):
+        tail = Path(tail_raw) if tail_raw else None
+        if (
+            tail is None
+            or (str(source / "reports"), "*.json") not in session._dir_members
+            or str(tail / "plan.json") not in session._files
+            or (str(tail / "reports"), "*.json") not in session._dir_members
+            or ("no_repair", str(tail / "repair")) not in session._absences
+        ):
             missing.append("preserved_chain")
     elif kind == "recheck_link":
         folder = Path(edge.node_id)
-        if not any(stamp is not None for stamp in session._chain_states.values()):
+        cpath = str(coords.get("chain_path", ""))
+        left, checked_head = coords.get("left"), coords.get("checked_head")
+        if not cpath or session._chain_states.get(cpath) is None:
             missing.append("chain_file")
         if str(folder / "recheck.json") not in session._files:
             missing.append("recheck_marker")
-        if (str(folder / "reports"), "*.json") not in session._dir_members:
+        if not _all_members_recorded(session, folder / "reports", "*.json"):
             missing.append("receipt_files")
-        if not _has_fact_prefix(session, "fixed."):
+        reach_key = ("fixed.reachable", repo_abs, "no-replace:rev-list", ("--no-merges", checked_head, f"^{left}"))
+        if not (isinstance(left, str) and isinstance(checked_head, str) and reach_key in facts):
             missing.append("git_facts")
     elif kind == "integration_bound":
-        has_attempt = any("integration_bound" in cs for key, cs in session._consumers.items() if key[0] == "file")
-        if not coords.get("historical") and not has_attempt:
+        attempt_path = coords.get("attempt_path")
+        if not coords.get("historical") and (not attempt_path or str(attempt_path) not in session._files):
             missing.append("active_attempt_or_historical")
-        if not _has_fact_prefix(session, "fixed.delivery_at"):
+        head, branch, slug, start = coords.get("head"), coords.get("branch"), coords.get("slug"), coords.get("start")
+        deliv_key = ("fixed.delivery_at", repo_abs, "no-replace", head, branch, slug, start)
+        if deliv_key not in facts:
             missing.append("frozen_snapshot")
-        if not _has_fact_prefix(session, "fixed."):
+        ref_oids = coords.get("ref_oids") or ()
+        if not all(("fixed.commit", repo_abs, "no-replace", oid) in facts for oid in ref_oids):
             missing.append("git_facts")
     elif kind == "redispatch_target":
         folder = Path(edge.node_id)
+        left, head, dirty = coords.get("left"), coords.get("head"), bool(coords.get("dirty"))
         if str(folder / "plan.json") not in session._files or str(folder) not in session._dirs:
             missing.append("existing_plan")
         if not _all_members_recorded(session, folder, "shard-*.json"):
@@ -181,8 +236,10 @@ def missing_for_edge(session: Any, edge: EdgeCheck) -> list[str]:
             missing.append("existing_reports")
         if ("no_repair", str(folder / "repair")) not in session._absences or ("no_next", str(folder / "next")) not in session._absences:
             missing.append("no_successors")
-        if ("live.snapshot", session.repo_abs) not in session._facts or ("live.delivery", session.repo_abs) not in session._facts:
+        if ("live.snapshot", repo_abs) not in facts or ("live.delivery", repo_abs) not in facts:
             missing.append("live_preconditions")
+        if not _has_layer_git_facts(session, left, head, dirty=dirty):
+            missing.append("git_facts")
     return missing
 
 
@@ -257,10 +314,10 @@ def verify_originals(
         if expected is None:
             require(not target.exists(), message)
         else:
-            require(file_stamp(target, include_mtime=expected[3] is not None) == expected, message)
+            require(file_stamp(target, include_mtime=expected[4] is not None) == expected, message)
 
     for raw_path, expected in originals.files:
-        require(file_stamp(Path(raw_path), include_mtime=expected[3] is not None) == expected, message)
+        require(file_stamp(Path(raw_path), include_mtime=expected[4] is not None) == expected, message)
 
     for raw_path, expected in originals.dirs:
         target = Path(raw_path)

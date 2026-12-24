@@ -227,11 +227,17 @@ def inspect_preserved_switch(repo, root, data, anchor, prior, saved, *, session=
     require(rule_diffs(repo, old['head'], info['head']) or policy_diffs(repo, old['head'], info['head']),
             '原请求起审后没有规则变化，须原入口续办')
     previous, plans, failures = collect_chain(repo, source, root, prior, session=active)
+    tail_dir = source
+    while (tail_dir / 'repair').exists():
+        tail_dir = tail_dir / 'repair'
     actual = dict(info, inventory=stamp, plans=plans, failures=failures)
     if saved or pending:
         require(json_equal(info, actual), f'旧包或停止依据发生变化 {source}')
     if active is not None:
-        active.record_edge('preserved_switch', str(source), str(root.parent), stop_file=str(stop_file))
+        active.record_edge(
+            'preserved_switch', str(source), str(root.parent),
+            stop_file=str(stop_file), tail_dir=str(tail_dir), old_head=old['head'], new_head=info['head'],
+        )
     return previous, actual
 
 
