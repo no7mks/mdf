@@ -20,7 +20,7 @@ from .report import require
 from .worktree import sha
 
 
-def build_pointer(repo, data, head, run_dir):
+def build_pointer(repo, data, head, run_dir, *, ident=None):
     from .attempt import identity
     from .history import receipt_digest
     from .local_context import destination
@@ -29,7 +29,7 @@ def build_pointer(repo, data, head, run_dir):
     checksum, last, record = receipt_digest(root)
     initial = read_json(root / "plan.json")
     return dict(
-        **identity(repo, data),
+        **(ident if ident is not None else identity(repo, data)),
         head=head,
         root=str(root),
         last=str(last),
@@ -258,7 +258,7 @@ def verify_intent_evidence(repo, body, paths, resolved_targets, states):
     require(new_chain_item is not None, "Record 恢复缺少新链目标，已保留现场")
     new_key = digest(fresh_pointer)
     expected_new = rechecks_dir / f"{new_key}.json"
-    expected_empty = empty_chain(intent_repo, data, new_key)
+    expected_empty = empty_chain(identity(intent_repo, data), new_key)
     require(resolved_targets["new_chain"] == expected_new, "Record 恢复新链路径不符，已保留现场")
     require(old_chain_item is None or resolved_targets["old_chain"] != expected_new, "Record 恢复新旧链冲突，已保留现场")
     require(

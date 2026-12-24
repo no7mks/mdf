@@ -151,12 +151,10 @@ def _target_entry(role, path, exists, exp_sha, exp_stat, target):
     )
 
 
-def _plan_targets(repo, data, pointer, previous_pointer):
-    from .attempt import identity
+def _plan_targets(repo, ident, pointer, previous_pointer):
     from .rechecks import empty_chain
 
     targets = []
-    ident = identity(repo, data)
     id_hash = digest(ident)
     ptr_path = under_common(repo, "mdf", "review-runs", f"{id_hash}.json")
     ptr_exists, ptr_val, ptr_sha, ptr_stat = file_snapshot(ptr_path)
@@ -178,7 +176,7 @@ def _plan_targets(repo, data, pointer, previous_pointer):
             targets.append(_target_entry("old_chain", old_chain_file, True, old_sha, old_stat, dict(old_val, archived=True)))
 
     new_exists, new_val, new_sha, new_stat = file_snapshot(new_chain_file)
-    empty = empty_chain(repo, data, new_key)
+    empty = empty_chain(ident, new_key)
     if new_exists:
         require(valid_empty_chain(new_val, ident, new_key, allow_archived=True), "完整根 Recheck 清单已存在且不符")
     targets.append(_target_entry("new_chain", new_chain_file, new_exists, new_sha, new_stat, empty))
@@ -187,14 +185,9 @@ def _plan_targets(repo, data, pointer, previous_pointer):
 
 
 def _apply_targets_checked(repo, body, paths, resolved_targets):
-    """全量只读预检后再逐项重核全组与目标并发布；首次用 link，替换前带 _REPLACE_GUARD 复核。"""
+    """每项写入前重新核验提交点和全组目标，首次用 link，替换前带 _REPLACE_GUARD 复核。"""
     verify_staged_files(body, paths)
     verify_target_ancestors(paths, resolved_targets)
-    pre_committed, pre_clear = classify_commit(repo, body, paths)
-    require(pre_committed and pre_clear == "TARGET", "Record 提交点状态变化，已保留现场")
-    pre_states = {item["role"]: classify_target(resolved_targets[item["role"]], item) for item in body["targets"]}
-    require(all(state != "OTHER" for state in pre_states.values()), "检测到并发赢家或未完成的 Record 混合状态，已保留现场，禁止自动续写")
-
     tag = body["op_id"][:16]
     for item in body["targets"]:
         role = item["role"]
@@ -401,8 +394,10 @@ def publish_record(repo, data, *, left, head, initial_base, run_dir, expected_cl
 
     ident = identity(repo, data)
     root = destination(repo, run_dir)
-    pointer = build_pointer(repo, data, head, run_dir)
-    targets = _plan_targets(repo, data, pointer, expected_pointer)
+    pointer = build_pointer(repo, data, head, run_dir, ident=ident)
+    if originals_outcome is not None:
+        require(json_equal(ident, originals_outcome.delivery), "Record 发布期间交付身份变化")
+    targets = _plan_targets(repo, ident, pointer, expected_pointer)
     same_value = expected_clear == head
     op_id = _compute_op_id(ident, str(repo), left, head, str(root), expected_clear, pointer, targets)
     staged = stage_dir(repo, op_id)

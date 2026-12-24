@@ -692,13 +692,14 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
 
 def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head: str, expected_pointer: Any = UNSET, expected_clear: Any = UNSET,
                           aggregate_leaf: bool = True, before_pass_b: Callable[[], Any] | None = None,
-                          layer_hook: Callable[[LayerOutcome], Any] | None = None) -> TwoPassChainOutcome:
+                          layer_hook: Callable[[LayerOutcome], Any] | None = None, entry_reads: bool = False) -> TwoPassChainOutcome:
     """只读两轮独立取证：Pass A 与 Pass B 各自独立发现、选父、验权与回放，绝不暴露会话。"""
     repo_dir = Path(repo).resolve()
     root_dir = Path(root)
     pure_memo: dict[Any, Any] = {}
 
-    with EvidenceSession(repo_dir, phase="A", two_pass=True) as session_a:
+    # 仅普通 Record 的入口与 A 属于同一只读阶段。B、恢复和幂等复核独立读取。
+    with EvidenceSession(repo_dir, phase="A", two_pass=True, entry_reads=entry_reads) as session_a:
         pass_a = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer, expected_clear=expected_clear,
                               session=session_a, aggregate_leaf=aggregate_leaf, write_summary=False,
                               pure_memo=pure_memo, layer_hook=layer_hook)

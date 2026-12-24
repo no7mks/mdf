@@ -345,23 +345,25 @@ class ClearChangedError(MDFError):
 
 
 def verify_record_chain(repo, left, head, expected_pointer, run_dir, *, expected_clear=None,
-                        check_clear=False, aggregate_leaf=True, before_pass_b=None, layer_hook=None):
+                        check_clear=False, aggregate_leaf=True, before_pass_b=None, layer_hook=None, entry_scope=None):
     """Record 专属两轮只读取证适配器：委托共享 verify_chain_two_pass，并保持 expected_clear 跨轮一致。"""
     from mdf_core.workspace import clear_commits
     from . import replay
 
     def check_between_passes():
+        if entry_scope is not None:
+            entry_scope.close()
         if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
             raise ClearChangedError()
         if before_pass_b is not None:
             before_pass_b()
-        if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
-            raise ClearChangedError()
+            if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
+                raise ClearChangedError()
 
     outcome = replay.verify_chain_two_pass(
         repo, run_dir, left=left, head=head, expected_pointer=expected_pointer,
         expected_clear=expected_clear if check_clear else replay.UNSET,
-        aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook,
+        aggregate_leaf=aggregate_leaf, before_pass_b=check_between_passes, layer_hook=layer_hook, entry_reads=entry_scope is not None,
     )
     if check_clear and clear_commits._load_unlocked(repo, 'code_review') != expected_clear:
         raise ClearChangedError()

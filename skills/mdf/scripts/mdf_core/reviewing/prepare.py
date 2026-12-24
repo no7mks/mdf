@@ -270,9 +270,7 @@ def command_review_record(args):
             return _review_record(repo, args)
         except clear_commits.ClearLockWaited as waited:
             # 已释放 clear 锁并清除本次未生效的 journal。完整重选一次，连续争用交还原入口。
-            from mdf_core.workspace.gitutil import review_object_reads
-            with review_object_reads(fresh=True):
-                return _review_record(repo, args, retry=waited)
+            return _review_record(repo, args, retry=waited)
 
 
 def _record_intent(repo, data, left, head, args):
@@ -294,12 +292,25 @@ def _record_intent(repo, data, left, head, args):
 
 
 def _review_record(repo, args, *, retry=None):
+    from contextlib import ExitStack
+    from mdf_core.workspace.gitutil import review_object_reads
+
+    # 固定对象从入口读到 A 结束。遇到恢复或幂等重验，先退出本次读取范围。
+    with ExitStack() as entry:
+        if not args.failed:
+            entry.enter_context(review_object_reads(fresh=True))
+        return _record_request(repo, args, retry, entry)
+
+
+def _record_request(repo, args, retry, entry):
     from .record_publish import is_already_recorded, journal_path, publish_record, reconcile_pending, verify_idempotent_record
 
     data = delivery_of(repo)
     left, head = sha(repo, args.against), sha(repo, args.head)
     jpath = journal_path(repo)
     if jpath.exists() or jpath.is_symlink():
+        entry.close()
+        entry = None
         if reconcile_pending(repo, holding_finish_lock=True, match_intent=_record_intent(repo, data, left, head, args)):
             emit({"ok": True, "operation": "review-record", "result": {"recorded": True}})
             return
@@ -338,6 +349,8 @@ def _review_record(repo, args, *, retry=None):
             pointer = instance_pointer(repo, data)
             if args.run_dir and is_already_recorded(repo, data, left=left, head=head, run_dir=args.run_dir,
                                                     expected_clear=clear, pointer=pointer):
+                if entry is not None:
+                    entry.close()
                 recorded = verify_idempotent_record(repo, data, left=left, head=head, initial_base=args.initial_base,
                                                     run_dir=args.run_dir, pointer=pointer)
             else:
@@ -361,7 +374,7 @@ def _review_record(repo, args, *, retry=None):
                         try:
                             outcome = verify_record_chain(
                                 repo, left, head, pointer, args.run_dir,
-                                expected_clear=clear, check_clear=True,
+                                expected_clear=clear, check_clear=True, entry_scope=entry,
                             )
                         except ClearChangedError:
                             reason = _record_rejection_reason(repo, head)

@@ -21,7 +21,7 @@ _OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 _FIXED_READ = re.compile(
     rf"(?:--no-replace-objects )?(?:rev-parse --verify (?:--end-of-options )?{_OID}\^\{{commit\}}"
     rf"|show {_OID}:(?:\.mdf/(?:modules|manifest)\.yaml|AGENTS\.md|changes/[^ ]+/delivery\.json)"
-    rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)AGENTS\.md)"
+    rf"|ls-tree {_OID} -- (?:\.mdf/modules\.yaml|:\(literal\)(?:AGENTS\.md|\.mdf/manifest\.yaml))"
     rf"|rev-list --no-merges {_OID} \^{_OID}"
     rf"|rev-list (?:--reverse --parents|--no-merges --reverse) {_OID}\.\.{_OID}"
     rf"|merge-base --is-ancestor {_OID} {_OID})"
@@ -98,12 +98,41 @@ def policy_file(repo, ref, path, *, replace=True, check=True):
             return True, text
 
     # missing 既可能是路径不存在，也可能是对象丢失。沿原路径取得诊断，不能据此补过。
-    entry = run(listing, cwd=repo).stdout
+    # 已成功从此提交读取 manifest 后，合读同一 replacement 视图的两个固定路径的 mode。
+    manifest = ".mdf/manifest.yaml"
+    if (fixed and reads is not None and replace and path == "AGENTS.md" and not missing
+            and (os.path.abspath(repo), ("git", "show", f"{ref}:{manifest}")) in reads):
+        listed = run([*listing, f":(literal){manifest}"], cwd=repo)
+        # manifest 必须在结果中。不能将截断、未知或重复行当作 AGENTS.md 缺席。
+        entries = {}
+        for row in listed.stdout.splitlines(keepends=True):
+            item = re.fullmatch(rf"[0-7]+ (?:blob|tree|commit) {_OID}\t(AGENTS\.md|\.mdf/manifest\.yaml)\n", row)
+            if not item or item[1] in entries:
+                raise MDFError(f"Git 树项输出不完整 {ref}", code="command_failed")
+            entries[item[1]] = row
+        if manifest not in entries:
+            raise MDFError(f"Git 树项输出缺少 {ref}:{manifest}", code="command_failed")
+        entry = entries.get(path, "")
+        if not listed.stderr:
+            reads[os.path.abspath(repo), ("git", "ls-tree", ref, "--", f":(literal){manifest}")] = entries[manifest], ""
+    else:
+        listed = run(listing, cwd=repo)
+        entry = listed.stdout
     if not entry:
         return None
     if not entry.startswith(("100644 blob ", "100755 blob ")):
         return False, None
+    # 各端点仍查路径与 mode。相同视图、同一路径的普通 blob 在本轮只取一次正文。
+    blob_key = None
+    if fixed and reads is not None and not missing and not listed.stderr:
+        match = re.fullmatch(rf"100(?:644|755) blob ({_OID})\t{re.escape(path)}\n", entry)
+        if match:
+            blob_key = ("policy_blob", repo, replace, check, path, match[1])
+            if blob_key in reads:
+                return True, reads[blob_key]
     shown = run(show, cwd=repo, check=check)
+    if blob_key is not None and not shown.returncode and not shown.stderr:
+        reads[blob_key] = shown.stdout
     if missing:
         if check:
             raise MDFError(f"Git 对象已丢失 {spec}", code="command_failed")
@@ -134,6 +163,14 @@ def run(
     )
     if key is not None and not completed.returncode and not completed.stderr:
         reads[key] = (completed.stdout, completed.stderr)
+    # HEAD 和 clear 每次仍实读。只有无诊断且成功的 commit 解析才能证明同视图的固定端点。
+    if (reads is not None and not completed.returncode and not completed.stderr and args[0] == "git" and "rev-parse" in args
+            and not any(k in os.environ for k in _GIT_DIR_ENV) and re.fullmatch(_OID + r"\n", completed.stdout)):
+        prefix = args[:2] if args[1:2] == ["--no-replace-objects"] else args[:1]
+        verify = ["rev-parse", "--verify"]
+        fixed = completed.stdout.strip() + "^{commit}"
+        if args[len(prefix):] in ([*verify, "HEAD^{commit}"], [*verify, "--quiet", fixed]):
+            reads[os.path.abspath(cwd), (*prefix, *verify, fixed)] = completed.stdout, ""
     if check and completed.returncode:
         raise MDFError(
             completed.stderr.strip() or f"Command failed: {' '.join(args)}",

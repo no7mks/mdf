@@ -102,3 +102,66 @@ def test_policy_read_cannot_hide_lost_or_truncated_objects(tmp_path, monkeypatch
             source_modules(repo, head)
     assert len(calls) == 1
     assert source_modules(repo, head)[1]
+
+
+def test_review_policy_blobs_recheck_modes_and_replacements_per_pass(tmp_path, monkeypatch):
+    from mdf_core.reviewing.context import effective_rules
+    from mdf_core.reviewing.evidence import EvidenceSession
+
+    repo = local_repo(tmp_path)
+    gitutil.require_git_root(repo)
+    agents = repo / 'AGENTS.md'
+    agents.write_text('rules\n')
+    commit(repo)
+    a = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    agents.chmod(0o755)
+    (repo / 'other').write_text('change')
+    commit(repo)
+    b = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    old = git(repo, 'rev-parse', a + ':AGENTS.md').stdout.strip()
+    module = git(repo, 'rev-parse', b + ':.mdf/modules.yaml').stdout.strip()
+    raw = git(repo, 'show', b + ':.mdf/modules.yaml').stdout
+    monkeypatch.setattr(gitutil, '_supports_objectmode', lambda *_: False)
+    calls = []
+    original = gitutil.run_probe
+
+    def observe(args, **kwargs):
+        calls.append(args)
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(gitutil, 'run_probe', observe)
+    for phase, expected in [('A', 'rules\n'), ('B', raw)]:
+        if phase == 'B':
+            git(repo, 'replace', old, module)
+        calls.clear()
+        with EvidenceSession(repo, phase=phase):
+            for ref in (a, b):
+                rules, _ = effective_rules(repo, ref, ref)
+                assert rules['agents'] == expected and rules['modules'] == raw
+                assert manifest_at_tree(repo, ref, required=True)
+        for path in ('AGENTS.md', '.mdf/modules.yaml'):
+            assert sum('show' in cmd and cmd[-1].endswith(':' + path) for cmd in calls) == 1
+            assert all(any('ls-tree' in cmd and ref in cmd and any(arg.endswith(path) for arg in cmd) for cmd in calls) for ref in (a, b))
+
+
+def test_review_commit_resolution_keeps_clear_live_and_views_separate(tmp_path, monkeypatch):
+    repo = local_repo(tmp_path)
+    head = git(repo, 'rev-parse', 'HEAD').stdout.strip()
+    verify = ['rev-parse', '--verify']
+    fixed = ['git', *verify, head + '^{commit}']
+    raw = ['git', '--no-replace-objects', *verify, head + '^{commit}']
+    clear = [*raw[:-1], '--quiet', raw[-1]]
+    calls = []
+    original = gitutil.run_probe
+
+    def observe(args, **kwargs):
+        calls.append(args)
+        return original(args, **kwargs)
+
+    monkeypatch.setattr(gitutil, 'run_probe', observe)
+    with gitutil.review_object_reads(fresh=True):
+        for args in (clear, raw, fixed, clear):
+            assert gitutil.run(args, cwd=repo).stdout.strip() == head
+        with gitutil.review_object_reads(fresh=True):
+            assert gitutil.run(raw, cwd=repo).stdout.strip() == head
+    assert calls == [clear, fixed, clear, raw]

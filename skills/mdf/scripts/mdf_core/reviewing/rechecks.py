@@ -20,8 +20,8 @@ def chain_path(repo, data, root_sha):
     return git_common_dir(repo) / 'mdf/review-rechecks' / digest(identity(repo, data)) / f'{root_sha}.json'
 
 
-def empty_chain(repo, data, root_sha):
-    return dict(identity=identity(repo, data), root_sha256=root_sha, links=[], links_sha256=digest([]), archived=False)
+def empty_chain(ident, root_sha):
+    return dict(identity=ident, root_sha256=root_sha, links=[], links_sha256=digest([]), archived=False)
 
 
 def chain_key(pointer):
@@ -36,7 +36,7 @@ def load_chain(repo, data, pointer, *, archived=False):
     from .record_publish import read_consistent, recovery_unarchived_chain
     if not pointer:
         read_consistent(repo, lambda: None)
-        return empty_chain(repo, data, None)
+        return empty_chain(identity(repo, data), None)
     key = chain_key(pointer)
     path = chain_path(repo, data, key)
     session = current_session(repo)
@@ -47,7 +47,7 @@ def load_chain(repo, data, pointer, *, archived=False):
                 require(not path.is_symlink(), f'{path} 不得为 symlink')
                 session.record_absence('chain_absent', str(path), consumer='recheck_link')
                 session.set_chain_state(path, None)
-            return empty_chain(repo, data, key)
+            return empty_chain(identity(repo, data), key)
         value = read_recorded_json(path, session, consumer='recheck_link')
         if session is not None:
             session.set_chain_state(path, session._files[str(path)])

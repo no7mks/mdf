@@ -90,11 +90,13 @@ def pause_session():
 class EvidenceSession:
     """严格限定在单次 CLI 单轮观察（A 或 B）内的独立取证表。严禁跨轮或跨锁复用。"""
 
-    def __init__(self, repo: Path | str, *, phase: str = "A", two_pass: bool = True, staging_parent: Path | None = None) -> None:
+    def __init__(self, repo: Path | str, *, phase: str = "A", two_pass: bool = True, staging_parent: Path | None = None,
+                 entry_reads: bool = False) -> None:
         self.repo = Path(repo).resolve()
         self.repo_abs = os.path.abspath(self.repo)
         self.phase = phase
         self.two_pass = two_pass
+        self._entry_reads = entry_reads
         self._staging_parent = str(Path(staging_parent).resolve()) if staging_parent is not None else None
         self.env_snapshot = os.environ.copy()
         self._token = None
@@ -121,7 +123,7 @@ class EvidenceSession:
         self._checks: list[OriginalCheck] = []
 
     def __enter__(self) -> EvidenceSession:
-        self._reads_cm = review_object_reads(fresh=True)
+        self._reads_cm = review_object_reads(fresh=not self._entry_reads)
         self._reads_cm.__enter__()
         self._token = _SESSION.set(self)
         return self
@@ -499,7 +501,16 @@ class EvidenceSession:
         return self._fixed(("fixed.tree_rlz", self.repo_abs, "no-replace", ref), "no-replace", loader, oids=(ref,), consumer=consumer, copy_fn=deepcopy)
 
     def tree_full(self, ref: str, loader: Callable[[], dict[str, str]], *, consumer: str = "measure") -> dict[str, str]:
-        return self._fixed(("fixed.tree_full", self.repo_abs, "no-replace", ref), "no-replace", loader, oids=(ref,), consumer=consumer, copy_fn=dict)
+        # measure 已确认 repo 为根。原始全树的 -rlz 比 -r -z --full-tree 多 size 列。
+        tree_key = ("fixed.tree_rlz", self.repo_abs, "no-replace", ref)
+
+        def files():
+            if tree_key not in self._values:
+                return loader()
+            self._consumers[tree_key].add(consumer)
+            return {path: row["oid"] for path, row in self._values[tree_key].items() if row["mode"] in ("100644", "100755")}
+
+        return self._fixed(("fixed.tree_full", self.repo_abs, "no-replace", ref), "no-replace", files, oids=(ref,), consumer=consumer, copy_fn=dict)
 
     def blob_text(self, ref: str, path: str, loader: Callable[[], str], *, consumer: str = "measure") -> str:
         return self._fixed(("fixed.blob_text", self.repo_abs, "no-replace", ref, path), "no-replace", loader, oids=(ref,), consumer=consumer)

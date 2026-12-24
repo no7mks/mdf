@@ -942,3 +942,30 @@ def test_record_v3_cli_maps_concurrent_clear_change_between_passes_to_clear_chan
             repo, nxt_left, head2, old_ptr, nxt, expected_clear=old_ptr["head"], check_clear=True,
         )
     assert exc.value.code == "invalid_review_report"
+
+
+def test_record_v3_fixed_reads_end_before_pass_b_and_publication(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing.evidence import current_session
+    from mdf_core.workspace import gitutil
+
+    repo, run, _ = repair_chain(python_exe, tmp_path, 1)
+    head = sha(repo)
+    seen = []
+    original = gitutil.run_probe
+
+    def observe(args, **kwargs):
+        session = current_session(repo)
+        seen.append((session.phase if session else None, args))
+        return original(args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gitutil, "_supports_objectmode", lambda *_: False)
+        patch.setattr(gitutil, "run_probe", observe)
+        assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    # 入口与 A 共享固定 module 正文，B 重新读取。两轮均从本轮带 size 的原始树投影测量输入。
+    assert [phase for phase, args in seen if "show" in args and args[-1].endswith(":.mdf/modules.yaml")] == [None, "B"]
+    assert [phase for phase, args in seen if args[-3:] == ["ls-tree", "-rlz", head]] == ["A", "B"]
+    assert not any("--full-tree" in args for _, args in seen)
+    # 同一发布计划只取一次身份，锁内和落盘后各自重新确认。
+    assert [phase for phase, args in seen if "config" in args and args[-1].endswith(".mdf-instance")] == [None, "A", "B", None, None, None]
+    assert clear_commits.load(repo, "code_review") == head
