@@ -683,3 +683,55 @@ def test_read_consistent_retries_when_journal_appears_mid_read(python_exe, tmp_p
     assert got == "consistent"
     assert calls == [1, 2]
     assert ptr_path.is_file() and not jpath.exists()
+
+
+def test_failed_rerecord_reactivates_archived_empty_chain_and_rejects_corrupt_chain(python_exe, tmp_path, monkeypatch):
+    """--failed 后合法空归档链允许原根重录并恢复为活动空链；错身份/错摘要/非空旧链拒绝；缺 run 不授权。"""
+    repo, run, _ = repair_chain(python_exe, tmp_path, 0)
+    data = delivery_of(repo)
+    left = read(run / "plan.json")["left"]
+    head = sha(repo)
+    ptr_path = pointer_file(repo, data)
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    original_ptr = read(ptr_path)
+    chain_file = chain_path(repo, data, digest(original_ptr))
+    assert read(chain_file)["archived"] is False and read(chain_file)["links"] == []
+
+    failed = payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", left, "--head", head, "--failed"))["result"]
+    assert failed == {"recorded": False, "reason": "invalidated"}
+    assert not ptr_path.exists() and clear_commits.load(repo, "code_review") is None
+    archived_chain = read(chain_file)
+    assert archived_chain["archived"] is True and archived_chain["links"] == []
+
+    bad_chains = [
+        dict(archived_chain, identity=dict(archived_chain["identity"], instance="wrong-instance")),
+        dict(archived_chain, root_sha256="0" * 64),
+        dict(archived_chain, links_sha256="0" * 64),
+        dict(archived_chain, links=[{"root": str(run)}], links_sha256=digest([{"root": str(run)}])),
+        dict(archived_chain, archived=1),
+    ]
+    for mutated in bad_chains:
+        save(chain_file, mutated)
+        denied = record(python_exe, repo, run)
+        assert denied.returncode == 1 and error_of(denied)["error"] == "invalid_review_report"
+        assert not ptr_path.exists() and clear_commits.load(repo, "code_review") is None
+
+    save(chain_file, archived_chain)
+    _crash_after_clear_replace(monkeypatch, repo, run, python_exe)
+    assert record_publish.journal_path(repo).is_file() and not ptr_path.exists()
+    assert read(chain_file)["archived"] is True
+
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    assert not record_publish.journal_path(repo).exists()
+    assert read(ptr_path) == original_ptr
+    active_chain = load_chain(repo, data, original_ptr, archived=False)
+    assert active_chain["archived"] is False and active_chain["links"] == []
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    assert read(chain_file)["archived"] is False
+
+    (repo / "src/more.py").write_text("more = 1\n")
+    commit(repo)
+    no_run = payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", original_ptr["head"], "--head", sha(repo)))["result"]
+    assert no_run == {"recorded": False, "reason": "run_dir_required"}
+    assert read(ptr_path) == original_ptr and clear_commits.load(repo, "code_review") == original_ptr["head"]
+

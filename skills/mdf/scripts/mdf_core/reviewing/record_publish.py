@@ -182,10 +182,17 @@ def _target_entry(role, path, exists, exp_sha, exp_stat, target):
     )
 
 
-def _valid_empty_new_chain(value, empty, ident, new_key):
-    return _json_equal(value, empty) or (
-        value.get("links") == [] and value.get("archived") is False
-        and _json_equal(value.get("identity"), ident) and value.get("root_sha256") == new_key
+def _valid_empty_chain(value, ident, root_sha, *, allow_archived):
+    if not isinstance(value, dict) or set(value) != {"identity", "root_sha256", "links", "links_sha256", "archived"}:
+        return False
+    archived = value.get("archived")
+    if type(archived) is not bool or (archived and not allow_archived):
+        return False
+    return (
+        _json_equal(value.get("identity"), ident)
+        and value.get("root_sha256") == root_sha
+        and value.get("links") == []
+        and value.get("links_sha256") == digest([])
     )
 
 
@@ -214,8 +221,8 @@ def _plan_targets(repo, data, pointer, previous_pointer):
     new_exists, new_val, new_sha, new_stat = _file_snapshot(new_chain_file)
     empty = empty_chain(repo, data, new_key)
     if new_exists:
-        require(_valid_empty_new_chain(new_val, empty, ident, new_key), "完整根 Recheck 清单已存在且不符")
-    targets.append(_target_entry("new_chain", new_chain_file, new_exists, new_sha, new_stat, new_val if new_exists else empty))
+        require(_valid_empty_chain(new_val, ident, new_key, allow_archived=True), "完整根 Recheck 清单已存在且不符")
+    targets.append(_target_entry("new_chain", new_chain_file, new_exists, new_sha, new_stat, empty))
     targets.append(_target_entry("pointer", ptr_path, ptr_exists, ptr_sha, ptr_stat, pointer))
     return targets
 
@@ -630,10 +637,21 @@ def _verify_intent_evidence(repo, body, paths, resolved_targets, states):
     expected_empty = empty_chain(intent_repo, data, new_key)
     require(resolved_targets["new_chain"] == expected_new, "Record 恢复新链路径不符，已保留现场")
     require(old_chain_item is None or resolved_targets["old_chain"] != expected_new, "Record 恢复新旧链冲突，已保留现场")
+    require(
+        _valid_empty_chain(new_chain_item["target"], body["identity"], new_key, allow_archived=False)
+        and _json_equal(new_chain_item["target"], expected_empty),
+        "Record 恢复新链内容不符，已保留现场",
+    )
     if new_chain_item["expected_exists"]:
-        require(_valid_empty_new_chain(new_chain_item["target"], expected_empty, body["identity"], new_key), "Record 恢复新链内容不符，已保留现场")
-    else:
-        require(_json_equal(new_chain_item["target"], expected_empty), "Record 恢复新链内容不符，已保留现场")
+        allowed_pre = {digest(expected_empty), digest(dict(expected_empty, archived=True))}
+        require(new_chain_item["expected_sha256"] in allowed_pre, "Record 恢复已有新链旧摘要不符，已保留现场")
+        if states["new_chain"] == "EXPECTED":
+            cur_new = read_json(resolved_targets["new_chain"])
+            require(
+                _valid_empty_chain(cur_new, body["identity"], new_key, allow_archived=True)
+                and digest(cur_new) == new_chain_item["expected_sha256"],
+                "Record 恢复已有新链内容不符，已保留现场",
+            )
 
 
 def _apply_targets_checked(repo, body, paths, resolved_targets):
