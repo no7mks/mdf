@@ -24,7 +24,8 @@ Layer 1（共享只读探针、域投影、分段存储与平台接口 — 同�
   └── internal/forge            [后续 Step 2D / 5A / 6A]
 
 Layer 2（正交垂直领域包 — 彼此零互相 import）
-  └── check / worktree / verify / review / fact / pr / workitem / release / dist [后续 Wave 1–4]
+  ├── internal/worktree         [已落位 · Step 2B]  同级/裸仓 worktree 拓扑、start/to/to deploy、CleanWorktree、无 rebase squash、开发 dispatch_hint
+  └── check / verify / review / fact / pr / workitem / release / dist [后续 Wave 1–4]
 
 Layer 3（单一权威路由与一次性迁移器）
   └── internal/route / internal/importv3 [后续 Wave 3 / 5]
@@ -49,3 +50,4 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | [`internal/testutil`](../../internal/testutil/testutil.go) | Layer 4 | 测试专用：`AssertErrCode`、`AssertExitErrCode`、`SnapshotDir`、`AssertRepoUnchanged`、`InitTempGitRepo`、`BuildSynthRepo`、`GitCallCounter`、`RequireReleaseTier`；生产代码严禁引用。 |
 | [`.mdf/config.yaml`](../../.mdf/config.yaml) | Config | 本仓自身 Repo-Scope 配置（`trunk: v4`，`merge_mode: pr`，声明 9 个模块，无薄入口、无 pin）。 |
 | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | CI | `test`（构建/`vet`/基础套件/`race`）与 `auto-merge`（`needs: [test]`、仅 `base == v4`、精确 SHA、`workflow` 变更安全让路）。 |
+| [`internal/worktree`](../../internal/worktree/topology.go) | Layer 2 | 同级与裸仓 linked `common-dir` 拓扑解析、`start`/`to`（含常驻 detached `to deploy`）、`CleanWorktree` 安全清理原语、基于 Git 原生可达性与 `commit-tree`+CAS `update-ref` 的无 `rebase` `squash`，以及 `design`/`implement`/`clarify` 纯只读 `dispatch_hint`。 |
