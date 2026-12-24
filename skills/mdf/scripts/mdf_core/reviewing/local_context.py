@@ -173,11 +173,21 @@ def boundary_input(repo, root, ctx, *, checked=None):
 
 
 @review_object_reads()
-def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None):
+def verify_run(repo, root, *, historical=False, aggregate=False, original=None, writing=False, prefix=None,
+               direct_parent=None, write_summary=True, return_outcome=False):
+    from . import replay
+
     saved = saved_layer(root)
-    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical, original=original, prefix=prefix)
-    checked = prefix.get(root, {}) if prefix else None
-    return verify_prepared(repo, root, ctx, record, historical=historical, aggregate=aggregate, writing=writing, checked=checked)
+    ctx, record = prepare_run(repo, root, saved['request'], saved=saved, historical=historical,
+                              original=original, prior_repair=direct_parent, prefix=prefix)
+    checked = prefix.get(root) if prefix is not None else None
+    rec, rep, pending = replay.verify_prepared_layer(
+        repo, root, ctx, record, session=current_session(repo), historical=historical,
+        aggregate=aggregate, write_summary=write_summary, writing=writing, checked=checked,
+    )
+    if return_outcome:
+        return replay.LayerOutcome(root=root, ctx=ctx, record=rec, report=rep, pending_summary=pending)
+    return rec, rep
 
 
 def verify_prepared(repo, root, ctx, record, *, historical, aggregate=False, writing=False, checked=None):

@@ -457,9 +457,24 @@ def _check_parent_stat_drift(repo: Path, layer: LayerOutcome, session: EvidenceS
     require(False, f"{layer.root} 审查计划或快照漂移")
 
 
+def _check_pass_b_layer_drift(layer_root: Path, session_b: EvidenceSession, pass_a_files: dict[str, Any] | None) -> None:
+    """Pass B 真实重读单层后，按本层文件指纹内存比对 Pass A，避免前序层 mtime 漂移拖到子层。"""
+    if pass_a_files is None:
+        return
+    prefix = str(layer_root) + os.sep
+    child_prefix = str(layer_root / "repair") + os.sep
+    next_prefix = str(layer_root / "next") + os.sep
+    for raw_path, actual in session_b._files.items():
+        if raw_path.startswith(prefix) and not raw_path.startswith(child_prefix) and not raw_path.startswith(next_prefix):
+            expected = pass_a_files.get(raw_path)
+            if expected is not None:
+                require(actual == expected, "审查计划或快照漂移")
+
+
 def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_pointer: Any = UNSET,
                  session: EvidenceSession, aggregate_leaf: bool = True, write_summary: bool = False,
-                 pure_memo: dict[Any, Any] | None = None, layer_hook: Callable[[LayerOutcome], Any] | None = None) -> ChainOutcome:
+                 pure_memo: dict[Any, Any] | None = None, layer_hook: Callable[[LayerOutcome], Any] | None = None,
+                 _pass_a_files: dict[str, Any] | None = None) -> ChainOutcome:
     """单轮（A 或 B）内完整正向归约 root -> repair* -> leaf，不做前缀回放。"""
     from . import local_context
     from .rechecks import last_parent
@@ -488,8 +503,15 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
     if not has_child:
         session.record_absence("no_repair", str(first_repair), consumer="full_root")
 
-    current = replay_layer(repo_dir, root_dir, saved, session=session, historical=saved["head"] != head,
-                           aggregate=aggregate_leaf and not has_child, write_summary=write_summary, pure_memo=pure_memo)
+    if session.phase == "A":
+        current = local_context.verify_run(
+            repo_dir, root_dir, historical=saved["head"] != head, aggregate=aggregate_leaf and not has_child,
+            write_summary=write_summary, prefix=pure_memo, return_outcome=True,
+        )
+    else:
+        current = replay_layer(repo_dir, root_dir, saved, session=session, historical=saved["head"] != head,
+                               aggregate=aggregate_leaf and not has_child, write_summary=write_summary, pure_memo=pure_memo)
+        _check_pass_b_layer_drift(root_dir, session, _pass_a_files)
     request = current.record["request"]
     require(current.record["left"] == left, "左端点已变化")
     require(not request["against"] and not request["single"] and request["frozen"] is None, "局部审查不得推进 clear")
@@ -515,9 +537,17 @@ def replay_chain(repo: Path, root: Path, *, left: str, head: str, expected_point
         child_has_next = grandchild.exists()
         if not child_has_next:
             session.record_absence("no_repair", str(grandchild), consumer="repair")
-        child = replay_layer(repo_dir, next_dir, saved_child, session=session, historical=tip != head,
-                             aggregate=aggregate_leaf and not child_has_next, write_summary=write_summary,
-                             direct_parent=(current.record, current.report), pure_memo=pure_memo)
+        if session.phase == "A":
+            child = local_context.verify_run(
+                repo_dir, next_dir, historical=tip != head, aggregate=aggregate_leaf and not child_has_next,
+                write_summary=write_summary, direct_parent=(current.record, current.report),
+                prefix=pure_memo, return_outcome=True,
+            )
+        else:
+            child = replay_layer(repo_dir, next_dir, saved_child, session=session, historical=tip != head,
+                                 aggregate=aggregate_leaf and not child_has_next, write_summary=write_summary,
+                                 direct_parent=(current.record, current.report), pure_memo=pure_memo)
+            _check_pass_b_layer_drift(next_dir, session, _pass_a_files)
         require(child.record["left"] == prev_head and child.record["head"] == tip, "修复窗端点不符")
         if layer_hook is not None:
             layer_hook(child)
@@ -555,7 +585,7 @@ def verify_chain_two_pass(repo: Path | str, root: Path | str, *, left: str, head
     with EvidenceSession(repo_dir, phase="B", two_pass=True) as session_b:
         pass_b = replay_chain(repo_dir, root_dir, left=left, head=head, expected_pointer=expected_pointer,
                               session=session_b, aggregate_leaf=aggregate_leaf, write_summary=False,
-                              pure_memo=pure_memo, layer_hook=None)
+                              pure_memo=pure_memo, layer_hook=None, _pass_a_files=session_a._files)
         session_b.assert_obligations()
         originals = session_b.export_originals(head=head, delivery=pass_b.delivery)
 

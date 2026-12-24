@@ -734,4 +734,3 @@ def test_failed_rerecord_reactivates_archived_empty_chain_and_rejects_corrupt_ch
     no_run = payload(mdf(python_exe, "review-record", "--repo", str(repo), "--against", original_ptr["head"], "--head", sha(repo)))["result"]
     assert no_run == {"recorded": False, "reason": "run_dir_required"}
     assert read(ptr_path) == original_ptr and clear_commits.load(repo, "code_review") == original_ptr["head"]
-
