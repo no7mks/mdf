@@ -438,6 +438,37 @@ def _forge_old_chain_journal(repo, orig_body, mutated_old_target):
     return marker, staged
 
 
+def test_record_v3_observes_each_recheck_edge_once_per_pass(python_exe, tmp_path, monkeypatch):
+    from mdf_core.reviewing import rechecks
+    from test_review_recheck import finish, recheck, reviewed
+
+    repo, _, parent = reviewed(python_exe, tmp_path)
+    markers = []
+    for n in range(3):
+        left = sha(repo)
+        (repo / "src/own.py").write_text(f"recheck = {n}\n")
+        commit(repo)
+        parent, _ = recheck(python_exe, repo, left, parent)
+        markers.append(parent / "recheck.json")
+    (repo / "src/own.py").write_text("ordinary = 1\n")
+    commit(repo)
+    nxt = parent / "next"
+    payload(packet(python_exe, repo, nxt))
+    finish(python_exe, repo, nxt)
+    seen = []
+    read_original = rechecks.read_recorded_json
+
+    def observe(path, session, **kwargs):
+        if path.name == "recheck.json":
+            seen.append((session.phase, path))
+        return read_original(path, session, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rechecks, "read_recorded_json", observe)
+        assert payload(record(python_exe, repo, nxt))["result"] == {"recorded": True}
+    assert seen == [(phase, marker) for phase in ("A", "B") for marker in markers]
+
+
 def test_record_v3_reobserves_git_after_clear_lock_contention(python_exe, tmp_path, monkeypatch):
     repo, run, _ = repair_chain(python_exe, tmp_path, 1)
     attrs = tmp_path / "outside.attributes"

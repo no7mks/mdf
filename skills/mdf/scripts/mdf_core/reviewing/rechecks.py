@@ -76,6 +76,10 @@ def last_parent(repo, data, pointer, *, archived=False):
 
 def _last_parent(repo, data, pointer, *, archived=False):
     chain = load_chain(repo, data, pointer, archived=archived)
+    return _parent_at(pointer, chain)
+
+
+def _parent_at(pointer, chain):
     if not chain['links']:
         return pointer
     link = chain['links'][-1]
@@ -274,7 +278,7 @@ def inputs_digest(root):
     return digest(rows)
 
 
-def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None, prefix=False):
+def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links=None, proofs=None, prefix=False, origin=None):
     from .history import receipt_digest, rebuild
     from .verdicts import require_pass
     session = current_session(repo)
@@ -302,10 +306,10 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
         require(link['identity'] == identity(repo, data) and link['root_sha256'] == chain['root_sha256'], 'Recheck 链接身份不符')
         expect_parent = chain['root_sha256'] if index == 0 else digest(chain['links'][index - 1])
         require(link['parent_sha256'] == expect_parent and link['purpose'] == 'verify_recheck', 'Recheck 链接顺序不符')
-        initial = read_json(Path(link['root']) / 'plan.json')
+        initial = read_recorded_json(Path(link['root']) / 'plan.json', session, consumer='recheck_link')
         require(initial['left'] == link['left'] and initial['head'] == link['head']
                 and initial['plan_sha256'] == link['plan_sha256'], 'Recheck 根端点不符')
-        reviewed_gap(repo, cursor_head, link['left'], data, proofs=proofs, frozen=initial['plan'])
+        gap = reviewed_gap(repo, cursor_head, link['left'], data, proofs=proofs, frozen=initial['plan'])
         root, last = Path(link['root']), Path(link['last'])
         marker = read_recorded_json(root / 'recheck.json', session, consumer='recheck_link')
         require(type(marker.get('index')) is int and json_equal(marker, dict(identity=link['identity'], root_sha256=link['root_sha256'], index=index,
@@ -318,13 +322,31 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
                 message='Recheck 回执已变化', consumer='recheck_link',
             )
         require(inputs_digest(root) == link['inputs_sha256'], 'Recheck 输入已变化')
-        record, report = rebuild(repo, last, data, initial, checksum)
+        if origin is None:
+            record, report = rebuild(repo, last, data, initial, checksum)
+        else:
+            from .replay import RecheckParent, replay_repair_ancestry
+            if index == 0:
+                base = initial.get('parent')
+                require(isinstance(base, dict) and digest(base) == chain['root_sha256']
+                        and json_equal(_parent_at(base, chain), pointer), '完整交付指针已失效')
+                record, report = origin
+            prior_links = chain['links'][:index]
+            anchor = _parent_at(base, dict(chain, links=prior_links, links_sha256=digest(prior_links)))
+            require(str(root.parent) == last_dir == anchor['last'] and root.name == 'next', 'Recheck 父链末端不符')
+            require(tip['plan_sha256'] == link['last_plan_sha256'], 'Recheck 末层端点不符')
+            outcome = replay_repair_ancestry(
+                repo, last, session=session, historical=True, write_summary=False,
+                recheck_parent=RecheckParent(anchor, record, report, gap),
+            )
+            record, report = outcome.record, outcome.report
         require_pass(report)
         require(record['plan'].get('purpose') == 'verify_recheck' or is_recheck(record), '普通 against 包不得追认为 Recheck')
         replay_windows(repo, root, data)
         require(record['head'] == link['review_head'], 'Recheck 末层端点不符')
         reviewed_gap(repo, link['review_head'], link['checked_head'], data, proofs=proofs, frozen=link)
         own.extend(reachable(repo, '--no-merges', link['checked_head'], '^' + link['left']))
+        report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))
         cursor_head, last_dir = link['checked_head'], link['last']
         nxt = Path(link['last']) / 'next'
         if not prefix and index == len(chain['links']) - 1:
@@ -340,7 +362,6 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
             )
         if last_dir == parent_dir:
             _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
-            report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))
             return record, report, chain
         if not (ancestor(repo, cursor_head, left) or ancestor(repo, left, cursor_head) or cursor_head == left):
             fail('材料区间不是祖先链', left=cursor_head, head=left, reason='not_ancestor',
@@ -349,8 +370,6 @@ def replay_links(repo, data, pointer, parent_dir, left, *, archived=False, links
             details=dict(left=left, head=None, commit=None, path=None, missing_receipt=None,
                          reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
     _gap_or_ordinary(repo, cursor_head, left, data, proofs=proofs)
-    if report:
-        report = dict(report, local_commits=sorted(set(report.get('local_commits', ())) | set(own)))
     return record, report, chain
 
 

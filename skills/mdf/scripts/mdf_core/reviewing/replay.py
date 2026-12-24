@@ -24,6 +24,14 @@ UNSET = object()
 
 
 @dataclass(frozen=True)
+class RecheckParent:
+    anchor: dict
+    record: dict
+    report: dict
+    bindings: dict
+
+
+@dataclass(frozen=True)
 class LayerOutcome:
     root: Path
     ctx: dict[str, Any]
@@ -257,6 +265,7 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
                   session: EvidenceSession | None = None, saved: dict | None = None, historical: bool = False,
                   original: Path | None = None, direct_parent: tuple[dict, dict] | None = None,
                   pure_memo: dict[Any, Any] | None = None,
+                  recheck_parent: RecheckParent | None = None,
                   parent_summary_out: list[tuple[Path, dict[str, Any]]] | None = None) -> tuple[dict, dict]:
     """单层非递归归约：消费已验 direct_parent 或从原生来源独立选父并生成 (ctx, record)。"""
     from . import local_context
@@ -292,7 +301,16 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
             guard = guard_dispatch(repo, root, request, data)
             request = dict(request, purpose="verify_recheck", identity=delivery, left=guard["left"],
                            head=guard["head"], parent_sha256=guard["parent_sha256"])
-        if snap:
+        if recheck_parent is not None:
+            # 仅本次链中紧邻的 Recheck 根可消费上一层的结果。repair 仍须按自己的父轮验权。
+            require(historical and not snap and request.get("verify_recheck") and request["single"] and frozen is None
+                    and request["against"] == saved["left"] and json_equal(request.get("identity"), delivery)
+                    and json_equal(anchor, recheck_parent.anchor)
+                    and request.get("parent_sha256") == digest(anchor.get("link") or anchor), "Recheck 历史前缀不符")
+            parent, prior = recheck_parent.record, recheck_parent.report
+            bindings.update(recheck_parent.bindings)
+            extra = dict(previous=prior, prior_plan=parent["plan"])
+        elif snap:
             left = snap["base"]
             anchor = saved["parent"] if historical else history.predecessor(repo, data, left)
             if anchor and "replaced" in anchor:
@@ -486,9 +504,9 @@ def verify_prepared_layer(repo: Path, root: Path, ctx: dict, record: dict, *, se
 def replay_layer(repo: Path, root: Path, saved: dict, *, session: EvidenceSession | None, historical: bool,
                  aggregate: bool = False, write_summary: bool = False, writing: bool = False,
                  original: Path | None = None, direct_parent: tuple[dict, dict] | None = None,
-                 pure_memo: dict[Any, Any] | None = None) -> LayerOutcome:
+                 pure_memo: dict[Any, Any] | None = None, recheck_parent: RecheckParent | None = None) -> LayerOutcome:
     ctx, record = prepare_layer(repo, root, saved["request"], None, session=session, saved=saved, historical=historical,
-                                original=original, direct_parent=direct_parent, pure_memo=pure_memo)
+                                original=original, direct_parent=direct_parent, pure_memo=pure_memo, recheck_parent=recheck_parent)
     checked = pure_memo.get(root) if pure_memo is not None else None
     record, report, pending = verify_prepared_layer(repo, root, ctx, record, session=session, historical=historical,
                                                     aggregate=aggregate, write_summary=write_summary, writing=writing, checked=checked)
@@ -497,7 +515,8 @@ def replay_layer(repo: Path, root: Path, saved: dict, *, session: EvidenceSessio
 
 def replay_repair_ancestry(repo: Path, folder: Path, *, session: EvidenceSession | None = None, historical: bool = False,
                            aggregate: bool = False, write_summary: bool = True, writing: bool = False,
-                           original: Path | None = None, pure_memo: dict[Any, Any] | None = None) -> LayerOutcome:
+                           original: Path | None = None, pure_memo: dict[Any, Any] | None = None,
+                           recheck_parent: RecheckParent | None = None) -> LayerOutcome:
     """线性前向归约 owner -> ... -> folder，替代旧递归 prepare_run/verify_run 回调。"""
     active = session or current_session(repo)
     chain = discover_repair_chain(folder, session=active)
@@ -516,6 +535,7 @@ def replay_repair_ancestry(repo: Path, folder: Path, *, session: EvidenceSession
             write_summary=write_summary if is_leaf else False,
             writing=writing if is_leaf else False,
             original=orig_dir, direct_parent=parent_pair, pure_memo=pure_memo,
+            recheck_parent=recheck_parent if idx == 0 else None,
         )
         parent_pair = (last_outcome.record, last_outcome.report)
     assert last_outcome is not None

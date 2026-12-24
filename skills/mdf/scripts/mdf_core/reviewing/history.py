@@ -394,7 +394,12 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
     require_pass(report)
     links = source.get('rechecks') or []
     if links:
-        record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links, proofs=proofs, prefix=prefix)
+        # 普通 next 已从完整根验至此处。冻结证明或独立合流评估仍按各自的入边验权。
+        direct = session is not None and session.two_pass and proofs is None and _evaluation.get() is None
+        if direct:
+            require(str(last) == source.get('origin_last'), '上轮修复链不完整')
+        record, report, _ = replay_links(repo, data, source, str(parent), left, archived=True, links=links,
+                                         proofs=proofs, prefix=prefix, origin=(record, report) if direct else None)
         return record, report, verified
     if not prefix:
         marker = parent / 'next/recheck.json'
