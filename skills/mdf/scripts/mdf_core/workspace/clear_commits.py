@@ -19,6 +19,10 @@ _COMMIT_HOOKS = ContextVar("clear_commit_hooks", default=None)
 class ClearLockWaited(MDFError):
     """等待 clear 锁使 Record 的 Git 取证失效，须在释放锁后重选输入。"""
 
+    def __init__(self, expected_clear):
+        super().__init__("等待 clear 锁后须重新核验审查输入，请重试", code="finish_busy")
+        self.expected_clear = expected_clear
+
 
 @contextmanager
 def commit_hooks(*, before_write=None, after_write=None, journal_op_id=None):
@@ -117,7 +121,7 @@ def _update(repo, key, head, value, expected, items=None):
                 if sha(repo, "HEAD") != head or not git_is_clean(repo) or _load_unlocked(repo, key) != expected:
                     return False
                 if waited:
-                    raise ClearLockWaited("等待 clear 锁后须重新核验审查输入，请重试", code="finish_busy")
+                    raise ClearLockWaited(expected)
                 state = _read(path)
                 state = {name: state[name] for name in KEYS if name in state}
                 if value is None:

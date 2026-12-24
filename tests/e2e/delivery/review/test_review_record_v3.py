@@ -498,6 +498,54 @@ def test_record_v3_reobserves_git_after_clear_lock_contention(python_exe, tmp_pa
     assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
 
 
+def test_record_v3_keeps_first_expected_clear_across_lock_retry(python_exe, tmp_path, monkeypatch):
+    repo, run, layer = repair_chain(python_exe, tmp_path, 0)
+    assert payload(record(python_exe, repo, run))["result"] == {"recorded": True}
+    data = delivery_of(repo)
+    pointer = instance_pointer(repo, data)
+    chain = chain_path(repo, data, digest(pointer))
+    nxt = _start_round_two(python_exe, repo, layer)
+    peer = tmp_path / "peer"
+    git(repo, "worktree", "add", "--detach", str(peer), "develop")
+    peer_head = sha(peer)
+    journal = record_publish.journal_path(repo)
+    flock, cleanup = fcntl.flock, record_publish.cleanup_artifacts
+
+    def contend_once(key, expected):
+        attempts = []
+
+        def contend(fd, op):
+            if journal.exists() and op == (fcntl.LOCK_EX | fcntl.LOCK_NB) and not attempts:
+                attempts.append(op)
+                raise BlockingIOError()
+            flock(fd, op)
+
+        def after_cleanup(*args, **kwargs):
+            cleanup(*args, **kwargs)
+            if len(attempts) == 1:
+                assert not journal.exists()
+                assert clear_commits.record(peer, key, peer_head, expected=expected)
+                attempts.append(key)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fcntl, "flock", contend)
+            patch.setattr(record_publish, "cleanup_artifacts", after_cleanup)
+            result = payload(record(python_exe, repo, nxt))["result"]
+        assert attempts == [fcntl.LOCK_EX | fcntl.LOCK_NB, key] and not journal.exists()
+        return result
+
+    for expected in (pointer["head"], None):
+        assert contend_once("code_review", expected) == {"recorded": False, "reason": "clear_changed"}
+        assert clear_commits.load(repo, "code_review") == peer_head
+        assert read(pointer_file(repo, data)) == pointer and not read(chain)["archived"]
+        assert clear_commits.invalidate(peer, "code_review", peer_head, expected=peer_head)
+
+    assert contend_once("verify_smoke", None) == {"recorded": True}
+    assert clear_commits.load(repo, "verify_smoke") == peer_head
+    assert clear_commits.load(repo, "code_review") == sha(repo)
+    assert read(chain)["archived"] and instance_pointer(repo, data)["head"] == sha(repo)
+
+
 def test_record_v3_rechecks_originals_and_identity_inside_clear_lock(python_exe, tmp_path, monkeypatch):
     """P1-1: 等待 clear_lock 后移走父回执、切到同 OID detached HEAD 或篡改已写汇总，均在锁内拒绝且不推进状态。"""
     repo, run, _ = repair_chain(python_exe, tmp_path / "wait-parent", 1)

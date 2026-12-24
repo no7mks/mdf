@@ -268,11 +268,11 @@ def command_review_record(args):
     with finish_lock(repo):
         try:
             return _review_record(repo, args)
-        except clear_commits.ClearLockWaited:
+        except clear_commits.ClearLockWaited as waited:
             # 已释放 clear 锁并清除本次未生效的 journal。完整重选一次，连续争用交还原入口。
             from mdf_core.workspace.gitutil import review_object_reads
             with review_object_reads(fresh=True):
-                return _review_record(repo, args)
+                return _review_record(repo, args, retry=waited)
 
 
 def _record_intent(repo, data, left, head, args):
@@ -293,7 +293,7 @@ def _record_intent(repo, data, left, head, args):
         return None
 
 
-def _review_record(repo, args):
+def _review_record(repo, args, *, retry=None):
     from .record_publish import is_already_recorded, journal_path, publish_record, reconcile_pending, verify_idempotent_record
 
     data = delivery_of(repo)
@@ -311,6 +311,8 @@ def _review_record(repo, args):
         reason = "dirty_worktree"
     elif args.head != head or head != sha(repo, "HEAD"):
         reason = "head_mismatch"
+    elif retry is not None and clear != retry.expected_clear:
+        reason = "clear_changed"
     else:
         from mdf_core.execution.modules import source_modules
         config, _ = source_modules(repo, head)
