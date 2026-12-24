@@ -22,6 +22,8 @@ const (
 	ErrShallowHistory Code = "ERR_SHALLOW_HISTORY"
 	// ErrMergeConflict indicates unresolved merge conflicts in the working tree or index.
 	ErrMergeConflict Code = "ERR_MERGE_CONFLICT"
+	// ErrCheckFailed indicates one or more deterministic repository check invariants failed.
+	ErrCheckFailed Code = "ERR_CHECK_FAILED"
 )
 
 // Error is a structured error carrying a stable machine Code.

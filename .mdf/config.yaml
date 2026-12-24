@@ -75,6 +75,8 @@ modules:
       - gitprobe
       - scope
       - store
+      - factindex
+      - check
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:
@@ -87,4 +89,39 @@ modules:
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/testutil"
     lint_cmd: "go vet ./internal/testutil"
     docs: none
+    parallel: true
+  factindex:
+    path: internal/factindex
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+      - scope
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/factindex"
+    lint_cmd: "go vet ./internal/factindex"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  changelog:
+    path: internal/changelog
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/changelog"
+    lint_cmd: "go vet ./internal/changelog"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  check:
+    path: internal/check
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+      - scope
+      - factindex
+      - changelog
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/check"
+    lint_cmd: "go vet ./internal/check"
+    docs:
+      - docs/system/overview.md
     parallel: true

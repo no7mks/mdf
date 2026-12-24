@@ -125,6 +125,9 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 		for _, extra := range mod.ExtraInputs {
 			add(extra)
 		}
+		for _, doc := range mod.Docs {
+			add(doc)
+		}
 	}
 	out := make([]string, 0, len(seen))
 	for p := range seen {
@@ -536,16 +539,59 @@ func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, dif
 	}
 }
 
+func isExplicitModuleDocPath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
+	for _, mod := range curCfg.Modules {
+		if matchesAnyPrefix(p, mod.Docs) {
+			return true
+		}
+	}
+	if baseValid {
+		for _, mod := range baseCfg.Modules {
+			if matchesAnyPrefix(p, mod.Docs) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasExcludedDirSegment(p string) bool {
+	slash := strings.LastIndexByte(p, '/')
+	if slash < 0 {
+		return false
+	}
+	dir := p[:slash]
+	for len(dir) > 0 {
+		next := strings.IndexByte(dir, '/')
+		var seg string
+		if next < 0 {
+			seg = dir
+			dir = ""
+		} else {
+			seg = dir[:next]
+			dir = dir[next+1:]
+		}
+		switch seg {
+		case "vendor", "node_modules", "dist", "build", "gen", "generated":
+			return true
+		}
+	}
+	return false
+}
+
 func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []gitprobe.TreeDiff) CheckScope {
 	var paths []string
 	for _, d := range diffs {
 		p := d.Path
-		if (matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p)) ||
+		if (d.FromExist && !d.ToExist) ||
 			isContractPath(p, curCfg, baseCfg, baseValid) ||
 			isReviewRulePath(p, curCfg, baseCfg, baseValid) ||
+			isExplicitModuleDocPath(p, curCfg, baseCfg, baseValid) ||
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg)) {
+			p == "CHANGELOG.md" || p == "changes" || strings.HasPrefix(p, "changes/") ||
+			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !hasExcludedDirSegment(p)) ||
+			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !hasExcludedDirSegment(p)) {
 			paths = append(paths, p)
 		}
 	}
