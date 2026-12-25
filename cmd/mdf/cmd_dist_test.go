@@ -279,6 +279,40 @@ func TestGitInitAndUpgradeCLIE2EN4B3AndN4B4(t *testing.T) {
 	writeRelFile(t, repo, ".github/workflows/mdf-ci.yml", string(customCI))
 	runGitInDir(t, repo, "add", ".")
 	runGitInDir(t, repo, "commit", "-m", "pin mdf v4.0.0")
+
+	// Paired negative (#115): pinned repo with uncommitted config edits must reject init --unpinned [--force] [--plan]
+	// with exact ERR_DIST_ALREADY_INITIALIZED, zero writes, healthy status, and working pinned --force recovery.
+	cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
+	committedCfg := mustReadFile(t, cfgPath)
+	unsavedCfg := committedCfg + "# my unsaved edits\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
+	writeRelFile(t, repo, ".mdf/config.yaml", unsavedCfg)
+	snapPinned := testutil.SnapshotDir(t, repo)
+	for _, rejectArgs := range [][]string{
+		{"init", "--unpinned"},
+		{"init", "--unpinned", "--plan"},
+		{"init", "--unpinned", "--force", "--plan"},
+		{"init", "--unpinned", "--force"},
+	} {
+		code, stdout, stderr = runCLIWithEnv(t, bin40, repo, env40, rejectArgs...)
+		testutil.AssertExitErrCode(t, code, stdout, stderr, 1, dist.ErrAlreadyInitialized)
+		if strings.Contains(stderr, "pass --force") {
+			t.Fatalf("%v stderr must not suggest --force: %q", rejectArgs, stderr)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapPinned)
+	}
+	code, stdout, stderr = runCLIWithEnv(t, bin40, repo, env40, "status")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
+		t.Fatalf("status after rejected init --unpinned --force failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLIWithEnv(t, bin40, repo, env40, "init", "--version", "v4.0.0", "--checksums-sha256", sum40, "--force", "--release-base-url", url40)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
+		t.Fatalf("paired pinned --force recovery failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if got := mustReadFile(t, cfgPath); got != unsavedCfg {
+		t.Fatalf("pinned --force recovery altered uncommitted config:\ngot:\n%s\nwant:\n%s", got, unsavedCfg)
+	}
+	writeRelFile(t, repo, ".mdf/config.yaml", committedCfg)
+
 	runGitInDir(t, repo, "checkout", "-b", "chore/upgrade-41")
 
 	// 3) Pure upgrade v4.0.0 -> v4.1.0 (default WITHOUT --with-ci):

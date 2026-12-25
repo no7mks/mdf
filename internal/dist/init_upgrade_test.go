@@ -377,7 +377,7 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 
 		// Plan unpinned -> zero writes.
 		planRes, err := Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Plan: true})
-		if err != nil || planRes.Applied || !planRes.Unpinned {
+		if err != nil || planRes.Applied || !planRes.Unpinned || len(planRes.PlannedFiles) != 2 || planRes.PlannedFiles[0] != ".gitignore" || planRes.PlannedFiles[1] != ".mdf/config.yaml" {
 			t.Fatalf("unpinned plan = (%+v, %v)", planRes, err)
 		}
 		testutil.AssertRepoUnchanged(t, repo, before)
@@ -391,6 +391,44 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 		if err != nil || noopRes.Applied || !noopRes.Noop {
 			t.Fatalf("unpinned noop = (%+v, %v)", noopRes, err)
 		}
+
+		// Existing unpinned config with uncommitted comments, modules, and extra fields:
+		// --unpinned --force only fills missing .gitignore entries and preserves config bytes.
+		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
+		richCfg := []byte("# user comment\ntrunk: main\nmerge_mode: pr\ndisposable_ignored:\n  - tmp/\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"true\"\n# unsaved module\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n")
+		if err := os.WriteFile(cfgPath, richCfg, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		giPath := filepath.Join(repo, ".gitignore")
+		if err := os.WriteFile(giPath, []byte("*.log\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snapRich := testutil.SnapshotDir(t, repo)
+
+		forcePlan, err := Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Force: true, Plan: true})
+		if err != nil || forcePlan.Applied || forcePlan.Noop || len(forcePlan.PlannedFiles) != 1 || forcePlan.PlannedFiles[0] != ".gitignore" {
+			t.Fatalf("unpinned --force --plan on existing config = (%+v, %v)", forcePlan, err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRich)
+
+		forceApply, err := Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Force: true})
+		if err != nil || !forceApply.Applied || len(forceApply.WrittenFiles) != 1 || forceApply.WrittenFiles[0] != ".gitignore" {
+			t.Fatalf("unpinned --force on existing config = (%+v, %v)", forceApply, err)
+		}
+		gotCfg, err := os.ReadFile(cfgPath)
+		if err != nil || !bytes.Equal(gotCfg, richCfg) {
+			t.Fatalf("existing unpinned config was altered:\ngot:\n%s\nwant:\n%s", gotCfg, richCfg)
+		}
+		snapAfterGI := testutil.SnapshotDir(t, repo)
+		noopPlan, err := Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Force: true, Plan: true})
+		if err != nil || noopPlan.Applied || !noopPlan.Noop || len(noopPlan.PlannedFiles) != 0 {
+			t.Fatalf("unpinned --force --plan noop = (%+v, %v)", noopPlan, err)
+		}
+		noopForce, err := Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Force: true})
+		if err != nil || noopForce.Applied || !noopForce.Noop {
+			t.Fatalf("unpinned --force noop = (%+v, %v)", noopForce, err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapAfterGI)
 	})
 
 	t.Run("pinned plan, negative confirmation/tamper, apply, noop, conflict, force", func(t *testing.T) {
@@ -453,8 +491,33 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 			t.Fatalf("repeat init = (%+v, %v)", noopRes, err)
 		}
 
-		// Different version without --force -> ERR_DIST_ALREADY_INITIALIZED, zero writes.
+		// Add uncommitted user comments, modules, and extra fields on pinned repo:
+		// --unpinned (with/without --force, --plan/apply) must reject with ERR_DIST_ALREADY_INITIALIZED and zero writes.
+		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
+		origCfg, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsavedSuffix := "# my unsaved edits\ndisposable_ignored:\n  - tmp/\nmodules:\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
+		if err := os.WriteFile(cfgPath, append(append([]byte(nil), origCfg...), []byte(unsavedSuffix)...), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		snapV40 := testutil.SnapshotDir(t, repo)
+		for _, uOpts := range []InitOptions{
+			{RepoRoot: repo, Unpinned: true},
+			{RepoRoot: repo, Unpinned: true, Plan: true},
+			{RepoRoot: repo, Unpinned: true, Force: true, Plan: true},
+			{RepoRoot: repo, Unpinned: true, Force: true},
+		} {
+			_, err = Init(ctx, uOpts)
+			testutil.AssertErrCode(t, err, ErrAlreadyInitialized)
+			if strings.Contains(err.Error(), "pass --force") {
+				t.Fatalf("rejection hint must not suggest --force: %v", err)
+			}
+			testutil.AssertRepoUnchanged(t, repo, snapV40)
+		}
+
+		// Different version without --force -> ERR_DIST_ALREADY_INITIALIZED, zero writes.
 		_, err = Init(ctx, InitOptions{
 			RepoRoot:        repo,
 			Version:         "v4.1.0",
@@ -465,7 +528,7 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 		testutil.AssertErrCode(t, err, ErrAlreadyInitialized)
 		testutil.AssertRepoUnchanged(t, repo, snapV40)
 
-		// With --force -> succeeds.
+		// Paired recovery: pinned --force succeeds and preserves uncommitted comments, modules, and extra fields.
 		forceRes, err := Init(ctx, InitOptions{
 			RepoRoot:        repo,
 			Version:         "v4.1.0",
@@ -476,6 +539,10 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 		})
 		if err != nil || !forceRes.Applied || forceRes.Version != "v4.1.0" {
 			t.Fatalf("force init = (%+v, %v)", forceRes, err)
+		}
+		gotAfterForce, err := os.ReadFile(cfgPath)
+		if err != nil || !strings.Contains(string(gotAfterForce), unsavedSuffix) {
+			t.Fatalf("pinned --force lost uncommitted config content:\n%s", gotAfterForce)
 		}
 	})
 }
@@ -608,12 +675,18 @@ func TestUpgradeRollbackHalfBrokenRecoveryAndPreserveCIN4B4(t *testing.T) {
 		t.Fatalf("upgrade --with-ci did not update mdf-ci.yml")
 	}
 
-	// Positive 3: Half-broken recovery (delete boot.ps1 and corrupt boot.sh) -> Upgrade --plan & Upgrade converge in one step (B4).
+	// Positive 3: Half-broken recovery (delete boot.ps1 and corrupt boot.sh) -> unpinned --force still rejects cleanly, Upgrade converges in one step (B4).
 	if err := os.Remove(filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh"), []byte("#!/bin/sh\nMDF_VERSION=\"v0.0.1\"\n"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	snapHalfBroken := testutil.SnapshotDir(t, repo)
+	for _, planFlag := range []bool{true, false} {
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Force: true, Plan: planFlag})
+		testutil.AssertErrCode(t, err, ErrAlreadyInitialized)
+		testutil.AssertRepoUnchanged(t, repo, snapHalfBroken)
 	}
 	planBroken, err := Upgrade(ctx, UpgradeOptions{
 		RepoRoot:       repo,
