@@ -1,0 +1,818 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/route"
+	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/worktree"
+)
+
+type deliverEnvelope struct {
+	OK       bool          `json:"ok"`
+	Command  string        `json:"command"`
+	Data     deliverOutput `json:"data"`
+	Warnings []string      `json:"warnings,omitempty"`
+}
+
+func runDeliverInProc(t *testing.T, workDir string, forceOnce bool, cli forge.PRClient, args ...string) (deliverEnvelope, error) {
+	t.Helper()
+	deps := prWatchDeps{
+		Runner: forge.OSExecRunner{},
+		Git:    gitprobe.ExecGitRunner{},
+		Clock:  pr.RealClock{},
+		Client: cli,
+	}
+	reg := NewRegistry()
+	var cmd Command
+	if forceOnce {
+		cmd = newNextCommand(deps)
+	} else {
+		cmd = newDeliverCommand(deps)
+	}
+	reg.Register(cmd)
+
+	var outBuf, errBuf bytes.Buffer
+	err := cmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: workDir, Registry: reg}, args)
+	if err != nil {
+		if outBuf.Len() != 0 {
+			t.Fatalf("error path must keep stdout empty, got %q (err=%v)", outBuf.String(), err)
+		}
+		return deliverEnvelope{}, err
+	}
+	var env deliverEnvelope
+	if uErr := json.Unmarshal(outBuf.Bytes(), &env); uErr != nil {
+		t.Fatalf("unmarshal deliver output: %v\nraw:\n%s", uErr, outBuf.String())
+	}
+	return env, nil
+}
+
+// TestDeliverB1RemoteAndLocalLandingZeroRerun covers B1 across:
+//   - Repro 1: pr mode merged + fetched + cache wiped + bomb test_cmd -> 0 reruns, close-out
+//   - Stale tracking ref + cache wiped (bare --no-ff AND Squash PR) -> 0 reruns, close-out
+//   - Repro 9: PR merged + remote branch auto-deleted + stale tracking -> 0 push (no resurrection), 0 duplicate PR
+//   - Repro 2 & Repro 8: local mode manual --no-ff & FF merge + cache wiped -> 0 reruns, close-out (strictly separated from cleanup auth)
+//   - Controls: unpushed local H2 ahead of merged PR, unmerged branch, reusing same branch name, truly empty branch, offline dev, --until, status/--dry-run
+func TestDeliverB1RemoteAndLocalLandingZeroRerun(t *testing.T) {
+	bin := getSharedDeliveryBin(t)
+
+	t.Run("B1_pr_merged_fetched_cache_wiped_and_until_next_controls", func(t *testing.T) {
+		isolateUserConfig(t)
+		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+		bombFile := filepath.Join(t.TempDir(), "BOMB_R1")
+
+		cfg := fmt.Sprintf(`trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'touch %s; exit 99'"
+    docs:
+      - docs/system/a.md
+`, bombFile)
+		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/r1", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: r1")
+		runGitDel(t, st.WorktreePath, "push", "origin", "feat/r1")
+
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge r1", "origin/feat/r1")
+		runGitDel(t, other, "push", "origin", "v4")
+		runGitDel(t, st.WorktreePath, "fetch", "origin", "v4")
+
+		// Wipe local delivery cache completely (#42).
+		rInfo, _ := gitprobe.DiscoverRepo(st.WorktreePath)
+		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
+
+		// 1) deliver --yolo (in-process): zero reruns, returns already_merged + close-out, does NOT delete worktree!
+		got, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 Repro1 deliver --yolo failed: %v", err)
+		}
+		if !got.OK || got.Data.Status != "already_merged" || !got.Data.Route.RemoteMerged ||
+			got.Data.Route.NextStage != route.StageCloseOut || got.Data.Route.Verify.Status != route.GateBypassedRM {
+			t.Fatalf("B1 Repro1 unexpected deliver --yolo output: %+v", got)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 Repro1 bomb test_cmd MUST NOT execute on already-merged branch!")
+		}
+		if _, err := os.Stat(st.WorktreePath); err != nil {
+			t.Fatalf("B1 Repro1 deliver --yolo must NOT auto-delete worktree: %v", err)
+		}
+
+		// 2) Non-yolo deliver & next -> awaiting_confirmation + close-out.
+		gotNoYolo, err := runDeliverInProc(t, st.WorktreePath, false, nil)
+		if err != nil || gotNoYolo.Data.Status != "awaiting_confirmation" || gotNoYolo.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 Repro1 non-yolo deliver = %+v err=%v", gotNoYolo, err)
+		}
+		gotNext, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+		if err != nil || gotNext.Data.Status != "awaiting_confirmation" || gotNext.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 Repro1 next = %+v err=%v", gotNext, err)
+		}
+
+		// 3) --until pr / --until close-out -> stopped_until + RemoteMerged + StageCloseOut.
+		for _, untilStage := range []string{"pr", "close-out"} {
+			gotUntil, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--until", untilStage, "--yolo")
+			if err != nil || gotUntil.Data.Status != "stopped_until" || !gotUntil.Data.Route.RemoteMerged || gotUntil.Data.Route.NextStage != route.StageCloseOut {
+				t.Fatalf("B1 Repro1 --until %s = %+v err=%v", untilStage, gotUntil, err)
+			}
+		}
+
+		// 4) E2E subprocess check with compiled binary.
+		rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, env, "deliver", "--yolo")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"remote_merged": true`) || !strings.Contains(out, `"next_stage": "close-out"`) {
+			t.Fatalf("B1 Repro1 E2E deliver --yolo failed: rc=%d out=%q err=%q", rc, out, errS)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 Repro1 E2E bomb test_cmd executed!")
+		}
+	})
+
+	t.Run("B1_pr_stale_tracking_cache_wiped_bare_noff_and_squash_zero_rerun", func(t *testing.T) {
+		isolateUserConfig(t)
+		bombFile := filepath.Join(t.TempDir(), "BOMB_STALE")
+
+		cfg := fmt.Sprintf(`trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'touch %s; exit 99'"
+    docs:
+      - docs/system/a.md
+`, bombFile)
+		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		// Subcase A: bare remote --no-ff merge, NO local fetch (stale tracking ref!), cache wiped, client == nil!
+		runGitDel(t, repo, "checkout", "-b", "feat/stale-noff")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: stale noff")
+		runGitDel(t, repo, "push", "origin", "feat/stale-noff")
+
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge stale-noff", "origin/feat/stale-noff")
+		runGitDel(t, other, "push", "origin", "v4")
+
+		rInfo, _ := gitprobe.DiscoverRepo(repo)
+		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
+
+		// Note: local refs/remotes/origin/v4 is STILL at base; evalOnce sees StageVerify (NOT StagePR!).
+		got, err := runDeliverInProc(t, repo, false, nil, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 stale-tracking bare noff deliver --yolo err: %v", err)
+		}
+		if got.Data.Status != "already_merged" || !got.Data.Route.RemoteMerged || got.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 stale-tracking bare noff unexpected: %+v", got)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 stale-tracking bare noff executed bomb test_cmd!")
+		}
+
+		// Subcase B: Squash PR merged on origin/v4, NO local fetch (stale tracking!), cache wiped, bomb test_cmd!
+		runGitDel(t, repo, "checkout", "-b", "feat/stale-squash", "v4")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: stale squash")
+		hSq := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		writeFileDel(t, other, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+		runGitDel(t, other, "add", ".")
+		runGitDel(t, other, "commit", "-m", "feat: stale squash (#88)")
+		sqSHA := runGitDel(t, other, "rev-parse", "HEAD")
+		runGitDel(t, other, "push", "origin", "v4")
+
+		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
+		cliSq := &fakePRClientDelivery{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 88, State: "closed", Merged: true, SameRepo: true,
+					HeadRef: "feat/stale-squash", BaseRef: "v4", HeadSHA: hSq, MergeCommitSHA: sqSHA,
+				}, nil
+			},
+		}
+		gotSq, err := runDeliverInProc(t, repo, false, cliSq, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 stale-tracking squash deliver --yolo err: %v", err)
+		}
+		if gotSq.Data.Status != "already_merged" || !gotSq.Data.Route.RemoteMerged ||
+			gotSq.Data.Route.NextStage != route.StageCloseOut || gotSq.Data.Landing == nil || gotSq.Data.Landing.Mode != pr.LandingSquashOrRebase {
+			t.Fatalf("B1 stale-tracking squash unexpected: %+v", gotSq)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 stale-tracking squash executed bomb test_cmd!")
+		}
+	})
+
+	t.Run("B1_Repro9_remote_merged_and_branch_auto_deleted_no_resurrect_no_dup_pr", func(t *testing.T) {
+		isolateUserConfig(t)
+		cfg := "trunk: v4\nmerge_mode: pr\n"
+		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		runGitDel(t, repo, "checkout", "-b", "feat/r9")
+		writeFileDel(t, repo, "docs/note.md", "# note\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "docs: note")
+		h9 := runGitDel(t, repo, "rev-parse", "HEAD")
+		runGitDel(t, repo, "push", "origin", "feat/r9")
+
+		// Merge on remote and auto-delete remote branch feat/r9; do NOT fetch locally!
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge r9", "origin/feat/r9")
+		m9 := runGitDel(t, other, "rev-parse", "HEAD")
+		runGitDel(t, other, "push", "origin", "v4")
+		runGitDel(t, other, "push", "origin", "--delete", "feat/r9")
+
+		if lsBefore := runGitDel(t, repo, "ls-remote", "--heads", bare, "feat/r9"); lsBefore != "" {
+			t.Fatalf("expected remote feat/r9 deleted before test, got %q", lsBefore)
+		}
+
+		cli := &fakePRClientDelivery{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 99, State: "closed", Merged: true, SameRepo: true,
+					HeadRef: "feat/r9", BaseRef: "v4", HeadSHA: h9, MergeCommitSHA: m9,
+				}, nil
+			},
+		}
+		got, err := runDeliverInProc(t, repo, false, cli, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 Repro9 deliver --yolo err: %v", err)
+		}
+		if got.Data.Status != "already_merged" || !got.Data.Route.RemoteMerged || got.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 Repro9 unexpected output: %+v", got)
+		}
+		if cli.createN != 0 {
+			t.Fatalf("B1 Repro9 MUST NOT call CreatePR, got createN=%d", cli.createN)
+		}
+		if lsAfter := runGitDel(t, repo, "ls-remote", "--heads", bare, "feat/r9"); lsAfter != "" {
+			t.Fatalf("B1 Repro9 MUST NOT resurrect deleted remote branch feat/r9, got %q", lsAfter)
+		}
+
+		// Also verify via E2E subprocess with fake gh shim + real github.Client (via insteadOf) on POSIX.
+		if runtime.GOOS != "windows" {
+			// Reset local tracking ref back to base and configure GitHub remote with insteadOf so real github.Client runs!
+			baseSHA := runGitDel(t, repo, "rev-parse", "v4")
+			runGitDel(t, repo, "update-ref", "refs/remotes/origin/v4", baseSHA)
+			runGitDel(t, repo, "config", "--local", "url."+bare+".insteadOf", "https://github.com/no7mks/mdf.git")
+			runGitDel(t, repo, "remote", "set-url", "origin", "https://github.com/no7mks/mdf.git")
+			fakeBin := t.TempDir()
+			ghLog := filepath.Join(fakeBin, "gh.log")
+			ghScript := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %q
+case "$*" in
+  *"--method POST"*)
+    echo '{"number":100,"state":"open","head":{"sha":"%s","ref":"feat/r9","repo":{"full_name":"no7mks/mdf"}},"base":{"sha":"%s","ref":"v4","repo":{"full_name":"no7mks/mdf"}},"title":"dup"}'
+    exit 0
+    ;;
+esac
+echo '[{"number":99,"state":"closed","merged":true,"merged_at":"2026-12-25T00:00:00Z","merge_commit_sha":"%s","head":{"sha":"%s","ref":"feat/r9","repo":{"full_name":"no7mks/mdf"}},"base":{"sha":"%s","ref":"v4","repo":{"full_name":"no7mks/mdf"}},"title":"old"}]'
+`, ghLog, h9, baseSHA, m9, h9, baseSHA)
+			if err := os.WriteFile(filepath.Join(fakeBin, "gh"), []byte(ghScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := []string{
+				"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME"),
+				"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			}
+			rc, out, errS := runCLIWithEnv(t, bin, repo, env, "deliver", "--yolo")
+			if rc != 0 || errS != "" || !strings.Contains(out, `"remote_merged": true`) || !strings.Contains(out, `"next_stage": "close-out"`) {
+				t.Fatalf("B1 Repro9 E2E failed: rc=%d out=%q err=%q", rc, out, errS)
+			}
+			if lsAfterE2E := runGitDel(t, repo, "ls-remote", "--heads", bare, "feat/r9"); lsAfterE2E != "" {
+				t.Fatalf("B1 Repro9 E2E resurrected deleted remote branch: %q", lsAfterE2E)
+			}
+			logBytes, _ := os.ReadFile(ghLog)
+			if !strings.Contains(string(logBytes), "pulls?head=") {
+				t.Fatalf("B1 Repro9 E2E expected real github.Client ResolvePR call, gh.log=%q", string(logBytes))
+			}
+			if strings.Contains(string(logBytes), "POST") {
+				t.Fatalf("B1 Repro9 E2E must not POST duplicate PR, gh.log:\n%s", string(logBytes))
+			}
+		}
+	})
+
+	t.Run("B1_Repro2_and_Repro8_local_manual_noff_and_ff_merge_cache_wiped_and_cleanup_separation", func(t *testing.T) {
+		isolateUserConfig(t)
+		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+		bombFile := filepath.Join(t.TempDir(), "BOMB_LOCAL")
+
+		cfg := fmt.Sprintf(`trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'touch %s; exit 99'"
+    docs:
+      - docs/system/a.md
+`, bombFile)
+		base, repo, _ := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+
+		// Repro 2: local manual --no-ff merge + cache wiped + bomb test_cmd!
+		st2, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/r2", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st2.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, st2.WorktreePath, "add", ".")
+		runGitDel(t, st2.WorktreePath, "commit", "-m", "feat: r2")
+		runGitDel(t, repo, "merge", "--no-ff", "-m", "merge r2", "feat/r2")
+
+		rInfo, _ := gitprobe.DiscoverRepo(repo)
+		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
+
+		got2, err := runDeliverInProc(t, st2.WorktreePath, false, nil, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 Repro2 deliver --yolo err: %v", err)
+		}
+		if got2.Data.Status != "already_merged" || !got2.Data.Route.RemoteMerged || got2.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 Repro2 unexpected output: %+v", got2)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 Repro2 bomb test_cmd executed!")
+		}
+
+		// Repro 8: local Fast-Forward merge + cache wiped!
+		st8, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/r8", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st8.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 8 }\n")
+		runGitDel(t, st8.WorktreePath, "add", ".")
+		runGitDel(t, st8.WorktreePath, "commit", "-m", "feat: r8")
+		runGitDel(t, repo, "merge", "--ff-only", "feat/r8")
+		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
+
+		got8, err := runDeliverInProc(t, st8.WorktreePath, false, nil, "--yolo")
+		if err != nil {
+			t.Fatalf("B1 Repro8 deliver --yolo err: %v", err)
+		}
+		if got8.Data.Status != "already_merged" || !got8.Data.Route.RemoteMerged || got8.Data.Route.NextStage != route.StageCloseOut {
+			t.Fatalf("B1 Repro8 unexpected output: %+v", got8)
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("B1 Repro8 bomb test_cmd executed!")
+		}
+
+		// Strict separation of merged vs cleanup authorization: non-MDF branch backup/old is NOT deleted by deliver,
+		// and close-out still refuses with ERR_WORKTREE_PROTECTED!
+		runGitDel(t, repo, "branch", "backup/old", "v4~1")
+		beforeSnap := testutil.SnapshotDir(t, base)
+		rc, out, errS := runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "backup/old")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
+		testutil.AssertRepoUnchanged(t, base, beforeSnap)
+	})
+
+	t.Run("B1_controls_unpushed_unmerged_reuse_branch_truly_empty_offline_and_dry_run", func(t *testing.T) {
+		isolateUserConfig(t)
+		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+		cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		// Control 1: Truly empty branch started via mdf start -> status / next / deliver --yolo all route StageImplement!
+		stEmpty, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/truly-empty", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotEmpty, err := runDeliverInProc(t, stEmpty.WorktreePath, false, nil, "--yolo")
+		if err != nil || gotEmpty.Data.Route.RemoteMerged || gotEmpty.Data.Route.NextStage != route.StageImplement || gotEmpty.Data.Status != "awaiting_agent" {
+			t.Fatalf("Control truly-empty deliver --yolo = %+v err=%v", gotEmpty, err)
+		}
+		gotEmptyNext, err := runDeliverInProc(t, stEmpty.WorktreePath, true, nil)
+		if err != nil || gotEmptyNext.Data.Route.RemoteMerged || gotEmptyNext.Data.Route.NextStage != route.StageImplement {
+			t.Fatalf("Control truly-empty next = %+v err=%v", gotEmptyNext, err)
+		}
+		rcSt, outSt, errSt := runCLIWithEnv(t, bin, stEmpty.WorktreePath, env, "status")
+		if rcSt != 0 || errSt != "" || !strings.Contains(outSt, `"next_stage": "implement"`) {
+			t.Fatalf("Control truly-empty status = %d %q %q", rcSt, outSt, errSt)
+		}
+
+		// Control 2: Unmerged branch (closed unmerged PR) -> does NOT claim merged!
+		stReuse, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/reuse", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stReuse.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, stReuse.WorktreePath, "add", ".")
+		runGitDel(t, stReuse.WorktreePath, "commit", "-m", "feat: v2")
+		h1 := runGitDel(t, stReuse.WorktreePath, "rev-parse", "HEAD")
+
+		cliClosedUnmerged := &fakePRClientDelivery{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 50, State: "closed", Merged: false, SameRepo: true,
+					HeadRef: "feat/reuse", BaseRef: "v4", HeadSHA: h1,
+				}, nil
+			},
+		}
+		gotUnm, err := runDeliverInProc(t, stReuse.WorktreePath, false, cliClosedUnmerged, "--yolo")
+		if err != nil || gotUnm.Data.Route.RemoteMerged || gotUnm.Data.Status != "awaiting_agent" || gotUnm.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("Control closed-unmerged deliver --yolo = %+v err=%v", gotUnm, err)
+		}
+
+		// Control 3: Merge H1 on origin/v4, then add local UNPUSHED commit H2 (also exercises reusing same branch name!).
+		runGitDel(t, stReuse.WorktreePath, "push", "origin", "feat/reuse")
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge v2", "origin/feat/reuse")
+		m1 := runGitDel(t, other, "rev-parse", "HEAD")
+		runGitDel(t, other, "push", "origin", "v4")
+
+		writeFileDel(t, stReuse.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+		runGitDel(t, stReuse.WorktreePath, "add", ".")
+		runGitDel(t, stReuse.WorktreePath, "commit", "-m", "feat: v3 unpushed ahead")
+		h2 := runGitDel(t, stReuse.WorktreePath, "rev-parse", "HEAD")
+
+		cliOldMerged := &fakePRClientDelivery{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 51, State: "closed", Merged: true, SameRepo: true,
+					HeadRef: "feat/reuse", BaseRef: "v4", HeadSHA: h1, MergeCommitSHA: m1,
+				}, nil
+			},
+			createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 52, State: "open", SameRepo: true,
+					HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h2, Title: in.Title,
+				}, nil
+			},
+		}
+		// Before passing gates on H2: MUST NOT claim merged!
+		gotAhead, err := runDeliverInProc(t, stReuse.WorktreePath, false, cliOldMerged, "--yolo")
+		if err != nil || gotAhead.Data.Route.RemoteMerged || gotAhead.Data.Status != "awaiting_agent" || gotAhead.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("Control unpushed H2 ahead of merged H1 must NOT claim merged: %+v err=%v", gotAhead, err)
+		}
+		// After passing all 3 domains on H2: reusing same branch name creates NEW PR #52!
+		passAllThreeDomains(t, bin, stReuse.WorktreePath, env)
+		gotReuse, err := runDeliverInProc(t, stReuse.WorktreePath, false, cliOldMerged, "--yolo")
+		if err != nil || gotReuse.Data.Status != "submitted" || cliOldMerged.createN != 1 || gotReuse.Data.Submit == nil || gotReuse.Data.Submit.Pull.Number != 52 {
+			t.Fatalf("Control reuse same branch name expected new PR #52: %+v createN=%d err=%v", gotReuse, cliOldMerged.createN, err)
+		}
+
+		// Control 4: Offline behavior (remote origin removed) on unmerged branch -> next and deliver --until pr still work!
+		stOff, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/offline", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stOff.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 99 }\n")
+		runGitDel(t, stOff.WorktreePath, "add", ".")
+		runGitDel(t, stOff.WorktreePath, "commit", "-m", "feat: offline")
+		runGitDel(t, repo, "remote", "remove", "origin")
+
+		gotOffNext, err := runDeliverInProc(t, stOff.WorktreePath, true, nil)
+		if err != nil || gotOffNext.Data.Status != "advanced" || gotOffNext.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("Control offline next failed: %+v err=%v", gotOffNext, err)
+		}
+		gotOffUntil, err := runDeliverInProc(t, stOff.WorktreePath, false, nil, "--until", "code-review")
+		if err != nil || gotOffUntil.Data.Status != "stopped_until" {
+			t.Fatalf("Control offline --until failed: %+v err=%v", gotOffUntil, err)
+		}
+		// Dry-run stays strictly zero-write offline.
+		beforeDry := testutil.SnapshotDir(t, stOff.WorktreePath)
+		rcDry, _, errDry := runCLIWithEnv(t, bin, stOff.WorktreePath, env, "pr", "--dry-run")
+		testutil.AssertExitErrCode(t, rcDry, "", errDry, 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, stOff.WorktreePath, beforeDry)
+	})
+}
+
+// TestDeliverB2AwaitingCommitZeroStallAndRecovery covers B2:
+//   - W 3 domains green, H missing git add (code AND fact-doc) -> awaiting_commit, 0 verify(H), 0 StallTracker writes
+//   - 3 consecutive retries do NOT falsely report ERR_NO_PROGRESS
+//   - Unrelated dirty draft docs/scratch.md preserved across awaiting_commit and after staging/committing relevant file
+//   - Repro 11b (B == H uncommitted verified changes) -> awaiting_commit
+func TestDeliverB2AwaitingCommitZeroStallAndRecovery(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+	cntFile := filepath.Join(t.TempDir(), "verify-cnt")
+
+	cfg := fmt.Sprintf(`trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs:
+      - docs/system/a.md
+`, cntFile)
+	_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/b2", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	countRuns := func() int {
+		b, err := os.ReadFile(cntFile)
+		if err != nil {
+			return 0
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" {
+			return 0
+		}
+		return len(strings.Split(s, "\n"))
+	}
+
+	// 1) Repro 11b: B == H, uncommitted verified edits in W -> awaiting_commit (NOT falsely merged!).
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+	if got := countRuns(); got != 1 {
+		t.Fatalf("expected 1 verify run, got %d", got)
+	}
+	got11b, err := runDeliverInProc(t, st.WorktreePath, false, nil)
+	if err != nil || got11b.Data.Status != "awaiting_commit" || got11b.Data.Route.Candidate != "head" {
+		t.Fatalf("B2 Repro11b expected awaiting_commit: %+v err=%v", got11b, err)
+	}
+	if got := countRuns(); got != 1 {
+		t.Fatalf("B2 Repro11b must not invoke verify(H), count=%d", got)
+	}
+
+	// 2) Commit v2, then edit W to v3 (uncommitted!) and pass all 3 domains on W (Repro 11!).
+	runGitDel(t, st.WorktreePath, "add", "pkg/a/a.go")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: v2")
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+	writeFileDel(t, st.WorktreePath, "docs/scratch.md", "unrelated draft\n")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+	runsBefore := countRuns()
+
+	rInfo, _ := gitprobe.DiscoverRepo(st.WorktreePath)
+	// Repeat `mdf deliver` 3 consecutive times -> MUST return awaiting_commit every time,
+	// 0 verify(H) runs, 0 StallTracker writes, NO ERR_NO_PROGRESS!
+	for attempt := 1; attempt <= 3; attempt++ {
+		got, err := runDeliverInProc(t, st.WorktreePath, false, nil)
+		if err != nil {
+			t.Fatalf("B2 attempt %d unexpected err: %v", attempt, err)
+		}
+		if !got.OK || got.Data.Status != "awaiting_commit" || got.Data.Route.Candidate != "head" ||
+			got.Data.Route.NextAction != "commit_verified_changes" || len(got.Data.Route.RelevantWHDiverged) == 0 {
+			t.Fatalf("B2 attempt %d unexpected output: %+v", attempt, got)
+		}
+		if countRuns() != runsBefore {
+			t.Fatalf("B2 attempt %d MUST NOT run verify(CandidateHead): runs %d -> %d", attempt, runsBefore, countRuns())
+		}
+		rs, _, _, rErr := route.ReadRouteState(rInfo.CommonDir, "feat-b2")
+		if rErr != nil || rs.Stall != nil {
+			t.Fatalf("B2 attempt %d MUST NOT write StallTracker: rs=%+v err=%v", attempt, rs, rErr)
+		}
+	}
+	// E2E subprocess check as well:
+	rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, env, "deliver")
+	if rc != 0 || errS != "" || !strings.Contains(out, `"status": "awaiting_commit"`) {
+		t.Fatalf("B2 E2E deliver failed: rc=%d out=%q err=%q", rc, out, errS)
+	}
+	if countRuns() != runsBefore {
+		t.Fatalf("B2 E2E ran verify(H)")
+	}
+
+	// 3) Also cover H missing git add for a fact doc (NextStage == StageFact, NextAction == commit_verified_changes)!
+	runGitDel(t, st.WorktreePath, "add", "pkg/a/a.go")
+	runGitDel(t, st.WorktreePath, "commit", "--amend", "-m", "feat: v3")
+	writeFileDel(t, st.WorktreePath, "docs/system/a.md", "# a updated\n\n[a.go](../../pkg/a/a.go)\n")
+	cFA, _, eFA := runCLIWithEnv(t, bin, st.WorktreePath, env, "fa", "--record-clean")
+	if cFA != 0 || eFA != "" {
+		t.Fatalf("fa --record-clean failed: %d %q", cFA, eFA)
+	}
+	gotFactDiv, err := runDeliverInProc(t, st.WorktreePath, false, nil)
+	if err != nil || gotFactDiv.Data.Status != "awaiting_commit" || gotFactDiv.Data.Route.NextStage != route.StageFact {
+		t.Fatalf("B2 fact-doc diverged expected awaiting_commit (StageFact): %+v err=%v", gotFactDiv, err)
+	}
+
+	// 4) Stage & commit docs/system/a.md while KEEPING unrelated docs/scratch.md uncommitted.
+	// Also test H genuinely needing verify when verify cache is absent while docs/scratch.md stays dirty:
+	// deliver re-runs verify, preserves docs/scratch.md, and merges cleanly under --yolo!
+	runGitDel(t, st.WorktreePath, "add", "docs/system/a.md")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "docs: update a.md")
+
+	// Clear only verify cache by removing verify section? Simpler: check that deliver --yolo succeeds with docs/scratch.md intact!
+	gotMerged, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--yolo")
+	if err != nil {
+		t.Fatalf("B2 recovery deliver --yolo err: %v", err)
+	}
+	if gotMerged.Data.Status != "merged" || gotMerged.Data.Route.NextStage != route.StageCloseOut {
+		t.Fatalf("B2 recovery deliver --yolo unexpected: %+v", gotMerged)
+	}
+	draftBytes, err := os.ReadFile(filepath.Join(st.WorktreePath, "docs/scratch.md"))
+	if err != nil || string(draftBytes) != "unrelated draft\n" {
+		t.Fatalf("B2 unrelated draft docs/scratch.md was lost or modified: %q err=%v", string(draftBytes), err)
+	}
+
+	// 5) Verify path where H genuinely needs verify (new committed change, uncached, with unrelated dirty draft docs/scratch.md):
+	stH, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/b2-h-verify", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileDel(t, stH.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 9 }\n")
+	runGitDel(t, stH.WorktreePath, "add", "pkg/a/a.go")
+	runGitDel(t, stH.WorktreePath, "commit", "-m", "feat: v9 needs verify")
+	writeFileDel(t, stH.WorktreePath, "docs/scratch.md", "keep me\n")
+	runsBeforeH := countRuns()
+	gotHAdv, err := runDeliverInProc(t, stH.WorktreePath, true, nil)
+	if err != nil || gotHAdv.Data.Status != "advanced" || gotHAdv.Data.Route.NextStage != route.StageCodeReview {
+		t.Fatalf("B2 genuine verify with unrelated draft failed: %+v err=%v", gotHAdv, err)
+	}
+	if countRuns() != runsBeforeH+1 {
+		t.Fatalf("B2 genuine verify expected +1 verify run, got %d -> %d", runsBeforeH, countRuns())
+	}
+	if b, err := os.ReadFile(filepath.Join(stH.WorktreePath, "docs/scratch.md")); err != nil || string(b) != "keep me\n" {
+		t.Fatalf("B2 unrelated draft lost during verify: %q err=%v", string(b), err)
+	}
+}
+
+// TestDeliverNB1InProcessOrchestrationCoverage covers NB1 in-process paths in cmd_deliver.go:
+//   - StageVerify advancement, failure + StallTracker, no_runnable_verify_commands + --sudo recovery
+//   - StageCheck check_failed + StallTracker + --sudo skip recovery
+//   - StagePR awaiting_confirmation vs --yolo submitted (NoWatch: true) + missing client error
+//   - StageMerge awaiting_confirmation vs --yolo merged
+func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+
+	// 1) no_runnable_verify_commands -> ERR_VERIFY_FAILED + StallTracker -> recover via --sudo -> StageCodeReview!
+	t.Run("no_runnable_verify_commands_and_sudo_skip", func(t *testing.T) {
+		cfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    docs:\n      - docs/system/a.md\n"
+		_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/nb1-nocmd", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: nocmd")
+
+		_, err = runDeliverInProc(t, st.WorktreePath, false, nil)
+		testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+
+		// Recover via single-stage --sudo -> advances to StageCodeReview (status: skipped under next)!
+		gotSkip, err := runDeliverInProc(t, st.WorktreePath, true, nil, "--sudo", "no-test-cmd")
+		if err != nil || gotSkip.Data.Status != "skipped" || gotSkip.Data.SkippedStage != route.StageVerify || gotSkip.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("NB1 --sudo recovery unexpected: %+v err=%v", gotSkip, err)
+		}
+	})
+
+	// 2) StageCheck check_failed + StallTracker + --sudo skip -> StagePR awaiting_confirmation & --yolo submitted!
+	t.Run("StageCheck_failure_sudo_and_StagePR_confirmation_and_yolo_submit", func(t *testing.T) {
+		cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/nb1-pr", FromRef: "v4", IssueRef: "#115"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: nb1 code")
+		passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+		// Commit hard-isolated broken change fragment AFTER 3 domains passed (same as N5) -> triggers StageCheck check_failed!
+		writeFileDel(t, st.WorktreePath, "changes/unreleased/feat-nb1-pr.md", "---\ncategory: Added\n")
+		runGitDel(t, st.WorktreePath, "add", "changes/unreleased/feat-nb1-pr.md")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "chore: broken frag")
+		h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+
+		// StageCheck check_failed -> ERR_CHECK_FAILED!
+		_, err = runDeliverInProc(t, st.WorktreePath, false, nil)
+		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+
+		// Single-stage --sudo on StageCheck -> reaches StagePR awaiting_confirmation (non-yolo)!
+		gotConfirm, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--sudo", "allow-frag")
+		if err != nil || gotConfirm.Data.Status != "awaiting_confirmation" || gotConfirm.Data.Route.NextStage != route.StagePR {
+			t.Fatalf("NB1 StagePR awaiting_confirmation = %+v err=%v", gotConfirm, err)
+		}
+
+		// StagePR with --yolo and no GitHub client -> ERR_FORGE_UNAVAILABLE!
+		_, err = runDeliverInProc(t, st.WorktreePath, false, nil, "--yolo")
+		testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+
+		// StagePR with --yolo and fake PRClient -> status: submitted (NoWatch: true)!
+		cli := &fakePRClientDelivery{
+			createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+				return forge.PullRequest{
+					Number: 77, State: "open", SameRepo: true,
+					HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h1, Title: in.Title, Body: in.Body,
+				}, nil
+			},
+		}
+		gotSub, err := runDeliverInProc(t, st.WorktreePath, false, cli, "--yolo")
+		if err != nil || gotSub.Data.Status != "submitted" || cli.createN != 1 || gotSub.Data.Submit == nil || gotSub.Data.Submit.Pull.Number != 77 {
+			t.Fatalf("NB1 StagePR --yolo submit = %+v createN=%d err=%v", gotSub, cli.createN, err)
+		}
+	})
+
+	// 3) StageMerge awaiting_confirmation (non-yolo) vs --yolo merged (local mode) + verify failure + 3-round stall!
+	t.Run("StageMerge_confirmation_yolo_and_verify_stall_in_process", func(t *testing.T) {
+		cfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"sh -c 'grep -q OK pkg/a/a.go'\"\n    docs:\n      - docs/system/a.md\n"
+		_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a // OK\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/nb1-local", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a // BAD\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: bad")
+
+		for i := 0; i < 2; i++ {
+			_, err = runDeliverInProc(t, st.WorktreePath, false, nil, "--hypothesis", "h1")
+			testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+		}
+		_, err = runDeliverInProc(t, st.WorktreePath, false, nil, "--hypothesis", "h1")
+		testutil.AssertErrCode(t, err, errcode.ErrNoProgress)
+
+		// Fix code -> pass 3 domains -> non-yolo stops at awaiting_confirmation (StageMerge) -> --yolo merges!
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a // OK v2\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "fix: ok")
+		passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+		gotConf, err := runDeliverInProc(t, st.WorktreePath, false, nil)
+		if err != nil || gotConf.Data.Status != "awaiting_confirmation" || gotConf.Data.Route.NextStage != route.StageMerge {
+			t.Fatalf("NB1 StageMerge awaiting_confirmation = %+v err=%v", gotConf, err)
+		}
+		gotM, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--yolo")
+		if err != nil || gotM.Data.Status != "merged" || gotM.Data.Route.NextStage != route.StageCloseOut || gotM.Data.Merge == nil || !gotM.Data.Merge.Merged {
+			t.Fatalf("NB1 StageMerge --yolo = %+v err=%v", gotM, err)
+		}
+	})
+}

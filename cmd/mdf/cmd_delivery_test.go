@@ -436,6 +436,8 @@ modules:
 			if err := json.Unmarshal([]byte(out), &parsed); err != nil {
 				t.Fatal(err)
 			}
+			// NB4 note: 200ms here is a CI/race-safe anti-flake subprocess sanity bound;
+			// the actual <20ms mechanical check budget is measured via uninstrumented external binary sampling.
 			if !parsed.OK || !parsed.Data.DryRun || !parsed.Data.FetchSkipped || parsed.Data.FinalCheckMs >= 200 {
 				t.Fatalf("P4 %s --dry-run unexpected payload: %+v", cmd, parsed)
 			}

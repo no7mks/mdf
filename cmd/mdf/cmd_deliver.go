@@ -31,7 +31,7 @@ func newDeliverCommand(deps prWatchDeps) Command {
 	return Command{
 		Name:    "deliver",
 		Group:   "delivery",
-		Summary: "按唯一路由表推进普通交付流（支持 --once / --until / --yolo / --sudo / --hypothesis）",
+		Summary: "按唯一路由表推进普通交付流（支持 --once / --until / --yolo / --sudo / --hypothesis；pr 模式下 --yolo 提交 PR 后以 NoWatch 返回 submitted，需后续运行 mdf pr watch 与 mdf close-out）",
 		Usage:   "mdf deliver [--once] [--until <stage>] [--against <ref>] [--yolo] [--sudo <reason>] [--hypothesis <text>]",
 		Run: func(ctx *Context, args []string) error {
 			return runDeliver(ctx, args, false, deps)
@@ -166,13 +166,14 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 }
 
 type deliverOutput struct {
-	Status        string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "submitted"
+	Status        string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
 	StepsExecuted []string          `json:"steps_executed,omitempty"`
 	SkippedStage  route.Stage       `json:"skipped_stage,omitempty"`
 	Skip          *route.SkipRecord `json:"skip,omitempty"`
 	Verify        *verify.Report    `json:"verify,omitempty"`
 	Merge         *pr.MergeResult   `json:"merge,omitempty"`
 	Submit        *pr.SubmitResult  `json:"submit,omitempty"`
+	Landing       *pr.LandingState  `json:"landing,omitempty"`
 	Route         route.Plan        `json:"route"`
 }
 
@@ -222,11 +223,40 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	bg := context.Background()
 
 	var (
-		stepsExecuted []string
-		lastVerify    *verify.Report
+		stepsExecuted       []string
+		lastVerify          *verify.Report
+		checkedLandHead     string
+		freshLandCheckedFor string
+		cachedClient        forge.PRClient
+		cachedClientErr     error
+		clientResolved      bool
 	)
 
-	evalOnce := func() (gitprobe.ProbeResult, scope.Projection, route.Plan, string, error) {
+	getPRClient := func() (forge.PRClient, error) {
+		if !clientResolved {
+			cachedClient, cachedClientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
+			clientResolved = true
+		}
+		return cachedClient, cachedClientErr
+	}
+
+	evalRoute := func(probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
+		loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
+		return route.Evaluate(bg, route.Input{
+			Mode:            route.ModeAdvance,
+			Repo:            repo,
+			EffectiveConfig: eff,
+			Probe:           probeRes,
+			Projection:      proj,
+			DeliverySlug:    slug,
+			Until:           parsed.until,
+			RemoteLanding:   remoteLanding,
+			GitRunner:       gitRunner,
+			Loader:          loader,
+		})
+	}
+
+	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, error) {
 		probeRes, pErr := gitprobe.Probe(repo, gitprobe.Options{
 			TargetRef:       eff.TargetRef,
 			ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
@@ -251,18 +281,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, proj.BranchKind, probeRes.Branch))
 		}
 		slug := deriveDeliverySlug(probeRes.Branch)
-		loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
-		plan, rErr := route.Evaluate(bg, route.Input{
-			Mode:            route.ModeAdvance,
-			Repo:            repo,
-			EffectiveConfig: eff,
-			Probe:           probeRes,
-			Projection:      proj,
-			DeliverySlug:    slug,
-			Until:           parsed.until,
-			GitRunner:       gitRunner,
-			Loader:          loader,
-		})
+		plan, rErr := evalRoute(probeRes, proj, slug, remoteLanding)
 		return probeRes, proj, plan, slug, rErr
 	}
 
@@ -287,13 +306,59 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 
 	// Bounded deterministic advancement loop (at most 8 transitions in a single CLI invocation).
 	for iter := 0; iter < 8; iter++ {
-		probeRes, _, plan, slug, err := evalOnce()
+		probeRes, proj, plan, slug, err := evalOnce(nil)
 		if err != nil {
 			return err
 		}
 
+		// B2: When W passed all 3 domains and H is missing relevant uncommitted changes,
+		// pause cleanly at awaiting_commit without running verify(CandidateHead) or writing StallTracker.
+		isAwaitingCommit := plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
+
+		// B1 (#42/#49): Reuse pr.CheckLanding + single route.Evaluate at most once per HeadOID
+		// so already-landed branches never run verify/cr/fa/push/CreatePR, without unconditional per-iteration network calls.
+		var confirmedLanding *pr.LandingState
+		if !isAwaitingCommit && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
+			checkedLandHead = probeRes.HeadOID
+			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			land, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				WorkDir:      repo.Root,
+				MergeMode:    eff.Repo.MergeMode,
+				Remote:       "origin",
+				Branch:       probeRes.Branch,
+				TargetRef:    eff.TargetRef,
+				LocalHeadOID: probeRes.HeadOID,
+				InitialBase:  meta.BaseOID,
+				IsShallow:    repo.IsShallow,
+				Probe:        probeRes,
+				Projection:   proj,
+				Exec:         execRunner,
+				GetPRClient:  getPRClient,
+				StrictRemote: false,
+			})
+			if lErr != nil {
+				return lErr
+			}
+			if didFresh {
+				freshLandCheckedFor = probeRes.HeadOID
+			}
+			if land != nil && land.Merged {
+				confirmedLanding = land
+				mergedPlan, mErr := evalRoute(probeRes, proj, slug, confirmedLanding)
+				if mErr != nil {
+					return mErr
+				}
+				plan = mergedPlan
+				isAwaitingCommit = false
+			}
+		}
+
 		if plan.StoppedUntil {
-			return writeDeliver("stopped_until", plan, deliverOutput{})
+			return writeDeliver("stopped_until", plan, deliverOutput{Landing: confirmedLanding})
+		}
+
+		if isAwaitingCommit {
+			return writeDeliver("awaiting_commit", plan, deliverOutput{})
 		}
 
 		// Handle single-stage !sudo skip (N4: consumes pendingSudo strictly once for current stage).
@@ -319,7 +384,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}
 				pendingSudo = ""
 				stepsExecuted = append(stepsExecuted, fmt.Sprintf("skip:%s", skippedStage))
-				_, _, nextPlan, _, rErr := evalOnce()
+				_, _, nextPlan, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -339,6 +404,14 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		}
 
 		switch plan.NextStage {
+		case route.StageCloseOut:
+			// Strict separation of merge confirmation vs cleanup authorization:
+			// never auto-delete worktree or branch inside deliver; hand off cleanly to `mdf close-out`.
+			if !effectiveYolo {
+				return writeDeliver("awaiting_confirmation", plan, deliverOutput{Landing: confirmedLanding})
+			}
+			return writeDeliver("already_merged", plan, deliverOutput{Landing: confirmedLanding})
+
 		case route.StageImplement, route.StageCodeReview, route.StageFact:
 			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM gates (N11).
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
@@ -371,9 +444,10 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				return vErr
 			}
 			_ = route.ResetStall(repo.CommonDir, slug)
+			freshLandCheckedFor = ""
 			stepsExecuted = append(stepsExecuted, "verify")
 			if parsed.once {
-				_, _, nextPlan, _, rErr := evalOnce()
+				_, _, nextPlan, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -421,17 +495,45 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			stepsExecuted = append(stepsExecuted, "merge")
 			plan.NextStage = route.StageCloseOut
 			plan.NextAction = "close_out"
-			return writeDeliver("merged", plan, deliverOutput{Merge: &mRes})
+			return writeDeliver("merged", plan, deliverOutput{Merge: &mRes, Landing: &mRes.Landing})
 
 		case route.StagePR:
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
-			client, cErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
+			client, cErr := getPRClient()
 			if cErr != nil {
 				return cErr
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			if freshLandCheckedFor != probeRes.HeadOID {
+				land, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+					WorkDir:      repo.Root,
+					MergeMode:    "pr",
+					Remote:       "origin",
+					Branch:       probeRes.Branch,
+					TargetRef:    eff.TargetRef,
+					LocalHeadOID: probeRes.HeadOID,
+					InitialBase:  meta.BaseOID,
+					IsShallow:    repo.IsShallow,
+					Probe:        probeRes,
+					Projection:   proj,
+					Exec:         execRunner,
+					GetPRClient:  getPRClient,
+					StrictRemote: true,
+				})
+				if lErr != nil {
+					return lErr
+				}
+				freshLandCheckedFor = probeRes.HeadOID
+				if land != nil && land.Merged {
+					mergedPlan, mErr := evalRoute(probeRes, proj, slug, land)
+					if mErr != nil {
+						return mErr
+					}
+					return writeDeliver("already_merged", mergedPlan, deliverOutput{Landing: land})
+				}
+			}
 			subRes, sErr := pr.Submit(bg, client, pr.SubmitOptions{
 				WorkDir:      repo.Root,
 				Remote:       "origin",
@@ -457,11 +559,159 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		}
 	}
 
-	_, _, finalPlan, _, err := evalOnce()
+	_, _, finalPlan, _, err := evalOnce(nil)
 	if err != nil {
 		return err
 	}
 	return writeDeliver("advanced", finalPlan, deliverOutput{})
+}
+
+type deliverLandingInput struct {
+	WorkDir      string
+	MergeMode    string
+	Remote       string
+	Branch       string
+	TargetRef    string
+	LocalHeadOID string
+	InitialBase  string
+	IsShallow    bool
+	Probe        gitprobe.ProbeResult
+	Projection   scope.Projection
+	Exec         forge.ExecRunner
+	GetPRClient  func() (forge.PRClient, error)
+	StrictRemote bool
+}
+
+// isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
+// sitting on B == H (and no <slug>.json cache, no target merge-parent, and no merged PR matching H)
+// as an already-landed delivery.
+func isAmbiguousUncommittedBase(landing pr.LandingState, initialBase string, probeRes gitprobe.ProbeResult, proj scope.Projection) bool {
+	if proj.HeadMatchesWorktree {
+		return false
+	}
+	if initialBase != "" && initialBase != probeRes.HeadOID {
+		return false
+	}
+	if landing.HasTargetMergeParent {
+		return false
+	}
+	if landing.Pull != nil && landing.Pull.Merged && landing.Pull.HeadSHA == probeRes.HeadOID {
+		return false
+	}
+	return probeRes.BaseOID == probeRes.HeadOID
+}
+
+// detectDeliverLanding reuses pr.CheckLanding to confirm whether LocalHeadOID has already landed.
+// It avoids unconditional network traffic: local mode performs zero network calls; pr mode checks
+// local tracking refs first, skips network for zero-commit/uncommitted-base branches, and before
+// StagePR only fetches when ResolvePR reports a matching merged PR or ls-remote shows a stale tracking ref
+// (degrading gracefully when offline).
+func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.LandingState, bool, error) {
+	localLanding, lErr := pr.CheckLanding(ctx, pr.CheckLandingOptions{
+		WorkDir:      in.WorkDir,
+		MergeMode:    in.MergeMode,
+		Remote:       in.Remote,
+		Branch:       in.Branch,
+		TargetRef:    in.TargetRef,
+		LocalHeadOID: in.LocalHeadOID,
+		InitialBase:  in.InitialBase,
+		IsShallow:    in.IsShallow,
+		SkipFetch:    true,
+		Client:       nil,
+		Exec:         in.Exec,
+	})
+
+	if in.MergeMode == "local" {
+		if lErr != nil {
+			return nil, false, lErr
+		}
+		if localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
+			return &localLanding, true, nil
+		}
+		return nil, false, nil
+	}
+
+	var client forge.PRClient
+	if in.GetPRClient != nil {
+		client, _ = in.GetPRClient()
+	}
+
+	runFresh := func() (*pr.LandingState, error) {
+		freshLanding, fErr := pr.CheckLanding(ctx, pr.CheckLandingOptions{
+			WorkDir:      in.WorkDir,
+			MergeMode:    "pr",
+			Remote:       in.Remote,
+			Branch:       in.Branch,
+			TargetRef:    in.TargetRef,
+			LocalHeadOID: in.LocalHeadOID,
+			InitialBase:  in.InitialBase,
+			IsShallow:    in.IsShallow,
+			SkipFetch:    false,
+			Client:       client,
+			Exec:         in.Exec,
+		})
+		if fErr != nil {
+			return nil, fErr
+		}
+		if freshLanding.Merged && !isAmbiguousUncommittedBase(freshLanding, in.InitialBase, in.Probe, in.Projection) {
+			return &freshLanding, nil
+		}
+		return nil, nil
+	}
+
+	if lErr == nil && localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
+		land, fErr := runFresh()
+		if fErr != nil {
+			return nil, false, fErr
+		}
+		return land, true, nil
+	}
+
+	if lErr == nil && localLanding.ZeroCommitBranch {
+		return nil, false, nil
+	}
+	if !in.StrictRemote && in.Probe.BaseOID == in.Probe.HeadOID && !in.Projection.HeadMatchesWorktree {
+		return nil, false, nil
+	}
+
+	if in.StrictRemote {
+		land, fErr := runFresh()
+		if fErr != nil {
+			return nil, false, fErr
+		}
+		return land, true, nil
+	}
+
+	signaled := false
+	if client != nil {
+		if pull, err := client.ResolvePR(ctx, in.Branch, 0); err == nil {
+			if pull.SameRepo && pull.BaseRef == in.TargetRef && pull.HeadRef == in.Branch && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
+				signaled = true
+			}
+		}
+	}
+	if !signaled {
+		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
+			"git", "--no-optional-locks", "ls-remote", "--heads", in.Remote, "refs/heads/"+in.TargetRef)
+		if lsErr == nil && lsRes.ExitCode == 0 {
+			fields := strings.Fields(string(lsRes.Stdout))
+			if len(fields) >= 1 && forge.IsValidSHA40(fields[0]) && fields[0] != localLanding.TargetTipOID {
+				signaled = true
+			}
+		}
+	}
+	if !signaled {
+		return nil, false, nil
+	}
+
+	land, fErr := runFresh()
+	if fErr != nil {
+		if code, ok := errcode.CodeOf(fErr); ok && code == errcode.ErrShallowHistory {
+			return nil, false, fErr
+		}
+		return nil, false, nil
+	}
+	return land, true, nil
 }
 
 func summarizeVerifyFailure(rep verify.Report, err error) (int, string, string) {
