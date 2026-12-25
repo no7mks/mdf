@@ -227,6 +227,10 @@ func cloneValues(in url.Values) url.Values {
 
 // --- Raw GitHub API wire models ---
 
+type ghRepoRef struct {
+	FullName string `json:"full_name"`
+}
+
 type ghPull struct {
 	Number         int       `json:"number"`
 	State          string    `json:"state"`
@@ -238,13 +242,67 @@ type ghPull struct {
 	CreatedAt      time.Time `json:"created_at"`
 	HTMLURL        string    `json:"html_url"`
 	Head           struct {
-		SHA string `json:"sha"`
-		Ref string `json:"ref"`
+		SHA  string     `json:"sha"`
+		Ref  string     `json:"ref"`
+		Repo *ghRepoRef `json:"repo"`
 	} `json:"head"`
 	Base struct {
-		SHA string `json:"sha"`
-		Ref string `json:"ref"`
+		SHA  string     `json:"sha"`
+		Ref  string     `json:"ref"`
+		Repo *ghRepoRef `json:"repo"`
 	} `json:"base"`
+}
+
+type prRepoMeta struct {
+	baseSlug        string
+	headRepoSlug    string
+	isCrossRepoFork bool
+}
+
+func buildPRRepoMeta(gp ghPull, baseSlug string) prRepoMeta {
+	m := prRepoMeta{baseSlug: strings.TrimSpace(baseSlug)}
+	if gp.Head.Repo != nil && strings.TrimSpace(gp.Head.Repo.FullName) != "" {
+		m.headRepoSlug = strings.TrimSpace(gp.Head.Repo.FullName)
+		if m.baseSlug != "" && !strings.EqualFold(m.headRepoSlug, m.baseSlug) {
+			m.isCrossRepoFork = true
+		}
+		return m
+	}
+	if (gp.Head.Repo == nil && gp.Base.Repo != nil && strings.TrimSpace(gp.Base.Repo.FullName) != "") ||
+		(gp.Head.Ref != "" && gp.Head.Ref == gp.Base.Ref) {
+		// Deleted fork source repo (head.repo == null, base.repo != null) or minimal fixture omitting .repo
+		// where HeadRef == BaseRef (only possible on cross-repo forks).
+		m.isCrossRepoFork = true
+	}
+	return m
+}
+
+func (m prRepoMeta) matchesHeadRepo(run ghWorkflowRun) bool {
+	runRepo := ""
+	if run.HeadRepository != nil {
+		runRepo = strings.TrimSpace(run.HeadRepository.FullName)
+	}
+	if runRepo == "" {
+		return true
+	}
+	if m.headRepoSlug != "" {
+		return strings.EqualFold(runRepo, m.headRepoSlug)
+	}
+	if m.isCrossRepoFork {
+		return m.baseSlug == "" || !strings.EqualFold(runRepo, m.baseSlug)
+	}
+	return m.baseSlug == "" || strings.EqualFold(runRepo, m.baseSlug)
+}
+
+func (m prRepoMeta) matchesBaseRepo(run ghWorkflowRun) bool {
+	runRepo := ""
+	if run.HeadRepository != nil {
+		runRepo = strings.TrimSpace(run.HeadRepository.FullName)
+	}
+	if runRepo == "" || m.baseSlug == "" {
+		return true
+	}
+	return strings.EqualFold(runRepo, m.baseSlug)
 }
 
 func (p ghPull) toDomain(path string) (forge.PullRequest, error) {
@@ -312,21 +370,22 @@ type ghRunPR struct {
 }
 
 type ghWorkflowRun struct {
-	ID           int64     `json:"id"`
-	WorkflowID   int64     `json:"workflow_id"`
-	Name         string    `json:"name"`
-	DisplayTitle string    `json:"display_title"`
-	Path         string    `json:"path"`
-	Event        string    `json:"event"`
-	Status       string    `json:"status"`
-	Conclusion   string    `json:"conclusion"`
-	RunAttempt   int       `json:"run_attempt"`
-	HeadSHA      string    `json:"head_sha"`
-	HeadBranch   string    `json:"head_branch"`
-	CheckSuiteID int64     `json:"check_suite_id"`
-	CreatedAt    time.Time `json:"created_at"`
-	HTMLURL      string    `json:"html_url"`
-	PullRequests []ghRunPR `json:"pull_requests"`
+	ID             int64      `json:"id"`
+	WorkflowID     int64      `json:"workflow_id"`
+	Name           string     `json:"name"`
+	DisplayTitle   string     `json:"display_title"`
+	Path           string     `json:"path"`
+	Event          string     `json:"event"`
+	Status         string     `json:"status"`
+	Conclusion     string     `json:"conclusion"`
+	RunAttempt     int        `json:"run_attempt"`
+	HeadSHA        string     `json:"head_sha"`
+	HeadBranch     string     `json:"head_branch"`
+	HeadRepository *ghRepoRef `json:"head_repository"`
+	CheckSuiteID   int64      `json:"check_suite_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	HTMLURL        string     `json:"html_url"`
+	PullRequests   []ghRunPR  `json:"pull_requests"`
 }
 
 type ghJob struct {
@@ -359,19 +418,28 @@ type ghComment struct {
 	HTMLURL   string    `json:"html_url"`
 }
 
+func (c *Client) resolvePRByNumber(ctx context.Context, number int) (forge.PullRequest, prRepoMeta, error) {
+	path := fmt.Sprintf("%s/pulls/%d", c.repoPrefix(), number)
+	raw, err := c.apiGet(ctx, path, nil)
+	if err != nil {
+		return forge.PullRequest{}, prRepoMeta{}, err
+	}
+	var gp ghPull
+	if err := json.Unmarshal(raw, &gp); err != nil {
+		return forge.PullRequest{}, prRepoMeta{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode pull #%d", number), err)
+	}
+	pull, err := gp.toDomain(path)
+	if err != nil {
+		return forge.PullRequest{}, prRepoMeta{}, err
+	}
+	return pull, buildPRRepoMeta(gp, c.Repo.Slug()), nil
+}
+
 // ResolvePR resolves a pull request either directly by number or by branch name.
 func (c *Client) ResolvePR(ctx context.Context, branch string, number int) (forge.PullRequest, error) {
 	if number > 0 {
-		path := fmt.Sprintf("%s/pulls/%d", c.repoPrefix(), number)
-		raw, err := c.apiGet(ctx, path, nil)
-		if err != nil {
-			return forge.PullRequest{}, err
-		}
-		var gp ghPull
-		if err := json.Unmarshal(raw, &gp); err != nil {
-			return forge.PullRequest{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode pull #%d", number), err)
-		}
-		return gp.toDomain(path)
+		pull, _, err := c.resolvePRByNumber(ctx, number)
+		return pull, err
 	}
 
 	path := c.repoPrefix() + "/pulls"
@@ -415,7 +483,6 @@ type trackedRun struct {
 	raw              ghWorkflowRun
 	jobs             []ghJob
 	jobsLoaded       bool
-	fromPRMatch      bool
 	fromHeadCheckURL bool
 	fromIGTitleMatch bool
 	fromMergeCommit  bool
@@ -433,7 +500,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		return forge.PRSnapshot{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid pull request number %d", prNumber))
 	}
 
-	pull, err := c.ResolvePR(ctx, "", prNumber)
+	pull, prMeta, err := c.resolvePRByNumber(ctx, prNumber)
 	if err != nil {
 		return forge.PRSnapshot{}, err
 	}
@@ -494,11 +561,15 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 				}
 				return errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("inconsistent workflow run %d metadata across API channels", run.ID))
 			}
-			tag(existing)
+			if tag != nil {
+				tag(existing)
+			}
 			return nil
 		}
 		tr := &trackedRun{raw: run}
-		tag(tr)
+		if tag != nil {
+			tag(tr)
+		}
 		runsByID[run.ID] = tr
 		return nil
 	}
@@ -516,11 +587,10 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		return forge.PRSnapshot{}, err
 	}
 	for _, run := range headRuns {
-		if err := addRun(run, func(tr *trackedRun) {
-			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-				tr.fromPRMatch = true
-			}
-		}); err != nil {
+		if (run.HeadSHA != "" && run.HeadSHA != pull.HeadSHA) || !prMeta.matchesHeadRepo(run) || runBelongsToOtherPR(run, pull.Number) {
+			continue
+		}
+		if err := addRun(run, nil); err != nil {
 			return forge.PRSnapshot{}, err
 		}
 	}
@@ -532,6 +602,9 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 			return forge.PRSnapshot{}, err
 		}
 		for _, run := range mergeRuns {
+			if (run.HeadSHA != "" && run.HeadSHA != pull.MergeCommitSHA) || !prMeta.matchesBaseRepo(run) {
+				continue
+			}
 			if err := addRun(run, func(tr *trackedRun) { tr.fromMergeCommit = true }); err != nil {
 				return forge.PRSnapshot{}, err
 			}
@@ -554,10 +627,10 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 			return err
 		}
 		for _, run := range runs {
-			if !runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
+			if !runMatchesPRHead(run, pull, prMeta) {
 				continue
 			}
-			if err := addRun(run, func(tr *trackedRun) { tr.fromPRMatch = true }); err != nil {
+			if err := addRun(run, nil); err != nil {
 				return err
 			}
 		}
@@ -591,12 +664,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		if run.CheckSuiteID != cr.CheckSuite.ID {
 			return forge.PRSnapshot{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("check-run %d check_suite_id=%d conflicts with workflow run %d check_suite_id=%d", cr.ID, cr.CheckSuite.ID, run.ID, run.CheckSuiteID))
 		}
-		if err := addRun(run, func(tr *trackedRun) {
-			tr.fromHeadCheckURL = true
-			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-				tr.fromPRMatch = true
-			}
-		}); err != nil {
+		if err := addRun(run, func(tr *trackedRun) { tr.fromHeadCheckURL = true }); err != nil {
 			return forge.PRSnapshot{}, err
 		}
 	}
@@ -606,22 +674,14 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 			if err != nil {
 				return forge.PRSnapshot{}, err
 			}
-			if err := addRun(run, func(tr *trackedRun) {
-				tr.fromHeadCheckURL = true
-				if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-					tr.fromPRMatch = true
-				}
-			}); err != nil {
+			if err := addRun(run, func(tr *trackedRun) { tr.fromHeadCheckURL = true }); err != nil {
 				return forge.PRSnapshot{}, err
 			}
 		}
 	}
 
-	// Channel 4: Explicit --origin-run and tracked --known-run (does NOT fabricate PR/HeadSHA attribution).
-	explicitIDs := make([]int64, 0, len(opts.OriginRunIDs)+len(opts.KnownRunIDs))
-	explicitIDs = append(explicitIDs, opts.OriginRunIDs...)
-	explicitIDs = append(explicitIDs, opts.KnownRunIDs...)
-	for _, id := range explicitIDs {
+	// Channel 4a: Explicit --origin-run (does NOT fabricate PR/HeadSHA attribution).
+	for _, id := range opts.OriginRunIDs {
 		if id <= 0 {
 			continue
 		}
@@ -632,49 +692,114 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		if err != nil {
 			return forge.PRSnapshot{}, err
 		}
-		if err := addRun(run, func(tr *trackedRun) {
-			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-				tr.fromPRMatch = true
-			}
-		}); err != nil {
+		if err := addRun(run, nil); err != nil {
 			return forge.PRSnapshot{}, err
 		}
 	}
 
 	// Load jobs for pull_request_target runs first so IG entry identification sees ig-entry jobs across all channels.
-	for _, tr := range sortedTrackedRuns(runsByID) {
-		if tr.raw.Event == "pull_request_target" {
-			jobs, err := c.fetchStageAwareJobs(ctx, tr.raw)
-			if err != nil {
-				return forge.PRSnapshot{}, err
+	loadPRTJobs := func() error {
+		for _, tr := range sortedTrackedRuns(runsByID) {
+			if tr.raw.Event == "pull_request_target" && !tr.jobsLoaded {
+				jobs, err := c.fetchStageAwareJobs(ctx, tr.raw)
+				if err != nil {
+					return err
+				}
+				tr.jobs = jobs
+				tr.jobsLoaded = true
 			}
-			tr.jobs = jobs
-			tr.jobsLoaded = true
 		}
+		return nil
+	}
+	if err := loadPRTJobs(); err != nil {
+		return forge.PRSnapshot{}, err
 	}
 
-	igEntries := identifyIGEntries(pull, runsByID)
+	igEntries := identifyIGEntries(pull, prMeta, runsByID)
 	titleRe := compileIGDispatchTitleRegex(pull.Number, pull.BaseRef)
 
-	// Channel 3b: Supplementary workflow_dispatch scan only when an unmerged PR has active IG entries,
-	// avoiding unconditional repo-wide history scans on merged or non-IG PRs.
-	if !pull.Merged && len(igEntries) > 0 {
+	scanIGDispatches := func() error {
 		qDispatch := url.Values{"event": {"workflow_dispatch"}}
 		if createdFilter != "" {
 			qDispatch.Set("created", createdFilter)
 		}
 		dispatchRuns, err := paginateCountWrapped[ghWorkflowRun](ctx, c, runsPath, qDispatch, "workflow_runs")
 		if err != nil {
-			return forge.PRSnapshot{}, err
+			return err
 		}
 		for _, run := range dispatchRuns {
-			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-				if err := addRun(run, func(tr *trackedRun) { tr.fromPRMatch = true }); err != nil {
-					return forge.PRSnapshot{}, err
+			if runMatchesPRHead(run, pull, prMeta) {
+				if err := addRun(run, nil); err != nil {
+					return err
 				}
 				continue
 			}
-			if len(run.PullRequests) == 0 && titleRe.MatchString(run.DisplayTitle) && matchesAnyIGEntryByPathAndTime(run, igEntries, true) {
+			if len(run.PullRequests) == 0 && prMeta.matchesBaseRepo(run) && titleRe.MatchString(run.DisplayTitle) && matchesAnyIGEntryByPathAndTime(run, igEntries, true) {
+				if err := addRun(run, func(tr *trackedRun) { tr.fromIGTitleMatch = true }); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	// Channel 3b: Supplementary workflow_dispatch scan only when an unmerged PR has active IG entries,
+	// avoiding unconditional repo-wide history scans on merged or non-IG PRs.
+	dispatchesScanned := false
+	if !pull.Merged && len(igEntries) > 0 {
+		if err := scanIGDispatches(); err != nil {
+			return forge.PRSnapshot{}, err
+		}
+		dispatchesScanned = true
+	}
+
+	// Channel 4b: Tracked --known-run fallback (retains only runs with proven attribution to current PR head).
+	var deferredKnownDispatches []ghWorkflowRun
+	addedKnownPRT := false
+	for _, id := range opts.KnownRunIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := runsByID[id]; ok {
+			continue
+		}
+		run, err := fetchSingleRun(id)
+		if err != nil {
+			return forge.PRSnapshot{}, err
+		}
+		switch {
+		case run.HeadSHA == pull.HeadSHA && prMeta.matchesHeadRepo(run) && !runBelongsToOtherPR(run, pull.Number):
+			if err := addRun(run, nil); err != nil {
+				return forge.PRSnapshot{}, err
+			}
+			if run.Event == "pull_request_target" {
+				addedKnownPRT = true
+			}
+		case pull.Merged && pull.MergeCommitSHA != "" && run.HeadSHA == pull.MergeCommitSHA && prMeta.matchesBaseRepo(run):
+			if err := addRun(run, func(tr *trackedRun) { tr.fromMergeCommit = true }); err != nil {
+				return forge.PRSnapshot{}, err
+			}
+		case !pull.Merged && run.Event == "workflow_dispatch" && len(run.PullRequests) == 0 && prMeta.matchesBaseRepo(run):
+			deferredKnownDispatches = append(deferredKnownDispatches, run)
+		}
+	}
+	if addedKnownPRT {
+		if err := loadPRTJobs(); err != nil {
+			return forge.PRSnapshot{}, err
+		}
+		igEntries = identifyIGEntries(pull, prMeta, runsByID)
+		if !pull.Merged && len(igEntries) > 0 && !dispatchesScanned {
+			if err := scanIGDispatches(); err != nil {
+				return forge.PRSnapshot{}, err
+			}
+		}
+	}
+	if !pull.Merged && len(igEntries) > 0 {
+		for _, run := range deferredKnownDispatches {
+			if _, ok := runsByID[run.ID]; ok {
+				continue
+			}
+			if titleRe.MatchString(run.DisplayTitle) && matchesAnyIGEntryByPathAndTime(run, igEntries, true) {
 				if err := addRun(run, func(tr *trackedRun) { tr.fromIGTitleMatch = true }); err != nil {
 					return forge.PRSnapshot{}, err
 				}
@@ -776,7 +901,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 	}
 	checks = append(checks, statusChecks...)
 
-	awaitingIG := computeAwaitingIGDownstream(pull, igEntries, sortedRuns, titleRe)
+	awaitingIG := computeAwaitingIGDownstream(pull, prMeta, igEntries, sortedRuns, titleRe)
 
 	// Reviews & Comments.
 	reviewsPath := fmt.Sprintf("%s/pulls/%d/reviews", c.repoPrefix(), prNumber)
@@ -905,9 +1030,24 @@ func runStatusRank(status string) int {
 	}
 }
 
-func runMatchesPRHead(run ghWorkflowRun, prNumber int, headSHA string) bool {
+func runBelongsToOtherPR(run ghWorkflowRun, prNumber int) bool {
+	if len(run.PullRequests) == 0 {
+		return false
+	}
 	for _, pr := range run.PullRequests {
-		if pr.Number == prNumber && pr.Head.SHA == headSHA {
+		if pr.Number == prNumber {
+			return false
+		}
+	}
+	return true
+}
+
+func runMatchesPRHead(run ghWorkflowRun, pull forge.PullRequest, meta prRepoMeta) bool {
+	if run.HeadSHA != pull.HeadSHA || !meta.matchesHeadRepo(run) {
+		return false
+	}
+	for _, pr := range run.PullRequests {
+		if pr.Number == pull.Number && pr.Head.SHA == pull.HeadSHA {
 			return true
 		}
 	}
@@ -973,8 +1113,8 @@ func hasSuccessJob(jobs []ghJob, name string) bool {
 	return false
 }
 
-func identifyIGEntries(pull forge.PullRequest, runsByID map[int64]*trackedRun) []igEntryGroup {
-	if pull.Merged {
+func identifyIGEntries(pull forge.PullRequest, meta prRepoMeta, runsByID map[int64]*trackedRun) []igEntryGroup {
+	if pull.Merged || meta.isCrossRepoFork {
 		return nil
 	}
 	groups := make(map[string]*igEntryGroup)
@@ -982,7 +1122,10 @@ func identifyIGEntries(pull forge.PullRequest, runsByID map[int64]*trackedRun) [
 		if tr.raw.Event != "pull_request_target" || tr.raw.Status != "completed" || tr.raw.Conclusion != "success" {
 			continue
 		}
-		if !(tr.fromPRMatch || tr.fromHeadCheckURL || tr.raw.HeadSHA == pull.HeadSHA) {
+		if runBelongsToOtherPR(tr.raw, pull.Number) {
+			continue
+		}
+		if !(tr.fromHeadCheckURL || (tr.raw.HeadSHA == pull.HeadSHA && meta.matchesHeadRepo(tr.raw))) {
 			continue
 		}
 		normPath := normalizeWorkflowPath(tr.raw.Path)
@@ -1057,7 +1200,7 @@ func matchesAnyIGEntryByPathAndTime(run ghWorkflowRun, entries []igEntryGroup, r
 	return false
 }
 
-func computeAwaitingIGDownstream(pull forge.PullRequest, entries []igEntryGroup, runs []*trackedRun, titleRe *regexp.Regexp) bool {
+func computeAwaitingIGDownstream(pull forge.PullRequest, meta prRepoMeta, entries []igEntryGroup, runs []*trackedRun, titleRe *regexp.Regexp) bool {
 	if pull.Merged || len(entries) == 0 {
 		return false
 	}
@@ -1067,12 +1210,15 @@ func computeAwaitingIGDownstream(pull forge.PullRequest, entries []igEntryGroup,
 			if !matchesIGEntryPathAndTime(tr.raw, entry, false) {
 				continue
 			}
-			// Attribution check (②): reject runs belonging to other PRs; reject origin-only runs without PR/HeadSHA attribution.
-			if len(tr.raw.PullRequests) > 0 && !runMatchesPRHead(tr.raw, pull.Number, pull.HeadSHA) {
+			// Attribution check (②): reject runs belonging to other PRs; reject unanchored runs relying only on drifted pull_requests.
+			if runBelongsToOtherPR(tr.raw, pull.Number) {
 				continue
 			}
-			titleMatch := tr.fromIGTitleMatch || (len(tr.raw.PullRequests) == 0 && titleRe.MatchString(tr.raw.DisplayTitle) && matchesIGEntryPathAndTime(tr.raw, entry, true))
-			hasAttribution := tr.fromHeadCheckURL || tr.raw.HeadSHA == pull.HeadSHA || tr.fromPRMatch || titleMatch
+			if len(tr.raw.PullRequests) > 0 && !tr.fromHeadCheckURL && !runMatchesPRHead(tr.raw, pull, meta) {
+				continue
+			}
+			titleMatch := tr.fromIGTitleMatch || (len(tr.raw.PullRequests) == 0 && meta.matchesBaseRepo(tr.raw) && titleRe.MatchString(tr.raw.DisplayTitle) && matchesIGEntryPathAndTime(tr.raw, entry, true))
+			hasAttribution := tr.fromHeadCheckURL || (tr.raw.HeadSHA == pull.HeadSHA && meta.matchesHeadRepo(tr.raw)) || titleMatch
 			if !hasAttribution {
 				continue
 			}
