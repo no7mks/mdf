@@ -1461,3 +1461,107 @@ func TestE2ELocalMergeIgnoredGuardAndRecovery(t *testing.T) {
 		t.Fatalf("recovery mdf merge failed: rc=%d out=%q err=%q", rc, out, errS)
 	}
 }
+
+func TestDeliveryStartFromOriginAndSHAPRCloseOut(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
+	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+
+	cases := []struct {
+		name       string
+		branch     string
+		fromKind   string
+		prBaseArg  string
+		wantTarget string
+		wantPRBase string
+	}{
+		{name: "origin-v4", branch: "feat/from-origin-v4", fromKind: "origin/v4", wantTarget: "v4", wantPRBase: "v4"},
+		{name: "full-sha", branch: "feat/from-sha", fromKind: "sha", wantTarget: "v4", wantPRBase: "v4"},
+		{name: "origin-support", branch: "fix/from-origin-sup", fromKind: "origin/support/1.0", wantTarget: "support/1.0", wantPRBase: "support/1.0"},
+		{name: "sha-explicit-base", branch: "fix/from-sha-override", fromKind: "sha", prBaseArg: "support/1.0", wantTarget: "v4", wantPRBase: "support/1.0"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+			writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+			writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+			runGitDel(t, repo, "add", ".")
+			runGitDel(t, repo, "commit", "-m", "chore: seed")
+			seedOID := runGitDel(t, repo, "rev-parse", "HEAD")
+			runGitDel(t, repo, "remote", "add", "origin", bare)
+			runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+			if tc.wantPRBase == "support/1.0" {
+				runGitDel(t, repo, "checkout", "-b", "support/1.0")
+				runGitDel(t, repo, "push", "-u", "origin", "support/1.0")
+				runGitDel(t, repo, "checkout", "v4")
+			}
+
+			fromRef := tc.fromKind
+			if fromRef == "sha" {
+				fromRef = seedOID
+			}
+			st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: tc.branch, FromRef: fromRef})
+			if err != nil {
+				t.Fatalf("Start(from=%q) failed: %v", fromRef, err)
+			}
+			if st.TargetRef != tc.wantTarget || st.BaseOID != seedOID {
+				t.Fatalf("Start(from=%q) = (target=%q base=%s), want (target=%q base=%s)",
+					fromRef, st.TargetRef, st.BaseOID, tc.wantTarget, seedOID)
+			}
+
+			writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 7 }\n")
+			runGitDel(t, st.WorktreePath, "add", ".")
+			runGitDel(t, st.WorktreePath, "commit", "-m", "feat: update a")
+			h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+			passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+			var gotBase string
+			cli := &fakePRClientDelivery{
+				createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+					gotBase = in.Base
+					return forge.PullRequest{
+						Number: 21, State: "open", SameRepo: true,
+						HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h1, Title: in.Title, Body: in.Body,
+					}, nil
+				},
+			}
+			reg := NewRegistry()
+			reg.Register(newPRCommand(prWatchDeps{Client: cli}))
+			reg.Register(newCloseOutCommand(prWatchDeps{Client: cli}))
+
+			prArgs := []string{"--no-watch"}
+			if tc.prBaseArg != "" {
+				prArgs = append([]string{"--base", tc.prBaseArg}, prArgs...)
+			}
+			var outPR, errPR bytes.Buffer
+			prCmd, _ := reg.Lookup("pr")
+			if err := prCmd.Run(&Context{Stdout: &outPR, Stderr: &errPR, WorkDir: st.WorktreePath, Registry: reg}, prArgs); err != nil {
+				t.Fatalf("mdf pr(%v) failed: %v", prArgs, err)
+			}
+			if cli.createN != 1 || gotBase != tc.wantPRBase {
+				t.Fatalf("CreatePR got count=%d base=%q, want 1 / %q", cli.createN, gotBase, tc.wantPRBase)
+			}
+
+			// Land into target branch and verify close-out succeeds without requesting refs/heads/origin/... or refs/heads/<SHA>.
+			if tc.prBaseArg == "" {
+				runGitDel(t, repo, "checkout", tc.wantTarget)
+				runGitDel(t, repo, "merge", "--no-ff", tc.branch, "-m", "test: land")
+				runGitDel(t, repo, "push", "origin", tc.wantTarget)
+
+				var outCO, errCO bytes.Buffer
+				coCmd, _ := reg.Lookup("close-out")
+				if err := coCmd.Run(&Context{Stdout: &outCO, Stderr: &errCO, WorkDir: st.WorktreePath, Registry: reg},
+					[]string{"--keep-local-branch", "--keep-remote-branch"}); err != nil {
+					t.Fatalf("mdf close-out failed: %v", err)
+				}
+				if !strings.Contains(outCO.String(), `"delivery_merged": true`) || !strings.Contains(outCO.String(), `"target_ref": "`+tc.wantTarget+`"`) {
+					t.Fatalf("unexpected close-out output: %s", outCO.String())
+				}
+			}
+		})
+	}
+}
