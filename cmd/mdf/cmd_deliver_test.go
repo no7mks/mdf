@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -16,6 +17,7 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
@@ -910,6 +912,463 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 		gotM, err := runDeliverInProc(t, st.WorktreePath, false, nil, "--yolo")
 		if err != nil || gotM.Data.Status != "merged" || gotM.Data.Route.NextStage != route.StageCloseOut || gotM.Data.Merge == nil || !gotM.Data.Merge.Merged {
 			t.Fatalf("NB1 StageMerge --yolo = %+v err=%v", gotM, err)
+		}
+	})
+}
+
+func TestVerifyResultErrorFormattingAndRedaction(t *testing.T) {
+	// 1) verifyCacheDeniedError: empty -> nil; multiple denied -> sorted ERR_DELIVERY_BLOCKED.
+	if err := verifyCacheDeniedError(verify.Report{
+		Modules: []verify.ModuleReport{{Name: "a", Status: "passed", CacheGranted: true}},
+	}); err != nil {
+		t.Fatalf("expected nil for cached module, got %v", err)
+	}
+	denyErr := verifyCacheDeniedError(verify.Report{
+		Modules: []verify.ModuleReport{
+			{Name: "b", Status: "passed", CacheDenyReason: "dirty_submodule_input"},
+			{Name: "a", Status: "passed", CacheDenyReason: "input_changed_during_run"},
+		},
+	})
+	testutil.AssertErrCode(t, denyErr, errcode.ErrDeliveryBlocked)
+	if !strings.Contains(denyErr.Error(), "a (input_changed_during_run), b (dirty_submodule_input)") {
+		t.Fatalf("unexpected deny error: %v", denyErr)
+	}
+
+	// 2) enrichVerifyFailureError: non-ErrVerifyFailed & pure guidance passthrough.
+	nonV := errcode.New(errcode.ErrInternal, "boom")
+	if got := enrichVerifyFailureError(verify.Report{}, nonV); got != nonV {
+		t.Fatalf("expected non-ErrVerifyFailed passthrough, got %v", got)
+	}
+	noCmdErr := errcode.New(verify.ErrVerifyFailed, "no runnable verify commands for non-empty scope (modules: b): configure in .mdf/config.yaml")
+	if got := enrichVerifyFailureError(verify.Report{
+		Modules: []verify.ModuleReport{
+			{Name: "b", Status: "failed", Reason: "no_runnable_verify_commands"},
+			{Name: "c", Status: "failed", Reason: "worktree_diverged_from_head"},
+		},
+	}, noCmdErr); got != noCmdErr {
+		t.Fatalf("expected pure guidance/diverged passthrough, got %v", got)
+	}
+
+	// 3) Mixed failure (step failure + coverage failure + uncovered module guidance + fallback step name).
+	mixedOrig := errcode.New(verify.ErrVerifyFailed, "one or more modules failed verification; no runnable verify commands for non-empty scope (modules: z): configure in .mdf/config.yaml")
+	mixedErr := enrichVerifyFailureError(verify.Report{
+		Modules: []verify.ModuleReport{
+			{Name: "b", Status: "failed", FailedStep: "coverage", Reason: "coverage_below_threshold", CoveragePct: 79.99, EffectiveCoverageMin: 80},
+			{Name: "a", Status: "failed", FailedStep: "test", Reason: "test_failed", Steps: []verify.StepResult{
+				{Name: "lint", Status: "passed", ExitCode: 0},
+				{Name: "test", Status: "failed", ExitCode: 7, OutputTail: "R3_MARKER"},
+			}},
+			{Name: "c", Status: "failed", Reason: "lint_failed", Steps: []verify.StepResult{
+				{Name: "lint", Status: "failed", ExitCode: 2},
+			}},
+			{Name: "d", Status: "failed", FailedStep: "coverage", Reason: "coverage_missing"},
+			{Name: "z", Status: "failed", Reason: "no_runnable_verify_commands"},
+		},
+	}, mixedOrig)
+	testutil.AssertErrCode(t, mixedErr, verify.ErrVerifyFailed)
+	for _, want := range []string{
+		"a:test (exit 7): R3_MARKER",
+		"b:coverage (coverage_below_threshold: 79.99% < 80.00%)",
+		"c:lint (exit 2)",
+		"d:coverage (coverage_missing)",
+		".mdf/config.yaml",
+	} {
+		if !strings.Contains(mixedErr.Error(), want) {
+			t.Fatalf("mixedErr missing %q: %v", want, mixedErr)
+		}
+	}
+
+	// 4) Multi-module detail budget cap (+N more).
+	var many []verify.ModuleReport
+	for i := 0; i < 6; i++ {
+		many = append(many, verify.ModuleReport{
+			Name: fmt.Sprintf("mod%d", i), Status: "failed", FailedStep: "test",
+			Steps: []verify.StepResult{{Name: "test", Status: "failed", ExitCode: 1, OutputTail: strings.Repeat("X", 200)}},
+		})
+	}
+	capErr := enrichVerifyFailureError(verify.Report{Modules: many}, errcode.New(verify.ErrVerifyFailed, "failed"))
+	testutil.AssertErrCode(t, capErr, verify.ErrVerifyFailed)
+	if !strings.Contains(capErr.Error(), "... (+") || len(capErr.Error()) > 700 {
+		t.Fatalf("expected bounded multi-module cap, got len=%d err=%v", len(capErr.Error()), capErr)
+	}
+
+	// 5) Redaction: PEM (full + truncated orphan end), URL userinfo, Bearer/Basic/Authorization, tokens, quoted/bare secret assignments, ANSI, benign text preserved.
+	if got := redactVerifySnippet("  \n\t "); got != "" {
+		t.Fatalf("blank snippet should be empty, got %q", got)
+	}
+	rawSec := strings.Join([]string{
+		"MIIE_ORPHAN_KEY_BODY_SECRET",
+		"-----END RSA PRIVATE KEY-----",
+		"\x1b[31mFAIL\x1b[0m unexpected token: '}' expected 1, got 2",
+		"-----BEGIN EC PRIVATE KEY-----",
+		"MHcCAQEEIPEM_SECRET_BODY_LINE",
+		"-----END EC PRIVATE KEY-----",
+		"https://x-access-token:ghs_urlsecretvalue9999@github.com/no7mks/mdf.git",
+		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload.sig123",
+		"Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
+		"Authorization: Token raw_auth_header_secret_123",
+		"ghp_1234567890abcdef1234567890abcdef",
+		"AKIAIOSFODNN7EXAMPLE",
+		`api_key="it's_a_secret_value_999"`,
+		"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		"GITHUB_TOKEN=tok_bare_secret_888",
+		"password: hunter2_secret_value",
+		"R3_MARKER_KEEP",
+	}, "\n")
+	red := redactVerifySnippet(rawSec)
+	for _, secret := range []string{
+		"MIIE_ORPHAN_KEY_BODY_SECRET",
+		"MHcCAQEEIPEM_SECRET_BODY_LINE",
+		"ghs_urlsecretvalue9999",
+		"supersecretpayload",
+		"dXNlcjpzZWNyZXRwYXNz",
+		"raw_auth_header_secret_123",
+		"ghp_1234567890abcdef1234567890abcdef",
+		"AKIAIOSFODNN7EXAMPLE",
+		"it's_a_secret_value_999",
+		"wJalrXUtnFEMI",
+		"tok_bare_secret_888",
+		"hunter2_secret_value",
+		"\x1b[31m",
+	} {
+		if strings.Contains(red, secret) {
+			t.Fatalf("redactVerifySnippet leaked %q in %q", secret, red)
+		}
+	}
+	for _, keep := range []string{"FAIL unexpected token: '}' expected 1, got 2", "[REDACTED_PRIVATE_KEY]", "https://[REDACTED]@github.com/no7mks/mdf.git", "R3_MARKER_KEEP"} {
+		if !strings.Contains(red, keep) {
+			t.Fatalf("redactVerifySnippet dropped %q from %q", keep, red)
+		}
+	}
+
+	// 6) UTF-8 safe tail truncation.
+	if got := tailTruncateUTF8("abc", 10); got != "abc" {
+		t.Fatalf("short string changed: %q", got)
+	}
+	if got := tailTruncateUTF8("abcdef", 3); got != "def" {
+		t.Fatalf("maxBytes<=3 = %q, want def", got)
+	}
+	zh := "前缀数据" + strings.Repeat("中", 20) + "尾标"
+	trunc := tailTruncateUTF8(zh, 16)
+	if !strings.HasPrefix(trunc, "...") || !strings.HasSuffix(trunc, "尾标") || !utf8.ValidString(trunc) || len(trunc) > 16 {
+		t.Fatalf("invalid UTF-8 tail truncation: len=%d valid=%v got=%q", len(trunc), utf8.ValidString(trunc), trunc)
+	}
+}
+
+// TestDeliverVerifyResultStopRepeatAndFailureContext covers MDF #115 items 15 & 16 on one shared synthetic repo:
+//   - Item 15: touch mtime-only, pure Chinese branch ("中文"), and dirty local submodule execute verify ONCE (not 8x),
+//     return ERR_DELIVERY_BLOCKED with empty stdout and zero fake green cache, then recover cleanly to 1 run -> 0 cached.
+//     Normal empty scope (hard-isolated docs) stays 0 runs.
+//   - Item 16: exit 7 + marker on next & deliver preserve ERR_VERIFY_FAILED, exit 1, stdout=="", module/step/exit/summary,
+//     bounded tail truncation and secret redaction, while direct verify keeps its JSON stdout contract, then recover -> cached.
+func TestDeliverVerifyResultStopRepeatAndFailureContext(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+
+	tmp := t.TempDir()
+	cntFile := filepath.Join(tmp, "verify-cnt")
+	mutFlag := filepath.Join(tmp, "touch.mut")
+	scriptPath := filepath.Join(tmp, "run.sh")
+
+	countRuns := func() int {
+		b, err := os.ReadFile(cntFile)
+		if err != nil {
+			return 0
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" {
+			return 0
+		}
+		return len(strings.Split(s, "\n"))
+	}
+	writeScript := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(scriptPath, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := fmt.Sprintf(`trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh %s"
+    docs:
+      - docs/system/a.md
+`, filepath.ToSlash(scriptPath))
+	_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+
+	// Item 15a: touch mtime-only during test_cmd -> deliver & next each run ONCE (not 8x), return ERR_DELIVERY_BLOCKED,
+	// write zero green cache; removing touch recovers in 1 run and next verify hits cache (0 runs).
+	t.Run("item15_touch_mtime_stops_at_1_and_recovers", func(t *testing.T) {
+		runGitDel(t, repo, "checkout", "-B", "feat/item15-touch", "v4")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 11 }\n")
+		runGitDel(t, repo, "add", "pkg/a/a.go")
+		runGitDel(t, repo, "commit", "-m", "feat: touch case")
+
+		writeScript(fmt.Sprintf("echo a >> %q\nif test -f %q; then touch pkg/a/a.go; fi\n", filepath.ToSlash(cntFile), filepath.ToSlash(mutFlag)))
+		if err := os.WriteFile(mutFlag, []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		before := countRuns()
+		rc, out, errS := runCLIWithEnv(t, bin, repo, env, "deliver")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(errS, "a (input_changed_during_run)") {
+			t.Fatalf("expected input_changed_during_run in stderr, got %q", errS)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("deliver on touch mtime must execute verify once (not 8x), got %d", got)
+		}
+
+		// next (--once) must also refuse to falsely report "advanced".
+		before = countRuns()
+		_, err := runDeliverInProc(t, repo, true, nil)
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("next on touch mtime must execute verify once, got %d", got)
+		}
+
+		// Recovery: stop touching -> deliver runs once and advances to code-review; verify hits cache (0 runs).
+		if err := os.Remove(mutFlag); err != nil {
+			t.Fatal(err)
+		}
+		before = countRuns()
+		gotAdv, err := runDeliverInProc(t, repo, false, nil)
+		if err != nil || gotAdv.Data.Status != "awaiting_agent" || gotAdv.Data.Route.NextStage != route.StageCodeReview ||
+			len(gotAdv.Data.StepsExecuted) != 1 || gotAdv.Data.StepsExecuted[0] != "verify" {
+			t.Fatalf("touch recovery deliver unexpected: %+v err=%v", gotAdv, err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("touch recovery expected 1 verify run, got %d", got)
+		}
+		before = countRuns()
+		rcV, _, errV := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcV != 0 || errV != "" || countRuns() != before {
+			t.Fatalf("post-recovery verify should hit cache (0 runs): rc=%d err=%q runs=%d", rcV, errV, countRuns()-before)
+		}
+	})
+
+	// Item 15b: pure Chinese branch ("中文") -> deliver runs ONCE, returns ERR_DELIVERY_BLOCKED (no_delivery_slug),
+	// writes zero delivery files, recovers on slug-bearing branch.
+	t.Run("item15_unicode_branch_stops_at_1_and_recovers", func(t *testing.T) {
+		runGitDel(t, repo, "checkout", "-B", "中文", "v4")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 12 }\n")
+		runGitDel(t, repo, "add", "pkg/a/a.go")
+		runGitDel(t, repo, "commit", "-m", "feat: unicode branch")
+		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+
+		snapBefore := testutil.SnapshotDir(t, repo)
+		before := countRuns()
+		_, err := runDeliverInProc(t, repo, false, nil)
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(err.Error(), "a (no_delivery_slug)") {
+			t.Fatalf("expected no_delivery_slug in err, got %v", err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("deliver on pure Chinese branch must execute once, got %d", got)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapBefore)
+
+		// Recovery: switch to slug-derivable branch -> 1 run -> advances -> verify 0 runs.
+		runGitDel(t, repo, "checkout", "-B", "feat/unicode-ok")
+		before = countRuns()
+		gotAdv, err := runDeliverInProc(t, repo, false, nil)
+		if err != nil || gotAdv.Data.Status != "awaiting_agent" || gotAdv.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("unicode recovery deliver unexpected: %+v err=%v", gotAdv, err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("unicode recovery expected 1 run, got %d", got)
+		}
+		before = countRuns()
+		rcV, _, errV := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcV != 0 || errV != "" || countRuns() != before {
+			t.Fatalf("unicode post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcV, errV, countRuns()-before)
+		}
+	})
+
+	// Item 15c: dirty local submodule -> deliver runs ONCE, returns ERR_DELIVERY_BLOCKED (dirty_submodule_input),
+	// cleans up & recovers to 1 run -> cached 0 runs. Also verify normal empty scope stays 0 runs.
+	t.Run("item15_dirty_submodule_and_empty_scope", func(t *testing.T) {
+		subSrc := filepath.Join(tmp, "subremote")
+		if err := os.MkdirAll(subSrc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitDel(t, subSrc, "init", "-b", "v4")
+		writeFileDel(t, subSrc, "sub.go", "package sub\n")
+		runGitDel(t, subSrc, "add", ".")
+		runGitDel(t, subSrc, "commit", "-m", "chore: sub base")
+
+		runGitDel(t, repo, "checkout", "-B", "feat/item15-sub", "v4")
+		runGitDel(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "pkg/a/lib")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 13 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: add sub")
+		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+
+		// Dirty submodule working tree.
+		writeFileDel(t, repo, "pkg/a/lib/sub.go", "package sub\n// dirty\n")
+		before := countRuns()
+		_, err := runDeliverInProc(t, repo, false, nil)
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(err.Error(), "a (dirty_submodule_input)") {
+			t.Fatalf("expected dirty_submodule_input in err, got %v", err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("deliver on dirty submodule must execute once, got %d", got)
+		}
+
+		// Recovery: restore submodule -> 1 run -> advances -> verify hits cache (0 runs).
+		writeFileDel(t, repo, "pkg/a/lib/sub.go", "package sub\n")
+		before = countRuns()
+		gotAdv, err := runDeliverInProc(t, repo, false, nil)
+		if err != nil || gotAdv.Data.Status != "awaiting_agent" || gotAdv.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("submodule recovery deliver unexpected: %+v err=%v", gotAdv, err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("submodule recovery expected 1 run, got %d", got)
+		}
+		before = countRuns()
+		rcV, _, errV := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcV != 0 || errV != "" || countRuns() != before {
+			t.Fatalf("submodule post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcV, errV, countRuns()-before)
+		}
+
+		// Cleanly switch away from submodule branch (remove leftover submodule dir) and verify normal empty scope (hard-isolated docs) = 0 runs.
+		runGitDel(t, repo, "checkout", "-B", "feat/item15-empty", "v4")
+		_ = os.RemoveAll(filepath.Join(repo, "pkg", "a", "lib"))
+		writeFileDel(t, repo, "docs/notes.md", "# isolated note\n")
+		runGitDel(t, repo, "add", "docs/notes.md")
+		runGitDel(t, repo, "commit", "-m", "docs: isolated")
+		before = countRuns()
+		gotEmpty, err := runDeliverInProc(t, repo, false, nil)
+		if err != nil || gotEmpty.Data.Route.Verify.Status != route.GateEmpty || countRuns() != before {
+			t.Fatalf("normal empty scope must keep 0 verify runs: got=%+v err=%v runs=%d", gotEmpty, err, countRuns()-before)
+		}
+	})
+
+	// Item 16: exit 7 + marker + large noisy output with secrets on next / deliver / verify, plus paired recovery & cache hit.
+	t.Run("item16_verify_failure_context_redaction_and_recovery", func(t *testing.T) {
+		runGitDel(t, repo, "checkout", "-B", "feat/item16", "v4")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 16 }\n")
+		runGitDel(t, repo, "add", "pkg/a/a.go")
+		runGitDel(t, repo, "commit", "-m", "feat: item16")
+
+		writeScript(fmt.Sprintf("echo a >> %q\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
+
+		// 1) next (E2E): exit 1, stdout=="", ERR_VERIFY_FAILED, module/step/exit/marker preserved.
+		before := countRuns()
+		rcN, outN, errN := runCLIWithEnv(t, bin, repo, env, "next")
+		testutil.AssertExitErrCode(t, rcN, outN, errN, 1, verify.ErrVerifyFailed)
+		for _, want := range []string{"a:test", "exit 7", "R3_MARKER"} {
+			if !strings.Contains(errN, want) {
+				t.Fatalf("next stderr missing %q: %q", want, errN)
+			}
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("next failure expected 1 run, got %d", got)
+		}
+
+		// 2) deliver (E2E, distinct hypothesis so stall doesn't trip): same contract.
+		before = countRuns()
+		rcD, outD, errD := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h2")
+		testutil.AssertExitErrCode(t, rcD, outD, errD, 1, verify.ErrVerifyFailed)
+		for _, want := range []string{"a:test", "exit 7", "R3_MARKER"} {
+			if !strings.Contains(errD, want) {
+				t.Fatalf("deliver stderr missing %q: %q", want, errD)
+			}
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("deliver failure expected 1 run, got %d", got)
+		}
+
+		// 3) Direct verify preserves existing JSON stdout envelope with marker, module, step, exit_code.
+		before = countRuns()
+		rcV, outV, errV := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcV != 1 || !strings.Contains(errV, string(verify.ErrVerifyFailed)) ||
+			!strings.Contains(outV, `"R3_MARKER"`) || !strings.Contains(outV, `"failed_step": "test"`) || !strings.Contains(outV, `"exit_code": 7`) {
+			t.Fatalf("direct verify contract regressed: rc=%d out=%q err=%q", rcV, outV, errV)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("direct verify expected 1 run, got %d", got)
+		}
+
+		// 4) Large log (>4KiB) + secrets -> bounded stderr, tail marker kept, ZERO credentials leaked.
+		writeScript(fmt.Sprintf(`echo a >> %q
+awk 'BEGIN { for (i=0; i<120; i++) printf "NOISE_%%03d_abcdefghijklmnopqrstuvwxyz0123456789\n", i }'
+echo 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload.sig99' >&2
+echo 'ghp_1234567890abcdef1234567890abcdef' >&2
+echo 'AKIAIOSFODNN7EXAMPLE' >&2
+echo 'api_key="super_secret_prod_value_999"' >&2
+echo 'https://x-access-token:ghs_secreturltoken99999@github.com/no7mks/mdf.git' >&2
+echo 'R3_SECRET_TAIL' >&2
+exit 7
+`, filepath.ToSlash(cntFile)))
+
+		rcS, outS, errS := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h3")
+		testutil.AssertExitErrCode(t, rcS, outS, errS, 1, verify.ErrVerifyFailed)
+		if len(errS) > 1024 || !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "R3_SECRET_TAIL") {
+			t.Fatalf("bounded secret failure stderr invalid (len=%d): %q", len(errS), errS)
+		}
+		for _, leaked := range []string{
+			"supersecretpayload",
+			"ghp_1234567890abcdef1234567890abcdef",
+			"AKIAIOSFODNN7EXAMPLE",
+			"super_secret_prod_value_999",
+			"ghs_secreturltoken99999",
+		} {
+			if strings.Contains(errS, leaked) {
+				t.Fatalf("deliver stderr leaked secret %q: %q", leaked, errS)
+			}
+		}
+
+		// 5) Paired in-place recovery on next -> 1 run, advances to code-review, subsequent verify hits cache (0 runs).
+		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+		before = countRuns()
+		gotN, err := runDeliverInProc(t, repo, true, nil)
+		if err != nil || gotN.Data.Status != "advanced" || gotN.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("item16 next recovery unexpected: %+v err=%v", gotN, err)
+		}
+		if got := countRuns() - before; got != 1 {
+			t.Fatalf("item16 next recovery expected 1 run, got %d", got)
+		}
+		before = countRuns()
+		rcHit, _, errHit := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcHit != 0 || errHit != "" || countRuns() != before {
+			t.Fatalf("item16 post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcHit, errHit, countRuns()-before)
+		}
+
+		// 6) Paired in-place recovery on deliver after new business edit -> fails with marker (1 run) -> fix -> deliver advances (1 run) -> verify hits cache (0 runs).
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 17 }\n")
+		runGitDel(t, repo, "add", "pkg/a/a.go")
+		runGitDel(t, repo, "commit", "-m", "feat: item16 deliver recovery")
+		writeScript(fmt.Sprintf("echo a >> %q\necho R3_DELIVER_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
+		before = countRuns()
+		_, err = runDeliverInProc(t, repo, false, nil)
+		testutil.AssertErrCode(t, err, verify.ErrVerifyFailed)
+		if !strings.Contains(err.Error(), "a:test (exit 7): R3_DELIVER_MARKER") || countRuns()-before != 1 {
+			t.Fatalf("deliver failure missing marker or wrong runs: err=%v runs=%d", err, countRuns()-before)
+		}
+		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+		before = countRuns()
+		gotDel, err := runDeliverInProc(t, repo, false, nil)
+		if err != nil || gotDel.Data.Status != "awaiting_agent" || gotDel.Data.Route.NextStage != route.StageCodeReview || countRuns()-before != 1 {
+			t.Fatalf("item16 deliver recovery unexpected: %+v err=%v runs=%d", gotDel, err, countRuns()-before)
+		}
+		before = countRuns()
+		rcHit2, _, errHit2 := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcHit2 != 0 || errHit2 != "" || countRuns() != before {
+			t.Fatalf("item16 deliver post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcHit2, errHit2, countRuns()-before)
 		}
 	})
 }
