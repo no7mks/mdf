@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -522,6 +523,17 @@ func yamlAsInt(n *yamlNode, field string) (int, error) {
 	v, err := strconv.Atoi(n.scalar)
 	if err != nil {
 		return 0, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be an integer, got %q", n.line, field, n.scalar))
+	}
+	return v, nil
+}
+
+func yamlAsFloat(n *yamlNode, field string) (float64, error) {
+	if n.kind != yamlScalar || n.quoted || n.scalar == "" {
+		return 0, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be a finite number", n.line, field))
+	}
+	v, err := strconv.ParseFloat(n.scalar, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be a finite number, got %q", n.line, field, n.scalar))
 	}
 	return v, nil
 }
