@@ -753,8 +753,8 @@ func summarizeVerifyFailure(rep verify.Report, err error) (int, string, string) 
 	count := 0
 	for _, m := range rep.Modules {
 		if m.Status == "failed" {
-			if len(m.FailedTests) > 0 {
-				count += len(m.FailedTests)
+			if m.FailedTestCount > 0 {
+				count += m.FailedTestCount
 			} else {
 				count++
 			}

@@ -1007,26 +1007,22 @@ func TestVerifyResultErrorFormatting(t *testing.T) {
 func TestSummarizeVerifyFailure(t *testing.T) {
 	dummyErr := errcode.New(verify.ErrVerifyFailed, "one or more modules failed verification")
 
-	// 1) Parsed JUnit failed_tests drive failure_count (3 -> 2 -> 1) under same signature.
+	// 1) Parsed JUnit FailedTestCount drives failure_count (3 -> 2 -> 1) under same signature.
 	for _, n := range []int{3, 2, 1} {
-		tests := make([]verify.FailedTest, n)
-		for i := 0; i < n; i++ {
-			tests[i] = verify.FailedTest{Name: fmt.Sprintf("t%d", i)}
-		}
 		cnt, sig, excl := summarizeVerifyFailure(verify.Report{
-			Modules: []verify.ModuleReport{{Name: "a", Status: "failed", FailedStep: "test", FailedTests: tests}},
+			Modules: []verify.ModuleReport{{Name: "a", Status: "failed", FailedStep: "test", FailedTestCount: n}},
 		}, dummyErr)
 		if cnt != n || sig != "a:test" || excl != "verify failed (a:test)" {
 			t.Fatalf("n=%d got cnt=%d sig=%q excl=%q", n, cnt, sig, excl)
 		}
 	}
 
-	// 2) Mixed failed modules: JUnit module counts parsed failed_tests, non-JUnit modules each count 1 (never missed).
+	// 2) Mixed failed modules: JUnit module counts parsed FailedTestCount, non-JUnit modules each count 1 (never missed).
 	cnt, sig, _ := summarizeVerifyFailure(verify.Report{
 		Modules: []verify.ModuleReport{
 			{Name: "ok", Status: "passed"},
 			{Name: "b", Status: "failed", FailedStep: "lint"},
-			{Name: "a", Status: "failed", FailedStep: "test", FailedTests: []verify.FailedTest{{Name: "t0"}, {Name: "t1"}}},
+			{Name: "a", Status: "failed", FailedStep: "test", FailedTestCount: 2},
 			{Name: "c", Status: "failed", Reason: "no_runnable_verify_commands"},
 		},
 	}, dummyErr)
@@ -1497,14 +1493,14 @@ exit 7
 				t.Fatalf("%s expected FailureCount=%d Attempts=3, got rs=%+v err=%v", tc.branch, wantCnt, rs, rErr)
 			}
 
-			// Direct verify preserves JSON stdout contract (with R3_MARKER, failed_step, exit_code, and failed_tests when JUnit present).
+			// Direct verify preserves JSON stdout contract (with R3_MARKER, failed_step, exit_code) without exposing failed_tests or count fields.
 			rcV, outV, errV := runCLIWithEnv(t, bin, repo, env, "verify")
 			if rcV != 1 || !strings.Contains(errV, string(verify.ErrVerifyFailed)) ||
 				!strings.Contains(outV, "R3_MARKER") || !strings.Contains(outV, `"failed_step": "test"`) || !strings.Contains(outV, `"exit_code": 7`) {
 				t.Fatalf("%s direct verify contract regressed: rc=%d out=%q err=%q", tc.branch, rcV, outV, errV)
 			}
-			if tc.junitN > 0 && !strings.Contains(outV, `"failed_tests"`) {
-				t.Fatalf("%s direct verify expected failed_tests in stdout JSON: %q", tc.branch, outV)
+			if strings.Contains(outV, `"failed_tests"`) || strings.Contains(outV, `"failed_test_count"`) || strings.Contains(outV, `"FailedTestCount"`) {
+				t.Fatalf("%s direct verify must not expose failed_tests or count in stdout JSON: %q", tc.branch, outV)
 			}
 
 			// Paired in-place recovery + warm verify cache hit.

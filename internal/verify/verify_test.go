@@ -1356,11 +1356,15 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 	for _, m := range repFail.Modules {
 		failByMod[m.Name] = m
 	}
-	if len(failByMod["a"].FailedTests) != 1 || failByMod["a"].FailedTests[0].Name != "TestBroken" {
-		t.Fatalf("expected module a FailedTests=[TestBroken], got %+v", failByMod["a"].FailedTests)
+	if failByMod["a"].FailedTestCount != 1 {
+		t.Fatalf("expected module a FailedTestCount=1, got %d", failByMod["a"].FailedTestCount)
 	}
-	if len(failByMod["b"].FailedTests) != 0 {
-		t.Fatalf("expected module b without JUnit to have empty FailedTests, got %+v", failByMod["b"].FailedTests)
+	if failByMod["b"].FailedTestCount != 0 {
+		t.Fatalf("expected module b without JUnit to have FailedTestCount=0, got %d", failByMod["b"].FailedTestCount)
+	}
+	if raw, mErr := json.Marshal(failByMod["a"]); mErr != nil ||
+		strings.Contains(string(raw), `"failed_tests"`) || strings.Contains(string(raw), `"failed_test_count"`) || strings.Contains(string(raw), `"FailedTestCount"`) {
+		t.Fatalf("ModuleReport JSON must omit failed_tests/count fields: err=%v raw=%s", mErr, raw)
 	}
 
 	// Bare --rerun-failed (no --junit) with --module a: targets TestBroken via targeted_argv, passes, and preserves failed status in verify_cache!
