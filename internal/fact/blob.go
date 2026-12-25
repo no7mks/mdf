@@ -20,6 +20,7 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
 )
 
 // BlobLoader manages single-invocation view-isolated blob reads across B, H, and W.
@@ -180,7 +181,7 @@ func (l *BlobLoader) Prefetch(cand Candidate) error {
 }
 
 func isPrefetchPath(p string) bool {
-	return strings.HasSuffix(p, ".md") || strings.HasPrefix(p, "changes/") || p == ".mdf/config.yaml"
+	return strings.HasSuffix(p, ".md") || strings.HasPrefix(p, "changes/") || p == ".mdf/config.yaml" || scope.IsManagedThinEntryPath(p)
 }
 
 func (l *BlobLoader) readerFor(tree gitprobe.TreeView, isWorktree bool) factindex.BlobReader {

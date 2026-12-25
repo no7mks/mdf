@@ -35,152 +35,42 @@ type CleanResult struct {
 	Removed      bool   `json:"removed"`
 }
 
+type validatedCleanTarget struct {
+	runner gitprobe.GitRunner
+	topo   Topology
+	target string
+	wt     *WorktreeEntry
+}
+
+// CheckWorktreeClean runs the exact same structural, sibling-path, DeliveryMeta,
+// expected branch/HEAD OID, ongoing Git operation, dirty/untracked, and secret-ignored
+// inspections as CleanWorktree, WITHOUT rejecting CallerDir inside the worktree and
+// WITHOUT removing the worktree. Zero filesystem or .git mutations.
+func CheckWorktreeClean(opts CleanOptions) (CleanResult, error) {
+	v, err := validateWorktreeForClean(opts, false)
+	if err != nil {
+		return CleanResult{}, err
+	}
+	return CleanResult{
+		WorktreePath: v.target,
+		Branch:       v.wt.Branch,
+		HeadOID:      v.wt.HeadOID,
+		Removed:      false,
+	}, nil
+}
+
 // CleanWorktree safely removes a temporary delivery worktree without `--force`.
 // All read-only guards (protected boundaries, caller location, identity, merged check,
 // ongoing Git ops, dirty tracked/untracked/submodule, non-disposable or secret ignored files)
 // must pass before any disk or `.git` mutation occurs.
 func CleanWorktree(opts CleanOptions) (CleanResult, error) {
-	if strings.TrimSpace(opts.WorktreePath) == "" {
-		return CleanResult{}, errcode.New(errcode.ErrInvalidUsage, "worktree path must not be empty")
-	}
-	if opts.RequireMergedInto != "" {
-		if err := config.ValidateTargetRef(opts.RequireMergedInto); err != nil {
-			return CleanResult{}, err
-		}
-	}
-
-	r := defaultRunner(opts.Runner)
-	target := CanonicalPath(opts.WorktreePath)
-
-	wtRepo, err := gitprobe.DiscoverRepo(target)
+	v, err := validateWorktreeForClean(opts, true)
 	if err != nil {
-		return CleanResult{}, err
-	}
-	if CanonicalPath(wtRepo.Root) != target {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("path %q is not a worktree root (root is %q)", target, wtRepo.Root))
-	}
-
-	topo, err := ResolveTopology(target, r)
-	if err != nil {
-		return CleanResult{}, err
-	}
-
-	var wt *WorktreeEntry
-	for i := range topo.Worktrees {
-		if CanonicalPath(topo.Worktrees[i].Path) == target {
-			wt = &topo.Worktrees[i]
-			break
-		}
-	}
-	if wt == nil || wt.Bare {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("path %q is not a registered non-bare worktree", target))
-	}
-
-	// 1) Protected structural boundaries.
-	if !topo.MainIsBare && CanonicalPath(topo.MainRoot) == target {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, "cannot remove the main worktree")
-	}
-	deployPath := CanonicalPath(filepath.Join(topo.WorktreesDir, "deploy"))
-	if target == deployPath {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, "cannot remove persistent deploy worktree")
-	}
-	if wt.Locked {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove locked worktree %q", target))
-	}
-	if wt.Detached || wt.Branch == "" || wt.HeadOID == "" || isZeroOID(wt.HeadOID) {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove detached or unborn worktree %q", target))
-	}
-
-	var repoCfg config.RepoConfig
-	if opts.RepoConfig != nil {
-		repoCfg = *opts.RepoConfig
-	} else {
-		loaded, loadErr := config.LoadRepoConfig(target)
-		if loadErr != nil {
-			return CleanResult{}, loadErr
-		}
-		repoCfg = loaded
-	}
-
-	kind := scope.ClassifyBranch(wt.Branch, false, false, target, repoCfg)
-	if kind == scope.BranchPermanent || kind == scope.BranchDeploy {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove %s branch worktree %q", kind, wt.Branch))
-	}
-
-	if strings.TrimSpace(opts.CallerDir) != "" && isWithinDir(target, CanonicalPath(opts.CallerDir)) {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove worktree %q while caller is inside it (%q)", target, opts.CallerDir))
-	}
-
-	// 2) Path, store identity, expected ref/OID, and merged-ancestor guards.
-	slug, err := DeriveSlug(wt.Branch)
-	if err != nil {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive slug for branch %q", wt.Branch))
-	}
-	expectedPath := CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
-	if target != expectedPath {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree path %q does not match expected sibling path %q", target, expectedPath))
-	}
-
-	st, err := store.Open(topo.CommonDir, slug)
-	if err != nil {
-		return CleanResult{}, err
-	}
-	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
-		return CleanResult{}, readErr
-	} else if secExists && !corrupted {
-		var meta DeliveryMeta
-		if json.Unmarshal(rawSec, &meta) == nil {
-			if !meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != wt.Branch) {
-				return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for worktree %q", target))
-			}
-		}
-	}
-
-	if opts.ExpectedBranch != "" && wt.Branch != opts.ExpectedBranch {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree branch %q does not match expected %q", wt.Branch, opts.ExpectedBranch))
-	}
-	if opts.ExpectedHeadOID != "" && wt.HeadOID != opts.ExpectedHeadOID {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree HEAD %q does not match expected %q", wt.HeadOID, opts.ExpectedHeadOID))
-	}
-	if opts.RequireMergedInto != "" {
-		if _, err := resolveCommitOID(r, topo.CommonDir, opts.RequireMergedInto); err != nil {
-			return CleanResult{}, err
-		}
-		ancRes, err := r.Run(topo.CommonDir, nil, "--no-optional-locks", "merge-base", "--is-ancestor", wt.HeadOID, opts.RequireMergedInto)
-		if err != nil {
-			return CleanResult{}, err
-		}
-		if ancRes.ExitCode != 0 {
-			return CleanResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q (%s) has commits not merged into %q", wt.Branch, wt.HeadOID, opts.RequireMergedInto))
-		}
-	}
-
-	// 3) Ongoing Git operations check.
-	if op, active := HasOngoingGitOp(wtRepo.GitDir); active {
-		return CleanResult{}, errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("worktree has ongoing git operation (%s)", op))
-	}
-
-	// 4) Full working tree status + ignored whitelist & secret blacklist inspection.
-	stRes, err := r.Run(target, nil,
-		"--no-optional-locks", "status",
-		"--porcelain=v2", "-z",
-		"--no-renames",
-		"--untracked-files=all",
-		"--ignored=matching",
-		"--ignore-submodules=none",
-	)
-	if err != nil {
-		return CleanResult{}, err
-	}
-	if stRes.ExitCode != 0 {
-		return CleanResult{}, classifyGitErr("git status", stRes)
-	}
-	if err := inspectCleanStatus(target, stRes.Stdout, repoCfg.DisposableIgnored); err != nil {
 		return CleanResult{}, err
 	}
 
 	// 5) Safe removal without --force.
-	rmRes, err := r.Run(topo.CommonDir, nil, "worktree", "remove", "--", target)
+	rmRes, err := v.runner.Run(v.topo.CommonDir, nil, "worktree", "remove", "--", v.target)
 	if err != nil {
 		return CleanResult{}, err
 	}
@@ -193,10 +83,158 @@ func CleanWorktree(opts CleanOptions) (CleanResult, error) {
 	}
 
 	return CleanResult{
-		WorktreePath: target,
-		Branch:       wt.Branch,
-		HeadOID:      wt.HeadOID,
+		WorktreePath: v.target,
+		Branch:       v.wt.Branch,
+		HeadOID:      v.wt.HeadOID,
 		Removed:      true,
+	}, nil
+}
+
+func validateWorktreeForClean(opts CleanOptions, requireCallerOutside bool) (validatedCleanTarget, error) {
+	if strings.TrimSpace(opts.WorktreePath) == "" {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrInvalidUsage, "worktree path must not be empty")
+	}
+	if opts.RequireMergedInto != "" {
+		if err := config.ValidateTargetRef(opts.RequireMergedInto); err != nil {
+			return validatedCleanTarget{}, err
+		}
+	}
+
+	r := defaultRunner(opts.Runner)
+	target := CanonicalPath(opts.WorktreePath)
+
+	wtRepo, err := gitprobe.DiscoverRepo(target)
+	if err != nil {
+		return validatedCleanTarget{}, err
+	}
+	if CanonicalPath(wtRepo.Root) != target {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("path %q is not a worktree root (root is %q)", target, wtRepo.Root))
+	}
+
+	topo, err := ResolveTopology(target, r)
+	if err != nil {
+		return validatedCleanTarget{}, err
+	}
+
+	var wt *WorktreeEntry
+	for i := range topo.Worktrees {
+		if CanonicalPath(topo.Worktrees[i].Path) == target {
+			wt = &topo.Worktrees[i]
+			break
+		}
+	}
+	if wt == nil || wt.Bare {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("path %q is not a registered non-bare worktree", target))
+	}
+
+	// 1) Protected structural boundaries.
+	if !topo.MainIsBare && CanonicalPath(topo.MainRoot) == target {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, "cannot remove the main worktree")
+	}
+	deployPath := CanonicalPath(filepath.Join(topo.WorktreesDir, "deploy"))
+	if target == deployPath {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, "cannot remove persistent deploy worktree")
+	}
+	if wt.Locked {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove locked worktree %q", target))
+	}
+	if wt.Detached || wt.Branch == "" || wt.HeadOID == "" || isZeroOID(wt.HeadOID) {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove detached or unborn worktree %q", target))
+	}
+
+	var repoCfg config.RepoConfig
+	if opts.RepoConfig != nil {
+		repoCfg = *opts.RepoConfig
+	} else {
+		loaded, loadErr := config.LoadRepoConfig(target)
+		if loadErr != nil {
+			return validatedCleanTarget{}, loadErr
+		}
+		repoCfg = loaded
+	}
+
+	kind := scope.ClassifyBranch(wt.Branch, false, false, target, repoCfg)
+	if kind == scope.BranchPermanent || kind == scope.BranchDeploy {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove %s branch worktree %q", kind, wt.Branch))
+	}
+
+	if requireCallerOutside && strings.TrimSpace(opts.CallerDir) != "" && isWithinDir(target, CanonicalPath(opts.CallerDir)) {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove worktree %q while caller is inside it (%q)", target, opts.CallerDir))
+	}
+
+	// 2) Path, store identity, expected ref/OID, and merged-ancestor guards.
+	slug, err := DeriveSlug(wt.Branch)
+	if err != nil {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive slug for branch %q", wt.Branch))
+	}
+	expectedPath := CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
+	if target != expectedPath {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree path %q does not match expected sibling path %q", target, expectedPath))
+	}
+
+	st, err := store.Open(topo.CommonDir, slug)
+	if err != nil {
+		return validatedCleanTarget{}, err
+	}
+	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
+		return validatedCleanTarget{}, readErr
+	} else if secExists && !corrupted {
+		var meta DeliveryMeta
+		if json.Unmarshal(rawSec, &meta) == nil {
+			if !meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != wt.Branch) {
+				return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for worktree %q", target))
+			}
+		}
+	}
+
+	if opts.ExpectedBranch != "" && wt.Branch != opts.ExpectedBranch {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree branch %q does not match expected %q", wt.Branch, opts.ExpectedBranch))
+	}
+	if opts.ExpectedHeadOID != "" && wt.HeadOID != opts.ExpectedHeadOID {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree HEAD %q does not match expected %q", wt.HeadOID, opts.ExpectedHeadOID))
+	}
+	if opts.RequireMergedInto != "" {
+		if _, err := resolveCommitOID(r, topo.CommonDir, opts.RequireMergedInto); err != nil {
+			return validatedCleanTarget{}, err
+		}
+		ancRes, err := r.Run(topo.CommonDir, nil, "--no-optional-locks", "merge-base", "--is-ancestor", wt.HeadOID, opts.RequireMergedInto)
+		if err != nil {
+			return validatedCleanTarget{}, err
+		}
+		if ancRes.ExitCode != 0 {
+			return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q (%s) has commits not merged into %q", wt.Branch, wt.HeadOID, opts.RequireMergedInto))
+		}
+	}
+
+	// 3) Ongoing Git operations check.
+	if op, active := HasOngoingGitOp(wtRepo.GitDir); active {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("worktree has ongoing git operation (%s)", op))
+	}
+
+	// 4) Full working tree status + ignored whitelist & secret blacklist inspection.
+	stRes, err := r.Run(target, nil,
+		"--no-optional-locks", "status",
+		"--porcelain=v2", "-z",
+		"--no-renames",
+		"--untracked-files=all",
+		"--ignored=matching",
+		"--ignore-submodules=none",
+	)
+	if err != nil {
+		return validatedCleanTarget{}, err
+	}
+	if stRes.ExitCode != 0 {
+		return validatedCleanTarget{}, classifyGitErr("git status", stRes)
+	}
+	if err := inspectCleanStatus(target, stRes.Stdout, repoCfg.DisposableIgnored); err != nil {
+		return validatedCleanTarget{}, err
+	}
+
+	return validatedCleanTarget{
+		runner: r,
+		topo:   topo,
+		target: target,
+		wt:     wt,
 	}, nil
 }
 

@@ -108,11 +108,18 @@ disable-model-invocation: true
 
 ## 4. 交付路由与收口（Routing, PR & Close-out）
 
-- **状态**：预留槽位（由 Step 4A 填充）。
-- **规划职责**：唯一纯函数 `route.Evaluate()`、`status`、`next`、`deliver`、`pr`、`merge`、`close-out`。
-- **并行锚点**：本槽位保留独立上下文窗口，避免与其他波次改动产生合并冲突。
-- **远端终局**：PR 经远端 CI 合入目标分支后，本地收口零重跑测试与审查。
-- **自举切点**：Step 4A 合入 `v4` 后统一启用新 `mdf` 交付编排自举。
+- **唯一只读路由函数 `route.Evaluate()`**：`$mdf status`、`$mdf next`（等价 `deliver --once`）、`$mdf deliver`、`$mdf pr` 与 `$mdf merge` 共用唯一纯只读 `route.Evaluate()`，无冗余 `stage_completed` 状态机，零隐式写盘。阶段序严格遵循 `start → [design → design-review] → implement → verify → code-review → fact → [consolidate] → check (H) → pr / merge → close-out`。
+- **`check` 与 `fact` 严格解耦与 `docs: none` 同义**：`Plan.Fact` 仅由与 `fact.Audit` 100% 数学同义的 `fact.CheckGate` 决定（纯 `docs: none` 变更回落 Stage 2 精确判空或捕获外部链接）；`check.Run(ModeBranch)` 独立归属 `Plan.Check`，`status` 在三域未全绿前不扫描文档，收口前在最终提交 `H` 上执行 `< 20ms` 末检（对称 Pin 失配透传 `ERR_PIN_MISMATCH`，其余违规报 `ERR_CHECK_FAILED`）。
+- **编排入口（`$mdf next` / `$mdf deliver`）**：支持 `[--once] [--until <stage>] [--against <ref>] [--yolo] [--sudo <reason>] [--hypothesis <text>]`。`--until <stage>` 采用 Exclusive 停靠（在进入 `<stage>` 前停下）；遇 LLM 阶段停于 `awaiting_agent` + `dispatch_hint`；遇 `W != H` 未入库改动停于 `awaiting_commit`（不触发 HEAD 验证、不写 `StallTracker`，绝不因无关草稿强清工作树）；非 `--yolo` 遇对外里程碑（`pr`/`merge`/`close-out`）停于 `awaiting_confirmation`（`--yolo` 绝不自动授予 `--sudo`）。已确证合入的分支零重跑直指 `close-out`（不自动删树，交由 `$mdf close-out` 校验清理授权）；`pr` 模式下 `$mdf deliver --yolo` 提交 PR 时固定以 `NoWatch: true` 返回 `submitted`（不阻塞轮询），后续按需运行 `$mdf pr watch`（或 `$mdf pr --wait-merge`）盯盘并在合入后运行 `$mdf close-out`；`local` 模式下 `$mdf deliver --yolo` 合入后返回 `merged` 并交由 `$mdf close-out` 清理。
+- **止损与单阶段 `!sudo`**：`StallTracker` 仅在同阶段、同输入摘要、同失败签名且失败规模未缩小连续满 3 轮时报 `ERR_NO_PROGRESS`（改码、换 `--hypothesis` 或缩小失败范围立即重置，等待 CI/评论/审查零扣轮次）；`--sudo <reason>` 仅诚实写入单阶段 `Skips[stage]`（`skipped (!sudo)`，绝不伪造绿灯，不连带跳过后续阶段，内容变更即失效，且永不豁免 `ERR_CONFIG_INVALID`/`ERR_PIN_MISMATCH`）。
+- **PR 与 Merge（`$mdf pr` / `$mdf merge`）**：
+  - `merge_mode` 正交约束：`local` 仓禁跑 `$mdf pr`（非 `watch`）或给 `merge`/`close-out` 传 `--pr`/`--repo`/`--method`（报 `ERR_INVALID_USAGE` exit 2）。
+  - `$mdf pr`（非 `watch`）先在本地完成 `ModeGateH`（`--dry-run` 与前置门禁失败零 `git fetch`、`.git/**` 零写入），通过后先查现有 PR 身份（防异 `BaseRef`/Draft+`--wait-merge` 误推），再非强制 `git push`（禁 `--force`）、幂等新建/更新 PR 并默认串联 `$mdf pr watch`；`$mdf pr watch` 保持零 Token 只读盯盘。
+  - `$mdf merge` 在 `local` 模式执行 `--no-ff` 本地双亲合入（禁 `rebase` 与异名 `ff-only`；冲突自动 `merge --abort` 报 `ERR_MERGE_CONFLICT`）；在 `pr` 模式强制核验 `SameRepo && open && !Draft && BaseRef==TargetRef && HeadRef==Branch && HeadSHA==LocalHeadOID` 6 项身份后调平台 API 合并并 fresh `fetch` 确证。
+- **合入确证 vs 允许删除（`$mdf close-out`）**：
+  - 正式 `CheckLanding` 每次 fresh `fetch` 刷新 `target_tip`：Merge/FF/手动合入按 `is-ancestor(local_head, target_tip)` 确证；Squash/Rebase 按同仓同目标 + `MERGED && head_sha==local_head && is-ancestor(merge_commit, target_tip)` 三条件确证；本地存在领先未推提交 `H2` 时报 `ERR_NOT_MERGED` 严禁删除。
+  - 远端已合入即终局（`#42`）：即便删光 `<git-common-dir>/mdf/deliveries/*`，`$mdf close-out` **零次重跑** `verify`/`cr`/`fa`/`check`。
+  - 先做结构/同级路径/交付来源归属校验（`AuthorizeCleanup`，非 MDF 交付资产报 `ERR_WORKTREE_PROTECTED`）与只读 `CheckWorktreeClean`（树内含脏文件或 `.env*`/`*.key` 亦先报 `ERR_WORKTREE_UNCLEAN`）；若调用方位于待删树内，清理远端分支后保留脚下目录、本地分支与 `<slug>.json`，切至外部运行 `$mdf close-out --branch <br>` 继承 `TargetRef` 完成最终清理。
 
 <!-- SLOT:4:END -->
 

@@ -18,7 +18,27 @@ type analysisResult struct {
 	cfgT   config.RepoConfig
 }
 
-func analyze(opts Options) (analysisResult, error) {
+type stage1Result struct {
+	cand               Candidate
+	loader             *BlobLoader
+	treeB              gitprobe.TreeView
+	treeT              gitprobe.TreeView
+	cfgB               config.RepoConfig
+	cfgT               config.RepoConfig
+	baseValid          bool
+	report             AuditReport
+	emptyScope         bool
+	diffs              []gitprobe.TreeDiff
+	diffSet            map[string]gitprobe.TreeDiff
+	dirtySubmodules    []string
+	idxB               *factindex.Index
+	idxT               *factindex.Index
+	rulesB             []scope.TreeRef
+	rulesT             []scope.TreeRef
+	reviewRulesChanged bool
+}
+
+func runStage1(opts Options) (stage1Result, error) {
 	cand := normalizeCandidate(opts.Candidate)
 	loader := opts.ensureLoader()
 
@@ -30,10 +50,10 @@ func analyze(opts Options) (analysisResult, error) {
 
 	cfgT, cfgB, baseValid, baseCorrupted, err := ResolveConfigs(opts.Probe, opts.EffectiveConfig.Repo, cand, loader)
 	if err != nil {
-		return analysisResult{}, err
+		return stage1Result{}, err
 	}
 	if cErr := loader.ConcurrentErr(); cErr != nil {
-		return analysisResult{}, cErr
+		return stage1Result{}, cErr
 	}
 
 	branchKind := opts.Projection.BranchKind
@@ -52,31 +72,47 @@ func analyze(opts Options) (analysisResult, error) {
 		BaseConfigCorrupted: baseCorrupted,
 	}
 
+	res := stage1Result{
+		cand:      cand,
+		loader:    loader,
+		treeB:     treeB,
+		treeT:     treeT,
+		cfgB:      cfgB,
+		cfgT:      cfgT,
+		baseValid: baseValid,
+		report:    rep,
+	}
+
 	// Stage 1a: Zero tree diff -> 0ms silent pass, zero BuildTreeOnly, zero I/O.
 	diffs := gitprobe.DiffTree(treeB, treeT)
 	if len(diffs) == 0 {
-		rep.EmptyScope = true
-		rep.Status = StatusPassed
-		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+		res.report.EmptyScope = true
+		res.report.Status = StatusPassed
+		res.emptyScope = true
+		return res, nil
 	}
+	res.diffs = diffs
 
 	diffSet := make(map[string]gitprobe.TreeDiff, len(diffs))
 	for _, d := range diffs {
 		diffSet[d.Path] = d
 	}
+	res.diffSet = diffSet
 
 	dirtySubmodules := collectDirtySubmodules(diffs, cfgB, cfgT)
+	res.dirtySubmodules = dirtySubmodules
 	if len(dirtySubmodules) > 0 {
-		rep.SubmoduleDirty = true
+		res.report.SubmoduleDirty = true
 	}
 
 	// Stage 1a+: O(|diffs|) zero-scan fast filter when .mdf/config.yaml is unchanged and base config is valid.
 	// Since cfgB == cfgT, any path outside diffSet has identical classification in B and T.
 	_, cfgChanged := diffSet[".mdf/config.yaml"]
 	if !cfgChanged && baseValid && len(dirtySubmodules) == 0 && !diffsMayTouchFactDomain(diffs, cfgT) {
-		rep.EmptyScope = true
-		rep.Status = StatusPassed
-		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+		res.report.EmptyScope = true
+		res.report.Status = StatusPassed
+		res.emptyScope = true
+		return res, nil
 	}
 
 	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check (concurrent B & T scans).
@@ -97,11 +133,136 @@ func analyze(opts Options) (analysisResult, error) {
 	rulesT := collectTreeRefs(treeT, cfgT.ReviewRules)
 	reviewRulesChanged := !equalStringSlices(sortedUnique(cfgB.ReviewRules), sortedUnique(cfgT.ReviewRules)) || !equalTreeRefs(rulesB, rulesT)
 
+	res.idxB = idxB
+	res.idxT = idxT
+	res.rulesB = rulesB
+	res.rulesT = rulesT
+	res.reviewRulesChanged = reviewRulesChanged
+
 	if !hasStage1FactTrigger(diffSet, cfgB, cfgT, idxB, idxT, baseValid, reviewRulesChanged, len(dirtySubmodules) > 0) {
-		rep.EmptyScope = true
-		rep.Status = StatusPassed
-		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+		res.report.EmptyScope = true
+		res.report.Status = StatusPassed
+		res.emptyScope = true
+		return res, nil
 	}
+
+	return res, nil
+}
+
+// isStage2GuaranteedNonEmpty returns true ONLY when Stage 1 in-memory structures prove with 100%
+// certainty that Stage 2 will emit at least one doc, deleted doc, or signal (EmptyScope == false).
+// All docs:none source/contract/config changes, non-deleted contract changes, and whole-module
+// removals return false so CheckGate falls through to Stage 2 and stays mathematically identical to Audit.
+func isStage2GuaranteedNonEmpty(s1 stage1Result) bool {
+	if s1.reviewRulesChanged {
+		return true
+	}
+	// 2) FactDocs added, removed, or modified -> Dimension 1 emits PrimaryDocs or DeletedFactDocs.
+	if !keySetsEqual(s1.idxB.FactDocs, s1.idxT.FactDocs) {
+		return true
+	}
+	for p := range s1.diffSet {
+		if _, ok := s1.idxB.FactDocs[p]; ok {
+			return true
+		}
+		if _, ok := s1.idxT.FactDocs[p]; ok {
+			return true
+		}
+	}
+	// 3) Unowned behavioral sources in T that are new/modified or under !baseValid -> SignalUnownedSource.
+	unownedBSet := sliceToSet(s1.idxB.UnownedSources)
+	for _, p := range s1.idxT.UnownedSources {
+		_, inDiff := s1.diffSet[p]
+		_, wasUnowned := unownedBSet[p]
+		if inDiff || !wasUnowned || !s1.baseValid {
+			return true
+		}
+	}
+	// 4) Deleted baseline contract -> Rule ① unconditionally emits SignalDeletedSurface.
+	for p := range s1.idxB.Contracts {
+		if _, existsT := s1.treeT.Get(p); !existsT {
+			return true
+		}
+	}
+	// 5) Config change touching a surviving non-docs:none module -> SignalModuleTopologyChanged.
+	if _, cfgChanged := s1.diffSet[".mdf/config.yaml"]; cfgChanged {
+		for _, m := range unionMapKeys(s1.cfgB.Modules, s1.cfgT.Modules) {
+			mcB, okB := s1.cfgB.Modules[m]
+			mcT, okT := s1.cfgT.Modules[m]
+			if okT && !mcT.DocsNone && (!s1.baseValid || !okB || !moduleFactConfigEqual(mcB, mcT)) {
+				return true
+			}
+		}
+	}
+	// 6) Non-contract changed/migrated source whose Stage 2 ownerSet includes a surviving !DocsNone
+	// module with candModSources[m] > 0 -> guaranteed exactDocsTSet, SignalUndocumentedModule, or SignalPrivateImplFallback.
+	candModSources := make(map[string]int, len(s1.cfgT.Modules))
+	for _, m := range s1.idxT.SourceModule {
+		candModSources[m]++
+	}
+	for _, p := range unionMapKeys(s1.idxB.SourceModule, s1.idxT.SourceModule) {
+		if _, isCB := s1.idxB.Contracts[p]; isCB {
+			continue
+		}
+		if _, isCT := s1.idxT.Contracts[p]; isCT {
+			continue
+		}
+		modB := s1.idxB.SourceModule[p]
+		modT := s1.idxT.SourceModule[p]
+		_, inDiff := s1.diffSet[p]
+		if !inDiff && modB == modT {
+			continue
+		}
+		ownerSet := make(map[string]struct{}, 2)
+		if modB != "" {
+			ownerSet[modB] = struct{}{}
+		}
+		if modT != "" {
+			ownerSet[modT] = struct{}{}
+		}
+		if _, existsT := s1.treeT.Get(p); !existsT && modB != "" {
+			if _, survives := s1.cfgT.Modules[modB]; !survives {
+				if renamed, ok := longestModulePathMatch(p, s1.cfgT.Modules, true); ok {
+					ownerSet[renamed] = struct{}{}
+				}
+			}
+		}
+		for m := range ownerSet {
+			if mcT, ok := s1.cfgT.Modules[m]; ok && !mcT.DocsNone && candModSources[m] > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func analyze(opts Options) (analysisResult, error) {
+	s1, err := runStage1(opts)
+	if err != nil {
+		return analysisResult{}, err
+	}
+	if s1.emptyScope {
+		return analysisResult{report: s1.report, cfgB: s1.cfgB, cfgT: s1.cfgT}, nil
+	}
+	return runStage2(s1)
+}
+
+func runStage2(s1 stage1Result) (analysisResult, error) {
+	cand := s1.cand
+	loader := s1.loader
+	treeB := s1.treeB
+	treeT := s1.treeT
+	cfgB := s1.cfgB
+	cfgT := s1.cfgT
+	baseValid := s1.baseValid
+	rep := s1.report
+	diffSet := s1.diffSet
+	dirtySubmodules := s1.dirtySubmodules
+	idxB := s1.idxB
+	idxT := s1.idxT
+	rulesB := s1.rulesB
+	rulesT := s1.rulesT
+	reviewRulesChanged := s1.reviewRulesChanged
 
 	// Stage 2: Prefetch B/H differing blobs (at most 1 cat-file --batch) and populate dual-view FactDocs
 	// with same-(path, oid) ParsedDocs reuse and priority ConcurrentErr() checks.

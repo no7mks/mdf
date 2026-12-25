@@ -80,6 +80,53 @@ func (c *Client) apiGet(ctx context.Context, path string, query url.Values) ([]b
 	return res.Stdout, nil
 }
 
+func (c *Client) apiJSON(ctx context.Context, method, path string, payload any) ([]byte, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("marshal %s %s payload", method, path), err)
+	}
+	res, err := c.runner().Run(
+		ctx, c.WorkDir, nil, body, "gh",
+		"api",
+		"--method", method,
+		"-H", "Accept: application/vnd.github+json",
+		"-H", "X-GitHub-Api-Version: 2022-11-28",
+		"--input", "-",
+		path,
+	)
+	if err != nil {
+		if _, ok := errcode.CodeOf(err); ok {
+			return nil, err
+		}
+		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, fmt.Sprintf("gh api %s %s", method, path), err)
+	}
+	if res.ExitCode != 0 {
+		return nil, classifyGHFailure(path, res)
+	}
+	return res.Stdout, nil
+}
+
+func isWorkflowScopeError(combined string) bool {
+	return strings.Contains(combined, ".github/workflows") ||
+		strings.Contains(combined, "workflow` scope") ||
+		strings.Contains(combined, "workflow scope") ||
+		(strings.Contains(combined, "workflow") && (strings.Contains(combined, "scope") || strings.Contains(combined, "permission") || strings.Contains(combined, "refusing to allow")))
+}
+
+func workflowScopeGuidance(path string) string {
+	// Extract PR number if path matches .../pulls/<num>/merge.
+	const marker = "/pulls/"
+	if idx := strings.Index(path, marker); idx >= 0 {
+		rest := path[idx+len(marker):]
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			if n, err := strconv.Atoi(rest[:slash]); err == nil && n > 0 {
+				return fmt.Sprintf("run 'gh pr merge %d --merge' with workflow scope", n)
+			}
+		}
+	}
+	return "run 'gh pr merge <num> --merge' with workflow scope"
+}
+
 func classifyGHFailure(path string, res forge.ExecResult) error {
 	stderr := strings.TrimSpace(string(res.Stderr))
 	var apiMsg struct {
@@ -103,12 +150,20 @@ func classifyGHFailure(path string, res forge.ExecResult) error {
 		if strings.Contains(combined, "rate limit") || strings.Contains(combined, "abuse detection") {
 			return forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("GitHub API rate limit (HTTP 403) on %s: %s", path, firstNonEmpty(apiMsg.Message, stderr))))
 		}
+		if isWorkflowScopeError(combined) {
+			return errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("insufficient workflow permissions (HTTP 403) on %s (%s): %s", path, workflowScopeGuidance(path), firstNonEmpty(apiMsg.Message, stderr)))
+		}
 		return errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("insufficient permissions (HTTP 403) on %s (check checks:read / actions:read / pull-requests:read): %s", path, firstNonEmpty(apiMsg.Message, stderr)))
 	case 404:
 		return errcode.New(errcode.ErrForgeNotFound, fmt.Sprintf("resource not found (HTTP 404) at %s: %s", path, firstNonEmpty(apiMsg.Message, stderr)))
+	case 405, 409:
+		return errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("GitHub API merge/state conflict (HTTP %d) on %s: %s", status, path, firstNonEmpty(apiMsg.Message, stderr)))
 	case 429, 500, 502, 503, 504:
 		return forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("transient GitHub API error (HTTP %d) on %s: %s", status, path, firstNonEmpty(apiMsg.Message, stderr))))
 	case 400, 422:
+		if status == 422 && isWorkflowScopeError(combined) {
+			return errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("insufficient workflow permissions (HTTP 422) on %s (%s): %s", path, workflowScopeGuidance(path), firstNonEmpty(apiMsg.Message, stderr)))
+		}
 		return errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("GitHub API rejected request (HTTP %d) on %s: %s", status, path, firstNonEmpty(apiMsg.Message, stderr)))
 	}
 
@@ -234,6 +289,9 @@ type ghRepoRef struct {
 type ghPull struct {
 	Number         int       `json:"number"`
 	State          string    `json:"state"`
+	Draft          bool      `json:"draft"`
+	Title          string    `json:"title"`
+	Body           string    `json:"body"`
 	Merged         bool      `json:"merged"`
 	MergedAt       *string   `json:"merged_at"`
 	Mergeable      *bool     `json:"mergeable"`
@@ -305,19 +363,20 @@ func (m prRepoMeta) matchesBaseRepo(run ghWorkflowRun) bool {
 	return strings.EqualFold(runRepo, m.baseSlug)
 }
 
-func (p ghPull) toDomain(path string) (forge.PullRequest, error) {
+func (p ghPull) toDomain(path, baseSlug string) (forge.PullRequest, prRepoMeta, error) {
 	if p.Number <= 0 {
-		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull number %d from %s", p.Number, path))
+		return forge.PullRequest{}, prRepoMeta{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull number %d from %s", p.Number, path))
 	}
 	if p.State != "open" && p.State != "closed" {
-		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull state %q from %s", p.State, path))
+		return forge.PullRequest{}, prRepoMeta{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull state %q from %s", p.State, path))
 	}
 	if !forge.IsValidSHA40(p.Head.SHA) {
-		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull head.sha %q from %s", p.Head.SHA, path))
+		return forge.PullRequest{}, prRepoMeta{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid pull head.sha %q from %s", p.Head.SHA, path))
 	}
 	if strings.TrimSpace(p.Base.Ref) == "" {
-		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("empty pull base.ref from %s", path))
+		return forge.PullRequest{}, prRepoMeta{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("empty pull base.ref from %s", path))
 	}
+	meta := buildPRRepoMeta(p, baseSlug)
 	merged := p.Merged || (p.MergedAt != nil && strings.TrimSpace(*p.MergedAt) != "")
 	mergeability := "unknown"
 	if (p.Mergeable != nil && !*p.Mergeable) || strings.EqualFold(p.MergeableState, "dirty") {
@@ -328,7 +387,11 @@ func (p ghPull) toDomain(path string) (forge.PullRequest, error) {
 	return forge.PullRequest{
 		Number:         p.Number,
 		State:          p.State,
+		Draft:          p.Draft,
 		Merged:         merged,
+		SameRepo:       !meta.isCrossRepoFork,
+		Title:          p.Title,
+		Body:           p.Body,
 		HeadSHA:        p.Head.SHA,
 		HeadRef:        p.Head.Ref,
 		BaseRef:        p.Base.Ref,
@@ -336,7 +399,7 @@ func (p ghPull) toDomain(path string) (forge.PullRequest, error) {
 		Mergeability:   mergeability,
 		CreatedAt:      p.CreatedAt,
 		URL:            p.HTMLURL,
-	}, nil
+	}, meta, nil
 }
 
 type ghCheckRun struct {
@@ -428,11 +491,76 @@ func (c *Client) resolvePRByNumber(ctx context.Context, number int) (forge.PullR
 	if err := json.Unmarshal(raw, &gp); err != nil {
 		return forge.PullRequest{}, prRepoMeta{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode pull #%d", number), err)
 	}
-	pull, err := gp.toDomain(path)
-	if err != nil {
-		return forge.PullRequest{}, prRepoMeta{}, err
+	return gp.toDomain(path, c.Repo.Slug())
+}
+
+// CreatePR opens a new pull request via POST /repos/<owner>/<repo>/pulls using stdin JSON.
+func (c *Client) CreatePR(ctx context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
+	if strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Head) == "" || strings.TrimSpace(in.Base) == "" {
+		return forge.PullRequest{}, errcode.New(errcode.ErrInvalidUsage, "CreatePR requires non-empty title, head, and base")
 	}
-	return pull, buildPRRepoMeta(gp, c.Repo.Slug()), nil
+	path := c.repoPrefix() + "/pulls"
+	raw, err := c.apiJSON(ctx, "POST", path, in)
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	var gp ghPull
+	if err := json.Unmarshal(raw, &gp); err != nil {
+		return forge.PullRequest{}, errcode.Wrap(errcode.ErrForgeResponse, "decode created pull request", err)
+	}
+	pull, _, err := gp.toDomain(path, c.Repo.Slug())
+	return pull, err
+}
+
+// UpdatePR updates title/body/base on an existing pull request via PATCH /repos/<owner>/<repo>/pulls/<num>.
+func (c *Client) UpdatePR(ctx context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+	if prNumber <= 0 {
+		return forge.PullRequest{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid pull request number %d", prNumber))
+	}
+	path := fmt.Sprintf("%s/pulls/%d", c.repoPrefix(), prNumber)
+	raw, err := c.apiJSON(ctx, "PATCH", path, in)
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	var gp ghPull
+	if err := json.Unmarshal(raw, &gp); err != nil {
+		return forge.PullRequest{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode updated pull #%d", prNumber), err)
+	}
+	pull, _, err := gp.toDomain(path, c.Repo.Slug())
+	return pull, err
+}
+
+// MergePR merges an open pull request pinned to HeadSHA via PUT /repos/<owner>/<repo>/pulls/<num>/merge.
+func (c *Client) MergePR(ctx context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	if prNumber <= 0 {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid pull request number %d", prNumber))
+	}
+	if !forge.IsValidSHA40(opts.HeadSHA) {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid merge head SHA %q", opts.HeadSHA))
+	}
+	method := opts.Method
+	if method == "" {
+		method = "merge"
+	}
+	switch method {
+	case "merge", "squash", "rebase":
+	default:
+		return forge.MergePRResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid merge method %q (expected merge, squash, or rebase)", method))
+	}
+	opts.Method = method
+	path := fmt.Sprintf("%s/pulls/%d/merge", c.repoPrefix(), prNumber)
+	raw, err := c.apiJSON(ctx, "PUT", path, opts)
+	if err != nil {
+		return forge.MergePRResult{}, err
+	}
+	var res forge.MergePRResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return forge.MergePRResult{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode merge response for pull #%d", prNumber), err)
+	}
+	if !res.Merged {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("pull #%d merge returned merged=false: %s", prNumber, res.Message))
+	}
+	return res, nil
 }
 
 // ResolvePR resolves a pull request either directly by number or by branch name.
@@ -456,7 +584,7 @@ func (c *Client) ResolvePR(ctx context.Context, branch string, number int) (forg
 		if gp.Head.Ref != branch {
 			continue
 		}
-		pr, err := gp.toDomain(path)
+		pr, _, err := gp.toDomain(path, c.Repo.Slug())
 		if err != nil {
 			return forge.PullRequest{}, err
 		}

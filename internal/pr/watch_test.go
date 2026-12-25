@@ -20,9 +20,9 @@ const (
 )
 
 type fakeClock struct {
-	now       time.Time
-	sleeps    []time.Duration
-	onSleep   func(d time.Duration) error
+	now     time.Time
+	sleeps  []time.Duration
+	onSleep func(d time.Duration) error
 }
 
 func newFakeClock() *fakeClock {
@@ -46,8 +46,14 @@ func (c *fakeClock) Sleep(ctx context.Context, d time.Duration) error {
 type fakeClient struct {
 	resolveFn  func(branch string, number int) (forge.PullRequest, error)
 	snapshotFn func(prNumber int, opts forge.SnapshotOptions) (forge.PRSnapshot, error)
+	createFn   func(in forge.CreatePRInput) (forge.PullRequest, error)
+	updateFn   func(prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error)
+	mergeFn    func(prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error)
 	resolveN   int
 	snapshotN  int
+	createN    int
+	updateN    int
+	mergeN     int
 	lastOpts   forge.SnapshotOptions
 }
 
@@ -65,10 +71,35 @@ func (f *fakeClient) FetchSnapshot(_ context.Context, prNumber int, opts forge.S
 	return f.snapshotFn(prNumber, opts)
 }
 
+func (f *fakeClient) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
+	f.createN++
+	if f.createFn != nil {
+		return f.createFn(in)
+	}
+	return openPull(1, sha1), nil
+}
+
+func (f *fakeClient) UpdatePR(_ context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+	f.updateN++
+	if f.updateFn != nil {
+		return f.updateFn(prNumber, in)
+	}
+	return openPull(prNumber, sha1), nil
+}
+
+func (f *fakeClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	f.mergeN++
+	if f.mergeFn != nil {
+		return f.mergeFn(prNumber, opts)
+	}
+	return forge.MergePRResult{SHA: sha2, Merged: true}, nil
+}
+
 func openPull(num int, head string) forge.PullRequest {
 	return forge.PullRequest{
 		Number:       num,
 		State:        "open",
+		SameRepo:     true,
 		HeadSHA:      head,
 		HeadRef:      "feat/watch",
 		BaseRef:      "v4",
