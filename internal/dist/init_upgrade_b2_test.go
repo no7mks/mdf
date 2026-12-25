@@ -827,6 +827,119 @@ func TestB2_04_TransactionSliceRollbackAndErrorSurfacing(t *testing.T) {
 		if err != nil || hintCfg.Modules["app"].Path != "." || hintCfg.Modules["app"].TestCmd != "go test ./..." {
 			t.Fatalf("MinimalModulesYAMLHint failed ParseRepoConfigBytes: cfg=%+v err=%v", hintCfg, err)
 		}
+		// Quoted scalar containing '#' and escaped quotes + inline comment preservation.
+		quotedCfg := "trunk: \"main\" # keep quoted comment\nmerge_mode: 'pr' # keep mode comment\n"
+		updatedQ, err := UpdateRepoConfigDefaults([]byte(quotedCfg), "v4", "local")
+		if err != nil || !strings.Contains(string(updatedQ), "# keep quoted comment") || !strings.Contains(string(updatedQ), "# keep mode comment") {
+			t.Fatalf("quoted inline comments lost: %q err=%v", updatedQ, err)
+		}
+		if got := splitYAMLInlineComment(` "val\"#still-in-quotes" # real-comment`); got != " # real-comment" {
+			t.Fatalf("splitYAMLInlineComment = %q", got)
+		}
+		// Invalid YAML rejected.
+		_, err = UpdateRepoConfigDefaults([]byte("modules: [bad\n"), "v4", "")
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	})
+
+	t.Run("repoBranchRefExists and fast init plan/unpinned edge branches", func(t *testing.T) {
+		// 1) Non-git dir & empty branch.
+		nonGit := t.TempDir()
+		if isGit, ok := repoBranchRefExists(nonGit, ""); isGit || ok {
+			t.Fatalf("empty branch = (%v,%v)", isGit, ok)
+		}
+		if isGit, ok := repoBranchRefExists(nonGit, "main"); isGit || ok {
+			t.Fatalf("non-git = (%v,%v)", isGit, ok)
+		}
+
+		// 2) Standard .git dir with loose ref and packed-refs.
+		gRoot := t.TempDir()
+		dotGit := filepath.Join(gRoot, ".git")
+		if err := os.MkdirAll(filepath.Join(dotGit, "refs", "heads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "refs", "heads", "v4"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "packed-refs"), []byte("# pack-refs\n0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/release/1.0\n^0123456789abcdef0123456789abcdef01234567\nmalformed\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if isGit, ok := repoBranchRefExists(gRoot, "v4"); !isGit || !ok {
+			t.Fatalf("loose ref v4 = (%v,%v)", isGit, ok)
+		}
+		if isGit, ok := repoBranchRefExists(gRoot, "release/1.0"); !isGit || !ok {
+			t.Fatalf("packed remote ref = (%v,%v)", isGit, ok)
+		}
+		if isGit, ok := repoBranchRefExists(gRoot, "missing"); !isGit || ok {
+			t.Fatalf("missing ref = (%v,%v)", isGit, ok)
+		}
+
+		// 3) Linked worktree (.git file + relative commondir) + reftable config.
+		wtRoot := t.TempDir()
+		wtGitDir := filepath.Join(dotGit, "worktrees", "wt1")
+		if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtRoot, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if isGit, ok := repoBranchRefExists(wtRoot, "v4"); !isGit || !ok {
+			t.Fatalf("linked wt v4 = (%v,%v)", isGit, ok)
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[extensions]\n\trefStorage = reftable\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if isGit, ok := repoBranchRefExists(wtRoot, "any"); !isGit || !ok {
+			t.Fatalf("reftable = (%v,%v)", isGit, ok)
+		}
+
+		// 4) guardManagedRepoPaths: regular file obstructing parent dir & dir obstructing leaf.
+		obstructed := t.TempDir()
+		if err := os.WriteFile(filepath.Join(obstructed, ".agents"), []byte("file-not-dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertErrCode(t, guardManagedRepoPaths(obstructed), errcode.ErrInternal)
+		_ = os.Remove(filepath.Join(obstructed, ".agents"))
+		if err := os.MkdirAll(filepath.Join(obstructed, ".agents", "skills", "mdf", "SKILL.md"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertErrCode(t, guardManagedRepoPaths(obstructed), errcode.ErrInternal)
+
+		// 5) Fast unpinned edge cases: missing keys inserted without --force, merge_mode conflict rejected, invalid flags.
+		uRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(uRepo, ".mdf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(uRepo, ".mdf", "config.yaml"), []byte("modules:\n  app:\n    path: .\n    test_cmd: \"true\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resU, err := Init(context.Background(), InitOptions{RepoRoot: uRepo, Unpinned: true})
+		if err != nil || !resU.Applied {
+			t.Fatalf("unpinned insert missing keys = (%+v, %v)", resU, err)
+		}
+		// Non-empty modules should NOT emit MinimalModulesYAMLHint.
+		for _, w := range resU.Warnings {
+			if strings.Contains(w, "no modules configured") {
+				t.Fatalf("unexpected empty-modules hint when modules configured: %v", resU.Warnings)
+			}
+		}
+		// Conflicting merge_mode without --force -> ERR_DIST_ALREADY_INITIALIZED.
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Unpinned: true, MergeMode: "local"})
+		testutil.AssertErrCode(t, err, ErrAlreadyInitialized)
+		// Invalid options fast checks.
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Unpinned: true, MergeMode: "bad"})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Unpinned: true, Trunk: "refs/heads/v4"})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Unpinned: true, Version: "v4.0.0"})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Plan: true, Version: "not-a-semver"})
+		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+		sha40 := strings.Repeat("c", 40)
+		_, err = Init(context.Background(), InitOptions{RepoRoot: uRepo, Plan: true, Version: sha40, ChecksumsSHA256: "source:" + strings.Repeat("d", 40)})
+		testutil.AssertErrCode(t, err, ErrChecksumMismatch)
 	})
 
 	t.Run("rollback IO error surfaces ERR_INTERNAL listing affected path and recovers when permissions restored", func(t *testing.T) {

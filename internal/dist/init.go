@@ -140,7 +140,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 
 		// Same-version valid pinned repo without --force: idempotent --plan (including --with-ci).
 		if hasExistingPinOrThin && !opts.Force {
-			return planSamePinInit(ctx, opts, cfg, existingPin, track, canonVer, candSum, resolveAssets, warnings)
+			return planSamePinInit(ctx, opts, cfg, existingPin, track, canonVer, candSum, effectiveTrunk, effectiveMergeMode, resolveAssets, warnings)
 		}
 
 		planned := []string{
@@ -238,7 +238,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 	}
 
 	pendingOps := filterPendingTxOps(opts.RepoRoot, ops)
-	if len(pendingOps) == 0 && hasExistingPinOrThin {
+	if len(pendingOps) == 0 {
 		return InitResult{
 			Mode:            "apply",
 			Applied:         false,
@@ -250,9 +250,6 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 			WithCI:          opts.WithCI,
 			Warnings:        warnings,
 		}, nil
-	}
-	if len(pendingOps) == 0 {
-		pendingOps = ops
 	}
 
 	rollback, err := commitFileTransaction(opts.RepoRoot, pendingOps, opts.txCommitHook)
@@ -337,19 +334,10 @@ func planSamePinInit(
 	cfg config.RepoConfig,
 	existingPin Pin,
 	track Track,
-	canonVer, candSum string,
+	canonVer, candSum, effectiveTrunk, effectiveMergeMode string,
 	resolveAssets func(ctx context.Context, verifiedBinPath string) (TargetAssets, error),
 	warnings []string,
 ) (InitResult, error) {
-	effectiveTrunk := cfg.Trunk
-	if !cfg.Present && opts.Trunk != "" {
-		effectiveTrunk = opts.Trunk
-	}
-	effectiveMergeMode := cfg.MergeMode
-	if !cfg.Present && opts.MergeMode != "" {
-		effectiveMergeMode = opts.MergeMode
-	}
-
 	gitignorePath := filepath.Join(opts.RepoRoot, ".gitignore")
 	var existingGI []byte
 	if data, rErr := os.ReadFile(gitignorePath); rErr == nil {
@@ -359,12 +347,11 @@ func planSamePinInit(
 	}
 	giNeedsUpdate := !fileMatchesModeAndBytes(gitignorePath, EnsureManagedGitignore(existingGI), 0o644)
 
-	hotBinPath, isHot := findHealthyHotSlotBinary(opts.CacheRoot, existingPin)
-
+	const ciRel = ".github/workflows/mdf-ci.yml"
+	var existingCI []byte
 	if opts.WithCI {
-		ciRel := ".github/workflows/mdf-ci.yml"
 		ciPath := filepath.Join(opts.RepoRoot, filepath.FromSlash(ciRel))
-		existingCI, rErr := os.ReadFile(ciPath)
+		data, rErr := os.ReadFile(ciPath)
 		if errors.Is(rErr, os.ErrNotExist) {
 			planned := []string{ciRel}
 			if giNeedsUpdate {
@@ -386,91 +373,22 @@ func planSamePinInit(
 		if rErr != nil {
 			return InitResult{}, errcode.Wrap(errcode.ErrInternal, "read .github/workflows/mdf-ci.yml", rErr)
 		}
-
-		// mdf-ci.yml exists on disk: compare offline when hot slot is ready, otherwise defer without downloading.
-		if isHot {
-			assets, err := resolveAssets(ctx, hotBinPath)
-			if err != nil {
-				return InitResult{}, err
-			}
-			if !bytes.Equal(existingCI, assets.CIHeadlessYML) {
-				return InitResult{}, errcode.New(ErrAlreadyInitialized, "existing .github/workflows/mdf-ci.yml differs from managed template; pass --force to overwrite or use 'mdf upgrade --with-ci'")
-			}
-			ops, err := buildPinnedInitOps(opts.RepoRoot, cfg, existingPin, assets, effectiveTrunk, effectiveMergeMode, true)
-			if err != nil {
-				return InitResult{}, err
-			}
-			pending := filterPendingTxOps(opts.RepoRoot, ops)
-			if len(pending) == 0 {
-				return InitResult{
-					Mode:                     "plan",
-					Applied:                  false,
-					Noop:                     true,
-					Track:                    track,
-					Version:                  canonVer,
-					CandidateChecksumsSHA256: candSum,
-					WithCI:                   true,
-					Warnings:                 warnings,
-				}, nil
-			}
-			planned := make([]string, 0, len(pending))
-			for _, op := range pending {
-				planned = append(planned, op.RelPath)
-			}
-			return InitResult{
-				Mode:                     "plan",
-				Applied:                  false,
-				RequiresConfirmation:     true,
-				Track:                    track,
-				Version:                  canonVer,
-				CandidateChecksumsSHA256: candSum,
-				WithCI:                   true,
-				PlannedFiles:             planned,
-				Warnings:                 warnings,
-			}, nil
-		}
-
-		planned := []string{ciRel}
-		if giNeedsUpdate {
-			planned = append([]string{".gitignore"}, planned...)
-		}
-		warnings = append(warnings, "cache slot is not populated; actual apply will fetch the target binary and verify existing .github/workflows/mdf-ci.yml against the managed template")
-		return InitResult{
-			Mode:                     "plan",
-			Applied:                  false,
-			RequiresConfirmation:     true,
-			Track:                    track,
-			Version:                  canonVer,
-			CandidateChecksumsSHA256: candSum,
-			WithCI:                   true,
-			PlannedFiles:             planned,
-			PlannedActions:           map[string]string{ciRel: "verify_or_noop"},
-			Warnings:                 warnings,
-		}, nil
+		existingCI = data
 	}
 
-	// Same-version plan without --with-ci.
-	if isHot {
+	if hotBinPath, isHot := findHealthyHotSlotBinary(opts.CacheRoot, existingPin); isHot {
 		assets, err := resolveAssets(ctx, hotBinPath)
 		if err != nil {
 			return InitResult{}, err
 		}
-		ops, err := buildPinnedInitOps(opts.RepoRoot, cfg, existingPin, assets, effectiveTrunk, effectiveMergeMode, false)
+		if opts.WithCI && !bytes.Equal(existingCI, assets.CIHeadlessYML) {
+			return InitResult{}, errcode.New(ErrAlreadyInitialized, "existing .github/workflows/mdf-ci.yml differs from managed template; pass --force to overwrite or use 'mdf upgrade --with-ci'")
+		}
+		ops, err := buildPinnedInitOps(opts.RepoRoot, cfg, existingPin, assets, effectiveTrunk, effectiveMergeMode, opts.WithCI)
 		if err != nil {
 			return InitResult{}, err
 		}
 		pending := filterPendingTxOps(opts.RepoRoot, ops)
-		if len(pending) == 0 {
-			return InitResult{
-				Mode:                     "plan",
-				Applied:                  false,
-				Noop:                     true,
-				Track:                    track,
-				Version:                  canonVer,
-				CandidateChecksumsSHA256: candSum,
-				Warnings:                 warnings,
-			}, nil
-		}
 		planned := make([]string, 0, len(pending))
 		for _, op := range pending {
 			planned = append(planned, op.RelPath)
@@ -478,10 +396,12 @@ func planSamePinInit(
 		return InitResult{
 			Mode:                     "plan",
 			Applied:                  false,
-			RequiresConfirmation:     true,
+			Noop:                     len(planned) == 0,
+			RequiresConfirmation:     len(planned) > 0,
 			Track:                    track,
 			Version:                  canonVer,
 			CandidateChecksumsSHA256: candSum,
+			WithCI:                   opts.WithCI,
 			PlannedFiles:             planned,
 			Warnings:                 warnings,
 		}, nil
@@ -491,6 +411,12 @@ func planSamePinInit(
 	if giNeedsUpdate {
 		planned = append(planned, ".gitignore")
 	}
+	var actions map[string]string
+	if opts.WithCI {
+		planned = append(planned, ciRel)
+		actions = map[string]string{ciRel: "verify_or_noop"}
+		warnings = append(warnings, "cache slot is not populated; actual apply will fetch the target binary and verify existing .github/workflows/mdf-ci.yml against the managed template")
+	}
 	return InitResult{
 		Mode:                     "plan",
 		Applied:                  false,
@@ -499,7 +425,9 @@ func planSamePinInit(
 		Track:                    track,
 		Version:                  canonVer,
 		CandidateChecksumsSHA256: candSum,
+		WithCI:                   opts.WithCI,
 		PlannedFiles:             planned,
+		PlannedActions:           actions,
 		Warnings:                 warnings,
 	}, nil
 }

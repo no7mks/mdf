@@ -232,9 +232,6 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 			Warnings:           warnings,
 		}, nil
 	}
-	if len(pendingOps) == 0 {
-		pendingOps = ops
-	}
 
 	rollback, err := commitFileTransaction(opts.RepoRoot, pendingOps, opts.txCommitHook)
 	if err != nil {
