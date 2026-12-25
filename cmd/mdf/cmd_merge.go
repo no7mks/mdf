@@ -452,6 +452,8 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
+	plan.NextStage = route.StageCloseOut
+	plan.NextAction = "close_out"
 	return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
 		Status:       "merged",
 		FinalCheckMs: plan.FinalCheckMs,

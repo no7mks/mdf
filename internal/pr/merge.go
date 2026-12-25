@@ -363,7 +363,7 @@ func checkLandingPR(ctx context.Context, opts CheckLandingOptions) (LandingState
 				return state, nil
 			}
 			if forge.IsValidSHA40(state.Pull.MergeCommitSHA) && state.TargetTipOID != "" {
-				mAnc, mShallowErr, err := checkIsAncestor(ctx, opts.Exec, opts.WorkDir, false, state.Pull.MergeCommitSHA, state.TargetTipOID)
+				mAnc, _, err := checkIsAncestor(ctx, opts.Exec, opts.WorkDir, false, state.Pull.MergeCommitSHA, state.TargetTipOID)
 				if err != nil {
 					return LandingState{}, err
 				}
@@ -373,7 +373,7 @@ func checkLandingPR(ctx context.Context, opts CheckLandingOptions) (LandingState
 					state.MergeCommitSHA = state.Pull.MergeCommitSHA
 					return state, nil
 				}
-				if opts.IsShallow || mShallowErr {
+				if opts.IsShallow {
 					return LandingState{}, errcode.New(errcode.ErrShallowHistory, "shallow history prevents confirming merged PR commit ancestry; run 'git fetch --unshallow'")
 				}
 			}
@@ -510,9 +510,15 @@ func mergeLocal(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
+	if !landing.Merged {
+		return MergeResult{}, errcode.New(errcode.ErrNotMerged, fmt.Sprintf(
+			"local merge into %s finished (sha=%s), but %s (%s) is not confirmed landed on %s (target tip %s)",
+			opts.TargetRef, mergeSHA, opts.Branch, opts.LocalHeadOID, opts.TargetRef, landing.TargetTipOID,
+		))
+	}
 	return MergeResult{
 		Mode:           "local",
-		Merged:         landing.Merged,
+		Merged:         true,
 		Method:         "merge",
 		MergeCommitSHA: mergeSHA,
 		TargetRef:      opts.TargetRef,
@@ -544,6 +550,12 @@ func mergePR(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 		return MergeResult{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("PR #%d is from a cross-repo fork; refusing automated merge", pull.Number))
 	}
 	if pull.State != "open" || pull.Merged {
+		if pull.Merged && pull.BaseRef == opts.TargetRef && (opts.Branch == "" || pull.HeadRef == opts.Branch) && pull.HeadSHA == opts.LocalHeadOID {
+			return MergeResult{}, errcode.New(errcode.ErrNotMerged, fmt.Sprintf(
+				"PR #%d is marked merged on forge, but %s (%s) is not yet confirmed landed on %s; wait for target branch propagation and retry 'mdf merge' or 'mdf close-out'",
+				pull.Number, opts.Branch, opts.LocalHeadOID, opts.TargetRef,
+			))
+		}
 		return MergeResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("PR #%d is not open for merge (state=%q merged=%v)", pull.Number, pull.State, pull.Merged))
 	}
 	if pull.Draft {
@@ -567,6 +579,9 @@ func mergePR(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
+	if !mRes.Merged {
+		return MergeResult{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("PR #%d merge returned merged=false: %s", pull.Number, mRes.Message))
+	}
 
 	landing, err := CheckLanding(ctx, CheckLandingOptions{
 		WorkDir:      opts.WorkDir,
@@ -585,9 +600,15 @@ func mergePR(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
+	if !landing.Merged {
+		return MergeResult{}, errcode.New(errcode.ErrNotMerged, fmt.Sprintf(
+			"PR #%d merge was accepted by forge (sha=%s), but %s (%s) is not yet confirmed landed on %s (target tip %s); wait for target branch propagation and retry 'mdf merge' or 'mdf close-out'",
+			pull.Number, mRes.SHA, opts.Branch, opts.LocalHeadOID, opts.TargetRef, landing.TargetTipOID,
+		))
+	}
 	return MergeResult{
 		Mode:           "pr",
-		Merged:         landing.Merged,
+		Merged:         true,
 		PRNumber:       pull.Number,
 		Method:         method,
 		MergeCommitSHA: mRes.SHA,

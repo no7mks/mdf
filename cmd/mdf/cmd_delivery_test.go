@@ -1281,6 +1281,14 @@ func TestDeliveryInProcessPRSubmitAndRemoteMerge(t *testing.T) {
 	if cli.mergeN != 1 || !strings.Contains(outM.String(), `"status": "merged"`) {
 		t.Fatalf("unexpected recovery merge result: mergeN=%d out=%s", cli.mergeN, outM.String())
 	}
+	var mRecEnv struct {
+		Data mergeCommandOutput `json:"data"`
+	}
+	if err := json.Unmarshal(outM.Bytes(), &mRecEnv); err != nil || mRecEnv.Data.Status != "merged" ||
+		mRecEnv.Data.NextStage != route.StageCloseOut || mRecEnv.Data.Route.NextStage != route.StageCloseOut ||
+		mRecEnv.Data.Merge == nil || !mRecEnv.Data.Merge.Merged || mRecEnv.Data.Landing == nil || !mRecEnv.Data.Landing.Merged {
+		t.Fatalf("confirmed merge output must keep outer/inner landing and next_stage consistent: err=%v out=%s", err, outM.String())
+	}
 
 	// 4) Idempotent re-run of mdf merge & mdf pr after already merged -> zero reruns, already_merged/merged!
 	outM.Reset()
@@ -2059,22 +2067,35 @@ modules:
 		// Uncommitted W draft flips merge_mode back to local (matches B, so W passes all 3 domains without --sudo!).
 		writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", mkCfg("local"))
 
+		other := filepath.Join(t.TempDir(), "other-hpr")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
 		var resolveN int
 		prOpen := false
+		prMerged := false
+		var mergedSHA string
 		cli := &fakePRClientDelivery{
 			resolveFn: func(branch string, number int) (forge.PullRequest, error) {
 				resolveN++
 				if !prOpen {
 					return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "no pr yet")
 				}
-				return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: branch, BaseRef: "v4", HeadSHA: hOID}, nil
+				state := "open"
+				if prMerged {
+					state = "closed"
+				}
+				return forge.PullRequest{Number: 12, State: state, Merged: prMerged, MergeCommitSHA: mergedSHA, SameRepo: true, HeadRef: branch, BaseRef: "v4", HeadSHA: hOID}, nil
 			},
 			createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
 				prOpen = true
 				return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: hOID}, nil
 			},
 			mergeFn: func(prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
-				return forge.MergePRResult{Merged: true, SHA: opts.HeadSHA}, nil
+				runGitDel(t, other, "fetch", "origin")
+				runGitDel(t, other, "merge", "--no-ff", "-m", "merge #12", "origin/feat/h-pr")
+				mergedSHA = runGitDel(t, other, "rev-parse", "HEAD")
+				runGitDel(t, other, "push", "origin", "v4")
+				prMerged = true
+				return forge.MergePRResult{Merged: true, SHA: mergedSHA}, nil
 			},
 		}
 
@@ -2101,7 +2122,14 @@ modules:
 		}
 		testutil.AssertRepoUnchanged(t, baseDir, snapDry)
 
-		// 3) formal merge calls MergePR (pr mode) without clearing W draft and without moving local v4.
+		// 3) #103 paired negative: without GitHub remote, real CLI `mdf merge` rejects with
+		//    ERR_FORGE_UNAVAILABLE (does NOT fall back to local merge!), zero writes.
+		snapNeg := testutil.SnapshotDir(t, baseDir)
+		rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, envBase, "merge")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrForgeUnavailable)
+		testutil.AssertRepoUnchanged(t, baseDir, snapNeg)
+
+		// 4) formal merge calls MergePR (pr mode) without clearing W draft and without moving local v4.
 		raw, err = runCmd(st.WorktreePath, cli, "merge", "--pr", "12")
 		if err != nil {
 			t.Fatalf("formal merge (H=pr, W=local) failed: %v", err)
@@ -2109,7 +2137,10 @@ modules:
 		var mEnv struct {
 			Data mergeCommandOutput `json:"data"`
 		}
-		if err := json.Unmarshal([]byte(raw), &mEnv); err != nil || mEnv.Data.Status != "merged" || mEnv.Data.Merge == nil || mEnv.Data.Merge.Mode != "pr" || cli.mergeN != 1 {
+		if err := json.Unmarshal([]byte(raw), &mEnv); err != nil || mEnv.Data.Status != "merged" ||
+			mEnv.Data.NextStage != route.StageCloseOut || mEnv.Data.Route.NextStage != route.StageCloseOut ||
+			mEnv.Data.Merge == nil || mEnv.Data.Merge.Mode != "pr" || !mEnv.Data.Merge.Merged ||
+			mEnv.Data.Landing == nil || !mEnv.Data.Landing.Merged || cli.mergeN != 1 {
 			t.Fatalf("formal merge unexpected: err=%v mergeN=%d raw=%s", err, cli.mergeN, raw)
 		}
 		if gotV4 := runGitDel(t, repo, "rev-parse", "refs/heads/v4"); gotV4 != seedOID {
@@ -2119,14 +2150,8 @@ modules:
 			t.Fatalf("uncommitted W draft must remain intact, got %q", string(b))
 		}
 
-		// 4) #103 paired negative + in-place recovery: without GitHub remote, real CLI `mdf merge` rejects
-		//    with ERR_FORGE_UNAVAILABLE (does NOT fall back to local merge!), zero writes; committing W's
-		//    merge_mode: local and passing 3 domains recovers to local merge in the same worktree.
-		snapNeg := testutil.SnapshotDir(t, baseDir)
-		rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, envBase, "merge")
-		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrForgeUnavailable)
-		testutil.AssertRepoUnchanged(t, baseDir, snapNeg)
-
+		// 5) Paired in-place recovery: committing W's merge_mode: local and passing 3 domains
+		//    recovers to local merge in the same worktree.
 		runGitDel(t, st.WorktreePath, "add", ".mdf/config.yaml")
 		runGitDel(t, st.WorktreePath, "commit", "-m", "chore: commit merge_mode local")
 		passAllThreeDomains(t, bin, st.WorktreePath, envBase)
@@ -2223,4 +2248,136 @@ modules:
 			t.Fatalf("in-place recovery to committed pr mode failed: err=%v createN=%d raw=%s", err, cli.createN, raw)
 		}
 	})
+}
+
+// TestDeliveryMergeAcceptedUnlandedAndInPlaceResume covers #115 item 10:
+// when the platform accepts MergePR (Merged=true) without yet advancing the remote target branch,
+// `mdf merge` must reject with ERR_NOT_MERGED + empty stdout (never falsely report status=merged / close-out),
+// `deliver --yolo` must not claim merged/close-out while unlanded, and once the target branch lands,
+// in-place resume via `mdf merge` and `mdf deliver --yolo` reports already_merged + close-out
+// with 0 duplicate MergePR calls and 0 business test reruns.
+func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	countFile := filepath.Join(t.TempDir(), "test.count")
+	countRuns := func() int {
+		b, err := os.ReadFile(countFile)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.TrimSpace(line) != "" {
+				n++
+			}
+		}
+		return n
+	}
+
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+	cfg := fmt.Sprintf("trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"sh -c 'echo a >> %s'\"\n    docs:\n      - docs/system/a.md\n", countFile)
+	_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+	seedOID := runGitDel(t, repo, "rev-parse", "HEAD")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/unlanded", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: unlanded")
+	h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+	runGitDel(t, repo, "push", "origin", "feat/unlanded")
+	if got := countRuns(); got != 1 {
+		t.Fatalf("expected exactly 1 baseline business test run, got %d", got)
+	}
+
+	cli := &fakePRClientDelivery{
+		resolveFn: func(branch string, number int) (forge.PullRequest, error) {
+			return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/unlanded", BaseRef: "v4", HeadSHA: h1}, nil
+		},
+		mergeFn: func(prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+			// Platform accepts MergePR but bare/v4 has NOT moved yet.
+			return forge.MergePRResult{Merged: true, SHA: opts.HeadSHA}, nil
+		},
+	}
+	reg := NewRegistry()
+	deps := prWatchDeps{Client: cli}
+	reg.Register(newMergeCommand(deps))
+	reg.Register(newDeliverCommand(deps))
+	runInProc := func(name string, args ...string) (string, error) {
+		var outBuf, errBuf bytes.Buffer
+		cmd, _ := reg.Lookup(name)
+		err := cmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: st.WorktreePath, Registry: reg}, args)
+		return outBuf.String(), err
+	}
+
+	// 1) #103 paired negative: MergePR accepted without target landing -> ERR_NOT_MERGED, empty stdout, bare untouched, 0 extra tests.
+	snapBare := testutil.SnapshotDir(t, bare)
+	raw, err := runInProc("merge", "--pr", "12")
+	testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
+	if raw != "" {
+		t.Fatalf("unlanded merge error path must emit empty stdout, got %q", raw)
+	}
+	testutil.AssertRepoUnchanged(t, bare, snapBare)
+	if cli.mergeN != 1 || runGitDel(t, bare, "rev-parse", "refs/heads/v4") != seedOID || countRuns() != 1 {
+		t.Fatalf("unexpected post-unlanded state: mergeN=%d bare_v4=%s counts=%d", cli.mergeN, runGitDel(t, bare, "rev-parse", "refs/heads/v4"), countRuns())
+	}
+	if _, statErr := os.Stat(st.WorktreePath); statErr != nil {
+		t.Fatalf("worktree must remain intact when landing is unconfirmed: %v", statErr)
+	}
+
+	// 2) While still unlanded, deliver --yolo must NOT report merged/already_merged/close-out.
+	rawDel, err := runInProc("deliver", "--yolo")
+	if err != nil {
+		t.Fatalf("deliver --yolo while unlanded failed: %v", err)
+	}
+	var delUnlanded struct {
+		Data deliverOutput `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawDel), &delUnlanded); err != nil || delUnlanded.Data.Status != "submitted" ||
+		delUnlanded.Data.Route.NextStage != route.StagePR || cli.mergeN != 1 || countRuns() != 1 {
+		t.Fatalf("unlanded deliver --yolo unexpected: err=%v mergeN=%d counts=%d raw=%s", err, cli.mergeN, countRuns(), rawDel)
+	}
+
+	// 3) Real landing on bare/v4 via 2-parent --no-ff merge -> in-place resume via `mdf merge` and `mdf deliver --yolo`
+	//    confirms already_merged + close-out with 0 duplicate MergePR calls and 0 business test reruns.
+	runGitDel(t, repo, "merge", "--no-ff", "-m", "chore: land feat/unlanded", "feat/unlanded")
+	runGitDel(t, repo, "push", "origin", "v4")
+	landedTip := runGitDel(t, bare, "rev-parse", "refs/heads/v4")
+
+	rawResume, err := runInProc("merge", "--pr", "12")
+	if err != nil {
+		t.Fatalf("in-place merge resume after landing failed: %v", err)
+	}
+	var mResEnv struct {
+		Data mergeCommandOutput `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawResume), &mResEnv); err != nil || mResEnv.Data.Status != "already_merged" ||
+		!mResEnv.Data.AlreadyMerged || mResEnv.Data.NextStage != route.StageCloseOut ||
+		mResEnv.Data.Landing == nil || !mResEnv.Data.Landing.Merged || mResEnv.Data.Landing.TargetTipOID != landedTip ||
+		!mResEnv.Data.Route.RemoteMerged || mResEnv.Data.Route.NextStage != route.StageCloseOut ||
+		cli.mergeN != 1 || countRuns() != 1 {
+		t.Fatalf("in-place merge resume unexpected: err=%v mergeN=%d counts=%d raw=%s", err, cli.mergeN, countRuns(), rawResume)
+	}
+
+	rawDelRes, err := runInProc("deliver", "--yolo")
+	if err != nil {
+		t.Fatalf("in-place deliver --yolo after landing failed: %v", err)
+	}
+	var delLanded struct {
+		Data deliverOutput `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawDelRes), &delLanded); err != nil || delLanded.Data.Status != "already_merged" ||
+		delLanded.Data.Landing == nil || !delLanded.Data.Landing.Merged || !delLanded.Data.Route.RemoteMerged ||
+		delLanded.Data.Route.NextStage != route.StageCloseOut || cli.mergeN != 1 || cli.createN != 0 || countRuns() != 1 {
+		t.Fatalf("in-place deliver resume unexpected: err=%v mergeN=%d createN=%d counts=%d raw=%s", err, cli.mergeN, cli.createN, countRuns(), rawDelRes)
+	}
 }

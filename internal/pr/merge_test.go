@@ -1146,3 +1146,102 @@ func TestSubmitPushesExactReviewedOID(t *testing.T) {
 		}
 	})
 }
+
+func TestMergeLandingConfirmationGuards(t *testing.T) {
+	t.Run("pr_merged_false_unpropagated_squash_retry_and_recovery", func(t *testing.T) {
+		repo, bare := initTempRepoWithBareRemote(t)
+		runGitPR(t, repo, "checkout", "-b", "feat/lag")
+		writeFilePR(t, repo, "lag.txt", "1\n")
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: lag")
+		h1 := runGitPR(t, repo, "rev-parse", "HEAD")
+		runGitPR(t, repo, "push", "origin", "feat/lag")
+
+		// 1) Platform returns Merged=false -> ERR_FORGE_RESPONSE, zero bare/repo writes.
+		snapFalse := testutil.SnapshotDir(t, bare)
+		cliFalse := &fakeClient{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/lag", BaseRef: "v4", HeadSHA: h1}, nil
+			},
+			mergeFn: func(int, forge.MergePROptions) (forge.MergePRResult, error) {
+				return forge.MergePRResult{Merged: false, Message: "not mergeable"}, nil
+			},
+		}
+		_, err := pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: repo, MergeMode: "pr", Branch: "feat/lag", TargetRef: "v4", LocalHeadOID: h1, PRNumber: 12, Client: cliFalse,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		testutil.AssertRepoUnchanged(t, bare, snapFalse)
+
+		// 2) Platform accepts squash MergePR & marks PR closed/merged with an unpropagated SHA while bare/v4 has NOT moved:
+		//    must return ERR_NOT_MERGED (never ERR_SHALLOW_HISTORY on a non-shallow repo, never nil/Merged=false).
+		prState := forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/lag", BaseRef: "v4", HeadSHA: h1}
+		unpropSHA := "1111111111111111111111111111111111111111"
+		cliLag := &fakeClient{
+			resolveFn: func(string, int) (forge.PullRequest, error) { return prState, nil },
+			mergeFn: func(int, forge.MergePROptions) (forge.MergePRResult, error) {
+				prState.State = "closed"
+				prState.Merged = true
+				prState.MergeCommitSHA = unpropSHA
+				return forge.MergePRResult{Merged: true, SHA: unpropSHA}, nil
+			},
+		}
+		_, err = pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: repo, MergeMode: "pr", Branch: "feat/lag", TargetRef: "v4", LocalHeadOID: h1, PRNumber: 12, Method: "squash", Client: cliLag,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
+		testutil.AssertRepoUnchanged(t, bare, snapFalse)
+		if cliLag.mergeN != 1 {
+			t.Fatalf("expected 1 MergePR call, got %d", cliLag.mergeN)
+		}
+
+		// 3) Premature retry before bare/v4 propagates: must return ERR_NOT_MERGED with 0 duplicate MergePR calls.
+		_, err = pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: repo, MergeMode: "pr", Branch: "feat/lag", TargetRef: "v4", LocalHeadOID: h1, PRNumber: 12, Method: "squash", Client: cliLag,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
+		if cliLag.mergeN != 1 {
+			t.Fatalf("premature retry must not repeat MergePR, got mergeN=%d", cliLag.mergeN)
+		}
+
+		// 4) Real squash commit lands on bare/v4 -> CheckLanding confirms LandingSquashOrRebase without another MergePR.
+		other := filepath.Join(t.TempDir(), "other")
+		runGitPR(t, filepath.Dir(other), "clone", bare, other)
+		writeFilePR(t, other, "lag.txt", "1\n")
+		runGitPR(t, other, "add", ".")
+		runGitPR(t, other, "commit", "-m", "feat: lag (#12)")
+		sqSHA := runGitPR(t, other, "rev-parse", "HEAD")
+		runGitPR(t, other, "push", "origin", "v4")
+		prState.MergeCommitSHA = sqSHA
+
+		land, lErr := pr.CheckLanding(context.Background(), pr.CheckLandingOptions{
+			WorkDir: repo, MergeMode: "pr", Branch: "feat/lag", TargetRef: "v4", LocalHeadOID: h1, PRNumber: 12, Client: cliLag,
+		})
+		if lErr != nil || !land.Merged || land.Mode != pr.LandingSquashOrRebase || land.MergeCommitSHA != sqSHA {
+			t.Fatalf("expected confirmed squash landing after propagation, got land=%+v err=%v", land, lErr)
+		}
+	})
+
+	t.Run("local_merge_post_landing_false_returns_err_not_merged", func(t *testing.T) {
+		mainDir, featDir := initLocalMergePair(t, "")
+		writeFilePR(t, featDir, "ok.txt", "ok\n")
+		runGitPR(t, featDir, "add", ".")
+		runGitPR(t, featDir, "commit", "-m", "feat: ok")
+		h1 := runGitPR(t, featDir, "rev-parse", "HEAD")
+
+		// Simulate post-merge landing check seeing target not containing localHead (e.g. concurrent reset).
+		runner := &interceptExecRunner{
+			fn: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (bool, forge.ExecResult, error) {
+				if name == "git" && len(args) >= 3 && args[1] == "merge-base" && args[2] == "--is-ancestor" {
+					return true, forge.ExecResult{ExitCode: 1}, nil
+				}
+				return false, forge.ExecResult{}, nil
+			},
+		}
+		_, err := pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: h1, Exec: runner,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
+		_ = mainDir
+	})
+}
