@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -2452,4 +2453,145 @@ func (r *pushCountExecRunner) Run(ctx context.Context, dir string, env []string,
 		}
 	}
 	return forge.OSExecRunner{}.Run(ctx, dir, env, stdin, name, args...)
+}
+
+// TestDeliveryPRWatchFailureReportsPRAndResumes covers #115 item 11:
+// when `mdf pr` creates/reuses a PR and subsequent watch snapshot fails, stderr must keep
+// the exact error code, exit code, empty stdout, and original cause while reporting the real
+// PR number (and URL only when provided) plus resume guidance, with paired in-place retry
+// reusing the original PR without duplicate creation, and pre-create failures emitting no PR number.
+func TestDeliveryPRWatchFailureReportsPRAndResumes(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+	_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/watch-fail", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: watch fail")
+	h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(st.WorktreePath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	created, failResolve, failCreate, failWatch := false, true, true, true
+	prURL := ""
+	var watchErr error = errcode.New(errcode.ErrForgeUnavailable, "fake snapshot offline")
+	cli := &fakePRClientDelivery{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			if failResolve {
+				return forge.PullRequest{}, errcode.New(errcode.ErrForgeUnavailable, "resolve offline")
+			}
+			if created {
+				return forge.PullRequest{
+					Number: 12, State: "open", SameRepo: true,
+					HeadRef: "feat/watch-fail", BaseRef: "v4", HeadSHA: h1, Title: "feat: watch fail", URL: prURL,
+				}, nil
+			}
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+		},
+		createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			if failCreate {
+				return forge.PullRequest{}, errcode.New(errcode.ErrForgeUnavailable, "create offline")
+			}
+			created = true
+			return forge.PullRequest{
+				Number: 12, State: "open", SameRepo: true,
+				HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h1, Title: in.Title, URL: prURL,
+			}, nil
+		},
+		fetchFn: func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+			if failWatch {
+				return forge.PRSnapshot{}, watchErr
+			}
+			return forge.PRSnapshot{Pull: forge.PullRequest{
+				Number: 12, State: "open", SameRepo: true,
+				HeadRef: "feat/watch-fail", BaseRef: "v4", HeadSHA: h1, URL: prURL,
+			}}, nil
+		},
+	}
+	reg := NewRegistry()
+	reg.Register(newPRCommand(prWatchDeps{Client: cli, Clock: &cliFakeClock{now: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)}}))
+	runPR := func(args ...string) (int, string, string) {
+		var outBuf, errBuf bytes.Buffer
+		rc := executeWithRegistry(reg, append([]string{"pr"}, args...), &outBuf, &errBuf)
+		return rc, outBuf.String(), errBuf.String()
+	}
+
+	// 1) Pre-create failures (ResolvePR before push with zero bare side effects, then CreatePR):
+	//    exact code/exit/empty stdout and zero fake PR number.
+	bareBefore := testutil.SnapshotDir(t, bare)
+	rc, outS, errS := runPR()
+	testutil.AssertExitErrCode(t, rc, outS, errS, 1, errcode.ErrForgeUnavailable)
+	testutil.AssertRepoUnchanged(t, bare, bareBefore)
+	if strings.Contains(errS, "PR #") || strings.Contains(errS, "created") || strings.Contains(errS, "mdf pr watch") {
+		t.Fatalf("pre-push resolve failure must not report PR number: %q", errS)
+	}
+	failResolve = false
+	rc, outS, errS = runPR()
+	testutil.AssertExitErrCode(t, rc, outS, errS, 1, errcode.ErrForgeUnavailable)
+	if strings.Contains(errS, "PR #") || strings.Contains(errS, "created") || strings.Contains(errS, "mdf pr watch") {
+		t.Fatalf("pre-create failure must not report PR number: %q", errS)
+	}
+
+	// 2) Created PR #12 (no URL) + watch snapshot failure -> stderr reports PR #12, created, resume hint, cause, and no fabricated URL.
+	failCreate = false
+	cli.createN = 0
+	rc, outS, errS = runPR()
+	testutil.AssertExitErrCode(t, rc, outS, errS, 1, errcode.ErrForgeUnavailable)
+	for _, want := range []string{"PR #12 created, but watch failed", "mdf pr watch --pr 12", "mdf pr", "fake snapshot offline"} {
+		if !strings.Contains(errS, want) {
+			t.Fatalf("watch failure stderr %q missing %q", errS, want)
+		}
+	}
+	if strings.Contains(errS, "http://") || strings.Contains(errS, "https://") {
+		t.Fatalf("must not fabricate URL when pull.URL is empty: %q", errS)
+	}
+	if cli.createN != 1 || runGitDel(t, bare, "rev-parse", "--verify", "refs/heads/feat/watch-fail") != h1 {
+		t.Fatalf("expected PR #12 created once and H1 pushed: createN=%d", cli.createN)
+	}
+
+	// 3) Paired in-place retry: reuses PR #12 without duplicate CreatePR and completes watch.
+	failWatch = false
+	rc, outS, errS = runPR()
+	if rc != 0 || errS != "" {
+		t.Fatalf("in-place retry failed: rc=%d err=%q out=%s", rc, errS, outS)
+	}
+	var envOut struct {
+		Data prCommandOutput `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(outS), &envOut); err != nil || envOut.Data.Status != "reused" ||
+		envOut.Data.Submit == nil || envOut.Data.Submit.Pull.Number != 12 ||
+		envOut.Data.Submit.Watch == nil || envOut.Data.Submit.Watch.Status != pr.StatusChecksPassed ||
+		cli.createN != 1 {
+		t.Fatalf("unexpected retry payload: err=%v createN=%d out=%s", err, cli.createN, outS)
+	}
+
+	// 4) Existing PR with real URL + ERR_FORGE_AUTH watch failure -> preserves ERR_FORGE_AUTH, truthful "reused", real URL.
+	prURL = "https://github.com/test-owner/test-repo/pull/12"
+	failWatch = true
+	watchErr = errcode.New(errcode.ErrForgeAuth, "checks:read denied")
+	rc, outS, errS = runPR()
+	testutil.AssertExitErrCode(t, rc, outS, errS, 1, errcode.ErrForgeAuth)
+	if !strings.Contains(errS, "PR #12 ("+prURL+") reused, but watch failed") || !strings.Contains(errS, "mdf pr watch --pr 12") ||
+		!strings.Contains(errS, "checks:read denied") || strings.Contains(errS, "created") {
+		t.Fatalf("reused auth watch failure stderr unexpected: %q", errS)
+	}
 }
