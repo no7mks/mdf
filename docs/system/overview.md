@@ -30,7 +30,7 @@ Layer 2（正交垂直领域包 — 彼此零互相 import）
   ├── internal/review           [已落位 · Step 3A]  增量对抗代码审查：code_digest、H/W 隔离、流式有界 diff/分组/Hunk/契约边/遥测、4 态 Finding 与防误记落账
   ├── internal/fact             [已落位 · Step 3B/4A] 双视图增量事实对齐：index(B)∪index(W/H)、CheckGate（docs:none 同义）、四级有序契约归属、DELETED_SURFACE、1 跳传播、#35 减噪、fact_digest 与 H/W 隔离 BlobLoader
   ├── internal/pr               [已落位 · Step 2D/4A] [→ errcode, forge] PR 提交/更新、零 Token 盯盘、Merge/Squash/Rebase/Local 合入确证、6 项身份强校验 Merge 与 lease 远端删支
-  ├── internal/dist             [已落位 · Step 3C/4B] [→ errcode, config, skillassets] 6 平台静态打包与校验、双轨激活、无锁 `.ready`+`Rename` 缓存、资产导出与事务化 `init`/`upgrade`
+  ├── internal/dist             [已落位 · Step 3C/4B] [→ errcode, config, skillassets, gitprobe] 6 平台静态打包与校验、双轨激活、无锁 `.ready`+`Rename` 缓存、资产导出与事务化 `init`/`upgrade`
   └── workitem / release        [后续 Wave 4]
 
 Layer 3（单一权威路由与一次性迁移器）

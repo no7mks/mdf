@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,9 +16,6 @@ import (
 )
 
 func TestCLIB2_FirstDayOnboardingAndR3ASafety(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX CLI B2 test")
-	}
 	bin40 := buildStaticBinary(t)
 	url40, sum40 := startCLIMockReleaseServer(t, bin40)
 

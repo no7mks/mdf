@@ -10,7 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -35,9 +35,6 @@ func fileInode(t *testing.T, path string) uint64 {
 }
 
 func TestB2_01_PreReadLstatGuardAndHalfBrokenSymlinkRepair(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX symlink/FIFO test")
-	}
 	ctx := context.Background()
 	bin40 := getSharedHostMDFBin(t)
 	srv40 := startMockReleaseServer(t, bin40)
@@ -51,93 +48,35 @@ func TestB2_01_PreReadLstatGuardAndHalfBrokenSymlinkRepair(t *testing.T) {
 		}
 
 		cases := []struct {
-			name  string
-			setup func(t *testing.T, repo string) (cleanup func(t *testing.T))
+			name   string
+			rel    string
+			target string // non-empty => symlink to target; empty => FIFO
 		}{
-			{
-				name: "symlink .gitignore",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					p := filepath.Join(repo, ".gitignore")
-					if err := os.Symlink(sentinelPath, p); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
-			{
-				name: "symlink .mdf/config.yaml",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					if err := os.MkdirAll(filepath.Join(repo, ".mdf"), 0o755); err != nil {
-						t.Fatal(err)
-					}
-					p := filepath.Join(repo, ".mdf", "config.yaml")
-					if err := os.Symlink(sentinelPath, p); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
-			{
-				name: "symlink .github/workflows/mdf-ci.yml",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					if err := os.MkdirAll(filepath.Join(repo, ".github", "workflows"), 0o755); err != nil {
-						t.Fatal(err)
-					}
-					p := filepath.Join(repo, ".github", "workflows", "mdf-ci.yml")
-					if err := os.Symlink(sentinelPath, p); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
-			{
-				name: "symlink parent .agents/skills",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					if err := os.MkdirAll(filepath.Join(repo, ".agents"), 0o755); err != nil {
-						t.Fatal(err)
-					}
-					p := filepath.Join(repo, ".agents", "skills")
-					if err := os.Symlink(outsideDir, p); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
-			{
-				name: "FIFO .agents/skills/mdf/SKILL.md",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					dir := filepath.Join(repo, ".agents", "skills", "mdf")
-					if err := os.MkdirAll(dir, 0o755); err != nil {
-						t.Fatal(err)
-					}
-					p := filepath.Join(dir, "SKILL.md")
-					if err := syscall.Mkfifo(p, 0o600); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
-			{
-				name: "FIFO .agents/skills/mdf/boot.sh",
-				setup: func(t *testing.T, repo string) func(*testing.T) {
-					dir := filepath.Join(repo, ".agents", "skills", "mdf")
-					if err := os.MkdirAll(dir, 0o755); err != nil {
-						t.Fatal(err)
-					}
-					p := filepath.Join(dir, "boot.sh")
-					if err := syscall.Mkfifo(p, 0o600); err != nil {
-						t.Fatal(err)
-					}
-					return func(t *testing.T) { _ = os.Remove(p) }
-				},
-			},
+			{name: "symlink .gitignore", rel: ".gitignore", target: sentinelPath},
+			{name: "symlink .mdf/config.yaml", rel: ".mdf/config.yaml", target: sentinelPath},
+			{name: "symlink .github/workflows/mdf-ci.yml", rel: ".github/workflows/mdf-ci.yml", target: sentinelPath},
+			{name: "symlink parent .agents/skills", rel: ".agents/skills", target: outsideDir},
+			{name: "FIFO .agents/skills/mdf/SKILL.md", rel: ".agents/skills/mdf/SKILL.md"},
+			{name: "FIFO .agents/skills/mdf/boot.sh", rel: ".agents/skills/mdf/boot.sh"},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				repo := testutil.InitTempGitRepo(t)
 				cacheRoot := filepath.Join(t.TempDir(), "cache")
-				cleanup := tc.setup(t, repo)
+				p := filepath.Join(repo, filepath.FromSlash(tc.rel))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if tc.target != "" {
+					if err := os.Symlink(tc.target, p); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := syscall.Mkfifo(p, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 
 				// Snapshot skipping FIFOs would hang if ReadFile ran; assert sentinel & cache & Lstat.
 				assertAllRejected := func() {
@@ -168,7 +107,7 @@ func TestB2_01_PreReadLstatGuardAndHalfBrokenSymlinkRepair(t *testing.T) {
 				assertAllRejected()
 
 				// Paired recovery: remove abnormal node and run Init successfully.
-				cleanup(t)
+				_ = os.Remove(p)
 				res, err := Init(ctx, InitOptions{
 					RepoRoot:        repo,
 					Version:         "v4.0.0",
@@ -294,7 +233,7 @@ func TestB2_01_PreReadLstatGuardAndHalfBrokenSymlinkRepair(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
 		assertSymlinkIntact("fault on PostCommitCheck")
 
-		// 4) Normal trusted Upgrade atomically replaces symlink with 0755 regular file without touching sentinel.
+		// 5) Normal trusted Upgrade atomically replaces symlink with 0755 regular file without touching sentinel.
 		upRes, err := Upgrade(ctx, UpgradeOptions{
 			RepoRoot:        repo,
 			Version:         "v4.0.0",
@@ -335,9 +274,6 @@ func TestB2_01_PreReadLstatGuardAndHalfBrokenSymlinkRepair(t *testing.T) {
 }
 
 func TestB2_02_UnmanagedAssetProtectionUnpinnedSafetyAndExecBitRepair(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX exec-bit test")
-	}
 	ctx := context.Background()
 	bin40 := getSharedHostMDFBin(t)
 	srv40 := startMockReleaseServer(t, bin40)
@@ -565,9 +501,6 @@ func TestB2_03_SameVersionWithCIIdempotencyAndSourcePlanZeroHTTP(t *testing.T) {
 		if err != nil || planNoSum.CandidateChecksumsSHA256 != srv40.checksumsSHA || planNoSum.PlannedActions[".github/workflows/mdf-ci.yml"] != "create" {
 			t.Fatalf("same-version --plan without --checksums-sha256 failed: res=%+v err=%v", planNoSum, err)
 		}
-		if _, sErr := os.Lstat(coldCache); !os.IsNotExist(sErr) {
-			t.Fatal("coldCache must not be created by --plan without --checksums-sha256")
-		}
 		testutil.AssertRepoUnchanged(t, repo, snapBeforePlan)
 		if _, sErr := os.Lstat(coldCache); !os.IsNotExist(sErr) {
 			t.Fatal("coldCache must not be created by --plan")
@@ -685,6 +618,120 @@ func TestB2_03_SameVersionWithCIIdempotencyAndSourcePlanZeroHTTP(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, snapCustom)
 	})
 
+	t.Run("Probe 3: hot-slot same-version plan --with-ci missing CI reports boot.sh exec-bit drift identically to apply", func(t *testing.T) {
+		repo := testutil.InitTempGitRepo(t)
+		hotCache := filepath.Join(t.TempDir(), "hot-cache")
+		if _, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       hotCache,
+		}); err != nil {
+			t.Fatalf("seed init failed: %v", err)
+		}
+
+		bootShPath := filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh")
+		if err := os.Chmod(bootShPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snapRepo := testutil.SnapshotDir(t, repo)
+		snapHotCache := testutil.SnapshotDir(t, hotCache)
+
+		// Cold-slot plan still performs zero repo/cache writes and reports CI create.
+		coldCache := filepath.Join(t.TempDir(), "cold-cache")
+		coldPlan, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Plan:            true,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			WithCI:          true,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       coldCache,
+		})
+		if err != nil || coldPlan.Applied || coldPlan.Noop || !coldPlan.RequiresConfirmation {
+			t.Fatalf("cold-slot plan failed: res=%+v err=%v", coldPlan, err)
+		}
+		if coldPlan.PlannedActions[".github/workflows/mdf-ci.yml"] != "create" {
+			t.Fatalf("cold-slot plan actions = %+v, want create", coldPlan.PlannedActions)
+		}
+		if _, sErr := os.Lstat(coldCache); !os.IsNotExist(sErr) {
+			t.Fatalf("coldCache must not be created during --plan, stat err=%v", sErr)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+
+		// Hot-slot plan must share the exact diff calculation with apply: report both boot.sh exec-bit repair and CI create.
+		hotPlan, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Plan:            true,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			WithCI:          true,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       hotCache,
+		})
+		if err != nil || hotPlan.Applied || hotPlan.Noop || !hotPlan.RequiresConfirmation {
+			t.Fatalf("hot-slot plan failed: res=%+v err=%v", hotPlan, err)
+		}
+		wantFiles := []string{".agents/skills/mdf/boot.sh", ".github/workflows/mdf-ci.yml"}
+		if !reflect.DeepEqual(hotPlan.PlannedFiles, wantFiles) {
+			t.Fatalf("hot-slot plan PlannedFiles = %v, want %v", hotPlan.PlannedFiles, wantFiles)
+		}
+		if hotPlan.PlannedActions[".github/workflows/mdf-ci.yml"] != "create" {
+			t.Fatalf("hot-slot plan PlannedActions = %+v, want create for mdf-ci.yml", hotPlan.PlannedActions)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+		testutil.AssertRepoUnchanged(t, hotCache, snapHotCache)
+
+		// Apply must write the exact same file list, restore boot.sh 0755, and create mdf-ci.yml.
+		applyRes, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			WithCI:          true,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       hotCache,
+		})
+		if err != nil || !applyRes.Applied || applyRes.Noop {
+			t.Fatalf("hot-slot apply failed: res=%+v err=%v", applyRes, err)
+		}
+		if !reflect.DeepEqual(applyRes.WrittenFiles, hotPlan.PlannedFiles) {
+			t.Fatalf("apply WrittenFiles %v != plan PlannedFiles %v", applyRes.WrittenFiles, hotPlan.PlannedFiles)
+		}
+		fi, err := os.Lstat(bootShPath)
+		if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("boot.sh exec bit not repaired: mode=%v err=%v", fi.Mode(), err)
+		}
+		if _, err := os.Stat(filepath.Join(repo, ".github", "workflows", "mdf-ci.yml")); err != nil {
+			t.Fatalf("mdf-ci.yml missing after apply: %v", err)
+		}
+
+		// Repeat plan and apply are both idempotent Noop.
+		repeatPlan, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Plan:            true,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			WithCI:          true,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       hotCache,
+		})
+		if err != nil || !repeatPlan.Noop || repeatPlan.Applied || len(repeatPlan.PlannedFiles) != 0 {
+			t.Fatalf("repeat hot-slot plan should noop: res=%+v err=%v", repeatPlan, err)
+		}
+		repeatApply, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: srv40.checksumsSHA,
+			WithCI:          true,
+			ReleaseBaseURL:  srv40.server.URL,
+			CacheRoot:       hotCache,
+		})
+		if err != nil || !repeatApply.Noop || repeatApply.Applied || len(repeatApply.WrittenFiles) != 0 {
+			t.Fatalf("repeat apply should noop: res=%+v err=%v", repeatApply, err)
+		}
+	})
+
 	t.Run("source-track init --plan issues zero HTTP requests and zero writes", func(t *testing.T) {
 		var reqCount atomic.Int32
 		strictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -721,10 +768,6 @@ func TestB2_03_SameVersionWithCIIdempotencyAndSourcePlanZeroHTTP(t *testing.T) {
 }
 
 func TestB2_04_TransactionSliceRollbackAndErrorSurfacing(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX inode & chmod rollback test")
-	}
-
 	t.Run("committed==2 failure restores snaps[:2] only and never rewrites snaps[2:]", func(t *testing.T) {
 		root := t.TempDir()
 		ops := []txFileOp{
@@ -841,20 +884,29 @@ func TestB2_04_TransactionSliceRollbackAndErrorSurfacing(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 	})
 
-	t.Run("repoBranchRefExists and fast init plan/unpinned edge branches", func(t *testing.T) {
-		// 1) Non-git dir & empty branch.
+	t.Run("missing trunk warning reuses gitprobe across normal linked packed refs with zero git calls and atomicity", func(t *testing.T) {
+		// Empty PATH proves zero git subprocesses are spawned under standard files ref storage.
+		t.Setenv("PATH", t.TempDir())
+
+		// 1) Non-git dir & empty trunk emit no warning.
 		nonGit := t.TempDir()
-		if isGit, ok := repoBranchRefExists(nonGit, ""); isGit || ok {
-			t.Fatalf("empty branch = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, nonGit, ""); len(got) != 0 {
+			t.Fatalf("empty trunk warning = %v, want empty", got)
 		}
-		if isGit, ok := repoBranchRefExists(nonGit, "main"); isGit || ok {
-			t.Fatalf("non-git = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, nonGit, "main"); len(got) != 0 {
+			t.Fatalf("non-git warning = %v, want empty", got)
 		}
 
-		// 2) Standard .git dir with loose ref and packed-refs.
+		// 2) Standard .git dir with HEAD, loose ref, packed remote ref, and comment mentioning refstorage/reftable.
 		gRoot := t.TempDir()
 		dotGit := filepath.Join(gRoot, ".git")
 		if err := os.MkdirAll(filepath.Join(dotGit, "refs", "heads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/v4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[core]\n\trepositoryformatversion = 0\n# comment mentioning refstorage and reftable must not fool files detection\n[remote \"origin\"]\n\turl = https://example.invalid/refstorage-reftable.git\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(dotGit, "refs", "heads", "v4"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
@@ -863,20 +915,23 @@ func TestB2_04_TransactionSliceRollbackAndErrorSurfacing(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dotGit, "packed-refs"), []byte("# pack-refs\n0123456789abcdef0123456789abcdef01234567 refs/remotes/origin/release/1.0\n^0123456789abcdef0123456789abcdef01234567\nmalformed\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if isGit, ok := repoBranchRefExists(gRoot, "v4"); !isGit || !ok {
-			t.Fatalf("loose ref v4 = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, gRoot, "v4"); len(got) != 0 {
+			t.Fatalf("loose ref v4 unexpected warning: %v", got)
 		}
-		if isGit, ok := repoBranchRefExists(gRoot, "release/1.0"); !isGit || !ok {
-			t.Fatalf("packed remote ref = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, gRoot, "release/1.0"); len(got) != 0 {
+			t.Fatalf("packed remote ref unexpected warning: %v", got)
 		}
-		if isGit, ok := repoBranchRefExists(gRoot, "missing"); !isGit || ok {
-			t.Fatalf("missing ref = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, gRoot, "missing"); len(got) != 1 || !strings.Contains(got[0], `"missing"`) {
+			t.Fatalf("missing ref warning = %v, want 1 warning for missing", got)
 		}
 
-		// 3) Linked worktree (.git file + relative commondir) + reftable config.
+		// 3) Linked worktree (.git file + relative commondir) + atomicity on plan/reject + paired recovery.
 		wtRoot := t.TempDir()
 		wtGitDir := filepath.Join(dotGit, "worktrees", "wt1")
 		if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wtGitDir, "HEAD"), []byte("ref: refs/heads/feat/wt\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
@@ -885,14 +940,37 @@ func TestB2_04_TransactionSliceRollbackAndErrorSurfacing(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wtRoot, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if isGit, ok := repoBranchRefExists(wtRoot, "v4"); !isGit || !ok {
-			t.Fatalf("linked wt v4 = (%v,%v)", isGit, ok)
+		if got := appendMissingTrunkWarning(nil, wtRoot, "v4"); len(got) != 0 {
+			t.Fatalf("linked wt loose ref v4 unexpected warning: %v", got)
 		}
-		if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[extensions]\n\trefStorage = reftable\n"), 0o644); err != nil {
-			t.Fatal(err)
+		if got := appendMissingTrunkWarning(nil, wtRoot, "release/1.0"); len(got) != 0 {
+			t.Fatalf("linked wt packed remote ref unexpected warning: %v", got)
 		}
-		if isGit, ok := repoBranchRefExists(wtRoot, "any"); !isGit || !ok {
-			t.Fatalf("reftable = (%v,%v)", isGit, ok)
+
+		snapWT := testutil.SnapshotDir(t, wtRoot)
+		snapCommon := testutil.SnapshotDir(t, dotGit)
+		planWT, err := Init(context.Background(), InitOptions{RepoRoot: wtRoot, Unpinned: true, Plan: true, Trunk: "missing-wt"})
+		if err != nil || planWT.Applied || len(planWT.Warnings) != 1 || !strings.Contains(planWT.Warnings[0], `"missing-wt"`) {
+			t.Fatalf("linked wt plan missing trunk = (%+v, %v)", planWT, err)
+		}
+		testutil.AssertRepoUnchanged(t, wtRoot, snapWT)
+		testutil.AssertRepoUnchanged(t, dotGit, snapCommon)
+
+		// Apply on linked worktree succeeds non-blockingly with missing-trunk warning, then conflicting non-force rejects atomically.
+		applyWT, err := Init(context.Background(), InitOptions{RepoRoot: wtRoot, Unpinned: true, Trunk: "missing-wt"})
+		if err != nil || !applyWT.Applied || !strings.Contains(strings.Join(applyWT.Warnings, "\n"), `"missing-wt"`) {
+			t.Fatalf("linked wt apply missing trunk = (%+v, %v)", applyWT, err)
+		}
+		snapAfter := testutil.SnapshotDir(t, wtRoot)
+		_, err = Init(context.Background(), InitOptions{RepoRoot: wtRoot, Unpinned: true, Trunk: "v4"})
+		testutil.AssertErrCode(t, err, ErrAlreadyInitialized)
+		testutil.AssertRepoUnchanged(t, wtRoot, snapAfter)
+		testutil.AssertRepoUnchanged(t, dotGit, snapCommon)
+
+		// Paired recovery switching trunk to existing v4 clears the missing-trunk warning.
+		recWT, err := Init(context.Background(), InitOptions{RepoRoot: wtRoot, Unpinned: true, Force: true, Trunk: "v4"})
+		if err != nil || !recWT.Applied || strings.Contains(strings.Join(recWT.Warnings, "\n"), "not found in refs/heads/") {
+			t.Fatalf("linked wt recovery to existing v4 = (%+v, %v)", recWT, err)
 		}
 
 		// 4) guardManagedRepoPaths: regular file obstructing parent dir & dir obstructing leaf.

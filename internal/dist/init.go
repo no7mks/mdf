@@ -12,6 +12,7 @@ import (
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/gitprobe"
 )
 
 // InitOptions configures target repository initialization via Init.
@@ -122,10 +123,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		effectiveMergeMode = opts.MergeMode
 	}
 
-	var warnings []string
-	if isGit, ok := repoBranchRefExists(opts.RepoRoot, effectiveTrunk); isGit && !ok {
-		warnings = append(warnings, fmt.Sprintf("configured trunk branch %q not found in refs/heads/%s or refs/remotes/origin/%s; create or fetch the baseline branch before delivery", effectiveTrunk, effectiveTrunk, effectiveTrunk))
-	}
+	warnings := appendMissingTrunkWarning(nil, opts.RepoRoot, effectiveTrunk)
 
 	resolveAssets := opts.ResolveAssets
 	if resolveAssets == nil {
@@ -338,42 +336,19 @@ func planSamePinInit(
 	resolveAssets func(ctx context.Context, verifiedBinPath string) (TargetAssets, error),
 	warnings []string,
 ) (InitResult, error) {
-	gitignorePath := filepath.Join(opts.RepoRoot, ".gitignore")
-	var existingGI []byte
-	if data, rErr := os.ReadFile(gitignorePath); rErr == nil {
-		existingGI = data
-	} else if !errors.Is(rErr, os.ErrNotExist) {
-		return InitResult{}, errcode.Wrap(errcode.ErrInternal, "read .gitignore", rErr)
-	}
-	giNeedsUpdate := !fileMatchesModeAndBytes(gitignorePath, EnsureManagedGitignore(existingGI), 0o644)
-
 	const ciRel = ".github/workflows/mdf-ci.yml"
 	var existingCI []byte
+	ciMissing := false
 	if opts.WithCI {
 		ciPath := filepath.Join(opts.RepoRoot, filepath.FromSlash(ciRel))
 		data, rErr := os.ReadFile(ciPath)
 		if errors.Is(rErr, os.ErrNotExist) {
-			planned := []string{ciRel}
-			if giNeedsUpdate {
-				planned = append([]string{".gitignore"}, planned...)
-			}
-			return InitResult{
-				Mode:                     "plan",
-				Applied:                  false,
-				RequiresConfirmation:     true,
-				Track:                    track,
-				Version:                  canonVer,
-				CandidateChecksumsSHA256: candSum,
-				WithCI:                   true,
-				PlannedFiles:             planned,
-				PlannedActions:           map[string]string{ciRel: "create"},
-				Warnings:                 warnings,
-			}, nil
-		}
-		if rErr != nil {
+			ciMissing = true
+		} else if rErr != nil {
 			return InitResult{}, errcode.Wrap(errcode.ErrInternal, "read .github/workflows/mdf-ci.yml", rErr)
+		} else {
+			existingCI = data
 		}
-		existingCI = data
 	}
 
 	if hotBinPath, isHot := findHealthyHotSlotBinary(opts.CacheRoot, existingPin); isHot {
@@ -381,10 +356,12 @@ func planSamePinInit(
 		if err != nil {
 			return InitResult{}, err
 		}
-		if opts.WithCI && !bytes.Equal(existingCI, assets.CIHeadlessYML) {
+		if opts.WithCI && !ciMissing && !bytes.Equal(existingCI, assets.CIHeadlessYML) {
 			return InitResult{}, errcode.New(ErrAlreadyInitialized, "existing .github/workflows/mdf-ci.yml differs from managed template; pass --force to overwrite or use 'mdf upgrade --with-ci'")
 		}
-		ops, err := buildPinnedInitOps(opts.RepoRoot, cfg, existingPin, assets, effectiveTrunk, effectiveMergeMode, opts.WithCI)
+		planPin := existingPin
+		planPin.RawVersion = planPin.Version
+		ops, err := buildPinnedInitOps(opts.RepoRoot, cfg, planPin, assets, effectiveTrunk, effectiveMergeMode, opts.WithCI)
 		if err != nil {
 			return InitResult{}, err
 		}
@@ -392,6 +369,10 @@ func planSamePinInit(
 		planned := make([]string, 0, len(pending))
 		for _, op := range pending {
 			planned = append(planned, op.RelPath)
+		}
+		var actions map[string]string
+		if opts.WithCI && ciMissing {
+			actions = map[string]string{ciRel: "create"}
 		}
 		return InitResult{
 			Mode:                     "plan",
@@ -403,9 +384,19 @@ func planSamePinInit(
 			CandidateChecksumsSHA256: candSum,
 			WithCI:                   opts.WithCI,
 			PlannedFiles:             planned,
+			PlannedActions:           actions,
 			Warnings:                 warnings,
 		}, nil
 	}
+
+	gitignorePath := filepath.Join(opts.RepoRoot, ".gitignore")
+	var existingGI []byte
+	if data, rErr := os.ReadFile(gitignorePath); rErr == nil {
+		existingGI = data
+	} else if !errors.Is(rErr, os.ErrNotExist) {
+		return InitResult{}, errcode.Wrap(errcode.ErrInternal, "read .gitignore", rErr)
+	}
+	giNeedsUpdate := !fileMatchesModeAndBytes(gitignorePath, EnsureManagedGitignore(existingGI), 0o644)
 
 	var planned []string
 	if giNeedsUpdate {
@@ -414,8 +405,12 @@ func planSamePinInit(
 	var actions map[string]string
 	if opts.WithCI {
 		planned = append(planned, ciRel)
-		actions = map[string]string{ciRel: "verify_or_noop"}
-		warnings = append(warnings, "cache slot is not populated; actual apply will fetch the target binary and verify existing .github/workflows/mdf-ci.yml against the managed template")
+		if ciMissing {
+			actions = map[string]string{ciRel: "create"}
+		} else {
+			actions = map[string]string{ciRel: "verify_or_noop"}
+			warnings = append(warnings, "cache slot is not populated; actual apply will fetch the target binary and verify existing .github/workflows/mdf-ci.yml against the managed template")
+		}
 	}
 	return InitResult{
 		Mode:                     "plan",
@@ -430,6 +425,24 @@ func planSamePinInit(
 		PlannedActions:           actions,
 		Warnings:                 warnings,
 	}, nil
+}
+
+func appendMissingTrunkWarning(warnings []string, repoRoot, trunk string) []string {
+	if strings.TrimSpace(trunk) == "" {
+		return warnings
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return warnings
+	}
+	repo, err := gitprobe.DiscoverRepo(absRoot)
+	if err != nil || repo.Root != filepath.Clean(absRoot) {
+		return warnings
+	}
+	if _, _, found := gitprobe.ResolveDefaultBaselineRef(repo, trunk, "pr", nil); !found {
+		warnings = append(warnings, fmt.Sprintf("configured trunk branch %q not found in refs/heads/%s or refs/remotes/origin/%s; create or fetch the baseline branch before delivery", trunk, trunk, trunk))
+	}
+	return warnings
 }
 
 func buildPinnedInitOps(repoRoot string, cfg config.RepoConfig, pin Pin, assets TargetAssets, trunk, mergeMode string, withCI bool) ([]txFileOp, error) {
@@ -569,10 +582,7 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 	}
 	pendingOps := filterPendingTxOps(opts.RepoRoot, ops)
 
-	var warnings []string
-	if isGit, ok := repoBranchRefExists(opts.RepoRoot, effectiveTrunk); isGit && !ok {
-		warnings = append(warnings, fmt.Sprintf("configured trunk branch %q not found in refs/heads/%s or refs/remotes/origin/%s; create or fetch the baseline branch before delivery", effectiveTrunk, effectiveTrunk, effectiveTrunk))
-	}
+	warnings := appendMissingTrunkWarning(nil, opts.RepoRoot, effectiveTrunk)
 
 	if opts.Plan {
 		planned := make([]string, 0, len(pendingOps))
