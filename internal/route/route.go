@@ -19,8 +19,8 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/review"
 	"github.com/no7mks/mdf/internal/scope"
-	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/worktree"
 )
 
 // Stage identifies one canonical stage in the single MDF v4 delivery sequence (§8.2).
@@ -196,15 +196,9 @@ func Evaluate(ctx context.Context, in Input) (Plan, error) {
 	}
 
 	slug := in.DeliverySlug
-	if slug == "" && !in.Probe.Unborn {
-		if !in.Probe.Detached && in.Probe.Branch != "" {
-			if key, err := store.BranchStateKey(in.Probe.Branch); err == nil {
-				slug = key
-			}
-		} else if in.Probe.HeadOID != "" {
-			if key, err := store.DetachedStateKey(in.Probe.HeadOID); err == nil {
-				slug = key
-			}
+	if slug == "" && in.Probe.Branch != "" {
+		if s, err := worktree.DeriveSlug(in.Probe.Branch); err == nil {
+			slug = s
 		}
 	}
 

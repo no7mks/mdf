@@ -2,13 +2,14 @@ package fact
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/no7mks/mdf/internal/store"
 )
 
 const factSectionName = "fact"
 
-// FactState is stored under the "fact" named section of <git-common-dir>/mdf/deliveries/<state_key>.json.
+// FactState is stored under the "fact" named section of <git-common-dir>/mdf/deliveries/<slug>.json.
 type FactState struct {
 	Version      int    `json:"version"`
 	PassedDigest string `json:"passed_digest,omitempty"`
@@ -16,13 +17,25 @@ type FactState struct {
 	Note         string `json:"note,omitempty"`
 }
 
-// DeriveDeliverySlug derives the fixed-length store state key for a branch name.
+// DeriveDeliverySlug normalizes a branch name into a valid store delivery slug.
 func DeriveDeliverySlug(branch string) string {
-	key, err := store.BranchStateKey(branch)
-	if err != nil {
+	if branch == "" {
 		return ""
 	}
-	return key
+	var b strings.Builder
+	for i := 0; i < len(branch); i++ {
+		c := branch[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	slug := strings.Trim(b.String(), ".-")
+	if err := store.ValidateSlug(slug); err != nil {
+		return ""
+	}
+	return slug
 }
 
 func readFactState(commonDir, slug string) (st FactState, exists bool, corrupted bool, err error) {

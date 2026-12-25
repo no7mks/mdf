@@ -122,14 +122,11 @@ func Squash(opts SquashOptions) (SquashResult, error) {
 	targetRef := eff.Repo.Trunk
 	if opts.AgainstRef != "" {
 		targetRef = opts.AgainstRef
-	} else if stateKey, keyErr := store.BranchStateKey(stInfo.Branch); keyErr == nil {
-		if st, openErr := store.Open(topo.CommonDir, stateKey); openErr == nil {
+	} else if slug, slugErr := DeriveSlug(stInfo.Branch); slugErr == nil {
+		if st, openErr := store.Open(topo.CommonDir, slug); openErr == nil {
 			if rawSec, ok, corrupted, readErr := st.ReadSection("worktree"); readErr == nil && ok && !corrupted {
 				var meta DeliveryMeta
 				if json.Unmarshal(rawSec, &meta) == nil && meta.TargetRef != "" {
-					if err := config.ValidateBareBranchName(meta.TargetRef); err != nil {
-						return SquashResult{}, err
-					}
 					targetRef = meta.TargetRef
 				}
 			}

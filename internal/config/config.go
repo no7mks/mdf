@@ -16,9 +16,6 @@ import (
 // DefaultFactRoots is the default fact documentation roots when fact_roots is omitted.
 var DefaultFactRoots = []string{"docs/system", "docs/user-guide"}
 
-// MinimalModulesYAMLHint is a minimal valid map-key modules snippet for first-day onboarding guidance.
-const MinimalModulesYAMLHint = "modules:\n  app:\n    path: .\n    test_cmd: \"go test ./...\""
-
 // ReviewPolicy holds repository-level team review settings (never personal model prefs).
 type ReviewPolicy struct {
 	MinReviewers       int  `json:"min_reviewers,omitempty"`
@@ -140,26 +137,6 @@ func ValidateTargetRef(ref string) error {
 		if b <= 0x20 || b == 0x7f {
 			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("--against ref %q contains whitespace or control characters", ref))
 		}
-	}
-	return nil
-}
-
-// ValidateBareBranchName validates that name is a bare Git branch name (not refs/*, origin/*,
-// HEAD/@, commit expression, or 40-hex commit SHA).
-func ValidateBareBranchName(name string) error {
-	if err := ValidateTargetRef(name); err != nil {
-		return err
-	}
-	if strings.HasPrefix(name, "refs/") || strings.HasPrefix(name, "origin/") {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("target branch %q must be a bare branch name (without refs/ or origin/ prefix)", name))
-	}
-	if name == "HEAD" || name == "@" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
-		strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") ||
-		strings.HasSuffix(name, ".lock") || strings.ContainsAny(name, "~^:?*[\\") {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid bare branch name %q", name))
-	}
-	if IsLowerHexLen(strings.ToLower(name), 40) {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("target branch %q must be a branch name, not a commit SHA", name))
 	}
 	return nil
 }

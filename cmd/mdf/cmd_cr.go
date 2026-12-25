@@ -439,7 +439,7 @@ func prefetchDeliveryTargetRef(repo gitprobe.RepoInfo) string {
 	if err := json.Unmarshal(raw, &wt); err != nil {
 		return ""
 	}
-	if wt.TargetRef == "" || config.ValidateBareBranchName(wt.TargetRef) != nil {
+	if wt.TargetRef == "" || config.ValidateTargetRef(wt.TargetRef) != nil {
 		return ""
 	}
 	return wt.TargetRef

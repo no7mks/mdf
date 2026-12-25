@@ -176,9 +176,11 @@ func IsTestFile(p string) bool {
 	return false
 }
 
-// IsGeneratedFilename reports whether p's basename matches a generated source file pattern
-// (.pb.go, _gen.go, .gen.go, _generated.go, _string.go, mock_*.go, zz_generated*.go).
-func IsGeneratedFilename(p string) bool {
+// IsGeneratedFile reports whether p is a generated source file or lives under an excluded directory segment.
+func IsGeneratedFile(p string) bool {
+	if IsExcludedDirSegment(p) {
+		return true
+	}
 	base := p
 	if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
 		base = p[slash+1:]
@@ -192,14 +194,6 @@ func IsGeneratedFilename(p string) bool {
 		return true
 	}
 	return false
-}
-
-// IsGeneratedFile reports whether p is a generated source file or lives under an excluded directory segment.
-func IsGeneratedFile(p string) bool {
-	if IsExcludedDirSegment(p) {
-		return true
-	}
-	return IsGeneratedFilename(p)
 }
 
 type segTrieNode struct {
@@ -342,16 +336,11 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 	sourceRootMatcher := newPrefixMatcher(cfg.SourceRoots)
 
 	modTrie := newSegTrie()
-	nonRootModPathTrie := newSegTrie()
 	modNames := make([]string, 0, len(cfg.Modules))
 	var explicitModDocs []string
 	for name, mc := range cfg.Modules {
 		modNames = append(modNames, name)
 		modTrie.insert(mc.Path, name)
-		mp := strings.TrimSuffix(mc.Path, "/")
-		if mp != "" && mp != "." {
-			nonRootModPathTrie.insert(mp, mp)
-		}
 		explicitModDocs = append(explicitModDocs, mc.Docs...)
 	}
 	sort.Strings(modNames)
@@ -415,9 +404,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		}
 		isReviewRule := reviewRuleMatcher.match(p)
 		isExplicitDoc := explicitModDocMatcher.match(p)
-		deepestModPath, _ := nonRootModPathTrie.longestMatch(p)
-		excludedDir := scope.IsExcludedGeneratedPathForModule(p, deepestModPath)
-		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || excludedDir
+		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || IsExcludedDirSegment(p)
 
 		// Markdown classification: FactDocs vs OrdinaryCheckDocs.
 		if strings.HasSuffix(p, ".md") {
@@ -446,7 +433,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			}
 			return
 		}
-		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || excludedDir || IsGeneratedFilename(p) {
+		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || IsGeneratedFile(p) {
 			return
 		}
 		if modName, ok := modTrie.longestMatch(p); ok {

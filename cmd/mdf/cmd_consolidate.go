@@ -14,7 +14,6 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
-	"github.com/no7mks/mdf/internal/worktree"
 )
 
 func init() {
@@ -177,9 +176,7 @@ func runConsolidate(ctx *Context, args []string) error {
 
 	slug := cliArgs.slug
 	if slug == "" {
-		if s, sErr := worktree.DeriveSlug(probeRes.Branch); sErr == nil {
-			slug = s
-		}
+		slug = deriveDeliverySlug(probeRes.Branch)
 	}
 	relPath, err := changelog.FragmentRelPath(slug)
 	if err != nil {

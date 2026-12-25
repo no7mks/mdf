@@ -52,21 +52,19 @@ func newVerifyCache() VerifyCache {
 	}
 }
 
-// deriveVerifySlug maps named branches to fixed-length branch state keys ("-b-" + sha256),
-// detached HEAD to "-d-" + headOID, and unborn/empty HEAD to "" (memory-only mode).
+// deriveVerifySlug maps named branches to delivery slugs, detached HEAD to detached-<oid[:12]>,
+// and unborn/empty branches to "" (memory-only mode).
 func deriveVerifySlug(probe gitprobe.ProbeResult) string {
 	if probe.Unborn {
 		return ""
 	}
 	if !probe.Detached && probe.Branch != "" {
-		if key, err := store.BranchStateKey(probe.Branch); err == nil {
-			return key
-		}
-		return ""
+		return sanitizeSlug(probe.Branch)
 	}
-	if probe.HeadOID != "" {
-		if key, err := store.DetachedStateKey(probe.HeadOID); err == nil {
-			return key
+	if len(probe.HeadOID) >= 12 {
+		slug := "detached-" + probe.HeadOID[:12]
+		if err := store.ValidateSlug(slug); err == nil {
+			return slug
 		}
 	}
 	return ""

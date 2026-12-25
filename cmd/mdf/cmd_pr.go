@@ -337,9 +337,6 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Probe:            probeRes,
 	})
 
-	if parsed.base != "" && probeRes.Branch == parsed.base {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot target itself via --base", probeRes.Branch))
-	}
 	if proj.BranchKind != scope.BranchDelivery {
 		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf pr on %s branch %q", proj.BranchKind, probeRes.Branch))
 	}
@@ -348,15 +345,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	meta, hasMeta := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-	if parsed.base == "" && hasMeta && meta.TargetRef != "" {
-		if err := config.ValidateBareBranchName(meta.TargetRef); err != nil {
-			return err
-		}
-	}
-	if probeRes.Branch == eff.TargetRef {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot target itself (%q); run 'mdf to --target <other>'", probeRes.Branch, eff.TargetRef))
-	}
+	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	client, clientErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()

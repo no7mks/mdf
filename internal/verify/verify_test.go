@@ -339,8 +339,7 @@ func TestVerifyTransitiveAndReverseClosures(t *testing.T) {
 	if bDigest == "" {
 		t.Fatal("missing b digest")
 	}
-	topoKey, _ := store.BranchStateKey("feat/topo")
-	st, err := store.Open(repo.CommonDir, topoKey)
+	st, err := store.Open(repo.CommonDir, "feat-topo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,8 +432,7 @@ func TestVerifyFailureOverwritesGreenCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	dig := planRep.Modules[0].InputDigest
-	owKey, _ := store.BranchStateKey("feat/overwrite")
-	st, err := store.Open(repo.CommonDir, owKey)
+	st, err := store.Open(repo.CommonDir, "feat-overwrite")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,8 +485,7 @@ func TestVerifyEffectiveMinInvalidatesLowCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	dig := planRep.Modules[0].InputDigest
-	effKey, _ := store.BranchStateKey("feat/effmin")
-	st, err := store.Open(repo.CommonDir, effKey)
+	st, err := store.Open(repo.CommonDir, "feat-effmin")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -993,8 +990,7 @@ func TestVerifyJUnitSuiteAccountingAndEmptyScope(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo.Root, before)
 
 		// Case 3: Existing verify_cache all passed -> 0ms empty scope, cache untouched
-		junitKey, _ := store.BranchStateKey("feat/junit")
-		st, _ := store.Open(repo.CommonDir, junitKey)
+		st, _ := store.Open(repo.CommonDir, "feat-junit")
 		raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
 			"a": {Status: "passed", Selection: "*", InputDigest: "d1"},
 		}})
@@ -1035,8 +1031,7 @@ func TestVerifyJUnitSuiteAccountingAndEmptyScope(t *testing.T) {
 		}
 
 		// Deleted module failed entry in verify_cache -> ERR_INVALID_USAGE even with --module b.
-		junitKey, _ := store.BranchStateKey("feat/junit")
-		st, _ := store.Open(repo.CommonDir, junitKey)
+		st, _ := store.Open(repo.CommonDir, "feat-junit")
 		raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
 			"deleted_mod": {Status: "failed", FailedStep: "test", SuiteError: true},
 		}})
@@ -1370,8 +1365,7 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 		t.Fatalf("bare rerun from verify_cache failed: err=%v rep=%+v", err, repRerun)
 	}
 	// Verify verify_cache still marks a as failed (NOT promoted to passed) while recording LastRerun.
-	flowKey, _ := store.BranchStateKey("feat/flow")
-	cacheAfter, exists, corrupted, err := readVerifyCache(repo.CommonDir, flowKey)
+	cacheAfter, exists, corrupted, err := readVerifyCache(repo.CommonDir, "feat-flow")
 	if err != nil || !exists || corrupted || cacheAfter.Modules["a"].Status != "failed" || cacheAfter.Modules["a"].LastRerun == nil || cacheAfter.Modules["a"].LastRerun.Status != "passed" {
 		t.Fatalf("expected Status=failed + LastRerun=passed, got %+v", cacheAfter.Modules["a"])
 	}
@@ -1425,11 +1419,11 @@ func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
 	if got := deriveVerifySlug(gitprobe.ProbeResult{Unborn: true, HeadOID: "abcdef1234567890"}); got != "" {
 		t.Fatalf("unborn slug = %q, want empty", got)
 	}
-	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "abcdef1234567890"}); got != "-d-abcdef1234567890" {
+	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "abcdef1234567890"}); got != "detached-abcdef123456" {
 		t.Fatalf("detached slug = %q", got)
 	}
-	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "not-hex!"}); got != "" {
-		t.Fatalf("invalid detached slug = %q, want empty", got)
+	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "short"}); got != "" {
+		t.Fatalf("short detached slug = %q, want empty", got)
 	}
 	if got := sanitizeSlug("..."); got != "" {
 		t.Fatalf("invalid slug = %q", got)
