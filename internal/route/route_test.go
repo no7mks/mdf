@@ -239,3 +239,147 @@ func TestEvaluateCoreRulesAndP13ThinEntryUpgrade(t *testing.T) {
 		t.Fatalf("ModeStatus pin mismatch = %+v err=%v", pBadStatus, err)
 	}
 }
+
+func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
+	t.Setenv("MDF_CONFIG_HOME", t.TempDir())
+
+	// Cover all NormalizeStage aliases & StageOrdinal fallback.
+	for _, raw := range []string{"start", "design", "design-review", "design_review", "implement", "impl", "verify", "code_review", "fact", "fact-audit", "fact_audit", "fu", "fact_update", "consolidate", "check", "close-out", "close_out", "done"} {
+		st, err := route.NormalizeStage(raw)
+		if err != nil || route.StageOrdinal(st) < 0 {
+			t.Fatalf("NormalizeStage(%q) = (%q, %v)", raw, st, err)
+		}
+	}
+	if route.StageOrdinal(route.Stage("nonexistent")) != -1 {
+		t.Fatalf("expected -1 for unknown stage ordinal")
+	}
+
+	repo := testutil.InitTempGitRepo(t)
+	runGitRoute(t, repo, "branch", "-M", "v4")
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".mdf/config.yaml", "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n")
+	mustWrite("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	mustWrite("docs/system/a.md", "# A\n\nTracks [a.go](../../pkg/a/a.go).\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "base")
+
+	// BaseState unresolved: ModeStatus returns base_unresolved; ModeAdvance returns ERR_TARGET_NOT_FOUND / ERR_SHALLOW_HISTORY.
+	runGitRoute(t, repo, "checkout", "-b", "feat/branches")
+	inUnres := makeRouteInput(t, repo, route.ModeStatus)
+	inUnres.Probe.BaseState = gitprobe.BaseTargetMissing
+	pUnres, err := route.Evaluate(context.Background(), inUnres)
+	if err != nil || pUnres.Verify.Reason != "base_unresolved" {
+		t.Fatalf("ModeStatus unresolved = %+v err=%v", pUnres, err)
+	}
+	inUnresAdv := inUnres
+	inUnresAdv.Mode = route.ModeAdvance
+	_, err = route.Evaluate(context.Background(), inUnresAdv)
+	testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+	inUnresAdv.Probe.BaseState = gitprobe.BaseUnborn
+	_, err = route.Evaluate(context.Background(), inUnresAdv)
+	testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+	inUnresAdv.Probe.BaseState = gitprobe.BaseDisjoint
+	_, err = route.Evaluate(context.Background(), inUnresAdv)
+	testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+	inUnresAdv.Repo.IsShallow = true
+	_, err = route.Evaluate(context.Background(), inUnresAdv)
+	testutil.AssertErrCode(t, err, errcode.ErrShallowHistory)
+
+	// Rule 5 Step 1: B == H under ModeGateH -> empty_delivery_commits.
+	inBH := makeRouteInput(t, repo, route.ModeGateH)
+	pBH, err := route.Evaluate(context.Background(), inBH)
+	if err != nil || pBH.BlockReason != "empty_delivery_commits" || pBH.NextStage != route.StageCheck {
+		t.Fatalf("ModeGateH B==H = %+v err=%v", pBH, err)
+	}
+
+	// Dirty edit in W + commit -> evaluate ModeStatus, ModeAdvance, ModeGateH with per-stage Skips!
+	mustWrite("pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "feat: v2")
+
+	inW := makeRouteInput(t, repo, route.ModeAdvance)
+	pW, err := route.Evaluate(context.Background(), inW)
+	if err != nil || pW.NextStage != route.StageVerify {
+		t.Fatalf("expected StageVerify, got %+v err=%v", pW, err)
+	}
+
+	// Skip verify -> advances to StageCodeReview.
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageVerify, pW.Verify.Digest, "ok", nil); err != nil {
+		t.Fatal(err)
+	}
+	pW2, err := route.Evaluate(context.Background(), inW)
+	if err != nil || pW2.Verify.Status != route.GateSkipped || pW2.NextStage != route.StageCodeReview {
+		t.Fatalf("expected StageCodeReview after verify skip, got %+v err=%v", pW2, err)
+	}
+
+	// Skip code-review -> advances to StageFact.
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageCodeReview, pW2.CodeReview.Digest, "ok", nil); err != nil {
+		t.Fatal(err)
+	}
+	pW3, err := route.Evaluate(context.Background(), inW)
+	if err != nil || pW3.CodeReview.Status != route.GateSkipped || pW3.NextStage != route.StageFact {
+		t.Fatalf("expected StageFact after cr skip, got %+v err=%v", pW3, err)
+	}
+
+	// Skip fact -> all 3 W domains satisfied -> transitions to Candidate H -> final check -> StageMerge (merge_mode: local)!
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageFact, pW3.Fact.Digest, "ok", nil); err != nil {
+		t.Fatal(err)
+	}
+	pH, err := route.Evaluate(context.Background(), inW)
+	if err != nil || pH.Candidate != "head" || pH.NextStage != route.StageMerge {
+		t.Fatalf("expected StageMerge on local mode after all skips, got %+v err=%v", pH, err)
+	}
+
+	// --until exclusive stop.
+	inUntil := inW
+	inUntil.Until = route.StageMerge
+	pUntil, err := route.Evaluate(context.Background(), inUntil)
+	if err != nil || !pUntil.StoppedUntil || pUntil.NextAction != "stopped_until" {
+		t.Fatalf("expected StoppedUntil=true, got %+v err=%v", pUntil, err)
+	}
+
+	// Broken changelog fragment in H -> Step 3 check_failed -> skip StageCheck -> StageMerge!
+	mustWrite("changes/unreleased/feat-branches.md", "---\nbroken\n")
+	runGitRoute(t, repo, "add", "changes/unreleased/feat-branches.md")
+	runGitRoute(t, repo, "commit", "-m", "chore: bad frag")
+	inChk := makeRouteInput(t, repo, route.ModeGateH)
+	// Re-record fact skip for updated tree diff digest if needed (tree diff changed due to fragment? changes/ is ignored by fact, wait: fact short-circuited so fallback digest is DiffTree(B,H)!).
+	pChkPre, err := route.Evaluate(context.Background(), inChk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pChkPre.NextStage == route.StageFact {
+		_, _ = route.RecordSkip(inChk.Repo.CommonDir, "feat-branches", route.StageFact, pChkPre.Fact.Digest, "ok", nil)
+	}
+	pChkFail, err := route.Evaluate(context.Background(), inChk)
+	if err != nil || pChkFail.BlockReason != "check_failed" || pChkFail.Check.Status != route.GateBlocked {
+		t.Fatalf("expected check_failed on bad fragment, got %+v err=%v", pChkFail, err)
+	}
+	// Skip StageCheck bound to HeadOID -> passes to StageMerge!
+	if _, err := route.RecordSkip(inChk.Repo.CommonDir, "feat-branches", route.StageCheck, inChk.Probe.HeadOID, "ok", nil); err != nil {
+		t.Fatal(err)
+	}
+	pChkSkipped, err := route.Evaluate(context.Background(), inChk)
+	if err != nil || pChkSkipped.Check.Status != route.GateSkipped || pChkSkipped.NextStage != route.StageMerge {
+		t.Fatalf("expected StageCheck skipped -> StageMerge, got %+v err=%v", pChkSkipped, err)
+	}
+
+	// Corrupted route state file gracefully warns and ignores cache.
+	stPath := filepath.Join(inChk.Repo.CommonDir, "mdf", "deliveries", "feat-branches.json")
+	if err := os.WriteFile(stPath, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pCorrupt, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeStatus))
+	if err != nil || len(pCorrupt.Warnings) == 0 {
+		t.Fatalf("expected corrupted warning, got %+v err=%v", pCorrupt, err)
+	}
+}

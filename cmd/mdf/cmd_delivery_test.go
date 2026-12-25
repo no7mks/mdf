@@ -1165,3 +1165,117 @@ func TestDeliveryInProcessPRSubmitAndRemoteMerge(t *testing.T) {
 		t.Fatalf("expected merged/close-out on already-merged pr: %s", outPR.String())
 	}
 }
+
+// TestDeliveryArgParsersUnit exercises all valid & invalid flag combinations for pr, merge, close-out, next, deliver in-process (<5ms).
+func TestDeliveryArgParsersUnit(t *testing.T) {
+	bodyPath := filepath.Join(t.TempDir(), "b.md")
+	_ = os.WriteFile(bodyPath, []byte("hello body\n"), 0o644)
+
+	// parsePRSubmitArgs valid
+	prValid, err := parsePRSubmitArgs([]string{
+		"--base", "v4", "--title=my title", "--body-file=" + bodyPath,
+		"--draft", "--no-watch", "--wait-merge", "--require-checks", "--allow-skipped",
+		"--timeout", "2m", "--interval=5s", "--repo", "no7mks/mdf", "--sudo", "hotfix", "--dry-run",
+	})
+	if err != nil || prValid.base != "v4" || prValid.title != "my title" || prValid.body != "hello body\n" ||
+		!prValid.draft || !prValid.noWatch || !prValid.waitMerge || !prValid.requireChecks || !prValid.allowSkipped || !prValid.dryRun {
+		t.Fatalf("parsePRSubmitArgs valid = %+v err=%v", prValid, err)
+	}
+	for _, bad := range [][]string{
+		{"pos"}, {"--base"}, {"--base", "-bad"}, {"--base", "a", "--base", "b"},
+		{"--title"}, {"--title", " "}, {"--title", "a", "--title=b"},
+		{"--body"}, {"--body", "a", "--body=b"},
+		{"--body-file"}, {"--body-file", ""}, {"--body-file", "/no/such/file.md"}, {"--body-file", "a", "--body-file", "b"},
+		{"--body", "a", "--body-file", bodyPath},
+		{"--repo"}, {"--repo", "../bad"}, {"--repo", "a/b", "--repo=c/d"},
+		{"--timeout"}, {"--timeout", "0s"}, {"--timeout", "1m", "--timeout=2m"},
+		{"--interval"}, {"--interval", "-1s"}, {"--interval", "1s", "--interval=2s"},
+		{"--sudo"}, {"--sudo", " "}, {"--sudo", "a", "--sudo=b"},
+		{"--draft=true"}, {"--draft", "--draft"},
+		{"--no-watch=true"}, {"--no-watch", "--no-watch"},
+		{"--wait-merge=true"}, {"--wait-merge", "--wait-merge"},
+		{"--require-checks=true"}, {"--require-checks", "--require-checks"},
+		{"--allow-skipped=true"}, {"--allow-skipped", "--allow-skipped"},
+		{"--dry-run=true"}, {"--dry-run", "--dry-run"},
+		{"--unknown"},
+	} {
+		if _, err := parsePRSubmitArgs(bad); err == nil {
+			t.Errorf("parsePRSubmitArgs(%v) expected error", bad)
+		} else {
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		}
+	}
+
+	// parseMergeArgs valid & invalid
+	mValid, err := parseMergeArgs([]string{"--into=v4", "-m", "merge msg", "--pr", "12", "--repo=no7mks/mdf", "--method", "squash", "--sudo=ok", "--dry-run"})
+	if err != nil || mValid.into != "v4" || mValid.message != "merge msg" || mValid.prNumber != 12 || mValid.method != "squash" || !mValid.dryRun {
+		t.Fatalf("parseMergeArgs valid = %+v err=%v", mValid, err)
+	}
+	for _, bad := range [][]string{
+		{"pos"}, {"--into"}, {"--into", "-x"}, {"--into", "a", "--into=b"},
+		{"-m"}, {"-m", " "}, {"-m", "a", "--message", "b"},
+		{"--pr"}, {"--pr", "0"}, {"--pr", "1", "--pr=2"},
+		{"--repo"}, {"--repo", "bad"}, {"--repo", "a/b", "--repo=c/d"},
+		{"--method"}, {"--method", "fast"}, {"--method", "merge", "--method=squash"},
+		{"--sudo"}, {"--sudo", ""}, {"--sudo", "a", "--sudo=b"},
+		{"--dry-run=1"}, {"--dry-run", "--dry-run"}, {"--bogus"},
+	} {
+		if _, err := parseMergeArgs(bad); err == nil {
+			t.Errorf("parseMergeArgs(%v) expected error", bad)
+		} else {
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		}
+	}
+
+	// parseCloseOutArgs valid & invalid
+	coValid, err := parseCloseOutArgs([]string{"--branch=feat/a", "--pr", "5", "--repo", "no7mks/mdf", "--keep-remote-branch", "--keep-local-branch", "--dry-run"})
+	if err != nil || coValid.branch != "feat/a" || coValid.prNumber != 5 || !coValid.keepRemoteBranch || !coValid.keepLocalBranch || !coValid.dryRun {
+		t.Fatalf("parseCloseOutArgs valid = %+v err=%v", coValid, err)
+	}
+	for _, bad := range [][]string{
+		{"pos"}, {"--branch"}, {"--branch", "-x"}, {"--branch", "a", "--branch=b"},
+		{"--pr"}, {"--pr", "0"}, {"--pr", "1", "--pr=2"},
+		{"--repo"}, {"--repo", "bad"}, {"--repo", "a/b", "--repo=c/d"},
+		{"--keep-remote-branch=1"}, {"--keep-remote-branch", "--keep-remote-branch"},
+		{"--keep-local-branch=1"}, {"--keep-local-branch", "--keep-local-branch"},
+		{"--dry-run=1"}, {"--dry-run", "--dry-run"}, {"--bogus"},
+	} {
+		if _, err := parseCloseOutArgs(bad); err == nil {
+			t.Errorf("parseCloseOutArgs(%v) expected error", bad)
+		} else {
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		}
+	}
+
+	// parseDeliverArgs (deliver & next) valid & invalid
+	dValid, err := parseDeliverArgs([]string{"--once", "--until=pr", "--against", "v4", "--yolo", "--sudo", "hotfix", "--hypothesis=h1"}, false)
+	if err != nil || !dValid.once || dValid.until != route.StagePR || dValid.against != "v4" || !dValid.yolo || dValid.sudo != "hotfix" || dValid.hypothesis != "h1" {
+		t.Fatalf("parseDeliverArgs valid = %+v err=%v", dValid, err)
+	}
+	nValid, err := parseDeliverArgs([]string{"--against=v4", "--yolo", "--sudo=ok", "--hypothesis", "h2"}, true)
+	if err != nil || !nValid.once || nValid.against != "v4" || !nValid.yolo {
+		t.Fatalf("parseDeliverArgs(next) valid = %+v err=%v", nValid, err)
+	}
+	for _, bad := range [][]string{
+		{"pos"}, {"--once=1"}, {"--once", "--once"},
+		{"--until"}, {"--until", "bogus"}, {"--until", "pr", "--until=merge"},
+		{"--against"}, {"--against", "-x"}, {"--against", "a", "--against=b"},
+		{"--yolo=1"}, {"--yolo", "--yolo"},
+		{"--sudo"}, {"--sudo", " "}, {"--sudo", "a", "--sudo=b"},
+		{"--hypothesis"}, {"--hypothesis", " "}, {"--hypothesis", "a", "--hypothesis=b"},
+		{"--bogus"},
+	} {
+		if _, err := parseDeliverArgs(bad, false); err == nil {
+			t.Errorf("parseDeliverArgs(%v) expected error", bad)
+		} else {
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		}
+	}
+	for _, badNext := range [][]string{{"--once"}, {"--until", "pr"}} {
+		if _, err := parseDeliverArgs(badNext, true); err == nil {
+			t.Errorf("parseDeliverArgs(next, %v) expected error", badNext)
+		} else {
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		}
+	}
+}
