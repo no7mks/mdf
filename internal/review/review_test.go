@@ -1,0 +1,1252 @@
+package review
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dispatch"
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+type memBatchReader struct {
+	objs  map[string]BatchObject
+	calls [][]string
+	err   error
+}
+
+func (m *memBatchReader) ReadBatch(_ context.Context, _ string, oids []string) (map[string]BatchObject, error) {
+	m.calls = append(m.calls, append([]string(nil), oids...))
+	if m.err != nil {
+		return nil, m.err
+	}
+	out := make(map[string]BatchObject, len(oids))
+	for _, oid := range oids {
+		if obj, ok := m.objs[oid]; ok {
+			out[oid] = obj
+		} else {
+			out[oid] = BatchObject{OID: oid, Missing: true}
+		}
+	}
+	return out, nil
+}
+
+func fixedNow() time.Time {
+	return time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+}
+
+func TestReviewLayer2DAGCompliance(t *testing.T) {
+	const modPrefix = "github.com/no7mks/mdf/"
+	cmd := exec.Command("go", "list", "-json", modPrefix+"internal/review")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -json failed: %v\n%s", err, out)
+	}
+	var p struct {
+		Deps []string
+	}
+	if err := json.Unmarshal(out, &p); err != nil {
+		t.Fatalf("unmarshal go list: %v", err)
+	}
+	allowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/dispatch": true,
+		modPrefix + "internal/gitprobe": true,
+		modPrefix + "internal/scope":    true,
+		modPrefix + "internal/store":    true,
+	}
+	for _, dep := range p.Deps {
+		if dep == "testing" || dep == "net" || dep == modPrefix+"internal/testutil" {
+			t.Errorf("internal/review has forbidden dep %q", dep)
+		}
+		if strings.HasPrefix(dep, modPrefix) && !allowed[dep] {
+			t.Errorf("internal/review has forbidden internal dep %q (Layer 2 zero peer imports)", dep)
+		}
+	}
+}
+
+func TestComputeCodeDigestDeterminismAndSensitivity(t *testing.T) {
+	entries := []scope.CodeReviewEntry{
+		{Path: "pkg/b/b.go", BaseMode: "100644", BaseOID: "111", CandMode: "100644", CandOID: "222"},
+		{Path: "pkg/a/a.go", BaseMode: "100644", BaseOID: "333", CandMode: "100644", CandOID: "444"},
+	}
+	reversed := []scope.CodeReviewEntry{entries[1], entries[0]}
+	contracts := []scope.TreeRef{
+		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "ccc"},
+		{Path: "docs/contracts/api.yaml", Mode: "100644", OID: "ddd"},
+	}
+	rules := []scope.TreeRef{
+		{Path: "docs/review/rules.md", Mode: "100644", OID: "rrr"},
+	}
+	prefixes := []string{"docs/review/rules.md"}
+
+	d1 := ComputeCodeDigest(entries, contracts, prefixes, rules)
+	d2 := ComputeCodeDigest(reversed, []scope.TreeRef{contracts[1], contracts[0]}, prefixes, rules)
+	if !strings.HasPrefix(d1, "sha256:") || len(d1) != 7+64 {
+		t.Fatalf("unexpected code_digest format: %q", d1)
+	}
+	if d1 != d2 {
+		t.Fatalf("code_digest not order-invariant: %q != %q", d1, d2)
+	}
+
+	// BaseOID change (e.g. merge --ours) MUST invalidate code_digest.
+	modBase := append([]scope.CodeReviewEntry(nil), entries...)
+	modBase[0].BaseOID = "999"
+	if ComputeCodeDigest(modBase, contracts, prefixes, rules) == d1 {
+		t.Error("BaseOID change did not change code_digest")
+	}
+
+	// SubmoduleDirty MUST invalidate code_digest.
+	modSub := append([]scope.CodeReviewEntry(nil), entries...)
+	modSub[0].SubmoduleDirty = true
+	if ComputeCodeDigest(modSub, contracts, prefixes, rules) == d1 {
+		t.Error("SubmoduleDirty did not change code_digest")
+	}
+
+	// Missing review_rules file MUST hash MISSING tombstone distinct from having the file or no prefix.
+	dMissing := ComputeCodeDigest(entries, contracts, prefixes, nil)
+	dNoPrefix := ComputeCodeDigest(entries, contracts, nil, nil)
+	if dMissing == d1 || dMissing == dNoPrefix {
+		t.Errorf("MISSING rule tombstone failed: d1=%s dMissing=%s dNoPrefix=%s", d1, dMissing, dNoPrefix)
+	}
+}
+
+func TestPruneRelevantBaseContractsIsolation(t *testing.T) {
+	cfg := config.RepoConfig{
+		Contracts: []string{"docs/contracts/global.yaml", "pkg/sdk/contract.yaml", "pkg/billing/contract.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"sdk":     {Path: "pkg/sdk"},
+			"client":  {Path: "pkg/client", DependsOn: []string{"sdk"}},
+			"billing": {Path: "pkg/billing"},
+		},
+	}
+	allBase := []scope.TreeRef{
+		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
+		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s1"},
+		{Path: "pkg/billing/contract.yaml", Mode: "100644", OID: "b1"},
+	}
+
+	// Changing only client keeps global + sdk (dependency), excludes unrelated billing.
+	pruned := pruneRelevantBaseContracts([]scope.CodeReviewEntry{{Path: "pkg/client/app.go"}}, allBase, cfg, cfg)
+	if len(pruned) != 2 || pruned[0].Path != "docs/contracts/global.yaml" || pruned[1].Path != "pkg/sdk/contract.yaml" {
+		t.Fatalf("unexpected pruned contracts: %+v", pruned)
+	}
+
+	// Unowned non-contract root file (e.g. go.mod) conservatively retains all BaseContracts.
+	allKept := pruneRelevantBaseContracts([]scope.CodeReviewEntry{{Path: "go.mod"}}, allBase, cfg, cfg)
+	if len(allKept) != 3 {
+		t.Fatalf("expected all 3 contracts retained for unowned path, got %+v", allKept)
+	}
+}
+
+func TestCandidateHeadConfigAndContentIsolation(t *testing.T) {
+	hCfgYAML := []byte("trunk: v4\nreview_rules:\n  - docs/review/h_rules.md\nmodules:\n  app:\n    path: pkg/app\n")
+	wCfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		ReviewRules: []string{"docs/review/w_dirty_rules.md"},
+		Modules:     map[string]config.ModuleConfig{"dirtymod": {Path: "pkg/app"}},
+	}
+
+	bTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":       {Mode: "100644", OID: "cfgB"},
+		"pkg/app/a.go":           {Mode: "100644", OID: "baseA"},
+		"docs/review/h_rules.md": {Mode: "100644", OID: "ruleH"},
+	})
+	hTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":       {Mode: "100644", OID: "cfgH"},
+		"pkg/app/a.go":           {Mode: "100644", OID: "headA"},
+		"docs/review/h_rules.md": {Mode: "100644", OID: "ruleH"},
+	})
+	wTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":             {Mode: "100644", OID: "cfgW"},
+		"pkg/app/a.go":                 {Mode: "100644", OID: "dirtyA"},
+		"docs/review/w_dirty_rules.md": {Mode: "100644", OID: "ruleW"},
+	})
+
+	// Put dirty content on disk that must NEVER be read under CandidateHead.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "pkg", "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkg", "app", "a.go"), []byte("DIRTY_W_BYTES\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := gitprobe.ProbeResult{
+		Repo:      gitprobe.RepoInfo{Root: root, CommonDir: t.TempDir()},
+		Branch:    "feat/h-iso",
+		HeadOID:   "headcommit",
+		BaseState: gitprobe.BaseResolved,
+		BaseOID:   "basecommit",
+		B:         bTree,
+		H:         hTree,
+		W:         wTree,
+		HistoryBlobs: map[string][]byte{
+			"H:.mdf/config.yaml": hCfgYAML,
+		},
+	}
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot:         root,
+		Config:           wCfg,
+		HeadConfigBytes:  hCfgYAML,
+		HeadConfigExists: true,
+		Probe:            probe,
+	})
+
+	reader := &memBatchReader{objs: map[string]BatchObject{
+		"baseA": {OID: "baseA", Type: "blob", Data: []byte("package app\nfunc F() int { return 1 }\n")},
+		"headA": {OID: "headA", Type: "blob", Data: []byte("package app\nfunc F() int { return 2 }\n")},
+		"cfgB":  {OID: "cfgB", Type: "blob", Data: []byte("trunk: v4\n")},
+		"cfgH":  {OID: "cfgH", Type: "blob", Data: hCfgYAML},
+	}}
+
+	rep, _, err := Run(context.Background(), Options{
+		Repo:            probe.Repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: wCfg, TargetRef: "v4"},
+		Probe:           probe,
+		Projection:      proj,
+		DeliverySlug:    "feat-h-iso",
+		Candidate:       CandidateHead,
+		BatchReader:     reader,
+		Now:             fixedNow,
+	})
+	if err != nil {
+		t.Fatalf("Run(CandidateHead) failed: %v", err)
+	}
+	for _, cf := range rep.Changed {
+		if strings.Contains(cf.Diff, "DIRTY_W_BYTES") {
+			t.Fatalf("CandidateHead leaked dirty worktree disk bytes: %s", cf.Diff)
+		}
+		if cf.Path == "pkg/app/a.go" && cf.Module != "app" {
+			t.Errorf("CandidateHead used W module %q instead of H module 'app'", cf.Module)
+		}
+	}
+	// Verify cr-snapshot/ was NOT created under CandidateHead.
+	if _, err := os.Stat(crSnapshotDir(probe.Repo.CommonDir, "feat-h-iso")); !os.IsNotExist(err) {
+		t.Errorf("CandidateHead must not write cr-snapshot/")
+	}
+
+	// Corrupted H:.mdf/config.yaml falls back to DefaultRepoConfig with warning.
+	probeBad := probe
+	probeBad.HistoryBlobs = map[string][]byte{"H:.mdf/config.yaml": []byte("invalid: [yaml\n")}
+	hCfg, warn := resolveHeadConfig(probeBad, wCfg, config.DefaultRepoConfig())
+	if warn == "" || hCfg.Trunk != "main" {
+		t.Errorf("corrupted H config fallback = (%+v, %q)", hCfg, warn)
+	}
+	// When .mdf/config.yaml exists ONLY in W (!hOK), Head resolves to DefaultRepoConfig (never W).
+	probeOnlyW := probe
+	probeOnlyW.HistoryBlobs = nil
+	probeOnlyW.H = gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/app/a.go": {Mode: "100644", OID: "headA"}})
+	hCfg2, _ := resolveHeadConfig(probeOnlyW, wCfg, config.DefaultRepoConfig())
+	if len(hCfg2.ReviewRules) != 0 || len(hCfg2.Modules) != 0 {
+		t.Errorf("!hOK leaked W config: %+v", hCfg2)
+	}
+}
+
+func TestFindingSameP2ThreeStateGateAndDecodeValidation(t *testing.T) {
+	// Strict DecodeRecordInput rejections.
+	badInputs := []struct {
+		name string
+		body string
+	}{
+		{"unknown expected_digest field", `{"expected_digest":"sha256:abc","findings":[]}`},
+		{"syntax error", `{"code_digest":`},
+		{"trailing garbage", `{"findings":[]} {"extra":1}`},
+		{"empty finding id", `{"findings":[{"id":" ","status":"open","severity":"P2","path":"a.go"}]}`},
+		{"duplicate finding id", `{"findings":[{"id":"F1","status":"open","severity":"P2","path":"a.go"},{"id":"F1","status":"resolved","severity":"P2","path":"a.go"}]}`},
+		{"bad status", `{"findings":[{"id":"F1","status":"ignored","severity":"P2","path":"a.go"}]}`},
+		{"bad severity", `{"findings":[{"id":"F1","status":"open","severity":"P9","path":"a.go"}]}`},
+		{"escaping path", `{"findings":[{"id":"F1","status":"open","severity":"P2","path":"../escape.go"}]}`},
+		{"negative line", `{"findings":[{"id":"F1","status":"open","severity":"P2","path":"a.go","line":-1}]}`},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodeRecordInput(strings.NewReader(tc.body))
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		})
+	}
+
+	// Build minimal non-empty repo context in memory.
+	commonDir := t.TempDir()
+	bTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "111"}})
+	wTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "222"}})
+	cfg := config.RepoConfig{Trunk: "v4", Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a"}}}
+	probe := gitprobe.ProbeResult{
+		Repo:      gitprobe.RepoInfo{Root: t.TempDir(), CommonDir: commonDir},
+		Branch:    "feat/p2",
+		HeadOID:   "h1",
+		BaseState: gitprobe.BaseResolved,
+		BaseOID:   "b1",
+		B:         bTree,
+		H:         wTree,
+		W:         wTree,
+	}
+	proj := scope.Project(scope.ProjectInput{RepoRoot: probe.Repo.Root, Config: cfg, Probe: probe})
+	reader := &memBatchReader{objs: map[string]BatchObject{
+		"111": {OID: "111", Type: "blob", Data: []byte("package a\nfunc X() int { return 1 }\n")},
+		"222": {OID: "222", Type: "blob", Data: []byte("package a\nfunc X() int { return 2 }\n")},
+	}}
+	opts := Options{
+		Repo:            probe.Repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Projection:      proj,
+		DeliverySlug:    "feat-p2",
+		BatchReader:     reader,
+		Now:             fixedNow,
+	}
+
+	packRep, _, err := Run(context.Background(), opts)
+	if err != nil || packRep.CodeDigest == "" || packRep.RecordSkeleton == nil {
+		t.Fatalf("Run failed: rep=%+v err=%v", packRep, err)
+	}
+	digest := packRep.CodeDigest
+
+	// State 1: same P2 finding (open, must_fix=false) -> PASS (exit 0).
+	f := Finding{ID: "F-P2", Status: FindingOpen, Severity: SeverityP2, MustFix: false, Path: "pkg/a/a.go", Line: 2, Summary: "minor nit"}
+	r1, _, err := Record(context.Background(), opts, RecordInput{CodeDigest: digest, Findings: []Finding{f}})
+	if err != nil || !r1.PassGate || r1.BlockingOpenCount != 0 {
+		t.Fatalf("State 1 (P2 open must_fix=false) failed: rep=%+v err=%v", r1, err)
+	}
+	if _, _, err := CheckGate(context.Background(), opts); err != nil {
+		t.Fatalf("CheckGate after State 1 failed: %v", err)
+	}
+
+	// State 2: same P2 finding (open, must_fix=true) -> BLOCKED (ERR_REVIEW_BLOCKED).
+	f.MustFix = true
+	r2, _, err := Record(context.Background(), opts, RecordInput{CodeDigest: digest, Findings: []Finding{f}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	if r2.PassGate || r2.BlockingOpenCount != 1 {
+		t.Fatalf("State 2 (P2 open must_fix=true) unexpected: %+v", r2)
+	}
+	_, _, chkErr := CheckGate(context.Background(), opts)
+	testutil.AssertErrCode(t, chkErr, ErrReviewBlocked)
+
+	// State 3: same P2 finding (resolved, must_fix=true) + deferred/disproved -> PASS.
+	f.Status = FindingResolved
+	fDef := Finding{ID: "F-DEF", Status: FindingDeferred, Severity: SeverityP3, Path: "pkg/a/a.go", Summary: "defer style cleanup"}
+	fDis := Finding{ID: "F-DIS", Status: FindingDisproved, Severity: SeverityP2, Path: "pkg/a/a.go", Summary: "false positive"}
+	r3, _, err := Record(context.Background(), opts, RecordInput{CodeDigest: digest, Findings: []Finding{f, fDef, fDis}})
+	if err != nil || !r3.PassGate || r3.BlockingOpenCount != 0 {
+		t.Fatalf("State 3 (P2 resolved) failed: rep=%+v err=%v", r3, err)
+	}
+	if !strings.Contains(r3.DeferredDisprovedSummary, "F-DEF(deferred,P3)") || !strings.Contains(r3.DeferredDisprovedSummary, "F-DIS(disproved,P2)") {
+		t.Errorf("unexpected deferred_disproved_summary: %q", r3.DeferredDisprovedSummary)
+	}
+
+	// Summary truncation > 512 bytes must be UTF-8 safe and bounded.
+	var many []Finding
+	for i := 0; i < 30; i++ {
+		many = append(many, Finding{ID: fmt.Sprintf("F-%02d", i), Status: FindingDeferred, Severity: SeverityP3, Summary: "中文测试超长摘要内容说明用于验证截断边界"})
+	}
+	_, _, longSum := summarizeFindings(many)
+	if len(longSum) > 512 || !strings.Contains(longSum, "(30 total)") {
+		t.Errorf("truncated summary invalid (len=%d): %q", len(longSum), longSum)
+	}
+}
+
+func TestRecordDriftEmptyScopeHistoricalOpenAndSubmoduleDirty(t *testing.T) {
+	commonDir := t.TempDir()
+	bTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "111"}})
+	wTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "222"}})
+	cfg := config.RepoConfig{Trunk: "v4", Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a"}}}
+	probe := gitprobe.ProbeResult{
+		Repo:      gitprobe.RepoInfo{Root: t.TempDir(), CommonDir: commonDir},
+		Branch:    "feat/r1-r3",
+		HeadOID:   "h1",
+		BaseState: gitprobe.BaseResolved,
+		BaseOID:   "b1",
+		B:         bTree,
+		H:         wTree,
+		W:         wTree,
+	}
+	proj := scope.Project(scope.ProjectInput{RepoRoot: probe.Repo.Root, Config: cfg, Probe: probe})
+	reader := &memBatchReader{objs: map[string]BatchObject{
+		"111": {OID: "111", Type: "blob", Data: []byte("a\n")},
+		"222": {OID: "222", Type: "blob", Data: []byte("b\n")},
+	}}
+	opts := Options{
+		Repo:            probe.Repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Projection:      proj,
+		DeliverySlug:    "feat-r1-r3",
+		BatchReader:     reader,
+		Now:             fixedNow,
+	}
+
+	packRep, _, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Persist a blocking open P1 first.
+	p1 := Finding{ID: "F-P1", Status: FindingOpen, Severity: SeverityP1, Path: "pkg/a/a.go", Summary: "bug"}
+	_, _, err = Record(context.Background(), opts, RecordInput{CodeDigest: packRep.CodeDigest, Findings: []Finding{p1}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+
+	// R2: drift / missing code_digest must NOT write <slug>.json and MUST preserve P1.
+	before := testutil.SnapshotDir(t, commonDir)
+	for _, badDigest := range []string{"", "sha256:stale"} {
+		driftRep, hint, dErr := Record(context.Background(), opts, RecordInput{CodeDigest: badDigest, Findings: []Finding{}})
+		testutil.AssertErrCode(t, dErr, ErrReviewBlocked)
+		testutil.AssertRepoUnchanged(t, commonDir, before)
+		if driftRep.Recorded || driftRep.CodeDigest != packRep.CodeDigest || driftRep.NextAction != "review_unreviewed_delta" || hint == nil {
+			t.Fatalf("unexpected R2 drift report (input=%q): rep=%+v hint=%+v", badDigest, driftRep, hint)
+		}
+		if driftRep.BlockingOpenCount != 1 {
+			t.Errorf("R2 lost historical open P1: %+v", driftRep)
+		}
+	}
+
+	// EmptyScope with historical open P1 still blocks Run / CheckGate / Record([]), until resolved via R1.
+	emptyProbe := probe
+	emptyProbe.W = bTree
+	emptyProbe.H = bTree
+	emptyProj := scope.Project(scope.ProjectInput{RepoRoot: probe.Repo.Root, Config: cfg, Probe: emptyProbe})
+	emptyOpts := opts
+	emptyOpts.Probe = emptyProbe
+	emptyOpts.Projection = emptyProj
+
+	eRun, _, err := Run(context.Background(), emptyOpts)
+	if err != nil || eRun.PassGate || eRun.Action != "review_required" || eRun.BlockingOpenCount != 1 {
+		t.Fatalf("EmptyScope with historical P1 should require review, got rep=%+v err=%v", eRun, err)
+	}
+	_, _, err = CheckGate(context.Background(), emptyOpts)
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	_, _, err = Record(context.Background(), emptyOpts, RecordInput{Findings: []Finding{}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+
+	// Resolve P1 under EmptyScope (R1) with empty digest -> PASS!
+	p1.Status = FindingResolved
+	eRec, _, err := Record(context.Background(), emptyOpts, RecordInput{Findings: []Finding{p1}})
+	if err != nil || !eRec.PassGate || eRec.Action != "noop_empty_scope" {
+		t.Fatalf("R1 resolve under EmptyScope failed: rep=%+v err=%v", eRec, err)
+	}
+
+	// R3: SubmoduleDirty persists findings, does NOT write green last_reviewed, returns ERR_REVIEW_BLOCKED.
+	subProbe := probe
+	subProbe.W = gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"sub/mod": {Mode: "160000", OID: strings.Repeat("a", 40), SubmoduleDirty: true},
+	})
+	subProbe.H = gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"sub/mod": {Mode: "160000", OID: strings.Repeat("a", 40)},
+	})
+	subProbe.B = subProbe.H
+	subProj := scope.Project(scope.ProjectInput{RepoRoot: probe.Repo.Root, Config: cfg, Probe: subProbe})
+	subOpts := opts
+	subOpts.Probe = subProbe
+	subOpts.Projection = subProj
+	subOpts.DeliverySlug = "feat-sub-dirty"
+
+	subPack, _, err := Run(context.Background(), subOpts)
+	if err != nil || !subPack.SubmoduleDirty {
+		t.Fatalf("SubmoduleDirty pack failed: rep=%+v err=%v", subPack, err)
+	}
+	p2 := Finding{ID: "F-SUB", Status: FindingOpen, Severity: SeverityP2, Path: "sub/mod", Summary: "dirty sub"}
+	subRec, _, err := Record(context.Background(), subOpts, RecordInput{CodeDigest: subPack.CodeDigest, Findings: []Finding{p2}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	if !subRec.Recorded || subRec.PassGate || subRec.Reason != "submodule_dirty" {
+		t.Fatalf("R3 unexpected report: %+v", subRec)
+	}
+	st, _, err := loadReviewStateReadOnly(commonDir, "feat-sub-dirty")
+	if err != nil || st.LastReviewed != nil || len(st.Findings) != 1 {
+		t.Fatalf("R3 must persist findings and NOT write last_reviewed, got state=%+v err=%v", st, err)
+	}
+}
+
+func TestParseBatchStreamBoundedDrainAndErrors(t *testing.T) {
+	// Valid stream: text + binary + missing + oversized > 2 MiB drained without keeping bytes.
+	var stream bytes.Buffer
+	stream.WriteString("oid1 blob 5\nhello\n")
+	stream.WriteString("oid2 blob 6\nab\x00def\n")
+	stream.WriteString("oid3 missing\n")
+	bigSize := MaxDiffFileBytes + 4096
+	fmt.Fprintf(&stream, "oid4 blob %d\n", bigSize)
+	stream.Write(bytes.Repeat([]byte("A"), bigSize))
+	stream.WriteByte('\n')
+
+	got, err := parseBatchStream(&stream, []string{"oid1", "oid2", "oid3", "oid4"})
+	if err != nil {
+		t.Fatalf("parseBatchStream valid failed: %v", err)
+	}
+	if string(got["oid1"].Data) != "hello" || got["oid1"].IsBinary {
+		t.Errorf("oid1 = %+v", got["oid1"])
+	}
+	if !got["oid2"].IsBinary || got["oid2"].Data != nil {
+		t.Errorf("oid2 binary must drop Data, got %+v", got["oid2"])
+	}
+	if !got["oid3"].Missing {
+		t.Errorf("oid3 should be missing, got %+v", got["oid3"])
+	}
+	if !got["oid4"].Oversized || got["oid4"].Data != nil || got["oid4"].IsBinary {
+		t.Errorf("oid4 oversized = %+v", got["oid4"])
+	}
+
+	// Error cases.
+	badStreams := []struct {
+		name string
+		data string
+		oids []string
+	}{
+		{"malformed header", "onlyonefield\n", []string{"o1"}},
+		{"negative size", "o1 blob -5\n", []string{"o1"}},
+		{"truncated body", "o1 blob 10\nhi", []string{"o1"}},
+		{"bad frame terminator", "o1 blob 2\nhiX", []string{"o1"}},
+		{"trailing bytes", "o1 blob 2\nhi\nextra", []string{"o1"}},
+		{"oversized header", strings.Repeat("a", maxBatchHeaderBytes+10) + "\n", []string{"o1"}},
+	}
+	for _, tc := range badStreams {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseBatchStream(strings.NewReader(tc.data), tc.oids); err == nil {
+				t.Errorf("expected parseBatchStream error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestReadBoundedRegularFileAndCRLFNormalization(t *testing.T) {
+	dir := t.TempDir()
+
+	// Missing file.
+	obj, err := readBoundedRegularFile(filepath.Join(dir, "nope"), "")
+	if err != nil || !obj.Missing {
+		t.Fatalf("missing file = (%+v, %v)", obj, err)
+	}
+
+	// Symlink and directory must be safely skipped (Missing: true).
+	subDir := filepath.Join(dir, "sub")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	obj, err = readBoundedRegularFile(subDir, "")
+	if err != nil || !obj.Missing {
+		t.Fatalf("directory = (%+v, %v)", obj, err)
+	}
+	regPath := filepath.Join(dir, "crlf.txt")
+	lfBytes := []byte("line1\nline2\rkeep\n")
+	crlfBytes := []byte("line1\r\nline2\rkeep\r\n")
+	if err := os.WriteFile(regPath, crlfBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link")
+	if err := os.Symlink(regPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	obj, err = readBoundedRegularFile(linkPath, "")
+	if err != nil || !obj.Missing {
+		t.Fatalf("symlink should be skipped: (%+v, %v)", obj, err)
+	}
+
+	// CRLF normalization aligns only \r\n -> \n when LF matches expectedOID (preserving standalone \r).
+	lfOID := gitBlobSHA1(lfBytes)
+	obj, err = readBoundedRegularFile(regPath, lfOID)
+	if err != nil || !bytes.Equal(obj.Data, lfBytes) {
+		t.Fatalf("CRLF normalization failed: got %q want %q err=%v", obj.Data, lfBytes, err)
+	}
+
+	// Oversized file (> 2 MiB) capped without OOM.
+	bigPath := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(bigPath, bytes.Repeat([]byte("x"), MaxDiffFileBytes+128), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	obj, err = readBoundedRegularFile(bigPath, "")
+	if err != nil || !obj.Oversized || obj.Data != nil {
+		t.Fatalf("oversized file = (%+v, %v)", obj, err)
+	}
+}
+
+func TestUnifiedDiffMyersBoundsHunkIndexAndLongLine(t *testing.T) {
+	// Standard diff with no trailing newline.
+	d, hunks, lines, add, del := computeUnifiedDiff("a.txt", []byte("a\nb"), []byte("a\nc"))
+	if !strings.Contains(d, "\\ No newline at end of file") || len(hunks) != 1 || add != 1 || del != 1 || lines == 0 {
+		t.Fatalf("unexpected diff: lines=%d add=%d del=%d hunks=%+v\n%s", lines, add, del, hunks, d)
+	}
+
+	// Long line > 1024B sets long_line_hint.
+	longLine := strings.Repeat("z", 1200) + "\n"
+	_, lh, _, _, _ := computeUnifiedDiff("long.txt", []byte("short\n"), []byte(longLine))
+	if len(lh) != 1 || !lh[0].LongLineHint {
+		t.Errorf("expected LongLineHint=true, got %+v", lh)
+	}
+
+	// Myers MaxMyersEditDistance fallback (> 2000 disjoint edits) produces deterministic single replace block quickly.
+	a := make([]string, 1200)
+	b := make([]string, 1200)
+	for i := 0; i < 1200; i++ {
+		a[i] = fmt.Sprintf("old-%d", i)
+		b[i] = fmt.Sprintf("new-%d", i)
+	}
+	ops := myersBounded(a, b, 1, 1)
+	if len(ops) != 2400 {
+		t.Errorf("fallback ops len = %d, want 2400", len(ops))
+	}
+
+	// Oversized single file (> 1000 lines) omits inline Diff and provides HunkIndex.
+	var bigNew strings.Builder
+	for i := 0; i < 1200; i++ {
+		fmt.Fprintf(&bigNew, "line %d\n", i)
+	}
+	cf := buildChangedFile("big.go", "m", "cand_blob_changed", "", "", "100644", "oid", false, BatchObject{Missing: true}, BatchObject{Data: []byte(bigNew.String())})
+	if !cf.OversizedSingleFile || cf.Diff != "" || len(cf.HunkIndex) == 0 {
+		t.Fatalf("oversized single file invalid: %+v", cf)
+	}
+}
+
+func TestGroupBalancedPackingOversizedHunkAndContracts(t *testing.T) {
+	cfg := config.RepoConfig{
+		Contracts: []string{"pkg/sdk/contract.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"sdk":    {Path: "pkg/sdk"},
+			"api":    {Path: "pkg/api", DependsOn: []string{"sdk"}},
+			"worker": {Path: "pkg/worker", DependsOn: []string{"sdk"}},
+			"web":    {Path: "pkg/web", DependsOn: []string{"api"}},
+		},
+	}
+
+	// Oversized file + 3 normal modules balanced across --reviewers 3.
+	files := []ChangedFile{
+		{Path: "pkg/web/huge.go", Module: "web", OversizedSingleFile: true, DiffLines: 1500, DiffBytes: 40000, HunkIndex: []HunkDescriptor{{Index: 1, Header: "@@ -0,0 +1,1500 @@"}}},
+		{Path: "pkg/sdk/contract.yaml", Module: "sdk", DiffLines: 20, DiffBytes: 600},
+		{Path: "pkg/api/handler.go", Module: "api", DiffLines: 50, DiffBytes: 1500},
+		{Path: "pkg/worker/job.go", Module: "worker", DiffLines: 40, DiffBytes: 1200},
+		{Path: "pkg/sdk/logo.png", Module: "sdk", IsBinary: true, DiffLines: 1, DiffBytes: 50},
+	}
+
+	groups := buildReviewGroups(files, nil, nil, cfg, 3, true)
+	if len(groups) != 4 { // 1 oversized + 3 balanced
+		t.Fatalf("expected 4 groups (1 oversized + 3 balanced), got %d: %+v", len(groups), groups)
+	}
+	if groups[0].Mode != "oversized_single_file" || len(groups[0].Paths) != 1 || groups[0].Paths[0] != "pkg/web/huge.go" {
+		t.Errorf("first group should isolate oversized file, got %+v", groups[0])
+	}
+
+	// Without explicitMulti and within cap, normal files stay in 1 standard group.
+	stdGroups := buildReviewGroups(files[1:], nil, nil, cfg, 3, false)
+	if len(stdGroups) != 1 || stdGroups[0].Mode != "standard" {
+		t.Fatalf("expected 1 standard group when within cap, got %+v", stdGroups)
+	}
+
+	// 25 text files + 5 binary files must STILL fit in 1 group (binaries don't consume text-file cap).
+	var mixed []ChangedFile
+	for i := 0; i < 25; i++ {
+		mixed = append(mixed, ChangedFile{Path: fmt.Sprintf("pkg/sdk/t%02d.go", i), Module: "sdk", DiffLines: 5, DiffBytes: 100})
+	}
+	for i := 0; i < 5; i++ {
+		mixed = append(mixed, ChangedFile{Path: fmt.Sprintf("pkg/sdk/b%02d.png", i), Module: "sdk", IsBinary: true, DiffLines: 1, DiffBytes: 40})
+	}
+	mixGroups := buildReviewGroups(mixed, nil, nil, cfg, 1, false)
+	if len(mixGroups) != 1 || mixGroups[0].TextFiles != 25 {
+		t.Fatalf("25 text + 5 binary should fit in 1 group, got %+v", mixGroups)
+	}
+	// Adding a 26th text file MUST split into 2 groups, each <= 25 text files.
+	mixed = append(mixed, ChangedFile{Path: "pkg/sdk/t26.go", Module: "sdk", DiffLines: 5, DiffBytes: 100})
+	splitGroups := buildReviewGroups(mixed, nil, nil, cfg, 1, false)
+	if len(splitGroups) < 2 {
+		t.Fatalf("26 text files must split, got %+v", splitGroups)
+	}
+	for _, g := range splitGroups {
+		if g.TextFiles > MaxGroupTextFiles {
+			t.Errorf("group %s exceeded MaxGroupTextFiles: %d", g.ID, g.TextFiles)
+		}
+	}
+
+	// Static contract edges + determinism under reversed input order.
+	edges1 := buildContractEdges(files, []ReferenceFile{{Path: "pkg/web/ref.go", Module: "web"}}, []string{"pkg/sdk/contract.yaml"}, cfg, cfg, groups)
+	revFiles := make([]ChangedFile, len(files))
+	for i := range files {
+		revFiles[i] = files[len(files)-1-i]
+	}
+	groups2 := buildReviewGroups(revFiles, nil, nil, cfg, 3, true)
+	edges2 := buildContractEdges(revFiles, []ReferenceFile{{Path: "pkg/web/ref.go", Module: "web"}}, []string{"pkg/sdk/contract.yaml"}, cfg, cfg, groups2)
+	b1, _ := json.Marshal(struct {
+		G []ReviewGroup
+		E []ContractEdge
+	}{groups, edges1})
+	b2, _ := json.Marshal(struct {
+		G []ReviewGroup
+		E []ContractEdge
+	}{groups2, edges2})
+	if !bytes.Equal(b1, b2) {
+		t.Errorf("grouping/edges not byte-deterministic under shuffled input")
+	}
+	kinds := map[string]bool{}
+	for _, e := range edges1 {
+		kinds[e.Kind] = true
+	}
+	for _, want := range []string{"contract_changed", "upstream_contract_changed", "module_dependency"} {
+		if !kinds[want] {
+			t.Errorf("missing contract edge kind %q in %+v", want, edges1)
+		}
+	}
+
+	// Empty D + non-empty R produces focused g01-recheck.
+	recheck := buildReviewGroups(nil, []ReferenceFile{{Path: "pkg/api/a.go", Module: "api"}}, nil, cfg, 1, false)
+	if len(recheck) != 1 || recheck[0].ID != "g01-recheck" {
+		t.Fatalf("expected g01-recheck, got %+v", recheck)
+	}
+}
+
+func TestTelemetrySecretRedactionAndAssertions(t *testing.T) {
+	fakeAWS := "AKIA" + "IOSFODNN7EXAMPLE"
+	fakeGH := "ghp_" + "1234567890abcdef1234567890abcdef"
+	fakeGeneric := `api_key = "super_secret_prod_value_999"`
+	files := []ChangedFile{
+		{
+			Path:         "pkg/auth/auth_test.go",
+			AddedLines:   4,
+			DeletedLines: 2,
+			Diff:         "--- a/pkg/auth/auth_test.go\n+++ b/pkg/auth/auth_test.go\n@@ -1,3 +1,5 @@\n-\tt.Errorf(\"old check\")\n-// assert comment ignored\n+\tkey := \"" + fakeAWS + "\"\n+\ttok := \"" + fakeGH + "\"\n+\t" + fakeGeneric + "\n+\tbenign := \"example_placeholder_val\"\n",
+		},
+		{Path: "pkg/auth/logo.png", IsBinary: true},
+	}
+
+	tel := computeTelemetry(files, []string{"pkg/auth", "pkg/other"})
+	if tel.DeletedAssertions != 1 || tel.TextFiles != 1 || tel.BinaryFiles != 1 {
+		t.Fatalf("unexpected telemetry counts: %+v", tel)
+	}
+	if len(tel.MatchedTrustBoundaries) != 1 || tel.MatchedTrustBoundaries[0] != "pkg/auth" {
+		t.Errorf("unexpected trust boundaries: %+v", tel.MatchedTrustBoundaries)
+	}
+	if len(tel.SecretSuspects) != 3 {
+		t.Fatalf("expected 3 secret suspects, got %+v", tel.SecretSuspects)
+	}
+	raw, _ := json.Marshal(tel)
+	for _, secret := range []string{fakeAWS, fakeGH, "super_secret_prod_value_999"} {
+		if strings.Contains(string(raw), secret) {
+			t.Errorf("telemetry leaked plaintext secret %q in %s", secret, raw)
+		}
+	}
+}
+
+func TestValidateOutputPathAndAtomicWrite(t *testing.T) {
+	repoRoot := t.TempDir()
+	gitDir := filepath.Join(repoRoot, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extDir := t.TempDir()
+	// Symlink inside extDir pointing into repoRoot must still be blocked under --read-only.
+	escapeLink := filepath.Join(extDir, "into-repo")
+	if err := os.Symlink(repoRoot, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := gitprobe.RepoInfo{Root: repoRoot, GitDir: gitDir, CommonDir: gitDir}
+	bad := []struct {
+		name     string
+		path     string
+		readOnly bool
+	}{
+		{"empty", "   ", false},
+		{"existing dir", extDir, false},
+		{"inside git dir", filepath.Join(gitDir, "pkt.json"), false},
+		{"inside repo under read-only", filepath.Join(repoRoot, "pkt.json"), true},
+		{"symlink escape into repo under read-only", filepath.Join(escapeLink, "pkt.json"), true},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ValidateOutputPath(tc.path, repo, tc.readOnly)
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		})
+	}
+
+	goodOut := filepath.Join(extDir, "sub", "pkt.json")
+	absOut, err := ValidateOutputPath(goodOut, repo, true)
+	if err != nil {
+		t.Fatalf("ValidateOutputPath valid failed: %v", err)
+	}
+	sha, err := WriteOutputPacket(absOut, dispatch.Envelope{Command: "code-review", OK: true, Data: map[string]string{"k": "v"}})
+	if err != nil || len(sha) != 64 {
+		t.Fatalf("WriteOutputPacket failed: sha=%q err=%v", sha, err)
+	}
+	data, err := os.ReadFile(absOut)
+	if err != nil || !strings.Contains(string(data), `"code-review"`) {
+		t.Fatalf("written packet invalid: err=%v data=%s", err, data)
+	}
+
+	// Keep unused error import clean in case helper checks need it.
+	_ = errors.Is(io.EOF, io.EOF)
+}
+
+func TestCheckGateAndRunEdgeBranches(t *testing.T) {
+	commonDir := t.TempDir()
+	root := t.TempDir()
+	cfg := config.RepoConfig{
+		Trunk:        "v4",
+		ReviewPolicy: config.ReviewPolicy{MinReviewers: 2, RequireIndependent: true},
+		Modules:      map[string]config.ModuleConfig{"a": {Path: "pkg/a"}},
+	}
+	bTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "111"}})
+	wTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "222"}})
+	reader := &memBatchReader{objs: map[string]BatchObject{
+		"111": {OID: "111", Type: "blob", Data: []byte("a\n")},
+		"222": {OID: "222", Type: "blob", Data: []byte("b\n")},
+	}}
+
+	// ExplicitAgainst with each unresolved BaseState returns ERR_TARGET_NOT_FOUND.
+	for _, bs := range []gitprobe.BaseState{gitprobe.BaseUnborn, gitprobe.BaseTargetMissing, gitprobe.BaseDisjoint, gitprobe.BaseState("other")} {
+		p := gitprobe.ProbeResult{Repo: gitprobe.RepoInfo{Root: root, CommonDir: commonDir}, BaseState: bs, B: bTree, H: wTree, W: wTree}
+		opts := Options{Repo: p.Repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: p, ExplicitAgainst: true}
+		_, _, err := Run(context.Background(), opts)
+		testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+		_, _, err = CheckGate(context.Background(), opts)
+		testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+		_, _, err = Record(context.Background(), opts, RecordInput{})
+		testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+	}
+
+	probe := gitprobe.ProbeResult{
+		Repo:         gitprobe.RepoInfo{Root: root, CommonDir: commonDir},
+		Branch:       "feat/edges",
+		HeadOID:      "h1",
+		BaseState:    gitprobe.BaseResolved,
+		BaseOID:      "b1",
+		B:            bTree,
+		H:            wTree,
+		W:            wTree,
+		HistoryBlobs: map[string][]byte{"B:.mdf/config.yaml": []byte("invalid: [yaml\n")},
+	}
+	proj := scope.Project(scope.ProjectInput{RepoRoot: root, Config: cfg, Probe: probe})
+
+	// CheckGate on BranchDeploy -> ERR_WORKTREE_PROTECTED; BranchDetached non-empty -> ERR_REVIEW_BLOCKED.
+	projDeploy := proj
+	projDeploy.BranchKind = scope.BranchDeploy
+	_, _, err := CheckGate(context.Background(), Options{Repo: probe.Repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Projection: projDeploy})
+	testutil.AssertErrCode(t, err, errcode.ErrWorktreeProtected)
+	_, _, err = Record(context.Background(), Options{Repo: probe.Repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Projection: projDeploy}, RecordInput{})
+	testutil.AssertErrCode(t, err, errcode.ErrWorktreeProtected)
+
+	projDet := proj
+	projDet.BranchKind = scope.BranchDetached
+	detRep, _, detErr := CheckGate(context.Background(), Options{Repo: probe.Repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Projection: projDet})
+	testutil.AssertErrCode(t, detErr, ErrReviewBlocked)
+	if detRep.Reason != "detached_head_unreviewed" {
+		t.Errorf("detached CheckGate reason = %q", detRep.Reason)
+	}
+	// Detached HEAD with EmptyScope passes CheckGate.
+	emptyProjDet := projDet
+	emptyProjDet.Worktree.CodeReview = scope.CodeReviewScope{EmptyScope: true}
+	if rep, _, err := CheckGate(context.Background(), Options{Repo: probe.Repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Projection: emptyProjDet}); err != nil || !rep.PassGate {
+		t.Fatalf("detached empty CheckGate failed: rep=%+v err=%v", rep, err)
+	}
+
+	// CheckGate not_reviewed & code_digest_mismatch & submodule_dirty.
+	opts := Options{
+		Repo: probe.Repo,
+		EffectiveConfig: config.EffectiveConfig{
+			Repo: cfg,
+			User: config.UserConfig{Stages: map[string][]config.AgentPref{
+				"code_review": {{Harness: "codex", Model: "m1", Effort: "high"}},
+			}},
+			Overrides:        config.Overrides{NarrowPaths: []string{"pkg/a"}},
+			TargetRef:        "v4",
+			NarrowDiagnostic: true,
+		},
+		Probe:        probe,
+		Projection:   proj,
+		DeliverySlug: "feat-edges",
+		ModelHint:    "override-model",
+		BatchReader:  reader,
+		Now:          fixedNow,
+	}
+	// Run with NarrowDiagnostic + User.Stages + ModelHint + corrupted B config warning.
+	nRep, nHint, err := Run(context.Background(), opts)
+	if err != nil || !nRep.NarrowDiagnostic || nRep.RecordSkeleton != nil || nHint == nil || nHint.Agents[0].Model != "override-model" {
+		t.Fatalf("narrow Run unexpected: rep=%+v hint=%+v err=%v", nRep, nHint, err)
+	}
+	if !strings.Contains(nHint.DisclosureRule, "review_policy requires independent review") {
+		t.Errorf("missing RequireIndependent disclosure: %q", nHint.DisclosureRule)
+	}
+
+	opts.EffectiveConfig.NarrowDiagnostic = false
+	opts.EffectiveConfig.Overrides.NarrowPaths = nil
+	chk1, _, err := CheckGate(context.Background(), opts)
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	if chk1.Reason != "not_reviewed" {
+		t.Errorf("expected not_reviewed, got %q", chk1.Reason)
+	}
+	// Record then mutate tree -> CheckGate reports code_digest_mismatch.
+	packRep, _, err := Run(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Record(context.Background(), opts, RecordInput{CodeDigest: packRep.CodeDigest}); err != nil {
+		t.Fatal(err)
+	}
+	optsChanged := opts
+	optsChanged.Projection.Worktree.CodeReview.Changed = []scope.CodeReviewEntry{{Path: "pkg/a/a.go", BaseMode: "100644", BaseOID: "111", CandMode: "100644", CandOID: "333"}}
+	chk2, _, err := CheckGate(context.Background(), optsChanged)
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	if chk2.Reason != "code_digest_mismatch" {
+		t.Errorf("expected code_digest_mismatch, got %q", chk2.Reason)
+	}
+	// Submodule dirty on CheckGate.
+	optsSub := opts
+	optsSub.Projection.Worktree.CodeReview.Changed = []scope.CodeReviewEntry{{Path: "sub/m", BaseMode: "160000", BaseOID: "111", CandMode: "160000", CandOID: "111", SubmoduleDirty: true}}
+	chkSub, _, err := CheckGate(context.Background(), optsSub)
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	if chkSub.Reason != "submodule_dirty" {
+		t.Errorf("expected submodule_dirty, got %q", chkSub.Reason)
+	}
+
+	// BuildOutputSummary coverage.
+	sum := BuildOutputSummary(packRep, "/tmp/pkt.json", "deadbeef")
+	if sum.OutputPath != "/tmp/pkt.json" || sum.PacketSHA256 != "deadbeef" || sum.CodeDigest != packRep.CodeDigest {
+		t.Errorf("BuildOutputSummary unexpected: %+v", sum)
+	}
+}
+
+func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
+	cfg := config.RepoConfig{
+		Contracts:   []string{"docs/contracts/global.yaml", "pkg/sdk/contract.yaml"},
+		ReviewRules: []string{"docs/review/global.md", "pkg/a/rules.md", "pkg/missing/rules.md"},
+		Modules: map[string]config.ModuleConfig{
+			"sdk": {Path: "pkg/sdk"},
+			"a":   {Path: "pkg/a", DependsOn: []string{"sdk"}},
+			"b":   {Path: "pkg/b", DependsOn: []string{"a"}},
+			"c":   {Path: "pkg/c"},
+		},
+	}
+	entries := []scope.CodeReviewEntry{
+		{Path: "pkg/sdk/contract.yaml", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
+		{Path: "pkg/a/a.go", BaseMode: "100644", BaseOID: "a1", CandMode: "100644", CandOID: "a2"},
+		{Path: "pkg/b/b.go", BaseMode: "100644", BaseOID: "b1", CandMode: "100644", CandOID: "b2"},
+		{Path: "pkg/c/c.go", BaseMode: "100644", BaseOID: "d1", CandMode: "100644", CandOID: "d2"},
+	}
+	prevSnap := &ReviewedSnapshot{
+		Entries: []scope.CodeReviewEntry{
+			{Path: "pkg/sdk/contract.yaml", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c1"}, // changed in D
+			{Path: "pkg/a/a.go", BaseMode: "100644", BaseOID: "a1", CandMode: "100644", CandOID: "a2"},            // unchanged blob -> ref via contract_changed
+			{Path: "pkg/b/b.go", BaseMode: "100644", BaseOID: "b1", CandMode: "100644", CandOID: "b2"},            // unchanged blob -> ref via reverseClosure contract_changed
+			{Path: "pkg/c/c.go", BaseMode: "100644", BaseOID: "d1", CandMode: "100644", CandOID: "d2"},            // unchanged unrelated
+		},
+		BaseContracts: []scope.TreeRef{
+			{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
+			{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s1"},
+		},
+		RulePrefixes: []string{"docs/review/global.md", "pkg/a/rules.md"},
+		ReviewRules: []scope.TreeRef{
+			{Path: "docs/review/global.md", Mode: "100644", OID: "rg1"},
+			{Path: "pkg/a/rules.md", Mode: "100644", OID: "ra1"},
+		},
+	}
+
+	// Case 1: contract_changed in D propagates to a & b as reference; c stays unchanged.
+	cls := classifyIncremental(entries, prevSnap.BaseContracts, config.RepoConfig{
+		Contracts:   cfg.Contracts,
+		ReviewRules: prevSnap.RulePrefixes,
+		Modules:     cfg.Modules,
+	}, prevSnap.ReviewRules, prevSnap, nil)
+	if len(cls.Changed) != 1 || len(cls.Reference) != 2 || cls.UnchangedCount != 1 {
+		t.Fatalf("Case 1 unexpected: changed=%+v ref=%+v unchanged=%d", cls.Changed, cls.Reference, cls.UnchangedCount)
+	}
+
+	// Case 2: upstream module contract change affects sdk consumers (a, b) via upstream_contract_changed.
+	entriesUnchanged := append([]scope.CodeReviewEntry(nil), prevSnap.Entries...)
+	curContracts := []scope.TreeRef{
+		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
+		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s2"},
+	}
+	cls2 := classifyIncremental(entriesUnchanged, curContracts, config.RepoConfig{
+		Contracts:   cfg.Contracts,
+		ReviewRules: prevSnap.RulePrefixes,
+		Modules:     cfg.Modules,
+	}, prevSnap.ReviewRules, prevSnap, nil)
+	if len(cls2.Changed) != 0 || len(cls2.Reference) != 3 || cls2.UnchangedCount != 1 {
+		t.Fatalf("Case 2 upstream contract unexpected: changed=%+v ref=%+v unchanged=%d", cls2.Changed, cls2.Reference, cls2.UnchangedCount)
+	}
+
+	// Case 3: direct module_interaction (a changed -> b reference, sdk reference; c unchanged) + open_finding on c.
+	entriesA := append([]scope.CodeReviewEntry(nil), prevSnap.Entries...)
+	entriesA[1].CandOID = "a3"
+	cls3 := classifyIncremental(entriesA, prevSnap.BaseContracts, config.RepoConfig{
+		Contracts:   cfg.Contracts,
+		ReviewRules: prevSnap.RulePrefixes,
+		Modules:     cfg.Modules,
+	}, prevSnap.ReviewRules, prevSnap, []Finding{{ID: "F1", Status: FindingOpen, Severity: SeverityP2, Path: "pkg/c/c.go"}})
+	if len(cls3.Changed) != 2 || len(cls3.Reference) != 2 {
+		t.Fatalf("Case 3 interaction+open_finding unexpected: changed=%+v ref=%+v", cls3.Changed, cls3.Reference)
+	}
+
+	// Case 4: prefix added/removed in config.ReviewRules (global vs local).
+	gCh, lMods, _ := diffReviewRules([]string{"pkg/a/old.md"}, nil, []string{"pkg/b/new.md"}, nil, cfg.Modules)
+	if gCh || !hasKey(lMods, "a") || !hasKey(lMods, "b") {
+		t.Errorf("local prefix delta unexpected: g=%v local=%v", gCh, lMods)
+	}
+	gCh2, _, _ := diffReviewRules([]string{"docs/old.md"}, nil, []string{"docs/new.md"}, nil, cfg.Modules)
+	if !gCh2 {
+		t.Errorf("global prefix delta should set globalChanged=true")
+	}
+}
+
+func TestDiffAnchorsOversizedBinaryAndSnapshotHelpers(t *testing.T) {
+	// Patience unique anchors split multiple edits cleanly.
+	oldText := "header\nold1\nunique_anchor_1\nold2\nunique_anchor_2\nold3\nfooter\n"
+	newText := "header\nnew1a\nnew1b\nunique_anchor_1\nnew2\nunique_anchor_2\nnew3\nfooter\n"
+	diffStr, hunks, _, add, del := computeUnifiedDiff("f.go", []byte(oldText), []byte(newText))
+	if !strings.Contains(diffStr, "+new1a") || len(hunks) == 0 || add != 4 || del != 3 {
+		t.Fatalf("anchored diff unexpected: add=%d del=%d hunks=%d\n%s", add, del, len(hunks), diffStr)
+	}
+
+	// Newline-only diff on identical final line.
+	dNL, _, _, _, _ := computeUnifiedDiff("nl.txt", []byte("same"), []byte("same\n"))
+	if !strings.Contains(dNL, "No newline at end of file") {
+		t.Errorf("newline-only diff missing marker: %q", dNL)
+	}
+
+	// MaxMyersSegmentLines fallback.
+	bigA := make([]string, MaxMyersSegmentLines/2+10)
+	bigB := make([]string, MaxMyersSegmentLines/2+10)
+	for i := range bigA {
+		bigA[i] = "x"
+		bigB[i] = "y"
+	}
+	if ops := myersBounded(bigA, bigB, 1, 1); len(ops) != len(bigA)+len(bigB) {
+		t.Errorf("segment limit fallback ops = %d", len(ops))
+	}
+
+	// Binary & oversized BatchObject rendering in buildChangedFile.
+	binCF := buildChangedFile("a.bin", "m", "cand_blob_changed", "100644", "1", "100644", "2", false,
+		BatchObject{IsBinary: true}, BatchObject{IsBinary: true})
+	if !binCF.IsBinary || !strings.Contains(binCF.Diff, "Binary files") {
+		t.Errorf("binary ChangedFile unexpected: %+v", binCF)
+	}
+	overCF := buildChangedFile("big.txt", "m", "cand_blob_changed", "100644", "1", "100644", "2", false,
+		BatchObject{Oversized: true, Size: MaxDiffFileBytes + 10}, BatchObject{Data: []byte("small")})
+	if !overCF.OversizedSingleFile || len(overCF.HunkIndex) != 1 {
+		t.Errorf("oversized ChangedFile unexpected: %+v", overCF)
+	}
+
+	// canComputeIncremental mode guard (symlink-to-symlink ok, cross-mode rejected).
+	if !canComputeIncremental(
+		scope.CodeReviewEntry{BaseOID: "b", CandOID: "c1", CandMode: "120000"},
+		scope.CodeReviewEntry{BaseOID: "b", CandOID: "c2", CandMode: "120000"},
+	) {
+		t.Error("symlink-to-symlink incremental should be allowed")
+	}
+	if canComputeIncremental(
+		scope.CodeReviewEntry{BaseOID: "b", CandOID: "c1", CandMode: "120000"},
+		scope.CodeReviewEntry{BaseOID: "b", CandOID: "c2", CandMode: "100644"},
+	) {
+		t.Error("symlink-to-regular incremental must be rejected")
+	}
+
+	// execBatchObjectReader empty OIDs = zero subprocesses; cancelled context aborts cleanly without hanging.
+	r := execBatchObjectReader{}
+	emptyRes, err := r.ReadBatch(context.Background(), t.TempDir(), nil)
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("empty ReadBatch = (%v, %v)", emptyRes, err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.ReadBatch(cancelCtx, t.TempDir(), []string{strings.Repeat("a", 40)}); err == nil {
+		t.Errorf("expected error for cancelled context ReadBatch")
+	}
+
+	// Snapshot helpers: writeAtomicSnapshotFile, readCRSnapshot, pruneStaleSnapshots, isSafeHexOID.
+	snapDir := filepath.Join(t.TempDir(), "cr-snapshot")
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oidKeep := strings.Repeat("a", 40)
+	oidDrop := strings.Repeat("b", 40)
+	writeAtomicSnapshotFile(snapDir, oidKeep, []byte("keep"))
+	writeAtomicSnapshotFile(snapDir, oidDrop, []byte("drop"))
+	if obj, ok := readCRSnapshot(snapDir, oidKeep); !ok || string(obj.Data) != "keep" {
+		t.Fatalf("readCRSnapshot failed: (%+v, %v)", obj, ok)
+	}
+	pruneStaleSnapshots(snapDir, map[string]struct{}{oidKeep: {}})
+	if _, ok := readCRSnapshot(snapDir, oidDrop); ok {
+		t.Errorf("stale snapshot %s was not pruned", oidDrop)
+	}
+	if isSafeHexOID("not-hex") || isSafeHexOID(strings.Repeat("z", 40)) {
+		t.Errorf("isSafeHexOID accepted invalid input")
+	}
+
+	// Group deep directory split + shared_overlap multi-module + Telemetry edge cases.
+	cfg := config.RepoConfig{
+		Contracts: []string{"docs/contracts/global.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"outer": {Path: "pkg"},
+			"inner": {Path: "pkg/inner", DependsOn: []string{"outer"}},
+		},
+	}
+	var manyInSameDir []ChangedFile
+	for i := 0; i < 30; i++ {
+		sub := "a"
+		if i >= 15 {
+			sub = "b"
+		}
+		manyInSameDir = append(manyInSameDir, ChangedFile{
+			Path:      fmt.Sprintf("pkg/inner/%s/f%02d.go", sub, i),
+			Module:    "inner",
+			DiffLines: 10,
+			DiffBytes: 200,
+		})
+	}
+	grps := buildReviewGroups(manyInSameDir, nil, nil, cfg, 2, true)
+	if len(grps) < 2 {
+		t.Fatalf("expected >= 2 groups for 30 files across subdirs, got %+v", grps)
+	}
+	edges := buildContractEdges(manyInSameDir, nil, []string{"docs/contracts/global.yaml"}, cfg, cfg, grps)
+	hasOverlap := false
+	for _, e := range edges {
+		if e.Kind == "shared_overlap" {
+			hasOverlap = true
+		}
+	}
+	if !hasOverlap {
+		t.Errorf("expected shared_overlap edge in %+v", edges)
+	}
+
+	// Private key block & non-slash test file telemetry.
+	tel := computeTelemetry([]ChangedFile{{
+		Path: "test_auth.py",
+		Diff: "--- a/test_auth.py\n+++ b/test_auth.py\n@@ -1,2 +1,3 @@\n-assert True\n+-----BEGIN RSA PRIVATE KEY-----\n+x = 1\n",
+	}}, nil)
+	if tel.DeletedAssertions != 1 || len(tel.SecretSuspects) != 1 || tel.SecretSuspects[0].Kind != "private_key_block" {
+		t.Errorf("private_key_block/py telemetry unexpected: %+v", tel)
+	}
+	if parseHunkNewStart("no-plus") != 0 {
+		t.Errorf("parseHunkNewStart should return 0 on missing +")
+	}
+}
+
+func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
+	// 1) execBatchObjectReader on a non-git dir exercises real subprocess failure + abort/cleanup path.
+	nonGitDir := t.TempDir()
+	if _, err := (execBatchObjectReader{}).ReadBatch(context.Background(), nonGitDir, []string{strings.Repeat("a", 40)}); err == nil {
+		t.Error("expected ReadBatch error in non-git dir")
+	}
+
+	// 2) readBoundedRegularFile: binary file, >8000B text file, CRLF exact match vs mismatch.
+	dir := t.TempDir()
+	binFile := filepath.Join(dir, "b.bin")
+	if err := os.WriteFile(binFile, []byte{0x01, 0x00, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if obj, err := readBoundedRegularFile(binFile, ""); err != nil || !obj.IsBinary || obj.Data != nil {
+		t.Fatalf("binary regular file unexpected: %+v %v", obj, err)
+	}
+	bigText := filepath.Join(dir, "bigtext.txt")
+	if err := os.WriteFile(bigText, bytes.Repeat([]byte("a"), 9000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if obj, err := readBoundedRegularFile(bigText, ""); err != nil || obj.IsBinary || len(obj.Data) != 9000 {
+		t.Fatalf(">8000B text file unexpected: len=%d bin=%v err=%v", len(obj.Data), obj.IsBinary, err)
+	}
+	crlfFile := filepath.Join(dir, "rawcrlf.txt")
+	rawCRLF := []byte("a\r\nb\r\n")
+	if err := os.WriteFile(crlfFile, rawCRLF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if obj, err := readBoundedRegularFile(crlfFile, gitBlobSHA1(rawCRLF)); err != nil || !bytes.Equal(obj.Data, rawCRLF) {
+		t.Fatalf("exact CRLF OID should not normalize: %q %v", obj.Data, err)
+	}
+	if obj, err := readBoundedRegularFile(crlfFile, strings.Repeat("0", 40)); err != nil || !bytes.Equal(obj.Data, rawCRLF) {
+		t.Fatalf("mismatched CRLF OID should keep raw bytes: %q %v", obj.Data, err)
+	}
+
+	// 3) buildDiffs: dirty symlink (valid + broken/missing), deleted file, committed rule delta,
+	// prevSnap fallback from batchMap (hit and missing), and reader error propagation.
+	wt := t.TempDir()
+	if err := os.Symlink("target.txt", filepath.Join(wt, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	hTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"docs/rules.md": {Mode: "100644", OID: "ruleNew"},
+		"comm.go":       {Mode: "100644", OID: "commNew"},
+	})
+	wTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"docs/rules.md": {Mode: "100644", OID: "ruleNew"},
+		"comm.go":       {Mode: "100644", OID: "commNew"},
+		"link.txt":      {Mode: "120000", OID: "linkNew"},
+		"gone-link.txt": {Mode: "120000", OID: "linkGone"},
+	})
+	mem := &memBatchReader{objs: map[string]BatchObject{
+		"commBase": {OID: "commBase", Type: "blob", Data: []byte("v1\n")},
+		"commPrev": {OID: "commPrev", Type: "blob", Data: []byte("v2\n")},
+		"commNew":  {OID: "commNew", Type: "blob", Data: []byte("v3\n")},
+		"delBase":  {OID: "delBase", Type: "blob", Data: []byte("old\n")},
+		"ruleOld":  {OID: "ruleOld", Type: "blob", Data: []byte("r1\n")},
+		"ruleNew":  {OID: "ruleNew", Type: "blob", Data: []byte("r2\n")},
+	}}
+	prevSnap := &ReviewedSnapshot{
+		Entries: []scope.CodeReviewEntry{
+			{Path: "comm.go", BaseMode: "100644", BaseOID: "commBase", CandMode: "100644", CandOID: "commPrev"},
+		},
+	}
+	changed := []classifiedEntry{
+		{Entry: scope.CodeReviewEntry{Path: "comm.go", BaseMode: "100644", BaseOID: "commBase", CandMode: "100644", CandOID: "commNew"}, Reason: "cand_blob_changed", Module: "m"},
+		{Entry: scope.CodeReviewEntry{Path: "deleted.go", BaseMode: "100644", BaseOID: "delBase"}, Reason: "cand_blob_changed", Module: "m"},
+		{Entry: scope.CodeReviewEntry{Path: "link.txt", CandMode: "120000", CandOID: "linkNew"}, Reason: "cand_blob_changed", Module: "m"},
+		{Entry: scope.CodeReviewEntry{Path: "gone-link.txt", CandMode: "120000", CandOID: "linkGone"}, Reason: "cand_blob_changed", Module: "m"},
+	}
+	ruleDeltas := []RuleDelta{{Path: "docs/rules.md", BaseMode: "100644", BaseOID: "ruleOld", CandMode: "100644", CandOID: "ruleNew"}}
+
+	cfs, rds, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wTree, "", changed, ruleDeltas, prevSnap)
+	if err != nil || len(cfs) != 4 || len(rds) != 1 || !strings.Contains(cfs[0].IncrementalDiff, "+v3") {
+		t.Fatalf("buildDiffs branches failed: cfs=%+v rds=%+v err=%v", cfs, rds, err)
+	}
+	errReader := &memBatchReader{err: errcode.New(errcode.ErrInternal, "boom")}
+	if _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil); err == nil {
+		t.Error("expected ReadBatch error propagation")
+	}
+
+	// Oversized candObj > baseObj.
+	overCand := buildChangedFile("o.txt", "m", "cand_blob_changed", "100644", "1", "100644", "2", false,
+		BatchObject{Size: 10, Data: []byte("small")}, BatchObject{Oversized: true, Size: MaxDiffFileBytes + 99})
+	if !overCand.OversizedSingleFile || overCand.DiffBytes != MaxDiffFileBytes+99 {
+		t.Errorf("oversized cand unexpected: %+v", overCand)
+	}
+
+	// 4) Snapshot corrupted JSON fallback (both root delivery file and review section).
+	cDir := t.TempDir()
+	delivDir := filepath.Join(cDir, "mdf", "deliveries")
+	if err := os.MkdirAll(delivDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delivDir, "badroot.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, warns, err := loadReviewStateReadOnly(cDir, "badroot"); err != nil || len(warns) == 0 {
+		t.Fatalf("corrupted root JSON should warn and fallback: warns=%v err=%v", warns, err)
+	}
+	if err := os.WriteFile(filepath.Join(delivDir, "badsec.json"), []byte(`{"review":"not-an-object"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, warns, err := loadReviewStateReadOnly(cDir, "badsec"); err != nil || len(warns) == 0 {
+		t.Fatalf("corrupted review section should warn and fallback: warns=%v err=%v", warns, err)
+	}
+	// Persist over corrupted review section rebuilds cleanly.
+	if _, warns, err := persistReviewUpdate(cDir, "badsec", nil, nil, fixedNow().Format(time.RFC3339)); err != nil || len(warns) == 0 {
+		t.Fatalf("persist over corrupted review section failed: warns=%v err=%v", warns, err)
+	}
+
+	// 5) Telemetry generic secret edge cases (non-matches must return false).
+	for _, line := range []string{
+		"api_key without separator",
+		"api_key = unquoted_val",
+		`api_key = "short"`,
+		`api_key = "dummy_example_value"`,
+	} {
+		if hasGenericSecretAssignment(line) {
+			t.Errorf("line %q should not trigger secret suspect", line)
+		}
+	}
+}

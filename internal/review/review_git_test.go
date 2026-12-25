@@ -1,0 +1,365 @@
+package review_test
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/review"
+	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/store"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeFile(t *testing.T, root, rel, body string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func probeAndOpts(t *testing.T, repoDir, slug string, cand review.Candidate) review.Options {
+	t.Helper()
+	repo, err := gitprobe.DiscoverRepo(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:       eff.TargetRef,
+		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:    []string{".mdf/config.yaml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bCfg, bOK := pr.HistoryBlobs["B:.mdf/config.yaml"]
+	hCfg, hOK := pr.HistoryBlobs["H:.mdf/config.yaml"]
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot:         repo.Root,
+		Config:           eff.Repo,
+		BaseConfigBytes:  bCfg,
+		BaseConfigExists: bOK,
+		HeadConfigBytes:  hCfg,
+		HeadConfigExists: hOK,
+		Probe:            pr,
+	})
+	return review.Options{
+		Repo:            repo,
+		EffectiveConfig: eff,
+		Probe:           pr,
+		Projection:      proj,
+		DeliverySlug:    slug,
+		Candidate:       cand,
+	}
+}
+
+func TestGitCRHardIsolationAndIncrementalOrthogonality(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+contracts:
+  - pkg/sdk/contract.yaml
+review_rules:
+  - docs/review/rules.md
+  - pkg/billing/rules.md
+modules:
+  sdk:
+    path: pkg/sdk
+  client:
+    path: pkg/client
+    depends_on:
+      - sdk
+  billing:
+    path: pkg/billing
+`
+	writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+	writeFile(t, repo, "pkg/sdk/contract.yaml", "version: 1\n")
+	writeFile(t, repo, "pkg/sdk/sdk.go", "package sdk\nfunc V() int { return 1 }\n")
+	writeFile(t, repo, "pkg/client/client.go", "package client\nfunc C() int { return 1 }\n")
+	for i := 0; i < 25; i++ {
+		writeFile(t, repo, fmt.Sprintf("pkg/billing/b%02d.go", i), fmt.Sprintf("package billing\nfunc B%02d() int { return %d }\n", i, i))
+	}
+	writeFile(t, repo, "docs/review/rules.md", "# Global Review Rules v1\n")
+	writeFile(t, repo, "pkg/billing/rules.md", "# Billing Rules v1\n")
+	writeFile(t, repo, "AGENTS.md", "# Agents v1\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed baseline")
+
+	// 1) Isolated docs / AGENTS.md / CHANGELOG / changes / .agents/skills/mdf -> 0ms noop_empty_scope, zero store write.
+	runGit(t, repo, "checkout", "-b", "feat/docs-only")
+	writeFile(t, repo, "AGENTS.md", "# Agents v2\n")
+	writeFile(t, repo, "pkg/client/AGENTS.md", "# Sub Agents\n")
+	writeFile(t, repo, "docs/system/note.md", "# doc note\n")
+	writeFile(t, repo, "CHANGELOG.md", "# Changelog\n")
+	writeFile(t, repo, "changes/note.md", "frag\n")
+	writeFile(t, repo, ".agents/skills/mdf/SKILL.md", "thin entry\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "docs: isolated only")
+
+	opts := probeAndOpts(t, repo, "feat-docs-only", review.CandidateWorktree)
+	rep, hint, err := review.Run(context.Background(), opts)
+	if err != nil || !rep.EmptyScope || !rep.PassGate || rep.Action != "noop_empty_scope" || hint != nil {
+		t.Fatalf("isolated docs should noop_empty_scope: rep=%+v hint=%+v err=%v", rep, hint, err)
+	}
+	if exists, _, _ := store.StatSlug(opts.Repo.CommonDir, "feat-docs-only"); exists {
+		t.Fatalf("noop_empty_scope must not create <slug>.json")
+	}
+
+	// 2) Feature branch with 26 files (1 client + 25 billing) -> review & record -> fu docs stays already_reviewed.
+	runGit(t, repo, "checkout", "v4")
+	runGit(t, repo, "checkout", "-b", "feat/ortho")
+	writeFile(t, repo, "pkg/client/client.go", "package client\nfunc C() int { return 2 }\n")
+	for i := 0; i < 25; i++ {
+		writeFile(t, repo, fmt.Sprintf("pkg/billing/b%02d.go", i), fmt.Sprintf("package billing\nfunc B%02d() int { return %d }\n", i, 100+i))
+	}
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: 26 files")
+
+	opts = probeAndOpts(t, repo, "feat-ortho", review.CandidateWorktree)
+	rep1, _, err := review.Run(context.Background(), opts)
+	if err != nil || rep1.ChangedCount != 26 {
+		t.Fatalf("initial pack failed: count=%d err=%v", rep1.ChangedCount, err)
+	}
+	if _, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest}); err != nil {
+		t.Fatalf("initial record failed: %v", err)
+	}
+
+	// fu modifies ordinary docs/ -> already_reviewed!
+	writeFile(t, repo, "docs/system/client.md", "# Updated doc\n")
+	opts = probeAndOpts(t, repo, "feat-ortho", review.CandidateWorktree)
+	repDoc, hintDoc, err := review.Run(context.Background(), opts)
+	if err != nil || repDoc.Action != "already_reviewed" || !repDoc.PassGate || hintDoc != nil {
+		t.Fatalf("docs update should stay already_reviewed: rep=%+v hint=%+v err=%v", repDoc, hintDoc, err)
+	}
+
+	// 3) Upstream v4 modifies pkg/client/client.go (conflict -> --ours) AND pkg/sdk/contract.yaml (upstream contract)
+	// plus an unrelated file pkg/sdk/sdk.go; merge v4 with --ours on client.go!
+	runGit(t, repo, "checkout", "v4")
+	writeFile(t, repo, "pkg/client/client.go", "package client\nfunc C() int { return 999 }\n")
+	writeFile(t, repo, "pkg/sdk/contract.yaml", "version: 2\n")
+	writeFile(t, repo, "pkg/sdk/sdk.go", "package sdk\nfunc V() int { return 2 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: upstream conflict and sdk contract")
+
+	runGit(t, repo, "checkout", "feat/ortho")
+	// Perform merge allowing conflict, then resolve with --ours on pkg/client/client.go.
+	mergeCmd := exec.Command("git", "merge", "--no-ff", "v4")
+	mergeCmd.Dir = repo
+	mergeCmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	_ = mergeCmd.Run() // expected exit 1 due to conflict on pkg/client/client.go
+	runGit(t, repo, "checkout", "--ours", "pkg/client/client.go")
+	runGit(t, repo, "add", "pkg/client/client.go")
+	runGit(t, repo, "commit", "-m", "chore: merge v4 keeping ours on client.go")
+
+	opts = probeAndOpts(t, repo, "feat-ortho", review.CandidateWorktree)
+	repMerge, _, err := review.Run(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("post-merge pack failed: %v", err)
+	}
+	if repMerge.Action != "review_required" || repMerge.ChangedCount != 1 || repMerge.Changed[0].Path != "pkg/client/client.go" || repMerge.Changed[0].Reason != "base_blob_changed" {
+		t.Fatalf("expected only client.go base_blob_changed, got changed=%+v ref=%+v unchanged=%d", repMerge.Changed, repMerge.Reference, repMerge.UnchangedCount)
+	}
+	if repMerge.UnchangedCount != 25 || len(repMerge.Groups) != 1 {
+		t.Errorf("expected 25 billing unchanged and 1 group, got unchanged=%d groups=%d", repMerge.UnchangedCount, len(repMerge.Groups))
+	}
+	if _, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: repMerge.CodeDigest}); err != nil {
+		t.Fatalf("record after merge failed: %v", err)
+	}
+
+	// 4) Local review_rules (pkg/billing/rules.md) change triggers only billing subset;
+	// global review_rules (docs/review/rules.md) triggers all P_our; deleting rule triggers tombstone.
+	writeFile(t, repo, "pkg/billing/rules.md", "# Billing Rules v2\n")
+	opts = probeAndOpts(t, repo, "feat-ortho", review.CandidateWorktree)
+	repLocalRule, _, err := review.Run(context.Background(), opts)
+	if err != nil || repLocalRule.Action != "review_required" || len(repLocalRule.ReviewRuleDiffs) == 0 {
+		t.Fatalf("local review_rules should trigger billing subset: rep=%+v err=%v", repLocalRule, err)
+	}
+	for _, ch := range repLocalRule.Changed {
+		if ch.Path == "pkg/client/client.go" {
+			t.Errorf("local billing rule should not trigger client.go re-review")
+		}
+	}
+
+	// Restore local rule and modify global rule -> triggers all 26.
+	runGit(t, repo, "checkout", "--", "pkg/billing/rules.md")
+	writeFile(t, repo, "docs/review/rules.md", "# Global Review Rules v2\n")
+	opts = probeAndOpts(t, repo, "feat-ortho", review.CandidateWorktree)
+	repGlobalRule, _, err := review.Run(context.Background(), opts)
+	if err != nil || repGlobalRule.ChangedCount != 26 || len(repGlobalRule.ReviewRuleDiffs) != 1 {
+		t.Fatalf("global review_rules should trigger all 26 files: count=%d ruleDiffs=%d err=%v", repGlobalRule.ChangedCount, len(repGlobalRule.ReviewRuleDiffs), err)
+	}
+
+	// 5) CandidateHead must remain 100% isolated from dirty W config & dirty W review_rules!
+	optsHead := probeAndOpts(t, repo, "feat-ortho", review.CandidateHead)
+	repHead, _, err := review.Run(context.Background(), optsHead)
+	if err != nil || repHead.Action != "already_reviewed" {
+		t.Fatalf("CandidateHead must ignore dirty W review_rules and remain already_reviewed: rep=%+v err=%v", repHead, err)
+	}
+}
+
+func TestGitCRDirtySnapshotAndReworkMatrix(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+	writeFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg/app\n")
+	writeFile(t, repo, "pkg/app/a.go", "package app\nfunc A() int { return 1 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: base")
+
+	runGit(t, repo, "checkout", "-b", "feat/rework")
+	// Round 1 dirty modification -> writes cr-snapshot/<oid1> and record.
+	writeFile(t, repo, "pkg/app/a.go", "package app\nfunc A() int { return 2 }\n")
+	opts := probeAndOpts(t, repo, "feat-rework", review.CandidateWorktree)
+	rep1, _, err := review.Run(context.Background(), opts)
+	if err != nil || rep1.ChangedCount != 1 {
+		t.Fatalf("round 1 pack failed: %+v %v", rep1, err)
+	}
+	if _, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest}); err != nil {
+		t.Fatalf("round 1 record failed: %v", err)
+	}
+
+	// Round 2 dirty modification -> must produce incremental_diff from cr-snapshot!
+	writeFile(t, repo, "pkg/app/a.go", "package app\nfunc A() int { return 3 }\n")
+	opts = probeAndOpts(t, repo, "feat-rework", review.CandidateWorktree)
+	rep2, _, err := review.Run(context.Background(), opts)
+	if err != nil || rep2.ChangedCount != 1 {
+		t.Fatalf("round 2 pack failed: %+v %v", rep2, err)
+	}
+	if !strings.Contains(rep2.Changed[0].IncrementalDiff, "-func A() int { return 2 }") || !strings.Contains(rep2.Changed[0].IncrementalDiff, "+func A() int { return 3 }") {
+		t.Errorf("expected round 2 incremental_diff from cr-snapshot, got %q", rep2.Changed[0].IncrementalDiff)
+	}
+
+	// C-CR3: corrupt <slug>.json and delete cr-snapshot -> Record(D2) rebuilds cleanly without error!
+	_, storePath, _ := store.StatSlug(opts.Repo.CommonDir, "feat-rework")
+	if err := os.WriteFile(storePath, []byte("{corrupted json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(filepath.Join(opts.Repo.CommonDir, "mdf", "deliveries", "feat-rework", "cr-snapshot"))
+	recRebuilt, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest})
+	if err != nil || !recRebuilt.PassGate || !recRebuilt.Recorded {
+		t.Fatalf("C-CR3 corrupted state recovery failed: rep=%+v err=%v", recRebuilt, err)
+	}
+
+	// C-CR4: commit + commit --amend (tree identical) -> already_reviewed + CheckGate passes!
+	runGit(t, repo, "add", "pkg/app/a.go")
+	runGit(t, repo, "commit", "-m", "feat: commit v3")
+	runGit(t, repo, "commit", "--amend", "-m", "feat: amended commit message")
+	opts = probeAndOpts(t, repo, "feat-rework", review.CandidateWorktree)
+	repAmend, _, err := review.Run(context.Background(), opts)
+	if err != nil || repAmend.Action != "already_reviewed" || !repAmend.PassGate {
+		t.Fatalf("C-CR4 amend should stay already_reviewed: rep=%+v err=%v", repAmend, err)
+	}
+	if _, _, err := review.CheckGate(context.Background(), opts); err != nil {
+		t.Fatalf("C-CR4 CheckGate after amend failed: %v", err)
+	}
+
+	// Concurrency smoke for -race: parallel Run + Record on same delivery slug.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = review.Run(context.Background(), opts)
+			_, _, _ = review.CheckGate(context.Background(), opts)
+		}()
+	}
+	wg.Wait()
+}
+
+func TestGitCRSubmoduleDirtyC5(t *testing.T) {
+	t.Parallel()
+	subSrc := testutil.InitTempGitRepo(t)
+	writeFile(t, subSrc, "sub.txt", "v1\n")
+	runGit(t, subSrc, "add", "sub.txt")
+	runGit(t, subSrc, "commit", "-m", "init sub")
+
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+	runGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subSrc, "vendor/sub")
+	runGit(t, repo, "commit", "-m", "add submodule")
+
+	runGit(t, repo, "checkout", "-b", "feat/sub")
+	// Make submodule dirty inside working tree.
+	writeFile(t, filepath.Join(repo, "vendor", "sub"), "sub.txt", "dirty\n")
+
+	opts := probeAndOpts(t, repo, "feat-sub", review.CandidateWorktree)
+	rep, _, err := review.Run(context.Background(), opts)
+	if err != nil || !rep.SubmoduleDirty || rep.PassGate {
+		t.Fatalf("C-CR5 dirty submodule pack unexpected: rep=%+v err=%v", rep, err)
+	}
+
+	// Record P2 finding: saved, last_reviewed NOT written, returns ERR_REVIEW_BLOCKED.
+	p2 := review.Finding{ID: "F-1", Status: review.FindingOpen, Severity: review.SeverityP2, Path: "vendor/sub", Summary: "dirty"}
+	recRep, _, recErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep.CodeDigest, Findings: []review.Finding{p2}})
+	testutil.AssertErrCode(t, recErr, review.ErrReviewBlocked)
+	if !recRep.Recorded || recRep.Reason != "submodule_dirty" {
+		t.Fatalf("C-CR5 record unexpected: %+v", recRep)
+	}
+
+	// Clean submodule -> now EmptyScope -> CheckGate passes!
+	runGit(t, filepath.Join(repo, "vendor", "sub"), "checkout", "--", "sub.txt")
+	optsClean := probeAndOpts(t, repo, "feat-sub", review.CandidateWorktree)
+	chkRep, _, err := review.CheckGate(context.Background(), optsClean)
+	if err != nil || !chkRep.PassGate {
+		t.Fatalf("C-CR5 clean submodule should pass: rep=%+v err=%v", chkRep, err)
+	}
+}
+
+func TestGitCRCallCountConstantScale(t *testing.T) {
+	runCount := func(dirs, filesPerDir int) int {
+		repoDir := filepath.Join(t.TempDir(), fmt.Sprintf("synth-%dx%d", dirs, filesPerDir))
+		testutil.BuildSynthRepo(t, repoDir, dirs, filesPerDir)
+		// Dirty one existing file in tracked dir pkg/m001 so hash-object + cat-file both run.
+		writeFile(t, repoDir, "pkg/m001/f001.go", "package m001\nfunc F001() int { return 777 }\n")
+		counter := testutil.NewGitCallCounter(t)
+		var calls []string
+		counter.WithPATH(t, func() {
+			opts := probeAndOpts(t, repoDir, "feat-synth", review.CandidateWorktree)
+			opts.ReadOnly = true
+			rep, _, err := review.Run(context.Background(), opts)
+			if err != nil || rep.ChangedCount != 2 {
+				t.Fatalf("Run(%dx%d) failed: count=%d err=%v", dirs, filesPerDir, rep.ChangedCount, err)
+			}
+			calls = counter.ReadAndReset()
+		})
+		return len(calls)
+	}
+
+	c100 := runCount(10, 10)
+	c1000 := runCount(20, 50)
+	if c100 != c1000 || c100 > 6 {
+		t.Fatalf("git calls not constant O(1) <= 6: 100-files=%d 1000-files=%d", c100, c1000)
+	}
+}

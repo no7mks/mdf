@@ -1,0 +1,572 @@
+package review
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"sort"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/scope"
+)
+
+const digestDomainV1 = "mdf.review.v1"
+
+// ReferenceFile represents a zero-net-delta P_our file surfaced as read-only context
+// because of upstream contract, local contract, or module dependency interaction.
+type ReferenceFile struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+	Module string `json:"module,omitempty"`
+}
+
+// RuleDelta captures a changed review_rules entry between S_0 and the current candidate.
+type RuleDelta struct {
+	Path     string
+	BaseMode string
+	BaseOID  string
+	CandMode string
+	CandOID  string
+}
+
+type classifiedEntry struct {
+	Entry  scope.CodeReviewEntry
+	Reason string
+	Module string
+}
+
+type classificationResult struct {
+	Changed                  []classifiedEntry
+	Reference                []ReferenceFile
+	UnchangedCount           int
+	ChangedRuleDiffs         []RuleDelta
+	UpstreamChangedContracts []string
+}
+
+func (c classificationResult) ChangedPaths() []string {
+	out := make([]string, 0, len(c.Changed))
+	for _, ch := range c.Changed {
+		out = append(out, ch.Entry.Path)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ComputeCodeDigest computes the deterministic SHA-256 code_digest ("sha256:<64-hex>")
+// over P_our dual-end tuples, relevant BaseContracts, and effective ReviewRules
+// (with explicit MISSING tombstones for unmatched rule prefixes). HEAD commit SHA is excluded.
+func ComputeCodeDigest(
+	changed []scope.CodeReviewEntry,
+	baseContracts []scope.TreeRef,
+	rulePrefixes []string,
+	reviewRules []scope.TreeRef,
+) string {
+	h := sha256.New()
+	writeLP := func(s string) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeBool := func(b bool) {
+		if b {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+
+	writeLP(digestDomainV1)
+
+	sortedChanged := append([]scope.CodeReviewEntry(nil), changed...)
+	sort.Slice(sortedChanged, func(i, j int) bool { return sortedChanged[i].Path < sortedChanged[j].Path })
+	writeLP("P_OUR")
+	for _, e := range sortedChanged {
+		writeLP(e.Path)
+		writeLP(e.BaseMode)
+		writeLP(e.BaseOID)
+		writeLP(e.CandMode)
+		writeLP(e.CandOID)
+		writeBool(e.SubmoduleDirty)
+	}
+
+	sortedContracts := append([]scope.TreeRef(nil), baseContracts...)
+	sort.Slice(sortedContracts, func(i, j int) bool { return sortedContracts[i].Path < sortedContracts[j].Path })
+	writeLP("BASE_CONTRACTS")
+	for _, c := range sortedContracts {
+		writeLP(c.Path)
+		writeLP(c.Mode)
+		writeLP(c.OID)
+	}
+
+	sortedPrefixes := sortedUniqueStrings(rulePrefixes)
+	sortedRules := append([]scope.TreeRef(nil), reviewRules...)
+	sort.Slice(sortedRules, func(i, j int) bool { return sortedRules[i].Path < sortedRules[j].Path })
+	writeLP("REVIEW_RULES")
+	for _, pref := range sortedPrefixes {
+		writeLP("PREFIX:" + pref)
+		matched := false
+		for _, r := range sortedRules {
+			if scope.PathMatchesPrefix(r.Path, pref) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			writeLP("MISSING")
+		}
+	}
+	for _, r := range sortedRules {
+		writeLP(r.Path)
+		writeLP(r.Mode)
+		writeLP(r.OID)
+	}
+
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// pruneRelevantBaseContracts filters BaseContracts to global unowned contracts plus
+// module contracts owned by M_interact = M_our ∪ forwardClosure(M_our) ∪ reverseClosure(M_our).
+// If any non-contract P_our path is unowned by any module (e.g. root go.mod/Makefile), all
+// BaseContracts are conservatively retained.
+func pruneRelevantBaseContracts(
+	changed []scope.CodeReviewEntry,
+	baseContracts []scope.TreeRef,
+	candCfg, baseCfg config.RepoConfig,
+) []scope.TreeRef {
+	if len(baseContracts) == 0 {
+		return nil
+	}
+	allContractPrefixes := append(append([]string(nil), candCfg.Contracts...), baseCfg.Contracts...)
+	mOur := make(map[string]struct{})
+	hasUnownedNonContract := false
+	for _, e := range changed {
+		mods := matchModulesByPath(e.Path, candCfg.Modules)
+		if len(mods) == 0 {
+			if !scope.MatchesAnyPrefix(e.Path, allContractPrefixes) {
+				hasUnownedNonContract = true
+			}
+			continue
+		}
+		for _, m := range mods {
+			mOur[m] = struct{}{}
+		}
+	}
+
+	sortedBase := append([]scope.TreeRef(nil), baseContracts...)
+	sort.Slice(sortedBase, func(i, j int) bool { return sortedBase[i].Path < sortedBase[j].Path })
+	if hasUnownedNonContract {
+		return sortedBase
+	}
+
+	seeds := sortedMapKeys(mOur)
+	mInteract := make(map[string]struct{}, len(seeds))
+	for _, m := range seeds {
+		mInteract[m] = struct{}{}
+	}
+	for _, m := range forwardClosure(seeds, candCfg.Modules) {
+		mInteract[m] = struct{}{}
+	}
+	for _, m := range reverseClosure(seeds, candCfg.Modules) {
+		mInteract[m] = struct{}{}
+	}
+
+	out := make([]scope.TreeRef, 0, len(sortedBase))
+	for _, c := range sortedBase {
+		owned := matchModulesByPath(c.Path, candCfg.Modules)
+		if len(owned) == 0 {
+			out = append(out, c)
+			continue
+		}
+		for _, m := range owned {
+			if _, ok := mInteract[m]; ok {
+				out = append(out, c)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// classifyIncremental performs orthogonal 3-way classification (changed D / reference R / unchanged)
+// relative to the last reviewed snapshot S_0.
+func classifyIncremental(
+	entries []scope.CodeReviewEntry,
+	relContracts []scope.TreeRef,
+	candCfg config.RepoConfig,
+	curRules []scope.TreeRef,
+	prevSnap *ReviewedSnapshot,
+	findings []Finding,
+) classificationResult {
+	sortedEntries := append([]scope.CodeReviewEntry(nil), entries...)
+	sort.Slice(sortedEntries, func(i, j int) bool { return sortedEntries[i].Path < sortedEntries[j].Path })
+
+	if prevSnap == nil {
+		changed := make([]classifiedEntry, 0, len(sortedEntries))
+		for _, e := range sortedEntries {
+			reason := "initial_or_full"
+			if e.SubmoduleDirty {
+				reason = "submodule_dirty"
+			}
+			changed = append(changed, classifiedEntry{
+				Entry:  e,
+				Reason: reason,
+				Module: primaryModuleForPath(e.Path, candCfg.Modules),
+			})
+		}
+		return classificationResult{Changed: changed}
+	}
+
+	prevEntries := make(map[string]scope.CodeReviewEntry, len(prevSnap.Entries))
+	for _, pe := range prevSnap.Entries {
+		prevEntries[pe.Path] = pe
+	}
+
+	openPaths := make(map[string]struct{})
+	for _, f := range findings {
+		if f.Status == FindingOpen && f.Path != "" {
+			openPaths[f.Path] = struct{}{}
+		}
+	}
+
+	// Detect review_rules changes (content deltas + prefix list changes).
+	globalRuleChanged, localRuleMods, ruleDiffs := diffReviewRules(prevSnap.RulePrefixes, prevSnap.ReviewRules, candCfg.ReviewRules, curRules, candCfg.Modules)
+
+	// Detect upstream BaseContracts changes.
+	globalUpstreamChanged, upstreamAffectedMods, upstreamChangedPaths := diffBaseContracts(prevSnap.BaseContracts, relContracts, candCfg.Modules)
+
+	// Pass 1: identify changed (D).
+	var changed []classifiedEntry
+	var remaining []scope.CodeReviewEntry
+	dMods := make(map[string]struct{})
+	dContractAffected := make(map[string]struct{})
+	globalChangedContract := false
+
+	for _, e := range sortedEntries {
+		reason := ""
+		prev, existed := prevEntries[e.Path]
+		switch {
+		case e.SubmoduleDirty:
+			reason = "submodule_dirty"
+		case !existed || e.CandMode != prev.CandMode || e.CandOID != prev.CandOID:
+			reason = "cand_blob_changed"
+		case e.BaseMode != prev.BaseMode || e.BaseOID != prev.BaseOID:
+			reason = "base_blob_changed"
+		case hasKey(openPaths, e.Path):
+			reason = "open_finding"
+		case globalRuleChanged || intersectsModules(matchModulesByPath(e.Path, candCfg.Modules), localRuleMods):
+			reason = "review_rules_changed"
+		}
+		if reason != "" {
+			mods := matchModulesByPath(e.Path, candCfg.Modules)
+			for _, m := range mods {
+				dMods[m] = struct{}{}
+			}
+			if scope.MatchesAnyPrefix(e.Path, candCfg.Contracts) {
+				if len(mods) == 0 {
+					globalChangedContract = true
+				} else {
+					for _, m := range mods {
+						dContractAffected[m] = struct{}{}
+					}
+					for _, m := range reverseClosure(mods, candCfg.Modules) {
+						dContractAffected[m] = struct{}{}
+					}
+				}
+			}
+			changed = append(changed, classifiedEntry{
+				Entry:  e,
+				Reason: reason,
+				Module: primaryModuleForPath(e.Path, candCfg.Modules),
+			})
+		} else {
+			remaining = append(remaining, e)
+		}
+	}
+
+	// Direct forward & reverse dependency neighbors of changed modules.
+	directInteract := directNeighborModules(dMods, candCfg.Modules)
+
+	// Pass 2: split remaining into reference (R) vs unchanged.
+	var refs []ReferenceFile
+	unchangedCount := 0
+	for _, e := range remaining {
+		mods := matchModulesByPath(e.Path, candCfg.Modules)
+		refReason := ""
+		switch {
+		case globalUpstreamChanged || intersectsModules(mods, upstreamAffectedMods):
+			refReason = "upstream_contract_changed"
+		case globalChangedContract || intersectsModules(mods, dContractAffected):
+			refReason = "contract_changed"
+		case intersectsModules(mods, directInteract):
+			refReason = "module_interaction"
+		}
+		if refReason != "" {
+			refs = append(refs, ReferenceFile{
+				Path:   e.Path,
+				Reason: refReason,
+				Module: primaryModuleForPath(e.Path, candCfg.Modules),
+			})
+		} else {
+			unchangedCount++
+		}
+	}
+
+	return classificationResult{
+		Changed:                  changed,
+		Reference:                refs,
+		UnchangedCount:           unchangedCount,
+		ChangedRuleDiffs:         ruleDiffs,
+		UpstreamChangedContracts: upstreamChangedPaths,
+	}
+}
+
+func diffReviewRules(
+	prevPrefixes []string,
+	prevRules []scope.TreeRef,
+	curPrefixes []string,
+	curRules []scope.TreeRef,
+	mods map[string]config.ModuleConfig,
+) (globalChanged bool, localMods map[string]struct{}, deltas []RuleDelta) {
+	localMods = make(map[string]struct{})
+	prevMap := make(map[string]scope.TreeRef, len(prevRules))
+	for _, r := range prevRules {
+		prevMap[r.Path] = r
+	}
+	curMap := make(map[string]scope.TreeRef, len(curRules))
+	for _, r := range curRules {
+		curMap[r.Path] = r
+	}
+
+	allPaths := make(map[string]struct{}, len(prevMap)+len(curMap))
+	for p := range prevMap {
+		allPaths[p] = struct{}{}
+	}
+	for p := range curMap {
+		allPaths[p] = struct{}{}
+	}
+	for _, p := range sortedMapKeys(allPaths) {
+		pr, pOK := prevMap[p]
+		cr, cOK := curMap[p]
+		if pOK && cOK && pr.Mode == cr.Mode && pr.OID == cr.OID {
+			continue
+		}
+		deltas = append(deltas, RuleDelta{
+			Path:     p,
+			BaseMode: pr.Mode,
+			BaseOID:  pr.OID,
+			CandMode: cr.Mode,
+			CandOID:  cr.OID,
+		})
+		owned := matchModulesByPath(p, mods)
+		if len(owned) == 0 {
+			globalChanged = true
+		} else {
+			for _, m := range owned {
+				localMods[m] = struct{}{}
+			}
+		}
+	}
+
+	// Prefix list changes (e.g., adding/removing an unmatched rule prefix).
+	prevPrefSet := toStringSet(prevPrefixes)
+	curPrefSet := toStringSet(curPrefixes)
+	for pref := range prevPrefSet {
+		if _, ok := curPrefSet[pref]; !ok {
+			owned := matchModulesByPath(pref, mods)
+			if len(owned) == 0 {
+				globalChanged = true
+			} else {
+				for _, m := range owned {
+					localMods[m] = struct{}{}
+				}
+			}
+		}
+	}
+	for pref := range curPrefSet {
+		if _, ok := prevPrefSet[pref]; !ok {
+			owned := matchModulesByPath(pref, mods)
+			if len(owned) == 0 {
+				globalChanged = true
+			} else {
+				for _, m := range owned {
+					localMods[m] = struct{}{}
+				}
+			}
+		}
+	}
+	return globalChanged, localMods, deltas
+}
+
+func diffBaseContracts(
+	prevContracts, curContracts []scope.TreeRef,
+	mods map[string]config.ModuleConfig,
+) (globalChanged bool, affectedMods map[string]struct{}, changedPaths []string) {
+	affectedMods = make(map[string]struct{})
+	prevMap := make(map[string]scope.TreeRef, len(prevContracts))
+	for _, c := range prevContracts {
+		prevMap[c.Path] = c
+	}
+	curMap := make(map[string]scope.TreeRef, len(curContracts))
+	for _, c := range curContracts {
+		curMap[c.Path] = c
+	}
+
+	all := make(map[string]struct{}, len(prevMap)+len(curMap))
+	for p := range prevMap {
+		all[p] = struct{}{}
+	}
+	for p := range curMap {
+		all[p] = struct{}{}
+	}
+	for _, p := range sortedMapKeys(all) {
+		pc, pOK := prevMap[p]
+		cc, cOK := curMap[p]
+		if pOK && cOK && pc.Mode == cc.Mode && pc.OID == cc.OID {
+			continue
+		}
+		changedPaths = append(changedPaths, p)
+		owned := matchModulesByPath(p, mods)
+		if len(owned) == 0 {
+			globalChanged = true
+		} else {
+			for _, m := range owned {
+				affectedMods[m] = struct{}{}
+			}
+			for _, m := range reverseClosure(owned, mods) {
+				affectedMods[m] = struct{}{}
+			}
+		}
+	}
+	return globalChanged, affectedMods, changedPaths
+}
+
+func matchModulesByPath(p string, mods map[string]config.ModuleConfig) []string {
+	var out []string
+	for name, mod := range mods {
+		if scope.PathMatchesPrefix(p, mod.Path) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func primaryModuleForPath(p string, mods map[string]config.ModuleConfig) string {
+	matched := matchModulesByPath(p, mods)
+	if len(matched) == 0 {
+		return "_unowned"
+	}
+	// Prefer deepest matching path prefix, then lexicographical name.
+	best := matched[0]
+	bestLen := len(mods[best].Path)
+	for _, name := range matched[1:] {
+		if l := len(mods[name].Path); l > bestLen {
+			best = name
+			bestLen = l
+		}
+	}
+	return best
+}
+
+func forwardClosure(seeds []string, mods map[string]config.ModuleConfig) []string {
+	return traverseMods(seeds, mods, func(m string) []string { return mods[m].DependsOn })
+}
+
+func reverseClosure(seeds []string, mods map[string]config.ModuleConfig) []string {
+	rev := make(map[string][]string, len(mods))
+	for name, mod := range mods {
+		for _, dep := range mod.DependsOn {
+			rev[dep] = append(rev[dep], name)
+		}
+	}
+	return traverseMods(seeds, mods, func(m string) []string { return rev[m] })
+}
+
+func traverseMods(seeds []string, mods map[string]config.ModuleConfig, next func(string) []string) []string {
+	if len(seeds) == 0 {
+		return nil
+	}
+	visited := make(map[string]struct{}, len(seeds))
+	queue := make([]string, 0, len(seeds))
+	enqueue := func(m string) {
+		if _, ok := mods[m]; !ok {
+			return
+		}
+		if _, seen := visited[m]; !seen {
+			visited[m] = struct{}{}
+			queue = append(queue, m)
+		}
+	}
+	for _, s := range seeds {
+		enqueue(s)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, nb := range next(cur) {
+			enqueue(nb)
+		}
+	}
+	return sortedMapKeys(visited)
+}
+
+func directNeighborModules(dMods map[string]struct{}, mods map[string]config.ModuleConfig) map[string]struct{} {
+	out := make(map[string]struct{}, len(dMods)*2)
+	for m := range dMods {
+		out[m] = struct{}{}
+		for _, dep := range mods[m].DependsOn {
+			out[dep] = struct{}{}
+		}
+	}
+	for name, mod := range mods {
+		for _, dep := range mod.DependsOn {
+			if _, ok := dMods[dep]; ok {
+				out[name] = struct{}{}
+				break
+			}
+		}
+	}
+	return out
+}
+
+func intersectsModules(list []string, set map[string]struct{}) bool {
+	for _, m := range list {
+		if _, ok := set[m]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKey(set map[string]struct{}, k string) bool {
+	_, ok := set[k]
+	return ok
+}
+
+func toStringSet(items []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		m[it] = struct{}{}
+	}
+	return m
+}
+
+func sortedMapKeys(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedUniqueStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	return sortedMapKeys(toStringSet(items))
+}
