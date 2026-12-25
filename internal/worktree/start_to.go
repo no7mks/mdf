@@ -26,6 +26,26 @@ type DeliveryMeta struct {
 	CreatedByMDF bool   `json:"created_by_mdf"`
 }
 
+const worktreeOwnershipFile = "mdf-worktree.json"
+
+type worktreeOwnership struct {
+	Slug         string `json:"slug"`
+	Branch       string `json:"branch"`
+	WorktreePath string `json:"worktree_path"`
+	CreatedByMDF bool   `json:"created_by_mdf"`
+}
+
+func writeWorktreeOwnership(gitDir string, own worktreeOwnership) error {
+	payload, err := json.Marshal(own)
+	if err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "marshal worktree ownership", err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, worktreeOwnershipFile), append(payload, '\n'), 0o644); err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "write worktree ownership", err)
+	}
+	return nil
+}
+
 // StartOptions configures `mdf start <branch> [--from <ref>] [--issue <ref>]`.
 type StartOptions struct {
 	WorkDir  string
@@ -223,6 +243,14 @@ func Start(opts StartOptions) (StartResult, error) {
 		WorktreePath: wtPath,
 		IssueRef:     strings.TrimSpace(opts.IssueRef),
 		CreatedByMDF: true,
+	}
+	if err := writeWorktreeOwnership(newRepo.GitDir, worktreeOwnership{
+		Slug:         slug,
+		Branch:       opts.Branch,
+		WorktreePath: wtPath,
+		CreatedByMDF: true,
+	}); err != nil {
+		return StartResult{}, err
 	}
 	rebuilt, err := st.UpdateSection("worktree", func(json.RawMessage, bool) (json.RawMessage, error) {
 		return json.Marshal(meta)

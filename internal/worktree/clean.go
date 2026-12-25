@@ -171,6 +171,9 @@ func validateWorktreeForClean(opts CleanOptions, requireCallerOutside bool) (val
 	if target != expectedPath {
 		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree path %q does not match expected sibling path %q", target, expectedPath))
 	}
+	if err := verifyWorktreeOwnership(wtRepo.GitDir, topo.CommonDir, slug, wt.Branch, target); err != nil {
+		return validatedCleanTarget{}, err
+	}
 
 	st, err := store.Open(topo.CommonDir, slug)
 	if err != nil {
@@ -181,7 +184,7 @@ func validateWorktreeForClean(opts CleanOptions, requireCallerOutside bool) (val
 	} else if secExists && !corrupted {
 		var meta DeliveryMeta
 		if json.Unmarshal(rawSec, &meta) == nil {
-			if !meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != wt.Branch) {
+			if !meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != wt.Branch) || (meta.WorktreePath != "" && CanonicalPath(meta.WorktreePath) != target) {
 				return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for worktree %q", target))
 			}
 		}
@@ -236,6 +239,31 @@ func validateWorktreeForClean(opts CleanOptions, requireCallerOutside bool) (val
 		target: target,
 		wt:     wt,
 	}, nil
+}
+
+func verifyWorktreeOwnership(gitDir, commonDir, slug, branch, target string) error {
+	canonGitDir := CanonicalPath(gitDir)
+	if canonGitDir == "" || canonGitDir == CanonicalPath(commonDir) {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree %q has no dedicated linked gitdir ownership", target))
+	}
+	p := filepath.Join(canonGitDir, worktreeOwnershipFile)
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree %q lacks MDF delivery creation ownership; refusing automatic cleanup", target))
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot read MDF worktree ownership for %q", target))
+	}
+	var own worktreeOwnership
+	if err := json.Unmarshal(raw, &own); err != nil ||
+		!own.CreatedByMDF ||
+		own.Slug != slug ||
+		own.Branch != branch ||
+		CanonicalPath(own.WorktreePath) != target {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree %q MDF delivery ownership does not match branch %q", target, branch))
+	}
+	return nil
 }
 
 func isWithinDir(base, candidate string) bool {
