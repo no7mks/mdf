@@ -387,6 +387,30 @@ func TestPrepareHintsUnit(t *testing.T) {
 	_, err = CleanWorktree(CleanOptions{WorktreePath: "/tmp/x", RequireMergedInto: "-inject"})
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 
+	// verifyWorktreeOwnership unit edges: shared commonDir, missing, non-regular, invalid/mismatched JSON, valid.
+	ownDir := t.TempDir()
+	testutil.AssertErrCode(t, verifyWorktreeOwnership(ownDir, ownDir, "feat-x", "feat/x", "/wt"), errcode.ErrWorktreeProtected)
+	wtGitDir := filepath.Join(ownDir, "wt-git")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertErrCode(t, verifyWorktreeOwnership(wtGitDir, ownDir, "feat-x", "feat/x", "/wt"), errcode.ErrWorktreeProtected)
+	if err := os.Mkdir(filepath.Join(wtGitDir, worktreeOwnershipFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertErrCode(t, verifyWorktreeOwnership(wtGitDir, ownDir, "feat-x", "feat/x", "/wt"), errcode.ErrWorktreeProtected)
+	_ = os.Remove(filepath.Join(wtGitDir, worktreeOwnershipFile))
+	if err := writeWorktreeOwnership(wtGitDir, worktreeOwnership{Slug: "feat-x", Branch: "feat/other", WorktreePath: "/wt", CreatedByMDF: true}); err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertErrCode(t, verifyWorktreeOwnership(wtGitDir, ownDir, "feat-x", "feat/x", "/wt"), errcode.ErrWorktreeProtected)
+	if err := writeWorktreeOwnership(wtGitDir, worktreeOwnership{Slug: "feat-x", Branch: "feat/x", WorktreePath: "/wt", CreatedByMDF: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWorktreeOwnership(wtGitDir, ownDir, "feat-x", "feat/x", CanonicalPath("/wt")); err != nil {
+		t.Fatalf("expected valid worktree ownership, got %v", err)
+	}
+
 	// Runner error propagation & helper branch coverage (0ms, no subprocesses).
 	boom := errors.New("boom")
 

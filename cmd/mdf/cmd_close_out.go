@@ -358,7 +358,7 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		if callerInside {
 			out.Reason = "caller_inside_worktree"
 			out.SwitchToDir = baseDir
-			out.FollowupCommand = "mdf close-out --branch " + branch
+			out.FollowupCommand = buildCloseOutFollowupCommand(branch, parsed)
 		}
 		return writeEnvelopeJSON(ctx.Stdout, "close-out", out, nil)
 	}
@@ -390,7 +390,7 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 			StateRemoved:        false,
 			Reason:              "caller_inside_worktree",
 			SwitchToDir:         baseDir,
-			FollowupCommand:     "mdf close-out --branch " + branch,
+			FollowupCommand:     buildCloseOutFollowupCommand(branch, parsed),
 			Landing:             landing,
 		}, nil)
 	}
@@ -508,6 +508,39 @@ func pathIsWithinDir(base, candidate string) bool {
 		return false
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func buildCloseOutFollowupCommand(branch string, parsed closeOutArgs) string {
+	parts := []string{"mdf", "close-out", "--branch", quoteShellArg(branch)}
+	if parsed.prNumber > 0 {
+		parts = append(parts, "--pr", strconv.Itoa(parsed.prNumber))
+	}
+	if parsed.repoSlug != "" {
+		parts = append(parts, "--repo", quoteShellArg(parsed.repoSlug))
+	}
+	if parsed.keepRemoteBranch {
+		parts = append(parts, "--keep-remote-branch")
+	}
+	if parsed.keepLocalBranch {
+		parts = append(parts, "--keep-local-branch")
+	}
+	if parsed.dryRun {
+		parts = append(parts, "--dry-run")
+	}
+	return strings.Join(parts, " ")
+}
+
+func quoteShellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '/' || c == '+' || c == '-') {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
 }
 
 func removeDeliveryState(commonDir, slug string) bool {

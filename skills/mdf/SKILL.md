@@ -119,7 +119,8 @@ disable-model-invocation: true
 - **合入确证 vs 允许删除（`$mdf close-out`）**：
   - 正式 `CheckLanding` 每次 fresh `fetch` 刷新 `target_tip`：Merge/FF/手动合入按 `is-ancestor(local_head, target_tip)` 确证；Squash/Rebase 按同仓同目标 + `MERGED && head_sha==local_head && is-ancestor(merge_commit, target_tip)` 三条件确证；本地存在领先未推提交 `H2` 时报 `ERR_NOT_MERGED` 严禁删除。
   - 远端已合入即终局（`#42`）：即便删光 `<git-common-dir>/mdf/deliveries/*`，`$mdf close-out` **零次重跑** `verify`/`cr`/`fa`/`check`。
-  - 先做结构/同级路径/交付来源归属校验（`AuthorizeCleanup`，非 MDF 交付资产报 `ERR_WORKTREE_PROTECTED`）与只读 `CheckWorktreeClean`（树内含脏文件或 `.env*`/`*.key` 亦先报 `ERR_WORKTREE_UNCLEAN`）；若调用方位于待删树内，清理远端分支后保留脚下目录、本地分支与 `<slug>.json`，切至外部运行 `$mdf close-out --branch <br>` 继承 `TargetRef` 完成最终清理。
+  - 仅自动清理 `$mdf start` 所建且可确认归属的干净同级交付树（含脏文件或 `.env*`/`*.key` 先报 `ERR_WORKTREE_UNCLEAN`）。手工建树、`$mdf to` 建树、重建树或旧版无法确认归属的树会报 `ERR_WORKTREE_PROTECTED`：保留原树并告知用户，不擅自删树或强制清理；仅经用户确认并安全移除后可按原参数续办。
+  - 若在待删树内执行：传入 `--keep-remote-branch` 或 `--dry-run` 时不删远端（否则在 `pr` 模式下先清理远端分支），脚下目录、本地分支与交付状态均保留以继承原目标分支；转到指定的外部目录 `switch_to_dir` 后直接运行原 `followup_command`（已保留 `--branch`、`--pr`、`--repo`、`--keep-remote-branch`、`--keep-local-branch` 与 `--dry-run` 等原选项，不手拼丢参）。
 
 <!-- SLOT:4:END -->
 

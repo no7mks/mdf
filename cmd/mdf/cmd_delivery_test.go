@@ -591,6 +591,87 @@ modules:
 		if _, err := os.Stat(st7b.WorktreePath); !os.IsNotExist(err) {
 			t.Fatalf("P7b worktree should now be removed")
 		}
+
+		// P7c: Inside close-out preserves --keep-remote-branch, --keep-local-branch, --dry-run, and shell-quoted branch in followup_command.
+		stKeep, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/keep$ok", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stKeep.WorktreePath, "pkg/a/keep.go", "package a\nfunc Keep() int { return 11 }\n")
+		runGitDel(t, stKeep.WorktreePath, "add", ".")
+		runGitDel(t, stKeep.WorktreePath, "commit", "-m", "feat: keep flags")
+		runGitDel(t, stKeep.WorktreePath, "push", "origin", "feat/keep$ok")
+		runGitDel(t, other, "checkout", "v4")
+		runGitDel(t, other, "fetch", "origin")
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge keep$ok", "origin/feat/keep$ok")
+		runGitDel(t, other, "push", "origin", "v4")
+		runGitDel(t, repo, "fetch", "origin", "v4")
+
+		runFollowup := func(dir, cmdLine string) (string, string) {
+			t.Helper()
+			c := exec.Command("sh", "-c", cmdLine)
+			c.Dir = dir
+			c.Env = append(os.Environ(), "PATH="+filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+			c.Env = append(c.Env, env...)
+			var so, se bytes.Buffer
+			c.Stdout, c.Stderr = &so, &se
+			if err := c.Run(); err != nil {
+				t.Fatalf("exec followup %q failed: %v\nout=%s\nerr=%s", cmdLine, err, so.String(), se.String())
+			}
+			return so.String(), se.String()
+		}
+
+		var resp struct {
+			Data closeOutOutput `json:"data"`
+		}
+
+		// ① Inside --dry-run + keep flags -> literal followup via sh -c stays read-only and preserves tree & refs.
+		beforeDry := testutil.SnapshotDir(t, filepath.Dir(repo))
+		rc, out, errS = runCLIWithEnv(t, bin, stKeep.WorktreePath, env, "close-out", "--keep-remote-branch", "--keep-local-branch", "--dry-run")
+		if rc != 0 || errS != "" {
+			t.Fatalf("P7c inside dry-run close-out failed: %d %q %q", rc, out, errS)
+		}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatal(err)
+		}
+		wantDryCmd := "mdf close-out --branch 'feat/keep$ok' --keep-remote-branch --keep-local-branch --dry-run"
+		if resp.Data.FollowupCommand != wantDryCmd {
+			t.Fatalf("P7c dry-run followup_command = %q, want %q", resp.Data.FollowupCommand, wantDryCmd)
+		}
+		out, errS = runFollowup(resp.Data.SwitchToDir, resp.Data.FollowupCommand)
+		if errS != "" || !strings.Contains(out, `"dry_run": true`) {
+			t.Fatalf("P7c outside dry-run followup unexpected: %q %q", out, errS)
+		}
+		testutil.AssertRepoUnchanged(t, filepath.Dir(repo), beforeDry)
+
+		// ② Inside keep flags (non-dry-run) -> literal followup via sh -c removes ONLY worktree, keeping local & remote refs.
+		rc, out, errS = runCLIWithEnv(t, bin, stKeep.WorktreePath, env, "close-out", "--keep-remote-branch", "--keep-local-branch")
+		if rc != 0 || errS != "" {
+			t.Fatalf("P7c inside keep close-out failed: %d %q %q", rc, out, errS)
+		}
+		resp.Data = closeOutOutput{}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatal(err)
+		}
+		wantKeepCmd := "mdf close-out --branch 'feat/keep$ok' --keep-remote-branch --keep-local-branch"
+		if resp.Data.FollowupCommand != wantKeepCmd {
+			t.Fatalf("P7c keep followup_command = %q, want %q", resp.Data.FollowupCommand, wantKeepCmd)
+		}
+		out, errS = runFollowup(resp.Data.SwitchToDir, resp.Data.FollowupCommand)
+		if errS != "" || !strings.Contains(out, `"worktree_removed": true`) ||
+			!strings.Contains(out, `"local_branch_removed": false`) || !strings.Contains(out, `"remote_branch_removed": false`) {
+			t.Fatalf("P7c outside keep followup unexpected: %q %q", out, errS)
+		}
+		if _, err := os.Stat(stKeep.WorktreePath); !os.IsNotExist(err) {
+			t.Fatalf("P7c worktree should be removed")
+		}
+		if runGitDel(t, repo, "show-ref", "--verify", "refs/heads/feat/keep$ok") == "" ||
+			runGitDel(t, bare, "show-ref", "--verify", "refs/heads/feat/keep$ok") == "" {
+			t.Fatalf("P7c local and remote refs must both be preserved")
+		}
+		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
+			t.Fatalf("P7c bomb test_cmd MUST NOT execute on close-out!")
+		}
 	})
 
 	// P10 (N4) + P11: Single-stage !sudo skip (never skips subsequent stages, auto-invalidates on edit) + local --until & --yolo full flow.
@@ -856,6 +937,24 @@ func TestDeliveryNegativeMatrixN1ToN17(t *testing.T) {
 		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
 		testutil.AssertRepoUnchanged(t, base, beforeN15)
 
+		// N15b: Manual sibling worktree and `mdf to` worktree for backup/old MUST also return ERR_WORKTREE_PROTECTED with zero writes!
+		backupSibWT := filepath.Join(base, "repo-worktrees", "backup-old")
+		runGitDel(t, repo, "worktree", "add", backupSibWT, "backup/old")
+		beforeN15Manual := testutil.SnapshotDir(t, base)
+		rc, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "backup/old")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
+		testutil.AssertRepoUnchanged(t, base, beforeN15Manual)
+		runGitDel(t, repo, "worktree", "remove", backupSibWT)
+
+		if _, err := worktree.To(worktree.ToOptions{WorkDir: repo, Target: "backup/old"}); err != nil {
+			t.Fatal(err)
+		}
+		beforeN15To := testutil.SnapshotDir(t, base)
+		rc, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "backup/old")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
+		testutil.AssertRepoUnchanged(t, base, beforeN15To)
+		runGitDel(t, repo, "worktree", "remove", backupSibWT)
+
 		// N15 custom non-sibling worktree -> ERR_WORKTREE_PROTECTED!
 		customWT := filepath.Join(t.TempDir(), "custom-wt")
 		runGitDel(t, repo, "worktree", "add", "-b", "feat/custom", customWT, "v4")
@@ -929,6 +1028,33 @@ func TestDeliveryNegativeMatrixN1ToN17(t *testing.T) {
 		rc, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "feat/n-co")
 		if rc != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) {
 			t.Fatalf("N6/N8/N12/N15 recovery close-out failed: %d %q %q", rc, out, errS)
+		}
+
+		// N15c: Same-path native rebuild after mdf start must NOT inherit old authorization; paired recovery after user removes rebuilt tree succeeds.
+		stReb, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/n-reb", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stReb.WorktreePath, "r.txt", "r1\n")
+		runGitDel(t, stReb.WorktreePath, "add", ".")
+		runGitDel(t, stReb.WorktreePath, "commit", "-m", "feat: r1")
+		runGitDel(t, stReb.WorktreePath, "push", "origin", "feat/n-reb")
+		runGitDel(t, other, "fetch", "origin")
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge n-reb", "origin/feat/n-reb")
+		runGitDel(t, other, "push", "origin", "v4")
+		runGitDel(t, repo, "worktree", "remove", stReb.WorktreePath)
+		runGitDel(t, repo, "worktree", "add", stReb.WorktreePath, "feat/n-reb")
+
+		beforeReb := testutil.SnapshotDir(t, base)
+		rc, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "feat/n-reb")
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
+		testutil.AssertRepoUnchanged(t, base, beforeReb)
+
+		// Paired recovery: once user manually removes rebuilt tree, close-out finishes branch & state cleanup.
+		runGitDel(t, repo, "worktree", "remove", stReb.WorktreePath)
+		rc, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "feat/n-reb")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": false`) || !strings.Contains(out, `"local_branch_removed": true`) {
+			t.Fatalf("N15c recovery close-out failed: %d %q %q", rc, out, errS)
 		}
 	})
 
@@ -1233,6 +1359,12 @@ func TestDeliveryArgParsersUnit(t *testing.T) {
 	coValid, err := parseCloseOutArgs([]string{"--branch=feat/a", "--pr", "5", "--repo", "no7mks/mdf", "--keep-remote-branch", "--keep-local-branch", "--dry-run"})
 	if err != nil || coValid.branch != "feat/a" || coValid.prNumber != 5 || !coValid.keepRemoteBranch || !coValid.keepLocalBranch || !coValid.dryRun {
 		t.Fatalf("parseCloseOutArgs valid = %+v err=%v", coValid, err)
+	}
+	if got := buildCloseOutFollowupCommand("feat/a'b", coValid); got != "mdf close-out --branch 'feat/a'\\''b' --pr 5 --repo no7mks/mdf --keep-remote-branch --keep-local-branch --dry-run" {
+		t.Fatalf("buildCloseOutFollowupCommand = %q", got)
+	}
+	if got := quoteShellArg(""); got != "''" {
+		t.Fatalf("quoteShellArg empty = %q", got)
 	}
 	for _, bad := range [][]string{
 		{"pos"}, {"--branch"}, {"--branch", "-x"}, {"--branch", "a", "--branch=b"},

@@ -573,6 +573,46 @@ func TestGitCleanWorktreePairedNegatives(t *testing.T) {
 			t.Fatalf("expected CleanWorktree with pure disposable_ignored to succeed: %v", err)
 		}
 	})
+
+	// Paired ownership guard: manual sibling, mdf to, and same-path native rebuild must not authorize CleanWorktree.
+	t.Run("ownership guard blocks manual, to, and rebuilt worktrees with paired recovery", func(t *testing.T) {
+		runGitWT(t, repo, "branch", "backup/manual", "v4")
+		manualWT := filepath.Join(wsRoot, "proj-worktrees", "backup-manual")
+		runGitWT(t, repo, "worktree", "add", manualWT, "backup/manual")
+
+		runGitWT(t, repo, "branch", "backup/via-to", "v4")
+		toWT, err := worktree.To(worktree.ToOptions{WorkDir: repo, Target: "backup/via-to"})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stReb, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/rebuild"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runGitWT(t, repo, "worktree", "remove", stReb.WorktreePath)
+		runGitWT(t, repo, "worktree", "add", stReb.WorktreePath, "feat/rebuild")
+
+		before := testutil.SnapshotDir(t, wsRoot)
+		for _, p := range []string{manualWT, toWT.WorktreePath, stReb.WorktreePath} {
+			_, err := worktree.CleanWorktree(worktree.CleanOptions{WorktreePath: p, CallerDir: repo})
+			testutil.AssertErrCode(t, err, errcode.ErrWorktreeProtected)
+			testutil.AssertRepoUnchanged(t, wsRoot, before)
+		}
+
+		// Clean up non-MDF test trees; paired recovery: fresh Start cleans cleanly even after wiping delivery store.
+		for _, p := range []string{manualWT, toWT.WorktreePath, stReb.WorktreePath} {
+			runGitWT(t, repo, "worktree", "remove", p)
+		}
+		wtOwned, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/owned-ok"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(wtOwned.StorePath)
+		if res, err := worktree.CleanWorktree(worktree.CleanOptions{WorktreePath: wtOwned.WorktreePath, CallerDir: repo}); err != nil || !res.Removed {
+			t.Fatalf("expected owned Start worktree to clean after store wipe, got %+v err=%v", res, err)
+		}
+	})
 }
 
 func TestGitSquashTreeIdenticalAndNoRebaseOrPush(t *testing.T) {
