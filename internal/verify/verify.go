@@ -203,19 +203,40 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		}
 		return res, nil
 	}
+	coveredBy, uncovered := classifyTargetCoverage(targets, rc.candCfg.Modules, opts.CoverageMin, opts.HasCoverageMin)
+	uncoveredSet := make(map[string]struct{}, len(uncovered))
+	for _, name := range uncovered {
+		uncoveredSet[name] = struct{}{}
+	}
 	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
 	if err != nil {
 		return CacheCheckResult{}, err
 	}
 	levels := computeTopoLevels(rc.candCfg.Modules)
-	var (
-		modReps []ModuleReport
-		missing []string
-	)
+	modByName := make(map[string]ModuleReport, len(targets))
+	var missing []string
 	for _, name := range targets {
+		if _, isCovered := coveredBy[name]; isCovered {
+			continue
+		}
 		mod := rc.candCfg.Modules[name]
 		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
 		effMin := effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
+		if _, isUncov := uncoveredSet[name]; isUncov {
+			modByName[name] = ModuleReport{
+				Name:                 name,
+				Path:                 mod.Path,
+				Status:               "missing",
+				Level:                levels[name],
+				Parallel:             mod.Parallel,
+				InputDigest:          dig.Digest,
+				EffectiveCoverageMin: effMin,
+				CacheHit:             false,
+				CacheMissReason:      "no_runnable_verify_commands",
+			}
+			missing = append(missing, name)
+			continue
+		}
 		entry, exists := cache.Modules[name]
 		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache)
 		mr := ModuleReport{
@@ -237,15 +258,50 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			mr.Status = "missing"
 			missing = append(missing, name)
 		}
-		modReps = append(modReps, mr)
+		modByName[name] = mr
+	}
+	for _, name := range targets {
+		coverers, isCovered := coveredBy[name]
+		if !isCovered {
+			continue
+		}
+		mod := rc.candCfg.Modules[name]
+		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
+		allCoverersCached := true
+		for _, c := range coverers {
+			if !modByName[c].CacheHit {
+				allCoverersCached = false
+				break
+			}
+		}
+		mr := ModuleReport{
+			Name:        name,
+			Path:        mod.Path,
+			Level:       levels[name],
+			Parallel:    mod.Parallel,
+			InputDigest: dig.Digest,
+		}
+		if allCoverersCached {
+			mr.Status = "covered"
+			mr.Reason = "covered_by:" + strings.Join(coverers, ",")
+		} else {
+			mr.Status = "missing"
+			mr.CacheMissReason = "covering_module_uncached"
+		}
+		modByName[name] = mr
+	}
+	modReps := make([]ModuleReport, 0, len(targets))
+	for _, name := range targets {
+		modReps = append(modReps, modByName[name])
 	}
 	return CacheCheckResult{
-		Candidate:       rc.candidate,
-		EmptyScope:      false,
-		AllCached:       len(missing) == 0,
-		RequiredModules: targets,
-		MissingModules:  missing,
-		Modules:         modReps,
+		Candidate:          rc.candidate,
+		EmptyScope:         false,
+		AllCached:          len(missing) == 0,
+		NoRunnableCommands: len(uncovered) > 0,
+		RequiredModules:    targets,
+		MissingModules:     missing,
+		Modules:            modReps,
 	}, nil
 }
 
@@ -445,21 +501,89 @@ func selectTargetModules(opts Options, rc resolvedContext) []string {
 	return out
 }
 
+func moduleHasRunnableCommands(m config.ModuleConfig) bool {
+	return strings.TrimSpace(m.LintCmd) != "" ||
+		strings.TrimSpace(m.TestCmd) != "" ||
+		strings.TrimSpace(m.CoverageCmd) != ""
+}
+
 func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig) int {
 	n := 0
 	for _, name := range targets {
-		m := mods[name]
-		if strings.TrimSpace(m.LintCmd) != "" {
-			n++
-		}
-		if strings.TrimSpace(m.TestCmd) != "" {
-			n++
-		}
-		if strings.TrimSpace(m.CoverageCmd) != "" {
+		if moduleHasRunnableCommands(mods[name]) {
 			n++
 		}
 	}
 	return n
+}
+
+func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
+	for _, extra := range m.ExtraInputs {
+		covered := pathMatchesPrefix(extra, coverer.Path)
+		if !covered {
+			for _, ce := range coverer.ExtraInputs {
+				if pathMatchesPrefix(extra, ce) {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyTargetCoverage(
+	targets []string,
+	mods map[string]config.ModuleConfig,
+	cliCovMin float64,
+	hasCLICovMin bool,
+) (coveredBy map[string][]string, uncovered []string) {
+	var runnable []string
+	for _, name := range targets {
+		if moduleHasRunnableCommands(mods[name]) {
+			runnable = append(runnable, name)
+		}
+	}
+	fwd := make(map[string]map[string]struct{}, len(runnable))
+	for _, r := range runnable {
+		deps := forwardClosureNames(r, mods)
+		set := make(map[string]struct{}, len(deps))
+		for _, d := range deps {
+			set[d] = struct{}{}
+		}
+		fwd[r] = set
+	}
+	coveredBy = make(map[string][]string)
+	for _, name := range targets {
+		mod := mods[name]
+		if moduleHasRunnableCommands(mod) {
+			continue
+		}
+		if effectiveCoverageMin(mod.CoverageMin, cliCovMin, hasCLICovMin) > 0 {
+			uncovered = append(uncovered, name)
+			continue
+		}
+		var coverers []string
+		for _, r := range runnable {
+			cMod := mods[r]
+			if !extraInputsCoveredBy(mod, cMod) {
+				continue
+			}
+			_, inFwd := fwd[r][name]
+			if inFwd || pathMatchesPrefix(mod.Path, cMod.Path) {
+				coverers = append(coverers, r)
+			}
+		}
+		if len(coverers) > 0 {
+			coveredBy[name] = coverers
+		} else {
+			uncovered = append(uncovered, name)
+		}
+	}
+	return coveredBy, uncovered
 }
 
 func noRunnableVerifyMessage(targets []string) string {
@@ -529,6 +653,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
 
+	coveredBy, uncovered := classifyTargetCoverage(targets, rc.candCfg.Modules, opts.CoverageMin, opts.HasCoverageMin)
+	uncoveredSet := make(map[string]struct{}, len(uncovered))
+	for _, name := range uncovered {
+		uncoveredSet[name] = struct{}{}
+	}
+
 	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
 	if err != nil {
 		return Report{}, err
@@ -548,6 +678,35 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		digests[name] = dig
 		effMin := effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
 		effMins[name] = effMin
+
+		if _, isUncov := uncoveredSet[name]; isUncov {
+			modReports[name] = &ModuleReport{
+				Name:                 name,
+				Path:                 mod.Path,
+				Status:               "failed",
+				Level:                levels[name],
+				Parallel:             mod.Parallel,
+				InputDigest:          dig.Digest,
+				EffectiveCoverageMin: effMin,
+				CacheHit:             false,
+				CacheMissReason:      "no_runnable_verify_commands",
+				Reason:               "no_runnable_verify_commands",
+			}
+			continue
+		}
+		if coverers, isCovered := coveredBy[name]; isCovered {
+			modReports[name] = &ModuleReport{
+				Name:                 name,
+				Path:                 mod.Path,
+				Status:               "covered",
+				Level:                levels[name],
+				Parallel:             mod.Parallel,
+				InputDigest:          dig.Digest,
+				EffectiveCoverageMin: effMin,
+				Reason:               "covered_by:" + strings.Join(coverers, ","),
+			}
+			continue
+		}
 
 		entry, exists := cache.Modules[name]
 		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache)
@@ -610,12 +769,16 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	if opts.PlanOnly {
+		if len(uncovered) > 0 {
+			rep.Reason = "no_runnable_verify_commands"
+			rep.Warnings = append(rep.Warnings, noRunnableVerifyMessage(uncovered))
+		}
 		rep.OK = true
 		rep.Modules = collectModuleReports(targets, modReports)
 		return rep, nil
 	}
 
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(uncovered) == 0 {
 		rep.OK = true
 		rep.Modules = collectModuleReports(targets, modReports)
 		return rep, nil
@@ -782,44 +945,47 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 	}
 
-	outcomes := executeWaves(ctx, waves, rc.candCfg.Modules, jobs, failFast,
-		func(mCtx context.Context, name string) (execOutcome, bool) {
-			out := runOneModule(mCtx, name)
-			return out, out.report.Status == "failed"
-		},
-		func(name string) execOutcome {
-			mr := *modReports[name]
-			mr.Status = "not_run"
-			mr.Reason = "fail_fast_aborted"
-			return execOutcome{report: mr}
-		},
-	)
-
-	// Post-run probe for in-flight mutation check on any passed module that could earn green cache.
-	needPostProbe := false
-	for _, name := range pending {
-		out := outcomes[name]
-		if out.report.Status == "passed" && !digests[name].SubmoduleDirty {
-			needPostProbe = true
-			break
-		}
-	}
-
+	var outcomes map[string]execOutcome
 	var (
 		postPart     *treePartition
 		postProbeErr error
 	)
-	if needPostProbe {
-		postProbe, err := gitprobe.Probe(opts.Repo, gitprobe.Options{
-			TargetRef:       opts.EffectiveConfig.TargetRef,
-			ManagedPrefixes: scope.ManagedPrefixes(rc.candCfg),
-			HistoryPaths:    []string{".mdf/config.yaml"},
-			Runner:          opts.GitRunner,
-		})
-		if err != nil {
-			postProbeErr = err
-		} else {
-			postPart = partitionTree(postProbe.W, rc.candCfg, rc.baseCfg, rc.baseValid)
+	if len(pending) > 0 {
+		outcomes = executeWaves(ctx, waves, rc.candCfg.Modules, jobs, failFast,
+			func(mCtx context.Context, name string) (execOutcome, bool) {
+				out := runOneModule(mCtx, name)
+				return out, out.report.Status == "failed"
+			},
+			func(name string) execOutcome {
+				mr := *modReports[name]
+				mr.Status = "not_run"
+				mr.Reason = "fail_fast_aborted"
+				return execOutcome{report: mr}
+			},
+		)
+
+		// Post-run probe for in-flight mutation check on any passed module that could earn green cache.
+		needPostProbe := false
+		for _, name := range pending {
+			out := outcomes[name]
+			if out.report.Status == "passed" && !digests[name].SubmoduleDirty {
+				needPostProbe = true
+				break
+			}
+		}
+
+		if needPostProbe {
+			postProbe, err := gitprobe.Probe(opts.Repo, gitprobe.Options{
+				TargetRef:       opts.EffectiveConfig.TargetRef,
+				ManagedPrefixes: scope.ManagedPrefixes(rc.candCfg),
+				HistoryPaths:    []string{".mdf/config.yaml"},
+				Runner:          opts.GitRunner,
+			})
+			if err != nil {
+				postProbeErr = err
+			} else {
+				postPart = partitionTree(postProbe.W, rc.candCfg, rc.baseCfg, rc.baseValid)
+			}
 		}
 	}
 
@@ -907,6 +1073,27 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		modReports[name] = &mrCopy
 	}
 
+	for name, coverers := range coveredBy {
+		allOK := true
+		for _, c := range coverers {
+			st := modReports[c].Status
+			if st != "passed" && st != "cached" {
+				allOK = false
+				break
+			}
+		}
+		if !allOK {
+			modReports[name].Status = "not_run"
+			modReports[name].Reason = "covering_module_not_passed"
+		}
+	}
+	for _, name := range uncovered {
+		if prev, ok := cache.Modules[name]; ok && prev.Status == "passed" {
+			needStoreUpdate = true
+			decisions[name] = cacheDecision{clearOk: true}
+		}
+	}
+
 	if needStoreUpdate && rc.slug != "" {
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
 			for name, d := range decisions {
@@ -924,6 +1111,17 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	rep.Modules = collectModuleReports(targets, modReports)
+	if len(uncovered) > 0 {
+		msg := noRunnableVerifyMessage(uncovered)
+		rep.Warnings = append(rep.Warnings, msg)
+		rep.OK = false
+		if anyFailed {
+			rep.Reason = "verify_failed"
+			return rep, errcode.New(ErrVerifyFailed, "one or more modules failed verification; "+msg)
+		}
+		rep.Reason = "no_runnable_verify_commands"
+		return rep, errcode.New(ErrVerifyFailed, msg)
+	}
 	if anyFailed {
 		rep.OK = false
 		rep.Reason = "verify_failed"

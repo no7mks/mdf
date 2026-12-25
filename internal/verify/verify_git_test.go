@@ -342,6 +342,61 @@ func TestGitVerifySynthGitCallBudgetAndReleaseBench(t *testing.T) {
 	testutil.AssertRepoUnchanged(t, dir, before)
 }
 
+func TestGitVerifyMixedNoCommandPairedRecovery(t *testing.T) {
+	cfgMix := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n"
+	cfgFixed := cfgMix + "    test_cmd: \"true\"\n"
+	dir := initTwoModRepo(t, cfgMix)
+
+	// Empty-scope control on mixed repo: isolated doc change still 0ms silent pass.
+	writeFileRel(t, dir, "docs/spec.md", "v2\n")
+	beforeEmpty := testutil.SnapshotDir(t, dir)
+	repo0, eff0, probe0 := probeAndOpts(t, dir)
+	repEmpty, err := Run(context.Background(), Options{Repo: repo0, EffectiveConfig: eff0, Probe: probe0, Runner: &mockRunner{}})
+	if err != nil || !repEmpty.OK || !repEmpty.EmptyScope || repEmpty.DispatchedCommands != 0 {
+		t.Fatalf("empty scope on mixed repo failed: err=%v rep=%+v", err, repEmpty)
+	}
+	testutil.AssertRepoUnchanged(t, dir, beforeEmpty)
+
+	// Edit both independent A (has cmd) and B (no cmd).
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\nvar A = 1\n")
+	writeFileRel(t, dir, "pkg/b/b.go", "package b\nvar B = 1\n")
+	runGit(t, dir, "add", "pkg/a/a.go", "pkg/b/b.go")
+	runGit(t, dir, "commit", "-m", "edit a and b")
+
+	// 1) Run 1: A runs once & caches; B fails ERR_VERIFY_FAILED with config guidance and is NOT cached.
+	repo1, eff1, probe1 := probeAndOpts(t, dir)
+	r1 := &mockRunner{}
+	rep1, err := Run(context.Background(), Options{Repo: repo1, EffectiveConfig: eff1, Probe: probe1, Runner: r1})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if rep1.Reason != "no_runnable_verify_commands" || rep1.DispatchedCommands != 1 || len(r1.Calls()) != 1 || !strings.Contains(err.Error(), "modules: b") {
+		t.Fatalf("mixed run 1 unexpected: err=%v rep=%+v calls=%d", err, rep1, len(r1.Calls()))
+	}
+
+	// 2) Run 2: A hits cache (0 dispatches), B still fails with ZERO repo writes (#103)!
+	before2 := testutil.SnapshotDir(t, dir)
+	r2 := &mockRunner{}
+	rep2, err := Run(context.Background(), Options{Repo: repo1, EffectiveConfig: eff1, Probe: probe1, Runner: r2})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if rep2.DispatchedCommands != 0 || len(r2.Calls()) != 0 {
+		t.Fatalf("mixed run 2 must reuse A cache with 0 dispatches: rep=%+v calls=%d", rep2, len(r2.Calls()))
+	}
+	testutil.AssertRepoUnchanged(t, dir, before2)
+
+	// 3) Paired in-place recovery: add b.test_cmd -> A stays cached, only B runs once, then both cached!
+	writeFileRel(t, dir, ".mdf/config.yaml", cfgFixed)
+	repo3, eff3, probe3 := probeAndOpts(t, dir)
+	r3 := &mockRunner{}
+	rep3, err := Run(context.Background(), Options{Repo: repo3, EffectiveConfig: eff3, Probe: probe3, Runner: r3})
+	if err != nil || !rep3.OK || rep3.DispatchedCommands != 1 || len(r3.Calls()) != 1 {
+		t.Fatalf("in-place recovery should hit A cache and run only B: err=%v rep=%+v calls=%d", err, rep3, len(r3.Calls()))
+	}
+	r4 := &mockRunner{}
+	rep4, err := Run(context.Background(), Options{Repo: repo3, EffectiveConfig: eff3, Probe: probe3, Runner: r4})
+	if err != nil || !rep4.OK || rep4.DispatchedCommands != 0 || len(r4.Calls()) != 0 {
+		t.Fatalf("post-recovery hot verify should hit both caches: err=%v rep=%+v calls=%d", err, rep4, len(r4.Calls()))
+	}
+}
+
 func TestGitVerifyReleaseTierStress(t *testing.T) {
 	testutil.RequireReleaseTier(t)
 	isolateUserCfg(t)
