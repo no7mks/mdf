@@ -42,10 +42,11 @@ type validatedCleanTarget struct {
 	wt     *WorktreeEntry
 }
 
-// CheckWorktreeClean runs the exact same structural, sibling-path, DeliveryMeta,
-// expected branch/HEAD OID, ongoing Git operation, dirty/untracked, and secret-ignored
-// inspections as CleanWorktree, WITHOUT rejecting CallerDir inside the worktree and
-// WITHOUT removing the worktree. Zero filesystem or .git mutations.
+// CheckWorktreeClean runs the exact same structural, sibling-path, linked-gitdir
+// worktree ownership marker, DeliveryMeta, expected branch/HEAD OID, ongoing Git
+// operation, dirty/untracked, and secret-ignored inspections as CleanWorktree,
+// WITHOUT rejecting CallerDir inside the worktree and WITHOUT removing the worktree.
+// Zero filesystem or .git mutations.
 func CheckWorktreeClean(opts CleanOptions) (CleanResult, error) {
 	v, err := validateWorktreeForClean(opts, false)
 	if err != nil {
