@@ -694,10 +694,15 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 
-	// 1) no_runnable_verify_commands -> ERR_VERIFY_FAILED + StallTracker -> recover via --sudo -> StageCodeReview!
+	// 1) no_runnable_verify_commands -> ERR_VERIFY_FAILED (with .mdf/config.yaml guidance) -> --sudo skip
+	//    -> survives same input & isolated fragment -> invalidated by subsequent business edit -> in-place recovery!
 	t.Run("no_runnable_verify_commands_and_sudo_skip", func(t *testing.T) {
-		cfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    docs:\n      - docs/system/a.md\n"
-		_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+		baseCfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\n"
+		noCmdCfg := baseCfg + "modules:\n  a:\n    path: pkg/a\n    docs:\n      - docs/system/a.md\n"
+		markerPath := filepath.Join(t.TempDir(), "verify-count.log")
+		cmdCfg := noCmdCfg + fmt.Sprintf("    test_cmd: \"echo ran >> %s\"\n", filepath.ToSlash(markerPath))
+
+		_, repo, _ := initDeliveryRepoWithBare(t, baseCfg)
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
 		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
 		runGitDel(t, repo, "add", ".")
@@ -707,17 +712,69 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
-		runGitDel(t, st.WorktreePath, "add", ".")
-		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: nocmd")
 
-		_, err = runDeliverInProc(t, st.WorktreePath, false, nil)
-		testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+		verifySkipLifecycle := func(label, cfg, v1, v2, frag string, wantGuide string) {
+			t.Helper()
+			writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", cfg)
+			writeFileDel(t, st.WorktreePath, "pkg/a/a.go", v1)
+			runGitDel(t, st.WorktreePath, "add", ".")
+			runGitDel(t, st.WorktreePath, "commit", "-m", "feat: "+label+" v1")
 
-		// Recover via single-stage --sudo -> advances to StageCodeReview (status: skipped under next)!
-		gotSkip, err := runDeliverInProc(t, st.WorktreePath, true, nil, "--sudo", "no-test-cmd")
-		if err != nil || gotSkip.Data.Status != "skipped" || gotSkip.Data.SkippedStage != route.StageVerify || gotSkip.Data.Route.NextStage != route.StageCodeReview {
-			t.Fatalf("NB1 --sudo recovery unexpected: %+v err=%v", gotSkip, err)
+			_, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+			testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+			if !strings.Contains(err.Error(), ".mdf/config.yaml") || !strings.Contains(err.Error(), wantGuide) {
+				t.Fatalf("%s expected config guidance (%q) in err: %v", label, wantGuide, err)
+			}
+
+			// Single-stage --sudo -> advances to StageCodeReview (status: skipped under next).
+			gotSkip, err := runDeliverInProc(t, st.WorktreePath, true, nil, "--sudo", "no-test-cmd")
+			if err != nil || gotSkip.Data.Status != "skipped" || gotSkip.Data.SkippedStage != route.StageVerify || gotSkip.Data.Route.NextStage != route.StageCodeReview {
+				t.Fatalf("%s --sudo recovery unexpected: %+v err=%v", label, gotSkip, err)
+			}
+
+			// Same input & unrelated isolated fragment preserve the legal skip (awaiting_agent for code-review).
+			gotSame, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+			if err != nil || gotSame.Data.Status != "awaiting_agent" || gotSame.Data.Route.NextStage != route.StageCodeReview {
+				t.Fatalf("%s same input broke legal skip: %+v err=%v", label, gotSame, err)
+			}
+			writeFileDel(t, st.WorktreePath, frag, "---\ncategory: Added\nsummary: doc\n---\n\n- doc\n")
+			runGitDel(t, st.WorktreePath, "add", frag)
+			runGitDel(t, st.WorktreePath, "commit", "-m", "docs: "+label+" frag")
+			gotDoc, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+			if err != nil || gotDoc.Data.Status != "awaiting_agent" || gotDoc.Data.Route.Verify.Status != route.GateSkipped || gotDoc.Data.Route.NextStage != route.StageCodeReview {
+				t.Fatalf("%s isolated fragment broke legal skip: %+v err=%v", label, gotDoc, err)
+			}
+
+			// Subsequent business change invalidates skip and re-enters verify -> ERR_VERIFY_FAILED.
+			writeFileDel(t, st.WorktreePath, "pkg/a/a.go", v2)
+			runGitDel(t, st.WorktreePath, "add", "pkg/a/a.go")
+			runGitDel(t, st.WorktreePath, "commit", "-m", "feat: "+label+" v2")
+			_, err = runDeliverInProc(t, st.WorktreePath, true, nil)
+			testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+		}
+
+		// Both no-module and no-command-module scenarios on the same worktree.
+		verifySkipLifecycle("no-modules", baseCfg,
+			"package a\nfunc F() int { return 2 }\n",
+			"package a\nfunc F() int { return 3 }\n",
+			"changes/unreleased/nb1-empty.md",
+			"modules.<name>",
+		)
+		verifySkipLifecycle("no-cmd-module", noCmdCfg,
+			"package a\nfunc F() int { return 4 }\n",
+			"package a\nfunc F() int { return 5 }\n",
+			"changes/unreleased/nb1-nocmd.md",
+			"modules: a",
+		)
+
+		// Paired in-place recovery: configure real test_cmd -> next dispatches once and advances to StageCodeReview!
+		writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", cmdCfg)
+		gotAdv, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+		if err != nil || gotAdv.Data.Status != "advanced" || gotAdv.Data.Route.Verify.Status != route.GatePassed || gotAdv.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("in-place recovery after adding test_cmd unexpected: %+v err=%v", gotAdv, err)
+		}
+		if raw, rErr := os.ReadFile(markerPath); rErr != nil || len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 1 {
+			t.Fatalf("expected exactly 1 real test_cmd execution, got raw=%q err=%v", string(raw), rErr)
 		}
 	})
 

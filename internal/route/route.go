@@ -569,10 +569,10 @@ func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate,
 	if err != nil {
 		return DomainGate{}, err
 	}
-	dig := computeVerifySkipDigest(vRes)
 	if vRes.EmptyScope {
 		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil
 	}
+	dig := computeVerifySkipDigest(vRes)
 	if vRes.AllCached {
 		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, nil
 	}
@@ -586,7 +586,7 @@ func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate,
 			Skip:           &skip,
 		}, nil
 	}
-	if len(vRes.RequiredModules) > 0 && len(vRes.Modules) == 0 {
+	if vRes.NoRunnableCommands {
 		return DomainGate{
 			Status:         GatePending,
 			Candidate:      string(cand),
@@ -775,11 +775,7 @@ func computeVerifySkipDigest(res verify.CacheCheckResult) string {
 			fmt.Fprintf(h, "%s=%s\n", m.Name, m.InputDigest)
 		}
 	} else {
-		reqs := append([]string(nil), res.RequiredModules...)
-		sort.Strings(reqs)
-		for _, name := range reqs {
-			fmt.Fprintf(h, "req:%s\n", name)
-		}
+		fmt.Fprintf(h, "scope=%s\n", res.InputDigest)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
