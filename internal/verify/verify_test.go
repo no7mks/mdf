@@ -1,0 +1,1547 @@
+package verify
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/store"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+type mockRunner struct {
+	mu    sync.Mutex
+	calls []CommandSpec
+	fn    func(ctx context.Context, spec CommandSpec) (CommandResult, error)
+}
+
+func (m *mockRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, spec)
+	m.mu.Unlock()
+	if m.fn != nil {
+		return m.fn(ctx, spec)
+	}
+	return CommandResult{ExitCode: 0}, nil
+}
+
+func (m *mockRunner) Calls() []CommandSpec {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]CommandSpec, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+func (m *mockRunner) Reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = nil
+}
+
+func envLookup(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if env[i] == key {
+			return "", false
+		}
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix), true
+		}
+	}
+	return "", false
+}
+
+func makeFakeRepo(t *testing.T) gitprobe.RepoInfo {
+	t.Helper()
+	root := t.TempDir()
+	gitDir := filepath.Join(root, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return gitprobe.RepoInfo{
+		Root:      root,
+		GitDir:    gitDir,
+		CommonDir: gitDir,
+	}
+}
+
+func writeFileRel(t *testing.T, root, rel, body string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func makeProbe(repo gitprobe.RepoInfo, branch string, b, h, w map[string]gitprobe.TreeEntry, blobs map[string][]byte) gitprobe.ProbeResult {
+	if blobs == nil {
+		blobs = map[string][]byte{}
+	}
+	return gitprobe.ProbeResult{
+		Repo:         repo,
+		Branch:       branch,
+		HeadOID:      "1111111111111111111111111111111111111111",
+		BaseState:    gitprobe.BaseResolved,
+		BaseOID:      "0000000000000000000000000000000000000000",
+		B:            gitprobe.NewTreeView(b),
+		H:            gitprobe.NewTreeView(h),
+		W:            gitprobe.NewTreeView(w),
+		HistoryBlobs: blobs,
+	}
+}
+
+func TestVerifyLayerDependencyBoundary(t *testing.T) {
+	cmd := exec.Command("go", "list", "-f", "{{range .Imports}}{{.}}\n{{end}}", ".")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list imports failed: %v\n%s", err, out)
+	}
+	allowedInternal := map[string]bool{
+		"github.com/no7mks/mdf/internal/errcode":  true,
+		"github.com/no7mks/mdf/internal/config":   true,
+		"github.com/no7mks/mdf/internal/gitprobe": true,
+		"github.com/no7mks/mdf/internal/scope":    true,
+		"github.com/no7mks/mdf/internal/store":    true,
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "github.com/no7mks/mdf/") && !allowedInternal[line] {
+			t.Errorf("forbidden internal import in internal/verify: %q", line)
+		}
+	}
+}
+
+func TestVerifyTwoVersionConfigAndContractDeletion(t *testing.T) {
+	t.Run("single module test_cmd or coverage_min change triggers only module and reverse closure", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		baseYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a1\n  b:\n    path: pkg/b\n    depends_on: [a]\n    test_cmd: echo b1\n  c:\n    path: pkg/c\n    test_cmd: echo c1\n"
+		curYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a2\n    coverage_min: 50\n  b:\n    path: pkg/b\n    depends_on: [a]\n    test_cmd: echo b1\n  c:\n    path: pkg/c\n    test_cmd: echo c1\n"
+		curCfg, err := config.ParseRepoConfigBytes([]byte(curYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bTree := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"},
+			"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+			"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+			"pkg/c/c.go":       {Mode: "100644", OID: "c1"},
+		}
+		wTree := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg-w"},
+			"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+			"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+			"pkg/c/c.go":       {Mode: "100644", OID: "c1"},
+		}
+		probe := makeProbe(repo, "feat/cfg", bTree, wTree, wTree, map[string][]byte{
+			"B:.mdf/config.yaml": []byte(baseYAML),
+		})
+		rep, err := Plan(Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: curCfg, TargetRef: "v4"},
+			Probe:           probe,
+		})
+		if err != nil {
+			t.Fatalf("Plan failed: %v", err)
+		}
+		if strings.Join(rep.RequiredModules, ",") != "a,b" {
+			t.Fatalf("RequiredModules = %v, want [a b]", rep.RequiredModules)
+		}
+	})
+
+	t.Run("deleting all modules does not panic and returns no_runnable_verify_commands", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		baseYAML := "trunk: v4\nmodules:\n  old:\n    path: pkg/old\n    test_cmd: echo old\n"
+		curYAML := "trunk: v4\nmodules: {}\n"
+		curCfg, err := config.ParseRepoConfigBytes([]byte(curYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"}}
+		wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg-w"}}
+		probe := makeProbe(repo, "feat/del-all", bTree, wTree, wTree, map[string][]byte{
+			"B:.mdf/config.yaml": []byte(baseYAML),
+		})
+		rep, err := Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: curCfg, TargetRef: "v4"},
+			Probe:           probe,
+			Runner:          &mockRunner{},
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Reason != "no_runnable_verify_commands" {
+			t.Fatalf("Reason = %q, want no_runnable_verify_commands", rep.Reason)
+		}
+	})
+
+	t.Run("corrupted base config falls back conservatively with warning", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		curYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n  b:\n    path: pkg/b\n    test_cmd: echo b\n"
+		curCfg, err := config.ParseRepoConfigBytes([]byte(curYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"}}
+		wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg-w"}}
+		probe := makeProbe(repo, "feat/bad-base", bTree, wTree, wTree, map[string][]byte{
+			"B:.mdf/config.yaml": []byte("invalid: [unclosed\n"),
+		})
+		rep, err := Plan(Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: curCfg, TargetRef: "v4"},
+			Probe:           probe,
+		})
+		if err != nil {
+			t.Fatalf("Plan failed: %v", err)
+		}
+		if !rep.ConservativeAll || strings.Join(rep.RequiredModules, ",") != "a,b" {
+			t.Fatalf("expected conservative expansion [a b], got %+v", rep)
+		}
+		if len(rep.Warnings) == 0 {
+			t.Fatalf("expected warning for corrupted base config")
+		}
+	})
+
+	t.Run("contract v1 -> v2 -> v3 -> deleted produces 4 distinct digests and never hits stale cache", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		baseYAML := "trunk: v4\ncontracts:\n  - api/schema.proto\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n"
+		baseCfg, err := config.ParseRepoConfigBytes([]byte(baseYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		noContractYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n"
+		noContractCfg, err := config.ParseRepoConfigBytes([]byte(noContractYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bTree := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg-b"},
+			"api/schema.proto": {Mode: "100644", OID: "proto-v0"},
+			"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+		}
+		digests := make(map[string]string)
+		stages := []struct {
+			name     string
+			cfg      config.RepoConfig
+			cfgOID   string
+			protoOID string // "" means deleted
+		}{
+			{"v1", baseCfg, "cfg-b", "proto-v1"},
+			{"v2", baseCfg, "cfg-b", "proto-v2"},
+			{"v3", baseCfg, "cfg-b", "proto-v3"},
+			{"deleted", noContractCfg, "cfg-del", ""},
+		}
+		for _, st := range stages {
+			wTree := map[string]gitprobe.TreeEntry{
+				".mdf/config.yaml": {Mode: "100644", OID: st.cfgOID},
+				"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+			}
+			if st.protoOID != "" {
+				wTree["api/schema.proto"] = gitprobe.TreeEntry{Mode: "100644", OID: st.protoOID}
+			}
+			probe := makeProbe(repo, "feat/contract", bTree, wTree, wTree, map[string][]byte{
+				"B:.mdf/config.yaml": []byte(baseYAML),
+			})
+			rep, err := Plan(Options{
+				Repo:            repo,
+				EffectiveConfig: config.EffectiveConfig{Repo: st.cfg, TargetRef: "v4"},
+				Probe:           probe,
+			})
+			if err != nil {
+				t.Fatalf("stage %s Plan failed: %v", st.name, err)
+			}
+			if len(rep.Modules) != 1 || rep.Modules[0].Name != "a" {
+				t.Fatalf("stage %s unexpected modules: %+v", st.name, rep.Modules)
+			}
+			d := rep.Modules[0].InputDigest
+			if prev, dup := digests[d]; dup {
+				t.Fatalf("digest collision between %s and %s: %s", prev, st.name, d)
+			}
+			digests[d] = st.name
+		}
+	})
+}
+
+func TestVerifyTransitiveAndReverseClosures(t *testing.T) {
+	repo := makeFakeRepo(t)
+	writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+	writeFileRel(t, repo.Root, "pkg/b/b.go", "package b\n")
+	writeFileRel(t, repo.Root, "pkg/c/c.go", "package c\n")
+
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n    parallel: true\n  b:\n    path: pkg/b\n    depends_on: [a]\n    test_cmd: echo b\n    parallel: true\n  c:\n    path: pkg/c\n    depends_on: [b]\n    test_cmd: echo c\n    parallel: true\n"
+	cfg, err := config.ParseRepoConfigBytes([]byte(cfgYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTree := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+		"pkg/a/a.go":       {Mode: "100644", OID: "a0"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b0"},
+		"pkg/c/c.go":       {Mode: "100644", OID: "c0"},
+	}
+	wTree := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+		"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b0"},
+		"pkg/c/c.go":       {Mode: "100644", OID: "c0"},
+	}
+	probe := makeProbe(repo, "feat/topo", bTree, wTree, wTree, nil)
+
+	// First verify full topology order A -> B -> C.
+	var execOrder []string
+	var mu sync.Mutex
+	runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		mu.Lock()
+		execOrder = append(execOrder, spec.ShellCmd)
+		mu.Unlock()
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	rep, err := Plan(Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Runner:          runner,
+	})
+	if err != nil {
+		t.Fatalf("Plan failed: %v", err)
+	}
+	if len(rep.Waves) != 3 || rep.Waves[0][0] != "a" || rep.Waves[1][0] != "b" || rep.Waves[2][0] != "c" {
+		t.Fatalf("unexpected waves: %+v", rep.Waves)
+	}
+
+	// D4: Seed B as cached green (matching its current digest), while A and C are uncached.
+	// Waves MUST remain [[a], [c]] (not collapsed into [[a, c]]), and A failing MUST fail-fast C.
+	bDigest := ""
+	for _, mr := range rep.Modules {
+		if mr.Name == "b" {
+			bDigest = mr.InputDigest
+		}
+	}
+	if bDigest == "" {
+		t.Fatal("missing b digest")
+	}
+	st, err := store.Open(repo.CommonDir, "feat-topo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := VerifyCache{
+		Version: 1,
+		Modules: map[string]ModuleCacheEntry{
+			"b": {Status: "passed", Selection: "*", InputDigest: bDigest, UpdatedAt: time.Now().UTC().Format(time.RFC3339)},
+		},
+	}
+	rawSeed, _ := json.Marshal(seed)
+	if _, err := st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) {
+		return rawSeed, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	failA := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "echo a" {
+			return CommandResult{ExitCode: 1, Stderr: []byte("a failed")}, nil
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	rep2, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Runner:          failA,
+		Jobs:            4,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if len(rep2.Waves) != 2 || strings.Join(rep2.Waves[0], ",") != "a" || strings.Join(rep2.Waves[1], ",") != "c" {
+		t.Fatalf("D4 violated: expected separate waves [[a] [c]] when b cached, got %+v", rep2.Waves)
+	}
+	if len(failA.Calls()) != 1 || failA.Calls()[0].ShellCmd != "echo a" {
+		t.Fatalf("D4 fail-fast violated: expected only [echo a] dispatched, got %+v", failA.Calls())
+	}
+	byName := map[string]ModuleReport{}
+	for _, m := range rep2.Modules {
+		byName[m.Name] = m
+	}
+	if byName["b"].Status != "cached" || byName["a"].Status != "failed" || byName["c"].Status != "not_run" || byName["c"].Reason != "fail_fast_aborted" {
+		t.Fatalf("unexpected module statuses: a=%+v b=%+v c=%+v", byName["a"], byName["b"], byName["c"])
+	}
+}
+
+func TestVerifySelfRepoSkillsNotIsolated(t *testing.T) {
+	repo := makeFakeRepo(t)
+	cfgYAML := "trunk: v4\nmodules:\n  skillassets:\n    path: skills/mdf\n    test_cmd: echo skill\n"
+	cfg, err := config.ParseRepoConfigBytes([]byte(cfgYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTree := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":    {Mode: "100644", OID: "cfg"},
+		"skills/mdf/SKILL.md": {Mode: "100644", OID: "s0"},
+	}
+	wTree := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":    {Mode: "100644", OID: "cfg"},
+		"skills/mdf/SKILL.md": {Mode: "100644", OID: "s1"},
+	}
+	probe := makeProbe(repo, "feat/skill", bTree, wTree, wTree, nil)
+	rep, err := Plan(Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+	})
+	if err != nil {
+		t.Fatalf("Plan failed: %v", err)
+	}
+	if rep.EmptyScope || strings.Join(rep.RequiredModules, ",") != "skillassets" {
+		t.Fatalf("expected skillassets triggered, got %+v", rep)
+	}
+}
+
+func TestVerifyFailureOverwritesGreenCache(t *testing.T) {
+	repo := makeFakeRepo(t)
+	writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n"
+	cfg, err := config.ParseRepoConfigBytes([]byte(cfgYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a0"}}
+	wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a1"}}
+	probe := makeProbe(repo, "feat/overwrite", bTree, wTree, wTree, nil)
+
+	// Seed green cache directly via store matching current digest.
+	planRep, err := Plan(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dig := planRep.Modules[0].InputDigest
+	st, err := store.Open(repo.CommonDir, "feat-overwrite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
+		"a": {Status: "passed", Selection: "*", InputDigest: dig},
+	}})
+	if _, err := st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) { return raw, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// Confirm cache hit first.
+	rHit := &mockRunner{}
+	repHit, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Runner: rHit})
+	if err != nil || !repHit.OK || len(rHit.Calls()) != 0 {
+		t.Fatalf("expected cache hit with 0 calls, err=%v rep=%+v calls=%d", err, repHit, len(rHit.Calls()))
+	}
+
+	// Rerun with --no-cache failing -> must overwrite green cache to failed.
+	rFail := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		return CommandResult{ExitCode: 1, Stderr: []byte("boom")}, nil
+	}}
+	_, err = Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, NoCache: true, Runner: rFail})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+
+	// Subsequent normal run MUST miss cache and re-execute.
+	rNext := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		return CommandResult{ExitCode: 1}, nil
+	}}
+	repNext, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Runner: rNext})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if len(rNext.Calls()) != 1 || repNext.Modules[0].CacheHit || repNext.Modules[0].CacheMissReason != "status_failed" {
+		t.Fatalf("expected cache miss status_failed after overwrite, calls=%d mod=%+v", len(rNext.Calls()), repNext.Modules[0])
+	}
+}
+
+func TestVerifyEffectiveMinInvalidatesLowCache(t *testing.T) {
+	repo := makeFakeRepo(t)
+	writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: echo a\n    coverage_cmd: echo cov\n    coverage_min: 70\n"
+	cfg, err := config.ParseRepoConfigBytes([]byte(cfgYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a0"}}
+	wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a1"}}
+	probe := makeProbe(repo, "feat/effmin", bTree, wTree, wTree, nil)
+
+	planRep, err := Plan(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dig := planRep.Modules[0].InputDigest
+	st, err := store.Open(repo.CommonDir, "feat-effmin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed green at 75% (passes 70%).
+	raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
+		"a": {Status: "passed", Selection: "*", InputDigest: dig, HasCoverage: true, CoveragePct: 75.0, CoverageFormat: "lcov"},
+	}})
+	if _, err := st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) { return raw, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// CheckCache at default (70) -> cached=true; at --coverage-min 80 -> cached=false!
+	cc70, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Candidate: CandidateHead})
+	if err != nil || !cc70.AllCached {
+		t.Fatalf("expected CheckCache hit at 70, got %+v err=%v", cc70, err)
+	}
+	cc80, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Candidate: CandidateHead, CoverageMin: 80, HasCoverageMin: true})
+	if err != nil || cc80.AllCached {
+		t.Fatalf("D1 violated: expected CheckCache miss at 80, got %+v err=%v", cc80, err)
+	}
+
+	// Run with --coverage-min 80 on both worktree & head -> must miss, run, fail on 75% < 80%, overwrite old green.
+	covRunner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "echo cov" {
+			return CommandResult{ExitCode: 0, Stdout: []byte("SF:pkg/a/a.go\nLF:100\nLH:75\nend_of_record\n")}, nil
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	rep80, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		CoverageMin:     80,
+		HasCoverageMin:  true,
+		Runner:          covRunner,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if rep80.Modules[0].CacheHit || rep80.Modules[0].CacheMissReason != "coverage_threshold_unmet" || rep80.Modules[0].Reason != "coverage_below_threshold" {
+		t.Fatalf("D1 unexpected report: %+v", rep80.Modules[0])
+	}
+	// Verify old green was overwritten to failed.
+	ccAfter, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Candidate: CandidateWorktree})
+	if err != nil || ccAfter.AllCached {
+		t.Fatalf("expected old green overwritten after 80%% failure, got %+v err=%v", ccAfter, err)
+	}
+}
+
+func TestVerifyBoundedConcurrencyAndSerialIsolation(t *testing.T) {
+	repo := makeFakeRepo(t)
+	cfgYAML := `trunk: v4
+modules:
+  p1:
+    path: pkg/p1
+    test_cmd: run-p1
+    parallel: true
+  p2:
+    path: pkg/p2
+    test_cmd: run-p2
+    parallel: true
+  p3:
+    path: pkg/p3
+    test_cmd: run-p3
+    parallel: true
+  p4:
+    path: pkg/p4
+    test_cmd: run-p4
+    parallel: true
+  s1:
+    path: pkg/s1
+    test_cmd: run-s1
+    parallel: false
+  s2:
+    path: pkg/s2
+    test_cmd: run-s2
+    parallel: false
+`
+	cfg, err := config.ParseRepoConfigBytes([]byte(cfgYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}}
+	for _, m := range []string{"p1", "p2", "p3", "p4", "s1", "s2"} {
+		writeFileRel(t, repo.Root, "pkg/"+m+"/x.go", "package x\n")
+		wTree["pkg/"+m+"/x.go"] = gitprobe.TreeEntry{Mode: "100644", OID: m + "-1"}
+	}
+	probe := makeProbe(repo, "feat/conc", map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}}, wTree, wTree, nil)
+
+	var inFlight atomic.Int32
+	var maxParallel atomic.Int32
+	var serialOverlap atomic.Bool
+	enteredTwo := make(chan struct{})
+	releaseFirstTwo := make(chan struct{})
+	var pEntered atomic.Int32
+
+	runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		if strings.HasPrefix(spec.ShellCmd, "run-s") {
+			if cur != 1 {
+				serialOverlap.Store(true)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}
+		for {
+			old := maxParallel.Load()
+			if cur <= old || maxParallel.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		n := pEntered.Add(1)
+		if n == 2 {
+			close(enteredTwo)
+		}
+		if n <= 2 {
+			select {
+			case <-enteredTwo:
+				closeOnce := func() {}
+				_ = closeOnce
+			case <-ctx.Done():
+				return CommandResult{ExitCode: -1}, ctx.Err()
+			}
+			select {
+			case <-releaseFirstTwo:
+			case <-ctx.Done():
+				return CommandResult{ExitCode: -1}, ctx.Err()
+			}
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	go func() {
+		<-enteredTwo
+		close(releaseFirstTwo)
+	}()
+
+	rep, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Runner:          runner,
+		Jobs:            2,
+		NoCache:         true,
+	})
+	if err != nil || !rep.OK {
+		t.Fatalf("parallel/serial Run failed: err=%v rep=%+v", err, rep)
+	}
+	if maxParallel.Load() != 2 {
+		t.Fatalf("peak parallel concurrency = %d, want exactly 2", maxParallel.Load())
+	}
+	if serialOverlap.Load() {
+		t.Fatalf("serial module overlapped with another in-flight module")
+	}
+
+	// Test fail-fast cancellation marks in-flight & queued as not_run, genuine failure as failed.
+	started := make(chan struct{}, 2)
+	failRunner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "run-p1" {
+			started <- struct{}{}
+			// Wait until p2 is also in flight, then fail p1.
+			<-started
+			return CommandResult{ExitCode: 1, Stderr: []byte("p1 fail")}, nil
+		}
+		if spec.ShellCmd == "run-p2" {
+			started <- struct{}{}
+			<-ctx.Done()
+			return CommandResult{ExitCode: -1}, ctx.Err()
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	repFF, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Runner:          failRunner,
+		Jobs:            2,
+		NoCache:         true,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	byName := map[string]ModuleReport{}
+	for _, m := range repFF.Modules {
+		byName[m.Name] = m
+	}
+	if byName["p1"].Status != "failed" {
+		t.Fatalf("expected p1 failed, got %+v", byName["p1"])
+	}
+	for _, k := range []string{"p2", "p3", "p4", "s1", "s2"} {
+		if byName[k].Status != "not_run" || byName[k].Reason != "fail_fast_aborted" {
+			t.Fatalf("expected %s not_run/fail_fast_aborted, got %+v", k, byName[k])
+		}
+	}
+
+	// Test --no-fail-fast runs all modules despite p1 failure.
+	noFFRunner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "run-p1" {
+			return CommandResult{ExitCode: 1}, nil
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	repNoFF, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+		Probe:           probe,
+		Runner:          noFFRunner,
+		Jobs:            2,
+		NoCache:         true,
+		NoFailFast:      true,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if len(noFFRunner.Calls()) != 6 {
+		t.Fatalf("--no-fail-fast dispatched %d calls, want 6", len(noFFRunner.Calls()))
+	}
+	passedCount := 0
+	for _, m := range repNoFF.Modules {
+		if m.Status == "passed" {
+			passedCount++
+		}
+	}
+	if passedCount != 5 {
+		t.Fatalf("expected 5 passed modules under --no-fail-fast, got %d", passedCount)
+	}
+}
+
+func TestVerifyCoverageFreshIsolationAndNativeFormats(t *testing.T) {
+	// Pre-inject stale 100% LCOV in parent env MDF_COVERAGE_OUT -> must NEVER be read.
+	staleFile := filepath.Join(t.TempDir(), "stale.lcov")
+	if err := os.WriteFile(staleFile, []byte("SF:a.go\nLF:10\nLH:10\nend_of_record\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MDF_COVERAGE_OUT", staleFile)
+
+	runCovCase := func(t *testing.T, testCmd, covCmd string, covMin float64, fn func(context.Context, CommandSpec) (CommandResult, error)) (Report, error) {
+		t.Helper()
+		repo := makeFakeRepo(t)
+		writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", TestCmd: testCmd, CoverageCmd: covCmd, CoverageMin: covMin},
+			},
+		}
+		bTree := map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "a0"}}
+		wTree := map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "a1"}}
+		probe := makeProbe(repo, "feat/cov", bTree, wTree, wTree, nil)
+		return Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe:           probe,
+			NoCache:         true,
+			Runner:          &mockRunner{fn: fn},
+		})
+	}
+
+	t.Run("missing coverage_cmd with effectiveMin > 0 fails even if test_cmd prints coverage text", func(t *testing.T) {
+		rep, err := runCovCase(t, "echo test", "", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 0, Stdout: []byte("TOTAL 100%\ncoverage: 100.0% of statements\n")}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Modules[0].FailedStep != "coverage" || rep.Modules[0].Reason != "coverage_cmd_missing" {
+			t.Fatalf("unexpected result: %+v", rep.Modules[0])
+		}
+	})
+
+	t.Run("fresh MDF_COVERAGE_OUT overrides stale env and cleans up temp dir", func(t *testing.T) {
+		var seenCovPath string
+		rep, err := runCovCase(t, "echo test", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			if spec.ShellCmd == "echo cov" {
+				p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+				if !ok || p == staleFile {
+					t.Errorf("expected fresh MDF_COVERAGE_OUT != staleFile, got (%q, %v)", p, ok)
+				}
+				seenCovPath = p
+				// Write nothing to MDF_COVERAGE_OUT and print only loose text -> must fail coverage_missing!
+				return CommandResult{ExitCode: 0, Stdout: []byte("TOTAL 100%\nAll files | 100.0%\n")}, nil
+			}
+			return CommandResult{ExitCode: 0}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Modules[0].Reason != "coverage_missing" {
+			t.Fatalf("expected coverage_missing, got %+v", rep.Modules[0])
+		}
+		if seenCovPath != "" {
+			if _, statErr := os.Stat(filepath.Dir(seenCovPath)); !os.IsNotExist(statErr) {
+				t.Errorf("expected per-module temp dir %q to be cleaned up", filepath.Dir(seenCovPath))
+			}
+		}
+	})
+
+	t.Run("LCOV valid, empty LF==0, and 79.99 < 80.0 strict fail", func(t *testing.T) {
+		// 7999/10000 = 79.99% < 80.0 -> fail
+		rep, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			_ = os.WriteFile(p, []byte("SF:a.go\nLF:10000\nLH:7999\nend_of_record\n"), 0o644)
+			return CommandResult{ExitCode: 0}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if !rep.Modules[0].HasCoverage || rep.Modules[0].CoverageFormat != "lcov" || rep.Modules[0].Reason != "coverage_below_threshold" {
+			t.Fatalf("unexpected 79.99 result: %+v", rep.Modules[0])
+		}
+
+		// LF == 0 -> coverage_missing
+		rep0, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			_ = os.WriteFile(p, []byte("SF:a.go\nLF:0\nLH:0\nend_of_record\n"), 0o644)
+			return CommandResult{ExitCode: 0}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep0.Modules[0].Reason != "coverage_missing" {
+			t.Fatalf("LF==0 must fail coverage_missing, got %+v", rep0.Modules[0])
+		}
+	})
+
+	t.Run("Go coverprofile, total:, single-pkg, and multi-pkg rejection", func(t *testing.T) {
+		// coverprofile
+		rep, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			_ = os.WriteFile(p, []byte("mode: count\npkg/a/a.go:1.1,5.2 4 1\npkg/a/a.go:6.1,7.2 1 0\n"), 0o644)
+			return CommandResult{ExitCode: 0}, nil
+		})
+		if err != nil || !rep.OK || rep.Modules[0].CoverageFormat != "go_coverprofile" || rep.Modules[0].CoveragePct != 80 {
+			t.Fatalf("go coverprofile failed: err=%v mod=%+v", err, rep.Modules[0])
+		}
+
+		// go tool cover -func total:
+		repTot, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 0, Stdout: []byte("pkg/a/a.go:10:\tFoo\t100.0%\ntotal:\t\t(statements)\t82.5%\n")}, nil
+		})
+		if err != nil || !repTot.OK || repTot.Modules[0].CoverageFormat != "go_cover_output" || repTot.Modules[0].CoveragePct != 82.5 {
+			t.Fatalf("go cover total failed: err=%v mod=%+v", err, repTot.Modules[0])
+		}
+
+		// single package go test -cover
+		repSingle, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 0, Stdout: []byte("ok  \tmod/pkg/a\t0.01s\tcoverage: 85.0% of statements\n")}, nil
+		})
+		if err != nil || !repSingle.OK || repSingle.Modules[0].CoveragePct != 85.0 {
+			t.Fatalf("single pkg go test -cover failed: err=%v mod=%+v", err, repSingle.Modules[0])
+		}
+
+		// multi-package without total: -> rejected
+		repMulti, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 0, Stdout: []byte("ok  \tmod/pkg/a\t0.01s\tcoverage: 90.0% of statements\nok  \tmod/pkg/b\t0.01s\tcoverage: 40.0% of statements\n")}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repMulti.Modules[0].Reason != "coverage_missing" {
+			t.Fatalf("multi-pkg without total must fail coverage_missing, got %+v", repMulti.Modules[0])
+		}
+	})
+
+	t.Run("Cobertura XML valid and lines-valid==0 rejection", func(t *testing.T) {
+		rep, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			_ = os.WriteFile(p, []byte(`<?xml version="1.0"?><coverage lines-valid="50" lines-covered="41" line-rate="0.82"></coverage>`), 0o644)
+			return CommandResult{ExitCode: 0}, nil
+		})
+		if err != nil || !rep.OK || rep.Modules[0].CoverageFormat != "cobertura_xml" || rep.Modules[0].CoveragePct != 82 {
+			t.Fatalf("cobertura valid failed: err=%v mod=%+v", err, rep.Modules[0])
+		}
+
+		repZero, err := runCovCase(t, "", "echo cov", 80, func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			_ = os.WriteFile(p, []byte(`<coverage lines-valid="0" lines-covered="0" line-rate="1.0"></coverage>`), 0o644)
+			return CommandResult{ExitCode: 0}, nil
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repZero.Modules[0].Reason != "coverage_missing" {
+			t.Fatalf("cobertura lines-valid=0 must fail coverage_missing, got %+v", repZero.Modules[0])
+		}
+	})
+}
+
+func TestVerifyJUnitSuiteAccountingAndEmptyScope(t *testing.T) {
+	setupRepo := func(t *testing.T) (gitprobe.RepoInfo, config.RepoConfig, gitprobe.ProbeResult) {
+		t.Helper()
+		repo := makeFakeRepo(t)
+		writeFileRel(t, repo.Root, "go.mod", "module example.com/demo\n\ngo 1.23\n")
+		writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+		writeFileRel(t, repo.Root, "pkg/b/b.go", "package b\n")
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", TestCmd: "go test ./pkg/a"},
+				"b": {Path: "pkg/b", TestCmd: "go test ./pkg/b"},
+			},
+		}
+		tr := map[string]gitprobe.TreeEntry{
+			"go.mod":     {Mode: "100644", OID: "gm"},
+			"pkg/a/a.go": {Mode: "100644", OID: "a1"},
+			"pkg/b/b.go": {Mode: "100644", OID: "b1"},
+		}
+		return repo, cfg, makeProbe(repo, "feat/junit", tr, tr, tr, nil)
+	}
+
+	t.Run("B2 mixed suite errors=1 failures=1 with only 1 failure testcase triggers suite_error fallback", func(t *testing.T) {
+		repo, cfg, probe := setupRepo(t)
+		junit := filepath.Join(t.TempDir(), "mixed.xml")
+		xmlBody := `<testsuite name="example.com/demo/pkg/a" tests="2" errors="1" failures="1">
+  <testcase classname="example.com/demo/pkg/a" name="TestOne"><failure message="boom"/></testcase>
+</testsuite>`
+		if err := os.WriteFile(junit, []byte(xmlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runner := &mockRunner{}
+		rep, err := Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe:           probe,
+			RerunFailed:     true,
+			JUnitPath:       junit,
+			Runner:          runner,
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("mixed suite rerun failed: err=%v rep=%+v", err, rep)
+		}
+		if len(rep.Modules) != 1 || rep.Modules[0].RerunStrategy != "module_full_test_cmd" || rep.Modules[0].FallbackReason != "suite_level_error" {
+			t.Fatalf("B2 violated: expected suite_level_error fallback, got %+v", rep.Modules)
+		}
+		if rep.Modules[0].PreciseFilter == nil || *rep.Modules[0].PreciseFilter {
+			t.Fatalf("expected precise_filter=false, got %+v", rep.Modules[0].PreciseFilter)
+		}
+		if rep.SuiteComplete || !rep.FullVerifyRequired {
+			t.Fatalf("rerun must never claim suite_complete: %+v", rep)
+		}
+	})
+
+	t.Run("B2 nested testsuite and Go parent+subtest summaries do NOT false-trigger suite_error", func(t *testing.T) {
+		repo, cfg, probe := setupRepo(t)
+		junit := filepath.Join(t.TempDir(), "nested.xml")
+		xmlBody := `<testsuites errors="0" failures="2">
+  <testsuite name="all" errors="0" failures="2">
+    <testsuite name="example.com/demo/pkg/a" errors="0" failures="2">
+      <testcase classname="example.com/demo/pkg/a" name="TestParent"><failure/></testcase>
+      <testcase classname="example.com/demo/pkg/a" name="TestParent/Sub"><failure/></testcase>
+    </testsuite>
+  </testsuite>
+</testsuites>`
+		if err := os.WriteFile(junit, []byte(xmlBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			ev := `{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestParent/Sub"}` + "\n" +
+				`{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestParent"}` + "\n"
+			return CommandResult{ExitCode: 0, Stdout: []byte(ev)}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe:           probe,
+			RerunFailed:     true,
+			JUnitPath:       junit,
+			Runner:          runner,
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("nested summary rerun failed: err=%v rep=%+v", err, rep)
+		}
+		if rep.Modules[0].RerunStrategy != "targeted_argv" || rep.Modules[0].PreciseFilter == nil || !*rep.Modules[0].PreciseFilter {
+			t.Fatalf("B2 violated: nested summary caused false suite_error fallback: %+v", rep.Modules[0])
+		}
+	})
+
+	t.Run("B2 root testsuites errors=1 without child suites fails ERR_INVALID_USAGE", func(t *testing.T) {
+		repo, cfg, probe := setupRepo(t)
+		junit := filepath.Join(t.TempDir(), "root-err.xml")
+		_ = os.WriteFile(junit, []byte(`<testsuites errors="1"/>`), 0o644)
+		_, err := Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe:           probe,
+			RerunFailed:     true,
+			JUnitPath:       junit,
+			Modules:         []string{"b"}, // even with valid --module filter!
+			Runner:          &mockRunner{},
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	})
+
+	t.Run("B3 legal empty zero-failure JUnit, all-passed cache, and valid --module filter empty scope succeed 0ms with zero store writes", func(t *testing.T) {
+		repo, cfg, probe := setupRepo(t)
+		// Case 1: Legal zero-failure JUnit
+		junitZero := filepath.Join(t.TempDir(), "zero.xml")
+		_ = os.WriteFile(junitZero, []byte(`<testsuite name="example.com/demo/pkg/a" tests="3" failures="0" errors="0"><testcase name="TestOK"/></testsuite>`), 0o644)
+		before := testutil.SnapshotDir(t, repo.Root)
+		r1 := &mockRunner{}
+		rep1, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, JUnitPath: junitZero, Runner: r1,
+		})
+		if err != nil || !rep1.OK || !rep1.EmptyScope || rep1.DispatchedCommands != 0 || rep1.SuiteComplete || !rep1.FullVerifyRequired || len(r1.Calls()) != 0 {
+			t.Fatalf("B3 zero-failure JUnit failed: err=%v rep=%+v", err, rep1)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, before)
+
+		// Case 2: Valid failure in module a, filtered with --module b -> 0ms empty scope & zero store writes
+		junitA := filepath.Join(t.TempDir(), "fail-a.xml")
+		_ = os.WriteFile(junitA, []byte(`<testsuite name="example.com/demo/pkg/a" failures="1"><testcase classname="example.com/demo/pkg/a" name="TestA"><failure/></testcase></testsuite>`), 0o644)
+		r2 := &mockRunner{}
+		rep2, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, JUnitPath: junitA, Modules: []string{"b"}, Runner: r2,
+		})
+		if err != nil || !rep2.OK || !rep2.EmptyScope || !rep2.NarrowDiagnostic || rep2.DispatchedCommands != 0 || rep2.SuiteComplete || !rep2.FullVerifyRequired {
+			t.Fatalf("B3 filtered empty scope failed: err=%v rep=%+v", err, rep2)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, before)
+
+		// Case 3: Existing verify_cache all passed -> 0ms empty scope, cache untouched
+		st, _ := store.Open(repo.CommonDir, "feat-junit")
+		raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
+			"a": {Status: "passed", Selection: "*", InputDigest: "d1"},
+		}})
+		_, _ = st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) { return raw, nil })
+		beforeCache := testutil.SnapshotDir(t, repo.Root)
+		rep3, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, Runner: &mockRunner{},
+		})
+		if err != nil || !rep3.OK || !rep3.EmptyScope || rep3.DispatchedCommands != 0 || rep3.SuiteComplete || !rep3.FullVerifyRequired {
+			t.Fatalf("B3 all-passed cache failed: err=%v rep=%+v", err, rep3)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, beforeCache)
+	})
+
+	t.Run("B3 unmapped failure or corrupted/missing inputs fail ERR_INVALID_USAGE even with valid --module", func(t *testing.T) {
+		repo, cfg, probe := setupRepo(t)
+		badCases := []struct {
+			name string
+			body string
+		}{
+			{"corrupted_xml", `<testsuite><broken`},
+			{"wrong_root", `<report><testcase name="T"><failure/></testcase></report>`},
+			{"negative_errors", `<testsuite name="pkg/a" errors="-1"/>`},
+			{"non_int_failures", `<testsuite name="pkg/a" failures="abc"/>`},
+			{"unmapped_failure", `<testsuite name="example.com/other/unknown" failures="1"><testcase classname="example.com/other/unknown" name="TestX"><failure/></testcase></testsuite>`},
+		}
+		for _, bc := range badCases {
+			t.Run(bc.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), bc.name+".xml")
+				_ = os.WriteFile(p, []byte(bc.body), 0o644)
+				_, err := Run(context.Background(), Options{
+					Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+					RerunFailed: true, JUnitPath: p, Modules: []string{"b"}, Runner: &mockRunner{},
+				})
+				testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+			})
+		}
+
+		// Deleted module failed entry in verify_cache -> ERR_INVALID_USAGE even with --module b.
+		st, _ := store.Open(repo.CommonDir, "feat-junit")
+		raw, _ := json.Marshal(VerifyCache{Version: 1, Modules: map[string]ModuleCacheEntry{
+			"deleted_mod": {Status: "failed", FailedStep: "test", SuiteError: true},
+		}})
+		_, _ = st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) { return raw, nil })
+		_, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, Modules: []string{"b"}, Runner: &mockRunner{},
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+		// Corrupted inner verify section -> ERR_INVALID_USAGE.
+		_, _ = st.UpdateSection(verifySectionName, func(json.RawMessage, bool) (json.RawMessage, error) {
+			return json.RawMessage(`"not-an-object"`), nil
+		})
+		_, err = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, Runner: &mockRunner{},
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	})
+}
+
+func TestVerifyGoTestJSONTargetPassAndFallbacks(t *testing.T) {
+	setup := func(t *testing.T, testCmd string) (gitprobe.RepoInfo, config.RepoConfig, gitprobe.ProbeResult) {
+		t.Helper()
+		repo := makeFakeRepo(t)
+		writeFileRel(t, repo.Root, "go.mod", "module example.com/demo\n\ngo 1.23\n")
+		writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", TestCmd: testCmd},
+			},
+		}
+		tr := map[string]gitprobe.TreeEntry{"go.mod": {Mode: "100644", OID: "g"}, "pkg/a/a.go": {Mode: "100644", OID: "a1"}}
+		return repo, cfg, makeProbe(repo, "feat/b1", tr, tr, tr, nil)
+	}
+
+	t.Run("B1 targeted_argv splits subtest segments, unsets MDF_RERUN_TESTS, handles >64KB JSON lines", func(t *testing.T) {
+		t.Setenv("MDF_RERUN_TESTS", "stale_value")
+		repo, cfg, probe := setup(t, "CGO_ENABLED=0 go test -test.count=1 ./pkg/a")
+		junit := filepath.Join(t.TempDir(), "sub.xml")
+		xmlBody := `<testsuite name="example.com/demo/pkg/a" failures="3">
+  <testcase classname="example.com/demo/pkg/a" name="TestA"><failure/></testcase>
+  <testcase classname="example.com/demo/pkg/a" name="TestB"><failure/></testcase>
+  <testcase classname="example.com/demo/pkg/a" name="TestParent/Sub_[x+y]$;|^'&quot;/Leaf#01"><failure/></testcase>
+</testsuite>`
+		_ = os.WriteFile(junit, []byte(xmlBody), 0o644)
+
+		bigLog := strings.Repeat("x", 80*1024)
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			if spec.ShellCmd != "" || len(spec.Argv) < 6 {
+				t.Errorf("expected direct Argv execution, got %+v", spec)
+			}
+			if spec.Argv[0] != "go" || spec.Argv[1] != "test" || spec.Argv[2] != "-json" || spec.Argv[3] != "-count=1" || spec.Argv[4] != "-run" {
+				t.Errorf("unexpected argv prefix: %v", spec.Argv)
+			}
+			if _, has := envLookup(spec.Env, "MDF_RERUN_TESTS"); has {
+				t.Errorf("MDF_RERUN_TESTS must be unset for targeted_argv")
+			}
+			if strings.Contains(spec.Argv[5], "/") {
+				ev := fmt.Sprintf(`{"Action":"output","Package":"example.com/demo/pkg/a","Test":"TestParent/Sub_[x+y]$;|^'\"/Leaf#01","Output":%q}`+"\n"+
+					`{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestParent/Sub_[x+y]$;|^'\"/Leaf#01"}`+"\n", bigLog)
+				return CommandResult{ExitCode: 0, Stdout: []byte(ev)}, nil
+			}
+			ev := `{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestA"}` + "\n" +
+				`{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestB"}` + "\n"
+			return CommandResult{ExitCode: 0, Stdout: []byte(ev)}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+			RerunFailed: true, JUnitPath: junit, Runner: runner,
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("targeted rerun failed: err=%v rep=%+v", err, rep)
+		}
+		if len(runner.Calls()) != 2 {
+			t.Fatalf("expected 2 targeted calls (merged top-level + subtest), got %d", len(runner.Calls()))
+		}
+	})
+
+	t.Run("B1 multi-target missing one, deleted subtest with passing parent, and t.Skip all fail rerun_target_not_passed", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			xml    string
+			events string
+		}{
+			{
+				name: "multi_target_missing_TestB",
+				xml: `<testsuite name="example.com/demo/pkg/a" failures="2">
+  <testcase classname="example.com/demo/pkg/a" name="TestA"><failure/></testcase>
+  <testcase classname="example.com/demo/pkg/a" name="TestB"><failure/></testcase>
+</testsuite>`,
+				events: `{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestA"}` + "\n",
+			},
+			{
+				name: "deleted_subtest_only_parent_passes",
+				xml: `<testsuite name="example.com/demo/pkg/a" failures="2">
+  <testcase classname="example.com/demo/pkg/a" name="TestParent"><failure/></testcase>
+  <testcase classname="example.com/demo/pkg/a" name="TestParent/SubDeleted"><failure/></testcase>
+</testsuite>`,
+				events: `{"Action":"pass","Package":"example.com/demo/pkg/a","Test":"TestParent"}` + "\n",
+			},
+			{
+				name: "skip_spoof_pass",
+				xml: `<testsuite name="example.com/demo/pkg/a" failures="1">
+  <testcase classname="example.com/demo/pkg/a" name="TestSkipped"><failure/></testcase>
+</testsuite>`,
+				events: `{"Action":"skip","Package":"example.com/demo/pkg/a","Test":"TestSkipped"}` + "\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, cfg, probe := setup(t, "go test ./pkg/a")
+				junit := filepath.Join(t.TempDir(), tc.name+".xml")
+				_ = os.WriteFile(junit, []byte(tc.xml), 0o644)
+				runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+					return CommandResult{ExitCode: 0, Stdout: []byte(tc.events)}, nil
+				}}
+				rep, err := Run(context.Background(), Options{
+					Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+					RerunFailed: true, JUnitPath: junit, Runner: runner,
+				})
+				testutil.AssertErrCode(t, err, ErrVerifyFailed)
+				if rep.Modules[0].Reason != "rerun_target_not_passed" || len(rep.Modules[0].UnpassedTargets) == 0 {
+					t.Fatalf("expected rerun_target_not_passed with unpassed targets, got %+v", rep.Modules[0])
+				}
+			})
+		}
+	})
+
+	t.Run("B1 incompatible flags, shell metachars, and non-go commands fall back honestly to module_full_test_cmd", func(t *testing.T) {
+		fallbackCmds := []string{
+			"go test -run Foo ./pkg/a",
+			"go test -skip Bar ./pkg/a",
+			"go test -json ./pkg/a",
+			"go test -count=2 ./pkg/a",
+			"go test -count 0 ./pkg/a",
+			"go test ./pkg/a -- -v",
+			"go test ./pkg/a -args -foo",
+			"go test -bench . ./pkg/a",
+			"go test -fuzz Fuzz ./pkg/a",
+			"go test ./pkg/a && echo ok",
+			"go test ./pkg/a # comment",
+			"go test ./pkg/{a}",
+			"pytest tests/a",
+		}
+		for _, cmdStr := range fallbackCmds {
+			t.Run(cmdStr, func(t *testing.T) {
+				repo, cfg, probe := setup(t, cmdStr)
+				junit := filepath.Join(t.TempDir(), "fb.xml")
+				_ = os.WriteFile(junit, []byte(`<testsuite name="example.com/demo/pkg/a" failures="1"><testcase classname="example.com/demo/pkg/a" name="TestA"><failure/></testcase></testsuite>`), 0o644)
+				runner := &mockRunner{}
+				rep, err := Run(context.Background(), Options{
+					Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+					RerunFailed: true, JUnitPath: junit, Runner: runner,
+				})
+				if err != nil || !rep.OK {
+					t.Fatalf("fallback run failed: err=%v rep=%+v", err, rep)
+				}
+				m := rep.Modules[0]
+				if m.RerunStrategy != "module_full_test_cmd" || m.PreciseFilter == nil || *m.PreciseFilter || m.FallbackReason != "complex_or_incompatible_test_cmd" {
+					t.Fatalf("expected honest fallback for %q, got %+v", cmdStr, m)
+				}
+				calls := runner.Calls()
+				if len(calls) != 1 || calls[0].ShellCmd != cmdStr {
+					t.Fatalf("expected original ShellCmd %q, got %+v", cmdStr, calls)
+				}
+				if v, ok := envLookup(calls[0].Env, "MDF_RERUN_TESTS"); !ok || v != "TestA" {
+					t.Fatalf("expected MDF_RERUN_TESTS=TestA in env, got (%q, %v)", v, ok)
+				}
+			})
+		}
+	})
+}
+
+func TestVerifyHeadCandidateAndStoreEdgeCases(t *testing.T) {
+	t.Run("CandidateHead corrupted HEAD config returns ERR_CONFIG_INVALID", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		curCfg := config.DefaultRepoConfig()
+		hTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "bad-h"}}
+		wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "ok-w"}}
+		probe := makeProbe(repo, "feat/bad-h", map[string]gitprobe.TreeEntry{}, hTree, wTree, map[string][]byte{
+			"H:.mdf/config.yaml": []byte("modules:\n  a:\n    path: pkg/a\n    coverage_min: NaN\n"),
+		})
+		_, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: curCfg, TargetRef: "v4"}, Probe: probe, Candidate: CandidateHead,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	})
+
+	t.Run("CandidateHead blocks spoofing when W diverged from H on uncached module", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a", TestCmd: "echo a"}},
+		}
+		bTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a0"}}
+		hTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a-head"}}
+		wTree := map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a-dirty"}}
+		probe := makeProbe(repo, "feat/div", bTree, hTree, wTree, nil)
+		runner := &mockRunner{}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Candidate: CandidateHead, Runner: runner,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Reason != "worktree_diverged_from_head" || len(runner.Calls()) != 0 {
+			t.Fatalf("expected worktree_diverged_from_head with 0 calls, got rep=%+v calls=%d", rep, len(runner.Calls()))
+		}
+	})
+
+	t.Run("SubmoduleDirty input denies green cache and store blocker returns ERR_INTERNAL", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		writeFileRel(t, repo.Root, "pkg/a/sub", "")
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a", TestCmd: "echo a"}},
+		}
+		bTree := map[string]gitprobe.TreeEntry{"pkg/a/sub": {Mode: "160000", OID: "sub0"}}
+		wTree := map[string]gitprobe.TreeEntry{"pkg/a/sub": {Mode: "160000", OID: "sub1", SubmoduleDirty: true}}
+		probe := makeProbe(repo, "feat/sub", bTree, wTree, wTree, nil)
+
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Runner: &mockRunner{},
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("SubmoduleDirty run should still pass business test: err=%v rep=%+v", err, rep)
+		}
+		if rep.Modules[0].CacheGranted || rep.Modules[0].CacheDenyReason != "dirty_submodule_input" {
+			t.Fatalf("expected dirty_submodule_input deny, got %+v", rep.Modules[0])
+		}
+
+		// Block <commonDir>/mdf with a regular file -> ERR_INTERNAL.
+		if err := os.WriteFile(filepath.Join(repo.CommonDir, "mdf"), []byte("blocker"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Runner: &mockRunner{},
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	})
+
+	t.Run("postProbe error denies green cache", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a", TestCmd: "echo a"}},
+		}
+		bTree := map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "a0"}}
+		wTree := map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "a1"}}
+		probe := makeProbe(repo, "feat/posterr", bTree, wTree, wTree, nil)
+
+		// Pass a failing GitRunner so postProbe fails deterministically.
+		rep, err := Run(context.Background(), Options{
+			Repo:            repo,
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe:           probe,
+			Runner:          &mockRunner{},
+			GitRunner:       failingGitRunner{err: errors.New("git probe failed")},
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("run with postProbe error should report business OK but deny cache: err=%v rep=%+v", err, rep)
+		}
+		if rep.Modules[0].CacheGranted || rep.Modules[0].CacheDenyReason != "post_probe_error" {
+			t.Fatalf("expected post_probe_error cache deny, got %+v", rep.Modules[0])
+		}
+	})
+}
+
+func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
+	repo := makeFakeRepo(t)
+	writeFileRel(t, repo.Root, "go.mod", "module example.com/flow\n\ngo 1.23\n")
+	writeFileRel(t, repo.Root, "pkg/a/a.go", "package a\n")
+	writeFileRel(t, repo.Root, "pkg/b/b.go", "package b\n")
+	cfg := config.RepoConfig{
+		Present: true, Trunk: "v4", MergeMode: "pr",
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a", LintCmd: "lint-a", TestCmd: "go test ./pkg/a", CoverageCmd: "cov-a", Parallel: true},
+			"b": {Path: "pkg/b", TestCmd: "go test ./pkg/b", Parallel: true},
+		},
+	}
+	bTree := map[string]gitprobe.TreeEntry{"go.mod": {Mode: "100644", OID: "g"}, "pkg/a/a.go": {Mode: "100644", OID: "a0"}, "pkg/b/b.go": {Mode: "100644", OID: "b0"}}
+	wTree := map[string]gitprobe.TreeEntry{"go.mod": {Mode: "100644", OID: "g"}, "pkg/a/a.go": {Mode: "100644", OID: "a1"}, "pkg/b/b.go": {Mode: "100644", OID: "b1"}}
+	probe := makeProbe(repo, "feat/flow", bTree, wTree, wTree, nil)
+
+	// 1. Lint failure stops test & coverage steps (marked not_run).
+	lintFail := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "lint-a" {
+			return CommandResult{ExitCode: 1, Stderr: []byte("lint err")}, nil
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	repLint, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+		Modules: []string{"a"}, Runner: lintFail,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if len(repLint.Modules[0].Steps) != 3 || repLint.Modules[0].Steps[0].Status != "failed" || repLint.Modules[0].Steps[1].Status != "not_run" || repLint.Modules[0].Steps[2].Status != "not_run" {
+		t.Fatalf("expected lint failed and test/cov not_run, got %+v", repLint.Modules[0].Steps)
+	}
+
+	// 2. Test failure writes MDF_JUNIT_XML -> saved in verify_cache -> bare --rerun-failed reads cache & targets exact test!
+	testFail := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if spec.ShellCmd == "go test ./pkg/a" {
+			if jp, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok {
+				_ = os.WriteFile(jp, []byte(`<testsuite name="example.com/flow/pkg/a" failures="1"><testcase classname="example.com/flow/pkg/a" name="TestBroken"><failure/></testcase></testsuite>`), 0o644)
+			}
+			return CommandResult{ExitCode: 1, Stderr: []byte("fail")}, nil
+		}
+		if spec.ShellCmd == "go test ./pkg/b" {
+			return CommandResult{ExitCode: 1, Stderr: []byte("fail b")}, nil
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	_, err = Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+		NoFailFast: true, Runner: testFail,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+
+	// Bare --rerun-failed (no --junit) with --module a: targets TestBroken via targeted_argv, passes, and preserves failed status in verify_cache!
+	rerunPass := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		return CommandResult{ExitCode: 0, Stdout: []byte(`{"Action":"pass","Package":"example.com/flow/pkg/a","Test":"TestBroken"}` + "\n")}, nil
+	}}
+	repRerun, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+		RerunFailed: true, Modules: []string{"a"}, Runner: rerunPass,
+	})
+	if err != nil || !repRerun.OK || repRerun.Modules[0].RerunStrategy != "targeted_argv" {
+		t.Fatalf("bare rerun from verify_cache failed: err=%v rep=%+v", err, repRerun)
+	}
+	// Verify verify_cache still marks a as failed (NOT promoted to passed) while recording LastRerun.
+	cacheAfter, exists, corrupted, err := readVerifyCache(repo.CommonDir, "feat-flow")
+	if err != nil || !exists || corrupted || cacheAfter.Modules["a"].Status != "failed" || cacheAfter.Modules["a"].LastRerun == nil || cacheAfter.Modules["a"].LastRerun.Status != "passed" {
+		t.Fatalf("expected Status=failed + LastRerun=passed, got %+v", cacheAfter.Modules["a"])
+	}
+
+	// Parallel bare --rerun-failed across both a & b with fail-fast: a fails, b aborted/not_run.
+	started := make(chan struct{}, 2)
+	rerunFF := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+		if len(spec.Argv) > 0 { // module a targeted_argv
+			started <- struct{}{}
+			<-started
+			return CommandResult{ExitCode: 1, Stdout: []byte(`{"Action":"fail","Package":"example.com/flow/pkg/a","Test":"TestBroken"}` + "\n")}, nil
+		}
+		// module b fallback shell cmd
+		started <- struct{}{}
+		<-ctx.Done()
+		return CommandResult{ExitCode: -1}, ctx.Err()
+	}}
+	repRFF, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
+		RerunFailed: true, Jobs: 2, Runner: rerunFF,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	byName := map[string]ModuleReport{}
+	for _, m := range repRFF.Modules {
+		byName[m.Name] = m
+	}
+	if byName["a"].Status != "failed" || byName["b"].Status != "not_run" || byName["b"].Reason != "fail_fast_aborted" {
+		t.Fatalf("expected rerun fail-fast a=failed b=not_run, got a=%+v b=%+v", byName["a"], byName["b"])
+	}
+
+	// Module with empty test_cmd in --rerun-failed -> ErrVerifyFailed no_runnable_verify_commands.
+	cfgNoTest := config.RepoConfig{
+		Present: true, Trunk: "v4", MergeMode: "pr",
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a", LintCmd: "lint-a"},
+			"b": {Path: "pkg/b", TestCmd: "go test ./pkg/b"},
+		},
+	}
+	repNoT, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgNoTest, TargetRef: "v4"}, Probe: probe,
+		RerunFailed: true, Modules: []string{"a"}, Runner: &mockRunner{},
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if repNoT.Reason != "no_runnable_verify_commands" {
+		t.Fatalf("expected no_runnable_verify_commands, got %+v", repNoT)
+	}
+}
+
+func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
+	// 1. Detached HEAD, Unborn HEAD, corrupted store JSON, selection_incomplete cache miss.
+	if got := deriveVerifySlug(gitprobe.ProbeResult{Unborn: true, HeadOID: "abcdef1234567890"}); got != "" {
+		t.Fatalf("unborn slug = %q, want empty", got)
+	}
+	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "abcdef1234567890"}); got != "detached-abcdef123456" {
+		t.Fatalf("detached slug = %q", got)
+	}
+	if got := deriveVerifySlug(gitprobe.ProbeResult{Detached: true, HeadOID: "short"}); got != "" {
+		t.Fatalf("short detached slug = %q, want empty", got)
+	}
+	if got := sanitizeSlug("..."); got != "" {
+		t.Fatalf("invalid slug = %q", got)
+	}
+	if hit, reason := isCacheHit(ModuleCacheEntry{Status: "passed", Selection: "partial"}, true, moduleDigest{Digest: "d"}, 0, false); hit || reason != "selection_incomplete" {
+		t.Fatalf("expected selection_incomplete, got (%v, %q)", hit, reason)
+	}
+
+	// Corrupted outer JSON file on disk -> readVerifyCache reports corrupted=true, updateVerifyCache rebuilds cleanly.
+	tmpGit := t.TempDir()
+	delivDir := filepath.Join(tmpGit, "mdf", "deliveries")
+	_ = os.MkdirAll(delivDir, 0o755)
+	_ = os.WriteFile(filepath.Join(delivDir, "corrupt.json"), []byte("{not-json"), 0o644)
+	if _, _, cor, err := readVerifyCache(tmpGit, "corrupt"); err != nil || !cor {
+		t.Fatalf("expected corrupted=true err=nil, got cor=%v err=%v", cor, err)
+	}
+	if err := updateVerifyCache(tmpGit, "corrupt", func(c *VerifyCache) {
+		c.Modules["x"] = ModuleCacheEntry{Status: "passed", Selection: "*", InputDigest: "d"}
+	}); err != nil {
+		t.Fatalf("updateVerifyCache rebuild failed: %v", err)
+	}
+
+	// 2. ExecCommandRunner real execution: shell ok, shell non-zero, direct argv, cancel, empty spec, mergeProcessEnv, tailOutput.
+	r := ExecCommandRunner{}
+	resOK, err := r.Run(context.Background(), CommandSpec{Dir: tmpGit, ShellCmd: "echo hello", Env: []string{"FOO=bar", "UNSET_ME"}})
+	if err != nil || resOK.ExitCode != 0 || !strings.Contains(string(resOK.Stdout), "hello") {
+		t.Fatalf("ExecCommandRunner shell ok failed: err=%v res=%+v", err, resOK)
+	}
+	resFail, err := r.Run(context.Background(), CommandSpec{Dir: tmpGit, ShellCmd: "echo err >&2; exit 3"})
+	if err != nil || resFail.ExitCode != 3 {
+		t.Fatalf("ExecCommandRunner shell fail failed: err=%v res=%+v", err, resFail)
+	}
+	resArgv, err := r.Run(context.Background(), CommandSpec{Dir: tmpGit, Argv: []string{"go", "version"}})
+	if err != nil || resArgv.ExitCode != 0 {
+		t.Fatalf("ExecCommandRunner argv failed: err=%v res=%+v", err, resArgv)
+	}
+	if _, err := r.Run(context.Background(), CommandSpec{Dir: tmpGit}); err == nil {
+		t.Fatalf("expected error on empty CommandSpec")
+	}
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := r.Run(cCtx, CommandSpec{Dir: tmpGit, ShellCmd: "sleep 5"}); err == nil {
+		t.Fatalf("expected context cancel error")
+	}
+	if tail := tailOutput([]byte("0123456789"), []byte("abcdefghij"), 8); len(tail) != 8 {
+		t.Fatalf("tailOutput len = %d, want 8 (%q)", len(tail), tail)
+	}
+
+	// 3. Coverage parser edge cases (Cobertura line-rate only, LCOV LH>LF, empty/malformed coverprofile).
+	if res := ParseCoverage([]byte(`<coverage line-rate="0.85"></coverage>`)); !res.HasCoverage || res.Pct != 85 || res.Format != "cobertura_xml" {
+		t.Fatalf("cobertura line-rate failed: %+v", res)
+	}
+	if res := ParseCoverage([]byte("SF:a.go\nLF:10\nLH:12\nend_of_record\n")); res.HasCoverage {
+		t.Fatalf("LCOV LH>LF must be rejected: %+v", res)
+	}
+	if res := ParseCoverage([]byte("mode: set\nbad-line\n")); res.HasCoverage {
+		t.Fatalf("malformed coverprofile must be rejected: %+v", res)
+	}
+	if res := ParseCoverage(nil); res.HasCoverage {
+		t.Fatalf("empty coverage must be rejected")
+	}
+
+	// 4. JUnit parser & mapping edge cases: blank testcase name -> suite_error, dotted classname, root module ".", invalid JSON event line, pkgHint == "" match.
+	parsedBlank, err := ParseJUnitBytes([]byte(`<testsuite name="pkg.a" failures="1"><testcase classname="pkg.a.Suite" name="  "><failure/></testcase></testsuite>`))
+	if err != nil || len(parsedBlank.SuiteErrors) != 1 {
+		t.Fatalf("expected suite_error on blank testcase name, err=%v res=%+v", err, parsedBlank)
+	}
+	modsDot := map[string]config.ModuleConfig{"root": {Path: "."}, "a": {Path: "pkg/a"}}
+	mapped, err := mapJUnitToModules(t.TempDir(), parsedBlank, modsDot)
+	if err != nil || mapped["a"] == nil || !mapped["a"].SuiteError {
+		t.Fatalf("expected dotted pkg.a mapped to module a with suite_error, err=%v mapped=%+v", err, mapped)
+	}
+	sum := newGoTestJSONSummary()
+	if err := mergeGoTestJSONEvents(&sum, []byte("not json\n")); err == nil {
+		t.Fatalf("expected error on non-JSON go test -json line")
+	}
+	sum2 := newGoTestJSONSummary()
+	_ = mergeGoTestJSONEvents(&sum2, []byte(`{"Action":"pass","Package":"p","Test":"TestNoPkg"}`+"\n"))
+	if unp := findUnpassedTargets([]FailedTest{{Name: "TestNoPkg"}, {Name: "TestMissing"}}, sum2); len(unp) != 1 || unp[0].Name != "TestMissing" {
+		t.Fatalf("unexpected pkgHint=='' unpassed targets: %+v", unp)
+	}
+
+	// 5. validateOptions & CheckCache empty/error branches + Plan with diverged CandidateHead warning.
+	testutil.AssertErrCode(t, validateOptions(Options{Candidate: "nope"}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{Jobs: -1}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{HasCoverageMin: true, CoverageMin: 150}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{JUnitPath: "a.xml"}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{RerunFailed: true, PlanOnly: true}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{RerunFailed: true, Full: true}), errcode.ErrInvalidUsage)
+	testutil.AssertErrCode(t, validateOptions(Options{RerunFailed: true, Candidate: CandidateHead}), errcode.ErrInvalidUsage)
+
+	repo := makeFakeRepo(t)
+	cfg := config.RepoConfig{Present: true, Trunk: "v4", MergeMode: "pr", Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a", TestCmd: "echo a"}}}
+	emptyP := makeProbe(repo, "feat/empty", map[string]gitprobe.TreeEntry{}, map[string]gitprobe.TreeEntry{}, map[string]gitprobe.TreeEntry{}, nil)
+	if cc, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: emptyP}); err != nil || !cc.EmptyScope || !cc.AllCached {
+		t.Fatalf("expected empty CheckCache all cached: err=%v cc=%+v", err, cc)
+	}
+	if _, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: emptyP, Modules: []string{"nope"}}); err == nil {
+		t.Fatalf("expected error on unknown --module in CheckCache")
+	}
+
+	divP := makeProbe(repo, "feat/divplan",
+		map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a0"}},
+		map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a-h"}},
+		map[string]gitprobe.TreeEntry{".mdf/config.yaml": {Mode: "100644", OID: "cfg"}, "pkg/a/a.go": {Mode: "100644", OID: "a-w"}},
+		nil,
+	)
+	planDiv, err := Plan(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: divP, Candidate: CandidateHead})
+	if err != nil || !planDiv.OK || len(planDiv.Warnings) == 0 {
+		t.Fatalf("expected Plan with diverged CandidateHead to succeed with warning, err=%v rep=%+v", err, planDiv)
+	}
+}
+
+type failingGitRunner struct{ err error }
+
+func (f failingGitRunner) Run(string, []byte, ...string) (gitprobe.GitResult, error) {
+	return gitprobe.GitResult{}, f.err
+}
+func (f failingGitRunner) RunStream(string, []string, func(r io.Reader) error) (int, []byte, error) {
+	return -1, nil, f.err
+}

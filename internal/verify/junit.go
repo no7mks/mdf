@@ -1,0 +1,793 @@
+package verify
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"unicode"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/errcode"
+)
+
+type junitTestCase struct {
+	Name       string
+	Classname  string
+	File       string
+	HasError   bool
+	HasFailure bool
+}
+
+type junitTestSuite struct {
+	Name     string
+	Package  string
+	File     string
+	Errors   int
+	Failures int
+	Cases    []junitTestCase
+	Suites   []*junitTestSuite
+}
+
+type junitFailure struct {
+	Name         string
+	Classname    string
+	File         string
+	SuiteName    string
+	SuitePackage string
+	SuiteFile    string
+}
+
+type junitSuiteError struct {
+	SuiteName string
+	Package   string
+	File      string
+}
+
+type junitParseResult struct {
+	Failures         []junitFailure
+	SuiteErrors      []junitSuiteError
+	RootUnownedError bool
+}
+
+type moduleRerunPlan struct {
+	Module     string
+	Targets    []FailedTest
+	SuiteError bool
+}
+
+type targetedInvocation struct {
+	Argv []string
+	Env  []string
+}
+
+type goTestEvent struct {
+	Action  string `json:"Action"`
+	Package string `json:"Package"`
+	Test    string `json:"Test"`
+	Output  string `json:"Output"`
+}
+
+type pkgTestKey struct {
+	Pkg  string
+	Test string
+}
+
+type goTestJSONSummary struct {
+	SawAnyFail      bool
+	PassedByPkgTest map[pkgTestKey]bool
+	BadByPkgTest    map[pkgTestKey]bool
+	PassedByName    map[string]bool
+	BadByName       map[string]bool
+}
+
+func newGoTestJSONSummary() goTestJSONSummary {
+	return goTestJSONSummary{
+		PassedByPkgTest: make(map[pkgTestKey]bool),
+		BadByPkgTest:    make(map[pkgTestKey]bool),
+		PassedByName:    make(map[string]bool),
+		BadByName:       make(map[string]bool),
+	}
+}
+
+// ParseJUnitFile reads and validates a JUnit XML file from disk.
+func ParseJUnitFile(p string) (junitParseResult, error) {
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: cannot read JUnit report %q", p))
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: read %q: %v", p, err))
+	}
+	return ParseJUnitBytes(data)
+}
+
+// ParseJUnitBytes parses JUnit XML and performs bottom-up per-testsuite error/failure accounting.
+func ParseJUnitBytes(data []byte) (junitParseResult, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, "junit_report_missing_or_corrupted: empty JUnit XML")
+	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var rootStart *xml.StartElement
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid XML: %v", err))
+		}
+		if se, ok := tok.(xml.StartElement); ok {
+			cp := se
+			rootStart = &cp
+			break
+		}
+	}
+
+	var res junitParseResult
+	switch rootStart.Name.Local {
+	case "testsuite":
+		s, err := parseSuiteElement(dec, *rootStart)
+		if err != nil {
+			return junitParseResult{}, err
+		}
+		accountSuite(s, &res)
+	case "testsuites":
+		rootErrs, rootFails, err := parseCountAttrs(rootStart.Attr)
+		if err != nil {
+			return junitParseResult{}, err
+		}
+		var topSuites []*junitTestSuite
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid XML: %v", err))
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				if t.Name.Local == "testsuite" {
+					s, err := parseSuiteElement(dec, t)
+					if err != nil {
+						return junitParseResult{}, err
+					}
+					topSuites = append(topSuites, s)
+				} else if err := skipElement(dec); err != nil {
+					return junitParseResult{}, err
+				}
+			case xml.EndElement:
+				goto doneRoot
+			}
+		}
+	doneRoot:
+		var sumTopErr, sumTopFail int
+		for _, s := range topSuites {
+			ae, af := accountSuite(s, &res)
+			sumTopErr += ae
+			sumTopFail += af
+		}
+		if rootErrs > sumTopErr || rootFails > sumTopFail {
+			res.RootUnownedError = true
+		}
+	default:
+		return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: unexpected root element <%s>", rootStart.Name.Local))
+	}
+
+	// Ensure no trailing broken XML syntax after root element.
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: trailing XML error: %v", err))
+		}
+		if _, isStart := tok.(xml.StartElement); isStart {
+			return junitParseResult{}, errcode.New(errcode.ErrInvalidUsage, "junit_report_missing_or_corrupted: multiple root elements")
+		}
+	}
+
+	return res, nil
+}
+
+func parseCountAttrs(attrs []xml.Attr) (errs int, fails int, err error) {
+	for _, a := range attrs {
+		switch a.Name.Local {
+		case "errors":
+			if strings.TrimSpace(a.Value) != "" {
+				v, convErr := strconv.Atoi(strings.TrimSpace(a.Value))
+				if convErr != nil || v < 0 {
+					return 0, 0, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid errors attribute %q", a.Value))
+				}
+				errs = v
+			}
+		case "failures":
+			if strings.TrimSpace(a.Value) != "" {
+				v, convErr := strconv.Atoi(strings.TrimSpace(a.Value))
+				if convErr != nil || v < 0 {
+					return 0, 0, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid failures attribute %q", a.Value))
+				}
+				fails = v
+			}
+		}
+	}
+	return errs, fails, nil
+}
+
+func parseSuiteElement(dec *xml.Decoder, start xml.StartElement) (*junitTestSuite, error) {
+	errs, fails, err := parseCountAttrs(start.Attr)
+	if err != nil {
+		return nil, err
+	}
+	s := &junitTestSuite{Errors: errs, Failures: fails}
+	for _, a := range start.Attr {
+		switch a.Name.Local {
+		case "name":
+			s.Name = a.Value
+		case "package":
+			s.Package = a.Value
+		case "file":
+			s.File = a.Value
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid XML inside <testsuite>: %v", err))
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "testsuite":
+				child, err := parseSuiteElement(dec, t)
+				if err != nil {
+					return nil, err
+				}
+				s.Suites = append(s.Suites, child)
+			case "testcase":
+				tc, err := parseTestCaseElement(dec, t)
+				if err != nil {
+					return nil, err
+				}
+				s.Cases = append(s.Cases, tc)
+			default:
+				if err := skipElement(dec); err != nil {
+					return nil, err
+				}
+			}
+		case xml.EndElement:
+			return s, nil
+		}
+	}
+}
+
+func parseTestCaseElement(dec *xml.Decoder, start xml.StartElement) (junitTestCase, error) {
+	var tc junitTestCase
+	for _, a := range start.Attr {
+		switch a.Name.Local {
+		case "name":
+			tc.Name = a.Value
+		case "classname":
+			tc.Classname = a.Value
+		case "file":
+			tc.File = a.Value
+		}
+	}
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return junitTestCase{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid XML inside <testcase>: %v", err))
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "error":
+				tc.HasError = true
+			case "failure":
+				tc.HasFailure = true
+			}
+			if err := skipElement(dec); err != nil {
+				return junitTestCase{}, err
+			}
+		case xml.EndElement:
+			return tc, nil
+		}
+	}
+}
+
+func skipElement(dec *xml.Decoder) error {
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("junit_report_missing_or_corrupted: invalid XML: %v", err))
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+		case xml.EndElement:
+			depth--
+		}
+	}
+	return nil
+}
+
+// accountSuite performs post-order bottom-up accounting per <testsuite> (B2).
+func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, accountedFail int) {
+	var childErr, childFail int
+	for _, child := range s.Suites {
+		ce, cf := accountSuite(child, out)
+		childErr += ce
+		childFail += cf
+	}
+
+	var directErr, directFail int
+	hasBlankFailure := false
+	for _, tc := range s.Cases {
+		if tc.HasError {
+			directErr++
+		}
+		if tc.HasFailure {
+			directFail++
+		}
+		if tc.HasError || tc.HasFailure {
+			if strings.TrimSpace(tc.Name) == "" {
+				hasBlankFailure = true
+			} else {
+				out.Failures = append(out.Failures, junitFailure{
+					Name:         tc.Name,
+					Classname:    tc.Classname,
+					File:         tc.File,
+					SuiteName:    s.Name,
+					SuitePackage: s.Package,
+					SuiteFile:    s.File,
+				})
+			}
+		}
+	}
+
+	ownSuiteErr := s.Errors > directErr+childErr || s.Failures > directFail+childFail || hasBlankFailure
+	if ownSuiteErr {
+		out.SuiteErrors = append(out.SuiteErrors, junitSuiteError{
+			SuiteName: s.Name,
+			Package:   s.Package,
+			File:      s.File,
+		})
+	}
+
+	accountedErr = max(s.Errors, directErr+childErr)
+	accountedFail = max(s.Failures, directFail+childFail)
+	return accountedErr, accountedFail
+}
+
+func readGoModulePath(repoRoot string) string {
+	data, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	if err != nil {
+		return ""
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if strings.HasPrefix(line, "module ") {
+			mod := strings.TrimSpace(strings.TrimPrefix(line, "module "))
+			mod = strings.Trim(mod, `"`)
+			return mod
+		}
+	}
+	return ""
+}
+
+func mapJUnitToModules(repoRoot string, parsed junitParseResult, mods map[string]config.ModuleConfig) (map[string]*moduleRerunPlan, error) {
+	goModPath := readGoModulePath(repoRoot)
+	plans := make(map[string]*moduleRerunPlan)
+	var unmapped []string
+
+	if parsed.RootUnownedError {
+		unmapped = append(unmapped, "<testsuites> root-level unaccounted error/failure")
+	}
+
+	ensurePlan := func(mod string) *moduleRerunPlan {
+		p, ok := plans[mod]
+		if !ok {
+			p = &moduleRerunPlan{Module: mod}
+			plans[mod] = p
+		}
+		return p
+	}
+
+	for _, se := range parsed.SuiteErrors {
+		mod, _, ok := matchIdentifiersToModule([]string{se.File, se.Package, se.SuiteName}, goModPath, mods)
+		if !ok {
+			unmapped = append(unmapped, fmt.Sprintf("suite_error(name=%q, pkg=%q, file=%q)", se.SuiteName, se.Package, se.File))
+			continue
+		}
+		ensurePlan(mod).SuiteError = true
+	}
+
+	seenTarget := make(map[string]map[FailedTest]struct{})
+	for _, f := range parsed.Failures {
+		mod, pkgHint, ok := matchIdentifiersToModule([]string{f.File, f.Classname, f.SuitePackage, f.SuiteName, f.SuiteFile}, goModPath, mods)
+		if !ok {
+			unmapped = append(unmapped, fmt.Sprintf("testcase(name=%q, class=%q, file=%q, suite=%q)", f.Name, f.Classname, f.File, f.SuiteName))
+			continue
+		}
+		p := ensurePlan(mod)
+		ft := FailedTest{Pkg: pkgHint, Name: f.Name}
+		if seenTarget[mod] == nil {
+			seenTarget[mod] = make(map[FailedTest]struct{})
+		}
+		if _, dup := seenTarget[mod][ft]; !dup {
+			seenTarget[mod][ft] = struct{}{}
+			p.Targets = append(p.Targets, ft)
+		}
+	}
+
+	if len(unmapped) > 0 {
+		sort.Strings(unmapped)
+		return nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unmapped_junit_failure: cannot map JUnit failures to configured modules: %s", strings.Join(unmapped, "; ")))
+	}
+
+	for _, p := range plans {
+		sort.Slice(p.Targets, func(i, j int) bool {
+			if p.Targets[i].Pkg != p.Targets[j].Pkg {
+				return p.Targets[i].Pkg < p.Targets[j].Pkg
+			}
+			return p.Targets[i].Name < p.Targets[j].Name
+		})
+	}
+	return plans, nil
+}
+
+func matchIdentifiersToModule(rawIDs []string, goModPath string, mods map[string]config.ModuleConfig) (modName string, pkgHint string, ok bool) {
+	// Extract best Go package hint across identifiers first.
+	for _, raw := range rawIDs {
+		s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		if s == "" || goModPath == "" {
+			continue
+		}
+		if s == goModPath || (strings.HasPrefix(s, goModPath+"/") && !strings.ContainsAny(s, " \t")) {
+			pkgHint = s
+			break
+		}
+	}
+
+	bestMod := ""
+	bestLen := -1
+	bestCand := ""
+	bestRaw := ""
+	for _, raw := range rawIDs {
+		s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+		if s == "" {
+			continue
+		}
+		candidates := candidateRepoPaths(s, goModPath)
+		for _, cand := range candidates {
+			if m, mlen, matched := longestModuleMatch(cand, mods); matched {
+				if mlen > bestLen || (mlen == bestLen && (bestMod == "" || m < bestMod)) {
+					bestMod = m
+					bestLen = mlen
+					bestCand = cand
+					bestRaw = s
+				}
+			}
+		}
+	}
+	if bestLen >= 0 {
+		if pkgHint == "" && goModPath != "" {
+			pkgHint = deriveGoPkgHint(bestCand, bestRaw, goModPath)
+		}
+		return bestMod, pkgHint, true
+	}
+	return "", "", false
+}
+
+func candidateRepoPaths(raw, goModPath string) []string {
+	var out []string
+	add := func(s string) {
+		s = strings.TrimPrefix(s, "./")
+		s = strings.Trim(s, "/")
+		if s == "" {
+			s = "."
+		}
+		out = append(out, s)
+	}
+	if goModPath != "" {
+		if raw == goModPath {
+			add(".")
+		} else if strings.HasPrefix(raw, goModPath+"/") {
+			add(strings.TrimPrefix(raw, goModPath+"/"))
+		}
+	}
+	add(raw)
+	if !strings.Contains(raw, "/") && strings.Contains(raw, ".") {
+		// Support dotted classnames (e.g. pkg.mod.TestSuite).
+		add(strings.ReplaceAll(raw, ".", "/"))
+	}
+	return out
+}
+
+func deriveGoPkgHint(relPath, raw, goModPath string) string {
+	if strings.HasSuffix(raw, ".go") {
+		dir := path.Dir(relPath)
+		if dir == "." || dir == "" {
+			return goModPath
+		}
+		return goModPath + "/" + dir
+	}
+	if relPath == "." {
+		return goModPath
+	}
+	if !strings.ContainsAny(relPath, " \t") && !strings.Contains(path.Base(relPath), ".") {
+		return goModPath + "/" + relPath
+	}
+	return ""
+}
+
+func longestModuleMatch(relPath string, mods map[string]config.ModuleConfig) (string, int, bool) {
+	bestName := ""
+	bestLen := -1
+	for name, m := range mods {
+		if !pathMatchesPrefix(relPath, m.Path) {
+			continue
+		}
+		mlen := len(m.Path)
+		if m.Path == "." {
+			mlen = 0
+		}
+		if mlen > bestLen || (mlen == bestLen && (bestName == "" || name < bestName)) {
+			bestName = name
+			bestLen = mlen
+		}
+	}
+	return bestName, bestLen, bestLen >= 0
+}
+
+const forbiddenShellChars = "|&;<>$()`'\"\\*?[]{}~#\r\n"
+
+var incompatibleGoTestFlags = map[string]bool{
+	"-run":        true,
+	"-test.run":   true,
+	"-skip":       true,
+	"-test.skip":  true,
+	"-json":       true,
+	"-test.json":  true,
+	"-list":       true,
+	"-test.list":  true,
+	"-c":          true,
+	"-i":          true,
+	"-o":          true,
+	"-exec":       true,
+	"-bench":      true,
+	"-test.bench": true,
+	"-fuzz":       true,
+	"-test.fuzz":  true,
+}
+
+func isValidEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	key := tok[:eq]
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSimpleGoTest verifies whether testCmd is eligible for shell-free targeted_argv execution (B1).
+func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
+	if strings.TrimSpace(testCmd) == "" || strings.ContainsAny(testCmd, forbiddenShellChars) {
+		return nil, nil, false
+	}
+	fields := strings.Fields(testCmd)
+	i := 0
+	for i < len(fields) && isValidEnvAssignment(fields[i]) {
+		env = append(env, fields[i])
+		i++
+	}
+	if i+2 > len(fields) || fields[i] != "go" || fields[i+1] != "test" {
+		return nil, nil, false
+	}
+	rest = fields[i+2:]
+	for j := 0; j < len(rest); j++ {
+		tok := rest[j]
+		if tok == "--" || tok == "-args" || tok == "--args" {
+			return nil, nil, false
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
+		}
+		norm := tok
+		if strings.HasPrefix(norm, "--") {
+			norm = norm[1:]
+		}
+		flagName := norm
+		flagVal := ""
+		hasEq := false
+		if eq := strings.IndexByte(norm, '='); eq >= 0 {
+			flagName = norm[:eq]
+			flagVal = norm[eq+1:]
+			hasEq = true
+		}
+		if incompatibleGoTestFlags[flagName] {
+			return nil, nil, false
+		}
+		if flagName == "-count" || flagName == "-test.count" {
+			if hasEq {
+				if flagVal != "1" {
+					return nil, nil, false
+				}
+			} else {
+				if j+1 >= len(rest) || rest[j+1] != "1" {
+					return nil, nil, false
+				}
+				j++
+			}
+		}
+	}
+	return env, rest, true
+}
+
+func validTargetTestNames(targets []FailedTest) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, t := range targets {
+		if t.Name == "" {
+			return false
+		}
+		for _, r := range t.Name {
+			if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildTargetedGoTestInvocations(env, rest []string, targets []FailedTest) []targetedInvocation {
+	// Fold ancestor tests only when constructing -run patterns (retaining all original targets for pass verification).
+	var runTargets []FailedTest
+	for _, t := range targets {
+		isAncestor := false
+		prefix := t.Name + "/"
+		for _, other := range targets {
+			if other.Pkg == t.Pkg && strings.HasPrefix(other.Name, prefix) {
+				isAncestor = true
+				break
+			}
+		}
+		if !isAncestor {
+			runTargets = append(runTargets, t)
+		}
+	}
+
+	topSet := make(map[string]struct{})
+	subSet := make(map[string]struct{})
+	for _, t := range runTargets {
+		if strings.Contains(t.Name, "/") {
+			subSet[t.Name] = struct{}{}
+		} else {
+			topSet[t.Name] = struct{}{}
+		}
+	}
+
+	var topNames []string
+	for n := range topSet {
+		topNames = append(topNames, n)
+	}
+	sort.Strings(topNames)
+
+	var subNames []string
+	for n := range subSet {
+		subNames = append(subNames, n)
+	}
+	sort.Strings(subNames)
+
+	var invs []targetedInvocation
+	makeInv := func(pattern string) targetedInvocation {
+		argv := make([]string, 0, 6+len(rest))
+		argv = append(argv, "go", "test", "-json", "-count=1", "-run", pattern)
+		argv = append(argv, rest...)
+		cpEnv := append([]string(nil), env...)
+		return targetedInvocation{Argv: argv, Env: cpEnv}
+	}
+
+	if len(topNames) > 0 {
+		var pattern string
+		if len(topNames) == 1 {
+			pattern = "^" + regexp.QuoteMeta(topNames[0]) + "$"
+		} else {
+			escaped := make([]string, len(topNames))
+			for i, n := range topNames {
+				escaped[i] = regexp.QuoteMeta(n)
+			}
+			pattern = "^(?:" + strings.Join(escaped, "|") + ")$"
+		}
+		invs = append(invs, makeInv(pattern))
+	}
+
+	for _, sub := range subNames {
+		segs := strings.Split(sub, "/")
+		for i, seg := range segs {
+			segs[i] = "^" + regexp.QuoteMeta(seg) + "$"
+		}
+		invs = append(invs, makeInv(strings.Join(segs, "/")))
+	}
+
+	return invs
+}
+
+func mergeGoTestJSONEvents(dst *goTestJSONSummary, stdout []byte) error {
+	rd := bufio.NewReader(bytes.NewReader(stdout))
+	for {
+		line, err := rd.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var ev goTestEvent
+			if uErr := json.Unmarshal(trimmed, &ev); uErr != nil {
+				return fmt.Errorf("invalid go test -json event line: %w", uErr)
+			}
+			switch ev.Action {
+			case "fail":
+				dst.SawAnyFail = true
+				if ev.Test != "" {
+					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+					dst.BadByName[ev.Test] = true
+				}
+			case "skip":
+				if ev.Test != "" {
+					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+					dst.BadByName[ev.Test] = true
+				}
+			case "pass":
+				if ev.Test != "" {
+					dst.PassedByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+					dst.PassedByName[ev.Test] = true
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func findUnpassedTargets(targets []FailedTest, summary goTestJSONSummary) []FailedTest {
+	var unpassed []FailedTest
+	for _, t := range targets {
+		if t.Pkg != "" {
+			key := pkgTestKey{Pkg: t.Pkg, Test: t.Name}
+			if !summary.PassedByPkgTest[key] || summary.BadByPkgTest[key] {
+				unpassed = append(unpassed, t)
+			}
+		} else {
+			if !summary.PassedByName[t.Name] || summary.BadByName[t.Name] {
+				unpassed = append(unpassed, t)
+			}
+		}
+	}
+	return unpassed
+}
