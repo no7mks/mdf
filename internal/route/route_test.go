@@ -383,3 +383,76 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 		t.Fatalf("expected corrupted warning, got %+v err=%v", pCorrupt, err)
 	}
 }
+
+func TestEvaluateHeadGatesUsesCommittedMergeMode(t *testing.T) {
+	t.Parallel()
+	cfgFor := func(mode string) string {
+		return "trunk: v4\nmerge_mode: " + mode + "\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+	}
+	repo := testutil.InitTempGitRepo(t)
+	runGitRoute(t, repo, "branch", "-M", "v4")
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".mdf/config.yaml", cfgFor("pr"))
+	mustWrite("pkg/a/a.go", "package a\n")
+	mustWrite("docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "chore: seed")
+
+	runGitRoute(t, repo, "checkout", "-b", "feat/head-mode")
+	mustWrite("docs/system/a.md", "# a\n\nUpdated for H.\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "docs(a): h pr")
+
+	// Satisfy H's fact gate, then edit uncommitted W draft merge_mode -> local.
+	inH := makeRouteInput(t, repo, route.ModeGateH)
+	pPre, err := route.Evaluate(context.Background(), inH)
+	if err != nil || pPre.NextStage != route.StageFact {
+		t.Fatalf("expected StageFact on H, got %+v err=%v", pPre, err)
+	}
+	if _, err := route.RecordSkip(inH.Repo.CommonDir, "feat-head-mode", route.StageFact, pPre.Fact.Digest, "test", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWrite(".mdf/config.yaml", cfgFor("local"))
+	pPR, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeGateH))
+	if err != nil || pPR.MergeMode != "pr" || pPR.NextStage != route.StagePR || pPR.NextAction != "submit_pr" {
+		t.Fatalf("H=pr + W=local draft must route to StagePR with merge_mode=pr, got %+v err=%v", pPR, err)
+	}
+
+	// Reverse in the same repo: commit merge_mode: local in H, then edit W draft -> pr.
+	runGitRoute(t, repo, "add", ".mdf/config.yaml")
+	runGitRoute(t, repo, "commit", "-m", "chore: switch H to local")
+	inLocal := makeRouteInput(t, repo, route.ModeGateH)
+	pLocPre, err := route.Evaluate(context.Background(), inLocal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range []struct {
+		stage  route.Stage
+		digest string
+	}{
+		{route.StageVerify, pLocPre.Verify.Digest},
+		{route.StageCodeReview, pLocPre.CodeReview.Digest},
+		{route.StageFact, pLocPre.Fact.Digest},
+	} {
+		if st.digest != "" {
+			if _, err := route.RecordSkip(inLocal.Repo.CommonDir, "feat-head-mode", st.stage, st.digest, "test", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mustWrite(".mdf/config.yaml", cfgFor("pr"))
+	pLocal, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeGateH))
+	if err != nil || pLocal.MergeMode != "local" || pLocal.NextStage != route.StageMerge || pLocal.NextAction != "merge_local" {
+		t.Fatalf("H=local + W=pr draft must route to StageMerge with merge_mode=local, got %+v err=%v", pLocal, err)
+	}
+}

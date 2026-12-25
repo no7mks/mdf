@@ -409,6 +409,9 @@ func evaluateHeadGates(
 	if err != nil {
 		return Plan{}, err
 	}
+	if headCfg.MergeMode != "" {
+		plan.MergeMode = headCfg.MergeMode
+	}
 
 	// Rule 2.5 (H): Symmetric pin check on H (never skippable by !sudo).
 	hPinErr, _ := verifyCandidatePin(in.Probe.H, headCfg, loader, fact.CandidateHead)
