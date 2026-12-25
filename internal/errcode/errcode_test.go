@@ -47,6 +47,12 @@ func TestErrorFormattingAndUnwrap(t *testing.T) {
 			wantMsg:  "[ERR_INTERNAL]: broken pipe",
 			wantWrap: cause,
 		},
+		{
+			name:     "check failed code",
+			err:      errcode.New(errcode.ErrCheckFailed, "2 check finding(s)"),
+			wantMsg:  "[ERR_CHECK_FAILED] 2 check finding(s)",
+			wantWrap: nil,
+		},
 	}
 
 	for _, tc := range tests {

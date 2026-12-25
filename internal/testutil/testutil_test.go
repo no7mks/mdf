@@ -154,6 +154,50 @@ func TestAssertRepoUnchangedDetectsAllMutations(t *testing.T) {
 		}
 	})
 
+	t.Run("init temp repo disables local auto-maintenance without exempting maintenance.lock", func(t *testing.T) {
+		repo := testutil.InitTempGitRepo(t)
+		for _, tc := range []struct {
+			key  string
+			want string
+		}{
+			{key: "gc.auto", want: "0"},
+			{key: "maintenance.auto", want: "false"},
+		} {
+			cmd := exec.Command("git", "config", "--local", "--get", tc.key)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git config --local --get %s failed: %v\n%s", tc.key, err, out)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Fatalf("local %s = %q, want %q", tc.key, got, tc.want)
+			}
+		}
+
+		// Confirm SnapshotDir / AssertRepoUnchanged still catches .git/objects/maintenance.lock side effects.
+		lockPath := filepath.Join(repo, ".git", "objects", "maintenance.lock")
+		beforeAdd := testutil.SnapshotDir(t, repo)
+		if err := os.WriteFile(lockPath, []byte("lock"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recAdd := &recordingTB{}
+		testutil.AssertRepoUnchanged(recAdd, repo, beforeAdd)
+		if len(recAdd.errors) == 0 || !strings.Contains(recAdd.errors[0], `added ".git/objects/maintenance.lock"`) {
+			t.Fatalf("expected added maintenance.lock failure, got %v", recAdd.errors)
+		}
+
+		beforeRemove := testutil.SnapshotDir(t, repo)
+		if err := os.Remove(lockPath); err != nil {
+			t.Fatal(err)
+		}
+		recRemove := &recordingTB{}
+		testutil.AssertRepoUnchanged(recRemove, repo, beforeRemove)
+		if len(recRemove.errors) == 0 || !strings.Contains(recRemove.errors[0], `removed ".git/objects/maintenance.lock"`) {
+			t.Fatalf("expected removed maintenance.lock failure, got %v", recRemove.errors)
+		}
+	})
+
 	t.Run("symlink target change detected without following symlink", func(t *testing.T) {
 		repo := testutil.InitTempGitRepo(t)
 		linkPath := filepath.Join(repo, "dangling-link")

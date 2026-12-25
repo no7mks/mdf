@@ -249,3 +249,115 @@ func InspectGitIndexRacy(t *testing.T, repoDir string) IndexRacyReport {
 	}
 	return rep
 }
+
+// BuildSynthCheckRepo constructs a synthetic hot-cache Git repository for Step 2A
+// check/status benchmarking with numModules*filesPerModule Go source files, numDocs
+// valid fact docs (with frontmatter tracks, fenced code blocks, and cross-directory links),
+// valid README.md and CHANGELOG.md, racy=0 backdated mtimes, and a non-empty delivery branch.
+func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModule, numDocs int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".mdf"), 0o755); err != nil {
+		t.Fatalf("mkdir synth check repo: %v", err)
+	}
+	runGit(t, repoDir, "init", "-b", "v4")
+	runGit(t, repoDir, "config", "--local", "core.fsmonitor", "false")
+	runGit(t, repoDir, "config", "--local", "core.untrackedCache", "true")
+	runGit(t, repoDir, "config", "--local", "gc.auto", "0")
+	runGit(t, repoDir, "config", "--local", "maintenance.auto", "false")
+	runGit(t, repoDir, "config", "--local", "user.name", "MDF Synth")
+	runGit(t, repoDir, "config", "--local", "user.email", "mdf-synth@example.invalid")
+	runGit(t, repoDir, "config", "--local", "commit.gpgsign", "false")
+	runGit(t, repoDir, "config", "--local", "tag.gpgsign", "false")
+
+	baseMTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	branchMTime := baseMTime.Add(time.Second)
+
+	writeSynthFile(t, filepath.Join(repoDir, ".gitignore"), []byte("*.tmp\n"), baseMTime)
+	writeSynthFile(t, filepath.Join(repoDir, "README.md"),
+		[]byte("# Synth Check Repo\n\n- [Changelog](CHANGELOG.md)\n- [Module 0](docs/system/m000/overview.md)\n"), baseMTime)
+	writeSynthFile(t, filepath.Join(repoDir, "CHANGELOG.md"),
+		[]byte("# Changelog\n\n## Unreleased\n\n- Initial synthetic baseline.\n"), baseMTime)
+
+	var cfgBuf strings.Builder
+	cfgBuf.WriteString("trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n")
+	var dirsToBackdate []string
+
+	for m := 0; m < numModules; m++ {
+		modName := fmt.Sprintf("m%03d", m)
+		fmt.Fprintf(&cfgBuf, "  %s:\n    path: pkg/%s\n", modName, modName)
+		dir := filepath.Join(repoDir, "pkg", modName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for f := 0; f < filesPerModule; f++ {
+			file := filepath.Join(dir, fmt.Sprintf("f%03d.go", f))
+			body := fmt.Sprintf("package %s\n\nfunc F%03d() int { return %d }\n", modName, f, m*filesPerModule+f)
+			writeSynthFile(t, file, []byte(body), baseMTime)
+		}
+		dirsToBackdate = append(dirsToBackdate, dir)
+	}
+	writeSynthFile(t, filepath.Join(repoDir, ".mdf", "config.yaml"), []byte(cfgBuf.String()), baseMTime)
+
+	// Distribute numDocs across modules so every module has an overview.md plus detail leaves.
+	docsRoot := filepath.Join(repoDir, "docs", "system")
+	docCount := 0
+	for m := 0; m < numModules && docCount < numDocs; m++ {
+		modName := fmt.Sprintf("m%03d", m)
+		modDocDir := filepath.Join(docsRoot, modName)
+		if err := os.MkdirAll(modDocDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		perMod := numDocs / numModules
+		if m < numDocs%numModules {
+			perMod++
+		}
+		var ov strings.Builder
+		fmt.Fprintf(&ov, "---\ntracks:\n  - pkg/%s/**\n---\n# Module %s\n\nSee [entry](../../../pkg/%s/f000.go) and [pkg dir](../../../pkg/%s).\n\n```go\n// [fenced-ignore](missing.go)\n```\n",
+			modName, modName, modName, modName)
+		for l := 1; l < perMod; l++ {
+			leafName := fmt.Sprintf("detail-%02d.md", l)
+			fmt.Fprintf(&ov, "- [Detail %02d](%s)\n", l, leafName)
+			leafBody := fmt.Sprintf("# %s Detail %02d\n\nSee [impl](../../../pkg/%s/f%03d.go) and [overview](overview.md#module-%s).\n",
+				modName, l, modName, l%filesPerModule, modName)
+			writeSynthFile(t, filepath.Join(modDocDir, leafName), []byte(leafBody), baseMTime)
+			docCount++
+		}
+		writeSynthFile(t, filepath.Join(modDocDir, "overview.md"), []byte(ov.String()), baseMTime)
+		docCount++
+		dirsToBackdate = append(dirsToBackdate, modDocDir)
+	}
+
+	dirsToBackdate = append(dirsToBackdate,
+		docsRoot,
+		filepath.Join(repoDir, "docs"),
+		filepath.Join(repoDir, ".mdf"),
+		filepath.Join(repoDir, "pkg"),
+		repoDir,
+	)
+	for _, dir := range dirsToBackdate {
+		if _, err := os.Stat(dir); err == nil {
+			if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "chore: seed synth check baseline on v4")
+
+	// Branch with real source + doc changes so ModeBranch is non-empty (empty_scope == false) and green.
+	runGit(t, repoDir, "checkout", "-b", "feat/synth-check")
+	writeSynthFile(t, filepath.Join(repoDir, "pkg", "m000", "f000.go"),
+		[]byte("package m000\n\nfunc F000() int { return 99999 }\n"), branchMTime)
+	ovPath := filepath.Join(docsRoot, "m000", "overview.md")
+	ovBytes, err := os.ReadFile(ovPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeSynthFile(t, ovPath, append(ovBytes, []byte("\nUpdated on feat/synth-check.\n")...), branchMTime)
+	runGit(t, repoDir, "add", "pkg/m000/f000.go", "docs/system/m000/overview.md")
+	runGit(t, repoDir, "commit", "-m", "feat: update source and doc on branch")
+
+	runGit(t, repoDir, "update-index", "--untracked-cache", "--refresh")
+	runGit(t, repoDir, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
+}

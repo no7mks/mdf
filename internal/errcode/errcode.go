@@ -22,6 +22,11 @@ const (
 	ErrShallowHistory Code = "ERR_SHALLOW_HISTORY"
 	// ErrMergeConflict indicates unresolved merge conflicts in the working tree or index.
 	ErrMergeConflict Code = "ERR_MERGE_CONFLICT"
+
+	// Step 2A (check)
+	// ErrCheckFailed indicates one or more deterministic repository check invariants failed.
+	ErrCheckFailed Code = "ERR_CHECK_FAILED"
+
 	// Step 2B (worktree)
 	// ErrTargetNotFound indicates a missing target branch, baseline ref, or unborn HEAD.
 	ErrTargetNotFound Code = "ERR_TARGET_NOT_FOUND"
