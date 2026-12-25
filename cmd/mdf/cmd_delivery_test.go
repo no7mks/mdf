@@ -15,6 +15,7 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/testutil"
@@ -151,6 +152,7 @@ func passAllThreeDomains(t *testing.T, bin, workDir string, env []string) string
 
 type fakePRClientDelivery struct {
 	resolveFn func(branch string, number int) (forge.PullRequest, error)
+	fetchFn   func(prNumber int, opts forge.SnapshotOptions) (forge.PRSnapshot, error)
 	createFn  func(in forge.CreatePRInput) (forge.PullRequest, error)
 	updateFn  func(prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error)
 	mergeFn   func(prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error)
@@ -164,7 +166,10 @@ func (f *fakePRClientDelivery) ResolvePR(_ context.Context, branch string, numbe
 	}
 	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "not found")
 }
-func (f *fakePRClientDelivery) FetchSnapshot(_ context.Context, _ int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+func (f *fakePRClientDelivery) FetchSnapshot(_ context.Context, prNumber int, opts forge.SnapshotOptions) (forge.PRSnapshot, error) {
+	if f.fetchFn != nil {
+		return f.fetchFn(prNumber, opts)
+	}
 	return forge.PRSnapshot{}, nil
 }
 func (f *fakePRClientDelivery) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
@@ -1563,5 +1568,121 @@ func TestDeliveryStartFromOriginAndSHAPRCloseOut(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeliveryPRMoveBeforePushLocksReviewedOID(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+
+	_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/move-push", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: h1 reviewed")
+	h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+	// Prepare unreviewed child commit H2 without moving local branch yet.
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 999 }\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	tree := runGitDel(t, st.WorktreePath, "write-tree")
+	h2 := runGitDel(t, st.WorktreePath, "commit-tree", tree, "-p", h1, "-m", "feat: h2 unreviewed")
+	runGitDel(t, st.WorktreePath, "restore", "--staged", "--worktree", ".")
+
+	readBarePull := func() forge.PullRequest {
+		sha := runGitDel(t, bare, "rev-parse", "--verify", "refs/heads/feat/move-push")
+		return forge.PullRequest{
+			Number: 12, State: "open", SameRepo: true,
+			HeadRef: "feat/move-push", BaseRef: "v4", HeadSHA: sha, Title: "feat: h1 reviewed",
+		}
+	}
+
+	resolveN, created := 0, false
+	cli := &fakePRClientDelivery{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			resolveN++
+			if resolveN == 2 {
+				runGitDel(t, st.WorktreePath, "update-ref", "refs/heads/feat/move-push", h2, h1)
+			}
+			if created {
+				return readBarePull(), nil
+			}
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+		},
+		createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			created = true
+			p := readBarePull()
+			p.Title, p.Body = in.Title, in.Body
+			return p, nil
+		},
+		fetchFn: func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+			return forge.PRSnapshot{Pull: readBarePull()}, nil
+		},
+	}
+	reg := NewRegistry()
+	reg.Register(newPRCommand(prWatchDeps{Client: cli}))
+	prCmd, _ := reg.Lookup("pr")
+
+	// 1) Move H1 -> H2 at Resolve #2: real `mdf pr` pushes exact H1, creates PR, watches H1, keeps local H2.
+	var outPR, errPR bytes.Buffer
+	if err := prCmd.Run(&Context{Stdout: &outPR, Stderr: &errPR, WorkDir: st.WorktreePath, Registry: reg}, nil); err != nil {
+		t.Fatalf("mdf pr failed: %v", err)
+	}
+	var envOut struct {
+		Data prCommandOutput `json:"data"`
+	}
+	if err := json.Unmarshal(outPR.Bytes(), &envOut); err != nil {
+		t.Fatalf("unmarshal pr output: %v\n%s", err, outPR.String())
+	}
+	got := envOut.Data
+	bareOID := runGitDel(t, bare, "rev-parse", "--verify", "refs/heads/feat/move-push")
+	localOID := runGitDel(t, st.WorktreePath, "rev-parse", "--verify", "refs/heads/feat/move-push")
+	if bareOID != h1 || localOID != h2 || got.Status != "created" || got.HeadOID != h1 ||
+		got.Submit == nil || got.Submit.HeadSHA != h1 || got.Submit.Pull.HeadSHA != h1 ||
+		got.Submit.Watch == nil || got.Submit.Watch.Status != pr.StatusChecksPassed || got.Submit.Watch.HeadSHA != h1 {
+		t.Fatalf("expected H1(%s) pushed/watched and local H2(%s), got bare=%s local=%s data=%+v", h1, h2, bareOID, localOID, got)
+	}
+
+	// 2) Post-move paired negative (#103): unreviewed H2 is blocked with empty stdout and zero bare side effects.
+	runGitDel(t, st.WorktreePath, "reset", "--hard", h2)
+	beforeBare := testutil.SnapshotDir(t, bare)
+	outPR.Reset()
+	errPR.Reset()
+	err = prCmd.Run(&Context{Stdout: &outPR, Stderr: &errPR, WorkDir: st.WorktreePath, Registry: reg}, []string{"--no-watch"})
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if outPR.Len() != 0 {
+		t.Fatalf("blocked unreviewed H2 must write empty stdout, got %q", outPR.String())
+	}
+	testutil.AssertRepoUnchanged(t, bare, beforeBare)
+
+	// 3) Normal rework recovery: reviewing H2 reuses the open PR and fast-forwards bare H1 -> H2.
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+	outPR.Reset()
+	errPR.Reset()
+	if err := prCmd.Run(&Context{Stdout: &outPR, Stderr: &errPR, WorkDir: st.WorktreePath, Registry: reg}, []string{"--no-watch"}); err != nil {
+		t.Fatalf("normal rework mdf pr on reviewed H2 failed: %v", err)
+	}
+	envOut.Data = prCommandOutput{}
+	if err := json.Unmarshal(outPR.Bytes(), &envOut); err != nil {
+		t.Fatalf("unmarshal rework pr output: %v\n%s", err, outPR.String())
+	}
+	rework := envOut.Data
+	if gotBare := runGitDel(t, bare, "rev-parse", "--verify", "refs/heads/feat/move-push"); gotBare != h2 ||
+		rework.Status != "reused" || rework.HeadOID != h2 || rework.Submit == nil ||
+		rework.Submit.HeadSHA != h2 || rework.Submit.Pull.HeadSHA != h2 || cli.createN != 1 {
+		t.Fatalf("rework push bare=%s want H2=%s createN=%d data=%+v", gotBare, h2, cli.createN, rework)
 	}
 }
