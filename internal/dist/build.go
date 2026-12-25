@@ -2,6 +2,7 @@ package dist
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -112,6 +113,10 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 		conc = len(targets)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return BuildResult{}, errcode.Wrap(ErrBuildFailed, "build release assets canceled", err)
+	}
+
 	if err := os.MkdirAll(opts.OutDir, 0o755); err != nil {
 		return BuildResult{}, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("create out dir %s", opts.OutDir), err)
 	}
@@ -122,10 +127,11 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 	}
 
 	var (
-		mu       sync.Mutex
-		assets   = make(map[string]string, len(targets))
-		created  = make([]string, 0, len(targets)+1)
-		firstErr error
+		mu               sync.Mutex
+		assets           = make(map[string]string, len(targets))
+		created          = make([]string, 0, len(targets))
+		firstErr         error
+		firstErrIsCancel bool
 	)
 
 	sem := make(chan struct{}, conc)
@@ -144,11 +150,16 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 				return
 			}
 			defer func() { <-sem }()
+			if buildCtx.Err() != nil {
+				return
+			}
 
 			outPath := filepath.Join(opts.OutDir, t.AssetName())
-			mu.Lock()
-			created = append(created, outPath)
-			mu.Unlock()
+			if _, statErr := os.Lstat(outPath); errors.Is(statErr, os.ErrNotExist) {
+				mu.Lock()
+				created = append(created, outPath)
+				mu.Unlock()
+			}
 
 			env := mergeEnv(os.Environ(),
 				"CGO_ENABLED=0",
@@ -168,13 +179,15 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 				sum, _, err = SHA256File(outPath)
 			}
 			if err != nil {
+				isCancelErr := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 				mu.Lock()
-				if firstErr == nil {
+				if firstErr == nil || (firstErrIsCancel && !isCancelErr) {
 					if _, ok := errcode.CodeOf(err); !ok {
 						firstErr = errcode.Wrap(ErrBuildFailed, fmt.Sprintf("build %s/%s failed", t.GOOS, t.GOARCH), err)
 					} else {
 						firstErr = err
 					}
+					firstErrIsCancel = isCancelErr
 					cancel()
 				}
 				mu.Unlock()
@@ -191,9 +204,15 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 		for _, p := range created {
 			_ = os.Remove(p)
 		}
-		_ = os.Remove(filepath.Join(opts.OutDir, ChecksumsFilename))
 	}
 
+	if firstErr == nil {
+		if err := ctx.Err(); err != nil {
+			firstErr = errcode.Wrap(ErrBuildFailed, "build release assets canceled", err)
+		} else if len(assets) != len(targets) {
+			firstErr = errcode.New(ErrBuildFailed, fmt.Sprintf("incomplete release bundle: built %d/%d targets", len(assets), len(targets)))
+		}
+	}
 	if firstErr != nil {
 		cleanup()
 		return BuildResult{}, firstErr
@@ -205,8 +224,13 @@ func BuildReleaseAssets(ctx context.Context, opts BuildOptions) (BuildResult, er
 		return BuildResult{}, err
 	}
 	sumPath := filepath.Join(opts.OutDir, ChecksumsFilename)
+	_, sumStatErr := os.Lstat(sumPath)
+	sumCreated := errors.Is(sumStatErr, os.ErrNotExist)
 	if err := os.WriteFile(sumPath, []byte(body), 0o644); err != nil {
 		cleanup()
+		if sumCreated {
+			_ = os.Remove(sumPath)
+		}
 		return BuildResult{}, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("write %s", sumPath), err)
 	}
 

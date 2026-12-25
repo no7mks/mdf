@@ -584,6 +584,31 @@ func TestResolveCacheRootPrecedenceAndWindowsFileURL(t *testing.T) {
 	} else {
 		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 	}
+
+	// resolveSourceRepo preserves URLs/SCP remotes/absolute paths and resolves relative local paths.
+	for _, unchanged := range []string{
+		"https://github.com/no7mks/mdf.git",
+		"http://127.0.0.1:8080/mdf.git",
+		"ssh://git@github.com/no7mks/mdf.git",
+		"git://example.com/mdf.git",
+		"file:///tmp/repo",
+		"git@github.com:no7mks/mdf.git",
+		"myhost:repo.git",
+		"/abs/path/to/repo",
+	} {
+		if got := resolveSourceRepo(unchanged); got != unchanged {
+			t.Fatalf("resolveSourceRepo(%q) = %q, want unchanged", unchanged, got)
+		}
+	}
+	for _, rel := range []string{"./repo", "../other/repo", "sub/repo", "./dir:colon/repo"} {
+		wantAbs, err := filepath.Abs(rel)
+		if err != nil {
+			t.Fatalf("filepath.Abs(%q): %v", rel, err)
+		}
+		if got := resolveSourceRepo("  " + rel + "  "); got != wantAbs {
+			t.Fatalf("resolveSourceRepo(%q) = %q, want %q", rel, got, wantAbs)
+		}
+	}
 }
 
 func TestChecksumsFormatParseAndLimit(t *testing.T) {
@@ -824,6 +849,353 @@ func TestBuildReleaseAssetsWithFakeRunnerAndMissingVCS(t *testing.T) {
 	testutil.AssertRepoUnchanged(t, archiveOut, beforeArchive)
 }
 
+func makeFakeBuildRunner(rev string) BuildRunner {
+	return func(_ context.Context, env []string, _ string, args ...string) error {
+		var outPath, goos, goarch string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-o" {
+				outPath = args[i+1]
+			}
+		}
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "GOOS=") {
+				goos = strings.TrimPrefix(kv, "GOOS=")
+			}
+			if strings.HasPrefix(kv, "GOARCH=") {
+				goarch = strings.TrimPrefix(kv, "GOARCH=")
+			}
+		}
+		data := makeSynthBinary(Target{GOOS: goos, GOARCH: goarch}, synthBuildInfoOpts{vcsRevision: rev})
+		return os.WriteFile(outPath, data, 0o755)
+	}
+}
+
+func TestBuildReleaseAssetsCancelAndPreservation(t *testing.T) {
+	validRunner := makeFakeBuildRunner(testRevA)
+
+	t.Run("pre_canceled_nonexistent_outdir", func(t *testing.T) {
+		outDir := filepath.Join(t.TempDir(), "should-not-be-created")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var calls atomic.Int32
+		_, err := BuildReleaseAssets(ctx, BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir,
+			Concurrency: 1,
+			Runner: func(context.Context, []string, string, ...string) error {
+				calls.Add(1)
+				return nil
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 runner calls on pre-canceled ctx, got %d", calls.Load())
+		}
+		if _, statErr := os.Lstat(outDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("OutDir must not be created on pre-canceled ctx, statErr=%v", statErr)
+		}
+	})
+
+	t.Run("pre_canceled_existing_outdir_preserved", func(t *testing.T) {
+		outDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDir, "user-keep.txt"), []byte("user-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, ChecksumsFilename), []byte("existing-manifest\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotDir(t, outDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var calls atomic.Int32
+		_, err := BuildReleaseAssets(ctx, BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir,
+			Concurrency: 2,
+			Runner: func(context.Context, []string, string, ...string) error {
+				calls.Add(1)
+				return nil
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 runner calls on pre-canceled ctx, got %d", calls.Load())
+		}
+		testutil.AssertRepoUnchanged(t, outDir, before)
+	})
+
+	t.Run("cancel_after_one_preserves_existing_and_recovers", func(t *testing.T) {
+		// 1) Existing user files & pre-existing checksums.txt are preserved untouched on cancel.
+		outDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDir, "user-keep.txt"), []byte("keep-me"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, ChecksumsFilename), []byte("prior-checksums\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotDir(t, outDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var calls atomic.Int32
+		res, err := BuildReleaseAssets(ctx, BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir,
+			Concurrency: 1,
+			Runner: func(rctx context.Context, env []string, dir string, args ...string) error {
+				n := calls.Add(1)
+				if err := validRunner(rctx, env, dir, args...); err != nil {
+					return err
+				}
+				if n == 1 {
+					cancel()
+				}
+				return nil
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected exactly 1 runner call before cancel, got %d", calls.Load())
+		}
+		if len(res.Assets) != 0 {
+			t.Fatalf("expected empty BuildResult on cancel, got %+v", res)
+		}
+		testutil.AssertRepoUnchanged(t, outDir, before)
+
+		// 2) Empty OutDir: cancel after 1/6 leaves zero partial binaries and zero checksums.txt, then normal re-run succeeds.
+		outDir2 := t.TempDir()
+		before2 := testutil.SnapshotDir(t, outDir2)
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		var calls2 atomic.Int32
+		_, err = BuildReleaseAssets(ctx2, BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir2,
+			Concurrency: 1,
+			Runner: func(rctx context.Context, env []string, dir string, args ...string) error {
+				n := calls2.Add(1)
+				if err := validRunner(rctx, env, dir, args...); err != nil {
+					return err
+				}
+				if n == 1 {
+					cancel2()
+				}
+				return nil
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", err)
+		}
+		if calls2.Load() != 1 {
+			t.Fatalf("expected exactly 1 runner call before cancel, got %d", calls2.Load())
+		}
+		testutil.AssertRepoUnchanged(t, outDir2, before2)
+
+		// Paired recovery: normal re-run in same OutDir produces all 6 assets and valid checksums.txt.
+		okRes, err := BuildReleaseAssets(context.Background(), BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir2,
+			Concurrency: 2,
+			Runner:      validRunner,
+		})
+		if err != nil {
+			t.Fatalf("paired recovery BuildReleaseAssets failed: %v", err)
+		}
+		if len(okRes.Assets) != 6 || okRes.ChecksumsSHA256 == "" {
+			t.Fatalf("unexpected recovery BuildResult: %+v", okRes)
+		}
+		if _, err := VerifyPrebuiltBundle(context.Background(), outDir2, VerifyBundleOptions{
+			WantRevision:   testRevA,
+			WantPkgPath:    DefaultMainPkgPath,
+			WantModulePath: DefaultModulePath,
+			SelfCheck:      false,
+		}); err != nil {
+			t.Fatalf("VerifyPrebuiltBundle after recovery failed: %v", err)
+		}
+	})
+
+	t.Run("mid_cancel_waits_for_inflight_worker", func(t *testing.T) {
+		outDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDir, "user-keep.txt"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotDir(t, outDir)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		inFlightStarted := make(chan struct{})
+		allowInFlightFinish := make(chan struct{})
+		cancelTriggered := make(chan struct{})
+		var calls atomic.Int32
+		var inFlightDone atomic.Bool
+
+		type result struct {
+			res BuildResult
+			err error
+		}
+		doneCh := make(chan result, 1)
+		go func() {
+			res, err := BuildReleaseAssets(ctx, BuildOptions{
+				RepoDir:     t.TempDir(),
+				OutDir:      outDir,
+				Concurrency: 2,
+				Runner: func(rctx context.Context, env []string, dir string, args ...string) error {
+					switch calls.Add(1) {
+					case 1:
+						close(inFlightStarted)
+						<-allowInFlightFinish
+						err := validRunner(rctx, env, dir, args...)
+						inFlightDone.Store(true)
+						return err
+					case 2:
+						<-inFlightStarted
+						cancel()
+						close(cancelTriggered)
+						<-rctx.Done()
+						return rctx.Err()
+					default:
+						return rctx.Err()
+					}
+				},
+			})
+			doneCh <- result{res: res, err: err}
+		}()
+
+		<-cancelTriggered
+		if inFlightDone.Load() {
+			t.Fatal("in-flight worker finished before release gate")
+		}
+		close(allowInFlightFinish)
+		got := <-doneCh
+
+		if !inFlightDone.Load() {
+			t.Fatal("BuildReleaseAssets returned before in-flight worker finished")
+		}
+		testutil.AssertErrCode(t, got.err, ErrBuildFailed)
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("expected wrapped context.Canceled, got: %v", got.err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected only 2 in-flight runner calls, got %d", calls.Load())
+		}
+		testutil.AssertRepoUnchanged(t, outDir, before)
+	})
+
+	t.Run("real_build_error_not_masked_by_cancel", func(t *testing.T) {
+		// Case A: real build failure triggers internal cancel of sibling worker -> real error preserved.
+		outDirA := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDirA, "user-keep.txt"), []byte("keep-a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeA := testutil.SnapshotDir(t, outDirA)
+
+		w2Started := make(chan struct{})
+		var callsA atomic.Int32
+		_, err := BuildReleaseAssets(context.Background(), BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDirA,
+			Concurrency: 2,
+			Runner: func(rctx context.Context, _ []string, _ string, _ ...string) error {
+				switch callsA.Add(1) {
+				case 1:
+					<-w2Started
+					return errors.New("synthetic compile failure")
+				case 2:
+					close(w2Started)
+					<-rctx.Done()
+					return rctx.Err()
+				default:
+					return rctx.Err()
+				}
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !strings.Contains(err.Error(), "synthetic compile failure") {
+			t.Fatalf("real build error was masked: %v", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("real build error should not be context.Canceled: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, outDirA, beforeA)
+
+		// Case B: caller cancels ctx while another worker returns a real build error -> real error wins over cancel.
+		outDirB := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDirB, "user-keep.txt"), []byte("keep-b"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		beforeB := testutil.SnapshotDir(t, outDirB)
+
+		ctxB, cancelB := context.WithCancel(context.Background())
+		defer cancelB()
+		w1Started := make(chan struct{})
+		w2Canceled := make(chan struct{})
+		var callsB atomic.Int32
+		_, err = BuildReleaseAssets(ctxB, BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDirB,
+			Concurrency: 2,
+			Runner: func(rctx context.Context, _ []string, _ string, _ ...string) error {
+				switch callsB.Add(1) {
+				case 1:
+					close(w1Started)
+					<-w2Canceled
+					return errors.New("real compiler boom")
+				case 2:
+					<-w1Started
+					cancelB()
+					close(w2Canceled)
+					return rctx.Err()
+				default:
+					return rctx.Err()
+				}
+			},
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if !strings.Contains(err.Error(), "real compiler boom") {
+			t.Fatalf("real build error was masked by caller cancel: %v", err)
+		}
+		if errors.Is(err, context.Canceled) {
+			t.Fatalf("real build error should not be context.Canceled: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, outDirB, beforeB)
+	})
+
+	t.Run("incomplete_target_set_rejected", func(t *testing.T) {
+		outDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(outDir, "user-keep.txt"), []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotDir(t, outDir)
+
+		dup := Target{GOOS: "linux", GOARCH: "amd64"}
+		_, err := BuildReleaseAssets(context.Background(), BuildOptions{
+			RepoDir:     t.TempDir(),
+			OutDir:      outDir,
+			Targets:     []Target{dup, dup},
+			Concurrency: 1,
+			Runner:      validRunner,
+		})
+		testutil.AssertErrCode(t, err, ErrBuildFailed)
+		if err == nil || !strings.Contains(err.Error(), "incomplete release bundle") {
+			t.Fatalf("expected incomplete release bundle error, got: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, outDir, before)
+	})
+}
+
 func TestVerifyPrebuiltBundlePairedNegatives(t *testing.T) {
 	// N-D9: missing/invalid required parameters -> ERR_INVALID_USAGE
 	validDir := t.TempDir()
@@ -1010,12 +1382,13 @@ func TestPairedNegativesReleaseTrackAndTargetDocsGuard(t *testing.T) {
 	testutil.AssertRepoUnchanged(t, cacheRoot, beforeCache)
 	serveMissingAsset.Store(false)
 
-	// N-D11b: ResolveTargetDocs returns error / empty / oversized SKILL.md -> ERR_DIST_BUILD_FAILED, cacheRoot clean.
+	// N-D11b: ResolveTargetDocs returns error / empty / oversized SKILL.md or openai.yaml -> ERR_DIST_BUILD_FAILED, cacheRoot clean.
 	for _, fn := range []ResolveTargetDocsFunc{
 		func(context.Context, string, Target) (SkillDocs, error) { return SkillDocs{}, errors.New("boom") },
 		staticTargetDocs(nil, []byte("name: mdf\n")),
 		staticTargetDocs([]byte("# ok\n"), nil),
 		staticTargetDocs(bytes.Repeat([]byte("x"), skillassets.MaxSkillMDBytes), []byte("name: mdf\n")),
+		staticTargetDocs([]byte("# ok\n"), bytes.Repeat([]byte("y"), int(MaxChecksumsBytes)+1)),
 	} {
 		_, err = Ensure(context.Background(), pin, EnsureOptions{
 			CacheRoot:         cacheRoot,

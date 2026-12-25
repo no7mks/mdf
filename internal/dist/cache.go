@@ -448,8 +448,8 @@ func validateSkillDocs(docs SkillDocs) error {
 	if len(docs.SkillMD) == 0 || len(docs.SkillMD) >= skillassets.MaxSkillMDBytes {
 		return errcode.New(ErrBuildFailed, fmt.Sprintf("invalid target SKILL.md size %d (must be 1..%d bytes)", len(docs.SkillMD), skillassets.MaxSkillMDBytes-1))
 	}
-	if len(docs.OpenAIYAML) == 0 {
-		return errcode.New(ErrBuildFailed, "target agents/openai.yaml must be non-empty")
+	if len(docs.OpenAIYAML) == 0 || int64(len(docs.OpenAIYAML)) > MaxChecksumsBytes {
+		return errcode.New(ErrBuildFailed, fmt.Sprintf("invalid target agents/openai.yaml size %d (must be 1..%d bytes)", len(docs.OpenAIYAML), MaxChecksumsBytes))
 	}
 	return nil
 }
@@ -679,6 +679,25 @@ func runGitCmd(ctx context.Context, gitBin, dir string, env []string, args ...st
 	return strings.TrimSpace(string(out)), err
 }
 
+func resolveSourceRepo(raw string) string {
+	src := strings.TrimSpace(raw)
+	if src == "" || filepath.IsAbs(src) || strings.Contains(src, "://") {
+		return src
+	}
+	// Preserve SCP-like Git remotes (e.g. git@github.com:org/repo.git or host:repo.git),
+	// which have ':' before any path separator.
+	if colon := strings.IndexByte(src, ':'); colon >= 0 {
+		slash := strings.IndexAny(src, `/\`)
+		if slash < 0 || colon < slash {
+			return src
+		}
+	}
+	if abs, err := filepath.Abs(src); err == nil {
+		return abs
+	}
+	return src
+}
+
 func buildSourceTrackOutsideCache(
 	ctx context.Context,
 	pin Pin,
@@ -687,6 +706,7 @@ func buildSourceTrackOutsideCache(
 	lookPath func(string) (string, error),
 	selfCheck bool,
 ) (tmpRoot, builtBin, binSHA string, docs SkillDocs, err error) {
+	sourceRepo = resolveSourceRepo(sourceRepo)
 	// Never look up or fall back to PATH mdf.
 	goBin, goErr := lookPath("go")
 	if goErr != nil {

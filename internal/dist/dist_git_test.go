@@ -492,6 +492,26 @@ func TestGitSourceTrackAndPairedNegatives(t *testing.T) {
 	if _, statErr := os.Stat(markerFile); !os.IsNotExist(statErr) {
 		t.Fatalf("poisoned PATH/mdf was unexpectedly executed!")
 	}
+
+	// NB-3: Relative local SourceRepo path resolves against caller CWD even though git runs in tmpRoot.
+	if wd, wdErr := os.Getwd(); wdErr == nil {
+		if relRepo, relErr := filepath.Rel(wd, srcRepo); relErr == nil && !filepath.IsAbs(relRepo) {
+			relCache := t.TempDir()
+			relRes, err := EnsureRepo(context.Background(), targetRepo, EnsureOptions{
+				CacheRoot:  relCache,
+				Target:     host,
+				SourceRepo: relRepo,
+				SelfCheck:  false,
+			})
+			if err != nil || relRes.CacheHit {
+				t.Fatalf("relative local SourceRepo %q failed: res=%+v err=%v", relRepo, relRes, err)
+			}
+			wantRelSlot := filepath.Join(relCache, "versions", "source", host.DirName(), sha)
+			if relRes.SlotDir != wantRelSlot {
+				t.Fatalf("relative SourceRepo slot = %q, want %q", relRes.SlotDir, wantRelSlot)
+			}
+		}
+	}
 }
 
 func TestE2EReleaseSixPlatformBundleAndDualTrack(t *testing.T) {
