@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,8 @@ func initWorktreeE2ERepo(t *testing.T, wsRoot, name string) string {
 	runGitE2E(t, repo, "config", "user.email", "mdf-e2e@example.invalid")
 	runGitE2E(t, repo, "config", "commit.gpgsign", "false")
 	runGitE2E(t, repo, "config", "tag.gpgsign", "false")
+	runGitE2E(t, repo, "config", "--local", "gc.auto", "0")
+	runGitE2E(t, repo, "config", "--local", "maintenance.auto", "false")
 
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  core:\n    path: pkg/core\n    test_cmd: \"go test ./pkg/core\"\n    lint_cmd: \"go vet ./pkg/core\"\n"
 	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(cfg), 0o644); err != nil {
@@ -69,6 +72,9 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 		runGitE2E(t, nonGit, "init", "-b", "v4")
 		runGitE2E(t, nonGit, "config", "user.name", "MDF")
 		runGitE2E(t, nonGit, "config", "user.email", "mdf@example.invalid")
+		runGitE2E(t, nonGit, "config", "--local", "gc.auto", "0")
+		runGitE2E(t, nonGit, "config", "--local", "maintenance.auto", "false")
+		assertLocalAutoMaintenanceDisabled(t, nonGit)
 		if err := os.WriteFile(filepath.Join(nonGit, "README.md"), []byte("hi\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -350,4 +356,67 @@ func TestGitHintsReadOnlyAndZeroExecE2E(t *testing.T) {
 	// Entire workspace (.git/** + deliveries) AND user config must be 100% untouched!
 	testutil.AssertRepoUnchanged(t, wsRoot, before)
 	testutil.AssertRepoUnchanged(t, userDir, beforeCfg)
+}
+
+type recordingSnapshotTB struct {
+	errors []string
+}
+
+func (r *recordingSnapshotTB) Helper() {}
+func (r *recordingSnapshotTB) Fatalf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+func (r *recordingSnapshotTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+func assertLocalAutoMaintenanceDisabled(t *testing.T, repo string) {
+	t.Helper()
+	for _, tc := range []struct {
+		key  string
+		want string
+	}{
+		{key: "gc.auto", want: "0"},
+		{key: "maintenance.auto", want: "false"},
+	} {
+		cmd := exec.Command("git", "config", "--local", "--get", tc.key)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git config --local --get %s failed: %v\n%s", tc.key, err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != tc.want {
+			t.Fatalf("local %s = %q, want %q", tc.key, got, tc.want)
+		}
+	}
+}
+
+func TestInitWorktreeE2ERepoDisablesLocalAutoMaintenanceAndDetectsLock(t *testing.T) {
+	t.Parallel()
+	wsRoot := t.TempDir()
+	repo := initWorktreeE2ERepo(t, wsRoot, "demo")
+	assertLocalAutoMaintenanceDisabled(t, repo)
+
+	// Confirm SnapshotDir / AssertRepoUnchanged still detects real maintenance.lock mutations.
+	lockPath := filepath.Join(repo, ".git", "objects", "maintenance.lock")
+	beforeAdd := testutil.SnapshotDir(t, wsRoot)
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recAdd := &recordingSnapshotTB{}
+	testutil.AssertRepoUnchanged(recAdd, wsRoot, beforeAdd)
+	if len(recAdd.errors) == 0 || !strings.Contains(recAdd.errors[0], `added "demo/.git/objects/maintenance.lock"`) {
+		t.Fatalf("expected added maintenance.lock detection, got %v", recAdd.errors)
+	}
+
+	beforeRemove := testutil.SnapshotDir(t, wsRoot)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	recRemove := &recordingSnapshotTB{}
+	testutil.AssertRepoUnchanged(recRemove, wsRoot, beforeRemove)
+	if len(recRemove.errors) == 0 || !strings.Contains(recRemove.errors[0], `removed "demo/.git/objects/maintenance.lock"`) {
+		t.Fatalf("expected removed maintenance.lock detection, got %v", recRemove.errors)
+	}
 }
