@@ -311,4 +311,23 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 			}
 		}
 	}
+
+	// 6) Step 2B layered DAG assertion: worktree (L2, zero peer Layer 2 imports).
+	wtAllowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/dispatch": true,
+		modPrefix + "internal/gitprobe": true,
+		modPrefix + "internal/scope":    true,
+		modPrefix + "internal/store":    true,
+	}
+	if wtPkg, ok := pkgs[modPrefix+"internal/worktree"]; !ok {
+		t.Fatalf("expected package internal/worktree in go list")
+	} else {
+		for dep := range internalDeps(wtPkg.Deps) {
+			if !wtAllowed[dep] {
+				t.Errorf("internal/worktree has forbidden internal dependency %q", dep)
+			}
+		}
+	}
 }
