@@ -947,11 +947,12 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 	}
 
 	// Case 1: contract_changed in D propagates to a & b as reference; c stays unchanged.
-	cls := classifyIncremental(entries, prevSnap.BaseContracts, config.RepoConfig{
+	sameCfg := config.RepoConfig{
 		Contracts:   cfg.Contracts,
 		ReviewRules: prevSnap.RulePrefixes,
 		Modules:     cfg.Modules,
-	}, prevSnap.ReviewRules, prevSnap, nil)
+	}
+	cls := classifyIncremental(entries, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
 	if len(cls.Changed) != 1 || len(cls.Reference) != 2 || cls.UnchangedCount != 1 {
 		t.Fatalf("Case 1 unexpected: changed=%+v ref=%+v unchanged=%d", cls.Changed, cls.Reference, cls.UnchangedCount)
 	}
@@ -962,11 +963,7 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
 		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s2"},
 	}
-	cls2 := classifyIncremental(entriesUnchanged, curContracts, config.RepoConfig{
-		Contracts:   cfg.Contracts,
-		ReviewRules: prevSnap.RulePrefixes,
-		Modules:     cfg.Modules,
-	}, prevSnap.ReviewRules, prevSnap, nil)
+	cls2 := classifyIncremental(entriesUnchanged, curContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
 	if len(cls2.Changed) != 0 || len(cls2.Reference) != 3 || cls2.UnchangedCount != 1 {
 		t.Fatalf("Case 2 upstream contract unexpected: changed=%+v ref=%+v unchanged=%d", cls2.Changed, cls2.Reference, cls2.UnchangedCount)
 	}
@@ -974,11 +971,7 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 	// Case 3: direct module_interaction (a changed -> b reference, sdk reference; c unchanged) + open_finding on c.
 	entriesA := append([]scope.CodeReviewEntry(nil), prevSnap.Entries...)
 	entriesA[1].CandOID = "a3"
-	cls3 := classifyIncremental(entriesA, prevSnap.BaseContracts, config.RepoConfig{
-		Contracts:   cfg.Contracts,
-		ReviewRules: prevSnap.RulePrefixes,
-		Modules:     cfg.Modules,
-	}, prevSnap.ReviewRules, prevSnap, []Finding{{ID: "F1", Status: FindingOpen, Severity: SeverityP2, Path: "pkg/c/c.go"}})
+	cls3 := classifyIncremental(entriesA, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, []Finding{{ID: "F1", Status: FindingOpen, Severity: SeverityP2, Path: "pkg/c/c.go"}})
 	if len(cls3.Changed) != 2 || len(cls3.Reference) != 2 {
 		t.Fatalf("Case 3 interaction+open_finding unexpected: changed=%+v ref=%+v", cls3.Changed, cls3.Reference)
 	}
@@ -1100,8 +1093,18 @@ func TestDiffAnchorsOversizedBinaryAndSnapshotHelpers(t *testing.T) {
 		})
 	}
 	grps := buildReviewGroups(manyInSameDir, nil, nil, cfg, 2, true)
-	if len(grps) < 2 {
-		t.Fatalf("expected >= 2 groups for 30 files across subdirs, got %+v", grps)
+	if len(grps) != 2 || len(grps[0].Paths) != 15 || len(grps[1].Paths) != 15 {
+		t.Fatalf("expected 2 balanced groups of 15+15 across a/b subdirs, got %+v", grps)
+	}
+	for _, p := range grps[0].Paths {
+		if !strings.HasPrefix(p, "pkg/inner/a/") {
+			t.Errorf("group 0 expected pkg/inner/a/*, got %q", p)
+		}
+	}
+	for _, p := range grps[1].Paths {
+		if !strings.HasPrefix(p, "pkg/inner/b/") {
+			t.Errorf("group 1 expected pkg/inner/b/*, got %q", p)
+		}
 	}
 	edges := buildContractEdges(manyInSameDir, nil, []string{"docs/contracts/global.yaml"}, cfg, cfg, grps)
 	hasOverlap := false
@@ -1248,5 +1251,187 @@ func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
 		if hasGenericSecretAssignment(line) {
 			t.Errorf("line %q should not trigger secret suspect", line)
 		}
+	}
+}
+
+func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
+	cfg := config.RepoConfig{
+		Contracts: []string{"docs/contracts/global.yaml", "pkg/sdk/contract.yaml", "pkg/sdk/v2.yaml", "pkg/billing/contract.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"sdk":     {Path: "pkg/sdk"},
+			"client":  {Path: "pkg/client", DependsOn: []string{"sdk"}},
+			"billing": {Path: "pkg/billing"},
+			"rep":     {Path: "pkg/rep", DependsOn: []string{"billing"}},
+		},
+	}
+	allBase := []scope.TreeRef{
+		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
+		{Path: "pkg/billing/contract.yaml", Mode: "100644", OID: "b1"},
+		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s1"},
+	}
+
+	// 1) Round 1 touches client; Round 2 adds unrelated rep (billing contract unchanged in B).
+	r1Entries := []scope.CodeReviewEntry{
+		{Path: "pkg/client/c.go", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
+	}
+	r1Rel := pruneRelevantBaseContracts(r1Entries, allBase, cfg, cfg)
+	prevSnap := &ReviewedSnapshot{Entries: r1Entries, BaseContracts: r1Rel}
+
+	r2Entries := []scope.CodeReviewEntry{
+		{Path: "pkg/client/c.go", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
+		{Path: "pkg/rep/r.go", BaseMode: "100644", BaseOID: "r1", CandMode: "100644", CandOID: "r2"},
+	}
+	r2Rel := pruneRelevantBaseContracts(r2Entries, allBase, cfg, cfg)
+	clsAddMod := classifyIncremental(r2Entries, r2Rel, cfg, cfg, nil, prevSnap, nil)
+	if len(clsAddMod.UpstreamChangedContracts) != 0 {
+		t.Errorf("adding unrelated module must not falsely report upstream contract change, got %v", clsAddMod.UpstreamChangedContracts)
+	}
+	edgesAddMod := buildContractEdges([]ChangedFile{{Path: "pkg/rep/r.go", Module: "rep"}}, clsAddMod.Reference, clsAddMod.UpstreamChangedContracts, cfg, cfg, nil)
+	for _, e := range edgesAddMod {
+		if e.Kind == "upstream_contract_changed" {
+			t.Errorf("unexpected false upstream_contract_changed edge: %+v", e)
+		}
+	}
+
+	// 2) Reverting a previously edited module (r2 -> r1) must not report pruned contract as deleted.
+	prevSnap2 := &ReviewedSnapshot{Entries: r2Entries, BaseContracts: r2Rel}
+	clsRevertMod := classifyIncremental(r1Entries, r1Rel, cfg, cfg, nil, prevSnap2, nil)
+	if len(clsRevertMod.UpstreamChangedContracts) != 0 {
+		t.Errorf("reverting module must not falsely report pruned contract deletion, got %v", clsRevertMod.UpstreamChangedContracts)
+	}
+
+	// 3) Touching unowned root go.mod (full retention) and reverting it must not report false upstream changes.
+	r2RootEntries := []scope.CodeReviewEntry{
+		{Path: "go.mod", BaseMode: "100644", BaseOID: "m1", CandMode: "100644", CandOID: "m2"},
+		{Path: "pkg/client/c.go", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
+	}
+	r2RootRel := pruneRelevantBaseContracts(r2RootEntries, allBase, cfg, cfg)
+	clsRoot := classifyIncremental(r2RootEntries, r2RootRel, cfg, cfg, nil, prevSnap, nil)
+	if len(clsRoot.UpstreamChangedContracts) != 0 {
+		t.Errorf("touching root go.mod must not falsely report upstream contract change, got %v", clsRoot.UpstreamChangedContracts)
+	}
+	prevSnapRoot := &ReviewedSnapshot{Entries: r2RootEntries, BaseContracts: r2RootRel}
+	clsRevertRoot := classifyIncremental(r1Entries, r1Rel, cfg, cfg, nil, prevSnapRoot, nil)
+	if len(clsRevertRoot.UpstreamChangedContracts) != 0 {
+		t.Errorf("reverting root go.mod must not falsely report upstream contract deletion, got %v", clsRevertRoot.UpstreamChangedContracts)
+	}
+
+	// 4) Genuine upstream contract addition & deletion inside interactive scope MUST still be detected.
+	allBaseWithNew := append(append([]scope.TreeRef(nil), allBase...), scope.TreeRef{Path: "pkg/sdk/v2.yaml", Mode: "100644", OID: "sv2"})
+	relWithNew := pruneRelevantBaseContracts(r1Entries, allBaseWithNew, cfg, cfg)
+	clsRealAdd := classifyIncremental(r1Entries, relWithNew, cfg, cfg, nil, prevSnap, nil)
+	if len(clsRealAdd.UpstreamChangedContracts) != 1 || clsRealAdd.UpstreamChangedContracts[0] != "pkg/sdk/v2.yaml" {
+		t.Errorf("genuine upstream contract addition missed: got %v", clsRealAdd.UpstreamChangedContracts)
+	}
+
+	allBaseDeleted := []scope.TreeRef{
+		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
+		{Path: "pkg/billing/contract.yaml", Mode: "100644", OID: "b1"},
+	}
+	relDeleted := pruneRelevantBaseContracts(r1Entries, allBaseDeleted, cfg, cfg)
+	clsRealDel := classifyIncremental(r1Entries, relDeleted, cfg, cfg, nil, prevSnap, nil)
+	if len(clsRealDel.UpstreamChangedContracts) != 1 || clsRealDel.UpstreamChangedContracts[0] != "pkg/sdk/contract.yaml" {
+		t.Errorf("genuine upstream contract deletion missed: got %v", clsRealDel.UpstreamChangedContracts)
+	}
+
+	// 5) Genuine upstream contract change when owner module itself is touched MUST NOT produce self-loop edge,
+	// while still emitting edge to touched consumer module.
+	edgesSelf := buildContractEdges(
+		[]ChangedFile{{Path: "pkg/sdk/sdk.go", Module: "sdk"}},
+		[]ReferenceFile{{Path: "pkg/client/c.go", Module: "client", Reason: "upstream_contract_changed"}},
+		[]string{"pkg/sdk/contract.yaml"},
+		cfg, cfg, nil,
+	)
+	hasClientEdge := false
+	for _, e := range edgesSelf {
+		if e.Kind == "upstream_contract_changed" && e.Source == e.Target {
+			t.Errorf("self-loop upstream_contract_changed edge must not be emitted: %+v", e)
+		}
+		if e.Kind == "upstream_contract_changed" && e.Source == "sdk" && e.Target == "client" && e.ContractPath == "pkg/sdk/contract.yaml" {
+			hasClientEdge = true
+		}
+	}
+	if !hasClientEdge {
+		t.Errorf("expected sdk -> client upstream_contract_changed edge, got %+v", edgesSelf)
+	}
+}
+
+func TestComputeUnifiedDiffTrailingNewlineBidirectional(t *testing.T) {
+	// 1) Remove trailing newline on identical final line.
+	dRem, hRem, linesRem, addRem, delRem := computeUnifiedDiff("nl.txt", []byte("same\n"), []byte("same"))
+	wantRem := "--- a/nl.txt\n+++ b/nl.txt\n@@ -1,1 +1,1 @@\n-same\n+same\n\\ No newline at end of file\n"
+	if dRem != wantRem || len(hRem) != 1 || linesRem != 4 || addRem != 1 || delRem != 1 {
+		t.Errorf("remove-EOF-NL mismatch:\ngot (%d hunks, lines=%d, +%d/-%d):\n%q\nwant:\n%q", len(hRem), linesRem, addRem, delRem, dRem, wantRem)
+	}
+
+	// 2) Add trailing newline on identical final line.
+	dAdd, hAdd, linesAdd, addAdd, delAdd := computeUnifiedDiff("nl.txt", []byte("same"), []byte("same\n"))
+	wantAdd := "--- a/nl.txt\n+++ b/nl.txt\n@@ -1,1 +1,1 @@\n-same\n\\ No newline at end of file\n+same\n"
+	if dAdd != wantAdd || len(hAdd) != 1 || linesAdd != 4 || addAdd != 1 || delAdd != 1 {
+		t.Errorf("add-EOF-NL mismatch:\ngot (%d hunks, lines=%d, +%d/-%d):\n%q\nwant:\n%q", len(hAdd), linesAdd, addAdd, delAdd, dAdd, wantAdd)
+	}
+
+	// 3) Earlier line changed AND distant final line lost trailing newline -> both hunks emitted accurately.
+	oldMulti := "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+	newMulti := "L1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10"
+	dMulti, hMulti, _, addMulti, delMulti := computeUnifiedDiff("m.txt", []byte(oldMulti), []byte(newMulti))
+	if len(hMulti) != 2 || addMulti != 2 || delMulti != 2 || !strings.Contains(dMulti, "-l10\n+l10\n\\ No newline at end of file\n") {
+		t.Errorf("multi-hunk EOF-NL mismatch: hunks=%d +%d/-%d\n%s", len(hMulti), addMulti, delMulti, dMulti)
+	}
+}
+
+func TestSplitOversizedUnitAndMultiReviewerDeepSubdirs(t *testing.T) {
+	cfg := config.RepoConfig{
+		Modules: map[string]config.ModuleConfig{
+			"inner": {Path: "pkg/inner"},
+		},
+	}
+
+	// 1) Single module within capacity, explicit --reviewers 2, nested pkg/inner/{a,b} -> 5+5 split by subdir.
+	var ten []ChangedFile
+	for i := 0; i < 10; i++ {
+		sub := "a"
+		if i >= 5 {
+			sub = "b"
+		}
+		ten = append(ten, ChangedFile{
+			Path:      fmt.Sprintf("pkg/inner/%s/f%02d.go", sub, i),
+			Module:    "inner",
+			DiffLines: 10,
+			DiffBytes: 200,
+		})
+	}
+	gTen := buildReviewGroups(ten, nil, nil, cfg, 2, true)
+	if len(gTen) != 2 || len(gTen[0].Paths) != 5 || len(gTen[1].Paths) != 5 {
+		t.Fatalf("expected 5+5 subdir split for single module with --reviewers 2, got %+v", gTen)
+	}
+	if !strings.HasPrefix(gTen[0].Paths[0], "pkg/inner/a/") || !strings.HasPrefix(gTen[1].Paths[0], "pkg/inner/b/") {
+		t.Errorf("expected a/b subdir grouping, got %v / %v", gTen[0].Paths[0], gTen[1].Paths[0])
+	}
+
+	// 2) Nested multi-level oversized bucket: a/* (10), b/x/* (15), b/y/* (15) -> 3 groups [10, 15, 15].
+	var nested []ChangedFile
+	for i := 0; i < 10; i++ {
+		nested = append(nested, ChangedFile{Path: fmt.Sprintf("pkg/inner/a/f%02d.go", i), Module: "inner", DiffLines: 10, DiffBytes: 200})
+	}
+	for i := 0; i < 15; i++ {
+		nested = append(nested, ChangedFile{Path: fmt.Sprintf("pkg/inner/b/x/f%02d.go", i), Module: "inner", DiffLines: 10, DiffBytes: 200})
+	}
+	for i := 0; i < 15; i++ {
+		nested = append(nested, ChangedFile{Path: fmt.Sprintf("pkg/inner/b/y/f%02d.go", i), Module: "inner", DiffLines: 10, DiffBytes: 200})
+	}
+	gNested := buildReviewGroups(nested, nil, nil, cfg, 3, true)
+	if len(gNested) != 3 || len(gNested[0].Paths) != 10 || len(gNested[1].Paths) != 15 || len(gNested[2].Paths) != 15 {
+		t.Fatalf("expected [10, 15, 15] nested subdir groups, got %+v", gNested)
+	}
+
+	// 3) Flat leaf directory fallback: 30 files in one leaf dir still split cleanly within MaxGroupTextFiles.
+	var flat []ChangedFile
+	for i := 0; i < 30; i++ {
+		flat = append(flat, ChangedFile{Path: fmt.Sprintf("pkg/inner/flat/f%02d.go", i), Module: "inner", DiffLines: 10, DiffBytes: 200})
+	}
+	gFlat := buildReviewGroups(flat, nil, nil, cfg, 2, true)
+	if len(gFlat) != 2 || gFlat[0].TextFiles > MaxGroupTextFiles || gFlat[1].TextFiles > MaxGroupTextFiles {
+		t.Fatalf("flat leaf dir fallback unexpected: %+v", gFlat)
 	}
 }

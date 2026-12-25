@@ -19,9 +19,6 @@ import (
 	"github.com/no7mks/mdf/internal/store"
 )
 
-// crStdin allows tests to inject stdin for --record - without mutating shared Context.
-var crStdin io.Reader = os.Stdin
-
 func init() {
 	const (
 		summary = "执行增量对抗代码审查打包、结果落账（--record）或只读门禁核验（--check）"
@@ -227,6 +224,10 @@ func parseCRArgs(args []string) (crCLIArgs, error) {
 }
 
 func runCR(ctx *Context, args []string) error {
+	return runCRWithStdin(ctx, args, os.Stdin)
+}
+
+func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 	cliArgs, err := parseCRArgs(args)
 	if err != nil {
 		return err
@@ -256,7 +257,7 @@ func runCR(ctx *Context, args []string) error {
 
 	var recordInput review.RecordInput
 	if cliArgs.recordMode {
-		recordInput, err = loadRecordInput(cliArgs.recordPath, crStdin)
+		recordInput, err = loadRecordInput(cliArgs.recordPath, stdin)
 		if err != nil {
 			return err
 		}
@@ -336,16 +337,8 @@ func runCR(ctx *Context, args []string) error {
 	if runErr != nil {
 		// Emit structured stdout JSON ONLY for business ERR_REVIEW_BLOCKED; all rejection/internal errors keep stdout == "".
 		if code, ok := errcode.CodeOf(runErr); ok && code == review.ErrReviewBlocked {
-			env := dispatch.Envelope{
-				SchemaVersion: dispatch.SchemaVersion,
-				Command:       "code-review",
-				OK:            false,
-				Data:          report,
-				DispatchHint:  hint,
-				Warnings:      warnings,
-			}
-			if writeErr := dispatch.WriteJSON(ctx.Stdout, env); writeErr != nil {
-				return errcode.Wrap(errcode.ErrInternal, "write json output", writeErr)
+			if writeErr := writeCREnvelope(ctx.Stdout, false, report, hint, warnings); writeErr != nil {
+				return writeErr
 			}
 		}
 		return runErr
@@ -364,30 +357,22 @@ func runCR(ctx *Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		summary := review.BuildOutputSummary(report, absOutput, pktSHA)
-		stdoutEnv := dispatch.Envelope{
-			SchemaVersion: dispatch.SchemaVersion,
-			Command:       "code-review",
-			OK:            true,
-			Data:          summary,
-			DispatchHint:  hint,
-			Warnings:      warnings,
-		}
-		if err := dispatch.WriteJSON(ctx.Stdout, stdoutEnv); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-		}
-		return nil
+		return writeCREnvelope(ctx.Stdout, true, review.BuildOutputSummary(report, absOutput, pktSHA), hint, warnings)
 	}
 
+	return writeCREnvelope(ctx.Stdout, true, report, hint, warnings)
+}
+
+func writeCREnvelope(w io.Writer, ok bool, data any, hint *dispatch.Hint, warnings []string) error {
 	env := dispatch.Envelope{
 		SchemaVersion: dispatch.SchemaVersion,
 		Command:       "code-review",
-		OK:            true,
-		Data:          report,
+		OK:            ok,
+		Data:          data,
 		DispatchHint:  hint,
 		Warnings:      warnings,
 	}
-	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
+	if err := dispatch.WriteJSON(w, env); err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
 	}
 	return nil

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/scope"
@@ -160,8 +161,8 @@ func buildReviewGroups(
 
 	units := buildAtomicUnits(normal)
 	if len(units) == 1 && availableReviewers > 1 {
-		// Split single module by directory when multiple reviewers were requested.
-		units = splitUnitByDir(units[0], 1)
+		// Split single module at the shallowest diverging directory when multiple reviewers were requested.
+		units, _ = splitUnitByFirstDivergingDir(units[0], 1)
 	}
 
 	k := availableReviewers
@@ -200,7 +201,7 @@ func buildReviewGroups(
 		exceedsHard := len(cur) > 0 && (curText+u.textFiles > MaxGroupTextFiles || curLines+u.diffLines > MaxGroupDiffLines || curBytes+u.diffBytes > MaxGroupDiffBytes)
 		mustSplitForBalance := len(cur) > 0 && remGroupsNeeded > 1 && remUnits == remGroupsNeeded-1
 		exceedsSoft := len(cur) > 0 && remGroupsNeeded > 1 &&
-			(curBytes >= softBytes || curLines >= softLines || curText >= softFiles)
+			(curBytes >= softBytes || (softLines > 0 && curLines >= softLines) || (softFiles > 0 && curText >= softFiles))
 
 		if exceedsHard || mustSplitForBalance || exceedsSoft {
 			flush()
@@ -244,15 +245,43 @@ func splitOversizedUnit(u packUnit, depth int) []packUnit {
 	if u.textFiles <= MaxGroupTextFiles && u.diffLines <= MaxGroupDiffLines && u.diffBytes <= MaxGroupDiffBytes {
 		return []packUnit{u}
 	}
-	sub := splitUnitByDir(u, depth)
+	sub, usedDepth := splitUnitByFirstDivergingDir(u, depth)
 	if len(sub) > 1 {
 		var out []packUnit
 		for _, s := range sub {
-			out = append(out, splitOversizedUnit(s, depth+1)...)
+			out = append(out, splitOversizedUnit(s, usedDepth+1)...)
 		}
 		return out
 	}
 	return chunkUnitByCapacity(u)
+}
+
+func splitUnitByFirstDivergingDir(u packUnit, startDepth int) ([]packUnit, int) {
+	maxD := maxDirDepth(u.files)
+	if startDepth < 1 {
+		startDepth = 1
+	}
+	for d := startDepth; d <= maxD; d++ {
+		sub := splitUnitByDir(u, d)
+		if len(sub) > 1 {
+			return sub, d
+		}
+	}
+	return []packUnit{u}, maxD
+}
+
+func maxDirDepth(files []ChangedFile) int {
+	maxD := 0
+	for _, f := range files {
+		dir := path.Dir(f.Path)
+		if dir == "." {
+			continue
+		}
+		if d := strings.Count(dir, "/") + 1; d > maxD {
+			maxD = d
+		}
+	}
+	return maxD
 }
 
 func splitUnitByDir(u packUnit, depth int) []packUnit {
@@ -291,28 +320,11 @@ func dirPrefixAtDepth(p string, depth int) string {
 	if dir == "." {
 		return "."
 	}
-	segs := splitSlash(dir)
+	segs := strings.Split(dir, "/")
 	if depth >= len(segs) {
 		return dir
 	}
-	res := segs[0]
-	for i := 1; i < depth; i++ {
-		res += "/" + segs[i]
-	}
-	return res
-}
-
-func splitSlash(s string) []string {
-	var out []string
-	start := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] == '/' {
-			out = append(out, s[start:i])
-			start = i + 1
-		}
-	}
-	out = append(out, s[start:])
-	return out
+	return strings.Join(segs[:depth], "/")
 }
 
 func chunkUnitByCapacity(u packUnit) []packUnit {
@@ -437,8 +449,10 @@ func buildContractEdges(
 		}
 		for _, src := range owned {
 			for _, consumer := range reverseClosure([]string{src}, candCfg.Modules) {
-				if _, ok := touchedMods[consumer]; ok {
-					add(ContractEdge{Kind: "upstream_contract_changed", Source: src, Target: consumer, ContractPath: cp})
+				if consumer != src {
+					if _, ok := touchedMods[consumer]; ok {
+						add(ContractEdge{Kind: "upstream_contract_changed", Source: src, Target: consumer, ContractPath: cp})
+					}
 				}
 			}
 		}
@@ -447,8 +461,10 @@ func buildContractEdges(
 	// 3) module_dependency
 	for m := range touchedMods {
 		for _, dep := range candCfg.Modules[m].DependsOn {
-			if _, ok := touchedMods[dep]; ok {
-				add(ContractEdge{Kind: "module_dependency", Source: m, Target: dep})
+			if dep != m {
+				if _, ok := touchedMods[dep]; ok {
+					add(ContractEdge{Kind: "module_dependency", Source: m, Target: dep})
+				}
 			}
 		}
 	}

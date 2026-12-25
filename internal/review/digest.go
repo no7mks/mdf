@@ -125,6 +125,64 @@ func ComputeCodeDigest(
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
+type relevantContractScope struct {
+	retainAll bool
+	mInteract map[string]struct{}
+	mods      map[string]config.ModuleConfig
+}
+
+func buildRelevantContractScope(
+	entries []scope.CodeReviewEntry,
+	candCfg, baseCfg config.RepoConfig,
+) relevantContractScope {
+	allContractPrefixes := append(append([]string(nil), candCfg.Contracts...), baseCfg.Contracts...)
+	mOur := make(map[string]struct{})
+	hasUnownedNonContract := false
+	for _, e := range entries {
+		mods := matchModulesByPath(e.Path, candCfg.Modules)
+		if len(mods) == 0 {
+			if !scope.MatchesAnyPrefix(e.Path, allContractPrefixes) {
+				hasUnownedNonContract = true
+			}
+			continue
+		}
+		for _, m := range mods {
+			mOur[m] = struct{}{}
+		}
+	}
+	if hasUnownedNonContract {
+		return relevantContractScope{retainAll: true, mods: candCfg.Modules}
+	}
+	seeds := sortedMapKeys(mOur)
+	mInteract := make(map[string]struct{}, len(seeds))
+	for _, m := range seeds {
+		mInteract[m] = struct{}{}
+	}
+	for _, m := range forwardClosure(seeds, candCfg.Modules) {
+		mInteract[m] = struct{}{}
+	}
+	for _, m := range reverseClosure(seeds, candCfg.Modules) {
+		mInteract[m] = struct{}{}
+	}
+	return relevantContractScope{mInteract: mInteract, mods: candCfg.Modules}
+}
+
+func (s relevantContractScope) includes(contractPath string) bool {
+	if s.retainAll {
+		return true
+	}
+	owned := matchModulesByPath(contractPath, s.mods)
+	if len(owned) == 0 {
+		return true
+	}
+	for _, m := range owned {
+		if _, ok := s.mInteract[m]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // pruneRelevantBaseContracts filters BaseContracts to global unowned contracts plus
 // module contracts owned by M_interact = M_our ∪ forwardClosure(M_our) ∪ reverseClosure(M_our).
 // If any non-contract P_our path is unowned by any module (e.g. root go.mod/Makefile), all
@@ -137,52 +195,17 @@ func pruneRelevantBaseContracts(
 	if len(baseContracts) == 0 {
 		return nil
 	}
-	allContractPrefixes := append(append([]string(nil), candCfg.Contracts...), baseCfg.Contracts...)
-	mOur := make(map[string]struct{})
-	hasUnownedNonContract := false
-	for _, e := range changed {
-		mods := matchModulesByPath(e.Path, candCfg.Modules)
-		if len(mods) == 0 {
-			if !scope.MatchesAnyPrefix(e.Path, allContractPrefixes) {
-				hasUnownedNonContract = true
-			}
-			continue
-		}
-		for _, m := range mods {
-			mOur[m] = struct{}{}
-		}
-	}
-
 	sortedBase := append([]scope.TreeRef(nil), baseContracts...)
 	sort.Slice(sortedBase, func(i, j int) bool { return sortedBase[i].Path < sortedBase[j].Path })
-	if hasUnownedNonContract {
+
+	relScope := buildRelevantContractScope(changed, candCfg, baseCfg)
+	if relScope.retainAll {
 		return sortedBase
 	}
-
-	seeds := sortedMapKeys(mOur)
-	mInteract := make(map[string]struct{}, len(seeds))
-	for _, m := range seeds {
-		mInteract[m] = struct{}{}
-	}
-	for _, m := range forwardClosure(seeds, candCfg.Modules) {
-		mInteract[m] = struct{}{}
-	}
-	for _, m := range reverseClosure(seeds, candCfg.Modules) {
-		mInteract[m] = struct{}{}
-	}
-
 	out := make([]scope.TreeRef, 0, len(sortedBase))
 	for _, c := range sortedBase {
-		owned := matchModulesByPath(c.Path, candCfg.Modules)
-		if len(owned) == 0 {
+		if relScope.includes(c.Path) {
 			out = append(out, c)
-			continue
-		}
-		for _, m := range owned {
-			if _, ok := mInteract[m]; ok {
-				out = append(out, c)
-				break
-			}
 		}
 	}
 	return out
@@ -193,7 +216,7 @@ func pruneRelevantBaseContracts(
 func classifyIncremental(
 	entries []scope.CodeReviewEntry,
 	relContracts []scope.TreeRef,
-	candCfg config.RepoConfig,
+	candCfg, baseCfg config.RepoConfig,
 	curRules []scope.TreeRef,
 	prevSnap *ReviewedSnapshot,
 	findings []Finding,
@@ -232,8 +255,10 @@ func classifyIncremental(
 	// Detect review_rules changes (content deltas + prefix list changes).
 	globalRuleChanged, localRuleMods, ruleDiffs := diffReviewRules(prevSnap.RulePrefixes, prevSnap.ReviewRules, candCfg.ReviewRules, curRules, candCfg.Modules)
 
-	// Detect upstream BaseContracts changes.
-	globalUpstreamChanged, upstreamAffectedMods, upstreamChangedPaths := diffBaseContracts(prevSnap.BaseContracts, relContracts, candCfg.Modules)
+	// Detect upstream BaseContracts changes while ignoring cross-round pruning scope shifts.
+	prevRelScope := buildRelevantContractScope(prevSnap.Entries, candCfg, baseCfg)
+	curRelScope := buildRelevantContractScope(sortedEntries, candCfg, baseCfg)
+	globalUpstreamChanged, upstreamAffectedMods, upstreamChangedPaths := diffBaseContracts(prevSnap.BaseContracts, relContracts, prevRelScope, curRelScope, candCfg.Modules)
 
 	// Pass 1: identify changed (D).
 	var changed []classifiedEntry
@@ -400,6 +425,7 @@ func diffReviewRules(
 
 func diffBaseContracts(
 	prevContracts, curContracts []scope.TreeRef,
+	prevScope, curScope relevantContractScope,
 	mods map[string]config.ModuleConfig,
 ) (globalChanged bool, affectedMods map[string]struct{}, changedPaths []string) {
 	affectedMods = make(map[string]struct{})
@@ -422,8 +448,22 @@ func diffBaseContracts(
 	for _, p := range sortedMapKeys(all) {
 		pc, pOK := prevMap[p]
 		cc, cOK := curMap[p]
-		if pOK && cOK && pc.Mode == cc.Mode && pc.OID == cc.OID {
-			continue
+		if pOK && cOK {
+			if pc.Mode == cc.Mode && pc.OID == cc.OID {
+				continue
+			}
+		} else if !pOK {
+			// Only report a contract absent from prevSnap as newly added if prevSnap's
+			// interactive scope would have retained it (otherwise it was merely pruned).
+			if !prevScope.includes(p) {
+				continue
+			}
+		} else {
+			// Only report a contract absent from curContracts as deleted if the current
+			// interactive scope would still retain it (otherwise it was merely pruned).
+			if !curScope.includes(p) {
+				continue
+			}
 		}
 		changedPaths = append(changedPaths, p)
 		owned := matchModulesByPath(p, mods)

@@ -110,45 +110,47 @@ func TestParseCRArgsMatrix(t *testing.T) {
 }
 
 func TestGitCRPairedNegativesN1ToN10(t *testing.T) {
+	t.Parallel()
 	bin := getSharedVerifyBin(t)
+	// Shared strictly read-only fixture repo reused by N-CR1/N-CR2/N-CR8;
+	// each subtest still performs its own independent SnapshotDir + AssertRepoUnchanged check.
+	readOnlyRepo := setupCRRepo(t)
 
 	// N-CR1: invalid CLI flags / mutual exclusion + recovery.
 	t.Run("N-CR1_invalid_usage", func(t *testing.T) {
 		t.Parallel()
-		repo := setupCRRepo(t)
-		before := testutil.SnapshotDir(t, repo)
-		code, out, errOut := runCLI(t, bin, repo, "cr", "--record", "x.json", "--read-only")
+		before := testutil.SnapshotDir(t, readOnlyRepo)
+		code, out, errOut := runCLI(t, bin, readOnlyRepo, "cr", "--record", "x.json", "--read-only")
 		testutil.AssertExitErrCode(t, code, out, errOut, 2, errcode.ErrInvalidUsage)
-		testutil.AssertRepoUnchanged(t, repo, before)
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 
-		code, out, errOut = runCLI(t, bin, repo, "cr", "--against", "v4", "--read-only")
+		code, out, errOut = runCLI(t, bin, readOnlyRepo, "cr", "--against", "v4", "--read-only")
 		if code != 0 || errOut != "" {
 			t.Fatalf("N-CR1 recovery failed: code=%d err=%s", code, errOut)
 		}
-		testutil.AssertRepoUnchanged(t, repo, before)
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 	})
 
 	// N-CR2: invalid --output inside repo / .git / existing dir + recovery outside repo.
 	t.Run("N-CR2_output_boundary", func(t *testing.T) {
 		t.Parallel()
-		repo := setupCRRepo(t)
 		extDir := t.TempDir()
-		before := testutil.SnapshotDir(t, repo)
+		before := testutil.SnapshotDir(t, readOnlyRepo)
 		for _, badOut := range []string{
-			filepath.Join(repo, "in-repo.json"),
-			filepath.Join(repo, ".git", "in-git.json"),
+			filepath.Join(readOnlyRepo, "in-repo.json"),
+			filepath.Join(readOnlyRepo, ".git", "in-git.json"),
 			extDir,
 		} {
-			code, out, errOut := runCLI(t, bin, repo, "cr", "--against", "v4", "--read-only", "--output", badOut)
+			code, out, errOut := runCLI(t, bin, readOnlyRepo, "cr", "--against", "v4", "--read-only", "--output", badOut)
 			testutil.AssertExitErrCode(t, code, out, errOut, 2, errcode.ErrInvalidUsage)
-			testutil.AssertRepoUnchanged(t, repo, before)
+			testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 		}
 		goodOut := filepath.Join(extDir, "out.json")
-		code, out, errOut := runCLI(t, bin, repo, "cr", "--against", "v4", "--read-only", "--output", goodOut)
+		code, out, errOut := runCLI(t, bin, readOnlyRepo, "cr", "--against", "v4", "--read-only", "--output", goodOut)
 		if code != 0 || errOut != "" || !strings.Contains(out, goodOut) {
 			t.Fatalf("N-CR2 recovery failed: code=%d out=%s err=%s", code, out, errOut)
 		}
-		testutil.AssertRepoUnchanged(t, repo, before)
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 	})
 
 	// N-CR3: non-git directory + recovery via git init.
@@ -291,20 +293,20 @@ func TestGitCRPairedNegativesN1ToN10(t *testing.T) {
 	// N-CR8: missing --against target ref or unresolved base under --check/--record + recovery.
 	t.Run("N-CR8_target_not_found", func(t *testing.T) {
 		t.Parallel()
-		repo := setupCRRepo(t)
-		before := testutil.SnapshotDir(t, repo)
-		code, out, errOut := runCLI(t, bin, repo, "cr", "--against", "nonexistent-ref", "--read-only")
+		before := testutil.SnapshotDir(t, readOnlyRepo)
+		code, out, errOut := runCLI(t, bin, readOnlyRepo, "cr", "--against", "nonexistent-ref", "--read-only")
 		testutil.AssertExitErrCode(t, code, out, errOut, 1, errcode.ErrTargetNotFound)
-		testutil.AssertRepoUnchanged(t, repo, before)
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 
-		code, out, errOut = runCLI(t, bin, repo, "cr", "--check", "--against", "nonexistent-ref")
+		code, out, errOut = runCLI(t, bin, readOnlyRepo, "cr", "--check", "--against", "nonexistent-ref")
 		testutil.AssertExitErrCode(t, code, out, errOut, 1, errcode.ErrTargetNotFound)
-		testutil.AssertRepoUnchanged(t, repo, before)
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 
-		code, _, errOut = runCLI(t, bin, repo, "cr", "--against", "v4", "--read-only")
+		code, _, errOut = runCLI(t, bin, readOnlyRepo, "cr", "--against", "v4", "--read-only")
 		if code != 0 || errOut != "" {
 			t.Fatalf("N-CR8 recovery failed: code=%d err=%s", code, errOut)
 		}
+		testutil.AssertRepoUnchanged(t, readOnlyRepo, before)
 	})
 
 	// N-CR9: --record missing file / dir / unknown expected_digest / malformed JSON + recovery.
@@ -384,6 +386,7 @@ func TestGitCRPairedNegativesN1ToN10(t *testing.T) {
 }
 
 func TestE2ECRReadOnlyOutputZeroSideEffects(t *testing.T) {
+	t.Parallel()
 	bin := getSharedVerifyBin(t)
 	repo := setupCRRepo(t)
 	// Add dirty tracked edit, untracked file, symlink, and oversized >2 MiB binary file.
@@ -445,6 +448,7 @@ func TestE2ECRReadOnlyOutputZeroSideEffects(t *testing.T) {
 }
 
 func TestE2ECRSameP2ThreeStateDriftAndWorktreeTargetPrefetch(t *testing.T) {
+	t.Parallel()
 	bin := getSharedVerifyBin(t)
 	repo := setupCRRepo(t)
 
@@ -510,12 +514,9 @@ func TestE2ECRSameP2ThreeStateDriftAndWorktreeTargetPrefetch(t *testing.T) {
 	f.Status = review.FindingResolved
 	fDef := review.Finding{ID: "F-DEF", Status: review.FindingDeferred, Severity: review.SeverityP3, Path: "pkg/app/app.go", Summary: "later"}
 	payload, _ := json.Marshal(review.RecordInput{CodeDigest: rDrift.CodeDigest, Findings: []review.Finding{f, fDef}})
-	origStdin := crStdin
-	crStdin = bytes.NewReader(payload)
-	defer func() { crStdin = origStdin }()
 	var stdoutBuf, stderrBuf bytes.Buffer
 	ctx := &Context{Stdout: &stdoutBuf, Stderr: &stderrBuf, WorkDir: repo, Registry: defaultRegistry}
-	if err := runCR(ctx, []string{"--record", "-"}); err != nil {
+	if err := runCRWithStdin(ctx, []string{"--record", "-"}, bytes.NewReader(payload)); err != nil {
 		t.Fatalf("--record - recovery failed: %v", err)
 	}
 	ok, rDone, _ := decodeCREnvelope(t, stdoutBuf.String())
@@ -525,6 +526,7 @@ func TestE2ECRSameP2ThreeStateDriftAndWorktreeTargetPrefetch(t *testing.T) {
 }
 
 func TestRunCRInProcessPaths(t *testing.T) {
+	t.Parallel()
 	repo := setupCRRepo(t)
 	extDir := t.TempDir()
 

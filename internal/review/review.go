@@ -17,7 +17,6 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
-	"github.com/no7mks/mdf/internal/store"
 )
 
 // ErrReviewBlocked is the machine error code returned when review gate checks
@@ -192,7 +191,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 		prevSnap = state.LastReviewed
 	}
 
-	cls := classifyIncremental(entries, relContracts, resolved.candCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
+	cls := classifyIncremental(entries, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
 	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, &rep); err != nil {
 		return Report{}, nil, err
 	}
@@ -483,9 +482,6 @@ func resolveHeadConfig(probe gitprobe.ProbeResult, curCfg, baseCfg config.RepoCo
 	if hOK && bOK && hEntry.OID == bEntry.OID {
 		return baseCfg, ""
 	}
-	if !hOK {
-		return config.DefaultRepoConfig(), ""
-	}
 	return config.DefaultRepoConfig(), ""
 }
 
@@ -720,6 +716,3 @@ func nowUTC(nowFn func() time.Time) string {
 	}
 	return time.Now().UTC().Format(time.RFC3339)
 }
-
-// Keep unused-check clean for store import used in snapshot.go / finding.go.
-var _ = store.StatSlug

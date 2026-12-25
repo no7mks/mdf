@@ -134,52 +134,31 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	// R1: EmptyScope == true
 	if resolved.candScope.EmptyScope {
 		rep.EmptyScope = true
+		var finalFindings []Finding
 		if len(input.Findings) == 0 {
 			state, warns, err := loadReviewStateReadOnly(opts.Repo.CommonDir, opts.DeliverySlug)
 			if err != nil {
 				return Report{}, nil, err
 			}
 			rep.Warnings = append(rep.Warnings, warns...)
-			open, blocking, summary := summarizeFindings(state.Findings)
-			rep.Findings = state.Findings
-			rep.OpenFindings = open
-			rep.BlockingOpenCount = blocking
-			rep.DeferredDisprovedSummary = summary
-			if blocking == 0 {
-				rep.Action = "noop_empty_scope"
-				rep.PassGate = true
-				return rep, nil, nil
+			finalFindings = state.Findings
+		} else {
+			merged, warns, err := persistReviewUpdate(opts.Repo.CommonDir, opts.DeliverySlug, input.Findings, nil, now)
+			if err != nil {
+				return Report{}, nil, err
 			}
-			rep.Action = "blocked"
-			rep.PassGate = false
-			rep.Reason = "blocking_findings"
-			rep.NextAction = "fix_blocking_findings"
-			return rep, buildDispatchHint(opts, resolved.candCfg, rep, collectOpenFindingPaths(open)),
-				errcode.New(ErrReviewBlocked, fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
+			rep.Warnings = append(rep.Warnings, warns...)
+			rep.Recorded = true
+			finalFindings = merged.Findings
 		}
-
-		merged, warns, err := persistReviewUpdate(opts.Repo.CommonDir, opts.DeliverySlug, input.Findings, nil, now)
-		if err != nil {
-			return Report{}, nil, err
-		}
-		rep.Warnings = append(rep.Warnings, warns...)
-		open, blocking, summary := summarizeFindings(merged.Findings)
-		rep.Findings = merged.Findings
-		rep.OpenFindings = open
-		rep.BlockingOpenCount = blocking
-		rep.DeferredDisprovedSummary = summary
-		rep.Recorded = true
+		open, blocking := applyFindingSummary(&rep, finalFindings)
 		if blocking == 0 {
 			rep.Action = "noop_empty_scope"
 			rep.PassGate = true
 			return rep, nil, nil
 		}
-		rep.Action = "blocked"
-		rep.PassGate = false
-		rep.Reason = "blocking_findings"
-		rep.NextAction = "fix_blocking_findings"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, collectOpenFindingPaths(open)),
-			errcode.New(ErrReviewBlocked, fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
+		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
+			collectOpenFindingPaths(open), fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
@@ -195,13 +174,9 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			return Report{}, nil, err
 		}
 		rep.Warnings = append(rep.Warnings, warns...)
-		open, blocking, summary := summarizeFindings(state.Findings)
-		rep.Findings = state.Findings
-		rep.OpenFindings = open
-		rep.BlockingOpenCount = blocking
-		rep.DeferredDisprovedSummary = summary
+		applyFindingSummary(&rep, state.Findings)
 
-		cls := classifyIncremental(resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.candScope.ReviewRules, state.LastReviewed, state.Findings)
+		cls := classifyIncremental(resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, state.LastReviewed, state.Findings)
 		if err := populatePackDetails(ctx, opts, cand, resolved, state.LastReviewed, cls, &rep); err != nil {
 			return Report{}, nil, err
 		}
@@ -229,18 +204,10 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			return Report{}, nil, err
 		}
 		rep.Warnings = append(rep.Warnings, warns...)
-		open, blocking, summary := summarizeFindings(merged.Findings)
-		rep.Findings = merged.Findings
-		rep.OpenFindings = open
-		rep.BlockingOpenCount = blocking
-		rep.DeferredDisprovedSummary = summary
+		applyFindingSummary(&rep, merged.Findings)
 		rep.Recorded = true
-		rep.Action = "blocked"
-		rep.PassGate = false
-		rep.Reason = "submodule_dirty"
-		rep.NextAction = "clean_or_commit_submodule_then_review"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, nil),
-			errcode.New(ErrReviewBlocked, "review record blocked: submodule has dirty working tree")
+		return blockedReport(opts, resolved.candCfg, rep, "submodule_dirty", "clean_or_commit_submodule_then_review",
+			nil, "review record blocked: submodule has dirty working tree")
 	}
 
 	// R4 / R5: matching code_digest & !SubmoduleDirty -> upsert findings + update last_reviewed + prune stale snapshots.
@@ -270,25 +237,33 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	}
 	pruneStaleSnapshots(crSnapshotDir(opts.Repo.CommonDir, opts.DeliverySlug), keepOIDs)
 
-	open, blocking, summary := summarizeFindings(merged.Findings)
-	rep.Findings = merged.Findings
-	rep.OpenFindings = open
-	rep.BlockingOpenCount = blocking
-	rep.DeferredDisprovedSummary = summary
+	open, blocking := applyFindingSummary(&rep, merged.Findings)
 	rep.Recorded = true
-
 	if blocking > 0 {
-		rep.Action = "blocked"
-		rep.PassGate = false
-		rep.Reason = "blocking_findings"
-		rep.NextAction = "fix_blocking_findings"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, collectOpenFindingPaths(open)),
-			errcode.New(ErrReviewBlocked, fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
+		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
+			collectOpenFindingPaths(open), fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
 	}
 
 	rep.Action = "recorded"
 	rep.PassGate = true
 	return rep, nil, nil
+}
+
+func applyFindingSummary(rep *Report, findings []Finding) ([]Finding, int) {
+	open, blocking, summary := summarizeFindings(findings)
+	rep.Findings = findings
+	rep.OpenFindings = open
+	rep.BlockingOpenCount = blocking
+	rep.DeferredDisprovedSummary = summary
+	return open, blocking
+}
+
+func blockedReport(opts Options, candCfg config.RepoConfig, rep Report, reason, nextAction string, scopePaths []string, msg string) (Report, *dispatch.Hint, error) {
+	rep.Action = "blocked"
+	rep.PassGate = false
+	rep.Reason = reason
+	rep.NextAction = nextAction
+	return rep, buildDispatchHint(opts, candCfg, rep, scopePaths), errcode.New(ErrReviewBlocked, msg)
 }
 
 func persistReviewUpdate(commonDir, slug string, incoming []Finding, newSnap *ReviewedSnapshot, now string) (ReviewState, []string, error) {

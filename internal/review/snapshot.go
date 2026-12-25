@@ -2,7 +2,6 @@ package review
 
 import (
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -160,9 +159,6 @@ func pruneStaleSnapshots(snapDir string, keepOIDs map[string]struct{}) {
 	}
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return
-		}
 		return
 	}
 	for _, de := range entries {

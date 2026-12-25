@@ -227,9 +227,6 @@ func parseBatchStream(r io.Reader, oids []string) (map[string]BatchObject, error
 			}
 		} else {
 			sniffLen := int64(binarySniffBytes)
-			if size < sniffLen {
-				sniffLen = size
-			}
 			sniff := make([]byte, sniffLen)
 			if _, err := io.ReadFull(br, sniff); err != nil {
 				return nil, fmt.Errorf("read oversized sniff for %s: %w", reqOID, err)
@@ -626,6 +623,19 @@ func computeUnifiedDiff(path string, oldData, newData []byte) (diffText string, 
 
 	ops := diffLineSlices(oldLines, newLines)
 
+	// When only the trailing EOF newline changed on an otherwise identical final line,
+	// turn that final opEqual into a standard delete+insert pair so hunk ranges,
+	// added/deleted counts, and "\ No newline at end of file" markers match unified diff.
+	if oldNL != newNL && len(oldLines) > 0 && len(newLines) > 0 && len(ops) > 0 {
+		last := ops[len(ops)-1]
+		if last.kind == opEqual && last.oldN == len(oldLines) && last.newN == len(newLines) {
+			ops = append(ops[:len(ops)-1],
+				diffOp{kind: opDelete, text: last.text, oldN: last.oldN},
+				diffOp{kind: opInsert, text: last.text, newN: last.newN},
+			)
+		}
+	}
+
 	// Group into unified diff hunks with 3 lines of context.
 	const ctxLines = 3
 	type hunkRange struct{ start, end int }
@@ -651,13 +661,6 @@ func computeUnifiedDiff(path string, oldData, newData []byte) (diffText string, 
 		}
 	}
 
-	if len(ranges) == 0 && oldNL != newNL && len(oldLines) > 0 {
-		lo := len(ops) - 1
-		if lo < 0 {
-			lo = 0
-		}
-		ranges = append(ranges, hunkRange{start: lo, end: len(ops)})
-	}
 	if len(ranges) == 0 {
 		return "", nil, 0, 0, 0
 	}
@@ -751,17 +754,6 @@ func computeUnifiedDiff(path string, oldData, newData []byte) (diffText string, 
 				}
 			}
 		}
-		// Handle newline-only change at end of identical final line.
-		if oldNL != newNL && len(oldLines) > 0 && len(newLines) > 0 && r.end == len(ops) {
-			last := ops[r.end-1]
-			if last.kind == opEqual && last.oldN == len(oldLines) && last.newN == len(newLines) {
-				if !oldNL {
-					hb.WriteString("\\ No newline at end of file\n")
-					diffLines++
-				}
-			}
-		}
-
 		hunkStr := hb.String()
 		out.WriteString(hunkStr)
 		hunks = append(hunks, HunkDescriptor{

@@ -166,10 +166,12 @@ func TestE2ESelfRepoCheckBootstrap(t *testing.T) {
 }
 
 func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 
 	// N-C1: Invalid CLI args -> ERR_INVALID_USAGE exit 2 + zero writes -> valid calls recover.
 	t.Run("N-C1 invalid check and validate args recover", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "branch", "-M", "v4")
 		before := testutil.SnapshotDir(t, repo)
@@ -198,6 +200,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-C2: Non-Git empty dir -> ERR_NOT_GIT_REPO exit 1 + zero writes -> git init -b v4 -> recovers (unborn + warning).
 	t.Run("N-C2 non-git dir recovers after git init", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		before := testutil.SnapshotDir(t, dir)
 		for _, args := range [][]string{{"check"}, {"check", "--full"}} {
@@ -217,6 +220,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-C3: Repo/User config errors -> ERR_CONFIG_INVALID exit 1 + zero writes -> fix -> recovers.
 	t.Run("N-C3 invalid repo and user config recover", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -258,6 +262,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-C4: Symmetric pin mismatch -> ERR_PIN_MISMATCH exit 1 + zero writes -> fix -> recovers.
 	t.Run("N-C4 symmetric pin mismatch recovers", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -282,6 +287,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-C5: Merge conflict + shallow clone missing merge-base -> ERR_MERGE_CONFLICT / ERR_SHALLOW_HISTORY -> recovers.
 	t.Run("N-C5 merge conflict and shallow clone recover", func(t *testing.T) {
+		t.Parallel()
 		// 5a: Merge conflict
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "branch", "-M", "v4")
@@ -348,6 +354,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-C6: All 7 business rule violations + branch deletion dead link -> ERR_CHECK_FAILED exit 1 + zero writes -> in-place recovery to exit 0!
 	t.Run("N-C6 all 7 check rules and deletion dead link recover in place", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "branch", "-M", "v4")
 
