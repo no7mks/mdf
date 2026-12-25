@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -118,43 +117,43 @@ type SuggestedDoc struct {
 
 // UpdatePlan is the deterministic preparation payload for mdf fu / fact-update.
 type UpdatePlan struct {
-	Mode               string           `json:"mode"`
-	Candidate          Candidate        `json:"candidate"`
-	TargetRef          string           `json:"target_ref"`
-	Branch             string           `json:"branch"`
-	BranchKind         scope.BranchKind `json:"branch_kind"`
-	DeliverySlug       string           `json:"delivery_slug,omitempty"`
-	EmptyScope         bool             `json:"empty_scope"`
-	NarrowDiagnostic   bool             `json:"narrow_diagnostic,omitempty"`
-	FactDigest         string           `json:"fact_digest,omitempty"`
-	PrimaryDocs        []string         `json:"primary_docs,omitempty"`
-	RelatedDocs        []string         `json:"related_docs,omitempty"`
-	OmittedLeafDocs    []string         `json:"omitted_leaf_docs,omitempty"`
-	DeletedFactDocs    []string         `json:"deleted_fact_docs,omitempty"`
-	SuggestedNewDocs   []SuggestedDoc   `json:"suggested_new_docs,omitempty"`
-	DeletedSurfaces    []SurfaceSignal  `json:"deleted_surfaces,omitempty"`
-	Signals            []SurfaceSignal  `json:"signals,omitempty"`
-	CheckFindings      []CheckFinding   `json:"check_findings,omitempty"`
-	ImpactNotice       []ImpactNotice   `json:"impact_notice,omitempty"`
-	Warnings           []string         `json:"warnings,omitempty"`
+	Mode             string           `json:"mode"`
+	Candidate        Candidate        `json:"candidate"`
+	TargetRef        string           `json:"target_ref"`
+	Branch           string           `json:"branch"`
+	BranchKind       scope.BranchKind `json:"branch_kind"`
+	DeliverySlug     string           `json:"delivery_slug,omitempty"`
+	EmptyScope       bool             `json:"empty_scope"`
+	NarrowDiagnostic bool             `json:"narrow_diagnostic,omitempty"`
+	FactDigest       string           `json:"fact_digest,omitempty"`
+	PrimaryDocs      []string         `json:"primary_docs,omitempty"`
+	RelatedDocs      []string         `json:"related_docs,omitempty"`
+	OmittedLeafDocs  []string         `json:"omitted_leaf_docs,omitempty"`
+	DeletedFactDocs  []string         `json:"deleted_fact_docs,omitempty"`
+	SuggestedNewDocs []SuggestedDoc   `json:"suggested_new_docs,omitempty"`
+	DeletedSurfaces  []SurfaceSignal  `json:"deleted_surfaces,omitempty"`
+	Signals          []SurfaceSignal  `json:"signals,omitempty"`
+	CheckFindings    []CheckFinding   `json:"check_findings,omitempty"`
+	ImpactNotice     []ImpactNotice   `json:"impact_notice,omitempty"`
+	Warnings         []string         `json:"warnings,omitempty"`
 }
 
 // OutputSummary is emitted to stdout when --output writes the full audit packet to disk.
 type OutputSummary struct {
-	Mode            string           `json:"mode"`
-	Candidate       Candidate        `json:"candidate"`
-	TargetRef       string           `json:"target_ref"`
-	Branch          string           `json:"branch"`
-	BranchKind      scope.BranchKind `json:"branch_kind"`
-	Status          Status           `json:"status"`
-	EmptyScope      bool             `json:"empty_scope"`
-	Cached          bool             `json:"cached,omitempty"`
-	FactDigest      string           `json:"fact_digest,omitempty"`
-	PrimaryCount    int              `json:"primary_count"`
-	RelatedCount    int              `json:"related_count"`
-	SignalCount     int              `json:"signal_count"`
-	OutputPath      string           `json:"output_path"`
-	PacketSHA256    string           `json:"packet_sha256"`
+	Mode         string           `json:"mode"`
+	Candidate    Candidate        `json:"candidate"`
+	TargetRef    string           `json:"target_ref"`
+	Branch       string           `json:"branch"`
+	BranchKind   scope.BranchKind `json:"branch_kind"`
+	Status       Status           `json:"status"`
+	EmptyScope   bool             `json:"empty_scope"`
+	Cached       bool             `json:"cached,omitempty"`
+	FactDigest   string           `json:"fact_digest,omitempty"`
+	PrimaryCount int              `json:"primary_count"`
+	RelatedCount int              `json:"related_count"`
+	SignalCount  int              `json:"signal_count"`
+	OutputPath   string           `json:"output_path"`
+	PacketSHA256 string           `json:"packet_sha256"`
 }
 
 // Options configures a single-invocation fact evaluation, audit, quick check, record, or update plan.
@@ -226,36 +225,22 @@ func ResolveConfigs(
 				return config.RepoConfig{}, config.RepoConfig{}, false, false, pErr
 			}
 			cfgT = parsed
+		} else if loader != nil {
+			data, rErr := loader.HeadReader()(".mdf/config.yaml")
+			if rErr != nil {
+				return config.RepoConfig{}, config.RepoConfig{}, false, false, errcode.Wrap(errcode.ErrInternal, "read HEAD .mdf/config.yaml", rErr)
+			}
+			parsed, pErr := config.ParseRepoConfigBytes(data)
+			if pErr != nil {
+				return config.RepoConfig{}, config.RepoConfig{}, false, false, pErr
+			}
+			cfgT = parsed
 		} else {
 			wEntry, wOK := probe.W.Get(".mdf/config.yaml")
-			reused := false
-			if wOK && wEntry.OID == hEntry.OID && loader != nil && loader.repoRoot != "" {
-				// Verify disk bytes still match hEntry.OID before reusing workCfg.
-				if data, rErr := loader.HeadReader()(".mdf/config.yaml"); rErr == nil {
-					if matchesGitBlobOID(data, hEntry.OID) {
-						cfgT = workCfg
-						reused = true
-					}
-				}
-			}
-			if !reused {
-				if loader == nil {
-					if wOK && wEntry.OID == hEntry.OID {
-						cfgT = workCfg
-					} else {
-						cfgT = config.DefaultRepoConfig()
-					}
-				} else {
-					data, rErr := loader.HeadReader()(".mdf/config.yaml")
-					if rErr != nil {
-						return config.RepoConfig{}, config.RepoConfig{}, false, false, errcode.Wrap(errcode.ErrInternal, "read HEAD .mdf/config.yaml", rErr)
-					}
-					parsed, pErr := config.ParseRepoConfigBytes(data)
-					if pErr != nil {
-						return config.RepoConfig{}, config.RepoConfig{}, false, false, pErr
-					}
-					cfgT = parsed
-				}
+			if wOK && wEntry.OID == hEntry.OID {
+				cfgT = workCfg
+			} else {
+				cfgT = config.DefaultRepoConfig()
 			}
 		}
 	}
@@ -508,7 +493,7 @@ func ComputeImpactNotice(cfg config.RepoConfig, changedDocs []string) []ImpactNo
 		return nil
 	}
 	var out []ImpactNotice
-	modNames := sortedModuleNames(cfg.Modules)
+	modNames := sortedMapKeys(cfg.Modules)
 	for _, p := range sortedUnique(changedDocs) {
 		var extraMods []string
 		for _, m := range modNames {
@@ -736,15 +721,6 @@ func matchesAnyNormalized(p string, rawPrefixes []string) bool {
 	return false
 }
 
-func sortedModuleNames(mods map[string]config.ModuleConfig) []string {
-	names := make([]string, 0, len(mods))
-	for m := range mods {
-		names = append(names, m)
-	}
-	sort.Strings(names)
-	return names
-}
-
 func sortedUnique(items []string) []string {
 	if len(items) == 0 {
 		return nil
@@ -762,8 +738,4 @@ func sortedUnique(items []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func isPermissionOrEscapeErr(err error) bool {
-	return errors.Is(err, os.ErrPermission)
 }

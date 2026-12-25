@@ -60,17 +60,6 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 		positional  bool
 	)
 
-	extract := func(arg, flagName string, idx *int) (string, error) {
-		if arg == flagName {
-			if *idx+1 >= len(args) {
-				return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires an argument", flagName))
-			}
-			*idx++
-			return args[*idx], nil
-		}
-		return strings.TrimPrefix(arg, flagName+"="), nil
-	}
-
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if positional {
@@ -90,7 +79,7 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 			if seenAgainst {
 				return fuCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --against")
 			}
-			val, err := extract(arg, "--against", &i)
+			val, err := extractFlagValue(args, arg, "--against", &i)
 			if err != nil {
 				return fuCLIArgs{}, err
 			}
@@ -101,7 +90,7 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 			if out.seenNote {
 				return fuCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --note")
 			}
-			val, err := extract(arg, "--note", &i)
+			val, err := extractFlagValue(args, arg, "--note", &i)
 			if err != nil {
 				return fuCLIArgs{}, err
 			}
@@ -114,7 +103,7 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 			if seenCand {
 				return fuCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --candidate")
 			}
-			val, err := extract(arg, "--candidate", &i)
+			val, err := extractFlagValue(args, arg, "--candidate", &i)
 			if err != nil {
 				return fuCLIArgs{}, err
 			}
@@ -124,7 +113,7 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 			if seenModel {
 				return fuCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --model")
 			}
-			val, err := extract(arg, "--model", &i)
+			val, err := extractFlagValue(args, arg, "--model", &i)
 			if err != nil {
 				return fuCLIArgs{}, err
 			}
@@ -146,14 +135,11 @@ func parseFUArgs(args []string) (fuCLIArgs, error) {
 		}
 	}
 	if seenCand {
-		switch rawCand {
-		case string(fact.CandidateWorktree):
-			out.candidate = fact.CandidateWorktree
-		case string(fact.CandidateHead):
-			out.candidate = fact.CandidateHead
-		default:
-			return fuCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag --candidate must be 'worktree' or 'head', got %q", rawCand))
+		cand, err := parseFactCandidate(rawCand)
+		if err != nil {
+			return fuCLIArgs{}, err
 		}
+		out.candidate = cand
 	} else {
 		out.candidate = fact.CandidateWorktree
 	}

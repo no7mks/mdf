@@ -52,6 +52,28 @@ type faCLIArgs struct {
 	output          string
 }
 
+func extractFlagValue(args []string, arg, flagName string, idx *int) (string, error) {
+	if arg == flagName {
+		if *idx+1 >= len(args) {
+			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires an argument", flagName))
+		}
+		*idx++
+		return args[*idx], nil
+	}
+	return strings.TrimPrefix(arg, flagName+"="), nil
+}
+
+func parseFactCandidate(raw string) (fact.Candidate, error) {
+	switch raw {
+	case string(fact.CandidateWorktree):
+		return fact.CandidateWorktree, nil
+	case string(fact.CandidateHead):
+		return fact.CandidateHead, nil
+	default:
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag --candidate must be 'worktree' or 'head', got %q", raw))
+	}
+}
+
 func parseFAArgs(args []string) (faCLIArgs, error) {
 	var (
 		out         faCLIArgs
@@ -61,17 +83,6 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 		seenOutput  bool
 		rawCand     string
 	)
-
-	extract := func(arg, flagName string, idx *int) (string, error) {
-		if arg == flagName {
-			if *idx+1 >= len(args) {
-				return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires an argument", flagName))
-			}
-			*idx++
-			return args[*idx], nil
-		}
-		return strings.TrimPrefix(arg, flagName+"="), nil
-	}
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -86,7 +97,7 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 			if seenAgainst {
 				return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --against")
 			}
-			val, err := extract(arg, "--against", &i)
+			val, err := extractFlagValue(args, arg, "--against", &i)
 			if err != nil {
 				return faCLIArgs{}, err
 			}
@@ -97,7 +108,7 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 			if out.seenNote {
 				return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --note")
 			}
-			val, err := extract(arg, "--note", &i)
+			val, err := extractFlagValue(args, arg, "--note", &i)
 			if err != nil {
 				return faCLIArgs{}, err
 			}
@@ -110,7 +121,7 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 			if seenCand {
 				return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --candidate")
 			}
-			val, err := extract(arg, "--candidate", &i)
+			val, err := extractFlagValue(args, arg, "--candidate", &i)
 			if err != nil {
 				return faCLIArgs{}, err
 			}
@@ -120,7 +131,7 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 			if seenModel {
 				return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --model")
 			}
-			val, err := extract(arg, "--model", &i)
+			val, err := extractFlagValue(args, arg, "--model", &i)
 			if err != nil {
 				return faCLIArgs{}, err
 			}
@@ -133,7 +144,7 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 			if seenOutput {
 				return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --output")
 			}
-			val, err := extract(arg, "--output", &i)
+			val, err := extractFlagValue(args, arg, "--output", &i)
 			if err != nil {
 				return faCLIArgs{}, err
 			}
@@ -155,14 +166,11 @@ func parseFAArgs(args []string) (faCLIArgs, error) {
 		}
 	}
 	if seenCand {
-		switch rawCand {
-		case string(fact.CandidateWorktree):
-			out.candidate = fact.CandidateWorktree
-		case string(fact.CandidateHead):
-			out.candidate = fact.CandidateHead
-		default:
-			return faCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag --candidate must be 'worktree' or 'head', got %q", rawCand))
+		cand, err := parseFactCandidate(rawCand)
+		if err != nil {
+			return faCLIArgs{}, err
 		}
+		out.candidate = cand
 	} else {
 		out.candidate = fact.CandidateWorktree
 	}
@@ -233,27 +241,35 @@ func runFAWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 		afterProbe(repo.Root)
 	}
 
-	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
-	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
-	proj := scope.Project(scope.ProjectInput{
-		RepoRoot:         repo.Root,
-		Config:           eff.Repo,
-		BaseConfigBytes:  baseCfgBytes,
-		BaseConfigExists: baseCfgExists,
-		HeadConfigBytes:  headCfgBytes,
-		HeadConfigExists: headCfgExists,
-		Probe:            probeRes,
-	})
-
 	// Fresh single-invocation view-isolated BlobLoader (zero global state, zero disk locks).
 	loader := fact.NewBlobLoader(repo.Root, probeRes, nil)
 
-	cfgT, cfgB, baseValid, baseCorrupted, err := fact.ResolveConfigs(probeRes, eff.Repo, cliArgs.candidate, loader)
-	if err != nil {
-		return err
-	}
-	if cErr := loader.ConcurrentErr(); cErr != nil {
-		return cErr
+	var (
+		proj          scope.Projection
+		cfgT          config.RepoConfig
+		cfgB          config.RepoConfig
+		baseValid     bool
+		baseCorrupted bool
+	)
+	if cliArgs.quick || cliArgs.recordClean {
+		baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
+		headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
+		proj = scope.Project(scope.ProjectInput{
+			RepoRoot:         repo.Root,
+			Config:           eff.Repo,
+			BaseConfigBytes:  baseCfgBytes,
+			BaseConfigExists: baseCfgExists,
+			HeadConfigBytes:  headCfgBytes,
+			HeadConfigExists: headCfgExists,
+			Probe:            probeRes,
+		})
+		cfgT, cfgB, baseValid, baseCorrupted, err = fact.ResolveConfigs(probeRes, eff.Repo, cliArgs.candidate, loader)
+		if err != nil {
+			return err
+		}
+		if cErr := loader.ConcurrentErr(); cErr != nil {
+			return cErr
+		}
 	}
 
 	opts := fact.Options{
@@ -299,7 +315,7 @@ func runFAWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 	}
 
 	warnings := mergeVerifyWarnings(
-		collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted || baseCorrupted),
+		collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted || baseCorrupted || report.BaseConfigCorrupted),
 		report.Warnings,
 	)
 	report.Warnings = nil

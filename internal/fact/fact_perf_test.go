@@ -1,6 +1,8 @@
 package fact_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -265,6 +267,29 @@ func TestPerf10k360DocsFactAuditP95(t *testing.T) {
 	}
 
 	gitPath, _ := exec.LookPath("git")
+	binBytes, err := os.ReadFile(binPath)
+	if err != nil {
+		t.Fatalf("read mdf binary for sha256 failed: %v", err)
+	}
+	binSum := sha256.Sum256(binBytes)
+	binSHA256 := hex.EncodeToString(binSum[:])
+	headSHA := strings.TrimSpace(os.Getenv("MDF_PERF_HEAD"))
+	cleanState := strings.TrimSpace(os.Getenv("MDF_PERF_CLEAN"))
+	if headSHA == "" {
+		if out, gErr := exec.Command("git", "rev-parse", "HEAD").Output(); gErr == nil {
+			headSHA = strings.TrimSpace(string(out))
+		}
+	}
+	if cleanState == "" {
+		if out, gErr := exec.Command("git", "status", "--short").Output(); gErr == nil {
+			if len(strings.TrimSpace(string(out))) == 0 {
+				cleanState = "true"
+			} else {
+				cleanState = "false"
+			}
+		}
+	}
+	t.Logf("Provenance: head=%s clean=%s bin_sha256=%s", headSHA, cleanState, binSHA256)
 	t.Logf("Env: goos=%s goarch=%s git=%s repo=%s bin=%s", runtime.GOOS, runtime.GOARCH, gitPath, repoDir, binPath)
 
 	// === [A1] Clean same-base zero diff (W == H == B on v4) ===
@@ -455,8 +480,8 @@ func TestPerf10k360DocsFactAuditP95(t *testing.T) {
 	t.Log(fmtStats("A1Q · Clean Empty fa --against HEAD --quick (<20ms)", 100, stA1Q))
 	t.Log(fmtStats("A2a · Clean Isolated fa --against v4 (<20ms)", 100, stA2a))
 	t.Log(fmtStats("A2aQ· Clean Isolated fa --against v4 --quick (<20ms)", 100, stA2aQ))
-	t.Log(fmtStats("A2b · Dirty Isolated fa --against v4 (<50ms)", 100, stA2b))
-	t.Log(fmtStats("A2bQ· Dirty Isolated fa --against v4 --quick (<50ms)", 100, stA2bQ))
+	t.Log(fmtStats("A2b · Dirty Isolated fa --against v4 (<20ms)", 100, stA2b))
+	t.Log(fmtStats("A2bQ· Dirty Isolated fa --against v4 --quick (<20ms)", 100, stA2bQ))
 	t.Log(fmtStats("B1  · Clean NonEmpty fa --against v4 (<50ms)", 100, stB1))
 	t.Log(fmtStats("B1Q · Clean NonEmpty fa --against v4 --quick (<50ms)", 100, stB1Q))
 	t.Log(fmtStats("B1S · Clean NonEmpty fa (<50ms)", 100, stB1Std))
@@ -473,8 +498,8 @@ func TestPerf10k360DocsFactAuditP95(t *testing.T) {
 		{"A1Q", stA1Q.P95, 20 * time.Millisecond},
 		{"A2a", stA2a.P95, 20 * time.Millisecond},
 		{"A2aQ", stA2aQ.P95, 20 * time.Millisecond},
-		{"A2b", stA2b.P95, 50 * time.Millisecond},
-		{"A2bQ", stA2bQ.P95, 50 * time.Millisecond},
+		{"A2b", stA2b.P95, 20 * time.Millisecond},
+		{"A2bQ", stA2bQ.P95, 20 * time.Millisecond},
 		{"B1", stB1.P95, 50 * time.Millisecond},
 		{"B1Q", stB1Q.P95, 50 * time.Millisecond},
 		{"B1Std", stB1Std.P95, 50 * time.Millisecond},

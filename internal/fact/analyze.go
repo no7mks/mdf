@@ -185,7 +185,7 @@ func analyze(opts Options) (analysisResult, error) {
 	}
 
 	// === Dimension 1: DIRECT_FACT_DOC ===
-	factDocUnion := unionKeySet(idxB.FactDocs, idxT.FactDocs)
+	factDocUnion := unionMapKeys(idxB.FactDocs, idxT.FactDocs)
 	for _, d := range factDocUnion {
 		_, inB := idxB.FactDocs[d]
 		_, inT := idxT.FactDocs[d]
@@ -260,7 +260,7 @@ func analyze(opts Options) (analysisResult, error) {
 
 	// === Dimension 2: DELETED_SURFACE (rules ①②③④) ===
 	// Rule ①: Explicit contract file deleted from T.
-	for _, p := range sortedKeySlice(idxB.Contracts) {
+	for _, p := range sortedMapKeys(idxB.Contracts) {
 		if _, existsT := treeT.Get(p); existsT {
 			continue
 		}
@@ -297,7 +297,7 @@ func analyze(opts Options) (analysisResult, error) {
 				}
 			}
 		}
-		survDocs := sortedKeySlice(survSet)
+		survDocs := sortedMapKeys(survSet)
 		addPrimary(survDocs...)
 		signals = append(signals, SurfaceSignal{
 			Kind:               SignalDeletedSurface,
@@ -310,7 +310,7 @@ func analyze(opts Options) (analysisResult, error) {
 	}
 
 	// Rule ②: Module contract surface emptied (|C_B(M)| > 0 && |C_T(M)| == 0).
-	for _, m := range sortedIntMapKeys(baseModContracts) {
+	for _, m := range sortedMapKeys(baseModContracts) {
 		if baseModContracts[m] <= 0 || candModContracts[m] > 0 {
 			continue
 		}
@@ -326,7 +326,7 @@ func analyze(opts Options) (analysisResult, error) {
 				survSet[d] = struct{}{}
 			}
 		}
-		survDocs := sortedKeySlice(survSet)
+		survDocs := sortedMapKeys(survSet)
 		addPrimary(survDocs...)
 		signals = append(signals, SurfaceSignal{
 			Kind:               SignalDeletedSurface,
@@ -338,7 +338,7 @@ func analyze(opts Options) (analysisResult, error) {
 	}
 
 	// Rule ③: Whole module removed or behavioral sources emptied while old module docs survive.
-	for _, m := range sortedModuleNames(cfgB.Modules) {
+	for _, m := range sortedMapKeys(cfgB.Modules) {
 		_, survivesInCfg := cfgT.Modules[m]
 		emptied := !survivesInCfg || (baseModSources[m] > 0 && candModSources[m] == 0)
 		if !emptied {
@@ -366,7 +366,7 @@ func analyze(opts Options) (analysisResult, error) {
 	}
 
 	// Rule ④: Surviving fact doc's own-module exact tracked files deleted / silently stripped.
-	for _, d := range sortedKeySlice(idxB.FactDocs) {
+	for _, d := range sortedMapKeys(idxB.FactDocs) {
 		if _, survivesT := idxT.FactDocs[d]; !survivesT {
 			continue
 		}
@@ -427,7 +427,7 @@ func analyze(opts Options) (analysisResult, error) {
 
 	// === Dimension 3: ContractDelta & strict 1-hop UPSTREAM_CONTRACT_CHANGED ===
 	contractDeltaSet := make(map[string]struct{})
-	for _, p := range unionKeySet(idxB.Contracts, idxT.Contracts) {
+	for _, p := range unionMapKeys(idxB.Contracts, idxT.Contracts) {
 		_, inB := idxB.Contracts[p]
 		_, inT := idxT.Contracts[p]
 		_, inDiff := diffSet[p]
@@ -435,7 +435,7 @@ func analyze(opts Options) (analysisResult, error) {
 			contractDeltaSet[p] = struct{}{}
 		}
 	}
-	contractDelta := sortedKeySlice(contractDeltaSet)
+	contractDelta := sortedMapKeys(contractDeltaSet)
 
 	for _, p := range contractDelta {
 		impactedSrcSet[p] = struct{}{}
@@ -456,7 +456,7 @@ func analyze(opts Options) (analysisResult, error) {
 				exactDocsTSet[d] = struct{}{}
 			}
 		}
-		exactDocsT := sortedKeySlice(exactDocsTSet)
+		exactDocsT := sortedMapKeys(exactDocsTSet)
 		addPrimary(exactDocsT...)
 
 		if len(owners) == 0 && len(exactDocsT) == 0 {
@@ -513,7 +513,7 @@ func analyze(opts Options) (analysisResult, error) {
 
 	// Local module topology change (only changed modules, never repo-wide broadcast).
 	if _, cfgChanged := diffSet[".mdf/config.yaml"]; cfgChanged {
-		allMods := unionModuleNames(cfgB.Modules, cfgT.Modules)
+		allMods := unionMapKeys(cfgB.Modules, cfgT.Modules)
 		for _, m := range allMods {
 			mcB, okB := cfgB.Modules[m]
 			mcT, okT := cfgT.Modules[m]
@@ -550,7 +550,7 @@ func analyze(opts Options) (analysisResult, error) {
 	}
 
 	// === Dimension 4: PRIVATE_IMPL_FALLBACK (#35) & deleted unlinked private fallback ===
-	sourceUnion := unionStringMapKeys(idxB.SourceModule, idxT.SourceModule)
+	sourceUnion := unionMapKeys(idxB.SourceModule, idxT.SourceModule)
 	for _, p := range sourceUnion {
 		if _, isCB := idxB.Contracts[p]; isCB {
 			continue
@@ -578,7 +578,7 @@ func analyze(opts Options) (analysisResult, error) {
 			}
 		}
 		if len(exactDocsTSet) > 0 {
-			addPrimary(sortedKeySlice(exactDocsTSet)...)
+			addPrimary(sortedMapKeys(exactDocsTSet)...)
 			if modB != "" {
 				impactedModSet[modB] = struct{}{}
 			}
@@ -603,7 +603,7 @@ func analyze(opts Options) (analysisResult, error) {
 				}
 			}
 		}
-		for _, m := range sortedKeySlice(ownerSet) {
+		for _, m := range sortedMapKeys(ownerSet) {
 			impactedModSet[m] = struct{}{}
 			mcT, survives := cfgT.Modules[m]
 			if !survives || candModSources[m] == 0 {
@@ -663,15 +663,15 @@ func analyze(opts Options) (analysisResult, error) {
 		delete(omittedSet, d)
 	}
 
-	rep.PrimaryDocs = sortedKeySlice(primarySet)
-	rep.RelatedDocs = sortedKeySlice(relatedSet)
-	rep.OmittedLeafDocs = sortedKeySlice(omittedSet)
-	rep.DeletedFactDocs = sortedKeySlice(deletedFactSet)
-	rep.ImpactedModules = sortedKeySlice(impactedModSet)
+	rep.PrimaryDocs = sortedMapKeys(primarySet)
+	rep.RelatedDocs = sortedMapKeys(relatedSet)
+	rep.OmittedLeafDocs = sortedMapKeys(omittedSet)
+	rep.DeletedFactDocs = sortedMapKeys(deletedFactSet)
+	rep.ImpactedModules = sortedMapKeys(impactedModSet)
 	for _, sm := range dirtySubmodules {
 		impactedSrcSet[sm] = struct{}{}
 	}
-	rep.ImpactedSources = sortedKeySlice(impactedSrcSet)
+	rep.ImpactedSources = sortedMapKeys(impactedSrcSet)
 	rep.Signals = dedupeSortSignals(signals)
 	rep.ImpactNotice = ComputeImpactNotice(cfgT, changedFactDocs)
 
@@ -821,7 +821,7 @@ func hasStage1FactTrigger(
 		if !baseValid {
 			return true
 		}
-		for _, m := range unionModuleNames(cfgB.Modules, cfgT.Modules) {
+		for _, m := range unionMapKeys(cfgB.Modules, cfgT.Modules) {
 			mcB, okB := cfgB.Modules[m]
 			mcT, okT := cfgT.Modules[m]
 			if okB != okT || !moduleFactConfigEqual(mcB, mcT) {
@@ -838,10 +838,11 @@ func hasStage1FactTrigger(
 }
 
 // contractModules implements the R2 / R2-1 four-tier ordered fallback for a single view V:
-//   Tier 1: Non-root module path longest exact-segment prefix (mc.Path != ".")
-//   Tier 2: idxV.DocModules[p] explicit module fact-doc ownership
-//   Tier 3: Root module mc.Path == "." fallback (sorted last-wins consistent with factindex)
-//   Tier 4: External contract SourceExactDocs fallback, pruning transitive downstream consumers on cfgV DAG
+//
+//	Tier 1: Non-root module path longest exact-segment prefix (mc.Path != ".")
+//	Tier 2: idxV.DocModules[p] explicit module fact-doc ownership
+//	Tier 3: Root module mc.Path == "." fallback (sorted last-wins consistent with factindex)
+//	Tier 4: External contract SourceExactDocs fallback, pruning transitive downstream consumers on cfgV DAG
 func contractModules(
 	p string,
 	cfgV config.RepoConfig,
@@ -879,7 +880,7 @@ func contractModules(
 	if len(rawRefSet) == 0 {
 		return nil, 4
 	}
-	rawRefs := sortedKeySlice(rawRefSet)
+	rawRefs := sortedMapKeys(rawRefSet)
 	var kept []string
 	for _, m := range rawRefs {
 		pruned := false
@@ -915,7 +916,7 @@ func mergeContractOwners(
 	if len(uSet) == 0 {
 		return nil
 	}
-	allU := sortedKeySlice(uSet)
+	allU := sortedMapKeys(uSet)
 
 	keep := make(map[string]struct{}, len(allU))
 	// Explicit Tier 1-3 owners are kept unconditionally.
@@ -953,13 +954,13 @@ func mergeContractOwners(
 	if tierT == 4 {
 		checkTier4(ownersT, reachT)
 	}
-	return sortedKeySlice(keep)
+	return sortedMapKeys(keep)
 }
 
 func longestModulePathMatch(p string, mods map[string]config.ModuleConfig, includeRoot bool) (string, bool) {
 	bestMod := ""
 	bestDepth := -1
-	for _, name := range sortedModuleNames(mods) {
+	for _, name := range sortedMapKeys(mods) {
 		mp := mods[name].Path
 		if mp == "" {
 			continue
@@ -990,7 +991,7 @@ func rootModuleMatch(mods map[string]config.ModuleConfig) (string, bool) {
 	rootMod := ""
 	found := false
 	// Sorted iteration last-wins matches factindex/index.go:341-346 segTrie.insert semantics.
-	for _, name := range sortedModuleNames(mods) {
+	for _, name := range sortedMapKeys(mods) {
 		if mods[name].Path == "." {
 			rootMod = name
 			found = true
@@ -1084,7 +1085,7 @@ func buildDirectConsumers(modsB, modsT map[string]config.ModuleConfig) map[strin
 
 	out := make(map[string][]string, len(revSet))
 	for up, set := range revSet {
-		out[up] = sortedKeySlice(set)
+		out[up] = sortedMapKeys(set)
 	}
 	return out
 }
@@ -1202,7 +1203,7 @@ func keySetsEqual(a, b map[string]struct{}) bool {
 	return true
 }
 
-func unionKeySet(a, b map[string]struct{}) []string {
+func unionMapKeys[V any](a, b map[string]V) []string {
 	m := make(map[string]struct{}, len(a)+len(b))
 	for k := range a {
 		m[k] = struct{}{}
@@ -1210,44 +1211,10 @@ func unionKeySet(a, b map[string]struct{}) []string {
 	for k := range b {
 		m[k] = struct{}{}
 	}
-	return sortedKeySlice(m)
+	return sortedMapKeys(m)
 }
 
-func unionStringMapKeys(a, b map[string]string) []string {
-	m := make(map[string]struct{}, len(a)+len(b))
-	for k := range a {
-		m[k] = struct{}{}
-	}
-	for k := range b {
-		m[k] = struct{}{}
-	}
-	return sortedKeySlice(m)
-}
-
-func unionModuleNames(a, b map[string]config.ModuleConfig) []string {
-	m := make(map[string]struct{}, len(a)+len(b))
-	for k := range a {
-		m[k] = struct{}{}
-	}
-	for k := range b {
-		m[k] = struct{}{}
-	}
-	return sortedKeySlice(m)
-}
-
-func sortedKeySlice(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedIntMapKeys(m map[string]int) []string {
+func sortedMapKeys[V any](m map[string]V) []string {
 	if len(m) == 0 {
 		return nil
 	}

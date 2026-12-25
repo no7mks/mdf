@@ -324,16 +324,16 @@ modules:
       - consumer
 `
 			baseFiles := map[string]string{
-				"main.go":                          "package main\n",
-				"proto/root.proto":                 "syntax = \"proto3\";\n",
-				"SPEC.md":                          "# Root Spec\n",
-				"pkg/api/api.go":                   "package api\n",
-				"pkg/consumer/c.go":                "package consumer\n",
-				"pkg/grandchild/g.go":              "package grandchild\n",
-				"docs/system/root.md":              "# Root\n",
-				"docs/system/api/overview.md":      "# API Overview\n\nSee [spec](spec.md).\n",
-				"docs/system/api/spec.md":          "# API Spec\n\nContract v1.\n",
-				"docs/system/consumer/overview.md": "# Consumer\n\nUses [api spec](../api/spec.md) and [root spec](../../../SPEC.md).\n",
+				"main.go":                            "package main\n",
+				"proto/root.proto":                   "syntax = \"proto3\";\n",
+				"SPEC.md":                            "# Root Spec\n",
+				"pkg/api/api.go":                     "package api\n",
+				"pkg/consumer/c.go":                  "package consumer\n",
+				"pkg/grandchild/g.go":                "package grandchild\n",
+				"docs/system/root.md":                "# Root\n",
+				"docs/system/api/overview.md":        "# API Overview\n\nSee [spec](spec.md).\n",
+				"docs/system/api/spec.md":            "# API Spec\n\nContract v1.\n",
+				"docs/system/consumer/overview.md":   "# Consumer\n\nUses [api spec](../api/spec.md) and [root spec](../../../SPEC.md).\n",
 				"docs/system/grandchild/overview.md": "# Grandchild\n",
 			}
 
@@ -406,6 +406,36 @@ modules:
 				}
 				if !foundUntouched {
 					t.Errorf("expected untouched api DELETED_SURFACE signal, got %+v", rep.Signals)
+				}
+				// Actually invoke QuickAudit & PrepareUpdate on this DELETED_SURFACE scenario.
+				qProbe := gitprobe.ProbeResult{
+					Branch:       "feat/del-md-contract",
+					BaseState:    gitprobe.BaseResolved,
+					BaseOID:      strings.Repeat("a", 40),
+					HeadOID:      strings.Repeat("b", 40),
+					B:            makeTree(r, mergeCfg(filesB, cfgBase)),
+					H:            makeTree(r, mergeCfg(filesT, cfgT)),
+					W:            makeTree(r, mergeCfg(filesT, cfgT)),
+					HistoryBlobs: map[string][]byte{"B:.mdf/config.yaml": []byte(cfgBase)},
+				}
+				qOpts := fact.Options{
+					EffectiveConfig: config.EffectiveConfig{Repo: mustParseCfg(t, cfgT), TargetRef: "v4"},
+					Probe:           qProbe,
+					Candidate:       fact.CandidateWorktree,
+					Loader:          fact.NewBlobLoader("", qProbe, r),
+				}
+				if _, qErr := fact.QuickAudit(qOpts); qErr == nil {
+					t.Fatal("expected QuickAudit to fail with ERR_FACT_FAILED on untouched api DELETED_SURFACE")
+				} else {
+					testutil.AssertErrCode(t, qErr, errcode.ErrFactFailed)
+				}
+				qOpts.Loader = fact.NewBlobLoader("", qProbe, r)
+				plan, _, pErr := fact.PrepareUpdate(qOpts, nil)
+				if pErr != nil {
+					t.Fatalf("PrepareUpdate failed: %v", pErr)
+				}
+				if len(plan.DeletedSurfaces) == 0 {
+					t.Errorf("expected PrepareUpdate.DeletedSurfaces populated, got 0")
 				}
 			})
 
@@ -487,14 +517,14 @@ modules:
       - consumer
 `
 	baseChain := map[string]string{
-		"api/contract.go":                   "package api\n",
-		"api/private.go":                    "package api\n",
-		"api/spec.md":                       "# API Spec\n",
-		"consumer/sdk.go":                   "package consumer\n",
-		"grandchild/g.go":                   "package grandchild\n",
-		"docs/system/api/overview.md":       "# API\n",
-		"docs/system/api/spec.md":           "# API Doc Spec\n",
-		"docs/system/consumer/overview.md":  "# Consumer\n\nLinks [c](../../../api/contract.go) [s](../../../api/spec.md) [d](../api/spec.md).\n",
+		"api/contract.go":                    "package api\n",
+		"api/private.go":                     "package api\n",
+		"api/spec.md":                        "# API Spec\n",
+		"consumer/sdk.go":                    "package consumer\n",
+		"grandchild/g.go":                    "package grandchild\n",
+		"docs/system/api/overview.md":        "# API\n",
+		"docs/system/api/spec.md":            "# API Doc Spec\n",
+		"docs/system/consumer/overview.md":   "# Consumer\n\nLinks [c](../../../api/contract.go) [s](../../../api/spec.md) [d](../api/spec.md).\n",
 		"docs/system/grandchild/overview.md": "# Grandchild\n",
 	}
 
@@ -721,13 +751,13 @@ modules:
       - b
 `
 		filesRevB := map[string]string{
-			"proto/service.proto":       "v1",
-			"a/a.go":                    "package a\n",
-			"b/b.go":                    "package b\n",
-			"ca/ca.go":                  "package ca\n",
-			"cb/cb.go":                  "package cb\n",
-			"docs/system/a/overview.md": "# A [svc](../../../proto/service.proto)\n",
-			"docs/system/b/overview.md": "# B [svc](../../../proto/service.proto)\n",
+			"proto/service.proto":        "v1",
+			"a/a.go":                     "package a\n",
+			"b/b.go":                     "package b\n",
+			"ca/ca.go":                   "package ca\n",
+			"cb/cb.go":                   "package cb\n",
+			"docs/system/a/overview.md":  "# A [svc](../../../proto/service.proto)\n",
+			"docs/system/b/overview.md":  "# B [svc](../../../proto/service.proto)\n",
 			"docs/system/ca/overview.md": "# CA\n",
 			"docs/system/cb/overview.md": "# CB\n",
 		}
@@ -743,9 +773,7 @@ modules:
 		}
 
 		// Peer drop: B has b->a, T drops b->a while both still link proto/service.proto -> both a & b retained.
-		cfgFlatT := strings.ReplaceAll(cfgRevB, "    depends_on:\n      - a\n", "")
-		// Keep ca depends_on a, cb depends_on b:
-		cfgFlatT = `trunk: v4
+		cfgFlatT := `trunk: v4
 merge_mode: pr
 contracts:
   - proto/service.proto
@@ -813,11 +841,11 @@ modules:
     path: pkg/big
 `
 	baseFiles := map[string]string{
-		"pkg/big/contract.go":                "package big\n",
-		"pkg/big/helper.go":                  "package big\n",
-		"pkg/big/other.go":                   "package big\n",
-		"docs/system/big/overview.md":        "# Big Overview\n",
-		"docs/system/big/contract-page.md":   "# Contract\n\nSee [c](../../../pkg/big/contract.go).\n",
+		"pkg/big/contract.go":              "package big\n",
+		"pkg/big/helper.go":                "package big\n",
+		"pkg/big/other.go":                 "package big\n",
+		"docs/system/big/overview.md":      "# Big Overview\n",
+		"docs/system/big/contract-page.md": "# Contract\n\nSee [c](../../../pkg/big/contract.go).\n",
 	}
 	for i := 1; i <= 10; i++ {
 		baseFiles[fmt.Sprintf("docs/system/big/leaf-%02d.md", i)] = fmt.Sprintf("# Leaf %02d\n", i)
@@ -869,16 +897,16 @@ modules:
     path: pkg/keep
 `
 	filesB := map[string]string{
-		"pkg/oldmod/old.go":             "package oldmod\n",
-		"pkg/keep/keep.go":              "package keep\n",
-		"pkg/keep/tracked.go":           "package keep\n",
+		"pkg/oldmod/old.go":              "package oldmod\n",
+		"pkg/keep/keep.go":               "package keep\n",
+		"pkg/keep/tracked.go":            "package keep\n",
 		"docs/system/oldmod/overview.md": "# Old Mod\n",
-		"docs/system/keep/overview.md":  "# Keep\n\nSee [tracked](../../../pkg/keep/tracked.go).\n",
+		"docs/system/keep/overview.md":   "# Keep\n\nSee [tracked](../../../pkg/keep/tracked.go).\n",
 	}
 	filesT := map[string]string{
-		"pkg/keep/keep.go":              "package keep\n",
+		"pkg/keep/keep.go":               "package keep\n",
 		"docs/system/oldmod/overview.md": "# Old Mod\n", // zombie doc survives!
-		"docs/system/keep/overview.md":  "# Keep\n",     // silently stripped link to deleted tracked.go!
+		"docs/system/keep/overview.md":   "# Keep\n",    // silently stripped link to deleted tracked.go!
 	}
 
 	r := newMemGitRunner()
@@ -1278,6 +1306,148 @@ func TestCandidateHeadConfigAndBlobIsolation(t *testing.T) {
 	if baseValid || !baseCorrupted || !reflect.DeepEqual(cfgB.FactRoots, config.DefaultFactRoots) {
 		t.Fatalf("unexpected base fallback: valid=%v corrupted=%v cfgB=%+v", baseValid, baseCorrupted, cfgB)
 	}
+}
+
+func TestResolveConfigsHeadTOCTOUAndRepeatedWMutations(t *testing.T) {
+	t.Parallel()
+
+	headCfgA := "trunk: v4\ncontracts:\n  - pkg/api/v1.go\nmodules:\n  api:\n    path: pkg/api\n"
+	staleWorkCfgB := "trunk: v4\ncontracts:\n  - pkg/dirty/stale.go\nmodules:\n  dirty:\n    path: pkg/dirty\n"
+	mutatedDiskC := "trunk: v4\ncontracts:\n  - pkg/other/c.go\nmodules:\n  other:\n    path: pkg/other\n"
+	mutatedDiskD := "trunk: v4\ncontracts:\n  - pkg/other/d.go\nmodules:\n  other2:\n    path: pkg/other2\n"
+
+	parsedA := mustParseCfg(t, headCfgA)
+	parsedB := mustParseCfg(t, staleWorkCfgB)
+	parsedC := mustParseCfg(t, mutatedDiskC)
+	parsedD := mustParseCfg(t, mutatedDiskD)
+
+	t.Run("TOCTOU when HistoryBlobs omits H config and W reverts to H OID must parse H bytes not reuse stale workCfg", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, ".mdf", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// t1: disk already reverted to committed A before Probe.
+		if err := os.WriteFile(cfgPath, []byte(headCfgA), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := newMemGitRunner()
+		oidA := r.put([]byte(headCfgA))
+		treeA := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: oidA},
+		})
+		// t2: Probe sees W.OID == H.OID == oidA with no HistoryBlobs["H:.mdf/config.yaml"],
+		// while workCfg was parsed at t0 from stale dirty bytes B.
+		probe := gitprobe.ProbeResult{
+			B:            treeA,
+			H:            treeA,
+			W:            treeA,
+			HistoryBlobs: map[string][]byte{},
+		}
+		loader := fact.NewBlobLoader(dir, probe, r)
+		cfgT, cfgB, baseValid, baseCorrupted, err := fact.ResolveConfigs(probe, parsedB, fact.CandidateHead, loader)
+		if err != nil {
+			t.Fatalf("ResolveConfigs failed: %v", err)
+		}
+		if !baseValid || baseCorrupted {
+			t.Fatalf("baseValid=%v baseCorrupted=%v, want true/false", baseValid, baseCorrupted)
+		}
+		if !reflect.DeepEqual(cfgT.Contracts, parsedA.Contracts) || !reflect.DeepEqual(cfgT.Modules, parsedA.Modules) {
+			t.Fatalf("ResolveConfigs wrongly reused stale workCfg:\ngot  contracts=%v modules=%v\nwant contracts=%v modules=%v",
+				cfgT.Contracts, cfgT.Modules, parsedA.Contracts, parsedA.Modules)
+		}
+		if !reflect.DeepEqual(cfgB.Contracts, parsedA.Contracts) {
+			t.Fatalf("cfgB contracts = %v, want %v", cfgB.Contracts, parsedA.Contracts)
+		}
+	})
+
+	t.Run("repeated W mutations while H stays fixed always resolve H real bytes", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, ".mdf", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r := newMemGitRunner()
+		oidA := r.put([]byte(headCfgA))
+		treeH := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: oidA},
+		})
+
+		type step struct {
+			name      string
+			diskBytes *string // nil => removed from disk
+			wOID      string  // "" => absent in probe.W
+			workCfg   config.RepoConfig
+		}
+		sA, sC, sD := headCfgA, mutatedDiskC, mutatedDiskD
+		steps := []step{
+			{name: "W=A_staleWorkB", diskBytes: &sA, wOID: oidA, workCfg: parsedB},
+			{name: "W_postProbeMutatedToC_probeStillA", diskBytes: &sC, wOID: oidA, workCfg: parsedB},
+			{name: "W_changedToD_diffOID", diskBytes: &sD, wOID: blobOID([]byte(mutatedDiskD)), workCfg: parsedD},
+			{name: "W_deleted", diskBytes: nil, wOID: "", workCfg: config.DefaultRepoConfig()},
+			{name: "W_revertedToA_staleWorkC", diskBytes: &sA, wOID: oidA, workCfg: parsedC},
+		}
+		for _, tc := range steps {
+			if tc.diskBytes == nil {
+				_ = os.Remove(cfgPath)
+			} else if err := os.WriteFile(cfgPath, []byte(*tc.diskBytes), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var wEntries map[string]gitprobe.TreeEntry
+			if tc.wOID != "" {
+				wEntries = map[string]gitprobe.TreeEntry{
+					".mdf/config.yaml": {Mode: "100644", OID: tc.wOID},
+				}
+			}
+			probe := gitprobe.ProbeResult{
+				B:            treeH,
+				H:            treeH,
+				W:            gitprobe.NewTreeView(wEntries),
+				HistoryBlobs: map[string][]byte{},
+			}
+			loader := fact.NewBlobLoader(dir, probe, r)
+			cfgT, _, _, _, err := fact.ResolveConfigs(probe, tc.workCfg, fact.CandidateHead, loader)
+			if err != nil {
+				t.Fatalf("step %s: ResolveConfigs failed: %v", tc.name, err)
+			}
+			if loader.ConcurrentErr() != nil {
+				t.Fatalf("step %s: HeadReader must never set ConcurrentErr, got %v", tc.name, loader.ConcurrentErr())
+			}
+			if !reflect.DeepEqual(cfgT.Contracts, parsedA.Contracts) || !reflect.DeepEqual(cfgT.Modules, parsedA.Modules) {
+				t.Fatalf("step %s: got contracts=%v modules=%v, want H contracts=%v modules=%v",
+					tc.name, cfgT.Contracts, cfgT.Modules, parsedA.Contracts, parsedA.Modules)
+			}
+		}
+	})
+
+	t.Run("corrupted H config with W matching H OID and valid stale workCfg still returns ERR_CONFIG_INVALID", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, ".mdf", "config.yaml")
+		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		badHeadCfg := "trunk: v4\nmodel: forbidden-in-repo-cfg\n"
+		if err := os.WriteFile(cfgPath, []byte(badHeadCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r := newMemGitRunner()
+		badOID := r.put([]byte(badHeadCfg))
+		treeBad := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: badOID},
+		})
+		probe := gitprobe.ProbeResult{
+			B:            treeBad,
+			H:            treeBad,
+			W:            treeBad,
+			HistoryBlobs: map[string][]byte{},
+		}
+		loader := fact.NewBlobLoader(dir, probe, r)
+		_, _, _, _, err := fact.ResolveConfigs(probe, parsedA, fact.CandidateHead, loader)
+		if err == nil {
+			t.Fatal("expected ERR_CONFIG_INVALID for corrupted H config even when workCfg was valid")
+		}
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	})
 }
 
 func TestStoreSectionIsolationAndCorruptionSelfHeal(t *testing.T) {
@@ -1764,4 +1934,483 @@ modules:
 	if err != nil || !bVal || bCor || cT.Present || cB.Present {
 		t.Fatalf("ResolveConfigs empty trees unexpected: cT=%+v cB=%+v bVal=%v bCor=%v err=%v", cT, cB, bVal, bCor, err)
 	}
+}
+
+func TestFactNonIOBusinessEdgeBehaviors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Stage 1a+ fast-pass when config unchanged and only isolated/test/ADR files change", func(t *testing.T) {
+		cfg := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+`
+		filesB := map[string]string{
+			"pkg/app/app.go":              "package app\n",
+			"pkg/app/app_test.go":         "package app\n",
+			"docs/system/app/overview.md": "# App\n",
+			"docs/context/adr/001.md":     "# ADR 1\n",
+			"CHANGELOG.md":                "# Changelog\n",
+			"README.md":                   "# Readme\n",
+		}
+		filesT := mapsClone(filesB)
+		filesT["pkg/app/app_test.go"] = "package app\n// edited test\n"
+		filesT["docs/context/adr/001.md"] = "# ADR 1 v2\n"
+		filesT["CHANGELOG.md"] = "# Changelog v2\n"
+		filesT["README.md"] = "# Readme v2\n"
+
+		r := newMemGitRunner()
+		rep, err := runMemAudit(t, r, cfg, cfg, filesB, filesT)
+		if err != nil {
+			t.Fatalf("Audit failed: %v", err)
+		}
+		if !rep.EmptyScope || rep.Status != fact.StatusPassed {
+			t.Fatalf("expected Stage 1a+ fast-pass EmptyScope=true, got %+v", rep)
+		}
+		if r.callCount() != 0 {
+			t.Fatalf("expected 0 git calls on Stage 1a+ fast-pass, got %d", r.callCount())
+		}
+	})
+
+	t.Run("docs:none module topology change with 0 docs on both sides stays empty scope", func(t *testing.T) {
+		cfgB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+  util:
+    path: pkg/util
+    docs: none
+`
+		cfgT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+  util:
+    path: pkg/util
+    docs: none
+    depends_on:
+      - app
+`
+		files := map[string]string{
+			"pkg/app/a.go":                "package app\n",
+			"pkg/util/u.go":               "package util\n",
+			"docs/system/app/overview.md": "# App\n",
+		}
+		r := newMemGitRunner()
+		rep, err := runMemAudit(t, r, cfgB, cfgT, files, files)
+		if err != nil {
+			t.Fatalf("Audit failed: %v", err)
+		}
+		if !rep.EmptyScope || rep.Status != fact.StatusPassed {
+			t.Fatalf("docs:none topology change with 0 docs must be immune (EmptyScope=true), got %+v", rep)
+		}
+	})
+
+	t.Run("mergeContractOwners cross-view asymmetric Tier-4 prune removes B-only consumer when T upstream links contract", func(t *testing.T) {
+		cfg := `trunk: v4
+merge_mode: pr
+source_roots:
+  - api
+  - consumer
+  - grandchild
+fact_roots:
+  - docs/system
+contracts:
+  - proto/ext.proto
+modules:
+  api:
+    path: api
+  consumer:
+    path: consumer
+    depends_on:
+      - api
+  grandchild:
+    path: grandchild
+    depends_on:
+      - consumer
+`
+		// In B: only consumer links proto/ext.proto (tierB=4, ownersB=[consumer]).
+		// In T: api also links proto/ext.proto (tierT=4, ownersT=[api], since consumer is pruned in T).
+		// Asymmetric cross-view merge prunes B's consumer because reachB[consumer][api] && !reachUnion[api][consumer] -> Owners={api}!
+		filesB := map[string]string{
+			"proto/ext.proto":                    "v1\n",
+			"api/a.go":                           "package api\n",
+			"consumer/c.go":                      "package consumer\n",
+			"grandchild/g.go":                    "package grandchild\n",
+			"docs/system/api/overview.md":        "# API\n",
+			"docs/system/consumer/overview.md":   "# Consumer\n\nUses [ext](../../../proto/ext.proto).\n",
+			"docs/system/grandchild/overview.md": "# Grandchild\n",
+		}
+		filesT := mapsClone(filesB)
+		filesT["proto/ext.proto"] = "v2\n"
+		filesT["docs/system/api/overview.md"] = "# API\n\nDefines [ext](../../../proto/ext.proto).\n"
+
+		r := newMemGitRunner()
+		rep, err := runMemAudit(t, r, cfg, cfg, filesB, filesT)
+		if err != nil {
+			t.Fatalf("Audit failed: %v", err)
+		}
+		if !hasSignal(rep.Signals, fact.SignalUpstreamContractChanged, "consumer", "proto/ext.proto") {
+			t.Errorf("expected consumer 1-hop signal from api, got %+v", rep.Signals)
+		}
+		if slices.Contains(rep.PrimaryDocs, "docs/system/grandchild/overview.md") || slices.Contains(rep.RelatedDocs, "docs/system/grandchild/overview.md") {
+			t.Errorf("cross-view Tier-4 prune must exclude consumer from Owners so grandchild is 0-hit: primary=%v related=%v", rep.PrimaryDocs, rep.RelatedDocs)
+		}
+	})
+
+	t.Run("deleted unlinked private source under removed module falls back to surviving root module (includeRoot=true)", func(t *testing.T) {
+		cfgB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  root:
+    path: .
+    docs:
+      - docs/system/root.md
+  oldmod:
+    path: pkg/oldmod
+`
+		cfgT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  root:
+    path: .
+    docs:
+      - docs/system/root.md
+`
+		filesB := map[string]string{
+			"main.go":                        "package main\n",
+			"pkg/oldmod/helper.go":           "package oldmod\n",
+			"docs/system/root.md":            "# Root\n",
+			"docs/system/oldmod/overview.md": "# Oldmod\n",
+		}
+		filesT := map[string]string{
+			"main.go":             "package main\n",
+			"docs/system/root.md": "# Root\n",
+			// pkg/oldmod/helper.go and docs/system/oldmod/overview.md both removed -> Rule ③ len(survDocs)==0 skips,
+			// and deleted helper.go falls back via longestModulePathMatch(..., includeRoot=true) to surviving root!
+		}
+
+		r := newMemGitRunner()
+		rep, err := runMemAudit(t, r, cfgB, cfgT, filesB, filesT)
+		if err != nil {
+			t.Fatalf("Audit failed: %v", err)
+		}
+		if !slices.Contains(rep.RelatedDocs, "docs/system/root.md") {
+			t.Errorf("expected root.md in RelatedDocs via includeRoot fallback, got related=%v primary=%v", rep.RelatedDocs, rep.PrimaryDocs)
+		}
+		// Since oldmod's docs were also removed (len(survDocs)==0), Rule ③ must NOT emit DELETED_SURFACE for oldmod.
+		if countSignalKindForModule(rep.Signals, fact.SignalDeletedSurface, "oldmod") != 0 {
+			t.Errorf("removed module with 0 surviving docs must not emit DELETED_SURFACE ③: %+v", rep.Signals)
+		}
+	})
+
+	t.Run("undocumented contract owner, undocumented direct consumer, and topology change with 0 docs or non-overview docs", func(t *testing.T) {
+		cfgB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+contracts:
+  - pkg/api/contract.go
+modules:
+  api:
+    path: pkg/api
+  consumer:
+    path: pkg/consumer
+    depends_on:
+      - api
+  topo0:
+    path: pkg/topo0
+  toponoov:
+    path: pkg/toponoov
+    docs:
+      - docs/system/toponoov/detail.md
+  topowithov:
+    path: pkg/topowithov
+`
+		cfgT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+contracts:
+  - pkg/api/contract.go
+modules:
+  api:
+    path: pkg/api
+  consumer:
+    path: pkg/consumer
+    depends_on:
+      - api
+  topo0:
+    path: pkg/topo0
+    depends_on:
+      - api
+  toponoov:
+    path: pkg/toponoov
+    docs:
+      - docs/system/toponoov/detail.md
+    depends_on:
+      - api
+  topowithov:
+    path: pkg/topowithov
+    depends_on:
+      - api
+`
+		filesB := map[string]string{
+			"pkg/api/contract.go":                "package api\n",
+			"pkg/consumer/c.go":                  "package consumer\n",
+			"pkg/topo0/t.go":                     "package topo0\n",
+			"pkg/toponoov/t.go":                  "package toponoov\n",
+			"pkg/topowithov/t.go":                "package topowithov\n",
+			"docs/system/toponoov/detail.md":     "# Topo No Overview\n",
+			"docs/system/topowithov/overview.md": "# Topo With Overview\n",
+		}
+		filesT := mapsClone(filesB)
+		filesT["pkg/api/contract.go"] = "package api\n// v2\n"
+
+		r := newMemGitRunner()
+		rep, err := runMemAudit(t, r, cfgB, cfgT, filesB, filesT)
+		if err != nil {
+			t.Fatalf("Audit failed: %v", err)
+		}
+		for _, mod := range []string{"api", "consumer", "topo0"} {
+			if !hasSignal(rep.Signals, fact.SignalUndocumentedModule, mod, "") {
+				t.Errorf("expected SignalUndocumentedModule for %q, got %+v", mod, rep.Signals)
+			}
+		}
+		if !slices.Contains(rep.RelatedDocs, "docs/system/toponoov/detail.md") {
+			t.Errorf("expected non-overview doc fallback in RelatedDocs for toponoov, got %v", rep.RelatedDocs)
+		}
+		if !slices.Contains(rep.RelatedDocs, "docs/system/topowithov/overview.md") {
+			t.Errorf("expected overview doc in RelatedDocs for topowithov, got %v", rep.RelatedDocs)
+		}
+	})
+
+	t.Run("config-only topology change on multi-doc module without overview + docs:none topology + QuickAudit pass after doc revision", func(t *testing.T) {
+		cfgB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  base:
+    path: pkg/base
+  multi:
+    path: pkg/multi
+  util:
+    path: pkg/util
+    docs: none
+`
+		cfgT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  base:
+    path: pkg/base
+  multi:
+    path: pkg/multi
+    depends_on:
+      - base
+  util:
+    path: pkg/util
+    docs: none
+    depends_on:
+      - base
+`
+		filesB := map[string]string{
+			"pkg/base/b.go":                "package base\n",
+			"pkg/multi/m.go":               "package multi\n",
+			"pkg/util/u.go":                "package util\n",
+			"docs/system/base/overview.md": "# Base\n",
+			"docs/system/multi/part-a.md":  "# Part A\n",
+			"docs/system/multi/part-b.md":  "# Part B\n",
+		}
+		r := newMemGitRunner()
+		// Pure config-only topology change (hits Stage 1 condition 5 false branch, docs:none mcT.DocsNone in Stage 2, and len(ov)==0 fallback).
+		repTopo, err := runMemAudit(t, r, cfgB, cfgT, filesB, filesB)
+		if err != nil {
+			t.Fatalf("Audit(topo) failed: %v", err)
+		}
+		if !hasSignal(repTopo.Signals, fact.SignalModuleTopologyChanged, "multi", "") {
+			t.Errorf("expected SignalModuleTopologyChanged for multi, got %+v", repTopo.Signals)
+		}
+		if !slices.Contains(repTopo.RelatedDocs, "docs/system/multi/part-a.md") || !slices.Contains(repTopo.RelatedDocs, "docs/system/multi/part-b.md") {
+			t.Errorf("expected fallback to all ModuleFactDocs when OverviewDocs is empty, got %v", repTopo.RelatedDocs)
+		}
+		// QuickAudit passes when DELETED_SURFACE surviving doc IS revised on branch (and multi-doc non-overview private impl fallback).
+		cfgDelB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+contracts:
+  - pkg/base/c.go
+modules:
+  base:
+    path: pkg/base
+  multi:
+    path: pkg/multi
+`
+		cfgDelT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  base:
+    path: pkg/base
+  multi:
+    path: pkg/multi
+`
+		fDelB := map[string]string{
+			"pkg/base/c.go":                "package base\n",
+			"pkg/base/b.go":                "package base\n",
+			"pkg/multi/m.go":               "package multi\n",
+			"pkg/multi/linked.go":          "package multi\n",
+			"docs/system/base/overview.md": "# Base\n",
+			"docs/system/multi/part-a.md":  "# Part A\n",
+			"docs/system/multi/part-b.md":  "# Part B\n\nSee [linked](../../../pkg/multi/linked.go).\n",
+		}
+		fDelT := map[string]string{
+			"pkg/base/b.go":                "package base\n",
+			"pkg/multi/m.go":               "package multi\n// modified\n",
+			"pkg/multi/linked.go":          "package multi\n// modified\n",
+			"docs/system/base/overview.md": "# Base (updated after contract removal)\n",
+			"docs/system/multi/part-a.md":  "# Part A\n",
+			"docs/system/multi/part-b.md":  "# Part B\n\nSee [linked](../../../pkg/multi/linked.go).\n",
+		}
+		qProbe := gitprobe.ProbeResult{
+			Branch:       "feat/revised-del",
+			BaseState:    gitprobe.BaseResolved,
+			B:            makeTree(r, mergeCfg(fDelB, cfgDelB)),
+			H:            makeTree(r, mergeCfg(fDelT, cfgDelT)),
+			W:            makeTree(r, mergeCfg(fDelT, cfgDelT)),
+			HistoryBlobs: map[string][]byte{"B:.mdf/config.yaml": []byte(cfgDelB)},
+		}
+		qRep, qErr := fact.QuickAudit(fact.Options{
+			EffectiveConfig: config.EffectiveConfig{Repo: mustParseCfg(t, cfgDelT), TargetRef: "v4"},
+			Probe:           qProbe,
+			Candidate:       fact.CandidateWorktree,
+			Loader:          fact.NewBlobLoader("", qProbe, r),
+		})
+		if qErr != nil || qRep.Status != fact.StatusPassed {
+			t.Fatalf("QuickAudit should pass once surviving doc is revised: rep=%+v err=%v", qRep, qErr)
+		}
+		if !slices.Contains(qRep.PrimaryDocs, "docs/system/multi/part-b.md") {
+			t.Errorf("expected exact-linked part-b.md in PrimaryDocs, got %v", qRep.PrimaryDocs)
+		}
+	})
+
+	t.Run("deleted unowned contract + global doc tracking unowned file + partial multi-file deletion + QuickAudit unmapped/path-target", func(t *testing.T) {
+		cfgB := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+contracts:
+  - proto/orphan.proto
+  - proto/unmapped.proto
+modules:
+  app:
+    path: pkg/app
+`
+		cfgT := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+contracts:
+  - proto/unmapped.proto
+modules:
+  app:
+    path: pkg/app
+`
+		filesB := map[string]string{
+			"proto/orphan.proto":          "v1\n",
+			"proto/unmapped.proto":        "v1\n",
+			"pkg/unowned.go":              "package main\n",
+			"pkg/app/a.go":                "package app\n",
+			"pkg/app/b.go":                "package app\n",
+			"docs/system/global.md":       "# Global\n\nLinks [o](../../proto/orphan.proto) and [u](../../pkg/unowned.go).\n",
+			"docs/system/app/overview.md": "# App\n\nLinks [a](../../../pkg/app/a.go) and [b](../../../pkg/app/b.go).\n",
+		}
+		filesT := map[string]string{
+			"proto/unmapped.proto":        "v2\n",
+			"pkg/app/b.go":                "package app\n",
+			"docs/system/global.md":       "# Global\n\nLinks [o](../../proto/orphan.proto) and [u](../../pkg/unowned.go).\n",
+			"docs/system/app/overview.md": "# App\n\nLinks [a](../../../pkg/app/a.go) and [b](../../../pkg/app/b.go).\n",
+		}
+
+		r := newMemGitRunner()
+		probe := gitprobe.ProbeResult{
+			Branch:       "feat/edge-del",
+			BaseState:    gitprobe.BaseResolved,
+			BaseOID:      strings.Repeat("1", 40),
+			HeadOID:      strings.Repeat("2", 40),
+			B:            makeTree(r, mergeCfg(filesB, cfgB)),
+			H:            makeTree(r, mergeCfg(filesT, cfgT)),
+			W:            makeTree(r, mergeCfg(filesT, cfgT)),
+			HistoryBlobs: map[string][]byte{"B:.mdf/config.yaml": []byte(cfgB)},
+		}
+		opts := fact.Options{
+			EffectiveConfig: config.EffectiveConfig{Repo: mustParseCfg(t, cfgT), TargetRef: "v4"},
+			Probe:           probe,
+			Candidate:       fact.CandidateWorktree,
+			Loader:          fact.NewBlobLoader("", probe, r),
+		}
+		rep, qErr := fact.QuickAudit(opts)
+		if qErr == nil {
+			t.Fatal("expected QuickAudit to fail with ERR_FACT_FAILED")
+		}
+		testutil.AssertErrCode(t, qErr, errcode.ErrFactFailed)
+		if !hasSignal(rep.Signals, fact.SignalDeletedSurface, "", "proto/orphan.proto") {
+			t.Errorf("expected Rule ① DELETED_SURFACE for unowned proto/orphan.proto: %+v", rep.Signals)
+		}
+		if !hasSignal(rep.Signals, fact.SignalDeletedSurface, "", "docs/system/global.md") {
+			t.Errorf("expected Rule ④ DELETED_SURFACE for global.md tracking deleted unowned file: %+v", rep.Signals)
+		}
+		if !hasSignal(rep.Signals, fact.SignalDeletedSurface, "app", "docs/system/app/overview.md") {
+			t.Errorf("expected Rule ④ DELETED_SURFACE for partial own-tracked deletion on app/overview.md: %+v", rep.Signals)
+		}
+		if !hasSignal(rep.Signals, fact.SignalUnmappedContract, "", "proto/unmapped.proto") {
+			t.Errorf("expected SignalUnmappedContract for proto/unmapped.proto: %+v", rep.Signals)
+		}
+		if !slices.Contains(rep.PrimaryDocs, "docs/system/global.md") {
+			t.Errorf("expected global.md in PrimaryDocs, got %v", rep.PrimaryDocs)
+		}
+	})
 }

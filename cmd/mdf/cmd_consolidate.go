@@ -56,17 +56,6 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 		seenSlug     bool
 	)
 
-	extract := func(arg, flagName string, idx *int) (string, error) {
-		if arg == flagName {
-			if *idx+1 >= len(args) {
-				return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires an argument", flagName))
-			}
-			*idx++
-			return args[*idx], nil
-		}
-		return strings.TrimPrefix(arg, flagName+"="), nil
-	}
-
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -77,7 +66,7 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 		case arg == "--check":
 			out.checkMode = true
 		case arg == "--summary" || strings.HasPrefix(arg, "--summary="):
-			val, err := extract(arg, "--summary", &i)
+			val, err := extractFlagValue(args, arg, "--summary", &i)
 			if err != nil {
 				return consolidateCLIArgs{}, err
 			}
@@ -89,7 +78,7 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 			if seenCategory {
 				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --category")
 			}
-			val, err := extract(arg, "--category", &i)
+			val, err := extractFlagValue(args, arg, "--category", &i)
 			if err != nil {
 				return consolidateCLIArgs{}, err
 			}
@@ -100,7 +89,7 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 			out.category = norm
 			seenCategory = true
 		case arg == "--issue" || strings.HasPrefix(arg, "--issue="):
-			val, err := extract(arg, "--issue", &i)
+			val, err := extractFlagValue(args, arg, "--issue", &i)
 			if err != nil {
 				return consolidateCLIArgs{}, err
 			}
@@ -112,7 +101,7 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 			if seenSlug {
 				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --slug")
 			}
-			val, err := extract(arg, "--slug", &i)
+			val, err := extractFlagValue(args, arg, "--slug", &i)
 			if err != nil {
 				return consolidateCLIArgs{}, err
 			}

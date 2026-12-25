@@ -381,12 +381,12 @@ func parseCatFileBatchOutput(r io.Reader, queries []string) (map[string]catBatch
 			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read cat-file --batch header for %q", q), err)
 		}
 		line := strings.TrimSuffix(strings.TrimSuffix(header, "\n"), "\r")
-		if line == q+" missing" || strings.HasSuffix(line, " missing") {
+		if line == q+" missing" {
 			out[q] = catBatchItem{missing: true}
 			continue
 		}
 		parts := strings.Split(line, " ")
-		if len(parts) != 3 {
+		if len(parts) != 3 || parts[1] != "blob" {
 			return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("malformed cat-file --batch header %q", line))
 		}
 		size, err := strconv.Atoi(parts[2])
