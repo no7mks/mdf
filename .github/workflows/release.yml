@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    outputs:
+      tag: ${{ steps.validate-tag.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Validate strict SemVer 2.0 tag
+        id: validate-tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            echo "error: expected tag ref, got GITHUB_REF_TYPE=${GITHUB_REF_TYPE:-}" >&2
+            exit 1
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+          if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
+            echo "error: tag '$TAG' does not match strict SemVer 2.0 (without +build)" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run base test suite (< 20s)
+        run: CGO_ENABLED=0 go test -count=1 -timeout=20s ./...
+
+      - name: Run race detector on internal packages
+        run: CGO_ENABLED=1 go test -race -count=1 ./internal/...
+
+      - name: Build 6-platform static binaries and deterministic checksums.txt
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST_DIR="$(mktemp -d "${RUNNER_TEMP}/mdf-dist.XXXXXX")"
+          for spec in \
+            "darwin amd64 mdf-darwin-amd64" \
+            "darwin arm64 mdf-darwin-arm64" \
+            "linux amd64 mdf-linux-amd64" \
+            "linux arm64 mdf-linux-arm64" \
+            "windows amd64 mdf-windows-amd64.exe" \
+            "windows arm64 mdf-windows-arm64.exe"
+          do
+            read -r goos goarch asset <<< "$spec"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -buildvcs=true -ldflags="-s -w" -o "$DIST_DIR/$asset" ./cmd/mdf
+          done
+          (
+            cd "$DIST_DIR"
+            LC_ALL=C sha256sum \
+              mdf-darwin-amd64 \
+              mdf-darwin-arm64 \
+              mdf-linux-amd64 \
+              mdf-linux-arm64 \
+              mdf-windows-amd64.exe \
+              mdf-windows-arm64.exe \
+              > checksums.txt
+          )
+          MDF_DIST_PREBUILT_DIR="$DIST_DIR" \
+            MDF_DIST_WANT_REVISION="$GITHUB_SHA" \
+            CGO_ENABLED=0 go test -count=1 -run '^TestReleasePrebuiltBundle$' ./internal/dist
+          echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Upload 7 deterministic release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdf-release-${{ steps.validate-tag.outputs.tag }}
+          if-no-files-found: error
+          path: |
+            ${{ steps.package.outputs.dist_dir }}/mdf-darwin-amd64
+            ${{ steps.package.outputs.dist_dir }}/mdf-darwin-arm64
+            ${{ steps.package.outputs.dist_dir }}/mdf-linux-amd64
+            ${{ steps.package.outputs.dist_dir }}/mdf-linux-arm64
+            ${{ steps.package.outputs.dist_dir }}/mdf-windows-amd64.exe
+            ${{ steps.package.outputs.dist_dir }}/mdf-windows-arm64.exe
+            ${{ steps.package.outputs.dist_dir }}/checksums.txt
+
+  publish-release:
+    needs: [verify-and-package]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: mdf-release-${{ needs.verify-and-package.outputs.tag }}
+          path: ${{ runner.temp }}/mdf-publish
+
+      - name: Verify checksums and idempotently publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-and-package.outputs.tag }}
+          DIST_DIR: ${{ runner.temp }}/mdf-publish
+        run: |
+          set -euo pipefail
+          cd "$DIST_DIR"
+          LC_ALL=C sha256sum -c checksums.txt
+
+          ASSETS=(
+            mdf-darwin-amd64
+            mdf-darwin-arm64
+            mdf-linux-amd64
+            mdf-linux-arm64
+            mdf-windows-amd64.exe
+            mdf-windows-arm64.exe
+            checksums.txt
+          )
+
+          HDR_FILE="$(mktemp)"
+          ERR_FILE="$(mktemp)"
+          trap 'rm -f "$HDR_FILE" "$ERR_FILE"' EXIT
+
+          if gh api -i "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" >"$HDR_FILE" 2>"$ERR_FILE"; then
+            HTTP_CODE="$(awk 'NR==1 && $1 ~ /^HTTP\// {sub(/\r$/, "", $2); print $2}' "$HDR_FILE")"
+          else
+            HTTP_CODE="$(awk 'NR==1 && $1 ~ /^HTTP\// {sub(/\r$/, "", $2); print $2}' "$HDR_FILE")"
+          fi
+
+          if [ "$HTTP_CODE" = "404" ]; then
+            PRERELEASE_ARGS=()
+            if [[ "$TAG" == *-* ]]; then
+              PRERELEASE_ARGS=(--prerelease)
+            fi
+            gh release create "$TAG" \
+              "${ASSETS[@]}" \
+              --verify-tag \
+              --title "$TAG" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}"
+          elif [ "$HTTP_CODE" = "200" ]; then
+            REMOTE_SUM="$(mktemp)"
+            trap 'rm -f "$HDR_FILE" "$ERR_FILE" "$REMOTE_SUM"' EXIT
+            gh release download "$TAG" --pattern checksums.txt --output "$REMOTE_SUM"
+            if ! cmp -s checksums.txt "$REMOTE_SUM"; then
+              echo "error: existing release '$TAG' has different checksums.txt; refusing to overwrite" >&2
+              exit 1
+            fi
+            EXISTING="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            for asset in "${ASSETS[@]}"; do
+              if ! grep -Fxq "$asset" <<< "$EXISTING"; then
+                gh release upload "$TAG" "$asset"
+              fi
+            done
+          else
+            echo "error: unexpected HTTP status '${HTTP_CODE:-<empty>}' querying release '$TAG'" >&2
+            cat "$ERR_FILE" >&2 || true
+            head -n 20 "$HDR_FILE" >&2 || true
+            exit 1
+          fi
