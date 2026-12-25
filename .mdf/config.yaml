@@ -104,6 +104,8 @@ modules:
       - store
       - worktree
       - verify
+      - forge
+      - pr
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:
@@ -116,4 +118,23 @@ modules:
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/testutil"
     lint_cmd: "go vet ./internal/testutil"
     docs: none
+    parallel: true
+  forge:
+    path: internal/forge
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/forge/..."
+    lint_cmd: "go vet ./internal/forge/..."
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  pr:
+    path: internal/pr
+    depends_on:
+      - errcode
+      - forge
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/pr"
+    lint_cmd: "go vet ./internal/pr"
+    docs:
+      - docs/system/overview.md
     parallel: true

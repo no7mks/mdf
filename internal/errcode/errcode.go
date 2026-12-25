@@ -22,7 +22,6 @@ const (
 	ErrShallowHistory Code = "ERR_SHALLOW_HISTORY"
 	// ErrMergeConflict indicates unresolved merge conflicts in the working tree or index.
 	ErrMergeConflict Code = "ERR_MERGE_CONFLICT"
-
 	// Step 2B (worktree)
 	// ErrTargetNotFound indicates a missing target branch, baseline ref, or unborn HEAD.
 	ErrTargetNotFound Code = "ERR_TARGET_NOT_FOUND"
@@ -34,6 +33,16 @@ const (
 	ErrWorktreeUnclean Code = "ERR_WORKTREE_UNCLEAN"
 	// ErrSquashUnsafe indicates an explicit --base ref violates the safe first-parent unshared tail boundary.
 	ErrSquashUnsafe Code = "ERR_SQUASH_UNSAFE"
+
+	// Step 2D (forge / pr)
+	// ErrForgeUnavailable indicates missing forge CLI/remote or unreachable/rate-limited forge endpoint.
+	ErrForgeUnavailable Code = "ERR_FORGE_UNAVAILABLE"
+	// ErrForgeAuth indicates unauthenticated forge CLI or insufficient endpoint permissions.
+	ErrForgeAuth Code = "ERR_FORGE_AUTH"
+	// ErrForgeNotFound indicates the requested pull request, branch PR, or workflow run was not found.
+	ErrForgeNotFound Code = "ERR_FORGE_NOT_FOUND"
+	// ErrForgeResponse indicates malformed, truncated, inconsistent, or stale forge API responses.
+	ErrForgeResponse Code = "ERR_FORGE_RESPONSE"
 )
 
 // Error is a structured error carrying a stable machine Code.
