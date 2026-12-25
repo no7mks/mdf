@@ -1720,3 +1720,95 @@ func TestGitSameSecondEqualSizeModificationRegression(t *testing.T) {
 		}
 	})
 }
+
+func TestGitProbePreferRemoteTracking(t *testing.T) {
+	repo := initRepo(t)
+	writeFile(t, filepath.Join(repo, "pkg", "seed.go"), []byte("package pkg\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "chore: seed")
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	mustGit(t, filepath.Dir(bare), "init", "--bare", "-b", "v4", bare)
+	mustGit(t, repo, "remote", "add", "origin", bare)
+	mustGit(t, repo, "push", "-u", "origin", "v4")
+	seedOID := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
+
+	// Local v4 advances ahead of origin/v4 with X; candidate branch adds A on top of X.
+	writeFile(t, filepath.Join(repo, "pkg", "x.go"), []byte("package pkg\nvar X = 1\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "feat: local only X")
+	xOID := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
+
+	// Remote-only support/1.0 (no local refs/heads/support/1.0).
+	mustGit(t, repo, "checkout", "-b", "support/1.0", seedOID)
+	writeFile(t, filepath.Join(repo, "pkg", "sup.go"), []byte("package pkg\nvar Sup = 1\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "chore: support base")
+	supOID := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
+	mustGit(t, repo, "push", "origin", "support/1.0")
+	mustGit(t, repo, "checkout", "-b", "feat/a", xOID)
+	mustGit(t, repo, "branch", "-D", "support/1.0")
+	writeFile(t, filepath.Join(repo, "pkg", "a.go"), []byte("package pkg\nvar A = 1\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "feat: change A")
+
+	info, err := DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Loose remote tracking ref: PreferRemoteTracking=true picks origin/v4 (seedOID) in exact 4 git calls & zero writes;
+	//    PreferRemoteTracking=false (explicit --against / local mode) keeps local v4 (xOID).
+	counter := testutil.NewGitCallCounter(t)
+	snap := testutil.SnapshotDir(t, repo)
+	var resRemote, resLocal ProbeResult
+	counter.WithPATH(t, func() {
+		resRemote, err = Probe(info, Options{TargetRef: "v4", PreferRemoteTracking: true})
+	})
+	if err != nil || resRemote.BaseState != BaseResolved || resRemote.BaseOID != seedOID {
+		t.Fatalf("PreferRemoteTracking(loose) = (%+v, %v), want BaseOID=%s", resRemote, err, seedOID)
+	}
+	if calls := counter.ReadAndReset(); len(calls) != 4 {
+		t.Fatalf("PreferRemoteTracking(loose) git calls = %d, want 4: %v", len(calls), calls)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	resLocal, err = Probe(info, Options{TargetRef: "v4", PreferRemoteTracking: false})
+	if err != nil || resLocal.BaseState != BaseResolved || resLocal.BaseOID != xOID {
+		t.Fatalf("PreferRemoteTracking(false) = (%+v, %v), want BaseOID=%s", resLocal, err, xOID)
+	}
+
+	// 2) Packed refs: after pack-refs --all (no loose file), still resolves refs/remotes/origin/v4 in exact 4 calls.
+	mustGit(t, repo, "pack-refs", "--all")
+	snap = testutil.SnapshotDir(t, repo)
+	counter.WithPATH(t, func() {
+		resRemote, err = Probe(info, Options{TargetRef: "v4", PreferRemoteTracking: true})
+	})
+	if err != nil || resRemote.BaseState != BaseResolved || resRemote.BaseOID != seedOID {
+		t.Fatalf("PreferRemoteTracking(packed) = (%+v, %v), want BaseOID=%s", resRemote, err, seedOID)
+	}
+	if calls := counter.ReadAndReset(); len(calls) != 4 {
+		t.Fatalf("PreferRemoteTracking(packed) git calls = %d, want 4: %v", len(calls), calls)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// 3) Remote-only origin/support/1.0 (no local branch): PreferRemoteTracking resolves; false reports target_missing.
+	mustGit(t, repo, "checkout", "-b", "fix/sup", supOID)
+	resSup, err := Probe(info, Options{TargetRef: "support/1.0", PreferRemoteTracking: true})
+	if err != nil || resSup.BaseState != BaseResolved || resSup.BaseOID != supOID {
+		t.Fatalf("PreferRemoteTracking(remote-only support/1.0) = (%+v, %v), want BaseOID=%s", resSup, err, supOID)
+	}
+	resSupMiss, err := Probe(info, Options{TargetRef: "support/1.0", PreferRemoteTracking: false})
+	if err != nil || resSupMiss.BaseState != BaseTargetMissing {
+		t.Fatalf("PreferRemoteTracking=false(remote-only support/1.0) = (%+v, %v), want BaseTargetMissing", resSupMiss, err)
+	}
+
+	// 4) Non-branch expressions and missing remote-tracking ref fall back verbatim.
+	for _, expr := range []string{"HEAD", "refs/heads/v4", "origin/v4", "HEAD~1", "../bad", "no-such-remote"} {
+		if got := resolveRemoteTrackingRef(info, expr); got != expr {
+			t.Fatalf("resolveRemoteTrackingRef(%q) = %q, want verbatim fallback", expr, got)
+		}
+	}
+	if got := resolveRemoteTrackingRef(RepoInfo{}, "v4"); got != "v4" {
+		t.Fatalf("resolveRemoteTrackingRef(empty CommonDir) = %q, want v4", got)
+	}
+}

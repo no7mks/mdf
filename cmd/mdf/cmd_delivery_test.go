@@ -1686,3 +1686,307 @@ func TestDeliveryPRMoveBeforePushLocksReviewedOID(t *testing.T) {
 		t.Fatalf("rework push bare=%s want H2=%s createN=%d data=%+v", gotBare, h2, cli.createN, rework)
 	}
 }
+
+func TestDeliveryPRBaselineAlignmentAndRecovery(t *testing.T) {
+	isolateUserConfig(t)
+	bin := getSharedDeliveryBin(t)
+	envBase := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+
+	mkCfg := func(mode, countFile string) string {
+		return fmt.Sprintf(`trunk: v4
+merge_mode: %s
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo a >> %s'"
+    docs:
+      - docs/system/a.md
+  x:
+    path: pkg/x
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs:
+      - docs/system/x.md
+`, mode, countFile, countFile)
+	}
+	readCounts := func(p string) []string {
+		b, _ := os.ReadFile(p)
+		var out []string
+		for _, ln := range strings.Split(string(b), "\n") {
+			if s := strings.TrimSpace(ln); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	seedTwoMods := func(repo, bare string) string {
+		for _, m := range []string{"a", "x"} {
+			writeFileDel(t, repo, "pkg/"+m+"/f.go", "package "+m+"\n")
+			writeFileDel(t, repo, "docs/system/"+m+".md", "# "+m+"\n\n[f.go](../../pkg/"+m+"/f.go)\n")
+		}
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: seed")
+		oid := runGitDel(t, repo, "rev-parse", "HEAD")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+		return oid
+	}
+	runPR := func(wd string, cli *fakePRClientDelivery, args ...string) (string, error) {
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Client: cli}))
+		prCmd, _ := reg.Lookup("pr")
+		var outBuf, errBuf bytes.Buffer
+		err := prCmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: wd, Registry: reg}, args)
+		return outBuf.String(), err
+	}
+	newCreateClient := func(num int, gotBase *string) *fakePRClientDelivery {
+		return &fakePRClientDelivery{createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			if gotBase != nil {
+				*gotBase = in.Base
+			}
+			return forge.PullRequest{Number: num, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base}, nil
+		}}
+	}
+
+	t.Run("pr_topologies_and_post_fetch_recovery", func(t *testing.T) {
+		countFile := filepath.Join(t.TempDir(), "counts.log")
+		_, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr", countFile))
+		seedOID := seedTwoMods(repo, bare)
+
+		// Local v4 advances ahead of origin/v4 by X (not pushed yet).
+		writeFileDel(t, repo, "pkg/x/f.go", "package x\nvar X = 1\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat(x): local X")
+		xOID := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		// 1) Ahead: candidate from local v4 changing A must require a+x against origin/v4,
+		//    while explicit --against v4 keeps local v4 semantics (only a).
+		stA, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/ahead", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stA.WorktreePath, "pkg/a/f.go", "package a\nvar A = 1\n")
+		runGitDel(t, stA.WorktreePath, "add", ".")
+		runGitDel(t, stA.WorktreePath, "commit", "-m", "feat(a): change A")
+
+		rc, out, errS := runCLIWithEnv(t, bin, stA.WorktreePath, envBase, "status")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"target_ref": "v4"`) || !strings.Contains(out, `"base_oid": "`+seedOID+`"`) {
+			t.Fatalf("ahead status unexpected: rc=%d err=%q out=%s", rc, errS, out)
+		}
+		rc, out, errS = runCLIWithEnv(t, bin, stA.WorktreePath, envBase, "verify", "--plan")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"a"`) || !strings.Contains(out, `"x"`) {
+			t.Fatalf("ahead verify --plan must require a+x: rc=%d err=%q out=%s", rc, errS, out)
+		}
+		rc, out, errS = runCLIWithEnv(t, bin, stA.WorktreePath, envBase, "verify", "--plan", "--against", "v4")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"a"`) || strings.Contains(out, `"x"`) {
+			t.Fatalf("explicit --against v4 must require only a: rc=%d err=%q out=%s", rc, errS, out)
+		}
+		// Paired negative (#103): verifying only a via --against v4 must NOT let pr --dry-run pass.
+		if rc, _, errS = runCLIWithEnv(t, bin, stA.WorktreePath, envBase, "verify", "--against", "v4"); rc != 0 {
+			t.Fatalf("verify --against v4 failed: %s", errS)
+		}
+		snapA := testutil.SnapshotDir(t, stA.WorktreePath)
+		cliA := newCreateClient(1, nil)
+		prOut, err := runPR(stA.WorktreePath, cliA, "--dry-run")
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		if prOut != "" {
+			t.Fatalf("blocked ahead pr --dry-run wrote stdout: %q", prOut)
+		}
+		testutil.AssertRepoUnchanged(t, stA.WorktreePath, snapA)
+
+		// Recovery: real verify/cr/fa against origin/v4 passes both a & x, then pr succeeds.
+		passAllThreeDomains(t, bin, stA.WorktreePath, envBase)
+		if got := readCounts(countFile); len(got) != 2 || got[0] != "a" || got[1] != "x" {
+			t.Fatalf("ahead counts = %v, want [a x]", got)
+		}
+		if _, err := runPR(stA.WorktreePath, cliA, "--no-watch"); err != nil {
+			t.Fatalf("ahead recovery pr failed: %v", err)
+		}
+
+		// 2) Stale/missing tracking ref before formal pr & deliver --yolo:
+		//    pre-fetch falls back to local v4 (X), formal fetch updates origin/v4=seed,
+		//    blocks push BEFORE CreatePR, and in-place recovery succeeds without looping.
+		stS, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/stale", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stS.WorktreePath, "pkg/a/f.go", "package a\nvar A = 2\n")
+		runGitDel(t, stS.WorktreePath, "add", ".")
+		runGitDel(t, stS.WorktreePath, "commit", "-m", "feat(a): stale candidate")
+		runGitDel(t, repo, "update-ref", "-d", "refs/remotes/origin/v4")
+		_ = os.WriteFile(countFile, nil, 0o644)
+		passAllThreeDomains(t, bin, stS.WorktreePath, envBase)
+		if got := readCounts(countFile); len(got) != 1 || got[0] != "a" {
+			t.Fatalf("stale pre-fetch counts = %v, want [a]", got)
+		}
+
+		bareSnap := testutil.SnapshotDir(t, bare)
+		cliS := newCreateClient(2, nil)
+		prOut, err = runPR(stS.WorktreePath, cliS, "--no-watch")
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		if prOut != "" || cliS.createN != 0 {
+			t.Fatalf("stale formal pr must block with empty stdout & 0 CreatePR, got out=%q createN=%d", prOut, cliS.createN)
+		}
+		testutil.AssertRepoUnchanged(t, bare, bareSnap)
+
+		passAllThreeDomains(t, bin, stS.WorktreePath, envBase)
+		if got := readCounts(countFile); len(got) != 2 || got[1] != "x" {
+			t.Fatalf("stale recovery counts = %v, want [a x]", got)
+		}
+		if _, err := runPR(stS.WorktreePath, cliS, "--no-watch"); err != nil || cliS.createN != 1 {
+			t.Fatalf("stale in-place pr recovery failed: err=%v createN=%d", err, cliS.createN)
+		}
+
+		// Same stale check for deliver --yolo: does not push unverified X, advances verify(x) & pauses awaiting_agent(code-review).
+		stD, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/stale-del", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stD.WorktreePath, "pkg/a/f.go", "package a\nvar A = 3\n")
+		runGitDel(t, stD.WorktreePath, "add", ".")
+		runGitDel(t, stD.WorktreePath, "commit", "-m", "feat(a): stale deliver")
+		runGitDel(t, repo, "update-ref", "-d", "refs/remotes/origin/v4")
+		passAllThreeDomains(t, bin, stD.WorktreePath, envBase)
+		bareSnap = testutil.SnapshotDir(t, bare)
+		cliD := newCreateClient(3, nil)
+		gotDel, err := runDeliverInProc(t, stD.WorktreePath, false, cliD, "--yolo")
+		if err != nil || gotDel.Data.Status != "awaiting_agent" || gotDel.Data.Route.NextStage != route.StageCodeReview || cliD.createN != 0 {
+			t.Fatalf("stale deliver --yolo must pause at code-review without pushing: err=%v createN=%d data=%+v", err, cliD.createN, gotDel.Data)
+		}
+		testutil.AssertRepoUnchanged(t, bare, bareSnap)
+		passAllThreeDomains(t, bin, stD.WorktreePath, envBase)
+		gotDel2, err := runDeliverInProc(t, stD.WorktreePath, false, cliD, "--yolo")
+		if err != nil || gotDel2.Data.Status != "submitted" || cliD.createN != 1 {
+			t.Fatalf("stale deliver --yolo recovery failed: err=%v createN=%d data=%+v", err, cliD.createN, gotDel2.Data)
+		}
+
+		// 3) Behind + Parallel tip move: push X to origin/v4, reset local v4 to seed;
+		//    candidate absorbing X verifies only a; independent remote tip advance (same merge-base) triggers zero reruns.
+		runGitDel(t, repo, "push", "origin", "v4")
+		runGitDel(t, repo, "reset", "--hard", seedOID)
+		stB, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/behind", FromRef: "origin/v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stB.WorktreePath, "pkg/a/f.go", "package a\nvar A = 4\n")
+		runGitDel(t, stB.WorktreePath, "add", ".")
+		runGitDel(t, stB.WorktreePath, "commit", "-m", "feat(a): behind local v4")
+		_ = os.WriteFile(countFile, nil, 0o644)
+		passAllThreeDomains(t, bin, stB.WorktreePath, envBase)
+		if got := readCounts(countFile); len(got) != 1 || got[0] != "a" {
+			t.Fatalf("behind local v4 must not rerun remote X: counts=%v (xOID=%s)", got, xOID)
+		}
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", bare, other)
+		writeFileDel(t, other, "pkg/x/f.go", "package x\nvar X = 99\n")
+		runGitDel(t, other, "add", ".")
+		runGitDel(t, other, "commit", "-m", "feat(x): parallel advance")
+		runGitDel(t, other, "push", "origin", "v4")
+
+		cliB := newCreateClient(4, nil)
+		if _, err := runPR(stB.WorktreePath, cliB, "--no-watch"); err != nil || cliB.createN != 1 {
+			t.Fatalf("parallel tip advance pr failed: err=%v createN=%d", err, cliB.createN)
+		}
+		if got := readCounts(countFile); len(got) != 1 || got[0] != "a" {
+			t.Fatalf("parallel tip advance must not trigger extra verify: counts=%v", got)
+		}
+
+		// Direct mergeBaseChanged edge checks (empty tip -> false; unresolved -> true).
+		if ch, err := mergeBaseChanged(gitprobe.ExecGitRunner{}, stB.WorktreePath, gitprobe.ProbeResult{}, ""); err != nil || ch {
+			t.Fatalf("mergeBaseChanged(empty) = (%v, %v), want (false, nil)", ch, err)
+		}
+		if ch, err := mergeBaseChanged(gitprobe.ExecGitRunner{}, stB.WorktreePath, gitprobe.ProbeResult{HeadOID: seedOID, BaseState: gitprobe.BaseTargetMissing}, seedOID); err != nil || !ch {
+			t.Fatalf("mergeBaseChanged(unresolved) = (%v, %v), want (true, nil)", ch, err)
+		}
+	})
+
+	t.Run("remote_only_support_and_local_mode_control", func(t *testing.T) {
+		countFile := filepath.Join(t.TempDir(), "counts.log")
+		_, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr", countFile))
+		seedTwoMods(repo, bare)
+
+		// Create support/1.0 on bare only; delete local refs/heads/support/1.0.
+		runGitDel(t, repo, "checkout", "-b", "support/1.0")
+		writeFileDel(t, repo, "pkg/x/f.go", "package x\nvar Sup = 1\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: support base")
+		supOID := runGitDel(t, repo, "rev-parse", "HEAD")
+		runGitDel(t, repo, "push", "origin", "support/1.0")
+		runGitDel(t, repo, "checkout", "v4")
+		runGitDel(t, repo, "branch", "-D", "support/1.0")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "fix/sup-remote", FromRef: "origin/support/1.0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/f.go", "package a\nvar Fix = 1\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "fix(a): support patch")
+
+		rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, envBase, "status")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"target_ref": "support/1.0"`) || !strings.Contains(out, `"base_state": "resolved"`) || !strings.Contains(out, `"base_oid": "`+supOID+`"`) {
+			t.Fatalf("remote-only support status failed: rc=%d err=%q out=%s", rc, errS, out)
+		}
+		rc, out, errS = runCLIWithEnv(t, bin, st.WorktreePath, envBase, "verify", "--plan")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"target_ref": "support/1.0"`) || !strings.Contains(out, `"a"`) || strings.Contains(out, `"x"`) {
+			t.Fatalf("remote-only support verify --plan failed: rc=%d err=%q out=%s", rc, errS, out)
+		}
+		if rc, _, errS = runCLIWithEnv(t, bin, st.WorktreePath, envBase, "check"); rc != 0 || errS != "" {
+			t.Fatalf("remote-only support check failed: rc=%d err=%q", rc, errS)
+		}
+		passAllThreeDomains(t, bin, st.WorktreePath, envBase)
+		if got := readCounts(countFile); len(got) != 1 || got[0] != "a" {
+			t.Fatalf("remote-only support verify counts = %v, want [a]", got)
+		}
+
+		var gotBase string
+		cli := newCreateClient(31, &gotBase)
+		if _, err := runPR(st.WorktreePath, cli, "--no-watch"); err != nil || gotBase != "support/1.0" {
+			t.Fatalf("remote-only support pr failed: err=%v base=%q", err, gotBase)
+		}
+
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", "--branch", "support/1.0", bare, other)
+		runGitDel(t, other, "fetch", "origin", "fix/sup-remote")
+		runGitDel(t, other, "merge", "--no-ff", "-m", "merge support patch", "FETCH_HEAD")
+		runGitDel(t, other, "push", "origin", "support/1.0")
+
+		reg := NewRegistry()
+		reg.Register(newCloseOutCommand(prWatchDeps{Client: cli}))
+		coCmd, _ := reg.Lookup("close-out")
+		var outBuf, errBuf bytes.Buffer
+		if err := coCmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: repo, Registry: reg}, []string{"--branch", "fix/sup-remote"}); err != nil {
+			t.Fatalf("remote-only support close-out failed: %v", err)
+		}
+		var coOut struct {
+			Data closeOutOutput `json:"data"`
+		}
+		if err := json.Unmarshal(outBuf.Bytes(), &coOut); err != nil || !coOut.Data.DeliveryMerged || coOut.Data.TargetRef != "support/1.0" {
+			t.Fatalf("remote-only support close-out payload unexpected: err=%v data=%+v", err, coOut.Data)
+		}
+		if _, err := os.Stat(filepath.Join(repo, ".git", "refs", "heads", "support", "1.0")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected local refs/heads/support/1.0 created")
+		}
+
+		// Local-mode control: switching merge_mode to local keeps local v4 baseline even when origin/v4 is behind.
+		writeFileDel(t, repo, ".mdf/config.yaml", mkCfg("local", countFile))
+		writeFileDel(t, repo, "pkg/x/f.go", "package x\nvar LocalOnly = 1\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: local mode + local X")
+		localV4 := runGitDel(t, repo, "rev-parse", "HEAD")
+		stL, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/local-ctrl", FromRef: "v4"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, stL.WorktreePath, "pkg/a/f.go", "package a\nvar L = 1\n")
+		runGitDel(t, stL.WorktreePath, "add", ".")
+		runGitDel(t, stL.WorktreePath, "commit", "-m", "feat(a): local mode")
+		rc, out, errS = runCLIWithEnv(t, bin, stL.WorktreePath, envBase, "status")
+		if rc != 0 || errS != "" || !strings.Contains(out, `"base_oid": "`+localV4+`"`) {
+			t.Fatalf("local mode must keep local v4 baseline %s: rc=%d err=%q out=%s", localV4, rc, errS, out)
+		}
+	})
+}
