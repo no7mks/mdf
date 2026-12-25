@@ -1413,3 +1413,51 @@ func TestDeliveryArgParsersUnit(t *testing.T) {
 		}
 	}
 }
+
+func TestE2ELocalMergeIgnoredGuardAndRecovery(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
+	cfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
+	_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, ".gitignore", ".env\n")
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore: base")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/env-guard", FromRef: "v4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	writeFileDel(t, st.WorktreePath, ".env", "TRACKED-FROM-FEAT\n")
+	runGitDel(t, st.WorktreePath, "add", "-f", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: track .env")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+
+	// Diverge target v4 and place ignored local .env sentinel.
+	writeFileDel(t, repo, "base.txt", "target-advance\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore: advance v4")
+	sentinel := filepath.Join(repo, ".env")
+	writeFileDel(t, repo, ".env", "PERSONAL-SECRET\n")
+
+	// Paired negative (#103): exact ERR_WORKTREE_UNCLEAN, stdout=="", 0 side effects across repo & .git/**, sentinel untouched.
+	before := testutil.SnapshotDir(t, repo)
+	rc, out, errS := runCLIWithEnv(t, bin, st.WorktreePath, env, "merge")
+	testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeUnclean)
+	testutil.AssertRepoUnchanged(t, repo, before)
+	if got, _ := os.ReadFile(sentinel); string(got) != "PERSONAL-SECRET\n" {
+		t.Fatalf("ignored .env altered: %q", string(got))
+	}
+
+	// Paired recovery: move sentinel aside -> same `mdf merge` succeeds with --no-ff!
+	if err := os.Remove(sentinel); err != nil {
+		t.Fatal(err)
+	}
+	rc, out, errS = runCLIWithEnv(t, bin, st.WorktreePath, env, "merge")
+	if rc != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
+		t.Fatalf("recovery mdf merge failed: rc=%d out=%q err=%q", rc, out, errS)
+	}
+}
