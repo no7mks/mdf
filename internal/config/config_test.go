@@ -266,7 +266,7 @@ func TestValidateSymmetricPin(t *testing.T) {
 	})
 
 	t.Run("release mode matching both scripts passes", func(t *testing.T) {
-		cfg := RepoConfig{MDFVersion: "v4.1.0-rc.1+build1", MDFChecksumsSHA256: sha64}
+		cfg := RepoConfig{MDFVersion: "v4.1.0-rc.1", MDFChecksumsSHA256: sha64}
 		thin := ThinEntryState{
 			BootShPresent: true, BootShVersion: cfg.MDFVersion, BootShChecksums: sha64,
 			BootPs1Present: true, BootPs1Version: cfg.MDFVersion, BootPs1Checksums: sha64,
@@ -276,9 +276,12 @@ func TestValidateSymmetricPin(t *testing.T) {
 		}
 	})
 
-	t.Run("source mode matching passes", func(t *testing.T) {
+	t.Run("source mode matching both scripts passes", func(t *testing.T) {
 		cfg := RepoConfig{MDFVersion: sha40, MDFChecksumsSHA256: "source:" + sha40}
-		thin := ThinEntryState{BootShPresent: true, BootShVersion: sha40, BootShChecksums: "source:" + sha40}
+		thin := ThinEntryState{
+			BootShPresent: true, BootShVersion: sha40, BootShChecksums: "source:" + sha40,
+			BootPs1Present: true, BootPs1Version: sha40, BootPs1Checksums: "source:" + sha40,
+		}
 		if err := ValidateSymmetricPin(cfg, thin); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -293,14 +296,21 @@ func TestValidateSymmetricPin(t *testing.T) {
 		{"only checksums set", RepoConfig{MDFChecksumsSHA256: sha64}, ThinEntryState{}},
 		{"thin entry exists without config pin", RepoConfig{}, ThinEntryState{BootShPresent: true}},
 		{"config pin exists without thin entry", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{}},
-		{"source mode wrong checksum prefix", RepoConfig{MDFVersion: sha40, MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true}},
-		{"release mode short checksum", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: "abcd"}, ThinEntryState{BootShPresent: true}},
-		{"invalid version format", RepoConfig{MDFVersion: "04.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true}},
-		{"invalid version trailing dash", RepoConfig{MDFVersion: "4.0.0-", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true}},
-		{"invalid version trailing plus", RepoConfig{MDFVersion: "4.0.0+", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true}},
-		{"invalid version non-digit", RepoConfig{MDFVersion: "4.a.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true}},
-		{"boot.sh mismatch", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.1", BootShChecksums: sha64}},
-		{"boot.ps1 mismatch", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: strings.Repeat("c", 64)}},
+		{"single-sided missing boot.ps1", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.0", BootShChecksums: sha64}},
+		{"single-sided missing boot.sh", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: sha64}},
+		{"semver +build rejected", RepoConfig{MDFVersion: "v4.1.0-rc.1+build1", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "v4.1.0-rc.1+build1", BootShChecksums: sha64, BootPs1Present: true, BootPs1Version: "v4.1.0-rc.1+build1", BootPs1Checksums: sha64}},
+		{"boot.sh symlink rejected", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShNonRegular: true, BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: sha64}},
+		{"boot.ps1 symlink rejected", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.0", BootShChecksums: sha64, BootPs1Present: true, BootPs1NonRegular: true}},
+		{"boot.sh invalid anchor rejected", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShInvalidAnchor: true, BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: sha64}},
+		{"boot.ps1 invalid anchor rejected", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.0", BootShChecksums: sha64, BootPs1Present: true, BootPs1InvalidAnchor: true}},
+		{"source mode wrong checksum prefix", RepoConfig{MDFVersion: sha40, MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"release mode short checksum", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: "abcd"}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"invalid version format", RepoConfig{MDFVersion: "04.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"invalid version trailing dash", RepoConfig{MDFVersion: "4.0.0-", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"invalid version trailing plus", RepoConfig{MDFVersion: "4.0.0+", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"invalid version non-digit", RepoConfig{MDFVersion: "4.a.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootPs1Present: true}},
+		{"boot.sh mismatch", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.1", BootShChecksums: sha64, BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: sha64}},
+		{"boot.ps1 mismatch", RepoConfig{MDFVersion: "4.0.0", MDFChecksumsSHA256: sha64}, ThinEntryState{BootShPresent: true, BootShVersion: "4.0.0", BootShChecksums: sha64, BootPs1Present: true, BootPs1Version: "4.0.0", BootPs1Checksums: strings.Repeat("c", 64)}},
 	}
 	for _, tc := range mismatchCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -443,13 +453,13 @@ func TestConfigAdditionalValidationAndYAMLBranches(t *testing.T) {
 	}
 
 	// Additional pin.go branches: unquoted assignment, uppercase hex rejection, 2-part SemVer, bare "v", unreadable boot.sh dir.
-	v, s := extractShellPin("MDF_VERSION=v4.0.0\nMDF_CHECKSUMS_SHA256=" + strings.Repeat("a", 64) + "\nMDF_VERSION_EXTRA=ignored\n")
-	if v != "v4.0.0" || len(s) != 64 {
-		t.Errorf("extractShellPin unquoted failed: v=%q s=%q", v, s)
+	v, s, ok := ExtractBootShPin("MDF_VERSION=v4.0.0\nMDF_CHECKSUMS_SHA256=" + strings.Repeat("a", 64) + "\nMDF_VERSION_EXTRA=ignored\n")
+	if !ok || v != "v4.0.0" || len(s) != 64 {
+		t.Errorf("ExtractBootShPin unquoted failed: v=%q s=%q ok=%v", v, s, ok)
 	}
-	testutil.AssertErrCode(t, validatePinPairFormat("v", strings.Repeat("a", 64)), errcode.ErrPinMismatch)
-	testutil.AssertErrCode(t, validatePinPairFormat("4.0", strings.Repeat("a", 64)), errcode.ErrPinMismatch)
-	testutil.AssertErrCode(t, validatePinPairFormat("4.0.0", strings.Repeat("A", 64)), errcode.ErrPinMismatch)
+	testutil.AssertErrCode(t, ValidatePinPairFormat("v", strings.Repeat("a", 64)), errcode.ErrPinMismatch)
+	testutil.AssertErrCode(t, ValidatePinPairFormat("4.0", strings.Repeat("a", 64)), errcode.ErrPinMismatch)
+	testutil.AssertErrCode(t, ValidatePinPairFormat("4.0.0", strings.Repeat("A", 64)), errcode.ErrPinMismatch)
 
 	// Unreadable config/boot paths (directory at file path) return ERR_INTERNAL.
 	dirErr := t.TempDir()

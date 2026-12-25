@@ -129,7 +129,7 @@ func writeSymmetricPin(t *testing.T, repoDir, version, checksums string) {
 	if err := os.WriteFile(filepath.Join(thinDir, "boot.sh"), []byte(bootSh), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	bootPs1 := fmt.Sprintf("$MDF_VERSION = %q\n$MDF_CHECKSUMS_SHA256 = %q\n", version, checksums)
+	bootPs1 := fmt.Sprintf("$MdfVersion = %q\n$MdfChecksumsSha256 = %q\n", version, checksums)
 	if err := os.WriteFile(filepath.Join(thinDir, "boot.ps1"), []byte(bootPs1), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func main() {
 	fmt.Println("MDF stub ok")
 }
 `,
-		"skills/mdf/SKILL.md":          "# Source Track Skill\n",
+		"skills/mdf/SKILL.md":           "# Source Track Skill\n",
 		"skills/mdf/agents/openai.yaml": "name: mdf-source\n",
 	}
 	for rel, content := range files {

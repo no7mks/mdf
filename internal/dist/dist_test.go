@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
 	skillassets "github.com/no7mks/mdf/skills/mdf"
@@ -429,7 +430,7 @@ func lookupPrebuiltDir(t *testing.T) (string, bool) {
 func resolveWantRevision(t *testing.T, repoRoot string) string {
 	t.Helper()
 	if raw, ok := os.LookupEnv("MDF_DIST_WANT_REVISION"); ok {
-		if !isLowerHexLen(raw, 40) {
+		if !config.IsLowerHexLen(raw, 40) {
 			t.Fatalf("[ERR_INVALID_USAGE] MDF_DIST_WANT_REVISION must be 40-char lowercase hex, got %q", raw)
 		}
 		return raw
@@ -441,7 +442,7 @@ func resolveWantRevision(t *testing.T, repoRoot string) string {
 		t.Fatalf("[ERR_INVALID_USAGE] MDF_DIST_WANT_REVISION unset and git rev-parse HEAD failed: %v\n%s", err, out)
 	}
 	rev := strings.TrimSpace(string(out))
-	if !isLowerHexLen(rev, 40) {
+	if !config.IsLowerHexLen(rev, 40) {
 		t.Fatalf("[ERR_INVALID_USAGE] git rev-parse returned invalid revision %q", rev)
 	}
 	return rev
@@ -633,11 +634,11 @@ func TestChecksumsFormatParseAndLimit(t *testing.T) {
 		"",
 		"\xef\xbb\xbf" + formatted,
 		strings.ReplaceAll(formatted, "\n", "\r\n"),
-		strings.Repeat("1", 64) + " mdf-darwin-amd64\n",                   // single space
-		strings.Repeat("1", 64) + "  *mdf-darwin-amd64\n",                 // binary '*' marker
-		strings.Repeat("1", 64) + "  ../mdf-darwin-amd64\n",               // path traversal
-		strings.Repeat("A", 64) + "  mdf-darwin-amd64\n",                  // uppercase hex
-		strings.Repeat("1", 64) + "  mdf-darwin-amd64\n\n",                // blank line
+		strings.Repeat("1", 64) + " mdf-darwin-amd64\n",                               // single space
+		strings.Repeat("1", 64) + "  *mdf-darwin-amd64\n",                             // binary '*' marker
+		strings.Repeat("1", 64) + "  ../mdf-darwin-amd64\n",                           // path traversal
+		strings.Repeat("A", 64) + "  mdf-darwin-amd64\n",                              // uppercase hex
+		strings.Repeat("1", 64) + "  mdf-darwin-amd64\n\n",                            // blank line
 		strings.Repeat("2", 64) + "  z-bin\n" + strings.Repeat("1", 64) + "  a-bin\n", // unsorted
 		strings.Repeat("1", 64) + "  a-bin\n" + strings.Repeat("2", 64) + "  a-bin\n", // duplicate
 	}
@@ -1814,7 +1815,7 @@ func TestReleasePrebuiltBundle(t *testing.T) {
 	}
 }
 
-	// Verify SHA256Bytes helper produces expected hex digest.
+// Verify SHA256Bytes helper produces expected hex digest.
 func TestSHA256Bytes(t *testing.T) {
 	sum := sha256.Sum256([]byte("mdf"))
 	if got := SHA256Bytes([]byte("mdf")); got != hex.EncodeToString(sum[:]) {

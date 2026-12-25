@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 )
 
@@ -23,6 +24,8 @@ const (
 	ErrSourceRevMismatch errcode.Code = "ERR_DIST_SOURCE_REV_MISMATCH"
 	// ErrBuildFailed indicates go build failure, InspectBinaryFormat failure, self-check failure, or invalid target skill docs.
 	ErrBuildFailed errcode.Code = "ERR_DIST_BUILD_FAILED"
+	// ErrAlreadyInitialized indicates the target repo already has a conflicting pin or thin entry without --force.
+	ErrAlreadyInitialized errcode.Code = "ERR_DIST_ALREADY_INITIALIZED"
 )
 
 // Target represents a supported GOOS/GOARCH binary release target.
@@ -113,7 +116,7 @@ type Pin struct {
 
 // ParsePin strictly validates a version/checksums pin pair for release or source track.
 func ParsePin(version, checksums string) (Pin, error) {
-	if isLowerHexLen(version, 40) {
+	if config.IsLowerHexLen(version, 40) {
 		want := "source:" + version
 		if checksums != want {
 			return Pin{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("source pin checksums must equal %q, got %q", want, checksums))
@@ -126,11 +129,11 @@ func ParsePin(version, checksums string) (Pin, error) {
 			SlotKey:         version,
 		}, nil
 	}
-	canonical, ok := parseStrictSemVer(version)
+	canonical, ok := config.ParseStrictSemVer(version)
 	if !ok {
 		return Pin{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("invalid mdf_version %q (expected strict SemVer 2.0 without +build or 40-char lowercase hex SHA)", version))
 	}
-	if !isLowerHexLen(checksums, 64) {
+	if !config.IsLowerHexLen(checksums, 64) {
 		return Pin{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("release pin checksums must be 64 lowercase hex chars, got %q", checksums))
 	}
 	return Pin{
@@ -140,84 +143,6 @@ func ParsePin(version, checksums string) (Pin, error) {
 		ChecksumsSHA256: checksums,
 		SlotKey:         checksums[:16],
 	}, nil
-}
-
-// parseStrictSemVer validates v?MAJOR.MINOR.PATCH(-PRERELEASE)? (no +build, no leading zeros on numeric IDs)
-// and normalizes the result to always carry a leading "v".
-func parseStrictSemVer(raw string) (string, bool) {
-	s := strings.TrimPrefix(raw, "v")
-	if s == "" || strings.ContainsRune(s, '+') {
-		return "", false
-	}
-	core := s
-	pre := ""
-	hasPre := false
-	if idx := strings.IndexByte(s, '-'); idx >= 0 {
-		core = s[:idx]
-		pre = s[idx+1:]
-		hasPre = true
-		if pre == "" {
-			return "", false
-		}
-	}
-	parts := strings.Split(core, ".")
-	if len(parts) != 3 {
-		return "", false
-	}
-	for _, p := range parts {
-		if !isStrictNumericID(p) {
-			return "", false
-		}
-	}
-	if hasPre {
-		ids := strings.Split(pre, ".")
-		for _, id := range ids {
-			if id == "" {
-				return "", false
-			}
-			allDigits := true
-			for i := 0; i < len(id); i++ {
-				c := id[i]
-				if c >= '0' && c <= '9' {
-					continue
-				}
-				allDigits = false
-				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' {
-					continue
-				}
-				return "", false
-			}
-			if allDigits && len(id) > 1 && id[0] == '0' {
-				return "", false
-			}
-		}
-	}
-	return "v" + s, true
-}
-
-func isStrictNumericID(s string) bool {
-	if len(s) == 0 || (len(s) > 1 && s[0] == '0') {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func isLowerHexLen(s string, wantLen int) bool {
-	if len(s) != wantLen {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 var win32ReservedNames = map[string]struct{}{
@@ -291,12 +216,12 @@ func SlotDir(cacheRoot string, pin Pin, target Target) (string, error) {
 		if err := ValidateSafePathSegment(pin.Version); err != nil {
 			return "", err
 		}
-		if !isLowerHexLen(pin.SlotKey, 16) {
+		if !config.IsLowerHexLen(pin.SlotKey, 16) {
 			return "", errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("invalid release slot key %q", pin.SlotKey))
 		}
 		return filepath.Join(filepath.Clean(cacheRoot), "versions", pin.Version, target.DirName(), pin.SlotKey), nil
 	case TrackSource:
-		if !isLowerHexLen(pin.SlotKey, 40) {
+		if !config.IsLowerHexLen(pin.SlotKey, 40) {
 			return "", errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("invalid source slot key %q", pin.SlotKey))
 		}
 		return filepath.Join(filepath.Clean(cacheRoot), "versions", "source", target.DirName(), pin.SlotKey), nil

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 )
 
@@ -112,7 +113,7 @@ func FormatChecksums(entries map[string]string) (string, error) {
 			return "", errcode.New(ErrChecksumMismatch, fmt.Sprintf("invalid asset name %q in checksums", name))
 		}
 		sum := entries[name]
-		if !isLowerHexLen(sum, 64) {
+		if !config.IsLowerHexLen(sum, 64) {
 			return "", errcode.New(ErrChecksumMismatch, fmt.Sprintf("invalid sha256 %q for %q", sum, name))
 		}
 		sb.WriteString(sum)
@@ -146,7 +147,7 @@ func ParseChecksums(data []byte) (map[string]string, error) {
 		}
 		sum := line[:64]
 		name := line[66:]
-		if !isLowerHexLen(sum, 64) {
+		if !config.IsLowerHexLen(sum, 64) {
 			return nil, errcode.New(ErrChecksumMismatch, fmt.Sprintf("invalid hex digest on checksums.txt line %d", i+1))
 		}
 		if name == "" || name[0] == ' ' || name[0] == '*' {
@@ -204,7 +205,7 @@ func InspectBinaryFormat(path string, exp BinaryExpectation) error {
 		return errcode.New(ErrBuildFailed, fmt.Sprintf("binary %s build target %s/%s != expected %s/%s", path, settings["GOOS"], settings["GOARCH"], exp.Target.GOOS, exp.Target.GOARCH))
 	}
 	vcsRev := settings["vcs.revision"]
-	if !exp.AllowMissingVCS && !isLowerHexLen(vcsRev, 40) {
+	if !exp.AllowMissingVCS && !config.IsLowerHexLen(vcsRev, 40) {
 		return errcode.New(ErrBuildFailed, fmt.Sprintf("binary %s missing valid 40-hex vcs.revision (got %q; build from a clean Git checkout)", path, vcsRev))
 	}
 	if exp.WantPkgPath != "" && info.Path != exp.WantPkgPath {
