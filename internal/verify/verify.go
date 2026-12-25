@@ -592,7 +592,7 @@ func classifyTargetCoverage(
 			}
 		}
 		if len(coverers) == 0 && !opts.Full && len(opts.Modules) == 0 && !rc.candScope.ConservativeAll {
-			coverers = passiveContainerCoverers(name, mod, rc, runnable, targetSet, loadDiffs())
+			coverers = passiveContainerCoverers(name, mod, rc, runnable, fwd, targetSet, loadDiffs())
 		}
 		if len(coverers) > 0 {
 			coveredBy[name] = coverers
@@ -603,14 +603,15 @@ func classifyTargetCoverage(
 	return coveredBy, uncovered
 }
 
-// passiveContainerCoverers returns sorted runnable sub-modules when a command-less parent module
-// (e.g. catch-all root path ".") was triggered exclusively by changed files already owned by
-// runnable modules in targets, with no own config change or depends_on trigger.
+// passiveContainerCoverers returns sorted runnable coverers when a command-less parent module
+// (e.g. catch-all root path ".") was triggered exclusively by changed files already covered by
+// the input closure of runnable modules in targets, with no own config change or depends_on trigger.
 func passiveContainerCoverers(
 	name string,
 	mod config.ModuleConfig,
 	rc resolvedContext,
 	runnable []string,
+	fwd map[string]map[string]struct{},
 	targetSet map[string]struct{},
 	diffs []gitprobe.TreeDiff,
 ) []string {
@@ -643,8 +644,7 @@ func passiveContainerCoverers(
 		matchedAny = true
 		pathCovered := false
 		for _, r := range runnable {
-			rm := mods[r]
-			if pathMatchesPrefix(d.Path, rm.Path) || scope.MatchesAnyPrefix(d.Path, rm.ExtraInputs) {
+			if runnableCoversPath(d.Path, r, mods, fwd, name) {
 				coverSet[r] = struct{}{}
 				pathCovered = true
 			}
@@ -662,6 +662,27 @@ func passiveContainerCoverers(
 	}
 	sort.Strings(out)
 	return out
+}
+
+func runnableCoversPath(
+	dPath, r string,
+	mods map[string]config.ModuleConfig,
+	fwd map[string]map[string]struct{},
+	exclude string,
+) bool {
+	rm := mods[r]
+	if pathMatchesPrefix(dPath, rm.Path) || scope.MatchesAnyPrefix(dPath, rm.ExtraInputs) {
+		return true
+	}
+	for dep := range fwd[r] {
+		if dep == exclude {
+			continue
+		}
+		if pathMatchesPrefix(dPath, mods[dep].Path) {
+			return true
+		}
+	}
+	return false
 }
 
 func noRunnableVerifyMessage(targets []string) string {
