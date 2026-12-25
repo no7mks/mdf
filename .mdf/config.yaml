@@ -66,45 +66,6 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
-  worktree:
-    path: internal/worktree
-    depends_on:
-      - errcode
-      - config
-      - dispatch
-      - gitprobe
-      - scope
-      - store
-    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/worktree"
-    lint_cmd: "go vet ./internal/worktree"
-    docs:
-      - docs/system/overview.md
-    parallel: true
-  cli:
-    path: cmd/mdf
-    depends_on:
-      - errcode
-      - config
-      - dispatch
-      - gitprobe
-      - scope
-      - store
-      - worktree
-      - factindex
-      - check
-    test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
-    lint_cmd: "go vet ./cmd/mdf"
-    docs:
-      - docs/system/overview.md
-    parallel: true
-  testutil:
-    path: internal/testutil
-    depends_on:
-      - errcode
-    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/testutil"
-    lint_cmd: "go vet ./internal/testutil"
-    docs: none
-    parallel: true
   factindex:
     path: internal/factindex
     depends_on:
@@ -126,6 +87,15 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  forge:
+    path: internal/forge
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/forge/..."
+    lint_cmd: "go vet ./internal/forge/..."
+    docs:
+      - docs/system/overview.md
+    parallel: true
   check:
     path: internal/check
     depends_on:
@@ -139,4 +109,69 @@ modules:
     lint_cmd: "go vet ./internal/check"
     docs:
       - docs/system/overview.md
+    parallel: true
+  worktree:
+    path: internal/worktree
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/worktree"
+    lint_cmd: "go vet ./internal/worktree"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  verify:
+    path: internal/verify
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/verify"
+    lint_cmd: "go vet ./internal/verify"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  pr:
+    path: internal/pr
+    depends_on:
+      - errcode
+      - forge
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/pr"
+    lint_cmd: "go vet ./internal/pr"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  cli:
+    path: cmd/mdf
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+      - factindex
+      - forge
+      - check
+      - worktree
+      - verify
+      - pr
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
+    lint_cmd: "go vet ./cmd/mdf"
+    docs:
+      - docs/system/overview.md
+    parallel: true
+  testutil:
+    path: internal/testutil
+    depends_on:
+      - errcode
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/testutil"
+    lint_cmd: "go vet ./internal/testutil"
+    docs: none
     parallel: true

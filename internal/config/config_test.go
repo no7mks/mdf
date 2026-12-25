@@ -543,3 +543,39 @@ func TestParseYAMLQuotedKeysAndInlineMapIndent(t *testing.T) {
 	_, err = LoadEffective(errRepo, Overrides{})
 	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 }
+
+func TestParseModuleCoverageMin(t *testing.T) {
+	valid := "modules:\n  a:\n    path: pkg/a\n    coverage_min: 0\n  b:\n    path: pkg/b\n    coverage_min: 79.95\n  c:\n    path: pkg/c\n    coverage_min: 100\n"
+	cfg, err := ParseRepoConfigBytes([]byte(valid))
+	if err != nil {
+		t.Fatalf("ParseRepoConfigBytes valid coverage_min failed: %v", err)
+	}
+	if cfg.Modules["a"].CoverageMin != 0 || cfg.Modules["b"].CoverageMin != 79.95 || cfg.Modules["c"].CoverageMin != 100 {
+		t.Fatalf("unexpected coverage_min values: a=%v b=%v c=%v", cfg.Modules["a"].CoverageMin, cfg.Modules["b"].CoverageMin, cfg.Modules["c"].CoverageMin)
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"negative", "modules:\n  a:\n    path: pkg/a\n    coverage_min: -0.1\n"},
+		{"above_100", "modules:\n  a:\n    path: pkg/a\n    coverage_min: 100.1\n"},
+		{"nan", "modules:\n  a:\n    path: pkg/a\n    coverage_min: NaN\n"},
+		{"yaml_nan", "modules:\n  a:\n    path: pkg/a\n    coverage_min: .nan\n"},
+		{"inf", "modules:\n  a:\n    path: pkg/a\n    coverage_min: Inf\n"},
+		{"pos_inf", "modules:\n  a:\n    path: pkg/a\n    coverage_min: +Inf\n"},
+		{"neg_inf", "modules:\n  a:\n    path: pkg/a\n    coverage_min: -Inf\n"},
+		{"yaml_inf", "modules:\n  a:\n    path: pkg/a\n    coverage_min: .inf\n"},
+		{"quoted", "modules:\n  a:\n    path: pkg/a\n    coverage_min: \"80\"\n"},
+		{"single_quoted", "modules:\n  a:\n    path: pkg/a\n    coverage_min: '80'\n"},
+		{"non_numeric", "modules:\n  a:\n    path: pkg/a\n    coverage_min: high\n"},
+		{"sequence", "modules:\n  a:\n    path: pkg/a\n    coverage_min: [80]\n"},
+		{"empty", "modules:\n  a:\n    path: pkg/a\n    coverage_min:\n"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseRepoConfigBytes([]byte(tc.raw))
+			testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+		})
+	}
+}
