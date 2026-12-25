@@ -258,10 +258,11 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 
 	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, error) {
 		probeRes, pErr := gitprobe.Probe(repo, gitprobe.Options{
-			TargetRef:       eff.TargetRef,
-			ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-			HistoryPaths:    []string{".mdf/config.yaml"},
-			Runner:          gitRunner,
+			TargetRef:            eff.TargetRef,
+			PreferRemoteTracking: preferRemoteTrackingTarget(eff, parsed.against != ""),
+			ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+			HistoryPaths:         []string{".mdf/config.yaml"},
+			Runner:               gitRunner,
 		})
 		if pErr != nil {
 			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", pErr
@@ -321,7 +322,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		if !isAwaitingCommit && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
 			checkedLandHead = probeRes.HeadOID
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-			land, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
+			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:      repo.Root,
 				MergeMode:    eff.Repo.MergeMode,
 				Remote:       "origin",
@@ -350,6 +351,18 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}
 				plan = mergedPlan
 				isAwaitingCommit = false
+			} else if didFresh && parsed.against == "" && eff.Repo.MergeMode == "pr" {
+				changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip)
+				if cbErr != nil {
+					return cbErr
+				}
+				if changed {
+					probeRes, proj, plan, slug, err = evalOnce(nil)
+					if err != nil {
+						return err
+					}
+					isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
+				}
 			}
 		}
 
@@ -507,7 +520,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			if freshLandCheckedFor != probeRes.HeadOID {
-				land, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				land, freshTip, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
 					WorkDir:      repo.Root,
 					MergeMode:    "pr",
 					Remote:       "origin",
@@ -532,6 +545,15 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 						return mErr
 					}
 					return writeDeliver("already_merged", mergedPlan, deliverOutput{Landing: land})
+				}
+				if parsed.against == "" {
+					changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip)
+					if cbErr != nil {
+						return cbErr
+					}
+					if changed {
+						continue
+					}
 				}
 			}
 			subRes, sErr := pr.Submit(bg, client, pr.SubmitOptions{
@@ -606,7 +628,7 @@ func isAmbiguousUncommittedBase(landing pr.LandingState, initialBase string, pro
 // local tracking refs first, skips network for zero-commit/uncommitted-base branches, and before
 // StagePR only fetches when ResolvePR reports a matching merged PR or ls-remote shows a stale tracking ref
 // (degrading gracefully when offline).
-func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.LandingState, bool, error) {
+func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.LandingState, string, bool, error) {
 	localLanding, lErr := pr.CheckLanding(ctx, pr.CheckLandingOptions{
 		WorkDir:      in.WorkDir,
 		MergeMode:    in.MergeMode,
@@ -623,12 +645,12 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 
 	if in.MergeMode == "local" {
 		if lErr != nil {
-			return nil, false, lErr
+			return nil, "", false, lErr
 		}
 		if localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
-			return &localLanding, true, nil
+			return &localLanding, localLanding.TargetTipOID, true, nil
 		}
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 
 	var client forge.PRClient
@@ -636,7 +658,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		client, _ = in.GetPRClient()
 	}
 
-	runFresh := func() (*pr.LandingState, error) {
+	runFresh := func() (*pr.LandingState, string, error) {
 		freshLanding, fErr := pr.CheckLanding(ctx, pr.CheckLandingOptions{
 			WorkDir:      in.WorkDir,
 			MergeMode:    "pr",
@@ -651,35 +673,35 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			Exec:         in.Exec,
 		})
 		if fErr != nil {
-			return nil, fErr
+			return nil, "", fErr
 		}
 		if freshLanding.Merged && !isAmbiguousUncommittedBase(freshLanding, in.InitialBase, in.Probe, in.Projection) {
-			return &freshLanding, nil
+			return &freshLanding, freshLanding.TargetTipOID, nil
 		}
-		return nil, nil
+		return nil, freshLanding.TargetTipOID, nil
 	}
 
 	if lErr == nil && localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
-		land, fErr := runFresh()
+		land, tip, fErr := runFresh()
 		if fErr != nil {
-			return nil, false, fErr
+			return nil, "", false, fErr
 		}
-		return land, true, nil
+		return land, tip, true, nil
 	}
 
 	if lErr == nil && localLanding.ZeroCommitBranch {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	if !in.StrictRemote && in.Probe.BaseOID == in.Probe.HeadOID && !in.Projection.HeadMatchesWorktree {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 
 	if in.StrictRemote {
-		land, fErr := runFresh()
+		land, tip, fErr := runFresh()
 		if fErr != nil {
-			return nil, false, fErr
+			return nil, "", false, fErr
 		}
-		return land, true, nil
+		return land, tip, true, nil
 	}
 
 	signaled := false
@@ -701,17 +723,17 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		}
 	}
 	if !signaled {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 
-	land, fErr := runFresh()
+	land, tip, fErr := runFresh()
 	if fErr != nil {
 		if code, ok := errcode.CodeOf(fErr); ok && code == errcode.ErrShallowHistory {
-			return nil, false, fErr
+			return nil, "", false, fErr
 		}
-		return nil, false, nil
+		return nil, "", false, nil
 	}
-	return land, true, nil
+	return land, tip, true, nil
 }
 
 func summarizeVerifyFailure(rep verify.Report, err error) (int, string, string) {

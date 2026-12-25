@@ -278,9 +278,10 @@ func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 	}
 
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
+		TargetRef:            eff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.explicitAgainst),
+		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
 	})
 	if err != nil {
 		return err
@@ -443,4 +444,10 @@ func prefetchDeliveryTargetRef(repo gitprobe.RepoInfo) string {
 		return ""
 	}
 	return wt.TargetRef
+}
+
+// preferRemoteTrackingTarget reports whether read-only/delivery probes should prefer
+// local refs/remotes/origin/<target_ref> over local refs/heads/<target_ref>.
+func preferRemoteTrackingTarget(eff config.EffectiveConfig, explicitAgainst bool) bool {
+	return !explicitAgainst && eff.Repo.MergeMode == "pr"
 }

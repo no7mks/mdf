@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -316,26 +317,35 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("mdf pr is only valid when merge_mode is 'pr' (current merge_mode is %q; use 'mdf merge')", eff.Repo.MergeMode))
 	}
 
-	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
-		Runner:          gitRunner,
-	})
+	probeAndProject := func() (gitprobe.ProbeResult, scope.Projection, *fact.BlobLoader, error) {
+		pRes, pErr := gitprobe.Probe(repo, gitprobe.Options{
+			TargetRef:            eff.TargetRef,
+			PreferRemoteTracking: preferRemoteTrackingTarget(eff, false),
+			ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+			HistoryPaths:         []string{".mdf/config.yaml"},
+			Runner:               gitRunner,
+		})
+		if pErr != nil {
+			return gitprobe.ProbeResult{}, scope.Projection{}, nil, pErr
+		}
+		baseCfgBytes, baseCfgExists := pRes.HistoryBlobs["B:.mdf/config.yaml"]
+		headCfgBytes, headCfgExists := pRes.HistoryBlobs["H:.mdf/config.yaml"]
+		pProj := scope.Project(scope.ProjectInput{
+			RepoRoot:         repo.Root,
+			Config:           eff.Repo,
+			BaseConfigBytes:  baseCfgBytes,
+			BaseConfigExists: baseCfgExists,
+			HeadConfigBytes:  headCfgBytes,
+			HeadConfigExists: headCfgExists,
+			Probe:            pRes,
+		})
+		return pRes, pProj, fact.NewBlobLoader(repo.Root, pRes, gitRunner), nil
+	}
+
+	probeRes, proj, loader, err := probeAndProject()
 	if err != nil {
 		return err
 	}
-	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
-	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
-	proj := scope.Project(scope.ProjectInput{
-		RepoRoot:         repo.Root,
-		Config:           eff.Repo,
-		BaseConfigBytes:  baseCfgBytes,
-		BaseConfigExists: baseCfgExists,
-		HeadConfigBytes:  headCfgBytes,
-		HeadConfigExists: headCfgExists,
-		Probe:            probeRes,
-	})
 
 	if proj.BranchKind != scope.BranchDelivery {
 		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf pr on %s branch %q", proj.BranchKind, probeRes.Branch))
@@ -349,7 +359,6 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	client, clientErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()
-	loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
 
 	// Step ③: --dry-run (strictly 0 git fetch, 0 push, 0 .git writes).
 	if parsed.dryRun {
@@ -511,6 +520,31 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 	if freshLanding.Merged {
 		return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
+	}
+
+	if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
+		return cbErr
+	} else if changed {
+		probeRes, proj, loader, err = probeAndProject()
+		if err != nil {
+			return err
+		}
+		plan, err = route.Evaluate(bg, route.Input{
+			Mode:            route.ModeGateH,
+			Repo:            repo,
+			EffectiveConfig: eff,
+			Probe:           probeRes,
+			Projection:      proj,
+			DeliverySlug:    slug,
+			GitRunner:       gitRunner,
+			Loader:          loader,
+		})
+		if err != nil {
+			return err
+		}
+		if blockErr := gateHBlockError(plan); blockErr != nil {
+			return blockErr
+		}
 	}
 
 	subRes, err := pr.Submit(bg, client, pr.SubmitOptions{
@@ -736,6 +770,25 @@ func probeRemoteMergedZeroWrite(
 		return false, pr.LandingState{}, err
 	}
 	return landing.Merged, landing, nil
+}
+
+// mergeBaseChanged reports whether git merge-base --all <targetTipOID> <probeRes.HeadOID>
+// differs from probeRes.MergeBases. Used strictly after an existing formal git fetch in pr mode;
+// target tip movement that leaves merge-base unchanged returns false.
+func mergeBaseChanged(runner gitprobe.GitRunner, repoRoot string, probeRes gitprobe.ProbeResult, targetTipOID string) (bool, error) {
+	if targetTipOID == "" || probeRes.HeadOID == "" {
+		return false, nil
+	}
+	res, err := runner.Run(repoRoot, nil, "--no-optional-locks", "merge-base", "--all", targetTipOID, probeRes.HeadOID)
+	if err != nil {
+		return false, err
+	}
+	if probeRes.BaseState != gitprobe.BaseResolved || res.ExitCode != 0 {
+		return true, nil
+	}
+	bases := strings.Fields(string(res.Stdout))
+	slices.Sort(bases)
+	return !slices.Equal(bases, probeRes.MergeBases), nil
 }
 
 func writeEnvelopeJSON(w interface{ Write([]byte) (int, error) }, cmdName string, data any, warnings []string) error {

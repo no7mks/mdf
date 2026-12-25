@@ -227,10 +227,11 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
-		Runner:          gitRunner,
+		TargetRef:            eff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(eff, false),
+		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
+		Runner:               gitRunner,
 	})
 	if err != nil {
 		return err

@@ -197,9 +197,10 @@ func runFUWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 	}
 
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
+		TargetRef:            eff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.explicitAgainst),
+		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
 	})
 	if err != nil {
 		return err

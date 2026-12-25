@@ -128,9 +128,10 @@ func runStatus(ctx *Context, args []string) error {
 	}
 
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
+		TargetRef:            eff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(eff, againstRef != ""),
+		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
 	})
 	if err != nil {
 		return err

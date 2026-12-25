@@ -241,15 +241,20 @@ func runVerify(ctx *Context, args []string) error {
 		return err
 	}
 
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: cliArgs.against})
+	targetOverride := cliArgs.against
+	if targetOverride == "" {
+		targetOverride = prefetchDeliveryTargetRef(repo)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: targetOverride})
 	if err != nil {
 		return err
 	}
 
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
-		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:    []string{".mdf/config.yaml"},
+		TargetRef:            eff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.against != ""),
+		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
 	})
 	if err != nil {
 		return err

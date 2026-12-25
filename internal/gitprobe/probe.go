@@ -125,10 +125,11 @@ func (r ExecGitRunner) RunStream(dir string, args []string, parse func(r io.Read
 
 // Options configures a single read-only two-wave Probe execution.
 type Options struct {
-	TargetRef       string
-	ManagedPrefixes []string
-	HistoryPaths    []string
-	Runner          GitRunner
+	TargetRef            string
+	PreferRemoteTracking bool
+	ManagedPrefixes      []string
+	HistoryPaths         []string
+	Runner               GitRunner
 }
 
 // ProbeResult contains the complete B/H/W TreeViews and branch/base metadata.
@@ -161,6 +162,10 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 	target := opts.TargetRef
 	if target == "" {
 		target = "main"
+	}
+	probeTarget := target
+	if opts.PreferRemoteTracking {
+		probeTarget = resolveRemoteTrackingRef(repo, target)
 	}
 
 	var (
@@ -212,7 +217,7 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 			"--no-optional-locks", "diff",
 			"--raw", "--no-abbrev", "--no-renames",
 			"--ignore-submodules=none", "-z",
-			target + "...HEAD",
+			probeTarget + "...HEAD",
 		}
 		diffRC, diffStd, diffErr = runner.RunStream(repo.Root, args, func(r io.Reader) error {
 			var err error
@@ -222,7 +227,7 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 	}()
 	go func() {
 		defer wg.Done()
-		mbRes, mbErr = runner.Run(repo.Root, nil, "--no-optional-locks", "merge-base", "--all", target, "HEAD")
+		mbRes, mbErr = runner.Run(repo.Root, nil, "--no-optional-locks", "merge-base", "--all", probeTarget, "HEAD")
 	}()
 	wg.Wait()
 
@@ -656,4 +661,49 @@ func dedupeSorted(items []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// resolveRemoteTrackingRef resolves a plain branch TargetRef to refs/remotes/origin/<target>
+// when that remote-tracking ref exists locally (loose or packed, zero extra git calls).
+// Missing remote-tracking refs, full refs, HEAD, or rev expressions fall back to target verbatim.
+func resolveRemoteTrackingRef(repo RepoInfo, target string) string {
+	if repo.CommonDir == "" || !isPlainBranchRefName(target) {
+		return target
+	}
+	fullRef := "refs/remotes/origin/" + target
+	loosePath := filepath.Join(repo.CommonDir, filepath.FromSlash(fullRef))
+	if info, err := os.Stat(loosePath); err == nil && !info.IsDir() && info.Size() > 0 {
+		return fullRef
+	}
+	if hasPackedRef(filepath.Join(repo.CommonDir, "packed-refs"), fullRef) {
+		return fullRef
+	}
+	return target
+}
+
+func isPlainBranchRefName(ref string) bool {
+	if ref == "" || ref == "HEAD" || strings.HasPrefix(ref, "refs/") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") {
+		return false
+	}
+	if strings.ContainsAny(ref, "\\:~^?*[ \t\r\n") || strings.Contains(ref, "..") || strings.Contains(ref, "@{") {
+		return false
+	}
+	return true
+}
+
+func hasPackedRef(packedPath, fullRef string) bool {
+	data, err := os.ReadFile(packedPath)
+	if err != nil {
+		return false
+	}
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		if sp := strings.IndexByte(line, ' '); sp > 0 && line[sp+1:] == fullRef {
+			return true
+		}
+	}
+	return false
 }
