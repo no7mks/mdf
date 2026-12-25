@@ -66,6 +66,20 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  worktree:
+    path: internal/worktree
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/worktree"
+    lint_cmd: "go vet ./internal/worktree"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   verify:
     path: internal/verify
     depends_on:
@@ -88,6 +102,7 @@ modules:
       - gitprobe
       - scope
       - store
+      - worktree
       - verify
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"

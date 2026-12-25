@@ -22,6 +22,18 @@ const (
 	ErrShallowHistory Code = "ERR_SHALLOW_HISTORY"
 	// ErrMergeConflict indicates unresolved merge conflicts in the working tree or index.
 	ErrMergeConflict Code = "ERR_MERGE_CONFLICT"
+
+	// Step 2B (worktree)
+	// ErrTargetNotFound indicates a missing target branch, baseline ref, or unborn HEAD.
+	ErrTargetNotFound Code = "ERR_TARGET_NOT_FOUND"
+	// ErrWorktreeConflict indicates an existing branch, occupied/prunable worktree path, slug collision, or ambiguous target.
+	ErrWorktreeConflict Code = "ERR_WORKTREE_CONFLICT"
+	// ErrWorktreeProtected indicates an operation attempted against a protected branch, deploy/main/locked/caller worktree, or mismatched identity.
+	ErrWorktreeProtected Code = "ERR_WORKTREE_PROTECTED"
+	// ErrWorktreeUnclean indicates an ongoing Git operation, dirty tracked/untracked/submodule state, or non-disposable/secret ignored files.
+	ErrWorktreeUnclean Code = "ERR_WORKTREE_UNCLEAN"
+	// ErrSquashUnsafe indicates an explicit --base ref violates the safe first-parent unshared tail boundary.
+	ErrSquashUnsafe Code = "ERR_SQUASH_UNSAFE"
 )
 
 // Error is a structured error carrying a stable machine Code.
