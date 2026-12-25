@@ -16,6 +16,9 @@ import (
 // DefaultFactRoots is the default fact documentation roots when fact_roots is omitted.
 var DefaultFactRoots = []string{"docs/system", "docs/user-guide"}
 
+// MinimalModulesYAMLHint is a minimal valid map-key modules snippet for first-day onboarding guidance.
+const MinimalModulesYAMLHint = "modules:\n  app:\n    path: .\n    test_cmd: \"go test ./...\""
+
 // ReviewPolicy holds repository-level team review settings (never personal model prefs).
 type ReviewPolicy struct {
 	MinReviewers       int  `json:"min_reviewers,omitempty"`

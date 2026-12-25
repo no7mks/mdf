@@ -488,11 +488,13 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	if countRunnableCommands(targets, rc.candCfg.Modules) == 0 {
 		rep.OK = false
 		rep.Reason = "no_runnable_verify_commands"
+		hint := fmt.Sprintf("configure runnable module commands in .mdf/config.yaml, e.g.:\n%s", config.MinimalModulesYAMLHint)
+		rep.Warnings = append(rep.Warnings, hint)
 		if opts.PlanOnly {
 			rep.OK = true
 			return rep, nil
 		}
-		return rep, errcode.New(ErrVerifyFailed, "no runnable verify commands for non-empty scope")
+		return rep, errcode.New(ErrVerifyFailed, "no runnable verify commands for non-empty scope; "+hint)
 	}
 
 	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)

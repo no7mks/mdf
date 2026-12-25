@@ -66,6 +66,10 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "explicit --checksums-sha256 is required (run 'mdf upgrade --plan --version <ver>' first to inspect candidate digest)")
 	}
 
+	if err := guardManagedRepoPaths(opts.RepoRoot); err != nil {
+		return UpgradeResult{}, err
+	}
+
 	cfg, err := config.LoadRepoConfig(opts.RepoRoot)
 	if err != nil {
 		return UpgradeResult{}, err
@@ -80,7 +84,8 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		return UpgradeResult{}, errcode.New(errcode.ErrPinMismatch, "repository has no mdf pin or thin entry; run 'mdf init' first")
 	}
 
-	priorBroken := config.ValidateSymmetricPin(cfg, thin) != nil
+	_, hasThinSymlink := hasAnyThinEntrySymlink(opts.RepoRoot)
+	priorBroken := config.ValidateSymmetricPin(cfg, thin) != nil || hasThinSymlink
 	var warnings []string
 	if priorBroken {
 		warnings = append(warnings, "existing repository pin/thin-entry is inconsistent; applying upgrade will converge all managed files to the target version")
@@ -211,16 +216,8 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		}
 	}
 
-	allMatch := !priorBroken
-	if allMatch {
-		for _, op := range ops {
-			if !fileMatchesBytes(filepath.Join(opts.RepoRoot, filepath.FromSlash(op.RelPath)), op.Data) {
-				allMatch = false
-				break
-			}
-		}
-	}
-	if allMatch {
+	pendingOps := filterPendingTxOps(opts.RepoRoot, ops)
+	if !priorBroken && len(pendingOps) == 0 {
 		return UpgradeResult{
 			Mode:               "apply",
 			Applied:            false,
@@ -235,24 +232,25 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 			Warnings:           warnings,
 		}, nil
 	}
+	if len(pendingOps) == 0 {
+		pendingOps = ops
+	}
 
-	rollback, err := commitFileTransaction(opts.RepoRoot, ops, opts.txCommitHook)
+	rollback, err := commitFileTransaction(opts.RepoRoot, pendingOps, opts.txCommitHook)
 	if err != nil {
 		return UpgradeResult{}, err
 	}
 	if err := verifyManagedThinEntryOnDisk(opts.RepoRoot, pin); err != nil {
-		rollback()
-		return UpgradeResult{}, err
+		return UpgradeResult{}, wrapRollbackError(err, rollback())
 	}
 	if opts.PostCommitCheck != nil {
 		if err := opts.PostCommitCheck(opts.RepoRoot); err != nil {
-			rollback()
-			return UpgradeResult{}, err
+			return UpgradeResult{}, wrapRollbackError(err, rollback())
 		}
 	}
 
-	written := make([]string, 0, len(ops))
-	for _, op := range ops {
+	written := make([]string, 0, len(pendingOps))
+	for _, op := range pendingOps {
 		written = append(written, op.RelPath)
 	}
 	return UpgradeResult{

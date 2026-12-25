@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -263,7 +264,7 @@ func RenderUnpinnedRepoConfig(trunk, mergeMode string) ([]byte, error) {
 	if strings.TrimSpace(trunk) == "" {
 		trunk = "main"
 	}
-	if err := config.ValidateTargetRef(trunk); err != nil {
+	if err := config.ValidateBareBranchName(trunk); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(mergeMode) == "" {
@@ -279,6 +280,172 @@ func RenderUnpinnedRepoConfig(trunk, mergeMode string) ([]byte, error) {
 	return out, nil
 }
 
+// UpdateRepoConfigDefaults updates or inserts top-level trunk and merge_mode in existing
+// .mdf/config.yaml bytes without disturbing comments (including inline comments), blank lines,
+// modules, contracts, source_roots, or other settings. When existing is nil, delegates to
+// RenderUnpinnedRepoConfig.
+func UpdateRepoConfigDefaults(existing []byte, trunk, mergeMode string) ([]byte, error) {
+	if trunk != "" {
+		if err := config.ValidateBareBranchName(trunk); err != nil {
+			return nil, err
+		}
+	}
+	if mergeMode != "" && mergeMode != "pr" && mergeMode != "local" {
+		return nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("merge-mode must be 'pr' or 'local', got %q", mergeMode))
+	}
+	if existing == nil {
+		return RenderUnpinnedRepoConfig(trunk, mergeMode)
+	}
+
+	beforeCfg, err := config.ParseRepoConfigBytes(existing)
+	if err != nil {
+		return nil, err
+	}
+
+	lines, nl := normalizeLinesWithNL(existing)
+	trunkIdx := -1
+	modeIdx := -1
+	for i, line := range lines {
+		if isTopLevelYAMLKey(line, "trunk") {
+			trunkIdx = i
+			if trunk != "" && beforeCfg.Trunk != trunk {
+				rhs := line[len("trunk:"):]
+				lines[i] = "trunk: " + trunk + splitYAMLInlineComment(rhs)
+			}
+		} else if isTopLevelYAMLKey(line, "merge_mode") {
+			modeIdx = i
+			if mergeMode != "" && beforeCfg.MergeMode != mergeMode {
+				rhs := line[len("merge_mode:"):]
+				lines[i] = "merge_mode: " + mergeMode + splitYAMLInlineComment(rhs)
+			}
+		}
+	}
+
+	var toInsert []string
+	if trunk != "" && trunkIdx < 0 {
+		toInsert = append(toInsert, "trunk: "+trunk)
+	}
+	if mergeMode != "" && modeIdx < 0 {
+		toInsert = append(toInsert, "merge_mode: "+mergeMode)
+	}
+	if len(toInsert) > 0 {
+		insertAt := topLevelInsertIndex(lines)
+		updated := make([]string, 0, len(lines)+len(toInsert))
+		updated = append(updated, lines[:insertAt]...)
+		updated = append(updated, toInsert...)
+		updated = append(updated, lines[insertAt:]...)
+		lines = updated
+	}
+
+	out := []byte(strings.Join(lines, nl) + nl)
+	if bytes.Equal(out, existing) {
+		return existing, nil
+	}
+
+	afterCfg, err := config.ParseRepoConfigBytes(out)
+	if err != nil {
+		return nil, errcode.Wrap(errcode.ErrInternal, "re-parse updated .mdf/config.yaml", err)
+	}
+	wantTrunk := beforeCfg.Trunk
+	if trunk != "" {
+		wantTrunk = trunk
+	}
+	wantMode := beforeCfg.MergeMode
+	if mergeMode != "" {
+		wantMode = mergeMode
+	}
+	if afterCfg.Trunk != wantTrunk || afterCfg.MergeMode != wantMode {
+		return nil, errcode.New(errcode.ErrInternal, "updated .mdf/config.yaml trunk/merge_mode readback mismatch")
+	}
+	if !equalRepoConfigIgnoringDefaults(beforeCfg, afterCfg) {
+		return nil, errcode.New(errcode.ErrInternal, "updated .mdf/config.yaml altered non-default configuration fields")
+	}
+	return out, nil
+}
+
+func normalizeLinesWithNL(existing []byte) ([]string, string) {
+	nl := "\n"
+	if bytes.Contains(existing, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+	normalized := strings.ReplaceAll(string(existing), "\r\n", "\n")
+	if strings.HasSuffix(normalized, "\n") {
+		normalized = strings.TrimSuffix(normalized, "\n")
+	}
+	if normalized == "" {
+		return nil, nl
+	}
+	return strings.Split(normalized, "\n"), nl
+}
+
+func topLevelInsertIndex(lines []string) int {
+	insertAt := 0
+	for insertAt < len(lines) {
+		t := strings.TrimSpace(lines[insertAt])
+		if t == "" || strings.HasPrefix(t, "#") || t == "---" {
+			insertAt++
+			continue
+		}
+		break
+	}
+	return insertAt
+}
+
+func isTopLevelYAMLKey(line, key string) bool {
+	if !strings.HasPrefix(line, key+":") {
+		return false
+	}
+	rest := line[len(key)+1:]
+	return rest == "" || rest[0] == ' ' || rest[0] == '\t' || rest[0] == '#'
+}
+
+func hasTopLevelYAMLKey(existing []byte, key string) bool {
+	lines, _ := normalizeLinesWithNL(existing)
+	for _, line := range lines {
+		if isTopLevelYAMLKey(line, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitYAMLInlineComment preserves any whitespace-delimited trailing YAML comment on a scalar line.
+func splitYAMLInlineComment(rhs string) string {
+	var quote byte
+	for i := 0; i < len(rhs); i++ {
+		c := rhs[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(rhs) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '#' && i > 0 && (rhs[i-1] == ' ' || rhs[i-1] == '\t') {
+			start := i
+			for start > 0 && (rhs[start-1] == ' ' || rhs[start-1] == '\t') {
+				start--
+			}
+			return rhs[start:]
+		}
+	}
+	return ""
+}
+
+func equalRepoConfigIgnoringDefaults(a, b config.RepoConfig) bool {
+	a.Present, b.Present = false, false
+	a.Trunk, b.Trunk = "", ""
+	a.MergeMode, b.MergeMode = "", ""
+	return reflect.DeepEqual(a, b)
+}
+
 // UpdateRepoConfigPin updates or inserts top-level unindented mdf_version and mdf_checksums_sha256
 // in existing .mdf/config.yaml bytes without disturbing comments, blank lines, or other settings.
 // When existing is nil, generates a minimal pinned config using defaultTrunk and defaultMergeMode.
@@ -291,7 +458,7 @@ func UpdateRepoConfigPin(existing []byte, pin Pin, defaultTrunk, defaultMergeMod
 		if strings.TrimSpace(defaultTrunk) == "" {
 			defaultTrunk = "main"
 		}
-		if err := config.ValidateTargetRef(defaultTrunk); err != nil {
+		if err := config.ValidateBareBranchName(defaultTrunk); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(defaultMergeMode) == "" {
@@ -313,19 +480,7 @@ func UpdateRepoConfigPin(existing []byte, pin Pin, defaultTrunk, defaultMergeMod
 		return nil, err
 	}
 
-	nl := "\n"
-	if bytes.Contains(existing, []byte("\r\n")) {
-		nl = "\r\n"
-	}
-	normalized := strings.ReplaceAll(string(existing), "\r\n", "\n")
-	trailingNL := strings.HasSuffix(normalized, "\n")
-	if trailingNL {
-		normalized = strings.TrimSuffix(normalized, "\n")
-	}
-	var lines []string
-	if normalized != "" {
-		lines = strings.Split(normalized, "\n")
-	}
+	lines, nl := normalizeLinesWithNL(existing)
 
 	verLine := fmt.Sprintf("mdf_version: %q", ver)
 	sumLine := fmt.Sprintf("mdf_checksums_sha256: %q", pin.ChecksumsSHA256)
@@ -333,25 +488,17 @@ func UpdateRepoConfigPin(existing []byte, pin Pin, defaultTrunk, defaultMergeMod
 	verIdx := -1
 	sumIdx := -1
 	for i, line := range lines {
-		if strings.HasPrefix(line, "mdf_version:") {
+		if isTopLevelYAMLKey(line, "mdf_version") {
 			lines[i] = verLine
 			verIdx = i
-		} else if strings.HasPrefix(line, "mdf_checksums_sha256:") {
+		} else if isTopLevelYAMLKey(line, "mdf_checksums_sha256") {
 			lines[i] = sumLine
 			sumIdx = i
 		}
 	}
 
 	// Insert missing pin keys at top (after leading comment/blank/document-start lines).
-	insertAt := 0
-	for insertAt < len(lines) {
-		t := strings.TrimSpace(lines[insertAt])
-		if t == "" || strings.HasPrefix(t, "#") || t == "---" {
-			insertAt++
-			continue
-		}
-		break
-	}
+	insertAt := topLevelInsertIndex(lines)
 	var toInsert []string
 	if verIdx < 0 {
 		toInsert = append(toInsert, verLine)
@@ -538,6 +685,226 @@ func StageSlot(opts StageSlotOptions) error {
 	}
 }
 
+// --- Pre-read Lstat path guard & asset helpers ---
+
+var managedParentDirs = []string{
+	".mdf",
+	".agents",
+	".agents/skills",
+	".agents/skills/mdf",
+	".agents/skills/mdf/agents",
+	".github",
+	".github/workflows",
+}
+
+var strictRegularLeafPaths = []string{
+	".mdf/config.yaml",
+	".gitignore",
+	".github/workflows/mdf-ci.yml",
+}
+
+var managedThinEntryLeafPaths = []string{
+	".agents/skills/mdf/SKILL.md",
+	".agents/skills/mdf/agents/openai.yaml",
+	".agents/skills/mdf/boot.sh",
+	".agents/skills/mdf/boot.ps1",
+}
+
+// guardManagedRepoPaths walks every candidate parent directory and managed leaf path via os.Lstat
+// before any ReadFile, cache lookup, or network request. Any symlink/non-directory parent,
+// directory/FIFO/special leaf, or symlink at .mdf/config.yaml, .gitignore, or mdf-ci.yml fails
+// immediately with ERR_INTERNAL. Symlinks on the 4 thin-entry leaves are permitted through the
+// pre-read guard so non-force init reports ERR_PIN_MISMATCH and trusted upgrade/init --force can
+// atomically replace them via os.Readlink + os.Rename without touching external targets.
+func guardManagedRepoPaths(repoRoot string) error {
+	missingDir := make(map[string]bool)
+	hasMissingAncestor := func(rel string) bool {
+		for dir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel))); dir != "." && dir != ""; dir = filepath.ToSlash(filepath.Dir(filepath.FromSlash(dir))) {
+			if missingDir[dir] {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, rel := range managedParentDirs {
+		if hasMissingAncestor(rel) {
+			missingDir[rel] = true
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				missingDir[rel] = true
+				continue
+			}
+			return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("lstat %s", rel), err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return errcode.New(errcode.ErrInternal, fmt.Sprintf("managed parent path %s must be a real non-symlink directory", rel))
+		}
+	}
+
+	for _, rel := range strictRegularLeafPaths {
+		if hasMissingAncestor(rel) {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("lstat %s", rel), err)
+		}
+		if !fi.Mode().IsRegular() {
+			return errcode.New(errcode.ErrInternal, fmt.Sprintf("managed file %s must be a regular non-symlink file", rel))
+		}
+	}
+
+	for _, rel := range managedThinEntryLeafPaths {
+		if hasMissingAncestor(rel) {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("lstat %s", rel), err)
+		}
+		if !fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+			return errcode.New(errcode.ErrInternal, fmt.Sprintf("managed thin-entry path %s must be a regular file", rel))
+		}
+	}
+	return nil
+}
+
+func hasAnyThinEntrySymlink(repoRoot string) (string, bool) {
+	for _, rel := range managedThinEntryLeafPaths {
+		fi, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return rel, true
+		}
+	}
+	return "", false
+}
+
+func hasAnyManagedThinDoc(repoRoot string) bool {
+	for _, rel := range []string{".agents/skills/mdf/SKILL.md", ".agents/skills/mdf/agents/openai.yaml"} {
+		if _, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func checkUnmanagedInitConflicts(repoRoot string, withCI bool) error {
+	paths := []string{".agents/skills/mdf/SKILL.md", ".agents/skills/mdf/agents/openai.yaml"}
+	if withCI {
+		paths = append(paths, ".github/workflows/mdf-ci.yml")
+	}
+	for _, rel := range paths {
+		if _, err := os.Lstat(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil {
+			return errcode.New(ErrAlreadyInitialized, fmt.Sprintf("existing unmanaged file %s would be overwritten; remove it or pass --force", rel))
+		}
+	}
+	return nil
+}
+
+func findHealthyHotSlotBinary(cacheRoot string, pin Pin) (string, bool) {
+	root := strings.TrimSpace(cacheRoot)
+	if root == "" {
+		var err error
+		root, err = ResolveCacheRoot()
+		if err != nil {
+			return "", false
+		}
+	}
+	target := HostTarget()
+	slotDir, err := SlotDir(root, pin, target)
+	if err != nil {
+		return "", false
+	}
+	st, err := inspectSlot(slotDir, pin, target)
+	if err != nil || st != slotHealthyMatch {
+		return "", false
+	}
+	return filepath.Join(slotDir, target.BinaryName()), true
+}
+
+// repoBranchRefExists checks without spawning git whether refs/heads/<branch> or
+// refs/remotes/origin/<branch> exists in a Git repository's common dir.
+func repoBranchRefExists(repoRoot, branch string) (isGit bool, exists bool) {
+	if strings.TrimSpace(branch) == "" {
+		return false, false
+	}
+	dotGit := filepath.Join(repoRoot, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil {
+		return false, false
+	}
+	gitDir := dotGit
+	if !fi.IsDir() {
+		raw, rErr := os.ReadFile(dotGit)
+		if rErr != nil {
+			return false, false
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return false, false
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(repoRoot, target)
+		}
+		gitDir = filepath.Clean(target)
+	}
+	commonDir := gitDir
+	if raw, rErr := os.ReadFile(filepath.Join(gitDir, "commondir")); rErr == nil {
+		rel := strings.TrimSpace(string(raw))
+		if rel != "" {
+			if !filepath.IsAbs(rel) {
+				commonDir = filepath.Clean(filepath.Join(gitDir, rel))
+			} else {
+				commonDir = filepath.Clean(rel)
+			}
+		}
+	}
+	if cfgRaw, rErr := os.ReadFile(filepath.Join(commonDir, "config")); rErr == nil {
+		if strings.Contains(strings.ToLower(string(cfgRaw)), "refstorage") && strings.Contains(strings.ToLower(string(cfgRaw)), "reftable") {
+			return true, true
+		}
+	}
+	wantRefs := []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch}
+	for _, ref := range wantRefs {
+		p := filepath.Join(commonDir, filepath.FromSlash(ref))
+		if st, sErr := os.Stat(p); sErr == nil && st.Mode().IsRegular() && st.Size() > 0 {
+			if b, rErr := os.ReadFile(p); rErr == nil && len(strings.TrimSpace(string(b))) > 0 {
+				return true, true
+			}
+		}
+	}
+	if packed, rErr := os.ReadFile(filepath.Join(commonDir, "packed-refs")); rErr == nil {
+		for _, rawLine := range strings.Split(string(packed), "\n") {
+			line := strings.TrimRight(rawLine, "\r")
+			if line == "" || line[0] == '#' || line[0] == '^' {
+				continue
+			}
+			sp := strings.IndexAny(line, " \t")
+			if sp <= 0 {
+				continue
+			}
+			refName := strings.TrimSpace(line[sp+1:])
+			for _, want := range wantRefs {
+				if refName == want {
+					return true, true
+				}
+			}
+		}
+	}
+	return true, false
+}
+
 // --- Transactional multi-file atomic commit & rollback helper ---
 
 type txFileOp struct {
@@ -547,6 +914,7 @@ type txFileOp struct {
 }
 
 type txFileSnapshot struct {
+	RelPath    string
 	FullPath   string
 	Existed    bool
 	IsSymlink  bool
@@ -555,7 +923,28 @@ type txFileSnapshot struct {
 	Data       []byte
 }
 
-func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, relPath string) error) (rollback func(), err error) {
+func filterPendingTxOps(repoRoot string, ops []txFileOp) []txFileOp {
+	var pending []txFileOp
+	for _, op := range ops {
+		full := filepath.Join(repoRoot, filepath.FromSlash(op.RelPath))
+		if !fileMatchesModeAndBytes(full, op.Data, op.Perm) {
+			pending = append(pending, op)
+		}
+	}
+	return pending
+}
+
+func wrapRollbackError(cause, rbErr error) error {
+	if rbErr != nil {
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("%v; %v", cause, rbErr))
+	}
+	if _, ok := errcode.CodeOf(cause); ok {
+		return cause
+	}
+	return errcode.Wrap(errcode.ErrInternal, "transaction failed", cause)
+}
+
+func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, relPath string) error) (rollback func() error, err error) {
 	sorted := append([]txFileOp(nil), ops...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelPath < sorted[j].RelPath })
 
@@ -565,7 +954,7 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 
 	for i, op := range sorted {
 		full := filepath.Join(repoRoot, filepath.FromSlash(op.RelPath))
-		snap := txFileSnapshot{FullPath: full}
+		snap := txFileSnapshot{RelPath: op.RelPath, FullPath: full}
 		fi, statErr := os.Lstat(full)
 		if statErr == nil {
 			if fi.IsDir() {
@@ -580,6 +969,8 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 					return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("readlink %s", op.RelPath), rErr)
 				}
 				snap.LinkTarget = target
+			} else if !fi.Mode().IsRegular() {
+				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("cannot overwrite non-regular file at %s", op.RelPath))
 			} else {
 				data, rErr := os.ReadFile(full)
 				if rErr != nil {
@@ -606,74 +997,109 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 	sort.Slice(createdDirs, func(i, j int) bool { return len(createdDirs[i]) > len(createdDirs[j]) })
 
 	stagedPaths := make([]string, len(sorted))
-	cleanupStaged := func() {
-		for _, sp := range stagedPaths {
+	doRollback := func(committed int) error {
+		var rbErrs []string
+		for idx, sp := range stagedPaths {
 			if sp != "" {
-				_ = os.Remove(sp)
+				if rErr := os.Remove(sp); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+					rbErrs = append(rbErrs, fmt.Sprintf("remove staged %s: %v", sorted[idx].RelPath, rErr))
+				}
+				stagedPaths[idx] = ""
 			}
 		}
-	}
-
-	doRollback := func() {
-		cleanupStaged()
-		for _, snap := range snaps {
+		for i := committed - 1; i >= 0; i-- {
+			snap := snaps[i]
 			if !snap.Existed {
-				_ = os.Remove(snap.FullPath)
+				if rErr := os.Remove(snap.FullPath); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+					rbErrs = append(rbErrs, fmt.Sprintf("remove created %s: %v", snap.RelPath, rErr))
+				}
 				continue
 			}
 			if snap.IsSymlink {
-				_ = os.Remove(snap.FullPath)
-				_ = os.Symlink(snap.LinkTarget, snap.FullPath)
+				if rErr := restoreSymlinkAtomic(snap.FullPath, snap.LinkTarget); rErr != nil {
+					rbErrs = append(rbErrs, fmt.Sprintf("restore symlink %s: %v", snap.RelPath, rErr))
+				}
 				continue
 			}
-			_ = os.MkdirAll(filepath.Dir(snap.FullPath), 0o755)
 			tmpRestore, tErr := writeSameDirTemp(snap.FullPath, snap.Data, snap.Perm)
-			if tErr == nil {
-				if rErr := os.Rename(tmpRestore, snap.FullPath); rErr != nil {
-					_ = os.Remove(tmpRestore)
-					_ = os.WriteFile(snap.FullPath, snap.Data, snap.Perm)
-				}
-			} else {
-				_ = os.WriteFile(snap.FullPath, snap.Data, snap.Perm)
+			if tErr != nil {
+				rbErrs = append(rbErrs, fmt.Sprintf("restore %s: %v", snap.RelPath, tErr))
+				continue
+			}
+			if rErr := os.Rename(tmpRestore, snap.FullPath); rErr != nil {
+				_ = os.Remove(tmpRestore)
+				rbErrs = append(rbErrs, fmt.Sprintf("restore %s: %v", snap.RelPath, rErr))
 			}
 		}
 		for _, dir := range createdDirs {
-			_ = os.Remove(dir)
+			if rErr := os.Remove(dir); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+				rbErrs = append(rbErrs, fmt.Sprintf("rmdir %s: %v", dir, rErr))
+			}
 		}
+		if len(rbErrs) > 0 {
+			return errcode.New(errcode.ErrInternal, "rollback errors: "+strings.Join(rbErrs, "; "))
+		}
+		return nil
 	}
 
+	// Phase 1: Stage every file into its destination directory (committed == 0).
 	for i, op := range sorted {
 		full := snaps[i].FullPath
 		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil {
-			doRollback()
-			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("mkdir for %s", op.RelPath), mkErr)
+			cause := errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("mkdir for %s", op.RelPath), mkErr)
+			return nil, wrapRollbackError(cause, doRollback(0))
 		}
 		tmpPath, wErr := writeSameDirTemp(full, op.Data, op.Perm)
 		if wErr != nil {
-			doRollback()
-			return nil, wErr
+			return nil, wrapRollbackError(wErr, doRollback(0))
 		}
 		stagedPaths[i] = tmpPath
 	}
 
+	// Phase 2: Atomic per-file Rename; on failure roll back only snaps[:committed] in reverse.
+	committed := 0
 	for i, op := range sorted {
 		if hook != nil {
 			if hErr := hook(i, op.RelPath); hErr != nil {
-				doRollback()
-				if _, ok := errcode.CodeOf(hErr); ok {
-					return nil, hErr
+				cause := hErr
+				if _, ok := errcode.CodeOf(cause); !ok {
+					cause = errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("commit %s failed", op.RelPath), hErr)
 				}
-				return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("commit %s failed", op.RelPath), hErr)
+				return nil, wrapRollbackError(cause, doRollback(committed))
 			}
 		}
 		if rErr := os.Rename(stagedPaths[i], snaps[i].FullPath); rErr != nil {
-			doRollback()
-			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("rename staged %s", op.RelPath), rErr)
+			cause := errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("rename staged %s", op.RelPath), rErr)
+			return nil, wrapRollbackError(cause, doRollback(committed))
 		}
 		stagedPaths[i] = ""
+		committed++
 	}
 
-	return doRollback, nil
+	return func() error {
+		return doRollback(committed)
+	}, nil
+}
+
+func restoreSymlinkAtomic(fullPath, linkTarget string) error {
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	dir := filepath.Dir(fullPath)
+	base := filepath.Base(fullPath)
+	tmpLink := filepath.Join(dir, fmt.Sprintf(".%s.symlink.tmp.%d.%s", base, os.Getpid(), hex.EncodeToString(rnd[:])))
+	if err := os.Symlink(linkTarget, tmpLink); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpLink, fullPath); err != nil {
+		_ = os.Remove(tmpLink)
+		if rmErr := os.Remove(fullPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return rmErr
+		}
+		return os.Symlink(linkTarget, fullPath)
+	}
+	return nil
 }
 
 func writeSameDirTemp(targetPath string, data []byte, perm os.FileMode) (string, error) {
@@ -695,10 +1121,15 @@ func writeSameDirTemp(targetPath string, data []byte, perm os.FileMode) (string,
 	return tmpPath, nil
 }
 
-func fileMatchesBytes(path string, want []byte) bool {
+func fileMatchesModeAndBytes(path string, want []byte, wantPerm os.FileMode) bool {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false
+	}
+	if runtime.GOOS != "windows" {
+		if (fi.Mode().Perm()&0o111 != 0) != (wantPerm&0o111 != 0) {
+			return false
+		}
 	}
 	got, err := os.ReadFile(path)
 	if err != nil {
