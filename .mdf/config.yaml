@@ -176,6 +176,19 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  dist:
+    path: internal/dist
+    depends_on:
+      - errcode
+      - config
+      - skillassets
+    extra_inputs:
+      - .github/workflows/release.yml
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/dist"
+    lint_cmd: "go vet ./internal/dist"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   cli:
     path: cmd/mdf
     depends_on:
@@ -194,6 +207,7 @@ modules:
       - review
       - fact
       - pr
+      - dist
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:

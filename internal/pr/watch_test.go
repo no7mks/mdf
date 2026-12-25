@@ -836,4 +836,82 @@ func TestWatchPriorityRulesAndOutcomes(t *testing.T) {
 			t.Fatal("RealClock.Sleep canceled ctx should return context.Canceled")
 		}
 	})
+
+	t.Run("prunes unobserved stale KnownRuns on poll 1 while keeping current-head and origin runs", func(t *testing.T) {
+		clk := newFakeClock()
+		var seenKnownOpts [][]int64
+		poll := 0
+		cli := &fakeClient{
+			snapshotFn: func(n int, opts forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				poll++
+				seenKnownOpts = append(seenKnownOpts, append([]int64(nil), opts.KnownRunIDs...))
+				st, concl := "in_progress", ""
+				if poll >= 2 {
+					st, concl = "completed", "success"
+				}
+				return forge.PRSnapshot{
+					Pull: openPull(n, sha1),
+					Checks: []forge.CheckItem{
+						{Kind: "workflow", ID: 50, RunID: 50, Attempt: 1, Name: "OpenPR", Status: "completed", Conclusion: "success", CorrelatedToHead: true},
+						{Kind: "workflow", ID: 200, RunID: 200, Attempt: 1, Name: "CI", Status: st, Conclusion: concl, HeadSHA: sha1, CorrelatedToHead: true},
+						{Kind: "commit_status", ID: 9, Name: "external/status", Status: "completed", Conclusion: "success", HeadSHA: sha1, CorrelatedToHead: true},
+					},
+				}, nil
+			},
+		}
+		res, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber:     4,
+			OriginRunIDs: []int64{50},
+			KnownRuns:    []pr.KnownRun{{RunID: 100, Attempt: 3}, {RunID: 200, Attempt: 1}},
+			Clock:        clk,
+		})
+		if err != nil || res.Status != pr.StatusChecksPassed {
+			t.Fatalf("Watch err=%v res=%+v", err, res)
+		}
+		if len(seenKnownOpts) != 2 || !reflect.DeepEqual(seenKnownOpts[0], []int64{100, 200}) || !reflect.DeepEqual(seenKnownOpts[1], []int64{50, 200}) {
+			t.Fatalf("KnownRunIDs across polls = %v, want [[100 200] [50 200]]", seenKnownOpts)
+		}
+		if !reflect.DeepEqual(res.KnownRuns, []string{"50:1", "200:1"}) {
+			t.Fatalf("res.KnownRuns = %v, want [50:1 200:1]", res.KnownRuns)
+		}
+	})
+
+	t.Run("preserves same-head stale-attempt guard while pruning unobserved old-head KnownRuns", func(t *testing.T) {
+		clk := newFakeClock()
+		var seenKnownOpts [][]int64
+		poll := 0
+		cli := &fakeClient{
+			snapshotFn: func(n int, opts forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				poll++
+				seenKnownOpts = append(seenKnownOpts, append([]int64(nil), opts.KnownRunIDs...))
+				attempt := 1
+				if poll >= 2 {
+					attempt = 2
+				}
+				return forge.PRSnapshot{
+					Pull: openPull(n, sha1),
+					Checks: []forge.CheckItem{
+						{Kind: "workflow", ID: 200, RunID: 200, Attempt: attempt, Name: "CI", Status: "completed", Conclusion: "success", HeadSHA: sha1, CorrelatedToHead: true},
+					},
+				}, nil
+			},
+		}
+		res, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber:  4,
+			KnownRuns: []pr.KnownRun{{RunID: 100, Attempt: 1}, {RunID: 200, Attempt: 2}},
+			Clock:     clk,
+		})
+		if err != nil || res.Status != pr.StatusChecksPassed || res.Polls != 2 {
+			t.Fatalf("Watch err=%v res=%+v", err, res)
+		}
+		if !reflect.DeepEqual(clk.sleeps, []time.Duration{15 * time.Second}) {
+			t.Fatalf("sleeps = %v, want [15s]", clk.sleeps)
+		}
+		if len(seenKnownOpts) != 2 || !reflect.DeepEqual(seenKnownOpts[0], []int64{100, 200}) || !reflect.DeepEqual(seenKnownOpts[1], []int64{200}) {
+			t.Fatalf("KnownRunIDs across polls = %v, want [[100 200] [200]]", seenKnownOpts)
+		}
+		if !reflect.DeepEqual(res.KnownRuns, []string{"200:2"}) {
+			t.Fatalf("res.KnownRuns = %v, want [200:2]", res.KnownRuns)
+		}
+	})
 }

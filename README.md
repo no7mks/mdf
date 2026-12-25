@@ -39,7 +39,7 @@ CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 ## 文档导航
 
 - [AGENTS.md](AGENTS.md)：本仓 Agent 工作守则、Git/PR 红线与 `#103` 测试契约。
-- [PROJECT.md](PROJECT.md)：构建命令、基础套件预算、`smoke` / `release` 两档实测与覆盖率规程。
+- [PROJECT.md](PROJECT.md)：构建命令、基础检查、`smoke` / `release` 两档实测与覆盖率规程。
 - [GLOSSARY.md](GLOSSARY.md)：MDF v4 领域术语表。
 - [docs/system/overview.md](docs/system/overview.md)：5 层无环 Go 包架构与已落位模块索引。
 - [CHANGELOG.md](CHANGELOG.md)：版本变更记录。

@@ -381,6 +381,18 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 		pr := samplePR(4, "feat/b1", "release/1.0", headSHA1)
 		var sawPRHead, sawPRTBase bool
 		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			if path == "/repos/no7mks/mdf/commits/"+headSHA1+"/check-runs" {
+				// Legitimate base-branch pull_request_target run 20 is anchored via commits/<HeadSHA>/check-runs (Channel 3a).
+				return jsonOK(map[string]any{
+					"total_count": 1,
+					"check_runs": []any{map[string]any{
+						"id": 200, "name": "cond-skip", "status": "completed", "conclusion": "skipped",
+						"app":         map[string]any{"slug": "github-actions"},
+						"details_url": "https://github.com/no7mks/mdf/actions/runs/20/job/201",
+						"check_suite": map[string]any{"id": 2000},
+					}},
+				}), nil
+			}
 			if path == "/repos/no7mks/mdf/actions/runs" {
 				switch q.Get("event") {
 				case "pull_request":
@@ -389,7 +401,7 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 					}
 					sawPRHead = true
 					return jsonOK(map[string]any{
-						"total_count": 2,
+						"total_count": 3,
 						"workflow_runs": []any{
 							// Matching run
 							map[string]any{
@@ -403,6 +415,12 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 								"run_attempt": 1, "head_sha": headSHA2, "head_branch": "feat/b1",
 								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA2}}},
 							},
+							// Stale old head run whose nested pull_requests[].head.sha drifted to headSHA1 -> MUST be filtered out
+							map[string]any{
+								"id": 12, "name": "Drifted PR CI", "event": "pull_request", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_sha": headSHA2, "head_branch": "feat/b1",
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
+							},
 						},
 					}), nil
 				case "pull_request_target":
@@ -411,13 +429,13 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 					}
 					sawPRTBase = true
 					return jsonOK(map[string]any{
-						"total_count": 2,
+						"total_count": 3,
 						"workflow_runs": []any{
-							// Normal non-IG pull_request_target for PR #4 (runs on base branch context!)
+							// Legitimate base-branch pull_request_target anchored on commits/<headSHA1>/check-runs
 							map[string]any{
 								"id": 20, "name": "Triage", "path": ".github/workflows/triage.yml", "event": "pull_request_target",
 								"status": "completed", "conclusion": "success", "run_attempt": 1,
-								"head_branch": "release/1.0", "head_sha": baseSHA,
+								"head_branch": "release/1.0", "head_sha": baseSHA, "check_suite_id": 2000,
 								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 							},
 							// Unrelated PR #99 on same base branch -> MUST be filtered out
@@ -427,9 +445,24 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 								"head_branch": "release/1.0", "head_sha": baseSHA,
 								"pull_requests": []any{map[string]any{"number": 99, "head": map[string]any{"sha": headSHA2}}},
 							},
+							// Unanchored base-branch pull_request_target with drifted pull_requests -> MUST be filtered out (CE1)
+							map[string]any{
+								"id": 22, "name": "Stale Base Triage", "path": ".github/workflows/triage.yml", "event": "pull_request_target",
+								"status": "completed", "conclusion": "failure", "run_attempt": 1,
+								"head_branch": "release/1.0", "head_sha": baseSHA,
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
+							},
 						},
 					}), nil
 				}
+			}
+			if path == "/repos/no7mks/mdf/actions/runs/20" {
+				return jsonOK(map[string]any{
+					"id": 20, "name": "Triage", "path": ".github/workflows/triage.yml", "event": "pull_request_target",
+					"status": "completed", "conclusion": "success", "run_attempt": 1,
+					"head_branch": "release/1.0", "head_sha": baseSHA, "check_suite_id": 2000,
+					"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
+				}), nil
 			}
 			if path == "/repos/no7mks/mdf/actions/runs/10/attempts/1/jobs" {
 				return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
@@ -455,7 +488,7 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 		}
 		var sawCondSkipExpected bool
 		for _, ch := range snap.Checks {
-			if ch.RunID == 11 || ch.RunID == 21 {
+			if ch.RunID == 11 || ch.RunID == 12 || ch.RunID == 21 || ch.RunID == 22 {
 				t.Errorf("unexpected leaked run %d in Checks: %+v", ch.RunID, ch)
 			}
 			if ch.Kind == "job" && ch.Name == "cond-skip" && ch.ExpectedSkip {
@@ -484,27 +517,28 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 					"id": 1, "context": "Integration-Gate/Verified-Merge", "state": "success", "created_at": afterEntry,
 				}}), nil
 			case "/repos/no7mks/mdf/actions/runs":
-				switch q.Get("event") {
-				case "pull_request_target":
+				if q.Get("head_sha") == headSHA1 {
 					return jsonOK(map[string]any{
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 100, "workflow_id": 500, "name": "Integration Gate Checks",
 							"path": ".github/workflows/integration-gate-checks.yml@refs/heads/release/1.0",
 							"event": "pull_request_target", "status": "completed", "conclusion": "success",
-							"run_attempt": 1, "head_branch": "release/1.0", "head_sha": baseSHA,
+							"run_attempt": 1, "head_branch": "feat/ig", "head_sha": headSHA1,
 							"created_at": entryCreated,
 							"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 						}},
 					}), nil
+				}
+				switch q.Get("event") {
 				case "workflow_dispatch":
 					runs := []any{
-						// Unrelated workflow path attributed to current PR
+						// Unrelated workflow path with matching HeadSHA -> retained as normal workflow, must NOT unlock IG
 						map[string]any{
 							"id": 101, "workflow_id": 501, "name": "Label Sync",
 							"path": ".github/workflows/label-sync.yml", "event": "workflow_dispatch",
 							"status": "completed", "conclusion": "success", "run_attempt": 1,
-							"head_sha": baseSHA, "created_at": afterEntry,
+							"head_sha": headSHA1, "created_at": afterEntry,
 							"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 						},
 						// Same IG path, created BEFORE entry -> must be rejected by time bound
@@ -729,31 +763,32 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
 			switch path {
 			case "/repos/no7mks/mdf/actions/runs":
-				switch q.Get("event") {
-				case "pull_request_target":
+				if q.Get("head_sha") == headSHA1 {
 					return jsonOK(map[string]any{
 						"total_count": 3,
 						"workflow_runs": []any{
 							map[string]any{
 								"id": 401, "path": ".github/workflows/integration-gate-checks.yml",
 								"event": "pull_request_target", "status": "completed", "conclusion": "success",
-								"run_attempt": 1, "head_sha": baseSHA, "created_at": entryCreated,
+								"run_attempt": 1, "head_branch": "feat/dual", "head_sha": headSHA1, "created_at": entryCreated,
 								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 							},
 							map[string]any{
 								"id": 402, "path": ".github/workflows/integration-gate-candidate.yml",
 								"event": "pull_request_target", "status": "completed", "conclusion": "success",
-								"run_attempt": 1, "head_sha": baseSHA, "created_at": entryCreated,
+								"run_attempt": 1, "head_branch": "feat/dual", "head_sha": headSHA1, "created_at": entryCreated,
 								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 							},
 							map[string]any{
 								"id": 403, "path": ".github/workflows/other.yml",
 								"event": "pull_request_target", "status": "in_progress", "conclusion": "",
-								"run_attempt": 1, "head_sha": baseSHA, "created_at": entryCreated,
+								"run_attempt": 1, "head_branch": "feat/dual", "head_sha": headSHA1, "created_at": entryCreated,
 								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 							},
 						},
 					}), nil
+				}
+				switch q.Get("event") {
 				case "workflow_dispatch":
 					return jsonOK(map[string]any{
 						"total_count": 1,
@@ -1313,17 +1348,18 @@ func TestEdgeCasesAndProtocolGuards(t *testing.T) {
 					map[string]any{"id": 4, "context": "ctx-c", "state": "failure", "created_at": "2026-12-25T00:01:00Z"},
 				}), nil
 			case "/repos/no7mks/mdf/actions/runs":
-				switch q.Get("event") {
-				case "pull_request_target":
+				if q.Get("head_sha") == headSHA1 {
 					return jsonOK(map[string]any{
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 600, "workflow_id": 900, "path": "", "event": "pull_request_target",
 							"status": "completed", "conclusion": "success", "run_attempt": 1,
-							"head_sha": baseSHA, "created_at": "2026-12-25T00:05:00Z",
+							"head_sha": headSHA1, "created_at": "2026-12-25T00:05:00Z",
 							"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": headSHA1}}},
 						}},
 					}), nil
+				}
+				switch q.Get("event") {
 				case "workflow_dispatch":
 					return jsonOK(map[string]any{
 						"total_count": 3,
@@ -1814,4 +1850,534 @@ func TestReleaseHighDensityPagination(t *testing.T) {
 	if len(snap.Checks) != totalItems || len(snap.Comments) != totalItems {
 		t.Fatalf("got checks=%d comments=%d, want %d each", len(snap.Checks), len(snap.Comments), totalItems)
 	}
+}
+
+func TestB1CounterexamplesAndKnownRunAttribution(t *testing.T) {
+	const (
+		oldSHA = headSHA2
+		newSHA = headSHA1
+	)
+
+	workflowIDs := func(snap forge.PRSnapshot) []int64 {
+		var ids []int64
+		for _, ch := range snap.Checks {
+			if ch.Kind == "workflow" {
+				ids = append(ids, ch.RunID)
+			}
+		}
+		return ids
+	}
+
+	// CE1: Drifted old base-branch & source-branch PRT runs must NOT leak into Checks or poison IG EarliestCreatedAt.
+	t.Run("CE1_drifted_old_PRT_neither_leaks_nor_poisons_IG_time_window", func(t *testing.T) {
+		pr := samplePR(4, "feat/branch", "v4", newSHA)
+		pr["head"].(map[string]any)["repo"] = map[string]any{"full_name": "no7mks/mdf"}
+		pr["base"].(map[string]any)["repo"] = map[string]any{"full_name": "no7mks/mdf"}
+		oldEntryTime := "2026-12-25T00:05:00Z"
+		oldDispatchTime := "2026-12-25T00:06:00Z"
+		newEntryTime := "2026-12-25T00:10:00Z"
+
+		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					// Real GitHub current-head IG entry (head_branch=HeadRef, head_sha=newSHA) plus a run belonging to another PR #99.
+					return jsonOK(map[string]any{
+						"total_count": 2,
+						"workflow_runs": []any{
+							map[string]any{
+								"id": 200, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "feat/branch", "head_sha": newSHA,
+								"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+								"created_at": newEntryTime,
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+							// Run on same commit SHA explicitly owned by another PR #99 -> rejected by runBelongsToOtherPR.
+							map[string]any{
+								"id": 299, "workflow_id": 599, "name": "OtherPR",
+								"event": "pull_request", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "feat/other", "head_sha": newSHA,
+								"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+								"pull_requests": []any{map[string]any{"number": 99, "head": map[string]any{"sha": newSHA}}},
+							},
+						},
+					}), nil
+				}
+				switch q.Get("event") {
+				case "pull_request_target":
+					return jsonOK(map[string]any{
+						"total_count": 3,
+						"workflow_runs": []any{
+							// Old unanchored base-branch IG entry with drifted pull_requests -> MUST be rejected
+							map[string]any{
+								"id": 100, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+								"created_at": oldEntryTime,
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+							// Old unanchored failed base-branch PRT with drifted pull_requests -> MUST be rejected
+							map[string]any{
+								"id": 101, "workflow_id": 501, "name": "BaseTriage",
+								"path": ".github/workflows/triage.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+								"created_at": oldEntryTime,
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+							// Old source-branch IG entry on oldSHA with drifted pull_requests -> MUST be rejected
+							map[string]any{
+								"id": 103, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "feat/branch", "head_sha": oldSHA,
+								"created_at": oldEntryTime,
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+						},
+					}), nil
+				case "workflow_dispatch":
+					return jsonOK(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{
+							// Old IG downstream run created at 00:06 (< 00:10) -> MUST be rejected
+							map[string]any{
+								"id": 102, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "workflow_dispatch",
+								"display_title": "PR #4 → v4 · Verification Requested",
+								"status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+								"created_at": oldDispatchTime, "pull_requests": []any{},
+							},
+						},
+					}), nil
+				}
+			case "/repos/no7mks/mdf/actions/runs/200/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 1, "name": "ig-entry", "status": "completed", "conclusion": "success"}}}), nil
+			case "/repos/no7mks/mdf/actions/runs/100/attempts/1/jobs",
+				"/repos/no7mks/mdf/actions/runs/101/attempts/1/jobs",
+				"/repos/no7mks/mdf/actions/runs/102/attempts/1/jobs",
+				"/repos/no7mks/mdf/actions/runs/103/attempts/1/jobs":
+				t.Fatalf("must not fetch jobs for rejected stale/unanchored run: %s", path)
+			}
+			return defaultEmptyRoutes(pr)(path, q)
+		}}
+
+		snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("FetchSnapshot err: %v", err)
+		}
+		ids := workflowIDs(snap)
+		if len(ids) != 1 || ids[0] != 200 {
+			t.Fatalf("workflow IDs = %v, want [200]", ids)
+		}
+		if !snap.AwaitingIGDownstream {
+			t.Fatalf("expected AwaitingIGDownstream=true when only stale downstream 102 exists")
+		}
+	})
+
+	// CE2: Same-name fork PR (forker/mdf:v4 -> no7mks/mdf:v4), cross-fork collision, --known-run isolation,
+	// deleted fork, and IG fork skip.
+	t.Run("CE2_same_name_fork_repo_identity_and_IG_fork_contract", func(t *testing.T) {
+		pr := samplePR(4, "v4", "v4", newSHA)
+		pr["head"].(map[string]any)["repo"] = map[string]any{"full_name": "forker/mdf"}
+		pr["base"].(map[string]any)["repo"] = map[string]any{"full_name": "no7mks/mdf"}
+
+		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					return jsonOK(map[string]any{
+						"total_count": 3,
+						"workflow_runs": []any{
+							// Upstream push run at same SHA -> wrong head_repository, MUST be rejected
+							map[string]any{
+								"id": 301, "name": "Upstream Push", "event": "push", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+								"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+							},
+							// Competing fork run at same SHA -> wrong head_repository, MUST be rejected
+							map[string]any{
+								"id": 302, "name": "Other Fork", "event": "pull_request_target", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+								"head_repository": map[string]any{"full_name": "otherfork/mdf"},
+							},
+							// Matching fork IG entry run (on real IG, fork ig-entry exits 0 without dispatching downstream!)
+							map[string]any{
+								"id": 303, "name": "IG Entry", "path": ".github/workflows/integration-gate-checks.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+								"head_repository": map[string]any{"full_name": "Forker/MDF"},
+								"pull_requests": []any{},
+							},
+						},
+					}), nil
+				}
+				if q.Get("event") == "pull_request_target" && q.Get("branch") == "v4" {
+					return jsonOK(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{
+							// Old fork PRT on oldSHA with drifted pull_requests (exact CE2!) -> MUST be rejected
+							map[string]any{
+								"id": 300, "name": "PRT", "path": ".github/workflows/triage.yml",
+								"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": oldSHA,
+								"head_repository": map[string]any{"full_name": "forker/mdf"},
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+						},
+					}), nil
+				}
+				if q.Get("event") == "workflow_dispatch" {
+					t.Fatalf("cross-repo fork PR must not scan IG workflow_dispatch")
+				}
+			case "/repos/no7mks/mdf/actions/runs/300":
+				return jsonOK(map[string]any{
+					"id": 300, "name": "PRT", "path": ".github/workflows/triage.yml",
+					"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": oldSHA,
+					"head_repository": map[string]any{"full_name": "forker/mdf"},
+					"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/301":
+				return jsonOK(map[string]any{
+					"id": 301, "name": "Upstream Push", "event": "push", "status": "completed", "conclusion": "failure",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+					"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/303/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 1, "name": "ig-entry", "status": "completed", "conclusion": "success"}}}), nil
+			}
+			return defaultEmptyRoutes(pr)(path, q)
+		}}
+
+		snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{
+			KnownRunIDs: []int64{300, 301},
+		})
+		if err != nil {
+			t.Fatalf("FetchSnapshot err: %v", err)
+		}
+		ids := workflowIDs(snap)
+		if len(ids) != 1 || ids[0] != 303 {
+			t.Fatalf("workflow IDs = %v, want [303]", ids)
+		}
+		if snap.AwaitingIGDownstream {
+			t.Fatalf("cross-repo fork PR must have AwaitingIGDownstream=false per real IG contract")
+		}
+
+		// Deleted fork (head.repo == null, base.repo != null) rejects upstream repo runs while keeping fork runs.
+		prDeleted := samplePR(4, "v4", "v4", newSHA)
+		prDeleted["head"].(map[string]any)["repo"] = nil
+		prDeleted["base"].(map[string]any)["repo"] = map[string]any{"full_name": "no7mks/mdf"}
+		rDel := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(prDeleted), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					return jsonOK(map[string]any{
+						"total_count": 2,
+						"workflow_runs": []any{
+							map[string]any{"id": 310, "event": "push", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": newSHA, "head_repository": map[string]any{"full_name": "no7mks/mdf"}},
+							map[string]any{"id": 311, "event": "pull_request_target", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": newSHA, "head_repository": nil},
+						},
+					}), nil
+				}
+			case "/repos/no7mks/mdf/actions/runs/311/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			}
+			return defaultEmptyRoutes(prDeleted)(path, q)
+		}}
+		snapDel, err := newTestClient(t, rDel).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("deleted fork err: %v", err)
+		}
+		if got := workflowIDs(snapDel); len(got) != 1 || got[0] != 311 {
+			t.Fatalf("deleted fork workflow IDs = %v, want [311]", got)
+		}
+	})
+
+	// CE3 (S1) + CE4 + --known-run vs --origin-run separation.
+	t.Run("CE3_CE4_and_known_run_vs_origin_run_separation", func(t *testing.T) {
+		pr := samplePR(4, "feat/ig", "v4", newSHA)
+		dispatchScanned := false
+		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("event") == "workflow_dispatch" {
+					dispatchScanned = true
+					return jsonOK(map[string]any{
+						"total_count": 2,
+						"workflow_runs": []any{
+							// Valid downstream for recovered IG entry 401 (CE3)
+							map[string]any{
+								"id": 402, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "workflow_dispatch",
+								"display_title": "PR #4 → v4 · Verification Requested",
+								"status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+								"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
+							},
+							// CE4: workflow_dispatch with drifted pull_requests and head_sha=baseSHA -> MUST be rejected
+							map[string]any{
+								"id": 502, "workflow_id": 500, "name": "IG",
+								"path": ".github/workflows/integration-gate-checks.yml",
+								"event": "workflow_dispatch",
+								"display_title": "PR #4 → v4 · Verification Requested",
+								"status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+								"created_at": "2026-12-25T00:06:00Z",
+								"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+							},
+						},
+					}), nil
+				}
+				return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/no7mks/mdf/actions/runs/50":
+				return jsonOK(map[string]any{
+					"id": 50, "name": "Open PR", "path": ".github/workflows/open-pr.yml",
+					"event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_sha": baseSHA, "pull_requests": []any{},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/401":
+				return jsonOK(map[string]any{
+					"id": 401, "workflow_id": 500, "name": "IG",
+					"path": ".github/workflows/integration-gate-checks.yml",
+					"event": "pull_request_target", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "feat/ig", "head_sha": newSHA,
+					"created_at": "2026-12-25T00:05:00Z", "pull_requests": []any{},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/403":
+				// Legacy candidate.yml downstream passed BEFORE 401 in KnownRunIDs (dropped by dual-caller rule)
+				return jsonOK(map[string]any{
+					"id": 403, "workflow_id": 500, "name": "IG",
+					"path": ".github/workflows/integration-gate-candidate.yml",
+					"event": "workflow_dispatch",
+					"display_title": "PR #4 → v4 · Verification Requested",
+					"status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+					"created_at": "2026-12-25T00:07:00Z", "pull_requests": []any{},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/501":
+				// CE4 stale base PRT via --known-run -> MUST be rejected
+				return jsonOK(map[string]any{
+					"id": 501, "workflow_id": 500, "name": "IG",
+					"path": ".github/workflows/integration-gate-checks.yml",
+					"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+					"created_at": "2026-12-25T00:01:00Z",
+					"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/502":
+				return jsonOK(map[string]any{
+					"id": 502, "workflow_id": 500, "name": "IG",
+					"path": ".github/workflows/integration-gate-checks.yml",
+					"event": "workflow_dispatch", "status": "completed", "conclusion": "failure",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+					"created_at": "2026-12-25T00:06:00Z",
+					"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/401/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 1, "name": "ig-entry", "status": "completed", "conclusion": "success"}}}), nil
+			case "/repos/no7mks/mdf/actions/runs/50/attempts/1/jobs",
+				"/repos/no7mks/mdf/actions/runs/402/attempts/1/jobs",
+				"/repos/no7mks/mdf/actions/runs/405/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			case "/repos/no7mks/mdf/actions/runs/405":
+				// Current-head pull_request run recovered via --known-run (non-PRT path).
+				return jsonOK(map[string]any{
+					"id": 405, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "feat/ig", "head_sha": newSHA,
+					"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/402":
+				// Deferred dispatch 402 passed in KnownRunIDs before 401 AND also returned by scanIGDispatches (deduped).
+				return jsonOK(map[string]any{
+					"id": 402, "workflow_id": 500, "name": "IG",
+					"path": ".github/workflows/integration-gate-checks.yml",
+					"event": "workflow_dispatch",
+					"display_title": "PR #4 → v4 · Verification Requested",
+					"status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+					"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
+				}), nil
+			}
+			return defaultEmptyRoutes(pr)(path, q)
+		}}
+
+		snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{
+			OriginRunIDs: []int64{50},
+			KnownRunIDs:  []int64{0, 50, 402, 403, 401, 405, 501, 502},
+		})
+		if err != nil {
+			t.Fatalf("FetchSnapshot err: %v", err)
+		}
+		if !dispatchScanned || snap.AwaitingIGDownstream {
+			t.Fatalf("expected CE3 known PRT recovery to scan dispatches and clear AwaitingIGDownstream: scanned=%v awaiting=%v", dispatchScanned, snap.AwaitingIGDownstream)
+		}
+		// 50 (origin), 401 (known IG entry), 402 (scanned IG checks.yml downstream, deduped from deferred), 405 (known current-head PR run);
+		// 403 (legacy candidate.yml dropped by dual-caller rule), 501 & 502 (CE4 rejected).
+		want := []int64{50, 401, 402, 405}
+		if got := workflowIDs(snap); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("workflow IDs = %v, want %v", got, want)
+		}
+	})
+
+	// O3 direct counterexample: Channel 3b workflow_dispatch returns empty list (lagged), and KnownRunIDs arrives
+	// in reverse order [downstream=402, ig_entry=401] (plus forward order [401, 402]) -> deferredKnownDispatches
+	// must recover both [401, 402] and clear AwaitingIGDownstream; also verify merged PR --known-run keeps MergeCommitSHA
+	// while rejecting stale old-SHA and drifted PRT runs.
+	t.Run("deferred_known_dispatch_empty_list_reverse_order_and_merged_fallback", func(t *testing.T) {
+		pr := samplePR(4, "feat/ig", "v4", newSHA)
+		for _, tc := range []struct {
+			name     string
+			knownIDs []int64
+		}{
+			{name: "reverse_order_402_then_401", knownIDs: []int64{404, 402, 401}},
+			{name: "forward_order_401_then_402", knownIDs: []int64{401, 402, 404}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dispatchScanned := false
+				r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+					switch path {
+					case "/repos/no7mks/mdf/pulls/4":
+						return jsonOK(pr), nil
+					case "/repos/no7mks/mdf/actions/runs":
+						if q.Get("event") == "workflow_dispatch" {
+							dispatchScanned = true
+						}
+						// Both Channel 1/2 AND Channel 3b workflow_dispatch return empty list (API replica lag).
+						return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+					case "/repos/no7mks/mdf/actions/runs/401":
+						return jsonOK(map[string]any{
+							"id": 401, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml",
+							"event": "pull_request_target", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "feat/ig", "head_sha": newSHA,
+							"created_at": "2026-12-25T00:05:00Z", "pull_requests": []any{},
+						}), nil
+					case "/repos/no7mks/mdf/actions/runs/402":
+						return jsonOK(map[string]any{
+							"id": 402, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml",
+							"event": "workflow_dispatch",
+							"display_title": "PR #4 → v4 · Verification Requested",
+							"status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+							"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
+						}), nil
+					case "/repos/no7mks/mdf/actions/runs/404":
+						// Stale IG downstream created BEFORE 401 -> must be rejected by deferredKnownDispatches time bound.
+						return jsonOK(map[string]any{
+							"id": 404, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml",
+							"event": "workflow_dispatch",
+							"display_title": "PR #4 → v4 · Verification Requested",
+							"status": "completed", "conclusion": "failure",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+							"created_at": "2026-12-25T00:01:00Z", "pull_requests": []any{},
+						}), nil
+					case "/repos/no7mks/mdf/actions/runs/401/attempts/1/jobs":
+						return jsonOK(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 1, "name": "ig-entry", "status": "completed", "conclusion": "success"}}}), nil
+					case "/repos/no7mks/mdf/actions/runs/402/attempts/1/jobs":
+						return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+					}
+					return defaultEmptyRoutes(pr)(path, q)
+				}}
+
+				snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{
+					KnownRunIDs: tc.knownIDs,
+				})
+				if err != nil {
+					t.Fatalf("FetchSnapshot err: %v", err)
+				}
+				if !dispatchScanned {
+					t.Fatalf("expected Channel 3b dispatch scan after recovering known PRT 401")
+				}
+				if snap.AwaitingIGDownstream {
+					t.Fatalf("expected deferredKnownDispatches to recover 402 and clear AwaitingIGDownstream")
+				}
+				want := []int64{401, 402}
+				if got := workflowIDs(snap); fmt.Sprint(got) != fmt.Sprint(want) {
+					t.Fatalf("workflow IDs = %v, want %v", got, want)
+				}
+			})
+		}
+
+		// Merged PR --known-run keeps MergeCommitSHA run (900) and rejects stale old-SHA (901) and drifted PRT (902).
+		t.Run("merged_pr_known_run_keeps_merge_commit_and_rejects_stale", func(t *testing.T) {
+			mergedPR := samplePR(4, "feat/merged", "v4", newSHA)
+			mergedPR["state"] = "closed"
+			mergedPR["merged"] = true
+			mergedPR["merge_commit_sha"] = mergeSHA
+			r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+				switch path {
+				case "/repos/no7mks/mdf/pulls/4":
+					return jsonOK(mergedPR), nil
+				case "/repos/no7mks/mdf/commits/" + mergeSHA + "/statuses":
+					return jsonOK([]any{}), nil
+				case "/repos/no7mks/mdf/actions/runs":
+					if q.Get("head_sha") == mergeSHA {
+						return jsonOK(map[string]any{
+							"total_count": 1,
+							"workflow_runs": []any{
+								// Foreign-repo run at mergeSHA -> rejected by Channel 1b matchesBaseRepo.
+								map[string]any{
+									"id": 903, "name": "Foreign Push", "event": "push",
+									"status": "completed", "conclusion": "failure",
+									"run_attempt": 1, "head_sha": mergeSHA,
+									"head_repository": map[string]any{"full_name": "otherfork/mdf"},
+								},
+							},
+						}), nil
+					}
+					return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+				case "/repos/no7mks/mdf/actions/runs/900":
+					return jsonOK(map[string]any{
+						"id": 900, "name": "Merged Push", "path": ".github/workflows/integration-gate-checks.yml",
+						"event": "push", "status": "completed", "conclusion": "success",
+						"run_attempt": 1, "head_branch": "v4", "head_sha": mergeSHA,
+						"head_repository": map[string]any{"full_name": "no7mks/mdf"},
+					}), nil
+				case "/repos/no7mks/mdf/actions/runs/901":
+					return jsonOK(map[string]any{
+						"id": 901, "name": "Stale CI", "event": "pull_request",
+						"status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": "feat/merged", "head_sha": oldSHA,
+					}), nil
+				case "/repos/no7mks/mdf/actions/runs/902":
+					return jsonOK(map[string]any{
+						"id": 902, "name": "Drifted Base PRT", "event": "pull_request_target",
+						"status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": "v4", "head_sha": baseSHA,
+						"pull_requests": []any{map[string]any{"number": 4, "head": map[string]any{"sha": newSHA}}},
+					}), nil
+				case "/repos/no7mks/mdf/actions/runs/900/attempts/1/jobs":
+					return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+				}
+				return defaultEmptyRoutes(mergedPR)(path, q)
+			}}
+			snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{
+				KnownRunIDs: []int64{900, 901, 902},
+			})
+			if err != nil {
+				t.Fatalf("FetchSnapshot merged known-run err: %v", err)
+			}
+			want := []int64{900}
+			if got := workflowIDs(snap); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("merged PR workflow IDs = %v, want %v", got, want)
+			}
+		})
+	})
 }
