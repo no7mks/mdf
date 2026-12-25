@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -8,6 +9,16 @@ import (
 
 	"github.com/no7mks/mdf/internal/errcode"
 )
+
+// passthroughExitError lets delegated subcommands (e.g. `__dist exec`) return
+// the child process's exact exit code without duplicating stderr error output.
+type passthroughExitError struct {
+	code int
+}
+
+func (e passthroughExitError) Error() string {
+	return fmt.Sprintf("exit status %d", e.code)
+}
 
 func main() { os.Exit(execute(os.Args[1:], os.Stdout, os.Stderr)) }
 
@@ -50,6 +61,10 @@ func executeWithRegistry(reg *Registry, args []string, stdout, stderr io.Writer)
 		Registry: reg,
 	}
 	if err := cmd.Run(ctx, subArgs); err != nil {
+		var pe passthroughExitError
+		if errors.As(err, &pe) {
+			return pe.code
+		}
 		return writeError(stderr, err)
 	}
 	return 0

@@ -10,7 +10,7 @@
 Layer 0a（绝对零本模块内部依赖 — 仅引 Go stdlib）
   ├── internal/errcode          [已落位 · Step 0/1] 稳定机器错误码与结构化 *Error
   ├── internal/dispatch         [已落位 · Step 1]   被动 JSON Envelope、Hint 与最小 AgentPref（零 os/exec、零 net）
-  └── skills/mdf (skillassets)  [已落位 · Step 0]   同目录 //go:embed SKILL.md 与 agents/openai.yaml
+  └── skills/mdf (skillassets)  [已落位 · Step 0/4B] 同目录 //go:embed SKILL.md、agents/openai.yaml、boot.{sh,ps1} 与 ci-headless.yml
 
 Layer 0b（仅允许单向依赖 Layer 0a internal/errcode）
   └── internal/config           [已落位 · Step 1]   受限 YAML、Repo+User 分键配置、CLI 覆盖、path.Clean、对称双端 pin 校验
@@ -30,14 +30,14 @@ Layer 2（正交垂直领域包 — 彼此零互相 import）
   ├── internal/review           [已落位 · Step 3A]  增量对抗代码审查：code_digest、H/W 隔离、流式有界 diff/分组/Hunk/契约边/遥测、4 态 Finding 与防误记落账
   ├── internal/fact             [已落位 · Step 3B]  双视图增量事实对齐：index(B)∪index(W/H)、四级有序契约归属、DELETED_SURFACE、1 跳传播、#35 减噪、fact_digest 与 H/W 隔离 BlobLoader
   ├── internal/pr               [已落位 · Step 2D]  [→ errcode, forge] 纯 Go 零 Token PR 盯盘引擎（虚拟时钟指数退避、IG 下游守卫、防假绿、评论交接）
-  ├── internal/dist             [已落位 · Step 3C]  [→ errcode, config, skillassets] 6 平台静态打包与校验、双轨激活（纯 40-hex 源码槽位）与唯一标准路径无锁 `.ready`+`Rename` 缓存
+  ├── internal/dist             [已落位 · Step 3C/4B] [→ errcode, config, skillassets] 6 平台静态打包与校验、双轨激活、无锁 `.ready`+`Rename` 缓存、资产导出与事务化 `init`/`upgrade`
   └── workitem / release        [后续 Wave 3–4]
 
 Layer 3（单一权威路由与一次性迁移器）
   └── internal/route / internal/importv3 [后续 Wave 3 / 5]
 
 Layer 4（薄 CLI 接线与测试专用底座）
-  ├── cmd/mdf                   [已落位 · Step 0–3C] main.go + Registry + 分文件 init() 自注册命令（help / status / check / validate / start / to / clarify / design / implement / squash / verify / cr / code-review / fa / fact-audit / fu / fact-update / consolidate / pr）
+  ├── cmd/mdf                   [已落位 · Step 0–4B] main.go + Registry（含 Hidden 内部命令）+ 分文件 init() 自注册命令（help / status / check / validate / start / to / clarify / design / implement / squash / verify / cr / code-review / fa / fact-audit / fu / fact-update / consolidate / pr / init / upgrade）
   └── internal/testutil         [已落位 · Step 0/1/2A] 仅限 _test.go：精确错误码断言、全目录/.git 快照、临时/合成 Git 仓与 PATH 计数
 ```
 
@@ -47,22 +47,22 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | --- | --- | --- |
 | [`internal/errcode`](../../internal/errcode/errcode.go) | Layer 0a | 定义 `Code`、`*Error`、`New`、`Wrap`、`CodeOf` 及稳定机器错误码（覆盖 CLI/配置/pin/Git/check/worktree/forge 错误域）。 |
 | [`internal/dispatch`](../../internal/dispatch/dispatch.go) | Layer 0a | 纯标准库被动 JSON `Envelope`、`Hint`、`AgentPref` 与 `WriteJSON`；零内部依赖、零外部 Agent CLI 调用。 |
-| [`skills/mdf`](../../skills/mdf/embed_core.go) | Layer 0a | 编译期同目录嵌入 `SKILL.md`（预设 5 章节槽位，硬限 `< 30 KB`）与 `agents/openai.yaml`。 |
-| [`internal/config`](../../internal/config/config.go) | Layer 0b | 零第三方依赖受限 YAML 子集解析、Repo-Scope/User-Scope 分键硬隔离、路径越界拦截、`depends_on` 环检测与对称双端 pin 校验。 |
+| [`skills/mdf`](../../skills/mdf/embed_core.go) | Layer 0a | 编译期同目录嵌入 `SKILL.md`（预设 5 章节槽位，硬限 `< 30 KB`）、`agents/openai.yaml`、双平台薄入口引导器 `boot.{sh,ps1}` 与下游无头 CI 模板 `ci-headless.yml`。 |
+| [`internal/config`](../../internal/config/config.go) | Layer 0b | 零第三方依赖受限 YAML 子集解析、Repo-Scope/User-Scope 分键硬隔离、路径越界拦截、`depends_on` 环检测、单源严格 SemVer/Hex 原语与对称双端 pin 校验（顶部唯一锚点、禁 symlink/单侧脚本/`+build`）。 |
 | [`internal/gitprobe`](../../internal/gitprobe/probe.go) | Layer 1 | 纯 Go `.git`/`commondir`/`shallow` 发现与默认 `PATH` `git` 两波 `O(1)` 只读批量探针（常规 `<= 5`、极值 `<= 8`、`1→1,000` 不递增、零 `.git` 写入），构造共享底座的 `B / H / W` `TreeView`。 |
-| [`internal/scope`](../../internal/scope/scope.go) | Layer 1 | `permanent`/`deploy`/`delivery` 分支分类、文档/下游薄入口 `.agents/skills/mdf/**` 硬隔离（不误伤本仓 `skills/mdf/**`）、历史损坏配置保守回退、`code_digest`/`verify`/`fact`/`check` 四域投影。 |
+| [`internal/scope`](../../internal/scope/scope.go) | Layer 1 | `permanent`/`deploy`/`delivery` 分支分类、文档与受管 4 薄入口文件 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh,boot.ps1}` 硬隔离（不隔离未知脚本与本仓 `skills/mdf/**`）、历史损坏配置保守回退、`code_digest`/`verify`/`fact`/`check` 四域投影。 |
 | [`internal/store`](../../internal/store/store.go) | Layer 1 | `<git-common-dir>/mdf/deliveries/<slug>.json` 按规范路径归并 `sync.Mutex` + 同目录临时文件原子 `os.Rename` 分段读写（零 `.lock`/`fcntl`、只读不建目录、损坏 JSON 自动重建）。 |
 | [`internal/factindex`](../../internal/factindex/index.go) | Layer 1 | 单遍 `O(\|Tree\| + \|Docs\|)` 三层去噪双向索引图、`FSBlobReader` 祖先 symlink 边界防护、零正则 Markdown 剥离与 `FactDocs`/`OrdinaryCheckDocs` 拆分。 |
 | [`internal/changelog`](../../internal/changelog/changelog.go) | Layer 1 | 根 `CHANGELOG.md` 章节解析（去 `v` 归一化判重、兼容自定义 `###` 子标题）/幂等格式化、`changes/unreleased/<slug>.md` 日常片段解析/幂等零重写落盘及 `<semver>/` 归档校验。 |
 | [`internal/forge`](../../internal/forge/forge.go) | Layer 1 | 定义可注入 `ExecRunner` / `OSExecRunner`、`RepoRef` 与 GitHub remote URL 安全解析、瞬态错误标记、只读 PR 领域模型及最小只读 `PRClient` 接口；子包 [`internal/forge/github`](../../internal/forge/github/client.go) 基于 `gh api` 实现完整分页校验、四通道 `pull_request_target`/`IG` `workflow_dispatch` 关联、Attempt 阶段感知归并及精确错误分类。 |
-| [`internal/check`](../../internal/check/check.go) | Layer 2 | 100% Go 确定性静态检查引擎：`ModeBranch`（空集 `0ms` 直通、原生 `TreeView` 删除反查与历史旧账隔离）与 `ModeFull` 全仓 7 类规则校验。 |
+| [`internal/check`](../../internal/check/check.go) | Layer 2 | 100% Go 确定性静态检查引擎：`ModeBranch`（空集 `0ms` 直通、原生 `TreeView` 删除反查与历史旧账隔离）、`ModeFull` 全仓 7 类规则校验，以及激活态对称 Pin 与受管 4 文件薄入口白名单核验（无 pin 仓 `O(1)` 直通）。 |
 | [`internal/worktree`](../../internal/worktree/topology.go) | Layer 2 | 同级与裸仓 linked `common-dir` 拓扑解析、`start`/`to`（含常驻 detached `to deploy`）、`CleanWorktree` 安全清理原语、基于 Git 原生可达性与 `commit-tree`+CAS `update-ref` 的无 `rebase` `squash`，以及 `design`/`implement`/`clarify` 纯只读 `dispatch_hint`。 |
 | [`internal/verify`](../../internal/verify/verify.go) | Layer 2 | 增量模块验证、双版本配置/契约/依赖闭包输入指纹、全图拓扑分层与有界并发 `fail-fast`、新鲜隔离原生覆盖率门禁、`verify_cache` 分段缓存与 JUnit `--rerun-failed` 精准复跑。 |
 | [`internal/review`](../../internal/review/review.go) | Layer 2 | 增量对抗代码审查引擎：`code_digest`、`H`/`W` 配置与规则字节隔离、流式 `2 MiB` 有界 `cat-file --batch`、有界锚点/Myers Diff 与 `HunkIndex`、拓扑均衡分组、静态契约边、脱敏遥测、4 态 Finding 与可续办防误记 `--record`/`--check`。 |
 | [`internal/fact`](../../internal/fact/fact.go) | Layer 2 | 双视图增量事实审阅与更新引擎：`index(B) ∪ index(W/H)`、四级有序回退契约归属、`DELETED_SURFACE`、严格 1 跳 `depends_on` 传播、`#35` 层 1 减噪、跨视图 `fact_digest`、单轮 `BlobLoader`（H/W 隔离与未入库 `W` 并发失配首错拦截）及 `"fact"` 分段缓存。 |
 | [`internal/pr`](../../internal/pr/watch.go) | Layer 2 | 纯 Go 零 LLM Token 盯盘引擎（仅依赖 `errcode`/`forge`）：`Clock` 指数退避、旧 `head`/旧 `attempt` 防假绿、`IG` 下游守卫、单轮确定性裁决状态机与 `comments_updated` 暂停续接。 |
-| [`internal/dist`](../../internal/dist/targets.go) | Layer 2 | 6 平台 `CGO_ENABLED=0` 静态打包与 `debug/buildinfo`+原生头校验、同轮预构建防伪复用、双轨激活（发布轨 `<sha16>` + 单一 `ResolveTargetDocs` 回调，源码轨纯 `<40-hex-sha>`）与唯一标准路径无锁 `.ready`+`Rename` 缓存。 |
-| [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry` 与分文件 `init()` 自注册命令（`help`、`status`、`check`、`validate`、`start`、`to`、`clarify`、`design`、`implement`、`squash`、`verify`、`cr`、`code-review`、`fa`、`fact-audit`、`fu`、`fact-update`、`consolidate`、`pr`）。 |
+| [`internal/dist`](../../internal/dist/targets.go) | Layer 2 | 6 平台 `CGO_ENABLED=0` 静态打包与 `debug/buildinfo`+原生头校验、同轮预构建防伪复用、双轨激活与无锁 `.ready`+`Rename` 缓存、内嵌模板导出与事务化 `init`/`upgrade`（`--plan` 独立摘要确认、默认免改 `mdf-ci.yml`、异常回滚保旧、半边损坏直通恢复）。 |
+| [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry`（支持 `Hidden` 内部协议 `__dist`）与分文件 `init()` 自注册命令（`help`、`status`、`check`、`validate`、`start`、`to`、`clarify`、`design`、`implement`、`squash`、`verify`、`cr`、`code-review`、`fa`、`fact-audit`、`fu`、`fact-update`、`consolidate`、`pr`、`init`、`upgrade`）。 |
 | [`internal/testutil`](../../internal/testutil/testutil.go) | Layer 4 | 测试专用：`AssertErrCode`、`AssertExitErrCode`、`SnapshotDir`、`AssertRepoUnchanged`、`InitTempGitRepo`、`BuildSynthRepo`、`BuildSynthCheckRepo`、`GitCallCounter`、`RequireReleaseTier`；生产代码严禁引用。 |
 | [`.mdf/config.yaml`](../../.mdf/config.yaml) | Config | 本仓自身 Repo-Scope 配置（`trunk: v4`，`merge_mode: pr`，声明当前已落位各模块及其 `depends_on`，无薄入口、无 pin；模块清单以该配置文件为准）。 |
 | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | CI | `test`（构建/`vet`/基础套件/`race`）与 `auto-merge`（`needs: [test]`、仅 `base == v4`、精确 SHA、`workflow` 变更安全让路）。 |

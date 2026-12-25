@@ -12,7 +12,8 @@
 | **verify_cache** | 记录各模块最近一次验证输入摘要与结果的本机缓存；缺失或失效时直接回退重算，不阻塞续办。 |
 | **fact_digest** | 面向代码与事实文档双向索引范围计算的摘要，用于增量判断 `fact-audit` / `fact-update` 缺口。 |
 | **Dispatch Hint** | MDF CLI 在被动输出中附带的调度提示，告知宿主 Agent 建议的角色与范围，CLI 自身永不拉起外部 Agent 进程。 |
-| **Symmetric Pin** | 目标仓薄入口脚本与 `.mdf/config.yaml` 中 `mdf_version` / `mdf_checksums_sha256` 的对称双端校验约定：双无静默通过，有其一则双侧必须齐全且逐字节匹配。 |
+| **Symmetric Pin** | 目标仓薄入口脚本（`boot.sh` 与 `boot.ps1` 顶部唯一锚点）与 `.mdf/config.yaml` 中 `mdf_version` / `mdf_checksums_sha256` 的对称双端校验约定：双无静默通过，有其一则双侧必须齐全、非 symlink 且逐字节匹配。 |
+| **Thin Entry** | 目标业务仓 `.agents/skills/mdf/` 下受管 4 文件集合（`SKILL.md`、`agents/openai.yaml`、`boot.sh`、`boot.ps1`），冷启动先验二级 SHA-256 后激活无锁缓存槽位，不回退任意 `PATH` 版本。 |
 | **ErrCode** | `internal/errcode` 定义的稳定机器错误码（如 `ERR_UNKNOWN_COMMAND`、`ERR_INVALID_USAGE`、`ERR_INTERNAL`），用于精确契约断言，拒绝弱文本匹配。 |
 | **Hard Domain Isolation** | 文档与代码硬隔离原则：叙述性文档、变更记录、通用 `AGENTS.md` 与薄入口维护文件默认不触发应用测试与业务代码重审。 |
 | **Empty Scope = No-op Pass** | 空集即绿灯原则：当某检查阶段算出的待检业务义务为空时，`0ms` 静默通过而不抛参错阻断。 |

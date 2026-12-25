@@ -70,24 +70,30 @@ type Input struct {
 
 // Run executes deterministic static checks in ModeBranch or ModeFull without invoking git.
 func Run(in Input) (Report, error) {
+	thinFindings, err := checkSymmetricPinAndThinEntry(in)
+	if err != nil {
+		return Report{}, err
+	}
+
 	mode := in.Mode
 	if mode == "" {
 		mode = ModeBranch
 	}
 
 	if mode == ModeFull {
-		return runFull(in)
+		return runFull(in, thinFindings)
 	}
-	return runBranch(in)
+	return runBranch(in, thinFindings)
 }
 
-func runFull(in Input) (Report, error) {
+func runFull(in Input, thinFindings []Finding) (Report, error) {
 	idx, err := factindex.Build(in.Config, in.TargetTree, in.ReadBlob)
 	if err != nil {
 		return Report{}, err
 	}
 
 	var findings []Finding
+	findings = append(findings, thinFindings...)
 	findings = append(findings, checkConfigRefs(in.Config, in.TargetTree, idx.DirSet, nil)...)
 	for _, src := range idx.UnownedSources {
 		findings = append(findings, Finding{
@@ -147,7 +153,7 @@ func runFull(in Input) (Report, error) {
 	})
 }
 
-func runBranch(in Input) (Report, error) {
+func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	diffs := gitprobe.DiffTree(in.BaseTree, in.TargetTree)
 	var deletedPaths []string
 	changedSet := make(map[string]struct{}, len(diffs))
@@ -172,14 +178,22 @@ func runBranch(in Input) (Report, error) {
 		}
 	}
 
-	// Empty-scope fast path: 0 disk reads, 0ms silent pass.
+	// Empty-scope fast path: 0 disk reads, 0ms silent pass (unless active thin-entry findings exist).
 	if in.CheckScope.EmptyScope && len(deletedPaths) == 0 {
-		return Report{
+		if len(thinFindings) == 0 {
+			return Report{
+				Mode:         ModeBranch,
+				EmptyScope:   true,
+				ModulesCount: len(in.Config.Modules),
+				Findings:     []Finding{},
+			}, nil
+		}
+		return finalizeReport(Report{
 			Mode:         ModeBranch,
-			EmptyScope:   true,
+			EmptyScope:   false,
 			ModulesCount: len(in.Config.Modules),
-			Findings:     []Finding{},
-		}, nil
+			Findings:     thinFindings,
+		})
 	}
 
 	// Single Pass-1 scan over TargetTree (in-memory, zero doc reads yet).
@@ -213,6 +227,7 @@ func runBranch(in Input) (Report, error) {
 	}
 
 	var findings []Finding
+	findings = append(findings, thinFindings...)
 
 	// 1) Config references.
 	if cfgTouched {

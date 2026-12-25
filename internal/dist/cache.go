@@ -382,9 +382,9 @@ func inspectSlot(slotDir string, pin Pin, target Target) (slotStatus, error) {
 		marker.Version != pin.Version ||
 		marker.GOOS != target.GOOS ||
 		marker.GOARCH != target.GOARCH ||
-		!isLowerHexLen(marker.BinarySHA256, 64) ||
-		!isLowerHexLen(marker.SkillMDSHA256, 64) ||
-		!isLowerHexLen(marker.OpenAIYAMLSHA256, 64) {
+		!config.IsLowerHexLen(marker.BinarySHA256, 64) ||
+		!config.IsLowerHexLen(marker.SkillMDSHA256, 64) ||
+		!config.IsLowerHexLen(marker.OpenAIYAMLSHA256, 64) {
 		return slotObstructed, nil
 	}
 

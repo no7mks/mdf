@@ -27,7 +27,7 @@ func runHelp(ctx *Context, args []string) error {
 	}
 	if len(args) == 1 {
 		cmd, ok := ctx.Registry.Lookup(args[0])
-		if !ok {
+		if !ok || cmd.Hidden {
 			return errcode.New(
 				errcode.ErrInvalidUsage,
 				fmt.Sprintf("unknown help topic %q", args[0]),

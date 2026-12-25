@@ -1,0 +1,180 @@
+name: MDF Gate
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  mdf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache MDF binary slots
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/mdf
+          key: mdf-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.mdf/config.yaml') }}
+
+      - name: Verify thin entry assets before execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf 'mdf-ci: [%s] %s\n' "$1" "$2" >&2; exit 1; }
+
+          # 1) Extract unique top-level pin anchors from .mdf/config.yaml without executing candidate scripts.
+          [ -f .mdf/config.yaml ] && [ ! -L .mdf/config.yaml ] || fail ERR_PIN_MISMATCH ".mdf/config.yaml missing or not a regular file"
+          VER="" SUM="" VER_N=0 SUM_N=0
+          strip_scalar() {
+            local v="$1"
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            if [[ "$v" == \"*\" ]]; then
+              v="${v#\"}"
+              v="${v%\"}"
+            elif [[ "$v" == \'*\' ]]; then
+              v="${v#\'}"
+              v="${v%\'}"
+            else
+              v="${v%%[[:space:]]#*}"
+              v="${v%"${v##*[![:space:]]}"}"
+            fi
+            printf '%s' "$v"
+          }
+          while IFS= read -r raw || [ -n "$raw" ]; do
+            line="${raw%$'\r'}"
+            [[ "$line" =~ ^[[:space:]]+(mdf_version|mdf_checksums_sha256): ]] && fail ERR_PIN_MISMATCH "indented pin key in .mdf/config.yaml"
+            if [[ "$line" == mdf_version:* ]]; then
+              VER_N=$((VER_N + 1))
+              VER="$(strip_scalar "${line#mdf_version:}")"
+            elif [[ "$line" == mdf_checksums_sha256:* ]]; then
+              SUM_N=$((SUM_N + 1))
+              SUM="$(strip_scalar "${line#mdf_checksums_sha256:}")"
+            fi
+          done < .mdf/config.yaml
+          [ "$VER_N" -eq 1 ] && [ "$SUM_N" -eq 1 ] && [ -n "$VER" ] && [ -n "$SUM" ] || fail ERR_PIN_MISMATCH "missing or duplicate pin keys in .mdf/config.yaml"
+
+          # 2) Resolve platform, track, and canonical tag version (leading 'v' for GitHub Releases).
+          case "$(uname -s)" in
+            Linux)  GOOS="linux" ;;
+            Darwin) GOOS="darwin" ;;
+            *)      fail ERR_DIST_UNSUPPORTED_PLATFORM "unsupported OS $(uname -s)" ;;
+          esac
+          case "$(uname -m)" in
+            x86_64|amd64)  GOARCH="amd64" ;;
+            arm64|aarch64) GOARCH="arm64" ;;
+            *)             fail ERR_DIST_UNSUPPORTED_PLATFORM "unsupported arch $(uname -m)" ;;
+          esac
+          sha256_file() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}'
+            elif command -v shasum >/dev/null 2>&1; then
+              shasum -a 256 "$1" | awk '{print $1}'
+            else
+              fail ERR_DIST_TOOLCHAIN_MISSING "sha256sum or shasum is required"
+            fi
+          }
+
+          CACHE_ROOT="${MDF_CACHE_HOME:-${XDG_CACHE_HOME:+$XDG_CACHE_HOME/mdf}}"
+          CACHE_ROOT="${CACHE_ROOT:-$HOME/.cache/mdf}"
+          TMP_WORK="$(mktemp -d)"
+          trap 'rm -rf "$TMP_WORK"' EXIT
+
+          VERIFIED_MDF=""
+          if [[ "$VER" =~ ^[0-9a-f]{40}$ ]]; then
+            [ "$SUM" = "source:$VER" ] || fail ERR_PIN_MISMATCH "source track checksums must equal source:$VER"
+            SLOT_DIR="$CACHE_ROOT/versions/source/$GOOS-$GOARCH/$VER"
+            if [ -x "$SLOT_DIR/mdf" ] && [ ! -L "$SLOT_DIR/mdf" ] && [ -f "$SLOT_DIR/.ready" ] && [ ! -L "$SLOT_DIR/.ready" ]; then
+              READY_PIN="$(grep -o '"pin_checksums_sha256"[[:space:]]*:[[:space:]]*"[^"]*"' "$SLOT_DIR/.ready" | head -n1 | sed 's/.*"pin_checksums_sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+              READY_BIN="$(grep -o '"binary_sha256"[[:space:]]*:[[:space:]]*"[^"]*"' "$SLOT_DIR/.ready" | head -n1 | sed 's/.*"binary_sha256"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/')"
+              if [ "$READY_PIN" = "$SUM" ] && [ -n "$READY_BIN" ] && [ "$(sha256_file "$SLOT_DIR/mdf")" = "$READY_BIN" ]; then
+                VERIFIED_MDF="$SLOT_DIR/mdf"
+              fi
+            fi
+            if [ -z "$VERIFIED_MDF" ]; then
+              SRC_REPO="${MDF_SOURCE_REPO:-https://github.com/no7mks/mdf.git}"
+              mkdir -p "$TMP_WORK/src"
+              git -C "$TMP_WORK/src" init -q
+              if ! git -C "$TMP_WORK/src" fetch --depth=1 --no-tags -- "$SRC_REPO" "$VER" >/dev/null 2>&1; then
+                rm -rf "$TMP_WORK/src"
+                git clone --no-checkout --no-tags -q -- "$SRC_REPO" "$TMP_WORK/src"
+              fi
+              git -C "$TMP_WORK/src" checkout --detach --force -q "${VER}^{commit}"
+              [ "$(git -C "$TMP_WORK/src" rev-parse --verify HEAD^{commit})" = "$VER" ] || fail ERR_DIST_SOURCE_REV_MISMATCH "commit mismatch"
+              (cd "$TMP_WORK/src" && CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -buildvcs=true -ldflags="-s -w" -o "$TMP_WORK/mdf" ./cmd/mdf)
+              chmod 755 "$TMP_WORK/mdf"
+              VERIFIED_MDF="$TMP_WORK/mdf"
+            fi
+          else
+            [[ "$SUM" =~ ^[0-9a-f]{64}$ ]] || fail ERR_PIN_MISMATCH "release track checksums must be 64 lowercase hex"
+            case "$VER" in
+              v*) CANON_VER="$VER" ;;
+              *)  CANON_VER="v$VER" ;;
+            esac
+            BASE_URL="${MDF_RELEASE_BASE_URL:-https://github.com/no7mks/mdf/releases/download/$CANON_VER}"
+            BASE_URL="${BASE_URL%/}"
+            ASSET="mdf-$GOOS-$GOARCH"
+            # Always verify Level 1 checksums.txt from fixed trusted source (even on cache hit).
+            curl -fsSL "$BASE_URL/checksums.txt" -o "$TMP_WORK/checksums.txt" || fail ERR_DIST_FETCH_FAILED "fetch checksums.txt failed"
+            [ "$(sha256_file "$TMP_WORK/checksums.txt")" = "$SUM" ] || fail ERR_DIST_CHECKSUM_MISMATCH "Level 1 checksums.txt mismatch"
+            WANT_BIN_SHA="$(awk -v a="$ASSET" '$2 == a && length($1) == 64 {print $1; exit}' "$TMP_WORK/checksums.txt")"
+            [ -n "$WANT_BIN_SHA" ] || fail ERR_DIST_CHECKSUM_MISMATCH "missing $ASSET in checksums.txt"
+
+            SLOT_DIR="$CACHE_ROOT/versions/$CANON_VER/$GOOS-$GOARCH/${SUM:0:16}"
+            if [ -x "$SLOT_DIR/mdf" ] && [ ! -L "$SLOT_DIR/mdf" ] && [ "$(sha256_file "$SLOT_DIR/mdf")" = "$WANT_BIN_SHA" ]; then
+              VERIFIED_MDF="$SLOT_DIR/mdf"
+            else
+              curl -fsSL "$BASE_URL/$ASSET" -o "$TMP_WORK/mdf" || fail ERR_DIST_FETCH_FAILED "fetch $ASSET failed"
+              [ "$(sha256_file "$TMP_WORK/mdf")" = "$WANT_BIN_SHA" ] || fail ERR_DIST_CHECKSUM_MISMATCH "Level 2 binary $ASSET mismatch"
+              chmod 755 "$TMP_WORK/mdf"
+              VERIFIED_MDF="$TMP_WORK/mdf"
+            fi
+          fi
+
+          # 3) Export canonical rendered thin-entry assets from verified target binary and byte-compare.
+          TMP_ASSETS="$TMP_WORK/assets"
+          "$VERIFIED_MDF" __dist export-assets --out-dir "$TMP_ASSETS" --version "$VER" --checksums-sha256 "$SUM"
+
+          [ -d .agents/skills/mdf ] && [ ! -L .agents/skills/mdf ] || fail ERR_CHECK_FAILED ".agents/skills/mdf missing or symlink"
+          ACTUAL_LIST="$(cd .agents/skills/mdf && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort)"
+          EXPECTED_LIST="$(printf 'SKILL.md\nagents/openai.yaml\nboot.ps1\nboot.sh\n')"
+          if [ "$ACTUAL_LIST" != "$EXPECTED_LIST" ]; then
+            fail ERR_CHECK_FAILED ".agents/skills/mdf file set mismatch: got [$ACTUAL_LIST]"
+          fi
+          for rel in SKILL.md agents/openai.yaml boot.sh boot.ps1; do
+            cand=".agents/skills/mdf/$rel"
+            [ -f "$cand" ] && [ ! -L "$cand" ] || fail ERR_CHECK_FAILED "$cand must be a regular non-symlink file"
+            cmp -s "$TMP_ASSETS/$rel" "$cand" || fail ERR_CHECK_FAILED "$cand does not byte-match verified $VER template"
+          done
+
+      - name: Run MDF deterministic check and incremental verify
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Windows runner equivalent:
+          #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1 check --against "$BASE_SHA"
+          #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1 verify --against "$BASE_SHA"
+          BASE_SHA="${MDF_CI_BASE_SHA:-}"
+          if [ -z "$BASE_SHA" ]; then
+            if [ -n "${PR_BASE_SHA:-}" ]; then
+              BASE_SHA="$PR_BASE_SHA"
+            elif [ -n "${PUSH_BEFORE_SHA:-}" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+              BASE_SHA="$PUSH_BEFORE_SHA"
+            fi
+          fi
+          if [ -n "$BASE_SHA" ]; then
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --against "$BASE_SHA"
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --against "$BASE_SHA"
+          else
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --full
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify
+          fi
