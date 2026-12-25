@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
 )
@@ -416,34 +418,52 @@ func TestE2EReleaseExtendedCLIAndCrossPlatformBuild(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, before)
 	}
 
-	targets := []struct {
-		goos   string
-		goarch string
-		ext    string
-	}{
-		{"darwin", "arm64", ""},
-		{"darwin", "amd64", ""},
-		{"linux", "arm64", ""},
-		{"linux", "amd64", ""},
-		{"windows", "arm64", ".exe"},
-		{"windows", "amd64", ".exe"},
+	wantRev, revOk := os.LookupEnv("MDF_DIST_WANT_REVISION")
+	if revOk {
+		if len(wantRev) != 40 {
+			t.Fatalf("[ERR_INVALID_USAGE] invalid MDF_DIST_WANT_REVISION: %q", wantRev)
+		}
+	} else {
+		cmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("[ERR_INVALID_USAGE] git rev-parse HEAD failed: %v\n%s", err, out)
+		}
+		wantRev = strings.TrimSpace(string(out))
 	}
 
+	verifyOpts := dist.VerifyBundleOptions{
+		WantRevision:   wantRev,
+		WantPkgPath:    dist.DefaultMainPkgPath,
+		WantModulePath: dist.DefaultModulePath,
+		SelfCheck:      true,
+	}
+
+	if prebuiltDir, ok := os.LookupEnv("MDF_DIST_PREBUILT_DIR"); ok {
+		if strings.TrimSpace(prebuiltDir) == "" || !filepath.IsAbs(prebuiltDir) {
+			t.Fatalf("[ERR_INVALID_USAGE] MDF_DIST_PREBUILT_DIR must be a non-empty absolute path, got %q", prebuiltDir)
+		}
+		if _, err := dist.VerifyPrebuiltBundle(context.Background(), prebuiltDir, verifyOpts); err != nil {
+			t.Fatalf("VerifyPrebuiltBundle(%q) failed: %v", prebuiltDir, err)
+		}
+		return
+	}
+	if os.Getenv("GOBCO_STATS") != "" {
+		t.Fatalf("[ERR_INVALID_USAGE] release-tier gobco requires MDF_DIST_PREBUILT_DIR")
+	}
+
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
 	outDir := t.TempDir()
-	for _, target := range targets {
-		outFile := filepath.Join(outDir, "mdf-"+target.goos+"-"+target.goarch+target.ext)
-		cmd := exec.Command("go", "build", "-o", outFile, ".")
-		cmd.Env = append(os.Environ(),
-			"CGO_ENABLED=0",
-			"GOOS="+target.goos,
-			"GOARCH="+target.goarch,
-		)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("cross-build %s/%s failed: %v\n%s", target.goos, target.goarch, err, out)
-		}
-		info, err := os.Stat(outFile)
-		if err != nil || info.Size() == 0 {
-			t.Fatalf("cross-build %s/%s produced invalid binary: err=%v", target.goos, target.goarch, err)
-		}
+	if _, err := dist.BuildReleaseAssets(context.Background(), dist.BuildOptions{
+		RepoDir: repoRoot,
+		OutDir:  outDir,
+	}); err != nil {
+		t.Fatalf("BuildReleaseAssets failed: %v", err)
+	}
+	if _, err := dist.VerifyPrebuiltBundle(context.Background(), outDir, verifyOpts); err != nil {
+		t.Fatalf("VerifyPrebuiltBundle failed: %v", err)
 	}
 }
