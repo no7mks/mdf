@@ -175,6 +175,13 @@ function Resolve-CacheRoot {
     return (Join-Path (Join-Path $homeDir '.cache') 'mdf')
 }
 
+function Get-JsonProp {
+    param([object]$Obj, [string]$Name)
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Inspect-Slot {
     param(
         [string]$SlotDir,
@@ -194,19 +201,31 @@ function Inspect-Slot {
     if (-not (Test-IsRegularNonSymlink $readyPath)) { return 'obstructed' }
     try {
         $raw = [System.IO.File]::ReadAllText($readyPath)
+        if (-not $raw.TrimStart().StartsWith('{')) { return 'obstructed' }
         $marker = $raw | ConvertFrom-Json
     } catch {
         return 'obstructed'
     }
-    if ($null -eq $marker -or $marker.schema_version -ne 1) { return 'obstructed' }
-    if ($marker.pin_checksums_sha256 -cne $ChecksumsSha256) { return 'collision' }
-    if ($marker.track -cne $Track -or
-        $marker.version -cne $CanonVer -or
-        $marker.goos -cne $Goos -or
-        $marker.goarch -cne $Goarch -or
-        -not (Test-LowerHexLen $marker.binary_sha256 64) -or
-        -not (Test-LowerHexLen $marker.skill_md_sha256 64) -or
-        -not (Test-LowerHexLen $marker.openai_yaml_sha256 64)) {
+    if ($null -eq $marker -or $marker -isnot [System.Management.Automation.PSCustomObject]) { return 'obstructed' }
+    $schemaVer = Get-JsonProp $marker 'schema_version'
+    if (-not (($schemaVer -is [int] -or $schemaVer -is [long]) -and $schemaVer -eq 1)) { return 'obstructed' }
+    $pinSum = Get-JsonProp $marker 'pin_checksums_sha256'
+    if ($pinSum -isnot [string] -or [string]::IsNullOrEmpty($pinSum)) { return 'obstructed' }
+    if ($pinSum -cne $ChecksumsSha256) { return 'collision' }
+    $mTrack = Get-JsonProp $marker 'track'
+    $mVer = Get-JsonProp $marker 'version'
+    $mGoos = Get-JsonProp $marker 'goos'
+    $mGoarch = Get-JsonProp $marker 'goarch'
+    $mBin = Get-JsonProp $marker 'binary_sha256'
+    $mSkill = Get-JsonProp $marker 'skill_md_sha256'
+    $mYaml = Get-JsonProp $marker 'openai_yaml_sha256'
+    if ($mTrack -isnot [string] -or $mTrack -cne $Track -or
+        $mVer -isnot [string] -or $mVer -cne $CanonVer -or
+        $mGoos -isnot [string] -or $mGoos -cne $Goos -or
+        $mGoarch -isnot [string] -or $mGoarch -cne $Goarch -or
+        $mBin -isnot [string] -or -not (Test-LowerHexLen $mBin 64) -or
+        $mSkill -isnot [string] -or -not (Test-LowerHexLen $mSkill 64) -or
+        $mYaml -isnot [string] -or -not (Test-LowerHexLen $mYaml 64)) {
         return 'obstructed'
     }
     $binPath = Join-Path $SlotDir $BinName
@@ -353,7 +372,7 @@ foreach ($rawLine in $shLines) {
         }
         $shInHeader = $false
     }
-    if ($t -cmatch '(^|[\s;&|])MDF_VERSION=' -or $t -cmatch '(^|[\s;&|])MDF_CHECKSUMS_SHA256=') {
+    if ($t -cmatch '(^|[\s;&|(])MDF_VERSION=(?!=)' -or $t -cmatch '(^|[\s;&|(])MDF_CHECKSUMS_SHA256=(?!=)') {
         Fail-Mdf 'ERR_PIN_MISMATCH' 'duplicate or out-of-header pin assignment in boot.sh'
     }
 }

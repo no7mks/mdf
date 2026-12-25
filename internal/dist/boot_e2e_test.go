@@ -426,12 +426,19 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 		srv41.force404.Store(false)
 		assertBootErrCode(t, code, stdout, stderr, ErrAssetFetchFailed)
 
-		// Half-broken pin mismatch (appended duplicate anchor in boot.sh) -> ERR_PIN_MISMATCH, zero writes, then Upgrade recovers!
+		// Half-broken pin mismatch (appended duplicate anchor, subshell anchor in boot.sh, and same-line PS anchor in boot.ps1) -> ERR_PIN_MISMATCH, zero writes, then Upgrade recovers!
 		rawBoot, err := os.ReadFile(bootSh)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(bootSh, append(rawBoot, []byte("\nMDF_VERSION=\"v9.9.9\"\n")...), 0o755); err != nil {
+		bootPs1 := filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")
+		rawPs1, err := os.ReadFile(bootPs1)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1) Duplicate top-level assignment in boot.sh
+		if err := os.WriteFile(bootSh, append(append([]byte(nil), rawBoot...), []byte("\nMDF_VERSION=\"v9.9.9\"\n")...), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		code, stdout, stderr = runSubprocess(t, repo, []string{
@@ -439,6 +446,31 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
 			"PATH=" + shimDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		}, "/bin/sh", bootSh, "status")
+		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
+
+		// 2) Subshell assignment `(MDF_VERSION="v9.9.9")` in boot.sh with MDF_NO_SHIM=1 + warm cache + `help` (S1 alignment: `help` does not run LoadEffective, so boot.sh itself must reject)
+		if err := os.WriteFile(bootSh, append(append([]byte(nil), rawBoot...), []byte("\n(MDF_VERSION=\"v9.9.9\")\n")...), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr = runSubprocess(t, repo, []string{
+			"MDF_NO_SHIM=1",
+			"MDF_CACHE_HOME=" + shimCache,
+			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
+		}, "/bin/sh", bootSh, "help")
+		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
+
+		// 3) Same-line second `$MdfVersion` assignment in boot.ps1 with MDF_NO_SHIM=1 + warm cache + `help` (S1 alignment)
+		if err := os.WriteFile(bootSh, rawBoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bootPs1, append(append([]byte(nil), rawPs1...), []byte("\nif ($MdfVersion -eq \"x\") { $MdfVersion = \"v9.9.9\" }\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr = runSubprocess(t, repo, []string{
+			"MDF_NO_SHIM=1",
+			"MDF_CACHE_HOME=" + shimCache,
+			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
+		}, "/bin/sh", bootSh, "help")
 		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
 
 		// Trusted Upgrade recovers in one step -> boot.sh succeeds again.
@@ -724,6 +756,117 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 		assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
 		if raw, err := os.ReadFile(customFile); err != nil || string(raw) != "precious" {
 			t.Fatalf("obstructed slot custom file not preserved: err=%v raw=%q", err, raw)
+		}
+
+		// 7) Paired negative cases (F1 / #103): valid JSON .ready with missing fields or non-object root
+		// under StrictMode -> exact mdf: [ERR_INTERNAL], empty stdout, zero uncaught PS exceptions,
+		// original slot & other-process temp files untouched, own WorkTmp & StageDir cleaned up,
+		// and in-place recovery succeeds once obstruction is cleared.
+		malformedReadyCases := []struct {
+			name      string
+			readyJSON string
+			recover   bool
+		}{
+			{name: "empty-object", readyJSON: `{}`, recover: true},
+			{name: "missing-pin", readyJSON: `{"schema_version":1}`, recover: false},
+			{name: "missing-fields", readyJSON: `{"schema_version":1,"pin_checksums_sha256":"` + srv40.checksumsSHA + `"}`, recover: false},
+			{name: "json-array", readyJSON: `[]`, recover: false},
+		}
+		for _, tc := range malformedReadyCases {
+			tc := tc
+			jsonObsCache := filepath.Join(t.TempDir(), "ps-json-obs-"+tc.name)
+			psWorkTmp := filepath.Join(t.TempDir(), "ps-work-tmp-"+tc.name)
+			if err := os.MkdirAll(psWorkTmp, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			jsonObsSlot, _ := SlotDir(jsonObsCache, pin40, HostTarget())
+			slotParent := filepath.Dir(jsonObsSlot)
+			if err := os.MkdirAll(jsonObsSlot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(jsonObsSlot, ".ready"), []byte(tc.readyJSON), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(jsonObsSlot, "keep-me.txt"), []byte("slot-precious"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			otherStageDir := filepath.Join(slotParent, ".tmp.999999.otherproc00000000")
+			if err := os.MkdirAll(otherStageDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			otherStageFile := filepath.Join(otherStageDir, "in-flight.txt")
+			if err := os.WriteFile(otherStageFile, []byte("other-stage"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			otherWorkDir := filepath.Join(psWorkTmp, "mdf-boot-work-999999-otherproc0000000")
+			if err := os.MkdirAll(otherWorkDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			otherWorkFile := filepath.Join(otherWorkDir, "keep.txt")
+			if err := os.WriteFile(otherWorkFile, []byte("other-work"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			repoSnap := testutil.SnapshotDir(t, repo)
+			slotSnap := testutil.SnapshotDir(t, jsonObsSlot)
+			otherStageSnap := testutil.SnapshotDir(t, otherStageDir)
+			otherWorkSnap := testutil.SnapshotDir(t, otherWorkDir)
+
+			runEnv := []string{
+				"MDF_NO_SHIM=1",
+				"MDF_CACHE_HOME=" + jsonObsCache,
+				"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
+				"TMPDIR=" + psWorkTmp,
+				"TMP=" + psWorkTmp,
+				"TEMP=" + psWorkTmp,
+			}
+			code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
+			assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
+			for _, forbidden := range []string{"PropertyNotFoundException", "ParentContainsErrorRecordException", "cannot be found on this object"} {
+				if strings.Contains(stderr, forbidden) {
+					t.Fatalf("case %s leaked uncaught PowerShell exception (%q) in stderr:\n%s", tc.name, forbidden, stderr)
+				}
+			}
+			testutil.AssertRepoUnchanged(t, repo, repoSnap)
+			testutil.AssertRepoUnchanged(t, jsonObsSlot, slotSnap)
+			testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
+			testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
+
+			// Own StageDir (.tmp.<pid>.*) in slotParent must be cleaned up while sibling remains.
+			parentEntries, err := os.ReadDir(slotParent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range parentEntries {
+				if e.Name() != filepath.Base(jsonObsSlot) && e.Name() != filepath.Base(otherStageDir) {
+					t.Fatalf("case %s left unexpected entry %q in slotParent %s", tc.name, e.Name(), slotParent)
+				}
+			}
+			// Own WorkTmp (mdf-boot-work-<pid>-*) in psWorkTmp must be cleaned up while sibling remains.
+			workEntries, err := os.ReadDir(psWorkTmp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range workEntries {
+				if strings.HasPrefix(e.Name(), "mdf-boot-work-") && e.Name() != filepath.Base(otherWorkDir) {
+					t.Fatalf("case %s leaked own WorkTmp %q in %s", tc.name, e.Name(), psWorkTmp)
+				}
+			}
+
+			if tc.recover {
+				if err := os.RemoveAll(jsonObsSlot); err != nil {
+					t.Fatal(err)
+				}
+				code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
+				if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
+					t.Fatalf("case %s paired recovery failed: code=%d stdout=%q stderr=%q", tc.name, code, stdout, stderr)
+				}
+				if _, err := os.Stat(filepath.Join(jsonObsSlot, ".ready")); err != nil {
+					t.Fatalf("case %s recovery missing .ready: %v", tc.name, err)
+				}
+				testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
+				testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
+			}
 		}
 	})
 

@@ -251,10 +251,10 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     esac
   fi
   case "$trimmed" in
-    "$k_sh_ver"=*|*" $k_sh_ver"=*|*"${TAB}$k_sh_ver"=*|*";$k_sh_ver"=*|*"&&$k_sh_ver"=*|*"||$k_sh_ver"=*)
+    "$k_sh_ver"=*|*" $k_sh_ver"=*|*"${TAB}$k_sh_ver"=*|*";$k_sh_ver"=*|*"&$k_sh_ver"=*|*"|$k_sh_ver"=*|*"($k_sh_ver"=*)
       fail ERR_PIN_MISMATCH "duplicate or out-of-header $k_sh_ver assignment in boot.sh"
       ;;
-    "$k_sh_sum"=*|*" $k_sh_sum"=*|*"${TAB}$k_sh_sum"=*|*";$k_sh_sum"=*|*"&&$k_sh_sum"=*|*"||$k_sh_sum"=*)
+    "$k_sh_sum"=*|*" $k_sh_sum"=*|*"${TAB}$k_sh_sum"=*|*";$k_sh_sum"=*|*"&$k_sh_sum"=*|*"|$k_sh_sum"=*|*"($k_sh_sum"=*)
       fail ERR_PIN_MISMATCH "duplicate or out-of-header $k_sh_sum assignment in boot.sh"
       ;;
   esac
@@ -355,24 +355,34 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
         ;;
     esac
   fi
-  case "$trimmed" in
-    *\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]*=*)
-      after="${trimmed#*\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]}"
-      trim_ws "$after"
-      case "$_t" in
-        =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfVersion assignment in boot.ps1" ;;
-      esac
-      ;;
-  esac
-  case "$trimmed" in
-    *\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256*=*)
-      after="${trimmed#*\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256}"
-      trim_ws "$after"
-      case "$_t" in
-        =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfChecksumsSha256 assignment in boot.ps1" ;;
-      esac
-      ;;
-  esac
+  scan="$trimmed"
+  while :; do
+    case "$scan" in
+      *\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]*=*)
+        scan="${scan#*\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]}"
+        trim_ws "$scan"
+        case "$_t" in
+          ==*) ;;
+          =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfVersion assignment in boot.ps1" ;;
+        esac
+        ;;
+      *) break ;;
+    esac
+  done
+  scan="$trimmed"
+  while :; do
+    case "$scan" in
+      *\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256*=*)
+        scan="${scan#*\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256}"
+        trim_ws "$scan"
+        case "$_t" in
+          ==*) ;;
+          =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfChecksumsSha256 assignment in boot.ps1" ;;
+        esac
+        ;;
+      *) break ;;
+    esac
+  done
 done < "$ps1_path"
 
 if [ "$ps_ver_count" -ne 1 ] || [ "$ps_sum_count" -ne 1 ] || [ "$ps_ver" != "$MDF_VERSION" ] || [ "$ps_sum" != "$MDF_CHECKSUMS_SHA256" ]; then
