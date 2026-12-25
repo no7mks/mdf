@@ -858,6 +858,7 @@ func defaultE2ERoutes(prNum int, headRef string) map[string]any {
 }
 
 func TestGitPRWatchE2EHandoffFlow(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	fixtureDir := t.TempDir()
 	ghBinDir := writeGHShim(t, fixtureDir)
@@ -909,13 +910,19 @@ func TestGitPRWatchE2EHandoffFlow(t *testing.T) {
 }
 
 func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
-	fixtureDir := t.TempDir()
-	ghBinDir := writeGHShim(t, fixtureDir)
-	envWithGH := []string{"PATH=" + ghBinDir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	newFixture := func(t *testing.T) (string, []string) {
+		t.Helper()
+		dir := t.TempDir()
+		ghDir := writeGHShim(t, dir)
+		return dir, []string{"PATH=" + ghDir + string(os.PathListSeparator) + os.Getenv("PATH")}
+	}
 
 	// N-2D-1: Invalid usage including detached HEAD without --pr -> ERR_INVALID_USAGE exit 2 -> recover.
 	t.Run("N-2D-1 invalid args and detached HEAD recover", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/no7mks/mdf.git")
 		runGitE2E(t, repo, "checkout", "--detach", "HEAD")
@@ -950,6 +957,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-2: Non-Git empty directory -> ERR_NOT_GIT_REPO -> recover with explicit --repo --pr.
 	t.Run("N-2D-2 non-git dir recovers with explicit --repo --pr", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		dir := t.TempDir()
 		writeRoutes(t, fixtureDir, defaultE2ERoutes(1, "main"))
 		before := testutil.SnapshotDir(t, dir)
@@ -978,6 +987,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-3: Invalid repo config & half pin -> ERR_CONFIG_INVALID / ERR_PIN_MISMATCH -> fix -> recover.
 	t.Run("N-2D-3 config invalid and pin mismatch recover", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/no7mks/mdf.git")
 		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
@@ -1013,6 +1024,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-4: Unauthenticated / 401 / 403 permission denied -> ERR_FORGE_AUTH (0 retries) -> recover.
 	t.Run("N-2D-4 auth errors recover", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/no7mks/mdf.git")
 		before := testutil.SnapshotDir(t, repo)
@@ -1038,6 +1051,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-5b: Missing gh in PATH or missing valid GitHub origin -> ERR_FORGE_UNAVAILABLE (0 sleeps) -> recover.
 	t.Run("N-2D-5b missing gh and invalid origin recover", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		writeRoutes(t, fixtureDir, defaultE2ERoutes(1, "main"))
 		beforeNoOrigin := testutil.SnapshotDir(t, repo)
@@ -1072,6 +1087,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-6: 404 PR / 404 --origin-run / no PR for branch -> ERR_FORGE_NOT_FOUND -> recover.
 	t.Run("N-2D-6 not found recovers", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/no7mks/mdf.git")
 		runGitE2E(t, repo, "checkout", "-b", "feat/n2d6")
@@ -1099,6 +1116,8 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 
 	// N-2D-7: Truncated pagination & completed check missing conclusion -> ERR_FORGE_RESPONSE -> recover.
 	t.Run("N-2D-7 protocol response errors recover", func(t *testing.T) {
+		t.Parallel()
+		fixtureDir, envWithGH := newFixture(t)
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/no7mks/mdf.git")
 		before := testutil.SnapshotDir(t, repo)

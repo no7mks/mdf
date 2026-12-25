@@ -137,6 +137,20 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  review:
+    path: internal/review
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/review"
+    lint_cmd: "go vet ./internal/review"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   pr:
     path: internal/pr
     depends_on:
@@ -161,6 +175,7 @@ modules:
       - check
       - worktree
       - verify
+      - review
       - pr
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
