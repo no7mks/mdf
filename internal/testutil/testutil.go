@@ -172,6 +172,8 @@ func InitTempGitRepo(t *testing.T) string {
 	runGit(t, dir, "config", "user.email", "mdf-test@example.invalid")
 	runGit(t, dir, "config", "commit.gpgsign", "false")
 	runGit(t, dir, "config", "tag.gpgsign", "false")
+	runGit(t, dir, "config", "--local", "gc.auto", "0")
+	runGit(t, dir, "config", "--local", "maintenance.auto", "false")
 
 	readme := filepath.Join(dir, "README.md")
 	if err := os.WriteFile(readme, []byte("# temp repo\n"), 0o644); err != nil {

@@ -267,4 +267,67 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 			t.Errorf("internal/scope has forbidden internal dependency %q", dep)
 		}
 	}
+
+	// 5) Step 2A layered DAG assertions: changelog (L1 leaf), factindex (L1), check (L2).
+	if clPkg, ok := pkgs[modPrefix+"internal/changelog"]; !ok {
+		t.Fatalf("expected package internal/changelog in go list")
+	} else {
+		got := internalDeps(clPkg.Deps)
+		if len(got) != 1 || !got[modPrefix+"internal/errcode"] {
+			t.Errorf("internal/changelog internal deps = %v, want exactly {internal/errcode}", got)
+		}
+	}
+
+	fiAllowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/gitprobe": true,
+		modPrefix + "internal/scope":    true,
+	}
+	if fiPkg, ok := pkgs[modPrefix+"internal/factindex"]; !ok {
+		t.Fatalf("expected package internal/factindex in go list")
+	} else {
+		for dep := range internalDeps(fiPkg.Deps) {
+			if !fiAllowed[dep] {
+				t.Errorf("internal/factindex has forbidden internal dependency %q", dep)
+			}
+		}
+	}
+
+	checkAllowed := map[string]bool{
+		modPrefix + "internal/errcode":   true,
+		modPrefix + "internal/config":    true,
+		modPrefix + "internal/gitprobe":  true,
+		modPrefix + "internal/scope":     true,
+		modPrefix + "internal/factindex": true,
+		modPrefix + "internal/changelog": true,
+	}
+	if chkPkg, ok := pkgs[modPrefix+"internal/check"]; !ok {
+		t.Fatalf("expected package internal/check in go list")
+	} else {
+		for dep := range internalDeps(chkPkg.Deps) {
+			if !checkAllowed[dep] {
+				t.Errorf("internal/check has forbidden internal dependency %q", dep)
+			}
+		}
+	}
+
+	// 6) Step 2B layered DAG assertion: worktree (L2, zero peer Layer 2 imports).
+	wtAllowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/dispatch": true,
+		modPrefix + "internal/gitprobe": true,
+		modPrefix + "internal/scope":    true,
+		modPrefix + "internal/store":    true,
+	}
+	if wtPkg, ok := pkgs[modPrefix+"internal/worktree"]; !ok {
+		t.Fatalf("expected package internal/worktree in go list")
+	} else {
+		for dep := range internalDeps(wtPkg.Deps) {
+			if !wtAllowed[dep] {
+				t.Errorf("internal/worktree has forbidden internal dependency %q", dep)
+			}
+		}
+	}
 }

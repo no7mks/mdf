@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -17,17 +16,7 @@ import (
 
 func buildStaticBinary(t *testing.T) string {
 	t.Helper()
-	binName := "mdf"
-	if runtime.GOOS == "windows" {
-		binName = "mdf.exe"
-	}
-	outPath := filepath.Join(t.TempDir(), binName)
-	cmd := exec.Command("go", "build", "-o", outPath, ".")
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build failed: %v\n%s", err, out)
-	}
-	return outPath
+	return getSharedVerifyBin(t)
 }
 
 func runCLI(t *testing.T, bin, dir string, args ...string) (int, string, string) {
