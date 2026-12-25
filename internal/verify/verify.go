@@ -78,6 +78,7 @@ type ModuleReport struct {
 	CoveragePct          float64      `json:"coverage_pct,omitempty"`
 	CoverageFormat       string       `json:"coverage_format,omitempty"`
 	FailedStep           string       `json:"failed_step,omitempty"`
+	FailedTests          []FailedTest `json:"failed_tests,omitempty"`
 	Reason               string       `json:"reason,omitempty"`
 	Dispatched           bool         `json:"dispatched"`
 	Steps                []StepResult `json:"steps,omitempty"`
@@ -983,6 +984,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				failed = true
 				if st.name == "test" {
 					failedTests, suiteErr = collectFailureJUnit(opts.Repo.Root, junitOutPath)
+					mr.FailedTests = failedTests
 				}
 				continue
 			}

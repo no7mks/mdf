@@ -1004,6 +1004,43 @@ func TestVerifyResultErrorFormatting(t *testing.T) {
 	}
 }
 
+func TestSummarizeVerifyFailure(t *testing.T) {
+	dummyErr := errcode.New(verify.ErrVerifyFailed, "one or more modules failed verification")
+
+	// 1) Parsed JUnit failed_tests drive failure_count (3 -> 2 -> 1) under same signature.
+	for _, n := range []int{3, 2, 1} {
+		tests := make([]verify.FailedTest, n)
+		for i := 0; i < n; i++ {
+			tests[i] = verify.FailedTest{Name: fmt.Sprintf("t%d", i)}
+		}
+		cnt, sig, excl := summarizeVerifyFailure(verify.Report{
+			Modules: []verify.ModuleReport{{Name: "a", Status: "failed", FailedStep: "test", FailedTests: tests}},
+		}, dummyErr)
+		if cnt != n || sig != "a:test" || excl != "verify failed (a:test)" {
+			t.Fatalf("n=%d got cnt=%d sig=%q excl=%q", n, cnt, sig, excl)
+		}
+	}
+
+	// 2) Mixed failed modules: JUnit module counts parsed failed_tests, non-JUnit modules each count 1 (never missed).
+	cnt, sig, _ := summarizeVerifyFailure(verify.Report{
+		Modules: []verify.ModuleReport{
+			{Name: "ok", Status: "passed"},
+			{Name: "b", Status: "failed", FailedStep: "lint"},
+			{Name: "a", Status: "failed", FailedStep: "test", FailedTests: []verify.FailedTest{{Name: "t0"}, {Name: "t1"}}},
+			{Name: "c", Status: "failed", Reason: "no_runnable_verify_commands"},
+		},
+	}, dummyErr)
+	if cnt != 4 || sig != "a:test,b:lint,c:" {
+		t.Fatalf("mixed summary got cnt=%d sig=%q, want 4 and a:test,b:lint,c:", cnt, sig)
+	}
+
+	// 3) Fallback when report carries no failed modules.
+	cnt, sig, _ = summarizeVerifyFailure(verify.Report{}, dummyErr)
+	if cnt != 1 || sig != dummyErr.Error() {
+		t.Fatalf("fallback summary got cnt=%d sig=%q", cnt, sig)
+	}
+}
+
 // TestDeliverVerifyResultStopRepeatAndFailureContext covers MDF #115 items 15 & 16 on one shared synthetic repo:
 //   - Item 15: touch mtime-only, pure Chinese branch ("中文"), and dirty local submodule execute verify ONCE (not 8x),
 //     return ERR_DELIVERY_BLOCKED with empty stdout and zero fake green cache, then recover cleanly to 1 run -> 0 cached.
@@ -1337,6 +1374,151 @@ exit 7
 		rcHit3, _, errHit3 := runCLIWithEnv(t, bin, repo, env, "verify")
 		if rcHit3 != 0 || errHit3 != "" || countRuns() != before {
 			t.Fatalf("base-advance post-reverify should hit cache: rc=%d err=%q runs=%d", rcHit3, errHit3, countRuns()-before)
+		}
+	})
+
+	// Item 17: JUnit failed_tests narrowing (3 -> 2 -> 1) counts as progress without false ERR_NO_PROGRESS,
+	// while preserving 15/16 structured errors & stdout contracts, true 3-round stall on identical/non-JUnit failures,
+	// and in-place recovery with warm cache hits.
+	t.Run("item17_junit_narrowing_progress_and_stall_controls", func(t *testing.T) {
+		junitBody := func(n int) string {
+			var b strings.Builder
+			fmt.Fprintf(&b, `<testsuite tests="%d" failures="%d">`, n, n)
+			for i := 0; i < n; i++ {
+				fmt.Fprintf(&b, `<testcase name="t%d"><failure message="fail"/></testcase>`, i)
+			}
+			b.WriteString(`</testsuite>`)
+			return b.String()
+		}
+		writeFailJUnit := func(n int) {
+			t.Helper()
+			if n > 0 {
+				writeScript(fmt.Sprintf("echo a >> %q\nprintf '%%s' '%s' > \"$MDF_JUNIT_XML\"\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile), junitBody(n)))
+			} else {
+				writeScript(fmt.Sprintf("echo a >> %q\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
+			}
+		}
+
+		// 1) Narrowing 3 -> 2 -> 1 on next (same input/root-cause/module/step): all 3 report ERR_VERIFY_FAILED
+		//    (structured localization, stdout=="", zero raw log echo); then 1 -> 1 stalls on round 5 with ERR_NO_PROGRESS,
+		//    followed by in-place recovery and warm verify cache hit (0 runs).
+		runGitDel(t, repo, "checkout", "-B", "feat/item17-narrow", "v4")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 170 }\n")
+		runGitDel(t, repo, "add", "pkg/a/a.go")
+		runGitDel(t, repo, "commit", "-m", "feat: item17 narrow")
+		rInfo, err := gitprobe.DiscoverRepo(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for idx, n := range []int{3, 2, 1} {
+			writeFailJUnit(n)
+			before := countRuns()
+			if idx == 2 {
+				// Round 3 via E2E subprocess to assert exit 1, stdout=="", structured stderr, and zero raw log echo.
+				rc, out, errS := runCLIWithEnv(t, bin, repo, env, "next")
+				testutil.AssertExitErrCode(t, rc, out, errS, 1, verify.ErrVerifyFailed)
+				if !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "run 'mdf verify' for details") ||
+					strings.Contains(errS, "R3_MARKER") || strings.Contains(errS, filepath.ToSlash(scriptPath)) {
+					t.Fatalf("narrow round 3 stderr contract violated: %q", errS)
+				}
+			} else {
+				_, runErr := runDeliverInProc(t, repo, true, nil)
+				testutil.AssertErrCode(t, runErr, verify.ErrVerifyFailed)
+				if !strings.Contains(runErr.Error(), "a:test (exit 7)") || !strings.Contains(runErr.Error(), "run 'mdf verify' for details") ||
+					strings.Contains(runErr.Error(), "R3_MARKER") {
+					t.Fatalf("narrow round %d err contract violated: %v", idx+1, runErr)
+				}
+			}
+			if got := countRuns() - before; got != 1 {
+				t.Fatalf("narrow round %d expected 1 run, got %d", idx+1, got)
+			}
+			rs, exists, corrupted, rErr := route.ReadRouteState(rInfo.CommonDir, "feat-item17-narrow")
+			if rErr != nil || !exists || corrupted || rs.Stall == nil || rs.Stall.FailureCount != n || rs.Stall.Attempts != 1 {
+				t.Fatalf("narrow round %d unexpected stall state: rs=%+v err=%v", idx+1, rs, rErr)
+			}
+		}
+
+		// Staying stuck at 1 for 2 more rounds trips ERR_NO_PROGRESS on round 5 (attempts == 3).
+		writeFailJUnit(1)
+		_, err = runDeliverInProc(t, repo, true, nil)
+		testutil.AssertErrCode(t, err, verify.ErrVerifyFailed)
+		rcStall, outStall, errStall := runCLIWithEnv(t, bin, repo, env, "next")
+		testutil.AssertExitErrCode(t, rcStall, outStall, errStall, 1, errcode.ErrNoProgress)
+
+		// Paired in-place recovery -> advances to code-review, clears stall, warm verify hits cache (0 runs).
+		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+		before := countRuns()
+		gotRec, err := runDeliverInProc(t, repo, true, nil)
+		if err != nil || gotRec.Data.Status != "advanced" || gotRec.Data.Route.NextStage != route.StageCodeReview || countRuns()-before != 1 {
+			t.Fatalf("item17 narrow recovery unexpected: %+v err=%v runs=%d", gotRec, err, countRuns()-before)
+		}
+		if rs, _, _, rErr := route.ReadRouteState(rInfo.CommonDir, "feat-item17-narrow"); rErr != nil || rs.Stall != nil {
+			t.Fatalf("item17 recovery must clear stall tracker: rs=%+v err=%v", rs, rErr)
+		}
+		before = countRuns()
+		rcHit, _, errHit := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcHit != 0 || errHit != "" || countRuns() != before {
+			t.Fatalf("item17 narrow post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcHit, errHit, countRuns()-before)
+		}
+
+		// 2) Paired controls: identical JUnit failures (2 -> 2 -> 2) via deliver AND no-JUnit failures (3x) via next
+		//    both still stall on round 3 with ERR_NO_PROGRESS (stdout==""), then recover cleanly + warm cache hit.
+		for _, tc := range []struct {
+			branch string
+			slug   string
+			val    int
+			junitN int
+			once   bool
+			args   []string
+		}{
+			{branch: "feat/item17-same-junit", slug: "feat-item17-same-junit", val: 171, junitN: 2, once: false, args: []string{"--hypothesis", "h1"}},
+			{branch: "feat/item17-no-junit", slug: "feat-item17-no-junit", val: 172, junitN: 0, once: true, args: nil},
+		} {
+			runGitDel(t, repo, "checkout", "-B", tc.branch, "v4")
+			writeFileDel(t, repo, "pkg/a/a.go", fmt.Sprintf("package a\nfunc F() int { return %d }\n", tc.val))
+			runGitDel(t, repo, "add", "pkg/a/a.go")
+			runGitDel(t, repo, "commit", "-m", "feat: "+tc.branch)
+			writeFailJUnit(tc.junitN)
+
+			for round := 1; round <= 3; round++ {
+				_, runErr := runDeliverInProc(t, repo, tc.once, nil, tc.args...)
+				if round < 3 {
+					testutil.AssertErrCode(t, runErr, verify.ErrVerifyFailed)
+				} else {
+					testutil.AssertErrCode(t, runErr, errcode.ErrNoProgress)
+				}
+			}
+			wantCnt := tc.junitN
+			if wantCnt == 0 {
+				wantCnt = 1
+			}
+			if rs, _, _, rErr := route.ReadRouteState(rInfo.CommonDir, tc.slug); rErr != nil || rs.Stall == nil || rs.Stall.FailureCount != wantCnt || rs.Stall.Attempts != 3 {
+				t.Fatalf("%s expected FailureCount=%d Attempts=3, got rs=%+v err=%v", tc.branch, wantCnt, rs, rErr)
+			}
+
+			// Direct verify preserves JSON stdout contract (with R3_MARKER, failed_step, exit_code, and failed_tests when JUnit present).
+			rcV, outV, errV := runCLIWithEnv(t, bin, repo, env, "verify")
+			if rcV != 1 || !strings.Contains(errV, string(verify.ErrVerifyFailed)) ||
+				!strings.Contains(outV, "R3_MARKER") || !strings.Contains(outV, `"failed_step": "test"`) || !strings.Contains(outV, `"exit_code": 7`) {
+				t.Fatalf("%s direct verify contract regressed: rc=%d out=%q err=%q", tc.branch, rcV, outV, errV)
+			}
+			if tc.junitN > 0 && !strings.Contains(outV, `"failed_tests"`) {
+				t.Fatalf("%s direct verify expected failed_tests in stdout JSON: %q", tc.branch, outV)
+			}
+
+			// Paired in-place recovery + warm verify cache hit.
+			writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
+			before := countRuns()
+			gotOk, okErr := runDeliverInProc(t, repo, tc.once, nil, tc.args...)
+			if okErr != nil || gotOk.Data.Route.NextStage != route.StageCodeReview || countRuns()-before != 1 {
+				t.Fatalf("%s recovery unexpected: %+v err=%v runs=%d", tc.branch, gotOk, okErr, countRuns()-before)
+			}
+			before = countRuns()
+			rcHit2, _, errHit2 := runCLIWithEnv(t, bin, repo, env, "verify")
+			if rcHit2 != 0 || errHit2 != "" || countRuns() != before {
+				t.Fatalf("%s post-recovery verify should hit cache: rc=%d err=%q runs=%d", tc.branch, rcHit2, errHit2, countRuns()-before)
+			}
 		}
 	})
 }

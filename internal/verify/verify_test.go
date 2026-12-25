@@ -1347,11 +1347,21 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 		}
 		return CommandResult{ExitCode: 0}, nil
 	}}
-	_, err = Run(context.Background(), Options{
+	repFail, err := Run(context.Background(), Options{
 		Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe,
 		NoFailFast: true, Runner: testFail,
 	})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	failByMod := make(map[string]ModuleReport, len(repFail.Modules))
+	for _, m := range repFail.Modules {
+		failByMod[m.Name] = m
+	}
+	if len(failByMod["a"].FailedTests) != 1 || failByMod["a"].FailedTests[0].Name != "TestBroken" {
+		t.Fatalf("expected module a FailedTests=[TestBroken], got %+v", failByMod["a"].FailedTests)
+	}
+	if len(failByMod["b"].FailedTests) != 0 {
+		t.Fatalf("expected module b without JUnit to have empty FailedTests, got %+v", failByMod["b"].FailedTests)
+	}
 
 	// Bare --rerun-failed (no --junit) with --module a: targets TestBroken via targeted_argv, passes, and preserves failed status in verify_cache!
 	rerunPass := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
