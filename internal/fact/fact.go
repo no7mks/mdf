@@ -278,6 +278,121 @@ func ResolveConfigs(
 	return cfgT, config.DefaultRepoConfig(), false, false, nil
 }
 
+// GateResult is the read-only gate check result returned by CheckGate (100% mathematically equivalent to Audit).
+type GateResult struct {
+	Candidate      Candidate `json:"candidate"`
+	Passed         bool      `json:"passed"`
+	EmptyScope     bool      `json:"empty_scope"`
+	Cached         bool      `json:"cached,omitempty"`
+	SubmoduleDirty bool      `json:"submodule_dirty,omitempty"`
+	FactDigest     string    `json:"fact_digest,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
+	Note           string    `json:"note,omitempty"`
+	Warnings       []string  `json:"warnings,omitempty"`
+}
+
+// CheckGate evaluates whether the fact-alignment gate is satisfied for opts.Candidate without modifying disk state.
+// When no PassedDigest is cached and Stage 1 in-memory structures guarantee a non-empty Stage 2 scope, it short-circuits
+// with zero document reads; all docs:none and ambiguous cases fall through to Stage 2 so CheckGate is 100% equivalent to Audit.
+func CheckGate(opts Options) (GateResult, *dispatch.Hint, error) {
+	s1, err := runStage1(opts)
+	if err != nil {
+		return GateResult{}, nil, err
+	}
+	if s1.emptyScope {
+		return GateResult{
+			Candidate:  s1.cand,
+			Passed:     true,
+			EmptyScope: true,
+		}, nil, nil
+	}
+	if s1.report.SubmoduleDirty {
+		rep := s1.report
+		rep.ImpactedSources = append([]string(nil), s1.dirtySubmodules...)
+		return GateResult{
+			Candidate:      s1.cand,
+			Passed:         false,
+			SubmoduleDirty: true,
+			Reason:         "submodule_dirty",
+			Warnings:       rep.Warnings,
+		}, buildAuditHint(opts, rep), nil
+	}
+
+	var (
+		st           FactState
+		passedDigest string
+		warns        []string
+	)
+	if !opts.ReadOnly && !opts.ExplicitAgainst && !opts.Quick {
+		readSt, exists, corrupted, rErr := readFactState(opts.Repo.CommonDir, opts.slug())
+		if rErr != nil {
+			return GateResult{}, nil, rErr
+		}
+		if corrupted {
+			warns = append(warns, "delivery state file is corrupted; ignoring cached fact state and recomputing")
+		} else if exists {
+			st = readSt
+			passedDigest = readSt.PassedDigest
+		}
+	}
+
+	if passedDigest == "" && isStage2GuaranteedNonEmpty(s1) {
+		scopePaths := make([]string, 0, len(s1.diffs))
+		for _, d := range s1.diffs {
+			scopePaths = append(scopePaths, d.Path)
+		}
+		hint := &dispatch.Hint{
+			Role:           "fact_audit",
+			Scope:          sortedUnique(scopePaths),
+			ReadOnly:       true,
+			Agents:         resolveStageAgents(opts.EffectiveConfig.User, "fact_audit", opts.ModelHint),
+			DisclosureRule: "If no independent subagent is available, disclose single-agent execution truthfully; never fabricate multi-model approval.",
+		}
+		return GateResult{
+			Candidate: s1.cand,
+			Passed:    false,
+			Reason:    "not_audited",
+			Warnings:  warns,
+		}, hint, nil
+	}
+
+	res, err := runStage2(s1)
+	if err != nil {
+		return GateResult{}, nil, err
+	}
+	rep := res.report
+	allWarns := append(warns, rep.Warnings...)
+	if rep.EmptyScope {
+		return GateResult{
+			Candidate:  s1.cand,
+			Passed:     true,
+			EmptyScope: true,
+			Warnings:   allWarns,
+		}, nil, nil
+	}
+	if passedDigest != "" && passedDigest == rep.FactDigest {
+		return GateResult{
+			Candidate:  s1.cand,
+			Passed:     true,
+			Cached:     true,
+			FactDigest: rep.FactDigest,
+			Note:       st.Note,
+			Warnings:   allWarns,
+		}, nil, nil
+	}
+	reason := "not_audited"
+	if passedDigest != "" {
+		reason = "fact_digest_mismatch"
+	}
+	return GateResult{
+		Candidate:  s1.cand,
+		Passed:     false,
+		FactDigest: rep.FactDigest,
+		Reason:     reason,
+		Warnings:   allWarns,
+	}, buildAuditHint(opts, rep), nil
+}
+
 // Evaluate executes pure dual-view fact analysis without modifying any delivery state.
 func Evaluate(opts Options) (AuditReport, error) {
 	res, err := analyze(opts)

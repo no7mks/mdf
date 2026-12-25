@@ -1,0 +1,506 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/fact"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/route"
+	"github.com/no7mks/mdf/internal/scope"
+)
+
+func init() {
+	Register(newMergeCommand(prWatchDeps{
+		Runner: forge.OSExecRunner{},
+		Git:    gitprobe.ExecGitRunner{},
+		Clock:  pr.RealClock{},
+	}))
+}
+
+func newMergeCommand(deps prWatchDeps) Command {
+	return Command{
+		Name:    "merge",
+		Group:   "delivery",
+		Summary: "在 Candidate H 门禁全绿后执行本地 --no-ff 合入（local）或经 6 项身份核验的远端 PR 合入（pr）",
+		Usage:   "mdf merge [--into <ref>] [-m <msg>] [--pr <num>] [--repo <o/r>] [--method <merge|squash|rebase>] [--sudo <reason>] [--dry-run]",
+		Run: func(ctx *Context, args []string) error {
+			return runMerge(ctx, args, deps)
+		},
+	}
+}
+
+type mergeCLIArgs struct {
+	into     string
+	message  string
+	prNumber int
+	repoSlug string
+	repoRef  forge.RepoRef
+	method   string
+	sudo     string
+	dryRun   bool
+}
+
+func parseMergeArgs(args []string) (mergeCLIArgs, error) {
+	var out mergeCLIArgs
+	seen := make(map[string]bool)
+	markOnce := func(name string) error {
+		if seen[name] {
+			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
+		}
+		seen[name] = true
+		return nil
+	}
+	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
+		if hasInline {
+			return inline, nil
+		}
+		if *i+1 >= len(args) {
+			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
+		}
+		*i++
+		return args[*i], nil
+	}
+
+	for i := 0; i < len(args); i++ {
+		raw := args[i]
+		if !strings.HasPrefix(raw, "-") {
+			return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for merge", raw))
+		}
+		name, inline, hasInline := raw, "", false
+		if eq := strings.IndexByte(raw, '='); eq >= 0 {
+			name = raw[:eq]
+			inline = raw[eq+1:]
+			hasInline = true
+		}
+
+		switch name {
+		case "--into":
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			if err := config.ValidateTargetRef(val); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.into = val
+		case "-m", "--message":
+			if err := markOnce("-m"); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			if strings.TrimSpace(val) == "" {
+				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag -m requires a non-empty message")
+			}
+			out.message = val
+		case "--pr":
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil || n <= 0 {
+				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --pr value %q (must be positive integer)", val))
+			}
+			out.prNumber = n
+		case "--repo":
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			ref, err := forge.ValidateRepoSlug(val)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.repoSlug = val
+			out.repoRef = ref
+		case "--method":
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			if val != "merge" && val != "squash" && val != "rebase" {
+				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --method %q (expected merge, squash, or rebase)", val))
+			}
+			out.method = val
+		case "--sudo":
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			if strings.TrimSpace(val) == "" {
+				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
+			}
+			out.sudo = strings.TrimSpace(val)
+		case "--dry-run":
+			if hasInline {
+				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
+			}
+			if err := markOnce(name); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.dryRun = true
+		default:
+			return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for merge", raw))
+		}
+	}
+	return out, nil
+}
+
+type mergeCommandOutput struct {
+	Status        string           `json:"status"` // "merged", "already_merged", "dry_run"
+	DryRun        bool             `json:"dry_run,omitempty"`
+	FetchSkipped  bool             `json:"fetch_skipped,omitempty"`
+	AlreadyMerged bool             `json:"already_merged,omitempty"`
+	FinalCheckMs  int64            `json:"final_check_ms,omitempty"`
+	NextStage     route.Stage      `json:"next_stage,omitempty"`
+	Branch        string           `json:"branch"`
+	TargetRef     string           `json:"target_ref"`
+	HeadOID       string           `json:"head_oid"`
+	Merge         *pr.MergeResult  `json:"merge,omitempty"`
+	Landing       *pr.LandingState `json:"landing,omitempty"`
+	Route         route.Plan       `json:"route"`
+}
+
+func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
+	parsed, err := parseMergeArgs(args)
+	if err != nil {
+		return err
+	}
+
+	workDir, err := resolveWorkDir(ctx)
+	if err != nil {
+		return err
+	}
+	gitRunner := deps.Git
+	if gitRunner == nil {
+		gitRunner = gitprobe.ExecGitRunner{}
+	}
+	execRunner := deps.Runner
+	if execRunner == nil {
+		execRunner = forge.OSExecRunner{}
+	}
+
+	repo, err := gitprobe.DiscoverRepo(workDir)
+	if err != nil {
+		return err
+	}
+
+	targetOverride := parsed.into
+	if targetOverride == "" {
+		targetOverride = prefetchDeliveryTargetRef(repo)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: targetOverride})
+	if err != nil {
+		return err
+	}
+
+	// Orthogonal merge_mode check (N17).
+	if eff.Repo.MergeMode == "local" {
+		if parsed.prNumber > 0 || parsed.repoSlug != "" || parsed.method != "" {
+			return errcode.New(errcode.ErrInvalidUsage, "flags --pr, --repo, and --method are forbidden when merge_mode is 'local'")
+		}
+	}
+
+	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:       eff.TargetRef,
+		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
+		HistoryPaths:    []string{".mdf/config.yaml"},
+		Runner:          gitRunner,
+	})
+	if err != nil {
+		return err
+	}
+	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
+	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot:         repo.Root,
+		Config:           eff.Repo,
+		BaseConfigBytes:  baseCfgBytes,
+		BaseConfigExists: baseCfgExists,
+		HeadConfigBytes:  headCfgBytes,
+		HeadConfigExists: headCfgExists,
+		Probe:            probeRes,
+	})
+
+	if proj.BranchKind != scope.BranchDelivery {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf merge on %s branch %q", proj.BranchKind, probeRes.Branch))
+	}
+	if probeRes.Unborn || !forge.IsValidSHA40(probeRes.HeadOID) {
+		return errcode.New(errcode.ErrTargetNotFound, "repository has an unborn HEAD (no commits yet)")
+	}
+
+	slug := deriveDeliverySlug(probeRes.Branch)
+	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+
+	var (
+		client    forge.PRClient
+		clientErr error
+	)
+	if eff.Repo.MergeMode == "pr" {
+		client, clientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	}
+
+	bg := context.Background()
+	loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
+
+	// --dry-run: strictly zero git fetch, zero merge, zero .git writes (B3).
+	if parsed.dryRun {
+		dryLanding, lErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
+			WorkDir:      repo.Root,
+			MergeMode:    eff.Repo.MergeMode,
+			Remote:       "origin",
+			Branch:       probeRes.Branch,
+			TargetRef:    eff.TargetRef,
+			LocalHeadOID: probeRes.HeadOID,
+			InitialBase:  meta.BaseOID,
+			PRNumber:     parsed.prNumber,
+			IsShallow:    repo.IsShallow,
+			SkipFetch:    true,
+			Client:       client,
+			Exec:         execRunner,
+		})
+		if lErr == nil && dryLanding.Merged {
+			plan, pErr := route.Evaluate(bg, route.Input{
+				Mode:            route.ModeGateH,
+				Repo:            repo,
+				EffectiveConfig: eff,
+				Probe:           probeRes,
+				Projection:      proj,
+				DeliverySlug:    slug,
+				RemoteLanding:   &dryLanding,
+				GitRunner:       gitRunner,
+				Loader:          loader,
+			})
+			if pErr != nil {
+				return pErr
+			}
+			return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
+				Status:        "already_merged",
+				DryRun:        true,
+				FetchSkipped:  eff.Repo.MergeMode == "pr",
+				AlreadyMerged: true,
+				NextStage:     route.StageCloseOut,
+				Branch:        probeRes.Branch,
+				TargetRef:     eff.TargetRef,
+				HeadOID:       probeRes.HeadOID,
+				Landing:       &dryLanding,
+				Route:         plan,
+			}, plan.Warnings)
+		}
+
+		plan, err := route.Evaluate(bg, route.Input{
+			Mode:            route.ModeGateH,
+			Repo:            repo,
+			EffectiveConfig: eff,
+			Probe:           probeRes,
+			Projection:      proj,
+			DeliverySlug:    slug,
+			GitRunner:       gitRunner,
+			Loader:          loader,
+		})
+		if err != nil {
+			return err
+		}
+		if err := gateHBlockError(plan); err != nil {
+			return err
+		}
+		return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
+			Status:       "dry_run",
+			DryRun:       true,
+			FetchSkipped: eff.Repo.MergeMode == "pr",
+			FinalCheckMs: plan.FinalCheckMs,
+			NextStage:    plan.NextStage,
+			Branch:       probeRes.Branch,
+			TargetRef:    eff.TargetRef,
+			HeadOID:      probeRes.HeadOID,
+			Landing:      &dryLanding,
+			Route:        plan,
+		}, plan.Warnings)
+	}
+
+	// Formal mode: zero-write local check + ModeGateH BEFORE any git fetch (B3).
+	localLanding, lErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
+		WorkDir:      repo.Root,
+		MergeMode:    eff.Repo.MergeMode,
+		Remote:       "origin",
+		Branch:       probeRes.Branch,
+		TargetRef:    eff.TargetRef,
+		LocalHeadOID: probeRes.HeadOID,
+		InitialBase:  meta.BaseOID,
+		IsShallow:    repo.IsShallow,
+		SkipFetch:    true,
+		Client:       nil,
+		Exec:         execRunner,
+	})
+	if lErr == nil && localLanding.Merged {
+		if eff.Repo.MergeMode == "local" {
+			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, localLanding)
+		}
+		freshLanding, fErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
+			WorkDir:      repo.Root,
+			MergeMode:    "pr",
+			Remote:       "origin",
+			Branch:       probeRes.Branch,
+			TargetRef:    eff.TargetRef,
+			LocalHeadOID: probeRes.HeadOID,
+			InitialBase:  meta.BaseOID,
+			PRNumber:     parsed.prNumber,
+			IsShallow:    repo.IsShallow,
+			SkipFetch:    false,
+			Client:       client,
+			Exec:         execRunner,
+		})
+		if fErr != nil {
+			return fErr
+		}
+		if freshLanding.Merged {
+			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
+		}
+	}
+
+	plan, err := evaluateGateHWithOptionalSudo(bg, route.Input{
+		Mode:            route.ModeGateH,
+		Repo:            repo,
+		EffectiveConfig: eff,
+		Probe:           probeRes,
+		Projection:      proj,
+		DeliverySlug:    slug,
+		GitRunner:       gitRunner,
+		Loader:          loader,
+	}, parsed.sudo)
+	if err != nil {
+		return err
+	}
+
+	if blockErr := gateHBlockError(plan); blockErr != nil {
+		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 {
+			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged {
+				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+			}
+		}
+		return blockErr
+	}
+
+	if eff.Repo.MergeMode == "pr" {
+		if client == nil {
+			if clientErr != nil {
+				return clientErr
+			}
+			return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
+		}
+		// Formal fresh fetch check before invoking MergePR (idempotent if already merged).
+		freshLanding, err := pr.CheckLanding(bg, pr.CheckLandingOptions{
+			WorkDir:      repo.Root,
+			MergeMode:    "pr",
+			Remote:       "origin",
+			Branch:       probeRes.Branch,
+			TargetRef:    eff.TargetRef,
+			LocalHeadOID: probeRes.HeadOID,
+			InitialBase:  meta.BaseOID,
+			PRNumber:     parsed.prNumber,
+			IsShallow:    repo.IsShallow,
+			SkipFetch:    false,
+			Client:       client,
+			Exec:         execRunner,
+		})
+		if err != nil {
+			return err
+		}
+		if freshLanding.Merged {
+			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
+		}
+	}
+
+	mRes, err := pr.Merge(bg, pr.MergeOptions{
+		WorkDir:      repo.Root,
+		MergeMode:    eff.Repo.MergeMode,
+		Remote:       "origin",
+		Branch:       probeRes.Branch,
+		TargetRef:    eff.TargetRef,
+		LocalHeadOID: probeRes.HeadOID,
+		InitialBase:  meta.BaseOID,
+		PRNumber:     parsed.prNumber,
+		Method:       parsed.method,
+		Message:      parsed.message,
+		IsShallow:    repo.IsShallow,
+		Client:       client,
+		Exec:         execRunner,
+	})
+	if err != nil {
+		return err
+	}
+
+	return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
+		Status:       "merged",
+		FinalCheckMs: plan.FinalCheckMs,
+		NextStage:    route.StageCloseOut,
+		Branch:       probeRes.Branch,
+		TargetRef:    eff.TargetRef,
+		HeadOID:      probeRes.HeadOID,
+		Merge:        &mRes,
+		Landing:      &mRes.Landing,
+		Route:        plan,
+	}, plan.Warnings)
+}
+
+func writeAlreadyMergedOutput(
+	ctx *Context,
+	repo gitprobe.RepoInfo,
+	eff config.EffectiveConfig,
+	probeRes gitprobe.ProbeResult,
+	proj scope.Projection,
+	slug string,
+	gitRunner gitprobe.GitRunner,
+	loader *fact.BlobLoader,
+	landing pr.LandingState,
+) error {
+	plan, err := route.Evaluate(context.Background(), route.Input{
+		Mode:            route.ModeGateH,
+		Repo:            repo,
+		EffectiveConfig: eff,
+		Probe:           probeRes,
+		Projection:      proj,
+		DeliverySlug:    slug,
+		RemoteLanding:   &landing,
+		GitRunner:       gitRunner,
+		Loader:          loader,
+	})
+	if err != nil {
+		return err
+	}
+	return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
+		Status:        "already_merged",
+		AlreadyMerged: true,
+		NextStage:     route.StageCloseOut,
+		Branch:        probeRes.Branch,
+		TargetRef:     eff.TargetRef,
+		HeadOID:       probeRes.HeadOID,
+		Landing:       &landing,
+		Route:         plan,
+	}, plan.Warnings)
+}

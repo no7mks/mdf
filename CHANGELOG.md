@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- 完成 MDF v4 Wave 3 普通交付唯一路由、`pr/merge`、`close-out` 与 `next/deliver`（`#115` Step 4A）：
+  - 新增 `internal/errcode` 正交错误码 `ERR_DELIVERY_BLOCKED`、`ERR_NOT_MERGED`、`ERR_NO_PROGRESS`；扩充 `internal/forge` 与 `internal/forge/github` 支持 `CreatePR`/`UpdatePR`/`MergePR`（`--input -`）、`Draft`/`SameRepo` 字段及 HTTP `405`/`409` 与 workflow scope 权限错误分类。
+  - 在 `internal/fact` 新增与 `Audit` 100% 同义的只读 `CheckGate`（含 `isStage2GuaranteedNonEmpty` 内存判据与 `docs: none` Stage 2 回落）并在 `BlobLoader` 纳入受管薄入口预取；在 `internal/worktree` 抽出纯只读 `CheckWorktreeClean`。
+  - 在 `internal/pr` 新增 `Submit`、`CheckLanding`（区分 `--dry-run` 零 `.git` 写入 `SkipFetch` 与正式 fresh `fetch`，覆盖 Merge/FF/Squash/Rebase/Local 全分支）、`Merge`（本地 `--no-ff` 与远端 6 项身份/Draft 强校验）与 `CleanRemoteBranch`（lease 防护），严格保持仅依赖 `{errcode, forge}`。
+  - 新增 Layer 3 `internal/route`（唯一纯只读 `Evaluate()`、`check`/`fact` 硬隔离、`ModeStatus` 零文档扫描、`O(1)` 对称 Pin 前置核验、`W/H` 收口核对、已合入零重跑短路、`StallTracker` 三轮止损与单阶段 `!sudo` `SkipRecord`）。
+  - 新增 `mdf next`、`mdf deliver`、`mdf pr`（含 `pr watch` 无损委托）、`mdf merge`、`mdf close-out`（合入确证与 `AuthorizeCleanup` 清理授权分离、树内保留与外部续办）并升级 `mdf status` 接入唯一 `route.Evaluate()`，填充 `skills/mdf/SKILL.md` `SLOT:4`。
 - 完成 MDF v4 Wave 2 双视图增量事实审阅/更新引擎与日常幂等片段命令（`#115` Step 3B）：
   - 新增 `internal/fact`（双视图 `index(B) ∪ index(W/H)`、四级有序回退契约归属与防跨版互删合并、4 类 `DELETED_SURFACE`、严格 1 跳 `depends_on` 传播、`#35` 多页模块层 1 减噪与已删私有文件回退、跨 `W → H` 内容寻址 `fact_digest`、单轮视图隔离 `BlobLoader` 与未入库 `W` 并发失配首错拦截及 `"fact"` 分段状态缓存）与 `ERR_FACT_FAILED` 错误码。
   - 在 `internal/factindex` 增加同 `(path, oid)` 预填 `ParsedDocs` 最小守卫；在 `internal/changelog/fragment.go` 实现 `changes/unreleased/<slug>.md` 确定性解析/格式化与零二次写入幂等落盘。

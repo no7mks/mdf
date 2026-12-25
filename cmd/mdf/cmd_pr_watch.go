@@ -21,26 +21,7 @@ type prWatchDeps struct {
 	Runner forge.ExecRunner
 	Git    gitprobe.GitRunner
 	Clock  pr.Clock
-}
-
-func init() {
-	Register(newPRCommand(prWatchDeps{
-		Runner: forge.OSExecRunner{},
-		Git:    gitprobe.ExecGitRunner{},
-		Clock:  pr.RealClock{},
-	}))
-}
-
-func newPRCommand(deps prWatchDeps) Command {
-	return Command{
-		Name:    "pr",
-		Group:   "delivery",
-		Summary: "以只读轮询方式盯盘 GitHub Pull Request 状态与评论",
-		Usage:   "mdf pr watch [--pr <num>] [--repo <owner/repo>] [--head <40-hex-sha>] [--origin-run <id>]... [--known-run <id:attempt>]... [--seen-comment <version>]... [--timeout <dur>] [--interval <dur>] [--allow-skipped] [--wait-merge] [--require-checks]",
-		Run: func(ctx *Context, args []string) error {
-			return runPR(ctx, args, deps)
-		},
-	}
+	Client forge.PRClient
 }
 
 type prWatchArgs struct {
@@ -237,7 +218,7 @@ func parseKnownRun(raw string) (pr.KnownRun, error) {
 	return pr.KnownRun{RunID: id, Attempt: att}, nil
 }
 
-func runPR(ctx *Context, args []string, deps prWatchDeps) error {
+func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 	parsed, err := parsePRWatchArgs(args)
 	if err != nil {
 		return err

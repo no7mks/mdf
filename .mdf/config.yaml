@@ -189,6 +189,27 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  route:
+    path: internal/route
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+      - factindex
+      - check
+      - worktree
+      - verify
+      - review
+      - fact
+      - pr
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/route"
+    lint_cmd: "go vet ./internal/route"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   cli:
     path: cmd/mdf
     depends_on:
@@ -208,6 +229,7 @@ modules:
       - fact
       - pr
       - dist
+      - route
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:

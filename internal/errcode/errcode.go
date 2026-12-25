@@ -53,6 +53,18 @@ const (
 	// ErrFactFailed indicates deterministic fact-audit quick check failure, dirty submodule blocking clean record,
 	// or unstored worktree blob concurrent mismatch requiring recomputation.
 	ErrFactFailed Code = "ERR_FACT_FAILED"
+
+	// Step 4A (route / delivery / pr / merge / close-out)
+	// ErrDeliveryBlocked indicates candidate H has unclosed quality gates (verify/cr/fa),
+	// uncommitted diverged W!=H paths, empty delivery commits (B == H), PR identity/Draft mismatch,
+	// non-fast-forward remote divergence, or remote branch lease conflict.
+	ErrDeliveryBlocked Code = "ERR_DELIVERY_BLOCKED"
+	// ErrNotMerged indicates the delivery branch head is not confirmed merged into the target branch
+	// (including closed-without-merge PRs or local unpushed commits ahead of a merged PR head).
+	ErrNotMerged Code = "ERR_NOT_MERGED"
+	// ErrNoProgress indicates 3 consecutive attempts with the same input digest and same root-cause
+	// failure signature without narrowing the failure scope (#36, #73).
+	ErrNoProgress Code = "ERR_NO_PROGRESS"
 )
 
 // Error is a structured error carrying a stable machine Code.

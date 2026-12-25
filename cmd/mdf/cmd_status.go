@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"sort"
@@ -10,8 +12,10 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/store"
+	"github.com/no7mks/mdf/internal/worktree"
 )
 
 func init() {
@@ -54,6 +58,7 @@ type statusOutputData struct {
 	BaseConfigCorrupted  bool                `json:"base_config_corrupted,omitempty"`
 	DeliveryState        statusDeliveryState `json:"delivery_state"`
 	Scope                statusScopeData     `json:"scope"`
+	Route                route.Plan          `json:"route"`
 }
 
 func parseStatusArgs(args []string) (string, error) {
@@ -112,7 +117,12 @@ func runStatus(ctx *Context, args []string) error {
 		return err
 	}
 
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: againstRef})
+	targetOverride := againstRef
+	if targetOverride == "" {
+		targetOverride = prefetchDeliveryTargetRef(repo)
+	}
+
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{TargetRef: targetOverride})
 	if err != nil {
 		return err
 	}
@@ -139,8 +149,19 @@ func runStatus(ctx *Context, args []string) error {
 	})
 
 	delivery := inspectDeliveryState(repo.CommonDir, probeRes.Branch)
-	warnings := collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted)
-	hint := buildStatusHint(eff.User, proj.Worktree)
+	plan, err := route.Evaluate(context.Background(), route.Input{
+		Mode:            route.ModeStatus,
+		Repo:            repo,
+		EffectiveConfig: eff,
+		Probe:           probeRes,
+		Projection:      proj,
+		DeliverySlug:    delivery.Slug,
+	})
+	if err != nil {
+		return err
+	}
+	warnings := mergeUniqueWarnings(collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted), plan.Warnings)
+	hint := plan.DispatchHint
 
 	env := dispatch.Envelope{
 		SchemaVersion: dispatch.SchemaVersion,
@@ -168,6 +189,7 @@ func runStatus(ctx *Context, args []string) error {
 				Worktree: proj.Worktree,
 				Head:     proj.Head,
 			},
+			Route: plan,
 		},
 		DispatchHint: hint,
 		Warnings:     warnings,
@@ -284,4 +306,49 @@ func mapAgentPrefs(in []config.AgentPref) []dispatch.AgentPref {
 		}
 	}
 	return out
+}
+
+func mergeUniqueWarnings(lists ...[]string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, w := range list {
+			if w == "" {
+				continue
+			}
+			if _, ok := seen[w]; !ok {
+				seen[w] = struct{}{}
+				out = append(out, w)
+			}
+		}
+	}
+	return out
+}
+
+// readDeliveryMetaForBranch reads the optional "worktree" section for branch without invoking git.
+func readDeliveryMetaForBranch(commonDir, branch string) (worktree.DeliveryMeta, bool) {
+	if commonDir == "" || branch == "" {
+		return worktree.DeliveryMeta{}, false
+	}
+	slug := deriveDeliverySlug(branch)
+	if slug == "" {
+		return worktree.DeliveryMeta{}, false
+	}
+	exists, _, err := store.StatSlug(commonDir, slug)
+	if err != nil || !exists {
+		return worktree.DeliveryMeta{}, false
+	}
+	st, err := store.Open(commonDir, slug)
+	if err != nil {
+		return worktree.DeliveryMeta{}, false
+	}
+	raw, secExists, corrupted, err := st.ReadSection("worktree")
+	if err != nil || corrupted || !secExists || len(raw) == 0 {
+		return worktree.DeliveryMeta{}, false
+	}
+	var meta worktree.DeliveryMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return worktree.DeliveryMeta{}, false
+	}
+	return meta, true
 }

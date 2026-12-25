@@ -358,10 +358,10 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 100, "workflow_id": 500, "name": "IG Checks",
-							"path": ".github/workflows/integration-gate-checks.yml",
+							"path":  ".github/workflows/integration-gate-checks.yml",
 							"event": "pull_request_target", "status": "completed", "conclusion": "success",
 							"run_attempt": 1, "head_branch": "feat/watch-2d", "head_sha": testHeadSHA1,
-							"created_at": entryTime,
+							"created_at":    entryTime,
 							"pull_requests": []any{map[string]any{"number": 1, "head": map[string]any{"sha": testHeadSHA1}}},
 						}},
 					}), nil
@@ -382,7 +382,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 							"id": 200, "workflow_id": 500, "name": "IG Checks",
 							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 							"display_title": "PR #1 → v4 · Verification Requested",
-							"status": "in_progress", "conclusion": "", "run_attempt": 1,
+							"status":        "in_progress", "conclusion": "", "run_attempt": 1,
 							"head_sha": testBaseSHA, "created_at": afterTime, "pull_requests": []any{},
 						})
 					} else if poll >= 3 {
@@ -390,7 +390,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 							"id": 200, "workflow_id": 500, "name": "IG Checks",
 							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 							"display_title": "PR #1 → v4 · Verification Requested",
-							"status": "completed", "conclusion": "success", "run_attempt": 1,
+							"status":        "completed", "conclusion": "success", "run_attempt": 1,
 							"head_sha": testBaseSHA, "created_at": afterTime, "pull_requests": []any{},
 						})
 					}
@@ -421,7 +421,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 					"id": 200, "workflow_id": 500, "name": "IG Checks",
 					"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 					"display_title": "PR #1 → v4 · Verification Requested",
-					"status": st, "conclusion": concl, "run_attempt": 1,
+					"status":        st, "conclusion": concl, "run_attempt": 1,
 					"head_sha": testBaseSHA, "created_at": afterTime, "pull_requests": []any{},
 				}), nil
 			case "/repos/no7mks/mdf/actions/runs/100/attempts/1/jobs":
@@ -930,8 +930,13 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 		writeRoutes(t, fixtureDir, defaultE2ERoutes(1, "main"))
 		before := testutil.SnapshotDir(t, repo)
 
+		// Step 4A: bare `mdf pr` on detached HEAD is rejected as protected worktree (not invalid usage).
+		{
+			code, stdout, stderr := runCLIWithEnv(t, bin, repo, envWithGH, "pr")
+			testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrWorktreeProtected)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
 		for _, args := range [][]string{
-			{"pr"},
 			{"pr", "create"},
 			{"pr", "watch", "--bogus"},
 			{"pr", "watch", "--repo", "../bad"},
@@ -1213,20 +1218,20 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 						"check_runs": []any{
 							map[string]any{
 								"id": 201, "name": "test", "status": "completed", "conclusion": "success",
-								"app": map[string]any{"slug": "github-actions"},
+								"app":         map[string]any{"slug": "github-actions"},
 								"details_url": "https://github.com/example/repo/actions/runs/2000/job/201",
 								"check_suite": map[string]any{"id": 9200},
 							},
 							map[string]any{
 								"id": 202, "name": "auto-merge", "status": st, "conclusion": concl,
-								"app": map[string]any{"slug": "github-actions"},
+								"app":         map[string]any{"slug": "github-actions"},
 								"details_url": "https://github.com/example/repo/actions/runs/2000/job/202",
 								"check_suite": map[string]any{"id": 9200},
 							},
 							// Legitimate base-branch PRT 2005 is anchored on commits/<newSHA>/check-runs (Channel 3a).
 							map[string]any{
 								"id": 205, "name": "base-triage", "status": "completed", "conclusion": "success",
-								"app": map[string]any{"slug": "github-actions"},
+								"app":         map[string]any{"slug": "github-actions"},
 								"details_url": "https://github.com/example/repo/actions/runs/2005/job/205",
 								"check_suite": map[string]any{"id": 9205},
 							},
@@ -1406,7 +1411,7 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 200, "workflow_id": 500, "name": "IG",
-							"path": ".github/workflows/integration-gate-checks.yml",
+							"path":  ".github/workflows/integration-gate-checks.yml",
 							"event": "pull_request_target", "status": "completed", "conclusion": "success",
 							"run_attempt": 1, "head_branch": "feat/ig", "head_sha": newSHA,
 							"created_at": "2026-12-25T00:10:00Z", "pull_requests": []any{},
@@ -1418,10 +1423,10 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 100, "workflow_id": 500, "name": "IG",
-							"path": ".github/workflows/integration-gate-checks.yml",
+							"path":  ".github/workflows/integration-gate-checks.yml",
 							"event": "pull_request_target", "status": "completed", "conclusion": "success",
 							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
-							"created_at": "2026-12-25T00:05:00Z",
+							"created_at":    "2026-12-25T00:05:00Z",
 							"pull_requests": []any{map[string]any{"number": 124, "head": map[string]any{"sha": newSHA}}},
 						}},
 					}), nil
@@ -1432,7 +1437,7 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 							"id": 102, "workflow_id": 500, "name": "IG",
 							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 							"display_title": "PR #124 → v4 · Verification Requested",
-							"status": "completed", "conclusion": "success",
+							"status":        "completed", "conclusion": "success",
 							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
 							"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
 						},
@@ -1442,7 +1447,7 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 							"id": 201, "workflow_id": 500, "name": "IG",
 							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 							"display_title": "PR #124 → v4 · Verification Requested",
-							"status": "in_progress", "conclusion": "",
+							"status":        "in_progress", "conclusion": "",
 							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
 							"created_at": "2026-12-25T00:11:00Z", "pull_requests": []any{},
 						})
@@ -1451,7 +1456,7 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 							"id": 201, "workflow_id": 500, "name": "IG",
 							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
 							"display_title": "PR #124 → v4 · Verification Requested",
-							"status": "completed", "conclusion": "success",
+							"status":        "completed", "conclusion": "success",
 							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
 							"created_at": "2026-12-25T00:11:00Z", "pull_requests": []any{},
 						})
@@ -1470,7 +1475,7 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 					"id": 100, "workflow_id": 500, "path": ".github/workflows/integration-gate-checks.yml",
 					"event": "pull_request_target", "status": "completed", "conclusion": "success",
 					"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
-					"created_at": "2026-12-25T00:05:00Z",
+					"created_at":    "2026-12-25T00:05:00Z",
 					"pull_requests": []any{map[string]any{"number": 124, "head": map[string]any{"sha": newSHA}}},
 				}), nil
 			case "/repos/example/repo/actions/runs/102":

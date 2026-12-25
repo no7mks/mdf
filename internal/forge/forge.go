@@ -214,11 +214,15 @@ func IsValidSHA40(s string) bool {
 	return true
 }
 
-// PullRequest is the normalized read-only domain model of a pull request.
+// PullRequest is the normalized domain model of a pull request.
 type PullRequest struct {
 	Number         int       `json:"number"`
 	State          string    `json:"state"`
+	Draft          bool      `json:"draft,omitempty"`
 	Merged         bool      `json:"merged"`
+	SameRepo       bool      `json:"same_repo"`
+	Title          string    `json:"title,omitempty"`
+	Body           string    `json:"body,omitempty"`
 	HeadSHA        string    `json:"head_sha"`
 	HeadRef        string    `json:"head_ref"`
 	BaseRef        string    `json:"base_ref"`
@@ -226,6 +230,36 @@ type PullRequest struct {
 	Mergeability   string    `json:"mergeability"`
 	CreatedAt      time.Time `json:"created_at"`
 	URL            string    `json:"url,omitempty"`
+}
+
+// CreatePRInput carries the payload to open a new pull request.
+type CreatePRInput struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+	Head  string `json:"head"`
+	Base  string `json:"base"`
+	Draft bool   `json:"draft,omitempty"`
+}
+
+// UpdatePRInput carries optional fields to update an existing pull request.
+type UpdatePRInput struct {
+	Title *string `json:"title,omitempty"`
+	Body  *string `json:"body,omitempty"`
+	Base  string  `json:"base,omitempty"`
+}
+
+// MergePROptions configures a remote pull request merge pinned to HeadSHA.
+type MergePROptions struct {
+	HeadSHA     string `json:"sha"`
+	Method      string `json:"merge_method,omitempty"`
+	CommitTitle string `json:"commit_title,omitempty"`
+}
+
+// MergePRResult captures the response of a remote pull request merge.
+type MergePRResult struct {
+	SHA     string `json:"sha"`
+	Merged  bool   `json:"merged"`
+	Message string `json:"message,omitempty"`
 }
 
 // CheckItem represents a single correlated workflow run, job, check run, or commit status.
@@ -278,8 +312,11 @@ type PRSnapshot struct {
 	Comments             []Comment   `json:"comments,omitempty"`
 }
 
-// PRClient defines the minimal read-only pull request query interface required by Step 2D.
+// PRClient defines the pull request query and delivery mutation interface.
 type PRClient interface {
 	ResolvePR(ctx context.Context, branch string, number int) (PullRequest, error)
 	FetchSnapshot(ctx context.Context, prNumber int, opts SnapshotOptions) (PRSnapshot, error)
+	CreatePR(ctx context.Context, in CreatePRInput) (PullRequest, error)
+	UpdatePR(ctx context.Context, prNumber int, in UpdatePRInput) (PullRequest, error)
+	MergePR(ctx context.Context, prNumber int, opts MergePROptions) (MergePRResult, error)
 }
