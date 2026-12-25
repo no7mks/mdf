@@ -461,7 +461,11 @@ func TestE2ECRSameP2ThreeStateDriftAndWorktreeTargetPrefetch(t *testing.T) {
 	repo := setupCRRepo(t)
 
 	// Verify pure-Go prefetchDeliveryTargetRef picks up "worktree".target_ref and ignores corrupted JSON.
-	st, err := store.Open(filepath.Join(repo, ".git"), "feat-cr-e2e")
+	crKey, err := store.BranchStateKey("feat/cr-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(repo, ".git"), crKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -629,7 +633,8 @@ func TestRunCRInProcessPaths(t *testing.T) {
 	}
 
 	// Corrupted delivery JSON in prefetchDeliveryTargetRef falls back cleanly to empty.
-	_, storePath, _ := store.StatSlug(filepath.Join(repo, ".git"), "feat-cr-e2e")
+	crKey, _ := store.BranchStateKey("feat/cr-e2e")
+	_, storePath, _ := store.StatSlug(filepath.Join(repo, ".git"), crKey)
 	if err := os.WriteFile(storePath, []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}

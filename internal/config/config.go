@@ -141,6 +141,26 @@ func ValidateTargetRef(ref string) error {
 	return nil
 }
 
+// ValidateBareBranchName validates that name is a bare Git branch name (not refs/*, origin/*,
+// HEAD/@, commit expression, or 40-hex commit SHA).
+func ValidateBareBranchName(name string) error {
+	if err := ValidateTargetRef(name); err != nil {
+		return err
+	}
+	if strings.HasPrefix(name, "refs/") || strings.HasPrefix(name, "origin/") {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("target branch %q must be a bare branch name (without refs/ or origin/ prefix)", name))
+	}
+	if name == "HEAD" || name == "@" || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
+		strings.Contains(name, "//") || strings.Contains(name, "..") || strings.Contains(name, "@{") ||
+		strings.HasSuffix(name, ".lock") || strings.ContainsAny(name, "~^:?*[\\") {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid bare branch name %q", name))
+	}
+	if IsLowerHexLen(strings.ToLower(name), 40) {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("target branch %q must be a branch name, not a commit SHA", name))
+	}
+	return nil
+}
+
 // ParseRepoConfigBytes parses and validates Repo-Scope YAML bytes.
 func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 	root, err := parseYAML(data)

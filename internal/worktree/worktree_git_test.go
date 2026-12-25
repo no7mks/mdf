@@ -113,13 +113,15 @@ func TestGitStartAndLinkedCommonDirTopology(t *testing.T) {
 		}
 
 		// Verify store delivery state persisted under common-dir and readable.
-		exists, stPath, err := store.StatSlug(discA.CommonDir, "feat-alpha")
+		alphaKey, _ := store.BranchStateKey("feat/alpha")
+		exists, stPath, err := store.StatSlug(discA.CommonDir, alphaKey)
 		if err != nil || !exists || stPath == "" {
-			t.Fatalf("expected delivery state for feat-alpha, got exists=%v path=%q err=%v", exists, stPath, err)
+			t.Fatalf("expected delivery state for feat/alpha (%s), got exists=%v path=%q err=%v", alphaKey, exists, stPath, err)
 		}
 
-		// Corrupt <slug>.json for feat-beta before Start -> SOUL: auto-rebuild without conflict.
-		betaStore, err := store.Open(discMain.CommonDir, "feat-beta")
+		// Corrupt <state_key>.json for feat/beta before Start -> SOUL: auto-rebuild without conflict.
+		betaKey, _ := store.BranchStateKey("feat/beta")
+		betaStore, err := store.Open(discMain.CommonDir, betaKey)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1095,7 +1097,8 @@ func TestGitStartToCleanSquashAdditionalEdges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	metaStore, err := store.Open(wtMeta.CommonDir, wtMeta.Slug)
+	metaKey, _ := store.BranchStateKey(wtMeta.Branch)
+	metaStore, err := store.Open(wtMeta.CommonDir, metaKey)
 	if err != nil {
 		t.Fatal(err)
 	}

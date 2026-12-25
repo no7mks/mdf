@@ -1802,11 +1802,12 @@ func TestFactCoverageEdgeCases(t *testing.T) {
 	if got := fact.DeriveDeliverySlug(""); got != "" {
 		t.Errorf("DeriveDeliverySlug('') = %q, want ''", got)
 	}
-	if got := fact.DeriveDeliverySlug("feat/a b/c"); got != "feat-a-b-c" {
-		t.Errorf("DeriveDeliverySlug('feat/a b/c') = %q, want feat-a-b-c", got)
+	wantKey, _ := store.BranchStateKey("feat/a b/c")
+	if got := fact.DeriveDeliverySlug("feat/a b/c"); got != wantKey {
+		t.Errorf("DeriveDeliverySlug('feat/a b/c') = %q, want %q", got, wantKey)
 	}
-	if got := fact.DeriveDeliverySlug("..."); got != "" {
-		t.Errorf("DeriveDeliverySlug('...') = %q, want ''", got)
+	if got := fact.DeriveDeliverySlug("bad\x00branch"); got != "" {
+		t.Errorf("DeriveDeliverySlug(control) = %q, want ''", got)
 	}
 
 	// 2) Deleted FactDoc causing SignalUndocumentedModule + QuickAudit failure on unmapped contract + RecordClean empty scope + PrepareUpdate empty scope.

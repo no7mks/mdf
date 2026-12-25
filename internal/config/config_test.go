@@ -351,6 +351,14 @@ func TestLoadEffectiveAndThinEntryInspection(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 	}
 	testutil.AssertErrCode(t, ValidateTargetRef(""), errcode.ErrInvalidUsage)
+	for _, okBr := range []string{"v4", "support/1.0", "release/v4.1"} {
+		if err := ValidateBareBranchName(okBr); err != nil {
+			t.Errorf("ValidateBareBranchName(%q) unexpected err: %v", okBr, err)
+		}
+	}
+	for _, badBr := range []string{"", "refs/heads/v4", "origin/v4", "HEAD", "@", "0123456789abcdef0123456789abcdef01234567", "/lead", "trail/", "a//b", "a..b", "a@{1}", "a.lock", "a~1", "a^1"} {
+		testutil.AssertErrCode(t, ValidateBareBranchName(badBr), errcode.ErrInvalidUsage)
+	}
 
 	// Negative: invalid narrow path returns ERR_CONFIG_INVALID.
 	_, err = LoadEffective(repo, Overrides{NarrowPaths: []string{"../escape"}})

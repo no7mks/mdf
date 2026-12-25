@@ -247,6 +247,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		Probe:            probeRes,
 	})
 
+	if parsed.into != "" && probeRes.Branch == parsed.into {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot target itself via --into", probeRes.Branch))
+	}
 	if proj.BranchKind != scope.BranchDelivery {
 		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf merge on %s branch %q", proj.BranchKind, probeRes.Branch))
 	}
@@ -255,7 +258,15 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	meta, hasMeta := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	if parsed.into == "" && hasMeta && meta.TargetRef != "" {
+		if err := config.ValidateBareBranchName(meta.TargetRef); err != nil {
+			return err
+		}
+	}
+	if probeRes.Branch == eff.TargetRef {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot target itself (%q); run 'mdf to --target <other>'", probeRes.Branch, eff.TargetRef))
+	}
 
 	var (
 		client    forge.PRClient

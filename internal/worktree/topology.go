@@ -2,6 +2,9 @@ package worktree
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,16 +79,32 @@ func CanonicalPath(p string) string {
 	}
 }
 
-// DeriveSlug converts a branch name into the deterministic delivery/worktree slug
-// matching cmd_status.go's deriveDeliverySlug mapping.
+// DeriveSlug converts a branch name into the deterministic, human-readable worktree
+// directory / daily-fragment slug with zero filesystem probing:
+//   - Pure ASCII branches keep [A-Za-z0-9._-] folding (e.g. feat/a -> feat-a);
+//     literal "br-<12hex>" slugs are disambiguated to "br-lit-" + sha256(trimmed)[:8].
+//   - Branches containing any non-ASCII byte (>= 0x80) map to "br-" + sha256(trimmed)[:12].
 func DeriveSlug(branch string) (string, error) {
-	if branch == "" {
+	trimmed := strings.TrimSpace(branch)
+	if trimmed == "" {
 		return "", errcode.New(errcode.ErrInvalidUsage, "branch name must not be empty")
 	}
+	hasNonASCII := false
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] >= 0x80 {
+			hasNonASCII = true
+			break
+		}
+	}
+	if hasNonASCII {
+		sum := sha256.Sum256([]byte(trimmed))
+		return "br-" + hex.EncodeToString(sum[:])[:12], nil
+	}
+
 	var b strings.Builder
-	b.Grow(len(branch))
-	for i := 0; i < len(branch); i++ {
-		c := branch[i]
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
 			b.WriteByte(c)
 		} else {
@@ -96,7 +115,101 @@ func DeriveSlug(branch string) (string, error) {
 	if err := store.ValidateSlug(slug); err != nil {
 		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("cannot derive valid slug from branch %q", branch))
 	}
+	if isBr12HexSlug(slug) {
+		sum := sha256.Sum256([]byte(trimmed))
+		return "br-lit-" + hex.EncodeToString(sum[:])[:8], nil
+	}
 	return slug, nil
+}
+
+func isBr12HexSlug(s string) bool {
+	if len(s) != 15 || !strings.HasPrefix(s, "br-") {
+		return false
+	}
+	for i := 3; i < 15; i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// WorktreeAuth is stored exclusively inside a linked worktree's private
+// <GitDir>/mdf/worktree.json when created by `mdf start`. Native rebuilds or
+// `mdf to` mounts receive a fresh GitDir without this file and never inherit
+// tree-deletion authorization.
+type WorktreeAuth struct {
+	Branch       string `json:"branch"`
+	WorktreePath string `json:"worktree_path"`
+}
+
+// WorktreeAuthPath returns the private linked-worktree authorization file path.
+func WorktreeAuthPath(gitDir string) string {
+	return filepath.Join(gitDir, "mdf", "worktree.json")
+}
+
+// VerifyWorktreeAuth checks that gitDir is a linked worktree private GitDir
+// (distinct from commonDir) containing a valid WorktreeAuth matching branch and wtPath.
+func VerifyWorktreeAuth(gitDir, commonDir, branch, wtPath string) bool {
+	if gitDir == "" || commonDir == "" || branch == "" || wtPath == "" {
+		return false
+	}
+	if CanonicalPath(gitDir) == CanonicalPath(commonDir) {
+		return false
+	}
+	data, err := os.ReadFile(WorktreeAuthPath(gitDir))
+	if err != nil {
+		return false
+	}
+	var auth WorktreeAuth
+	if err := json.Unmarshal(data, &auth); err != nil {
+		return false
+	}
+	return auth.Branch == branch && CanonicalPath(auth.WorktreePath) == CanonicalPath(wtPath)
+}
+
+func writeWorktreeAuth(gitDir, branch, wtPath string) error {
+	authPath := WorktreeAuthPath(gitDir)
+	dir := filepath.Dir(authPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "create private worktree auth directory", err)
+	}
+	payload, err := json.MarshalIndent(WorktreeAuth{
+		Branch:       branch,
+		WorktreePath: CanonicalPath(wtPath),
+	}, "", "  ")
+	if err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "marshal private worktree auth", err)
+	}
+	payload = append(payload, '\n')
+	tmp, err := os.CreateTemp(dir, ".tmp-worktree-auth-*")
+	if err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "create private worktree auth temp file", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		cleanup()
+		return errcode.Wrap(errcode.ErrInternal, "write private worktree auth", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return errcode.Wrap(errcode.ErrInternal, "sync private worktree auth", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return errcode.Wrap(errcode.ErrInternal, "close private worktree auth", err)
+	}
+	if err := os.Rename(tmpName, authPath); err != nil {
+		_ = os.Remove(tmpName)
+		return errcode.Wrap(errcode.ErrInternal, "commit private worktree auth", err)
+	}
+	return nil
 }
 
 // isZeroOID reports whether oid is an all-zero Git placeholder OID (e.g. unborn/orphan worktree).

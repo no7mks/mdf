@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -435,8 +437,14 @@ func mergeLocal(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 
 	var mergeSHA string
 	if found {
-		// Verify target worktree has no ongoing git op and no tracked/unmerged dirty changes.
-		if err := ensureTargetWorktreeClean(ctx, opts.Exec, wtPath); err != nil {
+		// Verify target worktree is on refs/heads/<TargetRef> at targetTip, has no ongoing git op,
+		// and has no tracked/unmerged dirty changes.
+		targetGitDir, err := ensureTargetWorktreeClean(ctx, opts.Exec, wtPath, opts.TargetRef, targetTip)
+		if err != nil {
+			return MergeResult{}, err
+		}
+		// Preflight multi-base candidate write paths against untracked/ignored files and non-dir obstacles.
+		if err := preflightMergeLocalOverwrite(ctx, opts.Exec, wtPath, targetTip, opts.LocalHeadOID); err != nil {
 			return MergeResult{}, err
 		}
 		mRes, err := runGit(ctx, opts.Exec, wtPath, true, "merge", "--no-ff", "-m", msg, "--", opts.LocalHeadOID)
@@ -444,12 +452,7 @@ func mergeLocal(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 			return MergeResult{}, err
 		}
 		if mRes.ExitCode != 0 {
-			_, _ = runGit(ctx, opts.Exec, wtPath, true, "merge", "--abort")
-			combined := strings.ToLower(string(mRes.Stdout) + " " + string(mRes.Stderr))
-			if strings.Contains(combined, "conflict") || strings.Contains(combined, "automatic merge failed") {
-				return MergeResult{}, errcode.New(errcode.ErrMergeConflict, fmt.Sprintf("merge conflict merging %s into %s; target worktree aborted cleanly", opts.Branch, opts.TargetRef))
-			}
-			return MergeResult{}, errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge --no-ff failed: %s", strings.TrimSpace(string(mRes.Stderr))))
+			return MergeResult{}, handleMergeLocalFailure(ctx, opts.Exec, wtPath, targetGitDir, opts.Branch, opts.TargetRef, mRes)
 		}
 		hRes, err := runGit(ctx, opts.Exec, wtPath, true, "--no-optional-locks", "rev-parse", "--verify", "HEAD")
 		if err != nil {
@@ -606,7 +609,7 @@ func CleanRemoteBranch(ctx context.Context, exec forge.ExecRunner, workDir, merg
 	}
 
 	lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", branch, expectedSHA)
-	res, err := runGit(ctx, exec, workDir, false, "push", remote, lease, "--delete", branch)
+	res, err := runGit(ctx, exec, workDir, false, "push", "--no-follow-tags", remote, lease, "--", ":refs/heads/"+branch)
 	if err != nil {
 		return CleanRemoteResult{}, err
 	}
@@ -616,21 +619,26 @@ func CleanRemoteBranch(ctx context.Context, exec forge.ExecRunner, workDir, merg
 
 	stderr := strings.TrimSpace(string(res.Stderr))
 	low := strings.ToLower(stderr)
-	if strings.Contains(low, "stale info") || strings.Contains(low, "[rejected]") {
-		return CleanRemoteResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("remote branch %s/%s moved past expected %s (lease rejected): %s", remote, branch, expectedSHA, stderr))
-	}
 	if strings.Contains(low, "remote ref does not exist") {
 		return CleanRemoteResult{AlreadyDeleted: true}, nil
 	}
 
-	// Ambiguous error message: verify via zero-write ls-remote whether the remote branch is actually gone.
+	// Verify via zero-write ls-remote whether the remote branch is actually gone
+	// (git push --force-with-lease=refs/heads/<br>:<sha> :refs/heads/<br> reports
+	// "[rejected] (stale info)" both when the branch moved AND when it was already deleted).
 	lsRes, lsErr := runGit(ctx, exec, workDir, false, "--no-optional-locks", "ls-remote", "--heads", remote, "refs/heads/"+branch)
 	if lsErr == nil && lsRes.ExitCode == 0 {
 		out := strings.TrimSpace(string(lsRes.Stdout))
 		if out == "" {
 			return CleanRemoteResult{AlreadyDeleted: true}, nil
 		}
+		if strings.Contains(low, "stale info") || strings.Contains(low, "[rejected]") {
+			return CleanRemoteResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("remote branch %s/%s moved past expected %s (lease rejected): %s", remote, branch, expectedSHA, stderr))
+		}
 		return CleanRemoteResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("remote branch %s/%s still exists with different tip (%s); refusing to delete", remote, branch, out))
+	}
+	if strings.Contains(low, "stale info") || strings.Contains(low, "[rejected]") {
+		return CleanRemoteResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("remote branch %s/%s moved past expected %s (lease rejected): %s", remote, branch, expectedSHA, stderr))
 	}
 
 	return CleanRemoteResult{}, errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("failed to delete remote branch %s/%s: %s", remote, branch, stderr))
@@ -671,31 +679,415 @@ var targetOngoingOps = []string{
 	"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer",
 }
 
-func ensureTargetWorktreeClean(ctx context.Context, exec forge.ExecRunner, wtPath string) error {
+const emptyTreeOID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+func ensureTargetWorktreeClean(ctx context.Context, exec forge.ExecRunner, wtPath, targetRef, targetTip string) (string, error) {
 	gdRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "rev-parse", "--git-dir")
 	if err != nil {
-		return err
+		return "", err
 	}
-	if gdRes.ExitCode == 0 {
-		gitDir := strings.TrimSpace(string(gdRes.Stdout))
-		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(wtPath, gitDir)
-		}
-		for _, op := range targetOngoingOps {
-			if _, statErr := os.Lstat(filepath.Join(gitDir, op)); statErr == nil {
-				return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has ongoing git operation (%s)", wtPath, op))
-			}
+	if gdRes.ExitCode != 0 {
+		return "", errcode.New(errcode.ErrInternal, fmt.Sprintf("git rev-parse --git-dir in target worktree failed: %s", strings.TrimSpace(string(gdRes.Stderr))))
+	}
+	gitDir := strings.TrimSpace(string(gdRes.Stdout))
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(wtPath, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	symRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if symRes.ExitCode != 0 || strings.TrimSpace(string(symRes.Stdout)) != "refs/heads/"+targetRef {
+		return "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q is no longer checked out on refs/heads/%s", wtPath, targetRef))
+	}
+	headRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if err != nil {
+		return "", err
+	}
+	if headRes.ExitCode != 0 || strings.TrimSpace(string(headRes.Stdout)) != targetTip {
+		return "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q HEAD moved concurrently from %s", wtPath, targetTip))
+	}
+
+	for _, op := range targetOngoingOps {
+		if _, statErr := os.Lstat(filepath.Join(gitDir, op)); statErr == nil {
+			return "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has ongoing git operation (%s)", wtPath, op))
 		}
 	}
 	stRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=no")
 	if err != nil {
-		return err
+		return "", err
 	}
 	if stRes.ExitCode != 0 {
-		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git status in target worktree failed: %s", strings.TrimSpace(string(stRes.Stderr))))
+		return "", errcode.New(errcode.ErrInternal, fmt.Sprintf("git status in target worktree failed: %s", strings.TrimSpace(string(stRes.Stderr))))
 	}
 	if len(bytes.Trim(stRes.Stdout, "\x00")) > 0 {
-		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has uncommitted tracked changes", wtPath))
+		return "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has uncommitted tracked changes", wtPath))
+	}
+	return gitDir, nil
+}
+
+func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wtPath, targetTip, localHeadOID string) error {
+	// 1) Collect all merge-bases B (disjoint histories fall back to empty tree).
+	mbRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "merge-base", "--all", targetTip, localHeadOID)
+	if err != nil {
+		return err
+	}
+	var bases []string
+	switch mbRes.ExitCode {
+	case 0:
+		for _, line := range strings.Split(strings.TrimSpace(string(mbRes.Stdout)), "\n") {
+			if oid := strings.TrimSpace(line); forge.IsValidSHA40(oid) {
+				bases = append(bases, oid)
+			}
+		}
+		if len(bases) == 0 {
+			bases = []string{emptyTreeOID}
+		}
+	case 1:
+		bases = []string{emptyTreeOID}
+	default:
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge-base --all failed (exit %d): %s", mbRes.ExitCode, strings.TrimSpace(string(mbRes.Stderr))))
+	}
+
+	// 2) Aggregate candidate write paths and renames across all bases B.
+	candSet := make(map[string]struct{})
+	writesByBase := make([][]string, len(bases))
+	candRenamesByBase := make([][][2]string, len(bases))
+	hasCandRenames := false
+	for i, b := range bases {
+		dtRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "diff-tree", "--no-commit-id", "-r", "-M", "-z", "--diff-filter=AMTR", b, localHeadOID)
+		if err != nil {
+			return err
+		}
+		if dtRes.ExitCode != 0 {
+			return errcode.New(errcode.ErrInternal, fmt.Sprintf("git diff-tree failed: %s", strings.TrimSpace(string(dtRes.Stderr))))
+		}
+		baseWrites, baseRenames := parseDiffTreeChanges(dtRes.Stdout)
+		writesByBase[i] = baseWrites
+		candRenamesByBase[i] = baseRenames
+		if len(baseRenames) > 0 {
+			hasCandRenames = true
+		}
+		for _, p := range baseWrites {
+			candSet[p] = struct{}{}
+		}
+	}
+	if len(candSet) == 0 {
+		return nil
+	}
+
+	// 3) Read targetTip tracked paths once (and localHeadOID tracked dirs on demand only when candidate has renames).
+	targetTokens, err := lsTreePaths(ctx, exec, wtPath, targetTip)
+	if err != nil {
+		return err
+	}
+	trackedFiles := make(map[string]struct{})
+	trackedDirs := make(map[string]struct{})
+	trackedLower := make(map[string][]string)
+	for _, tok := range targetTokens {
+		if len(tok) == 0 {
+			continue
+		}
+		p := string(tok)
+		trackedFiles[p] = struct{}{}
+		low := strings.ToLower(p)
+		trackedLower[low] = append(trackedLower[low], p)
+		addTrackedDirAncestors(trackedDirs, p)
+	}
+	var candTrackedDirs map[string]struct{}
+	if hasCandRenames {
+		candTokens, err := lsTreePaths(ctx, exec, wtPath, localHeadOID)
+		if err != nil {
+			return err
+		}
+		candTrackedDirs = make(map[string]struct{})
+		for _, tok := range candTokens {
+			if len(tok) > 0 {
+				addTrackedDirAncestors(candTrackedDirs, string(tok))
+			}
+		}
+	}
+
+	// 4) Symmetrically map directory renames:
+	//    - forward: targetTip emptied oldDir -> newDir maps candidate writes under oldDir/
+	//    - reverse: localHeadOID emptied oldDir -> newDir maps targetTip additions under oldDir/
+	for i, b := range bases {
+		baseWrites := writesByBase[i]
+		if len(baseWrites) == 0 {
+			continue
+		}
+		var candDirMap map[string][]string
+		if len(candRenamesByBase[i]) > 0 {
+			candDirMap = resolveDirRenames(candRenamesByBase[i], candTrackedDirs)
+		}
+		filter := "--diff-filter=R"
+		if len(candDirMap) > 0 {
+			filter = "--diff-filter=AR"
+		}
+		renRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "diff-tree", "--no-commit-id", "-r", "-M", "-z", filter, b, targetTip)
+		if err != nil {
+			return err
+		}
+		if renRes.ExitCode == 0 {
+			targetWrites, targetRenames := parseDiffTreeChanges(renRes.Stdout)
+			if len(targetRenames) > 0 {
+				addMappedDirRenames(candSet, baseWrites, resolveDirRenames(targetRenames, trackedDirs))
+			}
+			if len(candDirMap) > 0 {
+				addMappedDirRenames(candSet, targetWrites, candDirMap)
+			}
+		}
+	}
+
+	isTrackedInTarget := func(relPath, fullPath string, fi os.FileInfo) bool {
+		if _, ok := trackedFiles[relPath]; ok {
+			return true
+		}
+		// Handle case-only rename on case-insensitive filesystems (e.g. macOS APFS).
+		for _, alias := range trackedLower[strings.ToLower(relPath)] {
+			if aliasInfo, err := os.Lstat(filepath.Join(wtPath, filepath.FromSlash(alias))); err == nil && os.SameFile(fi, aliasInfo) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 5) Walk candidate write paths segment-by-segment with os.Lstat (never following symlinks).
+	// Existing normal ancestor directories are traversed only, NEVER passed as recursive pathspecs to ls-files.
+	candPaths := make([]string, 0, len(candSet))
+	for p := range candSet {
+		candPaths = append(candPaths, p)
+	}
+	sort.Strings(candPaths)
+
+	lsCheckSet := make(map[string]struct{})
+	for _, p := range candPaths {
+		segs := strings.Split(p, "/")
+		blockedOrMissing := false
+		for i := 0; i < len(segs)-1; i++ {
+			anc := strings.Join(segs[:i+1], "/")
+			fullAnc := filepath.Join(wtPath, filepath.FromSlash(anc))
+			fi, statErr := os.Lstat(fullAnc)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					blockedOrMissing = true
+					break
+				}
+				return errcode.Wrap(errcode.ErrWorktreeUnclean, fmt.Sprintf("cannot inspect target worktree path %q", anc), statErr)
+			}
+			if fi.IsDir() {
+				continue
+			}
+			// Non-directory obstacle at ancestor (regular file, symlink, FIFO, socket, device).
+			if isTrackedInTarget(anc, fullAnc, fi) {
+				// Clean tracked file/symlink -> directory conversion: allow git merge --no-ff to handle it.
+				blockedOrMissing = true
+				break
+			}
+			return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree has untracked or ignored non-directory obstacle at %q blocking %q", anc, p))
+		}
+		if blockedOrMissing {
+			continue
+		}
+
+		fullLeaf := filepath.Join(wtPath, filepath.FromSlash(p))
+		fi, statErr := os.Lstat(fullLeaf)
+		if statErr != nil {
+			if os.IsNotExist(statErr) {
+				continue
+			}
+			return errcode.Wrap(errcode.ErrWorktreeUnclean, fmt.Sprintf("cannot inspect target worktree path %q", p), statErr)
+		}
+		if fi.IsDir() {
+			// Candidate file replaces directory p: reject untracked dir or any untracked/ignored files inside p.
+			if _, ok := trackedFiles[p]; ok {
+				continue
+			}
+			if _, isTrackedDir := trackedDirs[p]; !isTrackedDir {
+				return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree has untracked directory %q that would be overwritten by merge", p))
+			}
+			lsCheckSet[p] = struct{}{}
+			continue
+		}
+		if isTrackedInTarget(p, fullLeaf, fi) {
+			// Tracked file, tracked symlink edit, or APFS case-only rename: safe.
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree has untracked special file or symlink at %q that would be overwritten by merge", p))
+		}
+		lsCheckSet[p] = struct{}{}
+	}
+
+	if len(lsCheckSet) == 0 {
+		return nil
+	}
+
+	lsPaths := make([]string, 0, len(lsCheckSet))
+	for p := range lsCheckSet {
+		lsPaths = append(lsPaths, p)
+	}
+	sort.Strings(lsPaths)
+
+	args := append([]string{"--no-optional-locks", "--literal-pathspecs", "ls-files", "--others", "-z", "--"}, lsPaths...)
+	lsRes, err := runGit(ctx, exec, wtPath, true, args...)
+	if err != nil {
+		return err
+	}
+	if lsRes.ExitCode != 0 {
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-files --others failed: %s", strings.TrimSpace(string(lsRes.Stderr))))
+	}
+	for _, tok := range bytes.Split(lsRes.Stdout, []byte{0}) {
+		if len(tok) > 0 {
+			conflictPath := string(tok)
+			return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree has untracked or gitignored file %q that would be overwritten by merge; move or remove it before merging", conflictPath))
+		}
 	}
 	return nil
+}
+
+func lsTreePaths(ctx context.Context, exec forge.ExecRunner, wtPath, rev string) ([][]byte, error) {
+	res, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "ls-tree", "-r", "-z", "--name-only", rev)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-tree failed: %s", strings.TrimSpace(string(res.Stderr))))
+	}
+	return bytes.Split(res.Stdout, []byte{0}), nil
+}
+
+func addTrackedDirAncestors(dirs map[string]struct{}, p string) {
+	for dir := path.Dir(p); dir != "." && dir != "" && dir != "/"; dir = path.Dir(dir) {
+		if _, seen := dirs[dir]; seen {
+			break
+		}
+		dirs[dir] = struct{}{}
+	}
+}
+
+func addMappedDirRenames(candSet map[string]struct{}, writes []string, dirMap map[string][]string) {
+	for _, p := range writes {
+		for oldDir, newDirs := range dirMap {
+			if rel, ok := strings.CutPrefix(p, oldDir+"/"); ok {
+				for _, nd := range newDirs {
+					mapped := rel
+					if nd != "" {
+						mapped = nd + "/" + rel
+					}
+					candSet[mapped] = struct{}{}
+				}
+			}
+		}
+	}
+}
+
+func parseDiffTreeChanges(raw []byte) (writes []string, renames [][2]string) {
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i+1 < len(tokens); {
+		meta := string(tokens[i])
+		status := meta[strings.LastIndexByte(meta, ' ')+1:]
+		if strings.HasPrefix(status, "R") && i+2 < len(tokens) {
+			oldPath, newPath := string(tokens[i+1]), string(tokens[i+2])
+			writes = append(writes, newPath)
+			renames = append(renames, [2]string{oldPath, newPath})
+			i += 3
+			continue
+		}
+		writes = append(writes, string(tokens[i+1]))
+		i += 2
+	}
+	return writes, renames
+}
+
+func resolveDirRenames(renames [][2]string, trackedDirs map[string]struct{}) map[string][]string {
+	dirSet := make(map[string]map[string]struct{})
+	for _, pair := range renames {
+		oldDir := path.Dir(pair[0])
+		newDir := path.Dir(pair[1])
+		for oldDir != "." && oldDir != newDir {
+			if _, exists := trackedDirs[oldDir]; !exists {
+				nd := newDir
+				if nd == "." {
+					nd = ""
+				}
+				if dirSet[oldDir] == nil {
+					dirSet[oldDir] = make(map[string]struct{})
+				}
+				dirSet[oldDir][nd] = struct{}{}
+			}
+			if newDir == "." || path.Base(oldDir) != path.Base(newDir) {
+				break
+			}
+			oldDir = path.Dir(oldDir)
+			newDir = path.Dir(newDir)
+		}
+	}
+	out := make(map[string][]string, len(dirSet))
+	for oldDir, set := range dirSet {
+		list := make([]string, 0, len(set))
+		for nd := range set {
+			list = append(list, nd)
+		}
+		sort.Strings(list)
+		out[oldDir] = list
+	}
+	return out
+}
+
+func handleMergeLocalFailure(ctx context.Context, exec forge.ExecRunner, wtPath, targetGitDir, branch, targetRef string, mRes forge.ExecResult) error {
+	rawSummary := strings.TrimSpace(string(mRes.Stderr))
+	if rawSummary == "" {
+		rawSummary = strings.TrimSpace(string(mRes.Stdout))
+	}
+	// If MERGE_HEAD does not exist, git rejected the merge before entering a merge state: do NOT run merge --abort.
+	if _, mhErr := os.Lstat(filepath.Join(targetGitDir, "MERGE_HEAD")); mhErr != nil {
+		for _, op := range targetOngoingOps {
+			if _, opErr := os.Lstat(filepath.Join(targetGitDir, op)); opErr == nil {
+				return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("git merge --no-ff failed leaving ongoing operation %s in %q: %s", op, wtPath, rawSummary))
+			}
+		}
+		low := strings.ToLower(string(mRes.Stdout) + " " + string(mRes.Stderr))
+		if strings.Contains(low, "would be overwritten") || strings.Contains(low, "untracked working tree files") || strings.Contains(low, "local changes") || strings.Contains(low, "not clean") {
+			return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("git merge --no-ff refused to overwrite target worktree %q: %s", wtPath, rawSummary))
+		}
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge --no-ff failed (exit %d): %s", mRes.ExitCode, rawSummary))
+	}
+
+	// MERGE_HEAD exists: attempt git merge --abort and strictly verify clean rollback.
+	aRes, aErr := runGit(ctx, exec, wtPath, true, "merge", "--abort")
+	abortOK := aErr == nil && aRes.ExitCode == 0
+	if abortOK {
+		for _, op := range targetOngoingOps {
+			if _, opErr := os.Lstat(filepath.Join(targetGitDir, op)); opErr == nil {
+				abortOK = false
+				break
+			}
+		}
+	}
+	if abortOK {
+		stRes, stErr := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=no")
+		if stErr != nil || stRes.ExitCode != 0 {
+			abortOK = false
+		} else {
+			for _, tok := range bytes.Split(stRes.Stdout, []byte{0}) {
+				if bytes.HasPrefix(tok, []byte("u ")) {
+					abortOK = false
+					break
+				}
+			}
+		}
+	}
+
+	if abortOK {
+		return errcode.New(errcode.ErrMergeConflict, fmt.Sprintf("merge conflict merging %s into %s; target worktree aborted cleanly", branch, targetRef))
+	}
+
+	abortCode := -1
+	if aErr == nil {
+		abortCode = aRes.ExitCode
+	}
+	return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("merge conflict merging %s into %s and 'git merge --abort' failed or left unmerged entries (abort_exit=%d, conflict=%s); recover manually with: git -C %s merge --abort", branch, targetRef, abortCode, rawSummary, wtPath))
 }

@@ -529,9 +529,15 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 
 func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, diffs []gitprobe.TreeDiff) FactScope {
 	var factDocs, contracts, rules, sources []string
+	var baseMods map[string]config.ModuleConfig
+	if baseValid {
+		baseMods = baseCfg.Modules
+	}
 	for _, d := range diffs {
 		p := d.Path
-		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) {
+		deepest := DeepestDeclaredModulePath(p, curCfg.Modules, baseMods)
+		excluded := IsExcludedGeneratedPathForModule(p, deepest)
+		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !excluded {
 			factDocs = append(factDocs, p)
 		}
 		if isContractPath(p, curCfg, baseCfg, baseValid) {
@@ -540,7 +546,7 @@ func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, dif
 		if isReviewRulePath(p, curCfg, baseCfg, baseValid) {
 			rules = append(rules, p)
 		}
-		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) {
+		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !excluded {
 			sources = append(sources, p)
 		}
 	}
@@ -597,10 +603,52 @@ func IsExcludedDirSegment(p string) bool {
 	return false
 }
 
+// DeepestDeclaredModulePath returns the longest non-root module path covering relPath
+// across the provided module maps, or "" if no non-root module covers relPath.
+func DeepestDeclaredModulePath(relPath string, modMaps ...map[string]config.ModuleConfig) string {
+	best := ""
+	for _, mods := range modMaps {
+		for _, mod := range mods {
+			mp := strings.TrimSuffix(mod.Path, "/")
+			if mp == "" || mp == "." {
+				continue
+			}
+			if pathMatchesPrefix(relPath, mp) && len(mp) > len(best) {
+				best = mp
+			}
+		}
+	}
+	return best
+}
+
+// IsExcludedGeneratedPathForModule checks excluded generated directory segments
+// (vendor, node_modules, dist, build, gen, generated) relative to deepestModPath
+// when relPath resides under an explicitly declared non-root module path.
+// Paths not covered by any non-root module fall back to full-path segment exclusion.
+func IsExcludedGeneratedPathForModule(relPath, deepestModPath string) bool {
+	mp := strings.TrimSuffix(deepestModPath, "/")
+	if mp == "" || mp == "." {
+		return IsExcludedDirSegment(relPath)
+	}
+	if relPath == mp {
+		return false
+	}
+	if strings.HasPrefix(relPath, mp+"/") {
+		return IsExcludedDirSegment(relPath[len(mp)+1:])
+	}
+	return IsExcludedDirSegment(relPath)
+}
+
 func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []gitprobe.TreeDiff) CheckScope {
 	var paths []string
+	var baseMods map[string]config.ModuleConfig
+	if baseValid {
+		baseMods = baseCfg.Modules
+	}
 	for _, d := range diffs {
 		p := d.Path
+		deepest := DeepestDeclaredModulePath(p, curCfg.Modules, baseMods)
+		excluded := IsExcludedGeneratedPathForModule(p, deepest)
 		if (d.FromExist && !d.ToExist) ||
 			isContractPath(p, curCfg, baseCfg, baseValid) ||
 			isReviewRulePath(p, curCfg, baseCfg, baseValid) ||
@@ -608,8 +656,8 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
 			p == "CHANGELOG.md" || p == "changes" || strings.HasPrefix(p, "changes/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) ||
-			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) {
+			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !excluded) ||
+			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !excluded) {
 			paths = append(paths, p)
 		}
 	}
