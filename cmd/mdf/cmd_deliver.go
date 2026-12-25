@@ -3,10 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
@@ -224,16 +222,9 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	pendingSudo := parsed.sudo
 	bg := context.Background()
 
-	type verifyAttemptKey struct {
-		candidate string
-		baseOID   string
-		digest    string
-	}
 	var (
 		stepsExecuted       []string
 		lastVerify          *verify.Report
-		lastVerifyKey       verifyAttemptKey
-		hasLastVerifyKey    bool
 		checkedLandHead     string
 		freshLandCheckedFor string
 		cachedClient        forge.PRClient
@@ -448,14 +439,6 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
 
 		case route.StageVerify:
-			curVerifyKey := verifyAttemptKey{
-				candidate: plan.Candidate,
-				baseOID:   probeRes.BaseOID,
-				digest:    plan.Verify.Digest,
-			}
-			if hasLastVerifyKey && curVerifyKey == lastVerifyKey {
-				return errcode.New(errcode.ErrDeliveryBlocked, "verify completed without advancing past verify; delivery remains at verify")
-			}
 			cand := verify.CandidateWorktree
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
@@ -482,8 +465,6 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}
 				return enrichVerifyFailureError(vRep, vErr)
 			}
-			lastVerifyKey = curVerifyKey
-			hasLastVerifyKey = true
 			_ = route.ResetStall(repo.CommonDir, slug)
 			freshLandCheckedFor = ""
 			stepsExecuted = append(stepsExecuted, "verify")
@@ -494,9 +475,6 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
-				}
-				if nextPlan.NextStage == route.StageVerify && nextPlan.Candidate == plan.Candidate {
-					return errcode.New(errcode.ErrDeliveryBlocked, "verify completed without advancing past verify; delivery remains at verify")
 				}
 				return writeDeliver("advanced", nextPlan, deliverOutput{})
 			}
@@ -618,9 +596,6 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	_, _, finalPlan, _, _, _, err := evalOnce(nil)
 	if err != nil {
 		return err
-	}
-	if finalPlan.NextStage == route.StageVerify {
-		return errcode.New(errcode.ErrDeliveryBlocked, "deliver reached transition limit while still at stage verify")
 	}
 	return writeDeliver("advanced", finalPlan, deliverOutput{})
 }
@@ -817,10 +792,7 @@ func verifyCacheDeniedError(rep verify.Report) error {
 	)
 }
 
-const (
-	maxVerifyModuleSnippetBytes = 256
-	maxVerifyErrorDetailBytes   = 512
-)
+const maxVerifyErrorDetailBytes = 512
 
 func enrichVerifyFailureError(rep verify.Report, err error) error {
 	code, ok := errcode.CodeOf(err)
@@ -860,11 +832,11 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 	}
 
 	msg := "verify failed: " + strings.Join(details, "; ")
-	if orig := err.Error(); strings.Contains(orig, ".mdf/config.yaml") {
-		if idx := strings.Index(orig, "no runnable verify commands"); idx >= 0 {
-			msg += "; " + orig[idx:]
-		}
+	orig := err.Error()
+	if idx := strings.Index(orig, "no runnable verify commands"); idx >= 0 {
+		msg += "; " + orig[idx:]
 	}
+	msg += "; run 'mdf verify' for details"
 	return errcode.New(verify.ErrVerifyFailed, msg)
 }
 
@@ -898,67 +870,8 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 		meta = m.Reason
 	}
 
-	head := loc
 	if meta != "" {
-		head += " (" + meta + ")"
+		return loc + " (" + meta + ")"
 	}
-	if failedStep != nil {
-		if snippet := redactVerifySnippet(failedStep.OutputTail); snippet != "" {
-			return head + ": " + tailTruncateUTF8(snippet, maxVerifyModuleSnippetBytes)
-		}
-	}
-	return head
-}
-
-var (
-	reVerifyANSI         = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	reVerifyPEMBlock     = regexp.MustCompile(`(?s)-----BEGIN [^\n-]*PRIVATE KEY-----.*?(?:-----END [^\n-]*PRIVATE KEY-----|\z)`)
-	reVerifyOrphanPEMEnd = regexp.MustCompile(`(?s)\A.*?-----END [^\n-]*PRIVATE KEY-----`)
-	reVerifyURLUserinfo  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@"'<>?#]+)@`)
-	reVerifyAuthScheme   = regexp.MustCompile(`(?i)(\b(?:bearer|basic)\s+|\bauthorization\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?)([^\s"',;)\]}>]+)`)
-	reVerifySecretToken  = regexp.MustCompile(`\b(?:AKIA[A-Z0-9]{16}\b|(?:github_pat_|gh[pousr]_|glpat-|xox[bpas]-|npm_|AIza)[A-Za-z0-9._-]{10,}|sk-[A-Za-z0-9._-]{16,})`)
-	reVerifySecretQuoted = regexp.MustCompile(`(?i)((?:[a-z0-9_]*(?:api_?key|secret|token|passw(?:or)?d|private_key)[a-z0-9_]*)["']?\s*[:=]\s*)(?:"[^"\n]{4,}"?|'[^'\n]{4,}'?|\x60[^\x60\n]{4,}\x60?)`)
-	reVerifySecretBare   = regexp.MustCompile(`(?i)((?:[a-z0-9_]*(?:api_?key|secret|token|passw(?:or)?d|private_key)[a-z0-9_]*)\s*=\s*|(?:api_?key|secret_key|access_token|auth_token|client_secret|private_key|passw(?:or)?d)\s*:\s*)([^\s,;}\])"'<>]+)`)
-	reVerifyCtrlAndSpace = regexp.MustCompile(`[\x00-\x1f\x7f ]+`)
-)
-
-func redactVerifySnippet(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	s = reVerifyANSI.ReplaceAllString(s, "")
-	s = reVerifyPEMBlock.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
-	s = reVerifyOrphanPEMEnd.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
-	s = reVerifyURLUserinfo.ReplaceAllString(s, "${1}[REDACTED]@")
-	s = reVerifyAuthScheme.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reVerifySecretToken.ReplaceAllString(s, "[REDACTED]")
-	s = reVerifySecretQuoted.ReplaceAllString(s, `${1}"[REDACTED]"`)
-	s = reVerifySecretBare.ReplaceAllString(s, "${1}[REDACTED]")
-
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	for _, ln := range lines {
-		cleaned := strings.TrimSpace(reVerifyCtrlAndSpace.ReplaceAllString(ln, " "))
-		if cleaned != "" {
-			out = append(out, cleaned)
-		}
-	}
-	return strings.Join(out, " | ")
-}
-
-func tailTruncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[len(s)-maxBytes:]
-	}
-	start := len(s) - (maxBytes - 3)
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return "..." + s[start:]
+	return loc
 }

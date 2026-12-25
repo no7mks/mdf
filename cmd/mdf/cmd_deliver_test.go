@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -916,7 +915,7 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 	})
 }
 
-func TestVerifyResultErrorFormattingAndRedaction(t *testing.T) {
+func TestVerifyResultErrorFormatting(t *testing.T) {
 	// 1) verifyCacheDeniedError: empty -> nil; multiple denied -> sorted ERR_DELIVERY_BLOCKED.
 	if err := verifyCacheDeniedError(verify.Report{
 		Modules: []verify.ModuleReport{{Name: "a", Status: "passed", CacheGranted: true}},
@@ -949,118 +948,68 @@ func TestVerifyResultErrorFormattingAndRedaction(t *testing.T) {
 		t.Fatalf("expected pure guidance/diverged passthrough, got %v", got)
 	}
 
-	// 3) Mixed failure (step failure + coverage failure + uncovered module guidance + fallback step name).
+	// 3) Mixed structured failure (step failure + coverage failure + reason + bare module + guidance + zero raw output/command echo).
 	mixedOrig := errcode.New(verify.ErrVerifyFailed, "one or more modules failed verification; no runnable verify commands for non-empty scope (modules: z): configure in .mdf/config.yaml")
 	mixedErr := enrichVerifyFailureError(verify.Report{
 		Modules: []verify.ModuleReport{
+			{Name: "okmod", Status: "passed"},
 			{Name: "b", Status: "failed", FailedStep: "coverage", Reason: "coverage_below_threshold", CoveragePct: 79.99, EffectiveCoverageMin: 80},
 			{Name: "a", Status: "failed", FailedStep: "test", Reason: "test_failed", Steps: []verify.StepResult{
-				{Name: "lint", Status: "passed", ExitCode: 0},
-				{Name: "test", Status: "failed", ExitCode: 7, OutputTail: "R3_MARKER"},
+				{Name: "lint", Status: "failed", ExitCode: 1, Command: "SENTINEL_LINT_CMD", OutputTail: "SENTINEL_LINT_OUT"},
+				{Name: "test", Status: "failed", ExitCode: 7, Command: "SENTINEL_TEST_CMD", OutputTail: "SENTINEL_PLAIN_OUTPUT_9421"},
 			}},
 			{Name: "c", Status: "failed", Reason: "lint_failed", Steps: []verify.StepResult{
 				{Name: "lint", Status: "failed", ExitCode: 2},
 			}},
 			{Name: "d", Status: "failed", FailedStep: "coverage", Reason: "coverage_missing"},
+			{Name: "e", Status: "failed"},
 			{Name: "z", Status: "failed", Reason: "no_runnable_verify_commands"},
 		},
 	}, mixedOrig)
 	testutil.AssertErrCode(t, mixedErr, verify.ErrVerifyFailed)
 	for _, want := range []string{
-		"a:test (exit 7): R3_MARKER",
+		"a:test (exit 7)",
 		"b:coverage (coverage_below_threshold: 79.99% < 80.00%)",
 		"c:lint (exit 2)",
 		"d:coverage (coverage_missing)",
+		"; e;",
 		".mdf/config.yaml",
+		"run 'mdf verify' for details",
 	} {
 		if !strings.Contains(mixedErr.Error(), want) {
 			t.Fatalf("mixedErr missing %q: %v", want, mixedErr)
 		}
 	}
+	for _, forbidden := range []string{"SENTINEL_PLAIN_OUTPUT_9421", "SENTINEL_TEST_CMD", "SENTINEL_LINT_CMD", "SENTINEL_LINT_OUT"} {
+		if strings.Contains(mixedErr.Error(), forbidden) {
+			t.Fatalf("mixedErr must not echo raw output or command %q: %v", forbidden, mixedErr)
+		}
+	}
 
-	// 4) Multi-module detail budget cap (+N more).
+	// 4) Multi-module detail budget cap (+N more) without echoing OutputTail.
 	var many []verify.ModuleReport
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 25; i++ {
 		many = append(many, verify.ModuleReport{
-			Name: fmt.Sprintf("mod%d", i), Status: "failed", FailedStep: "test",
-			Steps: []verify.StepResult{{Name: "test", Status: "failed", ExitCode: 1, OutputTail: strings.Repeat("X", 200)}},
+			Name: fmt.Sprintf("service-module-%02d", i), Status: "failed", FailedStep: "test",
+			Steps: []verify.StepResult{{Name: "test", Status: "failed", ExitCode: 1, OutputTail: "SENTINEL_BUDGET_LOG"}},
 		})
 	}
 	capErr := enrichVerifyFailureError(verify.Report{Modules: many}, errcode.New(verify.ErrVerifyFailed, "failed"))
 	testutil.AssertErrCode(t, capErr, verify.ErrVerifyFailed)
-	if !strings.Contains(capErr.Error(), "... (+") || len(capErr.Error()) > 700 {
+	if !strings.Contains(capErr.Error(), "... (+") || !strings.Contains(capErr.Error(), "run 'mdf verify' for details") || len(capErr.Error()) > 700 {
 		t.Fatalf("expected bounded multi-module cap, got len=%d err=%v", len(capErr.Error()), capErr)
 	}
-
-	// 5) Redaction: PEM (full + truncated orphan end), URL userinfo, Bearer/Basic/Authorization, tokens, quoted/bare secret assignments, ANSI, benign text preserved.
-	if got := redactVerifySnippet("  \n\t "); got != "" {
-		t.Fatalf("blank snippet should be empty, got %q", got)
-	}
-	rawSec := strings.Join([]string{
-		"MIIE_ORPHAN_KEY_BODY_SECRET",
-		"-----END RSA PRIVATE KEY-----",
-		"\x1b[31mFAIL\x1b[0m unexpected token: '}' expected 1, got 2",
-		"-----BEGIN EC PRIVATE KEY-----",
-		"MHcCAQEEIPEM_SECRET_BODY_LINE",
-		"-----END EC PRIVATE KEY-----",
-		"https://x-access-token:ghs_urlsecretvalue9999@github.com/no7mks/mdf.git",
-		"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload.sig123",
-		"Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
-		"Authorization: Token raw_auth_header_secret_123",
-		"ghp_1234567890abcdef1234567890abcdef",
-		"AKIAIOSFODNN7EXAMPLE",
-		`api_key="it's_a_secret_value_999"`,
-		"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-		"GITHUB_TOKEN=tok_bare_secret_888",
-		"password: hunter2_secret_value",
-		"R3_MARKER_KEEP",
-	}, "\n")
-	red := redactVerifySnippet(rawSec)
-	for _, secret := range []string{
-		"MIIE_ORPHAN_KEY_BODY_SECRET",
-		"MHcCAQEEIPEM_SECRET_BODY_LINE",
-		"ghs_urlsecretvalue9999",
-		"supersecretpayload",
-		"dXNlcjpzZWNyZXRwYXNz",
-		"raw_auth_header_secret_123",
-		"ghp_1234567890abcdef1234567890abcdef",
-		"AKIAIOSFODNN7EXAMPLE",
-		"it's_a_secret_value_999",
-		"wJalrXUtnFEMI",
-		"tok_bare_secret_888",
-		"hunter2_secret_value",
-		"\x1b[31m",
-	} {
-		if strings.Contains(red, secret) {
-			t.Fatalf("redactVerifySnippet leaked %q in %q", secret, red)
-		}
-	}
-	for _, keep := range []string{"FAIL unexpected token: '}' expected 1, got 2", "[REDACTED_PRIVATE_KEY]", "https://[REDACTED]@github.com/no7mks/mdf.git", "R3_MARKER_KEEP"} {
-		if !strings.Contains(red, keep) {
-			t.Fatalf("redactVerifySnippet dropped %q from %q", keep, red)
-		}
-	}
-
-	// 6) UTF-8 safe tail truncation.
-	if got := tailTruncateUTF8("abc", 10); got != "abc" {
-		t.Fatalf("short string changed: %q", got)
-	}
-	if got := tailTruncateUTF8("abcdef", 3); got != "def" {
-		t.Fatalf("maxBytes<=3 = %q, want def", got)
-	}
-	zh := "前缀数据" + strings.Repeat("中", 20) + "尾标"
-	trunc := tailTruncateUTF8(zh, 16)
-	if !strings.HasPrefix(trunc, "...") || !strings.HasSuffix(trunc, "尾标") || !utf8.ValidString(trunc) || len(trunc) > 16 {
-		t.Fatalf("invalid UTF-8 tail truncation: len=%d valid=%v got=%q", len(trunc), utf8.ValidString(trunc), trunc)
+	if strings.Contains(capErr.Error(), "SENTINEL_BUDGET_LOG") {
+		t.Fatalf("capErr must not echo OutputTail: %v", capErr)
 	}
 }
 
 // TestDeliverVerifyResultStopRepeatAndFailureContext covers MDF #115 items 15 & 16 on one shared synthetic repo:
 //   - Item 15: touch mtime-only, pure Chinese branch ("中文"), and dirty local submodule execute verify ONCE (not 8x),
 //     return ERR_DELIVERY_BLOCKED with empty stdout and zero fake green cache, then recover cleanly to 1 run -> 0 cached.
-//     Normal empty scope (hard-isolated docs) stays 0 runs.
-//   - Item 16: exit 7 + marker on next & deliver preserve ERR_VERIFY_FAILED, exit 1, stdout=="", module/step/exit/summary,
-//     bounded tail truncation and secret redaction, while direct verify keeps its JSON stdout contract, then recover -> cached.
+//     Normal empty scope (hard-isolated docs) stays 0 runs, and valid re-verify after base/input change is never blocked.
+//   - Item 16: exit 7 on next & deliver preserve ERR_VERIFY_FAILED, exit 1, stdout=="", structured module/step/exit + mdf verify
+//     guidance without echoing command text or raw sentinel logs, while direct verify keeps its JSON stdout contract, then recover -> cached.
 func TestDeliverVerifyResultStopRepeatAndFailureContext(t *testing.T) {
 	isolateUserConfig(t)
 	bin := getSharedDeliveryBin(t)
@@ -1257,22 +1206,27 @@ modules:
 		}
 	})
 
-	// Item 16: exit 7 + marker + large noisy output with secrets on next / deliver / verify, plus paired recovery & cache hit.
-	t.Run("item16_verify_failure_context_redaction_and_recovery", func(t *testing.T) {
+	// Item 16: exit 7 + plain non-sensitive sentinel output on next / deliver / verify, plus paired recovery, cache hit & base-change re-verify.
+	t.Run("item16_verify_failure_context_and_recovery", func(t *testing.T) {
 		runGitDel(t, repo, "checkout", "-B", "feat/item16", "v4")
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 16 }\n")
 		runGitDel(t, repo, "add", "pkg/a/a.go")
 		runGitDel(t, repo, "commit", "-m", "feat: item16")
 
-		writeScript(fmt.Sprintf("echo a >> %q\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
+		writeScript(fmt.Sprintf("echo a >> %q\necho SENTINEL_PLAIN_LOG_9421 >&2\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
 
-		// 1) next (E2E): exit 1, stdout=="", ERR_VERIFY_FAILED, module/step/exit/marker preserved.
+		// 1) next (E2E): exit 1, stdout=="", ERR_VERIFY_FAILED, structured module/step/exit + mdf verify guidance, zero raw log or command echo.
 		before := countRuns()
 		rcN, outN, errN := runCLIWithEnv(t, bin, repo, env, "next")
 		testutil.AssertExitErrCode(t, rcN, outN, errN, 1, verify.ErrVerifyFailed)
-		for _, want := range []string{"a:test", "exit 7", "R3_MARKER"} {
+		for _, want := range []string{"a:test (exit 7)", "run 'mdf verify' for details"} {
 			if !strings.Contains(errN, want) {
 				t.Fatalf("next stderr missing %q: %q", want, errN)
+			}
+		}
+		for _, forbidden := range []string{"SENTINEL_PLAIN_LOG_9421", "R3_MARKER", filepath.ToSlash(scriptPath)} {
+			if strings.Contains(errN, forbidden) {
+				t.Fatalf("next stderr must not echo raw output or command %q: %q", forbidden, errN)
 			}
 		}
 		if got := countRuns() - before; got != 1 {
@@ -1283,9 +1237,14 @@ modules:
 		before = countRuns()
 		rcD, outD, errD := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h2")
 		testutil.AssertExitErrCode(t, rcD, outD, errD, 1, verify.ErrVerifyFailed)
-		for _, want := range []string{"a:test", "exit 7", "R3_MARKER"} {
+		for _, want := range []string{"a:test (exit 7)", "run 'mdf verify' for details"} {
 			if !strings.Contains(errD, want) {
 				t.Fatalf("deliver stderr missing %q: %q", want, errD)
+			}
+		}
+		for _, forbidden := range []string{"SENTINEL_PLAIN_LOG_9421", "R3_MARKER", filepath.ToSlash(scriptPath)} {
+			if strings.Contains(errD, forbidden) {
+				t.Fatalf("deliver stderr must not echo raw output or command %q: %q", forbidden, errD)
 			}
 		}
 		if got := countRuns() - before; got != 1 {
@@ -1296,39 +1255,29 @@ modules:
 		before = countRuns()
 		rcV, outV, errV := runCLIWithEnv(t, bin, repo, env, "verify")
 		if rcV != 1 || !strings.Contains(errV, string(verify.ErrVerifyFailed)) ||
-			!strings.Contains(outV, `"R3_MARKER"`) || !strings.Contains(outV, `"failed_step": "test"`) || !strings.Contains(outV, `"exit_code": 7`) {
+			!strings.Contains(outV, "R3_MARKER") || !strings.Contains(outV, "SENTINEL_PLAIN_LOG_9421") ||
+			!strings.Contains(outV, `"failed_step": "test"`) || !strings.Contains(outV, `"exit_code": 7`) {
 			t.Fatalf("direct verify contract regressed: rc=%d out=%q err=%q", rcV, outV, errV)
 		}
 		if got := countRuns() - before; got != 1 {
 			t.Fatalf("direct verify expected 1 run, got %d", got)
 		}
 
-		// 4) Large log (>4KiB) + secrets -> bounded stderr, tail marker kept, ZERO credentials leaked.
+		// 4) Large noisy log (>4KiB) with plain sentinel -> bounded structured stderr, zero raw output echoed.
 		writeScript(fmt.Sprintf(`echo a >> %q
 awk 'BEGIN { for (i=0; i<120; i++) printf "NOISE_%%03d_abcdefghijklmnopqrstuvwxyz0123456789\n", i }'
-echo 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecretpayload.sig99' >&2
-echo 'ghp_1234567890abcdef1234567890abcdef' >&2
-echo 'AKIAIOSFODNN7EXAMPLE' >&2
-echo 'api_key="super_secret_prod_value_999"' >&2
-echo 'https://x-access-token:ghs_secreturltoken99999@github.com/no7mks/mdf.git' >&2
-echo 'R3_SECRET_TAIL' >&2
+echo 'SENTINEL_LARGE_LOG_TAIL_7319' >&2
 exit 7
 `, filepath.ToSlash(cntFile)))
 
 		rcS, outS, errS := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h3")
 		testutil.AssertExitErrCode(t, rcS, outS, errS, 1, verify.ErrVerifyFailed)
-		if len(errS) > 1024 || !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "R3_SECRET_TAIL") {
-			t.Fatalf("bounded secret failure stderr invalid (len=%d): %q", len(errS), errS)
+		if len(errS) > 256 || !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "run 'mdf verify' for details") {
+			t.Fatalf("bounded failure stderr invalid (len=%d): %q", len(errS), errS)
 		}
-		for _, leaked := range []string{
-			"supersecretpayload",
-			"ghp_1234567890abcdef1234567890abcdef",
-			"AKIAIOSFODNN7EXAMPLE",
-			"super_secret_prod_value_999",
-			"ghs_secreturltoken99999",
-		} {
-			if strings.Contains(errS, leaked) {
-				t.Fatalf("deliver stderr leaked secret %q: %q", leaked, errS)
+		for _, forbidden := range []string{"NOISE_000", "SENTINEL_LARGE_LOG_TAIL_7319", filepath.ToSlash(scriptPath)} {
+			if strings.Contains(errS, forbidden) {
+				t.Fatalf("deliver stderr must not echo raw output or command %q: %q", forbidden, errS)
 			}
 		}
 
@@ -1348,16 +1297,17 @@ exit 7
 			t.Fatalf("item16 post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcHit, errHit, countRuns()-before)
 		}
 
-		// 6) Paired in-place recovery on deliver after new business edit -> fails with marker (1 run) -> fix -> deliver advances (1 run) -> verify hits cache (0 runs).
+		// 6) Paired in-place recovery on deliver after new business edit -> fails with structured localization (1 run) -> fix -> deliver advances (1 run) -> verify hits cache (0 runs).
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 17 }\n")
 		runGitDel(t, repo, "add", "pkg/a/a.go")
 		runGitDel(t, repo, "commit", "-m", "feat: item16 deliver recovery")
-		writeScript(fmt.Sprintf("echo a >> %q\necho R3_DELIVER_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
+		writeScript(fmt.Sprintf("echo a >> %q\necho R3_DELIVER_SENTINEL >&2\nexit 7\n", filepath.ToSlash(cntFile)))
 		before = countRuns()
 		_, err = runDeliverInProc(t, repo, false, nil)
 		testutil.AssertErrCode(t, err, verify.ErrVerifyFailed)
-		if !strings.Contains(err.Error(), "a:test (exit 7): R3_DELIVER_MARKER") || countRuns()-before != 1 {
-			t.Fatalf("deliver failure missing marker or wrong runs: err=%v runs=%d", err, countRuns()-before)
+		if !strings.Contains(err.Error(), "a:test (exit 7)") || !strings.Contains(err.Error(), "run 'mdf verify' for details") ||
+			strings.Contains(err.Error(), "R3_DELIVER_SENTINEL") || countRuns()-before != 1 {
+			t.Fatalf("deliver failure localization invalid or wrong runs: err=%v runs=%d", err, countRuns()-before)
 		}
 		writeScript(fmt.Sprintf("echo a >> %q\n", filepath.ToSlash(cntFile)))
 		before = countRuns()
@@ -1369,6 +1319,24 @@ exit 7
 		rcHit2, _, errHit2 := runCLIWithEnv(t, bin, repo, env, "verify")
 		if rcHit2 != 0 || errHit2 != "" || countRuns() != before {
 			t.Fatalf("item16 deliver post-recovery verify should hit cache: rc=%d err=%q runs=%d", rcHit2, errHit2, countRuns()-before)
+		}
+
+		// 7) Valid re-verify after base ref (v4) advances -> next is NOT falsely blocked, runs once, then verify hits cache (0 runs).
+		runGitDel(t, repo, "checkout", "v4")
+		writeFileDel(t, repo, "pkg/a/base_note.go", "package a\nvar BaseTick = 1\n")
+		runGitDel(t, repo, "add", "pkg/a/base_note.go")
+		runGitDel(t, repo, "commit", "-m", "chore: advance v4 base")
+		runGitDel(t, repo, "checkout", "feat/item16")
+		runGitDel(t, repo, "merge", "--no-ff", "v4", "-m", "merge: sync v4 base")
+		before = countRuns()
+		gotReverify, err := runDeliverInProc(t, repo, true, nil)
+		if err != nil || gotReverify.Data.Status != "advanced" || gotReverify.Data.Route.NextStage != route.StageCodeReview || countRuns()-before != 1 {
+			t.Fatalf("base-advance re-verify unexpected: %+v err=%v runs=%d", gotReverify, err, countRuns()-before)
+		}
+		before = countRuns()
+		rcHit3, _, errHit3 := runCLIWithEnv(t, bin, repo, env, "verify")
+		if rcHit3 != 0 || errHit3 != "" || countRuns() != before {
+			t.Fatalf("base-advance post-reverify should hit cache: rc=%d err=%q runs=%d", rcHit3, errHit3, countRuns()-before)
 		}
 	})
 }
