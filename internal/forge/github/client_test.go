@@ -650,7 +650,7 @@ func TestIGWorkflowDispatchCorrelation(t *testing.T) {
 				return jsonOK([]any{
 					map[string]any{
 						"id": 10, "context": "ci/custom", "state": "success", "created_at": prCreated,
-						"target_url": "https://github.com/no7mks/mdf/actions/runs/302",
+						"target_url": "https://github.com/No7Mks/MDF/actions/runs/302",
 					},
 				}), nil
 			case "/repos/no7mks/mdf/actions/runs/300":
@@ -1254,8 +1254,10 @@ func TestEdgeCasesAndProtocolGuards(t *testing.T) {
 	t.Run("details_url bad variants and completed job missing conclusion", func(t *testing.T) {
 		badURLs := []string{
 			"://bad-url",
+			"http://github.com/no7mks/mdf/actions/runs/1",
 			"https://gitlab.com/no7mks/mdf/actions/runs/1",
 			"https://github.com/other/repo/actions/runs/1",
+			"https://github.com/no7mks/mdf/actions/runs/",
 			"https://github.com/no7mks/mdf/actions/runs/notanint",
 			"https://github.com/no7mks/mdf/actions/runs/1/badseg/2",
 			"https://github.com/no7mks/mdf/actions/runs/1/job/0",
@@ -1399,6 +1401,364 @@ func TestEdgeCasesAndProtocolGuards(t *testing.T) {
 			if forge.IsTransient(err) != tc.trans {
 				t.Errorf("%q IsTransient=%v want %v", tc.stderr, forge.IsTransient(err), tc.trans)
 			}
+		}
+	})
+}
+
+func TestCrossChannelRunMetadataTransitions(t *testing.T) {
+	pr := samplePR(4, "feat/b1-live", "v4", headSHA1)
+
+	makeRunner := func(ch1Run, ch3aRun map[string]any) *fakeRunner {
+		return &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/commits/" + headSHA1 + "/statuses":
+				return jsonOK([]any{map[string]any{
+					"id": 1, "context": "ci", "state": "pending", "created_at": prCreated,
+					"target_url": "https://github.com/no7mks/mdf/actions/runs/500",
+				}}), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("head_sha") == headSHA1 {
+					return jsonOK(map[string]any{
+						"total_count":   1,
+						"workflow_runs": []any{ch1Run},
+					}), nil
+				}
+				return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/no7mks/mdf/actions/runs/500":
+				return jsonOK(ch3aRun), nil
+			}
+			return defaultEmptyRoutes(pr)(path, q)
+		}}
+	}
+
+	transientCases := []struct {
+		name string
+		ch1  map[string]any
+		ch3a map[string]any
+	}{
+		{
+			name: "same attempt waiting to queued",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "waiting", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "queued", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt queued to in_progress",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "queued", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt in_progress to completed success",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt in_progress to completed failure",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "higher attempt rerun started after failed attempt 1",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 2, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "higher attempt legitimately reaches different completed conclusion",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 2, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+	}
+
+	for _, tc := range transientCases {
+		t.Run("transient/"+tc.name, func(t *testing.T) {
+			_, err := newTestClient(t, makeRunner(tc.ch1, tc.ch3a)).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{})
+			testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+			if !forge.IsTransient(err) {
+				t.Fatalf("expected transient ERR_FORGE_UNAVAILABLE for %s, got non-transient err=%v", tc.name, err)
+			}
+		})
+	}
+
+	hardProtocolCases := []struct {
+		name string
+		ch1  map[string]any
+		ch3a map[string]any
+	}{
+		{
+			name: "same attempt mutually exclusive completed conclusions",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt terminal regression completed to in_progress",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt non-terminal regression in_progress to queued",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "queued", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "same attempt unknown non-terminal status",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "mystery_state", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "attempt rollback 2 to 1",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 2, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+		},
+		{
+			name: "identity conflict check_suite_id mismatch even on higher attempt",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 2, "head_sha": headSHA1, "check_suite_id": 9999},
+		},
+		{
+			name: "identity conflict head_sha mismatch even on monotonic status advance",
+			ch1:  map[string]any{"id": 500, "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": headSHA1, "check_suite_id": 5000},
+			ch3a: map[string]any{"id": 500, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": headSHA2, "check_suite_id": 5000},
+		},
+	}
+
+	for _, tc := range hardProtocolCases {
+		t.Run("protocol_error/"+tc.name, func(t *testing.T) {
+			_, err := newTestClient(t, makeRunner(tc.ch1, tc.ch3a)).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{})
+			testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+			if forge.IsTransient(err) {
+				t.Fatalf("expected non-transient ERR_FORGE_RESPONSE for %s, got transient err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestObservedGitHubPR114AndPR119ShapesAndDispatchScanGuard(t *testing.T) {
+	t.Run("PR #119 shape pull_request head_branch=HeadRef head_sha=HeadSHA pull_requests=[] correlated without false positive or dispatch scan", func(t *testing.T) {
+		const pr119SHA = "a752add9dd7277493aaf65cb5cb22a9085fd3d4a"
+		pr := samplePR(119, "no7mks/mdf-115-step-2b", "v4", pr119SHA)
+		dispatchScanned := false
+		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/119":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/commits/" + pr119SHA + "/check-runs":
+				return jsonOK(map[string]any{
+					"total_count": 1,
+					"check_runs": []any{map[string]any{
+						"id": 9101, "name": "test", "status": "completed", "conclusion": "success",
+						"app":         map[string]any{"slug": "github-actions"},
+						"details_url": "https://github.com/no7mks/mdf/actions/runs/51688681289/job/9101",
+						"check_suite": map[string]any{"id": 8119},
+					}},
+				}), nil
+			case "/repos/no7mks/mdf/commits/" + pr119SHA + "/statuses",
+				"/repos/no7mks/mdf/pulls/119/reviews",
+				"/repos/no7mks/mdf/issues/119/comments",
+				"/repos/no7mks/mdf/pulls/119/comments":
+				return jsonOK([]any{}), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("event") == "workflow_dispatch" {
+					dispatchScanned = true
+				}
+				if q.Get("head_sha") == pr119SHA {
+					return jsonOK(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 51688681289, "name": "CI", "path": ".github/workflows/ci.yml",
+							"event": "pull_request", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "no7mks/mdf-115-step-2b", "head_sha": pr119SHA,
+							"check_suite_id": 8119, "pull_requests": []any{},
+						}},
+					}), nil
+				}
+				if q.Get("event") == "pull_request" {
+					return jsonOK(map[string]any{
+						"total_count": 2,
+						"workflow_runs": []any{
+							map[string]any{
+								"id": 51688681289, "name": "CI", "path": ".github/workflows/ci.yml",
+								"event": "pull_request", "status": "completed", "conclusion": "success",
+								"run_attempt": 1, "head_branch": "no7mks/mdf-115-step-2b", "head_sha": pr119SHA,
+								"check_suite_id": 8119, "pull_requests": []any{},
+							},
+							// Unrelated stale SHA run with pull_requests=[] must NOT leak via Channel 2.
+							map[string]any{
+								"id": 51688680000, "name": "Old CI", "path": ".github/workflows/ci.yml",
+								"event": "pull_request", "status": "completed", "conclusion": "failure",
+								"run_attempt": 1, "head_branch": "no7mks/mdf-115-step-2b", "head_sha": headSHA2,
+								"check_suite_id": 8100, "pull_requests": []any{},
+							},
+						},
+					}), nil
+				}
+				return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/no7mks/mdf/actions/runs/51688681289":
+				return jsonOK(map[string]any{
+					"id": 51688681289, "name": "CI", "path": ".github/workflows/ci.yml",
+					"event": "pull_request", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "no7mks/mdf-115-step-2b", "head_sha": pr119SHA,
+					"check_suite_id": 8119, "pull_requests": []any{},
+				}), nil
+			case "/repos/no7mks/mdf/actions/runs/51688681289/attempts/1/jobs":
+				return jsonOK(map[string]any{
+					"total_count": 1,
+					"jobs":        []any{map[string]any{"id": 9101, "name": "test", "status": "completed", "conclusion": "success"}},
+				}), nil
+			}
+			return forge.ExecResult{ExitCode: 1, Stderr: []byte("gh: Not Found (HTTP 404)")}, nil
+		}}
+
+		snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 119, forge.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("FetchSnapshot PR #119 shape err: %v", err)
+		}
+		if dispatchScanned {
+			t.Errorf("non-IG PR #119 must not scan repo-wide workflow_dispatch history")
+		}
+		if snap.AwaitingIGDownstream {
+			t.Errorf("non-IG PR #119 must not set AwaitingIGDownstream")
+		}
+		var sawWorkflow, sawJob bool
+		for _, ch := range snap.Checks {
+			if ch.RunID == 51688680000 {
+				t.Errorf("unrelated stale SHA run leaked into Checks: %+v", ch)
+			}
+			if ch.Kind == "workflow" && ch.RunID == 51688681289 && ch.Conclusion == "success" {
+				sawWorkflow = true
+			}
+			if ch.Kind == "job" && ch.RunID == 51688681289 && ch.Name == "test" && ch.Conclusion == "success" {
+				sawJob = true
+			}
+		}
+		if !sawWorkflow || !sawJob {
+			t.Fatalf("expected PR #119 workflow+job correlated via existing channels, got %+v", snap.Checks)
+		}
+	})
+
+	t.Run("PR #114 shape pull_request_target head_branch=HeadRef head_sha=HeadSHA pull_requests=[] covers both non-IG and IG entry without miss", func(t *testing.T) {
+		const pr114SHA = "b634f5ff1ad3e58aef3fef3940876dba6bc3b65b"
+
+		for _, isIG := range []bool{false, true} {
+			name := "non_ig"
+			wfPath := ".github/workflows/auto-merge.yml"
+			if isIG {
+				name = "ig_entry"
+				wfPath = ".github/workflows/integration-gate-checks.yml"
+			}
+			t.Run(name, func(t *testing.T) {
+				pr := samplePR(114, "no7mks/mdf-104-v3-integrated", "master", pr114SHA)
+				dispatchScanned := false
+				r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+					switch path {
+					case "/repos/no7mks/mdf/pulls/114":
+						return jsonOK(pr), nil
+					case "/repos/no7mks/mdf/commits/" + pr114SHA + "/check-runs":
+						return jsonOK(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+					case "/repos/no7mks/mdf/commits/" + pr114SHA + "/statuses",
+						"/repos/no7mks/mdf/pulls/114/reviews",
+						"/repos/no7mks/mdf/issues/114/comments",
+						"/repos/no7mks/mdf/pulls/114/comments":
+						return jsonOK([]any{}), nil
+					case "/repos/no7mks/mdf/actions/runs":
+						if q.Get("head_sha") == pr114SHA {
+							// Observed PR #114 shape: pull_request_target with head_branch=HeadRef, head_sha=HeadSHA, pull_requests=[].
+							return jsonOK(map[string]any{
+								"total_count": 1,
+								"workflow_runs": []any{map[string]any{
+									"id": 51583561399, "workflow_id": 514, "name": "PRT", "path": wfPath,
+									"event": "pull_request_target", "status": "completed", "conclusion": "success",
+									"run_attempt": 1, "head_branch": "no7mks/mdf-104-v3-integrated", "head_sha": pr114SHA,
+									"created_at": "2026-12-25T00:05:00Z", "pull_requests": []any{},
+								}},
+							}), nil
+						}
+						if q.Get("event") == "pull_request_target" {
+							// Observed on GitHub for PR #114: branch=master returns total_count=0.
+							if q.Get("branch") != "master" {
+								t.Errorf("pull_request_target branch=%q, want master", q.Get("branch"))
+							}
+							return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+						}
+						if q.Get("event") == "workflow_dispatch" {
+							dispatchScanned = true
+							return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+						}
+						return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+					case "/repos/no7mks/mdf/actions/runs/51583561399/attempts/1/jobs":
+						return jsonOK(map[string]any{
+							"total_count": 1,
+							"jobs":        []any{map[string]any{"id": 1141, "name": "cond-job", "status": "completed", "conclusion": "skipped"}},
+						}), nil
+					}
+					return forge.ExecResult{ExitCode: 1, Stderr: []byte("gh: Not Found (HTTP 404)")}, nil
+				}}
+
+				snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 114, forge.SnapshotOptions{})
+				if err != nil {
+					t.Fatalf("FetchSnapshot PR #114 %s err: %v", name, err)
+				}
+				if snap.AwaitingIGDownstream != isIG {
+					t.Errorf("AwaitingIGDownstream = %v, want %v", snap.AwaitingIGDownstream, isIG)
+				}
+				if dispatchScanned != isIG {
+					t.Errorf("workflow_dispatch scanned = %v, want %v", dispatchScanned, isIG)
+				}
+				var sawExpectedSkip bool
+				for _, ch := range snap.Checks {
+					if ch.Kind == "job" && ch.RunID == 51583561399 && ch.Name == "cond-job" && ch.ExpectedSkip {
+						sawExpectedSkip = true
+					}
+				}
+				if !sawExpectedSkip {
+					t.Errorf("expected pull_request_target skipped job ExpectedSkip=true, got %+v", snap.Checks)
+				}
+			})
+		}
+	})
+
+	t.Run("merged PR skips repo-wide workflow_dispatch scan even with IG pull_request_target run", func(t *testing.T) {
+		pr := samplePR(4, "feat/merged", "v4", headSHA1)
+		pr["state"] = "closed"
+		pr["merged"] = true
+		pr["merge_commit_sha"] = mergeSHA
+		dispatchScanned := false
+		r := &fakeRunner{t: t, handler: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/no7mks/mdf/pulls/4":
+				return jsonOK(pr), nil
+			case "/repos/no7mks/mdf/commits/" + mergeSHA + "/statuses":
+				return jsonOK([]any{}), nil
+			case "/repos/no7mks/mdf/actions/runs":
+				if q.Get("event") == "workflow_dispatch" {
+					dispatchScanned = true
+				}
+				if q.Get("head_sha") == headSHA1 {
+					return jsonOK(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 900, "path": ".github/workflows/integration-gate-checks.yml",
+							"event": "pull_request_target", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_sha": headSHA1, "pull_requests": []any{},
+						}},
+					}), nil
+				}
+				return jsonOK(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/no7mks/mdf/actions/runs/900/attempts/1/jobs":
+				return jsonOK(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			}
+			return defaultEmptyRoutes(pr)(path, q)
+		}}
+
+		snap, err := newTestClient(t, r).FetchSnapshot(context.Background(), 4, forge.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("FetchSnapshot merged PR err: %v", err)
+		}
+		if dispatchScanned {
+			t.Errorf("merged PR must skip repo-wide workflow_dispatch scan")
+		}
+		if snap.AwaitingIGDownstream {
+			t.Errorf("merged PR must have AwaitingIGDownstream=false")
 		}
 	})
 }

@@ -412,15 +412,13 @@ func (c *Client) ResolvePR(ctx context.Context, branch string, number int) (forg
 }
 
 type trackedRun struct {
-	raw               ghWorkflowRun
-	jobs              []ghJob
-	jobsLoaded        bool
-	fromHeadSHA       bool
-	fromPRMatch       bool
-	fromHeadCheckURL  bool
-	fromIGTitleMatch  bool
-	fromOriginOrKnown bool
-	fromMergeCommit   bool
+	raw              ghWorkflowRun
+	jobs             []ghJob
+	jobsLoaded       bool
+	fromPRMatch      bool
+	fromHeadCheckURL bool
+	fromIGTitleMatch bool
+	fromMergeCommit  bool
 }
 
 type igEntryGroup struct {
@@ -487,8 +485,13 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		}
 		if existing, ok := runsByID[run.ID]; ok {
 			e := existing.raw
-			if e.RunAttempt != run.RunAttempt || e.Status != run.Status || e.Conclusion != run.Conclusion ||
-				e.CheckSuiteID != run.CheckSuiteID || e.HeadSHA != run.HeadSHA {
+			if e.CheckSuiteID != run.CheckSuiteID || e.HeadSHA != run.HeadSHA {
+				return errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("inconsistent workflow run %d identity across API channels", run.ID))
+			}
+			if e.RunAttempt != run.RunAttempt || e.Status != run.Status || e.Conclusion != run.Conclusion {
+				if isMonotonicRunAdvance(e, run) {
+					return forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("workflow run %d transitioned mid-poll across API channels (attempt %d:%s -> %d:%s); retrying snapshot", run.ID, e.RunAttempt, e.Status, run.RunAttempt, run.Status)))
+				}
 				return errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("inconsistent workflow run %d metadata across API channels", run.ID))
 			}
 			tag(existing)
@@ -514,7 +517,6 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 	}
 	for _, run := range headRuns {
 		if err := addRun(run, func(tr *trackedRun) {
-			tr.fromHeadSHA = true
 			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
 				tr.fromPRMatch = true
 			}
@@ -623,8 +625,7 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 		if id <= 0 {
 			continue
 		}
-		if existing, ok := runsByID[id]; ok {
-			existing.fromOriginOrKnown = true
+		if _, ok := runsByID[id]; ok {
 			continue
 		}
 		run, err := fetchSingleRun(id)
@@ -632,7 +633,6 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 			return forge.PRSnapshot{}, err
 		}
 		if err := addRun(run, func(tr *trackedRun) {
-			tr.fromOriginOrKnown = true
 			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
 				tr.fromPRMatch = true
 			}
@@ -656,24 +656,25 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, opts forge.Sna
 	igEntries := identifyIGEntries(pull, runsByID)
 	titleRe := compileIGDispatchTitleRegex(pull.Number, pull.BaseRef)
 
-	// Channel 3b: Supplementary workflow_dispatch scan (PR match + real IG default-branch dispatch title/path/time match).
-	qDispatch := url.Values{"event": {"workflow_dispatch"}}
-	if createdFilter != "" {
-		qDispatch.Set("created", createdFilter)
-	}
-	dispatchRuns, err := paginateCountWrapped[ghWorkflowRun](ctx, c, runsPath, qDispatch, "workflow_runs")
-	if err != nil {
-		return forge.PRSnapshot{}, err
-	}
-	for _, run := range dispatchRuns {
-		if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
-			if err := addRun(run, func(tr *trackedRun) { tr.fromPRMatch = true }); err != nil {
-				return forge.PRSnapshot{}, err
-			}
-			continue
+	// Channel 3b: Supplementary workflow_dispatch scan only when an unmerged PR has active IG entries,
+	// avoiding unconditional repo-wide history scans on merged or non-IG PRs.
+	if !pull.Merged && len(igEntries) > 0 {
+		qDispatch := url.Values{"event": {"workflow_dispatch"}}
+		if createdFilter != "" {
+			qDispatch.Set("created", createdFilter)
 		}
-		if !pull.Merged && len(igEntries) > 0 && len(run.PullRequests) == 0 && titleRe.MatchString(run.DisplayTitle) {
-			if matchesAnyIGEntryByPathAndTime(run, igEntries, true) {
+		dispatchRuns, err := paginateCountWrapped[ghWorkflowRun](ctx, c, runsPath, qDispatch, "workflow_runs")
+		if err != nil {
+			return forge.PRSnapshot{}, err
+		}
+		for _, run := range dispatchRuns {
+			if runMatchesPRHead(run, pull.Number, pull.HeadSHA) {
+				if err := addRun(run, func(tr *trackedRun) { tr.fromPRMatch = true }); err != nil {
+					return forge.PRSnapshot{}, err
+				}
+				continue
+			}
+			if len(run.PullRequests) == 0 && titleRe.MatchString(run.DisplayTitle) && matchesAnyIGEntryByPathAndTime(run, igEntries, true) {
 				if err := addRun(run, func(tr *trackedRun) { tr.fromIGTitleMatch = true }); err != nil {
 					return forge.PRSnapshot{}, err
 				}
@@ -873,6 +874,37 @@ func (c *Client) fetchStageAwareJobs(ctx context.Context, run ghWorkflowRun) ([]
 	return merged, nil
 }
 
+func isMonotonicRunAdvance(prev, next ghWorkflowRun) bool {
+	if next.RunAttempt > prev.RunAttempt {
+		return true
+	}
+	if next.RunAttempt < prev.RunAttempt {
+		return false
+	}
+	if prev.Status == "completed" {
+		return false
+	}
+	if next.Status == "completed" {
+		return true
+	}
+	prevRank := runStatusRank(prev.Status)
+	nextRank := runStatusRank(next.Status)
+	return prevRank > 0 && nextRank > prevRank && prev.Conclusion == "" && next.Conclusion == ""
+}
+
+func runStatusRank(status string) int {
+	switch status {
+	case "requested", "pending", "waiting":
+		return 1
+	case "queued":
+		return 2
+	case "in_progress":
+		return 3
+	default:
+		return 0
+	}
+}
+
 func runMatchesPRHead(run ghWorkflowRun, prNumber int, headSHA string) bool {
 	for _, pr := range run.PullRequests {
 		if pr.Number == prNumber && pr.Head.SHA == headSHA {
@@ -890,15 +922,15 @@ func parseActionsRunURL(rawURL string, repo forge.RepoRef) (int64, bool) {
 	if err != nil {
 		return 0, false
 	}
-	if !strings.EqualFold(u.Hostname(), repo.Host) {
+	if !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Hostname(), repo.Host) {
 		return 0, false
 	}
 	cleanPath := strings.TrimSuffix(u.Path, "/")
 	prefix := fmt.Sprintf("/%s/%s/actions/runs/", repo.Owner, repo.Name)
-	if !strings.HasPrefix(cleanPath, prefix) {
+	if len(cleanPath) <= len(prefix) || !strings.EqualFold(cleanPath[:len(prefix)], prefix) {
 		return 0, false
 	}
-	rest := strings.TrimPrefix(cleanPath, prefix)
+	rest := cleanPath[len(prefix):]
 	segs := strings.Split(rest, "/")
 	runID, err := strconv.ParseInt(segs[0], 10, 64)
 	if err != nil || runID <= 0 {

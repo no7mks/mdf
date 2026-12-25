@@ -460,6 +460,189 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, before)
 	})
 
+	t.Run("B1 mid-poll live transition and higher attempt resample cleanly to final pass or fail", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			ch1Poll1     map[string]any
+			ch3aPoll1    map[string]any
+			poll2Run     map[string]any
+			poll2Jobs    []any
+			poll2Att1Job []any
+			poll3Run     map[string]any
+			poll3Jobs    []any
+			wantStatus   string
+			wantSleeps   []time.Duration
+		}{
+			{
+				name:       "same attempt in_progress to completed success",
+				ch1Poll1:   map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				ch3aPoll1:  map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Run:   map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Jobs:  []any{map[string]any{"id": 5001, "name": "test", "status": "completed", "conclusion": "success"}},
+				wantStatus: `"status": "checks_passed"`,
+				wantSleeps: []time.Duration{15 * time.Second},
+			},
+			{
+				name:       "same attempt in_progress to completed failure",
+				ch1Poll1:   map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				ch3aPoll1:  map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Run:   map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Jobs:  []any{map[string]any{"id": 5001, "name": "test", "status": "completed", "conclusion": "failure"}},
+				wantStatus: `"status": "ci_failed"`,
+				wantSleeps: []time.Duration{15 * time.Second},
+			},
+			{
+				name:         "higher attempt 1 failure to attempt 2 completed success",
+				ch1Poll1:     map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				ch3aPoll1:    map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Run:     map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Jobs:    []any{map[string]any{"id": 5002, "name": "lint", "status": "completed", "conclusion": "success"}},
+				poll2Att1Job: []any{map[string]any{"id": 5001, "name": "lint", "status": "completed", "conclusion": "failure"}, map[string]any{"id": 5003, "name": "unit", "status": "completed", "conclusion": "success"}},
+				wantStatus:   `"status": "checks_passed"`,
+				wantSleeps:   []time.Duration{15 * time.Second},
+			},
+			{
+				name:         "higher attempt 1 failure to attempt 2 in_progress then final failure",
+				ch1Poll1:     map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				ch3aPoll1:    map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Run:     map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "in_progress", "conclusion": "", "run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll2Jobs:    []any{map[string]any{"id": 5002, "name": "lint", "status": "in_progress", "conclusion": ""}},
+				poll2Att1Job: []any{map[string]any{"id": 5001, "name": "lint", "status": "completed", "conclusion": "failure"}},
+				poll3Run:     map[string]any{"id": 500, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000},
+				poll3Jobs:    []any{map[string]any{"id": 5002, "name": "lint", "status": "completed", "conclusion": "failure"}},
+				wantStatus:   `"status": "ci_failed"`,
+				wantSleeps:   []time.Duration{15 * time.Second, 15 * time.Second},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := setupGitRepo(t)
+				chdirForTest(t, repo)
+				before := testutil.SnapshotDir(t, repo)
+
+				clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 0, 0, time.UTC)}
+				poll := 0
+				runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+					switch path {
+					case "/repos/no7mks/mdf/pulls/1":
+						poll++
+						return okJSON(prObj), nil
+					case "/repos/no7mks/mdf/commits/" + testHeadSHA1 + "/check-runs":
+						return okJSON(map[string]any{
+							"total_count": 1,
+							"check_runs": []any{map[string]any{
+								"id": 1, "name": "test", "status": "completed", "conclusion": "success",
+								"app":         map[string]any{"slug": "github-actions"},
+								"details_url": "https://github.com/no7mks/mdf/actions/runs/500/job/1",
+								"check_suite": map[string]any{"id": 5000},
+							}},
+						}), nil
+					case "/repos/no7mks/mdf/actions/runs":
+						if q.Get("head_sha") == testHeadSHA1 {
+							run := tc.ch1Poll1
+							if poll == 2 {
+								run = tc.poll2Run
+							} else if poll >= 3 && tc.poll3Run != nil {
+								run = tc.poll3Run
+							}
+							return okJSON(map[string]any{"total_count": 1, "workflow_runs": []any{run}}), nil
+						}
+						return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+					case "/repos/no7mks/mdf/actions/runs/500":
+						run := tc.ch3aPoll1
+						if poll == 2 {
+							run = tc.poll2Run
+						} else if poll >= 3 && tc.poll3Run != nil {
+							run = tc.poll3Run
+						}
+						return okJSON(run), nil
+					case "/repos/no7mks/mdf/actions/runs/500/attempts/1/jobs":
+						if tc.poll2Att1Job != nil {
+							return okJSON(map[string]any{"total_count": len(tc.poll2Att1Job), "jobs": tc.poll2Att1Job}), nil
+						}
+						return okJSON(map[string]any{"total_count": len(tc.poll2Jobs), "jobs": tc.poll2Jobs}), nil
+					case "/repos/no7mks/mdf/actions/runs/500/attempts/2/jobs":
+						jobs := tc.poll2Jobs
+						if poll >= 3 && tc.poll3Jobs != nil {
+							jobs = tc.poll3Jobs
+						}
+						return okJSON(map[string]any{"total_count": len(jobs), "jobs": jobs}), nil
+					default:
+						return okJSON([]any{}), nil
+					}
+				}}
+
+				reg := NewRegistry()
+				reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+				var stdout, stderr bytes.Buffer
+				code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+				if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), tc.wantStatus) {
+					t.Fatalf("unexpected CLI result: code=%d stdout=%q stderr=%q want=%s", code, stdout.String(), stderr.String(), tc.wantStatus)
+				}
+				if !reflect.DeepEqual(clk.sleeps, tc.wantSleeps) {
+					t.Fatalf("sleeps = %v, want %v", clk.sleeps, tc.wantSleeps)
+				}
+				testutil.AssertRepoUnchanged(t, repo, before)
+			})
+		}
+
+		t.Run("protocol conflict still aborts immediately with 0 sleeps and ERR_FORGE_RESPONSE", func(t *testing.T) {
+			repo := setupGitRepo(t)
+			chdirForTest(t, repo)
+			before := testutil.SnapshotDir(t, repo)
+
+			clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 0, 0, time.UTC)}
+			runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+				switch path {
+				case "/repos/no7mks/mdf/pulls/1":
+					return okJSON(prObj), nil
+				case "/repos/no7mks/mdf/commits/" + testHeadSHA1 + "/check-runs":
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"check_runs": []any{map[string]any{
+							"id": 1, "name": "test", "status": "completed", "conclusion": "success",
+							"app":         map[string]any{"slug": "github-actions"},
+							"details_url": "https://github.com/no7mks/mdf/actions/runs/500/job/1",
+							"check_suite": map[string]any{"id": 5000},
+						}},
+					}), nil
+				case "/repos/no7mks/mdf/actions/runs":
+					if q.Get("head_sha") == testHeadSHA1 {
+						return okJSON(map[string]any{
+							"total_count": 1,
+							"workflow_runs": []any{map[string]any{
+								"id": 500, "name": "CI", "event": "pull_request",
+								"status": "in_progress", "conclusion": "",
+								"run_attempt": 2, "head_sha": testHeadSHA1, "check_suite_id": 5000,
+							}},
+						}), nil
+					}
+					return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+				case "/repos/no7mks/mdf/actions/runs/500":
+					// Attempt rollback 2 -> 1 must remain a hard protocol error with 0 retries.
+					return okJSON(map[string]any{
+						"id": 500, "name": "CI", "event": "pull_request",
+						"status": "completed", "conclusion": "success",
+						"run_attempt": 1, "head_sha": testHeadSHA1, "check_suite_id": 5000,
+					}), nil
+				default:
+					return okJSON([]any{}), nil
+				}
+			}}
+
+			reg := NewRegistry()
+			reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+			var stdout, stderr bytes.Buffer
+			code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+			testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeResponse)
+			if len(clk.sleeps) != 0 {
+				t.Fatalf("expected 0 sleeps on attempt rollback protocol error, got %v", clk.sleeps)
+			}
+			testutil.AssertRepoUnchanged(t, repo, before)
+		})
+	})
+
 	t.Run("git runner error wraps as ERR_FORGE_UNAVAILABLE and in-process CLI branches", func(t *testing.T) {
 		repo := setupGitRepo(t)
 		chdirForTest(t, repo)
