@@ -114,8 +114,8 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 		return res, nil
 	}
 
-	// Non-force push only (never --force or --force-with-lease).
-	refspec := fmt.Sprintf("refs/heads/%s:refs/heads/%s", opts.Branch, opts.Branch)
+	// Non-force push of the exact verified commit OID (never movable refs/heads/<branch>, --force, or --force-with-lease).
+	refspec := fmt.Sprintf("%s:refs/heads/%s", opts.LocalHeadOID, opts.Branch)
 	pRes, err := runGit(ctx, opts.Exec, opts.WorkDir, false, "push", remote, refspec)
 	if err != nil {
 		return SubmitResult{}, err

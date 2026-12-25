@@ -982,3 +982,167 @@ func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestSubmitPushesExactReviewedOID(t *testing.T) {
+	setupMovedBranch := func(t *testing.T) (repo, bare, baseOID, h1, h2 string) {
+		t.Helper()
+		repo, bare = initTempRepoWithBareRemote(t)
+		baseOID = runGitPR(t, repo, "rev-parse", "HEAD")
+		runGitPR(t, repo, "checkout", "-b", "feat/x")
+		writeFilePR(t, repo, "a.go", "package a\nvar A = 1\n")
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: h1 reviewed")
+		h1 = runGitPR(t, repo, "rev-parse", "HEAD")
+		writeFilePR(t, repo, "a.go", "package a\nvar A = 2\n")
+		runGitPR(t, repo, "add", ".")
+		tree := runGitPR(t, repo, "write-tree")
+		h2 = runGitPR(t, repo, "commit-tree", tree, "-p", h1, "-m", "feat: h2 unreviewed")
+		runGitPR(t, repo, "restore", "--staged", "--worktree", ".")
+		return repo, bare, baseOID, h1, h2
+	}
+
+	readBarePull := func(t *testing.T, bare string) forge.PullRequest {
+		t.Helper()
+		sha := runGitPR(t, bare, "rev-parse", "--verify", "refs/heads/feat/x")
+		return forge.PullRequest{
+			Number: 12, State: "open", SameRepo: true,
+			HeadRef: "feat/x", BaseRef: "v4", HeadSHA: sha, Title: "feat: h1 reviewed",
+		}
+	}
+
+	t.Run("create_reuse_update_and_watch_push_exact_H1_not_moved_H2", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			seedBareBase  bool
+			openPR        bool
+			explicitTitle string
+			noWatch       bool
+			wantAction    string
+			wantCreate    int
+			wantUpdate    int
+			wantWatch     pr.WatchStatus
+		}{
+			{"move_create", false, false, "", true, "created", 1, 0, ""},
+			{"move_reuse", true, true, "", true, "reused", 0, 0, ""},
+			{"move_update", true, true, "feat: updated title", true, "updated", 0, 1, ""},
+			{"move_default_watch", false, false, "", false, "created", 1, 0, pr.StatusChecksPassed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, bare, baseOID, h1, h2 := setupMovedBranch(t)
+				if tc.seedBareBase {
+					runGitPR(t, repo, "push", "origin", baseOID+":refs/heads/feat/x")
+				}
+				cli := &fakeClient{
+					resolveFn: func(string, int) (forge.PullRequest, error) {
+						runGitPR(t, repo, "update-ref", "refs/heads/feat/x", h2, h1)
+						if tc.openPR {
+							return readBarePull(t, bare), nil
+						}
+						return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+					},
+					createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+						p := readBarePull(t, bare)
+						p.Title, p.Body = in.Title, in.Body
+						return p, nil
+					},
+					updateFn: func(num int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+						p := readBarePull(t, bare)
+						p.Number = num
+						if in.Title != nil {
+							p.Title = *in.Title
+						}
+						return p, nil
+					},
+					snapshotFn: func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+						return forge.PRSnapshot{Pull: readBarePull(t, bare)}, nil
+					},
+				}
+
+				res, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
+					WorkDir:       repo,
+					Branch:        "feat/x",
+					Base:          "v4",
+					LocalHeadOID:  h1,
+					Title:         tc.explicitTitle,
+					ExplicitTitle: tc.explicitTitle != "",
+					NoWatch:       tc.noWatch,
+				})
+				if err != nil {
+					t.Fatalf("Submit(%s) failed: %v", tc.name, err)
+				}
+				bareOID := runGitPR(t, bare, "rev-parse", "--verify", "refs/heads/feat/x")
+				localOID := runGitPR(t, repo, "rev-parse", "--verify", "refs/heads/feat/x")
+				if bareOID != h1 || localOID != h2 {
+					t.Fatalf("refs mismatch: bare=%s (want h1=%s) local=%s (want h2=%s)", bareOID, h1, localOID, h2)
+				}
+				if res.Action != tc.wantAction || res.HeadSHA != h1 || res.Pull.HeadSHA != h1 || cli.createN != tc.wantCreate || cli.updateN != tc.wantUpdate {
+					t.Fatalf("Submit(%s) = %+v createN=%d updateN=%d", tc.name, res, cli.createN, cli.updateN)
+				}
+				if tc.wantWatch != "" {
+					if res.Watch == nil || res.Watch.Status != tc.wantWatch || res.Watch.HeadSHA != h1 {
+						t.Fatalf("Watch(%s) = %+v, want %q / %s", tc.name, res.Watch, tc.wantWatch, h1)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("preserves_platform_pull_head_rework_retry_and_non_ff_paired_negative", func(t *testing.T) {
+		repo, bare, _, h1, h2 := setupMovedBranch(t)
+		// 1) Platform returns a distinct concurrent remote SHA -> Submit must not overwrite pull.HeadSHA, and Watch detects head_changed.
+		cliRemoteAdvance := &fakeClient{
+			resolveFn: func(string, int) (forge.PullRequest, error) {
+				return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+			},
+			createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+				return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h2}, nil
+			},
+			snapshotFn: func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				return forge.PRSnapshot{Pull: forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/x", BaseRef: "v4", HeadSHA: h2}}, nil
+			},
+		}
+		resAdv, err := pr.Submit(context.Background(), cliRemoteAdvance, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/x", Base: "v4", LocalHeadOID: h1,
+		})
+		if err != nil || resAdv.HeadSHA != h1 || resAdv.Pull.HeadSHA != h2 || resAdv.Watch == nil || resAdv.Watch.Status != pr.StatusHeadChanged {
+			t.Fatalf("expected preserved platform pull.HeadSHA=%s and watch=head_changed, got %+v err=%v", h2, resAdv, err)
+		}
+		if bareOID := runGitPR(t, bare, "rev-parse", "--verify", "refs/heads/feat/x"); bareOID != h1 {
+			t.Fatalf("bare should have exact pushed H1=%s, got %s", h1, bareOID)
+		}
+
+		// 2) Idempotent retry on H1 + normal rework fast-forward H1 -> H2.
+		cliOpen := &fakeClient{
+			resolveFn: func(string, int) (forge.PullRequest, error) { return readBarePull(t, bare), nil },
+		}
+		resRetry, err := pr.Submit(context.Background(), cliOpen, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/x", Base: "v4", LocalHeadOID: h1, NoWatch: true,
+		})
+		if err != nil || resRetry.Action != "reused" || resRetry.Pull.HeadSHA != h1 {
+			t.Fatalf("idempotent retry = %+v err=%v", resRetry, err)
+		}
+		runGitPR(t, repo, "update-ref", "refs/heads/feat/x", h2, h1)
+		resRework, err := pr.Submit(context.Background(), cliOpen, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/x", Base: "v4", LocalHeadOID: h2, NoWatch: true,
+		})
+		if err != nil || resRework.Action != "reused" || runGitPR(t, bare, "rev-parse", "--verify", "refs/heads/feat/x") != h2 {
+			t.Fatalf("normal rework H1->H2 = %+v err=%v", resRework, err)
+		}
+
+		// 3) #103 paired negative: pushing older H1 over remote H2 must reject non-FF with zero bare side effects, then paired H2 succeeds.
+		beforeBare := testutil.SnapshotDir(t, bare)
+		_, err = pr.Submit(context.Background(), cliOpen, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/x", Base: "v4", LocalHeadOID: h1, NoWatch: true,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, bare, beforeBare)
+
+		resRec, err := pr.Submit(context.Background(), cliOpen, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/x", Base: "v4", LocalHeadOID: h2, NoWatch: true,
+		})
+		if err != nil || resRec.Action != "reused" || resRec.HeadSHA != h2 {
+			t.Fatalf("paired recovery after non-FF = %+v err=%v", resRec, err)
+		}
+	})
+}
