@@ -127,8 +127,18 @@ func runStatus(ctx *Context, args []string) error {
 		return err
 	}
 
+	probeTarget := eff.TargetRef
+	var extraWarnings []string
+	if againstRef == "" {
+		baselineRef, usedRemote, found := gitprobe.ResolveDefaultBaselineRef(repo, eff.TargetRef, eff.Repo.MergeMode, nil)
+		probeTarget = baselineRef
+		if eff.Repo.MergeMode == "pr" && found && !usedRemote {
+			extraWarnings = append(extraWarnings, fmt.Sprintf("remote tracking ref refs/remotes/origin/%s not found; comparing against local refs/heads/%s (run 'git fetch origin %s' to sync)", eff.TargetRef, eff.TargetRef, eff.TargetRef))
+		}
+	}
+
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       eff.TargetRef,
+		TargetRef:       probeTarget,
 		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
 		HistoryPaths:    []string{".mdf/config.yaml"},
 	})
@@ -160,7 +170,7 @@ func runStatus(ctx *Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	warnings := mergeUniqueWarnings(collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted), plan.Warnings)
+	warnings := mergeUniqueWarnings(extraWarnings, collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted), plan.Warnings)
 	hint := plan.DispatchHint
 
 	env := dispatch.Envelope{
@@ -218,23 +228,11 @@ func inspectDeliveryState(commonDir, branch string) statusDeliveryState {
 }
 
 func deriveDeliverySlug(branch string) string {
-	if branch == "" {
+	key, err := store.BranchStateKey(branch)
+	if err != nil {
 		return ""
 	}
-	var b strings.Builder
-	for i := 0; i < len(branch); i++ {
-		c := branch[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
-			b.WriteByte(c)
-		} else {
-			b.WriteByte('-')
-		}
-	}
-	slug := strings.Trim(b.String(), ".-")
-	if err := store.ValidateSlug(slug); err != nil {
-		return ""
-	}
-	return slug
+	return key
 }
 
 func collectStatusWarnings(baseState gitprobe.BaseState, targetRef string, baseConfigCorrupted bool) []string {

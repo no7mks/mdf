@@ -528,12 +528,18 @@ func computeAffectedModules(
 		}
 	}
 
+	var baseMods map[string]config.ModuleConfig
+	if baseCfg != nil {
+		baseMods = baseCfg.Modules
+	}
 	checkPath := func(p string) {
 		if mod, ok := idx.SourceModule[p]; ok {
 			affected[mod] = struct{}{}
 		}
+		deepest := scope.DeepestDeclaredModulePath(p, cfg.Modules, baseMods)
+		excluded := scope.IsExcludedGeneratedPathForModule(p, deepest)
 		isBehavioralOrContract := scope.MatchesAnyPrefix(p, cfg.Contracts) ||
-			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFile(p) && !strings.HasSuffix(p, ".md"))
+			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !excluded && !factindex.IsGeneratedFilename(p) && !strings.HasSuffix(p, ".md"))
 		for name, mc := range cfg.Modules {
 			if (isBehavioralOrContract && scope.PathMatchesPrefix(p, mc.Path)) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
 				affected[name] = struct{}{}

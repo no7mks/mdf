@@ -15,17 +15,18 @@ func init() {
 		Name:    "start",
 		Group:   "dev",
 		Summary: "从基线创建独立交付分支与同级 worktree",
-		Usage:   "mdf start <branch> [--from <ref>] [--issue <ref>]",
+		Usage:   "mdf start <branch> [--from <ref>] [--target <branch>] [--issue <ref>]",
 		Run:     runStart,
 	})
 }
 
 func parseStartArgs(args []string) (worktree.StartOptions, error) {
 	var (
-		opts      worktree.StartOptions
-		seenFrom  bool
-		seenIssue bool
-		pos       []string
+		opts       worktree.StartOptions
+		seenFrom   bool
+		seenTarget bool
+		seenIssue  bool
+		pos        []string
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -46,6 +47,22 @@ func parseStartArgs(args []string) (worktree.StartOptions, error) {
 			}
 			opts.FromRef = strings.TrimPrefix(arg, "--from=")
 			seenFrom = true
+		case arg == "--target":
+			if seenTarget {
+				return opts, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --target")
+			}
+			if i+1 >= len(args) {
+				return opts, errcode.New(errcode.ErrInvalidUsage, "flag --target requires a <branch> argument")
+			}
+			i++
+			opts.TargetRef = args[i]
+			seenTarget = true
+		case strings.HasPrefix(arg, "--target="):
+			if seenTarget {
+				return opts, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --target")
+			}
+			opts.TargetRef = strings.TrimPrefix(arg, "--target=")
+			seenTarget = true
 		case arg == "--issue":
 			if seenIssue {
 				return opts, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --issue")
@@ -73,6 +90,11 @@ func parseStartArgs(args []string) (worktree.StartOptions, error) {
 	}
 	if seenFrom {
 		if err := config.ValidateTargetRef(opts.FromRef); err != nil {
+			return opts, err
+		}
+	}
+	if seenTarget {
+		if err := config.ValidateBareBranchName(opts.TargetRef); err != nil {
 			return opts, err
 		}
 	}

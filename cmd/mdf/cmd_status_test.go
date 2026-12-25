@@ -13,6 +13,7 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/testutil"
 )
 
@@ -62,11 +63,12 @@ func TestParseStatusArgsAndHelpers(t *testing.T) {
 	if got := deriveDeliverySlug(""); got != "" {
 		t.Errorf("deriveDeliverySlug('') = %q", got)
 	}
-	if got := deriveDeliverySlug("..."); got != "" {
-		t.Errorf("deriveDeliverySlug('...') = %q", got)
+	if got := deriveDeliverySlug("bad\x00branch"); got != "" {
+		t.Errorf("deriveDeliverySlug(control) = %q", got)
 	}
-	if got := deriveDeliverySlug("no7mks/mdf-115-step-1"); got != "no7mks-mdf-115-step-1" {
-		t.Errorf("deriveDeliverySlug = %q", got)
+	wantKey, _ := store.BranchStateKey("no7mks/mdf-115-step-1")
+	if got := deriveDeliverySlug("no7mks/mdf-115-step-1"); got != wantKey {
+		t.Errorf("deriveDeliverySlug = %q, want %q", got, wantKey)
 	}
 	if got := inspectDeliveryState("", "feat/a"); got.Exists {
 		t.Errorf("expected non-existent delivery state on empty commonDir")

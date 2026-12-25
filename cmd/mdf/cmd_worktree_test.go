@@ -40,10 +40,16 @@ func TestParseWorktreeCommandArgsUnit(t *testing.T) {
 	}
 
 	// to
-	if got, err := parseToArgs([]string{"deploy"}); err != nil || got != "deploy" {
-		t.Fatalf("parseToArgs(deploy) = (%q, %v)", got, err)
+	if got, err := parseToArgs([]string{"deploy"}); err != nil || got.Target != "deploy" || got.TargetRef != "" {
+		t.Fatalf("parseToArgs(deploy) = (%+v, %v)", got, err)
 	}
-	for _, bad := range [][]string{nil, {"a", "b"}, {"--bogus"}, {"-bad"}} {
+	if got, err := parseToArgs([]string{"--target", "support/1.0"}); err != nil || got.Target != "" || got.TargetRef != "support/1.0" {
+		t.Fatalf("parseToArgs(--target support/1.0) = (%+v, %v)", got, err)
+	}
+	if got, err := parseToArgs([]string{"feat/a", "--target=support/1.0"}); err != nil || got.Target != "feat/a" || got.TargetRef != "support/1.0" {
+		t.Fatalf("parseToArgs(feat/a --target=support/1.0) = (%+v, %v)", got, err)
+	}
+	for _, bad := range [][]string{nil, {"a", "b"}, {"--bogus"}, {"-bad"}, {"--target"}, {"--target="}, {"--target", "refs/heads/v4"}, {"--target", "v4", "--target", "v4"}, {"a", "b", "--target", "v4"}} {
 		_, err := parseToArgs(bad)
 		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 	}

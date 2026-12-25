@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +49,39 @@ func lockForPath(absPath string) *sync.Mutex {
 		pathLocks[clean] = mu
 	}
 	return mu
+}
+
+// BranchStateKey derives the fixed-length shared delivery state key ("-b-" + 64-char lowercase
+// sha256 hex) for a named branch. The leading '-' makes it strictly disjoint from all legacy
+// trimmed delivery slugs and readable worktree directory names.
+func BranchStateKey(branch string) (string, error) {
+	if branch == "" {
+		return "", errcode.New(errcode.ErrInvalidUsage, "branch name must not be empty")
+	}
+	for i := 0; i < len(branch); i++ {
+		if branch[i] < 0x20 || branch[i] == 0x7f {
+			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("branch name %q contains control characters", branch))
+		}
+	}
+	sum := sha256.Sum256([]byte(branch))
+	return "-b-" + hex.EncodeToString(sum[:]), nil
+}
+
+// DetachedStateKey derives the shared delivery state key ("-d-" + lowercase hex headOID)
+// for a detached HEAD commit. Empty/unborn headOID returns ERR_INVALID_USAGE so callers
+// stay memory-only without writing state files.
+func DetachedStateKey(headOID string) (string, error) {
+	if headOID == "" {
+		return "", errcode.New(errcode.ErrInvalidUsage, "detached HEAD OID must not be empty")
+	}
+	for i := 0; i < len(headOID); i++ {
+		c := headOID[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid detached HEAD OID %q", headOID))
+		}
+	}
+	return "-d-" + strings.ToLower(headOID), nil
 }
 
 // ValidateSlug verifies that slug is a safe delivery filename component ([A-Za-z0-9._-]).

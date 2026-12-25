@@ -301,10 +301,16 @@ modules:
 			t.Fatalf("P8 pr --dry-run after amend+squash must stay 100%% cached: code=%d out=%q err=%q", cP8, oP8, eP8)
 		}
 
-		// P8: Delete <slug>.json -> mdf next recomputes from B..W and advances cleanly!
+		// P8: Delete <state_key>.json (assert exists first) -> mdf next recomputes from B..W and advances cleanly!
 		rInfo, _ := gitprobe.DiscoverRepo(repo)
-		stPath, _ := store.DeliveryPath(rInfo.CommonDir, "feat-p2-cross")
-		_ = os.Remove(stPath)
+		p8Key, _ := store.BranchStateKey("feat/p2-cross")
+		stPath, _ := store.DeliveryPath(rInfo.CommonDir, p8Key)
+		if _, err := os.Stat(stPath); err != nil {
+			t.Fatalf("P8 expected state file %s to exist before wipe: %v", stPath, err)
+		}
+		if err := os.Remove(stPath); err != nil {
+			t.Fatalf("P8 remove state file: %v", err)
+		}
 		cNxt, oNxt, eNxt := runCLIWithEnv(t, bin, repo, env, "next")
 		if cNxt != 0 || eNxt != "" || !strings.Contains(oNxt, `"status": "advanced"`) {
 			t.Fatalf("P8 mdf next after cache wipe failed: code=%d out=%q err=%q", cNxt, oNxt, eNxt)
@@ -523,15 +529,15 @@ modules:
 		rInfo, _ := gitprobe.DiscoverRepo(repo)
 		_ = os.RemoveAll(filepath.Join(rInfo.CommonDir, "mdf", "deliveries"))
 
+		// Without PR provenance and with shared delivery metadata wiped, close-out MUST NOT guess
+		// provenance from sibling path or M^2: returns ERR_WORKTREE_PROTECTED, preserves assets, 0 bomb runs.
 		rc, out, errS := runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "feat/p7-wipe")
-		if rc != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"local_branch_removed": true`) {
-			t.Fatalf("P7 close-out failed: code=%d out=%q err=%q", rc, out, errS)
-		}
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrWorktreeProtected)
 		if _, err := os.Stat(bombFile); !os.IsNotExist(err) {
 			t.Fatalf("P7 bomb test_cmd MUST NOT execute on close-out!")
 		}
-		if _, err := os.Stat(st7.WorktreePath); !os.IsNotExist(err) {
-			t.Fatalf("P7 worktree should be removed")
+		if _, err := os.Stat(st7.WorktreePath); err != nil {
+			t.Fatalf("P7 worktree must be preserved when provenance is unconfirmed: %v", err)
 		}
 
 		// P7b: Start from support/1.0, Squash merge to remote support/1.0, run close-out INSIDE worktree -> preserves dir/branch/state -> run OUTSIDE!
@@ -618,9 +624,10 @@ modules:
 		if rc != 0 || errS != "" || !strings.Contains(out, `"skipped_stage": "verify"`) || !strings.Contains(out, `"next_stage": "code-review"`) {
 			t.Fatalf("P10 first sudo failed: code=%d out=%q err=%q", rc, out, errS)
 		}
-		// Verify section in <slug>.json must NOT have fake green!
+		// Verify section in <state_key>.json must NOT have fake green!
 		rInfo, _ := gitprobe.DiscoverRepo(st.WorktreePath)
-		stHandle, _ := store.Open(rInfo.CommonDir, "feat-p10-11")
+		p10Key, _ := store.BranchStateKey("feat/p10-11")
+		stHandle, _ := store.Open(rInfo.CommonDir, p10Key)
 		if _, vExists, _, _ := stHandle.ReadSection("verify"); vExists {
 			t.Fatalf("P10 !sudo must NEVER write fake green into verify section")
 		}
@@ -629,7 +636,7 @@ modules:
 		if rc != 0 || errS != "" || !strings.Contains(out, `"skipped_stage": "code-review"`) || !strings.Contains(out, `"next_stage": "fact"`) {
 			t.Fatalf("P10 second sudo failed: code=%d out=%q err=%q", rc, out, errS)
 		}
-		rs, _, _, _ := route.ReadRouteState(rInfo.CommonDir, "feat-p10-11")
+		rs, _, _, _ := route.ReadRouteState(rInfo.CommonDir, p10Key)
 		if len(rs.Skips) != 2 {
 			t.Fatalf("P10 expected 2 independent skips, got %+v", rs.Skips)
 		}

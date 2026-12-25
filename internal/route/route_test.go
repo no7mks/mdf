@@ -15,6 +15,7 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/testutil"
 )
 
@@ -313,7 +314,8 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 	}
 
 	// Skip verify -> advances to StageCodeReview.
-	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageVerify, pW.Verify.Digest, "ok", nil); err != nil {
+	brKey, _ := store.BranchStateKey("feat/branches")
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, brKey, route.StageVerify, pW.Verify.Digest, "ok", nil); err != nil {
 		t.Fatal(err)
 	}
 	pW2, err := route.Evaluate(context.Background(), inW)
@@ -322,7 +324,7 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 	}
 
 	// Skip code-review -> advances to StageFact.
-	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageCodeReview, pW2.CodeReview.Digest, "ok", nil); err != nil {
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, brKey, route.StageCodeReview, pW2.CodeReview.Digest, "ok", nil); err != nil {
 		t.Fatal(err)
 	}
 	pW3, err := route.Evaluate(context.Background(), inW)
@@ -331,7 +333,7 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 	}
 
 	// Skip fact -> all 3 W domains satisfied -> transitions to Candidate H -> final check -> StageMerge (merge_mode: local)!
-	if _, err := route.RecordSkip(inW.Repo.CommonDir, "feat-branches", route.StageFact, pW3.Fact.Digest, "ok", nil); err != nil {
+	if _, err := route.RecordSkip(inW.Repo.CommonDir, brKey, route.StageFact, pW3.Fact.Digest, "ok", nil); err != nil {
 		t.Fatal(err)
 	}
 	pH, err := route.Evaluate(context.Background(), inW)
@@ -358,14 +360,14 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pChkPre.NextStage == route.StageFact {
-		_, _ = route.RecordSkip(inChk.Repo.CommonDir, "feat-branches", route.StageFact, pChkPre.Fact.Digest, "ok", nil)
+		_, _ = route.RecordSkip(inChk.Repo.CommonDir, brKey, route.StageFact, pChkPre.Fact.Digest, "ok", nil)
 	}
 	pChkFail, err := route.Evaluate(context.Background(), inChk)
 	if err != nil || pChkFail.BlockReason != "check_failed" || pChkFail.Check.Status != route.GateBlocked {
 		t.Fatalf("expected check_failed on bad fragment, got %+v err=%v", pChkFail, err)
 	}
 	// Skip StageCheck bound to HeadOID -> passes to StageMerge!
-	if _, err := route.RecordSkip(inChk.Repo.CommonDir, "feat-branches", route.StageCheck, inChk.Probe.HeadOID, "ok", nil); err != nil {
+	if _, err := route.RecordSkip(inChk.Repo.CommonDir, brKey, route.StageCheck, inChk.Probe.HeadOID, "ok", nil); err != nil {
 		t.Fatal(err)
 	}
 	pChkSkipped, err := route.Evaluate(context.Background(), inChk)
@@ -374,7 +376,7 @@ func TestEvaluateAllBranchesAndSkipInvalidation(t *testing.T) {
 	}
 
 	// Corrupted route state file gracefully warns and ignores cache.
-	stPath := filepath.Join(inChk.Repo.CommonDir, "mdf", "deliveries", "feat-branches.json")
+	stPath := filepath.Join(inChk.Repo.CommonDir, "mdf", "deliveries", brKey+".json")
 	if err := os.WriteFile(stPath, []byte("{corrupt"), 0o644); err != nil {
 		t.Fatal(err)
 	}
