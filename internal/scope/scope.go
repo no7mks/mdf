@@ -555,7 +555,10 @@ func isExplicitModuleDocPath(p string, curCfg, baseCfg config.RepoConfig, baseVa
 	return false
 }
 
-func hasExcludedDirSegment(p string) bool {
+// IsExcludedDirSegment reports whether any directory segment of p matches an excluded
+// third-party or generated directory name (vendor, node_modules, dist, build, gen, generated).
+// The filename segment itself is never treated as a directory segment.
+func IsExcludedDirSegment(p string) bool {
 	slash := strings.LastIndexByte(p, '/')
 	if slash < 0 {
 		return false
@@ -590,8 +593,8 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
 			p == "CHANGELOG.md" || p == "changes" || strings.HasPrefix(p, "changes/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !hasExcludedDirSegment(p)) ||
-			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !hasExcludedDirSegment(p)) {
+			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) ||
+			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) {
 			paths = append(paths, p)
 		}
 	}
@@ -630,6 +633,16 @@ func matchModulesByPath(p string, mods map[string]config.ModuleConfig) []string 
 	}
 	sort.Strings(out)
 	return out
+}
+
+// MatchesAnyPrefix reports whether p matches any normalized POSIX path prefix.
+func MatchesAnyPrefix(p string, prefixes []string) bool {
+	return matchesAnyPrefix(p, prefixes)
+}
+
+// PathMatchesPrefix reports whether p equals prefix or resides under prefix/.
+func PathMatchesPrefix(p, prefix string) bool {
+	return pathMatchesPrefix(p, prefix)
 }
 
 func matchesAnyPrefix(p string, prefixes []string) bool {

@@ -5,10 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/check"
@@ -428,13 +428,257 @@ func TestCheckAllRulesAndBranchIsolation(t *testing.T) {
 	testutil.AssertErrCode(t, errNilFull, errcode.ErrInternal)
 }
 
-func runGitCheckTest(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+func TestCheckBranchCrossModuleAndNavInboundProtectsLeafDoc(t *testing.T) {
+	// B1: ModeBranch must lazily reverse-scan unparsed FactDocs ONCE across all Case-2
+	// orphan candidates so cross-module and root-navigation inbound links protect multi-page
+	// leaf docs without leaking unrelated historical debt and without per-candidate scans.
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"pay":     {Path: "pkg/pay"},
+			"billing": {Path: "pkg/billing"},
+		},
+	}
+
+	baseBlobs := map[string]string{
+		"pkg/pay/pay.go":               "package pay\n",
+		"pkg/billing/bill.go":          "package billing\n",
+		"docs/system/index.md":         "# Root Nav\nSee [oauth](pay/oauth.md).\n",
+		"docs/system/pay/overview.md":  "# Pay Overview\nTracks [pay](../../../pkg/pay/pay.go).\n",
+		"docs/system/pay/oauth.md":     "# Pay OAuth\nDesign prose without direct code link.\n",
+		"docs/system/pay/refund.md":    "# Pay Refund\nLinked from billing module.\n",
+		"docs/system/billing/overview.md": "# Billing\nCross-module: [refund](../pay/refund.md) and historical [old-dead](never-existed.go).\n",
+		"docs/system/legacy-orphan.md": "# Historical Orphan\nUnrelated historical debt.\n",
+		"README.md":                    "# Root\nSee [pay](docs/system/pay/overview.md).\n",
+	}
+	targetBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		targetBlobs[k] = v
+	}
+	targetBlobs["pkg/pay/pay.go"] = "package pay\n// modified on branch\n"
+
+	countingReader := func(blobs map[string]string) (factindex.BlobReader, map[string]int) {
+		var mu sync.Mutex
+		counts := make(map[string]int)
+		return func(p string) ([]byte, error) {
+			mu.Lock()
+			counts[p]++
+			mu.Unlock()
+			s, ok := blobs[p]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return []byte(s), nil
+		}, counts
+	}
+
+	baseTree := treeOf(baseBlobs)
+	targetTree := treeOf(targetBlobs)
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/pay-change", B: baseTree, H: targetTree, W: targetTree},
+	})
+
+	// 1) Multiple candidates (oauth.md + refund.md): protected by nav (index.md) and cross-module
+	//    (billing/overview.md) inbound links, shared in ONE scan (each unparsed FactDoc read at most once),
+	//    and ZERO historical debt leaked from billing/overview.md or legacy-orphan.md!
+	reader1, counts1 := countingReader(targetBlobs)
+	rep1, err1 := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: targetTree,
+		CheckScope: proj.Worktree.Check,
+		ReadBlob:   reader1,
+	})
+	if err1 != nil {
+		t.Fatalf("B1: ModeBranch falsely flagged protected leaf docs or leaked history: err=%v findings=%+v", err1, rep1.Findings)
+	}
+	for _, unparsed := range []string{"docs/system/index.md", "docs/system/billing/overview.md", "docs/system/legacy-orphan.md"} {
+		if counts1[unparsed] != 1 {
+			t.Errorf("B1: expected single shared lazy scan reading %q exactly once, got %d reads", unparsed, counts1[unparsed])
+		}
+	}
+	if counts1["README.md"] != 0 {
+		t.Errorf("B1: lazy inbound scan must inspect FactDocs only (not OrdinaryCheckDocs README.md), got %d reads", counts1["README.md"])
+	}
+
+	// 2) Genuine orphan leaf in affected multi-page module (even if linked only by OrdinaryCheckDoc README.md)
+	//    MUST still be reported as orphan_fact_doc, while oauth.md and refund.md stay green!
+	targetWithOrphan := make(map[string]string, len(targetBlobs)+1)
+	for k, v := range targetBlobs {
+		targetWithOrphan[k] = v
+	}
+	targetWithOrphan["docs/system/pay/stray-leaf.md"] = "# Stray Leaf\nNo FactDoc links here.\n"
+	targetWithOrphan["README.md"] = "# Root\nSee [stray](docs/system/pay/stray-leaf.md).\n"
+	treeOrph := treeOf(targetWithOrphan)
+	projOrph := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/pay-orphan", B: baseTree, H: treeOrph, W: treeOrph},
+	})
+	rep2, err2 := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: treeOrph,
+		CheckScope: projOrph.Worktree.Check,
+		ReadBlob:   memBlobs(targetWithOrphan),
+	})
+	testutil.AssertErrCode(t, err2, errcode.ErrCheckFailed)
+	if len(rep2.Findings) != 1 || rep2.Findings[0].Rule != check.RuleOrphanFactDoc || rep2.Findings[0].Path != "docs/system/pay/stray-leaf.md" {
+		t.Fatalf("B1: expected only genuine orphan docs/system/pay/stray-leaf.md, got %+v", rep2.Findings)
+	}
+
+	// 3) Zero-overhead lazy guarantee: when overview.md directly links oauth.md & refund.md,
+	//    no Case-2 candidate exists so unparsed FactDocs MUST have 0 reads!
+	targetDirect := make(map[string]string, len(targetBlobs))
+	for k, v := range targetBlobs {
+		targetDirect[k] = v
+	}
+	targetDirect["docs/system/pay/overview.md"] = "# Pay Overview\nSee [oauth](oauth.md) and [refund](refund.md).\n"
+	treeDirect := treeOf(targetDirect)
+	projDirect := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/pay-direct", B: baseTree, H: treeDirect, W: treeDirect},
+	})
+	reader3, counts3 := countingReader(targetDirect)
+	if rep3, err3 := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: treeDirect,
+		CheckScope: projDirect.Worktree.Check,
+		ReadBlob:   reader3,
+	}); err3 != nil {
+		t.Fatalf("expected 0 findings when overview links all leaves, got err=%v findings=%+v", err3, rep3.Findings)
+	}
+	for _, unparsed := range []string{"docs/system/index.md", "docs/system/billing/overview.md", "docs/system/legacy-orphan.md"} {
+		if counts3[unparsed] != 0 {
+			t.Errorf("B1: lazy guarantee violated: %q was read %d times despite 0 orphan candidates", unparsed, counts3[unparsed])
+		}
+	}
+}
+
+func TestCheckBranchZeroIndentTracksDeletionAndConfigDiffIsolation(t *testing.T) {
+	// 1) B3 + deletion scan paired controls:
+	//    - Unchanged doc with 0-indent tracks matching deleted only.go -> tracks.empty;
+	//    - Unchanged doc with 0-indent tracks matching partial.go + survivor.go -> still green;
+	//    - Unchanged doc with 0-indent tracks unrelated to deletions -> skipped (!hitDeleted).
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"auth": {Path: "pkg/auth"},
+			"core": {Path: "pkg/core"},
+			"misc": {Path: "pkg/misc"},
+		},
+	}
+	baseBlobs := map[string]string{
+		"pkg/auth/only.go":     "package auth\n",
+		"pkg/core/partial.go":  "package core\n",
+		"pkg/core/survivor.go": "package core\n",
+		"pkg/misc/untouched.go": "package misc\n",
+		"pkg/legacy/old.go":    "package legacy\n", // historical unowned source
+		"docs/system/auth.md":  "---\ntracks:\n- pkg/auth/**\n---\n# Auth\n",
+		"docs/system/core.md":  "---\ntracks:\n- pkg/core/**\n---\n# Core\n",
+		"docs/system/misc.md":  "---\ntracks:\n- pkg/misc/untouched.go\n---\n# Misc\n",
+		"README.md":            "---\ntracks:\n- pkg/misc/untouched.go\n- pkg/core/**\n---\n# Root\n",
+	}
+	targetBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		targetBlobs[k] = v
+	}
+	delete(targetBlobs, "pkg/auth/only.go")
+	delete(targetBlobs, "pkg/core/partial.go")
+	targetBlobs["pkg/newunowned/wild.go"] = "package newunowned\n"
+
+	baseTree := treeOf(baseBlobs)
+	targetTree := treeOf(targetBlobs)
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/tracks-and-unowned", B: baseTree, H: targetTree, W: targetTree},
+	})
+	rep, err := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: targetTree,
+		CheckScope: proj.Worktree.Check,
+		ReadBlob:   memBlobs(targetBlobs),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(rep.Findings, check.RuleTracksEmpty, "docs/system/auth.md") {
+		t.Errorf("B3: expected tracks.empty on docs/system/auth.md with 0-indent tracks, got %+v", rep.Findings)
+	}
+	if !hasRuleOnPath(rep.Findings, check.RuleUnownedSource, "pkg/newunowned/wild.go") {
+		t.Errorf("expected ModeBranch to catch newly added unowned_source pkg/newunowned/wild.go, got %+v", rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Path == "docs/system/core.md" || f.Path == "docs/system/misc.md" || f.Path == "README.md" {
+			t.Errorf("unexpected finding on surviving/unrelated tracks doc %q: %+v", f.Path, f)
+		}
+		if f.Path == "pkg/legacy/old.go" {
+			t.Errorf("historical unowned_source must not leak when config ownership did not change: %+v", f)
+		}
+	}
+
+	// 2) .mdf/config.yaml changed with non-nil BaseConfig:
+	//    2a) non-ownership change (trunk changed) -> historical unowned_source stays isolated.
+	cfgNonOwner := cfg
+	cfgNonOwner.Trunk = "main"
+	cfgBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		cfgBlobs[k] = v
+	}
+	cfgBlobs[".mdf/config.yaml"] = "trunk: main\n"
+	cfgTree := treeOf(cfgBlobs)
+	repNonOwner, errNonOwner := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgNonOwner,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: cfgTree,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(cfgBlobs),
+	})
+	if errNonOwner != nil {
+		t.Fatalf("non-ownership config edit must not leak historical unowned_source, got err=%v findings=%+v", errNonOwner, repNonOwner.Findings)
+	}
+
+	//    2b) module path changed in .mdf/config.yaml -> ownership changed -> scans TargetTree unowned_source.
+	cfgOwnerChanged := cfg
+	cfgOwnerChanged.Modules = map[string]config.ModuleConfig{
+		"auth": {Path: "pkg/auth-v2"},
+		"core": {Path: "pkg/core"},
+		"misc": {Path: "pkg/misc"},
+	}
+	cfgBlobs["pkg/auth-v2/a.go"] = "package authv2\n"
+	cfgTree2 := treeOf(cfgBlobs)
+	repOwner, errOwner := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgOwnerChanged,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: cfgTree2,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(cfgBlobs),
+	})
+	testutil.AssertErrCode(t, errOwner, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(repOwner.Findings, check.RuleUnownedSource, "pkg/legacy/old.go") {
+		t.Errorf("module path change must trigger TargetTree unowned_source check, got %+v", repOwner.Findings)
 	}
 }
 
@@ -540,7 +784,6 @@ func TestGitCheckCallCountConstantScale(t *testing.T) {
 			if len(dirtyCalls) != 5 {
 				t.Fatalf("nFiles=%d dirty git calls = %d, want 5: %v", nFiles, len(dirtyCalls), dirtyCalls)
 			}
-			_ = runGitCheckTest
 		})
 	}
 }

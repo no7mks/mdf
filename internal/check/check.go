@@ -460,14 +460,8 @@ func scanUnchangedDocsForDeletions(
 				// 2) Tracks newly emptied by deletions (covers both unchanged FactDocs & OrdinaryCheckDocs with explicit tracks).
 				if pm.FrontmatterErr == "" && pm.HasTracks {
 					for _, pat := range pm.Tracks {
-						hitDeleted := false
-						for _, del := range deletedPaths {
-							if ok, mErr := factindex.MatchSegmentGlob(pat, del); mErr == nil && ok {
-								hitDeleted = true
-								break
-							}
-						}
-						if !hitDeleted {
+						hitDeleted, mErr := factindex.MatchAnyPath(pat, deletedPaths)
+						if mErr != nil || !hitDeleted {
 							continue
 						}
 						matched, mErr := idx.MatchTracksPattern(pat)
@@ -523,10 +517,10 @@ func computeAffectedModules(
 		if mod, ok := idx.SourceModule[p]; ok {
 			affected[mod] = struct{}{}
 		}
-		isBehavioralOrContract := anyPrefixMatches(p, cfg.Contracts) ||
+		isBehavioralOrContract := scope.MatchesAnyPrefix(p, cfg.Contracts) ||
 			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFile(p) && !strings.HasSuffix(p, ".md"))
 		for name, mc := range cfg.Modules {
-			if (isBehavioralOrContract && pathMatchesPrefix(p, mc.Path)) || anyPrefixMatches(p, mc.ExtraInputs) || anyPrefixMatches(p, mc.Docs) {
+			if (isBehavioralOrContract && scope.PathMatchesPrefix(p, mc.Path)) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
 				affected[name] = struct{}{}
 				continue
 			}
@@ -725,28 +719,9 @@ func refExistsInTree(ref string, tree gitprobe.TreeView, dirSet map[string]struc
 	return ok
 }
 
-func pathMatchesPrefix(p, prefix string) bool {
-	if prefix == "" {
-		return false
-	}
-	if prefix == "." {
-		return true
-	}
-	return p == prefix || strings.HasPrefix(p, prefix+"/")
-}
-
-func anyPrefixMatches(p string, prefixes []string) bool {
-	for _, pref := range prefixes {
-		if pathMatchesPrefix(p, pref) {
-			return true
-		}
-	}
-	return false
-}
-
 func anyPathMatchesPrefix(paths []string, prefix string) bool {
 	for _, p := range paths {
-		if pathMatchesPrefix(p, prefix) {
+		if scope.PathMatchesPrefix(p, prefix) {
 			return true
 		}
 	}

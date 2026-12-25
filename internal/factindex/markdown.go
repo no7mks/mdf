@@ -163,45 +163,52 @@ func parseFrontmatterTracks(fmLines []string, res *ParsedMarkdown) {
 		}
 		isIndented := raw[0] == ' ' || raw[0] == '\t'
 		if !isIndented {
-			inTracks = false
-			colon := strings.IndexByte(raw, ':')
-			if colon <= 0 {
-				continue
-			}
-			key := strings.TrimSpace(raw[:colon])
-			if key != "tracks" {
-				continue
-			}
-			res.HasTracks = true
-			rest := stripYAMLInlineComment(strings.TrimSpace(raw[colon+1:]))
-			if rest == "" {
-				inTracks = true
-				continue
-			}
-			if rest == "[]" {
-				continue
-			}
-			if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
-				inner := strings.TrimSpace(rest[1 : len(rest)-1])
-				if inner == "" {
+			if !inTracks || !isYAMLSeqItem(trimmed) {
+				colon := strings.IndexByte(raw, ':')
+				isMappingKey := colon > 0 && (colon+1 == len(raw) || raw[colon+1] == ' ' || raw[colon+1] == '\t' || raw[colon+1] == '[')
+				if inTracks && !isMappingKey {
+					res.FrontmatterErr = "invalid YAML list item under frontmatter 'tracks'"
+					return
+				}
+				inTracks = false
+				if !isMappingKey {
 					continue
 				}
-				items := splitFlowList(inner)
-				for _, it := range items {
-					u := unquoteYAMLScalar(strings.TrimSpace(it))
-					if u != "" {
-						res.Tracks = append(res.Tracks, u)
-					}
+				key := strings.TrimSpace(raw[:colon])
+				if key != "tracks" {
+					continue
 				}
-				continue
+				res.HasTracks = true
+				rest := stripYAMLInlineComment(strings.TrimSpace(raw[colon+1:]))
+				if rest == "" {
+					inTracks = true
+					continue
+				}
+				if rest == "[]" {
+					continue
+				}
+				if strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]") {
+					inner := strings.TrimSpace(rest[1 : len(rest)-1])
+					if inner == "" {
+						continue
+					}
+					items := splitFlowList(inner)
+					for _, it := range items {
+						u := unquoteYAMLScalar(strings.TrimSpace(it))
+						if u != "" {
+							res.Tracks = append(res.Tracks, u)
+						}
+					}
+					continue
+				}
+				res.FrontmatterErr = "frontmatter 'tracks' must be a YAML list"
+				return
 			}
-			res.FrontmatterErr = "frontmatter 'tracks' must be a YAML list"
-			return
 		}
 		if !inTracks {
 			continue
 		}
-		if !strings.HasPrefix(trimmed, "-") {
+		if !isYAMLSeqItem(trimmed) {
 			res.FrontmatterErr = "invalid YAML list item under frontmatter 'tracks'"
 			return
 		}
@@ -213,6 +220,10 @@ func parseFrontmatterTracks(fmLines []string, res *ParsedMarkdown) {
 		}
 		res.Tracks = append(res.Tracks, u)
 	}
+}
+
+func isYAMLSeqItem(trimmed string) bool {
+	return trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")
 }
 
 func stripYAMLInlineComment(s string) string {
@@ -380,9 +391,9 @@ func githubAnchorSlug(heading string) string {
 	return slug.String()
 }
 
-func isEscaped(buf []byte, idx int) bool {
+func isEscapedAt[T ~[]byte | ~string](s T, idx int) bool {
 	bs := 0
-	for i := idx - 1; i >= 0 && buf[i] == '\\'; i-- {
+	for i := idx - 1; i >= 0 && s[i] == '\\'; i-- {
 		bs++
 	}
 	return bs%2 == 1
@@ -390,7 +401,7 @@ func isEscaped(buf []byte, idx int) bool {
 
 func maskInlineCodeSpans(buf []byte) {
 	for i := 0; i < len(buf); {
-		if buf[i] != '`' || isEscaped(buf, i) {
+		if buf[i] != '`' || isEscapedAt(buf, i) {
 			i++
 			continue
 		}
@@ -400,6 +411,17 @@ func maskInlineCodeSpans(buf []byte) {
 		}
 		closePos := -1
 		for j := i + runLen; j < len(buf); {
+			if buf[j] == '\n' {
+				k := j + 1
+				for k < len(buf) && (buf[k] == ' ' || buf[k] == '\t') {
+					k++
+				}
+				if k < len(buf) && buf[k] == '\n' {
+					break
+				}
+				j = k
+				continue
+			}
 			if buf[j] != '`' {
 				j++
 				continue
@@ -476,7 +498,7 @@ func normalizeRefLabel(s string) string {
 
 func extractLinksFromLine(docPath string, lineNo int, line string, refDefs map[string]refDef, usedRefs map[string]bool, out *[]DocLink) {
 	for i := 0; i < len(line); {
-		if line[i] != '[' || isEscapedString(line, i) {
+		if line[i] != '[' || isEscapedAt(line, i) {
 			i++
 			continue
 		}
@@ -526,18 +548,10 @@ func extractLinksFromLine(docPath string, lineNo int, line string, refDefs map[s
 	}
 }
 
-func isEscapedString(s string, idx int) bool {
-	bs := 0
-	for i := idx - 1; i >= 0 && s[i] == '\\'; i-- {
-		bs++
-	}
-	return bs%2 == 1
-}
-
 func findMatchingBracket(s string, openIdx int) int {
 	depth := 0
 	for i := openIdx; i < len(s); i++ {
-		if isEscapedString(s, i) {
+		if isEscapedAt(s, i) {
 			continue
 		}
 		switch s[i] {
@@ -581,7 +595,7 @@ func parseInlineDest(s string, openPar int) (string, int, bool) {
 	start := i
 	destEnd := -1
 	for j := i; j < len(s); j++ {
-		if isEscapedString(s, j) {
+		if isEscapedAt(s, j) {
 			continue
 		}
 		switch s[j] {
@@ -634,19 +648,6 @@ func ResolveLinkDest(docPath string, lineNo int, raw string) DocLink {
 		link.IsExternal = true
 		return link
 	}
-	if strings.HasPrefix(dest, "/") {
-		link.InvalidReason = "local absolute path is not allowed"
-		return link
-	}
-	if len(dest) >= 2 && dest[1] == ':' && ((dest[0] >= 'a' && dest[0] <= 'z') || (dest[0] >= 'A' && dest[0] <= 'Z')) {
-		link.InvalidReason = "Windows absolute path is not allowed"
-		return link
-	}
-	if strings.ContainsRune(dest, '\\') {
-		link.InvalidReason = "backslash path separator is not allowed"
-		return link
-	}
-
 	pathPart := dest
 	if hash := strings.IndexByte(pathPart, '#'); hash >= 0 {
 		link.Anchor = pathPart[hash+1:]
@@ -657,6 +658,18 @@ func ResolveLinkDest(docPath string, lineNo int, raw string) DocLink {
 	}
 	if unescaped, err := url.PathUnescape(pathPart); err == nil {
 		pathPart = unescaped
+	}
+	if strings.HasPrefix(pathPart, "/") {
+		link.InvalidReason = "local absolute path is not allowed"
+		return link
+	}
+	if len(pathPart) >= 2 && pathPart[1] == ':' && ((pathPart[0] >= 'a' && pathPart[0] <= 'z') || (pathPart[0] >= 'A' && pathPart[0] <= 'Z')) {
+		link.InvalidReason = "Windows absolute path is not allowed"
+		return link
+	}
+	if strings.ContainsRune(pathPart, '\\') {
+		link.InvalidReason = "backslash path separator is not allowed"
+		return link
 	}
 	if pathPart == "" {
 		link.IsLocalOnly = true

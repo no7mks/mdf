@@ -139,27 +139,7 @@ func IsRegularMode(mode string) bool {
 // third-party or generated directory name (vendor, node_modules, dist, build, gen, generated).
 // The filename segment itself is never treated as a directory segment.
 func IsExcludedDirSegment(p string) bool {
-	slash := strings.LastIndexByte(p, '/')
-	if slash < 0 {
-		return false
-	}
-	dir := p[:slash]
-	for len(dir) > 0 {
-		next := strings.IndexByte(dir, '/')
-		var seg string
-		if next < 0 {
-			seg = dir
-			dir = ""
-		} else {
-			seg = dir[:next]
-			dir = dir[next+1:]
-		}
-		switch seg {
-		case "vendor", "node_modules", "dist", "build", "gen", "generated":
-			return true
-		}
-	}
-	return false
+	return scope.IsExcludedDirSegment(p)
 }
 
 // IsTestFile reports whether p is a test source file or lives under a test/tests/__tests__ directory segment.
@@ -560,16 +540,7 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 		parsedList := make([]ParsedMarkdown, len(toParse))
 		errs := make([]error, len(toParse))
 
-		workers := runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
-		}
-		if workers < 1 {
-			workers = 1
-		}
-		if workers > len(toParse) {
-			workers = len(toParse)
-		}
+		workers := boundedWorkers(len(toParse))
 
 		jobs := make(chan int, len(toParse))
 		for i := range toParse {
@@ -794,6 +765,7 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 
 	// Orphan FactDoc detection (FactDocs ONLY, never OrdinaryCheckDocs, only when modules are declared).
 	if len(cfg.Modules) > 0 {
+		case2Candidates := make(map[string]struct{})
 		for _, docPath := range toParse {
 			if _, ok := idx.FactDocs[docPath]; !ok {
 				continue
@@ -818,13 +790,105 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 				}
 			}
 			if inMultiPageWithOverview && !isOverview && !hasExact && len(idx.InboundDocs[docPath]) == 0 {
-				idx.OrphanFactDocs = append(idx.OrphanFactDocs, docPath)
+				case2Candidates[docPath] = struct{}{}
 			}
+		}
+
+		// When running in subset mode (docFilter != nil), lazily scan unparsed FactDocs ONCE
+		// across all Case-2 candidates so cross-module and root-navigation inbound links protect
+		// leaf docs without per-candidate scans or leaking unrelated historical debt.
+		if docFilter != nil && len(case2Candidates) > 0 {
+			var unparsedFactDocs []string
+			for d := range idx.FactDocs {
+				if _, parsed := idx.ParsedDocs[d]; !parsed {
+					unparsedFactDocs = append(unparsedFactDocs, d)
+				}
+			}
+			if len(unparsedFactDocs) > 0 {
+				sort.Strings(unparsedFactDocs)
+				hitsPerDoc := make([][]string, len(unparsedFactDocs))
+				errs := make([]error, len(unparsedFactDocs))
+				workers := boundedWorkers(len(unparsedFactDocs))
+				jobs := make(chan int, len(unparsedFactDocs))
+				for i := range unparsedFactDocs {
+					jobs <- i
+				}
+				close(jobs)
+
+				var wg sync.WaitGroup
+				wg.Add(workers)
+				for w := 0; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						for i := range jobs {
+							otherDoc := unparsedFactDocs[i]
+							data, err := readBlob(otherDoc)
+							if err != nil {
+								errs[i] = err
+								continue
+							}
+							pm := ParseMarkdown(otherDoc, data)
+							var hits []string
+							for _, link := range pm.Links {
+								if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
+									continue
+								}
+								target := link.TargetPath
+								if target == "" || target == otherDoc {
+									continue
+								}
+								if _, isCand := case2Candidates[target]; isCand {
+									hits = append(hits, target)
+								}
+							}
+							hitsPerDoc[i] = hits
+						}
+					}()
+				}
+				wg.Wait()
+
+				for i, err := range errs {
+					if err != nil {
+						return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read markdown %q", unparsedFactDocs[i]), err)
+					}
+					otherDoc := unparsedFactDocs[i]
+					for _, target := range hitsPerDoc[i] {
+						if inboundSets[target] == nil {
+							inboundSets[target] = make(map[string]struct{})
+						}
+						inboundSets[target][otherDoc] = struct{}{}
+					}
+				}
+				for cand := range case2Candidates {
+					if len(inboundSets[cand]) > 0 {
+						idx.InboundDocs[cand] = sortedKeys(inboundSets[cand])
+						delete(case2Candidates, cand)
+					}
+				}
+			}
+		}
+
+		for cand := range case2Candidates {
+			idx.OrphanFactDocs = append(idx.OrphanFactDocs, cand)
 		}
 	}
 	sort.Strings(idx.OrphanFactDocs)
 
 	return nil
+}
+
+func boundedWorkers(n int) int {
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > n {
+		workers = n
+	}
+	return workers
 }
 
 // ResolveSourceTargets returns the target FactDocs for a behavioral source or contract path.
@@ -916,6 +980,29 @@ func MatchSegmentGlob(rawPattern, p string) (bool, error) {
 		return p == strings.Join(patSegs, "/"), nil
 	}
 	return matchSegments(patSegs, p), nil
+}
+
+// MatchAnyPath parses rawPattern once and reports whether any path in paths matches it.
+func MatchAnyPath(rawPattern string, paths []string) (bool, error) {
+	patSegs, _, hasWild, err := parseTracksPattern(rawPattern)
+	if err != nil {
+		return false, err
+	}
+	if !hasWild {
+		exact := strings.Join(patSegs, "/")
+		for _, p := range paths {
+			if p == exact {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, p := range paths {
+		if matchSegments(patSegs, p) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func parseTracksPattern(raw string) (segs []string, litDir string, hasWild bool, err error) {

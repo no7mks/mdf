@@ -445,6 +445,7 @@ func TestMarkdownAndGlobEdgeCases(t *testing.T) {
 		"## [Link Heading](https://example.com) `code`\r\n" +
 		"Escaped \\[not a link](missing.go) and [nested ![img](pkg/a/i.png)](pkg/a/x.go?v=1 \"title\").\r\n" +
 		"Angle: [ang](<pkg/a/x.go>) and parens [p](pkg/a/f(1).go) and empty [e]() and backslash [bs](pkg\\a.go).\r\n" +
+		"Encoded invalid: [enc-abs](%2Fetc%2Fpasswd) and [enc-bs](pkg%5Ca.go).\r\n" +
 		"Collapsed ref: [ref1][] and [dup](#dup-heading-1) and [missing-local](#nope) and [dir-anchor](pkg/a#sec).\r\n\r\n" +
 		"[ref1]: pkg/a/x.go\r\n" +
 		"[unused-broken]: pkg/a/missing.go\r\n"
@@ -534,11 +535,128 @@ func TestMarkdownAndGlobEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Build failed: %v", err)
 	}
-	if len(idx.DeadLinks) < 4 {
-		t.Errorf("expected >= 4 dead links from README.md edge cases, got %+v", idx.DeadLinks)
+	if len(idx.DeadLinks) < 6 {
+		t.Errorf("expected >= 6 dead links from README.md edge cases, got %+v", idx.DeadLinks)
 	}
 	if len(idx.EmptyTracks) < 2 {
 		t.Errorf("expected >= 2 empty/invalid tracks, got %+v", idx.EmptyTracks)
+	}
+}
+
+func TestMarkdownStrayBacktickDoesNotCrossBlankLine(t *testing.T) {
+	// B2: Stray backticks must NOT span across blank lines (CommonMark §6.1 block boundary)
+	// and silently swallow real broken links, while intra-paragraph multi-line inline code
+	// spans still mask fake links.
+	doc := "# Title\n\n" +
+		"Prose with a stray backtick `oops in paragraph 1.\n\n" +
+		"Paragraph 2 has a real broken link [dead](does-not-exist.md).\n\n" +
+		"Paragraph 3 has another stray backtick `end.\n\n" +
+		"Paragraph 4 opens stray `ws1.\n   \t \n" +
+		"Paragraph 5 after whitespace blank line has [dead2](missing-ws.md).\n   \t \n" +
+		"Paragraph 6 closes `ws2.\n\n" +
+		"Paragraph 7 has stray double backtick ``oops.\n\n" +
+		"Paragraph 8 has [dead3](missing-double.md) and another ``end.\n\n" +
+		"Paragraph 9 has a valid multi-line inline code `line1\n[not-a-link](ignored.md) line2` in one paragraph.\n"
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"a": {Path: "pkg/a"}},
+	}
+	tree := makeTree("pkg/a/a.go", "docs/system/a.md")
+	idx, err := factindex.Build(cfg, tree, memReader(map[string]string{
+		"docs/system/a.md": doc,
+	}))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	gotDests := make(map[string]bool, len(idx.DeadLinks))
+	for _, dl := range idx.DeadLinks {
+		gotDests[dl.Dest] = true
+	}
+	for _, want := range []string{"does-not-exist.md", "missing-ws.md", "missing-double.md"} {
+		if !gotDests[want] {
+			t.Errorf("B2: expected dead link %q to be detected, got DeadLinks=%+v", want, idx.DeadLinks)
+		}
+	}
+	if gotDests["ignored.md"] {
+		t.Errorf("intra-paragraph multi-line inline code span must mask fake link, got DeadLinks=%+v", idx.DeadLinks)
+	}
+}
+
+func TestFrontmatterZeroIndentTracksAndNegatives(t *testing.T) {
+	// B3: Valid YAML 1.2 zero-indent sequence items under 'tracks:' must be parsed,
+	// without swallowing sibling keys' zero-indent lists, and malformed items must fail.
+	doc := "---\n" +
+		"tags:\n" +
+		"- pre-ignored\n" +
+		"tracks:\n" +
+		"- pkg/auth/** # comment\n" +
+		"- \"pkg/core/a.go\"\n" +
+		"other:\n" +
+		"- post-ignored\n" +
+		"---\n" +
+		"# Auth\n"
+
+	pm := factindex.ParseMarkdown("docs/system/auth.md", []byte(doc))
+	if pm.FrontmatterErr != "" {
+		t.Fatalf("B3: unexpected FrontmatterErr for valid 0-indent tracks: %q", pm.FrontmatterErr)
+	}
+	if !pm.HasTracks || !reflect.DeepEqual(pm.Tracks, []string{"pkg/auth/**", "pkg/core/a.go"}) {
+		t.Fatalf("B3: got HasTracks=%v Tracks=%v, want [pkg/auth/** pkg/core/a.go]", pm.HasTracks, pm.Tracks)
+	}
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"auth": {Path: "pkg/auth"},
+			"core": {Path: "pkg/core"},
+		},
+	}
+	tree := makeTree("pkg/auth/login.go", "pkg/core/a.go", "docs/system/auth.md", "docs/system/core.md")
+	idx, err := factindex.Build(cfg, tree, memReader(map[string]string{
+		"docs/system/auth.md": doc,
+		"docs/system/core.md": "# Core\n",
+	}))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(idx.EmptyTracks) != 0 {
+		t.Fatalf("B3: expected 0 EmptyTracks for valid 0-indent tracks, got %+v", idx.EmptyTracks)
+	}
+	if targets := idx.ResolveSourceTargets("pkg/core/a.go"); !reflect.DeepEqual(targets, []string{"docs/system/auth.md"}) {
+		t.Errorf("B3: expected 0-indent tracks to build Layer 3 edge for pkg/core/a.go, got %v", targets)
+	}
+
+	// Negative cases (反例) for 0-indent and indented malformed YAML list items.
+	for _, tc := range []struct {
+		name string
+		fm   string
+	}{
+		{"zero-indent missing space after dash", "---\ntracks:\n-pkg/auth/**\n---\n"},
+		{"indented missing space after dash", "---\ntracks:\n  -pkg/auth/**\n---\n"},
+		{"zero-indent empty dash", "---\ntracks:\n-\n---\n"},
+		{"zero-indent empty dash with comment", "---\ntracks:\n-   # comment\n---\n"},
+		{"zero-indent bare scalar under tracks", "---\ntracks:\npkg/auth/**\n---\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := factindex.ParseMarkdown("docs/system/auth.md", []byte(tc.fm))
+			if got.FrontmatterErr == "" {
+				t.Errorf("expected FrontmatterErr for %s (%q), got HasTracks=%v Tracks=%v", tc.name, tc.fm, got.HasTracks, got.Tracks)
+			}
+		})
+	}
+
+	// Empty 0-indent tracks immediately followed by next key -> HasTracks=true, Tracks empty -> tracks.empty.
+	emptyThenKey := factindex.ParseMarkdown("docs/system/auth.md", []byte("---\ntracks:\nother: val\n---\n"))
+	if emptyThenKey.FrontmatterErr != "" || !emptyThenKey.HasTracks || len(emptyThenKey.Tracks) != 0 {
+		t.Errorf("expected empty tracks when followed immediately by next key, got %+v", emptyThenKey)
 	}
 }
 
