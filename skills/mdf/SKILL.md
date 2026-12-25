@@ -77,11 +77,11 @@ disable-model-invocation: true
 
 ### 3.2 增量对抗代码审查（code-review / cr）
 
-- **状态**：预留子槽位（由 Step 3A 填充）。
-- **规划职责**：只读快照打包、均衡分组、4 态 Finding 裁定与增量补审。
-- **并行锚点**：独立于 `3.1` 与 `3.3` 子槽位维护。
-- **阻断口径**：仅 `open` 且（`P0`/`P1` 或显式 `must_fix`）阻断。
-- **只读承诺**：`--against --read-only` 零本地状态副作用。
+- **命令入口**：`$mdf cr`（同义 `$mdf code-review`）支持 `[--against <ref>] [--read-only] [--output <path>] [--candidate <worktree|head>] [--reviewers <n>] [--model <hint>] [--full] [<path>...]`，以及结果落账 `$mdf cr --record <file|->` 与只读门禁核验 `$mdf cr --check`。
+- **增量正交与自动摘要回传**：打包自动输出确定性 `code_digest`（绑定 `P_our` 双端 blob、相关上游 `BaseContracts` 与候选生效 `review_rules`，严格隔离 `H` 与 `W`）供 `--record` 原样回传（不手抄、零回执锁）；纯普通文档/通用 `AGENTS.md`/薄入口变更无阻断项时 `0ms` 直通；`--ours` 冲突改 `base_blob`、改 `review_rules` 或上游依赖契约变更精准触发受影响子集补审，工作区漂移时 `--record` 不写假绿灯、直接返回最新未审差集无缝续办。
+- **纯只读分组与取证纪律**：大 diff 按模块拓扑与可用 reviewer 数输出只读均衡分组、超大单文件 `hunk_index`、静态 `contract_edges` 与客观遥测；独立 Reviewer 严格只读工作树（禁写文件、禁跑测试），按文件合并相邻行区间取证，宿主无独立 subagent 时如实披露单人审查。
+- **4 态 Finding 收敛门禁**：Finding 取 `open | resolved | deferred | disproved` × `P0..P3`（可选 `must_fix: true`）；**唯一阻断条件为 `open` 且（`P0`/`P1` 或显式 `must_fix`）**（子模块脏态亦不放行绿灯）；增量复审自动附 `deferred/disproved` 一行摘要，无新事实反证禁止重复立案阻断。
+- **只读承诺**：`--against <ref> --read-only [--output <external-path>]` 除指定仓外输出文件外，对工作树、`.git/**`、`<slug>.json` 与 `cr-snapshot/` 保证 100% 零写入副作用。
 
 <!-- SLOT:3.2:END -->
 

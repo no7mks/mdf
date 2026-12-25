@@ -82,14 +82,17 @@ func makeRepoDirty(t *testing.T, repo string) {
 }
 
 func TestGitUnknownCommandPairedNegative(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 
 	for _, dirty := range []bool{false, true} {
+		dirty := dirty
 		name := "clean_repo"
 		if dirty {
 			name = "dirty_repo"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			repo := testutil.InitTempGitRepo(t)
 			if dirty {
 				makeRepoDirty(t, repo)
@@ -112,6 +115,7 @@ func TestGitUnknownCommandPairedNegative(t *testing.T) {
 }
 
 func TestGitInvalidFlagPairedNegative(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	repo := testutil.InitTempGitRepo(t)
 	before := testutil.SnapshotDir(t, repo)
@@ -130,6 +134,7 @@ func TestGitInvalidFlagPairedNegative(t *testing.T) {
 }
 
 func TestGitHelpUsagePairedNegative(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	repo := testutil.InitTempGitRepo(t)
 	before := testutil.SnapshotDir(t, repo)
@@ -150,6 +155,7 @@ func TestGitHelpUsagePairedNegative(t *testing.T) {
 }
 
 func TestGitMaliciousArgsPairedNegative(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	repo := testutil.InitTempGitRepo(t)
 	before := testutil.SnapshotDir(t, repo)
@@ -196,10 +202,12 @@ func runGitE2E(t *testing.T, dir string, args ...string) {
 }
 
 func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 
 	// N-S1: Non-git directory -> ERR_NOT_GIT_REPO exit 1 + zero writes -> git init -> recovery succeeds (unborn).
 	t.Run("N-S1 non-git dir recovers after git init", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		before := testutil.SnapshotDir(t, dir)
 		code, stdout, stderr := runCLI(t, bin, dir, "status")
@@ -215,6 +223,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-S2: Invalid CLI args -> ERR_INVALID_USAGE exit 2 + zero writes -> recovery succeeds.
 	t.Run("N-S2 invalid status args recover", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		before := testutil.SnapshotDir(t, repo)
 		for _, args := range [][]string{{"status", "--bogus"}, {"status", "--against", "-inject"}, {"status", "extra"}} {
@@ -231,6 +240,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-S3: Repo/User config errors -> ERR_CONFIG_INVALID exit 1 + zero writes -> fix -> recovery succeeds.
 	t.Run("N-S3 invalid repo and user config recover", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -267,6 +277,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-S4: Symmetric pin mismatch -> ERR_PIN_MISMATCH exit 1 + zero writes -> fix -> recovery succeeds.
 	t.Run("N-S4 pin mismatch recovers", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		cfgPath := filepath.Join(repo, ".mdf", "config.yaml")
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
@@ -292,6 +303,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-S5: Merge conflict -> ERR_MERGE_CONFLICT exit 1 + zero writes -> resolve -> recovery succeeds.
 	t.Run("N-S5 merge conflict recovers", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "branch", "-M", "v4")
 		runGitE2E(t, repo, "checkout", "-b", "feat/conf")
@@ -324,6 +336,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// N-S6: Shallow history missing merge-base -> ERR_SHALLOW_HISTORY exit 1 + zero writes -> unshallow -> recovery succeeds.
 	t.Run("N-S6 shallow clone recovers after unshallow", func(t *testing.T) {
+		t.Parallel()
 		origin := testutil.InitTempGitRepo(t)
 		runGitE2E(t, origin, "branch", "-M", "v4")
 		runGitE2E(t, origin, "checkout", "-b", "feat")
@@ -359,6 +372,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 	// Subprocess git call count verification via isolated PATH shim (clean == 4 <= 5).
 	t.Run("subprocess git call budget via PATH shim", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		runGitE2E(t, repo, "branch", "-M", "v4")
 		if err := os.MkdirAll(filepath.Join(repo, ".mdf"), 0o755); err != nil {

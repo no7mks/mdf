@@ -231,6 +231,7 @@ func TestRunVerifyInProcessPaths(t *testing.T) {
 }
 
 func TestGitVerifyPairedNegatives103(t *testing.T) {
+	t.Parallel()
 	bin := getSharedVerifyBin(t)
 
 	initBase := func(t *testing.T) string {
@@ -247,6 +248,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	}
 
 	t.Run("N-V1 invalid CLI flags on dirty repo + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		makeRepoDirty(t, dir)
 		before := testutil.SnapshotDir(t, dir)
@@ -278,6 +280,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V2 unknown --module (regular & rerun-failed) + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		zeroXML := filepath.Join(t.TempDir(), "zero.xml")
 		_ = os.WriteFile(zeroXML, []byte(`<testsuite name="pkg/a" tests="1" failures="0" errors="0"/>`), 0o644)
@@ -296,6 +299,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V3 missing/corrupted/unmapped rerun sources + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		before := testutil.SnapshotDir(t, dir)
 
@@ -332,6 +336,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V4 non-git directory + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := t.TempDir()
 		before := testutil.SnapshotDir(t, dir)
 		rc, out, errS := runCLI(t, bin, dir, "verify")
@@ -346,6 +351,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V5 invalid repo/user config + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		writeRelFile(t, dir, ".mdf/config.yaml", "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    coverage_min: 120\n")
 		before := testutil.SnapshotDir(t, dir)
@@ -370,6 +376,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V6 symmetric pin mismatch + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		writeRelFile(t, dir, ".mdf/config.yaml", "mdf_version: v4.0.0\ntrunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n")
 		before := testutil.SnapshotDir(t, dir)
@@ -385,6 +392,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V7 unresolved merge conflict + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		writeRelFile(t, dir, "pkg/a/a.go", "package a // branch\n")
 		runGitStatusTest(t, dir, "add", "pkg/a/a.go")
@@ -412,6 +420,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V8 shallow clone missing merge-base + recovery", func(t *testing.T) {
+		t.Parallel()
 		origin := initBase(t)
 		runGitStatusTest(t, origin, "checkout", "v4")
 		writeRelFile(t, origin, "pkg/a/a.go", "package a // v2\n")
@@ -443,6 +452,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 	})
 
 	t.Run("N-V9 store blocked by regular file -> ERR_INTERNAL with empty stdout + recovery", func(t *testing.T) {
+		t.Parallel()
 		dir := initBase(t)
 		writeRelFile(t, dir, "pkg/a/a.go", "package a // edit\n")
 		blocker := filepath.Join(dir, ".git", "mdf")
@@ -473,6 +483,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 }
 
 func TestGitVerifyRerunFailedSubtestAndNoSpoof(t *testing.T) {
+	t.Parallel()
 	bin := getSharedVerifyBin(t)
 	dir := testutil.InitTempGitRepo(t)
 	runGitStatusTest(t, dir, "branch", "-M", "v4")
