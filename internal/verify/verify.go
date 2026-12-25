@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -203,7 +204,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		}
 		return res, nil
 	}
-	coveredBy, uncovered := classifyTargetCoverage(targets, rc.candCfg.Modules, opts.CoverageMin, opts.HasCoverageMin)
+	coveredBy, uncovered := classifyTargetCoverage(opts, rc, targets)
 	uncoveredSet := make(map[string]struct{}, len(uncovered))
 	for _, name := range uncovered {
 		uncoveredSet[name] = struct{}{}
@@ -536,13 +537,15 @@ func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
 }
 
 func classifyTargetCoverage(
+	opts Options,
+	rc resolvedContext,
 	targets []string,
-	mods map[string]config.ModuleConfig,
-	cliCovMin float64,
-	hasCLICovMin bool,
 ) (coveredBy map[string][]string, uncovered []string) {
+	mods := rc.candCfg.Modules
+	targetSet := make(map[string]struct{}, len(targets))
 	var runnable []string
 	for _, name := range targets {
+		targetSet[name] = struct{}{}
 		if moduleHasRunnableCommands(mods[name]) {
 			runnable = append(runnable, name)
 		}
@@ -556,13 +559,24 @@ func classifyTargetCoverage(
 		}
 		fwd[r] = set
 	}
+	var (
+		diffsLoaded bool
+		diffs       []gitprobe.TreeDiff
+	)
+	loadDiffs := func() []gitprobe.TreeDiff {
+		if !diffsLoaded {
+			diffs = gitprobe.DiffTree(opts.Probe.B, rc.candTree)
+			diffsLoaded = true
+		}
+		return diffs
+	}
 	coveredBy = make(map[string][]string)
 	for _, name := range targets {
 		mod := mods[name]
 		if moduleHasRunnableCommands(mod) {
 			continue
 		}
-		if effectiveCoverageMin(mod.CoverageMin, cliCovMin, hasCLICovMin) > 0 {
+		if effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin) > 0 {
 			uncovered = append(uncovered, name)
 			continue
 		}
@@ -577,6 +591,9 @@ func classifyTargetCoverage(
 				coverers = append(coverers, r)
 			}
 		}
+		if len(coverers) == 0 && !opts.Full && len(opts.Modules) == 0 && !rc.candScope.ConservativeAll {
+			coverers = passiveContainerCoverers(name, mod, rc, runnable, targetSet, loadDiffs())
+		}
 		if len(coverers) > 0 {
 			coveredBy[name] = coverers
 		} else {
@@ -584,6 +601,67 @@ func classifyTargetCoverage(
 		}
 	}
 	return coveredBy, uncovered
+}
+
+// passiveContainerCoverers returns sorted runnable sub-modules when a command-less parent module
+// (e.g. catch-all root path ".") was triggered exclusively by changed files already owned by
+// runnable modules in targets, with no own config change or depends_on trigger.
+func passiveContainerCoverers(
+	name string,
+	mod config.ModuleConfig,
+	rc resolvedContext,
+	runnable []string,
+	targetSet map[string]struct{},
+	diffs []gitprobe.TreeDiff,
+) []string {
+	if !rc.baseValid {
+		return nil
+	}
+	baseMod, existed := rc.baseCfg.Modules[name]
+	if !existed || !reflect.DeepEqual(baseMod, mod) {
+		return nil
+	}
+	for _, dep := range mod.DependsOn {
+		if _, inT := targetSet[dep]; inT {
+			return nil
+		}
+	}
+	mods := rc.candCfg.Modules
+	coverSet := make(map[string]struct{})
+	matchedAny := false
+	for _, d := range diffs {
+		if d.Path == ".mdf/config.yaml" {
+			continue
+		}
+		isExtra := scope.MatchesAnyPrefix(d.Path, mod.ExtraInputs)
+		isContract := scope.MatchesAnyPrefix(d.Path, rc.candCfg.Contracts) ||
+			(rc.baseValid && scope.MatchesAnyPrefix(d.Path, rc.baseCfg.Contracts))
+		triggersMod := isExtra || (pathMatchesPrefix(d.Path, mod.Path) && (isContract || !scope.IsHardIsolated(d.Path, false)))
+		if !triggersMod {
+			continue
+		}
+		matchedAny = true
+		pathCovered := false
+		for _, r := range runnable {
+			rm := mods[r]
+			if pathMatchesPrefix(d.Path, rm.Path) || scope.MatchesAnyPrefix(d.Path, rm.ExtraInputs) {
+				coverSet[r] = struct{}{}
+				pathCovered = true
+			}
+		}
+		if !pathCovered {
+			return nil
+		}
+	}
+	if !matchedAny || len(coverSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(coverSet))
+	for r := range coverSet {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func noRunnableVerifyMessage(targets []string) string {
@@ -653,7 +731,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
 
-	coveredBy, uncovered := classifyTargetCoverage(targets, rc.candCfg.Modules, opts.CoverageMin, opts.HasCoverageMin)
+	coveredBy, uncovered := classifyTargetCoverage(opts, rc, targets)
 	uncoveredSet := make(map[string]struct{}, len(uncovered))
 	for _, name := range uncovered {
 		uncoveredSet[name] = struct{}{}

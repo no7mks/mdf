@@ -1654,7 +1654,8 @@ func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
 		}
 	})
 
-	// 2. Wrong dependency direction (B depends_on A), coverage_min non-waiver, extra_inputs non-waiver.
+	// 2. Wrong dependency direction (B depends_on A), coverage_min non-waiver, extra_inputs non-waiver,
+	//    and passive container parent (catch-all root path='.' without commands) positive vs negative boundary.
 	t.Run("non_covering_boundaries", func(t *testing.T) {
 		mods := map[string]config.ModuleConfig{
 			"a":    {Path: "pkg/a", TestCmd: "echo a"},
@@ -1666,28 +1667,65 @@ func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
 			"cov":  {Path: "pkg/cov", CoverageMin: 80},
 			"root": {Path: ".", TestCmd: "echo root"},
 		}
+		rcBase := resolvedContext{candCfg: config.RepoConfig{Modules: mods}}
 		// B depends_on A -> A does NOT cover B!
-		cov1, uncov1 := classifyTargetCoverage([]string{"a", "b"}, mods, 0, false)
+		cov1, uncov1 := classifyTargetCoverage(Options{}, rcBase, []string{"a", "b"})
 		if len(cov1) != 0 || strings.Join(uncov1, ",") != "b" {
 			t.Fatalf("B depends_on A must remain uncovered: cov=%v uncov=%v", cov1, uncov1)
 		}
 		// C depends_on D with matching ExtraInputs -> C covers D; C2 without E's ExtraInputs -> E uncovered; root path="." covers D's ExtraInputs.
-		cov2, uncov2 := classifyTargetCoverage([]string{"c", "c2", "d", "e"}, mods, 0, false)
+		cov2, uncov2 := classifyTargetCoverage(Options{}, rcBase, []string{"c", "c2", "d", "e"})
 		if strings.Join(cov2["d"], ",") != "c" || strings.Join(uncov2, ",") != "e" {
 			t.Fatalf("extra_inputs boundary unexpected: cov=%v uncov=%v", cov2, uncov2)
 		}
-		covRootExtra, uncovRootExtra := classifyTargetCoverage([]string{"d", "root"}, mods, 0, false)
+		covRootExtra, uncovRootExtra := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root"})
 		if strings.Join(covRootExtra["d"], ",") != "root" || len(uncovRootExtra) != 0 {
 			t.Fatalf("root path='.' must cover module with extra_inputs: cov=%v uncov=%v", covRootExtra, uncovRootExtra)
 		}
 		// Positive coverage_min on cov or CLI --coverage-min > 0 must NOT be waived by root.
-		cov3, uncov3 := classifyTargetCoverage([]string{"cov", "root"}, mods, 0, false)
+		cov3, uncov3 := classifyTargetCoverage(Options{}, rcBase, []string{"cov", "root"})
 		if len(cov3) != 0 || strings.Join(uncov3, ",") != "cov" {
 			t.Fatalf("coverage_min > 0 must not be waived: cov=%v uncov=%v", cov3, uncov3)
 		}
-		cov4, uncov4 := classifyTargetCoverage([]string{"b", "root"}, mods, 50, true)
+		cov4, uncov4 := classifyTargetCoverage(Options{CoverageMin: 50, HasCoverageMin: true}, rcBase, []string{"b", "root"})
 		if len(cov4) != 0 || strings.Join(uncov4, ",") != "b" {
 			t.Fatalf("CLI --coverage-min > 0 must not be waived: cov=%v uncov=%v", cov4, uncov4)
+		}
+
+		// Passive catch-all root (path='.', no cmd) + runnable sub-module api (path='pkg/api'):
+		//   - Editing only pkg/api/a.go (+ isolated docs) -> root is passively covered by api (no fake cache).
+		//   - Editing root-only cmd/tool.go alongside pkg/api/a.go -> root is UNCOVERED and fails ERR_VERIFY_FAILED!
+		repo := makeFakeRepo(t)
+		parentCfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"root": {Path: "."},
+				"api":  {Path: "pkg/api", TestCmd: "echo api"},
+			},
+		}
+		bP := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a0"},
+		}
+		wSubOnly := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a1"},
+			"docs/guide.md":    {Mode: "100644", OID: "d1"},
+		}
+		wRootOwn := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a1"},
+			"cmd/tool.go":      {Mode: "100644", OID: "t1"},
+		}
+		effP := config.EffectiveConfig{Repo: parentCfg, TargetRef: "v4"}
+		repSub, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: effP, Probe: makeProbe(repo, "feat/sub", bP, wSubOnly, wSubOnly, nil), Runner: &mockRunner{}})
+		if err != nil || !repSub.OK || repSub.DispatchedCommands != 1 || byName(repSub.Modules)["root"].Status != "covered" || byName(repSub.Modules)["root"].Reason != "covered_by:api" {
+			t.Fatalf("passive container root with only sub-module diff failed: err=%v rep=%+v", err, repSub)
+		}
+		repRootOwn, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: effP, Probe: makeProbe(repo, "feat/rootown", bP, wRootOwn, wRootOwn, nil), Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repRootOwn.Reason != "no_runnable_verify_commands" || !strings.Contains(err.Error(), "modules: root") {
+			t.Fatalf("root-owned non-sub-module diff must fail uncovered root: err=%v rep=%+v", err, repRootOwn)
 		}
 	})
 
