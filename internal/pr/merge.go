@@ -3,9 +3,11 @@ package pr
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -100,10 +102,17 @@ func defaultExec(e forge.ExecRunner) forge.ExecRunner {
 }
 
 func runGit(ctx context.Context, exec forge.ExecRunner, dir string, localMode bool, args ...string) (forge.ExecResult, error) {
+	return runGitEnv(ctx, exec, dir, localMode, nil, args...)
+}
+
+func runGitEnv(ctx context.Context, exec forge.ExecRunner, dir string, localMode bool, extraEnv []string, args ...string) (forge.ExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	res, err := defaultExec(exec).Run(ctx, dir, []string{"GIT_TERMINAL_PROMPT=0"}, nil, "git", args...)
+	env := make([]string, 0, 1+len(extraEnv))
+	env = append(env, "GIT_TERMINAL_PROMPT=0")
+	env = append(env, extraEnv...)
+	res, err := defaultExec(exec).Run(ctx, dir, env, nil, "git", args...)
 	if err != nil {
 		if localMode {
 			if code, ok := errcode.CodeOf(err); ok && code == errcode.ErrForgeUnavailable {
@@ -436,7 +445,11 @@ func mergeLocal(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	var mergeSHA string
 	if found {
 		// Verify target worktree has no ongoing git op and no tracked/unmerged dirty changes.
-		if err := ensureTargetWorktreeClean(ctx, opts.Exec, wtPath); err != nil {
+		targetGitDir, targetCommonDir, err := ensureTargetWorktreeClean(ctx, opts.Exec, wtPath)
+		if err != nil {
+			return MergeResult{}, err
+		}
+		if err := preflightMergeLocalOverwrite(ctx, opts.Exec, wtPath, targetCommonDir, opts.LocalHeadOID); err != nil {
 			return MergeResult{}, err
 		}
 		mRes, err := runGit(ctx, opts.Exec, wtPath, true, "merge", "--no-ff", "-m", msg, "--", opts.LocalHeadOID)
@@ -444,12 +457,7 @@ func mergeLocal(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 			return MergeResult{}, err
 		}
 		if mRes.ExitCode != 0 {
-			_, _ = runGit(ctx, opts.Exec, wtPath, true, "merge", "--abort")
-			combined := strings.ToLower(string(mRes.Stdout) + " " + string(mRes.Stderr))
-			if strings.Contains(combined, "conflict") || strings.Contains(combined, "automatic merge failed") {
-				return MergeResult{}, errcode.New(errcode.ErrMergeConflict, fmt.Sprintf("merge conflict merging %s into %s; target worktree aborted cleanly", opts.Branch, opts.TargetRef))
-			}
-			return MergeResult{}, errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge --no-ff failed: %s", strings.TrimSpace(string(mRes.Stderr))))
+			return MergeResult{}, handleMergeLocalFailure(ctx, opts.Exec, wtPath, targetGitDir, opts, mRes)
 		}
 		hRes, err := runGit(ctx, opts.Exec, wtPath, true, "--no-optional-locks", "rev-parse", "--verify", "HEAD")
 		if err != nil {
@@ -671,31 +679,257 @@ var targetOngoingOps = []string{
 	"MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "sequencer",
 }
 
-func ensureTargetWorktreeClean(ctx context.Context, exec forge.ExecRunner, wtPath string) error {
-	gdRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "rev-parse", "--git-dir")
+func ensureTargetWorktreeClean(ctx context.Context, exec forge.ExecRunner, wtPath string) (string, string, error) {
+	gdRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "rev-parse", "--git-dir", "--git-common-dir")
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	if gdRes.ExitCode == 0 {
-		gitDir := strings.TrimSpace(string(gdRes.Stdout))
-		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(wtPath, gitDir)
-		}
-		for _, op := range targetOngoingOps {
-			if _, statErr := os.Lstat(filepath.Join(gitDir, op)); statErr == nil {
-				return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has ongoing git operation (%s)", wtPath, op))
-			}
+	lines := strings.Split(strings.TrimSpace(string(gdRes.Stdout)), "\n")
+	if gdRes.ExitCode != 0 || len(lines) < 2 {
+		return "", "", errcode.New(errcode.ErrInternal, fmt.Sprintf("git rev-parse in target worktree failed: %s", strings.TrimSpace(string(gdRes.Stderr))))
+	}
+	gitDir := strings.TrimSpace(lines[0])
+	commonDir := strings.TrimSpace(lines[1])
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(wtPath, gitDir)
+	}
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(wtPath, commonDir)
+	}
+	for _, op := range targetOngoingOps {
+		if _, statErr := os.Lstat(filepath.Join(gitDir, op)); statErr == nil {
+			return "", "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has ongoing git operation (%s)", wtPath, op))
 		}
 	}
 	stRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=no")
 	if err != nil {
-		return err
+		return "", "", err
 	}
 	if stRes.ExitCode != 0 {
-		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git status in target worktree failed: %s", strings.TrimSpace(string(stRes.Stderr))))
+		return "", "", errcode.New(errcode.ErrInternal, fmt.Sprintf("git status in target worktree failed: %s", strings.TrimSpace(string(stRes.Stderr))))
 	}
 	if len(bytes.Trim(stRes.Stdout, "\x00")) > 0 {
-		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has uncommitted tracked changes", wtPath))
+		return "", "", errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has uncommitted tracked changes", wtPath))
+	}
+	return gitDir, commonDir, nil
+}
+
+// preflightMergeLocalOverwrite uses Git's native `merge-tree --write-tree` with an ephemeral
+// GIT_OBJECT_DIRECTORY (zero .git/** writes) to identify every path `git merge --no-ff` would
+// materialize into wtPath, then rejects if any collides with an untracked or gitignored path.
+func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wtPath, commonDir, localHeadOID string) error {
+	tmpObjDir, err := os.MkdirTemp("", "mdf-merge-tree-*")
+	if err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "create temporary object directory for merge preflight", err)
+	}
+	defer os.RemoveAll(tmpObjDir)
+
+	realObjDir := os.Getenv("GIT_OBJECT_DIRECTORY")
+	if realObjDir == "" {
+		realObjDir = filepath.Join(commonDir, "objects")
+	}
+	altDirs := quoteGitAltObjDir(realObjDir)
+	if existingAlt := os.Getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES"); existingAlt != "" {
+		altDirs = altDirs + string(os.PathListSeparator) + existingAlt
+	}
+	mtEnv := []string{
+		"GIT_OBJECT_DIRECTORY=" + tmpObjDir,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + altDirs,
+	}
+
+	mtRes, err := runGitEnv(ctx, exec, wtPath, true, mtEnv, "--no-optional-locks", "merge-tree", "--write-tree", "-z", "--no-messages", "HEAD", localHeadOID)
+	if err != nil {
+		return err
+	}
+	if mtRes.ExitCode != 0 && mtRes.ExitCode != 1 {
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge-tree preflight failed (exit %d): %s", mtRes.ExitCode, strings.TrimSpace(string(mtRes.Stderr))))
+	}
+
+	mergedTree, conflictPaths := parseMergeTreeOutput(mtRes.Stdout)
+	if !forge.IsValidSHA40(mergedTree) {
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge-tree returned invalid tree OID %q", mergedTree))
+	}
+
+	dtRes, err := runGitEnv(ctx, exec, wtPath, true, mtEnv, "--no-optional-locks", "diff-tree", "-r", "--no-renames", "--no-commit-id", "--name-status", "-z", "HEAD", mergedTree)
+	if err != nil {
+		return err
+	}
+	if dtRes.ExitCode != 0 {
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git diff-tree preflight failed (exit %d): %s", dtRes.ExitCode, strings.TrimSpace(string(dtRes.Stderr))))
+	}
+
+	candSet := make(map[string]struct{}, len(conflictPaths))
+	for _, p := range conflictPaths {
+		candSet[p] = struct{}{}
+	}
+	parseDiffTreeMaterialized(dtRes.Stdout, candSet)
+	if len(candSet) == 0 {
+		return nil
+	}
+
+	toCheck := collectDiskCollisions(wtPath, candSet)
+	if len(toCheck) == 0 {
+		return nil
+	}
+
+	prefix := ":(literal)"
+	if isRepoIgnoreCase(ctx, exec, wtPath) {
+		prefix = ":(icase,literal)"
+	}
+	hit, err := findUntrackedOrIgnoredHit(ctx, exec, wtPath, prefix, toCheck)
+	if err != nil {
+		return err
+	}
+	if hit != "" {
+		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("target worktree %q has untracked or gitignored file %q that would be overwritten by merge; move or remove it before merging", wtPath, hit))
 	}
 	return nil
+}
+
+func quoteGitAltObjDir(p string) string {
+	if !strings.ContainsAny(p, string(os.PathListSeparator)+"\"\\") {
+		return p
+	}
+	repl := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	return `"` + repl.Replace(p) + `"`
+}
+
+func parseMergeTreeOutput(out []byte) (string, []string) {
+	toks := bytes.Split(out, []byte{0})
+	treeOID := strings.TrimSpace(string(toks[0]))
+	var paths []string
+	for _, tok := range toks[1:] {
+		if len(tok) == 0 {
+			break
+		}
+		if tab := bytes.IndexByte(tok, '\t'); tab >= 0 && tab+1 < len(tok) {
+			paths = append(paths, string(tok[tab+1:]))
+		}
+	}
+	return treeOID, paths
+}
+
+func parseDiffTreeMaterialized(out []byte, outSet map[string]struct{}) {
+	toks := bytes.Split(out, []byte{0})
+	for i := 0; i+1 < len(toks); i += 2 {
+		st := string(toks[i])
+		if st == "" {
+			break
+		}
+		if st == "A" || st == "T" {
+			if p := string(toks[i+1]); p != "" {
+				outSet[p] = struct{}{}
+			}
+		}
+	}
+}
+
+func collectDiskCollisions(wtPath string, candSet map[string]struct{}) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for p := range candSet {
+		for idx := strings.IndexByte(p, '/'); idx >= 0; {
+			anc := p[:idx]
+			if info, err := os.Lstat(filepath.Join(wtPath, filepath.FromSlash(anc))); err == nil && !info.IsDir() {
+				add(anc)
+			}
+			next := strings.IndexByte(p[idx+1:], '/')
+			if next < 0 {
+				break
+			}
+			idx += 1 + next
+		}
+		if _, err := os.Lstat(filepath.Join(wtPath, filepath.FromSlash(p))); err == nil {
+			add(p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isRepoIgnoreCase(ctx context.Context, exec forge.ExecRunner, wtPath string) bool {
+	res, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "config", "--bool", "core.ignorecase")
+	return err == nil && res.ExitCode == 0 && strings.TrimSpace(string(res.Stdout)) == "true"
+}
+
+func findUntrackedOrIgnoredHit(ctx context.Context, exec forge.ExecRunner, wtPath, prefix string, paths []string) (string, error) {
+	const batchSize = 256
+	for start := 0; start < len(paths); start += batchSize {
+		end := min(start+batchSize, len(paths))
+		args := make([]string, 0, 5+(end-start))
+		args = append(args, "--no-optional-locks", "ls-files", "--others", "-z", "--")
+		for _, p := range paths[start:end] {
+			args = append(args, prefix+p)
+		}
+		res, err := runGit(ctx, exec, wtPath, true, args...)
+		if err != nil {
+			return "", err
+		}
+		if res.ExitCode != 0 {
+			return "", errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-files --others failed (exit %d): %s", res.ExitCode, strings.TrimSpace(string(res.Stderr))))
+		}
+		for _, tok := range bytes.Split(res.Stdout, []byte{0}) {
+			if len(tok) > 0 {
+				return string(tok), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+func handleMergeLocalFailure(ctx context.Context, exec forge.ExecRunner, wtPath, targetGitDir string, opts MergeOptions, mRes forge.ExecResult) error {
+	combined := strings.ToLower(string(mRes.Stdout) + " " + string(mRes.Stderr))
+	isConflict := strings.Contains(combined, "conflict") || strings.Contains(combined, "automatic merge failed")
+
+	_, mhErr := os.Lstat(filepath.Join(targetGitDir, "MERGE_HEAD"))
+	if mhErr == nil {
+		abortRes, abortErr := runGit(ctx, exec, wtPath, true, "merge", "--abort")
+		var abortDetail string
+		switch {
+		case abortErr != nil:
+			abortDetail = abortErr.Error()
+		case abortRes.ExitCode != 0:
+			abortDetail = fmt.Sprintf("exit %d: %s", abortRes.ExitCode, strings.TrimSpace(string(abortRes.Stderr)))
+		default:
+			if _, _, cleanErr := ensureTargetWorktreeClean(ctx, exec, wtPath); cleanErr != nil {
+				abortDetail = cleanErr.Error()
+			}
+		}
+		if abortDetail != "" {
+			return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf(
+				"merge failed merging %s into %s and 'git merge --abort' failed to restore target worktree %q (%s); recover manually with 'git -C %s merge --abort' and verify with 'git -C %s status'",
+				opts.Branch, opts.TargetRef, wtPath, abortDetail, wtPath, wtPath,
+			))
+		}
+		if isConflict {
+			return errcode.New(errcode.ErrMergeConflict, fmt.Sprintf("merge conflict merging %s into %s; target worktree aborted cleanly", opts.Branch, opts.TargetRef))
+		}
+		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge --no-ff failed (target worktree aborted cleanly): %s", strings.TrimSpace(string(mRes.Stderr))))
+	}
+	if !errors.Is(mhErr, os.ErrNotExist) {
+		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf(
+			"merge failed merging %s into %s and unable to verify MERGE_HEAD in target worktree %q (%v); inspect manually with 'git -C %s status'",
+			opts.Branch, opts.TargetRef, wtPath, mhErr, wtPath,
+		))
+	}
+	if _, _, cleanErr := ensureTargetWorktreeClean(ctx, exec, wtPath); cleanErr != nil {
+		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf(
+			"merge failed merging %s into %s and left target worktree %q unclean (%v); inspect manually with 'git -C %s status'",
+			opts.Branch, opts.TargetRef, wtPath, cleanErr, wtPath,
+		))
+	}
+	if strings.Contains(combined, "would be overwritten by merge") {
+		return errcode.New(errcode.ErrWorktreeUnclean, fmt.Sprintf("git merge --no-ff refused to overwrite target worktree files: %s", strings.TrimSpace(string(mRes.Stderr))))
+	}
+	if isConflict {
+		return errcode.New(errcode.ErrMergeConflict, fmt.Sprintf("merge conflict merging %s into %s; target worktree unchanged", opts.Branch, opts.TargetRef))
+	}
+	return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge --no-ff failed: %s", strings.TrimSpace(string(mRes.Stderr))))
 }

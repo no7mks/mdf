@@ -575,3 +575,410 @@ func TestSubmitMergeAndCleanRemoteBranch(t *testing.T) {
 		}
 	})
 }
+
+func writeFilePR(t *testing.T, dir, rel, body string) string {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func initLocalMergePair(t *testing.T, gitignore string) (mainDir, featDir string) {
+	t.Helper()
+	base := t.TempDir()
+	mainDir = filepath.Join(base, "main")
+	featDir = filepath.Join(base, "feat")
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitPR(t, mainDir, "init", "-b", "v4")
+	runGitPR(t, mainDir, "config", "--local", "user.name", "MDF Test")
+	runGitPR(t, mainDir, "config", "--local", "user.email", "mdf@example.com")
+	runGitPR(t, mainDir, "config", "--local", "gc.auto", "0")
+	runGitPR(t, mainDir, "config", "--local", "maintenance.auto", "false")
+	writeFilePR(t, mainDir, ".gitignore", gitignore)
+	writeFilePR(t, mainDir, "README.md", "# base\n")
+	runGitPR(t, mainDir, "add", ".")
+	runGitPR(t, mainDir, "commit", "-m", "chore: init")
+	runGitPR(t, mainDir, "worktree", "add", "-b", "feat/x", featDir)
+	return mainDir, featDir
+}
+
+type interceptExecRunner struct {
+	base forge.OSExecRunner
+	fn   func(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (bool, forge.ExecResult, error)
+}
+
+func (r *interceptExecRunner) Run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	if handled, res, err := r.fn(ctx, dir, env, stdin, name, args...); handled {
+		return res, err
+	}
+	return r.base.Run(ctx, dir, env, stdin, name, args...)
+}
+
+func TestMergeLocalOverwriteGuardAndRecovery(t *testing.T) {
+	type blockCase struct {
+		name           string
+		gitignore      string
+		dirRenamesMode string // "", "true", "false"
+		setupBase      func(t *testing.T, mainDir string)
+		setupFeat      func(t *testing.T, featDir string)
+		setupTarget    func(t *testing.T, mainDir string)
+		sentinelRel    string
+		sentinelBody   string
+		recoverWantErr errcode.Code // "" means expect merge success
+	}
+	blockCases := []blockCase{
+		{
+			name:      "non_ff_ignored_env",
+			gitignore: ".env\n",
+			setupFeat: func(t *testing.T, f string) {
+				writeFilePR(t, f, ".env", "from-feat\n")
+				runGitPR(t, f, "add", "-f", ".env")
+				runGitPR(t, f, "commit", "-m", "feat: env")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				writeFilePR(t, m, "base.txt", "b\n")
+				runGitPR(t, m, "add", ".")
+				runGitPR(t, m, "commit", "-m", "v4: base")
+			},
+			sentinelRel:  ".env",
+			sentinelBody: "PERSONAL-SECRET\n",
+		},
+		{
+			name:      "fwd_dir_rename_default",
+			gitignore: "*.ignored\n",
+			setupBase: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/a.txt", "a\n")
+				writeFilePR(t, m, "olddir/b.txt", "b\n")
+			},
+			setupFeat: func(t *testing.T, f string) {
+				writeFilePR(t, f, "olddir/c.ignored", "from-feat\n")
+				runGitPR(t, f, "add", "-f", ".")
+				runGitPR(t, f, "commit", "-m", "feat: c")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				runGitPR(t, m, "mv", "olddir", "newdir")
+				runGitPR(t, m, "commit", "-m", "v4: mv")
+			},
+			sentinelRel:    "newdir/c.ignored",
+			sentinelBody:   "LOCAL-FWD\n",
+			recoverWantErr: errcode.ErrMergeConflict,
+		},
+		{
+			name:           "fwd_dir_rename_true",
+			gitignore:      "*.ignored\n",
+			dirRenamesMode: "true",
+			setupBase: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/a.txt", "a\n")
+				writeFilePR(t, m, "olddir/b.txt", "b\n")
+			},
+			setupFeat: func(t *testing.T, f string) {
+				writeFilePR(t, f, "olddir/c.ignored", "from-feat\n")
+				runGitPR(t, f, "add", "-f", ".")
+				runGitPR(t, f, "commit", "-m", "feat: c")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				runGitPR(t, m, "mv", "olddir", "newdir")
+				runGitPR(t, m, "commit", "-m", "v4: mv")
+			},
+			sentinelRel:  "newdir/c.ignored",
+			sentinelBody: "LOCAL-FWD-TRUE\n",
+		},
+		{
+			name:      "rev_dir_rename_default",
+			gitignore: "newdir/c.txt\n",
+			setupBase: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/a.txt", "a\n")
+				writeFilePR(t, m, "olddir/b.txt", "b\n")
+			},
+			setupFeat: func(t *testing.T, f string) {
+				runGitPR(t, f, "mv", "olddir", "newdir")
+				runGitPR(t, f, "commit", "-m", "feat: mv")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/c.txt", "from-v4\n")
+				runGitPR(t, m, "add", ".")
+				runGitPR(t, m, "commit", "-m", "v4: c")
+			},
+			sentinelRel:    "newdir/c.txt",
+			sentinelBody:   "LOCAL-REV\n",
+			recoverWantErr: errcode.ErrMergeConflict,
+		},
+		{
+			name:           "rev_dir_rename_true",
+			gitignore:      "newdir/c.txt\n",
+			dirRenamesMode: "true",
+			setupBase: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/a.txt", "a\n")
+				writeFilePR(t, m, "olddir/b.txt", "b\n")
+			},
+			setupFeat: func(t *testing.T, f string) {
+				runGitPR(t, f, "mv", "olddir", "newdir")
+				runGitPR(t, f, "commit", "-m", "feat: mv")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				writeFilePR(t, m, "olddir/c.txt", "from-v4\n")
+				runGitPR(t, m, "add", ".")
+				runGitPR(t, m, "commit", "-m", "v4: c")
+			},
+			sentinelRel:  "newdir/c.txt",
+			sentinelBody: "LOCAL-REV-TRUE\n",
+		},
+		{
+			name:      "ignored_file_blocks_new_dir",
+			gitignore: "foo\n",
+			setupFeat: func(t *testing.T, f string) {
+				writeFilePR(t, f, "foo/sub/bar.txt", "bar\n")
+				runGitPR(t, f, "add", "-f", ".")
+				runGitPR(t, f, "commit", "-m", "feat: foo/sub/bar")
+			},
+			sentinelRel:  "foo",
+			sentinelBody: "IGNORED-FILE\n",
+		},
+		{
+			name:      "case_sensitive_config_blocks_exact_ignored",
+			gitignore: ".env\n",
+			setupFeat: func(t *testing.T, f string) {
+				writeFilePR(t, f, ".env", "from-feat\n")
+				runGitPR(t, f, "add", "-f", ".env")
+				runGitPR(t, f, "commit", "-m", "feat: env")
+			},
+			setupTarget: func(t *testing.T, m string) {
+				runGitPR(t, m, "config", "--local", "core.ignorecase", "false")
+			},
+			sentinelRel:  ".env",
+			sentinelBody: "EXACT-SECRET\n",
+		},
+		{
+			name:      "ignored_inside_dir_replaced_by_file",
+			gitignore: "*.env\n",
+			setupBase: func(t *testing.T, m string) { writeFilePR(t, m, "dir/old.txt", "old\n") },
+			setupFeat: func(t *testing.T, f string) {
+				runGitPR(t, f, "rm", "dir/old.txt")
+				writeFilePR(t, f, "dir", "file-dir\n")
+				runGitPR(t, f, "add", "dir")
+				runGitPR(t, f, "commit", "-m", "feat: dir file")
+			},
+			sentinelRel:  "dir/.env",
+			sentinelBody: "DIR-SECRET\n",
+		},
+	}
+
+	for _, tc := range blockCases {
+		t.Run("block_"+tc.name, func(t *testing.T) {
+			mainDir, featDir := initLocalMergePair(t, tc.gitignore)
+			if tc.dirRenamesMode != "" {
+				runGitPR(t, mainDir, "config", "--local", "merge.directoryRenames", tc.dirRenamesMode)
+			}
+			if tc.setupBase != nil {
+				tc.setupBase(t, mainDir)
+				runGitPR(t, mainDir, "add", ".")
+				runGitPR(t, mainDir, "commit", "-m", "chore: base files")
+				runGitPR(t, featDir, "reset", "--hard", "refs/heads/v4")
+			}
+			tc.setupFeat(t, featDir)
+			if tc.setupTarget != nil {
+				tc.setupTarget(t, mainDir)
+			}
+			sentinelPath := writeFilePR(t, mainDir, tc.sentinelRel, tc.sentinelBody)
+			headOID := runGitPR(t, featDir, "rev-parse", "HEAD")
+
+			// #103: Exact error code + zero side effects across entire mainDir (including .git/**) + sentinel intact.
+			before := testutil.SnapshotDir(t, mainDir)
+			_, err := pr.Merge(context.Background(), pr.MergeOptions{
+				WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID,
+			})
+			testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+			testutil.AssertRepoUnchanged(t, mainDir, before)
+			got, readErr := os.ReadFile(sentinelPath)
+			if readErr != nil || string(got) != tc.sentinelBody {
+				t.Fatalf("sentinel altered: got=%q err=%v want=%q", string(got), readErr, tc.sentinelBody)
+			}
+
+			// Paired in-place recovery after removing sentinel.
+			if err := os.Remove(sentinelPath); err != nil {
+				t.Fatal(err)
+			}
+			res, err := pr.Merge(context.Background(), pr.MergeOptions{
+				WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID,
+			})
+			if tc.recoverWantErr != "" {
+				testutil.AssertErrCode(t, err, tc.recoverWantErr)
+			} else if err != nil || !res.Merged {
+				t.Fatalf("recovery merge failed: res=%+v err=%v", res, err)
+			}
+		})
+	}
+
+	t.Run("allow_unrelated_ignored_single_file_moves_glob_literal_rev_false_and_clean_dir_to_file", func(t *testing.T) {
+		// 1) Root + subdir single-file moves, unrelated .env, glob literal a[0].txt vs ignored a0.txt, clean tracked dir->file.
+		mainDir, featDir := initLocalMergePair(t, ".env\na0.txt\ndocs/notes.md\ndocs/newfile.md\n")
+		writeFilePR(t, mainDir, "pkg/README.md", "# pkg\n")
+		writeFilePR(t, mainDir, "pkg/a.go", "package pkg\n")
+		writeFilePR(t, mainDir, "docs/keep.md", "# keep\n")
+		writeFilePR(t, mainDir, "dir/old.txt", "old\n")
+		runGitPR(t, mainDir, "add", ".")
+		runGitPR(t, mainDir, "commit", "-m", "chore: setup")
+		runGitPR(t, featDir, "reset", "--hard", "refs/heads/v4")
+
+		writeFilePR(t, featDir, "notes.md", "root-notes\n")
+		writeFilePR(t, featDir, "pkg/newfile.md", "pkg-notes\n")
+		writeFilePR(t, featDir, "a[0].txt", "glob-literal\n")
+		runGitPR(t, featDir, "rm", "dir/old.txt")
+		writeFilePR(t, featDir, "dir", "now-file\n")
+		runGitPR(t, featDir, "add", ".")
+		runGitPR(t, featDir, "commit", "-m", "feat: non-colliding changes")
+		headOID := runGitPR(t, featDir, "rev-parse", "HEAD")
+
+		runGitPR(t, mainDir, "mv", "README.md", "docs/README.md")
+		runGitPR(t, mainDir, "mv", "pkg/README.md", "docs/pkg-README.md")
+		runGitPR(t, mainDir, "commit", "-m", "v4: single file moves")
+
+		sentinels := map[string]string{
+			".env":            "KEEP-ENV\n",
+			"a0.txt":          "KEEP-A0\n",
+			"docs/notes.md":   "KEEP-ROOT\n",
+			"docs/newfile.md": "KEEP-SUB\n",
+		}
+		for rel, body := range sentinels {
+			writeFilePR(t, mainDir, rel, body)
+		}
+
+		res, err := pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID,
+		})
+		if err != nil || !res.Merged {
+			t.Fatalf("expected non-colliding local merge to succeed, got res=%+v err=%v", res, err)
+		}
+		for rel, want := range sentinels {
+			got, rErr := os.ReadFile(filepath.Join(mainDir, filepath.FromSlash(rel)))
+			if rErr != nil || string(got) != want {
+				t.Fatalf("unrelated ignored %s altered: got=%q err=%v want=%q", rel, string(got), rErr, want)
+			}
+		}
+
+		// 2) Reverse dir rename with merge.directoryRenames=false does not touch newdir/c.txt -> must succeed.
+		m2, f2 := initLocalMergePair(t, "newdir/c.txt\n")
+		runGitPR(t, m2, "config", "--local", "merge.directoryRenames", "false")
+		writeFilePR(t, m2, "olddir/a.txt", "a\n")
+		writeFilePR(t, m2, "olddir/b.txt", "b\n")
+		runGitPR(t, m2, "add", ".")
+		runGitPR(t, m2, "commit", "-m", "chore: olddir")
+		runGitPR(t, f2, "reset", "--hard", "refs/heads/v4")
+		runGitPR(t, f2, "mv", "olddir", "newdir")
+		runGitPR(t, f2, "commit", "-m", "feat: mv")
+		h2 := runGitPR(t, f2, "rev-parse", "HEAD")
+		writeFilePR(t, m2, "olddir/c.txt", "from-v4\n")
+		runGitPR(t, m2, "add", ".")
+		runGitPR(t, m2, "commit", "-m", "v4: add c")
+		s2 := writeFilePR(t, m2, "newdir/c.txt", "KEEP-REV-FALSE\n")
+		res2, err2 := pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: f2, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: h2,
+		})
+		if err2 != nil || !res2.Merged {
+			t.Fatalf("rev dir rename with directoryRenames=false failed: res=%+v err=%v", res2, err2)
+		}
+		if got, _ := os.ReadFile(s2); string(got) != "KEEP-REV-FALSE\n" {
+			t.Fatalf("sentinel altered under directoryRenames=false: %q", string(got))
+		}
+	})
+}
+
+func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
+	setupConflict := func(t *testing.T) (mainDir, featDir, headOID string) {
+		t.Helper()
+		mainDir, featDir = initLocalMergePair(t, ".env\n")
+		writeFilePR(t, featDir, "README.md", "# feat conflict\n")
+		runGitPR(t, featDir, "add", ".")
+		runGitPR(t, featDir, "commit", "-m", "feat: conflict")
+		headOID = runGitPR(t, featDir, "rev-parse", "HEAD")
+		writeFilePR(t, mainDir, "README.md", "# v4 conflict\n")
+		runGitPR(t, mainDir, "add", ".")
+		runGitPR(t, mainDir, "commit", "-m", "v4: conflict")
+		return mainDir, featDir, headOID
+	}
+
+	t.Run("abort_nonzero_and_silent_noop_report_unclean_and_recover", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			exitCode int
+			stderr   string
+		}{
+			{"abort_exit_73", 73, "simulated abort failure\n"},
+			{"abort_noop_exit_0", 0, ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mainDir, featDir, headOID := setupConflict(t)
+				runner := &interceptExecRunner{
+					fn: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (bool, forge.ExecResult, error) {
+						if name == "git" && len(args) >= 2 && args[0] == "merge" && args[1] == "--abort" {
+							return true, forge.ExecResult{ExitCode: tc.exitCode, Stderr: []byte(tc.stderr)}, nil
+						}
+						return false, forge.ExecResult{}, nil
+					},
+				}
+				_, err := pr.Merge(context.Background(), pr.MergeOptions{
+					WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID, Exec: runner,
+				})
+				testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+				if strings.Contains(strings.ToLower(err.Error()), "aborted cleanly") {
+					t.Fatalf("must not claim aborted cleanly when abort failed: %v", err)
+				}
+				if !strings.Contains(err.Error(), "merge --abort") {
+					t.Fatalf("expected manual recovery guidance in error: %v", err)
+				}
+				if _, statErr := os.Lstat(filepath.Join(mainDir, ".git", "MERGE_HEAD")); statErr != nil {
+					t.Fatalf("expected MERGE_HEAD to still exist after failed abort: %v", statErr)
+				}
+
+				// Manual recovery + conflict resolution -> merge succeeds in place.
+				runGitPR(t, mainDir, "merge", "--abort")
+				writeFilePR(t, mainDir, "README.md", "# base\n")
+				runGitPR(t, mainDir, "add", ".")
+				runGitPR(t, mainDir, "commit", "-m", "v4: resolve")
+				res, recErr := pr.Merge(context.Background(), pr.MergeOptions{
+					WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID,
+				})
+				if recErr != nil || !res.Merged {
+					t.Fatalf("recovery merge failed: res=%+v err=%v", res, recErr)
+				}
+			})
+		}
+	})
+
+	t.Run("merge_failure_without_MERGE_HEAD_skips_abort", func(t *testing.T) {
+		mainDir, featDir := initLocalMergePair(t, ".env\n")
+		writeFilePR(t, featDir, "ok.txt", "ok\n")
+		runGitPR(t, featDir, "add", ".")
+		runGitPR(t, featDir, "commit", "-m", "feat: ok")
+		headOID := runGitPR(t, featDir, "rev-parse", "HEAD")
+
+		abortCalls := 0
+		runner := &interceptExecRunner{
+			fn: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (bool, forge.ExecResult, error) {
+				if name == "git" && len(args) >= 2 && args[0] == "merge" && args[1] == "--no-ff" {
+					return true, forge.ExecResult{ExitCode: 1, Stderr: []byte("error: The following untracked working tree files would be overwritten by merge:\n")}, nil
+				}
+				if name == "git" && len(args) >= 2 && args[0] == "merge" && args[1] == "--abort" {
+					abortCalls++
+				}
+				return false, forge.ExecResult{}, nil
+			},
+		}
+		before := testutil.SnapshotDir(t, mainDir)
+		_, err := pr.Merge(context.Background(), pr.MergeOptions{
+			WorkDir: featDir, MergeMode: "local", Branch: "feat/x", TargetRef: "v4", LocalHeadOID: headOID, Exec: runner,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		testutil.AssertRepoUnchanged(t, mainDir, before)
+		if abortCalls != 0 {
+			t.Fatalf("expected 0 merge --abort calls when MERGE_HEAD absent, got %d", abortCalls)
+		}
+	})
+}
