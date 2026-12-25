@@ -288,8 +288,8 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 	if err != nil {
 		return InitResult{}, err
 	}
-	if (cfg.MDFVersion != "" || cfg.MDFChecksumsSHA256 != "" || thin.Present()) && !opts.Force {
-		return InitResult{}, errcode.New(ErrAlreadyInitialized, "repository already has pin or thin entry; pass --force to initialize unpinned")
+	if cfg.MDFVersion != "" || cfg.MDFChecksumsSHA256 != "" || thin.Present() {
+		return InitResult{}, errcode.New(ErrAlreadyInitialized, "repository already has pin or thin entry; --unpinned does not overwrite config or remove thin entry (use 'mdf upgrade' to change pin, or remove pin keys from .mdf/config.yaml and .agents/skills/mdf/ manually first)")
 	}
 
 	trunk := opts.Trunk
@@ -305,15 +305,6 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 		return InitResult{}, err
 	}
 
-	if opts.Plan {
-		return InitResult{
-			Mode:         "plan",
-			Unpinned:     true,
-			Applied:      false,
-			PlannedFiles: []string{".gitignore", ".mdf/config.yaml"},
-		}, nil
-	}
-
 	gitignorePath := filepath.Join(opts.RepoRoot, ".gitignore")
 	var existingGI []byte
 	if data, rErr := os.ReadFile(gitignorePath); rErr == nil {
@@ -324,12 +315,27 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 	giBytes := EnsureManagedGitignore(existingGI)
 
 	var ops []txFileOp
-	if !cfg.Present || opts.Force {
-		ops = append(ops, txFileOp{RelPath: ".mdf/config.yaml", Data: cfgBytes, Perm: 0o644})
-	}
 	if !fileMatchesBytes(gitignorePath, giBytes) {
 		ops = append(ops, txFileOp{RelPath: ".gitignore", Data: giBytes, Perm: 0o644})
 	}
+	if !cfg.Present {
+		ops = append(ops, txFileOp{RelPath: ".mdf/config.yaml", Data: cfgBytes, Perm: 0o644})
+	}
+
+	if opts.Plan {
+		planned := make([]string, 0, len(ops))
+		for _, op := range ops {
+			planned = append(planned, op.RelPath)
+		}
+		return InitResult{
+			Mode:         "plan",
+			Unpinned:     true,
+			Applied:      false,
+			Noop:         len(planned) == 0,
+			PlannedFiles: planned,
+		}, nil
+	}
+
 	if len(ops) == 0 {
 		return InitResult{
 			Mode:     "apply",
