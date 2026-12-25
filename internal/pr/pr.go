@@ -70,12 +70,12 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 		remote = "origin"
 	}
 
-	// NB5: Resolve existing PR BEFORE pushing so cross-base or Draft+--wait-merge mismatches
-	// never push commits or mutate the remote.
+	// NB5: Resolve existing PR BEFORE pushing so cross-base, Draft+--wait-merge, or
+	// forge-merged-but-unlanded mismatches never push commits or mutate the remote.
 	var existing *forge.PullRequest
 	resolved, resolveErr := client.ResolvePR(ctx, opts.Branch, 0)
 	if resolveErr == nil {
-		if resolved.State == "open" {
+		if resolved.State == "open" && !resolved.Merged {
 			if !resolved.SameRepo {
 				return SubmitResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("existing open PR #%d for branch %q belongs to a cross-repo fork", resolved.Number, opts.Branch))
 			}
@@ -87,6 +87,11 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 			}
 			cp := resolved
 			existing = &cp
+		} else if resolved.SameRepo && resolved.Merged && resolved.BaseRef == opts.Base && resolved.HeadRef == opts.Branch && resolved.HeadSHA == opts.LocalHeadOID {
+			return SubmitResult{}, errcode.New(errcode.ErrNotMerged, fmt.Sprintf(
+				"PR #%d is marked merged on forge, but %s (%s) is not yet confirmed landed on %s; wait for target branch propagation and retry 'mdf merge' or 'mdf close-out'",
+				resolved.Number, opts.Branch, opts.LocalHeadOID, opts.Base,
+			))
 		}
 	} else if code, ok := errcode.CodeOf(resolveErr); !ok || code != errcode.ErrForgeNotFound {
 		return SubmitResult{}, resolveErr
