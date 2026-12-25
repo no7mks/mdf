@@ -219,34 +219,31 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	// Orthogonal merge_mode check (N17).
-	if eff.Repo.MergeMode == "local" {
+	probeRes, proj, loader, err := probeAndProjectForConfig(repo, eff, false, gitRunner)
+	if err != nil {
+		return err
+	}
+	headEff, err := resolveHeadEffectiveConfig(eff, probeRes, loader, targetOverride)
+	if err != nil {
+		return err
+	}
+
+	// Orthogonal merge_mode check (N17) strictly follows committed Candidate H config.
+	if headEff.Repo.MergeMode == "local" {
 		if parsed.prNumber > 0 || parsed.repoSlug != "" || parsed.method != "" {
 			return errcode.New(errcode.ErrInvalidUsage, "flags --pr, --repo, and --method are forbidden when merge_mode is 'local'")
 		}
 	}
 
-	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:            eff.TargetRef,
-		PreferRemoteTracking: preferRemoteTrackingTarget(eff, false),
-		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
-		HistoryPaths:         []string{".mdf/config.yaml"},
-		Runner:               gitRunner,
-	})
-	if err != nil {
-		return err
+	if headEff.TargetRef != eff.TargetRef || preferRemoteTrackingTarget(headEff, false) != preferRemoteTrackingTarget(eff, false) {
+		probeRes, proj, loader, err = probeAndProjectForConfig(repo, headEff, false, gitRunner)
+		if err != nil {
+			return err
+		}
+	} else if headEff.Repo.Trunk != eff.Repo.Trunk {
+		proj.BranchKind = scope.ClassifyBranch(probeRes.Branch, probeRes.Detached, probeRes.Unborn, repo.Root, headEff.Repo)
 	}
-	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
-	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
-	proj := scope.Project(scope.ProjectInput{
-		RepoRoot:         repo.Root,
-		Config:           eff.Repo,
-		BaseConfigBytes:  baseCfgBytes,
-		BaseConfigExists: baseCfgExists,
-		HeadConfigBytes:  headCfgBytes,
-		HeadConfigExists: headCfgExists,
-		Probe:            probeRes,
-	})
+	eff = headEff
 
 	if proj.BranchKind != scope.BranchDelivery {
 		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf merge on %s branch %q", proj.BranchKind, probeRes.Branch))
@@ -267,7 +264,6 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	bg := context.Background()
-	loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
 
 	// --dry-run: strictly zero git fetch, zero merge, zero .git writes (B3).
 	if parsed.dryRun {
@@ -504,4 +500,57 @@ func writeAlreadyMergedOutput(
 		Landing:       &landing,
 		Route:         plan,
 	}, plan.Warnings)
+}
+
+// resolveHeadEffectiveConfig derives Candidate H's EffectiveConfig from committed HEAD
+// .mdf/config.yaml while preserving User-Scope preferences, CLI overrides, and explicit/metadata targetRef.
+func resolveHeadEffectiveConfig(
+	eff config.EffectiveConfig,
+	probeRes gitprobe.ProbeResult,
+	loader *fact.BlobLoader,
+	targetOverride string,
+) (config.EffectiveConfig, error) {
+	if probeRes.Unborn {
+		return eff, nil
+	}
+	headCfg, _, _, _, err := fact.ResolveConfigs(probeRes, eff.Repo, fact.CandidateHead, loader)
+	if err != nil {
+		return config.EffectiveConfig{}, err
+	}
+	headEff := eff
+	headEff.Repo = headCfg
+	if targetOverride == "" {
+		headEff.TargetRef = headCfg.Trunk
+	}
+	return headEff, nil
+}
+
+func probeAndProjectForConfig(
+	repo gitprobe.RepoInfo,
+	curEff config.EffectiveConfig,
+	explicitAgainst bool,
+	gitRunner gitprobe.GitRunner,
+) (gitprobe.ProbeResult, scope.Projection, *fact.BlobLoader, error) {
+	pRes, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:            curEff.TargetRef,
+		PreferRemoteTracking: preferRemoteTrackingTarget(curEff, explicitAgainst),
+		ManagedPrefixes:      scope.ManagedPrefixes(curEff.Repo),
+		HistoryPaths:         []string{".mdf/config.yaml"},
+		Runner:               gitRunner,
+	})
+	if err != nil {
+		return gitprobe.ProbeResult{}, scope.Projection{}, nil, err
+	}
+	baseCfgBytes, baseCfgExists := pRes.HistoryBlobs["B:.mdf/config.yaml"]
+	headCfgBytes, headCfgExists := pRes.HistoryBlobs["H:.mdf/config.yaml"]
+	pProj := scope.Project(scope.ProjectInput{
+		RepoRoot:         repo.Root,
+		Config:           curEff.Repo,
+		BaseConfigBytes:  baseCfgBytes,
+		BaseConfigExists: baseCfgExists,
+		HeadConfigBytes:  headCfgBytes,
+		HeadConfigExists: headCfgExists,
+		Probe:            pRes,
+	})
+	return pRes, pProj, fact.NewBlobLoader(repo.Root, pRes, gitRunner), nil
 }

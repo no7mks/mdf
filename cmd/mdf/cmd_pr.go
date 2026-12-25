@@ -313,39 +313,27 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	if err != nil {
 		return err
 	}
-	if eff.Repo.MergeMode != "pr" {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("mdf pr is only valid when merge_mode is 'pr' (current merge_mode is %q; use 'mdf merge')", eff.Repo.MergeMode))
-	}
 
-	probeAndProject := func() (gitprobe.ProbeResult, scope.Projection, *fact.BlobLoader, error) {
-		pRes, pErr := gitprobe.Probe(repo, gitprobe.Options{
-			TargetRef:            eff.TargetRef,
-			PreferRemoteTracking: preferRemoteTrackingTarget(eff, false),
-			ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
-			HistoryPaths:         []string{".mdf/config.yaml"},
-			Runner:               gitRunner,
-		})
-		if pErr != nil {
-			return gitprobe.ProbeResult{}, scope.Projection{}, nil, pErr
-		}
-		baseCfgBytes, baseCfgExists := pRes.HistoryBlobs["B:.mdf/config.yaml"]
-		headCfgBytes, headCfgExists := pRes.HistoryBlobs["H:.mdf/config.yaml"]
-		pProj := scope.Project(scope.ProjectInput{
-			RepoRoot:         repo.Root,
-			Config:           eff.Repo,
-			BaseConfigBytes:  baseCfgBytes,
-			BaseConfigExists: baseCfgExists,
-			HeadConfigBytes:  headCfgBytes,
-			HeadConfigExists: headCfgExists,
-			Probe:            pRes,
-		})
-		return pRes, pProj, fact.NewBlobLoader(repo.Root, pRes, gitRunner), nil
-	}
-
-	probeRes, proj, loader, err := probeAndProject()
+	probeRes, proj, loader, err := probeAndProjectForConfig(repo, eff, false, gitRunner)
 	if err != nil {
 		return err
 	}
+	headEff, err := resolveHeadEffectiveConfig(eff, probeRes, loader, targetOverride)
+	if err != nil {
+		return err
+	}
+	if headEff.Repo.MergeMode != "pr" {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("mdf pr is only valid when merge_mode is 'pr' (current merge_mode is %q; use 'mdf merge')", headEff.Repo.MergeMode))
+	}
+	if headEff.TargetRef != eff.TargetRef || preferRemoteTrackingTarget(headEff, false) != preferRemoteTrackingTarget(eff, false) {
+		probeRes, proj, loader, err = probeAndProjectForConfig(repo, headEff, false, gitRunner)
+		if err != nil {
+			return err
+		}
+	} else if headEff.Repo.Trunk != eff.Repo.Trunk {
+		proj.BranchKind = scope.ClassifyBranch(probeRes.Branch, probeRes.Detached, probeRes.Unborn, repo.Root, headEff.Repo)
+	}
+	eff = headEff
 
 	if proj.BranchKind != scope.BranchDelivery {
 		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf pr on %s branch %q", proj.BranchKind, probeRes.Branch))
@@ -525,7 +513,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
 		return cbErr
 	} else if changed {
-		probeRes, proj, loader, err = probeAndProject()
+		probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
 		if err != nil {
 			return err
 		}

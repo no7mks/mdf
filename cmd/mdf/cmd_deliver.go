@@ -240,12 +240,12 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		return cachedClient, cachedClientErr
 	}
 
-	evalRoute := func(probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
+	evalRoute := func(curEff config.EffectiveConfig, mode route.EvalMode, probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
 		loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
 		return route.Evaluate(bg, route.Input{
-			Mode:            route.ModeAdvance,
+			Mode:            mode,
 			Repo:            repo,
-			EffectiveConfig: eff,
+			EffectiveConfig: curEff,
 			Probe:           probeRes,
 			Projection:      proj,
 			DeliverySlug:    slug,
@@ -256,34 +256,43 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		})
 	}
 
-	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, error) {
-		probeRes, pErr := gitprobe.Probe(repo, gitprobe.Options{
-			TargetRef:            eff.TargetRef,
-			PreferRemoteTracking: preferRemoteTrackingTarget(eff, parsed.against != ""),
-			ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
-			HistoryPaths:         []string{".mdf/config.yaml"},
-			Runner:               gitRunner,
-		})
+	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, config.EffectiveConfig, config.EffectiveConfig, error) {
+		probeRes, proj, loader, pErr := probeAndProjectForConfig(repo, eff, parsed.against != "", gitRunner)
 		if pErr != nil {
-			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", pErr
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, pErr
 		}
-		baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
-		headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]
-		proj := scope.Project(scope.ProjectInput{
-			RepoRoot:         repo.Root,
-			Config:           eff.Repo,
-			BaseConfigBytes:  baseCfgBytes,
-			BaseConfigExists: baseCfgExists,
-			HeadConfigBytes:  headCfgBytes,
-			HeadConfigExists: headCfgExists,
-			Probe:            probeRes,
-		})
 		if proj.BranchKind != scope.BranchDelivery {
-			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, proj.BranchKind, probeRes.Branch))
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, proj.BranchKind, probeRes.Branch))
+		}
+		headEff, hErr := resolveHeadEffectiveConfig(eff, probeRes, loader, targetOverride)
+		if hErr != nil {
+			headEff = eff
 		}
 		slug := deriveDeliverySlug(probeRes.Branch)
-		plan, rErr := evalRoute(probeRes, proj, slug, remoteLanding)
-		return probeRes, proj, plan, slug, rErr
+		plan, rErr := evalRoute(eff, route.ModeAdvance, probeRes, proj, slug, remoteLanding)
+		if rErr != nil {
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, rErr
+		}
+		activeEff := eff
+		if plan.Candidate == "head" && remoteLanding == nil {
+			activeEff = headEff
+			if headEff.TargetRef != eff.TargetRef || preferRemoteTrackingTarget(headEff, parsed.against != "") != preferRemoteTrackingTarget(eff, parsed.against != "") {
+				hProbe, hProj, _, hpErr := probeAndProjectForConfig(repo, headEff, parsed.against != "", gitRunner)
+				if hpErr != nil {
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, hpErr
+				}
+				if hProj.BranchKind != scope.BranchDelivery {
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, hProj.BranchKind, hProbe.Branch))
+				}
+				hPlan, hrErr := evalRoute(headEff, route.ModeGateH, hProbe, hProj, slug, nil)
+				if hrErr != nil {
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, hrErr
+				}
+				hPlan.Mode = route.ModeAdvance
+				probeRes, proj, plan = hProbe, hProj, hPlan
+			}
+		}
+		return probeRes, proj, plan, slug, activeEff, headEff, nil
 	}
 
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
@@ -307,7 +316,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 
 	// Bounded deterministic advancement loop (at most 8 transitions in a single CLI invocation).
 	for iter := 0; iter < 8; iter++ {
-		probeRes, proj, plan, slug, err := evalOnce(nil)
+		probeRes, proj, plan, slug, activeEff, headEff, err := evalOnce(nil)
 		if err != nil {
 			return err
 		}
@@ -324,10 +333,10 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:      repo.Root,
-				MergeMode:    eff.Repo.MergeMode,
+				MergeMode:    headEff.Repo.MergeMode,
 				Remote:       "origin",
 				Branch:       probeRes.Branch,
-				TargetRef:    eff.TargetRef,
+				TargetRef:    headEff.TargetRef,
 				LocalHeadOID: probeRes.HeadOID,
 				InitialBase:  meta.BaseOID,
 				IsShallow:    repo.IsShallow,
@@ -345,19 +354,19 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			}
 			if land != nil && land.Merged {
 				confirmedLanding = land
-				mergedPlan, mErr := evalRoute(probeRes, proj, slug, confirmedLanding)
+				mergedPlan, mErr := evalRoute(headEff, route.ModeAdvance, probeRes, proj, slug, confirmedLanding)
 				if mErr != nil {
 					return mErr
 				}
 				plan = mergedPlan
 				isAwaitingCommit = false
-			} else if didFresh && parsed.against == "" && eff.Repo.MergeMode == "pr" {
+			} else if didFresh && parsed.against == "" && headEff.Repo.MergeMode == "pr" && preferRemoteTrackingTarget(activeEff, false) {
 				changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip)
 				if cbErr != nil {
 					return cbErr
 				}
 				if changed {
-					probeRes, proj, plan, slug, err = evalOnce(nil)
+					probeRes, proj, plan, slug, activeEff, headEff, err = evalOnce(nil)
 					if err != nil {
 						return err
 					}
@@ -397,7 +406,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}
 				pendingSudo = ""
 				stepsExecuted = append(stepsExecuted, fmt.Sprintf("skip:%s", skippedStage))
-				_, _, nextPlan, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -436,7 +445,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			}
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:            repo,
-				EffectiveConfig: eff,
+				EffectiveConfig: activeEff,
 				Probe:           probeRes,
 				Candidate:       cand,
 				GitRunner:       gitRunner,
@@ -460,7 +469,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			freshLandCheckedFor = ""
 			stepsExecuted = append(stepsExecuted, "verify")
 			if parsed.once {
-				_, _, nextPlan, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -495,7 +504,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				WorkDir:      repo.Root,
 				MergeMode:    "local",
 				Branch:       probeRes.Branch,
-				TargetRef:    eff.TargetRef,
+				TargetRef:    activeEff.TargetRef,
 				LocalHeadOID: probeRes.HeadOID,
 				InitialBase:  meta.BaseOID,
 				IsShallow:    repo.IsShallow,
@@ -525,7 +534,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 					MergeMode:    "pr",
 					Remote:       "origin",
 					Branch:       probeRes.Branch,
-					TargetRef:    eff.TargetRef,
+					TargetRef:    activeEff.TargetRef,
 					LocalHeadOID: probeRes.HeadOID,
 					InitialBase:  meta.BaseOID,
 					IsShallow:    repo.IsShallow,
@@ -540,7 +549,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}
 				freshLandCheckedFor = probeRes.HeadOID
 				if land != nil && land.Merged {
-					mergedPlan, mErr := evalRoute(probeRes, proj, slug, land)
+					mergedPlan, mErr := evalRoute(activeEff, route.ModeAdvance, probeRes, proj, slug, land)
 					if mErr != nil {
 						return mErr
 					}
@@ -560,7 +569,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				WorkDir:      repo.Root,
 				Remote:       "origin",
 				Branch:       probeRes.Branch,
-				Base:         eff.TargetRef,
+				Base:         activeEff.TargetRef,
 				LocalHeadOID: probeRes.HeadOID,
 				InitialBase:  meta.BaseOID,
 				IssueRef:     meta.IssueRef,
@@ -581,7 +590,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		}
 	}
 
-	_, _, finalPlan, _, err := evalOnce(nil)
+	_, _, finalPlan, _, _, _, err := evalOnce(nil)
 	if err != nil {
 		return err
 	}
