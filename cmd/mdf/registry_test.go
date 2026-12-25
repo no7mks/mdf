@@ -330,4 +330,24 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 			}
 		}
 	}
+
+	// 7) Step 3B layered DAG assertion: fact (L2, zero peer Layer 2 imports).
+	factAllowed := map[string]bool{
+		modPrefix + "internal/errcode":   true,
+		modPrefix + "internal/config":    true,
+		modPrefix + "internal/dispatch":  true,
+		modPrefix + "internal/gitprobe":  true,
+		modPrefix + "internal/scope":     true,
+		modPrefix + "internal/store":     true,
+		modPrefix + "internal/factindex": true,
+	}
+	if factPkg, ok := pkgs[modPrefix+"internal/fact"]; !ok {
+		t.Fatalf("expected package internal/fact in go list")
+	} else {
+		for dep := range internalDeps(factPkg.Deps) {
+			if !factAllowed[dep] {
+				t.Errorf("internal/fact has forbidden internal dependency %q", dep)
+			}
+		}
+	}
 }

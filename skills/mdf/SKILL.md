@@ -89,11 +89,11 @@ disable-model-invocation: true
 
 ### 3.3 双视图增量事实审阅与更新（fact-audit / fact-update）
 
-- **状态**：预留子槽位（由 Step 3B 填充）。
-- **规划职责**：双视图 `index(B) ∪ index(W/H)` 捕获冲突、遗漏与 `DELETED_SURFACE`。
-- **并行锚点**：独立于 `3.1` 与 `3.2` 子槽位维护。
-- **文档原则**：一条可观察契约只住一页，当前事实不混写未来计划。
-- **只读承诺**：`--against [--quick]` 零本地状态副作用。
+- **命令入口**：`$mdf fa`（同义 `$mdf fact-audit`）支持 `[--against <ref>] [--quick] [--read-only] [--record-clean [--note <text>]] [--candidate <worktree|head>] [--model <hint>] [--output <path>]`；`$mdf fu`（同义 `$mdf fact-update`）支持 `[--verify | --close [--note <text>]] [--against <ref>] [--candidate <worktree|head>] [--model <hint>] [<path>...]`；日常交付分支可选执行 `$mdf consolidate [--summary <text>]... [--category <cat>] [--issue <ref>]... [--breaking] [--slug <slug>] [--dry-run] [--check]` 幂等维护 `changes/unreleased/<slug>.md`。
+- **双视图 `index(B) ∪ index(W/H)` 与四级有序契约归属**：Stage 1 纯内存双端分类差集确保空集与无关配置 `0ms` 静默直通；Stage 2 以单轮局部 `BlobLoader` 严格隔离 `B/H/W` 视图（未入库 `W` 文件并发变更且对象 `missing` 时零副作用报 `ERR_FACT_FAILED` 提示原位重跑重算，普通 I/O 保持 `ERR_INTERNAL`），并按“非根模块路径 → 模块事实文档 `DocModules` → 根模块 `path: "."` → 去消费方且防跨版互删的外部契约精确引用”四级有序回退准确归属契约，捕获 4 类 `DELETED_SURFACE` 与配置增删契约。
+- **严格 1 跳传播与 `#35` 层 1 减噪**：上游契约变化仅沿 `B ∪ T` `depends_on` 传播 1 跳至直接消费方（绝不 2 跳扩散，私有实现修改零跨模块广播）；多页模块未链接私有实现变更/删除仅投递 `OverviewDocs ∪ ContractLinkedDocs` 并将无关叶页折叠入 `omitted_leaf_docs`（零 `.mdf/evidence.lock`）。
+- **文档事实原则与局部闭合**：一条可观察契约只住一页，当前事实不混写未来计划；`$mdf fu --verify` / `--close` 修订落盘后仅自动重检并闭合受影响 `check + fa`（写入 `"fact"` section 的跨视图 `fact_digest`，从 `W` 提交至 `H` 自动继承），物理不触发无关 `verify` 或 `cr`。
+- **只读与幂等承诺**：`$mdf fa --against <ref> [--quick]` 与 `--read-only` 保证 100% 零本地状态副作用；日常 `$mdf consolidate` 对字节一致的现有片段零写盘、零改 `mtime` 幂等跳过，且 `changes/**` 保持硬隔离不击穿 `verify`/`cr`/`fa` 缓存。
 
 <!-- SLOT:3.3:END -->
 

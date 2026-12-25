@@ -48,6 +48,11 @@ const (
 	ErrForgeNotFound Code = "ERR_FORGE_NOT_FOUND"
 	// ErrForgeResponse indicates malformed, truncated, inconsistent, or stale forge API responses.
 	ErrForgeResponse Code = "ERR_FORGE_RESPONSE"
+
+	// Step 3B (fact)
+	// ErrFactFailed indicates deterministic fact-audit quick check failure, dirty submodule blocking clean record,
+	// or unstored worktree blob concurrent mismatch requiring recomputation.
+	ErrFactFailed Code = "ERR_FACT_FAILED"
 )
 
 // Error is a structured error carrying a stable machine Code.
