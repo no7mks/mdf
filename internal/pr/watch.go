@@ -263,6 +263,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		}
 
 		checks := filterCurrentHeadChecks(snap.Checks, pull.HeadSHA)
+		pruneUnobservedKnownRuns(checks, maxSeenAttempt, knownRunIDs)
 
 		// Rule #2: merged.
 		if pull.Merged {
@@ -410,6 +411,28 @@ func hasStaleAttempt(checks []forge.CheckItem, maxSeen map[int64]int) bool {
 		}
 	}
 	return false
+}
+
+func pruneUnobservedKnownRuns(checks []forge.CheckItem, maxSeen map[int64]int, known map[int64]bool) {
+	if len(known) == 0 && len(maxSeen) == 0 {
+		return
+	}
+	observed := make(map[int64]bool, len(checks))
+	for _, c := range checks {
+		if c.RunID > 0 {
+			observed[c.RunID] = true
+		}
+	}
+	for id := range known {
+		if !observed[id] {
+			delete(known, id)
+		}
+	}
+	for id := range maxSeen {
+		if !observed[id] {
+			delete(maxSeen, id)
+		}
+	}
 }
 
 func recordObservedRuns(checks []forge.CheckItem, maxSeen map[int64]int, known map[int64]bool) {
