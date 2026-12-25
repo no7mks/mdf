@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from mdf_test_support import git, payload
+from mdf_test_support import git, mdf, payload
 from support_delivery import commit
 from support_github_flow import error_of
 from support_reconcile import repository, change, prepare, spec_file, apply, call
@@ -42,6 +42,52 @@ def test_external_release_without_change_and_idempotence(python_exe, tmp_path, g
     assert payload(apply(python_exe, work, spec))["result"]["already_recorded"]
     assert git(work, "rev-parse", "HEAD").stdout == before
     assert git(repo, "cat-file", "-t", "v1.3.0").stdout.strip() == "commit"
+
+
+def removed_spec(tmp_path, work, released):
+    spec = spec_file(tmp_path, work, released)
+    data = json.loads(spec.read_text())
+    data["changes"][0].update(release_notes={"Removed": ["移除旧入口"]}, breaking=True)
+    spec.write_text(json.dumps(data))
+    return spec
+
+
+def test_tagged_history_retains_actual_bump_and_rechecks_source(python_exe, tmp_path):
+    repo = repository(tmp_path)
+    released = change(repo)
+    git(repo, "tag", "-a", "v1.3.0", "-m", "已发布")
+    later = change(repo, "later")
+    work = prepare(python_exe, repo)
+    payload(apply(python_exe, work, removed_spec(tmp_path, work, released)))
+    root = work / "changes/1.3.0/CHANGE.md"
+    meta, body = read_frontmatter(root)
+    assert meta["breaking"] and meta["release_notes"]["Removed"] == ["移除旧入口"]
+    assert "最低升级幅度：major" in body and "实际升级幅度：minor" in body
+    check = ("check", "--repo", str(work), "--profile", "objects", "--scope", "full")
+    payload(mdf(python_exe, *check))
+    root.write_text(root.read_text().replace(released, later))
+    invalid = mdf(python_exe, *check)
+    assert invalid.returncode == 2
+    assert {"release.semver", "change.release_record"} <= {f["code"] for f in json.loads(invalid.stdout)["findings"]}
+
+
+@pytest.mark.parametrize("source", ["new", "commit", "other-tag"])
+def test_small_bump_requires_preexisting_matching_version_tag(python_exe, tmp_path, source):
+    repo = repository(tmp_path)
+    if source == "new":
+        git(repo, "switch", "-c", "release/1.3.0")
+    released = change(repo)
+    extra = ()
+    if source == "commit":
+        extra = ("--commit", released)
+    elif source == "other-tag":
+        git(repo, "tag", "external")
+        extra = ("--tag", "external")
+    work = prepare(python_exe, repo, "1.3.0", *extra)
+    result = apply(python_exe, work, removed_spec(tmp_path, work, released))
+    assert error_of(result)["error"] == "invalid_version"
+    assert not (work / "changes/1.3.0").exists()
+    assert not git(work, "status", "--porcelain").stdout
 
 
 @pytest.mark.parametrize("current", ["same", "added", "ambiguous"])
