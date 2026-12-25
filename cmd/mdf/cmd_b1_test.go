@@ -866,3 +866,82 @@ modules:
 		t.Fatalf("internal/orphan/x.go must trigger unowned_source, got stderr=%q", errS)
 	}
 }
+
+// TestB1_CloseOutInProcessUnitAndPinGuards exercises close-out arg parsing, H-tree pin/config
+// loading, shell quoting, and in-process close-out branches for direct coverage & verification.
+func TestB1_CloseOutInProcessUnitAndPinGuards(t *testing.T) {
+	// 1) parseCloseOutArgs with --into and error cases.
+	parsed, err := parseCloseOutArgs([]string{
+		"--branch", "feat/x", "--into", "support/1.0", "--pr", "12",
+		"--repo", "owner/repo", "--keep-local-branch", "--keep-remote-branch", "--dry-run",
+	})
+	if err != nil || parsed.into != "support/1.0" || parsed.prNumber != 12 || !parsed.keepLocalBranch || !parsed.keepRemoteBranch || !parsed.dryRun {
+		t.Fatalf("parseCloseOutArgs valid = (%+v, %v)", parsed, err)
+	}
+	if got := buildCloseOutFollowupCommand("feat/my branch's", parsed); !strings.Contains(got, "'feat/my branch'\\''s'") || !strings.Contains(got, "--into support/1.0") || !strings.Contains(got, "--pr 12") || !strings.Contains(got, "--repo owner/repo") || !strings.Contains(got, "--keep-local-branch") || !strings.Contains(got, "--keep-remote-branch") || !strings.Contains(got, "--dry-run") {
+		t.Fatalf("buildCloseOutFollowupCommand unexpected: %q", got)
+	}
+	if shellQuoteArg("") != "''" {
+		t.Fatalf("shellQuoteArg('') = %q", shellQuoteArg(""))
+	}
+	for _, bad := range [][]string{
+		{"--into"}, {"--into", "refs/heads/v4"}, {"--into", "v4", "--into=v4"},
+		{"--into", "0123456789abcdef0123456789abcdef01234567"},
+	} {
+		_, err := parseCloseOutArgs(bad)
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	}
+
+	// 2) H-tree pin mismatch / bad config in close-out (in-process).
+	t.Setenv("MDF_CONFIG_HOME", t.TempDir())
+	_, repo, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: local\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "base")
+
+	st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/pin-bad"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha64 := strings.Repeat("a", 64)
+	writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", "trunk: v4\nmerge_mode: local\nmdf_version: v4.0.0\nmdf_checksums_sha256: "+sha64+"\n")
+	writeFileDel(t, st.WorktreePath, ".agents/skills/mdf/boot.sh", "#!/bin/sh\nMDF_VERSION=\"v4.0.0\"\nMDF_CHECKSUMS_SHA256=\""+sha64+"\"\n")
+	// Missing boot.ps1 in H -> ERR_PIN_MISMATCH!
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: half pin")
+
+	reg := NewRegistry()
+	reg.Register(newCloseOutCommand(prWatchDeps{}))
+	cmdCO, _ := reg.Lookup("close-out")
+	var outB, errB bytes.Buffer
+	err = cmdCO.Run(&Context{Stdout: &outB, Stderr: &errB, WorkDir: repo, Registry: reg}, []string{"--branch", "feat/pin-bad"})
+	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+
+	// Add matching boot.ps1 and merge into v4 -> close-out inside dry-run + outside apply succeed in-process!
+	writeFileDel(t, st.WorktreePath, ".agents/skills/mdf/boot.ps1", "# ps1\n$MdfVersion = \"v4.0.0\"\n$MdfChecksumsSha256 = \""+sha64+"\"\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: full pin")
+	runGitDel(t, repo, "merge", "--no-ff", "-m", "merge pin", "feat/pin-bad")
+
+	outB.Reset()
+	errB.Reset()
+	if err := cmdCO.Run(&Context{Stdout: &outB, Stderr: &errB, WorkDir: st.WorktreePath, Registry: reg}, []string{"--dry-run"}); err != nil {
+		t.Fatalf("in-process dry-run inside close-out failed: %v", err)
+	}
+	if !strings.Contains(outB.String(), `"caller_inside_worktree"`) {
+		t.Fatalf("expected caller_inside_worktree in dry-run output: %s", outB.String())
+	}
+
+	// Local mode forbids --pr / --repo -> ERR_INVALID_USAGE.
+	err = cmdCO.Run(&Context{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, WorkDir: repo, Registry: reg}, []string{"--branch", "feat/pin-bad", "--pr", "5"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// Outside apply removes worktree, branch, and state!
+	outB.Reset()
+	errB.Reset()
+	if err := cmdCO.Run(&Context{Stdout: &outB, Stderr: &errB, WorkDir: repo, Registry: reg}, []string{"--branch", "feat/pin-bad"}); err != nil {
+		t.Fatalf("in-process outside close-out failed: %v", err)
+	}
+	if !strings.Contains(outB.String(), `"worktree_removed": true`) || !strings.Contains(outB.String(), `"local_branch_removed": true`) {
+		t.Fatalf("unexpected outside close-out output: %s", outB.String())
+	}
+}

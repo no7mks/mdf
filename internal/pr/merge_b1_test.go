@@ -265,4 +265,87 @@ func TestMergeLocalB1_SymlinkAncestorDirSwapCaseRenameDualBaseAndAbortFail(t *te
 		// Manual recovery: git merge --abort cleans MERGE_HEAD.
 		runGitPR(t, repo, "merge", "--abort")
 	})
+
+	// 5) Target directory rename maps branch additions into renamed dir (blocks ignored collision in renamed dir)
+	//    + untracked symlink leaf + untracked dir obstacle + disjoint orphan branch.
+	t.Run("dir_rename_collision_special_leaf_untracked_dir_and_disjoint", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		runGitPR(t, repo, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo, "olddir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "olddir", "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "olddir", "b.txt"), []byte("b\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: add olddir")
+
+		// Branch adds olddir/c.ignored (force-added).
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/dirren", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "olddir", "c.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", "-f", "olddir/c.ignored")
+		runGitPR(t, wt, "commit", "-m", "feat: add olddir/c.ignored")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		// Target renames olddir -> newdir and puts gitignored newdir/c.ignored on disk!
+		runGitPR(t, repo, "mv", "olddir", "newdir")
+		runGitPR(t, repo, "commit", "-m", "refactor: olddir -> newdir")
+		if err := os.WriteFile(filepath.Join(repo, "newdir", "c.ignored"), []byte("LOCAL-KEEP\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		before := testutil.SnapshotDir(t, repo)
+		_, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/dirren", TargetRef: "v4", LocalHeadOID: head,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		testutil.AssertRepoUnchanged(t, repo, before)
+		_ = os.Remove(filepath.Join(repo, "newdir", "c.ignored"))
+
+		// Also test untracked symlink leaf at newdir/c.ignored -> blocked ERR_WORKTREE_UNCLEAN!
+		if err := os.Symlink("a.txt", filepath.Join(repo, "newdir", "c.ignored")); err != nil {
+			t.Fatal(err)
+		}
+		_, err = pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/dirren", TargetRef: "v4", LocalHeadOID: head,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		_ = os.Remove(filepath.Join(repo, "newdir", "c.ignored"))
+
+		// Also test untracked directory at newdir/c.ignored -> blocked ERR_WORKTREE_UNCLEAN!
+		if err := os.MkdirAll(filepath.Join(repo, "newdir", "c.ignored"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err = pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/dirren", TargetRef: "v4", LocalHeadOID: head,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		_ = os.RemoveAll(filepath.Join(repo, "newdir", "c.ignored"))
+
+		// Now clean -> merge succeeds!
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/dirren", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("dir-rename recovery merge failed: %+v err=%v", mRes, err)
+		}
+
+		// Disjoint orphan branch (no merge-base -> falls back to emptyTreeOID, git merge fails without MERGE_HEAD -> ERR_INTERNAL).
+		repoD, wtD := initMergeB1Repo(t)
+		runGitPR(t, repoD, "worktree", "add", "--orphan", "-b", "feat/orphan", wtD)
+		if err := os.WriteFile(filepath.Join(wtD, "orph.txt"), []byte("o\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wtD, "add", "orph.txt")
+		runGitPR(t, wtD, "commit", "-m", "orphan")
+		headD := runGitPR(t, wtD, "rev-parse", "HEAD")
+		_, err = pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wtD, MergeMode: "local", Branch: "feat/orphan", TargetRef: "v4", LocalHeadOID: headD,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	})
 }
