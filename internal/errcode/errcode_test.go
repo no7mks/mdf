@@ -140,6 +140,12 @@ func TestCodeOf(t *testing.T) {
 			wantCode: errcode.ErrForgeResponse,
 			wantOK:   true,
 		},
+		{
+			name:     "fact failed error",
+			err:      errcode.New(errcode.ErrFactFailed, "unrevised deleted surface"),
+			wantCode: errcode.ErrFactFailed,
+			wantOK:   true,
+		},
 	}
 
 	for _, tc := range tests {

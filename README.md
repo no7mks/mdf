@@ -30,6 +30,9 @@ CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 | `mdf status [--against <ref>]` | 以只读探针输出当前仓库分支分类、基线拓扑与工作树/提交树各域待检范围（JSON） |
 | `mdf check [--full\|--strict] [--against <ref>]` | 执行纯 Go 确定性静态检查（默认分支增量范围，空集 `0ms` 直通；`--full`/`--strict` 校验全仓 7 类不变式） |
 | `mdf validate [--against <ref>]` | `mdf check --full` 的顶层别名，执行全仓确定性静态检查 |
+| `mdf fa` / `mdf fact-audit` | 执行双视图增量事实审阅（`--against <ref>` 只读旁路、`--quick` 确定性快检、`--record-clean` 闭合落账、`--candidate <worktree\|head>`） |
+| `mdf fu` / `mdf fact-update` | 准备事实文档更新计划、修订后局部复核（`--verify`）或仅闭合受影响 `check + fa`（`--close`，零触发无关 `verify`/`cr`） |
+| `mdf consolidate` | 在交付分支幂等生成或校验日常变更片段 `changes/unreleased/<slug>.md`（`--summary`/`--category`/`--issue`/`--breaking`/`--dry-run`/`--check`） |
 
 > 其余交付、验证、审查与发布子命令将按 `#115` 路线图在后续 Wave 逐步落地，不在当前阶段预埋空壳命令。
 

@@ -151,6 +151,21 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  fact:
+    path: internal/fact
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - gitprobe
+      - scope
+      - store
+      - factindex
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/fact"
+    lint_cmd: "go vet ./internal/fact"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   pr:
     path: internal/pr
     depends_on:
@@ -171,11 +186,13 @@ modules:
       - scope
       - store
       - factindex
+      - changelog
       - forge
       - check
       - worktree
       - verify
       - review
+      - fact
       - pr
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"

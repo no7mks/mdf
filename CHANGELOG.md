@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 完成 MDF v4 Wave 2 双视图增量事实审阅/更新引擎与日常幂等片段命令（`#115` Step 3B）：
+  - 新增 `internal/fact`（双视图 `index(B) ∪ index(W/H)`、四级有序回退契约归属与防跨版互删合并、4 类 `DELETED_SURFACE`、严格 1 跳 `depends_on` 传播、`#35` 多页模块层 1 减噪与已删私有文件回退、跨 `W → H` 内容寻址 `fact_digest`、单轮视图隔离 `BlobLoader` 与未入库 `W` 并发失配首错拦截及 `"fact"` 分段状态缓存）与 `ERR_FACT_FAILED` 错误码。
+  - 在 `internal/factindex` 增加同 `(path, oid)` 预填 `ParsedDocs` 最小守卫；在 `internal/changelog/fragment.go` 实现 `changes/unreleased/<slug>.md` 确定性解析/格式化与零二次写入幂等落盘。
+  - 新增 `mdf fa` / `mdf fact-audit`、`mdf fu` / `mdf fact-update`（修订后仅闭合受影响 `check + fa`，零触发无关 `verify`/`cr`）与日常 `mdf consolidate` 自注册命令，并填充 `skills/mdf/SKILL.md` `SLOT:3.3`。
 - 完成 MDF v4 Wave 1 三层双向索引、`CHANGELOG` 解析与确定性 `check` 引擎（`#115` Step 2A）：
   - 新增 `internal/factindex`（三层去噪代码↔文档双向索引图、零正则单遍 Markdown 剥离、`FactDocs`/`OrdinaryCheckDocs` 拆分、显式契约优先保留、`FSBlobReader` 祖先 symlink 边界防护）。
   - 新增 `internal/changelog`（根 `CHANGELOG.md` 章节解析/幂等格式化、去 `v` 归一化版本判重与 `changes/` 片段及 `<semver>/` 归档校验）。

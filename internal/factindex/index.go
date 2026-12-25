@@ -537,39 +537,47 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 		if readBlob == nil {
 			return errcode.New(errcode.ErrInternal, "factindex: nil BlobReader")
 		}
-		parsedList := make([]ParsedMarkdown, len(toParse))
-		errs := make([]error, len(toParse))
-
-		workers := boundedWorkers(len(toParse))
-
-		jobs := make(chan int, len(toParse))
-		for i := range toParse {
-			jobs <- i
-		}
-		close(jobs)
-
-		var wg sync.WaitGroup
-		wg.Add(workers)
-		for w := 0; w < workers; w++ {
-			go func() {
-				defer wg.Done()
-				for i := range jobs {
-					data, err := readBlob(toParse[i])
-					if err != nil {
-						errs[i] = err
-						continue
-					}
-					parsedList[i] = ParseMarkdown(toParse[i], data)
-				}
-			}()
-		}
-		wg.Wait()
-
-		for i, err := range errs {
-			if err != nil {
-				return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read markdown %q", toParse[i]), err)
+		needRead := make([]string, 0, len(toParse))
+		for _, docPath := range toParse {
+			if _, ok := idx.ParsedDocs[docPath]; !ok {
+				needRead = append(needRead, docPath)
 			}
-			idx.ParsedDocs[toParse[i]] = parsedList[i]
+		}
+		if len(needRead) > 0 {
+			parsedList := make([]ParsedMarkdown, len(needRead))
+			errs := make([]error, len(needRead))
+
+			workers := boundedWorkers(len(needRead))
+
+			jobs := make(chan int, len(needRead))
+			for i := range needRead {
+				jobs <- i
+			}
+			close(jobs)
+
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for i := range jobs {
+						data, err := readBlob(needRead[i])
+						if err != nil {
+							errs[i] = err
+							continue
+						}
+						parsedList[i] = ParseMarkdown(needRead[i], data)
+					}
+				}()
+			}
+			wg.Wait()
+
+			for i, err := range errs {
+				if err != nil {
+					return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read markdown %q", needRead[i]), err)
+				}
+				idx.ParsedDocs[needRead[i]] = parsedList[i]
+			}
 		}
 	}
 

@@ -1,0 +1,1320 @@
+package fact
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/factindex"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
+)
+
+type analysisResult struct {
+	report AuditReport
+	cfgB   config.RepoConfig
+	cfgT   config.RepoConfig
+}
+
+func analyze(opts Options) (analysisResult, error) {
+	cand := normalizeCandidate(opts.Candidate)
+	loader := opts.ensureLoader()
+
+	treeB := opts.Probe.B
+	treeT := opts.Probe.W
+	if cand == CandidateHead {
+		treeT = opts.Probe.H
+	}
+
+	cfgT, cfgB, baseValid, baseCorrupted, err := ResolveConfigs(opts.Probe, opts.EffectiveConfig.Repo, cand, loader)
+	if err != nil {
+		return analysisResult{}, err
+	}
+	if cErr := loader.ConcurrentErr(); cErr != nil {
+		return analysisResult{}, cErr
+	}
+
+	branchKind := opts.Projection.BranchKind
+	if branchKind == "" {
+		branchKind = scope.ClassifyBranch(opts.Probe.Branch, opts.Probe.Detached, opts.Probe.Unborn, opts.Repo.Root, cfgT)
+	}
+
+	rep := AuditReport{
+		Candidate:           cand,
+		TargetRef:           opts.EffectiveConfig.TargetRef,
+		Branch:              opts.Probe.Branch,
+		BranchKind:          branchKind,
+		DeliverySlug:        opts.slug(),
+		BaseOID:             opts.Probe.BaseOID,
+		HeadOID:             opts.Probe.HeadOID,
+		BaseConfigCorrupted: baseCorrupted,
+	}
+
+	// Stage 1a: Zero tree diff -> 0ms silent pass, zero BuildTreeOnly, zero I/O.
+	diffs := gitprobe.DiffTree(treeB, treeT)
+	if len(diffs) == 0 {
+		rep.EmptyScope = true
+		rep.Status = StatusPassed
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	}
+
+	diffSet := make(map[string]gitprobe.TreeDiff, len(diffs))
+	for _, d := range diffs {
+		diffSet[d.Path] = d
+	}
+
+	dirtySubmodules := collectDirtySubmodules(diffs, cfgB, cfgT)
+	if len(dirtySubmodules) > 0 {
+		rep.SubmoduleDirty = true
+	}
+
+	// Stage 1a+: O(|diffs|) zero-scan fast filter when .mdf/config.yaml is unchanged and base config is valid.
+	// Since cfgB == cfgT, any path outside diffSet has identical classification in B and T.
+	_, cfgChanged := diffSet[".mdf/config.yaml"]
+	if !cfgChanged && baseValid && len(dirtySubmodules) == 0 && !diffsMayTouchFactDomain(diffs, cfgT) {
+		rep.EmptyScope = true
+		rep.Status = StatusPassed
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	}
+
+	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check (concurrent B & T scans).
+	var idxB, idxT *factindex.Index
+	var wgBuild sync.WaitGroup
+	wgBuild.Add(2)
+	go func() {
+		defer wgBuild.Done()
+		idxB = factindex.BuildTreeOnly(cfgB, treeB)
+	}()
+	go func() {
+		defer wgBuild.Done()
+		idxT = factindex.BuildTreeOnly(cfgT, treeT)
+	}()
+	wgBuild.Wait()
+
+	rulesB := collectTreeRefs(treeB, cfgB.ReviewRules)
+	rulesT := collectTreeRefs(treeT, cfgT.ReviewRules)
+	reviewRulesChanged := !equalStringSlices(sortedUnique(cfgB.ReviewRules), sortedUnique(cfgT.ReviewRules)) || !equalTreeRefs(rulesB, rulesT)
+
+	if !hasStage1FactTrigger(diffSet, cfgB, cfgT, idxB, idxT, baseValid, reviewRulesChanged, len(dirtySubmodules) > 0) {
+		rep.EmptyScope = true
+		rep.Status = StatusPassed
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	}
+
+	// Stage 2: Prefetch B/H differing blobs (at most 1 cat-file --batch) and populate dual-view FactDocs
+	// with same-(path, oid) ParsedDocs reuse and priority ConcurrentErr() checks.
+	if err := loader.Prefetch(cand); err != nil {
+		return analysisResult{}, err
+	}
+
+	errB := idxB.PopulateDocs(loader.BaseReader(), idxB.FactDocs)
+	if cErr := loader.ConcurrentErr(); cErr != nil {
+		return analysisResult{}, cErr
+	}
+	if errB != nil {
+		return analysisResult{}, errB
+	}
+
+	for d := range idxT.FactDocs {
+		if pm, ok := idxB.ParsedDocs[d]; ok {
+			bEntry, bOK := treeB.Get(d)
+			tEntry, tOK := treeT.Get(d)
+			if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
+				idxT.ParsedDocs[d] = pm
+			}
+		}
+	}
+
+	errT := idxT.PopulateDocs(loader.CandidateReader(cand), idxT.FactDocs)
+	if cErr := loader.ConcurrentErr(); cErr != nil {
+		return analysisResult{}, cErr
+	}
+	if errT != nil {
+		return analysisResult{}, errT
+	}
+
+	// Prepare reachability tables & consumer maps on B and T.
+	reachB := buildReachability(cfgB.Modules)
+	reachT := buildReachability(cfgT.Modules)
+	reachUnion := buildUnionReachability(cfgB.Modules, cfgT.Modules)
+	consumers := buildDirectConsumers(cfgB.Modules, cfgT.Modules)
+
+	primarySet := make(map[string]struct{})
+	relatedSet := make(map[string]struct{})
+	omittedSet := make(map[string]struct{})
+	deletedFactSet := make(map[string]struct{})
+	impactedModSet := make(map[string]struct{})
+	impactedSrcSet := make(map[string]struct{})
+	changedFactDocs := make([]string, 0)
+	var signals []SurfaceSignal
+
+	addPrimary := func(docs ...string) {
+		for _, d := range docs {
+			if _, ok := idxT.FactDocs[d]; ok {
+				primarySet[d] = struct{}{}
+			}
+		}
+	}
+	addRelated := func(docs ...string) {
+		for _, d := range docs {
+			if _, ok := idxT.FactDocs[d]; ok {
+				relatedSet[d] = struct{}{}
+			}
+		}
+	}
+	addNoiseReduced := func(mod string, toPrimary bool) {
+		keep, omitted := moduleNoiseReducedTargets(idxT, mod)
+		if toPrimary {
+			addPrimary(keep...)
+		} else {
+			addRelated(keep...)
+		}
+		for _, leaf := range omitted {
+			omittedSet[leaf] = struct{}{}
+		}
+	}
+	anyTouched := func(docs []string) bool {
+		for _, d := range docs {
+			if _, ok := diffSet[d]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// === Dimension 1: DIRECT_FACT_DOC ===
+	factDocUnion := unionKeySet(idxB.FactDocs, idxT.FactDocs)
+	for _, d := range factDocUnion {
+		_, inB := idxB.FactDocs[d]
+		_, inT := idxT.FactDocs[d]
+		_, inDiff := diffSet[d]
+		if !inDiff && inB == inT {
+			continue
+		}
+		if inT {
+			addPrimary(d)
+			changedFactDocs = append(changedFactDocs, d)
+			for _, m := range idxT.DocModules[d] {
+				impactedModSet[m] = struct{}{}
+			}
+			for _, src := range idxT.DocExactSources[d] {
+				impactedSrcSet[src] = struct{}{}
+			}
+			signals = append(signals, SurfaceSignal{
+				Kind:               SignalDirectFactDoc,
+				Path:               d,
+				Module:             firstOrEmpty(idxT.DocModules[d]),
+				DocTouchedOnBranch: true,
+			})
+		} else {
+			deletedFactSet[d] = struct{}{}
+			for _, m := range idxB.DocModules[d] {
+				impactedModSet[m] = struct{}{}
+				if mc, survives := cfgT.Modules[m]; survives && !mc.DocsNone && len(idxT.ModuleFactDocs[m]) == 0 {
+					signals = append(signals, SurfaceSignal{
+						Kind:   SignalUndocumentedModule,
+						Module: m,
+						Path:   d,
+						Reason: "module lost all fact docs after deletion or exclusion",
+					})
+				}
+			}
+		}
+	}
+
+	// Precompute per-module contract counts on B and T using four-tier ordered fallback.
+	baseModContracts := make(map[string]int)
+	baseContractOwners := make(map[string][]string, len(idxB.Contracts))
+	baseContractTier := make(map[string]int, len(idxB.Contracts))
+	for p := range idxB.Contracts {
+		owners, tier := contractModules(p, cfgB, idxB, reachB)
+		baseContractOwners[p] = owners
+		baseContractTier[p] = tier
+		for _, m := range owners {
+			baseModContracts[m]++
+		}
+	}
+	candModContracts := make(map[string]int)
+	candContractOwners := make(map[string][]string, len(idxT.Contracts))
+	candContractTier := make(map[string]int, len(idxT.Contracts))
+	for p := range idxT.Contracts {
+		owners, tier := contractModules(p, cfgT, idxT, reachT)
+		candContractOwners[p] = owners
+		candContractTier[p] = tier
+		for _, m := range owners {
+			candModContracts[m]++
+		}
+	}
+
+	// Precompute per-module behavioral source counts on B and T.
+	baseModSources := make(map[string]int)
+	for _, m := range idxB.SourceModule {
+		baseModSources[m]++
+	}
+	candModSources := make(map[string]int)
+	for _, m := range idxT.SourceModule {
+		candModSources[m]++
+	}
+
+	// === Dimension 2: DELETED_SURFACE (rules ①②③④) ===
+	// Rule ①: Explicit contract file deleted from T.
+	for _, p := range sortedKeySlice(idxB.Contracts) {
+		if _, existsT := treeT.Get(p); existsT {
+			continue
+		}
+		ownersB := baseContractOwners[p]
+		ownerSet := sliceToSet(ownersB)
+		survSet := make(map[string]struct{})
+		if len(ownersB) > 0 {
+			for _, m := range ownersB {
+				impactedModSet[m] = struct{}{}
+				for _, d := range idxB.ModuleFactDocs[m] {
+					if _, ok := idxT.FactDocs[d]; ok {
+						survSet[d] = struct{}{}
+					}
+				}
+				for _, d := range idxT.ModuleFactDocs[m] {
+					if _, ok := idxT.FactDocs[d]; ok {
+						survSet[d] = struct{}{}
+					}
+				}
+			}
+			for _, d := range idxB.SourceExactDocs[p] {
+				if _, ok := idxT.FactDocs[d]; !ok {
+					continue
+				}
+				dMods := idxB.DocModules[d]
+				if len(dMods) == 0 || setsIntersect(dMods, ownerSet) {
+					survSet[d] = struct{}{}
+				}
+			}
+		} else {
+			for _, d := range idxB.SourceExactDocs[p] {
+				if _, ok := idxT.FactDocs[d]; ok {
+					survSet[d] = struct{}{}
+				}
+			}
+		}
+		survDocs := sortedKeySlice(survSet)
+		addPrimary(survDocs...)
+		signals = append(signals, SurfaceSignal{
+			Kind:               SignalDeletedSurface,
+			Path:               p,
+			Module:             firstOrEmpty(ownersB),
+			Reason:             "contract_deleted",
+			SurvivingDocs:      survDocs,
+			DocTouchedOnBranch: anyTouched(survDocs),
+		})
+	}
+
+	// Rule ②: Module contract surface emptied (|C_B(M)| > 0 && |C_T(M)| == 0).
+	for _, m := range sortedIntMapKeys(baseModContracts) {
+		if baseModContracts[m] <= 0 || candModContracts[m] > 0 {
+			continue
+		}
+		impactedModSet[m] = struct{}{}
+		survSet := make(map[string]struct{})
+		for _, d := range idxB.ModuleFactDocs[m] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				survSet[d] = struct{}{}
+			}
+		}
+		for _, d := range idxT.ModuleFactDocs[m] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				survSet[d] = struct{}{}
+			}
+		}
+		survDocs := sortedKeySlice(survSet)
+		addPrimary(survDocs...)
+		signals = append(signals, SurfaceSignal{
+			Kind:               SignalDeletedSurface,
+			Module:             m,
+			Reason:             "module_contracts_emptied",
+			SurvivingDocs:      survDocs,
+			DocTouchedOnBranch: anyTouched(survDocs),
+		})
+	}
+
+	// Rule ③: Whole module removed or behavioral sources emptied while old module docs survive.
+	for _, m := range sortedModuleNames(cfgB.Modules) {
+		_, survivesInCfg := cfgT.Modules[m]
+		emptied := !survivesInCfg || (baseModSources[m] > 0 && candModSources[m] == 0)
+		if !emptied {
+			continue
+		}
+		var survDocs []string
+		for _, d := range idxB.ModuleFactDocs[m] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				survDocs = append(survDocs, d)
+			}
+		}
+		if len(survDocs) == 0 {
+			continue
+		}
+		sort.Strings(survDocs)
+		impactedModSet[m] = struct{}{}
+		addPrimary(survDocs...)
+		signals = append(signals, SurfaceSignal{
+			Kind:               SignalDeletedSurface,
+			Module:             m,
+			Reason:             "module_or_sources_emptied",
+			SurvivingDocs:      survDocs,
+			DocTouchedOnBranch: anyTouched(survDocs),
+		})
+	}
+
+	// Rule ④: Surviving fact doc's own-module exact tracked files deleted / silently stripped.
+	for _, d := range sortedKeySlice(idxB.FactDocs) {
+		if _, survivesT := idxT.FactDocs[d]; !survivesT {
+			continue
+		}
+		exactB := idxB.DocExactSources[d]
+		if len(exactB) == 0 {
+			continue
+		}
+		docMods := sliceToSet(idxB.DocModules[d])
+		var ownTracked []string
+		var deletedOwn []string
+		for _, f := range exactB {
+			var fOwners []string
+			if _, isContract := idxB.Contracts[f]; isContract {
+				fOwners = baseContractOwners[f]
+			} else if m, ok := idxB.SourceModule[f]; ok {
+				fOwners = []string{m}
+			}
+			isOwn := false
+			if len(docMods) > 0 {
+				isOwn = setsIntersect(fOwners, docMods)
+			} else {
+				isOwn = len(fOwners) == 0
+			}
+			if !isOwn {
+				continue
+			}
+			ownTracked = append(ownTracked, f)
+			if _, existsT := treeT.Get(f); !existsT {
+				deletedOwn = append(deletedOwn, f)
+			}
+		}
+		if len(deletedOwn) == 0 {
+			continue
+		}
+		exactTSet := sliceToSet(idxT.DocExactSources[d])
+		removedEdge := false
+		for _, f := range deletedOwn {
+			if _, stillTracked := exactTSet[f]; !stillTracked {
+				removedEdge = true
+				break
+			}
+		}
+		if len(deletedOwn) == len(ownTracked) || removedEdge {
+			addPrimary(d)
+			for m := range docMods {
+				impactedModSet[m] = struct{}{}
+			}
+			signals = append(signals, SurfaceSignal{
+				Kind:               SignalDeletedSurface,
+				Path:               d,
+				Module:             firstOrEmpty(idxB.DocModules[d]),
+				Reason:             "tracked_surface_deleted",
+				SurvivingDocs:      []string{d},
+				DocTouchedOnBranch: anyTouched([]string{d}),
+			})
+		}
+	}
+
+	// === Dimension 3: ContractDelta & strict 1-hop UPSTREAM_CONTRACT_CHANGED ===
+	contractDeltaSet := make(map[string]struct{})
+	for _, p := range unionKeySet(idxB.Contracts, idxT.Contracts) {
+		_, inB := idxB.Contracts[p]
+		_, inT := idxT.Contracts[p]
+		_, inDiff := diffSet[p]
+		if inDiff || inB != inT {
+			contractDeltaSet[p] = struct{}{}
+		}
+	}
+	contractDelta := sortedKeySlice(contractDeltaSet)
+
+	for _, p := range contractDelta {
+		impactedSrcSet[p] = struct{}{}
+		owners := mergeContractOwners(
+			baseContractOwners[p], baseContractTier[p],
+			candContractOwners[p], candContractTier[p],
+			reachB, reachT, reachUnion,
+		)
+
+		exactDocsTSet := make(map[string]struct{})
+		for _, d := range idxB.SourceExactDocs[p] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				exactDocsTSet[d] = struct{}{}
+			}
+		}
+		for _, d := range idxT.SourceExactDocs[p] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				exactDocsTSet[d] = struct{}{}
+			}
+		}
+		exactDocsT := sortedKeySlice(exactDocsTSet)
+		addPrimary(exactDocsT...)
+
+		if len(owners) == 0 && len(exactDocsT) == 0 {
+			_, factB := idxB.FactDocs[p]
+			_, factT := idxT.FactDocs[p]
+			if !factB && !factT {
+				signals = append(signals, SurfaceSignal{
+					Kind:   SignalUnmappedContract,
+					Path:   p,
+					Reason: "contract has no owning module or fact doc link",
+				})
+			}
+		}
+
+		for _, u := range owners {
+			impactedModSet[u] = struct{}{}
+			if mcU, ok := cfgT.Modules[u]; ok && !mcU.DocsNone {
+				if len(idxT.ModuleFactDocs[u]) == 0 {
+					signals = append(signals, SurfaceSignal{
+						Kind:   SignalUndocumentedModule,
+						Module: u,
+						Path:   p,
+						Reason: "owning module of changed contract has 0 fact docs",
+					})
+				} else if !setsIntersect(idxT.ModuleFactDocs[u], exactDocsTSet) {
+					// Ensure owning module's own docs are never masked by a consumer's exact link.
+					addNoiseReduced(u, true)
+				}
+			}
+
+			// Strict 1-hop propagation to direct consumers in B U T (surviving & !docs:none).
+			for _, c := range consumers[u] {
+				impactedModSet[c] = struct{}{}
+				signals = append(signals, SurfaceSignal{
+					Kind:     SignalUpstreamContractChanged,
+					Module:   c,
+					Upstream: u,
+					Path:     p,
+					Reason:   fmt.Sprintf("direct upstream %q contract %q changed", u, p),
+				})
+				if len(idxT.ModuleFactDocs[c]) == 0 {
+					signals = append(signals, SurfaceSignal{
+						Kind:   SignalUndocumentedModule,
+						Module: c,
+						Path:   p,
+						Reason: "direct consumer module has 0 fact docs",
+					})
+				} else {
+					addNoiseReduced(c, false)
+				}
+			}
+		}
+	}
+
+	// Local module topology change (only changed modules, never repo-wide broadcast).
+	if _, cfgChanged := diffSet[".mdf/config.yaml"]; cfgChanged {
+		allMods := unionModuleNames(cfgB.Modules, cfgT.Modules)
+		for _, m := range allMods {
+			mcB, okB := cfgB.Modules[m]
+			mcT, okT := cfgT.Modules[m]
+			if !okT {
+				impactedModSet[m] = struct{}{}
+				continue
+			}
+			if mcT.DocsNone {
+				if !okB || !moduleFactConfigEqual(mcB, mcT) {
+					impactedModSet[m] = struct{}{}
+				}
+				continue
+			}
+			if !baseValid || !okB || !moduleFactConfigEqual(mcB, mcT) {
+				impactedModSet[m] = struct{}{}
+				signals = append(signals, SurfaceSignal{
+					Kind:   SignalModuleTopologyChanged,
+					Module: m,
+					Reason: "module fact topology changed in .mdf/config.yaml",
+				})
+				if len(idxT.ModuleFactDocs[m]) == 0 {
+					signals = append(signals, SurfaceSignal{
+						Kind:   SignalUndocumentedModule,
+						Module: m,
+						Reason: "module with changed topology has 0 fact docs",
+					})
+				} else if ov := idxT.OverviewDocs[m]; len(ov) > 0 {
+					addRelated(ov...)
+				} else {
+					addRelated(idxT.ModuleFactDocs[m]...)
+				}
+			}
+		}
+	}
+
+	// === Dimension 4: PRIVATE_IMPL_FALLBACK (#35) & deleted unlinked private fallback ===
+	sourceUnion := unionStringMapKeys(idxB.SourceModule, idxT.SourceModule)
+	for _, p := range sourceUnion {
+		if _, isCB := idxB.Contracts[p]; isCB {
+			continue
+		}
+		if _, isCT := idxT.Contracts[p]; isCT {
+			continue
+		}
+		modB := idxB.SourceModule[p]
+		modT := idxT.SourceModule[p]
+		_, inDiff := diffSet[p]
+		if !inDiff && modB == modT {
+			continue
+		}
+
+		impactedSrcSet[p] = struct{}{}
+		exactDocsTSet := make(map[string]struct{})
+		for _, d := range idxB.SourceExactDocs[p] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				exactDocsTSet[d] = struct{}{}
+			}
+		}
+		for _, d := range idxT.SourceExactDocs[p] {
+			if _, ok := idxT.FactDocs[d]; ok {
+				exactDocsTSet[d] = struct{}{}
+			}
+		}
+		if len(exactDocsTSet) > 0 {
+			addPrimary(sortedKeySlice(exactDocsTSet)...)
+			if modB != "" {
+				impactedModSet[modB] = struct{}{}
+			}
+			if modT != "" {
+				impactedModSet[modT] = struct{}{}
+			}
+			continue
+		}
+
+		// No exact docs: fall back via B U T owning modules (including renamed module path match for deleted p).
+		ownerSet := make(map[string]struct{})
+		if modB != "" {
+			ownerSet[modB] = struct{}{}
+		}
+		if modT != "" {
+			ownerSet[modT] = struct{}{}
+		}
+		if _, existsT := treeT.Get(p); !existsT && modB != "" {
+			if _, survives := cfgT.Modules[modB]; !survives {
+				if renamed, ok := longestModulePathMatch(p, cfgT.Modules, true); ok {
+					ownerSet[renamed] = struct{}{}
+				}
+			}
+		}
+		for _, m := range sortedKeySlice(ownerSet) {
+			impactedModSet[m] = struct{}{}
+			mcT, survives := cfgT.Modules[m]
+			if !survives || candModSources[m] == 0 {
+				continue
+			}
+			if mcT.DocsNone {
+				continue
+			}
+			if len(idxT.ModuleFactDocs[m]) == 0 {
+				signals = append(signals, SurfaceSignal{
+					Kind:   SignalUndocumentedModule,
+					Module: m,
+					Path:   p,
+					Reason: "module with changed source has 0 fact docs",
+				})
+				continue
+			}
+			addNoiseReduced(m, false)
+			signals = append(signals, SurfaceSignal{
+				Kind:   SignalPrivateImplFallback,
+				Module: m,
+				Path:   p,
+			})
+		}
+	}
+
+	// Unowned behavioral sources in T that are changed/new or under !baseValid.
+	unownedBSet := sliceToSet(idxB.UnownedSources)
+	for _, p := range idxT.UnownedSources {
+		_, inDiff := diffSet[p]
+		_, wasUnowned := unownedBSet[p]
+		if inDiff || !wasUnowned || !baseValid {
+			impactedSrcSet[p] = struct{}{}
+			signals = append(signals, SurfaceSignal{
+				Kind:   SignalUnownedSource,
+				Path:   p,
+				Reason: "behavioral source under source_roots is not owned by any declared module",
+			})
+		}
+	}
+
+	// === Dimension 5: review_rules ===
+	if reviewRulesChanged {
+		signals = append(signals, SurfaceSignal{
+			Kind:   SignalReviewRulesChanged,
+			Reason: "review_rules configuration or files changed",
+		})
+	}
+	rep.ReviewRules = rulesT
+
+	// Finalize deduplicated, deterministic sets.
+	for d := range primarySet {
+		delete(relatedSet, d)
+		delete(omittedSet, d)
+	}
+	for d := range relatedSet {
+		delete(omittedSet, d)
+	}
+
+	rep.PrimaryDocs = sortedKeySlice(primarySet)
+	rep.RelatedDocs = sortedKeySlice(relatedSet)
+	rep.OmittedLeafDocs = sortedKeySlice(omittedSet)
+	rep.DeletedFactDocs = sortedKeySlice(deletedFactSet)
+	rep.ImpactedModules = sortedKeySlice(impactedModSet)
+	for _, sm := range dirtySubmodules {
+		impactedSrcSet[sm] = struct{}{}
+	}
+	rep.ImpactedSources = sortedKeySlice(impactedSrcSet)
+	rep.Signals = dedupeSortSignals(signals)
+	rep.ImpactNotice = ComputeImpactNotice(cfgT, changedFactDocs)
+
+	// Docs-none-only final check: if zero docs, zero deleted docs, zero signals, and no dirty submodule -> EmptyScope!
+	if len(rep.PrimaryDocs) == 0 && len(rep.RelatedDocs) == 0 && len(rep.DeletedFactDocs) == 0 &&
+		len(rep.Signals) == 0 && !rep.SubmoduleDirty {
+		rep.EmptyScope = true
+		rep.Status = StatusPassed
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	}
+
+	allImpactedDocs := make([]string, 0, len(rep.PrimaryDocs)+len(rep.RelatedDocs)+len(rep.DeletedFactDocs))
+	allImpactedDocs = append(allImpactedDocs, rep.PrimaryDocs...)
+	allImpactedDocs = append(allImpactedDocs, rep.RelatedDocs...)
+	allImpactedDocs = append(allImpactedDocs, rep.DeletedFactDocs...)
+
+	rep.FactDigest = computeFactDigest(digestInput{
+		baseValid:       baseValid,
+		cfgB:            cfgB,
+		cfgT:            cfgT,
+		treeB:           treeB,
+		treeT:           treeT,
+		impactedModules: rep.ImpactedModules,
+		impactedPaths:   rep.ImpactedSources,
+		impactedDocs:    allImpactedDocs,
+		rulesB:          rulesB,
+		rulesT:          rulesT,
+	})
+
+	return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+}
+
+// diffsMayTouchFactDomain conservatively checks in O(|diffs|) whether any changed path
+// could belong to FactDocs, Contracts, ReviewRules, SourceModule, or UnownedSources when cfgB == cfgT.
+func diffsMayTouchFactDomain(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) bool {
+	factRoots := cfg.FactRoots
+	if len(factRoots) == 0 && !cfg.Present {
+		factRoots = config.DefaultFactRoots
+	}
+	for _, d := range diffs {
+		p := d.Path
+		if scope.MatchesAnyPrefix(p, cfg.Contracts) || scope.MatchesAnyPrefix(p, cfg.ReviewRules) {
+			return true
+		}
+		if strings.HasSuffix(p, ".md") {
+			for _, mc := range cfg.Modules {
+				if scope.MatchesAnyPrefix(p, mc.Docs) {
+					return true
+				}
+			}
+			isADR := p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
+			if scope.MatchesAnyPrefix(p, factRoots) && !isADR && !scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) && !factindex.IsExcludedDirSegment(p) {
+				return true
+			}
+			continue
+		}
+		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || factindex.IsTestFile(p) || factindex.IsGeneratedFile(p) {
+			continue
+		}
+		if scope.MatchesAnyPrefix(p, cfg.SourceRoots) {
+			return true
+		}
+		for _, mc := range cfg.Modules {
+			if scope.PathMatchesPrefix(p, mc.Path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasStage1FactTrigger implements the exact 5-condition Stage 1 filter immune to unrelated configs/files.
+func hasStage1FactTrigger(
+	diffSet map[string]gitprobe.TreeDiff,
+	cfgB, cfgT config.RepoConfig,
+	idxB, idxT *factindex.Index,
+	baseValid bool,
+	reviewRulesChanged bool,
+	hasDirtySubmodule bool,
+) bool {
+	if reviewRulesChanged || hasDirtySubmodule {
+		return true
+	}
+	// 1) FactDocs diff or symmetric difference.
+	if !keySetsEqual(idxB.FactDocs, idxT.FactDocs) {
+		return true
+	}
+	for p := range diffSet {
+		if _, ok := idxB.FactDocs[p]; ok {
+			return true
+		}
+		if _, ok := idxT.FactDocs[p]; ok {
+			return true
+		}
+	}
+	// 2) Contracts diff or symmetric difference (pure config contract add/remove).
+	if !keySetsEqual(idxB.Contracts, idxT.Contracts) {
+		return true
+	}
+	for p := range diffSet {
+		if _, ok := idxB.Contracts[p]; ok {
+			return true
+		}
+		if _, ok := idxT.Contracts[p]; ok {
+			return true
+		}
+	}
+	// 3) ReviewRules hit in diffSet (already covered if files changed, double-check prefix match).
+	for p := range diffSet {
+		if scope.MatchesAnyPrefix(p, cfgB.ReviewRules) || scope.MatchesAnyPrefix(p, cfgT.ReviewRules) {
+			return true
+		}
+	}
+	// 4) Behavioral source diff, ownership change, or newly unowned sources.
+	unownedBSet := sliceToSet(idxB.UnownedSources)
+	for _, p := range idxT.UnownedSources {
+		if _, inDiff := diffSet[p]; inDiff {
+			return true
+		}
+		if _, was := unownedBSet[p]; !was {
+			return true
+		}
+	}
+	for _, p := range idxB.UnownedSources {
+		if _, inDiff := diffSet[p]; inDiff {
+			return true
+		}
+	}
+	for p := range diffSet {
+		if _, ok := idxB.SourceModule[p]; ok {
+			return true
+		}
+		if _, ok := idxT.SourceModule[p]; ok {
+			return true
+		}
+	}
+	if len(idxB.SourceModule) != len(idxT.SourceModule) {
+		return true
+	}
+	for p, mB := range idxB.SourceModule {
+		if mT, ok := idxT.SourceModule[p]; !ok || mT != mB {
+			return true
+		}
+	}
+	// 5) Module fact topology changed or corrupted base config.
+	if _, cfgChanged := diffSet[".mdf/config.yaml"]; cfgChanged {
+		if !baseValid {
+			return true
+		}
+		for _, m := range unionModuleNames(cfgB.Modules, cfgT.Modules) {
+			mcB, okB := cfgB.Modules[m]
+			mcT, okT := cfgT.Modules[m]
+			if okB != okT || !moduleFactConfigEqual(mcB, mcT) {
+				// Pure internal docs:none module with 0 contracts and 0 surviving docs on both sides is immune.
+				if okB && okT && mcB.DocsNone && mcT.DocsNone &&
+					len(idxB.ModuleFactDocs[m]) == 0 && len(idxT.ModuleFactDocs[m]) == 0 {
+					continue
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contractModules implements the R2 / R2-1 four-tier ordered fallback for a single view V:
+//   Tier 1: Non-root module path longest exact-segment prefix (mc.Path != ".")
+//   Tier 2: idxV.DocModules[p] explicit module fact-doc ownership
+//   Tier 3: Root module mc.Path == "." fallback (sorted last-wins consistent with factindex)
+//   Tier 4: External contract SourceExactDocs fallback, pruning transitive downstream consumers on cfgV DAG
+func contractModules(
+	p string,
+	cfgV config.RepoConfig,
+	idxV *factindex.Index,
+	reachV map[string]map[string]bool,
+) ([]string, int) {
+	if _, ok := idxV.Contracts[p]; !ok {
+		return nil, 0
+	}
+
+	// Tier 1: non-root module path longest prefix.
+	if mod, ok := longestModulePathMatch(p, cfgV.Modules, false); ok {
+		return []string{mod}, 1
+	}
+
+	// Tier 2: explicit module fact-doc ownership (never swallowed by path:"." root).
+	if mods := idxV.DocModules[p]; len(mods) > 0 {
+		return sortedUnique(mods), 2
+	}
+
+	// Tier 3: root module (path == ".") fallback.
+	if rootMod, ok := rootModuleMatch(cfgV.Modules); ok {
+		return []string{rootMod}, 3
+	}
+
+	// Tier 4: unowned external contract exact-reference fallback, pruning downstream consumers.
+	rawRefSet := make(map[string]struct{})
+	for _, d := range idxV.SourceExactDocs[p] {
+		for _, m := range idxV.DocModules[d] {
+			if _, exists := cfgV.Modules[m]; exists {
+				rawRefSet[m] = struct{}{}
+			}
+		}
+	}
+	if len(rawRefSet) == 0 {
+		return nil, 4
+	}
+	rawRefs := sortedKeySlice(rawRefSet)
+	var kept []string
+	for _, m := range rawRefs {
+		pruned := false
+		for _, u := range rawRefs {
+			if u != m && reachV[m][u] {
+				pruned = true
+				break
+			}
+		}
+		if !pruned {
+			kept = append(kept, m)
+		}
+	}
+	return kept, 4
+}
+
+// mergeContractOwners merges B and T single-view contract owners.
+// Explicit owners (Tier 1-3 on either side) are kept unconditionally; pure Tier-4 external
+// candidates are pruned only under the asymmetric acyclic condition (reach_V(m, u) && !reach_{D^+}(u, m))
+// so cross-version dependency reversals never mutually eliminate both sides.
+func mergeContractOwners(
+	ownersB []string, tierB int,
+	ownersT []string, tierT int,
+	reachB, reachT, reachUnion map[string]map[string]bool,
+) []string {
+	uSet := make(map[string]struct{}, len(ownersB)+len(ownersT))
+	for _, m := range ownersB {
+		uSet[m] = struct{}{}
+	}
+	for _, m := range ownersT {
+		uSet[m] = struct{}{}
+	}
+	if len(uSet) == 0 {
+		return nil
+	}
+	allU := sortedKeySlice(uSet)
+
+	keep := make(map[string]struct{}, len(allU))
+	// Explicit Tier 1-3 owners are kept unconditionally.
+	if tierB >= 1 && tierB <= 3 {
+		for _, m := range ownersB {
+			keep[m] = struct{}{}
+		}
+	}
+	if tierT >= 1 && tierT <= 3 {
+		for _, m := range ownersT {
+			keep[m] = struct{}{}
+		}
+	}
+	// Pure Tier-4 candidates checked asymmetrically against union reachability D^+.
+	checkTier4 := func(cands []string, reachV map[string]map[string]bool) {
+		for _, m := range cands {
+			if _, already := keep[m]; already {
+				continue
+			}
+			eliminated := false
+			for _, u := range allU {
+				if u != m && reachV[m][u] && !reachUnion[u][m] {
+					eliminated = true
+					break
+				}
+			}
+			if !eliminated {
+				keep[m] = struct{}{}
+			}
+		}
+	}
+	if tierB == 4 {
+		checkTier4(ownersB, reachB)
+	}
+	if tierT == 4 {
+		checkTier4(ownersT, reachT)
+	}
+	return sortedKeySlice(keep)
+}
+
+func longestModulePathMatch(p string, mods map[string]config.ModuleConfig, includeRoot bool) (string, bool) {
+	bestMod := ""
+	bestDepth := -1
+	for _, name := range sortedModuleNames(mods) {
+		mp := mods[name].Path
+		if mp == "" {
+			continue
+		}
+		if mp == "." {
+			if !includeRoot {
+				continue
+			}
+			if bestDepth <= 0 {
+				bestDepth = 0
+				bestMod = name
+			}
+			continue
+		}
+		if !scope.PathMatchesPrefix(p, mp) {
+			continue
+		}
+		depth := strings.Count(mp, "/") + 1
+		if depth >= bestDepth {
+			bestDepth = depth
+			bestMod = name
+		}
+	}
+	return bestMod, bestDepth >= 0
+}
+
+func rootModuleMatch(mods map[string]config.ModuleConfig) (string, bool) {
+	rootMod := ""
+	found := false
+	// Sorted iteration last-wins matches factindex/index.go:341-346 segTrie.insert semantics.
+	for _, name := range sortedModuleNames(mods) {
+		if mods[name].Path == "." {
+			rootMod = name
+			found = true
+		}
+	}
+	return rootMod, found
+}
+
+func buildReachability(mods map[string]config.ModuleConfig) map[string]map[string]bool {
+	reach := make(map[string]map[string]bool, len(mods))
+	for m := range mods {
+		visited := make(map[string]bool)
+		queue := append([]string(nil), mods[m].DependsOn...)
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			if mc, ok := mods[cur]; ok {
+				queue = append(queue, mc.DependsOn...)
+			}
+		}
+		reach[m] = visited
+	}
+	return reach
+}
+
+func buildUnionReachability(modsB, modsT map[string]config.ModuleConfig) map[string]map[string]bool {
+	adj := make(map[string]map[string]struct{})
+	addEdges := func(mods map[string]config.ModuleConfig) {
+		for m, mc := range mods {
+			if adj[m] == nil {
+				adj[m] = make(map[string]struct{})
+			}
+			for _, dep := range mc.DependsOn {
+				adj[m][dep] = struct{}{}
+				if adj[dep] == nil {
+					adj[dep] = make(map[string]struct{})
+				}
+			}
+		}
+	}
+	addEdges(modsB)
+	addEdges(modsT)
+
+	reach := make(map[string]map[string]bool, len(adj))
+	for m := range adj {
+		visited := make(map[string]bool)
+		queue := make([]string, 0, len(adj[m]))
+		for dep := range adj[m] {
+			queue = append(queue, dep)
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if visited[cur] {
+				continue
+			}
+			visited[cur] = true
+			for next := range adj[cur] {
+				if !visited[next] {
+					queue = append(queue, next)
+				}
+			}
+		}
+		reach[m] = visited
+	}
+	return reach
+}
+
+func buildDirectConsumers(modsB, modsT map[string]config.ModuleConfig) map[string][]string {
+	revSet := make(map[string]map[string]struct{})
+	add := func(mods map[string]config.ModuleConfig) {
+		for consumer, mc := range mods {
+			mcT, survives := modsT[consumer]
+			if !survives || mcT.DocsNone {
+				continue
+			}
+			for _, up := range mc.DependsOn {
+				if revSet[up] == nil {
+					revSet[up] = make(map[string]struct{})
+				}
+				revSet[up][consumer] = struct{}{}
+			}
+		}
+	}
+	add(modsB)
+	add(modsT)
+
+	out := make(map[string][]string, len(revSet))
+	for up, set := range revSet {
+		out[up] = sortedKeySlice(set)
+	}
+	return out
+}
+
+func moduleNoiseReducedTargets(idx *factindex.Index, mod string) (keep, omitted []string) {
+	docs := idx.ModuleFactDocs[mod]
+	if len(docs) <= 1 {
+		return append([]string(nil), docs...), nil
+	}
+	keepSet := make(map[string]struct{}, len(idx.OverviewDocs[mod])+2)
+	for _, d := range idx.OverviewDocs[mod] {
+		keepSet[d] = struct{}{}
+	}
+	for _, d := range docs {
+		for _, s := range idx.DocExactSources[d] {
+			if _, isContract := idx.Contracts[s]; isContract {
+				keepSet[d] = struct{}{}
+				break
+			}
+		}
+	}
+	if len(keepSet) == 0 {
+		return append([]string(nil), docs...), nil
+	}
+	for _, d := range docs {
+		if _, ok := keepSet[d]; ok {
+			keep = append(keep, d)
+		} else {
+			omitted = append(omitted, d)
+		}
+	}
+	return keep, omitted
+}
+
+func collectDirtySubmodules(diffs []gitprobe.TreeDiff, cfgB, cfgT config.RepoConfig) []string {
+	var out []string
+	for _, d := range diffs {
+		if !d.ToExist || !d.To.SubmoduleDirty {
+			continue
+		}
+		if scope.MatchesAnyPrefix(d.Path, cfgB.Contracts) ||
+			scope.MatchesAnyPrefix(d.Path, cfgT.Contracts) ||
+			scope.MatchesAnyPrefix(d.Path, cfgB.SourceRoots) ||
+			scope.MatchesAnyPrefix(d.Path, cfgT.SourceRoots) ||
+			scope.MatchesAnyPrefix(d.Path, cfgB.FactRoots) ||
+			scope.MatchesAnyPrefix(d.Path, cfgT.FactRoots) ||
+			!scope.IsHardIsolated(d.Path, true) {
+			out = append(out, d.Path)
+		}
+	}
+	return sortedUnique(out)
+}
+
+func collectTreeRefs(tree gitprobe.TreeView, prefixes []string) []scope.TreeRef {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	seen := make(map[string]scope.TreeRef)
+	for _, pref := range sortedUnique(prefixes) {
+		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
+			seen[p] = scope.TreeRef{Path: p, Mode: e.Mode, OID: e.OID}
+		})
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]scope.TreeRef, 0, len(seen))
+	for _, ref := range seen {
+		out = append(out, ref)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
+}
+
+func moduleFactConfigEqual(a, b config.ModuleConfig) bool {
+	return a.Path == b.Path &&
+		a.DocsNone == b.DocsNone &&
+		equalStringSlices(sortedUnique(a.Docs), sortedUnique(b.Docs)) &&
+		equalStringSlices(sortedUnique(a.DependsOn), sortedUnique(b.DependsOn))
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalTreeRefs(a, b []scope.TreeRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func keySetsEqual(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func unionKeySet(a, b map[string]struct{}) []string {
+	m := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		m[k] = struct{}{}
+	}
+	for k := range b {
+		m[k] = struct{}{}
+	}
+	return sortedKeySlice(m)
+}
+
+func unionStringMapKeys(a, b map[string]string) []string {
+	m := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		m[k] = struct{}{}
+	}
+	for k := range b {
+		m[k] = struct{}{}
+	}
+	return sortedKeySlice(m)
+}
+
+func unionModuleNames(a, b map[string]config.ModuleConfig) []string {
+	m := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		m[k] = struct{}{}
+	}
+	for k := range b {
+		m[k] = struct{}{}
+	}
+	return sortedKeySlice(m)
+}
+
+func sortedKeySlice(m map[string]struct{}) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedIntMapKeys(m map[string]int) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sliceToSet(items []string) map[string]struct{} {
+	m := make(map[string]struct{}, len(items))
+	for _, it := range items {
+		m[it] = struct{}{}
+	}
+	return m
+}
+
+func setsIntersect(items []string, set map[string]struct{}) bool {
+	for _, it := range items {
+		if _, ok := set[it]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func firstOrEmpty(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	return items[0]
+}
+
+func dedupeSortSignals(in []SurfaceSignal) []SurfaceSignal {
+	if len(in) == 0 {
+		return nil
+	}
+	sort.Slice(in, func(i, j int) bool {
+		a, b := in[i], in[j]
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Module != b.Module {
+			return a.Module < b.Module
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		if a.Upstream != b.Upstream {
+			return a.Upstream < b.Upstream
+		}
+		return a.Reason < b.Reason
+	})
+	out := make([]SurfaceSignal, 0, len(in))
+	for _, s := range in {
+		if len(out) > 0 {
+			prev := out[len(out)-1]
+			if prev.Kind == s.Kind && prev.Module == s.Module && prev.Path == s.Path &&
+				prev.Upstream == s.Upstream && prev.Reason == s.Reason &&
+				prev.DocTouchedOnBranch == s.DocTouchedOnBranch &&
+				equalStringSlices(prev.SurvivingDocs, s.SurvivingDocs) {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
