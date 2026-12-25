@@ -43,11 +43,13 @@ func initWorktreeE2ERepo(t *testing.T, wsRoot, name string) string {
 }
 
 func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
+	t.Parallel()
 	// Single static binary build reused across all subtests to stay well within smoke budget.
 	bin := buildStaticBinary(t)
 
 	// N-2B-01 & N-2B-02: Invalid args & non-git dir paired negatives.
 	t.Run("N-2B-01 and N-2B-02 invalid args and non-git dir recover", func(t *testing.T) {
+		t.Parallel()
 		nonGit := t.TempDir()
 		before := testutil.SnapshotDir(t, nonGit)
 		for _, args := range [][]string{
@@ -101,6 +103,7 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 
 	// Full start -> status -> to deploy (no drift) -> squash (tree-identical, 0 rebase/push) + N-2B-03/04/05/11/12/13.
 	t.Run("start, to deploy, squash, and paired negatives E2E", func(t *testing.T) {
+		t.Parallel()
 		wsRoot := t.TempDir()
 		repo := initWorktreeE2ERepo(t, wsRoot, "demo")
 
@@ -249,6 +252,7 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 }
 
 func TestGitHintsReadOnlyAndZeroExecE2E(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	wsRoot := t.TempDir()
 	repo := initWorktreeE2ERepo(t, wsRoot, "hints")
