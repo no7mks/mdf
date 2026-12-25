@@ -182,6 +182,7 @@ modules:
       - errcode
       - config
       - skillassets
+      - gitprobe
     extra_inputs:
       - .github/workflows/release.yml
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/dist"
