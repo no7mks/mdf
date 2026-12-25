@@ -751,9 +751,10 @@ func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wt
 		return errcode.New(errcode.ErrInternal, fmt.Sprintf("git merge-base --all failed (exit %d): %s", mbRes.ExitCode, strings.TrimSpace(string(mbRes.Stderr))))
 	}
 
-	// 2) Aggregate candidate write paths across all bases B (add/modify/type-change/copy + target directory renames).
+	// 2) Aggregate candidate write paths across all bases B (add/modify/type-change/copy).
 	candSet := make(map[string]struct{})
-	for _, b := range bases {
+	writesByBase := make([][]string, len(bases))
+	for i, b := range bases {
 		dtRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "diff-tree", "--no-commit-id", "-r", "--no-renames", "-z", "--diff-filter=AMTC", b, localHeadOID)
 		if err != nil {
 			return err
@@ -762,46 +763,17 @@ func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wt
 			return errcode.New(errcode.ErrInternal, fmt.Sprintf("git diff-tree failed: %s", strings.TrimSpace(string(dtRes.Stderr))))
 		}
 		baseWrites := parseDiffTreeRawPaths(dtRes.Stdout)
+		writesByBase[i] = baseWrites
 		for _, p := range baseWrites {
 			candSet[p] = struct{}{}
-		}
-		if len(baseWrites) == 0 {
-			continue
-		}
-		renRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "diff-tree", "--no-commit-id", "-r", "-M", "-z", "--diff-filter=R", b, targetTip)
-		if err != nil {
-			return err
-		}
-		if renRes.ExitCode == 0 {
-			dirMap := parseTargetDirRenames(renRes.Stdout)
-			for _, p := range baseWrites {
-				pDir := path.Dir(p)
-				if pDir == "." {
-					pDir = ""
-				}
-				for oldDir, newDirs := range dirMap {
-					if pDir == oldDir || (oldDir != "" && strings.HasPrefix(p, oldDir+"/")) {
-						rel := strings.TrimPrefix(p, oldDir+"/")
-						if oldDir == "" {
-							rel = p
-						}
-						for _, nd := range newDirs {
-							mapped := rel
-							if nd != "" {
-								mapped = nd + "/" + rel
-							}
-							candSet[mapped] = struct{}{}
-						}
-					}
-				}
-			}
 		}
 	}
 	if len(candSet) == 0 {
 		return nil
 	}
 
-	// 3) Read targetTip tracked paths once to distinguish tracked vs untracked/ignored entries.
+	// 3) Read targetTip tracked paths once to distinguish tracked vs untracked/ignored entries
+	// and to detect which source directories were completely removed in targetTip.
 	ltRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "ls-tree", "-r", "-z", "--name-only", targetTip)
 	if err != nil {
 		return err
@@ -830,6 +802,34 @@ func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wt
 		}
 	}
 
+	// 4) Map candidate writes across directories renamed away in targetTip.
+	for i, b := range bases {
+		baseWrites := writesByBase[i]
+		if len(baseWrites) == 0 {
+			continue
+		}
+		renRes, err := runGit(ctx, exec, wtPath, true, "--no-optional-locks", "diff-tree", "--no-commit-id", "-r", "-M", "-z", "--diff-filter=R", b, targetTip)
+		if err != nil {
+			return err
+		}
+		if renRes.ExitCode == 0 {
+			dirMap := parseTargetDirRenames(renRes.Stdout, trackedDirs)
+			for _, p := range baseWrites {
+				for oldDir, newDirs := range dirMap {
+					if rel, ok := strings.CutPrefix(p, oldDir+"/"); ok {
+						for _, nd := range newDirs {
+							mapped := rel
+							if nd != "" {
+								mapped = nd + "/" + rel
+							}
+							candSet[mapped] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	isTrackedInTarget := func(relPath, fullPath string, fi os.FileInfo) bool {
 		if _, ok := trackedFiles[relPath]; ok {
 			return true
@@ -843,7 +843,7 @@ func preflightMergeLocalOverwrite(ctx context.Context, exec forge.ExecRunner, wt
 		return false
 	}
 
-	// 4) Walk candidate write paths segment-by-segment with os.Lstat (never following symlinks).
+	// 5) Walk candidate write paths segment-by-segment with os.Lstat (never following symlinks).
 	// Existing normal ancestor directories are traversed only, NEVER passed as recursive pathspecs to ls-files.
 	candPaths := make([]string, 0, len(candSet))
 	for p := range candSet {
@@ -953,31 +953,29 @@ func parseDiffTreeRawPaths(raw []byte) []string {
 	return out
 }
 
-func parseTargetDirRenames(raw []byte) map[string][]string {
+func parseTargetDirRenames(raw []byte, trackedDirs map[string]struct{}) map[string][]string {
 	tokens := bytes.Split(raw, []byte{0})
 	dirSet := make(map[string]map[string]struct{})
 	for i := 0; i+2 < len(tokens); i += 3 {
-		meta := string(tokens[i])
-		if meta == "" {
-			continue
+		oldDir := path.Dir(string(tokens[i+1]))
+		newDir := path.Dir(string(tokens[i+2]))
+		for oldDir != "." && oldDir != newDir {
+			if _, exists := trackedDirs[oldDir]; !exists {
+				nd := newDir
+				if nd == "." {
+					nd = ""
+				}
+				if dirSet[oldDir] == nil {
+					dirSet[oldDir] = make(map[string]struct{})
+				}
+				dirSet[oldDir][nd] = struct{}{}
+			}
+			if newDir == "." || path.Base(oldDir) != path.Base(newDir) {
+				break
+			}
+			oldDir = path.Dir(oldDir)
+			newDir = path.Dir(newDir)
 		}
-		oldPath := string(tokens[i+1])
-		newPath := string(tokens[i+2])
-		oldDir := path.Dir(oldPath)
-		newDir := path.Dir(newPath)
-		if oldDir == "." {
-			oldDir = ""
-		}
-		if newDir == "." {
-			newDir = ""
-		}
-		if oldDir == newDir {
-			continue
-		}
-		if dirSet[oldDir] == nil {
-			dirSet[oldDir] = make(map[string]struct{})
-		}
-		dirSet[oldDir][newDir] = struct{}{}
 	}
 	out := make(map[string][]string, len(dirSet))
 	for oldDir, set := range dirSet {

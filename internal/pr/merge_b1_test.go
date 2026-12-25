@@ -349,3 +349,357 @@ func TestMergeLocalB1_SymlinkAncestorDirSwapCaseRenameDualBaseAndAbortFail(t *te
 		testutil.AssertErrCode(t, err, errcode.ErrInternal)
 	})
 }
+
+func TestMergeLocalB1_SingleFileMoveNotDirRenameAndRealDirRenameBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Root single-file move (git mv README.md docs/README.md) must NOT treat repo root as renamed dir;
+	//    branch root additions merge cleanly and unrelated gitignored docs/notes.md stays byte-unchanged.
+	t.Run("root_single_file_move_allows_unrelated_ignored", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("readme\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg", "a.go"), []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.ignored\ndocs/notes.md\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: readme and pkg")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/root-notes", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "notes.md"), []byte("root notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "pkg", "b.go"), []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", ".")
+		runGitPR(t, wt, "commit", "-m", "feat: add notes.md and pkg/b.go")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "mv", "README.md", "docs/README.md")
+		runGitPR(t, repo, "commit", "-m", "docs: move README into docs")
+		wantIgnored := []byte("SECRET-LOCAL\n")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "notes.md"), wantIgnored, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/root-notes", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("root single-file move should not block merge: %+v err=%v", mRes, err)
+		}
+		gotIgnored, err := os.ReadFile(filepath.Join(repo, "docs", "notes.md"))
+		if err != nil || string(gotIgnored) != string(wantIgnored) {
+			t.Fatalf("unrelated ignored docs/notes.md modified: got=%q err=%v", string(gotIgnored), err)
+		}
+		gotNotes, err := os.ReadFile(filepath.Join(repo, "notes.md"))
+		if err != nil || string(gotNotes) != "root notes\n" {
+			t.Fatalf("merged root notes.md mismatch: got=%q err=%v", string(gotNotes), err)
+		}
+	})
+
+	// 2) Subdir single-file move (git mv pkg/README.md docs/README.md) with tracked pkg/a.go remaining
+	//    must NOT treat pkg as renamed dir; unrelated gitignored docs/newfile.md stays byte-unchanged.
+	t.Run("subdir_single_file_move_with_remaining_file_allows_unrelated_ignored", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg", "README.md"), []byte("pkg readme\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg", "a.go"), []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("*.ignored\ndocs/newfile.md\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: pkg readme and a.go")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/pkg-newfile", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "pkg", "newfile.md"), []byte("pkg newfile\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wt, "pkg", "b.go"), []byte("package pkg\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", ".")
+		runGitPR(t, wt, "commit", "-m", "feat: add pkg/newfile.md and pkg/b.go")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "mv", "pkg/README.md", "docs/README.md")
+		runGitPR(t, repo, "commit", "-m", "docs: move pkg/README.md to docs")
+		wantIgnored := []byte("SECRET-LOCAL\n")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "newfile.md"), wantIgnored, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/pkg-newfile", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("subdir single-file move with remaining tracked file should not block merge: %+v err=%v", mRes, err)
+		}
+		gotIgnored, err := os.ReadFile(filepath.Join(repo, "docs", "newfile.md"))
+		if err != nil || string(gotIgnored) != string(wantIgnored) {
+			t.Fatalf("unrelated ignored docs/newfile.md modified: got=%q err=%v", string(gotIgnored), err)
+		}
+		gotNew, err := os.ReadFile(filepath.Join(repo, "pkg", "newfile.md"))
+		if err != nil || string(gotNew) != "pkg newfile\n" {
+			t.Fatalf("merged pkg/newfile.md mismatch: got=%q err=%v", string(gotNew), err)
+		}
+	})
+
+	// 3) Majority files moved (2 of 3) while 1 tracked file remains in old dir -> Git does NOT rename old dir.
+	t.Run("subdir_majority_moved_with_one_remaining_allows_unrelated_ignored", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		runGitPR(t, repo, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"a.go", "b.go", "c.go"} {
+			if err := os.WriteFile(filepath.Join(repo, "pkg", name), []byte("package pkg // "+name+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: pkg a b c")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/pkg-maj", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "pkg", "new.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", "-f", "pkg/new.ignored")
+		runGitPR(t, wt, "commit", "-m", "feat: add pkg/new.ignored")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "mv", "pkg/a.go", "docs/a.go")
+		runGitPR(t, repo, "mv", "pkg/b.go", "docs/b.go")
+		runGitPR(t, repo, "commit", "-m", "refactor: move 2 of 3 files out of pkg")
+		wantIgnored := []byte("SECRET-MAJORITY\n")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "new.ignored"), wantIgnored, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/pkg-maj", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("majority move with remaining file in old dir should not block merge: %+v err=%v", mRes, err)
+		}
+		gotIgnored, err := os.ReadFile(filepath.Join(repo, "docs", "new.ignored"))
+		if err != nil || string(gotIgnored) != string(wantIgnored) {
+			t.Fatalf("unrelated ignored docs/new.ignored modified: got=%q err=%v", string(gotIgnored), err)
+		}
+	})
+
+	// 4) All direct files moved out of pkg/, but tracked subdirectory pkg/sub/x.go stays -> Git does NOT rename pkg/.
+	t.Run("subdir_direct_file_moved_with_tracked_child_dir_allows_unrelated_ignored", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		runGitPR(t, repo, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo, "pkg", "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg", "README.md"), []byte("readme\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg", "sub", "x.go"), []byte("package sub\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: pkg README and sub/x.go")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/pkg-sub", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "pkg", "new.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", "-f", "pkg/new.ignored")
+		runGitPR(t, wt, "commit", "-m", "feat: add pkg/new.ignored")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "mv", "pkg/README.md", "docs/README.md")
+		runGitPR(t, repo, "commit", "-m", "docs: move pkg/README.md")
+		wantIgnored := []byte("SECRET-SUBDIR\n")
+		if err := os.WriteFile(filepath.Join(repo, "docs", "new.ignored"), wantIgnored, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/pkg-sub", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("direct-file move with tracked child subdir should not block merge: %+v err=%v", mRes, err)
+		}
+		gotIgnored, err := os.ReadFile(filepath.Join(repo, "docs", "new.ignored"))
+		if err != nil || string(gotIgnored) != string(wantIgnored) {
+			t.Fatalf("unrelated ignored docs/new.ignored modified: got=%q err=%v", string(gotIgnored), err)
+		}
+	})
+
+	// 5) Real overwrite: single-file directory completely emptied (onlyone/a.txt -> movedone/a.txt)
+	//    triggers native Git directory rename and MUST block ignored collision + recover cleanly.
+	t.Run("single_file_dir_emptied_blocks_real_overwrite_and_recovers", func(t *testing.T) {
+		repo, wt := initMergeB1Repo(t)
+		runGitPR(t, repo, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo, "onlyone"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "onlyone", "a.txt"), []byte("only\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: add single-file dir")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/onlyone", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "onlyone", "c.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", "-f", "onlyone/c.ignored")
+		runGitPR(t, wt, "commit", "-m", "feat: add onlyone/c.ignored")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo, "movedone"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "mv", "onlyone/a.txt", "movedone/a.txt")
+		runGitPR(t, repo, "commit", "-m", "refactor: onlyone -> movedone")
+		if err := os.WriteFile(filepath.Join(repo, "movedone", "c.ignored"), []byte("LOCAL-ONE\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		before := testutil.SnapshotDir(t, repo)
+		_, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/onlyone", TargetRef: "v4", LocalHeadOID: head,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		testutil.AssertRepoUnchanged(t, repo, before)
+
+		if err := os.Remove(filepath.Join(repo, "movedone", "c.ignored")); err != nil {
+			t.Fatal(err)
+		}
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/onlyone", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("recovery after removing movedone/c.ignored failed: %+v err=%v", mRes, err)
+		}
+		got, err := os.ReadFile(filepath.Join(repo, "movedone", "c.ignored"))
+		if err != nil || string(got) != "from-branch\n" {
+			t.Fatalf("expected merged file at movedone/c.ignored, got=%q err=%v", string(got), err)
+		}
+	})
+
+	// 6) Real overwrite: emptied directory moved into repo root (oldroot/a.txt -> a.txt) and
+	//    nested directory rename (oldnest/sub/a.txt -> newnest/moved/sub/a.txt) both block + recover.
+	t.Run("dir_moved_to_root_and_nested_dir_rename_block_real_overwrite", func(t *testing.T) {
+		// 6a) oldroot -> repo root
+		repo, wt := initMergeB1Repo(t)
+		runGitPR(t, repo, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo, "oldroot"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "oldroot", "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: add oldroot")
+
+		runGitPR(t, repo, "worktree", "add", "-b", "feat/oldroot", wt, "v4")
+		if err := os.WriteFile(filepath.Join(wt, "oldroot", "c.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt, "add", "-f", "oldroot/c.ignored")
+		runGitPR(t, wt, "commit", "-m", "feat: add oldroot/c.ignored")
+		head := runGitPR(t, wt, "rev-parse", "HEAD")
+
+		runGitPR(t, repo, "mv", "oldroot/a.txt", "a.txt")
+		runGitPR(t, repo, "commit", "-m", "refactor: oldroot -> root")
+		if err := os.WriteFile(filepath.Join(repo, "c.ignored"), []byte("LOCAL-ROOT\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		before := testutil.SnapshotDir(t, repo)
+		_, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/oldroot", TargetRef: "v4", LocalHeadOID: head,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		testutil.AssertRepoUnchanged(t, repo, before)
+
+		if err := os.Remove(filepath.Join(repo, "c.ignored")); err != nil {
+			t.Fatal(err)
+		}
+		mRes, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt, MergeMode: "local", Branch: "feat/oldroot", TargetRef: "v4", LocalHeadOID: head,
+		})
+		if err != nil || !mRes.Merged {
+			t.Fatalf("recovery after removing root c.ignored failed: %+v err=%v", mRes, err)
+		}
+
+		// 6b) nested directory rename: oldnest/sub/a.txt -> newnest/moved/sub/a.txt, branch adds oldnest/c.ignored
+		repo2, wt2 := initMergeB1Repo(t)
+		runGitPR(t, repo2, "config", "--local", "merge.directoryRenames", "true")
+		if err := os.MkdirAll(filepath.Join(repo2, "oldnest", "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo2, "oldnest", "sub", "a.txt"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo2, "add", ".")
+		runGitPR(t, repo2, "commit", "-m", "feat: add oldnest/sub")
+
+		runGitPR(t, repo2, "worktree", "add", "-b", "feat/oldnest", wt2, "v4")
+		if err := os.WriteFile(filepath.Join(wt2, "oldnest", "c.ignored"), []byte("from-branch\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, wt2, "add", "-f", "oldnest/c.ignored")
+		runGitPR(t, wt2, "commit", "-m", "feat: add oldnest/c.ignored")
+		head2 := runGitPR(t, wt2, "rev-parse", "HEAD")
+
+		if err := os.MkdirAll(filepath.Join(repo2, "newnest"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitPR(t, repo2, "mv", "oldnest", "newnest/moved")
+		runGitPR(t, repo2, "commit", "-m", "refactor: oldnest -> newnest/moved")
+		if err := os.WriteFile(filepath.Join(repo2, "newnest", "moved", "c.ignored"), []byte("LOCAL-NEST\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		before2 := testutil.SnapshotDir(t, repo2)
+		_, err = pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt2, MergeMode: "local", Branch: "feat/oldnest", TargetRef: "v4", LocalHeadOID: head2,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrWorktreeUnclean)
+		testutil.AssertRepoUnchanged(t, repo2, before2)
+
+		if err := os.Remove(filepath.Join(repo2, "newnest", "moved", "c.ignored")); err != nil {
+			t.Fatal(err)
+		}
+		mRes2, err := pr.Merge(ctx, pr.MergeOptions{
+			WorkDir: wt2, MergeMode: "local", Branch: "feat/oldnest", TargetRef: "v4", LocalHeadOID: head2,
+		})
+		if err != nil || !mRes2.Merged {
+			t.Fatalf("recovery after removing newnest/moved/c.ignored failed: %+v err=%v", mRes2, err)
+		}
+	})
+}
