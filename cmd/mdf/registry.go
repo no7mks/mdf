@@ -21,6 +21,7 @@ type Command struct {
 	Group   string
 	Summary string
 	Usage   string
+	Hidden  bool
 	Run     func(ctx *Context, args []string) error
 }
 
@@ -56,10 +57,13 @@ func (r *Registry) Lookup(name string) (Command, bool) {
 	return cmd, ok
 }
 
-// List returns all registered commands sorted deterministically by group and name.
+// List returns all non-hidden registered commands sorted deterministically by group and name.
 func (r *Registry) List() []Command {
 	cmds := make([]Command, 0, len(r.commands))
 	for _, cmd := range r.commands {
+		if cmd.Hidden {
+			continue
+		}
 		cmds = append(cmds, cmd)
 	}
 	sort.Slice(cmds, func(i, j int) bool {

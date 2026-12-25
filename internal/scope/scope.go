@@ -70,10 +70,25 @@ func isDigits(s string) bool {
 	return true
 }
 
+// IsManagedThinEntryPath reports whether repo-relative POSIX path p is one of the 4 managed
+// MDF v4 thin entry files under .agents/skills/mdf/.
+func IsManagedThinEntryPath(p string) bool {
+	switch p {
+	case ".agents/skills/mdf/SKILL.md",
+		".agents/skills/mdf/agents/openai.yaml",
+		".agents/skills/mdf/boot.sh",
+		".agents/skills/mdf/boot.ps1":
+		return true
+	default:
+		return false
+	}
+}
+
 // IsHardIsolated reports whether repo-relative POSIX path p belongs to the
 // hard-isolated narrative/maintenance domain excluded from code_digest and default verify.
-// Note: downstream thin entry ".agents/skills/mdf/**" IS isolated, whereas this repo's
-// own production source "skills/mdf/**" is NOT isolated.
+// Note: only the 4 managed downstream thin entry files under ".agents/skills/mdf/" are isolated,
+// keeping unknown scripts (e.g. legacy mdf_entry.py or rogue.sh) and this repo's own production
+// source "skills/mdf/**" inside normal code_digest and verify boundaries.
 func IsHardIsolated(p string, pinOnlyConfig bool) bool {
 	if p == "docs" || strings.HasPrefix(p, "docs/") {
 		return true
@@ -87,7 +102,7 @@ func IsHardIsolated(p string, pinOnlyConfig bool) bool {
 	if p == "AGENTS.md" || strings.HasSuffix(p, "/AGENTS.md") {
 		return true
 	}
-	if p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") {
+	if IsManagedThinEntryPath(p) {
 		return true
 	}
 	if p == ".mdf/config.yaml" && pinOnlyConfig {
@@ -107,7 +122,7 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 		}
 		seen[p] = struct{}{}
 	}
-	for _, p := range []string{".mdf", "docs", "changes", ".github"} {
+	for _, p := range []string{".mdf", ".agents/skills/mdf", "docs", "changes", ".github"} {
 		add(p)
 	}
 	for _, list := range [][]string{cfg.SourceRoots, cfg.FactRoots, cfg.Contracts, cfg.ReviewRules} {

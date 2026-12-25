@@ -22,6 +22,11 @@ disable-model-invocation: true
    - **零自定义 Git 证明链**：平台能力或权限受限时明示事实并优雅降级，绝不锁死本地工作区。
    - **远端合入即终局**：变更经远端 CI 门禁合入目标分支后，本地收口零重跑测试或审查。
 4. **正常返工与止损**：不设总轮数账本；仅在**同一输入与同一根因假设连续 3 轮无实质进展**时止损汇报（更换已证伪的根因假设或缩小失败用例范围视为有实质进展；等待 CI 或外部授权不计轮次）。`!sudo` 单次直通豁免须如实标记 `skipped (!sudo)`，绝不伪造绿灯。
+5. **目标仓薄入口初始化与升级（`$mdf init` / `$mdf upgrade`）**：
+   - 目标仓通过 `.mdf/config.yaml` 与 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh,boot.ps1}` 实施对称二级 SHA-256 锁定（发布轨 SemVer + 64 位小写 hex；源码轨 40 位 commit SHA + `source:<SHA>`）。
+   - `$mdf init` 支持 `--unpinned`（仅生成无 pin 配置与托管 `.gitignore`）或带 pin 模式（先 `--plan` 只读预览候选摘要，再显式传入 `--version` 与 `--checksums-sha256` 落盘，可选 `--with-ci` 生成 `.github/workflows/mdf-ci.yml`）。
+   - `$mdf upgrade` 强制 `--plan` 独立摘要确认与显式双参写入；默认**不修改**既有 `.github/workflows/mdf-ci.yml` 以保证纯升级落在硬隔离域内仅跑 `< 20ms` `check`（显式 `--with-ci` 才更新 workflow 并按普通差异触发 `verify` 与 `code-review`）；新版先验后落盘，仅升级自身写入或受管产物自检失败时原子回滚保旧，分支既有无关 `check` 违例仅告警不回滚；半边手改损坏时直接运行可信 `mdf upgrade --plan` 与 `mdf upgrade` 即可一步恢复。
+   - 双平台薄入口：POSIX 使用 `sh .agents/skills/mdf/boot.sh <args...>`，Windows 使用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1 <args...>`；优先委托已装 shim，裸机先验后放，校验失败绝不回退 `PATH` 任意版本。
 
 <!-- SLOT:1:BEGIN -->
 

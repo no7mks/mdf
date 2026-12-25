@@ -30,6 +30,8 @@ CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 | `mdf status [--against <ref>]` | 以只读探针输出当前仓库分支分类、基线拓扑与工作树/提交树各域待检范围（JSON） |
 | `mdf check [--full\|--strict] [--against <ref>]` | 执行纯 Go 确定性静态检查（默认分支增量范围，空集 `0ms` 直通；`--full`/`--strict` 校验全仓 7 类不变式） |
 | `mdf validate [--against <ref>]` | `mdf check --full` 的顶层别名，执行全仓确定性静态检查 |
+| `mdf init [--plan] [--unpinned \| --version <ver> [--checksums-sha256 <sum>]] [--with-ci]` | 在目标仓初始化无 pin 配置或对称锁定的薄入口（`boot.{sh,ps1}`、`SKILL.md`、`openai.yaml` 及可选 `mdf-ci.yml`） |
+| `mdf upgrade [--plan] --version <ver> [--checksums-sha256 <sum>] [--with-ci]` | 经 `--plan` 摘要确认与新版自检后原子升级目标仓锁定版本与薄入口（默认保留 `mdf-ci.yml` 保 `< 20ms` `check`，异常回滚保旧） |
 
 > 其余交付、验证、审查与发布子命令将按 `#115` 路线图在后续 Wave 逐步落地，不在当前阶段预埋空壳命令。
 

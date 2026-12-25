@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 )
 
@@ -248,7 +249,7 @@ func VerifyPrebuiltBundle(ctx context.Context, dir string, opts VerifyBundleOpti
 	if strings.TrimSpace(dir) == "" {
 		return BuildResult{}, errcode.New(errcode.ErrInvalidUsage, "prebuilt bundle dir must be non-empty")
 	}
-	if !isLowerHexLen(opts.WantRevision, 40) {
+	if !config.IsLowerHexLen(opts.WantRevision, 40) {
 		return BuildResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("WantRevision must be 40-char lowercase hex, got %q", opts.WantRevision))
 	}
 	if strings.TrimSpace(opts.WantPkgPath) == "" || strings.TrimSpace(opts.WantModulePath) == "" {
