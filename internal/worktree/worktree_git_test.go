@@ -3,6 +3,7 @@ package worktree_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,8 @@ func initV4Repo(t *testing.T, wsRoot, name string) string {
 	runGitWT(t, repo, "config", "user.email", "mdf-test@example.invalid")
 	runGitWT(t, repo, "config", "commit.gpgsign", "false")
 	runGitWT(t, repo, "config", "tag.gpgsign", "false")
+	runGitWT(t, repo, "config", "--local", "gc.auto", "0")
+	runGitWT(t, repo, "config", "--local", "maintenance.auto", "false")
 
 	cfg := "trunk: v4\nmerge_mode: pr\ndisposable_ignored:\n  - build\n  - dist/*.tmp\nsource_roots:\n  - pkg\nmodules:\n  core:\n    path: pkg/core\n    test_cmd: \"go test ./pkg/core\"\n    lint_cmd: \"go vet ./pkg/core\"\n    parallel: true\n"
 	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(cfg), 0o644); err != nil {
@@ -1260,5 +1263,50 @@ func TestGitReleaseExtendedMatrix(t *testing.T) {
 	close(errs)
 	for e := range errs {
 		t.Fatalf("concurrent read failed: %v", e)
+	}
+}
+
+type recordingSnapshotWT struct {
+	errors []string
+}
+
+func (r *recordingSnapshotWT) Helper() {}
+func (r *recordingSnapshotWT) Fatalf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+func (r *recordingSnapshotWT) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+func TestInitV4RepoDisablesLocalAutoMaintenanceAndDetectsLock(t *testing.T) {
+	wsRoot := t.TempDir()
+	repo := initV4Repo(t, wsRoot, "demo")
+
+	if got := runGitWT(t, repo, "config", "--local", "--get", "gc.auto"); got != "0" {
+		t.Fatalf("local gc.auto = %q, want %q", got, "0")
+	}
+	if got := runGitWT(t, repo, "config", "--local", "--get", "maintenance.auto"); got != "false" {
+		t.Fatalf("local maintenance.auto = %q, want %q", got, "false")
+	}
+
+	lockPath := filepath.Join(repo, ".git", "objects", "maintenance.lock")
+	beforeAdd := testutil.SnapshotDir(t, wsRoot)
+	if err := os.WriteFile(lockPath, []byte("lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recAdd := &recordingSnapshotWT{}
+	testutil.AssertRepoUnchanged(recAdd, wsRoot, beforeAdd)
+	if len(recAdd.errors) == 0 || !strings.Contains(recAdd.errors[0], `added "demo/.git/objects/maintenance.lock"`) {
+		t.Fatalf("expected added maintenance.lock detection, got %v", recAdd.errors)
+	}
+
+	beforeRemove := testutil.SnapshotDir(t, wsRoot)
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	recRemove := &recordingSnapshotWT{}
+	testutil.AssertRepoUnchanged(recRemove, wsRoot, beforeRemove)
+	if len(recRemove.errors) == 0 || !strings.Contains(recRemove.errors[0], `removed "demo/.git/objects/maintenance.lock"`) {
+		t.Fatalf("expected removed maintenance.lock detection, got %v", recRemove.errors)
 	}
 }

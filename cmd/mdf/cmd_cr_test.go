@@ -350,6 +350,14 @@ func TestGitCRPairedNegativesN1ToN10(t *testing.T) {
 		runGitCmd(t, repo, "config", "user.name", "T")
 		runGitCmd(t, repo, "config", "user.email", "t@e.invalid")
 		runGitCmd(t, repo, "config", "commit.gpgsign", "false")
+		runGitCmd(t, repo, "config", "--local", "gc.auto", "0")
+		runGitCmd(t, repo, "config", "--local", "maintenance.auto", "false")
+		if got := runGitCmd(t, repo, "config", "--local", "--get", "gc.auto"); got != "0" {
+			t.Fatalf("local gc.auto = %q, want %q", got, "0")
+		}
+		if got := runGitCmd(t, repo, "config", "--local", "--get", "maintenance.auto"); got != "false" {
+			t.Fatalf("local maintenance.auto = %q, want %q", got, "false")
+		}
 		writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\n")
 		writeRelFile(t, repo, "a.go", "package a\n")
 		runGitCmd(t, repo, "add", ".")
