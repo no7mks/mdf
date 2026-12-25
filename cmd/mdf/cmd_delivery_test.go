@@ -2299,17 +2299,20 @@ func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
 		t.Fatalf("expected exactly 1 baseline business test run, got %d", got)
 	}
 
+	prState := forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/unlanded", BaseRef: "v4", HeadSHA: h1}
 	cli := &fakePRClientDelivery{
 		resolveFn: func(branch string, number int) (forge.PullRequest, error) {
-			return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/unlanded", BaseRef: "v4", HeadSHA: h1}, nil
+			return prState, nil
 		},
 		mergeFn: func(prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
 			// Platform accepts MergePR but bare/v4 has NOT moved yet.
 			return forge.MergePRResult{Merged: true, SHA: opts.HeadSHA}, nil
 		},
 	}
+	pushCounter := &pushCountExecRunner{}
 	reg := NewRegistry()
-	deps := prWatchDeps{Client: cli}
+	deps := prWatchDeps{Client: cli, Runner: pushCounter}
+	reg.Register(newPRCommand(deps))
 	reg.Register(newMergeCommand(deps))
 	reg.Register(newDeliverCommand(deps))
 	runInProc := func(name string, args ...string) (string, error) {
@@ -2334,7 +2337,7 @@ func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
 		t.Fatalf("worktree must remain intact when landing is unconfirmed: %v", statErr)
 	}
 
-	// 2) While still unlanded, deliver --yolo must NOT report merged/already_merged/close-out.
+	// 2) While still unlanded & PR still reported open, deliver --yolo must NOT report merged/already_merged/close-out.
 	rawDel, err := runInProc("deliver", "--yolo")
 	if err != nil {
 		t.Fatalf("deliver --yolo while unlanded failed: %v", err)
@@ -2345,6 +2348,37 @@ func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
 	if err := json.Unmarshal([]byte(rawDel), &delUnlanded); err != nil || delUnlanded.Data.Status != "submitted" ||
 		delUnlanded.Data.Route.NextStage != route.StagePR || cli.mergeN != 1 || countRuns() != 1 {
 		t.Fatalf("unlanded deliver --yolo unexpected: err=%v mergeN=%d counts=%d raw=%s", err, cli.mergeN, countRuns(), rawDel)
+	}
+
+	// 2b) #103 paired negative: once forge flips PR #12 to closed/merged=true and auto-deletes remote branch
+	//     while bare/v4 has NOT propagated yet (mergeSHA==H1, unpropagated squash SHA, or empty mergeSHA),
+	//     both `mdf deliver --yolo` and `mdf pr --no-watch` must return ERR_NOT_MERGED with empty stdout,
+	//     0 pushes (no remote branch resurrection), 0 CreatePR calls, and bare refs unchanged.
+	prState.State = "closed"
+	prState.Merged = true
+	runGitDel(t, bare, "update-ref", "-d", "refs/heads/feat/unlanded")
+	snapBareDeleted := testutil.SnapshotDir(t, bare)
+	pushCounter.pushN = 0
+	for _, mSHA := range []string{h1, "1111111111111111111111111111111111111111", ""} {
+		prState.MergeCommitSHA = mSHA
+		for _, tc := range []struct {
+			cmd  string
+			args []string
+		}{
+			{"deliver", []string{"--yolo"}},
+			{"pr", []string{"--no-watch"}},
+		} {
+			rawBlocked, bErr := runInProc(tc.cmd, tc.args...)
+			testutil.AssertErrCode(t, bErr, errcode.ErrNotMerged)
+			if rawBlocked != "" {
+				t.Fatalf("unlanded %s (mergeSHA=%q) must emit empty stdout, got %q", tc.cmd, mSHA, rawBlocked)
+			}
+			testutil.AssertRepoUnchanged(t, bare, snapBareDeleted)
+			if pushCounter.pushN != 0 || cli.createN != 0 || cli.mergeN != 1 || countRuns() != 1 {
+				t.Fatalf("unlanded %s (mergeSHA=%q) unexpected side effects: pushN=%d createN=%d mergeN=%d counts=%d",
+					tc.cmd, mSHA, pushCounter.pushN, cli.createN, cli.mergeN, countRuns())
+			}
+		}
 	}
 
 	// 3) Real landing on bare/v4 via 2-parent --no-ff merge -> in-place resume via `mdf merge` and `mdf deliver --yolo`
@@ -2377,7 +2411,45 @@ func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(rawDelRes), &delLanded); err != nil || delLanded.Data.Status != "already_merged" ||
 		delLanded.Data.Landing == nil || !delLanded.Data.Landing.Merged || !delLanded.Data.Route.RemoteMerged ||
-		delLanded.Data.Route.NextStage != route.StageCloseOut || cli.mergeN != 1 || cli.createN != 0 || countRuns() != 1 {
-		t.Fatalf("in-place deliver resume unexpected: err=%v mergeN=%d createN=%d counts=%d raw=%s", err, cli.mergeN, cli.createN, countRuns(), rawDelRes)
+		delLanded.Data.Route.NextStage != route.StageCloseOut || cli.mergeN != 1 || cli.createN != 0 || pushCounter.pushN != 0 || countRuns() != 1 {
+		t.Fatalf("in-place deliver resume unexpected: err=%v mergeN=%d createN=%d pushN=%d counts=%d raw=%s", err, cli.mergeN, cli.createN, pushCounter.pushN, countRuns(), rawDelRes)
 	}
+
+	// 4) Paired recovery: same-name branch with a new reviewed commit H2 (H2 != H1) still submits normally via deliver --yolo.
+	writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+	runGitDel(t, st.WorktreePath, "add", ".")
+	runGitDel(t, st.WorktreePath, "commit", "-m", "feat: unlanded h2")
+	h2 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+	passAllThreeDomains(t, bin, st.WorktreePath, env)
+	cli.createFn = func(in forge.CreatePRInput) (forge.PullRequest, error) {
+		return forge.PullRequest{Number: 13, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h2, Title: in.Title}, nil
+	}
+	rawH2, err := runInProc("deliver", "--yolo")
+	if err != nil {
+		t.Fatalf("same-name branch new H2 deliver --yolo failed: %v", err)
+	}
+	var delH2 struct {
+		Data deliverOutput `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(rawH2), &delH2); err != nil || delH2.Data.Status != "submitted" ||
+		delH2.Data.Submit == nil || delH2.Data.Submit.Pull.Number != 13 || cli.createN != 1 || pushCounter.pushN != 1 ||
+		runGitDel(t, bare, "rev-parse", "refs/heads/feat/unlanded") != h2 {
+		t.Fatalf("same-name branch new H2 deliver unexpected: err=%v createN=%d pushN=%d raw=%s", err, cli.createN, pushCounter.pushN, rawH2)
+	}
+}
+
+type pushCountExecRunner struct {
+	pushN int
+}
+
+func (r *pushCountExecRunner) Run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	if name == "git" {
+		for _, a := range args {
+			if a == "push" {
+				r.pushN++
+				break
+			}
+		}
+	}
+	return forge.OSExecRunner{}.Run(ctx, dir, env, stdin, name, args...)
 }

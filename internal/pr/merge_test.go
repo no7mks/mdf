@@ -1204,6 +1204,36 @@ func TestMergeLandingConfirmationGuards(t *testing.T) {
 			t.Fatalf("premature retry must not repeat MergePR, got mergeN=%d", cliLag.mergeN)
 		}
 
+		// 3b) #103 paired negative on pr.Submit during propagation lag (squash unpropSHA & empty merge SHA)
+		//     after remote branch auto-deletion: must return ERR_NOT_MERGED with 0 pushes (no branch resurrection) & 0 CreatePR calls.
+		runGitPR(t, bare, "update-ref", "-d", "refs/heads/feat/lag")
+		snapDeleted := testutil.SnapshotDir(t, bare)
+		pushN := 0
+		pushCounter := &interceptExecRunner{
+			fn: func(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (bool, forge.ExecResult, error) {
+				if name == "git" {
+					for _, a := range args {
+						if a == "push" {
+							pushN++
+							break
+						}
+					}
+				}
+				return false, forge.ExecResult{}, nil
+			},
+		}
+		for _, mSHA := range []string{unpropSHA, ""} {
+			prState.MergeCommitSHA = mSHA
+			_, err = pr.Submit(context.Background(), cliLag, pr.SubmitOptions{
+				WorkDir: repo, Branch: "feat/lag", Base: "v4", LocalHeadOID: h1, NoWatch: true, Exec: pushCounter,
+			})
+			testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
+			testutil.AssertRepoUnchanged(t, bare, snapDeleted)
+			if pushN != 0 || cliLag.createN != 0 {
+				t.Fatalf("Submit during unlanded lag (mergeSHA=%q) must not push or CreatePR: pushN=%d createN=%d", mSHA, pushN, cliLag.createN)
+			}
+		}
+
 		// 4) Real squash commit lands on bare/v4 -> CheckLanding confirms LandingSquashOrRebase without another MergePR.
 		other := filepath.Join(t.TempDir(), "other")
 		runGitPR(t, filepath.Dir(other), "clone", bare, other)
@@ -1219,6 +1249,22 @@ func TestMergeLandingConfirmationGuards(t *testing.T) {
 		})
 		if lErr != nil || !land.Merged || land.Mode != pr.LandingSquashOrRebase || land.MergeCommitSHA != sqSHA {
 			t.Fatalf("expected confirmed squash landing after propagation, got land=%+v err=%v", land, lErr)
+		}
+
+		// 5) Paired recovery: same-name branch with a new reviewed commit H2 (H2 != H1) still submits normally.
+		writeFilePR(t, repo, "lag.txt", "2\n")
+		runGitPR(t, repo, "add", ".")
+		runGitPR(t, repo, "commit", "-m", "feat: lag h2")
+		h2 := runGitPR(t, repo, "rev-parse", "HEAD")
+		cliLag.createFn = func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			return forge.PullRequest{Number: 13, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h2, Title: in.Title}, nil
+		}
+		subRes, subErr := pr.Submit(context.Background(), cliLag, pr.SubmitOptions{
+			WorkDir: repo, Branch: "feat/lag", Base: "v4", LocalHeadOID: h2, NoWatch: true, Exec: pushCounter,
+		})
+		if subErr != nil || subRes.Action != "created" || !subRes.Pushed || cliLag.createN != 1 || pushN != 1 ||
+			runGitPR(t, bare, "rev-parse", "refs/heads/feat/lag") != h2 {
+			t.Fatalf("same-name branch new H2 Submit failed: res=%+v err=%v createN=%d pushN=%d", subRes, subErr, cliLag.createN, pushN)
 		}
 	})
 
