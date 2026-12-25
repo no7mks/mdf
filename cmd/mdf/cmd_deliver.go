@@ -463,11 +463,14 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				}, nil); stallErr != nil {
 					return stallErr
 				}
-				return vErr
+				return enrichVerifyFailureError(vRep, vErr)
 			}
 			_ = route.ResetStall(repo.CommonDir, slug)
 			freshLandCheckedFor = ""
 			stepsExecuted = append(stepsExecuted, "verify")
+			if denyErr := verifyCacheDeniedError(vRep); denyErr != nil {
+				return denyErr
+			}
 			if parsed.once {
 				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
@@ -770,4 +773,105 @@ func summarizeCheckFailure(findings []check.Finding) string {
 	}
 	sort.Strings(parts)
 	return strings.Join(parts, ",")
+}
+
+func verifyCacheDeniedError(rep verify.Report) error {
+	var parts []string
+	for _, m := range rep.Modules {
+		if m.CacheDenyReason != "" {
+			parts = append(parts, fmt.Sprintf("%s (%s)", m.Name, m.CacheDenyReason))
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	sort.Strings(parts)
+	return errcode.New(
+		errcode.ErrDeliveryBlocked,
+		fmt.Sprintf("verify passed but could not be cached for %s; delivery remains at verify", strings.Join(parts, ", ")),
+	)
+}
+
+const maxVerifyErrorDetailBytes = 512
+
+func enrichVerifyFailureError(rep verify.Report, err error) error {
+	code, ok := errcode.CodeOf(err)
+	if !ok || code != verify.ErrVerifyFailed {
+		return err
+	}
+
+	var failedMods []verify.ModuleReport
+	for _, m := range rep.Modules {
+		if m.Status != "failed" {
+			continue
+		}
+		if m.Reason == "no_runnable_verify_commands" || m.Reason == "worktree_diverged_from_head" {
+			continue
+		}
+		failedMods = append(failedMods, m)
+	}
+	if len(failedMods) == 0 {
+		return err
+	}
+	sort.Slice(failedMods, func(i, j int) bool { return failedMods[i].Name < failedMods[j].Name })
+
+	var details []string
+	used := 0
+	for i, m := range failedMods {
+		item := formatFailedVerifyModule(m)
+		addLen := len(item)
+		if len(details) > 0 {
+			addLen += 2 // "; "
+		}
+		if len(details) > 0 && used+addLen > maxVerifyErrorDetailBytes {
+			details = append(details, fmt.Sprintf("... (+%d more)", len(failedMods)-i))
+			break
+		}
+		details = append(details, item)
+		used += addLen
+	}
+
+	msg := "verify failed: " + strings.Join(details, "; ")
+	orig := err.Error()
+	if idx := strings.Index(orig, "no runnable verify commands"); idx >= 0 {
+		msg += "; " + orig[idx:]
+	}
+	msg += "; run 'mdf verify' for details"
+	return errcode.New(verify.ErrVerifyFailed, msg)
+}
+
+func formatFailedVerifyModule(m verify.ModuleReport) string {
+	stepName := m.FailedStep
+	var failedStep *verify.StepResult
+	for i := range m.Steps {
+		if m.Steps[i].Status == "failed" {
+			failedStep = &m.Steps[i]
+			if stepName == "" || m.Steps[i].Name == stepName {
+				break
+			}
+		}
+	}
+	if stepName == "" && failedStep != nil {
+		stepName = failedStep.Name
+	}
+
+	loc := m.Name
+	if stepName != "" {
+		loc += ":" + stepName
+	}
+
+	var meta string
+	switch {
+	case failedStep != nil && failedStep.ExitCode > 0:
+		meta = fmt.Sprintf("exit %d", failedStep.ExitCode)
+	case m.Reason == "coverage_below_threshold":
+		meta = fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin)
+	case m.Reason != "":
+		meta = m.Reason
+	}
+
+	if meta != "" {
+		return loc + " (" + meta + ")"
+	}
+	return loc
 }
