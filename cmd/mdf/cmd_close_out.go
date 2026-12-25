@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -33,7 +32,7 @@ func newCloseOutCommand(deps prWatchDeps) Command {
 		Name:    "close-out",
 		Group:   "delivery",
 		Summary: "确证远端或本地已合入后零业务重跑安全清理交付 worktree、分支与本地缓存",
-		Usage:   "mdf close-out [--branch <name>] [--into <branch>] [--pr <num>] [--repo <o/r>] [--keep-remote-branch] [--keep-local-branch] [--dry-run]",
+		Usage:   "mdf close-out [--branch <name>] [--pr <num>] [--repo <o/r>] [--keep-remote-branch] [--keep-local-branch] [--dry-run]",
 		Run: func(ctx *Context, args []string) error {
 			return runCloseOut(ctx, args, deps)
 		},
@@ -42,7 +41,6 @@ func newCloseOutCommand(deps prWatchDeps) Command {
 
 type closeOutArgs struct {
 	branch           string
-	into             string
 	prNumber         int
 	repoSlug         string
 	repoRef          forge.RepoRef
@@ -97,18 +95,6 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 				return closeOutArgs{}, err
 			}
 			out.branch = val
-		case "--into":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return closeOutArgs{}, err
-			}
-			if err := config.ValidateBareBranchName(val); err != nil {
-				return closeOutArgs{}, err
-			}
-			out.into = val
 		case "--pr":
 			if err := markOnce(name); err != nil {
 				return closeOutArgs{}, err
@@ -171,7 +157,6 @@ type closeOutOutput struct {
 	DryRun              bool                  `json:"dry_run,omitempty"`
 	FetchSkipped        bool                  `json:"fetch_skipped,omitempty"`
 	DeliveryMerged      bool                  `json:"delivery_merged"`
-	Retained            bool                  `json:"retained,omitempty"`
 	Branch              string                `json:"branch"`
 	TargetRef           string                `json:"target_ref"`
 	LocalHeadOID        string                `json:"local_head_oid"`
@@ -188,7 +173,7 @@ type closeOutOutput struct {
 }
 
 func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
-	// Step ①: Parse args and resolve topology first (supports normal, linked, and bare repositories).
+	// Step ①: Parse args, discover repo, load effective config, validate merge_mode orthogonality.
 	parsed, err := parseCloseOutArgs(args)
 	if err != nil {
 		return err
@@ -206,36 +191,43 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		execRunner = forge.OSExecRunner{}
 	}
 
-	topo, err := worktree.ResolveTopology(workDir, gitRunner)
+	repo, err := gitprobe.DiscoverRepo(workDir)
+	if err != nil {
+		return err
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+	if err != nil {
+		return err
+	}
+	if eff.Repo.MergeMode == "local" && (parsed.prNumber > 0 || parsed.repoSlug != "") {
+		return errcode.New(errcode.ErrInvalidUsage, "flags --pr and --repo are forbidden when merge_mode is 'local'")
+	}
+
+	// Step ② Part A (pre-fetch): Structural, path, and metadata protection of AuthorizeCleanup (NB4).
+	topo, err := worktree.ResolveTopology(repo.Root, gitRunner)
 	if err != nil {
 		return err
 	}
 
-	deployPath := worktree.CanonicalPath(filepath.Join(topo.WorktreesDir, "deploy"))
 	branch := parsed.branch
 	if branch == "" {
-		if topo.CurrentIsBare || topo.CurrentRoot == "" {
-			return errcode.New(errcode.ErrWorktreeProtected, "cannot close-out from a bare repository without --branch <delivery-branch>")
-		}
-		curCanon := worktree.CanonicalPath(topo.CurrentRoot)
-		if !topo.MainIsBare && curCanon == worktree.CanonicalPath(topo.MainRoot) {
-			return errcode.New(errcode.ErrWorktreeProtected, "cannot close-out the main worktree without --branch <delivery-branch>")
-		}
-		if curCanon == deployPath {
-			return errcode.New(errcode.ErrWorktreeProtected, "cannot close-out persistent deploy worktree")
-		}
-		res, gErr := gitRunner.Run(topo.CurrentRoot, nil, "--no-optional-locks", "symbolic-ref", "--quiet", "HEAD")
+		res, gErr := gitRunner.Run(repo.Root, nil, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD")
 		if gErr != nil {
 			return errcode.Wrap(errcode.ErrInternal, "resolve current branch", gErr)
 		}
-		fullRef := strings.TrimSpace(string(res.Stdout))
-		if res.ExitCode != 0 || !strings.HasPrefix(fullRef, "refs/heads/") {
+		branch = strings.TrimSpace(string(res.Stdout))
+		if res.ExitCode != 0 || branch == "" {
 			return errcode.New(errcode.ErrWorktreeProtected, "cannot close-out detached or unborn HEAD (pass --branch <delivery-branch>)")
 		}
-		branch = strings.TrimPrefix(fullRef, "refs/heads/")
 	}
 
-	// Step ②: Resolve local branch commit H and load policy & symmetric pin EXCLUSIVELY from H.
+	// Reject permanent/deploy branches immediately (zero writes, zero fetch).
+	kind := scope.ClassifyBranch(branch, false, false, repo.Root, eff.Repo)
+	if kind == scope.BranchPermanent || kind == scope.BranchDeploy {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot close-out protected %s branch %q", kind, branch))
+	}
+
+	// Resolve local branch HEAD OID.
 	hRes, err := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}")
 	if err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "resolve local branch HEAD", err)
@@ -245,135 +237,77 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("local branch %q not found", branch))
 	}
 
-	repoCfg, err := loadRepoConfigAndPinFromCommit(gitRunner, topo.CommonDir, localHeadOID)
+	slug, err := worktree.DeriveSlug(branch)
 	if err != nil {
-		return err
-	}
-	if repoCfg.MergeMode == "local" && (parsed.prNumber > 0 || parsed.repoSlug != "") {
-		return errcode.New(errcode.ErrInvalidUsage, "flags --pr and --repo are forbidden when merge_mode is 'local'")
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive delivery slug for branch %q", branch))
 	}
 
-	// Step ③: Resolve target branch (explicit --into > valid meta.TargetRef > H.Trunk) & enforce N3 / same-source guard.
-	stateKey, err := store.BranchStateKey(branch)
-	if err != nil {
-		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive delivery state key for branch %q", branch))
-	}
 	meta, hasMeta := readDeliveryMetaForBranch(topo.CommonDir, branch)
-
-	var targetRef string
-	switch {
-	case parsed.into != "":
-		targetRef = parsed.into
-	case hasMeta && meta.TargetRef != "":
-		if err := config.ValidateBareBranchName(meta.TargetRef); err != nil {
-			return err
-		}
+	targetRef := eff.Repo.Trunk
+	if hasMeta && meta.TargetRef != "" && config.ValidateTargetRef(meta.TargetRef) == nil {
 		targetRef = meta.TargetRef
-	default:
-		targetRef = repoCfg.Trunk
 	}
 
-	if parsed.into != "" && branch == targetRef {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot close-out into itself (%q)", branch, targetRef))
-	}
-	kind := scope.ClassifyBranch(branch, false, false, "", repoCfg)
-	if kind == scope.BranchPermanent || kind == scope.BranchDeploy || strings.EqualFold(branch, "deploy") {
-		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot close-out protected %s branch %q", kind, branch))
-	}
-	if branch == targetRef {
-		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("delivery branch %q cannot close-out into itself (%q); pass --into <other> or run 'mdf to --target <other>'", branch, targetRef))
-	}
-
-	// Step ④: Structural checks, contradictory metadata rejection, provenance & private GitDir tree-delete auth.
+	expectedWT := worktree.CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
 	var targetWT *worktree.WorktreeEntry
-	wtMatchCount := 0
 	for i := range topo.Worktrees {
 		wt := &topo.Worktrees[i]
-		if wt.Bare {
-			continue
-		}
 		if wt.Branch == branch {
-			wtMatchCount++
 			targetWT = wt
+			break
 		}
 	}
-	if wtMatchCount > 1 {
-		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q is checked out in %d worktrees; refusing ambiguous cleanup", branch, wtMatchCount))
-	}
-	if hasMeta {
-		if (meta.Branch != "" && meta.Branch != branch) || (!meta.CreatedByMDF && meta.Branch != "") {
+
+	if targetWT != nil {
+		wtCanon := worktree.CanonicalPath(targetWT.Path)
+		if !topo.MainIsBare && wtCanon == worktree.CanonicalPath(topo.MainRoot) {
+			return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot close-out branch %q checked out in the main worktree", branch))
+		}
+		if wtCanon == worktree.CanonicalPath(filepath.Join(topo.WorktreesDir, "deploy")) {
+			return errcode.New(errcode.ErrWorktreeProtected, "cannot close-out persistent deploy worktree")
+		}
+		if wtCanon != expectedWT {
+			return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree path %q is not an MDF sibling delivery worktree (%q)", wtCanon, expectedWT))
+		}
+		if hasMeta && (!meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != branch)) {
 			return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for branch %q", branch))
 		}
+	} else if hasMeta && (!meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != branch)) {
+		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata marks branch %q as non-MDF asset", branch))
 	}
 
-	provenBranchByMeta := false
-	if hasMeta && meta.CreatedByMDF && meta.Branch == branch {
-		if meta.BaseOID == "" {
-			provenBranchByMeta = true
-		} else {
-			ancOK, ancErr := isCommitAncestor(gitRunner, topo.CommonDir, meta.BaseOID, localHeadOID)
-			if ancErr != nil {
-				return ancErr
-			}
-			provenBranchByMeta = ancOK
-		}
-	}
-
+	// Step ③ (pre-fetch): Local cleanliness guard via CheckWorktreeClean (works both outside and inside worktree! B4).
 	var wtPath string
-	canDeleteTree := false
 	if targetWT != nil {
 		wtPath = worktree.CanonicalPath(targetWT.Path)
-		if provenBranchByMeta && !targetWT.Locked && !targetWT.Prunable &&
-			(topo.MainIsBare || wtPath != worktree.CanonicalPath(topo.MainRoot)) &&
-			wtPath != deployPath {
-			if wtRepo, discErr := gitprobe.DiscoverRepo(wtPath); discErr == nil &&
-				worktree.CanonicalPath(wtRepo.CommonDir) == topo.CommonDir &&
-				worktree.VerifyWorktreeAuth(wtRepo.GitDir, topo.CommonDir, branch, wtPath) {
-				canDeleteTree = true
-			}
-		}
-	}
-
-	// Pre-fetch cleanliness guard ONLY when this worktree is authorized for deletion (preserves N8 zero-fetch).
-	if canDeleteTree {
 		if _, err := worktree.CheckWorktreeClean(worktree.CleanOptions{
 			CallerDir:         workDir,
 			WorktreePath:      wtPath,
 			ExpectedBranch:    branch,
 			ExpectedHeadOID:   localHeadOID,
 			RequireMergedInto: "",
-			RepoConfig:        &repoCfg,
+			RepoConfig:        &eff.Repo,
 			Runner:            gitRunner,
 		}); err != nil {
 			return err
 		}
 	}
 
-	gitOpDir := topo.CommonDir
-	if topo.CurrentRoot != "" && !topo.CurrentIsBare {
-		gitOpDir = topo.CurrentRoot
-	}
-
+	// Resolve optional PRClient for pr mode.
 	var client forge.PRClient
-	if repoCfg.MergeMode == "pr" {
-		c, cErr := resolveCloseOutPRClient(deps, gitRunner, execRunner, topo.CommonDir, workDir, parsed.repoSlug, parsed.repoRef, parsed.prNumber)
+	if eff.Repo.MergeMode == "pr" {
+		c, cErr := resolveCloseOutPRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef, parsed.prNumber)
 		if cErr != nil {
 			return cErr
 		}
 		client = c
 	}
 
-	// If neither MDF metadata provenance nor a PR client exists, provenBranch cannot become true:
-	// reject BEFORE any git fetch (covers N15 and pure-bare wiped-cache fixtures with zero network/writes).
-	if !provenBranchByMeta && client == nil {
-		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q has no MDF delivery provenance; refusing to delete non-delivery asset", branch))
-	}
-
-	// Step ⑤: Landing confirmation (zero verify/cr/fa/check reruns).
+	// Step ④: Landing confirmation (zero verify/cr/fa/check reruns! #42, #49).
 	bg := context.Background()
 	landing, err := pr.CheckLanding(bg, pr.CheckLandingOptions{
-		WorkDir:      gitOpDir,
-		MergeMode:    repoCfg.MergeMode,
+		WorkDir:      repo.Root,
+		MergeMode:    eff.Repo.MergeMode,
 		Remote:       "origin",
 		Branch:       branch,
 		TargetRef:    targetRef,
@@ -389,77 +323,26 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	provenBranchByPR := false
-	if landing.Pull != nil && landing.Pull.SameRepo && landing.Pull.Merged &&
-		landing.Pull.BaseRef == targetRef && landing.Pull.HeadRef == branch &&
-		landing.Pull.HeadSHA == localHeadOID && forge.IsValidSHA40(landing.Pull.MergeCommitSHA) &&
-		landing.TargetTipOID != "" {
-		ancOK, ancErr := isCommitAncestor(gitRunner, topo.CommonDir, landing.Pull.MergeCommitSHA, landing.TargetTipOID)
-		if ancErr != nil {
-			return ancErr
+	// Step ② Part B (post-landing): Delivery provenance authorization when no sibling delivery worktree exists (NB4, B5/N15).
+	if targetWT == nil {
+		provenByMeta := hasMeta && meta.CreatedByMDF && (meta.Branch == "" || meta.Branch == branch)
+		provenByPR := landing.Pull != nil && landing.Pull.SameRepo && landing.Pull.Merged &&
+			landing.Pull.BaseRef == targetRef && landing.Pull.HeadRef == branch
+		provenByMergeParent := landing.HasTargetMergeParent
+		if !provenByMeta && !provenByPR && !provenByMergeParent {
+			return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q has no MDF delivery worktree, metadata, merged PR, or target merge-parent provenance; refusing to delete non-delivery branch", branch))
 		}
-		provenBranchByPR = ancOK
 	}
 
-	provenBranch := provenBranchByMeta || provenBranchByPR
-	if !provenBranch {
-		return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("branch %q has no confirmed MDF or merged-PR delivery provenance; refusing to delete non-delivery asset", branch))
-	}
 	if !landing.Merged {
 		return notMergedError(branch, targetRef, landing)
 	}
 
-	// Step ⑥: Three-branch cleanup verdict (strict separation of confirmed landing vs tree-delete authorization).
-	// Branch 2: provenBranch && targetWT != nil && !canDeleteTree -> retain local tree & branch, exit 0 (never spin on caller_inside_worktree!).
-	if targetWT != nil && !canDeleteTree {
-		if parsed.dryRun {
-			return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
-				DryRun:         true,
-				FetchSkipped:   landing.FetchSkipped,
-				DeliveryMerged: true,
-				Retained:       true,
-				Branch:         branch,
-				TargetRef:      targetRef,
-				LocalHeadOID:   localHeadOID,
-				WorktreePath:   wtPath,
-				Reason:         "worktree_provenance_unconfirmed",
-				Landing:        landing,
-			}, nil)
-		}
-		var remoteClean *pr.CleanRemoteResult
-		remoteRemoved := false
-		if !parsed.keepRemoteBranch {
-			rc, rcErr := pr.CleanRemoteBranch(bg, execRunner, gitOpDir, repoCfg.MergeMode, "origin", branch, localHeadOID)
-			if rcErr != nil {
-				return rcErr
-			}
-			remoteClean = &rc
-			remoteRemoved = rc.Removed
-		}
-		return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
-			DeliveryMerged:      true,
-			Retained:            true,
-			Branch:              branch,
-			TargetRef:           targetRef,
-			LocalHeadOID:        localHeadOID,
-			WorktreePath:        wtPath,
-			WorktreeRemoved:     false,
-			LocalBranchRemoved:  false,
-			RemoteBranchRemoved: remoteRemoved,
-			RemoteClean:         remoteClean,
-			StateRemoved:        false,
-			Reason:              "worktree_provenance_unconfirmed",
-			Landing:             landing,
-		}, nil)
-	}
-
-	// Only authorized deletable trees enter caller_inside_worktree follow-up flow.
-	callerInside := canDeleteTree && wtPath != "" && pathIsWithinDir(wtPath, worktree.CanonicalPath(workDir))
+	callerInside := wtPath != "" && pathIsWithinDir(wtPath, worktree.CanonicalPath(workDir))
 	baseDir := topo.MainRoot
-	if topo.MainIsBare || baseDir == "" {
-		baseDir = topo.CommonDir
+	if baseDir == "" {
+		baseDir = filepath.Dir(topo.CommonDir)
 	}
-	followupCmd := buildCloseOutFollowupCommand(branch, parsed)
 
 	if parsed.dryRun {
 		out := closeOutOutput{
@@ -475,22 +358,25 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		if callerInside {
 			out.Reason = "caller_inside_worktree"
 			out.SwitchToDir = baseDir
-			out.FollowupCommand = followupCmd
+			out.FollowupCommand = "mdf close-out --branch " + branch
 		}
 		return writeEnvelopeJSON(ctx.Stdout, "close-out", out, nil)
 	}
 
+	// Step ⑤: Location-aware cleanup (B4).
 	if callerInside {
 		var remoteClean *pr.CleanRemoteResult
 		remoteRemoved := false
 		if !parsed.keepRemoteBranch {
-			rc, rcErr := pr.CleanRemoteBranch(bg, execRunner, gitOpDir, repoCfg.MergeMode, "origin", branch, localHeadOID)
+			rc, rcErr := pr.CleanRemoteBranch(bg, execRunner, repo.Root, eff.Repo.MergeMode, "origin", branch, localHeadOID)
 			if rcErr != nil {
 				return rcErr
 			}
 			remoteClean = &rc
 			remoteRemoved = rc.Removed
 		}
+		// Preserve worktree directory, local branch refs/heads/<br>, and <slug>.json / cr-snapshot/
+		// so follow-up `mdf close-out --branch <br>` from outside inherits TargetRef (e.g. support/1.0)!
 		return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
 			DeliveryMerged:      true,
 			Branch:              branch,
@@ -504,17 +390,18 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 			StateRemoved:        false,
 			Reason:              "caller_inside_worktree",
 			SwitchToDir:         baseDir,
-			FollowupCommand:     followupCmd,
+			FollowupCommand:     "mdf close-out --branch " + branch,
 			Landing:             landing,
 		}, nil)
 	}
 
-	// Branch 3: canDeleteTree (outside) or provenBranch && targetWT == nil.
-	// Execute remote lease cleanup BEFORE local destructive steps (preserves N12).
+	// Caller is outside the target delivery worktree.
+	// Execute remote lease cleanup BEFORE local destructive steps so remote lease conflict (N12)
+	// leaves local worktree and local branch 100% intact.
 	var remoteClean *pr.CleanRemoteResult
 	remoteRemoved := false
 	if !parsed.keepRemoteBranch {
-		rc, rcErr := pr.CleanRemoteBranch(bg, execRunner, gitOpDir, repoCfg.MergeMode, "origin", branch, localHeadOID)
+		rc, rcErr := pr.CleanRemoteBranch(bg, execRunner, repo.Root, eff.Repo.MergeMode, "origin", branch, localHeadOID)
 		if rcErr != nil {
 			return rcErr
 		}
@@ -523,14 +410,15 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	wtRemoved := false
-	if canDeleteTree {
+	if wtPath != "" {
+		// RequireMergedInto: "" so Merge/FF/Squash/Rebase landings already confirmed by CheckLanding succeed (B4).
 		if _, err := worktree.CleanWorktree(worktree.CleanOptions{
 			CallerDir:         workDir,
 			WorktreePath:      wtPath,
 			ExpectedBranch:    branch,
 			ExpectedHeadOID:   localHeadOID,
 			RequireMergedInto: "",
-			RepoConfig:        &repoCfg,
+			RepoConfig:        &eff.Repo,
 			Runner:            gitRunner,
 		}); err != nil {
 			return err
@@ -539,7 +427,6 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	localRemoved := false
-	stateRemoved := false
 	if !parsed.keepLocalBranch {
 		delRes, dErr := gitRunner.Run(topo.CommonDir, nil, "update-ref", "-d", "refs/heads/"+branch, localHeadOID)
 		if dErr != nil {
@@ -549,8 +436,9 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("failed to delete local branch %q at expected %s: %s", branch, localHeadOID, strings.TrimSpace(string(delRes.Stderr))))
 		}
 		localRemoved = true
-		stateRemoved = removeDeliveryState(topo.CommonDir, stateKey)
 	}
+
+	stateRemoved := removeDeliveryState(topo.CommonDir, slug)
 
 	return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
 		DeliveryMerged:      true,
@@ -567,168 +455,7 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 	}, nil)
 }
 
-func loadRepoConfigAndPinFromCommit(r gitprobe.GitRunner, commonDir, commitOID string) (config.RepoConfig, error) {
-	lsRes, err := r.Run(commonDir, nil,
-		"--no-optional-locks", "ls-tree", "-z", commitOID, "--",
-		".mdf/config.yaml",
-		".agents/skills/mdf/boot.sh",
-		".agents/skills/mdf/boot.ps1",
-	)
-	if err != nil {
-		return config.RepoConfig{}, err
-	}
-	if lsRes.ExitCode != 0 {
-		return config.RepoConfig{}, errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-tree %s failed: %s", commitOID, strings.TrimSpace(string(lsRes.Stderr))))
-	}
-
-	type treeItem struct {
-		mode string
-		oid  string
-	}
-	found := make(map[string]treeItem)
-	for _, rec := range bytes.Split(lsRes.Stdout, []byte{0}) {
-		if len(rec) == 0 {
-			continue
-		}
-		tab := bytes.IndexByte(rec, '\t')
-		if tab < 0 {
-			continue
-		}
-		meta := strings.Fields(string(rec[:tab]))
-		if len(meta) < 3 {
-			continue
-		}
-		found[string(rec[tab+1:])] = treeItem{mode: meta[0], oid: meta[2]}
-	}
-
-	readBlob := func(oid string) ([]byte, error) {
-		res, gErr := r.Run(commonDir, nil, "--no-optional-locks", "cat-file", "blob", oid)
-		if gErr != nil {
-			return nil, gErr
-		}
-		if res.ExitCode != 0 {
-			return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("git cat-file blob %s failed: %s", oid, strings.TrimSpace(string(res.Stderr))))
-		}
-		return res.Stdout, nil
-	}
-
-	repoCfg := config.DefaultRepoConfig()
-	if cfgItem, ok := found[".mdf/config.yaml"]; ok {
-		if cfgItem.mode != "100644" && cfgItem.mode != "100755" {
-			return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, ".mdf/config.yaml in commit H must be a regular file")
-		}
-		data, bErr := readBlob(cfgItem.oid)
-		if bErr != nil {
-			return config.RepoConfig{}, bErr
-		}
-		parsed, pErr := config.ParseRepoConfigBytes(data)
-		if pErr != nil {
-			return config.RepoConfig{}, pErr
-		}
-		repoCfg = parsed
-	}
-
-	var thin config.ThinEntryState
-	if shItem, ok := found[".agents/skills/mdf/boot.sh"]; ok {
-		thin.BootShPresent = true
-		if shItem.mode != "100644" && shItem.mode != "100755" {
-			thin.BootShNonRegular = true
-		} else {
-			data, bErr := readBlob(shItem.oid)
-			if bErr != nil {
-				return config.RepoConfig{}, bErr
-			}
-			if ver, sum, ok := config.ExtractBootShPin(string(data)); ok {
-				thin.BootShVersion = ver
-				thin.BootShChecksums = sum
-			} else {
-				thin.BootShInvalidAnchor = true
-			}
-		}
-	}
-	if psItem, ok := found[".agents/skills/mdf/boot.ps1"]; ok {
-		thin.BootPs1Present = true
-		if psItem.mode != "100644" && psItem.mode != "100755" {
-			thin.BootPs1NonRegular = true
-		} else {
-			data, bErr := readBlob(psItem.oid)
-			if bErr != nil {
-				return config.RepoConfig{}, bErr
-			}
-			if ver, sum, ok := config.ExtractBootPs1Pin(string(data)); ok {
-				thin.BootPs1Version = ver
-				thin.BootPs1Checksums = sum
-			} else {
-				thin.BootPs1InvalidAnchor = true
-			}
-		}
-	}
-
-	if err := config.ValidateSymmetricPin(repoCfg, thin); err != nil {
-		return config.RepoConfig{}, err
-	}
-	return repoCfg, nil
-}
-
-func isCommitAncestor(r gitprobe.GitRunner, commonDir, anc, desc string) (bool, error) {
-	if !forge.IsValidSHA40(anc) || !forge.IsValidSHA40(desc) {
-		return false, nil
-	}
-	res, err := r.Run(commonDir, nil, "--no-optional-locks", "merge-base", "--is-ancestor", anc, desc)
-	if err != nil {
-		return false, err
-	}
-	return res.ExitCode == 0, nil
-}
-
-func buildCloseOutFollowupCommand(branch string, parsed closeOutArgs) string {
-	argv := []string{"mdf", "close-out", "--branch", branch}
-	if parsed.into != "" {
-		argv = append(argv, "--into", parsed.into)
-	}
-	if parsed.prNumber > 0 {
-		argv = append(argv, "--pr", strconv.Itoa(parsed.prNumber))
-	}
-	if parsed.repoSlug != "" {
-		argv = append(argv, "--repo", parsed.repoSlug)
-	}
-	if parsed.keepLocalBranch {
-		argv = append(argv, "--keep-local-branch")
-	}
-	if parsed.keepRemoteBranch {
-		argv = append(argv, "--keep-remote-branch")
-	}
-	if parsed.dryRun {
-		argv = append(argv, "--dry-run")
-	}
-	quoted := make([]string, len(argv))
-	for i, arg := range argv {
-		quoted[i] = shellQuoteArg(arg)
-	}
-	return strings.Join(quoted, " ")
-}
-
-func shellQuoteArg(s string) string {
-	if s == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '.' || c == '_' || c == '-' || c == '/' || c == '@' || c == ':' || c == '='
-		if !ok {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, gitDir, workDir, explicitSlug string, explicitRef forge.RepoRef, prNumber int) (forge.PRClient, error) {
+func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef, prNumber int) (forge.PRClient, error) {
 	if deps.Client != nil {
 		return deps.Client, nil
 	}
@@ -739,7 +466,7 @@ func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, exe
 			WorkDir: workDir,
 		}, nil
 	}
-	res, gErr := gitRunner.Run(gitDir, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
+	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
 	if gErr != nil {
 		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
 	}
@@ -783,18 +510,18 @@ func pathIsWithinDir(base, candidate string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func removeDeliveryState(commonDir, stateKey string) bool {
+func removeDeliveryState(commonDir, slug string) bool {
 	removed := false
-	if p, err := store.DeliveryPath(commonDir, stateKey); err == nil {
+	if p, err := store.DeliveryPath(commonDir, slug); err == nil {
 		if rmErr := os.Remove(p); rmErr == nil {
 			removed = true
 		}
 	}
-	// Also remove per-state-key directory (e.g. <commonDir>/mdf/deliveries/<state_key>/cr-snapshot).
-	if commonDir != "" && store.ValidateSlug(stateKey) == nil {
-		stateDir := filepath.Join(commonDir, "mdf", "deliveries", stateKey)
-		if info, err := os.Stat(stateDir); err == nil && info.IsDir() {
-			if os.RemoveAll(stateDir) == nil {
+	// Also remove per-slug directory (e.g. <commonDir>/mdf/deliveries/<slug>/cr-snapshot).
+	if commonDir != "" && store.ValidateSlug(slug) == nil {
+		slugDir := filepath.Join(commonDir, "mdf", "deliveries", slug)
+		if info, err := os.Stat(slugDir); err == nil && info.IsDir() {
+			if os.RemoveAll(slugDir) == nil {
 				removed = true
 			}
 		}

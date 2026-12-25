@@ -162,27 +162,28 @@ func validateWorktreeForClean(opts CleanOptions, requireCallerOutside bool) (val
 		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot remove worktree %q while caller is inside it (%q)", target, opts.CallerDir))
 	}
 
-	// 2) Linked worktree private GitDir auth, store identity, expected ref/OID, and merged-ancestor guards.
-	if !VerifyWorktreeAuth(wtRepo.GitDir, topo.CommonDir, wt.Branch, target) {
-		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree %q lacks valid MDF creation authorization in private GitDir", target))
+	// 2) Path, store identity, expected ref/OID, and merged-ancestor guards.
+	slug, err := DeriveSlug(wt.Branch)
+	if err != nil {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive slug for branch %q", wt.Branch))
+	}
+	expectedPath := CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
+	if target != expectedPath {
+		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("worktree path %q does not match expected sibling path %q", target, expectedPath))
 	}
 
-	stateKey, err := store.BranchStateKey(wt.Branch)
-	if err != nil {
-		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot derive delivery state key for branch %q", wt.Branch))
-	}
-	st, err := store.Open(topo.CommonDir, stateKey)
+	st, err := store.Open(topo.CommonDir, slug)
 	if err != nil {
 		return validatedCleanTarget{}, err
 	}
 	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
 		return validatedCleanTarget{}, readErr
-	} else if !secExists || corrupted {
-		return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata missing or invalid for worktree %q", target))
-	} else {
+	} else if secExists && !corrupted {
 		var meta DeliveryMeta
-		if json.Unmarshal(rawSec, &meta) != nil || !meta.CreatedByMDF || meta.Branch != wt.Branch {
-			return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for worktree %q", target))
+		if json.Unmarshal(rawSec, &meta) == nil {
+			if !meta.CreatedByMDF || (meta.Branch != "" && meta.Branch != wt.Branch) {
+				return validatedCleanTarget{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("delivery metadata mismatch for worktree %q", target))
+			}
 		}
 	}
 

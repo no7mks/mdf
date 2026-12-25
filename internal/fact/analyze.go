@@ -877,8 +877,6 @@ func diffsMayTouchFactDomain(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) b
 		if scope.MatchesAnyPrefix(p, cfg.Contracts) || scope.MatchesAnyPrefix(p, cfg.ReviewRules) {
 			return true
 		}
-		deepest := scope.DeepestDeclaredModulePath(p, cfg.Modules)
-		excluded := scope.IsExcludedGeneratedPathForModule(p, deepest)
 		if strings.HasSuffix(p, ".md") {
 			for _, mc := range cfg.Modules {
 				if scope.MatchesAnyPrefix(p, mc.Docs) {
@@ -886,12 +884,12 @@ func diffsMayTouchFactDomain(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) b
 				}
 			}
 			isADR := p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
-			if scope.MatchesAnyPrefix(p, factRoots) && !isADR && !scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) && !excluded {
+			if scope.MatchesAnyPrefix(p, factRoots) && !isADR && !scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) && !factindex.IsExcludedDirSegment(p) {
 				return true
 			}
 			continue
 		}
-		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || factindex.IsTestFile(p) || excluded || factindex.IsGeneratedFilename(p) {
+		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || factindex.IsTestFile(p) || factindex.IsGeneratedFile(p) {
 			continue
 		}
 		if scope.MatchesAnyPrefix(p, cfg.SourceRoots) {

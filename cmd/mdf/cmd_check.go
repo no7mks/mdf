@@ -102,14 +102,8 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 		return err
 	}
 
-	probeTarget := eff.TargetRef
-	if againstRef == "" {
-		baselineRef, _, _ := gitprobe.ResolveDefaultBaselineRef(repo, eff.TargetRef, eff.Repo.MergeMode, nil)
-		probeTarget = baselineRef
-	}
-
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:       probeTarget,
+		TargetRef:       eff.TargetRef,
 		ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
 		HistoryPaths:    []string{".mdf/config.yaml"},
 	})

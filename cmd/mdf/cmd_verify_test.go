@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/no7mks/mdf/internal/errcode"
-	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/testutil"
 	"github.com/no7mks/mdf/internal/verify"
 )
@@ -477,8 +476,7 @@ func TestGitVerifyPairedNegatives103(t *testing.T) {
 		if rc != 0 || errS != "" {
 			t.Fatalf("N-V9 recovery failed: rc=%d stderr=%q stdout=%q", rc, errS, out)
 		}
-		negKey, _ := store.BranchStateKey("feat/neg")
-		if _, err := os.Stat(filepath.Join(dir, ".git", "mdf", "deliveries", negKey+".json")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, ".git", "mdf", "deliveries", "feat-neg.json")); err != nil {
 			t.Fatalf("expected delivery cache created after recovery: %v", err)
 		}
 	})
