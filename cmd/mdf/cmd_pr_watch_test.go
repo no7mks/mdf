@@ -353,26 +353,27 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 			case "/repos/no7mks/mdf/commits/" + testHeadSHA1 + "/check-runs":
 				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
 			case "/repos/no7mks/mdf/actions/runs":
-				switch q.Get("event") {
-				case "pull_request_target":
+				if q.Get("head_sha") == testHeadSHA1 {
 					return okJSON(map[string]any{
 						"total_count": 1,
 						"workflow_runs": []any{map[string]any{
 							"id": 100, "workflow_id": 500, "name": "IG Checks",
 							"path": ".github/workflows/integration-gate-checks.yml",
 							"event": "pull_request_target", "status": "completed", "conclusion": "success",
-							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+							"run_attempt": 1, "head_branch": "feat/watch-2d", "head_sha": testHeadSHA1,
 							"created_at": entryTime,
 							"pull_requests": []any{map[string]any{"number": 1, "head": map[string]any{"sha": testHeadSHA1}}},
 						}},
 					}), nil
+				}
+				switch q.Get("event") {
 				case "workflow_dispatch":
 					runs := []any{
 						map[string]any{
 							"id": 101, "workflow_id": 501, "name": "Label Sync",
 							"path": ".github/workflows/label-sync.yml", "event": "workflow_dispatch",
 							"status": "completed", "conclusion": "success", "run_attempt": 1,
-							"head_sha": testBaseSHA, "created_at": afterTime,
+							"head_sha": testHeadSHA1, "created_at": afterTime,
 							"pull_requests": []any{map[string]any{"number": 1, "head": map[string]any{"sha": testHeadSHA1}}},
 						},
 					}
@@ -408,7 +409,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 					"id": 101, "workflow_id": 501, "name": "Label Sync",
 					"path": ".github/workflows/label-sync.yml", "event": "workflow_dispatch",
 					"status": "completed", "conclusion": "success", "run_attempt": 1,
-					"head_sha": testBaseSHA, "created_at": afterTime,
+					"head_sha": testHeadSHA1, "created_at": afterTime,
 					"pull_requests": []any{map[string]any{"number": 1, "head": map[string]any{"sha": testHeadSHA1}}},
 				}), nil
 			case "/repos/no7mks/mdf/actions/runs/200":
@@ -1152,5 +1153,654 @@ func TestGitPRWatchPairedNegativesE2E(t *testing.T) {
 			t.Fatalf("N-2D-7 recovery failed: code=%d err=%q", okCode, okErr)
 		}
 		testutil.AssertRepoUnchanged(t, repo, before)
+	})
+}
+
+func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
+	isolateUserConfig(t)
+
+	const (
+		oldSHA   = "1111111111111111111111111111111111111101"
+		newSHA   = "2222222222222222222222222222222222222202"
+		mergeSHA = "3333333333333333333333333333333333333303"
+	)
+
+	okJSON := func(v any) forge.ExecResult {
+		b, _ := json.Marshal(v)
+		return forge.ExecResult{ExitCode: 0, Stdout: b}
+	}
+
+	// 1) PR #122 + CE1/S5: Stale failed pull_request (1000), stale source-branch PRT (1001), AND stale unanchored
+	// base-branch PRT (1002) with drifted pull_requests must be rejected, while Channel 3a-anchored base-branch PRT (2005)
+	// is preserved across ALL polls (including Poll 3 post-merge).
+	for _, withKnown := range []bool{false, true} {
+		name := "stale_failure_drifted_pr_head_without_known_run"
+		if withKnown {
+			name = "stale_failure_drifted_pr_head_with_known_run"
+		}
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			chdirForTest(t, work)
+			before := testutil.SnapshotDir(t, work)
+
+			clk := &cliFakeClock{now: time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)}
+			poll := 0
+			oldRunLookupCount := 0
+			runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+				switch path {
+				case "/repos/example/repo/pulls/122":
+					poll++
+					merged := poll >= 3
+					state := "open"
+					mc := ""
+					if merged {
+						state = "closed"
+						mc = mergeSHA
+					}
+					return okJSON(map[string]any{
+						"number": 122, "state": state, "merged": merged, "merge_commit_sha": mc,
+						"mergeable": true, "mergeable_state": "clean", "created_at": testPRTime,
+						"head": map[string]any{"sha": newSHA, "ref": "feat/branch", "repo": map[string]any{"full_name": "example/repo"}},
+						"base": map[string]any{"sha": testBaseSHA, "ref": "v4", "repo": map[string]any{"full_name": "example/repo"}},
+					}), nil
+				case "/repos/example/repo/commits/" + newSHA + "/check-runs":
+					st, concl := "queued", ""
+					if poll >= 2 {
+						st, concl = "completed", "success"
+					}
+					return okJSON(map[string]any{
+						"total_count": 3,
+						"check_runs": []any{
+							map[string]any{
+								"id": 201, "name": "test", "status": "completed", "conclusion": "success",
+								"app": map[string]any{"slug": "github-actions"},
+								"details_url": "https://github.com/example/repo/actions/runs/2000/job/201",
+								"check_suite": map[string]any{"id": 9200},
+							},
+							map[string]any{
+								"id": 202, "name": "auto-merge", "status": st, "conclusion": concl,
+								"app": map[string]any{"slug": "github-actions"},
+								"details_url": "https://github.com/example/repo/actions/runs/2000/job/202",
+								"check_suite": map[string]any{"id": 9200},
+							},
+							// Legitimate base-branch PRT 2005 is anchored on commits/<newSHA>/check-runs (Channel 3a).
+							map[string]any{
+								"id": 205, "name": "base-triage", "status": "completed", "conclusion": "success",
+								"app": map[string]any{"slug": "github-actions"},
+								"details_url": "https://github.com/example/repo/actions/runs/2005/job/205",
+								"check_suite": map[string]any{"id": 9205},
+							},
+						},
+					}), nil
+				case "/repos/example/repo/actions/runs":
+					newRunStatus, newRunConcl := "queued", ""
+					if poll >= 2 {
+						newRunStatus, newRunConcl = "completed", "success"
+					}
+					driftedPRs := []any{map[string]any{"number": 122, "head": map[string]any{"sha": newSHA}}}
+					if poll >= 3 {
+						driftedPRs = []any{}
+					}
+					newRun := map[string]any{
+						"id": 2000, "name": "CI", "path": ".github/workflows/ci.yml",
+						"event": "pull_request", "status": newRunStatus, "conclusion": newRunConcl,
+						"run_attempt": 1, "head_branch": "feat/branch", "head_sha": newSHA,
+						"check_suite_id": 9200, "pull_requests": driftedPRs,
+					}
+					oldFailedRun := map[string]any{
+						"id": 1000, "name": "CI", "path": ".github/workflows/ci.yml",
+						"event": "pull_request", "status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": "feat/branch", "head_sha": oldSHA,
+						"check_suite_id": 9100, "pull_requests": driftedPRs,
+					}
+					oldHeadBranchPRT := map[string]any{
+						"id": 1001, "name": "Triage", "path": ".github/workflows/triage.yml",
+						"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": "feat/branch", "head_sha": oldSHA,
+						"check_suite_id": 9101, "pull_requests": driftedPRs,
+					}
+					staleUnanchoredBasePRT := map[string]any{
+						"id": 1002, "name": "StaleBaseTriage", "path": ".github/workflows/base-triage.yml",
+						"event": "pull_request_target", "status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+						"check_suite_id": 9102, "pull_requests": driftedPRs,
+					}
+					anchoredBaseBranchPRT := map[string]any{
+						"id": 2005, "name": "BaseTriage", "path": ".github/workflows/base-triage.yml",
+						"event": "pull_request_target", "status": "completed", "conclusion": "success",
+						"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+						"check_suite_id": 9205, "pull_requests": driftedPRs,
+					}
+					if q.Get("head_sha") == newSHA {
+						return okJSON(map[string]any{"total_count": 1, "workflow_runs": []any{newRun}}), nil
+					}
+					if q.Get("event") == "pull_request" && q.Get("branch") == "feat/branch" {
+						return okJSON(map[string]any{"total_count": 2, "workflow_runs": []any{oldFailedRun, newRun}}), nil
+					}
+					if q.Get("event") == "pull_request_target" && q.Get("branch") == "v4" {
+						if poll >= 3 {
+							return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+						}
+						return okJSON(map[string]any{"total_count": 3, "workflow_runs": []any{oldHeadBranchPRT, staleUnanchoredBasePRT, anchoredBaseBranchPRT}}), nil
+					}
+					return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+				case "/repos/example/repo/actions/runs/1000", "/repos/example/repo/actions/runs/1002":
+					oldRunLookupCount++
+					id := 1000
+					ev, hb, hs := "pull_request", "feat/branch", oldSHA
+					if strings.HasSuffix(path, "/1002") {
+						id, ev, hb, hs = 1002, "pull_request_target", "v4", testBaseSHA
+					}
+					return okJSON(map[string]any{
+						"id": id, "name": "Stale", "event": ev, "status": "completed", "conclusion": "failure",
+						"run_attempt": 1, "head_branch": hb, "head_sha": hs,
+						"pull_requests": []any{map[string]any{"number": 122, "head": map[string]any{"sha": newSHA}}},
+					}), nil
+				case "/repos/example/repo/actions/runs/2000":
+					newRunStatus, newRunConcl := "queued", ""
+					if poll >= 2 {
+						newRunStatus, newRunConcl = "completed", "success"
+					}
+					return okJSON(map[string]any{
+						"id": 2000, "name": "CI", "path": ".github/workflows/ci.yml",
+						"event": "pull_request", "status": newRunStatus, "conclusion": newRunConcl,
+						"run_attempt": 1, "head_branch": "feat/branch", "head_sha": newSHA,
+						"check_suite_id": 9200, "pull_requests": []any{},
+					}), nil
+				case "/repos/example/repo/actions/runs/2000/attempts/1/jobs":
+					st, concl := "queued", ""
+					if poll >= 2 {
+						st, concl = "completed", "success"
+					}
+					return okJSON(map[string]any{
+						"total_count": 2,
+						"jobs": []any{
+							map[string]any{"id": 201, "name": "test", "status": "completed", "conclusion": "success"},
+							map[string]any{"id": 202, "name": "auto-merge", "status": st, "conclusion": concl},
+						},
+					}), nil
+				case "/repos/example/repo/actions/runs/2005":
+					return okJSON(map[string]any{
+						"id": 2005, "name": "BaseTriage", "path": ".github/workflows/base-triage.yml",
+						"event": "pull_request_target", "status": "completed", "conclusion": "success",
+						"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+						"check_suite_id": 9205, "pull_requests": []any{},
+					}), nil
+				case "/repos/example/repo/actions/runs/2005/attempts/1/jobs":
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"jobs":        []any{map[string]any{"id": 205, "name": "base-triage", "status": "completed", "conclusion": "success"}},
+					}), nil
+				case "/repos/example/repo/actions/runs/1000/attempts/1/jobs",
+					"/repos/example/repo/actions/runs/1001/attempts/1/jobs",
+					"/repos/example/repo/actions/runs/1002/attempts/1/jobs":
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"jobs":        []any{map[string]any{"id": 101, "name": "stale-fail", "status": "completed", "conclusion": "failure"}},
+					}), nil
+				default:
+					return okJSON([]any{}), nil
+				}
+			}}
+
+			reg := NewRegistry()
+			reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+			args := []string{"pr", "watch", "--pr", "122", "--repo", "example/repo", "--head", newSHA, "--wait-merge", "--require-checks"}
+			if withKnown {
+				args = append(args, "--known-run", "1000:1", "--known-run", "1002:1")
+			}
+			var stdout, stderr bytes.Buffer
+			code := executeWithRegistry(reg, args, &stdout, &stderr)
+			if code != 0 || stderr.Len() != 0 {
+				t.Fatalf("watch failed: code=%d stderr=%q stdout=%q", code, stderr.String(), stdout.String())
+			}
+			var env struct {
+				Data pr.WatchResult `json:"data"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+				t.Fatal(err)
+			}
+			if env.Data.Status != pr.StatusMerged || env.Data.Polls != 3 {
+				t.Fatalf("got status=%q polls=%d, want merged/3 (full=%+v)", env.Data.Status, env.Data.Polls, env.Data)
+			}
+			for _, ch := range env.Data.Checks {
+				if ch.RunID == 1000 || ch.RunID == 1001 || ch.RunID == 1002 {
+					t.Fatalf("stale run %d leaked into Checks: %+v", ch.RunID, ch)
+				}
+			}
+			if !reflect.DeepEqual(env.Data.KnownRuns, []string{"2000:1", "2005:1"}) {
+				t.Fatalf("KnownRuns = %v, want [2000:1 2005:1]", env.Data.KnownRuns)
+			}
+			if withKnown && oldRunLookupCount != 2 {
+				t.Fatalf("expected stale --known-run 1000 & 1002 to be looked up once on poll 1 then pruned (got %d lookups)", oldRunLookupCount)
+			}
+			testutil.AssertRepoUnchanged(t, work, before)
+		})
+	}
+
+	// 2) FakeClock Counterexample for CE1 & CE4: Old IG entry (00:05) + old downstream dispatch (00:06) must NOT
+	// unlock current IG entry (00:10); watch waits [15s, 30s] via FakeClock until new downstream (00:11) finishes,
+	// while keeping --origin-run 50 and pruning stale --known-run 100:1 / 102:1.
+	t.Run("CE1_CE4_IG_window_waits_for_current_downstream_via_FakeClock", func(t *testing.T) {
+		work := t.TempDir()
+		chdirForTest(t, work)
+		before := testutil.SnapshotDir(t, work)
+
+		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 5, 0, time.UTC)}
+		poll := 0
+		runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/example/repo/pulls/124":
+				poll++
+				return okJSON(map[string]any{
+					"number": 124, "state": "open", "merged": false,
+					"mergeable": true, "mergeable_state": "clean", "created_at": testPRTime,
+					"head": map[string]any{"sha": newSHA, "ref": "feat/ig", "repo": map[string]any{"full_name": "example/repo"}},
+					"base": map[string]any{"sha": testBaseSHA, "ref": "v4", "repo": map[string]any{"full_name": "example/repo"}},
+				}), nil
+			case "/repos/example/repo/commits/" + newSHA + "/check-runs":
+				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 200, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml",
+							"event": "pull_request_target", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "feat/ig", "head_sha": newSHA,
+							"created_at": "2026-12-25T00:10:00Z", "pull_requests": []any{},
+						}},
+					}), nil
+				}
+				if q.Get("event") == "pull_request_target" {
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 100, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml",
+							"event": "pull_request_target", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+							"created_at": "2026-12-25T00:05:00Z",
+							"pull_requests": []any{map[string]any{"number": 124, "head": map[string]any{"sha": newSHA}}},
+						}},
+					}), nil
+				}
+				if q.Get("event") == "workflow_dispatch" {
+					runs := []any{
+						map[string]any{
+							"id": 102, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
+							"display_title": "PR #124 → v4 · Verification Requested",
+							"status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+							"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
+						},
+					}
+					if poll == 2 {
+						runs = append(runs, map[string]any{
+							"id": 201, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
+							"display_title": "PR #124 → v4 · Verification Requested",
+							"status": "in_progress", "conclusion": "",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+							"created_at": "2026-12-25T00:11:00Z", "pull_requests": []any{},
+						})
+					} else if poll >= 3 {
+						runs = append(runs, map[string]any{
+							"id": 201, "workflow_id": 500, "name": "IG",
+							"path": ".github/workflows/integration-gate-checks.yml", "event": "workflow_dispatch",
+							"display_title": "PR #124 → v4 · Verification Requested",
+							"status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+							"created_at": "2026-12-25T00:11:00Z", "pull_requests": []any{},
+						})
+					}
+					return okJSON(map[string]any{"total_count": len(runs), "workflow_runs": runs}), nil
+				}
+				return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs/50":
+				return okJSON(map[string]any{
+					"id": 50, "name": "Open PR", "path": ".github/workflows/open-pr.yml",
+					"event": "workflow_dispatch", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_sha": testBaseSHA, "pull_requests": []any{},
+				}), nil
+			case "/repos/example/repo/actions/runs/100":
+				return okJSON(map[string]any{
+					"id": 100, "workflow_id": 500, "path": ".github/workflows/integration-gate-checks.yml",
+					"event": "pull_request_target", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+					"created_at": "2026-12-25T00:05:00Z",
+					"pull_requests": []any{map[string]any{"number": 124, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/example/repo/actions/runs/102":
+				return okJSON(map[string]any{
+					"id": 102, "workflow_id": 500, "path": ".github/workflows/integration-gate-checks.yml",
+					"event": "workflow_dispatch", "display_title": "PR #124 → v4 · Verification Requested",
+					"status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "v4", "head_sha": testBaseSHA,
+					"created_at": "2026-12-25T00:06:00Z", "pull_requests": []any{},
+				}), nil
+			case "/repos/example/repo/actions/runs/100/attempts/1/jobs",
+				"/repos/example/repo/actions/runs/200/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 1, "name": "ig-entry", "status": "completed", "conclusion": "success"}}}), nil
+			case "/repos/example/repo/actions/runs/50/attempts/1/jobs",
+				"/repos/example/repo/actions/runs/102/attempts/1/jobs",
+				"/repos/example/repo/actions/runs/201/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			default:
+				return okJSON([]any{}), nil
+			}
+		}}
+
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+		var stdout, stderr bytes.Buffer
+		code := executeWithRegistry(reg, []string{
+			"pr", "watch", "--pr", "124", "--repo", "example/repo", "--origin-run", "50", "--known-run", "100:1", "--known-run", "102:1",
+		}, &stdout, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("unexpected error: code=%d stderr=%q", code, stderr.String())
+		}
+		var env struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Data.Status != pr.StatusChecksPassed || env.Data.Polls != 3 {
+			t.Fatalf("got status=%q polls=%d, want checks_passed/3", env.Data.Status, env.Data.Polls)
+		}
+		if !reflect.DeepEqual(clk.sleeps, []time.Duration{15 * time.Second, 30 * time.Second}) {
+			t.Fatalf("sleeps = %v, want [15s 30s]", clk.sleeps)
+		}
+		if !reflect.DeepEqual(env.Data.KnownRuns, []string{"50:1", "200:1", "201:1"}) {
+			t.Fatalf("KnownRuns = %v, want [50:1 200:1 201:1]", env.Data.KnownRuns)
+		}
+		testutil.AssertRepoUnchanged(t, work, before)
+	})
+
+	// 3) FakeClock Counterexample for CE2: Same-name fork PR (forker/repo:v4 -> example/repo:v4) rejects drifted
+	// old fork PRT AND upstream same-SHA run, waiting via FakeClock until fork's current-head run completes.
+	t.Run("CE2_same_name_fork_waits_and_rejects_drifted_and_upstream_runs_via_FakeClock", func(t *testing.T) {
+		work := t.TempDir()
+		chdirForTest(t, work)
+		before := testutil.SnapshotDir(t, work)
+
+		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)}
+		poll := 0
+		runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/example/repo/pulls/125":
+				poll++
+				return okJSON(map[string]any{
+					"number": 125, "state": "open", "merged": false,
+					"mergeable": true, "mergeable_state": "clean", "created_at": testPRTime,
+					"head": map[string]any{"sha": newSHA, "ref": "v4", "repo": map[string]any{"full_name": "forker/repo"}},
+					"base": map[string]any{"sha": testBaseSHA, "ref": "v4", "repo": map[string]any{"full_name": "example/repo"}},
+				}), nil
+			case "/repos/example/repo/commits/" + newSHA + "/check-runs":
+				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					runs := []any{
+						// Upstream push run at same SHA -> wrong repo, MUST NOT false-green poll 1!
+						map[string]any{
+							"id": 301, "name": "Upstream", "event": "push", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+							"head_repository": map[string]any{"full_name": "example/repo"},
+						},
+					}
+					if poll >= 2 {
+						runs = append(runs, map[string]any{
+							"id": 302, "name": "ForkCI", "event": "pull_request_target", "status": "completed", "conclusion": "success",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": newSHA,
+							"head_repository": map[string]any{"full_name": "forker/repo"},
+						})
+					}
+					return okJSON(map[string]any{"total_count": len(runs), "workflow_runs": runs}), nil
+				}
+				if q.Get("event") == "pull_request_target" {
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 300, "name": "OldForkPRT", "event": "pull_request_target", "status": "completed", "conclusion": "failure",
+							"run_attempt": 1, "head_branch": "v4", "head_sha": oldSHA,
+							"head_repository": map[string]any{"full_name": "forker/repo"},
+							"pull_requests":   []any{map[string]any{"number": 125, "head": map[string]any{"sha": newSHA}}},
+						}},
+					}), nil
+				}
+				return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs/300/attempts/1/jobs",
+				"/repos/example/repo/actions/runs/301/attempts/1/jobs",
+				"/repos/example/repo/actions/runs/302/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			default:
+				return okJSON([]any{}), nil
+			}
+		}}
+
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+		var stdout, stderr bytes.Buffer
+		code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "125", "--repo", "example/repo", "--require-checks"}, &stdout, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("unexpected error: code=%d stderr=%q", code, stderr.String())
+		}
+		var env struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Data.Status != pr.StatusChecksPassed || env.Data.Polls != 2 {
+			t.Fatalf("got status=%q polls=%d, want checks_passed/2", env.Data.Status, env.Data.Polls)
+		}
+		if !reflect.DeepEqual(clk.sleeps, []time.Duration{15 * time.Second}) {
+			t.Fatalf("sleeps = %v, want [15s]", clk.sleeps)
+		}
+		if !reflect.DeepEqual(env.Data.KnownRuns, []string{"302:1"}) {
+			t.Fatalf("KnownRuns = %v, want [302:1]", env.Data.KnownRuns)
+		}
+		testutil.AssertRepoUnchanged(t, work, before)
+	})
+
+	// 4) Stale green check (drifted in Channel 2 AND passed via --known-run) must NOT cause false green
+	// when new head has no checks yet under --require-checks, must NOT mask new head failure, and without
+	// --require-checks true empty set passes through in 0ms without stale KnownRuns.
+	t.Run("stale_green_window_protection_and_true_empty_set_passthrough", func(t *testing.T) {
+		work := t.TempDir()
+		chdirForTest(t, work)
+		before := testutil.SnapshotDir(t, work)
+
+		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)}
+		poll := 0
+		runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/example/repo/pulls/123":
+				poll++
+				return okJSON(map[string]any{
+					"number": 123, "state": "open", "merged": false,
+					"mergeable": true, "mergeable_state": "clean", "created_at": testPRTime,
+					"head": map[string]any{"sha": newSHA, "ref": "feat/branch"},
+					"base": map[string]any{"sha": testBaseSHA, "ref": "v4"},
+				}), nil
+			case "/repos/example/repo/commits/" + newSHA + "/check-runs":
+				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs":
+				oldGreen := map[string]any{
+					"id": 1000, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "feat/branch", "head_sha": oldSHA,
+					"pull_requests": []any{map[string]any{"number": 123, "head": map[string]any{"sha": newSHA}}},
+				}
+				if q.Get("head_sha") == newSHA {
+					if poll == 1 {
+						return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+					}
+					st, concl := "in_progress", ""
+					if poll >= 3 {
+						st, concl = "completed", "failure"
+					}
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 2001, "name": "CI", "event": "pull_request", "status": st, "conclusion": concl,
+							"run_attempt": 1, "head_branch": "feat/branch", "head_sha": newSHA,
+						}},
+					}), nil
+				}
+				if q.Get("event") == "pull_request" {
+					return okJSON(map[string]any{"total_count": 1, "workflow_runs": []any{oldGreen}}), nil
+				}
+				return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs/1000":
+				return okJSON(map[string]any{
+					"id": 1000, "name": "CI", "event": "pull_request", "status": "completed", "conclusion": "success",
+					"run_attempt": 1, "head_branch": "feat/branch", "head_sha": oldSHA,
+					"pull_requests": []any{map[string]any{"number": 123, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/example/repo/actions/runs/2001/attempts/1/jobs":
+				if poll == 2 {
+					return okJSON(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+				}
+				return okJSON(map[string]any{
+					"total_count": 1,
+					"jobs":        []any{map[string]any{"id": 2011, "name": "unit", "status": "completed", "conclusion": "failure"}},
+				}), nil
+			case "/repos/example/repo/actions/runs/1000/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 0, "jobs": []any{}}), nil
+			default:
+				return okJSON([]any{}), nil
+			}
+		}}
+
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+		var stdout, stderr bytes.Buffer
+		code := executeWithRegistry(reg, []string{
+			"pr", "watch", "--pr", "123", "--repo", "example/repo", "--require-checks", "--known-run", "1000:1",
+		}, &stdout, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("unexpected error: code=%d stderr=%q", code, stderr.String())
+		}
+		var env struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Data.Status != pr.StatusCIFailed || env.Data.Polls != 3 {
+			t.Fatalf("got status=%q polls=%d, want ci_failed/3 (sleeps=%v)", env.Data.Status, env.Data.Polls, clk.sleeps)
+		}
+		if !reflect.DeepEqual(clk.sleeps, []time.Duration{15 * time.Second, 30 * time.Second}) {
+			t.Fatalf("sleeps = %v, want [15s 30s]", clk.sleeps)
+		}
+
+		// True empty set pass-through (no --require-checks) when poll=1 returns 0 current-head checks: 0 sleeps, KnownRuns=nil.
+		poll = 0
+		clk.sleeps = nil
+		stdout.Reset()
+		stderr.Reset()
+		codeEmpty := executeWithRegistry(reg, []string{
+			"pr", "watch", "--pr", "123", "--repo", "example/repo", "--known-run", "1000:1",
+		}, &stdout, &stderr)
+		if codeEmpty != 0 || stderr.Len() != 0 {
+			t.Fatalf("empty pass-through error: code=%d stderr=%q", codeEmpty, stderr.String())
+		}
+		var envEmpty struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &envEmpty); err != nil {
+			t.Fatal(err)
+		}
+		if envEmpty.Data.Status != pr.StatusChecksPassed || envEmpty.Data.Polls != 1 || len(clk.sleeps) != 0 || len(envEmpty.Data.KnownRuns) != 0 {
+			t.Fatalf("empty set pass-through mismatch: %+v sleeps=%v", envEmpty.Data, clk.sleeps)
+		}
+		testutil.AssertRepoUnchanged(t, work, before)
+	})
+
+	// 5) Same-head rerun (attempt 1 -> attempt 2) succeeds via FakeClock while stale old-head --known-run is pruned on poll 1.
+	t.Run("rerun_higher_attempt_succeeds_while_pruning_stale_old_head_known_run", func(t *testing.T) {
+		work := t.TempDir()
+		chdirForTest(t, work)
+		before := testutil.SnapshotDir(t, work)
+
+		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)}
+		poll := 0
+		oldLookups := 0
+		runner := cliFakeExecRunner{fn: func(path string, q url.Values) (forge.ExecResult, error) {
+			switch path {
+			case "/repos/example/repo/pulls/126":
+				poll++
+				return okJSON(map[string]any{
+					"number": 126, "state": "open", "merged": false,
+					"mergeable": true, "mergeable_state": "clean", "created_at": testPRTime,
+					"head": map[string]any{"sha": newSHA, "ref": "feat/rerun", "repo": map[string]any{"full_name": "example/repo"}},
+					"base": map[string]any{"sha": testBaseSHA, "ref": "v4", "repo": map[string]any{"full_name": "example/repo"}},
+				}), nil
+			case "/repos/example/repo/commits/" + newSHA + "/check-runs":
+				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs":
+				if q.Get("head_sha") == newSHA {
+					attempt, st, concl := 2, "in_progress", ""
+					if poll >= 2 {
+						st, concl = "completed", "success"
+					}
+					return okJSON(map[string]any{
+						"total_count": 1,
+						"workflow_runs": []any{map[string]any{
+							"id": 2002, "name": "CI", "event": "pull_request", "status": st, "conclusion": concl,
+							"run_attempt": attempt, "head_branch": "feat/rerun", "head_sha": newSHA,
+						}},
+					}), nil
+				}
+				return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			case "/repos/example/repo/actions/runs/1000":
+				oldLookups++
+				return okJSON(map[string]any{
+					"id": 1000, "name": "OldCI", "event": "pull_request", "status": "completed", "conclusion": "failure",
+					"run_attempt": 1, "head_branch": "feat/rerun", "head_sha": oldSHA,
+					"pull_requests": []any{map[string]any{"number": 126, "head": map[string]any{"sha": newSHA}}},
+				}), nil
+			case "/repos/example/repo/actions/runs/2002/attempts/2/jobs":
+				if poll == 1 {
+					return okJSON(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 22, "name": "unit", "status": "in_progress", "conclusion": ""}}}), nil
+				}
+				return okJSON(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 22, "name": "unit", "status": "completed", "conclusion": "success"}}}), nil
+			case "/repos/example/repo/actions/runs/2002/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 21, "name": "unit", "status": "completed", "conclusion": "failure"}}}), nil
+			case "/repos/example/repo/actions/runs/1000/attempts/1/jobs":
+				return okJSON(map[string]any{"total_count": 1, "jobs": []any{map[string]any{"id": 11, "name": "old", "status": "completed", "conclusion": "failure"}}}), nil
+			default:
+				return okJSON([]any{}), nil
+			}
+		}}
+
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+		var stdout, stderr bytes.Buffer
+		code := executeWithRegistry(reg, []string{
+			"pr", "watch", "--pr", "126", "--repo", "example/repo", "--known-run", "1000:1", "--known-run", "2002:1",
+		}, &stdout, &stderr)
+		if code != 0 || stderr.Len() != 0 {
+			t.Fatalf("unexpected error: code=%d stderr=%q", code, stderr.String())
+		}
+		var env struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Data.Status != pr.StatusChecksPassed || env.Data.Polls != 2 {
+			t.Fatalf("got status=%q polls=%d, want checks_passed/2", env.Data.Status, env.Data.Polls)
+		}
+		if !reflect.DeepEqual(env.Data.KnownRuns, []string{"2002:2"}) {
+			t.Fatalf("KnownRuns = %v, want [2002:2]", env.Data.KnownRuns)
+		}
+		if oldLookups != 1 {
+			t.Fatalf("old --known-run 1000 lookups = %d, want 1", oldLookups)
+		}
+		testutil.AssertRepoUnchanged(t, work, before)
 	})
 }

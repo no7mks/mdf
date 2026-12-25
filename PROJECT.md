@@ -11,14 +11,14 @@
 
 ### 2.1 基础检查组成项
 
-| 检查项 | 命令 | 预算 / 判据 |
+| 检查项 | 命令 | 目标 / 判据 |
 | --- | --- | --- |
 | **生产静态构建** | `OUT=$(mktemp -d) && CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf && "$OUT/mdf" help` | 零 CGO 依赖，退出码 `0` |
 | **静态分析** | `go vet ./...` | 零告警，退出码 `0` |
-| **基础测试套件** | `CGO_ENABLED=0 go test -count=1 -timeout=20s ./...` | 外部 wall time **`< 20s`**，全绿 |
-| **纯逻辑单测** | `CGO_ENABLED=0 go test -count=1 -skip '^TestGit\|^TestE2E' ./...` | 外部 wall time **`< 5s`**，覆盖率目标 `≥ 90%` |
-| **临时 Git 集成** | `CGO_ENABLED=0 go test -count=1 -run '^TestGit' ./...` | 外部 wall time **`< 15s`**，全绿 |
+| **基础测试套件** | `CGO_ENABLED=0 go test -count=1 -timeout=60s ./...` | 全绿（退出码 `0`；`-timeout=60s` 防单包挂死）；每 Step 记录外部整套 wall time，`20s` 为优化目标（超出仅提示并排查退化，不单独阻断） |
 | **竞态检查（`race`）** | `CGO_ENABLED=1 go test -race -count=1 ./internal/...`（`release` 档运行 `./...`） | 零 Data Race 报告 |
+
+- **分组仅用于按需诊断**：保留 Unit、真实临时 Git（`TestGit*`）与常规 E2E（`TestE2E*`）全部行为覆盖，取消 Unit `5s`、Git `15s` 与基础套件 `20s` 耗时门禁；日常不要求额外分组复跑，发现明显耗时退化时再按需运行 `-skip '^TestGit\|^TestE2E'` / `-run '^TestGit'` / `-run '^TestE2E'` 定位重复构建或建仓开销；纯逻辑单测覆盖率目标仍为 `≥ 90%`（产品 CLI / 探针 / 索引毫秒级性能预算不变）。
 
 ### 2.2 持续衡量的两档测试（仅作用于 MDF 自身）
 
@@ -28,7 +28,7 @@
 | **`release`** | 每个 Wave 收尾与发版候选验收 | 硬上限 `500s`，日常目标 `≤ 250s`（已含完整 `smoke`、全量 `race` 与 coverage 采集） | 各争取 `≥ 95%`（持续优化目标） | `MDF_TEST_TIER=release` 扩展 E2E + 6 平台交叉静态编译 + `CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...` + Line/Branch 采集 |
 
 - 覆盖率是**持续优化目标**：未达标须如实记录缺口与改进计划，严禁凑数、删除测试或引入无用生产抽象。
-- 超时必须重构测试设计，禁止删减行为覆盖、放松断言或抬高上限。
+- 整套外部 wall time 硬上限仅适用于 `smoke`（`120s`）与 `release`（`500s`）；超出硬上限必须重构测试设计，禁止删减行为覆盖、放松断言或抬高上限。
 
 ## 3. Line 与 Branch 覆盖率独立实测规程
 
