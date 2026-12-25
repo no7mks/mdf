@@ -278,11 +278,11 @@ modules:
 		t.Fatal(err)
 	}
 	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		".mdf/config.yaml":        {Mode: "100644", OID: "cfg1"},
+		".mdf/config.yaml":         {Mode: "100644", OID: "cfg1"},
 		"internal/config/api.yaml": {Mode: "100644", OID: "api1"},
 	})
 	candTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		".mdf/config.yaml":        {Mode: "100644", OID: "cfg2"},
+		".mdf/config.yaml":         {Mode: "100644", OID: "cfg2"},
 		"internal/config/api.yaml": {Mode: "100644", OID: "api2"},
 	})
 
@@ -653,5 +653,144 @@ func TestScopeHeadAndWorktreeIndependentConfigPinAndDeps(t *testing.T) {
 	})
 	if !p9.Worktree.Verify.EmptyScope || !reflect.DeepEqual(p9.Head.Verify.DirectModules, []string{"a"}) {
 		t.Errorf("Case 9: HistoryBlobs fallback mismatch: W=%+v H=%+v", p9.Worktree.Verify, p9.Head.Verify)
+	}
+}
+
+func TestScopeCheckIncludesDeletionsWithoutExpandingVerifyCRFA(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:           true,
+		Trunk:             "v4",
+		MergeMode:         "pr",
+		SourceRoots:       []string{"pkg"},
+		FactRoots:         []string{"docs/system"},
+		Contracts:         []string{"gen/contract.md"},
+		ReviewRules:       []string{"vendor/rules.md"},
+		DisposableIgnored: []string{"tmp/ignored"},
+		Modules: map[string]config.ModuleConfig{
+			"auth": {Path: "pkg/auth", Docs: []string{"docs/custom/auth.md"}},
+		},
+	}
+
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/auth/auth.go":         {Mode: "100644", OID: "a1"},
+		"pkg/auth/auth_test.go":    {Mode: "100644", OID: "t1"},
+		".github/workflows/ci.yml": {Mode: "100644", OID: "ci1"},
+		"GLOSSARY.md":              {Mode: "100644", OID: "g1"},
+		"README.md":                {Mode: "100644", OID: "r1"},
+		"AGENTS.md":                {Mode: "100644", OID: "ag1"},
+		"CHANGELOG.md":             {Mode: "100644", OID: "cl1"},
+		"docs/context/adr/0001.md": {Mode: "100644", OID: "adr1"},
+		"docs/custom/auth.md":      {Mode: "100644", OID: "cd1"},
+		"docs/system/build.md":     {Mode: "100644", OID: "bd1"},
+		"gen/contract.md":          {Mode: "100644", OID: "gc1"},
+		"vendor/rules.md":          {Mode: "100644", OID: "vr1"},
+		"vendor/thirdparty.md":     {Mode: "100644", OID: "vt1"},
+		"tmp/ignored/notes.md":     {Mode: "100644", OID: "ti1"},
+		".gitignore":               {Mode: "100644", OID: "gi1"},
+	})
+
+	// 1) Deleting non-source / test / root doc enters CheckScope (EmptyScope=false),
+	//    while deleting docs/GLOSSARY.md does NOT expand Verify/CR/FA and deleting *_test.go does NOT expand FA.
+	wDelDocs := baseTree.Entries()
+	delete(wDelDocs, "GLOSSARY.md")
+	projDelDoc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/del-doc", B: baseTree, H: gitprobe.NewTreeView(wDelDocs), W: gitprobe.NewTreeView(wDelDocs)},
+	})
+	if projDelDoc.Worktree.Check.EmptyScope || !reflect.DeepEqual(projDelDoc.Worktree.Check.ChangedPaths, []string{"GLOSSARY.md"}) {
+		t.Errorf("deleting GLOSSARY.md must enter CheckScope, got %+v", projDelDoc.Worktree.Check)
+	}
+	if !projDelDoc.Worktree.Fact.EmptyScope {
+		t.Errorf("deleting GLOSSARY.md must not expand FactScope, got %+v", projDelDoc.Worktree.Fact)
+	}
+
+	// Deleting isolated docs/context/adr/0001.md enters CheckScope (for dead-link check) without expanding Verify/CR/FA!
+	wDelADR := baseTree.Entries()
+	delete(wDelADR, "docs/context/adr/0001.md")
+	projDelADR := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/del-adr", B: baseTree, H: gitprobe.NewTreeView(wDelADR), W: gitprobe.NewTreeView(wDelADR)},
+	})
+	if projDelADR.Worktree.Check.EmptyScope || !reflect.DeepEqual(projDelADR.Worktree.Check.ChangedPaths, []string{"docs/context/adr/0001.md"}) {
+		t.Errorf("deleting ADR must enter CheckScope for link checking, got %+v", projDelADR.Worktree.Check)
+	}
+	if !projDelADR.Worktree.Verify.EmptyScope || !projDelADR.Worktree.CodeReview.EmptyScope || !projDelADR.Worktree.Fact.EmptyScope {
+		t.Errorf("deleting ADR must NOT expand Verify/CR/FA, got V=%+v CR=%+v FA=%+v", projDelADR.Worktree.Verify, projDelADR.Worktree.CodeReview, projDelADR.Worktree.Fact)
+	}
+
+	// Deleting .github/workflows/ci.yml and *_test.go enters CheckScope; deleting *_test.go does NOT expand FactScope.
+	wDelNonSrc := baseTree.Entries()
+	delete(wDelNonSrc, ".github/workflows/ci.yml")
+	delete(wDelNonSrc, "pkg/auth/auth_test.go")
+	projDelNonSrc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/del-nonsrc", B: baseTree, H: gitprobe.NewTreeView(wDelNonSrc), W: gitprobe.NewTreeView(wDelNonSrc)},
+	})
+	wantDel := []string{".github/workflows/ci.yml", "pkg/auth/auth_test.go"}
+	if projDelNonSrc.Worktree.Check.EmptyScope || !reflect.DeepEqual(projDelNonSrc.Worktree.Check.ChangedPaths, wantDel) {
+		t.Errorf("deleting non-source & test must enter CheckScope, got %+v", projDelNonSrc.Worktree.Check)
+	}
+	if !projDelNonSrc.Worktree.Fact.EmptyScope {
+		t.Errorf("deleting non-source & test must not expand FactScope, got %+v", projDelNonSrc.Worktree.Fact)
+	}
+
+	// 2) Modifying/adding only *_test.go, .gitignore, ADR, vendor/*.md, disposable_ignored stays Check.EmptyScope == true!
+	wNoop := baseTree.Entries()
+	wNoop["pkg/auth/auth_test.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "t2"}
+	wNoop[".gitignore"] = gitprobe.TreeEntry{Mode: "100644", OID: "gi2"}
+	wNoop["docs/context/adr/0001.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "adr2"}
+	wNoop["vendor/thirdparty.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "vt2"}
+	wNoop["tmp/ignored/notes.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "ti2"}
+	projNoop := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/noop", B: baseTree, H: gitprobe.NewTreeView(wNoop), W: gitprobe.NewTreeView(wNoop)},
+	})
+	if !projNoop.Worktree.Check.EmptyScope {
+		t.Errorf("test/gitignore/adr/vendor/ignored edits must keep Check.EmptyScope=true, got %+v", projNoop.Worktree.Check)
+	}
+
+	// 3) Explicit contract/review_rule/module.docs under excluded dirs, CHANGELOG, changes, README, AGENTS, docs/system/build.md enter CheckScope.
+	wChecked := baseTree.Entries()
+	wChecked["gen/contract.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "gc2"}
+	wChecked["vendor/rules.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "vr2"}
+	wChecked["docs/custom/auth.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "cd2"}
+	wChecked["docs/system/build.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "bd2"}
+	wChecked["CHANGELOG.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "cl2"}
+	wChecked["changes/unreleased/item.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "ch1"}
+	wChecked["README.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "r2"}
+	wChecked["AGENTS.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "ag2"}
+	projChecked := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/checked", B: baseTree, H: gitprobe.NewTreeView(wChecked), W: gitprobe.NewTreeView(wChecked)},
+	})
+	wantChecked := []string{
+		"AGENTS.md",
+		"CHANGELOG.md",
+		"README.md",
+		"changes/unreleased/item.md",
+		"docs/custom/auth.md",
+		"docs/system/build.md",
+		"gen/contract.md",
+		"vendor/rules.md",
+	}
+	if projChecked.Worktree.Check.EmptyScope || !reflect.DeepEqual(projChecked.Worktree.Check.ChangedPaths, wantChecked) {
+		t.Errorf("Check.ChangedPaths = %v, want %v", projChecked.Worktree.Check.ChangedPaths, wantChecked)
+	}
+
+	// 4) ManagedPrefixes includes explicit module.Docs.
+	prefixes := scope.ManagedPrefixes(cfg)
+	foundCustomDoc := false
+	for _, pref := range prefixes {
+		if pref == "docs/custom/auth.md" {
+			foundCustomDoc = true
+		}
+	}
+	if !foundCustomDoc {
+		t.Errorf("ManagedPrefixes missing explicit module.Docs: %v", prefixes)
 	}
 }

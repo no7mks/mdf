@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- 完成 MDF v4 Wave 1 三层双向索引、`CHANGELOG` 解析与确定性 `check` 引擎（`#115` Step 2A）：
+  - 新增 `internal/factindex`（三层去噪代码↔文档双向索引图、零正则单遍 Markdown 剥离、`FactDocs`/`OrdinaryCheckDocs` 拆分、显式契约优先保留、`FSBlobReader` 祖先 symlink 边界防护）。
+  - 新增 `internal/changelog`（根 `CHANGELOG.md` 章节解析/幂等格式化、去 `v` 归一化版本判重与 `changes/` 片段及 `<semver>/` 归档校验）。
+  - 新增 `internal/check`（`ModeBranch` 原生 `TreeView` 删除反查与历史旧账隔离 + `ModeFull` 全仓 7 类规则校验）、`mdf check [--full|--strict]` / `mdf validate` 自注册命令，并在 `internal/scope` 的 `projectCheck` 中将真实删除纳入范围判断而不扩大 `verify`/`CR`/`FA`。
 - 完成 MDF v4 Wave 0 基础引擎与只读状态探针（`#115` Step 1）：
   - 扩充 `internal/errcode` 错误码（`ERR_CONFIG_INVALID`、`ERR_PIN_MISMATCH`、`ERR_NOT_GIT_REPO`、`ERR_SHALLOW_HISTORY`、`ERR_MERGE_CONFLICT`），并新增零内部依赖 `internal/dispatch` 被动 JSON 信封输出。
   - 实现 `internal/config`（零第三方依赖受限 YAML 解析、Repo/User 分键隔离、路径规范化、`depends_on` 无环校验、对称双端 pin 校验）及本仓 `.mdf/config.yaml`（`trunk: v4`，无薄入口、无 pin）。

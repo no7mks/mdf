@@ -47,6 +47,12 @@ func TestErrorFormattingAndUnwrap(t *testing.T) {
 			wantMsg:  "[ERR_INTERNAL]: broken pipe",
 			wantWrap: cause,
 		},
+		{
+			name:     "check failed code",
+			err:      errcode.New(errcode.ErrCheckFailed, "2 check finding(s)"),
+			wantMsg:  "[ERR_CHECK_FAILED] 2 check finding(s)",
+			wantWrap: nil,
+		},
 	}
 
 	for _, tc := range tests {
@@ -108,6 +114,30 @@ func TestCodeOf(t *testing.T) {
 			name:     "multi-layer fmt.Errorf wrapped error",
 			err:      wrapped,
 			wantCode: errcode.ErrInvalidUsage,
+			wantOK:   true,
+		},
+		{
+			name:     "forge unavailable error",
+			err:      errcode.New(errcode.ErrForgeUnavailable, "gh missing"),
+			wantCode: errcode.ErrForgeUnavailable,
+			wantOK:   true,
+		},
+		{
+			name:     "forge auth error",
+			err:      errcode.New(errcode.ErrForgeAuth, "401 unauthorized"),
+			wantCode: errcode.ErrForgeAuth,
+			wantOK:   true,
+		},
+		{
+			name:     "forge not found error",
+			err:      errcode.New(errcode.ErrForgeNotFound, "pr 404"),
+			wantCode: errcode.ErrForgeNotFound,
+			wantOK:   true,
+		},
+		{
+			name:     "forge response error",
+			err:      errcode.New(errcode.ErrForgeResponse, "truncated pagination"),
+			wantCode: errcode.ErrForgeResponse,
 			wantOK:   true,
 		},
 	}
