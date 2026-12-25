@@ -234,15 +234,8 @@ func computeModuleDigest(
 		watchedSet[p] = struct{}{}
 	}
 	recordEntry := func(p string, e gitprobe.TreeEntry) {
-		hashStr(h, p)
-		hashStr(h, "PRESENT")
-		hashStr(h, e.Mode)
-		hashStr(h, e.OID)
-		if e.SubmoduleDirty {
-			hashStr(h, "DIRTY")
+		if hashTreeEntry(h, p, e) {
 			subDirty = true
-		} else {
-			hashStr(h, "CLEAN")
 		}
 		addWatch(p)
 	}
@@ -269,18 +262,7 @@ func computeModuleDigest(
 	}
 
 	// Top-level source_roots & contracts.
-	srcRoots := sortedUniqueStrings(candCfg.SourceRoots)
-	hashStr(h, "source_roots")
-	hashInt(h, len(srcRoots))
-	for _, r := range srcRoots {
-		hashStr(h, r)
-	}
-	curContracts := sortedUniqueStrings(candCfg.Contracts)
-	hashStr(h, "contracts_cfg")
-	hashInt(h, len(curContracts))
-	for _, c := range curContracts {
-		hashStr(h, c)
-	}
+	hashVerifyGlobals(h, candCfg)
 
 	// 2. Module own files + forward transitive closure dependency files.
 	srcModules := append([]string{modName}, fwdDeps...)
@@ -313,7 +295,90 @@ func computeModuleDigest(
 	for _, sm := range srcModules {
 		closureSet[sm] = struct{}{}
 	}
-	contractPaths := make(map[string]struct{})
+	hashContractsState(h, bTree, part, func(cp string) bool {
+		ownedAny := false
+		for name, m := range candCfg.Modules {
+			if pathMatchesPrefix(cp, m.Path) {
+				ownedAny = true
+				if _, inClosure := closureSet[name]; inClosure {
+					return true
+				}
+			}
+		}
+		return !ownedAny
+	}, recordEntry, addWatch)
+
+	// 5. Global unowned non-isolated files in T + deleted UnownedPaths tombstones.
+	hashGlobalUnowned(h, part, unownedPaths, recordEntry, addWatch)
+
+	watched := make([]string, 0, len(watchedSet))
+	for p := range watchedSet {
+		watched = append(watched, p)
+	}
+	sort.Strings(watched)
+
+	return moduleDigest{
+		Digest:         hex.EncodeToString(h.Sum(nil)),
+		SubmoduleDirty: subDirty,
+		WatchedPaths:   watched,
+	}
+}
+
+func computeUnownedScopeDigest(
+	candCfg config.RepoConfig,
+	bTree gitprobe.TreeView,
+	part *treePartition,
+	unownedPaths []string,
+) string {
+	h := sha256.New()
+	hashStr(h, digestAlgoVersion)
+	hashStr(h, "unowned_scope")
+	hashVerifyGlobals(h, candCfg)
+	recordEntry := func(p string, e gitprobe.TreeEntry) {
+		hashTreeEntry(h, p, e)
+	}
+	hashContractsState(h, bTree, part, nil, recordEntry, nil)
+	hashGlobalUnowned(h, part, unownedPaths, recordEntry, nil)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashTreeEntry(h hash.Hash, p string, e gitprobe.TreeEntry) bool {
+	hashStr(h, p)
+	hashStr(h, "PRESENT")
+	hashStr(h, e.Mode)
+	hashStr(h, e.OID)
+	if e.SubmoduleDirty {
+		hashStr(h, "DIRTY")
+		return true
+	}
+	hashStr(h, "CLEAN")
+	return false
+}
+
+func hashVerifyGlobals(h hash.Hash, candCfg config.RepoConfig) {
+	srcRoots := sortedUniqueStrings(candCfg.SourceRoots)
+	hashStr(h, "source_roots")
+	hashInt(h, len(srcRoots))
+	for _, r := range srcRoots {
+		hashStr(h, r)
+	}
+	curContracts := sortedUniqueStrings(candCfg.Contracts)
+	hashStr(h, "contracts_cfg")
+	hashInt(h, len(curContracts))
+	for _, c := range curContracts {
+		hashStr(h, c)
+	}
+}
+
+func hashContractsState(
+	h hash.Hash,
+	bTree gitprobe.TreeView,
+	part *treePartition,
+	applies func(string) bool,
+	recordEntry func(string, gitprobe.TreeEntry),
+	onDeleted func(string),
+) {
+	contractPaths := make(map[string]struct{}, len(part.contractFiles))
 	for p := range part.contractFiles {
 		contractPaths[p] = struct{}{}
 	}
@@ -330,21 +395,7 @@ func computeModuleDigest(
 
 	hashStr(h, "contracts_state")
 	for _, cp := range sortedContractPaths {
-		applies := false
-		ownedAny := false
-		for name, m := range candCfg.Modules {
-			if pathMatchesPrefix(cp, m.Path) {
-				ownedAny = true
-				if _, inClosure := closureSet[name]; inClosure {
-					applies = true
-				}
-			}
-		}
-		if !ownedAny {
-			// Global / out-of-module contract applies to every module.
-			applies = true
-		}
-		if !applies {
+		if applies != nil && !applies(cp) {
 			continue
 		}
 		if e, present := part.contractFiles[cp]; present {
@@ -352,11 +403,20 @@ func computeModuleDigest(
 		} else {
 			hashStr(h, cp)
 			hashStr(h, "DELETED")
-			addWatch(cp)
+			if onDeleted != nil {
+				onDeleted(cp)
+			}
 		}
 	}
+}
 
-	// 5. Global unowned non-isolated files in T + deleted UnownedPaths tombstones.
+func hashGlobalUnowned(
+	h hash.Hash,
+	part *treePartition,
+	unownedPaths []string,
+	recordEntry func(string, gitprobe.TreeEntry),
+	onDeleted func(string),
+) {
 	hashStr(h, "global_unowned")
 	hashInt(h, len(part.globalUnowned))
 	unownedPresent := make(map[string]struct{}, len(part.globalUnowned))
@@ -372,20 +432,10 @@ func computeModuleDigest(
 		if _, present := unownedPresent[up]; !present {
 			hashStr(h, up)
 			hashStr(h, "DELETED")
-			addWatch(up)
+			if onDeleted != nil {
+				onDeleted(up)
+			}
 		}
-	}
-
-	watched := make([]string, 0, len(watchedSet))
-	for p := range watchedSet {
-		watched = append(watched, p)
-	}
-	sort.Strings(watched)
-
-	return moduleDigest{
-		Digest:         hex.EncodeToString(h.Sum(nil)),
-		SubmoduleDirty: subDirty,
-		WatchedPaths:   watched,
 	}
 }
 

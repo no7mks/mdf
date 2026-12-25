@@ -88,16 +88,59 @@ func TestGitVerifyRootMakefileConservativeExpand(t *testing.T) {
 		t.Fatalf("unexpected modules/unowned: %v / %v", rep.RequiredModules, rep.UnownedPaths)
 	}
 
-	// Repo with 0 runnable commands modifying Makefile -> ErrVerifyFailed (no empty-scope spoof).
+	// Repo with 0 runnable commands modifying Makefile -> ErrVerifyFailed (no empty-scope spoof),
+	// actionable .mdf/config.yaml guidance, zero repo side effects, digest tracks business inputs,
+	// and in-place recovery passes once real test_cmd is configured.
 	dirEmpty := testutil.InitTempGitRepo(t)
 	runGit(t, dirEmpty, "branch", "-M", "v4")
 	runGit(t, dirEmpty, "checkout", "-b", "feat/empty-mod")
 	writeFileRel(t, dirEmpty, "Makefile", "all:\n\techo hi\n")
+	beforeEmpty := testutil.SnapshotDir(t, dirEmpty)
 	repoE, effE, probeE := probeAndOpts(t, dirEmpty)
 	repE, err := Run(context.Background(), Options{Repo: repoE, EffectiveConfig: effE, Probe: probeE})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
-	if repE.Reason != "no_runnable_verify_commands" {
-		t.Fatalf("expected no_runnable_verify_commands, got %+v", repE)
+	if repE.Reason != "no_runnable_verify_commands" || repE.EmptyScope || repE.DispatchedCommands != 0 {
+		t.Fatalf("expected no_runnable_verify_commands with 0 dispatches, got %+v", repE)
+	}
+	for _, want := range []string{".mdf/config.yaml", "modules.<name>", "path", "test_cmd"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected guidance containing %q in error %q", want, err.Error())
+		}
+	}
+	if len(repE.Warnings) == 0 || !strings.Contains(repE.Warnings[0], ".mdf/config.yaml") {
+		t.Fatalf("expected config guidance in report warnings, got %+v", repE.Warnings)
+	}
+	planE, err := Plan(Options{Repo: repoE, EffectiveConfig: effE, Probe: probeE})
+	if err != nil || !planE.OK || planE.Reason != "no_runnable_verify_commands" || len(planE.Warnings) == 0 {
+		t.Fatalf("expected plan with guidance warning, err=%v plan=%+v", err, planE)
+	}
+	cc1, err := CheckCache(Options{Repo: repoE, EffectiveConfig: effE, Probe: probeE, Candidate: CandidateWorktree})
+	if err != nil || !cc1.NoRunnableCommands || cc1.AllCached || cc1.InputDigest == "" {
+		t.Fatalf("expected CheckCache NoRunnableCommands + InputDigest, err=%v cc=%+v", err, cc1)
+	}
+	testutil.AssertRepoUnchanged(t, dirEmpty, beforeEmpty)
+
+	// Unrelated isolated doc/fragment must keep no-module InputDigest identical; business edit must change it.
+	writeFileRel(t, dirEmpty, "docs/guide.md", "# guide\n")
+	writeFileRel(t, dirEmpty, "changes/unreleased/n.md", "---\ncategory: Added\nsummary: doc\n---\n\n- doc\n")
+	repoE2, effE2, probeE2 := probeAndOpts(t, dirEmpty)
+	ccDoc, err := CheckCache(Options{Repo: repoE2, EffectiveConfig: effE2, Probe: probeE2, Candidate: CandidateWorktree})
+	if err != nil || ccDoc.InputDigest != cc1.InputDigest {
+		t.Fatalf("isolated docs must preserve no-module verify digest: before=%q after=%q err=%v", cc1.InputDigest, ccDoc.InputDigest, err)
+	}
+	writeFileRel(t, dirEmpty, "Makefile", "all:\n\techo hi2\n")
+	repoE3, effE3, probeE3 := probeAndOpts(t, dirEmpty)
+	ccBiz, err := CheckCache(Options{Repo: repoE3, EffectiveConfig: effE3, Probe: probeE3, Candidate: CandidateWorktree})
+	if err != nil || ccBiz.InputDigest == cc1.InputDigest {
+		t.Fatalf("business edit must change no-module verify digest: before=%q after=%q err=%v", cc1.InputDigest, ccBiz.InputDigest, err)
+	}
+
+	// Paired in-place recovery: follow guidance in .mdf/config.yaml -> real command executes & passes!
+	writeFileRel(t, dirEmpty, ".mdf/config.yaml", "trunk: v4\nmodules:\n  root:\n    path: .\n    test_cmd: \"true\"\n")
+	repoE4, effE4, probeE4 := probeAndOpts(t, dirEmpty)
+	repRec, err := Run(context.Background(), Options{Repo: repoE4, EffectiveConfig: effE4, Probe: probeE4})
+	if err != nil || !repRec.OK || repRec.DispatchedCommands != 1 || len(repRec.Modules) != 1 || !repRec.Modules[0].CacheGranted {
+		t.Fatalf("in-place recovery after configuring .mdf/config.yaml failed: err=%v rep=%+v", err, repRec)
 	}
 }
 

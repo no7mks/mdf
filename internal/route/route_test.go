@@ -456,3 +456,81 @@ func TestEvaluateHeadGatesUsesCommittedMergeMode(t *testing.T) {
 		t.Fatalf("H=local + W=pr draft must route to StageMerge with merge_mode=local, got %+v err=%v", pLocal, err)
 	}
 }
+
+func TestEvaluateNoCommandVerifySkipInvalidation(t *testing.T) {
+	t.Setenv("MDF_CONFIG_HOME", t.TempDir())
+	repo := testutil.InitTempGitRepo(t)
+	runGitRoute(t, repo, "branch", "-M", "v4")
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseHeader := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\n"
+	mustWrite(".mdf/config.yaml", baseHeader)
+	mustWrite("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	mustWrite("docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "base")
+	runGitRoute(t, repo, "checkout", "-b", "feat/nocmd-skip")
+
+	// Empty-scope control on no-module repo: isolated doc change passes silently (GateEmpty).
+	mustWrite("docs/guide.md", "# guide\n")
+	pEmpty, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeStatus))
+	if err != nil || pEmpty.Verify.Status != route.GateEmpty {
+		t.Fatalf("expected GateEmpty for docs-only change without modules, got %+v err=%v", pEmpty, err)
+	}
+
+	checkScenario := func(label, cfg string, edit1, edit2 string, docRel string) {
+		t.Helper()
+		mustWrite(".mdf/config.yaml", cfg)
+		mustWrite("pkg/a/a.go", edit1)
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "feat: "+label+" v1")
+
+		in1 := makeRouteInput(t, repo, route.ModeStatus)
+		p1, err := route.Evaluate(context.Background(), in1)
+		if err != nil || p1.Verify.Status != route.GatePending || p1.Verify.Reason != "no_runnable_verify_commands" || p1.Verify.Digest == "" {
+			t.Fatalf("%s initial plan unexpected: %+v err=%v", label, p1.Verify, err)
+		}
+		if _, err := route.RecordSkip(in1.Repo.CommonDir, "feat-nocmd-skip", route.StageVerify, p1.Verify.Digest, "r3", nil); err != nil {
+			t.Fatal(err)
+		}
+		pSame, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeStatus))
+		if err != nil || pSame.Verify.Status != route.GateSkipped || pSame.NextStage != route.StageCodeReview {
+			t.Fatalf("%s same input should preserve skip: %+v err=%v", label, pSame, err)
+		}
+		mustWrite(docRel, "---\ncategory: Added\nsummary: doc\n---\n\n- doc\n")
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "docs: "+label+" isolated")
+		pDoc, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeStatus))
+		if err != nil || pDoc.Verify.Status != route.GateSkipped || pDoc.Verify.Digest != p1.Verify.Digest || pDoc.NextStage != route.StageCodeReview {
+			t.Fatalf("%s isolated doc must preserve skip: %+v err=%v", label, pDoc, err)
+		}
+		mustWrite("pkg/a/a.go", edit2)
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "feat: "+label+" v2")
+		pBiz, err := route.Evaluate(context.Background(), makeRouteInput(t, repo, route.ModeStatus))
+		if err != nil || pBiz.Verify.Status != route.GatePending || pBiz.Verify.Reason != "no_runnable_verify_commands" || pBiz.Verify.Digest == p1.Verify.Digest || pBiz.NextStage != route.StageVerify {
+			t.Fatalf("%s business edit must invalidate skip: %+v err=%v", label, pBiz, err)
+		}
+	}
+
+	// 1) No modules configured at all.
+	checkScenario("no-modules", baseHeader,
+		"package a\nfunc F() int { return 2 }\n",
+		"package a\nfunc F() int { return 3 }\n",
+		"changes/unreleased/n1.md",
+	)
+	// 2) Only no-command module configured (reusing the same repo).
+	checkScenario("no-cmd-module", baseHeader+"modules:\n  a:\n    path: pkg/a\n    docs:\n      - docs/system/a.md\n",
+		"package a\nfunc F() int { return 4 }\n",
+		"package a\nfunc F() int { return 5 }\n",
+		"changes/unreleased/n2.md",
+	)
+}

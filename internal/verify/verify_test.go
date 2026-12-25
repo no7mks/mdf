@@ -1535,6 +1535,44 @@ func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
 	if err != nil || !planDiv.OK || len(planDiv.Warnings) == 0 {
 		t.Fatalf("expected Plan with diverged CandidateHead to succeed with warning, err=%v rep=%+v", err, planDiv)
 	}
+
+	// 6. No-module & no-command-module guidance and CheckCache verify-domain input digests.
+	noModCfg := config.RepoConfig{Present: true, Trunk: "v4", MergeMode: "local", Contracts: []string{"api/c.yaml"}}
+	bNoMod := map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go": {Mode: "100644", OID: "a0"},
+		"api/c.yaml": {Mode: "100644", OID: "c0"},
+	}
+	wNoMod1 := map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go": {Mode: "100644", OID: "a1"},
+		"api/c.yaml": {Mode: "100644", OID: "c0"},
+	}
+	wNoModDoc := map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go":      {Mode: "100644", OID: "a1"},
+		"api/c.yaml":      {Mode: "100644", OID: "c0"},
+		"docs/guide.md":   {Mode: "100644", OID: "d1"},
+		"changes/item.md": {Mode: "100644", OID: "f1"},
+	}
+	wNoModDel := map[string]gitprobe.TreeEntry{}
+	ccNM1, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noModCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nm", bNoMod, wNoMod1, wNoMod1, nil), Candidate: CandidateWorktree})
+	ccNMDoc, err2 := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noModCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nm", bNoMod, wNoModDoc, wNoModDoc, nil), Candidate: CandidateWorktree})
+	ccNMDel, err3 := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noModCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nm", bNoMod, wNoModDel, wNoModDel, nil), Candidate: CandidateWorktree})
+	if err != nil || err2 != nil || err3 != nil || !ccNM1.NoRunnableCommands || ccNM1.InputDigest == "" || ccNM1.InputDigest != ccNMDoc.InputDigest || ccNMDel.InputDigest == ccNM1.InputDigest {
+		t.Fatalf("unexpected no-module CheckCache digests: nm1=%+v doc=%+v del=%+v errs=(%v,%v,%v)", ccNM1, ccNMDoc, ccNMDel, err, err2, err3)
+	}
+
+	noCmdCfg := config.RepoConfig{Present: true, Trunk: "v4", MergeMode: "local", Modules: map[string]config.ModuleConfig{"a": {Path: "pkg/a"}}}
+	wNoCmd2 := map[string]gitprobe.TreeEntry{"pkg/a/a.go": {Mode: "100644", OID: "a2"}, "api/c.yaml": {Mode: "100644", OID: "c0"}}
+	repNC, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noCmdCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nc", bNoMod, wNoMod1, wNoMod1, nil), Runner: &mockRunner{}})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if repNC.Reason != "no_runnable_verify_commands" || !strings.Contains(err.Error(), "modules: a") || !strings.Contains(err.Error(), ".mdf/config.yaml") {
+		t.Fatalf("unexpected no-cmd module error: err=%v rep=%+v", err, repNC)
+	}
+	ccNC1, err := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noCmdCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nc", bNoMod, wNoMod1, wNoMod1, nil), Candidate: CandidateWorktree})
+	ccNCDoc, err2 := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noCmdCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nc", bNoMod, wNoModDoc, wNoModDoc, nil), Candidate: CandidateWorktree})
+	ccNC2, err3 := CheckCache(Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: noCmdCfg, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/nc", bNoMod, wNoCmd2, wNoCmd2, nil), Candidate: CandidateWorktree})
+	if err != nil || err2 != nil || err3 != nil || !ccNC1.NoRunnableCommands || len(ccNC1.Modules) != 1 || ccNC1.Modules[0].InputDigest == "" || ccNC1.Modules[0].InputDigest != ccNCDoc.Modules[0].InputDigest || ccNC2.Modules[0].InputDigest == ccNC1.Modules[0].InputDigest {
+		t.Fatalf("unexpected no-cmd module CheckCache digests: nc1=%+v doc=%+v nc2=%+v errs=(%v,%v,%v)", ccNC1, ccNCDoc, ccNC2, err, err2, err3)
+	}
 }
 
 type failingGitRunner struct{ err error }

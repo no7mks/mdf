@@ -115,12 +115,14 @@ type Report struct {
 
 // CacheCheckResult is the read-only cache evaluation returned by CheckCache (for Step 4A).
 type CacheCheckResult struct {
-	Candidate       Candidate      `json:"candidate"`
-	EmptyScope      bool           `json:"empty_scope"`
-	AllCached       bool           `json:"all_cached"`
-	RequiredModules []string       `json:"required_modules,omitempty"`
-	MissingModules  []string       `json:"missing_modules,omitempty"`
-	Modules         []ModuleReport `json:"modules,omitempty"`
+	Candidate          Candidate      `json:"candidate"`
+	EmptyScope         bool           `json:"empty_scope"`
+	AllCached          bool           `json:"all_cached"`
+	NoRunnableCommands bool           `json:"no_runnable_commands,omitempty"`
+	InputDigest        string         `json:"input_digest,omitempty"`
+	RequiredModules    []string       `json:"required_modules,omitempty"`
+	MissingModules     []string       `json:"missing_modules,omitempty"`
+	Modules            []ModuleReport `json:"modules,omitempty"`
 }
 
 type resolvedContext struct {
@@ -168,20 +170,43 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		}, nil
 	}
 	targets := selectTargetModules(opts, rc)
+	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
 	if len(targets) == 0 || countRunnableCommands(targets, rc.candCfg.Modules) == 0 {
-		return CacheCheckResult{
-			Candidate:       rc.candidate,
-			EmptyScope:      false,
-			AllCached:       false,
-			RequiredModules: targets,
-			MissingModules:  targets,
-		}, nil
+		res := CacheCheckResult{
+			Candidate:          rc.candidate,
+			EmptyScope:         false,
+			AllCached:          false,
+			NoRunnableCommands: true,
+			RequiredModules:    targets,
+			MissingModules:     targets,
+		}
+		if len(targets) == 0 {
+			res.InputDigest = computeUnownedScopeDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
+			return res, nil
+		}
+		levels := computeTopoLevels(rc.candCfg.Modules)
+		res.Modules = make([]ModuleReport, 0, len(targets))
+		for _, name := range targets {
+			mod := rc.candCfg.Modules[name]
+			dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
+			res.Modules = append(res.Modules, ModuleReport{
+				Name:                 name,
+				Path:                 mod.Path,
+				Status:               "missing",
+				Level:                levels[name],
+				Parallel:             mod.Parallel,
+				InputDigest:          dig.Digest,
+				EffectiveCoverageMin: effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin),
+				CacheHit:             false,
+				CacheMissReason:      "no_runnable_verify_commands",
+			})
+		}
+		return res, nil
 	}
 	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
 	if err != nil {
 		return CacheCheckResult{}, err
 	}
-	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
 	levels := computeTopoLevels(rc.candCfg.Modules)
 	var (
 		modReps []ModuleReport
@@ -437,6 +462,13 @@ func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig
 	return n
 }
 
+func noRunnableVerifyMessage(targets []string) string {
+	if len(targets) == 0 {
+		return "no runnable verify commands for non-empty scope: configure real verification commands under 'modules.<name>' in .mdf/config.yaml (set 'path' and 'test_cmd', 'lint_cmd', or 'coverage_cmd')"
+	}
+	return fmt.Sprintf("no runnable verify commands for non-empty scope (modules: %s): configure real 'test_cmd', 'lint_cmd', or 'coverage_cmd' under 'modules' in .mdf/config.yaml", strings.Join(targets, ", "))
+}
+
 func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (Report, error) {
 	if len(opts.Modules) > 0 {
 		if err := validateExplicitModules(opts.Modules, rc.candCfg.Modules); err != nil {
@@ -486,13 +518,15 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	rep.RequiredModules = targets
 
 	if countRunnableCommands(targets, rc.candCfg.Modules) == 0 {
+		msg := noRunnableVerifyMessage(targets)
 		rep.OK = false
 		rep.Reason = "no_runnable_verify_commands"
+		rep.Warnings = append(rep.Warnings, msg)
 		if opts.PlanOnly {
 			rep.OK = true
 			return rep, nil
 		}
-		return rep, errcode.New(ErrVerifyFailed, "no runnable verify commands for non-empty scope")
+		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
 
 	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
