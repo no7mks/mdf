@@ -1350,3 +1350,113 @@ func TestInitV4RepoDisablesLocalAutoMaintenanceAndDetectsLock(t *testing.T) {
 		t.Fatalf("expected removed maintenance.lock detection, got %v", recRemove.errors)
 	}
 }
+
+func TestGitStartFromTargetResolution(t *testing.T) {
+	isolateUserCfgWT(t)
+	wsRoot := t.TempDir()
+	repo := initV4Repo(t, wsRoot, "fromrepo")
+	seedOID := runGitWT(t, repo, "rev-parse", "HEAD")
+
+	// Set up bare origin, support/1.0, tag, origin/HEAD, upstream remote, and an ahead origin/v4.
+	bare := filepath.Join(wsRoot, "origin.git")
+	runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+	runGitWT(t, repo, "remote", "add", "origin", bare)
+	runGitWT(t, repo, "push", "origin", "v4")
+
+	// support/1.0 with its own commit pushed to origin.
+	runGitWT(t, repo, "checkout", "-b", "support/1.0")
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "core", "sup.go"), []byte("package core\nfunc Sup() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitWT(t, repo, "add", ".")
+	runGitWT(t, repo, "commit", "-m", "chore: seed support/1.0")
+	supOID := runGitWT(t, repo, "rev-parse", "HEAD")
+	runGitWT(t, repo, "push", "origin", "support/1.0")
+	runGitWT(t, repo, "checkout", "v4")
+
+	// Advance origin/v4 one commit ahead of local v4, and add tag v1.0.0 at seedOID + origin/HEAD symref + upstream remote.
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "core", "ahead.go"), []byte("package core\nfunc Ahead() int { return 2 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitWT(t, repo, "add", ".")
+	runGitWT(t, repo, "commit", "-m", "chore: ahead commit on origin/v4")
+	aheadOID := runGitWT(t, repo, "rev-parse", "HEAD")
+	runGitWT(t, repo, "push", "origin", "v4")
+	runGitWT(t, repo, "tag", "v1.0.0", seedOID)
+	runGitWT(t, repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/v4")
+	runGitWT(t, repo, "update-ref", "refs/remotes/upstream/v4", aheadOID)
+	// Reset local v4 back to seedOID so origin/v4 (aheadOID) != local v4 (seedOID).
+	runGitWT(t, repo, "checkout", "--detach", seedOID)
+	runGitWT(t, repo, "branch", "-f", "v4", seedOID)
+	runGitWT(t, repo, "checkout", "v4")
+
+	// Paired negative (#103): nonexistent --from rejects with ErrTargetNotFound and zero side effects.
+	before := testutil.SnapshotDir(t, wsRoot)
+	_, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/from-neg", FromRef: "no-such-ref"})
+	testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+	testutil.AssertRepoUnchanged(t, wsRoot, before)
+
+	cases := []struct {
+		branch     string
+		fromRef    string
+		wantBase   string
+		wantTarget string
+	}{
+		{branch: "feat/from-default", fromRef: "", wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-v4", fromRef: "v4", wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-origin-v4", fromRef: "origin/v4", wantBase: aheadOID, wantTarget: "v4"},
+		{branch: "feat/from-full-origin-v4", fromRef: "refs/remotes/origin/v4", wantBase: aheadOID, wantTarget: "v4"},
+		{branch: "feat/from-sha", fromRef: seedOID, wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-short-sha", fromRef: aheadOID[:12], wantBase: aheadOID, wantTarget: "v4"},
+		{branch: "feat/from-support", fromRef: "support/1.0", wantBase: supOID, wantTarget: "support/1.0"},
+		{branch: "feat/from-full-support", fromRef: "refs/heads/support/1.0", wantBase: supOID, wantTarget: "support/1.0"},
+		{branch: "feat/from-origin-support", fromRef: "origin/support/1.0", wantBase: supOID, wantTarget: "support/1.0"},
+		{branch: "feat/from-full-origin-support", fromRef: "refs/remotes/origin/support/1.0", wantBase: supOID, wantTarget: "support/1.0"},
+		{branch: "feat/from-tag", fromRef: "v1.0.0", wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-rel", fromRef: "origin/v4~1", wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-head", fromRef: "HEAD", wantBase: seedOID, wantTarget: "v4"},
+		{branch: "feat/from-origin-head", fromRef: "origin/HEAD", wantBase: aheadOID, wantTarget: "v4"},
+		{branch: "feat/from-full-origin-head", fromRef: "refs/remotes/origin/HEAD", wantBase: aheadOID, wantTarget: "v4"},
+		{branch: "feat/from-upstream", fromRef: "upstream/v4", wantBase: aheadOID, wantTarget: "v4"},
+	}
+
+	discMain, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.branch, func(t *testing.T) {
+			res, err := worktree.Start(worktree.StartOptions{
+				WorkDir: repo,
+				Branch:  tc.branch,
+				FromRef: tc.fromRef,
+			})
+			if err != nil {
+				t.Fatalf("Start(branch=%q, from=%q) failed: %v", tc.branch, tc.fromRef, err)
+			}
+			if res.BaseOID != tc.wantBase || res.TargetRef != tc.wantTarget {
+				t.Fatalf("Start(from=%q) = (base=%s target=%q), want (base=%s target=%q)",
+					tc.fromRef, res.BaseOID, res.TargetRef, tc.wantBase, tc.wantTarget)
+			}
+			if gotHead := runGitWT(t, res.WorktreePath, "rev-parse", "HEAD"); gotHead != tc.wantBase {
+				t.Fatalf("worktree HEAD = %s, want start-point %s", gotHead, tc.wantBase)
+			}
+			st, err := store.Open(discMain.CommonDir, res.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, ok, corrupt, err := st.ReadSection("worktree")
+			if err != nil || !ok || corrupt {
+				t.Fatalf("ReadSection(worktree) = ok:%v corrupt:%v err:%v", ok, corrupt, err)
+			}
+			var meta worktree.DeliveryMeta
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				t.Fatal(err)
+			}
+			if meta.TargetRef != tc.wantTarget || meta.BaseOID != tc.wantBase {
+				t.Fatalf("persisted meta = (target=%q base=%s), want (target=%q base=%s)",
+					meta.TargetRef, meta.BaseOID, tc.wantTarget, tc.wantBase)
+			}
+		})
+	}
+}

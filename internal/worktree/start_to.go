@@ -123,6 +123,40 @@ func resolveCommitOID(r gitprobe.GitRunner, dir, ref string) (string, error) {
 	return oid, nil
 }
 
+func resolveStartTargetRef(r gitprobe.GitRunner, commonDir, fromRef, trunk string) (string, error) {
+	if fromRef == "" || fromRef == trunk {
+		return trunk, nil
+	}
+	type refCandidate struct {
+		fullRef string
+		branch  string
+	}
+	var cands []refCandidate
+	switch {
+	case strings.HasPrefix(fromRef, "refs/heads/"):
+		cands = append(cands, refCandidate{fullRef: fromRef, branch: strings.TrimPrefix(fromRef, "refs/heads/")})
+	case strings.HasPrefix(fromRef, "refs/remotes/origin/"):
+		if b := strings.TrimPrefix(fromRef, "refs/remotes/origin/"); b != "HEAD" {
+			cands = append(cands, refCandidate{fullRef: fromRef, branch: b})
+		}
+	default:
+		cands = append(cands, refCandidate{fullRef: "refs/heads/" + fromRef, branch: fromRef})
+		if b, ok := strings.CutPrefix(fromRef, "origin/"); ok && b != "HEAD" {
+			cands = append(cands, refCandidate{fullRef: "refs/remotes/origin/" + b, branch: b})
+		}
+	}
+	for _, c := range cands {
+		exists, err := refExists(r, commonDir, c.fullRef)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return c.branch, nil
+		}
+	}
+	return trunk, nil
+}
+
 // Start creates a new delivery branch and sibling `<repo>-worktrees/<slug>` worktree
 // from the target baseline (default trunk or `--from`), recording minimal delivery metadata.
 func Start(opts StartOptions) (StartResult, error) {
@@ -165,11 +199,15 @@ func Start(opts StartOptions) (StartResult, error) {
 		return StartResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot start protected or reserved branch/slot %q", opts.Branch))
 	}
 
-	baseRef := eff.Repo.Trunk
+	startRef := eff.Repo.Trunk
 	if opts.FromRef != "" {
-		baseRef = opts.FromRef
+		startRef = opts.FromRef
 	}
-	baseOID, err := resolveCommitOID(r, topo.CommonDir, baseRef)
+	baseOID, err := resolveCommitOID(r, topo.CommonDir, startRef)
+	if err != nil {
+		return StartResult{}, err
+	}
+	targetRef, err := resolveStartTargetRef(r, topo.CommonDir, opts.FromRef, eff.Repo.Trunk)
 	if err != nil {
 		return StartResult{}, err
 	}
@@ -238,7 +276,7 @@ func Start(opts StartOptions) (StartResult, error) {
 	meta := DeliveryMeta{
 		Slug:         slug,
 		Branch:       opts.Branch,
-		TargetRef:    baseRef,
+		TargetRef:    targetRef,
 		BaseOID:      baseOID,
 		WorktreePath: wtPath,
 		IssueRef:     strings.TrimSpace(opts.IssueRef),
@@ -262,7 +300,7 @@ func Start(opts StartOptions) (StartResult, error) {
 	return StartResult{
 		Slug:         slug,
 		Branch:       opts.Branch,
-		TargetRef:    baseRef,
+		TargetRef:    targetRef,
 		BaseOID:      baseOID,
 		WorktreePath: wtPath,
 		CommonDir:    topo.CommonDir,
