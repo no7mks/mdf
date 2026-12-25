@@ -1575,6 +1575,338 @@ func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
 	}
 }
 
+func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
+	byName := func(mods []ModuleReport) map[string]ModuleReport {
+		m := make(map[string]ModuleReport, len(mods))
+		for _, mr := range mods {
+			m[mr.Name] = mr
+		}
+		return m
+	}
+
+	// 1. Independent A (cmd) + B (no cmd): Plan warns, seeded valid A hits cache (0 dispatches) while B fails,
+	//    stale fake-green B cache is rejected by CheckCache & purged by Run, and A-failing + B-uncovered reports verify_failed + guidance.
+	t.Run("independent_mixed_and_stale_cache_purge", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", TestCmd: "echo a"},
+				"b": {Path: "pkg/b"},
+			},
+		}
+		bTree := map[string]gitprobe.TreeEntry{
+			"pkg/a/a.go": {Mode: "100644", OID: "a0"},
+			"pkg/b/b.go": {Mode: "100644", OID: "b0"},
+		}
+		wTree := map[string]gitprobe.TreeEntry{
+			"pkg/a/a.go": {Mode: "100644", OID: "a1"},
+			"pkg/b/b.go": {Mode: "100644", OID: "b1"},
+		}
+		probe := makeProbe(repo, "feat/mix", bTree, wTree, wTree, nil)
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+
+		plan, err := Plan(Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		if err != nil || !plan.OK || plan.Reason != "no_runnable_verify_commands" || len(plan.Waves) != 1 || len(plan.Waves[0]) != 1 || plan.Waves[0][0] != "a" || len(plan.Warnings) == 0 {
+			t.Fatalf("unexpected mixed plan: err=%v plan=%+v", err, plan)
+		}
+		pm := byName(plan.Modules)
+
+		// Seed both valid A cache AND stale fake-green B cache (simulating pre-fix cache).
+		if err := updateVerifyCache(repo.CommonDir, "feat-mix", func(c *VerifyCache) {
+			c.Modules["a"] = ModuleCacheEntry{Status: "passed", Selection: "*", InputDigest: pm["a"].InputDigest}
+			c.Modules["b"] = ModuleCacheEntry{Status: "passed", Selection: "*", InputDigest: pm["b"].InputDigest}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cc, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateWorktree})
+		if err != nil || cc.AllCached || !cc.NoRunnableCommands || strings.Join(cc.MissingModules, ",") != "b" {
+			t.Fatalf("CheckCache must reject stale fake-green B while keeping A cached: err=%v cc=%+v", err, cc)
+		}
+
+		// Run: A hits cache (0 dispatches), B fails ERR_VERIFY_FAILED with config guidance, and stale fake B is purged!
+		rHit := &mockRunner{}
+		repHit, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: rHit})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repHit.Reason != "no_runnable_verify_commands" || repHit.DispatchedCommands != 0 || len(rHit.Calls()) != 0 || !strings.Contains(err.Error(), "modules: b") || !strings.Contains(err.Error(), ".mdf/config.yaml") {
+			t.Fatalf("unexpected mixed run with cached A: err=%v rep=%+v calls=%d", err, repHit, len(rHit.Calls()))
+		}
+		mh := byName(repHit.Modules)
+		if !mh["a"].CacheHit || mh["b"].Status != "failed" || mh["b"].CacheGranted || mh["b"].Dispatched {
+			t.Fatalf("unexpected mixed modules: a=%+v b=%+v", mh["a"], mh["b"])
+		}
+		cachePurged, _, _, _ := readVerifyCache(repo.CommonDir, "feat-mix")
+		if cachePurged.Modules["a"].Status != "passed" {
+			t.Fatalf("expected valid cache for A preserved: %+v", cachePurged)
+		}
+		if _, stillHasB := cachePurged.Modules["b"]; stillHasB {
+			t.Fatalf("Run must purge stale fake-green B from verify_cache: %+v", cachePurged.Modules["b"])
+		}
+
+		// Runnable A failing + uncovered B -> rep.Reason == "verify_failed" AND error includes config guidance for B.
+		rFail := &mockRunner{fn: func(context.Context, CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 1, Stderr: []byte("boom")}, nil
+		}}
+		repFail, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true, Runner: rFail})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repFail.Reason != "verify_failed" || !strings.Contains(err.Error(), "modules: b") {
+			t.Fatalf("expected verify_failed + guidance for B, got err=%v rep=%+v", err, repFail)
+		}
+	})
+
+	// 2. Wrong dependency direction (B depends_on A), coverage_min non-waiver, extra_inputs non-waiver,
+	//    and passive container parent (catch-all root path='.' without commands) positive vs negative boundary.
+	t.Run("non_covering_boundaries", func(t *testing.T) {
+		mods := map[string]config.ModuleConfig{
+			"a":    {Path: "pkg/a", TestCmd: "echo a"},
+			"b":    {Path: "pkg/b", DependsOn: []string{"a"}},
+			"c":    {Path: "pkg/c", DependsOn: []string{"d"}, TestCmd: "echo c", ExtraInputs: []string{"docs/shared.md"}},
+			"d":    {Path: "pkg/d", ExtraInputs: []string{"docs/shared.md"}},
+			"e":    {Path: "pkg/e", ExtraInputs: []string{"docs/other.md"}},
+			"c2":   {Path: "pkg/c2", DependsOn: []string{"e"}, TestCmd: "echo c2"},
+			"cov":  {Path: "pkg/cov", CoverageMin: 80},
+			"root": {Path: ".", TestCmd: "echo root"},
+		}
+		rcBase := resolvedContext{candCfg: config.RepoConfig{Modules: mods}}
+		// B depends_on A -> A does NOT cover B!
+		cov1, uncov1 := classifyTargetCoverage(Options{}, rcBase, []string{"a", "b"})
+		if len(cov1) != 0 || strings.Join(uncov1, ",") != "b" {
+			t.Fatalf("B depends_on A must remain uncovered: cov=%v uncov=%v", cov1, uncov1)
+		}
+		// C depends_on D with matching ExtraInputs -> C covers D; C2 without E's ExtraInputs -> E uncovered; root path="." covers D's ExtraInputs.
+		cov2, uncov2 := classifyTargetCoverage(Options{}, rcBase, []string{"c", "c2", "d", "e"})
+		if strings.Join(cov2["d"], ",") != "c" || strings.Join(uncov2, ",") != "e" {
+			t.Fatalf("extra_inputs boundary unexpected: cov=%v uncov=%v", cov2, uncov2)
+		}
+		covRootExtra, uncovRootExtra := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root"})
+		if strings.Join(covRootExtra["d"], ",") != "root" || len(uncovRootExtra) != 0 {
+			t.Fatalf("root path='.' must cover module with extra_inputs: cov=%v uncov=%v", covRootExtra, uncovRootExtra)
+		}
+		// Positive coverage_min on cov or CLI --coverage-min > 0 must NOT be waived by root.
+		cov3, uncov3 := classifyTargetCoverage(Options{}, rcBase, []string{"cov", "root"})
+		if len(cov3) != 0 || strings.Join(uncov3, ",") != "cov" {
+			t.Fatalf("coverage_min > 0 must not be waived: cov=%v uncov=%v", cov3, uncov3)
+		}
+		cov4, uncov4 := classifyTargetCoverage(Options{CoverageMin: 50, HasCoverageMin: true}, rcBase, []string{"b", "root"})
+		if len(cov4) != 0 || strings.Join(uncov4, ",") != "b" {
+			t.Fatalf("CLI --coverage-min > 0 must not be waived: cov=%v uncov=%v", cov4, uncov4)
+		}
+
+		// Passive catch-all root (path='.', no cmd) + runnable sub-module api (path='pkg/api'):
+		//   - Editing only pkg/api/a.go (+ isolated docs) -> root is passively covered by api (no fake cache).
+		//   - Editing root-only cmd/tool.go alongside pkg/api/a.go -> root is UNCOVERED and fails ERR_VERIFY_FAILED!
+		repo := makeFakeRepo(t)
+		parentCfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"root": {Path: "."},
+				"api":  {Path: "pkg/api", TestCmd: "echo api"},
+			},
+		}
+		bP := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a0"},
+		}
+		wSubOnly := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a1"},
+			"docs/guide.md":    {Mode: "100644", OID: "d1"},
+		}
+		wRootOwn := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/api/a.go":     {Mode: "100644", OID: "a1"},
+			"cmd/tool.go":      {Mode: "100644", OID: "t1"},
+		}
+		effP := config.EffectiveConfig{Repo: parentCfg, TargetRef: "v4"}
+		repSub, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: effP, Probe: makeProbe(repo, "feat/sub", bP, wSubOnly, wSubOnly, nil), Runner: &mockRunner{}})
+		if err != nil || !repSub.OK || repSub.DispatchedCommands != 1 || byName(repSub.Modules)["root"].Status != "covered" || byName(repSub.Modules)["root"].Reason != "covered_by:api" {
+			t.Fatalf("passive container root with only sub-module diff failed: err=%v rep=%+v", err, repSub)
+		}
+		repRootOwn, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: effP, Probe: makeProbe(repo, "feat/rootown", bP, wRootOwn, wRootOwn, nil), Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repRootOwn.Reason != "no_runnable_verify_commands" || !strings.Contains(err.Error(), "modules: root") {
+			t.Fatalf("root-owned non-sub-module diff must fail uncovered root: err=%v rep=%+v", err, repRootOwn)
+		}
+	})
+
+	// 3. Legitimate shared suite (root path=".") & downstream consumer (C depends_on B):
+	//    pass via coverer without writing fake B cache; coverer failure marks B not_run.
+	t.Run("shared_suite_and_downstream_consumer", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"b": {Path: "pkg/b"},
+				"c": {Path: "pkg/c", DependsOn: []string{"b"}, TestCmd: "echo c"},
+			},
+		}
+		bTree := map[string]gitprobe.TreeEntry{"pkg/b/b.go": {Mode: "100644", OID: "b0"}, "pkg/c/c.go": {Mode: "100644", OID: "c0"}}
+		wTree := map[string]gitprobe.TreeEntry{"pkg/b/b.go": {Mode: "100644", OID: "b1"}, "pkg/c/c.go": {Mode: "100644", OID: "c0"}}
+		probe := makeProbe(repo, "feat/dep", bTree, wTree, wTree, nil)
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+
+		// Before run: CheckCache sees c missing, b covering_module_uncached, NoRunnableCommands=false.
+		cc0, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateWorktree})
+		if err != nil || cc0.AllCached || cc0.NoRunnableCommands || strings.Join(cc0.MissingModules, ",") != "c" {
+			t.Fatalf("unexpected pre-run CheckCache: err=%v cc=%+v", err, cc0)
+		}
+		// Failing coverer c -> b must NOT be reported as covered.
+		repFail, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: &mockRunner{fn: func(context.Context, CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 1}, nil
+		}}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		mf := byName(repFail.Modules)
+		if mf["b"].Status != "not_run" || mf["b"].Reason != "covering_module_not_passed" {
+			t.Fatalf("failed coverer must mark b not_run: %+v", mf["b"])
+		}
+		// Passing coverer c -> b reported covered_by:c, never written to verify_cache!
+		repOK, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: &mockRunner{}})
+		if err != nil || !repOK.OK || repOK.DispatchedCommands != 1 {
+			t.Fatalf("downstream coverer run failed: err=%v rep=%+v", err, repOK)
+		}
+		mok := byName(repOK.Modules)
+		if mok["b"].Status != "covered" || mok["b"].Reason != "covered_by:c" || mok["b"].CacheGranted {
+			t.Fatalf("unexpected covered b report: %+v", mok["b"])
+		}
+		cacheDep, _, _, _ := readVerifyCache(repo.CommonDir, "feat-dep")
+		if _, hasB := cacheDep.Modules["b"]; hasB {
+			t.Fatalf("covered b must not write fake passed entry into verify_cache: %+v", cacheDep.Modules["b"])
+		}
+		// Seed valid cached c -> CheckCache AllCached=true and b reported covered_by:c!
+		if err := updateVerifyCache(repo.CommonDir, "feat-dep", func(c *VerifyCache) {
+			c.Modules["c"] = ModuleCacheEntry{Status: "passed", Selection: "*", InputDigest: mok["c"].InputDigest}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cc1, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateWorktree})
+		if err != nil || !cc1.AllCached || byName(cc1.Modules)["b"].Status != "covered" {
+			t.Fatalf("post-run CheckCache should pass via cached c: err=%v cc=%+v", err, cc1)
+		}
+		// Hot Run with cached c -> 0 dispatches and b stays covered!
+		repHot, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: &mockRunner{}})
+		if err != nil || !repHot.OK || repHot.DispatchedCommands != 0 || byName(repHot.Modules)["b"].Status != "covered" {
+			t.Fatalf("hot run with cached c failed: err=%v rep=%+v", err, repHot)
+		}
+		// Narrow --module b alone (without c) must fail with no_runnable_verify_commands!
+		_, err = Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Modules: []string{"b"}, Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	})
+
+	// 4. CE1 paired regression: command-less root (a_root, sorted before b/c) + command-less lib b + runnable downstream c (depends_on: b).
+	//    Editing only b covers both b and a_root via c without fake cache and hits c cache on rerun;
+	//    root-exclusive business file, independent uncovered d, failing c, or uncovered b extra_inputs must all stay blocked.
+	t.Run("passive_container_via_downstream_consumer", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"a_root": {Path: "."},
+				"b":      {Path: "pkg/b"},
+				"c":      {Path: "pkg/c", DependsOn: []string{"b"}, TestCmd: "echo c"},
+				"d":      {Path: "pkg/d"},
+			},
+		}
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+		bTree := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "cfg"},
+			"pkg/b/b.go":       {Mode: "100644", OID: "b0"},
+			"pkg/c/c.go":       {Mode: "100644", OID: "c0"},
+			"pkg/d/d.go":       {Mode: "100644", OID: "d0"},
+			"cmd/tool.go":      {Mode: "100644", OID: "t0"},
+		}
+		withFile := func(src map[string]gitprobe.TreeEntry, k, oid string) map[string]gitprobe.TreeEntry {
+			dst := make(map[string]gitprobe.TreeEntry, len(src)+1)
+			for p, e := range src {
+				dst[p] = e
+			}
+			dst[k] = gitprobe.TreeEntry{Mode: "100644", OID: oid}
+			return dst
+		}
+		wBOnly := withFile(bTree, "pkg/b/b.go", "b1")
+		probeB := makeProbe(repo, "feat/ce1", bTree, wBOnly, wBOnly, nil)
+
+		// Failing c must mark both b and a_root not_run with no green cache.
+		repCFail, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probeB, Runner: &mockRunner{fn: func(context.Context, CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 1}, nil
+		}}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		mcf := byName(repCFail.Modules)
+		if mcf["b"].Status != "not_run" || mcf["a_root"].Status != "not_run" || mcf["a_root"].Reason != "covering_module_not_passed" {
+			t.Fatalf("failing c must block both b and a_root: %+v", mcf)
+		}
+
+		// Passing c covers both b and a_root (independent of alphabetical order) and only caches c.
+		repOK, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probeB, Runner: &mockRunner{}})
+		if err != nil || !repOK.OK || repOK.DispatchedCommands != 1 {
+			t.Fatalf("CE1 passing run failed: err=%v rep=%+v", err, repOK)
+		}
+		mok := byName(repOK.Modules)
+		if mok["b"].Status != "covered" || mok["b"].Reason != "covered_by:c" || mok["b"].CacheGranted ||
+			mok["a_root"].Status != "covered" || mok["a_root"].Reason != "covered_by:c" || mok["a_root"].CacheGranted {
+			t.Fatalf("CE1 modules unexpected: %+v", mok)
+		}
+		cacheCE1, _, _, _ := readVerifyCache(repo.CommonDir, "feat-ce1")
+		if _, hasRoot := cacheCE1.Modules["a_root"]; hasRoot {
+			t.Fatalf("covered a_root must not write cache: %+v", cacheCE1.Modules)
+		}
+		if _, hasB := cacheCE1.Modules["b"]; hasB {
+			t.Fatalf("covered b must not write cache: %+v", cacheCE1.Modules)
+		}
+
+		// Seed valid cached c -> CheckCache passes and hot Run hits c cache with 0 dispatches & zero repo writes.
+		if err := updateVerifyCache(repo.CommonDir, "feat-ce1", func(c *VerifyCache) {
+			c.Modules["c"] = ModuleCacheEntry{Status: "passed", Selection: "*", InputDigest: mok["c"].InputDigest}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cc, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probeB, Candidate: CandidateWorktree})
+		if err != nil || !cc.AllCached || cc.NoRunnableCommands || byName(cc.Modules)["a_root"].Status != "covered" {
+			t.Fatalf("CE1 hot CheckCache unexpected: err=%v cc=%+v", err, cc)
+		}
+		beforeHot := testutil.SnapshotDir(t, repo.Root)
+		repHot, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probeB, Runner: &mockRunner{}})
+		if err != nil || !repHot.OK || repHot.DispatchedCommands != 0 || byName(repHot.Modules)["a_root"].Status != "covered" {
+			t.Fatalf("CE1 hot Run failed: err=%v rep=%+v", err, repHot)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, beforeHot)
+
+		// Negative 1: editing root-exclusive cmd/tool.go alongside b must reject a_root with zero writes (c cached).
+		wRootOwn := withFile(wBOnly, "cmd/tool.go", "t1")
+		beforeNeg1 := testutil.SnapshotDir(t, repo.Root)
+		repRootOwn, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: makeProbe(repo, "feat/ce1", bTree, wRootOwn, wRootOwn, nil), Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repRootOwn.Reason != "no_runnable_verify_commands" || repRootOwn.DispatchedCommands != 0 || !strings.Contains(err.Error(), "modules: a_root") {
+			t.Fatalf("root-exclusive edit alongside b must fail a_root: err=%v rep=%+v", err, repRootOwn)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, beforeNeg1)
+
+		// Negative 2: editing independent uncovered d alongside b must reject both a_root and d with zero writes.
+		wIndepD := withFile(wBOnly, "pkg/d/d.go", "d1")
+		beforeNeg2 := testutil.SnapshotDir(t, repo.Root)
+		repIndepD, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: makeProbe(repo, "feat/ce1", bTree, wIndepD, wIndepD, nil), Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repIndepD.Reason != "no_runnable_verify_commands" || repIndepD.DispatchedCommands != 0 || !strings.Contains(err.Error(), "modules: a_root, d") {
+			t.Fatalf("independent uncovered d alongside b must fail a_root and d: err=%v rep=%+v", err, repIndepD)
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, beforeNeg2)
+
+		// Negative 3 (CE15 guard with baseValid=true): b declaring extra_inputs not hashed by c must stay uncovered.
+		cfgExtra := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"a_root": {Path: "."},
+				"b":      {Path: "pkg/b", ExtraInputs: []string{"scripts/gen.sh"}},
+				"c":      {Path: "pkg/c", DependsOn: []string{"b"}, TestCmd: "echo c"},
+			},
+		}
+		repExtra, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgExtra, TargetRef: "v4"}, Probe: makeProbe(repo, "feat/ce1-extra", bTree, wBOnly, wBOnly, nil), Runner: &mockRunner{}})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repExtra.Reason != "no_runnable_verify_commands" || !strings.Contains(err.Error(), "modules: b") {
+			t.Fatalf("uncovered b extra_inputs must remain blocked: err=%v rep=%+v", err, repExtra)
+		}
+	})
+}
+
 type failingGitRunner struct{ err error }
 
 func (f failingGitRunner) Run(string, []byte, ...string) (gitprobe.GitResult, error) {

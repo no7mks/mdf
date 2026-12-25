@@ -776,6 +776,46 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 		if raw, rErr := os.ReadFile(markerPath); rErr != nil || len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 1 {
 			t.Fatalf("expected exactly 1 real test_cmd execution, got raw=%q err=%v", string(raw), rErr)
 		}
+
+		// Mixed A (with test_cmd) + B (without commands) on same worktree: A executes & caches, B blocks
+		// delivery with ERR_VERIFY_FAILED + .mdf/config.yaml guidance; adding B test_cmd recovers in-place
+		// while preserving A's valid cache (0 extra A runs, 1 B run).
+		markerB := filepath.Join(t.TempDir(), "verify-b-count.log")
+		mixCfg := cmdCfg + "  b:\n    path: pkg/b\n    docs:\n      - docs/system/b.md\n"
+		mixFixedCfg := mixCfg + fmt.Sprintf("    test_cmd: \"echo b >> %s\"\n", filepath.ToSlash(markerB))
+		writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", mixCfg)
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 6 }\n")
+		writeFileDel(t, st.WorktreePath, "pkg/b/b.go", "package b\nfunc G() int { return 1 }\n")
+		writeFileDel(t, st.WorktreePath, "docs/system/b.md", "# b\n\n[b.go](../../pkg/b/b.go)\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: mixed a+b")
+
+		_, err = runDeliverInProc(t, st.WorktreePath, true, nil)
+		testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+		if !strings.Contains(err.Error(), "modules: b") || !strings.Contains(err.Error(), ".mdf/config.yaml") {
+			t.Fatalf("mixed next expected guidance for b: %v", err)
+		}
+		if raw, rErr := os.ReadFile(markerPath); rErr != nil || len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 2 {
+			t.Fatalf("expected A to run once for v6 (total 2), got raw=%q err=%v", string(raw), rErr)
+		}
+		// Second next reuses A's valid cache (still 2 runs) and still rejects B.
+		_, err = runDeliverInProc(t, st.WorktreePath, true, nil)
+		testutil.AssertErrCode(t, err, errcode.Code("ERR_VERIFY_FAILED"))
+		if raw, rErr := os.ReadFile(markerPath); rErr != nil || len(strings.Split(strings.TrimSpace(string(raw)), "\n")) != 2 {
+			t.Fatalf("expected A cache hit on 2nd mixed next (total 2), got raw=%q err=%v", string(raw), rErr)
+		}
+		// Add B test_cmd -> in-place recovery executes only B (A still 2 runs, B 1 run) and advances!
+		writeFileDel(t, st.WorktreePath, ".mdf/config.yaml", mixFixedCfg)
+		gotMixRec, err := runDeliverInProc(t, st.WorktreePath, true, nil)
+		if err != nil || gotMixRec.Data.Status != "advanced" || gotMixRec.Data.Route.Verify.Status != route.GatePassed || gotMixRec.Data.Route.NextStage != route.StageCodeReview {
+			t.Fatalf("mixed in-place recovery unexpected: %+v err=%v", gotMixRec, err)
+		}
+		if rawA, _ := os.ReadFile(markerPath); len(strings.Split(strings.TrimSpace(string(rawA)), "\n")) != 2 {
+			t.Fatalf("expected A cache preserved during B recovery (total 2), got %q", string(rawA))
+		}
+		if rawB, rErr := os.ReadFile(markerB); rErr != nil || len(strings.Split(strings.TrimSpace(string(rawB)), "\n")) != 1 {
+			t.Fatalf("expected B to run once during recovery, got raw=%q err=%v", string(rawB), rErr)
+		}
 	})
 
 	// 2) StageCheck check_failed + StallTracker + --sudo skip -> StagePR awaiting_confirmation & --yolo submitted!
