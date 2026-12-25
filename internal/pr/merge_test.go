@@ -2,6 +2,7 @@ package pr_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1290,4 +1291,121 @@ func TestMergeLandingConfirmationGuards(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrNotMerged)
 		_ = mainDir
 	})
+}
+
+func TestSubmitWatchFailurePreservesPRContextAndRetry(t *testing.T) {
+	repo, bare := initTempRepoWithBareRemote(t)
+	runGitPR(t, repo, "checkout", "-b", "feat/wf")
+	writeFilePR(t, repo, "a.go", "package a\nvar A = 1\n")
+	runGitPR(t, repo, "add", ".")
+	runGitPR(t, repo, "commit", "-m", "feat: wf")
+	h1 := runGitPR(t, repo, "rev-parse", "HEAD")
+
+	// 1) Pre-create CreatePR failure must NOT emit any PR number or claim created.
+	cliPre := &fakeClient{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+		},
+		createFn: func(forge.CreatePRInput) (forge.PullRequest, error) {
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeUnavailable, "create offline")
+		},
+	}
+	_, err := pr.Submit(context.Background(), cliPre, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Clock: newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	if strings.Contains(err.Error(), "PR #") || strings.Contains(err.Error(), "created") || strings.Contains(err.Error(), "mdf pr watch") {
+		t.Fatalf("pre-create failure must not report PR number or created: %v", err)
+	}
+
+	// 2) Created PR with real URL + transient watch failure -> preserves code, transient/unwrap, URL, resume hint; retry reuses PR #12 with 0 duplicate creates.
+	const prURL = "https://github.com/test-owner/test-repo/pull/12"
+	created := false
+	failSnap := true
+	origTransient := forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, "check-runs 503"))
+	cli := &fakeClient{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			if created {
+				return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/wf", BaseRef: "v4", HeadSHA: h1, Title: "feat: wf", URL: prURL}, nil
+			}
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+		},
+		createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			created = true
+			return forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h1, Title: in.Title, URL: prURL}, nil
+		},
+		updateFn: func(num int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+			return forge.PullRequest{Number: num, State: "open", SameRepo: true, HeadRef: "feat/wf", BaseRef: "v4", HeadSHA: h1, Title: *in.Title}, nil
+		},
+		snapshotFn: func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+			if failSnap {
+				return forge.PRSnapshot{}, origTransient
+			}
+			return forge.PRSnapshot{Pull: forge.PullRequest{Number: 12, State: "open", SameRepo: true, HeadRef: "feat/wf", BaseRef: "v4", HeadSHA: h1, URL: prURL}}, nil
+		},
+	}
+	_, err = pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Clock: newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	if !errors.Is(err, origTransient) || !forge.IsTransient(err) {
+		t.Fatalf("expected wrapped cause & transient marker preserved: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"PR #12 (" + prURL + ") created, but watch failed", "mdf pr watch --pr 12", "mdf pr", "check-runs 503"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("watch failure %q missing %q", msg, want)
+		}
+	}
+	if cli.createN != 1 || runGitPR(t, bare, "rev-parse", "--verify", "refs/heads/feat/wf") != h1 {
+		t.Fatalf("expected PR created once and H1 pushed: createN=%d", cli.createN)
+	}
+
+	failSnap = false
+	res, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Clock: newFakeClock(),
+	})
+	if err != nil || res.Action != "reused" || res.Pull.Number != 12 || res.Watch == nil || res.Watch.Status != pr.StatusChecksPassed || cli.createN != 1 {
+		t.Fatalf("paired retry failed: res=%+v err=%v createN=%d", res, err, cli.createN)
+	}
+
+	// 3) Reused (non-errcode context.Canceled -> ErrInternal) and Updated (no URL -> no fabricated link, truthful action).
+	cli.snapshotFn = func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+		return forge.PRSnapshot{}, context.Canceled
+	}
+	_, err = pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Clock: newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "PR #12 ("+prURL+") reused, but watch failed") || strings.Contains(err.Error(), "created") {
+		t.Fatalf("reused watch failure unexpected: %v", err)
+	}
+
+	cli.snapshotFn = func(int, forge.SnapshotOptions) (forge.PRSnapshot, error) {
+		return forge.PRSnapshot{}, errcode.New(errcode.ErrForgeAuth, "forbidden 403")
+	}
+	_, err = pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Title: "feat: updated", ExplicitTitle: true, Clock: newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeAuth)
+	if !strings.Contains(err.Error(), "PR #12 updated, but watch failed") || strings.Contains(err.Error(), "http://") || strings.Contains(err.Error(), "https://") || strings.Contains(err.Error(), "created") {
+		t.Fatalf("updated no-URL watch failure unexpected: %v", err)
+	}
+
+	// 4) Guard: invalid PR number <= 0 from custom client must not emit fake "PR #0".
+	cliZero := &fakeClient{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "absent")
+		},
+		createFn: func(forge.CreatePRInput) (forge.PullRequest, error) {
+			return forge.PullRequest{Number: 0, State: "open", SameRepo: true, HeadSHA: h1}, nil
+		},
+	}
+	_, err = pr.Submit(context.Background(), cliZero, pr.SubmitOptions{
+		WorkDir: repo, Branch: "feat/wf", Base: "v4", LocalHeadOID: h1, Clock: newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeNotFound)
+	if strings.Contains(err.Error(), "PR #") {
+		t.Fatalf("must not emit PR number for invalid pull number: %v", err)
+	}
 }

@@ -200,7 +200,7 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 			Clock:         opts.Clock,
 		})
 		if wErr != nil {
-			return SubmitResult{}, wErr
+			return SubmitResult{}, wrapSubmitWatchError(action, pull, wErr)
 		}
 		out.Watch = &wRes
 		if wRes.Status == StatusMerged {
@@ -254,4 +254,22 @@ func resolvePRTitleAndBody(ctx context.Context, opts SubmitOptions) (string, str
 		body += "\nRef " + strings.TrimSpace(opts.IssueRef)
 	}
 	return title, body
+}
+
+func wrapSubmitWatchError(action string, pull forge.PullRequest, wErr error) error {
+	if pull.Number <= 0 {
+		return wErr
+	}
+	code, ok := errcode.CodeOf(wErr)
+	if !ok {
+		code = errcode.ErrInternal
+	}
+	ref := fmt.Sprintf("PR #%d", pull.Number)
+	if u := strings.TrimSpace(pull.URL); u != "" && !strings.ContainsAny(u, "\r\n") {
+		ref = fmt.Sprintf("PR #%d (%s)", pull.Number, u)
+	}
+	return errcode.Wrap(code, fmt.Sprintf(
+		"%s %s, but watch failed (resume with 'mdf pr watch --pr %d' or rerun 'mdf pr')",
+		ref, action, pull.Number,
+	), wErr)
 }
