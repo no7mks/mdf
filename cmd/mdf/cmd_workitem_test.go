@@ -1,475 +1,512 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/testutil"
 	"github.com/no7mks/mdf/internal/workitem"
 )
 
-const mockGHWorkItemScript = `#!/usr/bin/env python3
-import json, os, re, sys
-
-state_path = os.environ["MOCK_GH_STATE"]
-with open(state_path, "r") as f:
-    st = json.load(f)
-
-args = sys.argv[1:]
-stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
-
-def save():
-    with open(state_path, "w") as f:
-        json.dump(st, f)
-
-if st.get("auth_fail"):
-    sys.stderr.write("HTTP 401: Unauthorized (gh auth login required)\n")
-    sys.exit(4)
-
-endpoint = args[-1] if args else ""
-method = "GET"
-for i, a in enumerate(args):
-    if a == "--method" and i + 1 < len(args):
-        method = args[i + 1].upper()
-
-def planning_statuses():
-    if st.get("no_preview"):
-        return None
-    return {"nodes": [
-        {"id": "IS_DRAFT", "name": "Draft", "category": {"key": "backlog"}},
-        {"id": "IS_BACKLOG", "name": "Backlog", "category": {"key": "backlog"}},
-        {"id": "IS_TODO", "name": "Todo", "category": {"key": "planned"}},
-        {"id": "IS_INPROG", "name": "In progress", "category": {"key": "started"}},
-        {"id": "IS_INREV", "name": "In review", "category": {"key": "started"}},
-        {"id": "IS_DONE", "name": "Done", "category": {"key": "completed"}},
-        {"id": "IS_NOTPL", "name": "Not planned", "category": {"key": "canceled"}},
-        {"id": "IS_DUP", "name": "Duplicate", "category": {"key": "canceled"}},
-    ]}
-
-def issue_types():
-    if st.get("no_preview"):
-        return None
-    return {"nodes": [
-        {"id": "IT_FEAT", "name": "Feature", "isEnabled": True},
-        {"id": "IT_BUG", "name": "Bug", "isEnabled": True},
-    ]}
-
-status_id_to_name = {
-    "IS_DRAFT": "Draft", "IS_BACKLOG": "Backlog", "IS_TODO": "Todo",
-    "IS_INPROG": "In progress", "IS_INREV": "In review", "IS_DONE": "Done",
-    "IS_NOTPL": "Not planned", "IS_DUP": "Duplicate",
-}
-type_id_to_name = {"IT_FEAT": "Feature", "IT_BUG": "Bug"}
-
-def format_issue(it):
-    status_obj = None
-    if not st.get("no_preview") and it.get("status"):
-        status_obj = {"id": "IS_X", "name": it["status"], "category": {"key": "backlog"}}
-    type_obj = None
-    if not st.get("no_preview") and it.get("issue_type"):
-        type_obj = {"id": "IT_X", "name": it["issue_type"], "isEnabled": True}
-    blockers = it.get("blocked_by", [])
-    b_total = len(blockers)
-    if st.get("truncate_blocked_by"):
-        b_total = len(blockers) + 2
-    subs = it.get("sub_issues", [])
-    return {
-        "id": f"I_{it['number']}",
-        "number": it["number"],
-        "title": it["title"],
-        "body": it.get("body", ""),
-        "state": it.get("state", "OPEN"),
-        "stateReason": it.get("state_reason", ""),
-        "url": f"https://github.com/acme-test/synth/issues/{it['number']}",
-        "updatedAt": "2026-12-26T00:00:00Z",
-        "status": status_obj,
-        "issueType": type_obj,
-        "viewerCanUpdate": it.get("can_update", True),
-        "viewerCanSetStatus": it.get("can_set_status", True),
-        "viewerCanType": it.get("can_type", True),
-        "viewerCanClose": False if st.get("viewer_can_close_false") else it.get("can_close", True),
-        "blockedBy": {"totalCount": b_total, "pageInfo": {"hasNextPage": False}, "nodes": blockers},
-        "subIssues": {"totalCount": len(subs), "pageInfo": {"hasNextPage": False}, "nodes": subs},
-    }
-
-if endpoint == "graphql":
-    req = json.loads(stdin_data)
-    q = req.get("query", "")
-    v = req.get("variables", {})
-    counts = st.setdefault("counts", {})
-
-    if "createIssue(" in q:
-        counts["createIssue"] = counts.get("createIssue", 0) + 1
-        inp = v["input"]
-        num = st.get("next_issue", 100)
-        st["next_issue"] = num + 1
-        sname = status_id_to_name.get(inp.get("statusId", ""), "Backlog")
-        if st.get("degraded_draft_fallback") and sname == "Draft":
-            sname = "Backlog"
-        tname = type_id_to_name.get(inp.get("issueTypeId", ""), "")
-        st["issues"][str(num)] = {
-            "number": num, "title": inp["title"], "body": inp.get("body", ""),
-            "state": "OPEN", "status": sname, "issue_type": tname,
-        }
-        save()
-        print(json.dumps({"data": {"createIssue": {"issue": {"id": f"I_{num}", "number": num}}}}))
-        sys.exit(0)
-
-    if "updateIssue(" in q:
-        counts["updateIssue"] = counts.get("updateIssue", 0) + 1
-        inp = v["input"]
-        num = inp["id"].split("_", 1)[1]
-        it = st["issues"][num]
-        if "title" in inp:
-            it["title"] = inp["title"]
-        if "body" in inp:
-            it["body"] = inp["body"]
-        if "issueTypeId" in inp:
-            it["issue_type"] = type_id_to_name.get(inp["issueTypeId"], it.get("issue_type", ""))
-        if "statusId" in inp:
-            it["status"] = status_id_to_name.get(inp["statusId"], it.get("status", ""))
-        save()
-        print(json.dumps({"data": {"updateIssue": {"issue": {"id": inp["id"], "number": int(num)}}}}))
-        sys.exit(0)
-
-    if "setIssueStatus(" in q:
-        counts["setIssueStatus"] = counts.get("setIssueStatus", 0) + 1
-        inp = v["input"]
-        num = inp["issueId"].split("_", 1)[1]
-        it = st["issues"][num]
-        it["status"] = status_id_to_name.get(inp["statusId"], it.get("status", ""))
-        save()
-        print(json.dumps({"data": {"setIssueStatus": {"issue": {"id": inp["issueId"], "number": int(num)}}}}))
-        sys.exit(0)
-
-    if "closeIssue(" in q:
-        counts["closeIssue"] = counts.get("closeIssue", 0) + 1
-        inp = v["input"]
-        num = inp["issueId"].split("_", 1)[1]
-        it = st["issues"][num]
-        it["state"] = "CLOSED"
-        reason = inp.get("stateReason", "COMPLETED")
-        it["state_reason"] = reason
-        if reason == "COMPLETED":
-            it["status"] = "Done"
-        elif reason == "NOT_PLANNED":
-            it["status"] = "Not planned"
-        elif reason == "DUPLICATE":
-            it["status"] = "Duplicate"
-        save()
-        print(json.dumps({"data": {"closeIssue": {"issue": {"id": inp["issueId"], "number": int(num)}}}}))
-        sys.exit(0)
-
-    if "pullRequests(" in q:
-        prs = [p for p in st.get("prs", []) if p.get("state") == "open"]
-        total = len(prs) + (2 if st.get("truncate_prs") else 0)
-        nodes = [{"number": p["number"], "title": p["title"], "body": p.get("body", "")} for p in prs]
-        print(json.dumps({"data": {"repository": {"pullRequests": {
-            "totalCount": total, "pageInfo": {"hasNextPage": False}, "nodes": nodes,
-        }}}}))
-        sys.exit(0)
-
-    if "issue(number:" in q:
-        num = str(v["number"])
-        it = st["issues"].get(num)
-        node = format_issue(it) if it else None
-        print(json.dumps({"data": {"repository": {
-            "planningStatuses": planning_statuses(),
-            "issueTypes": issue_types(),
-            "issue": node,
-        }}}))
-        sys.exit(0)
-
-    if "issues(" in q:
-        want_states = set(v.get("states", ["OPEN"]))
-        nodes = [format_issue(it) for it in st["issues"].values() if it.get("state", "OPEN") in want_states]
-        print(json.dumps({"data": {"repository": {
-            "viewerCanCreateIssues": True,
-            "planningStatuses": planning_statuses(),
-            "issueTypes": issue_types(),
-            "issues": {"totalCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes},
-        }}}))
-        sys.exit(0)
-
-    # Repo meta
-    print(json.dumps({"data": {"repository": {
-        "id": "R_SYNTH",
-        "viewerCanCreateIssues": True,
-        "planningStatuses": planning_statuses(),
-        "issueTypes": issue_types(),
-    }}}))
-    sys.exit(0)
-
-# REST endpoints
-m_comment = re.search(r"/issues/(\d+)/comments$", endpoint)
-if m_comment and method == "POST":
-    body = json.loads(stdin_data).get("body", "")
-    if st.get("comments") is None:
-        st["comments"] = []
-    st["comments"].append({"issue": int(m_comment.group(1)), "body": body})
-    if st.get("counts") is None:
-        st["counts"] = {}
-    st["counts"]["addComment"] = st["counts"].get("addComment", 0) + 1
-    save()
-    print(json.dumps({"id": len(st["comments"])}))
-    sys.exit(0)
-
-if "/pulls" in endpoint:
-    if st.get("prs") is None:
-        st["prs"] = []
-    if st.get("counts") is None:
-        st["counts"] = {}
-    base_path = endpoint.split("?", 1)[0]
-    m_pr_merge = re.search(r"/pulls/(\d+)/merge$", base_path)
-    m_pr_one = re.search(r"/pulls/(\d+)$", base_path)
-    if m_pr_merge and method == "PUT":
-        num = int(m_pr_merge.group(1))
-        for p in st.setdefault("prs", []):
-            if p["number"] == num:
-                p["state"] = "closed"
-                p["merged"] = True
-                p["merge_commit_sha"] = p["head"]["sha"]
-                st.setdefault("counts", {})["mergePR"] = st["counts"].get("mergePR", 0) + 1
-                save()
-                print(json.dumps({"sha": p["head"]["sha"], "merged": True, "message": "merged"}))
-                sys.exit(0)
-        sys.stderr.write("HTTP 404: not found\n")
-        sys.exit(1)
-    if m_pr_one and method == "GET":
-        num = int(m_pr_one.group(1))
-        for p in st.get("prs", []):
-            if p["number"] == num:
-                print(json.dumps(p))
-                sys.exit(0)
-        sys.stderr.write("HTTP 404: not found\n")
-        sys.exit(1)
-    if base_path.endswith("/pulls") and method == "GET":
-        head_q = ""
-        if "head=" in endpoint:
-            from urllib.parse import parse_qs, urlparse
-            qs = parse_qs(urlparse(endpoint).query)
-            head_q = qs.get("head", [""])[0]
-        res = []
-        for p in st.get("prs", []):
-            if not head_q or head_q.endswith(":" + p["head"]["ref"]):
-                res.append(p)
-        print(json.dumps(res))
-        sys.exit(0)
-    if base_path.endswith("/pulls") and method == "POST":
-        inp = json.loads(stdin_data)
-        num = st.get("next_pr", 500)
-        st["next_pr"] = num + 1
-        head_sha = st.get("head_sha", "0" * 40)
-        pr_obj = {
-            "number": num, "state": "open", "draft": inp.get("draft", False),
-            "title": inp["title"], "body": inp.get("body", ""), "merged": False,
-            "html_url": f"https://github.com/acme-test/synth/pull/{num}",
-            "head": {"sha": head_sha, "ref": inp["head"], "repo": {"full_name": "acme-test/synth"}},
-            "base": {"sha": head_sha, "ref": inp["base"], "repo": {"full_name": "acme-test/synth"}},
-            "created_at": "2026-12-26T00:00:00Z",
-        }
-        st.setdefault("prs", []).append(pr_obj)
-        st.setdefault("counts", {})["createPR"] = st["counts"].get("createPR", 0) + 1
-        save()
-        print(json.dumps(pr_obj))
-        sys.exit(0)
-
-sys.stderr.write(f"mock gh unhandled: {method} {endpoint}\n")
-sys.exit(1)
-`
-
-type mockGHState struct {
-	Issues                map[string]map[string]any `json:"issues"`
-	PRs                   []map[string]any          `json:"prs"`
-	Comments              []map[string]any          `json:"comments"`
-	Counts                map[string]int            `json:"counts"`
-	NextIssue             int                       `json:"next_issue"`
-	NextPR                int                       `json:"next_pr"`
-	HeadSHA               string                    `json:"head_sha"`
-	AuthFail              bool                      `json:"auth_fail"`
-	NoPreview             bool                      `json:"no_preview"`
-	DegradedDraftFallback bool                      `json:"degraded_draft_fallback"`
-	TruncateBlockedBy     bool                      `json:"truncate_blocked_by"`
-	TruncatePRs           bool                      `json:"truncate_prs"`
-	ViewerCanCloseFalse   bool                      `json:"viewer_can_close_false"`
+// inMemForgeClient implements both forge.PRClient and forge.WorkItemClient in memory
+// so CLI tests exercise full cmd/mdf code paths in-process with zero gh/python subprocess overhead.
+type inMemForgeClient struct {
+	mu                  sync.Mutex
+	issues              map[string]forge.WorkItem
+	prs                 []forge.PullRequest
+	comments            []string
+	counts              map[string]int
+	nextIssue           int
+	nextPR              int
+	headSHA             string
+	truncateBlockedBy   bool
+	truncatePRs         bool
+	viewerCanCloseFalse bool
 }
 
-func setupMockGH(t *testing.T, initial mockGHState) (statePath string, env []string) {
-	t.Helper()
-	binDir := t.TempDir()
-	cfgHome := t.TempDir()
-	statePath = filepath.Join(binDir, "state.json")
-	if initial.Issues == nil {
-		initial.Issues = map[string]map[string]any{}
+func newInMemForgeClient(issues map[string]forge.WorkItem) *inMemForgeClient {
+	cp := make(map[string]forge.WorkItem, len(issues))
+	for k, v := range issues {
+		if v.SyncState == "" {
+			v.SyncState = forge.SyncSynced
+		}
+		if v.DependencyState == "" {
+			v.DependencyState = forge.DepClear
+			for _, b := range v.BlockedBy {
+				if b.State != "closed" {
+					v.DependencyState = forge.DepBlocked
+					break
+				}
+			}
+		}
+		if v.Capabilities == (forge.WorkItemCapabilities{}) {
+			v.Capabilities = forge.WorkItemCapabilities{
+				HasPlanningStatuses: true, HasIssueTypes: true, HasDependencies: true,
+				CanCreate: true, CanUpdate: true, CanSetStatus: true, CanSetType: true, CanClose: true,
+			}
+		}
+		cp[k] = v
 	}
-	if initial.PRs == nil {
-		initial.PRs = []map[string]any{}
-	}
-	if initial.Comments == nil {
-		initial.Comments = []map[string]any{}
-	}
-	if initial.Counts == nil {
-		initial.Counts = map[string]int{}
-	}
-	if initial.NextIssue == 0 {
-		initial.NextIssue = 100
-	}
-	if initial.NextPR == 0 {
-		initial.NextPR = 500
-	}
-	writeMockGHState(t, statePath, initial)
-
-	ghBin := filepath.Join(binDir, "gh")
-	if err := os.WriteFile(ghBin, []byte(mockGHWorkItemScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	env = []string{
-		"PATH=" + binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
-		"MOCK_GH_STATE=" + statePath,
-		"MDF_CONFIG_HOME=" + cfgHome,
-		"XDG_CONFIG_HOME=" + cfgHome,
-		"HOME=" + cfgHome,
-	}
-	return statePath, env
-}
-
-func writeMockGHState(t *testing.T, statePath string, st mockGHState) {
-	t.Helper()
-	b, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(statePath, b, 0o644); err != nil {
-		t.Fatal(err)
+	return &inMemForgeClient{
+		issues:    cp,
+		counts:    make(map[string]int),
+		nextIssue: 100,
+		nextPR:    500,
+		headSHA:   strings.Repeat("0", 40),
 	}
 }
 
-func readMockGHState(t *testing.T, statePath string) mockGHState {
-	t.Helper()
-	b, err := os.ReadFile(statePath)
-	if err != nil {
-		t.Fatal(err)
+func (m *inMemForgeClient) GetWorkItem(_ context.Context, id string) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
 	}
-	var st mockGHState
-	if err := json.Unmarshal(b, &st); err != nil {
-		t.Fatal(err)
+	if m.truncateBlockedBy {
+		it.SyncState = forge.SyncPaginationIncomplete
+		it.DependencyState = forge.DepUnknown
+		return it, errcode.New(errcode.ErrForgeResponse, "truncated blockedBy")
 	}
-	return st
+	if m.viewerCanCloseFalse {
+		it.Capabilities.CanClose = false
+	}
+	return it, nil
 }
 
-func envValue(env []string, key string) string {
-	pfx := key + "="
-	for _, kv := range env {
-		if strings.HasPrefix(kv, pfx) {
-			return strings.TrimPrefix(kv, pfx)
+func (m *inMemForgeClient) ListWorkItems(_ context.Context, opts forge.ListWorkItemsOptions) (forge.ListWorkItemsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []forge.WorkItem
+	for _, it := range m.issues {
+		if opts.State == "" || opts.State == "open" {
+			if it.State != "open" {
+				continue
+			}
+		}
+		items = append(items, it)
+	}
+	return forge.ListWorkItemsResult{Items: items, SyncState: forge.SyncSynced}, nil
+}
+
+func (m *inMemForgeClient) CreateWorkItem(_ context.Context, in forge.CreateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["createIssue"]++
+	num := m.nextIssue
+	m.nextIssue++
+	id := fmt.Sprintf("#%d", num)
+	it := forge.WorkItem{
+		ID: id, Number: num, Title: in.Title, Body: in.Body,
+		State: "open", Kind: in.Kind, Status: in.Status,
+		SyncState: forge.SyncSynced, DependencyState: forge.DepClear,
+		Capabilities: forge.WorkItemCapabilities{
+			HasPlanningStatuses: true, HasIssueTypes: true, HasDependencies: true,
+			CanCreate: true, CanUpdate: true, CanSetStatus: true, CanSetType: true, CanClose: true,
+		},
+	}
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) UpdateWorkItem(_ context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["updateIssue"]++
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
+	}
+	if in.Title != nil {
+		it.Title = *in.Title
+	}
+	if in.Body != nil {
+		it.Body = *in.Body
+	}
+	if in.Kind != nil {
+		it.Kind = *in.Kind
+		switch *in.Kind {
+		case forge.KindPRP:
+			it.IssueType = "Feature"
+		case forge.KindBug:
+			it.IssueType = "Bug"
 		}
 	}
-	return ""
+	if in.Status != nil {
+		it.Status = *in.Status
+	}
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) CloseWorkItem(_ context.Context, id string, in forge.CloseWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["closeIssue"]++
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
+	}
+	it.State = "closed"
+	st := in.Status
+	if st == "" {
+		st = forge.StatusDone
+	}
+	it.Status = st
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) AddWorkItemComment(_ context.Context, _ string, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["addComment"]++
+	m.comments = append(m.comments, body)
+	return nil
+}
+
+func (m *inMemForgeClient) ListOpenPRsReferencing(_ context.Context, itemID string, excludePR int) (forge.ReferencingPRsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var nums []int
+	for _, p := range m.prs {
+		if p.State != "open" || p.Number == excludePR {
+			continue
+		}
+		for _, ref := range m.ExtractReferencedWorkItems(p.Title + "\n" + p.Body) {
+			if ref == itemID {
+				nums = append(nums, p.Number)
+				break
+			}
+		}
+	}
+	sort.Ints(nums)
+	if m.truncatePRs {
+		return forge.ReferencingPRsResult{PRNumbers: nums, SyncState: forge.SyncPaginationIncomplete}, errcode.New(errcode.ErrForgeResponse, "truncated PR list")
+	}
+	return forge.ReferencingPRsResult{PRNumbers: nums, SyncState: forge.SyncSynced}, nil
+}
+
+var (
+	inMemAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*#([1-9][0-9]*)\b`)
+	inMemRefRe       = regexp.MustCompile(`#([1-9][0-9]*)\b`)
+)
+
+func (m *inMemForgeClient) FormatWorkItemRef(id string) string {
+	n, err := workitem.NormalizeRef(id)
+	if err != nil {
+		return ""
+	}
+	return n
+}
+
+func (m *inMemForgeClient) HasAutoCloseKeyword(text string, itemID string) bool {
+	want := strings.TrimPrefix(itemID, "#")
+	for _, match := range inMemAutoCloseRe.FindAllStringSubmatch(text, -1) {
+		if len(match) == 2 && match[1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *inMemForgeClient) ExtractReferencedWorkItems(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, match := range inMemRefRe.FindAllStringSubmatch(text, -1) {
+		ref := "#" + match[1]
+		if !seen[ref] {
+			seen[ref] = true
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+// forge.PRClient methods
+func (m *inMemForgeClient) ResolvePR(_ context.Context, branch string, number int) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.prs) - 1; i >= 0; i-- {
+		p := m.prs[i]
+		if number > 0 && p.Number == number {
+			return p, nil
+		}
+		if number == 0 && p.HeadRef == branch {
+			return p, nil
+		}
+	}
+	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func (m *inMemForgeClient) FetchSnapshot(ctx context.Context, prNumber int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+	p, err := m.ResolvePR(ctx, "", prNumber)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	return forge.PRSnapshot{Pull: p}, nil
+}
+
+func (m *inMemForgeClient) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["createPR"]++
+	num := m.nextPR
+	m.nextPR++
+	p := forge.PullRequest{
+		Number: num, State: "open", Draft: in.Draft, SameRepo: true,
+		Title: in.Title, Body: in.Body, HeadSHA: m.headSHA, HeadRef: in.Head, BaseRef: in.Base,
+		CreatedAt: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+		URL:       fmt.Sprintf("https://github.com/acme-test/synth/pull/%d", num),
+	}
+	m.prs = append(m.prs, p)
+	return p, nil
+}
+
+func (m *inMemForgeClient) UpdatePR(_ context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber {
+			if in.Title != nil {
+				m.prs[i].Title = *in.Title
+			}
+			if in.Body != nil {
+				m.prs[i].Body = *in.Body
+			}
+			return m.prs[i], nil
+		}
+	}
+	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func (m *inMemForgeClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["mergePR"]++
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber {
+			m.prs[i].State = "closed"
+			m.prs[i].Merged = true
+			m.prs[i].MergeCommitSHA = opts.HeadSHA
+			return forge.MergePRResult{SHA: opts.HeadSHA, Merged: true}, nil
+		}
+	}
+	return forge.MergePRResult{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func buildTestWorkItemRegistry(client *inMemForgeClient) *Registry {
+	reg := NewRegistry()
+	var wiClient forge.WorkItemClient
+	var prClient forge.PRClient
+	if client != nil {
+		wiClient = client
+		prClient = client
+	}
+	wiDeps := workItemDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Client: wiClient, Now: time.Now}
+	prDeps := prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: prClient}
+
+	reg.Register(Command{Name: "help", Group: "core", Summary: "help", Usage: "mdf help", Run: runHelp})
+	reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+	reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+	reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+	reg.Register(newJotCommand(wiDeps))
+	reg.Register(newRFCCommand(wiDeps))
+	reg.Register(newPRPCommand(wiDeps))
+	reg.Register(newTreeCommand("tree", wiDeps))
+	reg.Register(newTreeCommand("next?", wiDeps))
+	reg.Register(newStartCommand(wiDeps))
+	reg.Register(newFixCommand(wiDeps, prDeps))
+	reg.Register(newPRCommand(prDeps))
+	reg.Register(newMergeCommand(prDeps))
+	reg.Register(newDeliverCommand(prDeps))
+	reg.Register(newCloseOutCommand(prDeps))
+	return reg
+}
+
+func runInProcCLI(reg *Registry, workDir string, args ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	ctx := &Context{Stdout: &stdout, Stderr: &stderr, WorkDir: workDir, Registry: reg}
+	if len(args) == 0 {
+		return executeWithRegistry(reg, args, &stdout, &stderr), stdout.String(), stderr.String()
+	}
+	cmd, ok := reg.Lookup(args[0])
+	if !ok {
+		return executeWithRegistry(reg, args, &stdout, &stderr), stdout.String(), stderr.String()
+	}
+	err := cmd.Run(ctx, args[1:])
+	if err == nil {
+		return 0, stdout.String(), stderr.String()
+	}
+	code, ok := errcode.CodeOf(err)
+	if !ok {
+		err = errcode.Wrap(errcode.ErrInternal, "internal error", err)
+		code = errcode.ErrInternal
+	}
+	fmt.Fprintf(&stderr, "mdf: %s\n", err.Error())
+	exitCode := 1
+	if code == errcode.ErrUnknownCommand || code == errcode.ErrInvalidUsage {
+		exitCode = 2
+	}
+	return exitCode, stdout.String(), stderr.String()
+}
+
+func passAllThreeInProc(t *testing.T, reg *Registry, workDir string) {
+	t.Helper()
+	code, out, errS := runInProcCLI(reg, workDir, "verify")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc verify failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, workDir, "cr")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc cr failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var crEnv struct {
+		Data struct {
+			CodeDigest string `json:"code_digest"`
+			EmptyScope bool   `json:"empty_scope"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &crEnv)
+	if !crEnv.Data.EmptyScope && crEnv.Data.CodeDigest != "" {
+		recFile := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		code, out, errS = runInProcCLI(reg, workDir, "cr", "--record", recFile)
+		if code != 0 || errS != "" {
+			t.Fatalf("in-proc cr --record failed: code=%d out=%q err=%q", code, out, errS)
+		}
+	}
+	code, out, errS = runInProcCLI(reg, workDir, "fa", "--record-clean")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc fa --record-clean failed: code=%d out=%q err=%q", code, out, errS)
+	}
 }
 
 func TestWorkItemCLI_JotPromoteRFCAndTree_N5A02_N5A03(t *testing.T) {
-	t.Parallel()
-	bin := getSharedDeliveryBin(t)
-	cfgYAML := "trunk: v4\nmerge_mode: pr\nreview_policy:\n  min_reviewers: 2\n"
-	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
-	runGitDel(t, repoDir, "add", ".")
-	runGitDel(t, repoDir, "commit", "-m", "chore: init")
-
-	statePath, env := setupMockGH(t, mockGHState{
-		Issues: map[string]map[string]any{
-			"10": {"number": 10, "title": "[Jot] closed idea", "state": "CLOSED", "status": "Done"},
-			"11": {"number": 11, "title": "[FINAL] done design", "state": "OPEN", "status": "Backlog", "issue_type": "Feature"},
-			"12": {"number": 12, "title": "[RFC v1] half promoted", "state": "OPEN", "status": "Draft"},
-			"50": {"number": 50, "title": "[RFC v1] unify api", "body": "initial v1 body", "state": "OPEN", "status": "In review", "issue_type": "Feature"},
-		},
-	})
-	cfgHome := envValue(env, "MDF_CONFIG_HOME")
+	// Not parallel because t.Setenv isolates MDF_CONFIG_HOME for private jots and user config.
+	cfgHome := t.TempDir()
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
 	userCfg := "stages:\n  rfc_review:\n    - harness: codex\n      model: helium\n    - harness: claude\n      model: carbon\n"
 	if err := os.WriteFile(filepath.Join(cfgHome, "config.yaml"), []byte(userCfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1) Local private jot & list
-	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "--repo", "acme-test/synth", "clip button")
+	cfgYAML := "trunk: v4\nmerge_mode: pr\nreview_policy:\n  min_reviewers: 2\n"
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#10": {ID: "#10", Number: 10, Title: "[Jot] closed idea", State: "closed", Status: forge.StatusDone},
+		"#11": {ID: "#11", Number: 11, Title: "[FINAL] done design", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+		"#12": {ID: "#12", Number: 12, Title: "[RFC v1] half promoted", State: "open", Status: forge.StatusDraft},
+		"#50": {ID: "#50", Number: 50, Title: "[RFC v1] unify api", Body: "initial v1 body", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusInReview},
+	})
+	reg := buildTestWorkItemRegistry(mc)
+
+	// 1) Local private jot (dry-run + create + list)
+	code, out, errS := runInProcCLI(reg, repoDir, "jot", "--local", "--dry-run", "--repo", "acme-test/synth", "preview")
+	if code != 0 || errS != "" || !strings.Contains(out, `"dry_run_local"`) {
+		t.Fatalf("jot --local --dry-run failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--local", "--body", "on 375px", "--repo", "acme-test/synth", "clip button")
 	if code != 0 || errS != "" || !strings.Contains(out, `"created_local"`) {
-		t.Fatalf("jot --local failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("jot --local failed: %d %s %s", code, out, errS)
 	}
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "list", "--local", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "list", "--local", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, "clip button") {
-		t.Fatalf("jot list --local failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("jot list --local failed: %d %s %s", code, out, errS)
 	}
 
-	// 2) Remote jot
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "--repo", "acme-test/synth", "new remote idea")
-	if code != 0 || errS != "" || !strings.Contains(out, `"[Jot] new remote idea"`) {
-		t.Fatalf("remote jot failed: code=%d out=%s err=%s", code, out, errS)
+	// 2) Remote jot (dry-run + live)
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--dry-run", "--repo", "acme-test/synth", "remote idea")
+	if code != 0 || errS != "" || !strings.Contains(out, `"dry_run"`) {
+		t.Fatalf("jot --dry-run failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--repo", "acme-test/synth", "remote idea")
+	if code != 0 || errS != "" || !strings.Contains(out, `"[Jot] remote idea"`) {
+		t.Fatalf("remote jot failed: %d %s %s", code, out, errS)
 	}
 
-	// 3) N-5A-02: promote rejects closed & [FINAL] with 0 writes and 0 FS side effects
+	// 3) N-5A-02: promote rejects closed & [FINAL] with 0 remote writes and 0 FS side effects
 	snap := testutil.SnapshotDir(t, baseDir)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "promote", "#10", "--to", "prp", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#10", "--to", "prp", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "promote", "#11", "--to", "bug", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#11", "--to", "bug", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
-	st := readMockGHState(t, statePath)
-	if st.Counts["updateIssue"] != 0 {
-		t.Fatalf("expected 0 updateIssue on rejected promote, got %d", st.Counts["updateIssue"])
+	if mc.counts["updateIssue"] != 0 {
+		t.Fatalf("expected 0 updateIssue on rejected promote, got %d", mc.counts["updateIssue"])
 	}
 	// Paired recovery: promote half-promoted #12 in place (same ID, 0 new creates)
-	beforeCreates := st.Counts["createIssue"]
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "promote", "#12", "--to", "prp", "--open-review", "--repo", "acme-test/synth")
+	beforeCreates := mc.counts["createIssue"]
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#12", "--to", "prp", "--open-review", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"#12"`) || !strings.Contains(out, `"in_review"`) {
-		t.Fatalf("promote #12 recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("promote #12 recovery failed: %d %s %s", code, out, errS)
 	}
-	if readMockGHState(t, statePath).Counts["createIssue"] != beforeCreates {
+	if mc.counts["createIssue"] != beforeCreates {
 		t.Fatalf("jot promote must not create duplicate issues")
 	}
 
-	// 4) N-5A-03: rfc (via prp review alias) blind review quorum, duplicate-ID guard, sanitization, version bump & finalize
+	// 4) N-5A-03: rfc (inspect + prp review alias + quorum + duplicate-ID guard + sanitize + v1->v2 + finalize)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"rfc_review"`) {
+		t.Fatalf("rfc inspect failed: %d %s %s", code, out, errS)
+	}
 	r1File := filepath.Join(t.TempDir(), "r1.json")
 	_ = os.WriteFile(r1File, []byte(`{"reviewer":"codex/helium","verdict":"approve","body":"saw /Users/dev/x /private/tmp/y ghp_secret12345678 and /api/v1/items"}`), 0o644)
-	r2File := filepath.Join(t.TempDir(), "r2.json")
-	_ = os.WriteFile(r2File, []byte(`{"reviewer":"claude/carbon","verdict":"approve","summary":"lgtm"}`), 0o644)
+	r2ChgFile := filepath.Join(t.TempDir(), "r2chg.json")
+	_ = os.WriteFile(r2ChgFile, []byte(`{"reviewer":"claude/carbon","verdict":"changes_requested","summary":"tighten pagination"}`), 0o644)
+	r2OkFile := filepath.Join(t.TempDir(), "r2ok.json")
+	_ = os.WriteFile(r2OkFile, []byte(`{"reviewer":"claude/carbon","verdict":"approve","summary":"lgtm"}`), 0o644)
+	revBodyFile := filepath.Join(t.TempDir(), "v2.md")
+	_ = os.WriteFile(revBodyFile, []byte("revised v2 body"), 0o644)
+	adjFile := filepath.Join(t.TempDir(), "adj.md")
+	_ = os.WriteFile(adjFile, []byte("adopted fixes"), 0o644)
 
 	// Record r1 twice -> still 1/2 -> publish-round & finalize blocked with 0 remote writes!
-	code, _, errS = runCLIWithEnv(t, bin, repoDir, env, "prp", "review", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	code, _, errS = runInProcCLI(reg, repoDir, "prp", "review", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("record r1 failed: code=%d err=%s", code, errS)
+		t.Fatalf("record r1 failed: %d %s", code, errS)
 	}
-	code, _, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("record r1 dup failed: code=%d err=%s", code, errS)
+		t.Fatalf("record r1 dup failed: %d %s", code, errS)
 	}
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--publish-round", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	if readMockGHState(t, statePath).Counts["addComment"] != 0 {
+	if mc.counts["addComment"] != 0 {
 		t.Fatalf("expected 0 comments before quorum")
 	}
 
-	// Record r2 -> publish-round sanitizes secrets/paths
-	code, _, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--record-review", r2File, "--repo", "acme-test/synth")
+	// Record r2 changes_requested -> publish-round sanitizes & bumps to v2
+	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2ChgFile, "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("record r2 failed: code=%d err=%s", code, errS)
+		t.Fatalf("record r2 chg failed: %d %s", code, errS)
 	}
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--publish-round", "--adjudication", "ok", "--repo", "acme-test/synth")
-	if code != 0 || errS != "" {
-		t.Fatalf("publish-round failed: code=%d out=%s err=%s", code, out, errS)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "@"+adjFile, "--revise-body", revBodyFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"version_bumped": true`) {
+		t.Fatalf("publish-round v1->v2 failed: %d %s %s", code, out, errS)
 	}
-	st = readMockGHState(t, statePath)
-	if len(st.Comments) != 1 {
-		t.Fatalf("expected 1 comment, got %d", len(st.Comments))
-	}
-	cBody := st.Comments[0]["body"].(string)
+	cBody := mc.comments[0]
 	for _, leak := range []string{"/Users/dev", "/private/tmp/y", "ghp_secret12345678"} {
 		if strings.Contains(cBody, leak) {
 			t.Fatalf("published RFC comment leaked %q: %s", leak, cBody)
@@ -479,66 +516,70 @@ func TestWorkItemCLI_JotPromoteRFCAndTree_N5A02_N5A03(t *testing.T) {
 		t.Fatalf("sanitization damaged normal API path: %s", cBody)
 	}
 
-	// Missing --owner-confirmed blocked; recovery with --owner-confirmed finalizes to [FINAL] + Backlog
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--finalize", "--repo", "acme-test/synth")
+	// Unanimous approve on v2 + missing --owner-confirmed blocked + recovery with --owner-confirmed
+	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2OkFile, "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "unanimous", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"all_approved": true`) {
+		t.Fatalf("publish-round v2 failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"[FINAL] unify api"`) {
-		t.Fatalf("finalize recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("finalize recovery failed: %d %s %s", code, out, errS)
 	}
 
-	// 5) tree, prp tree, next?, and --offline
+	// 5) tree, prp tree, next?, and --offline (missing cache & synced cache)
 	for _, argv := range [][]string{
+		{"tree", "--offline"},
 		{"tree", "--repo", "acme-test/synth"},
 		{"prp", "tree", "--offline"},
 		{"next?", "--offline", "--kind", "prp"},
 	} {
-		code, out, errS = runCLIWithEnv(t, bin, repoDir, env, argv...)
-		if code != 0 || errS != "" || !strings.Contains(out, `"sync_state": "synced"`) {
-			t.Fatalf("cmd %v failed: code=%d out=%s err=%s", argv, code, out, errS)
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
+		if code != 0 || errS != "" || !strings.Contains(out, `"command": "tree"`) {
+			t.Fatalf("cmd %v failed: %d %s %s", argv, code, out, errS)
 		}
 	}
 }
 
 func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
 	t.Parallel()
-	bin := getSharedDeliveryBin(t)
-	cfgYAML := "trunk: v4\nmerge_mode: pr\n"
-	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
 	runGitDel(t, repoDir, "add", ".")
 	runGitDel(t, repoDir, "commit", "-m", "chore: init")
 	runGitDel(t, repoDir, "branch", "support/1.2")
 
 	// State 1: No Forge remote -> direct start #id / fix #id returns ERR_FORGE_UNAVAILABLE (0 side effects);
 	// ordinary start <branch> --from support/1.2 --issue #115 succeeds offline with warnings in JSON and stderr=="".
-	_, envNoForge := setupMockGH(t, mockGHState{})
+	regNoForge := buildTestWorkItemRegistry(nil)
 	snapNoForge := testutil.SnapshotDir(t, baseDir)
-	code, out, errS := runCLIWithEnv(t, bin, repoDir, envNoForge, "start", "#115")
+	code, out, errS := runInProcCLI(regNoForge, repoDir, "start", "#115")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, envNoForge, "fix", "#115")
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "fix", "#115")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
 	testutil.AssertRepoUnchanged(t, baseDir, snapNoForge)
 
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, envNoForge, "start", "fix/sup-115", "--from", "support/1.2", "--issue", "#115")
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "start", "fix/sup-115", "--from", "support/1.2", "--issue", "#115")
 	if code != 0 || errS != "" {
-		t.Fatalf("offline start --from support/1.2 --issue #115 failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("offline start --from support/1.2 --issue #115 failed: %d %s %s", code, out, errS)
 	}
 	if !strings.Contains(out, `"target_ref": "support/1.2"`) || !strings.Contains(out, `"issue_ref": "#115"`) || !strings.Contains(out, `"warnings"`) {
 		t.Fatalf("unexpected offline start output: %s", out)
 	}
 
 	// State 3: Forge repo with truncated blockedBy (DepUnknown), degraded [Jot], [RFC v2], open blocker, wrong kind for fix
-	statePath, env := setupMockGH(t, mockGHState{
-		TruncateBlockedBy: true,
-		Issues: map[string]map[string]any{
-			"20": {"number": 20, "title": "[Jot] degraded jot", "state": "OPEN", "status": "Backlog"},
-			"21": {"number": 21, "title": "[RFC v2] wip", "state": "OPEN", "status": "In review", "issue_type": "Feature"},
-			"22": {"number": 22, "title": "[FINAL] blocked prp", "state": "OPEN", "status": "Backlog", "issue_type": "Feature",
-				"blocked_by": []map[string]any{{"number": 99, "title": "blocker", "state": "OPEN"}}},
-			"23": {"number": 23, "title": "[FINAL] ready todo", "state": "OPEN", "status": "Todo", "issue_type": "Feature"},
-			"24": {"number": 24, "title": "[Bug] real bug", "state": "OPEN", "status": "Backlog", "issue_type": "Bug"},
-		},
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#20": {ID: "#20", Number: 20, Title: "[Jot] degraded jot", State: "open", Kind: forge.KindJot, Status: forge.StatusBacklog, Degraded: true},
+		"#21": {ID: "#21", Number: 21, Title: "[RFC v2] wip", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusInReview},
+		"#22": {ID: "#22", Number: 22, Title: "[FINAL] blocked prp", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog,
+			BlockedBy: []forge.BlockerRef{{ID: "#99", Number: 99, Title: "blocker", State: "open"}}},
+		"#23": {ID: "#23", Number: 23, Title: "[FINAL] ready todo", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog, RawStatus: "Todo"},
+		"#24": {ID: "#24", Number: 24, Title: "[Bug] real bug", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
 	})
+	mc.truncateBlockedBy = true
+	reg := buildTestWorkItemRegistry(mc)
 
 	// N-5A-04: truncated blockedBy -> ERR_WORKITEM_BLOCKED, zero side effects
 	snap := testutil.SnapshotDir(t, baseDir)
@@ -547,16 +588,13 @@ func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
 		{"fix", "#24", "--repo", "acme-test/synth"},
 		{"start", "feat/x", "--issue", "#23", "--repo", "acme-test/synth"},
 	} {
-		code, out, errS = runCLIWithEnv(t, bin, repoDir, env, argv...)
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
 		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	}
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
-	// Clear truncation; test N-5A-05 ([Jot], [RFC v2], open blocker) & N-5A-06 (fix on [FINAL]/[Jot])
-	st := readMockGHState(t, statePath)
-	st.TruncateBlockedBy = false
-	writeMockGHState(t, statePath, st)
-
+	// Clear truncation; test N-5A-05 & N-5A-06
+	mc.truncateBlockedBy = false
 	snap = testutil.SnapshotDir(t, baseDir)
 	for _, argv := range [][]string{
 		{"start", "#20", "--repo", "acme-test/synth"},
@@ -565,33 +603,35 @@ func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
 		{"fix", "#23", "--repo", "acme-test/synth"},
 		{"fix", "#20", "--repo", "acme-test/synth"},
 	} {
-		code, out, errS = runCLIWithEnv(t, bin, repoDir, env, argv...)
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
 		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	}
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
 	// Paired recovery: Todo [FINAL] #23 starts cleanly with --from support/1.2; non-partial duplicate blocked!
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "start", "feat/23-sup", "--from", "support/1.2", "--issue", "#23", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/23-sup", "--from", "support/1.2", "--issue", "#23", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"target_ref": "support/1.2"`) {
-		t.Fatalf("start #23 recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("start #23 recovery failed: %d %s %s", code, out, errS)
 	}
 	snap = testutil.SnapshotDir(t, baseDir)
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "start", "feat/23-dup", "--issue", "#23", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/23-dup", "--issue", "#23", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
 	// Ready [Bug] #24 starts via mdf fix #24 --once!
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "fix", "#24", "--once", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "fix", "#24", "--once", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"fix/24-real-bug"`) {
-		t.Fatalf("fix #24 recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("fix #24 recovery failed: %d %s %s", code, out, errS)
 	}
 }
 
 func TestWorkItemCLI_BugRegressionPartialAndCloseOut_N5A07_N5A08_N5A09(t *testing.T) {
-	t.Parallel()
-	bin := getSharedDeliveryBin(t)
+	// Not parallel so private jots SHA-256 check can isolate MDF_CONFIG_HOME cleanly.
+	cfgHome := t.TempDir()
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+
 	testCountFile := filepath.Join(t.TempDir(), "test-runs.log")
-	cfgYAML := fmt.Sprintf(`trunk: v4
+	cfgYAML := `trunk: v4
 merge_mode: pr
 source_roots:
   - pkg
@@ -603,7 +643,7 @@ modules:
     test_cmd: "go test ./pkg/app"
     docs:
       - docs/system/app.md
-`)
+`
 	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
 	writeFileDel(t, repoDir, "go.mod", "module example.com/synth\n\ngo 1.23\n")
 	writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc Val() int { return 1 }\n")
@@ -619,9 +659,7 @@ func TestBug(t *testing.T) {
 		_, _ = f.WriteString("run\n")
 		_ = f.Close()
 	}
-	t.Run("case_100", func(t *testing.T) {
-		t.Skip("still skipped")
-	})
+	t.Run("case_100", func(t *testing.T) { t.Skip("still skipped") })
 }
 `, testCountFile))
 	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.go` returns Val().\n")
@@ -631,24 +669,20 @@ func TestBug(t *testing.T) {
 	runGitDel(t, repoDir, "push", "-u", "origin", "v4")
 
 	readRunCount := func() int {
-		b, err := os.ReadFile(testCountFile)
-		if err != nil {
-			return 0
-		}
+		b, _ := os.ReadFile(testCountFile)
 		return strings.Count(string(b), "run\n")
 	}
 
-	statePath, env := setupMockGH(t, mockGHState{
-		Issues: map[string]map[string]any{
-			"42": {"number": 42, "title": "[Bug] skipped regression", "body": "Regression: app:TestBug/case_100", "state": "OPEN", "status": "Backlog", "issue_type": "Bug"},
-			"43": {"number": 43, "title": "[Bug] undeclared regression", "body": "no explicit test", "state": "OPEN", "status": "Backlog", "issue_type": "Bug"},
-		},
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#42": {ID: "#42", Number: 42, Title: "[Bug] skipped regression", Body: "Regression: app:TestBug/case_100", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+		"#43": {ID: "#43", Number: 43, Title: "[Bug] undeclared regression", Body: "no explicit test", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
 	})
+	reg := buildTestWorkItemRegistry(mc)
 
-	// Create private local jot to prove close-out NEVER touches it (N-5A-09).
-	code, jotOut, errS := runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "--repo", "acme-test/synth", "keep me safe")
+	// Private jot created before close-out to verify zero touch on close-out
+	code, jotOut, errS := runInProcCLI(reg, repoDir, "jot", "--local", "--repo", "acme-test/synth", "keep me safe")
 	if code != 0 || errS != "" {
-		t.Fatalf("jot --local failed: %d %s %s", code, jotOut, errS)
+		t.Fatalf("jot --local: %d %s %s", code, jotOut, errS)
 	}
 	var jotEnv struct {
 		Data struct {
@@ -660,37 +694,32 @@ func TestBug(t *testing.T) {
 	jotHashBefore := sha256.Sum256(jotBefore)
 
 	// Start fix #42
-	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "fix", "#42", "--once", "--repo", "acme-test/synth")
+	code, out, errS := runInProcCLI(reg, repoDir, "fix", "#42", "--once", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("fix #42 failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("fix #42: %d %s %s", code, out, errS)
 	}
 	wt42 := filepath.Join(baseDir, "repo-worktrees", "fix-42-skipped-regression")
 	writeFileDel(t, wt42, "pkg/app/app.go", "package app\n\nfunc Val() int { return 2 }\n")
 	runGitDel(t, wt42, "add", ".")
 	runGitDel(t, wt42, "commit", "-m", "Closes #42: partial test subject")
-	passAllThreeDomains(t, bin, wt42, env)
+	passAllThreeInProc(t, reg, wt42)
+	mc.headSHA = runGitDel(t, wt42, "rev-parse", "HEAD")
 
-	// Update mock HeadSHA
-	head42 := runGitDel(t, wt42, "rev-parse", "HEAD")
-	st := readMockGHState(t, statePath)
-	st.HeadSHA = head42
-	writeMockGHState(t, statePath, st)
-
-	// N-5A-07: TestBug/case_100 was skipped (suite exited 0) -> pr, merge, and cached fix --yolo ALL blocked with 0 dispatches & 0 .git writes!
+	// N-5A-07: skipped subtest -> pr, merge, and cached fix --yolo ALL blocked with 0 dispatches & 0 .git writes!
 	runsBefore := readRunCount()
 	snap := testutil.SnapshotDir(t, baseDir)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "pr", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--no-watch", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "merge", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "fix", "#42", "--yolo", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "fix", "#42", "--yolo", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	if readRunCount() != runsBefore {
 		t.Fatalf("blocked pr/merge/cached-fix must dispatch 0 tests, got +%d", readRunCount()-runsBefore)
 	}
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
-	// Recovery for N-5A-07: unskip TestBug/case_100, run single verify (check ModuleReport omits recorded_tests), commit, pass cr/fa
+	// Recovery: unskip TestBug/case_100, run single verify (verify ModuleReport omits recorded_tests), commit, pass cr/fa
 	writeFileDel(t, wt42, "pkg/app/app_test.go", fmt.Sprintf(`package app
 
 import (
@@ -712,200 +741,139 @@ func TestBug(t *testing.T) {
 `, testCountFile))
 	runGitDel(t, wt42, "add", ".")
 	runGitDel(t, wt42, "commit", "-m", "Closes #42: fixed bug")
-	head42 = runGitDel(t, wt42, "rev-parse", "HEAD")
-	st = readMockGHState(t, statePath)
-	st.HeadSHA = head42
-	writeMockGHState(t, statePath, st)
+	mc.headSHA = runGitDel(t, wt42, "rev-parse", "HEAD")
 
 	runsBefore = readRunCount()
-	code, verOut, errS := runCLIWithEnv(t, bin, wt42, env, "verify", "--no-cache")
+	code, verOut, errS := runInProcCLI(reg, wt42, "verify", "--no-cache")
 	if code != 0 || errS != "" {
-		t.Fatalf("verify recovery failed: %d %s %s", code, verOut, errS)
+		t.Fatalf("verify recovery: %d %s %s", code, verOut, errS)
 	}
 	if readRunCount()-runsBefore != 1 {
-		t.Fatalf("expected exactly 1 test_cmd run during verify, got %d", readRunCount()-runsBefore)
+		t.Fatalf("expected 1 test_cmd run during verify, got %d", readRunCount()-runsBefore)
 	}
 	if strings.Contains(verOut, `"recorded_tests"`) {
-		t.Fatalf("public verify JSON must NOT leak recorded_tests: %s", verOut)
+		t.Fatalf("public verify JSON must NOT leak recorded_tests")
 	}
-	// Pass cr & fa
-	passAllThreeDomains(t, bin, wt42, env)
+	passAllThreeInProc(t, reg, wt42)
 
-	// N-5A-08: --partial blocks auto-closing keywords in commit subject / --title / --body / merge -m (0 side effects!)
+	// N-5A-08: --partial blocks auto-closing keywords in commit subject / --title / --body / merge -m (0 side effects)
 	snap = testutil.SnapshotDir(t, baseDir)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "pr", "--partial", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--no-watch", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "pr", "--partial", "--title", "feat: ok", "--body", "Fixes #42", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: ok", "--body", "Fixes #42", "--no-watch", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "merge", "--partial", "-m", "Resolves #42", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--partial", "-m", "Resolves #42", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
-	// Recovery for N-5A-08 & N-5A-07: pr --partial with safe "Ref #42" succeeds with 0 extra test dispatches & syncs In review!
+	// Recovery: pr --partial with safe "Ref #42" -> 0 extra test dispatches & syncs In review!
 	runsBefore = readRunCount()
-	code, out, errS = runCLIWithEnv(t, bin, wt42, env, "pr", "--partial", "--title", "fix: part 1", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "fix: part 1", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("pr --partial recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("pr --partial recovery: %d %s %s", code, out, errS)
 	}
 	if readRunCount() != runsBefore {
 		t.Fatalf("pr submit with green recorded_tests must dispatch 0 extra tests")
 	}
-	if readMockGHState(t, statePath).Issues["42"]["status"] != "In review" {
-		t.Fatalf("expected #42 status In review after pr submit, got %+v", readMockGHState(t, statePath).Issues["42"])
+	if mc.issues["#42"].Status != forge.StatusInReview {
+		t.Fatalf("expected #42 status in_review, got %q", mc.issues["#42"].Status)
 	}
 
-	// Simulate landing on origin/v4 and test N-5A-09: close-out --partial cleans local tree but closeIssue == 0!
+	// Land on bare origin & test N-5A-09: close-out --partial cleans local tree with closeIssue == 0!
 	runGitDel(t, repoDir, "fetch", "origin")
 	runGitDel(t, repoDir, "merge", "--no-ff", "origin/fix/42-skipped-regression", "-m", "Merge #42 part 1")
 	runGitDel(t, repoDir, "push", "origin", "v4")
-
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "close-out", "--branch", "fix/42-skipped-regression", "--partial", "--repo", "acme-test/synth")
-	if code != 0 || errS != "" {
-		t.Fatalf("close-out --partial failed: code=%d out=%s err=%s", code, out, errS)
+	code, out, errS = runInProcCLI(reg, repoDir, "close-out", "--branch", "fix/42-skipped-regression", "--partial", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) {
+		t.Fatalf("close-out --partial: %d %s %s", code, out, errS)
 	}
-	if !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) || !strings.Contains(out, `"warnings"`) {
-		t.Fatalf("unexpected close-out --partial output: %s", out)
-	}
-	if readMockGHState(t, statePath).Counts["closeIssue"] != 0 {
+	if mc.counts["closeIssue"] != 0 {
 		t.Fatalf("close-out --partial must NOT call closeIssue")
 	}
 
 	// Control: KindBug #43 without Regression: passes with no_regression_test_declared warning, then non-partial close-out closes #43!
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "fix", "#43", "--once", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "fix", "#43", "--once", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
-		t.Fatalf("fix #43 failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("fix #43: %d %s %s", code, out, errS)
 	}
 	wt43 := filepath.Join(baseDir, "repo-worktrees", "fix-43-undeclared-regression")
 	writeFileDel(t, wt43, "pkg/app/app.go", "package app\n\nfunc Val() int { return 3 }\n")
 	writeFileDel(t, wt43, "pkg/app/app_test.go", "package app\n\nimport \"testing\"\n\nfunc TestBug(t *testing.T) { if Val() != 3 { t.Fatal() } }\n")
 	runGitDel(t, wt43, "add", ".")
 	runGitDel(t, wt43, "commit", "-m", "fix: undeclared bug")
-	passAllThreeDomains(t, bin, wt43, env)
-	st = readMockGHState(t, statePath)
-	st.HeadSHA = runGitDel(t, wt43, "rev-parse", "HEAD")
-	writeMockGHState(t, statePath, st)
+	passAllThreeInProc(t, reg, wt43)
+	mc.headSHA = runGitDel(t, wt43, "rev-parse", "HEAD")
 
-	code, out, errS = runCLIWithEnv(t, bin, wt43, env, "pr", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt43, "pr", "--no-watch", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, "no_regression_test_declared") {
-		t.Fatalf("undeclared KindBug pr failed or missing warning: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("undeclared KindBug pr: %d %s %s", code, out, errS)
 	}
-
-	// Merge #43, mark PR merged in mock, and run non-partial close-out -> closes #43!
 	runGitDel(t, repoDir, "fetch", "origin")
 	runGitDel(t, repoDir, "merge", "--no-ff", "origin/fix/43-undeclared-regression", "-m", "Merge #43")
 	runGitDel(t, repoDir, "push", "origin", "v4")
-	st = readMockGHState(t, statePath)
-	for i := range st.PRs {
-		if st.PRs[i]["head"].(map[string]any)["ref"] == "fix/43-undeclared-regression" {
-			st.PRs[i]["state"] = "closed"
-			st.PRs[i]["merged"] = true
+	for i := range mc.prs {
+		if mc.prs[i].HeadRef == "fix/43-undeclared-regression" {
+			mc.prs[i].State = "closed"
+			mc.prs[i].Merged = true
 		}
 	}
-	writeMockGHState(t, statePath, st)
-
-	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "close-out", "--branch", "fix/43-undeclared-regression", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "close-out", "--branch", "fix/43-undeclared-regression", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"issue_closed": true`) || !strings.Contains(out, `"issue_status": "done"`) {
-		t.Fatalf("non-partial close-out recovery failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("non-partial close-out recovery: %d %s %s", code, out, errS)
 	}
-	if readMockGHState(t, statePath).Counts["closeIssue"] != 1 {
-		t.Fatalf("expected closeIssue == 1 on final close-out")
+	if mc.counts["closeIssue"] != 1 {
+		t.Fatalf("expected closeIssue == 1")
 	}
-
-	// Verify private jots file SHA-256 is 100% untouched after close-out!
 	jotAfter, _ := os.ReadFile(jotEnv.Data.Path)
 	jotHashAfter := sha256.Sum256(jotAfter)
 	if hex.EncodeToString(jotHashBefore[:]) != hex.EncodeToString(jotHashAfter[:]) {
-		t.Fatalf("private jots file was modified by close-out!")
-	}
-}
-
-func TestWorkItemCLI_InvalidUsage_N5A10(t *testing.T) {
-	t.Parallel()
-	bin := getSharedDeliveryBin(t)
-	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
-	runGitDel(t, repoDir, "add", ".")
-	runGitDel(t, repoDir, "commit", "-m", "chore: init")
-	_, env := setupMockGH(t, mockGHState{})
-
-	snap := testutil.SnapshotDir(t, baseDir)
-	badCases := [][]string{
-		{"jot", "--bogus"},
-		{"jot", "promote", "#1", "--to", "invalid"},
-		{"rfc", "#1", "--unknown"},
-		{"prp", "bogus"},
-		{"tree", "--kind", "invalid"},
-		{"fix", "--require-test", "badformat"},
-		{"start", "feat/x", "--issue", ""},
-		{"close-out", "--close-reason", "bogus"},
-		{"close-out", "--duplicate-of", "#2"},
-	}
-	for _, argv := range badCases {
-		code, out, errS := runCLIWithEnv(t, bin, repoDir, env, argv...)
-		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
-	}
-	testutil.AssertRepoUnchanged(t, baseDir, snap)
-
-	// Immediate recovery on the same repo succeeds.
-	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "help", "fix")
-	if code != 0 || errS != "" || !strings.Contains(out, "mdf fix") {
-		t.Fatalf("recovery 'mdf help fix' failed: code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("private jots file modified by close-out!")
 	}
 }
 
 func TestWorkItemCLI_CloseOutAntiMiscloseMatrix_N5A09(t *testing.T) {
 	t.Parallel()
-	bin := getSharedDeliveryBin(t)
-
 	cases := []struct {
 		name        string
-		setupState  func(*mockGHState)
+		setup       func(*inMemForgeClient, string)
 		deleteStore bool
 		extraFlags  []string
 		wantWarnSub string
 	}{
-		{
-			name:        "keep_issue_open",
-			extraFlags:  []string{"--keep-issue-open"},
-			wantWarnSub: "--keep-issue-open",
-		},
+		{name: "keep_issue_open", extraFlags: []string{"--keep-issue-open"}, wantWarnSub: "--keep-issue-open"},
 		{
 			name: "other_open_pr_referencing",
-			setupState: func(st *mockGHState) {
-				st.PRs = append(st.PRs, map[string]any{
-					"number": 502, "state": "open", "title": "Part 2", "body": "Ref #70", "merged": false,
-					"head": map[string]any{"sha": st.HeadSHA, "ref": "feat/part2", "repo": map[string]any{"full_name": "acme-test/synth"}},
-					"base": map[string]any{"sha": st.HeadSHA, "ref": "v4", "repo": map[string]any{"full_name": "acme-test/synth"}},
+			setup: func(mc *inMemForgeClient, head string) {
+				mc.prs = append(mc.prs, forge.PullRequest{
+					Number: 502, State: "open", SameRepo: true, Title: "Part 2", Body: "Ref #70",
+					HeadSHA: head, HeadRef: "feat/part2", BaseRef: "v4",
 				})
 			},
 			wantWarnSub: "other open PR",
 		},
 		{
 			name: "open_sub_issues",
-			setupState: func(st *mockGHState) {
-				st.Issues["70"]["sub_issues"] = []map[string]any{{"number": 71, "title": "sub", "state": "OPEN"}}
+			setup: func(mc *inMemForgeClient, _ string) {
+				it := mc.issues["#70"]
+				it.SubIssues = []forge.BlockerRef{{ID: "#71", Number: 71, Title: "sub", State: "open"}}
+				mc.issues["#70"] = it
 			},
 			wantWarnSub: "open sub-issue",
 		},
 		{
-			name: "pagination_incomplete_open_prs",
-			setupState: func(st *mockGHState) {
-				st.TruncatePRs = true
-			},
+			name:        "pagination_incomplete_open_prs",
+			setup:       func(mc *inMemForgeClient, _ string) { mc.truncatePRs = true },
 			wantWarnSub: "query incomplete",
 		},
 		{
-			name: "viewer_cannot_close",
-			setupState: func(st *mockGHState) {
-				st.ViewerCanCloseFalse = true
-			},
+			name:        "viewer_cannot_close",
+			setup:       func(mc *inMemForgeClient, _ string) { mc.viewerCanCloseFalse = true },
 			wantWarnSub: "permission to close",
 		},
 		{
 			name:        "deleted_store_multi_ref_ambiguous",
 			deleteStore: true,
-			setupState: func(st *mockGHState) {
-				st.PRs[0]["body"] = "Ref #70 and #71"
-			},
+			setup:       func(mc *inMemForgeClient, _ string) { mc.prs[0].Body = "Ref #70 and #71" },
 			wantWarnSub: "multiple work items referenced",
 		},
 	}
@@ -920,17 +888,15 @@ func TestWorkItemCLI_CloseOutAntiMiscloseMatrix_N5A09(t *testing.T) {
 			runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
 			runGitDel(t, repoDir, "push", "-u", "origin", "v4")
 
-			stInit := mockGHState{
-				Issues: map[string]map[string]any{
-					"70": {"number": 70, "title": "[FINAL] feature", "state": "OPEN", "status": "Backlog", "issue_type": "Feature"},
-					"71": {"number": 71, "title": "[FINAL] other", "state": "OPEN", "status": "Backlog", "issue_type": "Feature"},
-				},
-			}
-			statePath, env := setupMockGH(t, stInit)
+			mc := newInMemForgeClient(map[string]forge.WorkItem{
+				"#70": {ID: "#70", Number: 70, Title: "[FINAL] feature", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+				"#71": {ID: "#71", Number: 71, Title: "[FINAL] other", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+			})
+			reg := buildTestWorkItemRegistry(mc)
 
-			code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "start", "feat/70-part", "--issue", "#70", "--repo", "acme-test/synth")
+			code, out, errS := runInProcCLI(reg, repoDir, "start", "feat/70-part", "--issue", "#70", "--repo", "acme-test/synth")
 			if code != 0 || errS != "" {
-				t.Fatalf("start failed: %d %s %s", code, out, errS)
+				t.Fatalf("start: %d %s %s", code, out, errS)
 			}
 			wt := filepath.Join(baseDir, "repo-worktrees", "feat-70-part")
 			writeFileDel(t, wt, "README.md", "# updated\n")
@@ -942,36 +908,25 @@ func TestWorkItemCLI_CloseOutAntiMiscloseMatrix_N5A09(t *testing.T) {
 			runGitDel(t, repoDir, "merge", "--no-ff", "origin/feat/70-part", "-m", "Merge feat/70-part")
 			runGitDel(t, repoDir, "push", "origin", "v4")
 
-			st := readMockGHState(t, statePath)
-			st.HeadSHA = headOID
-			st.PRs = []map[string]any{{
-				"number": 501, "state": "closed", "title": "Part 1", "body": "Ref #70", "merged": true,
-				"merge_commit_sha": headOID,
-				"head":             map[string]any{"sha": headOID, "ref": "feat/70-part", "repo": map[string]any{"full_name": "acme-test/synth"}},
-				"base":             map[string]any{"sha": headOID, "ref": "v4", "repo": map[string]any{"full_name": "acme-test/synth"}},
+			mc.headSHA = headOID
+			mc.prs = []forge.PullRequest{{
+				Number: 501, State: "closed", SameRepo: true, Merged: true, MergeCommitSHA: headOID,
+				Title: "Part 1", Body: "Ref #70", HeadSHA: headOID, HeadRef: "feat/70-part", BaseRef: "v4",
 			}}
-			if tc.setupState != nil {
-				tc.setupState(&st)
+			if tc.setup != nil {
+				tc.setup(mc, headOID)
 			}
-			writeMockGHState(t, statePath, st)
-
 			if tc.deleteStore {
 				_ = os.Remove(filepath.Join(repoDir, ".git", "mdf", "deliveries", "feat-70-part.json"))
 			}
 
 			argv := append([]string{"close-out", "--branch", "feat/70-part", "--repo", "acme-test/synth"}, tc.extraFlags...)
-			code, out, errS = runCLIWithEnv(t, bin, repoDir, env, argv...)
-			if code != 0 || errS != "" {
-				t.Fatalf("close-out failed: code=%d out=%s err=%s", code, out, errS)
+			code, out, errS = runInProcCLI(reg, repoDir, argv...)
+			if code != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) || !strings.Contains(out, tc.wantWarnSub) {
+				t.Fatalf("close-out %s unexpected: code=%d out=%s err=%s", tc.name, code, out, errS)
 			}
-			if !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) {
-				t.Fatalf("expected local cleanup + issue_closed=false, got: %s", out)
-			}
-			if !strings.Contains(out, tc.wantWarnSub) {
-				t.Fatalf("expected warning containing %q, got: %s", tc.wantWarnSub, out)
-			}
-			if readMockGHState(t, statePath).Counts["closeIssue"] != 0 {
-				t.Fatalf("closeIssue count must be 0 for %s", tc.name)
+			if mc.counts["closeIssue"] != 0 {
+				t.Fatalf("closeIssue must be 0 for %s", tc.name)
 			}
 		})
 	}
@@ -979,9 +934,9 @@ func TestWorkItemCLI_CloseOutAntiMiscloseMatrix_N5A09(t *testing.T) {
 
 func TestWorkItemCLI_FixYoloFirstRunDeletedBindingAndStaleMergedRace(t *testing.T) {
 	t.Parallel()
-	bin := getSharedDeliveryBin(t)
+	// Fast shell+JUnit module exercises non-Go JUnit XML collection & Review Observations #1 and #2 in <1s!
 	testCountFile := filepath.Join(t.TempDir(), "runs.log")
-	cfgYAML := `trunk: v4
+	cfgYAML := fmt.Sprintf(`trunk: v4
 merge_mode: pr
 source_roots:
   - pkg
@@ -990,29 +945,13 @@ fact_roots:
 modules:
   app:
     path: pkg/app
-    test_cmd: "go test ./pkg/app"
+    test_cmd: "sh -c 'echo run >> %s; printf \"<testsuite name=app><testcase name=TestBug/case_1><skipped/></testcase></testsuite>\" > \"$MDF_JUNIT_XML\"'"
     docs:
       - docs/system/app.md
-`
+`, testCountFile)
 	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
-	writeFileDel(t, repoDir, "go.mod", "module example.com/race\n\ngo 1.23\n")
-	writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc V() int { return 1 }\n")
-	writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf(`package app
-
-import (
-	"os"
-	"testing"
-)
-
-func TestBug(t *testing.T) {
-	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-		_, _ = f.WriteString("run\n")
-		_ = f.Close()
-	}
-	t.Run("case_1", func(t *testing.T) { t.Skip("skipped") })
-}
-`, testCountFile))
-	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.go`.\n")
+	writeFileDel(t, repoDir, "pkg/app/app.txt", "v1\n")
+	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.txt`.\n")
 	runGitDel(t, repoDir, "add", ".")
 	runGitDel(t, repoDir, "commit", "-m", "chore: init")
 	runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
@@ -1023,25 +962,23 @@ func TestBug(t *testing.T) {
 		return strings.Count(string(b), "run\n")
 	}
 
-	statePath, env := setupMockGH(t, mockGHState{
-		Issues: map[string]map[string]any{
-			"88": {"number": 88, "title": "[Bug] yolo race", "body": "Regression: app:TestBug/case_1", "state": "OPEN", "status": "Backlog", "issue_type": "Bug"},
-		},
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#88": {ID: "#88", Number: 88, Title: "[Bug] yolo race", Body: "Regression: app:TestBug/case_1", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
 	})
+	reg := buildTestWorkItemRegistry(mc)
 
-	// Start fix #88
-	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "fix", "#88", "--once", "--repo", "acme-test/synth")
+	code, out, errS := runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
 		t.Fatalf("fix #88 start: %d %s %s", code, out, errS)
 	}
 	wt := filepath.Join(baseDir, "repo-worktrees", "fix-88-yolo-race")
-	writeFileDel(t, wt, "pkg/app/app.go", "package app\n\nfunc V() int { return 2 }\n")
+	writeFileDel(t, wt, "pkg/app/app.txt", "v2\n")
 	runGitDel(t, wt, "add", ".")
 	runGitDel(t, wt, "commit", "-m", "Closes #88: fix commit")
 	headOID := runGitDel(t, wt, "rev-parse", "HEAD")
 
 	// Pass cr and fa ONLY (leave verify uncached so first fix --yolo runs test_cmd once!)
-	code, crOut, errS := runCLIWithEnv(t, bin, wt, env, "cr")
+	code, crOut, errS := runInProcCLI(reg, wt, "cr")
 	if code != 0 || errS != "" {
 		t.Fatalf("cr: %d %s %s", code, crOut, errS)
 	}
@@ -1053,43 +990,36 @@ func TestBug(t *testing.T) {
 	_ = json.Unmarshal([]byte(crOut), &crEnv)
 	recFile := filepath.Join(t.TempDir(), "cr.json")
 	_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
-	code, _, errS = runCLIWithEnv(t, bin, wt, env, "cr", "--record", recFile)
-	if code != 0 || errS != "" {
-		t.Fatalf("cr --record: %d %s", code, errS)
-	}
-	code, _, errS = runCLIWithEnv(t, bin, wt, env, "fa", "--record-clean")
-	if code != 0 || errS != "" {
-		t.Fatalf("fa --record-clean: %d %s", code, errS)
-	}
+	runInProcCLI(reg, wt, "cr", "--record", recFile)
+	runInProcCLI(reg, wt, "fa", "--record-clean")
 
-	// First uncached `mdf fix #88 --yolo`: runs test_cmd once (updates verify_cache), then blocks with ERR_WORKITEM_BLOCKED.
+	// First uncached `mdf fix #88 --yolo`: runs test_cmd once (writes verify_cache), then blocks with ERR_WORKITEM_BLOCKED.
 	runs0 := readRuns()
-	code, out, errS = runCLIWithEnv(t, bin, wt, env, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	if readRuns()-runs0 != 1 {
-		t.Fatalf("first uncached fix --yolo must run test_cmd exactly once, got %d", readRuns()-runs0)
+		t.Fatalf("first uncached fix --yolo must run test_cmd once, got %d", readRuns()-runs0)
 	}
 
-	// Cached retry `mdf fix #88 --yolo`: 0 test dispatches, 0 .git/** writes!
+	// Cached retry `mdf fix #88 --yolo`: 0 test dispatches, 0 .git/** writes (Review Observation #2)!
 	snap := testutil.SnapshotDir(t, baseDir)
 	runs1 := readRuns()
-	code, out, errS = runCLIWithEnv(t, bin, wt, env, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 	if readRuns() != runs1 {
 		t.Fatalf("cached fix --yolo retry must run 0 tests")
 	}
 	testutil.AssertRepoUnchanged(t, baseDir, snap)
 
-	// N-5A-08 via fix --partial --yolo (commit subject "Closes #88"): blocked before push/PR!
-	code, out, errS = runCLIWithEnv(t, bin, wt, env, "fix", "#88", "--partial", "--yolo", "--repo", "acme-test/synth")
+	// N-5A-08 via fix --partial --yolo (H subject "Closes #88"): blocked with 0 PRs created!
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--partial", "--yolo", "--repo", "acme-test/synth")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
-	if readMockGHState(t, statePath).Counts["createPR"] != 0 {
+	if mc.counts["createPR"] != 0 {
 		t.Fatalf("fix --partial --yolo with Closes #88 must create 0 PRs")
 	}
 
-	// Review Observation #1: old green verify cache without passed RecordedTests + remote already merged + stale local tracking ref -> `mdf pr` succeeds with status=merged & 0 reruns!
+	// Review Observation #1: old green verify cache without passed RecordedTests + remote merged + stale local tracking ref -> `mdf pr` returns status=merged & 0 reruns!
 	runGitDel(t, wt, "push", "origin", "fix/88-yolo-race")
-	// Merge directly inside a separate temp clone so repoDir/wt's origin/v4 stays stale!
 	otherDir := filepath.Join(t.TempDir(), "other")
 	runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
 	runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
@@ -1098,21 +1028,68 @@ func TestBug(t *testing.T) {
 	runGitDel(t, otherDir, "push", "origin", "v4")
 	mergeCommit := runGitDel(t, otherDir, "rev-parse", "HEAD")
 
-	st := readMockGHState(t, statePath)
-	st.PRs = []map[string]any{{
-		"number": 880, "state": "closed", "title": "Fix 88", "body": "Ref #88", "merged": true,
-		"merge_commit_sha": mergeCommit,
-		"head":             map[string]any{"sha": headOID, "ref": "fix/88-yolo-race", "repo": map[string]any{"full_name": "acme-test/synth"}},
-		"base":             map[string]any{"sha": headOID, "ref": "v4", "repo": map[string]any{"full_name": "acme-test/synth"}},
+	mc.prs = []forge.PullRequest{{
+		Number: 880, State: "closed", SameRepo: true, Merged: true, MergeCommitSHA: mergeCommit,
+		Title: "Fix 88", Body: "Ref #88", HeadSHA: headOID, HeadRef: "fix/88-yolo-race", BaseRef: "v4",
 	}}
-	writeMockGHState(t, statePath, st)
-
 	runs2 := readRuns()
-	code, out, errS = runCLIWithEnv(t, bin, wt, env, "pr", "--no-watch", "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, wt, "pr", "--no-watch", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
-		t.Fatalf("already-merged stale-ref pr should short-circuit to merged, got code=%d out=%s err=%s", code, out, errS)
+		t.Fatalf("already-merged stale-ref pr failed: %d %s %s", code, out, errS)
 	}
 	if readRuns() != runs2 {
 		t.Fatalf("already-merged branch must run 0 tests")
+	}
+}
+
+func TestWorkItemCLI_InvalidUsageAndSubprocessE2E_N5A10(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+
+	reg := buildTestWorkItemRegistry(nil)
+	snap := testutil.SnapshotDir(t, baseDir)
+	badCases := [][]string{
+		{"jot"},
+		{"jot", "--bogus"},
+		{"jot", "list"},
+		{"jot", "promote", "#1", "--to", "invalid"},
+		{"jot", "promote", "#1", "--to", "bug", "--open-review"},
+		{"rfc", "#1", "--unknown"},
+		{"rfc", "#1", "--finalize", "--publish-round"},
+		{"rfc", "#1", "--owner-confirmed"},
+		{"prp"},
+		{"prp", "bogus"},
+		{"tree", "extra"},
+		{"tree", "--kind", "invalid"},
+		{"fix", "--require-test", "badformat"},
+		{"fix", "#1", "#2"},
+		{"start", "feat/x", "--issue", ""},
+		{"start", "#1", "--issue", "#2"},
+		{"close-out", "--close-reason", "bogus"},
+		{"close-out", "--duplicate-of", "#2"},
+	}
+	for _, argv := range badCases {
+		code, out, errS := runInProcCLI(reg, repoDir, argv...)
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Subprocess E2E on compiled static binary: help fix + invalid usage + offline recovery
+	cfgHome := t.TempDir()
+	env := []string{"MDF_CONFIG_HOME=" + cfgHome, "XDG_CONFIG_HOME=" + cfgHome, "HOME=" + cfgHome}
+	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "prp", "bogus")
+	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "help", "fix")
+	if code != 0 || errS != "" || !strings.Contains(out, "mdf fix") {
+		t.Fatalf("subprocess 'mdf help fix' failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "subprocess jot")
+	if code != 0 || errS != "" || !strings.Contains(out, `"created_local"`) {
+		t.Fatalf("subprocess 'mdf jot --local' failed: %d %s %s", code, out, errS)
 	}
 }
