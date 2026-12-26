@@ -405,7 +405,7 @@ func evaluateHeadGates(
 	}
 
 	// Resolve strict H config (corrupted H config returns ERR_CONFIG_INVALID).
-	headCfg, baseCfg, _, _, err := fact.ResolveConfigs(in.Probe, in.EffectiveConfig.Repo, fact.CandidateHead, loader)
+	headCfg, baseCfg, baseValid, _, err := fact.ResolveConfigs(in.Probe, in.EffectiveConfig.Repo, fact.CandidateHead, loader)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -488,15 +488,20 @@ func evaluateHeadGates(
 	if err := loader.Prefetch(fact.CandidateHead); err != nil {
 		return Plan{}, err
 	}
+	var baseCfgPtr *config.RepoConfig
+	if baseValid {
+		baseCfgPtr = &baseCfg
+	}
 	t0 := time.Now()
 	chkRep, chkErr := check.Run(check.Input{
-		Mode:       check.ModeBranch,
-		Config:     headCfg,
-		BaseConfig: &baseCfg,
-		BaseTree:   in.Probe.B,
-		TargetTree: in.Probe.H,
-		CheckScope: in.Projection.Head.Check,
-		ReadBlob:   loader.HeadReader(),
+		Mode:         check.ModeBranch,
+		Config:       headCfg,
+		BaseConfig:   baseCfgPtr,
+		BaseTree:     in.Probe.B,
+		TargetTree:   in.Probe.H,
+		CheckScope:   in.Projection.Head.Check,
+		ReadBlob:     loader.HeadReader(),
+		ReadBaseBlob: loader.BaseReader(),
 	})
 	elapsedMs := time.Since(t0).Milliseconds()
 	plan.FinalCheckMs = elapsedMs

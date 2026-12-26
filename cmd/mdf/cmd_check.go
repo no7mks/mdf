@@ -9,6 +9,7 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
@@ -142,14 +143,24 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 		}
 	}
 
+	var baseReader factindex.BlobReader
+	if mode == check.ModeBranch && !proj.Worktree.Check.EmptyScope && hasModifiedMarkdown(probeRes.B, probeRes.W) {
+		loader := fact.NewBlobLoader(repo.Root, probeRes, nil)
+		if err := loader.Prefetch(fact.CandidateWorktree); err != nil {
+			return err
+		}
+		baseReader = loader.BaseReader()
+	}
+
 	report, err := check.Run(check.Input{
-		Mode:       mode,
-		Config:     eff.Repo,
-		BaseConfig: baseCfgPtr,
-		BaseTree:   probeRes.B,
-		TargetTree: probeRes.W,
-		CheckScope: proj.Worktree.Check,
-		ReadBlob:   factindex.FSBlobReader(repo.Root, probeRes.W),
+		Mode:         mode,
+		Config:       eff.Repo,
+		BaseConfig:   baseCfgPtr,
+		BaseTree:     probeRes.B,
+		TargetTree:   probeRes.W,
+		CheckScope:   proj.Worktree.Check,
+		ReadBlob:     factindex.FSBlobReader(repo.Root, probeRes.W),
+		ReadBaseBlob: baseReader,
 	})
 	if err != nil {
 		return err
@@ -166,4 +177,16 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
 	}
 	return nil
+}
+
+func hasModifiedMarkdown(baseTree, targetTree gitprobe.TreeView) bool {
+	for _, d := range gitprobe.DiffTree(baseTree, targetTree) {
+		if d.FromExist && d.ToExist &&
+			d.From.OID != d.To.OID &&
+			factindex.IsRegularMode(d.From.Mode) && factindex.IsRegularMode(d.To.Mode) &&
+			strings.HasSuffix(d.Path, ".md") {
+			return true
+		}
+	}
+	return false
 }

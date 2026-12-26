@@ -636,3 +636,226 @@ func TestGitDistSourceAndIgnoredArtifactsPaired(t *testing.T) {
 		t.Fatalf("recovery check expected non-empty pass, got err=%v data=%+v", err, recEnv.Data)
 	}
 }
+
+func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
+	isolateUserConfig(t)
+
+	newInProc := func(repo string) func(args ...string) (int, string, string) {
+		return func(args ...string) (int, string, string) {
+			var out, errBuf bytes.Buffer
+			ctx := &Context{Stdout: &out, Stderr: &errBuf, WorkDir: repo, Registry: defaultRegistry}
+			cmd, ok := defaultRegistry.Lookup(args[0])
+			if !ok {
+				t.Fatalf("unknown command %q", args[0])
+			}
+			if err := cmd.Run(ctx, args[1:]); err != nil {
+				return writeError(&errBuf, err), out.String(), errBuf.String()
+			}
+			return 0, out.String(), errBuf.String()
+		}
+	}
+
+	writeFile := func(repo, rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseCfg := "trunk: v4\nmerge_mode: local\nsource_roots: [pkg]\nfact_roots: [docs/system]\nmodules:\n" +
+		"  a:\n    path: pkg/a\n    test_cmd: \"true\"\n" +
+		"  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
+
+	seedRepo := func(cfg, readme string, extra map[string]string) string {
+		repo := testutil.InitTempGitRepo(t)
+		runGitStatusTest(t, repo, "branch", "-M", "v4")
+		writeFile(repo, ".mdf/config.yaml", cfg)
+		writeFile(repo, "pkg/a/f.go", "package a\n")
+		writeFile(repo, "pkg/b/f.go", "package b\n")
+		writeFile(repo, "docs/system/a.md", "# a\n")
+		writeFile(repo, "docs/system/b.md", "# b\n")
+		writeFile(repo, "other/z.md", "# Other\n\n[track](../pkg/a/f.go)\n")
+		writeFile(repo, "docs/guide.md", "# Old\n")
+		writeFile(repo, "README.md", readme)
+		for k, v := range extra {
+			writeFile(repo, k, v)
+		}
+		runGitStatusTest(t, repo, "add", ".")
+		runGitStatusTest(t, repo, "commit", "-m", "chore: seed")
+		runGitStatusTest(t, repo, "checkout", "-b", "feat/impact")
+		return repo
+	}
+
+	// Item 23: fact_roots change losing module doc association across W, H, fa --record-clean, merge --dry-run,
+	// with historical undocumented_module isolation and paired recovery.
+	t.Run("item23_fact_roots_loss_wh_and_recovery", func(t *testing.T) {
+		cfgWithHist := baseCfg + "  legacy:\n    path: pkg/legacy\n    test_cmd: \"true\"\n"
+		repo := seedRepo(cfgWithHist, "[t](docs/guide.md#old)\n", map[string]string{"pkg/legacy/f.go": "package legacy\n"})
+		run := newInProc(repo)
+
+		// Uncommitted W edit.
+		writeFile(repo, ".mdf/config.yaml", strings.ReplaceAll(cfgWithHist, "docs/system", "other"))
+		snapW := testutil.SnapshotDir(t, repo)
+		rc, out, errStr := run("check")
+		testutil.AssertExitErrCode(t, rc, out, errStr, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errStr, "[undocumented_module] pkg/a:0:") || !strings.Contains(errStr, "[undocumented_module] pkg/b:0:") || strings.Contains(errStr, "pkg/legacy") {
+			t.Fatalf("W check mismatch: %s", errStr)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapW)
+
+		// Commit to H and complete verify/cr; fa --record-clean must also fail check with zero writes.
+		runGitStatusTest(t, repo, "add", ".mdf/config.yaml")
+		runGitStatusTest(t, repo, "commit", "-m", "chore: change fact_roots")
+		if rc, _, errStr := run("verify"); rc != 0 || errStr != "" {
+			t.Fatalf("verify failed: rc=%d err=%s", rc, errStr)
+		}
+		rcCR, outCR, errCR := run("cr")
+		if rcCR != 0 || errCR != "" {
+			t.Fatalf("cr failed: rc=%d err=%s", rcCR, errCR)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(outCR), &crEnv); err != nil || crEnv.Data.CodeDigest == "" {
+			t.Fatalf("parse cr digest failed: err=%v out=%s", err, outCR)
+		}
+		recPath := filepath.Join(t.TempDir(), "rec.json")
+		if err := os.WriteFile(recPath, []byte(`{"code_digest":"`+crEnv.Data.CodeDigest+`","findings":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if rc, _, errStr := run("cr", "--record", recPath); rc != 0 || errStr != "" {
+			t.Fatalf("cr --record failed: rc=%d err=%s", rc, errStr)
+		}
+
+		snapFA := testutil.SnapshotDir(t, repo)
+		rcFA, outFA, errFA := run("fa", "--record-clean")
+		testutil.AssertExitErrCode(t, rcFA, outFA, errFA, 1, errcode.ErrCheckFailed)
+		testutil.AssertRepoUnchanged(t, repo, snapFA)
+
+		// Satisfy StageFact via !sudo so merge --dry-run directly executes H final check.
+		if rc, _, errStr := run("next", "--sudo", "test-h-final-check"); rc != 0 || errStr != "" {
+			t.Fatalf("next --sudo failed: rc=%d err=%s", rc, errStr)
+		}
+		snapDry := testutil.SnapshotDir(t, repo)
+		rcM, outM, errM := run("merge", "--dry-run")
+		testutil.AssertExitErrCode(t, rcM, outM, errM, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errM, "[undocumented_module] pkg/a:0:") || !strings.Contains(errM, "[undocumented_module] pkg/b:0:") || strings.Contains(errM, "pkg/legacy") {
+			t.Fatalf("merge --dry-run H final check mismatch: %s", errM)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapDry)
+
+		// W-only revert passes W check while H merge --dry-run still fails (W/H isolation).
+		writeFile(repo, ".mdf/config.yaml", cfgWithHist)
+		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
+			t.Fatalf("W-reverted check should pass, got rc=%d err=%s", rc, errStr)
+		}
+		rcM2, outM2, errM2 := run("merge", "--dry-run")
+		testutil.AssertExitErrCode(t, rcM2, outM2, errM2, 1, errcode.ErrCheckFailed)
+
+		// Committed recovery with explicit docs/docs:none -> check & merge --dry-run recover cleanly.
+		fixedCfg := "trunk: v4\nmerge_mode: local\nsource_roots: [pkg]\nfact_roots: [other]\nmodules:\n" +
+			"  a:\n    path: pkg/a\n    docs: [other/z.md]\n    test_cmd: \"true\"\n" +
+			"  b:\n    path: pkg/b\n    docs: none\n    test_cmd: \"true\"\n" +
+			"  legacy:\n    path: pkg/legacy\n    test_cmd: \"true\"\n"
+		writeFile(repo, ".mdf/config.yaml", fixedCfg)
+		runGitStatusTest(t, repo, "add", ".mdf/config.yaml")
+		runGitStatusTest(t, repo, "commit", "-m", "fix: restore module docs")
+		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
+			t.Fatalf("recovered branch check failed: rc=%d err=%s", rc, errStr)
+		}
+		if rc, _, errStr := run("verify"); rc != 0 || errStr != "" {
+			t.Fatalf("recovered verify failed: rc=%d err=%s", rc, errStr)
+		}
+		_, outCR2, _ := run("cr")
+		if err := json.Unmarshal([]byte(outCR2), &crEnv); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(recPath, []byte(`{"code_digest":"`+crEnv.Data.CodeDigest+`","findings":[]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if rc, _, errStr := run("cr", "--record", recPath); rc != 0 || errStr != "" {
+			t.Fatalf("recovered cr --record failed: rc=%d err=%s", rc, errStr)
+		}
+		if rc, _, errStr := run("fa", "--record-clean"); rc != 0 || errStr != "" {
+			t.Fatalf("recovered fa --record-clean failed: rc=%d err=%s", rc, errStr)
+		}
+		snapRec := testutil.SnapshotDir(t, repo)
+		rcRec, outRec, errRec := run("merge", "--dry-run")
+		if rcRec != 0 || errRec != "" || !strings.Contains(outRec, `"status": "dry_run"`) {
+			t.Fatalf("recovered merge --dry-run failed: rc=%d err=%s out=%s", rcRec, errRec, outRec)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRec)
+	})
+
+	// Item 24: renamed heading breaks unchanged README anchor link while isolating historical dead links,
+	// preserving doc hard isolation and W/H isolation, and recovering in place.
+	t.Run("item24_anchor_breakage_stale_isolation_and_recovery", func(t *testing.T) {
+		repo := seedRepo(baseCfg, "[t](docs/guide.md#old)\n[broken](missing.md)\n[oldbad](docs/guide.md#never)\n", nil)
+		run := newInProc(repo)
+
+		// Uncommitted W edit.
+		writeFile(repo, "docs/guide.md", "# New\n")
+		snapW := testutil.SnapshotDir(t, repo)
+		rcW, outW, errW := run("check")
+		testutil.AssertExitErrCode(t, rcW, outW, errW, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errW, "1 check finding(s)") || !strings.Contains(errW, "[dead_link] README.md:1:") ||
+			strings.Contains(errW, "missing.md") || strings.Contains(errW, "#never") {
+			t.Fatalf("W anchor check mismatch: %s", errW)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapW)
+
+		// Commit to H -> doc hard isolation preserved (verify/cr/fa empty), check & merge --dry-run both reject!
+		runGitStatusTest(t, repo, "add", "docs/guide.md")
+		runGitStatusTest(t, repo, "commit", "-m", "docs: rename heading")
+		for _, isoCmd := range [][]string{{"verify"}, {"cr"}, {"fa"}} {
+			rcI, outI, errI := run(isoCmd...)
+			if rcI != 0 || errI != "" || !strings.Contains(outI, `"empty_scope": true`) {
+				t.Fatalf("doc hard isolation violated on %v: rc=%d err=%s out=%s", isoCmd, rcI, errI, outI)
+			}
+		}
+
+		snapH := testutil.SnapshotDir(t, repo)
+		rcH, outH, errH := run("check")
+		testutil.AssertExitErrCode(t, rcH, outH, errH, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errH, "1 check finding(s)") || !strings.Contains(errH, "[dead_link] README.md:1:") ||
+			strings.Contains(errH, "missing.md") || strings.Contains(errH, "#never") {
+			t.Fatalf("H anchor check mismatch: %s", errH)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapH)
+
+		rcM, outM, errM := run("merge", "--dry-run")
+		testutil.AssertExitErrCode(t, rcM, outM, errM, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errM, "1 finding(s)") || !strings.Contains(errM, "[dead_link] README.md:1:") ||
+			strings.Contains(errM, "missing.md") || strings.Contains(errM, "#never") {
+			t.Fatalf("H merge --dry-run anchor check mismatch: %s", errM)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapH)
+
+		// W-only restore passes W check while H merge --dry-run stays blocked!
+		writeFile(repo, "docs/guide.md", "# Old\n")
+		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
+			t.Fatalf("W-restored check failed: rc=%d err=%s", rc, errStr)
+		}
+		rcM2, outM2, errM2 := run("merge", "--dry-run")
+		testutil.AssertExitErrCode(t, rcM2, outM2, errM2, 1, errcode.ErrCheckFailed)
+
+		// Committed recovery keeping non-empty doc diff -> branch check & merge --dry-run pass even with historical debt!
+		writeFile(repo, "docs/guide.md", "# Old\n\n## Added\n\nProse.\n")
+		runGitStatusTest(t, repo, "add", "docs/guide.md")
+		runGitStatusTest(t, repo, "commit", "-m", "docs: restore heading")
+		snapRec := testutil.SnapshotDir(t, repo)
+		if rc, out, errStr := run("check"); rc != 0 || errStr != "" || !strings.Contains(out, `"empty_scope": false`) {
+			t.Fatalf("recovered branch check failed: rc=%d err=%s out=%s", rc, errStr, out)
+		}
+		if rc, out, errStr := run("merge", "--dry-run"); rc != 0 || errStr != "" || !strings.Contains(out, `"status": "dry_run"`) {
+			t.Fatalf("recovered merge --dry-run failed: rc=%d err=%s out=%s", rc, errStr, out)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRec)
+	})
+}

@@ -59,13 +59,14 @@ type Report struct {
 
 // Input provides native TreeViews and read-only blob access to the check engine.
 type Input struct {
-	Mode       Mode
-	Config     config.RepoConfig
-	BaseConfig *config.RepoConfig
-	BaseTree   gitprobe.TreeView
-	TargetTree gitprobe.TreeView
-	CheckScope scope.CheckScope
-	ReadBlob   factindex.BlobReader
+	Mode         Mode
+	Config       config.RepoConfig
+	BaseConfig   *config.RepoConfig
+	BaseTree     gitprobe.TreeView
+	TargetTree   gitprobe.TreeView
+	CheckScope   scope.CheckScope
+	ReadBlob     factindex.BlobReader
+	ReadBaseBlob factindex.BlobReader
 }
 
 // Run executes deterministic static checks in ModeBranch or ModeFull without invoking git.
@@ -203,7 +204,7 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	_, cfgDeleted := deletedFileSet[".mdf/config.yaml"]
 	cfgTouched := cfgChanged || cfgDeleted
 
-	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, changedSet, deletedPaths, idx)
+	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, in.BaseTree, changedSet, deletedPaths, idx)
 
 	// Direct docs to fully check: changed/added checked Markdown + affected modules' FactDocs.
 	directDocs := make(map[string]struct{})
@@ -224,6 +225,11 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		if err := idx.PopulateDocs(in.ReadBlob, directDocs); err != nil {
 			return Report{}, err
 		}
+	}
+
+	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBaseBlob)
+	if err != nil {
+		return Report{}, err
 	}
 
 	var findings []Finding
@@ -316,14 +322,14 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		})
 	}
 
-	// 5) Deletion reverse-scan across unchanged checked Markdown (FactDocs U OrdinaryCheckDocs),
-	//    strictly reporting ONLY breakages newly caused by B -> TargetTree deletions (zero historical debt).
-	if len(deletedPaths) > 0 {
-		delFindings, err := scanUnchangedDocsForDeletions(idx, directDocs, deletedPaths, deletedFileSet, deletedAncestorDirs, in.TargetTree, in.ReadBlob)
+	// 5) Reverse-scan across unchanged checked Markdown (FactDocs U OrdinaryCheckDocs),
+	//    strictly reporting ONLY breakages newly caused by B -> TargetTree deletions or removed anchors (zero historical debt).
+	if len(deletedPaths) > 0 || len(removedAnchors) > 0 {
+		revFindings, err := scanUnchangedDocsForBranchBreakages(idx, directDocs, deletedPaths, deletedFileSet, deletedAncestorDirs, removedAnchors, in.TargetTree, in.ReadBlob)
 		if err != nil {
 			return Report{}, err
 		}
-		findings = append(findings, delFindings...)
+		findings = append(findings, revFindings...)
 	}
 
 	// 6) Changed/added CHANGELOG.md and changes/**.
@@ -379,12 +385,70 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	})
 }
 
-func scanUnchangedDocsForDeletions(
+func collectRemovedAnchors(
+	changedSet map[string]struct{},
+	directDocs map[string]struct{},
+	baseTree gitprobe.TreeView,
+	targetTree gitprobe.TreeView,
+	idx *factindex.Index,
+	readBaseBlob factindex.BlobReader,
+) (map[string]map[string]struct{}, error) {
+	if readBaseBlob == nil {
+		return nil, nil
+	}
+	var modDocs []string
+	for p := range changedSet {
+		if !strings.HasSuffix(p, ".md") {
+			continue
+		}
+		if _, ok := directDocs[p]; !ok {
+			continue
+		}
+		bEntry, bOK := baseTree.Get(p)
+		if !bOK || !factindex.IsRegularMode(bEntry.Mode) {
+			continue
+		}
+		tEntry, tOK := targetTree.Get(p)
+		if !tOK || bEntry.OID == tEntry.OID {
+			continue
+		}
+		modDocs = append(modDocs, p)
+	}
+	if len(modDocs) == 0 {
+		return nil, nil
+	}
+	sort.Strings(modDocs)
+
+	var removed map[string]map[string]struct{}
+	for _, p := range modDocs {
+		baseData, err := readBaseBlob(p)
+		if err != nil {
+			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read base markdown %q", p), err)
+		}
+		basePM := factindex.ParseMarkdown(p, baseData)
+		curAnchors := idx.ParsedDocs[p].Anchors
+		for anchor := range basePM.Anchors {
+			if _, stillExists := curAnchors[anchor]; !stillExists {
+				if removed == nil {
+					removed = make(map[string]map[string]struct{})
+				}
+				if removed[p] == nil {
+					removed[p] = make(map[string]struct{})
+				}
+				removed[p][anchor] = struct{}{}
+			}
+		}
+	}
+	return removed, nil
+}
+
+func scanUnchangedDocsForBranchBreakages(
 	idx *factindex.Index,
 	directDocs map[string]struct{},
 	deletedPaths []string,
 	deletedFileSet map[string]struct{},
 	deletedAncestorDirs map[string]struct{},
+	removedAnchors map[string]map[string]struct{},
 	targetTree gitprobe.TreeView,
 	readBlob factindex.BlobReader,
 ) ([]Finding, error) {
@@ -441,7 +505,7 @@ func scanUnchangedDocsForDeletions(
 				pm := factindex.ParseMarkdown(docPath, data)
 				var local []Finding
 
-				// 1) Links newly broken by deleted files or emptied directories (zero historical leaks).
+				// 1) Links newly broken by deleted files, emptied directories, or removed heading anchors (zero historical leaks).
 				for _, link := range pm.Links {
 					if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
 						continue
@@ -453,6 +517,18 @@ func scanUnchangedDocsForDeletions(
 					_, fileSurvives := targetTree.Get(target)
 					_, dirSurvives := idx.DirSet[target]
 					if fileSurvives || dirSurvives {
+						if fileSurvives && link.Anchor != "" {
+							if rem := removedAnchors[target]; rem != nil {
+								if _, wasRemoved := rem[link.Anchor]; wasRemoved {
+									local = append(local, Finding{
+										Rule:    RuleDeadLink,
+										Path:    docPath,
+										Line:    link.Line,
+										Message: fmt.Sprintf("broken link %q: heading anchor #%s not found in %s", link.RawDest, link.Anchor, target),
+									})
+								}
+							}
+						}
 						continue
 					}
 					if _, wasDeletedFile := deletedFileSet[target]; wasDeletedFile {
@@ -473,7 +549,7 @@ func scanUnchangedDocsForDeletions(
 				}
 
 				// 2) Tracks newly emptied by deletions (covers both unchanged FactDocs & OrdinaryCheckDocs with explicit tracks).
-				if pm.FrontmatterErr == "" && pm.HasTracks {
+				if len(deletedPaths) > 0 && pm.FrontmatterErr == "" && pm.HasTracks {
 					for _, pat := range pm.Tracks {
 						hitDeleted, mErr := factindex.MatchAnyPath(pat, deletedPaths)
 						if mErr != nil || !hitDeleted {
@@ -509,6 +585,7 @@ func computeAffectedModules(
 	cfg config.RepoConfig,
 	baseCfg *config.RepoConfig,
 	cfgTouched bool,
+	baseTree gitprobe.TreeView,
 	changedSet map[string]struct{},
 	deletedPaths []string,
 	idx *factindex.Index,
@@ -523,6 +600,14 @@ func computeAffectedModules(
 			for name, curMod := range cfg.Modules {
 				if baseMod, ok := baseCfg.Modules[name]; !ok || !reflect.DeepEqual(baseMod, curMod) {
 					affected[name] = struct{}{}
+				}
+			}
+			if configFactDocMappingChanged(cfg, *baseCfg) {
+				baseIdx := factindex.BuildTreeOnly(*baseCfg, baseTree)
+				for name := range cfg.Modules {
+					if len(baseIdx.ModuleFactDocs[name]) > 0 && len(idx.ModuleFactDocs[name]) == 0 {
+						affected[name] = struct{}{}
+					}
 				}
 			}
 		}
@@ -554,6 +639,21 @@ func computeAffectedModules(
 		checkPath(p)
 	}
 	return affected
+}
+
+func configFactDocMappingChanged(cur, base config.RepoConfig) bool {
+	return !reflect.DeepEqual(effectiveFactRoots(cur), effectiveFactRoots(base)) ||
+		!reflect.DeepEqual(cur.DisposableIgnored, base.DisposableIgnored) ||
+		!reflect.DeepEqual(cur.Contracts, base.Contracts) ||
+		!reflect.DeepEqual(cur.ReviewRules, base.ReviewRules) ||
+		!reflect.DeepEqual(cur.SourceRoots, base.SourceRoots)
+}
+
+func effectiveFactRoots(cfg config.RepoConfig) []string {
+	if len(cfg.FactRoots) == 0 && !cfg.Present {
+		return config.DefaultFactRoots
+	}
+	return cfg.FactRoots
 }
 
 func configOwnershipChanged(cur config.RepoConfig, base *config.RepoConfig) bool {
