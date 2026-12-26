@@ -769,6 +769,177 @@ func TestGitP3GitHubFlowLocalJotsAndSupportBranchProtection(t *testing.T) {
 	}
 }
 
+// --- B-1: Diverged support/* uses current line working tree only, excludes future trunk/develop/planning, preserves support hotfix, idempotent rerun, protects mainline items ---
+
+func TestGitB1SupportBranchDivergedExcludesFutureTrunkDevelopAndPreservesHotfix(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "master")
+
+	writeFile(t, repo, "pkg/app/app.go", "package app\nfunc Run() {}\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+workflow:
+  model: gitflow
+  trunk: master
+closeout:
+  mode: pr
+versioning:
+  latest_release: "v1.0.0"
+implementation_roots:
+  - "pkg/**"
+`)
+	writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "pkg/app/**"
+    smoke:
+      command: "echo ok"
+`)
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# legacy v3\n")
+	writeFile(t, repo, "docs/JOTS.md", "# Jots\n\n<!-- jot: jot-MAIN -->\n## Mainline Shared Jot\nPresent at v1.0.0.\n<!-- /jot -->\n")
+	writeFile(t, repo, "docs/bugs/bug-main.md", "---\nid: bug-main\ntype: bug\nstatus: open\n---\n\n# Mainline Bug At v1\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: v1.0.0 release base")
+	runGit(t, repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+	v1TagOID := runGit(t, repo, "rev-parse", "v1.0.0")
+
+	// Advance master AFTER v1.0.0 with future trunk-only change & proposal.
+	writeFile(t, repo, "changes/unreleased/post-v1/CHANGE.md", "---\nrelease_notes:\n  Added:\n    - \"Future master feature after v1\"\n---\n\n# Post v1\n")
+	writeFile(t, repo, "docs/proposals/prp-future-trunk.md", "---\nid: prp-future-trunk\ntype: proposal\nstatus: ready\n---\n\n# Future Trunk Proposal\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: post-v1 master work")
+
+	// Create develop AFTER v1.0.0 with future develop-only change & in-flight proposal.
+	runGit(t, repo, "checkout", "-b", "develop", "master")
+	writeFile(t, repo, "changes/unreleased/dev-future/CHANGE.md", "---\nrelease_notes:\n  Added:\n    - \"Future develop work\"\n---\n\n# Dev Future\n")
+	writeFile(t, repo, "docs/proposals/prp-future-dev.md", "---\nid: prp-future-dev\ntype: proposal\nstatus: implemented\n---\n\n# Future Develop Proposal\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: future develop work")
+
+	// Create planning AFTER v1.0.0 with future planning-only proposal.
+	runGit(t, repo, "checkout", "-b", "planning", "master")
+	writeFile(t, repo, "docs/proposals/prp-future-plan.md", "---\nid: prp-future-plan\ntype: proposal\nstatus: draft\n---\n\n# Future Planning Proposal\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "docs: future planning work")
+
+	// Branch support/1.0 from historical tag v1.0.0 and add support-only hotfix CHANGE.md & bug.
+	runGit(t, repo, "checkout", "-b", "support/1.0", "v1.0.0")
+	writeFile(t, repo, "changes/unreleased/sup-hotfix/CHANGE.md", "---\nrelease_notes:\n  Fixed:\n    - \"Fixed 1.0 crash\"\n---\n\n# Support 1.0 Hotfix\n")
+	writeFile(t, repo, "docs/bugs/bug-sup-hotfix.md", "---\nid: bug-sup-hotfix\ntype: bug\nstatus: open\n---\n\n# Support 1.0 Hotfix Bug\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "fix: support 1.0 hotfix")
+
+	// Pre-populate mainline work items on mock remote Forge.
+	repoInfo, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoID := workitem.RepoID("synth/support-b1", repoInfo.CommonDir)
+	mock := newMockWorkItemClient()
+	mock.items["#101"] = forge.WorkItem{
+		ID:        "#101",
+		Title:     "[Jot] Mainline Evolved Jot Title",
+		Body:      "Mainline evolved body\n\n" + formatProvenance(repoID, "jot", "jot-MAIN", "docs/JOTS.md"),
+		State:     "open",
+		Kind:      forge.KindJot,
+		Status:    forge.StatusDraft,
+		SyncState: forge.SyncSynced,
+	}
+	mock.items["#102"] = forge.WorkItem{
+		ID:        "#102",
+		Title:     "[Bug] Mainline Evolved Bug Title",
+		Body:      "Mainline evolved bug body\n\n" + formatProvenance(repoID, "bug", "bug-main", "docs/bugs/bug-main.md"),
+		State:     "open",
+		Kind:      forge.KindBug,
+		Status:    forge.StatusInProgress,
+		SyncState: forge.SyncSynced,
+	}
+
+	// 1) Preview on support/1.0 must include sup-hotfix.md, exclude post-v1.md/dev-future.md, and exclude future items.
+	snap0 := testutil.SnapshotDir(t, repo)
+	planRes, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		RepoSlug: "synth/support-b1",
+		Client:   mock,
+	})
+	if err != nil {
+		t.Fatalf("support/1.0 preview failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap0)
+	plannedJoined := strings.Join(planRes.PlannedFiles, "\n")
+	if !strings.Contains(plannedJoined, "changes/unreleased/sup-hotfix.md") {
+		t.Fatalf("support/1.0 preview missing sup-hotfix.md; planned=%v", planRes.PlannedFiles)
+	}
+	if strings.Contains(plannedJoined, "post-v1.md") || strings.Contains(plannedJoined, "dev-future.md") {
+		t.Fatalf("support/1.0 preview leaked future trunk/develop fragment; planned=%v", planRes.PlannedFiles)
+	}
+	if len(planRes.DevelopInFlight) != 0 || len(planRes.PlanningOnly) != 0 {
+		t.Fatalf("support/1.0 preview must exclude future develop/planning; dev=%+v plan=%+v", planRes.DevelopInFlight, planRes.PlanningOnly)
+	}
+
+	// 2) Apply run 1 on support/1.0.
+	res1, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		RepoSlug: "synth/support-b1",
+		Client:   mock,
+	})
+	if err != nil {
+		t.Fatalf("support/1.0 apply 1 failed: %v", err)
+	}
+	if !res1.Applied || !res1.CheckFullReady {
+		t.Fatalf("unexpected support/1.0 apply 1 result: %+v", res1)
+	}
+	if got := readFileStr(t, repo, "changes/unreleased/sup-hotfix.md"); !strings.Contains(got, "Fixed 1.0 crash") {
+		t.Fatalf("unexpected sup-hotfix.md content:\n%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "changes", "unreleased", "post-v1.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("future master post-v1.md must NOT be written into support/1.0")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "changes", "unreleased", "dev-future.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("future develop dev-future.md must NOT be written into support/1.0")
+	}
+	// Remote items: bug-sup-hotfix created (1); jot-MAIN & bug-main reused and protected (skipped_support=2); 0 future items; 0 updates!
+	if res1.WorkItems.Created != 1 || res1.WorkItems.Reused != 2 || res1.WorkItems.SkippedSupport != 2 || res1.WorkItems.Updated != 0 || mock.updateCalls != 0 {
+		t.Fatalf("unexpected support/1.0 workitem counts: %+v (create=%d update=%d)", res1.WorkItems, mock.createCalls, mock.updateCalls)
+	}
+	if mock.items["#101"].Title != "[Jot] Mainline Evolved Jot Title" || mock.items["#102"].Title != "[Bug] Mainline Evolved Bug Title" {
+		t.Fatalf("mainline work items were overwritten from support/1.0: #101=%+v #102=%+v", mock.items["#101"], mock.items["#102"])
+	}
+	for _, it := range mock.items {
+		_, _, sid, _, ok := parseProvenance(it.Body)
+		if ok && (sid == "prp-future-trunk" || sid == "prp-future-dev" || sid == "prp-future-plan") {
+			t.Fatalf("future mainline/develop/planning item %q leaked into support/1.0 import", sid)
+		}
+	}
+	if gotTag := runGit(t, repo, "rev-parse", "v1.0.0"); gotTag != v1TagOID {
+		t.Fatalf("tag v1.0.0 changed: %s != %s", gotTag, v1TagOID)
+	}
+
+	// 3) In-place rerun on support/1.0: exact noop, zero duplicates, zero mainline overwrites.
+	snapAfter1 := testutil.SnapshotDir(t, repo)
+	createsBefore2 := mock.createCalls
+	updatesBefore2 := mock.updateCalls
+	res2, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		RepoSlug: "synth/support-b1",
+		Client:   mock,
+	})
+	if err != nil {
+		t.Fatalf("support/1.0 apply 2 failed: %v", err)
+	}
+	if res2.Applied || !res2.Noop || len(res2.WrittenFiles) != 0 || res2.WorkItems.Created != 0 || res2.WorkItems.Updated != 0 || res2.WorkItems.SkippedSupport != 3 {
+		t.Fatalf("support/1.0 rerun must be exact noop with 0 duplicates: %+v", res2)
+	}
+	if mock.createCalls != createsBefore2 || mock.updateCalls != updatesBefore2 || len(mock.items) != 3 {
+		t.Fatalf("support/1.0 rerun mutated remote: create %d->%d update %d->%d total=%d", createsBefore2, mock.createCalls, updatesBefore2, mock.updateCalls, len(mock.items))
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapAfter1)
+}
+
 // --- N-1..N-8: #103 Paired Negative + Zero-Side-Effect + Same-Site Recovery Matrix ---
 
 func TestGitN2NonGitAndN3ConfigErrorsWithRecovery(t *testing.T) {
@@ -1147,9 +1318,65 @@ func TestGitN8UncommittedConfigAndCustomThinEntryProtection(t *testing.T) {
 		t.Fatal("hand-edited .mdf/config.yaml was altered")
 	}
 
-	// N-8b: Custom script .agents/skills/mdf/custom.sh under pinned --apply -> ERR_CHECK_FAILED (RuleThinEntryInvalid), zero delete!
+	// N-8b / P2.1: Custom script .agents/skills/mdf/custom.sh:
+	// 1) Pinned preview (--version) must NOT falsely report check_full_ready=true (reports RuleThinEntryInvalid, zero writes);
+	// 2) Unpinned/default preview keeps check_full_ready=true with warning and zero writes;
+	// 3) Pinned --apply -> ERR_CHECK_FAILED (RuleThinEntryInvalid), zero delete!
 	writeFile(t, repo, ".agents/skills/mdf/custom.sh", "#!/bin/sh\necho keep-me\n")
 	snap2 := testutil.SnapshotDir(t, repo)
+
+	planPinned, err := Run(context.Background(), Options{
+		RepoRoot:       repo,
+		Version:        "v4.0.0",
+		ReleaseBaseURL: relURL,
+		CacheRoot:      cacheRoot,
+		RepoSlug:       "synth/n8",
+		Client:         mock,
+	})
+	if err != nil {
+		t.Fatalf("P2.1 pinned preview failed: %v", err)
+	}
+	if planPinned.Mode != "plan" || planPinned.Applied || planPinned.CheckFullReady {
+		t.Fatalf("P2.1 pinned preview must set check_full_ready=false when custom.sh exists: %+v", planPinned)
+	}
+	foundThinFinding := false
+	for _, f := range planPinned.CheckFindings {
+		if f.Rule == check.RuleThinEntryInvalid && f.Path == ".agents/skills/mdf/custom.sh" {
+			foundThinFinding = true
+			break
+		}
+	}
+	if !foundThinFinding {
+		t.Fatalf("P2.1 pinned preview missing RuleThinEntryInvalid finding for custom.sh: %+v", planPinned.CheckFindings)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap2)
+	if _, stErr := os.Stat(cacheRoot); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("P2.1 pinned preview must not create cacheRoot")
+	}
+
+	for _, unpinnedOpts := range []Options{
+		{RepoRoot: repo, Unpinned: true, CacheRoot: cacheRoot, RepoSlug: "synth/n8", Client: mock},
+		{RepoRoot: repo, CacheRoot: cacheRoot, RepoSlug: "synth/n8", Client: mock},
+	} {
+		planUnpinned, err := Run(context.Background(), unpinnedOpts)
+		if err != nil {
+			t.Fatalf("P2.1 unpinned/default preview failed: %v", err)
+		}
+		if planUnpinned.Mode != "plan" || planUnpinned.Applied || !planUnpinned.CheckFullReady || len(planUnpinned.CheckFindings) != 0 {
+			t.Fatalf("P2.1 unpinned/default preview must stay check_full_ready=true: %+v", planUnpinned)
+		}
+		if !strings.Contains(strings.Join(planUnpinned.Warnings, "\n"), "custom.sh") {
+			t.Fatalf("P2.1 unpinned/default preview missing custom.sh warning: %v", planUnpinned.Warnings)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap2)
+		if _, stErr := os.Stat(cacheRoot); !errors.Is(stErr, os.ErrNotExist) {
+			t.Fatalf("P2.1 unpinned/default preview must not create cacheRoot")
+		}
+	}
+	if mock.createCalls != 0 || mock.listCalls != 0 {
+		t.Fatalf("P2.1 previews must perform 0 remote calls, got list=%d create=%d", mock.listCalls, mock.createCalls)
+	}
+
 	_, err = Run(context.Background(), Options{
 		RepoRoot:        repo,
 		Apply:           true,
@@ -1217,7 +1444,7 @@ func TestUnitV3YAMLFrontmatterAndDegradedStatus(t *testing.T) {
 	}
 
 	// YAML parser: block scalars, flow maps/lists, single-quoted escapes, comments.
-	node, err := parseV3YAML([]byte(`
+	node, err := config.ParseYAML([]byte(`
 schema_version: 3
 workflow: {model: 'github-flow', trunk: "main"}
 list: [a, "b,c", 'd''e']
@@ -1229,18 +1456,18 @@ literal: |
   second
 `))
 	if err != nil {
-		t.Fatalf("parseV3YAML failed: %v", err)
+		t.Fatalf("config.ParseYAML failed: %v", err)
 	}
-	if node.get("workflow", "model").str() != "github-flow" || node.get("desc").str() != "line one line two" || node.get("literal").str() != "first\nsecond" {
-		t.Fatalf("unexpected parsed values: model=%q desc=%q lit=%q", node.get("workflow", "model").str(), node.get("desc").str(), node.get("literal").str())
+	if node.Get("workflow", "model").Str() != "github-flow" || node.Get("desc").Str() != "line one line two" || node.Get("literal").Str() != "first\nsecond" {
+		t.Fatalf("unexpected parsed values: model=%q desc=%q lit=%q", node.Get("workflow", "model").Str(), node.Get("desc").Str(), node.Get("literal").Str())
 	}
-	if got := node.get("list").strSlice(); len(got) != 3 || got[1] != "b,c" || got[2] != "d'e" {
+	if got := node.Get("list").StrSlice(); len(got) != 3 || got[1] != "b,c" || got[2] != "d'e" {
 		t.Fatalf("unexpected flow list: %#v", got)
 	}
 
 	// Unclosed quote & malformed flow -> ERR_CONFIG_INVALID.
 	for _, bad := range []string{"k: \"unclosed\n", "k: [a, b\n", "k:\n\tv: 1\n", "not-a-kv\n"} {
-		_, err := parseV3YAML([]byte(bad))
+		_, err := config.ParseYAML([]byte(bad))
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 	}
 
@@ -1375,16 +1602,16 @@ func TestUnitAndGitEdgeCasesCoverage(t *testing.T) {
 	}
 
 	// YAML edge cases: empty, flow empty map/list, nested seq item without inline text, unclosed flow map, bad flow map entry.
-	nEmpty, err := parseV3YAML([]byte("# only comments\n---\n...\n"))
-	if err != nil || nEmpty.kind != yMap {
+	nEmpty, err := config.ParseYAML([]byte("# only comments\n---\n...\n"))
+	if err != nil || nEmpty.Kind() != config.YAMLMap {
 		t.Fatalf("empty yaml failed: %v", err)
 	}
-	nFlow, err := parseV3YAML([]byte("a: []\nb: {}\nc:\n  -\n    k: v\n"))
-	if err != nil || len(nFlow.get("a").items) != 0 || len(nFlow.get("b").keys) != 0 || nFlow.get("c").items[0].get("k").str() != "v" {
+	nFlow, err := config.ParseYAML([]byte("a: []\nb: {}\nc:\n  -\n    k: v\n"))
+	if err != nil || len(nFlow.Get("a").Items()) != 0 || len(nFlow.Get("b").Keys()) != 0 || nFlow.Get("c").Items()[0].Get("k").Str() != "v" {
 		t.Fatalf("flow/nested yaml failed: %v", err)
 	}
 	for _, bad := range []string{"k: {a: 1\n", "k: {badentry}\n", "a: 1\n  b: 2\n", "list:\n  - a\n    - b\n"} {
-		_, err := parseV3YAML([]byte(bad))
+		_, err := config.ParseYAML([]byte(bad))
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 	}
 	if _, _, err := replaceAgentsManagedBlock([]byte("<!-- MDF:BEGIN -->\n<!-- MDF:BEGIN -->\n<!-- MDF:END -->\n")); err == nil {

@@ -3,8 +3,6 @@ package importv3
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,6 +20,7 @@ import (
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/workitem"
 )
 
@@ -212,6 +211,15 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		// In-memory check --full preview (zero disk/cache writes).
 		overlayFiles := collectBusinessOverlayFiles(an, an.V3CfgBytes, giBytes)
 		rep, checkErr := runInMemoryCheckFull(repo.Root, an.Probe.W, an.TargetCfg, overlayFiles, an.RemoveMdfEntryPy)
+		if !opts.Unpinned && strings.TrimSpace(opts.Version) != "" && len(an.UnknownThinEntries) > 0 {
+			for _, p := range an.UnknownThinEntries {
+				rep.Findings = append(rep.Findings, check.Finding{
+					Rule:    check.RuleThinEntryInvalid,
+					Path:    p,
+					Message: "unmanaged file under .agents/skills/mdf/ blocks pinned check --full (will not be deleted automatically)",
+				})
+			}
+		}
 		if checkErr == nil && len(rep.Findings) == 0 {
 			res.CheckFullReady = true
 		} else {
@@ -394,7 +402,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	snapPaths = dedupeSortedStrings(snapPaths)
 
-	rollback, err := snapshotRepoPaths(repo.Root, snapPaths)
+	rollback, err := dist.SnapshotRepoPaths(repo.Root, snapPaths)
 	if err != nil {
 		return Result{}, err
 	}
@@ -402,7 +410,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	// Determine which target files actually change on disk for accurate WrittenFiles reporting.
 	changedBeforeWrite := make(map[string]bool, len(overlayFiles))
 	for p, want := range overlayFiles {
-		if !fileMatchesDiskBytes(filepath.Join(repo.Root, filepath.FromSlash(p)), want) {
+		if !dist.FileMatchesBytes(filepath.Join(repo.Root, filepath.FromSlash(p)), want) {
 			changedBeforeWrite[p] = true
 		}
 	}
@@ -440,7 +448,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			rollback()
 			return Result{}, err
 		}
-		if err := writeRepoFileAtomic(repo.Root, p, data, 0o644); err != nil {
+		if err := store.WriteFileAtomic(filepath.Join(repo.Root, filepath.FromSlash(p)), data, 0o644); err != nil {
 			rollback()
 			return Result{}, err
 		}
@@ -461,7 +469,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 				rollback()
 				return Result{}, err
 			}
-			if err := writeRepoFileAtomic(repo.Root, pair.rel, pair.data, 0o644); err != nil {
+			if err := store.WriteFileAtomic(filepath.Join(repo.Root, filepath.FromSlash(pair.rel)), pair.data, 0o644); err != nil {
 				rollback()
 				return Result{}, err
 			}
@@ -474,12 +482,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if hasExistingPinOrThin {
 			preInitCfg = targetCfgBytes
 		}
-		if !fileMatchesDiskBytes(filepath.Join(repo.Root, ".mdf", "config.yaml"), preInitCfg) {
+		if !dist.FileMatchesBytes(filepath.Join(repo.Root, ".mdf", "config.yaml"), preInitCfg) {
 			if err := callWriteHook(opts.txWriteHook, "write", ".mdf/config.yaml"); err != nil {
 				rollback()
 				return Result{}, err
 			}
-			if err := writeRepoFileAtomic(repo.Root, ".mdf/config.yaml", preInitCfg, 0o644); err != nil {
+			if err := store.WriteFileAtomic(filepath.Join(repo.Root, ".mdf", "config.yaml"), preInitCfg, 0o644); err != nil {
 				rollback()
 				return Result{}, err
 			}
@@ -956,126 +964,7 @@ func isTitleConverged(remoteID, remoteTitle, wantTitle string) bool {
 		rp.BodyTitle == remoteID+": "+wp.BodyTitle
 }
 
-// --- Step 4: Outer snapshot transaction & atomic file helpers ---
-
-type fileSnap struct {
-	fullPath   string
-	existed    bool
-	isSymlink  bool
-	linkTarget string
-	perm       os.FileMode
-	data       []byte
-}
-
-func snapshotRepoPaths(repoRoot string, relPaths []string) (func(), error) {
-	snaps := make([]fileSnap, 0, len(relPaths))
-	var createdDirs []string
-	seenDir := make(map[string]struct{})
-	cleanRoot := filepath.Clean(repoRoot)
-
-	for _, rel := range relPaths {
-		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-		snap := fileSnap{fullPath: full}
-		fi, err := os.Lstat(full)
-		if err == nil {
-			if fi.IsDir() {
-				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("cannot overwrite directory at %s", rel))
-			}
-			snap.existed = true
-			snap.perm = fi.Mode().Perm()
-			if fi.Mode()&os.ModeSymlink != 0 {
-				snap.isSymlink = true
-				target, rErr := os.Readlink(full)
-				if rErr != nil {
-					return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("readlink %s", rel), rErr)
-				}
-				snap.linkTarget = target
-			} else {
-				data, rErr := os.ReadFile(full)
-				if rErr != nil {
-					return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("snapshot %s", rel), rErr)
-				}
-				snap.data = data
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("stat %s", rel), err)
-		}
-		snaps = append(snaps, snap)
-
-		cur := filepath.Clean(filepath.Dir(full))
-		for cur != cleanRoot && cur != "." && cur != "/" {
-			if _, statErr := os.Lstat(cur); statErr == nil {
-				break
-			}
-			if _, seen := seenDir[cur]; !seen {
-				seenDir[cur] = struct{}{}
-				createdDirs = append(createdDirs, cur)
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
-		}
-	}
-	sort.Slice(createdDirs, func(i, j int) bool { return len(createdDirs[i]) > len(createdDirs[j]) })
-
-	rollback := func() {
-		for _, snap := range snaps {
-			if !snap.existed {
-				_ = os.Remove(snap.fullPath)
-				continue
-			}
-			if snap.isSymlink {
-				_ = os.Remove(snap.fullPath)
-				_ = os.Symlink(snap.linkTarget, snap.fullPath)
-				continue
-			}
-			_ = os.MkdirAll(filepath.Dir(snap.fullPath), 0o755)
-			_ = os.WriteFile(snap.fullPath, snap.data, snap.perm)
-		}
-		for _, dir := range createdDirs {
-			_ = os.Remove(dir)
-		}
-	}
-	return rollback, nil
-}
-
-func writeRepoFileAtomic(repoRoot, rel string, data []byte, perm os.FileMode) error {
-	full := filepath.Join(repoRoot, filepath.FromSlash(rel))
-	dir := filepath.Dir(full)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("mkdir for %s", rel), err)
-	}
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "generate temp suffix", err)
-	}
-	tmpPath := filepath.Join(dir, fmt.Sprintf(".%s.tmp.%d.%s", filepath.Base(full), os.Getpid(), hex.EncodeToString(rnd[:])))
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-	if err != nil {
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("create temp for %s", rel), err)
-	}
-	if _, wErr := f.Write(data); wErr != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("write temp for %s", rel), wErr)
-	}
-	if sErr := f.Sync(); sErr != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("sync temp for %s", rel), sErr)
-	}
-	if cErr := f.Close(); cErr != nil {
-		_ = os.Remove(tmpPath)
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("close temp for %s", rel), cErr)
-	}
-	if rErr := os.Rename(tmpPath, full); rErr != nil {
-		_ = os.Remove(tmpPath)
-		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("rename temp for %s", rel), rErr)
-	}
-	return nil
-}
+// --- Step 4: File read & transaction helpers ---
 
 func readOptionalFile(fullPath string) ([]byte, error) {
 	data, err := os.ReadFile(fullPath)
@@ -1088,21 +977,9 @@ func readOptionalFile(fullPath string) ([]byte, error) {
 	return data, nil
 }
 
-func fileMatchesDiskBytes(fullPath string, want []byte) bool {
-	fi, err := os.Lstat(fullPath)
-	if err != nil || !fi.Mode().IsRegular() {
-		return false
-	}
-	got, err := os.ReadFile(fullPath)
-	if err != nil {
-		return false
-	}
-	return bytes.Equal(got, want)
-}
-
 func allTargetFilesMatchDisk(repoRoot string, files map[string][]byte) bool {
 	for rel, want := range files {
-		if !fileMatchesDiskBytes(filepath.Join(repoRoot, filepath.FromSlash(rel)), want) {
+		if !dist.FileMatchesBytes(filepath.Join(repoRoot, filepath.FromSlash(rel)), want) {
 			return false
 		}
 	}

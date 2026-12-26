@@ -589,3 +589,91 @@ func TestParseModuleCoverageMin(t *testing.T) {
 		})
 	}
 }
+
+func TestParseYAMLGeneralVsStrictBoundaries(t *testing.T) {
+	// General ParseYAML supports doc markers, CRLF, relaxed indent, block scalars, flow maps/lists, null/~, and inline comments.
+	raw := "---\r\nschema_version: 3 # inline comment\r\nlatest_release: null\r\nalt_null: ~\r\nflag: True\r\ncov: 82.5\r\nworkflow: {model: 'github-flow', trunk: \"main\"}\r\nlist: [a, \"b,c\", 'd''e', [nested]]\r\ndesc: >-\r\n    line one\r\n    line two\r\nliteral: |\r\n  first\r\n  second\r\nitems:\r\n  - path: \"a.go\"\r\n    region: \"L1\"\r\n    region: \"L2\"\r\n  -\r\n    k: v\r\n  -\r\n...\r\n"
+	node, err := ParseYAML([]byte(raw))
+	if err != nil {
+		t.Fatalf("ParseYAML valid doc failed: %v", err)
+	}
+	if node.Kind() != YAMLMap || node.Get("schema_version").Str() != "3" {
+		t.Fatalf("unexpected root/schema_version: kind=%v ver=%q", node.Kind(), node.Get("schema_version").Str())
+	}
+	if node.Get("latest_release").Str() != "" || node.Get("alt_null").Str() != "" {
+		t.Fatalf("expected null/~ -> empty scalar, got %q / %q", node.Get("latest_release").Str(), node.Get("alt_null").Str())
+	}
+	if !node.Get("flag").BoolVal() {
+		t.Fatalf("expected flag BoolVal=true")
+	}
+	if f, ok := node.Get("cov").FloatVal(); !ok || f != 82.5 {
+		t.Fatalf("unexpected FloatVal: %v %v", f, ok)
+	}
+	if node.Get("workflow", "model").Str() != "github-flow" || node.Get("workflow", "trunk").Str() != "main" {
+		t.Fatalf("unexpected flow map: %+v", node.Get("workflow").Keys())
+	}
+	if node.Get("desc").Str() != "line one line two" || node.Get("literal").Str() != "first\nsecond" {
+		t.Fatalf("unexpected block scalars: desc=%q lit=%q", node.Get("desc").Str(), node.Get("literal").Str())
+	}
+	if items := node.Get("items").Items(); len(items) != 2 || items[0].Get("region").Str() != "L2" || items[1].Get("k").Str() != "v" {
+		t.Fatalf("unexpected seq items: len=%d", len(items))
+	}
+	// Nil & non-matching node accessor safety.
+	var nilNode *YAMLNode
+	if nilNode.Kind() != YAMLScalar || nilNode.Keys() != nil || nilNode.Items() != nil || nilNode.Get("a") != nil || nilNode.Str() != "" || nilNode.StrSlice() != nil || nilNode.BoolVal() {
+		t.Fatal("nil YAMLNode accessors returned unexpected values")
+	}
+	if _, ok := nilNode.FloatVal(); ok {
+		t.Fatal("nil YAMLNode FloatVal should return ok=false")
+	}
+	if s := node.Get("schema_version").StrSlice(); len(s) != 1 || s[0] != "3" {
+		t.Fatalf("scalar StrSlice = %v", s)
+	}
+	if node.Get("latest_release").StrSlice() != nil || node.Get("workflow").StrSlice() != nil {
+		t.Fatal("empty scalar / map StrSlice should be nil")
+	}
+
+	// Empty / comment-only doc returns empty YAMLMap.
+	emptyNode, err := ParseYAML([]byte("# comment\n---\n...\n"))
+	if err != nil || emptyNode.Kind() != YAMLMap || len(emptyNode.Keys()) != 0 {
+		t.Fatalf("empty ParseYAML = (%v, %v)", emptyNode, err)
+	}
+
+	// ParseYAML error boundaries.
+	for _, bad := range []string{
+		"k:\n\tv: 1\n",
+		"k: \"unclosed\n",
+		"k: 'unclosed\n",
+		"k: [a, b\n",
+		"k: {a: 1\n",
+		"k: {badentry}\n",
+		"k: [a, [b]\n",
+		"not-a-kv\n",
+		"a: 1\n  b: 2\n",
+		"list:\n  - a\n    - b\n",
+		"list:\n  - \"unclosed\n",
+		"k: \"a\\x\"\n",
+	} {
+		// Note: "k: \"a\\x\"\n" uses relaxed fallback unquoting and must succeed; others must fail!
+		_, err := ParseYAML([]byte(bad))
+		if bad == "k: \"a\\x\"\n" {
+			if err != nil {
+				t.Fatalf("relaxed ParseYAML should tolerate non-Go escape via fallback: %v", err)
+			}
+			continue
+		}
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+
+	// Strict ParseRepoConfigBytes MUST continue to reject relaxed-only YAML syntax.
+	for _, strictReject := range []string{
+		"---\ntrunk: v4\n",
+		"trunk: |\n  v4\n",
+		"review_policy: {min_reviewers: 1}\n",
+		"modules:\n    a:\n      path: a\n",
+		"trunk: v4\ntrunk: main\n",
+	} {
+		_, err := ParseRepoConfigBytes([]byte(strictReject))
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+}

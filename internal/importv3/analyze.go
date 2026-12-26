@@ -1,18 +1,15 @@
 package importv3
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/changelog"
@@ -88,9 +85,10 @@ type v3Analysis struct {
 	Warnings         []string
 
 	// Candidate local file changes (excluding pin/thin-entry managed by Step 4).
-	UpdatedDocs      map[string][]byte // fact docs + AGENTS.md
-	Fragments        map[string][]byte // changes/unreleased/<slug>*.md
-	RemoveMdfEntryPy bool
+	UpdatedDocs        map[string][]byte // fact docs + AGENTS.md
+	Fragments          map[string][]byte // changes/unreleased/<slug>*.md
+	RemoveMdfEntryPy   bool
+	UnknownThinEntries []string
 }
 
 type branchRefOIDs struct {
@@ -108,14 +106,14 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	if err != nil {
 		return nil, err
 	}
-	manifestNode, err := parseV3YAML(manifestRaw)
+	manifestNode, err := config.ParseYAML(manifestRaw)
 	if err != nil {
 		return nil, err
 	}
-	if manifestNode.kind != yMap {
+	if manifestNode.Kind() != config.YAMLMap {
 		return nil, errcode.New(errcode.ErrConfigInvalid, ".mdf/manifest.yaml root must be a YAML mapping")
 	}
-	schemaVer := strings.TrimSpace(manifestNode.get("schema_version").str())
+	schemaVer := strings.TrimSpace(manifestNode.Get("schema_version").Str())
 	if schemaVer != "3" {
 		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf(".mdf/manifest.yaml schema_version must be 3, got %q", schemaVer))
 	}
@@ -133,13 +131,13 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	}
 
 	// 3. Determine workflow model, trunk, and merge_mode.
-	wfModel := strings.TrimSpace(manifestNode.get("workflow", "model").str())
+	wfModel := strings.TrimSpace(manifestNode.Get("workflow", "model").Str())
 	if wfModel == "" {
 		wfModel = "gitflow"
 	}
 	trunk := strings.TrimSpace(opts.Trunk)
 	if trunk == "" {
-		trunk = strings.TrimSpace(manifestNode.get("workflow", "trunk").str())
+		trunk = strings.TrimSpace(manifestNode.Get("workflow", "trunk").Str())
 	}
 	if trunk == "" {
 		trunk = "master"
@@ -150,7 +148,7 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 
 	mergeMode := strings.TrimSpace(opts.MergeMode)
 	if mergeMode == "" {
-		mergeMode = strings.TrimSpace(manifestNode.get("closeout", "mode").str())
+		mergeMode = strings.TrimSpace(manifestNode.Get("closeout", "mode").Str())
 	}
 	if mergeMode == "" {
 		mergeMode = "local"
@@ -189,7 +187,7 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	a.PreservedTags = refs.tags
 	a.SupportBranches = refs.supportBranches
 
-	if latest := strings.TrimSpace(manifestNode.get("versioning", "latest_release").str()); latest != "" {
+	if latest := strings.TrimSpace(manifestNode.Get("versioning", "latest_release").Str()); latest != "" {
 		foundTag := false
 		for _, tag := range a.PreservedTags {
 			if tag == latest || tag == "v"+latest || strings.TrimPrefix(tag, "v") == strings.TrimPrefix(latest, "v") {
@@ -202,14 +200,18 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		}
 	}
 
-	trunkRef := resolveBranchRef(refs, trunk, &a.Warnings)
-	if trunkRef.primary == "" && probe.HeadOID != "" {
-		trunkRef.primary = probe.HeadOID
-		trunkRef.all = []string{probe.HeadOID}
-		a.Warnings = append(a.Warnings, fmt.Sprintf("trunk ref %q not found in local/origin refs; falling back to HEAD", trunk))
+	isSupportBranch := strings.HasPrefix(probe.Branch, "support/")
+	var trunkRef, developRef, planningRef branchRefOIDs
+	if !isSupportBranch {
+		trunkRef = resolveBranchRef(refs, trunk, &a.Warnings)
+		if trunkRef.primary == "" && probe.HeadOID != "" {
+			trunkRef.primary = probe.HeadOID
+			trunkRef.all = []string{probe.HeadOID}
+			a.Warnings = append(a.Warnings, fmt.Sprintf("trunk ref %q not found in local/origin refs; falling back to HEAD", trunk))
+		}
+		developRef = resolveBranchRef(refs, "develop", &a.Warnings)
+		planningRef = resolveBranchRef(refs, "planning", &a.Warnings)
 	}
-	developRef := resolveBranchRef(refs, "develop", &a.Warnings)
-	planningRef := resolveBranchRef(refs, "planning", &a.Warnings)
 
 	// Warn about unknown files under .agents/skills/mdf/ (never delete them).
 	var unknownThin []string
@@ -220,6 +222,7 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		unknownThin = append(unknownThin, p)
 	})
 	sort.Strings(unknownThin)
+	a.UnknownThinEntries = unknownThin
 	for _, p := range unknownThin {
 		a.Warnings = append(a.Warnings, fmt.Sprintf("custom file under .agents/skills/mdf/ will NOT be deleted automatically: %s", p))
 	}
@@ -242,38 +245,38 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		if !hasFM {
 			continue
 		}
-		fmNode, pErr := parseV3YAML(fmRaw)
+		fmNode, pErr := config.ParseYAML(fmRaw)
 		if pErr != nil {
 			continue
 		}
-		if gen := strings.TrimSpace(fmNode.get("generated", "generator").str()); gen != "" {
+		if gen := strings.TrimSpace(fmNode.Get("generated", "generator").Str()); gen != "" {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("generated.generator (%s: %s)", docPath, gen))
 		}
-		evNode := fmNode.get("evidence")
-		genNode := fmNode.get("generated")
+		evNode := fmNode.Get("evidence")
+		genNode := fmNode.Get("generated")
 		if evNode == nil && genNode == nil {
 			continue
 		}
 		var candPaths []string
 		widened := false
-		if evNode != nil && evNode.kind == ySeq {
-			for _, item := range evNode.items {
-				if item.kind == yScalar && item.scalar != "" {
-					candPaths = append(candPaths, item.scalar)
+		if evNode != nil && evNode.Kind() == config.YAMLSeq {
+			for _, item := range evNode.Items() {
+				if item.Kind() == config.YAMLScalar && item.Str() != "" {
+					candPaths = append(candPaths, item.Str())
 					continue
 				}
-				if item.kind == yMap {
-					if p := strings.TrimSpace(item.get("path").str()); p != "" {
+				if item.Kind() == config.YAMLMap {
+					if p := strings.TrimSpace(item.Get("path").Str()); p != "" {
 						candPaths = append(candPaths, p)
 					}
-					if item.get("region") != nil || item.get("keys") != nil {
+					if item.Get("region") != nil || item.Get("keys") != nil {
 						widened = true
 					}
 				}
 			}
 		}
 		if genNode != nil {
-			if src := strings.TrimSpace(genNode.get("source").str()); src != "" {
+			if src := strings.TrimSpace(genNode.Get("source").Str()); src != "" {
 				candPaths = append(candPaths, src)
 			}
 		}
@@ -359,21 +362,28 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		}
 	}
 
-	// 9. Load v3 artifacts across trunk, develop (union), and planning (union).
-	trunkFiles, err := loadV3TreeFiles(repo.Root, trunkRef.all, gitRunner)
-	if err != nil {
-		return nil, err
-	}
-	if probe.Branch == trunk {
+	// 9. Load v3 artifacts. On support/* branches, read strictly from the current working tree
+	// so future trunk/develop/planning commits never leak into the maintenance line.
+	var trunkFiles, developFiles, planningFiles map[string][]byte
+	if isSupportBranch {
+		trunkFiles = make(map[string][]byte)
 		overlayWorkingTreeV3Files(repo.Root, probe.W, trunkFiles)
-	}
-	developFiles, err := loadV3TreeFiles(repo.Root, developRef.all, gitRunner)
-	if err != nil {
-		return nil, err
-	}
-	planningFiles, err := loadV3TreeFiles(repo.Root, planningRef.all, gitRunner)
-	if err != nil {
-		return nil, err
+	} else {
+		trunkFiles, err = loadV3TreeFiles(repo.Root, trunkRef.all, gitRunner)
+		if err != nil {
+			return nil, err
+		}
+		if probe.Branch == trunk {
+			overlayWorkingTreeV3Files(repo.Root, probe.W, trunkFiles)
+		}
+		developFiles, err = loadV3TreeFiles(repo.Root, developRef.all, gitRunner)
+		if err != nil {
+			return nil, err
+		}
+		planningFiles, err = loadV3TreeFiles(repo.Root, planningRef.all, gitRunner)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if err := classifyChanges(trunkFiles, developFiles, a); err != nil {
@@ -393,7 +403,6 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	sortSourceRefs(a.TrunkLanded)
 	sortSourceRefs(a.ArchivedRetained)
 	sortSourceRefs(a.PlanningOnly)
-	sort.Strings(a.UnmappedItems)
 	a.UnmappedItems = dedupeSortedStrings(a.UnmappedItems)
 
 	return a, nil
@@ -673,7 +682,7 @@ func longestCommonDirPrefix(paths []string) string {
 
 func buildV4Config(
 	repoRoot string,
-	manifest *yNode,
+	manifest *config.YAMLNode,
 	trunk, mergeMode string,
 	factRoots, factDocPaths []string,
 	docTrackedFiles map[string][]string,
@@ -691,7 +700,7 @@ func buildV4Config(
 
 	// source_roots from implementation_roots.
 	var srcRoots []string
-	for _, rawRoot := range manifest.get("implementation_roots").strSlice() {
+	for _, rawRoot := range manifest.Get("implementation_roots").StrSlice() {
 		pref, _, err := validateAndStripGlob(rawRoot)
 		if err != nil {
 			return config.RepoConfig{}, err
@@ -703,7 +712,7 @@ func buildV4Config(
 	// review_rules from manifest.rules.{design, code-review}.
 	var reviewRules []string
 	for _, key := range []string{"design", "code-review"} {
-		if p := strings.TrimSpace(manifest.get("rules", key).str()); p != "" {
+		if p := strings.TrimSpace(manifest.Get("rules", key).Str()); p != "" {
 			norm, err := config.NormalizeRepoPath(p)
 			if err != nil {
 				return config.RepoConfig{}, err
@@ -718,10 +727,10 @@ func buildV4Config(
 	cfg.ReviewRules = dedupeSortedStrings(reviewRules)
 
 	// Unmapped manifest sections disclosure.
-	if manifest.get("hooks") != nil {
+	if manifest.Get("hooks") != nil {
 		a.UnmappedItems = append(a.UnmappedItems, "manifest.hooks")
 	}
-	if manifest.get("fast_lane") != nil {
+	if manifest.Get("fast_lane") != nil {
 		a.UnmappedItems = append(a.UnmappedItems, "manifest.fast_lane")
 	}
 
@@ -733,40 +742,40 @@ func buildV4Config(
 	if len(modRaw) == 0 {
 		return cfg, nil
 	}
-	modRoot, err := parseV3YAML(modRaw)
+	modRoot, err := config.ParseYAML(modRaw)
 	if err != nil {
 		return config.RepoConfig{}, err
 	}
-	if modRoot.kind != yMap {
+	if modRoot.Kind() != config.YAMLMap {
 		return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, ".mdf/modules.yaml root must be a YAML mapping")
 	}
 
 	// Top-level verification overrides.
-	overrideLint := strings.TrimSpace(modRoot.get("verification", "lint").str())
-	overrideBuild := strings.TrimSpace(modRoot.get("verification", "build").str())
-	overrideSmoke := strings.TrimSpace(modRoot.get("verification", "smoke").str())
+	overrideLint := strings.TrimSpace(modRoot.Get("verification", "lint").Str())
+	overrideBuild := strings.TrimSpace(modRoot.Get("verification", "build").Str())
+	overrideSmoke := strings.TrimSpace(modRoot.Get("verification", "smoke").Str())
 
-	modsNode := modRoot.get("modules")
-	if modsNode == nil || modsNode.kind != yMap {
+	modsNode := modRoot.Get("modules")
+	if modsNode == nil || modsNode.Kind() != config.YAMLMap {
 		return cfg, nil
 	}
 
 	// First pass: validate & normalize every module's sourceset prefixes so we can check sibling swallowing.
 	type rawModInfo struct {
 		name     string
-		node     *yNode
+		node     *config.YAMLNode
 		rawSets  []string
 		prefixes []string
 		midGlobs []string
 	}
-	modInfos := make([]rawModInfo, 0, len(modsNode.keys))
-	allModPrefixes := make(map[string][]string, len(modsNode.keys))
-	for _, name := range modsNode.keys {
-		mn := modsNode.fields[name]
-		if mn == nil || mn.kind != yMap {
+	modInfos := make([]rawModInfo, 0, len(modsNode.Keys()))
+	allModPrefixes := make(map[string][]string, len(modsNode.Keys()))
+	for _, name := range modsNode.Keys() {
+		mn := modsNode.Get(name)
+		if mn == nil || mn.Kind() != config.YAMLMap {
 			return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module %q in .mdf/modules.yaml must be a mapping", name))
 		}
-		rawSets := mn.get("sourceset").strSlice()
+		rawSets := mn.Get("sourceset").StrSlice()
 		if len(rawSets) == 0 {
 			return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module %q in .mdf/modules.yaml must declare non-empty sourceset", name))
 		}
@@ -788,7 +797,7 @@ func buildV4Config(
 
 	// Determine system_boundary fallback fact doc.
 	boundaryFallback := ""
-	if bp := strings.TrimSpace(manifest.get("baselines", "system_boundary", "path").str()); bp != "" {
+	if bp := strings.TrimSpace(manifest.Get("baselines", "system_boundary", "path").Str()); bp != "" {
 		if norm, nErr := config.NormalizeRepoPath(bp); nErr == nil {
 			if e, ok := tree.Get(norm); ok && factindex.IsRegularMode(e.Mode) && scope.MatchesAnyPrefix(norm, factRoots) {
 				boundaryFallback = norm
@@ -841,11 +850,11 @@ func buildV4Config(
 		}
 
 		// lint + build -> lint_cmd.
-		lintCmd := strings.TrimSpace(mn.get("lint").str())
+		lintCmd := strings.TrimSpace(mn.Get("lint").Str())
 		if overrideLint != "" {
 			lintCmd = overrideLint
 		}
-		buildCmd := strings.TrimSpace(mn.get("build").str())
+		buildCmd := strings.TrimSpace(mn.Get("build").Str())
 		if overrideBuild != "" {
 			buildCmd = overrideBuild
 		}
@@ -858,12 +867,12 @@ func buildV4Config(
 		}
 
 		// smoke.command -> test_cmd.
-		smokeCmd := strings.TrimSpace(mn.get("smoke", "command").str())
+		smokeCmd := strings.TrimSpace(mn.Get("smoke", "command").Str())
 		if overrideSmoke != "" {
 			smokeCmd = overrideSmoke
 		}
 		if smokeCmd == "" || smokeCmd == "true" {
-			qCmd := strings.TrimSpace(mn.get("quick", "command").str())
+			qCmd := strings.TrimSpace(mn.Get("quick", "command").Str())
 			if qCmd != "" && qCmd != "true" {
 				smokeCmd = qCmd
 			}
@@ -873,33 +882,33 @@ func buildV4Config(
 		}
 
 		// release command difference disclosure.
-		relCmd := strings.TrimSpace(mn.get("release", "command").str())
+		relCmd := strings.TrimSpace(mn.Get("release", "command").Str())
 		if relCmd != "" && relCmd != "true" && relCmd != smokeCmd {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.release.command: %s", mi.name, relCmd))
 		}
 
 		// coverage_min & branches disclosure.
 		covMin := 0.0
-		if v, ok := mn.get("smoke", "coverage", "targets", "lines").floatVal(); ok {
+		if v, ok := mn.Get("smoke", "coverage", "targets", "lines").FloatVal(); ok {
 			covMin = v
 		}
-		if mn.get("smoke", "coverage", "targets", "branches") != nil {
+		if mn.Get("smoke", "coverage", "targets", "branches") != nil {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.smoke.coverage.targets.branches", mi.name))
 		}
 
 		// Unmapped module keys.
-		if mn.get("size_limits") != nil {
+		if mn.Get("size_limits") != nil {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.size_limits", mi.name))
 		}
-		if ig := mn.get("ignore"); ig != nil && ig.kind == ySeq && len(ig.items) > 0 {
-			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.ignore (%d rules)", mi.name, len(ig.items)))
+		if ig := mn.Get("ignore"); ig != nil && ig.Kind() == config.YAMLSeq && len(ig.Items()) > 0 {
+			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.ignore (%d rules)", mi.name, len(ig.Items())))
 		}
-		if named := mn.get("named").strSlice(); len(named) > 0 {
+		if named := mn.Get("named").StrSlice(); len(named) > 0 {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.named: %s", mi.name, strings.Join(named, ",")))
 		}
 
 		// contracts -> repo-level cfg.Contracts (converged to existing tree prefixes).
-		for _, rawC := range mn.get("contracts").strSlice() {
+		for _, rawC := range mn.Get("contracts").StrSlice() {
 			pref, _, cErr := validateAndStripGlob(rawC)
 			if cErr != nil {
 				return config.RepoConfig{}, cErr
@@ -913,7 +922,7 @@ func buildV4Config(
 
 		// extra_inputs (module + smoke.extra_inputs) converged to existing tree prefixes.
 		var extraInputs []string
-		rawExtras := append(mn.get("extra_inputs").strSlice(), mn.get("smoke", "extra_inputs").strSlice()...)
+		rawExtras := append(mn.Get("extra_inputs").StrSlice(), mn.Get("smoke", "extra_inputs").StrSlice()...)
 		for _, rawE := range rawExtras {
 			pref, _, eErr := validateAndStripGlob(rawE)
 			if eErr != nil {
@@ -928,12 +937,12 @@ func buildV4Config(
 
 		mc := config.ModuleConfig{
 			Path:        modPath,
-			DependsOn:   mn.get("depends_on").strSlice(),
+			DependsOn:   mn.Get("depends_on").StrSlice(),
 			ExtraInputs: dedupeSortedStrings(extraInputs),
 			TestCmd:     smokeCmd,
 			LintCmd:     strings.Join(lintParts, " && "),
 			CoverageMin: covMin,
-			Parallel:    mn.get("smoke", "parallel").boolVal(),
+			Parallel:    mn.Get("smoke", "parallel").BoolVal(),
 		}
 
 		// Module fact doc association (guarantee no undocumented_module finding).
@@ -978,78 +987,42 @@ func hasConventionalModuleDocs(modName string, tree gitprobe.TreeView) bool {
 
 // loadV3TreeFiles reads docs/proposals/**, docs/bugs/**, docs/JOTS.md, and changes/unreleased/**
 // from one or more Git commit OIDs (union when diverged, first OID wins on duplicate paths)
-// strictly using read-only --no-optional-locks plumbing.
+// strictly using read-only --no-optional-locks plumbing via gitprobe.
 func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunner) (map[string][]byte, error) {
 	files := make(map[string][]byte)
 	for _, oid := range oids {
 		if oid == "" {
 			continue
 		}
-		res, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "ls-tree", "-r", "-z", oid, "--", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
+		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
 		if err != nil {
 			return nil, err
 		}
-		if res.ExitCode != 0 {
-			continue
-		}
-		type objRef struct {
-			path string
-			oid  string
-		}
-		var refs []objRef
-		for _, rec := range bytes.Split(res.Stdout, []byte{0}) {
-			if len(rec) == 0 {
-				continue
+		var (
+			paths   []string
+			blobIDs []string
+		)
+		tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
+			if !factindex.IsRegularMode(e.Mode) {
+				return
 			}
-			tab := bytes.IndexByte(rec, '\t')
-			if tab <= 0 {
-				continue
-			}
-			meta := strings.Fields(string(rec[:tab]))
-			if len(meta) < 3 || meta[1] != "blob" || !factindex.IsRegularMode(meta[0]) {
-				continue
-			}
-			p := string(rec[tab+1:])
 			if _, exists := files[p]; exists {
-				continue
+				return
 			}
-			refs = append(refs, objRef{path: p, oid: meta[2]})
-		}
-		if len(refs) == 0 {
+			paths = append(paths, p)
+			blobIDs = append(blobIDs, e.OID)
+		})
+		if len(blobIDs) == 0 {
 			continue
 		}
-		var stdinBuf bytes.Buffer
-		for _, r := range refs {
-			stdinBuf.WriteString(r.oid)
-			stdinBuf.WriteByte('\n')
-		}
-		batchRes, err := gitRunner.Run(repoRoot, stdinBuf.Bytes(), "--no-optional-locks", "cat-file", "--batch")
+		blobs, err := gitprobe.ReadBlobsBatch(gitRunner, repoRoot, blobIDs)
 		if err != nil {
 			return nil, err
 		}
-		if batchRes.ExitCode != 0 {
-			return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("git cat-file --batch failed: %s", strings.TrimSpace(string(batchRes.Stderr))))
-		}
-		br := bufio.NewReader(bytes.NewReader(batchRes.Stdout))
-		for _, r := range refs {
-			header, hErr := br.ReadString('\n')
-			if hErr != nil {
-				return nil, errcode.Wrap(errcode.ErrInternal, "parse cat-file header", hErr)
+		for i, p := range paths {
+			if data, ok := blobs[blobIDs[i]]; ok {
+				files[p] = data
 			}
-			fields := strings.Fields(strings.TrimSpace(header))
-			if len(fields) < 3 || fields[1] == "missing" {
-				continue
-			}
-			sz, sErr := strconv.Atoi(fields[2])
-			if sErr != nil || sz < 0 {
-				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("invalid blob size in cat-file header %q", header))
-			}
-			payload := make([]byte, sz)
-			if _, rErr := io.ReadFull(br, payload); rErr != nil {
-				return nil, errcode.Wrap(errcode.ErrInternal, "read cat-file blob payload", rErr)
-			}
-			_, _ = br.ReadByte() // trailing '\n'
-			files[r.path] = payload
 		}
 	}
 	return files, nil
@@ -1095,11 +1068,11 @@ func classifyChanges(trunkFiles, developFiles map[string][]byte, a *v3Analysis) 
 		})
 		fmRaw, _, hasFM, _, _ := splitFrontmatter(developFiles[p])
 		if hasFM {
-			if fm, err := parseV3YAML(fmRaw); err == nil {
-				for _, propID := range fm.get("proposals").strSlice() {
+			if fm, err := config.ParseYAML(fmRaw); err == nil {
+				for _, propID := range fm.Get("proposals").StrSlice() {
 					a.InFlightIDs[propID] = true
 				}
-				for _, bugID := range append(fm.get("fixed").strSlice(), fm.get("closed").strSlice()...) {
+				for _, bugID := range append(fm.Get("fixed").StrSlice(), fm.Get("closed").StrSlice()...) {
 					a.InFlightIDs[bugID] = true
 				}
 			}
@@ -1113,30 +1086,30 @@ func classifyChanges(trunkFiles, developFiles map[string][]byte, a *v3Analysis) 
 		if !hasFM {
 			continue
 		}
-		fm, err := parseV3YAML(fmRaw)
+		fm, err := config.ParseYAML(fmRaw)
 		if err != nil {
 			return errcode.Wrap(errcode.ErrConfigInvalid, fmt.Sprintf("parse %s frontmatter", p), err)
 		}
-		rn := fm.get("release_notes")
-		if rn == nil || (rn.kind == yScalar && (rn.scalar == "" || strings.EqualFold(rn.scalar, "none"))) {
+		rn := fm.Get("release_notes")
+		if rn == nil || (rn.Kind() == config.YAMLScalar && (rn.Str() == "" || strings.EqualFold(rn.Str(), "none"))) {
 			continue
 		}
-		if rn.kind != yMap {
+		if rn.Kind() != config.YAMLMap {
 			continue
 		}
-		breaking := fm.get("breaking").boolVal()
+		breaking := fm.Get("breaking").BoolVal()
 		var issues []string
-		issues = append(issues, fm.get("proposals").strSlice()...)
-		issues = append(issues, fm.get("fixed").strSlice()...)
-		issues = append(issues, fm.get("closed").strSlice()...)
+		issues = append(issues, fm.Get("proposals").StrSlice()...)
+		issues = append(issues, fm.Get("fixed").StrSlice()...)
+		issues = append(issues, fm.Get("closed").StrSlice()...)
 
 		type catEntry struct {
 			cat       string
 			summaries []string
 		}
 		var cats []catEntry
-		for _, k := range rn.keys {
-			summaries := rn.fields[k].strSlice()
+		for _, k := range rn.Keys() {
+			summaries := rn.Get(k).StrSlice()
 			if len(summaries) == 0 {
 				continue
 			}
@@ -1195,22 +1168,29 @@ func extractMarkdownHeading(body []byte, fallback string) string {
 	return fallback
 }
 
-func parseV3DocMeta(relPath string, data []byte) (id, status, title string, dependsOn []string, bodyStr string) {
+type v3DocMeta struct {
+	id        string
+	status    string
+	title     string
+	dependsOn []string
+	body      string
+}
+
+func parseV3DocMeta(relPath string, data []byte) v3DocMeta {
 	fmRaw, body, hasFM, _, _ := splitFrontmatter(data)
-	stem := strings.TrimSuffix(path.Base(relPath), ".md")
-	id = stem
+	meta := v3DocMeta{id: strings.TrimSuffix(path.Base(relPath), ".md")}
 	if hasFM {
-		if fm, err := parseV3YAML(fmRaw); err == nil {
-			if v := strings.TrimSpace(fm.get("id").str()); v != "" {
-				id = v
+		if fm, err := config.ParseYAML(fmRaw); err == nil {
+			if v := strings.TrimSpace(fm.Get("id").Str()); v != "" {
+				meta.id = v
 			}
-			status = strings.ToLower(strings.TrimSpace(fm.get("status").str()))
-			dependsOn = fm.get("depends_on").strSlice()
+			meta.status = strings.ToLower(strings.TrimSpace(fm.Get("status").Str()))
+			meta.dependsOn = fm.Get("depends_on").StrSlice()
 		}
 	}
-	title = extractMarkdownHeading(body, id)
-	bodyStr = strings.TrimSpace(string(body))
-	return id, status, title, dependsOn, bodyStr
+	meta.title = extractMarkdownHeading(body, meta.id)
+	meta.body = strings.TrimSpace(string(body))
+	return meta
 }
 
 func collectUnionPaths(prefix string, maps ...map[string][]byte) []string {
@@ -1230,89 +1210,95 @@ func collectUnionPaths(prefix string, maps ...map[string][]byte) []string {
 	return out
 }
 
+// resolveV3DocEntry handles shared planning_only, archive/, and trunk/develop metadata resolution
+// for v3 proposals and bugs. Returns keep=false when already classified into PlanningOnly/ArchivedRetained.
+func resolveV3DocEntry(
+	kind, label, archivePrefix, p string,
+	trunkFiles, developFiles, planningFiles map[string][]byte,
+	a *v3Analysis,
+) (base, trunk, dev v3DocMeta, onTrunk, onDev, keep bool) {
+	tData, onTrunk := trunkFiles[p]
+	dData, onDev := developFiles[p]
+	pData, onPlan := planningFiles[p]
+
+	if !onTrunk && !onDev && onPlan {
+		pm := parseV3DocMeta(p, pData)
+		a.PlanningOnly = append(a.PlanningOnly, SourceRef{
+			Kind:   kind,
+			ID:     pm.id,
+			Path:   p,
+			Status: pm.status,
+			Title:  pm.title,
+			Reason: "exists only on planning branch (not landed to trunk or develop)",
+		})
+		a.Warnings = append(a.Warnings, fmt.Sprintf("planning_only: %s %s (%s) exists only on planning branch; not auto-imported", label, pm.id, p))
+		return v3DocMeta{}, v3DocMeta{}, v3DocMeta{}, false, false, false
+	}
+	if strings.HasPrefix(p, archivePrefix) {
+		raw := tData
+		if !onTrunk {
+			raw = dData
+		}
+		am := parseV3DocMeta(p, raw)
+		a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: kind, ID: am.id, Path: p, Status: am.status, Title: am.title})
+		return v3DocMeta{}, v3DocMeta{}, v3DocMeta{}, false, false, false
+	}
+	if onTrunk {
+		trunk = parseV3DocMeta(p, tData)
+	}
+	if onDev {
+		dev = parseV3DocMeta(p, dData)
+	}
+	base = trunk
+	if !onTrunk {
+		base = dev
+	}
+	return base, trunk, dev, onTrunk, onDev, true
+}
+
 func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte, a *v3Analysis) {
 	paths := collectUnionPaths("docs/proposals/", trunkFiles, developFiles, planningFiles)
 	for _, p := range paths {
-		tData, onTrunk := trunkFiles[p]
-		dData, onDev := developFiles[p]
-		pData, onPlan := planningFiles[p]
-
-		if !onTrunk && !onDev && onPlan {
-			id, st, title, _, _ := parseV3DocMeta(p, pData)
-			a.PlanningOnly = append(a.PlanningOnly, SourceRef{
-				Kind:   "prp",
-				ID:     id,
-				Path:   p,
-				Status: st,
-				Title:  title,
-				Reason: "exists only on planning branch (not landed to trunk or develop)",
-			})
-			a.Warnings = append(a.Warnings, fmt.Sprintf("planning_only: proposal %s (%s) exists only on planning branch; not auto-imported", id, p))
+		cur, trunk, dev, onTrunk, onDev, keep := resolveV3DocEntry("prp", "proposal", "docs/proposals/archive/", p, trunkFiles, developFiles, planningFiles, a)
+		if !keep {
 			continue
 		}
-
-		// Archive path or terminal status on trunk.
-		if strings.HasPrefix(p, "docs/proposals/archive/") {
-			raw := tData
-			if !onTrunk {
-				raw = dData
-			}
-			id, st, title, _, _ := parseV3DocMeta(p, raw)
-			a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "prp", ID: id, Path: p, Status: st, Title: title})
-			continue
-		}
-
-		var tID, tStatus, tTitle, tBody string
-		var tDeps []string
 		if onTrunk {
-			tID, tStatus, tTitle, tDeps, tBody = parseV3DocMeta(p, tData)
-			switch tStatus {
+			switch trunk.status {
 			case "released", "rejected", "replaced":
-				a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "prp", ID: tID, Path: p, Status: tStatus, Title: tTitle})
+				a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "prp", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
 				continue
 			case "implemented":
-				a.TrunkLandedIDs[tID] = true
-				a.TrunkLanded = append(a.TrunkLanded, SourceRef{Kind: "prp", ID: tID, Path: p, Status: tStatus, Title: tTitle})
+				a.TrunkLandedIDs[trunk.id] = true
+				a.TrunkLanded = append(a.TrunkLanded, SourceRef{Kind: "prp", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
 				continue
 			}
-		}
-
-		var dID, dStatus, dTitle, dBody string
-		var dDeps []string
-		if onDev {
-			dID, dStatus, dTitle, dDeps, dBody = parseV3DocMeta(p, dData)
-		}
-
-		id, status, title, deps, body := tID, tStatus, tTitle, tDeps, tBody
-		if !onTrunk {
-			id, status, title, deps, body = dID, dStatus, dTitle, dDeps, dBody
 		}
 
 		// Gitflow in-flight detection: implemented on develop (or referenced by develop-only CHANGE.md) but NOT implemented on trunk.
-		inFlight := (onDev && dStatus == "implemented") || a.InFlightIDs[id]
-		if inFlight {
+		if (onDev && dev.status == "implemented") || a.InFlightIDs[cur.id] {
 			if onDev {
-				id, title, deps, body = dID, dTitle, dDeps, dBody
+				cur = dev
 			}
-			a.InFlightIDs[id] = true
+			a.InFlightIDs[cur.id] = true
 			a.DevelopInFlight = append(a.DevelopInFlight, SourceRef{
 				Kind:   "prp",
-				ID:     id,
+				ID:     cur.id,
 				Path:   p,
 				Status: "implemented_on_develop",
-				Title:  title,
+				Title:  cur.title,
 				Reason: "implemented on develop but not landed on trunk; imported as open [FINAL] in_progress",
 			})
 			a.ActiveItems = append(a.ActiveItems, activeSourceItem{
 				SourceKind: "prp",
-				SourceID:   id,
+				SourceID:   cur.id,
 				SourcePath: p,
-				Title:      title,
+				Title:      cur.title,
 				PrefixKind: workitem.PrefixFINAL,
 				ForgeKind:  forge.KindPRP,
 				WantStatus: forge.StatusInProgress,
-				DependsOn:  deps,
-				RawBody:    body,
+				DependsOn:  cur.dependsOn,
+				RawBody:    cur.body,
 				InFlight:   true,
 			})
 			continue
@@ -1320,21 +1306,21 @@ func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte
 
 		prefix := workitem.PrefixRFC
 		rfcVer := 1
-		if status == "ready" {
+		if cur.status == "ready" {
 			prefix = workitem.PrefixFINAL
 			rfcVer = 0
 		}
 		a.ActiveItems = append(a.ActiveItems, activeSourceItem{
 			SourceKind: "prp",
-			SourceID:   id,
+			SourceID:   cur.id,
 			SourcePath: p,
-			Title:      title,
+			Title:      cur.title,
 			PrefixKind: prefix,
 			RFCVersion: rfcVer,
 			ForgeKind:  forge.KindPRP,
 			WantStatus: forge.StatusBacklog,
-			DependsOn:  deps,
-			RawBody:    body,
+			DependsOn:  cur.dependsOn,
+			RawBody:    cur.body,
 		})
 	}
 }
@@ -1364,74 +1350,36 @@ func parseMdfTestLinks(body string) []mdfTestLink {
 func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *v3Analysis) {
 	paths := collectUnionPaths("docs/bugs/", trunkFiles, developFiles, planningFiles)
 	for _, p := range paths {
-		tData, onTrunk := trunkFiles[p]
-		dData, onDev := developFiles[p]
-		pData, onPlan := planningFiles[p]
-
-		if !onTrunk && !onDev && onPlan {
-			id, st, title, _, _ := parseV3DocMeta(p, pData)
-			a.PlanningOnly = append(a.PlanningOnly, SourceRef{
-				Kind:   "bug",
-				ID:     id,
-				Path:   p,
-				Status: st,
-				Title:  title,
-				Reason: "exists only on planning branch (not landed to trunk or develop)",
-			})
-			a.Warnings = append(a.Warnings, fmt.Sprintf("planning_only: bug %s (%s) exists only on planning branch; not auto-imported", id, p))
+		cur, trunk, dev, onTrunk, onDev, keep := resolveV3DocEntry("bug", "bug", "docs/bugs/archive/", p, trunkFiles, developFiles, planningFiles, a)
+		if !keep {
 			continue
 		}
-
-		if strings.HasPrefix(p, "docs/bugs/archive/") {
-			raw := tData
-			if !onTrunk {
-				raw = dData
-			}
-			id, st, title, _, _ := parseV3DocMeta(p, raw)
-			a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "bug", ID: id, Path: p, Status: st, Title: title})
+		if onTrunk && (trunk.status == "closed" || trunk.status == "rejected") {
+			a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "bug", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
 			continue
-		}
-
-		var tID, tStatus, tTitle, tBody string
-		if onTrunk {
-			tID, tStatus, tTitle, _, tBody = parseV3DocMeta(p, tData)
-			if tStatus == "closed" || tStatus == "rejected" {
-				a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "bug", ID: tID, Path: p, Status: tStatus, Title: tTitle})
-				continue
-			}
-		}
-
-		var dID, dStatus, dTitle, dBody string
-		if onDev {
-			dID, dStatus, dTitle, _, dBody = parseV3DocMeta(p, dData)
-		}
-
-		id, status, title, body := tID, tStatus, tTitle, tBody
-		if !onTrunk {
-			id, status, title, body = dID, dStatus, dTitle, dBody
 		}
 
 		wantStatus := forge.StatusBacklog
 		inFlight := false
-		if (onDev && dStatus == "fixed") || status == "fixed" || a.InFlightIDs[id] {
+		if (onDev && dev.status == "fixed") || cur.status == "fixed" || a.InFlightIDs[cur.id] {
 			wantStatus = forge.StatusInProgress
-			if onDev && dStatus == "fixed" && tStatus != "fixed" {
+			if onDev && dev.status == "fixed" && trunk.status != "fixed" {
 				inFlight = true
-				body = dBody
-				title = dTitle
-				a.InFlightIDs[id] = true
+				cur.body = dev.body
+				cur.title = dev.title
+				a.InFlightIDs[cur.id] = true
 				a.DevelopInFlight = append(a.DevelopInFlight, SourceRef{
 					Kind:   "bug",
-					ID:     id,
+					ID:     cur.id,
 					Path:   p,
 					Status: "fixed_on_develop",
-					Title:  title,
+					Title:  cur.title,
 					Reason: "fixed on develop but not closed on trunk; imported as open [Bug] in_progress",
 				})
 			}
 		}
 
-		links := parseMdfTestLinks(body)
+		links := parseMdfTestLinks(cur.body)
 		var cleanSpecs []workitem.RegressionSpec
 		var rawWithSep []string
 		var removed []RemovedBugTest
@@ -1451,13 +1399,13 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 				if strings.ContainsAny(tid, " \t,;") {
 					rawSpec := mod + ":" + tid
 					rawWithSep = append(rawWithSep, rawSpec)
-					a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s test_id %q contains whitespace/separator characters; pass --require-test %q explicitly in mdf verify/fix", id, tid, rawSpec))
+					a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s test_id %q contains whitespace/separator characters; pass --require-test %q explicitly in mdf verify/fix", cur.id, tid, rawSpec))
 				} else if sp, err := workitem.ParseSingleRegressionSpec(mod + ":" + tid); err == nil {
 					cleanSpecs = append(cleanSpecs, sp)
 				}
 			case "removed":
 				rbt := RemovedBugTest{
-					BugID:  id,
+					BugID:  cur.id,
 					Module: mod,
 					File:   strings.TrimSpace(lnk.File),
 					TestID: tid,
@@ -1465,7 +1413,7 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 				}
 				removed = append(removed, rbt)
 				a.RemovedBugTests = append(a.RemovedBugTests, rbt)
-				a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s has temporarily removed test %s:%s (suites=%s); restore before closing", id, mod, tid, strings.Join(lnk.Suites, ",")))
+				a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s has temporarily removed test %s:%s (suites=%s); restore before closing", cur.id, mod, tid, strings.Join(lnk.Suites, ",")))
 			}
 		}
 
@@ -1478,13 +1426,13 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 
 		a.ActiveItems = append(a.ActiveItems, activeSourceItem{
 			SourceKind: "bug",
-			SourceID:   id,
+			SourceID:   cur.id,
 			SourcePath: p,
-			Title:      title,
+			Title:      cur.title,
 			PrefixKind: workitem.PrefixBug,
 			ForgeKind:  forge.KindBug,
 			WantStatus: wantStatus,
-			RawBody:    body,
+			RawBody:    cur.body,
 			InFlight:   inFlight,
 			RegSpecs:   regLines,
 			Removed:    removed,
@@ -1560,21 +1508,10 @@ func classifyJots(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 }
 
 func dedupeSortedStrings(in []string) []string {
+	in = slices.DeleteFunc(in, func(s string) bool { return s == "" })
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" {
-			continue
-		}
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	sort.Strings(out)
-	return out
+	slices.Sort(in)
+	return slices.Compact(in)
 }

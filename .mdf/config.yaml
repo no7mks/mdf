@@ -247,6 +247,7 @@ modules:
       - config
       - gitprobe
       - scope
+      - store
       - factindex
       - changelog
       - forge
