@@ -111,6 +111,32 @@ func IsHardIsolated(p string, pinOnlyConfig bool) bool {
 	return false
 }
 
+// ExtraInputMatches reports whether repo-relative path p matches a configured module
+// extra_inputs prefix without letting broad non-isolated prefixes (such as "." or a
+// source directory) implicitly pull in hard-isolated paths or .mdf/config.yaml.
+func ExtraInputMatches(p, prefix string) bool {
+	if !pathMatchesPrefix(p, prefix) {
+		return false
+	}
+	if IsHardIsolated(p, false) {
+		return IsHardIsolated(prefix, false)
+	}
+	if p == ".mdf/config.yaml" {
+		return prefix == ".mdf/config.yaml"
+	}
+	return true
+}
+
+// MatchesAnyExtraInput reports whether p matches any configured extra_inputs prefix.
+func MatchesAnyExtraInput(p string, prefixes []string) bool {
+	for _, pref := range prefixes {
+		if ExtraInputMatches(p, pref) {
+			return true
+		}
+	}
+	return false
+}
+
 // ManagedPrefixes collects the repository-relative path prefixes used to narrow
 // folded untracked directory expansion in gitprobe without scanning unknown huge trees.
 func ManagedPrefixes(cfg config.RepoConfig) []string {
@@ -421,6 +447,7 @@ func projectCodeReview(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly boo
 
 func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, diffs []gitprobe.TreeDiff) VerifyScope {
 	directSet := make(map[string]struct{})
+	propagateSet := make(map[string]struct{})
 	unownedSet := make(map[string]struct{})
 	conservative := false
 
@@ -445,6 +472,7 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 				baseMod, ok := baseCfg.Modules[name]
 				if !ok || !reflect.DeepEqual(baseMod, curMod) {
 					directSet[name] = struct{}{}
+					propagateSet[name] = struct{}{}
 				}
 			}
 			for name := range baseCfg.Modules {
@@ -458,11 +486,12 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 	}
 
 	for _, d := range diffs {
-		// 1) Explicit module extra_inputs always trigger that module's verify (even if isolated doc).
+		// 1) Explicit module extra_inputs trigger only that module's verify (even if isolated doc),
+		//    matching computeModuleDigest where extra_inputs are module-exclusive.
 		matchedExtra := false
 		for name, mod := range curCfg.Modules {
 			for _, extra := range mod.ExtraInputs {
-				if pathMatchesPrefix(d.Path, extra) {
+				if ExtraInputMatches(d.Path, extra) {
 					directSet[name] = struct{}{}
 					matchedExtra = true
 				}
@@ -475,6 +504,7 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 			if len(owned) > 0 {
 				for _, m := range owned {
 					directSet[m] = struct{}{}
+					propagateSet[m] = struct{}{}
 				}
 			} else {
 				conservative = true
@@ -495,6 +525,7 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 		if len(matchedMods) > 0 {
 			for _, m := range matchedMods {
 				directSet[m] = struct{}{}
+				propagateSet[m] = struct{}{}
 			}
 		} else if !matchedExtra {
 			conservative = true
@@ -513,7 +544,14 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 			required = allModuleNamesSorted(baseCfg.Modules)
 		}
 	} else {
-		required = reverseClosure(direct, curCfg.Modules)
+		reqSet := make(map[string]struct{}, len(directSet))
+		for m := range directSet {
+			reqSet[m] = struct{}{}
+		}
+		for _, m := range reverseClosure(mapKeysSorted(propagateSet), curCfg.Modules) {
+			reqSet[m] = struct{}{}
+		}
+		required = mapKeysSorted(reqSet)
 	}
 	cacheInputs := forwardClosure(required, curCfg.Modules)
 
@@ -680,6 +718,9 @@ func pathMatchesPrefix(p, prefix string) bool {
 }
 
 func reverseClosure(seeds []string, mods map[string]config.ModuleConfig) []string {
+	if len(seeds) == 0 {
+		return nil
+	}
 	rev := make(map[string][]string, len(mods))
 	for name, mod := range mods {
 		for _, dep := range mod.DependsOn {

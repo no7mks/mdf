@@ -19,6 +19,7 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/testutil"
 )
@@ -1758,14 +1759,17 @@ func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
 	//    and passive container parent (catch-all root path='.' without commands) positive vs negative boundary.
 	t.Run("non_covering_boundaries", func(t *testing.T) {
 		mods := map[string]config.ModuleConfig{
-			"a":    {Path: "pkg/a", TestCmd: "echo a"},
-			"b":    {Path: "pkg/b", DependsOn: []string{"a"}},
-			"c":    {Path: "pkg/c", DependsOn: []string{"d"}, TestCmd: "echo c", ExtraInputs: []string{"docs/shared.md"}},
-			"d":    {Path: "pkg/d", ExtraInputs: []string{"docs/shared.md"}},
-			"e":    {Path: "pkg/e", ExtraInputs: []string{"docs/other.md"}},
-			"c2":   {Path: "pkg/c2", DependsOn: []string{"e"}, TestCmd: "echo c2"},
-			"cov":  {Path: "pkg/cov", CoverageMin: 80},
-			"root": {Path: ".", TestCmd: "echo root"},
+			"a":        {Path: "pkg/a", TestCmd: "echo a"},
+			"b":        {Path: "pkg/b", DependsOn: []string{"a"}},
+			"c":        {Path: "pkg/c", DependsOn: []string{"d"}, TestCmd: "echo c", ExtraInputs: []string{"docs/shared.md"}},
+			"d":        {Path: "pkg/d", ExtraInputs: []string{"docs/shared.md"}},
+			"d_biz":    {Path: "pkg/dbiz", ExtraInputs: []string{"scripts/shared.sh"}},
+			"e":        {Path: "pkg/e", ExtraInputs: []string{"docs/other.md"}},
+			"c2":       {Path: "pkg/c2", DependsOn: []string{"e"}, TestCmd: "echo c2"},
+			"cov":      {Path: "pkg/cov", CoverageMin: 80},
+			"root":     {Path: ".", TestCmd: "echo root"},
+			"root_doc": {Path: ".", TestCmd: "echo root", ExtraInputs: []string{"docs/shared.md"}},
+			"root_dot": {Path: ".", TestCmd: "echo root", ExtraInputs: []string{"."}},
 		}
 		rcBase := resolvedContext{candCfg: config.RepoConfig{Modules: mods}}
 		// B depends_on A -> A does NOT cover B!
@@ -1773,14 +1777,28 @@ func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
 		if len(cov1) != 0 || strings.Join(uncov1, ",") != "b" {
 			t.Fatalf("B depends_on A must remain uncovered: cov=%v uncov=%v", cov1, uncov1)
 		}
-		// C depends_on D with matching ExtraInputs -> C covers D; C2 without E's ExtraInputs -> E uncovered; root path="." covers D's ExtraInputs.
+		// C depends_on D with matching ExtraInputs -> C covers D; C2 without E's ExtraInputs -> E uncovered.
 		cov2, uncov2 := classifyTargetCoverage(Options{}, rcBase, []string{"c", "c2", "d", "e"})
 		if strings.Join(cov2["d"], ",") != "c" || strings.Join(uncov2, ",") != "e" {
 			t.Fatalf("extra_inputs boundary unexpected: cov=%v uncov=%v", cov2, uncov2)
 		}
-		covRootExtra, uncovRootExtra := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root"})
-		if strings.Join(covRootExtra["d"], ",") != "root" || len(uncovRootExtra) != 0 {
-			t.Fatalf("root path='.' must cover module with extra_inputs: cov=%v uncov=%v", covRootExtra, uncovRootExtra)
+		// Root path="." covers non-isolated extra_inputs (scripts/shared.sh) and explicit isolated extra_inputs (root_doc),
+		// but MUST NOT implicitly cover isolated docs/shared.md via path="." or extra_inputs=["."] (anti-false-green).
+		covRootBiz, uncovRootBiz := classifyTargetCoverage(Options{}, rcBase, []string{"d_biz", "root"})
+		if strings.Join(covRootBiz["d_biz"], ",") != "root" || len(uncovRootBiz) != 0 {
+			t.Fatalf("root path='.' must cover non-isolated extra_inputs: cov=%v uncov=%v", covRootBiz, uncovRootBiz)
+		}
+		covRootIso, uncovRootIso := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root"})
+		if len(covRootIso) != 0 || strings.Join(uncovRootIso, ",") != "d" {
+			t.Fatalf("root path='.' without extra_inputs must not implicitly cover isolated extra_inputs: cov=%v uncov=%v", covRootIso, uncovRootIso)
+		}
+		covRootDot, uncovRootDot := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root_dot"})
+		if len(covRootDot) != 0 || strings.Join(uncovRootDot, ",") != "d" {
+			t.Fatalf("extra_inputs=['.'] must not implicitly cover isolated extra_inputs: cov=%v uncov=%v", covRootDot, uncovRootDot)
+		}
+		covRootDoc, uncovRootDoc := classifyTargetCoverage(Options{}, rcBase, []string{"d", "root_doc"})
+		if strings.Join(covRootDoc["d"], ",") != "root_doc" || len(uncovRootDoc) != 0 {
+			t.Fatalf("root with explicit docs/shared.md extra_inputs must cover d: cov=%v uncov=%v", covRootDoc, uncovRootDoc)
 		}
 		// Positive coverage_min on cov or CLI --coverage-min > 0 must NOT be waived by root.
 		cov3, uncov3 := classifyTargetCoverage(Options{}, rcBase, []string{"cov", "root"})
@@ -2003,6 +2021,229 @@ func TestVerifyMixedNoCommandCoverageAndGates(t *testing.T) {
 		testutil.AssertErrCode(t, err, ErrVerifyFailed)
 		if repExtra.Reason != "no_runnable_verify_commands" || !strings.Contains(err.Error(), "modules: b") {
 			t.Fatalf("uncovered b extra_inputs must remain blocked: err=%v rep=%+v", err, repExtra)
+		}
+	})
+}
+
+func TestVerifyHardIsolatedPathsExcludedFromModuleDigests(t *testing.T) {
+	cloneEntries := func(src map[string]gitprobe.TreeEntry, extra map[string]gitprobe.TreeEntry) map[string]gitprobe.TreeEntry {
+		out := make(map[string]gitprobe.TreeEntry, len(src)+len(extra))
+		for k, v := range src {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+
+	isolatedEdits := []string{
+		"docs/spec.md",
+		"changes/unreleased/n.md",
+		"AGENTS.md",
+		"pkg/a/AGENTS.md",
+		"CHANGELOG.md",
+		".agents/skills/mdf/SKILL.md",
+		".agents/skills/mdf/agents/openai.yaml",
+		".agents/skills/mdf/boot.sh",
+		".agents/skills/mdf/boot.ps1",
+		".mdf/config.yaml",
+	}
+
+	layouts := []struct {
+		name      string
+		mods      map[string]config.ModuleConfig
+		checkMods []string
+	}{
+		{
+			name:      "root",
+			mods:      map[string]config.ModuleConfig{"a": {Path: ".", TestCmd: "echo a"}},
+			checkMods: []string{"a"},
+		},
+		{
+			name:      "nested",
+			mods:      map[string]config.ModuleConfig{"a": {Path: "pkg/a", TestCmd: "echo a"}},
+			checkMods: []string{"a"},
+		},
+		{
+			name: "nested_with_dependent",
+			mods: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", TestCmd: "echo a"},
+				"b": {Path: "pkg/b", DependsOn: []string{"a"}, TestCmd: "echo b"},
+			},
+			checkMods: []string{"a", "b"},
+		},
+	}
+
+	for _, tc := range layouts {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.RepoConfig{Present: true, Trunk: "v4", MergeMode: "local", Modules: tc.mods}
+			base := map[string]gitprobe.TreeEntry{
+				".mdf/config.yaml": {Mode: "100644", OID: "cfg0"},
+				"pkg/a/f.go":       {Mode: "100644", OID: "a0"},
+				"pkg/b/f.go":       {Mode: "100644", OID: "b0"},
+			}
+			wSrc := cloneEntries(base, map[string]gitprobe.TreeEntry{
+				"pkg/a/f.go": {Mode: "100644", OID: "a1"},
+			})
+			bTree := gitprobe.NewTreeView(base)
+			partBase := partitionTree(gitprobe.NewTreeView(wSrc), cfg, cfg, true)
+			baseDigests := make(map[string]moduleDigest, len(tc.checkMods))
+			for _, m := range tc.checkMods {
+				baseDigests[m] = computeModuleDigest(m, cfg, cfg, true, bTree, partBase, nil)
+				for _, wp := range baseDigests[m].WatchedPaths {
+					if scope.IsHardIsolated(wp, false) || wp == ".mdf/config.yaml" {
+						t.Fatalf("module %q WatchedPaths leaked isolated/config path %q", m, wp)
+					}
+				}
+			}
+
+			// Sequentially adding/mutating every isolated path (and pin-only config blob) must keep all digests identical.
+			cur := cloneEntries(wSrc, nil)
+			for i, rel := range isolatedEdits {
+				cur[rel] = gitprobe.TreeEntry{Mode: "100644", OID: fmt.Sprintf("iso-%d", i)}
+				partCur := partitionTree(gitprobe.NewTreeView(cur), cfg, cfg, true)
+				for _, m := range tc.checkMods {
+					got := computeModuleDigest(m, cfg, cfg, true, bTree, partCur, nil)
+					if got.Digest != baseDigests[m].Digest {
+						t.Fatalf("after editing %q, module %q digest drifted: %s != %s", rel, m, got.Digest, baseDigests[m].Digest)
+					}
+				}
+			}
+
+			// CandidateHead must NOT report false worktree_diverged_from_head when W only adds isolated docs.
+			repo := makeFakeRepo(t)
+			eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+			wWithDocs := cloneEntries(wSrc, map[string]gitprobe.TreeEntry{
+				"docs/spec.md":    {Mode: "100644", OID: "doc1"},
+				"pkg/a/AGENTS.md": {Mode: "100644", OID: "ag1"},
+			})
+			repHead, err := Run(context.Background(), Options{
+				Repo:            repo,
+				EffectiveConfig: eff,
+				Probe:           makeProbe(repo, "feat/head-iso", base, wSrc, wWithDocs, nil),
+				Candidate:       CandidateHead,
+				Runner:          &mockRunner{},
+			})
+			if err != nil || !repHead.OK || repHead.Reason == "worktree_diverged_from_head" {
+				t.Fatalf("uncommitted isolated docs must not break CandidateHead verify: err=%v rep=%+v", err, repHead)
+			}
+
+			// Contrast: non-managed .agents/skills/mdf/rogue.sh or skills/mdf/SKILL.md MUST change root digest.
+			if tc.name == "root" {
+				for _, biz := range []string{".agents/skills/mdf/rogue.sh", "skills/mdf/SKILL.md"} {
+					wBiz := cloneEntries(wSrc, map[string]gitprobe.TreeEntry{biz: {Mode: "100644", OID: "biz1"}})
+					got := computeModuleDigest("a", cfg, cfg, true, bTree, partitionTree(gitprobe.NewTreeView(wBiz), cfg, cfg, true), nil)
+					if got.Digest == baseDigests["a"].Digest {
+						t.Fatalf("non-isolated %q must invalidate root module digest", biz)
+					}
+				}
+			}
+		})
+	}
+
+	// Paired #103 negative + recovery: root path="." without extra_inputs must not cover command-less d with isolated extra_inputs;
+	// adding docs/shared.md to root.ExtraInputs recovers in-place.
+	t.Run("root_isolated_extra_inputs_paired_negative_and_recovery", func(t *testing.T) {
+		repo := makeFakeRepo(t)
+		cfgBad := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"root": {Path: ".", TestCmd: "echo root"},
+				"d":    {Path: "pkg/d", ExtraInputs: []string{"docs/shared.md"}},
+			},
+		}
+		bTree := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "c0"},
+			"pkg/d/d.go":       {Mode: "100644", OID: "d0"},
+			"docs/shared.md":   {Mode: "100644", OID: "s0"},
+		}
+		wDocOnly := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "c0"},
+			"pkg/d/d.go":       {Mode: "100644", OID: "d0"},
+			"docs/shared.md":   {Mode: "100644", OID: "s1"},
+		}
+		probeDoc := makeProbe(repo, "feat/root-iso-extra", bTree, wDocOnly, wDocOnly, nil)
+		before := testutil.SnapshotDir(t, repo.Root)
+		rBad := &mockRunner{}
+		repBad, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgBad, TargetRef: "v4"},
+			Probe: probeDoc, Runner: rBad,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repBad.Reason != "no_runnable_verify_commands" || len(rBad.Calls()) != 0 {
+			t.Fatalf("expected uncovered d failure with 0 dispatches on doc-only edit, got err=%v rep=%+v calls=%d", err, repBad, len(rBad.Calls()))
+		}
+		testutil.AssertRepoUnchanged(t, repo.Root, before)
+
+		// Also when pkg/d/d.go + docs/shared.md both change (targets=[d, root]), d must STILL be rejected (anti-false-green).
+		wBoth := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "c0"},
+			"pkg/d/d.go":       {Mode: "100644", OID: "d1"},
+			"docs/shared.md":   {Mode: "100644", OID: "s1"},
+		}
+		probeBoth := makeProbe(repo, "feat/root-iso-extra", bTree, wBoth, wBoth, nil)
+		rBothBad := &mockRunner{}
+		repBothBad, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgBad, TargetRef: "v4"},
+			Probe: probeBoth, Runner: rBothBad,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repBothBad.Reason != "no_runnable_verify_commands" {
+			t.Fatalf("expected uncovered d failure when both code and isolated extra_inputs change, got err=%v rep=%+v", err, repBothBad)
+		}
+
+		cfgOK := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"root": {Path: ".", ExtraInputs: []string{"docs/shared.md"}, TestCmd: "echo root"},
+				"d":    {Path: "pkg/d", ExtraInputs: []string{"docs/shared.md"}},
+			},
+		}
+		rOK := &mockRunner{}
+		repOK, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgOK, TargetRef: "v4"},
+			Probe: probeBoth, Runner: rOK,
+		})
+		if err != nil || !repOK.OK || len(rOK.Calls()) != 1 {
+			t.Fatalf("in-place recovery with explicit root extra_inputs failed: err=%v rep=%+v calls=%d", err, repOK, len(rOK.Calls()))
+		}
+		byMod := map[string]ModuleReport{}
+		for _, m := range repOK.Modules {
+			byMod[m.Name] = m
+		}
+		if byMod["d"].Status != "covered" || byMod["d"].Reason != "covered_by:root" {
+			t.Fatalf("expected d covered_by:root after recovery, got %+v", byMod["d"])
+		}
+	})
+
+	// Broad extra_inputs: ["."] must ignore isolated docs/config in partitionTree while hashing non-isolated files.
+	t.Run("broad_root_extra_inputs_excludes_isolated", func(t *testing.T) {
+		cfg := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "local",
+			Modules: map[string]config.ModuleConfig{
+				"a": {Path: "pkg/a", ExtraInputs: []string{"."}, TestCmd: "echo a"},
+			},
+		}
+		bMap := map[string]gitprobe.TreeEntry{
+			".mdf/config.yaml": {Mode: "100644", OID: "c0"},
+			"pkg/a/f.go":       {Mode: "100644", OID: "a0"},
+			"scripts/gen.sh":   {Mode: "100644", OID: "s0"},
+		}
+		bTree := gitprobe.NewTreeView(bMap)
+		d0 := computeModuleDigest("a", cfg, cfg, true, bTree, partitionTree(bTree, cfg, cfg, true), nil)
+		wDoc := cloneEntries(bMap, map[string]gitprobe.TreeEntry{
+			"docs/spec.md":     {Mode: "100644", OID: "doc1"},
+			".mdf/config.yaml": {Mode: "100644", OID: "c1"},
+		})
+		dDoc := computeModuleDigest("a", cfg, cfg, true, bTree, partitionTree(gitprobe.NewTreeView(wDoc), cfg, cfg, true), nil)
+		if dDoc.Digest != d0.Digest {
+			t.Fatalf("extra_inputs=['.'] must not hash isolated docs or .mdf/config.yaml")
+		}
+		wBiz := cloneEntries(bMap, map[string]gitprobe.TreeEntry{"scripts/gen.sh": {Mode: "100644", OID: "s1"}})
+		dBiz := computeModuleDigest("a", cfg, cfg, true, bTree, partitionTree(gitprobe.NewTreeView(wBiz), cfg, cfg, true), nil)
+		if dBiz.Digest == d0.Digest {
+			t.Fatalf("extra_inputs=['.'] must still hash non-isolated business files")
 		}
 	})
 }

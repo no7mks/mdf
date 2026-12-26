@@ -174,50 +174,131 @@ modules:
     path: pkg/a
     extra_inputs:
       - docs/spec.md
-    test_cmd: "true"
+    test_cmd: "echo a"
   b:
     path: pkg/b
     depends_on: [a]
-    test_cmd: "true"
+    test_cmd: "echo b"
   c:
     path: pkg/c
-    test_cmd: "true"
+    test_cmd: "echo c"
 `
 	dir := initTwoModRepo(t, cfgYAML)
+	runGit(t, dir, "checkout", "v4")
 	writeFileRel(t, dir, "pkg/c/c.go", "package c\n")
 	runGit(t, dir, "add", "pkg/c/c.go")
 	runGit(t, dir, "commit", "-m", "add c")
+	runGit(t, dir, "checkout", "-B", "feat/test", "v4")
 
-	// Warm full cache for all 3 modules.
-	repo, eff, probe := probeAndOpts(t, dir)
+	// 1) COLD cache: modify ONLY docs/spec.md (extra_inputs of module a).
+	//    Plan and execution must select and dispatch ONLY module a (never reverse dependent b).
+	writeFileRel(t, dir, "docs/spec.md", "v2\n")
+	repoCold, effCold, probeCold := probeAndOpts(t, dir)
+	planCold, err := Plan(Options{Repo: repoCold, EffectiveConfig: effCold, Probe: probeCold})
+	if err != nil || !planCold.OK || strings.Join(planCold.RequiredModules, ",") != "a" || len(planCold.Waves) != 1 || strings.Join(planCold.Waves[0], ",") != "a" {
+		t.Fatalf("cold extra_inputs plan must select only [a], got err=%v plan=%+v", err, planCold)
+	}
+	rCold := &mockRunner{}
+	repCold, err := Run(context.Background(), Options{
+		Repo: repoCold, EffectiveConfig: effCold, Probe: probeCold, Runner: rCold,
+	})
+	if err != nil || !repCold.OK || repCold.DispatchedCommands != 1 || len(rCold.Calls()) != 1 ||
+		strings.Join(repCold.RequiredModules, ",") != "a" || len(repCold.Modules) != 1 || repCold.Modules[0].Name != "a" || repCold.Modules[0].Status != "passed" {
+		t.Fatalf("cold extra_inputs run must dispatch only a, got err=%v rep=%+v calls=%v", err, repCold, rCold.Calls())
+	}
+	// Immediate hot re-run hits cache with 0 dispatches and stays scoped to [a].
+	rColdHot := &mockRunner{}
+	repColdHot, err := Run(context.Background(), Options{
+		Repo: repoCold, EffectiveConfig: effCold, Probe: probeCold, Runner: rColdHot,
+	})
+	if err != nil || !repColdHot.OK || repColdHot.DispatchedCommands != 0 || len(rColdHot.Calls()) != 0 ||
+		strings.Join(repColdHot.RequiredModules, ",") != "a" || len(repColdHot.Modules) != 1 || repColdHot.Modules[0].Status != "cached" {
+		t.Fatalf("hot extra_inputs rerun must hit cache for [a] only, got err=%v rep=%+v calls=%d", err, repColdHot, len(rColdHot.Calls()))
+	}
+
+	// 2) HOT cache (pre-warmed full verify for a, b, c): edit docs/spec.md again -> still selects & dispatches ONLY a!
 	rWarm := &mockRunner{}
 	repWarm, err := Run(context.Background(), Options{
-		Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true, Runner: rWarm,
+		Repo: repoCold, EffectiveConfig: effCold, Probe: probeCold, Full: true, NoCache: true, Runner: rWarm,
 	})
 	if err != nil || !repWarm.OK || len(rWarm.Calls()) != 3 {
 		t.Fatalf("warm full failed: err=%v rep=%+v calls=%d", err, repWarm, len(rWarm.Calls()))
 	}
-
-	// Modify docs/spec.md (extra_inputs of module a ONLY).
-	writeFileRel(t, dir, "docs/spec.md", "v2\n")
+	writeFileRel(t, dir, "docs/spec.md", "v3\n")
 	repo2, eff2, probe2 := probeAndOpts(t, dir)
+	planHot, err := Plan(Options{Repo: repo2, EffectiveConfig: eff2, Probe: probe2})
+	if err != nil || !planHot.OK || strings.Join(planHot.RequiredModules, ",") != "a" {
+		t.Fatalf("hot extra_inputs plan must select only [a], got err=%v plan=%+v", err, planHot)
+	}
 	rInc := &mockRunner{}
 	repInc, err := Run(context.Background(), Options{
 		Repo: repo2, EffectiveConfig: eff2, Probe: probe2, Runner: rInc,
 	})
-	if err != nil || !repInc.OK {
-		t.Fatalf("extra_inputs incremental run failed: err=%v rep=%+v", err, repInc)
+	if err != nil || !repInc.OK || repInc.DispatchedCommands != 1 || len(rInc.Calls()) != 1 ||
+		strings.Join(repInc.RequiredModules, ",") != "a" || len(repInc.Modules) != 1 || repInc.Modules[0].Name != "a" || repInc.Modules[0].Status != "passed" {
+		t.Fatalf("hot extra_inputs run must dispatch only a, got err=%v rep=%+v calls=%v", err, repInc, rInc.Calls())
 	}
-	// Module a must re-run (1 dispatch); reverse dependent b hits cache (0 dispatch); c untouched (0 dispatch).
-	if repInc.DispatchedCommands != 1 || len(rInc.Calls()) != 1 {
-		t.Fatalf("expected exactly 1 dispatch for mod a, got rep=%+v calls=%d", repInc, len(rInc.Calls()))
+
+	// 3) Contrast: normal source edit in pkg/a/a.go preserves reverse dependency closure [a, b] (2 dispatches).
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\nvar X = 2\n")
+	repo3, eff3, probe3 := probeAndOpts(t, dir)
+	rSrc := &mockRunner{}
+	repSrc, err := Run(context.Background(), Options{
+		Repo: repo3, EffectiveConfig: eff3, Probe: probe3, Runner: rSrc,
+	})
+	if err != nil || !repSrc.OK || strings.Join(repSrc.RequiredModules, ",") != "a,b" || repSrc.DispatchedCommands != 2 || len(rSrc.Calls()) != 2 {
+		t.Fatalf("source edit in a must still trigger [a b] with 2 dispatches, got err=%v rep=%+v calls=%d", err, repSrc, len(rSrc.Calls()))
 	}
-	byName := map[string]ModuleReport{}
-	for _, m := range repInc.Modules {
-		byName[m.Name] = m
+}
+
+func TestGitVerifyIsolatedEditsKeepHotCacheAcrossRootAndNested(t *testing.T) {
+	isolatedPaths := []string{
+		"docs/spec.md",
+		"changes/unreleased/n.md",
+		"AGENTS.md",
+		"pkg/a/AGENTS.md",
+		"CHANGELOG.md",
+		".agents/skills/mdf/SKILL.md",
 	}
-	if byName["a"].Status != "passed" || byName["b"].Status != "cached" {
-		t.Fatalf("expected a=passed b=cached, got a=%+v b=%+v", byName["a"], byName["b"])
+	cases := []struct {
+		name         string
+		cfg          string
+		wantColdDisp int
+	}{
+		{
+			name:         "root",
+			cfg:          "trunk: v4\nmodules:\n  a:\n    path: .\n    test_cmd: \"echo a\"\n",
+			wantColdDisp: 1,
+		},
+		{
+			name:         "nested_with_dependent",
+			cfg:          "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo a\"\n  b:\n    path: pkg/b\n    depends_on: [a]\n    test_cmd: \"echo b\"\n",
+			wantColdDisp: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initTwoModRepo(t, tc.cfg)
+			writeFileRel(t, dir, "pkg/a/a.go", "package a\nvar A = 1\n")
+			runGit(t, dir, "add", "pkg/a/a.go")
+			runGit(t, dir, "commit", "-m", "feat: edit a")
+
+			repo, eff, probe := probeAndOpts(t, dir)
+			rCold := &mockRunner{}
+			repCold, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Runner: rCold})
+			if err != nil || !repCold.OK || repCold.DispatchedCommands != tc.wantColdDisp {
+				t.Fatalf("cold run failed: err=%v rep=%+v", err, repCold)
+			}
+			for _, rel := range isolatedPaths {
+				writeFileRel(t, dir, rel, "# "+rel+"\n")
+				repoI, effI, probeI := probeAndOpts(t, dir)
+				rHot := &mockRunner{}
+				repHot, err := Run(context.Background(), Options{Repo: repoI, EffectiveConfig: effI, Probe: probeI, Runner: rHot})
+				if err != nil || !repHot.OK || repHot.DispatchedCommands != 0 || len(rHot.Calls()) != 0 {
+					t.Fatalf("isolated edit %q busted cache for %s: err=%v rep=%+v calls=%d", rel, tc.name, err, repHot, len(rHot.Calls()))
+				}
+			}
+		})
 	}
 }
 

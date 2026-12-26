@@ -207,7 +207,7 @@ func TestScopeVerifyClosuresExtraInputsAndUnownedRoot(t *testing.T) {
 		t.Errorf("expected contracts & review_rules attached to CodeReviewScope, got %+v", proj.Worktree.CodeReview)
 	}
 
-	// 2) Editing extra_inputs doc triggers only config (+ dependents) verify without entering code_digest.
+	// 2) Editing extra_inputs doc triggers ONLY config verify (no reverse closure) without entering code_digest.
 	wExtra := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
 		"internal/config/config.go": {Mode: "100644", OID: "c1"},
 		"docs/extra-input.md":       {Mode: "100644", OID: "e1"},
@@ -223,8 +223,10 @@ func TestScopeVerifyClosuresExtraInputsAndUnownedRoot(t *testing.T) {
 	if !projExtra.Worktree.CodeReview.EmptyScope {
 		t.Errorf("extra_inputs doc must not pollute code_digest, got %+v", projExtra.Worktree.CodeReview)
 	}
-	if !reflect.DeepEqual(projExtra.Worktree.Verify.DirectModules, []string{"config"}) {
-		t.Errorf("extra_inputs must trigger config verify, got %+v", projExtra.Worktree.Verify)
+	if !reflect.DeepEqual(projExtra.Worktree.Verify.DirectModules, []string{"config"}) ||
+		!reflect.DeepEqual(projExtra.Worktree.Verify.RequiredModules, []string{"config"}) ||
+		!reflect.DeepEqual(projExtra.Worktree.Verify.CacheInputModules, []string{"config", "errcode"}) {
+		t.Errorf("extra_inputs must trigger only config verify without reverse closure, got %+v", projExtra.Worktree.Verify)
 	}
 
 	// 3) Unowned root file go.mod triggers ConservativeAll=true (#81) and excludes *_test.go from FactScope.
@@ -792,5 +794,108 @@ func TestScopeCheckIncludesDeletionsWithoutExpandingVerifyCRFA(t *testing.T) {
 	}
 	if !foundCustomDoc {
 		t.Errorf("ManagedPrefixes missing explicit module.Docs: %v", prefixes)
+	}
+}
+
+func TestScopeExtraInputMatchingAndIsolation(t *testing.T) {
+	// 1) ExtraInputMatches / MatchesAnyExtraInput truth table.
+	matchCases := []struct {
+		path   string
+		prefix string
+		want   bool
+	}{
+		{"docs/spec.md", "docs/spec.md", true},
+		{"docs/specs/v1.md", "docs/specs", true},
+		{"docs/spec.md", "docs", true},
+		{"changes/unreleased/n.md", "changes", true},
+		{"AGENTS.md", "AGENTS.md", true},
+		{"pkg/a/AGENTS.md", "pkg/a/AGENTS.md", true},
+		{".agents/skills/mdf/SKILL.md", ".agents/skills/mdf/SKILL.md", true},
+		{"docs/spec.md", ".", false},
+		{"pkg/shared/AGENTS.md", "pkg/shared", false},
+		{"pkg/shared/data.json", "pkg/shared", true},
+		{"scripts/gen.sh", ".", true},
+		{".mdf/config.yaml", ".", false},
+		{".mdf/config.yaml", ".mdf/config.yaml", true},
+		{"pkg/a/f.go", "pkg/b", false},
+	}
+	for _, tc := range matchCases {
+		if got := scope.ExtraInputMatches(tc.path, tc.prefix); got != tc.want {
+			t.Errorf("ExtraInputMatches(%q, %q) = %v, want %v", tc.path, tc.prefix, got, tc.want)
+		}
+	}
+	if !scope.MatchesAnyExtraInput("docs/specs/v1.md", []string{".", "docs/specs"}) {
+		t.Error("MatchesAnyExtraInput should match explicit docs/specs")
+	}
+	if scope.MatchesAnyExtraInput("docs/spec.md", []string{".", "pkg/a"}) {
+		t.Error("MatchesAnyExtraInput must not match isolated doc via broad prefixes")
+	}
+
+	// 2) B depends_on A: extra_inputs-only edits stay local to A (file & dir), broad "." ignores isolated docs,
+	//    dual opt-in runs A+B, and source/contract edits keep reverse closure.
+	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go":       {Mode: "100644", OID: "a1"},
+		"pkg/b/b.go":       {Mode: "100644", OID: "b1"},
+		"docs/spec.md":     {Mode: "100644", OID: "d1"},
+		"docs/specs/v1.md": {Mode: "100644", OID: "ds1"},
+	})
+	withDelta := func(changes map[string]string) gitprobe.TreeView {
+		m := base.Entries()
+		for k, oid := range changes {
+			m[k] = gitprobe.TreeEntry{Mode: "100644", OID: oid}
+		}
+		return gitprobe.NewTreeView(m)
+	}
+	runProj := func(aExtra, bExtra, contracts []string, changes map[string]string) scope.Projection {
+		w := withDelta(changes)
+		return scope.Project(scope.ProjectInput{
+			RepoRoot: "/repo",
+			Config: config.RepoConfig{
+				Present:   true,
+				Trunk:     "v4",
+				MergeMode: "local",
+				Contracts: contracts,
+				Modules: map[string]config.ModuleConfig{
+					"a": {Path: "pkg/a", ExtraInputs: aExtra},
+					"b": {Path: "pkg/b", DependsOn: []string{"a"}, ExtraInputs: bExtra},
+				},
+			},
+			Probe: gitprobe.ProbeResult{Branch: "feat/iso", B: base, H: w, W: w},
+		})
+	}
+
+	// Explicit file extra_inputs on A -> RequiredModules=[a] only, CR empty.
+	pFile := runProj([]string{"docs/spec.md"}, nil, nil, map[string]string{"docs/spec.md": "d2"})
+	if !pFile.Worktree.CodeReview.EmptyScope || !reflect.DeepEqual(pFile.Worktree.Verify.RequiredModules, []string{"a"}) {
+		t.Fatalf("isolated extra_inputs file must select only [a]: %+v", pFile.Worktree)
+	}
+	// Legal directory extra_inputs on A -> RequiredModules=[a] only.
+	pDir := runProj([]string{"docs/specs"}, nil, nil, map[string]string{"docs/specs/v1.md": "ds2"})
+	if !reflect.DeepEqual(pDir.Worktree.Verify.RequiredModules, []string{"a"}) {
+		t.Fatalf("isolated extra_inputs dir must select only [a]: %+v", pDir.Worktree.Verify)
+	}
+	// Broad "." extra_inputs ignores isolated doc but catches non-isolated file without ConservativeAll.
+	pDotDoc := runProj([]string{"."}, nil, nil, map[string]string{"docs/spec.md": "d2"})
+	if !pDotDoc.Worktree.Verify.EmptyScope {
+		t.Fatalf("broad extra_inputs '.' must ignore isolated doc: %+v", pDotDoc.Worktree.Verify)
+	}
+	pDotBiz := runProj([]string{"."}, nil, nil, map[string]string{"scripts/gen.sh": "s1"})
+	if pDotBiz.Worktree.Verify.ConservativeAll || !reflect.DeepEqual(pDotBiz.Worktree.Verify.RequiredModules, []string{"a"}) {
+		t.Fatalf("broad extra_inputs '.' should match non-isolated file for [a] only: %+v", pDotBiz.Worktree.Verify)
+	}
+	// Both A and B opt into docs/spec.md -> [a b].
+	pBoth := runProj([]string{"docs/spec.md"}, []string{"docs/spec.md"}, nil, map[string]string{"docs/spec.md": "d2"})
+	if !reflect.DeepEqual(pBoth.Worktree.Verify.RequiredModules, []string{"a", "b"}) {
+		t.Fatalf("both opting into docs/spec.md must select [a b]: %+v", pBoth.Worktree.Verify)
+	}
+	// Source change alongside extra_inputs keeps reverse closure [a b].
+	pSrc := runProj([]string{"docs/spec.md"}, nil, nil, map[string]string{"docs/spec.md": "d2", "pkg/a/a.go": "a2"})
+	if !reflect.DeepEqual(pSrc.Worktree.Verify.RequiredModules, []string{"a", "b"}) {
+		t.Fatalf("source edit must preserve reverse closure [a b]: %+v", pSrc.Worktree.Verify)
+	}
+	// Global contract change preserves ConservativeAll [a b].
+	pContract := runProj([]string{"docs/spec.md"}, nil, []string{"docs/spec.md"}, map[string]string{"docs/spec.md": "d2"})
+	if !pContract.Worktree.Verify.ConservativeAll || !reflect.DeepEqual(pContract.Worktree.Verify.RequiredModules, []string{"a", "b"}) {
+		t.Fatalf("contract edit must preserve ConservativeAll [a b]: %+v", pContract.Worktree.Verify)
 	}
 }
