@@ -45,6 +45,9 @@ jobs:
       - name: Run base test suite
         run: CGO_ENABLED=0 go test -count=1 -timeout=60s -p 1 ./...
 
+      - name: Run uninstrumented release notes perf test
+        run: CGO_ENABLED=0 MDF_PERF_10K=1 go test -count=1 -timeout=60s -v -run '^TestPerfRenderReleaseNotes$' ./internal/release
+
       - name: Run race detector on internal packages
         run: CGO_ENABLED=1 go test -race -count=1 ./internal/...
 

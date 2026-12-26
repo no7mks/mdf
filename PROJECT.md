@@ -19,6 +19,7 @@
 | **竞态检查（`race`）** | `CGO_ENABLED=1 go test -race -count=1 ./internal/...`（`release` 档运行 `./...`） | 零 Data Race 报告 |
 
 - **分组仅用于按需诊断**：保留 Unit、真实临时 Git（`TestGit*`）与常规 E2E（`TestE2E*`）全部行为覆盖，取消 Unit `5s`、Git `15s` 与基础套件 `20s` 耗时门禁；日常不要求额外分组复跑，发现明显耗时退化时再按需运行 `-skip '^TestGit\|^TestE2E'` / `-run '^TestGit'` / `-run '^TestE2E'` 定位重复构建或建仓开销；纯逻辑单测覆盖率目标仍为 `≥ 90%`（产品 CLI / 探针 / 索引毫秒级性能预算不变）。
+- **无插桩性能测试与 CI 调度口径**：功能测试、`-race` 与覆盖率插桩套件仅校验行为与数据竞争，不判渲染或毫秒级延迟门槛；渲染耗时断言在无 `-race`、无 `-cover` 下通过既有 `MDF_PERF_10K=1` 入口显式执行（CI 单独运行 `CGO_ENABLED=0 MDF_PERF_10K=1 go test -count=1 -timeout=60s -v -run '^TestPerfRenderReleaseNotes$' ./internal/release`，不全局注入该开关）。CI 基础测试套件附带 `-p 1` 以避免受限 Runner 跨包并发争用，并保留 `-timeout=60s` 单包防挂死时限。
 
 ### 2.2 持续衡量的两档测试（仅作用于 MDF 自身）
 
