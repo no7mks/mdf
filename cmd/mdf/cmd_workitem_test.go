@@ -626,9 +626,10 @@ func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
 }
 
 func TestWorkItemCLI_BugRegressionPartialAndCloseOut_N5A07_N5A08_N5A09(t *testing.T) {
-	// Not parallel so private jots SHA-256 check can isolate MDF_CONFIG_HOME cleanly.
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
 	cfgHome := t.TempDir()
-	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+	env := []string{"MDF_CONFIG_HOME=" + cfgHome, "XDG_CONFIG_HOME=" + cfgHome, "HOME=" + cfgHome}
 
 	testCountFile := filepath.Join(t.TempDir(), "test-runs.log")
 	cfgYAML := `trunk: v4
@@ -679,8 +680,8 @@ func TestBug(t *testing.T) {
 	})
 	reg := buildTestWorkItemRegistry(mc)
 
-	// Private jot created before close-out to verify zero touch on close-out
-	code, jotOut, errS := runInProcCLI(reg, repoDir, "jot", "--local", "--repo", "acme-test/synth", "keep me safe")
+	// Private jot created in isolated MDF_CONFIG_HOME before close-out to verify zero touch on close-out
+	code, jotOut, errS := runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "--repo", "acme-test/synth", "keep me safe")
 	if code != 0 || errS != "" {
 		t.Fatalf("jot --local: %d %s %s", code, jotOut, errS)
 	}
@@ -1091,5 +1092,141 @@ func TestWorkItemCLI_InvalidUsageAndSubprocessE2E_N5A10(t *testing.T) {
 	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "subprocess jot")
 	if code != 0 || errS != "" || !strings.Contains(out, `"created_local"`) {
 		t.Fatalf("subprocess 'mdf jot --local' failed: %d %s %s", code, out, errS)
+	}
+}
+
+func TestWorkItemCLI_FlagParsersAndProviderResolution(t *testing.T) {
+	t.Parallel()
+
+	// Exercise provider.go remote.origin.url resolution (GitHub URL vs non-GitHub bare URL vs missing origin)
+	_, repoGH, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoGH, "add", ".")
+	runGitDel(t, repoGH, "commit", "-m", "chore: init")
+	gitR := gitprobe.ExecGitRunner{}
+	execR := forge.OSExecRunner{}
+
+	// No origin -> resolveWorkItemClient returns (nil, "", false, nil); resolvePRClient & resolveCloseOutPRClient fail
+	if c, _, has, err := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); err != nil || has || c != nil {
+		t.Fatalf("no origin resolveWorkItemClient = (%v, %v, %v)", c, has, err)
+	}
+	_, err := resolvePRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	_, err = resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+
+	// Non-GitHub remote -> resolveCloseOutPRClient returns (nil, nil) without --pr, errors with --pr
+	runGitDel(t, repoGH, "remote", "add", "origin", "/tmp/non-gh-bare.git")
+	if c, cErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0); cErr != nil || c != nil {
+		t.Fatalf("non-gh resolveCloseOutPRClient = (%v, %v)", c, cErr)
+	}
+	_, err = resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 12)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+
+	// GitHub remote -> all 3 resolvers return *github.Client
+	runGitDel(t, repoGH, "remote", "set-url", "origin", "https://github.com/acme-test/synth.git")
+	if c, slug, has, wErr := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); wErr != nil || !has || c == nil || slug != "acme-test/synth" {
+		t.Fatalf("gh resolveWorkItemClient = (%v, %q, %v, %v)", c, slug, has, wErr)
+	}
+	if c, pErr := resolvePRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); pErr != nil || c == nil {
+		t.Fatalf("gh resolvePRClient = (%v, %v)", c, pErr)
+	}
+	if c, coErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0); coErr != nil || c == nil {
+		t.Fatalf("gh resolveCloseOutPRClient = (%v, %v)", c, coErr)
+	}
+	// Explicit --repo slug path
+	explicitRef, _ := forge.ValidateRepoSlug("acme-test/other")
+	if c, slug, has, wErr := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "acme-test/other", explicitRef); wErr != nil || !has || c == nil || slug != "acme-test/other" {
+		t.Fatalf("explicit resolveWorkItemClient = (%v, %q, %v, %v)", c, slug, has, wErr)
+	}
+	if c, coErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "acme-test/other", explicitRef, 1); coErr != nil || c == nil {
+		t.Fatalf("explicit resolveCloseOutPRClient = (%v, %v)", c, coErr)
+	}
+
+	// Inline --flag=val, duplicate flag, and missing-value parser coverage across jot/rfc/tree/fix/start
+	bf := filepath.Join(t.TempDir(), "body.md")
+	_ = os.WriteFile(bf, []byte("hello"), 0o644)
+
+	if _, err := parseJotArgs([]string{"--body-file=" + bf, "--repo=acme-test/synth", "idea"}); err != nil {
+		t.Fatalf("parseJotArgs inline: %v", err)
+	}
+	if _, err := parseJotArgs([]string{"promote", "#1", "--to=bug", "--title=new", "--dry-run"}); err != nil {
+		t.Fatalf("parseJotArgs promote inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"--local=true", "x"},
+		{"--dry-run=1", "x"},
+		{"--local", "--local", "x"},
+		{"--body", "a", "--body-file", bf, "x"},
+		{"--body-file", "", "x"},
+		{"--body"},
+		{"promote", "--local", "#1", "--to", "bug"},
+		{"promote", "#1", "--to", "bug", "--title", "  "},
+		{"list", "--local", "extra"},
+		{"list", "--body", "x", "--local"},
+		{"list", "--dry-run", "--local"},
+		{"--open-review", "x"},
+		{"--to", "bug", "x"},
+		{"--title", "a", "x"},
+	} {
+		if _, err := parseJotArgs(bad); err == nil {
+			t.Errorf("parseJotArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseRFCArgs([]string{"#1", "--reviewers=a,b", "--finalize", "--yolo", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseRFCArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{},
+		{"#1", "#2"},
+		{"#1", "--reviewers", "a,"},
+		{"#1", "--record-review", ""},
+		{"#1", "--publish-round=1"},
+		{"#1", "--finalize=1"},
+		{"#1", "--owner-confirmed=1"},
+		{"#1", "--yolo=1"},
+		{"#1", "--adjudication", "@"},
+		{"#1", "--revise-body", ""},
+		{"#1", "--adjudication", "ok"},
+		{"#1", "--record-review", bf, "--record-review", bf},
+		{"#1", "--repo", "bad"},
+	} {
+		if _, err := parseRFCArgs(bad); err == nil {
+			t.Errorf("parseRFCArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseTreeArgs([]string{"--offline", "--kind=bug", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseTreeArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{{"--offline=1"}, {"--offline", "--offline"}, {"--kind"}, {"--repo"}, {"--bogus"}} {
+		if _, err := parseTreeArgs(bad); err == nil {
+			t.Errorf("parseTreeArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseFixArgs([]string{"#5", "--branch=fix/5", "--from=v4", "--require-test=a:T", "--partial", "--until=pr", "--once", "--yolo", "--sudo=reason", "--hypothesis=h", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseFixArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"--branch"}, {"--from"}, {"--require-test"}, {"--partial=1"}, {"--once=1"}, {"--yolo=1"},
+		{"--until", "bogus"}, {"--sudo", "  "}, {"--hypothesis", "  "}, {"--repo", "bad"}, {"--bogus"},
+		{"--branch", "a", "--branch", "b"}, {"--partial", "--partial"},
+	} {
+		if _, err := parseFixArgs(bad); err == nil {
+			t.Errorf("parseFixArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseStartCLIArgs([]string{"#5", "feat/5", "--from=v4", "--partial", "--require-test=a:T", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseStartCLIArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{}, {"#1", "b1", "b2"}, {"b1", "b2"}, {"--partial", "--partial", "b1"},
+		{"--require-test"}, {"--repo"}, {"--repo", "acme-test/synth", "--repo", "acme-test/synth", "b1"},
+	} {
+		if _, err := parseStartCLIArgs(bad); err == nil {
+			t.Errorf("parseStartCLIArgs(%v) expected error", bad)
+		}
 	}
 }
