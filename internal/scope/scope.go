@@ -759,7 +759,7 @@ func pathMatchesPrefix(p, prefix string) bool {
 	if prefix == "." {
 		return true
 	}
-	return p == prefix || strings.HasPrefix(p, prefix+"/")
+	return strings.HasPrefix(p, prefix) && (len(p) == len(prefix) || p[len(prefix)] == '/')
 }
 
 func reverseClosure(seeds []string, mods map[string]config.ModuleConfig) []string {

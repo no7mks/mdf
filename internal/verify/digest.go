@@ -45,16 +45,6 @@ type treePartition struct {
 	contractPrefix []string
 }
 
-func pathMatchesPrefix(p, prefix string) bool {
-	if prefix == "" {
-		return false
-	}
-	if prefix == "." {
-		return true
-	}
-	return p == prefix || strings.HasPrefix(p, prefix+"/")
-}
-
 func sortedUniqueStrings(items []string) []string {
 	if len(items) == 0 {
 		return nil
@@ -167,7 +157,7 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 				ownedByMod = true
 			}
 			for _, mm := range bySeg[seg] {
-				if pathMatchesPrefix(filePath, mm.path) {
+				if scope.PathMatchesPrefix(filePath, mm.path) {
 					p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
 					ownedByMod = true
 				}
@@ -196,7 +186,7 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 
 		isContract := false
 		for _, cp := range p.contractPrefix {
-			if pathMatchesPrefix(filePath, cp) {
+			if scope.PathMatchesPrefix(filePath, cp) {
 				p.contractFiles[filePath] = entry
 				isContract = true
 				break
@@ -305,7 +295,7 @@ func computeModuleDigest(
 	hashContractsState(h, bTree, part, func(cp string) bool {
 		ownedAny := false
 		for name, m := range candCfg.Modules {
-			if pathMatchesPrefix(cp, m.Path) {
+			if scope.PathMatchesPrefix(cp, m.Path) {
 				ownedAny = true
 				if _, inClosure := closureSet[name]; inClosure {
 					return true
