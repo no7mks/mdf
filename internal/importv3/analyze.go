@@ -661,17 +661,17 @@ func collectFactDocs(tree gitprobe.TreeView, factRoots []string) []string {
 	return docs
 }
 
-func validateAndStripGlob(raw string) (prefix string, hadMidGlob bool, err error) {
+func stripTrailingGlobs(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
-		return "", false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
 	}
 	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
-		return "", false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
+		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
 	}
 	for _, seg := range strings.Split(s, "/") {
 		if seg == ".." {
-			return "", false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
+			return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
 		}
 	}
 	trimmed := s
@@ -682,10 +682,16 @@ func validateAndStripGlob(raw string) (prefix string, hadMidGlob bool, err error
 		case strings.HasSuffix(trimmed, "/*"):
 			trimmed = strings.TrimSuffix(trimmed, "/*")
 		default:
-			goto doneStrip
+			return trimmed, nil
 		}
 	}
-doneStrip:
+}
+
+func validateAndStripGlob(raw string) (prefix string, hadMidGlob bool, err error) {
+	trimmed, err := stripTrailingGlobs(raw)
+	if err != nil {
+		return "", false, err
+	}
 	if idx := strings.IndexAny(trimmed, "*?["); idx >= 0 {
 		hadMidGlob = true
 		before := trimmed[:idx]
@@ -706,30 +712,10 @@ doneStrip:
 }
 
 func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[string]struct{}) (prefixes []string, hadMidGlob bool, err error) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
-		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
+	trimmed, err := stripTrailingGlobs(raw)
+	if err != nil {
+		return nil, false, err
 	}
-	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
-		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
-	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == ".." {
-			return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
-		}
-	}
-	trimmed := s
-	for {
-		switch {
-		case strings.HasSuffix(trimmed, "/**"):
-			trimmed = strings.TrimSuffix(trimmed, "/**")
-		case strings.HasSuffix(trimmed, "/*"):
-			trimmed = strings.TrimSuffix(trimmed, "/*")
-		default:
-			goto doneStrip
-		}
-	}
-doneStrip:
 	if trimmed == "" {
 		trimmed = "."
 	}

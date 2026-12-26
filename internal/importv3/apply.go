@@ -617,34 +617,6 @@ type migrationCheckOutcome struct {
 	AllowedExact map[check.Finding]bool
 }
 
-func sortAndDedupeFindings(findings []check.Finding) []check.Finding {
-	if len(findings) == 0 {
-		return nil
-	}
-	out := append([]check.Finding(nil), findings...)
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.Rule != b.Rule {
-			return a.Rule < b.Rule
-		}
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		return a.Message < b.Message
-	})
-	dedup := out[:0]
-	for _, f := range out {
-		if len(dedup) > 0 && dedup[len(dedup)-1] == f {
-			continue
-		}
-		dedup = append(dedup, f)
-	}
-	return dedup
-}
-
 func formatBlockingCheckError(blocking []check.Finding, total int) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d blocking check finding(s) (%d total)", len(blocking), total)
@@ -740,7 +712,7 @@ func classifyMigrationFindings(
 				Message: "unmanaged file under .agents/skills/mdf/ blocks pinned check --full (will not be deleted automatically)",
 			})
 		}
-		findings = sortAndDedupeFindings(findings)
+		findings = check.SortAndDedupeFindings(findings)
 	}
 
 	if len(findings) == 0 {
@@ -765,10 +737,11 @@ func classifyMigrationFindings(
 		return migrationCheckOutcome{}, idxErr
 	}
 	preRep, preErr := check.Run(check.Input{
-		Mode:       check.ModeFull,
-		Config:     preCfg,
-		TargetTree: baseTree,
-		ReadBlob:   preReader,
+		Mode:        check.ModeFull,
+		Config:      preCfg,
+		TargetTree:  baseTree,
+		TargetIndex: preIdx,
+		ReadBlob:    preReader,
 	})
 	if preErr != nil {
 		if code, ok := errcode.CodeOf(preErr); !ok || code != errcode.ErrCheckFailed {

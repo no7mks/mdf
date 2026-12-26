@@ -64,6 +64,7 @@ type Input struct {
 	BaseConfig   *config.RepoConfig
 	BaseTree     gitprobe.TreeView
 	TargetTree   gitprobe.TreeView
+	TargetIndex  *factindex.Index
 	CheckScope   scope.CheckScope
 	ReadBlob     factindex.BlobReader
 	ReadBaseBlob factindex.BlobReader
@@ -88,9 +89,13 @@ func Run(in Input) (Report, error) {
 }
 
 func runFull(in Input, thinFindings []Finding) (Report, error) {
-	idx, err := factindex.Build(in.Config, in.TargetTree, in.ReadBlob)
-	if err != nil {
-		return Report{}, err
+	idx := in.TargetIndex
+	if idx == nil {
+		var err error
+		idx, err = factindex.Build(in.Config, in.TargetTree, in.ReadBlob)
+		if err != nil {
+			return Report{}, err
+		}
 	}
 
 	var findings []Finding
@@ -787,13 +792,18 @@ func checkChangelogFull(tree gitprobe.TreeView, readBlob factindex.BlobReader) (
 	return findings, nil
 }
 
-func finalizeReport(rep Report) (Report, error) {
-	if len(rep.Findings) == 0 {
-		rep.Findings = []Finding{}
-		return rep, nil
+// SortAndDedupeFindings returns a sorted, deduplicated copy of findings ordered by
+// (Rule, Path, Line, Message), preserving nil vs non-nil empty slice semantics.
+func SortAndDedupeFindings(findings []Finding) []Finding {
+	if len(findings) == 0 {
+		if findings == nil {
+			return nil
+		}
+		return []Finding{}
 	}
-	sort.Slice(rep.Findings, func(i, j int) bool {
-		a, b := rep.Findings[i], rep.Findings[j]
+	out := append([]Finding(nil), findings...)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
 		if a.Rule != b.Rule {
 			return a.Rule < b.Rule
 		}
@@ -805,14 +815,22 @@ func finalizeReport(rep Report) (Report, error) {
 		}
 		return a.Message < b.Message
 	})
-	dedup := rep.Findings[:0]
-	for _, f := range rep.Findings {
+	dedup := out[:0]
+	for _, f := range out {
 		if len(dedup) > 0 && dedup[len(dedup)-1] == f {
 			continue
 		}
 		dedup = append(dedup, f)
 	}
-	rep.Findings = dedup
+	return dedup
+}
+
+func finalizeReport(rep Report) (Report, error) {
+	if len(rep.Findings) == 0 {
+		rep.Findings = []Finding{}
+		return rep, nil
+	}
+	rep.Findings = SortAndDedupeFindings(rep.Findings)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d check finding(s)", len(rep.Findings))

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1846,12 +1847,15 @@ func TestGitP6HistoricalDebtContinuationAndHalfPinProtection(t *testing.T) {
 	if readFileStr(t, repoA, "changes/1.0.0/bad.json") != origBadJSON || readFileStr(t, repoA, "CHANGELOG.md") != origChangelog {
 		t.Fatalf("P-6 must never rewrite historical files")
 	}
-	// Standalone check --full MUST remain strict and fail with all 5 findings!
+	// Standalone check --full MUST remain strict and fail with all 5 findings in identical deterministic order!
 	rInfoA, _ := gitprobe.DiscoverRepo(repoA)
 	diskRep, diskErr := verifyPostWriteOnDisk(rInfoA, "main", gitprobe.ExecGitRunner{})
 	testutil.AssertErrCode(t, diskErr, errcode.ErrCheckFailed)
 	if len(diskRep.Findings) != 5 {
 		t.Fatalf("standalone check --full findings = %d, want 5: %+v", len(diskRep.Findings), diskRep.Findings)
+	}
+	if !reflect.DeepEqual(planRes.CheckFindings, res1.CheckFindings) || !reflect.DeepEqual(res1.CheckFindings, res2.CheckFindings) || !reflect.DeepEqual(res2.CheckFindings, diskRep.Findings) {
+		t.Fatalf("P-6 findings ordering mismatch across plan/apply/noop/standalone:\nplan=%+v\napply=%+v\nnoop=%+v\ndisk=%+v", planRes.CheckFindings, res1.CheckFindings, res2.CheckFindings, diskRep.Findings)
 	}
 
 	// Subcase B: First-time pinned apply on independent repo + half-pin boot.sh negative with same-site recovery.
@@ -1961,10 +1965,23 @@ func TestGitN10N12N13N14MigrationBlockersAndPreservation(t *testing.T) {
 	_, err = Run(context.Background(), Options{RepoRoot: repo13, Apply: true, Unpinned: true, RepoSlug: "synth/n13", Client: mock13})
 	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
 	testutil.AssertRepoUnchanged(t, repo13, snap13)
+	if mock13.createCalls != 0 {
+		t.Fatalf("N-13 blocked run must perform 0 remote creates, got %d", mock13.createCalls)
+	}
 	writeFile(t, repo13, "docs/system/app/overview.md", "---\ntitle: \"Ov\"\nevidence:\n  - path: \"src/app.go\"\n---\n# Ov\n\nOld [jot](#jot-0001).\n")
 	res13, err := Run(context.Background(), Options{RepoRoot: repo13, Apply: true, Unpinned: true, RepoSlug: "synth/n13", Client: mock13})
 	if err != nil || !res13.Applied || res13.CheckFullReady || len(res13.CheckFindings) != 1 || res13.CheckFindings[0].Rule != check.RuleDeadLink {
 		t.Fatalf("N-13 recovery unexpected: err=%v res=%+v", err, res13)
+	}
+	res13Rerun, err := Run(context.Background(), Options{RepoRoot: repo13, Apply: true, Unpinned: true, RepoSlug: "synth/n13", Client: mock13})
+	if err != nil || !res13Rerun.Noop || res13Rerun.Applied || res13Rerun.CheckFullReady || !reflect.DeepEqual(res13Rerun.CheckFindings, res13.CheckFindings) {
+		t.Fatalf("N-13 dead-link-only rerun unexpected: err=%v res=%+v", err, res13Rerun)
+	}
+	rInfo13, _ := gitprobe.DiscoverRepo(repo13)
+	diskRep13, diskErr13 := verifyPostWriteOnDisk(rInfo13, "main", gitprobe.ExecGitRunner{})
+	testutil.AssertErrCode(t, diskErr13, errcode.ErrCheckFailed)
+	if !reflect.DeepEqual(diskRep13.Findings, res13.CheckFindings) {
+		t.Fatalf("N-13 standalone check --full findings = %+v, want %+v", diskRep13.Findings, res13.CheckFindings)
 	}
 
 	// N-14(1): In-process classifier blocks dropped disposable_ignored (Pre=existingCfg vs Cand),

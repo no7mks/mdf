@@ -1321,3 +1321,82 @@ func TestMultiPathRefsAndEscapedBracketTracksDualMode(t *testing.T) {
 		t.Fatalf("expected RuleTracksEmpty for malformed glob, got %+v", repBad.Findings)
 	}
 }
+
+func TestSortAndDedupeFindingsAndTargetIndexReuse(t *testing.T) {
+	t.Parallel()
+	if got := check.SortAndDedupeFindings(nil); got != nil {
+		t.Fatalf("SortAndDedupeFindings(nil) = %#v, want nil", got)
+	}
+	if got := check.SortAndDedupeFindings([]check.Finding{}); got == nil || len(got) != 0 {
+		t.Fatalf("SortAndDedupeFindings([]) = %#v, want non-nil empty slice", got)
+	}
+	raw := []check.Finding{
+		{Rule: check.RuleDeadLink, Path: "b.md", Line: 2, Message: "m2"},
+		{Rule: check.RuleChangelogFormat, Path: "a.md", Line: 1, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m2"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 2, Message: "m9"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+	}
+	origCopy := append([]check.Finding(nil), raw...)
+	got := check.SortAndDedupeFindings(raw)
+	if !reflect.DeepEqual(raw, origCopy) {
+		t.Fatalf("SortAndDedupeFindings mutated caller slice")
+	}
+	want := []check.Finding{
+		{Rule: check.RuleChangelogFormat, Path: "a.md", Line: 1, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 2, Message: "m9"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m2"},
+		{Rule: check.RuleDeadLink, Path: "b.md", Line: 2, Message: "m2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SortAndDedupeFindings() = %+v, want %+v", got, want)
+	}
+
+	// TargetIndex reuse in ModeFull produces identical findings with 0 redundant doc reads.
+	cfg := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"app": {Path: "src"}},
+	}
+	blobs := map[string]string{
+		"src/app.go":         "package src\n",
+		"docs/system/app.md": "# App\n\n[broken](missing.md)\n",
+	}
+	tree := treeOf(blobs)
+	idx, err := factindex.Build(cfg, tree, memBlobs(blobs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repFresh, errFresh := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: tree,
+		ReadBlob:   memBlobs(blobs),
+	})
+	testutil.AssertErrCode(t, errFresh, errcode.ErrCheckFailed)
+
+	docReads := 0
+	countingReader := func(p string) ([]byte, error) {
+		if strings.HasPrefix(p, "docs/") {
+			docReads++
+		}
+		return memBlobs(blobs)(p)
+	}
+	repReused, errReused := check.Run(check.Input{
+		Mode:        check.ModeFull,
+		Config:      cfg,
+		TargetTree:  tree,
+		TargetIndex: idx,
+		ReadBlob:    countingReader,
+	})
+	testutil.AssertErrCode(t, errReused, errcode.ErrCheckFailed)
+	if !reflect.DeepEqual(repReused, repFresh) {
+		t.Fatalf("reused TargetIndex report mismatch: got %+v, want %+v", repReused, repFresh)
+	}
+	if docReads != 0 {
+		t.Fatalf("TargetIndex reuse performed %d redundant doc reads, want 0", docReads)
+	}
+}
