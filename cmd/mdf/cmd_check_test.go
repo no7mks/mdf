@@ -478,3 +478,161 @@ func TestE2EReleaseCheckExtendedEdgeCases(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, before)
 	}
 }
+
+func TestGitDistSourceAndIgnoredArtifactsPaired(t *testing.T) {
+	isolateUserConfig(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitStatusTest(t, repo, "branch", "-M", "v4")
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := "trunk: v4\nmerge_mode: local\nsource_roots: [pkg]\nfact_roots: [docs/system]\nmodules:\n  dist:\n    path: pkg/dist\n  a:\n    path: pkg/a\n"
+	writeFile(".mdf/config.yaml", cfg)
+	writeFile(".gitignore", "/dist/\npkg/a/ignored-dist/\n")
+	writeFile("pkg/dist/f.go", "package dist\n")
+	writeFile("pkg/a/dist/out.go", "package dist\n")
+	writeFile("docs/system/dist.md", "# Dist\n")
+	writeFile("docs/system/a.md", "# A\n")
+	runGitStatusTest(t, repo, "add", ".")
+	runGitStatusTest(t, repo, "commit", "-m", "chore: init")
+	runGitStatusTest(t, repo, "checkout", "-b", "feat/dist-e2e")
+
+	runInProc := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		ctx := &Context{Stdout: &out, Stderr: &errBuf, WorkDir: repo, Registry: defaultRegistry}
+		cmd, ok := defaultRegistry.Lookup(args[0])
+		if !ok {
+			t.Fatalf("unknown command %q", args[0])
+		}
+		if err := cmd.Run(ctx, args[1:]); err != nil {
+			return writeError(&errBuf, err), out.String(), errBuf.String()
+		}
+		return 0, out.String(), errBuf.String()
+	}
+
+	// 1) Real .gitignore build artifacts MUST NOT enter check/fa/status.
+	writeFile("dist/bundle.js", "console.log('ignored');\n")
+	writeFile("pkg/a/ignored-dist/bundle.js", "console.log('ignored');\n")
+	code, out, errStr := runInProc("check")
+	if code != 0 || errStr != "" {
+		t.Fatalf("check with ignored artifacts failed: rc=%d err=%s", code, errStr)
+	}
+	var ckEnv checkCLIEnvelope
+	if err := json.Unmarshal([]byte(out), &ckEnv); err != nil || !ckEnv.Data.EmptyScope {
+		t.Fatalf("expected empty check scope for gitignored dist artifacts, got err=%v data=%+v", err, ckEnv.Data)
+	}
+	fCodeIg, fOutIg, fErrIg := runInProc("fa")
+	if fCodeIg != 0 || fErrIg != "" || !strings.Contains(fOutIg, `"empty_scope": true`) {
+		t.Fatalf("expected empty fa scope for gitignored dist artifacts, rc=%d err=%s out=%s", fCodeIg, fErrIg, fOutIg)
+	}
+
+	// 2) Tracked pkg/dist/f.go & pkg/a/dist/out.go changes across W and H -> check, fa & status aligned.
+	writeFile("pkg/dist/f.go", "package dist\nvar V = 1\n")
+	writeFile("pkg/a/dist/out.go", "package dist\nvar W = 2\n")
+	for _, phase := range []string{"W", "H"} {
+		if phase == "H" {
+			runGitStatusTest(t, repo, "add", "pkg/dist/f.go", "pkg/a/dist/out.go")
+			runGitStatusTest(t, repo, "commit", "-m", "feat: edit dist sources")
+		}
+		sCode, sOut, sErr := runInProc("status")
+		if sCode != 0 || sErr != "" {
+			t.Fatalf("%s status failed: rc=%d err=%s", phase, sCode, sErr)
+		}
+		var stEnv struct {
+			Data struct {
+				Scope struct {
+					Worktree struct {
+						Check struct {
+							EmptyScope bool `json:"empty_scope"`
+						} `json:"check"`
+						Fact struct {
+							EmptyScope bool `json:"empty_scope"`
+						} `json:"fact"`
+					} `json:"worktree"`
+					Head struct {
+						Check struct {
+							EmptyScope bool `json:"empty_scope"`
+						} `json:"check"`
+						Fact struct {
+							EmptyScope bool `json:"empty_scope"`
+						} `json:"fact"`
+					} `json:"head"`
+				} `json:"scope"`
+				Route struct {
+					Fact struct {
+						Status string `json:"status"`
+					} `json:"fact"`
+				} `json:"route"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(sOut), &stEnv); err != nil {
+			t.Fatalf("%s status json error: %v", phase, err)
+		}
+		if stEnv.Data.Scope.Worktree.Check.EmptyScope || stEnv.Data.Scope.Worktree.Fact.EmptyScope || stEnv.Data.Route.Fact.Status != "pending" {
+			t.Fatalf("%s status mismatch: %+v", phase, stEnv.Data)
+		}
+		if phase == "H" && (stEnv.Data.Scope.Head.Check.EmptyScope || stEnv.Data.Scope.Head.Fact.EmptyScope) {
+			t.Fatalf("H status head scope must be non-empty: %+v", stEnv.Data.Scope.Head)
+		}
+
+		cCode, cOut, cErr := runInProc("check")
+		if cCode != 0 || cErr != "" {
+			t.Fatalf("%s check failed: rc=%d err=%s", phase, cCode, cErr)
+		}
+		var rep checkCLIEnvelope
+		if err := json.Unmarshal([]byte(cOut), &rep); err != nil || rep.Data.EmptyScope || rep.Data.SourcesCount != 2 {
+			t.Fatalf("%s check expected EmptyScope=false SourcesCount=2, got err=%v data=%+v", phase, err, rep.Data)
+		}
+
+		faArgs := []string{"fa"}
+		if phase == "H" {
+			faArgs = []string{"fa", "--candidate", "head"}
+		}
+		fCode, fOut, fErr := runInProc(faArgs...)
+		if fCode != 0 || fErr != "" {
+			t.Fatalf("%s fa failed: rc=%d err=%s", phase, fCode, fErr)
+		}
+		var faEnv struct {
+			Data struct {
+				Status          string   `json:"status"`
+				EmptyScope      bool     `json:"empty_scope"`
+				ImpactedSources []string `json:"impacted_sources"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(fOut), &faEnv); err != nil || faEnv.Data.EmptyScope || faEnv.Data.Status != "needs_audit" || len(faEnv.Data.ImpactedSources) != 2 {
+			t.Fatalf("%s fa expected needs_audit with 2 impacted sources, got err=%v data=%+v", phase, err, faEnv.Data)
+		}
+	}
+
+	// 3) #103 paired negative: unowned tracked pkg/wild/dist/u.go fails check with ERR_CHECK_FAILED,
+	//    stdout == "", repo unchanged, then recovers cleanly after removing/owning it.
+	writeFile("pkg/wild/dist/u.go", "package dist\nvar Wild = 1\n")
+	before := testutil.SnapshotDir(t, repo)
+	uCode, uOut, uErr := runInProc("check")
+	testutil.AssertExitErrCode(t, uCode, uOut, uErr, 1, errcode.ErrCheckFailed)
+	if !strings.Contains(uErr, "unowned_source") {
+		t.Fatalf("expected unowned_source in stderr, got: %s", uErr)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	if err := os.Remove(filepath.Join(repo, "pkg", "wild", "dist", "u.go")); err != nil {
+		t.Fatal(err)
+	}
+	recCode, recOut, recErr := runInProc("check")
+	if recCode != 0 || recErr != "" {
+		t.Fatalf("recovery check failed: rc=%d err=%s", recCode, recErr)
+	}
+	var recEnv checkCLIEnvelope
+	if err := json.Unmarshal([]byte(recOut), &recEnv); err != nil || recEnv.Data.EmptyScope {
+		t.Fatalf("recovery check expected non-empty pass, got err=%v data=%+v", err, recEnv.Data)
+	}
+}

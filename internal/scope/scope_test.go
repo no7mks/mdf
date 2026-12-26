@@ -899,3 +899,114 @@ func TestScopeExtraInputMatchingAndIsolation(t *testing.T) {
 		t.Fatalf("contract edit must preserve ConservativeAll [a b]: %+v", pContract.Worktree.Verify)
 	}
 }
+
+func TestScopeDistSourceAndArtifactExclusion(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:           true,
+		Trunk:             "v4",
+		MergeMode:         "local",
+		SourceRoots:       []string{"pkg", "internal"},
+		FactRoots:         []string{"docs/system"},
+		DisposableIgnored: []string{"pkg/a/dist/ignored"},
+		Modules: map[string]config.ModuleConfig{
+			"dist":  {Path: "pkg/dist"},
+			"a":     {Path: "pkg/a"},
+			"idist": {Path: "internal/dist"},
+		},
+	}
+	rootOnlyCfg := config.RepoConfig{
+		Present: true,
+		Trunk:   "v4",
+		Modules: map[string]config.ModuleConfig{"root": {Path: "."}},
+	}
+	modOnlyCfg := config.RepoConfig{
+		Present: true,
+		Trunk:   "v4",
+		Modules: map[string]config.ModuleConfig{"dist": {Path: "pkg/dist"}},
+	}
+	defaultCfg := config.RepoConfig{Present: false}
+
+	cases := []struct {
+		name string
+		cfg  config.RepoConfig
+		path string
+		want bool
+	}{
+		{"explicit pkg/dist source", cfg, "pkg/dist/f.go", false},
+		{"module-only pkg/dist without source_roots", modOnlyCfg, "pkg/dist/f.go", false},
+		{"nested pkg/a/dist source", cfg, "pkg/a/dist/out.go", false},
+		{"internal/dist source", cfg, "internal/dist/upgrade.go", false},
+		{"build dir under source_root stays excluded", cfg, "pkg/build/out.js", true},
+		{"build dir under module stays excluded", cfg, "pkg/a/build/out.js", true},
+		{"fact doc under build dir stays excluded", cfg, "docs/system/build/gen.md", true},
+		{"fact doc under dist dir stays excluded", cfg, "docs/system/dist/gen.md", true},
+		{"default fact root dist dir stays excluded", defaultCfg, "docs/system/dist/gen.md", true},
+		{"no slash filename", cfg, "dist.go", false},
+		{"top-level dist outside contract", cfg, "dist/out.md", true},
+		{"top-level build outside contract", cfg, "build/out.md", true},
+		{"root-only module keeps dist excluded", rootOnlyCfg, "dist/bundle.js", true},
+		{"vendor inside module stays excluded", cfg, "pkg/a/vendor/lib.go", true},
+		{"vendor inside dist stays excluded", cfg, "pkg/dist/vendor/lib.go", true},
+		{"node_modules stays excluded", cfg, "pkg/a/node_modules/x/index.js", true},
+		{"gen stays excluded", cfg, "pkg/a/gen/foo.go", true},
+		{"generated stays excluded", cfg, "pkg/a/generated/bar.go", true},
+	}
+	for _, tc := range cases {
+		if got := scope.IsExcludedDirForConfig(tc.path, tc.cfg); got != tc.want {
+			t.Errorf("%s: IsExcludedDirForConfig(%q) = %v, want %v", tc.name, tc.path, got, tc.want)
+		}
+	}
+	if !scope.IsExcludedDirSegment("pkg/dist/f.go") || scope.IsExcludedDirSegment("dist.go") {
+		t.Errorf("context-free IsExcludedDirSegment contract drifted")
+	}
+
+	// Projection W & H consistency: tracked dist sources enter Check/Fact/Verify/CR;
+	// disposable_ignored, vendor, build, and fact-root dist/build stay empty across both Check and Fact.
+	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/dist/f.go":             {Mode: "100644", OID: "d1"},
+		"pkg/a/dist/out.go":         {Mode: "100644", OID: "o1"},
+		"pkg/a/dist/ignored/out.js": {Mode: "100644", OID: "i1"},
+		"pkg/a/vendor/lib.go":       {Mode: "100644", OID: "v1"},
+		"pkg/build/out.js":          {Mode: "100644", OID: "b1"},
+		"pkg/a/build/out.js":        {Mode: "100644", OID: "ab1"},
+		"docs/system/build/gen.md":  {Mode: "100644", OID: "db1"},
+		"docs/system/dist/gen.md":   {Mode: "100644", OID: "dd1"},
+	})
+	wSrc := base.Entries()
+	wSrc["pkg/dist/f.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "d2"}
+	wSrc["pkg/a/dist/out.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "o2"}
+	pSrc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/dist", B: base, H: gitprobe.NewTreeView(wSrc), W: gitprobe.NewTreeView(wSrc)},
+	})
+	wantPaths := []string{"pkg/a/dist/out.go", "pkg/dist/f.go"}
+	for label, cand := range map[string]scope.CandidateScope{"W": pSrc.Worktree, "H": pSrc.Head} {
+		if cand.Check.EmptyScope || !reflect.DeepEqual(cand.Check.ChangedPaths, wantPaths) {
+			t.Errorf("%s Check = %+v, want %v", label, cand.Check, wantPaths)
+		}
+		if cand.Fact.EmptyScope || !reflect.DeepEqual(cand.Fact.ChangedBehaviorSources, wantPaths) {
+			t.Errorf("%s Fact = %+v, want %v", label, cand.Fact, wantPaths)
+		}
+		if cand.Verify.EmptyScope || cand.CodeReview.EmptyScope {
+			t.Errorf("%s Verify/CR must remain non-empty: V=%+v CR=%+v", label, cand.Verify, cand.CodeReview)
+		}
+	}
+
+	wExcl := base.Entries()
+	wExcl["pkg/a/dist/ignored/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "i2"}
+	wExcl["pkg/a/vendor/lib.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "v2"}
+	wExcl["pkg/build/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "b2"}
+	wExcl["pkg/a/build/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "ab2"}
+	wExcl["docs/system/build/gen.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "db2"}
+	wExcl["docs/system/dist/gen.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "dd2"}
+	pExcl := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/excl", B: base, H: gitprobe.NewTreeView(wExcl), W: gitprobe.NewTreeView(wExcl)},
+	})
+	if !pExcl.Worktree.Check.EmptyScope || !pExcl.Worktree.Fact.EmptyScope || !pExcl.Head.Check.EmptyScope || !pExcl.Head.Fact.EmptyScope {
+		t.Errorf("disposable_ignored/vendor/build/fact-root dist must keep Check & Fact empty, got W=(%+v,%+v) H=(%+v,%+v)",
+			pExcl.Worktree.Check, pExcl.Worktree.Fact, pExcl.Head.Check, pExcl.Head.Fact)
+	}
+}

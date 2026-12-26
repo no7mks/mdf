@@ -884,12 +884,12 @@ func diffsMayTouchFactDomain(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) b
 				}
 			}
 			isADR := p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
-			if scope.MatchesAnyPrefix(p, factRoots) && !isADR && !scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) && !factindex.IsExcludedDirSegment(p) {
+			if scope.MatchesAnyPrefix(p, factRoots) && !isADR && !scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) && !scope.IsExcludedDirForConfig(p, cfg) {
 				return true
 			}
 			continue
 		}
-		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || factindex.IsTestFile(p) || factindex.IsGeneratedFile(p) {
+		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || factindex.IsTestFile(p) || factindex.IsGeneratedFileForConfig(p, cfg) {
 			continue
 		}
 		if scope.MatchesAnyPrefix(p, cfg.SourceRoots) {

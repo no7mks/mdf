@@ -178,9 +178,16 @@ func IsTestFile(p string) bool {
 
 // IsGeneratedFile reports whether p is a generated source file or lives under an excluded directory segment.
 func IsGeneratedFile(p string) bool {
-	if IsExcludedDirSegment(p) {
-		return true
-	}
+	return IsExcludedDirSegment(p) || isGeneratedFilename(p)
+}
+
+// IsGeneratedFileForConfig reports whether p is a generated source file or lives under a
+// default-excluded directory segment under cfg.
+func IsGeneratedFileForConfig(p string, cfg config.RepoConfig) bool {
+	return scope.IsExcludedDirForConfig(p, cfg) || isGeneratedFilename(p)
+}
+
+func isGeneratedFilename(p string) bool {
 	base := p
 	if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
 		base = p[slash+1:]
@@ -404,7 +411,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		}
 		isReviewRule := reviewRuleMatcher.match(p)
 		isExplicitDoc := explicitModDocMatcher.match(p)
-		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || IsExcludedDirSegment(p)
+		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
 
 		// Markdown classification: FactDocs vs OrdinaryCheckDocs.
 		if strings.HasSuffix(p, ".md") {
@@ -433,7 +440,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			}
 			return
 		}
-		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || IsGeneratedFile(p) {
+		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || IsGeneratedFileForConfig(p, cfg) {
 			return
 		}
 		if modName, ok := modTrie.longestMatch(p); ok {

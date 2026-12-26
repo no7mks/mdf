@@ -533,7 +533,7 @@ func computeAffectedModules(
 			affected[mod] = struct{}{}
 		}
 		isBehavioralOrContract := scope.MatchesAnyPrefix(p, cfg.Contracts) ||
-			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFile(p) && !strings.HasSuffix(p, ".md"))
+			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFileForConfig(p, cfg) && !strings.HasSuffix(p, ".md"))
 		for name, mc := range cfg.Modules {
 			if (isBehavioralOrContract && scope.PathMatchesPrefix(p, mc.Path)) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
 				affected[name] = struct{}{}

@@ -569,7 +569,7 @@ func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, dif
 	var factDocs, contracts, rules, sources []string
 	for _, d := range diffs {
 		p := d.Path
-		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) {
+		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg) {
 			factDocs = append(factDocs, p)
 		}
 		if isContractPath(p, curCfg, baseCfg, baseValid) {
@@ -578,7 +578,7 @@ func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, dif
 		if isReviewRulePath(p, curCfg, baseCfg, baseValid) {
 			rules = append(rules, p)
 		}
-		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) {
+		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg) {
 			sources = append(sources, p)
 		}
 	}
@@ -608,15 +608,21 @@ func isExplicitModuleDocPath(p string, curCfg, baseCfg config.RepoConfig, baseVa
 	return false
 }
 
-// IsExcludedDirSegment reports whether any directory segment of p matches an excluded
-// third-party or generated directory name (vendor, node_modules, dist, build, gen, generated).
-// The filename segment itself is never treated as a directory segment.
-func IsExcludedDirSegment(p string) bool {
+type dirSegClass uint8
+
+const (
+	dirSegNone dirSegClass = iota
+	dirSegArtifact
+	dirSegStrict
+)
+
+func classifyExcludedDirSegment(p string) dirSegClass {
 	slash := strings.LastIndexByte(p, '/')
 	if slash < 0 {
-		return false
+		return dirSegNone
 	}
 	dir := p[:slash]
+	class := dirSegNone
 	for len(dir) > 0 {
 		next := strings.IndexByte(dir, '/')
 		var seg string
@@ -628,11 +634,50 @@ func IsExcludedDirSegment(p string) bool {
 			dir = dir[next+1:]
 		}
 		switch seg {
-		case "vendor", "node_modules", "dist", "build", "gen", "generated":
+		case "vendor", "node_modules", "build", "gen", "generated":
+			return dirSegStrict
+		case "dist":
+			class = dirSegArtifact
+		}
+	}
+	return class
+}
+
+func isExplicitNonRootContractScope(p string, cfg config.RepoConfig) bool {
+	for _, root := range cfg.SourceRoots {
+		if root != "" && root != "." && pathMatchesPrefix(p, root) {
+			return true
+		}
+	}
+	for _, mod := range cfg.Modules {
+		if mod.Path != "" && mod.Path != "." && pathMatchesPrefix(p, mod.Path) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsExcludedDirSegment reports whether any directory segment of p matches an excluded
+// third-party or generated directory name (vendor, node_modules, dist, build, gen, generated).
+// The filename segment itself is never treated as a directory segment.
+func IsExcludedDirSegment(p string) bool {
+	return classifyExcludedDirSegment(p) != dirSegNone
+}
+
+// IsExcludedDirForConfig reports whether p falls under a default-excluded third-party or
+// artifact directory segment under cfg. Third-party, build, and generated directories (vendor,
+// node_modules, build, gen, generated) remain excluded by default; dist is excluded by default
+// outside explicit non-root source_roots or module paths so declared source code under dist
+// directories is never silently dropped.
+func IsExcludedDirForConfig(p string, cfg config.RepoConfig) bool {
+	switch classifyExcludedDirSegment(p) {
+	case dirSegStrict:
+		return true
+	case dirSegArtifact:
+		return !isExplicitNonRootContractScope(p, cfg)
+	default:
+		return false
+	}
 }
 
 func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []gitprobe.TreeDiff) CheckScope {
@@ -646,8 +691,8 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
 			p == "CHANGELOG.md" || p == "changes" || strings.HasPrefix(p, "changes/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) ||
-			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirSegment(p)) {
+			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg)) ||
+			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg)) {
 			paths = append(paths, p)
 		}
 	}
