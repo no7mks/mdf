@@ -212,9 +212,11 @@ func pruneRelevantBaseContracts(
 }
 
 // classifyIncremental performs orthogonal 3-way classification (changed D / reference R / unchanged)
-// relative to the last reviewed snapshot S_0.
+// relative to the last reviewed snapshot S_0. fullEntries is the un-narrowed current P_our used to
+// detect real path withdrawals and contract pruning scope even under narrow diagnostic filtering.
 func classifyIncremental(
 	entries []scope.CodeReviewEntry,
+	fullEntries []scope.CodeReviewEntry,
 	relContracts []scope.TreeRef,
 	candCfg, baseCfg config.RepoConfig,
 	curRules []scope.TreeRef,
@@ -245,6 +247,41 @@ func classifyIncremental(
 		prevEntries[pe.Path] = pe
 	}
 
+	curFullPaths := make(map[string]struct{}, len(fullEntries))
+	for _, e := range fullEntries {
+		curFullPaths[e.Path] = struct{}{}
+	}
+	allContractPrefixes := append(append([]string(nil), candCfg.Contracts...), baseCfg.Contracts...)
+	var withdrawn []scope.CodeReviewEntry
+	wMods := make(map[string]struct{})
+	wContractAffected := make(map[string]struct{})
+	wGlobalContract := false
+	for _, pe := range prevSnap.Entries {
+		if _, ok := curFullPaths[pe.Path]; ok {
+			continue
+		}
+		withdrawn = append(withdrawn, pe)
+		mods := matchModulesByPath(pe.Path, candCfg.Modules)
+		if len(mods) == 0 {
+			mods = matchModulesByPath(pe.Path, baseCfg.Modules)
+		}
+		for _, m := range mods {
+			wMods[m] = struct{}{}
+		}
+		if scope.MatchesAnyPrefix(pe.Path, allContractPrefixes) {
+			if len(mods) == 0 {
+				wGlobalContract = true
+			} else {
+				for _, m := range mods {
+					wContractAffected[m] = struct{}{}
+				}
+				for _, m := range reverseClosure(mods, candCfg.Modules) {
+					wContractAffected[m] = struct{}{}
+				}
+			}
+		}
+	}
+
 	openPaths := make(map[string]struct{})
 	for _, f := range findings {
 		if f.Status == FindingOpen && f.Path != "" {
@@ -257,7 +294,7 @@ func classifyIncremental(
 
 	// Detect upstream BaseContracts changes while ignoring cross-round pruning scope shifts.
 	prevRelScope := buildRelevantContractScope(prevSnap.Entries, candCfg, baseCfg)
-	curRelScope := buildRelevantContractScope(sortedEntries, candCfg, baseCfg)
+	curRelScope := buildRelevantContractScope(fullEntries, candCfg, baseCfg)
 	globalUpstreamChanged, upstreamAffectedMods, upstreamChangedPaths := diffBaseContracts(prevSnap.BaseContracts, relContracts, prevRelScope, curRelScope, candCfg.Modules)
 
 	// Pass 1: identify changed (D).
@@ -266,6 +303,29 @@ func classifyIncremental(
 	dMods := make(map[string]struct{})
 	dContractAffected := make(map[string]struct{})
 	globalChangedContract := false
+	addChanged := func(e scope.CodeReviewEntry, reason string) {
+		mods := matchModulesByPath(e.Path, candCfg.Modules)
+		for _, m := range mods {
+			dMods[m] = struct{}{}
+		}
+		if scope.MatchesAnyPrefix(e.Path, candCfg.Contracts) {
+			if len(mods) == 0 {
+				globalChangedContract = true
+			} else {
+				for _, m := range mods {
+					dContractAffected[m] = struct{}{}
+				}
+				for _, m := range reverseClosure(mods, candCfg.Modules) {
+					dContractAffected[m] = struct{}{}
+				}
+			}
+		}
+		changed = append(changed, classifiedEntry{
+			Entry:  e,
+			Reason: reason,
+			Module: primaryModuleForPath(e.Path, candCfg.Modules),
+		})
+	}
 
 	for _, e := range sortedEntries {
 		reason := ""
@@ -283,34 +343,58 @@ func classifyIncremental(
 			reason = "review_rules_changed"
 		}
 		if reason != "" {
-			mods := matchModulesByPath(e.Path, candCfg.Modules)
-			for _, m := range mods {
-				dMods[m] = struct{}{}
-			}
-			if scope.MatchesAnyPrefix(e.Path, candCfg.Contracts) {
-				if len(mods) == 0 {
-					globalChangedContract = true
-				} else {
-					for _, m := range mods {
-						dContractAffected[m] = struct{}{}
-					}
-					for _, m := range reverseClosure(mods, candCfg.Modules) {
-						dContractAffected[m] = struct{}{}
-					}
-				}
-			}
-			changed = append(changed, classifiedEntry{
-				Entry:  e,
-				Reason: reason,
-				Module: primaryModuleForPath(e.Path, candCfg.Modules),
-			})
+			addChanged(e, reason)
 		} else {
 			remaining = append(remaining, e)
 		}
 	}
 
-	// Direct forward & reverse dependency neighbors of changed modules.
-	directInteract := directNeighborModules(dMods, candCfg.Modules)
+	// Pure partial withdrawal: previously reviewed path(s) left P_our while current P_our remains
+	// non-empty and blob-unchanged. Promote the minimal withdrawal-impacted remaining subset
+	// (same module / withdrawn contract consumers -> direct dependency neighbors -> full remaining
+	// net-diff fallback) to Changed so reviewers inspect real current net diffs for the new digest.
+	if len(changed) == 0 && len(withdrawn) > 0 && len(remaining) > 0 {
+		promote := func(match func(scope.CodeReviewEntry) bool) {
+			var kept []scope.CodeReviewEntry
+			for _, e := range remaining {
+				if match(e) {
+					addChanged(e, "scope_withdrawn")
+				} else {
+					kept = append(kept, e)
+				}
+			}
+			remaining = kept
+		}
+		promote(func(e scope.CodeReviewEntry) bool {
+			mods := matchModulesByPath(e.Path, candCfg.Modules)
+			return wGlobalContract || intersectsModules(mods, wMods) || intersectsModules(mods, wContractAffected)
+		})
+		if len(changed) == 0 && len(wMods) > 0 {
+			wNeighbors := directNeighborModules(wMods, candCfg.Modules)
+			promote(func(e scope.CodeReviewEntry) bool {
+				return intersectsModules(matchModulesByPath(e.Path, candCfg.Modules), wNeighbors)
+			})
+		}
+		if len(changed) == 0 {
+			promote(func(scope.CodeReviewEntry) bool { return true })
+		}
+	}
+
+	// Direct forward & reverse dependency neighbors of changed and withdrawn modules.
+	neighborSeeds := make(map[string]struct{}, len(dMods)+len(wMods))
+	for m := range dMods {
+		neighborSeeds[m] = struct{}{}
+	}
+	for m := range wMods {
+		neighborSeeds[m] = struct{}{}
+	}
+	directInteract := directNeighborModules(neighborSeeds, candCfg.Modules)
+	if wGlobalContract {
+		globalChangedContract = true
+	}
+	for m := range wContractAffected {
+		dContractAffected[m] = struct{}{}
+	}
 
 	// Pass 2: split remaining into reference (R) vs unchanged.
 	var refs []ReferenceFile
