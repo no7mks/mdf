@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -61,47 +60,21 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 		startIdx = 1
 	}
 
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
+	fc := newFlagCursor(args)
 	var pos []string
-	for i := startIdx; i < len(args); i++ {
-		raw := args[i]
+	for fc.i = startIdx; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			pos = append(pos, raw)
 			continue
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--local":
 			if out.subcmd == "promote" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --local is not valid for 'jot promote'")
 			}
-			if hasInline {
-				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --local does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return jotCLIArgs{}, err
 			}
 			out.local = true
@@ -109,10 +82,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd == "list" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run is not valid for 'jot list'")
 			}
-			if hasInline {
-				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return jotCLIArgs{}, err
 			}
 			out.dryRun = true
@@ -120,10 +90,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd != "promote" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --open-review is only valid for 'jot promote'")
 			}
-			if hasInline {
-				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --open-review does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return jotCLIArgs{}, err
 			}
 			out.openReview = true
@@ -131,10 +98,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd != "promote" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --to is only valid for 'jot promote'")
 			}
-			if err := markOnce(name); err != nil {
-				return jotCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return jotCLIArgs{}, err
 			}
@@ -143,10 +107,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd != "promote" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --title is only valid for 'jot promote'")
 			}
-			if err := markOnce(name); err != nil {
-				return jotCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return jotCLIArgs{}, err
 			}
@@ -158,10 +119,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd == "list" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --body is not valid for 'jot list'")
 			}
-			if err := markOnce(name); err != nil {
-				return jotCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return jotCLIArgs{}, err
 			}
@@ -171,10 +129,7 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			if out.subcmd == "list" {
 				return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --body-file is not valid for 'jot list'")
 			}
-			if err := markOnce(name); err != nil {
-				return jotCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return jotCLIArgs{}, err
 			}
@@ -184,25 +139,18 @@ func parseJotArgs(args []string) (jotCLIArgs, error) {
 			out.bodyFile = val
 			out.hasBody = true
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return jotCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return jotCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return jotCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		default:
 			return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for jot", raw))
 		}
 	}
 
-	if seen["--body"] && seen["--body-file"] {
+	if fc.seen["--body"] && fc.seen["--body-file"] {
 		return jotCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "--body and --body-file cannot be used together")
 	}
 	if out.bodyFile != "" {
@@ -252,36 +200,16 @@ func runJot(ctx *Context, args []string, deps workItemDeps) error {
 	if err != nil {
 		return err
 	}
-	workDir, err := resolveWorkDir(ctx)
+	rt, err := openWorkItemCLI(ctx, deps)
 	if err != nil {
-		return err
-	}
-	gitRunner := deps.Git
-	if gitRunner == nil {
-		gitRunner = gitprobe.ExecGitRunner{}
-	}
-	execRunner := deps.Runner
-	if execRunner == nil {
-		execRunner = forge.OSExecRunner{}
-	}
-	nowFn := deps.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	repo, err := gitprobe.DiscoverRepo(workDir)
-	if err != nil {
-		return err
-	}
-	if _, err := config.LoadEffective(repo.Root, config.Overrides{}); err != nil {
 		return err
 	}
 
-	client, repoSlug, hasForge, err := resolveWorkItemClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	client, repoSlug, hasForge, err := resolveWorkItemClient(deps, rt.gitRunner, rt.execRunner, rt.repo.Root, rt.workDir, parsed.repoSlug, parsed.repoRef)
 	if err != nil {
 		return err
 	}
-	repoID := workitem.RepoID(repoSlug, repo.CommonDir)
+	repoID := workitem.RepoID(repoSlug, rt.repo.CommonDir)
 
 	switch parsed.subcmd {
 	case "list":
@@ -312,7 +240,7 @@ func runJot(ctx *Context, args []string, deps workItemDeps) error {
 					"body":    parsed.body,
 				}, nil)
 			}
-			p, entry, err := workitem.AppendLocalJot(repoID, parsed.text, parsed.body, nowFn())
+			p, entry, err := workitem.AppendLocalJot(repoID, parsed.text, parsed.body, rt.nowFn())
 			if err != nil {
 				return err
 			}

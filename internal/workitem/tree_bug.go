@@ -218,29 +218,20 @@ func ParseSingleRegressionSpec(raw string) (RegressionSpec, error) {
 // ParseBugRegressionSpecs extracts explicit "Regression:" entries from an issue body
 // and merges them with explicit CLI --require-test <module>:<test> flags.
 func ParseBugRegressionSpecs(body string, cliSpecs []string) ([]RegressionSpec, error) {
-	seen := make(map[RegressionSpec]struct{})
-	var out []RegressionSpec
-	add := func(sp RegressionSpec) {
-		if _, dup := seen[sp]; !dup {
-			seen[sp] = struct{}{}
-			out = append(out, sp)
-		}
-	}
-
+	var specs []RegressionSpec
 	for _, raw := range cliSpecs {
 		sp, err := ParseSingleRegressionSpec(raw)
 		if err != nil {
 			return nil, err
 		}
-		add(sp)
+		specs = append(specs, sp)
 	}
 
 	for _, rawLine := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		line = strings.TrimLeft(line, "-* ")
 		line = strings.TrimSpace(line)
-		low := strings.ToLower(line)
-		if !strings.HasPrefix(low, "regression:") {
+		if !strings.HasPrefix(strings.ToLower(line), "regression:") {
 			continue
 		}
 		val := strings.TrimSpace(line[len("regression:"):])
@@ -252,18 +243,12 @@ func ParseBugRegressionSpecs(body string, cliSpecs []string) ([]RegressionSpec, 
 				continue
 			}
 			if sp, err := ParseSingleRegressionSpec(tok); err == nil {
-				add(sp)
+				specs = append(specs, sp)
 			}
 		}
 	}
 
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Module != out[j].Module {
-			return out[i].Module < out[j].Module
-		}
-		return out[i].Test < out[j].Test
-	})
-	return out, nil
+	return MergeRegressionSpecs(specs), nil
 }
 
 // MergeRegressionSpecs merges multiple RegressionSpec slices into a sorted deduplicated slice.

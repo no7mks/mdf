@@ -23,30 +23,163 @@ type workItemDeps struct {
 	Now    func() time.Time
 }
 
+type workItemRuntime struct {
+	workDir    string
+	gitRunner  gitprobe.GitRunner
+	execRunner forge.ExecRunner
+	nowFn      func() time.Time
+	repo       gitprobe.RepoInfo
+	eff        config.EffectiveConfig
+}
+
+func openWorkItemContext(workDir string, deps workItemDeps) (workItemRuntime, error) {
+	rt := workItemRuntime{
+		workDir:    workDir,
+		gitRunner:  deps.Git,
+		execRunner: deps.Runner,
+		nowFn:      deps.Now,
+	}
+	if rt.gitRunner == nil {
+		rt.gitRunner = gitprobe.ExecGitRunner{}
+	}
+	if rt.execRunner == nil {
+		rt.execRunner = forge.OSExecRunner{}
+	}
+	if rt.nowFn == nil {
+		rt.nowFn = time.Now
+	}
+	repo, err := gitprobe.DiscoverRepo(workDir)
+	if err != nil {
+		return workItemRuntime{}, err
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+	if err != nil {
+		return workItemRuntime{}, err
+	}
+	rt.repo = repo
+	rt.eff = eff
+	return rt, nil
+}
+
+func openWorkItemCLI(ctx *Context, deps workItemDeps) (workItemRuntime, error) {
+	workDir, err := resolveWorkDir(ctx)
+	if err != nil {
+		return workItemRuntime{}, err
+	}
+	return openWorkItemContext(workDir, deps)
+}
+
+type flagCursor struct {
+	args []string
+	i    int
+	seen map[string]bool
+}
+
+func newFlagCursor(args []string) *flagCursor {
+	return &flagCursor{args: args, seen: make(map[string]bool)}
+}
+
+func splitFlag(raw string) (name, inline string, hasInline bool) {
+	if eq := strings.IndexByte(raw, '='); eq >= 0 {
+		return raw[:eq], raw[eq+1:], true
+	}
+	return raw, "", false
+}
+
+func (c *flagCursor) markOnce(name string) error {
+	if c.seen[name] {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
+	}
+	c.seen[name] = true
+	return nil
+}
+
+func (c *flagCursor) boolFlag(name string, hasInline bool) error {
+	if hasInline {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s does not accept a value", name))
+	}
+	return c.markOnce(name)
+}
+
+func (c *flagCursor) nextVal(name, inline string, hasInline bool) (string, error) {
+	if hasInline {
+		return inline, nil
+	}
+	if c.i+1 >= len(c.args) {
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
+	}
+	c.i++
+	return c.args[c.i], nil
+}
+
+func (c *flagCursor) valueOnce(name, inline string, hasInline bool) (string, error) {
+	if err := c.markOnce(name); err != nil {
+		return "", err
+	}
+	return c.nextVal(name, inline, hasInline)
+}
+
+func (c *flagCursor) repoFlag(inline string, hasInline bool) (string, forge.RepoRef, error) {
+	val, err := c.valueOnce("--repo", inline, hasInline)
+	if err != nil {
+		return "", forge.RepoRef{}, err
+	}
+	ref, err := forge.ValidateRepoSlug(val)
+	if err != nil {
+		return "", forge.RepoRef{}, err
+	}
+	return val, ref, nil
+}
+
+func (c *flagCursor) requireTestFlag(inline string, hasInline bool) (workitem.RegressionSpec, error) {
+	val, err := c.nextVal("--require-test", inline, hasInline)
+	if err != nil {
+		return workitem.RegressionSpec{}, err
+	}
+	return workitem.ParseSingleRegressionSpec(val)
+}
+
+func readOriginGitHubRepo(gitRunner gitprobe.GitRunner, repoRoot string) (ref forge.RepoRef, hasOrigin bool, isGitHub bool, err error) {
+	if gitRunner == nil {
+		gitRunner = gitprobe.ExecGitRunner{}
+	}
+	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
+	if gErr != nil {
+		return forge.RepoRef{}, false, false, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
+	}
+	rawURL := strings.TrimSpace(string(res.Stdout))
+	if res.ExitCode != 0 || rawURL == "" {
+		return forge.RepoRef{}, false, false, nil
+	}
+	if parsedRef, ok := forge.ParseGitHubRemote(rawURL); ok {
+		return parsedRef, true, true, nil
+	}
+	return forge.RepoRef{}, true, false, nil
+}
+
+func newGitHubClient(ref forge.RepoRef, execRunner forge.ExecRunner, workDir string) *github.Client {
+	return &github.Client{
+		Repo:    ref,
+		Runner:  execRunner,
+		WorkDir: workDir,
+	}
+}
+
 func resolvePRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef) (forge.PRClient, error) {
 	if deps.Client != nil {
 		return deps.Client, nil
 	}
 	if explicitSlug != "" {
-		return &github.Client{
-			Repo:    explicitRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
+		return newGitHubClient(explicitRef, execRunner, workDir), nil
 	}
-	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if gErr != nil {
-		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to run git for remote.origin.url", gErr)
+	parsedRef, _, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	if err != nil {
+		return nil, err
 	}
-	parsedRef, ok := forge.ParseGitHubRemote(string(res.Stdout))
-	if res.ExitCode != 0 || !ok {
+	if !isGitHub {
 		return nil, errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
 	}
-	return &github.Client{
-		Repo:    parsedRef,
-		Runner:  execRunner,
-		WorkDir: workDir,
-	}, nil
+	return newGitHubClient(parsedRef, execRunner, workDir), nil
 }
 
 func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef, prNumber int) (forge.PRClient, error) {
@@ -54,26 +187,17 @@ func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, exe
 		return deps.Client, nil
 	}
 	if explicitSlug != "" {
-		return &github.Client{
-			Repo:    explicitRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
+		return newGitHubClient(explicitRef, execRunner, workDir), nil
 	}
-	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if gErr != nil {
-		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
+	parsedRef, hasOrigin, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	if err != nil {
+		return nil, err
 	}
-	rawURL := strings.TrimSpace(string(res.Stdout))
-	if res.ExitCode != 0 || rawURL == "" {
+	if !hasOrigin {
 		return nil, errcode.New(errcode.ErrForgeUnavailable, "remote 'origin' is not configured")
 	}
-	if parsedRef, ok := forge.ParseGitHubRemote(rawURL); ok {
-		return &github.Client{
-			Repo:    parsedRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
+	if isGitHub {
+		return newGitHubClient(parsedRef, execRunner, workDir), nil
 	}
 	if prNumber > 0 {
 		return nil, errcode.New(errcode.ErrForgeUnavailable, "explicit --pr requires a GitHub remote.origin.url or --repo <owner/repo>")
@@ -97,29 +221,14 @@ func resolveWorkItemClient(
 		return deps.Client, explicitSlug, true, nil
 	}
 	if explicitSlug != "" {
-		return &github.Client{
-			Repo:    explicitRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, explicitRef.Slug(), true, nil
+		return newGitHubClient(explicitRef, execRunner, workDir), explicitRef.Slug(), true, nil
 	}
-	if gitRunner == nil {
-		gitRunner = gitprobe.ExecGitRunner{}
+	parsedRef, _, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	if err != nil {
+		return nil, "", false, err
 	}
-	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if gErr != nil {
-		return nil, "", false, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
-	}
-	rawURL := strings.TrimSpace(string(res.Stdout))
-	if res.ExitCode != 0 || rawURL == "" {
-		return nil, "", false, nil
-	}
-	if parsedRef, ok := forge.ParseGitHubRemote(rawURL); ok {
-		return &github.Client{
-			Repo:    parsedRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, parsedRef.Slug(), true, nil
+	if isGitHub {
+		return newGitHubClient(parsedRef, execRunner, workDir), parsedRef.Slug(), true, nil
 	}
 	return nil, "", false, nil
 }

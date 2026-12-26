@@ -53,51 +53,25 @@ type deliverCLIArgs struct {
 
 func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 	out := deliverCLIArgs{once: forceOnce}
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
+	fc := newFlagCursor(args)
 
 	cmdName := "deliver"
 	if forceOnce {
 		cmdName = "next"
 	}
 
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for %s", raw, cmdName))
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
-
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--once":
 			if forceOnce {
 				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "unknown flag \"--once\" for next")
 			}
-			if hasInline {
-				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --once does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return deliverCLIArgs{}, err
 			}
 			out.once = true
@@ -105,10 +79,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			if forceOnce {
 				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "unknown flag \"--until\" for next")
 			}
-			if err := markOnce(name); err != nil {
-				return deliverCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
 			}
@@ -118,10 +89,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			}
 			out.until = st
 		case "--against":
-			if err := markOnce(name); err != nil {
-				return deliverCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
 			}
@@ -130,18 +98,12 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			}
 			out.against = val
 		case "--yolo":
-			if hasInline {
-				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --yolo does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return deliverCLIArgs{}, err
 			}
 			out.yolo = true
 		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return deliverCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
 			}
@@ -150,10 +112,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			}
 			out.sudo = strings.TrimSpace(val)
 		case "--hypothesis":
-			if err := markOnce(name); err != nil {
-				return deliverCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
 			}
@@ -162,18 +121,11 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			}
 			out.hypothesis = strings.TrimSpace(val)
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return deliverCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return deliverCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		default:
 			return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for %s", raw, cmdName))

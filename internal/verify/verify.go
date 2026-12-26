@@ -1034,14 +1034,16 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 			collectGoJSON := false
 			if st.name == "test" && len(reqTests) > 0 {
-				if envPrefix, restArgs, simpleGo := parseSimpleGoTest(st.cmd); simpleGo {
-					argv := make([]string, 0, 3+len(restArgs))
-					argv = append(argv, "go", "test", "-json")
-					argv = append(argv, restArgs...)
-					spec = CommandSpec{
-						Dir:  opts.Repo.Root,
-						Argv: argv,
-						Env:  append(append([]string(nil), envPrefix...), st.env...),
+				if envPrefix, restArgs, hasJSON, canGoJSON := parseGoTestForJSON(st.cmd); canGoJSON {
+					if !hasJSON {
+						argv := make([]string, 0, 3+len(restArgs))
+						argv = append(argv, "go", "test", "-json")
+						argv = append(argv, restArgs...)
+						spec = CommandSpec{
+							Dir:  opts.Repo.Root,
+							Argv: argv,
+							Env:  append(append([]string(nil), envPrefix...), st.env...),
+						}
 					}
 					collectGoJSON = true
 				}

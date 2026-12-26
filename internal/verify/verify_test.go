@@ -2390,3 +2390,141 @@ modules:
 	})
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 }
+
+func TestGitVerifyRequiredTestsPreExistingGoTestJSON(t *testing.T) {
+	t.Parallel()
+	cfgYAML := `trunk: v4
+merge_mode: pr
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "go test -json ./pkg/app"
+  filtered:
+    path: pkg/filtered
+    test_cmd: "go test -json -run TestOther ./pkg/filtered"
+  jsonfalse:
+    path: pkg/jsonfalse
+    test_cmd: "go test -json=false ./pkg/jsonfalse"
+`
+	root := testutil.InitTempGitRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
+		if gErr != nil || res.ExitCode != 0 {
+			t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
+		}
+	}
+	runGit("checkout", "-B", "v4")
+	writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
+	writeFileRel(t, root, "go.mod", "module example.com/reqjson\n\ngo 1.23\n")
+	writeFileRel(t, root, "pkg/app/app.go", "package app\n")
+	writeFileRel(t, root, "pkg/filtered/f.go", "package filtered\n")
+	writeFileRel(t, root, "pkg/jsonfalse/j.go", "package jsonfalse\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "chore: base")
+	runGit("checkout", "-b", "feat/req-json")
+	writeFileRel(t, root, "pkg/app/app.go", "package app\n// fixed\n")
+	writeFileRel(t, root, "pkg/filtered/f.go", "package filtered\n// touched\n")
+	writeFileRel(t, root, "pkg/jsonfalse/j.go", "package jsonfalse\n// touched\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "fix: json suite")
+
+	repo, err := gitprobe.DiscoverRepo(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:    eff.TargetRef,
+		HistoryPaths: []string{".mdf/config.yaml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	callsByCmd := map[string]int{}
+	runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+		if len(spec.Argv) > 0 {
+			t.Errorf("pre-existing -json or rejected go test must execute as-is via ShellCmd, got Argv=%v", spec.Argv)
+		}
+		callsByCmd[spec.ShellCmd]++
+		switch spec.ShellCmd {
+		case "go test -json ./pkg/app":
+			return CommandResult{
+				ExitCode: 0,
+				Stdout: []byte(
+					`{"Action":"pass","Package":"example.com/reqjson/pkg/app","Test":"TestBugCase/case=1"}` + "\n" +
+						`{"Action":"skip","Package":"example.com/reqjson/pkg/app","Test":"TestBugCase/skip_case"}` + "\n",
+				),
+			}, nil
+		case "go test -json -run TestOther ./pkg/filtered":
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.com/reqjson/pkg/filtered","Test":"TestBugCase/case=1"}` + "\n"),
+			}, nil
+		default:
+			return CommandResult{ExitCode: 0, Stdout: []byte("PASS\n")}, nil
+		}
+	}}
+
+	reqMap := map[string][]string{
+		"app":       {"TestBugCase/case=1", "TestBugCase/skip_case", "TestBugCase/missing_case"},
+		"filtered":  {"TestBugCase/case=1"},
+		"jsonfalse": {"TestBugCase/case=1"},
+	}
+	rep1, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		NoCache: true, RequiredTests: reqMap, Runner: runner,
+	})
+	if err != nil || !rep1.OK {
+		t.Fatalf("first Run failed: err=%v rep=%+v", err, rep1)
+	}
+	if callsByCmd["go test -json ./pkg/app"] != 1 {
+		t.Fatalf("expected app test_cmd to run exactly once as-is, got %+v", callsByCmd)
+	}
+	for _, m := range rep1.Modules {
+		if raw, mErr := json.Marshal(m); mErr != nil || strings.Contains(string(raw), `"recorded_tests"`) || strings.Contains(string(raw), `"RecordedTests"`) {
+			t.Fatalf("ModuleReport JSON leaked recorded_tests: err=%v raw=%s", mErr, raw)
+		}
+	}
+
+	rec, err := CheckRecordedTests(Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		Candidate: CandidateHead, RequiredTests: reqMap,
+	})
+	if err != nil {
+		t.Fatalf("CheckRecordedTests: %v", err)
+	}
+	if rec["app"]["TestBugCase/case=1"] != "passed" || rec["app"]["TestBugCase/skip_case"] != "skipped" || rec["app"]["TestBugCase/missing_case"] != "missing" {
+		t.Fatalf("unexpected app recorded tests: %+v", rec["app"])
+	}
+	if rec["filtered"]["TestBugCase/case=1"] != "missing" {
+		t.Fatalf("filtered -run suite must NOT be trusted for JSON collection: %+v", rec["filtered"])
+	}
+	if rec["jsonfalse"]["TestBugCase/case=1"] != "missing" {
+		t.Fatalf("-json=false suite must NOT be parsed as JSON: %+v", rec["jsonfalse"])
+	}
+
+	// Second run requiring only the passed parameterized subtest must hit cache with 0 dispatches.
+	rep2, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		Modules: []string{"app"}, RequiredTests: map[string][]string{"app": {"TestBugCase/case=1"}}, Runner: runner,
+	})
+	if err != nil || !rep2.OK || len(rep2.Modules) != 1 || !rep2.Modules[0].CacheHit || rep2.Modules[0].Dispatched {
+		t.Fatalf("expected cache hit on second run, err=%v rep=%+v", err, rep2)
+	}
+	if callsByCmd["go test -json ./pkg/app"] != 1 {
+		t.Fatalf("cache hit must not re-dispatch app test_cmd, got %+v", callsByCmd)
+	}
+	// Requiring skipped subtest must miss cache with missing_required_tests.
+	rep3, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		Modules: []string{"app"}, RequiredTests: map[string][]string{"app": {"TestBugCase/skip_case"}}, Runner: runner,
+	})
+	if err != nil || !rep3.OK || len(rep3.Modules) != 1 || rep3.Modules[0].CacheHit || rep3.Modules[0].CacheMissReason != "missing_required_tests" {
+		t.Fatalf("expected missing_required_tests for skipped test, err=%v rep=%+v", err, rep3)
+	}
+}

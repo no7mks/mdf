@@ -55,43 +55,16 @@ type closeOutArgs struct {
 
 func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 	var out closeOutArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	fc := newFlagCursor(args)
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for close-out", raw))
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
-
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--branch":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return closeOutArgs{}, err
 			}
@@ -100,10 +73,7 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 			}
 			out.branch = val
 		case "--pr":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return closeOutArgs{}, err
 			}
@@ -113,64 +83,39 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 			}
 			out.prNumber = n
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return closeOutArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return closeOutArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		case "--keep-remote-branch":
-			if hasInline {
-				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --keep-remote-branch does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return closeOutArgs{}, err
 			}
 			out.keepRemoteBranch = true
 		case "--keep-local-branch":
-			if hasInline {
-				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --keep-local-branch does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return closeOutArgs{}, err
 			}
 			out.keepLocalBranch = true
 		case "--dry-run":
-			if hasInline {
-				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return closeOutArgs{}, err
 			}
 			out.dryRun = true
 		case "--partial":
-			if hasInline {
-				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return closeOutArgs{}, err
 			}
 			out.partial = true
 		case "--keep-issue-open":
-			if hasInline {
-				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --keep-issue-open does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return closeOutArgs{}, err
 			}
 			out.keepIssueOpen = true
 		case "--close-reason":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return closeOutArgs{}, err
 			}
@@ -182,10 +127,7 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --close-reason %q (expected done, not-planned, or duplicate)", val))
 			}
 		case "--duplicate-of":
-			if err := markOnce(name); err != nil {
-				return closeOutArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return closeOutArgs{}, err
 			}

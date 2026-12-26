@@ -99,49 +99,28 @@ type ghIssueType struct {
 	IsEnabled *bool  `json:"isEnabled"`
 }
 
-type ghNodeList[T any] struct {
-	Present bool
-	Items   []T
+type ghNodeConn[T any] struct {
+	Nodes []T `json:"nodes"`
 }
 
-func (l *ghNodeList[T]) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		l.Present = false
-		l.Items = nil
-		return nil
-	}
-	l.Present = true
-	if trimmed[0] == '[' {
-		var items []T
-		if err := json.Unmarshal(trimmed, &items); err != nil {
-			return err
-		}
-		l.Items = items
-		return nil
-	}
-	var conn struct {
-		Nodes []T `json:"nodes"`
-	}
-	if err := json.Unmarshal(trimmed, &conn); err != nil {
-		return err
-	}
-	l.Items = conn.Nodes
-	return nil
+type ghConn[T any] struct {
+	TotalCount int        `json:"totalCount"`
+	PageInfo   ghPageInfo `json:"pageInfo"`
+	Nodes      []T        `json:"nodes"`
 }
 
 type ghRepoMeta struct {
-	ID                    string                       `json:"id"`
-	ViewerCanCreateIssues *bool                        `json:"viewerCanCreateIssues"`
-	PlanningStatuses      ghNodeList[ghPlanningStatus] `json:"planningStatuses"`
-	IssueTypes            ghNodeList[ghIssueType]      `json:"issueTypes"`
+	ID                    string                        `json:"id"`
+	ViewerCanCreateIssues *bool                         `json:"viewerCanCreateIssues"`
+	PlanningStatuses      *ghNodeConn[ghPlanningStatus] `json:"planningStatuses"`
+	IssueTypes            *ghNodeConn[ghIssueType]      `json:"issueTypes"`
 }
 
 func (m ghRepoMeta) statusIDByName(name string) (string, bool) {
-	if !m.PlanningStatuses.Present {
+	if m.PlanningStatuses == nil {
 		return "", false
 	}
-	for _, s := range m.PlanningStatuses.Items {
+	for _, s := range m.PlanningStatuses.Nodes {
 		if strings.EqualFold(strings.TrimSpace(s.Name), name) && s.ID != "" {
 			return s.ID, true
 		}
@@ -150,10 +129,10 @@ func (m ghRepoMeta) statusIDByName(name string) (string, bool) {
 }
 
 func (m ghRepoMeta) enabledIssueTypeIDByName(name string) (string, bool) {
-	if !m.IssueTypes.Present {
+	if m.IssueTypes == nil {
 		return "", false
 	}
-	for _, it := range m.IssueTypes.Items {
+	for _, it := range m.IssueTypes.Nodes {
 		if it.IsEnabled != nil && !*it.IsEnabled {
 			continue
 		}
@@ -168,14 +147,31 @@ func boolOrTrue(b *bool) bool {
 	return b == nil || *b
 }
 
-const repoMetaQuery = `query($owner: String!, $name: String!) {
+const (
+	ghRepoConfigFields = `planningStatuses(first: 20) { nodes { id name category { key } } }
+    issueTypes(first: 20) { nodes { id name isEnabled } }`
+	ghRelatedConnFields = `totalCount
+        pageInfo { hasNextPage endCursor }
+        nodes { number title state url status { id name } }`
+	ghIssueNodeFields = `id number title body state stateReason url updatedAt
+      status { id name category { key } }
+      issueType { id name isEnabled }
+      viewerCanUpdate viewerCanSetStatus viewerCanType viewerCanClose
+      blockedBy(first: $relFirst) {
+        ` + ghRelatedConnFields + `
+      }
+      subIssues(first: $relFirst) {
+        ` + ghRelatedConnFields + `
+      }`
+
+	repoMetaQuery = `query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     id
     viewerCanCreateIssues
-    planningStatuses(first: 20) { nodes { id name category { key } } }
-    issueTypes(first: 20) { nodes { id name isEnabled } }
+    ` + ghRepoConfigFields + `
   }
 }`
+)
 
 func (c *Client) fetchRepoMeta(ctx context.Context) (ghRepoMeta, error) {
 	var resp struct {
@@ -202,77 +198,45 @@ type ghRelatedNode struct {
 	Status *ghPlanningStatus `json:"status"`
 }
 
-type ghRelatedConn struct {
-	TotalCount int             `json:"totalCount"`
-	PageInfo   ghPageInfo      `json:"pageInfo"`
-	Nodes      []ghRelatedNode `json:"nodes"`
-}
-
 type ghIssueNode struct {
-	ID                 string            `json:"id"`
-	Number             int               `json:"number"`
-	Title              string            `json:"title"`
-	Body               string            `json:"body"`
-	State              string            `json:"state"`
-	StateReason        string            `json:"stateReason"`
-	URL                string            `json:"url"`
-	UpdatedAt          time.Time         `json:"updatedAt"`
-	Status             *ghPlanningStatus `json:"status"`
-	IssueType          *ghIssueType      `json:"issueType"`
-	ViewerCanUpdate    *bool             `json:"viewerCanUpdate"`
-	ViewerCanSetStatus *bool             `json:"viewerCanSetStatus"`
-	ViewerCanType      *bool             `json:"viewerCanType"`
-	ViewerCanClose     *bool             `json:"viewerCanClose"`
-	BlockedBy          *ghRelatedConn    `json:"blockedBy"`
-	SubIssues          *ghRelatedConn    `json:"subIssues"`
+	ID                 string                 `json:"id"`
+	Number             int                    `json:"number"`
+	Title              string                 `json:"title"`
+	Body               string                 `json:"body"`
+	State              string                 `json:"state"`
+	StateReason        string                 `json:"stateReason"`
+	URL                string                 `json:"url"`
+	UpdatedAt          time.Time              `json:"updatedAt"`
+	Status             *ghPlanningStatus      `json:"status"`
+	IssueType          *ghIssueType           `json:"issueType"`
+	ViewerCanUpdate    *bool                  `json:"viewerCanUpdate"`
+	ViewerCanSetStatus *bool                  `json:"viewerCanSetStatus"`
+	ViewerCanType      *bool                  `json:"viewerCanType"`
+	ViewerCanClose     *bool                  `json:"viewerCanClose"`
+	BlockedBy          *ghConn[ghRelatedNode] `json:"blockedBy"`
+	SubIssues          *ghConn[ghRelatedNode] `json:"subIssues"`
 }
 
 const getIssueQuery = `query($owner: String!, $name: String!, $number: Int!, $relFirst: Int!) {
   repository(owner: $owner, name: $name) {
-    planningStatuses(first: 20) { nodes { id name category { key } } }
-    issueTypes(first: 20) { nodes { id name isEnabled } }
+    ` + ghRepoConfigFields + `
     issue(number: $number) {
-      id number title body state stateReason url updatedAt
-      status { id name category { key } }
-      issueType { id name isEnabled }
-      viewerCanUpdate viewerCanSetStatus viewerCanType viewerCanClose
-      blockedBy(first: $relFirst) {
-        totalCount
-        pageInfo { hasNextPage endCursor }
-        nodes { number title state url status { id name } }
-      }
-      subIssues(first: $relFirst) {
-        totalCount
-        pageInfo { hasNextPage endCursor }
-        nodes { number title state url status { id name } }
-      }
+      ` + ghIssueNodeFields + `
     }
   }
 }`
 
-const issueBlockedByPageQuery = `query($owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String) {
+func issueRelatedPageQuery(kind string) string {
+	return `query($owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     issue(number: $number) {
-      blockedBy(first: $first, after: $after) {
-        totalCount
-        pageInfo { hasNextPage endCursor }
-        nodes { number title state url status { id name } }
+      ` + kind + `(first: $first, after: $after) {
+        ` + ghRelatedConnFields + `
       }
     }
   }
 }`
-
-const issueSubIssuesPageQuery = `query($owner: String!, $name: String!, $number: Int!, $first: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      subIssues(first: $first, after: $after) {
-        totalCount
-        pageInfo { hasNextPage endCursor }
-        nodes { number title state url status { id name } }
-      }
-    }
-  }
-}`
+}
 
 func parseGitHubIssueNumber(id string) (int, error) {
 	s := strings.TrimSpace(id)
@@ -368,58 +332,35 @@ func normalizeGitHubState(raw string) (string, error) {
 	}
 }
 
-func (c *Client) finishRelatedPages(
-	ctx context.Context,
-	number int,
-	kind string,
-	firstConn *ghRelatedConn,
-) ([]forge.BlockerRef, bool, error) {
-	if firstConn == nil {
-		return nil, true, nil
+func paginateGraphQL[T any](
+	limit int,
+	label string,
+	first *ghConn[T],
+	fetch func(page int, after any) (*ghConn[T], error),
+) (all []T, incomplete bool, err error) {
+	var (
+		expected  int
+		hasNext   = true
+		cursor    any
+		startPage = 1
+	)
+	if first != nil {
+		all = append(all, first.Nodes...)
+		expected = first.TotalCount
+		hasNext = first.PageInfo.HasNextPage
+		cursor = first.PageInfo.EndCursor
+		startPage = 2
 	}
-	var all []ghRelatedNode
-	all = append(all, firstConn.Nodes...)
-	expected := firstConn.TotalCount
-	hasNext := firstConn.PageInfo.HasNextPage
-	cursor := firstConn.PageInfo.EndCursor
-	limit := c.maxPages()
-
-	q := issueBlockedByPageQuery
-	if kind == "subIssues" {
-		q = issueSubIssuesPageQuery
-	}
-
-	for page := 2; hasNext && page <= limit; page++ {
-		if cursor == "" {
-			return nil, false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issue #%d %s pagination missing endCursor while hasNextPage=true", number, kind))
+	for page := startPage; hasNext && page <= limit; page++ {
+		if page > 1 && (cursor == nil || cursor == "") {
+			return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("%s pagination missing endCursor while hasNextPage=true", label))
 		}
-		var resp struct {
-			Repository *struct {
-				Issue *struct {
-					BlockedBy *ghRelatedConn `json:"blockedBy"`
-					SubIssues *ghRelatedConn `json:"subIssues"`
-				} `json:"issue"`
-			} `json:"repository"`
-		}
-		if err := c.apiGraphQL(ctx, q, map[string]any{
-			"owner":  c.Repo.Owner,
-			"name":   c.Repo.Name,
-			"number": number,
-			"first":  ghGraphQLBatch,
-			"after":  cursor,
-		}, &resp); err != nil {
-			return nil, false, err
-		}
-		var conn *ghRelatedConn
-		if resp.Repository != nil && resp.Repository.Issue != nil {
-			if kind == "subIssues" {
-				conn = resp.Repository.Issue.SubIssues
-			} else {
-				conn = resp.Repository.Issue.BlockedBy
-			}
+		conn, fErr := fetch(page, cursor)
+		if fErr != nil {
+			return all, false, fErr
 		}
 		if conn == nil {
-			return nil, false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing %s page %d for issue #%d", kind, page, number))
+			return all, false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing %s connection (page %d)", label, page))
 		}
 		all = append(all, conn.Nodes...)
 		if conn.TotalCount > expected {
@@ -428,6 +369,52 @@ func (c *Client) finishRelatedPages(
 		hasNext = conn.PageInfo.HasNextPage
 		cursor = conn.PageInfo.EndCursor
 	}
+	if hasNext {
+		return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("%s pagination exceeded limit (%d pages)", label, limit))
+	}
+	if len(all) < expected {
+		return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("%s pagination truncated: received %d < totalCount %d", label, len(all), expected))
+	}
+	return all, false, nil
+}
+
+func (c *Client) finishRelatedPages(
+	ctx context.Context,
+	number int,
+	kind string,
+	firstConn *ghConn[ghRelatedNode],
+) ([]forge.BlockerRef, bool, error) {
+	if firstConn == nil {
+		return nil, true, nil
+	}
+	q := issueRelatedPageQuery(kind)
+	label := fmt.Sprintf("issue #%d %s", number, kind)
+	all, _, pErr := paginateGraphQL(c.maxPages(), label, firstConn, func(_ int, after any) (*ghConn[ghRelatedNode], error) {
+		var resp struct {
+			Repository *struct {
+				Issue *struct {
+					BlockedBy *ghConn[ghRelatedNode] `json:"blockedBy"`
+					SubIssues *ghConn[ghRelatedNode] `json:"subIssues"`
+				} `json:"issue"`
+			} `json:"repository"`
+		}
+		if err := c.apiGraphQL(ctx, q, map[string]any{
+			"owner":  c.Repo.Owner,
+			"name":   c.Repo.Name,
+			"number": number,
+			"first":  ghGraphQLBatch,
+			"after":  after,
+		}, &resp); err != nil {
+			return nil, err
+		}
+		if resp.Repository == nil || resp.Repository.Issue == nil {
+			return nil, nil
+		}
+		if kind == "subIssues" {
+			return resp.Repository.Issue.SubIssues, nil
+		}
+		return resp.Repository.Issue.BlockedBy, nil
+	})
 
 	refs := make([]forge.BlockerRef, 0, len(all))
 	for _, n := range all {
@@ -448,11 +435,8 @@ func (c *Client) finishRelatedPages(
 			URL:    n.URL,
 		})
 	}
-	if hasNext {
-		return refs, false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issue #%d %s pagination exceeded limit (%d pages)", number, kind, limit))
-	}
-	if len(all) < expected {
-		return refs, false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issue #%d %s pagination truncated: received %d < totalCount %d", number, kind, len(all), expected))
+	if pErr != nil {
+		return refs, false, pErr
 	}
 	return refs, true, nil
 }
@@ -552,9 +536,9 @@ func (c *Client) GetWorkItem(ctx context.Context, id string) (forge.WorkItem, er
 	}
 	var resp struct {
 		Repository *struct {
-			PlanningStatuses ghNodeList[ghPlanningStatus] `json:"planningStatuses"`
-			IssueTypes       ghNodeList[ghIssueType]      `json:"issueTypes"`
-			Issue            *ghIssueNode                 `json:"issue"`
+			PlanningStatuses *ghNodeConn[ghPlanningStatus] `json:"planningStatuses"`
+			IssueTypes       *ghNodeConn[ghIssueType]      `json:"issueTypes"`
+			Issue            *ghIssueNode                  `json:"issue"`
 		} `json:"repository"`
 	}
 	if err := c.apiGraphQL(ctx, getIssueQuery, map[string]any{
@@ -568,34 +552,20 @@ func (c *Client) GetWorkItem(ctx context.Context, id string) (forge.WorkItem, er
 	if resp.Repository == nil || resp.Repository.Issue == nil {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, fmt.Sprintf("issue #%d not found in %s", num, c.Repo.Slug()))
 	}
-	hasStatuses := resp.Repository.PlanningStatuses.Present && len(resp.Repository.PlanningStatuses.Items) > 0
-	hasTypes := resp.Repository.IssueTypes.Present && len(resp.Repository.IssueTypes.Items) > 0
+	hasStatuses := resp.Repository.PlanningStatuses != nil && len(resp.Repository.PlanningStatuses.Nodes) > 0
+	hasTypes := resp.Repository.IssueTypes != nil && len(resp.Repository.IssueTypes.Nodes) > 0
 	return c.convertIssueNode(ctx, *resp.Repository.Issue, hasStatuses, hasTypes)
 }
 
 const listIssuesQuery = `query($owner: String!, $name: String!, $states: [IssueState!], $first: Int!, $after: String, $relFirst: Int!) {
   repository(owner: $owner, name: $name) {
     viewerCanCreateIssues
-    planningStatuses(first: 20) { nodes { id name category { key } } }
-    issueTypes(first: 20) { nodes { id name isEnabled } }
+    ` + ghRepoConfigFields + `
     issues(states: $states, first: $first, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
       pageInfo { hasNextPage endCursor }
       nodes {
-        id number title body state stateReason url updatedAt
-        status { id name category { key } }
-        issueType { id name isEnabled }
-        viewerCanUpdate viewerCanSetStatus viewerCanType viewerCanClose
-        blockedBy(first: $relFirst) {
-          totalCount
-          pageInfo { hasNextPage endCursor }
-          nodes { number title state url status { id name } }
-        }
-        subIssues(first: $relFirst) {
-          totalCount
-          pageInfo { hasNextPage endCursor }
-          nodes { number title state url status { id name } }
-        }
+        ` + ghIssueNodeFields + `
       }
     }
   }
@@ -615,31 +585,20 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 		return forge.ListWorkItemsResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid work item list state %q", opts.State))
 	}
 
-	limit := c.maxPages()
 	var (
-		all         []forge.WorkItem
-		expected    int
-		hasNext     = true
-		cursor      any
 		caps        forge.WorkItemCapabilities
 		degraded    bool
 		warnings    []string
 		hasStatuses bool
 		hasTypes    bool
-		subIncomp   error
 	)
-
-	for page := 1; hasNext && page <= limit; page++ {
+	nodes, incomplete, pErr := paginateGraphQL(c.maxPages(), "issues on "+c.Repo.Slug(), nil, func(page int, after any) (*ghConn[ghIssueNode], error) {
 		var resp struct {
 			Repository *struct {
-				ViewerCanCreateIssues *bool                        `json:"viewerCanCreateIssues"`
-				PlanningStatuses      ghNodeList[ghPlanningStatus] `json:"planningStatuses"`
-				IssueTypes            ghNodeList[ghIssueType]      `json:"issueTypes"`
-				Issues                *struct {
-					TotalCount int           `json:"totalCount"`
-					PageInfo   ghPageInfo    `json:"pageInfo"`
-					Nodes      []ghIssueNode `json:"nodes"`
-				} `json:"issues"`
+				ViewerCanCreateIssues *bool                         `json:"viewerCanCreateIssues"`
+				PlanningStatuses      *ghNodeConn[ghPlanningStatus] `json:"planningStatuses"`
+				IssueTypes            *ghNodeConn[ghIssueType]      `json:"issueTypes"`
+				Issues                *ghConn[ghIssueNode]          `json:"issues"`
 			} `json:"repository"`
 		}
 		if err := c.apiGraphQL(ctx, listIssuesQuery, map[string]any{
@@ -647,17 +606,17 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 			"name":     c.Repo.Name,
 			"states":   states,
 			"first":    ghGraphQLBatch,
-			"after":    cursor,
+			"after":    after,
 			"relFirst": ghGraphQLBatch,
 		}, &resp); err != nil {
-			return forge.ListWorkItemsResult{SyncState: forge.SyncUnsynced}, err
+			return nil, err
 		}
 		if resp.Repository == nil || resp.Repository.Issues == nil {
-			return forge.ListWorkItemsResult{SyncState: forge.SyncUnsynced}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing issues connection for %s", c.Repo.Slug()))
+			return nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing issues connection for %s", c.Repo.Slug()))
 		}
 		if page == 1 {
-			hasStatuses = resp.Repository.PlanningStatuses.Present && len(resp.Repository.PlanningStatuses.Items) > 0
-			hasTypes = resp.Repository.IssueTypes.Present && len(resp.Repository.IssueTypes.Items) > 0
+			hasStatuses = resp.Repository.PlanningStatuses != nil && len(resp.Repository.PlanningStatuses.Nodes) > 0
+			hasTypes = resp.Repository.IssueTypes != nil && len(resp.Repository.IssueTypes.Nodes) > 0
 			caps = forge.WorkItemCapabilities{
 				HasPlanningStatuses: hasStatuses,
 				HasIssueTypes:       hasTypes,
@@ -669,37 +628,26 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 				warnings = append(warnings, "repository planningStatuses unavailable; degraded to open/closed + title prefix")
 			}
 		}
-		conn := resp.Repository.Issues
-		if conn.TotalCount > expected {
-			expected = conn.TotalCount
-		}
-		for _, node := range conn.Nodes {
-			item, convErr := c.convertIssueNode(ctx, node, hasStatuses, hasTypes)
-			if convErr != nil {
-				if subIncomp == nil {
-					subIncomp = convErr
-				}
-				warnings = append(warnings, convErr.Error())
-			}
-			all = append(all, item)
-		}
-		hasNext = conn.PageInfo.HasNextPage
-		if hasNext {
-			if conn.PageInfo.EndCursor == "" {
-				err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issues pagination on %s missing endCursor while hasNextPage=true", c.Repo.Slug()))
-				return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, err.Error()), Capabilities: caps}, err
-			}
-			cursor = conn.PageInfo.EndCursor
-		}
+		return resp.Repository.Issues, nil
+	})
+	if pErr != nil && !incomplete {
+		return forge.ListWorkItemsResult{SyncState: forge.SyncUnsynced}, pErr
 	}
 
-	if hasNext {
-		err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issues pagination on %s exceeded limit (%d pages)", c.Repo.Slug(), limit))
-		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, err.Error()), Capabilities: caps}, err
+	all := make([]forge.WorkItem, 0, len(nodes))
+	var subIncomp error
+	for _, node := range nodes {
+		item, convErr := c.convertIssueNode(ctx, node, hasStatuses, hasTypes)
+		if convErr != nil {
+			if subIncomp == nil {
+				subIncomp = convErr
+			}
+			warnings = append(warnings, convErr.Error())
+		}
+		all = append(all, item)
 	}
-	if len(all) < expected {
-		err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("issues pagination on %s truncated: received %d < totalCount %d", c.Repo.Slug(), len(all), expected))
-		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, err.Error()), Capabilities: caps}, err
+	if pErr != nil {
+		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, pErr.Error()), Capabilities: caps}, pErr
 	}
 	if subIncomp != nil {
 		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: warnings, Capabilities: caps}, subIncomp
@@ -737,6 +685,28 @@ const closeIssueMutation = `mutation($input: CloseIssueInput!) {
   }
 }`
 
+func (c *Client) resolveStatusID(meta ghRepoMeta, st forge.WorkItemStatus) (id string, warning string, err error) {
+	name, err := githubStatusName(st)
+	if err != nil {
+		return "", "", err
+	}
+	if sid, ok := meta.statusIDByName(name); ok {
+		return sid, "", nil
+	}
+	return "", fmt.Sprintf("planning status %q unavailable in %s; degraded to open/closed + title prefix", name, c.Repo.Slug()), nil
+}
+
+func (c *Client) resolveIssueTypeID(meta ghRepoMeta, kind forge.WorkItemKind) (id, typeName, warning string) {
+	tn := githubIssueTypeName(kind)
+	if tn == "" {
+		return "", "", ""
+	}
+	if tid, ok := meta.enabledIssueTypeIDByName(tn); ok {
+		return tid, tn, ""
+	}
+	return "", tn, fmt.Sprintf("enabled issue type %q unavailable in %s; degraded to title prefix", tn, c.Repo.Slug())
+}
+
 // CreateWorkItem creates a GitHub issue using dynamically resolved statusId and issueTypeId,
 // then reads back the created issue to verify effective fields without faking degraded states.
 func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInput) (forge.WorkItem, error) {
@@ -766,25 +736,25 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 		wantIssueType string
 	)
 	if in.Status != "" {
-		name, sErr := githubStatusName(in.Status)
+		wantStatus = in.Status
+		sid, warn, sErr := c.resolveStatusID(meta, in.Status)
 		if sErr != nil {
 			return forge.WorkItem{}, sErr
 		}
-		wantStatus = in.Status
-		if sid, ok := meta.statusIDByName(name); ok {
+		if sid != "" {
 			input["statusId"] = sid
 		} else {
 			degraded = true
-			warnings = append(warnings, fmt.Sprintf("planning status %q unavailable in %s; degraded to open/closed + title prefix", name, c.Repo.Slug()))
+			warnings = append(warnings, warn)
 		}
 	}
-	if tn := githubIssueTypeName(in.Kind); tn != "" {
+	if tid, tn, warn := c.resolveIssueTypeID(meta, in.Kind); tn != "" {
 		wantIssueType = tn
-		if tid, ok := meta.enabledIssueTypeIDByName(tn); ok {
+		if tid != "" {
 			input["issueTypeId"] = tid
 		} else {
 			degraded = true
-			warnings = append(warnings, fmt.Sprintf("enabled issue type %q unavailable in %s; degraded to title prefix", tn, c.Repo.Slug()))
+			warnings = append(warnings, warn)
 		}
 	}
 
@@ -856,11 +826,12 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 			if err := loadMeta(); err != nil {
 				return forge.WorkItem{}, err
 			}
-			if sid, ok := meta.statusIDByName(name); ok {
+			sid, warn, _ := c.resolveStatusID(meta, *in.Status)
+			if sid != "" {
 				statusID = sid
 			} else {
 				degraded = true
-				warnings = append(warnings, fmt.Sprintf("planning status %q unavailable in %s; degraded to open/closed + title prefix", name, c.Repo.Slug()))
+				warnings = append(warnings, warn)
 			}
 		}
 	}
@@ -875,11 +846,12 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 				if err := loadMeta(); err != nil {
 					return forge.WorkItem{}, err
 				}
-				if tid, ok := meta.enabledIssueTypeIDByName(tn); ok {
+				tid, _, warn := c.resolveIssueTypeID(meta, *in.Kind)
+				if tid != "" {
 					issueTypeID = tid
 				} else {
 					degraded = true
-					warnings = append(warnings, fmt.Sprintf("enabled issue type %q unavailable in %s; degraded to title prefix", tn, c.Repo.Slug()))
+					warnings = append(warnings, warn)
 				}
 			}
 		}
@@ -989,10 +961,8 @@ func (c *Client) CloseWorkItem(ctx context.Context, id string, in forge.CloseWor
 		warnings []string
 	)
 	if item.Status != targetStatus && item.Capabilities.HasPlanningStatuses && item.Capabilities.CanSetStatus {
-		meta, mErr := c.fetchRepoMeta(ctx)
-		if mErr == nil {
-			name, _ := githubStatusName(targetStatus)
-			if sid, ok := meta.statusIDByName(name); ok {
+		if meta, mErr := c.fetchRepoMeta(ctx); mErr == nil {
+			if sid, _, _ := c.resolveStatusID(meta, targetStatus); sid != "" {
 				stInput := map[string]any{"issueId": cur.NodeID, "statusId": sid}
 				if dupNodeID != "" {
 					stInput["duplicateIssueId"] = dupNodeID
@@ -1044,75 +1014,50 @@ func (c *Client) ListOpenPRsReferencing(ctx context.Context, itemID string, excl
 		return forge.ReferencingPRsResult{SyncState: forge.SyncUnsynced}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub work item id %q", itemID))
 	}
 
-	limit := c.maxPages()
-	var (
-		matched  []int
-		received int
-		expected int
-		hasNext  = true
-		cursor   any
-	)
-	for page := 1; hasNext && page <= limit; page++ {
+	type prRefNode struct {
+		Number int    `json:"number"`
+		Title  string `json:"title"`
+		Body   string `json:"body"`
+	}
+	prNodes, incomplete, pErr := paginateGraphQL(c.maxPages(), "open PRs on "+c.Repo.Slug(), nil, func(_ int, after any) (*ghConn[prRefNode], error) {
 		var resp struct {
 			Repository *struct {
-				PullRequests *struct {
-					TotalCount int        `json:"totalCount"`
-					PageInfo   ghPageInfo `json:"pageInfo"`
-					Nodes      []struct {
-						Number int    `json:"number"`
-						Title  string `json:"title"`
-						Body   string `json:"body"`
-					} `json:"nodes"`
-				} `json:"pullRequests"`
+				PullRequests *ghConn[prRefNode] `json:"pullRequests"`
 			} `json:"repository"`
 		}
 		if err := c.apiGraphQL(ctx, listOpenPRsQuery, map[string]any{
 			"owner": c.Repo.Owner,
 			"name":  c.Repo.Name,
 			"first": ghGraphQLBatch,
-			"after": cursor,
+			"after": after,
 		}, &resp); err != nil {
-			return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncUnsynced}, err
+			return nil, err
 		}
 		if resp.Repository == nil || resp.Repository.PullRequests == nil {
-			err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing pullRequests connection for %s", c.Repo.Slug()))
-			return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncUnsynced}, err
+			return nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("missing pullRequests connection for %s", c.Repo.Slug()))
 		}
-		conn := resp.Repository.PullRequests
-		if conn.TotalCount > expected {
-			expected = conn.TotalCount
-		}
-		received += len(conn.Nodes)
-		for _, prNode := range conn.Nodes {
-			if prNode.Number <= 0 || prNode.Number == excludePR {
-				continue
-			}
-			refs := c.ExtractReferencedWorkItems(prNode.Title + "\n" + prNode.Body)
-			for _, r := range refs {
-				if r == targetRef {
-					matched = append(matched, prNode.Number)
-					break
-				}
-			}
-		}
-		hasNext = conn.PageInfo.HasNextPage
-		if hasNext {
-			if conn.PageInfo.EndCursor == "" {
-				err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("open PRs pagination on %s missing endCursor while hasNextPage=true", c.Repo.Slug()))
-				return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncPaginationIncomplete, Warnings: []string{err.Error()}}, err
-			}
-			cursor = conn.PageInfo.EndCursor
-		}
-	}
+		return resp.Repository.PullRequests, nil
+	})
 
-	sort.Ints(matched)
-	if hasNext {
-		err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("open PRs pagination on %s exceeded limit (%d pages)", c.Repo.Slug(), limit))
-		return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncPaginationIncomplete, Warnings: []string{err.Error()}}, err
+	var matched []int
+	for _, prNode := range prNodes {
+		if prNode.Number <= 0 || prNode.Number == excludePR {
+			continue
+		}
+		for _, r := range c.ExtractReferencedWorkItems(prNode.Title + "\n" + prNode.Body) {
+			if r == targetRef {
+				matched = append(matched, prNode.Number)
+				break
+			}
+		}
 	}
-	if received < expected {
-		err := errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("open PRs pagination on %s truncated: received %d < totalCount %d", c.Repo.Slug(), received, expected))
-		return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncPaginationIncomplete, Warnings: []string{err.Error()}}, err
+	sort.Ints(matched)
+
+	if pErr != nil {
+		if incomplete {
+			return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncPaginationIncomplete, Warnings: []string{pErr.Error()}}, pErr
+		}
+		return forge.ReferencingPRsResult{PRNumbers: matched, SyncState: forge.SyncUnsynced}, pErr
 	}
 	return forge.ReferencingPRsResult{
 		PRNumbers: matched,

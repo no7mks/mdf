@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -19,58 +18,36 @@ import (
 	"github.com/no7mks/mdf/internal/store"
 )
 
-var (
-	fileLocksMu sync.Mutex
-	fileLocks   = make(map[string]*sync.Mutex)
-)
+func readJSONFile[T any](p, desc string) (T, bool, error) {
+	var zero T
+	mu := store.LockPath(p)
+	mu.Lock()
+	defer mu.Unlock()
 
-func lockFile(p string) *sync.Mutex {
-	clean := filepath.Clean(p)
-	fileLocksMu.Lock()
-	defer fileLocksMu.Unlock()
-	mu, ok := fileLocks[clean]
-	if !ok {
-		mu = &sync.Mutex{}
-		fileLocks[clean] = mu
+	data, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return zero, false, nil
+		}
+		return zero, false, errcode.Wrap(errcode.ErrInternal, "read "+desc, err)
 	}
-	return mu
+	var v T
+	if err := json.Unmarshal(data, &v); err != nil {
+		return zero, false, nil
+	}
+	return v, true, nil
 }
 
-func atomicWriteFile(dst string, payload []byte, perm os.FileMode) error {
-	dir := filepath.Dir(dst)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "create directory for "+dst, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-mdf-*")
+func writeJSONFile(p, desc string, v any) error {
+	mu := store.LockPath(p)
+	mu.Lock()
+	defer mu.Unlock()
+
+	payload, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "create temp file", err)
+		return errcode.Wrap(errcode.ErrInternal, "marshal "+desc, err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		cleanup()
-		return errcode.Wrap(errcode.ErrInternal, "chmod temp file", err)
-	}
-	if _, err := tmp.Write(payload); err != nil {
-		cleanup()
-		return errcode.Wrap(errcode.ErrInternal, "write temp file", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return errcode.Wrap(errcode.ErrInternal, "sync temp file", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return errcode.Wrap(errcode.ErrInternal, "close temp file", err)
-	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Remove(tmpName)
-		return errcode.Wrap(errcode.ErrInternal, "atomic rename", err)
-	}
-	return nil
+	return store.WriteFileAtomic(p, append(payload, '\n'), 0o644)
 }
 
 // CacheFile represents <git-common-dir>/mdf/workitems-cache.json.
@@ -93,21 +70,9 @@ func ReadCache(commonDir string) (CacheFile, bool, error) {
 	if strings.TrimSpace(commonDir) == "" {
 		return CacheFile{Version: 1, SyncState: forge.SyncUnsynced}, false, nil
 	}
-	p := CachePath(commonDir)
-	mu := lockFile(p)
-	mu.Lock()
-	defer mu.Unlock()
-
-	data, err := os.ReadFile(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return CacheFile{Version: 1, SyncState: forge.SyncUnsynced}, false, nil
-		}
-		return CacheFile{Version: 1, SyncState: forge.SyncUnsynced}, false, errcode.Wrap(errcode.ErrInternal, "read workitems cache", err)
-	}
-	var cf CacheFile
-	if err := json.Unmarshal(data, &cf); err != nil {
-		return CacheFile{Version: 1, SyncState: forge.SyncUnsynced}, false, nil
+	cf, ok, err := readJSONFile[CacheFile](CachePath(commonDir), "workitems cache")
+	if err != nil || !ok {
+		return CacheFile{Version: 1, SyncState: forge.SyncUnsynced}, false, err
 	}
 	if cf.Version == 0 {
 		cf.Version = 1
@@ -126,16 +91,7 @@ func WriteCache(commonDir string, cf CacheFile) error {
 	if cf.Version == 0 {
 		cf.Version = 1
 	}
-	p := CachePath(commonDir)
-	mu := lockFile(p)
-	mu.Lock()
-	defer mu.Unlock()
-
-	payload, err := json.MarshalIndent(cf, "", "  ")
-	if err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "marshal workitems cache", err)
-	}
-	return atomicWriteFile(p, append(payload, '\n'), 0o644)
+	return writeJSONFile(CachePath(commonDir), "workitems cache", cf)
 }
 
 // RefreshCache synchronizes open work items from client into workitems-cache.json.
@@ -260,7 +216,7 @@ func AppendLocalJot(repoID, title, body string, now time.Time) (string, LocalJot
 		Body:      strings.TrimSpace(body),
 	}
 
-	mu := lockFile(p)
+	mu := store.LockPath(p)
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -283,7 +239,7 @@ func AppendLocalJot(repoID, title, body string, now time.Time) (string, LocalJot
 			buf.WriteString("  " + line + "\n")
 		}
 	}
-	if err := atomicWriteFile(p, []byte(buf.String()), 0o600); err != nil {
+	if err := store.WriteFileAtomic(p, []byte(buf.String()), 0o600); err != nil {
 		return "", LocalJotEntry{}, err
 	}
 	return p, entry, nil
@@ -295,7 +251,7 @@ func ListLocalJots(repoID string) (string, []LocalJotEntry, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	mu := lockFile(p)
+	mu := store.LockPath(p)
 	mu.Lock()
 	defer mu.Unlock()
 

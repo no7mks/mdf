@@ -67,43 +67,16 @@ type prSubmitArgs struct {
 
 func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 	var out prSubmitArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	fc := newFlagCursor(args)
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown pr subcommand or positional argument %q (supported subcommand: watch)", raw))
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
-
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--base":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -112,10 +85,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			}
 			out.base = val
 		case "--title":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -125,20 +95,14 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			out.title = val
 			out.explicitTitle = true
 		case "--body":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.body = val
 			out.explicitBody = true
 		case "--body-file":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -148,24 +112,14 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			out.bodyFile = val
 			out.explicitBody = true
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return prSubmitArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		case "--timeout":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -175,10 +129,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			}
 			out.timeout = d
 		case "--interval":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -188,10 +139,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			}
 			out.interval = d
 		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return prSubmitArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -200,67 +148,42 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			}
 			out.sudo = strings.TrimSpace(val)
 		case "--draft":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --draft does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.draft = true
 		case "--no-watch":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --no-watch does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.noWatch = true
 		case "--wait-merge":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --wait-merge does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.waitMerge = true
 		case "--require-checks":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --require-checks does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.requireChecks = true
 		case "--allow-skipped":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --allow-skipped does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.allowSkipped = true
 		case "--dry-run":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.dryRun = true
 		case "--partial":
-			if hasInline {
-				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
 			}
 			out.partial = true
 		case "--require-test":
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return prSubmitArgs{}, err
-			}
-			sp, err := workitem.ParseSingleRegressionSpec(val)
+			sp, err := fc.requireTestFlag(inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
 			}
@@ -270,7 +193,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 		}
 	}
 
-	if seen["--body"] && seen["--body-file"] {
+	if fc.seen["--body"] && fc.seen["--body-file"] {
 		return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "--body and --body-file cannot be used together")
 	}
 	if out.bodyFile != "" {

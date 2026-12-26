@@ -58,44 +58,18 @@ type fixCLIArgs struct {
 
 func parseFixArgs(args []string) (fixCLIArgs, error) {
 	var out fixCLIArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
+	fc := newFlagCursor(args)
 	var pos []string
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			pos = append(pos, raw)
 			continue
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--branch":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
@@ -104,10 +78,7 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.branch = val
 		case "--from":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
@@ -116,28 +87,18 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.fromRef = val
 		case "--require-test":
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return fixCLIArgs{}, err
-			}
-			sp, err := workitem.ParseSingleRegressionSpec(val)
+			sp, err := fc.requireTestFlag(inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
 			out.requireTests = append(out.requireTests, sp)
 		case "--partial":
-			if hasInline {
-				return fixCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return fixCLIArgs{}, err
 			}
 			out.partial = true
 		case "--until":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
@@ -146,26 +107,17 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.until = val
 		case "--once":
-			if hasInline {
-				return fixCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --once does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return fixCLIArgs{}, err
 			}
 			out.once = true
 		case "--yolo":
-			if hasInline {
-				return fixCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --yolo does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return fixCLIArgs{}, err
 			}
 			out.yolo = true
 		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
@@ -174,10 +126,7 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.sudo = strings.TrimSpace(val)
 		case "--hypothesis":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
@@ -186,18 +135,11 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.hypothesis = strings.TrimSpace(val)
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return fixCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return fixCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		default:
 			return fixCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for fix", raw))
@@ -222,27 +164,11 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 	if err != nil {
 		return err
 	}
-	workDir, err := resolveWorkDir(ctx)
+	rt, err := openWorkItemCLI(ctx, wiDeps)
 	if err != nil {
 		return err
 	}
-	gitRunner := wiDeps.Git
-	if gitRunner == nil {
-		gitRunner = gitprobe.ExecGitRunner{}
-	}
-	execRunner := wiDeps.Runner
-	if execRunner == nil {
-		execRunner = forge.OSExecRunner{}
-	}
-
-	repo, err := gitprobe.DiscoverRepo(workDir)
-	if err != nil {
-		return err
-	}
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-	if err != nil {
-		return err
-	}
+	workDir, gitRunner, execRunner, repo, eff := rt.workDir, rt.gitRunner, rt.execRunner, rt.repo, rt.eff
 
 	// Detect current branch to distinguish starting a new fix worktree vs resuming/restoring in place.
 	curBranch := ""

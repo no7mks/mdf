@@ -649,13 +649,13 @@ func TestGitHubWorkItemEdgeCasesAndErrorClassification(t *testing.T) {
 		t.Fatalf("githubIssueTypeName mismatch")
 	}
 
-	// ghNodeList supports direct array JSON form as well as {nodes: [...]}
-	var nl ghNodeList[ghPlanningStatus]
-	if err := json.Unmarshal([]byte(`[{"id":"IS_1","name":"Draft"}]`), &nl); err != nil || !nl.Present || len(nl.Items) != 1 {
-		t.Fatalf("ghNodeList array unmarshal failed: err=%v nl=%+v", err, nl)
+	// ghNodeConn decodes GraphQL {nodes: [...]} and null -> nil cleanly.
+	var nc *ghNodeConn[ghPlanningStatus]
+	if err := json.Unmarshal([]byte(`{"nodes":[{"id":"IS_1","name":"Draft"}]}`), &nc); err != nil || nc == nil || len(nc.Nodes) != 1 {
+		t.Fatalf("ghNodeConn unmarshal failed: err=%v nc=%+v", err, nc)
 	}
-	if err := json.Unmarshal([]byte(`null`), &nl); err != nil || nl.Present {
-		t.Fatalf("ghNodeList null unmarshal failed: err=%v nl=%+v", err, nl)
+	if err := json.Unmarshal([]byte(`null`), &nc); err != nil || nc != nil {
+		t.Fatalf("ghNodeConn null unmarshal failed: err=%v nc=%+v", err, nc)
 	}
 
 	// GraphQL error classification: FORBIDDEN, NOT_FOUND, generic error, null data

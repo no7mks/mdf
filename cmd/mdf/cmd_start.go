@@ -54,104 +54,59 @@ func parseStartArgs(args []string) (worktree.StartOptions, error) {
 
 func parseStartCLIArgs(args []string) (startCLIArgs, error) {
 	var (
-		out       startCLIArgs
-		seenFrom  bool
-		seenIssue bool
-		seenPart  bool
-		seenRepo  bool
-		pos       []string
+		out startCLIArgs
+		pos []string
 	)
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--from":
-			if seenFrom {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --from")
+	fc := newFlagCursor(args)
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
+		if !strings.HasPrefix(raw, "-") {
+			pos = append(pos, raw)
+			continue
+		}
+		name, inline, hasInline := splitFlag(raw)
+		switch name {
+		case "--from":
+			val, err := fc.valueOnce(name, inline, hasInline)
+			if err != nil {
+				return out, err
 			}
-			if i+1 >= len(args) {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --from requires a <ref> argument")
+			out.startOpts.FromRef = val
+		case "--issue":
+			val, err := fc.valueOnce(name, inline, hasInline)
+			if err != nil {
+				return out, err
 			}
-			i++
-			out.startOpts.FromRef = args[i]
-			seenFrom = true
-		case strings.HasPrefix(arg, "--from="):
-			if seenFrom {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --from")
-			}
-			out.startOpts.FromRef = strings.TrimPrefix(arg, "--from=")
-			seenFrom = true
-		case arg == "--issue":
-			if seenIssue {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --issue")
-			}
-			if i+1 >= len(args) {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --issue requires a <ref> argument")
-			}
-			i++
-			out.startOpts.IssueRef = args[i]
-			seenIssue = true
-		case strings.HasPrefix(arg, "--issue="):
-			if seenIssue {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --issue")
-			}
-			out.startOpts.IssueRef = strings.TrimPrefix(arg, "--issue=")
-			seenIssue = true
-		case arg == "--partial":
-			if seenPart {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --partial")
+			out.startOpts.IssueRef = val
+		case "--partial":
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return out, err
 			}
 			out.partial = true
-			seenPart = true
-		case arg == "--require-test" || strings.HasPrefix(arg, "--require-test="):
-			var val string
-			if arg == "--require-test" {
-				if i+1 >= len(args) {
-					return out, errcode.New(errcode.ErrInvalidUsage, "flag --require-test requires a <module>:<test> argument")
-				}
-				i++
-				val = args[i]
-			} else {
-				val = strings.TrimPrefix(arg, "--require-test=")
-			}
-			sp, err := workitem.ParseSingleRegressionSpec(val)
+		case "--require-test":
+			sp, err := fc.requireTestFlag(inline, hasInline)
 			if err != nil {
 				return out, err
 			}
 			out.requireTests = append(out.requireTests, sp)
-		case arg == "--repo" || strings.HasPrefix(arg, "--repo="):
-			if seenRepo {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --repo")
-			}
-			var val string
-			if arg == "--repo" {
-				if i+1 >= len(args) {
-					return out, errcode.New(errcode.ErrInvalidUsage, "flag --repo requires an <owner>/<repo> argument")
-				}
-				i++
-				val = args[i]
-			} else {
-				val = strings.TrimPrefix(arg, "--repo=")
-			}
-			ref, err := forge.ValidateRepoSlug(val)
+		case "--repo":
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return out, err
 			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
-			seenRepo = true
-		case strings.HasPrefix(arg, "-"):
-			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for start", arg))
 		default:
-			pos = append(pos, arg)
+			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for start", raw))
 		}
 	}
 
-	if seenFrom {
+	if fc.seen["--from"] {
 		if err := config.ValidateTargetRef(out.startOpts.FromRef); err != nil {
 			return out, err
 		}
 	}
-	if seenIssue {
+	if fc.seen["--issue"] {
 		if strings.TrimSpace(out.startOpts.IssueRef) == "" {
 			return out, errcode.New(errcode.ErrInvalidUsage, "flag --issue must not be empty")
 		}
@@ -168,7 +123,7 @@ func parseStartCLIArgs(args []string) (startCLIArgs, error) {
 
 	// Preserve 'release' token strictly untouched for Step 5B; only #<id> triggers direct work item start.
 	if strings.HasPrefix(pos[0], "#") {
-		if seenIssue {
+		if fc.seen["--issue"] {
 			return out, errcode.New(errcode.ErrInvalidUsage, "cannot combine positional <#id> with --issue")
 		}
 		if len(pos) > 2 {
@@ -223,24 +178,13 @@ func prepareStartWorkItem(
 		return prep, nil
 	}
 
-	gitRunner := deps.Git
-	if gitRunner == nil {
-		gitRunner = gitprobe.ExecGitRunner{}
-	}
-	execRunner := deps.Runner
-	if execRunner == nil {
-		execRunner = forge.OSExecRunner{}
-	}
-
-	repo, err := gitprobe.DiscoverRepo(workDir)
+	rt, err := openWorkItemContext(workDir, deps)
 	if err != nil {
 		return prep, err
 	}
-	if _, err := config.LoadEffective(repo.Root, config.Overrides{}); err != nil {
-		return prep, err
-	}
+	repo := rt.repo
 
-	client, _, hasForge, err := resolveWorkItemClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	client, _, hasForge, err := resolveWorkItemClient(deps, rt.gitRunner, rt.execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	if err != nil {
 		return prep, err
 	}

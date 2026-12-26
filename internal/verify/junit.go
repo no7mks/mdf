@@ -615,8 +615,19 @@ func isValidEnvAssignment(tok string) bool {
 
 // parseSimpleGoTest verifies whether testCmd is eligible for shell-free targeted_argv execution (B1).
 func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
+	env, rest, _, ok = parseGoTestCmd(testCmd, false)
+	return env, rest, ok
+}
+
+// parseGoTestForJSON verifies whether testCmd is a plain, unfiltered `go test` command
+// suitable for JSON test-event collection (either already emitting -json or safe to append -json).
+func parseGoTestForJSON(testCmd string) (env []string, rest []string, hasJSON bool, ok bool) {
+	return parseGoTestCmd(testCmd, true)
+}
+
+func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string, hasJSON bool, ok bool) {
 	if strings.TrimSpace(testCmd) == "" || strings.ContainsAny(testCmd, forbiddenShellChars) {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	fields := strings.Fields(testCmd)
 	i := 0
@@ -625,13 +636,13 @@ func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
 		i++
 	}
 	if i+2 > len(fields) || fields[i] != "go" || fields[i+1] != "test" {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	rest = fields[i+2:]
 	for j := 0; j < len(rest); j++ {
 		tok := rest[j]
 		if tok == "--" || tok == "-args" || tok == "--args" {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
 			continue
@@ -648,23 +659,36 @@ func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
 			flagVal = norm[eq+1:]
 			hasEq = true
 		}
-		if incompatibleGoTestFlags[flagName] {
-			return nil, nil, false
+		if flagName == "-json" || flagName == "-test.json" {
+			if !allowJSON {
+				return nil, nil, false, false
+			}
+			if hasEq {
+				b, err := strconv.ParseBool(flagVal)
+				if err != nil || !b {
+					return nil, nil, false, false
+				}
+			}
+			hasJSON = true
+			continue
 		}
-		if flagName == "-count" || flagName == "-test.count" {
+		if incompatibleGoTestFlags[flagName] {
+			return nil, nil, false, false
+		}
+		if !allowJSON && (flagName == "-count" || flagName == "-test.count") {
 			if hasEq {
 				if flagVal != "1" {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 			} else {
 				if j+1 >= len(rest) || rest[j+1] != "1" {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 				j++
 			}
 		}
 	}
-	return env, rest, true
+	return env, rest, hasJSON, true
 }
 
 func validTargetTestNames(targets []FailedTest) bool {

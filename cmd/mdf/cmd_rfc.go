@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -80,41 +79,18 @@ type rfcCLIArgs struct {
 
 func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 	var out rfcCLIArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
+	fc := newFlagCursor(args)
 	var pos []string
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			pos = append(pos, raw)
 			continue
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--reviewers":
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.nextVal(name, inline, hasInline)
 			if err != nil {
 				return rfcCLIArgs{}, err
 			}
@@ -126,10 +102,7 @@ func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 				out.reviewers = append(out.reviewers, p)
 			}
 		case "--record-review":
-			if err := markOnce(name); err != nil {
-				return rfcCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return rfcCLIArgs{}, err
 			}
@@ -138,18 +111,12 @@ func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 			}
 			out.recordReview = val
 		case "--publish-round":
-			if hasInline {
-				return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --publish-round does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return rfcCLIArgs{}, err
 			}
 			out.publishRound = true
 		case "--adjudication":
-			if err := markOnce(name); err != nil {
-				return rfcCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return rfcCLIArgs{}, err
 			}
@@ -167,10 +134,7 @@ func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 				out.adjudication = val
 			}
 		case "--revise-body":
-			if err := markOnce(name); err != nil {
-				return rfcCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return rfcCLIArgs{}, err
 			}
@@ -185,42 +149,26 @@ func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 			out.reviseBody = string(rawBytes)
 			out.hasReviseBody = true
 		case "--finalize":
-			if hasInline {
-				return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --finalize does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return rfcCLIArgs{}, err
 			}
 			out.finalize = true
 		case "--owner-confirmed":
-			if hasInline {
-				return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --owner-confirmed does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return rfcCLIArgs{}, err
 			}
 			out.ownerConfirmed = true
 		case "--yolo":
-			if hasInline {
-				return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --yolo does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return rfcCLIArgs{}, err
 			}
 			out.explicitYolo = true
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return rfcCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return rfcCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return rfcCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		default:
 			return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for rfc", raw))
@@ -249,7 +197,7 @@ func parseRFCArgs(args []string) (rfcCLIArgs, error) {
 	if modeCount > 1 {
 		return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "--record-review, --publish-round, and --finalize are mutually exclusive")
 	}
-	if (seen["--adjudication"] || out.hasReviseBody) && !out.publishRound {
+	if (fc.seen["--adjudication"] || out.hasReviseBody) && !out.publishRound {
 		return rfcCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "--adjudication and --revise-body require --publish-round")
 	}
 	if (out.ownerConfirmed || out.explicitYolo) && !out.finalize {
@@ -263,32 +211,11 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 	if err != nil {
 		return err
 	}
-	workDir, err := resolveWorkDir(ctx)
+	rt, err := openWorkItemCLI(ctx, deps)
 	if err != nil {
 		return err
 	}
-	gitRunner := deps.Git
-	if gitRunner == nil {
-		gitRunner = gitprobe.ExecGitRunner{}
-	}
-	execRunner := deps.Runner
-	if execRunner == nil {
-		execRunner = forge.OSExecRunner{}
-	}
-	nowFn := deps.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-
-	repo, err := gitprobe.DiscoverRepo(workDir)
-	if err != nil {
-		return err
-	}
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-	if err != nil {
-		return err
-	}
-	client, _, hasForge, err := resolveWorkItemClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	client, _, hasForge, err := resolveWorkItemClient(deps, rt.gitRunner, rt.execRunner, rt.repo.Root, rt.workDir, parsed.repoSlug, parsed.repoRef)
 	if err != nil {
 		return err
 	}
@@ -312,7 +239,7 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return errcode.Wrap(errcode.ErrInvalidUsage, "decode --record-review JSON payload", err)
 		}
-		st, err := workitem.RFCRecordReview(bg, client, repo.CommonDir, parsed.itemID, rec, parsed.reviewers, eff, nowFn)
+		st, err := workitem.RFCRecordReview(bg, client, rt.repo.CommonDir, parsed.itemID, rec, parsed.reviewers, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
@@ -323,8 +250,8 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 
 	case parsed.publishRound:
 		var prefixes []string
-		prefixes = append(prefixes, repo.Root, repo.CommonDir)
-		if topo, tErr := worktree.ResolveTopology(repo.Root, gitRunner); tErr == nil && topo.WorktreesDir != "" {
+		prefixes = append(prefixes, rt.repo.Root, rt.repo.CommonDir)
+		if topo, tErr := worktree.ResolveTopology(rt.repo.Root, rt.gitRunner); tErr == nil && topo.WorktreesDir != "" {
 			prefixes = append(prefixes, topo.WorktreesDir)
 		}
 		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
@@ -336,37 +263,26 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		if tmpEnv := os.Getenv("TMPDIR"); tmpEnv != "" {
 			prefixes = append(prefixes, tmpEnv)
 		}
-		res, err := workitem.RFCPublishRound(bg, client, repo.CommonDir, parsed.itemID, workitem.PublishRoundOptions{
+		res, err := workitem.RFCPublishRound(bg, client, rt.repo.CommonDir, parsed.itemID, workitem.PublishRoundOptions{
 			Adjudication:  parsed.adjudication,
 			ReviseBody:    parsed.reviseBody,
 			HasReviseBody: parsed.hasReviseBody,
 			LocalPrefixes: prefixes,
-		}, eff, nowFn)
+		}, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
 		var hint *dispatch.Hint
 		if res.VersionBumped {
-			hint = workitem.BuildRFCDispatchHint(res.Item.ID, res.CurrentVersion, eff.User)
+			hint = workitem.BuildRFCDispatchHint(res.Item.ID, res.CurrentVersion, rt.eff.User)
 		}
-		env := dispatch.Envelope{
-			SchemaVersion: dispatch.SchemaVersion,
-			Command:       "rfc",
-			OK:            true,
-			Data: map[string]any{
-				"action": "published_round",
-				"result": res,
-			},
-			DispatchHint: hint,
-			Warnings:     res.Item.Warnings,
-		}
-		if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-		}
-		return nil
+		return writeEnvelopeWithHint(ctx.Stdout, "rfc", map[string]any{
+			"action": "published_round",
+			"result": res,
+		}, hint, res.Item.Warnings)
 
 	case parsed.finalize:
-		item, err := workitem.RFCFinalize(bg, client, repo.CommonDir, parsed.itemID, parsed.ownerConfirmed, parsed.explicitYolo, eff)
+		item, err := workitem.RFCFinalize(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.ownerConfirmed, parsed.explicitYolo, rt.eff)
 		if err != nil {
 			return err
 		}
@@ -376,25 +292,29 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		}, item.Warnings)
 
 	default:
-		item, st, hint, err := workitem.RFCInspect(bg, client, repo.CommonDir, parsed.itemID, parsed.reviewers, eff, nowFn)
+		item, st, hint, err := workitem.RFCInspect(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.reviewers, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
-		env := dispatch.Envelope{
-			SchemaVersion: dispatch.SchemaVersion,
-			Command:       "rfc",
-			OK:            true,
-			Data: map[string]any{
-				"action":  "inspect",
-				"item":    item,
-				"staging": st,
-			},
-			DispatchHint: hint,
-			Warnings:     item.Warnings,
-		}
-		if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-		}
-		return nil
+		return writeEnvelopeWithHint(ctx.Stdout, "rfc", map[string]any{
+			"action":  "inspect",
+			"item":    item,
+			"staging": st,
+		}, hint, item.Warnings)
 	}
+}
+
+func writeEnvelopeWithHint(w io.Writer, cmd string, data any, hint *dispatch.Hint, warnings []string) error {
+	env := dispatch.Envelope{
+		SchemaVersion: dispatch.SchemaVersion,
+		Command:       cmd,
+		OK:            true,
+		Data:          data,
+		DispatchHint:  hint,
+		Warnings:      warnings,
+	}
+	if err := dispatch.WriteJSON(w, env); err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
+	}
+	return nil
 }

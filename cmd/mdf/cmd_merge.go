@@ -52,43 +52,16 @@ type mergeCLIArgs struct {
 
 func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 	var out mergeCLIArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	fc := newFlagCursor(args)
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for merge", raw))
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
-
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--into":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -97,10 +70,10 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.into = val
 		case "-m", "--message":
-			if err := markOnce("-m"); err != nil {
+			if err := fc.markOnce("-m"); err != nil {
 				return mergeCLIArgs{}, err
 			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.nextVal(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -109,10 +82,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.message = val
 		case "--pr":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -122,24 +92,14 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.prNumber = n
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return mergeCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		case "--method":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -148,10 +108,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.method = val
 		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -160,27 +117,17 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.sudo = strings.TrimSpace(val)
 		case "--dry-run":
-			if hasInline {
-				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
 			}
 			out.dryRun = true
 		case "--partial":
-			if hasInline {
-				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
 			}
 			out.partial = true
 		case "--require-test":
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return mergeCLIArgs{}, err
-			}
-			sp, err := workitem.ParseSingleRegressionSpec(val)
+			sp, err := fc.requireTestFlag(inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}

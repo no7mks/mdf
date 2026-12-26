@@ -2,10 +2,7 @@ package workitem
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -107,23 +104,7 @@ func ReadRFCStaging(commonDir, itemID string) (RFCStaging, bool, error) {
 	if strings.TrimSpace(commonDir) == "" {
 		return RFCStaging{}, false, nil
 	}
-	p := RFCStagingPath(commonDir, itemID)
-	mu := lockFile(p)
-	mu.Lock()
-	defer mu.Unlock()
-
-	data, err := os.ReadFile(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return RFCStaging{}, false, nil
-		}
-		return RFCStaging{}, false, errcode.Wrap(errcode.ErrInternal, "read RFC staging", err)
-	}
-	var st RFCStaging
-	if err := json.Unmarshal(data, &st); err != nil {
-		return RFCStaging{}, false, nil
-	}
-	return st, true, nil
+	return readJSONFile[RFCStaging](RFCStagingPath(commonDir, itemID), "RFC staging")
 }
 
 // WriteRFCStaging atomically writes local RFC staging.
@@ -131,16 +112,7 @@ func WriteRFCStaging(commonDir, itemID string, st RFCStaging) error {
 	if strings.TrimSpace(commonDir) == "" {
 		return errcode.New(errcode.ErrInvalidUsage, "commonDir must not be empty")
 	}
-	p := RFCStagingPath(commonDir, itemID)
-	mu := lockFile(p)
-	mu.Lock()
-	defer mu.Unlock()
-
-	payload, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "marshal RFC staging", err)
-	}
-	return atomicWriteFile(p, append(payload, '\n'), 0o644)
+	return writeJSONFile(RFCStagingPath(commonDir, itemID), "RFC staging", st)
 }
 
 // ResolveExpectedReviewers resolves the required non-empty expected_reviewers slot list from
@@ -283,6 +255,43 @@ func validateAllExpectedReviewsPresent(st RFCStaging, policy config.ReviewPolicy
 	return allApproved, nil, nil
 }
 
+func fetchRemoteRFCItem(ctx context.Context, client forge.WorkItemClient, itemID string) (forge.WorkItem, ParsedTitle, error) {
+	if client == nil {
+		return forge.WorkItem{}, ParsedTitle{}, errcode.New(errcode.ErrForgeUnavailable, "forge workitem client unavailable")
+	}
+	normID, err := NormalizeRef(itemID)
+	if err != nil {
+		return forge.WorkItem{}, ParsedTitle{}, err
+	}
+	item, err := client.GetWorkItem(ctx, normID)
+	if err != nil {
+		return forge.WorkItem{}, ParsedTitle{}, err
+	}
+	parsed, err := validateRemoteRFCItem(item)
+	if err != nil {
+		return forge.WorkItem{}, ParsedTitle{}, err
+	}
+	return item, parsed, nil
+}
+
+func loadVerifiedRFCStaging(commonDir string, item forge.WorkItem, parsed ParsedTitle, policy config.ReviewPolicy) (RFCStaging, bool, error) {
+	st, exists, err := ReadRFCStaging(commonDir, item.ID)
+	if err != nil {
+		return RFCStaging{}, false, err
+	}
+	if !exists {
+		return RFCStaging{}, false, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("no local blind reviews staged for %s v%d; record all expected reviews first", item.ID, parsed.RFCVersion))
+	}
+	if st.Version != parsed.RFCVersion || st.BodySnapshot != item.Body {
+		return RFCStaging{}, false, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("remote %s content or version drifted from staged blind review (remote v%d vs staged v%d); re-review current version", item.ID, parsed.RFCVersion, st.Version))
+	}
+	allApproved, _, err := validateAllExpectedReviewsPresent(st, policy)
+	if err != nil {
+		return RFCStaging{}, false, err
+	}
+	return st, allApproved, nil
+}
+
 // RFCInspect loads the remote [RFC v<N>] item, reconciles local staging (rebuilding if missing),
 // and returns a passive read-only dispatch_hint without making any remote writes.
 func RFCInspect(
@@ -296,18 +305,7 @@ func RFCInspect(
 	if now == nil {
 		now = time.Now
 	}
-	if client == nil {
-		return forge.WorkItem{}, RFCStaging{}, nil, errcode.New(errcode.ErrForgeUnavailable, "forge workitem client unavailable")
-	}
-	normID, err := NormalizeRef(itemID)
-	if err != nil {
-		return forge.WorkItem{}, RFCStaging{}, nil, err
-	}
-	item, err := client.GetWorkItem(ctx, normID)
-	if err != nil {
-		return forge.WorkItem{}, RFCStaging{}, nil, err
-	}
-	parsed, err := validateRemoteRFCItem(item)
+	item, parsed, err := fetchRemoteRFCItem(ctx, client, itemID)
 	if err != nil {
 		return forge.WorkItem{}, RFCStaging{}, nil, err
 	}
@@ -340,18 +338,7 @@ func RFCRecordReview(
 	if rec.Verdict != "approve" && rec.Verdict != "changes_requested" {
 		return RFCStaging{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid review verdict %q (expected approve or changes_requested)", rec.Verdict))
 	}
-	if client == nil {
-		return RFCStaging{}, errcode.New(errcode.ErrForgeUnavailable, "forge workitem client unavailable")
-	}
-	normID, err := NormalizeRef(itemID)
-	if err != nil {
-		return RFCStaging{}, err
-	}
-	item, err := client.GetWorkItem(ctx, normID)
-	if err != nil {
-		return RFCStaging{}, err
-	}
-	parsed, err := validateRemoteRFCItem(item)
+	item, parsed, err := fetchRemoteRFCItem(ctx, client, itemID)
 	if err != nil {
 		return RFCStaging{}, err
 	}
@@ -422,32 +409,11 @@ func RFCPublishRound(
 	if now == nil {
 		now = time.Now
 	}
-	if client == nil {
-		return PublishRoundResult{}, errcode.New(errcode.ErrForgeUnavailable, "forge workitem client unavailable")
-	}
-	normID, err := NormalizeRef(itemID)
+	item, parsed, err := fetchRemoteRFCItem(ctx, client, itemID)
 	if err != nil {
 		return PublishRoundResult{}, err
 	}
-	item, err := client.GetWorkItem(ctx, normID)
-	if err != nil {
-		return PublishRoundResult{}, err
-	}
-	parsed, err := validateRemoteRFCItem(item)
-	if err != nil {
-		return PublishRoundResult{}, err
-	}
-	st, exists, err := ReadRFCStaging(commonDir, item.ID)
-	if err != nil {
-		return PublishRoundResult{}, err
-	}
-	if !exists {
-		return PublishRoundResult{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("no local blind reviews staged for %s v%d; record all expected reviews first", item.ID, parsed.RFCVersion))
-	}
-	if st.Version != parsed.RFCVersion || st.BodySnapshot != item.Body {
-		return PublishRoundResult{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("remote %s content or version drifted from staged blind review (remote v%d vs staged v%d); re-review current version", item.ID, parsed.RFCVersion, st.Version))
-	}
-	allApproved, _, err := validateAllExpectedReviewsPresent(st, eff.Repo.ReviewPolicy)
+	st, allApproved, err := loadVerifiedRFCStaging(commonDir, item, parsed, eff.Repo.ReviewPolicy)
 	if err != nil {
 		return PublishRoundResult{}, err
 	}
@@ -547,32 +513,11 @@ func RFCFinalize(
 	if !ownerConfirmed && !explicitYolo {
 		return forge.WorkItem{}, errcode.New(ErrWorkItemBlocked, "finalizing RFC requires explicit --owner-confirmed (or explicit CLI --yolo)")
 	}
-	if client == nil {
-		return forge.WorkItem{}, errcode.New(errcode.ErrForgeUnavailable, "forge workitem client unavailable")
-	}
-	normID, err := NormalizeRef(itemID)
+	item, parsed, err := fetchRemoteRFCItem(ctx, client, itemID)
 	if err != nil {
 		return forge.WorkItem{}, err
 	}
-	item, err := client.GetWorkItem(ctx, normID)
-	if err != nil {
-		return forge.WorkItem{}, err
-	}
-	parsed, err := validateRemoteRFCItem(item)
-	if err != nil {
-		return forge.WorkItem{}, err
-	}
-	st, exists, err := ReadRFCStaging(commonDir, item.ID)
-	if err != nil {
-		return forge.WorkItem{}, err
-	}
-	if !exists {
-		return forge.WorkItem{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("no unanimous blind reviews staged for %s v%d", item.ID, parsed.RFCVersion))
-	}
-	if st.Version != parsed.RFCVersion || st.BodySnapshot != item.Body {
-		return forge.WorkItem{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("remote %s (v%d) body or version changed since blind review (staged v%d); bump version and re-review before finalizing", item.ID, parsed.RFCVersion, st.Version))
-	}
-	allApproved, _, err := validateAllExpectedReviewsPresent(st, eff.Repo.ReviewPolicy)
+	st, allApproved, err := loadVerifiedRFCStaging(commonDir, item, parsed, eff.Repo.ReviewPolicy)
 	if err != nil {
 		return forge.WorkItem{}, err
 	}
