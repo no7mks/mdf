@@ -415,12 +415,18 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 		modPrefix + "internal/errcode": true,
 		modPrefix + "internal/forge":   true,
 	}
-	if ghPkg, ok := pkgs[modPrefix+"internal/forge/github"]; !ok {
-		t.Fatalf("expected package internal/forge/github in go list")
-	} else {
-		for dep := range internalDeps(ghPkg.Deps) {
-			if !ghAllowed[dep] {
-				t.Errorf("internal/forge/github has forbidden internal dependency %q", dep)
+	for _, providerPkg := range []string{
+		modPrefix + "internal/forge/github",
+		modPrefix + "internal/forge/gitlab",
+		modPrefix + "internal/forge/feishu",
+	} {
+		if pPkg, ok := pkgs[providerPkg]; !ok {
+			t.Fatalf("expected package %s in go list", providerPkg)
+		} else {
+			for dep := range internalDeps(pPkg.Deps) {
+				if !ghAllowed[dep] {
+					t.Errorf("%s has forbidden internal dependency %q", providerPkg, dep)
+				}
 			}
 		}
 	}

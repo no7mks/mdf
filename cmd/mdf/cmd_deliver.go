@@ -447,7 +447,10 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if plan.Release == nil {
 				return errcode.New(errcode.ErrDeliveryBlocked, "missing release metadata for StagePublish")
 			}
-			cClient, hasForge := resolveCommitChecksClient(publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
+			cClient, hasForge, cErr := resolveCommitChecksClient(publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+			if cErr != nil {
+				return cErr
+			}
 			watchFn := buildCommitWatchFn(cClient, clock, 0, 0, false, false)
 			if _, pErr := release.Publish(bg, release.PublishOptions{
 				RepoRoot:     repo.Root,

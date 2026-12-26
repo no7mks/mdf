@@ -232,6 +232,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	)
 	if eff.Repo.MergeMode == "pr" {
 		client, clientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+		if code, ok := errcode.CodeOf(clientErr); ok && code == errcode.ErrInvalidUsage {
+			return clientErr
+		}
 	}
 	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 

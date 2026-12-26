@@ -1,0 +1,616 @@
+package gitlab
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+)
+
+const (
+	defaultMaxPages = 100
+	perPage         = 100
+)
+
+var (
+	glabEnv      = []string{"GLAB_CHECK_UPDATE=false", "NO_PROMPT=1"}
+	httpCodeRe   = regexp.MustCompile(`(?i)(?:HTTP/[0-9.]+\s+|HTTP\s+|status(?:\s+code)?[:\s]+)([45][0-9]{2})\b`)
+	bare4xx5xxRe = regexp.MustCompile(`(?:^|\s)(401|403|404|405|406|409|422|429|500|501|502|503|504)(?:\s|$|:)`)
+)
+
+// Client implements forge.PRClient, forge.CommitChecksClient, and forge.WorkItemClient via `glab api -i`.
+type Client struct {
+	Repo     forge.RepoRef
+	Runner   forge.ExecRunner
+	WorkDir  string
+	MaxPages int
+}
+
+var (
+	_ forge.PRClient           = (*Client)(nil)
+	_ forge.CommitChecksClient = (*Client)(nil)
+)
+
+func (c *Client) runner() forge.ExecRunner {
+	if c.Runner != nil {
+		return c.Runner
+	}
+	return forge.OSExecRunner{}
+}
+
+func (c *Client) maxPages() int {
+	if c.MaxPages > 0 {
+		return c.MaxPages
+	}
+	return defaultMaxPages
+}
+
+func (c *Client) host() string {
+	if h := strings.TrimSpace(c.Repo.Host); h != "" {
+		return h
+	}
+	return "gitlab.com"
+}
+
+func (c *Client) projectPrefix() string {
+	return "projects/" + url.PathEscape(c.Repo.Slug())
+}
+
+type glabAPIError struct {
+	status int
+	msg    string
+	err    error
+}
+
+func (e glabAPIError) Error() string { return e.err.Error() }
+func (e glabAPIError) Unwrap() error { return e.err }
+
+func parseGLABResponse(raw []byte) (int, map[string]string, []byte, bool) {
+	for rem := raw; bytes.HasPrefix(rem, []byte("HTTP/")); {
+		sepIdx, sepLen := bytes.Index(rem, []byte("\r\n\r\n")), 4
+		if lf := bytes.Index(rem, []byte("\n\n")); lf >= 0 && (sepIdx < 0 || lf < sepIdx) {
+			sepIdx, sepLen = lf, 2
+		}
+		if sepIdx < 0 {
+			return 0, nil, nil, false
+		}
+		lines := strings.Split(strings.ReplaceAll(string(rem[:sepIdx]), "\r\n", "\n"), "\n")
+		fields := strings.Fields(lines[0])
+		if len(fields) < 2 {
+			return 0, nil, nil, false
+		}
+		code, err := strconv.Atoi(fields[1])
+		if err != nil || code < 100 || code > 599 {
+			return 0, nil, nil, false
+		}
+		hdrs := make(map[string]string, len(lines)-1)
+		for _, ln := range lines[1:] {
+			if col := strings.IndexByte(ln, ':'); col > 0 {
+				hdrs[strings.ToLower(strings.TrimSpace(ln[:col]))] = strings.TrimSpace(ln[col+1:])
+			}
+		}
+		nextBody := rem[sepIdx+sepLen:]
+		if (code < 200 || (code >= 300 && code < 400)) && bytes.HasPrefix(nextBody, []byte("HTTP/")) {
+			rem = nextBody
+			continue
+		}
+		return code, hdrs, nextBody, true
+	}
+	return 0, nil, nil, false
+}
+
+func (c *Client) apiCall(ctx context.Context, method, path string, query url.Values, payload any) ([]byte, map[string]string, error) {
+	endpoint := path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	args := []string{"api", "-i", "--hostname", c.host(), "--method", method}
+	var stdin []byte
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("marshal %s %s payload", method, path), err)
+		}
+		stdin = b
+		args = append(args, "-H", "Content-Type: application/json", "--input", "-")
+	}
+	args = append(args, endpoint)
+
+	res, err := c.runner().Run(ctx, c.WorkDir, glabEnv, stdin, "glab", args...)
+	if err != nil {
+		if _, ok := errcode.CodeOf(err); ok {
+			return nil, nil, err
+		}
+		return nil, nil, errcode.Wrap(errcode.ErrForgeUnavailable, fmt.Sprintf("glab api %s %s", method, path), err)
+	}
+	status, hdrs, body, hasHTTP := parseGLABResponse(res.Stdout)
+	if res.ExitCode != 0 {
+		if !hasHTTP {
+			body = res.Stdout
+		}
+		return nil, hdrs, classifyGLABFailure(path, status, body, res)
+	}
+	if !hasHTTP {
+		return nil, nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("glab api -i %s missing HTTP headers", path))
+	}
+	if status < 200 || status >= 300 {
+		return nil, hdrs, classifyGLABFailure(path, status, body, res)
+	}
+	return body, hdrs, nil
+}
+
+func extractGLABMessage(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) != nil {
+		return ""
+	}
+	for _, key := range []string{"message", "error_description", "error"} {
+		v, ok := obj[key]
+		if !ok {
+			continue
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+		var arr []string
+		if json.Unmarshal(v, &arr) == nil && len(arr) > 0 {
+			return strings.Join(arr, "; ")
+		}
+		var m map[string]any
+		if json.Unmarshal(v, &m) == nil && len(m) > 0 {
+			return string(bytes.TrimSpace(v))
+		}
+	}
+	return ""
+}
+
+func classifyGLABFailure(path string, status int, body []byte, res forge.ExecResult) error {
+	stderr := strings.TrimSpace(string(res.Stderr))
+	apiMsg := firstNonEmpty(extractGLABMessage(body), extractGLABMessage(res.Stdout))
+	detail := firstNonEmpty(apiMsg, stderr)
+	combined := strings.ToLower(stderr + " " + apiMsg + " " + string(body))
+
+	if status == 0 {
+		if m := httpCodeRe.FindStringSubmatch(stderr + " " + string(body)); len(m) == 2 {
+			status, _ = strconv.Atoi(m[1])
+		} else if m := bare4xx5xxRe.FindStringSubmatch(stderr + " " + apiMsg); len(m) == 2 {
+			status, _ = strconv.Atoi(m[1])
+		}
+	}
+	wrap := func(err error) error { return glabAPIError{status: status, msg: combined, err: err} }
+
+	for _, hint := range []string{"glab auth login", "not logged in", "no token", "missing token", "authentication required", "invalid_token", "token is expired"} {
+		if strings.Contains(combined, hint) {
+			return wrap(errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("glab CLI not authenticated for %s: %s", path, detail)))
+		}
+	}
+	switch status {
+	case 401:
+		return wrap(errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("unauthorized (HTTP 401) calling %s: %s", path, detail)))
+	case 403:
+		if strings.Contains(combined, "rate limit") || strings.Contains(combined, "too many requests") || strings.Contains(combined, "retry later") {
+			return wrap(forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("GitLab API rate limit (HTTP 403) on %s: %s", path, detail))))
+		}
+		return wrap(errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("insufficient permissions (HTTP 403) on %s: %s", path, detail)))
+	case 404:
+		return wrap(errcode.New(errcode.ErrForgeNotFound, fmt.Sprintf("resource not found (HTTP 404) at %s: %s", path, detail)))
+	case 400, 405, 406, 409, 422:
+		return wrap(errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("GitLab API rejected request (HTTP %d) on %s: %s", status, path, detail)))
+	case 429, 500, 501, 502, 503, 504:
+		return wrap(forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("transient GitLab API error (HTTP %d) on %s: %s", status, path, detail))))
+	}
+	return wrap(forge.MarkTransient(errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("glab api %s failed (exit %d): %s", path, res.ExitCode, detail))))
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstValidSHA40(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); forge.IsValidSHA40(s) {
+			return s
+		}
+	}
+	return ""
+}
+
+func decodeJSONArray[T any](raw []byte, path string) ([]T, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("expected JSON array from %s", path))
+	}
+	var items []T
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return nil, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode JSON array from %s", path), err)
+	}
+	return items, nil
+}
+
+func paginateArray[T any](ctx context.Context, c *Client, path string, baseQuery url.Values) (all []T, incomplete bool, err error) {
+	limit := c.maxPages()
+	expectedTotal := 0
+	converged := false
+	for page := 1; page <= limit; page++ {
+		q := make(url.Values, len(baseQuery)+2)
+		for k, vs := range baseQuery {
+			q[k] = append([]string(nil), vs...)
+		}
+		q.Set("per_page", strconv.Itoa(perPage))
+		q.Set("page", strconv.Itoa(page))
+		body, hdrs, aErr := c.apiCall(ctx, "GET", path, q, nil)
+		if aErr != nil {
+			return all, false, aErr
+		}
+		items, dErr := decodeJSONArray[T](body, path)
+		if dErr != nil {
+			return all, false, dErr
+		}
+		if xtRaw := strings.TrimSpace(hdrs["x-total"]); xtRaw != "" {
+			xt, pErr := strconv.Atoi(xtRaw)
+			if pErr != nil || xt < 0 {
+				return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid X-Total header %q from %s", xtRaw, path))
+			}
+			if xt > expectedTotal {
+				expectedTotal = xt
+			}
+		}
+		all = append(all, items...)
+		if strings.TrimSpace(hdrs["x-next-page"]) == "" && len(items) < perPage {
+			converged = true
+			break
+		}
+	}
+	if !converged {
+		return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("pagination on %s exceeded safety limit (%d pages)", path, limit))
+	}
+	if expectedTotal > 0 && len(all) < expectedTotal {
+		return all, true, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("truncated pagination on %s: received %d < X-Total %d", path, len(all), expectedTotal))
+	}
+	return all, false, nil
+}
+
+type glMergeRequest struct {
+	IID                 int       `json:"iid"`
+	State               string    `json:"state"`
+	Draft               bool      `json:"draft"`
+	WorkInProgress      bool      `json:"work_in_progress"`
+	Title               string    `json:"title"`
+	Description         string    `json:"description"`
+	SHA                 string    `json:"sha"`
+	SourceBranch        string    `json:"source_branch"`
+	TargetBranch        string    `json:"target_branch"`
+	SourceProjectID     int64     `json:"source_project_id"`
+	TargetProjectID     int64     `json:"target_project_id"`
+	MergeCommitSHA      string    `json:"merge_commit_sha"`
+	SquashCommitSHA     string    `json:"squash_commit_sha"`
+	HasConflicts        bool      `json:"has_conflicts"`
+	DetailedMergeStatus string    `json:"detailed_merge_status"`
+	CreatedAt           time.Time `json:"created_at"`
+	WebURL              string    `json:"web_url"`
+	DiffRefs            *struct {
+		HeadSHA string `json:"head_sha"`
+	} `json:"diff_refs"`
+}
+
+func (mr glMergeRequest) toDomain(path string) (forge.PullRequest, error) {
+	if mr.IID <= 0 {
+		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid merge request iid %d from %s", mr.IID, path))
+	}
+	state, merged := "", false
+	switch strings.ToLower(strings.TrimSpace(mr.State)) {
+	case "opened":
+		state = "open"
+	case "merged":
+		state, merged = "merged", true
+	case "closed":
+		state = "closed"
+	default:
+		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid GitLab merge request state %q from %s", mr.State, path))
+	}
+	diffHead := ""
+	if mr.DiffRefs != nil {
+		diffHead = mr.DiffRefs.HeadSHA
+	}
+	headSHA := firstValidSHA40(mr.SHA, diffHead)
+	if headSHA == "" || strings.TrimSpace(mr.TargetBranch) == "" {
+		return forge.PullRequest{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid head SHA or target_branch on %s", path))
+	}
+	mergeability := "unknown"
+	if mr.HasConflicts || strings.EqualFold(strings.TrimSpace(mr.DetailedMergeStatus), "conflict") {
+		mergeability = "conflicting"
+	} else if strings.EqualFold(strings.TrimSpace(mr.DetailedMergeStatus), "mergeable") {
+		mergeability = "mergeable"
+	}
+	return forge.PullRequest{
+		Number:         mr.IID,
+		State:          state,
+		Draft:          mr.Draft || mr.WorkInProgress,
+		Merged:         merged,
+		SameRepo:       mr.SourceProjectID > 0 && mr.SourceProjectID == mr.TargetProjectID,
+		Title:          mr.Title,
+		Body:           mr.Description,
+		HeadSHA:        headSHA,
+		HeadRef:        mr.SourceBranch,
+		BaseRef:        mr.TargetBranch,
+		MergeCommitSHA: firstValidSHA40(mr.MergeCommitSHA, mr.SquashCommitSHA),
+		Mergeability:   mergeability,
+		CreatedAt:      mr.CreatedAt,
+		URL:            mr.WebURL,
+	}, nil
+}
+
+func decodeMR(body []byte, path string) (forge.PullRequest, error) {
+	var mr glMergeRequest
+	if err := json.Unmarshal(body, &mr); err != nil {
+		return forge.PullRequest{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode merge request from %s", path), err)
+	}
+	return mr.toDomain(path)
+}
+
+// ResolvePR resolves a GitLab merge request by IID or source branch name.
+func (c *Client) ResolvePR(ctx context.Context, branch string, number int) (forge.PullRequest, error) {
+	if number > 0 {
+		path := fmt.Sprintf("%s/merge_requests/%d", c.projectPrefix(), number)
+		body, _, err := c.apiCall(ctx, "GET", path, nil, nil)
+		if err != nil {
+			return forge.PullRequest{}, err
+		}
+		return decodeMR(body, path)
+	}
+	path := c.projectPrefix() + "/merge_requests"
+	mrs, _, err := paginateArray[glMergeRequest](ctx, c, path, url.Values{"state": {"all"}, "source_branch": {branch}})
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	var bestOpen, bestOther *forge.PullRequest
+	for _, raw := range mrs {
+		if raw.SourceBranch != branch {
+			continue
+		}
+		pr, err := raw.toDomain(path)
+		if err != nil {
+			return forge.PullRequest{}, err
+		}
+		if pr.State == "open" {
+			if bestOpen == nil || pr.Number > bestOpen.Number {
+				cp := pr
+				bestOpen = &cp
+			}
+		} else if bestOther == nil || pr.Number > bestOther.Number {
+			cp := pr
+			bestOther = &cp
+		}
+	}
+	if bestOpen != nil {
+		return *bestOpen, nil
+	}
+	if bestOther != nil {
+		return *bestOther, nil
+	}
+	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, fmt.Sprintf("no merge request found for branch %q in %s", branch, c.Repo.Slug()))
+}
+
+// CreatePR opens a new GitLab merge request.
+func (c *Client) CreatePR(ctx context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
+	if strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Head) == "" || strings.TrimSpace(in.Base) == "" {
+		return forge.PullRequest{}, errcode.New(errcode.ErrInvalidUsage, "CreatePR requires non-empty title, head, and base")
+	}
+	title := in.Title
+	if in.Draft && !strings.HasPrefix(title, "Draft: ") && !strings.HasPrefix(title, "WIP: ") {
+		title = "Draft: " + title
+	}
+	path := c.projectPrefix() + "/merge_requests"
+	body, _, err := c.apiCall(ctx, "POST", path, nil, map[string]any{
+		"title": title, "description": in.Body, "source_branch": in.Head, "target_branch": in.Base, "remove_source_branch": false,
+	})
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	return decodeMR(body, path)
+}
+
+// UpdatePR updates an existing GitLab merge request.
+func (c *Client) UpdatePR(ctx context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+	if prNumber <= 0 {
+		return forge.PullRequest{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid merge request number %d", prNumber))
+	}
+	payload := map[string]any{}
+	if in.Title != nil {
+		payload["title"] = *in.Title
+	}
+	if in.Body != nil {
+		payload["description"] = *in.Body
+	}
+	if in.Base != "" {
+		payload["target_branch"] = in.Base
+	}
+	path := fmt.Sprintf("%s/merge_requests/%d", c.projectPrefix(), prNumber)
+	body, _, err := c.apiCall(ctx, "PUT", path, nil, payload)
+	if err != nil {
+		return forge.PullRequest{}, err
+	}
+	return decodeMR(body, path)
+}
+
+// MergePR merges an open GitLab merge request pinned to HeadSHA (supports merge and squash; rejects rebase).
+func (c *Client) MergePR(ctx context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	if prNumber <= 0 || !forge.IsValidSHA40(opts.HeadSHA) {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid merge request %d or head SHA %q", prNumber, opts.HeadSHA))
+	}
+	method := firstNonEmpty(opts.Method, "merge")
+	if method != "merge" && method != "squash" {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("GitLab merge requests do not support --method %q (use merge or squash)", method))
+	}
+	payload := map[string]any{"sha": opts.HeadSHA}
+	if method == "squash" {
+		payload["squash"] = true
+		if strings.TrimSpace(opts.CommitTitle) != "" {
+			payload["squash_commit_message"] = opts.CommitTitle
+		}
+	} else if strings.TrimSpace(opts.CommitTitle) != "" {
+		payload["merge_commit_message"] = opts.CommitTitle
+	}
+	path := fmt.Sprintf("%s/merge_requests/%d/merge", c.projectPrefix(), prNumber)
+	body, _, err := c.apiCall(ctx, "PUT", path, nil, payload)
+	if err != nil {
+		return forge.MergePRResult{}, err
+	}
+	var mr glMergeRequest
+	if err := json.Unmarshal(body, &mr); err != nil {
+		return forge.MergePRResult{}, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode merge response for !%d", prNumber), err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(mr.State), "merged") {
+		return forge.MergePRResult{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("merge request !%d returned state=%q instead of merged", prNumber, mr.State))
+	}
+	return forge.MergePRResult{Merged: true, SHA: firstValidSHA40(mr.MergeCommitSHA, mr.SquashCommitSHA, mr.SHA)}, nil
+}
+
+type glCommitStatus struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	SHA       string `json:"sha"`
+	TargetURL string `json:"target_url"`
+}
+
+func mapGitLabCommitStatus(raw string) (string, string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "created", "waiting_for_resource", "preparing", "pending", "running", "scheduled", "manual":
+		return "pending", "", nil
+	case "success":
+		return "completed", "success", nil
+	case "failed":
+		return "completed", "failure", nil
+	case "canceled":
+		return "completed", "cancelled", nil
+	case "skipped":
+		return "completed", "skipped", nil
+	default:
+		return "", "", errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("unknown GitLab commit status %q", raw))
+	}
+}
+
+func (c *Client) fetchCommitStatuses(ctx context.Context, targetSHA string) ([]forge.CheckItem, error) {
+	if !forge.IsValidSHA40(targetSHA) {
+		return nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid commit SHA %q", targetSHA))
+	}
+	path := fmt.Sprintf("%s/repository/commits/%s/statuses", c.projectPrefix(), targetSHA)
+	rawStatuses, _, err := paginateArray[glCommitStatus](ctx, c, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	latest := make(map[string]forge.CheckItem, len(rawStatuses))
+	for _, st := range rawStatuses {
+		if strings.TrimSpace(st.Name) == "" || (st.SHA != "" && st.SHA != targetSHA) {
+			return nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid commit status name/sha on %s", path))
+		}
+		ns, nc, mErr := mapGitLabCommitStatus(st.Status)
+		if mErr != nil {
+			return nil, mErr
+		}
+		it := forge.CheckItem{Kind: "commit_status", ID: st.ID, Name: st.Name, Status: ns, Conclusion: nc, HeadSHA: targetSHA, CorrelatedToHead: true, URL: st.TargetURL}
+		if prev, exists := latest[st.Name]; !exists || st.ID > prev.ID {
+			latest[st.Name] = it
+		}
+	}
+	checks := make([]forge.CheckItem, 0, len(latest))
+	for _, it := range latest {
+		checks = append(checks, it)
+	}
+	sort.Slice(checks, func(i, j int) bool {
+		if checks[i].Name != checks[j].Name {
+			return checks[i].Name < checks[j].Name
+		}
+		return checks[i].ID < checks[j].ID
+	})
+	return checks, nil
+}
+
+type glNote struct {
+	ID     int64 `json:"id"`
+	System bool  `json:"system"`
+	Author struct {
+		Username string `json:"username"`
+	} `json:"author"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// FetchSnapshot retrieves the MR details, exact-SHA commit statuses, and non-system notes.
+func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+	if prNumber <= 0 {
+		return forge.PRSnapshot{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid merge request number %d", prNumber))
+	}
+	pull, err := c.ResolvePR(ctx, "", prNumber)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	checks, err := c.fetchCommitStatuses(ctx, pull.HeadSHA)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	rawNotes, _, err := paginateArray[glNote](ctx, c, fmt.Sprintf("%s/merge_requests/%d/notes", c.projectPrefix(), prNumber), nil)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	comments := make([]forge.Comment, 0, len(rawNotes))
+	for _, n := range rawNotes {
+		if n.System || strings.TrimSpace(n.Body) == "" {
+			continue
+		}
+		ts := n.UpdatedAt
+		if ts.IsZero() {
+			ts = n.CreatedAt
+		}
+		comments = append(comments, forge.Comment{
+			Kind: "note", ID: n.ID, Author: n.Author.Username, Body: n.Body,
+			UpdatedAt: ts, Version: fmt.Sprintf("note:%d:%s", n.ID, ts.UTC().Format(time.RFC3339)),
+		})
+	}
+	sort.Slice(comments, func(i, j int) bool {
+		if !comments[i].UpdatedAt.Equal(comments[j].UpdatedAt) {
+			return comments[i].UpdatedAt.Before(comments[j].UpdatedAt)
+		}
+		return comments[i].ID < comments[j].ID
+	})
+	return forge.PRSnapshot{Pull: pull, Checks: checks, Comments: comments}, nil
+}
+
+// FetchCommitChecks retrieves exact-SHA commit statuses for release/support publish gates.
+func (c *Client) FetchCommitChecks(ctx context.Context, commitSHA string) (forge.CommitCheckSummary, error) {
+	checks, err := c.fetchCommitStatuses(ctx, commitSHA)
+	if err != nil {
+		return forge.CommitCheckSummary{}, err
+	}
+	var hasPending bool
+	var failures []forge.CheckItem
+	for _, it := range checks {
+		if it.Status != "completed" {
+			hasPending = true
+		} else if it.Conclusion != "success" {
+			failures = append(failures, it)
+		}
+	}
+	return forge.CommitCheckSummary{HeadSHA: commitSHA, Checks: checks, HasPending: hasPending, Failures: failures}, nil
+}

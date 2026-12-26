@@ -173,6 +173,57 @@ func TestParseRepoConfigErrors(t *testing.T) {
 	}
 }
 
+func TestFeishuSpaceURIConfigValidation(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"omitted", "trunk: v4\n", ""},
+		{"feishu.cn", "feishu_space_uri: https://acme.feishu.cn/wiki/spc_synth\n", "https://acme.feishu.cn/wiki/spc_synth"},
+		{"root feishu.cn", "feishu_space_uri: https://feishu.cn/docx/doc_1\n", "https://feishu.cn/docx/doc_1"},
+		{"larksuite.com", "feishu_space_uri: https://team.larksuite.com/wiki/spc_2\n", "https://team.larksuite.com/wiki/spc_2"},
+		{"larkoffice.com", "feishu_space_uri: https://corp.larkoffice.com/drive/folder/fld_3\n", "https://corp.larkoffice.com/drive/folder/fld_3"},
+	}
+	for _, tc := range valid {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			cfg, err := ParseRepoConfigBytes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("ParseRepoConfigBytes(%q) err: %v", tc.yaml, err)
+			}
+			if cfg.FeishuSpaceURI != tc.want {
+				t.Fatalf("FeishuSpaceURI = %q, want %q", cfg.FeishuSpaceURI, tc.want)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name string
+		yaml string
+	}{
+		{"explicit empty", "feishu_space_uri: \"\"\n"},
+		{"http scheme", "feishu_space_uri: http://acme.feishu.cn/wiki/spc\n"},
+		{"non feishu host", "feishu_space_uri: https://example.com/wiki/spc\n"},
+		{"evil suffix host", "feishu_space_uri: https://evil-feishu.cn/wiki/spc\n"},
+		{"empty subdomain", "feishu_space_uri: https://.feishu.cn/wiki/spc\n"},
+		{"double dot host", "feishu_space_uri: https://a..feishu.cn/wiki/spc\n"},
+		{"query param credential", "feishu_space_uri: https://acme.feishu.cn/wiki/spc?token=secret\n"},
+		{"fragment", "feishu_space_uri: https://acme.feishu.cn/wiki/spc#top\n"},
+		{"userinfo credential", "feishu_space_uri: https://u:p@acme.feishu.cn/wiki/spc\n"},
+		{"whitespace", "feishu_space_uri: \"https://acme.feishu.cn/wiki/spc 1\"\n"},
+		{"missing path", "feishu_space_uri: https://acme.feishu.cn\n"},
+		{"root slash only", "feishu_space_uri: https://acme.feishu.cn/\n"},
+		{"path traversal", "feishu_space_uri: https://acme.feishu.cn/wiki/../secret\n"},
+	}
+	for _, tc := range invalid {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			_, err := ParseRepoConfigBytes([]byte(tc.yaml))
+			testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+		})
+	}
+}
+
 func TestParseUserConfigAndLookupPriority(t *testing.T) {
 	raw := `
 stages:
@@ -210,6 +261,7 @@ interaction:
 	}{
 		{"repo key trunk forbidden", "trunk: v4\n"},
 		{"repo key modules forbidden", "modules: {}\n"},
+		{"repo key feishu_space_uri forbidden", "feishu_space_uri: https://acme.feishu.cn/wiki/spc_synth\n"},
 		{"unknown top key", "foo: bar\n"},
 		{"unknown stage", "stages:\n  unknown_stage: []\n"},
 		{"stage not seq", "stages:\n  code_review: codex\n"},

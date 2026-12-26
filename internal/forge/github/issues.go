@@ -308,17 +308,7 @@ func inferKindFromGitHub(issueType string, title string) forge.WorkItemKind {
 	case "bug":
 		return forge.KindBug
 	}
-	t := strings.TrimSpace(title)
-	switch {
-	case strings.HasPrefix(t, "[Jot] "):
-		return forge.KindJot
-	case strings.HasPrefix(t, "[Bug] "):
-		return forge.KindBug
-	case strings.HasPrefix(t, "[FINAL] ") || strings.HasPrefix(t, "[RFC v"):
-		return forge.KindPRP
-	default:
-		return ""
-	}
+	return forge.InferKindFromTitle(title)
 }
 
 func normalizeGitHubState(raw string) (string, error) {
@@ -778,7 +768,7 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 	if err != nil {
 		return item, err
 	}
-	item = applyReadbackChecks(item, &in.Title, wantStatus, wantIssueType, degraded, warnings)
+	item = forge.VerifyWorkItemReadback(item, &in.Title, wantStatus, wantIssueType, degraded, warnings)
 	return item, nil
 }
 
@@ -889,14 +879,14 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		}
 	} else {
 		// Nothing writable (e.g. status-only update without viewerCanSetStatus or preview).
-		return applyReadbackChecks(cur, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+		return forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
 	}
 
 	item, err := c.GetWorkItem(ctx, cur.ID)
 	if err != nil {
 		return item, err
 	}
-	return applyReadbackChecks(item, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+	return forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
 }
 
 // CloseWorkItem closes a GitHub issue via CloseIssueInput (and SetIssueStatusInput if needed)
@@ -908,7 +898,7 @@ func (c *Client) CloseWorkItem(ctx context.Context, id string, in forge.CloseWor
 	}
 	if !cur.Capabilities.CanClose {
 		cur.Degraded = true
-		cur.Warnings = appendUniqueWarning(cur.Warnings, fmt.Sprintf("viewer lacks viewerCanClose permission on %s; issue not closed", cur.ID))
+		cur.Warnings = forge.AppendUniqueWarning(cur.Warnings, fmt.Sprintf("viewer lacks viewerCanClose permission on %s; issue not closed", cur.ID))
 		return cur, nil
 	}
 
@@ -979,7 +969,7 @@ func (c *Client) CloseWorkItem(ctx context.Context, id string, in forge.CloseWor
 		degraded = true
 		warnings = append(warnings, fmt.Sprintf("readback after closeIssue on %s still shows state=%q", cur.ID, item.State))
 	}
-	return applyReadbackChecks(item, nil, targetStatus, "", degraded, warnings), nil
+	return forge.VerifyWorkItemReadback(item, nil, targetStatus, "", degraded, warnings), nil
 }
 
 // AddWorkItemComment appends a comment to a GitHub issue via REST stdin JSON.
@@ -1140,53 +1130,4 @@ func (c *Client) ExtractReferencedWorkItems(text string) []string {
 		}
 	}
 	return out
-}
-
-func applyReadbackChecks(
-	item forge.WorkItem,
-	wantTitle *string,
-	wantStatus forge.WorkItemStatus,
-	wantIssueType string,
-	degraded bool,
-	warnings []string,
-) forge.WorkItem {
-	if degraded {
-		item.Degraded = true
-	}
-	for _, w := range warnings {
-		item.Warnings = appendUniqueWarning(item.Warnings, w)
-	}
-	if wantTitle != nil && item.Title != *wantTitle {
-		item.Degraded = true
-		item.Warnings = appendUniqueWarning(item.Warnings, fmt.Sprintf("readback title mismatch on %s: got %q, wanted %q", item.ID, item.Title, *wantTitle))
-	}
-	if wantStatus != "" && item.Status != wantStatus {
-		item.Degraded = true
-		actual := string(item.Status)
-		if actual == "" {
-			actual = "<unset>"
-		}
-		item.Warnings = appendUniqueWarning(item.Warnings, fmt.Sprintf("readback status mismatch on %s: got %q (raw %q), wanted %q", item.ID, actual, item.RawStatus, wantStatus))
-	}
-	if wantIssueType != "" && !strings.EqualFold(item.IssueType, wantIssueType) {
-		item.Degraded = true
-		actual := item.IssueType
-		if actual == "" {
-			actual = "<unset>"
-		}
-		item.Warnings = appendUniqueWarning(item.Warnings, fmt.Sprintf("readback issueType mismatch on %s: got %q, wanted %q", item.ID, actual, wantIssueType))
-	}
-	return item
-}
-
-func appendUniqueWarning(dst []string, w string) []string {
-	if strings.TrimSpace(w) == "" {
-		return dst
-	}
-	for _, existing := range dst {
-		if existing == w {
-			return dst
-		}
-	}
-	return append(dst, w)
 }

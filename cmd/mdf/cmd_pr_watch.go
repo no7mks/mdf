@@ -12,7 +12,6 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
-	"github.com/no7mks/mdf/internal/forge/github"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
 )
@@ -101,7 +100,7 @@ func parsePRWatchArgs(args []string) (prWatchArgs, error) {
 			if err != nil {
 				return prWatchArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
+			ref, err := forge.ParseRepoArg(val)
 			if err != nil {
 				return prWatchArgs{}, err
 			}
@@ -246,24 +245,13 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 		clock = pr.RealClock{}
 	}
 
-	repoRef := parsed.repoRef
-
 	branch := ""
+	repoRoot := ""
 	repoInfo, discoverErr := gitprobe.DiscoverRepo(workDir)
 	if discoverErr == nil {
+		repoRoot = repoInfo.Root
 		if _, err := config.LoadEffective(repoInfo.Root, config.Overrides{}); err != nil {
 			return err
-		}
-		if parsed.repoSlug == "" {
-			res, gErr := gitRunner.Run(repoInfo.Root, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-			if gErr != nil {
-				return errcode.Wrap(errcode.ErrForgeUnavailable, "failed to run git for remote.origin.url", gErr)
-			}
-			parsedRef, ok := forge.ParseGitHubRemote(string(res.Stdout))
-			if res.ExitCode != 0 || !ok {
-				return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
-			}
-			repoRef = parsedRef
 		}
 		if parsed.prNumber == 0 {
 			res, gErr := gitRunner.Run(repoInfo.Root, nil, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD")
@@ -284,10 +272,9 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 		}
 	}
 
-	client := &github.Client{
-		Repo:    repoRef,
-		Runner:  execRunner,
-		WorkDir: workDir,
+	client, err := resolvePRClient(deps, gitRunner, execRunner, repoRoot, workDir, parsed.repoSlug, parsed.repoRef)
+	if err != nil {
+		return err
 	}
 
 	res, err := pr.Watch(context.Background(), client, pr.WatchOptions{

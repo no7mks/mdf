@@ -2,6 +2,8 @@ package forge
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -151,4 +153,71 @@ type WorkItemClient interface {
 	FormatWorkItemRef(id string) string
 	HasAutoCloseKeyword(text string, itemID string) bool
 	ExtractReferencedWorkItems(text string) []string
+}
+
+// InferKindFromTitle infers WorkItemKind from the canonical MDF v4 left title prefix.
+func InferKindFromTitle(title string) WorkItemKind {
+	t := strings.TrimSpace(title)
+	switch {
+	case strings.HasPrefix(t, "[Jot] "):
+		return KindJot
+	case strings.HasPrefix(t, "[Bug] "):
+		return KindBug
+	case strings.HasPrefix(t, "[FINAL] ") || strings.HasPrefix(t, "[RFC v"):
+		return KindPRP
+	default:
+		return ""
+	}
+}
+
+// AppendUniqueWarning appends w to dst if non-empty and not already present.
+func AppendUniqueWarning(dst []string, w string) []string {
+	if strings.TrimSpace(w) == "" {
+		return dst
+	}
+	for _, existing := range dst {
+		if existing == w {
+			return dst
+		}
+	}
+	return append(dst, w)
+}
+
+// VerifyWorkItemReadback verifies persisted fields observed on readback against requested writes,
+// marking the item degraded with descriptive warnings whenever any field did not take effect.
+func VerifyWorkItemReadback(
+	item WorkItem,
+	wantTitle *string,
+	wantStatus WorkItemStatus,
+	wantIssueType string,
+	degraded bool,
+	warnings []string,
+) WorkItem {
+	if degraded {
+		item.Degraded = true
+	}
+	for _, w := range warnings {
+		item.Warnings = AppendUniqueWarning(item.Warnings, w)
+	}
+	if wantTitle != nil && item.Title != *wantTitle {
+		item.Degraded = true
+		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback title mismatch on %s: got %q, wanted %q", item.ID, item.Title, *wantTitle))
+	}
+	if wantStatus != "" && item.Status != wantStatus {
+		item.Degraded = true
+		actual := string(item.Status)
+		if actual == "" {
+			actual = "<unset>"
+		}
+		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback status mismatch on %s: got %q (raw %q), wanted %q", item.ID, actual, item.RawStatus, wantStatus))
+	}
+	if wantIssueType != "" && !strings.EqualFold(item.IssueType, wantIssueType) {
+		item.Degraded = true
+		actual := item.IssueType
+		if actual == "" {
+			actual = "<unset>"
+		}
+		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback issueType mismatch on %s: got %q, wanted %q", item.ID, actual, wantIssueType))
+	}
+	return item
 }
