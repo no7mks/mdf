@@ -8,8 +8,7 @@ disable-model-invocation: true
 
 # Mars Development Flow (MDF v4)
 
-调用示例写作 `$mdf <command>`；Cursor 使用 `/mdf`，Codex 使用 `$mdf`。
-当前骨架阶段已实现 `$mdf help` 与 `$mdf help <command>`，其余章节槽位随后续 Step 按需填充。
+调用示例写作 `$mdf <command>`；Cursor 使用 `/mdf`，Codex 使用 `$mdf`。使用 `$mdf help` 与 `$mdf help <command>` 查看当前可执行命令与参数说明。
 
 ## 核心总纲（SOUL 与反重型化守则）
 
@@ -32,11 +31,25 @@ disable-model-invocation: true
 
 ## 1. 立项与工作项流转（Work Items & RFC）
 
-- **状态**：预留槽位（由 Step 5A 填充）。
-- **规划职责**：`jot`、`rfc`、`tree`、`fix` 与三端工作项映射。
-- **并行锚点**：本槽位保留独立上下文窗口，避免与其他波次改动产生合并冲突。
-- **当前可用**：现阶段请使用 `mdf help` 查看已注册命令。
-- **边界约束**：在 Step 5A 落地前，不注册空壳立项子命令。
+- **唯一左前缀与状态读/写规则**：工作项统一使用 `[Jot]`、`[Bug]`、`[RFC v1]`（`v2`...）与 `[FINAL]` 四类唯一左前缀（不混用旧标签或双标）；写入从不落盘 `Todo`，读取时将外来 `Todo` 与 `Backlog` 等价视为可开工待办。
+- **随手记与同号升格（`$mdf jot`）**：
+  - `$mdf jot <text> [--body <t>|--body-file <p>] [--repo <o/r>] [--dry-run]` 创建远端 `Draft` 状态 `[Jot]`；加 `--local` 写入本机私有 `~/.config/mdf/jots/<repo-id>.md`（用 `$mdf jot list --local` 查看），私有随手记属用户原始数据，永不入业务仓、永不随缓存或 `close-out` 清理。
+  - `$mdf jot promote <#id> --to <prp|rfc|bug> [--open-review] [--title <t>] [--body <t>|--body-file <p>]` 将同一单号原位升格为 `[RFC v1]`（`Feature` + `Backlog` / `--open-review` 时 `In review`）或 `[Bug]`（`Bug` + `Backlog`）；半途失败直接重跑原位补差，零重复建单。
+- **独立盲审与全票定稿（`$mdf rfc` / 别名 `$mdf prp review`）**：
+  - `$mdf rfc <#id> [--reviewers <id,...>]` 检视当前 `[RFC v<N>]` 并输出只读 `dispatch_hint`；本地暂存丢失可直接从远端重建续办。
+  - 按期望盲审名单（来自用户配置 `stages.rfc_review` 或显式 `--reviewers`，且满足 `review_policy.min_reviewers`）独立评审后，先以 `$mdf rfc <#id> --record-review <file|->` 本地落账（全员返回前零远端评论或状态写入，同 ID 重交仅覆盖本槽位）。
+  - 全员返回后执行 `$mdf rfc <#id> --publish-round [--adjudication <t|@f>] [--revise-body <f>]` 自动剥离本机路径与凭据后公开回填；任一 `changes_requested` 或改稿均强制升为 `[RFC v<N+1>]` 清空旧票继续复审。
+  - 当前修订版正文与远端一致且全员 `approve` 后，执行 `$mdf rfc <#id> --finalize --owner-confirmed`（或显式 `--yolo`）升为 `[FINAL]` + `Backlog`。
+- **依赖树与就绪视图（`$mdf tree` / 别名 `$mdf prp tree`、`"$mdf \"next?\""`）**：
+  - `$mdf tree [--offline] [--kind <all|prp|bug|jot>] [--repo <o/r>]` 展示活跃工作项、阻塞关系与本地在途分支；POSIX/zsh 下 `"next?"` 需加引号或优先使用 `$mdf tree`。
+  - 未同步、认证失败或分页不全一律标为 `unknown` 且不判就绪；`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项均保持 `ready: false`。
+- **Bug 直启修复与回归核验（`$mdf fix`）**：
+  - `$mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]` 校验待办无阻塞 `[Bug]` 后建树（或原位补齐已删交付绑定）并委托交付流推进。
+  - 若 Bug 正文声明 `Regression: <mod>:<test>` 或传入 `--require-test <mod>:<test>`，`$mdf verify` 在原完整 suite 中单次顺带采集目标实跑状态并在 `pr`/`merge` 真实写动作前只读复核（`skip`/过滤/缺报告均拦截且不盲目重复跑测；缺采集时运行一次 `$mdf verify --no-cache --require-test <mod>:<test>` 并在 `W != H` 时提交后重试即可恢复）；未声明必测项时默认放行并在 `warnings` 中明示 `no_regression_test_declared`。
+- **开工绑定、分片交付与防误关收口**：
+  - `$mdf start <#id> [<branch>]` 直接按远端状态校验开工，`$mdf start <branch> [--from support/<M.m>] --issue <#id>` 保留目标基线与单号绑定；无 Forge 远端本地仓离线记单并在 JSON `warnings` 明示未同步（`stderr` 为空）；缺少 Preview 状态或写权限时诚实降级为 `Open/Closed + 左前缀` 放行。
+  - 同一工作项拆多 PR 分片交付时传 `--partial`：PR 标题/正文与合并消息仅用 `Ref #<id>`，自动拦截 `Closes`/`Fixes`/`Resolves` 等自动关单关键字。
+  - `$mdf close-out [--partial] [--keep-issue-open] [--close-reason <done|not-planned|duplicate>] [--duplicate-of <#id>]` 在确证分支已合入后始终完成本地 worktree/分支/缓存清理；遇 `--partial`、`--keep-issue-open`、同仓仍有其他引用该单的 open PR、未完子项、查询不全/无权限或多单关联不唯一时保守保持工作项开放并在 `warnings` 明示原因。
 
 <!-- SLOT:1:END -->
 

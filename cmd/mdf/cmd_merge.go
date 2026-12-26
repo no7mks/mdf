@@ -14,6 +14,7 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -29,7 +30,7 @@ func newMergeCommand(deps prWatchDeps) Command {
 		Name:    "merge",
 		Group:   "delivery",
 		Summary: "在 Candidate H 门禁全绿后执行本地 --no-ff 合入（local）或经 6 项身份核验的远端 PR 合入（pr）",
-		Usage:   "mdf merge [--into <ref>] [-m <msg>] [--pr <num>] [--repo <o/r>] [--method <merge|squash|rebase>] [--sudo <reason>] [--dry-run]",
+		Usage:   "mdf merge [--into <ref>] [-m <msg>] [--pr <num>] [--repo <o/r>] [--method <merge|squash|rebase>] [--partial] [--require-test <mod>:<test>...] [--sudo <reason>] [--dry-run]",
 		Run: func(ctx *Context, args []string) error {
 			return runMerge(ctx, args, deps)
 		},
@@ -37,55 +38,30 @@ func newMergeCommand(deps prWatchDeps) Command {
 }
 
 type mergeCLIArgs struct {
-	into     string
-	message  string
-	prNumber int
-	repoSlug string
-	repoRef  forge.RepoRef
-	method   string
-	sudo     string
-	dryRun   bool
+	into         string
+	message      string
+	prNumber     int
+	repoSlug     string
+	repoRef      forge.RepoRef
+	method       string
+	sudo         string
+	dryRun       bool
+	partial      bool
+	requireTests []workitem.RegressionSpec
 }
 
 func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 	var out mergeCLIArgs
-	seen := make(map[string]bool)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
-	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
-		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
-	}
-
-	for i := 0; i < len(args); i++ {
-		raw := args[i]
+	fc := newFlagCursor(args)
+	for fc.i = 0; fc.i < len(args); fc.i++ {
+		raw := args[fc.i]
 		if !strings.HasPrefix(raw, "-") {
 			return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for merge", raw))
 		}
-		name, inline, hasInline := raw, "", false
-		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
-		}
-
+		name, inline, hasInline := splitFlag(raw)
 		switch name {
 		case "--into":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -94,10 +70,10 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.into = val
 		case "-m", "--message":
-			if err := markOnce("-m"); err != nil {
+			if err := fc.markOnce("-m"); err != nil {
 				return mergeCLIArgs{}, err
 			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.nextVal(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -106,10 +82,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.message = val
 		case "--pr":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -119,24 +92,14 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.prNumber = n
 		case "--repo":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			slug, ref, err := fc.repoFlag(inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return mergeCLIArgs{}, err
-			}
-			out.repoSlug = val
+			out.repoSlug = slug
 			out.repoRef = ref
 		case "--method":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -145,10 +108,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.method = val
 		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return mergeCLIArgs{}, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
 			}
@@ -157,13 +117,21 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.sudo = strings.TrimSpace(val)
 		case "--dry-run":
-			if hasInline {
-				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
+			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
 			}
 			out.dryRun = true
+		case "--partial":
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.partial = true
+		case "--require-test":
+			sp, err := fc.requireTestFlag(inline, hasInline)
+			if err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.requireTests = append(out.requireTests, sp)
 		default:
 			return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for merge", raw))
 		}
@@ -262,6 +230,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	if eff.Repo.MergeMode == "pr" {
 		client, clientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	}
+	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()
 
@@ -326,6 +295,20 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if err := gateHBlockError(plan); err != nil {
 			return err
 		}
+		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+			Repo:             repo,
+			Eff:              eff,
+			Probe:            probeRes,
+			Slug:             slug,
+			GitRunner:        gitRunner,
+			Client:           wiClient,
+			CLIPartial:       parsed.partial,
+			CLIRequireTests:  parsed.requireTests,
+			CandidateMessage: parsed.message,
+		})
+		if wiErr != nil {
+			return wiErr
+		}
 		return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
 			Status:       "dry_run",
 			DryRun:       true,
@@ -337,7 +320,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			HeadOID:      probeRes.HeadOID,
 			Landing:      &dryLanding,
 			Route:        plan,
-		}, plan.Warnings)
+		}, mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings))
 	}
 
 	// Formal mode: zero-write local check + ModeGateH BEFORE any git fetch (B3).
@@ -403,6 +386,28 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return blockErr
 	}
 
+	wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+		Repo:             repo,
+		Eff:              eff,
+		Probe:            probeRes,
+		Slug:             slug,
+		GitRunner:        gitRunner,
+		Client:           wiClient,
+		CLIPartial:       parsed.partial,
+		CLIRequireTests:  parsed.requireTests,
+		CandidateMessage: parsed.message,
+	})
+	if wiErr != nil {
+		if eff.Repo.MergeMode == "pr" {
+			if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 {
+				if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged {
+					return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+				}
+			}
+		}
+		return wiErr
+	}
+
 	if eff.Repo.MergeMode == "pr" {
 		if client == nil {
 			if clientErr != nil {
@@ -464,7 +469,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		Merge:        &mRes,
 		Landing:      &mRes.Landing,
 		Route:        plan,
-	}, plan.Warnings)
+	}, mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings))
 }
 
 func writeAlreadyMergedOutput(

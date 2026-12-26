@@ -49,6 +49,52 @@ func lockForPath(absPath string) *sync.Mutex {
 	return mu
 }
 
+// LockPath returns the process-local mutex keyed by the canonicalized path.
+func LockPath(absPath string) *sync.Mutex {
+	return lockForPath(absPath)
+}
+
+// WriteFileAtomic writes payload to a same-directory temp file, applies perm when non-zero,
+// syncs, and atomically renames it into place.
+func WriteFileAtomic(dst string, payload []byte, perm os.FileMode) error {
+	dir := filepath.Dir(dst)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "create directory for "+dst, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-"+filepath.Base(dst)+"-*")
+	if err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "create temp file", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if perm != 0 {
+		if err := tmp.Chmod(perm); err != nil {
+			cleanup()
+			return errcode.Wrap(errcode.ErrInternal, "chmod temp file", err)
+		}
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		cleanup()
+		return errcode.Wrap(errcode.ErrInternal, "write temp file", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return errcode.Wrap(errcode.ErrInternal, "sync temp file", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return errcode.Wrap(errcode.ErrInternal, "close temp file", err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		_ = os.Remove(tmpName)
+		return errcode.Wrap(errcode.ErrInternal, "atomic rename", err)
+	}
+	return nil
+}
+
 // ValidateSlug verifies that slug is a safe delivery filename component ([A-Za-z0-9._-]).
 func ValidateSlug(slug string) error {
 	if slug == "" || slug == "." || slug == ".." {
@@ -232,38 +278,5 @@ func (s *Store) writeAllLocked(sections map[string]json.RawMessage) error {
 	if err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "marshal delivery store", err)
 	}
-	payload = append(payload, '\n')
-
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "create delivery store directory", err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".tmp-"+s.slug+"-*")
-	if err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "create delivery store temp file", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	if _, err := tmp.Write(payload); err != nil {
-		cleanup()
-		return errcode.Wrap(errcode.ErrInternal, "write delivery store temp file", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return errcode.Wrap(errcode.ErrInternal, "sync delivery store temp file", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return errcode.Wrap(errcode.ErrInternal, "close delivery store temp file", err)
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		_ = os.Remove(tmpName)
-		return errcode.Wrap(errcode.ErrInternal, "commit delivery store rename", err)
-	}
-	return nil
+	return WriteFileAtomic(s.path, append(payload, '\n'), 0)
 }

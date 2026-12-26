@@ -1,0 +1,1232 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/workitem"
+)
+
+// inMemForgeClient implements both forge.PRClient and forge.WorkItemClient in memory
+// so CLI tests exercise full cmd/mdf code paths in-process with zero gh/python subprocess overhead.
+type inMemForgeClient struct {
+	mu                  sync.Mutex
+	issues              map[string]forge.WorkItem
+	prs                 []forge.PullRequest
+	comments            []string
+	counts              map[string]int
+	nextIssue           int
+	nextPR              int
+	headSHA             string
+	truncateBlockedBy   bool
+	truncatePRs         bool
+	viewerCanCloseFalse bool
+}
+
+func newInMemForgeClient(issues map[string]forge.WorkItem) *inMemForgeClient {
+	cp := make(map[string]forge.WorkItem, len(issues))
+	for k, v := range issues {
+		if v.SyncState == "" {
+			v.SyncState = forge.SyncSynced
+		}
+		if v.DependencyState == "" {
+			v.DependencyState = forge.DepClear
+			for _, b := range v.BlockedBy {
+				if b.State != "closed" {
+					v.DependencyState = forge.DepBlocked
+					break
+				}
+			}
+		}
+		if v.Capabilities == (forge.WorkItemCapabilities{}) {
+			v.Capabilities = forge.WorkItemCapabilities{
+				HasPlanningStatuses: true, HasIssueTypes: true, HasDependencies: true,
+				CanCreate: true, CanUpdate: true, CanSetStatus: true, CanSetType: true, CanClose: true,
+			}
+		}
+		cp[k] = v
+	}
+	return &inMemForgeClient{
+		issues:    cp,
+		counts:    make(map[string]int),
+		nextIssue: 100,
+		nextPR:    500,
+		headSHA:   strings.Repeat("0", 40),
+	}
+}
+
+func (m *inMemForgeClient) GetWorkItem(_ context.Context, id string) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
+	}
+	if m.truncateBlockedBy {
+		it.SyncState = forge.SyncPaginationIncomplete
+		it.DependencyState = forge.DepUnknown
+		return it, errcode.New(errcode.ErrForgeResponse, "truncated blockedBy")
+	}
+	if m.viewerCanCloseFalse {
+		it.Capabilities.CanClose = false
+	}
+	return it, nil
+}
+
+func (m *inMemForgeClient) ListWorkItems(_ context.Context, opts forge.ListWorkItemsOptions) (forge.ListWorkItemsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var items []forge.WorkItem
+	for _, it := range m.issues {
+		if opts.State == "" || opts.State == "open" {
+			if it.State != "open" {
+				continue
+			}
+		}
+		items = append(items, it)
+	}
+	return forge.ListWorkItemsResult{Items: items, SyncState: forge.SyncSynced}, nil
+}
+
+func (m *inMemForgeClient) CreateWorkItem(_ context.Context, in forge.CreateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["createIssue"]++
+	num := m.nextIssue
+	m.nextIssue++
+	id := fmt.Sprintf("#%d", num)
+	it := forge.WorkItem{
+		ID: id, Number: num, Title: in.Title, Body: in.Body,
+		State: "open", Kind: in.Kind, Status: in.Status,
+		SyncState: forge.SyncSynced, DependencyState: forge.DepClear,
+		Capabilities: forge.WorkItemCapabilities{
+			HasPlanningStatuses: true, HasIssueTypes: true, HasDependencies: true,
+			CanCreate: true, CanUpdate: true, CanSetStatus: true, CanSetType: true, CanClose: true,
+		},
+	}
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) UpdateWorkItem(_ context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["updateIssue"]++
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
+	}
+	if in.Title != nil {
+		it.Title = *in.Title
+	}
+	if in.Body != nil {
+		it.Body = *in.Body
+	}
+	if in.Kind != nil {
+		it.Kind = *in.Kind
+		switch *in.Kind {
+		case forge.KindPRP:
+			it.IssueType = "Feature"
+		case forge.KindBug:
+			it.IssueType = "Bug"
+		}
+	}
+	if in.Status != nil {
+		it.Status = *in.Status
+	}
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) CloseWorkItem(_ context.Context, id string, in forge.CloseWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["closeIssue"]++
+	it, ok := m.issues[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
+	}
+	it.State = "closed"
+	st := in.Status
+	if st == "" {
+		st = forge.StatusDone
+	}
+	it.Status = st
+	m.issues[id] = it
+	return it, nil
+}
+
+func (m *inMemForgeClient) AddWorkItemComment(_ context.Context, _ string, body string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["addComment"]++
+	m.comments = append(m.comments, body)
+	return nil
+}
+
+func (m *inMemForgeClient) ListOpenPRsReferencing(_ context.Context, itemID string, excludePR int) (forge.ReferencingPRsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var nums []int
+	for _, p := range m.prs {
+		if p.State != "open" || p.Number == excludePR {
+			continue
+		}
+		for _, ref := range m.ExtractReferencedWorkItems(p.Title + "\n" + p.Body) {
+			if ref == itemID {
+				nums = append(nums, p.Number)
+				break
+			}
+		}
+	}
+	sort.Ints(nums)
+	if m.truncatePRs {
+		return forge.ReferencingPRsResult{PRNumbers: nums, SyncState: forge.SyncPaginationIncomplete}, errcode.New(errcode.ErrForgeResponse, "truncated PR list")
+	}
+	return forge.ReferencingPRsResult{PRNumbers: nums, SyncState: forge.SyncSynced}, nil
+}
+
+var (
+	inMemAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*#([1-9][0-9]*)\b`)
+	inMemRefRe       = regexp.MustCompile(`#([1-9][0-9]*)\b`)
+)
+
+func (m *inMemForgeClient) FormatWorkItemRef(id string) string {
+	n, err := workitem.NormalizeRef(id)
+	if err != nil {
+		return ""
+	}
+	return n
+}
+
+func (m *inMemForgeClient) HasAutoCloseKeyword(text string, itemID string) bool {
+	want := strings.TrimPrefix(itemID, "#")
+	for _, match := range inMemAutoCloseRe.FindAllStringSubmatch(text, -1) {
+		if len(match) == 2 && match[1] == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *inMemForgeClient) ExtractReferencedWorkItems(text string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, match := range inMemRefRe.FindAllStringSubmatch(text, -1) {
+		ref := "#" + match[1]
+		if !seen[ref] {
+			seen[ref] = true
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+// forge.PRClient methods
+func (m *inMemForgeClient) ResolvePR(_ context.Context, branch string, number int) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := len(m.prs) - 1; i >= 0; i-- {
+		p := m.prs[i]
+		if number > 0 && p.Number == number {
+			return p, nil
+		}
+		if number == 0 && p.HeadRef == branch {
+			return p, nil
+		}
+	}
+	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func (m *inMemForgeClient) FetchSnapshot(ctx context.Context, prNumber int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+	p, err := m.ResolvePR(ctx, "", prNumber)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	return forge.PRSnapshot{Pull: p}, nil
+}
+
+func (m *inMemForgeClient) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["createPR"]++
+	num := m.nextPR
+	m.nextPR++
+	p := forge.PullRequest{
+		Number: num, State: "open", Draft: in.Draft, SameRepo: true,
+		Title: in.Title, Body: in.Body, HeadSHA: m.headSHA, HeadRef: in.Head, BaseRef: in.Base,
+		CreatedAt: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC),
+		URL:       fmt.Sprintf("https://github.com/acme-test/synth/pull/%d", num),
+	}
+	m.prs = append(m.prs, p)
+	return p, nil
+}
+
+func (m *inMemForgeClient) UpdatePR(_ context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber {
+			if in.Title != nil {
+				m.prs[i].Title = *in.Title
+			}
+			if in.Body != nil {
+				m.prs[i].Body = *in.Body
+			}
+			return m.prs[i], nil
+		}
+	}
+	return forge.PullRequest{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func (m *inMemForgeClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.counts["mergePR"]++
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber {
+			m.prs[i].State = "closed"
+			m.prs[i].Merged = true
+			m.prs[i].MergeCommitSHA = opts.HeadSHA
+			return forge.MergePRResult{SHA: opts.HeadSHA, Merged: true}, nil
+		}
+	}
+	return forge.MergePRResult{}, errcode.New(errcode.ErrForgeNotFound, "pr not found")
+}
+
+func buildTestWorkItemRegistry(client *inMemForgeClient) *Registry {
+	reg := NewRegistry()
+	var wiClient forge.WorkItemClient
+	var prClient forge.PRClient
+	if client != nil {
+		wiClient = client
+		prClient = client
+	}
+	wiDeps := workItemDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Client: wiClient, Now: time.Now}
+	prDeps := prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: prClient}
+
+	reg.Register(Command{Name: "help", Group: "core", Summary: "help", Usage: "mdf help", Run: runHelp})
+	reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+	reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+	reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+	reg.Register(newJotCommand(wiDeps))
+	reg.Register(newRFCCommand(wiDeps))
+	reg.Register(newPRPCommand(wiDeps))
+	reg.Register(newTreeCommand("tree", wiDeps))
+	reg.Register(newTreeCommand("next?", wiDeps))
+	reg.Register(newStartCommand(wiDeps))
+	reg.Register(newFixCommand(wiDeps, prDeps))
+	reg.Register(newPRCommand(prDeps))
+	reg.Register(newMergeCommand(prDeps))
+	reg.Register(newDeliverCommand(prDeps))
+	reg.Register(newCloseOutCommand(prDeps))
+	return reg
+}
+
+func runInProcCLI(reg *Registry, workDir string, args ...string) (int, string, string) {
+	var stdout, stderr bytes.Buffer
+	ctx := &Context{Stdout: &stdout, Stderr: &stderr, WorkDir: workDir, Registry: reg}
+	if len(args) == 0 {
+		return executeWithRegistry(reg, args, &stdout, &stderr), stdout.String(), stderr.String()
+	}
+	cmd, ok := reg.Lookup(args[0])
+	if !ok {
+		return executeWithRegistry(reg, args, &stdout, &stderr), stdout.String(), stderr.String()
+	}
+	err := cmd.Run(ctx, args[1:])
+	if err == nil {
+		return 0, stdout.String(), stderr.String()
+	}
+	code, ok := errcode.CodeOf(err)
+	if !ok {
+		err = errcode.Wrap(errcode.ErrInternal, "internal error", err)
+		code = errcode.ErrInternal
+	}
+	fmt.Fprintf(&stderr, "mdf: %s\n", err.Error())
+	exitCode := 1
+	if code == errcode.ErrUnknownCommand || code == errcode.ErrInvalidUsage {
+		exitCode = 2
+	}
+	return exitCode, stdout.String(), stderr.String()
+}
+
+func passAllThreeInProc(t *testing.T, reg *Registry, workDir string) {
+	t.Helper()
+	code, out, errS := runInProcCLI(reg, workDir, "verify")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc verify failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, workDir, "cr")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc cr failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var crEnv struct {
+		Data struct {
+			CodeDigest string `json:"code_digest"`
+			EmptyScope bool   `json:"empty_scope"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &crEnv)
+	if !crEnv.Data.EmptyScope && crEnv.Data.CodeDigest != "" {
+		recFile := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		code, out, errS = runInProcCLI(reg, workDir, "cr", "--record", recFile)
+		if code != 0 || errS != "" {
+			t.Fatalf("in-proc cr --record failed: code=%d out=%q err=%q", code, out, errS)
+		}
+	}
+	code, out, errS = runInProcCLI(reg, workDir, "fa", "--record-clean")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc fa --record-clean failed: code=%d out=%q err=%q", code, out, errS)
+	}
+}
+
+func TestWorkItemCLI_JotPromoteRFCAndTree_N5A02_N5A03(t *testing.T) {
+	// Not parallel because t.Setenv isolates MDF_CONFIG_HOME for private jots and user config.
+	cfgHome := t.TempDir()
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+	userCfg := "stages:\n  rfc_review:\n    - harness: codex\n      model: helium\n    - harness: claude\n      model: carbon\n"
+	if err := os.WriteFile(filepath.Join(cfgHome, "config.yaml"), []byte(userCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgYAML := "trunk: v4\nmerge_mode: pr\nreview_policy:\n  min_reviewers: 2\n"
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#10": {ID: "#10", Number: 10, Title: "[Jot] closed idea", State: "closed", Status: forge.StatusDone},
+		"#11": {ID: "#11", Number: 11, Title: "[FINAL] done design", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+		"#12": {ID: "#12", Number: 12, Title: "[RFC v1] half promoted", State: "open", Status: forge.StatusDraft},
+		"#50": {ID: "#50", Number: 50, Title: "[RFC v1] unify api", Body: "initial v1 body", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusInReview},
+	})
+	reg := buildTestWorkItemRegistry(mc)
+
+	// 1) Local private jot (dry-run + create + list)
+	code, out, errS := runInProcCLI(reg, repoDir, "jot", "--local", "--dry-run", "--repo", "acme-test/synth", "preview")
+	if code != 0 || errS != "" || !strings.Contains(out, `"dry_run_local"`) {
+		t.Fatalf("jot --local --dry-run failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--local", "--body", "on 375px", "--repo", "acme-test/synth", "clip button")
+	if code != 0 || errS != "" || !strings.Contains(out, `"created_local"`) {
+		t.Fatalf("jot --local failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "list", "--local", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, "clip button") {
+		t.Fatalf("jot list --local failed: %d %s %s", code, out, errS)
+	}
+
+	// 2) Remote jot (dry-run + live)
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--dry-run", "--repo", "acme-test/synth", "remote idea")
+	if code != 0 || errS != "" || !strings.Contains(out, `"dry_run"`) {
+		t.Fatalf("jot --dry-run failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--repo", "acme-test/synth", "remote idea")
+	if code != 0 || errS != "" || !strings.Contains(out, `"[Jot] remote idea"`) {
+		t.Fatalf("remote jot failed: %d %s %s", code, out, errS)
+	}
+
+	// 3) N-5A-02: promote rejects closed & [FINAL] with 0 remote writes and 0 FS side effects
+	snap := testutil.SnapshotDir(t, baseDir)
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#10", "--to", "prp", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#11", "--to", "bug", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+	if mc.counts["updateIssue"] != 0 {
+		t.Fatalf("expected 0 updateIssue on rejected promote, got %d", mc.counts["updateIssue"])
+	}
+	// Paired recovery: promote half-promoted #12 in place (same ID, 0 new creates)
+	beforeCreates := mc.counts["createIssue"]
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#12", "--to", "prp", "--open-review", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"#12"`) || !strings.Contains(out, `"in_review"`) {
+		t.Fatalf("promote #12 recovery failed: %d %s %s", code, out, errS)
+	}
+	if mc.counts["createIssue"] != beforeCreates {
+		t.Fatalf("jot promote must not create duplicate issues")
+	}
+
+	// 4) N-5A-03: rfc (inspect + prp review alias + quorum + duplicate-ID guard + sanitize + v1->v2 + finalize)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"rfc_review"`) {
+		t.Fatalf("rfc inspect failed: %d %s %s", code, out, errS)
+	}
+	r1File := filepath.Join(t.TempDir(), "r1.json")
+	_ = os.WriteFile(r1File, []byte(`{"reviewer":"codex/helium","verdict":"approve","body":"saw /Users/dev/x /private/tmp/y ghp_secret12345678 and /api/v1/items"}`), 0o644)
+	r2ChgFile := filepath.Join(t.TempDir(), "r2chg.json")
+	_ = os.WriteFile(r2ChgFile, []byte(`{"reviewer":"claude/carbon","verdict":"changes_requested","summary":"tighten pagination"}`), 0o644)
+	r2OkFile := filepath.Join(t.TempDir(), "r2ok.json")
+	_ = os.WriteFile(r2OkFile, []byte(`{"reviewer":"claude/carbon","verdict":"approve","summary":"lgtm"}`), 0o644)
+	revBodyFile := filepath.Join(t.TempDir(), "v2.md")
+	_ = os.WriteFile(revBodyFile, []byte("revised v2 body"), 0o644)
+	adjFile := filepath.Join(t.TempDir(), "adj.md")
+	_ = os.WriteFile(adjFile, []byte("adopted fixes"), 0o644)
+
+	// Record r1 twice -> still 1/2 -> publish-round & finalize blocked with 0 remote writes!
+	code, _, errS = runInProcCLI(reg, repoDir, "prp", "review", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("record r1 failed: %d %s", code, errS)
+	}
+	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("record r1 dup failed: %d %s", code, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if mc.counts["addComment"] != 0 {
+		t.Fatalf("expected 0 comments before quorum")
+	}
+
+	// Record r2 changes_requested -> publish-round sanitizes & bumps to v2
+	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2ChgFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("record r2 chg failed: %d %s", code, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "@"+adjFile, "--revise-body", revBodyFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"version_bumped": true`) {
+		t.Fatalf("publish-round v1->v2 failed: %d %s %s", code, out, errS)
+	}
+	cBody := mc.comments[0]
+	for _, leak := range []string{"/Users/dev", "/private/tmp/y", "ghp_secret12345678"} {
+		if strings.Contains(cBody, leak) {
+			t.Fatalf("published RFC comment leaked %q: %s", leak, cBody)
+		}
+	}
+	if !strings.Contains(cBody, "/api/v1/items") {
+		t.Fatalf("sanitization damaged normal API path: %s", cBody)
+	}
+
+	// Unanimous approve on v2 + missing --owner-confirmed blocked + recovery with --owner-confirmed
+	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2OkFile, "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "unanimous", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"all_approved": true`) {
+		t.Fatalf("publish-round v2 failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"[FINAL] unify api"`) {
+		t.Fatalf("finalize recovery failed: %d %s %s", code, out, errS)
+	}
+
+	// 5) tree, prp tree, next?, and --offline (missing cache & synced cache)
+	for _, argv := range [][]string{
+		{"tree", "--offline"},
+		{"tree", "--repo", "acme-test/synth"},
+		{"prp", "tree", "--offline"},
+		{"next?", "--offline", "--kind", "prp"},
+	} {
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
+		if code != 0 || errS != "" || !strings.Contains(out, `"command": "tree"`) {
+			t.Fatalf("cmd %v failed: %d %s %s", argv, code, out, errS)
+		}
+	}
+}
+
+func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
+	t.Parallel()
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+	runGitDel(t, repoDir, "branch", "support/1.2")
+
+	// State 1: No Forge remote -> direct start #id / fix #id returns ERR_FORGE_UNAVAILABLE (0 side effects);
+	// ordinary start <branch> --from support/1.2 --issue #115 succeeds offline with warnings in JSON and stderr=="".
+	regNoForge := buildTestWorkItemRegistry(nil)
+	snapNoForge := testutil.SnapshotDir(t, baseDir)
+	code, out, errS := runInProcCLI(regNoForge, repoDir, "start", "#115")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "fix", "#115")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
+	testutil.AssertRepoUnchanged(t, baseDir, snapNoForge)
+
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "start", "fix/sup-115", "--from", "support/1.2", "--issue", "#115")
+	if code != 0 || errS != "" {
+		t.Fatalf("offline start --from support/1.2 --issue #115 failed: %d %s %s", code, out, errS)
+	}
+	if !strings.Contains(out, `"target_ref": "support/1.2"`) || !strings.Contains(out, `"issue_ref": "#115"`) || !strings.Contains(out, `"warnings"`) {
+		t.Fatalf("unexpected offline start output: %s", out)
+	}
+
+	// State 3: Forge repo with truncated blockedBy (DepUnknown), degraded [Jot], [RFC v2], open blocker, wrong kind for fix
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#20": {ID: "#20", Number: 20, Title: "[Jot] degraded jot", State: "open", Kind: forge.KindJot, Status: forge.StatusBacklog, Degraded: true},
+		"#21": {ID: "#21", Number: 21, Title: "[RFC v2] wip", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusInReview},
+		"#22": {ID: "#22", Number: 22, Title: "[FINAL] blocked prp", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog,
+			BlockedBy: []forge.BlockerRef{{ID: "#99", Number: 99, Title: "blocker", State: "open"}}},
+		"#23": {ID: "#23", Number: 23, Title: "[FINAL] ready todo", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog, RawStatus: "Todo"},
+		"#24": {ID: "#24", Number: 24, Title: "[Bug] real bug", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+	})
+	mc.truncateBlockedBy = true
+	reg := buildTestWorkItemRegistry(mc)
+
+	// N-5A-04: truncated blockedBy -> ERR_WORKITEM_BLOCKED, zero side effects
+	snap := testutil.SnapshotDir(t, baseDir)
+	for _, argv := range [][]string{
+		{"start", "#23", "--repo", "acme-test/synth"},
+		{"fix", "#24", "--repo", "acme-test/synth"},
+		{"start", "feat/x", "--issue", "#23", "--repo", "acme-test/synth"},
+	} {
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Clear truncation; test N-5A-05 & N-5A-06
+	mc.truncateBlockedBy = false
+	snap = testutil.SnapshotDir(t, baseDir)
+	for _, argv := range [][]string{
+		{"start", "#20", "--repo", "acme-test/synth"},
+		{"start", "#21", "--repo", "acme-test/synth"},
+		{"start", "#22", "--repo", "acme-test/synth"},
+		{"fix", "#23", "--repo", "acme-test/synth"},
+		{"fix", "#20", "--repo", "acme-test/synth"},
+	} {
+		code, out, errS = runInProcCLI(reg, repoDir, argv...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Paired recovery: Todo [FINAL] #23 starts cleanly with --from support/1.2; non-partial duplicate blocked!
+	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/23-sup", "--from", "support/1.2", "--issue", "#23", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"target_ref": "support/1.2"`) {
+		t.Fatalf("start #23 recovery failed: %d %s %s", code, out, errS)
+	}
+	snap = testutil.SnapshotDir(t, baseDir)
+	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/23-dup", "--issue", "#23", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Ready [Bug] #24 starts via mdf fix #24 --once!
+	code, out, errS = runInProcCLI(reg, repoDir, "fix", "#24", "--once", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"fix/24-real-bug"`) {
+		t.Fatalf("fix #24 recovery failed: %d %s %s", code, out, errS)
+	}
+}
+
+func TestWorkItemCLI_BugRegressionPartialAndCloseOut_N5A07_N5A08_N5A09(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	cfgHome := t.TempDir()
+	env := []string{"MDF_CONFIG_HOME=" + cfgHome, "XDG_CONFIG_HOME=" + cfgHome, "HOME=" + cfgHome}
+
+	testCountFile := filepath.Join(t.TempDir(), "test-runs.log")
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "go test ./pkg/app"
+    docs:
+      - docs/system/app.md
+`
+	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+	writeFileDel(t, repoDir, "go.mod", "module example.com/synth\n\ngo 1.23\n")
+	writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc Val() int { return 1 }\n")
+	writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf(`package app
+
+import (
+	"os"
+	"testing"
+)
+
+func TestBug(t *testing.T) {
+	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		_, _ = f.WriteString("run\n")
+		_ = f.Close()
+	}
+	t.Run("case_100", func(t *testing.T) { t.Skip("still skipped") })
+}
+`, testCountFile))
+	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.go` returns Val().\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: initial app")
+	runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+	runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+	readRunCount := func() int {
+		b, _ := os.ReadFile(testCountFile)
+		return strings.Count(string(b), "run\n")
+	}
+
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#42": {ID: "#42", Number: 42, Title: "[Bug] skipped regression", Body: "Regression: app:TestBug/case_100", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+		"#43": {ID: "#43", Number: 43, Title: "[Bug] undeclared regression", Body: "no explicit test", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+	})
+	reg := buildTestWorkItemRegistry(mc)
+
+	// Private jot created in isolated MDF_CONFIG_HOME before close-out to verify zero touch on close-out
+	code, jotOut, errS := runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "--repo", "acme-test/synth", "keep me safe")
+	if code != 0 || errS != "" {
+		t.Fatalf("jot --local: %d %s %s", code, jotOut, errS)
+	}
+	var jotEnv struct {
+		Data struct {
+			Path string `json:"path"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(jotOut), &jotEnv)
+	jotBefore, _ := os.ReadFile(jotEnv.Data.Path)
+	jotHashBefore := sha256.Sum256(jotBefore)
+
+	// Start fix #42
+	code, out, errS := runInProcCLI(reg, repoDir, "fix", "#42", "--once", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("fix #42: %d %s %s", code, out, errS)
+	}
+	wt42 := filepath.Join(baseDir, "repo-worktrees", "fix-42-skipped-regression")
+	writeFileDel(t, wt42, "pkg/app/app.go", "package app\n\nfunc Val() int { return 2 }\n")
+	runGitDel(t, wt42, "add", ".")
+	runGitDel(t, wt42, "commit", "-m", "Closes #42: partial test subject")
+	passAllThreeInProc(t, reg, wt42)
+	mc.headSHA = runGitDel(t, wt42, "rev-parse", "HEAD")
+
+	// N-5A-07: skipped subtest -> pr, merge, and cached fix --yolo ALL blocked with 0 dispatches & 0 .git writes!
+	runsBefore := readRunCount()
+	snap := testutil.SnapshotDir(t, baseDir)
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, wt42, "fix", "#42", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if readRunCount() != runsBefore {
+		t.Fatalf("blocked pr/merge/cached-fix must dispatch 0 tests, got +%d", readRunCount()-runsBefore)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Recovery: unskip TestBug/case_100, run single verify (verify ModuleReport omits recorded_tests), commit, pass cr/fa
+	writeFileDel(t, wt42, "pkg/app/app_test.go", fmt.Sprintf(`package app
+
+import (
+	"os"
+	"testing"
+)
+
+func TestBug(t *testing.T) {
+	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		_, _ = f.WriteString("run\n")
+		_ = f.Close()
+	}
+	t.Run("case_100", func(t *testing.T) {
+		if Val() != 2 {
+			t.Fatal("expected 2")
+		}
+	})
+}
+`, testCountFile))
+	runGitDel(t, wt42, "add", ".")
+	runGitDel(t, wt42, "commit", "-m", "Closes #42: fixed bug")
+	mc.headSHA = runGitDel(t, wt42, "rev-parse", "HEAD")
+
+	runsBefore = readRunCount()
+	code, verOut, errS := runInProcCLI(reg, wt42, "verify", "--no-cache")
+	if code != 0 || errS != "" {
+		t.Fatalf("verify recovery: %d %s %s", code, verOut, errS)
+	}
+	if readRunCount()-runsBefore != 1 {
+		t.Fatalf("expected 1 test_cmd run during verify, got %d", readRunCount()-runsBefore)
+	}
+	if strings.Contains(verOut, `"recorded_tests"`) {
+		t.Fatalf("public verify JSON must NOT leak recorded_tests")
+	}
+	passAllThreeInProc(t, reg, wt42)
+
+	// N-5A-08: --partial blocks auto-closing keywords in commit subject / --title / --body / merge -m (0 side effects)
+	snap = testutil.SnapshotDir(t, baseDir)
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: ok", "--body", "Fixes #42", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--partial", "-m", "Resolves #42", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Recovery: pr --partial with safe "Ref #42" -> 0 extra test dispatches & syncs In review!
+	runsBefore = readRunCount()
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "fix: part 1", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("pr --partial recovery: %d %s %s", code, out, errS)
+	}
+	if readRunCount() != runsBefore {
+		t.Fatalf("pr submit with green recorded_tests must dispatch 0 extra tests")
+	}
+	if mc.issues["#42"].Status != forge.StatusInReview {
+		t.Fatalf("expected #42 status in_review, got %q", mc.issues["#42"].Status)
+	}
+
+	// Land on bare origin & test N-5A-09: close-out --partial cleans local tree with closeIssue == 0!
+	runGitDel(t, repoDir, "fetch", "origin")
+	runGitDel(t, repoDir, "merge", "--no-ff", "origin/fix/42-skipped-regression", "-m", "Merge #42 part 1")
+	runGitDel(t, repoDir, "push", "origin", "v4")
+	code, out, errS = runInProcCLI(reg, repoDir, "close-out", "--branch", "fix/42-skipped-regression", "--partial", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) {
+		t.Fatalf("close-out --partial: %d %s %s", code, out, errS)
+	}
+	if mc.counts["closeIssue"] != 0 {
+		t.Fatalf("close-out --partial must NOT call closeIssue")
+	}
+
+	// Control: KindBug #43 without Regression: passes with no_regression_test_declared warning, then non-partial close-out closes #43!
+	code, out, errS = runInProcCLI(reg, repoDir, "fix", "#43", "--once", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("fix #43: %d %s %s", code, out, errS)
+	}
+	wt43 := filepath.Join(baseDir, "repo-worktrees", "fix-43-undeclared-regression")
+	writeFileDel(t, wt43, "pkg/app/app.go", "package app\n\nfunc Val() int { return 3 }\n")
+	writeFileDel(t, wt43, "pkg/app/app_test.go", "package app\n\nimport \"testing\"\n\nfunc TestBug(t *testing.T) { if Val() != 3 { t.Fatal() } }\n")
+	runGitDel(t, wt43, "add", ".")
+	runGitDel(t, wt43, "commit", "-m", "fix: undeclared bug")
+	passAllThreeInProc(t, reg, wt43)
+	mc.headSHA = runGitDel(t, wt43, "rev-parse", "HEAD")
+
+	code, out, errS = runInProcCLI(reg, wt43, "pr", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, "no_regression_test_declared") {
+		t.Fatalf("undeclared KindBug pr: %d %s %s", code, out, errS)
+	}
+	runGitDel(t, repoDir, "fetch", "origin")
+	runGitDel(t, repoDir, "merge", "--no-ff", "origin/fix/43-undeclared-regression", "-m", "Merge #43")
+	runGitDel(t, repoDir, "push", "origin", "v4")
+	for i := range mc.prs {
+		if mc.prs[i].HeadRef == "fix/43-undeclared-regression" {
+			mc.prs[i].State = "closed"
+			mc.prs[i].Merged = true
+		}
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "close-out", "--branch", "fix/43-undeclared-regression", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"issue_closed": true`) || !strings.Contains(out, `"issue_status": "done"`) {
+		t.Fatalf("non-partial close-out recovery: %d %s %s", code, out, errS)
+	}
+	if mc.counts["closeIssue"] != 1 {
+		t.Fatalf("expected closeIssue == 1")
+	}
+	jotAfter, _ := os.ReadFile(jotEnv.Data.Path)
+	jotHashAfter := sha256.Sum256(jotAfter)
+	if hex.EncodeToString(jotHashBefore[:]) != hex.EncodeToString(jotHashAfter[:]) {
+		t.Fatalf("private jots file modified by close-out!")
+	}
+}
+
+func TestWorkItemCLI_CloseOutAntiMiscloseMatrix_N5A09(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		setup       func(*inMemForgeClient, string)
+		deleteStore bool
+		extraFlags  []string
+		wantWarnSub string
+	}{
+		{name: "keep_issue_open", extraFlags: []string{"--keep-issue-open"}, wantWarnSub: "--keep-issue-open"},
+		{
+			name: "other_open_pr_referencing",
+			setup: func(mc *inMemForgeClient, head string) {
+				mc.prs = append(mc.prs, forge.PullRequest{
+					Number: 502, State: "open", SameRepo: true, Title: "Part 2", Body: "Ref #70",
+					HeadSHA: head, HeadRef: "feat/part2", BaseRef: "v4",
+				})
+			},
+			wantWarnSub: "other open PR",
+		},
+		{
+			name: "open_sub_issues",
+			setup: func(mc *inMemForgeClient, _ string) {
+				it := mc.issues["#70"]
+				it.SubIssues = []forge.BlockerRef{{ID: "#71", Number: 71, Title: "sub", State: "open"}}
+				mc.issues["#70"] = it
+			},
+			wantWarnSub: "open sub-issue",
+		},
+		{
+			name:        "pagination_incomplete_open_prs",
+			setup:       func(mc *inMemForgeClient, _ string) { mc.truncatePRs = true },
+			wantWarnSub: "query incomplete",
+		},
+		{
+			name:        "viewer_cannot_close",
+			setup:       func(mc *inMemForgeClient, _ string) { mc.viewerCanCloseFalse = true },
+			wantWarnSub: "permission to close",
+		},
+		{
+			name:        "deleted_store_multi_ref_ambiguous",
+			deleteStore: true,
+			setup:       func(mc *inMemForgeClient, _ string) { mc.prs[0].Body = "Ref #70 and #71" },
+			wantWarnSub: "multiple work items referenced",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+			runGitDel(t, repoDir, "add", ".")
+			runGitDel(t, repoDir, "commit", "-m", "chore: init")
+			runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+			runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+			mc := newInMemForgeClient(map[string]forge.WorkItem{
+				"#70": {ID: "#70", Number: 70, Title: "[FINAL] feature", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+				"#71": {ID: "#71", Number: 71, Title: "[FINAL] other", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusBacklog},
+			})
+			reg := buildTestWorkItemRegistry(mc)
+
+			code, out, errS := runInProcCLI(reg, repoDir, "start", "feat/70-part", "--issue", "#70", "--repo", "acme-test/synth")
+			if code != 0 || errS != "" {
+				t.Fatalf("start: %d %s %s", code, out, errS)
+			}
+			wt := filepath.Join(baseDir, "repo-worktrees", "feat-70-part")
+			writeFileDel(t, wt, "README.md", "# updated\n")
+			runGitDel(t, wt, "add", ".")
+			runGitDel(t, wt, "commit", "-m", "docs: update")
+			headOID := runGitDel(t, wt, "rev-parse", "HEAD")
+			runGitDel(t, wt, "push", "origin", "feat/70-part")
+			runGitDel(t, repoDir, "fetch", "origin")
+			runGitDel(t, repoDir, "merge", "--no-ff", "origin/feat/70-part", "-m", "Merge feat/70-part")
+			runGitDel(t, repoDir, "push", "origin", "v4")
+
+			mc.headSHA = headOID
+			mc.prs = []forge.PullRequest{{
+				Number: 501, State: "closed", SameRepo: true, Merged: true, MergeCommitSHA: headOID,
+				Title: "Part 1", Body: "Ref #70", HeadSHA: headOID, HeadRef: "feat/70-part", BaseRef: "v4",
+			}}
+			if tc.setup != nil {
+				tc.setup(mc, headOID)
+			}
+			if tc.deleteStore {
+				_ = os.Remove(filepath.Join(repoDir, ".git", "mdf", "deliveries", "feat-70-part.json"))
+			}
+
+			argv := append([]string{"close-out", "--branch", "feat/70-part", "--repo", "acme-test/synth"}, tc.extraFlags...)
+			code, out, errS = runInProcCLI(reg, repoDir, argv...)
+			if code != 0 || errS != "" || !strings.Contains(out, `"worktree_removed": true`) || !strings.Contains(out, `"issue_closed": false`) || !strings.Contains(out, tc.wantWarnSub) {
+				t.Fatalf("close-out %s unexpected: code=%d out=%s err=%s", tc.name, code, out, errS)
+			}
+			if mc.counts["closeIssue"] != 0 {
+				t.Fatalf("closeIssue must be 0 for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestWorkItemCLI_FixYoloFirstRunDeletedBindingAndStaleMergedRace(t *testing.T) {
+	t.Parallel()
+	// Fast shell+JUnit module exercises non-Go JUnit XML collection & Review Observations #1 and #2 in <1s!
+	testCountFile := filepath.Join(t.TempDir(), "runs.log")
+	cfgYAML := fmt.Sprintf(`trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh -c 'echo run >> %s; printf \"<testsuite name=app><testcase name=TestBug/case_1><skipped/></testcase></testsuite>\" > \"$MDF_JUNIT_XML\"'"
+    docs:
+      - docs/system/app.md
+`, testCountFile)
+	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+	writeFileDel(t, repoDir, "pkg/app/app.txt", "v1\n")
+	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.txt`.\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+	runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+	runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+	readRuns := func() int {
+		b, _ := os.ReadFile(testCountFile)
+		return strings.Count(string(b), "run\n")
+	}
+
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#88": {ID: "#88", Number: 88, Title: "[Bug] yolo race", Body: "Regression: app:TestBug/case_1", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+	})
+	reg := buildTestWorkItemRegistry(mc)
+
+	code, out, errS := runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("fix #88 start: %d %s %s", code, out, errS)
+	}
+	wt := filepath.Join(baseDir, "repo-worktrees", "fix-88-yolo-race")
+	writeFileDel(t, wt, "pkg/app/app.txt", "v2\n")
+	runGitDel(t, wt, "add", ".")
+	runGitDel(t, wt, "commit", "-m", "Closes #88: fix commit")
+	headOID := runGitDel(t, wt, "rev-parse", "HEAD")
+
+	// Pass cr and fa ONLY (leave verify uncached so first fix --yolo runs test_cmd once!)
+	code, crOut, errS := runInProcCLI(reg, wt, "cr")
+	if code != 0 || errS != "" {
+		t.Fatalf("cr: %d %s %s", code, crOut, errS)
+	}
+	var crEnv struct {
+		Data struct {
+			CodeDigest string `json:"code_digest"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(crOut), &crEnv)
+	recFile := filepath.Join(t.TempDir(), "cr.json")
+	_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+	runInProcCLI(reg, wt, "cr", "--record", recFile)
+	runInProcCLI(reg, wt, "fa", "--record-clean")
+
+	// First uncached `mdf fix #88 --yolo`: runs test_cmd once (writes verify_cache), then blocks with ERR_WORKITEM_BLOCKED.
+	runs0 := readRuns()
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if readRuns()-runs0 != 1 {
+		t.Fatalf("first uncached fix --yolo must run test_cmd once, got %d", readRuns()-runs0)
+	}
+
+	// Cached retry `mdf fix #88 --yolo`: 0 test dispatches, 0 .git/** writes (Review Observation #2)!
+	snap := testutil.SnapshotDir(t, baseDir)
+	runs1 := readRuns()
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if readRuns() != runs1 {
+		t.Fatalf("cached fix --yolo retry must run 0 tests")
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// N-5A-08 via fix --partial --yolo (H subject "Closes #88"): blocked with 0 PRs created!
+	code, out, errS = runInProcCLI(reg, wt, "fix", "#88", "--partial", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if mc.counts["createPR"] != 0 {
+		t.Fatalf("fix --partial --yolo with Closes #88 must create 0 PRs")
+	}
+
+	// Review Observation #1: old green verify cache without passed RecordedTests + remote merged + stale local tracking ref -> `mdf pr` returns status=merged & 0 reruns!
+	runGitDel(t, wt, "push", "origin", "fix/88-yolo-race")
+	otherDir := filepath.Join(t.TempDir(), "other")
+	runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
+	runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
+	runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
+	runGitDel(t, otherDir, "merge", "--no-ff", "origin/fix/88-yolo-race", "-m", "Remote merge #88")
+	runGitDel(t, otherDir, "push", "origin", "v4")
+	mergeCommit := runGitDel(t, otherDir, "rev-parse", "HEAD")
+
+	mc.prs = []forge.PullRequest{{
+		Number: 880, State: "closed", SameRepo: true, Merged: true, MergeCommitSHA: mergeCommit,
+		Title: "Fix 88", Body: "Ref #88", HeadSHA: headOID, HeadRef: "fix/88-yolo-race", BaseRef: "v4",
+	}}
+	runs2 := readRuns()
+	code, out, errS = runInProcCLI(reg, wt, "pr", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
+		t.Fatalf("already-merged stale-ref pr failed: %d %s %s", code, out, errS)
+	}
+	if readRuns() != runs2 {
+		t.Fatalf("already-merged branch must run 0 tests")
+	}
+}
+
+func TestWorkItemCLI_InvalidUsageAndSubprocessE2E_N5A10(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+
+	reg := buildTestWorkItemRegistry(nil)
+	snap := testutil.SnapshotDir(t, baseDir)
+	badCases := [][]string{
+		{"jot"},
+		{"jot", "--bogus"},
+		{"jot", "list"},
+		{"jot", "promote", "#1", "--to", "invalid"},
+		{"jot", "promote", "#1", "--to", "bug", "--open-review"},
+		{"rfc", "#1", "--unknown"},
+		{"rfc", "#1", "--finalize", "--publish-round"},
+		{"rfc", "#1", "--owner-confirmed"},
+		{"prp"},
+		{"prp", "bogus"},
+		{"tree", "extra"},
+		{"tree", "--kind", "invalid"},
+		{"fix", "--require-test", "badformat"},
+		{"fix", "#1", "#2"},
+		{"start", "feat/x", "--issue", ""},
+		{"start", "#1", "--issue", "#2"},
+		{"close-out", "--close-reason", "bogus"},
+		{"close-out", "--duplicate-of", "#2"},
+	}
+	for _, argv := range badCases {
+		code, out, errS := runInProcCLI(reg, repoDir, argv...)
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Subprocess E2E on compiled static binary: help fix + invalid usage + offline recovery
+	cfgHome := t.TempDir()
+	env := []string{"MDF_CONFIG_HOME=" + cfgHome, "XDG_CONFIG_HOME=" + cfgHome, "HOME=" + cfgHome}
+	code, out, errS := runCLIWithEnv(t, bin, repoDir, env, "prp", "bogus")
+	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "help", "fix")
+	if code != 0 || errS != "" || !strings.Contains(out, "mdf fix") {
+		t.Fatalf("subprocess 'mdf help fix' failed: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runCLIWithEnv(t, bin, repoDir, env, "jot", "--local", "subprocess jot")
+	if code != 0 || errS != "" || !strings.Contains(out, `"created_local"`) {
+		t.Fatalf("subprocess 'mdf jot --local' failed: %d %s %s", code, out, errS)
+	}
+}
+
+func TestWorkItemCLI_FlagParsersAndProviderResolution(t *testing.T) {
+	t.Parallel()
+
+	// Exercise provider.go remote.origin.url resolution (GitHub URL vs non-GitHub bare URL vs missing origin)
+	_, repoGH, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoGH, "add", ".")
+	runGitDel(t, repoGH, "commit", "-m", "chore: init")
+	gitR := gitprobe.ExecGitRunner{}
+	execR := forge.OSExecRunner{}
+
+	// No origin -> resolveWorkItemClient returns (nil, "", false, nil); resolvePRClient & resolveCloseOutPRClient fail
+	if c, _, has, err := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); err != nil || has || c != nil {
+		t.Fatalf("no origin resolveWorkItemClient = (%v, %v, %v)", c, has, err)
+	}
+	_, err := resolvePRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	_, err = resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+
+	// Non-GitHub remote -> resolveCloseOutPRClient returns (nil, nil) without --pr, errors with --pr
+	runGitDel(t, repoGH, "remote", "add", "origin", "/tmp/non-gh-bare.git")
+	if c, cErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0); cErr != nil || c != nil {
+		t.Fatalf("non-gh resolveCloseOutPRClient = (%v, %v)", c, cErr)
+	}
+	_, err = resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 12)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+
+	// GitHub remote -> all 3 resolvers return *github.Client
+	runGitDel(t, repoGH, "remote", "set-url", "origin", "https://github.com/acme-test/synth.git")
+	if c, slug, has, wErr := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); wErr != nil || !has || c == nil || slug != "acme-test/synth" {
+		t.Fatalf("gh resolveWorkItemClient = (%v, %q, %v, %v)", c, slug, has, wErr)
+	}
+	if c, pErr := resolvePRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}); pErr != nil || c == nil {
+		t.Fatalf("gh resolvePRClient = (%v, %v)", c, pErr)
+	}
+	if c, coErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "", forge.RepoRef{}, 0); coErr != nil || c == nil {
+		t.Fatalf("gh resolveCloseOutPRClient = (%v, %v)", c, coErr)
+	}
+	// Explicit --repo slug path
+	explicitRef, _ := forge.ValidateRepoSlug("acme-test/other")
+	if c, slug, has, wErr := resolveWorkItemClient(workItemDeps{}, gitR, execR, repoGH, repoGH, "acme-test/other", explicitRef); wErr != nil || !has || c == nil || slug != "acme-test/other" {
+		t.Fatalf("explicit resolveWorkItemClient = (%v, %q, %v, %v)", c, slug, has, wErr)
+	}
+	if c, coErr := resolveCloseOutPRClient(prWatchDeps{}, gitR, execR, repoGH, repoGH, "acme-test/other", explicitRef, 1); coErr != nil || c == nil {
+		t.Fatalf("explicit resolveCloseOutPRClient = (%v, %v)", c, coErr)
+	}
+
+	// Inline --flag=val, duplicate flag, and missing-value parser coverage across jot/rfc/tree/fix/start
+	bf := filepath.Join(t.TempDir(), "body.md")
+	_ = os.WriteFile(bf, []byte("hello"), 0o644)
+
+	if _, err := parseJotArgs([]string{"--body-file=" + bf, "--repo=acme-test/synth", "idea"}); err != nil {
+		t.Fatalf("parseJotArgs inline: %v", err)
+	}
+	if _, err := parseJotArgs([]string{"promote", "#1", "--to=bug", "--title=new", "--dry-run"}); err != nil {
+		t.Fatalf("parseJotArgs promote inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"--local=true", "x"},
+		{"--dry-run=1", "x"},
+		{"--local", "--local", "x"},
+		{"--body", "a", "--body-file", bf, "x"},
+		{"--body-file", "", "x"},
+		{"--body"},
+		{"promote", "--local", "#1", "--to", "bug"},
+		{"promote", "#1", "--to", "bug", "--title", "  "},
+		{"list", "--local", "extra"},
+		{"list", "--body", "x", "--local"},
+		{"list", "--dry-run", "--local"},
+		{"--open-review", "x"},
+		{"--to", "bug", "x"},
+		{"--title", "a", "x"},
+	} {
+		if _, err := parseJotArgs(bad); err == nil {
+			t.Errorf("parseJotArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseRFCArgs([]string{"#1", "--reviewers=a,b", "--finalize", "--yolo", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseRFCArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{},
+		{"#1", "#2"},
+		{"#1", "--reviewers", "a,"},
+		{"#1", "--record-review", ""},
+		{"#1", "--publish-round=1"},
+		{"#1", "--finalize=1"},
+		{"#1", "--owner-confirmed=1"},
+		{"#1", "--yolo=1"},
+		{"#1", "--adjudication", "@"},
+		{"#1", "--revise-body", ""},
+		{"#1", "--adjudication", "ok"},
+		{"#1", "--record-review", bf, "--record-review", bf},
+		{"#1", "--repo", "bad"},
+	} {
+		if _, err := parseRFCArgs(bad); err == nil {
+			t.Errorf("parseRFCArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseTreeArgs([]string{"--offline", "--kind=bug", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseTreeArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{{"--offline=1"}, {"--offline", "--offline"}, {"--kind"}, {"--repo"}, {"--bogus"}} {
+		if _, err := parseTreeArgs(bad); err == nil {
+			t.Errorf("parseTreeArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseFixArgs([]string{"#5", "--branch=fix/5", "--from=v4", "--require-test=a:T", "--partial", "--until=pr", "--once", "--yolo", "--sudo=reason", "--hypothesis=h", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseFixArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{"--branch"}, {"--from"}, {"--require-test"}, {"--partial=1"}, {"--once=1"}, {"--yolo=1"},
+		{"--until", "bogus"}, {"--sudo", "  "}, {"--hypothesis", "  "}, {"--repo", "bad"}, {"--bogus"},
+		{"--branch", "a", "--branch", "b"}, {"--partial", "--partial"},
+	} {
+		if _, err := parseFixArgs(bad); err == nil {
+			t.Errorf("parseFixArgs(%v) expected error", bad)
+		}
+	}
+
+	if _, err := parseStartCLIArgs([]string{"#5", "feat/5", "--from=v4", "--partial", "--require-test=a:T", "--repo=acme-test/synth"}); err != nil {
+		t.Fatalf("parseStartCLIArgs inline: %v", err)
+	}
+	for _, bad := range [][]string{
+		{}, {"#1", "b1", "b2"}, {"b1", "b2"}, {"--partial", "--partial", "b1"},
+		{"--require-test"}, {"--repo"}, {"--repo", "acme-test/synth", "--repo", "acme-test/synth", "b1"},
+	} {
+		if _, err := parseStartCLIArgs(bad); err == nil {
+			t.Errorf("parseStartCLIArgs(%v) expected error", bad)
+		}
+	}
+}
