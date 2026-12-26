@@ -69,8 +69,6 @@ func ParseCoverage(data []byte) coverageResult {
 func parseLCOV(data []byte) coverageResult {
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	var (
-		sawSF      bool
-		sawEOR     bool
 		inRec      bool
 		recLF      int
 		recLH      int
@@ -80,36 +78,18 @@ func parseLCOV(data []byte) coverageResult {
 		sumLH      int
 		recordHits int
 	)
-	flush := func() bool {
-		if !inRec {
-			return true
-		}
-		if hasRecLF && hasRecLH {
-			if recLF < 0 || recLH < 0 || recLH > recLF {
-				return false
-			}
-			sumLF += recLF
-			sumLH += recLH
-			recordHits++
-		}
-		inRec = false
-		recLF, recLH = 0, 0
-		hasRecLF, hasRecLH = false, false
-		return true
-	}
 
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		switch {
 		case strings.HasPrefix(line, "SF:"):
-			if !flush() {
+			if inRec {
 				return coverageResult{}
 			}
-			sawSF = true
 			inRec = true
 		case strings.HasPrefix(line, "LF:"):
 			v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "LF:")))
-			if err != nil || v < 0 {
+			if err != nil || v < 0 || hasRecLF {
 				return coverageResult{}
 			}
 			recLF = v
@@ -117,23 +97,30 @@ func parseLCOV(data []byte) coverageResult {
 			inRec = true
 		case strings.HasPrefix(line, "LH:"):
 			v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "LH:")))
-			if err != nil || v < 0 {
+			if err != nil || v < 0 || hasRecLH {
 				return coverageResult{}
 			}
 			recLH = v
 			hasRecLH = true
 			inRec = true
 		case line == "end_of_record":
-			sawEOR = true
-			if !flush() {
+			if !inRec || hasRecLF != hasRecLH {
 				return coverageResult{}
 			}
+			if hasRecLF {
+				if recLH > recLF {
+					return coverageResult{}
+				}
+				sumLF += recLF
+				sumLH += recLH
+				recordHits++
+			}
+			inRec = false
+			recLF, recLH = 0, 0
+			hasRecLF, hasRecLH = false, false
 		}
 	}
-	if !flush() {
-		return coverageResult{}
-	}
-	if (!sawSF && !sawEOR) || recordHits == 0 || sumLF <= 0 || sumLH > sumLF {
+	if inRec || recordHits == 0 || sumLF <= 0 {
 		return coverageResult{}
 	}
 	return coverageResult{
@@ -196,12 +183,13 @@ func parseCoberturaXML(data []byte) coverageResult {
 		return coverageResult{}
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
+	var res coverageResult
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			if err == io.EOF {
-				return coverageResult{}
-			}
+			return coverageResult{}
+		}
+		if cd, ok := tok.(xml.CharData); ok && len(bytes.TrimSpace(cd)) > 0 {
 			return coverageResult{}
 		}
 		start, ok := tok.(xml.StartElement)
@@ -238,25 +226,45 @@ func parseCoberturaXML(data []byte) coverageResult {
 				if err != nil || lc < 0 || lc > lv {
 					return coverageResult{}
 				}
-				return coverageResult{
+				res = coverageResult{
 					HasCoverage: true,
 					Pct:         100.0 * float64(lc) / float64(lv),
 					Format:      "cobertura_xml",
 				}
 			}
 		}
-		if hasRate {
+		if !res.HasCoverage && hasRate {
 			rate, err := strconv.ParseFloat(rateStr, 64)
 			if err != nil || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 1 {
 				return coverageResult{}
 			}
-			return coverageResult{
+			res = coverageResult{
 				HasCoverage: true,
 				Pct:         rate * 100.0,
 				Format:      "cobertura_xml",
 			}
 		}
-		return coverageResult{}
+		if !res.HasCoverage || dec.Skip() != nil {
+			return coverageResult{}
+		}
+		for {
+			tok, err := dec.Token()
+			if err == io.EOF {
+				return res
+			}
+			if err != nil {
+				return coverageResult{}
+			}
+			switch t := tok.(type) {
+			case xml.CharData:
+				if len(bytes.TrimSpace(t)) > 0 {
+					return coverageResult{}
+				}
+			case xml.Comment:
+			default:
+				return coverageResult{}
+			}
+		}
 	}
 }
 
@@ -270,6 +278,7 @@ var (
 func parseGoCoverOutput(data []byte) coverageResult {
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	var (
+		totalMatches  []float64
 		pkgCovMatches []float64
 		pkgSummaryCnt int
 	)
@@ -280,22 +289,31 @@ func parseGoCoverOutput(data []byte) coverageResult {
 		}
 		if m := reGoCoverTotal.FindStringSubmatch(line); len(m) == 2 {
 			v, err := strconv.ParseFloat(m[1], 64)
-			if err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 100 {
-				return coverageResult{
-					HasCoverage: true,
-					Pct:         v,
-					Format:      "go_cover_output",
-				}
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+				return coverageResult{}
 			}
+			totalMatches = append(totalMatches, v)
+			if len(totalMatches) > 1 {
+				return coverageResult{}
+			}
+			continue
 		}
 		if reGoTestOKLine.MatchString(line) || reGoTestNoTests.MatchString(line) {
 			pkgSummaryCnt++
 		}
 		if m := reGoTestPkgCov.FindStringSubmatch(line); len(m) == 2 {
 			v, err := strconv.ParseFloat(m[1], 64)
-			if err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 100 {
-				pkgCovMatches = append(pkgCovMatches, v)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+				return coverageResult{}
 			}
+			pkgCovMatches = append(pkgCovMatches, v)
+		}
+	}
+	if len(totalMatches) == 1 {
+		return coverageResult{
+			HasCoverage: true,
+			Pct:         totalMatches[0],
+			Format:      "go_cover_output",
 		}
 	}
 	// Accept go test -cover only when there is a single tested package and no multi-package ambiguity.

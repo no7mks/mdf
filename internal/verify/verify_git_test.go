@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -394,6 +395,90 @@ func TestGitVerifyMixedNoCommandPairedRecovery(t *testing.T) {
 	rep4, err := Run(context.Background(), Options{Repo: repo3, EffectiveConfig: eff3, Probe: probe3, Runner: r4})
 	if err != nil || !rep4.OK || rep4.DispatchedCommands != 0 || len(r4.Calls()) != 0 {
 		t.Fatalf("post-recovery hot verify should hit both caches: err=%v rep=%+v calls=%d", err, rep4, len(r4.Calls()))
+	}
+}
+
+func TestGitVerifyCoverageInvalidReportOverwritesGreenCacheAndRecovers(t *testing.T) {
+	cfgYAML := "trunk: v4\nmerge_mode: local\nmodules:\n  a:\n    path: pkg/a\n    coverage_cmd: \"echo cov\"\n    coverage_min: 80\n"
+	dir := initTwoModRepo(t, cfgYAML)
+	writeFileRel(t, dir, "pkg/a/a.go", "package a\nvar A = 1\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "change a")
+	repo, eff, probe := probeAndOpts(t, dir)
+
+	goodLCOV := "SF:a.go\nLF:1\nLH:1\nend_of_record\n"
+	repairedLCOV := "SF:a.go\nLF:10\nLH:8\nend_of_record\n"
+
+	cases := []struct {
+		name       string
+		payload    string
+		wantReason string
+		wantHasCov bool
+		wantPct    float64
+	}{
+		{"lcov_unterminated", goodLCOV + "SF:b.go\nLF:999\n", "coverage_missing", false, 0},
+		{"xml_start_only", `<coverage line-rate="1">`, "coverage_missing", false, 0},
+		{"go_total_contradict", "total: (statements) 100%\ntotal: (statements) 20%\n", "coverage_missing", false, 0},
+		{"unrecognized_junk", "junk", "coverage_missing", false, 0},
+		{"below_threshold_79_99", "total: (statements) 79.99%\n", "coverage_below_threshold", true, 79.99},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := goodLCOV
+			calls := 0
+			runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				calls++
+				p, _ := envLookup(spec.Env, "MDF_COVERAGE_OUT")
+				_ = os.WriteFile(p, []byte(payload), 0o644)
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			runOpts := func(noCache bool) Options {
+				return Options{Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: noCache, Runner: runner}
+			}
+
+			// 1. Prime 100% green cache and confirm warm hit (external calls 1 -> 0).
+			rep1, err := Run(context.Background(), runOpts(true))
+			if err != nil || !rep1.OK || !rep1.Modules[0].CacheGranted || rep1.Modules[0].CoveragePct != 100 || calls != 1 {
+				t.Fatalf("prime failed: err=%v calls=%d mod=%+v", err, calls, rep1.Modules[0])
+			}
+			rep2, err := Run(context.Background(), runOpts(false))
+			if err != nil || !rep2.OK || rep2.Modules[0].Status != "cached" || calls != 1 {
+				t.Fatalf("warm hit failed: err=%v calls=%d mod=%+v", err, calls, rep2.Modules[0])
+			}
+
+			// 2. Invalid/below-threshold report must reject and overwrite old green cache (no stale green reuse).
+			payload = tc.payload
+			bad1, err := Run(context.Background(), runOpts(true))
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			m1 := bad1.Modules[0]
+			if m1.Status != "failed" || m1.FailedStep != "coverage" || m1.Reason != tc.wantReason || m1.HasCoverage != tc.wantHasCov || math.Abs(m1.CoveragePct-tc.wantPct) > 1e-6 || m1.CacheGranted || calls != 2 {
+				t.Fatalf("invalid run 1 unexpected: calls=%d mod=%+v", calls, m1)
+			}
+			cacheAfter, _, _, cErr := readVerifyCache(repo.CommonDir, "feat-test")
+			if cErr != nil || cacheAfter.Modules["a"].Status != "failed" || cacheAfter.Modules["a"].HasCoverage != tc.wantHasCov {
+				t.Fatalf("old green cache not overwritten: err=%v entry=%+v", cErr, cacheAfter.Modules["a"])
+			}
+
+			// 3. Subsequent ordinary verify must miss (status_failed), re-dispatch (+1), and reject again.
+			bad2, err := Run(context.Background(), runOpts(false))
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			m2 := bad2.Modules[0]
+			if m2.CacheHit || m2.CacheMissReason != "status_failed" || m2.Status != "failed" || m2.Reason != tc.wantReason || calls != 3 {
+				t.Fatalf("invalid run 2 reused stale cache or wrong reason: calls=%d mod=%+v", calls, m2)
+			}
+
+			// 4. Repair in-place to exact 80% LCOV -> recovers (+1) and caches (+0).
+			payload = repairedLCOV
+			ok1, err := Run(context.Background(), runOpts(false))
+			if err != nil || !ok1.OK || ok1.Modules[0].Status != "passed" || ok1.Modules[0].CoveragePct != 80 || !ok1.Modules[0].CacheGranted || calls != 4 {
+				t.Fatalf("in-place recovery failed: err=%v calls=%d mod=%+v", err, calls, ok1.Modules[0])
+			}
+			ok2, err := Run(context.Background(), runOpts(false))
+			if err != nil || !ok2.OK || ok2.Modules[0].Status != "cached" || ok2.Modules[0].CoveragePct != 80 || calls != 4 {
+				t.Fatalf("post-recovery warm hit failed: err=%v calls=%d mod=%+v", err, calls, ok2.Modules[0])
+			}
+		})
 	}
 }
 

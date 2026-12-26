@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -853,6 +854,91 @@ func TestVerifyCoverageFreshIsolationAndNativeFormats(t *testing.T) {
 			t.Fatalf("cobertura lines-valid=0 must fail coverage_missing, got %+v", repZero.Modules[0])
 		}
 	})
+}
+
+func TestParseCoverageStrictFormatsShorthandsAndInvalid(t *testing.T) {
+	goodLCOV := "SF:a.go\nLF:1\nLH:1\nend_of_record\n"
+	cases := []struct {
+		name    string
+		input   string
+		wantOK  bool
+		wantPct float64
+		wantFmt string
+	}{
+		// Valid complete formats, shorthands, precedence, boundaries
+		{"lcov_complete_100", goodLCOV, true, 100, "lcov"},
+		{"lcov_weighted_multi", goodLCOV + "SF:b.go\nLF:999\nLH:0\nend_of_record\n", true, 0.1, "lcov"},
+		{"lcov_exact_80", "SF:a.go\nLF:10\nLH:8\nend_of_record\n", true, 80, "lcov"},
+		{"lcov_tn_da_empty_decl", "TN:\nSF:a.go\nDA:1,1\nLF:10\nLH:8\nend_of_record\nSF:decl.go\nend_of_record\n", true, 80, "lcov"},
+		{"lcov_shorthand_no_sf", "LF:10\nLH:8\nend_of_record\n", true, 80, "lcov"},
+		{"xml_full_doctype_precedence", `<?xml version="1.0"?><!DOCTYPE coverage SYSTEM "http://cobertura.sourceforge.net/xml/coverage-04.dtd"><coverage lines-valid="50" lines-covered="41" line-rate="0.10"><packages><package name="a"><classes/></package></packages></coverage>` + "\n<!-- ok -->", true, 82, "cobertura_xml"},
+		{"xml_self_closing_shorthand", `<coverage line-rate="0.85"/>`, true, 85, "cobertura_xml"},
+		{"xml_lines_valid_fallback_rate", `<coverage lines-valid="10" line-rate="0.85"></coverage>`, true, 85, "cobertura_xml"},
+		{"go_coverprofile_80", "mode: count\npkg/a/a.go:1.1,5.2 4 1\npkg/a/a.go:6.1,7.2 1 0\n", true, 80, "go_coverprofile"},
+		{"go_total_over_multipkg", "ok \tmod/pkg/a\t0.01s\tcoverage: 90.0% of statements\nok \tmod/pkg/b\t0.01s\tcoverage: 40.0% of statements\ntotal:\t(statements)\t82.5%\n", true, 82.5, "go_cover_output"},
+		{"go_total_79_99", "total: (statements) 79.99%\n", true, 79.99, "go_cover_output"},
+		{"go_total_80_00", "total: (statements) 80%\n", true, 80, "go_cover_output"},
+		{"go_bare_pkg_shorthand", "coverage: 85.0% of statements\n", true, 85, "go_cover_output"},
+		// Invalid / truncated / contradictory rejections (no false green)
+		{"lcov_unterminated_lf_only", goodLCOV + "SF:b.go\nLF:999\n", false, 0, ""},
+		{"lcov_unterminated_lf_lh", goodLCOV + "SF:b.go\nLF:999\nLH:0\n", false, 0, ""},
+		{"lcov_unterminated_sf_only", goodLCOV + "SF:b.go\n", false, 0, ""},
+		{"lcov_missing_eor_between_sf", "SF:a.go\nLF:1\nLH:1\nSF:b.go\nLF:9\nLH:9\nend_of_record\n", false, 0, ""},
+		{"lcov_missing_lh_with_eor", goodLCOV + "SF:b.go\nLF:999\nend_of_record\n", false, 0, ""},
+		{"lcov_missing_lf_with_eor", goodLCOV + "SF:b.go\nLH:0\nend_of_record\n", false, 0, ""},
+		{"lcov_dup_lf", "SF:a.go\nLF:10\nLF:20\nLH:8\nend_of_record\n", false, 0, ""},
+		{"lcov_dup_lh", "SF:a.go\nLF:10\nLH:8\nLH:9\nend_of_record\n", false, 0, ""},
+		{"lcov_stray_eor", "end_of_record\n", false, 0, ""},
+		{"xml_start_tag_only", `<coverage line-rate="1">`, false, 0, ""},
+		{"xml_truncated_open", `<`, false, 0, ""},
+		{"xml_truncated_child", `<coverage line-rate="1"><packages>`, false, 0, ""},
+		{"xml_mismatched_end_tag", `<coverage line-rate="1"><packages></wrong></coverage>`, false, 0, ""},
+		{"xml_second_root", `<coverage line-rate="1"></coverage><coverage line-rate="0.2"></coverage>`, false, 0, ""},
+		{"xml_trailing_text", `<coverage line-rate="1"></coverage>junk`, false, 0, ""},
+		{"xml_trailing_syntax_err", `<coverage line-rate="1"></coverage><!-- unterminated`, false, 0, ""},
+		{"xml_leading_text", `<!-- c -->junk<coverage line-rate="1"></coverage>`, false, 0, ""},
+		{"xml_missing_attrs", `<coverage></coverage>`, false, 0, ""},
+		{"xml_non_coverage_root", `<testsuite tests="1"></testsuite>`, false, 0, ""},
+		{"go_total_contradict", "total: (statements) 100%\ntotal: (statements) 20%\n", false, 0, ""},
+		{"go_total_duplicate_same", "total: (statements) 100%\ntotal: (statements) 100%\n", false, 0, ""},
+		{"go_total_out_of_range", "total: (statements) 150%\n", false, 0, ""},
+		{"go_pkg_out_of_range", "ok \tmod/pkg/a\t0.01s\tcoverage: 120.0% of statements\n", false, 0, ""},
+		{"go_one_cov_one_notests", "ok \tmod/pkg/a\t0.01s\tcoverage: 90.0% of statements\n? \tmod/pkg/b\t[no test files]\n", false, 0, ""},
+		{"unrecognized_junk", "junk", false, 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseCoverage([]byte(tc.input))
+			if got.HasCoverage != tc.wantOK {
+				t.Fatalf("ParseCoverage(%q) HasCoverage=%v, want %v (got=%+v)", tc.input, got.HasCoverage, tc.wantOK, got)
+			}
+			if tc.wantOK {
+				if got.Format != tc.wantFmt || math.Abs(got.Pct-tc.wantPct) > 1e-6 {
+					t.Fatalf("ParseCoverage(%q) = %+v, want fmt=%q pct=%v", tc.input, got, tc.wantFmt, tc.wantPct)
+				}
+			}
+		})
+	}
+
+	// File precedence & no-fallback-on-invalid-file vs fallback-on-empty-file.
+	dir := t.TempDir()
+	validFile := filepath.Join(dir, "valid.lcov")
+	invalidFile := filepath.Join(dir, "invalid.xml")
+	emptyFile := filepath.Join(dir, "empty.out")
+	_ = os.WriteFile(validFile, []byte("SF:a.go\nLF:10000\nLH:7999\nend_of_record\n"), 0o644)
+	_ = os.WriteFile(invalidFile, []byte(`<coverage line-rate="1">`), 0o644)
+	_ = os.WriteFile(emptyFile, []byte("  \n"), 0o644)
+	stdout100 := []byte("total: (statements) 100%\n")
+
+	if got := extractModuleCoverage(validFile, stdout100); !got.HasCoverage || math.Abs(got.Pct-79.99) > 1e-6 || got.Format != "lcov" {
+		t.Fatalf("valid file must take precedence over stdout: %+v", got)
+	}
+	if got := extractModuleCoverage(invalidFile, stdout100); got.HasCoverage {
+		t.Fatalf("non-empty invalid MDF_COVERAGE_OUT must not fall back to stdout: %+v", got)
+	}
+	if got := extractModuleCoverage(emptyFile, stdout100); !got.HasCoverage || got.Pct != 100 || got.Format != "go_cover_output" {
+		t.Fatalf("empty MDF_COVERAGE_OUT must fall back to stdout: %+v", got)
+	}
 }
 
 func TestVerifyJUnitSuiteAccountingAndEmptyScope(t *testing.T) {
