@@ -164,7 +164,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			return CacheCheckResult{}, err
 		}
 	}
-	if !opts.Full && len(opts.Modules) == 0 && rc.candScope.EmptyScope {
+	if len(opts.Modules) == 0 && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
 		return CacheCheckResult{
 			Candidate:  rc.candidate,
 			EmptyScope: true,
@@ -735,7 +735,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	// Iron Rule 1 & 3: Empty scope -> 0ms silent pass, zero subprocesses, zero store touch.
-	if !opts.Full && !narrow && rc.candScope.EmptyScope {
+	if !narrow && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
 		rep.OK = true
 		rep.EmptyScope = true
 		return rep, nil
@@ -1646,6 +1646,28 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 	}
 	rep.OK = true
 	return rep, nil
+}
+
+// isFullTreeEmpty reports whether a --full verification candidate contains zero modules and
+// consists exclusively of .mdf/config.yaml and hard-isolated paths outside configured contracts.
+func isFullTreeEmpty(candTree gitprobe.TreeView, candCfg config.RepoConfig) bool {
+	if len(candCfg.Modules) > 0 {
+		return false
+	}
+	nonIsolated := false
+	candTree.ForEachPrefix(".", func(p string, _ gitprobe.TreeEntry) {
+		if nonIsolated {
+			return
+		}
+		if p == ".mdf/config.yaml" {
+			return
+		}
+		if scope.IsHardIsolated(p, false) && !scope.MatchesAnyPrefix(p, candCfg.Contracts) {
+			return
+		}
+		nonIsolated = true
+	})
+	return !nonIsolated
 }
 
 func collectModuleReports(names []string, m map[string]*ModuleReport) []ModuleReport {

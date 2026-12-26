@@ -16,8 +16,10 @@ import (
 	"github.com/no7mks/mdf/internal/forge/github"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/worktree"
 )
 
 func init() {
@@ -344,6 +346,9 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	if err := guardSupportBackflow(gitRunner, repo.Root, eff, probeRes, meta); err != nil {
+		return err
+	}
 	client, clientErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()
@@ -404,7 +409,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if err := gateHBlockError(plan); err != nil {
+		if err := gateHBlockErrorForPR(plan, parsed.draft); err != nil {
 			return err
 		}
 		return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
@@ -471,7 +476,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	if blockErr := gateHBlockError(plan); blockErr != nil {
+	if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
 		// run zero-.git-write remote probe before deciding whether to fetch.
 		if plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 {
@@ -530,7 +535,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if blockErr := gateHBlockError(plan); blockErr != nil {
+		if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
 			return blockErr
 		}
 	}
@@ -683,6 +688,80 @@ func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReas
 		return route.Plan{}, err
 	}
 	return route.Evaluate(ctx, in)
+}
+
+func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
+	if plan.Flow == "release" && plan.BlockReason == "release_not_published" {
+		if draft {
+			return nil
+		}
+		return errcode.New(errcode.ErrDeliveryBlocked, "release branch must be published before submitting a non-draft PR into trunk (pass --draft for candidate review or run 'mdf publish')")
+	}
+	return gateHBlockError(plan)
+}
+
+// guardSupportBackflow prevents support/* maintenance delivery branches (including after cache deletion)
+// from opening PRs or merging back into trunk, while allowing trunk-based --sync-tag record sync branches.
+func guardSupportBackflow(gitRunner gitprobe.GitRunner, repoRoot string, eff config.EffectiveConfig, probeRes gitprobe.ProbeResult, meta worktree.DeliveryMeta) error {
+	if eff.TargetRef != eff.Repo.Trunk {
+		return nil
+	}
+	if _, _, _, isSupTarget := release.ParseSupportBranch(meta.TargetRef); isSupTarget {
+		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q belongs to maintenance line %s and must not be merged or opened as a PR into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, meta.TargetRef, eff.Repo.Trunk, eff.Repo.Trunk))
+	}
+	if release.IsReleaseBranch(probeRes.Branch) {
+		return nil
+	}
+	// Cache-deleted detection: check if HEAD carries commits from any diverged local/remote support/* branch.
+	trunkOIDRes, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", eff.Repo.Trunk+"^{commit}")
+	if err != nil || trunkOIDRes.ExitCode != 0 {
+		return nil
+	}
+	trunkOID := strings.TrimSpace(string(trunkOIDRes.Stdout))
+	if !forge.IsValidSHA40(trunkOID) || !forge.IsValidSHA40(probeRes.HeadOID) {
+		return nil
+	}
+	refRes, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "for-each-ref",
+		"--format=%(refname)\t%(objectname)",
+		"refs/heads/support", "refs/remotes/origin/support",
+	)
+	if err != nil || refRes.ExitCode != 0 {
+		return nil
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(refRes.Stdout)), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) != 2 || !forge.IsValidSHA40(parts[1]) {
+			continue
+		}
+		refName, supOID := parts[0], parts[1]
+		supBranch := strings.TrimPrefix(refName, "refs/heads/")
+		supBranch = strings.TrimPrefix(supBranch, "refs/remotes/origin/")
+		if _, _, _, ok := release.ParseSupportBranch(supBranch); !ok {
+			continue
+		}
+		// Only diverged support/* tips (not ancestors of trunk) can represent side maintenance history.
+		supInTrunk, aErr := release.IsAncestor(gitRunner, repoRoot, supOID, trunkOID)
+		if aErr != nil || supInTrunk {
+			continue
+		}
+		mbRes, mbErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "merge-base", probeRes.HeadOID, supOID)
+		if mbErr != nil || mbRes.ExitCode != 0 {
+			continue
+		}
+		mbOID := strings.TrimSpace(string(mbRes.Stdout))
+		if !forge.IsValidSHA40(mbOID) {
+			continue
+		}
+		// If merge-base(HEAD, support/*) is NOT an ancestor of trunk, HEAD carries diverged support/* commits!
+		mbInTrunk, mErr := release.IsAncestor(gitRunner, repoRoot, mbOID, trunkOID)
+		if mErr == nil && !mbInTrunk {
+			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q carries diverged %s commits and must not be merged into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, supBranch, eff.Repo.Trunk, eff.Repo.Trunk))
+		}
+	}
+	return nil
 }
 
 func gateHBlockError(plan route.Plan) error {

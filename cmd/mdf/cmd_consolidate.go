@@ -13,6 +13,7 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/scope"
 )
 
@@ -20,20 +21,25 @@ func init() {
 	Register(Command{
 		Name:    "consolidate",
 		Group:   "delivery",
-		Summary: "在交付分支幂等生成或校验日常变更片段（changes/unreleased/<slug>.md）",
-		Usage:   "mdf consolidate [--summary <text>]... [--category <Added|Changed|Deprecated|Removed|Fixed|Security>] [--issue <ref>]... [--breaking] [--slug <slug>] [--dry-run] [--check]",
+		Summary: "日常变更片段幂等落盘、发版双基线归档对账（--release）或维护线纯记录同步（--sync-tag）",
+		Usage:   "mdf consolidate [--summary <text>]... [--category <cat>] [--issue <ref>]... [--breaking] [--slug <slug>] [--dry-run] [--check] | mdf consolidate --release [--version <ver>] [--from-commit <ref>] [--date <YYYY-MM-DD>] [--dry-run] [--check] | mdf consolidate --sync-tag <tag> [--dry-run] [--check]",
 		Run:     runConsolidate,
 	})
 }
 
 type consolidateCLIArgs struct {
-	summaries []string
-	category  string
-	issues    []string
-	breaking  bool
-	slug      string
-	dryRun    bool
-	checkMode bool
+	summaries   []string
+	category    string
+	issues      []string
+	breaking    bool
+	slug        string
+	dryRun      bool
+	checkMode   bool
+	releaseMode bool
+	version     string
+	fromCommit  string
+	date        string
+	syncTag     string
 }
 
 type consolidateReport struct {
@@ -51,9 +57,13 @@ type consolidateReport struct {
 
 func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 	var (
-		out          consolidateCLIArgs
-		seenCategory bool
-		seenSlug     bool
+		out            consolidateCLIArgs
+		seenCategory   bool
+		seenSlug       bool
+		seenVersion    bool
+		seenFromCommit bool
+		seenDate       bool
+		seenSyncTag    bool
 	)
 
 	for i := 0; i < len(args); i++ {
@@ -65,6 +75,58 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 			out.dryRun = true
 		case arg == "--check":
 			out.checkMode = true
+		case arg == "--release":
+			out.releaseMode = true
+		case arg == "--version" || strings.HasPrefix(arg, "--version="):
+			if seenVersion {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --version")
+			}
+			val, err := extractFlagValue(args, arg, "--version", &i)
+			if err != nil {
+				return consolidateCLIArgs{}, err
+			}
+			sv, ok := release.ParseStrictSemVer(val)
+			if !ok {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --version %q (expected strict SemVer 2.0 without +build)", val))
+			}
+			out.version = sv.Bare
+			seenVersion = true
+		case arg == "--from-commit" || strings.HasPrefix(arg, "--from-commit="):
+			if seenFromCommit {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --from-commit")
+			}
+			val, err := extractFlagValue(args, arg, "--from-commit", &i)
+			if err != nil {
+				return consolidateCLIArgs{}, err
+			}
+			if err := config.ValidateTargetRef(val); err != nil {
+				return consolidateCLIArgs{}, err
+			}
+			out.fromCommit = val
+			seenFromCommit = true
+		case arg == "--date" || strings.HasPrefix(arg, "--date="):
+			if seenDate {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --date")
+			}
+			val, err := extractFlagValue(args, arg, "--date", &i)
+			if err != nil {
+				return consolidateCLIArgs{}, err
+			}
+			out.date = strings.TrimSpace(val)
+			seenDate = true
+		case arg == "--sync-tag" || strings.HasPrefix(arg, "--sync-tag="):
+			if seenSyncTag {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --sync-tag")
+			}
+			val, err := extractFlagValue(args, arg, "--sync-tag", &i)
+			if err != nil {
+				return consolidateCLIArgs{}, err
+			}
+			if _, ok := release.ParseStrictSemVer(val); !ok {
+				return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --sync-tag %q (expected strict SemVer tag)", val))
+			}
+			out.syncTag = val
+			seenSyncTag = true
 		case arg == "--summary" || strings.HasPrefix(arg, "--summary="):
 			val, err := extractFlagValue(args, arg, "--summary", &i)
 			if err != nil {
@@ -123,6 +185,12 @@ func parseConsolidateArgs(args []string) (consolidateCLIArgs, error) {
 	if out.checkMode && (len(out.summaries) > 0 || out.dryRun) {
 		return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --check cannot be combined with --summary or --dry-run")
 	}
+	if out.syncTag != "" && (out.releaseMode || len(out.summaries) > 0 || seenVersion || seenFromCommit || seenDate || seenCategory || seenSlug || out.breaking || len(out.issues) > 0) {
+		return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sync-tag cannot be combined with --release or daily fragment flags")
+	}
+	if (out.releaseMode || seenVersion || seenFromCommit || seenDate) && (len(out.summaries) > 0 || seenCategory || seenSlug || out.breaking || len(out.issues) > 0) {
+		return consolidateCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "release consolidate flags cannot be combined with daily fragment flags")
+	}
 	return out, nil
 }
 
@@ -174,6 +242,60 @@ func runConsolidate(ctx *Context, args []string) error {
 		HeadConfigExists: headCfgExists,
 		Probe:            probeRes,
 	})
+
+	// Mode 1: Pure changelog/archive record sync from a published support tag (`--sync-tag <tag>`).
+	if cliArgs.syncTag != "" {
+		if !cliArgs.dryRun && !cliArgs.checkMode {
+			if proj.BranchKind == scope.BranchPermanent || proj.BranchKind == scope.BranchDeploy {
+				return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run --sync-tag on %s branch/worktree", proj.BranchKind))
+			}
+		}
+		syncRes, sErr := release.SyncChangelogFromTag(release.SyncTagOptions{
+			RepoRoot:  repo.Root,
+			Tag:       cliArgs.syncTag,
+			DryRun:    cliArgs.dryRun,
+			CheckOnly: cliArgs.checkMode,
+		})
+		if sErr != nil {
+			return sErr
+		}
+		return writeEnvelopeJSON(ctx.Stdout, "consolidate", syncRes, collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted))
+	}
+
+	// Mode 2: Release dual-baseline reconciliation (`--release` or automatically on `release/*` without daily fragment flags).
+	isRelBranch := release.IsReleaseBranch(probeRes.Branch)
+	if cliArgs.releaseMode || cliArgs.version != "" || cliArgs.fromCommit != "" || cliArgs.date != "" || (isRelBranch && len(cliArgs.summaries) == 0) {
+		if !cliArgs.dryRun && !cliArgs.checkMode {
+			if proj.BranchKind == scope.BranchPermanent || proj.BranchKind == scope.BranchDeploy {
+				return errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run release consolidate on %s branch/worktree", proj.BranchKind))
+			}
+		}
+		bareVer := cliArgs.version
+		if bareVer == "" {
+			if v, ok := release.ParseReleaseBranch(probeRes.Branch); ok {
+				bareVer = v
+			}
+		}
+		if bareVer == "" {
+			return errcode.New(errcode.ErrInvalidUsage, "release consolidate requires --version <ver> when not on a release/* branch")
+		}
+		recRes, rErr := release.Reconcile(release.ReconcileOptions{
+			RepoRoot:   repo.Root,
+			CommonDir:  repo.CommonDir,
+			Branch:     probeRes.Branch,
+			TargetRef:  eff.TargetRef,
+			Slug:       deriveDeliverySlug(probeRes.Branch),
+			Version:    bareVer,
+			FromCommit: cliArgs.fromCommit,
+			Date:       cliArgs.date,
+			DryRun:     cliArgs.dryRun,
+			CheckOnly:  cliArgs.checkMode,
+		})
+		if rErr != nil {
+			return rErr
+		}
+		return writeEnvelopeJSON(ctx.Stdout, "consolidate", recRes, collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted))
+	}
 
 	slug := cliArgs.slug
 	if slug == "" {
