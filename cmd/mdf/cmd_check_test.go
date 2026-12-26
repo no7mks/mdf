@@ -136,6 +136,7 @@ func TestSelfRepoCheckAndCheckFullZeroErrors(t *testing.T) {
 }
 
 func TestE2ESelfRepoCheckBootstrap(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
