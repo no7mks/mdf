@@ -363,3 +363,162 @@ func TestGitCRCallCountConstantScale(t *testing.T) {
 		t.Fatalf("git calls not constant O(1) <= 6: 100-files=%d 1000-files=%d", c100, c1000)
 	}
 }
+
+func TestGitCRPartialWithdrawalPackGateAndRecovery(t *testing.T) {
+	t.Parallel()
+	cfgYAML := "trunk: v4\nmerge_mode: local\nsource_roots: [pkg]\nfact_roots: [docs/system]\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n"
+
+	for _, tc := range []struct {
+		name       string
+		secondPath string
+		wantMod    string
+	}{
+		{name: "same_module", secondPath: "pkg/a/g.go", wantMod: "a"},
+		{name: "cross_module", secondPath: "pkg/b/f.go", wantMod: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := testutil.InitTempGitRepo(t)
+			runGit(t, repo, "branch", "-M", "v4")
+			writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+			writeFile(t, repo, "pkg/a/f.go", "package a\n")
+			writeFile(t, repo, "pkg/b/f.go", "package b\n")
+			writeFile(t, repo, tc.secondPath, "package second\n")
+			runGit(t, repo, "add", ".")
+			runGit(t, repo, "commit", "-m", "chore: base")
+
+			runGit(t, repo, "checkout", "-b", "feat/withdraw")
+			writeFile(t, repo, "pkg/a/f.go", "package a\nvar A=1\n")
+			writeFile(t, repo, tc.secondPath, "package second\nvar Helper=1\n")
+			runGit(t, repo, "add", ".")
+			runGit(t, repo, "commit", "-m", "feat: A and B")
+
+			opts := probeAndOpts(t, repo, "feat-withdraw", review.CandidateWorktree)
+			rep1, _, err := review.Run(context.Background(), opts)
+			if err != nil || rep1.ChangedCount != 2 {
+				t.Fatalf("round 1 pack failed: rep=%+v err=%v", rep1, err)
+			}
+			if _, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest}); err != nil {
+				t.Fatalf("round 1 record failed: %v", err)
+			}
+
+			// Withdraw A back to base B while keeping secondPath changed.
+			writeFile(t, repo, "pkg/a/f.go", "package a\n")
+			runGit(t, repo, "add", "pkg/a/f.go")
+			runGit(t, repo, "commit", "-m", "revert: withdraw A")
+
+			opts = probeAndOpts(t, repo, "feat-withdraw", review.CandidateWorktree)
+			rep2, hint2, err := review.Run(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("post-withdraw pack failed: %v", err)
+			}
+			if rep2.Action != "review_required" || rep2.PassGate || rep2.CodeDigest == rep1.CodeDigest {
+				t.Fatalf("must require review on new digest without auto-approve: rep=%+v", rep2)
+			}
+			if rep2.ChangedCount != 1 || rep2.Changed[0].Path != tc.secondPath || rep2.Changed[0].Module != tc.wantMod || rep2.Changed[0].Reason != "scope_withdrawn" {
+				t.Fatalf("expected remaining file in Changed with scope_withdrawn: %+v", rep2.Changed)
+			}
+			if rep2.DiffBytes <= 0 || !strings.Contains(rep2.Changed[0].Diff, "+var Helper=1") {
+				t.Fatalf("expected non-empty current net diff, got bytes=%d diff=%q", rep2.DiffBytes, rep2.Changed[0].Diff)
+			}
+			if len(rep2.Groups) != 1 || len(rep2.Groups[0].Paths) != 1 || rep2.Groups[0].Paths[0] != tc.secondPath || rep2.Groups[0].DiffBytes != rep2.DiffBytes {
+				t.Fatalf("unexpected groups after withdrawal: %+v", rep2.Groups)
+			}
+			if hint2 == nil || len(hint2.Scope) != 1 || hint2.Scope[0] != tc.secondPath {
+				t.Fatalf("unexpected dispatch_hint scope: %+v", hint2)
+			}
+
+			// #103 paired negatives: CheckGate & stale Record(D1) must fail with ErrReviewBlocked and zero repo/.git side effects.
+			before := testutil.SnapshotDir(t, repo)
+			chkRep, _, chkErr := review.CheckGate(context.Background(), opts)
+			testutil.AssertErrCode(t, chkErr, review.ErrReviewBlocked)
+			if chkRep.PassGate || chkRep.Reason != "code_digest_mismatch" {
+				t.Fatalf("CheckGate unexpected: %+v", chkRep)
+			}
+			staleRep, _, staleErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest})
+			testutil.AssertErrCode(t, staleErr, review.ErrReviewBlocked)
+			if staleRep.Recorded || staleRep.ChangedCount != 1 || staleRep.Changed[0].Path != tc.secondPath || staleRep.DiffBytes <= 0 {
+				t.Fatalf("stale Record drift pack must carry real net diff: %+v", staleRep)
+			}
+			testutil.AssertRepoUnchanged(t, repo, before)
+
+			// In-place recovery: record D2 -> pass_gate=true, already_reviewed, CheckGate passes.
+			rec2, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest})
+			if err != nil || !rec2.PassGate || !rec2.Recorded {
+				t.Fatalf("record D2 failed: rep=%+v err=%v", rec2, err)
+			}
+			if repAgain, _, err := review.Run(context.Background(), opts); err != nil || repAgain.Action != "already_reviewed" || !repAgain.PassGate {
+				t.Fatalf("post-recovery Run unexpected: rep=%+v err=%v", repAgain, err)
+			}
+			if chkOK, _, err := review.CheckGate(context.Background(), opts); err != nil || !chkOK.PassGate {
+				t.Fatalf("post-recovery CheckGate failed: rep=%+v err=%v", chkOK, err)
+			}
+
+			// Subsequent edit preserves cand_blob_changed + incremental_diff; full withdrawal passes as noop_empty_scope.
+			writeFile(t, repo, tc.secondPath, "package second\nvar Helper=2\n")
+			optsEdit := probeAndOpts(t, repo, "feat-withdraw", review.CandidateWorktree)
+			repEdit, _, err := review.Run(context.Background(), optsEdit)
+			if err != nil || repEdit.ChangedCount != 1 || repEdit.Changed[0].Reason != "cand_blob_changed" || !strings.Contains(repEdit.Changed[0].IncrementalDiff, "+var Helper=2") {
+				t.Fatalf("subsequent edit unexpected: rep=%+v err=%v", repEdit, err)
+			}
+			writeFile(t, repo, tc.secondPath, "package second\n")
+			optsEmpty := probeAndOpts(t, repo, "feat-withdraw", review.CandidateWorktree)
+			repEmpty, _, err := review.Run(context.Background(), optsEmpty)
+			if err != nil || !repEmpty.EmptyScope || !repEmpty.PassGate || repEmpty.Action != "noop_empty_scope" {
+				t.Fatalf("full withdrawal should noop_empty_scope: rep=%+v err=%v", repEmpty, err)
+			}
+		})
+	}
+
+	// Open blocking finding on withdrawn A must NOT be relaxed after withdrawing A.
+	t.Run("blocking_open_finding_on_withdrawn_file", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "v4")
+		writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+		writeFile(t, repo, "pkg/a/f.go", "package a\n")
+		writeFile(t, repo, "pkg/b/f.go", "package b\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "chore: base")
+
+		runGit(t, repo, "checkout", "-b", "feat/open-withdraw")
+		writeFile(t, repo, "pkg/a/f.go", "package a\nvar A=1\n")
+		writeFile(t, repo, "pkg/b/f.go", "package b\nvar B=1\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "feat: A and B")
+
+		opts := probeAndOpts(t, repo, "feat-open-withdraw", review.CandidateWorktree)
+		rep1, _, err := review.Run(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f1 := review.Finding{ID: "F-1", Status: review.FindingOpen, Severity: review.SeverityP1, Path: "pkg/a/f.go", Summary: "bug in A"}
+		_, _, recErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest, Findings: []review.Finding{f1}})
+		testutil.AssertErrCode(t, recErr, review.ErrReviewBlocked)
+
+		// Withdraw A: pack surfaces B's real net diff (never A), while blocking_open_count stays 1.
+		writeFile(t, repo, "pkg/a/f.go", "package a\n")
+		runGit(t, repo, "add", "pkg/a/f.go")
+		runGit(t, repo, "commit", "-m", "revert: withdraw A")
+
+		opts = probeAndOpts(t, repo, "feat-open-withdraw", review.CandidateWorktree)
+		rep2, _, err := review.Run(context.Background(), opts)
+		if err != nil || rep2.ChangedCount != 1 || rep2.Changed[0].Path != "pkg/b/f.go" || rep2.DiffBytes <= 0 || rep2.BlockingOpenCount != 1 {
+			t.Fatalf("unexpected pack with open finding on withdrawn A: rep=%+v err=%v", rep2, err)
+		}
+
+		// Recording D2 without resolving F-1 remains blocked.
+		recStillBlocked, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest})
+		testutil.AssertErrCode(t, err, review.ErrReviewBlocked)
+		if recStillBlocked.PassGate || recStillBlocked.Reason != "blocking_findings" {
+			t.Fatalf("must remain blocked on open finding: %+v", recStillBlocked)
+		}
+
+		// Resolving F-1 + recording D2 passes gate.
+		f1.Status = review.FindingResolved
+		recOK, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest, Findings: []review.Finding{f1}})
+		if err != nil || !recOK.PassGate {
+			t.Fatalf("resolved recovery failed: rep=%+v err=%v", recOK, err)
+		}
+	})
+}

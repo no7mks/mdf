@@ -176,7 +176,7 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 		rep.Warnings = append(rep.Warnings, warns...)
 		applyFindingSummary(&rep, state.Findings)
 
-		cls := classifyIncremental(resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, state.LastReviewed, state.Findings)
+		cls := classifyIncremental(resolved.candScope.Changed, resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, state.LastReviewed, state.Findings)
 		if err := populatePackDetails(ctx, opts, cand, resolved, state.LastReviewed, cls, &rep); err != nil {
 			return Report{}, nil, err
 		}

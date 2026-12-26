@@ -952,7 +952,7 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 		ReviewRules: prevSnap.RulePrefixes,
 		Modules:     cfg.Modules,
 	}
-	cls := classifyIncremental(entries, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
+	cls := classifyIncremental(entries, entries, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
 	if len(cls.Changed) != 1 || len(cls.Reference) != 2 || cls.UnchangedCount != 1 {
 		t.Fatalf("Case 1 unexpected: changed=%+v ref=%+v unchanged=%d", cls.Changed, cls.Reference, cls.UnchangedCount)
 	}
@@ -963,7 +963,7 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 		{Path: "docs/contracts/global.yaml", Mode: "100644", OID: "g1"},
 		{Path: "pkg/sdk/contract.yaml", Mode: "100644", OID: "s2"},
 	}
-	cls2 := classifyIncremental(entriesUnchanged, curContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
+	cls2 := classifyIncremental(entriesUnchanged, entriesUnchanged, curContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, nil)
 	if len(cls2.Changed) != 0 || len(cls2.Reference) != 3 || cls2.UnchangedCount != 1 {
 		t.Fatalf("Case 2 upstream contract unexpected: changed=%+v ref=%+v unchanged=%d", cls2.Changed, cls2.Reference, cls2.UnchangedCount)
 	}
@@ -971,7 +971,7 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 	// Case 3: direct module_interaction (a changed -> b reference, sdk reference; c unchanged) + open_finding on c.
 	entriesA := append([]scope.CodeReviewEntry(nil), prevSnap.Entries...)
 	entriesA[1].CandOID = "a3"
-	cls3 := classifyIncremental(entriesA, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, []Finding{{ID: "F1", Status: FindingOpen, Severity: SeverityP2, Path: "pkg/c/c.go"}})
+	cls3 := classifyIncremental(entriesA, entriesA, prevSnap.BaseContracts, sameCfg, sameCfg, prevSnap.ReviewRules, prevSnap, []Finding{{ID: "F1", Status: FindingOpen, Severity: SeverityP2, Path: "pkg/c/c.go"}})
 	if len(cls3.Changed) != 2 || len(cls3.Reference) != 2 {
 		t.Fatalf("Case 3 interaction+open_finding unexpected: changed=%+v ref=%+v", cls3.Changed, cls3.Reference)
 	}
@@ -1282,7 +1282,7 @@ func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
 		{Path: "pkg/rep/r.go", BaseMode: "100644", BaseOID: "r1", CandMode: "100644", CandOID: "r2"},
 	}
 	r2Rel := pruneRelevantBaseContracts(r2Entries, allBase, cfg, cfg)
-	clsAddMod := classifyIncremental(r2Entries, r2Rel, cfg, cfg, nil, prevSnap, nil)
+	clsAddMod := classifyIncremental(r2Entries, r2Entries, r2Rel, cfg, cfg, nil, prevSnap, nil)
 	if len(clsAddMod.UpstreamChangedContracts) != 0 {
 		t.Errorf("adding unrelated module must not falsely report upstream contract change, got %v", clsAddMod.UpstreamChangedContracts)
 	}
@@ -1295,7 +1295,7 @@ func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
 
 	// 2) Reverting a previously edited module (r2 -> r1) must not report pruned contract as deleted.
 	prevSnap2 := &ReviewedSnapshot{Entries: r2Entries, BaseContracts: r2Rel}
-	clsRevertMod := classifyIncremental(r1Entries, r1Rel, cfg, cfg, nil, prevSnap2, nil)
+	clsRevertMod := classifyIncremental(r1Entries, r1Entries, r1Rel, cfg, cfg, nil, prevSnap2, nil)
 	if len(clsRevertMod.UpstreamChangedContracts) != 0 {
 		t.Errorf("reverting module must not falsely report pruned contract deletion, got %v", clsRevertMod.UpstreamChangedContracts)
 	}
@@ -1306,12 +1306,12 @@ func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
 		{Path: "pkg/client/c.go", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
 	}
 	r2RootRel := pruneRelevantBaseContracts(r2RootEntries, allBase, cfg, cfg)
-	clsRoot := classifyIncremental(r2RootEntries, r2RootRel, cfg, cfg, nil, prevSnap, nil)
+	clsRoot := classifyIncremental(r2RootEntries, r2RootEntries, r2RootRel, cfg, cfg, nil, prevSnap, nil)
 	if len(clsRoot.UpstreamChangedContracts) != 0 {
 		t.Errorf("touching root go.mod must not falsely report upstream contract change, got %v", clsRoot.UpstreamChangedContracts)
 	}
 	prevSnapRoot := &ReviewedSnapshot{Entries: r2RootEntries, BaseContracts: r2RootRel}
-	clsRevertRoot := classifyIncremental(r1Entries, r1Rel, cfg, cfg, nil, prevSnapRoot, nil)
+	clsRevertRoot := classifyIncremental(r1Entries, r1Entries, r1Rel, cfg, cfg, nil, prevSnapRoot, nil)
 	if len(clsRevertRoot.UpstreamChangedContracts) != 0 {
 		t.Errorf("reverting root go.mod must not falsely report upstream contract deletion, got %v", clsRevertRoot.UpstreamChangedContracts)
 	}
@@ -1319,7 +1319,7 @@ func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
 	// 4) Genuine upstream contract addition & deletion inside interactive scope MUST still be detected.
 	allBaseWithNew := append(append([]scope.TreeRef(nil), allBase...), scope.TreeRef{Path: "pkg/sdk/v2.yaml", Mode: "100644", OID: "sv2"})
 	relWithNew := pruneRelevantBaseContracts(r1Entries, allBaseWithNew, cfg, cfg)
-	clsRealAdd := classifyIncremental(r1Entries, relWithNew, cfg, cfg, nil, prevSnap, nil)
+	clsRealAdd := classifyIncremental(r1Entries, r1Entries, relWithNew, cfg, cfg, nil, prevSnap, nil)
 	if len(clsRealAdd.UpstreamChangedContracts) != 1 || clsRealAdd.UpstreamChangedContracts[0] != "pkg/sdk/v2.yaml" {
 		t.Errorf("genuine upstream contract addition missed: got %v", clsRealAdd.UpstreamChangedContracts)
 	}
@@ -1329,7 +1329,7 @@ func TestDiffBaseContractsPrunedScopeAndNoSelfEdge(t *testing.T) {
 		{Path: "pkg/billing/contract.yaml", Mode: "100644", OID: "b1"},
 	}
 	relDeleted := pruneRelevantBaseContracts(r1Entries, allBaseDeleted, cfg, cfg)
-	clsRealDel := classifyIncremental(r1Entries, relDeleted, cfg, cfg, nil, prevSnap, nil)
+	clsRealDel := classifyIncremental(r1Entries, r1Entries, relDeleted, cfg, cfg, nil, prevSnap, nil)
 	if len(clsRealDel.UpstreamChangedContracts) != 1 || clsRealDel.UpstreamChangedContracts[0] != "pkg/sdk/contract.yaml" {
 		t.Errorf("genuine upstream contract deletion missed: got %v", clsRealDel.UpstreamChangedContracts)
 	}
@@ -1487,5 +1487,79 @@ func TestCodeDigestStableAcrossHardIsolatedEditsForRootAndNested(t *testing.T) {
 		if got := calc(cur); got == want {
 			t.Fatalf("path=%q: review_rules edit must invalidate code_digest", modPath)
 		}
+	}
+}
+
+func TestIncrementalClassificationPartialWithdrawal(t *testing.T) {
+	cfg := config.RepoConfig{
+		Contracts: []string{"docs/contracts/global.yaml", "pkg/sdk/contract.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"sdk": {Path: "pkg/sdk"},
+			"a":   {Path: "pkg/a", DependsOn: []string{"sdk"}},
+			"b":   {Path: "pkg/b", DependsOn: []string{"a"}},
+			"c":   {Path: "pkg/c"},
+		},
+	}
+	eAF := scope.CodeReviewEntry{Path: "pkg/a/f.go", BaseMode: "100644", BaseOID: "af1", CandMode: "100644", CandOID: "af2"}
+	eAG := scope.CodeReviewEntry{Path: "pkg/a/g.go", BaseMode: "100644", BaseOID: "ag1", CandMode: "100644", CandOID: "ag2"}
+	eBF := scope.CodeReviewEntry{Path: "pkg/b/f.go", BaseMode: "100644", BaseOID: "bf1", CandMode: "100644", CandOID: "bf2"}
+	eCF := scope.CodeReviewEntry{Path: "pkg/c/f.go", BaseMode: "100644", BaseOID: "cf1", CandMode: "100644", CandOID: "cf2"}
+	eSDKC := scope.CodeReviewEntry{Path: "pkg/sdk/contract.yaml", BaseMode: "100644", BaseOID: "sc1", CandMode: "100644", CandOID: "sc2"}
+	eGlobC := scope.CodeReviewEntry{Path: "docs/contracts/global.yaml", BaseMode: "100644", BaseOID: "gc1", CandMode: "100644", CandOID: "gc2"}
+
+	// 1) Tier 1: same-module sibling promoted to Changed, direct neighbor to Reference, unrelated stays Unchanged.
+	prev1 := &ReviewedSnapshot{Entries: []scope.CodeReviewEntry{eAF, eAG, eBF, eCF}}
+	cur1 := []scope.CodeReviewEntry{eAG, eBF, eCF}
+	cls1 := classifyIncremental(cur1, cur1, nil, cfg, cfg, nil, prev1, nil)
+	if len(cls1.Changed) != 1 || cls1.Changed[0].Entry.Path != "pkg/a/g.go" || cls1.Changed[0].Reason != "scope_withdrawn" {
+		t.Fatalf("Tier 1 changed mismatch: %+v", cls1.Changed)
+	}
+	if len(cls1.Reference) != 1 || cls1.Reference[0].Path != "pkg/b/f.go" || cls1.Reference[0].Reason != "module_interaction" {
+		t.Fatalf("Tier 1 reference mismatch: %+v", cls1.Reference)
+	}
+	if cls1.UnchangedCount != 1 {
+		t.Fatalf("Tier 1 unchanged expected 1, got %d", cls1.UnchangedCount)
+	}
+
+	// 2) Tier 2: sole file in module a withdrawn -> direct neighbor b promoted to Changed, unrelated c stays Unchanged.
+	prev2 := &ReviewedSnapshot{Entries: []scope.CodeReviewEntry{eAF, eBF, eCF}}
+	cur2 := []scope.CodeReviewEntry{eBF, eCF}
+	cls2 := classifyIncremental(cur2, cur2, nil, cfg, cfg, nil, prev2, nil)
+	if len(cls2.Changed) != 1 || cls2.Changed[0].Entry.Path != "pkg/b/f.go" || cls2.Changed[0].Reason != "scope_withdrawn" || len(cls2.Reference) != 0 || cls2.UnchangedCount != 1 {
+		t.Fatalf("Tier 2 unexpected: changed=%+v ref=%+v unchanged=%d", cls2.Changed, cls2.Reference, cls2.UnchangedCount)
+	}
+
+	// 3) Tier 3 fallback: cross-module unrelated (withdraw a, only c remains) -> c promoted to Changed.
+	prev3 := &ReviewedSnapshot{Entries: []scope.CodeReviewEntry{eAF, eCF}}
+	cur3 := []scope.CodeReviewEntry{eCF}
+	cls3 := classifyIncremental(cur3, cur3, nil, cfg, cfg, nil, prev3, nil)
+	if len(cls3.Changed) != 1 || cls3.Changed[0].Entry.Path != "pkg/c/f.go" || cls3.Changed[0].Reason != "scope_withdrawn" || cls3.UnchangedCount != 0 {
+		t.Fatalf("Tier 3 unexpected: changed=%+v unchanged=%d", cls3.Changed, cls3.UnchangedCount)
+	}
+
+	// 4) Withdrawn module contract propagates to transitive consumers (a, b) while unrelated c stays Unchanged.
+	prevModC := &ReviewedSnapshot{Entries: []scope.CodeReviewEntry{eSDKC, eAF, eBF, eCF}}
+	curModC := []scope.CodeReviewEntry{eAF, eBF, eCF}
+	clsModC := classifyIncremental(curModC, curModC, nil, cfg, cfg, nil, prevModC, nil)
+	if len(clsModC.Changed) != 2 || clsModC.UnchangedCount != 1 {
+		t.Fatalf("withdrawn module contract unexpected: changed=%+v unchanged=%d", clsModC.Changed, clsModC.UnchangedCount)
+	}
+
+	// 5) Withdrawn global contract + concurrent edit to c -> c in Changed, remaining a/b surfaced as Reference (contract_changed).
+	prevGlobC := &ReviewedSnapshot{Entries: []scope.CodeReviewEntry{eGlobC, eAF, eCF}}
+	eCFEdited := eCF
+	eCFEdited.CandOID = "cf3"
+	curGlobC := []scope.CodeReviewEntry{eAF, eCFEdited}
+	clsGlobC := classifyIncremental(curGlobC, curGlobC, nil, cfg, cfg, nil, prevGlobC, nil)
+	if len(clsGlobC.Changed) != 1 || clsGlobC.Changed[0].Entry.Path != "pkg/c/f.go" || len(clsGlobC.Reference) != 1 || clsGlobC.Reference[0].Reason != "contract_changed" {
+		t.Fatalf("withdrawn global contract + edit unexpected: changed=%+v ref=%+v", clsGlobC.Changed, clsGlobC.Reference)
+	}
+
+	// 6) Narrow diagnostic slice WITHOUT actual withdrawal must not falsely trigger scope_withdrawn.
+	full := []scope.CodeReviewEntry{eAF, eCF}
+	narrow := []scope.CodeReviewEntry{eCF}
+	clsNarrow := classifyIncremental(narrow, full, nil, cfg, cfg, nil, prev3, nil)
+	if len(clsNarrow.Changed) != 0 || len(clsNarrow.Reference) != 0 || clsNarrow.UnchangedCount != 1 {
+		t.Fatalf("narrow slice without withdrawal must stay unchanged: changed=%+v ref=%+v unchanged=%d", clsNarrow.Changed, clsNarrow.Reference, clsNarrow.UnchangedCount)
 	}
 }

@@ -637,3 +637,106 @@ func TestRunCRInProcessPaths(t *testing.T) {
 		t.Fatalf("corrupted store prefetch fallback failed: %v", err)
 	}
 }
+
+func TestE2ECRPartialWithdrawalPackGateAndRecovery(t *testing.T) {
+	t.Parallel()
+	bin := getSharedVerifyBin(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitCmd(t, repo, "branch", "-M", "v4")
+	writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: local\nsource_roots: [pkg]\nfact_roots: [docs/system]\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n")
+	writeRelFile(t, repo, "pkg/a/f.go", "package a\n")
+	writeRelFile(t, repo, "pkg/b/f.go", "package b\n")
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "chore: base")
+
+	runGitCmd(t, repo, "checkout", "-b", "feat/e2e-withdraw")
+	writeRelFile(t, repo, "pkg/a/f.go", "package a\nvar A=1\n")
+	writeRelFile(t, repo, "pkg/b/f.go", "package b\nvar B=1\n")
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "feat: A and B")
+
+	// Review and record A+B (D1).
+	c, out1, errOut := runCLI(t, bin, repo, "cr")
+	if c != 0 || errOut != "" {
+		t.Fatalf("round 1 cr failed: code=%d err=%s", c, errOut)
+	}
+	_, rep1, _ := decodeCREnvelope(t, out1)
+	recFile := filepath.Join(t.TempDir(), "rec.json")
+	writeRec := func(digest string) {
+		raw, _ := json.Marshal(review.RecordInput{CodeDigest: digest, Findings: []review.Finding{}})
+		if err := os.WriteFile(recFile, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRec(rep1.CodeDigest)
+	if c, _, e := runCLI(t, bin, repo, "cr", "--record", recFile); c != 0 {
+		t.Fatalf("round 1 record failed: %d %s", c, e)
+	}
+
+	// Withdraw A only; B remains changed relative to base v4.
+	writeRelFile(t, repo, "pkg/a/f.go", "package a\n")
+	runGitCmd(t, repo, "add", "pkg/a/f.go")
+	runGitCmd(t, repo, "commit", "-m", "revert: withdraw A")
+
+	c, out2, errOut := runCLI(t, bin, repo, "cr")
+	if c != 0 || errOut != "" {
+		t.Fatalf("post-withdraw cr failed: code=%d err=%s", c, errOut)
+	}
+	_, rep2, _ := decodeCREnvelope(t, out2)
+	var envHint struct {
+		DispatchHint struct {
+			Scope []string `json:"scope"`
+		} `json:"dispatch_hint"`
+	}
+	if err := json.Unmarshal([]byte(out2), &envHint); err != nil {
+		t.Fatalf("decode dispatch_hint failed: %v", err)
+	}
+	if rep2.Action != "review_required" || rep2.PassGate || rep2.CodeDigest == rep1.CodeDigest {
+		t.Fatalf("unexpected post-withdraw report: %+v", rep2)
+	}
+	if rep2.ChangedCount != 1 || rep2.Changed[0].Path != "pkg/b/f.go" || rep2.DiffBytes <= 0 || !strings.Contains(rep2.Changed[0].Diff, "+var B=1") {
+		t.Fatalf("expected non-empty current net diff for pkg/b/f.go: %+v", rep2.Changed)
+	}
+	if len(rep2.Groups) != 1 || len(rep2.Groups[0].Paths) != 1 || rep2.Groups[0].Paths[0] != "pkg/b/f.go" {
+		t.Fatalf("unexpected post-withdraw groups: %+v", rep2.Groups)
+	}
+	if len(envHint.DispatchHint.Scope) != 1 || envHint.DispatchHint.Scope[0] != "pkg/b/f.go" {
+		t.Fatalf("unexpected post-withdraw dispatch scope: %+v", envHint.DispatchHint.Scope)
+	}
+
+	// #103 paired negatives: cr --check and stale --record D1 fail with ERR_REVIEW_BLOCKED and zero repo/.git side effects.
+	snap := testutil.SnapshotDir(t, repo)
+	c, _, errChk := runCLI(t, bin, repo, "cr", "--check")
+	if c != 1 || !strings.Contains(errChk, string(review.ErrReviewBlocked)) {
+		t.Fatalf("expected ERR_REVIEW_BLOCKED from cr --check: code=%d err=%s", c, errChk)
+	}
+	c, outStale, errStale := runCLI(t, bin, repo, "cr", "--record", recFile)
+	if c != 1 || !strings.Contains(errStale, string(review.ErrReviewBlocked)) {
+		t.Fatalf("expected ERR_REVIEW_BLOCKED from stale --record: code=%d err=%s", c, errStale)
+	}
+	_, repStale, _ := decodeCREnvelope(t, outStale)
+	if repStale.ChangedCount != 1 || repStale.Changed[0].Path != "pkg/b/f.go" || repStale.DiffBytes <= 0 {
+		t.Fatalf("stale --record drift pack missing real net diff: %+v", repStale)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// In-place recovery with D2 succeeds and unblocks cr --check.
+	writeRec(rep2.CodeDigest)
+	if c, _, e := runCLI(t, bin, repo, "cr", "--record", recFile); c != 0 {
+		t.Fatalf("recovery --record D2 failed: %d %s", c, e)
+	}
+	if c, _, e := runCLI(t, bin, repo, "cr", "--check"); c != 0 {
+		t.Fatalf("post-recovery cr --check failed: %d %s", c, e)
+	}
+
+	// Withdrawing remaining B restores full empty scope pass.
+	writeRelFile(t, repo, "pkg/b/f.go", "package b\n")
+	c, outEmpty, errOut := runCLI(t, bin, repo, "cr")
+	if c != 0 || errOut != "" {
+		t.Fatalf("full withdraw cr failed: code=%d err=%s", c, errOut)
+	}
+	_, repEmpty, _ := decodeCREnvelope(t, outEmpty)
+	if !repEmpty.EmptyScope || !repEmpty.PassGate || repEmpty.Action != "noop_empty_scope" {
+		t.Fatalf("full withdraw expected noop_empty_scope: %+v", repEmpty)
+	}
+}

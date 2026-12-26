@@ -191,7 +191,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 		prevSnap = state.LastReviewed
 	}
 
-	cls := classifyIncremental(entries, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
+	cls := classifyIncremental(entries, resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
 	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, &rep); err != nil {
 		return Report{}, nil, err
 	}
