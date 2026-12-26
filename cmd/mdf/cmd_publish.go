@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -66,22 +65,18 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		seen = make(map[string]bool)
 		pos  []string
 	)
-	markOnce := func(name string) error {
-		if seen[name] {
-			return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
-		}
-		seen[name] = true
-		return nil
+	boolFlags := map[string]*bool{
+		"--no-watch":       &out.noWatch,
+		"--require-checks": &out.requireChecks,
+		"--allow-skipped":  &out.allowSkipped,
+		"--dry-run":        &out.dryRun,
 	}
-	nextVal := func(name string, i *int, inline string, hasInline bool) (string, error) {
-		if hasInline {
-			return inline, nil
+	parsePositiveDur := func(name, val string) (time.Duration, error) {
+		d, err := time.ParseDuration(val)
+		if err != nil || d <= 0 {
+			return 0, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid %s %q", name, val))
 		}
-		if *i+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", name))
-		}
-		*i++
-		return args[*i], nil
+		return d, nil
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -90,109 +85,54 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 			pos = append(pos, raw)
 			continue
 		}
-		name, inline, hasInline := raw, "", false
+		name, hasEq := raw, false
 		if eq := strings.IndexByte(raw, '='); eq >= 0 {
-			name = raw[:eq]
-			inline = raw[eq+1:]
-			hasInline = true
+			name, hasEq = raw[:eq], true
+		}
+		if seen[name] {
+			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
+		}
+		if ptr, ok := boolFlags[name]; ok {
+			if hasEq {
+				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s does not accept a value", name))
+			}
+			seen[name] = true
+			*ptr = true
+			continue
 		}
 		switch name {
-		case "--target":
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
+		case "--target", "--repo", "--timeout", "--interval", "--sudo":
+			seen[name] = true
+			val, err := extractFlagValue(args, raw, name, &i)
 			if err != nil {
 				return out, err
 			}
-			if _, _, _, ok := release.ParseSupportBranch(val); !ok {
-				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --target %q (expected support/<major>.<minor>)", val))
+			switch name {
+			case "--target":
+				if _, _, _, ok := release.ParseSupportBranch(val); !ok {
+					return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --target %q (expected support/<major>.<minor>)", val))
+				}
+				out.target = val
+			case "--repo":
+				ref, err := forge.ValidateRepoSlug(val)
+				if err != nil {
+					return out, err
+				}
+				out.repoSlug, out.repoRef = val, ref
+			case "--timeout":
+				if out.timeout, err = parsePositiveDur(name, val); err != nil {
+					return out, err
+				}
+			case "--interval":
+				if out.interval, err = parsePositiveDur(name, val); err != nil {
+					return out, err
+				}
+			case "--sudo":
+				if strings.TrimSpace(val) == "" {
+					return out, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
+				}
+				out.sudo = strings.TrimSpace(val)
 			}
-			out.target = val
-		case "--repo":
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return out, err
-			}
-			ref, err := forge.ValidateRepoSlug(val)
-			if err != nil {
-				return out, err
-			}
-			out.repoSlug = val
-			out.repoRef = ref
-		case "--timeout":
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return out, err
-			}
-			d, err := time.ParseDuration(val)
-			if err != nil || d <= 0 {
-				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --timeout %q", val))
-			}
-			out.timeout = d
-		case "--interval":
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return out, err
-			}
-			d, err := time.ParseDuration(val)
-			if err != nil || d <= 0 {
-				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --interval %q", val))
-			}
-			out.interval = d
-		case "--sudo":
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			val, err := nextVal(name, &i, inline, hasInline)
-			if err != nil {
-				return out, err
-			}
-			if strings.TrimSpace(val) == "" {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
-			}
-			out.sudo = strings.TrimSpace(val)
-		case "--no-watch":
-			if hasInline {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --no-watch does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			out.noWatch = true
-		case "--require-checks":
-			if hasInline {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --require-checks does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			out.requireChecks = true
-		case "--allow-skipped":
-			if hasInline {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --allow-skipped does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			out.allowSkipped = true
-		case "--dry-run":
-			if hasInline {
-				return out, errcode.New(errcode.ErrInvalidUsage, "flag --dry-run does not accept a value")
-			}
-			if err := markOnce(name); err != nil {
-				return out, err
-			}
-			out.dryRun = true
 		default:
 			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for publish", raw))
 		}
@@ -208,6 +148,44 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		out.version = sv.Bare
 	}
 	return out, nil
+}
+
+func buildCommitWatchFn(
+	client forge.CommitChecksClient,
+	clock pr.Clock,
+	timeout, interval time.Duration,
+	allowSkipped, noWatch bool,
+) func(context.Context, string, bool) (release.CommitCIOutcome, error) {
+	if client == nil {
+		return nil
+	}
+	return func(c context.Context, commitSHA string, reqChecks bool) (release.CommitCIOutcome, error) {
+		wRes, wErr := pr.WatchCommitChecks(c, client, pr.CommitWatchOptions{
+			CommitSHA:     commitSHA,
+			Timeout:       timeout,
+			InitialDelay:  interval,
+			RequireChecks: reqChecks,
+			AllowSkipped:  allowSkipped,
+			NoWatch:       noWatch,
+			Clock:         clock,
+		})
+		if wErr != nil {
+			return release.CommitCIOutcome{}, wErr
+		}
+		detail := ""
+		if len(wRes.Failures) > 0 {
+			names := make([]string, 0, len(wRes.Failures))
+			for _, f := range wRes.Failures {
+				names = append(names, f.Name)
+			}
+			detail = strings.Join(names, ", ")
+		}
+		return release.CommitCIOutcome{
+			Status: string(wRes.Status),
+			Detail: detail,
+			Polls:  wRes.Polls,
+		}, nil
+	}
 }
 
 func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool) {
@@ -276,36 +254,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	}
 
 	commitsClient, hasForge := resolveCommitChecksClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
-	var watchFn func(context.Context, string, bool) (release.CommitCIOutcome, error)
-	if commitsClient != nil {
-		watchFn = func(c context.Context, commitSHA string, reqChecks bool) (release.CommitCIOutcome, error) {
-			wRes, wErr := pr.WatchCommitChecks(c, commitsClient, pr.CommitWatchOptions{
-				CommitSHA:     commitSHA,
-				Timeout:       parsed.timeout,
-				InitialDelay:  parsed.interval,
-				RequireChecks: reqChecks,
-				AllowSkipped:  parsed.allowSkipped,
-				NoWatch:       parsed.noWatch,
-				Clock:         clock,
-			})
-			if wErr != nil {
-				return release.CommitCIOutcome{}, wErr
-			}
-			detail := ""
-			if len(wRes.Failures) > 0 {
-				names := make([]string, 0, len(wRes.Failures))
-				for _, f := range wRes.Failures {
-					names = append(names, f.Name)
-				}
-				detail = strings.Join(names, ", ")
-			}
-			return release.CommitCIOutcome{
-				Status: string(wRes.Status),
-				Detail: detail,
-				Polls:  wRes.Polls,
-			}, nil
-		}
-	}
+	watchFn := buildCommitWatchFn(commitsClient, clock, parsed.timeout, parsed.interval, parsed.allowSkipped, parsed.noWatch)
 
 	bg := context.Background()
 
@@ -395,9 +344,13 @@ func runPublishSupport(
 	if parsed.version == "" {
 		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("mdf publish --target %s requires an explicit <ver> argument", supportTarget))
 	}
-	_, _, line, ok := release.ParseSupportBranch(supportTarget)
+	supMaj, supMin, line, ok := release.ParseSupportBranch(supportTarget)
 	if !ok {
 		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid support target %q", supportTarget))
+	}
+	sv, ok := release.ParseStrictSemVer(parsed.version)
+	if !ok || sv.Prerelease != "" || sv.Major != supMaj || sv.Minor != supMin {
+		return errcode.New(release.ErrReleaseInvalid, fmt.Sprintf("version %s does not belong to stable maintenance line %s", parsed.version, supportTarget))
 	}
 
 	// Resolve maintenance line commit M = refs/heads/support/<M.m>.
@@ -421,20 +374,35 @@ func runPublishSupport(
 		}
 	}
 
-	// Verify version belongs to support/<M.m> and strictly advances over reachable tags (and no forked/dropped tag).
-	if _, err := release.ResolveLastTag(release.ResolveLastTagOptions{
-		RepoDir:   repo.Root,
-		TargetRef: supportTarget,
-		Cutpoint:  mOID,
-		Version:   parsed.version,
-		Runner:    gitRunner,
-	}); err != nil {
+	// Pre-inspect target tag on exact M: idempotent retry returns already_published without rewriting,
+	// while lightweight / wrong-commit / wrong-body tags fail ERR_RELEASE_TAG_CONFLICT immediately.
+	insp, err := release.InspectRemoteAndLocalTag(
+		gitRunner, repo.Root, "origin", sv.Canonical, mOID,
+		release.DefaultTagMessage(sv.Bare), eff.Repo.MergeMode == "pr", parsed.dryRun,
+	)
+	if err != nil {
 		return err
 	}
 
-	// Explicitly verify M: CHANGELOG/release-notes + M^{tree} check.ModeFull + verify.CheckCache(Full: true) for support-<M.m>.
-	if err := verifySupportCommitM(repo, eff, supportTarget, line, mOID, gitRunner); err != nil {
-		return err
+	if !insp.AlreadyPublished {
+		// Verify version strictly advances over reachable tags (and no forked/dropped tag),
+		// skipping only when a matching local annotated tag on exact M is awaiting push/dry-run.
+		if !insp.LocalExists {
+			if _, err := release.ResolveLastTag(release.ResolveLastTagOptions{
+				RepoDir:   repo.Root,
+				TargetRef: supportTarget,
+				Cutpoint:  mOID,
+				Version:   parsed.version,
+				Runner:    gitRunner,
+			}); err != nil {
+				return err
+			}
+		}
+
+		// Explicitly verify M: CHANGELOG/release-notes + M^{tree} check.ModeFull + verify.CheckCache(Full: true) for support-<M.m>.
+		if err := verifySupportCommitM(repo, eff, supportTarget, line, mOID, gitRunner); err != nil {
+			return err
+		}
 	}
 
 	pubRes, err := release.Publish(bg, release.PublishOptions{
@@ -463,7 +431,7 @@ func runPublishSupport(
 // verifySupportCommitM verifies M^{tree} deterministically via check.ModeFull and verify.CheckCache(Full: true)
 // under the maintenance line slug `support-<M.m>`, ensuring M is fully verified before tagging.
 func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig, supportBranch, line, mOID string, gitRunner gitprobe.GitRunner) error {
-	mTree, err := loadCommitTreeView(gitRunner, repo.Root, mOID)
+	mTree, err := gitprobe.LoadCommitTree(gitRunner, repo.Root, mOID)
 	if err != nil {
 		return err
 	}
@@ -538,34 +506,4 @@ func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) has unverified modules for full verify (%s); run 'mdf verify --full' on %s before publishing", supportBranch, mOID, strings.Join(cc.MissingModules, ", "), supportBranch))
 	}
 	return nil
-}
-
-func loadCommitTreeView(gitRunner gitprobe.GitRunner, repoRoot, commitOID string) (gitprobe.TreeView, error) {
-	res, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "ls-tree", "-r", "-z", commitOID)
-	if err != nil {
-		return gitprobe.TreeView{}, err
-	}
-	if res.ExitCode != 0 {
-		return gitprobe.TreeView{}, errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-tree %s failed: %s", commitOID, strings.TrimSpace(string(res.Stderr))))
-	}
-	entries := make(map[string]gitprobe.TreeEntry)
-	for _, rec := range bytes.Split(res.Stdout, []byte{0}) {
-		if len(rec) == 0 {
-			continue
-		}
-		tab := bytes.IndexByte(rec, '\t')
-		if tab <= 0 {
-			continue
-		}
-		metaFields := strings.Fields(string(rec[:tab]))
-		if len(metaFields) < 3 {
-			continue
-		}
-		p := string(rec[tab+1:])
-		entries[p] = gitprobe.TreeEntry{
-			Mode: metaFields[0],
-			OID:  metaFields[2],
-		}
-	}
-	return gitprobe.NewTreeView(entries), nil
 }

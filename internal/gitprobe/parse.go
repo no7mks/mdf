@@ -438,6 +438,25 @@ func parseLsTree(r io.Reader) (map[string]TreeEntry, error) {
 	return entries, nil
 }
 
+// LoadCommitTree reads commitOID's full tree via read-only `git ls-tree -r -z` into a TreeView.
+func LoadCommitTree(r GitRunner, repoRoot, commitOID string) (TreeView, error) {
+	if r == nil {
+		r = ExecGitRunner{}
+	}
+	res, err := r.Run(repoRoot, nil, "--no-optional-locks", "ls-tree", "-r", "-z", commitOID)
+	if err != nil {
+		return TreeView{}, err
+	}
+	if res.ExitCode != 0 {
+		return TreeView{}, errcode.New(errcode.ErrInternal, fmt.Sprintf("git ls-tree %s failed: %s", commitOID, strings.TrimSpace(string(res.Stderr))))
+	}
+	entries, err := parseLsTree(bytes.NewReader(res.Stdout))
+	if err != nil {
+		return TreeView{}, err
+	}
+	return NewTreeView(entries), nil
+}
+
 func parseNulStrings(r io.Reader) ([]string, error) {
 	br := bufio.NewReaderSize(r, 32*1024)
 	var out []string

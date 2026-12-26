@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"regexp"
 	"sort"
 	"strings"
@@ -17,7 +18,6 @@ import (
 var (
 	refLinkRe = regexp.MustCompile(`\[(pr#\d+|mr!\d+)\]\((?:<)?(https?://[^)\s>]+)(?:>)?\)`)
 	slotRe    = regexp.MustCompile(`\{\{MDF_([A-Z0-9_]+)\}\}`)
-	markerRe  = regexp.MustCompile(`\{\{MDF_[A-Z0-9_]+\}\}`)
 	groupIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 )
 
@@ -203,43 +203,37 @@ func RenderConciseReleaseNotes(entries []ChangelogEntry, opts RenderNotesOptions
 
 // --- Strict JSON validation ---
 
-func decodeStrictObject(raw []byte, allowed map[string]bool, label string, problems *[]string) (map[string]json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		*problems = append(*problems, label+" 必须是对象")
-		return nil, false
-	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
-		*problems = append(*problems, fmt.Sprintf("%s JSON 语法错误: %v", label, err))
-		return nil, false
-	}
-	var extra []string
-	for k := range obj {
-		if !allowed[k] {
-			extra = append(extra, k)
-		}
-	}
-	if len(extra) > 0 {
-		sort.Strings(extra)
-		*problems = append(*problems, fmt.Sprintf("%s 含未知字段 %s", label, strings.Join(extra, ", ")))
-		return nil, false
-	}
-	return obj, true
+type rawMaterial struct {
+	Project       string         `json:"project"`
+	Audience      string         `json:"audience"`
+	Title         string         `json:"title"`
+	Subtitle      string         `json:"subtitle"`
+	Summary       string         `json:"summary"`
+	Groups        []rawGroup     `json:"groups"`
+	Prerequisites []notePrereq   `json:"prerequisites"`
+	Excluded      []noteExcluded `json:"excluded"`
+	Checklist     []noteCheck    `json:"checklist"`
+	Glossary      []noteTerm     `json:"glossary"`
 }
 
-func requireString(obj map[string]json.RawMessage, key, label string, problems *[]string) string {
-	raw, ok := obj[key]
-	if !ok {
-		*problems = append(*problems, label+" 必须是非空字符串")
-		return ""
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		*problems = append(*problems, label+" 必须是非空字符串")
-		return ""
-	}
-	s = strings.TrimSpace(s)
+type rawGroup struct {
+	ID    string    `json:"id"`
+	Label string    `json:"label"`
+	Cards []rawCard `json:"cards"`
+}
+
+type rawCard struct {
+	Title   string   `json:"title"`
+	Analogy string   `json:"analogy"`
+	Before  string   `json:"before"`
+	After   string   `json:"after"`
+	Tip     string   `json:"tip"`
+	Hot     *bool    `json:"hot"`
+	Entries []string `json:"entries"`
+}
+
+func checkNoteText(val, label string, problems *[]string) string {
+	s := strings.TrimSpace(val)
 	if s == "" {
 		*problems = append(*problems, label+" 必须是非空字符串")
 		return ""
@@ -252,92 +246,70 @@ func requireString(obj map[string]json.RawMessage, key, label string, problems *
 }
 
 func parseAndValidateMaterial(rawJSON []byte, entries []ChangelogEntry) (noteMaterial, error) {
-	var problems []string
-	if !json.Valid(rawJSON) {
-		return noteMaterial{}, errcode.New(ErrReleaseNotesInvalid, "release-notes.json 不是合法 JSON")
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return noteMaterial{}, errcode.New(ErrReleaseNotesInvalid, "release-notes.json 必须是合法 JSON 对象")
 	}
+	var raw rawMaterial
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return noteMaterial{}, errcode.New(ErrReleaseNotesInvalid, fmt.Sprintf("release-notes.json 校验失败: %v", err))
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return noteMaterial{}, errcode.New(ErrReleaseNotesInvalid, "release-notes.json 包含多余尾随内容")
+	}
+
+	var problems []string
+	byID := make(map[string]ChangelogEntry, len(entries))
 	for _, e := range entries {
 		if strings.Contains(e.Text, "{{MDF_") {
 			problems = append(problems, e.ID+" 含有模板槽")
 		}
-	}
-
-	materialKeys := map[string]bool{
-		"project": true, "audience": true, "title": true, "subtitle": true, "summary": true,
-		"groups": true, "prerequisites": true, "excluded": true, "checklist": true, "glossary": true,
-	}
-	groupKeys := map[string]bool{"id": true, "label": true, "cards": true}
-	cardKeys := map[string]bool{"title": true, "analogy": true, "before": true, "after": true, "tip": true, "hot": true, "entries": true}
-	prereqKeys := map[string]bool{"label": true, "detail": true}
-	excludedKeys := map[string]bool{"title": true, "reason": true}
-	checkKeys := map[string]bool{"title": true, "priority": true, "steps": true, "expect": true}
-	termKeys := map[string]bool{"term": true, "definition": true}
-
-	root, ok := decodeStrictObject(rawJSON, materialKeys, "release-notes.json", &problems)
-	if !ok {
-		return noteMaterial{}, errcode.New(ErrReleaseNotesInvalid, strings.Join(problems, "; "))
-	}
-
-	byID := make(map[string]ChangelogEntry, len(entries))
-	for _, e := range entries {
 		byID[e.ID] = e
 	}
-	used := make(map[string]bool, len(entries))
-	seenGroups := make(map[string]bool)
 
-	var mat noteMaterial
-	mat.Project = requireString(root, "project", "project", &problems)
-	mat.Audience = requireString(root, "audience", "audience", &problems)
-	mat.Title = requireString(root, "title", "title", &problems)
-	mat.Subtitle = requireString(root, "subtitle", "subtitle", &problems)
-	mat.Summary = requireString(root, "summary", "summary", &problems)
-
-	var rawGroups []json.RawMessage
-	if gRaw, exists := root["groups"]; !exists || json.Unmarshal(gRaw, &rawGroups) != nil || len(rawGroups) == 0 {
-		problems = append(problems, "groups 必须是非空列表")
+	mat := noteMaterial{
+		Project:  checkNoteText(raw.Project, "project", &problems),
+		Audience: checkNoteText(raw.Audience, "audience", &problems),
+		Title:    checkNoteText(raw.Title, "title", &problems),
+		Subtitle: checkNoteText(raw.Subtitle, "subtitle", &problems),
+		Summary:  checkNoteText(raw.Summary, "summary", &problems),
 	}
 
-	for gi, gRaw := range rawGroups {
+	if len(raw.Groups) == 0 {
+		problems = append(problems, "groups 必须是非空列表")
+	}
+	used := make(map[string]bool, len(entries))
+	seenGroups := make(map[string]bool, len(raw.Groups))
+	for gi, g := range raw.Groups {
 		gLabel := fmt.Sprintf("groups[%d]", gi+1)
-		gObj, gOK := decodeStrictObject(gRaw, groupKeys, gLabel, &problems)
-		if !gOK {
-			continue
-		}
-		gid := requireString(gObj, "id", gLabel+".id", &problems)
+		gid := checkNoteText(g.ID, gLabel+".id", &problems)
 		if gid != "" && !groupIDRe.MatchString(gid) {
 			problems = append(problems, gLabel+".id 必须是小写短横线")
 		}
 		if gid == "all" || gid == "hot" {
 			problems = append(problems, gLabel+".id 不能使用保留名 all 或 hot")
 		}
-		if gid != "" && seenGroups[gid] {
-			problems = append(problems, gLabel+".id 重复")
-		}
 		if gid != "" {
+			if seenGroups[gid] {
+				problems = append(problems, gLabel+".id 重复")
+			}
 			seenGroups[gid] = true
 		}
-		gTitle := requireString(gObj, "label", gLabel+".label", &problems)
-
-		var rawCards []json.RawMessage
-		if cRaw, exists := gObj["cards"]; !exists || json.Unmarshal(cRaw, &rawCards) != nil || len(rawCards) == 0 {
+		gTitle := checkNoteText(g.Label, gLabel+".label", &problems)
+		if len(g.Cards) == 0 {
 			problems = append(problems, gLabel+".cards 必须是非空列表")
 		}
-
-		cards := make([]noteCard, 0, len(rawCards))
-		for ci, cRaw := range rawCards {
+		cards := make([]noteCard, 0, len(g.Cards))
+		for ci, c := range g.Cards {
 			cLabel := fmt.Sprintf("%s.cards[%d]", gLabel, ci+1)
-			cObj, cOK := decodeStrictObject(cRaw, cardKeys, cLabel, &problems)
-			if !cOK {
-				continue
-			}
-
-			var refs []string
-			if eRaw, exists := cObj["entries"]; !exists || json.Unmarshal(eRaw, &refs) != nil || len(refs) == 0 {
+			if len(c.Entries) == 0 {
 				problems = append(problems, cLabel+".entries 必须是非空列表")
 			}
 			var picked []ChangelogEntry
 			allInfra := true
-			for _, ref := range refs {
+			for _, ref := range c.Entries {
 				ent, found := byID[ref]
 				if !found {
 					problems = append(problems, fmt.Sprintf("%s 引用了未知条目 %s", cLabel, ref))
@@ -354,18 +326,17 @@ func parseAndValidateMaterial(rawJSON []byte, entries []ChangelogEntry) (noteMat
 					allInfra = false
 				}
 			}
-
-			var hot bool
-			if hRaw, exists := cObj["hot"]; !exists || json.Unmarshal(hRaw, &hot) != nil {
+			hot := false
+			if c.Hot == nil {
 				problems = append(problems, cLabel+".hot 必须是布尔值")
+			} else {
+				hot = *c.Hot
 			}
-
-			title := requireString(cObj, "title", cLabel+".title", &problems)
-			analogy := requireString(cObj, "analogy", cLabel+".analogy", &problems)
-			before := requireString(cObj, "before", cLabel+".before", &problems)
-			after := requireString(cObj, "after", cLabel+".after", &problems)
-			tip := requireString(cObj, "tip", cLabel+".tip", &problems)
-
+			title := checkNoteText(c.Title, cLabel+".title", &problems)
+			analogy := checkNoteText(c.Analogy, cLabel+".analogy", &problems)
+			before := checkNoteText(c.Before, cLabel+".before", &problems)
+			after := checkNoteText(c.After, cLabel+".after", &problems)
+			tip := checkNoteText(c.Tip, cLabel+".tip", &problems)
 			searchParts := []string{title, analogy, before, after, tip}
 			for _, ent := range picked {
 				searchParts = append(searchParts, ent.Text)
@@ -373,19 +344,12 @@ func parseAndValidateMaterial(rawJSON []byte, entries []ChangelogEntry) (noteMat
 					searchParts = append(searchParts, r.Label)
 				}
 			}
-			search := strings.ToLower(strings.Join(strings.Fields(strings.Join(searchParts, " ")), " "))
 			cards = append(cards, noteCard{
-				Title:       title,
-				Analogy:     analogy,
-				Before:      before,
-				After:       after,
-				Tip:         tip,
-				HasBusiness: true,
-				Category:    gid,
-				Hot:         hot,
-				Infra:       len(picked) > 0 && allInfra,
-				Search:      search,
-				Entries:     picked,
+				Title: title, Analogy: analogy, Before: before, After: after, Tip: tip,
+				HasBusiness: true, Category: gid, Hot: hot,
+				Infra:   len(picked) > 0 && allInfra,
+				Search:  strings.ToLower(strings.Join(strings.Fields(strings.Join(searchParts, " ")), " ")),
+				Entries: picked,
 			})
 		}
 		mat.Groups = append(mat.Groups, noteGroup{ID: gid, Label: gTitle, Cards: cards})
@@ -401,87 +365,39 @@ func parseAndValidateMaterial(rawJSON []byte, entries []ChangelogEntry) (noteMat
 		problems = append(problems, "未覆盖条目 "+strings.Join(missing, ", "))
 	}
 
-	// Optional arrays
-	if raw, ok := root["prerequisites"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(raw, &list); err != nil {
-			problems = append(problems, "prerequisites 必须是列表")
-		} else {
-			for i, item := range list {
-				lbl := fmt.Sprintf("prerequisites[%d]", i+1)
-				obj, ok := decodeStrictObject(item, prereqKeys, lbl, &problems)
-				if !ok {
-					continue
-				}
-				mat.Prerequisites = append(mat.Prerequisites, notePrereq{
-					Label:  requireString(obj, "label", lbl+".label", &problems),
-					Detail: requireString(obj, "detail", lbl+".detail", &problems),
-				})
-			}
-		}
+	for i, p := range raw.Prerequisites {
+		lbl := fmt.Sprintf("prerequisites[%d]", i+1)
+		mat.Prerequisites = append(mat.Prerequisites, notePrereq{
+			Label:  checkNoteText(p.Label, lbl+".label", &problems),
+			Detail: checkNoteText(p.Detail, lbl+".detail", &problems),
+		})
 	}
-
-	if raw, ok := root["excluded"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(raw, &list); err != nil {
-			problems = append(problems, "excluded 必须是列表")
-		} else {
-			for i, item := range list {
-				lbl := fmt.Sprintf("excluded[%d]", i+1)
-				obj, ok := decodeStrictObject(item, excludedKeys, lbl, &problems)
-				if !ok {
-					continue
-				}
-				mat.Excluded = append(mat.Excluded, noteExcluded{
-					Title:  requireString(obj, "title", lbl+".title", &problems),
-					Reason: requireString(obj, "reason", lbl+".reason", &problems),
-				})
-			}
-		}
+	for i, x := range raw.Excluded {
+		lbl := fmt.Sprintf("excluded[%d]", i+1)
+		mat.Excluded = append(mat.Excluded, noteExcluded{
+			Title:  checkNoteText(x.Title, lbl+".title", &problems),
+			Reason: checkNoteText(x.Reason, lbl+".reason", &problems),
+		})
 	}
-
-	if raw, ok := root["checklist"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(raw, &list); err != nil {
-			problems = append(problems, "checklist 必须是列表")
-		} else {
-			for i, item := range list {
-				lbl := fmt.Sprintf("checklist[%d]", i+1)
-				obj, ok := decodeStrictObject(item, checkKeys, lbl, &problems)
-				if !ok {
-					continue
-				}
-				prio := requireString(obj, "priority", lbl+".priority", &problems)
-				if prio != "P0" && prio != "P1" && prio != "P2" {
-					problems = append(problems, lbl+".priority 必须是 P0、P1 或 P2")
-				}
-				mat.Checklist = append(mat.Checklist, noteCheck{
-					Title:    requireString(obj, "title", lbl+".title", &problems),
-					Priority: prio,
-					Steps:    requireString(obj, "steps", lbl+".steps", &problems),
-					Expect:   requireString(obj, "expect", lbl+".expect", &problems),
-				})
-			}
+	for i, c := range raw.Checklist {
+		lbl := fmt.Sprintf("checklist[%d]", i+1)
+		prio := checkNoteText(c.Priority, lbl+".priority", &problems)
+		if prio != "P0" && prio != "P1" && prio != "P2" {
+			problems = append(problems, lbl+".priority 必须是 P0、P1 或 P2")
 		}
+		mat.Checklist = append(mat.Checklist, noteCheck{
+			Title:    checkNoteText(c.Title, lbl+".title", &problems),
+			Priority: prio,
+			Steps:    checkNoteText(c.Steps, lbl+".steps", &problems),
+			Expect:   checkNoteText(c.Expect, lbl+".expect", &problems),
+		})
 	}
-
-	if raw, ok := root["glossary"]; ok {
-		var list []json.RawMessage
-		if err := json.Unmarshal(raw, &list); err != nil {
-			problems = append(problems, "glossary 必须是列表")
-		} else {
-			for i, item := range list {
-				lbl := fmt.Sprintf("glossary[%d]", i+1)
-				obj, ok := decodeStrictObject(item, termKeys, lbl, &problems)
-				if !ok {
-					continue
-				}
-				mat.Glossary = append(mat.Glossary, noteTerm{
-					Term:       requireString(obj, "term", lbl+".term", &problems),
-					Definition: requireString(obj, "definition", lbl+".definition", &problems),
-				})
-			}
-		}
+	for i, t := range raw.Glossary {
+		lbl := fmt.Sprintf("glossary[%d]", i+1)
+		mat.Glossary = append(mat.Glossary, noteTerm{
+			Term:       checkNoteText(t.Term, lbl+".term", &problems),
+			Definition: checkNoteText(t.Definition, lbl+".definition", &problems),
+		})
 	}
 
 	if len(problems) > 0 {
@@ -530,6 +446,47 @@ func templateExpand[T any](text, name string, rows []T, fill func(string, T) (st
 		parts = append(parts, rendered)
 	}
 	return text[:s] + strings.Join(parts, "\n") + text[e:], nil
+}
+
+func templateKeep(text, name string) (string, error) {
+	s, e, inner, err := templateSpan(text, name)
+	if err != nil {
+		return "", err
+	}
+	return text[:s] + inner + text[e:], nil
+}
+
+func templateOptionalNavSection[T any](text, nav, section, item string, rows []T, fill func(string, T) (string, error)) (string, error) {
+	if len(rows) == 0 {
+		var err error
+		if text, err = templateDrop(text, section); err != nil {
+			return "", err
+		}
+		return templateDrop(text, nav)
+	}
+	var err error
+	if text, err = templateKeep(text, nav); err != nil {
+		return "", err
+	}
+	if text, err = templateKeep(text, section); err != nil {
+		return "", err
+	}
+	return templateExpand(text, item, rows, fill)
+}
+
+func templateSectionOrEmpty[T any](text, item, empty string, rows []T, fill func(string, T) (string, error)) (string, error) {
+	if len(rows) == 0 {
+		var err error
+		if text, err = templateDrop(text, item); err != nil {
+			return "", err
+		}
+		return templateKeep(text, empty)
+	}
+	var err error
+	if text, err = templateDrop(text, empty); err != nil {
+		return "", err
+	}
+	return templateExpand(text, item, rows, fill)
 }
 
 func templatePut(text string, values map[string]string) (string, error) {
@@ -628,133 +585,36 @@ func renderMaterial(mat noteMaterial, entries []ChangelogEntry, opts RenderNotes
 		return "", err
 	}
 
-	// Optional prerequisites section
-	if len(mat.Prerequisites) == 0 {
-		page, err = templateDrop(page, "PREREQ_SECTION")
-		if err != nil {
-			return "", err
-		}
-		page, err = templateDrop(page, "PREREQ_NAV")
-		if err != nil {
-			return "", err
-		}
-	} else {
-		page, err = templateExpand(page, "PREREQ_NAV", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "PREREQ_SECTION", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "PREREQ", mat.Prerequisites, func(inner string, r notePrereq) (string, error) {
-			return templatePut(inner, map[string]string{
-				"PREREQ_LABEL":  esc(r.Label),
-				"PREREQ_DETAIL": esc(r.Detail),
-			})
-		})
-		if err != nil {
-			return "", err
-		}
+	if page, err = templateOptionalNavSection(page, "PREREQ_NAV", "PREREQ_SECTION", "PREREQ", mat.Prerequisites, func(inner string, r notePrereq) (string, error) {
+		return templatePut(inner, map[string]string{"PREREQ_LABEL": esc(r.Label), "PREREQ_DETAIL": esc(r.Detail)})
+	}); err != nil {
+		return "", err
+	}
+	if page, err = templateOptionalNavSection(page, "EXCLUDED_NAV", "EXCLUDED_SECTION", "EXCLUDED", mat.Excluded, func(inner string, r noteExcluded) (string, error) {
+		return templatePut(inner, map[string]string{"EXCLUDED_TITLE": esc(r.Title), "EXCLUDED_REASON": esc(r.Reason)})
+	}); err != nil {
+		return "", err
 	}
 
-	// Optional excluded section
-	if len(mat.Excluded) == 0 {
-		page, err = templateDrop(page, "EXCLUDED_SECTION")
-		if err != nil {
-			return "", err
-		}
-		page, err = templateDrop(page, "EXCLUDED_NAV")
-		if err != nil {
-			return "", err
-		}
-	} else {
-		page, err = templateExpand(page, "EXCLUDED_NAV", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "EXCLUDED_SECTION", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "EXCLUDED", mat.Excluded, func(inner string, r noteExcluded) (string, error) {
-			return templatePut(inner, map[string]string{
-				"EXCLUDED_TITLE":  esc(r.Title),
-				"EXCLUDED_REASON": esc(r.Reason),
-			})
+	prioClasses := map[string]string{"P0": "badge-danger", "P1": "badge-warn", "P2": "badge-neutral"}
+	checkIdx := 0
+	if page, err = templateSectionOrEmpty(page, "CHECK", "CHECK_EMPTY", mat.Checklist, func(inner string, c noteCheck) (string, error) {
+		checkIdx++
+		return templatePut(inner, map[string]string{
+			"CHECK_ID":             fmt.Sprintf("QA-%02d", checkIdx),
+			"CHECK_PRIORITY":       esc(c.Priority),
+			"CHECK_PRIORITY_CLASS": prioClasses[c.Priority],
+			"CHECK_TITLE":          esc(c.Title),
+			"CHECK_STEPS":          esc(c.Steps),
+			"CHECK_EXPECT":         esc(c.Expect),
 		})
-		if err != nil {
-			return "", err
-		}
+	}); err != nil {
+		return "", err
 	}
-
-	// Checklist (optional rows vs empty fallback)
-	if len(mat.Checklist) > 0 {
-		page, err = templateDrop(page, "CHECK_EMPTY")
-		if err != nil {
-			return "", err
-		}
-		type indexedCheck struct {
-			idx int
-			row noteCheck
-		}
-		rows := make([]indexedCheck, len(mat.Checklist))
-		for i, c := range mat.Checklist {
-			rows[i] = indexedCheck{idx: i + 1, row: c}
-		}
-		prioClasses := map[string]string{
-			"P0": "badge-danger",
-			"P1": "badge-warn",
-			"P2": "badge-neutral",
-		}
-		page, err = templateExpand(page, "CHECK", rows, func(inner string, ic indexedCheck) (string, error) {
-			return templatePut(inner, map[string]string{
-				"CHECK_ID":             fmt.Sprintf("QA-%02d", ic.idx),
-				"CHECK_PRIORITY":       esc(ic.row.Priority),
-				"CHECK_PRIORITY_CLASS": prioClasses[ic.row.Priority],
-				"CHECK_TITLE":          esc(ic.row.Title),
-				"CHECK_STEPS":          esc(ic.row.Steps),
-				"CHECK_EXPECT":         esc(ic.row.Expect),
-			})
-		})
-		if err != nil {
-			return "", err
-		}
-	} else {
-		page, err = templateDrop(page, "CHECK")
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "CHECK_EMPTY", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
-	}
-
-	// Glossary (optional rows vs empty fallback)
-	if len(mat.Glossary) > 0 {
-		page, err = templateDrop(page, "TERM_EMPTY")
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "TERM", mat.Glossary, func(inner string, t noteTerm) (string, error) {
-			return templatePut(inner, map[string]string{
-				"TERM":            esc(t.Term),
-				"TERM_DEFINITION": esc(t.Definition),
-			})
-		})
-		if err != nil {
-			return "", err
-		}
-	} else {
-		page, err = templateDrop(page, "TERM")
-		if err != nil {
-			return "", err
-		}
-		page, err = templateExpand(page, "TERM_EMPTY", []struct{}{{}}, func(inner string, _ struct{}) (string, error) { return inner, nil })
-		if err != nil {
-			return "", err
-		}
+	if page, err = templateSectionOrEmpty(page, "TERM", "TERM_EMPTY", mat.Glossary, func(inner string, t noteTerm) (string, error) {
+		return templatePut(inner, map[string]string{"TERM": esc(t.Term), "TERM_DEFINITION": esc(t.Definition)})
+	}); err != nil {
+		return "", err
 	}
 
 	pageTitle := strings.TrimSpace(mat.Project + " " + version + " 版本说明")
@@ -777,7 +637,7 @@ func renderMaterial(mat noteMaterial, entries []ChangelogEntry, opts RenderNotes
 		return "", err
 	}
 
-	if markerRe.MatchString(page) {
+	if slotRe.MatchString(page) {
 		return "", errcode.New(ErrReleaseNotesInvalid, "rendered release notes HTML contains residual template slots")
 	}
 	if !strings.HasSuffix(page, "\n") {
@@ -853,10 +713,10 @@ type auditedCard struct {
 	entries  [][2]string
 }
 
-// AuditRenderedHTML verifies zero external links/resources, strict card DOM structure,
+// AuditRenderedHTML verifies zero automatic external resources, strict card DOM structure,
 // interactive controls, and 100% verbatim CHANGELOG entry coverage.
 func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
-	if markerRe.MatchString(page) {
+	if slotRe.MatchString(page) {
 		return errcode.New(ErrReleaseNotesInvalid, "HTML audit failed: residual {{MDF_*}} marker")
 	}
 
@@ -871,9 +731,7 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 		styleBuf strings.Builder
 	)
 
-	i := 0
-	n := len(page)
-	for i < n {
+	for i := 0; i < len(page); {
 		lt := strings.IndexByte(page[i:], '<')
 		if lt < 0 {
 			if inPre {
@@ -885,27 +743,20 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 			preBuf.WriteString(page[i : i+lt])
 		}
 		i += lt
-
-		// Comment <!-- ... -->
 		if strings.HasPrefix(page[i:], "<!--") {
-			end := strings.Index(page[i+4:], "-->")
-			if end < 0 {
-				break
+			if end := strings.Index(page[i+4:], "-->"); end >= 0 {
+				i += 4 + end + 3
+				continue
 			}
-			i += 4 + end + 3
-			continue
+			break
 		}
-		// Doctype <! ... >
 		if strings.HasPrefix(page[i:], "<!") {
-			gt := strings.IndexByte(page[i:], '>')
-			if gt < 0 {
-				break
+			if gt := strings.IndexByte(page[i:], '>'); gt >= 0 {
+				i += gt + 1
+				continue
 			}
-			i += gt + 1
-			continue
+			break
 		}
-
-		// Find closing '>' respecting quotes inside tag attributes.
 		gt := findTagEnd(page, i+1)
 		if gt < 0 {
 			break
@@ -915,63 +766,65 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 		if rawTag == "" {
 			continue
 		}
-
-		// Closing tag
 		if rawTag[0] == '/' {
-			tag := strings.ToLower(strings.TrimSpace(rawTag[1:]))
-			if tag == "pre" && inPre {
-				if curCard != nil {
-					curCard.entries = append(curCard.entries, [2]string{curEntID, html.UnescapeString(preBuf.String())})
+			switch strings.ToLower(strings.TrimSpace(rawTag[1:])) {
+			case "pre":
+				if inPre {
+					if curCard != nil {
+						curCard.entries = append(curCard.entries, [2]string{curEntID, html.UnescapeString(preBuf.String())})
+					}
+					inPre = false
+					preBuf.Reset()
 				}
-				inPre = false
-				preBuf.Reset()
-			}
-			if tag == "article" && artDepth > 0 {
-				artDepth--
-				if artDepth == 0 {
-					curCard = nil
+			case "article":
+				if artDepth > 0 {
+					artDepth--
+					if artDepth == 0 {
+						curCard = nil
+					}
 				}
 			}
 			continue
 		}
 
 		tag, attrs := parseStartTag(rawTag)
-		classes := classSet(attrs["class"])
-
+		hasClass := func(want string) bool {
+			for _, f := range strings.Fields(attrs["class"]) {
+				if f == want {
+					return true
+				}
+			}
+			return false
+		}
 		switch tag {
 		case "link", "iframe", "object", "embed", "base":
 			problems = append(problems, "forbidden-tag:"+tag)
-		case "script":
-			if strings.TrimSpace(attrs["src"]) != "" {
+		case "script", "style":
+			if tag == "script" && strings.TrimSpace(attrs["src"]) != "" {
 				problems = append(problems, "external-script")
 			}
-			// Skip raw JS body until </script>
-			closeIdx := indexFold(page[i:], "</script>")
-			if closeIdx >= 0 {
-				i += closeIdx + len("</script>")
+			closer := "</" + tag + ">"
+			if closeIdx := strings.Index(strings.ToLower(page[i:]), closer); closeIdx >= 0 {
+				if tag == "style" {
+					styleBuf.WriteString(page[i : i+closeIdx])
+				}
+				i += closeIdx + len(closer)
 			}
-			continue
-		case "style":
-			closeIdx := indexFold(page[i:], "</style>")
-			if closeIdx >= 0 {
-				styleBuf.WriteString(page[i : i+closeIdx])
-				i += closeIdx + len("</style>")
-			}
-			continue
 		case "img", "audio", "video", "source":
 			if strings.TrimSpace(attrs["src"]) != "" {
 				problems = append(problems, "external-"+tag)
 			}
 		case "a":
 			href := strings.TrimSpace(attrs["href"])
-			if href != "" && !strings.HasPrefix(href, "https://") && !strings.HasPrefix(href, "http://") && !strings.HasPrefix(href, "#") {
+			isHTTP := strings.HasPrefix(href, "https://") || strings.HasPrefix(href, "http://")
+			if href != "" && !isHTTP && !strings.HasPrefix(href, "#") {
 				problems = append(problems, "local-link")
 			}
-			if (strings.HasPrefix(href, "https://") || strings.HasPrefix(href, "http://")) && !classes["ref"] {
+			if isHTTP && !hasClass("ref") {
 				problems = append(problems, "bare-link")
 			}
 		case "article":
-			if classes["card-item"] {
+			if hasClass("card-item") {
 				artDepth++
 				curCard = &auditedCard{
 					category: attrs["data-category"],
@@ -984,7 +837,7 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 				artDepth++
 			}
 		case "details":
-			if curCard != nil && classes["tech-drawer"] {
+			if curCard != nil && hasClass("tech-drawer") {
 				curCard.drawers++
 			}
 		case "li":
@@ -992,15 +845,14 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 				curEntID = v
 			}
 		case "pre":
-			if classes["entry-text"] {
+			if hasClass("entry-text") {
 				inPre = true
 				preBuf.Reset()
 			}
 		}
 	}
 
-	css := strings.ToLower(styleBuf.String())
-	if strings.Contains(css, "@import") || strings.Contains(css, "url(") {
+	if css := strings.ToLower(styleBuf.String()); strings.Contains(css, "@import") || strings.Contains(css, "url(") {
 		problems = append(problems, "style-import")
 	}
 
@@ -1027,15 +879,9 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 	}
 	sort.Strings(wantIDs)
 	sort.Strings(gotIDs)
-	if len(wantIDs) != len(gotIDs) {
+	if len(wantIDs) != len(gotIDs) || strings.Join(wantIDs, "\x00") != strings.Join(gotIDs, "\x00") {
 		problems = append(problems, "coverage")
 	} else {
-		for idx := range wantIDs {
-			if wantIDs[idx] != gotIDs[idx] {
-				problems = append(problems, "coverage")
-				break
-			}
-		}
 		for _, f := range found {
 			if want, ok := byID[f[0]]; !ok || f[1] != want {
 				problems = append(problems, "entry-text")
@@ -1045,26 +891,14 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 	}
 
 	for _, marker := range []string{
-		`id="search"`,
-		`id="hide-infra"`,
-		`id="toggle-tech"`,
-		`id="empty"`,
-		`id="checklist"`,
-		`id="glossary"`,
-		`data-filter="all"`,
-		`data-filter="hot"`,
-		`id="btn-theme"`,
-		`id="btn-export-md"`,
-		`id="btn-reset-qa"`,
-		`id="qa-progress"`,
+		`id="search"`, `id="hide-infra"`, `id="toggle-tech"`, `id="empty"`,
+		`id="checklist"`, `id="glossary"`, `data-filter="all"`, `data-filter="hot"`,
+		`id="btn-theme"`, `id="btn-export-md"`, `id="btn-reset-qa"`, `id="qa-progress"`,
+		fmt.Sprintf("覆盖全部 %d 条原版更新", len(entries)),
 	} {
 		if !strings.Contains(page, marker) {
 			problems = append(problems, "missing-control:"+marker)
 		}
-	}
-	footerWant := fmt.Sprintf("覆盖全部 %d 条原版更新", len(entries))
-	if !strings.Contains(page, footerWant) {
-		problems = append(problems, "footer")
 	}
 
 	if len(problems) > 0 {
@@ -1076,18 +910,13 @@ func AuditRenderedHTML(page string, entries []ChangelogEntry) error {
 func findTagEnd(s string, start int) int {
 	var quote byte
 	for i := start; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
+		if c := s[i]; quote != 0 {
 			if c == quote {
 				quote = 0
 			}
-			continue
-		}
-		if c == '"' || c == '\'' {
+		} else if c == '"' || c == '\'' {
 			quote = c
-			continue
-		}
-		if c == '>' {
+		} else if c == '>' {
 			return i
 		}
 	}
@@ -1096,40 +925,32 @@ func findTagEnd(s string, start int) int {
 
 func parseStartTag(raw string) (string, map[string]string) {
 	raw = strings.TrimSuffix(strings.TrimSpace(raw), "/")
+	skipSpace := func(i int) int {
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+			i++
+		}
+		return i
+	}
 	i := 0
-	for i < len(raw) && !isSpaceByte(raw[i]) {
+	for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
 		i++
 	}
 	tag := strings.ToLower(raw[:i])
 	attrs := make(map[string]string)
-	for i < len(raw) {
-		for i < len(raw) && isSpaceByte(raw[i]) {
-			i++
-		}
-		if i >= len(raw) {
-			break
-		}
+	for i = skipSpace(i); i < len(raw); i = skipSpace(i) {
 		kStart := i
-		for i < len(raw) && !isSpaceByte(raw[i]) && raw[i] != '=' {
+		for i < len(raw) && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
 			i++
 		}
 		key := strings.ToLower(raw[kStart:i])
-		for i < len(raw) && isSpaceByte(raw[i]) {
-			i++
-		}
-		if i >= len(raw) || raw[i] != '=' {
+		if i = skipSpace(i); i >= len(raw) || raw[i] != '=' {
 			attrs[key] = ""
 			continue
 		}
-		i++ // skip '='
-		for i < len(raw) && isSpaceByte(raw[i]) {
-			i++
-		}
-		if i >= len(raw) {
+		if i = skipSpace(i + 1); i >= len(raw) {
 			attrs[key] = ""
 			break
 		}
-		var val string
 		if raw[i] == '"' || raw[i] == '\'' {
 			q := raw[i]
 			i++
@@ -1137,34 +958,17 @@ func parseStartTag(raw string) (string, map[string]string) {
 			for i < len(raw) && raw[i] != q {
 				i++
 			}
-			val = html.UnescapeString(raw[vStart:i])
+			attrs[key] = html.UnescapeString(raw[vStart:i])
 			if i < len(raw) {
 				i++
 			}
 		} else {
 			vStart := i
-			for i < len(raw) && !isSpaceByte(raw[i]) {
+			for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
 				i++
 			}
-			val = html.UnescapeString(raw[vStart:i])
+			attrs[key] = html.UnescapeString(raw[vStart:i])
 		}
-		attrs[key] = val
 	}
 	return tag, attrs
-}
-
-func isSpaceByte(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
-func classSet(classAttr string) map[string]bool {
-	out := make(map[string]bool)
-	for _, f := range strings.Fields(classAttr) {
-		out[f] = true
-	}
-	return out
-}
-
-func indexFold(s, substr string) int {
-	return strings.Index(strings.ToLower(s), strings.ToLower(substr))
 }

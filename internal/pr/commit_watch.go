@@ -47,84 +47,28 @@ func WatchCommitChecks(ctx context.Context, client forge.CommitChecksClient, opt
 		return CommitWatchResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid commit SHA %q (expected 40-char lowercase hex)", opts.CommitSHA))
 	}
 
-	clock := opts.Clock
-	if clock == nil {
-		clock = RealClock{}
-	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	initialDelay := opts.InitialDelay
-	if initialDelay <= 0 {
-		initialDelay = DefaultInterval
-	}
-	maxDelay := MaxBackoff
-	if initialDelay > maxDelay {
-		maxDelay = initialDelay
-	}
-
-	deadline := clock.Now().Add(timeout)
-	pollDelay := initialDelay
-	retryDelay := initialDelay
-	transientFailures := 0
+	bt := newBackoffTracker(opts.Clock, opts.Timeout, opts.InitialDelay)
+	pollDelay := bt.initialDelay
 	polls := 0
-
-	sleepCapped := func(d *time.Duration) (timedOut bool, err error) {
-		now := clock.Now()
-		if !now.Before(deadline) {
-			return true, nil
-		}
-		wait := *d
-		if rem := deadline.Sub(now); wait > rem {
-			wait = rem
-		}
-		if err := clock.Sleep(ctx, wait); err != nil {
-			return false, err
-		}
-		next := *d * 2
-		if next > maxDelay {
-			next = maxDelay
-		}
-		*d = next
-		return false, nil
-	}
 
 	for {
 		summary, err := client.FetchCommitChecks(ctx, opts.CommitSHA)
 		if err != nil {
-			if ctx.Err() != nil || opts.NoWatch || !forge.IsTransient(err) {
-				return CommitWatchResult{}, err
+			retry, retErr := bt.handleTransient(ctx, err, !opts.NoWatch)
+			if retry {
+				continue
 			}
-			transientFailures++
-			if transientFailures >= 3 {
-				return CommitWatchResult{}, err
-			}
-			timedOut, sleepErr := sleepCapped(&retryDelay)
-			if sleepErr != nil {
-				return CommitWatchResult{}, sleepErr
-			}
-			if timedOut {
-				return CommitWatchResult{}, err
-			}
-			continue
+			return CommitWatchResult{}, retErr
 		}
-		transientFailures = 0
-		retryDelay = initialDelay
+		bt.resetTransient()
 		polls++
 
 		if summary.HeadSHA != opts.CommitSHA {
 			return CommitWatchResult{}, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("commit checks response head_sha %q does not match expected %q", summary.HeadSHA, opts.CommitSHA))
 		}
 
-		checks := make([]forge.CheckItem, 0, len(summary.Checks))
-		for _, c := range summary.Checks {
-			if c.HeadSHA == opts.CommitSHA {
-				checks = append(checks, c)
-			}
-		}
-
-		remSec := remainingSeconds(deadline, clock.Now())
+		checks := filterCurrentHeadChecks(summary.Checks, opts.CommitSHA)
+		remSec := bt.remainingSec()
 		failures := collectFailures(checks, opts.AllowSkipped)
 		if len(failures) > 0 {
 			return CommitWatchResult{
@@ -147,7 +91,7 @@ func WatchCommitChecks(ctx context.Context, client forge.CommitChecksClient, opt
 					RemainingTimeoutSec: remSec,
 				}, nil
 			}
-			timedOut, sleepErr := sleepCapped(&pollDelay)
+			timedOut, sleepErr := bt.sleepCapped(ctx, &pollDelay)
 			if sleepErr != nil {
 				return CommitWatchResult{}, sleepErr
 			}

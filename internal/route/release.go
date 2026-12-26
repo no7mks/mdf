@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/no7mks/mdf/internal/changelog"
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -132,48 +132,76 @@ func evaluateRelease(
 	}
 
 	// Pre-Publish W gates: Full verify + incremental CR (C..W) + Fact.
-	vGate, err := evalVerifyGateWithFull(in, verify.CandidateWorktree, routeState, true)
-	if err != nil {
+	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, false, &plan); err != nil {
 		return Plan{}, err
-	}
-	plan.Verify = vGate
-
-	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, review.CandidateWorktree, routeState)
-	if err != nil {
-		return Plan{}, err
-	}
-	plan.CodeReview = crGate
-	plan.Warnings = append(plan.Warnings, crWarns...)
-
-	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, fact.CandidateWorktree, routeState)
-	if err != nil {
-		return Plan{}, err
-	}
-	plan.Fact = faGate
-	plan.Warnings = append(plan.Warnings, faWarns...)
-
-	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || !plan.Fact.Status.IsSatisfied() {
-		if plan.Check.Status == "" {
-			plan.Check = DomainGate{Status: GatePending, Candidate: "worktree", Reason: "deferred_until_gates_pass"}
-		}
-		switch {
-		case !plan.Verify.Status.IsSatisfied():
-			plan.NextStage = StageVerify
-			plan.NextAction = "run_verify_full"
-		case !plan.CodeReview.Status.IsSatisfied():
-			plan.NextStage = StageCodeReview
-			plan.NextAction = "run_code_review"
-			plan.DispatchHint = crHint
-		default:
-			plan.NextStage = StageFact
-			plan.NextAction = "run_fact_audit"
-			plan.DispatchHint = faHint
-		}
+	} else if blocked {
 		return applyUntil(plan, in.Until), nil
 	}
 
 	// All W gates passed -> evaluate Candidate H + full check -> StagePublish!
 	return evaluateReleaseHeadGates(ctx, in, slug, loader, routeState, meta, plan)
+}
+
+func evalReleaseTripleGates(
+	ctx context.Context,
+	in Input,
+	slug string,
+	loader *fact.BlobLoader,
+	routeState RouteState,
+	isHead bool,
+	plan *Plan,
+) (blocked bool, err error) {
+	vCand, crCand, faCand, candName := verify.CandidateWorktree, review.CandidateWorktree, fact.CandidateWorktree, "worktree"
+	vAct, crAct, faAct := "run_verify_full", "run_code_review", "run_fact_audit"
+	if isHead {
+		vCand, crCand, faCand, candName = verify.CandidateHead, review.CandidateHead, fact.CandidateHead, "head"
+		vAct, crAct, faAct = "reconcile_head_verify", "reconcile_head_code_review", "reconcile_head_fact"
+	}
+
+	vGate, err := evalVerifyGateWithFull(in, vCand, routeState, true)
+	if err != nil {
+		return false, err
+	}
+	plan.Verify = vGate
+
+	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, crCand, routeState)
+	if err != nil {
+		return false, err
+	}
+	plan.CodeReview = crGate
+	plan.Warnings = append(plan.Warnings, crWarns...)
+
+	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, faCand, routeState)
+	if err != nil {
+		return false, err
+	}
+	plan.Fact = faGate
+	plan.Warnings = append(plan.Warnings, faWarns...)
+
+	if plan.Verify.Status.IsSatisfied() && plan.CodeReview.Status.IsSatisfied() && plan.Fact.Status.IsSatisfied() {
+		return false, nil
+	}
+	if plan.Check.Status == "" {
+		plan.Check = DomainGate{Status: GatePending, Candidate: candName, Reason: "deferred_until_gates_pass"}
+	}
+	var hint *dispatch.Hint
+	switch {
+	case !plan.Verify.Status.IsSatisfied():
+		plan.NextStage, plan.NextAction = StageVerify, vAct
+	case !plan.CodeReview.Status.IsSatisfied():
+		plan.NextStage, plan.NextAction, hint = StageCodeReview, crAct, crHint
+	default:
+		plan.NextStage, plan.NextAction, hint = StageFact, faAct, faHint
+	}
+	plan.DispatchHint = hint
+	if isHead {
+		plan.BlockReason = "head_gate_unclosed"
+		if !in.Projection.HeadMatchesWorktree && len(in.Projection.WorktreeDivergedPath) > 0 {
+			plan.RelevantWHDiverged = append([]string(nil), in.Projection.WorktreeDivergedPath...)
+			plan.NextAction = "commit_verified_changes"
+		}
+	}
+	return true, nil
 }
 
 func evaluateReleaseHeadGates(
@@ -222,50 +250,9 @@ func evaluateReleaseHeadGates(
 		plan.Check = DomainGate{Status: GateBlocked, Candidate: "head", Reason: "pin_mismatch"}
 	}
 
-	vGate, err := evalVerifyGateWithFull(in, verify.CandidateHead, routeState, true)
-	if err != nil {
+	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, true, &plan); err != nil {
 		return Plan{}, err
-	}
-	plan.Verify = vGate
-
-	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, review.CandidateHead, routeState)
-	if err != nil {
-		return Plan{}, err
-	}
-	plan.CodeReview = crGate
-	plan.Warnings = append(plan.Warnings, crWarns...)
-
-	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, fact.CandidateHead, routeState)
-	if err != nil {
-		return Plan{}, err
-	}
-	plan.Fact = faGate
-	plan.Warnings = append(plan.Warnings, faWarns...)
-
-	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || !plan.Fact.Status.IsSatisfied() {
-		if !in.Projection.HeadMatchesWorktree && len(in.Projection.WorktreeDivergedPath) > 0 {
-			plan.RelevantWHDiverged = append([]string(nil), in.Projection.WorktreeDivergedPath...)
-		}
-		plan.BlockReason = "head_gate_unclosed"
-		if plan.Check.Status == "" {
-			plan.Check = DomainGate{Status: GatePending, Candidate: "head", Reason: "deferred_until_gates_pass"}
-		}
-		switch {
-		case !plan.Verify.Status.IsSatisfied():
-			plan.NextStage = StageVerify
-			plan.NextAction = "reconcile_head_verify"
-		case !plan.CodeReview.Status.IsSatisfied():
-			plan.NextStage = StageCodeReview
-			plan.NextAction = "reconcile_head_code_review"
-			plan.DispatchHint = crHint
-		default:
-			plan.NextStage = StageFact
-			plan.NextAction = "reconcile_head_fact"
-			plan.DispatchHint = faHint
-		}
-		if len(plan.RelevantWHDiverged) > 0 {
-			plan.NextAction = "commit_verified_changes"
-		}
+	} else if blocked {
 		return applyUntil(plan, in.Until), nil
 	}
 
@@ -362,29 +349,8 @@ func isReleaseConsolidated(tree gitprobe.TreeView, bareVer string, readBlob func
 	if err != nil {
 		return false, "release_consolidate_required"
 	}
-	doc, diags := changelog.Parse(clBytes)
-	if len(diags) > 0 {
-		return false, "release_consolidate_required"
-	}
-	var sec *changelog.Section
-	for i := range doc.Sections {
-		if !doc.Sections[i].Unreleased && doc.Sections[i].NormVersion == bareVer {
-			cp := doc.Sections[i]
-			sec = &cp
-			break
-		}
-	}
-	if sec == nil {
-		return false, "release_consolidate_required"
-	}
-	hasItems := len(sec.DirectItems) > 0
-	for _, sub := range sec.Subsections {
-		if len(sub.Items) > 0 {
-			hasItems = true
-			break
-		}
-	}
-	if !hasItems {
+	_, sec, _, err := release.ParseChangelogSection(clBytes, bareVer, release.ErrReleaseInvalid)
+	if err != nil || sec == nil || !release.SectionHasItems(*sec) {
 		return false, "release_consolidate_required"
 	}
 

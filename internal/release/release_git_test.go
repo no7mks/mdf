@@ -700,3 +700,230 @@ func TestReconcileUnreleasedManualPolishAndDryRunCheck(t *testing.T) {
 		t.Fatalf("CheckOnly valid = %+v err=%v", chkValid, err)
 	}
 }
+
+func TestReconcileB1SameFileCompleteRevertNoFFMergeAndPartialRevert(t *testing.T) {
+	t.Parallel()
+	repo, _ := initRelRepoWithBare(t)
+	runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
+
+	// Commit A: modifies app.go (retained).
+	writeRelFile(t, repo, "app.go", "package main\nfunc v() int { return 1 }\nfunc a() int { return 1 }\n")
+	runGitRel(t, repo, "add", "app.go")
+	runGitRel(t, repo, "commit", "-m", "feat: add a")
+
+	// Commit B on side branch: modifies shared app.go AND adds temp.go, merged via --no-ff, then completely reverted!
+	runGitRel(t, repo, "checkout", "-b", "b-revert")
+	writeRelFile(t, repo, "app.go", "package main\nfunc v() int { return 1 }\nfunc a() int { return 1 }\nfunc b() int { return 2 }\n")
+	writeRelFile(t, repo, "temp.go", "package main\nfunc temp() {}\n")
+	runGitRel(t, repo, "add", ".")
+	runGitRel(t, repo, "commit", "-m", "feat: temp b")
+	bSHA := runGitRel(t, repo, "rev-parse", "HEAD")
+
+	runGitRel(t, repo, "checkout", "v4")
+	runGitRel(t, repo, "merge", "--no-ff", "b-revert", "-m", "Merge branch 'b-revert' into v4")
+	runGitRel(t, repo, "revert", "--no-edit", bSHA)
+
+	// Commit C: adds two functions in shared app.go, then partially reverted (only drop removed, keep stays).
+	writeRelFile(t, repo, "app.go", "package main\nfunc v() int { return 1 }\nfunc a() int { return 1 }\nfunc keep() {}\nfunc drop() {}\n")
+	runGitRel(t, repo, "add", "app.go")
+	runGitRel(t, repo, "commit", "-m", "feat: add keep and drop in app")
+	cSHA := runGitRel(t, repo, "rev-parse", "HEAD")
+	writeRelFile(t, repo, "app.go", "package main\nfunc v() int { return 1 }\nfunc a() int { return 1 }\nfunc keep() {}\n")
+	runGitRel(t, repo, "add", "app.go")
+	runGitRel(t, repo, "commit", "-m", "Revert \"feat: add keep and drop in app\"\n\nThis reverts commit "+cSHA)
+
+	runGitRel(t, repo, "checkout", "-b", "release/v1.1.0")
+	repoInfo, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Reconcile(ReconcileOptions{
+		RepoRoot: repo, CommonDir: repoInfo.CommonDir, Branch: "release/v1.1.0",
+		TargetRef: "v4", Slug: "release-v1.1.0", Version: "1.1.0", Date: "2026-12-26",
+	})
+	if err != nil {
+		t.Fatalf("Reconcile B1 failed: %v", err)
+	}
+	if len(res.ExcludedReverts) != 1 || res.ExcludedReverts[0] != bSHA[:8] {
+		t.Fatalf("ExcludedReverts = %v, want [%s]", res.ExcludedReverts, bSHA[:8])
+	}
+	clBytes, err := os.ReadFile(filepath.Join(repo, "CHANGELOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := string(clBytes)
+	if !strings.Contains(cl, "- add a") {
+		t.Fatalf("CHANGELOG missing retained commit A:\n%s", cl)
+	}
+	if !strings.Contains(cl, "- add keep and drop in app") {
+		t.Fatalf("CHANGELOG missing same-file partial revert commit C:\n%s", cl)
+	}
+	if strings.Contains(cl, "temp b") {
+		t.Fatalf("CHANGELOG leaked completely reverted commit B:\n%s", cl)
+	}
+	if strings.Contains(cl, "Merge branch") {
+		t.Fatalf("CHANGELOG leaked Merge branch noise:\n%s", cl)
+	}
+}
+
+func TestReconcileB2MixedCodeAndChangelogStabilization(t *testing.T) {
+	t.Parallel()
+	repo, _ := initRelRepoWithBare(t)
+	runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
+
+	writeRelFile(t, repo, "app/f1.txt", "f1\n")
+	runGitRel(t, repo, "add", ".")
+	runGitRel(t, repo, "commit", "-m", "feat: add f1")
+
+	runGitRel(t, repo, "checkout", "-b", "release/v1.1.0")
+	repoInfo, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First consolidate + commit polished CHANGELOG.md.
+	if _, err := Reconcile(ReconcileOptions{
+		RepoRoot: repo, CommonDir: repoInfo.CommonDir, Branch: "release/v1.1.0",
+		TargetRef: "v4", Slug: "release-v1.1.0", Version: "1.1.0", Date: "2026-12-26",
+	}); err != nil {
+		t.Fatalf("first Reconcile failed: %v", err)
+	}
+	writeRelFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.1.0] - 2026-12-26\n\n### Added\n\n- Polished f1 feature\n")
+	runGitRel(t, repo, "add", "CHANGELOG.md")
+	runGitRel(t, repo, "commit", "-m", "chore(release): consolidate v1.1.0")
+
+	// Stabilization commit touching BOTH business file AND CHANGELOG.md.
+	writeRelFile(t, repo, "app/stab.txt", "stabilization\n")
+	writeRelFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.1.0] - 2026-12-26\n\n### Added\n\n- Polished f1 feature (verified)\n")
+	runGitRel(t, repo, "add", ".")
+	runGitRel(t, repo, "commit", "-m", "fix: stabilization touching code and changelog")
+
+	// Second consolidate MUST preserve polished manual entry, NOT resurrect raw "add f1", AND append stabilization fix!
+	res2, err := Reconcile(ReconcileOptions{
+		RepoRoot: repo, CommonDir: repoInfo.CommonDir, Branch: "release/v1.1.0",
+		TargetRef: "v4", Slug: "release-v1.1.0", Version: "1.1.0", Date: "2026-12-26",
+	})
+	if err != nil {
+		t.Fatalf("second Reconcile failed: %v", err)
+	}
+	if !res2.Written || res2.Noop {
+		t.Fatalf("second Reconcile = %+v, want Written=true Noop=false", res2)
+	}
+	clBytes, err := os.ReadFile(filepath.Join(repo, "CHANGELOG.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := string(clBytes)
+	if !strings.Contains(cl, "- Polished f1 feature (verified)") {
+		t.Fatalf("CHANGELOG lost manual wording:\n%s", cl)
+	}
+	if strings.Contains(cl, "- add f1") {
+		t.Fatalf("CHANGELOG resurrected raw pre-polish entry:\n%s", cl)
+	}
+	if !strings.Contains(cl, "- stabilization touching code and changelog") {
+		t.Fatalf("CHANGELOG missed mixed code+changelog stabilization commit:\n%s", cl)
+	}
+
+	// Third consolidate is idempotent noop.
+	res3, err := Reconcile(ReconcileOptions{
+		RepoRoot: repo, CommonDir: repoInfo.CommonDir, Branch: "release/v1.1.0",
+		TargetRef: "v4", Slug: "release-v1.1.0", Version: "1.1.0", Date: "2026-12-26",
+	})
+	if err != nil || res3.Written || !res3.Noop {
+		t.Fatalf("third Reconcile = %+v err=%v, want Written=false Noop=true", res3, err)
+	}
+}
+
+func TestSection5DominanceTargetArtifactsAndUnreachableOrigin(t *testing.T) {
+	t.Parallel()
+	t.Run("multi-tag merge-base dominance and multi-inC dominance", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := initRelRepoWithBare(t)
+		runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
+
+		// Advance trunk with v1.1.0 merged via --no-ff (so B(v1.0.0) < B(v1.1.0) and R1 < R2 inC).
+		writeRelFile(t, repo, "f1.go", "package main\n")
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "feat: f1")
+		c1 := runGitRel(t, repo, "rev-parse", "HEAD")
+		runGitRel(t, repo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0", c1)
+
+		// Add another release commit on side branch merged via --no-ff so both v1.1.0 and v1.2.0 are inC.
+		runGitRel(t, repo, "checkout", "-b", "release/v1.2.0", c1)
+		writeRelFile(t, repo, "f2.go", "package main\n")
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "feat: f2")
+		r12 := runGitRel(t, repo, "rev-parse", "HEAD")
+		runGitRel(t, repo, "tag", "-a", "v1.2.0", "-m", "Release v1.2.0", r12)
+		runGitRel(t, repo, "checkout", "v4")
+		runGitRel(t, repo, "merge", "--no-ff", "release/v1.2.0", "-m", "Merge release/v1.2.0")
+		writeRelFile(t, repo, "f3.go", "package main\n")
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "feat: f3")
+		head := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		res, err := ResolveLastTag(ResolveLastTagOptions{RepoDir: repo, TargetRef: "v4", Cutpoint: head, Version: "1.3.0"})
+		if err != nil || res.LastTag != "v1.2.0" || res.LastTagOID != r12 {
+			t.Fatalf("dominance ResolveLastTag = %+v err=%v, want v1.2.0 at %s", res, err, r12)
+		}
+	})
+
+	t.Run("ValidateTargetCommitArtifacts with release-notes.json variants", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := initRelRepoWithBare(t)
+		writeRelFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.0] - 2026-12-26\n\n### Added\n\n- Feature one\n")
+		// 1) Invalid release-notes.json -> ErrDeliveryBlocked
+		writeRelFile(t, repo, "changes/1.0.0/release-notes.json", `{"project":"P","unknown":1}`)
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "chore: bad json")
+		testutil.AssertErrCode(t, ValidateTargetCommitArtifacts(nil, repo, runGitRel(t, repo, "rev-parse", "HEAD"), "1.0.0"), errcode.ErrDeliveryBlocked)
+
+		// 2) Valid release-notes.json but missing HTML -> ErrDeliveryBlocked
+		validJSON := `{"project":"P","audience":"Dev","title":"T","subtitle":"S","summary":"Sum","groups":[{"id":"core","label":"Core","cards":[{"title":"C","analogy":"a","before":"b","after":"c","tip":"t","hot":true,"entries":["Added#1"]}]}]}`
+		writeRelFile(t, repo, "changes/1.0.0/release-notes.json", validJSON)
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "chore: missing html")
+		testutil.AssertErrCode(t, ValidateTargetCommitArtifacts(nil, repo, runGitRel(t, repo, "rev-parse", "HEAD"), "1.0.0"), errcode.ErrDeliveryBlocked)
+
+		// 3) Tampered HTML -> ErrDeliveryBlocked
+		writeRelFile(t, repo, "changes/1.0.0/release-notes-1.0.0.html", "<html><body>tampered</body></html>")
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "chore: tampered html")
+		testutil.AssertErrCode(t, ValidateTargetCommitArtifacts(nil, repo, runGitRel(t, repo, "rev-parse", "HEAD"), "1.0.0"), errcode.ErrDeliveryBlocked)
+
+		// 4) Valid rendered HTML -> nil!
+		entries := []ChangelogEntry{{ID: "Added#1", Category: "Added", Text: "Feature one"}}
+		htmlPage, err := RenderReleaseNotes([]byte(validJSON), entries, RenderNotesOptions{Version: "v1.0.0", Date: "2026-12-26"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeRelFile(t, repo, "changes/1.0.0/release-notes-1.0.0.html", htmlPage)
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "chore: valid html")
+		if err := ValidateTargetCommitArtifacts(nil, repo, runGitRel(t, repo, "rev-parse", "HEAD"), "1.0.0"); err != nil {
+			t.Fatalf("valid target artifacts failed: %v", err)
+		}
+	})
+
+	t.Run("configured but unreachable origin warns instead of reporting synced", func(t *testing.T) {
+		t.Parallel()
+		repo, _ := initRelRepoWithBare(t)
+		base := runGitRel(t, repo, "rev-parse", "HEAD")
+		runGitRel(t, repo, "tag", "-a", "v1.2.0", "-m", "Release v1.2.0", base)
+		runGitRel(t, repo, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "does-not-exist.git"))
+
+		plan, err := PlanSupportLine(SupportLineOptions{RepoDir: repo, Line: "1.2"})
+		if err != nil {
+			t.Fatalf("PlanSupportLine offline fallback failed: %v", err)
+		}
+		if !plan.RemoteConfigured || plan.RemoteReachable || plan.RemoteWarning == "" {
+			t.Fatalf("expected unreachable remote warning, got plan=%+v", plan)
+		}
+		res, err := EnsureSupportLine(SupportLineOptions{RepoDir: repo, Line: "1.2"}, plan)
+		if err != nil {
+			t.Fatalf("EnsureSupportLine offline fallback failed: %v", err)
+		}
+		if res.RemoteSynced || res.Warning == "" {
+			t.Fatalf("expected RemoteSynced=false with warning, got res=%+v", res)
+		}
+	})
+}

@@ -209,6 +209,8 @@ func TestFormatCommitEntryCategories(t *testing.T) {
 		{"remove: legacy hook", "Removed", "legacy hook"},
 		{"chore: tidy", "Changed", "tidy"},
 		{"Merge pull request #77 from user/feat", "Added", "PR77 title"},
+		{"Merge pull request #99 from user/other", "", ""},
+		{"Merge branch 'b-revert' into v4", "", ""},
 		{"   ", "", ""},
 	}
 	lookup := func(n int) (string, bool) {

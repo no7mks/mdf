@@ -471,20 +471,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 				return errcode.New(errcode.ErrDeliveryBlocked, "missing release metadata for StagePublish")
 			}
 			cClient, hasForge := resolveCommitChecksClient(publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
-			var watchFn func(context.Context, string, bool) (release.CommitCIOutcome, error)
-			if cClient != nil {
-				watchFn = func(c context.Context, commitSHA string, reqChecks bool) (release.CommitCIOutcome, error) {
-					wRes, wErr := pr.WatchCommitChecks(c, cClient, pr.CommitWatchOptions{
-						CommitSHA:     commitSHA,
-						RequireChecks: reqChecks,
-						Clock:         clock,
-					})
-					if wErr != nil {
-						return release.CommitCIOutcome{}, wErr
-					}
-					return release.CommitCIOutcome{Status: string(wRes.Status), Polls: wRes.Polls}, nil
-				}
-			}
+			watchFn := buildCommitWatchFn(cClient, clock, 0, 0, false, false)
 			if _, pErr := release.Publish(bg, release.PublishOptions{
 				RepoRoot:     repo.Root,
 				CommonDir:    repo.CommonDir,

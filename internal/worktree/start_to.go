@@ -157,6 +157,81 @@ func resolveStartTargetRef(r gitprobe.GitRunner, commonDir, fromRef, trunk strin
 	return trunk, nil
 }
 
+// PreflightStart validates branch ref format, protection rules, worktree path, and slug collisions
+// strictly read-only (zero .git or filesystem writes).
+func PreflightStart(workDir, branch string, runner gitprobe.GitRunner) (Topology, error) {
+	if err := validateNameArg("branch", branch); err != nil {
+		return Topology{}, err
+	}
+	topo, _, _, _, _, err := preflightStartCore(workDir, branch, defaultRunner(runner))
+	return topo, err
+}
+
+func preflightStartCore(workDir, branch string, r gitprobe.GitRunner) (Topology, config.EffectiveConfig, string, string, *store.Store, error) {
+	topo, err := ResolveTopology(workDir, r)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	chkRes, err := r.Run(topo.CommonDir, nil, "--no-optional-locks", "check-ref-format", "--branch", branch)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	if chkRes.ExitCode != 0 {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid git branch name %q", branch))
+	}
+	eff, err := loadEffectiveForTopology(topo, config.Overrides{}, r)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	slug, err := DeriveSlug(branch)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	if scope.ClassifyBranch(branch, false, false, "", eff.Repo) == scope.BranchPermanent || strings.EqualFold(slug, "deploy") {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot start protected or reserved branch/slot %q", branch))
+	}
+	exists, err := refExists(r, topo.CommonDir, "refs/heads/"+branch)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	if exists {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("branch %q already exists; use 'mdf to %s'", branch, branch))
+	}
+	wtPath := CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
+	if _, statErr := os.Lstat(wtPath); statErr == nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q already exists", wtPath))
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.Wrap(errcode.ErrInternal, "stat target worktree path", statErr)
+	}
+	for _, wt := range topo.Worktrees {
+		if CanonicalPath(wt.Path) == wtPath {
+			if wt.Prunable {
+				return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("stale prunable worktree record at %q; run 'git worktree prune' first", wtPath))
+			}
+			return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q is already registered", wtPath))
+		}
+	}
+	st, err := store.Open(topo.CommonDir, slug)
+	if err != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+	}
+	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
+		return Topology{}, config.EffectiveConfig{}, "", "", nil, readErr
+	} else if secExists && !corrupted {
+		var prev DeliveryMeta
+		if json.Unmarshal(rawSec, &prev) == nil && prev.Branch != "" && prev.Branch != branch {
+			otherAlive, err := refExists(r, topo.CommonDir, "refs/heads/"+prev.Branch)
+			if err != nil {
+				return Topology{}, config.EffectiveConfig{}, "", "", nil, err
+			}
+			if otherAlive {
+				return Topology{}, config.EffectiveConfig{}, "", "", nil, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("slug %q collides with existing branch %q", slug, prev.Branch))
+			}
+		}
+	}
+	return topo, eff, slug, wtPath, st, nil
+}
+
 // Start creates a new delivery branch and sibling `<repo>-worktrees/<slug>` worktree
 // from the target baseline (default trunk or `--from`), recording minimal delivery metadata.
 func Start(opts StartOptions) (StartResult, error) {
@@ -170,33 +245,9 @@ func Start(opts StartOptions) (StartResult, error) {
 	}
 
 	r := defaultRunner(opts.Runner)
-	topo, err := ResolveTopology(opts.WorkDir, r)
+	topo, eff, slug, wtPath, st, err := preflightStartCore(opts.WorkDir, opts.Branch, r)
 	if err != nil {
 		return StartResult{}, err
-	}
-
-	// Validate branch ref format via Git before any write.
-	chkRes, err := r.Run(topo.CommonDir, nil, "--no-optional-locks", "check-ref-format", "--branch", opts.Branch)
-	if err != nil {
-		return StartResult{}, err
-	}
-	if chkRes.ExitCode != 0 {
-		return StartResult{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid git branch name %q", opts.Branch))
-	}
-
-	eff, err := loadEffectiveForTopology(topo, config.Overrides{}, r)
-	if err != nil {
-		return StartResult{}, err
-	}
-
-	slug, err := DeriveSlug(opts.Branch)
-	if err != nil {
-		return StartResult{}, err
-	}
-
-	// Reject permanent branches and reserved deploy slot.
-	if scope.ClassifyBranch(opts.Branch, false, false, "", eff.Repo) == scope.BranchPermanent || strings.EqualFold(slug, "deploy") {
-		return StartResult{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot start protected or reserved branch/slot %q", opts.Branch))
 	}
 
 	startRef := eff.Repo.Trunk
@@ -210,50 +261,6 @@ func Start(opts StartOptions) (StartResult, error) {
 	targetRef, err := resolveStartTargetRef(r, topo.CommonDir, opts.FromRef, eff.Repo.Trunk)
 	if err != nil {
 		return StartResult{}, err
-	}
-
-	// Zero-side-effect conflict checks.
-	exists, err := refExists(r, topo.CommonDir, "refs/heads/"+opts.Branch)
-	if err != nil {
-		return StartResult{}, err
-	}
-	if exists {
-		return StartResult{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("branch %q already exists; use 'mdf to %s'", opts.Branch, opts.Branch))
-	}
-
-	wtPath := CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
-	if _, statErr := os.Lstat(wtPath); statErr == nil {
-		return StartResult{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q already exists", wtPath))
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return StartResult{}, errcode.Wrap(errcode.ErrInternal, "stat target worktree path", statErr)
-	}
-
-	for _, wt := range topo.Worktrees {
-		if CanonicalPath(wt.Path) == wtPath {
-			if wt.Prunable {
-				return StartResult{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("stale prunable worktree record at %q; run 'git worktree prune' first", wtPath))
-			}
-			return StartResult{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q is already registered", wtPath))
-		}
-	}
-
-	st, err := store.Open(topo.CommonDir, slug)
-	if err != nil {
-		return StartResult{}, err
-	}
-	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
-		return StartResult{}, readErr
-	} else if secExists && !corrupted {
-		var prev DeliveryMeta
-		if json.Unmarshal(rawSec, &prev) == nil && prev.Branch != "" && prev.Branch != opts.Branch {
-			otherAlive, err := refExists(r, topo.CommonDir, "refs/heads/"+prev.Branch)
-			if err != nil {
-				return StartResult{}, err
-			}
-			if otherAlive {
-				return StartResult{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("slug %q collides with existing branch %q", slug, prev.Branch))
-			}
-		}
 	}
 
 	// Create branch and sibling worktree (git creates parent dir automatically).

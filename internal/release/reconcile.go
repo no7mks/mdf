@@ -189,7 +189,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		}, nil
 	}
 
-	// Compute topological maximal merge-bases B(T).
+	// Compute unique topological maximal merge-base B(T).
 	uniqueBs := make(map[string]struct{}, len(cands))
 	for _, c := range cands {
 		uniqueBs[c.baseOID] = struct{}{}
@@ -200,30 +200,13 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 	}
 	sort.Strings(bList)
 
-	var maxBs []string
-	for _, b1 := range bList {
-		dominated := false
-		for _, b2 := range bList {
-			if b1 == b2 {
-				continue
-			}
-			anc, err := IsAncestor(r, opts.RepoDir, b1, b2)
-			if err != nil {
-				return LastTagResult{}, err
-			}
-			if anc {
-				dominated = true
-				break
-			}
-		}
-		if !dominated {
-			maxBs = append(maxBs, b1)
-		}
+	bMax, okMax, err := findUniqueBound(r, opts.RepoDir, bList, true)
+	if err != nil {
+		return LastTagResult{}, err
 	}
-	if len(maxBs) != 1 {
-		return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("ambiguous release baseline: %d incomparable maximal merge-bases across existing tags; pass --from-commit to disambiguate", len(maxBs)))
+	if !okMax {
+		return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: incomparable maximal merge-bases across existing tags; pass --from-commit to disambiguate")
 	}
-	bMax := maxBs[0]
 
 	var inCGroup, outCGroup []tagCandidate
 	for _, c := range cands {
@@ -241,60 +224,23 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 	var winCandidates []tagCandidate
 	if len(inCGroup) > 0 {
 		// Merge/FF history: restrict to tags reachable from C (excludes side support/* patch tags off R_0).
-		commits := uniqueCandidateCommits(inCGroup)
-		var maxCommits []string
-		for _, c1 := range commits {
-			dominated := false
-			for _, c2 := range commits {
-				if c1 == c2 {
-					continue
-				}
-				anc, err := IsAncestor(r, opts.RepoDir, c1, c2)
-				if err != nil {
-					return LastTagResult{}, err
-				}
-				if anc {
-					dominated = true
-					break
-				}
-			}
-			if !dominated {
-				maxCommits = append(maxCommits, c1)
-			}
+		winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(inCGroup), true)
+		if err != nil {
+			return LastTagResult{}, err
 		}
-		if len(maxCommits) != 1 {
+		if !okMax {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: multiple incomparable reachable release commits; pass --from-commit to disambiguate")
 		}
-		winCommit = maxCommits[0]
 		winCandidates = inCGroup
 	} else {
-		// Squash history: all candidates are outside C; select the unique ancestor minimal root R_min
-		// (excludes support/* patch commits derived from R_0; refuses divergent sibling branches).
-		commits := uniqueCandidateCommits(outCGroup)
-		var minRoots []string
-		for _, c1 := range commits {
-			isRoot := true
-			for _, c2 := range commits {
-				if c1 == c2 {
-					continue
-				}
-				anc, err := IsAncestor(r, opts.RepoDir, c1, c2)
-				if err != nil {
-					return LastTagResult{}, err
-				}
-				if !anc {
-					isRoot = false
-					break
-				}
-			}
-			if isRoot {
-				minRoots = append(minRoots, c1)
-			}
+		// Squash history: select unique ancestor minimal root R_min (excludes support/* patches; refuses divergent forks).
+		winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(outCGroup), false)
+		if err != nil {
+			return LastTagResult{}, err
 		}
-		if len(minRoots) != 1 {
+		if !okMax {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: divergent side-branch tags share merge-base without a unique root commit; pass --from-commit to disambiguate")
 		}
-		winCommit = minRoots[0]
 		winCandidates = outCGroup
 	}
 
@@ -375,25 +321,13 @@ func CheckNonEmptyCutpoint(r gitprobe.GitRunner, repoDir, diffBaseOID, cutpointO
 	if err == nil && catRes.ExitCode == 0 {
 		doc, _ := changelog.Parse(catRes.Stdout)
 		for _, sec := range doc.Sections {
-			if sec.Unreleased && sectionHasItems(sec) {
+			if sec.Unreleased && SectionHasItems(sec) {
 				return nil
 			}
 		}
 	}
 
 	return errcode.New(ErrReleaseInvalid, fmt.Sprintf("empty release cutpoint %s: no net non-isolated changes, unreleased fragments, or Unreleased entries since %s", cutpointOID, diffBaseOID))
-}
-
-func sectionHasItems(sec changelog.Section) bool {
-	if len(sec.DirectItems) > 0 {
-		return true
-	}
-	for _, sub := range sec.Subsections {
-		if len(sub.Items) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // ReconcileOptions configures dual-baseline release reconciliation (`mdf consolidate --release`).
@@ -432,7 +366,6 @@ type ReconcileResult struct {
 
 type commitRecord struct {
 	SHA     string
-	Parents []string
 	Subject string
 	Body    string
 }
@@ -486,20 +419,9 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 
 	// 1) Read existing CHANGELOG.md from disk (or initialize minimal document).
 	clFullPath := filepath.Join(opts.RepoRoot, "CHANGELOG.md")
-	existingCLBytes, clReadErr := os.ReadFile(clFullPath)
-	clExisted := clReadErr == nil
-	if clReadErr != nil && !errors.Is(clReadErr, os.ErrNotExist) {
-		return ReconcileResult{}, errcode.Wrap(errcode.ErrInternal, "read CHANGELOG.md", clReadErr)
-	}
-	var doc changelog.Document
-	if clExisted && len(bytes.TrimSpace(existingCLBytes)) > 0 {
-		parsedDoc, diags := changelog.Parse(existingCLBytes)
-		if len(diags) > 0 {
-			return ReconcileResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("CHANGELOG.md:%d: %s", diags[0].Line, diags[0].Message))
-		}
-		doc = parsedDoc
-	} else {
-		doc = changelog.Document{Title: "Changelog"}
+	doc, existingCLBytes, clExisted, err := loadDiskChangelog(clFullPath)
+	if err != nil {
+		return ReconcileResult{}, err
 	}
 
 	// Locate existing section for bareVer (if already consolidated/polished) and collect items in OTHER versions.
@@ -624,10 +546,12 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		doc.Sections[i].Subsections = nil
 	}
 
-	// 4c) Enumerate commits in commitRange (EnumBase..HEAD, or lastCL..HEAD if version section already committed).
+	// 4c) Enumerate commits in EnumBase..HEAD, advancing past the latest pure hard-isolated CHANGELOG commit
+	// that already contains this version section (so manual polish is preserved while mixed code+CHANGELOG
+	// stabilization commits are never skipped).
 	enumFrom := baseline.EnumBaseOID
 	if existingSecIdx >= 0 {
-		if lastCLCommit := lastCommitTouchingPath(r, opts.RepoRoot, baseline.EnumBaseOID, baseline.CutpointOID, "CHANGELOG.md"); lastCLCommit != "" {
+		if lastCLCommit := lastPureChangelogCommit(r, opts.RepoRoot, baseline.EnumBaseOID, baseline.CutpointOID, bareVer); lastCLCommit != "" {
 			enumFrom = lastCLCommit
 		}
 	}
@@ -688,7 +612,7 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 	}
 	mergeAdditionsIntoSection(&targetSec, addByCat)
 
-	if !sectionHasItems(targetSec) {
+	if !SectionHasItems(targetSec) {
 		return ReconcileResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("reconciliation produced zero entries for release v%s", bareVer))
 	}
 
@@ -773,32 +697,20 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		res.ReleaseNotesHTML = notesHTMLRel
 	}
 
-	if opts.CheckOnly {
-		if anyWrite {
-			res.Status = "out_of_date"
-		} else {
-			res.Status = "valid"
-		}
-		res.Written = false
-		res.Noop = true
-		return res, nil
-	}
-	if opts.DryRun {
-		res.Status = "dry_run"
-		res.Written = false
-		res.Noop = !anyWrite
+	res.Status, res.Written, res.Noop = resolveWriteOutcome(opts.CheckOnly, opts.DryRun, anyWrite, "written")
+	if opts.CheckOnly || opts.DryRun {
 		return res, nil
 	}
 
 	// 7) Commit validated writes atomically.
 	if clNeedsWrite {
-		if err := writeFileAtomic(clFullPath, newCLBytes, 0o644); err != nil {
+		if err := WriteFileAtomic(clFullPath, newCLBytes, 0o644); err != nil {
 			return ReconcileResult{}, err
 		}
 	}
 	for _, pf := range pendingFrags {
 		dstFull := filepath.Join(opts.RepoRoot, filepath.FromSlash(pf.dstRel))
-		if err := writeFileAtomic(dstFull, pf.raw, 0o644); err != nil {
+		if err := WriteFileAtomic(dstFull, pf.raw, 0o644); err != nil {
 			return ReconcileResult{}, err
 		}
 		if err := os.Remove(pf.srcPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -806,17 +718,9 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		}
 	}
 	if hasNotesJSON && htmlNeedsWrite {
-		if err := writeFileAtomic(notesHTMLFull, newHTMLBytes, 0o644); err != nil {
+		if err := WriteFileAtomic(notesHTMLFull, newHTMLBytes, 0o644); err != nil {
 			return ReconcileResult{}, err
 		}
-	}
-
-	res.Written = anyWrite
-	res.Noop = !anyWrite
-	if anyWrite {
-		res.Status = "written"
-	} else {
-		res.Status = "up_to_date"
 	}
 	return res, nil
 }
@@ -864,17 +768,9 @@ func SyncChangelogFromTag(opts SyncTagOptions) (SyncTagResult, error) {
 	if catCL.ExitCode != 0 {
 		return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s does not contain CHANGELOG.md", tagName))
 	}
-	tagDoc, diags := changelog.Parse(catCL.Stdout)
-	if len(diags) > 0 {
-		return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s CHANGELOG.md invalid: %s", tagName, diags[0].Message))
-	}
-	var tagSec *changelog.Section
-	for i := range tagDoc.Sections {
-		if !tagDoc.Sections[i].Unreleased && tagDoc.Sections[i].NormVersion == bareVer {
-			cp := tagDoc.Sections[i]
-			tagSec = &cp
-			break
-		}
+	_, tagSec, _, err := ParseChangelogSection(catCL.Stdout, bareVer, ErrReleaseInvalid)
+	if err != nil {
+		return SyncTagResult{}, err
 	}
 	if tagSec == nil {
 		return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s CHANGELOG.md has no section for version %s", tagName, bareVer))
@@ -882,34 +778,17 @@ func SyncChangelogFromTag(opts SyncTagOptions) (SyncTagResult, error) {
 
 	// Parse current working tree CHANGELOG.md and detect section conflict BEFORE any write.
 	clFullPath := filepath.Join(opts.RepoRoot, "CHANGELOG.md")
-	existingCL, clErr := os.ReadFile(clFullPath)
-	clExisted := clErr == nil
-	if clErr != nil && !errors.Is(clErr, os.ErrNotExist) {
-		return SyncTagResult{}, errcode.Wrap(errcode.ErrInternal, "read CHANGELOG.md", clErr)
-	}
-	var curDoc changelog.Document
-	if clExisted && len(bytes.TrimSpace(existingCL)) > 0 {
-		d, dDiags := changelog.Parse(existingCL)
-		if len(dDiags) > 0 {
-			return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("current CHANGELOG.md invalid: %s", dDiags[0].Message))
-		}
-		curDoc = d
-	} else {
-		curDoc = changelog.Document{Title: "Changelog"}
+	curDoc, existingCL, clExisted, err := loadDiskChangelog(clFullPath)
+	if err != nil {
+		return SyncTagResult{}, err
 	}
 
 	clNeedsWrite := false
-	foundExisting := false
-	for _, sec := range curDoc.Sections {
-		if !sec.Unreleased && sec.NormVersion == bareVer {
-			foundExisting = true
-			if !sectionsEqual(sec, *tagSec) {
-				return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("CHANGELOG.md already contains a conflicting section for version %s", bareVer))
-			}
-			break
+	if curSec, _ := FindChangelogSection(curDoc, bareVer); curSec != nil {
+		if !sectionsEqual(*curSec, *tagSec) {
+			return SyncTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("CHANGELOG.md already contains a conflicting section for version %s", bareVer))
 		}
-	}
-	if !foundExisting {
+	} else {
 		insertAt := 0
 		if len(curDoc.Sections) > 0 && curDoc.Sections[0].Unreleased {
 			insertAt = 1
@@ -994,23 +873,13 @@ func SyncChangelogFromTag(opts SyncTagOptions) (SyncTagResult, error) {
 		SyncedFiles: syncedFiles,
 		DryRun:      opts.DryRun,
 	}
-	if opts.CheckOnly {
-		if anyWrite {
-			res.Status = "out_of_date"
-		} else {
-			res.Status = "valid"
-		}
-		res.Noop = true
-		return res, nil
-	}
-	if opts.DryRun {
-		res.Status = "dry_run"
-		res.Noop = !anyWrite
+	res.Status, res.Written, res.Noop = resolveWriteOutcome(opts.CheckOnly, opts.DryRun, anyWrite, "synced")
+	if opts.CheckOnly || opts.DryRun {
 		return res, nil
 	}
 
 	if clNeedsWrite {
-		if err := writeFileAtomic(clFullPath, newCLBytes, 0o644); err != nil {
+		if err := WriteFileAtomic(clFullPath, newCLBytes, 0o644); err != nil {
 			return SyncTagResult{}, err
 		}
 	}
@@ -1018,22 +887,48 @@ func SyncChangelogFromTag(opts SyncTagOptions) (SyncTagResult, error) {
 		if !b.needsWrite {
 			continue
 		}
-		if err := writeFileAtomic(filepath.Join(opts.RepoRoot, filepath.FromSlash(b.relPath)), b.data, 0o644); err != nil {
+		if err := WriteFileAtomic(filepath.Join(opts.RepoRoot, filepath.FromSlash(b.relPath)), b.data, 0o644); err != nil {
 			return SyncTagResult{}, err
 		}
-	}
-
-	res.Written = anyWrite
-	res.Noop = !anyWrite
-	if anyWrite {
-		res.Status = "synced"
-	} else {
-		res.Status = "up_to_date"
 	}
 	return res, nil
 }
 
 // --- Reconciliation helpers ---
+
+func loadDiskChangelog(clFullPath string) (changelog.Document, []byte, bool, error) {
+	raw, err := os.ReadFile(clFullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return changelog.Document{Title: "Changelog"}, nil, false, nil
+		}
+		return changelog.Document{}, nil, false, errcode.Wrap(errcode.ErrInternal, "read CHANGELOG.md", err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return changelog.Document{Title: "Changelog"}, raw, true, nil
+	}
+	doc, diags := changelog.Parse(raw)
+	if len(diags) > 0 {
+		return changelog.Document{}, nil, false, errcode.New(ErrReleaseInvalid, fmt.Sprintf("CHANGELOG.md:%d: %s", diags[0].Line, diags[0].Message))
+	}
+	return doc, raw, true, nil
+}
+
+func resolveWriteOutcome(checkOnly, dryRun, anyWrite bool, writtenStatus string) (status string, written, noop bool) {
+	if checkOnly {
+		if anyWrite {
+			return "out_of_date", false, true
+		}
+		return "valid", false, true
+	}
+	if dryRun {
+		return "dry_run", false, !anyWrite
+	}
+	if anyWrite {
+		return writtenStatus, true, false
+	}
+	return "up_to_date", false, true
+}
 
 func netNonIsolatedDiffPaths(r gitprobe.GitRunner, repoDir, diffBaseOID, headOID string) (map[string]bool, error) {
 	res, err := r.Run(repoDir, nil, "--no-optional-locks", "diff", "--name-only", "-z", diffBaseOID, headOID)
@@ -1053,18 +948,40 @@ func netNonIsolatedDiffPaths(r gitprobe.GitRunner, repoDir, diffBaseOID, headOID
 	return out, nil
 }
 
-func lastCommitTouchingPath(r gitprobe.GitRunner, repoDir, enumBaseOID, headOID, relPath string) string {
+func lastPureChangelogCommit(r gitprobe.GitRunner, repoDir, enumBaseOID, headOID, bareVer string) string {
 	revRange := headOID
 	if enumBaseOID != "" {
 		revRange = enumBaseOID + ".." + headOID
 	}
-	res, err := r.Run(repoDir, nil, "--no-optional-locks", "log", "-n", "1", "--format=%H", revRange, "--", relPath)
+	res, err := r.Run(repoDir, nil, "--no-optional-locks", "log", "--format=%H", revRange, "--", "CHANGELOG.md")
 	if err != nil || res.ExitCode != 0 {
 		return ""
 	}
-	oid := strings.TrimSpace(string(res.Stdout))
-	if forge.IsValidSHA40(oid) {
-		return oid
+	for _, line := range strings.Fields(string(res.Stdout)) {
+		if !forge.IsValidSHA40(line) {
+			continue
+		}
+		paths, err := commitChangedPaths(r, repoDir, line)
+		if err != nil || len(paths) == 0 {
+			continue
+		}
+		pureIsolated := true
+		for _, p := range paths {
+			if !scope.IsHardIsolated(p, false) {
+				pureIsolated = false
+				break
+			}
+		}
+		if !pureIsolated {
+			continue
+		}
+		catRes, cErr := r.Run(repoDir, nil, "--no-optional-locks", "cat-file", "-p", line+":CHANGELOG.md")
+		if cErr != nil || catRes.ExitCode != 0 {
+			continue
+		}
+		if _, sec, _, pErr := ParseChangelogSection(catRes.Stdout, bareVer, ErrReleaseInvalid); pErr == nil && sec != nil {
+			return line
+		}
 	}
 	return ""
 }
@@ -1074,7 +991,7 @@ func listCommitsInWindow(r gitprobe.GitRunner, repoDir, enumBaseOID, headOID str
 	if enumBaseOID != "" {
 		revRange = enumBaseOID + ".." + headOID
 	}
-	res, err := r.Run(repoDir, nil, "--no-optional-locks", "log", "--reverse", "--format=%H%x1f%P%x1f%s%x1f%b%x1e", revRange)
+	res, err := r.Run(repoDir, nil, "--no-optional-locks", "log", "--reverse", "--format=%H%x1f%s%x1f%b%x1e", revRange)
 	if err != nil {
 		return nil, err
 	}
@@ -1088,7 +1005,7 @@ func listCommitsInWindow(r gitprobe.GitRunner, repoDir, enumBaseOID, headOID str
 			continue
 		}
 		fields := bytes.Split(trimmed, []byte{0x1f})
-		if len(fields) < 4 {
+		if len(fields) < 3 {
 			continue
 		}
 		sha := strings.TrimSpace(string(fields[0]))
@@ -1097,9 +1014,8 @@ func listCommitsInWindow(r gitprobe.GitRunner, repoDir, enumBaseOID, headOID str
 		}
 		out = append(out, commitRecord{
 			SHA:     sha,
-			Parents: strings.Fields(string(fields[1])),
-			Subject: strings.TrimSpace(string(fields[2])),
-			Body:    strings.TrimSpace(string(fields[3])),
+			Subject: strings.TrimSpace(string(fields[1])),
+			Body:    strings.TrimSpace(string(fields[2])),
 		})
 	}
 	return out, nil
@@ -1154,14 +1070,25 @@ func detectCompleteReverts(r gitprobe.GitRunner, repoDir string, commits []commi
 		if err != nil {
 			return nil, nil, err
 		}
+		var bizPaths []string
 		remainingNet := false
 		for _, p := range origPaths {
-			if !scope.IsHardIsolated(p, false) && netPaths[p] {
-				remainingNet = true
-				break
+			if !scope.IsHardIsolated(p, false) {
+				bizPaths = append(bizPaths, p)
+				if netPaths[p] {
+					remainingNet = true
+				}
 			}
 		}
-		if !remainingNet {
+		complete := !remainingNet
+		if !complete && len(bizPaths) > 0 {
+			reverted, pErr := isCompleteRevertByPatch(r, repoDir, origSHA, c.SHA, bizPaths)
+			if pErr != nil {
+				return nil, nil, pErr
+			}
+			complete = reverted
+		}
+		if complete {
 			excluded[origSHA] = true
 			excluded[c.SHA] = true
 			excludedList = append(excludedList, origSHA[:8])
@@ -1174,21 +1101,83 @@ func detectCompleteReverts(r gitprobe.GitRunner, repoDir string, commits []commi
 	return excluded, excludedList, nil
 }
 
+func firstParentOrEmptyTree(r gitprobe.GitRunner, repoDir, sha string) string {
+	res, err := r.Run(repoDir, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", sha+"^1")
+	if err == nil && res.ExitCode == 0 {
+		if oid := strings.TrimSpace(string(res.Stdout)); forge.IsValidSHA40(oid) {
+			return oid
+		}
+	}
+	return EmptyTreeOID
+}
+
+func isCompleteRevertByPatch(r gitprobe.GitRunner, repoDir, origSHA, revSHA string, paths []string) (bool, error) {
+	origParent := firstParentOrEmptyTree(r, repoDir, origSHA)
+	revParent := firstParentOrEmptyTree(r, repoDir, revSHA)
+	runDiff := func(from, to string) ([]byte, error) {
+		args := make([]string, 0, 8+len(paths))
+		args = append(args, "--no-optional-locks", "diff", "--no-ext-diff", "-U0", "--binary", from, to, "--")
+		args = append(args, paths...)
+		res, err := r.Run(repoDir, nil, args...)
+		if err != nil {
+			return nil, err
+		}
+		if res.ExitCode != 0 {
+			return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("git diff %s %s failed: %s", from, to, strings.TrimSpace(string(res.Stderr))))
+		}
+		return res.Stdout, nil
+	}
+	origPatch, err := runDiff(origParent, origSHA)
+	if err != nil {
+		return false, err
+	}
+	if len(bytes.TrimSpace(origPatch)) == 0 {
+		return true, nil
+	}
+	revInvPatch, err := runDiff(revSHA, revParent)
+	if err != nil {
+		return false, err
+	}
+	if bytes.Equal(origPatch, revInvPatch) {
+		return true, nil
+	}
+	return bytes.Equal(canonicalizeUnifiedPatch(origPatch), canonicalizeUnifiedPatch(revInvPatch)), nil
+}
+
+// canonicalizeUnifiedPatch strips blob-hash index lines and hunk line numbers while keeping file
+// headers, mode/rename metadata, and every +/- or binary payload line intact.
+func canonicalizeUnifiedPatch(raw []byte) []byte {
+	var out bytes.Buffer
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		if bytes.HasPrefix(line, []byte("index ")) || bytes.HasPrefix(line, []byte("@@ ")) {
+			continue
+		}
+		out.Write(line)
+		out.WriteByte('\n')
+	}
+	return out.Bytes()
+}
+
 func formatCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat string, summary string) {
 	subj := strings.TrimSpace(c.Subject)
 	if subj == "" {
 		return "", ""
 	}
-	// Skip pure release/delivery merge commits if they slipped through.
+	// Skip pure release/delivery merge commits unless PR lookup resolves a human PR title.
 	if strings.HasPrefix(subj, "Merge branch ") || strings.HasPrefix(subj, "Merge pull request ") {
+		resolved := false
 		if prLookup != nil {
 			if m := prNumberRe.FindStringSubmatch(subj); len(m) == 2 {
 				if num, err := strconv.Atoi(m[1]); err == nil {
 					if title, ok := prLookup(num); ok && strings.TrimSpace(title) != "" {
 						subj = strings.TrimSpace(title)
+						resolved = true
 					}
 				}
 			}
+		}
+		if !resolved {
+			return "", ""
 		}
 	}
 
@@ -1280,7 +1269,8 @@ func sectionsEqual(a, b changelog.Section) bool {
 	return bytes.Equal(fa, fb)
 }
 
-func writeFileAtomic(fullPath string, data []byte, perm os.FileMode) error {
+// WriteFileAtomic writes data to fullPath via same-directory temp file + fsync + chmod + rename.
+func WriteFileAtomic(fullPath string, data []byte, perm os.FileMode) error {
 	parent := filepath.Dir(fullPath)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "create parent dir for "+fullPath, err)

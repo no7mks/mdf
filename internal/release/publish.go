@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/no7mks/mdf/internal/changelog"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -40,7 +39,9 @@ type SupportLinePlan struct {
 	HasRemoteBranch    bool
 	MaxTag             string
 	MaxTagOID          string
+	RemoteConfigured   bool
 	RemoteReachable    bool
+	RemoteWarning      string
 	MissingObjects     []string
 	MissingRemoteTags  []string
 	CheckedOutWorktree string
@@ -60,6 +61,8 @@ type SupportLineResult struct {
 	Updated          bool   `json:"updated"`
 	Created          bool   `json:"created"`
 	Fetched          bool   `json:"fetched"`
+	RemoteSynced     bool   `json:"remote_synced"`
+	Warning          string `json:"warning,omitempty"`
 }
 
 // PlanSupportLine inspects local and remote support/<M.m> refs and tags STRICTLY READ-ONLY
@@ -121,54 +124,43 @@ func PlanSupportLine(opts SupportLineOptions) (SupportLinePlan, error) {
 		hasRemoteURL = true
 	}
 	if hasRemoteURL {
+		plan.RemoteConfigured = true
 		lsRes, lsErr := r.Run(dir, nil, "--no-optional-locks",
 			"ls-remote", remote, "refs/heads/"+branch, "refs/tags/v"+line+".*")
 		if lsErr == nil && lsRes.ExitCode == 0 {
 			plan.RemoteReachable = true
-			rawTagOID := make(map[string]string)
-			peeledTagOID := make(map[string]string)
-			for _, lineStr := range strings.Split(strings.TrimSpace(string(lsRes.Stdout)), "\n") {
-				fields := strings.Fields(lineStr)
-				if len(fields) != 2 || !forge.IsValidSHA40(fields[0]) {
-					continue
-				}
-				oid, ref := fields[0], fields[1]
-				if ref == "refs/heads/"+branch {
-					plan.RemoteOID = oid
-					plan.HasRemoteBranch = true
-					continue
-				}
-				if strings.HasPrefix(ref, "refs/tags/") {
-					name := strings.TrimPrefix(ref, "refs/tags/")
-					if strings.HasSuffix(name, "^{}") {
-						base := strings.TrimSuffix(name, "^{}")
-						peeledTagOID[base] = oid
-					} else {
-						rawTagOID[name] = oid
-					}
-				}
+			remBranchOID, remTags := parseRemoteTagLSRemote(lsRes.Stdout, "refs/heads/"+branch)
+			if remBranchOID != "" {
+				plan.RemoteOID = remBranchOID
+				plan.HasRemoteBranch = true
 			}
-			for name, tOID := range rawTagOID {
+			for name, ref := range remTags {
+				if ref.RawOID == "" {
+					continue
+				}
 				sv, ok := ParseStrictSemVer(name)
 				if !ok || sv.Prerelease != "" || sv.Major != maj || sv.Minor != min {
 					continue
 				}
-				cOID := tOID
-				if peeled, hasPeeled := peeledTagOID[name]; hasPeeled {
-					cOID = peeled
+				cOID := ref.RawOID
+				if ref.PeeledOID != "" {
+					cOID = ref.PeeledOID
 				}
 				// Remote truth takes precedence over stale local tags of same name if reachable.
 				tagMap[name] = supportTagCandidate{
 					Name:      name,
 					SemVer:    sv,
-					TagOID:    tOID,
+					TagOID:    ref.RawOID,
 					CommitOID: cOID,
 					FromLocal: false,
 				}
 			}
 		}
 	}
-	// If remote was not reachable, fall back to local tracking ref if present.
+	// If remote was configured but unreachable, surface a warning instead of reporting synced.
+	if plan.RemoteConfigured && !plan.RemoteReachable {
+		plan.RemoteWarning = fmt.Sprintf("remote %q is configured but unreachable; %s was aligned from local refs only and is not verified as synced with %s", remote, branch, remote)
+	}
 	if !plan.RemoteReachable && localTrackingOID != "" {
 		plan.RemoteOID = localTrackingOID
 	}
@@ -226,7 +218,7 @@ func PlanSupportLine(opts SupportLineOptions) (SupportLinePlan, error) {
 		presentList = append(presentList, oid)
 	}
 	sort.Strings(presentList)
-	localUpper, okUpper, err := findUniqueUpperBound(r, dir, presentList)
+	localUpper, okUpper, err := findUniqueBound(r, dir, presentList, true)
 	if err != nil {
 		return SupportLinePlan{}, err
 	}
@@ -320,7 +312,7 @@ func EnsureSupportLine(opts SupportLineOptions, plan SupportLinePlan) (SupportLi
 	}
 	sort.Strings(allOIDs)
 
-	upper, okUpper, err := findUniqueUpperBound(r, dir, allOIDs)
+	upper, okUpper, err := findUniqueBound(r, dir, allOIDs, true)
 	if err != nil {
 		return SupportLineResult{}, err
 	}
@@ -374,41 +366,9 @@ func EnsureSupportLine(opts SupportLineOptions, plan SupportLinePlan) (SupportLi
 		Updated:          plan.LocalOID != upper,
 		Created:          plan.LocalOID == "",
 		Fetched:          plan.NeedsFetch,
+		RemoteSynced:     plan.RemoteConfigured && plan.RemoteReachable,
+		Warning:          plan.RemoteWarning,
 	}, nil
-}
-
-// findUniqueUpperBound returns the unique commit S in oids such that every X in oids satisfies is-ancestor(X, S).
-func findUniqueUpperBound(r gitprobe.GitRunner, dir string, oids []string) (string, bool, error) {
-	if len(oids) == 0 {
-		return "", false, nil
-	}
-	if len(oids) == 1 {
-		return oids[0], true, nil
-	}
-	var uppers []string
-	for _, cand := range oids {
-		isUpper := true
-		for _, other := range oids {
-			if cand == other {
-				continue
-			}
-			anc, err := IsAncestor(r, dir, other, cand)
-			if err != nil {
-				return "", false, err
-			}
-			if !anc {
-				isUpper = false
-				break
-			}
-		}
-		if isUpper {
-			uppers = append(uppers, cand)
-		}
-	}
-	if len(uppers) != 1 {
-		return "", false, nil
-	}
-	return uppers[0], true, nil
 }
 
 func inspectCheckedOutBranch(r gitprobe.GitRunner, dir, branch string) (wtPath string, dirty bool, err error) {
@@ -509,40 +469,30 @@ func InspectRemoteAndLocalTag(
 		if lsRes.ExitCode != 0 {
 			return TagInspection{}, errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("ls-remote %s for tag %s failed: %s", remote, tagName, strings.TrimSpace(string(lsRes.Stderr))))
 		}
-		var remTagOID, remPeeledOID string
-		for _, line := range strings.Split(strings.TrimSpace(string(lsRes.Stdout)), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) != 2 || !forge.IsValidSHA40(fields[0]) {
-				continue
-			}
-			if fields[1] == "refs/tags/"+tagName {
-				remTagOID = fields[0]
-			} else if fields[1] == "refs/tags/"+tagName+"^{}" {
-				remPeeledOID = fields[0]
-			}
-		}
-		if remTagOID != "" {
-			if remPeeledOID == "" {
+		_, remTags := parseRemoteTagLSRemote(lsRes.Stdout, "")
+		remRef := remTags[tagName]
+		if remRef.RawOID != "" {
+			if remRef.PeeledOID == "" {
 				return TagInspection{}, errcode.New(ErrReleaseTagConflict, fmt.Sprintf("remote tag %s on %s is lightweight; refusing to overwrite", tagName, remote))
 			}
-			if remPeeledOID != expectedCommitOID {
-				return TagInspection{}, errcode.New(ErrReleaseTagConflict, fmt.Sprintf("remote tag %s on %s points to %s instead of %s", tagName, remote, remPeeledOID, expectedCommitOID))
+			if remRef.PeeledOID != expectedCommitOID {
+				return TagInspection{}, errcode.New(ErrReleaseTagConflict, fmt.Sprintf("remote tag %s on %s points to %s instead of %s", tagName, remote, remRef.PeeledOID, expectedCommitOID))
 			}
 			// Verify remote tag body matches expectedBody (fetch object without writing refs/tags or FETCH_HEAD if missing).
 			if expectedBody != "" {
-				if _, ok := readObjectType(r, repoDir, remTagOID); !ok {
+				if _, ok := readObjectType(r, repoDir, remRef.RawOID); !ok {
 					fRes, fErr := r.Run(repoDir, nil, "fetch", "--no-tags", "--no-write-fetch-head", remote, "refs/tags/"+tagName)
 					if fErr != nil || fRes.ExitCode != 0 {
 						return TagInspection{}, errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("fetch remote tag %s object for verification failed", tagName))
 					}
 				}
-				body, ok := readTagObjectBody(r, repoDir, remTagOID)
+				body, ok := readTagObjectBody(r, repoDir, remRef.RawOID)
 				if !ok || normalizeTagBody(body) != normalizeTagBody(expectedBody) {
 					return TagInspection{}, errcode.New(ErrReleaseTagConflict, fmt.Sprintf("remote tag %s message body does not match expected release message", tagName))
 				}
 			}
 			out.RemoteExists = true
-			out.RemoteTagOID = remTagOID
+			out.RemoteTagOID = remRef.RawOID
 			out.AlreadyPublished = true
 		}
 	} else if !checkRemote && out.LocalExists {
@@ -618,23 +568,15 @@ func ValidateTargetCommitArtifacts(r gitprobe.GitRunner, repoDir, targetCommit, 
 	if catCL.ExitCode != 0 {
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("commit %s does not contain CHANGELOG.md", targetCommit))
 	}
-	doc, diags := changelog.Parse(catCL.Stdout)
-	if len(diags) > 0 {
-		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("CHANGELOG.md at %s is invalid: %s", targetCommit, diags[0].Message))
+	_, sec, _, err := ParseChangelogSection(catCL.Stdout, bareVer, errcode.ErrDeliveryBlocked)
+	if err != nil {
+		return err
 	}
-	var sec *changelog.Section
-	for i := range doc.Sections {
-		if !doc.Sections[i].Unreleased && doc.Sections[i].NormVersion == bareVer {
-			cp := doc.Sections[i]
-			sec = &cp
-			break
-		}
-	}
-	if sec == nil || !sectionHasItems(*sec) {
+	if sec == nil || !SectionHasItems(*sec) {
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("CHANGELOG.md at %s has no non-empty section for version %s", targetCommit, bareVer))
 	}
 
-	// If release-notes.json exists in targetCommit, verify HTML exists and passes audit.
+	// If release-notes.json exists in targetCommit, validate material and audit the committed HTML.
 	jsonPath := ReleaseNotesJSONPath(bareVer)
 	catJSON, jErr := r.Run(repoDir, nil, "--no-optional-locks", "cat-file", "-p", targetCommit+":"+jsonPath)
 	if jErr == nil && catJSON.ExitCode == 0 {
@@ -642,12 +584,8 @@ func ValidateTargetCommitArtifacts(r gitprobe.GitRunner, repoDir, targetCommit, 
 		if eErr != nil {
 			return errcode.Wrap(errcode.ErrDeliveryBlocked, "invalid CHANGELOG entries for release-notes.json", eErr)
 		}
-		if _, rErr := RenderReleaseNotes(catJSON.Stdout, entries, RenderNotesOptions{
-			Version:  TagName(bareVer),
-			Date:     sec.Date,
-			Previous: "无",
-		}); rErr != nil {
-			return errcode.Wrap(errcode.ErrDeliveryBlocked, "release-notes.json failed validation at "+targetCommit, rErr)
+		if _, mErr := parseAndValidateMaterial(catJSON.Stdout, entries); mErr != nil {
+			return errcode.Wrap(errcode.ErrDeliveryBlocked, "release-notes.json failed validation at "+targetCommit, mErr)
 		}
 		htmlPath := ReleaseNotesHTMLPath(bareVer)
 		catHTML, hErr := r.Run(repoDir, nil, "--no-optional-locks", "cat-file", "-p", targetCommit+":"+htmlPath)

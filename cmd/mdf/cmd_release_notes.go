@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/no7mks/mdf/internal/changelog"
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -48,56 +47,50 @@ type releaseNotesOutput struct {
 
 func parseReleaseNotesArgs(args []string) (releaseNotesCLIArgs, error) {
 	var (
-		out      releaseNotesCLIArgs
-		seenVer  bool
-		seenDate bool
-		seenPrev bool
+		out  releaseNotesCLIArgs
+		seen = make(map[string]bool)
 	)
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		switch {
-		case arg == "--dry-run":
-			out.dryRun = true
-		case arg == "--check":
-			out.checkMode = true
-		case arg == "--version" || strings.HasPrefix(arg, "--version="):
-			if seenVer {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --version")
-			}
-			val, err := extractFlagValue(args, arg, "--version", &i)
-			if err != nil {
-				return out, err
-			}
-			sv, ok := release.ParseStrictSemVer(val)
-			if !ok {
-				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --version %q (expected strict SemVer 2.0 without +build)", val))
-			}
-			out.version = sv.Bare
-			seenVer = true
-		case arg == "--date" || strings.HasPrefix(arg, "--date="):
-			if seenDate {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --date")
-			}
-			val, err := extractFlagValue(args, arg, "--date", &i)
-			if err != nil {
-				return out, err
-			}
-			out.date = strings.TrimSpace(val)
-			seenDate = true
-		case arg == "--previous" || strings.HasPrefix(arg, "--previous="):
-			if seenPrev {
-				return out, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --previous")
-			}
-			val, err := extractFlagValue(args, arg, "--previous", &i)
-			if err != nil {
-				return out, err
-			}
-			out.previous = strings.TrimSpace(val)
-			seenPrev = true
-		case strings.HasPrefix(arg, "-"):
-			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for release-notes", arg))
-		default:
+		if !strings.HasPrefix(arg, "-") {
 			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for release-notes", arg))
+		}
+		switch arg {
+		case "--dry-run":
+			out.dryRun = true
+			continue
+		case "--check":
+			out.checkMode = true
+			continue
+		}
+		name := arg
+		if eq := strings.IndexByte(arg, '='); eq >= 0 {
+			name = arg[:eq]
+		}
+		switch name {
+		case "--version", "--date", "--previous":
+			if seen[name] {
+				return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("duplicate flag %s", name))
+			}
+			val, err := extractFlagValue(args, arg, name, &i)
+			if err != nil {
+				return out, err
+			}
+			seen[name] = true
+			switch name {
+			case "--version":
+				sv, ok := release.ParseStrictSemVer(val)
+				if !ok {
+					return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --version %q (expected strict SemVer 2.0 without +build)", val))
+				}
+				out.version = sv.Bare
+			case "--date":
+				out.date = strings.TrimSpace(val)
+			case "--previous":
+				out.previous = strings.TrimSpace(val)
+			}
+		default:
+			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for release-notes", arg))
 		}
 	}
 	if out.checkMode && out.dryRun {
@@ -165,17 +158,9 @@ func runReleaseNotes(ctx *Context, args []string) error {
 		}
 		return errcode.Wrap(errcode.ErrInternal, "read CHANGELOG.md", err)
 	}
-	doc, diags := changelog.Parse(clBytes)
-	if len(diags) > 0 {
-		return errcode.New(release.ErrReleaseNotesInvalid, fmt.Sprintf("CHANGELOG.md:%d: %s", diags[0].Line, diags[0].Message))
-	}
-	var sec *changelog.Section
-	for i := range doc.Sections {
-		if !doc.Sections[i].Unreleased && doc.Sections[i].NormVersion == bareVer {
-			cp := doc.Sections[i]
-			sec = &cp
-			break
-		}
+	_, sec, _, err := release.ParseChangelogSection(clBytes, bareVer, release.ErrReleaseNotesInvalid)
+	if err != nil {
+		return err
 	}
 	if sec == nil {
 		return errcode.New(release.ErrReleaseNotesInvalid, fmt.Sprintf("CHANGELOG.md has no section for version %s", bareVer))
@@ -269,25 +254,8 @@ func runReleaseNotes(ctx *Context, args []string) error {
 			out.Written = false
 			out.Noop = true
 		} else {
-			if err := os.MkdirAll(filepath.Dir(htmlFull), 0o755); err != nil {
-				return errcode.Wrap(errcode.ErrInternal, "create release notes dir", err)
-			}
-			tmp, tErr := os.CreateTemp(filepath.Dir(htmlFull), ".mdf-rn-*")
-			if tErr != nil {
-				return errcode.Wrap(errcode.ErrInternal, "create temp html file", tErr)
-			}
-			tmpName := tmp.Name()
-			if _, wErr := tmp.Write(newBytes); wErr != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpName)
-				return errcode.Wrap(errcode.ErrInternal, "write temp html file", wErr)
-			}
-			_ = tmp.Sync()
-			_ = tmp.Close()
-			_ = os.Chmod(tmpName, 0o644)
-			if rErr := os.Rename(tmpName, htmlFull); rErr != nil {
-				_ = os.Remove(tmpName)
-				return errcode.Wrap(errcode.ErrInternal, "rename temp html file", rErr)
+			if err := release.WriteFileAtomic(htmlFull, newBytes, 0o644); err != nil {
+				return err
 			}
 			out.Status = "written"
 			out.Written = true

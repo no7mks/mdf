@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/no7mks/mdf/internal/changelog"
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -477,25 +478,125 @@ func readLocalAnnotatedTag(r gitprobe.GitRunner, dir, tagName string) (tagOID, c
 	return parts[1], parts[2], true
 }
 
+type remoteTagRef struct {
+	RawOID    string
+	PeeledOID string
+}
+
+// parseRemoteTagLSRemote parses `git ls-remote` output (without --refs) into optional branch OID
+// and tag refs keyed by tag name (distinguishing annotated tag OIDs from `^{}` peeled commit OIDs).
+func parseRemoteTagLSRemote(stdout []byte, branchRef string) (branchOID string, tags map[string]remoteTagRef) {
+	tags = make(map[string]remoteTagRef)
+	for _, line := range strings.Split(strings.TrimSpace(string(stdout)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || !forge.IsValidSHA40(fields[0]) {
+			continue
+		}
+		oid, ref := fields[0], fields[1]
+		if branchRef != "" && ref == branchRef {
+			branchOID = oid
+			continue
+		}
+		if strings.HasPrefix(ref, "refs/tags/") {
+			name := strings.TrimPrefix(ref, "refs/tags/")
+			if strings.HasSuffix(name, "^{}") {
+				base := strings.TrimSuffix(name, "^{}")
+				entry := tags[base]
+				entry.PeeledOID = oid
+				tags[base] = entry
+			} else {
+				entry := tags[name]
+				entry.RawOID = oid
+				tags[name] = entry
+			}
+		}
+	}
+	return branchOID, tags
+}
+
+// findUniqueBound returns the unique commit C in oids such that every other X in oids satisfies
+// is-ancestor(X, C) when wantUpper is true, or is-ancestor(C, X) when wantUpper is false.
+func findUniqueBound(r gitprobe.GitRunner, dir string, oids []string, wantUpper bool) (string, bool, error) {
+	if len(oids) == 0 {
+		return "", false, nil
+	}
+	if len(oids) == 1 {
+		return oids[0], true, nil
+	}
+	var winners []string
+	for _, cand := range oids {
+		ok := true
+		for _, other := range oids {
+			if cand == other {
+				continue
+			}
+			a, b := cand, other
+			if wantUpper {
+				a, b = other, cand
+			}
+			anc, err := IsAncestor(r, dir, a, b)
+			if err != nil {
+				return "", false, err
+			}
+			if !anc {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			winners = append(winners, cand)
+		}
+	}
+	if len(winners) != 1 {
+		return "", false, nil
+	}
+	return winners[0], true, nil
+}
+
+// SectionHasItems reports whether a CHANGELOG section contains at least one bullet item.
+func SectionHasItems(sec changelog.Section) bool {
+	if len(sec.DirectItems) > 0 {
+		return true
+	}
+	for _, sub := range sec.Subsections {
+		if len(sub.Items) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// FindChangelogSection locates the non-unreleased section matching bareVer in doc.
+func FindChangelogSection(doc changelog.Document, bareVer string) (*changelog.Section, int) {
+	for i := range doc.Sections {
+		if !doc.Sections[i].Unreleased && doc.Sections[i].NormVersion == bareVer {
+			cp := doc.Sections[i]
+			return &cp, i
+		}
+	}
+	return nil, -1
+}
+
+// ParseChangelogSection parses raw CHANGELOG.md bytes and looks up bareVer, returning structured
+// errors tagged with errCode on parse errors (section may be nil if absent).
+func ParseChangelogSection(raw []byte, bareVer string, errCode errcode.Code) (changelog.Document, *changelog.Section, int, error) {
+	doc, diags := changelog.Parse(raw)
+	if len(diags) > 0 {
+		return changelog.Document{}, nil, -1, errcode.New(errCode, fmt.Sprintf("CHANGELOG.md:%d: %s", diags[0].Line, diags[0].Message))
+	}
+	sec, idx := FindChangelogSection(doc, bareVer)
+	return doc, sec, idx, nil
+}
+
 func readRemoteAnnotatedTag(r gitprobe.GitRunner, dir, remote, tagName string) (tagOID, commitOID string, ok bool) {
 	res, err := r.Run(dir, nil, "--no-optional-locks",
 		"ls-remote", remote, "refs/tags/"+tagName, "refs/tags/"+tagName+"^{}")
 	if err != nil || res.ExitCode != 0 {
 		return "", "", false
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(res.Stdout)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || !forge.IsValidSHA40(fields[0]) {
-			continue
-		}
-		if fields[1] == "refs/tags/"+tagName {
-			tagOID = fields[0]
-		} else if fields[1] == "refs/tags/"+tagName+"^{}" {
-			commitOID = fields[0]
-		}
-	}
-	if tagOID != "" && commitOID != "" {
-		return tagOID, commitOID, true
+	_, tags := parseRemoteTagLSRemote(res.Stdout, "")
+	if ref := tags[tagName]; ref.RawOID != "" && ref.PeeledOID != "" {
+		return ref.RawOID, ref.PeeledOID, true
 	}
 	return "", "", false
 }

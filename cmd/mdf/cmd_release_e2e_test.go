@@ -476,6 +476,30 @@ modules:
 	if code != 0 || errS != "" || !strings.Contains(out, fmt.Sprintf(`"published_commit": %q`, mCommit)) {
 		t.Fatalf("publish 1.2.1 on support/1.2 failed: code=%d out=%q err=%q", code, out, errS)
 	}
+	// B3: Idempotent retry on exact same M returns already_published with zero writes!
+	snapRetry := testutil.SnapshotDir(t, repo)
+	code, out, errS = runInProc(supWT, "publish", "1.2.1", "--target", "support/1.2")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_published"`) {
+		t.Fatalf("support publish retry failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapRetry)
+
+	// B3 conflicts: lightweight tag, wrong commit, and wrong tag body must fail ERR_RELEASE_TAG_CONFLICT with zero writes!
+	for _, tc := range []struct {
+		name  string
+		setup func()
+	}{
+		{"lightweight", func() { runGitDel(t, supWT, "tag", "v1.2.2", mCommit) }},
+		{"wrong_commit", func() { runGitDel(t, supWT, "tag", "-a", "v1.2.2", "-m", "Release v1.2.2", base120) }},
+		{"wrong_body", func() { runGitDel(t, supWT, "tag", "-a", "v1.2.2", "-m", "Conflicting body", mCommit) }},
+	} {
+		tc.setup()
+		snapConf := testutil.SnapshotDir(t, repo)
+		code, out, errS = runInProc(supWT, "publish", "1.2.2", "--target", "support/1.2")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseTagConflict)
+		testutil.AssertRepoUnchanged(t, repo, snapConf)
+		runGitDel(t, supWT, "tag", "-d", "v1.2.2")
+	}
 
 	// V5 positive: trunk-based --sync-tag v1.2.1 syncs ONLY CHANGELOG.md + changes/1.2.1/** and merges cleanly into v4!
 	code, out, errS = runInProc(repo, "start", "chore/sync-v121")

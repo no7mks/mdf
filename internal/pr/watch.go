@@ -100,20 +100,22 @@ type WatchResult struct {
 	RemainingTimeoutSec  int               `json:"remaining_timeout_sec"`
 }
 
-// Watch polls client with exponential backoff until a terminal state, comment handoff, or timeout.
-func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (WatchResult, error) {
-	if client == nil {
-		return WatchResult{}, errcode.New(errcode.ErrInternal, "pr watch requires a non-nil PRClient")
-	}
-	clock := opts.Clock
+type backoffTracker struct {
+	clock             Clock
+	deadline          time.Time
+	initialDelay      time.Duration
+	maxDelay          time.Duration
+	retryDelay        time.Duration
+	transientFailures int
+}
+
+func newBackoffTracker(clock Clock, timeout, initialDelay time.Duration) *backoffTracker {
 	if clock == nil {
 		clock = RealClock{}
 	}
-	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	initialDelay := opts.InitialDelay
 	if initialDelay <= 0 {
 		initialDelay = DefaultInterval
 	}
@@ -121,54 +123,73 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 	if initialDelay > maxDelay {
 		maxDelay = initialDelay
 	}
-
-	deadline := clock.Now().Add(timeout)
-	pollDelay := initialDelay
-	retryDelay := initialDelay
-	staleDelay := initialDelay
-	transientFailures := 0
-	staleAttempts := 0
-
-	sleepCapped := func(d *time.Duration) (timedOut bool, err error) {
-		now := clock.Now()
-		if !now.Before(deadline) {
-			return true, nil
-		}
-		wait := *d
-		if rem := deadline.Sub(now); wait > rem {
-			wait = rem
-		}
-		if err := clock.Sleep(ctx, wait); err != nil {
-			return false, err
-		}
-		next := *d * 2
-		if next > maxDelay {
-			next = maxDelay
-		}
-		*d = next
-		return false, nil
+	return &backoffTracker{
+		clock:        clock,
+		deadline:     clock.Now().Add(timeout),
+		initialDelay: initialDelay,
+		maxDelay:     maxDelay,
+		retryDelay:   initialDelay,
 	}
+}
 
-	handleCallError := func(err error) (retry bool, retErr error) {
-		if ctx.Err() != nil {
-			return false, err
-		}
-		if !forge.IsTransient(err) {
-			return false, err
-		}
-		transientFailures++
-		if transientFailures >= 3 {
-			return false, err
-		}
-		timedOut, sleepErr := sleepCapped(&retryDelay)
-		if sleepErr != nil {
-			return false, sleepErr
-		}
-		if timedOut {
-			return false, err
-		}
+func (b *backoffTracker) remainingSec() int {
+	return remainingSeconds(b.deadline, b.clock.Now())
+}
+
+func (b *backoffTracker) resetTransient() {
+	b.transientFailures = 0
+	b.retryDelay = b.initialDelay
+}
+
+func (b *backoffTracker) sleepCapped(ctx context.Context, d *time.Duration) (timedOut bool, err error) {
+	now := b.clock.Now()
+	if !now.Before(b.deadline) {
 		return true, nil
 	}
+	wait := *d
+	if rem := b.deadline.Sub(now); wait > rem {
+		wait = rem
+	}
+	if err := b.clock.Sleep(ctx, wait); err != nil {
+		return false, err
+	}
+	next := *d * 2
+	if next > b.maxDelay {
+		next = b.maxDelay
+	}
+	*d = next
+	return false, nil
+}
+
+func (b *backoffTracker) handleTransient(ctx context.Context, err error, allowRetry bool) (retry bool, retErr error) {
+	if ctx.Err() != nil || !allowRetry || !forge.IsTransient(err) {
+		return false, err
+	}
+	b.transientFailures++
+	if b.transientFailures >= 3 {
+		return false, err
+	}
+	timedOut, sleepErr := b.sleepCapped(ctx, &b.retryDelay)
+	if sleepErr != nil {
+		return false, sleepErr
+	}
+	if timedOut {
+		return false, err
+	}
+	return true, nil
+}
+
+// Watch polls client with exponential backoff until a terminal state, comment handoff, or timeout.
+func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (WatchResult, error) {
+	if client == nil {
+		return WatchResult{}, errcode.New(errcode.ErrInternal, "pr watch requires a non-nil PRClient")
+	}
+	bt := newBackoffTracker(opts.Clock, opts.Timeout, opts.InitialDelay)
+	pollDelay := bt.initialDelay
+	staleDelay := bt.initialDelay
+	staleAttempts := 0
+	sleepCapped := func(d *time.Duration) (bool, error) { return bt.sleepCapped(ctx, d) }
+	handleCallError := func(err error) (bool, error) { return bt.handleTransient(ctx, err, true) }
 
 	// Resolve PR number by branch if not explicitly given (benefits from transient retry).
 	prNumber := opts.PRNumber
@@ -184,8 +205,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			}
 			return WatchResult{}, retErr
 		}
-		transientFailures = 0
-		retryDelay = initialDelay
+		bt.resetTransient()
 		prNumber = resolved.Number
 	}
 
@@ -212,8 +232,8 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		maxSeenAttempt = make(map[int64]int)
 		knownRunIDs = make(map[int64]bool)
 		staleAttempts = 0
-		staleDelay = initialDelay
-		pollDelay = initialDelay
+		staleDelay = bt.initialDelay
+		pollDelay = bt.initialDelay
 	}
 
 	newResult := func(status WatchStatus, p forge.PullRequest, checks []forge.CheckItem, comments []forge.Comment, rem int) WatchResult {
@@ -241,12 +261,11 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			}
 			return WatchResult{}, retErr
 		}
-		transientFailures = 0
-		retryDelay = initialDelay
+		bt.resetTransient()
 		polls++
 
 		pull := snap.Pull
-		remSec := remainingSeconds(deadline, clock.Now())
+		remSec := bt.remainingSec()
 
 		// Rule #1: locked --head mismatch.
 		if opts.ExpectedHead != "" && pull.HeadSHA != opts.ExpectedHead {
@@ -294,7 +313,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			continue
 		}
 		staleAttempts = 0
-		staleDelay = initialDelay
+		staleDelay = bt.initialDelay
 		recordObservedRuns(checks, maxSeenAttempt, knownRunIDs)
 
 		// Rule #4: comments_updated handoff.
@@ -349,10 +368,9 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			if recheckErr != nil {
 				return WatchResult{}, recheckErr
 			}
-			transientFailures = 0
-			retryDelay = initialDelay
+			bt.resetTransient()
 
-			recheckRem := remainingSeconds(deadline, clock.Now())
+			recheckRem := bt.remainingSec()
 			// H1: verify --head / concurrent advance BEFORE merged/closed/checks_passed.
 			if opts.ExpectedHead != "" && rechecked.HeadSHA != opts.ExpectedHead {
 				res := newResult(StatusHeadChanged, rechecked, checks, snap.Comments, recheckRem)
@@ -374,7 +392,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			}
 		}
 
-		return newResult(StatusChecksPassed, pull, checks, snap.Comments, remainingSeconds(deadline, clock.Now())), nil
+		return newResult(StatusChecksPassed, pull, checks, snap.Comments, bt.remainingSec()), nil
 	}
 }
 

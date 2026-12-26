@@ -1,11 +1,7 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -13,8 +9,6 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/release"
-	"github.com/no7mks/mdf/internal/scope"
-	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
@@ -123,71 +117,6 @@ func parseStartArgs(args []string) (startCLIOpts, error) {
 	return opts, nil
 }
 
-// preflightStartSupport validates branch/worktree/slug conflicts strictly read-only BEFORE
-// PlanSupportLine / EnsureSupportLine touch any support/<M.m> ref or fetch objects.
-func preflightStartSupport(workDir, branch string, gitRunner gitprobe.GitRunner) (worktree.Topology, error) {
-	topo, err := worktree.ResolveTopology(workDir, gitRunner)
-	if err != nil {
-		return worktree.Topology{}, err
-	}
-	chkRes, err := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "check-ref-format", "--branch", branch)
-	if err != nil {
-		return worktree.Topology{}, err
-	}
-	if chkRes.ExitCode != 0 {
-		return worktree.Topology{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid git branch name %q", branch))
-	}
-	repoRoot := topo.CurrentRoot
-	if repoRoot == "" {
-		repoRoot = topo.MainRoot
-	}
-	eff, err := config.LoadEffective(repoRoot, config.Overrides{})
-	if err != nil {
-		return worktree.Topology{}, err
-	}
-	slug, err := worktree.DeriveSlug(branch)
-	if err != nil {
-		return worktree.Topology{}, err
-	}
-	if scope.ClassifyBranch(branch, false, false, "", eff.Repo) == scope.BranchPermanent || strings.EqualFold(slug, "deploy") {
-		return worktree.Topology{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot start protected or reserved branch/slot %q", branch))
-	}
-	if rRes, rErr := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "show-ref", "--verify", "--quiet", "refs/heads/"+branch); rErr != nil {
-		return worktree.Topology{}, rErr
-	} else if rRes.ExitCode == 0 {
-		return worktree.Topology{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("branch %q already exists; use 'mdf to %s'", branch, branch))
-	}
-	wtPath := worktree.CanonicalPath(filepath.Join(topo.WorktreesDir, slug))
-	if _, statErr := os.Lstat(wtPath); statErr == nil {
-		return worktree.Topology{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q already exists", wtPath))
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return worktree.Topology{}, errcode.Wrap(errcode.ErrInternal, "stat target worktree path", statErr)
-	}
-	for _, wt := range topo.Worktrees {
-		if worktree.CanonicalPath(wt.Path) == wtPath {
-			if wt.Prunable {
-				return worktree.Topology{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("stale prunable worktree record at %q; run 'git worktree prune' first", wtPath))
-			}
-			return worktree.Topology{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("worktree path %q is already registered", wtPath))
-		}
-	}
-	st, err := store.Open(topo.CommonDir, slug)
-	if err != nil {
-		return worktree.Topology{}, err
-	}
-	if rawSec, secExists, corrupted, readErr := st.ReadSection("worktree"); readErr != nil {
-		return worktree.Topology{}, readErr
-	} else if secExists && !corrupted {
-		var prev worktree.DeliveryMeta
-		if json.Unmarshal(rawSec, &prev) == nil && prev.Branch != "" && prev.Branch != branch {
-			if oRes, oErr := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "show-ref", "--verify", "--quiet", "refs/heads/"+prev.Branch); oErr == nil && oRes.ExitCode == 0 {
-				return worktree.Topology{}, errcode.New(errcode.ErrWorktreeConflict, fmt.Sprintf("slug %q collides with existing branch %q", slug, prev.Branch))
-			}
-		}
-	}
-	return topo, nil
-}
-
 func runStart(ctx *Context, args []string) error {
 	// Dispatch ONLY release <ver> / release/<ver> here; never intercept normal --from (origin/)support/*.
 	if len(args) > 0 && (args[0] == "release" || release.IsReleaseBranch(args[0])) {
@@ -200,6 +129,7 @@ func runStart(ctx *Context, args []string) error {
 	opts := parsed.StartOptions
 	opts.WorkDir = ctx.WorkDir
 
+	var warnings []string
 	if parsed.supportLine != "" {
 		gitRunner := gitprobe.ExecGitRunner{}
 		workDir, err := resolveWorkDir(ctx)
@@ -207,7 +137,7 @@ func runStart(ctx *Context, args []string) error {
 			return err
 		}
 		// 1) Read-only branch/worktree/slug conflict preflight (zero writes).
-		topo, err := preflightStartSupport(workDir, opts.Branch, gitRunner)
+		topo, err := worktree.PreflightStart(workDir, opts.Branch, gitRunner)
 		if err != nil {
 			return err
 		}
@@ -228,6 +158,9 @@ func runStart(ctx *Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if supPlan.RemoteWarning != "" {
+			warnings = append(warnings, supPlan.RemoteWarning)
+		}
 		// 3) Only after ALL preflights succeed: align/create support/<M.m>, then start worktree!
 		if _, err := release.EnsureSupportLine(supOpts, supPlan); err != nil {
 			return err
@@ -244,6 +177,7 @@ func runStart(ctx *Context, args []string) error {
 		Command:       "start",
 		OK:            true,
 		Data:          res,
+		Warnings:      warnings,
 	}
 	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
