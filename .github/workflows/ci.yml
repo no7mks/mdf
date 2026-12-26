@@ -92,3 +92,186 @@ jobs:
             -f commit_title="chore(delivery): 合入 PR #$PR_NUMBER" \
             -f merge_method=merge \
             -f sha="$HEAD_SHA"
+
+  cold-start-windows:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Native Windows PowerShell 5.1 cold-start verification
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          function Run-Proc([string]$Exe, [string]$ArgLine, [string]$Cwd, [hashtable]$EnvSet = @{}, [string[]]$EnvDel = @()) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo($Exe, $ArgLine)
+            $psi.WorkingDirectory = $Cwd
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+            foreach ($k in $EnvDel) {
+              if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) }
+            }
+            foreach ($k in $EnvSet.Keys) { $psi.EnvironmentVariables[$k] = [string]$EnvSet[$k] }
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $p.WaitForExit()
+            $res = [pscustomobject]@{
+              Code = $p.ExitCode
+              Out  = $outTask.GetAwaiter().GetResult()
+              Err  = $errTask.GetAwaiter().GetResult()
+            }
+            $p.Dispose()
+            return $res
+          }
+
+          function Assert-GoTest($Res, [string[]]$PassNames) {
+            $txt = $Res.Out + $Res.Err
+            Write-Output $txt
+            if ($Res.Code -ne 0) { throw "go test exited $($Res.Code)" }
+            foreach ($name in $PassNames) {
+              if ($txt -cnotmatch "(?m)^--- PASS: $name\b") { throw "Missing PASS for $name" }
+            }
+            if ($txt -cmatch '(?m)^\s*--- SKIP:') { throw 'Unexpected SKIP in go test output' }
+            if ($txt -like '*testing: warning: no tests to run*') { throw 'Empty test selection' }
+          }
+
+          # 1) Prep PATH (strip pwsh/mdf, keep system + go + git + PS 5.1 Desktop) & HEAD audit.
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_SHA) -or [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+            throw 'GITHUB_SHA or RUNNER_TEMP is empty'
+          }
+          $env:PATH = (($env:PATH -split ';') | Where-Object {
+            $d = $_.Trim().Trim('"')
+            $d -and -not (@('pwsh.exe', 'pwsh', 'mdf.exe', 'mdf.cmd', 'mdf.bat', 'mdf.ps1', 'mdf') |
+              Where-Object { Test-Path -LiteralPath (Join-Path $d $_) -PathType Leaf })
+          }) -join ';'
+          $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $psCmd = Get-Command powershell -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          $goCmd = Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          $gitCmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or $PSVersionTable.PSEdition -ne 'Desktop') {
+            throw "Expected Windows PowerShell 5.1 Desktop, got $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          }
+          if (-not $psCmd -or ([System.IO.Path]::GetFullPath($psCmd.Source) -ine [System.IO.Path]::GetFullPath($ps51))) {
+            throw "Expected powershell at $ps51"
+          }
+          if (-not $goCmd -or -not $gitCmd) { throw 'go or git missing in prep PATH' }
+          if ((Get-Command pwsh -ErrorAction SilentlyContinue) -or (Get-Command mdf -ErrorAction SilentlyContinue)) {
+            throw 'pwsh or mdf leaked in prep PATH'
+          }
+          $goExe = $goCmd.Source
+          $gitExe = $gitCmd.Source
+          $repoDir = (Get-Location).ProviderPath
+          $headSha = (git rev-parse --verify 'HEAD^{commit}').Trim()
+          if ($LASTEXITCODE -ne 0 -or $headSha -cne $env:GITHUB_SHA) {
+            throw "HEAD ($headSha) != GITHUB_SHA ($($env:GITHUB_SHA))"
+          }
+          if ((git status --porcelain=v1 | Out-String).Trim()) { throw 'Worktree is not clean' }
+          Write-Output "PREP_AUDIT ps=$($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)) powershell=$($psCmd.Source) go=$goExe git=$gitExe head=$headSha"
+
+          # 2) Single 6-platform bundle build for GITHUB_SHA & checksums audit.
+          $work = Join-Path $env:RUNNER_TEMP ('mdf-win-' + [System.Guid]::NewGuid().ToString('N'))
+          $bundleDir = Join-Path $work 'bundle'
+          $isoCfg = Join-Path $work 'cfg'
+          [void](New-Item -ItemType Directory -Path $bundleDir, $isoCfg -Force)
+          $baseEnv = @{
+            CGO_ENABLED            = '0'
+            GOPROXY                = 'off'
+            GOSUMDB                = 'off'
+            MDF_DIST_WANT_REVISION = $env:GITHUB_SHA
+            MDF_CONFIG_HOME        = $isoCfg
+          }
+          $buildArgs = 'test -count=1 -v -run ^TestReleasePrebuiltBundle$ ./internal/dist ' + "`"-dist.write-bundle=$bundleDir`""
+          Assert-GoTest (Run-Proc $goExe $buildArgs $repoDir $baseEnv @('MDF_DIST_PREBUILT_DIR', 'MDF_TEST_TIER', 'MDF_PERF_10K')) @('TestReleasePrebuiltBundle')
+          $sumPath = Join-Path $bundleDir 'checksums.txt'
+          $sumSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumPath).Hash.ToLowerInvariant()
+          Write-Output "BUNDLE_CHECKSUMS_SHA256=$sumSha`n$([System.IO.File]::ReadAllText($sumPath))"
+
+          # 3) Reuse prebuilt bundle on existing dual dist tests under Windows PowerShell 5.1 (covers hot-cache & #103 recovery).
+          $dualEnv = $baseEnv.Clone()
+          $dualEnv['MDF_TEST_TIER'] = 'release'
+          $dualEnv['MDF_DIST_PREBUILT_DIR'] = $bundleDir
+          $dualArgs = 'test -count=1 -timeout=120s -v -run ^(TestE2EReleaseSixPlatformBundleAndDualTrack|TestBootPs1RealColdStartMatrixN4B5)$ ./internal/dist'
+          Assert-GoTest (Run-Proc $goExe $dualArgs $repoDir $dualEnv @('MDF_PERF_10K')) @('TestE2EReleaseSixPlatformBundleAndDualTrack', 'TestBootPs1RealColdStartMatrixN4B5')
+
+          # 4) Minimal-PATH (PS 5.1 + git.exe only, zero pwsh/go/python/mdf) real cold start against candidate bundle via file:///.
+          $winBin = Join-Path $bundleDir 'mdf-windows-amd64.exe'
+          $bundleUri = ([System.Uri]$bundleDir).AbsoluteUri.TrimEnd('/')
+          $sample = Join-Path $work 'sample repo with spaces'
+          $initCache = Join-Path $work 'init-cache'
+          $coldCache = Join-Path $work 'cold-cache'
+          [void](New-Item -ItemType Directory -Path $sample -Force)
+          git init -q -b main "$sample"
+          if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
+          [System.IO.File]::WriteAllText((Join-Path $sample 'README.md'), "# sample`n")
+          git -C "$sample" add .
+          if ($LASTEXITCODE -ne 0) { throw 'git add failed' }
+          git -C "$sample" -c user.name=MDF -c user.email=ci@example.invalid -c commit.gpgsign=false commit -q -m init
+          if ($LASTEXITCODE -ne 0) { throw 'git commit failed' }
+
+          $initRes = Run-Proc $winBin "init --version v4.0.0 --checksums-sha256 $sumSha --release-base-url `"$bundleUri`"" $sample @{
+            MDF_CACHE_HOME  = $initCache
+            MDF_CONFIG_HOME = $isoCfg
+          }
+          if ($initRes.Code -ne 0 -or $initRes.Err -ne '') {
+            throw "mdf init failed: rc=$($initRes.Code) err=$($initRes.Err)"
+          }
+
+          $minPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$(Split-Path -Parent $gitExe)"
+          $auditPs1 = Join-Path $work 'audit-minpath.ps1'
+          $auditBody = @'
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or $PSVersionTable.PSEdition -ne 'Desktop') {
+            throw "Unexpected child PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          }
+          $g = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $g -or ([System.IO.Path]::GetFullPath($g.Source) -ine [System.IO.Path]::GetFullPath($env:MDF_EXPECT_GIT))) {
+            throw 'Minimal PATH git mismatch'
+          }
+          foreach ($b in @('pwsh', 'mdf', 'go', 'python', 'python3')) {
+            if (Get-Command $b -ErrorAction SilentlyContinue) { throw "Forbidden command leaked into minimal PATH: $b" }
+          }
+          Write-Output "MIN_PATH_OK ps=$($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)) git=$($g.Source)"
+          '@
+          [System.IO.File]::WriteAllText($auditPs1, $auditBody, (New-Object System.Text.UTF8Encoding($false)))
+          $aRes = Run-Proc $ps51 "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$auditPs1`"" $sample @{
+            PATH           = $minPath
+            MDF_EXPECT_GIT = $gitExe
+          }
+          Write-Output ($aRes.Out + $aRes.Err)
+          if ($aRes.Code -ne 0 -or $aRes.Out -notlike '*MIN_PATH_OK*') {
+            throw "Minimal PATH audit failed ($($aRes.Code))"
+          }
+
+          $bootPs1 = Join-Path $sample '.agents\skills\mdf\boot.ps1'
+          $coldRes = Run-Proc $ps51 "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$bootPs1`" status" $sample @{
+            PATH                 = $minPath
+            MDF_NO_SHIM          = '1'
+            MDF_CACHE_HOME       = $coldCache
+            MDF_CONFIG_HOME      = $isoCfg
+            MDF_RELEASE_BASE_URL = $bundleUri
+          }
+          if ($coldRes.Code -ne 0 -or $coldRes.Err -ne '' -or -not ($coldRes.Out | ConvertFrom-Json).ok) {
+            throw "Empty-cache cold start failed: rc=$($coldRes.Code) err=$($coldRes.Err) out=$($coldRes.Out)"
+          }
+          $slot = Join-Path $coldCache ("versions\v4.0.0\windows-amd64\" + $sumSha.Substring(0, 16))
+          if (-not (Test-Path -LiteralPath (Join-Path $slot '.ready') -PathType Leaf)) {
+            throw "Cold start did not materialize .ready in $slot"
+          }
+          Write-Output "WINDOWS_COLD_START_OK slot=$slot"

@@ -76,6 +76,43 @@ func TestSkillMDEmbedAndBudget(t *testing.T) {
 		}
 		prevLine = idx
 	}
+
+	// Verify SLOT:3 intro and SLOT:3.1 are populated with check/verify guidance and zero placeholder text.
+	slot3Begin := strings.Index(content, "<!-- SLOT:3:BEGIN -->")
+	slot31Begin := strings.Index(content, "<!-- SLOT:3.1:BEGIN -->")
+	slot31End := strings.Index(content, "<!-- SLOT:3.1:END -->")
+	if slot3Begin < 0 || slot31Begin <= slot3Begin || slot31End <= slot31Begin {
+		t.Fatalf("SkillMD missing valid SLOT:3 / SLOT:3.1 markers (s3=%d s31b=%d s31e=%d)", slot3Begin, slot31Begin, slot31End)
+	}
+	slot3Intro := content[slot3Begin:slot31Begin]
+	slot31 := content[slot31Begin:slot31End]
+	for _, forbidden := range []string{"预留", "占位", "Wave", "Step ", "并行锚点", "internal/", "R_sync", "方案 A"} {
+		if strings.Contains(slot3Intro, forbidden) {
+			t.Errorf("SLOT:3 intro contains forbidden placeholder/internal term %q", forbidden)
+		}
+		if strings.Contains(slot31, forbidden) {
+			t.Errorf("SLOT:3.1 contains forbidden placeholder/internal term %q", forbidden)
+		}
+	}
+	for _, anchor := range []string{
+		"$mdf check",
+		"$mdf validate",
+		"$mdf verify",
+		"config.missing_ref",
+		"dead_link",
+		"changelog.invalid",
+		"unowned_source",
+		"undocumented_module",
+		"tracks.empty",
+		"orphan_fact_doc",
+		"--rerun-failed",
+		"--require-test",
+		"extra_inputs",
+	} {
+		if !strings.Contains(slot31, anchor) {
+			t.Errorf("SLOT:3.1 missing required anchor %q", anchor)
+		}
+	}
 }
 
 func TestOpenAIYAMLEmbed(t *testing.T) {

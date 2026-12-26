@@ -78,21 +78,19 @@ disable-model-invocation: true
 
 ## 3. 增量验证、对抗审查与事实对齐（Verify, Review & Fact）
 
-- **状态**：聚合章节（内含 3 个独立子槽位，供 Wave 1–2 并行填充）。
-- **统一准则**：所有检查遵循“空集即绿灯”与“文档/代码硬隔离”，只拦截真实工程风险。
-- **并行锚点**：以下三个三级子节彼此保持 `>= 5` 行固定隔离上下文。
-- **证据纪律**：负向路径须精确核验机器错误码并保证目录与 `.git/**` 零副作用。
-- **续办保障**：缓存缺失或历史改写时直接重算缺口，永不拒绝续办。
+- **正交判定与确定性校验**：`verify`、`cr`、`fa` 三域按各自独立输入指纹正交判定（互不连带击穿），`check` 执行 100% 确定性静态结构与链接校验，聚焦真实工程风险。
+- **空集直通与硬隔离**：待检业务义务为空时 `0ms` 静默通过；普通文档、`changes/**`、`CHANGELOG.md`、通用 `AGENTS.md` 与受管薄入口默认硬隔离在应用测试与业务审查之外。
+- **双视图隔离与收口末检**：工作区 `W` 与已提交 `H`（`--candidate head`）视图与缓存严格隔离，收口前在最终提交 `H` 上执行确定性末检。
+- **缺口重算与零副作用纪律**：缓存缺失或历史改写时自动回退净 diff 重算缺口、永不拒绝续办；所有拒绝与错误路径保持精确机器错误码、标准输出为空且目录与 `.git/**` 零副作用。
 
 <!-- SLOT:3.1:BEGIN -->
 
 ### 3.1 确定性检查与增量验证（check / verify）
 
-- **状态**：预留子槽位（由 Step 2A / 2C 填充）。
-- **规划职责**：`check` 静态双向索引校验与 `verify` 增量模块测试引擎。
-- **并行锚点**：独立于 `3.2` 与 `3.3` 子槽位维护。
-- **隔离约定**：纯文档与薄入口改动零应用测试派发。
-- **复用原则**：失败点名重跑不冒充完整套件通过。
+- **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
+- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包计算受影响模块并按拓扑波次执行 `test_cmd`/`lint_cmd`。
+- **硬隔离与保守展开边界**：纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
+- **缓存与复跑防假绿纪律**：较新失败立即覆盖旧绿灯、运行期文件变动不写缓存；`--rerun-failed` 与窄范围 `--module` 仅用于定位复测，不冒充完整套件通过；Bug `Regression:` 与 `--require-test` 须在原完整套件内实跑通过，跳过或过滤即拦截。
 
 <!-- SLOT:3.1:END -->
 
