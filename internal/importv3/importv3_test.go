@@ -2073,3 +2073,175 @@ func TestGitN10N12N13N14MigrationBlockersAndPreservation(t *testing.T) {
 		t.Fatalf("N-14(3) rerun corrupted fragment must STILL be blocked by isMigrationOwned: err=%v out=%+v", err, outFrag2)
 	}
 }
+
+func seedR5Case1OrphanRepo(t *testing.T) string {
+	t.Helper()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/core/app.ts", "export const ok = true;\n")
+	writeFile(t, repo, "notes/ref.md", "# Reference Note\n")
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\ncloseout: {mode: pr, provider: github}\nimplementation_roots:\n  - \"src/**\"\nbaselines:\n  system_boundary:\n    status: documented\n    path: \"docs/system/app/overview.md\"\n")
+	writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo, "docs/README.md", "# Docs Index\n\n- [App](system/app/overview.md)\n- [Misc](system/misc/note.md)\n")
+	writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: \"Overview\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# Overview\n\nSee [Misc](../misc/note.md).\n")
+	writeFile(t, repo, "docs/system/misc/note.md", "---\ntitle: \"Misc Note\"\nevidence:\n  - path: \"notes/ref.md\"\n---\n# Misc Note\n\nPreexisting unowned Case-1 orphan with inbound links.\n")
+	writeFile(t, repo, "docs/proposals/prp-r5.md", "---\nid: prp-r5\ntype: proposal\nstatus: ready\n---\n# R5 Active Proposal\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed R5 repo")
+	return repo
+}
+
+func TestGitR5PreexistingCase1OrphanAndNewOrphanBlockers(t *testing.T) {
+	t.Parallel()
+
+	// 1) Preexisting Case-1 orphan (unowned, no code tracks, no outbound fact link, WITH inbound links):
+	//    preview & apply1 continue with honest disclosure, apply2 is noop, standalone check --full remains strict!
+	repo1 := seedR5Case1OrphanRepo(t)
+	snapPlan := testutil.SnapshotDir(t, repo1)
+	mock1 := newMockWorkItemClient()
+
+	planRes, err := Run(context.Background(), Options{RepoRoot: repo1, Plan: true, Unpinned: true, RepoSlug: "synth/r5", Client: mock1})
+	if err != nil || planRes.Applied || planRes.CheckFullReady || len(planRes.CheckFindings) != 1 || planRes.CheckFindings[0].Rule != check.RuleOrphanFactDoc || planRes.CheckFindings[0].Path != "docs/system/misc/note.md" {
+		t.Fatalf("R5 preview unexpected: err=%v res=%+v", err, planRes)
+	}
+	if strings.Contains(strings.Join(planRes.Warnings, "\n"), "will block --apply") {
+		t.Fatalf("R5 preview misclassified preexisting Case-1 orphan as blocking: warnings=%v", planRes.Warnings)
+	}
+	testutil.AssertRepoUnchanged(t, repo1, snapPlan)
+	if mock1.createCalls != 0 {
+		t.Fatalf("R5 preview must perform 0 remote creates, got %d", mock1.createCalls)
+	}
+
+	res1, err := Run(context.Background(), Options{RepoRoot: repo1, Apply: true, Unpinned: true, RepoSlug: "synth/r5", Client: mock1})
+	if err != nil || !res1.Applied || res1.CheckFullReady || res1.WorkItems.Created != 1 || !reflect.DeepEqual(res1.CheckFindings, planRes.CheckFindings) {
+		t.Fatalf("R5 apply1 failed: err=%v res=%+v", err, res1)
+	}
+	snapAfter1 := testutil.SnapshotDir(t, repo1)
+
+	res2, err := Run(context.Background(), Options{RepoRoot: repo1, Apply: true, Unpinned: true, RepoSlug: "synth/r5", Client: mock1})
+	if err != nil || !res2.Noop || res2.Applied || res2.CheckFullReady || len(res2.WrittenFiles) != 0 || res2.WorkItems.Created != 0 || res2.WorkItems.Updated != 0 || !reflect.DeepEqual(res2.CheckFindings, res1.CheckFindings) {
+		t.Fatalf("R5 apply2 noop unexpected: err=%v res=%+v", err, res2)
+	}
+	testutil.AssertRepoUnchanged(t, repo1, snapAfter1)
+
+	rInfo1, _ := gitprobe.DiscoverRepo(repo1)
+	diskRep1, diskErr1 := verifyPostWriteOnDisk(rInfo1, "main", gitprobe.ExecGitRunner{})
+	testutil.AssertErrCode(t, diskErr1, errcode.ErrCheckFailed)
+	if !reflect.DeepEqual(diskRep1.Findings, res1.CheckFindings) {
+		t.Fatalf("R5 standalone check --full mismatch: got %+v want %+v", diskRep1.Findings, res1.CheckFindings)
+	}
+
+	// 2) Combined R5 preexisting Case-1 orphan + newly introduced breakage (link to removed mdf_entry.py):
+	//    blocked with 0 writes & 0 remote creates; removing only new breakage recovers in-place with R5 disclosed.
+	repo2 := seedR5Case1OrphanRepo(t)
+	origNote := readFileStr(t, repo2, "docs/system/misc/note.md")
+	writeFile(t, repo2, "docs/system/misc/note.md", origNote+"\nBroken: [legacy](../../../.agents/skills/mdf/mdf_entry.py).\n")
+	snap2 := testutil.SnapshotDir(t, repo2)
+	mock2 := newMockWorkItemClient()
+
+	_, err = Run(context.Background(), Options{RepoRoot: repo2, Apply: true, Unpinned: true, RepoSlug: "synth/r5b", Client: mock2})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo2, snap2)
+	if mock2.createCalls != 0 {
+		t.Fatalf("R5 combined blocker must perform 0 remote creates, got %d", mock2.createCalls)
+	}
+	writeFile(t, repo2, "docs/system/misc/note.md", origNote)
+	rec2, err := Run(context.Background(), Options{RepoRoot: repo2, Apply: true, Unpinned: true, RepoSlug: "synth/r5b", Client: mock2})
+	if err != nil || !rec2.Applied || rec2.CheckFullReady || rec2.WorkItems.Created != 1 || len(rec2.CheckFindings) != 1 || rec2.CheckFindings[0].Rule != check.RuleOrphanFactDoc {
+		t.Fatalf("R5 combined recovery unexpected: err=%v res=%+v", err, rec2)
+	}
+	rec2Noop, err := Run(context.Background(), Options{RepoRoot: repo2, Apply: true, Unpinned: true, RepoSlug: "synth/r5b", Client: mock2})
+	if err != nil || !rec2Noop.Noop || rec2Noop.CheckFullReady || !reflect.DeepEqual(rec2Noop.CheckFindings, rec2.CheckFindings) {
+		t.Fatalf("R5 combined rerun noop unexpected: err=%v res=%+v", err, rec2Noop)
+	}
+
+	// 3) Previously owned doc (with inbound link) losing module ownership via --force config rewrite ->
+	//    newly becomes Case-1 orphan in Cand (NOT orphan in Pre) -> MUST block with 0 writes & 0 remote creates,
+	//    and recover in-place once linked to an existing fact doc!
+	repo3 := testutil.InitTempGitRepo(t)
+	runGit(t, repo3, "branch", "-M", "main")
+	writeFile(t, repo3, "src/core/app.ts", "export const ok = true;\n")
+	writeFile(t, repo3, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo3, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\ncloseout: {mode: pr, provider: github}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo3, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo3, ".mdf/config.yaml", "trunk: main\nmerge_mode: pr\nsource_roots:\n  - src\nfact_roots:\n  - docs/system\n  - docs/README.md\nmodules:\n  app:\n    path: src/core\n    docs:\n      - docs/system/app\n      - docs/system/extra/owned-leaf.md\n")
+	writeFile(t, repo3, "docs/README.md", "# Docs\n\n- [App](system/app/overview.md)\n- [Owned](system/extra/owned-leaf.md)\n")
+	writeFile(t, repo3, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\n")
+	writeFile(t, repo3, "docs/system/extra/owned-leaf.md", "# Owned Leaf\n\nPreviously owned by app with inbound link from docs/README.md.\n")
+	writeFile(t, repo3, "docs/proposals/prp-r5c.md", "---\nid: prp-r5c\ntype: proposal\nstatus: ready\n---\n# R5c\n")
+	runGit(t, repo3, "add", ".")
+	runGit(t, repo3, "commit", "-m", "chore: seed R5 lost-ownership repo")
+
+	snap3 := testutil.SnapshotDir(t, repo3)
+	mock3 := newMockWorkItemClient()
+	_, err = Run(context.Background(), Options{RepoRoot: repo3, Apply: true, Unpinned: true, Force: true, RepoSlug: "synth/r5c", Client: mock3})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo3, snap3)
+	if mock3.createCalls != 0 {
+		t.Fatalf("lost-ownership blocker must perform 0 remote creates, got %d", mock3.createCalls)
+	}
+	// Same-site recovery: connect owned-leaf.md to overview.md.
+	writeFile(t, repo3, "docs/system/extra/owned-leaf.md", "# Owned Leaf\n\nSee [App](../app/overview.md).\n")
+	rec3, err := Run(context.Background(), Options{RepoRoot: repo3, Apply: true, Unpinned: true, Force: true, RepoSlug: "synth/r5c", Client: mock3})
+	if err != nil || !rec3.Applied || !rec3.CheckFullReady || rec3.WorkItems.Created != 1 {
+		t.Fatalf("lost-ownership recovery failed: err=%v res=%+v", err, rec3)
+	}
+
+	// 4) Previously unowned doc (with inbound link) that had outbound link to a custom fact_root doc
+	//    becomes newly orphaned when --force drops that custom fact_root -> MUST block with 0 writes & 0 remote,
+	//    and recover in-place when linked to docs/system/app/overview.md!
+	repo4 := testutil.InitTempGitRepo(t)
+	runGit(t, repo4, "branch", "-M", "main")
+	writeFile(t, repo4, "src/core/app.ts", "export const ok = true;\n")
+	writeFile(t, repo4, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo4, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\ncloseout: {mode: pr, provider: github}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo4, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo4, ".mdf/config.yaml", "trunk: main\nmerge_mode: pr\nsource_roots:\n  - src\nfact_roots:\n  - docs/system\n  - docs/custom\n  - docs/README.md\nmodules:\n  app:\n    path: src/core\n")
+	writeFile(t, repo4, "docs/README.md", "# Docs\n\n- [Misc](system/misc/note.md)\n")
+	writeFile(t, repo4, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\n")
+	writeFile(t, repo4, "docs/custom/ref.md", "# Custom Fact Ref\n\nSee [App](../system/app/overview.md).\n")
+	writeFile(t, repo4, "docs/system/misc/note.md", "# Misc Note\n\nSee [Custom Ref](../../custom/ref.md).\n")
+	writeFile(t, repo4, "docs/proposals/prp-r5d.md", "---\nid: prp-r5d\ntype: proposal\nstatus: ready\n---\n# R5d\n")
+	runGit(t, repo4, "add", ".")
+	runGit(t, repo4, "commit", "-m", "chore: seed R5 config-induced orphan repo")
+
+	snap4 := testutil.SnapshotDir(t, repo4)
+	mock4 := newMockWorkItemClient()
+	_, err = Run(context.Background(), Options{RepoRoot: repo4, Apply: true, Unpinned: true, Force: true, RepoSlug: "synth/r5d", Client: mock4})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo4, snap4)
+	if mock4.createCalls != 0 {
+		t.Fatalf("config-induced orphan blocker must perform 0 remote creates, got %d", mock4.createCalls)
+	}
+	// Same-site recovery: point note.md to docs/system/app/overview.md.
+	writeFile(t, repo4, "docs/system/misc/note.md", "# Misc Note\n\nSee [App](../app/overview.md).\n")
+	rec4, err := Run(context.Background(), Options{RepoRoot: repo4, Apply: true, Unpinned: true, Force: true, RepoSlug: "synth/r5d", Client: mock4})
+	if err != nil || !rec4.Applied || !rec4.CheckFullReady || rec4.WorkItems.Created != 1 {
+		t.Fatalf("config-induced orphan recovery failed: err=%v res=%+v", err, rec4)
+	}
+
+	// 5) Previously owned & navigated module leaf losing its inbound navigation link in overlay ->
+	//    MUST still be classified as blocking (not orphan in Pre).
+	repo5 := testutil.InitTempGitRepo(t)
+	runGit(t, repo5, "branch", "-M", "main")
+	writeFile(t, repo5, "src/core/app.ts", "export const ok = true;\n")
+	writeFile(t, repo5, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo5, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo5, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\n\nSee [Leaf](leaf.md).\n")
+	writeFile(t, repo5, "docs/system/app/leaf.md", "# Leaf\n\nNavigated from overview.\n")
+	runGit(t, repo5, "add", ".")
+	runGit(t, repo5, "commit", "-m", "chore: seed R5 lost-navigation repo")
+
+	rInfo5, _ := gitprobe.DiscoverRepo(repo5)
+	an5, err := analyzeV3Repo(rInfo5, Options{RepoRoot: repo5, Apply: true, Unpinned: true}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovLostNav := collectBusinessOverlayFiles(an5, an5.V3CfgBytes, dist.EnsureManagedGitignore(nil))
+	ovLostNav["docs/system/app/overview.md"] = []byte("---\ntracks:\n  - \"src/core/app.ts\"\n---\n# App\n\nLink to leaf dropped.\n")
+	outLostNav, err := classifyMigrationFindings(repo5, an5, an5.TargetCfg, ovLostNav, false, false, false)
+	if err != nil || len(outLostNav.Blocking) != 1 || outLostNav.Blocking[0].Rule != check.RuleOrphanFactDoc || outLostNav.Blocking[0].Path != "docs/system/app/leaf.md" {
+		t.Fatalf("lost-navigation leaf must be blocked: err=%v out=%+v", err, outLostNav)
+	}
+}

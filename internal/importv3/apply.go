@@ -732,16 +732,11 @@ func classifyMigrationFindings(
 		}
 		return raw, nil
 	}
-	preIdx, idxErr := factindex.Build(preCfg, baseTree, preReader)
-	if idxErr != nil {
-		return migrationCheckOutcome{}, idxErr
-	}
 	preRep, preErr := check.Run(check.Input{
-		Mode:        check.ModeFull,
-		Config:      preCfg,
-		TargetTree:  baseTree,
-		TargetIndex: preIdx,
-		ReadBlob:    preReader,
+		Mode:       check.ModeFull,
+		Config:     preCfg,
+		TargetTree: baseTree,
+		ReadBlob:   preReader,
 	})
 	if preErr != nil {
 		if code, ok := errcode.CodeOf(preErr); !ok || code != errcode.ErrCheckFailed {
@@ -803,12 +798,11 @@ func classifyMigrationFindings(
 		case check.RuleDeadLink:
 			preexisting = existedInBase && !isMigrationOwned(f.Path) && consumePre(k)
 		case check.RuleOrphanFactDoc:
+			// Pre runs factindex's exact Case-1/Case-2 orphan predicate; consumePre(k) proves f.Path was already an orphan before migration.
 			inStdFactDir := strings.HasPrefix(f.Path, "docs/system/") || strings.HasPrefix(f.Path, "docs/user-guide/")
 			preexisting = existedInBase &&
 				inStdFactDir &&
 				!an.DocLostRemovedEvidence[f.Path] &&
-				len(preIdx.InboundDocs[f.Path]) == 0 &&
-				len(preIdx.DocExactSources[f.Path]) == 0 &&
 				consumePre(k)
 		}
 		if preexisting {
