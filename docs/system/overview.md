@@ -36,7 +36,7 @@ Layer 2（正交垂直领域包 — 彼此零互相 import）
 
 Layer 3（单一权威路由与一次性迁移器）
   ├── internal/route            [已落位 · Step 4A/5B] 唯一纯只读 route.Evaluate()（普通流 + Release Pre-Publish/Post-Publish `R_sync` 路由、check/fact 硬隔离、W/H 收口核对、已合入零重跑短路）、StallTracker 三轮止损与单阶段 !sudo SkipRecord
-  └── internal/importv3         [后续 Wave 5]
+  └── internal/importv3         [已落位 · Step 6B]  一次性 v3 → v4 迁移器（`init --from-v3`）：只读预览零写入、多源解析与 `origin/*` 回退、`develop` 在途与 `trunk` 落地分离、`(repo_id, source_id)` 两阶段防重收敛、外层快照回滚与保 Pin 二跑 `noop`
 
 Layer 4（薄 CLI 接线与测试专用底座）
   ├── cmd/mdf                   [已落位 · Step 0–5B] main.go + Registry（含 Hidden 内部命令）+ `provider.go` 统一解析 + 分文件 init() 自注册命令（help / status / check / validate / jot / rfc / prp / tree / next? / start / fix / to / clarify / design / implement / squash / verify / cr / code-review / fa / fact-audit / fu / fact-update / consolidate / release-notes / publish / next / deliver / pr / merge / close-out / init / upgrade）
@@ -67,6 +67,7 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | [`internal/workitem`](../../internal/workitem/workitem.go) | Layer 2 | 平台中立工作项引擎（零同层与具体平台 import）：四类唯一左前缀解析、`<common-dir>/mdf/workitems-cache.json` 无锁原子缓存、本机私有 `<UserConfigDir>/jots/<repo-id>.md` 保护、`jot/promote` 同号原位收敛、`rfc` 期望盲审名单/脱敏/升版/当前版全票定稿、`tree` 就绪度、Bug 显式必测回归纯内存核验与分片自动关单防护。 |
 | [`internal/release`](../../internal/release/release.go) | Layer 2 | 冻结切点 Release 与 `support/<M.m>` 维护线引擎：拓扑 + SemVer 双基线 `ResolveLastTag` 与空切点拦截、`Reconcile` 双基线对账与完整/部分 `revert` 判定、暖纸离线 HTML + 4 态 QA 渲染与零外链自检、`PlanSupportLine`/`EnsureSupportLine` 只读预检与按需取对象快进、`InspectRemoteAndLocalTag`/`Publish` 幂等打标锁定 `R` 与 `SyncChangelogFromTag` 纯记录同步。 |
 | [`internal/route`](../../internal/route/route.go) | Layer 3 | 单一权威只读路由函数 `Evaluate()`（普通交付与 Release Pre-Publish / Post-Publish `R_sync` 路由、`check`/`fact` 硬隔离、`ModeStatus` 零文档扫描、`O(1)` 对称 Pin 前置核验、`W/H` 收口核对与远端已合入零重跑短路），以及 `"route"` 分段 `StallTracker` 三轮止损与按阶段独立存储的 `!sudo` `SkipRecord`。 |
+| [`internal/importv3`](../../internal/importv3/apply.go) | Layer 3 | 一次性 v3 迁移器（仅经 `mdf init --from-v3` 触发，日常命令零 v3 分支）：`.mdf/{manifest,modules}.yaml` 映射、多 `sourceset`/多分类 `CHANGE.md`/`mdf-test-links`（`active`/`restored`/`removed`）与 `origin/*` 分支回退、`develop` 在途与 `trunk` 落地分离、按 `(repo_id, source_id)` 两阶段幂等建单与 `closed`/`support/*`/标题前缀保护、未提交手改与自定义入口保护、保 Pin `noop` 短路、外层快照事务与盘后真实 `check --full` 统一回滚。 |
 | [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry`（支持 `Hidden` 内部协议 `__dist`）、`provider.go` 统一解析与分文件 `init()` 自注册命令（`help`、`status`、`check`、`validate`、`jot`、`rfc`、`prp`、`tree`、`next?`、`start`、`fix`、`to`、`clarify`、`design`、`implement`、`squash`、`verify`、`cr`、`code-review`、`fa`、`fact-audit`、`fu`、`fact-update`、`consolidate`、`release-notes`、`publish`、`next`、`deliver`、`pr`、`merge`、`close-out`、`init`、`upgrade`）。 |
 | [`internal/testutil`](../../internal/testutil/testutil.go) | Layer 4 | 测试专用：`AssertErrCode`、`AssertExitErrCode`、`SnapshotDir`、`AssertRepoUnchanged`、`InitTempGitRepo`、`BuildSynthRepo`、`BuildSynthCheckRepo`、`GitCallCounter`、`RequireReleaseTier`；生产代码严禁引用。 |
 | [`.mdf/config.yaml`](../../.mdf/config.yaml) | Config | 本仓自身 Repo-Scope 配置（`trunk: v4`，`merge_mode: pr`，声明当前已落位各模块及其 `depends_on`，无薄入口、无 pin；模块清单以该配置文件为准）。 |

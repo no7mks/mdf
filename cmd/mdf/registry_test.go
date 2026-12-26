@@ -440,4 +440,31 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 			}
 		}
 	}
+
+	// 10) Step 6B layered DAG assertion: importv3 (L3, parallel to route, zero route/provider/cli/testutil imports).
+	importV3Allowed := map[string]bool{
+		modPrefix + "internal/errcode":   true,
+		modPrefix + "internal/config":    true,
+		modPrefix + "internal/dispatch":  true,
+		modPrefix + "skills/mdf":         true,
+		modPrefix + "internal/gitprobe":  true,
+		modPrefix + "internal/scope":     true,
+		modPrefix + "internal/store":     true,
+		modPrefix + "internal/factindex": true,
+		modPrefix + "internal/changelog": true,
+		modPrefix + "internal/forge":     true,
+		modPrefix + "internal/dist":      true,
+		modPrefix + "internal/workitem":  true,
+		modPrefix + "internal/check":     true,
+		modPrefix + "internal/release":   true,
+	}
+	if impPkg, ok := pkgs[modPrefix+"internal/importv3"]; !ok {
+		t.Fatalf("expected package internal/importv3 in go list")
+	} else {
+		for dep := range internalDeps(impPkg.Deps) {
+			if !importV3Allowed[dep] {
+				t.Errorf("internal/importv3 has forbidden internal dependency %q (must not import route, forge providers, cmd/mdf, or testutil)", dep)
+			}
+		}
+	}
 }

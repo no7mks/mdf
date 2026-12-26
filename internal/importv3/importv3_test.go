@@ -1,0 +1,1478 @@
+package importv3
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/check"
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dist"
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/factindex"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/workitem"
+)
+
+// --- Shared mock Forge WorkItemClient for deterministic unit, fault-injection & race tests ---
+
+type mockWorkItemClient struct {
+	mu               sync.Mutex
+	items            map[string]forge.WorkItem
+	nextID           int
+	listCalls        int
+	createCalls      int
+	updateCalls      int
+	lastUpdates      []forge.UpdateWorkItemInput
+	listErr          error
+	listSyncState    forge.SyncState
+	failCreateAt     int // 1-based call index to fail after persisting or before persisting
+	persistOnFail    bool
+	createErr        error
+	feishuPrefixMode bool // returns ID="PRP-01A2" and Title="[FINAL] PRP-01A2: <title>"
+	returnEmptyID    bool
+	degradedStatus   bool
+}
+
+func newMockWorkItemClient() *mockWorkItemClient {
+	return &mockWorkItemClient{
+		items:         make(map[string]forge.WorkItem),
+		nextID:        1,
+		listSyncState: forge.SyncSynced,
+	}
+}
+
+func (m *mockWorkItemClient) GetWorkItem(_ context.Context, id string) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it, ok := m.items[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "not found: "+id)
+	}
+	return it, nil
+}
+
+func (m *mockWorkItemClient) ListWorkItems(_ context.Context, _ forge.ListWorkItemsOptions) (forge.ListWorkItemsResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.listCalls++
+	if m.listErr != nil {
+		return forge.ListWorkItemsResult{}, m.listErr
+	}
+	out := make([]forge.WorkItem, 0, len(m.items))
+	for _, it := range m.items {
+		out = append(out, it)
+	}
+	return forge.ListWorkItemsResult{Items: out, SyncState: m.listSyncState}, nil
+}
+
+func (m *mockWorkItemClient) CreateWorkItem(_ context.Context, in forge.CreateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.createCalls++
+	if m.failCreateAt > 0 && m.createCalls == m.failCreateAt && !m.persistOnFail {
+		return forge.WorkItem{}, m.createErr
+	}
+	n := m.nextID
+	m.nextID++
+	id := fmt.Sprintf("#%d", n)
+	title := in.Title
+	if m.feishuPrefixMode {
+		id = fmt.Sprintf("PRP-%04X", n)
+		parsed := workitem.ParseTitle(in.Title)
+		if parsed.Valid {
+			title = parsed.RawPrefix + " " + id + ": " + parsed.BodyTitle
+		}
+	}
+	if m.returnEmptyID {
+		id = ""
+	}
+	st := in.Status
+	if m.degradedStatus {
+		st = ""
+	}
+	it := forge.WorkItem{
+		ID:        id,
+		Number:    n,
+		Title:     title,
+		Body:      in.Body,
+		State:     "open",
+		Kind:      in.Kind,
+		Status:    st,
+		Degraded:  m.degradedStatus,
+		URL:       "https://mock.invalid/item/" + strings.TrimPrefix(id, "#"),
+		SyncState: forge.SyncSynced,
+	}
+	m.items[id] = it
+	if m.failCreateAt > 0 && m.createCalls == m.failCreateAt && m.persistOnFail {
+		return forge.WorkItem{}, m.createErr
+	}
+	return it, nil
+}
+
+func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updateCalls++
+	m.lastUpdates = append(m.lastUpdates, in)
+	it, ok := m.items[id]
+	if !ok {
+		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "not found: "+id)
+	}
+	if in.Title != nil {
+		it.Title = *in.Title
+	}
+	if in.Body != nil {
+		it.Body = *in.Body
+	}
+	if in.Kind != nil {
+		it.Kind = *in.Kind
+	}
+	if in.Status != nil {
+		it.Status = *in.Status
+	}
+	m.items[id] = it
+	return it, nil
+}
+
+func (m *mockWorkItemClient) CloseWorkItem(_ context.Context, id string, _ forge.CloseWorkItemInput) (forge.WorkItem, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it := m.items[id]
+	it.State = "closed"
+	m.items[id] = it
+	return it, nil
+}
+
+func (m *mockWorkItemClient) AddWorkItemComment(_ context.Context, _ string, _ string) error {
+	return nil
+}
+
+func (m *mockWorkItemClient) ListOpenPRsReferencing(_ context.Context, _ string, _ int) (forge.ReferencingPRsResult, error) {
+	return forge.ReferencingPRsResult{SyncState: forge.SyncSynced}, nil
+}
+
+func (m *mockWorkItemClient) FormatWorkItemRef(id string) string { return id }
+func (m *mockWorkItemClient) HasAutoCloseKeyword(string, string) bool {
+	return false
+}
+func (m *mockWorkItemClient) ExtractReferencedWorkItems(string) []string { return nil }
+
+// --- Shared repo & mock release helpers ---
+
+var (
+	testBinOnce sync.Once
+	testBinPath string
+	testBinErr  error
+)
+
+func getSharedTestMdfBin(t *testing.T) string {
+	t.Helper()
+	testBinOnce.Do(func() {
+		wd, err := os.Getwd()
+		if err != nil {
+			testBinErr = err
+			return
+		}
+		repoRoot := filepath.Clean(filepath.Join(wd, "..", ".."))
+		dir, err := os.MkdirTemp("", "mdf-importv3-bin-*")
+		if err != nil {
+			testBinErr = err
+			return
+		}
+		out := filepath.Join(dir, dist.HostTarget().BinaryName())
+		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", out, "./cmd/mdf")
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
+		if b, err := cmd.CombinedOutput(); err != nil {
+			testBinErr = fmt.Errorf("go build mdf: %w\n%s", err, b)
+			return
+		}
+		testBinPath = out
+	})
+	if testBinErr != nil {
+		t.Fatalf("build shared test binary: %v", testBinErr)
+	}
+	return testBinPath
+}
+
+func startMockReleaseServer(t *testing.T, hostBinPath string) (baseURL, checksumsSHA string) {
+	t.Helper()
+	hostBytes, err := os.ReadFile(hostBinPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := dist.HostTarget()
+	assets := make(map[string][]byte, 6)
+	sums := make(map[string]string, 6)
+	for _, tgt := range dist.SupportedTargets() {
+		name := tgt.AssetName()
+		if tgt == host {
+			assets[name] = hostBytes
+			sums[name] = dist.SHA256Bytes(hostBytes)
+		} else {
+			synth := []byte("synth-" + name)
+			assets[name] = synth
+			sums[name] = dist.SHA256Bytes(synth)
+		}
+	}
+	csText, err := dist.FormatChecksums(sums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if name == dist.ChecksumsFilename {
+			_, _ = w.Write([]byte(csText))
+			return
+		}
+		if raw, ok := assets[name]; ok {
+			_, _ = w.Write(raw)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, dist.SHA256Bytes([]byte(csText))
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFileStr(t *testing.T, root, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// buildGitflowClonedV3Repo creates a full-featured Gitflow v3 repository in a bare remote
+// and clones it so the working clone has ONLY refs/remotes/origin/{develop,planning} (no local develop/planning!).
+func buildGitflowClonedV3Repo(t *testing.T) (workRepo string, bareRemote string, v1TagOID string) {
+	t.Helper()
+	tmp := t.TempDir()
+	seed := filepath.Join(tmp, "seed")
+	bareRemote = filepath.Join(tmp, "origin.git")
+	workRepo = filepath.Join(tmp, "clone")
+
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, seed, "init", "-b", "master")
+	runGit(t, seed, "config", "user.name", "Test")
+	runGit(t, seed, "config", "user.email", "test@example.invalid")
+	runGit(t, seed, "config", "commit.gpgsign", "false")
+
+	// Core sources & contracts.
+	writeFile(t, seed, "pkg/core/a/a.go", "package a\nfunc A() int { return 1 }\n")
+	writeFile(t, seed, "pkg/core/b/b.go", "package b\nfunc B() int { return 2 }\n")
+	writeFile(t, seed, "pkg/api/api.go", "package api\nfunc Serve() {}\n")
+	writeFile(t, seed, "pkg/extra/extra.go", "package extra\nfunc Extra() {}\n")
+	writeFile(t, seed, "api/v1/schema.proto", "syntax = \"proto3\";\n")
+	writeFile(t, seed, "scripts/check.sh", "#!/bin/sh\nexit 0\n")
+
+	// v3 manifest & modules (multi-sourceset: safe LCP for core, sibling-swallowing fallback for api).
+	writeFile(t, seed, ".mdf/manifest.yaml", `schema_version: 3
+state: active
+versioning:
+  strategy: semver
+  latest_release: "v1.0.0"
+workflow:
+  model: gitflow
+  trunk: master
+closeout:
+  mode: pr
+  provider: github
+implementation_roots:
+  - "pkg/**"
+rules:
+  design: ".mdf/rules/design.md"
+  code-review: ".mdf/rules/code-review.md"
+hooks:
+  post_start: "echo hi"
+fast_lane:
+  enabled: true
+baselines:
+  system_boundary:
+    status: documented
+    path: "docs/system/overview.md"
+`)
+	writeFile(t, seed, ".mdf/rules/design.md", "# Design Rules\n")
+	writeFile(t, seed, ".mdf/rules/code-review.md", "# CR Rules\n")
+	writeFile(t, seed, ".mdf/modules.yaml", `modules:
+  core:
+    sourceset:
+      - "pkg/core/a/**"
+      - "pkg/core/b/**"
+    contracts:
+      - "api/**/*.proto"
+    extra_inputs:
+      - "scripts/*.sh"
+    lint: "go vet ./pkg/core/..."
+    build: "go build ./pkg/core/..."
+    smoke:
+      command: "go test ./pkg/core/..."
+      parallel: true
+      coverage:
+        targets:
+          lines: 80
+          branches: 75
+    release:
+      command: "go test -race ./pkg/core/..."
+    named: ["perf"]
+    size_limits:
+      max_file_lines: 800
+    ignore:
+      - pattern: "pkg/core/tmp/**"
+        reason: "temp"
+  api:
+    sourceset:
+      - "pkg/api/**"
+      - "pkg/extra/**"
+    depends_on:
+      - core
+    lint: "true"
+    build: "true"
+    smoke:
+      command: "go test ./pkg/api/..."
+  extra:
+    sourceset:
+      - "pkg/extra/**"
+    smoke:
+      command: "go test ./pkg/extra/..."
+`)
+
+	// Legacy v3 entry & CI workflow.
+	writeFile(t, seed, ".agents/skills/mdf/mdf_entry.py", "#!/usr/bin/env python3\nprint('legacy v3')\n")
+	writeFile(t, seed, ".github/workflows/legacy.yml", "name: old\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 .agents/skills/mdf/mdf_entry.py check\n")
+
+	// AGENTS.md with custom outside content + managed block.
+	writeFile(t, seed, "AGENTS.md", "# Project Custom Header\nKeep me 100%.\n\n<!-- MDF:BEGIN -->\nOld mdf.py and develop ASD-STE100 text\n<!-- MDF:END -->\n\n## Custom Footer\nDo not touch footer.\n")
+
+	// Fact docs: docs/README.md linking to system docs (incl. multi-page api leaf with all-missing evidence),
+	// overview with valid evidence+region/keys, generated api index doc.
+	writeFile(t, seed, "docs/README.md", "# Docs\n\n- [Overview](system/overview.md)\n- [API](system/api/index.md)\n- [Stale](system/api/stale.md)\n")
+	writeFile(t, seed, "docs/system/overview.md", "---\ntitle: \"System Overview\"\ndoc_type: system-boundary\nevidence:\n  - path: \"pkg/core/a/a.go\"\n    region: \"L1-L2\"\n  - path: \"pkg/core/b/b.go\"\n    keys: [\"B\"]\n---\n\n# System Overview\n\nLinks: [API](api/index.md).\n")
+	writeFile(t, seed, "docs/system/api/index.md", "---\ntitle: \"API\"\ndoc_type: interfaces\ngenerated:\n  source: \"pkg/api/api.go\"\n  generator: \"scripts/gen.py\"\n---\n\n# API\n\nGenerated API fact page.\n")
+	writeFile(t, seed, "docs/system/api/stale.md", "---\ntitle: \"Stale Evidence\"\ndoc_type: operations\nevidence:\n  - path: \"pkg/deleted/missing.go\"\n---\n\n# Stale Evidence\n\nAll evidence paths are missing.\n")
+
+	// Proposals on trunk: archived, trunk_landed, active ready depending on trunk_landed + develop_in_flight, active draft.
+	writeFile(t, seed, "docs/proposals/archive/prp-0001.md", "---\nid: prp-0001\ntype: proposal\nstatus: released\n---\n\n# Archived Proposal\n")
+	writeFile(t, seed, "docs/proposals/prp-0002.md", "---\nid: prp-0002\ntype: proposal\nstatus: implemented\n---\n\n# Landed On Trunk\n")
+	writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: ready\n---\n\n# In Flight Feature\n\nWill be implemented on develop only.\n")
+	writeFile(t, seed, "docs/proposals/prp-0004.md", "---\nid: prp-0004\ntype: proposal\nstatus: ready\ndepends_on:\n  - prp-0002\n  - prp-0003\n---\n\n# Downstream Feature\n\nDepends on prp-0002 and prp-0003.\n")
+	writeFile(t, seed, "docs/proposals/prp-0005.md", "---\nid: prp-0005\ntype: proposal\nstatus: draft\n---\n\n# Draft RFC Idea\n\nNeeds blind review.\n")
+
+	// Bugs on trunk: closed (retained) + open with active, restored, removed, and whitespace test_id.
+	writeFile(t, seed, "docs/bugs/bug-0001.md", "---\nid: bug-0001\ntype: bug\nstatus: closed\n---\n\n# Closed Bug\n")
+	writeFile(t, seed, "docs/bugs/bug-0002.md", "---\nid: bug-0002\ntype: bug\nstatus: open\n---\n\n# Active Regression Bug\n\n```mdf-test-links\n[\n  {\"module\": \"core\", \"file\": \"pkg/core/a/a_test.go\", \"test_id\": \"TestActiveA\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"core\", \"file\": \"pkg/core/b/b_test.go\", \"test_id\": \"TestRestoredB\", \"suites\": [\"smoke\"], \"state\": \"restored\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"Test With Space\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"TestRemovedC\", \"suites\": [\"quick\", \"smoke\"], \"state\": \"removed\"}\n]\n```\n")
+
+	// Jots on trunk.
+	writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n")
+
+	// Multi-category CHANGE.md landed on trunk.
+	writeFile(t, seed, "changes/unreleased/feat-multi/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0002\nrelease_notes:\n  Fixed:\n    - \"Fixed core race\"\n  Added:\n    - \"Added core endpoint\"\nbreaking: false\n---\n\n# Change\n\nDelivered on trunk.\n")
+
+	runGit(t, seed, "add", ".")
+	runGit(t, seed, "commit", "-m", "chore: initial v3 trunk")
+	runGit(t, seed, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+	v1TagOID = runGit(t, seed, "rev-parse", "v1.0.0")
+
+	// Create develop branch with prp-0003 implemented + develop-only CHANGE.md + bug-0003 fixed on develop.
+	runGit(t, seed, "checkout", "-b", "develop")
+	writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: implemented\n---\n\n# In Flight Feature\n\nImplemented on develop only.\n")
+	writeFile(t, seed, "changes/unreleased/dev-only/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0003\nrelease_notes:\n  Added:\n    - \"In-flight develop change\"\n---\n\n# Change\n")
+	writeFile(t, seed, "docs/bugs/bug-0003.md", "---\nid: bug-0003\ntype: bug\nstatus: fixed\n---\n\n# Fixed On Develop Bug\n")
+	runGit(t, seed, "add", ".")
+	runGit(t, seed, "commit", "-m", "feat: develop in-flight work")
+
+	// Create planning branch with planning-only PRP, Bug, and Jot.
+	runGit(t, seed, "checkout", "-b", "planning", "master")
+	writeFile(t, seed, "docs/proposals/prp-0099.md", "---\nid: prp-0099\ntype: proposal\nstatus: draft\n---\n\n# Planning Only Proposal\n")
+	writeFile(t, seed, "docs/bugs/bug-0099.md", "---\nid: bug-0099\ntype: bug\nstatus: open\n---\n\n# Planning Only Bug\n")
+	writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n\n<!-- jot: jot-P999 -->\n## Planning Only Jot\nNot yet landed.\n<!-- /jot -->\n")
+	runGit(t, seed, "add", ".")
+	runGit(t, seed, "commit", "-m", "docs: planning-only items")
+
+	// Return seed to master, mirror to bare remote, and clone fresh working copy (only origin/develop, origin/planning!).
+	runGit(t, seed, "checkout", "master")
+	runGit(t, tmp, "clone", "--mirror", "--no-hardlinks", seed, bareRemote)
+	runGit(t, tmp, "clone", "--no-hardlinks", bareRemote, workRepo)
+	runGit(t, workRepo, "config", "user.name", "Test")
+	runGit(t, workRepo, "config", "user.email", "test@example.invalid")
+	runGit(t, workRepo, "config", "commit.gpgsign", "false")
+	return workRepo, bareRemote, v1TagOID
+}
+
+// buildGitHubFlowLocalV3Repo creates a minimal GitHub Flow v3 repo (closeout omitted -> local).
+func buildGitHubFlowLocalV3Repo(t *testing.T) (repo string, tagOID string) {
+	t.Helper()
+	repo = testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/app.go", "package src\nfunc Run() {}\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+workflow: {model: github-flow, trunk: main}
+versioning:
+  latest_release: "v0.1.0"
+implementation_roots:
+  - "src/**"
+`)
+	writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    lint: "true"
+    build: "true"
+    smoke:
+      command: "go test ./src/..."
+`)
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# old v3\n")
+	writeFile(t, repo, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-LOC1 -->\n## Local Private Jot\nStay private in user config.\n<!-- /jot -->\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: initial github-flow v3")
+	runGit(t, repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+	tagOID = runGit(t, repo, "rev-parse", "v0.1.0")
+	return repo, tagOID
+}
+
+// --- P-1 & P-2: Gitflow origin/* fallback preview, pinned apply, Feishu title neutrality, partial-create resume, pin-preserving 2nd-run noop ---
+
+func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
+	t.Parallel()
+	repo, _, v1TagOID := buildGitflowClonedV3Repo(t)
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+
+	// P-1: Default read-only preview (without --version and with --version).
+	snapBefore := testutil.SnapshotDir(t, repo)
+	origOverview := readFileStr(t, repo, "docs/system/overview.md")
+	origStale := readFileStr(t, repo, "docs/system/api/stale.md")
+	origChange := readFileStr(t, repo, "changes/unreleased/feat-multi/CHANGE.md")
+	origAgents := readFileStr(t, repo, "AGENTS.md")
+
+	mock := newMockWorkItemClient()
+	planRes, err := Run(context.Background(), Options{
+		RepoRoot:       repo,
+		Version:        "v4.0.0",
+		ReleaseBaseURL: relURL,
+		CacheRoot:      cacheRoot,
+		RepoSlug:       "synth/gitflow",
+		Client:         mock,
+	})
+	if err != nil {
+		t.Fatalf("P-1 plan failed: %v", err)
+	}
+	if planRes.Mode != "plan" || planRes.Applied || !planRes.RequiresConfirmation || !planRes.CheckFullReady {
+		t.Fatalf("unexpected P-1 plan header: %+v", planRes)
+	}
+	if planRes.CandidateChecksumsSHA256 != sum {
+		t.Fatalf("candidate checksum = %q, want %q", planRes.CandidateChecksumsSHA256, sum)
+	}
+	if mock.listCalls != 0 || mock.createCalls != 0 || mock.updateCalls != 0 {
+		t.Fatalf("P-1 preview must perform 0 remote calls, got list=%d create=%d update=%d", mock.listCalls, mock.createCalls, mock.updateCalls)
+	}
+	if _, stErr := os.Stat(cacheRoot); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("P-1 preview must not create cacheRoot %s", cacheRoot)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapBefore)
+
+	// Verify origin/develop & origin/planning fallback classifications.
+	hasRef := func(list []SourceRef, kind, id string) bool {
+		for _, r := range list {
+			if r.Kind == kind && r.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasRef(planRes.DevelopInFlight, "prp", "prp-0003") || !hasRef(planRes.DevelopInFlight, "change", "dev-only") || !hasRef(planRes.DevelopInFlight, "bug", "bug-0003") {
+		t.Fatalf("missing expected develop_in_flight entries: %+v", planRes.DevelopInFlight)
+	}
+	if !hasRef(planRes.TrunkLanded, "prp", "prp-0002") {
+		t.Fatalf("missing trunk_landed prp-0002: %+v", planRes.TrunkLanded)
+	}
+	if !hasRef(planRes.ArchivedRetained, "prp", "prp-0001") || !hasRef(planRes.ArchivedRetained, "bug", "bug-0001") {
+		t.Fatalf("missing archived_retained entries: %+v", planRes.ArchivedRetained)
+	}
+	if !hasRef(planRes.PlanningOnly, "prp", "prp-0099") || !hasRef(planRes.PlanningOnly, "bug", "bug-0099") || !hasRef(planRes.PlanningOnly, "jot", "jot-P999") {
+		t.Fatalf("missing planning_only entries: %+v", planRes.PlanningOnly)
+	}
+	if len(planRes.RemovedBugTests) != 1 || planRes.RemovedBugTests[0].TestID != "TestRemovedC" {
+		t.Fatalf("unexpected removed_bug_tests: %+v", planRes.RemovedBugTests)
+	}
+	if len(planRes.PrecisionWidened) < 2 {
+		t.Fatalf("expected >=2 precision_widened items (overview region/keys + stale all-missing), got %+v", planRes.PrecisionWidened)
+	}
+	unmappedJoined := strings.Join(planRes.UnmappedItems, "\n")
+	for _, want := range []string{"manifest.hooks", "manifest.fast_lane", "size_limits", "ignore", "named", "release.command", "branches", "sourceset extra entry", "generated.generator", "legacy.yml"} {
+		if !strings.Contains(unmappedJoined, want) {
+			t.Errorf("unmapped_items missing %q:\n%s", want, unmappedJoined)
+		}
+	}
+
+	// P-2: Pinned --apply with simulated 6A Feishu short-code prefix mode + pre-existing partial-create item (Re-review §3.3).
+	feishuMock := newMockWorkItemClient()
+	feishuMock.feishuPrefixMode = true
+	repoID := workitem.RepoID("synth/gitflow", filepath.Join(repo, ".git"))
+	// Simulate 6A R2 scheme-A partial create: prp-0005 created without "<ID>: " prefix & URI-derived ID while update failed.
+	feishuMock.items["PRP-9F01"] = forge.WorkItem{
+		ID:        "PRP-9F01",
+		Title:     "[RFC v1] Draft RFC Idea",
+		Body:      "# Draft RFC Idea\n\nNeeds blind review.\n\n" + formatProvenance(repoID, "prp", "prp-0005", "docs/proposals/prp-0005.md"),
+		State:     "open",
+		Kind:      forge.KindPRP,
+		Status:    forge.StatusBacklog,
+		SyncState: forge.SyncSynced,
+	}
+
+	applyOpts := Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/gitflow",
+		Client:          feishuMock,
+	}
+	res1, err := Run(context.Background(), applyOpts)
+	if err != nil {
+		t.Fatalf("P-2 apply run 1 failed: %v", err)
+	}
+	if !res1.Applied || res1.Noop || !res1.CheckFullReady {
+		t.Fatalf("unexpected P-2 apply run 1 result: %+v", res1)
+	}
+	// Active items = prp-0003, prp-0004, prp-0005 (reused!), bug-0002, bug-0003, jot-A1B2 -> 5 created, 1 reused!
+	if res1.WorkItems.Created != 5 || res1.WorkItems.Reused != 1 {
+		t.Fatalf("run 1 workitems = %+v, want created=5 reused=1", res1.WorkItems)
+	}
+	// Verify partial-create prp-0005 was reused with 0 updates (title already converged, body already converged!).
+	for _, upd := range feishuMock.lastUpdates {
+		if upd.Title != nil {
+			t.Fatalf("Pass 2 unexpectedly passed non-nil Title %q in Feishu prefix mode", *upd.Title)
+		}
+	}
+	// Verify prp-0003 is open [FINAL] in_progress (never Done) and prp-0004 body references it as in-flight blocker + prp-0002 as satisfied.
+	var prp3, prp4, bug2 forge.WorkItem
+	for _, it := range feishuMock.items {
+		_, _, sid, _, ok := parseProvenance(it.Body)
+		if !ok {
+			continue
+		}
+		switch sid {
+		case "prp-0003":
+			prp3 = it
+		case "prp-0004":
+			prp4 = it
+		case "bug-0002":
+			bug2 = it
+		}
+	}
+	if prp3.State != "open" || prp3.Status != forge.StatusInProgress || !strings.HasPrefix(prp3.Title, "[FINAL] ") {
+		t.Fatalf("prp-0003 misclassified: %+v", prp3)
+	}
+	if !strings.Contains(prp4.Body, "satisfied (landed on `master`)") || !strings.Contains(prp4.Body, "in-flight on `develop`") || !strings.Contains(prp4.Body, prp3.ID) {
+		t.Fatalf("prp-0004 dependency body mismatch:\n%s", prp4.Body)
+	}
+	// Verify active + restored regression tests in bug-0002, and removed test note.
+	for _, want := range []string{"Regression: core:TestActiveA", "Regression: core:TestRestoredB", "Regression: api:Test With Space", "TestRemovedC"} {
+		if !strings.Contains(bug2.Body, want) {
+			t.Errorf("bug-0002 body missing %q:\n%s", want, bug2.Body)
+		}
+	}
+
+	// Verify multi-category CHANGE.md split into deterministic added & fixed fragments while preserving original CHANGE.md.
+	if readFileStr(t, repo, "changes/unreleased/feat-multi/CHANGE.md") != origChange {
+		t.Fatal("original CHANGE.md was altered")
+	}
+	addedFrag := readFileStr(t, repo, "changes/unreleased/feat-multi-added.md")
+	fixedFrag := readFileStr(t, repo, "changes/unreleased/feat-multi-fixed.md")
+	if !strings.Contains(addedFrag, "category: Added") || !strings.Contains(fixedFrag, "category: Fixed") {
+		t.Fatalf("unexpected split fragments:\n%s\n---\n%s", addedFrag, fixedFrag)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "changes", "unreleased", "dev-only.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("develop-only CHANGE.md must not be materialized on trunk")
+	}
+
+	// Verify fact docs preservation: overview got tracks: appended while keeping evidence & body; stale skipped empty tracks!
+	gotOverview := readFileStr(t, repo, "docs/system/overview.md")
+	if !strings.Contains(gotOverview, "tracks:\n  - \"pkg/core/a/a.go\"\n  - \"pkg/core/b/b.go\"\n") || !strings.Contains(gotOverview, "evidence:") {
+		t.Fatalf("overview tracks injection invalid:\n%s", gotOverview)
+	}
+	_, origBody, _, _, _ := splitFrontmatter([]byte(origOverview))
+	_, gotBody, _, _, _ := splitFrontmatter([]byte(gotOverview))
+	if string(gotBody) != string(origBody) {
+		t.Fatal("overview body bytes were altered")
+	}
+	if readFileStr(t, repo, "docs/system/api/stale.md") != origStale {
+		t.Fatal("stale.md with all-missing evidence must not have empty tracks injected")
+	}
+
+	// Verify AGENTS.md outside content 100% preserved and managed block updated.
+	gotAgents := readFileStr(t, repo, "AGENTS.md")
+	if !strings.HasPrefix(gotAgents, "# Project Custom Header\nKeep me 100%.\n\n") || !strings.HasSuffix(gotAgents, "\n\n## Custom Footer\nDo not touch footer.\n") {
+		t.Fatalf("AGENTS.md outside content altered:\n%s", gotAgents)
+	}
+	if strings.Contains(gotAgents, "mdf.py") || strings.Contains(gotAgents, "ASD-STE100") || strings.Contains(gotAgents, "develop") {
+		t.Fatalf("AGENTS.md still contains legacy v3 guidance:\n%s", gotAgents)
+	}
+	if origAgents == gotAgents {
+		t.Fatal("AGENTS.md managed block was not updated")
+	}
+
+	// Verify v1.0.0 tag OID unchanged & mdf_entry.py removed & config pinned.
+	if gotTag := runGit(t, repo, "rev-parse", "v1.0.0"); gotTag != v1TagOID {
+		t.Fatalf("tag v1.0.0 changed: %s != %s", gotTag, v1TagOID)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".agents", "skills", "mdf", "mdf_entry.py")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("mdf_entry.py was not removed")
+	}
+	cfgAfterRun1 := readFileStr(t, repo, ".mdf/config.yaml")
+	if !strings.Contains(cfgAfterRun1, "mdf_version:") || !strings.Contains(cfgAfterRun1, "docs/README.md") {
+		t.Fatalf("unexpected .mdf/config.yaml:\n%s", cfgAfterRun1)
+	}
+
+	// P-2 Second rerun: pin-preserving noop (0 created, 0 updated, 0 written files, pin intact!).
+	snapAfterRun1 := testutil.SnapshotDir(t, repo)
+	createBefore2 := feishuMock.createCalls
+	updateBefore2 := feishuMock.updateCalls
+	res2, err := Run(context.Background(), applyOpts)
+	if err != nil {
+		t.Fatalf("P-2 apply run 2 failed: %v", err)
+	}
+	if res2.Applied || !res2.Noop || len(res2.WrittenFiles) != 0 || res2.WorkItems.Created != 0 || res2.WorkItems.Updated != 0 {
+		t.Fatalf("run 2 must be exact noop, got: %+v", res2)
+	}
+	if feishuMock.createCalls != createBefore2 || feishuMock.updateCalls != updateBefore2 {
+		t.Fatalf("run 2 triggered unexpected remote writes: create %d->%d, update %d->%d", createBefore2, feishuMock.createCalls, updateBefore2, feishuMock.updateCalls)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapAfterRun1)
+}
+
+// --- P-3: GitHub Flow + pure local jots dedup + support/<M.m> protection ---
+
+func TestGitP3GitHubFlowLocalJotsAndSupportBranchProtection(t *testing.T) {
+	cfgHome := filepath.Join(t.TempDir(), "mdf-cfg")
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+
+	repo, tagOID := buildGitHubFlowLocalV3Repo(t)
+	now := func() time.Time { return time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) }
+
+	// Run 1: --unpinned pure local (Client == nil).
+	res1, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("P-3 local apply 1 failed: %v", err)
+	}
+	if !res1.Applied || res1.MergeMode != "local" || res1.Trunk != "main" || res1.WorkItems.LocalJotsCreated != 1 {
+		t.Fatalf("unexpected P-3 run 1: %+v", res1)
+	}
+	if !strings.Contains(readFileStr(t, repo, ".mdf/config.yaml"), "docs: none") {
+		t.Fatalf("expected docs: none when repo has 0 fact docs:\n%s", readFileStr(t, repo, ".mdf/config.yaml"))
+	}
+
+	// Run 2: idempotent noop & 0 duplicate local jots!
+	snapAfter1 := testutil.SnapshotDir(t, repo)
+	res2, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		Now:      now,
+	})
+	if err != nil {
+		t.Fatalf("P-3 local apply 2 failed: %v", err)
+	}
+	if res2.Applied || !res2.Noop || res2.WorkItems.LocalJotsCreated != 0 || res2.WorkItems.LocalJotsReused != 1 {
+		t.Fatalf("unexpected P-3 run 2: %+v", res2)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapAfter1)
+
+	repoInfo, _ := gitprobe.DiscoverRepo(repo)
+	_, jots, err := workitem.ListLocalJots(workitem.RepoID("", repoInfo.CommonDir))
+	if err != nil || len(jots) != 1 {
+		t.Fatalf("expected exactly 1 local jot after 2 runs, got %d (err=%v)", len(jots), err)
+	}
+
+	// Checkout support/0.1 from v0.1.0 and migrate with a remote client that already has trunk's jot item -> must NOT overwrite!
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: migrated main")
+	runGit(t, repo, "checkout", "-b", "support/0.1", "v0.1.0")
+
+	mock := newMockWorkItemClient()
+	rID := workitem.RepoID("synth/ghflow", repoInfo.CommonDir)
+	mock.items["#10"] = forge.WorkItem{
+		ID:        "#10",
+		Title:     "[Jot] Trunk Updated Title",
+		Body:      "Trunk edited body\n\n" + formatProvenance(rID, "jot", "jot-LOC1", "docs/JOTS.md"),
+		State:     "open",
+		Kind:      forge.KindJot,
+		Status:    forge.StatusDraft,
+		SyncState: forge.SyncSynced,
+	}
+	supRes, err := Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		RepoSlug: "synth/ghflow",
+		Client:   mock,
+	})
+	if err != nil {
+		t.Fatalf("P-3 support/0.1 apply failed: %v", err)
+	}
+	if supRes.WorkItems.SkippedSupport != 1 || mock.updateCalls != 0 || mock.createCalls != 0 {
+		t.Fatalf("support/0.1 must not overwrite existing trunk item: res=%+v create=%d update=%d", supRes.WorkItems, mock.createCalls, mock.updateCalls)
+	}
+	if mock.items["#10"].Title != "[Jot] Trunk Updated Title" {
+		t.Fatalf("trunk item was overwritten from support/0.1: %+v", mock.items["#10"])
+	}
+	if gotTag := runGit(t, repo, "rev-parse", "v0.1.0"); gotTag != tagOID {
+		t.Fatalf("tag v0.1.0 changed: %s != %s", gotTag, tagOID)
+	}
+}
+
+// --- N-1..N-8: #103 Paired Negative + Zero-Side-Effect + Same-Site Recovery Matrix ---
+
+func TestGitN2NonGitAndN3ConfigErrorsWithRecovery(t *testing.T) {
+	t.Parallel()
+	// N-2: non-Git directory -> ERR_NOT_GIT_REPO, zero writes -> init git+v3 -> succeeds.
+	dir := t.TempDir()
+	snap := testutil.SnapshotDir(t, dir)
+	_, err := Run(context.Background(), Options{RepoRoot: dir})
+	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
+	testutil.AssertRepoUnchanged(t, dir, snap)
+
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.name", "T")
+	runGit(t, dir, "config", "user.email", "t@example.invalid")
+	runGit(t, dir, "config", "commit.gpgsign", "false")
+	writeFile(t, dir, "src/x.go", "package src\n")
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "init")
+
+	// N-3a: missing manifest.yaml -> ERR_CONFIG_INVALID.
+	snap = testutil.SnapshotDir(t, dir)
+	_, err = Run(context.Background(), Options{RepoRoot: dir})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	testutil.AssertRepoUnchanged(t, dir, snap)
+
+	// N-3b: schema_version: 2, tab indent, symlink manifest, symlink mdf_entry.py, malformed AGENTS.md, depends_on cycle, ../ sourceset.
+	cases := []struct {
+		name  string
+		setup func()
+		clean func()
+	}{
+		{
+			name:  "schema_version_2",
+			setup: func() { writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 2\n") },
+		},
+		{
+			name:  "tab_indent",
+			setup: func() { writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\nworkflow:\n\ttrunk: main\n") },
+		},
+		{
+			name: "symlink_manifest",
+			setup: func() {
+				writeFile(t, dir, "target.yaml", "schema_version: 3\n")
+				_ = os.Remove(filepath.Join(dir, ".mdf", "manifest.yaml"))
+				_ = os.Symlink(filepath.Join(dir, "target.yaml"), filepath.Join(dir, ".mdf", "manifest.yaml"))
+			},
+			clean: func() {
+				_ = os.Remove(filepath.Join(dir, ".mdf", "manifest.yaml"))
+				_ = os.Remove(filepath.Join(dir, "target.yaml"))
+			},
+		},
+		{
+			name: "symlink_mdf_entry_py",
+			setup: func() {
+				writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\n")
+				_ = os.MkdirAll(filepath.Join(dir, ".agents", "skills", "mdf"), 0o755)
+				_ = os.Symlink("/dev/null", filepath.Join(dir, ".agents", "skills", "mdf", "mdf_entry.py"))
+			},
+			clean: func() { _ = os.Remove(filepath.Join(dir, ".agents", "skills", "mdf", "mdf_entry.py")) },
+		},
+		{
+			name: "malformed_agents_block",
+			setup: func() {
+				writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\n")
+				writeFile(t, dir, "AGENTS.md", "<!-- MDF:END -->\n<!-- MDF:BEGIN -->\n")
+			},
+			clean: func() { _ = os.Remove(filepath.Join(dir, "AGENTS.md")) },
+		},
+		{
+			name: "module_cycle",
+			setup: func() {
+				writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\n")
+				writeFile(t, dir, ".mdf/modules.yaml", "modules:\n  a:\n    sourceset: [\"src/**\"]\n    depends_on: [b]\n  b:\n    sourceset: [\"src/**\"]\n    depends_on: [a]\n")
+			},
+			clean: func() { _ = os.Remove(filepath.Join(dir, ".mdf", "modules.yaml")) },
+		},
+		{
+			name: "sourceset_escape",
+			setup: func() {
+				writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\n")
+				writeFile(t, dir, ".mdf/modules.yaml", "modules:\n  a:\n    sourceset: [\"../outside/**\"]\n")
+			},
+			clean: func() { _ = os.Remove(filepath.Join(dir, ".mdf", "modules.yaml")) },
+		},
+	}
+
+	for _, tc := range cases {
+		tc.setup()
+		mock := newMockWorkItemClient()
+		s := testutil.SnapshotDir(t, dir)
+		_, err := Run(context.Background(), Options{RepoRoot: dir, Apply: true, Unpinned: true, Client: mock})
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+		testutil.AssertRepoUnchanged(t, dir, s)
+		if mock.createCalls != 0 {
+			t.Fatalf("%s unexpectedly called CreateWorkItem", tc.name)
+		}
+		if tc.clean != nil {
+			tc.clean()
+		}
+	}
+
+	// Same-site recovery with valid v3 manifest.
+	writeFile(t, dir, ".mdf/manifest.yaml", "schema_version: 3\nworkflow:\n  trunk: main\nimplementation_roots:\n  - src\n")
+	writeFile(t, dir, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n")
+	res, err := Run(context.Background(), Options{RepoRoot: dir, Apply: true, Unpinned: true})
+	if err != nil || !res.Applied {
+		t.Fatalf("same-site recovery failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestGitN4PinConflictAndChecksumMismatchWithRecovery(t *testing.T) {
+	t.Parallel()
+	repo, _ := buildGitHubFlowLocalV3Repo(t)
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+
+	// N-4a: Wrong checksums SHA-256 -> ERR_DIST_CHECKSUM_MISMATCH before any remote create & zero repo/cache writes!
+	mock := newMockWorkItemClient()
+	snap := testutil.SnapshotDir(t, repo)
+	badSum := strings.Repeat("0", 64)
+	_, err := Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: badSum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n4",
+		Client:          mock,
+	})
+	testutil.AssertErrCode(t, err, dist.ErrChecksumMismatch)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+	if mock.createCalls != 0 {
+		t.Fatalf("expected 0 remote creates on checksum mismatch, got %d", mock.createCalls)
+	}
+	if _, stErr := os.Stat(cacheRoot); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("expected cacheRoot untouched on checksum mismatch")
+	}
+
+	// Recovery: valid v4.0.0 apply succeeds.
+	res, err := Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n4",
+		Client:          mock,
+	})
+	if err != nil || !res.Applied {
+		t.Fatalf("v4.0.0 recovery apply failed: %v", err)
+	}
+
+	// N-4b: Already pinned to v4.0.0 -> attempting v4.1.0 without --force or --unpinned -> ERR_DIST_ALREADY_INITIALIZED!
+	snapPinned := testutil.SnapshotDir(t, repo)
+	prevCreates := mock.createCalls
+	_, err = Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Version:         "v4.1.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n4",
+		Client:          mock,
+	})
+	testutil.AssertErrCode(t, err, dist.ErrAlreadyInitialized)
+	testutil.AssertRepoUnchanged(t, repo, snapPinned)
+
+	_, err = Run(context.Background(), Options{
+		RepoRoot: repo,
+		Apply:    true,
+		Unpinned: true,
+		RepoSlug: "synth/n4",
+		Client:   mock,
+	})
+	testutil.AssertErrCode(t, err, dist.ErrAlreadyInitialized)
+	testutil.AssertRepoUnchanged(t, repo, snapPinned)
+	if mock.createCalls != prevCreates {
+		t.Fatalf("N-4b triggered unexpected remote create")
+	}
+
+	// Recovery with --force succeeds cleanly.
+	resForce, err := Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Force:           true,
+		Version:         "v4.1.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n4",
+		Client:          mock,
+	})
+	if err != nil || !resForce.Applied || resForce.Version != "v4.1.0" {
+		t.Fatalf("N-4 --force recovery failed: res=%+v err=%v", resForce, err)
+	}
+}
+
+func TestGitN5RemoteErrorsAndN6MidCreateDropResumeWithClosedProtection(t *testing.T) {
+	t.Parallel()
+	repo, _, _ := buildGitflowClonedV3Repo(t)
+	repoInfo, _ := gitprobe.DiscoverRepo(repo)
+	repoID := workitem.RepoID("synth/n56", repoInfo.CommonDir)
+	snap := testutil.SnapshotDir(t, repo)
+
+	// N-5a: Auth failure -> ERR_FORGE_AUTH.
+	mAuth := newMockWorkItemClient()
+	mAuth.listErr = errcode.New(errcode.ErrForgeAuth, "gh auth required")
+	_, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mAuth})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeAuth)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// N-5b: nil err + SyncPaginationIncomplete -> ERR_FORGE_RESPONSE, 0 creates.
+	mTrunc := newMockWorkItemClient()
+	mTrunc.listSyncState = forge.SyncPaginationIncomplete
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mTrunc})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	if mTrunc.createCalls != 0 {
+		t.Fatal("truncated list must not create work items")
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// N-5c: Duplicate (repo_id, source_id) -> ERR_FORGE_RESPONSE.
+	mDup := newMockWorkItemClient()
+	prov := formatProvenance(repoID, "prp", "prp-0003", "docs/proposals/prp-0003.md")
+	mDup.items["#1"] = forge.WorkItem{ID: "#1", Title: "[FINAL] A", Body: prov, State: "open", SyncState: forge.SyncSynced}
+	mDup.items["#2"] = forge.WorkItem{ID: "#2", Title: "[FINAL] B", Body: prov, State: "open", SyncState: forge.SyncSynced}
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mDup})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	if mDup.createCalls != 0 || mDup.updateCalls != 0 {
+		t.Fatal("duplicate source_id must not create or update")
+	}
+
+	// N-5d: Empty remote.ID == "" (Re-review §3.3) -> ERR_FORGE_RESPONSE.
+	mEmptyID := newMockWorkItemClient()
+	mEmptyID.items[""] = forge.WorkItem{ID: "", Title: "[FINAL] A", Body: prov, State: "open", SyncState: forge.SyncSynced}
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mEmptyID})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+
+	// N-5e: source_kind conflict -> ERR_FORGE_RESPONSE.
+	mKind := newMockWorkItemClient()
+	mKind.items["#1"] = forge.WorkItem{ID: "#1", Title: "[Bug] Wrong Kind", Body: formatProvenance(repoID, "bug", "prp-0003", "docs/proposals/prp-0003.md"), State: "open", SyncState: forge.SyncSynced}
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mKind})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+
+	// N-6: Mid-create network drop on 2nd item (persisted remotely before returning ERR_FORGE_UNAVAILABLE)
+	// + human closes item #1 before retry -> retry creates 0 duplicates, never reopens/updates closed #1!
+	mDrop := newMockWorkItemClient()
+	mDrop.failCreateAt = 2
+	mDrop.persistOnFail = true
+	mDrop.createErr = errcode.New(errcode.ErrForgeUnavailable, "connection reset after remote persist")
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mDrop})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	testutil.AssertRepoUnchanged(t, repo, snap) // local repo 100% untouched!
+	if len(mDrop.items) != 2 {
+		t.Fatalf("expected 2 persisted remote items before drop, got %d", len(mDrop.items))
+	}
+
+	// Human closes #1 during outage with custom title/body.
+	it1 := mDrop.items["#1"]
+	it1.State = "closed"
+	it1.Title = "[FINAL] Manually Closed Title"
+	mDrop.items["#1"] = it1
+	mDrop.failCreateAt = 0
+
+	// Same-args retry resumes cleanly with 0 duplicate creates and 0 overwrite of closed #1.
+	resResume, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n56", Client: mDrop})
+	if err != nil || !resResume.Applied {
+		t.Fatalf("N-6 resume failed: res=%+v err=%v", resResume, err)
+	}
+	if resResume.WorkItems.Reused != 2 || resResume.WorkItems.Created != 4 || resResume.WorkItems.SkippedClosed != 1 {
+		t.Fatalf("N-6 resume counts mismatch: %+v", resResume.WorkItems)
+	}
+	if len(mDrop.items) != 6 {
+		t.Fatalf("expected exact 6 total remote items (0 duplicates), got %d", len(mDrop.items))
+	}
+	if mDrop.items["#1"].State != "closed" || mDrop.items["#1"].Title != "[FINAL] Manually Closed Title" {
+		t.Fatalf("closed item #1 was modified: %+v", mDrop.items["#1"])
+	}
+}
+
+func TestGitN7PreflightDeadLinkAndOuterSnapshotRollbackWithRecovery(t *testing.T) {
+	t.Parallel()
+	repo, _, _ := buildGitflowClonedV3Repo(t)
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+
+	// N-7a: Dead link in docs/system/overview.md -> ERR_CHECK_FAILED before remote create & zero repo writes.
+	origOverview := readFileStr(t, repo, "docs/system/overview.md")
+	writeFile(t, repo, "docs/system/overview.md", origOverview+"\nBroken: [missing](does-not-exist.md)\n")
+	snapDead := testutil.SnapshotDir(t, repo)
+	mock := newMockWorkItemClient()
+	_, err := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n7", Client: mock,
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo, snapDead)
+	if mock.createCalls != 0 {
+		t.Fatalf("dead link preflight must block before remote create, got %d", mock.createCalls)
+	}
+	// Fix dead link.
+	writeFile(t, repo, "docs/system/overview.md", origOverview)
+
+	// N-7b: Injected write failures at 3 critical transaction points (remove mdf_entry.py, write fragment, post-dist-init)
+	// MUST 100% roll back mdf_entry.py, config, docs, fragments, and thin entry files!
+	snapClean := testutil.SnapshotDir(t, repo)
+	for _, fault := range []struct {
+		step string
+		rel  string
+	}{
+		{"remove", ".agents/skills/mdf/mdf_entry.py"},
+		{"write", "changes/unreleased/feat-multi-fixed.md"},
+		{"post-dist-init", ".mdf/config.yaml"},
+	} {
+		_, err := Run(context.Background(), Options{
+			RepoRoot:        repo,
+			Apply:           true,
+			Version:         "v4.0.0",
+			ChecksumsSHA256: sum,
+			ReleaseBaseURL:  relURL,
+			CacheRoot:       cacheRoot,
+			RepoSlug:        "synth/n7",
+			Client:          mock,
+			txWriteHook: func(step, relPath string) error {
+				if step == fault.step && relPath == fault.rel {
+					return errors.New("simulated disk full")
+				}
+				return nil
+			},
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrInternal)
+		testutil.AssertRepoUnchanged(t, repo, snapClean)
+	}
+
+	// Same-site recovery without fault succeeds cleanly and passes check --full!
+	resOK, err := Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n7",
+		Client:          mock,
+	})
+	if err != nil || !resOK.Applied || !resOK.CheckFullReady {
+		t.Fatalf("N-7 recovery failed: res=%+v err=%v", resOK, err)
+	}
+}
+
+func TestGitN8UncommittedConfigAndCustomThinEntryProtection(t *testing.T) {
+	t.Parallel()
+	repo, _ := buildGitHubFlowLocalV3Repo(t)
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+
+	// N-8a: Uncommitted hand-edited .mdf/config.yaml differing from v3-derived config without --force -> ERR_DIST_ALREADY_INITIALIZED!
+	customCfg := "# user hand edit\ntrunk: main\nmerge_mode: pr\n"
+	writeFile(t, repo, ".mdf/config.yaml", customCfg)
+	snap1 := testutil.SnapshotDir(t, repo)
+	mock := newMockWorkItemClient()
+	_, err := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/n8", Client: mock,
+	})
+	testutil.AssertErrCode(t, err, dist.ErrAlreadyInitialized)
+	testutil.AssertRepoUnchanged(t, repo, snap1)
+	if mock.createCalls != 0 {
+		t.Fatal("N-8a must fail before remote create")
+	}
+	if readFileStr(t, repo, ".mdf/config.yaml") != customCfg {
+		t.Fatal("hand-edited .mdf/config.yaml was altered")
+	}
+
+	// N-8b: Custom script .agents/skills/mdf/custom.sh under pinned --apply -> ERR_CHECK_FAILED (RuleThinEntryInvalid), zero delete!
+	writeFile(t, repo, ".agents/skills/mdf/custom.sh", "#!/bin/sh\necho keep-me\n")
+	snap2 := testutil.SnapshotDir(t, repo)
+	_, err = Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Force:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n8",
+		Client:          mock,
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo, snap2)
+	if mock.createCalls != 0 {
+		t.Fatal("N-8b must fail in preflight before remote create")
+	}
+	if readFileStr(t, repo, ".agents/skills/mdf/custom.sh") != "#!/bin/sh\necho keep-me\n" {
+		t.Fatal("custom.sh was silently deleted or modified")
+	}
+
+	// Recovery: user moves custom.sh away and passes --force -> succeeds!
+	if err := os.Remove(filepath.Join(repo, ".agents", "skills", "mdf", "custom.sh")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Run(context.Background(), Options{
+		RepoRoot:        repo,
+		Apply:           true,
+		Force:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: sum,
+		ReleaseBaseURL:  relURL,
+		CacheRoot:       cacheRoot,
+		RepoSlug:        "synth/n8",
+		Client:          mock,
+	})
+	if err != nil || !res.Applied {
+		t.Fatalf("N-8 recovery failed: res=%+v err=%v", res, err)
+	}
+
+	// Double-check real disk check --full is clean.
+	ri, _ := gitprobe.DiscoverRepo(repo)
+	eff, _ := config.LoadEffective(ri.Root, config.Overrides{})
+	pr, _ := gitprobe.Probe(ri, gitprobe.Options{TargetRef: eff.TargetRef})
+	rep, chkErr := check.Run(check.Input{Mode: check.ModeFull, Config: eff.Repo, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(ri.Root, pr.W)})
+	if chkErr != nil || len(rep.Findings) != 0 {
+		t.Fatalf("post-recovery check --full failed: err=%v findings=%+v", chkErr, rep.Findings)
+	}
+}
+
+// --- Unit tests for YAML subset, diverged branch union, degraded status, and option validation ---
+
+func TestUnitV3YAMLFrontmatterAndDegradedStatus(t *testing.T) {
+	t.Parallel()
+	// Option validation error cases.
+	for _, opts := range []Options{
+		{Plan: true, Apply: true},
+		{Unpinned: true, WithCI: true},
+		{Unpinned: true, Version: "v4.0.0"},
+		{Apply: true},
+		{Apply: true, Version: "v4.0.0"},
+		{ChecksumsSHA256: strings.Repeat("a", 64)},
+	} {
+		_, err := Run(context.Background(), opts)
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	}
+
+	// YAML parser: block scalars, flow maps/lists, single-quoted escapes, comments.
+	node, err := parseV3YAML([]byte(`
+schema_version: 3
+workflow: {model: 'github-flow', trunk: "main"}
+list: [a, "b,c", 'd''e']
+desc: >-
+  line one
+  line two
+literal: |
+  first
+  second
+`))
+	if err != nil {
+		t.Fatalf("parseV3YAML failed: %v", err)
+	}
+	if node.get("workflow", "model").str() != "github-flow" || node.get("desc").str() != "line one line two" || node.get("literal").str() != "first\nsecond" {
+		t.Fatalf("unexpected parsed values: model=%q desc=%q lit=%q", node.get("workflow", "model").str(), node.get("desc").str(), node.get("literal").str())
+	}
+	if got := node.get("list").strSlice(); len(got) != 3 || got[1] != "b,c" || got[2] != "d'e" {
+		t.Fatalf("unexpected flow list: %#v", got)
+	}
+
+	// Unclosed quote & malformed flow -> ERR_CONFIG_INVALID.
+	for _, bad := range []string{"k: \"unclosed\n", "k: [a, b\n", "k:\n\tv: 1\n", "not-a-kv\n"} {
+		_, err := parseV3YAML([]byte(bad))
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+
+	// Title convergence helper.
+	if !isTitleConverged("PRP-01A2", "[FINAL] PRP-01A2: Hello", "[FINAL] Hello") {
+		t.Fatal("expected Feishu prefixed title to be recognized as converged")
+	}
+	if isTitleConverged("PRP-01A2", "[RFC v1] PRP-01A2: Hello", "[FINAL] Hello") {
+		t.Fatal("different PrefixKind must not be converged")
+	}
+	if isTitleConverged("", "[FINAL] : Hello", "[FINAL] Hello") {
+		t.Fatal("empty remoteID must not match prefix rule")
+	}
+
+	// Degraded remote status (Status == "") skips redundant UpdateWorkItem on 2nd run.
+	repo, _ := buildGitHubFlowLocalV3Repo(t)
+	mDeg := newMockWorkItemClient()
+	mDeg.degradedStatus = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/deg", Client: mDeg}); err != nil {
+		t.Fatalf("degraded run 1 failed: %v", err)
+	}
+	res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/deg", Client: mDeg})
+	if err != nil || !res2.Noop || mDeg.updateCalls != 0 {
+		t.Fatalf("degraded run 2 must not trigger redundant status update: res=%+v updates=%d err=%v", res2, mDeg.updateCalls, err)
+	}
+}
+
+func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *testing.T) {
+	t.Parallel()
+	// 1) Diverged local vs origin/develop branch warning + union detection, missing latest_release tag warning,
+	//    mid-glob sourceset, top-level verification override, quick.command fallback, unmatched contracts/extra_inputs,
+	//    AGENTS.md without markers untouched, source-track --plan preview, and reused open item real title/status update!
+	repo, _, _ := buildGitflowClonedV3Repo(t)
+	// Create diverged local develop branch ahead of origin/develop with a new local-only in-flight proposal.
+	runGit(t, repo, "checkout", "-b", "develop", "origin/develop")
+	writeFile(t, repo, "docs/proposals/prp-0006.md", "---\nid: prp-0006\ntype: proposal\nstatus: implemented\n---\n\n# Local Develop In Flight\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: local diverged develop")
+	runGit(t, repo, "checkout", "master")
+
+	// Source-track --version <40-hex> preview -> TrackSource, zero writes.
+	sha40 := strings.Repeat("a", 40)
+	snap := testutil.SnapshotDir(t, repo)
+	srcPlan, err := Run(context.Background(), Options{RepoRoot: repo, Version: sha40})
+	if err != nil || srcPlan.Track != dist.TrackSource || srcPlan.CandidateChecksumsSHA256 != "source:"+sha40 {
+		t.Fatalf("source-track plan failed: res=%+v err=%v", srcPlan, err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+	warnJoined := strings.Join(srcPlan.Warnings, "\n")
+	if !strings.Contains(warnJoined, "diverged between local") {
+		t.Fatalf("expected diverged develop warning, got: %s", warnJoined)
+	}
+
+	// Apply with existing open item that has a stale title AND stale status -> Pass 2 updates both!
+	repoInfo, _ := gitprobe.DiscoverRepo(repo)
+	repoID := workitem.RepoID("synth/rename", repoInfo.CommonDir)
+	mock := newMockWorkItemClient()
+	mock.items["#77"] = forge.WorkItem{
+		ID:        "#77",
+		Title:     "[RFC v1] Old Outdated Title",
+		Body:      "old body\n\n" + formatProvenance(repoID, "prp", "prp-0005", "docs/proposals/prp-0005.md"),
+		State:     "open",
+		Kind:      forge.KindPRP,
+		Status:    forge.StatusDraft,
+		SyncState: forge.SyncSynced,
+	}
+	applyRes, err := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/rename", Client: mock,
+	})
+	if err != nil || !applyRes.Applied || mock.items["#77"].Title != "[RFC v1] Draft RFC Idea" || mock.items["#77"].Status != forge.StatusBacklog {
+		t.Fatalf("expected reused item #77 title/status update: item=%+v err=%v", mock.items["#77"], err)
+	}
+
+	// 2) Duplicate multi-category CHANGE.md collision -> ERR_CONFIG_INVALID; half-damaged pin -> ERR_PIN_MISMATCH.
+	repo2, _ := buildGitHubFlowLocalV3Repo(t)
+	writeFile(t, repo2, "AGENTS.md", "# Plain AGENTS without MDF markers\n")
+	writeFile(t, repo2, "docs/proposals/prp-local.md", "---\nid: prp-local\nstatus: ready\n---\n\n# Local Only PRP\n")
+	writeFile(t, repo2, "changes/unreleased/foo/CHANGE.md", "---\nrelease_notes:\n  Added:\n    - \"a\"\n  Fixed:\n    - \"b\"\n---\n# c\n")
+	writeFile(t, repo2, "changes/unreleased/foo-added/CHANGE.md", "---\nrelease_notes:\n  Added:\n    - \"dup\"\n---\n# c\n")
+	_, err = Run(context.Background(), Options{RepoRoot: repo2})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	_ = os.RemoveAll(filepath.Join(repo2, "changes", "unreleased", "foo-added"))
+
+	// Pure local apply with active PRP -> skipped_no_forge warning & plain AGENTS.md untouched.
+	resLocal, err := Run(context.Background(), Options{RepoRoot: repo2, Apply: true, Unpinned: true})
+	if err != nil || !strings.Contains(strings.Join(resLocal.Warnings, "\n"), "no Forge client configured") {
+		t.Fatalf("expected skipped_no_forge warning: res=%+v err=%v", resLocal, err)
+	}
+	if readFileStr(t, repo2, "AGENTS.md") != "# Plain AGENTS without MDF markers\n" {
+		t.Fatal("AGENTS.md without markers must remain untouched")
+	}
+
+	// Half-damaged pin (boot.sh without boot.ps1) under pinned --apply without --force -> ERR_PIN_MISMATCH!
+	writeFile(t, repo2, ".agents/skills/mdf/boot.sh", "#!/bin/sh\nMDF_VERSION=\"v4.0.0\"\nMDF_CHECKSUMS_SHA256=\""+strings.Repeat("a", 64)+"\"\n")
+	_, err = Run(context.Background(), Options{
+		RepoRoot:        repo2,
+		Apply:           true,
+		Version:         "v4.0.0",
+		ChecksumsSHA256: strings.Repeat("a", 64),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+}
+
+func TestUnitAndGitEdgeCasesCoverage(t *testing.T) {
+	t.Parallel()
+	// validateAndStripGlob & longestCommonDirPrefix edge cases.
+	for _, bad := range []string{"", "a\\b", "/abs/path", "C:/win/path", "a/../b"} {
+		if _, _, err := validateAndStripGlob(bad); err == nil {
+			t.Fatalf("validateAndStripGlob(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if p, mid, err := validateAndStripGlob("pkg/*"); err != nil || p != "pkg" || mid {
+		t.Fatalf("pkg/* -> (%q, %v, %v)", p, mid, err)
+	}
+	if p, mid, err := validateAndStripGlob("packages/*/src"); err != nil || p != "packages" || !mid {
+		t.Fatalf("packages/*/src -> (%q, %v, %v)", p, mid, err)
+	}
+	if p, mid, err := validateAndStripGlob("*.go"); err != nil || p != "." || !mid {
+		t.Fatalf("*.go -> (%q, %v, %v)", p, mid, err)
+	}
+	if got := longestCommonDirPrefix(nil); got != "." {
+		t.Fatalf("lcp(nil) = %q", got)
+	}
+	if got := longestCommonDirPrefix([]string{".", "a"}); got != "." {
+		t.Fatalf("lcp(., a) = %q", got)
+	}
+	if got := longestCommonDirPrefix([]string{"src/a", "lib/b"}); got != "." {
+		t.Fatalf("lcp(src/a, lib/b) = %q", got)
+	}
+	if got := longestCommonDirPrefix([]string{"a/b/c", "."}); got != "." {
+		t.Fatalf("lcp(a/b/c, .) = %q", got)
+	}
+
+	// YAML edge cases: empty, flow empty map/list, nested seq item without inline text, unclosed flow map, bad flow map entry.
+	nEmpty, err := parseV3YAML([]byte("# only comments\n---\n...\n"))
+	if err != nil || nEmpty.kind != yMap {
+		t.Fatalf("empty yaml failed: %v", err)
+	}
+	nFlow, err := parseV3YAML([]byte("a: []\nb: {}\nc:\n  -\n    k: v\n"))
+	if err != nil || len(nFlow.get("a").items) != 0 || len(nFlow.get("b").keys) != 0 || nFlow.get("c").items[0].get("k").str() != "v" {
+		t.Fatalf("flow/nested yaml failed: %v", err)
+	}
+	for _, bad := range []string{"k: {a: 1\n", "k: {badentry}\n", "a: 1\n  b: 2\n", "list:\n  - a\n    - b\n"} {
+		_, err := parseV3YAML([]byte(bad))
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+	if _, _, err := replaceAgentsManagedBlock([]byte("<!-- MDF:BEGIN -->\n<!-- MDF:BEGIN -->\n<!-- MDF:END -->\n")); err == nil {
+		t.Fatal("duplicate MDF:BEGIN must fail")
+	}
+
+	// Git repo exercising CLI trunk/merge-mode overrides, missing latest_release tag, verification overrides,
+	// quick.command fallback, unmatched contracts/extra_inputs/rules, .gitlab-ci.yml, plain/no-evidence/scalar-evidence
+	// fact docs, archive bugs, rejected proposals, release_notes: none, invalid category, WithCI pinned apply, and empty CreateWorkItem ID!
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "trunk-main")
+	writeFile(t, repo, "src/a.go", "package src\n")
+	writeFile(t, repo, "docs/system/plain.md", "# Plain Fact Doc\n\nLinks [Overview](overview.md).\n")
+	writeFile(t, repo, "docs/system/nofields.md", "---\ntitle: NoEv\n---\n\n# NoEv\n\nSee [Overview](overview.md).\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Ov\nevidence:\n  - \"src/a.go\"\n---\n\n# Ov\n\n[Plain](plain.md) [NoEv](nofields.md)\n")
+	writeFile(t, repo, ".gitlab-ci.yml", "test:\n  script: python3 mdf.py check\n")
+	writeFile(t, repo, ".github/workflows/clean.yml", "name: ok\n")
+	writeFile(t, repo, "docs/proposals/prp-rej.md", "---\nid: prp-rej\nstatus: rejected\n---\n# Rejected\n")
+	writeFile(t, repo, "docs/bugs/archive/bug-arch.md", "---\nid: bug-arch\nstatus: closed\n---\n# Archived Bug\n")
+	writeFile(t, repo, "changes/unreleased/doc-only/CHANGE.md", "---\nrelease_notes: none\n---\n# Doc only\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+versioning:
+  latest_release: "v9.9.9"
+implementation_roots:
+  - "src/**"
+rules:
+  design: "missing/design.md"
+`)
+	writeFile(t, repo, ".mdf/modules.yaml", `verification:
+  lint: "echo lint"
+  build: "echo build"
+  smoke: "echo smoke"
+modules:
+  app:
+    sourceset:
+      - "src/*"
+    contracts:
+      - "nonexistent/*.proto"
+    extra_inputs:
+      - "nonexistent/*.sh"
+    quick:
+      command: "echo quick"
+`)
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "init edge repo")
+
+	// Invalid CLI --merge-mode -> ERR_INVALID_USAGE; invalid manifest closeout.mode -> ERR_CONFIG_INVALID.
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Trunk: "trunk-main", MergeMode: "bogus"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// Invalid release_notes category -> ERR_CONFIG_INVALID.
+	writeFile(t, repo, "changes/unreleased/bad-cat/CHANGE.md", "---\nrelease_notes:\n  BogusCat:\n    - \"oops\"\n---\n# bad\n")
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Trunk: "trunk-main", MergeMode: "pr"})
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	_ = os.RemoveAll(filepath.Join(repo, "changes", "unreleased", "bad-cat"))
+
+	// CreateWorkItem returning empty ID -> ERR_FORGE_RESPONSE.
+	writeFile(t, repo, "docs/proposals/prp-open.md", "---\nid: prp-open\nstatus: ready\n---\n# Open\n")
+	mEmpty := newMockWorkItemClient()
+	mEmpty.returnEmptyID = true
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, Trunk: "trunk-main", MergeMode: "local", RepoSlug: "synth/e", Client: mEmpty})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+
+	// Valid pinned --with-ci apply + 2nd-run noop!
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+	mOK := newMockWorkItemClient()
+	res1, err := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, WithCI: true, Trunk: "trunk-main", MergeMode: "pr",
+		Version: "v4.0.0", ChecksumsSHA256: sum, ReleaseBaseURL: relURL, CacheRoot: cacheRoot,
+		RepoSlug: "synth/e", Client: mOK,
+	})
+	if err != nil || !res1.Applied || !res1.WithCI {
+		t.Fatalf("pinned --with-ci apply failed: res=%+v err=%v", res1, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".github", "workflows", "mdf-ci.yml")); err != nil {
+		t.Fatalf("expected mdf-ci.yml written: %v", err)
+	}
+	if !strings.Contains(strings.Join(res1.Warnings, "\n"), "v9.9.9") {
+		t.Fatalf("expected missing tag warning for v9.9.9, got: %v", res1.Warnings)
+	}
+	res2, err := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, WithCI: true, Trunk: "trunk-main", MergeMode: "pr",
+		Version: "v4.0.0", ChecksumsSHA256: sum, ReleaseBaseURL: relURL, CacheRoot: cacheRoot,
+		RepoSlug: "synth/e", Client: mOK,
+	})
+	if err != nil || !res2.Noop || res2.Applied {
+		t.Fatalf("pinned --with-ci 2nd run must be noop: res=%+v err=%v", res2, err)
+	}
+}
