@@ -87,9 +87,9 @@ disable-model-invocation: true
 
 ### 3.1 确定性检查与增量验证（check / verify）
 
-- **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]`（同义 `$mdf validate`）默认按分支增量校验并隔离历史旧账，`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
+- **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
 - **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包计算受影响模块并按拓扑波次执行 `test_cmd`/`lint_cmd`。
-- **硬隔离与保守展开边界**：纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块及其依赖闭包。
+- **硬隔离与保守展开边界**：纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
 - **缓存与复跑防假绿纪律**：较新失败立即覆盖旧绿灯、运行期文件变动不写缓存；`--rerun-failed` 与窄范围 `--module` 仅用于定位复测，不冒充完整套件通过；Bug `Regression:` 与 `--require-test` 须在原完整套件内实跑通过，跳过或过滤即拦截。
 
 <!-- SLOT:3.1:END -->
