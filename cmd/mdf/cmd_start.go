@@ -11,6 +11,7 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/workitem"
 	"github.com/no7mks/mdf/internal/worktree"
 )
@@ -27,8 +28,8 @@ func newStartCommand(deps workItemDeps) Command {
 	return Command{
 		Name:    "start",
 		Group:   "dev",
-		Summary: "从基线创建独立交付分支与同级 worktree（支持单号直启 start <#id> 或 --issue 绑定）",
-		Usage:   "mdf start <branch> [--from <ref>] [--issue <ref>] [--partial] [--require-test <mod>:<test>]... [--repo <o/r>] | mdf start <#id> [<branch>] [--from <ref>] [--partial] [--require-test <mod>:<test>]... [--repo <o/r>]",
+		Summary: "从基线创建独立交付分支与同级 worktree（支持单号直启 start <#id>、release <ver> 与 --support <M.m>）",
+		Usage:   "mdf start <branch> [--from <ref> | --support <M.m>] [--issue <ref>] [--partial] [--require-test <mod>:<test>]... [--repo <o/r>] | mdf start <#id> [<branch>] [--from <ref> | --support <M.m>] [--partial] [--require-test <mod>:<test>]... [--repo <o/r>] | mdf start release <ver> [--from <ref>] [--from-commit <ref>]",
 		Run: func(ctx *Context, args []string) error {
 			return runStartWithDeps(ctx, args, deps)
 		},
@@ -37,6 +38,7 @@ func newStartCommand(deps workItemDeps) Command {
 
 type startCLIArgs struct {
 	startOpts    worktree.StartOptions
+	supportLine  string
 	directItemID string
 	partial      bool
 	requireTests []workitem.RegressionSpec
@@ -78,6 +80,12 @@ func parseStartCLIArgs(args []string) (startCLIArgs, error) {
 				return out, err
 			}
 			out.startOpts.IssueRef = val
+		case "--support":
+			val, err := fc.valueOnce(name, inline, hasInline)
+			if err != nil {
+				return out, err
+			}
+			out.supportLine = val
 		case "--partial":
 			if err := fc.boolFlag(name, hasInline); err != nil {
 				return out, err
@@ -101,10 +109,20 @@ func parseStartCLIArgs(args []string) (startCLIArgs, error) {
 		}
 	}
 
+	if fc.seen["--from"] && fc.seen["--support"] {
+		return out, errcode.New(errcode.ErrInvalidUsage, "flags --from and --support cannot be used together")
+	}
 	if fc.seen["--from"] {
 		if err := config.ValidateTargetRef(out.startOpts.FromRef); err != nil {
 			return out, err
 		}
+	}
+	if fc.seen["--support"] {
+		_, _, normLine, ok := release.ParseSupportLine(out.supportLine)
+		if !ok {
+			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --support line %q (expected <major>.<minor>)", out.supportLine))
+		}
+		out.supportLine = normLine
 	}
 	if fc.seen["--issue"] {
 		if strings.TrimSpace(out.startOpts.IssueRef) == "" {
@@ -255,6 +273,10 @@ func runStart(ctx *Context, args []string) error {
 }
 
 func runStartWithDeps(ctx *Context, args []string, deps workItemDeps) error {
+	// Dispatch ONLY release <ver> / release/<ver> here; never intercept normal --from (origin/)support/*.
+	if len(args) > 0 && (args[0] == "release" || release.IsReleaseBranch(args[0])) {
+		return runStartRelease(ctx, args)
+	}
 	parsed, err := parseStartCLIArgs(args)
 	if err != nil {
 		return err
@@ -274,8 +296,44 @@ func runStartWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 	opts.WorkDir = workDir
 	opts.Branch = prep.branch
 	opts.IssueRef = prep.issueRef
-	if deps.Git != nil {
-		opts.Runner = deps.Git
+	gitRunner := deps.Git
+	if gitRunner == nil {
+		gitRunner = gitprobe.ExecGitRunner{}
+	}
+	opts.Runner = gitRunner
+
+	warnings := append([]string(nil), prep.warnings...)
+	if parsed.supportLine != "" {
+		// 1) Read-only branch/worktree/slug conflict preflight (zero writes).
+		topo, err := worktree.PreflightStart(workDir, opts.Branch, gitRunner)
+		if err != nil {
+			return err
+		}
+		// 2) Read-only support line topology & dirty-tree preflight (zero .git writes).
+		supOpts := release.SupportLineOptions{
+			RepoDir:   topo.CommonDir,
+			CommonDir: topo.CommonDir,
+			Line:      parsed.supportLine,
+			Remote:    "origin",
+			Runner:    gitRunner,
+		}
+		if topo.CurrentRoot != "" {
+			supOpts.RepoDir = topo.CurrentRoot
+		} else if topo.MainRoot != "" {
+			supOpts.RepoDir = topo.MainRoot
+		}
+		supPlan, err := release.PlanSupportLine(supOpts)
+		if err != nil {
+			return err
+		}
+		if supPlan.RemoteWarning != "" {
+			warnings = append(warnings, supPlan.RemoteWarning)
+		}
+		// 3) Only after ALL preflights (args, workitem, worktree, support line) succeed: align support/<M.m>, then start!
+		if _, err := release.EnsureSupportLine(supOpts, supPlan); err != nil {
+			return err
+		}
+		opts.FromRef = supPlan.Branch
 	}
 
 	res, err := worktree.Start(opts)
@@ -283,7 +341,6 @@ func runStartWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 		return err
 	}
 
-	warnings := append([]string(nil), prep.warnings...)
 	if prep.binding != nil {
 		if wErr := workitem.WriteDeliveryBinding(res.CommonDir, res.Slug, *prep.binding); wErr != nil {
 			return wErr

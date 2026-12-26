@@ -222,6 +222,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	if err := guardSupportBackflow(gitRunner, repo.Root, eff, probeRes, meta); err != nil {
+		return err
+	}
 
 	var (
 		client    forge.PRClient

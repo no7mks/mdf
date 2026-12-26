@@ -351,11 +351,33 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 		}
 	}
 
-	// 8) Step 4A layered DAG assertion: route (L3, strictly L0-L2, zero L4 / testutil imports).
+	// 7.5) Step 5B layered DAG assertion: release (L2, zero peer Layer 2 imports).
+	releaseAllowed := map[string]bool{
+		modPrefix + "internal/errcode":   true,
+		modPrefix + "internal/config":    true,
+		modPrefix + "skills/mdf":         true,
+		modPrefix + "internal/gitprobe":  true,
+		modPrefix + "internal/scope":     true,
+		modPrefix + "internal/store":     true,
+		modPrefix + "internal/changelog": true,
+		modPrefix + "internal/forge":     true,
+	}
+	if relPkg, ok := pkgs[modPrefix+"internal/release"]; !ok {
+		t.Fatalf("expected package internal/release in go list")
+	} else {
+		for dep := range internalDeps(relPkg.Deps) {
+			if !releaseAllowed[dep] {
+				t.Errorf("internal/release has forbidden internal dependency %q", dep)
+			}
+		}
+	}
+
+	// 8) Step 4A/5B layered DAG assertion: route (L3, strictly L0-L2, zero L4 / testutil imports).
 	routeAllowed := map[string]bool{
 		modPrefix + "internal/errcode":   true,
 		modPrefix + "internal/config":    true,
 		modPrefix + "internal/dispatch":  true,
+		modPrefix + "skills/mdf":         true,
 		modPrefix + "internal/gitprobe":  true,
 		modPrefix + "internal/scope":     true,
 		modPrefix + "internal/store":     true,
@@ -368,6 +390,7 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 		modPrefix + "internal/review":    true,
 		modPrefix + "internal/fact":      true,
 		modPrefix + "internal/pr":        true,
+		modPrefix + "internal/release":   true,
 	}
 	if routePkg, ok := pkgs[modPrefix+"internal/route"]; !ok {
 		t.Fatalf("expected package internal/route in go list")

@@ -141,10 +141,11 @@ disable-model-invocation: true
 
 ## 5. 冻结切点发布与维护线（Release & Support）
 
-- **状态**：预留槽位（由 Step 5B 填充）。
-- **规划职责**：`consolidate`、离线 HTML 交互式 `release-notes`、`publish` 与 `support/*` 补丁线。
-- **并行锚点**：本槽位保留独立上下文窗口，避免与其他波次改动产生合并冲突。
-- **演进约束**：当前方案 A 演进期严禁推送正式 tag、发布 GitHub Release 或合入主线 `master`。
-- **隔离演练**：发布与切流逻辑仅在隔离环境演练验收。
+- **冻结切点建树（`$mdf start release <ver>`）**：执行 `$mdf start release <ver> [--from <ref>] [--from-commit <ref>]`（或 `release/<ver>`）从 `trunk` 冻结切点创建独立发版分支与 worktree。切点不得倒退到已有发布 tag 之前，也不得为空切点；出现多不可比历史基线时须显式传入 `--from-commit <ref>`。
+- **双基线对账与归档（`$mdf consolidate`）**：在发版分支上运行 `$mdf consolidate [--release] [--version <ver>] [--from-commit <ref>] [--date <YYYY-MM-DD>] [--dry-run] [--check]`，按上版稳定 tag 与当前切点对账聚合 `changes/unreleased/*.md`、`## Unreleased` 与净业务变更至 `CHANGELOG.md` 及 `changes/<ver>/`，自动排除完整撤回提交并幂等保留已润色条目。
+- **离线版本说明与 4 态 QA（`$mdf release-notes`）**：若存在 `changes/<ver>/release-notes.json`（必填 `project`/`audience`/`title`/`subtitle`/`summary`/`groups`；可选 `prerequisites`/`excluded`/`checklist` 含 `P0`/`P1`/`P2`、`glossary`；每条 `CHANGELOG.md` 一级条目以 `Category#N` 100% 不重不漏引用），`consolidate` 会自动校验并渲染零外链离线 HTML `changes/<ver>/release-notes-<ver>.html`（不存在该 JSON 时静默跳过）。也可显式运行 `$mdf release-notes [--version <ver>] [--date <d>] [--previous <v>] [--dry-run] [--check]` 生成或校验离线页面（无 JSON 时产出简洁单条卡片页）。
+- **全量验证与固定提交打标（`$mdf publish`）**：归档提交 `R` 须通过全量 `verify`、增量 `code-review`（如有稳定化改码）、`fact` 与 `check --full`，在 `pr` 模式下还须完成精确指向 `R` 的远端 CI 检查后，再执行 `$mdf publish [<ver>] [--repo <o/r>] [--no-watch] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--dry-run]` 对 `R` 创建并推送 annotated SemVer tag；远端已存在同提交同正文 tag 时幂等补齐本地状态，轻量 tag 或异提交直接拒绝且绝不强制覆盖。未完成 `publish` 前禁止提交非 `--draft` PR 或合入 `trunk`。
+- **发布后合回主干与冲突续办**：`publish` 成功后 `R` 即只读锁定，禁止再改写 `consolidate`/`release-notes` 或移动已发 tag。将已前进的 `trunk` 合回发版分支并保持 `R` 在祖先链内：纯归档与隔离文档合流仅执行 `< 20ms` 增量 `check`；解冲突涉及业务代码时仅补跑受影响的增量 `verify`/`code-review`/`fact`，通过后提交 PR/合入并执行 `$mdf close-out`。
+- **维护线补丁与纯记录同步（`support/<M.m>`）**：执行 `$mdf start <branch> --support <M.m>` 先只读预检并在确认可安全快进后对齐 `support/<M.m>` 再建树（普通 `--from support/<M.m>` 保持直通）；补丁按常规流合入维护线落点 `M` 后，先确认 `M` 通过全量检查与远端 CI，再执行 `$mdf publish <ver> --target support/<M.m>` 对 `M` 打 patch tag。严禁将 `support/*` 补丁分支直接合入或提 PR 回灌 `trunk`；如需同步版本记录，从 `trunk` 新建分支运行 `$mdf consolidate --sync-tag v<ver>` 仅提取 `CHANGELOG.md` 与 `changes/<ver>/**` 合入主干。
 
 <!-- SLOT:5:END -->

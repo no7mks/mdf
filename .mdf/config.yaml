@@ -189,6 +189,22 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  release:
+    path: internal/release
+    depends_on:
+      - errcode
+      - config
+      - skillassets
+      - gitprobe
+      - scope
+      - store
+      - changelog
+      - forge
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/release"
+    lint_cmd: "go vet ./internal/release"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   workitem:
     path: internal/workitem
     depends_on:
@@ -218,6 +234,7 @@ modules:
       - review
       - fact
       - pr
+      - release
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/route"
     lint_cmd: "go vet ./internal/route"
     docs:
@@ -241,6 +258,7 @@ modules:
       - review
       - fact
       - pr
+      - release
       - dist
       - workitem
       - route

@@ -220,6 +220,7 @@ func TestHiddenDistCommandNotExposedInHelp(t *testing.T) {
 }
 
 func TestGitInitAndUpgradeCLIE2EN4B3AndN4B4(t *testing.T) {
+	t.Parallel()
 	bin40 := buildStaticBinary(t)
 	url40, sum40 := startCLIMockReleaseServer(t, bin40)
 	bin41 := getSharedV41CLIBin(t)
@@ -435,6 +436,7 @@ func runBashScript(t *testing.T, dir string, extraEnv []string, script string) (
 }
 
 func TestCIHeadlessTemplateNonCircularE2E(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS == "windows" {
 		t.Skip("ci-headless.yml bash E2E runs on POSIX hosts")
 	}

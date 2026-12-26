@@ -14,6 +14,7 @@ import (
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
@@ -415,11 +416,71 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM gates (N11).
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
 
+		case route.StageConsolidate:
+			if plan.Flow != "release" || plan.Release == nil {
+				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
+			}
+			if _, cErr := release.Reconcile(release.ReconcileOptions{
+				RepoRoot:  repo.Root,
+				CommonDir: repo.CommonDir,
+				Branch:    probeRes.Branch,
+				TargetRef: activeEff.TargetRef,
+				Slug:      slug,
+				Version:   plan.Release.Version,
+				Runner:    gitRunner,
+			}); cErr != nil {
+				return cErr
+			}
+			stepsExecuted = append(stepsExecuted, "consolidate")
+			if parsed.once {
+				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				if rErr != nil {
+					return rErr
+				}
+				return writeDeliver("advanced", nextPlan, deliverOutput{})
+			}
+
+		case route.StagePublish:
+			if !effectiveYolo {
+				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
+			}
+			if plan.Release == nil {
+				return errcode.New(errcode.ErrDeliveryBlocked, "missing release metadata for StagePublish")
+			}
+			cClient, hasForge := resolveCommitChecksClient(publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
+			watchFn := buildCommitWatchFn(cClient, clock, 0, 0, false, false)
+			if _, pErr := release.Publish(bg, release.PublishOptions{
+				RepoRoot:     repo.Root,
+				CommonDir:    repo.CommonDir,
+				Branch:       probeRes.Branch,
+				TargetRef:    activeEff.TargetRef,
+				Slug:         slug,
+				Version:      plan.Release.Version,
+				TargetCommit: probeRes.HeadOID,
+				MergeMode:    activeEff.Repo.MergeMode,
+				Remote:       "origin",
+				HasForge:     hasForge,
+				PersistMeta:  true,
+				Runner:       gitRunner,
+				WatchChecks:  watchFn,
+			}); pErr != nil {
+				return pErr
+			}
+			stepsExecuted = append(stepsExecuted, "publish")
+			if parsed.once {
+				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				if rErr != nil {
+					return rErr
+				}
+				return writeDeliver("advanced", nextPlan, deliverOutput{})
+			}
+
 		case route.StageVerify:
 			cand := verify.CandidateWorktree
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
+			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
 			var reqTests map[string][]string
 			if b, ok, _ := workitem.ReadDeliveryBinding(repo.CommonDir, slug); ok && len(b.RegressionSpecs) > 0 {
 				reqTests = workitem.RequiredTestsMap(b.RegressionSpecs)
@@ -429,6 +490,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				EffectiveConfig: activeEff,
 				Probe:           probeRes,
 				Candidate:       cand,
+				Full:            fullVerify,
 				RequiredTests:   reqTests,
 				GitRunner:       gitRunner,
 			})
@@ -481,6 +543,10 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			return writeDeliver("awaiting_commit", plan, deliverOutput{})
 
 		case route.StageMerge:
+			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			if err := guardSupportBackflow(gitRunner, repo.Root, activeEff, probeRes, meta); err != nil {
+				return err
+			}
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
@@ -496,7 +562,6 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				return wiErr
 			}
 			plan.Warnings = mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings)
-			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			mRes, mErr := pr.Merge(bg, pr.MergeOptions{
 				WorkDir:      repo.Root,
 				MergeMode:    "local",
@@ -517,6 +582,10 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			return writeDeliver("merged", plan, deliverOutput{Merge: &mRes, Landing: &mRes.Landing})
 
 		case route.StagePR:
+			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			if err := guardSupportBackflow(gitRunner, repo.Root, activeEff, probeRes, meta); err != nil {
+				return err
+			}
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
@@ -536,7 +605,6 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if cErr != nil {
 				return cErr
 			}
-			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			if freshLandCheckedFor != probeRes.HeadOID {
 				land, freshTip, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
 					WorkDir:      repo.Root,

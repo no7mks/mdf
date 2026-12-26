@@ -17,6 +17,7 @@ import (
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/review"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
@@ -36,6 +37,7 @@ const (
 	StageFact         Stage = "fact"
 	StageConsolidate  Stage = "consolidate"
 	StageCheck        Stage = "check"
+	StagePublish      Stage = "publish"
 	StagePR           Stage = "pr"
 	StageMerge        Stage = "merge"
 	StageCloseOut     Stage = "close-out"
@@ -52,10 +54,25 @@ var stageOrder = map[Stage]int{
 	StageFact:         6,
 	StageConsolidate:  7,
 	StageCheck:        8,
+	StagePublish:      9,
 	StagePR:           9,
 	StageMerge:        9,
 	StageCloseOut:     10,
 	StageDone:         11,
+}
+
+var releaseStageOrder = map[Stage]int{
+	StageStart:       0,
+	StageConsolidate: 1,
+	StageVerify:      2,
+	StageCodeReview:  3,
+	StageFact:        4,
+	StageCheck:       5,
+	StagePublish:     6,
+	StagePR:          7,
+	StageMerge:       7,
+	StageCloseOut:    8,
+	StageDone:        9,
 }
 
 // NormalizeStage maps canonical stage names and familiar aliases to a Stage constant.
@@ -80,6 +97,8 @@ func NormalizeStage(raw string) (Stage, error) {
 		return StageConsolidate, nil
 	case "check", "validate":
 		return StageCheck, nil
+	case "publish":
+		return StagePublish, nil
 	case "pr":
 		return StagePR, nil
 	case "merge":
@@ -99,6 +118,17 @@ func StageOrdinal(s Stage) int {
 		return ord
 	}
 	return -1
+}
+
+// StageOrdinalForFlow returns the monotonic ordinal of s under flow ("normal" or "release").
+func StageOrdinalForFlow(flow string, s Stage) int {
+	if flow == "release" {
+		if ord, ok := releaseStageOrder[s]; ok {
+			return ord
+		}
+		return -1
+	}
+	return StageOrdinal(s)
 }
 
 // EvalMode selects the evaluation contract of route.Evaluate.
@@ -159,29 +189,39 @@ type Input struct {
 	Loader          *fact.BlobLoader
 }
 
+// ReleaseRouteInfo exposes release-branch cutpoint and publish-lock metadata on Plan.
+type ReleaseRouteInfo struct {
+	Version         string `json:"version"`
+	CutpointOID     string `json:"cutpoint_oid,omitempty"`
+	PublishedCommit string `json:"published_commit,omitempty"`
+	PublishedTagOID string `json:"published_tag_oid,omitempty"`
+}
+
 // Plan is the unified deterministic routing output consumed by status, next, deliver, pr, and merge.
 type Plan struct {
-	Mode               EvalMode         `json:"mode"`
-	Candidate          string           `json:"candidate"`
-	Branch             string           `json:"branch"`
-	BranchKind         scope.BranchKind `json:"branch_kind"`
-	TargetRef          string           `json:"target_ref"`
-	MergeMode          string           `json:"merge_mode"`
-	RemoteMerged       bool             `json:"remote_merged,omitempty"`
-	NextStage          Stage            `json:"next_stage"`
-	NextAction         string           `json:"next_action,omitempty"`
-	BlockReason        string           `json:"block_reason,omitempty"`
-	StoppedUntil       bool             `json:"stopped_until,omitempty"`
-	FinalCheckMs       int64            `json:"final_check_ms,omitempty"`
-	RelevantWHDiverged []string         `json:"relevant_wh_diverged,omitempty"`
-	Verify             DomainGate       `json:"verify"`
-	CodeReview         DomainGate       `json:"code_review"`
-	Fact               DomainGate       `json:"fact"`
-	Check              DomainGate       `json:"check"`
-	CheckFindings      []check.Finding  `json:"check_findings,omitempty"`
-	Stall              *StallTracker    `json:"stall,omitempty"`
-	DispatchHint       *dispatch.Hint   `json:"dispatch_hint,omitempty"`
-	Warnings           []string         `json:"warnings,omitempty"`
+	Mode               EvalMode          `json:"mode"`
+	Flow               string            `json:"flow"`
+	Release            *ReleaseRouteInfo `json:"release,omitempty"`
+	Candidate          string            `json:"candidate"`
+	Branch             string            `json:"branch"`
+	BranchKind         scope.BranchKind  `json:"branch_kind"`
+	TargetRef          string            `json:"target_ref"`
+	MergeMode          string            `json:"merge_mode"`
+	RemoteMerged       bool              `json:"remote_merged,omitempty"`
+	NextStage          Stage             `json:"next_stage"`
+	NextAction         string            `json:"next_action,omitempty"`
+	BlockReason        string            `json:"block_reason,omitempty"`
+	StoppedUntil       bool              `json:"stopped_until,omitempty"`
+	FinalCheckMs       int64             `json:"final_check_ms,omitempty"`
+	RelevantWHDiverged []string          `json:"relevant_wh_diverged,omitempty"`
+	Verify             DomainGate        `json:"verify"`
+	CodeReview         DomainGate        `json:"code_review"`
+	Fact               DomainGate        `json:"fact"`
+	Check              DomainGate        `json:"check"`
+	CheckFindings      []check.Finding   `json:"check_findings,omitempty"`
+	Stall              *StallTracker     `json:"stall,omitempty"`
+	DispatchHint       *dispatch.Hint    `json:"dispatch_hint,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
 }
 
 // Evaluate is the single pure read-only routing function shared by status, next, deliver, pr, and merge.
@@ -214,6 +254,7 @@ func Evaluate(ctx context.Context, in Input) (Plan, error) {
 
 	plan := Plan{
 		Mode:       mode,
+		Flow:       "normal",
 		Candidate:  "worktree",
 		Branch:     in.Probe.Branch,
 		BranchKind: branchKind,
@@ -225,17 +266,35 @@ func Evaluate(ctx context.Context, in Input) (Plan, error) {
 	}
 
 	// Rule 1: Confirmed remote/local landing short-circuit (#42 — zero local reruns, zero doc reads).
+	// For release/* branches, only short-circuit when PublishedCommit is confirmed.
 	if in.RemoteLanding != nil && in.RemoteLanding.Merged {
-		plan.RemoteMerged = true
-		plan.Candidate = "head"
-		bypass := DomainGate{Status: GateBypassedRM, Candidate: "head", Reason: "remote_merged"}
-		plan.Verify = bypass
-		plan.CodeReview = bypass
-		plan.Fact = bypass
-		plan.Check = bypass
-		plan.NextStage = StageCloseOut
-		plan.NextAction = "close_out"
-		return applyUntil(plan, in.Until), nil
+		allowShortCircuit := true
+		if release.IsReleaseBranch(in.Probe.Branch) {
+			if rMeta, hasRMeta, rErr := release.RecoverMeta(in.Repo, in.Probe.Branch, in.EffectiveConfig.TargetRef, slug, in.GitRunner, false); rErr == nil && hasRMeta {
+				plan.Flow = "release"
+				plan.Release = &ReleaseRouteInfo{
+					Version:         rMeta.Version,
+					CutpointOID:     rMeta.CutpointOID,
+					PublishedCommit: rMeta.PublishedCommit,
+					PublishedTagOID: rMeta.PublishedTagOID,
+				}
+				allowShortCircuit = rMeta.PublishedCommit != ""
+			} else {
+				allowShortCircuit = false
+			}
+		}
+		if allowShortCircuit {
+			plan.RemoteMerged = true
+			plan.Candidate = "head"
+			bypass := DomainGate{Status: GateBypassedRM, Candidate: "head", Reason: "remote_merged"}
+			plan.Verify = bypass
+			plan.CodeReview = bypass
+			plan.Fact = bypass
+			plan.Check = bypass
+			plan.NextStage = StageCloseOut
+			plan.NextAction = "close_out"
+			return applyUntil(plan, in.Until), nil
+		}
 	}
 
 	// Read route state read-only (zero directory creation).
@@ -281,6 +340,24 @@ func Evaluate(ctx context.Context, in Input) (Plan, error) {
 	if loader == nil {
 		loader = fact.NewBlobLoader(in.Repo.Root, in.Probe, in.GitRunner)
 	}
+
+	// Trunk release branch routing (Pre-Publish full gates + Post-Publish #117 R_sync incremental recovery).
+	if release.IsReleaseBranch(in.Probe.Branch) {
+		return evaluateRelease(ctx, in, slug, loader, routeState, plan)
+	}
+
+	return evaluateNormalDelivery(ctx, in, slug, loader, routeState, plan)
+}
+
+func evaluateNormalDelivery(
+	ctx context.Context,
+	in Input,
+	slug string,
+	loader *fact.BlobLoader,
+	routeState RouteState,
+	plan Plan,
+) (Plan, error) {
+	mode := plan.Mode
 
 	// Rule 5 direct entry for ModeGateH.
 	if mode == ModeGateH {
@@ -564,11 +641,16 @@ func evaluateHeadGates(
 }
 
 func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate, error) {
+	return evalVerifyGateWithFull(in, cand, st, false)
+}
+
+func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full bool) (DomainGate, error) {
 	vRes, err := verify.CheckCache(verify.Options{
 		Repo:            in.Repo,
 		EffectiveConfig: in.EffectiveConfig,
 		Probe:           in.Probe,
 		Candidate:       cand,
+		Full:            full,
 		GitRunner:       in.GitRunner,
 	})
 	if err != nil {
@@ -749,7 +831,9 @@ func applyUntil(plan Plan, until Stage) Plan {
 	if until == "" {
 		return plan
 	}
-	if StageOrdinal(plan.NextStage) >= StageOrdinal(until) {
+	curOrd := StageOrdinalForFlow(plan.Flow, plan.NextStage)
+	untilOrd := StageOrdinalForFlow(plan.Flow, until)
+	if curOrd >= 0 && untilOrd >= 0 && curOrd >= untilOrd {
 		plan.StoppedUntil = true
 		plan.NextAction = "stopped_until"
 	}
