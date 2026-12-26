@@ -32,6 +32,8 @@ func TestSkillMDEmbedAndBudget(t *testing.T) {
 		"mdf_entry.py",
 		"$mdf check --full",
 		"$mdf fu",
+		"upgrade --plan --version",
+		"--checksums-sha256",
 	} {
 		if !strings.Contains(content, required) {
 			t.Errorf("SkillMD missing required content %q", required)
