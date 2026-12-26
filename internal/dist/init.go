@@ -230,7 +230,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 
 	allMatch := true
 	for _, op := range ops {
-		if !fileMatchesBytes(filepath.Join(opts.RepoRoot, filepath.FromSlash(op.RelPath)), op.Data) {
+		if !FileMatchesBytes(filepath.Join(opts.RepoRoot, filepath.FromSlash(op.RelPath)), op.Data) {
 			allMatch = false
 			break
 		}
@@ -315,7 +315,7 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 	giBytes := EnsureManagedGitignore(existingGI)
 
 	var ops []txFileOp
-	if !fileMatchesBytes(gitignorePath, giBytes) {
+	if !FileMatchesBytes(gitignorePath, giBytes) {
 		ops = append(ops, txFileOp{RelPath: ".gitignore", Data: giBytes, Perm: 0o644})
 	}
 	if !cfg.Present {

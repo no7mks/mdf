@@ -162,7 +162,9 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 		}
 	}
 	for _, mod := range cfg.Modules {
-		add(mod.Path)
+		for _, mp := range mod.EffectivePaths() {
+			add(mp)
+		}
 		for _, extra := range mod.ExtraInputs {
 			add(extra)
 		}
@@ -650,8 +652,10 @@ func isExplicitNonRootContractScope(p string, cfg config.RepoConfig) bool {
 		}
 	}
 	for _, mod := range cfg.Modules {
-		if mod.Path != "" && mod.Path != "." && pathMatchesPrefix(p, mod.Path) {
-			return true
+		for _, mp := range mod.EffectivePaths() {
+			if mp != "" && mp != "." && pathMatchesPrefix(p, mp) {
+				return true
+			}
 		}
 	}
 	return false
@@ -715,7 +719,7 @@ func isBehavioralSource(p string, cfg config.RepoConfig) bool {
 		return true
 	}
 	for _, mod := range cfg.Modules {
-		if pathMatchesPrefix(p, mod.Path) {
+		if matchesAnyPrefix(p, mod.EffectivePaths()) {
 			return true
 		}
 	}
@@ -725,7 +729,7 @@ func isBehavioralSource(p string, cfg config.RepoConfig) bool {
 func matchModulesByPath(p string, mods map[string]config.ModuleConfig) []string {
 	var out []string
 	for name, mod := range mods {
-		if pathMatchesPrefix(p, mod.Path) {
+		if matchesAnyPrefix(p, mod.EffectivePaths()) {
 			out = append(out, name)
 		}
 	}

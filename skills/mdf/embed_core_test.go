@@ -26,9 +26,15 @@ func TestSkillMDEmbedAndBudget(t *testing.T) {
 	for _, required := range []string{
 		"name: mdf",
 		"disable-model-invocation: true",
+		"迁移排障",
+		"$mdf init --from-v3",
+		"[rule] path:line",
+		"mdf_entry.py",
+		"$mdf check --full",
+		"$mdf fu",
 	} {
 		if !strings.Contains(content, required) {
-			t.Errorf("SkillMD missing frontmatter field %q", required)
+			t.Errorf("SkillMD missing required content %q", required)
 		}
 	}
 

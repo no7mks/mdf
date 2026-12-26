@@ -14,7 +14,9 @@ import (
 	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/factindex"
+	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/importv3"
 	"github.com/no7mks/mdf/internal/scope"
 )
 
@@ -22,13 +24,17 @@ func init() {
 	Register(Command{
 		Name:    "init",
 		Group:   "maintenance",
-		Summary: "初始化目标仓 MDF 配置与对称锁定薄入口",
-		Usage:   "mdf init [--plan] [--unpinned | --version <ver> [--checksums-sha256 <sum>]] [--trunk <branch>] [--merge-mode <pr|local>] [--with-ci] [--force] [--release-base-url <url>] [--source-repo <repo>]",
+		Summary: "初始化目标仓 MDF 配置与对称锁定薄入口（支持 --from-v3 一次性迁移）",
+		Usage:   "mdf init [--from-v3 [--apply] [--repo <owner/repo>]] [--plan] [--unpinned | --version <ver> [--checksums-sha256 <sum>]] [--trunk <branch>] [--merge-mode <pr|local>] [--with-ci] [--force] [--release-base-url <url>] [--source-repo <repo>]",
 		Run:     runInit,
 	})
 }
 
 type initCLIArgs struct {
+	fromV3         bool
+	apply          bool
+	repo           string
+	repoRef        forge.RepoRef
 	plan           bool
 	unpinned       bool
 	version        string
@@ -43,77 +49,89 @@ type initCLIArgs struct {
 
 func parseInitArgs(args []string) (initCLIArgs, error) {
 	var out initCLIArgs
-	takeVal := func(flag string, idx *int) (string, error) {
-		if *idx+1 >= len(args) {
-			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag %s requires a value", flag))
-		}
-		*idx++
-		return args[*idx], nil
-	}
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--plan":
+	cur := newFlagCursor(args)
+	for cur.i = 0; cur.i < len(cur.args); cur.i++ {
+		raw := cur.args[cur.i]
+		name, inline, hasInline := splitFlag(raw)
+		var err error
+		switch name {
+		case "--from-v3":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
+			out.fromV3 = true
+		case "--apply":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
+			out.apply = true
+		case "--repo":
+			out.repo, out.repoRef, err = cur.repoFlag(inline, hasInline)
+			if err != nil {
+				return initCLIArgs{}, err
+			}
+		case "--plan":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
 			out.plan = true
-		case arg == "--unpinned":
+		case "--unpinned":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
 			out.unpinned = true
-		case arg == "--with-ci":
+		case "--with-ci":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
 			out.withCI = true
-		case arg == "--force":
+		case "--force":
+			if err = cur.boolFlag(name, hasInline); err != nil {
+				return initCLIArgs{}, err
+			}
 			out.force = true
-		case arg == "--version":
-			v, err := takeVal("--version", &i)
+		case "--version":
+			out.version, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.version = v
-		case strings.HasPrefix(arg, "--version="):
-			out.version = strings.TrimPrefix(arg, "--version=")
-		case arg == "--checksums-sha256":
-			v, err := takeVal("--checksums-sha256", &i)
+		case "--checksums-sha256":
+			out.checksums, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.checksums = v
-		case strings.HasPrefix(arg, "--checksums-sha256="):
-			out.checksums = strings.TrimPrefix(arg, "--checksums-sha256=")
-		case arg == "--trunk":
-			v, err := takeVal("--trunk", &i)
+		case "--trunk":
+			out.trunk, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.trunk = v
-		case strings.HasPrefix(arg, "--trunk="):
-			out.trunk = strings.TrimPrefix(arg, "--trunk=")
-		case arg == "--merge-mode":
-			v, err := takeVal("--merge-mode", &i)
+		case "--merge-mode":
+			out.mergeMode, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.mergeMode = v
-		case strings.HasPrefix(arg, "--merge-mode="):
-			out.mergeMode = strings.TrimPrefix(arg, "--merge-mode=")
-		case arg == "--release-base-url":
-			v, err := takeVal("--release-base-url", &i)
+		case "--release-base-url":
+			out.releaseBaseURL, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.releaseBaseURL = v
-		case strings.HasPrefix(arg, "--release-base-url="):
-			out.releaseBaseURL = strings.TrimPrefix(arg, "--release-base-url=")
-		case arg == "--source-repo":
-			v, err := takeVal("--source-repo", &i)
+		case "--source-repo":
+			out.sourceRepo, err = cur.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return initCLIArgs{}, err
 			}
-			out.sourceRepo = v
-		case strings.HasPrefix(arg, "--source-repo="):
-			out.sourceRepo = strings.TrimPrefix(arg, "--source-repo=")
-		case strings.HasPrefix(arg, "-"):
-			return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for init", arg))
 		default:
-			return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for init", arg))
+			if strings.HasPrefix(raw, "-") {
+				return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for init", raw))
+			}
+			return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unexpected positional argument %q for init", raw))
 		}
+	}
+	if !out.fromV3 && (out.apply || out.repo != "") {
+		return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "--apply and --repo require --from-v3")
+	}
+	if out.fromV3 && out.plan && out.apply {
+		return initCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "--plan and --apply are mutually exclusive")
 	}
 	return out, nil
 }
@@ -125,6 +143,10 @@ type initEnvelopeData struct {
 }
 
 func runInit(ctx *Context, args []string) error {
+	return runInitWithDeps(ctx, args, workItemDeps{})
+}
+
+func runInitWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 	parsed, err := parseInitArgs(args)
 	if err != nil {
 		return err
@@ -151,6 +173,10 @@ func runInit(ctx *Context, args []string) error {
 	srcRepo := parsed.sourceRepo
 	if srcRepo == "" {
 		srcRepo = strings.TrimSpace(os.Getenv("MDF_SOURCE_REPO"))
+	}
+
+	if parsed.fromV3 {
+		return runInitFromV3(ctx, repo, workDir, parsed, relBaseURL, srcRepo, deps)
 	}
 
 	var (
@@ -196,6 +222,71 @@ func runInit(ctx *Context, args []string) error {
 			CheckEmptyScope: checkEmptyScope,
 		},
 		Warnings: warnings,
+	}
+	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
+		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
+	}
+	return nil
+}
+
+func runInitFromV3(
+	ctx *Context,
+	repo gitprobe.RepoInfo,
+	workDir string,
+	parsed initCLIArgs,
+	relBaseURL, srcRepo string,
+	deps workItemDeps,
+) error {
+	gitRunner := deps.Git
+	if gitRunner == nil {
+		gitRunner = gitprobe.ExecGitRunner{}
+	}
+	execRunner := deps.Runner
+	if execRunner == nil {
+		execRunner = forge.OSExecRunner{}
+	}
+	var (
+		client   forge.WorkItemClient
+		repoSlug string
+		err      error
+	)
+	if parsed.apply {
+		client, repoSlug, _, err = resolveWorkItemClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repo, parsed.repoRef)
+		if err != nil {
+			return err
+		}
+	} else {
+		repoSlug = parsed.repo
+	}
+
+	res, err := importv3.Run(context.Background(), importv3.Options{
+		RepoRoot:        repo.Root,
+		Plan:            parsed.plan,
+		Apply:           parsed.apply,
+		Unpinned:        parsed.unpinned,
+		Version:         parsed.version,
+		ChecksumsSHA256: parsed.checksums,
+		Trunk:           parsed.trunk,
+		MergeMode:       parsed.mergeMode,
+		WithCI:          parsed.withCI,
+		Force:           parsed.force,
+		ReleaseBaseURL:  relBaseURL,
+		SourceRepo:      srcRepo,
+		RepoSlug:        repoSlug,
+		Client:          client,
+		GitRunner:       gitRunner,
+		Now:             deps.Now,
+	})
+	if err != nil {
+		return err
+	}
+
+	env := dispatch.Envelope{
+		SchemaVersion: dispatch.SchemaVersion,
+		Command:       "init",
+		OK:            true,
+		Data:          res,
+		Warnings:      res.Warnings,
 	}
 	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)

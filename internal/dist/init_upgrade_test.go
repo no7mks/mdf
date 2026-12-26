@@ -74,10 +74,49 @@ func findRepoRootForDist() (string, error) {
 	}
 }
 
+func cleanRepoRootCommit(repoRoot string) (string, bool) {
+	gitEnv := cleanGitEnv(os.Environ())
+	stCmd := exec.Command("git", "status", "--porcelain=v1")
+	stCmd.Dir = repoRoot
+	stCmd.Env = gitEnv
+	stOut, err := stCmd.Output()
+	if err != nil || len(bytes.TrimSpace(stOut)) != 0 {
+		return "", false
+	}
+	revCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+	revCmd.Dir = repoRoot
+	revCmd.Env = gitEnv
+	revOut, err := revCmd.Output()
+	if err != nil {
+		return "", false
+	}
+	sha := strings.TrimSpace(string(revOut))
+	if !config.IsLowerHexLen(sha, 40) {
+		return "", false
+	}
+	return sha, true
+}
+
 func buildMDFBinaryFromRepoCopy(variantTag string) (string, error) {
 	repoRoot, err := findRepoRootForDist()
 	if err != nil {
 		return "", err
+	}
+	if variantTag == "" {
+		if _, clean := cleanRepoRootCommit(repoRoot); clean {
+			outDir, err := os.MkdirTemp("", "mdf-4b-bin-*")
+			if err != nil {
+				return "", err
+			}
+			binPath := filepath.Join(outDir, HostTarget().BinaryName())
+			cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, "./cmd/mdf")
+			cmd.Dir = repoRoot
+			cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return "", fmt.Errorf("go build clean host: %w\n%s", err, out)
+			}
+			return binPath, nil
+		}
 	}
 	tmpSrc, err := os.MkdirTemp("", "mdf-4b-src-*")
 	if err != nil {
@@ -200,7 +239,7 @@ func buildMDFBinaryFromRepoCopy(variantTag string) (string, error) {
 		return "", err
 	}
 	binPath := filepath.Join(outDir, HostTarget().BinaryName())
-	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", binPath, "./cmd/mdf")
+	cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, "./cmd/mdf")
 	cmd.Dir = tmpSrc
 	cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -710,5 +749,75 @@ func TestUpgradeRollbackHalfBrokenRecoveryAndPreserveCIN4B4(t *testing.T) {
 	}
 	if _, err := config.LoadEffective(repo, config.Overrides{}); err != nil {
 		t.Fatalf("LoadEffective after half-broken recovery failed: %v", err)
+	}
+}
+
+func TestSnapshotRepoPathsAtomicRollbackAndFileMatchesBytes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	// Seed existing regular file (custom perm 0o755), symlink, and directory.
+	origFile := filepath.Join(root, "keep.sh")
+	if err := os.WriteFile(origFile, []byte("#!/bin/sh\necho orig\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(root, "link.txt")
+	if err := os.Symlink("keep.sh", symPath); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(root, "adir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// FileMatchesBytes checks regular files only and rejects symlinks/missing/mismatch.
+	if !FileMatchesBytes(origFile, []byte("#!/bin/sh\necho orig\n")) {
+		t.Fatal("FileMatchesBytes should match identical regular file")
+	}
+	if FileMatchesBytes(origFile, []byte("other")) || FileMatchesBytes(symPath, []byte("#!/bin/sh\necho orig\n")) || FileMatchesBytes(filepath.Join(root, "missing"), nil) {
+		t.Fatal("FileMatchesBytes returned true for mismatch/symlink/missing")
+	}
+
+	// SnapshotRepoPaths refuses overwriting a directory.
+	if _, err := SnapshotRepoPaths(root, []string{"adir"}); err == nil {
+		t.Fatal("SnapshotRepoPaths must reject directory target")
+	}
+
+	// Snapshot existing regular file, existing symlink, and non-existent nested path.
+	rollback, err := SnapshotRepoPaths(root, []string{"keep.sh", "link.txt", "nested/deep/new.txt"})
+	if err != nil {
+		t.Fatalf("SnapshotRepoPaths failed: %v", err)
+	}
+
+	// Mutate all three paths on disk.
+	if err := os.WriteFile(origFile, []byte("mutated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nested", "deep", "new.txt"), []byte("created"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rollback must atomically restore keep.sh (bytes + perm), restore link.txt symlink, and remove new.txt + empty nested/deep dirs.
+	rollback()
+
+	if !FileMatchesBytes(origFile, []byte("#!/bin/sh\necho orig\n")) {
+		t.Fatal("keep.sh bytes not restored")
+	}
+	fi, err := os.Lstat(origFile)
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("keep.sh perm = %v (err=%v), want 0755", fi.Mode().Perm(), err)
+	}
+	target, err := os.Readlink(symPath)
+	if err != nil || target != "keep.sh" {
+		t.Fatalf("link.txt target = %q (err=%v), want keep.sh", target, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created empty ancestor dir 'nested' removed on rollback, got err=%v", err)
 	}
 }

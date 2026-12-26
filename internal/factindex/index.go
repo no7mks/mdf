@@ -345,12 +345,17 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 	modTrie := newSegTrie()
 	modNames := make([]string, 0, len(cfg.Modules))
 	var explicitModDocs []string
-	for name, mc := range cfg.Modules {
+	for name := range cfg.Modules {
 		modNames = append(modNames, name)
-		modTrie.insert(mc.Path, name)
-		explicitModDocs = append(explicitModDocs, mc.Docs...)
 	}
 	sort.Strings(modNames)
+	for _, name := range modNames {
+		mc := cfg.Modules[name]
+		for _, mp := range mc.EffectivePaths() {
+			modTrie.insert(mp, name)
+		}
+		explicitModDocs = append(explicitModDocs, mc.Docs...)
+	}
 	explicitModDocMatcher := newPrefixMatcher(explicitModDocs)
 
 	idx := &Index{

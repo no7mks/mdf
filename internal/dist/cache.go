@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -236,12 +237,19 @@ func Ensure(ctx context.Context, pin Pin, opts EnsureOptions) (EnsureResult, err
 	tmpBinPath := filepath.Join(tmpDir, target.BinaryName())
 	var docs SkillDocs
 	if pin.Track == TrackRelease {
-		gotBinSHA, err := fetchToFile(ctx, client, opts.ReleaseBaseURL, target.AssetName(), tmpBinPath, 0o755, MaxBinaryBytes)
+		dlPath := tmpBinPath + ".download"
+		gotBinSHA, err := fetchToFile(ctx, client, opts.ReleaseBaseURL, target.AssetName(), dlPath, 0o644, MaxBinaryBytes)
 		if err != nil {
 			return EnsureResult{}, err
 		}
 		if gotBinSHA != wantBinSHA {
 			return EnsureResult{}, errcode.New(ErrChecksumMismatch, fmt.Sprintf("Level 2 binary %s sha256 %s != expected %s", target.AssetName(), gotBinSHA, wantBinSHA))
+		}
+		if err := copyFileSynced(dlPath, tmpBinPath, 0o755); err != nil {
+			return EnsureResult{}, err
+		}
+		if err := os.Remove(dlPath); err != nil {
+			return EnsureResult{}, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("remove staging download %s", dlPath), err)
 		}
 		if err := InspectBinaryFormat(tmpBinPath, BinaryExpectation{
 			Target:          target,
@@ -510,6 +518,10 @@ func copyFileSynced(src, dst string, perm os.FileMode) error {
 		return errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("open %s for copy", src), err)
 	}
 	defer in.Close()
+	// Synchronize local creation/writing of an executable file with concurrent fork+exec
+	// calls in this process so no forked child inherits an open writable fd (Linux ETXTBSY).
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	_, _, err = CopyToFileVerified(dst, perm, in, MaxBinaryBytes)
 	return err
 }

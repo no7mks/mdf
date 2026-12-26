@@ -896,7 +896,7 @@ func diffsMayTouchFactDomain(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) b
 			return true
 		}
 		for _, mc := range cfg.Modules {
-			if scope.PathMatchesPrefix(p, mc.Path) {
+			if scope.MatchesAnyPrefix(p, mc.EffectivePaths()) {
 				return true
 			}
 		}
@@ -1122,27 +1122,28 @@ func longestModulePathMatch(p string, mods map[string]config.ModuleConfig, inclu
 	bestMod := ""
 	bestDepth := -1
 	for _, name := range sortedMapKeys(mods) {
-		mp := mods[name].Path
-		if mp == "" {
-			continue
-		}
-		if mp == "." {
-			if !includeRoot {
+		for _, mp := range mods[name].EffectivePaths() {
+			if mp == "" {
 				continue
 			}
-			if bestDepth <= 0 {
-				bestDepth = 0
+			if mp == "." {
+				if !includeRoot {
+					continue
+				}
+				if bestDepth <= 0 {
+					bestDepth = 0
+					bestMod = name
+				}
+				continue
+			}
+			if !scope.PathMatchesPrefix(p, mp) {
+				continue
+			}
+			depth := strings.Count(mp, "/") + 1
+			if depth >= bestDepth {
+				bestDepth = depth
 				bestMod = name
 			}
-			continue
-		}
-		if !scope.PathMatchesPrefix(p, mp) {
-			continue
-		}
-		depth := strings.Count(mp, "/") + 1
-		if depth >= bestDepth {
-			bestDepth = depth
-			bestMod = name
 		}
 	}
 	return bestMod, bestDepth >= 0
@@ -1151,11 +1152,13 @@ func longestModulePathMatch(p string, mods map[string]config.ModuleConfig, inclu
 func rootModuleMatch(mods map[string]config.ModuleConfig) (string, bool) {
 	rootMod := ""
 	found := false
-	// Sorted iteration last-wins matches factindex/index.go:341-346 segTrie.insert semantics.
+	// Sorted iteration last-wins matches factindex/index.go segTrie.insert semantics.
 	for _, name := range sortedMapKeys(mods) {
-		if mods[name].Path == "." {
-			rootMod = name
-			found = true
+		for _, mp := range mods[name].EffectivePaths() {
+			if mp == "." {
+				rootMod = name
+				found = true
+			}
 		}
 	}
 	return rootMod, found
@@ -1322,7 +1325,7 @@ func collectTreeRefs(tree gitprobe.TreeView, prefixes []string) []scope.TreeRef 
 }
 
 func moduleFactConfigEqual(a, b config.ModuleConfig) bool {
-	return a.Path == b.Path &&
+	return equalStringSlices(a.EffectivePaths(), b.EffectivePaths()) &&
 		a.DocsNone == b.DocsNone &&
 		equalStringSlices(sortedUnique(a.Docs), sortedUnique(b.Docs)) &&
 		equalStringSlices(sortedUnique(a.DependsOn), sortedUnique(b.DependsOn))

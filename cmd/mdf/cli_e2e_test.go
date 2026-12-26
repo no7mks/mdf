@@ -182,6 +182,7 @@ func TestGitMaliciousArgsPairedNegative(t *testing.T) {
 }
 
 func TestE2EStaticBinaryHelpFlow(t *testing.T) {
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	workDir := t.TempDir()
 

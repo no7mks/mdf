@@ -66,10 +66,11 @@ func runDeliverInProc(t *testing.T, workDir string, forceOnce bool, cli forge.PR
 //   - Repro 2 & Repro 8: local mode manual --no-ff & FF merge + cache wiped -> 0 reruns, close-out (strictly separated from cleanup auth)
 //   - Controls: unpushed local H2 ahead of merged PR, unmerged branch, reusing same branch name, truly empty branch, offline dev, --until, status/--dry-run
 func TestDeliverB1RemoteAndLocalLandingZeroRerun(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 
 	t.Run("B1_pr_merged_fetched_cache_wiped_and_until_next_controls", func(t *testing.T) {
-		isolateUserConfig(t)
+		t.Parallel()
 		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 		bombFile := filepath.Join(t.TempDir(), "BOMB_R1")
 
@@ -158,7 +159,7 @@ modules:
 	})
 
 	t.Run("B1_pr_stale_tracking_cache_wiped_bare_noff_and_squash_zero_rerun", func(t *testing.T) {
-		isolateUserConfig(t)
+		t.Parallel()
 		bombFile := filepath.Join(t.TempDir(), "BOMB_STALE")
 
 		cfg := fmt.Sprintf(`trunk: v4
@@ -245,7 +246,7 @@ modules:
 	})
 
 	t.Run("B1_Repro9_remote_merged_and_branch_auto_deleted_no_resurrect_no_dup_pr", func(t *testing.T) {
-		isolateUserConfig(t)
+		t.Parallel()
 		cfg := "trunk: v4\nmerge_mode: pr\n"
 		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
 		runGitDel(t, repo, "add", ".")
@@ -338,7 +339,7 @@ echo '[{"number":99,"state":"closed","merged":true,"merged_at":"2026-12-25T00:00
 	})
 
 	t.Run("B1_Repro2_and_Repro8_local_manual_noff_and_ff_merge_cache_wiped_and_cleanup_separation", func(t *testing.T) {
-		isolateUserConfig(t)
+		t.Parallel()
 		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 		bombFile := filepath.Join(t.TempDir(), "BOMB_LOCAL")
 
@@ -417,7 +418,7 @@ modules:
 	})
 
 	t.Run("B1_controls_unpushed_unmerged_reuse_branch_truly_empty_offline_and_dry_run", func(t *testing.T) {
-		isolateUserConfig(t)
+		t.Parallel()
 		env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 		cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
 		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
@@ -540,7 +541,7 @@ modules:
 //   - Unrelated dirty draft docs/scratch.md preserved across awaiting_commit and after staging/committing relevant file
 //   - Repro 11b (B == H uncommitted verified changes) -> awaiting_commit
 func TestDeliverB2AwaitingCommitZeroStallAndRecovery(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 	cntFile := filepath.Join(t.TempDir(), "verify-cnt")
@@ -691,7 +692,7 @@ modules:
 //   - StagePR awaiting_confirmation vs --yolo submitted (NoWatch: true) + missing client error
 //   - StageMerge awaiting_confirmation vs --yolo merged
 func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 
@@ -1044,7 +1045,7 @@ func TestSummarizeVerifyFailure(t *testing.T) {
 //   - Item 16: exit 7 on next & deliver preserve ERR_VERIFY_FAILED, exit 1, stdout=="", structured module/step/exit + mdf verify
 //     guidance without echoing command text or raw sentinel logs, while direct verify keeps its JSON stdout contract, then recover -> cached.
 func TestDeliverVerifyResultStopRepeatAndFailureContext(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 

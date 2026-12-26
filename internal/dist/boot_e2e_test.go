@@ -61,83 +61,124 @@ func initPinnedSampleRepo(t *testing.T, dir, version, checksums, releaseBaseURL,
 	}
 }
 
-func initRealSourceRepoForBoot(t *testing.T) (repoDir, commitSHA string) {
+var (
+	sharedRealSrcOnce sync.Once
+	sharedRealSrcDir  string
+	sharedRealSrcSHA  string
+	sharedRealSrcErr  error
+)
+
+func getSharedRealSourceRepo(t *testing.T) (repoDir, commitSHA string) {
 	t.Helper()
-	srcRoot, err := findRepoRootForDist()
-	if err != nil {
-		t.Fatal(err)
-	}
-	repoDir = testutil.InitTempGitRepo(t)
-	copyTree := func(rel string) {
-		src := filepath.Join(srcRoot, filepath.FromSlash(rel))
-		dst := filepath.Join(repoDir, filepath.FromSlash(rel))
-		fi, err := os.Stat(src)
+	sharedRealSrcOnce.Do(func() {
+		srcRoot, err := findRepoRootForDist()
 		if err != nil {
-			t.Fatal(err)
-		}
-		if !fi.IsDir() {
-			data, err := os.ReadFile(src)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(dst, data, fi.Mode().Perm()); err != nil {
-				t.Fatal(err)
-			}
+			sharedRealSrcErr = err
 			return
 		}
-		if err := filepath.Walk(src, func(p string, info os.FileInfo, wErr error) error {
-			if wErr != nil {
-				return wErr
-			}
-			if info.IsDir() && info.Name() == ".git" {
-				return filepath.SkipDir
-			}
-			sub, err := filepath.Rel(src, p)
-			if err != nil {
-				return err
-			}
-			target := filepath.Join(dst, sub)
-			if info.IsDir() {
-				return os.MkdirAll(target, 0o755)
-			}
-			if !info.Mode().IsRegular() || strings.HasSuffix(info.Name(), "_test.go") {
-				return nil
-			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			return os.WriteFile(target, data, info.Mode().Perm())
-		}); err != nil {
-			t.Fatal(err)
+		if sha, clean := cleanRepoRootCommit(srcRoot); clean {
+			sharedRealSrcDir = srcRoot
+			sharedRealSrcSHA = sha
+			return
 		}
-	}
-	for _, rel := range []string{"go.mod", "cmd/mdf", "internal", "skills/mdf"} {
-		copyTree(rel)
-	}
-	gitEnv := cleanGitEnv(os.Environ())
-	runGit := func(args ...string) string {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = gitEnv
-		out, err := cmd.CombinedOutput()
+		tmpDir, err := os.MkdirTemp("", "mdf-4b-src-repo-*")
 		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			sharedRealSrcErr = err
+			return
 		}
-		return strings.TrimSpace(string(out))
+		copyTree := func(rel string) error {
+			src := filepath.Join(srcRoot, filepath.FromSlash(rel))
+			dst := filepath.Join(tmpDir, filepath.FromSlash(rel))
+			fi, err := os.Stat(src)
+			if err != nil {
+				return err
+			}
+			if !fi.IsDir() {
+				data, err := os.ReadFile(src)
+				if err != nil {
+					return err
+				}
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return err
+				}
+				return os.WriteFile(dst, data, fi.Mode().Perm())
+			}
+			return filepath.Walk(src, func(p string, info os.FileInfo, wErr error) error {
+				if wErr != nil {
+					return wErr
+				}
+				if info.IsDir() && info.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				sub, err := filepath.Rel(src, p)
+				if err != nil {
+					return err
+				}
+				target := filepath.Join(dst, sub)
+				if info.IsDir() {
+					return os.MkdirAll(target, 0o755)
+				}
+				if !info.Mode().IsRegular() || strings.HasSuffix(info.Name(), "_test.go") {
+					return nil
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(target, data, info.Mode().Perm())
+			})
+		}
+		for _, rel := range []string{"go.mod", "cmd/mdf", "internal", "skills/mdf"} {
+			if err := copyTree(rel); err != nil {
+				sharedRealSrcErr = err
+				return
+			}
+		}
+		gitEnv := cleanGitEnv(os.Environ())
+		runGit := func(args ...string) (string, error) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = tmpDir
+			cmd.Env = gitEnv
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				return "", fmt.Errorf("git %v failed: %w\n%s", args, err, out)
+			}
+			return strings.TrimSpace(string(out)), nil
+		}
+		for _, args := range [][]string{
+			{"init"},
+			{"config", "user.name", "MDF Test"},
+			{"config", "user.email", "test@example.invalid"},
+			{"config", "commit.gpgsign", "false"},
+			{"config", "--local", "gc.auto", "0"},
+			{"config", "--local", "maintenance.auto", "false"},
+			{"add", "."},
+			{"commit", "-m", "source track mdf snapshot"},
+		} {
+			if _, err := runGit(args...); err != nil {
+				sharedRealSrcErr = err
+				return
+			}
+		}
+		sha, err := runGit("rev-parse", "HEAD")
+		if err != nil {
+			sharedRealSrcErr = err
+			return
+		}
+		sharedRealSrcDir = tmpDir
+		sharedRealSrcSHA = sha
+	})
+	if sharedRealSrcErr != nil {
+		t.Fatalf("prepare shared real source repo: %v", sharedRealSrcErr)
 	}
-	runGit("add", ".")
-	runGit("commit", "-m", "source track mdf snapshot")
-	return repoDir, runGit("rev-parse", "HEAD")
+	return sharedRealSrcDir, sharedRealSrcSHA
 }
 
 func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX boot.sh matrix runs on POSIX hosts")
 	}
+	t.Parallel()
 
 	bin40 := getSharedHostMDFBin(t)
 	srv40 := startMockReleaseServer(t, bin40)
@@ -493,7 +534,7 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("source track exact 40-hex commit build and wrong SHA rejection", func(t *testing.T) {
-		srcRepo, commitSHA := initRealSourceRepoForBoot(t)
+		srcRepo, commitSHA := getSharedRealSourceRepo(t)
 		repo := testutil.InitTempGitRepo(t)
 		srcSum := "source:" + commitSHA
 
@@ -589,6 +630,7 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 	if psBin == "" {
 		t.Skip("pwsh/powershell not found in PATH; skipping real PowerShell cold-start E2E (never faked with static checks)")
 	}
+	t.Parallel()
 
 	bin40 := getSharedHostMDFBin(t)
 	srv40 := startMockReleaseServer(t, bin40)
@@ -774,99 +816,102 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 		}
 		for _, tc := range malformedReadyCases {
 			tc := tc
-			jsonObsCache := filepath.Join(t.TempDir(), "ps-json-obs-"+tc.name)
-			psWorkTmp := filepath.Join(t.TempDir(), "ps-work-tmp-"+tc.name)
-			if err := os.MkdirAll(psWorkTmp, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			jsonObsSlot, _ := SlotDir(jsonObsCache, pin40, HostTarget())
-			slotParent := filepath.Dir(jsonObsSlot)
-			if err := os.MkdirAll(jsonObsSlot, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(jsonObsSlot, ".ready"), []byte(tc.readyJSON), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(jsonObsSlot, "keep-me.txt"), []byte("slot-precious"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			otherStageDir := filepath.Join(slotParent, ".tmp.999999.otherproc00000000")
-			if err := os.MkdirAll(otherStageDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			otherStageFile := filepath.Join(otherStageDir, "in-flight.txt")
-			if err := os.WriteFile(otherStageFile, []byte("other-stage"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			otherWorkDir := filepath.Join(psWorkTmp, "mdf-boot-work-999999-otherproc0000000")
-			if err := os.MkdirAll(otherWorkDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			otherWorkFile := filepath.Join(otherWorkDir, "keep.txt")
-			if err := os.WriteFile(otherWorkFile, []byte("other-work"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-
-			repoSnap := testutil.SnapshotDir(t, repo)
-			slotSnap := testutil.SnapshotDir(t, jsonObsSlot)
-			otherStageSnap := testutil.SnapshotDir(t, otherStageDir)
-			otherWorkSnap := testutil.SnapshotDir(t, otherWorkDir)
-
-			runEnv := []string{
-				"MDF_NO_SHIM=1",
-				"MDF_CACHE_HOME=" + jsonObsCache,
-				"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-				"TMPDIR=" + psWorkTmp,
-				"TMP=" + psWorkTmp,
-				"TEMP=" + psWorkTmp,
-			}
-			code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
-			assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
-			for _, forbidden := range []string{"PropertyNotFoundException", "ParentContainsErrorRecordException", "cannot be found on this object"} {
-				if strings.Contains(stderr, forbidden) {
-					t.Fatalf("case %s leaked uncaught PowerShell exception (%q) in stderr:\n%s", tc.name, forbidden, stderr)
-				}
-			}
-			testutil.AssertRepoUnchanged(t, repo, repoSnap)
-			testutil.AssertRepoUnchanged(t, jsonObsSlot, slotSnap)
-			testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
-			testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
-
-			// Own StageDir (.tmp.<pid>.*) in slotParent must be cleaned up while sibling remains.
-			parentEntries, err := os.ReadDir(slotParent)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range parentEntries {
-				if e.Name() != filepath.Base(jsonObsSlot) && e.Name() != filepath.Base(otherStageDir) {
-					t.Fatalf("case %s left unexpected entry %q in slotParent %s", tc.name, e.Name(), slotParent)
-				}
-			}
-			// Own WorkTmp (mdf-boot-work-<pid>-*) in psWorkTmp must be cleaned up while sibling remains.
-			workEntries, err := os.ReadDir(psWorkTmp)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range workEntries {
-				if strings.HasPrefix(e.Name(), "mdf-boot-work-") && e.Name() != filepath.Base(otherWorkDir) {
-					t.Fatalf("case %s leaked own WorkTmp %q in %s", tc.name, e.Name(), psWorkTmp)
-				}
-			}
-
-			if tc.recover {
-				if err := os.RemoveAll(jsonObsSlot); err != nil {
+			t.Run("malformed-ready/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				jsonObsCache := filepath.Join(t.TempDir(), "ps-json-obs-"+tc.name)
+				psWorkTmp := filepath.Join(t.TempDir(), "ps-work-tmp-"+tc.name)
+				if err := os.MkdirAll(psWorkTmp, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
-				if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
-					t.Fatalf("case %s paired recovery failed: code=%d stdout=%q stderr=%q", tc.name, code, stdout, stderr)
+				jsonObsSlot, _ := SlotDir(jsonObsCache, pin40, HostTarget())
+				slotParent := filepath.Dir(jsonObsSlot)
+				if err := os.MkdirAll(jsonObsSlot, 0o755); err != nil {
+					t.Fatal(err)
 				}
-				if _, err := os.Stat(filepath.Join(jsonObsSlot, ".ready")); err != nil {
-					t.Fatalf("case %s recovery missing .ready: %v", tc.name, err)
+				if err := os.WriteFile(filepath.Join(jsonObsSlot, ".ready"), []byte(tc.readyJSON), 0o644); err != nil {
+					t.Fatal(err)
 				}
+				if err := os.WriteFile(filepath.Join(jsonObsSlot, "keep-me.txt"), []byte("slot-precious"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				otherStageDir := filepath.Join(slotParent, ".tmp.999999.otherproc00000000")
+				if err := os.MkdirAll(otherStageDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				otherStageFile := filepath.Join(otherStageDir, "in-flight.txt")
+				if err := os.WriteFile(otherStageFile, []byte("other-stage"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				otherWorkDir := filepath.Join(psWorkTmp, "mdf-boot-work-999999-otherproc0000000")
+				if err := os.MkdirAll(otherWorkDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				otherWorkFile := filepath.Join(otherWorkDir, "keep.txt")
+				if err := os.WriteFile(otherWorkFile, []byte("other-work"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				repoSnap := testutil.SnapshotDir(t, repo)
+				slotSnap := testutil.SnapshotDir(t, jsonObsSlot)
+				otherStageSnap := testutil.SnapshotDir(t, otherStageDir)
+				otherWorkSnap := testutil.SnapshotDir(t, otherWorkDir)
+
+				runEnv := []string{
+					"MDF_NO_SHIM=1",
+					"MDF_CACHE_HOME=" + jsonObsCache,
+					"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
+					"TMPDIR=" + psWorkTmp,
+					"TMP=" + psWorkTmp,
+					"TEMP=" + psWorkTmp,
+				}
+				code, stdout, stderr := runPs1(t, repo, runEnv, bootPs1, "status")
+				assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
+				for _, forbidden := range []string{"PropertyNotFoundException", "ParentContainsErrorRecordException", "cannot be found on this object"} {
+					if strings.Contains(stderr, forbidden) {
+						t.Fatalf("case %s leaked uncaught PowerShell exception (%q) in stderr:\n%s", tc.name, forbidden, stderr)
+					}
+				}
+				testutil.AssertRepoUnchanged(t, repo, repoSnap)
+				testutil.AssertRepoUnchanged(t, jsonObsSlot, slotSnap)
 				testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
 				testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
-			}
+
+				// Own StageDir (.tmp.<pid>.*) in slotParent must be cleaned up while sibling remains.
+				parentEntries, err := os.ReadDir(slotParent)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range parentEntries {
+					if e.Name() != filepath.Base(jsonObsSlot) && e.Name() != filepath.Base(otherStageDir) {
+						t.Fatalf("case %s left unexpected entry %q in slotParent %s", tc.name, e.Name(), slotParent)
+					}
+				}
+				// Own WorkTmp (mdf-boot-work-<pid>-*) in psWorkTmp must be cleaned up while sibling remains.
+				workEntries, err := os.ReadDir(psWorkTmp)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, e := range workEntries {
+					if strings.HasPrefix(e.Name(), "mdf-boot-work-") && e.Name() != filepath.Base(otherWorkDir) {
+						t.Fatalf("case %s leaked own WorkTmp %q in %s", tc.name, e.Name(), psWorkTmp)
+					}
+				}
+
+				if tc.recover {
+					if err := os.RemoveAll(jsonObsSlot); err != nil {
+						t.Fatal(err)
+					}
+					code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
+					if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
+						t.Fatalf("case %s paired recovery failed: code=%d stdout=%q stderr=%q", tc.name, code, stdout, stderr)
+					}
+					if _, err := os.Stat(filepath.Join(jsonObsSlot, ".ready")); err != nil {
+						t.Fatalf("case %s recovery missing .ready: %v", tc.name, err)
+					}
+					testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
+					testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
+				}
+			})
 		}
 	})
 
@@ -903,7 +948,7 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
 
 		// Source track via pwsh.
-		srcRepo, commitSHA := initRealSourceRepoForBoot(t)
+		srcRepo, commitSHA := getSharedRealSourceRepo(t)
 		srcCache := filepath.Join(t.TempDir(), "ps-src-cache")
 		if _, err := Upgrade(context.Background(), UpgradeOptions{
 			RepoRoot:        repo,

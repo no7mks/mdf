@@ -1232,3 +1232,253 @@ func TestCheckBranchRemovedHeadingAnchorAndHistoricalIsolation(t *testing.T) {
 		t.Fatalf("mode-only change should skip ReadBaseBlob: %v", err)
 	}
 }
+
+func TestMultiPathRefsAndEscapedBracketTracksDualMode(t *testing.T) {
+	t.Parallel()
+
+	// N-9(2): missing second path in module.Paths -> RuleConfigRefMissing, recovery passes.
+	cfgMissing := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "src/a", Paths: []string{"src/a", "ghost/dir"}, DocsNone: true},
+		},
+	}
+	treeBase := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"src/a/a.go": {Mode: "100644", OID: "1"},
+	})
+	repMissing, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfgMissing,
+		TargetTree: treeBase,
+		ReadBlob:   memBlobs(map[string]string{}),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	if len(repMissing.Findings) != 1 || repMissing.Findings[0].Rule != check.RuleConfigRefMissing {
+		t.Fatalf("expected RuleConfigRefMissing for ghost/dir, got %+v", repMissing.Findings)
+	}
+
+	// N-11: [[]id].ts exact literal binding; deleting [id].ts while i.ts survives fails BOTH ModeBranch and ModeFull;
+	// deleting i.ts produces 0 false positives; malformed pkg/[bad/x.go fails with RuleTracksEmpty.
+	cfgRoutes := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "src/routes", Docs: []string{"docs/system/routes.md"}},
+		},
+	}
+	docRoutes := "---\ntracks:\n  - \"src/routes/[[]id].ts\"\n---\n# Routes\n"
+	entriesWithID := map[string]gitprobe.TreeEntry{
+		"src/routes/[id].ts":    {Mode: "100644", OID: "r1"},
+		"src/routes/i.ts":       {Mode: "100644", OID: "r2"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	entriesNoID := map[string]gitprobe.TreeEntry{
+		"src/routes/i.ts":       {Mode: "100644", OID: "r2"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	entriesNoI := map[string]gitprobe.TreeEntry{
+		"src/routes/[id].ts":    {Mode: "100644", OID: "r1"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	blobs := memBlobs(map[string]string{"docs/system/routes.md": docRoutes})
+
+	// Clean with both files -> PASS.
+	if _, err := check.Run(check.Input{Mode: check.ModeFull, Config: cfgRoutes, TargetTree: gitprobe.NewTreeView(entriesWithID), ReadBlob: blobs}); err != nil {
+		t.Fatalf("clean [[]id].ts must pass: %v", err)
+	}
+	// Delete i.ts only -> 0 false positives in both modes.
+	if _, err := check.Run(check.Input{Mode: check.ModeFull, Config: cfgRoutes, TargetTree: gitprobe.NewTreeView(entriesNoI), ReadBlob: blobs}); err != nil {
+		t.Fatalf("deleting i.ts must not affect [[]id].ts: %v", err)
+	}
+	// Delete [id].ts while i.ts survives -> MUST fail BOTH ModeFull and ModeBranch with RuleTracksEmpty!
+	for _, mode := range []check.Mode{check.ModeFull, check.ModeBranch} {
+		rep, err := check.Run(check.Input{
+			Mode:       mode,
+			Config:     cfgRoutes,
+			BaseConfig: &cfgRoutes,
+			BaseTree:   gitprobe.NewTreeView(entriesWithID),
+			TargetTree: gitprobe.NewTreeView(entriesNoID),
+			CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"src/routes/[id].ts"}},
+			ReadBlob:   blobs,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+		if len(rep.Findings) == 0 || rep.Findings[0].Rule != check.RuleTracksEmpty {
+			t.Fatalf("mode=%s expected RuleTracksEmpty when [id].ts deleted (i.ts survives), got %+v", mode, rep.Findings)
+		}
+	}
+	// Malformed unclosed bracket glob pkg/[bad/x.go -> RuleTracksEmpty; recovery to shard-[0-9].go passes.
+	badDoc := "---\ntracks:\n  - \"src/routes/[bad/x.go\"\n---\n# Routes\n"
+	repBad, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfgRoutes,
+		TargetTree: gitprobe.NewTreeView(entriesWithID),
+		ReadBlob:   memBlobs(map[string]string{"docs/system/routes.md": badDoc}),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	if len(repBad.Findings) == 0 || repBad.Findings[0].Rule != check.RuleTracksEmpty {
+		t.Fatalf("expected RuleTracksEmpty for malformed glob, got %+v", repBad.Findings)
+	}
+}
+
+func TestSortAndDedupeFindingsAndTargetIndexReuse(t *testing.T) {
+	t.Parallel()
+	if got := check.SortAndDedupeFindings(nil); got != nil {
+		t.Fatalf("SortAndDedupeFindings(nil) = %#v, want nil", got)
+	}
+	if got := check.SortAndDedupeFindings([]check.Finding{}); got == nil || len(got) != 0 {
+		t.Fatalf("SortAndDedupeFindings([]) = %#v, want non-nil empty slice", got)
+	}
+	raw := []check.Finding{
+		{Rule: check.RuleDeadLink, Path: "b.md", Line: 2, Message: "m2"},
+		{Rule: check.RuleChangelogFormat, Path: "a.md", Line: 1, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m2"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 2, Message: "m9"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+	}
+	origCopy := append([]check.Finding(nil), raw...)
+	got := check.SortAndDedupeFindings(raw)
+	if !reflect.DeepEqual(raw, origCopy) {
+		t.Fatalf("SortAndDedupeFindings mutated caller slice")
+	}
+	want := []check.Finding{
+		{Rule: check.RuleChangelogFormat, Path: "a.md", Line: 1, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 2, Message: "m9"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m1"},
+		{Rule: check.RuleDeadLink, Path: "a.md", Line: 5, Message: "m2"},
+		{Rule: check.RuleDeadLink, Path: "b.md", Line: 2, Message: "m2"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SortAndDedupeFindings() = %+v, want %+v", got, want)
+	}
+
+	// TargetIndex reuse in ModeFull produces identical findings with 0 redundant doc reads.
+	cfg := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"app": {Path: "src"}},
+	}
+	blobs := map[string]string{
+		"src/app.go":         "package src\n",
+		"docs/system/app.md": "# App\n\n[broken](missing.md)\n",
+	}
+	tree := treeOf(blobs)
+	idx, err := factindex.Build(cfg, tree, memBlobs(blobs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repFresh, errFresh := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: tree,
+		ReadBlob:   memBlobs(blobs),
+	})
+	testutil.AssertErrCode(t, errFresh, errcode.ErrCheckFailed)
+
+	docReads := 0
+	countingReader := func(p string) ([]byte, error) {
+		if strings.HasPrefix(p, "docs/") {
+			docReads++
+		}
+		return memBlobs(blobs)(p)
+	}
+	repReused, errReused := check.Run(check.Input{
+		Mode:        check.ModeFull,
+		Config:      cfg,
+		TargetTree:  tree,
+		TargetIndex: idx,
+		ReadBlob:    countingReader,
+	})
+	testutil.AssertErrCode(t, errReused, errcode.ErrCheckFailed)
+	if !reflect.DeepEqual(repReused, repFresh) {
+		t.Fatalf("reused TargetIndex report mismatch: got %+v, want %+v", repReused, repFresh)
+	}
+	if docReads != 0 {
+		t.Fatalf("TargetIndex reuse performed %d redundant doc reads, want 0", docReads)
+	}
+}
+
+func TestBranchHTMLAnchorDeletionBreaksUnchangedDocAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"a": {Path: "pkg/a"}},
+	}
+
+	baseGuide := strings.Join([]string{
+		"# Guide",
+		"",
+		`<a id="keep-id"></a>`,
+		`| <a id="row-id"></a>Row 1 |`,
+		`- <a name="list-name"></a>Item 1`,
+		"",
+	}, "\n")
+	baseBlobs := map[string]string{
+		"pkg/a/f.go":       "package a\n",
+		"docs/system/a.md": "# A\n[f](../../pkg/a/f.go)\n[row](../guide.md#row-id)\n[keep](../guide.md#keep-id)\n",
+		"docs/guide.md":    baseGuide,
+		"README.md":        "# Readme\n[row](docs/guide.md#row-id)\n[list](docs/guide.md#list-name)\n[hist](never-existed.md)\n",
+	}
+	baseTree := treeOf(baseBlobs)
+
+	// Delete <a id="row-id"> and <a name="list-name"> from docs/guide.md while leaving README.md & docs/system/a.md untouched.
+	mutBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		mutBlobs[k] = v
+	}
+	mutBlobs["docs/guide.md"] = "# Guide\n\n<a id=\"keep-id\"></a>\n| Row 1 |\n- Item 1\n"
+	mutTree := treeOf(mutBlobs)
+
+	rep, err := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   mutTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     memBlobs(mutBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+
+	// Must report exactly 3 newly broken HTML anchor refs (README.md:2, README.md:3, docs/system/a.md:3),
+	// without leaking historical dead link (never-existed.md) or breaking surviving #keep-id.
+	if len(rep.Findings) != 3 {
+		t.Fatalf("expected 3 newly broken HTML anchor findings, got %+v", rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule != check.RuleDeadLink {
+			t.Errorf("unexpected rule %q: %+v", f.Rule, f)
+		}
+		if strings.Contains(f.Message, "never-existed.md") || strings.Contains(f.Message, "#keep-id") {
+			t.Errorf("historical debt or surviving anchor leaked: %+v", f)
+		}
+	}
+
+	// Paired recovery: restoring the deleted HTML anchors + adding harmless prose passes ModeBranch cleanly.
+	recBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		recBlobs[k] = v
+	}
+	recBlobs["docs/guide.md"] = baseGuide + "\nExtra prose.\n"
+	recTree := treeOf(recBlobs)
+	if _, recErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   recTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     memBlobs(recBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	}); recErr != nil {
+		t.Fatalf("paired recovery after restoring HTML anchors failed: %v", recErr)
+	}
+}

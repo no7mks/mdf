@@ -2646,3 +2646,102 @@ func TestVerifyPartitionPrefixBoundariesAndNestedModules(t *testing.T) {
 		t.Fatalf("nested pkg/core/sub edit must invalidate parent core digest")
 	}
 }
+
+func TestMultiPathVerifySingleDispatchDigestStabilityAndFullCoverage(t *testing.T) {
+	t.Parallel()
+
+	// 1) Reordering paths in YAML preserves VerifyDigest bit-for-bit; single-path digest unchanged;
+	//    partitionTree deduplicates overlapping paths even on raw ModuleConfig.
+	cfg1, err := config.ParseRepoConfigBytes([]byte("trunk: v4\nmodules:\n  app:\n    paths:\n      - pkg/b\n      - pkg/a\n    test_cmd: \"true\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := config.ParseRepoConfigBytes([]byte("trunk: v4\nmodules:\n  app:\n    paths:\n      - pkg/a\n      - pkg/b\n      - pkg/a/sub\n    test_cmd: \"true\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go":     {Mode: "100644", OID: "a1"},
+		"pkg/a/sub/s.go": {Mode: "100644", OID: "s1"},
+		"pkg/b/b.go":     {Mode: "100644", OID: "b1"},
+	})
+	d1 := computeModuleDigest("app", cfg1, cfg1, true, tree, partitionTree(tree, cfg1, cfg1, true), nil)
+	d2 := computeModuleDigest("app", cfg2, cfg2, true, tree, partitionTree(tree, cfg2, cfg2, true), nil)
+	if d1.Digest != d2.Digest {
+		t.Fatalf("multi-path reorder/nested path changed VerifyDigest: %s != %s", d1.Digest, d2.Digest)
+	}
+	// Uncollapsed overlapping raw ModuleConfig must still deduplicate modFiles.
+	rawOverlap := config.RepoConfig{Present: true, Modules: map[string]config.ModuleConfig{
+		"app": {Path: "pkg/a", Paths: []string{"pkg/a", "pkg/a/sub"}},
+	}}
+	partOverlap := partitionTree(tree, rawOverlap, rawOverlap, true)
+	if len(partOverlap.modFiles["app"]) != 2 {
+		t.Fatalf("partitionTree failed to deduplicate overlapping paths: %+v", partOverlap.modFiles["app"])
+	}
+
+	// 2) Single command dispatch once across multi-path edits + JUnit longestModuleMatch.
+	repo := gitprobe.RepoInfo{Root: t.TempDir(), CommonDir: t.TempDir()}
+	base := map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go": {Mode: "100644", OID: "a0"},
+		"pkg/b/b.go": {Mode: "100644", OID: "b0"},
+	}
+	work := map[string]gitprobe.TreeEntry{
+		"pkg/a/a.go": {Mode: "100644", OID: "a1"},
+		"pkg/b/b.go": {Mode: "100644", OID: "b1"},
+	}
+	calls := 0
+	runner := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+		calls++
+		return CommandResult{ExitCode: 0}, nil
+	}}
+	rep, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfg1, TargetRef: "v4"},
+		Probe:           makeProbe(repo, "feat/mp", base, work, work, nil),
+		Runner:          runner,
+		NoCache:         true,
+	})
+	if err != nil || !rep.OK || calls != 1 {
+		t.Fatalf("expected 1 dispatch across multi-path edits, got calls=%d err=%v rep=%+v", calls, err, rep)
+	}
+	if modName, _, ok := longestModuleMatch("pkg/b/b.go", cfg1.Modules); !ok || modName != "app" {
+		t.Fatalf("longestModuleMatch failed on 2nd path: got (%q, %v)", modName, ok)
+	}
+
+	// 3) N-10(2): partial coverer c:[src/a] MUST NOT mark command-less m:[src/a, src/b] as covered;
+	//    recovery when c covers both [src/a, src/b] marks m covered and passes.
+	cfgPartial := config.RepoConfig{
+		Present: true,
+		Modules: map[string]config.ModuleConfig{
+			"m": {Path: "src/a", Paths: []string{"src/a", "src/b"}},
+			"c": {Path: "src/a", TestCmd: "true"},
+		},
+	}
+	baseP := map[string]gitprobe.TreeEntry{"src/a/a.go": {Mode: "100644", OID: "0"}, "src/b/b.go": {Mode: "100644", OID: "0"}}
+	workP := map[string]gitprobe.TreeEntry{"src/a/a.go": {Mode: "100644", OID: "1"}, "src/b/b.go": {Mode: "100644", OID: "1"}}
+	_, err = Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfgPartial, TargetRef: "v4"},
+		Probe:           makeProbe(repo, "feat/part", baseP, workP, workP, nil),
+		Runner:          runner,
+		NoCache:         true,
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+
+	cfgFullCover := config.RepoConfig{
+		Present: true,
+		Modules: map[string]config.ModuleConfig{
+			"m": {Path: "src/a", Paths: []string{"src/a", "src/b"}},
+			"c": {Path: "src/a", Paths: []string{"src/a", "src/b"}, TestCmd: "true"},
+		},
+	}
+	if repOK, err := Run(context.Background(), Options{
+		Repo:            repo,
+		EffectiveConfig: config.EffectiveConfig{Repo: cfgFullCover, TargetRef: "v4"},
+		Probe:           makeProbe(repo, "feat/part", baseP, workP, workP, nil),
+		Runner:          runner,
+		NoCache:         true,
+	}); err != nil || !repOK.OK {
+		t.Fatalf("full multi-path coverer recovery failed: err=%v rep=%+v", err, repOK)
+	}
+}

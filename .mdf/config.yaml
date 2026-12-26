@@ -240,6 +240,25 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  importv3:
+    path: internal/importv3
+    depends_on:
+      - errcode
+      - config
+      - gitprobe
+      - scope
+      - store
+      - factindex
+      - changelog
+      - forge
+      - check
+      - dist
+      - workitem
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/importv3"
+    lint_cmd: "go vet ./internal/importv3"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   cli:
     path: cmd/mdf
     depends_on:
@@ -262,6 +281,7 @@ modules:
       - dist
       - workitem
       - route
+      - importv3
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"
     docs:

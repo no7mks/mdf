@@ -214,7 +214,7 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	allMatch := !priorBroken
 	if allMatch {
 		for _, op := range ops {
-			if !fileMatchesBytes(filepath.Join(opts.RepoRoot, filepath.FromSlash(op.RelPath)), op.Data) {
+			if !FileMatchesBytes(filepath.Join(opts.RepoRoot, filepath.FromSlash(op.RelPath)), op.Data) {
 				allMatch = false
 				break
 			}

@@ -147,7 +147,7 @@ func buildVariantCLIBin(variantTag string) (string, error) {
 		return "", err
 	}
 	binPath := filepath.Join(outDir, dist.HostTarget().BinaryName())
-	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", binPath, "./cmd/mdf")
+	cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, "./cmd/mdf")
 	cmd.Dir = tmpSrc
 	cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {

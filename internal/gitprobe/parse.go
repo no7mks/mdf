@@ -438,12 +438,18 @@ func parseLsTree(r io.Reader) (map[string]TreeEntry, error) {
 	return entries, nil
 }
 
-// LoadCommitTree reads commitOID's full tree via read-only `git ls-tree -r -z` into a TreeView.
-func LoadCommitTree(r GitRunner, repoRoot, commitOID string) (TreeView, error) {
+// LoadCommitTree reads commitOID's tree (optionally narrowed by repo-relative paths)
+// via read-only `git ls-tree -r -z` into a TreeView.
+func LoadCommitTree(r GitRunner, repoRoot, commitOID string, paths ...string) (TreeView, error) {
 	if r == nil {
 		r = ExecGitRunner{}
 	}
-	res, err := r.Run(repoRoot, nil, "--no-optional-locks", "ls-tree", "-r", "-z", commitOID)
+	args := []string{"--no-optional-locks", "ls-tree", "-r", "-z", commitOID}
+	if len(paths) > 0 {
+		args = append(args, "--")
+		args = append(args, paths...)
+	}
+	res, err := r.Run(repoRoot, nil, args...)
 	if err != nil {
 		return TreeView{}, err
 	}
@@ -455,6 +461,53 @@ func LoadCommitTree(r GitRunner, repoRoot, commitOID string) (TreeView, error) {
 		return TreeView{}, err
 	}
 	return NewTreeView(entries), nil
+}
+
+// ReadBlobsBatch reads multiple Git object OIDs in a single read-only `git cat-file --batch`
+// invocation, deduplicating queries and omitting missing objects.
+func ReadBlobsBatch(r GitRunner, repoRoot string, oids []string) (map[string][]byte, error) {
+	out := make(map[string][]byte)
+	if len(oids) == 0 {
+		return out, nil
+	}
+	if r == nil {
+		r = ExecGitRunner{}
+	}
+	seen := make(map[string]struct{}, len(oids))
+	queries := make([]string, 0, len(oids))
+	var stdinBuf bytes.Buffer
+	for _, oid := range oids {
+		if oid == "" {
+			continue
+		}
+		if _, dup := seen[oid]; dup {
+			continue
+		}
+		seen[oid] = struct{}{}
+		queries = append(queries, oid)
+		stdinBuf.WriteString(oid)
+		stdinBuf.WriteByte('\n')
+	}
+	if len(queries) == 0 {
+		return out, nil
+	}
+	res, err := r.Run(repoRoot, stdinBuf.Bytes(), "--no-optional-locks", "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("git cat-file --batch failed: %s", strings.TrimSpace(string(res.Stderr))))
+	}
+	items, err := parseCatFileBatch(bytes.NewReader(res.Stdout), queries)
+	if err != nil {
+		return nil, err
+	}
+	for oid, item := range items {
+		if !item.Missing {
+			out[oid] = item.Data
+		}
+	}
+	return out, nil
 }
 
 func parseNulStrings(r io.Reader) ([]string, error) {

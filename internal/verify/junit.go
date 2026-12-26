@@ -558,16 +558,18 @@ func longestModuleMatch(relPath string, mods map[string]config.ModuleConfig) (st
 	bestName := ""
 	bestLen := -1
 	for name, m := range mods {
-		if !scope.PathMatchesPrefix(relPath, m.Path) {
-			continue
-		}
-		mlen := len(m.Path)
-		if m.Path == "." {
-			mlen = 0
-		}
-		if mlen > bestLen || (mlen == bestLen && (bestName == "" || name < bestName)) {
-			bestName = name
-			bestLen = mlen
+		for _, mp := range m.EffectivePaths() {
+			if !scope.PathMatchesPrefix(relPath, mp) {
+				continue
+			}
+			mlen := len(mp)
+			if mp == "." {
+				mlen = 0
+			}
+			if mlen > bestLen || (mlen == bestLen && (bestName == "" || name < bestName)) {
+				bestName = name
+				bestLen = mlen
+			}
 		}
 	}
 	return bestName, bestLen, bestLen >= 0

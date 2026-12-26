@@ -110,14 +110,16 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 	bySeg := make(map[string][]modMatcher)
 	var rootMods []modMatcher
 	for name, m := range candCfg.Modules {
-		if m.Path == "." {
-			rootMods = append(rootMods, modMatcher{name: name, path: m.Path})
-		} else {
-			seg := m.Path
-			if idx := strings.IndexByte(seg, '/'); idx >= 0 {
-				seg = seg[:idx]
+		for _, mp := range m.EffectivePaths() {
+			if mp == "." {
+				rootMods = append(rootMods, modMatcher{name: name, path: mp})
+			} else {
+				seg := mp
+				if idx := strings.IndexByte(seg, '/'); idx >= 0 {
+					seg = seg[:idx]
+				}
+				bySeg[seg] = append(bySeg[seg], modMatcher{name: name, path: mp})
 			}
-			bySeg[seg] = append(bySeg[seg], modMatcher{name: name, path: m.Path})
 		}
 	}
 
@@ -152,14 +154,19 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 
 		ownedByMod := false
 		if !isIsolated && !isConfig {
-			for _, mm := range rootMods {
-				p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
+			appendModFile := func(modName string) {
+				items := p.modFiles[modName]
+				if len(items) == 0 || items[len(items)-1].Path != filePath {
+					p.modFiles[modName] = append(items, treeItem{Path: filePath, Entry: entry})
+				}
 				ownedByMod = true
+			}
+			for _, mm := range rootMods {
+				appendModFile(mm.name)
 			}
 			for _, mm := range bySeg[seg] {
 				if scope.PathMatchesPrefix(filePath, mm.path) {
-					p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
-					ownedByMod = true
+					appendModFile(mm.name)
 				}
 			}
 		}
@@ -242,6 +249,14 @@ func computeModuleDigest(
 	hashStr(h, "module")
 	hashStr(h, modName)
 	hashStr(h, mod.Path)
+	if len(mod.Paths) > 1 {
+		hashStr(h, "paths")
+		sortedPaths := config.CollapseModulePaths(mod.Paths)
+		hashInt(h, len(sortedPaths))
+		for _, mp := range sortedPaths {
+			hashStr(h, mp)
+		}
+	}
 	hashStr(h, mod.LintCmd)
 	hashStr(h, mod.TestCmd)
 	hashStr(h, mod.CoverageCmd)
@@ -295,7 +310,7 @@ func computeModuleDigest(
 	hashContractsState(h, bTree, part, func(cp string) bool {
 		ownedAny := false
 		for name, m := range candCfg.Modules {
-			if scope.PathMatchesPrefix(cp, m.Path) {
+			if scope.MatchesAnyPrefix(cp, m.EffectivePaths()) {
 				ownedAny = true
 				if _, inClosure := closureSet[name]; inClosure {
 					return true

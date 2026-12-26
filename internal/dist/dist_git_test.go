@@ -69,7 +69,7 @@ func buildStubGoBinary(t *testing.T, exitCode int) string {
 			return "", err
 		}
 		binPath := filepath.Join(outDir, HostTarget().BinaryName())
-		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", binPath, ".")
+		cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, ".")
 		cmd.Dir = srcDir
 		cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -262,6 +262,80 @@ func TestGitSelfCheckFailureAndRecovery(t *testing.T) {
 	})
 	if err != nil || res.CacheHit {
 		t.Fatalf("paired recovery with exit(0) binary failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestGitConcurrentForkExecNoETXTBSY(t *testing.T) {
+	t.Parallel()
+	host := HostTarget()
+	if err := host.Validate(); err != nil {
+		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+	}
+
+	exit0Path := buildStubGoBinary(t, 0)
+	exit0Bytes, err := os.ReadFile(exit0Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bundleDir, host.AssetName()), exit0Bytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sumTxt, err := FormatChecksums(map[string]string{host.AssetName(): SHA256Bytes(exit0Bytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, ChecksumsFilename), []byte(sumTxt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := ParsePin("v4.0.0", SHA256Bytes([]byte(sumTxt)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hammer concurrent fork/exec (e.g. gitprobe or parallel callers) while Ensure
+	// downloads, writes, and immediately self-checks the staged binary.
+	forkBin := "git"
+	forkArgs := []string{"--version"}
+	if runtime.GOOS != "windows" {
+		if p, err := exec.LookPath("true"); err == nil {
+			forkBin = p
+			forkArgs = nil
+		}
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = exec.Command(forkBin, forkArgs...).Run()
+				}
+			}
+		}()
+	}
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	for i := 0; i < 12; i++ {
+		cacheRoot := filepath.Join(t.TempDir(), fmt.Sprintf("cache-%d", i))
+		res, err := Ensure(context.Background(), pin, EnsureOptions{
+			CacheRoot:         cacheRoot,
+			Target:            host,
+			ReleaseBaseURL:    dirFileURL(bundleDir),
+			ResolveTargetDocs: validTestDocs(),
+			SelfCheck:         true,
+		})
+		if err != nil || res.CacheHit {
+			t.Fatalf("iter %d Ensure(SelfCheck=true) under concurrent fork/exec failed: res=%+v err=%v", i, res, err)
+		}
 	}
 }
 

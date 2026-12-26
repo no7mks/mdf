@@ -26,6 +26,7 @@ type ReviewPolicy struct {
 // ModuleConfig declares a single repository module under Repo-Scope .mdf/config.yaml.
 type ModuleConfig struct {
 	Path        string   `json:"path"`
+	Paths       []string `json:"paths,omitempty"`
 	DependsOn   []string `json:"depends_on,omitempty"`
 	ExtraInputs []string `json:"extra_inputs,omitempty"`
 	TestCmd     string   `json:"test_cmd,omitempty"`
@@ -35,6 +36,58 @@ type ModuleConfig struct {
 	DocsNone    bool     `json:"docs_none,omitempty"`
 	Docs        []string `json:"docs,omitempty"`
 	Parallel    bool     `json:"parallel,omitempty"`
+}
+
+// EffectivePaths returns the normalized module path prefixes (single or multi-path).
+func (m ModuleConfig) EffectivePaths() []string {
+	if len(m.Paths) > 0 {
+		return m.Paths
+	}
+	if m.Path != "" {
+		return []string{m.Path}
+	}
+	return nil
+}
+
+// CollapseModulePaths deduplicates, collapses ancestor/nested prefixes (guarding '-' < '/'),
+// and lexicographically sorts normalized repository-relative module paths.
+func CollapseModulePaths(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	uniq := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, p := range raw {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniq = append(uniq, p)
+	}
+	sort.Slice(uniq, func(i, j int) bool {
+		if len(uniq[i]) != len(uniq[j]) {
+			return len(uniq[i]) < len(uniq[j])
+		}
+		return uniq[i] < uniq[j]
+	})
+	kept := make([]string, 0, len(uniq))
+	for _, cand := range uniq {
+		covered := false
+		for _, k := range kept {
+			if k == "." || strings.HasPrefix(cand, k+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, cand)
+		}
+	}
+	sort.Strings(kept)
+	return kept
 }
 
 // RepoConfig represents the repository-scoped configuration loaded from .mdf/config.yaml.
@@ -361,6 +414,9 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must be a mapping", mv.line, modName))
 		}
 		var mc ModuleConfig
+		hasPath := false
+		hasPaths := false
+		var rawPaths []string
 		modStrFields := map[string]*string{
 			"path":         &mc.Path,
 			"test_cmd":     &mc.TestCmd,
@@ -376,6 +432,7 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 					return nil, err
 				}
 				if k == "path" {
+					hasPath = true
 					s, err = NormalizeRepoPath(s)
 					if err != nil {
 						return nil, err
@@ -387,6 +444,16 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 			switch k {
 			case "harness", "model", "effort":
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in module %q", v.line, k, modName))
+			case "paths":
+				hasPaths = true
+				list, err := parseRepoPathList(v, fieldPath)
+				if err != nil {
+					return nil, err
+				}
+				if len(list) == 0 {
+					return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q 'paths' must not be empty", v.line, modName))
+				}
+				rawPaths = list
 			case "depends_on":
 				list, err := yamlAsStringSlice(v, fieldPath)
 				if err != nil {
@@ -431,8 +498,21 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown key %q in module %q", v.line, k, modName))
 			}
 		}
+		if hasPath && hasPaths {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q cannot declare both 'path' and 'paths'", mv.line, modName))
+		}
+		if hasPaths {
+			collapsed := CollapseModulePaths(rawPaths)
+			if len(collapsed) == 1 {
+				mc.Path = collapsed[0]
+				mc.Paths = nil
+			} else {
+				mc.Paths = collapsed
+				mc.Path = collapsed[0]
+			}
+		}
 		if mc.Path == "" {
-			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must declare non-empty 'path'", mv.line, modName))
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: module %q must declare non-empty 'path' or 'paths'", mv.line, modName))
 		}
 		mods[modName] = mc
 	}

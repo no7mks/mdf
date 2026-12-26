@@ -385,11 +385,11 @@ func TestGitModesNestedAttrsAndSubmodules(t *testing.T) {
 	wantLF := gitBlobSHA1(lf)
 	wantCRLF := gitBlobSHA1(crlf)
 	for path, wantOID := range map[string]string{
-		"root.dat":    wantLF,
-		"sub/x.dat":   wantCRLF,
-		"info.raw":    wantCRLF,
-		specialQuote:  wantCRLF,
-		specialCtrl:   wantCRLF,
+		"root.dat":      wantLF,
+		"sub/x.dat":     wantCRLF,
+		"info.raw":      wantCRLF,
+		specialQuote:    wantCRLF,
+		specialCtrl:     wantCRLF,
 		"dangling.link": gitBlobSHA1([]byte("nonexistent-target")),
 	} {
 		got, ok := res.W.Get(path)
@@ -1811,4 +1811,52 @@ func TestGitProbePreferRemoteTracking(t *testing.T) {
 	if got := resolveRemoteTrackingRef(RepoInfo{}, "v4"); got != "v4" {
 		t.Fatalf("resolveRemoteTrackingRef(empty CommonDir) = %q, want v4", got)
 	}
+}
+
+func TestGitLoadCommitTreeSubtreeAndReadBlobsBatch(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	writeFile(t, filepath.Join(repo, "docs", "a.md"), []byte("hello\n"), 0o644)
+	writeFile(t, filepath.Join(repo, "docs", "b.md"), []byte("hello\n"), 0o644) // same blob OID as a.md
+	writeFile(t, filepath.Join(repo, "src", "c.go"), []byte("package src\n"), 0o644)
+	mustGit(t, repo, "add", ".")
+	mustGit(t, repo, "commit", "-m", "seed")
+	headOID := strings.TrimSpace(mustGit(t, repo, "rev-parse", "HEAD"))
+
+	// Path-narrowed LoadCommitTree returns only docs/**.
+	subTree, err := LoadCommitTree(nil, repo, headOID, "docs")
+	if err != nil {
+		t.Fatalf("LoadCommitTree(docs) failed: %v", err)
+	}
+	if subTree.Len() != 2 {
+		t.Fatalf("subTree.Len() = %d, want 2", subTree.Len())
+	}
+	eA, okA := subTree.Get("docs/a.md")
+	eB, okB := subTree.Get("docs/b.md")
+	if !okA || !okB || eA.OID != eB.OID {
+		t.Fatalf("unexpected docs entries: a=%+v b=%+v", eA, eB)
+	}
+
+	// ReadBlobsBatch deduplicates duplicate OIDs, ignores empty/missing OIDs, and returns exact bytes.
+	emptyRes, err := ReadBlobsBatch(nil, repo, nil)
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("ReadBlobsBatch(nil) = (%v, %v)", emptyRes, err)
+	}
+	onlyEmpty, err := ReadBlobsBatch(nil, repo, []string{""})
+	if err != nil || len(onlyEmpty) != 0 {
+		t.Fatalf("ReadBlobsBatch(['']) = (%v, %v)", onlyEmpty, err)
+	}
+	blobs, err := ReadBlobsBatch(nil, repo, []string{eA.OID, eB.OID, strings.Repeat("0", 40)})
+	if err != nil {
+		t.Fatalf("ReadBlobsBatch failed: %v", err)
+	}
+	if len(blobs) != 1 || string(blobs[eA.OID]) != "hello\n" {
+		t.Fatalf("unexpected blobs: %+v", blobs)
+	}
+
+	// Error propagation on bad exit code.
+	_, err = ReadBlobsBatch(fakeRunner{runFn: func(string, []byte, ...string) (GitResult, error) {
+		return GitResult{ExitCode: 128, Stderr: []byte("boom")}, nil
+	}}, repo, []string{eA.OID})
+	testutil.AssertErrCode(t, err, errcode.ErrInternal)
 }
