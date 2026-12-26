@@ -74,6 +74,13 @@ func TestSkillWorkItemSlotAndBoundaries(t *testing.T) {
 		"support/<M.m>",
 		"--partial",
 		"$mdf close-out",
+		"glab",
+		"GITLAB_HOST",
+		"--method merge|squash",
+		"feishu_space_uri",
+		"MDF_FEISHU_CONNECTOR",
+		"$mdf jot --local",
+		"$mdf tree --offline",
 	}
 	for _, anchor := range requiredAnchors {
 		if !strings.Contains(slot1, anchor) {

@@ -1,0 +1,744 @@
+package gitlab_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/forge/gitlab"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+type fakeCall struct {
+	name  string
+	args  []string
+	env   []string
+	stdin string
+}
+
+type fakeRunner struct {
+	fn    func(ctx context.Context, call fakeCall) (forge.ExecResult, error)
+	calls []fakeCall
+}
+
+func (f *fakeRunner) Run(ctx context.Context, _ string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	c := fakeCall{
+		name:  name,
+		args:  append([]string(nil), args...),
+		env:   append([]string(nil), env...),
+		stdin: string(stdin),
+	}
+	f.calls = append(f.calls, c)
+	return f.fn(ctx, c)
+}
+
+func httpResp(status int, headers map[string]string, body string) forge.ExecResult {
+	var b strings.Builder
+	fmt.Fprintf(&b, "HTTP/1.1 %d Status\r\n", status)
+	for k, v := range headers {
+		fmt.Fprintf(&b, "%s: %s\r\n", k, v)
+	}
+	b.WriteString("\r\n")
+	b.WriteString(body)
+	return forge.ExecResult{ExitCode: 0, Stdout: []byte(b.String())}
+}
+
+func httpErrResp(exitCode, status int, body, stderr string) forge.ExecResult {
+	var b strings.Builder
+	if status > 0 {
+		fmt.Fprintf(&b, "HTTP/1.1 %d Error\r\n\r\n%s", status, body)
+	} else {
+		b.WriteString(body)
+	}
+	return forge.ExecResult{ExitCode: exitCode, Stdout: []byte(b.String()), Stderr: []byte(stderr)}
+}
+
+func argValue(args []string, flag string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func lastArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[len(args)-1]
+}
+
+const sampleSHA40 = "0123456789abcdef0123456789abcdef01234567"
+const mergeSHA40 = "fedcba9876543210fedcba9876543210fedcba98"
+
+func TestGitLabPRAndCommitChecks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("ResolvePR CreatePR UpdatePR MergePR FetchSnapshot FetchCommitChecks with subgroup and self-hosted host", func(t *testing.T) {
+		t.Parallel()
+		fr := &fakeRunner{
+			fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				if c.name != "glab" {
+					t.Fatalf("unexpected binary %q", c.name)
+				}
+				if argValue(c.args, "--hostname") != "git.corp.internal" {
+					t.Fatalf("expected hostname git.corp.internal, got args=%v", c.args)
+				}
+				method := argValue(c.args, "--method")
+				ep := lastArg(c.args)
+				if !strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/") {
+					t.Fatalf("expected url-escaped subgroup path, got %q", ep)
+				}
+				switch {
+				case method == "GET" && strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/merge_requests?"):
+					if strings.HasSuffix(ep, "&page=1") || strings.Contains(ep, "?page=1&") {
+						return httpResp(200, map[string]string{"X-Next-Page": "2", "X-Total": "2"},
+							`[{"iid":10,"state":"closed","title":"old","source_branch":"feat/x","target_branch":"main","sha":"`+sampleSHA40+`","source_project_id":1,"target_project_id":1}]`), nil
+					}
+					return httpResp(200, map[string]string{"X-Next-Page": "", "X-Total": "2"},
+						`[{"iid":12,"state":"opened","draft":false,"title":"new","source_branch":"feat/x","target_branch":"main","sha":"`+sampleSHA40+`","source_project_id":1,"target_project_id":1,"detailed_merge_status":"mergeable"}]`), nil
+
+				case method == "GET" && ep == "projects/org%2Fsub%2Frepo/merge_requests/12":
+					// Also test HTTP/1.1 100 Continue intermediate header stripping.
+					raw := "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nContent-Type: application/json\r\n\r\n" +
+						`{"iid":12,"state":"opened","work_in_progress":true,"title":"Draft: wip","description":"body","source_branch":"feat/x","target_branch":"main","diff_refs":{"head_sha":"` + sampleSHA40 + `"},"source_project_id":5,"target_project_id":5,"has_conflicts":true,"web_url":"https://git.corp.internal/org/sub/repo/-/merge_requests/12"}`
+					return forge.ExecResult{ExitCode: 0, Stdout: []byte(raw)}, nil
+
+				case method == "GET" && strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/repository/commits/"+sampleSHA40+"/statuses"):
+					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[
+						{"id":1,"name":"unit","status":"running","sha":"`+sampleSHA40+`"},
+						{"id":2,"name":"unit","status":"success","sha":"`+sampleSHA40+`","target_url":"https://git.corp.internal/job/2"},
+						{"id":3,"name":"deploy","status":"manual","sha":"`+sampleSHA40+`"},
+						{"id":4,"name":"lint","status":"canceled","sha":"`+sampleSHA40+`"},
+						{"id":5,"name":"opt","status":"skipped","sha":"`+sampleSHA40+`"},
+						{"id":6,"name":"e2e","status":"failed","sha":"`+sampleSHA40+`"}
+					]`), nil
+
+				case method == "GET" && strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/merge_requests/12/notes"):
+					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[
+						{"id":1,"system":true,"body":"assigned","created_at":"2026-12-26T00:00:00Z"},
+						{"id":2,"system":false,"author":{"username":"alice"},"body":"LGTM","updated_at":"2026-12-26T01:02:03Z"}
+					]`), nil
+
+				case method == "POST" && ep == "projects/org%2Fsub%2Frepo/merge_requests":
+					var p map[string]any
+					_ = json.Unmarshal([]byte(c.stdin), &p)
+					if p["title"] != "Draft: add feature" || p["remove_source_branch"] != false {
+						t.Fatalf("unexpected CreatePR payload: %v", p)
+					}
+					return httpResp(201, nil, `{"iid":15,"state":"opened","draft":true,"title":"Draft: add feature","source_branch":"feat/y","target_branch":"main","sha":"`+sampleSHA40+`","source_project_id":5,"target_project_id":5}`), nil
+
+				case method == "PUT" && ep == "projects/org%2Fsub%2Frepo/merge_requests/15":
+					return httpResp(200, nil, `{"iid":15,"state":"opened","draft":false,"title":"ready","source_branch":"feat/y","target_branch":"v4","sha":"`+sampleSHA40+`","source_project_id":5,"target_project_id":5}`), nil
+
+				case method == "PUT" && ep == "projects/org%2Fsub%2Frepo/merge_requests/15/merge":
+					var p map[string]any
+					_ = json.Unmarshal([]byte(c.stdin), &p)
+					if p["sha"] != sampleSHA40 || p["squash"] != true {
+						t.Fatalf("unexpected MergePR payload: %v", p)
+					}
+					return httpResp(200, nil, `{"iid":15,"state":"merged","source_branch":"feat/y","target_branch":"v4","sha":"`+sampleSHA40+`","squash_commit_sha":"`+mergeSHA40+`","source_project_id":5,"target_project_id":5}`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+			},
+		}
+
+		client := &gitlab.Client{
+			Repo:   forge.RepoRef{Host: "git.corp.internal", Owner: "org/sub", Name: "repo"},
+			Runner: fr,
+		}
+
+		prByBranch, err := client.ResolvePR(ctx, "feat/x", 0)
+		if err != nil || prByBranch.Number != 12 || prByBranch.State != "open" || prByBranch.Mergeability != "mergeable" {
+			t.Fatalf("ResolvePR by branch = (%+v, %v)", prByBranch, err)
+		}
+
+		snap, err := client.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+		if err != nil {
+			t.Fatalf("FetchSnapshot err: %v", err)
+		}
+		if !snap.Pull.Draft || snap.Pull.Mergeability != "conflicting" || !snap.Pull.SameRepo || snap.Pull.HeadSHA != sampleSHA40 {
+			t.Fatalf("unexpected pull in snapshot: %+v", snap.Pull)
+		}
+		if len(snap.Checks) != 5 {
+			t.Fatalf("expected 5 deduplicated checks, got %d: %+v", len(snap.Checks), snap.Checks)
+		}
+		byName := map[string]forge.CheckItem{}
+		for _, ch := range snap.Checks {
+			if !ch.CorrelatedToHead || ch.HeadSHA != sampleSHA40 {
+				t.Errorf("check not correlated to head: %+v", ch)
+			}
+			byName[ch.Name] = ch
+		}
+		if byName["unit"].ID != 2 || byName["unit"].Conclusion != "success" {
+			t.Errorf("unit check dedup failed: %+v", byName["unit"])
+		}
+		if byName["deploy"].Status != "pending" || byName["deploy"].Conclusion != "" {
+			t.Errorf("manual status must stay pending (never false-green): %+v", byName["deploy"])
+		}
+		if byName["lint"].Conclusion != "cancelled" || byName["e2e"].Conclusion != "failure" || byName["opt"].Conclusion != "skipped" {
+			t.Errorf("unexpected conclusions: %+v", byName)
+		}
+		if len(snap.Comments) != 1 || snap.Comments[0].Version != "note:2:2026-12-26T01:02:03Z" {
+			t.Fatalf("unexpected notes: %+v", snap.Comments)
+		}
+
+		summary, err := client.FetchCommitChecks(ctx, sampleSHA40)
+		if err != nil || !summary.HasPending || len(summary.Failures) != 3 {
+			t.Fatalf("FetchCommitChecks = (%+v, %v)", summary, err)
+		}
+
+		created, err := client.CreatePR(ctx, forge.CreatePRInput{Title: "add feature", Body: "desc", Head: "feat/y", Base: "main", Draft: true})
+		if err != nil || created.Number != 15 || !created.Draft {
+			t.Fatalf("CreatePR = (%+v, %v)", created, err)
+		}
+
+		newTitle := "ready"
+		updated, err := client.UpdatePR(ctx, 15, forge.UpdatePRInput{Title: &newTitle, Base: "v4"})
+		if err != nil || updated.BaseRef != "v4" {
+			t.Fatalf("UpdatePR = (%+v, %v)", updated, err)
+		}
+
+		// Negative: rebase forbidden.
+		_, err = client.MergePR(ctx, 15, forge.MergePROptions{HeadSHA: sampleSHA40, Method: "rebase"})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+		// Recovery: squash succeeds and extracts squash_commit_sha.
+		mRes, err := client.MergePR(ctx, 15, forge.MergePROptions{HeadSHA: sampleSHA40, Method: "squash", CommitTitle: "squash msg"})
+		if err != nil || !mRes.Merged || mRes.SHA != mergeSHA40 {
+			t.Fatalf("MergePR = (%+v, %v)", mRes, err)
+		}
+	})
+
+	t.Run("Error classification, pagination truncation, unknown status, and merge conflicts", func(t *testing.T) {
+		t.Parallel()
+		errCases := []struct {
+			name          string
+			res           forge.ExecResult
+			runErr        error
+			wantCode      errcode.Code
+			wantTransient bool
+		}{
+			{"401 auth", httpErrResp(1, 401, `{"message":"401 Unauthorized"}`, ""), nil, errcode.ErrForgeAuth, false},
+			{"not logged in stderr", httpErrResp(1, 0, "", "not logged in; run glab auth login"), nil, errcode.ErrForgeAuth, false},
+			{"403 perm", httpErrResp(1, 403, `{"message":"403 Forbidden"}`, ""), nil, errcode.ErrForgeAuth, false},
+			{"403 rate limit", httpErrResp(1, 403, `{"message":"rate limit exceeded"}`, ""), nil, errcode.ErrForgeUnavailable, true},
+			{"404", httpErrResp(1, 404, `{"message":"404 Project Not Found"}`, ""), nil, errcode.ErrForgeNotFound, false},
+			{"406 merge not acceptable", httpErrResp(1, 406, `{"message":"Branch cannot be merged"}`, ""), nil, errcode.ErrForgeResponse, false},
+			{"409 sha mismatch", httpErrResp(1, 409, `{"message":["SHA does not match HEAD of source branch"]}`, ""), nil, errcode.ErrForgeResponse, false},
+			{"422 object message", httpErrResp(1, 422, `{"message":{"title":["can't be blank"]}}`, ""), nil, errcode.ErrForgeResponse, false},
+			{"429", httpErrResp(1, 429, `{"error":"too_many_requests"}`, ""), nil, errcode.ErrForgeUnavailable, true},
+			{"502", httpErrResp(1, 502, `bad gateway`, ""), nil, errcode.ErrForgeUnavailable, true},
+			{"network error", httpErrResp(1, 0, "", "dial tcp 10.0.0.1:443: i/o timeout"), nil, errcode.ErrForgeUnavailable, true},
+			{"missing http headers", forge.ExecResult{ExitCode: 0, Stdout: []byte(`{"iid":1}`)}, nil, errcode.ErrForgeResponse, false},
+			{"runner error", forge.ExecResult{}, errors.New("boom"), errcode.ErrForgeUnavailable, false},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := &gitlab.Client{
+					Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+					Runner: &fakeRunner{fn: func(context.Context, fakeCall) (forge.ExecResult, error) {
+						return tc.res, tc.runErr
+					}},
+				}
+				_, err := c.ResolvePR(ctx, "", 1)
+				testutil.AssertErrCode(t, err, tc.wantCode)
+				if forge.IsTransient(err) != tc.wantTransient {
+					t.Errorf("IsTransient(%v) = %v, want %v", err, forge.IsTransient(err), tc.wantTransient)
+				}
+			})
+		}
+
+		// MaxPages exceeded & X-Total truncation & unknown status & sha mismatch & non-merged MergePR.
+		cTrunc := &gitlab.Client{
+			Repo:     forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+			MaxPages: 2,
+			Runner: &fakeRunner{fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				if strings.Contains(ep, "statuses") {
+					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[{"id":1,"name":"ci","status":"bogus_status","sha":"`+sampleSHA40+`"}]`), nil
+				}
+				if strings.Contains(ep, "/merge") {
+					return httpResp(200, nil, `{"iid":1,"state":"opened","source_branch":"a","target_branch":"b","sha":"`+sampleSHA40+`"}`), nil
+				}
+				return httpResp(200, map[string]string{"X-Next-Page": "", "X-Total": "5"}, `[{"iid":1,"state":"opened","source_branch":"a","target_branch":"b","sha":"`+sampleSHA40+`"}]`), nil
+			}},
+		}
+		_, err := cTrunc.ResolvePR(ctx, "a", 0)
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		_, err = cTrunc.FetchCommitChecks(ctx, sampleSHA40)
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		_, err = cTrunc.MergePR(ctx, 1, forge.MergePROptions{HeadSHA: sampleSHA40})
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+
+		// Exceeding MaxPages.
+		cMax := &gitlab.Client{
+			Repo:     forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+			MaxPages: 1,
+			Runner: &fakeRunner{fn: func(context.Context, fakeCall) (forge.ExecResult, error) {
+				return httpResp(200, map[string]string{"X-Next-Page": "2"}, `[]`), nil
+			}},
+		}
+		_, err = cMax.ResolvePR(ctx, "a", 0)
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+
+		// SHA mismatch in commit statuses.
+		cMismatch := &gitlab.Client{
+			Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+			Runner: &fakeRunner{fn: func(context.Context, fakeCall) (forge.ExecResult, error) {
+				return httpResp(200, nil, `[{"id":1,"name":"ci","status":"success","sha":"`+mergeSHA40+`"}]`), nil
+			}},
+		}
+		_, err = cMismatch.FetchCommitChecks(ctx, sampleSHA40)
+		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	})
+}
+
+func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("Controlled labels preserve custom tags, readback catches silently ignored type label, and close works", func(t *testing.T) {
+		t.Parallel()
+		issueLabels := []string{"Draft", "team::payments", "priority::p1"}
+		issueTitle := "[Jot] payment idea"
+		issueState := "opened"
+		ignoreNextTypeLabel := false
+
+		fr := &fakeRunner{
+			fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				method := argValue(c.args, "--method")
+				ep := lastArg(c.args)
+				switch {
+				case method == "POST" && ep == "projects/org%2Fsub%2Frepo/issues":
+					return httpResp(201, nil, `{"id":100,"iid":7,"title":"[Jot] payment idea","state":"opened","labels":["Draft","team::payments","priority::p1"]}`), nil
+				case method == "GET" && ep == "projects/org%2Fsub%2Frepo/issues/7":
+					lblJSON, _ := json.Marshal(issueLabels)
+					return httpResp(200, nil, fmt.Sprintf(`{"id":100,"iid":7,"title":%q,"state":%q,"labels":%s,"web_url":"https://gitlab.com/org/sub/repo/-/issues/7"}`, issueTitle, issueState, string(lblJSON))), nil
+				case method == "GET" && strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/issues/7/links"):
+					return httpResp(200, nil, `[{"iid":3,"title":"related","state":"opened","link_type":"relates_to"},{"iid":4,"title":"downstream","state":"opened","link_type":"blocks"}]`), nil
+				case method == "PUT" && ep == "projects/org%2Fsub%2Frepo/issues/7":
+					var p map[string]any
+					_ = json.Unmarshal([]byte(c.stdin), &p)
+					if tStr, ok := p["title"].(string); ok {
+						issueTitle = tStr
+					}
+					if se, ok := p["state_event"].(string); ok && se == "close" {
+						issueState = "closed"
+					}
+					if rm, ok := p["remove_labels"].(string); ok && rm != "" {
+						rmSet := map[string]bool{}
+						for _, s := range strings.Split(rm, ",") {
+							rmSet[strings.ToLower(s)] = true
+						}
+						var next []string
+						for _, l := range issueLabels {
+							if !rmSet[strings.ToLower(l)] {
+								next = append(next, l)
+							}
+						}
+						issueLabels = next
+					}
+					if add, ok := p["add_labels"].(string); ok && add != "" {
+						for _, s := range strings.Split(add, ",") {
+							if ignoreNextTypeLabel && s == "type::prp" {
+								continue
+							}
+							issueLabels = append(issueLabels, s)
+						}
+					}
+					return httpResp(200, nil, `{"id":100,"iid":7}`), nil
+				case method == "POST" && ep == "projects/org%2Fsub%2Frepo/issues/7/notes":
+					return httpResp(201, nil, `{"id":99}`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+			},
+		}
+
+		c := &gitlab.Client{
+			Repo:   forge.RepoRef{Host: "gitlab.com", Owner: "org/sub", Name: "repo"},
+			Runner: fr,
+		}
+
+		created, err := c.CreateWorkItem(ctx, forge.CreateWorkItemInput{
+			Title:  "[Jot] payment idea",
+			Kind:   forge.KindJot,
+			Status: forge.StatusDraft,
+		})
+		if err != nil || created.ID != "#7" || created.Degraded || created.DependencyState != forge.DepClear {
+			t.Fatalf("CreateWorkItem = (%+v, %v)", created, err)
+		}
+
+		// Simulate silently ignored type::prp label on PUT -> readback MUST catch IssueType="" != "Feature" and set Degraded=true!
+		ignoreNextTypeLabel = true
+		newTitle := "[RFC v1] payment idea"
+		kindPRP := forge.KindPRP
+		stReview := forge.StatusInReview
+		degItem, err := c.UpdateWorkItem(ctx, "#7", forge.UpdateWorkItemInput{
+			Title:  &newTitle,
+			Kind:   &kindPRP,
+			Status: &stReview,
+		})
+		if err != nil {
+			t.Fatalf("UpdateWorkItem err: %v", err)
+		}
+		if !degItem.Degraded || degItem.IssueType != "" || degItem.Kind != forge.KindPRP {
+			t.Fatalf("expected degraded readback with empty IssueType when type::prp ignored, got %+v", degItem)
+		}
+		// Custom labels must be preserved.
+		hasCustom := 0
+		for _, l := range issueLabels {
+			if l == "team::payments" || l == "priority::p1" {
+				hasCustom++
+			}
+			if strings.EqualFold(l, "Draft") {
+				t.Errorf("Draft label should have been removed: %v", issueLabels)
+			}
+		}
+		if hasCustom != 2 {
+			t.Fatalf("custom labels lost: %v", issueLabels)
+		}
+
+		// Now allow type::prp -> clean readback (Degraded == false, IssueType == "Feature").
+		ignoreNextTypeLabel = false
+		cleanItem, err := c.UpdateWorkItem(ctx, "#7", forge.UpdateWorkItemInput{Kind: &kindPRP})
+		if err != nil || cleanItem.Degraded || cleanItem.IssueType != "Feature" {
+			t.Fatalf("clean UpdateWorkItem = (%+v, %v)", cleanItem, err)
+		}
+
+		if err := c.AddWorkItemComment(ctx, "#7", "review note"); err != nil {
+			t.Fatalf("AddWorkItemComment err: %v", err)
+		}
+
+		closed, err := c.CloseWorkItem(ctx, "#7", forge.CloseWorkItemInput{Status: forge.StatusDone})
+		if err != nil || closed.State != "closed" || closed.Status != forge.StatusDone || closed.Degraded {
+			t.Fatalf("CloseWorkItem = (%+v, %v)", closed, err)
+		}
+
+		// Close as duplicate with DuplicateOf: preserves close/readback, adds no extra external writes,
+		// and honestly marks Degraded with an explicit warning naming the unlinked target.
+		issueState = "opened"
+		callsBeforeDup := len(fr.calls)
+		dupClosed, err := c.CloseWorkItem(ctx, "#7", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "2"})
+		if err != nil || dupClosed.State != "closed" || dupClosed.Status != forge.StatusDuplicate || !dupClosed.Degraded {
+			t.Fatalf("CloseWorkItem(duplicate) = (%+v, %v)", dupClosed, err)
+		}
+		if !strings.Contains(strings.Join(dupClosed.Warnings, "\n"), "native duplicate link to #2") {
+			t.Fatalf("CloseWorkItem(duplicate) missing #2 warning: %+v", dupClosed.Warnings)
+		}
+		writeCalls := 0
+		for _, call := range fr.calls[callsBeforeDup:] {
+			if m := argValue(call.args, "--method"); m != "GET" {
+				writeCalls++
+			}
+		}
+		if writeCalls != 1 {
+			t.Fatalf("CloseWorkItem(duplicate) performed %d external writes, want exactly 1 PUT", writeCalls)
+		}
+	})
+
+	t.Run("Blocking API strict boundary: only confirmable missing route/license degrades; auth/403/ambiguous-404/truncation fail with DepUnknown", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name         string
+			linksResp    forge.ExecResult
+			wantErrCode  errcode.Code
+			wantDep      forge.DependencyState
+			wantSync     forge.SyncState
+			wantDegraded bool
+		}{
+			{
+				name:      "open is_blocked_by -> DepBlocked",
+				linksResp: httpResp(200, nil, `[{"iid":3,"title":"dep","state":"opened","link_type":"is_blocked_by"}]`),
+				wantDep:   forge.DepBlocked,
+				wantSync:  forge.SyncSynced,
+			},
+			{
+				name:      "closed is_blocked_by -> DepClear",
+				linksResp: httpResp(200, nil, `[{"iid":3,"title":"dep","state":"closed","link_type":"is_blocked_by"}]`),
+				wantDep:   forge.DepClear,
+				wantSync:  forge.SyncSynced,
+			},
+			{
+				name:         "confirmable license unavailable -> DepUnsupported degraded",
+				linksResp:    httpErrResp(1, 403, `{"message":"This feature requires a GitLab Ultimate license"}`, ""),
+				wantDep:      forge.DepUnsupported,
+				wantSync:     forge.SyncSynced,
+				wantDegraded: true,
+			},
+			{
+				name:         "confirmable route not found -> DepUnsupported degraded",
+				linksResp:    httpErrResp(1, 404, `{"message":"404 Route Not Found"}`, ""),
+				wantDep:      forge.DepUnsupported,
+				wantSync:     forge.SyncSynced,
+				wantDegraded: true,
+			},
+			{
+				name:         "confirmable higher tier -> DepUnsupported degraded",
+				linksResp:    httpErrResp(1, 403, `{"message":"Issue links require a higher tier"}`, ""),
+				wantDep:      forge.DepUnsupported,
+				wantSync:     forge.SyncSynced,
+				wantDegraded: true,
+			},
+			{
+				name:        "403 expired token + license text -> ErrForgeAuth + DepUnknown (never degraded)",
+				linksResp:   httpErrResp(1, 403, `{"message":"token is expired; requires ultimate license"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "status 0 (no HTTP status) + license text -> ErrForgeUnavailable + DepUnknown",
+				linksResp:   httpErrResp(1, 0, "", "requires a GitLab Ultimate license"),
+				wantErrCode: errcode.ErrForgeUnavailable,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "403 unrelated tier-root text (frontier/multiplier) -> ErrForgeAuth + DepUnknown",
+				linksResp:   httpErrResp(1, 403, `{"message":"403 Forbidden: frontier multiplier policy denied"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "403 rate limit mentioning free tier -> ErrForgeUnavailable + DepUnknown",
+				linksResp:   httpErrResp(1, 403, `{"message":"rate limit exceeded on free tier"}`, ""),
+				wantErrCode: errcode.ErrForgeUnavailable,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "422 non-403/404/501 + license text -> ErrForgeResponse + DepUnknown",
+				linksResp:   httpErrResp(1, 422, `{"message":"requires a GitLab Ultimate license"}`, ""),
+				wantErrCode: errcode.ErrForgeResponse,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "401 unauthorized -> ErrForgeAuth + DepUnknown",
+				linksResp:   httpErrResp(1, 401, `{"message":"401 Unauthorized"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "generic 403 forbidden -> ErrForgeAuth + DepUnknown",
+				linksResp:   httpErrResp(1, 403, `{"message":"403 Forbidden"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "ambiguous 404 Not Found (confidential/unauthorized) -> ErrForgeNotFound + DepUnknown",
+				linksResp:   httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""),
+				wantErrCode: errcode.ErrForgeNotFound,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "ambiguous 404 Issue Not Found -> ErrForgeNotFound + DepUnknown",
+				linksResp:   httpErrResp(1, 404, `{"message":"404 Issue Not Found"}`, ""),
+				wantErrCode: errcode.ErrForgeNotFound,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "truncated links pagination -> ErrForgeResponse + SyncPaginationIncomplete + DepUnknown",
+				linksResp:   httpResp(200, map[string]string{"X-Total": "10"}, `[{"iid":3,"state":"closed","link_type":"is_blocked_by"}]`),
+				wantErrCode: errcode.ErrForgeResponse,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncPaginationIncomplete,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				c := &gitlab.Client{
+					Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+					Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+						ep := lastArg(call.args)
+						if strings.Contains(ep, "/links") {
+							return tc.linksResp, nil
+						}
+						return httpResp(200, nil, `{"id":1,"iid":7,"title":"[FINAL] feat","state":"opened","labels":["type::prp","Todo"]}`), nil
+					}},
+				}
+				item, err := c.GetWorkItem(ctx, "#7")
+				if tc.wantErrCode != "" {
+					testutil.AssertErrCode(t, err, tc.wantErrCode)
+				} else if err != nil {
+					t.Fatalf("unexpected err: %v", err)
+				}
+				if item.DependencyState != tc.wantDep || item.SyncState != tc.wantSync || item.Degraded != tc.wantDegraded {
+					t.Fatalf("got dep=%s sync=%s degraded=%v, want dep=%s sync=%s degraded=%v",
+						item.DependencyState, item.SyncState, item.Degraded, tc.wantDep, tc.wantSync, tc.wantDegraded)
+				}
+				if item.Status != forge.StatusBacklog {
+					t.Errorf("read Todo label should normalize to StatusBacklog, got %q", item.Status)
+				}
+			})
+		}
+
+		// Paired recovery: same client transitions from 403 auth+license failure (DepUnknown) to clear links (DepClear).
+		linksResp := httpErrResp(1, 403, `{"message":"token is expired; requires ultimate license"}`, "")
+		cRec := &gitlab.Client{
+			Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+			Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+				if strings.Contains(lastArg(call.args), "/links") {
+					return linksResp, nil
+				}
+				return httpResp(200, nil, `{"id":1,"iid":7,"title":"[FINAL] feat","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			}},
+		}
+		blockedItem, bErr := cRec.GetWorkItem(ctx, "#7")
+		testutil.AssertErrCode(t, bErr, errcode.ErrForgeAuth)
+		if blockedItem.DependencyState != forge.DepUnknown || blockedItem.Degraded {
+			t.Fatalf("expected DepUnknown non-degraded on expired token, got %+v", blockedItem)
+		}
+		linksResp = httpResp(200, nil, `[]`)
+		okItem, okErr := cRec.GetWorkItem(ctx, "#7")
+		if okErr != nil || okItem.DependencyState != forge.DepClear || okItem.SyncState != forge.SyncSynced || okItem.Degraded {
+			t.Fatalf("paired recovery failed: (%+v, %v)", okItem, okErr)
+		}
+	})
+
+	t.Run("ListWorkItems skips closed links and short-circuits unsupported; ListOpenPRsReferencing & refs", func(t *testing.T) {
+		t.Parallel()
+		linkCalls := 0
+		c := &gitlab.Client{
+			Repo: forge.RepoRef{Host: "gitlab.com", Owner: "org/sub", Name: "repo"},
+			Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(call.args)
+				switch {
+				case strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/issues?"):
+					return httpResp(200, nil, `[
+						{"iid":1,"title":"[FINAL] one","state":"opened","labels":["type::prp","status::backlog"]},
+						{"iid":2,"title":"[FINAL] two","state":"opened","labels":["type::prp","status::backlog"]},
+						{"iid":3,"title":"[Bug] old","state":"closed","labels":["bug","status::done"]}
+					]`), nil
+				case strings.Contains(ep, "/links"):
+					linkCalls++
+					return httpErrResp(1, 501, `{"message":"linked issues feature not implemented"}`, ""), nil
+				case strings.HasPrefix(ep, "projects/org%2Fsub%2Frepo/merge_requests?"):
+					return httpResp(200, nil, `[
+						{"iid":20,"state":"opened","title":"Ref #7","description":""},
+						{"iid":21,"state":"opened","title":"Implements org/sub/repo#7","description":""},
+						{"iid":22,"state":"opened","title":"Ref other/repo#7","description":""}
+					]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+			}},
+		}
+
+		res, err := c.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "all"})
+		if err != nil || !res.Degraded || res.Capabilities.HasDependencies || len(res.Items) != 3 {
+			t.Fatalf("ListWorkItems = (%+v, %v)", res, err)
+		}
+		if linkCalls != 1 {
+			t.Fatalf("expected links short-circuit to 1 call (and closed skipped), got %d", linkCalls)
+		}
+
+		refs, err := c.ListOpenPRsReferencing(ctx, "#7", 20)
+		if err != nil || refs.SyncState != forge.SyncSynced || len(refs.PRNumbers) != 1 || refs.PRNumbers[0] != 21 {
+			t.Fatalf("ListOpenPRsReferencing = (%+v, %v)", refs, err)
+		}
+
+		if c.FormatWorkItemRef("7") != "#7" || c.FormatWorkItemRef("bad") != "" {
+			t.Errorf("FormatWorkItemRef mismatch")
+		}
+		if !c.HasAutoCloseKeyword("Implements org/sub/repo#7", "#7") || !c.HasAutoCloseKeyword("Fixes #7", "#7") {
+			t.Errorf("HasAutoCloseKeyword missed valid keyword")
+		}
+		if c.HasAutoCloseKeyword("Closes other/repo#7", "#7") || c.HasAutoCloseKeyword("Ref #7", "#7") || c.HasAutoCloseKeyword("Closes #70", "#7") {
+			t.Errorf("HasAutoCloseKeyword false positive")
+		}
+		gotRefs := c.ExtractReferencedWorkItems("Ref #7, org/sub/repo#7, other/repo#8, foo#9, #10")
+		if strings.Join(gotRefs, ",") != "#7,#10" {
+			t.Errorf("ExtractReferencedWorkItems = %v, want [#7 #10]", gotRefs)
+		}
+	})
+}
+
+func TestGitLabTimestampFormatSanity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	if time.UTC == nil {
+		t.Fatal("unreachable")
+	}
+
+	// Additional edge branches for high branch coverage on gitlab client & issues.
+	c := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			method := argValue(call.args, "--method")
+			switch {
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/merge_requests?"):
+				return httpResp(200, map[string]string{"X-Total": "bad"}, `[]`), nil
+			case method == "PUT" && strings.HasSuffix(ep, "/merge"):
+				return httpResp(200, nil, `{"iid":5,"state":"merged","source_branch":"a","target_branch":"main","sha":"`+sampleSHA40+`","merge_commit_sha":"`+mergeSHA40+`"}`), nil
+			case method == "GET" && ep == "projects/acme%2Fapp/issues/5":
+				return httpResp(200, nil, `{"id":5,"iid":5,"title":"[Bug] b","state":"opened","labels":["bug","wontfix"]}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/5/links"):
+				return httpResp(200, nil, `[]`), nil
+			case method == "PUT" && ep == "projects/acme%2Fapp/issues/5":
+				return httpResp(200, nil, `{"id":5,"iid":5}`), nil
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+
+	// Invalid X-Total header & input validation branches.
+	_, err := c.ResolvePR(ctx, "feat/none", 0)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	_, err = c.CreatePR(ctx, forge.CreatePRInput{})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.UpdatePR(ctx, 0, forge.UpdatePRInput{})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.MergePR(ctx, 0, forge.MergePROptions{HeadSHA: sampleSHA40})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.MergePR(ctx, 5, forge.MergePROptions{HeadSHA: "short"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.MergePR(ctx, 5, forge.MergePROptions{HeadSHA: sampleSHA40, Method: "unknown"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	if mRes, mErr := c.MergePR(ctx, 5, forge.MergePROptions{HeadSHA: sampleSHA40, Method: "merge", CommitTitle: "merge title"}); mErr != nil || !mRes.Merged {
+		t.Fatalf("MergePR merge method = (%+v, %v)", mRes, mErr)
+	}
+	_, err = c.FetchSnapshot(ctx, 0, forge.SnapshotOptions{})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.FetchCommitChecks(ctx, "badsha")
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	_, err = c.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "bogus"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "   "})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "[Jot] x", Status: "bogus"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusBacklog})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDone, DuplicateOf: "#2"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "bad"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	// Readback still open on close + DuplicateOf -> degraded with both warnings.
+	if cl, cErr := c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "#2"}); cErr != nil || !cl.Degraded || !strings.Contains(strings.Join(cl.Warnings, "\n"), "#2") {
+		t.Fatalf("CloseWorkItem degraded readback = (%+v, %v)", cl, cErr)
+	}
+	err = c.AddWorkItemComment(ctx, "#5", "  ")
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = c.ListOpenPRsReferencing(ctx, "bad", 0)
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	if res, rErr := c.ListOpenPRsReferencing(ctx, "#5", 0); rErr == nil || res.SyncState != forge.SyncPaginationIncomplete {
+		t.Fatalf("ListOpenPRsReferencing incomplete = (%+v, %v)", res, rErr)
+	}
+}

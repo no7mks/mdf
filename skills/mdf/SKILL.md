@@ -50,6 +50,9 @@ disable-model-invocation: true
   - `$mdf start <#id> [<branch>]` 直接按远端状态校验开工，`$mdf start <branch> [--from support/<M.m>] --issue <#id>` 保留目标基线与单号绑定；无 Forge 远端本地仓离线记单并在 JSON `warnings` 明示未同步（`stderr` 为空）；缺少 Preview 状态或写权限时诚实降级为 `Open/Closed + 左前缀` 放行。
   - 同一工作项拆多 PR 分片交付时传 `--partial`：PR 标题/正文与合并消息仅用 `Ref #<id>`，自动拦截 `Closes`/`Fixes`/`Resolves` 等自动关单关键字。
   - `$mdf close-out [--partial] [--keep-issue-open] [--close-reason <done|not-planned|duplicate>] [--duplicate-of <#id>]` 在确证分支已合入后始终完成本地 worktree/分支/缓存清理；遇 `--partial`、`--keep-issue-open`、同仓仍有其他引用该单的 open PR、未完子项、查询不全/无权限或多单关联不唯一时保守保持工作项开放并在 `warnings` 明示原因。
+- **GitLab 与飞书工作项适配操作边界**：
+  - **GitLab（`glab`）**：支持 `gitlab.com`、多级子组及自建域名（可用 `--repo <host>/<group>/.../<repo>` 或 `GITLAB_HOST`），合入仅支持 `--method merge|squash`（不支持 `--method rebase`）；写操作仅增量维护受控标签（`Draft`/`type::prp`/`bug`/`status::*`）并保留自定义业务标签；GitLab Free 版 `/links` 端点返回 `200 OK` 空集或仅含 `relates_to` 时与无阻塞等价，仅在可确认缺端点/许可证时降级放行，遇认证失败、权限不足、歧义 `404` 或分页截断均保守拦截。
+  - **飞书（`feishu_space_uri`）**：在 `.mdf/config.yaml` 配置 `feishu_space_uri`（`https://*.feishu.cn/...` / `*.larksuite.com` / `*.larkoffice.com`），短码为 `JOT-/PRP-/BUG-<HEX>`；`mdf` 不内置飞书连接器且永不调用外部 Agent CLI，在线操作需用户自备非 Agent 连接器（`MDF_FEISHU_CONNECTOR` 或 `PATH` 内 `mdf-feishu-connector`），未配置连接器时可用 `$mdf jot --local` 或由宿主飞书技能同步缓存后执行 `$mdf tree --offline`；建单部分失败或结果未知时先凭返回 URL/短码核查或原位恢复，切勿盲目重建；未附带开放 PR 核查结果时 `$mdf close-out` 保守保持飞书文档开放。
 
 <!-- SLOT:1:END -->
 

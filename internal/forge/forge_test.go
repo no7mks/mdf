@@ -192,3 +192,129 @@ func TestOSExecRunner(t *testing.T) {
 		}
 	})
 }
+
+func TestParseGitLabRemoteAndHosts(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		raw       string
+		extraHost string
+		host      string
+		owner     string
+		name      string
+	}{
+		{"https://gitlab.com/acme/app.git", "", "gitlab.com", "acme", "app"},
+		{"https://gitlab.com/org/sub/team/repo.git", "", "gitlab.com", "org/sub/team", "repo"},
+		{"git@gitlab.com:org/sub/repo.git", "", "gitlab.com", "org/sub", "repo"},
+		{"ssh://git@gitlab.example.com:2222/g/s/r/", "", "gitlab.example.com", "g/s", "r"},
+		{"https://code.gitlab.corp.internal/a/b/c", "", "code.gitlab.corp.internal", "a/b", "c"},
+		{"https://git.corp.internal/org/sub/repo.git", "git.corp.internal", "git.corp.internal", "org/sub", "repo"},
+		{"git@git.corp.internal:org/repo.git", "GIT.CORP.INTERNAL.", "git.corp.internal", "org", "repo"},
+	}
+	for _, tc := range valid {
+		got, ok := forge.ParseGitLabRemote(tc.raw, tc.extraHost)
+		if !ok || got.Host != tc.host || got.Owner != tc.owner || got.Name != tc.name {
+			t.Errorf("ParseGitLabRemote(%q, %q) = (%+v, %v), want host=%q owner=%q name=%q", tc.raw, tc.extraHost, got, ok, tc.host, tc.owner, tc.name)
+		}
+	}
+
+	invalid := []struct {
+		raw       string
+		extraHost string
+	}{
+		{"", ""},
+		{"https://github.com/acme/app.git", "github.com"},
+		{"https://evil-gitlab.com/acme/app.git", ""},
+		{"https://git.corp.internal/org/repo.git", ""},
+		{"git@unknown.example.com:org/repo.git", ""},
+		{"/tmp/local/bare/repo.git", ""},
+		{"file:///tmp/gitlab.com/a/b.git", ""},
+		{"https://gitlab.com/onlyone.git", ""},
+		{"https://gitlab.com/org/../evil.git", ""},
+		{"https://gitlab.com/-bad/repo.git", ""},
+		{"https://gitlab.com/org/repo?x=1", ""},
+		{"https://gitlab.com/org/repo#frag", ""},
+		{"local/path@gitlab.com:a/b.git", ""},
+	}
+	for _, tc := range invalid {
+		if got, ok := forge.ParseGitLabRemote(tc.raw, tc.extraHost); ok {
+			t.Errorf("ParseGitLabRemote(%q, %q) = (%+v, true), want false", tc.raw, tc.extraHost, got)
+		}
+	}
+
+	if _, ok := forge.NormalizeGitLabHost("github.com"); ok {
+		t.Error("NormalizeGitLabHost(github.com) = true, want false")
+	}
+	if _, ok := forge.NormalizeGitLabHost("bad/host"); ok {
+		t.Error("NormalizeGitLabHost(bad/host) = true, want false")
+	}
+	if _, ok := forge.NormalizeGitLabHost("-bad.host"); ok {
+		t.Error("NormalizeGitLabHost(-bad.host) = true, want false")
+	}
+	if h, ok := forge.NormalizeGitLabHost("Git.Corp.Internal."); !ok || h != "git.corp.internal" {
+		t.Errorf("NormalizeGitLabHost = (%q, %v)", h, ok)
+	}
+}
+
+func TestParseRepoArg(t *testing.T) {
+	t.Parallel()
+	valid := []struct {
+		in    string
+		host  string
+		owner string
+		name  string
+	}{
+		{"acme/app", "", "acme", "app"},
+		{"org/sub/repo", "", "org/sub", "repo"},
+		{"github.com/acme/app", "github.com", "acme", "app"},
+		{"gitlab.com/org/sub/repo", "gitlab.com", "org/sub", "repo"},
+		{"gitlab.example.com/g/r", "gitlab.example.com", "g", "r"},
+		{"git.corp.internal/a/b/c", "git.corp.internal", "a/b", "c"},
+	}
+	for _, tc := range valid {
+		got, err := forge.ParseRepoArg(tc.in)
+		if err != nil {
+			t.Errorf("ParseRepoArg(%q) unexpected err: %v", tc.in, err)
+			continue
+		}
+		if got.Host != tc.host || got.Owner != tc.owner || got.Name != tc.name {
+			t.Errorf("ParseRepoArg(%q) = %+v, want host=%q owner=%q name=%q", tc.in, got, tc.host, tc.owner, tc.name)
+		}
+	}
+
+	invalid := []string{
+		"",
+		" acme/app",
+		"onlyone",
+		"github.com/a/b/c",
+		"gitlab.com/org/../evil",
+		"-bad/repo",
+		"org/-repo",
+		"org/repo?x=1",
+		"org/repo#frag",
+		"org//repo",
+	}
+	for _, bad := range invalid {
+		_, err := forge.ParseRepoArg(bad)
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	}
+}
+
+func TestVerifyWorkItemReadback(t *testing.T) {
+	t.Parallel()
+	wantTitle := "[Jot] test"
+	okItem := forge.VerifyWorkItemReadback(
+		forge.WorkItem{ID: "#1", Title: wantTitle, Status: forge.StatusDraft, IssueType: "Feature"},
+		&wantTitle, forge.StatusDraft, "Feature", false, nil,
+	)
+	if okItem.Degraded || len(okItem.Warnings) != 0 {
+		t.Fatalf("expected clean readback, got %+v", okItem)
+	}
+
+	deg := forge.VerifyWorkItemReadback(
+		forge.WorkItem{ID: "#1", Title: "other", Status: "", IssueType: ""},
+		&wantTitle, forge.StatusBacklog, "Bug", true, []string{"w1", "w1", " "},
+	)
+	if !deg.Degraded || len(deg.Warnings) != 4 {
+		t.Fatalf("expected degraded with 4 unique warnings, got %+v", deg)
+	}
+}

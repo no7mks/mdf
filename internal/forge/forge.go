@@ -159,45 +159,142 @@ func isValidRepoSegment(seg string) bool {
 	return true
 }
 
-// ParseGitHubRemote extracts a validated github.com RepoRef from HTTPS, SCP-like, or ssh:// remote URLs.
-func ParseGitHubRemote(rawURL string) (RepoRef, bool) {
+func parseRemoteHostPath(rawURL string) (host, pathPart string, ok bool) {
 	raw := strings.TrimSpace(rawURL)
-	if raw == "" {
-		return RepoRef{}, false
+	if raw == "" || strings.ContainsAny(raw, "?#") {
+		return "", "", false
 	}
-	var host, pathPart string
 	if !strings.Contains(raw, "://") {
-		// SCP-like syntax: git@github.com:owner/repo(.git)
 		at := strings.IndexByte(raw, '@')
 		colon := strings.IndexByte(raw, ':')
-		if at < 0 || colon <= at+1 {
-			return RepoRef{}, false
+		if at < 0 || colon <= at+1 || strings.ContainsRune(raw[:at], '/') {
+			return "", "", false
 		}
-		host = raw[at+1 : colon]
-		pathPart = raw[colon+1:]
-	} else {
-		u, err := url.Parse(raw)
-		if err != nil {
-			return RepoRef{}, false
-		}
-		scheme := strings.ToLower(u.Scheme)
-		if scheme != "https" && scheme != "http" && scheme != "ssh" {
-			return RepoRef{}, false
-		}
-		host = u.Hostname()
-		pathPart = strings.TrimPrefix(u.Path, "/")
+		return raw[at+1 : colon], raw[colon+1:], true
 	}
+	u, err := url.Parse(raw)
+	if err != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", false
+	}
+	if s := strings.ToLower(u.Scheme); s != "https" && s != "http" && s != "ssh" {
+		return "", "", false
+	}
+	return u.Hostname(), strings.TrimPrefix(u.Path, "/"), true
+}
 
-	if !strings.EqualFold(host, "github.com") {
+// ParseGitHubRemote extracts a validated github.com RepoRef from HTTPS, SCP-like, or ssh:// remote URLs.
+func ParseGitHubRemote(rawURL string) (RepoRef, bool) {
+	host, pathPart, ok := parseRemoteHostPath(rawURL)
+	if !ok || !strings.EqualFold(host, "github.com") {
 		return RepoRef{}, false
 	}
-	pathPart = strings.TrimSuffix(pathPart, "/")
-	pathPart = strings.TrimSuffix(pathPart, ".git")
+	pathPart = strings.TrimSuffix(strings.TrimSuffix(pathPart, "/"), ".git")
 	ref, err := ValidateRepoSlug(pathPart)
 	if err != nil {
 		return RepoRef{}, false
 	}
 	return ref, true
+}
+
+func isValidDomainHost(host string) bool {
+	if host == "" || !strings.ContainsRune(host, '.') {
+		return false
+	}
+	for _, lbl := range strings.Split(host, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			b := lbl[i]
+			if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// NormalizeGitLabHost validates and normalizes a non-github.com domain hostname (e.g. from GITLAB_HOST).
+func NormalizeGitLabHost(raw string) (string, bool) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if h == "" || h == "github.com" || !isValidDomainHost(h) {
+		return "", false
+	}
+	return h, true
+}
+
+// IsGitLabHost reports whether host identifies gitlab.com, a gitlab.* / *.gitlab.* host,
+// or matches the validated non-github.com extraHost (e.g. GITLAB_HOST).
+func IsGitLabHost(host, extraHost string) bool {
+	h, ok := NormalizeGitLabHost(host)
+	if !ok {
+		return false
+	}
+	if h == "gitlab.com" || strings.HasPrefix(h, "gitlab.") || strings.Contains(h, ".gitlab.") {
+		return true
+	}
+	eh, ok := NormalizeGitLabHost(extraHost)
+	return ok && h == eh
+}
+
+// ParseGitLabRemote extracts a validated GitLab RepoRef (supporting 2+ segment subgroups
+// and self-hosted hosts matching gitlab.*/*.gitlab.* or extraHost) from HTTPS, HTTP, SCP-like, or ssh:// URLs.
+func ParseGitLabRemote(rawURL, extraHost string) (RepoRef, bool) {
+	host, pathPart, ok := parseRemoteHostPath(rawURL)
+	if !ok || !IsGitLabHost(host, extraHost) {
+		return RepoRef{}, false
+	}
+	normHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	pathPart = strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(pathPart, "/"), ".git"), "/")
+	parts := strings.Split(pathPart, "/")
+	if len(parts) < 2 {
+		return RepoRef{}, false
+	}
+	for _, seg := range parts {
+		if !isValidRepoSegment(seg) {
+			return RepoRef{}, false
+		}
+	}
+	return RepoRef{Host: normHost, Owner: strings.Join(parts[:len(parts)-1], "/"), Name: parts[len(parts)-1]}, true
+}
+
+// ParseRepoArg parses a CLI --repo argument.
+// When an explicit domain host is provided (3+ segments and valid domain first segment),
+// github.com requires exactly 2 remaining segments while non-github.com hosts allow 2+ subgroup segments.
+// Hostless relative paths (2+ segments) leave Host empty for runtime provider resolution.
+func ParseRepoArg(raw string) (RepoRef, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, "?#") {
+		return RepoRef{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid repository argument %q", raw))
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) < 2 {
+		return RepoRef{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid repository argument %q (expected <owner>/<repo> or <host>/<namespace>/<repo>)", raw))
+	}
+	host := ""
+	repoParts := parts
+	if len(parts) >= 3 && strings.ContainsRune(parts[0], '.') {
+		normHost := strings.ToLower(strings.TrimSuffix(parts[0], "."))
+		if isValidDomainHost(normHost) {
+			host = normHost
+			repoParts = parts[1:]
+			if host == "github.com" && len(repoParts) != 2 {
+				return RepoRef{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub repository %q (expected github.com/<owner>/<repo>)", raw))
+			}
+		}
+	}
+	if len(repoParts) < 2 {
+		return RepoRef{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid repository argument %q", raw))
+	}
+	for _, seg := range repoParts {
+		if !isValidRepoSegment(seg) {
+			return RepoRef{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid repository segment %q in %q", seg, raw))
+		}
+	}
+	return RepoRef{
+		Host:  host,
+		Owner: strings.Join(repoParts[:len(repoParts)-1], "/"),
+		Name:  repoParts[len(repoParts)-1],
+	}, nil
 }
 
 // IsValidSHA40 reports whether s is a 40-character lowercase hexadecimal Git object ID.

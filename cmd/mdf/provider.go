@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -10,7 +11,9 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/forge/feishu"
 	"github.com/no7mks/mdf/internal/forge/github"
+	"github.com/no7mks/mdf/internal/forge/gitlab"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/workitem"
@@ -124,7 +127,7 @@ func (c *flagCursor) repoFlag(inline string, hasInline bool) (string, forge.Repo
 	if err != nil {
 		return "", forge.RepoRef{}, err
 	}
-	ref, err := forge.ValidateRepoSlug(val)
+	ref, err := forge.ParseRepoArg(val)
 	if err != nil {
 		return "", forge.RepoRef{}, err
 	}
@@ -139,30 +142,87 @@ func (c *flagCursor) requireTestFlag(inline string, hasInline bool) (workitem.Re
 	return workitem.ParseSingleRegressionSpec(val)
 }
 
-func readOriginGitHubRepo(gitRunner gitprobe.GitRunner, repoRoot string) (ref forge.RepoRef, hasOrigin bool, isGitHub bool, err error) {
+func readOriginForgeRepo(gitRunner gitprobe.GitRunner, repoRoot string) (ref forge.RepoRef, provider string, hasOrigin bool, err error) {
+	if repoRoot == "" {
+		return forge.RepoRef{}, "", false, nil
+	}
 	if gitRunner == nil {
 		gitRunner = gitprobe.ExecGitRunner{}
 	}
 	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
 	if gErr != nil {
-		return forge.RepoRef{}, false, false, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
+		return forge.RepoRef{}, "", false, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
 	}
 	rawURL := strings.TrimSpace(string(res.Stdout))
 	if res.ExitCode != 0 || rawURL == "" {
-		return forge.RepoRef{}, false, false, nil
+		return forge.RepoRef{}, "", false, nil
 	}
 	if parsedRef, ok := forge.ParseGitHubRemote(rawURL); ok {
-		return parsedRef, true, true, nil
+		return parsedRef, "github", true, nil
 	}
-	return forge.RepoRef{}, true, false, nil
+	if parsedRef, ok := forge.ParseGitLabRemote(rawURL, os.Getenv("GITLAB_HOST")); ok {
+		return parsedRef, "gitlab", true, nil
+	}
+	return forge.RepoRef{}, "", true, nil
 }
 
-func newGitHubClient(ref forge.RepoRef, execRunner forge.ExecRunner, workDir string) *github.Client {
-	return &github.Client{
-		Repo:    ref,
-		Runner:  execRunner,
-		WorkDir: workDir,
+func finalizeExplicitRepoRef(gitRunner gitprobe.GitRunner, repoRoot, explicitSlug string, explicitRef forge.RepoRef) (forge.RepoRef, string, error) {
+	if explicitRef.Owner == "" || explicitRef.Name == "" {
+		parsed, err := forge.ParseRepoArg(explicitSlug)
+		if err != nil {
+			return forge.RepoRef{}, "", err
+		}
+		explicitRef = parsed
 	}
+	if explicitRef.Host != "" {
+		if strings.EqualFold(explicitRef.Host, "github.com") {
+			explicitRef.Host = "github.com"
+			return explicitRef, "github", nil
+		}
+		return explicitRef, "gitlab", nil
+	}
+
+	isSubgroup := strings.ContainsRune(explicitRef.Owner, '/')
+	if repoRoot != "" {
+		originRef, originProv, _, err := readOriginForgeRepo(gitRunner, repoRoot)
+		if err != nil {
+			return forge.RepoRef{}, "", err
+		}
+		switch originProv {
+		case "github":
+			if isSubgroup {
+				return forge.RepoRef{}, "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub repository slug %q (expected <owner>/<repo>)", explicitSlug))
+			}
+			explicitRef.Host = "github.com"
+			return explicitRef, "github", nil
+		case "gitlab":
+			explicitRef.Host = originRef.Host
+			return explicitRef, "gitlab", nil
+		}
+	}
+
+	if envHost, ok := forge.NormalizeGitLabHost(os.Getenv("GITLAB_HOST")); ok {
+		explicitRef.Host = envHost
+		return explicitRef, "gitlab", nil
+	}
+	if isSubgroup {
+		return forge.RepoRef{}, "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid repository slug %q (3+ segment subgroup requires explicit <host>/..., a GitLab origin, or GITLAB_HOST)", explicitSlug))
+	}
+	explicitRef.Host = "github.com"
+	return explicitRef, "github", nil
+}
+
+type forgeFullClient interface {
+	forge.PRClient
+	forge.CommitChecksClient
+	forge.WorkItemClient
+}
+
+func newForgeClient(provider string, ref forge.RepoRef, execRunner forge.ExecRunner, workDir string) forgeFullClient {
+	if provider == "gitlab" {
+		return &gitlab.Client{Repo: ref, Runner: execRunner, WorkDir: workDir}
+	}
+	return &github.Client{Repo: ref, Runner: execRunner, WorkDir: workDir}
 }
 
 func resolvePRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef) (forge.PRClient, error) {
@@ -170,16 +230,20 @@ func resolvePRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner 
 		return deps.Client, nil
 	}
 	if explicitSlug != "" {
-		return newGitHubClient(explicitRef, execRunner, workDir), nil
+		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, explicitSlug, explicitRef)
+		if err != nil {
+			return nil, err
+		}
+		return newForgeClient(prov, ref, execRunner, workDir), nil
 	}
-	parsedRef, _, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	parsedRef, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot)
 	if err != nil {
 		return nil, err
 	}
-	if !isGitHub {
-		return nil, errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
+	if prov == "" {
+		return nil, errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub/GitLab remote.origin.url configured (pass --repo <owner/repo>)")
 	}
-	return newGitHubClient(parsedRef, execRunner, workDir), nil
+	return newForgeClient(prov, parsedRef, execRunner, workDir), nil
 }
 
 func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef, prNumber int) (forge.PRClient, error) {
@@ -187,29 +251,47 @@ func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, exe
 		return deps.Client, nil
 	}
 	if explicitSlug != "" {
-		return newGitHubClient(explicitRef, execRunner, workDir), nil
+		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, explicitSlug, explicitRef)
+		if err != nil {
+			return nil, err
+		}
+		return newForgeClient(prov, ref, execRunner, workDir), nil
 	}
-	parsedRef, hasOrigin, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	parsedRef, prov, hasOrigin, err := readOriginForgeRepo(gitRunner, repoRoot)
 	if err != nil {
 		return nil, err
 	}
 	if !hasOrigin {
 		return nil, errcode.New(errcode.ErrForgeUnavailable, "remote 'origin' is not configured")
 	}
-	if isGitHub {
-		return newGitHubClient(parsedRef, execRunner, workDir), nil
+	if prov != "" {
+		return newForgeClient(prov, parsedRef, execRunner, workDir), nil
 	}
 	if prNumber > 0 {
-		return nil, errcode.New(errcode.ErrForgeUnavailable, "explicit --pr requires a GitHub remote.origin.url or --repo <owner/repo>")
+		return nil, errcode.New(errcode.ErrForgeUnavailable, "explicit --pr requires a GitHub/GitLab remote.origin.url or --repo <owner/repo>")
 	}
-	// Non-GitHub remote (e.g. local bare remote in isolated testing): CheckLanding still fetches
-	// and checks git ancestry + merge parent without requiring GitHub API.
 	return nil, nil
 }
 
-// resolveWorkItemClient is the single provider mount point for work item backends
-// (GitHub in Step 5A; GitLab/Feishu attach here in Step 6A).
-// Returns (nil, "", false, nil) when no Forge remote is configured and --repo is unset.
+func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool, error) {
+	if deps.CommitsClient != nil {
+		return deps.CommitsClient, true, nil
+	}
+	if repoSlug != "" {
+		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, repoSlug, repoRef)
+		if err != nil {
+			return nil, false, err
+		}
+		return newForgeClient(prov, ref, execRunner, workDir), true, nil
+	}
+	parsedRef, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot)
+	if err != nil || prov == "" {
+		return nil, false, nil
+	}
+	return newForgeClient(prov, parsedRef, execRunner, workDir), true, nil
+}
+
+// resolveWorkItemClient is the single provider mount point for work item backends (GitHub, GitLab, Feishu).
 func resolveWorkItemClient(
 	deps workItemDeps,
 	gitRunner gitprobe.GitRunner,
@@ -221,14 +303,27 @@ func resolveWorkItemClient(
 		return deps.Client, explicitSlug, true, nil
 	}
 	if explicitSlug != "" {
-		return newGitHubClient(explicitRef, execRunner, workDir), explicitRef.Slug(), true, nil
+		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, explicitSlug, explicitRef)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return newForgeClient(prov, ref, execRunner, workDir), ref.Slug(), true, nil
 	}
-	parsedRef, _, isGitHub, err := readOriginGitHubRepo(gitRunner, repoRoot)
+	if repoRoot != "" {
+		repoCfg, cfgErr := config.LoadRepoConfig(repoRoot)
+		if cfgErr != nil {
+			return nil, "", false, cfgErr
+		}
+		if repoCfg.FeishuSpaceURI != "" {
+			return &feishu.Client{SpaceURI: repoCfg.FeishuSpaceURI, Runner: execRunner, WorkDir: workDir}, repoCfg.FeishuSpaceURI, true, nil
+		}
+	}
+	parsedRef, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot)
 	if err != nil {
 		return nil, "", false, err
 	}
-	if isGitHub {
-		return newGitHubClient(parsedRef, execRunner, workDir), parsedRef.Slug(), true, nil
+	if prov != "" {
+		return newForgeClient(prov, parsedRef, execRunner, workDir), parsedRef.Slug(), true, nil
 	}
 	return nil, "", false, nil
 }
@@ -240,6 +335,25 @@ func resolveWorkItemClientForDelivery(
 	repoRoot, workDir, explicitSlug string,
 	explicitRef forge.RepoRef,
 ) forge.WorkItemClient {
+	// Preserve injected test mock clients that implement WorkItemClient.
+	if prClient != nil {
+		switch prClient.(type) {
+		case *github.Client, *gitlab.Client:
+		default:
+			if wi, ok := prClient.(forge.WorkItemClient); ok && wi != nil {
+				return wi
+			}
+		}
+	}
+	if explicitSlug == "" && repoRoot != "" {
+		if repoCfg, err := config.LoadRepoConfig(repoRoot); err == nil && repoCfg.FeishuSpaceURI != "" {
+			return &feishu.Client{
+				SpaceURI: repoCfg.FeishuSpaceURI,
+				Runner:   execRunner,
+				WorkDir:  workDir,
+			}
+		}
+	}
 	if wi, ok := prClient.(forge.WorkItemClient); ok && wi != nil {
 		return wi
 	}
@@ -285,7 +399,7 @@ type preWriteWorkItemResult struct {
 	ValidateTitleBody func(title, body string) error
 }
 
-var fixBranchIssueRe = regexp.MustCompile(`^fix/([1-9][0-9]*)(?:-|$)`)
+var fixBranchIssueRe = regexp.MustCompile(`^fix/([1-9][0-9]*|(?:jot|prp|bug)-[a-z0-9]{2,16})(?:-|$)`)
 
 func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (preWriteWorkItemResult, error) {
 	binding, hasBinding, err := workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
@@ -307,7 +421,11 @@ func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (pr
 		recID := itemID
 		if recID == "" {
 			if m := fixBranchIssueRe.FindStringSubmatch(in.Probe.Branch); len(m) == 2 {
-				recID = "#" + m[1]
+				if strings.ContainsRune(m[1], '-') {
+					recID = strings.ToUpper(m[1])
+				} else {
+					recID = "#" + m[1]
+				}
 			}
 		}
 		if recID == "" && in.Probe.HeadOID != "" && in.GitRunner != nil {
