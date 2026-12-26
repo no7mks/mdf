@@ -110,6 +110,9 @@ func writeModuleFactTuple(h hash.Hash, mods map[string]config.ModuleConfig, name
 	}
 	writeStr(h, "PRESENT")
 	writeStr(h, mc.Path)
+	if len(mc.Paths) > 1 {
+		writeStrList(h, config.CollapseModulePaths(mc.Paths))
+	}
 	writeBool(h, mc.DocsNone)
 	writeStrList(h, sortedUnique(mc.Docs))
 	writeStrList(h, sortedUnique(mc.DependsOn))

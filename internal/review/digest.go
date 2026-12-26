@@ -568,7 +568,7 @@ func diffBaseContracts(
 func matchModulesByPath(p string, mods map[string]config.ModuleConfig) []string {
 	var out []string
 	for name, mod := range mods {
-		if scope.PathMatchesPrefix(p, mod.Path) {
+		if scope.MatchesAnyPrefix(p, mod.EffectivePaths()) {
 			out = append(out, name)
 		}
 	}
@@ -582,12 +582,21 @@ func primaryModuleForPath(p string, mods map[string]config.ModuleConfig) string 
 		return "_unowned"
 	}
 	// Prefer deepest matching path prefix, then lexicographical name.
-	best := matched[0]
-	bestLen := len(mods[best].Path)
-	for _, name := range matched[1:] {
-		if l := len(mods[name].Path); l > bestLen {
-			best = name
-			bestLen = l
+	best := ""
+	bestLen := -1
+	for _, name := range matched {
+		for _, mp := range mods[name].EffectivePaths() {
+			if !scope.PathMatchesPrefix(p, mp) {
+				continue
+			}
+			mlen := len(mp)
+			if mp == "." {
+				mlen = 0
+			}
+			if mlen > bestLen {
+				best = name
+				bestLen = mlen
+			}
 		}
 	}
 	return best

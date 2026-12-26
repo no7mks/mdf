@@ -634,8 +634,12 @@ func ResolveLinkDest(docPath string, lineNo int, raw string) DocLink {
 		return link
 	}
 	if strings.HasPrefix(dest, "#") {
+		anc := strings.TrimPrefix(dest, "#")
+		if unescaped, err := url.PathUnescape(anc); err == nil {
+			anc = unescaped
+		}
 		link.IsLocalOnly = true
-		link.Anchor = strings.TrimPrefix(dest, "#")
+		link.Anchor = anc
 		return link
 	}
 
@@ -650,7 +654,11 @@ func ResolveLinkDest(docPath string, lineNo int, raw string) DocLink {
 	}
 	pathPart := dest
 	if hash := strings.IndexByte(pathPart, '#'); hash >= 0 {
-		link.Anchor = pathPart[hash+1:]
+		anc := pathPart[hash+1:]
+		if unescaped, err := url.PathUnescape(anc); err == nil {
+			anc = unescaped
+		}
+		link.Anchor = anc
 		pathPart = pathPart[:hash]
 	}
 	if q := strings.IndexByte(pathPart, '?'); q >= 0 {

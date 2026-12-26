@@ -85,10 +85,14 @@ type v3Analysis struct {
 	Warnings         []string
 
 	// Candidate local file changes (excluding pin/thin-entry managed by Step 4).
-	UpdatedDocs        map[string][]byte // fact docs + AGENTS.md
-	Fragments          map[string][]byte // changes/unreleased/<slug>*.md
-	RemoveMdfEntryPy   bool
-	UnknownThinEntries []string
+	ExistingCfg            config.RepoConfig
+	UpdatedDocs            map[string][]byte // fact docs + AGENTS.md
+	Fragments              map[string][]byte // changes/unreleased/<slug>*.md
+	RemoveMdfEntryPy       bool
+	RemovedSet             map[string]bool
+	DocLostRemovedEvidence map[string]bool
+	PreEvidenceTracks      map[string][]string
+	UnknownThinEntries     []string
 }
 
 type branchRefOIDs struct {
@@ -169,15 +173,29 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		return nil, err
 	}
 
+	existingCfg, err := config.LoadRepoConfig(repo.Root)
+	if err != nil {
+		return nil, err
+	}
+
+	removedSet := make(map[string]bool)
+	if removeEntryPy {
+		removedSet[".agents/skills/mdf/mdf_entry.py"] = true
+	}
+
 	a := &v3Analysis{
-		Repo:             repo,
-		Probe:            probe,
-		WorkflowModel:    wfModel,
-		TrunkLandedIDs:   make(map[string]bool),
-		InFlightIDs:      make(map[string]bool),
-		UpdatedDocs:      make(map[string][]byte),
-		Fragments:        make(map[string][]byte),
-		RemoveMdfEntryPy: removeEntryPy,
+		Repo:                   repo,
+		Probe:                  probe,
+		WorkflowModel:          wfModel,
+		ExistingCfg:            existingCfg,
+		TrunkLandedIDs:         make(map[string]bool),
+		InFlightIDs:            make(map[string]bool),
+		UpdatedDocs:            make(map[string][]byte),
+		Fragments:              make(map[string][]byte),
+		RemoveMdfEntryPy:       removeEntryPy,
+		RemovedSet:             removedSet,
+		DocLostRemovedEvidence: make(map[string]bool),
+		PreEvidenceTracks:      make(map[string][]string),
 	}
 
 	refs, err := listAllRefs(repo.Root, gitRunner)
@@ -227,10 +245,26 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		a.Warnings = append(a.Warnings, fmt.Sprintf("custom file under .agents/skills/mdf/ will NOT be deleted automatically: %s", p))
 	}
 
+	// Construct single-source candidate tree excluding actual removedSet entries.
+	candEntries := probe.W.Entries()
+	for p := range removedSet {
+		delete(candEntries, p)
+	}
+	candTree := gitprobe.NewTreeView(candEntries)
+	candDirs := buildDirSet(candTree)
+
+	// Warn if --unpinned keeps an existing SKILL.md still referencing mdf_entry.py.
+	if opts.Unpinned {
+		if e, ok := candTree.Get(".agents/skills/mdf/SKILL.md"); ok && factindex.IsRegularMode(e.Mode) {
+			if rawSkill, rErr := readRegularRepoFile(repo.Root, ".agents/skills/mdf/SKILL.md", false); rErr == nil && strings.Contains(string(rawSkill), "mdf_entry.py") {
+				a.Warnings = append(a.Warnings, ".agents/skills/mdf/SKILL.md still references mdf_entry.py under --unpinned; upgrade thin entry to refresh it")
+			}
+		}
+	}
+
 	// 5. Inspect fact docs for tracks: injection, generated.generator disclosure, and docs/README.md connectivity.
-	dirSet := buildDirSet(probe.W)
-	factRoots := computeFactRoots(repo.Root, probe.W, dirSet)
-	factDocPaths := collectFactDocs(probe.W, factRoots)
+	factRoots := computeFactRoots(repo.Root, candTree, candDirs)
+	factDocPaths := collectFactDocs(candTree, factRoots)
 	docTrackedFiles := make(map[string][]string)
 
 	for _, docPath := range factDocPaths {
@@ -281,19 +315,36 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 			}
 		}
 
+		baseTracks := make([]string, 0, len(candPaths))
+		seenBase := make(map[string]struct{})
 		validTracks := make([]string, 0, len(candPaths))
 		seenTrack := make(map[string]struct{})
+		skippedRemoved := false
 		for _, cp := range candPaths {
 			norm, nErr := config.NormalizeRepoPath(cp)
 			if nErr != nil || norm == "." {
 				continue
 			}
 			if e, ok := probe.W.Get(norm); ok && factindex.IsRegularMode(e.Mode) {
+				if _, dup := seenBase[norm]; !dup {
+					seenBase[norm] = struct{}{}
+					baseTracks = append(baseTracks, norm)
+				}
+			}
+			if removedSet[norm] {
+				skippedRemoved = true
+				a.Warnings = append(a.Warnings, fmt.Sprintf("%s: skipped removed legacy entry %s from tracks", docPath, norm))
+				continue
+			}
+			if e, ok := candTree.Get(norm); ok && factindex.IsRegularMode(e.Mode) {
 				if _, dup := seenTrack[norm]; !dup {
 					seenTrack[norm] = struct{}{}
 					validTracks = append(validTracks, norm)
 				}
 			}
+		}
+		if len(baseTracks) > 0 {
+			a.PreEvidenceTracks[docPath] = baseTracks
 		}
 		if len(validTracks) > 0 {
 			docTrackedFiles[docPath] = validTracks
@@ -307,16 +358,19 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 				})
 			}
 		} else if len(candPaths) > 0 {
+			if skippedRemoved && len(baseTracks) > 0 {
+				a.DocLostRemovedEvidence[docPath] = true
+			}
 			a.PrecisionWidened = append(a.PrecisionWidened, PrecisionWidenedItem{
 				Path:   docPath,
-				Reason: "all v3 evidence paths are missing on disk; skipped tracks injection to avoid empty tracks",
+				Reason: "all v3 evidence paths are missing or removed; skipped tracks injection to avoid empty tracks",
 			})
-			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: all v3 evidence paths are missing; skipped tracks injection", docPath))
+			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: all v3 evidence paths are missing or removed; skipped tracks injection", docPath))
 		}
 	}
 
 	// 6. Map manifest.yaml + modules.yaml -> v4 config.RepoConfig.
-	cfg, err := buildV4Config(repo.Root, manifestNode, trunk, mergeMode, factRoots, factDocPaths, docTrackedFiles, probe.W, dirSet, a)
+	cfg, err := buildV4Config(repo.Root, manifestNode, trunk, mergeMode, factRoots, factDocPaths, docTrackedFiles, candTree, candDirs, a)
 	if err != nil {
 		return nil, err
 	}
@@ -651,33 +705,75 @@ doneStrip:
 	return norm, hadMidGlob, nil
 }
 
-func longestCommonDirPrefix(paths []string) string {
-	if len(paths) == 0 {
-		return "."
+func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[string]struct{}) (prefixes []string, hadMidGlob bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
+		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
 	}
-	segs := strings.Split(paths[0], "/")
-	if paths[0] == "." {
-		return "."
+	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
+		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
 	}
-	for _, p := range paths[1:] {
-		if p == "." {
-			return "."
-		}
-		cur := strings.Split(p, "/")
-		limit := len(segs)
-		if len(cur) < limit {
-			limit = len(cur)
-		}
-		match := 0
-		for match < limit && segs[match] == cur[match] {
-			match++
-		}
-		segs = segs[:match]
-		if len(segs) == 0 {
-			return "."
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
 		}
 	}
-	return strings.Join(segs, "/")
+	trimmed := s
+	for {
+		switch {
+		case strings.HasSuffix(trimmed, "/**"):
+			trimmed = strings.TrimSuffix(trimmed, "/**")
+		case strings.HasSuffix(trimmed, "/*"):
+			trimmed = strings.TrimSuffix(trimmed, "/*")
+		default:
+			goto doneStrip
+		}
+	}
+doneStrip:
+	if trimmed == "" {
+		trimmed = "."
+	}
+	if !strings.ContainsAny(trimmed, "*?") {
+		norm, nErr := config.NormalizeRepoPath(trimmed)
+		if nErr != nil {
+			return nil, false, nErr
+		}
+		if refExists(norm, tree, dirs) {
+			return []string{norm}, false, nil
+		}
+		if !strings.ContainsRune(trimmed, '[') {
+			return nil, false, nil
+		}
+	}
+
+	// Expand mid-segment glob pattern strictly against existing directories/regular files in candTree.
+	cleanPat := path.Clean(trimmed)
+	patSegs := strings.Split(cleanPat, "/")
+	matchSegs := func(candidate string) bool {
+		segs := strings.Split(candidate, "/")
+		if len(segs) != len(patSegs) {
+			return false
+		}
+		for i, ps := range patSegs {
+			ok, mErr := path.Match(ps, segs[i])
+			if mErr != nil || !ok {
+				return false
+			}
+		}
+		return true
+	}
+	var matched []string
+	for d := range dirs {
+		if matchSegs(d) {
+			matched = append(matched, d)
+		}
+	}
+	tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
+		if factindex.IsRegularMode(e.Mode) && matchSegs(p) {
+			matched = append(matched, p)
+		}
+	})
+	return config.CollapseModulePaths(matched), true, nil
 }
 
 func buildV4Config(
@@ -696,6 +792,12 @@ func buildV4Config(
 		MergeMode: mergeMode,
 		FactRoots: factRoots,
 		Modules:   make(map[string]config.ModuleConfig),
+	}
+	if a.ExistingCfg.Present {
+		cfg.FeishuSpaceURI = a.ExistingCfg.FeishuSpaceURI
+		if len(a.ExistingCfg.DisposableIgnored) > 0 {
+			cfg.DisposableIgnored = append([]string(nil), a.ExistingCfg.DisposableIgnored...)
+		}
 	}
 
 	// source_roots from implementation_roots.
@@ -760,16 +862,14 @@ func buildV4Config(
 		return cfg, nil
 	}
 
-	// First pass: validate & normalize every module's sourceset prefixes so we can check sibling swallowing.
+	// Resolve every module's sourceset strictly against candTree (zero LCP guessing).
 	type rawModInfo struct {
 		name     string
 		node     *config.YAMLNode
 		rawSets  []string
 		prefixes []string
-		midGlobs []string
 	}
 	modInfos := make([]rawModInfo, 0, len(modsNode.Keys()))
-	allModPrefixes := make(map[string][]string, len(modsNode.Keys()))
 	for _, name := range modsNode.Keys() {
 		mn := modsNode.Get(name)
 		if mn == nil || mn.Kind() != config.YAMLMap {
@@ -780,19 +880,26 @@ func buildV4Config(
 			return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module %q in .mdf/modules.yaml must declare non-empty sourceset", name))
 		}
 		var prefixes []string
-		var midGlobs []string
 		for _, rs := range rawSets {
-			pref, mid, err := validateAndStripGlob(rs)
-			if err != nil {
-				return config.RepoConfig{}, err
+			resolved, mid, rErr := resolveSourcesetPrefixes(rs, tree, dirs)
+			if rErr != nil {
+				return config.RepoConfig{}, rErr
 			}
-			prefixes = append(prefixes, pref)
 			if mid {
-				midGlobs = append(midGlobs, rs)
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset mid-glob expanded (future matching directories must be added to paths): %s", name, rs))
 			}
+			if len(resolved) == 0 {
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset unmatched: %s", name, rs))
+				a.Warnings = append(a.Warnings, fmt.Sprintf("module %q sourceset %q matched no existing path; skipped", name, rs))
+				continue
+			}
+			prefixes = append(prefixes, resolved...)
 		}
-		modInfos = append(modInfos, rawModInfo{name: name, node: mn, rawSets: rawSets, prefixes: prefixes, midGlobs: midGlobs})
-		allModPrefixes[name] = prefixes
+		collapsed := config.CollapseModulePaths(prefixes)
+		if len(collapsed) == 0 {
+			return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("module %q has no existing sourceset paths on disk", name))
+		}
+		modInfos = append(modInfos, rawModInfo{name: name, node: mn, rawSets: rawSets, prefixes: collapsed})
 	}
 
 	// Determine system_boundary fallback fact doc.
@@ -816,37 +923,9 @@ func buildV4Config(
 	for _, mi := range modInfos {
 		mn := mi.node
 		modPath := mi.prefixes[0]
+		var modPaths []string
 		if len(mi.prefixes) > 1 {
-			lcp := longestCommonDirPrefix(mi.prefixes)
-			swallowsSibling := false
-			if lcp != "." {
-				for otherName, otherPrefs := range allModPrefixes {
-					if otherName == mi.name {
-						continue
-					}
-					for _, op := range otherPrefs {
-						if scope.PathMatchesPrefix(op, lcp) {
-							swallowsSibling = true
-							break
-						}
-					}
-					if swallowsSibling {
-						break
-					}
-				}
-			}
-			if lcp != "." && !swallowsSibling {
-				modPath = lcp
-			} else {
-				modPath = mi.prefixes[0]
-				for _, extra := range mi.rawSets[1:] {
-					a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset extra entry: %s", mi.name, extra))
-					a.Warnings = append(a.Warnings, fmt.Sprintf("module %q has multiple sourcesets (%s); mapped path=%q and left %q unmapped", mi.name, strings.Join(mi.rawSets, ", "), modPath, extra))
-				}
-			}
-		}
-		for _, mg := range mi.midGlobs {
-			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset mid-glob simplified: %s", mi.name, mg))
+			modPaths = mi.prefixes
 		}
 
 		// lint + build -> lint_cmd.
@@ -937,6 +1016,7 @@ func buildV4Config(
 
 		mc := config.ModuleConfig{
 			Path:        modPath,
+			Paths:       modPaths,
 			DependsOn:   mn.Get("depends_on").StrSlice(),
 			ExtraInputs: dedupeSortedStrings(extraInputs),
 			TestCmd:     smokeCmd,
@@ -950,7 +1030,7 @@ func buildV4Config(
 			var assoc []string
 			for _, d := range factDocPaths {
 				for _, tp := range docTrackedFiles[d] {
-					if scope.PathMatchesPrefix(tp, modPath) {
+					if scope.MatchesAnyPrefix(tp, mc.EffectivePaths()) {
 						assoc = append(assoc, d)
 						break
 					}

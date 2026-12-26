@@ -2551,3 +2551,34 @@ modules:
 		}
 	})
 }
+
+func TestMultiPathFactDigestStabilityAndOneHopPropagation(t *testing.T) {
+	t.Parallel()
+
+	cfgOrderA := "trunk: v4\nsource_roots:\n  - pkg\ncontracts:\n  - pkg/b/api.go\nmodules:\n  core:\n    paths:\n      - pkg/b\n      - pkg/a\n  consumer:\n    path: pkg/consumer\n    depends_on:\n      - core\n"
+	cfgOrderB := "trunk: v4\nsource_roots:\n  - pkg\ncontracts:\n  - pkg/b/api.go\nmodules:\n  core:\n    paths:\n      - pkg/a\n      - pkg/b\n  consumer:\n    path: pkg/consumer\n    depends_on:\n      - core\n"
+	baseFiles := map[string]string{
+		"pkg/a/a.go":              "package a\nfunc A() int { return 1 }\n",
+		"pkg/b/api.go":            "package b\nfunc B() int { return 1 }\n",
+		"pkg/consumer/c.go":       "package consumer\nfunc C() int { return 1 }\n",
+		"docs/system/core.md":     "# Core\n",
+		"docs/system/consumer.md": "# Consumer\n",
+	}
+	nextFiles := mapsClone(baseFiles)
+	nextFiles["pkg/b/api.go"] = "package b\nfunc B() int { return 2 }\n"
+
+	repA, err := runMemAudit(t, newMemGitRunner(), cfgOrderA, cfgOrderA, baseFiles, nextFiles)
+	if err != nil || repA.EmptyScope {
+		t.Fatalf("multi-path audit A failed: err=%v rep=%+v", err, repA)
+	}
+	repB, err := runMemAudit(t, newMemGitRunner(), cfgOrderB, cfgOrderB, baseFiles, nextFiles)
+	if err != nil || repB.EmptyScope {
+		t.Fatalf("multi-path audit B failed: err=%v rep=%+v", err, repB)
+	}
+	if repA.FactDigest != repB.FactDigest {
+		t.Fatalf("reordering paths changed fact_digest: %s != %s", repA.FactDigest, repB.FactDigest)
+	}
+	if !slices.Contains(repA.PrimaryDocs, "docs/system/core.md") || !slices.Contains(repA.RelatedDocs, "docs/system/consumer.md") {
+		t.Fatalf("2nd path contract edit must map to core (primary) and 1-hop consumer (related): primary=%v related=%v", repA.PrimaryDocs, repA.RelatedDocs)
+	}
+}

@@ -575,7 +575,7 @@ func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig
 
 func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
 	for _, extra := range m.ExtraInputs {
-		covered := !scope.IsHardIsolated(extra, false) && extra != ".mdf/config.yaml" && scope.PathMatchesPrefix(extra, coverer.Path)
+		covered := !scope.IsHardIsolated(extra, false) && extra != ".mdf/config.yaml" && scope.MatchesAnyPrefix(extra, coverer.EffectivePaths())
 		if !covered {
 			for _, ce := range coverer.ExtraInputs {
 				if scope.ExtraInputMatches(extra, ce) {
@@ -585,6 +585,18 @@ func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
 			}
 		}
 		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func allPathsCoveredBy(paths, covererPaths []string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		if !scope.MatchesAnyPrefix(p, covererPaths) {
 			return false
 		}
 	}
@@ -642,7 +654,7 @@ func classifyTargetCoverage(
 				continue
 			}
 			_, inFwd := fwd[r][name]
-			if inFwd || scope.PathMatchesPrefix(mod.Path, cMod.Path) {
+			if inFwd || allPathsCoveredBy(mod.EffectivePaths(), cMod.EffectivePaths()) {
 				coverers = append(coverers, r)
 			}
 		}
@@ -692,7 +704,7 @@ func passiveContainerCoverers(
 		isExtra := scope.MatchesAnyExtraInput(d.Path, mod.ExtraInputs)
 		isContract := scope.MatchesAnyPrefix(d.Path, rc.candCfg.Contracts) ||
 			(rc.baseValid && scope.MatchesAnyPrefix(d.Path, rc.baseCfg.Contracts))
-		triggersMod := isExtra || (scope.PathMatchesPrefix(d.Path, mod.Path) && (isContract || !scope.IsHardIsolated(d.Path, false)))
+		triggersMod := isExtra || (scope.MatchesAnyPrefix(d.Path, mod.EffectivePaths()) && (isContract || !scope.IsHardIsolated(d.Path, false)))
 		if !triggersMod {
 			continue
 		}
@@ -729,14 +741,14 @@ func runnableCoversPath(
 	exclude string,
 ) bool {
 	rm := mods[r]
-	if scope.PathMatchesPrefix(dPath, rm.Path) || scope.MatchesAnyExtraInput(dPath, rm.ExtraInputs) {
+	if scope.MatchesAnyPrefix(dPath, rm.EffectivePaths()) || scope.MatchesAnyExtraInput(dPath, rm.ExtraInputs) {
 		return true
 	}
 	for dep := range fwd[r] {
 		if dep == exclude {
 			continue
 		}
-		if scope.PathMatchesPrefix(dPath, mods[dep].Path) {
+		if scope.MatchesAnyPrefix(dPath, mods[dep].EffectivePaths()) {
 			return true
 		}
 	}

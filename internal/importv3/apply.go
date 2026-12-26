@@ -20,6 +20,7 @@ import (
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/workitem"
 )
@@ -210,23 +211,21 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 		// In-memory check --full preview (zero disk/cache writes).
 		overlayFiles := collectBusinessOverlayFiles(an, an.V3CfgBytes, giBytes)
-		rep, checkErr := runInMemoryCheckFull(repo.Root, an.Probe.W, an.TargetCfg, overlayFiles, an.RemoveMdfEntryPy)
-		if !opts.Unpinned && strings.TrimSpace(opts.Version) != "" && len(an.UnknownThinEntries) > 0 {
-			for _, p := range an.UnknownThinEntries {
-				rep.Findings = append(rep.Findings, check.Finding{
-					Rule:    check.RuleThinEntryInvalid,
-					Path:    p,
-					Message: "unmanaged file under .agents/skills/mdf/ blocks pinned check --full (will not be deleted automatically)",
-				})
-			}
-		}
-		if checkErr == nil && len(rep.Findings) == 0 {
+		planPinned := !opts.Unpinned && strings.TrimSpace(opts.Version) != ""
+		outcome, checkErr := classifyMigrationFindings(repo.Root, an, an.TargetCfg, overlayFiles, planPinned, opts.WithCI, planPinned)
+		if checkErr != nil {
+			res.CheckFullReady = false
+			res.CheckFindings = outcome.AllFindings
+			res.Warnings = append(res.Warnings, fmt.Sprintf("in-memory check --full preview failed: %v", checkErr))
+		} else if len(outcome.AllFindings) == 0 {
 			res.CheckFullReady = true
 		} else {
 			res.CheckFullReady = false
-			res.CheckFindings = rep.Findings
-			if checkErr != nil && len(rep.Findings) == 0 {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("in-memory check --full preview failed: %v", checkErr))
+			res.CheckFindings = outcome.AllFindings
+			if len(outcome.Blocking) > 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("check --full preview found %d blocking finding(s) (%d total) that will block --apply", len(outcome.Blocking), len(outcome.AllFindings)))
+			} else if len(outcome.Preexisting) > 0 {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("check --full preview found %d verified preexisting historical finding(s); --apply can continue with check_full_ready=false, while standalone 'mdf check --full' remains strict", len(outcome.Preexisting)))
 			}
 		}
 		return res, nil
@@ -235,10 +234,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	// Step 2: Zero-write preflight gates (--apply only, strictly before any remote or disk write).
 	res.Mode = "apply"
 
-	existingCfg, err := config.LoadRepoConfig(repo.Root)
-	if err != nil {
-		return Result{}, err
-	}
+	existingCfg := an.ExistingCfg
 	thin, err := config.InspectThinEntry(repo.Root)
 	if err != nil {
 		return Result{}, err
@@ -357,7 +353,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		res.SlotDir = ensureRes.SlotDir
 	}
 
-	// In-memory overlay check --full preflight gate (catches dead links, unowned sources, and custom .agents/skills/mdf/* before any remote write!).
+	// In-memory overlay check --full preflight gate (catches migration-introduced issues, structural failures,
+	// and custom .agents/skills/mdf/* before any remote write; allows continuation only when every residual finding
+	// is proven to be unrelated preexisting historical debt via Pre vs Cand).
 	overlayFiles := collectBusinessOverlayFiles(an, targetCfgBytes, giBytes)
 	if !opts.Unpinned {
 		overlayFiles[".agents/skills/mdf/SKILL.md"] = verifiedAssets.SkillMD
@@ -368,8 +366,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			overlayFiles[".github/workflows/mdf-ci.yml"] = verifiedAssets.CIHeadlessYML
 		}
 	}
-	if _, checkErr := runInMemoryCheckFull(repo.Root, an.Probe.W, targetCfg, overlayFiles, an.RemoveMdfEntryPy); checkErr != nil {
-		return Result{}, checkErr
+	preflightOutcome, preflightErr := classifyMigrationFindings(repo.Root, an, targetCfg, overlayFiles, !opts.Unpinned, opts.WithCI, false)
+	if preflightErr != nil {
+		return Result{}, preflightErr
+	}
+	if len(preflightOutcome.Blocking) > 0 {
+		return Result{}, formatBlockingCheckError(preflightOutcome.Blocking, len(preflightOutcome.AllFindings))
 	}
 
 	// Step 3: Remote (repo_id, source_id) two-phase convergence (or local jots when Client == nil).
@@ -388,7 +390,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if !an.RemoveMdfEntryPy && allTargetFilesMatchDisk(repo.Root, overlayFiles) {
 		res.Noop = true
 		res.Applied = false
-		res.CheckFullReady = true
+		res.CheckFullReady = len(preflightOutcome.AllFindings) == 0
+		if len(preflightOutcome.AllFindings) > 0 {
+			res.CheckFindings = preflightOutcome.AllFindings
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%d verified preexisting historical check finding(s) remain (check_full_ready=false; standalone 'mdf check --full' remains strict)", len(preflightOutcome.AllFindings)))
+		}
 		return res, nil
 	}
 
@@ -521,10 +527,25 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	// Step 5: Real-disk post-write check --full verification; any failure triggers full outer rollback.
-	if err := verifyPostWriteOnDisk(repo, targetCfg.Trunk, gitRunner); err != nil {
-		rollback()
-		return Result{}, err
+	// Step 5: Real-disk post-write check --full verification; any failure beyond Step 2's
+	// verified preexisting set triggers full outer rollback.
+	diskRep, diskErr := verifyPostWriteOnDisk(repo, targetCfg.Trunk, gitRunner)
+	if diskErr != nil {
+		code, ok := errcode.CodeOf(diskErr)
+		if !ok || code != errcode.ErrCheckFailed {
+			rollback()
+			return Result{}, diskErr
+		}
+		var unexpected []check.Finding
+		for _, f := range diskRep.Findings {
+			if !preflightOutcome.AllowedExact[f] {
+				unexpected = append(unexpected, f)
+			}
+		}
+		if len(unexpected) > 0 {
+			rollback()
+			return Result{}, formatBlockingCheckError(unexpected, len(diskRep.Findings))
+		}
 	}
 
 	var written []string
@@ -536,7 +557,11 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	sort.Strings(written)
 	res.WrittenFiles = written
 	res.Applied = len(written) > 0 || len(res.RemovedFiles) > 0
-	res.CheckFullReady = true
+	res.CheckFullReady = len(diskRep.Findings) == 0
+	if len(diskRep.Findings) > 0 {
+		res.CheckFindings = diskRep.Findings
+		res.Warnings = append(res.Warnings, fmt.Sprintf("%d verified preexisting historical check finding(s) remain (check_full_ready=false; standalone 'mdf check --full' remains strict)", len(diskRep.Findings)))
+	}
 	return res, nil
 }
 
@@ -579,16 +604,104 @@ func collectBusinessOverlayFiles(an *v3Analysis, cfgBytes, giBytes []byte) map[s
 	return out
 }
 
-func runInMemoryCheckFull(
+type findingKey struct {
+	Rule    check.Rule
+	Path    string
+	Message string
+}
+
+type migrationCheckOutcome struct {
+	AllFindings  []check.Finding
+	Blocking     []check.Finding
+	Preexisting  []check.Finding
+	AllowedExact map[check.Finding]bool
+}
+
+func sortAndDedupeFindings(findings []check.Finding) []check.Finding {
+	if len(findings) == 0 {
+		return nil
+	}
+	out := append([]check.Finding(nil), findings...)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Rule != b.Rule {
+			return a.Rule < b.Rule
+		}
+		if a.Path != b.Path {
+			return a.Path < b.Path
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Message < b.Message
+	})
+	dedup := out[:0]
+	for _, f := range out {
+		if len(dedup) > 0 && dedup[len(dedup)-1] == f {
+			continue
+		}
+		dedup = append(dedup, f)
+	}
+	return dedup
+}
+
+func formatBlockingCheckError(blocking []check.Finding, total int) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d blocking check finding(s) (%d total)", len(blocking), total)
+	for _, f := range blocking {
+		fmt.Fprintf(&b, "\n[%s] %s:%d: %s", f.Rule, f.Path, f.Line, f.Message)
+	}
+	return errcode.New(errcode.ErrCheckFailed, b.String())
+}
+
+func buildPreBaselineConfig(an *v3Analysis, baseTree gitprobe.TreeView) config.RepoConfig {
+	if an.ExistingCfg.Present {
+		return an.ExistingCfg
+	}
+	// First-time unconfigured v3 repo: start from unpinned an.TargetCfg (preserving half-pin ERR_PIN_MISMATCH
+	// fail-closed protection), fix FactRoots to actual existing v3 standard roots, and omit synthetic mc.Docs.
+	preCfg := an.TargetCfg
+	baseDirs := buildDirSet(baseTree)
+	var preFactRoots []string
+	for _, r := range config.DefaultFactRoots {
+		if refExists(r, baseTree, baseDirs) {
+			preFactRoots = append(preFactRoots, r)
+		}
+	}
+	if e, ok := baseTree.Get("docs/README.md"); ok && factindex.IsRegularMode(e.Mode) {
+		preFactRoots = append(preFactRoots, "docs/README.md")
+	}
+	if len(preFactRoots) == 0 {
+		preFactRoots = append([]string(nil), config.DefaultFactRoots...)
+	}
+	preCfg.FactRoots = preFactRoots
+	if len(an.TargetCfg.Modules) > 0 {
+		mods := make(map[string]config.ModuleConfig, len(an.TargetCfg.Modules))
+		for name, mc := range an.TargetCfg.Modules {
+			mc.Docs = nil
+			mods[name] = mc
+		}
+		preCfg.Modules = mods
+	}
+	return preCfg
+}
+
+// classifyMigrationFindings runs Cand check.ModeFull first (short-circuiting on 0 findings),
+// and only when Cand has findings constructs and runs Pre to deterministically separate
+// proven unrelated preexisting historical findings from blocking migration/structural issues.
+func classifyMigrationFindings(
 	repoRoot string,
-	baseTree gitprobe.TreeView,
-	cfg config.RepoConfig,
+	an *v3Analysis,
+	targetCfg config.RepoConfig,
 	overlayFiles map[string][]byte,
-	removeEntryPy bool,
-) (check.Report, error) {
+	pinned bool,
+	withCI bool,
+	appendPlanUnknownThin bool,
+) (migrationCheckOutcome, error) {
+	baseTree := an.Probe.W
 	entries := baseTree.Entries()
-	if removeEntryPy {
-		delete(entries, ".agents/skills/mdf/mdf_entry.py")
+	for p := range an.RemovedSet {
+		delete(entries, p)
 	}
 	for p := range overlayFiles {
 		mode := "100644"
@@ -599,39 +712,160 @@ func runInMemoryCheckFull(
 	}
 	overlayTree := gitprobe.NewTreeView(entries)
 	diskReader := factindex.FSBlobReader(repoRoot, baseTree)
-	reader := func(p string) ([]byte, error) {
+	overlayReader := func(p string) ([]byte, error) {
 		if b, ok := overlayFiles[p]; ok {
 			return b, nil
 		}
 		return diskReader(p)
 	}
-	return check.Run(check.Input{
+
+	candRep, candErr := check.Run(check.Input{
 		Mode:       check.ModeFull,
-		Config:     cfg,
+		Config:     targetCfg,
 		TargetTree: overlayTree,
-		ReadBlob:   reader,
+		ReadBlob:   overlayReader,
 	})
+	if candErr != nil {
+		if code, ok := errcode.CodeOf(candErr); !ok || code != errcode.ErrCheckFailed {
+			return migrationCheckOutcome{}, candErr
+		}
+	}
+
+	findings := candRep.Findings
+	if appendPlanUnknownThin && len(an.UnknownThinEntries) > 0 {
+		for _, p := range an.UnknownThinEntries {
+			findings = append(findings, check.Finding{
+				Rule:    check.RuleThinEntryInvalid,
+				Path:    p,
+				Message: "unmanaged file under .agents/skills/mdf/ blocks pinned check --full (will not be deleted automatically)",
+			})
+		}
+		findings = sortAndDedupeFindings(findings)
+	}
+
+	if len(findings) == 0 {
+		return migrationCheckOutcome{}, nil
+	}
+
+	// Only construct and execute Pre when Cand has >=1 finding.
+	preCfg := buildPreBaselineConfig(an, baseTree)
+	preReader := func(p string) ([]byte, error) {
+		raw, rErr := diskReader(p)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if tracks := an.PreEvidenceTracks[p]; len(tracks) > 0 {
+			updated, _ := injectTracksFrontmatter(p, raw, tracks)
+			return updated, nil
+		}
+		return raw, nil
+	}
+	preIdx, idxErr := factindex.Build(preCfg, baseTree, preReader)
+	if idxErr != nil {
+		return migrationCheckOutcome{}, idxErr
+	}
+	preRep, preErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     preCfg,
+		TargetTree: baseTree,
+		ReadBlob:   preReader,
+	})
+	if preErr != nil {
+		if code, ok := errcode.CodeOf(preErr); !ok || code != errcode.ErrCheckFailed {
+			return migrationCheckOutcome{}, preErr
+		}
+	}
+
+	preCount := make(map[findingKey]int, len(preRep.Findings))
+	for _, f := range preRep.Findings {
+		preCount[findingKey{Rule: f.Rule, Path: f.Path, Message: f.Message}]++
+	}
+	consumePre := func(k findingKey) bool {
+		if preCount[k] > 0 {
+			preCount[k]--
+			return true
+		}
+		return false
+	}
+
+	isMigrationOwned := func(p string) bool {
+		if _, ok := an.Fragments[p]; ok {
+			return true
+		}
+		if p == ".mdf/config.yaml" {
+			return true
+		}
+		if pinned && scope.IsManagedThinEntryPath(p) {
+			return true
+		}
+		if pinned && withCI && p == ".github/workflows/mdf-ci.yml" {
+			return true
+		}
+		return false
+	}
+	isOverlayChanged := func(p string) bool {
+		want, ok := overlayFiles[p]
+		if !ok {
+			return false
+		}
+		if _, existed := baseTree.Get(p); !existed {
+			return true
+		}
+		return !dist.FileMatchesBytes(filepath.Join(repoRoot, filepath.FromSlash(p)), want)
+	}
+
+	outcome := migrationCheckOutcome{
+		AllFindings:  findings,
+		AllowedExact: make(map[check.Finding]bool, len(findings)),
+	}
+	for _, f := range findings {
+		k := findingKey{Rule: f.Rule, Path: f.Path, Message: f.Message}
+		_, existedInBase := baseTree.Get(f.Path)
+		preexisting := false
+		switch f.Rule {
+		case check.RuleThinEntryInvalid, check.RuleConfigRefMissing, check.RuleUndocumentedModule, check.RuleUnownedSource:
+			preexisting = false
+		case check.RuleChangelogFormat, check.RuleTracksEmpty:
+			preexisting = !isMigrationOwned(f.Path) && !isOverlayChanged(f.Path) && consumePre(k)
+		case check.RuleDeadLink:
+			preexisting = existedInBase && !isMigrationOwned(f.Path) && consumePre(k)
+		case check.RuleOrphanFactDoc:
+			inStdFactDir := strings.HasPrefix(f.Path, "docs/system/") || strings.HasPrefix(f.Path, "docs/user-guide/")
+			preexisting = existedInBase &&
+				inStdFactDir &&
+				!an.DocLostRemovedEvidence[f.Path] &&
+				len(preIdx.InboundDocs[f.Path]) == 0 &&
+				len(preIdx.DocExactSources[f.Path]) == 0 &&
+				consumePre(k)
+		}
+		if preexisting {
+			outcome.Preexisting = append(outcome.Preexisting, f)
+			outcome.AllowedExact[f] = true
+		} else {
+			outcome.Blocking = append(outcome.Blocking, f)
+		}
+	}
+	return outcome, nil
 }
 
-func verifyPostWriteOnDisk(repo gitprobe.RepoInfo, trunk string, gitRunner gitprobe.GitRunner) error {
+func verifyPostWriteOnDisk(repo gitprobe.RepoInfo, trunk string, gitRunner gitprobe.GitRunner) (check.Report, error) {
 	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
 	if err != nil {
-		return err
+		return check.Report{}, err
 	}
 	probe, err := gitprobe.Probe(repo, gitprobe.Options{
 		TargetRef: trunk,
 		Runner:    gitRunner,
 	})
 	if err != nil {
-		return err
+		return check.Report{}, err
 	}
-	_, err = check.Run(check.Input{
+	return check.Run(check.Input{
 		Mode:       check.ModeFull,
 		Config:     eff.Repo,
 		TargetTree: probe.W,
 		ReadBlob:   factindex.FSBlobReader(repo.Root, probe.W),
 	})
-	return err
 }
 
 // --- Step 3: Two-phase (repo_id, source_id) work item convergence ---

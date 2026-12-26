@@ -620,7 +620,7 @@ func computeAffectedModules(
 		isBehavioralOrContract := scope.MatchesAnyPrefix(p, cfg.Contracts) ||
 			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFileForConfig(p, cfg) && !strings.HasSuffix(p, ".md"))
 		for name, mc := range cfg.Modules {
-			if (isBehavioralOrContract && scope.PathMatchesPrefix(p, mc.Path)) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
+			if (isBehavioralOrContract && scope.MatchesAnyPrefix(p, mc.EffectivePaths())) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
 				affected[name] = struct{}{}
 				continue
 			}
@@ -668,7 +668,7 @@ func configOwnershipChanged(cur config.RepoConfig, base *config.RepoConfig) bool
 	}
 	for name, cm := range cur.Modules {
 		bm, ok := base.Modules[name]
-		if !ok || cm.Path != bm.Path {
+		if !ok || !reflect.DeepEqual(cm.EffectivePaths(), bm.EffectivePaths()) {
 			return true
 		}
 	}
@@ -711,12 +711,14 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 
 	for _, name := range modNames {
 		mc := cfg.Modules[name]
-		if !refExistsInTree(mc.Path, tree, dirSet) {
-			findings = append(findings, Finding{
-				Rule:    RuleConfigRefMissing,
-				Path:    ".mdf/config.yaml",
-				Message: fmt.Sprintf("module %q path %q does not match any file or directory", name, mc.Path),
-			})
+		for _, mp := range mc.EffectivePaths() {
+			if !refExistsInTree(mp, tree, dirSet) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("module %q path %q does not match any file or directory", name, mp),
+				})
+			}
 		}
 		for _, extra := range mc.ExtraInputs {
 			if !refExistsInTree(extra, tree, dirSet) {

@@ -729,3 +729,62 @@ func TestParseYAMLGeneralVsStrictBoundaries(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 	}
 }
+
+func TestParseModulesPathsCollapseAndMutualExclusion(t *testing.T) {
+	t.Parallel()
+
+	// Multi-path reorder, dedup, ancestor collapse, '-' < '/' guard, and single-path isomorphism.
+	cfgA, err := ParseRepoConfigBytes([]byte(`
+trunk: v4
+modules:
+  multi:
+    paths:
+      - src/b
+      - src/a/sub
+      - src/a-1
+      - src/a
+      - src/b
+  collapsed_single:
+    paths:
+      - pkg/one
+      - pkg/one/nested
+  root_collapse:
+    paths:
+      - src/x
+      - "."
+`))
+	if err != nil {
+		t.Fatalf("valid paths config failed: %v", err)
+	}
+	wantMulti := []string{"src/a", "src/a-1", "src/b"}
+	if len(cfgA.Modules["multi"].Paths) != 3 ||
+		cfgA.Modules["multi"].Paths[0] != wantMulti[0] ||
+		cfgA.Modules["multi"].Paths[1] != wantMulti[1] ||
+		cfgA.Modules["multi"].Paths[2] != wantMulti[2] ||
+		cfgA.Modules["multi"].Path != "src/a" {
+		t.Fatalf("multi paths=%v path=%q, want %v", cfgA.Modules["multi"].Paths, cfgA.Modules["multi"].Path, wantMulti)
+	}
+	if cfgA.Modules["collapsed_single"].Path != "pkg/one" || cfgA.Modules["collapsed_single"].Paths != nil {
+		t.Fatalf("single-collapsed module must be isomorphic to scalar path: %+v", cfgA.Modules["collapsed_single"])
+	}
+	if cfgA.Modules["root_collapse"].Path != "." || cfgA.Modules["root_collapse"].Paths != nil {
+		t.Fatalf("root-collapsed module must collapse to '.': %+v", cfgA.Modules["root_collapse"])
+	}
+	if got := (ModuleConfig{}).EffectivePaths(); got != nil {
+		t.Fatalf("empty ModuleConfig.EffectivePaths = %v, want nil", got)
+	}
+	if got := CollapseModulePaths(nil); got != nil {
+		t.Fatalf("CollapseModulePaths(nil) = %v, want nil", got)
+	}
+
+	// N-9(1): mutual exclusion, empty paths, missing both, escaping path -> ERR_CONFIG_INVALID.
+	for _, bad := range []string{
+		"trunk: v4\nmodules:\n  a:\n    path: src/a\n    paths:\n      - src/b\n",
+		"trunk: v4\nmodules:\n  a:\n    paths: []\n",
+		"trunk: v4\nmodules:\n  a:\n    test_cmd: \"true\"\n",
+		"trunk: v4\nmodules:\n  a:\n    paths:\n      - ../escape\n",
+	} {
+		_, err := ParseRepoConfigBytes([]byte(bad))
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+}

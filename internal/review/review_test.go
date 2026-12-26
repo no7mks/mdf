@@ -1563,3 +1563,17 @@ func TestIncrementalClassificationPartialWithdrawal(t *testing.T) {
 		t.Fatalf("narrow slice without withdrawal must stay unchanged: changed=%+v ref=%+v unchanged=%d", clsNarrow.Changed, clsNarrow.Reference, clsNarrow.UnchangedCount)
 	}
 }
+
+func TestPrimaryModuleForPathMultiPathDeepestPrefix(t *testing.T) {
+	t.Parallel()
+	mods := map[string]config.ModuleConfig{
+		"broad": {Path: "pkg", Paths: []string{"pkg", "zzz/very/long/unrelated/path"}},
+		"sub":   {Path: "a", Paths: []string{"a", "pkg/sub/deep"}},
+	}
+	if got := primaryModuleForPath("pkg/sub/deep/file.go", mods); got != "sub" {
+		t.Fatalf("expected deepest matching prefix 'sub', got %q", got)
+	}
+	if got := primaryModuleForPath("pkg/other.go", mods); got != "broad" {
+		t.Fatalf("expected 'broad', got %q", got)
+	}
+}

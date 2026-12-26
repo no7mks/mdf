@@ -806,3 +806,40 @@ func buildInMemoryScaleFixture(numModules, filesPerModule, numDocs int) (config.
 
 	return cfg, gitprobe.NewTreeView(entries), blobs
 }
+
+func TestMultiPathOwnershipAndPercentEncodedAnchors(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src", "pkg"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "pkg/ext", Paths: []string{"pkg/ext", "src/core"}},
+		},
+	}
+	tree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"src/core/app.ts":    {Mode: "100644", OID: "1"},
+		"pkg/ext/helper.ts":  {Mode: "100644", OID: "2"},
+		"pkg/wild/orphan.ts": {Mode: "100644", OID: "3"},
+		"docs/system/app.md": {Mode: "100644", OID: "4"},
+	})
+	idx := factindex.BuildTreeOnly(cfg, tree)
+	if idx.SourceModule["src/core/app.ts"] != "app" || idx.SourceModule["pkg/ext/helper.ts"] != "app" {
+		t.Fatalf("multi-path ownership failed: %+v", idx.SourceModule)
+	}
+	if len(idx.UnownedSources) != 1 || idx.UnownedSources[0] != "pkg/wild/orphan.ts" {
+		t.Fatalf("unowned sources = %v, want [pkg/wild/orphan.ts]", idx.UnownedSources)
+	}
+
+	// Percent-encoded UTF-8 local & cross-file anchors decode symmetrically; invalid %ZZ preserved.
+	doc := factindex.ParseMarkdown("docs/a.md", []byte("# 11 接口\n\n[local](#11-%E6%8E%A5%E5%8F%A3) [bad](#11-%ZZ) [cross](b.md#11-%E6%8E%A5%E5%8F%A3)\n"))
+	if _, ok := doc.Anchors[doc.Links[0].Anchor]; !ok || doc.Links[0].Anchor != "11-接口" {
+		t.Fatalf("local percent-encoded anchor failed: %+v anchors=%+v", doc.Links[0], doc.Anchors)
+	}
+	if _, ok := doc.Anchors[doc.Links[1].Anchor]; ok || doc.Links[1].Anchor != "11-%ZZ" {
+		t.Fatalf("invalid percent escape must not match: %+v", doc.Links[1])
+	}
+	if doc.Links[2].Anchor != "11-接口" || doc.Links[2].TargetPath != "docs/b.md" {
+		t.Fatalf("cross-file percent-encoded anchor failed: %+v", doc.Links[2])
+	}
+}

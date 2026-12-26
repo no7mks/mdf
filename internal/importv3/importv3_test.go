@@ -538,7 +538,7 @@ func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
 		t.Fatalf("expected >=2 precision_widened items (overview region/keys + stale all-missing), got %+v", planRes.PrecisionWidened)
 	}
 	unmappedJoined := strings.Join(planRes.UnmappedItems, "\n")
-	for _, want := range []string{"manifest.hooks", "manifest.fast_lane", "size_limits", "ignore", "named", "release.command", "branches", "sourceset extra entry", "generated.generator", "legacy.yml"} {
+	for _, want := range []string{"manifest.hooks", "manifest.fast_lane", "size_limits", "ignore", "named", "release.command", "branches", "generated.generator", "legacy.yml"} {
 		if !strings.Contains(unmappedJoined, want) {
 			t.Errorf("unmapped_items missing %q:\n%s", want, unmappedJoined)
 		}
@@ -1231,9 +1231,10 @@ func TestGitN7PreflightDeadLinkAndOuterSnapshotRollbackWithRecovery(t *testing.T
 	relURL, sum := startMockReleaseServer(t, bin)
 	cacheRoot := filepath.Join(t.TempDir(), "cache")
 
-	// N-7a: Dead link in docs/system/overview.md -> ERR_CHECK_FAILED before remote create & zero repo writes.
+	// N-7a: Migration-introduced dead link (pointing to removed mdf_entry.py) in docs/system/overview.md
+	// -> ERR_CHECK_FAILED before remote create & zero repo writes.
 	origOverview := readFileStr(t, repo, "docs/system/overview.md")
-	writeFile(t, repo, "docs/system/overview.md", origOverview+"\nBroken: [missing](does-not-exist.md)\n")
+	writeFile(t, repo, "docs/system/overview.md", origOverview+"\nBroken: [legacy](../../.agents/skills/mdf/mdf_entry.py)\n")
 	snapDead := testutil.SnapshotDir(t, repo)
 	mock := newMockWorkItemClient()
 	_, err := Run(context.Background(), Options{
@@ -1573,10 +1574,13 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 
 func TestUnitAndGitEdgeCasesCoverage(t *testing.T) {
 	t.Parallel()
-	// validateAndStripGlob & longestCommonDirPrefix edge cases.
+	// validateAndStripGlob & resolveSourcesetPrefixes edge cases.
 	for _, bad := range []string{"", "a\\b", "/abs/path", "C:/win/path", "a/../b"} {
 		if _, _, err := validateAndStripGlob(bad); err == nil {
 			t.Fatalf("validateAndStripGlob(%q) unexpectedly succeeded", bad)
+		}
+		if _, _, err := resolveSourcesetPrefixes(bad, gitprobe.NewTreeView(nil), nil); err == nil {
+			t.Fatalf("resolveSourcesetPrefixes(%q) unexpectedly succeeded", bad)
 		}
 	}
 	if p, mid, err := validateAndStripGlob("pkg/*"); err != nil || p != "pkg" || mid {
@@ -1588,17 +1592,17 @@ func TestUnitAndGitEdgeCasesCoverage(t *testing.T) {
 	if p, mid, err := validateAndStripGlob("*.go"); err != nil || p != "." || !mid {
 		t.Fatalf("*.go -> (%q, %v, %v)", p, mid, err)
 	}
-	if got := longestCommonDirPrefix(nil); got != "." {
-		t.Fatalf("lcp(nil) = %q", got)
+	srcTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"packages/p1/lib/a.ts": {Mode: "100644", OID: "1"},
+		"packages/p2/lib/b.ts": {Mode: "100644", OID: "2"},
+		"src/[id]/page.ts":     {Mode: "100644", OID: "3"},
+	})
+	srcDirs := buildDirSet(srcTree)
+	if got, mid, err := resolveSourcesetPrefixes("packages/*/lib/**", srcTree, srcDirs); err != nil || !mid || len(got) != 2 || got[0] != "packages/p1/lib" || got[1] != "packages/p2/lib" {
+		t.Fatalf("mid-glob expansion = (%v, %v, %v)", got, mid, err)
 	}
-	if got := longestCommonDirPrefix([]string{".", "a"}); got != "." {
-		t.Fatalf("lcp(., a) = %q", got)
-	}
-	if got := longestCommonDirPrefix([]string{"src/a", "lib/b"}); got != "." {
-		t.Fatalf("lcp(src/a, lib/b) = %q", got)
-	}
-	if got := longestCommonDirPrefix([]string{"a/b/c", "."}); got != "." {
-		t.Fatalf("lcp(a/b/c, .) = %q", got)
+	if got, mid, err := resolveSourcesetPrefixes("src/[id]/**", srcTree, srcDirs); err != nil || mid || len(got) != 1 || got[0] != "src/[id]" {
+		t.Fatalf("literal bracket dir = (%v, %v, %v)", got, mid, err)
 	}
 
 	// YAML edge cases: empty, flow empty map/list, nested seq item without inline text, unclosed flow map, bad flow map entry.
@@ -1701,5 +1705,354 @@ modules:
 	})
 	if err != nil || !res2.Noop || res2.Applied {
 		t.Fatalf("pinned --with-ci 2nd run must be noop: res=%+v err=%v", res2, err)
+	}
+}
+
+func TestGitP5MultiPathNoLCPAndR2R3PercentAnchors(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "pkg/sub/a/a.go", "package a\n")
+	writeFile(t, repo, "pkg/sub/a/inner/in.go", "package inner\n")
+	writeFile(t, repo, "pkg/sub/a/shard-0.go", "package a\n")
+	writeFile(t, repo, "pkg/sub/b/b.go", "package b\n")
+	writeFile(t, repo, "src/core/routes/[id].ts", "export const id = 1;\n")
+	writeFile(t, repo, "src/core/routes/[...slug].ts", "export const slug = 1;\n")
+	writeFile(t, repo, "src/core/routes/[[optional]].ts", "export const opt = 1;\n")
+	writeFile(t, repo, "src/core/routes/i.ts", "export const i = 1;\n")
+	writeFile(t, repo, "src/core/routes/d.ts", "export const d = 1;\n")
+	writeFile(t, repo, "src/core/routes/o.ts", "export const o = 1;\n")
+	writeFile(t, repo, "src/a-1/x.ts", "export const x = 1;\n")
+	writeFile(t, repo, "packages/p1/lib/l.ts", "export const l = 1;\n")
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# legacy v3\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+workflow: {model: github-flow, trunk: main}
+closeout: {mode: pr, provider: github}
+implementation_roots:
+  - "pkg/**"
+  - "src/**"
+  - "packages/**"
+`)
+	writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  sub:
+    sourceset:
+      - "pkg/sub/b/**"
+      - "pkg/sub/a/**"
+      - "pkg/sub/a/inner/**"
+    smoke:
+      command: "true"
+  app:
+    sourceset:
+      - "src/core/**"
+      - "src/a-1/**"
+      - "packages/*/lib/**"
+    smoke:
+      command: "true"
+`)
+	writeFile(t, repo, "docs/system/sub.md", "---\ntracks:\n  - \"pkg/sub/a/shard-[0-9].go\"\n---\n# 11 接口\n\nSee [local](#11-%E6%8E%A5%E5%8F%A3) and [app](app.md#11-%E6%8E%A5%E5%8F%A3).\n")
+	writeFile(t, repo, "docs/system/app.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/routes/[id].ts\"\n  - path: \"src/core/routes/[...slug].ts\"\n  - path: \"src/core/routes/[[optional]].ts\"\n  - path: \".agents/skills/mdf/mdf_entry.py\"\n---\n\n# 11 接口\n\nSee [sub](sub.md#11-%E6%8E%A5%E5%8F%A3).\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed P-5 repo")
+
+	res1, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+	if err != nil || !res1.Applied || !res1.CheckFullReady || len(res1.CheckFindings) != 0 {
+		t.Fatalf("P-5 apply failed: err=%v res=%+v", err, res1)
+	}
+	cfg, err := config.LoadRepoConfig(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// sub MUST keep exact [pkg/sub/a, pkg/sub/b] and NEVER collapse to pkg/sub.
+	wantSub := []string{"pkg/sub/a", "pkg/sub/b"}
+	if len(cfg.Modules["sub"].Paths) != 2 || cfg.Modules["sub"].Paths[0] != wantSub[0] || cfg.Modules["sub"].Paths[1] != wantSub[1] {
+		t.Fatalf("sub paths = %v, want %v", cfg.Modules["sub"].Paths, wantSub)
+	}
+	wantApp := []string{"packages/p1/lib", "src/a-1", "src/core"}
+	if len(cfg.Modules["app"].Paths) != 3 || cfg.Modules["app"].Paths[0] != wantApp[0] || cfg.Modules["app"].Paths[1] != wantApp[1] || cfg.Modules["app"].Paths[2] != wantApp[2] {
+		t.Fatalf("app paths = %v, want %v", cfg.Modules["app"].Paths, wantApp)
+	}
+	appDoc := readFileStr(t, repo, "docs/system/app.md")
+	if strings.Contains(appDoc, `tracks:`+"\n"+"  - \".agents/skills/mdf/mdf_entry.py\"") {
+		t.Fatalf("R2 failed: removed mdf_entry.py leaked into tracks:\n%s", appDoc)
+	}
+	for _, wantEsc := range []string{`src/core/routes/[[]id].ts`, `src/core/routes/[[]...slug].ts`, `src/core/routes/[[][[]optional]].ts`} {
+		if !strings.Contains(appDoc, wantEsc) {
+			t.Fatalf("R3 failed: missing escaped track %q in:\n%s", wantEsc, appDoc)
+		}
+	}
+	res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+	if err != nil || !res2.Noop || res2.Applied || !res2.CheckFullReady || len(res2.WrittenFiles) != 0 {
+		t.Fatalf("P-5 rerun must be clean noop: err=%v res=%+v", err, res2)
+	}
+	// Standalone check --full passes cleanly.
+	rInfo, _ := gitprobe.DiscoverRepo(repo)
+	if rep, err := verifyPostWriteOnDisk(rInfo, "main", gitprobe.ExecGitRunner{}); err != nil || len(rep.Findings) != 0 {
+		t.Fatalf("P-5 standalone check --full failed: err=%v findings=%+v", err, rep.Findings)
+	}
+}
+
+func seedHistoricalDebtRepo(t *testing.T) string {
+	t.Helper()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/app.go", "package src\nfunc Run() {}\n")
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\ncloseout: {mode: pr, provider: github}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n    smoke:\n      command: \"true\"\n")
+	// 1) Fact doc whose frontmatter will grow (shifting line numbers down) with preexisting #jot-0001 dead link.
+	writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: \"Overview\"\nevidence:\n  - path: \"src/app.go\"\n---\n# Overview\n\nLegacy note: [jot](#jot-0001).\n")
+	// 2) AGENTS.md with tall legacy managed block (replacing shrinks lines, shifting outside dead link UP).
+	writeFile(t, repo, "AGENTS.md", "# Header\n\n<!-- MDF:BEGIN -->\nline1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n<!-- MDF:END -->\n\nOutside link: [old](missing-outside.md).\n")
+	// 3) Historical invalid archived JSON.
+	writeFile(t, repo, "changes/1.0.0/bad.json", "{not valid json\n")
+	// 4) Historical CHANGELOG.md with empty published section.
+	writeFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.0.0] - 2026-01-01\n")
+	// 5) Historical orphan fact doc with zero evidence & zero inbound links.
+	writeFile(t, repo, "docs/system/app/old-orphan.md", "# Old Orphan\n\nNo code tracks and no inbound links.\n")
+	// Active PRP to prove remote convergence completes.
+	writeFile(t, repo, "docs/proposals/prp-h1.md", "---\nid: prp-h1\ntype: proposal\nstatus: ready\n---\n# Active History Repo PRP\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed historical debt repo")
+	return repo
+}
+
+func TestGitP6HistoricalDebtContinuationAndHalfPinProtection(t *testing.T) {
+	t.Parallel()
+	bin := getSharedTestMdfBin(t)
+	relURL, sum := startMockReleaseServer(t, bin)
+
+	// Subcase A: --unpinned preview, apply, rerun noop, strict standalone check --full, and recovery after fixing debt.
+	repoA := seedHistoricalDebtRepo(t)
+	origBadJSON := readFileStr(t, repoA, "changes/1.0.0/bad.json")
+	origChangelog := readFileStr(t, repoA, "CHANGELOG.md")
+	snapPlan := testutil.SnapshotDir(t, repoA)
+	mockA := newMockWorkItemClient()
+
+	planRes, err := Run(context.Background(), Options{RepoRoot: repoA, Plan: true, Unpinned: true, RepoSlug: "synth/p6a", Client: mockA})
+	if err != nil || planRes.CheckFullReady || len(planRes.CheckFindings) != 5 || mockA.createCalls != 0 {
+		t.Fatalf("P-6 plan unexpected: err=%v ready=%v findings=%+v creates=%d", err, planRes.CheckFullReady, planRes.CheckFindings, mockA.createCalls)
+	}
+	testutil.AssertRepoUnchanged(t, repoA, snapPlan)
+
+	res1, err := Run(context.Background(), Options{RepoRoot: repoA, Apply: true, Unpinned: true, RepoSlug: "synth/p6a", Client: mockA})
+	if err != nil || !res1.Applied || res1.CheckFullReady || len(res1.CheckFindings) != 5 || res1.WorkItems.Created != 1 {
+		t.Fatalf("P-6 unpinned apply failed: err=%v res=%+v", err, res1)
+	}
+	res2, err := Run(context.Background(), Options{RepoRoot: repoA, Apply: true, Unpinned: true, RepoSlug: "synth/p6a", Client: mockA})
+	if err != nil || !res2.Noop || res2.Applied || res2.CheckFullReady || len(res2.CheckFindings) != 5 || res2.WorkItems.Created != 0 || res2.WorkItems.Updated != 0 {
+		t.Fatalf("P-6 unpinned rerun unexpected: err=%v res=%+v", err, res2)
+	}
+	// Historical files untouched.
+	if readFileStr(t, repoA, "changes/1.0.0/bad.json") != origBadJSON || readFileStr(t, repoA, "CHANGELOG.md") != origChangelog {
+		t.Fatalf("P-6 must never rewrite historical files")
+	}
+	// Standalone check --full MUST remain strict and fail with all 5 findings!
+	rInfoA, _ := gitprobe.DiscoverRepo(repoA)
+	diskRep, diskErr := verifyPostWriteOnDisk(rInfoA, "main", gitprobe.ExecGitRunner{})
+	testutil.AssertErrCode(t, diskErr, errcode.ErrCheckFailed)
+	if len(diskRep.Findings) != 5 {
+		t.Fatalf("standalone check --full findings = %d, want 5: %+v", len(diskRep.Findings), diskRep.Findings)
+	}
+
+	// Subcase B: First-time pinned apply on independent repo + half-pin boot.sh negative with same-site recovery.
+	repoB := seedHistoricalDebtRepo(t)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+	mockB := newMockWorkItemClient()
+
+	// Half-pin negative: stray boot.sh without config pin -> ERR_PIN_MISMATCH, 0 repo writes, 0 remote creates.
+	writeFile(t, repoB, ".agents/skills/mdf/boot.sh", "#!/bin/sh\n")
+	snapHalf := testutil.SnapshotDir(t, repoB)
+	_, err = Run(context.Background(), Options{
+		RepoRoot: repoB, Apply: true, Version: "v4.0.0", ChecksumsSHA256: sum,
+		ReleaseBaseURL: relURL, CacheRoot: cacheRoot, RepoSlug: "synth/p6b", Client: mockB,
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+	testutil.AssertRepoUnchanged(t, repoB, snapHalf)
+	if mockB.createCalls != 0 {
+		t.Fatalf("half-pin failure must perform 0 remote creates, got %d", mockB.createCalls)
+	}
+	if err := os.Remove(filepath.Join(repoB, ".agents", "skills", "mdf", "boot.sh")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-site recovery: first-time pinned apply succeeds (Pre uses unpinned an.TargetCfg, no false ERR_PIN_MISMATCH!).
+	pinRes1, err := Run(context.Background(), Options{
+		RepoRoot: repoB, Apply: true, Version: "v4.0.0", ChecksumsSHA256: sum,
+		ReleaseBaseURL: relURL, CacheRoot: cacheRoot, RepoSlug: "synth/p6b", Client: mockB,
+	})
+	if err != nil || !pinRes1.Applied || pinRes1.CheckFullReady || len(pinRes1.CheckFindings) != 5 || pinRes1.WorkItems.Created != 1 {
+		t.Fatalf("P-6 first-time pinned apply failed: err=%v res=%+v", err, pinRes1)
+	}
+	pinRes2, err := Run(context.Background(), Options{
+		RepoRoot: repoB, Apply: true, Version: "v4.0.0", ChecksumsSHA256: sum,
+		ReleaseBaseURL: relURL, CacheRoot: cacheRoot, RepoSlug: "synth/p6b", Client: mockB,
+	})
+	if err != nil || !pinRes2.Noop || pinRes2.Applied || pinRes2.CheckFullReady || len(pinRes2.CheckFindings) != 5 {
+		t.Fatalf("P-6 pinned rerun unexpected: err=%v res=%+v", err, pinRes2)
+	}
+}
+
+func TestGitN10N12N13N14MigrationBlockersAndPreservation(t *testing.T) {
+	t.Parallel()
+
+	// N-10(1): wild file outside sourceset & future sibling under same parent -> ERR_CHECK_FAILED (unowned_source).
+	repo10 := testutil.InitTempGitRepo(t)
+	runGit(t, repo10, "branch", "-M", "main")
+	writeFile(t, repo10, "src/a/a.ts", "export const a = 1;\n")
+	writeFile(t, repo10, "src/b/b.ts", "export const b = 1;\n")
+	writeFile(t, repo10, "src/c/new.ts", "export const c = 1;\n")
+	writeFile(t, repo10, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo10, ".mdf/modules.yaml", "modules:\n  sub:\n    sourceset:\n      - \"src/a/**\"\n      - \"src/b/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo10, "docs/system/sub.md", "# Sub\n")
+	runGit(t, repo10, "add", ".")
+	runGit(t, repo10, "commit", "-m", "chore: seed N-10")
+	snap10 := testutil.SnapshotDir(t, repo10)
+	mock10 := newMockWorkItemClient()
+	_, err := Run(context.Background(), Options{RepoRoot: repo10, Apply: true, Unpinned: true, RepoSlug: "synth/n10", Client: mock10})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo10, snap10)
+	if mock10.createCalls != 0 {
+		t.Fatalf("N-10 must block before remote create")
+	}
+	writeFile(t, repo10, ".mdf/modules.yaml", "modules:\n  sub:\n    sourceset:\n      - \"src/a/**\"\n      - \"src/b/**\"\n      - \"src/c/**\"\n    smoke:\n      command: \"true\"\n")
+	if resOK, err := Run(context.Background(), Options{RepoRoot: repo10, Apply: true, Unpinned: true, RepoSlug: "synth/n10", Client: mock10}); err != nil || !resOK.Applied || !resOK.CheckFullReady {
+		t.Fatalf("N-10 recovery failed: err=%v res=%+v", err, resOK)
+	}
+
+	// N-12: Untouched docs/guide.md linking to removed mdf_entry.py & untouched docs/ops.md tracking .agents/skills/mdf/*
+	// alongside allowed historical bad.json -> blocked at Step 2; fixing those two lets apply proceed with bad.json disclosed.
+	repo12 := testutil.InitTempGitRepo(t)
+	runGit(t, repo12, "branch", "-M", "main")
+	writeFile(t, repo12, "src/app.go", "package src\n")
+	writeFile(t, repo12, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo12, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo12, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo12, "changes/1.0.0/bad.json", "{bad\n")
+	writeFile(t, repo12, "docs/system/app.md", "# App\n")
+	writeFile(t, repo12, "docs/guide.md", "# Guide\n\nSee [entry](../.agents/skills/mdf/mdf_entry.py).\n")
+	writeFile(t, repo12, "docs/system/ops.md", "---\ntracks:\n  - \".agents/skills/mdf/*\"\n---\n# Ops\n")
+	runGit(t, repo12, "add", ".")
+	runGit(t, repo12, "commit", "-m", "chore: seed N-12")
+	snap12 := testutil.SnapshotDir(t, repo12)
+	mock12 := newMockWorkItemClient()
+	_, err = Run(context.Background(), Options{RepoRoot: repo12, Apply: true, Unpinned: true, RepoSlug: "synth/n12", Client: mock12})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo12, snap12)
+	writeFile(t, repo12, "docs/guide.md", "# Guide\n\nClean.\n")
+	writeFile(t, repo12, "docs/system/ops.md", "---\ntracks:\n  - \"src/app.go\"\n---\n# Ops\n")
+	res12, err := Run(context.Background(), Options{RepoRoot: repo12, Apply: true, Unpinned: true, RepoSlug: "synth/n12", Client: mock12})
+	if err != nil || !res12.Applied || res12.CheckFullReady || len(res12.CheckFindings) != 1 || res12.CheckFindings[0].Rule != check.RuleChangelogFormat {
+		t.Fatalf("N-12 recovery unexpected: err=%v res=%+v", err, res12)
+	}
+
+	// N-13: Frontmatter-modified fact doc containing BOTH preexisting #jot-0001 AND new mdf_entry.py link
+	// -> blocks precisely on mdf_entry.py; removing only mdf_entry.py link lets apply succeed with check_full_ready=false.
+	repo13 := testutil.InitTempGitRepo(t)
+	runGit(t, repo13, "branch", "-M", "main")
+	writeFile(t, repo13, "src/app.go", "package src\n")
+	writeFile(t, repo13, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo13, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo13, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo13, "docs/system/app/overview.md", "---\ntitle: \"Ov\"\nevidence:\n  - path: \"src/app.go\"\n---\n# Ov\n\nOld [jot](#jot-0001) and [legacy](../../../.agents/skills/mdf/mdf_entry.py).\n")
+	runGit(t, repo13, "add", ".")
+	runGit(t, repo13, "commit", "-m", "chore: seed N-13")
+	snap13 := testutil.SnapshotDir(t, repo13)
+	mock13 := newMockWorkItemClient()
+	_, err = Run(context.Background(), Options{RepoRoot: repo13, Apply: true, Unpinned: true, RepoSlug: "synth/n13", Client: mock13})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo13, snap13)
+	writeFile(t, repo13, "docs/system/app/overview.md", "---\ntitle: \"Ov\"\nevidence:\n  - path: \"src/app.go\"\n---\n# Ov\n\nOld [jot](#jot-0001).\n")
+	res13, err := Run(context.Background(), Options{RepoRoot: repo13, Apply: true, Unpinned: true, RepoSlug: "synth/n13", Client: mock13})
+	if err != nil || !res13.Applied || res13.CheckFullReady || len(res13.CheckFindings) != 1 || res13.CheckFindings[0].Rule != check.RuleDeadLink {
+		t.Fatalf("N-13 recovery unexpected: err=%v res=%+v", err, res13)
+	}
+
+	// N-14(1): In-process classifier blocks dropped disposable_ignored (Pre=existingCfg vs Cand),
+	// paired with --force --apply preserving both disposable_ignored and 6A feishu_space_uri + 2nd-run noop.
+	repo14 := testutil.InitTempGitRepo(t)
+	runGit(t, repo14, "branch", "-M", "main")
+	writeFile(t, repo14, "src/app.go", "package src\n")
+	writeFile(t, repo14, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo14, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo14, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo14, ".mdf/config.yaml", "trunk: main\nmerge_mode: local\nfeishu_space_uri: https://demo.feishu.cn/wiki/space1\nsource_roots:\n  - src\ndisposable_ignored:\n  - docs/legacy\nmodules:\n  app:\n    path: src\n")
+	writeFile(t, repo14, "docs/system/app.md", "# App\n")
+	writeFile(t, repo14, "docs/legacy/old.md", "# Legacy\n\n[broken](missing.md)\n")
+	runGit(t, repo14, "add", ".")
+	runGit(t, repo14, "commit", "-m", "chore: seed N-14(1)")
+
+	rInfo14, _ := gitprobe.DiscoverRepo(repo14)
+	an14, err := analyzeV3Repo(rInfo14, Options{RepoRoot: repo14, Apply: true, Unpinned: true, Force: true}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	droppedCfg := an14.TargetCfg
+	droppedCfg.DisposableIgnored = nil
+	droppedBytes, err := renderV4Config(droppedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovDropped := collectBusinessOverlayFiles(an14, droppedBytes, dist.EnsureManagedGitignore(nil))
+	outDropped, err := classifyMigrationFindings(repo14, an14, droppedCfg, ovDropped, false, false, false)
+	if err != nil || len(outDropped.Blocking) == 0 {
+		t.Fatalf("N-14(1) dropping disposable_ignored must be classified blocking: err=%v out=%+v", err, outDropped)
+	}
+	testutil.AssertErrCode(t, formatBlockingCheckError(outDropped.Blocking, len(outDropped.AllFindings)), errcode.ErrCheckFailed)
+
+	// Paired --force --apply preserves disposable_ignored + feishu_space_uri cleanly and 2nd run is noop.
+	res14a, err := Run(context.Background(), Options{RepoRoot: repo14, Apply: true, Unpinned: true, Force: true})
+	if err != nil || !res14a.Applied || !res14a.CheckFullReady {
+		t.Fatalf("N-14(1) paired --force --apply failed: err=%v res=%+v", err, res14a)
+	}
+	loaded14, err := config.LoadRepoConfig(repo14)
+	if err != nil || loaded14.FeishuSpaceURI != "https://demo.feishu.cn/wiki/space1" || len(loaded14.DisposableIgnored) != 1 || loaded14.DisposableIgnored[0] != "docs/legacy" {
+		t.Fatalf("N-14(1) failed to preserve feishu_space_uri / disposable_ignored: %+v err=%v", loaded14, err)
+	}
+	res14b, err := Run(context.Background(), Options{RepoRoot: repo14, Apply: true, Unpinned: true, Force: true})
+	if err != nil || !res14b.Noop || res14b.Applied || !res14b.CheckFullReady {
+		t.Fatalf("N-14(1) rerun must be noop: err=%v res=%+v", err, res14b)
+	}
+
+	// N-14(2): Leaf fact doc whose only evidence is removed mdf_entry.py -> orphan_fact_doc blocked; adding inbound link recovers.
+	repo14b := testutil.InitTempGitRepo(t)
+	runGit(t, repo14b, "branch", "-M", "main")
+	writeFile(t, repo14b, "src/app.go", "package src\n")
+	writeFile(t, repo14b, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo14b, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo14b, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo14b, "docs/system/app/index.md", "---\ntracks:\n  - \"src/app.go\"\n---\n# App\n")
+	writeFile(t, repo14b, "docs/system/app/leaf.md", "---\ntitle: \"Leaf\"\nevidence:\n  - path: \".agents/skills/mdf/mdf_entry.py\"\n---\n# Leaf\n")
+	runGit(t, repo14b, "add", ".")
+	runGit(t, repo14b, "commit", "-m", "chore: seed N-14(2)")
+	snap14b := testutil.SnapshotDir(t, repo14b)
+	_, err = Run(context.Background(), Options{RepoRoot: repo14b, Apply: true, Unpinned: true})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo14b, snap14b)
+	writeFile(t, repo14b, "docs/system/app/index.md", "---\ntracks:\n  - \"src/app.go\"\n---\n# App\n\nSee [Leaf](leaf.md).\n")
+	if resOK, err := Run(context.Background(), Options{RepoRoot: repo14b, Apply: true, Unpinned: true}); err != nil || !resOK.Applied || !resOK.CheckFullReady {
+		t.Fatalf("N-14(2) recovery failed: err=%v res=%+v", err, resOK)
+	}
+
+	// N-14(3): Corrupted generated fragment in an.Fragments blocked on BOTH first run and rerun (isMigrationOwned),
+	// and invalid percent escape #11-%ZZ blocked.
+	badFragPath := "changes/unreleased/bad-frag.md"
+	badFragBytes := []byte("---\ncategory: Added\n")
+	an14.Fragments[badFragPath] = badFragBytes
+	ovBadFrag := collectBusinessOverlayFiles(an14, an14.V3CfgBytes, dist.EnsureManagedGitignore(nil))
+	outFrag1, err := classifyMigrationFindings(repo14, an14, an14.TargetCfg, ovBadFrag, false, false, false)
+	if err != nil || len(outFrag1.Blocking) == 0 || outFrag1.Blocking[0].Rule != check.RuleChangelogFormat {
+		t.Fatalf("N-14(3) first-run corrupted fragment must be blocked: err=%v out=%+v", err, outFrag1)
+	}
+	// Simulate rerun where corrupted fragment already exists on disk (isOverlayChanged == false, isMigrationOwned == true!).
+	writeFile(t, repo14, badFragPath, string(badFragBytes))
+	an14Rerun, err := analyzeV3Repo(rInfo14, Options{RepoRoot: repo14, Apply: true, Unpinned: true, Force: true}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	an14Rerun.Fragments[badFragPath] = badFragBytes
+	ovBadFragRerun := collectBusinessOverlayFiles(an14Rerun, an14Rerun.V3CfgBytes, dist.EnsureManagedGitignore(nil))
+	outFrag2, err := classifyMigrationFindings(repo14, an14Rerun, an14Rerun.TargetCfg, ovBadFragRerun, false, false, false)
+	if err != nil || len(outFrag2.Blocking) == 0 || outFrag2.Blocking[0].Rule != check.RuleChangelogFormat {
+		t.Fatalf("N-14(3) rerun corrupted fragment must STILL be blocked by isMigrationOwned: err=%v out=%+v", err, outFrag2)
 	}
 }

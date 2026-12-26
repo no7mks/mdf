@@ -42,6 +42,12 @@ func splitFrontmatter(data []byte) (fmRaw, body []byte, hasFM bool, nl, endDelim
 	return nil, data, false, nl, ""
 }
 
+// escapeTracksLiteralPath escapes literal '[' to '[[]' for factindex glob matching
+// so dynamic-route filenames like src/routes/[id].ts match only themselves.
+func escapeTracksLiteralPath(p string) string {
+	return strings.ReplaceAll(p, "[", "[[]")
+}
+
 // injectTracksFrontmatter incrementally appends a top-level `tracks:` list to a Markdown document's
 // frontmatter while keeping all existing frontmatter fields and body bytes 100% untouched.
 func injectTracksFrontmatter(docPath string, data []byte, tracks []string) ([]byte, bool) {
@@ -64,7 +70,7 @@ func injectTracksFrontmatter(docPath string, data []byte, tracks []string) ([]by
 	}
 	buf.WriteString("tracks:" + nl)
 	for _, p := range tracks {
-		buf.WriteString("  - " + strconv.Quote(p) + nl)
+		buf.WriteString("  - " + strconv.Quote(escapeTracksLiteralPath(p)) + nl)
 	}
 	buf.WriteString(endDelim + nl)
 	buf.Write(body)
@@ -136,10 +142,14 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 
 	writeStr("", "trunk", cfg.Trunk)
 	writeStr("", "merge_mode", cfg.MergeMode)
+	if cfg.FeishuSpaceURI != "" {
+		writeStr("", "feishu_space_uri", cfg.FeishuSpaceURI)
+	}
 	writeList("", "source_roots", cfg.SourceRoots)
 	writeList("", "fact_roots", cfg.FactRoots)
 	writeList("", "contracts", cfg.Contracts)
 	writeList("", "review_rules", cfg.ReviewRules)
+	writeList("", "disposable_ignored", cfg.DisposableIgnored)
 
 	if len(cfg.Modules) > 0 {
 		b.WriteString("modules:\n")
@@ -151,7 +161,11 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 		for _, name := range names {
 			mc := cfg.Modules[name]
 			b.WriteString("  " + name + ":\n")
-			writeStr("    ", "path", mc.Path)
+			if len(mc.Paths) > 1 {
+				writeList("    ", "paths", mc.Paths)
+			} else {
+				writeStr("    ", "path", mc.Path)
+			}
 			writeList("    ", "depends_on", mc.DependsOn)
 			writeList("    ", "extra_inputs", mc.ExtraInputs)
 			if mc.TestCmd != "" {

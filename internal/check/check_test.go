@@ -1232,3 +1232,92 @@ func TestCheckBranchRemovedHeadingAnchorAndHistoricalIsolation(t *testing.T) {
 		t.Fatalf("mode-only change should skip ReadBaseBlob: %v", err)
 	}
 }
+
+func TestMultiPathRefsAndEscapedBracketTracksDualMode(t *testing.T) {
+	t.Parallel()
+
+	// N-9(2): missing second path in module.Paths -> RuleConfigRefMissing, recovery passes.
+	cfgMissing := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "src/a", Paths: []string{"src/a", "ghost/dir"}, DocsNone: true},
+		},
+	}
+	treeBase := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"src/a/a.go": {Mode: "100644", OID: "1"},
+	})
+	repMissing, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfgMissing,
+		TargetTree: treeBase,
+		ReadBlob:   memBlobs(map[string]string{}),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	if len(repMissing.Findings) != 1 || repMissing.Findings[0].Rule != check.RuleConfigRefMissing {
+		t.Fatalf("expected RuleConfigRefMissing for ghost/dir, got %+v", repMissing.Findings)
+	}
+
+	// N-11: [[]id].ts exact literal binding; deleting [id].ts while i.ts survives fails BOTH ModeBranch and ModeFull;
+	// deleting i.ts produces 0 false positives; malformed pkg/[bad/x.go fails with RuleTracksEmpty.
+	cfgRoutes := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "src/routes", Docs: []string{"docs/system/routes.md"}},
+		},
+	}
+	docRoutes := "---\ntracks:\n  - \"src/routes/[[]id].ts\"\n---\n# Routes\n"
+	entriesWithID := map[string]gitprobe.TreeEntry{
+		"src/routes/[id].ts":    {Mode: "100644", OID: "r1"},
+		"src/routes/i.ts":       {Mode: "100644", OID: "r2"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	entriesNoID := map[string]gitprobe.TreeEntry{
+		"src/routes/i.ts":       {Mode: "100644", OID: "r2"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	entriesNoI := map[string]gitprobe.TreeEntry{
+		"src/routes/[id].ts":    {Mode: "100644", OID: "r1"},
+		"docs/system/routes.md": {Mode: "100644", OID: "d1"},
+	}
+	blobs := memBlobs(map[string]string{"docs/system/routes.md": docRoutes})
+
+	// Clean with both files -> PASS.
+	if _, err := check.Run(check.Input{Mode: check.ModeFull, Config: cfgRoutes, TargetTree: gitprobe.NewTreeView(entriesWithID), ReadBlob: blobs}); err != nil {
+		t.Fatalf("clean [[]id].ts must pass: %v", err)
+	}
+	// Delete i.ts only -> 0 false positives in both modes.
+	if _, err := check.Run(check.Input{Mode: check.ModeFull, Config: cfgRoutes, TargetTree: gitprobe.NewTreeView(entriesNoI), ReadBlob: blobs}); err != nil {
+		t.Fatalf("deleting i.ts must not affect [[]id].ts: %v", err)
+	}
+	// Delete [id].ts while i.ts survives -> MUST fail BOTH ModeFull and ModeBranch with RuleTracksEmpty!
+	for _, mode := range []check.Mode{check.ModeFull, check.ModeBranch} {
+		rep, err := check.Run(check.Input{
+			Mode:       mode,
+			Config:     cfgRoutes,
+			BaseConfig: &cfgRoutes,
+			BaseTree:   gitprobe.NewTreeView(entriesWithID),
+			TargetTree: gitprobe.NewTreeView(entriesNoID),
+			CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"src/routes/[id].ts"}},
+			ReadBlob:   blobs,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+		if len(rep.Findings) == 0 || rep.Findings[0].Rule != check.RuleTracksEmpty {
+			t.Fatalf("mode=%s expected RuleTracksEmpty when [id].ts deleted (i.ts survives), got %+v", mode, rep.Findings)
+		}
+	}
+	// Malformed unclosed bracket glob pkg/[bad/x.go -> RuleTracksEmpty; recovery to shard-[0-9].go passes.
+	badDoc := "---\ntracks:\n  - \"src/routes/[bad/x.go\"\n---\n# Routes\n"
+	repBad, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfgRoutes,
+		TargetTree: gitprobe.NewTreeView(entriesWithID),
+		ReadBlob:   memBlobs(map[string]string{"docs/system/routes.md": badDoc}),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	if len(repBad.Findings) == 0 || repBad.Findings[0].Rule != check.RuleTracksEmpty {
+		t.Fatalf("expected RuleTracksEmpty for malformed glob, got %+v", repBad.Findings)
+	}
+}
