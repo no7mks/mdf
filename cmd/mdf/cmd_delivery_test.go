@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,33 +22,9 @@ import (
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
-var (
-	sharedDeliveryBinOnce sync.Once
-	sharedDeliveryBinPath string
-	sharedDeliveryBinErr  error
-)
-
 func getSharedDeliveryBin(t *testing.T) string {
 	t.Helper()
-	sharedDeliveryBinOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "mdf-delivery-e2e-bin-*")
-		if err != nil {
-			sharedDeliveryBinErr = err
-			return
-		}
-		bin := filepath.Join(dir, "mdf")
-		cmd := exec.Command("go", "build", "-o", bin, ".")
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			sharedDeliveryBinErr = fmt.Errorf("go build mdf failed: %v\n%s", err, out)
-			return
-		}
-		sharedDeliveryBinPath = bin
-	})
-	if sharedDeliveryBinErr != nil {
-		t.Fatalf("build shared delivery bin: %v", sharedDeliveryBinErr)
-	}
-	return sharedDeliveryBinPath
+	return getSharedVerifyBin(t)
 }
 
 func runGitDel(t *testing.T, dir string, args ...string) string {
@@ -1139,6 +1114,7 @@ func TestDeliveryNegativeMatrixN1ToN17(t *testing.T) {
 // and P12b (deleting 1 source file with no <slug>.json performs 0 doc reads and zero writes).
 // Full 10k+360 uninstrumented latency benchmarks run under MDF_PERF_10K=1 in TestPerf10k360StatusP12AndP12b.
 func TestStatusP12AndP12bGitCallBudgetAndZeroDocScan(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	userDir := t.TempDir()
 	repo := filepath.Join(t.TempDir(), "synth-compact")
