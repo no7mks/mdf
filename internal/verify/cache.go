@@ -26,17 +26,18 @@ type RerunRecord struct {
 
 // ModuleCacheEntry persists the latest full verification state for one module.
 type ModuleCacheEntry struct {
-	Status         string       `json:"status"`
-	Selection      string       `json:"selection,omitempty"`
-	InputDigest    string       `json:"input_digest,omitempty"`
-	HasCoverage    bool         `json:"has_coverage,omitempty"`
-	CoveragePct    float64      `json:"coverage_pct,omitempty"`
-	CoverageFormat string       `json:"coverage_format,omitempty"`
-	UpdatedAt      string       `json:"updated_at,omitempty"`
-	FailedStep     string       `json:"failed_step,omitempty"`
-	FailedTests    []FailedTest `json:"failed_tests,omitempty"`
-	SuiteError     bool         `json:"suite_error,omitempty"`
-	LastRerun      *RerunRecord `json:"last_rerun,omitempty"`
+	Status         string            `json:"status"`
+	Selection      string            `json:"selection,omitempty"`
+	InputDigest    string            `json:"input_digest,omitempty"`
+	HasCoverage    bool              `json:"has_coverage,omitempty"`
+	CoveragePct    float64           `json:"coverage_pct,omitempty"`
+	CoverageFormat string            `json:"coverage_format,omitempty"`
+	UpdatedAt      string            `json:"updated_at,omitempty"`
+	FailedStep     string            `json:"failed_step,omitempty"`
+	FailedTests    []FailedTest      `json:"failed_tests,omitempty"`
+	SuiteError     bool              `json:"suite_error,omitempty"`
+	LastRerun      *RerunRecord      `json:"last_rerun,omitempty"`
+	RecordedTests  map[string]string `json:"recorded_tests,omitempty"`
 }
 
 // VerifyCache is the JSON payload stored under the "verify" section of <slug>.json.
@@ -146,7 +147,7 @@ func updateVerifyCache(commonDir, slug string, mutate func(c *VerifyCache)) erro
 	return err
 }
 
-func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool) (bool, string) {
+func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool, requiredTests ...string) (bool, string) {
 	if noCache {
 		return false, "no_cache_flag"
 	}
@@ -167,6 +168,11 @@ func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effective
 	}
 	if effectiveMin > 0 && (!entry.HasCoverage || entry.CoveragePct < effectiveMin) {
 		return false, "coverage_threshold_unmet"
+	}
+	for _, tName := range requiredTests {
+		if entry.RecordedTests[tName] != "passed" {
+			return false, "missing_required_tests"
+		}
 	}
 	return true, ""
 }

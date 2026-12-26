@@ -27,6 +27,7 @@ type junitTestCase struct {
 	File       string
 	HasError   bool
 	HasFailure bool
+	HasSkipped bool
 }
 
 type junitTestSuite struct {
@@ -54,9 +55,16 @@ type junitSuiteError struct {
 	File      string
 }
 
+type junitCaseStatus struct {
+	Name      string
+	Classname string
+	Status    string // "passed" | "skipped" | "failed"
+}
+
 type junitParseResult struct {
 	Failures         []junitFailure
 	SuiteErrors      []junitSuiteError
+	Cases            []junitCaseStatus
 	RootUnownedError bool
 }
 
@@ -89,6 +97,8 @@ type goTestJSONSummary struct {
 	BadByPkgTest    map[pkgTestKey]bool
 	PassedByName    map[string]bool
 	BadByName       map[string]bool
+	SkippedByName   map[string]bool
+	FailedByName    map[string]bool
 }
 
 func newGoTestJSONSummary() goTestJSONSummary {
@@ -97,6 +107,8 @@ func newGoTestJSONSummary() goTestJSONSummary {
 		BadByPkgTest:    make(map[pkgTestKey]bool),
 		PassedByName:    make(map[string]bool),
 		BadByName:       make(map[string]bool),
+		SkippedByName:   make(map[string]bool),
+		FailedByName:    make(map[string]bool),
 	}
 }
 
@@ -292,6 +304,8 @@ func parseTestCaseElement(dec *xml.Decoder, start xml.StartElement) (junitTestCa
 				tc.HasError = true
 			case "failure":
 				tc.HasFailure = true
+			case "skipped":
+				tc.HasSkipped = true
 			}
 			if err := skipElement(dec); err != nil {
 				return junitTestCase{}, err
@@ -341,6 +355,7 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 			if strings.TrimSpace(tc.Name) == "" {
 				hasBlankFailure = true
 			} else {
+				out.Cases = append(out.Cases, junitCaseStatus{Name: tc.Name, Classname: tc.Classname, Status: "failed"})
 				out.Failures = append(out.Failures, junitFailure{
 					Name:         tc.Name,
 					Classname:    tc.Classname,
@@ -350,6 +365,12 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 					SuiteFile:    s.File,
 				})
 			}
+		} else if strings.TrimSpace(tc.Name) != "" {
+			st := "passed"
+			if tc.HasSkipped {
+				st = "skipped"
+			}
+			out.Cases = append(out.Cases, junitCaseStatus{Name: tc.Name, Classname: tc.Classname, Status: st})
 		}
 	}
 
@@ -594,8 +615,19 @@ func isValidEnvAssignment(tok string) bool {
 
 // parseSimpleGoTest verifies whether testCmd is eligible for shell-free targeted_argv execution (B1).
 func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
+	env, rest, _, ok = parseGoTestCmd(testCmd, false)
+	return env, rest, ok
+}
+
+// parseGoTestForJSON verifies whether testCmd is a plain, unfiltered `go test` command
+// suitable for JSON test-event collection (either already emitting -json or safe to append -json).
+func parseGoTestForJSON(testCmd string) (env []string, rest []string, hasJSON bool, ok bool) {
+	return parseGoTestCmd(testCmd, true)
+}
+
+func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string, hasJSON bool, ok bool) {
 	if strings.TrimSpace(testCmd) == "" || strings.ContainsAny(testCmd, forbiddenShellChars) {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	fields := strings.Fields(testCmd)
 	i := 0
@@ -604,13 +636,13 @@ func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
 		i++
 	}
 	if i+2 > len(fields) || fields[i] != "go" || fields[i+1] != "test" {
-		return nil, nil, false
+		return nil, nil, false, false
 	}
 	rest = fields[i+2:]
 	for j := 0; j < len(rest); j++ {
 		tok := rest[j]
 		if tok == "--" || tok == "-args" || tok == "--args" {
-			return nil, nil, false
+			return nil, nil, false, false
 		}
 		if !strings.HasPrefix(tok, "-") || tok == "-" {
 			continue
@@ -627,23 +659,36 @@ func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
 			flagVal = norm[eq+1:]
 			hasEq = true
 		}
-		if incompatibleGoTestFlags[flagName] {
-			return nil, nil, false
+		if flagName == "-json" || flagName == "-test.json" {
+			if !allowJSON {
+				return nil, nil, false, false
+			}
+			if hasEq {
+				b, err := strconv.ParseBool(flagVal)
+				if err != nil || !b {
+					return nil, nil, false, false
+				}
+			}
+			hasJSON = true
+			continue
 		}
-		if flagName == "-count" || flagName == "-test.count" {
+		if incompatibleGoTestFlags[flagName] {
+			return nil, nil, false, false
+		}
+		if !allowJSON && (flagName == "-count" || flagName == "-test.count") {
 			if hasEq {
 				if flagVal != "1" {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 			} else {
 				if j+1 >= len(rest) || rest[j+1] != "1" {
-					return nil, nil, false
+					return nil, nil, false, false
 				}
 				j++
 			}
 		}
 	}
-	return env, rest, true
+	return env, rest, hasJSON, true
 }
 
 func validTargetTestNames(targets []FailedTest) bool {
@@ -752,11 +797,13 @@ func mergeGoTestJSONEvents(dst *goTestJSONSummary, stdout []byte) error {
 				if ev.Test != "" {
 					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
 					dst.BadByName[ev.Test] = true
+					dst.FailedByName[ev.Test] = true
 				}
 			case "skip":
 				if ev.Test != "" {
 					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
 					dst.BadByName[ev.Test] = true
+					dst.SkippedByName[ev.Test] = true
 				}
 			case "pass":
 				if ev.Test != "" {
@@ -790,4 +837,51 @@ func findUnpassedTargets(targets []FailedTest, summary goTestJSONSummary) []Fail
 		}
 	}
 	return unpassed
+}
+
+func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary, parseErr error) map[string]string {
+	out := make(map[string]string, len(targets))
+	if parseErr != nil {
+		for _, t := range targets {
+			out[t] = "missing"
+		}
+		return out
+	}
+	for _, t := range targets {
+		switch {
+		case summary.FailedByName[t]:
+			out[t] = "failed"
+		case summary.SkippedByName[t]:
+			out[t] = "skipped"
+		case summary.PassedByName[t] && !summary.BadByName[t]:
+			out[t] = "passed"
+		default:
+			out[t] = "missing"
+		}
+	}
+	return out
+}
+
+func extractRecordedTestsFromJUnit(targets []string, junitPath string) map[string]string {
+	out := make(map[string]string, len(targets))
+	parsed, err := ParseJUnitFile(junitPath)
+	if err != nil {
+		for _, t := range targets {
+			out[t] = "missing"
+		}
+		return out
+	}
+	rank := map[string]int{"": 0, "missing": 1, "passed": 2, "skipped": 3, "failed": 4}
+	for _, t := range targets {
+		best := "missing"
+		for _, c := range parsed.Cases {
+			matched := c.Name == t ||
+				(c.Classname != "" && (c.Classname+"."+c.Name == t || c.Classname+"::"+c.Name == t))
+			if matched && rank[c.Status] > rank[best] {
+				best = c.Status
+			}
+		}
+		out[t] = best
+	}
+	return out
 }

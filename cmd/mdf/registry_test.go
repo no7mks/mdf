@@ -401,4 +401,43 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 			}
 		}
 	}
+
+	// 9) Step 5A layered DAG assertions: forge (L1 leaf), forge/github (L1), workitem (L2, zero peer/provider imports).
+	if forgePkg, ok := pkgs[modPrefix+"internal/forge"]; !ok {
+		t.Fatalf("expected package internal/forge in go list")
+	} else {
+		got := internalDeps(forgePkg.Deps)
+		if len(got) != 1 || !got[modPrefix+"internal/errcode"] {
+			t.Errorf("internal/forge internal deps = %v, want exactly {internal/errcode}", got)
+		}
+	}
+	ghAllowed := map[string]bool{
+		modPrefix + "internal/errcode": true,
+		modPrefix + "internal/forge":   true,
+	}
+	if ghPkg, ok := pkgs[modPrefix+"internal/forge/github"]; !ok {
+		t.Fatalf("expected package internal/forge/github in go list")
+	} else {
+		for dep := range internalDeps(ghPkg.Deps) {
+			if !ghAllowed[dep] {
+				t.Errorf("internal/forge/github has forbidden internal dependency %q", dep)
+			}
+		}
+	}
+	wiAllowed := map[string]bool{
+		modPrefix + "internal/errcode":  true,
+		modPrefix + "internal/config":   true,
+		modPrefix + "internal/dispatch": true,
+		modPrefix + "internal/store":    true,
+		modPrefix + "internal/forge":    true,
+	}
+	if wiPkg, ok := pkgs[modPrefix+"internal/workitem"]; !ok {
+		t.Fatalf("expected package internal/workitem in go list")
+	} else {
+		for dep := range internalDeps(wiPkg.Deps) {
+			if !wiAllowed[dep] {
+				t.Errorf("internal/workitem has forbidden internal dependency %q (must have zero github/Layer-2 peer imports)", dep)
+			}
+		}
+	}
 }

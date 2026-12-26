@@ -205,6 +205,19 @@ modules:
     docs:
       - docs/system/overview.md
     parallel: true
+  workitem:
+    path: internal/workitem
+    depends_on:
+      - errcode
+      - config
+      - dispatch
+      - store
+      - forge
+    test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/workitem"
+    lint_cmd: "go vet ./internal/workitem"
+    docs:
+      - docs/system/overview.md
+    parallel: true
   route:
     path: internal/route
     depends_on:
@@ -247,6 +260,7 @@ modules:
       - pr
       - release
       - dist
+      - workitem
       - route
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./cmd/mdf"
     lint_cmd: "go vet ./cmd/mdf"

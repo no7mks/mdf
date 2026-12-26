@@ -14,6 +14,7 @@ import (
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -21,7 +22,7 @@ func init() {
 		Name:    "verify",
 		Group:   "core",
 		Summary: "按模块依赖与输入指纹执行增量验证、缓存复核或失败用例精准复跑",
-		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
+		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
 		Run:     runVerify,
 	})
 }
@@ -39,6 +40,7 @@ type verifyCLIArgs struct {
 	rerunFailed    bool
 	junitPath      string
 	candidate      verify.Candidate
+	requireTests   []workitem.RegressionSpec
 }
 
 func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
@@ -106,6 +108,22 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 				return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --module requires a non-empty module name")
 			}
 			out.modules = append(out.modules, val)
+		case arg == "--require-test" || strings.HasPrefix(arg, "--require-test="):
+			var val string
+			var err error
+			if arg == "--require-test" {
+				val, err = readValue("--require-test", &i)
+				if err != nil {
+					return verifyCLIArgs{}, err
+				}
+			} else {
+				val = strings.TrimPrefix(arg, "--require-test=")
+			}
+			sp, err := workitem.ParseSingleRegressionSpec(val)
+			if err != nil {
+				return verifyCLIArgs{}, err
+			}
+			out.requireTests = append(out.requireTests, sp)
 		case arg == "--jobs" || strings.HasPrefix(arg, "--jobs="):
 			if seenJobs {
 				return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --jobs")
@@ -260,6 +278,14 @@ func runVerify(ctx *Context, args []string) error {
 		return err
 	}
 
+	var bindingSpecs []workitem.RegressionSpec
+	if slug := deriveDeliverySlug(probeRes.Branch); slug != "" {
+		if b, ok, _ := workitem.ReadDeliveryBinding(repo.CommonDir, slug); ok {
+			bindingSpecs = b.RegressionSpecs
+		}
+	}
+	mergedReqSpecs := workitem.MergeRegressionSpecs(bindingSpecs, cliArgs.requireTests)
+
 	report, runErr := verify.Run(context.Background(), verify.Options{
 		Repo:            repo,
 		EffectiveConfig: eff,
@@ -275,6 +301,7 @@ func runVerify(ctx *Context, args []string) error {
 		RerunFailed:     cliArgs.rerunFailed,
 		JUnitPath:       cliArgs.junitPath,
 		Candidate:       cliArgs.candidate,
+		RequiredTests:   workitem.RequiredTestsMap(mergedReqSpecs),
 	})
 
 	warnings := mergeVerifyWarnings(
