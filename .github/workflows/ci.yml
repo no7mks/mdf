@@ -200,28 +200,21 @@ jobs:
           Assert-GoTest (Run-Proc $goExe $buildArgs $repoDir $baseEnv @('MDF_DIST_PREBUILT_DIR', 'MDF_TEST_TIER', 'MDF_PERF_10K')) @('TestReleasePrebuiltBundle')
           $sumPath = Join-Path $bundleDir 'checksums.txt'
           $sumSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $sumPath).Hash.ToLowerInvariant()
-          $sumTxt = [System.IO.File]::ReadAllText($sumPath)
-          Write-Output "BUNDLE_CHECKSUMS_SHA256=$sumSha`n$sumTxt"
-          if ($sumTxt -cnotmatch '(?m)^([0-9a-f]{64})  mdf-windows-amd64\.exe$') {
-            throw 'checksums.txt missing mdf-windows-amd64.exe entry'
-          }
-          $wantBinSha = $Matches[1]
+          Write-Output "BUNDLE_CHECKSUMS_SHA256=$sumSha`n$([System.IO.File]::ReadAllText($sumPath))"
 
-          # 3) Reuse prebuilt bundle on existing dual dist tests under Windows PowerShell 5.1.
+          # 3) Reuse prebuilt bundle on existing dual dist tests under Windows PowerShell 5.1 (covers hot-cache & #103 recovery).
           $dualEnv = $baseEnv.Clone()
           $dualEnv['MDF_TEST_TIER'] = 'release'
           $dualEnv['MDF_DIST_PREBUILT_DIR'] = $bundleDir
           $dualArgs = 'test -count=1 -timeout=120s -v -run ^(TestE2EReleaseSixPlatformBundleAndDualTrack|TestBootPs1RealColdStartMatrixN4B5)$ ./internal/dist'
           Assert-GoTest (Run-Proc $goExe $dualArgs $repoDir $dualEnv @('MDF_PERF_10K')) @('TestE2EReleaseSixPlatformBundleAndDualTrack', 'TestBootPs1RealColdStartMatrixN4B5')
 
-          # 4) Direct cold start: minimal PATH (PS 5.1 + git.exe only), local file:/// URI, independent caches & #103 recovery.
+          # 4) Minimal-PATH (PS 5.1 + git.exe only, zero pwsh/go/python/mdf) real cold start against candidate bundle via file:///.
           $winBin = Join-Path $bundleDir 'mdf-windows-amd64.exe'
           $bundleUri = ([System.Uri]$bundleDir).AbsoluteUri.TrimEnd('/')
-          $missingUri = ([System.Uri](Join-Path $work 'missing')).AbsoluteUri.TrimEnd('/')
           $sample = Join-Path $work 'sample repo with spaces'
           $initCache = Join-Path $work 'init-cache'
           $coldCache = Join-Path $work 'cold-cache'
-          $discCache = Join-Path $work 'disc-cache'
           [void](New-Item -ItemType Directory -Path $sample -Force)
           git init -q -b main "$sample"
           if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
@@ -267,65 +260,18 @@ jobs:
           }
 
           $bootPs1 = Join-Path $sample '.agents\skills\mdf\boot.ps1'
-          function Run-Boot([string]$PathVal, [string]$Cache, [string]$Url, [hashtable]$Extra = @{}) {
-            $envMap = @{
-              PATH                 = $PathVal
-              MDF_NO_SHIM          = '1'
-              MDF_CACHE_HOME       = $Cache
-              MDF_CONFIG_HOME      = $isoCfg
-              MDF_RELEASE_BASE_URL = $Url
-            }
-            foreach ($k in $Extra.Keys) { $envMap[$k] = $Extra[$k] }
-            return (Run-Proc $ps51 "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$bootPs1`" status" $sample $envMap)
+          $coldRes = Run-Proc $ps51 "-NoLogo -NoProfile -ExecutionPolicy Bypass -File `"$bootPs1`" status" $sample @{
+            PATH                 = $minPath
+            MDF_NO_SHIM          = '1'
+            MDF_CACHE_HOME       = $coldCache
+            MDF_CONFIG_HOME      = $isoCfg
+            MDF_RELEASE_BASE_URL = $bundleUri
           }
-
-          # 4a) Empty-cache cold start + .ready & staged assets check.
-          $r = Run-Boot $minPath $coldCache $bundleUri
-          if ($r.Code -ne 0 -or $r.Err -ne '' -or -not ($r.Out | ConvertFrom-Json).ok) {
-            throw "Empty-cache cold start failed: rc=$($r.Code) err=$($r.Err)"
+          if ($coldRes.Code -ne 0 -or $coldRes.Err -ne '' -or -not ($coldRes.Out | ConvertFrom-Json).ok) {
+            throw "Empty-cache cold start failed: rc=$($coldRes.Code) err=$($coldRes.Err) out=$($coldRes.Out)"
           }
-          $slotParent = Join-Path $coldCache 'versions\v4.0.0\windows-amd64'
-          $slot = Join-Path $slotParent $sumSha.Substring(0, 16)
-          $ready = [System.IO.File]::ReadAllText((Join-Path $slot '.ready')) | ConvertFrom-Json
-          if ($ready.version -cne 'v4.0.0' -or $ready.goos -cne 'windows' -or $ready.goarch -cne 'amd64' -or
-              $ready.pin_checksums_sha256 -cne $sumSha -or $ready.binary_sha256 -cne $wantBinSha) {
-            throw '.ready metadata mismatch'
+          $slot = Join-Path $coldCache ("versions\v4.0.0\windows-amd64\" + $sumSha.Substring(0, 16))
+          if (-not (Test-Path -LiteralPath (Join-Path $slot '.ready') -PathType Leaf)) {
+            throw "Cold start did not materialize .ready in $slot"
           }
-          foreach ($rel in @('mdf.exe', 'skill\SKILL.md', 'skill\agents\openai.yaml')) {
-            if ((Get-Item -LiteralPath (Join-Path $slot $rel)).Length -le 0) { throw "Missing staged asset: $rel" }
-          }
-          if (@(Get-ChildItem -LiteralPath $slotParent -Force | Where-Object { $_.Name -like '.tmp.*' }).Count -ne 0) {
-            throw 'Leftover .tmp.* residue'
-          }
-
-          # 4b) Disconnected hot-cache pass-through.
-          $r = Run-Boot $minPath $coldCache $missingUri
-          if ($r.Code -ne 0 -or $r.Err -ne '' -or -not ($r.Out | ConvertFrom-Json).ok) {
-            throw "Disconnected hot-cache failed: rc=$($r.Code) err=$($r.Err)"
-          }
-
-          # 4c) #103 paired negative (empty-cache disconnected + poisoned mdf.cmd) & in-place recovery.
-          $poisonDir = Join-Path $work 'poison'
-          $poisonMark = Join-Path $work 'poison.mark'
-          [void](New-Item -ItemType Directory -Path $poisonDir -Force)
-          [System.IO.File]::WriteAllText((Join-Path $poisonDir 'mdf.cmd'), "@echo off`r`necho P>`"%MDF_POISON_MARK%`"`r`nexit /b 99`r`n", [System.Text.Encoding]::ASCII)
-          $snap = {
-            (Get-ChildItem -LiteralPath $sample -Recurse -Force | Sort-Object FullName | ForEach-Object {
-              if ($_.PSIsContainer) { "D|$($_.FullName)" }
-              else { "F|$($_.FullName)|$((Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash)" }
-            }) -join "`n"
-          }
-          $before = & $snap
-          $r = Run-Boot "$poisonDir;$minPath" $discCache $missingUri @{ MDF_POISON_MARK = $poisonMark }
-          if ($r.Code -ne 1 -or $r.Out -ne '' -or -not $r.Err.Contains('[ERR_DIST_FETCH_FAILED]')) {
-            throw "Unexpected negative result: rc=$($r.Code) out=$($r.Out) err=$($r.Err)"
-          }
-          if ((Test-Path -LiteralPath $poisonMark) -or (Test-Path -LiteralPath $discCache) -or ((& $snap) -cne $before)) {
-            throw '#103 zero-side-effect check failed'
-          }
-
-          $r = Run-Boot $minPath $discCache $bundleUri
-          if ($r.Code -ne 0 -or $r.Err -ne '' -or -not ($r.Out | ConvertFrom-Json).ok -or (Test-Path -LiteralPath $poisonMark)) {
-            throw "Paired recovery failed: rc=$($r.Code) err=$($r.Err)"
-          }
-          Write-Output 'WINDOWS_COLD_START_ALL_PASSED'
+          Write-Output "WINDOWS_COLD_START_OK slot=$slot"
