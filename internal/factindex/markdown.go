@@ -1,6 +1,7 @@
 package factindex
 
 import (
+	"bytes"
 	"fmt"
 	"net/url"
 	"path"
@@ -38,7 +39,7 @@ type refDef struct {
 //  2. Fenced code blocks (``` / ~~~ with 0-3 space indent, matching fence char & >= len);
 //  3. Equal-length backtick inline code span masking;
 //  4. HTML comment stripping (<!-- ... -->);
-//  5. Heading anchor slugs, reference link definitions, and inline/reference links.
+//  5. Heading and HTML <a id>/<a name> anchor collection, reference link definitions, and inline/reference links.
 func ParseMarkdown(docPath string, data []byte) ParsedMarkdown {
 	text := string(data)
 	if strings.IndexByte(text, '\r') >= 0 {
@@ -111,6 +112,7 @@ func ParseMarkdown(docPath string, data []byte) ParsedMarkdown {
 	buf := []byte(strings.Join(lines, "\n"))
 	maskInlineCodeSpans(buf)
 	stripHTMLComments(buf)
+	extractHTMLAnchors(buf, res.Anchors)
 
 	maskedLines := strings.Split(string(buf), "\n")
 
@@ -469,6 +471,152 @@ func stripHTMLComments(buf []byte) {
 			i++
 		}
 	}
+}
+
+func extractHTMLAnchors(buf []byte, anchors map[string]struct{}) {
+	pos := bytes.IndexByte(buf, '<')
+	if pos < 0 {
+		return
+	}
+	for i := pos; i < len(buf); {
+		if buf[i] != '<' {
+			next := bytes.IndexByte(buf[i:], '<')
+			if next < 0 {
+				return
+			}
+			i += next
+		}
+		if isEscapedAt(buf, i) || i+2 >= len(buf) || (buf[i+1] != 'a' && buf[i+1] != 'A') || !isHTMLSpace(buf[i+2]) {
+			i++
+			continue
+		}
+		if end, ok := parseAnchorOpenTag(buf, i+3, anchors); ok {
+			i = end
+		} else {
+			i++
+		}
+	}
+}
+
+func parseAnchorOpenTag(buf []byte, start int, anchors map[string]struct{}) (int, bool) {
+	var idVal, nameVal string
+	i := start
+	for i < len(buf) {
+		for i < len(buf) && isHTMLSpace(buf[i]) {
+			i++
+		}
+		if i >= len(buf) {
+			return 0, false
+		}
+		if buf[i] == '>' {
+			recordHTMLAnchor(anchors, idVal)
+			recordHTMLAnchor(anchors, nameVal)
+			return i + 1, true
+		}
+		if buf[i] == '/' {
+			if i+1 < len(buf) && buf[i+1] == '>' {
+				recordHTMLAnchor(anchors, idVal)
+				recordHTMLAnchor(anchors, nameVal)
+				return i + 2, true
+			}
+			return 0, false
+		}
+		nameStart := i
+		for i < len(buf) && isHTMLAttrNameByte(buf[i]) {
+			i++
+		}
+		if i == nameStart {
+			return 0, false
+		}
+		attrName := buf[nameStart:i]
+		for i < len(buf) && isHTMLSpace(buf[i]) {
+			i++
+		}
+		if i >= len(buf) || buf[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(buf) && isHTMLSpace(buf[i]) {
+			i++
+		}
+		if i >= len(buf) {
+			return 0, false
+		}
+		var val []byte
+		if buf[i] == '"' || buf[i] == '\'' {
+			q := buf[i]
+			i++
+			valStart := i
+			for i < len(buf) && buf[i] != q {
+				i++
+			}
+			if i >= len(buf) {
+				return 0, false
+			}
+			val = buf[valStart:i]
+			i++
+		} else {
+			valStart := i
+			for i < len(buf) && isHTMLUnquotedValByte(buf[i]) {
+				i++
+			}
+			if i == valStart {
+				return 0, false
+			}
+			val = buf[valStart:i]
+		}
+		if isASCIIEqualFold(attrName, "id") {
+			if idVal == "" {
+				idVal = string(val)
+			}
+		} else if isASCIIEqualFold(attrName, "name") {
+			if nameVal == "" {
+				nameVal = string(val)
+			}
+		}
+	}
+	return 0, false
+}
+
+func recordHTMLAnchor(anchors map[string]struct{}, val string) {
+	if val == "" {
+		return
+	}
+	for i := 0; i < len(val); i++ {
+		if isHTMLSpace(val[i]) {
+			return
+		}
+	}
+	anchors[val] = struct{}{}
+}
+
+func isHTMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
+func isHTMLAttrNameByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+		b == '-' || b == '_' || b == ':' || b == '.'
+}
+
+func isHTMLUnquotedValByte(b byte) bool {
+	return !isHTMLSpace(b) && b != '>' && b != '/' && b != '<' && b != '"' && b != '\'' && b != '=' && b != '`'
+}
+
+func isASCIIEqualFold(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func parseRefDef(line string) (string, string, bool) {

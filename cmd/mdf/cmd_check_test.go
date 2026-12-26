@@ -859,4 +859,48 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		}
 		testutil.AssertRepoUnchanged(t, repo, snapRec)
 	})
+
+	// HTML <a id>/<a name> anchors: full/branch pass for valid anchors, reject deleted anchor on unchanged doc with zero side effects, and recover.
+	t.Run("html_anchor_deletion_breaks_unchanged_doc_and_recovers", func(t *testing.T) {
+		repo := seedRepo(
+			baseCfg,
+			"[row](docs/guide.md#row-id)\n[list](docs/guide.md#list-name)\n[atx](docs/guide.md#old)\n",
+			nil,
+		)
+		writeFile(repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
+		runGitStatusTest(t, repo, "add", "docs/guide.md")
+		runGitStatusTest(t, repo, "commit", "--amend", "--no-edit")
+		runGitStatusTest(t, repo, "checkout", "-b", "feat/html-anchor-check")
+		run := newInProc(repo)
+
+		if rc, _, errStr := run("check", "--full"); rc != 0 || errStr != "" {
+			t.Fatalf("valid HTML anchor check --full failed: rc=%d err=%s", rc, errStr)
+		}
+
+		// Delete <a id="row-id"> in W -> branch & full check both fail with ERR_CHECK_FAILED, stdout=="", zero repo side effects.
+		writeFile(repo, "docs/guide.md", "# Old\n\n| Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
+		snapFail := testutil.SnapshotDir(t, repo)
+		rcB, outB, errB := run("check", "--against", "v4")
+		testutil.AssertExitErrCode(t, rcB, outB, errB, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errB, "[dead_link] README.md:1:") || !strings.Contains(errB, "#row-id") {
+			t.Fatalf("expected README.md:1 #row-id dead_link, got: %s", errB)
+		}
+		rcF, outF, errF := run("check", "--full")
+		testutil.AssertExitErrCode(t, rcF, outF, errF, 1, errcode.ErrCheckFailed)
+		if !strings.Contains(errF, "#row-id") {
+			t.Fatalf("expected check --full #row-id dead_link, got: %s", errF)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapFail)
+
+		// Paired recovery: restore <a id="row-id"> -> both branch & full checks pass.
+		writeFile(repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n\nNote.\n")
+		snapRec := testutil.SnapshotDir(t, repo)
+		if rc, _, errStr := run("check", "--against", "v4"); rc != 0 || errStr != "" {
+			t.Fatalf("recovered branch check failed: rc=%d err=%s", rc, errStr)
+		}
+		if rc, _, errStr := run("check", "--full"); rc != 0 || errStr != "" {
+			t.Fatalf("recovered full check failed: rc=%d err=%s", rc, errStr)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRec)
+	})
 }

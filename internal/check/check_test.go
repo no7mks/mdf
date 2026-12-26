@@ -1400,3 +1400,85 @@ func TestSortAndDedupeFindingsAndTargetIndexReuse(t *testing.T) {
 		t.Fatalf("TargetIndex reuse performed %d redundant doc reads, want 0", docReads)
 	}
 }
+
+func TestBranchHTMLAnchorDeletionBreaksUnchangedDocAndRecovers(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"a": {Path: "pkg/a"}},
+	}
+
+	baseGuide := strings.Join([]string{
+		"# Guide",
+		"",
+		`<a id="keep-id"></a>`,
+		`| <a id="row-id"></a>Row 1 |`,
+		`- <a name="list-name"></a>Item 1`,
+		"",
+	}, "\n")
+	baseBlobs := map[string]string{
+		"pkg/a/f.go":       "package a\n",
+		"docs/system/a.md": "# A\n[f](../../pkg/a/f.go)\n[row](../guide.md#row-id)\n[keep](../guide.md#keep-id)\n",
+		"docs/guide.md":    baseGuide,
+		"README.md":        "# Readme\n[row](docs/guide.md#row-id)\n[list](docs/guide.md#list-name)\n[hist](never-existed.md)\n",
+	}
+	baseTree := treeOf(baseBlobs)
+
+	// Delete <a id="row-id"> and <a name="list-name"> from docs/guide.md while leaving README.md & docs/system/a.md untouched.
+	mutBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		mutBlobs[k] = v
+	}
+	mutBlobs["docs/guide.md"] = "# Guide\n\n<a id=\"keep-id\"></a>\n| Row 1 |\n- Item 1\n"
+	mutTree := treeOf(mutBlobs)
+
+	rep, err := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   mutTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     memBlobs(mutBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+
+	// Must report exactly 3 newly broken HTML anchor refs (README.md:2, README.md:3, docs/system/a.md:3),
+	// without leaking historical dead link (never-existed.md) or breaking surviving #keep-id.
+	if len(rep.Findings) != 3 {
+		t.Fatalf("expected 3 newly broken HTML anchor findings, got %+v", rep.Findings)
+	}
+	for _, f := range rep.Findings {
+		if f.Rule != check.RuleDeadLink {
+			t.Errorf("unexpected rule %q: %+v", f.Rule, f)
+		}
+		if strings.Contains(f.Message, "never-existed.md") || strings.Contains(f.Message, "#keep-id") {
+			t.Errorf("historical debt or surviving anchor leaked: %+v", f)
+		}
+	}
+
+	// Paired recovery: restoring the deleted HTML anchors + adding harmless prose passes ModeBranch cleanly.
+	recBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		recBlobs[k] = v
+	}
+	recBlobs["docs/guide.md"] = baseGuide + "\nExtra prose.\n"
+	recTree := treeOf(recBlobs)
+	if _, recErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   recTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     memBlobs(recBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	}); recErr != nil {
+		t.Fatalf("paired recovery after restoring HTML anchors failed: %v", recErr)
+	}
+}
