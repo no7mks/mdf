@@ -193,7 +193,7 @@ func getSharedTestMdfBin(t *testing.T) string {
 			return
 		}
 		out := filepath.Join(dir, dist.HostTarget().BinaryName())
-		cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", out, "./cmd/mdf")
+		cmd := exec.Command("go", "build", "-buildvcs=true", "-o", out, "./cmd/mdf")
 		cmd.Dir = repoRoot
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 		if b, err := cmd.CombinedOutput(); err != nil {

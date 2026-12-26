@@ -74,10 +74,49 @@ func findRepoRootForDist() (string, error) {
 	}
 }
 
+func cleanRepoRootCommit(repoRoot string) (string, bool) {
+	gitEnv := cleanGitEnv(os.Environ())
+	stCmd := exec.Command("git", "status", "--porcelain=v1")
+	stCmd.Dir = repoRoot
+	stCmd.Env = gitEnv
+	stOut, err := stCmd.Output()
+	if err != nil || len(bytes.TrimSpace(stOut)) != 0 {
+		return "", false
+	}
+	revCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+	revCmd.Dir = repoRoot
+	revCmd.Env = gitEnv
+	revOut, err := revCmd.Output()
+	if err != nil {
+		return "", false
+	}
+	sha := strings.TrimSpace(string(revOut))
+	if !config.IsLowerHexLen(sha, 40) {
+		return "", false
+	}
+	return sha, true
+}
+
 func buildMDFBinaryFromRepoCopy(variantTag string) (string, error) {
 	repoRoot, err := findRepoRootForDist()
 	if err != nil {
 		return "", err
+	}
+	if variantTag == "" {
+		if _, clean := cleanRepoRootCommit(repoRoot); clean {
+			outDir, err := os.MkdirTemp("", "mdf-4b-bin-*")
+			if err != nil {
+				return "", err
+			}
+			binPath := filepath.Join(outDir, HostTarget().BinaryName())
+			cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, "./cmd/mdf")
+			cmd.Dir = repoRoot
+			cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return "", fmt.Errorf("go build clean host: %w\n%s", err, out)
+			}
+			return binPath, nil
+		}
 	}
 	tmpSrc, err := os.MkdirTemp("", "mdf-4b-src-*")
 	if err != nil {
@@ -200,7 +239,7 @@ func buildMDFBinaryFromRepoCopy(variantTag string) (string, error) {
 		return "", err
 	}
 	binPath := filepath.Join(outDir, HostTarget().BinaryName())
-	cmd := exec.Command("go", "build", "-trimpath", "-buildvcs=true", "-ldflags=-s -w", "-o", binPath, "./cmd/mdf")
+	cmd := exec.Command("go", "build", "-buildvcs=true", "-o", binPath, "./cmd/mdf")
 	cmd.Dir = tmpSrc
 	cmd.Env = mergeEnv(os.Environ(), "CGO_ENABLED=0", "GOPROXY=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
