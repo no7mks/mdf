@@ -1010,3 +1010,42 @@ func TestScopeDistSourceAndArtifactExclusion(t *testing.T) {
 			pExcl.Worktree.Check, pExcl.Worktree.Fact, pExcl.Head.Check, pExcl.Head.Fact)
 	}
 }
+
+func TestPathMatchesPrefixBoundaries(t *testing.T) {
+	cases := []struct {
+		p, prefix string
+		want      bool
+	}{
+		{"", "", false},
+		{"a", "", false},
+		{"a/b", "", false},
+		{"", ".", true},
+		{".", ".", true},
+		{"a", ".", true},
+		{"pkg/a/f.go", ".", true},
+		{"a", "a", true},
+		{"a/b", "a", true},
+		{"a/b/c", "a/b", true},
+		{"pkg/auth", "pkg/auth", true},
+		{"pkg/auth/x.go", "pkg/auth", true},
+		{"pkg/authz/x.go", "pkg/auth", false},
+		{"pkg/auth2", "pkg/auth", false},
+		{"pkg/m0000/f.go", "pkg/m000", false},
+		{"a2", "a", false},
+		{"a/bc", "a/b", false},
+		{"pkg", "pkg/auth", false},
+		{"", "pkg/auth", false},
+		{"a/", "a/", true},
+		{"a//b", "a/", true},
+		{"a/b", "a/", false},
+		{"x/界", "x/界", true},
+		{"x/界/a", "x/界", true},
+		{"x/界二", "x/界", false},
+		{"x/界二/a", "x/界", false},
+	}
+	for _, tc := range cases {
+		if got := scope.PathMatchesPrefix(tc.p, tc.prefix); got != tc.want {
+			t.Errorf("PathMatchesPrefix(%q, %q) = %v, want %v", tc.p, tc.prefix, got, tc.want)
+		}
+	}
+}
