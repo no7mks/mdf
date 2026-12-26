@@ -92,3 +92,400 @@ jobs:
             -f commit_title="chore(delivery): 合入 PR #$PR_NUMBER" \
             -f merge_method=merge \
             -f sha="$HEAD_SHA"
+
+  cold-start-windows:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Native Windows PowerShell 5.1 cold-start verification
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          function Format-WinArg {
+            param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arg)
+            if ($Arg.Length -eq 0) { return '""' }
+            if ($Arg -notmatch '[\s"]') { return $Arg }
+            $sb = New-Object System.Text.StringBuilder
+            [void]$sb.Append('"')
+            $bs = 0
+            for ($i = 0; $i -lt $Arg.Length; $i++) {
+              $ch = $Arg[$i]
+              if ($ch -eq '\') {
+                $bs++
+              } elseif ($ch -eq '"') {
+                [void]$sb.Append('\', $bs * 2 + 1)
+                [void]$sb.Append('"')
+                $bs = 0
+              } else {
+                if ($bs -gt 0) {
+                  [void]$sb.Append('\', $bs)
+                  $bs = 0
+                }
+                [void]$sb.Append($ch)
+              }
+            }
+            if ($bs -gt 0) { [void]$sb.Append('\', $bs * 2) }
+            [void]$sb.Append('"')
+            return $sb.ToString()
+          }
+
+          function Invoke-Native {
+            param(
+              [Parameter(Mandatory = $true)][string]$FilePath,
+              [string[]]$ArgumentList = @(),
+              [string]$WorkingDirectory = (Get-Location).ProviderPath,
+              [hashtable]$EnvSet = @{},
+              [string[]]$EnvRemove = @()
+            )
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $FilePath
+            $psi.Arguments = (($ArgumentList | ForEach-Object { Format-WinArg $_ }) -join ' ')
+            $psi.WorkingDirectory = $WorkingDirectory
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+            foreach ($k in $EnvRemove) {
+              if ($psi.EnvironmentVariables.ContainsKey($k)) {
+                $psi.EnvironmentVariables.Remove($k)
+              }
+            }
+            foreach ($k in $EnvSet.Keys) {
+              $psi.EnvironmentVariables[$k] = [string]$EnvSet[$k]
+            }
+            $proc = New-Object System.Diagnostics.Process
+            $proc.StartInfo = $psi
+            [void]$proc.Start()
+            $outTask = $proc.StandardOutput.ReadToEndAsync()
+            $errTask = $proc.StandardError.ReadToEndAsync()
+            $proc.WaitForExit()
+            $res = [pscustomobject]@{
+              ExitCode = $proc.ExitCode
+              Stdout   = $outTask.GetAwaiter().GetResult()
+              Stderr   = $errTask.GetAwaiter().GetResult()
+            }
+            $proc.Dispose()
+            return $res
+          }
+
+          function Get-DirSnapshot {
+            param([Parameter(Mandatory = $true)][string]$RootDir)
+            $fullRoot = [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/')
+            $prefixLen = $fullRoot.Length + 1
+            $entries = New-Object System.Collections.Generic.List[string]
+            foreach ($item in @(Get-ChildItem -LiteralPath $fullRoot -Recurse -Force)) {
+              $rel = $item.FullName.Substring($prefixLen).Replace('\', '/')
+              if ($item.PSIsContainer) {
+                $entries.Add("D|$rel")
+              } else {
+                $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $item.FullName).Hash.ToLowerInvariant()
+                $entries.Add("F|$rel|$hash")
+              }
+            }
+            $entries.Sort([System.StringComparer]::Ordinal)
+            return ($entries -join "`n")
+          }
+
+          # 1) Prep PATH: strip directories containing pwsh or global mdf, retain system + go + git + PS 5.1.
+          if ([string]::IsNullOrWhiteSpace($env:GITHUB_SHA)) { throw 'GITHUB_SHA is empty' }
+          if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { throw 'RUNNER_TEMP is empty' }
+          $cleanPath = @()
+          foreach ($entry in ($env:PATH -split ';')) {
+            $dir = $entry.Trim().Trim('"')
+            if (-not $dir) { continue }
+            $banned = $false
+            foreach ($name in @('pwsh.exe', 'pwsh', 'mdf.exe', 'mdf.cmd', 'mdf.bat', 'mdf.ps1', 'mdf')) {
+              if (Test-Path -LiteralPath (Join-Path $dir $name) -PathType Leaf) {
+                $banned = $true
+                break
+              }
+            }
+            if (-not $banned) { $cleanPath += $dir }
+          }
+          $env:PATH = ($cleanPath -join ';')
+
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or $PSVersionTable.PSEdition -ne 'Desktop') {
+            throw "Expected Windows PowerShell 5.1 Desktop, got $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          }
+          $ps51 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $psCmd = Get-Command powershell -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $psCmd -or -not [string]::Equals([System.IO.Path]::GetFullPath($psCmd.Source), [System.IO.Path]::GetFullPath($ps51), [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Expected powershell at $ps51, got $(if ($psCmd) { $psCmd.Source } else { '<null>' })"
+          }
+          $goCmd = Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          $gitCmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $goCmd) { throw 'go not found in prep PATH' }
+          if ($null -eq $gitCmd) { throw 'git not found in prep PATH' }
+          if ($null -ne (Get-Command pwsh -ErrorAction SilentlyContinue)) { throw 'pwsh unexpectedly present in prep PATH' }
+          if ($null -ne (Get-Command mdf -ErrorAction SilentlyContinue)) { throw 'mdf unexpectedly present in prep PATH' }
+
+          $goExe = $goCmd.Source
+          $gitExe = $gitCmd.Source
+          $repoDir = (Get-Location).ProviderPath
+          Write-Output "PREP_AUDIT ps=$($PSVersionTable.PSVersion) edition=$($PSVersionTable.PSEdition) powershell=$($psCmd.Source) go=$goExe git=$gitExe"
+
+          # 2) Verify HEAD == GITHUB_SHA and clean worktree.
+          $revRes = Invoke-Native -FilePath $gitExe -ArgumentList @('rev-parse', '--verify', 'HEAD^{commit}') -WorkingDirectory $repoDir
+          if ($revRes.ExitCode -ne 0) { throw "git rev-parse failed: $($revRes.Stderr)" }
+          $headSha = $revRes.Stdout.Trim()
+          if ($headSha -cne $env:GITHUB_SHA) {
+            throw "HEAD ($headSha) != GITHUB_SHA ($($env:GITHUB_SHA))"
+          }
+          $stRes = Invoke-Native -FilePath $gitExe -ArgumentList @('status', '--porcelain=v1') -WorkingDirectory $repoDir
+          if ($stRes.ExitCode -ne 0 -or -not [string]::IsNullOrEmpty($stRes.Stdout.Trim())) {
+            throw "Repository worktree is not clean: $($stRes.Stdout)$($stRes.Stderr)"
+          }
+          Write-Output "HEAD_AUDIT head=$headSha clean=true"
+
+          # 3) Single 6-platform bundle build & verification for current GITHUB_SHA.
+          $workRoot = Join-Path $env:RUNNER_TEMP ('mdf-win-cs-' + [System.Guid]::NewGuid().ToString('N'))
+          $bundleDir = Join-Path $workRoot 'prebuilt-6plat'
+          $isoCfg = Join-Path $workRoot 'iso-cfg'
+          $prepCache = Join-Path $workRoot 'prep-cache'
+          [void](New-Item -ItemType Directory -Path $bundleDir -Force)
+          [void](New-Item -ItemType Directory -Path $isoCfg -Force)
+
+          $buildRes = Invoke-Native -FilePath $goExe `
+            -ArgumentList @('test', '-count=1', '-v', '-run', '^TestReleasePrebuiltBundle$', './internal/dist', "-dist.write-bundle=$bundleDir") `
+            -WorkingDirectory $repoDir `
+            -EnvSet @{
+              CGO_ENABLED            = '0'
+              GOPROXY                = 'off'
+              GOSUMDB                = 'off'
+              MDF_DIST_WANT_REVISION = $env:GITHUB_SHA
+              MDF_CONFIG_HOME        = $isoCfg
+              MDF_CACHE_HOME         = $prepCache
+            } `
+            -EnvRemove @('MDF_DIST_PREBUILT_DIR', 'MDF_TEST_TIER', 'MDF_PERF_10K')
+          $buildOut = $buildRes.Stdout + $buildRes.Stderr
+          Write-Output $buildOut
+          if ($buildRes.ExitCode -ne 0) { throw "TestReleasePrebuiltBundle exited $($buildRes.ExitCode)" }
+          if ($buildOut -cnotmatch '(?m)^--- PASS: TestReleasePrebuiltBundle\b') { throw 'Missing PASS line for TestReleasePrebuiltBundle' }
+          if ($buildOut -cmatch '(?m)^\s*--- SKIP:') { throw 'Unexpected SKIP in TestReleasePrebuiltBundle' }
+          if ($buildOut -like '*testing: warning: no tests to run*') { throw 'Empty test selection in TestReleasePrebuiltBundle' }
+
+          $checksumsPath = Join-Path $bundleDir 'checksums.txt'
+          if (-not (Test-Path -LiteralPath $checksumsPath -PathType Leaf)) { throw 'Missing checksums.txt in bundle' }
+          $checksumsSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $checksumsPath).Hash.ToLowerInvariant()
+          $checksumsText = [System.IO.File]::ReadAllText($checksumsPath)
+          Write-Output "BUNDLE_CHECKSUMS_SHA256=$checksumsSha"
+          Write-Output $checksumsText
+          $wantWinBinSha = $null
+          foreach ($line in $checksumsText.Split("`n")) {
+            if ($line -cmatch '^([0-9a-f]{64})  mdf-windows-amd64\.exe$') {
+              $wantWinBinSha = $Matches[1]
+              break
+            }
+          }
+          if (-not $wantWinBinSha) { throw 'checksums.txt missing mdf-windows-amd64.exe entry' }
+
+          # 4) Reuse existing dual E2E/cold-start tests against the prebuilt bundle (zero rebuild).
+          $dualRes = Invoke-Native -FilePath $goExe `
+            -ArgumentList @('test', '-count=1', '-timeout=120s', '-v', '-run', '^(TestE2EReleaseSixPlatformBundleAndDualTrack|TestBootPs1RealColdStartMatrixN4B5)$', './internal/dist') `
+            -WorkingDirectory $repoDir `
+            -EnvSet @{
+              CGO_ENABLED            = '0'
+              GOPROXY                = 'off'
+              GOSUMDB                = 'off'
+              MDF_TEST_TIER          = 'release'
+              MDF_DIST_PREBUILT_DIR  = $bundleDir
+              MDF_DIST_WANT_REVISION = $env:GITHUB_SHA
+              MDF_CONFIG_HOME        = $isoCfg
+              MDF_CACHE_HOME         = $prepCache
+            } `
+            -EnvRemove @('MDF_PERF_10K')
+          $dualOut = $dualRes.Stdout + $dualRes.Stderr
+          Write-Output $dualOut
+          if ($dualRes.ExitCode -ne 0) { throw "Dual Windows dist tests exited $($dualRes.ExitCode)" }
+          if ($dualOut -cnotmatch '(?m)^--- PASS: TestE2EReleaseSixPlatformBundleAndDualTrack\b') { throw 'Missing PASS line for TestE2EReleaseSixPlatformBundleAndDualTrack' }
+          if ($dualOut -cnotmatch '(?m)^--- PASS: TestBootPs1RealColdStartMatrixN4B5\b') { throw 'Missing PASS line for TestBootPs1RealColdStartMatrixN4B5' }
+          if ($dualOut -cmatch '(?m)^\s*--- SKIP:') { throw 'Unexpected SKIP in dual Windows dist tests' }
+          if ($dualOut -like '*testing: warning: no tests to run*') { throw 'Empty test selection in dual Windows dist tests' }
+
+          # 5) Direct cold-start sample repo (spaces, local file:/// URI, independent caches, minimal PATH, #103 recovery).
+          $winBin = Join-Path $bundleDir 'mdf-windows-amd64.exe'
+          $bundleUri = ([System.Uri]$bundleDir).AbsoluteUri.TrimEnd('/')
+          $missingUri = ([System.Uri](Join-Path $workRoot 'missing-assets')).AbsoluteUri.TrimEnd('/')
+          $sampleRepo = Join-Path $workRoot 'sample repo with spaces'
+          $initCache = Join-Path $workRoot 'init-cache'
+          $coldCache = Join-Path $workRoot 'cold-cache'
+          $discCache = Join-Path $workRoot 'disc-cache'
+          [void](New-Item -ItemType Directory -Path $sampleRepo -Force)
+
+          foreach ($gitArgs in @(
+            @('init'),
+            @('symbolic-ref', 'HEAD', 'refs/heads/main'),
+            @('config', 'user.name', 'MDF WinCI'),
+            @('config', 'user.email', 'win-ci@example.invalid'),
+            @('config', 'commit.gpgsign', 'false')
+          )) {
+            $g = Invoke-Native -FilePath $gitExe -ArgumentList $gitArgs -WorkingDirectory $sampleRepo
+            if ($g.ExitCode -ne 0) { throw "git $($gitArgs -join ' ') failed: $($g.Stdout)$($g.Stderr)" }
+          }
+          [System.IO.File]::WriteAllText((Join-Path $sampleRepo 'README.md'), "# Windows cold-start sample`n", (New-Object System.Text.UTF8Encoding($false)))
+          foreach ($gitArgs in @(@('add', '.'), @('commit', '-m', 'init'))) {
+            $g = Invoke-Native -FilePath $gitExe -ArgumentList $gitArgs -WorkingDirectory $sampleRepo
+            if ($g.ExitCode -ne 0) { throw "git $($gitArgs -join ' ') failed: $($g.Stdout)$($g.Stderr)" }
+          }
+
+          $planRes = Invoke-Native -FilePath $winBin `
+            -ArgumentList @('init', '--plan', '--version', 'v4.0.0', '--release-base-url', $bundleUri) `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{ MDF_CACHE_HOME = $initCache; MDF_CONFIG_HOME = $isoCfg }
+          if ($planRes.ExitCode -ne 0 -or $planRes.Stderr -ne '') {
+            throw "mdf init --plan failed: rc=$($planRes.ExitCode) stderr=$($planRes.Stderr)"
+          }
+          $planJson = $planRes.Stdout | ConvertFrom-Json
+          if (-not $planJson.ok -or $planJson.data.candidate_checksums_sha256 -cne $checksumsSha) {
+            throw "mdf init --plan candidate_checksums_sha256 mismatch: $($planRes.Stdout)"
+          }
+
+          $initRes = Invoke-Native -FilePath $winBin `
+            -ArgumentList @('init', '--version', 'v4.0.0', '--checksums-sha256', $checksumsSha, '--release-base-url', $bundleUri) `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{ MDF_CACHE_HOME = $initCache; MDF_CONFIG_HOME = $isoCfg }
+          if ($initRes.ExitCode -ne 0 -or $initRes.Stderr -ne '') {
+            throw "mdf init failed: rc=$($initRes.ExitCode) stderr=$($initRes.Stderr)"
+          }
+
+          $gitDir = Split-Path -Parent $gitExe
+          $minPath = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem;$env:SystemRoot\System32\WindowsPowerShell\v1.0;$gitDir"
+          $auditScript = Join-Path $workRoot 'audit-minpath.ps1'
+          $auditBody = @'
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1 -or $PSVersionTable.PSEdition -ne 'Desktop') {
+            throw "Unexpected child PowerShell: $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
+          }
+          $g = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($null -eq $g -or -not [string]::Equals([System.IO.Path]::GetFullPath($g.Source), [System.IO.Path]::GetFullPath($env:MDF_EXPECT_GIT_EXE), [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Minimal PATH git mismatch: got $(if ($g) { $g.Source } else { '<null>' }), want $($env:MDF_EXPECT_GIT_EXE)"
+          }
+          foreach ($banned in @('pwsh', 'mdf', 'go', 'python', 'python3')) {
+            $found = Get-Command $banned -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($null -ne $found) { throw "Forbidden command '$banned' leaked into minimal PATH: $($found.Source)" }
+          }
+          Write-Output "MIN_PATH_AUDIT_OK ps=$($PSVersionTable.PSVersion) edition=$($PSVersionTable.PSEdition) git=$($g.Source)"
+          '@
+          [System.IO.File]::WriteAllText($auditScript, $auditBody, (New-Object System.Text.UTF8Encoding($false)))
+
+          $auditRes = Invoke-Native -FilePath $ps51 `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $auditScript) `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{ PATH = $minPath; MDF_EXPECT_GIT_EXE = $gitExe }
+          Write-Output ($auditRes.Stdout + $auditRes.Stderr)
+          if ($auditRes.ExitCode -ne 0 -or $auditRes.Stdout -notlike '*MIN_PATH_AUDIT_OK*') {
+            throw "Minimal PATH audit failed: rc=$($auditRes.ExitCode)"
+          }
+
+          $bootPs1 = Join-Path $sampleRepo '.agents\skills\mdf\boot.ps1'
+
+          # 5a) Empty-cache cold start under minimal PATH.
+          $coldRes = Invoke-Native -FilePath $ps51 `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootPs1, 'status') `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{
+              PATH                 = $minPath
+              MDF_NO_SHIM          = '1'
+              MDF_CACHE_HOME       = $coldCache
+              MDF_CONFIG_HOME      = $isoCfg
+              MDF_RELEASE_BASE_URL = $bundleUri
+            }
+          if ($coldRes.ExitCode -ne 0 -or $coldRes.Stderr -ne '') {
+            throw "Empty-cache cold start failed: rc=$($coldRes.ExitCode) stderr=$($coldRes.Stderr) stdout=$($coldRes.Stdout)"
+          }
+          $coldJson = $coldRes.Stdout | ConvertFrom-Json
+          if (-not $coldJson.ok) { throw "Empty-cache cold start status not ok: $($coldRes.Stdout)" }
+
+          $slotParent = Join-Path $coldCache 'versions\v4.0.0\windows-amd64'
+          $slotDir = Join-Path $slotParent $checksumsSha.Substring(0, 16)
+          $readyPath = Join-Path $slotDir '.ready'
+          if (-not (Test-Path -LiteralPath $readyPath -PathType Leaf)) { throw "Missing .ready at $readyPath" }
+          $readyObj = [System.IO.File]::ReadAllText($readyPath) | ConvertFrom-Json
+          if ($readyObj.version -cne 'v4.0.0' -or $readyObj.goos -cne 'windows' -or $readyObj.goarch -cne 'amd64' -or $readyObj.pin_checksums_sha256 -cne $checksumsSha -or $readyObj.binary_sha256 -cne $wantWinBinSha) {
+            throw ".ready metadata mismatch: ver=$($readyObj.version) plat=$($readyObj.goos)/$($readyObj.goarch) pin=$($readyObj.pin_checksums_sha256) bin=$($readyObj.binary_sha256)"
+          }
+          foreach ($relAsset in @('mdf.exe', 'skill\SKILL.md', 'skill\agents\openai.yaml')) {
+            $p = Join-Path $slotDir $relAsset
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) {
+              throw "Missing or empty staged asset: $p"
+            }
+          }
+          $tmpResidue = @(Get-ChildItem -LiteralPath $slotParent -Force | Where-Object { $_.Name -like '.tmp.*' })
+          if ($tmpResidue.Count -ne 0) { throw "Unexpected .tmp.* residue in $slotParent" }
+          Write-Output "COLD_START_OK slot=$slotDir"
+
+          # 5b) Disconnected hot-cache pass-through.
+          $hotRes = Invoke-Native -FilePath $ps51 `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootPs1, 'status') `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{
+              PATH                 = $minPath
+              MDF_NO_SHIM          = '1'
+              MDF_CACHE_HOME       = $coldCache
+              MDF_CONFIG_HOME      = $isoCfg
+              MDF_RELEASE_BASE_URL = $missingUri
+            }
+          if ($hotRes.ExitCode -ne 0 -or $hotRes.Stderr -ne '' -or -not ($hotRes.Stdout | ConvertFrom-Json).ok) {
+            throw "Disconnected hot-cache failed: rc=$($hotRes.ExitCode) stderr=$($hotRes.Stderr)"
+          }
+          Write-Output 'HOT_CACHE_DISCONNECTED_OK'
+
+          # 5c) #103 paired negative: empty-cache disconnected + poisoned mdf.cmd in PATH.
+          $poisonDir = Join-Path $workRoot 'poison-bin'
+          $poisonMarker = Join-Path $workRoot 'poison-executed.marker'
+          [void](New-Item -ItemType Directory -Path $poisonDir -Force)
+          [System.IO.File]::WriteAllText((Join-Path $poisonDir 'mdf.cmd'), "@echo off`r`necho POISONED>`"%MDF_POISON_MARKER%`"`r`nexit /b 99`r`n", [System.Text.Encoding]::ASCII)
+          $poisonPath = "$poisonDir;$minPath"
+          $snapBefore = Get-DirSnapshot -RootDir $sampleRepo
+
+          $negRes = Invoke-Native -FilePath $ps51 `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootPs1, 'status') `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{
+              PATH                 = $poisonPath
+              MDF_POISON_MARKER    = $poisonMarker
+              MDF_NO_SHIM          = '1'
+              MDF_CACHE_HOME       = $discCache
+              MDF_CONFIG_HOME      = $isoCfg
+              MDF_RELEASE_BASE_URL = $missingUri
+            }
+          if ($negRes.ExitCode -ne 1) { throw "Expected exit 1 on disconnected empty cache, got $($negRes.ExitCode)" }
+          if ($negRes.Stdout -ne '') { throw "Expected empty stdout on error path, got: $($negRes.Stdout)" }
+          if (-not $negRes.Stderr.Contains('[ERR_DIST_FETCH_FAILED]')) { throw "Expected [ERR_DIST_FETCH_FAILED], got: $($negRes.Stderr)" }
+          if (Test-Path -LiteralPath $poisonMarker) { throw 'Poisoned PATH mdf.cmd was executed!' }
+          if (Test-Path -LiteralPath $discCache) { throw "Disconnected empty cache created $discCache" }
+          $snapAfter = Get-DirSnapshot -RootDir $sampleRepo
+          if ($snapAfter -cne $snapBefore) { throw 'Sample repo (including .git/**) changed during rejected cold start' }
+
+          # 5d) #103 paired in-place recovery on the exact same sample repo and cache path.
+          $recRes = Invoke-Native -FilePath $ps51 `
+            -ArgumentList @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $bootPs1, 'status') `
+            -WorkingDirectory $sampleRepo `
+            -EnvSet @{
+              PATH                 = $minPath
+              MDF_NO_SHIM          = '1'
+              MDF_CACHE_HOME       = $discCache
+              MDF_CONFIG_HOME      = $isoCfg
+              MDF_RELEASE_BASE_URL = $bundleUri
+            }
+          if ($recRes.ExitCode -ne 0 -or $recRes.Stderr -ne '' -or -not ($recRes.Stdout | ConvertFrom-Json).ok) {
+            throw "Paired in-place recovery failed: rc=$($recRes.ExitCode) stderr=$($recRes.Stderr)"
+          }
+          if (Test-Path -LiteralPath $poisonMarker) { throw 'Poisoned PATH mdf.cmd was executed during recovery!' }
+          Write-Output 'WINDOWS_COLD_START_ALL_PASSED'

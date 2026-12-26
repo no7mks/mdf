@@ -78,3 +78,4 @@ done <<< "$PROD_PKGS"
 - `.github/workflows/ci.yml` 的 `test` job 覆盖 `push`（`v4`、`master`、`release/**`、`support/**`）与 `pull_request`（`v4`、`master`、`support/**`，含 Draft）。
 - 演进期 `auto-merge` job 仅在 `needs: [test]` 通过、`base == v4`、非 Draft、同仓 Owner 时，以精确 `head.sha` 执行 `merge_method=merge`（禁用 rebase/squash/ff-only）。
 - 当 PR 触及 `.github/workflows/*`（含重命名迁入或迁出）时，`auto-merge` 会打印指引并 `exit 0` 安全跳过，由维护者凭 `workflow` scope 手动执行 `gh pr merge <PR> --merge`。
+- `.github/workflows/ci.yml` 在 `push` `release/**`（精确匹配 `refs/heads/release/`）时并行运行只读 `cold-start-windows` job（`windows-latest`、`permissions: contents: read`、`persist-credentials: false`），在 Windows PowerShell 5.1 下单次预构建并验证当前提交的原生冷启动与 `#103` 恢复闭环（普通 PR 与 `v4`/`support/**` 零额外负载）；`skills/mdf/SKILL.md` 5 章节已完整内嵌且受 `< 30 KiB` 硬限约束。

@@ -49,7 +49,7 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | --- | --- | --- |
 | [`internal/errcode`](../../internal/errcode/errcode.go) | Layer 0a | 定义 `Code`、`*Error`、`New`、`Wrap`、`CodeOf` 及稳定机器错误码（覆盖 CLI/配置/pin/Git/check/worktree/forge 错误域）。 |
 | [`internal/dispatch`](../../internal/dispatch/dispatch.go) | Layer 0a | 纯标准库被动 JSON `Envelope`、`Hint`、`AgentPref` 与 `WriteJSON`；零内部依赖、零外部 Agent CLI 调用。 |
-| [`skills/mdf`](../../skills/mdf/embed_core.go) | Layer 0a | 编译期同目录嵌入 `SKILL.md`（预设 5 章节槽位，硬限 `< 30 KB`）、`agents/openai.yaml`、双平台薄入口引导器 `boot.{sh,ps1}` 与下游无头 CI 模板 `ci-headless.yml`。 |
+| [`skills/mdf`](../../skills/mdf/embed_core.go) | Layer 0a | 编译期同目录嵌入 `SKILL.md`（完整内嵌 5 章节用户指引，硬限 `< 30 KB`）、`agents/openai.yaml`、双平台薄入口引导器 `boot.{sh,ps1}` 与下游无头 CI 模板 `ci-headless.yml`。 |
 | [`internal/config`](../../internal/config/config.go) | Layer 0b | 零第三方依赖受限 YAML 子集解析、Repo-Scope/User-Scope 分键硬隔离（含 Repo-Scope `feishu_space_uri` 校验与模块可选精确多路径 `paths:` 排序去嵌套归一）、路径越界拦截、`depends_on` 环检测、单源严格 SemVer/Hex 原语与对称双端 pin 校验（顶部唯一锚点、禁 symlink/单侧脚本/`+build`）。 |
 | [`internal/gitprobe`](../../internal/gitprobe/probe.go) | Layer 1 | 纯 Go `.git`/`commondir`/`shallow` 发现与默认 `PATH` `git` 两波 `O(1)` 只读批量探针（常规 `<= 5`、极值 `<= 8`、`1→1,000` 不递增、零 `.git` 写入），构造共享底座的 `B / H / W` `TreeView`。 |
 | [`internal/scope`](../../internal/scope/scope.go) | Layer 1 | `permanent`/`deploy`/`delivery` 分支分类、文档与受管 4 薄入口文件 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh,boot.ps1}` 硬隔离（不隔离未知脚本与本仓 `skills/mdf/**`）、历史损坏配置保守回退、`code_digest`/`verify`/`fact`/`check` 四域投影。 |
@@ -71,5 +71,5 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | [`cmd/mdf`](../../cmd/mdf/main.go) | Layer 4 | 极薄 `main()`、确定性 `O(1)` 命令表 `Registry`（支持 `Hidden` 内部协议 `__dist`）、`provider.go` 统一解析与分文件 `init()` 自注册命令（`help`、`status`、`check`、`validate`、`jot`、`rfc`、`prp`、`tree`、`next?`、`start`、`fix`、`to`、`clarify`、`design`、`implement`、`squash`、`verify`、`cr`、`code-review`、`fa`、`fact-audit`、`fu`、`fact-update`、`consolidate`、`release-notes`、`publish`、`next`、`deliver`、`pr`、`merge`、`close-out`、`init`、`upgrade`）。 |
 | [`internal/testutil`](../../internal/testutil/testutil.go) | Layer 4 | 测试专用：`AssertErrCode`、`AssertExitErrCode`、`SnapshotDir`、`AssertRepoUnchanged`、`InitTempGitRepo`、`BuildSynthRepo`、`BuildSynthCheckRepo`、`GitCallCounter`、`RequireReleaseTier`；生产代码严禁引用。 |
 | [`.mdf/config.yaml`](../../.mdf/config.yaml) | Config | 本仓自身 Repo-Scope 配置（`trunk: v4`，`merge_mode: pr`，声明当前已落位各模块及其 `depends_on`，无薄入口、无 pin；模块清单以该配置文件为准）。 |
-| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | CI | `test`（构建/`vet`/基础套件/`race`）与 `auto-merge`（`needs: [test]`、仅 `base == v4`、精确 SHA、`workflow` 变更安全让路）。 |
+| [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | CI | `test`（构建/`vet`/基础套件/`race`）、`auto-merge`（`needs: [test]`、仅 `base == v4`、精确 SHA、`workflow` 变更安全让路）与仅在 `push` `release/**` 时并行运行的只读 `cold-start-windows`（`windows-latest` `powershell.exe` 5.1 原生冷启动验证）。 |
 | [`.github/workflows/release.yml`](../../.github/workflows/release.yml) | CI | 严格 SemVer 2.0 tag 触发、6 平台静态打包与同轮 `TestReleasePrebuiltBundle` 闭环自检、`publish-release` 幂等校验上传（禁 `--clobber`）。 |
