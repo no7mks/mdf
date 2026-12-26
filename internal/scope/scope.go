@@ -634,9 +634,9 @@ func classifyExcludedDirSegment(p string) dirSegClass {
 			dir = dir[next+1:]
 		}
 		switch seg {
-		case "vendor", "node_modules", "gen", "generated":
+		case "vendor", "node_modules", "build", "gen", "generated":
 			return dirSegStrict
-		case "dist", "build":
+		case "dist":
 			class = dirSegArtifact
 		}
 	}
@@ -654,15 +654,6 @@ func isExplicitNonRootContractScope(p string, cfg config.RepoConfig) bool {
 			return true
 		}
 	}
-	factRoots := cfg.FactRoots
-	if len(factRoots) == 0 && !cfg.Present {
-		factRoots = config.DefaultFactRoots
-	}
-	for _, root := range factRoots {
-		if root != "" && root != "." && pathMatchesPrefix(p, root) {
-			return true
-		}
-	}
 	return false
 }
 
@@ -674,10 +665,10 @@ func IsExcludedDirSegment(p string) bool {
 }
 
 // IsExcludedDirForConfig reports whether p falls under a default-excluded third-party or
-// artifact directory segment under cfg. Third-party and generated directories (vendor,
-// node_modules, gen, generated) remain excluded by default; build-artifact directory names
-// (dist, build) are excluded by default outside explicit non-root source_roots, module paths,
-// or fact_roots so declared source code under dist/build directories is never silently dropped.
+// artifact directory segment under cfg. Third-party, build, and generated directories (vendor,
+// node_modules, build, gen, generated) remain excluded by default; dist is excluded by default
+// outside explicit non-root source_roots or module paths so declared source code under dist
+// directories is never silently dropped.
 func IsExcludedDirForConfig(p string, cfg config.RepoConfig) bool {
 	switch classifyExcludedDirSegment(p) {
 	case dirSegStrict:

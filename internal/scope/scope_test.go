@@ -936,9 +936,11 @@ func TestScopeDistSourceAndArtifactExclusion(t *testing.T) {
 		{"module-only pkg/dist without source_roots", modOnlyCfg, "pkg/dist/f.go", false},
 		{"nested pkg/a/dist source", cfg, "pkg/a/dist/out.go", false},
 		{"internal/dist source", cfg, "internal/dist/upgrade.go", false},
-		{"build dir under module", cfg, "pkg/a/build/run.go", false},
-		{"fact doc under dist dir", cfg, "docs/system/dist/overview.md", false},
-		{"default fact root dist dir", defaultCfg, "docs/system/dist/overview.md", false},
+		{"build dir under source_root stays excluded", cfg, "pkg/build/out.js", true},
+		{"build dir under module stays excluded", cfg, "pkg/a/build/out.js", true},
+		{"fact doc under build dir stays excluded", cfg, "docs/system/build/gen.md", true},
+		{"fact doc under dist dir stays excluded", cfg, "docs/system/dist/gen.md", true},
+		{"default fact root dist dir stays excluded", defaultCfg, "docs/system/dist/gen.md", true},
 		{"no slash filename", cfg, "dist.go", false},
 		{"top-level dist outside contract", cfg, "dist/out.md", true},
 		{"top-level build outside contract", cfg, "build/out.md", true},
@@ -959,13 +961,16 @@ func TestScopeDistSourceAndArtifactExclusion(t *testing.T) {
 	}
 
 	// Projection W & H consistency: tracked dist sources enter Check/Fact/Verify/CR;
-	// disposable_ignored and vendor stay empty across both Check and Fact.
+	// disposable_ignored, vendor, build, and fact-root dist/build stay empty across both Check and Fact.
 	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		"pkg/dist/f.go":                {Mode: "100644", OID: "d1"},
-		"pkg/a/dist/out.go":            {Mode: "100644", OID: "o1"},
-		"pkg/a/dist/ignored/out.js":    {Mode: "100644", OID: "i1"},
-		"pkg/a/vendor/lib.go":          {Mode: "100644", OID: "v1"},
-		"docs/system/dist/overview.md": {Mode: "100644", OID: "doc1"},
+		"pkg/dist/f.go":             {Mode: "100644", OID: "d1"},
+		"pkg/a/dist/out.go":         {Mode: "100644", OID: "o1"},
+		"pkg/a/dist/ignored/out.js": {Mode: "100644", OID: "i1"},
+		"pkg/a/vendor/lib.go":       {Mode: "100644", OID: "v1"},
+		"pkg/build/out.js":          {Mode: "100644", OID: "b1"},
+		"pkg/a/build/out.js":        {Mode: "100644", OID: "ab1"},
+		"docs/system/build/gen.md":  {Mode: "100644", OID: "db1"},
+		"docs/system/dist/gen.md":   {Mode: "100644", OID: "dd1"},
 	})
 	wSrc := base.Entries()
 	wSrc["pkg/dist/f.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "d2"}
@@ -991,12 +996,17 @@ func TestScopeDistSourceAndArtifactExclusion(t *testing.T) {
 	wExcl := base.Entries()
 	wExcl["pkg/a/dist/ignored/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "i2"}
 	wExcl["pkg/a/vendor/lib.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "v2"}
+	wExcl["pkg/build/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "b2"}
+	wExcl["pkg/a/build/out.js"] = gitprobe.TreeEntry{Mode: "100644", OID: "ab2"}
+	wExcl["docs/system/build/gen.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "db2"}
+	wExcl["docs/system/dist/gen.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "dd2"}
 	pExcl := scope.Project(scope.ProjectInput{
 		RepoRoot: "/repo",
 		Config:   cfg,
 		Probe:    gitprobe.ProbeResult{Branch: "feat/excl", B: base, H: gitprobe.NewTreeView(wExcl), W: gitprobe.NewTreeView(wExcl)},
 	})
-	if !pExcl.Worktree.Check.EmptyScope || !pExcl.Worktree.Fact.EmptyScope {
-		t.Errorf("disposable_ignored/vendor must keep Check & Fact empty, got check=%+v fact=%+v", pExcl.Worktree.Check, pExcl.Worktree.Fact)
+	if !pExcl.Worktree.Check.EmptyScope || !pExcl.Worktree.Fact.EmptyScope || !pExcl.Head.Check.EmptyScope || !pExcl.Head.Fact.EmptyScope {
+		t.Errorf("disposable_ignored/vendor/build/fact-root dist must keep Check & Fact empty, got W=(%+v,%+v) H=(%+v,%+v)",
+			pExcl.Worktree.Check, pExcl.Worktree.Fact, pExcl.Head.Check, pExcl.Head.Fact)
 	}
 }

@@ -2436,16 +2436,20 @@ modules:
       - docs/system/overview.md
 `
 	baseFiles := map[string]string{
-		"pkg/dist/f.go":                "package dist\n",
-		"pkg/dist/api.pb.go":           "package dist\n",
-		"pkg/dist/f_test.go":           "package dist\n",
-		"pkg/a/dist/out.go":            "package dist\n",
-		"pkg/a/dist/ignored/out.js":    "var x = 1;\n",
-		"pkg/a/vendor/lib.go":          "package vendor\n",
-		"internal/dist/upgrade.go":     "package dist\n",
-		"docs/system/dist/overview.md": "# Dist\nSee [f](../../../pkg/dist/f.go).\n",
-		"docs/system/a.md":             "# A\n",
-		"docs/system/overview.md":      "# Overview\nSee [u](../../internal/dist/upgrade.go).\n",
+		"pkg/dist/f.go":             "package dist\n",
+		"pkg/dist/api.pb.go":        "package dist\n",
+		"pkg/dist/f_test.go":        "package dist\n",
+		"pkg/a/dist/out.go":         "package dist\n",
+		"pkg/a/dist/ignored/out.js": "var x = 1;\n",
+		"pkg/a/vendor/lib.go":       "package vendor\n",
+		"pkg/build/out.js":          "var b = 1;\n",
+		"pkg/a/build/out.js":        "var ab = 1;\n",
+		"internal/dist/upgrade.go":  "package dist\n",
+		"docs/system/dist.md":       "# Dist\nSee [f](../../pkg/dist/f.go).\n",
+		"docs/system/dist/gen.md":   "# Gen Dist\n",
+		"docs/system/build/gen.md":  "# Gen Build\n",
+		"docs/system/a.md":          "# A\n",
+		"docs/system/overview.md":   "# Overview\nSee [u](../../internal/dist/upgrade.go).\n",
 	}
 
 	cases := []struct {
@@ -2454,7 +2458,7 @@ modules:
 		wantMod string
 		wantDoc string
 	}{
-		{"explicit pkg/dist module", "pkg/dist/f.go", "dist", "docs/system/dist/overview.md"},
+		{"explicit pkg/dist module", "pkg/dist/f.go", "dist", "docs/system/dist.md"},
 		{"nested pkg/a/dist source", "pkg/a/dist/out.go", "a", "docs/system/a.md"},
 		{"internal/dist source", "internal/dist/upgrade.go", "idist", "docs/system/overview.md"},
 	}
@@ -2516,9 +2520,9 @@ modules:
 		})
 	}
 
-	// Exclusions: generated, test, disposable_ignored, vendor under dist/a stay empty scope;
-	// editing FactDoc under docs/system/dist/ enters Fact audit.
-	t.Run("exclusions stay empty and dist fact doc enters audit", func(t *testing.T) {
+	// Exclusions: generated, test, disposable_ignored, vendor, build, and fact-root dist/build stay empty scope;
+	// editing normal FactDoc docs/system/dist.md enters Fact audit.
+	t.Run("exclusions stay empty and normal dist fact doc enters audit", func(t *testing.T) {
 		filesExcl := map[string]string{}
 		for k, v := range baseFiles {
 			filesExcl[k] = v
@@ -2527,19 +2531,23 @@ modules:
 		filesExcl["pkg/dist/f_test.go"] = "package dist\n// test\n"
 		filesExcl["pkg/a/dist/ignored/out.js"] = "var x = 2;\n"
 		filesExcl["pkg/a/vendor/lib.go"] = "package vendor\n// v2\n"
+		filesExcl["pkg/build/out.js"] = "var b = 2;\n"
+		filesExcl["pkg/a/build/out.js"] = "var ab = 2;\n"
+		filesExcl["docs/system/build/gen.md"] = "# Gen Build v2\n"
+		filesExcl["docs/system/dist/gen.md"] = "# Gen Dist v2\n"
 		rep, err := runMemAudit(t, newMemGitRunner(), cfgYAML, cfgYAML, baseFiles, filesExcl)
 		if err != nil || !rep.EmptyScope || rep.Status != fact.StatusPassed {
-			t.Fatalf("excluded dist/vendor/gen/test edits must stay empty, got %+v err=%v", rep, err)
+			t.Fatalf("excluded dist/build/vendor/gen/test edits must stay empty, got %+v err=%v", rep, err)
 		}
 
 		filesDoc := map[string]string{}
 		for k, v := range baseFiles {
 			filesDoc[k] = v
 		}
-		filesDoc["docs/system/dist/overview.md"] = "# Dist Updated\nSee [f](../../../pkg/dist/f.go).\n"
+		filesDoc["docs/system/dist.md"] = "# Dist Updated\nSee [f](../../pkg/dist/f.go).\n"
 		repDoc, err := runMemAudit(t, newMemGitRunner(), cfgYAML, cfgYAML, baseFiles, filesDoc)
-		if err != nil || repDoc.EmptyScope || !slices.Contains(repDoc.PrimaryDocs, "docs/system/dist/overview.md") {
-			t.Fatalf("docs/system/dist/overview.md edit must enter audit, got %+v err=%v", repDoc, err)
+		if err != nil || repDoc.EmptyScope || !slices.Contains(repDoc.PrimaryDocs, "docs/system/dist.md") {
+			t.Fatalf("docs/system/dist.md edit must enter audit, got %+v err=%v", repDoc, err)
 		}
 	})
 }

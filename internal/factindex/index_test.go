@@ -681,20 +681,26 @@ func TestFactIndexConfigAwareDistSourceAndExclusions(t *testing.T) {
 		"pkg/a/dist/out.go",
 		"pkg/a/dist/ignored/out.js",
 		"pkg/a/vendor/lib.go",
+		"pkg/build/out.js",
+		"pkg/a/build/out.js",
 		"pkg/other/dist/wild.go",
 		"internal/dist/upgrade.go",
 		"dist/out.md",
 		"build/out.md",
-		"docs/system/dist/overview.md",
+		"docs/system/dist.md",
+		"docs/system/dist/gen.md",
+		"docs/system/build/gen.md",
 		"docs/system/a.md",
 		"docs/system/overview.md",
 	)
 	blobs := map[string]string{
-		"dist/out.md":                  "# Dist\n[broken](missing.md)\n",
-		"build/out.md":                 "# Build\n[broken](missing.md)\n",
-		"docs/system/dist/overview.md": "# Dist\nSee [f](../../../pkg/dist/f.go).\n",
-		"docs/system/a.md":             "# A\nSee [out](../../pkg/a/dist/out.go).\n",
-		"docs/system/overview.md":      "# Overview\nSee [upgrade](../../internal/dist/upgrade.go).\n",
+		"dist/out.md":              "# Dist\n[broken](missing.md)\n",
+		"build/out.md":             "# Build\n[broken](missing.md)\n",
+		"docs/system/dist/gen.md":  "# Gen Dist\n[broken](missing.md)\n",
+		"docs/system/build/gen.md": "# Gen Build\n[broken](missing.md)\n",
+		"docs/system/dist.md":      "# Dist\nSee [f](../../pkg/dist/f.go).\n",
+		"docs/system/a.md":         "# A\nSee [out](../../pkg/a/dist/out.go).\n",
+		"docs/system/overview.md":  "# Overview\nSee [upgrade](../../internal/dist/upgrade.go).\n",
 	}
 
 	idx, err := factindex.Build(cfg, tree, memReader(blobs))
@@ -711,7 +717,14 @@ func TestFactIndexConfigAwareDistSourceAndExclusions(t *testing.T) {
 	if got := idx.SourceModule["internal/dist/upgrade.go"]; got != "idist" {
 		t.Errorf("SourceModule[internal/dist/upgrade.go] = %q, want idist", got)
 	}
-	for _, excluded := range []string{"pkg/dist/api.pb.go", "pkg/dist/f_test.go", "pkg/a/dist/ignored/out.js", "pkg/a/vendor/lib.go"} {
+	for _, excluded := range []string{
+		"pkg/dist/api.pb.go",
+		"pkg/dist/f_test.go",
+		"pkg/a/dist/ignored/out.js",
+		"pkg/a/vendor/lib.go",
+		"pkg/build/out.js",
+		"pkg/a/build/out.js",
+	} {
 		if _, ok := idx.SourceModule[excluded]; ok {
 			t.Errorf("excluded path %q must not enter SourceModule", excluded)
 		}
@@ -719,17 +732,28 @@ func TestFactIndexConfigAwareDistSourceAndExclusions(t *testing.T) {
 	if !reflect.DeepEqual(idx.UnownedSources, []string{"pkg/other/dist/wild.go"}) {
 		t.Errorf("UnownedSources = %v, want [pkg/other/dist/wild.go]", idx.UnownedSources)
 	}
-	if _, ok := idx.FactDocs["docs/system/dist/overview.md"]; !ok {
-		t.Errorf("docs/system/dist/overview.md must enter FactDocs")
+	if _, ok := idx.FactDocs["docs/system/dist.md"]; !ok {
+		t.Errorf("docs/system/dist.md must enter FactDocs")
+	}
+	for _, exclDoc := range []string{"docs/system/dist/gen.md", "docs/system/build/gen.md"} {
+		if _, ok := idx.FactDocs[exclDoc]; ok {
+			t.Errorf("excluded doc %q must not enter FactDocs", exclDoc)
+		}
+		if _, ok := idx.OrdinaryCheckDocs[exclDoc]; ok {
+			t.Errorf("excluded doc %q must not enter OrdinaryCheckDocs", exclDoc)
+		}
 	}
 	if len(idx.DeadLinks) != 0 {
-		t.Errorf("default-excluded dist/out.md and build/out.md must not produce dead links, got %+v", idx.DeadLinks)
+		t.Errorf("default-excluded dist/build docs must not produce dead links, got %+v", idx.DeadLinks)
 	}
 	if factindex.IsGeneratedFileForConfig("pkg/dist/f.go", cfg) {
 		t.Errorf("explicit pkg/dist/f.go must not be treated as generated under cfg")
 	}
-	if !factindex.IsGeneratedFileForConfig("pkg/dist/api.pb.go", cfg) || !factindex.IsGeneratedFileForConfig("dist/bundle.js", cfg) {
-		t.Errorf("generated filename or unconfigured top-level dist must remain excluded")
+	if !factindex.IsGeneratedFileForConfig("pkg/dist/api.pb.go", cfg) ||
+		!factindex.IsGeneratedFileForConfig("dist/bundle.js", cfg) ||
+		!factindex.IsGeneratedFileForConfig("pkg/build/out.js", cfg) ||
+		!factindex.IsGeneratedFileForConfig("pkg/a/build/out.js", cfg) {
+		t.Errorf("generated filename, unconfigured top-level dist, or build dir must remain excluded")
 	}
 }
 
