@@ -64,6 +64,7 @@ type Input struct {
 	BaseConfig   *config.RepoConfig
 	BaseTree     gitprobe.TreeView
 	TargetTree   gitprobe.TreeView
+	TargetIndex  *factindex.Index
 	CheckScope   scope.CheckScope
 	ReadBlob     factindex.BlobReader
 	ReadBaseBlob factindex.BlobReader
@@ -88,9 +89,13 @@ func Run(in Input) (Report, error) {
 }
 
 func runFull(in Input, thinFindings []Finding) (Report, error) {
-	idx, err := factindex.Build(in.Config, in.TargetTree, in.ReadBlob)
-	if err != nil {
-		return Report{}, err
+	idx := in.TargetIndex
+	if idx == nil {
+		var err error
+		idx, err = factindex.Build(in.Config, in.TargetTree, in.ReadBlob)
+		if err != nil {
+			return Report{}, err
+		}
 	}
 
 	var findings []Finding
@@ -620,7 +625,7 @@ func computeAffectedModules(
 		isBehavioralOrContract := scope.MatchesAnyPrefix(p, cfg.Contracts) ||
 			(!scope.IsHardIsolated(p, true) && !factindex.IsTestFile(p) && !factindex.IsGeneratedFileForConfig(p, cfg) && !strings.HasSuffix(p, ".md"))
 		for name, mc := range cfg.Modules {
-			if (isBehavioralOrContract && scope.PathMatchesPrefix(p, mc.Path)) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
+			if (isBehavioralOrContract && scope.MatchesAnyPrefix(p, mc.EffectivePaths())) || scope.MatchesAnyPrefix(p, mc.ExtraInputs) || scope.MatchesAnyPrefix(p, mc.Docs) {
 				affected[name] = struct{}{}
 				continue
 			}
@@ -668,7 +673,7 @@ func configOwnershipChanged(cur config.RepoConfig, base *config.RepoConfig) bool
 	}
 	for name, cm := range cur.Modules {
 		bm, ok := base.Modules[name]
-		if !ok || cm.Path != bm.Path {
+		if !ok || !reflect.DeepEqual(cm.EffectivePaths(), bm.EffectivePaths()) {
 			return true
 		}
 	}
@@ -711,12 +716,14 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 
 	for _, name := range modNames {
 		mc := cfg.Modules[name]
-		if !refExistsInTree(mc.Path, tree, dirSet) {
-			findings = append(findings, Finding{
-				Rule:    RuleConfigRefMissing,
-				Path:    ".mdf/config.yaml",
-				Message: fmt.Sprintf("module %q path %q does not match any file or directory", name, mc.Path),
-			})
+		for _, mp := range mc.EffectivePaths() {
+			if !refExistsInTree(mp, tree, dirSet) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("module %q path %q does not match any file or directory", name, mp),
+				})
+			}
 		}
 		for _, extra := range mc.ExtraInputs {
 			if !refExistsInTree(extra, tree, dirSet) {
@@ -785,13 +792,18 @@ func checkChangelogFull(tree gitprobe.TreeView, readBlob factindex.BlobReader) (
 	return findings, nil
 }
 
-func finalizeReport(rep Report) (Report, error) {
-	if len(rep.Findings) == 0 {
-		rep.Findings = []Finding{}
-		return rep, nil
+// SortAndDedupeFindings returns a sorted, deduplicated copy of findings ordered by
+// (Rule, Path, Line, Message), preserving nil vs non-nil empty slice semantics.
+func SortAndDedupeFindings(findings []Finding) []Finding {
+	if len(findings) == 0 {
+		if findings == nil {
+			return nil
+		}
+		return []Finding{}
 	}
-	sort.Slice(rep.Findings, func(i, j int) bool {
-		a, b := rep.Findings[i], rep.Findings[j]
+	out := append([]Finding(nil), findings...)
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
 		if a.Rule != b.Rule {
 			return a.Rule < b.Rule
 		}
@@ -803,14 +815,22 @@ func finalizeReport(rep Report) (Report, error) {
 		}
 		return a.Message < b.Message
 	})
-	dedup := rep.Findings[:0]
-	for _, f := range rep.Findings {
+	dedup := out[:0]
+	for _, f := range out {
 		if len(dedup) > 0 && dedup[len(dedup)-1] == f {
 			continue
 		}
 		dedup = append(dedup, f)
 	}
-	rep.Findings = dedup
+	return dedup
+}
+
+func finalizeReport(rep Report) (Report, error) {
+	if len(rep.Findings) == 0 {
+		rep.Findings = []Finding{}
+		return rep, nil
+	}
+	rep.Findings = SortAndDedupeFindings(rep.Findings)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d check finding(s)", len(rep.Findings))

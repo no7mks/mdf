@@ -555,21 +555,27 @@ type txFileSnapshot struct {
 	Data       []byte
 }
 
-func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, relPath string) error) (rollback func(), err error) {
-	sorted := append([]txFileOp(nil), ops...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelPath < sorted[j].RelPath })
+// SnapshotRepoPaths captures pre-change snapshots of repo-relative paths and missing
+// ancestor directories, returning an atomic rollback closure that restores files/symlinks
+// (via same-directory temp+rename) and removes newly created empty ancestor directories.
+func SnapshotRepoPaths(repoRoot string, relPaths []string) (func(), error) {
+	_, rollback, err := snapshotRepoPaths(repoRoot, relPaths)
+	return rollback, err
+}
 
-	snaps := make([]txFileSnapshot, len(sorted))
+func snapshotRepoPaths(repoRoot string, relPaths []string) ([]txFileSnapshot, func(), error) {
+	snaps := make([]txFileSnapshot, len(relPaths))
 	var createdDirs []string
 	seenCreatedDir := make(map[string]struct{})
+	cleanRoot := filepath.Clean(repoRoot)
 
-	for i, op := range sorted {
-		full := filepath.Join(repoRoot, filepath.FromSlash(op.RelPath))
+	for i, rel := range relPaths {
+		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 		snap := txFileSnapshot{FullPath: full}
 		fi, statErr := os.Lstat(full)
 		if statErr == nil {
 			if fi.IsDir() {
-				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("cannot overwrite directory at %s", op.RelPath))
+				return nil, nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("cannot overwrite directory at %s", rel))
 			}
 			snap.Existed = true
 			snap.Perm = fi.Mode().Perm()
@@ -577,23 +583,23 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 				snap.IsSymlink = true
 				target, rErr := os.Readlink(full)
 				if rErr != nil {
-					return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("readlink %s", op.RelPath), rErr)
+					return nil, nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("readlink %s", rel), rErr)
 				}
 				snap.LinkTarget = target
 			} else {
 				data, rErr := os.ReadFile(full)
 				if rErr != nil {
-					return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("snapshot %s", op.RelPath), rErr)
+					return nil, nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("snapshot %s", rel), rErr)
 				}
 				snap.Data = data
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("stat %s", op.RelPath), statErr)
+			return nil, nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("stat %s", rel), statErr)
 		}
 		snaps[i] = snap
 
 		for _, dir := range recordMissingAncestors(repoRoot, filepath.Dir(full)) {
-			if dir == filepath.Clean(repoRoot) {
+			if dir == cleanRoot {
 				continue
 			}
 			if _, ok := seenCreatedDir[dir]; !ok {
@@ -605,17 +611,7 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 	// Sort createdDirs deepest-first for safe empty-dir cleanup.
 	sort.Slice(createdDirs, func(i, j int) bool { return len(createdDirs[i]) > len(createdDirs[j]) })
 
-	stagedPaths := make([]string, len(sorted))
-	cleanupStaged := func() {
-		for _, sp := range stagedPaths {
-			if sp != "" {
-				_ = os.Remove(sp)
-			}
-		}
-	}
-
-	doRollback := func() {
-		cleanupStaged()
+	rollback := func() {
 		for _, snap := range snaps {
 			if !snap.Existed {
 				_ = os.Remove(snap.FullPath)
@@ -640,6 +636,35 @@ func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, r
 		for _, dir := range createdDirs {
 			_ = os.Remove(dir)
 		}
+	}
+	return snaps, rollback, nil
+}
+
+func commitFileTransaction(repoRoot string, ops []txFileOp, hook func(idx int, relPath string) error) (rollback func(), err error) {
+	sorted := append([]txFileOp(nil), ops...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelPath < sorted[j].RelPath })
+
+	relPaths := make([]string, len(sorted))
+	for i, op := range sorted {
+		relPaths[i] = op.RelPath
+	}
+	snaps, baseRollback, err := snapshotRepoPaths(repoRoot, relPaths)
+	if err != nil {
+		return nil, err
+	}
+
+	stagedPaths := make([]string, len(sorted))
+	cleanupStaged := func() {
+		for _, sp := range stagedPaths {
+			if sp != "" {
+				_ = os.Remove(sp)
+			}
+		}
+	}
+
+	doRollback := func() {
+		cleanupStaged()
+		baseRollback()
 	}
 
 	for i, op := range sorted {
@@ -695,7 +720,8 @@ func writeSameDirTemp(targetPath string, data []byte, perm os.FileMode) (string,
 	return tmpPath, nil
 }
 
-func fileMatchesBytes(path string, want []byte) bool {
+// FileMatchesBytes reports whether path is an existing regular file whose contents equal want.
+func FileMatchesBytes(path string, want []byte) bool {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() {
 		return false

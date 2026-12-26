@@ -712,3 +712,73 @@ func TestUpgradeRollbackHalfBrokenRecoveryAndPreserveCIN4B4(t *testing.T) {
 		t.Fatalf("LoadEffective after half-broken recovery failed: %v", err)
 	}
 }
+
+func TestSnapshotRepoPathsAtomicRollbackAndFileMatchesBytes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+
+	// Seed existing regular file (custom perm 0o755), symlink, and directory.
+	origFile := filepath.Join(root, "keep.sh")
+	if err := os.WriteFile(origFile, []byte("#!/bin/sh\necho orig\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(root, "link.txt")
+	if err := os.Symlink("keep.sh", symPath); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(root, "adir")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// FileMatchesBytes checks regular files only and rejects symlinks/missing/mismatch.
+	if !FileMatchesBytes(origFile, []byte("#!/bin/sh\necho orig\n")) {
+		t.Fatal("FileMatchesBytes should match identical regular file")
+	}
+	if FileMatchesBytes(origFile, []byte("other")) || FileMatchesBytes(symPath, []byte("#!/bin/sh\necho orig\n")) || FileMatchesBytes(filepath.Join(root, "missing"), nil) {
+		t.Fatal("FileMatchesBytes returned true for mismatch/symlink/missing")
+	}
+
+	// SnapshotRepoPaths refuses overwriting a directory.
+	if _, err := SnapshotRepoPaths(root, []string{"adir"}); err == nil {
+		t.Fatal("SnapshotRepoPaths must reject directory target")
+	}
+
+	// Snapshot existing regular file, existing symlink, and non-existent nested path.
+	rollback, err := SnapshotRepoPaths(root, []string{"keep.sh", "link.txt", "nested/deep/new.txt"})
+	if err != nil {
+		t.Fatalf("SnapshotRepoPaths failed: %v", err)
+	}
+
+	// Mutate all three paths on disk.
+	if err := os.WriteFile(origFile, []byte("mutated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(symPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "nested", "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "nested", "deep", "new.txt"), []byte("created"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rollback must atomically restore keep.sh (bytes + perm), restore link.txt symlink, and remove new.txt + empty nested/deep dirs.
+	rollback()
+
+	if !FileMatchesBytes(origFile, []byte("#!/bin/sh\necho orig\n")) {
+		t.Fatal("keep.sh bytes not restored")
+	}
+	fi, err := os.Lstat(origFile)
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("keep.sh perm = %v (err=%v), want 0755", fi.Mode().Perm(), err)
+	}
+	target, err := os.Readlink(symPath)
+	if err != nil || target != "keep.sh" {
+		t.Fatalf("link.txt target = %q (err=%v), want keep.sh", target, err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly created empty ancestor dir 'nested' removed on rollback, got err=%v", err)
+	}
+}

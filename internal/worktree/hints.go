@@ -277,8 +277,11 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 	}
 	for _, np := range pc.eff.Overrides.NarrowPaths {
 		for name, mod := range pc.eff.Repo.Modules {
-			if np == mod.Path || strings.HasPrefix(np, mod.Path+"/") || strings.HasPrefix(mod.Path, np+"/") || mod.Path == "." {
-				modNames[name] = struct{}{}
+			for _, mp := range mod.EffectivePaths() {
+				if np == mp || strings.HasPrefix(np, mp+"/") || strings.HasPrefix(mp, np+"/") || mp == "." {
+					modNames[name] = struct{}{}
+					break
+				}
 			}
 		}
 	}

@@ -806,3 +806,214 @@ func buildInMemoryScaleFixture(numModules, filesPerModule, numDocs int) (config.
 
 	return cfg, gitprobe.NewTreeView(entries), blobs
 }
+
+func TestMultiPathOwnershipAndPercentEncodedAnchors(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		SourceRoots: []string{"src", "pkg"},
+		Modules: map[string]config.ModuleConfig{
+			"app": {Path: "pkg/ext", Paths: []string{"pkg/ext", "src/core"}},
+		},
+	}
+	tree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"src/core/app.ts":    {Mode: "100644", OID: "1"},
+		"pkg/ext/helper.ts":  {Mode: "100644", OID: "2"},
+		"pkg/wild/orphan.ts": {Mode: "100644", OID: "3"},
+		"docs/system/app.md": {Mode: "100644", OID: "4"},
+	})
+	idx := factindex.BuildTreeOnly(cfg, tree)
+	if idx.SourceModule["src/core/app.ts"] != "app" || idx.SourceModule["pkg/ext/helper.ts"] != "app" {
+		t.Fatalf("multi-path ownership failed: %+v", idx.SourceModule)
+	}
+	if len(idx.UnownedSources) != 1 || idx.UnownedSources[0] != "pkg/wild/orphan.ts" {
+		t.Fatalf("unowned sources = %v, want [pkg/wild/orphan.ts]", idx.UnownedSources)
+	}
+
+	// Percent-encoded UTF-8 local & cross-file anchors decode symmetrically; invalid %ZZ preserved.
+	doc := factindex.ParseMarkdown("docs/a.md", []byte("# 11 接口\n\n[local](#11-%E6%8E%A5%E5%8F%A3) [bad](#11-%ZZ) [cross](b.md#11-%E6%8E%A5%E5%8F%A3)\n"))
+	if _, ok := doc.Anchors[doc.Links[0].Anchor]; !ok || doc.Links[0].Anchor != "11-接口" {
+		t.Fatalf("local percent-encoded anchor failed: %+v anchors=%+v", doc.Links[0], doc.Anchors)
+	}
+	if _, ok := doc.Anchors[doc.Links[1].Anchor]; ok || doc.Links[1].Anchor != "11-%ZZ" {
+		t.Fatalf("invalid percent escape must not match: %+v", doc.Links[1])
+	}
+	if doc.Links[2].Anchor != "11-接口" || doc.Links[2].TargetPath != "docs/b.md" {
+		t.Fatalf("cross-file percent-encoded anchor failed: %+v", doc.Links[2])
+	}
+}
+
+func TestMarkdownHTMLAnchorExtractionAndExclusions(t *testing.T) {
+	t.Parallel()
+
+	targetDoc := strings.Join([]string{
+		"---",
+		"tracks:",
+		"  - pkg/core/**",
+		"---",
+		"# Core System",
+		"",
+		"## Real Heading",
+		"## Real Heading",
+		"",
+		`<a id="standalone-id"></a>`,
+		`<a id='single-quoted'></a>`,
+		`<a id=unquoted-id></a>`,
+		`<a id="self-closed" />`,
+		`<A ID="upper-id" NAME="upper-name"></A>`,
+		`<a hidden class="btn" id = "spaced-eq" name="also-named" id="dup-ignored" name="dup-name-ignored">text</a>`,
+		"<a\n  id=\"multiline-id\"></a>",
+		`<a id="first-on-line"></a><a id="second-on-line"></a>`,
+		`<a id="节-1"></a>`,
+		"",
+		"| Col A | Col B |",
+		"| --- | --- |",
+		`| <a id="table-row-id"></a>Row 1 | <a name="table-row-name"></a>Val 1 |`,
+		"",
+		`- <a id="list-item-id"></a>Item 1`,
+		`    - <a id="nested-list-id"></a>Nested Item`,
+		"",
+		// Negative constructs that MUST NOT be extracted as anchors.
+		"```html",
+		`<a id="fenced-backtick-id"></a>`,
+		"```",
+		"~~~html",
+		`<a id="fenced-tilde-id"></a>`,
+		"~~~",
+		"Inline single: `<a id=\"inline-single-id\"></a>` and double `` `<a id=\"inline-double-id\"></a>` ``.",
+		`<!-- <a id="comment-single-id"></a> -->`,
+		"<!-- multi",
+		`<a id="comment-multi-id"></a>`,
+		"-->",
+		`Escaped: \<a id="escaped-id"></a>`,
+		`Non-id attrs: <a href="#href-only" data-id="data-id-only" class="class-only" title="id='title-fake' > still-title">x</a>`,
+		`Other tags: <div id="div-id"></div> <aside id="aside-id"></aside> <span id="span-id"></span> <a>empty</a>`,
+		`Malformed: <a id=""></a> <a id="has space"></a> <a id="unclosed-quote> <a id=bad"val> <a id=> <a / id="bad-slash"> <a + id="bad-attr"> <a id="unclosed-eof"`,
+		"",
+		"See [core.go](../../pkg/core/core.go) and [ang](<../../pkg/core/core.go>).",
+		"",
+	}, "\n")
+
+	pm := factindex.ParseMarkdown("docs/system/core.md", []byte(targetDoc))
+
+	wantPresent := []string{
+		"core-system",
+		"real-heading",
+		"real-heading-1",
+		"standalone-id",
+		"single-quoted",
+		"unquoted-id",
+		"self-closed",
+		"upper-id",
+		"upper-name",
+		"spaced-eq",
+		"also-named",
+		"multiline-id",
+		"first-on-line",
+		"second-on-line",
+		"节-1",
+		"table-row-id",
+		"table-row-name",
+		"list-item-id",
+		"nested-list-id",
+	}
+	for _, a := range wantPresent {
+		if _, ok := pm.Anchors[a]; !ok {
+			t.Errorf("expected anchor %q to be extracted, got anchors=%v", a, pm.Anchors)
+		}
+	}
+
+	wantAbsent := []string{
+		"",
+		"dup-ignored",
+		"dup-name-ignored",
+		"fenced-backtick-id",
+		"fenced-tilde-id",
+		"inline-single-id",
+		"inline-double-id",
+		"comment-single-id",
+		"comment-multi-id",
+		"escaped-id",
+		"href-only",
+		"data-id-only",
+		"class-only",
+		"title-fake",
+		"div-id",
+		"aside-id",
+		"span-id",
+		"has space",
+		"unclosed-quote",
+		"bad",
+		"bad-slash",
+		"bad-attr",
+		"unclosed-eof",
+	}
+	for _, a := range wantAbsent {
+		if _, ok := pm.Anchors[a]; ok {
+			t.Errorf("unexpected anchor %q extracted into anchors=%v", a, pm.Anchors)
+		}
+	}
+
+	// Trailing unclosed tag with trailing space / EOF and unclosed <a at very end of buffer.
+	for _, edge := range []string{
+		"<a id=",
+		"<a   ",
+		`<a id="unclosed-eof`,
+		`<a hidden`,
+		`<a id="ok" /`,
+		"<a",
+		"plain markdown with no angle brackets at all",
+		"angle link [p](<a/b.md>)",
+	} {
+		epm := factindex.ParseMarkdown("edge.md", []byte(edge))
+		if len(epm.Anchors) != 0 {
+			t.Errorf("edge %q unexpectedly extracted anchors %v", edge, epm.Anchors)
+		}
+	}
+	if eofPM := factindex.ParseMarkdown("eof.md", []byte(`<a id="at-eof">`)); len(eofPM.Anchors) != 1 {
+		t.Errorf("expected at-eof anchor at exact EOF, got %v", eofPM.Anchors)
+	}
+
+	// End-to-end index link resolution: all valid HTML/ATX/percent-encoded anchors pass; invalid/missing anchors fail.
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"core": {Path: "pkg/core"}},
+	}
+	tree := makeTree("pkg/core/core.go", "docs/system/core.md", "README.md", "NEG.md")
+	readme := "# Index\n" +
+		"[atx](docs/system/core.md#real-heading-1)\n" +
+		"[standalone](docs/system/core.md#standalone-id)\n" +
+		"[table-id](docs/system/core.md#table-row-id)\n" +
+		"[table-name](docs/system/core.md#table-row-name)\n" +
+		"[list](docs/system/core.md#list-item-id)\n" +
+		"[nested](docs/system/core.md#nested-list-id)\n" +
+		"[encoded](docs/system/core.md#%E8%8A%82-1)\n"
+	neg := "# Neg\n" +
+		"[fenced](docs/system/core.md#fenced-backtick-id)\n" +
+		"[inline](docs/system/core.md#inline-single-id)\n" +
+		"[comment](docs/system/core.md#comment-single-id)\n" +
+		"[non-id](docs/system/core.md#data-id-only)\n" +
+		"[div](docs/system/core.md#div-id)\n" +
+		"[missing](docs/system/core.md#no-such-anchor)\n"
+
+	idx, err := factindex.Build(cfg, tree, memReader(map[string]string{
+		"docs/system/core.md": targetDoc,
+		"README.md":           readme,
+		"NEG.md":              neg,
+	}))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(idx.DeadLinks) != 6 {
+		t.Fatalf("expected exactly 6 dead links (from NEG.md only), got %d: %+v", len(idx.DeadLinks), idx.DeadLinks)
+	}
+	for _, dl := range idx.DeadLinks {
+		if dl.DocPath != "NEG.md" {
+			t.Errorf("unexpected dead link outside NEG.md: %+v", dl)
+		}
+	}
+}

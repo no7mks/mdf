@@ -26,7 +26,15 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	isoCfgDir, err := os.MkdirTemp("", "mdf-cmd-test-cfg-*")
+	if err == nil {
+		_ = os.Setenv("MDF_CONFIG_HOME", isoCfgDir)
+		_ = os.Setenv("XDG_CONFIG_HOME", isoCfgDir)
+	}
 	code := m.Run()
+	if isoCfgDir != "" {
+		_ = os.RemoveAll(isoCfgDir)
+	}
 	if sharedVerifyBinDir != "" {
 		_ = os.RemoveAll(sharedVerifyBinDir)
 	}
