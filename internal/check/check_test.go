@@ -933,3 +933,302 @@ func TestCheckDistSourcePairedNegativeAndRecovery(t *testing.T) {
 		t.Fatalf("expected undocumented_module on pkg/dist after deleting pkg/dist/f.go, got %+v", delRep.Findings)
 	}
 }
+
+func TestCheckBranchFactRootsLossAndHistoricalIsolation(t *testing.T) {
+	baseCfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"a":      {Path: "pkg/a"},
+			"b":      {Path: "pkg/b"},
+			"legacy": {Path: "pkg/legacy"}, // pre-existing historical undocumented_module
+		},
+	}
+	baseBlobs := map[string]string{
+		".mdf/config.yaml": "trunk: v4\nfact_roots: [docs/system]\n",
+		"pkg/a/f.go":       "package a\n",
+		"pkg/b/f.go":       "package b\n",
+		"pkg/legacy/f.go":  "package legacy\n",
+		"docs/system/a.md": "# A\n",
+		"docs/system/b.md": "# B\n",
+		"other/z.md":       "# Other\n\n[track](../pkg/a/f.go)\n",
+	}
+	baseTree := treeOf(baseBlobs)
+
+	cloneWithCfg := func(cfgText string) (map[string]string, gitprobe.TreeView) {
+		m := make(map[string]string, len(baseBlobs))
+		for k, v := range baseBlobs {
+			m[k] = v
+		}
+		m[".mdf/config.yaml"] = cfgText
+		return m, treeOf(m)
+	}
+
+	// 1) fact_roots: [docs/system] -> [other]: catches a & b, keeps historical legacy isolated; ModeFull reports all 3.
+	cfgOther := baseCfg
+	cfgOther.FactRoots = []string{"other"}
+	blobsOther, treeOther := cloneWithCfg("trunk: v4\nfact_roots: [other]\n")
+	brRep, brErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgOther,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: treeOther,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(blobsOther),
+	})
+	testutil.AssertErrCode(t, brErr, errcode.ErrCheckFailed)
+	if len(brRep.Findings) != 2 || !hasRuleOnPath(brRep.Findings, check.RuleUndocumentedModule, "pkg/a") || !hasRuleOnPath(brRep.Findings, check.RuleUndocumentedModule, "pkg/b") {
+		t.Fatalf("expected exactly a & b undocumented_module, got %+v", brRep.Findings)
+	}
+	if hasRuleOnPath(brRep.Findings, check.RuleUndocumentedModule, "pkg/legacy") {
+		t.Fatalf("historical undocumented_module pkg/legacy leaked into ModeBranch: %+v", brRep.Findings)
+	}
+	fullRep, fullErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfgOther,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: treeOther,
+		ReadBlob:   memBlobs(blobsOther),
+	})
+	testutil.AssertErrCode(t, fullErr, errcode.ErrCheckFailed)
+	if len(fullRep.Findings) != 3 || !hasRuleOnPath(fullRep.Findings, check.RuleUndocumentedModule, "pkg/legacy") {
+		t.Fatalf("ModeFull expected 3 undocumented_module findings including legacy, got %+v", fullRep.Findings)
+	}
+
+	// 2) Explicit empty fact_roots: [] -> catches a & b, isolates legacy; also covers !Present default fallback on BaseConfig.
+	baseNonPresent := baseCfg
+	baseNonPresent.Present = false
+	baseNonPresent.FactRoots = nil
+	cfgEmptyRoots := baseCfg
+	cfgEmptyRoots.FactRoots = []string{}
+	blobsEmpty, treeEmpty := cloneWithCfg("trunk: v4\nfact_roots: []\n")
+	emptyRep, emptyErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgEmptyRoots,
+		BaseConfig: &baseNonPresent,
+		BaseTree:   baseTree,
+		TargetTree: treeEmpty,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(blobsEmpty),
+	})
+	testutil.AssertErrCode(t, emptyErr, errcode.ErrCheckFailed)
+	if len(emptyRep.Findings) != 2 {
+		t.Fatalf("expected 2 undocumented_module for fact_roots: [], got %+v", emptyRep.Findings)
+	}
+
+	// 3) disposable_ignored excludes docs/system/a.md -> catches only a (b retains doc, legacy stays isolated).
+	cfgIgn := baseCfg
+	cfgIgn.DisposableIgnored = []string{"docs/system/a.md"}
+	blobsIgn, treeIgn := cloneWithCfg("trunk: v4\nfact_roots: [docs/system]\ndisposable_ignored: [docs/system/a.md]\n")
+	ignRep, ignErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgIgn,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: treeIgn,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(blobsIgn),
+	})
+	testutil.AssertErrCode(t, ignErr, errcode.ErrCheckFailed)
+	if len(ignRep.Findings) != 1 || !hasRuleOnPath(ignRep.Findings, check.RuleUndocumentedModule, "pkg/a") {
+		t.Fatalf("expected only pkg/a undocumented_module on disposable_ignored edit, got %+v", ignRep.Findings)
+	}
+
+	// 4) Additive fact_roots: [docs/system, other] -> no module lost docs -> 0 findings (legacy still isolated).
+	cfgAdd := baseCfg
+	cfgAdd.FactRoots = []string{"docs/system", "other"}
+	blobsAdd, treeAdd := cloneWithCfg("trunk: v4\nfact_roots: [docs/system, other]\n")
+	if addRep, addErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgAdd,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: treeAdd,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(blobsAdd),
+	}); addErr != nil {
+		t.Fatalf("additive fact_roots must pass, got err=%v rep=%+v", addErr, addRep)
+	}
+
+	// 5) Paired recovery: explicit docs on a + docs: none on b -> ModeBranch recovers cleanly.
+	cfgRec := cfgOther
+	cfgRec.Modules = map[string]config.ModuleConfig{
+		"a":      {Path: "pkg/a", Docs: []string{"other/z.md"}},
+		"b":      {Path: "pkg/b", DocsNone: true},
+		"legacy": {Path: "pkg/legacy"},
+	}
+	blobsRec, treeRec := cloneWithCfg("trunk: v4\nfact_roots: [other]\n# recovered\n")
+	if recRep, recErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgRec,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: treeRec,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(blobsRec),
+	}); recErr != nil {
+		t.Fatalf("recovery with explicit docs/docs:none failed: err=%v rep=%+v", recErr, recRep)
+	}
+}
+
+func TestCheckBranchRemovedHeadingAnchorAndHistoricalIsolation(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a"},
+		},
+	}
+	baseBlobs := map[string]string{
+		"pkg/a/f.go":               "package a\n",
+		"docs/system/a.md":         "# A\n\nSee [guide][g].\n\n[g]: ../guide.md#old\n",
+		"docs/guide.md":            "# Old\n\n## Dup\n\n## Dup\n",
+		"docs/context/adr/0001.md": "# ADR Old\n",
+		"README.md": "[t](docs/guide.md#old)\n" +
+			"[dup1](docs/guide.md#dup-1)\n" +
+			"[dup0](docs/guide.md#dup)\n" +
+			"[broken](missing.md)\n" +
+			"[oldbad](docs/guide.md#never)\n",
+	}
+	baseTree := treeOf(baseBlobs)
+
+	// 1) Rename # Old -> # New and drop duplicate ## Dup (#dup-1 removed, #dup survives).
+	targetBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		targetBlobs[k] = v
+	}
+	targetBlobs["docs/guide.md"] = "# New\n\n## Dup\n"
+	targetBlobs["docs/context/adr/0001.md"] = "# ADR New\n" // excluded ADR not in directDocs
+	targetBlobs["docs/added.md"] = "# Added\n"              // newly added md (not in BaseTree)
+	targetBlobs["pkg/a/f.go"] = "package a\nvar X = 1\n"    // non-md changed
+	targetTree := treeOf(targetBlobs)
+
+	brRep, brErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   targetTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md", "docs/added.md", "pkg/a/f.go"}},
+		ReadBlob:     memBlobs(targetBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	})
+	testutil.AssertErrCode(t, brErr, errcode.ErrCheckFailed)
+
+	// Expect exactly 3 newly broken anchor links: README.md:1 (#old), README.md:2 (#dup-1), docs/system/a.md:3 (#old via ref link).
+	if len(brRep.Findings) != 3 {
+		t.Fatalf("expected exactly 3 newly broken anchor findings, got %+v", brRep.Findings)
+	}
+	wantFound := map[string]bool{
+		"README.md:1:#old":        false,
+		"README.md:2:#dup-1":      false,
+		"docs/system/a.md:3:#old": false,
+	}
+	for _, f := range brRep.Findings {
+		if f.Rule != check.RuleDeadLink {
+			t.Errorf("unexpected rule %q: %+v", f.Rule, f)
+		}
+		if strings.Contains(f.Message, "missing.md") || strings.Contains(f.Message, "#never") || strings.Contains(f.Message, "#dup\"") {
+			t.Errorf("historical debt or surviving anchor leaked: %+v", f)
+		}
+		for key := range wantFound {
+			parts := strings.SplitN(key, ":", 3)
+			if fmt.Sprintf("%s:%d", f.Path, f.Line) == parts[0]+":"+parts[1] && strings.Contains(f.Message, parts[2]) {
+				wantFound[key] = true
+			}
+		}
+	}
+	for key, hit := range wantFound {
+		if !hit {
+			t.Errorf("missing expected anchor dead_link %s in %+v", key, brRep.Findings)
+		}
+	}
+
+	// 2) Fast path: prose-only + additive heading edit must NOT scan unchanged README.md (0 reads!).
+	proseBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		proseBlobs[k] = v
+	}
+	proseBlobs["docs/guide.md"] = "# Old\n\n## Dup\n\n## Dup\n\n## Added\n\nBody text.\n"
+	proseTree := treeOf(proseBlobs)
+	var mu sync.Mutex
+	reads := make(map[string]int)
+	countingTarget := func(p string) ([]byte, error) {
+		mu.Lock()
+		reads[p]++
+		mu.Unlock()
+		return memBlobs(proseBlobs)(p)
+	}
+	if rep, err := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   proseTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     countingTarget,
+		ReadBaseBlob: memBlobs(baseBlobs),
+	}); err != nil {
+		t.Fatalf("additive heading edit must pass without leaking historical debt, got err=%v rep=%+v", err, rep)
+	}
+	if reads["README.md"] != 0 || reads["docs/system/a.md"] != 0 {
+		t.Fatalf("fast-path violated: unchanged docs were read when 0 anchors removed: %+v", reads)
+	}
+
+	// 3) ReadBaseBlob == nil degrades gracefully; ReadBaseBlob error returns ERR_INTERNAL.
+	if _, err := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       cfg,
+		BaseConfig:   &cfg,
+		BaseTree:     baseTree,
+		TargetTree:   targetTree,
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:     memBlobs(targetBlobs),
+		ReadBaseBlob: nil,
+	}); err != nil {
+		// docs/system/a.md is affected because pkg/a/f.go changed, so it's in directDocs -> still reports a.md's dead link!
+		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+	}
+	_, baseErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: proseTree,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:   memBlobs(proseBlobs),
+		ReadBaseBlob: func(string) ([]byte, error) {
+			return nil, os.ErrPermission
+		},
+	})
+	testutil.AssertErrCode(t, baseErr, errcode.ErrInternal)
+
+	// 4) Mode-only change (100644 -> 100755 with identical OID) is skipped by collectRemovedAnchors without base reads.
+	modeOnlyEntries := map[string]gitprobe.TreeEntry{}
+	baseTree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
+		if p == "docs/guide.md" {
+			e.Mode = "100755"
+		}
+		modeOnlyEntries[p] = e
+	})
+	if _, err := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: gitprobe.NewTreeView(modeOnlyEntries),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/guide.md"}},
+		ReadBlob:   memBlobs(baseBlobs),
+		ReadBaseBlob: func(string) ([]byte, error) {
+			return nil, os.ErrPermission
+		},
+	}); err != nil {
+		t.Fatalf("mode-only change should skip ReadBaseBlob: %v", err)
+	}
+}

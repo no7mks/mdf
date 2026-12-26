@@ -388,13 +388,14 @@ func runCandidateModeBranchCheck(
 		baseCfgPtr = &cp
 	}
 	chkRep, chkErr := check.Run(check.Input{
-		Mode:       check.ModeBranch,
-		Config:     cfgT,
-		BaseConfig: baseCfgPtr,
-		BaseTree:   probeRes.B,
-		TargetTree: targetTree,
-		CheckScope: checkScope,
-		ReadBlob:   loader.CandidateReader(cand),
+		Mode:         check.ModeBranch,
+		Config:       cfgT,
+		BaseConfig:   baseCfgPtr,
+		BaseTree:     probeRes.B,
+		TargetTree:   targetTree,
+		CheckScope:   checkScope,
+		ReadBlob:     loader.CandidateReader(cand),
+		ReadBaseBlob: loader.BaseReader(),
 	})
 	// R1 hard invariant: check loader.ConcurrentErr() FIRST even when check.Run returned nil (lookupAnchors swallow)
 	// or wrapped an inner error as ERR_INTERNAL.
