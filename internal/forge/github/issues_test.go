@@ -1,0 +1,806 @@
+package github
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/forge"
+	"github.com/no7mks/mdf/internal/testutil"
+)
+
+type gqlCall struct {
+	Path      string
+	Query     string
+	Variables map[string]any
+	Body      map[string]any
+}
+
+type mockGQLRunner struct {
+	calls   []gqlCall
+	handler func(call gqlCall, idx int) (forge.ExecResult, error)
+}
+
+func (m *mockGQLRunner) Run(_ context.Context, _ string, _ []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	if name != "gh" {
+		return forge.ExecResult{ExitCode: 1, Stderr: []byte("unexpected binary " + name)}, nil
+	}
+	path := ""
+	if len(args) > 0 {
+		path = args[len(args)-1]
+	}
+	var body map[string]any
+	if len(stdin) > 0 {
+		_ = json.Unmarshal(stdin, &body)
+	}
+	call := gqlCall{Path: path, Body: body}
+	if q, ok := body["query"].(string); ok {
+		call.Query = q
+	}
+	if vars, ok := body["variables"].(map[string]any); ok {
+		call.Variables = vars
+	}
+	idx := len(m.calls)
+	m.calls = append(m.calls, call)
+	return m.handler(call, idx)
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal json: %v", err)
+	}
+	return b
+}
+
+func defaultPlanningStatuses() map[string]any {
+	return map[string]any{
+		"nodes": []map[string]any{
+			{"id": "IS_DRAFT", "name": "Draft", "category": map[string]any{"key": "backlog"}},
+			{"id": "IS_BACKLOG", "name": "Backlog", "category": map[string]any{"key": "backlog"}},
+			{"id": "IS_TODO", "name": "Todo", "category": map[string]any{"key": "planned"}},
+			{"id": "IS_INPROG", "name": "In progress", "category": map[string]any{"key": "started"}},
+			{"id": "IS_INREV", "name": "In review", "category": map[string]any{"key": "started"}},
+			{"id": "IS_DONE", "name": "Done", "category": map[string]any{"key": "completed"}},
+			{"id": "IS_NOTPL", "name": "Not planned", "category": map[string]any{"key": "canceled"}},
+			{"id": "IS_DUP", "name": "Duplicate", "category": map[string]any{"key": "canceled"}},
+		},
+	}
+}
+
+func defaultIssueTypes() map[string]any {
+	return map[string]any{
+		"nodes": []map[string]any{
+			{"id": "IT_FEAT", "name": "Feature", "isEnabled": true},
+			{"id": "IT_BUG", "name": "Bug", "isEnabled": true},
+			{"id": "IT_OLD", "name": "Task", "isEnabled": false},
+		},
+	}
+}
+
+func TestGitHubWorkItemDynamicStatusesAndMutations(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var (
+		createInput map[string]any
+		updateInput map[string]any
+		statusInput map[string]any
+		closeInput  map[string]any
+		curTitle    = "[Jot] export button"
+		curStatus   = "Draft"
+		curType     = ""
+		curState    = "OPEN"
+		curReason   = ""
+		commentBody string
+	)
+
+	runner := &mockGQLRunner{
+		handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			// Verify we NEVER query viewer { issueTypes } (which returns FORBIDDEN on GitHub).
+			if strings.Contains(call.Query, "viewer {") || strings.Contains(call.Query, "viewer{") {
+				t.Errorf("forbidden viewer { issueTypes } query detected: %s", call.Query)
+			}
+			if call.Path != "graphql" {
+				if strings.HasSuffix(call.Path, "/issues/42/comments") {
+					commentBody, _ = call.Body["body"].(string)
+					return forge.ExecResult{ExitCode: 0, Stdout: []byte(`{"id":1}`)}, nil
+				}
+				return forge.ExecResult{ExitCode: 1, Stderr: []byte("unexpected path " + call.Path)}, nil
+			}
+			switch {
+			case strings.Contains(call.Query, "createIssue("):
+				createInput = call.Variables["input"].(map[string]any)
+				curTitle = createInput["title"].(string)
+				curStatus = "Draft"
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"createIssue": map[string]any{"issue": map[string]any{"id": "I_42", "number": 42}}},
+				})}, nil
+			case strings.Contains(call.Query, "updateIssue("):
+				updateInput = call.Variables["input"].(map[string]any)
+				if _, has := updateInput["stateReason"]; has {
+					t.Errorf("UpdateIssueInput must NOT contain stateReason")
+				}
+				if _, has := updateInput["duplicateIssueId"]; has {
+					t.Errorf("UpdateIssueInput must NOT contain duplicateIssueId")
+				}
+				if v, ok := updateInput["title"].(string); ok {
+					curTitle = v
+				}
+				if v, ok := updateInput["issueTypeId"].(string); ok && v == "IT_FEAT" {
+					curType = "Feature"
+				}
+				if v, ok := updateInput["statusId"].(string); ok && v == "IS_INREV" {
+					curStatus = "In review"
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"updateIssue": map[string]any{"issue": map[string]any{"id": "I_42", "number": 42}}},
+				})}, nil
+			case strings.Contains(call.Query, "setIssueStatus("):
+				statusInput = call.Variables["input"].(map[string]any)
+				if statusInput["statusId"] == "IS_INPROG" {
+					curStatus = "In progress"
+				} else if statusInput["statusId"] == "IS_DUP" {
+					curStatus = "Duplicate"
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"setIssueStatus": map[string]any{"issue": map[string]any{"id": "I_42", "number": 42}}},
+				})}, nil
+			case strings.Contains(call.Query, "closeIssue("):
+				closeInput = call.Variables["input"].(map[string]any)
+				curState = "CLOSED"
+				curReason = closeInput["stateReason"].(string)
+				if curReason == "DUPLICATE" {
+					curStatus = "Duplicate"
+				} else {
+					curStatus = "Done"
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"closeIssue": map[string]any{"issue": map[string]any{"id": "I_42", "number": 42}}},
+				})}, nil
+			case strings.Contains(call.Query, "issue(number:"):
+				num := int(call.Variables["number"].(float64))
+				if num == 99 {
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"planningStatuses": defaultPlanningStatuses(),
+							"issueTypes":       defaultIssueTypes(),
+							"issue": map[string]any{
+								"id": "I_99", "number": 99, "title": "[FINAL] original", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_TODO", "name": "Todo"},
+								"issueType": map[string]any{"id": "IT_FEAT", "name": "Feature"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							},
+						}},
+					})}, nil
+				}
+				var itNode any
+				if curType != "" {
+					itNode = map[string]any{"id": "IT_FEAT", "name": curType}
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issue": map[string]any{
+							"id": "I_42", "number": 42, "title": curTitle, "body": "desc", "state": curState, "stateReason": curReason,
+							"status":             map[string]any{"id": "IS_X", "name": curStatus},
+							"issueType":          itNode,
+							"viewerCanUpdate":    true,
+							"viewerCanSetStatus": true,
+							"viewerCanType":      true,
+							"viewerCanClose":     true,
+							"blockedBy":          map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							"subIssues":          map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					}},
+				})}, nil
+			default:
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"id":                    "R_1",
+						"viewerCanCreateIssues": true,
+						"planningStatuses":      defaultPlanningStatuses(),
+						"issueTypes":            defaultIssueTypes(),
+					}},
+				})}, nil
+			}
+		},
+	}
+
+	c := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: runner}
+
+	// 1) CreateWorkItem -> Draft status resolved by name (IS_DRAFT, NOT IS_BACKLOG)
+	created, err := c.CreateWorkItem(ctx, forge.CreateWorkItemInput{
+		Title: "[Jot] export button", Body: "details", Kind: forge.KindJot, Status: forge.StatusDraft,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkItem: %v", err)
+	}
+	if createInput["statusId"] != "IS_DRAFT" || createInput["repositoryId"] != "R_1" {
+		t.Fatalf("unexpected CreateIssueInput: %+v", createInput)
+	}
+	if created.Degraded || created.Status != forge.StatusDraft || created.ID != "#42" {
+		t.Fatalf("unexpected created item: %+v", created)
+	}
+
+	// 2) UpdateWorkItem -> [RFC v1] + Feature + In review (IS_INREV, NOT IS_INPROG)
+	newTitle := "[RFC v1] export button"
+	kindPRP := forge.KindPRP
+	inRev := forge.StatusInReview
+	updated, err := c.UpdateWorkItem(ctx, "#42", forge.UpdateWorkItemInput{
+		Title: &newTitle, Kind: &kindPRP, Status: &inRev,
+	})
+	if err != nil {
+		t.Fatalf("UpdateWorkItem: %v", err)
+	}
+	if updateInput["statusId"] != "IS_INREV" || updateInput["issueTypeId"] != "IT_FEAT" {
+		t.Fatalf("unexpected UpdateIssueInput: %+v", updateInput)
+	}
+	if updated.Degraded || updated.Status != forge.StatusInReview || updated.Kind != forge.KindPRP {
+		t.Fatalf("unexpected updated item: %+v", updated)
+	}
+
+	// 3) Status-only update uses setIssueStatus mutation (SetIssueStatusInput)
+	inProg := forge.StatusInProgress
+	updated2, err := c.UpdateWorkItem(ctx, "#42", forge.UpdateWorkItemInput{Status: &inProg})
+	if err != nil {
+		t.Fatalf("UpdateWorkItem status-only: %v", err)
+	}
+	if statusInput["issueId"] != "I_42" || statusInput["statusId"] != "IS_INPROG" {
+		t.Fatalf("unexpected SetIssueStatusInput: %+v", statusInput)
+	}
+	if updated2.Status != forge.StatusInProgress {
+		t.Fatalf("expected in_progress, got %+v", updated2)
+	}
+
+	// 4) Read Todo normalizes to StatusBacklog; write Todo is forbidden
+	todoItem, err := c.GetWorkItem(ctx, "#99")
+	if err != nil {
+		t.Fatalf("GetWorkItem #99: %v", err)
+	}
+	if todoItem.Status != forge.StatusBacklog || todoItem.RawStatus != "Todo" {
+		t.Fatalf("expected Todo -> StatusBacklog, got status=%q raw=%q", todoItem.Status, todoItem.RawStatus)
+	}
+	badStatus := forge.WorkItemStatus("Todo")
+	_, err = c.UpdateWorkItem(ctx, "#42", forge.UpdateWorkItemInput{Status: &badStatus})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// 5) AddWorkItemComment
+	if err := c.AddWorkItemComment(ctx, "#42", "sanitized comment"); err != nil {
+		t.Fatalf("AddWorkItemComment: %v", err)
+	}
+	if commentBody != "sanitized comment" {
+		t.Fatalf("commentBody = %q", commentBody)
+	}
+	testutil.AssertErrCode(t, c.AddWorkItemComment(ctx, "#42", "   "), errcode.ErrInvalidUsage)
+
+	// 6) CloseWorkItem as duplicate with duplicateIssueId
+	closed, err := c.CloseWorkItem(ctx, "#42", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "#99"})
+	if err != nil {
+		t.Fatalf("CloseWorkItem: %v", err)
+	}
+	if closeInput["issueId"] != "I_42" || closeInput["stateReason"] != "DUPLICATE" || closeInput["duplicateIssueId"] != "I_99" {
+		t.Fatalf("unexpected CloseIssueInput: %+v", closeInput)
+	}
+	if closed.State != "closed" || closed.Status != forge.StatusDuplicate {
+		t.Fatalf("unexpected closed item: %+v", closed)
+	}
+}
+
+func TestGitHubWorkItemReadbackDegradationAndPermissions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// N-5A-01 readback mismatch: CreateWorkItem asks for Draft, GitHub silently drops to Backlog.
+	t.Run("create silent Draft fallback sets Degraded without faking Draft", func(t *testing.T) {
+		runner := &mockGQLRunner{
+			handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+				switch {
+				case strings.Contains(call.Query, "createIssue("):
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"createIssue": map[string]any{"issue": map[string]any{"id": "I_7", "number": 7}}},
+					})}, nil
+				case strings.Contains(call.Query, "issue(number:"):
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"planningStatuses": defaultPlanningStatuses(),
+							"issueTypes":       defaultIssueTypes(),
+							"issue": map[string]any{
+								"id": "I_7", "number": 7, "title": "[Jot] leaky draft", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							},
+						}},
+					})}, nil
+				default:
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"id": "R_1", "viewerCanCreateIssues": true,
+							"planningStatuses": defaultPlanningStatuses(), "issueTypes": defaultIssueTypes(),
+						}},
+					})}, nil
+				}
+			},
+		}
+		c := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: runner}
+		got, err := c.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "[Jot] leaky draft", Kind: forge.KindJot, Status: forge.StatusDraft})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got.Status != forge.StatusBacklog {
+			t.Fatalf("must return honest readback StatusBacklog, got %q", got.Status)
+		}
+		if !got.Degraded || len(got.Warnings) == 0 {
+			t.Fatalf("expected Degraded=true + warnings, got %+v", got)
+		}
+	})
+
+	// Preview unavailable (planningStatuses == null) & viewerCanSetStatus/viewerCanClose == false.
+	t.Run("missing preview and permissions degrade honestly with zero forbidden mutations", func(t *testing.T) {
+		closeCalls := 0
+		statusCalls := 0
+		runner := &mockGQLRunner{
+			handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+				if strings.Contains(call.Query, "closeIssue(") {
+					closeCalls++
+				}
+				if strings.Contains(call.Query, "setIssueStatus(") {
+					statusCalls++
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"id": "R_1", "planningStatuses": nil, "issueTypes": nil,
+						"issue": map[string]any{
+							"id": "I_8", "number": 8, "title": "[FINAL] degraded", "state": "OPEN",
+							"viewerCanUpdate": false, "viewerCanSetStatus": false, "viewerCanType": false, "viewerCanClose": false,
+							"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					}},
+				})}, nil
+			},
+		}
+		c := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: runner}
+
+		inRev := forge.StatusInReview
+		uItem, err := c.UpdateWorkItem(ctx, "#8", forge.UpdateWorkItemInput{Status: &inRev})
+		if err != nil {
+			t.Fatalf("status-only update without permission should degrade, got err=%v", err)
+		}
+		if !uItem.Degraded || len(uItem.Warnings) == 0 || statusCalls != 0 {
+			t.Fatalf("expected degraded + 0 status mutations, got calls=%d item=%+v", statusCalls, uItem)
+		}
+
+		// Title update without viewerCanUpdate fails with ErrForgeAuth.
+		newT := "[FINAL] edited"
+		_, err = c.UpdateWorkItem(ctx, "#8", forge.UpdateWorkItemInput{Title: &newT})
+		testutil.AssertErrCode(t, err, errcode.ErrForgeAuth)
+
+		// Close without viewerCanClose does 0 closeIssue mutations and degrades.
+		clItem, err := c.CloseWorkItem(ctx, "#8", forge.CloseWorkItemInput{Status: forge.StatusDone})
+		if err != nil {
+			t.Fatalf("CloseWorkItem without permission: %v", err)
+		}
+		if closeCalls != 0 || !clItem.Degraded || clItem.State != "open" {
+			t.Fatalf("expected 0 close calls & open degraded item, got calls=%d item=%+v", closeCalls, clItem)
+		}
+	})
+}
+
+func TestGitHubWorkItemPaginationAndRecovery_N5A01(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// N-5A-01: Truncated ListWorkItems (received < totalCount) -> ERR_FORGE_RESPONSE + SyncPaginationIncomplete,
+	// then paired recovery with complete pages -> SyncSynced.
+	truncate := true
+	runner := &mockGQLRunner{
+		handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			after, _ := call.Variables["after"].(string)
+			if strings.Contains(call.Query, "pullRequests(") {
+				if truncate {
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"totalCount": 2,
+								"pageInfo":   map[string]any{"hasNextPage": false},
+								"nodes":      []map[string]any{{"number": 10, "title": "Ref #42", "body": ""}},
+							},
+						}},
+					})}, nil
+				}
+				if after == "" {
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"totalCount": 2,
+								"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "c1"},
+								"nodes":      []map[string]any{{"number": 10, "title": "Ref #42", "body": ""}},
+							},
+						}},
+					})}, nil
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"totalCount": 2,
+							"pageInfo":   map[string]any{"hasNextPage": false},
+							"nodes":      []map[string]any{{"number": 11, "title": "Other", "body": "Ref #42 and #420"}},
+						},
+					}},
+				})}, nil
+			}
+			// ListWorkItems
+			if truncate {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issues": map[string]any{
+							"totalCount": 2,
+							"pageInfo":   map[string]any{"hasNextPage": false},
+							"nodes": []map[string]any{{
+								"id": "I_1", "number": 1, "title": "[FINAL] a", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							}},
+						},
+					}},
+				})}, nil
+			}
+			if after == "" {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issues": map[string]any{
+							"totalCount": 2,
+							"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": "p2"},
+							"nodes": []map[string]any{{
+								"id": "I_1", "number": 1, "title": "[FINAL] a", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							}},
+						},
+					}},
+				})}, nil
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issues": map[string]any{
+						"totalCount": 2,
+						"pageInfo":   map[string]any{"hasNextPage": false},
+						"nodes": []map[string]any{{
+							"id": "I_2", "number": 2, "title": "[Bug] b", "state": "OPEN",
+							"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+							"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						}},
+					},
+				}},
+			})}, nil
+		},
+	}
+
+	c := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: runner, MaxPages: 3}
+
+	// Negative: truncated ListWorkItems & ListOpenPRsReferencing
+	badList, err := c.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "open"})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	if badList.SyncState != forge.SyncPaginationIncomplete {
+		t.Fatalf("expected SyncPaginationIncomplete, got %q", badList.SyncState)
+	}
+
+	badPRs, err := c.ListOpenPRsReferencing(ctx, "#42", 10)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	if badPRs.SyncState != forge.SyncPaginationIncomplete {
+		t.Fatalf("expected SyncPaginationIncomplete, got %q", badPRs.SyncState)
+	}
+
+	// Paired recovery: complete 2-page responses converge to SyncSynced
+	truncate = false
+	okList, err := c.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "open"})
+	if err != nil || okList.SyncState != forge.SyncSynced || len(okList.Items) != 2 {
+		t.Fatalf("recovery ListWorkItems failed: err=%v res=%+v", err, okList)
+	}
+
+	okPRs, err := c.ListOpenPRsReferencing(ctx, "#42", 10)
+	if err != nil || okPRs.SyncState != forge.SyncSynced || len(okPRs.PRNumbers) != 1 || okPRs.PRNumbers[0] != 11 {
+		t.Fatalf("recovery ListOpenPRsReferencing failed: err=%v res=%+v", err, okPRs)
+	}
+
+	// BlockedBy truncated -> SyncPaginationIncomplete + DepUnknown + ErrForgeResponse
+	truncBlockRunner := &mockGQLRunner{
+		handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": "I_5", "number": 5, "title": "[FINAL] x", "state": "OPEN",
+						"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy": map[string]any{"totalCount": 3, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		},
+	}
+	c2 := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: truncBlockRunner}
+	item5, err := c2.GetWorkItem(ctx, "#5")
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	if item5.SyncState != forge.SyncPaginationIncomplete || item5.DependencyState != forge.DepUnknown {
+		t.Fatalf("expected pagination_incomplete + unknown, got sync=%q dep=%q", item5.SyncState, item5.DependencyState)
+	}
+
+	// Malformed JSON -> ErrForgeResponse
+	badJSONRunner := &mockGQLRunner{
+		handler: func(gqlCall, int) (forge.ExecResult, error) {
+			return forge.ExecResult{Stdout: []byte("{not-json")}, nil
+		},
+	}
+	c3 := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}, Runner: badJSONRunner}
+	_, err = c3.GetWorkItem(ctx, "#1")
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+}
+
+func TestGitHubReferenceAndAutoCloseHelpers(t *testing.T) {
+	t.Parallel()
+	c := &Client{Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"}}
+
+	if got := c.FormatWorkItemRef("42"); got != "#42" {
+		t.Fatalf("FormatWorkItemRef(42) = %q", got)
+	}
+	if got := c.FormatWorkItemRef("bad"); got != "" {
+		t.Fatalf("FormatWorkItemRef(bad) = %q", got)
+	}
+
+	for _, yes := range []string{
+		"Closes #115",
+		"fixes: #115",
+		"Resolved acme-test/synth#115 in part 1",
+		"Fix #115\nMore text",
+	} {
+		if !c.HasAutoCloseKeyword(yes, "#115") {
+			t.Errorf("expected HasAutoCloseKeyword(%q, #115) = true", yes)
+		}
+	}
+	for _, no := range []string{
+		"Ref #115",
+		"Closes #1150",
+		"Closes other/repo#115",
+		"Discusses #115 without closing",
+	} {
+		if c.HasAutoCloseKeyword(no, "#115") {
+			t.Errorf("expected HasAutoCloseKeyword(%q, #115) = false", no)
+		}
+	}
+
+	refs := c.ExtractReferencedWorkItems("Ref #1 #2, acme-test/synth#3 and #1 and word#4 and other/repo#5")
+	want := []string{"#1", "#2", "#3"}
+	if len(refs) != len(want) {
+		t.Fatalf("ExtractReferencedWorkItems = %v, want %v", refs, want)
+	}
+	for i := range want {
+		if refs[i] != want[i] {
+			t.Fatalf("refs[%d] = %q, want %q", i, refs[i], want[i])
+		}
+	}
+}
+
+func TestGitHubWorkItemEdgeCasesAndErrorClassification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// All status normalizations & reverse mappings
+	for _, tc := range []struct {
+		raw  string
+		want forge.WorkItemStatus
+	}{
+		{"Draft", forge.StatusDraft},
+		{"Backlog", forge.StatusBacklog},
+		{"Todo", forge.StatusBacklog},
+		{"In progress", forge.StatusInProgress},
+		{"In review", forge.StatusInReview},
+		{"Done", forge.StatusDone},
+		{"Not planned", forge.StatusNotPlanned},
+		{"Duplicate", forge.StatusDuplicate},
+		{"Unknown", ""},
+	} {
+		if got := normalizeGitHubStatus(tc.raw); got != tc.want {
+			t.Errorf("normalizeGitHubStatus(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, st := range []forge.WorkItemStatus{
+		forge.StatusDraft, forge.StatusBacklog, forge.StatusInProgress, forge.StatusInReview,
+		forge.StatusDone, forge.StatusNotPlanned, forge.StatusDuplicate,
+	} {
+		if name, err := githubStatusName(st); err != nil || name == "" {
+			t.Errorf("githubStatusName(%q) = (%q, %v)", st, name, err)
+		}
+	}
+	if _, err := githubStatusName("Todo"); err == nil {
+		t.Errorf("githubStatusName(Todo) must fail")
+	}
+
+	// inferKindFromGitHub & normalizeGitHubState
+	if inferKindFromGitHub("Bug", "x") != forge.KindBug ||
+		inferKindFromGitHub("", "[Jot] a") != forge.KindJot ||
+		inferKindFromGitHub("", "[Bug] a") != forge.KindBug ||
+		inferKindFromGitHub("", "[RFC v1] a") != forge.KindPRP ||
+		inferKindFromGitHub("", "[FINAL] a") != forge.KindPRP ||
+		inferKindFromGitHub("", "plain") != "" {
+		t.Fatalf("inferKindFromGitHub mismatch")
+	}
+	if _, err := normalizeGitHubState("WEIRD"); err == nil {
+		t.Fatalf("expected invalid state error")
+	}
+	if githubIssueTypeName(forge.KindBug) != "Bug" || githubIssueTypeName(forge.KindJot) != "" {
+		t.Fatalf("githubIssueTypeName mismatch")
+	}
+
+	// ghNodeList supports direct array JSON form as well as {nodes: [...]}
+	var nl ghNodeList[ghPlanningStatus]
+	if err := json.Unmarshal([]byte(`[{"id":"IS_1","name":"Draft"}]`), &nl); err != nil || !nl.Present || len(nl.Items) != 1 {
+		t.Fatalf("ghNodeList array unmarshal failed: err=%v nl=%+v", err, nl)
+	}
+	if err := json.Unmarshal([]byte(`null`), &nl); err != nil || nl.Present {
+		t.Fatalf("ghNodeList null unmarshal failed: err=%v nl=%+v", err, nl)
+	}
+
+	// GraphQL error classification: FORBIDDEN, NOT_FOUND, generic error, null data
+	for _, tc := range []struct {
+		name string
+		out  string
+		code errcode.Code
+	}{
+		{"forbidden", `{"errors":[{"type":"FORBIDDEN","message":"no perm"}]}`, errcode.ErrForgeAuth},
+		{"not_found", `{"errors":[{"type":"NOT_FOUND","message":"Could not resolve to an Issue"}]}`, errcode.ErrForgeNotFound},
+		{"generic", `{"errors":[{"type":"UNPROCESSABLE","message":"bad input"}]}`, errcode.ErrForgeResponse},
+		{"null_data", `{"data":null}`, errcode.ErrForgeResponse},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Client{
+				Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+				Runner: &mockGQLRunner{handler: func(gqlCall, int) (forge.ExecResult, error) {
+					return forge.ExecResult{Stdout: []byte(tc.out)}, nil
+				}},
+			}
+			_, err := c.GetWorkItem(ctx, "#1")
+			testutil.AssertErrCode(t, err, tc.code)
+		})
+	}
+
+	// Multi-page blockedBy + subIssues + MaxPages exceeded + ListWorkItems states
+	pageCalls := 0
+	cMulti := &Client{
+		Repo:     forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		MaxPages: 2,
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			pageCalls++
+			after, _ := call.Variables["after"].(string)
+			if strings.Contains(call.Query, "blockedBy(first: $first, after: $after)") {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+						"blockedBy": map[string]any{
+							"totalCount": 2,
+							"pageInfo":   map[string]any{"hasNextPage": false},
+							"nodes":      []map[string]any{{"number": 20, "title": "b2", "state": "OPEN"}},
+						},
+					}}},
+				})}, nil
+			}
+			if strings.Contains(call.Query, "subIssues(first: $first, after: $after)") {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{"issue": map[string]any{
+						"subIssues": map[string]any{
+							"totalCount": 2,
+							"pageInfo":   map[string]any{"hasNextPage": false},
+							"nodes":      []map[string]any{{"number": 30, "title": "s2", "state": "CLOSED"}},
+						},
+					}}},
+				})}, nil
+			}
+			if strings.Contains(call.Query, "issue(number:") {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issue": map[string]any{
+							"id": "I_1", "number": 1, "title": "[FINAL] multi", "state": "OPEN",
+							"status": map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+							"blockedBy": map[string]any{
+								"totalCount": 2, "pageInfo": map[string]any{"hasNextPage": true, "endCursor": "b1"},
+								"nodes": []map[string]any{{"number": 19, "title": "b1", "state": "CLOSED"}},
+							},
+							"subIssues": map[string]any{
+								"totalCount": 2, "pageInfo": map[string]any{"hasNextPage": true, "endCursor": "s1"},
+								"nodes": []map[string]any{{"number": 29, "title": "s1", "state": "CLOSED"}},
+							},
+						},
+					}},
+				})}, nil
+			}
+			// ListWorkItems exceeding MaxPages=2
+			nextCur := "c2"
+			if after == "c2" {
+				nextCur = "c3"
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issues": map[string]any{
+						"totalCount": 10,
+						"pageInfo":   map[string]any{"hasNextPage": true, "endCursor": nextCur},
+						"nodes":      []map[string]any{},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	itMulti, err := cMulti.GetWorkItem(ctx, "#1")
+	if err != nil || len(itMulti.BlockedBy) != 2 || len(itMulti.SubIssues) != 2 || itMulti.DependencyState != forge.DepBlocked {
+		t.Fatalf("multi-page GetWorkItem failed: err=%v item=%+v", err, itMulti)
+	}
+	_, err = cMulti.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "all"})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+	_, err = cMulti.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "bogus"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// CreateWorkItem: empty title, viewerCanCreateIssues=false, and CloseWorkItem edge cases
+	cNoCreate := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "issue(number:") {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issue": map[string]any{
+							"id": "I_1", "number": 1, "title": "[Bug] x", "state": "OPEN",
+							"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+							"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					}},
+				})}, nil
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{"id": "R_1", "viewerCanCreateIssues": false}},
+			})}, nil
+		}},
+	}
+	_, err = cNoCreate.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "   "})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = cNoCreate.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "[Jot] x"})
+	testutil.AssertErrCode(t, err, errcode.ErrForgeAuth)
+	_, err = cNoCreate.CloseWorkItem(ctx, "#1", forge.CloseWorkItemInput{Status: forge.StatusBacklog})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = cNoCreate.CloseWorkItem(ctx, "#1", forge.CloseWorkItemInput{Status: forge.StatusDone, DuplicateOf: "#2"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	_, err = cNoCreate.ListOpenPRsReferencing(ctx, "bad", 0)
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// applyReadbackChecks title & issueType mismatch
+	rb := applyReadbackChecks(
+		forge.WorkItem{ID: "#1", Title: "actual", Status: forge.StatusBacklog, IssueType: ""},
+		ptrStr("wanted"), forge.StatusDraft, "Feature", false, []string{"w1", "w1", ""},
+	)
+	if !rb.Degraded || len(rb.Warnings) < 3 {
+		t.Fatalf("expected degraded + readback mismatch warnings, got %+v", rb)
+	}
+}
+
+func ptrStr(s string) *string { return &s }

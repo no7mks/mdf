@@ -2256,3 +2256,137 @@ func (f failingGitRunner) Run(string, []byte, ...string) (gitprobe.GitResult, er
 func (f failingGitRunner) RunStream(string, []string, func(r io.Reader) error) (int, []byte, error) {
 	return -1, nil, f.err
 }
+
+func TestGitVerifyRequiredTestsCollectionAndCache(t *testing.T) {
+	t.Parallel()
+	cfgYAML := `trunk: v4
+merge_mode: pr
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "go test ./pkg/a"
+  b:
+    path: pkg/b
+    test_cmd: "sh -c 'true'"
+`
+	root := testutil.InitTempGitRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
+		if gErr != nil || res.ExitCode != 0 {
+			t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
+		}
+	}
+	runGit("checkout", "-B", "v4")
+	writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
+	writeFileRel(t, root, "go.mod", "module example.com/req\n\ngo 1.23\n")
+	writeFileRel(t, root, "pkg/a/a.go", "package a\n")
+	writeFileRel(t, root, "pkg/b/b.go", "package b\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "chore: base")
+	runGit("checkout", "-b", "feat/req")
+	writeFileRel(t, root, "pkg/a/a.go", "package a\n// changed\n")
+	writeFileRel(t, root, "pkg/b/b.go", "package b\n// changed\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "feat: change")
+	repo, err := gitprobe.DiscoverRepo(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, err := gitprobe.Probe(repo, gitprobe.Options{
+		TargetRef:    eff.TargetRef,
+		HistoryPaths: []string{".mdf/config.yaml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var seenArgv []string
+	goCalls := 0
+	writeJUnit := true
+	reqRunner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+		if len(spec.Argv) > 0 {
+			goCalls++
+			seenArgv = append([]string(nil), spec.Argv...)
+			return CommandResult{
+				ExitCode: 0,
+				Stdout: []byte(
+					`{"Action":"pass","Package":"example.com/req/pkg/a","Test":"TestBug/case_100"}` + "\n" +
+						`{"Action":"skip","Package":"example.com/req/pkg/a","Test":"TestBug/case_skip"}` + "\n",
+				),
+			}, nil
+		}
+		if writeJUnit {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				xml := `<testsuite name="b" tests="2" failures="0" errors="0"><testcase classname="pkg.b" name="TestNonGoPass"/><testcase classname="pkg.b" name="TestNonGoSkip"><skipped/></testcase></testsuite>`
+				if wErr := os.WriteFile(p, []byte(xml), 0o644); wErr != nil {
+					t.Fatal(wErr)
+				}
+			}
+		}
+		return CommandResult{ExitCode: 0}, nil
+	}}
+
+	reqMap := map[string][]string{
+		"a": {"TestBug/case_100", "TestBug/case_skip", "TestBug/case_missing"},
+		"b": {"TestNonGoPass", "TestNonGoSkip", "TestNonGoMissing"},
+	}
+	repReq, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		NoCache: true, RequiredTests: reqMap, Runner: reqRunner,
+	})
+	if err != nil || !repReq.OK || goCalls != 1 {
+		t.Fatalf("Run with RequiredTests failed: err=%v goCalls=%d rep=%+v", err, goCalls, repReq)
+	}
+	joined := strings.Join(seenArgv, " ")
+	if !strings.Contains(joined, "go test -json") || strings.Contains(joined, "-run") || strings.Contains(joined, "-count=1") {
+		t.Fatalf("unexpected simple go test argv: %v", seenArgv)
+	}
+	for _, m := range repReq.Modules {
+		if raw, mErr := json.Marshal(m); mErr != nil || strings.Contains(string(raw), `"recorded_tests"`) || strings.Contains(string(raw), `"RecordedTests"`) {
+			t.Fatalf("ModuleReport JSON leaked recorded_tests: err=%v raw=%s", mErr, raw)
+		}
+	}
+
+	rec, err := CheckRecordedTests(Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		Candidate: CandidateHead, RequiredTests: reqMap,
+	})
+	if err != nil {
+		t.Fatalf("CheckRecordedTests: %v", err)
+	}
+	if rec["a"]["TestBug/case_100"] != "passed" || rec["a"]["TestBug/case_skip"] != "skipped" || rec["a"]["TestBug/case_missing"] != "missing" {
+		t.Fatalf("unexpected go recorded tests: %+v", rec["a"])
+	}
+	if rec["b"]["TestNonGoPass"] != "passed" || rec["b"]["TestNonGoSkip"] != "skipped" || rec["b"]["TestNonGoMissing"] != "missing" {
+		t.Fatalf("unexpected junit recorded tests: %+v", rec["b"])
+	}
+
+	// Missing JUnit XML must record "missing", never fake "passed".
+	writeJUnit = false
+	_, err = Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		NoCache: true, Modules: []string{"b"}, RequiredTests: map[string][]string{"b": {"TestNonGoPass"}}, Runner: reqRunner,
+	})
+	if err != nil {
+		t.Fatalf("Run missing junit: %v", err)
+	}
+	rec2, err := CheckRecordedTests(Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		Candidate: CandidateHead, RequiredTests: map[string][]string{"b": {"TestNonGoPass"}},
+	})
+	if err != nil || rec2["b"]["TestNonGoPass"] != "missing" {
+		t.Fatalf("missing JUnit must record 'missing', got (%+v, %v)", rec2, err)
+	}
+
+	// Unknown module in RequiredTests -> ErrInvalidUsage.
+	_, err = Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		RequiredTests: map[string][]string{"nonexistent": {"TestX"}}, Runner: reqRunner,
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+}

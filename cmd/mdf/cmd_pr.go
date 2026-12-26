@@ -13,11 +13,11 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/forge"
-	"github.com/no7mks/mdf/internal/forge/github"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -33,7 +33,7 @@ func newPRCommand(deps prWatchDeps) Command {
 		Name:    "pr",
 		Group:   "delivery",
 		Summary: "在 Candidate H 门禁全绿后推送交付分支并创建/更新 Pull Request，或执行 pr watch 零 Token 盯盘",
-		Usage:   "mdf pr [--base <ref>] [--title <t>] [--body <b> | --body-file <p>] [--draft] [--no-watch] [--wait-merge] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--repo <o/r>] [--sudo <reason>] [--dry-run] | mdf pr watch [...]",
+		Usage:   "mdf pr [--base <ref>] [--title <t>] [--body <b> | --body-file <p>] [--draft] [--partial] [--require-test <mod>:<test>...] [--no-watch] [--wait-merge] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--repo <o/r>] [--sudo <reason>] [--dry-run] | mdf pr watch [...]",
 		Run: func(ctx *Context, args []string) error {
 			if len(args) > 0 && args[0] == "watch" {
 				return runPRWatch(ctx, args, deps)
@@ -61,6 +61,8 @@ type prSubmitArgs struct {
 	repoRef       forge.RepoRef
 	sudo          string
 	dryRun        bool
+	partial       bool
+	requireTests  []workitem.RegressionSpec
 }
 
 func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
@@ -245,6 +247,24 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 				return prSubmitArgs{}, err
 			}
 			out.dryRun = true
+		case "--partial":
+			if hasInline {
+				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
+			}
+			if err := markOnce(name); err != nil {
+				return prSubmitArgs{}, err
+			}
+			out.partial = true
+		case "--require-test":
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return prSubmitArgs{}, err
+			}
+			sp, err := workitem.ParseSingleRegressionSpec(val)
+			if err != nil {
+				return prSubmitArgs{}, err
+			}
+			out.requireTests = append(out.requireTests, sp)
 		default:
 			return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for pr", raw))
 		}
@@ -345,6 +365,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	client, clientErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()
 
@@ -407,6 +428,22 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err := gateHBlockError(plan); err != nil {
 			return err
 		}
+		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+			Repo:             repo,
+			Eff:              eff,
+			Probe:            probeRes,
+			Slug:             slug,
+			GitRunner:        gitRunner,
+			Client:           wiClient,
+			CLIPartial:       parsed.partial,
+			CLIRequireTests:  parsed.requireTests,
+			CandidateTitle:   parsed.title,
+			HasExplicitTitle: parsed.explicitTitle,
+			CandidateBody:    parsed.body,
+		})
+		if wiErr != nil {
+			return wiErr
+		}
 		return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
 			Status:       "dry_run",
 			DryRun:       true,
@@ -418,7 +455,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			HeadOID:      probeRes.HeadOID,
 			Landing:      &dryLanding,
 			Route:        plan,
-		}, plan.Warnings)
+		}, mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings))
 	}
 
 	// Step ④: Formal mode — zero-write local fast check + ModeGateH BEFORE any git fetch (B3).
@@ -482,6 +519,28 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return blockErr
 	}
 
+	wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+		Repo:             repo,
+		Eff:              eff,
+		Probe:            probeRes,
+		Slug:             slug,
+		GitRunner:        gitRunner,
+		Client:           wiClient,
+		CLIPartial:       parsed.partial,
+		CLIRequireTests:  parsed.requireTests,
+		CandidateTitle:   parsed.title,
+		HasExplicitTitle: parsed.explicitTitle,
+		CandidateBody:    parsed.body,
+	})
+	if wiErr != nil {
+		if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 {
+			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged {
+				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+			}
+		}
+		return wiErr
+	}
+
 	if client == nil {
 		if clientErr != nil {
 			return clientErr
@@ -533,34 +592,57 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if blockErr := gateHBlockError(plan); blockErr != nil {
 			return blockErr
 		}
+		wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+			Repo:             repo,
+			Eff:              eff,
+			Probe:            probeRes,
+			Slug:             slug,
+			GitRunner:        gitRunner,
+			Client:           wiClient,
+			CLIPartial:       parsed.partial,
+			CLIRequireTests:  parsed.requireTests,
+			CandidateTitle:   parsed.title,
+			HasExplicitTitle: parsed.explicitTitle,
+			CandidateBody:    parsed.body,
+		})
+		if wiErr != nil {
+			return wiErr
+		}
 	}
 
+	issueRef := wiCheck.ItemID
+	if issueRef == "" {
+		issueRef = meta.IssueRef
+	}
 	subRes, err := pr.Submit(bg, client, pr.SubmitOptions{
-		WorkDir:       repo.Root,
-		Remote:        "origin",
-		Branch:        probeRes.Branch,
-		Base:          eff.TargetRef,
-		LocalHeadOID:  probeRes.HeadOID,
-		InitialBase:   meta.BaseOID,
-		Title:         parsed.title,
-		ExplicitTitle: parsed.explicitTitle,
-		Body:          parsed.body,
-		ExplicitBody:  parsed.explicitBody,
-		IssueRef:      meta.IssueRef,
-		Draft:         parsed.draft,
-		NoWatch:       parsed.noWatch,
-		WaitMerge:     parsed.waitMerge,
-		RequireChecks: parsed.requireChecks,
-		AllowSkipped:  parsed.allowSkipped,
-		Timeout:       parsed.timeout,
-		Interval:      parsed.interval,
-		IsShallow:     repo.IsShallow,
-		Clock:         clock,
-		Exec:          execRunner,
+		WorkDir:           repo.Root,
+		Remote:            "origin",
+		Branch:            probeRes.Branch,
+		Base:              eff.TargetRef,
+		LocalHeadOID:      probeRes.HeadOID,
+		InitialBase:       meta.BaseOID,
+		Title:             parsed.title,
+		ExplicitTitle:     parsed.explicitTitle,
+		Body:              parsed.body,
+		ExplicitBody:      parsed.explicitBody,
+		IssueRef:          issueRef,
+		Draft:             parsed.draft,
+		NoWatch:           parsed.noWatch,
+		WaitMerge:         parsed.waitMerge,
+		RequireChecks:     parsed.requireChecks,
+		AllowSkipped:      parsed.allowSkipped,
+		Timeout:           parsed.timeout,
+		Interval:          parsed.interval,
+		IsShallow:         repo.IsShallow,
+		ValidateTitleBody: wiCheck.ValidateTitleBody,
+		Clock:             clock,
+		Exec:              execRunner,
 	})
 	if err != nil {
 		return err
 	}
+
+	inReviewWarnings := syncWorkItemStatusBestEffort(bg, wiClient, issueRef, forge.StatusInReview)
 
 	status := subRes.Action
 	nextStage := route.StagePR
@@ -578,7 +660,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Submit:       &subRes,
 		Landing:      subRes.Landing,
 		Route:        plan,
-	}, plan.Warnings)
+	}, mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings, inReviewWarnings))
 }
 
 func writeMergedPROutput(
@@ -626,32 +708,6 @@ func resolveWorkDir(ctx *Context) (string, error) {
 		return "", errcode.Wrap(errcode.ErrInternal, "get working directory", err)
 	}
 	return wd, nil
-}
-
-func resolvePRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef) (forge.PRClient, error) {
-	if deps.Client != nil {
-		return deps.Client, nil
-	}
-	if explicitSlug != "" {
-		return &github.Client{
-			Repo:    explicitRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
-	}
-	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if gErr != nil {
-		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to run git for remote.origin.url", gErr)
-	}
-	parsedRef, ok := forge.ParseGitHubRemote(string(res.Stdout))
-	if res.ExitCode != 0 || !ok {
-		return nil, errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
-	}
-	return &github.Client{
-		Repo:    parsedRef,
-		Runner:  execRunner,
-		WorkDir: workDir,
-	}, nil
 }
 
 func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReason string) (route.Plan, error) {

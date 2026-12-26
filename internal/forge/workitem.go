@@ -1,0 +1,154 @@
+package forge
+
+import (
+	"context"
+	"time"
+)
+
+// WorkItemKind classifies the canonical MDF v4 work item type.
+type WorkItemKind string
+
+const (
+	KindJot WorkItemKind = "jot"
+	KindPRP WorkItemKind = "prp"
+	KindBug WorkItemKind = "bug"
+)
+
+// WorkItemStatus represents the normalized platform-neutral planning status.
+// Read paths normalize external "Todo" into StatusBacklog; write paths never emit "Todo".
+type WorkItemStatus string
+
+const (
+	StatusDraft      WorkItemStatus = "draft"
+	StatusBacklog    WorkItemStatus = "backlog"
+	StatusInProgress WorkItemStatus = "in_progress"
+	StatusInReview   WorkItemStatus = "in_review"
+	StatusDone       WorkItemStatus = "done"
+	StatusNotPlanned WorkItemStatus = "not_planned"
+	StatusDuplicate  WorkItemStatus = "duplicate"
+)
+
+// SyncState describes the completeness of remote work item synchronization.
+type SyncState string
+
+const (
+	SyncSynced               SyncState = "synced"
+	SyncUnsynced             SyncState = "unsynced"
+	SyncPaginationIncomplete SyncState = "pagination_incomplete"
+)
+
+// DependencyState summarizes whether a work item's blockers are known and satisfied.
+type DependencyState string
+
+const (
+	DepClear       DependencyState = "clear"
+	DepBlocked     DependencyState = "blocked"
+	DepUnknown     DependencyState = "unknown"
+	DepUnsupported DependencyState = "unsupported"
+)
+
+// WorkItemCapabilities captures dynamic platform feature and viewer permission availability.
+type WorkItemCapabilities struct {
+	HasPlanningStatuses bool `json:"has_planning_statuses"`
+	HasIssueTypes       bool `json:"has_issue_types"`
+	HasDependencies     bool `json:"has_dependencies"`
+	CanCreate           bool `json:"can_create"`
+	CanUpdate           bool `json:"can_update"`
+	CanSetStatus        bool `json:"can_set_status"`
+	CanSetType          bool `json:"can_set_type"`
+	CanClose            bool `json:"can_close"`
+}
+
+// BlockerRef identifies a blocking issue or child sub-issue.
+type BlockerRef struct {
+	ID     string         `json:"id"`
+	Number int            `json:"number,omitempty"`
+	Title  string         `json:"title,omitempty"`
+	State  string         `json:"state,omitempty"` // "open" | "closed"
+	Status WorkItemStatus `json:"status,omitempty"`
+	URL    string         `json:"url,omitempty"`
+}
+
+// WorkItem is the normalized platform-neutral representation of a work item.
+type WorkItem struct {
+	ID              string               `json:"id"`
+	NodeID          string               `json:"node_id,omitempty"`
+	Number          int                  `json:"number,omitempty"`
+	Title           string               `json:"title"`
+	Body            string               `json:"body,omitempty"`
+	State           string               `json:"state"` // "open" | "closed"
+	StateReason     string               `json:"state_reason,omitempty"`
+	Kind            WorkItemKind         `json:"kind,omitempty"`
+	IssueType       string               `json:"issue_type,omitempty"`
+	Status          WorkItemStatus       `json:"status,omitempty"`
+	RawStatus       string               `json:"raw_status,omitempty"`
+	URL             string               `json:"url,omitempty"`
+	UpdatedAt       time.Time            `json:"updated_at,omitempty"`
+	BlockedBy       []BlockerRef         `json:"blocked_by,omitempty"`
+	SubIssues       []BlockerRef         `json:"sub_issues,omitempty"`
+	DependencyState DependencyState      `json:"dependency_state"`
+	SyncState       SyncState            `json:"sync_state"`
+	Degraded        bool                 `json:"degraded,omitempty"`
+	Warnings        []string             `json:"warnings,omitempty"`
+	Capabilities    WorkItemCapabilities `json:"capabilities,omitempty"`
+}
+
+// CreateWorkItemInput carries the fields to create a new remote work item.
+type CreateWorkItemInput struct {
+	Title  string         `json:"title"`
+	Body   string         `json:"body,omitempty"`
+	Kind   WorkItemKind   `json:"kind,omitempty"`
+	Status WorkItemStatus `json:"status,omitempty"`
+}
+
+// UpdateWorkItemInput carries optional field updates for an existing remote work item.
+type UpdateWorkItemInput struct {
+	Title  *string         `json:"title,omitempty"`
+	Body   *string         `json:"body,omitempty"`
+	Kind   *WorkItemKind   `json:"kind,omitempty"`
+	Status *WorkItemStatus `json:"status,omitempty"`
+}
+
+// CloseWorkItemInput carries the reason and optional duplicate target when closing a work item.
+type CloseWorkItemInput struct {
+	Status      WorkItemStatus `json:"status,omitempty"`
+	DuplicateOf string         `json:"duplicate_of,omitempty"`
+}
+
+// ListWorkItemsOptions filters remote work item listings.
+type ListWorkItemsOptions struct {
+	State string `json:"state,omitempty"` // "open" | "closed" | "all"
+	Limit int    `json:"limit,omitempty"`
+}
+
+// ListWorkItemsResult wraps listed work items together with sync completeness and capabilities.
+type ListWorkItemsResult struct {
+	Items        []WorkItem           `json:"items"`
+	SyncState    SyncState            `json:"sync_state"`
+	Degraded     bool                 `json:"degraded,omitempty"`
+	Warnings     []string             `json:"warnings,omitempty"`
+	Capabilities WorkItemCapabilities `json:"capabilities,omitempty"`
+}
+
+// ReferencingPRsResult holds open PR numbers referencing a work item plus pagination integrity.
+type ReferencingPRsResult struct {
+	PRNumbers []int     `json:"pr_numbers,omitempty"`
+	SyncState SyncState `json:"sync_state"`
+	Warnings  []string  `json:"warnings,omitempty"`
+}
+
+// WorkItemClient defines the platform-neutral work item and reference contract
+// (implemented by GitHub in Step 5A; GitLab and Feishu attach here in Step 6A).
+type WorkItemClient interface {
+	GetWorkItem(ctx context.Context, id string) (WorkItem, error)
+	ListWorkItems(ctx context.Context, opts ListWorkItemsOptions) (ListWorkItemsResult, error)
+	CreateWorkItem(ctx context.Context, in CreateWorkItemInput) (WorkItem, error)
+	UpdateWorkItem(ctx context.Context, id string, in UpdateWorkItemInput) (WorkItem, error)
+	CloseWorkItem(ctx context.Context, id string, in CloseWorkItemInput) (WorkItem, error)
+	AddWorkItemComment(ctx context.Context, id string, body string) error
+	ListOpenPRsReferencing(ctx context.Context, itemID string, excludePR int) (ReferencingPRsResult, error)
+
+	FormatWorkItemRef(id string) string
+	HasAutoCloseKeyword(text string, itemID string) bool
+	ExtractReferencedWorkItems(text string) []string
+}

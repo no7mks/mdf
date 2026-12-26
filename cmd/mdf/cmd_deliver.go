@@ -17,6 +17,7 @@ import (
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -46,6 +47,8 @@ type deliverCLIArgs struct {
 	yolo       bool
 	sudo       string
 	hypothesis string
+	repoSlug   string
+	repoRef    forge.RepoRef
 }
 
 func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
@@ -158,6 +161,20 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --hypothesis requires a non-empty value")
 			}
 			out.hypothesis = strings.TrimSpace(val)
+		case "--repo":
+			if err := markOnce(name); err != nil {
+				return deliverCLIArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return deliverCLIArgs{}, err
+			}
+			ref, err := forge.ValidateRepoSlug(val)
+			if err != nil {
+				return deliverCLIArgs{}, err
+			}
+			out.repoSlug = val
+			out.repoRef = ref
 		default:
 			return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for %s", raw, cmdName))
 		}
@@ -178,6 +195,10 @@ type deliverOutput struct {
 }
 
 func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) error {
+	return runDeliverWithContext(ctx, args, forceOnce, deps, nil)
+}
+
+func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string) error {
 	parsed, err := parseDeliverArgs(args, forceOnce)
 	if err != nil {
 		return err
@@ -234,10 +255,14 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 
 	getPRClient := func() (forge.PRClient, error) {
 		if !clientResolved {
-			cachedClient, cachedClientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, "", forge.RepoRef{})
+			cachedClient, cachedClientErr = resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 			clientResolved = true
 		}
 		return cachedClient, cachedClientErr
+	}
+	getWorkItemClient := func() forge.WorkItemClient {
+		c, _ := getPRClient()
+		return resolveWorkItemClientForDelivery(c, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	}
 
 	evalRoute := func(curEff config.EffectiveConfig, mode route.EvalMode, probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
@@ -306,7 +331,7 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			OK:            true,
 			Data:          out,
 			DispatchHint:  plan.DispatchHint,
-			Warnings:      plan.Warnings,
+			Warnings:      mergeUniqueWarnings(initialWarnings, plan.Warnings),
 		}
 		if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
 			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
@@ -443,11 +468,16 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
+			var reqTests map[string][]string
+			if b, ok, _ := workitem.ReadDeliveryBinding(repo.CommonDir, slug); ok && len(b.RegressionSpecs) > 0 {
+				reqTests = workitem.RequiredTestsMap(b.RegressionSpecs)
+			}
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:            repo,
 				EffectiveConfig: activeEff,
 				Probe:           probeRes,
 				Candidate:       cand,
+				RequiredTests:   reqTests,
 				GitRunner:       gitRunner,
 			})
 			lastVerify = &vRep
@@ -502,6 +532,18 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
+			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+				Repo:      repo,
+				Eff:       activeEff,
+				Probe:     probeRes,
+				Slug:      slug,
+				GitRunner: gitRunner,
+				Client:    getWorkItemClient(),
+			})
+			if wiErr != nil {
+				return wiErr
+			}
+			plan.Warnings = mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings)
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			mRes, mErr := pr.Merge(bg, pr.MergeOptions{
 				WorkDir:      repo.Root,
@@ -525,6 +567,18 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 		case route.StagePR:
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
+			}
+			wiClient := getWorkItemClient()
+			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+				Repo:      repo,
+				Eff:       activeEff,
+				Probe:     probeRes,
+				Slug:      slug,
+				GitRunner: gitRunner,
+				Client:    wiClient,
+			})
+			if wiErr != nil {
+				return wiErr
 			}
 			client, cErr := getPRClient()
 			if cErr != nil {
@@ -568,22 +622,29 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 					}
 				}
 			}
+			issueRef := wiCheck.ItemID
+			if issueRef == "" {
+				issueRef = meta.IssueRef
+			}
 			subRes, sErr := pr.Submit(bg, client, pr.SubmitOptions{
-				WorkDir:      repo.Root,
-				Remote:       "origin",
-				Branch:       probeRes.Branch,
-				Base:         activeEff.TargetRef,
-				LocalHeadOID: probeRes.HeadOID,
-				InitialBase:  meta.BaseOID,
-				IssueRef:     meta.IssueRef,
-				NoWatch:      true,
-				IsShallow:    repo.IsShallow,
-				Clock:        clock,
-				Exec:         execRunner,
+				WorkDir:           repo.Root,
+				Remote:            "origin",
+				Branch:            probeRes.Branch,
+				Base:              activeEff.TargetRef,
+				LocalHeadOID:      probeRes.HeadOID,
+				InitialBase:       meta.BaseOID,
+				IssueRef:          issueRef,
+				NoWatch:           true,
+				IsShallow:         repo.IsShallow,
+				ValidateTitleBody: wiCheck.ValidateTitleBody,
+				Clock:             clock,
+				Exec:              execRunner,
 			})
 			if sErr != nil {
 				return sErr
 			}
+			inReviewWarnings := syncWorkItemStatusBestEffort(bg, wiClient, issueRef, forge.StatusInReview)
+			plan.Warnings = mergeUniqueWarnings(plan.Warnings, wiCheck.Warnings, inReviewWarnings)
 			_ = route.ResetStall(repo.CommonDir, slug)
 			stepsExecuted = append(stepsExecuted, "pr")
 			return writeDeliver("submitted", plan, deliverOutput{Submit: &subRes})

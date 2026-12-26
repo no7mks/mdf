@@ -573,27 +573,41 @@ func parseInteractionPrefs(n *yamlNode) (InteractionPrefs, error) {
 	return p, nil
 }
 
+// ResolveUserConfigDir computes the User-Scope configuration directory
+// (MDF_CONFIG_HOME -> XDG_CONFIG_HOME/mdf -> %APPDATA%\mdf -> ~/.config/mdf).
+func ResolveUserConfigDir() string {
+	return resolveUserConfigDir(runtime.GOOS, os.Getenv, os.UserHomeDir)
+}
+
+func resolveUserConfigDir(goos string, getenv func(string) string, userHome func() (string, error)) string {
+	if v := strings.TrimSpace(getenv("MDF_CONFIG_HOME")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); v != "" {
+		return filepath.Join(v, "mdf")
+	}
+	if goos == "windows" {
+		if v := strings.TrimSpace(getenv("APPDATA")); v != "" {
+			return filepath.Join(v, "mdf")
+		}
+	}
+	if home, err := userHome(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "mdf")
+	}
+	return ""
+}
+
 // ResolveUserConfigPath computes the User-Scope config.yaml lookup path.
 func ResolveUserConfigPath() string {
 	return resolveUserConfigPath(runtime.GOOS, os.Getenv, os.UserHomeDir)
 }
 
 func resolveUserConfigPath(goos string, getenv func(string) string, userHome func() (string, error)) string {
-	if v := strings.TrimSpace(getenv("MDF_CONFIG_HOME")); v != "" {
-		return filepath.Join(v, "config.yaml")
+	dir := resolveUserConfigDir(goos, getenv, userHome)
+	if dir == "" {
+		return ""
 	}
-	if v := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); v != "" {
-		return filepath.Join(v, "mdf", "config.yaml")
-	}
-	if goos == "windows" {
-		if v := strings.TrimSpace(getenv("APPDATA")); v != "" {
-			return filepath.Join(v, "mdf", "config.yaml")
-		}
-	}
-	if home, err := userHome(); err == nil && home != "" {
-		return filepath.Join(home, ".config", "mdf", "config.yaml")
-	}
-	return ""
+	return filepath.Join(dir, "config.yaml")
 }
 
 // LoadUserConfig loads the User-Scope config.yaml; when absent, returns an empty UserConfig.

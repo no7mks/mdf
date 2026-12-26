@@ -45,6 +45,7 @@ type Options struct {
 	RerunFailed     bool
 	JUnitPath       string
 	Candidate       Candidate
+	RequiredTests   map[string][]string
 	Runner          CommandRunner
 	GitRunner       gitprobe.GitRunner
 	Now             func() time.Time
@@ -240,7 +241,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			continue
 		}
 		entry, exists := cache.Modules[name]
-		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache)
+		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, opts.RequiredTests[name]...)
 		mr := ModuleReport{
 			Name:                 name,
 			Path:                 mod.Path,
@@ -305,6 +306,54 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		MissingModules:     missing,
 		Modules:            modReps,
 	}, nil
+}
+
+// CheckRecordedTests reads RecordedTests from verify_cache for opts.RequiredTests strictly bound
+// to opts.Candidate (default CandidateHead), current InputDigest, and full suite Selection == "*".
+// It performs zero command executions and zero disk writes.
+func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
+	if len(opts.RequiredTests) == 0 {
+		return nil, nil
+	}
+	if opts.Candidate == "" {
+		opts.Candidate = CandidateHead
+	}
+	if err := validateOptions(opts); err != nil {
+		return nil, err
+	}
+	rc, err := resolveContext(opts)
+	if err != nil {
+		return nil, err
+	}
+	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
+	if err != nil {
+		return nil, err
+	}
+	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
+	out := make(map[string]map[string]string, len(opts.RequiredTests))
+	for modName, tests := range opts.RequiredTests {
+		if len(tests) == 0 {
+			continue
+		}
+		if _, exists := rc.candCfg.Modules[modName]; !exists {
+			continue
+		}
+		dig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
+		entry, ok := cache.Modules[modName]
+		if !ok || entry.Status != "passed" || entry.Selection != "*" || entry.InputDigest != dig.Digest || dig.SubmoduleDirty {
+			continue
+		}
+		modOut := make(map[string]string, len(tests))
+		for _, tName := range tests {
+			if st, found := entry.RecordedTests[tName]; found {
+				modOut[tName] = st
+			}
+		}
+		if len(modOut) > 0 {
+			out[modName] = modOut
+		}
+	}
+	return out, nil
 }
 
 // Run executes incremental/full verification, plan preview, or --rerun-failed targeted rerun.
@@ -485,7 +534,12 @@ func selectTargetModules(opts Options, rc resolvedContext) []string {
 			raw = append(raw, name)
 		}
 	default:
-		raw = rc.candScope.RequiredModules
+		raw = append(raw, rc.candScope.RequiredModules...)
+		for modName, tests := range opts.RequiredTests {
+			if len(tests) > 0 {
+				raw = append(raw, modName)
+			}
+		}
 	}
 	// Guard against stale deleted module names from baseCfg when all modules were removed (H10).
 	seen := make(map[string]struct{}, len(raw))
@@ -702,6 +756,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			return Report{}, err
 		}
 	}
+	for modName, tests := range opts.RequiredTests {
+		if len(tests) == 0 {
+			continue
+		}
+		if _, ok := rc.candCfg.Modules[modName]; !ok {
+			return Report{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown module %q in --require-test", modName))
+		}
+	}
 
 	mode := "verify"
 	if opts.PlanOnly {
@@ -735,7 +797,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	// Iron Rule 1 & 3: Empty scope -> 0ms silent pass, zero subprocesses, zero store touch.
-	if !opts.Full && !narrow && rc.candScope.EmptyScope {
+	if !opts.Full && !narrow && len(opts.RequiredTests) == 0 && rc.candScope.EmptyScope {
 		rep.OK = true
 		rep.EmptyScope = true
 		return rep, nil
@@ -812,7 +874,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 
 		entry, exists := cache.Modules[name]
-		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache)
+		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, opts.RequiredTests[name]...)
 		mr := &ModuleReport{
 			Name:                 name,
 			Path:                 mod.Path,
@@ -892,13 +954,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	jobs := defaultJobs(opts.Jobs)
 
 	type execOutcome struct {
-		report      ModuleReport
-		preSnap     map[string]diskStat
-		postSnap    map[string]diskStat
-		snapErr     error
-		failedTests []FailedTest
-		suiteError  bool
-		dispatched  int
+		report        ModuleReport
+		preSnap       map[string]diskStat
+		postSnap      map[string]diskStat
+		snapErr       error
+		failedTests   []FailedTest
+		recordedTests map[string]string
+		suiteError    bool
+		dispatched    int
 	}
 
 	runOneModule := func(mCtx context.Context, name string) execOutcome {
@@ -928,7 +991,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 		dispatched := 0
 		var failedTests []FailedTest
+		var recordedTests map[string]string
 		suiteErr := false
+		reqTests := opts.RequiredTests[name]
 
 		// Build ordered non-empty step sequence: lint -> test -> coverage.
 		type stepDef struct {
@@ -962,14 +1027,38 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 			dispatched++
 			mr.Dispatched = true
-			res, runErr := rc.runner.Run(mCtx, CommandSpec{
+			spec := CommandSpec{
 				Dir:      opts.Repo.Root,
 				ShellCmd: st.cmd,
 				Env:      st.env,
-			})
+			}
+			collectGoJSON := false
+			if st.name == "test" && len(reqTests) > 0 {
+				if envPrefix, restArgs, simpleGo := parseSimpleGoTest(st.cmd); simpleGo {
+					argv := make([]string, 0, 3+len(restArgs))
+					argv = append(argv, "go", "test", "-json")
+					argv = append(argv, restArgs...)
+					spec = CommandSpec{
+						Dir:  opts.Repo.Root,
+						Argv: argv,
+						Env:  append(append([]string(nil), envPrefix...), st.env...),
+					}
+					collectGoJSON = true
+				}
+			}
+			res, runErr := rc.runner.Run(mCtx, spec)
 			if runErr != nil && mCtx.Err() != nil {
 				cancelled = true
 				break
+			}
+			if st.name == "test" && len(reqTests) > 0 {
+				if collectGoJSON {
+					summary := newGoTestJSONSummary()
+					jErr := mergeGoTestJSONEvents(&summary, res.Stdout)
+					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr)
+				} else {
+					recordedTests = extractRecordedTestsFromJUnit(reqTests, junitOutPath)
+				}
 			}
 			sr := StepResult{
 				Name:       st.name,
@@ -1039,13 +1128,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			snapErr = postErr
 		}
 		return execOutcome{
-			report:      mr,
-			preSnap:     preSnap,
-			postSnap:    postSnap,
-			snapErr:     snapErr,
-			failedTests: failedTests,
-			suiteError:  suiteErr,
-			dispatched:  dispatched,
+			report:        mr,
+			preSnap:       preSnap,
+			postSnap:      postSnap,
+			snapErr:       snapErr,
+			failedTests:   failedTests,
+			recordedTests: recordedTests,
+			suiteError:    suiteErr,
+			dispatched:    dispatched,
 		}
 	}
 
@@ -1127,6 +1217,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					FailedStep:     mr.FailedStep,
 					FailedTests:    out.failedTests,
 					SuiteError:     out.suiteError,
+					RecordedTests:  out.recordedTests,
 				},
 			}
 		case "passed":
@@ -1168,6 +1259,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 						CoveragePct:    mr.CoveragePct,
 						CoverageFormat: mr.CoverageFormat,
 						UpdatedAt:      nowStr,
+						RecordedTests:  out.recordedTests,
 					},
 				}
 			}
@@ -1275,6 +1367,14 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 	if len(opts.Modules) > 0 {
 		if err := validateExplicitModules(opts.Modules, rc.candCfg.Modules); err != nil {
 			return Report{}, err
+		}
+	}
+	for modName, tests := range opts.RequiredTests {
+		if len(tests) == 0 {
+			continue
+		}
+		if _, ok := rc.candCfg.Modules[modName]; !ok {
+			return Report{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown module %q in --require-test", modName))
 		}
 	}
 

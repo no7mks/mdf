@@ -11,11 +11,11 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
-	"github.com/no7mks/mdf/internal/forge/github"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/store"
+	"github.com/no7mks/mdf/internal/workitem"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
@@ -31,8 +31,8 @@ func newCloseOutCommand(deps prWatchDeps) Command {
 	return Command{
 		Name:    "close-out",
 		Group:   "delivery",
-		Summary: "确证远端或本地已合入后零业务重跑安全清理交付 worktree、分支与本地缓存",
-		Usage:   "mdf close-out [--branch <name>] [--pr <num>] [--repo <o/r>] [--keep-remote-branch] [--keep-local-branch] [--dry-run]",
+		Summary: "确证远端或本地已合入后零业务重跑安全清理交付 worktree、分支与本地缓存，并保守同步工作项关单",
+		Usage:   "mdf close-out [--branch <name>] [--pr <num>] [--repo <o/r>] [--keep-remote-branch] [--keep-local-branch] [--partial] [--keep-issue-open] [--close-reason <done|not-planned|duplicate>] [--duplicate-of <#id>] [--dry-run]",
 		Run: func(ctx *Context, args []string) error {
 			return runCloseOut(ctx, args, deps)
 		},
@@ -46,6 +46,10 @@ type closeOutArgs struct {
 	repoRef          forge.RepoRef
 	keepRemoteBranch bool
 	keepLocalBranch  bool
+	partial          bool
+	keepIssueOpen    bool
+	closeReason      string
+	duplicateOf      string
 	dryRun           bool
 }
 
@@ -146,9 +150,56 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 				return closeOutArgs{}, err
 			}
 			out.dryRun = true
+		case "--partial":
+			if hasInline {
+				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
+			}
+			if err := markOnce(name); err != nil {
+				return closeOutArgs{}, err
+			}
+			out.partial = true
+		case "--keep-issue-open":
+			if hasInline {
+				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --keep-issue-open does not accept a value")
+			}
+			if err := markOnce(name); err != nil {
+				return closeOutArgs{}, err
+			}
+			out.keepIssueOpen = true
+		case "--close-reason":
+			if err := markOnce(name); err != nil {
+				return closeOutArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return closeOutArgs{}, err
+			}
+			val = strings.ToLower(strings.TrimSpace(val))
+			switch val {
+			case "done", "not-planned", "duplicate":
+				out.closeReason = val
+			default:
+				return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --close-reason %q (expected done, not-planned, or duplicate)", val))
+			}
+		case "--duplicate-of":
+			if err := markOnce(name); err != nil {
+				return closeOutArgs{}, err
+			}
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return closeOutArgs{}, err
+			}
+			norm, err := workitem.NormalizeRef(val)
+			if err != nil {
+				return closeOutArgs{}, err
+			}
+			out.duplicateOf = norm
 		default:
 			return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for close-out", raw))
 		}
+	}
+	if out.duplicateOf != "" && out.closeReason != "duplicate" {
+		return closeOutArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --duplicate-of requires --close-reason duplicate")
 	}
 	return out, nil
 }
@@ -166,6 +217,9 @@ type closeOutOutput struct {
 	RemoteBranchRemoved bool                  `json:"remote_branch_removed"`
 	RemoteClean         *pr.CleanRemoteResult `json:"remote_clean,omitempty"`
 	StateRemoved        bool                  `json:"state_removed"`
+	IssueRef            string                `json:"issue_ref,omitempty"`
+	IssueClosed         bool                  `json:"issue_closed"`
+	IssueStatus         string                `json:"issue_status,omitempty"`
 	Reason              string                `json:"reason,omitempty"`
 	SwitchToDir         string                `json:"switch_to_dir,omitempty"`
 	FollowupCommand     string                `json:"followup_command,omitempty"`
@@ -438,7 +492,13 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		localRemoved = true
 	}
 
+	// Capture work item binding BEFORE removing <slug>.json so close-out never loses binding metadata.
+	binding, _, _ := workitem.ReadDeliveryBinding(topo.CommonDir, slug)
+
 	stateRemoved := removeDeliveryState(topo.CommonDir, slug)
+
+	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	issueRef, issueClosed, issueStatus, closeWarnings := closeOutWorkItemConservative(bg, wiClient, binding, meta.IssueRef, landing.Pull, parsed)
 
 	return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
 		DeliveryMerged:      true,
@@ -451,42 +511,100 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		RemoteBranchRemoved: remoteRemoved,
 		RemoteClean:         remoteClean,
 		StateRemoved:        stateRemoved,
+		IssueRef:            issueRef,
+		IssueClosed:         issueClosed,
+		IssueStatus:         issueStatus,
 		Landing:             landing,
-	}, nil)
+	}, mergeUniqueWarnings(closeWarnings))
 }
 
-func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, explicitSlug string, explicitRef forge.RepoRef, prNumber int) (forge.PRClient, error) {
-	if deps.Client != nil {
-		return deps.Client, nil
+func closeOutWorkItemConservative(
+	ctx context.Context,
+	client forge.WorkItemClient,
+	binding workitem.DeliveryBinding,
+	metaIssueRef string,
+	pull *forge.PullRequest,
+	parsed closeOutArgs,
+) (itemID string, closed bool, status string, warnings []string) {
+	itemID = strings.TrimSpace(binding.ItemID)
+	if itemID == "" {
+		itemID = strings.TrimSpace(metaIssueRef)
 	}
-	if explicitSlug != "" {
-		return &github.Client{
-			Repo:    explicitRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
+	if itemID == "" && pull != nil && client != nil {
+		uID, unique, cands := workitem.RecoverUniqueItemRef(client, pull.Title, pull.Body)
+		if unique {
+			itemID = uID
+		} else if len(cands) > 1 {
+			warnings = append(warnings, fmt.Sprintf("multiple work items referenced in merged PR #%d (%s); skipping remote close to prevent misclose", pull.Number, strings.Join(cands, ", ")))
+			return "", false, "", warnings
+		}
 	}
-	res, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if gErr != nil {
-		return nil, errcode.Wrap(errcode.ErrForgeUnavailable, "failed to read remote.origin.url", gErr)
+	if itemID == "" {
+		return "", false, "", warnings
 	}
-	rawURL := strings.TrimSpace(string(res.Stdout))
-	if res.ExitCode != 0 || rawURL == "" {
-		return nil, errcode.New(errcode.ErrForgeUnavailable, "remote 'origin' is not configured")
+	if parsed.partial || binding.Partial {
+		warnings = append(warnings, fmt.Sprintf("partial delivery for %s; keeping work item open", itemID))
+		return itemID, false, "", warnings
 	}
-	if parsedRef, ok := forge.ParseGitHubRemote(rawURL); ok {
-		return &github.Client{
-			Repo:    parsedRef,
-			Runner:  execRunner,
-			WorkDir: workDir,
-		}, nil
+	if parsed.keepIssueOpen {
+		warnings = append(warnings, fmt.Sprintf("--keep-issue-open set for %s; keeping work item open", itemID))
+		return itemID, false, "", warnings
 	}
-	if prNumber > 0 {
-		return nil, errcode.New(errcode.ErrForgeUnavailable, "explicit --pr requires a GitHub remote.origin.url or --repo <owner/repo>")
+	if client == nil {
+		warnings = append(warnings, fmt.Sprintf("forge workitem client unavailable for %s; keeping work item open", itemID))
+		return itemID, false, "", warnings
 	}
-	// Non-GitHub remote (e.g. local bare remote in isolated testing): CheckLanding still fetches
-	// and checks git ancestry + merge parent without requiring GitHub API.
-	return nil, nil
+
+	item, err := client.GetWorkItem(ctx, itemID)
+	if err != nil || item.SyncState != forge.SyncSynced {
+		warnings = append(warnings, fmt.Sprintf("unable to verify full remote state of %s (sync=%s, err=%v); keeping work item open", itemID, item.SyncState, err))
+		return itemID, false, "", warnings
+	}
+	if item.State == "closed" {
+		return item.ID, false, string(item.Status), item.Warnings
+	}
+	if !item.Capabilities.CanClose {
+		warnings = append(warnings, fmt.Sprintf("viewer lacks permission to close %s; keeping work item open", item.ID))
+		return item.ID, false, string(item.Status), warnings
+	}
+	for _, sub := range item.SubIssues {
+		if sub.State != "closed" {
+			warnings = append(warnings, fmt.Sprintf("work item %s still has open sub-issue %s; keeping work item open", item.ID, sub.ID))
+			return item.ID, false, string(item.Status), warnings
+		}
+	}
+
+	excludePR := 0
+	if pull != nil {
+		excludePR = pull.Number
+	}
+	refPRs, refErr := client.ListOpenPRsReferencing(ctx, item.ID, excludePR)
+	if refErr != nil || refPRs.SyncState != forge.SyncSynced {
+		warnings = append(warnings, fmt.Sprintf("open PR reference query incomplete for %s (sync=%s, err=%v); keeping work item open", item.ID, refPRs.SyncState, refErr))
+		return item.ID, false, string(item.Status), warnings
+	}
+	if len(refPRs.PRNumbers) > 0 {
+		warnings = append(warnings, fmt.Sprintf("other open PR(s) %v still reference %s; keeping work item open", refPRs.PRNumbers, item.ID))
+		return item.ID, false, string(item.Status), warnings
+	}
+
+	targetStatus := forge.StatusDone
+	switch parsed.closeReason {
+	case "not-planned":
+		targetStatus = forge.StatusNotPlanned
+	case "duplicate":
+		targetStatus = forge.StatusDuplicate
+	}
+	closedItem, cErr := client.CloseWorkItem(ctx, item.ID, forge.CloseWorkItemInput{
+		Status:      targetStatus,
+		DuplicateOf: parsed.duplicateOf,
+	})
+	if cErr != nil {
+		warnings = append(warnings, fmt.Sprintf("failed to close work item %s after local cleanup: %v", item.ID, cErr))
+		return item.ID, false, string(item.Status), warnings
+	}
+	warnings = append(warnings, closedItem.Warnings...)
+	return closedItem.ID, closedItem.State == "closed", string(closedItem.Status), warnings
 }
 
 func notMergedError(branch, targetRef string, landing pr.LandingState) error {
@@ -523,6 +641,18 @@ func buildCloseOutFollowupCommand(branch string, parsed closeOutArgs) string {
 	}
 	if parsed.keepLocalBranch {
 		parts = append(parts, "--keep-local-branch")
+	}
+	if parsed.partial {
+		parts = append(parts, "--partial")
+	}
+	if parsed.keepIssueOpen {
+		parts = append(parts, "--keep-issue-open")
+	}
+	if parsed.closeReason != "" {
+		parts = append(parts, "--close-reason", quoteShellArg(parsed.closeReason))
+	}
+	if parsed.duplicateOf != "" {
+		parts = append(parts, "--duplicate-of", quoteShellArg(parsed.duplicateOf))
 	}
 	if parsed.dryRun {
 		parts = append(parts, "--dry-run")
