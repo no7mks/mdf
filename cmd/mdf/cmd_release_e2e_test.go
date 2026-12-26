@@ -16,6 +16,7 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 type fakePublishCommitChecks struct {
@@ -529,5 +530,63 @@ modules:
 	code, out, errS = runCLIWithEnv(t, bin, syncWT, env, "merge")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
 		t.Fatalf("sync branch merge into v4 failed: code=%d out=%q err=%q", code, out, errS)
+	}
+}
+
+func TestReleaseE2E_StartSupportWithWorkItemPreflight(t *testing.T) {
+	t.Parallel()
+	_, repo, bare := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\nmodules: {}\n")
+	writeFileDel(t, repo, "app.go", "package main\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat: init")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+	base := runGitDel(t, repo, "rev-parse", "HEAD")
+	runGitDel(t, repo, "tag", "-a", "v1.2.0", "-m", "Release v1.2.0", base)
+	runGitDel(t, repo, "push", "origin", "refs/tags/v1.2.0")
+
+	runStartReg := func(client *inMemForgeClient, args ...string) (int, string, string) {
+		reg := buildTestWorkItemRegistry(client)
+		cmd, _ := reg.Lookup("start")
+		var so, se bytes.Buffer
+		err := cmd.Run(&Context{WorkDir: repo, Stdout: &so, Stderr: &se, Registry: reg}, args)
+		if err != nil {
+			return writeError(&se, err), so.String(), se.String()
+		}
+		return 0, so.String(), se.String()
+	}
+
+	// Negative (#103): blocked --issue #99 rejects BEFORE touching support/1.2 or .git/**!
+	blockedClient := newInMemForgeClient(map[string]forge.WorkItem{
+		"#99": {
+			ID: "#99", Kind: forge.KindBug, Title: "[Bug] Patch 1.2", State: "open",
+			Status: forge.StatusBacklog,
+			BlockedBy: []forge.BlockerRef{
+				{ID: "#10", Number: 10, Title: "blocker", State: "open"},
+			},
+		},
+	})
+	snap := testutil.SnapshotDir(t, repo)
+	code, out, errS := runStartReg(blockedClient, "fix/wi-support", "--support", "1.2", "--issue", "#99")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Recovery: unblocked --issue #99 aligns support/1.2, creates worktree, and persists workitem binding!
+	readyClient := newInMemForgeClient(map[string]forge.WorkItem{
+		"#99": {
+			ID: "#99", Kind: forge.KindBug, Title: "[Bug] Patch 1.2", State: "open",
+			Status: forge.StatusBacklog,
+		},
+	})
+	code, out, errS = runStartReg(readyClient, "fix/wi-support", "--support", "1.2", "--issue", "#99")
+	if code != 0 || errS != "" || !strings.Contains(out, `"target_ref": "support/1.2"`) {
+		t.Fatalf("start --support 1.2 --issue #99 recovery failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	commonDir := runGitDel(t, repo, "rev-parse", "--git-common-dir")
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repo, commonDir)
+	}
+	if b, ok, err := workitem.ReadDeliveryBinding(commonDir, "fix-wi-support"); err != nil || !ok || b.ItemID != "#99" {
+		t.Fatalf("expected persisted delivery binding for #99, got b=%+v ok=%v err=%v", b, ok, err)
 	}
 }
