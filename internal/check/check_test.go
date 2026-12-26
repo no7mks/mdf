@@ -444,15 +444,15 @@ func TestCheckBranchCrossModuleAndNavInboundProtectsLeafDoc(t *testing.T) {
 	}
 
 	baseBlobs := map[string]string{
-		"pkg/pay/pay.go":               "package pay\n",
-		"pkg/billing/bill.go":          "package billing\n",
-		"docs/system/index.md":         "# Root Nav\nSee [oauth](pay/oauth.md).\n",
-		"docs/system/pay/overview.md":  "# Pay Overview\nTracks [pay](../../../pkg/pay/pay.go).\n",
-		"docs/system/pay/oauth.md":     "# Pay OAuth\nDesign prose without direct code link.\n",
-		"docs/system/pay/refund.md":    "# Pay Refund\nLinked from billing module.\n",
+		"pkg/pay/pay.go":                  "package pay\n",
+		"pkg/billing/bill.go":             "package billing\n",
+		"docs/system/index.md":            "# Root Nav\nSee [oauth](pay/oauth.md).\n",
+		"docs/system/pay/overview.md":     "# Pay Overview\nTracks [pay](../../../pkg/pay/pay.go).\n",
+		"docs/system/pay/oauth.md":        "# Pay OAuth\nDesign prose without direct code link.\n",
+		"docs/system/pay/refund.md":       "# Pay Refund\nLinked from billing module.\n",
 		"docs/system/billing/overview.md": "# Billing\nCross-module: [refund](../pay/refund.md) and historical [old-dead](never-existed.go).\n",
-		"docs/system/legacy-orphan.md": "# Historical Orphan\nUnrelated historical debt.\n",
-		"README.md":                    "# Root\nSee [pay](docs/system/pay/overview.md).\n",
+		"docs/system/legacy-orphan.md":    "# Historical Orphan\nUnrelated historical debt.\n",
+		"README.md":                       "# Root\nSee [pay](docs/system/pay/overview.md).\n",
 	}
 	targetBlobs := make(map[string]string, len(baseBlobs))
 	for k, v := range baseBlobs {
@@ -585,15 +585,15 @@ func TestCheckBranchZeroIndentTracksDeletionAndConfigDiffIsolation(t *testing.T)
 		},
 	}
 	baseBlobs := map[string]string{
-		"pkg/auth/only.go":     "package auth\n",
-		"pkg/core/partial.go":  "package core\n",
-		"pkg/core/survivor.go": "package core\n",
+		"pkg/auth/only.go":      "package auth\n",
+		"pkg/core/partial.go":   "package core\n",
+		"pkg/core/survivor.go":  "package core\n",
 		"pkg/misc/untouched.go": "package misc\n",
-		"pkg/legacy/old.go":    "package legacy\n", // historical unowned source
-		"docs/system/auth.md":  "---\ntracks:\n- pkg/auth/**\n---\n# Auth\n",
-		"docs/system/core.md":  "---\ntracks:\n- pkg/core/**\n---\n# Core\n",
-		"docs/system/misc.md":  "---\ntracks:\n- pkg/misc/untouched.go\n---\n# Misc\n",
-		"README.md":            "---\ntracks:\n- pkg/misc/untouched.go\n- pkg/core/**\n---\n# Root\n",
+		"pkg/legacy/old.go":     "package legacy\n", // historical unowned source
+		"docs/system/auth.md":   "---\ntracks:\n- pkg/auth/**\n---\n# Auth\n",
+		"docs/system/core.md":   "---\ntracks:\n- pkg/core/**\n---\n# Core\n",
+		"docs/system/misc.md":   "---\ntracks:\n- pkg/misc/untouched.go\n---\n# Misc\n",
+		"README.md":             "---\ntracks:\n- pkg/misc/untouched.go\n- pkg/core/**\n---\n# Root\n",
 	}
 	targetBlobs := make(map[string]string, len(baseBlobs))
 	for k, v := range baseBlobs {
@@ -785,5 +785,151 @@ func TestGitCheckCallCountConstantScale(t *testing.T) {
 				t.Fatalf("nFiles=%d dirty git calls = %d, want 5: %v", nFiles, len(dirtyCalls), dirtyCalls)
 			}
 		})
+	}
+}
+
+func TestCheckDistSourcePairedNegativeAndRecovery(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:           true,
+		Trunk:             "v4",
+		SourceRoots:       []string{"pkg", "internal"},
+		FactRoots:         []string{"docs/system"},
+		DisposableIgnored: []string{"pkg/a/dist/ignored"},
+		Modules: map[string]config.ModuleConfig{
+			"dist":  {Path: "pkg/dist"},
+			"a":     {Path: "pkg/a"},
+			"idist": {Path: "internal/dist", Docs: []string{"docs/system/overview.md"}},
+		},
+	}
+	baseBlobs := map[string]string{
+		"pkg/dist/f.go":             "package dist\n",
+		"pkg/a/dist/out.go":         "package dist\n",
+		"pkg/a/dist/ignored/out.js": "var x = 1;\n",
+		"internal/dist/upgrade.go":  "package dist\n",
+		"dist/out.md":               "# Artifact\n[dead](missing.md)\n",
+		"docs/system/dist.md":       "# Dist\n",
+		"docs/system/a.md":          "# A\n",
+		"docs/system/overview.md":   "# Overview\n",
+	}
+	baseTree := treeOf(baseBlobs)
+
+	// 1) Editing pkg/dist/f.go, pkg/a/dist/out.go, and internal/dist/upgrade.go stays non-empty and counts all 3 sources.
+	editBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		editBlobs[k] = v
+	}
+	editBlobs["pkg/dist/f.go"] = "package dist\nvar X = 1\n"
+	editBlobs["pkg/a/dist/out.go"] = "package dist\nvar Y = 2\n"
+	editBlobs["internal/dist/upgrade.go"] = "package dist\nvar Z = 3\n"
+	editTree := treeOf(editBlobs)
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/dist", B: baseTree, H: editTree, W: editTree},
+	})
+	rep, err := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: editTree,
+		CheckScope: proj.Worktree.Check,
+		ReadBlob:   memBlobs(editBlobs),
+	})
+	if err != nil {
+		t.Fatalf("ModeBranch on valid dist sources failed: %v", err)
+	}
+	if rep.EmptyScope || rep.SourcesCount != 3 {
+		t.Fatalf("got EmptyScope=%v SourcesCount=%d, want false/3", rep.EmptyScope, rep.SourcesCount)
+	}
+
+	// 2) Paired negative: unowned tracked pkg/wild/dist/u.go triggers ERR_CHECK_FAILED (unowned_source),
+	//    and declaring its module + doc recovers to pass.
+	unownedBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		unownedBlobs[k] = v
+	}
+	unownedBlobs["pkg/wild/dist/u.go"] = "package dist\nvar U = 1\n"
+	unownedTree := treeOf(unownedBlobs)
+	projUnowned := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/unowned-dist", B: baseTree, H: unownedTree, W: unownedTree},
+	})
+	uRep, uErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: unownedTree,
+		CheckScope: projUnowned.Worktree.Check,
+		ReadBlob:   memBlobs(unownedBlobs),
+	})
+	testutil.AssertErrCode(t, uErr, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(uRep.Findings, check.RuleUnownedSource, "pkg/wild/dist/u.go") {
+		t.Fatalf("expected unowned_source on pkg/wild/dist/u.go, got %+v", uRep.Findings)
+	}
+
+	// Recovery: declare owning module + doc -> passes with EmptyScope=false.
+	cfgRec := cfg
+	cfgRec.Modules = map[string]config.ModuleConfig{
+		"dist":  cfg.Modules["dist"],
+		"a":     cfg.Modules["a"],
+		"idist": cfg.Modules["idist"],
+		"wild":  {Path: "pkg/wild"},
+	}
+	unownedBlobs["docs/system/wild.md"] = "# Wild\n"
+	recTree := treeOf(unownedBlobs)
+	projRec := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfgRec,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/unowned-dist", B: baseTree, H: recTree, W: recTree},
+	})
+	recRep, recErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfgRec,
+		BaseConfig: &cfg,
+		BaseTree:   baseTree,
+		TargetTree: recTree,
+		CheckScope: projRec.Worktree.Check,
+		ReadBlob:   memBlobs(unownedBlobs),
+	})
+	if recErr != nil || recRep.EmptyScope {
+		t.Fatalf("recovery check failed: err=%v rep=%+v", recErr, recRep)
+	}
+
+	// 3) Deleting pkg/dist/f.go on an undocumented module still marks module dist as affected!
+	noDocBlobs := map[string]string{
+		"pkg/dist/f.go":            "package dist\n",
+		"pkg/a/dist/out.go":        "package dist\n",
+		"internal/dist/upgrade.go": "package dist\n",
+		"docs/system/a.md":         "# A\n",
+		"docs/system/overview.md":  "# Overview\n",
+	}
+	delBlobs := map[string]string{
+		"pkg/a/dist/out.go":        "package dist\n",
+		"internal/dist/upgrade.go": "package dist\n",
+		"docs/system/a.md":         "# A\n",
+		"docs/system/overview.md":  "# Overview\n",
+	}
+	noDocBase := treeOf(noDocBlobs)
+	delTree := treeOf(delBlobs)
+	projDel := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/del-dist", B: noDocBase, H: delTree, W: delTree},
+	})
+	delRep, delErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   noDocBase,
+		TargetTree: delTree,
+		CheckScope: projDel.Worktree.Check,
+		ReadBlob:   memBlobs(delBlobs),
+	})
+	testutil.AssertErrCode(t, delErr, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(delRep.Findings, check.RuleUndocumentedModule, "pkg/dist") {
+		t.Fatalf("expected undocumented_module on pkg/dist after deleting pkg/dist/f.go, got %+v", delRep.Findings)
 	}
 }

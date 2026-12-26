@@ -660,6 +660,79 @@ func TestFrontmatterZeroIndentTracksAndNegatives(t *testing.T) {
 	}
 }
 
+func TestFactIndexConfigAwareDistSourceAndExclusions(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:           true,
+		Trunk:             "v4",
+		SourceRoots:       []string{"pkg", "internal"},
+		FactRoots:         []string{"docs/system"},
+		DisposableIgnored: []string{"pkg/a/dist/ignored"},
+		Modules: map[string]config.ModuleConfig{
+			"dist":  {Path: "pkg/dist"},
+			"a":     {Path: "pkg/a"},
+			"idist": {Path: "internal/dist", Docs: []string{"docs/system/overview.md"}},
+		},
+	}
+
+	tree := makeTree(
+		"pkg/dist/f.go",
+		"pkg/dist/api.pb.go",
+		"pkg/dist/f_test.go",
+		"pkg/a/dist/out.go",
+		"pkg/a/dist/ignored/out.js",
+		"pkg/a/vendor/lib.go",
+		"pkg/other/dist/wild.go",
+		"internal/dist/upgrade.go",
+		"dist/out.md",
+		"build/out.md",
+		"docs/system/dist/overview.md",
+		"docs/system/a.md",
+		"docs/system/overview.md",
+	)
+	blobs := map[string]string{
+		"dist/out.md":                  "# Dist\n[broken](missing.md)\n",
+		"build/out.md":                 "# Build\n[broken](missing.md)\n",
+		"docs/system/dist/overview.md": "# Dist\nSee [f](../../../pkg/dist/f.go).\n",
+		"docs/system/a.md":             "# A\nSee [out](../../pkg/a/dist/out.go).\n",
+		"docs/system/overview.md":      "# Overview\nSee [upgrade](../../internal/dist/upgrade.go).\n",
+	}
+
+	idx, err := factindex.Build(cfg, tree, memReader(blobs))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+
+	if got := idx.SourceModule["pkg/dist/f.go"]; got != "dist" {
+		t.Errorf("SourceModule[pkg/dist/f.go] = %q, want dist", got)
+	}
+	if got := idx.SourceModule["pkg/a/dist/out.go"]; got != "a" {
+		t.Errorf("SourceModule[pkg/a/dist/out.go] = %q, want a", got)
+	}
+	if got := idx.SourceModule["internal/dist/upgrade.go"]; got != "idist" {
+		t.Errorf("SourceModule[internal/dist/upgrade.go] = %q, want idist", got)
+	}
+	for _, excluded := range []string{"pkg/dist/api.pb.go", "pkg/dist/f_test.go", "pkg/a/dist/ignored/out.js", "pkg/a/vendor/lib.go"} {
+		if _, ok := idx.SourceModule[excluded]; ok {
+			t.Errorf("excluded path %q must not enter SourceModule", excluded)
+		}
+	}
+	if !reflect.DeepEqual(idx.UnownedSources, []string{"pkg/other/dist/wild.go"}) {
+		t.Errorf("UnownedSources = %v, want [pkg/other/dist/wild.go]", idx.UnownedSources)
+	}
+	if _, ok := idx.FactDocs["docs/system/dist/overview.md"]; !ok {
+		t.Errorf("docs/system/dist/overview.md must enter FactDocs")
+	}
+	if len(idx.DeadLinks) != 0 {
+		t.Errorf("default-excluded dist/out.md and build/out.md must not produce dead links, got %+v", idx.DeadLinks)
+	}
+	if factindex.IsGeneratedFileForConfig("pkg/dist/f.go", cfg) {
+		t.Errorf("explicit pkg/dist/f.go must not be treated as generated under cfg")
+	}
+	if !factindex.IsGeneratedFileForConfig("pkg/dist/api.pb.go", cfg) || !factindex.IsGeneratedFileForConfig("dist/bundle.js", cfg) {
+		t.Errorf("generated filename or unconfigured top-level dist must remain excluded")
+	}
+}
+
 func buildInMemoryScaleFixture(numModules, filesPerModule, numDocs int) (config.RepoConfig, gitprobe.TreeView, map[string]string) {
 	cfg := config.RepoConfig{
 		Present:     true,
