@@ -82,6 +82,7 @@ func probeForRoute(t *testing.T, repoDir string) (gitprobe.RepoInfo, config.Effe
 }
 
 func TestReleaseRoutePrePublishAndPostPublishRSync(t *testing.T) {
+	t.Parallel()
 	repoDir := t.TempDir()
 	runGitRt(t, repoDir, "init", "-b", "v4")
 	runGitRt(t, repoDir, "config", "--local", "user.name", "MDF Test")

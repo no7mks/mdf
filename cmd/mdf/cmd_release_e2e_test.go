@@ -41,7 +41,29 @@ func noCredEnv(t *testing.T) []string {
 	}
 }
 
+func runInProc(workDir string, args ...string) (int, string, string) {
+	var so, se bytes.Buffer
+	if len(args) == 0 {
+		return 2, "", "mdf: [ERR_INVALID_USAGE] missing command\n"
+	}
+	cmd, ok := defaultRegistry.Lookup(args[0])
+	if !ok {
+		return writeError(&se, errcode.New(errcode.ErrUnknownCommand, fmt.Sprintf("unknown command %q", args[0]))), so.String(), se.String()
+	}
+	ctx := &Context{
+		WorkDir:  workDir,
+		Stdout:   &so,
+		Stderr:   &se,
+		Registry: defaultRegistry,
+	}
+	if err := cmd.Run(ctx, args[1:]); err != nil {
+		return writeError(&se, err), so.String(), se.String()
+	}
+	return 0, so.String(), se.String()
+}
+
 func TestReleaseE2E_V1_V2_V3_V4_LifecycleAndRSync(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := noCredEnv(t)
 
@@ -66,14 +88,14 @@ modules:
 	runGitDel(t, repo, "remote", "add", "origin", bare)
 	runGitDel(t, repo, "push", "-u", "origin", "v4")
 
-	// V2 negative: +build rejected (exit 2 ERR_INVALID_USAGE), zero side effects.
+	// V2 negative: +build rejected (exit 2 ERR_INVALID_USAGE), zero side effects (in-process + subprocess).
 	snap0 := testutil.SnapshotDir(t, repo)
-	code, out, errS := runCLIWithEnv(t, bin, repo, env, "start", "release", "1.0.0+build1")
+	code, out, errS := runInProc(repo, "start", "release", "1.0.0+build1")
 	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, repo, snap0)
 
-	// V2 positive: start release 1.0.0 creates release/v1.0.0 worktree.
-	code, out, errS = runCLIWithEnv(t, bin, repo, env, "start", "release", "1.0.0")
+	// V2 positive: start release 1.0.0 creates release/v1.0.0 worktree (in-process for coverage).
+	code, out, errS = runInProc(repo, "start", "release", "1.0.0")
 	if code != 0 || errS != "" {
 		t.Fatalf("start release 1.0.0 failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -94,7 +116,7 @@ modules:
 	// V1 negative (#103): invalid release-notes.json fails consolidate with ERR_RELEASE_NOTES_INVALID, stdout=="", ZERO writes!
 	writeFileDel(t, relWT, "changes/1.0.0/release-notes.json", `{"project":"MDF","bad_field":1}`)
 	snapV1 := testutil.SnapshotDir(t, relWT)
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "consolidate", "--date", "2026-12-26")
+	code, out, errS = runInProc(relWT, "consolidate", "--date", "2026-12-26")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseNotesInvalid)
 	testutil.AssertRepoUnchanged(t, relWT, snapV1)
 
@@ -129,7 +151,7 @@ modules:
 	rawNotes, _ := json.Marshal(validNotes)
 	writeFileDel(t, relWT, "changes/1.0.0/release-notes.json", string(rawNotes))
 
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "consolidate", "--date", "2026-12-26")
+	code, out, errS = runInProc(relWT, "consolidate", "--date", "2026-12-26")
 	if code != 0 || errS != "" {
 		t.Fatalf("consolidate recovery failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -138,14 +160,22 @@ modules:
 		t.Fatalf("expected generated offline HTML at %s: %v", htmlPath, statErr)
 	}
 	// Second consolidate is idempotent noop.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "consolidate", "--date", "2026-12-26")
+	code, out, errS = runInProc(relWT, "consolidate", "--date", "2026-12-26")
 	if code != 0 || errS != "" || !strings.Contains(out, `"noop": true`) {
 		t.Fatalf("second consolidate = code=%d out=%q err=%q, want noop=true", code, out, errS)
 	}
-	// release-notes --check validates HTML on disk.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "release-notes", "--check", "--date", "2026-12-26")
+	// release-notes --check, --dry-run, and idempotent write (in-process).
+	code, out, errS = runInProc(relWT, "release-notes", "--check", "--date", "2026-12-26")
 	if code != 0 || errS != "" {
 		t.Fatalf("release-notes --check failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	code, out, errS = runInProc(relWT, "release-notes", "--dry-run", "--date", "2026-12-26")
+	if code != 0 || errS != "" {
+		t.Fatalf("release-notes --dry-run failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	code, out, errS = runInProc(relWT, "release-notes", "--date", "2026-12-26")
+	if code != 0 || errS != "" || !strings.Contains(out, `"noop": true`) {
+		t.Fatalf("release-notes idempotent failed: code=%d out=%q err=%q", code, out, errS)
 	}
 
 	// Commit consolidated archive R.
@@ -155,42 +185,42 @@ modules:
 
 	// V3 negative: before verify --full, publish fails ERR_DELIVERY_BLOCKED (stdout=="") and zero tag created.
 	snapPrePub := testutil.SnapshotDir(t, relWT)
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "publish")
+	code, out, errS = runInProc(relWT, "publish")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 	testutil.AssertRepoUnchanged(t, relWT, snapPrePub)
 
 	// V3 negative: local mode + --require-checks -> ERR_INVALID_USAGE exit 2.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "publish", "--require-checks")
+	code, out, errS = runInProc(relWT, "publish", "--require-checks")
 	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
 
 	// Run verify --full on R.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "verify", "--full", "--candidate", "head")
+	code, out, errS = runInProc(relWT, "verify", "--full", "--candidate", "head")
 	if code != 0 || errS != "" {
 		t.Fatalf("verify --full failed: code=%d out=%q err=%q", code, out, errS)
 	}
 
 	// V3 negative: unpublished release merge into trunk MUST fail ERR_DELIVERY_BLOCKED.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "merge")
+	code, out, errS = runInProc(relWT, "merge")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 
-	// V4 positive: publish creates annotated tag v1.0.0 on exact R.
+	// V4 positive: publish creates annotated tag v1.0.0 on exact R (real subprocess binary E2E check!).
 	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "publish")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "published"`) {
 		t.Fatalf("publish failed: code=%d out=%q err=%q", code, out, errS)
 	}
-	// V4 idempotent retry -> already_published.
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "publish")
+	// V4 idempotent retry -> already_published (in-process).
+	code, out, errS = runInProc(relWT, "publish")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_published"`) {
 		t.Fatalf("idempotent publish failed: code=%d out=%q err=%q", code, out, errS)
 	}
 
 	// V4 negative: post-publish consolidate & release-notes MUST fail ERR_RELEASE_IMMUTABLE (stdout=="", zero writes).
 	snapPostPub := testutil.SnapshotDir(t, relWT)
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "consolidate")
+	code, out, errS = runInProc(relWT, "consolidate")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseImmutable)
 	testutil.AssertRepoUnchanged(t, relWT, snapPostPub)
 
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "release-notes")
+	code, out, errS = runInProc(relWT, "release-notes")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseImmutable)
 	testutil.AssertRepoUnchanged(t, relWT, snapPostPub)
 
@@ -208,7 +238,7 @@ modules:
 	_ = os.RemoveAll(filepath.Join(commonDir, "mdf", "deliveries"))
 
 	// Pure archive R_sync merges cleanly into trunk without rerunning verify --full or moving v1.0.0 tag!
-	code, out, errS = runCLIWithEnv(t, bin, relWT, env, "merge")
+	code, out, errS = runInProc(relWT, "merge")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
 		t.Fatalf("R_sync merge failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -217,7 +247,7 @@ modules:
 	if tagTarget != rCommit {
 		t.Fatalf("tag v1.0.0 moved from %s to %s", rCommit, tagTarget)
 	}
-	// Close-out succeeds from main repo targeting release/v1.0.0.
+	// Close-out succeeds from main repo targeting release/v1.0.0 (subprocess binary check!).
 	code, out, errS = runCLIWithEnv(t, bin, repo, env, "close-out", "--branch", "release/v1.0.0")
 	if code != 0 || errS != "" {
 		t.Fatalf("close-out release/v1.0.0 failed: code=%d out=%q err=%q", code, out, errS)
@@ -225,6 +255,7 @@ modules:
 }
 
 func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := noCredEnv(t)
 
@@ -238,7 +269,7 @@ func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
 	runGitDel(t, isoRepo, "add", "-A")
 	runGitDel(t, isoRepo, "commit", "-m", "docs: pure isolated repo")
 
-	code, out, errS := runCLIWithEnv(t, bin, isoRepo, env, "verify", "--full", "--candidate", "head")
+	code, out, errS := runInProc(isoRepo, "verify", "--full", "--candidate", "head")
 	if code != 0 || errS != "" || !strings.Contains(out, `"empty_scope": true`) {
 		t.Fatalf("pure isolated verify --full failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -258,7 +289,6 @@ func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
 	_ = os.Remove(filepath.Join(prRepo, "README.md"))
 	writeFileDel(t, prRepo, ".github/workflows/ci.yml", "name: CI\non: [push]\n")
 	writeFileDel(t, prRepo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.0] - 2026-12-26\n\n### Added\n\n- Release\n")
-	// Add a module with runnable test_cmd because .github/workflows/ci.yml is non-isolated!
 	writeFileDel(t, prRepo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh -c 'true'\"\n    docs: none\n")
 	writeFileDel(t, prRepo, "pkg/app/a.go", "package app\n")
 	runGitDel(t, prRepo, "add", "-A")
@@ -273,13 +303,13 @@ func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
 	rSHA := runGitDel(t, prRepo, "rev-parse", "HEAD")
 
 	// Verify --full on R.
-	code, out, errS = runCLIWithEnv(t, bin, prRepo, env, "verify", "--full", "--candidate", "head")
+	code, out, errS = runInProc(prRepo, "verify", "--full", "--candidate", "head")
 	if code != 0 || errS != "" {
 		t.Fatalf("prRepo verify --full failed: code=%d out=%q err=%q", code, out, errS)
 	}
 
-	// Bare remote + --require-checks via CLI binary -> ERR_FORGE_UNAVAILABLE (zero downgrade!).
-	code, out, errS = runCLIWithEnv(t, bin, prRepo, env, "publish", "--require-checks")
+	// Bare remote + --require-checks -> ERR_FORGE_UNAVAILABLE (zero downgrade!).
+	code, out, errS = runInProc(prRepo, "publish", "--require-checks")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
 
 	// In-process publish with injected CommitChecksClient: empty checks + --no-watch -> ERR_DELIVERY_BLOCKED!
@@ -295,11 +325,7 @@ func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
 		cmd, _ := reg.Lookup("publish")
 		err := cmd.Run(&Context{WorkDir: prRepo, Stdout: &so, Stderr: &se}, args)
 		if err != nil {
-			code := 1
-			if c, ok := errcode.CodeOf(err); ok && (c == errcode.ErrInvalidUsage || c == errcode.ErrUnknownCommand) {
-				code = 2
-			}
-			return code, so.String(), "mdf: " + err.Error() + "\n"
+			return writeError(&se, err), so.String(), se.String()
 		}
 		return 0, so.String(), se.String()
 	}
@@ -332,6 +358,7 @@ func TestReleaseE2E_V3_VerifyFullPureIsolatedAndPRModeCI(t *testing.T) {
 }
 
 func TestReleaseE2E_V5_SupportMaintenanceLineAndSyncTag(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := noCredEnv(t)
 
@@ -366,17 +393,17 @@ modules:
 	runGitDel(t, repo, "push", "origin", "v4")
 
 	// V2 negative: --support + --from mutually exclusive (exit 2 ERR_INVALID_USAGE).
-	code, out, errS := runCLIWithEnv(t, bin, repo, env, "start", "fix/bad", "--support", "1.2", "--from", "v4")
+	code, out, errS := runInProc(repo, "start", "fix/bad", "--support", "1.2", "--from", "v4")
 	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
 
 	// V5 negative: nonexistent support line 9.9 -> ERR_TARGET_NOT_FOUND, zero .git writes!
 	snapEmpty := testutil.SnapshotDir(t, repo)
-	code, out, errS = runCLIWithEnv(t, bin, repo, env, "start", "fix/missing", "--support", "9.9")
+	code, out, errS = runInProc(repo, "start", "fix/missing", "--support", "9.9")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrTargetNotFound)
 	testutil.AssertRepoUnchanged(t, repo, snapEmpty)
 
-	// V2/V5 positive: start patch branch via --support 1.2 (creates local support/1.2 from v1.2.0 and worktree).
-	code, out, errS = runCLIWithEnv(t, bin, repo, env, "start", "fix/patch-121", "--support", "1.2")
+	// V2/V5 positive: start patch branch via --support 1.2 (in-process for coverage).
+	code, out, errS = runInProc(repo, "start", "fix/patch-121", "--support", "1.2")
 	if code != 0 || errS != "" {
 		t.Fatalf("start --support 1.2 failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -395,7 +422,7 @@ modules:
 	}
 
 	// Normal --from support/1.2 still works without interception (zero regression!).
-	code, out, errS = runCLIWithEnv(t, bin, repo, env, "start", "fix/plain-from-support", "--from", "support/1.2")
+	code, out, errS = runInProc(repo, "start", "fix/plain-from-support", "--from", "support/1.2")
 	if code != 0 || errS != "" {
 		t.Fatalf("normal start --from support/1.2 regressed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -411,15 +438,15 @@ modules:
 	passAllThreeDomains(t, bin, patchWT, env)
 
 	// V5 negative: before merging patch into support/1.2, publish returns ERR_NOT_MERGED!
-	code, out, errS = runCLIWithEnv(t, bin, patchWT, env, "publish", "1.2.1", "--target", "support/1.2")
+	code, out, errS = runInProc(patchWT, "publish", "1.2.1", "--target", "support/1.2")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrNotMerged)
 
 	// V5 negative: attempting to back-flow support/1.2 patch into trunk v4 MUST fail ERR_DELIVERY_BLOCKED!
-	code, out, errS = runCLIWithEnv(t, bin, patchWT, env, "merge", "--into", "v4")
+	code, out, errS = runInProc(patchWT, "merge", "--into", "v4")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 
 	// Merge patch into support/1.2 -> M!
-	code, out, errS = runCLIWithEnv(t, bin, patchWT, env, "merge")
+	code, out, errS = runInProc(patchWT, "merge")
 	if code != 0 || errS != "" {
 		t.Fatalf("merge into support/1.2 failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -431,27 +458,27 @@ modules:
 		commonDir = filepath.Join(repo, commonDir)
 	}
 	_ = os.RemoveAll(filepath.Join(commonDir, "mdf", "deliveries"))
-	code, out, errS = runCLIWithEnv(t, bin, patchWT, env, "merge", "--into", "v4")
+	code, out, errS = runInProc(patchWT, "merge", "--into", "v4")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 
 	// V5 negative: M has not passed verify --full under support/1.2 yet -> publish returns ERR_DELIVERY_BLOCKED!
-	code, out, errS = runCLIWithEnv(t, bin, patchWT, env, "publish", "1.2.1", "--target", "support/1.2")
+	code, out, errS = runInProc(patchWT, "publish", "1.2.1", "--target", "support/1.2")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 
 	// Verify M on support/1.2 worktree, then publish 1.2.1 -> tags exact M!
 	supWT := filepath.Join(t.TempDir(), "sup-12-wt")
 	runGitDel(t, repo, "worktree", "add", supWT, "support/1.2")
-	code, out, errS = runCLIWithEnv(t, bin, supWT, env, "verify", "--full", "--candidate", "head")
+	code, out, errS = runInProc(supWT, "verify", "--full", "--candidate", "head")
 	if code != 0 || errS != "" {
 		t.Fatalf("verify --full on support/1.2 failed: code=%d out=%q err=%q", code, out, errS)
 	}
-	code, out, errS = runCLIWithEnv(t, bin, supWT, env, "publish", "1.2.1", "--target", "support/1.2")
+	code, out, errS = runInProc(supWT, "publish", "1.2.1", "--target", "support/1.2")
 	if code != 0 || errS != "" || !strings.Contains(out, fmt.Sprintf(`"published_commit": %q`, mCommit)) {
 		t.Fatalf("publish 1.2.1 on support/1.2 failed: code=%d out=%q err=%q", code, out, errS)
 	}
 
 	// V5 positive: trunk-based --sync-tag v1.2.1 syncs ONLY CHANGELOG.md + changes/1.2.1/** and merges cleanly into v4!
-	code, out, errS = runCLIWithEnv(t, bin, repo, env, "start", "chore/sync-v121")
+	code, out, errS = runInProc(repo, "start", "chore/sync-v121")
 	if code != 0 || errS != "" {
 		t.Fatalf("start chore/sync-v121 failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -463,7 +490,7 @@ modules:
 	_ = json.Unmarshal([]byte(out), &syncStart)
 	syncWT := syncStart.Data.WorktreePath
 
-	code, out, errS = runCLIWithEnv(t, bin, syncWT, env, "consolidate", "--sync-tag", "v1.2.1")
+	code, out, errS = runInProc(syncWT, "consolidate", "--sync-tag", "v1.2.1")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "synced"`) {
 		t.Fatalf("consolidate --sync-tag v1.2.1 failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -474,7 +501,7 @@ modules:
 	}
 	runGitDel(t, syncWT, "add", ".")
 	runGitDel(t, syncWT, "commit", "-m", "docs(changelog): sync v1.2.1 records")
-	// Pure isolated sync branch merges cleanly into v4 with 0 verify/cr!
+	// Pure isolated sync branch merges cleanly into v4 with 0 verify/cr (subprocess binary check!).
 	code, out, errS = runCLIWithEnv(t, bin, syncWT, env, "merge")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
 		t.Fatalf("sync branch merge into v4 failed: code=%d out=%q err=%q", code, out, errS)

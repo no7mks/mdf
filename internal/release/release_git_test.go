@@ -72,7 +72,9 @@ func initRelRepoWithBare(t *testing.T) (repoDir, bareDir string) {
 }
 
 func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
+	t.Parallel()
 	t.Run("initial zero-tag release and explicit --from-commit", func(t *testing.T) {
+		t.Parallel()
 		repo, _ := initRelRepoWithBare(t)
 		head := runGitRel(t, repo, "rev-parse", "HEAD")
 
@@ -110,6 +112,7 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 	})
 
 	t.Run("Merge vs Squash empty cutpoints, parallel X1, support/* exclusion, and multi-tag SemVer tiebreak", func(t *testing.T) {
+		t.Parallel()
 		repo, _ := initRelRepoWithBare(t)
 		c0 := runGitRel(t, repo, "rev-parse", "HEAD")
 
@@ -169,6 +172,7 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 	})
 
 	t.Run("incomparable fork baselines refuse to guess and allow explicit --from-commit", func(t *testing.T) {
+		t.Parallel()
 		repo, _ := initRelRepoWithBare(t)
 		base := runGitRel(t, repo, "rev-parse", "HEAD")
 
@@ -208,6 +212,7 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 }
 
 func TestReconcileCompleteVsPartialRevertAndInMemoryNotesGuard(t *testing.T) {
+	t.Parallel()
 	repo, _ := initRelRepoWithBare(t)
 	runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
 
@@ -306,6 +311,7 @@ func TestReconcileCompleteVsPartialRevertAndInMemoryNotesGuard(t *testing.T) {
 }
 
 func TestSupportLinePlanEnsureAndSyncTag(t *testing.T) {
+	t.Parallel()
 	repo, bare := initRelRepoWithBare(t)
 	baseCommit := runGitRel(t, repo, "rev-parse", "HEAD")
 
@@ -426,6 +432,7 @@ func TestSupportLinePlanEnsureAndSyncTag(t *testing.T) {
 }
 
 func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
+	t.Parallel()
 	repo, _ := initRelRepoWithBare(t)
 	writeRelFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- Major release\n")
 	writeRelFile(t, repo, ".github/workflows/ci.yml", "name: CI\non: [push]\n")
@@ -552,6 +559,7 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 }
 
 func TestSupportLineDivergenceDirtyTreeAndRemoteOnlyFailure(t *testing.T) {
+	t.Parallel()
 	repo, bare := initRelRepoWithBare(t)
 	base := runGitRel(t, repo, "rev-parse", "HEAD")
 
@@ -627,6 +635,7 @@ func TestSupportLineDivergenceDirtyTreeAndRemoteOnlyFailure(t *testing.T) {
 }
 
 func TestReconcileUnreleasedManualPolishAndDryRunCheck(t *testing.T) {
+	t.Parallel()
 	repo, _ := initRelRepoWithBare(t)
 	writeRelFile(t, repo, "CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n### Added\n\n- Manual unreleased item\n")
 	runGitRel(t, repo, "add", ".")
