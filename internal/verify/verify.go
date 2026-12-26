@@ -575,7 +575,7 @@ func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig
 
 func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
 	for _, extra := range m.ExtraInputs {
-		covered := !scope.IsHardIsolated(extra, false) && extra != ".mdf/config.yaml" && pathMatchesPrefix(extra, coverer.Path)
+		covered := !scope.IsHardIsolated(extra, false) && extra != ".mdf/config.yaml" && scope.PathMatchesPrefix(extra, coverer.Path)
 		if !covered {
 			for _, ce := range coverer.ExtraInputs {
 				if scope.ExtraInputMatches(extra, ce) {
@@ -642,7 +642,7 @@ func classifyTargetCoverage(
 				continue
 			}
 			_, inFwd := fwd[r][name]
-			if inFwd || pathMatchesPrefix(mod.Path, cMod.Path) {
+			if inFwd || scope.PathMatchesPrefix(mod.Path, cMod.Path) {
 				coverers = append(coverers, r)
 			}
 		}
@@ -692,7 +692,7 @@ func passiveContainerCoverers(
 		isExtra := scope.MatchesAnyExtraInput(d.Path, mod.ExtraInputs)
 		isContract := scope.MatchesAnyPrefix(d.Path, rc.candCfg.Contracts) ||
 			(rc.baseValid && scope.MatchesAnyPrefix(d.Path, rc.baseCfg.Contracts))
-		triggersMod := isExtra || (pathMatchesPrefix(d.Path, mod.Path) && (isContract || !scope.IsHardIsolated(d.Path, false)))
+		triggersMod := isExtra || (scope.PathMatchesPrefix(d.Path, mod.Path) && (isContract || !scope.IsHardIsolated(d.Path, false)))
 		if !triggersMod {
 			continue
 		}
@@ -729,14 +729,14 @@ func runnableCoversPath(
 	exclude string,
 ) bool {
 	rm := mods[r]
-	if pathMatchesPrefix(dPath, rm.Path) || scope.MatchesAnyExtraInput(dPath, rm.ExtraInputs) {
+	if scope.PathMatchesPrefix(dPath, rm.Path) || scope.MatchesAnyExtraInput(dPath, rm.ExtraInputs) {
 		return true
 	}
 	for dep := range fwd[r] {
 		if dep == exclude {
 			continue
 		}
-		if pathMatchesPrefix(dPath, mods[dep].Path) {
+		if scope.PathMatchesPrefix(dPath, mods[dep].Path) {
 			return true
 		}
 	}

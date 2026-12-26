@@ -10,7 +10,6 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
-	"github.com/no7mks/mdf/internal/forge/github"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/release"
@@ -114,7 +113,7 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 				}
 				out.target = val
 			case "--repo":
-				ref, err := forge.ValidateRepoSlug(val)
+				ref, err := forge.ParseRepoArg(val)
 				if err != nil {
 					return out, err
 				}
@@ -188,24 +187,6 @@ func buildCommitWatchFn(
 	}
 }
 
-func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool) {
-	if deps.CommitsClient != nil {
-		return deps.CommitsClient, true
-	}
-	if repoSlug != "" {
-		return &github.Client{Repo: repoRef, Runner: execRunner, WorkDir: workDir}, true
-	}
-	res, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "config", "--get", "remote.origin.url")
-	if err != nil || res.ExitCode != 0 {
-		return nil, false
-	}
-	parsedRef, ok := forge.ParseGitHubRemote(string(res.Stdout))
-	if !ok {
-		return nil, false
-	}
-	return &github.Client{Repo: parsedRef, Runner: execRunner, WorkDir: workDir}, true
-}
-
 func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	parsed, err := parsePublishArgs(args)
 	if err != nil {
@@ -253,7 +234,10 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 		return errcode.New(errcode.ErrInvalidUsage, "flag --require-checks is forbidden when merge_mode is 'local'")
 	}
 
-	commitsClient, hasForge := resolveCommitChecksClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	commitsClient, hasForge, err := resolveCommitChecksClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	if err != nil {
+		return err
+	}
 	watchFn := buildCommitWatchFn(commitsClient, clock, parsed.timeout, parsed.interval, parsed.allowSkipped, parsed.noWatch)
 
 	bg := context.Background()

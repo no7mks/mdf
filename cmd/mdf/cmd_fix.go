@@ -209,9 +209,9 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 			case hasMeta && existingMeta.IssueRef == item.ID:
 				inPlaceResume = true
 			case !hasBinding && !hasMeta:
-				// Deleted <slug>.json recovery: match fix/<num>-* or current delivery branch when restoring in place.
-				idNum := strings.TrimPrefix(item.ID, "#")
-				if strings.HasPrefix(curBranch, "fix/"+idNum+"-") || curBranch == "fix/"+idNum {
+				// Deleted <slug>.json recovery: match fix/<id>-* or current delivery branch when restoring in place.
+				idToken := strings.ToLower(strings.TrimPrefix(item.ID, "#"))
+				if strings.HasPrefix(curBranch, "fix/"+idToken+"-") || curBranch == "fix/"+idToken {
 					inPlaceResume = true
 				}
 			}

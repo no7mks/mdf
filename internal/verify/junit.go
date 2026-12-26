@@ -19,6 +19,7 @@ import (
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/scope"
 )
 
 type junitTestCase struct {
@@ -557,7 +558,7 @@ func longestModuleMatch(relPath string, mods map[string]config.ModuleConfig) (st
 	bestName := ""
 	bestLen := -1
 	for name, m := range mods {
-		if !pathMatchesPrefix(relPath, m.Path) {
+		if !scope.PathMatchesPrefix(relPath, m.Path) {
 			continue
 		}
 		mlen := len(m.Path)

@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -43,6 +44,7 @@ type RepoConfig struct {
 	MDFChecksumsSHA256 string                  `json:"mdf_checksums_sha256,omitempty"`
 	Trunk              string                  `json:"trunk"`
 	MergeMode          string                  `json:"merge_mode"`
+	FeishuSpaceURI     string                  `json:"feishu_space_uri,omitempty"`
 	SourceRoots        []string                `json:"source_roots,omitempty"`
 	FactRoots          []string                `json:"fact_roots,omitempty"`
 	Contracts          []string                `json:"contracts,omitempty"`
@@ -124,6 +126,69 @@ func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func isValidFeishuHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	allowed := false
+	for _, dom := range []string{"feishu.cn", "larksuite.com", "larkoffice.com"} {
+		if host == dom || strings.HasSuffix(host, "."+dom) {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return false
+	}
+	for _, lbl := range strings.Split(host, ".") {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			b := lbl[i]
+			if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateFeishuSpaceURI(raw string, line int) error {
+	if raw == "" {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri must not be empty when set", line))
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri %q contains whitespace or control characters", line, raw))
+		}
+	}
+	if !strings.HasPrefix(raw, "https://") {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri %q must use https://", line, raw))
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri %q must not contain query or fragment parameters", line, raw))
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: invalid feishu_space_uri %q", line, raw))
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if !isValidFeishuHost(host) {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri host %q must be a Feishu/Lark domain (*.feishu.cn, *.larksuite.com, *.larkoffice.com)", line, u.Hostname()))
+	}
+	trimmedPath := strings.Trim(u.Path, "/")
+	if trimmedPath == "" {
+		return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri %q must include a space path", line, raw))
+	}
+	for _, seg := range strings.Split(trimmedPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: feishu_space_uri %q contains invalid path segment", line, raw))
+		}
+	}
+	return nil
+}
+
 // ValidateTargetRef validates a CLI --against <ref> override to prevent flag injection.
 func ValidateTargetRef(ref string) error {
 	if ref == "" {
@@ -160,6 +225,7 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 		"mdf_checksums_sha256": &cfg.MDFChecksumsSHA256,
 		"trunk":                &cfg.Trunk,
 		"merge_mode":           &cfg.MergeMode,
+		"feishu_space_uri":     &cfg.FeishuSpaceURI,
 	}
 	pathListFields := map[string]*[]string{
 		"source_roots":       &cfg.SourceRoots,
@@ -181,6 +247,11 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 			}
 			if k == "merge_mode" && s != "pr" && s != "local" {
 				return RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: merge_mode must be 'pr' or 'local', got %q", v.line, s))
+			}
+			if k == "feishu_space_uri" {
+				if err := validateFeishuSpaceURI(s, v.line); err != nil {
+					return RepoConfig{}, err
+				}
 			}
 			*dst = s
 			continue
@@ -450,6 +521,7 @@ var repoOnlyKeys = map[string]struct{}{
 	"mdf_checksums_sha256": {},
 	"trunk":                {},
 	"merge_mode":           {},
+	"feishu_space_uri":     {},
 	"source_roots":         {},
 	"fact_roots":           {},
 	"contracts":            {},

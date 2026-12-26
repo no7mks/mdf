@@ -21,7 +21,7 @@ Layer 1（共享只读探针、域投影、分段存储与平台接口 — 同�
   ├── internal/store            [已落位 · Step 1]   <git-common-dir>/mdf/deliveries/<slug>.json 单进程 Mutex + 原子 Rename
   ├── internal/factindex        [已落位 · Step 2A]  [→ scope, gitprobe] 三层去噪代码↔文档双向索引图（FactDocs/OrdinaryCheckDocs 拆分、显式契约优先）
   ├── internal/changelog        [已落位 · Step 2A/3B] CHANGELOG.md 章节解析/幂等格式化与 changes/ 日常幂等片段及归档校验
-  └── internal/forge            [已落位 · Step 2D]  只读 ExecRunner、RepoRef 安全解析、PRClient 及 github (gh api) 适配（gitlab/feishu 留待 Step 6A）
+  └── internal/forge            [已落位 · Step 2D/5A/6A] 只读 ExecRunner、RepoRef/子组/自建 Host 解析、PRClient/CommitChecksClient/WorkItemClient、写后回读共用原语，以及 github (`gh api`) / gitlab (`glab api -i`) / feishu（外部非 Agent stdio 连接器）适配
 
 Layer 2（正交垂直领域包 — 彼此零互相 import）
   ├── internal/check            [已落位 · Step 2A/4B] 100% Go 确定性静态检查引擎（ModeBranch 原生删除反查 + ModeFull 7 类不变式 + 对称 Pin 检查）
@@ -50,13 +50,13 @@ Layer 4（薄 CLI 接线与测试专用底座）
 | [`internal/errcode`](../../internal/errcode/errcode.go) | Layer 0a | 定义 `Code`、`*Error`、`New`、`Wrap`、`CodeOf` 及稳定机器错误码（覆盖 CLI/配置/pin/Git/check/worktree/forge 错误域）。 |
 | [`internal/dispatch`](../../internal/dispatch/dispatch.go) | Layer 0a | 纯标准库被动 JSON `Envelope`、`Hint`、`AgentPref` 与 `WriteJSON`；零内部依赖、零外部 Agent CLI 调用。 |
 | [`skills/mdf`](../../skills/mdf/embed_core.go) | Layer 0a | 编译期同目录嵌入 `SKILL.md`（预设 5 章节槽位，硬限 `< 30 KB`）、`agents/openai.yaml`、双平台薄入口引导器 `boot.{sh,ps1}` 与下游无头 CI 模板 `ci-headless.yml`。 |
-| [`internal/config`](../../internal/config/config.go) | Layer 0b | 零第三方依赖受限 YAML 子集解析、Repo-Scope/User-Scope 分键硬隔离、路径越界拦截、`depends_on` 环检测、单源严格 SemVer/Hex 原语与对称双端 pin 校验（顶部唯一锚点、禁 symlink/单侧脚本/`+build`）。 |
+| [`internal/config`](../../internal/config/config.go) | Layer 0b | 零第三方依赖受限 YAML 子集解析、Repo-Scope/User-Scope 分键硬隔离（含 Repo-Scope `feishu_space_uri` 校验）、路径越界拦截、`depends_on` 环检测、单源严格 SemVer/Hex 原语与对称双端 pin 校验（顶部唯一锚点、禁 symlink/单侧脚本/`+build`）。 |
 | [`internal/gitprobe`](../../internal/gitprobe/probe.go) | Layer 1 | 纯 Go `.git`/`commondir`/`shallow` 发现与默认 `PATH` `git` 两波 `O(1)` 只读批量探针（常规 `<= 5`、极值 `<= 8`、`1→1,000` 不递增、零 `.git` 写入），构造共享底座的 `B / H / W` `TreeView`。 |
 | [`internal/scope`](../../internal/scope/scope.go) | Layer 1 | `permanent`/`deploy`/`delivery` 分支分类、文档与受管 4 薄入口文件 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh,boot.ps1}` 硬隔离（不隔离未知脚本与本仓 `skills/mdf/**`）、历史损坏配置保守回退、`code_digest`/`verify`/`fact`/`check` 四域投影。 |
 | [`internal/store`](../../internal/store/store.go) | Layer 1 | `<git-common-dir>/mdf/deliveries/<slug>.json` 按规范路径归并 `sync.Mutex` + 同目录临时文件原子 `os.Rename` 分段读写（零 `.lock`/`fcntl`、只读不建目录、损坏 JSON 自动重建）。 |
 | [`internal/factindex`](../../internal/factindex/index.go) | Layer 1 | 单遍 `O(\|Tree\| + \|Docs\|)` 三层去噪双向索引图、`FSBlobReader` 祖先 symlink 边界防护、零正则 Markdown 剥离与 `FactDocs`/`OrdinaryCheckDocs` 拆分。 |
 | [`internal/changelog`](../../internal/changelog/changelog.go) | Layer 1 | 根 `CHANGELOG.md` 章节解析（去 `v` 归一化判重、兼容自定义 `###` 子标题）/幂等格式化、`changes/unreleased/<slug>.md` 日常片段解析/幂等零重写落盘及 `<semver>/` 归档校验。 |
-| [`internal/forge`](../../internal/forge/forge.go) | Layer 1 | 定义可注入 `ExecRunner` / `OSExecRunner`、`RepoRef` 与 GitHub remote URL 安全解析、瞬态错误标记、PR 与平台中立 `WorkItem` 领域模型、`PRClient` 与 `WorkItemClient` 读写接口；子包 [`internal/forge/github`](../../internal/forge/github/client.go) 基于 `gh api` REST/GraphQL 实现分页校验、四通道 `pull_request_target`/`IG` 关联、`CreatePR`/`UpdatePR`/`MergePR`、动态 `repository.planningStatuses`/`issueTypes` 解析、权限预检与写后回读降级及 GraphQL 开放 PR 引用枚举。 |
+| [`internal/forge`](../../internal/forge/forge.go) | Layer 1 | 定义可注入 `ExecRunner` / `OSExecRunner`、`RepoRef` 与 GitHub/GitLab（子组与 `GITLAB_HOST`）解析、瞬态错误标记、PR/CommitChecks 与平台中立 `WorkItem` 模型及共用 `VerifyWorkItemReadback`；子包 [`internal/forge/github`](../../internal/forge/github/client.go)（`gh api` REST/GraphQL）、[`internal/forge/gitlab`](../../internal/forge/gitlab/client.go)（`glab api -i` 有界分页、受控标签差集与严格 `/links` 降级边界）及 [`internal/forge/feishu`](../../internal/forge/feishu/client.go)（外部非 Agent stdio JSON 连接器、方案 A 两步建单/部分成功保护与零调 Agent 守卫）。 |
 | [`internal/check`](../../internal/check/check.go) | Layer 2 | 100% Go 确定性静态检查引擎：`ModeBranch`（空集 `0ms` 直通、原生 `TreeView` 删除反查与历史旧账隔离）、`ModeFull` 全仓 7 类规则校验，以及激活态对称 Pin 与受管 4 文件薄入口白名单核验（无 pin 仓 `O(1)` 直通）。 |
 | [`internal/worktree`](../../internal/worktree/topology.go) | Layer 2 | 同级与裸仓 linked `common-dir` 拓扑解析、`start`/`to`（含常驻 detached `to deploy`）、只读 `CheckWorktreeClean` 与 `CleanWorktree` 安全清理原语、基于 Git 原生可达性与 `commit-tree`+CAS `update-ref` 的无 `rebase` `squash`，以及 `design`/`implement`/`clarify` 纯只读 `dispatch_hint`。 |
 | [`internal/verify`](../../internal/verify/verify.go) | Layer 2 | 增量模块验证、双版本配置/契约/依赖闭包输入指纹、全图拓扑分层与有界并发 `fail-fast`、新鲜隔离原生覆盖率门禁、`verify_cache` 分段缓存与 JUnit `--rerun-failed` 精准复跑。 |

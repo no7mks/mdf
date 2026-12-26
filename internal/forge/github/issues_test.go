@@ -793,8 +793,8 @@ func TestGitHubWorkItemEdgeCasesAndErrorClassification(t *testing.T) {
 	_, err = cNoCreate.ListOpenPRsReferencing(ctx, "bad", 0)
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 
-	// applyReadbackChecks title & issueType mismatch
-	rb := applyReadbackChecks(
+	// VerifyWorkItemReadback title & issueType mismatch
+	rb := forge.VerifyWorkItemReadback(
 		forge.WorkItem{ID: "#1", Title: "actual", Status: forge.StatusBacklog, IssueType: ""},
 		ptrStr("wanted"), forge.StatusDraft, "Feature", false, []string{"w1", "w1", ""},
 	)

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2526,5 +2527,122 @@ modules:
 	})
 	if err != nil || !rep3.OK || len(rep3.Modules) != 1 || rep3.Modules[0].CacheHit || rep3.Modules[0].CacheMissReason != "missing_required_tests" {
 		t.Fatalf("expected missing_required_tests for skipped test, err=%v rep=%+v", err, rep3)
+	}
+}
+
+func TestVerifyPartitionPrefixBoundariesAndNestedModules(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:   true,
+		Trunk:     "v4",
+		MergeMode: "local",
+		Contracts: []string{"api/v1/schema.yaml"},
+		Modules: map[string]config.ModuleConfig{
+			"root":     {Path: "."},
+			"auth":     {Path: "pkg/auth"},
+			"authz":    {Path: "pkg/authz"},
+			"core":     {Path: "pkg/core"},
+			"core_sub": {Path: "pkg/core/sub"},
+			"exact":    {Path: "cmd/tool.go"},
+		},
+	}
+	base := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml":   {Mode: "100644", OID: "cfg0"},
+		"docs/guide.md":      {Mode: "100644", OID: "doc0"},
+		"Makefile":           {Mode: "100644", OID: "mk0"},
+		"api/v1/schema.yaml": {Mode: "100644", OID: "c0"},
+		"pkg/auth/a.go":      {Mode: "100644", OID: "a0"},
+		"pkg/authz/z.go":     {Mode: "100644", OID: "z0"},
+		"pkg/core/c.go":      {Mode: "100644", OID: "core0"},
+		"pkg/core/sub/s.go":  {Mode: "100644", OID: "sub0"},
+		"cmd/tool.go":        {Mode: "100644", OID: "t0"},
+		"cmd/tool.go.bak":    {Mode: "100644", OID: "tbak0"},
+	}
+	part := partitionTree(gitprobe.NewTreeView(base), cfg, cfg, true)
+	pathsOf := func(items []treeItem) []string {
+		out := make([]string, len(items))
+		for i, it := range items {
+			out[i] = it.Path
+		}
+		return out
+	}
+	wantMod := map[string][]string{
+		"auth":     {"pkg/auth/a.go"},
+		"authz":    {"pkg/authz/z.go"},
+		"core":     {"pkg/core/c.go", "pkg/core/sub/s.go"},
+		"core_sub": {"pkg/core/sub/s.go"},
+		"exact":    {"cmd/tool.go"},
+	}
+	for name, want := range wantMod {
+		if got := pathsOf(part.modFiles[name]); !reflect.DeepEqual(got, want) {
+			t.Errorf("modFiles[%q] = %v, want %v", name, got, want)
+		}
+	}
+	// Root module owns every non-isolated, non-config file (including cmd/tool.go.bak and Makefile),
+	// leaving globalUnowned empty when a root module is declared.
+	if len(part.globalUnowned) != 0 {
+		t.Errorf("globalUnowned with root module = %v, want empty", pathsOf(part.globalUnowned))
+	}
+	for _, it := range part.modFiles["root"] {
+		if it.Path == "docs/guide.md" || it.Path == ".mdf/config.yaml" {
+			t.Errorf("root modFiles leaked isolated/config path %q", it.Path)
+		}
+	}
+	if _, ok := part.contractFiles["api/v1/schema.yaml"]; !ok || len(part.contractFiles) != 1 {
+		t.Errorf("contractFiles = %+v, want only api/v1/schema.yaml", part.contractFiles)
+	}
+
+	// Without root module, cmd/tool.go.bak and Makefile must be captured as globalUnowned while
+	// similar-prefix edits stay isolated and skip-digest reacts only to true module inputs.
+	noRootCfg := cfg
+	noRootCfg.Modules = map[string]config.ModuleConfig{
+		"auth":     {Path: "pkg/auth"},
+		"authz":    {Path: "pkg/authz"},
+		"core":     {Path: "pkg/core"},
+		"core_sub": {Path: "pkg/core/sub"},
+		"exact":    {Path: "cmd/tool.go"},
+	}
+	partNoRoot := partitionTree(gitprobe.NewTreeView(base), noRootCfg, noRootCfg, true)
+	if got, want := pathsOf(partNoRoot.globalUnowned), []string{"Makefile", "cmd/tool.go.bak"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("globalUnowned = %v, want %v", got, want)
+	}
+
+	repo := makeFakeRepo(t)
+	eff := config.EffectiveConfig{Repo: noRootCfg, TargetRef: "v4"}
+	cloneWith := func(k, oid string) map[string]gitprobe.TreeEntry {
+		out := make(map[string]gitprobe.TreeEntry, len(base))
+		for p, e := range base {
+			out[p] = e
+		}
+		out[k] = gitprobe.TreeEntry{Mode: "100644", OID: oid}
+		return out
+	}
+	wAuth := cloneWith("pkg/auth/a.go", "a1")
+	c1, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: makeProbe(repo, "feat/b", base, wAuth, wAuth, nil)})
+	if err != nil || !c1.NoRunnableCommands || len(c1.Modules) != 1 || c1.Modules[0].Name != "auth" || c1.Modules[0].InputDigest == "" {
+		t.Fatalf("CheckCache auth baseline failed: err=%v rep=%+v", err, c1)
+	}
+	// Editing hard-isolated doc keeps skip digest identical.
+	wAuthDoc := cloneWith("pkg/auth/a.go", "a1")
+	wAuthDoc["docs/guide.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "doc1"}
+	cDoc, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: makeProbe(repo, "feat/b", base, wAuthDoc, wAuthDoc, nil)})
+	if err != nil || len(cDoc.Modules) != 1 || cDoc.Modules[0].InputDigest != c1.Modules[0].InputDigest {
+		t.Fatalf("hard-isolated doc edit must preserve skip digest: got %+v want %+v (err=%v)", cDoc, c1, err)
+	}
+	// Editing similar-prefix module pkg/authz adds authz to scope and must change digest,
+	// whereas pkg/auth's own module digest alone stays unaffected by pkg/authz.
+	wAuthZ := cloneWith("pkg/auth/a.go", "a1")
+	wAuthZ["pkg/authz/z.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "z1"}
+	bView := gitprobe.NewTreeView(base)
+	dAuthBefore := computeModuleDigest("auth", noRootCfg, noRootCfg, true, bView, partitionTree(gitprobe.NewTreeView(wAuth), noRootCfg, noRootCfg, true), nil)
+	dAuthAfter := computeModuleDigest("auth", noRootCfg, noRootCfg, true, bView, partitionTree(gitprobe.NewTreeView(wAuthZ), noRootCfg, noRootCfg, true), nil)
+	if dAuthBefore.Digest != dAuthAfter.Digest {
+		t.Fatalf("similar-prefix pkg/authz edit leaked into pkg/auth digest: %s != %s", dAuthBefore.Digest, dAuthAfter.Digest)
+	}
+	// Editing nested pkg/core/sub/s.go must invalidate both core and core_sub digests.
+	wSub := cloneWith("pkg/core/sub/s.go", "sub1")
+	dCore0 := computeModuleDigest("core", noRootCfg, noRootCfg, true, bView, partNoRoot, nil)
+	dCore1 := computeModuleDigest("core", noRootCfg, noRootCfg, true, bView, partitionTree(gitprobe.NewTreeView(wSub), noRootCfg, noRootCfg, true), nil)
+	if dCore0.Digest == dCore1.Digest {
+		t.Fatalf("nested pkg/core/sub edit must invalidate parent core digest")
 	}
 }

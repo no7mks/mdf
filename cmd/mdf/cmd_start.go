@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,6 +36,8 @@ func newStartCommand(deps workItemDeps) Command {
 		},
 	}
 }
+
+var startShortCodeRe = regexp.MustCompile(`^(?:JOT|PRP|BUG)-[A-Z0-9]{2,16}$`)
 
 type startCLIArgs struct {
 	startOpts    worktree.StartOptions
@@ -139,8 +142,8 @@ func parseStartCLIArgs(args []string) (startCLIArgs, error) {
 		return out, errcode.New(errcode.ErrInvalidUsage, "start requires <branch> or <#id> argument")
 	}
 
-	// Preserve 'release' token strictly untouched for Step 5B; only #<id> triggers direct work item start.
-	if strings.HasPrefix(pos[0], "#") {
+	// Preserve 'release' token strictly untouched for Step 5B; #<id> or Feishu short code triggers direct work item start.
+	if strings.HasPrefix(pos[0], "#") || startShortCodeRe.MatchString(pos[0]) {
 		if fc.seen["--issue"] {
 			return out, errcode.New(errcode.ErrInvalidUsage, "cannot combine positional <#id> with --issue")
 		}
