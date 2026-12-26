@@ -422,6 +422,27 @@ func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
 		if err != nil || closed.State != "closed" || closed.Status != forge.StatusDone || closed.Degraded {
 			t.Fatalf("CloseWorkItem = (%+v, %v)", closed, err)
 		}
+
+		// Close as duplicate with DuplicateOf: preserves close/readback, adds no extra external writes,
+		// and honestly marks Degraded with an explicit warning naming the unlinked target.
+		issueState = "opened"
+		callsBeforeDup := len(fr.calls)
+		dupClosed, err := c.CloseWorkItem(ctx, "#7", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "2"})
+		if err != nil || dupClosed.State != "closed" || dupClosed.Status != forge.StatusDuplicate || !dupClosed.Degraded {
+			t.Fatalf("CloseWorkItem(duplicate) = (%+v, %v)", dupClosed, err)
+		}
+		if !strings.Contains(strings.Join(dupClosed.Warnings, "\n"), "native duplicate link to #2") {
+			t.Fatalf("CloseWorkItem(duplicate) missing #2 warning: %+v", dupClosed.Warnings)
+		}
+		writeCalls := 0
+		for _, call := range fr.calls[callsBeforeDup:] {
+			if m := argValue(call.args, "--method"); m != "GET" {
+				writeCalls++
+			}
+		}
+		if writeCalls != 1 {
+			t.Fatalf("CloseWorkItem(duplicate) performed %d external writes, want exactly 1 PUT", writeCalls)
+		}
 	})
 
 	t.Run("Blocking API strict boundary: only confirmable missing route/license degrades; auth/403/ambiguous-404/truncation fail with DepUnknown", func(t *testing.T) {
@@ -459,6 +480,48 @@ func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
 				wantDep:      forge.DepUnsupported,
 				wantSync:     forge.SyncSynced,
 				wantDegraded: true,
+			},
+			{
+				name:         "confirmable higher tier -> DepUnsupported degraded",
+				linksResp:    httpErrResp(1, 403, `{"message":"Issue links require a higher tier"}`, ""),
+				wantDep:      forge.DepUnsupported,
+				wantSync:     forge.SyncSynced,
+				wantDegraded: true,
+			},
+			{
+				name:        "403 expired token + license text -> ErrForgeAuth + DepUnknown (never degraded)",
+				linksResp:   httpErrResp(1, 403, `{"message":"token is expired; requires ultimate license"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "status 0 (no HTTP status) + license text -> ErrForgeUnavailable + DepUnknown",
+				linksResp:   httpErrResp(1, 0, "", "requires a GitLab Ultimate license"),
+				wantErrCode: errcode.ErrForgeUnavailable,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "403 unrelated tier-root text (frontier/multiplier) -> ErrForgeAuth + DepUnknown",
+				linksResp:   httpErrResp(1, 403, `{"message":"403 Forbidden: frontier multiplier policy denied"}`, ""),
+				wantErrCode: errcode.ErrForgeAuth,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "403 rate limit mentioning free tier -> ErrForgeUnavailable + DepUnknown",
+				linksResp:   httpErrResp(1, 403, `{"message":"rate limit exceeded on free tier"}`, ""),
+				wantErrCode: errcode.ErrForgeUnavailable,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
+			},
+			{
+				name:        "422 non-403/404/501 + license text -> ErrForgeResponse + DepUnknown",
+				linksResp:   httpErrResp(1, 422, `{"message":"requires a GitLab Ultimate license"}`, ""),
+				wantErrCode: errcode.ErrForgeResponse,
+				wantDep:     forge.DepUnknown,
+				wantSync:    forge.SyncUnsynced,
 			},
 			{
 				name:        "401 unauthorized -> ErrForgeAuth + DepUnknown",
@@ -523,6 +586,28 @@ func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
 					t.Errorf("read Todo label should normalize to StatusBacklog, got %q", item.Status)
 				}
 			})
+		}
+
+		// Paired recovery: same client transitions from 403 auth+license failure (DepUnknown) to clear links (DepClear).
+		linksResp := httpErrResp(1, 403, `{"message":"token is expired; requires ultimate license"}`, "")
+		cRec := &gitlab.Client{
+			Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+			Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+				if strings.Contains(lastArg(call.args), "/links") {
+					return linksResp, nil
+				}
+				return httpResp(200, nil, `{"id":1,"iid":7,"title":"[FINAL] feat","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			}},
+		}
+		blockedItem, bErr := cRec.GetWorkItem(ctx, "#7")
+		testutil.AssertErrCode(t, bErr, errcode.ErrForgeAuth)
+		if blockedItem.DependencyState != forge.DepUnknown || blockedItem.Degraded {
+			t.Fatalf("expected DepUnknown non-degraded on expired token, got %+v", blockedItem)
+		}
+		linksResp = httpResp(200, nil, `[]`)
+		okItem, okErr := cRec.GetWorkItem(ctx, "#7")
+		if okErr != nil || okItem.DependencyState != forge.DepClear || okItem.SyncState != forge.SyncSynced || okItem.Degraded {
+			t.Fatalf("paired recovery failed: (%+v, %v)", okItem, okErr)
 		}
 	})
 
@@ -645,8 +730,8 @@ func TestGitLabTimestampFormatSanity(t *testing.T) {
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 	_, err = c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "bad"})
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
-	// Readback still open on close -> degraded.
-	if cl, cErr := c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "#2"}); cErr != nil || !cl.Degraded {
+	// Readback still open on close + DuplicateOf -> degraded with both warnings.
+	if cl, cErr := c.CloseWorkItem(ctx, "#5", forge.CloseWorkItemInput{Status: forge.StatusDuplicate, DuplicateOf: "#2"}); cErr != nil || !cl.Degraded || !strings.Contains(strings.Join(cl.Warnings, "\n"), "#2") {
 		t.Fatalf("CloseWorkItem degraded readback = (%+v, %v)", cl, cErr)
 	}
 	err = c.AddWorkItemComment(ctx, "#5", "  ")

@@ -148,18 +148,23 @@ func computeControlledLabelDiff(existing []string, wantKind *forge.WorkItemKind,
 	return addLabels, removeLabels, nil
 }
 
-// isConfirmableLinksUnsupported returns true ONLY for explicit route/license/tier unavailability
-// after GET .../issues/<iid> succeeded; auth/403/ambiguous-404/5xx/truncation MUST return false.
+// isConfirmableLinksUnsupported returns true ONLY for explicit 403/404/501 route/license/tier
+// unavailability after GET .../issues/<iid> succeeded; auth/missing-status/rate-limit/generic-403/
+// ambiguous-404/5xx/truncation MUST return false.
 func isConfirmableLinksUnsupported(err error) bool {
 	var apiErr glabAPIError
 	if !errors.As(err, &apiErr) {
 		return false
 	}
-	if apiErr.status == 401 || apiErr.status == 429 || (apiErr.status >= 500 && apiErr.status != 501) {
+	if apiErr.status != 403 && apiErr.status != 404 && apiErr.status != 501 {
+		return false
+	}
+	if hasGLABAuthHint(apiErr.msg) || (apiErr.status == 403 && forge.IsTransient(err)) {
 		return false
 	}
 	for _, h := range []string{
-		"license", "tier", "ultimate", "premium", "starter",
+		"license", "paid tier", "gitlab tier", "free tier", "higher tier",
+		"ultimate", "premium", "starter",
 		"feature is disabled", "feature not available", "feature flag",
 		"issue links are not available", "linked issues feature",
 		"does not support issue links", "requires a paid", "requires gitlab",
@@ -454,13 +459,16 @@ func (c *Client) CloseWorkItem(ctx context.Context, id string, in forge.CloseWor
 	if targetStatus != forge.StatusDone && targetStatus != forge.StatusNotPlanned && targetStatus != forge.StatusDuplicate {
 		return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid close status %q", targetStatus))
 	}
+	dupRef := ""
 	if strings.TrimSpace(in.DuplicateOf) != "" {
 		if targetStatus != forge.StatusDuplicate {
 			return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, "--duplicate-of requires close status 'duplicate'")
 		}
-		if _, err := parseGitLabIssueNumber(in.DuplicateOf); err != nil {
+		dupNum, err := parseGitLabIssueNumber(in.DuplicateOf)
+		if err != nil {
 			return forge.WorkItem{}, err
 		}
+		dupRef = fmt.Sprintf("#%d", dupNum)
 	}
 	rawCur, err := c.getRawIssue(ctx, num)
 	if err != nil {
@@ -488,6 +496,10 @@ func (c *Client) CloseWorkItem(ctx context.Context, id string, in forge.CloseWor
 	if item.State != "closed" {
 		degraded = true
 		warnings = append(warnings, fmt.Sprintf("readback after close on %s still shows state=%q", item.ID, item.State))
+	}
+	if dupRef != "" {
+		degraded = true
+		warnings = append(warnings, fmt.Sprintf("GitLab REST close cannot attach native duplicate link to %s; record manually", dupRef))
 	}
 	return forge.VerifyWorkItemReadback(item, nil, targetStatus, "", degraded, warnings), nil
 }

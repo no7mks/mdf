@@ -22,10 +22,20 @@ const (
 )
 
 var (
-	glabEnv      = []string{"GLAB_CHECK_UPDATE=false", "NO_PROMPT=1"}
-	httpCodeRe   = regexp.MustCompile(`(?i)(?:HTTP/[0-9.]+\s+|HTTP\s+|status(?:\s+code)?[:\s]+)([45][0-9]{2})\b`)
-	bare4xx5xxRe = regexp.MustCompile(`(?:^|\s)(401|403|404|405|406|409|422|429|500|501|502|503|504)(?:\s|$|:)`)
+	glabEnv       = []string{"GLAB_CHECK_UPDATE=false", "NO_PROMPT=1"}
+	glabAuthHints = []string{"glab auth login", "not logged in", "no token", "missing token", "authentication required", "invalid_token", "token is expired"}
+	httpCodeRe    = regexp.MustCompile(`(?i)(?:HTTP/[0-9.]+\s+|HTTP\s+|status(?:\s+code)?[:\s]+)([45][0-9]{2})\b`)
+	bare4xx5xxRe  = regexp.MustCompile(`(?:^|\s)(401|403|404|405|406|409|422|429|500|501|502|503|504)(?:\s|$|:)`)
 )
+
+func hasGLABAuthHint(lower string) bool {
+	for _, hint := range glabAuthHints {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
+}
 
 // Client implements forge.PRClient, forge.CommitChecksClient, and forge.WorkItemClient via `glab api -i`.
 type Client struct {
@@ -193,10 +203,8 @@ func classifyGLABFailure(path string, status int, body []byte, res forge.ExecRes
 	}
 	wrap := func(err error) error { return glabAPIError{status: status, msg: combined, err: err} }
 
-	for _, hint := range []string{"glab auth login", "not logged in", "no token", "missing token", "authentication required", "invalid_token", "token is expired"} {
-		if strings.Contains(combined, hint) {
-			return wrap(errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("glab CLI not authenticated for %s: %s", path, detail)))
-		}
+	if hasGLABAuthHint(combined) {
+		return wrap(errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("glab CLI not authenticated for %s: %s", path, detail)))
 	}
 	switch status {
 	case 401:

@@ -14,26 +14,6 @@ import (
 	"github.com/no7mks/mdf/internal/workitem"
 )
 
-func runStep6ACLI(t *testing.T, bin, dir string, extraEnv []string, args ...string) (int, string, string) {
-	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), extraEnv...)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	code := 0
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			code = ee.ExitCode()
-		} else {
-			t.Fatalf("exec %v failed: %v", args, err)
-		}
-	}
-	return code, out.String(), errBuf.String()
-}
-
 func writeExecutableScript(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
@@ -88,6 +68,10 @@ func TestStep6AV1RepoArgAndDeferredHostBoundaries(t *testing.T) {
 	const headSHA = "0123456789abcdef0123456789abcdef01234567"
 	writeExecutableScript(t, fakeBin, "glab", `#!/bin/sh
 # Minimal credential-free fake glab for V1/V4 CLI verification
+if [ "$1" != "api" ] || [ "$2" != "-i" ]; then
+  printf 'unexpected glab invocation: %s\n' "$*" >&2
+  exit 2
+fi
 host=""
 ep=""
 prev=""
@@ -96,6 +80,10 @@ for a in "$@"; do
   prev="$a"
   ep="$a"
 done
+if [ "$host" != "git.corp.internal" ]; then
+  printf 'unexpected hostname: %s\n' "$host" >&2
+  exit 2
+fi
 case "$ep" in
   projects/org%2Fsub%2Frepo/merge_requests/42)
     printf 'HTTP/1.1 200 OK\r\n\r\n{"iid":42,"state":"opened","draft":false,"title":"gl mr","source_branch":"feat/gl","target_branch":"main","sha":"`+headSHA+`","source_project_id":1,"target_project_id":1,"detailed_merge_status":"mergeable","web_url":"https://%s/org/sub/repo/-/merge_requests/42"}\n' "$host"
@@ -115,7 +103,6 @@ esac
 
 	baseEnv := []string{
 		"PATH=" + fakeBin + ":" + os.Getenv("PATH"),
-		"MDF_CONFIG_HOME=" + filepath.Join(isoHome, "cfg"),
 		"MDF_CACHE_HOME=" + filepath.Join(isoHome, "cache"),
 		"GITLAB_HOST=",
 	}
@@ -145,7 +132,7 @@ esac
 		{"jot", "hello", "--repo", "-bad/repo"},
 		{"jot", "hello", "--repo", "onlyone"},
 	} {
-		code, stdout, stderr := runStep6ACLI(t, bin, ghRepo, baseEnv, badCmd...)
+		code, stdout, stderr := runCLIWithEnv(t, bin, ghRepo, baseEnv, badCmd...)
 		testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
 	}
 	testutil.AssertRepoUnchanged(t, ghRepo, snap)
@@ -153,20 +140,20 @@ esac
 	// 2) Outside any Git repo: pr watch --repo org/sub/repo --pr 42 fails without GITLAB_HOST, recovers with GITLAB_HOST=git.corp.internal!
 	outsideDir := t.TempDir()
 	outSnap := testutil.SnapshotDir(t, outsideDir)
-	code, stdout, stderr := runStep6ACLI(t, bin, outsideDir, baseEnv, "pr", "watch", "--repo", "org/sub/repo", "--pr", "42", "--timeout", "1s")
+	code, stdout, stderr := runCLIWithEnv(t, bin, outsideDir, baseEnv, "pr", "watch", "--repo", "org/sub/repo", "--pr", "42", "--timeout", "1s")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, outsideDir, outSnap)
 
 	// Paired recovery with GITLAB_HOST=git.corp.internal -> succeeds via fake glab!
-	glEnv := append(append([]string(nil), baseEnv...), "GITLAB_HOST=git.corp.internal")
-	code, stdout, stderr = runStep6ACLI(t, bin, outsideDir, glEnv, "pr", "watch", "--repo", "org/sub/repo", "--pr", "42", "--timeout", "5s")
+	glEnv := mergeEnv(baseEnv, "GITLAB_HOST=git.corp.internal")
+	code, stdout, stderr = runCLIWithEnv(t, bin, outsideDir, glEnv, "pr", "watch", "--repo", "org/sub/repo", "--pr", "42", "--timeout", "5s")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"status": "checks_passed"`) {
 		t.Fatalf("outside-repo GITLAB_HOST recovery failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
 	testutil.AssertRepoUnchanged(t, outsideDir, outSnap)
 }
 
-// TestStep6AGitLabE2E covers V2, V3, V4 with credential-free fake glab script.
+// TestStep6AGitLabE2E covers V2 and V3 (including Bug start) with a credential-free fake glab script.
 func TestStep6AGitLabE2E(t *testing.T) {
 	t.Parallel()
 	bin := getSharedVerifyBin(t)
@@ -174,18 +161,27 @@ func TestStep6AGitLabE2E(t *testing.T) {
 	fakeBin := t.TempDir()
 	stateFile := filepath.Join(t.TempDir(), "glab-state.json")
 
-	// Stateful python3 fake glab implementing issues, links, promote, blocking modes, and merge --method rebase negative.
+	// Stateful python3 fake glab implementing issues, links, promote, and blocking modes.
 	writeExecutableScript(t, fakeBin, "glab", `#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
+if args[:2] != ["api", "-i"]:
+    sys.stderr.write(f"unexpected glab args: {args}\n")
+    sys.exit(2)
 method = "GET"
+host = ""
 endpoint = ""
 for i, a in enumerate(args):
     if a == "--method" and i + 1 < len(args):
         method = args[i + 1]
+    if a == "--hostname" and i + 1 < len(args):
+        host = args[i + 1]
     endpoint = a
+if host != "gitlab.com":
+    sys.stderr.write(f"unexpected hostname: {host}\n")
+    sys.exit(2)
 
 stdin_data = sys.stdin.read().strip() if "--input" in args else ""
 state_path = Path(os.environ["FAKE_GLAB_STATE"])
@@ -234,6 +230,13 @@ if method == "GET" and sub_path.startswith("issues/") and sub_path.endswith("/li
         out(401, {"message": "401 Unauthorized"})
     elif mode == "perm_403":
         out(403, {"message": "403 Forbidden"})
+    elif mode == "auth_403_license":
+        out(403, {"message": "token is expired; requires ultimate license"})
+    elif mode == "no_status_license":
+        sys.stderr.write("requires a GitLab Ultimate license\n")
+        sys.exit(1)
+    elif mode == "tier_word_403":
+        out(403, {"message": "403 Forbidden: frontier project access denied"})
     elif mode == "truncated":
         out(200, [], {"X-Total": "5"})
     elif mode == "unsupported_license":
@@ -273,7 +276,6 @@ out(404, {"message": "404 Not Found"})
 	env := []string{
 		"PATH=" + fakeBin + ":" + os.Getenv("PATH"),
 		"FAKE_GLAB_STATE=" + stateFile,
-		"MDF_CONFIG_HOME=" + filepath.Join(isoHome, "cfg"),
 		"MDF_CACHE_HOME=" + filepath.Join(isoHome, "cache"),
 	}
 
@@ -304,13 +306,13 @@ out(404, {"message": "404 Not Found"})
 	// V2: jot promote with 403 -> ERR_FORGE_AUTH, then recover & verify 0-write idempotent rerun!
 	writeState(func(m map[string]any) { m["links_mode"] = "clear"; m["put_403"] = true })
 	snap := testutil.SnapshotDir(t, repo)
-	code, stdout, stderr := runStep6ACLI(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
+	code, stdout, stderr := runCLIWithEnv(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrForgeAuth)
 	testutil.AssertRepoUnchanged(t, repo, snap)
 
 	// Recovery: allow PUT -> promote succeeds preserving custom label "biz::core" and #7.
 	writeState(func(m map[string]any) { m["put_403"] = false })
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"[RFC v1] gl idea"`) || !strings.Contains(stdout, `"in_review"`) {
 		t.Fatalf("jot promote failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -318,7 +320,7 @@ out(404, {"message": "404 Not Found"})
 	rawBefore, _ := os.ReadFile(stateFile)
 	var stBefore map[string]any
 	_ = json.Unmarshal(rawBefore, &stBefore)
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "jot", "promote", "#7", "--to", "prp", "--open-review")
 	if code != 0 || stderr != "" {
 		t.Fatalf("idempotent jot promote rerun failed: code=%d stderr=%q", code, stderr)
 	}
@@ -330,28 +332,28 @@ out(404, {"message": "404 Not Found"})
 	}
 
 	// V2 negative: promoting [FINAL] #10 -> ERR_WORKITEM_BLOCKED.
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "jot", "promote", "#10", "--to", "prp")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "jot", "promote", "#10", "--to", "prp")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, workitem.ErrWorkItemBlocked)
 
-	// V3: blocked / 401 / generic 403 / ambiguous 404 / truncated pagination MUST block start #10 with ERR_WORKITEM_BLOCKED + zero repo mutation!
-	for _, mode := range []string{"blocked", "auth_401", "perm_403", "ambiguous_404", "truncated"} {
+	// V3: blocked / 401 / generic 403 / 403 auth+license / no-HTTP-status / unrelated tier-root / ambiguous 404 / truncated pagination MUST block start #10 with ERR_WORKITEM_BLOCKED + zero repo mutation!
+	for _, mode := range []string{"blocked", "auth_401", "perm_403", "auth_403_license", "no_status_license", "tier_word_403", "ambiguous_404", "truncated"} {
 		writeState(func(m map[string]any) { m["links_mode"] = mode })
 		snapV3 := testutil.SnapshotDir(t, repo)
-		code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "start", "#10")
+		code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "start", "#10")
 		testutil.AssertExitErrCode(t, code, stdout, stderr, 1, workitem.ErrWorkItemBlocked)
 		testutil.AssertRepoUnchanged(t, repo, snapV3)
 	}
 
 	// V3 recovery: confirmable license unavailable -> degrades honestly and creates worktree!
 	writeState(func(m map[string]any) { m["links_mode"] = "unsupported_license" })
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "start", "#10")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "start", "#10")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) || !strings.Contains(stdout, "degraded") {
 		t.Fatalf("start #10 under confirmable unsupported links failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
 
-	// V4: verify mdf start #9 (Bug) also succeeds when links clear, and merge --method rebase fails on GitLab MR client.
+	// V3 recovery (Bug): verify mdf start #9 succeeds when links are clear (GitLab MergePR --method rebase rejection is verified in internal/forge/gitlab/gitlab_test.go).
 	writeState(func(m map[string]any) { m["links_mode"] = "clear" })
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, env, "start", "#9")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "start", "#9")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
 		t.Fatalf("start #9 under clear links failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -375,11 +377,10 @@ func TestStep6AFeishuE2E(t *testing.T) {
 	badSnap := testutil.SnapshotDir(t, badRepo)
 	baseEnv := []string{
 		"PATH=" + decoyDir + ":" + os.Getenv("PATH"),
-		"MDF_CONFIG_HOME=" + filepath.Join(isoHome, "cfg"),
 		"MDF_CACHE_HOME=" + filepath.Join(isoHome, "cache"),
 		"MDF_FEISHU_CONNECTOR=",
 	}
-	code, stdout, stderr := runStep6ACLI(t, bin, badRepo, baseEnv, "tree")
+	code, stdout, stderr := runCLIWithEnv(t, bin, badRepo, baseEnv, "tree")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrConfigInvalid)
 	testutil.AssertRepoUnchanged(t, badRepo, badSnap)
 
@@ -388,27 +389,27 @@ func TestStep6AFeishuE2E(t *testing.T) {
 	snap := testutil.SnapshotDir(t, repo)
 
 	// V6 negative 1: MDF_FEISHU_CONNECTOR pointing to claude -> ERR_CONFIG_INVALID, decoy calls == 0.
-	agentEnv := append(append([]string(nil), baseEnv...), "MDF_FEISHU_CONNECTOR="+filepath.Join(decoyDir, "claude"))
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, agentEnv, "jot", "hello")
+	agentEnv := mergeEnv(baseEnv, "MDF_FEISHU_CONNECTOR="+filepath.Join(decoyDir, "claude"))
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, agentEnv, "jot", "hello")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrConfigInvalid)
 	testutil.AssertRepoUnchanged(t, repo, snap)
 
 	// V6 negative 2: missing connector -> ERR_FORGE_UNAVAILABLE on jot, ERR_WORKITEM_BLOCKED on start, decoy calls == 0.
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, baseEnv, "jot", "hello")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, baseEnv, "jot", "hello")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrForgeUnavailable)
 	if !strings.Contains(stderr, "feishu_space_uri") || !strings.Contains(stderr, "mdf jot --local") {
 		t.Errorf("missing connector stderr lacks actionable guidance: %q", stderr)
 	}
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, baseEnv, "start", "PRP-01A2")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, baseEnv, "start", "PRP-01A2")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, workitem.ErrWorkItemBlocked)
 	testutil.AssertRepoUnchanged(t, repo, snap)
 
 	// V6 positive offline: jot --local and tree --offline succeed without connector!
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, baseEnv, "jot", "private idea", "--local")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, baseEnv, "jot", "private idea", "--local")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"created_local"`) {
 		t.Fatalf("jot --local failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, baseEnv, "tree", "--offline")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, baseEnv, "tree", "--offline")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
 		t.Fatalf("tree --offline failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -420,6 +421,9 @@ import json, os, sys
 from pathlib import Path
 
 req = json.loads(sys.stdin.read())
+if req.get("version") != 1 or req.get("space_uri") != "https://acme.feishu.cn/wiki/spc_synth":
+    print(json.dumps({"ok": False, "error_code": "invalid_response", "message": "unexpected version or space_uri"}))
+    sys.exit(0)
 p = Path(os.environ["FAKE_FEISHU_STATE"])
 st = json.loads(p.read_text()) if p.exists() else {"writes": 0, "fail_update": False, "items": {}}
 
@@ -456,16 +460,15 @@ elif op == "update":
 elif op == "get":
     target = req.get("id")
     for v in st["items"].values():
-        if v.get("short_code") == target or target in v.get("title", "") or True:
-            if v.get("short_code") == target or (not v.get("short_code") and target.startswith("JOT-")):
-                print(json.dumps({"ok": True, "sync_state": "synced", "item": v}))
-                sys.exit(0)
+        if target and v.get("short_code") == target:
+            print(json.dumps({"ok": True, "sync_state": "synced", "item": v}))
+            sys.exit(0)
     print(json.dumps({"ok": False, "error_code": "not_found", "message": "not found"}))
 else:
     print(json.dumps({"ok": False, "error_code": "unsupported", "message": "unsupported op"}))
 `)
 
-	connEnv := append(append([]string(nil), baseEnv...),
+	connEnv := mergeEnv(baseEnv,
 		"MDF_FEISHU_CONNECTOR="+connBin,
 		"FAKE_FEISHU_STATE="+connState,
 	)
@@ -473,7 +476,7 @@ else:
 	// V5 partial success negative: fail op="update" after op="create" returns URL -> stderr MUST disclose recoverable URL & warning, local repo unchanged!
 	_ = os.WriteFile(connState, []byte(`{"writes":0,"fail_update":true,"items":{}}`), 0o644)
 	snapPartial := testutil.SnapshotDir(t, repo)
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "jot", "partial test")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "jot", "partial test")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrForgeUnavailable)
 	if !strings.Contains(stderr, "https://acme.feishu.cn/docx/doc_cli_01") || !strings.Contains(stderr, "切勿盲目重建") {
 		t.Fatalf("partial create stderr missing recoverable URL/guidance: %q", stderr)
@@ -482,7 +485,7 @@ else:
 
 	// Reset and run full Plan A create -> promote with rename -> idempotent 0-write rerun!
 	_ = os.WriteFile(connState, []byte(`{"writes":0,"fail_update":false,"items":{}}`), 0o644)
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "jot", "feishu idea")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "jot", "feishu idea")
 	if code != 0 || stderr != "" {
 		t.Fatalf("feishu jot create failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -505,7 +508,7 @@ else:
 	}
 
 	// Promote with --title rename -> preserves ID & URL, Degraded == false!
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "jot", "promote", shortID, "--to", "prp", "--title", "新标题")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "jot", "promote", shortID, "--to", "prp", "--title", "新标题")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"[RFC v1] 新标题"`) || strings.Contains(stdout, `"degraded": true`) {
 		t.Fatalf("feishu jot promote rename failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -514,7 +517,7 @@ else:
 	stRaw1, _ := os.ReadFile(connState)
 	var st1 map[string]any
 	_ = json.Unmarshal(stRaw1, &st1)
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "jot", "promote", shortID, "--to", "prp", "--title", "新标题")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "jot", "promote", shortID, "--to", "prp", "--title", "新标题")
 	if code != 0 || stderr != "" {
 		t.Fatalf("feishu idempotent promote rerun failed: code=%d stderr=%q", code, stderr)
 	}
@@ -527,7 +530,7 @@ else:
 
 	// V5: Feishu short-code direct start + fix deleted-<slug>.json recovery + close-out conservative no-misclose when has_open_prs_check absent.
 	_ = os.WriteFile(connState, []byte(`{"writes":0,"fail_update":false,"items":{"https://acme.feishu.cn/docx/bug_01":{"short_code":"BUG-C4D5","url":"https://acme.feishu.cn/docx/bug_01","node_id":"bug_01","title":"[Bug] BUG-C4D5: nil pointer","state":"open","kind":"bug","status":"backlog","blocked_by":[]}}}`), 0o644)
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "start", "BUG-C4D5")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "start", "BUG-C4D5")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
 		t.Fatalf("feishu start BUG-C4D5 failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -544,7 +547,7 @@ else:
 	}
 	// Delete <slug>.json and verify mdf fix BUG-C4D5 --once resumes in place on fix/bug-c4d5-*!
 	_ = os.Remove(filepath.Join(startEnv.Data.CommonDir, "mdf", "deliveries", startEnv.Data.Slug+".json"))
-	code, stdout, stderr = runStep6ACLI(t, bin, startEnv.Data.WorktreePath, connEnv, "fix", "BUG-C4D5", "--once")
+	code, stdout, stderr = runCLIWithEnv(t, bin, startEnv.Data.WorktreePath, connEnv, "fix", "BUG-C4D5", "--once")
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
 		t.Fatalf("feishu fix BUG-C4D5 in-place recovery failed: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
@@ -561,7 +564,7 @@ else:
 			t.Fatalf("git %v: %v\n%s", g, err, out)
 		}
 	}
-	code, stdout, stderr = runStep6ACLI(t, bin, repo, connEnv, "close-out", "--branch", startEnv.Data.Branch)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, connEnv, "close-out", "--branch", startEnv.Data.Branch)
 	if code != 0 || stderr != "" || !strings.Contains(stdout, `"issue_closed": false`) || !strings.Contains(stdout, "keeping work item open") {
 		t.Fatalf("feishu close-out should clean local but conservatively keep item open: code=%d stderr=%q stdout=%s", code, stderr, stdout)
 	}
