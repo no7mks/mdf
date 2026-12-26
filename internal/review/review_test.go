@@ -1435,3 +1435,57 @@ func TestSplitOversizedUnitAndMultiReviewerDeepSubdirs(t *testing.T) {
 		t.Fatalf("flat leaf dir fallback unexpected: %+v", gFlat)
 	}
 }
+
+func TestCodeDigestStableAcrossHardIsolatedEditsForRootAndNested(t *testing.T) {
+	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/a/f.go":           {Mode: "100644", OID: "a0"},
+		"docs/review/rules.md": {Mode: "100644", OID: "r0"},
+	})
+	srcOnly := map[string]gitprobe.TreeEntry{
+		"pkg/a/f.go":           {Mode: "100644", OID: "a1"},
+		"docs/review/rules.md": {Mode: "100644", OID: "r0"},
+	}
+	isolatedPaths := []string{
+		"docs/spec.md",
+		"changes/unreleased/n.md",
+		"AGENTS.md",
+		"pkg/a/AGENTS.md",
+		"CHANGELOG.md",
+		".agents/skills/mdf/SKILL.md",
+	}
+	for _, modPath := range []string{".", "pkg/a"} {
+		cfg := config.RepoConfig{
+			Present:     true,
+			Trunk:       "v4",
+			MergeMode:   "local",
+			ReviewRules: []string{"docs/review/rules.md"},
+			Modules:     map[string]config.ModuleConfig{"a": {Path: modPath}},
+		}
+		calc := func(entries map[string]gitprobe.TreeEntry) string {
+			tv := gitprobe.NewTreeView(entries)
+			proj := scope.Project(scope.ProjectInput{
+				RepoRoot: "/repo",
+				Config:   cfg,
+				Probe:    gitprobe.ProbeResult{Branch: "feat/iso", B: base, H: tv, W: tv},
+			})
+			rel := pruneRelevantBaseContracts(proj.Worktree.CodeReview.Changed, proj.Worktree.CodeReview.BaseContracts, cfg, cfg)
+			return ComputeCodeDigest(proj.Worktree.CodeReview.Changed, rel, cfg.ReviewRules, proj.Worktree.CodeReview.ReviewRules)
+		}
+		want := calc(srcOnly)
+		cur := make(map[string]gitprobe.TreeEntry, len(srcOnly)+len(isolatedPaths))
+		for k, v := range srcOnly {
+			cur[k] = v
+		}
+		for i, rel := range isolatedPaths {
+			cur[rel] = gitprobe.TreeEntry{Mode: "100644", OID: fmt.Sprintf("iso-%d", i)}
+			if got := calc(cur); got != want {
+				t.Fatalf("path=%q: isolated edit %q changed code_digest (%s != %s)", modPath, rel, got, want)
+			}
+		}
+		// Contrast: editing configured review_rules MUST change code_digest.
+		cur["docs/review/rules.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "r1"}
+		if got := calc(cur); got == want {
+			t.Fatalf("path=%q: review_rules edit must invalidate code_digest", modPath)
+		}
+	}
+}

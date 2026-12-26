@@ -157,28 +157,35 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 			seg = seg[:idx]
 		}
 
+		isIsolated := scope.IsHardIsolated(filePath, false)
+		isConfig := filePath == ".mdf/config.yaml"
+
 		ownedByMod := false
-		for _, mm := range rootMods {
-			p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
-			ownedByMod = true
-		}
-		for _, mm := range bySeg[seg] {
-			if pathMatchesPrefix(filePath, mm.path) {
+		if !isIsolated && !isConfig {
+			for _, mm := range rootMods {
 				p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
 				ownedByMod = true
+			}
+			for _, mm := range bySeg[seg] {
+				if pathMatchesPrefix(filePath, mm.path) {
+					p.modFiles[mm.name] = append(p.modFiles[mm.name], treeItem{Path: filePath, Entry: entry})
+					ownedByMod = true
+				}
 			}
 		}
 
 		matchedExtra := false
 		for _, em := range rootExtras {
-			if p.extraFiles[em.mod] == nil {
-				p.extraFiles[em.mod] = make(map[string][]treeItem)
+			if scope.ExtraInputMatches(filePath, em.prefix) {
+				if p.extraFiles[em.mod] == nil {
+					p.extraFiles[em.mod] = make(map[string][]treeItem)
+				}
+				p.extraFiles[em.mod][em.prefix] = append(p.extraFiles[em.mod][em.prefix], treeItem{Path: filePath, Entry: entry})
+				matchedExtra = true
 			}
-			p.extraFiles[em.mod][em.prefix] = append(p.extraFiles[em.mod][em.prefix], treeItem{Path: filePath, Entry: entry})
-			matchedExtra = true
 		}
 		for _, em := range extraBySeg[seg] {
-			if pathMatchesPrefix(filePath, em.prefix) {
+			if scope.ExtraInputMatches(filePath, em.prefix) {
 				if p.extraFiles[em.mod] == nil {
 					p.extraFiles[em.mod] = make(map[string][]treeItem)
 				}
@@ -196,7 +203,7 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 			}
 		}
 
-		if !ownedByMod && !matchedExtra && !isContract && filePath != ".mdf/config.yaml" && !scope.IsHardIsolated(filePath, false) {
+		if !ownedByMod && !matchedExtra && !isContract && !isConfig && !isIsolated {
 			p.globalUnowned = append(p.globalUnowned, treeItem{Path: filePath, Entry: entry})
 		}
 	})
