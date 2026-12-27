@@ -22,6 +22,7 @@ func (b brokenWriter) Write([]byte) (int, error) {
 }
 
 func TestRegistryRegisterLookupAndDeterministicOrder(t *testing.T) {
+	t.Parallel()
 	reg := NewRegistry()
 	noop := func(*Context, []string) error { return nil }
 
@@ -62,6 +63,7 @@ func TestRegistryRegisterLookupAndDeterministicOrder(t *testing.T) {
 }
 
 func TestRegistryRegisterPanicsOnInvalidInput(t *testing.T) {
+	t.Parallel()
 	noop := func(*Context, []string) error { return nil }
 
 	tests := []struct {
@@ -102,6 +104,7 @@ func TestRegistryRegisterPanicsOnInvalidInput(t *testing.T) {
 }
 
 func TestExecuteHelpAndErrorRouting(t *testing.T) {
+	t.Parallel()
 	t.Run("default help invocations succeed", func(t *testing.T) {
 		for _, args := range [][]string{nil, {"help"}, {"-h"}, {"--help"}, {"help", "help"}} {
 			var stdout, stderr bytes.Buffer
@@ -154,6 +157,7 @@ func TestExecuteHelpAndErrorRouting(t *testing.T) {
 }
 
 func TestExecuteBrokenStdoutReturnsInternalError(t *testing.T) {
+	t.Parallel()
 	bw := brokenWriter{err: errors.New("broken pipe")}
 
 	for _, args := range [][]string{{"help"}, {"help", "help"}} {
@@ -171,6 +175,7 @@ func TestExecuteBrokenStdoutReturnsInternalError(t *testing.T) {
 }
 
 func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
+	t.Parallel()
 	const modPrefix = "github.com/no7mks/mdf/"
 	const testutilPkg = modPrefix + "internal/testutil"
 

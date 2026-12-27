@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -258,6 +259,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	if err != nil {
 		return err
 	}
+	diskFeishuURI := eff.Repo.FeishuSpaceURI
 
 	probeRes, proj, loader, err := probeAndProjectForConfig(repo, eff, false, gitRunner)
 	if err != nil {
@@ -289,14 +291,36 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-	if err := guardSupportBackflow(gitRunner, repo.Root, eff, probeRes, meta); err != nil {
-		return err
+	needBackflowGit, metaErr := guardSupportBackflowMeta(eff, probeRes, meta)
+	if metaErr != nil {
+		return metaErr
 	}
-	client, clientErr := resolvePRClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	var (
+		backflowErr error
+		client      forge.PRClient
+		clientErr   error
+		wiClient    forge.WorkItemClient
+	)
+	if needBackflowGit {
+		func() {
+			var wg sync.WaitGroup
+			wg.Add(1)
+			defer wg.Wait()
+			go func() {
+				defer wg.Done()
+				backflowErr = guardSupportBackflowGit(gitRunner, repo.Root, eff, probeRes)
+			}()
+			client, clientErr, wiClient = resolveDeliveryClients(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef, diskFeishuURI)
+		}()
+	} else {
+		client, clientErr, wiClient = resolveDeliveryClients(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef, diskFeishuURI)
+	}
+	if backflowErr != nil {
+		return backflowErr
+	}
 	if code, ok := errcode.CodeOf(clientErr); ok && code == errcode.ErrInvalidUsage {
 		return clientErr
 	}
-	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 
 	bg := context.Background()
 
@@ -685,24 +709,32 @@ func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
 // guardSupportBackflow prevents support/* maintenance delivery branches (including after cache deletion)
 // from opening PRs or merging back into trunk, while allowing trunk-based --sync-tag record sync branches.
 func guardSupportBackflow(gitRunner gitprobe.GitRunner, repoRoot string, eff config.EffectiveConfig, probeRes gitprobe.ProbeResult, meta worktree.DeliveryMeta) error {
+	needGit, err := guardSupportBackflowMeta(eff, probeRes, meta)
+	if err != nil || !needGit {
+		return err
+	}
+	return guardSupportBackflowGit(gitRunner, repoRoot, eff, probeRes)
+}
+
+func guardSupportBackflowMeta(eff config.EffectiveConfig, probeRes gitprobe.ProbeResult, meta worktree.DeliveryMeta) (bool, error) {
 	if eff.TargetRef != eff.Repo.Trunk {
-		return nil
+		return false, nil
 	}
 	if _, _, _, isSupTarget := release.ParseSupportBranch(meta.TargetRef); isSupTarget {
-		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q belongs to maintenance line %s and must not be merged or opened as a PR into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, meta.TargetRef, eff.Repo.Trunk, eff.Repo.Trunk))
+		return false, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q belongs to maintenance line %s and must not be merged or opened as a PR into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, meta.TargetRef, eff.Repo.Trunk, eff.Repo.Trunk))
 	}
 	if release.IsReleaseBranch(probeRes.Branch) {
-		return nil
+		return false, nil
 	}
-	// Cache-deleted detection: check if HEAD carries commits from any diverged local/remote support/* branch.
-	trunkOIDRes, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", eff.Repo.Trunk+"^{commit}")
-	if err != nil || trunkOIDRes.ExitCode != 0 {
-		return nil
+	if !forge.IsValidSHA40(probeRes.HeadOID) {
+		return false, nil
 	}
-	trunkOID := strings.TrimSpace(string(trunkOIDRes.Stdout))
-	if !forge.IsValidSHA40(trunkOID) || !forge.IsValidSHA40(probeRes.HeadOID) {
-		return nil
-	}
+	return true, nil
+}
+
+func guardSupportBackflowGit(gitRunner gitprobe.GitRunner, repoRoot string, eff config.EffectiveConfig, probeRes gitprobe.ProbeResult) error {
+	// Cache-deleted detection: enumerate local/remote support/* branches first; when no valid
+	// support/<M.m> ref exists, rev-parse <trunk>^{commit} performs no validation and is skipped.
 	refRes, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "for-each-ref",
 		"--format=%(refname)\t%(objectname)",
 		"refs/heads/support", "refs/remotes/origin/support",
@@ -710,6 +742,11 @@ func guardSupportBackflow(gitRunner gitprobe.GitRunner, repoRoot string, eff con
 	if err != nil || refRes.ExitCode != 0 {
 		return nil
 	}
+	type supCandidate struct {
+		branch string
+		oid    string
+	}
+	var candidates []supCandidate
 	for _, line := range strings.Split(strings.TrimSpace(string(refRes.Stdout)), "\n") {
 		if line == "" {
 			continue
@@ -724,12 +761,27 @@ func guardSupportBackflow(gitRunner gitprobe.GitRunner, repoRoot string, eff con
 		if _, _, _, ok := release.ParseSupportBranch(supBranch); !ok {
 			continue
 		}
+		candidates = append(candidates, supCandidate{branch: supBranch, oid: supOID})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	trunkOIDRes, err := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", eff.Repo.Trunk+"^{commit}")
+	if err != nil || trunkOIDRes.ExitCode != 0 {
+		return nil
+	}
+	trunkOID := strings.TrimSpace(string(trunkOIDRes.Stdout))
+	if !forge.IsValidSHA40(trunkOID) {
+		return nil
+	}
+	for _, cand := range candidates {
 		// Only diverged support/* tips (not ancestors of trunk) can represent side maintenance history.
-		supInTrunk, aErr := release.IsAncestor(gitRunner, repoRoot, supOID, trunkOID)
+		supInTrunk, aErr := release.IsAncestor(gitRunner, repoRoot, cand.oid, trunkOID)
 		if aErr != nil || supInTrunk {
 			continue
 		}
-		mbRes, mbErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "merge-base", probeRes.HeadOID, supOID)
+		mbRes, mbErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "merge-base", probeRes.HeadOID, cand.oid)
 		if mbErr != nil || mbRes.ExitCode != 0 {
 			continue
 		}
@@ -740,7 +792,7 @@ func guardSupportBackflow(gitRunner gitprobe.GitRunner, repoRoot string, eff con
 		// If merge-base(HEAD, support/*) is NOT an ancestor of trunk, HEAD carries diverged support/* commits!
 		mbInTrunk, mErr := release.IsAncestor(gitRunner, repoRoot, mbOID, trunkOID)
 		if mErr == nil && !mbInTrunk {
-			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q carries diverged %s commits and must not be merged into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, supBranch, eff.Repo.Trunk, eff.Repo.Trunk))
+			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("branch %q carries diverged %s commits and must not be merged into %s; use 'mdf consolidate --sync-tag' on a %s-based branch for changelog sync", probeRes.Branch, cand.branch, eff.Repo.Trunk, eff.Repo.Trunk))
 		}
 	}
 	return nil

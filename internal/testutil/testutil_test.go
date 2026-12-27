@@ -1,11 +1,16 @@
 package testutil_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -295,4 +300,253 @@ func TestBuildSynthRepoHotIndexNonRacyAndDetectsMutations(t *testing.T) {
 			t.Fatalf("expected %q in git status output, got:\n%s", want, out)
 		}
 	}
+}
+
+func serialSnapshotRef(t *testing.T, root string) testutil.DirSnapshot {
+	t.Helper()
+	entries := make(map[string]testutil.Entry)
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		entry := testutil.Entry{Mode: mode}
+		switch {
+		case mode.IsRegular():
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			sum := sha256.Sum256(data)
+			entry.SHA256 = hex.EncodeToString(sum[:])
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			entry.LinkTarget = target
+		}
+		entries[filepath.ToSlash(rel)] = entry
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("serialSnapshotRef(%q) failed: %v", root, err)
+	}
+	return testutil.DirSnapshot{Entries: entries}
+}
+
+func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
+	repo := testutil.InitTempGitRepo(t)
+	subDir := filepath.Join(repo, "files")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 80; i++ {
+		p := filepath.Join(subDir, fmt.Sprintf("f%03d.txt", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("payload-%03d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkPath := filepath.Join(repo, "dangling-link")
+	if err := os.Symlink("/nonexistent/concurrent-a", linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	got := testutil.SnapshotDir(t, repo)
+	want := serialSnapshotRef(t, repo)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("concurrent SnapshotDir diverged from serial reference: got %d entries, want %d entries", len(got.Entries), len(want.Entries))
+	}
+
+	t.Run("1-byte content mutation and recovery", func(t *testing.T) {
+		target := filepath.Join(subDir, "f042.txt")
+		orig, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mut := append([]byte(nil), orig...)
+		mut[0] ^= 0x01
+		if err := os.WriteFile(target, mut, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f042.txt"`) {
+			t.Fatalf("expected modified files/f042.txt, got %v", rec.errors)
+		}
+		if err := os.WriteFile(target, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("added untracked file and recovery", func(t *testing.T) {
+		extra := filepath.Join(subDir, "untracked.tmp")
+		if err := os.WriteFile(extra, []byte("new"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `added "files/untracked.tmp"`) {
+			t.Fatalf("expected added files/untracked.tmp, got %v", rec.errors)
+		}
+		if err := os.Remove(extra); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("deleted file and recovery", func(t *testing.T) {
+		target := filepath.Join(subDir, "f010.txt")
+		orig, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `removed "files/f010.txt"`) {
+			t.Fatalf("expected removed files/f010.txt, got %v", rec.errors)
+		}
+		if err := os.WriteFile(target, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("mode change and recovery", func(t *testing.T) {
+		target := filepath.Join(subDir, "f020.txt")
+		if err := os.Chmod(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f020.txt"`) {
+			t.Fatalf("expected mode change on files/f020.txt, got %v", rec.errors)
+		}
+		if err := os.Chmod(target, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("symlink target change and recovery", func(t *testing.T) {
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/nonexistent/concurrent-b", linkPath); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "dangling-link"`) {
+			t.Fatalf("expected symlink target change, got %v", rec.errors)
+		}
+		if err := os.Remove(linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/nonexistent/concurrent-a", linkPath); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("git internal 1-byte mutation and recovery", func(t *testing.T) {
+		descPath := filepath.Join(repo, ".git", "description")
+		orig, err := os.ReadFile(descPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mut := append([]byte(nil), orig...)
+		if len(mut) == 0 {
+			mut = []byte("x")
+		} else {
+			mut[0] ^= 0x01
+		}
+		if err := os.WriteFile(descPath, mut, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified ".git/description"`) {
+			t.Fatalf("expected .git/description 1-byte mutation failure, got %v", rec.errors)
+		}
+		if err := os.WriteFile(descPath, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("deterministic first error in sorted path order", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 permission error test requires non-root POSIX user")
+		}
+		firstErrPath := filepath.Join(subDir, "f001.txt")
+		secondErrPath := filepath.Join(subDir, "f079.txt")
+		if err := os.Chmod(firstErrPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(secondErrPath, 0o000); err != nil {
+			_ = os.Chmod(firstErrPath, 0o644)
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Chmod(firstErrPath, 0o644)
+			_ = os.Chmod(secondErrPath, 0o644)
+		}()
+
+		for iter := 0; iter < 20; iter++ {
+			rec := &recordingTB{}
+			_ = testutil.SnapshotDir(rec, repo)
+			if len(rec.fatals) != 1 || !strings.Contains(rec.fatals[0], "f001.txt") {
+				t.Fatalf("iter %d: expected deterministic first error for f001.txt, got fatals=%v", iter, rec.fatals)
+			}
+		}
+
+		if err := os.Chmod(firstErrPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(secondErrPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery after restoring permissions, got %v", recOK.errors)
+		}
+	})
 }

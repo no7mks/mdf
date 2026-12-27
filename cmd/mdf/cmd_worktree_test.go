@@ -13,6 +13,7 @@ import (
 )
 
 func TestParseWorktreeCommandArgsUnit(t *testing.T) {
+	t.Parallel()
 	// start
 	if got, err := parseStartArgs([]string{"feat/a", "--from", "v4", "--issue", "#115"}); err != nil || got.Branch != "feat/a" || got.FromRef != "v4" || got.IssueRef != "#115" {
 		t.Fatalf("parseStartArgs valid failed: %+v err=%v", got, err)
@@ -164,7 +165,7 @@ func TestParseWorktreeCommandArgsUnit(t *testing.T) {
 }
 
 func TestWorktreeCommandsRegisteredAndInProcessPaths(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 
 	for _, name := range []string{"start", "to", "squash", "design", "implement", "clarify"} {
 		cmd, ok := defaultRegistry.Lookup(name)

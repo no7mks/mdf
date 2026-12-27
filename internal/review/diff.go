@@ -88,17 +88,10 @@ type ChangedFile struct {
 
 type execBatchObjectReader struct{}
 
-// ReadBatch executes a single git --no-optional-locks cat-file --batch process with
-// concurrent stdin writer goroutine and streaming bounded stdout reader (2 MiB cap + drain).
-func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oids []string) (map[string]BatchObject, error) {
-	if len(oids) == 0 {
-		return map[string]BatchObject{}, nil
-	}
-	unique := sortedUniqueStrings(oids)
-
+func startBatchProcess(ctx context.Context, repoRoot string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, *bytes.Buffer, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		return nil, errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
+		return nil, nil, nil, nil, errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
 	}
 	cmd := exec.CommandContext(ctx, gitBin, "--no-optional-locks", "cat-file", "--batch")
 	cmd.Dir = repoRoot
@@ -106,19 +99,33 @@ func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oid
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, errcode.Wrap(errcode.ErrInternal, "open cat-file stdin pipe", err)
+		return nil, nil, nil, nil, errcode.Wrap(errcode.ErrInternal, "open cat-file stdin pipe", err)
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, errcode.Wrap(errcode.ErrInternal, "open cat-file stdout pipe", err)
+		_ = stdinPipe.Close()
+		return nil, nil, nil, nil, errcode.Wrap(errcode.ErrInternal, "open cat-file stdout pipe", err)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return nil, errcode.Wrap(errcode.ErrInternal, "start git cat-file --batch", err)
+		_ = stdinPipe.Close()
+		_ = stdoutPipe.Close()
+		return nil, nil, nil, nil, errcode.Wrap(errcode.ErrInternal, "start git cat-file --batch", err)
 	}
+	return cmd, stdinPipe, stdoutPipe, &stderr, nil
+}
 
+// streamBatchProcess runs the single-stage concurrent stdin writer + bounded 2 MiB
+// streaming stdout parser against an already-started git cat-file --batch process.
+func streamBatchProcess(
+	cmd *exec.Cmd,
+	stdinPipe io.WriteCloser,
+	stdoutPipe io.ReadCloser,
+	stderr *bytes.Buffer,
+	unique []string,
+) (map[string]BatchObject, error) {
 	writeErrCh := make(chan error, 1)
 	go func() {
 		bw := bufio.NewWriterSize(stdinPipe, 32*1024)
@@ -147,6 +154,7 @@ func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oid
 	}()
 
 	abort := func(cause error) (map[string]BatchObject, error) {
+		_ = stdinPipe.Close()
 		_ = stdoutPipe.Close()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
@@ -155,6 +163,9 @@ func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oid
 		_ = cmd.Wait()
 		if _, ok := errcode.CodeOf(cause); ok {
 			return nil, cause
+		}
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("stream git cat-file --batch (%s)", msg), cause)
 		}
 		return nil, errcode.Wrap(errcode.ErrInternal, "stream git cat-file --batch", cause)
 	}
@@ -177,6 +188,151 @@ func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oid
 		return nil, errcode.Wrap(errcode.ErrInternal, "git cat-file --batch failed", waitErr)
 	}
 	return objs, nil
+}
+
+// ReadBatch executes a single git --no-optional-locks cat-file --batch process with
+// concurrent stdin writer goroutine and streaming bounded stdout reader (2 MiB cap + drain).
+func (execBatchObjectReader) ReadBatch(ctx context.Context, repoRoot string, oids []string) (map[string]BatchObject, error) {
+	if len(oids) == 0 {
+		return map[string]BatchObject{}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errcode.Wrap(errcode.ErrInternal, "git cat-file --batch canceled", err)
+	}
+	unique := sortedUniqueStrings(oids)
+	cmd, stdinPipe, stdoutPipe, stderr, err := startBatchProcess(ctx, repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			_ = stdinPipe.Close()
+			_ = stdoutPipe.Close()
+		})
+		defer stop()
+	}
+	objs, err := streamBatchProcess(cmd, stdinPipe, stdoutPipe, stderr, unique)
+	if err != nil && ctx.Err() != nil {
+		return nil, errcode.Wrap(errcode.ErrInternal, "git cat-file --batch canceled", ctx.Err())
+	}
+	return objs, err
+}
+
+// PrewarmedBatchReader overlaps only the startup of git cat-file --batch with independent
+// Wave-2 work, keeping stdin completely idle until the final exact OID set is passed once
+// to the shared single-stage streamBatchProcess reader.
+type PrewarmedBatchReader struct {
+	started    bool
+	consumed   bool
+	parentCtx  context.Context
+	pCtx       context.Context
+	cancel     context.CancelFunc
+	cmd        *exec.Cmd
+	stdinPipe  io.WriteCloser
+	stdoutPipe io.ReadCloser
+	stderr     *bytes.Buffer
+}
+
+// NewPrewarmedBatchReader creates a lazy PrewarmedBatchReader.
+func NewPrewarmedBatchReader() *PrewarmedBatchReader {
+	return &PrewarmedBatchReader{}
+}
+
+// Start spawns git --no-optional-locks cat-file --batch with an idle stdin pipe.
+// Never sends any OIDs before ReadBatch receives the exact final OID set.
+func (p *PrewarmedBatchReader) Start(ctx context.Context, repoRoot string) error {
+	if p == nil || p.started || p.consumed {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pCtx, cancel := context.WithCancel(ctx)
+	cmd, stdinPipe, stdoutPipe, stderr, err := startBatchProcess(pCtx, repoRoot)
+	if err != nil {
+		cancel()
+		return err
+	}
+	p.started = true
+	p.parentCtx = ctx
+	p.pCtx = pCtx
+	p.cancel = cancel
+	p.cmd = cmd
+	p.stdinPipe = stdinPipe
+	p.stdoutPipe = stdoutPipe
+	p.stderr = stderr
+	return nil
+}
+
+// ReadBatch feeds the final exact OID set once to the prewarmed cat-file --batch process
+// via the shared single-stage streamBatchProcess, or delegates to execBatchObjectReader
+// when Start was not triggered.
+func (p *PrewarmedBatchReader) ReadBatch(ctx context.Context, repoRoot string, oids []string) (map[string]BatchObject, error) {
+	if p == nil || !p.started || p.consumed {
+		return execBatchObjectReader{}.ReadBatch(ctx, repoRoot, oids)
+	}
+	p.consumed = true
+	if cErr := firstCanceledErr(ctx, p.parentCtx); cErr != nil {
+		p.teardown()
+		return nil, errcode.Wrap(errcode.ErrInternal, "git cat-file --batch canceled", cErr)
+	}
+	if len(oids) == 0 {
+		p.teardown()
+		return map[string]BatchObject{}, nil
+	}
+	defer p.cancel()
+	stopPipe := context.AfterFunc(p.pCtx, func() {
+		_ = p.stdinPipe.Close()
+		_ = p.stdoutPipe.Close()
+	})
+	defer stopPipe()
+	if ctx != nil && ctx.Done() != nil && ctx != p.parentCtx {
+		stopCtx := context.AfterFunc(ctx, p.cancel)
+		defer stopCtx()
+	}
+	objs, err := streamBatchProcess(p.cmd, p.stdinPipe, p.stdoutPipe, p.stderr, sortedUniqueStrings(oids))
+	if err != nil {
+		if cErr := firstCanceledErr(ctx, p.parentCtx); cErr != nil {
+			return nil, errcode.Wrap(errcode.ErrInternal, "git cat-file --batch canceled", cErr)
+		}
+	}
+	return objs, err
+}
+
+// Close safely terminates and reaps an unconsumed prewarmed cat-file process (e.g. on hash-object error).
+func (p *PrewarmedBatchReader) Close() {
+	if p == nil || !p.started || p.consumed {
+		return
+	}
+	p.consumed = true
+	p.teardown()
+}
+
+func (p *PrewarmedBatchReader) teardown() {
+	_ = p.stdinPipe.Close()
+	_ = p.stdoutPipe.Close()
+	if p.cancel != nil {
+		p.cancel()
+	}
+	if p.cmd != nil && p.cmd.Process != nil {
+		_ = p.cmd.Process.Kill()
+	}
+	if p.cmd != nil {
+		_ = p.cmd.Wait()
+	}
+}
+
+func firstCanceledErr(ctx, parent context.Context) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if parent != nil && parent.Err() != nil {
+		return parent.Err()
+	}
+	return nil
 }
 
 func isBenignPipeClose(err error) bool {
