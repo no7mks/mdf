@@ -119,7 +119,8 @@ done <<< "$PROD_PKGS"
 
 ## 5. CI 与 `workflow` PR 合入说明
 
-- `.github/workflows/ci.yml` 的 `test` job 覆盖 `push`（`v4`、`master`、`release/**`、`support/**`）与 `pull_request`（`v4`、`master`、`support/**`，含 Draft）。
+- `.github/workflows/ci.yml` 的 `test` job 覆盖 `push`（`master`、`release/**`、`support/**`）与 `pull_request`（`v4`、`master`、`support/**`，含 Draft）。`v4` 由 GitHub Branch protection 要求 PR 和最新基线上的 GitHub Actions `test`，合入后不重复触发。
+- 普通 PR 完整执行 `smoke`。同仓 `release/v<semver> → v4` 归档 PR 仅在 GitHub Release 已发布、tag 解引用等于 PR head、当前基线与合并预览父提交匹配、预览 tree 等于 head 且仅变更对应版本归档时，才可复用该分支该 SHA 的 `ci.yml` push 成功 `test`。仍由 `test` 输出原 run 链接，缺证据或查询失败时完整执行。定向回归用 `bash scripts/test-ci-archive.sh`。
 - 演进期 `auto-merge` job 仅在 `needs: [test]` 通过、`base == v4`、非 Draft、同仓 Owner 时，以精确 `head.sha` 执行 `merge_method=merge`（禁用 rebase/squash/ff-only）。
 - 当 PR 触及 `.github/workflows/*`（含重命名迁入或迁出）时，`auto-merge` 会打印指引并 `exit 0` 安全跳过，由维护者凭 `workflow` scope 手动执行 `gh pr merge <PR> --merge`。
 - `skills/mdf/SKILL.md` 5 章节已完整内嵌且受 `< 30 KiB` 硬限约束。

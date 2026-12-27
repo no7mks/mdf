@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches:
-      - v4
       - master
       - 'release/**'
       - 'support/**'
@@ -23,29 +22,59 @@ permissions:
 
 jobs:
   test:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ startsWith(github.head_ref, 'release/v') && 2 || 1 }}
+
+      - name: Check published archive against release push CI
+        id: archive
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'v4' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          startsWith(github.head_ref, 'release/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Only execute the checker from the trusted base, never from the PR.
+          if run=$(git show "$BASE_SHA:scripts/ci-archive.sh" | bash) && [[ $run =~ ^[0-9]+$ ]]; then
+            echo "Reuse test for $GITHUB_HEAD_REF@$HEAD_SHA from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No matching published archive and successful push test. Running full smoke."
+          fi
 
       - name: Setup Go
+        if: steps.archive.outputs.reuse != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Build static binary & smoke help
+        if: steps.archive.outputs.reuse != 'true'
         run: |
           OUT="$(mktemp -d)"
           CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
           "$OUT/mdf" help
 
       - name: Go vet
+        if: steps.archive.outputs.reuse != 'true'
         run: go vet ./...
 
       - name: Run base test suite
+        if: steps.archive.outputs.reuse != 'true'
         run: sh scripts/smoke.sh base -p 1
 
       - name: Run race detector on internal packages
+        if: steps.archive.outputs.reuse != 'true'
         run: sh scripts/smoke.sh race
 
   auto-merge:
