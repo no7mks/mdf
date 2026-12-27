@@ -144,63 +144,18 @@ func IsExcludedDirSegment(p string) bool {
 
 // IsTestFile reports whether p is a test source file or lives under a test/tests/__tests__ directory segment.
 func IsTestFile(p string) bool {
-	slash := strings.LastIndexByte(p, '/')
-	base := p
-	if slash >= 0 {
-		base = p[slash+1:]
-		dir := p[:slash]
-		for len(dir) > 0 {
-			next := strings.IndexByte(dir, '/')
-			var seg string
-			if next < 0 {
-				seg = dir
-				dir = ""
-			} else {
-				seg = dir[:next]
-				dir = dir[next+1:]
-			}
-			if seg == "test" || seg == "tests" || seg == "__tests__" {
-				return true
-			}
-		}
-	}
-	if strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") ||
-		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
-		return true
-	}
-	for _, suf := range []string{".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"} {
-		if strings.HasSuffix(base, suf) {
-			return true
-		}
-	}
-	return false
+	return scope.IsTestFile(p)
 }
 
 // IsGeneratedFile reports whether p is a generated source file or lives under an excluded directory segment.
 func IsGeneratedFile(p string) bool {
-	return IsExcludedDirSegment(p) || isGeneratedFilename(p)
+	return scope.IsGeneratedFile(p)
 }
 
 // IsGeneratedFileForConfig reports whether p is a generated source file or lives under a
 // default-excluded directory segment under cfg.
 func IsGeneratedFileForConfig(p string, cfg config.RepoConfig) bool {
-	return scope.IsExcludedDirForConfig(p, cfg) || isGeneratedFilename(p)
-}
-
-func isGeneratedFilename(p string) bool {
-	base := p
-	if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
-		base = p[slash+1:]
-	}
-	if strings.HasSuffix(base, ".pb.go") || strings.HasSuffix(base, "_gen.go") ||
-		strings.HasSuffix(base, ".gen.go") || strings.HasSuffix(base, "_generated.go") ||
-		strings.HasSuffix(base, "_string.go") {
-		return true
-	}
-	if (strings.HasPrefix(base, "mock_") || strings.HasPrefix(base, "zz_generated")) && strings.HasSuffix(base, ".go") {
-		return true
-	}
-	return false
+	return scope.IsGeneratedFileForConfig(p, cfg)
 }
 
 type segTrieNode struct {
@@ -363,19 +318,20 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		Contracts:         make(map[string]struct{}),
 		FactDocs:          make(map[string]struct{}),
 		OrdinaryCheckDocs: make(map[string]struct{}),
-		SourceModule:      make(map[string]string),
-		ModuleFactDocs:    make(map[string][]string, len(cfg.Modules)),
-		OverviewDocs:      make(map[string][]string, len(cfg.Modules)),
-		DocModules:        make(map[string][]string),
-		DocExactSources:   make(map[string][]string),
-		SourceExactDocs:   make(map[string][]string),
-		InboundDocs:       make(map[string][]string),
-		OutboundFactDocs:  make(map[string][]string),
-		ParsedDocs:        make(map[string]ParsedMarkdown),
-		cfg:               cfg,
-		tree:              tree,
-		dirFiles:          make(map[string][]string, 256),
-		dirChildren:       make(map[string][]string, 256),
+		// Avoid repeated growth on the 10k workload without reserving an entire monorepo.
+		SourceModule:     make(map[string]string, min(tree.Len(), 10_000)),
+		ModuleFactDocs:   make(map[string][]string, len(cfg.Modules)),
+		OverviewDocs:     make(map[string][]string, len(cfg.Modules)),
+		DocModules:       make(map[string][]string),
+		DocExactSources:  make(map[string][]string),
+		SourceExactDocs:  make(map[string][]string),
+		InboundDocs:      make(map[string][]string),
+		OutboundFactDocs: make(map[string][]string),
+		ParsedDocs:       make(map[string]ParsedMarkdown),
+		cfg:              cfg,
+		tree:             tree,
+		dirFiles:         make(map[string][]string, 256),
+		dirChildren:      make(map[string][]string, 256),
 	}
 
 	// Pass 1: Single-pass O(|Tree|) classification, DirSet/dirFiles/dirChildren, and Layer 1 bucketing.
@@ -414,12 +370,12 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		if isContract {
 			idx.Contracts[p] = struct{}{}
 		}
-		isReviewRule := reviewRuleMatcher.match(p)
-		isExplicitDoc := explicitModDocMatcher.match(p)
-		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
 
 		// Markdown classification: FactDocs vs OrdinaryCheckDocs.
 		if strings.HasSuffix(p, ".md") {
+			isReviewRule := reviewRuleMatcher.match(p)
+			isExplicitDoc := explicitModDocMatcher.match(p)
+			defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
 			if isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || !defaultExcluded)) {
 				idx.FactDocs[p] = struct{}{}
 				if strings.HasPrefix(p, "docs/system/") {
@@ -445,7 +401,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			}
 			return
 		}
-		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || IsGeneratedFileForConfig(p, cfg) {
+		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || scope.IsTestFile(p) || scope.IsGeneratedFileForConfig(p, cfg) {
 			return
 		}
 		if modName, ok := modTrie.longestMatch(p); ok {

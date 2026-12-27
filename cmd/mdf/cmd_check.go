@@ -116,6 +116,11 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if againstRef != "" {
+		if err := gitprobe.BaseStateError(probeRes.BaseState, eff.TargetRef); err != nil {
+			return err
+		}
+	}
 
 	baseCfgBytes, baseCfgExists := probeRes.HistoryBlobs["B:.mdf/config.yaml"]
 	headCfgBytes, headCfgExists := probeRes.HistoryBlobs["H:.mdf/config.yaml"]

@@ -1153,9 +1153,7 @@ func TestBlobLoaderR1ConcurrentMismatchOrdinaryIOAndReuse(t *testing.T) {
 		r := newMemGitRunner()
 		loader := fact.NewBlobLoader(dir, probe, r)
 		_, err := loader.WorktreeReader()("docs/secret.md")
-		if err == nil {
-			t.Fatal("expected symlink escape error")
-		}
+		testutil.AssertErrCode(t, err, errcode.ErrInternal)
 		if loader.ConcurrentErr() != nil {
 			t.Fatalf("symlink escape must not set ConcurrentErr, got %v", loader.ConcurrentErr())
 		}
@@ -2580,5 +2578,56 @@ func TestMultiPathFactDigestStabilityAndOneHopPropagation(t *testing.T) {
 	}
 	if !slices.Contains(repA.PrimaryDocs, "docs/system/core.md") || !slices.Contains(repA.RelatedDocs, "docs/system/consumer.md") {
 		t.Fatalf("2nd path contract edit must map to core (primary) and 1-hop consumer (related): primary=%v related=%v", repA.PrimaryDocs, repA.RelatedDocs)
+	}
+}
+
+func TestFactReviewRulesOnlyHintScope(t *testing.T) {
+	t.Parallel()
+
+	cfgYAML := "trunk: v4\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nreview_rules:\n  - AGENTS.md\nmodules:\n  a:\n    path: pkg/a\n"
+	cfg := mustParseCfg(t, cfgYAML)
+	cfgOID := blobOID([]byte(cfgYAML))
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: cfgOID},
+		"AGENTS.md":        {Mode: "100644", OID: blobOID([]byte("# v1\n"))},
+		"pkg/a/a.go":       {Mode: "100644", OID: blobOID([]byte("package a\n"))},
+		"docs/system/a.md": {Mode: "100644", OID: blobOID([]byte("# A\n"))},
+	})
+	entries := map[string]gitprobe.TreeEntry{
+		".mdf/config.yaml": {Mode: "100644", OID: cfgOID},
+		"AGENTS.md":        {Mode: "100644", OID: blobOID([]byte("# v2\n"))},
+		"pkg/a/a.go":       {Mode: "100644", OID: blobOID([]byte("package a\n"))},
+		"docs/system/a.md": {Mode: "100644", OID: blobOID([]byte("# A\n"))},
+	}
+
+	for _, op := range []string{"edit", "delete"} {
+		if op == "delete" {
+			delete(entries, "AGENTS.md")
+		}
+		workTree := gitprobe.NewTreeView(entries)
+		r := newMemGitRunner()
+		r.put([]byte("# A\n"))
+		optsRules := fact.Options{
+			EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+			Probe: gitprobe.ProbeResult{
+				Branch:    "feat/rules",
+				BaseState: gitprobe.BaseResolved,
+				BaseOID:   "1111111111111111111111111111111111111111",
+				HeadOID:   "2222222222222222222222222222222222222222",
+				B:         baseTree,
+				H:         workTree,
+				W:         workTree,
+			},
+			ReadOnly: true,
+			Loader:   fact.NewBlobLoader("", gitprobe.ProbeResult{B: baseTree, H: workTree, W: workTree}, r),
+		}
+		repA, hintA, err := fact.Audit(optsRules)
+		if err != nil || repA.EmptyScope || hintA == nil || !slices.Contains(hintA.Scope, "AGENTS.md") {
+			t.Fatalf("review_rules-only Audit hint.Scope must include AGENTS.md: err=%v rep=%+v hint=%+v", err, repA, hintA)
+		}
+		planU, hintU, err := fact.PrepareUpdate(optsRules, nil)
+		if err != nil || planU.EmptyScope || hintU == nil || !slices.Contains(hintU.Scope, "AGENTS.md") {
+			t.Fatalf("review_rules-only PrepareUpdate hint.Scope must include AGENTS.md: err=%v plan=%+v hint=%+v", err, planU, hintU)
+		}
 	}
 }

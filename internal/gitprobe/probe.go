@@ -26,6 +26,22 @@ const (
 	BaseDisjoint      BaseState = "disjoint"
 )
 
+// BaseStateError returns ERR_TARGET_NOT_FOUND when state is not BaseResolved, or nil otherwise.
+func BaseStateError(state BaseState, targetRef string) error {
+	switch state {
+	case BaseResolved:
+		return nil
+	case BaseUnborn:
+		return errcode.New(errcode.ErrTargetNotFound, "HEAD is unborn (no commits yet)")
+	case BaseTargetMissing:
+		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q not found locally", targetRef))
+	case BaseDisjoint:
+		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("no common ancestor between %q and HEAD", targetRef))
+	default:
+		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q base is unresolved (%s)", targetRef, state))
+	}
+}
+
 // GitResult captures the raw result of a single git subprocess invocation.
 type GitResult struct {
 	ExitCode int

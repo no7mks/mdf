@@ -118,7 +118,7 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 	if opts.Projection.BranchKind == scope.BranchDeploy || opts.Projection.BranchKind == scope.BranchDetached {
 		return Report{}, nil, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf cr --record in %s worktree", opts.Projection.BranchKind))
@@ -162,7 +162,8 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	currentDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	currentDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = currentDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -176,7 +177,7 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 		rep.Warnings = append(rep.Warnings, warns...)
 		applyFindingSummary(&rep, state.Findings)
 
-		cls := classifyIncremental(resolved.candScope.Changed, resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, state.LastReviewed, state.Findings)
+		cls := resolved.classify(resolved.candScope.Changed, relContracts, state.LastReviewed, state.Findings, currentDigest)
 		if err := populatePackDetails(ctx, opts, cand, resolved, state.LastReviewed, cls, &rep); err != nil {
 			return Report{}, nil, err
 		}
@@ -218,8 +219,8 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 		Candidate:     cand,
 		Entries:       append([]scope.CodeReviewEntry(nil), resolved.candScope.Changed...),
 		BaseContracts: relContracts,
-		ReviewRules:   append([]scope.TreeRef(nil), resolved.candScope.ReviewRules...),
-		RulePrefixes:  sortedUniqueStrings(resolved.candCfg.ReviewRules),
+		ReviewRules:   relReviewRules,
+		RulePrefixes:  relRulePrefixes,
 		UpdatedAt:     now,
 	}
 	merged, warns, err := persistReviewUpdate(opts.Repo.CommonDir, opts.DeliverySlug, input.Findings, snap, now)

@@ -413,6 +413,23 @@ func TestRecordDriftEmptyScopeHistoricalOpenAndSubmoduleDirty(t *testing.T) {
 		}
 	}
 
+	// External open P1 outside P_our (e.g. scripts/check.sh) while P_our is unchanged must populate DispatchHint.Scope.
+	extP1 := Finding{ID: "F-EXT", Status: FindingOpen, Severity: SeverityP1, Path: "scripts/check.sh", Line: 1, Summary: "external script issue"}
+	_, _, err = Record(context.Background(), opts, RecordInput{CodeDigest: packRep.CodeDigest, Findings: []Finding{extP1}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	// Resolve p1 first so only external open finding remains on unchanged P_our.
+	p1Res := p1
+	p1Res.Status = FindingResolved
+	_, _, err = Record(context.Background(), opts, RecordInput{CodeDigest: packRep.CodeDigest, Findings: []Finding{p1Res}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+	extRun, extHint, err := Run(context.Background(), opts)
+	if err != nil || extRun.Action != "review_required" || extHint == nil || len(extHint.Scope) != 1 || extHint.Scope[0] != "scripts/check.sh" {
+		t.Fatalf("external open finding Run must populate DispatchHint.Scope: rep=%+v hint=%+v err=%v", extRun, extHint, err)
+	}
+	extP1.Status = FindingResolved
+	_, _, err = Record(context.Background(), opts, RecordInput{CodeDigest: packRep.CodeDigest, Findings: []Finding{extP1, p1}})
+	testutil.AssertErrCode(t, err, ErrReviewBlocked)
+
 	// EmptyScope with historical open P1 still blocks Run / CheckGate / Record([]), until resolved via R1.
 	emptyProbe := probe
 	emptyProbe.W = bTree
@@ -422,9 +439,12 @@ func TestRecordDriftEmptyScopeHistoricalOpenAndSubmoduleDirty(t *testing.T) {
 	emptyOpts.Probe = emptyProbe
 	emptyOpts.Projection = emptyProj
 
-	eRun, _, err := Run(context.Background(), emptyOpts)
+	eRun, eHint, err := Run(context.Background(), emptyOpts)
 	if err != nil || eRun.PassGate || eRun.Action != "review_required" || eRun.BlockingOpenCount != 1 {
 		t.Fatalf("EmptyScope with historical P1 should require review, got rep=%+v err=%v", eRun, err)
+	}
+	if eHint == nil || len(eHint.Scope) != 1 || eHint.Scope[0] != "pkg/a/a.go" {
+		t.Fatalf("EmptyScope with historical P1 must populate DispatchHint.Scope: hint=%+v", eHint)
 	}
 	_, _, err = CheckGate(context.Background(), emptyOpts)
 	testutil.AssertErrCode(t, err, ErrReviewBlocked)
@@ -984,6 +1004,40 @@ func TestIncrementalClassificationRulesContractsAndInteractions(t *testing.T) {
 	gCh2, _, _ := diffReviewRules([]string{"docs/old.md"}, nil, []string{"docs/new.md"}, nil, cfg.Modules)
 	if !gCh2 {
 		t.Errorf("global prefix delta should set globalChanged=true")
+	}
+
+	// Case 5: downstream module contract change (a depends_on sdk) surfaces upstream provider sdk
+	// and unowned root go.mod (retainAll=true) as Reference while unrelated c stays Unchanged.
+	cfgDown := config.RepoConfig{
+		Contracts: []string{"pkg/a/contract.yaml"},
+		Modules:   cfg.Modules,
+	}
+	downEntries := []scope.CodeReviewEntry{
+		{Path: "pkg/sdk/s.go", BaseMode: "100644", BaseOID: "s1", CandMode: "100644", CandOID: "s2"},
+		{Path: "pkg/c/c.go", BaseMode: "100644", BaseOID: "c1", CandMode: "100644", CandOID: "c2"},
+		{Path: "go.mod", BaseMode: "100644", BaseOID: "m1", CandMode: "100644", CandOID: "m2"},
+	}
+	prevDown := &ReviewedSnapshot{
+		Entries:       downEntries,
+		BaseContracts: []scope.TreeRef{{Path: "pkg/a/contract.yaml", Mode: "100644", OID: "ac1"}},
+	}
+	curDownContracts := []scope.TreeRef{{Path: "pkg/a/contract.yaml", Mode: "100644", OID: "ac2"}}
+	clsDown := classifyIncremental(downEntries, downEntries, curDownContracts, cfgDown, cfgDown, nil, prevDown, nil)
+	if len(clsDown.Changed) != 0 || len(clsDown.Reference) != 2 || clsDown.UnchangedCount != 1 {
+		t.Fatalf("Case 5 downstream contract + unowned fallback unexpected: changed=%+v ref=%+v unchanged=%d", clsDown.Changed, clsDown.Reference, clsDown.UnchangedCount)
+	}
+	if clsDown.Reference[0].Path != "go.mod" || clsDown.Reference[1].Path != "pkg/sdk/s.go" {
+		t.Fatalf("Case 5 expected Reference [go.mod, pkg/sdk/s.go], got %+v", clsDown.Reference)
+	}
+	edgesDown := buildContractEdges(nil, clsDown.Reference, clsDown.UpstreamChangedContracts, cfgDown, cfgDown, nil)
+	hasRevEdge := false
+	for _, e := range edgesDown {
+		if e.Kind == "upstream_contract_changed" && e.Source == "a" && e.Target == "sdk" && e.ContractPath == "pkg/a/contract.yaml" {
+			hasRevEdge = true
+		}
+	}
+	if !hasRevEdge {
+		t.Fatalf("Case 5 missing upstream_contract_changed edge a->sdk: %+v", edgesDown)
 	}
 }
 

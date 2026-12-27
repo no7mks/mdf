@@ -742,3 +742,45 @@ func TestGitLabTimestampFormatSanity(t *testing.T) {
 		t.Fatalf("ListOpenPRsReferencing incomplete = (%+v, %v)", res, rErr)
 	}
 }
+
+func TestGitLabResolvePRSkipsCrossRepoForks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1) Cross-repo fork MR (!20, source_project_id=999) must NOT shadow same-repo merged MR (!10, source_project_id=5).
+	frMixed := &fakeRunner{fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+		ep := lastArg(c.args)
+		if strings.HasPrefix(ep, "projects/acme%2Fapp/merge_requests?") {
+			return httpResp(200, map[string]string{"X-Next-Page": ""}, `[
+				{"iid":10,"state":"merged","title":"same repo","source_branch":"feat/x","target_branch":"v4","sha":"`+sampleSHA40+`","squash_commit_sha":"`+mergeSHA40+`","source_project_id":5,"target_project_id":5},
+				{"iid":20,"state":"opened","title":"fork shadow","source_branch":"feat/x","target_branch":"v4","sha":"`+sampleSHA40+`","source_project_id":999,"target_project_id":5}
+			]`), nil
+		}
+		if ep == "projects/acme%2Fapp/merge_requests/20" {
+			return httpResp(200, nil, `{"iid":20,"state":"opened","title":"fork shadow","source_branch":"feat/x","target_branch":"v4","sha":"`+sampleSHA40+`","source_project_id":999,"target_project_id":5}`), nil
+		}
+		return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+	}}
+	clientMixed := &gitlab.Client{Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"}, Runner: frMixed}
+
+	got, err := clientMixed.ResolvePR(ctx, "feat/x", 0)
+	if err != nil || got.Number != 10 || !got.SameRepo || !got.Merged || got.MergeCommitSHA != mergeSHA40 {
+		t.Fatalf("ResolvePR by branch must skip fork MR !20 and return same-repo !10, got=(%+v, %v)", got, err)
+	}
+
+	// Explicit IID lookup MUST still return fork MR with SameRepo=false so callers enforce identity rejection.
+	gotFork, err := clientMixed.ResolvePR(ctx, "", 20)
+	if err != nil || gotFork.Number != 20 || gotFork.SameRepo {
+		t.Fatalf("ResolvePR by explicit IID 20 must return fork MR with SameRepo=false, got=(%+v, %v)", gotFork, err)
+	}
+
+	// 2) Only cross-repo fork MR exists for branch -> ERR_FORGE_NOT_FOUND.
+	frForkOnly := &fakeRunner{fn: func(_ context.Context, _ fakeCall) (forge.ExecResult, error) {
+		return httpResp(200, map[string]string{"X-Next-Page": ""}, `[
+			{"iid":20,"state":"opened","title":"fork only","source_branch":"feat/fork","target_branch":"v4","sha":"`+sampleSHA40+`","source_project_id":999,"target_project_id":5}
+		]`), nil
+	}}
+	clientForkOnly := &gitlab.Client{Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"}, Runner: frForkOnly}
+	_, err = clientForkOnly.ResolvePR(ctx, "feat/fork", 0)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeNotFound)
+}

@@ -865,3 +865,65 @@ func TestGitFactAndConsolidateInProcessFlows(t *testing.T) {
 		t.Fatalf("in-proc runFU --close failed: err=%v", err)
 	}
 }
+
+func TestGitFactExplicitAgainstTargetNotFoundAndRecovery(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitCmd(t, repo, "branch", "-M", "v4")
+	writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\ncontracts:\n  - pkg/api/schema.yaml\nmodules:\n  api:\n    path: pkg/api\n    test_cmd: \"true\"\n")
+	writeRelFile(t, repo, "pkg/api/schema.yaml", "v1: true\n")
+	writeRelFile(t, repo, "pkg/api/api.go", "package api\n")
+	writeRelFile(t, repo, "docs/system/api/overview.md", "# API\nOverview.\n")
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "base")
+
+	// Delete contract and remove from config while leaving overview.md untouched -> real --against v4 --quick MUST fail DELETED_SURFACE.
+	runGitCmd(t, repo, "checkout", "-b", "feat/del-contract")
+	if err := os.Remove(filepath.Join(repo, "pkg", "api", "schema.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  api:\n    path: pkg/api\n    test_cmd: \"true\"\n")
+	runGitCmd(t, repo, "add", "-A")
+	runGitCmd(t, repo, "commit", "-m", "delete contract")
+
+	// #103 paired negative: explicit --against nonexistent MUST reject ERR_TARGET_NOT_FOUND (no exit-0 false green) with zero side effects.
+	before := testutil.SnapshotDir(t, repo)
+	for _, args := range [][]string{
+		{"fa", "--against", "nonexistent", "--quick"},
+		{"fa", "--against", "nonexistent"},
+		{"fu", "--against", "nonexistent"},
+	} {
+		code, stdout, stderr := runCLI(t, bin, repo, args...)
+		testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrTargetNotFound)
+		testutil.AssertRepoUnchanged(t, repo, before)
+	}
+
+	// Paired recovery with valid --against v4: --quick catches DELETED_SURFACE (ERR_FACT_FAILED), normal fa/fu succeed.
+	code, stdout, stderr := runCLI(t, bin, repo, "fa", "--against", "v4", "--quick")
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrFactFailed)
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	code, stdout, stderr = runCLI(t, bin, repo, "fa", "--against", "v4")
+	if code != 0 || stderr != "" {
+		t.Fatalf("recovery fa --against v4 failed: code=%d stderr=%q", code, stderr)
+	}
+	ok, rep := decodeFAEnvelope(t, stdout)
+	if !ok || rep.EmptyScope || rep.Status != fact.StatusNeedsAudit {
+		t.Fatalf("unexpected recovery fa report: ok=%v rep=%+v", ok, rep)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// Unborn repo without --against retains #115 §3.1 graceful degradation; with explicit --against returns ERR_TARGET_NOT_FOUND.
+	unborn := t.TempDir()
+	runGitCmd(t, unborn, "init", "-b", "v4")
+	beforeUnborn := testutil.SnapshotDir(t, unborn)
+	code, stdout, stderr = runCLI(t, bin, unborn, "fa", "--against", "v4")
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrTargetNotFound)
+	testutil.AssertRepoUnchanged(t, unborn, beforeUnborn)
+
+	code, _, stderr = runCLI(t, bin, unborn, "fa")
+	if code != 0 || stderr != "" {
+		t.Fatalf("unborn implicit fa must degrade gracefully: code=%d stderr=%q", code, stderr)
+	}
+}

@@ -844,3 +844,45 @@ func TestBOnly(t *testing.T) {
 		t.Fatalf("expected full verify to run lint_cmd (rerun must not spoof green cache), lint runs=%d", len(b))
 	}
 }
+
+func TestGitVerifyExplicitAgainstTargetNotFoundAndRecovery(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitStatusTest(t, repo, "branch", "-M", "v4")
+	writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n")
+	writeRelFile(t, repo, "pkg/a/a.go", "package a\n")
+	runGitStatusTest(t, repo, "add", ".")
+	runGitStatusTest(t, repo, "commit", "-m", "base")
+	runGitStatusTest(t, repo, "checkout", "-b", "feat/ver")
+
+	// #103 paired negative: explicit --against nonexistent MUST return ERR_TARGET_NOT_FOUND with stdout=="" and zero writes.
+	before := testutil.SnapshotDir(t, repo)
+	for _, args := range [][]string{
+		{"verify", "--against", "nonexistent", "--plan"},
+		{"verify", "--against", "nonexistent"},
+	} {
+		rc, out, errS := runCLI(t, bin, repo, args...)
+		testutil.AssertExitErrCode(t, rc, out, errS, 1, errcode.ErrTargetNotFound)
+		testutil.AssertRepoUnchanged(t, repo, before)
+	}
+
+	// Paired recovery with valid --against v4 succeeds with empty scope.
+	rc, out, errS := runCLI(t, bin, repo, "verify", "--against", "v4", "--plan")
+	if rc != 0 || errS != "" {
+		t.Fatalf("recovery verify --against v4 --plan failed: rc=%d stderr=%q", rc, errS)
+	}
+	ok, rep, _ := decodeVerifyEnvelope(t, out)
+	if !ok || !rep.EmptyScope {
+		t.Fatalf("expected empty scope ok on recovery, got ok=%v rep=%+v", ok, rep)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// Unborn repo without --against keeps #115 §3.1 graceful degradation.
+	unborn := t.TempDir()
+	runGitStatusTest(t, unborn, "init", "-b", "v4")
+	rc, out, errS = runCLI(t, bin, unborn, "verify", "--plan")
+	if rc != 0 || errS != "" {
+		t.Fatalf("unborn implicit verify --plan must degrade gracefully: rc=%d stderr=%q out=%q", rc, errS, out)
+	}
+}

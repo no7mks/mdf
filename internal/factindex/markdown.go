@@ -728,7 +728,7 @@ func parseInlineDest(s string, openPar int) (string, int, bool) {
 		if endAngle < 0 {
 			return "", -1, false
 		}
-		dest := s[i+1 : i+1+endAngle]
+		dest := strings.TrimSpace(s[i+1 : i+1+endAngle])
 		j := i + 1 + endAngle + 1
 		for j < len(s) && s[j] != ')' {
 			j++
@@ -736,7 +736,10 @@ func parseInlineDest(s string, openPar int) (string, int, bool) {
 		if j >= len(s) {
 			return "", -1, false
 		}
-		return strings.TrimSpace(dest), j, true
+		if dest == "" {
+			return "", j, true
+		}
+		return "<" + dest + ">", j, true
 	}
 
 	depth := 0

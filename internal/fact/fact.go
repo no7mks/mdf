@@ -98,6 +98,8 @@ type AuditReport struct {
 	Signals             []SurfaceSignal  `json:"signals,omitempty"`
 	ImpactNotice        []ImpactNotice   `json:"impact_notice,omitempty"`
 	Warnings            []string         `json:"warnings,omitempty"`
+	// Hint paths include deleted rules, which have no candidate TreeRef.
+	changedRulePaths []string
 }
 
 // CheckFinding is a Layer-2-decoupled view of a deterministic static check finding.
@@ -587,7 +589,7 @@ func PrepareUpdate(opts Options, checkFindings []CheckFinding) (UpdatePlan, *dis
 	if plan.EmptyScope {
 		return plan, nil, nil
 	}
-	hint := buildUpdateHint(opts, plan)
+	hint := buildUpdateHint(opts, plan, rep.changedRulePaths)
 	return plan, hint, nil
 }
 
@@ -638,7 +640,10 @@ func buildAuditHint(opts Options, rep AuditReport) *dispatch.Hint {
 	scopePaths = append(scopePaths, rep.PrimaryDocs...)
 	scopePaths = append(scopePaths, rep.RelatedDocs...)
 	if len(scopePaths) == 0 {
+		scopePaths = append(scopePaths, rep.DeletedFactDocs...)
 		scopePaths = append(scopePaths, rep.ImpactedSources...)
+		scopePaths = append(scopePaths, rep.changedRulePaths...)
+		scopePaths = sortedUnique(scopePaths)
 	}
 	return &dispatch.Hint{
 		Role:           "fact_audit",
@@ -649,12 +654,16 @@ func buildAuditHint(opts Options, rep AuditReport) *dispatch.Hint {
 	}
 }
 
-func buildUpdateHint(opts Options, plan UpdatePlan) *dispatch.Hint {
-	scopePaths := make([]string, 0, len(plan.PrimaryDocs)+len(plan.RelatedDocs)+len(plan.SuggestedNewDocs))
+func buildUpdateHint(opts Options, plan UpdatePlan, changedRulePaths []string) *dispatch.Hint {
+	scopePaths := make([]string, 0, len(plan.PrimaryDocs)+len(plan.RelatedDocs)+len(plan.DeletedFactDocs)+len(plan.SuggestedNewDocs))
 	scopePaths = append(scopePaths, plan.PrimaryDocs...)
 	scopePaths = append(scopePaths, plan.RelatedDocs...)
+	scopePaths = append(scopePaths, plan.DeletedFactDocs...)
 	for _, sug := range plan.SuggestedNewDocs {
 		scopePaths = append(scopePaths, sug.SuggestedPath)
+	}
+	if len(scopePaths) == 0 {
+		scopePaths = append(scopePaths, changedRulePaths...)
 	}
 	return &dispatch.Hint{
 		Role:     "fact_update",

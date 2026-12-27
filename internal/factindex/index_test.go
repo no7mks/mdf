@@ -1017,3 +1017,47 @@ func TestMarkdownHTMLAnchorExtractionAndExclusions(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkdownInlineAngleBracketLinksWithSpaces(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"a": {Path: "pkg/a"}},
+	}
+	tree := makeTree(
+		"pkg/a/my file.go",
+		"docs/system/a/overview.md",
+		"docs/system/a/my spec.md",
+		"docs/system/a/broken.md",
+	)
+	blobs := map[string]string{
+		"docs/system/a/my spec.md": "# Spec\n\n## My Section\n",
+		"docs/system/a/overview.md": strings.Join([]string{
+			"# Module A",
+			`See [spec](<my spec.md>), [sec](<my spec.md#my-section> "Title"), [code](<../../../pkg/a/my file.go>), [broken](broken.md), [empty](<>), and [ext](<https://example.com/a b>).`,
+		}, "\n"),
+		"docs/system/a/broken.md": "# Broken\nSee [missing](<missing file.md>).\n",
+	}
+
+	idx, err := factindex.Build(cfg, tree, memReader(blobs))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	if len(idx.OrphanFactDocs) != 0 {
+		t.Errorf("expected my spec.md protected by inbound angle-bracket link, got orphans=%v", idx.OrphanFactDocs)
+	}
+	if got := idx.SourceExactDocs["pkg/a/my file.go"]; len(got) != 1 || got[0] != "docs/system/a/overview.md" {
+		t.Errorf("Layer-2 SourceExactDocs[pkg/a/my file.go] = %v, want [docs/system/a/overview.md]", got)
+	}
+	if len(idx.DeadLinks) != 1 {
+		t.Fatalf("expected exactly 1 dead link (broken.md), got %d: %+v", len(idx.DeadLinks), idx.DeadLinks)
+	}
+	dl := idx.DeadLinks[0]
+	if dl.DocPath != "docs/system/a/broken.md" || dl.Dest != "missing file.md" || !strings.Contains(dl.Reason, "docs/system/a/missing file.md") {
+		t.Errorf("unexpected dead link detail (must not truncate at space): %+v", dl)
+	}
+}

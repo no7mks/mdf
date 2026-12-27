@@ -126,7 +126,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.ExplicitAgainst && opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 
 	resolved := resolveCandidateContext(opts, cand)
@@ -175,7 +175,8 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = codeDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -201,7 +202,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 		prevSnap = state.LastReviewed
 	}
 
-	cls := classifyIncremental(entries, resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
+	cls := resolved.classify(entries, relContracts, prevSnap, state.Findings, codeDigest)
 	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, &rep); err != nil {
 		return Report{}, nil, err
 	}
@@ -232,7 +233,7 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 	if opts.Projection.BranchKind == scope.BranchDeploy {
 		return Report{}, nil, errcode.New(errcode.ErrWorktreeProtected, "cannot run mdf cr --check in protected deploy worktree")
@@ -269,7 +270,8 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = codeDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -429,6 +431,16 @@ type candidateContext struct {
 	warnings  []string
 }
 
+// When the stored digest changes without an attributable delta (e.g. after
+// an upgrade), offer the current net diff instead of an empty review task.
+func (r candidateContext) classify(entries []scope.CodeReviewEntry, contracts []scope.TreeRef, prev *ReviewedSnapshot, findings []Finding, digest string) classificationResult {
+	cls := classifyIncremental(entries, r.candScope.Changed, contracts, r.candCfg, r.baseCfg, r.candScope.ReviewRules, prev, findings)
+	if prev != nil && prev.CodeDigest != digest && len(entries) > 0 && len(cls.Changed) == 0 && len(cls.Reference) == 0 && len(entries) == len(r.candScope.Changed) {
+		return classifyIncremental(entries, r.candScope.Changed, contracts, r.candCfg, r.baseCfg, r.candScope.ReviewRules, nil, findings)
+	}
+	return cls
+}
+
 func resolveCandidateContext(opts Options, cand Candidate) candidateContext {
 	baseCfg, baseWarn := resolveBaseConfig(opts.Probe, opts.EffectiveConfig.Repo)
 	var warnings []string
@@ -513,19 +525,6 @@ func newBaseReport(mode string, cand Candidate, opts Options, resolved candidate
 		BaseOID:      opts.Probe.BaseOID,
 		HeadOID:      opts.Probe.HeadOID,
 		Warnings:     append([]string(nil), resolved.warnings...),
-	}
-}
-
-func baseStateNotFoundErr(state gitprobe.BaseState, targetRef string) error {
-	switch state {
-	case gitprobe.BaseUnborn:
-		return errcode.New(errcode.ErrTargetNotFound, "HEAD is unborn (no commits yet)")
-	case gitprobe.BaseTargetMissing:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q not found locally", targetRef))
-	case gitprobe.BaseDisjoint:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("no common ancestor between %q and HEAD", targetRef))
-	default:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q base is unresolved (%s)", targetRef, state))
 	}
 }
 
@@ -648,12 +647,20 @@ func buildDispatchHint(opts Options, candCfg config.RepoConfig, rep Report, scop
 		disclosure += " Prior deferred/disproved (do not re-raise without new facts): " + rep.DeferredDisprovedSummary
 	}
 	paths := append([]string(nil), scopePaths...)
-	if len(paths) == 0 && len(rep.Reference) > 0 {
+	if len(paths) == 0 {
+		seen := make(map[string]struct{}, len(rep.Reference)+len(rep.OpenFindings))
 		for _, r := range rep.Reference {
-			paths = append(paths, r.Path)
+			if r.Path != "" {
+				seen[r.Path] = struct{}{}
+			}
 		}
+		for _, p := range collectOpenFindingPaths(rep.OpenFindings) {
+			seen[p] = struct{}{}
+		}
+		paths = sortedMapKeys(seen)
+	} else {
+		sort.Strings(paths)
 	}
-	sort.Strings(paths)
 	return &dispatch.Hint{
 		Role:           "code_review",
 		Scope:          paths,

@@ -570,16 +570,20 @@ func projectFact(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, dif
 	var factDocs, contracts, rules, sources []string
 	for _, d := range diffs {
 		p := d.Path
-		if matchesAnyPrefix(p, curCfg.FactRoots) && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg) {
+		isContract := isContractPath(p, curCfg, baseCfg, baseValid)
+		isRule := isReviewRulePath(p, curCfg, baseCfg, baseValid)
+		defaultExcluded := isADRPath(p) || matchesAnyPrefix(p, curCfg.DisposableIgnored) || IsExcludedDirForConfig(p, curCfg)
+		inFactRoots := matchesAnyPrefix(p, curCfg.FactRoots) || (baseValid && matchesAnyPrefix(p, baseCfg.FactRoots))
+		if strings.HasSuffix(p, ".md") && (isExplicitModuleDocPath(p, curCfg, baseCfg, baseValid) || (inFactRoots && (isContract || isRule || !defaultExcluded))) {
 			factDocs = append(factDocs, p)
 		}
-		if isContractPath(p, curCfg, baseCfg, baseValid) {
+		if isContract {
 			contracts = append(contracts, p)
 		}
-		if isReviewRulePath(p, curCfg, baseCfg, baseValid) {
+		if isRule {
 			rules = append(rules, p)
 		}
-		if !IsHardIsolated(p, pinOnly) && !isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg) {
+		if !strings.HasSuffix(p, ".md") && !IsHardIsolated(p, pinOnly) && !IsTestFile(p) && !IsGeneratedFileForConfig(p, curCfg) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) {
 			sources = append(sources, p)
 		}
 	}
@@ -694,7 +698,7 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||
 			p == "CHANGELOG.md" || p == "changes" || strings.HasPrefix(p, "changes/") ||
-			(!isTestSourceFile(p) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg)) ||
+			(!IsTestFile(p) && !IsGeneratedFileForConfig(p, curCfg) && isBehavioralSource(p, curCfg) && !matchesAnyPrefix(p, curCfg.DisposableIgnored)) ||
 			(strings.HasSuffix(p, ".md") && !isADRPath(p) && !matchesAnyPrefix(p, curCfg.DisposableIgnored) && !IsExcludedDirForConfig(p, curCfg)) {
 			paths = append(paths, p)
 		}
@@ -709,8 +713,65 @@ func isADRPath(p string) bool {
 	return p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
 }
 
-func isTestSourceFile(p string) bool {
-	return strings.HasSuffix(p, "_test.go")
+// IsTestFile reports whether p is a test source file or lives under a test/tests/__tests__ directory segment.
+func IsTestFile(p string) bool {
+	slash := strings.LastIndexByte(p, '/')
+	base := p
+	if slash >= 0 {
+		base = p[slash+1:]
+		dir := p[:slash]
+		for len(dir) > 0 {
+			next := strings.IndexByte(dir, '/')
+			var seg string
+			if next < 0 {
+				seg = dir
+				dir = ""
+			} else {
+				seg = dir[:next]
+				dir = dir[next+1:]
+			}
+			if seg == "test" || seg == "tests" || seg == "__tests__" {
+				return true
+			}
+		}
+	}
+	if strings.HasSuffix(base, "_test.go") || strings.HasSuffix(base, "_test.py") ||
+		(strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) {
+		return true
+	}
+	for _, suf := range []string{".test.ts", ".test.tsx", ".test.js", ".test.jsx", ".spec.ts", ".spec.tsx", ".spec.js", ".spec.jsx"} {
+		if strings.HasSuffix(base, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsGeneratedFile reports whether p is a generated source file or lives under an excluded directory segment.
+func IsGeneratedFile(p string) bool {
+	return IsExcludedDirSegment(p) || isGeneratedFilename(p)
+}
+
+// IsGeneratedFileForConfig reports whether p is a generated source file or lives under a
+// default-excluded directory segment under cfg.
+func IsGeneratedFileForConfig(p string, cfg config.RepoConfig) bool {
+	return IsExcludedDirForConfig(p, cfg) || isGeneratedFilename(p)
+}
+
+func isGeneratedFilename(p string) bool {
+	base := p
+	if slash := strings.LastIndexByte(p, '/'); slash >= 0 {
+		base = p[slash+1:]
+	}
+	if strings.HasSuffix(base, ".pb.go") || strings.HasSuffix(base, "_gen.go") ||
+		strings.HasSuffix(base, ".gen.go") || strings.HasSuffix(base, "_generated.go") ||
+		strings.HasSuffix(base, "_string.go") {
+		return true
+	}
+	if (strings.HasPrefix(base, "mock_") || strings.HasPrefix(base, "zz_generated")) && strings.HasSuffix(base, ".go") {
+		return true
+	}
+	return false
 }
 
 func isBehavioralSource(p string, cfg config.RepoConfig) bool {

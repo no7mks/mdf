@@ -305,8 +305,9 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 
 		// B1 (#42/#49): Reuse pr.CheckLanding + single route.Evaluate at most once per HeadOID
 		// so already-landed branches never run verify/cr/fa/push/CreatePR, without unconditional per-iteration network calls.
+		unpublishedRelease := plan.Flow == "release" && (plan.Release == nil || plan.Release.PublishedCommit == "")
 		var confirmedLanding *pr.LandingState
-		if !isAwaitingCommit && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
+		if !isAwaitingCommit && !unpublishedRelease && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
 			checkedLandHead = probeRes.HeadOID
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
@@ -633,7 +634,9 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 					if mErr != nil {
 						return mErr
 					}
-					return writeDeliver("already_merged", mergedPlan, deliverOutput{Landing: land})
+					if mergedPlan.RemoteMerged {
+						return writeDeliver("already_merged", mergedPlan, deliverOutput{Landing: land})
+					}
 				}
 				if parsed.against == "" {
 					changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip)
@@ -717,6 +720,16 @@ func isAmbiguousUncommittedBase(landing pr.LandingState, initialBase string, pro
 		return false
 	}
 	return probeRes.BaseOID == probeRes.HeadOID
+}
+
+// isUnpublishedReleaseBranch reports whether branch is a release/* branch without a confirmed
+// PublishedCommit (from store or annotated SemVer tag). Mirrors route.Evaluate's Rule 1 guard.
+func isUnpublishedReleaseBranch(repo gitprobe.RepoInfo, branch, targetRef, slug string, gitRunner gitprobe.GitRunner, checkRemote bool) bool {
+	if !release.IsReleaseBranch(branch) {
+		return false
+	}
+	rMeta, hasRMeta, err := release.RecoverMeta(repo, branch, targetRef, slug, gitRunner, checkRemote)
+	return err != nil || !hasRMeta || rMeta.PublishedCommit == ""
 }
 
 // detectDeliverLanding reuses pr.CheckLanding to confirm whether LocalHeadOID has already landed.

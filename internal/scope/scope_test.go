@@ -1049,3 +1049,71 @@ func TestPathMatchesPrefixBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeFactAndCheckAlignedWithFactIndex(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		MergeMode:   "pr",
+		SourceRoots: []string{"src", "pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules: map[string]config.ModuleConfig{
+			"py": {Path: "src/a", Docs: []string{"guides/a.md"}},
+			"go": {Path: "pkg/b"},
+		},
+	}
+	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"src/a/app.py":         {Mode: "100644", OID: "1"},
+		"src/a/test_app.py":    {Mode: "100644", OID: "2"},
+		"src/a/app.spec.ts":    {Mode: "100644", OID: "3"},
+		"pkg/b/api.pb.go":      {Mode: "100644", OID: "4"},
+		"guides/a.md":          {Mode: "100644", OID: "5"},
+		"docs/system/arch.png": {Mode: "100644", OID: "6"},
+		"pkg/b/README.md":      {Mode: "100644", OID: "7"},
+	})
+
+	// 1) Pure Python/TS test files + generated *.pb.go + non-Markdown asset under fact_roots keep Fact & Check empty.
+	wNoise := base.Entries()
+	wNoise["src/a/test_app.py"] = gitprobe.TreeEntry{Mode: "100644", OID: "2b"}
+	wNoise["src/a/app.spec.ts"] = gitprobe.TreeEntry{Mode: "100644", OID: "3b"}
+	wNoise["pkg/b/api.pb.go"] = gitprobe.TreeEntry{Mode: "100644", OID: "4b"}
+	wNoise["docs/system/arch.png"] = gitprobe.TreeEntry{Mode: "100644", OID: "6b"}
+	pNoise := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/noise", B: base, H: gitprobe.NewTreeView(wNoise), W: gitprobe.NewTreeView(wNoise)},
+	})
+	if !pNoise.Worktree.Fact.EmptyScope || !pNoise.Head.Fact.EmptyScope {
+		t.Errorf("non-Go tests, generated files, and non-.md assets must keep FactScope empty, got W=%+v H=%+v", pNoise.Worktree.Fact, pNoise.Head.Fact)
+	}
+	if !pNoise.Worktree.Check.EmptyScope || !pNoise.Head.Check.EmptyScope {
+		t.Errorf("non-Go tests, generated files, and non-.md assets must keep CheckScope empty, got W=%+v H=%+v", pNoise.Worktree.Check, pNoise.Head.Check)
+	}
+
+	// 2) Explicit module doc outside fact_roots enters FactScope.ChangedFactDocs (aligning with factindex).
+	wDoc := base.Entries()
+	wDoc["guides/a.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "5b"}
+	pDoc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/doc", B: base, H: gitprobe.NewTreeView(wDoc), W: gitprobe.NewTreeView(wDoc)},
+	})
+	if pDoc.Worktree.Fact.EmptyScope || !reflect.DeepEqual(pDoc.Worktree.Fact.ChangedFactDocs, []string{"guides/a.md"}) {
+		t.Errorf("explicit module doc outside fact_roots must enter FactScope.ChangedFactDocs, got %+v", pDoc.Worktree.Fact)
+	}
+
+	// 3) Ordinary .md file under source_roots enters CheckScope (as Markdown) but NOT FactScope.ChangedBehaviorSources.
+	wModMD := base.Entries()
+	wModMD["pkg/b/README.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "7b"}
+	pModMD := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/mod-md", B: base, H: gitprobe.NewTreeView(wModMD), W: gitprobe.NewTreeView(wModMD)},
+	})
+	if !pModMD.Worktree.Fact.EmptyScope {
+		t.Errorf("ordinary .md under source_roots must not enter FactScope.ChangedBehaviorSources, got %+v", pModMD.Worktree.Fact)
+	}
+	if pModMD.Worktree.Check.EmptyScope {
+		t.Errorf("ordinary .md under source_roots must still enter CheckScope")
+	}
+}

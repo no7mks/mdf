@@ -291,6 +291,10 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
+	canShortCircuit := func(l pr.LandingState) bool {
+		return l.Merged && !unpublishedRelease && !isAmbiguousUncommittedBase(l, meta.BaseOID, probeRes, proj)
+	}
 	needBackflowGit, metaErr := guardSupportBackflowMeta(eff, probeRes, meta)
 	if metaErr != nil {
 		return metaErr
@@ -339,7 +343,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Client:       client,
 			Exec:         execRunner,
 		})
-		if lErr == nil && dryLanding.Merged {
+		if lErr == nil && canShortCircuit(dryLanding) {
 			plan, pErr := route.Evaluate(bg, route.Input{
 				Mode:            route.ModeGateH,
 				Repo:            repo,
@@ -354,17 +358,19 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			if pErr != nil {
 				return pErr
 			}
-			return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
-				Status:       "merged",
-				DryRun:       true,
-				FetchSkipped: true,
-				NextStage:    route.StageCloseOut,
-				Branch:       probeRes.Branch,
-				TargetRef:    eff.TargetRef,
-				HeadOID:      probeRes.HeadOID,
-				Landing:      &dryLanding,
-				Route:        plan,
-			}, plan.Warnings)
+			if plan.RemoteMerged {
+				return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
+					Status:       "merged",
+					DryRun:       true,
+					FetchSkipped: true,
+					NextStage:    plan.NextStage,
+					Branch:       probeRes.Branch,
+					TargetRef:    eff.TargetRef,
+					HeadOID:      probeRes.HeadOID,
+					Landing:      &dryLanding,
+					Route:        plan,
+				}, plan.Warnings)
+			}
 		}
 
 		plan, err := route.Evaluate(bg, route.Input{
@@ -427,7 +433,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Client:       nil,
 		Exec:         execRunner,
 	})
-	if lErr == nil && localLanding.Merged {
+	if lErr == nil && canShortCircuit(localLanding) {
 		freshLanding, fErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
 			WorkDir:      repo.Root,
 			MergeMode:    "pr",
@@ -444,7 +450,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if fErr != nil {
 			return fErr
 		}
-		if freshLanding.Merged {
+		if canShortCircuit(freshLanding) {
 			return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 		}
 	}
@@ -466,8 +472,8 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
 		// run zero-.git-write remote probe before deciding whether to fetch.
-		if plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged {
+		if plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
 			}
 		}
@@ -488,8 +494,8 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		CandidateBody:    parsed.body,
 	})
 	if wiErr != nil {
-		if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged {
+		if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
 			}
 		}
@@ -520,7 +526,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	if err != nil {
 		return err
 	}
-	if freshLanding.Merged {
+	if canShortCircuit(freshLanding) {
 		return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 	}
 
@@ -643,9 +649,12 @@ func writeMergedPROutput(
 	if err != nil {
 		return err
 	}
+	if !plan.RemoteMerged {
+		return gateHBlockErrorForPR(plan, false)
+	}
 	return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
 		Status:    "merged",
-		NextStage: route.StageCloseOut,
+		NextStage: plan.NextStage,
 		Branch:    probeRes.Branch,
 		TargetRef: eff.TargetRef,
 		HeadOID:   probeRes.HeadOID,

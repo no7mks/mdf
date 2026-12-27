@@ -522,3 +522,132 @@ func TestGitCRPartialWithdrawalPackGateAndRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestGitCRUpstreamLocalRuleAndInteractiveContractSymmetry(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+	cfgYAML := `trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+contracts:
+  - pkg/sdk/contract.yaml
+review_rules:
+  - ./pkg/billing/rules.md
+  - ./docs//global_rules.md
+modules:
+  base:
+    path: pkg/base
+  sdk:
+    path: pkg/sdk
+    depends_on:
+      - base
+  other:
+    path: pkg/other
+  billing:
+    path: pkg/billing
+`
+	writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+	writeFile(t, repo, "pkg/base/base.go", "package base\nfunc V() int { return 1 }\n")
+	writeFile(t, repo, "pkg/sdk/contract.yaml", "version: 1\n")
+	writeFile(t, repo, "pkg/other/o.go", "package other\nfunc O() int { return 1 }\n")
+	writeFile(t, repo, "pkg/billing/b.go", "package billing\nfunc B() int { return 1 }\n")
+	writeFile(t, repo, "pkg/billing/rules.md", "# Billing v1\n")
+	writeFile(t, repo, "docs/global_rules.md", "# Global v1\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed baseline")
+
+	runGit(t, repo, "checkout", "-b", "feat/base")
+	writeFile(t, repo, "pkg/base/base.go", "package base\nfunc V() int { return 2 }\n")
+	writeFile(t, repo, "pkg/other/o.go", "package other\nfunc O() int { return 2 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "feat: edit base and other")
+
+	opts := probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
+	rep1, _, err := review.Run(context.Background(), opts)
+	if err != nil || rep1.ChangedCount != 2 {
+		t.Fatalf("round 1 failed: rep=%+v err=%v", rep1, err)
+	}
+	if _, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest}); err != nil {
+		t.Fatalf("round 1 record failed: %v", err)
+	}
+
+	// Simulate an existing checkout with a digest from before module-local rule filtering.
+	old := review.LoadReviewStateReadOnly(opts.Repo.CommonDir, opts.DeliverySlug)
+	if old.Err != nil || old.State.LastReviewed == nil {
+		t.Fatalf("load reviewed state: %+v", old)
+	}
+	old.State.LastReviewed.CodeDigest = "previous-digest"
+	opts.PreloadedState = &old
+	if rep, hint, err := review.Run(context.Background(), opts); err != nil || rep.PassGate || rep.ChangedCount != 2 || hint == nil || len(hint.Scope) != 2 {
+		t.Fatalf("unexplained digest change must offer a usable net diff: rep=%+v hint=%+v err=%v", rep, hint, err)
+	}
+
+	// 1) Upstream edits unrelated billing-local review_rules -> code_digest stays stable (already_reviewed).
+	runGit(t, repo, "checkout", "v4")
+	writeFile(t, repo, "pkg/billing/rules.md", "# Billing v2\n")
+	runGit(t, repo, "add", "pkg/billing/rules.md")
+	runGit(t, repo, "commit", "-m", "docs(billing): local rule v2")
+	runGit(t, repo, "checkout", "feat/base")
+	runGit(t, repo, "merge", "--no-ff", "v4", "-m", "merge: billing local rule")
+
+	opts = probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
+	if rep, hint, err := review.Run(context.Background(), opts); err != nil || rep.Action != "already_reviewed" || rep.CodeDigest != rep1.CodeDigest || hint != nil {
+		t.Fatalf("unrelated local review_rules must not invalidate code_digest: rep=%+v hint=%+v err=%v", rep, hint, err)
+	}
+	// Adding billing file with unchanged local rule must not emit spurious ReviewRuleDiffs.
+	writeFile(t, repo, "pkg/billing/b.go", "package billing\nfunc B() int { return 2 }\n")
+	if repAdd, _, err := review.Run(context.Background(), probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)); err != nil || repAdd.ChangedCount != 1 || len(repAdd.ReviewRuleDiffs) != 0 {
+		t.Fatalf("adding billing file with unchanged rule emitted spurious rule diffs: rep=%+v err=%v", repAdd, err)
+	}
+	runGit(t, repo, "checkout", "--", "pkg/billing/b.go")
+
+	// 2) Upstream edits downstream sdk contract (sdk depends_on base) -> base surfaces as Reference, other stays Unchanged.
+	runGit(t, repo, "checkout", "v4")
+	writeFile(t, repo, "pkg/sdk/contract.yaml", "version: 2\n")
+	runGit(t, repo, "add", "pkg/sdk/contract.yaml")
+	runGit(t, repo, "commit", "-m", "feat(sdk): contract v2")
+	runGit(t, repo, "checkout", "feat/base")
+	runGit(t, repo, "merge", "--no-ff", "v4", "-m", "merge: sdk contract v2")
+
+	opts = probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
+	before := testutil.SnapshotDir(t, repo)
+	_, _, chkErr := review.CheckGate(context.Background(), opts)
+	testutil.AssertErrCode(t, chkErr, review.ErrReviewBlocked)
+	staleRep, staleHint, staleErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest})
+	testutil.AssertErrCode(t, staleErr, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, before)
+	if staleRep.ReferenceCount != 1 || len(staleRep.Groups) != 1 || staleHint == nil || len(staleHint.Scope) != 1 || staleHint.Scope[0] != "pkg/base/base.go" {
+		t.Fatalf("stale Record drift pack must surface base reference/group/hint: rep=%+v hint=%+v", staleRep, staleHint)
+	}
+
+	rep2, hint2, err := review.Run(context.Background(), opts)
+	if err != nil || rep2.Action != "review_required" || rep2.ReferenceCount != 1 || rep2.Reference[0].Path != "pkg/base/base.go" || rep2.UnchangedCount != 1 || hint2 == nil || len(hint2.Scope) != 1 || hint2.Scope[0] != "pkg/base/base.go" {
+		t.Fatalf("downstream contract change must surface only base as Reference: rep=%+v hint=%+v err=%v", rep2, hint2, err)
+	}
+	if rec, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest}); err != nil || !rec.PassGate {
+		t.Fatalf("in-place recovery after contract v2 failed: rec=%+v err=%v", rec, err)
+	}
+
+	// 3) Contrast (#69 F2): upstream edits normalized global ./docs//global_rules.md -> invalidates both files & recovers.
+	runGit(t, repo, "checkout", "v4")
+	writeFile(t, repo, "docs/global_rules.md", "# Global v2\n")
+	runGit(t, repo, "add", "docs/global_rules.md")
+	runGit(t, repo, "commit", "-m", "docs: global rule v2")
+	runGit(t, repo, "checkout", "feat/base")
+	runGit(t, repo, "merge", "--no-ff", "v4", "-m", "merge: global rule v2")
+
+	opts = probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
+	beforeG := testutil.SnapshotDir(t, repo)
+	_, _, chkErrG := review.CheckGate(context.Background(), opts)
+	testutil.AssertErrCode(t, chkErrG, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, beforeG)
+	repG, _, err := review.Run(context.Background(), opts)
+	if err != nil || repG.ChangedCount != 2 || len(repG.ReviewRuleDiffs) != 1 {
+		t.Fatalf("global rule change must re-review all P_our with rule diff: rep=%+v err=%v", repG, err)
+	}
+	if rec, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: repG.CodeDigest}); err != nil || !rec.PassGate {
+		t.Fatalf("recovery after global rule failed: rec=%+v err=%v", rec, err)
+	}
+}

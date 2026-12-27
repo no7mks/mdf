@@ -399,6 +399,9 @@ func (c *Client) ResolvePR(ctx context.Context, branch string, number int) (forg
 		if err != nil {
 			return forge.PullRequest{}, err
 		}
+		if !pr.SameRepo {
+			continue
+		}
 		if pr.State == "open" {
 			if bestOpen == nil || pr.Number > bestOpen.Number {
 				cp := pr

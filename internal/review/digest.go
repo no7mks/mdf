@@ -211,6 +211,36 @@ func pruneRelevantBaseContracts(
 	return out
 }
 
+// Local rules affect only files in the owning module. Unowned rules are global.
+func pruneRelevantReviewRules(entries []scope.CodeReviewEntry, rulePrefixes []string, reviewRules []scope.TreeRef, mods map[string]config.ModuleConfig) ([]string, []scope.TreeRef) {
+	if len(mods) == 0 || (len(rulePrefixes) == 0 && len(reviewRules) == 0) {
+		return rulePrefixes, reviewRules
+	}
+	touched := make(map[string]struct{})
+	for _, e := range entries {
+		for _, m := range matchModulesByPath(e.Path, mods) {
+			touched[m] = struct{}{}
+		}
+	}
+	included := func(path string) bool {
+		owned := matchModulesByPath(path, mods)
+		return len(owned) == 0 || intersectsModules(owned, touched)
+	}
+	var prefixes []string
+	for _, pref := range rulePrefixes {
+		if included(pref) {
+			prefixes = append(prefixes, pref)
+		}
+	}
+	var rules []scope.TreeRef
+	for _, r := range reviewRules {
+		if included(r.Path) {
+			rules = append(rules, r)
+		}
+	}
+	return prefixes, rules
+}
+
 // classifyIncremental performs orthogonal 3-way classification (changed D / reference R / unchanged)
 // relative to the last reviewed snapshot S_0. fullEntries is the un-narrowed current P_our used to
 // detect real path withdrawals and contract pruning scope even under narrow diagnostic filtering.
@@ -289,8 +319,12 @@ func classifyIncremental(
 		}
 	}
 
-	// Detect review_rules changes (content deltas + prefix list changes).
-	globalRuleChanged, localRuleMods, ruleDiffs := diffReviewRules(prevSnap.RulePrefixes, prevSnap.ReviewRules, candCfg.ReviewRules, curRules, candCfg.Modules)
+	// Compare only rules in scope in both rounds. Adding a module to the patch
+	// doesn't mean its existing rules changed. Each snapshot is already scoped.
+	prevPrefixes, prevRules := pruneRelevantReviewRules(fullEntries, prevSnap.RulePrefixes, prevSnap.ReviewRules, candCfg.Modules)
+	curPrefixes, applicable := pruneRelevantReviewRules(fullEntries, candCfg.ReviewRules, curRules, candCfg.Modules)
+	curPrefixes, applicable = pruneRelevantReviewRules(prevSnap.Entries, curPrefixes, applicable, candCfg.Modules)
+	globalRuleChanged, localRuleMods, ruleDiffs := diffReviewRules(prevPrefixes, prevRules, curPrefixes, applicable, candCfg.Modules)
 
 	// Detect upstream BaseContracts changes while ignoring cross-round pruning scope shifts.
 	prevRelScope := buildRelevantContractScope(prevSnap.Entries, candCfg, baseCfg)
@@ -403,7 +437,8 @@ func classifyIncremental(
 		mods := matchModulesByPath(e.Path, candCfg.Modules)
 		refReason := ""
 		switch {
-		case globalUpstreamChanged || intersectsModules(mods, upstreamAffectedMods):
+		case globalUpstreamChanged || intersectsModules(mods, upstreamAffectedMods) ||
+			(len(mods) == 0 && len(upstreamChangedPaths) > 0 && !scope.MatchesAnyPrefix(e.Path, allContractPrefixes)):
 			refReason = "upstream_contract_changed"
 		case globalChangedContract || intersectsModules(mods, dContractAffected):
 			refReason = "contract_changed"
@@ -558,6 +593,9 @@ func diffBaseContracts(
 				affectedMods[m] = struct{}{}
 			}
 			for _, m := range reverseClosure(owned, mods) {
+				affectedMods[m] = struct{}{}
+			}
+			for _, m := range forwardClosure(owned, mods) {
 				affectedMods[m] = struct{}{}
 			}
 		}
