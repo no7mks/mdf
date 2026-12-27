@@ -114,6 +114,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-and-package.outputs.tag }}
           DIST_DIR: ${{ runner.temp }}/mdf-publish
         run: |
