@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -80,8 +83,20 @@ func SnapshotDir(tb TB, root string) DirSnapshot {
 	return snap
 }
 
+type snapshotFile struct {
+	path string
+	rel  string
+	mode fs.FileMode
+}
+
+const (
+	snapshotConcurrentThreshold = 64
+	snapshotMaxWorkers          = 4
+)
+
 func snapshotDir(root string) (DirSnapshot, error) {
 	entries := make(map[string]Entry)
+	var files []snapshotFile
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -95,27 +110,79 @@ func snapshotDir(root string) (DirSnapshot, error) {
 			return err
 		}
 		mode := info.Mode()
-		entry := Entry{Mode: mode}
+		relSlash := filepath.ToSlash(rel)
 		switch {
 		case mode.IsRegular():
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			sum := sha256.Sum256(data)
-			entry.SHA256 = hex.EncodeToString(sum[:])
+			files = append(files, snapshotFile{
+				path: path,
+				rel:  relSlash,
+				mode: mode,
+			})
 		case mode&os.ModeSymlink != 0:
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
-			entry.LinkTarget = target
+			entries[relSlash] = Entry{Mode: mode, LinkTarget: target}
+		default:
+			entries[relSlash] = Entry{Mode: mode}
 		}
-		entries[filepath.ToSlash(rel)] = entry
 		return nil
 	})
 	if err != nil {
 		return DirSnapshot{}, err
+	}
+	if len(files) == 0 {
+		return DirSnapshot{Entries: entries}, nil
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > snapshotMaxWorkers {
+		workers = snapshotMaxWorkers
+	}
+	if len(files) < snapshotConcurrentThreshold || workers <= 1 {
+		for _, f := range files {
+			data, err := os.ReadFile(f.path)
+			if err != nil {
+				return DirSnapshot{}, err
+			}
+			sum := sha256.Sum256(data)
+			entries[f.rel] = Entry{Mode: f.mode, SHA256: hex.EncodeToString(sum[:])}
+		}
+		return DirSnapshot{Entries: entries}, nil
+	}
+
+	hashes := make([]string, len(files))
+	errs := make([]error, len(files))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(files) {
+					return
+				}
+				data, err := os.ReadFile(files[i].path)
+				if err != nil {
+					errs[i] = err
+					continue
+				}
+				sum := sha256.Sum256(data)
+				hashes[i] = hex.EncodeToString(sum[:])
+			}
+		}()
+	}
+	wg.Wait()
+
+	for i, f := range files {
+		if errs[i] != nil {
+			return DirSnapshot{}, errs[i]
+		}
+		entries[f.rel] = Entry{Mode: f.mode, SHA256: hashes[i]}
 	}
 	return DirSnapshot{Entries: entries}, nil
 }

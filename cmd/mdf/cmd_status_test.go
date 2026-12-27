@@ -35,6 +35,7 @@ func runGitStatusTest(t *testing.T, dir string, args ...string) {
 }
 
 func TestParseStatusArgsAndHelpers(t *testing.T) {
+	t.Parallel()
 	if ref, err := parseStatusArgs(nil); err != nil || ref != "" {
 		t.Fatalf("parseStatusArgs(nil) = (%q, %v)", ref, err)
 	}
@@ -200,8 +201,8 @@ func TestRunStatusInProcessFullPaths(t *testing.T) {
 }
 
 func TestRunStatusHeadConfigDivergedFromWorktree(t *testing.T) {
+	t.Parallel()
 	// B2 regression: .mdf/config.yaml modified in H, reverted to B in W -> Head.Verify MUST NOT be wiped by W.
-	isolateUserConfig(t)
 	repo := testutil.InitTempGitRepo(t)
 	runGitStatusTest(t, repo, "branch", "-M", "v4")
 

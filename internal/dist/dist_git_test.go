@@ -190,6 +190,7 @@ func TestGitUnpinnedRepoNoopPass(t *testing.T) {
 }
 
 func TestGitSelfCheckFailureAndRecovery(t *testing.T) {
+	t.Parallel()
 	// N-D5: Real statically built Go binary that exits 7 -> passes Level 1/2 & InspectBinaryFormat, fails SelfCheck with ERR_DIST_BUILD_FAILED, zero cacheRoot pollution.
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
@@ -579,6 +580,7 @@ func TestGitSourceTrackAndPairedNegatives(t *testing.T) {
 
 func TestE2EReleaseSixPlatformBundleAndDualTrack(t *testing.T) {
 	testutil.RequireReleaseTier(t)
+	t.Parallel()
 
 	host := HostTarget()
 	if err := host.Validate(); err != nil {

@@ -83,6 +83,7 @@ func chdirForTest(t *testing.T, dir string) {
 }
 
 func TestStep2DPkgDAGConstraints(t *testing.T) {
+	t.Parallel()
 	const modPrefix = "github.com/no7mks/mdf/"
 	cmd := exec.Command("go", "list", "-json", modPrefix+"...")
 	out, err := cmd.CombinedOutput()
@@ -136,6 +137,7 @@ func TestStep2DPkgDAGConstraints(t *testing.T) {
 }
 
 func TestParsePRWatchArgs(t *testing.T) {
+	t.Parallel()
 	cfg, err := parsePRWatchArgs([]string{
 		"watch",
 		"--pr", "42",
@@ -212,8 +214,51 @@ func TestParsePRWatchArgs(t *testing.T) {
 	}
 }
 
+func executeWithRegistryAt(reg *Registry, workDir string, args []string, stdout, stderr io.Writer) int {
+	var (
+		name    string
+		subArgs []string
+	)
+	switch {
+	case len(args) == 0:
+		name = "help"
+	case args[0] == "-h" || args[0] == "--help":
+		name = "help"
+		subArgs = args[1:]
+	case strings.HasPrefix(args[0], "-"):
+		return writeError(stderr, errcode.New(
+			errcode.ErrInvalidUsage,
+			fmt.Sprintf("unknown flag %q", args[0]),
+		))
+	default:
+		name = args[0]
+		subArgs = args[1:]
+	}
+	cmd, ok := reg.Lookup(name)
+	if !ok {
+		return writeError(stderr, errcode.New(
+			errcode.ErrUnknownCommand,
+			fmt.Sprintf("unknown command %q (run 'mdf help' for usage)", name),
+		))
+	}
+	ctx := &Context{
+		Stdout:   stdout,
+		Stderr:   stderr,
+		WorkDir:  workDir,
+		Registry: reg,
+	}
+	if err := cmd.Run(ctx, subArgs); err != nil {
+		var pe passthroughExitError
+		if errors.As(err, &pe) {
+			return pe.code
+		}
+		return writeError(stderr, err)
+	}
+	return 0
+}
+
 func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 
 	setupGitRepo := func(t *testing.T) string {
 		t.Helper()
@@ -235,8 +280,8 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 	}
 
 	t.Run("N-2D-5a 3x503 backoff [15s, 30s] zero real sleep then in-place recovery", func(t *testing.T) {
+		t.Parallel()
 		repo := setupGitRepo(t)
-		chdirForTest(t, repo)
 		before := testutil.SnapshotDir(t, repo)
 
 		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)}
@@ -262,7 +307,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
 
 		var stdout, stderr bytes.Buffer
-		code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+		code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeUnavailable)
 		testutil.AssertRepoUnchanged(t, repo, before)
 		wantSleeps := []time.Duration{15 * time.Second, 30 * time.Second}
@@ -274,7 +319,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		clk.sleeps = nil
-		okCode := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+		okCode := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
 		if okCode != 0 || stderr.Len() != 0 {
 			t.Fatalf("recovery failed: code=%d stderr=%q", okCode, stderr.String())
 		}
@@ -285,8 +330,8 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 	})
 
 	t.Run("3x stale_attempt via FakeClock returns ERR_FORGE_RESPONSE then recovers", func(t *testing.T) {
+		t.Parallel()
 		repo := setupGitRepo(t)
-		chdirForTest(t, repo)
 		before := testutil.SnapshotDir(t, repo)
 
 		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)}
@@ -319,7 +364,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		reg := NewRegistry()
 		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
 		var stdout, stderr bytes.Buffer
-		code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1", "--known-run", "42:2"}, &stdout, &stderr)
+		code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1", "--known-run", "42:2"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeResponse)
 		testutil.AssertRepoUnchanged(t, repo, before)
 		if !reflect.DeepEqual(clk.sleeps, []time.Duration{15 * time.Second, 30 * time.Second}) {
@@ -329,7 +374,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		attemptToReturn = 2
 		stdout.Reset()
 		stderr.Reset()
-		okCode := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1", "--known-run", "42:2"}, &stdout, &stderr)
+		okCode := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1", "--known-run", "42:2"}, &stdout, &stderr)
 		if okCode != 0 || stderr.Len() != 0 {
 			t.Fatalf("recovery failed: code=%d stderr=%q", okCode, stderr.String())
 		}
@@ -337,8 +382,8 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 	})
 
 	t.Run("IG lifecycle via executeWithRegistry + FakeClock zero real sleep", func(t *testing.T) {
+		t.Parallel()
 		repo := setupGitRepo(t)
-		chdirForTest(t, repo)
 		before := testutil.SnapshotDir(t, repo)
 
 		clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 0, 0, time.UTC)}
@@ -451,7 +496,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		reg := NewRegistry()
 		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
 		var stdout, stderr bytes.Buffer
-		code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1", "--origin-run", "50"}, &stdout, &stderr)
+		code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1", "--origin-run", "50"}, &stdout, &stderr)
 		if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), `"status": "checks_passed"`) {
 			t.Fatalf("IG lifecycle failed: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
@@ -462,6 +507,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 	})
 
 	t.Run("B1 mid-poll live transition and higher attempt resample cleanly to final pass or fail", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name         string
 			ch1Poll1     map[string]any
@@ -517,9 +563,10 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		}
 
 		for _, tc := range cases {
+			tc := tc
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				repo := setupGitRepo(t)
-				chdirForTest(t, repo)
 				before := testutil.SnapshotDir(t, repo)
 
 				clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 0, 0, time.UTC)}
@@ -577,7 +624,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 				reg := NewRegistry()
 				reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
 				var stdout, stderr bytes.Buffer
-				code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+				code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
 				if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), tc.wantStatus) {
 					t.Fatalf("unexpected CLI result: code=%d stdout=%q stderr=%q want=%s", code, stdout.String(), stderr.String(), tc.wantStatus)
 				}
@@ -589,8 +636,8 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		}
 
 		t.Run("protocol conflict still aborts immediately with 0 sleeps and ERR_FORGE_RESPONSE", func(t *testing.T) {
+			t.Parallel()
 			repo := setupGitRepo(t)
-			chdirForTest(t, repo)
 			before := testutil.SnapshotDir(t, repo)
 
 			clk := &cliFakeClock{now: time.Date(2026, 12, 25, 0, 10, 0, 0, time.UTC)}
@@ -635,7 +682,7 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 			reg := NewRegistry()
 			reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
 			var stdout, stderr bytes.Buffer
-			code := executeWithRegistry(reg, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+			code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
 			testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeResponse)
 			if len(clk.sleeps) != 0 {
 				t.Fatalf("expected 0 sleeps on attempt rollback protocol error, got %v", clk.sleeps)
@@ -645,8 +692,8 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 	})
 
 	t.Run("git runner error wraps as ERR_FORGE_UNAVAILABLE and in-process CLI branches", func(t *testing.T) {
+		t.Parallel()
 		repo := setupGitRepo(t)
-		chdirForTest(t, repo)
 
 		// 1) Missing git during remote lookup
 		reg := NewRegistry()
@@ -656,19 +703,19 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 			Clock:  &cliFakeClock{now: time.Now()},
 		}))
 		var stdout, stderr bytes.Buffer
-		code := executeWithRegistry(reg, []string{"pr", "watch"}, &stdout, &stderr)
+		code := executeWithRegistryAt(reg, repo, []string{"pr", "watch"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeUnavailable)
 
 		// 2) Missing git during symbolic-ref lookup (when --repo is explicitly provided)
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(reg, []string{"pr", "watch", "--repo", "no7mks/mdf"}, &stdout, &stderr)
+		code = executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--repo", "no7mks/mdf"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeUnavailable)
 
 		// 3) Invalid args in-process
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(reg, []string{"pr", "bad"}, &stdout, &stderr)
+		code = executeWithRegistryAt(reg, repo, []string{"pr", "bad"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 2, errcode.ErrInvalidUsage)
 
 		// 4) Auto-detect branch + broken stdout WriteJSON -> ERR_INTERNAL
@@ -690,26 +737,25 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		regOK.Register(newPRCommand(prWatchDeps{Runner: okRunner, Git: gitprobe.ExecGitRunner{}, Clock: &cliFakeClock{now: time.Now()}}))
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, repo, []string{"pr", "watch"}, &stdout, &stderr)
 		if code != 0 || stderr.Len() != 0 {
 			t.Fatalf("auto-branch watch failed: code=%d stderr=%q", code, stderr.String())
 		}
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--pr", "1"}, brokenWriter{err: errors.New("pipe closed")}, &stderr)
+		code = executeWithRegistryAt(regOK, repo, []string{"pr", "watch", "--pr", "1"}, brokenWriter{err: errors.New("pipe closed")}, &stderr)
 		testutil.AssertExitErrCode(t, code, "", stderr.String(), 1, errcode.ErrInternal)
 
 		// 5) Detached HEAD & missing origin & invalid repo config in-process
 		repoNoOrigin := testutil.InitTempGitRepo(t)
-		chdirForTest(t, repoNoOrigin)
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, repoNoOrigin, []string{"pr", "watch", "--pr", "1"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrForgeUnavailable)
 
 		runGitE2E(t, repoNoOrigin, "checkout", "--detach", "HEAD")
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--repo", "no7mks/mdf"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, repoNoOrigin, []string{"pr", "watch", "--repo", "no7mks/mdf"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 2, errcode.ErrInvalidUsage)
 
 		if err := os.MkdirAll(filepath.Join(repoNoOrigin, ".mdf"), 0o755); err != nil {
@@ -720,34 +766,63 @@ func TestCLIPRWatchTransientBackoffWithFakeClock(t *testing.T) {
 		}
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, repoNoOrigin, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrConfigInvalid)
 
-		// 6) Non-Git dir in-process: missing --repo/--pr -> ERR_NOT_GIT_REPO; invalid user config -> ERR_CONFIG_INVALID; valid -> Exit 0
+		// 6) Non-Git dir in-process: missing --repo/--pr -> ERR_NOT_GIT_REPO; valid -> Exit 0
 		nonGit := t.TempDir()
-		chdirForTest(t, nonGit)
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, nonGit, []string{"pr", "watch"}, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrNotGitRepo)
 
 		stdout.Reset()
 		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
+		code = executeWithRegistryAt(regOK, nonGit, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
 		if code != 0 || stderr.Len() != 0 {
 			t.Fatalf("non-git --repo --pr failed: code=%d stderr=%q", code, stderr.String())
 		}
-
-		badUser := t.TempDir()
-		if err := os.WriteFile(filepath.Join(badUser, "config.yaml"), []byte("trunk: v4\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("MDF_CONFIG_HOME", badUser)
-		stdout.Reset()
-		stderr.Reset()
-		code = executeWithRegistry(regOK, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
-		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrConfigInvalid)
 	})
+}
+
+// TestCLIPRWatchInvalidUserConfigAndDefaultWorkDir stays serial because it exercises
+// process-level os.Chdir (default empty WorkDir -> os.Getwd() on a temp non-Git dir,
+// never touching the real workspace) and t.Setenv("MDF_CONFIG_HOME", ...).
+func TestCLIPRWatchInvalidUserConfigAndDefaultWorkDir(t *testing.T) {
+	nonGit := t.TempDir()
+	chdirForTest(t, nonGit)
+	before := testutil.SnapshotDir(t, nonGit)
+
+	reg := NewRegistry()
+	reg.Register(newPRCommand(prWatchDeps{
+		Runner: cliFakeExecRunner{fn: func(string, url.Values) (forge.ExecResult, error) { return forge.ExecResult{}, nil }},
+		Git:    gitprobe.ExecGitRunner{},
+		Clock:  &cliFakeClock{now: time.Now()},
+	}))
+
+	// Empty WorkDir (os.Getwd()) on pr submit & pr watch -> deterministic ERR_NOT_GIT_REPO with zero writes.
+	var stdout, stderr bytes.Buffer
+	code := executeWithRegistry(reg, []string{"pr"}, &stdout, &stderr)
+	testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrNotGitRepo)
+	testutil.AssertRepoUnchanged(t, nonGit, before)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = executeWithRegistry(reg, []string{"pr", "watch"}, &stdout, &stderr)
+	testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrNotGitRepo)
+	testutil.AssertRepoUnchanged(t, nonGit, before)
+
+	// Invalid user config via MDF_CONFIG_HOME -> ERR_CONFIG_INVALID with zero writes.
+	badUser := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badUser, "config.yaml"), []byte("trunk: v4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MDF_CONFIG_HOME", badUser)
+	stdout.Reset()
+	stderr.Reset()
+	code = executeWithRegistry(reg, []string{"pr", "watch", "--repo", "no7mks/mdf", "--pr", "1"}, &stdout, &stderr)
+	testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 1, errcode.ErrConfigInvalid)
+	testutil.AssertRepoUnchanged(t, nonGit, before)
 }
 
 // writeGHShim creates a fast pure POSIX sh fake `gh` shim backed by fixtureDir files (0 python startup, 0 network, 0 sleep).

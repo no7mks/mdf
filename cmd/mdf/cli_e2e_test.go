@@ -411,6 +411,7 @@ func TestGitStatusPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 func TestE2EReleaseExtendedCLIAndCrossPlatformBuild(t *testing.T) {
 	testutil.RequireReleaseTier(t)
+	t.Parallel()
 
 	bin := buildStaticBinary(t)
 	repo := testutil.InitTempGitRepo(t)

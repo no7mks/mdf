@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
 	"github.com/no7mks/mdf/internal/verify"
@@ -41,9 +44,81 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+func resolveVerifyWantRevision() (string, error) {
+	if raw, ok := os.LookupEnv("MDF_DIST_WANT_REVISION"); ok {
+		if !config.IsLowerHexLen(raw, 40) {
+			return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("MDF_DIST_WANT_REVISION must be 40-char lowercase hex, got %q", raw))
+		}
+		return raw, nil
+	}
+	cmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("MDF_DIST_WANT_REVISION unset and git rev-parse HEAD failed: %v\n%s", err, out))
+	}
+	rev := strings.TrimSpace(string(out))
+	if !config.IsLowerHexLen(rev, 40) {
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("git rev-parse returned invalid revision %q", rev))
+	}
+	return rev, nil
+}
+
+// resolvePrebuiltVerifyBin strictly verifies a prebuilt 4-platform release bundle against wantRev
+// and returns the read-only host binary path without falling back to local compilation.
+func resolvePrebuiltVerifyBin(ctx context.Context, prebuiltDir, wantRev string, host dist.Target) (string, error) {
+	if strings.TrimSpace(prebuiltDir) == "" || !filepath.IsAbs(prebuiltDir) {
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("MDF_DIST_PREBUILT_DIR must be a non-empty absolute path, got %q", prebuiltDir))
+	}
+	if !config.IsLowerHexLen(wantRev, 40) {
+		return "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("wantRev must be 40-char lowercase hex, got %q", wantRev))
+	}
+	if err := host.Validate(); err != nil {
+		return "", err
+	}
+	if _, err := dist.VerifyPrebuiltBundle(ctx, prebuiltDir, dist.VerifyBundleOptions{
+		WantRevision:   wantRev,
+		WantPkgPath:    dist.DefaultMainPkgPath,
+		WantModulePath: dist.DefaultModulePath,
+		SelfCheck:      false,
+	}); err != nil {
+		return "", err
+	}
+	return filepath.Join(prebuiltDir, host.AssetName()), nil
+}
+
 func getSharedVerifyBin(t *testing.T) string {
 	t.Helper()
 	sharedVerifyBinOnce.Do(func() {
+		if os.Getenv("GOBCO_STATS") == "" {
+			if prebuiltDir, ok := os.LookupEnv("MDF_DIST_PREBUILT_DIR"); ok {
+				wantRev, err := resolveVerifyWantRevision()
+				if err != nil {
+					sharedVerifyBinErr = err
+					return
+				}
+				assetPath, err := resolvePrebuiltVerifyBin(context.Background(), prebuiltDir, wantRev, dist.HostTarget())
+				if err != nil {
+					sharedVerifyBinErr = err
+					return
+				}
+				// Expose the verified read-only prebuilt asset as `mdf` in an isolated temp dir
+				// so PATH-based tests (e.g. `sh -c "mdf close-out ..."`) resolve `mdf` without
+				// touching or cleaning the external prebuiltDir.
+				linkDir, err := os.MkdirTemp("", "mdf-verify-e2e-bin-*")
+				if err != nil {
+					sharedVerifyBinErr = err
+					return
+				}
+				sharedVerifyBinDir = linkDir
+				linkPath := filepath.Join(linkDir, dist.HostTarget().BinaryName())
+				if err := os.Symlink(assetPath, linkPath); err != nil {
+					sharedVerifyBinErr = fmt.Errorf("symlink prebuilt mdf binary: %w", err)
+					return
+				}
+				sharedVerifyBinPath = linkPath
+				return
+			}
+		}
 		dir, err := os.MkdirTemp("", "mdf-verify-e2e-bin-*")
 		if err != nil {
 			sharedVerifyBinErr = err
@@ -64,9 +139,95 @@ func getSharedVerifyBin(t *testing.T) string {
 		sharedVerifyBinPath = outPath
 	})
 	if sharedVerifyBinErr != nil {
-		t.Fatalf("build shared mdf binary: %v", sharedVerifyBinErr)
+		t.Fatalf("resolve/build shared mdf binary: %v", sharedVerifyBinErr)
 	}
 	return sharedVerifyBinPath
+}
+
+func TestResolvePrebuiltVerifyBinRejectsWrongRevisionAndRecovers(t *testing.T) {
+	t.Parallel()
+	host := dist.HostTarget()
+	if err := host.Validate(); err != nil {
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
+	}
+
+	var (
+		bundleDir string
+		wantRev   string
+	)
+	if prebuiltDir, ok := os.LookupEnv("MDF_DIST_PREBUILT_DIR"); ok {
+		if strings.TrimSpace(prebuiltDir) == "" || !filepath.IsAbs(prebuiltDir) {
+			t.Fatalf("[ERR_INVALID_USAGE] MDF_DIST_PREBUILT_DIR must be a non-empty absolute path, got %q", prebuiltDir)
+		}
+		var err error
+		wantRev, err = resolveVerifyWantRevision()
+		if err != nil {
+			t.Fatalf("resolve wantRev: %v", err)
+		}
+		bundleDir = prebuiltDir
+	} else {
+		// Build a minimal zero-dep stub bundle inside a clean temporary Git repo so
+		// bare `go test ./cmd/mdf` never builds the full MDF release tree or fails on
+		// a developer's dirty working tree.
+		srcRepo := testutil.InitTempGitRepo(t)
+		writeRelFile(t, srcRepo, "go.mod", "module "+dist.DefaultModulePath+"\n\ngo 1.23\n")
+		writeRelFile(t, srcRepo, "cmd/mdf/main.go", "package main\nfunc main() {}\n")
+		runGitStatusTest(t, srcRepo, "add", ".")
+		runGitStatusTest(t, srcRepo, "commit", "-m", "seed stub module")
+		revCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+		revCmd.Dir = srcRepo
+		revOut, err := revCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git rev-parse stub repo HEAD failed: %v\n%s", err, revOut)
+		}
+		wantRev = strings.TrimSpace(string(revOut))
+
+		bundleDir = t.TempDir()
+		if _, err := dist.BuildReleaseAssets(context.Background(), dist.BuildOptions{
+			RepoDir: srcRepo,
+			OutDir:  bundleDir,
+		}); err != nil {
+			t.Fatalf("BuildReleaseAssets(stub) failed: %v", err)
+		}
+	}
+
+	before := testutil.SnapshotDir(t, bundleDir)
+
+	// Negative 1 (#103): relative prebuiltDir or malformed wantRev -> ERR_INVALID_USAGE, zero side effects.
+	gotPath, err := resolvePrebuiltVerifyBin(context.Background(), "relative/bundle", wantRev, host)
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	if gotPath != "" {
+		t.Fatalf("expected empty path on relative dir, got %q", gotPath)
+	}
+	gotPath, err = resolvePrebuiltVerifyBin(context.Background(), bundleDir, "not-a-sha", host)
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	if gotPath != "" {
+		t.Fatalf("expected empty path on malformed wantRev, got %q", gotPath)
+	}
+	testutil.AssertRepoUnchanged(t, bundleDir, before)
+
+	// Negative 2 (#103): wrong 40-hex revision -> exact dist.ErrBuildFailed, zero side effects, no fallback.
+	wrongRev := strings.Repeat("0", 40)
+	if wrongRev == wantRev {
+		wrongRev = strings.Repeat("1", 40)
+	}
+	gotPath, err = resolvePrebuiltVerifyBin(context.Background(), bundleDir, wrongRev, host)
+	testutil.AssertErrCode(t, err, dist.ErrBuildFailed)
+	if gotPath != "" {
+		t.Fatalf("expected empty path on revision mismatch, got %q", gotPath)
+	}
+	testutil.AssertRepoUnchanged(t, bundleDir, before)
+
+	// Paired in-place recovery: matching revision succeeds and returns read-only host asset path.
+	gotPath, err = resolvePrebuiltVerifyBin(context.Background(), bundleDir, wantRev, host)
+	if err != nil {
+		t.Fatalf("resolvePrebuiltVerifyBin recovery failed: %v", err)
+	}
+	wantPath := filepath.Join(bundleDir, host.AssetName())
+	if gotPath != wantPath {
+		t.Fatalf("resolvePrebuiltVerifyBin = %q, want %q", gotPath, wantPath)
+	}
+	testutil.AssertRepoUnchanged(t, bundleDir, before)
 }
 
 func writeRelFile(t *testing.T, root, rel, body string) {
@@ -99,6 +260,7 @@ func decodeVerifyEnvelope(t *testing.T, stdout string) (ok bool, rep verify.Repo
 }
 
 func TestParseVerifyArgsValidAndInvalid(t *testing.T) {
+	t.Parallel()
 	opts, err := parseVerifyArgs([]string{
 		"--plan",
 		"--against", "origin/v4",
@@ -167,7 +329,7 @@ func TestParseVerifyArgsValidAndInvalid(t *testing.T) {
 }
 
 func TestRunVerifyInProcessPaths(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	repo := testutil.InitTempGitRepo(t)
 	runGitStatusTest(t, repo, "branch", "-M", "v4")
 	writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n    test_cmd: \"false\"\n")

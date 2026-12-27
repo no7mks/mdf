@@ -7,7 +7,7 @@
 - **最低 Go 版本**：`go >= 1.23`（`go.mod` 固定声明 `go 1.23`，零第三方依赖）。
 - **生产构建**：统一使用 `CGO_ENABLED=0` 产出单静态二进制，构建产物默认写入仓外临时目录，避免污染工作树。
 
-## 2. 基础检查组成项与三档测试
+## 2. 基础检查组成项与测试分层
 
 ### 2.1 基础检查组成项
 
@@ -21,18 +21,52 @@
 - **单一可执行入口与边界隔离**：Mac 本地可直接运行 `sh scripts/smoke.sh all` 一次串行完成静态构建、`mdf help`、`go vet ./...`、`base` 与 `internal` `-race`（不在此重复粘贴包表与正则）；脚本自动 `unset MDF_TEST_TIER MDF_PERF_10K` 防环境变量污染，并对整包零命中（`no tests to run`）直接返回非零失败。
 - **裸 `go test` 与自举 `mdf verify` 原生语义不变**：全部常规无门控测试在裸 `go test ./...` / `go test ./<pkg>` 下直接真实执行，无全 `SKIP` 假绿缓存污染；仅改硬隔离文档域时 `mdf verify` `0ms` 空集通过，改业务模块或 `extra_inputs`（如 `.github/workflows/release.yml` 命中 `dist` 模块）按需真跑对应模块，改根未认领文件（如 `PROJECT.md`、`ci.yml`、`scripts/smoke.sh`）触发 `ConservativeAll`；日常纯 review 模块开发运行增量 `mdf verify` + `sh scripts/smoke.sh`。
 - **分组仅用于按需诊断**：保留 Unit、真实临时 Git（`TestGit*`）与常规 E2E（`TestE2E*`）全部行为覆盖，取消 Unit `5s`、Git `15s` 与基础套件 `20s` 耗时门禁；日常不要求额外分组复跑，发现明显耗时退化时再按需运行 `-skip '^TestGit\|^TestE2E'` / `-run '^TestGit'` / `-run '^TestE2E'` 定位重复构建或建仓开销；纯逻辑单测覆盖率目标仍为 `≥ 90%`（产品 CLI / 探针 / 索引毫秒级性能预算不变）。
-- **无插桩性能测试与 CI 调度口径**：功能测试、`-race` 与覆盖率插桩套件仅校验行为与数据竞争，不判渲染或毫秒级延迟门槛；全部 6 项 `MDF_PERF_10K=1` 无插桩性能测试（含 `TestPerfRenderReleaseNotes`）归入 `release` 档与按需 `quick` 定向执行，不在日常 `smoke` 或 CI `jobs.test` 中运行。CI `jobs.test` 的 `base` 步骤附带 `-p 1` 以避免受限 Runner 跨包并发争用，并保留 `-timeout=60s` 单包防挂死时限。
+- **无插桩性能测试与 CI 调度口径**：功能测试、`-race` 与覆盖率插桩套件仅校验行为与数据竞争，不判渲染或毫秒级延迟门槛；全部 6 项 `MDF_PERF_10K=1` 仓内无插桩性能测试（含 `TestPerfRenderReleaseNotes`）均不在日常 `smoke` 或 CI `jobs.test` 中运行，按需在 `quick` 定向执行、在常规 `release` 执行 3 项哨兵，或在独立 `perf` / 完整 `full` 全量执行。CI `jobs.test` 的 `base` 步骤附带 `-p 1` 以避免受限 Runner 跨包并发争用，并保留 `-timeout=60s` 单包防挂死时限。
 
-### 2.2 三档测试模型（仅作用于 MDF 自身）
+### 2.2 四档测试模型与耗时口径（仅作用于 MDF 自身）
 
-| 档位 | 执行时机 | 外部 Wall Time 预算 | Line / Branch 覆盖率目标 | 覆盖范围 |
-| --- | --- | --- | --- | --- |
-| **`quick`** | 开发与排障期按改动定向自测 | 无新硬门禁 | 无新硬门禁 | 常规无门控测试直接执行 `CGO_ENABLED=0 go test -count=1 -v -run '^Test...$' ./<pkg>`（核对含 `--- PASS:` 且无 `no tests to run`）；点名既有 `RequireReleaseTier` 用例时加 `MDF_TEST_TIER=release`，点名既有 6 项性能用例时加 `MDF_PERF_10K=1` |
-| **唯一 `smoke`** | 每个 Step、每个 PR、Mac 本地显式 `smoke` 门禁、PR/`v4` CI `jobs.test`（含 IG Linux） | 硬上限 `120s`，日常目标 `≤ 60s`（基础套件优化目标 `20s`） | 不跑全仓双覆盖（由 `release` 独立实测） | 以 [`scripts/smoke.sh`](scripts/smoke.sh) 为唯一功能版入口：静态构建 + `help` + `go vet ./...` + 14 个 `internal/*` 纯 review 包 + `./skills/mdf`（仅 `base`）+ 6 个混合包正向锚定 review 范围及对应 19 个 `internal/*` 包 `-race`；日常不跑发版/安装/迁移/工单/合入等非 review 矩阵、性能或全仓双覆盖 |
-| **`release`** | 每个 Wave 收尾与发版候选验收 | 硬上限 `500s`，日常目标 `≤ 250s`（已含 `smoke`、全仓 `-race`、6 项无插桩性能与双覆盖） | 各争取 `≥ 95%`（持续优化目标） | 单次预构建 4 平台静态包（`-dist.write-bundle="$BUNDLE_DIR"` + `MDF_DIST_PREBUILT_DIR` / `MDF_DIST_WANT_REVISION` 防伪复用）、macOS/Linux `boot.sh` 薄入口冷启动（Windows 通过 WSL 2 Linux 用户态复用）、`MDF_TEST_TIER=release` 全仓功能/三端/迁移/发版（含 `TestReleaseWorkflowContract`）/`#103` 全量回归、全仓 `MDF_TEST_TIER=release CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...`、全部 6 项 `MDF_PERF_10K=1` 无插桩性能与独立 Line/Branch 双覆盖 |
+| 档位 | 默认执行时机 | 外部 Wall Time 口径与限额 | 覆盖范围与判据 |
+| --- | --- | --- | --- |
+| **`quick`** | 开发与排障期按改动定向自测 | 无新硬限 | 受影响包 `CGO_ENABLED=0 go test -count=1 -v -run '^Test...$' ./<pkg>`（核对含 `--- PASS:` 且无 `no tests to run`）+ 增量 `mdf verify`；按需加 `MDF_TEST_TIER=release` 或 §2.4 定向无插桩 `MDF_PERF_10K=1` 用例 |
+| **唯一 `smoke`** | 每 Step、普通 PR、Mac 本地显式 `smoke`、CI `jobs.test`（含 IG Linux） | **原硬上限 `120s`**，日常目标 `≤ 60s`（基础套件优化目标 `20s`） | 以 [`scripts/smoke.sh`](scripts/smoke.sh) 为唯一入口：静态构建 + `help` + `go vet ./...` + 14 个 `internal/*` 纯 review 包 + `./skills/mdf`（仅 `base`）+ 6 个混合包正向锚定 review 范围及 19 个 `internal/*` 包 `-race`；不跑非 review 矩阵、性能或全仓双覆盖 |
+| **常规 `release`** | 普通 Wave 收尾、普通候选验收 | **单阶段参考目标 `≤ 250s`**（独立计单阶段耗时，**绝不冒充原 `500s` 连续全量口径提速**） | 单次预构建 4 平台静态包（`-dist.write-bundle="$BUNDLE_DIR"` + `MDF_DIST_PREBUILT_DIR` / `MDF_DIST_WANT_REVISION` 防伪复用）、macOS/Linux `boot.sh` 冷启动（Windows 经 WSL 2 Linux 用户态复用）、`MDF_TEST_TIER=release` 全仓功能/三端/迁移/发版（含 `TestReleaseWorkflowContract`）/`#103` 全量回归、全仓 `MDF_TEST_TIER=release CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...`、独立 Line/Branch 双覆盖（持续优化目标各 `≥ 95%`）**+ §2.3 的 3 项无插桩哨兵** |
+| **独立 `perf` / 完整 `full`** | 广域底座改动、重大版本候选、维护者显式要求、活跃周首次合适候选 | • **独立 `perf`**：单阶段独立计时，不冒充连续全量<br>• **完整 `full`**：**原硬上限 `500s`**（单外层秒表连续计全量；`wall_verdict` 与 `test_exit` 严格独立，超 `500s` 仍判未达标，严禁仅凭 `exit=0` 判通过） | • **独立 `perf`**：独占空闲窗口串行无插桩跑全量 6 项仓内 `MDF_PERF_10K=1` 用例（及仓外验收套件扩展采样项），保留全部原样本与断言<br>• **完整 `full`**：连续执行 `release` 主流程（跳过 3 项哨兵，零重复）+ 完整无插桩 `perf`（覆盖率持续优化目标同常规 `release`） |
 
-- 覆盖率是**持续优化目标**：未达标须如实记录缺口与改进计划，严禁凑数、删除测试或引入无用生产抽象。
-- 整套外部 wall time 硬上限仅适用于 `smoke`（`120s`）与 `release`（`500s`）；超出硬上限必须重构测试设计，禁止删减行为覆盖、放松断言或抬高上限。
+- **覆盖率、原硬限与耗时隔离**：覆盖率是持续优化目标，未达标如实记录缺口与改进计划；整套外部 wall time 原硬上限仅适用于 `smoke`（`120s`）与完整连续 `full`（`500s`），超限必须重构测试设计，严禁删减覆盖、放松断言、抬高硬限或仅凭 `exit=0` 判达标。常规 `release` 与独立 `perf` 的单阶段耗时与连续 `full` 物理隔离，禁止将分开跑的单阶段耗时或未经实测的分段相加估算冒充单秒表连续 `full` 总耗时。
+- **同次 `full` 去重与追加 `perf` 取舍**：计划跑全量时直接执行一次完整 `full`（跳过常规 `release` 的 3 项哨兵，零重复采样、零状态机或回执锁）。若同提交（干净同 `HEAD`）已完成通过的常规 `release` 后需追加完整 `perf`，仅复用已严格核验的 4 平台预构建包与 `tier-release` 行为结果（免重跑常规主流程），无插桩采样段仍须整批连续独占实跑全部采样项、不拼凑局部哨兵旧日志；若常规 `release` 已失败，严禁作通过前置或覆写原失败记录。
+
+### 2.3 仓内无插桩性能命令与常规 `release` 哨兵边界
+
+仓内仅包含以下 6 项 `MDF_PERF_10K=1` Go 无插桩性能测试；外层单秒表分模式驱动及额外扩展采样项（`status`、`pr --dry-run` 收口预检、升级 `small/large`、多路径 `paths:` 投影）均**位于仓外验收套件，不在仓内**。
+
+```bash
+# 须在独占空闲窗口串行无插桩执行（禁附带 -race 或 -cover*；可选设 MDF_PERF_BIN 复用预构建静态二进制）
+CGO_ENABLED=0 MDF_PERF_10K=1 go test -count=1 -timeout=300s -v -run '^<TestName>$' ./<pkg>
+```
+
+| 仓内包路径与测试函数名 | 所属档位 | 真实硬断言与 `MDF_PERF_BIN` 消费 | 覆盖边界与局限 |
+| --- | :---: | --- | --- |
+| `./internal/release`<br>`TestPerfRenderReleaseNotes` | 哨兵 1 | `n=20`，仅硬断言 `avg <= 10ms`（`p95 < 2ms` 仅日志观测）；**不消费 `MDF_PERF_BIN`** | 纯内存模板渲染，无磁盘/Git/子进程，仅防渲染灾难性退化 |
+| `./internal/factindex`<br>`TestPerfBuild10k360DocsInMemoryUnder10ms` | 哨兵 2 | `n=50`，双平台硬断言 `p95 < 10ms`；**不消费 `MDF_PERF_BIN`** | 仅测纯内存 `memReader`；**磁盘 `HotIdx`（`FSBlobReader < 10ms`）位于 `./internal/check`，不在本哨兵** |
+| `./internal/review`<br>`TestPerf10kHotCRPackP95` | 哨兵 3 | `2×100` 样本，**唯一消费 `MDF_PERF_BIN`（未传时自建静态二进制）与真实 10k 热仓的哨兵**；硬断言 `100 vs 10k` `git=6`、`#103` 零写入及两项脏仓 `cr` 双平台 `p95 < 50ms` | 仅测脏仓 `cr`；不测干净仓 `cr`、`racy > 0` 或 `config.yaml` 变更；macOS 贴 `50ms` 线较敏感 |
+| `./internal/check`<br>`TestPerf10k360DocsCheckAndStatusP95` | 定向 / `perf` / `full` | 消费 `MDF_PERF_BIN`；双平台硬断言磁盘 `HotIdx`（`FSBlobReader < 10ms`），Linux 硬断言 8 项 CLI 预算（`30ms`/`50ms`），macOS 如实输出 `PASS`/`UNMET` | 常规 `release` 未覆盖；含干净/脏仓 `status`/`check`/`--full`/`validate` |
+| `./internal/fact`<br>`TestPerf10k360DocsFactAuditP95` | 定向 / `perf` / `full` | 消费 `MDF_PERF_BIN`（私有临时仓，不共享 `MDF_PERF_10K_REPO`）；Linux 硬断言 `A1..B2Q` 11 项预算（`20ms`/`50ms`），macOS 如实输出 `PASS`/`UNMET` | 常规 `release` 未覆盖；覆盖 10k/360 文档 `fa` 审计热路径 |
+| `./internal/gitprobe`<br>`TestPerf10kHotProbeP95` | 定向 / `perf` / `full` | 消费 `MDF_PERF_BIN`；硬断言 Git 调用计数（干净 `4` / 脏仓 `5`）与零写入，日志记录 `Probe < 15ms`、`CLI < 30ms` 的 `PASS`/`UNMET` | 常规 `release` 未覆盖；覆盖 10k 热仓两波探针与外部 `status` |
+
+- **常规 `release` 盲区披露**：3 项哨兵零缩样本、零改阈值，但**不覆盖**磁盘 `HotIdx`、`gitprobe` 10k 延迟、`check`/`--full`/`validate`、`fact`/`fa`，也不覆盖仓外验收套件的 `status`、`pr --dry-run` 收口预检、升级 `small/large` 与多路径 `paths:`，须由 §2.4 定向与 `full` 补齐。
+
+### 2.4 按影响范围自主选测与兜底规则
+
+Agent 按真实调用链自主选测（零守护/扫描器、零状态锁、零新增 cron、零模块数量门槛）：
+
+| 类别 | 改动范围 | 必选执行范围 |
+| --- | --- | --- |
+| **A. 文档与仓库规程** | • 硬隔离文档：`docs/**`、`CHANGELOG.md`、`changes/**`、通用 `AGENTS.md`<br>• 根未认领维护文件：`PROJECT.md`、`scripts/smoke.sh`、`.github/workflows/ci.yml`（`.github/workflows/release.yml` 属 `dist` `extra_inputs`） | • 硬隔离文档：`mdf check`（`mdf verify` `0ms` 空集），零 `perf`<br>• 根未认领文件：`mdf check` + `sh scripts/smoke.sh all` + 自举 `mdf verify`（`ConservativeAll`），零 `perf` |
+| **B. 非热路径垂直业务** | `internal/forge/{github,gitlab,feishu}` 远端 API、`internal/workitem` 流转、`internal/pr` **纯远端 API/轮询/合入校验（不含本地 `cmd/mdf/cmd_pr.go`、`cmd/mdf/provider.go` 预检）**、`internal/importv3` 迁移 | 日常/PR：`quick` + `smoke`；候选验收：常规 `release` |
+| **C. 局部性能敏感路径与采样资产** | • `cmd/mdf/cmd_cr.go`、`internal/review/{diff,review,snapshot}.go` → 仓内 `TestPerf10kHotCRPackP95`（触及干净仓 `cr` 分支时并跑仓外收口与多路径扩展项）<br>• `internal/factindex`、`internal/check`、磁盘 `FSBlobReader` → 仓内 `TestPerfBuild10k360DocsInMemoryUnder10ms` + `TestPerf10k360DocsCheckAndStatusP95`<br>• `internal/fact` / `fa` → 仓内 `TestPerf10k360DocsFactAuditP95`（涉多路径时并跑仓外多路径扩展项）<br>• `internal/release` 渲染 → 仓内 `TestPerfRenderReleaseNotes`<br>• `cmd/mdf/cmd_pr.go`、`cmd/mdf/provider.go`（`pr --dry-run` 本地预检）→ 仓外验收套件收口/`pr` 扩展项<br>• `internal/dist` 薄入口/Pin 或升级隔离路径 → 仓外验收套件升级 `small/large` 扩展项（涉 `check` 加跑 `TestPerf10k360DocsCheckAndStatusP95`）<br>• `internal/config`、`internal/scope` 的 `paths:` 投影 → 仓外验收套件多路径扩展项<br>• `internal/route` `ModeStatus`、`cmd/mdf/cmd_status.go` → 仓外验收套件 `status` 扩展项（改收口/`pr` 路由单跑收口/`pr` 扩展项，不混绑）<br>• 其他改变本地 Git 调用数、探针封装或缓存命中的路径 → 对应命令无插桩采样项<br>• `*_perf_test.go`（或仓外采样/统计/审计脚本）→ 实跑受影响采样项与下游审计（改公共采样/统计/审计基础脚本跑完整 `perf`），核验无 `no tests to run` / `(cached)` / 非预期 `SKIP` 且断言保真 | 日常/PR 在 `smoke` 外，于独占空闲窗口无插桩串行加跑对应项（`-count=1`，禁并跑）；候选验收跑常规 `release` 并补齐未覆盖的敏感定向项（必要时直接升 `full`） |
+| **D. 广域底座 / 重大版 / 显式 / 活跃周基准** | • 广域底座：`internal/gitprobe` 两波探针（如 `probe.go`）、`cmd/mdf` 全局启动、`go.mod` 工具链升级<br>• 重大版本候选、维护者显式要求全量<br>• 活跃周首次合适候选：有业务代码合入的 ISO 周首个合适候选（以当周已有完整 `full` 或常规 `release` + 完整 `perf` 报告/PR 记录为唯一去重锚点；已有则免跑，空周不跑） | 直接执行一次完整 `full` |
+
+- **保守兜底**：Step/PR 期无法排除局部热路径影响时，在 `smoke` 外独占加跑改动包 `TestPerf*`（无直接对应则跑 3 项哨兵）；候选验收期触及 `Layer 0/1` 共享底座且无法排除热路径影响时，直接执行完整 `full`。
 
 ## 3. Line 与 Branch 覆盖率独立实测规程
 

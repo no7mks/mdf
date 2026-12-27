@@ -572,6 +572,7 @@ func mustReadFile(t *testing.T, path string) string {
 }
 
 func TestParseInitUpgradeAndDistInternalValidation(t *testing.T) {
+	t.Parallel()
 	// Valid =value flag forms for init & upgrade.
 	initArgs, err := parseInitArgs([]string{
 		"--plan", "--version=v4.0.0", "--checksums-sha256=" + strings.Repeat("a", 64),

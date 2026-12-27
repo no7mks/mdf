@@ -29,11 +29,39 @@ var (
 	sharedV41VariantErr  error
 )
 
-// getSharedHostMDFBin builds the current repo's cmd/mdf binary once per test process
-// with -trimpath -buildvcs=true (in a clean temp git copy so vcs.revision is always valid
-// even if the developer's working tree is dirty).
+// resolvePrebuiltHostMDFBin verifies a prebuilt 4-platform release bundle against wantRev
+// and returns the read-only host binary asset path without falling back to local compilation.
+func resolvePrebuiltHostMDFBin(ctx context.Context, prebuiltDir, wantRev string, host Target) (string, error) {
+	if err := host.Validate(); err != nil {
+		return "", err
+	}
+	if _, err := VerifyPrebuiltBundle(ctx, prebuiltDir, VerifyBundleOptions{
+		WantRevision:   wantRev,
+		WantPkgPath:    DefaultMainPkgPath,
+		WantModulePath: DefaultModulePath,
+		SelfCheck:      false,
+	}); err != nil {
+		return "", err
+	}
+	return filepath.Join(prebuiltDir, host.AssetName()), nil
+}
+
+// getSharedHostMDFBin reuses the verified prebuilt host binary when MDF_DIST_PREBUILT_DIR is set
+// (failing fast without silent fallback on any verification error), or otherwise builds the
+// current repo's cmd/mdf binary once per test process with -trimpath -buildvcs=true.
 func getSharedHostMDFBin(t *testing.T) string {
 	t.Helper()
+	if prebuiltDir, ok := lookupPrebuiltDir(t); ok {
+		repoRoot := findRepoRoot(t)
+		wantRev := resolveWantRevision(t, repoRoot)
+		sharedHostMDFOnce.Do(func() {
+			sharedHostMDFBin, sharedHostMDFErr = resolvePrebuiltHostMDFBin(context.Background(), prebuiltDir, wantRev, HostTarget())
+		})
+		if sharedHostMDFErr != nil {
+			t.Fatalf("verify prebuilt host mdf binary (%q): %v", prebuiltDir, sharedHostMDFErr)
+		}
+		return sharedHostMDFBin
+	}
 	sharedHostMDFOnce.Do(func() {
 		sharedHostMDFBin, sharedHostMDFErr = buildMDFBinaryFromRepoCopy("")
 	})
@@ -265,6 +293,11 @@ func startMockReleaseServer(t *testing.T, hostBinPath string) *mockReleaseServer
 	if err != nil {
 		t.Fatal(err)
 	}
+	return startMockReleaseServerFromBytes(t, hostBytes, hostBinPath)
+}
+
+func startMockReleaseServerFromBytes(t *testing.T, hostBytes []byte, label string) *mockReleaseServer {
+	t.Helper()
 	hostTarget := HostTarget()
 	assets := make(map[string][]byte, 4)
 	sums := make(map[string]string, 4)
@@ -274,7 +307,7 @@ func startMockReleaseServer(t *testing.T, hostBinPath string) *mockReleaseServer
 			assets[name] = hostBytes
 			sums[name] = SHA256Bytes(hostBytes)
 		} else {
-			synth := []byte("synth-non-host-" + name + "-" + hostBinPath)
+			synth := []byte("synth-non-host-" + name + "-" + label)
 			assets[name] = synth
 			sums[name] = SHA256Bytes(synth)
 		}
@@ -315,6 +348,36 @@ func startMockReleaseServer(t *testing.T, hostBinPath string) *mockReleaseServer
 	}))
 	t.Cleanup(m.server.Close)
 	return m
+}
+
+func TestResolvePrebuiltHostMDFBinRejectsWrongRevisionAndRecovers(t *testing.T) {
+	t.Parallel()
+	host := HostTarget()
+	if err := host.Validate(); err != nil {
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
+	}
+	bundleDir := t.TempDir()
+	makeSynthBundle(t, bundleDir, testRevA, nil)
+	before := testutil.SnapshotDir(t, bundleDir)
+
+	// Paired negative (#103): mismatched revision rejects with exact ErrBuildFailed and zero side effects.
+	gotPath, err := resolvePrebuiltHostMDFBin(context.Background(), bundleDir, testRevB, host)
+	testutil.AssertErrCode(t, err, ErrBuildFailed)
+	if gotPath != "" {
+		t.Fatalf("expected empty binary path on revision mismatch, got %q", gotPath)
+	}
+	testutil.AssertRepoUnchanged(t, bundleDir, before)
+
+	// Paired recovery: matching revision succeeds in place and returns the read-only host asset path.
+	gotPath, err = resolvePrebuiltHostMDFBin(context.Background(), bundleDir, testRevA, host)
+	if err != nil {
+		t.Fatalf("resolvePrebuiltHostMDFBin recovery failed: %v", err)
+	}
+	wantPath := filepath.Join(bundleDir, host.AssetName())
+	if gotPath != wantPath {
+		t.Fatalf("resolvePrebuiltHostMDFBin = %q, want %q", gotPath, wantPath)
+	}
+	testutil.AssertRepoUnchanged(t, bundleDir, before)
 }
 
 func TestEmbedRenderConfigPinAndGitignore(t *testing.T) {
@@ -395,13 +458,21 @@ func TestEmbedRenderConfigPinAndGitignore(t *testing.T) {
 }
 
 func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bin40 := getSharedHostMDFBin(t)
-	srv40 := startMockReleaseServer(t, bin40)
+	bin40Bytes, err := os.ReadFile(bin40)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bin41 := getSharedV41VariantBin(t)
-	srv41 := startMockReleaseServer(t, bin41)
+	bin41Bytes, err := os.ReadFile(bin41)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("unpinned conflicts and idempotent apply", func(t *testing.T) {
+		t.Parallel()
 		repo := testutil.InitTempGitRepo(t)
 		before := testutil.SnapshotDir(t, repo)
 
@@ -467,6 +538,9 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 	})
 
 	t.Run("pinned plan, negative confirmation/tamper, apply, noop, conflict, force", func(t *testing.T) {
+		t.Parallel()
+		srv40 := startMockReleaseServerFromBytes(t, bin40Bytes, bin40)
+		srv41 := startMockReleaseServerFromBytes(t, bin41Bytes, bin41)
 		repo := testutil.InitTempGitRepo(t)
 		cacheRoot := filepath.Join(t.TempDir(), "cache")
 		before := testutil.SnapshotDir(t, repo)
@@ -583,6 +657,7 @@ func TestInitPairedNegativeAndLifecycleN4B3(t *testing.T) {
 }
 
 func TestUpgradeRollbackHalfBrokenRecoveryAndPreserveCIN4B4(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	bin40 := getSharedHostMDFBin(t)
 	srv40 := startMockReleaseServer(t, bin40)

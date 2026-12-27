@@ -699,6 +699,7 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 	// 1) no_runnable_verify_commands -> ERR_VERIFY_FAILED (with .mdf/config.yaml guidance) -> --sudo skip
 	//    -> survives same input & isolated fragment -> invalidated by subsequent business edit -> in-place recovery!
 	t.Run("no_runnable_verify_commands_and_sudo_skip", func(t *testing.T) {
+		t.Parallel()
 		baseCfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\n"
 		noCmdCfg := baseCfg + "modules:\n  a:\n    path: pkg/a\n    docs:\n      - docs/system/a.md\n"
 		markerPath := filepath.Join(t.TempDir(), "verify-count.log")
@@ -822,6 +823,7 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 
 	// 2) StageCheck check_failed + StallTracker + --sudo skip -> StagePR awaiting_confirmation & --yolo submitted!
 	t.Run("StageCheck_failure_sudo_and_StagePR_confirmation_and_yolo_submit", func(t *testing.T) {
+		t.Parallel()
 		cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
 		_, repo, bare := initDeliveryRepoWithBare(t, cfg)
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
@@ -877,6 +879,7 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 
 	// 3) StageMerge awaiting_confirmation (non-yolo) vs --yolo merged (local mode) + verify failure + 3-round stall!
 	t.Run("StageMerge_confirmation_yolo_and_verify_stall_in_process", func(t *testing.T) {
+		t.Parallel()
 		cfg := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"sh -c 'grep -q OK pkg/a/a.go'\"\n    docs:\n      - docs/system/a.md\n"
 		_, repo, _ := initDeliveryRepoWithBare(t, cfg)
 		writeFileDel(t, repo, "pkg/a/a.go", "package a // OK\n")
@@ -917,6 +920,7 @@ func TestDeliverNB1InProcessOrchestrationCoverage(t *testing.T) {
 }
 
 func TestVerifyResultErrorFormatting(t *testing.T) {
+	t.Parallel()
 	// 1) verifyCacheDeniedError: empty -> nil; multiple denied -> sorted ERR_DELIVERY_BLOCKED.
 	if err := verifyCacheDeniedError(verify.Report{
 		Modules: []verify.ModuleReport{{Name: "a", Status: "passed", CacheGranted: true}},
@@ -1006,6 +1010,7 @@ func TestVerifyResultErrorFormatting(t *testing.T) {
 }
 
 func TestSummarizeVerifyFailure(t *testing.T) {
+	t.Parallel()
 	dummyErr := errcode.New(verify.ErrVerifyFailed, "one or more modules failed verification")
 
 	// 1) Parsed JUnit FailedTestCount drives failure_count (3 -> 2 -> 1) under same signature.
@@ -1049,30 +1054,41 @@ func TestDeliverVerifyResultStopRepeatAndFailureContext(t *testing.T) {
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 
-	tmp := t.TempDir()
-	cntFile := filepath.Join(tmp, "verify-cnt")
-	mutFlag := filepath.Join(tmp, "touch.mut")
-	scriptPath := filepath.Join(tmp, "run.sh")
-
-	countRuns := func() int {
-		b, err := os.ReadFile(cntFile)
-		if err != nil {
-			return 0
-		}
-		s := strings.TrimSpace(string(b))
-		if s == "" {
-			return 0
-		}
-		return len(strings.Split(s, "\n"))
+	type verifyDeliverFixture struct {
+		tmp         string
+		cntFile     string
+		mutFlag     string
+		scriptPath  string
+		repo        string
+		countRuns   func() int
+		writeScript func(body string)
 	}
-	writeScript := func(body string) {
+	newVerifyDeliverFixture := func(t *testing.T) verifyDeliverFixture {
 		t.Helper()
-		if err := os.WriteFile(scriptPath, []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
+		tmp := t.TempDir()
+		cntFile := filepath.Join(tmp, "verify-cnt")
+		mutFlag := filepath.Join(tmp, "touch.mut")
+		scriptPath := filepath.Join(tmp, "run.sh")
 
-	cfg := fmt.Sprintf(`trunk: v4
+		countRuns := func() int {
+			b, err := os.ReadFile(cntFile)
+			if err != nil {
+				return 0
+			}
+			s := strings.TrimSpace(string(b))
+			if s == "" {
+				return 0
+			}
+			return len(strings.Split(s, "\n"))
+		}
+		writeScript := func(body string) {
+			t.Helper()
+			if err := os.WriteFile(scriptPath, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		cfg := fmt.Sprintf(`trunk: v4
 merge_mode: local
 source_roots:
   - pkg
@@ -1085,15 +1101,28 @@ modules:
     docs:
       - docs/system/a.md
 `, filepath.ToSlash(scriptPath))
-	_, repo, _ := initDeliveryRepoWithBare(t, cfg)
-	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
-	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
-	runGitDel(t, repo, "add", ".")
-	runGitDel(t, repo, "commit", "-m", "base")
+		_, repo, _ := initDeliveryRepoWithBare(t, cfg)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "base")
+		return verifyDeliverFixture{
+			tmp:         tmp,
+			cntFile:     cntFile,
+			mutFlag:     mutFlag,
+			scriptPath:  scriptPath,
+			repo:        repo,
+			countRuns:   countRuns,
+			writeScript: writeScript,
+		}
+	}
 
 	// Item 15a: touch mtime-only during test_cmd -> deliver & next each run ONCE (not 8x), return ERR_DELIVERY_BLOCKED,
 	// write zero green cache; removing touch recovers in 1 run and next verify hits cache (0 runs).
 	t.Run("item15_touch_mtime_stops_at_1_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		fx := newVerifyDeliverFixture(t)
+		repo, cntFile, mutFlag, countRuns, writeScript := fx.repo, fx.cntFile, fx.mutFlag, fx.countRuns, fx.writeScript
 		runGitDel(t, repo, "checkout", "-B", "feat/item15-touch", "v4")
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 11 }\n")
 		runGitDel(t, repo, "add", "pkg/a/a.go")
@@ -1145,6 +1174,9 @@ modules:
 	// Item 15b: pure Chinese branch ("中文") -> deliver runs ONCE, returns ERR_DELIVERY_BLOCKED (no_delivery_slug),
 	// writes zero delivery files, recovers on slug-bearing branch.
 	t.Run("item15_unicode_branch_stops_at_1_and_recovers", func(t *testing.T) {
+		t.Parallel()
+		fx := newVerifyDeliverFixture(t)
+		repo, cntFile, countRuns, writeScript := fx.repo, fx.cntFile, fx.countRuns, fx.writeScript
 		runGitDel(t, repo, "checkout", "-B", "中文", "v4")
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 12 }\n")
 		runGitDel(t, repo, "add", "pkg/a/a.go")
@@ -1183,6 +1215,9 @@ modules:
 	// Item 15c: dirty local submodule -> deliver runs ONCE, returns ERR_DELIVERY_BLOCKED (dirty_submodule_input),
 	// cleans up & recovers to 1 run -> cached 0 runs. Also verify normal empty scope stays 0 runs.
 	t.Run("item15_dirty_submodule_and_empty_scope", func(t *testing.T) {
+		t.Parallel()
+		fx := newVerifyDeliverFixture(t)
+		tmp, repo, cntFile, countRuns, writeScript := fx.tmp, fx.repo, fx.cntFile, fx.countRuns, fx.writeScript
 		subSrc := filepath.Join(tmp, "subremote")
 		if err := os.MkdirAll(subSrc, 0o755); err != nil {
 			t.Fatal(err)
@@ -1242,6 +1277,9 @@ modules:
 
 	// Item 16: exit 7 + plain non-sensitive sentinel output on next / deliver / verify, plus paired recovery, cache hit & base-change re-verify.
 	t.Run("item16_verify_failure_context_and_recovery", func(t *testing.T) {
+		t.Parallel()
+		fx := newVerifyDeliverFixture(t)
+		repo, cntFile, scriptPath, countRuns, writeScript := fx.repo, fx.cntFile, fx.scriptPath, fx.countRuns, fx.writeScript
 		runGitDel(t, repo, "checkout", "-B", "feat/item16", "v4")
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 16 }\n")
 		runGitDel(t, repo, "add", "pkg/a/a.go")
@@ -1378,6 +1416,9 @@ exit 7
 	// while preserving 15/16 structured errors & stdout contracts, true 3-round stall on identical/non-JUnit failures,
 	// and in-place recovery with warm cache hits.
 	t.Run("item17_junit_narrowing_progress_and_stall_controls", func(t *testing.T) {
+		t.Parallel()
+		fx := newVerifyDeliverFixture(t)
+		repo, cntFile, scriptPath, countRuns, writeScript := fx.repo, fx.cntFile, fx.scriptPath, fx.countRuns, fx.writeScript
 		junitBody := func(n int) string {
 			var b strings.Builder
 			fmt.Fprintf(&b, `<testsuite tests="%d" failures="%d">`, n, n)

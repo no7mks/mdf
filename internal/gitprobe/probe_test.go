@@ -1860,3 +1860,53 @@ func TestGitLoadCommitTreeSubtreeAndReadBlobsBatch(t *testing.T) {
 	}}, repo, []string{eA.OID})
 	testutil.AssertErrCode(t, err, errcode.ErrInternal)
 }
+
+func TestProbeOnBeforeWave2HashSnapshot(t *testing.T) {
+	t.Parallel()
+	dir := testutil.InitTempGitRepo(t)
+	mustGit(t, dir, "branch", "-M", "v4")
+	writeFile(t, filepath.Join(dir, "keep.go"), []byte("package p\nfunc Keep() int { return 1 }\n"), 0o644)
+	writeFile(t, filepath.Join(dir, "dirty.go"), []byte("package p\nfunc Dirty() int { return 1 }\n"), 0o644)
+	mustGit(t, dir, "add", ".")
+	mustGit(t, dir, "commit", "-m", "base")
+
+	mustGit(t, dir, "checkout", "-b", "feat/wave1-cb")
+	writeFile(t, filepath.Join(dir, "keep.go"), []byte("package p\nfunc Keep() int { return 2 }\n"), 0o644)
+	mustGit(t, dir, "add", "keep.go")
+	mustGit(t, dir, "commit", "-m", "feat: update keep")
+	writeFile(t, filepath.Join(dir, "dirty.go"), []byte("package p\nfunc Dirty() int { return 9 }\n"), 0o644)
+	writeFile(t, filepath.Join(dir, "untracked.go"), []byte("package p\nfunc Untracked() int { return 3 }\n"), 0o644)
+
+	repo, err := DiscoverRepo(dir)
+	if err != nil {
+		t.Fatalf("DiscoverRepo failed: %v", err)
+	}
+
+	var got Wave1Snapshot
+	calls := 0
+	_, err = Probe(repo, Options{
+		TargetRef: "v4",
+		OnBeforeWave2Hash: func(snap Wave1Snapshot) {
+			calls++
+			got = snap
+		},
+	})
+	if err != nil {
+		t.Fatalf("Probe failed: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("OnBeforeWave2Hash calls = %d, want 1", calls)
+	}
+	if got.BaseState != BaseResolved || got.Branch != "feat/wave1-cb" || got.NeedMultiBase || got.AmbiguousEmptyDeletes {
+		t.Fatalf("unexpected Wave1Snapshot metadata: %+v", got)
+	}
+	if _, ok := got.StatusPaths["dirty.go"]; !ok {
+		t.Fatalf("expected dirty.go in StatusPaths, got %v", got.StatusPaths)
+	}
+	if _, ok := got.StatusPaths["untracked.go"]; !ok {
+		t.Fatalf("expected untracked.go in StatusPaths, got %v", got.StatusPaths)
+	}
+	if len(got.DiffRecords) != 1 || got.DiffRecords[0].Path != "keep.go" || got.DiffRecords[0].BaseOID == "" || got.DiffRecords[0].HeadOID == "" {
+		t.Fatalf("unexpected DiffRecords: %+v", got.DiffRecords)
+	}
+}
