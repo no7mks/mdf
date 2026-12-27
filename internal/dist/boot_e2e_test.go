@@ -643,7 +643,8 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 		return runSubprocess(t, dir, extraEnv, psBin, fullArgs...)
 	}
 
-	t.Run("cold start, Level1/2 verify, Directory::Move contention, collision/obstruction, hot cache, spaces/quotes/CRLF", func(t *testing.T) {
+	// Scenarios: cold start, Level1/2 verify, Directory::Move contention, collision/obstruction, hot cache, spaces/quotes/CRLF.
+	t.Run("matrix", func(t *testing.T) {
 		parent := t.TempDir()
 		repo := filepath.Join(parent, "ps repo 'with spaces'")
 		if err := os.MkdirAll(repo, 0o755); err != nil {
@@ -915,7 +916,8 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 		}
 	})
 
-	t.Run("shim delegation, duplicate case-variant anchor rejection, and source track", func(t *testing.T) {
+	// Scenarios: shim delegation, duplicate case-variant anchor rejection, and source track.
+	t.Run("tracks", func(t *testing.T) {
 		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.1.0", srv41.checksumsSHA, srv41.server.URL, initCache)
