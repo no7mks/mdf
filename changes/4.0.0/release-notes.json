@@ -1,9 +1,9 @@
 {
   "project": "Mars Development Flow (MDF)",
   "audience": "使用 MDF 管理 Git 研发与文档交付的团队成员、仓库维护者与宿主 Agent 使用者",
-  "title": "MDF v4.0.0 候选版本说明（Go Core）",
-  "subtitle": "纯 Go 单静态核心重写候选说明（Release Candidate，尚未正式发布），共 18 条净变更",
-  "summary": "MDF v4.0.0 候选版本以纯 Go 标准库单静态二进制重写交付内核，覆盖工作项与 RFC 盲审、Worktree 开发、确定性 check、增量 verify/cr/fa、统一交付路由与冻结切点发布、GitHub/GitLab/飞书多平台适配、完善的安装与显式升级指引、一次性显式 v3 迁移入口，以及仅面向 MDF 自身仓库的三档测试分层。本页面面向候选版本复核与 QA 验收，当前尚未打正式 tag 或发布 GitHub Release。",
+  "title": "MDF v4.0.0 版本说明（Go Core）",
+  "subtitle": "纯 Go 单静态核心重写，共 19 条净变更",
+  "summary": "MDF v4.0.0 以纯 Go 标准库单静态二进制重写交付内核，覆盖工作项与 RFC 盲审、Worktree 开发、确定性 check、增量 verify/cr/fa、本地 Git 审查预热与 PR 预检并发优化、统一交付路由与冻结切点发布、GitHub/GitLab/飞书多平台适配、macOS/Linux 四平台与 Windows WSL 2 分发及显式升级指引、一次性显式 v3 迁移入口，以及仅面向 MDF 自身仓库的四档测试分层与按影响自主选测规程。",
   "groups": [
     {
       "id": "core-arch",
@@ -55,7 +55,7 @@
     },
     {
       "id": "quality-gates",
-      "label": "检查、验证、审查与事实对齐",
+      "label": "检查、验证、审查与性能分层",
       "cards": [
         {
           "title": "确定性静态检查与增量模块验证",
@@ -76,11 +76,20 @@
           "entries": ["Added#6", "Added#7"]
         },
         {
-          "title": "MDF 自身三档测试分层与单源 smoke 入口",
-          "analogy": "给 MDF 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 MDF 的业务仓。",
-          "before": "日常开发、CI 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。",
-          "after": "仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选单次预构建 4 平台静态包、macOS/Linux boot.sh 薄入口冷启动——Windows 通过 WSL 2 复用 Linux 用户态，真实 WSL 2 环境与全量性能/双覆盖留待独立验收实测——全仓功能/多平台适配/迁移/发版回归、全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。",
-          "tip": "该三档分层仅作用于 MDF 自身仓库研发与 CI，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。",
+          "title": "本地 Git 审查预热、PR 预检并发与测试快照优化",
+          "analogy": "在探针盘点文件时顺手把读取工具先热好机，并把互不依赖的远程客户端解析与回流校验并行处理，不新增常驻缓存也不改变契约。",
+          "before": "热仓 cr 需待两波探针全部结束再串行启动 cat-file --batch；pr 本地预检串行解析 PR/WorkItem 客户端与维护线回流校验；大目录测试快照串行哈希。",
+          "after": "在 gitprobe Wave 2 阶段按条件预启动 PrewarmedBatchReader 并预加载只读审查状态；pr 将回流检查拆分为元数据与 Git 检查并与单请求 resolveDeliveryClients 并发执行；测试辅助快照在大目录启用有界并发 SHA-256 并补充 #103 负例测试。",
+          "tip": "该优化全部处于单次命令请求内，零跨请求缓存、零额外 Git 子进程，且保持原有错误码优先级与零副作用语义不变。",
+          "hot": true,
+          "entries": ["Changed#4"]
+        },
+        {
+          "title": "MDF 自身四档测试分层、哨兵边界与按影响自主选测",
+          "analogy": "给 MDF 自身研发划分日常快车道、常规检查站与独立性能全检线，按改动真实影响范围选测，且不打扰接入 MDF 的目标业务仓。",
+          "before": "日常开发、CI 与重型验收混用全量套件与性能用例，单阶段常规校验与完整性能采样的边界和盲区不够清晰。",
+          "after": "仅针对 MDF 自身仓库确立 quick（按改动定向自测）、唯一 smoke（scripts/smoke.sh 单源入口，本地日常与 CI jobs.test 共用，自动隔离环境变量并对零命中报错）、常规 release（4 平台单次预构建、macOS/Linux boot.sh 冷启动——Windows 经 WSL 2 复用 Linux 用户态——全仓回归、全仓 -race、独立双覆盖与 3 项无插桩哨兵并明示盲区）及独立 perf / 完整 full（独占串行无插桩覆盖全部 6 项仓内 MDF_PERF_10K=1 用例及扩展采样，完整 full 跳过哨兵零重复且外层耗时判定与退出码严格独立），配套按调用链影响范围自主选测规程。",
+          "tip": "该四档分层与按影响选测规程仅作用于 MDF 自身仓库研发与 CI，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 原生行为。",
           "hot": false,
           "entries": ["Added#13"]
         }
@@ -103,13 +112,13 @@
     },
     {
       "id": "dist-migration",
-      "label": "分发锁定、安全边界与旧版 v3 迁移",
+      "label": "四平台分发、安全边界与旧版 v3 迁移",
       "cards": [
         {
-          "title": "跨平台对称 Pin、先验后行与显式升级规程",
+          "title": "四平台与 WSL 2 对称 Pin、先验后行与显式升级规程",
           "analogy": "给仓库门口配双钥匙验真锁，换锁前也要先核对独立钥匙清单并单跳看清说明，任何一处对不上都原样保旧。",
           "before": "不同成员与机器容易混用漂移版本的本地脚本，缺少统一的跨平台冷启动校验、首次先验后行规范与单目标升级回滚机制。",
-          "after": "覆盖 macOS 与 Linux（amd64/arm64）4 平台静态包与 3 文件受管薄入口（SKILL.md、agents/openai.yaml、boot.sh），Windows 通过 WSL 2 复用 Linux 版二进制（不支持原生 Windows），完整内嵌 5 章节 SKILL.md 契约；首次获取须先验摘要再运行，--plan 同源摘要不自证独立信任；$mdf upgrade 先锁定单一目标版本并单跳只读核对指引后再升级，默认保留 mdf-ci.yml，失配绝不回退 PATH 未知版本，异常回滚保旧且半边损坏可原位恢复。",
+          "after": "覆盖 macOS 与 Linux（amd64/arm64）4 平台静态包与 3 文件受管薄入口（SKILL.md、agents/openai.yaml、boot.sh），Windows 通过 WSL 2 复用 Linux 版二进制、Linux Git 与 POSIX 环境（不支持原生 Windows），完整内嵌 5 章节 SKILL.md 契约；首次获取须先验摘要再运行，--plan 同源摘要不自证独立信任；$mdf upgrade 先锁定单一目标版本并单跳只读核对指引后再升级，默认保留 mdf-ci.yml，失配绝不回退 PATH 未知版本，异常回滚保旧且半边损坏可原位恢复。",
           "tip": "日常在已接入仓库直接使用 $mdf 仅运行本仓锁定版本、零远端轮询；升级时若未知目标版本请显式指定，绝不猜测分支或执行未核验远端脚本。",
           "hot": true,
           "entries": ["Added#11", "Security#1"]
@@ -128,30 +137,26 @@
   ],
   "prerequisites": [
     {
-      "label": "候选状态提示（尚未正式发布）",
-      "detail": "当前内容对应 v4.0.0 发布候选（Release Candidate），尚未创建正式 SemVer tag 或发布 GitHub Release；在正式发布前演练薄入口拉取时，需显式通过 --release-base-url 或 MDF_RELEASE_BASE_URL 指定受控候选产物地址。"
+      "label": "运行环境、四平台与 Windows WSL 2 前置条件",
+      "detail": "支持原生 macOS、Linux（amd64/arm64）及 Windows WSL 2 Linux 用户态（不支持原生 Windows，WSL 2 直接复用 Linux 版二进制、Linux Git 与 POSIX boot.sh），需具备本地 POSIX shell 与 git 环境；无薄入口首次获取 mdf 二进制时须先核验 checksums.txt 与平台二进制 SHA-256（源码轨须检出锁定 40 位 SHA 本地 CGO_ENABLED=0 构建）后再运行；使用 GitHub 或 GitLab 在线 PR/MR 与工作项同步需对应 gh 或 glab 客户端；使用飞书在线工作项同步需自备符合协议的外部非 Agent 连接器。"
     },
     {
-      "label": "运行、首次获取与平台前置条件",
-      "detail": "支持原生 macOS、Linux（amd64/arm64）及 Windows WSL 2 Linux 用户态（不支持原生 Windows），需具备本地 POSIX shell 与 git 环境；无薄入口首次获取 mdf 二进制时须先核验 checksums.txt 与平台二进制 SHA-256（源码轨须检出锁定 40 位 SHA 本地 CGO_ENABLED=0 构建）后再运行；使用 GitHub 或 GitLab 在线 PR/MR 与工作项同步需对应 gh 或 glab 客户端；使用飞书在线工作项同步需自备符合协议的外部非 Agent 连接器。"
-    },
-    {
-      "label": "旧版 v3 仓库迁移前置条件",
-      "detail": "目标仓须包含 schema_version: 3 的 .mdf/manifest.yaml 且工作树干净；未改旧版 v3 客户端不会自动拉取新规或跨代升级，请先获取已核验的 v4 mdf 二进制运行只读 mdf init --from-v3 审阅预览，再显式附带 --apply 及锁定/非锁定参数执行迁移。"
+      "label": "旧版 v3 仓库迁移与升级前置条件",
+      "detail": "旧版迁移目标仓须包含 schema_version: 3 的 .mdf/manifest.yaml 且工作树干净；未改旧版 v3 客户端不会自动拉取新规或跨代升级，请先获取已核验的 v4 mdf 二进制运行只读 mdf init --from-v3 审阅预览，再显式附带 --apply 及锁定或非锁定参数执行迁移；已接入 v4 的仓库执行 $mdf upgrade 时须锁定单一目标版本并核对独立可信摘要或获维护者确认后再写入。"
     }
   ],
   "excluded": [
     {
-      "title": "正式发版、打标与主线合入",
-      "reason": "本轮仅停留在 v4.0.0 候选归档与本地验证阶段，不创建或推送正式 tag、不发布 GitHub Release，也不向主线发起合入。"
+      "title": "原生 Windows PowerShell 与 .exe 运行时",
+      "reason": "分发与受管薄入口收敛为 macOS/Linux 四平台与 3 文件 POSIX 入口（SKILL.md、agents/openai.yaml、boot.sh）；Windows 用户统一通过 WSL 2 Linux 用户态使用，不再维护原生 Windows 二进制或 boot.ps1。"
     },
     {
       "title": "旧版 v3 运行期兼容与自动跨代升级",
       "reason": "日常 v4 命令零旧版 v3 兼容分支，未改旧版 v3 客户端与已获新指令的 v3 仓均不承诺无干预自动跨代升级；历史文档断链、旧归档格式、非受管脚本、removed 测试链接与历史无关 check 问题需按迁移报告人工处理。"
     },
     {
-      "title": "目标业务仓测试分层与跨平台重型验收结论",
-      "reason": "quick / smoke / release 三档测试分层仅适用于 MDF 自身仓库研发与 CI，不改变目标业务仓行为；跨平台全量 release 测试、双覆盖率、6 项无插桩性能采样、macOS/Linux 冷启动及真实 WSL 2 环境均留待独立验收阶段实测，不在本候选归档中提前承诺结果。"
+      "title": "目标业务仓测试语义变更",
+      "reason": "quick / smoke / release / perf 与 full 四档测试分层、3 项哨兵及按影响自主选测规程仅适用于 MDF 自身仓库研发与验证，不改变目标业务仓的 mdf verify 增量语义或裸 go test 原生执行行为。"
     },
     {
       "title": "内置 Agent 调度与飞书内置连接器",
@@ -162,20 +167,20 @@
     {
       "title": "核心命令与只读状态探针核验",
       "priority": "P0",
-      "steps": "在干净的候选工作树运行候选构建的 mdf help、mdf status 与 mdf check --full。",
+      "steps": "在干净的发版工作树运行对应静态构建的 mdf help、mdf status 与 mdf check --full。",
       "expect": "命令均返回退出码 0，status 准确识别 release 流程与待检状态，check --full 输出 0 findings。"
     },
     {
       "title": "全量模块验证与归档幂等核验",
       "priority": "P0",
-      "steps": "在干净的候选归档提交上依次运行 mdf verify --full --candidate head、mdf consolidate --release --check 与 mdf release-notes --version 4.0.0 --check。",
+      "steps": "在干净的归档提交上依次运行 mdf verify --full --no-cache --candidate head、mdf consolidate --release --check 与 mdf release-notes --version 4.0.0 --check。",
       "expect": "全仓声明模块全部通过，consolidate --check 返回 valid 且 noop=true，离线 HTML 校验零报错。"
     },
     {
       "title": "归档范围与 CR/FA 只读核查包核验",
       "priority": "P0",
-      "steps": "检查尾提交及切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。",
-      "expect": "尾提交及相对切点净差异仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；若涉及非隔离代码或测试改动则 cr 按实际非空范围交由独立复审后核录、严禁自签，cr/fa 空集直通且均不签账。"
+      "steps": "检查尾提交及切点至归档提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。",
+      "expect": "尾提交及相对切点净差异仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；若涉及非隔离代码或测试改动则 cr 按实际非空范围交由独立复审后核录、严禁自签，纯归档范围 cr/fa 空集直通且不签账。"
     },
     {
       "title": "旧版 v3 客户端边界与一次性迁移核验",
@@ -184,16 +189,16 @@
       "expect": "预览阶段工作树与 .git 零变动；--apply 正确移除 mdf_entry.py 并保留其余原件与历史 tag，二次同参重跑返回 noop=true 无重复建单，既有无关问题如实披露。"
     },
     {
-      "title": "对称 Pin 薄入口、先验后行与异常拦截核验",
+      "title": "四平台与 WSL 2 对称 Pin 薄入口、先验后行与异常拦截核验",
       "priority": "P1",
-      "steps": "面向受控候选产物目录分别演练空缓存冷启动、断连热缓存复用、upgrade --plan 摘要核对，以及篡改校验清单或半边锚点后的报错与原位恢复。",
+      "steps": "面向校验目录分别演练空缓存冷启动、断连热缓存复用、upgrade --plan 摘要核对，以及篡改校验清单或半边锚点后的报错与原位恢复。",
       "expect": "合法路径顺利激活，断连复用热缓存零拉取，篡改路径返回精确错误码且零副作用、不回退 PATH 未知版本，恢复后原位通过。"
     },
     {
       "title": "离线 HTML 版本说明浏览器审阅",
       "priority": "P2",
       "steps": "在无外网环境下用浏览器直接打开 changes/4.0.0/release-notes-4.0.0.html，测试分类筛选、关键词搜索、展开技术原文抽屉与 4 态 QA 勾选导出。",
-      "expect": "页面零外部资源请求，18 条 CHANGELOG 原文逐字完整呈现，交互筛选、主题切换与 QA 进度导出工作正常。"
+      "expect": "页面零外部资源请求，19 条 CHANGELOG 原文逐字完整呈现，交互筛选、主题切换与 QA 进度导出工作正常。"
     }
   ],
   "glossary": [
@@ -214,8 +219,8 @@
       "definition": "发版从目标主干冻结切点创建独立分支，分别以净变更基线与提交枚举基线对账聚合变更记录，并自动排除完整撤回提交；维护线纯记录同步使用 consolidate --sync-tag。"
     },
     {
-      "term": "MDF 自身三档测试分层（quick / smoke / release）",
-      "definition": "仅作用于 MDF 自身仓库研发与 CI 的分层验证模型：quick 按改动定向执行，唯一 smoke 通过 scripts/smoke.sh 覆盖日常 review 范围，release 覆盖发版候选 4 平台预构建、macOS/Linux boot.sh 冷启动（Windows 通过 WSL 2 复用 Linux 用户态）、全仓回归与 -race、6 项无插桩性能测试与独立双覆盖。"
+      "term": "MDF 自身四档测试分层与按影响选测（quick / smoke / release / perf|full）",
+      "definition": "仅作用于 MDF 自身仓库研发与 CI 的分层验证模型：quick 按改动定向执行，唯一 smoke 通过 scripts/smoke.sh 覆盖日常 review 范围，常规 release 覆盖 4 平台预构建、macOS/Linux boot.sh 冷启动（Windows 经 WSL 2 复用 Linux 用户态）、全仓回归与 -race、独立双覆盖及 3 项无插桩哨兵，独立 perf 与完整 full 独占串行覆盖全部 6 项仓内 MDF_PERF_10K=1 用例及扩展采样，并按调用链影响范围自主选测。"
     },
     {
       "term": "工作区视图（W）与已提交视图（H）",

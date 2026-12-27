@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## [v4.0.0] - 2026-12-26
+## [v4.0.0] - 2026-12-27
 
 ### Added
 
@@ -14,17 +14,18 @@
 - 增量对抗代码审查（`cr` / `code-review`）：基于内容寻址 `code_digest` 隔离工作区与已提交视图，提供有界流式 diff 打包、模块拓扑均衡分组、静态契约边与 4 态 Finding（`open` / `resolved` / `deferred` / `disproved`）收敛门禁，并支持零写入只读旁路导出（`--read-only`）。
 - 双视图增量事实审阅、更新与日常变更片段（`fa` / `fu` / `consolidate`）：按双视图索引与四级有序契约归属识别删除面与严格 1 跳依赖传播，支持多页模块减噪及修订后局部闭合（`fu --close` 仅重检受影响 `check + fa`，不连带触发无关 `verify` 或 `cr`），并提供 `changes/unreleased/<slug>.md` 幂等落盘。
 - 单一只读交付路由与 PR/合并收口（`next` / `deliver` / `pr` / `merge` / `close-out`）：以统一只读路由串联交付全流程，支持 `--once`、`--until`、`--yolo`、单阶段 `--sudo` 显式跳过标记与同根因连续三轮无进展止损；支持零 Token `pr watch`、非强制推支、`local` `--no-ff` 与 `pr` 6 项身份核验合并，以及确证合入后零业务重跑的安全清理。
-- 冻结切点发布、离线 HTML 版本说明与维护线（`start release` / `consolidate --release` / `consolidate --sync-tag` / `release-notes` / `publish`）：支持基于真实 Git 拓扑与 SemVer（或显式 `--from-commit`）的双基线对账与完整撤回排除、内置零外链离线暖纸 HTML 版本说明与 4 态交互式 QA 清单渲染自检、固定候选提交打 annotated SemVer tag，以及 `support/<M.m>` 补丁维护线与 `consolidate --sync-tag` 纯记录同步。
+- 冻结切点发布、离线 HTML 版本说明与维护线（`start release` / `consolidate --release` / `consolidate --sync-tag` / `release-notes` / `publish`）：支持基于真实 Git 拓扑与 SemVer（或显式 `--from-commit`）的双基线对账与完整撤回排除、内置零外链离线暖纸 HTML 版本说明与 4 态交互式 QA 清单渲染自检、固定提交打 annotated SemVer tag，以及 `support/<M.m>` 补丁维护线与 `consolidate --sync-tag` 纯记录同步。
 - 多平台适配（GitHub / GitLab / 飞书）：支持 GitHub（`gh api`）、GitLab（`glab api`，兼容 `gitlab.com`、多级子组与自建域名，写操作仅增量维护受控标签）及飞书文档工作项（通过 `.mdf/config.yaml` 配置 `feishu_space_uri` 并接入用户自备外部非 Agent 连接器或离线缓存同步）。
-- 对称锁定薄入口、跨平台分发与初始化升级指引（`init` / `upgrade`）：提供 macOS / Linux（amd64 / arm64）4 平台静态构建与 `checksums.txt` 二级校验规范（不支持原生 Windows；Windows 通过 WSL 2 复用 Linux 版二进制与 POSIX 环境）、完整 5 章节编译期嵌入式 `SKILL.md` 契约、3 文件受管薄入口（`SKILL.md`、`agents/openai.yaml`、`boot.sh`）、可选 `.github/workflows/mdf-ci.yml` 模板，以及完善的首次接入与显式升级规程（日常零远端轮询；无薄入口首次获取须先核验 `checksums.txt` 与二进制摘要或源码轨锁定 40 位 SHA 构建后运行；`$mdf upgrade` 须先锁定单一目标版本、单跳只读读取目标版指引、核对 `upgrade --plan` 同源候选摘要与独立可信摘要或获用户确认后再写入，默认保留 `mdf-ci.yml`，异常自动回滚保旧，半边损坏可用已验 `mdf` 原位恢复）。
+- 对称锁定薄入口、四平台分发与初始化升级指引（`init` / `upgrade`）：提供 macOS / Linux（`amd64` / `arm64`）4 平台静态构建与 `checksums.txt` 二级校验规范（不支持原生 Windows；Windows 通过 WSL 2 复用 Linux 版二进制、Linux Git 与 POSIX `boot.sh`）、完整 5 章节编译期嵌入式 `SKILL.md` 契约、3 文件受管薄入口（`SKILL.md`、`agents/openai.yaml`、`boot.sh`）、可选 `.github/workflows/mdf-ci.yml` 模板，以及首次接入与显式升级规程（日常零远端轮询；无薄入口首次获取须先核验 `checksums.txt` 与二进制摘要或源码轨锁定 40 位 SHA 构建后运行；`$mdf upgrade` 须先锁定单一目标版本、单跳只读读取目标版指引、核对 `upgrade --plan` 同源候选摘要与独立可信摘要或获用户确认后再写入，默认保留 `mdf-ci.yml`，异常自动回滚保旧，半边损坏可用已验 `mdf` 原位恢复）。
 - 一次性旧版 v3 迁移入口（`init --from-v3`）：面向包含 `.mdf/manifest.yaml`（`schema_version: 3`）的旧版仓库，使用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认只读预览零写入（展示 `develop` 在途项、`trunk` 已落地项、`planning_only`、未映射项与 `check --full` 预检）；确认同一目标与摘要并显式传入 `--apply` 与 `--unpinned`（或 `--version` + `--checksums-sha256`）后，在快照回滚保护下按 `(repo_id, source_id)` 幂等导入活跃工作项、转换 `.mdf/config.yaml`（多 `sourceset` 精确映射为 `paths:`）与事实页 `tracks:`、移除 `mdf_entry.py` 并保留其余原件与历史 Git tag，支持同参重跑验证 `noop: true`。
-- MDF 自身仓库三档测试分层与单源 `smoke` 入口（`scripts/smoke.sh` 与 CI 调度）：仅针对 MDF 自身仓库研发与验收（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向执行）、唯一 `smoke`（`scripts/smoke.sh` 支持 `all`/`base`/`race`/`list`，自动隔离环境变量并对整包零命中直接报错，由本地日常门禁与 CI `jobs.test` 共用，仅覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 及 6 个混合包正向锚定 review 用例与对应 19 个 `internal/*` 包 `-race`，不含发版/安装/迁移/工单/合入矩阵、6 项 `MDF_PERF_10K=1` 性能测试与全仓双覆盖）与 `release`（发版候选单次预构建 4 平台静态包与 macOS/Linux `boot.sh` 薄入口冷启动——Windows 通过 WSL 2 复用 Linux 用户态，真实 WSL 2 环境与全量性能/双覆盖留待独立验收实测——`MDF_TEST_TIER=release` 全仓功能/多平台适配/迁移/发版回归、全仓 `-race`、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。
+- MDF 自身仓库四档测试分层、哨兵边界与按影响自主选测规程（`scripts/smoke.sh`、`PROJECT.md`、`AGENTS.md`）：仅针对 MDF 自身仓库研发与验证（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向自测）、唯一 `smoke`（`scripts/smoke.sh` 单源入口，自动隔离环境变量并对整包零命中报错，由本地日常与 CI `jobs.test` 共用，覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 与 6 个混合包 review 用例及对应 19 个 `internal/*` 包 `-race`）、常规 `release`（单次预构建 4 平台静态包与 macOS/Linux `boot.sh` 冷启动——Windows 通过 WSL 2 复用 Linux 用户态——全仓 `MDF_TEST_TIER=release` 功能/多平台/迁移/发版回归、全仓 `-race`、独立 Line/Branch 双覆盖及 3 项无插桩哨兵，并明示哨兵盲区）与独立 `perf` / 完整 `full`（独占空闲窗口串行无插桩覆盖全部 6 项仓内 `MDF_PERF_10K=1` 用例与扩展采样，完整 `full` 跳过哨兵零重复且外层耗时判定与退出码严格独立），配套按调用链影响范围自主选测规则。
 
 ### Changed
 
 - 被动探针与硬隔离边界：CLI 永不启动外部 Agent 进程或托管模型 API 凭据，仅输出确定性探针结果与只读 `dispatch_hint`；待检业务义务为空时直接跳过，普通文档、`changes/**`、`CHANGELOG.md`、通用 `AGENTS.md` 与受管薄入口默认排除在应用 `verify` 与业务 `code_digest` 之外。
 - 无锁缓存与净 diff 缺口重算：以按净 diff 重算缺口替代过程回执锁与本地文件锁，面对手改、整理提交或缓存缺失可直接原位续办；所有拒绝与错误路径返回精确机器错误码、标准输出为空且不对工作树或 `.git/**` 产生写入副作用。
 - 旧版 v3 客户端行为区分、迁移定位与已知局限：日常 v4 命令不含旧版 v3 运行期兼容分支，旧版客户端不具备自动跨代升级能力；存量未改旧版 v3 客户端锁死在本地 `.mdf/cache/mdf-core/<rev>`，既不会自动拉取远端新规则，面对 v4 源运行旧 `mdf_launcher.py upgrade --expected-commit` 也会在 `upgrade_missing_skill` 处零副作用拒绝并保旧停止（绝不会自动恢复或自动跨代迁移）；已获跨代探测新指令的 v3 仓在运行 `$mdf upgrade` 时会先锁定目标 `SHA`、核验 v4 证据并单跳只读读取目标版指引转入 `init --from-v3` 只读预览，仍须维护者核验确认后显式执行 `--apply`；同时 `init --from-v3` 不自动改写历史断链、归档格式或非受管脚本，旧版 `region`/`keys` 细粒度证据可能放宽为文件级 `tracks:`，已移除测试链接与既有无关 `check` 问题以 `check_full_ready=false` 如实披露并需人工收尾。
+- 本地 Git 审查预热、PR 预检并发与测试快照优化：在 `gitprobe` Wave 2 阶段通过 `OnBeforeWave2Hash` 钩子按条件预启动 `git cat-file --batch`（`PrewarmedBatchReader`）并预加载只读审查状态以缩短 `cr` 热路径；将 `pr` 维护线回流检查拆分为元数据与 Git 检查并与单请求合并解析的 `resolveDeliveryClients` 并发执行（零跨请求缓存、保持错误码优先级不变）；在测试辅助快照中对大目录按有界并发计算 SHA-256 并补充 `#103` 成对负例回归测试。
 
 ### Removed
 
