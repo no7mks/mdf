@@ -318,19 +318,20 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		Contracts:         make(map[string]struct{}),
 		FactDocs:          make(map[string]struct{}),
 		OrdinaryCheckDocs: make(map[string]struct{}),
-		SourceModule:      make(map[string]string),
-		ModuleFactDocs:    make(map[string][]string, len(cfg.Modules)),
-		OverviewDocs:      make(map[string][]string, len(cfg.Modules)),
-		DocModules:        make(map[string][]string),
-		DocExactSources:   make(map[string][]string),
-		SourceExactDocs:   make(map[string][]string),
-		InboundDocs:       make(map[string][]string),
-		OutboundFactDocs:  make(map[string][]string),
-		ParsedDocs:        make(map[string]ParsedMarkdown),
-		cfg:               cfg,
-		tree:              tree,
-		dirFiles:          make(map[string][]string, 256),
-		dirChildren:       make(map[string][]string, 256),
+		// Avoid repeated growth on the 10k workload without reserving an entire monorepo.
+		SourceModule:     make(map[string]string, min(tree.Len(), 10_000)),
+		ModuleFactDocs:   make(map[string][]string, len(cfg.Modules)),
+		OverviewDocs:     make(map[string][]string, len(cfg.Modules)),
+		DocModules:       make(map[string][]string),
+		DocExactSources:  make(map[string][]string),
+		SourceExactDocs:  make(map[string][]string),
+		InboundDocs:      make(map[string][]string),
+		OutboundFactDocs: make(map[string][]string),
+		ParsedDocs:       make(map[string]ParsedMarkdown),
+		cfg:              cfg,
+		tree:             tree,
+		dirFiles:         make(map[string][]string, 256),
+		dirChildren:      make(map[string][]string, 256),
 	}
 
 	// Pass 1: Single-pass O(|Tree|) classification, DirSet/dirFiles/dirChildren, and Layer 1 bucketing.
@@ -369,12 +370,12 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 		if isContract {
 			idx.Contracts[p] = struct{}{}
 		}
-		isReviewRule := reviewRuleMatcher.match(p)
-		isExplicitDoc := explicitModDocMatcher.match(p)
-		defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
 
 		// Markdown classification: FactDocs vs OrdinaryCheckDocs.
 		if strings.HasSuffix(p, ".md") {
+			isReviewRule := reviewRuleMatcher.match(p)
+			isExplicitDoc := explicitModDocMatcher.match(p)
+			defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
 			if isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || !defaultExcluded)) {
 				idx.FactDocs[p] = struct{}{}
 				if strings.HasPrefix(p, "docs/system/") {
@@ -400,7 +401,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			}
 			return
 		}
-		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || IsTestFile(p) || IsGeneratedFileForConfig(p, cfg) {
+		if scope.IsHardIsolated(p, true) || ignoredMatcher.match(p) || scope.IsTestFile(p) || scope.IsGeneratedFileForConfig(p, cfg) {
 			return
 		}
 		if modName, ok := modTrie.longestMatch(p); ok {
