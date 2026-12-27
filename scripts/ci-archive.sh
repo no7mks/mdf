@@ -23,13 +23,12 @@ while IFS=$'\t' read -r status path dest; do
   esac
 done <<< "$files"
 
-# Prefer the peeled commit for annotated tags and reject stale base events.
-git ls-remote origin refs/heads/v4 "refs/tags/$tag" "refs/tags/$tag^{}" |
+# Require a peeled annotated tag and reject stale base events.
+git ls-remote origin refs/heads/v4 "refs/tags/$tag^{}" |
   awk -v base="$BASE_SHA" -v head="$HEAD_SHA" -v ref="refs/tags/$tag" '
     $2 == "refs/heads/v4" { current = $1 }
-    $2 == ref { tag = $1 }
     $2 == ref "^{}" { peeled = $1 }
-    END { exit !(current == base && (peeled ? peeled : tag) == head) }'
+    END { exit !(current == base && peeled == head) }'
 
 repo="repos/$GITHUB_REPOSITORY"
 gh api "$repo/releases/tags/$tag" |
@@ -42,7 +41,10 @@ run=$(gh api "$repo/actions/workflows/ci.yml/runs?event=push&branch=$GITHUB_HEAD
       and .status == "completed" and .conclusion == "success") | .id')
 gh api "$repo/actions/runs/$run/jobs" |
   jq -e --arg head "$HEAD_SHA" --argjson run "$run" '
+    def optional: .name == "Check published archive against release push CI" or (.name | startswith("Post "));
     any(.jobs[]; .run_id == $run and .head_sha == $head and .name == "test" and .conclusion == "success"
-      and (["Setup Go", "Build static binary & smoke help", "Go vet", "Run base test suite",
-            "Run race detector on internal packages"] - [.steps[] | select(.conclusion == "success") | .name] == []))' >/dev/null
+      and (.steps | type == "array")
+      and any(.steps[]; (optional or .name == "Set up job" or .name == "Checkout" or .name == "Complete job") | not)
+      and all(.steps[]; (.name | type == "string" and length > 0)
+        and (.conclusion == "success" or (.conclusion == "skipped" and optional))))' >/dev/null
 echo "$run"
