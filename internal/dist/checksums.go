@@ -6,7 +6,6 @@ import (
 	"debug/buildinfo"
 	"debug/elf"
 	"debug/macho"
-	"debug/pe"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -185,7 +184,7 @@ type BinaryExpectation struct {
 }
 
 // InspectBinaryFormat validates that path is a genuine CGO_ENABLED=0 Go static binary
-// matching exp via both standard-library debug/buildinfo and native ELF/Mach-O/PE headers.
+// matching exp via both standard-library debug/buildinfo and native ELF/Mach-O headers.
 func InspectBinaryFormat(path string, exp BinaryExpectation) error {
 	if err := exp.Target.Validate(); err != nil {
 		return err
@@ -260,21 +259,6 @@ func inspectNativeHeader(path string, target Target) error {
 		}
 		if f.Cpu != wantCPU {
 			return errcode.New(ErrBuildFailed, fmt.Sprintf("Mach-O %s CPU %v != expected %v", path, f.Cpu, wantCPU))
-		}
-		return nil
-
-	case "windows":
-		f, err := pe.Open(path)
-		if err != nil {
-			return errcode.Wrap(ErrBuildFailed, fmt.Sprintf("open PE header for %s", path), err)
-		}
-		defer f.Close()
-		wantMachine := uint16(pe.IMAGE_FILE_MACHINE_AMD64)
-		if target.GOARCH == "arm64" {
-			wantMachine = uint16(pe.IMAGE_FILE_MACHINE_ARM64)
-		}
-		if f.Machine != wantMachine {
-			return errcode.New(ErrBuildFailed, fmt.Sprintf("PE %s machine 0x%x != expected 0x%x", path, f.Machine, wantMachine))
 		}
 		return nil
 

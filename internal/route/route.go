@@ -786,8 +786,7 @@ func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Cand
 
 func verifyCandidatePin(tree gitprobe.TreeView, cfg config.RepoConfig, loader *fact.BlobLoader, cand fact.Candidate) (error, bool) {
 	shEntry, shOK := tree.Get(".agents/skills/mdf/boot.sh")
-	psEntry, psOK := tree.Get(".agents/skills/mdf/boot.ps1")
-	pinActive := cfg.MDFVersion != "" || cfg.MDFChecksumsSHA256 != "" || shOK || psOK
+	pinActive := cfg.MDFVersion != "" || cfg.MDFChecksumsSHA256 != "" || shOK
 	if !pinActive {
 		return nil, false
 	}
@@ -809,19 +808,6 @@ func verifyCandidatePin(tree gitprobe.TreeView, cfg config.RepoConfig, loader *f
 			thin.BootShChecksums = sum
 		} else {
 			thin.BootShInvalidAnchor = true
-		}
-	}
-	if psOK {
-		thin.BootPs1Present = true
-		if !factindex.IsRegularMode(psEntry.Mode) {
-			thin.BootPs1NonRegular = true
-		} else if data, err := reader(".agents/skills/mdf/boot.ps1"); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "read .agents/skills/mdf/boot.ps1", err), true
-		} else if ver, sum, ok := config.ExtractBootPs1Pin(string(data)); ok {
-			thin.BootPs1Version = ver
-			thin.BootPs1Checksums = sum
-		} else {
-			thin.BootPs1InvalidAnchor = true
 		}
 	}
 	return config.ValidateSymmetricPin(cfg, thin), true

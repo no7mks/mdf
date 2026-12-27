@@ -97,16 +97,9 @@ func makePoisonedPATH(t *testing.T) (poisonDir, markerFile string) {
 	t.Helper()
 	poisonDir = t.TempDir()
 	markerFile = filepath.Join(t.TempDir(), "path-mdf-executed")
-	if runtime.GOOS == "windows" {
-		script := fmt.Sprintf("@echo off\r\necho pwned > %q\r\nexit /b 99\r\n", markerFile)
-		if err := os.WriteFile(filepath.Join(poisonDir, "mdf.cmd"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	} else {
-		script := fmt.Sprintf("#!/bin/sh\necho pwned > %q\nexit 99\n", markerFile)
-		if err := os.WriteFile(filepath.Join(poisonDir, "mdf"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	script := fmt.Sprintf("#!/bin/sh\necho pwned > %q\nexit 99\n", markerFile)
+	if err := os.WriteFile(filepath.Join(poisonDir, "mdf"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
 	}
 	return poisonDir, markerFile
 }
@@ -127,10 +120,6 @@ func writeSymmetricPin(t *testing.T, repoDir, version, checksums string) {
 	}
 	bootSh := fmt.Sprintf("#!/bin/sh\nMDF_VERSION=%q\nMDF_CHECKSUMS_SHA256=%q\n", version, checksums)
 	if err := os.WriteFile(filepath.Join(thinDir, "boot.sh"), []byte(bootSh), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	bootPs1 := fmt.Sprintf("$MdfVersion = %q\n$MdfChecksumsSha256 = %q\n", version, checksums)
-	if err := os.WriteFile(filepath.Join(thinDir, "boot.ps1"), []byte(bootPs1), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -204,7 +193,7 @@ func TestGitSelfCheckFailureAndRecovery(t *testing.T) {
 	// N-D5: Real statically built Go binary that exits 7 -> passes Level 1/2 & InspectBinaryFormat, fails SelfCheck with ERR_DIST_BUILD_FAILED, zero cacheRoot pollution.
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
-		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
 	}
 
 	exit7Path := buildStubGoBinary(t, 7)
@@ -269,7 +258,7 @@ func TestGitConcurrentForkExecNoETXTBSY(t *testing.T) {
 	t.Parallel()
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
-		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
 	}
 
 	exit0Path := buildStubGoBinary(t, 0)
@@ -342,7 +331,7 @@ func TestGitConcurrentForkExecNoETXTBSY(t *testing.T) {
 func TestGitBuildReleaseAssetsSingleTargetAndSourceErrors(t *testing.T) {
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
-		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
 	}
 	t.Setenv("GOPROXY", "off")
 
@@ -425,7 +414,7 @@ func TestGitBuildReleaseAssetsSingleTargetAndSourceErrors(t *testing.T) {
 func TestGitSourceTrackAndPairedNegatives(t *testing.T) {
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
-		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
 	}
 	srcRepo, sha := initMinimalGoSourceRepo(t)
 	poisonDir, markerFile := makePoisonedPATH(t)
@@ -593,7 +582,7 @@ func TestE2EReleaseSixPlatformBundleAndDualTrack(t *testing.T) {
 
 	host := HostTarget()
 	if err := host.Validate(); err != nil {
-		t.Skipf("host %s/%s not in 6-target whitelist", host.GOOS, host.GOARCH)
+		t.Skipf("host %s/%s not in 4-target whitelist", host.GOOS, host.GOARCH)
 	}
 	repoRoot := findRepoRoot(t)
 	ctx := context.Background()

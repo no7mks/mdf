@@ -37,16 +37,17 @@ CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 | `mdf pr` / `mdf pr watch` | 在 `H` 门禁与末次 `check` 通过后非强制推支并创建/更新 PR（支持 `--dry-run`/`--draft`/`--wait-merge`），或零 Token 盯盘 CI/评论 |
 | `mdf merge` | 在 `H` 门禁通过后执行本地 `--no-ff` 合入（`merge_mode: local`）或经 6 项身份与 `!Draft` 校验的远端 PR 合并（`merge_mode: pr`） |
 | `mdf close-out` | 确证远端或本地已合入后零业务重跑安全清理交付 worktree、本地/远端分支与本地缓存（支持树内保留状态与外部 `--branch` 续办） |
-| `mdf init [--plan] [--unpinned \| --version <ver> [--checksums-sha256 <sum>]] [--with-ci]` | 在目标仓初始化无 pin 配置或对称锁定的薄入口（`boot.{sh,ps1}`、`SKILL.md`、`openai.yaml` 及可选 `mdf-ci.yml`） |
+| `mdf init [--plan] [--unpinned \| --version <ver> [--checksums-sha256 <sum>]] [--with-ci]` | 在目标仓初始化无 pin 配置或对称锁定的薄入口（`boot.sh`、`SKILL.md`、`openai.yaml` 及可选 `mdf-ci.yml`） |
 | `mdf upgrade [--plan] --version <ver> [--checksums-sha256 <sum>] [--with-ci]` | 经候选摘要核对与新版自检后原子升级目标仓锁定版本与薄入口（默认保留 `mdf-ci.yml` 仅触发轻量增量 `check`，异常回滚保旧） |
 
 > 其余交付、验证、审查与发布子命令将按 `#115` 路线图在后续 Wave 逐步落地，不在当前阶段预埋空壳命令。
 
 ## 安装、v3 一次性迁移与 `$mdf upgrade` 升级
 
-- **已接入 v4 的仓库（克隆即用，日常零轮询）**：克隆业务仓后直接使用 `$mdf <command>`；薄入口 `sh .agents/skills/mdf/boot.sh`（Windows 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1`）首次自动完成二级 SHA-256（或固定 40 位源码 SHA）核验入缓存 `~/.cache/mdf`（Windows `%LOCALAPPDATA%\mdf`），日常仅运行仓内已锁定版本。
+- **平台支持（macOS / Linux 四包；Windows 仅支持 WSL）**：官方发布固定提供 macOS 与 Linux（`amd64`/`arm64`）4 个静态二进制包（不支持原生 Windows）。Windows 用户请在 WSL 内使用 Linux Git、Agent、`sh .agents/skills/mdf/boot.sh` 与 Linux 版 `mdf-linux-{amd64,arm64}`。
+- **已接入 v4 的仓库（克隆即用，日常零轮询）**：克隆业务仓后直接使用 `$mdf <command>`；macOS、Linux 与 Windows WSL 统一通过薄入口 `sh .agents/skills/mdf/boot.sh` 首次自动完成二级 SHA-256（或固定 40 位源码 SHA）核验入缓存 `~/.cache/mdf`，日常仅运行仓内已锁定版本。
 - **全新仓库首次接入 v4（首次获取二进制须先核验后运行）**：
-  - **正式发版后（发布轨，目标机器免 Go、免 Python）**：从 `https://github.com/no7mks/mdf/releases/latest` 获取 `checksums.txt`（核对官方发布独立可信 SHA-256）与对应平台 `mdf-<os>-<arch>`，在本机校验二进制 SHA-256 通过后再赋权运行；执行 `mdf init --plan --version <ver>` 预览同源候选摘要（`--plan` 仅从当前配置源读取计算，不自行构成独立信任），核对一致并确认后对同一目标执行 `mdf init --version <ver> --checksums-sha256 <sum> [--with-ci]`。
+  - **正式发版后（发布轨，目标机器免 Go、免 Python）**：从 `https://github.com/no7mks/mdf/releases/latest` 获取 `checksums.txt`（核对官方发布独立可信 SHA-256）与对应平台 `mdf-{darwin,linux}-{amd64,arm64}`（WSL 直接使用 Linux 版），在本机校验二进制 SHA-256 通过后再赋权运行；执行 `mdf init --plan --version <ver>` 预览同源候选摘要（`--plan` 仅从当前配置源读取计算，不自行构成独立信任），核对一致并确认后对同一目标执行 `mdf init --version <ver> --checksums-sha256 <sum> [--with-ci]`。
   - **未切 `master` / 无正式 Release 显式试用期（源码轨，需 `git` + `go >= 1.23`）**：未显式请求试用时不自动切 `v4`；显式试用时检出 `https://github.com/no7mks/mdf.git` 的 `v4` 分支精确 40 位 `SHA` 并核实源码标识后，以 `CGO_ENABLED=0 go build` 构建临时 `mdf`，绑定同一 `SHA` 运行 `mdf init --plan --version "$SHA"` 与 `mdf init --version "$SHA" --checksums-sha256 "source:$SHA" [--with-ci]`（离线可用 `MDF_RELEASE_BASE_URL=file:///path/to/bundle` 或 `MDF_SOURCE_REPO=/path/to/mdf.git`）。
 - **既有 v3 仓库一次性迁移（`mdf init --from-v3`）**：
   - 存量未改旧 v3 客户端锁死在本地 `.mdf/cache/mdf-core/<rev>`，首次既不会自动读到远端新规则，对 v4 源运行旧 `mdf_launcher.py upgrade --expected-commit` 也会在 `upgrade_missing_skill` 处零副作用拒绝并保旧停止（旧入口不会自动恢复或自动转入迁移）；已升级至含跨代探测补丁的 v3 仓在运行 `$mdf upgrade` 时会先锁定目标 `SHA`、核验 v4 证据并单跳只读读取目标版指引转入迁移预览。

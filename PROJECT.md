@@ -28,8 +28,8 @@
 | 档位 | 执行时机 | 外部 Wall Time 预算 | Line / Branch 覆盖率目标 | 覆盖范围 |
 | --- | --- | --- | --- | --- |
 | **`quick`** | 开发与排障期按改动定向自测 | 无新硬门禁 | 无新硬门禁 | 常规无门控测试直接执行 `CGO_ENABLED=0 go test -count=1 -v -run '^Test...$' ./<pkg>`（核对含 `--- PASS:` 且无 `no tests to run`）；点名既有 `RequireReleaseTier` 用例时加 `MDF_TEST_TIER=release`，点名既有 6 项性能用例时加 `MDF_PERF_10K=1` |
-| **唯一 `smoke`** | 每个 Step、每个 PR、Mac 本地显式 `smoke` 门禁、PR/`v4` CI `jobs.test`（含 IG Linux） | 硬上限 `120s`，日常目标 `≤ 60s`（基础套件优化目标 `20s`） | 不跑全仓双覆盖（由 `release` 独立实测） | 以 [`scripts/smoke.sh`](scripts/smoke.sh) 为唯一功能版入口：静态构建 + `help` + `go vet ./...` + 14 个 `internal/*` 纯 review 包 + `./skills/mdf`（仅 `base`）+ 6 个混合包正向锚定 review 范围及对应 19 个 `internal/*` 包 `-race`；日常不跑 PowerShell、发版/安装/迁移/工单/合入等非 review 矩阵、性能或全仓双覆盖 |
-| **`release`** | 每个 Wave 收尾与发版候选验收 | 硬上限 `500s`，日常目标 `≤ 250s`（已含 `smoke`、全仓 `-race`、6 项无插桩性能与双覆盖） | 各争取 `≥ 95%`（持续优化目标） | 单次预构建 6 平台静态包（`-dist.write-bundle="$BUNDLE_DIR"` + `MDF_DIST_PREBUILT_DIR` / `MDF_DIST_WANT_REVISION` 防伪复用）、三系统原生薄入口冷启动（macOS、Linux、`release/**` push 触发 `cold-start-windows` PowerShell 5.1）、`MDF_TEST_TIER=release` 全仓功能/三端/迁移/发版（含 `TestReleaseWorkflowContract`）/`#103` 全量回归、全仓 `MDF_TEST_TIER=release CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...`、全部 6 项 `MDF_PERF_10K=1` 无插桩性能与独立 Line/Branch 双覆盖 |
+| **唯一 `smoke`** | 每个 Step、每个 PR、Mac 本地显式 `smoke` 门禁、PR/`v4` CI `jobs.test`（含 IG Linux） | 硬上限 `120s`，日常目标 `≤ 60s`（基础套件优化目标 `20s`） | 不跑全仓双覆盖（由 `release` 独立实测） | 以 [`scripts/smoke.sh`](scripts/smoke.sh) 为唯一功能版入口：静态构建 + `help` + `go vet ./...` + 14 个 `internal/*` 纯 review 包 + `./skills/mdf`（仅 `base`）+ 6 个混合包正向锚定 review 范围及对应 19 个 `internal/*` 包 `-race`；日常不跑发版/安装/迁移/工单/合入等非 review 矩阵、性能或全仓双覆盖 |
+| **`release`** | 每个 Wave 收尾与发版候选验收 | 硬上限 `500s`，日常目标 `≤ 250s`（已含 `smoke`、全仓 `-race`、6 项无插桩性能与双覆盖） | 各争取 `≥ 95%`（持续优化目标） | 单次预构建 4 平台静态包（`-dist.write-bundle="$BUNDLE_DIR"` + `MDF_DIST_PREBUILT_DIR` / `MDF_DIST_WANT_REVISION` 防伪复用）、macOS/Linux `boot.sh` 薄入口冷启动（Windows 通过 WSL 2 Linux 用户态复用）、`MDF_TEST_TIER=release` 全仓功能/三端/迁移/发版（含 `TestReleaseWorkflowContract`）/`#103` 全量回归、全仓 `MDF_TEST_TIER=release CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...`、全部 6 项 `MDF_PERF_10K=1` 无插桩性能与独立 Line/Branch 双覆盖 |
 
 - 覆盖率是**持续优化目标**：未达标须如实记录缺口与改进计划，严禁凑数、删除测试或引入无用生产抽象。
 - 整套外部 wall time 硬上限仅适用于 `smoke`（`120s`）与 `release`（`500s`）；超出硬上限必须重构测试设计，禁止删减行为覆盖、放松断言或抬高上限。
@@ -51,7 +51,7 @@ BUNDLE_DIR="$(mktemp -d)"
 GOBIN="$TOOL_BIN" go install github.com/jandelgado/gcov2lcov@v1.1.1
 GOBIN="$TOOL_BIN" go install github.com/rillig/gobco@v1.3.4
 
-# 0) Prebuild 6-platform bundle once for release-tier reuse
+# 0) Prebuild 4-platform bundle once for release-tier reuse
 CGO_ENABLED=0 MDF_DIST_WANT_REVISION="$HEAD_REV" go test -count=1 -run '^TestReleasePrebuiltBundle$' ./internal/dist \
   -dist.write-bundle="$BUNDLE_DIR"
 
@@ -88,4 +88,4 @@ done <<< "$PROD_PKGS"
 - `.github/workflows/ci.yml` 的 `test` job 覆盖 `push`（`v4`、`master`、`release/**`、`support/**`）与 `pull_request`（`v4`、`master`、`support/**`，含 Draft）。
 - 演进期 `auto-merge` job 仅在 `needs: [test]` 通过、`base == v4`、非 Draft、同仓 Owner 时，以精确 `head.sha` 执行 `merge_method=merge`（禁用 rebase/squash/ff-only）。
 - 当 PR 触及 `.github/workflows/*`（含重命名迁入或迁出）时，`auto-merge` 会打印指引并 `exit 0` 安全跳过，由维护者凭 `workflow` scope 手动执行 `gh pr merge <PR> --merge`。
-- `.github/workflows/ci.yml` 在 `push` `release/**`（精确匹配 `refs/heads/release/`）时并行运行只读 `cold-start-windows` job（`windows-latest`、`permissions: contents: read`、`persist-credentials: false`），在 Windows PowerShell 5.1 下单次预构建并复用既有双用例（含热缓存与 `#103` 异常恢复矩阵）及最小 `PATH` 独立空缓存直接冷启动验证（普通 PR 与 `v4`/`support/**` 零额外负载）；`skills/mdf/SKILL.md` 5 章节已完整内嵌且受 `< 30 KiB` 硬限约束。
+- `skills/mdf/SKILL.md` 5 章节已完整内嵌且受 `< 30 KiB` 硬限约束。

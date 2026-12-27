@@ -246,7 +246,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		ensureRes      dist.EnsureResult
 		verifiedAssets dist.TargetAssets
 		bootSh         []byte
-		bootPs1        []byte
 		targetCfgBytes = an.V3CfgBytes
 		targetCfg      = an.TargetCfg
 	)
@@ -335,10 +334,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		bootPs1, err = dist.RenderBootPs1(verifiedAssets.BootPs1Template, pin)
-		if err != nil {
-			return Result{}, err
-		}
 		targetCfgBytes, err = dist.UpdateRepoConfigPin(an.V3CfgBytes, pin, an.TargetCfg.Trunk, an.TargetCfg.MergeMode)
 		if err != nil {
 			return Result{}, err
@@ -361,7 +356,6 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		overlayFiles[".agents/skills/mdf/SKILL.md"] = verifiedAssets.SkillMD
 		overlayFiles[".agents/skills/mdf/agents/openai.yaml"] = verifiedAssets.OpenAIYAML
 		overlayFiles[".agents/skills/mdf/boot.sh"] = bootSh
-		overlayFiles[".agents/skills/mdf/boot.ps1"] = bootPs1
 		if opts.WithCI {
 			overlayFiles[".github/workflows/mdf-ci.yml"] = verifiedAssets.CIHeadlessYML
 		}

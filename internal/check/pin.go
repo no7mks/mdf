@@ -18,24 +18,22 @@ var managedThinEntryPaths = []string{
 	".agents/skills/mdf/SKILL.md",
 	".agents/skills/mdf/agents/openai.yaml",
 	".agents/skills/mdf/boot.sh",
-	".agents/skills/mdf/boot.ps1",
 }
 
-// checkSymmetricPinAndThinEntry inspects TargetTree in O(1) when unpinned (2 map lookups,
-// 0 ForEachPrefix, 0 ReadBlob). When pinning is active on either config or thin entry scripts,
+// checkSymmetricPinAndThinEntry inspects TargetTree in O(1) when unpinned (1 map lookup,
+// 0 ForEachPrefix, 0 ReadBlob). When pinning is active on either config or the thin entry script,
 // it validates symmetric pin anchors via config.ValidateSymmetricPin (returning ERR_PIN_MISMATCH)
-// and enforces the 4-file managed thin entry whitelist on TargetTree.
+// and enforces the 3-file managed thin entry whitelist on TargetTree.
 func checkSymmetricPinAndThinEntry(in Input) ([]Finding, error) {
 	shEntry, shOK := in.TargetTree.Get(".agents/skills/mdf/boot.sh")
-	psEntry, psOK := in.TargetTree.Get(".agents/skills/mdf/boot.ps1")
 
-	pinActive := in.Config.MDFVersion != "" || in.Config.MDFChecksumsSHA256 != "" || shOK || psOK
+	pinActive := in.Config.MDFVersion != "" || in.Config.MDFChecksumsSHA256 != "" || shOK
 	if !pinActive {
 		return nil, nil
 	}
 
 	var thin config.ThinEntryState
-	var shData, psData []byte
+	var shData []byte
 
 	if shOK {
 		thin.BootShPresent = true
@@ -60,29 +58,6 @@ func checkSymmetricPinAndThinEntry(in Input) ([]Finding, error) {
 		}
 	}
 
-	if psOK {
-		thin.BootPs1Present = true
-		if !factindex.IsRegularMode(psEntry.Mode) {
-			thin.BootPs1NonRegular = true
-		} else {
-			if in.ReadBlob == nil {
-				return nil, errcode.New(errcode.ErrInternal, "check: nil BlobReader for boot.ps1")
-			}
-			data, err := in.ReadBlob(".agents/skills/mdf/boot.ps1")
-			if err != nil {
-				return nil, errcode.Wrap(errcode.ErrInternal, "read .agents/skills/mdf/boot.ps1", err)
-			}
-			psData = data
-			ver, sum, ok := config.ExtractBootPs1Pin(string(data))
-			if ok {
-				thin.BootPs1Version = ver
-				thin.BootPs1Checksums = sum
-			} else {
-				thin.BootPs1InvalidAnchor = true
-			}
-		}
-	}
-
 	if err := config.ValidateSymmetricPin(in.Config, thin); err != nil {
 		return nil, err
 	}
@@ -99,7 +74,7 @@ func checkSymmetricPinAndThinEntry(in Input) ([]Finding, error) {
 			findings = append(findings, Finding{
 				Rule:    RuleThinEntryInvalid,
 				Path:    p,
-				Message: "unexpected file under .agents/skills/mdf/ while pinning is active (only SKILL.md, agents/openai.yaml, boot.sh, and boot.ps1 are allowed)",
+				Message: "unexpected file under .agents/skills/mdf/ while pinning is active (only SKILL.md, agents/openai.yaml, and boot.sh are allowed)",
 			})
 			return
 		}
@@ -116,8 +91,6 @@ func checkSymmetricPinAndThinEntry(in Input) ([]Finding, error) {
 		switch p {
 		case ".agents/skills/mdf/boot.sh":
 			data = shData
-		case ".agents/skills/mdf/boot.ps1":
-			data = psData
 		default:
 			if in.ReadBlob == nil {
 				readErr = errcode.New(errcode.ErrInternal, fmt.Sprintf("check: nil BlobReader for %s", p))

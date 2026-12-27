@@ -2047,7 +2047,6 @@ func TestVerifyHardIsolatedPathsExcludedFromModuleDigests(t *testing.T) {
 		".agents/skills/mdf/SKILL.md",
 		".agents/skills/mdf/agents/openai.yaml",
 		".agents/skills/mdf/boot.sh",
-		".agents/skills/mdf/boot.ps1",
 		".mdf/config.yaml",
 	}
 

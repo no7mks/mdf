@@ -15,7 +15,6 @@ import (
 func TestCheckPinAndThinEntryMatrixN4B1AndN4B2(t *testing.T) {
 	sha64 := strings.Repeat("a", 64)
 	validSh := "#!/bin/sh\nMDF_VERSION=\"v4.0.0\"\nMDF_CHECKSUMS_SHA256=\"" + sha64 + "\"\nset -eu\n"
-	validPs := "$MdfVersion = 'v4.0.0'\n$MdfChecksumsSha256 = '" + sha64 + "'\nSet-StrictMode -Version Latest\n"
 
 	pinnedCfg := config.RepoConfig{
 		Present:            true,
@@ -33,13 +32,11 @@ func TestCheckPinAndThinEntryMatrixN4B1AndN4B2(t *testing.T) {
 			".agents/skills/mdf/SKILL.md":           {Mode: "100644", OID: "sk"},
 			".agents/skills/mdf/agents/openai.yaml": {Mode: "100644", OID: "oa"},
 			".agents/skills/mdf/boot.sh":            {Mode: "100755", OID: "sh"},
-			".agents/skills/mdf/boot.ps1":           {Mode: "100644", OID: "ps"},
 		}
 		blobs := map[string][]byte{
 			".agents/skills/mdf/SKILL.md":           []byte("# MDF\n"),
 			".agents/skills/mdf/agents/openai.yaml": []byte("display_name: \"MDF\"\n"),
 			".agents/skills/mdf/boot.sh":            []byte(validSh),
-			".agents/skills/mdf/boot.ps1":           []byte(validPs),
 		}
 		return entries, blobs
 	}
@@ -97,9 +94,9 @@ func TestCheckPinAndThinEntryMatrixN4B1AndN4B2(t *testing.T) {
 		}
 	})
 
-	t.Run("N-4B-1 H view missing git-added boot.ps1 returns ERR_PIN_MISMATCH then recovers", func(t *testing.T) {
+	t.Run("N-4B-1 H view missing git-added boot.sh returns ERR_PIN_MISMATCH then recovers", func(t *testing.T) {
 		entriesH, blobs := makePinnedTree()
-		delete(entriesH, ".agents/skills/mdf/boot.ps1")
+		delete(entriesH, ".agents/skills/mdf/boot.sh")
 		treeH := gitprobe.NewTreeView(entriesH)
 		reader := func(p string) ([]byte, error) { return blobs[p], nil }
 
@@ -113,8 +110,8 @@ func TestCheckPinAndThinEntryMatrixN4B1AndN4B2(t *testing.T) {
 		})
 		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
 
-		// Recovery: stage boot.ps1 into H -> passes.
-		entriesH[".agents/skills/mdf/boot.ps1"] = gitprobe.TreeEntry{Mode: "100644", OID: "ps"}
+		// Recovery: stage boot.sh into H -> passes.
+		entriesH[".agents/skills/mdf/boot.sh"] = gitprobe.TreeEntry{Mode: "100755", OID: "sh"}
 		treeHFixed := gitprobe.NewTreeView(entriesH)
 		if _, err := check.Run(check.Input{
 			Mode:       check.ModeBranch,
@@ -170,6 +167,22 @@ func TestCheckPinAndThinEntryMatrixN4B1AndN4B2(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
 		if !strings.Contains(err.Error(), "[thin_entry.invalid]") || len(rep.Findings) != 1 || rep.Findings[0].Rule != check.RuleThinEntryInvalid {
 			t.Fatalf("expected thin_entry.invalid for rogue.sh, got rep=%+v err=%v", rep, err)
+		}
+
+		// Leftover boot.ps1 under active pin -> thin_entry.invalid
+		entriesPs, blobsPs := makePinnedTree()
+		entriesPs[".agents/skills/mdf/boot.ps1"] = gitprobe.TreeEntry{Mode: "100644", OID: "ps"}
+		blobsPs[".agents/skills/mdf/boot.ps1"] = []byte("# legacy ps1\n")
+		repPs, errPs := check.Run(check.Input{
+			Mode:       check.ModeFull,
+			Config:     pinnedCfg,
+			BaseTree:   gitprobe.NewTreeView(nil),
+			TargetTree: gitprobe.NewTreeView(entriesPs),
+			ReadBlob:   func(p string) ([]byte, error) { return blobsPs[p], nil },
+		})
+		testutil.AssertErrCode(t, errPs, errcode.ErrCheckFailed)
+		if len(repPs.Findings) != 1 || repPs.Findings[0].Rule != check.RuleThinEntryInvalid || repPs.Findings[0].Path != ".agents/skills/mdf/boot.ps1" {
+			t.Fatalf("expected thin_entry.invalid for leftover boot.ps1, got rep=%+v err=%v", repPs, errPs)
 		}
 
 		// Missing SKILL.md

@@ -214,7 +214,6 @@ if [ -L "$script_path" ] || [ ! -f "$script_path" ]; then
 fi
 repo_root=$(CDPATH= cd -- "$script_dir/../../.." && pwd -P)
 cfg_path="$repo_root/.mdf/config.yaml"
-ps1_path="$repo_root/.agents/skills/mdf/boot.ps1"
 
 # Verify self (boot.sh) has unique top-header anchors and no duplicate assignments.
 k_sh_ver="MDF_""VERSION"
@@ -304,89 +303,6 @@ if [ "$cfg_ver_count" -ne 1 ] || [ "$cfg_sum_count" -ne 1 ]; then
 fi
 if [ "$cfg_ver" != "$MDF_VERSION" ] || [ "$cfg_sum" != "$MDF_CHECKSUMS_SHA256" ]; then
   fail ERR_PIN_MISMATCH "boot.sh pin does not match .mdf/config.yaml"
-fi
-
-# Verify .agents/skills/mdf/boot.ps1 symmetric pin anchors (case-insensitive variable scan).
-if [ -L "$ps1_path" ] || [ ! -f "$ps1_path" ]; then
-  fail ERR_PIN_MISMATCH "boot.ps1 is missing or not a regular file"
-fi
-ps_in_header=1
-ps_ver_count=0
-ps_sum_count=0
-ps_ver=""
-ps_sum=""
-while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-  line="${raw_line%"$CR"}"
-  trim_ws "$line"
-  trimmed="$_t"
-  case "$trimmed" in
-    ""|\#*) continue ;;
-  esac
-  if [ "$ps_in_header" -eq 1 ]; then
-    case "$trimmed" in
-      \$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]*)
-        trim_ws "${trimmed#\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]}"
-        rest="$_t"
-        case "$rest" in
-          =*)
-            ps_ver_count=$((ps_ver_count + 1))
-            parse_assign_literal "${rest#=}" || fail ERR_PIN_MISMATCH "invalid \$MdfVersion anchor in boot.ps1"
-            ps_ver="$_s"
-            continue
-            ;;
-        esac
-        ps_in_header=0
-        ;;
-      \$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256*)
-        trim_ws "${trimmed#\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256}"
-        rest="$_t"
-        case "$rest" in
-          =*)
-            ps_sum_count=$((ps_sum_count + 1))
-            parse_assign_literal "${rest#=}" || fail ERR_PIN_MISMATCH "invalid \$MdfChecksumsSha256 anchor in boot.ps1"
-            ps_sum="$_s"
-            continue
-            ;;
-        esac
-        ps_in_header=0
-        ;;
-      *)
-        ps_in_header=0
-        ;;
-    esac
-  fi
-  scan="$trimmed"
-  while :; do
-    case "$scan" in
-      *\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]*=*)
-        scan="${scan#*\$[Mm][Dd][Ff][Vv][Ee][Rr][Ss][Ii][Oo][Nn]}"
-        trim_ws "$scan"
-        case "$_t" in
-          ==*) ;;
-          =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfVersion assignment in boot.ps1" ;;
-        esac
-        ;;
-      *) break ;;
-    esac
-  done
-  scan="$trimmed"
-  while :; do
-    case "$scan" in
-      *\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256*=*)
-        scan="${scan#*\$[Mm][Dd][Ff][Cc][Hh][Ee][Cc][Kk][Ss][Uu][Mm][Ss][Ss][Hh][Aa]256}"
-        trim_ws "$scan"
-        case "$_t" in
-          ==*) ;;
-          =*) fail ERR_PIN_MISMATCH "duplicate or out-of-header \$MdfChecksumsSha256 assignment in boot.ps1" ;;
-        esac
-        ;;
-      *) break ;;
-    esac
-  done
-done < "$ps1_path"
-
-if [ "$ps_ver_count" -ne 1 ] || [ "$ps_sum_count" -ne 1 ] || [ "$ps_ver" != "$MDF_VERSION" ] || [ "$ps_sum" != "$MDF_CHECKSUMS_SHA256" ]; then
-  fail ERR_PIN_MISMATCH "boot.ps1 pin does not match .mdf/config.yaml"
 fi
 
 # Validate strict dual-track pin format.
@@ -604,7 +520,8 @@ if [ "$track" = "release" ]; then
   cp "$work_tmp/mdf" "$stage_dir/mdf"
   chmod 755 "$stage_dir/mdf"
 
-  if ! "$stage_dir/mdf" __dist stage-slot \
+  rc=0
+  "$stage_dir/mdf" __dist stage-slot \
     --dir "$stage_dir" \
     --track release \
     --version "$canon_ver" \
@@ -612,8 +529,8 @@ if [ "$track" = "release" ]; then
     --binary-sha256 "$want_bin_sha" \
     --goos "$goos" \
     --goarch "$goarch" \
-    --publish-to "$slot_dir"; then
-    rc=$?
+    --publish-to "$slot_dir" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     cleanup
     exit "$rc"
   fi
@@ -673,15 +590,16 @@ else
   cp "$work_tmp/mdf" "$stage_dir/mdf"
   chmod 755 "$stage_dir/mdf"
 
-  if ! "$stage_dir/mdf" __dist stage-slot \
+  rc=0
+  "$stage_dir/mdf" __dist stage-slot \
     --dir "$stage_dir" \
     --track source \
     --version "$MDF_VERSION" \
     --checksums-sha256 "$MDF_CHECKSUMS_SHA256" \
     --goos "$goos" \
     --goarch "$goarch" \
-    --publish-to "$slot_dir"; then
-    rc=$?
+    --publish-to "$slot_dir" || rc=$?
+  if [ "$rc" -ne 0 ]; then
     cleanup
     exit "$rc"
   fi
