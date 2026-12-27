@@ -79,7 +79,7 @@
           "title": "MDF 自身三档测试分层与单源 smoke 入口",
           "analogy": "给 MDF 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 MDF 的业务仓。",
           "before": "日常开发、CI 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。",
-          "after": "仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows PowerShell 5.1 验证、全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。",
+          "after": "仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows PowerShell 5.1 验证——已缩短 boot.ps1 冷启动矩阵子测试名以压缩 Windows 测试目录路径并规避默认 MAX_PATH 限制，原生 Windows 实测待推送后由 CI 核验——全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。",
           "tip": "该三档分层仅作用于 MDF 自身仓库研发与 CI，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。",
           "hot": false,
           "entries": ["Added#13"]
@@ -172,10 +172,10 @@
       "expect": "全仓声明模块全部通过，consolidate --check 返回 valid 且 noop=true，离线 HTML 校验零报错。"
     },
     {
-      "title": "纯归档范围与只读审查空集核验",
+      "title": "归档范围与 CR/FA 只读核查包核验",
       "priority": "P0",
-      "steps": "检查切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。",
-      "expect": "归档提交仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件，cr 与 fa 均确认为空集直通，且不执行任何自签落账。"
+      "steps": "检查尾提交及切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。",
+      "expect": "尾提交仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；涉及非隔离测试改动时 cr 按实际非空范围交由独立复审后核录、严禁自签，fa 对空集直通且不签账。"
     },
     {
       "title": "旧版 v3 客户端边界与一次性迁移核验",

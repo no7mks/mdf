@@ -411,13 +411,13 @@
             data-category="quality-gates"
             data-hot="false"
             data-infra="false"
-            data-search="mdf 自身三档测试分层与单源 smoke 入口 给 mdf 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 mdf 的业务仓。 日常开发、ci 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。 仅针对 mdf 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 ci jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 powershell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows powershell 5.1 验证、全仓 -race、6 项无插桩性能测试及独立 line/branch 双覆盖）。 该三档分层仅作用于 mdf 自身仓库研发与 ci，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。 mdf 自身仓库三档测试分层与单源 `smoke` 入口（`scripts/smoke.sh` 与 ci 调度）：仅针对 mdf 自身仓库研发与验收（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向执行）、唯一 `smoke`（`scripts/smoke.sh` 支持 `all`/`base`/`race`/`list`，自动隔离环境变量并对整包零命中直接报错，由本地日常门禁与 ci `jobs.test` 共用，仅覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 及 6 个混合包正向锚定 review 用例与对应 19 个 `internal/*` 包 `-race`，不含 powershell、发版/安装/迁移/工单/合入矩阵、6 项 `mdf_perf_10k=1` 性能测试与全仓双覆盖）与 `release`（发版候选全仓功能/三端/迁移/发版回归、仅在 `push` `release/**` 时并行触发的只读 `cold-start-windows` powershell 5.1 验证、全仓 `-race`、6 项无插桩性能测试及独立 line/branch 双覆盖）。">
+            data-search="mdf 自身三档测试分层与单源 smoke 入口 给 mdf 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 mdf 的业务仓。 日常开发、ci 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。 仅针对 mdf 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 ci jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 powershell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows powershell 5.1 验证——已缩短 boot.ps1 冷启动矩阵子测试名以压缩 windows 测试目录路径并规避默认 max_path 限制，原生 windows 实测待推送后由 ci 核验——全仓 -race、6 项无插桩性能测试及独立 line/branch 双覆盖）。 该三档分层仅作用于 mdf 自身仓库研发与 ci，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。 mdf 自身仓库三档测试分层与单源 `smoke` 入口（`scripts/smoke.sh` 与 ci 调度）：仅针对 mdf 自身仓库研发与验收（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向执行）、唯一 `smoke`（`scripts/smoke.sh` 支持 `all`/`base`/`race`/`list`，自动隔离环境变量并对整包零命中直接报错，由本地日常门禁与 ci `jobs.test` 共用，仅覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 及 6 个混合包正向锚定 review 用例与对应 19 个 `internal/*` 包 `-race`，不含 powershell、发版/安装/迁移/工单/合入矩阵、6 项 `mdf_perf_10k=1` 性能测试与全仓双覆盖）与 `release`（发版候选全仓功能/三端/迁移/发版回归、仅在 `push` `release/**` 时并行触发的只读 `cold-start-windows` powershell 5.1 验证——已缩短 `boot.ps1` 冷启动矩阵子测试名以压缩 windows `t.tempdir()` 测试目录路径并规避默认 `max_path` 限制，原生 windows 实测待推送后由 ci 核验——全仓 `-race`、6 项无插桩性能测试及独立 line/branch 双覆盖）。">
 
             <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>MDF 自身三档测试分层与单源 smoke 入口</h4>
             <div class="analogy"><strong>类比：</strong>给 MDF 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 MDF 的业务仓。</div>
             <div class="split">
               <div class="before"><div class="muted">改之前</div>日常开发、CI 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。</div>
-              <div class="after"><div class="muted">改之后</div>仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows PowerShell 5.1 验证、全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。</div>
+              <div class="after"><div class="muted">改之后</div>仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows PowerShell 5.1 验证——已缩短 boot.ps1 冷启动矩阵子测试名以压缩 Windows 测试目录路径并规避默认 MAX_PATH 限制，原生 Windows 实测待推送后由 CI 核验——全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。</div>
             </div>
             <div class="note"><strong>实操：</strong>该三档分层仅作用于 MDF 自身仓库研发与 CI，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。</div>
             <details class="tech-drawer">
@@ -425,7 +425,7 @@
               <ol>
                 <li data-entry="Added#13">
                   <p>[Added]</p>
-                  <pre class="entry-text">MDF 自身仓库三档测试分层与单源 `smoke` 入口（`scripts/smoke.sh` 与 CI 调度）：仅针对 MDF 自身仓库研发与验收（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向执行）、唯一 `smoke`（`scripts/smoke.sh` 支持 `all`/`base`/`race`/`list`，自动隔离环境变量并对整包零命中直接报错，由本地日常门禁与 CI `jobs.test` 共用，仅覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 及 6 个混合包正向锚定 review 用例与对应 19 个 `internal/*` 包 `-race`，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项 `MDF_PERF_10K=1` 性能测试与全仓双覆盖）与 `release`（发版候选全仓功能/三端/迁移/发版回归、仅在 `push` `release/**` 时并行触发的只读 `cold-start-windows` PowerShell 5.1 验证、全仓 `-race`、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。</pre>
+                  <pre class="entry-text">MDF 自身仓库三档测试分层与单源 `smoke` 入口（`scripts/smoke.sh` 与 CI 调度）：仅针对 MDF 自身仓库研发与验收（不改变目标业务仓 `mdf verify` 与裸 `go test` 原生语义），拆分 `quick`（按改动定向执行）、唯一 `smoke`（`scripts/smoke.sh` 支持 `all`/`base`/`race`/`list`，自动隔离环境变量并对整包零命中直接报错，由本地日常门禁与 CI `jobs.test` 共用，仅覆盖 14 个纯 review `internal/*` 包、`./skills/mdf` 及 6 个混合包正向锚定 review 用例与对应 19 个 `internal/*` 包 `-race`，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项 `MDF_PERF_10K=1` 性能测试与全仓双覆盖）与 `release`（发版候选全仓功能/三端/迁移/发版回归、仅在 `push` `release/**` 时并行触发的只读 `cold-start-windows` PowerShell 5.1 验证——已缩短 `boot.ps1` 冷启动矩阵子测试名以压缩 Windows `t.TempDir()` 测试目录路径并规避默认 `MAX_PATH` 限制，原生 Windows 实测待推送后由 CI 核验——全仓 `-race`、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。</pre>
                   <ul>
 
                   </ul>
@@ -614,7 +614,7 @@
     <article class="qa-item" data-qa-id="QA-03" data-priority="P0" data-status="pending">
       <div class="qa-head">
         <span class="qa-id">QA-03</span><span class="badge badge-danger">P0</span>
-        <h3 class="qa-title">纯归档范围与只读审查空集核验</h3>
+        <h3 class="qa-title">归档范围与 CR/FA 只读核查包核验</h3>
         <div class="statuses" role="group" aria-label="QA-03 验收状态">
           <button data-state="pending" aria-pressed="true">待验</button>
           <button data-state="pass" aria-pressed="false">通过</button>
@@ -623,8 +623,8 @@
         </div>
       </div>
       <div class="qa-body">
-        <p><strong>步骤</strong>检查切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。</p>
-        <p><strong>预期</strong>归档提交仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件，cr 与 fa 均确认为空集直通，且不执行任何自签落账。</p>
+        <p><strong>步骤</strong>检查尾提交及切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。</p>
+        <p><strong>预期</strong>尾提交仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；涉及非隔离测试改动时 cr 按实际非空范围交由独立复审后核录、严禁自签，fa 对空集直通且不签账。</p>
       </div>
       <label>备注<textarea class="qa-note" rows="2" aria-label="QA-03 备注"></textarea></label>
     </article>
