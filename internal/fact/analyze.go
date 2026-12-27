@@ -808,6 +808,14 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 
 	// === Dimension 5: review_rules ===
 	if reviewRulesChanged {
+		for _, d := range s1.diffs {
+			if scope.MatchesAnyPrefix(d.Path, cfgB.ReviewRules) || scope.MatchesAnyPrefix(d.Path, cfgT.ReviewRules) {
+				rep.changedRulePaths = append(rep.changedRulePaths, d.Path)
+			}
+		}
+		if len(rep.changedRulePaths) == 0 {
+			rep.changedRulePaths = []string{".mdf/config.yaml"}
+		}
 		signals = append(signals, SurfaceSignal{
 			Kind:   SignalReviewRulesChanged,
 			Reason: "review_rules configuration or files changed",
