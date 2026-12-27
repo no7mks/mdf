@@ -33,21 +33,19 @@ const (
 
 // TargetAssets holds the embedded target-version skill, bootstrapper, and CI workflow templates.
 type TargetAssets struct {
-	SkillMD         []byte
-	OpenAIYAML      []byte
-	BootShTemplate  []byte
-	BootPs1Template []byte
-	CIHeadlessYML   []byte
+	SkillMD        []byte
+	OpenAIYAML     []byte
+	BootShTemplate []byte
+	CIHeadlessYML  []byte
 }
 
 // CurrentEmbeddedAssets returns copies of the assets embedded into the running mdf binary.
 func CurrentEmbeddedAssets() TargetAssets {
 	return TargetAssets{
-		SkillMD:         append([]byte(nil), skillassets.SkillMD...),
-		OpenAIYAML:      append([]byte(nil), skillassets.OpenAIYAML...),
-		BootShTemplate:  append([]byte(nil), skillassets.BootSh...),
-		BootPs1Template: append([]byte(nil), skillassets.BootPs1...),
-		CIHeadlessYML:   append([]byte(nil), skillassets.CIHeadlessYML...),
+		SkillMD:        append([]byte(nil), skillassets.SkillMD...),
+		OpenAIYAML:     append([]byte(nil), skillassets.OpenAIYAML...),
+		BootShTemplate: append([]byte(nil), skillassets.BootSh...),
+		CIHeadlessYML:  append([]byte(nil), skillassets.CIHeadlessYML...),
 	}
 }
 
@@ -63,22 +61,15 @@ func ValidateTargetAssets(a TargetAssets) error {
 		strings.Count(string(a.BootShTemplate), bootChecksumsPlaceholder) != 1 {
 		return errcode.New(ErrBuildFailed, "target boot.sh template missing unique version/checksums placeholders")
 	}
-	if len(a.BootPs1Template) == 0 || int64(len(a.BootPs1Template)) > MaxChecksumsBytes {
-		return errcode.New(ErrBuildFailed, fmt.Sprintf("invalid target boot.ps1 size %d", len(a.BootPs1Template)))
-	}
-	if strings.Count(string(a.BootPs1Template), bootVersionPlaceholder) != 1 ||
-		strings.Count(string(a.BootPs1Template), bootChecksumsPlaceholder) != 1 {
-		return errcode.New(ErrBuildFailed, "target boot.ps1 template missing unique version/checksums placeholders")
-	}
 	if len(a.CIHeadlessYML) == 0 || int64(len(a.CIHeadlessYML)) > MaxChecksumsBytes {
 		return errcode.New(ErrBuildFailed, fmt.Sprintf("invalid target ci-headless.yml size %d", len(a.CIHeadlessYML)))
 	}
 	return nil
 }
 
-// ExportAssetsToDir writes embedded assets into outDir. When pin is non-nil, only the 4 rendered
-// thin-entry files (SKILL.md, agents/openai.yaml, boot.sh, boot.ps1) are emitted for CI verification;
-// when pin is nil, all 5 raw templates (including ci-headless.yml) are emitted for init/upgrade.
+// ExportAssetsToDir writes embedded assets into outDir. When pin is non-nil, only the 3 rendered
+// thin-entry files (SKILL.md, agents/openai.yaml, boot.sh) are emitted for CI verification;
+// when pin is nil, all 4 raw templates (including ci-headless.yml) are emitted for init/upgrade.
 func ExportAssetsToDir(outDir string, assets TargetAssets, pin *Pin) error {
 	if strings.TrimSpace(outDir) == "" {
 		return errcode.New(errcode.ErrInvalidUsage, "out-dir must be non-empty")
@@ -91,14 +82,9 @@ func ExportAssetsToDir(outDir string, assets TargetAssets, pin *Pin) error {
 	}
 
 	bootSh := assets.BootShTemplate
-	bootPs1 := assets.BootPs1Template
 	if pin != nil {
 		var err error
 		bootSh, err = RenderBootSh(assets.BootShTemplate, *pin)
-		if err != nil {
-			return err
-		}
-		bootPs1, err = RenderBootPs1(assets.BootPs1Template, *pin)
 		if err != nil {
 			return err
 		}
@@ -111,9 +97,6 @@ func ExportAssetsToDir(outDir string, assets TargetAssets, pin *Pin) error {
 		return err
 	}
 	if err := writeFileSynced(filepath.Join(outDir, "boot.sh"), bootSh, 0o755); err != nil {
-		return err
-	}
-	if err := writeFileSynced(filepath.Join(outDir, "boot.ps1"), bootPs1, 0o644); err != nil {
 		return err
 	}
 	if pin == nil {
@@ -179,21 +162,16 @@ func ExportAssetsFromBinary(ctx context.Context, verifiedBinPath string) (Target
 	if err != nil {
 		return TargetAssets{}, err
 	}
-	bootPs1, err := readBounded("boot.ps1", MaxChecksumsBytes)
-	if err != nil {
-		return TargetAssets{}, err
-	}
 	ciYML, err := readBounded("ci-headless.yml", MaxChecksumsBytes)
 	if err != nil {
 		return TargetAssets{}, err
 	}
 
 	assets := TargetAssets{
-		SkillMD:         skillMD,
-		OpenAIYAML:      openAIYAML,
-		BootShTemplate:  bootSh,
-		BootPs1Template: bootPs1,
-		CIHeadlessYML:   ciYML,
+		SkillMD:        skillMD,
+		OpenAIYAML:     openAIYAML,
+		BootShTemplate: bootSh,
+		CIHeadlessYML:  ciYML,
 	}
 	if err := ValidateTargetAssets(assets); err != nil {
 		return TargetAssets{}, err
@@ -235,25 +213,6 @@ func RenderBootSh(tmpl []byte, pin Pin) ([]byte, error) {
 	gotVer, gotSum, ok := config.ExtractBootShPin(rendered)
 	if !ok || gotVer != ver || gotSum != pin.ChecksumsSHA256 {
 		return nil, errcode.New(ErrBuildFailed, "rendered boot.sh failed ExtractBootShPin self-check")
-	}
-	return []byte(rendered), nil
-}
-
-// RenderBootPs1 renders boot.ps1 placeholders for pin and verifies ExtractBootPs1Pin round-trips cleanly.
-func RenderBootPs1(tmpl []byte, pin Pin) ([]byte, error) {
-	ver := pinAnchorVersion(pin)
-	if err := config.ValidatePinPairFormat(ver, pin.ChecksumsSHA256); err != nil {
-		return nil, err
-	}
-	s := string(tmpl)
-	if strings.Count(s, bootVersionPlaceholder) != 1 || strings.Count(s, bootChecksumsPlaceholder) != 1 {
-		return nil, errcode.New(ErrBuildFailed, "boot.ps1 template missing unique placeholders")
-	}
-	rendered := strings.Replace(s, bootVersionPlaceholder, ver, 1)
-	rendered = strings.Replace(rendered, bootChecksumsPlaceholder, pin.ChecksumsSHA256, 1)
-	gotVer, gotSum, ok := config.ExtractBootPs1Pin(rendered)
-	if !ok || gotVer != ver || gotSum != pin.ChecksumsSHA256 {
-		return nil, errcode.New(ErrBuildFailed, "rendered boot.ps1 failed ExtractBootPs1Pin self-check")
 	}
 	return []byte(rendered), nil
 }
@@ -430,7 +389,7 @@ func EnsureManagedGitignore(existing []byte) []byte {
 	return buf.Bytes()
 }
 
-// StageSlotOptions configures StageSlot, invoked by boot.{sh,ps1} via `__dist stage-slot`.
+// StageSlotOptions configures StageSlot, invoked by boot.sh via `__dist stage-slot`.
 type StageSlotOptions struct {
 	Dir                  string
 	Track                Track
@@ -752,7 +711,6 @@ func verifyManagedThinEntryOnDisk(repoRoot string, pin Pin) error {
 		".agents/skills/mdf/SKILL.md",
 		".agents/skills/mdf/agents/openai.yaml",
 		".agents/skills/mdf/boot.sh",
-		".agents/skills/mdf/boot.ps1",
 	} {
 		full := filepath.Join(repoRoot, filepath.FromSlash(rel))
 		fi, err := os.Lstat(full)

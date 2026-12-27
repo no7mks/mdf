@@ -266,8 +266,8 @@ func startMockReleaseServer(t *testing.T, hostBinPath string) *mockReleaseServer
 		t.Fatal(err)
 	}
 	hostTarget := HostTarget()
-	assets := make(map[string][]byte, 6)
-	sums := make(map[string]string, 6)
+	assets := make(map[string][]byte, 4)
+	sums := make(map[string]string, 4)
 	for _, tgt := range SupportedTargets() {
 		name := tgt.AssetName()
 		if tgt == hostTarget {
@@ -329,17 +329,13 @@ func TestEmbedRenderConfigPinAndGitignore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// RenderBootSh & RenderBootPs1 self-verify via ExtractBootShPin/ExtractBootPs1Pin.
+	// RenderBootSh self-verifies via ExtractBootShPin.
 	shBytes, err := RenderBootSh(assets.BootShTemplate, pin)
 	if err != nil {
 		t.Fatalf("RenderBootSh failed: %v", err)
 	}
-	psBytes, err := RenderBootPs1(assets.BootPs1Template, pin)
-	if err != nil {
-		t.Fatalf("RenderBootPs1 failed: %v", err)
-	}
-	if strings.Contains(string(shBytes), bootVersionPlaceholder) || strings.Contains(string(psBytes), bootChecksumsPlaceholder) {
-		t.Fatal("rendered boot scripts still contain placeholder")
+	if strings.Contains(string(shBytes), bootVersionPlaceholder) || strings.Contains(string(shBytes), bootChecksumsPlaceholder) {
+		t.Fatal("rendered boot script still contains placeholder")
 	}
 
 	// UpdateRepoConfigPin preserves comments, blank lines, and modules while keeping PinOnlyConfigChange true.
@@ -394,7 +390,7 @@ func TestEmbedRenderConfigPinAndGitignore(t *testing.T) {
 		t.Fatalf("ExportAssetsToDir(pin) failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(pinOut, "ci-headless.yml")); !os.IsNotExist(err) {
-		t.Fatal("pinned export must emit only the 4 managed thin entry files")
+		t.Fatal("pinned export must emit only the 3 managed thin entry files")
 	}
 }
 
@@ -714,10 +710,7 @@ func TestUpgradeRollbackHalfBrokenRecoveryAndPreserveCIN4B4(t *testing.T) {
 		t.Fatalf("upgrade --with-ci did not update mdf-ci.yml")
 	}
 
-	// Positive 3: Half-broken recovery (delete boot.ps1 and corrupt boot.sh) -> unpinned --force still rejects cleanly, Upgrade converges in one step (B4).
-	if err := os.Remove(filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")); err != nil {
-		t.Fatal(err)
-	}
+	// Positive 3: Half-broken recovery (corrupt boot.sh) -> unpinned --force still rejects cleanly, Upgrade converges in one step (B4).
 	if err := os.WriteFile(filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh"), []byte("#!/bin/sh\nMDF_VERSION=\"v0.0.1\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	// ErrUnsupportedPlatform indicates GOOS/GOARCH is outside the 6-platform release matrix.
+	// ErrUnsupportedPlatform indicates GOOS/GOARCH is outside the 4-platform release matrix.
 	ErrUnsupportedPlatform errcode.Code = "ERR_DIST_UNSUPPORTED_PLATFORM"
 	// ErrAssetFetchFailed indicates failure fetching or reading checksums.txt or binary assets, or size limit exceeded.
 	ErrAssetFetchFailed errcode.Code = "ERR_DIST_FETCH_FAILED"
@@ -40,11 +40,9 @@ var supportedTargets = []Target{
 	{GOOS: "darwin", GOARCH: "arm64"},
 	{GOOS: "linux", GOARCH: "amd64"},
 	{GOOS: "linux", GOARCH: "arm64"},
-	{GOOS: "windows", GOARCH: "amd64"},
-	{GOOS: "windows", GOARCH: "arm64"},
 }
 
-// SupportedTargets returns a fresh copy of the 6-platform release matrix in ASCII ascending asset-name order.
+// SupportedTargets returns a fresh copy of the 4-platform release matrix in ASCII ascending asset-name order.
 func SupportedTargets() []Target {
 	out := make([]Target, len(supportedTargets))
 	copy(out, supportedTargets)
@@ -56,7 +54,7 @@ func HostTarget() Target {
 	return Target{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}
 }
 
-// ParseTarget constructs and validates a Target against the 6-platform whitelist.
+// ParseTarget constructs and validates a Target against the 4-platform whitelist.
 func ParseTarget(goos, goarch string) (Target, error) {
 	t := Target{GOOS: goos, GOARCH: goarch}
 	if err := t.Validate(); err != nil {
@@ -65,7 +63,7 @@ func ParseTarget(goos, goarch string) (Target, error) {
 	return t, nil
 }
 
-// Validate checks whether t is within the 6-platform release whitelist.
+// Validate checks whether t is within the 4-platform release whitelist.
 func (t Target) Validate() error {
 	for _, s := range supportedTargets {
 		if t == s {
@@ -75,20 +73,13 @@ func (t Target) Validate() error {
 	return errcode.New(ErrUnsupportedPlatform, fmt.Sprintf("unsupported platform %s/%s", t.GOOS, t.GOARCH))
 }
 
-// AssetName returns the deterministic release asset filename (e.g. mdf-linux-amd64, mdf-windows-arm64.exe).
+// AssetName returns the deterministic release asset filename (e.g. mdf-linux-amd64).
 func (t Target) AssetName() string {
-	name := "mdf-" + t.GOOS + "-" + t.GOARCH
-	if t.GOOS == "windows" {
-		return name + ".exe"
-	}
-	return name
+	return "mdf-" + t.GOOS + "-" + t.GOARCH
 }
 
-// BinaryName returns the executable filename stored inside a cache slot ("mdf" or "mdf.exe").
+// BinaryName returns the executable filename stored inside a cache slot ("mdf").
 func (t Target) BinaryName() string {
-	if t.GOOS == "windows" {
-		return "mdf.exe"
-	}
 	return "mdf"
 }
 

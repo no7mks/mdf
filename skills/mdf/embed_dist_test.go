@@ -21,11 +21,6 @@ func TestDistAssetsEmbedInvariants(t *testing.T) {
 			placeholders: []string{"__MDF_VERSION__", "__MDF_CHECKSUMS_SHA256__"},
 		},
 		{
-			name:         "boot.ps1",
-			data:         skillassets.BootPs1,
-			placeholders: []string{"__MDF_VERSION__", "__MDF_CHECKSUMS_SHA256__"},
-		},
-		{
 			name: "ci-headless.yml",
 			data: skillassets.CIHeadlessYML,
 		},

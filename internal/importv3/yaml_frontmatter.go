@@ -88,7 +88,7 @@ func renderV4AgentsManagedBlock(nl string) string {
 		"",
 		"## Mars Development Flow (MDF v4)",
 		"",
-		"- 通过本仓受管入口调用 MDF：`sh .agents/skills/mdf/boot.sh <cmd>`（Windows 使用 `boot.ps1`），或使用全局 `mdf` CLI；运行 `mdf help` 查看可用命令。",
+		"- 通过本仓受管入口调用 MDF：`sh .agents/skills/mdf/boot.sh <cmd>`，或使用全局 `mdf` CLI；运行 `mdf help` 查看可用命令。",
 		"- 事实页（`docs/system/**`、`docs/user-guide/**`）描述当前检出版本的可观察契约；一条契约只住一页，修改行为时同步核对源码与事实页。",
 		"- 交付前按 `trunk` 主干流执行 `mdf status`、`mdf verify`、`mdf cr`、`mdf fa` 与 `mdf check`；需要变更记录时通过 `mdf consolidate` 维护 `changes/unreleased/<slug>.md`。",
 		"- 临时文件与报告放入 `.mdf/tmp/` 或 `.test-reports/`（确保根 `.gitignore` 含 `/.mdf/tmp/` 与 `/.test-reports/`），不提交临时产物；失败先读已有日志与报告。",

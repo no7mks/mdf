@@ -205,13 +205,11 @@ func TestEvaluateCoreRulesAndP13ThinEntryUpgrade(t *testing.T) {
 	ver := "v4.1.0"
 	sum := strings.Repeat("a", 64)
 	shContent := "#!/bin/sh\nMDF_VERSION=\"" + ver + "\"\nMDF_CHECKSUMS_SHA256=\"" + sum + "\"\n"
-	psContent := "$MdfVersion = \"" + ver + "\"\n$MdfChecksumsSha256 = \"" + sum + "\"\n"
 
 	mustWrite(".mdf/config.yaml", "mdf_version: "+ver+"\nmdf_checksums_sha256: "+sum+"\ntrunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"false\"\n    docs:\n      - docs/system/a.md\n")
 	mustWrite(".agents/skills/mdf/SKILL.md", "# skill\n")
 	mustWrite(".agents/skills/mdf/agents/openai.yaml", "name: mdf\n")
 	mustWrite(".agents/skills/mdf/boot.sh", shContent)
-	mustWrite(".agents/skills/mdf/boot.ps1", psContent)
 	runGitRoute(t, repo, "add", ".")
 	runGitRoute(t, repo, "commit", "-m", "chore: pure thin-entry upgrade")
 

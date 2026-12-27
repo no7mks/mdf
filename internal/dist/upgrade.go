@@ -97,7 +97,6 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		planned := []string{
 			".agents/skills/mdf/SKILL.md",
 			".agents/skills/mdf/agents/openai.yaml",
-			".agents/skills/mdf/boot.ps1",
 			".agents/skills/mdf/boot.sh",
 			".mdf/config.yaml",
 		}
@@ -170,10 +169,6 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	if err != nil {
 		return UpgradeResult{}, err
 	}
-	bootPs1, err := RenderBootPs1(assets.BootPs1Template, pin)
-	if err != nil {
-		return UpgradeResult{}, err
-	}
 
 	cfgPath := filepath.Join(opts.RepoRoot, ".mdf", "config.yaml")
 	var existingCfgBytes []byte
@@ -193,7 +188,6 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		{RelPath: ".agents/skills/mdf/SKILL.md", Data: assets.SkillMD, Perm: 0o644},
 		{RelPath: ".agents/skills/mdf/agents/openai.yaml", Data: assets.OpenAIYAML, Perm: 0o644},
 		{RelPath: ".agents/skills/mdf/boot.sh", Data: bootSh, Perm: 0o755},
-		{RelPath: ".agents/skills/mdf/boot.ps1", Data: bootPs1, Perm: 0o644},
 	}
 
 	ciPath := filepath.Join(opts.RepoRoot, ".github", "workflows", "mdf-ci.yml")

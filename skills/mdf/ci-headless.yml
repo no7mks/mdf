@@ -143,11 +143,11 @@ jobs:
 
           [ -d .agents/skills/mdf ] && [ ! -L .agents/skills/mdf ] || fail ERR_CHECK_FAILED ".agents/skills/mdf missing or symlink"
           ACTUAL_LIST="$(cd .agents/skills/mdf && find . -mindepth 1 \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort)"
-          EXPECTED_LIST="$(printf 'SKILL.md\nagents/openai.yaml\nboot.ps1\nboot.sh\n')"
+          EXPECTED_LIST="$(printf 'SKILL.md\nagents/openai.yaml\nboot.sh\n')"
           if [ "$ACTUAL_LIST" != "$EXPECTED_LIST" ]; then
             fail ERR_CHECK_FAILED ".agents/skills/mdf file set mismatch: got [$ACTUAL_LIST]"
           fi
-          for rel in SKILL.md agents/openai.yaml boot.sh boot.ps1; do
+          for rel in SKILL.md agents/openai.yaml boot.sh; do
             cand=".agents/skills/mdf/$rel"
             [ -f "$cand" ] && [ ! -L "$cand" ] || fail ERR_CHECK_FAILED "$cand must be a regular non-symlink file"
             cmp -s "$TMP_ASSETS/$rel" "$cand" || fail ERR_CHECK_FAILED "$cand does not byte-match verified $VER template"
@@ -160,9 +160,6 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          # Windows runner equivalent:
-          #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1 check --against "$BASE_SHA"
-          #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .agents/skills/mdf/boot.ps1 verify --against "$BASE_SHA"
           BASE_SHA="${MDF_CI_BASE_SHA:-}"
           if [ -z "$BASE_SHA" ]; then
             if [ -n "${PR_BASE_SHA:-}" ]; then

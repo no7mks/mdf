@@ -1562,7 +1562,7 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 		t.Fatal("AGENTS.md without markers must remain untouched")
 	}
 
-	// Half-damaged pin (boot.sh without boot.ps1) under pinned --apply without --force -> ERR_PIN_MISMATCH!
+	// Half-damaged pin (boot.sh without config pin) under pinned --apply without --force -> ERR_PIN_MISMATCH!
 	writeFile(t, repo2, ".agents/skills/mdf/boot.sh", "#!/bin/sh\nMDF_VERSION=\"v4.0.0\"\nMDF_CHECKSUMS_SHA256=\""+strings.Repeat("a", 64)+"\"\n")
 	_, err = Run(context.Background(), Options{
 		RepoRoot:        repo2,

@@ -15,7 +15,6 @@ func TestManagedThinEntryIsolationBoundaryAndS2Consistency(t *testing.T) {
 		".agents/skills/mdf/SKILL.md",
 		".agents/skills/mdf/agents/openai.yaml",
 		".agents/skills/mdf/boot.sh",
-		".agents/skills/mdf/boot.ps1",
 	} {
 		if !scope.IsManagedThinEntryPath(p) {
 			t.Errorf("IsManagedThinEntryPath(%q) = false, want true", p)
@@ -26,6 +25,7 @@ func TestManagedThinEntryIsolationBoundaryAndS2Consistency(t *testing.T) {
 	}
 
 	for _, p := range []string{
+		".agents/skills/mdf/boot.ps1",
 		".agents/skills/mdf/mdf_entry.py",
 		".agents/skills/mdf/rogue.sh",
 		".agents/skills/mdf/extra/file.txt",
@@ -83,7 +83,7 @@ func TestManagedThinEntryIsolationBoundaryAndS2Consistency(t *testing.T) {
 		t.Fatalf("modifying .agents/skills/mdf/mdf_entry.py must trigger conservative Verify, got %+v", proj.Worktree.Verify)
 	}
 
-	// Pure upgrade touching only pin-only .mdf/config.yaml + 4 managed thin entry files -> EmptyScope for CR, Verify, Fact; non-empty for Check.
+	// Pure upgrade touching only pin-only .mdf/config.yaml + 3 managed thin entry files -> EmptyScope for CR, Verify, Fact; non-empty for Check.
 	sha1 := strings.Repeat("a", 64)
 	sha2 := strings.Repeat("b", 64)
 	baseCfgYAML := []byte("trunk: v4\nmerge_mode: pr\nmdf_version: \"v4.0.0\"\nmdf_checksums_sha256: \"" + sha1 + "\"\n")
@@ -101,14 +101,12 @@ func TestManagedThinEntryIsolationBoundaryAndS2Consistency(t *testing.T) {
 		".agents/skills/mdf/SKILL.md":           {Mode: "100644", OID: "s1"},
 		".agents/skills/mdf/agents/openai.yaml": {Mode: "100644", OID: "o1"},
 		".agents/skills/mdf/boot.sh":            {Mode: "100755", OID: "b1"},
-		".agents/skills/mdf/boot.ps1":           {Mode: "100644", OID: "p1"},
 	})
 	wUpgraded := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
 		".mdf/config.yaml":                      {Mode: "100644", OID: "c2"},
 		".agents/skills/mdf/SKILL.md":           {Mode: "100644", OID: "s2"},
 		".agents/skills/mdf/agents/openai.yaml": {Mode: "100644", OID: "o2"},
 		".agents/skills/mdf/boot.sh":            {Mode: "100755", OID: "b2"},
-		".agents/skills/mdf/boot.ps1":           {Mode: "100644", OID: "p2"},
 	})
 	projUp := scope.Project(scope.ProjectInput{
 		RepoRoot:         "/repo/pinned",
