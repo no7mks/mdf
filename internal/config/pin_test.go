@@ -77,34 +77,6 @@ func TestExtractBootShAndPs1PinStrict(t *testing.T) {
 			})
 		}
 	})
-
-	t.Run("boot.ps1 valid and invalid forms", func(t *testing.T) {
-		valid := "# ps1\r\n$MdfVersion = 'v4.0.0'\r\n$MdfChecksumsSha256 = '" + sha64 + "'\r\nSet-StrictMode -Version Latest\r\nif ($MdfVersion -eq 'v4.0.0') {}\r\n"
-		v, s, ok := ExtractBootPs1Pin(valid)
-		if !ok || v != "v4.0.0" || s != sha64 {
-			t.Fatalf("ExtractBootPs1Pin valid = (%q, %q, %v)", v, s, ok)
-		}
-
-		badCases := []struct {
-			name    string
-			content string
-		}{
-			{"old alias key rejected", "$MDF_VERSION = 'v4.0.0'\n$MDF_CHECKSUMS_SHA256 = '" + sha64 + "'\n"},
-			{"case-variant duplicate at tail", "$MdfVersion = 'v4.0.0'\n$MdfChecksumsSha256 = '" + sha64 + "'\nSet-StrictMode -Version Latest\n$mdfversion = 'v9.9.9'\n"},
-			{"case-variant checksums duplicate at tail", "$MdfVersion = 'v4.0.0'\n$MdfChecksumsSha256 = '" + sha64 + "'\nSet-StrictMode -Version Latest\n$MDFCHECKSUMSSHA256='" + sha64 + "'\n"},
-			{"out of header after Set-StrictMode", "Set-StrictMode -Version Latest\n$MdfVersion = 'v4.0.0'\n$MdfChecksumsSha256 = '" + sha64 + "'\n"},
-			{"dollar expansion in value", "$MdfVersion = \"$env:VER\"\n$MdfChecksumsSha256 = '" + sha64 + "'\n"},
-			{"backtick escape in value", "$MdfVersion = \"v4.`0.0\"\n$MdfChecksumsSha256 = '" + sha64 + "'\n"},
-			{"unclosed quote", "$MdfVersion = 'v4.0.0\n$MdfChecksumsSha256 = '" + sha64 + "'\n"},
-		}
-		for _, tc := range badCases {
-			t.Run(tc.name, func(t *testing.T) {
-				if v, s, ok := ExtractBootPs1Pin(tc.content); ok {
-					t.Fatalf("ExtractBootPs1Pin unexpectedly succeeded: v=%q s=%q", v, s)
-				}
-			})
-		}
-	})
 }
 
 func TestInspectThinEntrySymlinkAndPairedRecoveryN4B1(t *testing.T) {
@@ -123,19 +95,14 @@ func TestInspectThinEntrySymlinkAndPairedRecoveryN4B1(t *testing.T) {
 
 	outside := filepath.Join(t.TempDir(), "outside-boot.sh")
 	validSh := "#!/bin/sh\nMDF_VERSION=\"v4.0.0\"\nMDF_CHECKSUMS_SHA256=\"" + sha64 + "\"\n"
-	validPs := "$MdfVersion = 'v4.0.0'\n$MdfChecksumsSha256 = '" + sha64 + "'\n"
 	if err := os.WriteFile(outside, []byte(validSh), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	shPath := filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh")
-	psPath := filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")
 
 	// Symlink boot.sh must be rejected with ERR_PIN_MISMATCH without modifying repo.
 	if err := os.Symlink(outside, shPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(psPath, []byte(validPs), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	before := testutil.SnapshotDir(t, repo)
@@ -143,29 +110,11 @@ func TestInspectThinEntrySymlinkAndPairedRecoveryN4B1(t *testing.T) {
 	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
 	testutil.AssertRepoUnchanged(t, repo, before)
 
-	// Symlink boot.ps1 must also be rejected.
+	// Paired recovery: replace symlink with valid regular boot.sh -> LoadEffective succeeds.
 	if err := os.Remove(shPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(shPath, []byte(validSh), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(psPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, psPath); err != nil {
-		t.Fatal(err)
-	}
-	before2 := testutil.SnapshotDir(t, repo)
-	_, err = LoadEffective(repo, Overrides{})
-	testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
-	testutil.AssertRepoUnchanged(t, repo, before2)
-
-	// Paired recovery: replace symlink with valid regular boot.ps1 -> LoadEffective succeeds.
-	if err := os.Remove(psPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(psPath, []byte(validPs), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadEffective(repo, Overrides{}); err != nil {

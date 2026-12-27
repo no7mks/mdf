@@ -467,13 +467,8 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 		srv41.force404.Store(false)
 		assertBootErrCode(t, code, stdout, stderr, ErrAssetFetchFailed)
 
-		// Half-broken pin mismatch (appended duplicate anchor, subshell anchor in boot.sh, and same-line PS anchor in boot.ps1) -> ERR_PIN_MISMATCH, zero writes, then Upgrade recovers!
+		// Half-broken pin mismatch (appended duplicate anchor and subshell anchor in boot.sh) -> ERR_PIN_MISMATCH, zero writes, then Upgrade recovers!
 		rawBoot, err := os.ReadFile(bootSh)
-		if err != nil {
-			t.Fatal(err)
-		}
-		bootPs1 := filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")
-		rawPs1, err := os.ReadFile(bootPs1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -491,20 +486,6 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 
 		// 2) Subshell assignment `(MDF_VERSION="v9.9.9")` in boot.sh with MDF_NO_SHIM=1 + warm cache + `help` (S1 alignment: `help` does not run LoadEffective, so boot.sh itself must reject)
 		if err := os.WriteFile(bootSh, append(append([]byte(nil), rawBoot...), []byte("\n(MDF_VERSION=\"v9.9.9\")\n")...), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		code, stdout, stderr = runSubprocess(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + shimCache,
-			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
-		}, "/bin/sh", bootSh, "help")
-		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
-
-		// 3) Same-line second `$MdfVersion` assignment in boot.ps1 with MDF_NO_SHIM=1 + warm cache + `help` (S1 alignment)
-		if err := os.WriteFile(bootSh, rawBoot, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(bootPs1, append(append([]byte(nil), rawPs1...), []byte("\nif ($MdfVersion -eq \"x\") { $MdfVersion = \"v9.9.9\" }\n")...), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		code, stdout, stderr = runSubprocess(t, repo, []string{
@@ -548,10 +529,6 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		psBytes, err := RenderBootPs1(assets.BootPs1Template, pin)
-		if err != nil {
-			t.Fatal(err)
-		}
 		cfgBytes, err := UpdateRepoConfigPin(nil, pin, "main", "pr")
 		if err != nil {
 			t.Fatal(err)
@@ -561,7 +538,6 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 			".agents/skills/mdf/SKILL.md":           assets.SkillMD,
 			".agents/skills/mdf/agents/openai.yaml": assets.OpenAIYAML,
 			".agents/skills/mdf/boot.sh":            shBytes,
-			".agents/skills/mdf/boot.ps1":           psBytes,
 		} {
 			full := filepath.Join(repo, filepath.FromSlash(rel))
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -595,11 +571,9 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 		wrongSHA := strings.Repeat("e", 40)
 		wrongPin, _ := ParsePin(wrongSHA, "source:"+wrongSHA)
 		wSh, _ := RenderBootSh(assets.BootShTemplate, wrongPin)
-		wPs, _ := RenderBootPs1(assets.BootPs1Template, wrongPin)
 		wCfg, _ := UpdateRepoConfigPin(nil, wrongPin, "main", "pr")
 		_ = os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), wCfg, 0o644)
 		_ = os.WriteFile(filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh"), wSh, 0o755)
-		_ = os.WriteFile(filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1"), wPs, 0o644)
 
 		poisonDir, poisonMarker := makePoisonedPATH(t)
 		badCache := filepath.Join(t.TempDir(), "bad-src-cache")
@@ -614,147 +588,16 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 			t.Fatal("poisoned PATH mdf executed on source rev mismatch")
 		}
 	})
-}
 
-func findPowerShellBin() string {
-	for _, name := range []string{"pwsh", "powershell"} {
-		if p, err := exec.LookPath(name); err == nil {
-			return p
-		}
-	}
-	return ""
-}
-
-func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
-	psBin := findPowerShellBin()
-	if psBin == "" {
-		t.Skip("pwsh/powershell not found in PATH; skipping real PowerShell cold-start E2E (never faked with static checks)")
-	}
-	t.Parallel()
-
-	bin40 := getSharedHostMDFBin(t)
-	srv40 := startMockReleaseServer(t, bin40)
-	bin41 := getSharedV41VariantBin(t)
-	srv41 := startMockReleaseServer(t, bin41)
-
-	runPs1 := func(t *testing.T, dir string, extraEnv []string, ps1Path string, args ...string) (int, string, string) {
-		t.Helper()
-		fullArgs := append([]string{"-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1Path}, args...)
-		return runSubprocess(t, dir, extraEnv, psBin, fullArgs...)
-	}
-
-	t.Run("cold start, Level1/2 verify, Directory::Move contention, collision/obstruction, hot cache, spaces/quotes/CRLF", func(t *testing.T) {
-		parent := t.TempDir()
-		repo := filepath.Join(parent, "ps repo 'with spaces'")
-		if err := os.MkdirAll(repo, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		gitEnv := cleanGitEnv(os.Environ())
-		for _, args := range [][]string{
-			{"init"},
-			{"config", "user.name", "MDF PS"},
-			{"config", "user.email", "ps@example.invalid"},
-			{"config", "commit.gpgsign", "false"},
-		} {
-			cmd := exec.Command("git", args...)
-			cmd.Dir = repo
-			cmd.Env = gitEnv
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", args, err, out)
-			}
-		}
-		_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("# ps sample\n"), 0o644)
-		for _, args := range [][]string{{"add", "."}, {"commit", "-m", "init"}} {
-			cmd := exec.Command("git", args...)
-			cmd.Dir = repo
-			cmd.Env = gitEnv
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", args, err, out)
-			}
-		}
-
+	t.Run("slot digest collision, obstructed malformed .ready cleanup, and in-place recovery", func(t *testing.T) {
+		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.0.0", srv40.checksumsSHA, srv40.server.URL, initCache)
-		cfgCRLF := "# ps comment\r\nmdf_version: \"v4.0.0\" # ver\r\nmdf_checksums_sha256: '" + srv40.checksumsSHA + "'\r\ntrunk: main\r\nmerge_mode: pr\r\n"
-		_ = os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(cfgCRLF), 0o644)
-		bootPs1 := filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")
-
-		// 1) Level 1 tamper -> binary download count == 0 & cacheRoot untouched.
-		coldCache := filepath.Join(t.TempDir(), "ps-cold-cache")
-		srv40.binDownloads.Store(0)
-		srv40.tamperSum.Store(true)
-		code, stdout, stderr := runPs1(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + coldCache,
-			"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-		}, bootPs1, "status")
-		srv40.tamperSum.Store(false)
-		assertBootErrCode(t, code, stdout, stderr, ErrChecksumMismatch)
-		if got := srv40.binDownloads.Load(); got != 0 {
-			t.Fatalf("boot.ps1 Level 1 tamper still downloaded binary %d times", got)
-		}
-		if _, err := os.Stat(coldCache); !os.IsNotExist(err) {
-			t.Fatal("boot.ps1 Level 1 tamper created cacheRoot")
-		}
-
-		// 2) Level 2 tamper -> ERR_DIST_CHECKSUM_MISMATCH & cacheRoot untouched.
-		srv40.tamperBin.Store(true)
-		code, stdout, stderr = runPs1(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + coldCache,
-			"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-		}, bootPs1, "status")
-		srv40.tamperBin.Store(false)
-		assertBootErrCode(t, code, stdout, stderr, ErrChecksumMismatch)
-		if _, err := os.Stat(coldCache); !os.IsNotExist(err) {
-			t.Fatal("boot.ps1 Level 2 tamper created cacheRoot")
-		}
-
-		// 3) 4-process concurrent cold start Directory::Move contention -> all exit 0, zero .tmp.* residue.
-		raceCache := filepath.Join(t.TempDir(), "ps-race-cache")
-		const workers = 4
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		errs := make([]string, workers)
-		for i := 0; i < workers; i++ {
-			i := i
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				code, stdout, stderr := runPs1(t, repo, []string{
-					"MDF_NO_SHIM=1",
-					"MDF_CACHE_HOME=" + raceCache,
-					"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-				}, bootPs1, "status")
-				if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
-					errs[i] = fmt.Sprintf("pwsh worker %d failed: code=%d stdout=%q stderr=%q", i, code, stdout, stderr)
-				}
-			}()
-		}
-		close(start)
-		wg.Wait()
-		for _, e := range errs {
-			if e != "" {
-				t.Fatal(e)
-			}
-		}
-
-		// 4) Hot cache offline pass-through.
-		srv40.force404.Store(true)
-		code, stdout, stderr = runPs1(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + raceCache,
-			"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-		}, bootPs1, "status")
-		srv40.force404.Store(false)
-		if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
-			t.Fatalf("boot.ps1 hot-cache offline failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
-
-		// 5) Digest collision slot classification -> ERR_DIST_CHECKSUM_MISMATCH.
+		bootSh := filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh")
 		pin40, _ := ParsePin("v4.0.0", srv40.checksumsSHA)
-		collCache := filepath.Join(t.TempDir(), "ps-coll-cache")
+
+		// 1) Slot prefix digest collision -> ERR_DIST_CHECKSUM_MISMATCH, zero side effects.
+		collCache := filepath.Join(t.TempDir(), "sh-coll-cache")
 		collSlot, _ := SlotDir(collCache, pin40, HostTarget())
 		if err := os.MkdirAll(filepath.Join(collSlot, "skill", "agents"), 0o755); err != nil {
 			t.Fatal(err)
@@ -774,199 +617,102 @@ func TestBootPs1RealColdStartMatrixN4B5(t *testing.T) {
 			GOOS:               HostTarget().GOOS,
 			GOARCH:             HostTarget().GOARCH,
 		}, "", "  ")
-		_ = os.WriteFile(filepath.Join(collSlot, ".ready"), collMarker, 0o644)
-		code, stdout, stderr = runPs1(t, repo, []string{
+		if err := os.WriteFile(filepath.Join(collSlot, ".ready"), collMarker, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repoSnap0 := testutil.SnapshotDir(t, repo)
+		collSnap := testutil.SnapshotDir(t, collSlot)
+		code, stdout, stderr := runSubprocess(t, repo, []string{
 			"MDF_NO_SHIM=1",
 			"MDF_CACHE_HOME=" + collCache,
 			"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-		}, bootPs1, "status")
+		}, "/bin/sh", bootSh, "status")
 		assertBootErrCode(t, code, stdout, stderr, ErrChecksumMismatch)
+		testutil.AssertRepoUnchanged(t, repo, repoSnap0)
+		testutil.AssertRepoUnchanged(t, collSlot, collSnap)
 
-		// 6) Obstructed slot classification -> ERR_INTERNAL and custom file preserved untouched.
-		obsCache := filepath.Join(t.TempDir(), "ps-obs-cache")
+		// 2) Obstructed slot with malformed .ready -> __dist stage-slot returns ERR_INTERNAL,
+		// cleans own work_tmp & stage_dir, preserves user file & sibling .tmp.* dirs, and recovers in-place once cleared (#103).
+		obsCache := filepath.Join(t.TempDir(), "sh-obs-cache")
+		shWorkTmp := filepath.Join(t.TempDir(), "sh-work-tmp")
+		if err := os.MkdirAll(shWorkTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		obsSlot, _ := SlotDir(obsCache, pin40, HostTarget())
+		slotParent := filepath.Dir(obsSlot)
 		if err := os.MkdirAll(obsSlot, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		customFile := filepath.Join(obsSlot, "keep-me.txt")
-		_ = os.WriteFile(customFile, []byte("precious"), 0o644)
-		code, stdout, stderr = runPs1(t, repo, []string{
+		if err := os.WriteFile(filepath.Join(obsSlot, ".ready"), []byte(`{}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(obsSlot, "keep-me.txt"), []byte("slot-precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		otherStageDir := filepath.Join(slotParent, ".tmp.999999.otherproc00000000")
+		if err := os.MkdirAll(otherStageDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherStageDir, "in-flight.txt"), []byte("other-stage"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		otherWorkDir := filepath.Join(shWorkTmp, "mdf-boot-work.otherproc")
+		if err := os.MkdirAll(otherWorkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(otherWorkDir, "keep.txt"), []byte("other-work"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		repoSnap := testutil.SnapshotDir(t, repo)
+		slotSnap := testutil.SnapshotDir(t, obsSlot)
+		otherStageSnap := testutil.SnapshotDir(t, otherStageDir)
+		otherWorkSnap := testutil.SnapshotDir(t, otherWorkDir)
+
+		runEnv := []string{
 			"MDF_NO_SHIM=1",
 			"MDF_CACHE_HOME=" + obsCache,
 			"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-		}, bootPs1, "status")
+			"TMPDIR=" + shWorkTmp,
+		}
+		code, stdout, stderr = runSubprocess(t, repo, runEnv, "/bin/sh", bootSh, "status")
 		assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
-		if raw, err := os.ReadFile(customFile); err != nil || string(raw) != "precious" {
-			t.Fatalf("obstructed slot custom file not preserved: err=%v raw=%q", err, raw)
+		testutil.AssertRepoUnchanged(t, repo, repoSnap)
+		testutil.AssertRepoUnchanged(t, obsSlot, slotSnap)
+		testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
+		testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
+
+		parentEntries, err := os.ReadDir(slotParent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range parentEntries {
+			if e.Name() != filepath.Base(obsSlot) && e.Name() != filepath.Base(otherStageDir) {
+				t.Fatalf("obstructed stage left unexpected entry %q in %s", e.Name(), slotParent)
+			}
+		}
+		workEntries, err := os.ReadDir(shWorkTmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range workEntries {
+			if strings.HasPrefix(e.Name(), "mdf-boot-work.") && e.Name() != filepath.Base(otherWorkDir) {
+				t.Fatalf("obstructed stage leaked own work_tmp %q in %s", e.Name(), shWorkTmp)
+			}
 		}
 
-		// 7) Paired negative cases (F1 / #103): valid JSON .ready with missing fields or non-object root
-		// under StrictMode -> exact mdf: [ERR_INTERNAL], empty stdout, zero uncaught PS exceptions,
-		// original slot & other-process temp files untouched, own WorkTmp & StageDir cleaned up,
-		// and in-place recovery succeeds once obstruction is cleared.
-		malformedReadyCases := []struct {
-			name      string
-			readyJSON string
-			recover   bool
-		}{
-			{name: "empty-object", readyJSON: `{}`, recover: true},
-			{name: "missing-pin", readyJSON: `{"schema_version":1}`, recover: false},
-			{name: "missing-fields", readyJSON: `{"schema_version":1,"pin_checksums_sha256":"` + srv40.checksumsSHA + `"}`, recover: false},
-			{name: "json-array", readyJSON: `[]`, recover: false},
+		// Paired #103 recovery: clear obstruction -> boot.sh succeeds in-place while sibling temp dirs stay intact.
+		if err := os.RemoveAll(obsSlot); err != nil {
+			t.Fatal(err)
 		}
-		for _, tc := range malformedReadyCases {
-			tc := tc
-			t.Run("malformed-ready/"+tc.name, func(t *testing.T) {
-				t.Parallel()
-				jsonObsCache := filepath.Join(t.TempDir(), "ps-json-obs-"+tc.name)
-				psWorkTmp := filepath.Join(t.TempDir(), "ps-work-tmp-"+tc.name)
-				if err := os.MkdirAll(psWorkTmp, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				jsonObsSlot, _ := SlotDir(jsonObsCache, pin40, HostTarget())
-				slotParent := filepath.Dir(jsonObsSlot)
-				if err := os.MkdirAll(jsonObsSlot, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(jsonObsSlot, ".ready"), []byte(tc.readyJSON), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(jsonObsSlot, "keep-me.txt"), []byte("slot-precious"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				otherStageDir := filepath.Join(slotParent, ".tmp.999999.otherproc00000000")
-				if err := os.MkdirAll(otherStageDir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				otherStageFile := filepath.Join(otherStageDir, "in-flight.txt")
-				if err := os.WriteFile(otherStageFile, []byte("other-stage"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				otherWorkDir := filepath.Join(psWorkTmp, "mdf-boot-work-999999-otherproc0000000")
-				if err := os.MkdirAll(otherWorkDir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				otherWorkFile := filepath.Join(otherWorkDir, "keep.txt")
-				if err := os.WriteFile(otherWorkFile, []byte("other-work"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-
-				repoSnap := testutil.SnapshotDir(t, repo)
-				slotSnap := testutil.SnapshotDir(t, jsonObsSlot)
-				otherStageSnap := testutil.SnapshotDir(t, otherStageDir)
-				otherWorkSnap := testutil.SnapshotDir(t, otherWorkDir)
-
-				runEnv := []string{
-					"MDF_NO_SHIM=1",
-					"MDF_CACHE_HOME=" + jsonObsCache,
-					"MDF_RELEASE_BASE_URL=" + srv40.server.URL,
-					"TMPDIR=" + psWorkTmp,
-					"TMP=" + psWorkTmp,
-					"TEMP=" + psWorkTmp,
-				}
-				code, stdout, stderr := runPs1(t, repo, runEnv, bootPs1, "status")
-				assertBootErrCode(t, code, stdout, stderr, errcode.ErrInternal)
-				for _, forbidden := range []string{"PropertyNotFoundException", "ParentContainsErrorRecordException", "cannot be found on this object"} {
-					if strings.Contains(stderr, forbidden) {
-						t.Fatalf("case %s leaked uncaught PowerShell exception (%q) in stderr:\n%s", tc.name, forbidden, stderr)
-					}
-				}
-				testutil.AssertRepoUnchanged(t, repo, repoSnap)
-				testutil.AssertRepoUnchanged(t, jsonObsSlot, slotSnap)
-				testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
-				testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
-
-				// Own StageDir (.tmp.<pid>.*) in slotParent must be cleaned up while sibling remains.
-				parentEntries, err := os.ReadDir(slotParent)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, e := range parentEntries {
-					if e.Name() != filepath.Base(jsonObsSlot) && e.Name() != filepath.Base(otherStageDir) {
-						t.Fatalf("case %s left unexpected entry %q in slotParent %s", tc.name, e.Name(), slotParent)
-					}
-				}
-				// Own WorkTmp (mdf-boot-work-<pid>-*) in psWorkTmp must be cleaned up while sibling remains.
-				workEntries, err := os.ReadDir(psWorkTmp)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, e := range workEntries {
-					if strings.HasPrefix(e.Name(), "mdf-boot-work-") && e.Name() != filepath.Base(otherWorkDir) {
-						t.Fatalf("case %s leaked own WorkTmp %q in %s", tc.name, e.Name(), psWorkTmp)
-					}
-				}
-
-				if tc.recover {
-					if err := os.RemoveAll(jsonObsSlot); err != nil {
-						t.Fatal(err)
-					}
-					code, stdout, stderr = runPs1(t, repo, runEnv, bootPs1, "status")
-					if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
-						t.Fatalf("case %s paired recovery failed: code=%d stdout=%q stderr=%q", tc.name, code, stdout, stderr)
-					}
-					if _, err := os.Stat(filepath.Join(jsonObsSlot, ".ready")); err != nil {
-						t.Fatalf("case %s recovery missing .ready: %v", tc.name, err)
-					}
-					testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
-					testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
-				}
-			})
-		}
-	})
-
-	t.Run("shim delegation, duplicate case-variant anchor rejection, and source track", func(t *testing.T) {
-		repo := testutil.InitTempGitRepo(t)
-		initCache := filepath.Join(t.TempDir(), "init-cache")
-		initPinnedSampleRepo(t, repo, "v4.1.0", srv41.checksumsSHA, srv41.server.URL, initCache)
-		bootPs1 := filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1")
-
-		// Shim delegation: v4.0.0 shim executes pinned v4.1.0.
-		shimCache := filepath.Join(t.TempDir(), "ps-shim-cache")
-		exportOut := filepath.Join(t.TempDir(), "ps-shim-export")
-		code, stdout, stderr := runPs1(t, repo, []string{
-			"MDF_SHIM=" + bin40,
-			"MDF_CACHE_HOME=" + shimCache,
-			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
-		}, bootPs1, "__dist", "export-assets", "--out-dir", exportOut)
-		if code != 0 || stderr != "" || stdout != "" {
-			t.Fatalf("boot.ps1 shim delegation failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
-		}
-		skillBytes, err := os.ReadFile(filepath.Join(exportOut, "SKILL.md"))
-		if err != nil || !strings.Contains(string(skillBytes), "v4.1.0-variant") {
-			t.Fatalf("boot.ps1 shim did not execute v4.1.0 binary")
-		}
-
-		// Appended case-variant `$mdfversion = 'v9.9.9'` -> ERR_PIN_MISMATCH.
-		rawPs, _ := os.ReadFile(bootPs1)
-		_ = os.WriteFile(bootPs1, append(rawPs, []byte("\n$mdfversion = 'v9.9.9'\n")...), 0o644)
-		code, stdout, stderr = runPs1(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + shimCache,
-			"MDF_RELEASE_BASE_URL=" + srv41.server.URL,
-		}, bootPs1, "status")
-		assertBootErrCode(t, code, stdout, stderr, errcode.ErrPinMismatch)
-
-		// Source track via pwsh.
-		srcRepo, commitSHA := getSharedRealSourceRepo(t)
-		srcCache := filepath.Join(t.TempDir(), "ps-src-cache")
-		if _, err := Upgrade(context.Background(), UpgradeOptions{
-			RepoRoot:        repo,
-			Version:         commitSHA,
-			ChecksumsSHA256: "source:" + commitSHA,
-			SourceRepo:      srcRepo,
-			CacheRoot:       srcCache,
-		}); err != nil {
-			t.Fatalf("upgrade to source track failed: %v", err)
-		}
-		freshSrcCache := filepath.Join(t.TempDir(), "ps-src-cold-cache")
-		code, stdout, stderr = runPs1(t, repo, []string{
-			"MDF_NO_SHIM=1",
-			"MDF_CACHE_HOME=" + freshSrcCache,
-			"MDF_SOURCE_REPO=" + srcRepo,
-		}, bootPs1, "status")
+		code, stdout, stderr = runSubprocess(t, repo, runEnv, "/bin/sh", bootSh, "status")
 		if code != 0 || stderr != "" || !strings.Contains(stdout, `"ok": true`) {
-			t.Fatalf("boot.ps1 source-track cold start failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			t.Fatalf("obstructed slot paired recovery failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
+		if _, err := os.Stat(filepath.Join(obsSlot, ".ready")); err != nil {
+			t.Fatalf("obstructed slot recovery missing .ready: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, otherStageDir, otherStageSnap)
+		testutil.AssertRepoUnchanged(t, otherWorkDir, otherWorkSnap)
 	})
 }

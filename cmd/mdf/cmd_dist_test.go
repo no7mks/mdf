@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -163,8 +162,8 @@ func startCLIMockReleaseServer(t *testing.T, hostBinPath string) (baseURL, check
 		t.Fatal(err)
 	}
 	host := dist.HostTarget()
-	assets := make(map[string][]byte, 6)
-	sums := make(map[string]string, 6)
+	assets := make(map[string][]byte, 4)
+	sums := make(map[string]string, 4)
 	for _, tgt := range dist.SupportedTargets() {
 		name := tgt.AssetName()
 		if tgt == host {
@@ -437,9 +436,6 @@ func runBashScript(t *testing.T, dir string, extraEnv []string, script string) (
 
 func TestCIHeadlessTemplateNonCircularE2E(t *testing.T) {
 	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("ci-headless.yml bash E2E runs on POSIX hosts")
-	}
 	bin40 := buildStaticBinary(t)
 	url40, sum40 := startCLIMockReleaseServer(t, bin40)
 	bin41 := getSharedV41CLIBin(t)

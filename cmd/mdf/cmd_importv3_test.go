@@ -298,7 +298,7 @@ print("{}")
 
 // TestGitE2EInitFromV3FakeGHAndThinEntryColdStart executes Track B real compiled `mdf` CLI +
 // persistent offline fake `gh` shim (`--repo synth/rehearsal`), pinned apply, 2nd-run noop,
-// real `/bin/sh boot.sh check --full`, and real `pwsh boot.ps1 check --full` (P-4).
+// and real `/bin/sh boot.sh check --full` (P-4).
 func TestGitE2EInitFromV3FakeGHAndThinEntryColdStart(t *testing.T) {
 	t.Parallel()
 	bin := buildStaticBinary(t)
@@ -432,30 +432,6 @@ func TestGitE2EInitFromV3FakeGHAndThinEntryColdStart(t *testing.T) {
 	shOut, shErr := shCmd.CombinedOutput()
 	if shErr != nil || !strings.Contains(string(shOut), `"ok": true`) || !strings.Contains(string(shOut), `"findings": []`) {
 		t.Fatalf("boot.sh cold-start check --full failed: err=%v\n%s", shErr, shOut)
-	}
-
-	// P-4: Real cold-start pwsh .agents/skills/mdf/boot.ps1 check --full if pwsh is available.
-	pwshBin := ""
-	for _, cand := range []string{"/private/tmp/mdf-4b-pwsh.Y9sYz4/bin/pwsh", "pwsh", "powershell"} {
-		if p, err := exec.LookPath(cand); err == nil {
-			pwshBin = p
-			break
-		}
-	}
-	if pwshBin != "" {
-		coldCachePs := filepath.Join(sandbox, "cold-ps-cache")
-		psCmd := exec.Command(pwshBin, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-			filepath.Join(repo, ".agents", "skills", "mdf", "boot.ps1"), "check", "--full")
-		psCmd.Dir = repo
-		psCmd.Env = mergeEnv(os.Environ(),
-			"MDF_CACHE_HOME="+coldCachePs,
-			"MDF_CONFIG_HOME="+cfgHome,
-			"MDF_RELEASE_BASE_URL="+relURL,
-		)
-		psOut, psErr := psCmd.CombinedOutput()
-		if psErr != nil || !strings.Contains(string(psOut), `"ok": true`) || !strings.Contains(string(psOut), `"findings": []`) {
-			t.Fatalf("boot.ps1 cold-start check --full failed: err=%v\n%s", psErr, psOut)
-		}
 	}
 
 	// Guard compile-time use of forge import if refactored.

@@ -70,14 +70,13 @@ func isDigits(s string) bool {
 	return true
 }
 
-// IsManagedThinEntryPath reports whether repo-relative POSIX path p is one of the 4 managed
+// IsManagedThinEntryPath reports whether repo-relative POSIX path p is one of the 3 managed
 // MDF v4 thin entry files under .agents/skills/mdf/.
 func IsManagedThinEntryPath(p string) bool {
 	switch p {
 	case ".agents/skills/mdf/SKILL.md",
 		".agents/skills/mdf/agents/openai.yaml",
-		".agents/skills/mdf/boot.sh",
-		".agents/skills/mdf/boot.ps1":
+		".agents/skills/mdf/boot.sh":
 		return true
 	default:
 		return false
@@ -86,7 +85,7 @@ func IsManagedThinEntryPath(p string) bool {
 
 // IsHardIsolated reports whether repo-relative POSIX path p belongs to the
 // hard-isolated narrative/maintenance domain excluded from code_digest and default verify.
-// Note: only the 4 managed downstream thin entry files under ".agents/skills/mdf/" are isolated,
+// Note: only the 3 managed downstream thin entry files under ".agents/skills/mdf/" are isolated,
 // keeping unknown scripts (e.g. legacy mdf_entry.py or rogue.sh) and this repo's own production
 // source "skills/mdf/**" inside normal code_digest and verify boundaries.
 func IsHardIsolated(p string, pinOnlyConfig bool) bool {

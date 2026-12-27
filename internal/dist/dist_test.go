@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"debug/macho"
-	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -32,14 +31,14 @@ import (
 	skillassets "github.com/no7mks/mdf/skills/mdf"
 )
 
-var flagWriteBundle = flag.String("dist.write-bundle", "", "write 6-platform release bundle to an empty out-of-repo directory")
+var flagWriteBundle = flag.String("dist.write-bundle", "", "write 4-platform release bundle to an empty out-of-repo directory")
 
 const (
 	testRevA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	testRevB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 )
 
-// --- Minimal synthetic Go binary fixtures (ELF / Mach-O / PE + inline .go.buildinfo) ---
+// --- Minimal synthetic Go binary fixtures (ELF / Mach-O + inline .go.buildinfo) ---
 
 type synthBuildInfoOpts struct {
 	pkgPath     string
@@ -253,69 +252,6 @@ func makeSynthMachO(goarch string, opts synthBuildInfoOpts) []byte {
 	return buf
 }
 
-func makeSynthPE(goarch string, opts synthBuildInfoOpts) []byte {
-	payload := makeInlineBuildInfoPayload(opts)
-	if opts.omitBuild {
-		payload = []byte("not-go-buildinfo")
-	}
-	const (
-		peOffset     = 0x80
-		coffSize     = 20
-		optHdrSize   = 240 // PE32+ OptionalHeader64
-		sectHdrSize  = 40
-		rawDataStart = 0x200
-	)
-	rawSize := ((len(payload) + 0x1ff) / 0x200) * 0x200
-	if rawSize == 0 {
-		rawSize = 0x200
-	}
-	buf := make([]byte, rawDataStart+rawSize)
-
-	// DOS header
-	buf[0] = 'M'
-	buf[1] = 'Z'
-	binary.LittleEndian.PutUint32(buf[0x3c:0x40], peOffset)
-
-	// PE signature
-	copy(buf[peOffset:peOffset+4], "PE\x00\x00")
-
-	// COFF FileHeader
-	coff := buf[peOffset+4 : peOffset+4+coffSize]
-	machine := uint16(pe.IMAGE_FILE_MACHINE_AMD64)
-	if goarch == "arm64" {
-		machine = uint16(pe.IMAGE_FILE_MACHINE_ARM64)
-	}
-	if opts.badMachine {
-		machine = uint16(pe.IMAGE_FILE_MACHINE_I386)
-	}
-	binary.LittleEndian.PutUint16(coff[0:2], machine)
-	binary.LittleEndian.PutUint16(coff[2:4], 1) // NumberOfSections
-	binary.LittleEndian.PutUint16(coff[16:18], optHdrSize)
-	binary.LittleEndian.PutUint16(coff[18:20], 0x0022) // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-
-	// PE32+ OptionalHeader64
-	opt := buf[peOffset+4+coffSize : peOffset+4+coffSize+optHdrSize]
-	binary.LittleEndian.PutUint16(opt[0:2], 0x20b)         // PE32+ magic
-	binary.LittleEndian.PutUint64(opt[24:32], 0x140000000) // ImageBase
-	binary.LittleEndian.PutUint32(opt[32:36], 0x1000)      // SectionAlignment
-	binary.LittleEndian.PutUint32(opt[36:40], 0x200)       // FileAlignment
-	binary.LittleEndian.PutUint32(opt[56:60], 0x2000)      // SizeOfImage
-	binary.LittleEndian.PutUint32(opt[60:64], rawDataStart)
-	binary.LittleEndian.PutUint32(opt[108:112], 16) // NumberOfRvaAndSizes
-
-	// SectionHeader: .data (contains inline .go.buildinfo)
-	sec := buf[peOffset+4+coffSize+optHdrSize : peOffset+4+coffSize+optHdrSize+sectHdrSize]
-	copy(sec[0:8], ".data")
-	binary.LittleEndian.PutUint32(sec[8:12], uint32(len(payload))) // VirtualSize
-	binary.LittleEndian.PutUint32(sec[12:16], 0x1000)              // VirtualAddress
-	binary.LittleEndian.PutUint32(sec[16:20], uint32(rawSize))     // SizeOfRawData
-	binary.LittleEndian.PutUint32(sec[20:24], rawDataStart)        // PointerToRawData
-	binary.LittleEndian.PutUint32(sec[36:40], 0xc0000040)          // INITIALIZED_DATA | READ | WRITE
-
-	copy(buf[rawDataStart:], payload)
-	return buf
-}
-
 func makeSynthBinary(t Target, opts synthBuildInfoOpts) []byte {
 	if opts.pkgPath == "" {
 		opts.pkgPath = DefaultMainPkgPath
@@ -340,8 +276,6 @@ func makeSynthBinary(t Target, opts synthBuildInfoOpts) []byte {
 		return makeSynthELF(t.GOARCH, opts)
 	case "darwin":
 		return makeSynthMachO(t.GOARCH, opts)
-	case "windows":
-		return makeSynthPE(t.GOARCH, opts)
 	default:
 		return nil
 	}
@@ -349,7 +283,7 @@ func makeSynthBinary(t Target, opts synthBuildInfoOpts) []byte {
 
 func makeSynthBundle(t *testing.T, dir string, rev string, mutate func(Target, *synthBuildInfoOpts)) BuildResult {
 	t.Helper()
-	assets := make(map[string]string, 6)
+	assets := make(map[string]string, 4)
 	for _, target := range SupportedTargets() {
 		opts := synthBuildInfoOpts{vcsRevision: rev}
 		if mutate != nil {
@@ -452,22 +386,24 @@ func resolveWantRevision(t *testing.T, repoRoot string) string {
 
 func TestTargetsPinAndWindowsSafePaths(t *testing.T) {
 	targets := SupportedTargets()
-	if len(targets) != 6 {
-		t.Fatalf("SupportedTargets len = %d, want 6", len(targets))
+	if len(targets) != 4 {
+		t.Fatalf("SupportedTargets len = %d, want 4", len(targets))
 	}
 	for i := 1; i < len(targets); i++ {
 		if targets[i-1].AssetName() >= targets[i].AssetName() {
 			t.Fatalf("SupportedTargets not ASCII ascending: %s >= %s", targets[i-1].AssetName(), targets[i].AssetName())
 		}
 	}
-	if _, err := ParseTarget("freebsd", "amd64"); err == nil {
-		t.Fatal("expected unsupported platform error")
-	} else {
-		testutil.AssertErrCode(t, err, ErrUnsupportedPlatform)
+	for _, unsupported := range [][2]string{{"freebsd", "amd64"}, {"windows", "arm64"}} {
+		if _, err := ParseTarget(unsupported[0], unsupported[1]); err == nil {
+			t.Fatalf("expected unsupported platform error for %s/%s", unsupported[0], unsupported[1])
+		} else {
+			testutil.AssertErrCode(t, err, ErrUnsupportedPlatform)
+		}
 	}
-	winT, err := ParseTarget("windows", "arm64")
-	if err != nil || winT.BinaryName() != "mdf.exe" || winT.AssetName() != "mdf-windows-arm64.exe" {
-		t.Fatalf("unexpected windows target: %+v err=%v", winT, err)
+	linT, err := ParseTarget("linux", "arm64")
+	if err != nil || linT.BinaryName() != "mdf" || linT.AssetName() != "mdf-linux-arm64" {
+		t.Fatalf("unexpected linux target: %+v err=%v", linT, err)
 	}
 
 	// Valid release & source pins
@@ -523,26 +459,26 @@ func TestTargetsPinAndWindowsSafePaths(t *testing.T) {
 
 	// SlotDir canonical layout (unique standard path, no ':' in source slot)
 	cacheRoot := filepath.Join(t.TempDir(), "cache")
-	relSlot, err := SlotDir(cacheRoot, pinRel, winT)
+	relSlot, err := SlotDir(cacheRoot, pinRel, linT)
 	if err != nil {
 		t.Fatalf("SlotDir release: %v", err)
 	}
-	wantRel := filepath.Join(cacheRoot, "versions", "v4.0.0", "windows-arm64", sum64[:16])
+	wantRel := filepath.Join(cacheRoot, "versions", "v4.0.0", "linux-arm64", sum64[:16])
 	if relSlot != wantRel {
 		t.Fatalf("relSlot = %q, want %q", relSlot, wantRel)
 	}
-	srcSlot, err := SlotDir(cacheRoot, pinSrc, winT)
+	srcSlot, err := SlotDir(cacheRoot, pinSrc, linT)
 	if err != nil {
 		t.Fatalf("SlotDir source: %v", err)
 	}
-	wantSrc := filepath.Join(cacheRoot, "versions", "source", "windows-arm64", testRevA)
+	wantSrc := filepath.Join(cacheRoot, "versions", "source", "linux-arm64", testRevA)
 	if srcSlot != wantSrc {
 		t.Fatalf("srcSlot = %q, want %q", srcSlot, wantSrc)
 	}
 	if strings.Contains(filepath.Base(srcSlot), ":") {
 		t.Fatalf("source slot leaf must not contain ':': %q", srcSlot)
 	}
-	if _, err := SlotDir("", pinRel, winT); err == nil {
+	if _, err := SlotDir("", pinRel, linT); err == nil {
 		t.Fatal("expected invalid usage for empty cacheRoot")
 	} else {
 		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
@@ -614,14 +550,14 @@ func TestResolveCacheRootPrecedenceAndWindowsFileURL(t *testing.T) {
 
 func TestChecksumsFormatParseAndLimit(t *testing.T) {
 	assets := map[string]string{
-		"mdf-windows-arm64.exe": strings.Repeat("6", 64),
-		"mdf-darwin-amd64":      strings.Repeat("1", 64),
+		"mdf-linux-arm64":  strings.Repeat("6", 64),
+		"mdf-darwin-amd64": strings.Repeat("1", 64),
 	}
 	formatted, err := FormatChecksums(assets)
 	if err != nil {
 		t.Fatalf("FormatChecksums: %v", err)
 	}
-	want := strings.Repeat("1", 64) + "  mdf-darwin-amd64\n" + strings.Repeat("6", 64) + "  mdf-windows-arm64.exe\n"
+	want := strings.Repeat("1", 64) + "  mdf-darwin-amd64\n" + strings.Repeat("6", 64) + "  mdf-linux-arm64\n"
 	if formatted != want {
 		t.Fatalf("formatted mismatch:\ngot:\n%q\nwant:\n%q", formatted, want)
 	}
@@ -707,12 +643,6 @@ func TestInspectBinaryFormatSyntheticMatrix(t *testing.T) {
 			exp:    BinaryExpectation{Target: Target{"darwin", "arm64"}},
 		},
 		{
-			name:   "windows_bad_machine",
-			target: Target{"windows", "amd64"},
-			data:   makeSynthBinary(Target{"windows", "amd64"}, synthBuildInfoOpts{vcsRevision: testRevA, badMachine: true}),
-			exp:    BinaryExpectation{Target: Target{"windows", "amd64"}},
-		},
-		{
 			name:   "missing_vcs_revision_git_archive",
 			target: Target{"darwin", "amd64"},
 			data:   makeSynthBinary(Target{"darwin", "amd64"}, synthBuildInfoOpts{vcsRevision: ""}),
@@ -732,9 +662,9 @@ func TestInspectBinaryFormatSyntheticMatrix(t *testing.T) {
 		},
 		{
 			name:   "wrong_module_path",
-			target: Target{"windows", "arm64"},
-			data:   makeSynthBinary(Target{"windows", "arm64"}, synthBuildInfoOpts{vcsRevision: testRevA, modPath: "example.com/evil"}),
-			exp:    BinaryExpectation{Target: Target{"windows", "arm64"}, WantModulePath: DefaultModulePath},
+			target: Target{"linux", "arm64"},
+			data:   makeSynthBinary(Target{"linux", "arm64"}, synthBuildInfoOpts{vcsRevision: testRevA, modPath: "example.com/evil"}),
+			exp:    BinaryExpectation{Target: Target{"linux", "arm64"}, WantModulePath: DefaultModulePath},
 		},
 		{
 			name:   "non_go_shell_script",
@@ -804,7 +734,7 @@ func TestBuildReleaseAssetsWithFakeRunnerAndMissingVCS(t *testing.T) {
 	if maxActive.Load() > 2 {
 		t.Fatalf("bounded concurrency exceeded: maxActive=%d > 2", maxActive.Load())
 	}
-	if len(res.Assets) != 6 || res.ChecksumsSHA256 == "" {
+	if len(res.Assets) != 4 || res.ChecksumsSHA256 == "" {
 		t.Fatalf("unexpected BuildResult: %+v", res)
 	}
 
@@ -974,7 +904,7 @@ func TestBuildReleaseAssetsCancelAndPreservation(t *testing.T) {
 		}
 		testutil.AssertRepoUnchanged(t, outDir, before)
 
-		// 2) Empty OutDir: cancel after 1/6 leaves zero partial binaries and zero checksums.txt, then normal re-run succeeds.
+		// 2) Empty OutDir: cancel after 1/4 leaves zero partial binaries and zero checksums.txt, then normal re-run succeeds.
 		outDir2 := t.TempDir()
 		before2 := testutil.SnapshotDir(t, outDir2)
 		ctx2, cancel2 := context.WithCancel(context.Background())
@@ -1004,7 +934,7 @@ func TestBuildReleaseAssetsCancelAndPreservation(t *testing.T) {
 		}
 		testutil.AssertRepoUnchanged(t, outDir2, before2)
 
-		// Paired recovery: normal re-run in same OutDir produces all 6 assets and valid checksums.txt.
+		// Paired recovery: normal re-run in same OutDir produces all 4 assets and valid checksums.txt.
 		okRes, err := BuildReleaseAssets(context.Background(), BuildOptions{
 			RepoDir:     t.TempDir(),
 			OutDir:      outDir2,
@@ -1014,7 +944,7 @@ func TestBuildReleaseAssetsCancelAndPreservation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("paired recovery BuildReleaseAssets failed: %v", err)
 		}
-		if len(okRes.Assets) != 6 || okRes.ChecksumsSHA256 == "" {
+		if len(okRes.Assets) != 4 || okRes.ChecksumsSHA256 == "" {
 			t.Fatalf("unexpected recovery BuildResult: %+v", okRes)
 		}
 		if _, err := VerifyPrebuiltBundle(context.Background(), outDir2, VerifyBundleOptions{
@@ -1716,8 +1646,6 @@ func TestReleaseWorkflowContract(t *testing.T) {
 		"mdf-darwin-arm64",
 		"mdf-linux-amd64",
 		"mdf-linux-arm64",
-		"mdf-windows-amd64.exe",
-		"mdf-windows-arm64.exe",
 		"checksums.txt",
 		"--verify-tag",
 	}
@@ -1725,6 +1653,9 @@ func TestReleaseWorkflowContract(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Errorf("release.yml missing required contract snippet %q", want)
 		}
+	}
+	if strings.Contains(content, "mdf-windows-") {
+		t.Error("release.yml must not reference Windows assets")
 	}
 	if strings.Contains(content, "--clobber") {
 		t.Error("release.yml must not use --clobber")
@@ -1744,7 +1675,7 @@ func TestReleaseWorkflowContract(t *testing.T) {
 }
 
 // TestReleasePrebuiltBundle follows the strict 5-step gating order (plan-v1.3.md §3.2 S1):
-// 1) -dist.write-bundle -> write + verify 6-platform bundle once (no MDF_TEST_TIER needed)
+// 1) -dist.write-bundle -> write + verify 4-platform bundle once (no MDF_TEST_TIER needed)
 // 2) MDF_DIST_PREBUILT_DIR -> read-only verify existing bundle (release.yml & release tier)
 // 3) testutil.RequireReleaseTier(t) -> skip in base/smoke/smoke-gobco
 // 4) GOBCO_STATS != "" -> fatal if release-tier gobco lacks MDF_DIST_PREBUILT_DIR
@@ -1950,7 +1881,7 @@ func TestEdgeCoverageTargetsChecksumsBuildAndCache(t *testing.T) {
 		t.Fatalf("BuildReleaseAssets AllowMissingVCS=true failed: %v", err)
 	}
 
-	// 4) VerifyPrebuiltBundle extra branches: missing dir, missing asset, 0-byte asset, bad checksums.txt, fewer than 6 entries
+	// 4) VerifyPrebuiltBundle extra branches: missing dir, missing asset, 0-byte asset, bad checksums.txt, fewer than 4 entries
 	vOpts := VerifyBundleOptions{WantRevision: testRevA, WantPkgPath: DefaultMainPkgPath, WantModulePath: DefaultModulePath}
 	_, err = VerifyPrebuiltBundle(context.Background(), filepath.Join(t.TempDir(), "does-not-exist"), vOpts)
 	testutil.AssertErrCode(t, err, ErrAssetFetchFailed)
@@ -1982,12 +1913,10 @@ func TestEdgeCoverageTargetsChecksumsBuildAndCache(t *testing.T) {
 	wrongNameSumDir := t.TempDir()
 	makeSynthBundle(t, wrongNameSumDir, testRevA, nil)
 	wrongEntries := map[string]string{
-		"mdf-darwin-amd64":       sum64,
-		"mdf-darwin-arm64":       sum64,
-		"mdf-linux-amd64":        sum64,
-		"mdf-linux-arm64":        sum64,
-		"mdf-windows-amd64.exe":  sum64,
-		"mdf-zz-unknown-bin.exe": sum64,
+		"mdf-darwin-amd64":   sum64,
+		"mdf-darwin-arm64":   sum64,
+		"mdf-linux-amd64":    sum64,
+		"mdf-zz-unknown-bin": sum64,
 	}
 	wrongSumTxt, _ := FormatChecksums(wrongEntries)
 	_ = os.WriteFile(filepath.Join(wrongNameSumDir, ChecksumsFilename), []byte(wrongSumTxt), 0o644)

@@ -10,26 +10,21 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 )
 
-// ThinEntryState summarizes the presence and pinned anchors of target-repo thin entry scripts.
+// ThinEntryState summarizes the presence and pinned anchors of the target-repo thin entry script.
 type ThinEntryState struct {
-	BootShPresent        bool   `json:"boot_sh_present"`
-	BootPs1Present       bool   `json:"boot_ps1_present"`
-	BootShNonRegular     bool   `json:"boot_sh_non_regular,omitempty"`
-	BootPs1NonRegular    bool   `json:"boot_ps1_non_regular,omitempty"`
-	BootShInvalidAnchor  bool   `json:"boot_sh_invalid_anchor,omitempty"`
-	BootPs1InvalidAnchor bool   `json:"boot_ps1_invalid_anchor,omitempty"`
-	BootShVersion        string `json:"boot_sh_version,omitempty"`
-	BootShChecksums      string `json:"boot_sh_checksums,omitempty"`
-	BootPs1Version       string `json:"boot_ps1_version,omitempty"`
-	BootPs1Checksums     string `json:"boot_ps1_checksums,omitempty"`
+	BootShPresent       bool   `json:"boot_sh_present"`
+	BootShNonRegular    bool   `json:"boot_sh_non_regular,omitempty"`
+	BootShInvalidAnchor bool   `json:"boot_sh_invalid_anchor,omitempty"`
+	BootShVersion       string `json:"boot_sh_version,omitempty"`
+	BootShChecksums     string `json:"boot_sh_checksums,omitempty"`
 }
 
-// Present reports whether either thin entry bootstrap script exists in the repository.
+// Present reports whether the thin entry bootstrap script exists in the repository.
 func (t ThinEntryState) Present() bool {
-	return t.BootShPresent || t.BootPs1Present
+	return t.BootShPresent
 }
 
-// InspectThinEntry inspects .agents/skills/mdf/boot.{sh,ps1} via os.Lstat without following symlinks
+// InspectThinEntry inspects .agents/skills/mdf/boot.sh via os.Lstat without following symlinks
 // or modifying the repository. Directories at script paths return ERR_INTERNAL; symlinks or other
 // non-regular files are flagged via *NonRegular without reading their target.
 func InspectThinEntry(repoRoot string) (ThinEntryState, error) {
@@ -60,31 +55,6 @@ func InspectThinEntry(repoRoot string) (ThinEntryState, error) {
 		return ThinEntryState{}, errcode.Wrap(errcode.ErrInternal, "stat boot.sh", err)
 	}
 
-	psPath := filepath.Join(repoRoot, ".agents", "skills", "mdf", "boot.ps1")
-	if fi, err := os.Lstat(psPath); err == nil {
-		if fi.IsDir() {
-			return ThinEntryState{}, errcode.New(errcode.ErrInternal, "read boot.ps1: path is a directory")
-		}
-		st.BootPs1Present = true
-		if !fi.Mode().IsRegular() {
-			st.BootPs1NonRegular = true
-		} else {
-			data, readErr := os.ReadFile(psPath)
-			if readErr != nil {
-				return ThinEntryState{}, errcode.Wrap(errcode.ErrInternal, "read boot.ps1", readErr)
-			}
-			ver, sum, ok := ExtractBootPs1Pin(string(data))
-			if ok {
-				st.BootPs1Version = ver
-				st.BootPs1Checksums = sum
-			} else {
-				st.BootPs1InvalidAnchor = true
-			}
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return ThinEntryState{}, errcode.Wrap(errcode.ErrInternal, "stat boot.ps1", err)
-	}
-
 	return st, nil
 }
 
@@ -104,7 +74,7 @@ func ExtractBootShPin(content string) (version, checksums string, ok bool) {
 			continue
 		}
 		if inHeader {
-			if val, matched, valid := parseHeaderAssign(line, "MDF_VERSION", false); matched {
+			if val, matched, valid := parseHeaderAssign(line, "MDF_VERSION"); matched {
 				if !valid {
 					return "", "", false
 				}
@@ -112,7 +82,7 @@ func ExtractBootShPin(content string) (version, checksums string, ok bool) {
 				version = val
 				continue
 			}
-			if val, matched, valid := parseHeaderAssign(line, "MDF_CHECKSUMS_SHA256", false); matched {
+			if val, matched, valid := parseHeaderAssign(line, "MDF_CHECKSUMS_SHA256"); matched {
 				if !valid {
 					return "", "", false
 				}
@@ -132,71 +102,12 @@ func ExtractBootShPin(content string) (version, checksums string, ok bool) {
 	return version, checksums, true
 }
 
-// ExtractBootPs1Pin strictly extracts unique top-header $MdfVersion and $MdfChecksumsSha256
-// anchors from boot.ps1. Variable name matching is ASCII case-insensitive across the entire file;
-// both keys must appear exactly once, within the top declaration region before any executable
-// statement, with safe literal values (no unclosed quotes, backticks, or '$' expansion).
-func ExtractBootPs1Pin(content string) (version, checksums string, ok bool) {
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	inHeader := true
-	verCount := 0
-	sumCount := 0
-
-	for _, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if inHeader {
-			if val, matched, valid := parseHeaderAssign(line, "$MdfVersion", true); matched {
-				if !valid {
-					return "", "", false
-				}
-				verCount++
-				version = val
-				continue
-			}
-			if val, matched, valid := parseHeaderAssign(line, "$MdfChecksumsSha256", true); matched {
-				if !valid {
-					return "", "", false
-				}
-				sumCount++
-				checksums = val
-				continue
-			}
-			inHeader = false
-		}
-		if containsPSAssign(line, "$MdfVersion") || containsPSAssign(line, "$MdfChecksumsSha256") {
-			return "", "", false
-		}
-	}
-	if verCount != 1 || sumCount != 1 || version == "" || checksums == "" {
-		return "", "", false
-	}
-	return version, checksums, true
-}
-
-func parseHeaderAssign(line, key string, caseInsensitive bool) (val string, matched bool, valid bool) {
-	if len(line) <= len(key) {
-		return "", false, false
-	}
-	prefix := line[:len(key)]
-	if caseInsensitive {
-		if !strings.EqualFold(prefix, key) {
-			return "", false, false
-		}
-	} else if prefix != key {
+func parseHeaderAssign(line, key string) (val string, matched bool, valid bool) {
+	if len(line) <= len(key) || line[:len(key)] != key {
 		return "", false, false
 	}
 	rest := line[len(key):]
-	if caseInsensitive {
-		rest = strings.TrimLeft(rest, " \t")
-	} else {
-		// POSIX shell assignment allows no space before '='; reject key prefix of a longer identifier.
-		if rest == "" || rest[0] != '=' {
-			return "", false, false
-		}
-	}
+	// POSIX shell assignment allows no space before '='; reject key prefix of a longer identifier.
 	if len(rest) == 0 || rest[0] != '=' || (len(rest) > 1 && rest[1] == '=') {
 		return "", false, false
 	}
@@ -265,38 +176,10 @@ func isShellAssignBoundary(c byte) bool {
 	return c == ' ' || c == '\t' || c == ';' || c == '&' || c == '|' || c == '('
 }
 
-func containsPSAssign(line, key string) bool {
-	lowerLine := strings.ToLower(line)
-	lowerKey := strings.ToLower(key)
-	idx := 0
-	for {
-		pos := strings.Index(lowerLine[idx:], lowerKey)
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		after := abs + len(lowerKey)
-		// Ensure key is not a prefix of a longer variable name.
-		if after < len(lowerLine) && isIdentChar(lowerLine[after]) {
-			idx = abs + 1
-			continue
-		}
-		rest := strings.TrimLeft(lowerLine[after:], " \t")
-		if len(rest) > 0 && rest[0] == '=' && (len(rest) == 1 || rest[1] != '=') {
-			return true
-		}
-		idx = abs + 1
-	}
-}
-
-func isIdentChar(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
-}
-
 // ValidateSymmetricPin enforces the strict symmetric two-sided pin invariant (#115 §3.2):
 // neither side present -> silent pass; any side present -> config must carry a strictly valid
-// dual-track pair, BOTH boot.sh and boot.ps1 must exist as regular files with valid unique top
-// anchors, and both scripts must match .mdf/config.yaml byte-for-byte.
+// dual-track pair, boot.sh must exist as a regular file with valid unique top anchors, and
+// boot.sh must match .mdf/config.yaml byte-for-byte.
 func ValidateSymmetricPin(cfg RepoConfig, thin ThinEntryState) error {
 	hasCfgVer := cfg.MDFVersion != ""
 	hasCfgSum := cfg.MDFChecksumsSHA256 != ""
@@ -312,26 +195,17 @@ func ValidateSymmetricPin(cfg RepoConfig, thin ThinEntryState) error {
 	if err := ValidatePinPairFormat(cfg.MDFVersion, cfg.MDFChecksumsSHA256); err != nil {
 		return err
 	}
-	if !thin.BootShPresent || !thin.BootPs1Present {
-		return errcode.New(errcode.ErrPinMismatch, "both .agents/skills/mdf/boot.sh and boot.ps1 must be present when pinning is active")
+	if !thin.BootShPresent {
+		return errcode.New(errcode.ErrPinMismatch, ".agents/skills/mdf/boot.sh must be present when pinning is active")
 	}
 	if thin.BootShNonRegular {
 		return errcode.New(errcode.ErrPinMismatch, "boot.sh must be a regular non-symlink file")
 	}
-	if thin.BootPs1NonRegular {
-		return errcode.New(errcode.ErrPinMismatch, "boot.ps1 must be a regular non-symlink file")
-	}
 	if thin.BootShInvalidAnchor {
 		return errcode.New(errcode.ErrPinMismatch, "boot.sh pin anchors are missing, duplicated, or invalid")
 	}
-	if thin.BootPs1InvalidAnchor {
-		return errcode.New(errcode.ErrPinMismatch, "boot.ps1 pin anchors are missing, duplicated, or invalid")
-	}
 	if thin.BootShVersion != cfg.MDFVersion || thin.BootShChecksums != cfg.MDFChecksumsSHA256 {
 		return errcode.New(errcode.ErrPinMismatch, "boot.sh pin does not match .mdf/config.yaml")
-	}
-	if thin.BootPs1Version != cfg.MDFVersion || thin.BootPs1Checksums != cfg.MDFChecksumsSHA256 {
-		return errcode.New(errcode.ErrPinMismatch, "boot.ps1 pin does not match .mdf/config.yaml")
 	}
 	return nil
 }
