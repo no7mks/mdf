@@ -126,7 +126,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.ExplicitAgainst && opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 
 	resolved := resolveCandidateContext(opts, cand)
@@ -232,7 +232,7 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 	if opts.Projection.BranchKind == scope.BranchDeploy {
 		return Report{}, nil, errcode.New(errcode.ErrWorktreeProtected, "cannot run mdf cr --check in protected deploy worktree")
@@ -513,19 +513,6 @@ func newBaseReport(mode string, cand Candidate, opts Options, resolved candidate
 		BaseOID:      opts.Probe.BaseOID,
 		HeadOID:      opts.Probe.HeadOID,
 		Warnings:     append([]string(nil), resolved.warnings...),
-	}
-}
-
-func baseStateNotFoundErr(state gitprobe.BaseState, targetRef string) error {
-	switch state {
-	case gitprobe.BaseUnborn:
-		return errcode.New(errcode.ErrTargetNotFound, "HEAD is unborn (no commits yet)")
-	case gitprobe.BaseTargetMissing:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q not found locally", targetRef))
-	case gitprobe.BaseDisjoint:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("no common ancestor between %q and HEAD", targetRef))
-	default:
-		return errcode.New(errcode.ErrTargetNotFound, fmt.Sprintf("target ref %q base is unresolved (%s)", targetRef, state))
 	}
 }
 

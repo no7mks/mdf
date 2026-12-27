@@ -1910,3 +1910,24 @@ func TestProbeOnBeforeWave2HashSnapshot(t *testing.T) {
 		t.Fatalf("unexpected DiffRecords: %+v", got.DiffRecords)
 	}
 }
+
+func TestBaseStateError(t *testing.T) {
+	if err := BaseStateError(BaseResolved, "v4"); err != nil {
+		t.Fatalf("BaseResolved must return nil, got %v", err)
+	}
+	for _, tc := range []struct {
+		state BaseState
+		want  string
+	}{
+		{BaseUnborn, "unborn"},
+		{BaseTargetMissing, `"v4" not found locally`},
+		{BaseDisjoint, `no common ancestor between "v4" and HEAD`},
+		{BaseState("unknown"), "unresolved (unknown)"},
+	} {
+		err := BaseStateError(tc.state, "v4")
+		testutil.AssertErrCode(t, err, errcode.ErrTargetNotFound)
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("BaseStateError(%q) = %q, want substring %q", tc.state, err.Error(), tc.want)
+		}
+	}
+}

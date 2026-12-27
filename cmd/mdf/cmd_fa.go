@@ -238,6 +238,11 @@ func runFAWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 	if err != nil {
 		return err
 	}
+	if cliArgs.explicitAgainst {
+		if err := gitprobe.BaseStateError(probeRes.BaseState, eff.TargetRef); err != nil {
+			return err
+		}
+	}
 	if afterProbe != nil {
 		afterProbe(repo.Root)
 	}

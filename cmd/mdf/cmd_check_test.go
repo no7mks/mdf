@@ -913,3 +913,70 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, snapRec)
 	})
 }
+
+func TestGitCheckExplicitAgainstTargetNotFoundAndAngleBracketSpaces(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	repo := testutil.InitTempGitRepo(t)
+	runGitE2E(t, repo, "branch", "-M", "v4")
+	writeFile := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n")
+	writeFile("pkg/a/my file.go", "package a\n")
+	writeFile("docs/system/a/my spec.md", "# Spec\n")
+	writeFile("docs/system/a/overview.md", "# Module A\nSee [spec](<my spec.md>) and [code](<../../../pkg/a/my file.go>).\n")
+	runGitE2E(t, repo, "add", ".")
+	runGitE2E(t, repo, "commit", "-m", "base")
+	runGitE2E(t, repo, "checkout", "-b", "feat/space-link")
+
+	// 1) Valid CommonMark angle-bracket links with spaces pass check --full without false dead_link / orphan_fact_doc.
+	before := testutil.SnapshotDir(t, repo)
+	code, _, stderr := runCLI(t, bin, repo, "check", "--full")
+	if code != 0 || stderr != "" {
+		t.Fatalf("valid angle-bracket space links must pass check --full: code=%d stderr=%q", code, stderr)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// 2) #103 paired negative: explicit --against nonexistent MUST fail ERR_TARGET_NOT_FOUND with zero side effects.
+	for _, args := range [][]string{
+		{"check", "--against", "nonexistent"},
+		{"validate", "--against", "nonexistent"},
+	} {
+		c, out, errS := runCLI(t, bin, repo, args...)
+		testutil.AssertExitErrCode(t, c, out, errS, 1, errcode.ErrTargetNotFound)
+		testutil.AssertRepoUnchanged(t, repo, before)
+	}
+
+	// Paired recovery with valid --against v4 passes.
+	code, _, stderr = runCLI(t, bin, repo, "check", "--against", "v4")
+	if code != 0 || stderr != "" {
+		t.Fatalf("recovery check --against v4 failed: code=%d stderr=%q", code, stderr)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// 3) Deleting linked space-named file breaks unchanged overview.md with exact full path, and restores cleanly.
+	if err := os.Remove(filepath.Join(repo, "docs", "system", "a", "my spec.md")); err != nil {
+		t.Fatal(err)
+	}
+	beforeDel := testutil.SnapshotDir(t, repo)
+	code, out, stderr := runCLI(t, bin, repo, "check", "--against", "v4")
+	testutil.AssertExitErrCode(t, code, out, stderr, 1, errcode.ErrCheckFailed)
+	if !strings.Contains(stderr, "docs/system/a/my spec.md") {
+		t.Fatalf("expected full un-truncated deleted path in stderr, got: %q", stderr)
+	}
+	testutil.AssertRepoUnchanged(t, repo, beforeDel)
+
+	writeFile("docs/system/a/my spec.md", "# Spec\n")
+	code, _, stderr = runCLI(t, bin, repo, "check", "--against", "v4")
+	if code != 0 || stderr != "" {
+		t.Fatalf("recovery after restoring my spec.md failed: code=%d stderr=%q", code, stderr)
+	}
+}

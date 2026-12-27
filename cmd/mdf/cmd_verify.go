@@ -277,6 +277,11 @@ func runVerify(ctx *Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if cliArgs.against != "" {
+		if err := gitprobe.BaseStateError(probeRes.BaseState, eff.TargetRef); err != nil {
+			return err
+		}
+	}
 
 	var bindingSpecs []workitem.RegressionSpec
 	if slug := deriveDeliverySlug(probeRes.Branch); slug != "" {

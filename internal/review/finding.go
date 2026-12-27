@@ -118,7 +118,7 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	}
 	cand := normalizeCandidate(opts.Candidate)
 	if opts.Probe.BaseState != gitprobe.BaseResolved {
-		return Report{}, nil, baseStateNotFoundErr(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
+		return Report{}, nil, gitprobe.BaseStateError(opts.Probe.BaseState, opts.EffectiveConfig.TargetRef)
 	}
 	if opts.Projection.BranchKind == scope.BranchDeploy || opts.Projection.BranchKind == scope.BranchDetached {
 		return Report{}, nil, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf cr --record in %s worktree", opts.Projection.BranchKind))

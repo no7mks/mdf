@@ -587,7 +587,7 @@ func PrepareUpdate(opts Options, checkFindings []CheckFinding) (UpdatePlan, *dis
 	if plan.EmptyScope {
 		return plan, nil, nil
 	}
-	hint := buildUpdateHint(opts, plan)
+	hint := buildUpdateHint(opts, plan, rep.ReviewRules)
 	return plan, hint, nil
 }
 
@@ -633,12 +633,22 @@ func ComputeImpactNotice(cfg config.RepoConfig, changedDocs []string) []ImpactNo
 	return out
 }
 
+func appendReviewRulePaths(dst []string, rules []scope.TreeRef) []string {
+	for _, r := range rules {
+		dst = append(dst, r.Path)
+	}
+	return dst
+}
+
 func buildAuditHint(opts Options, rep AuditReport) *dispatch.Hint {
 	scopePaths := make([]string, 0, len(rep.PrimaryDocs)+len(rep.RelatedDocs))
 	scopePaths = append(scopePaths, rep.PrimaryDocs...)
 	scopePaths = append(scopePaths, rep.RelatedDocs...)
 	if len(scopePaths) == 0 {
+		scopePaths = append(scopePaths, rep.DeletedFactDocs...)
 		scopePaths = append(scopePaths, rep.ImpactedSources...)
+		scopePaths = appendReviewRulePaths(scopePaths, rep.ReviewRules)
+		scopePaths = sortedUnique(scopePaths)
 	}
 	return &dispatch.Hint{
 		Role:           "fact_audit",
@@ -649,12 +659,16 @@ func buildAuditHint(opts Options, rep AuditReport) *dispatch.Hint {
 	}
 }
 
-func buildUpdateHint(opts Options, plan UpdatePlan) *dispatch.Hint {
-	scopePaths := make([]string, 0, len(plan.PrimaryDocs)+len(plan.RelatedDocs)+len(plan.SuggestedNewDocs))
+func buildUpdateHint(opts Options, plan UpdatePlan, reviewRules []scope.TreeRef) *dispatch.Hint {
+	scopePaths := make([]string, 0, len(plan.PrimaryDocs)+len(plan.RelatedDocs)+len(plan.DeletedFactDocs)+len(plan.SuggestedNewDocs))
 	scopePaths = append(scopePaths, plan.PrimaryDocs...)
 	scopePaths = append(scopePaths, plan.RelatedDocs...)
+	scopePaths = append(scopePaths, plan.DeletedFactDocs...)
 	for _, sug := range plan.SuggestedNewDocs {
 		scopePaths = append(scopePaths, sug.SuggestedPath)
+	}
+	if len(scopePaths) == 0 {
+		scopePaths = appendReviewRulePaths(scopePaths, reviewRules)
 	}
 	return &dispatch.Hint{
 		Role:     "fact_update",
