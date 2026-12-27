@@ -590,3 +590,174 @@ func TestReleaseE2E_StartSupportWithWorkItemPreflight(t *testing.T) {
 		t.Fatalf("expected persisted delivery binding for #99, got b=%+v ok=%v err=%v", b, ok, err)
 	}
 }
+
+// TestReleaseUnpublishedLandingNeverShortCircuitsOrClosesOut covers #49/#78/#117:
+// When a release/* branch has NOT been published (no annotated tag v<ver>, PublishedCommit==""),
+// even if its local cache is wiped at cutpoint C (so CheckLanding sees is-ancestor(C, targetTip)==true),
+// `mdf pr`, `mdf merge`, `mdf deliver`, and `mdf close-out` must NEVER falsely report merged/close-out
+// or delete the unpublished release worktree/branch, and must recover cleanly once published & merged.
+func TestReleaseUnpublishedLandingNeverShortCircuitsOrClosesOut(t *testing.T) {
+	t.Parallel()
+	mkCfg := func(mode string) string {
+		return fmt.Sprintf(`trunk: v4
+merge_mode: %s
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh -c 'true'"
+    docs:
+      - docs/system/app.md
+`, mode)
+	}
+
+	// Single shared repo+bare fixture exercises both PR mode (with pre-advanced origin & remote-only tag recovery)
+	// and local mode (with local publish -> merge -> close-out recovery).
+	baseDir, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr"))
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/app.md", "# app\n\n[app.go](../../pkg/app/app.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat(app): initial")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	startRel := func(ver string) string {
+		t.Helper()
+		c, o, e := runInProc(repo, "start", "release", ver)
+		if c != 0 || e != "" {
+			t.Fatalf("start release %s failed: %d %q %q", ver, c, o, e)
+		}
+		var envOut struct {
+			Data struct {
+				WorktreePath string `json:"worktree_path"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(o), &envOut); err != nil {
+			t.Fatal(err)
+		}
+		return envOut.Data.WorktreePath
+	}
+
+	// 1) PR mode: cache-wiped unpublished release/v1.0.0 with pre-advanced bare origin/v4.
+	prRelWT := startRel("1.0.0")
+	commonDir := runGitDel(t, prRelWT, "rev-parse", "--git-common-dir")
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(prRelWT, commonDir)
+	}
+	_ = os.RemoveAll(filepath.Join(commonDir, "mdf", "deliveries"))
+
+	other := filepath.Join(t.TempDir(), "other")
+	runGitDel(t, filepath.Dir(other), "clone", bare, other)
+	writeFileDel(t, other, "adv.txt", "adv\n")
+	runGitDel(t, other, "add", ".")
+	runGitDel(t, other, "commit", "-m", "chore: advance origin/v4")
+	runGitDel(t, other, "push", "origin", "v4")
+
+	prReg := NewRegistry()
+	prDeps := prWatchDeps{Client: &fakePRClientDelivery{}}
+	prReg.Register(newPRCommand(prDeps))
+	prReg.Register(newMergeCommand(prDeps))
+	prReg.Register(newCloseOutCommand(prDeps))
+
+	snapPR := testutil.SnapshotDir(t, baseDir)
+	for _, tc := range []struct {
+		dir  string
+		args []string
+	}{
+		{prRelWT, []string{"pr", "--dry-run"}},
+		{prRelWT, []string{"pr", "--no-watch"}},
+		{prRelWT, []string{"merge", "--dry-run"}},
+		{prRelWT, []string{"merge"}},
+		{repo, []string{"close-out", "--branch", "release/v1.0.0", "--dry-run"}},
+		{repo, []string{"close-out", "--branch", "release/v1.0.0"}},
+	} {
+		var outBuf, errBuf bytes.Buffer
+		rc := executeWithRegistryAt(prReg, tc.dir, tc.args, &outBuf, &errBuf)
+		testutil.AssertExitErrCode(t, rc, outBuf.String(), errBuf.String(), 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snapPR)
+	}
+	if _, statErr := os.Stat(prRelWT); statErr != nil {
+		t.Fatalf("unpublished release worktree was deleted: %v", statErr)
+	}
+	// `deliver --until consolidate` stops at consolidate without fetch or landing.merged=true.
+	c, o, e := runInProc(prRelWT, "deliver", "--until", "consolidate")
+	if c != 0 || e != "" || !strings.Contains(o, `"status": "stopped_until"`) || !strings.Contains(o, `"next_stage": "consolidate"`) || strings.Contains(o, `"merged": true`) {
+		t.Fatalf("deliver --until consolidate unexpected: code=%d err=%q out=%s", c, e, o)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snapPR)
+
+	// PR recovery: once remote annotated tag v1.0.0 is published & merged into origin/v4,
+	// deleting BOTH local delivery cache AND local tag still closes out via remote tag truth.
+	c, o, e = runInProc(prRelWT, "consolidate", "--date", "2026-12-28")
+	if c != 0 || e != "" {
+		t.Fatalf("pr consolidate failed: %d %q %q", c, o, e)
+	}
+	runGitDel(t, prRelWT, "add", ".")
+	runGitDel(t, prRelWT, "commit", "-m", "chore(release): consolidate v1.0.0")
+	rPR := runGitDel(t, prRelWT, "rev-parse", "HEAD")
+	runGitDel(t, prRelWT, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", rPR)
+	runGitDel(t, prRelWT, "push", "origin", "release/v1.0.0", "refs/tags/v1.0.0")
+	runGitDel(t, other, "fetch", "origin")
+	runGitDel(t, other, "merge", "--no-ff", "-m", "merge release/v1.0.0", "origin/release/v1.0.0")
+	runGitDel(t, other, "push", "origin", "v4")
+	_ = os.RemoveAll(filepath.Join(commonDir, "mdf", "deliveries"))
+	runGitDel(t, repo, "tag", "-d", "v1.0.0")
+
+	var outCO, errCO bytes.Buffer
+	rcCO := executeWithRegistryAt(prReg, repo, []string{"close-out", "--branch", "release/v1.0.0"}, &outCO, &errCO)
+	if rcCO != 0 || errCO.Len() != 0 || !strings.Contains(outCO.String(), `"worktree_removed": true`) || !strings.Contains(outCO.String(), `"local_branch_removed": true`) {
+		t.Fatalf("pr recovery close-out with remote-only tag failed: rc=%d err=%q out=%s", rcCO, errCO.String(), outCO.String())
+	}
+
+	// 2) Local mode on the same repo: pull v1.0.0 into local v4, switch to local mode, add v1.1.0 change.
+	runGitDel(t, repo, "fetch", "origin", "v4", "refs/tags/v1.0.0:refs/tags/v1.0.0")
+	runGitDel(t, repo, "merge", "--ff-only", "FETCH_HEAD")
+	writeFileDel(t, repo, ".mdf/config.yaml", mkCfg("local"))
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 2 }\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat(app): v1.1.0 change in local mode")
+
+	localRelWT := startRel("1.1.0")
+	_ = os.RemoveAll(filepath.Join(commonDir, "mdf", "deliveries"))
+
+	snapLocal := testutil.SnapshotDir(t, baseDir)
+	for _, tc := range []struct {
+		dir  string
+		args []string
+	}{
+		{localRelWT, []string{"merge", "--dry-run"}},
+		{localRelWT, []string{"merge"}},
+		{repo, []string{"close-out", "--branch", "release/v1.1.0"}},
+	} {
+		c, o, e = runInProc(tc.dir, tc.args...)
+		testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snapLocal)
+	}
+
+	// Local recovery: consolidate -> verify --full -> publish -> merge -> close-out succeeds.
+	c, o, e = runInProc(localRelWT, "consolidate", "--date", "2026-12-28")
+	if c != 0 || e != "" {
+		t.Fatalf("local consolidate failed: %d %q %q", c, o, e)
+	}
+	runGitDel(t, localRelWT, "add", ".")
+	runGitDel(t, localRelWT, "commit", "-m", "chore(release): consolidate v1.1.0")
+	c, o, e = runInProc(localRelWT, "verify", "--full", "--candidate", "head")
+	if c != 0 || e != "" {
+		t.Fatalf("local verify --full failed: %d %q %q", c, o, e)
+	}
+	c, o, e = runInProc(localRelWT, "publish")
+	if c != 0 || e != "" {
+		t.Fatalf("local publish failed: %d %q %q", c, o, e)
+	}
+	c, o, e = runInProc(localRelWT, "merge")
+	if c != 0 || e != "" || !strings.Contains(o, `"status": "merged"`) {
+		t.Fatalf("local merge failed: %d %q %q", c, o, e)
+	}
+	c, o, e = runInProc(repo, "close-out", "--branch", "release/v1.1.0")
+	if c != 0 || e != "" || !strings.Contains(o, `"worktree_removed": true`) {
+		t.Fatalf("local close-out failed: %d %q %q", c, o, e)
+	}
+}

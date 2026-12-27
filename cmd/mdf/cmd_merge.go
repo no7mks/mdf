@@ -222,6 +222,10 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
+	canShortCircuit := func(l pr.LandingState) bool {
+		return l.Merged && !unpublishedRelease && !isAmbiguousUncommittedBase(l, meta.BaseOID, probeRes, proj)
+	}
 	if err := guardSupportBackflow(gitRunner, repo.Root, eff, probeRes, meta); err != nil {
 		return err
 	}
@@ -256,7 +260,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			Client:       client,
 			Exec:         execRunner,
 		})
-		if lErr == nil && dryLanding.Merged {
+		if lErr == nil && canShortCircuit(dryLanding) {
 			plan, pErr := route.Evaluate(bg, route.Input{
 				Mode:            route.ModeGateH,
 				Repo:            repo,
@@ -271,18 +275,20 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			if pErr != nil {
 				return pErr
 			}
-			return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
-				Status:        "already_merged",
-				DryRun:        true,
-				FetchSkipped:  eff.Repo.MergeMode == "pr",
-				AlreadyMerged: true,
-				NextStage:     route.StageCloseOut,
-				Branch:        probeRes.Branch,
-				TargetRef:     eff.TargetRef,
-				HeadOID:       probeRes.HeadOID,
-				Landing:       &dryLanding,
-				Route:         plan,
-			}, plan.Warnings)
+			if plan.RemoteMerged {
+				return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
+					Status:        "already_merged",
+					DryRun:        true,
+					FetchSkipped:  eff.Repo.MergeMode == "pr",
+					AlreadyMerged: true,
+					NextStage:     plan.NextStage,
+					Branch:        probeRes.Branch,
+					TargetRef:     eff.TargetRef,
+					HeadOID:       probeRes.HeadOID,
+					Landing:       &dryLanding,
+					Route:         plan,
+				}, plan.Warnings)
+			}
 		}
 
 		plan, err := route.Evaluate(bg, route.Input{
@@ -343,7 +349,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		Client:       nil,
 		Exec:         execRunner,
 	})
-	if lErr == nil && localLanding.Merged {
+	if lErr == nil && canShortCircuit(localLanding) {
 		if eff.Repo.MergeMode == "local" {
 			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, localLanding)
 		}
@@ -364,7 +370,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if fErr != nil {
 			return fErr
 		}
-		if freshLanding.Merged {
+		if canShortCircuit(freshLanding) {
 			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 		}
 	}
@@ -384,8 +390,8 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	if blockErr := gateHBlockError(plan); blockErr != nil {
-		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged {
+		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
 			}
 		}
@@ -405,8 +411,8 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	})
 	if wiErr != nil {
 		if eff.Repo.MergeMode == "pr" {
-			if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 {
-				if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged {
+			if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+				if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 					return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
 				}
 			}
@@ -439,7 +445,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if freshLanding.Merged {
+		if canShortCircuit(freshLanding) {
 			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 		}
 	}
@@ -503,10 +509,13 @@ func writeAlreadyMergedOutput(
 	if err != nil {
 		return err
 	}
+	if !plan.RemoteMerged {
+		return gateHBlockError(plan)
+	}
 	return writeEnvelopeJSON(ctx.Stdout, "merge", mergeCommandOutput{
 		Status:        "already_merged",
 		AlreadyMerged: true,
-		NextStage:     route.StageCloseOut,
+		NextStage:     plan.NextStage,
 		Branch:        probeRes.Branch,
 		TargetRef:     eff.TargetRef,
 		HeadOID:       probeRes.HeadOID,

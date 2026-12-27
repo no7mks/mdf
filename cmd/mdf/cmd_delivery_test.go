@@ -2572,3 +2572,103 @@ func TestDeliveryPRWatchFailureReportsPRAndResumes(t *testing.T) {
 		t.Fatalf("reused auth watch failure stderr unexpected: %q", errS)
 	}
 }
+
+// TestDeliveryUncommittedZeroCommitBranchNoFalseMerged covers #49/#78:
+// On a zero-commit delivery branch (B == H) with no <slug>.json cache and uncommitted worktree edits (W != H),
+// `mdf pr` and `mdf merge` (both --dry-run and formal) must NOT falsely report status=merged/already_merged
+// or next_stage=close-out and must perform zero git fetch / zero .git writes, recovering cleanly after commit.
+func TestDeliveryUncommittedZeroCommitBranchNoFalseMerged(t *testing.T) {
+	t.Parallel()
+	bin := getSharedDeliveryBin(t)
+	env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
+
+	mkCfg := func(mode string) string {
+		return fmt.Sprintf("trunk: v4\nmerge_mode: %s\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n", mode)
+	}
+
+	// Single shared repo+bare fixture exercises both PR mode (with pre-advanced origin) and local mode.
+	baseDir, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr"))
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore: base")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	// Advance bare origin/v4 so any premature fetch would mutate local .git/objects & refs/remotes.
+	other := filepath.Join(t.TempDir(), "other")
+	runGitDel(t, filepath.Dir(other), "clone", bare, other)
+	writeFileDel(t, other, "remote.txt", "adv\n")
+	runGitDel(t, other, "add", ".")
+	runGitDel(t, other, "commit", "-m", "chore: advance remote v4")
+	runGitDel(t, other, "push", "origin", "v4")
+
+	cli := &fakePRClientDelivery{
+		createFn: func(in forge.CreatePRInput) (forge.PullRequest, error) {
+			h := runGitDel(t, repo, "rev-parse", "HEAD")
+			return forge.PullRequest{Number: 55, State: "open", SameRepo: true, HeadRef: in.Head, BaseRef: in.Base, HeadSHA: h}, nil
+		},
+	}
+	reg := NewRegistry()
+	deps := prWatchDeps{Client: cli}
+	reg.Register(newPRCommand(deps))
+	reg.Register(newMergeCommand(deps))
+
+	// 1) PR mode: branch without <slug>.json cache and uncommitted edit (B == H, W != H).
+	runGitDel(t, repo, "checkout", "-b", "feat/dirty-zero-pr")
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+
+	snapPR := testutil.SnapshotDir(t, baseDir)
+	for _, args := range [][]string{
+		{"pr", "--dry-run"},
+		{"pr", "--no-watch"},
+		{"merge", "--dry-run"},
+		{"merge"},
+	} {
+		var outBuf, errBuf bytes.Buffer
+		rc := executeWithRegistryAt(reg, repo, args, &outBuf, &errBuf)
+		testutil.AssertExitErrCode(t, rc, outBuf.String(), errBuf.String(), 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snapPR)
+	}
+	if cli.createN != 0 || cli.mergeN != 0 {
+		t.Fatalf("blocked dirty-zero branch must not create/merge PR: createN=%d mergeN=%d", cli.createN, cli.mergeN)
+	}
+
+	// Paired in-place PR recovery: commit change, pass 3 domains -> pr --no-watch creates PR #55.
+	runGitDel(t, repo, "add", "pkg/a/a.go")
+	runGitDel(t, repo, "commit", "-m", "feat: commit v2")
+	passAllThreeDomains(t, bin, repo, env)
+	var outBuf, errBuf bytes.Buffer
+	rc := executeWithRegistryAt(reg, repo, []string{"pr", "--no-watch"}, &outBuf, &errBuf)
+	if rc != 0 || errBuf.Len() != 0 || !strings.Contains(outBuf.String(), `"status": "created"`) || cli.createN != 1 {
+		t.Fatalf("pr mode recovery failed: rc=%d err=%q out=%s createN=%d", rc, errBuf.String(), outBuf.String(), cli.createN)
+	}
+
+	// 2) Local mode on the same repo: switch v4 to merge_mode=local, branch without cache + uncommitted W edit.
+	runGitDel(t, repo, "checkout", "v4")
+	writeFileDel(t, repo, ".mdf/config.yaml", mkCfg("local"))
+	runGitDel(t, repo, "add", ".mdf/config.yaml")
+	runGitDel(t, repo, "commit", "-m", "chore: switch to local mode")
+	runGitDel(t, repo, "checkout", "-b", "feat/dirty-zero-local")
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+
+	snapLocal := testutil.SnapshotDir(t, baseDir)
+	for _, args := range [][]string{{"merge", "--dry-run"}, {"merge"}} {
+		outBuf.Reset()
+		errBuf.Reset()
+		rc = executeWithRegistryAt(reg, repo, args, &outBuf, &errBuf)
+		testutil.AssertExitErrCode(t, rc, outBuf.String(), errBuf.String(), 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snapLocal)
+	}
+
+	// Paired in-place local recovery: commit change, pass 3 domains -> local merge succeeds.
+	runGitDel(t, repo, "add", "pkg/a/a.go")
+	runGitDel(t, repo, "commit", "-m", "feat: commit v3")
+	passAllThreeDomains(t, bin, repo, env)
+	outBuf.Reset()
+	errBuf.Reset()
+	rc = executeWithRegistryAt(reg, repo, []string{"merge"}, &outBuf, &errBuf)
+	if rc != 0 || errBuf.Len() != 0 || !strings.Contains(outBuf.String(), `"status": "merged"`) || strings.Contains(outBuf.String(), `"already_merged": true`) {
+		t.Fatalf("local mode recovery merge failed: rc=%d err=%q out=%s", rc, errBuf.String(), outBuf.String())
+	}
+}

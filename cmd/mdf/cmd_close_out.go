@@ -13,6 +13,7 @@ import (
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/store"
 	"github.com/no7mks/mdf/internal/workitem"
@@ -286,6 +287,16 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 			Runner:            gitRunner,
 		}); err != nil {
 			return err
+		}
+	}
+
+	// Guard unpublished release/* branches BEFORE CheckLanding so cache-wiped cutpoints or
+	// un-tagged manual merges can never be falsely closed out or trigger mutating fetches (#49, #117).
+	if release.IsReleaseBranch(branch) {
+		checkRemoteTag := eff.Repo.MergeMode == "pr" && !parsed.dryRun
+		if isUnpublishedReleaseBranch(repo, branch, targetRef, slug, gitRunner, checkRemoteTag) {
+			bareVer, _ := release.ParseReleaseBranch(branch)
+			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release branch %q is not published (no annotated tag v%s found); run 'mdf publish' before close-out", branch, bareVer))
 		}
 	}
 
