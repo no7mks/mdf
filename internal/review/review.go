@@ -202,7 +202,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 		prevSnap = state.LastReviewed
 	}
 
-	cls := classifyIncremental(entries, resolved.candScope.Changed, relContracts, resolved.candCfg, resolved.baseCfg, resolved.candScope.ReviewRules, prevSnap, state.Findings)
+	cls := resolved.classify(entries, relContracts, prevSnap, state.Findings, codeDigest)
 	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, &rep); err != nil {
 		return Report{}, nil, err
 	}
@@ -429,6 +429,16 @@ type candidateContext struct {
 	candCfg   config.RepoConfig
 	baseCfg   config.RepoConfig
 	warnings  []string
+}
+
+// When the stored digest changes without an attributable delta (e.g. after
+// an upgrade), offer the current net diff instead of an empty review task.
+func (r candidateContext) classify(entries []scope.CodeReviewEntry, contracts []scope.TreeRef, prev *ReviewedSnapshot, findings []Finding, digest string) classificationResult {
+	cls := classifyIncremental(entries, r.candScope.Changed, contracts, r.candCfg, r.baseCfg, r.candScope.ReviewRules, prev, findings)
+	if prev != nil && prev.CodeDigest != digest && len(entries) > 0 && len(cls.Changed) == 0 && len(cls.Reference) == 0 && len(entries) == len(r.candScope.Changed) {
+		return classifyIncremental(entries, r.candScope.Changed, contracts, r.candCfg, r.baseCfg, r.candScope.ReviewRules, nil, findings)
+	}
+	return cls
 }
 
 func resolveCandidateContext(opts Options, cand Candidate) candidateContext {

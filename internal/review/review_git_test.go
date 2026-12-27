@@ -573,6 +573,17 @@ modules:
 		t.Fatalf("round 1 record failed: %v", err)
 	}
 
+	// Simulate an existing checkout with a digest from before module-local rule filtering.
+	old := review.LoadReviewStateReadOnly(opts.Repo.CommonDir, opts.DeliverySlug)
+	if old.Err != nil || old.State.LastReviewed == nil {
+		t.Fatalf("load reviewed state: %+v", old)
+	}
+	old.State.LastReviewed.CodeDigest = "previous-digest"
+	opts.PreloadedState = &old
+	if rep, hint, err := review.Run(context.Background(), opts); err != nil || rep.PassGate || rep.ChangedCount != 2 || hint == nil || len(hint.Scope) != 2 {
+		t.Fatalf("unexplained digest change must offer a usable net diff: rep=%+v hint=%+v err=%v", rep, hint, err)
+	}
+
 	// 1) Upstream edits unrelated billing-local review_rules -> code_digest stays stable (already_reviewed).
 	runGit(t, repo, "checkout", "v4")
 	writeFile(t, repo, "pkg/billing/rules.md", "# Billing v2\n")
