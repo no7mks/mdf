@@ -1654,6 +1654,16 @@ func TestReleaseWorkflowContract(t *testing.T) {
 			t.Errorf("release.yml missing required contract snippet %q", want)
 		}
 	}
+	publish := regexp.MustCompile(`(?m)^  publish-release:\n(?:    .*\n|\n)*`).FindString(content)
+	if !strings.Contains(publish, `
+      - name: Verify checksums and idempotently publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+`) {
+		t.Error("publish-release must set GH_REPO to github.repository in the gh release step")
+	}
 	if strings.Contains(content, "mdf-windows-") {
 		t.Error("release.yml must not reference Windows assets")
 	}
