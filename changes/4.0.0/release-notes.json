@@ -79,7 +79,7 @@
           "title": "MDF 自身三档测试分层与单源 smoke 入口",
           "analogy": "给 MDF 自身研发修好快车道和全检站：日常评审只走轻量功能烟测，发版候选再进全仓与多平台全检，且不打扰接入 MDF 的业务仓。",
           "before": "日常开发、CI 与发版候选混用全量套件与性能用例，日常反馈范围与发版验收范围缺乏单一可执行边界。",
-          "after": "仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含 PowerShell、发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选全仓功能/三端/迁移/发版回归、release/** push 触发的只读 cold-start-windows PowerShell 5.1 验证——已缩短 boot.ps1 冷启动矩阵子测试名以压缩 Windows 测试目录路径并规避默认 MAX_PATH 限制，原生 Windows 实测待推送后由 CI 核验——全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。",
+          "after": "仅针对 MDF 自身仓库划分 quick（定向自测）、唯一 smoke（scripts/smoke.sh，本地日常与 CI jobs.test 共用，仅覆盖 14 个纯 review internal 包、skills/mdf 及 6 个混合包 review 用例与对应 19 个 internal 包 -race，不含发版/安装/迁移/工单/合入矩阵、6 项性能测试与全仓双覆盖）与 release（发版候选单次预构建 4 平台静态包、macOS/Linux boot.sh 薄入口冷启动——Windows 通过 WSL 2 复用 Linux 用户态，真实 WSL 2 环境与全量性能/双覆盖留待独立验收实测——全仓功能/多平台适配/迁移/发版回归、全仓 -race、6 项无插桩性能测试及独立 Line/Branch 双覆盖）。",
           "tip": "该三档分层仅作用于 MDF 自身仓库研发与 CI，不会改变目标业务仓的 mdf verify 增量语义或裸 go test 的原生执行行为。",
           "hot": false,
           "entries": ["Added#13"]
@@ -109,7 +109,7 @@
           "title": "跨平台对称 Pin、先验后行与显式升级规程",
           "analogy": "给仓库门口配双钥匙验真锁，换锁前也要先核对独立钥匙清单并单跳看清说明，任何一处对不上都原样保旧。",
           "before": "不同成员与机器容易混用漂移版本的本地脚本，缺少统一的跨平台冷启动校验、首次先验后行规范与单目标升级回滚机制。",
-          "after": "覆盖 macOS/Linux/Windows 双架构静态包与 boot.sh / boot.ps1 薄入口，完整内嵌 5 章节 SKILL.md 契约；首次获取须先验摘要再运行，--plan 同源摘要不自证独立信任；$mdf upgrade 先锁定单一目标版本并单跳只读核对指引后再升级，默认保留 mdf-ci.yml，失配绝不回退 PATH 未知版本，异常回滚保旧且半边损坏可原位恢复。",
+          "after": "覆盖 macOS 与 Linux（amd64/arm64）4 平台静态包与 3 文件受管薄入口（SKILL.md、agents/openai.yaml、boot.sh），Windows 通过 WSL 2 复用 Linux 版二进制（不支持原生 Windows），完整内嵌 5 章节 SKILL.md 契约；首次获取须先验摘要再运行，--plan 同源摘要不自证独立信任；$mdf upgrade 先锁定单一目标版本并单跳只读核对指引后再升级，默认保留 mdf-ci.yml，失配绝不回退 PATH 未知版本，异常回滚保旧且半边损坏可原位恢复。",
           "tip": "日常在已接入仓库直接使用 $mdf 仅运行本仓锁定版本、零远端轮询；升级时若未知目标版本请显式指定，绝不猜测分支或执行未核验远端脚本。",
           "hot": true,
           "entries": ["Added#11", "Security#1"]
@@ -133,7 +133,7 @@
     },
     {
       "label": "运行、首次获取与平台前置条件",
-      "detail": "需具备本地 git 环境；无薄入口首次获取 mdf 二进制时须先核验 checksums.txt 与平台二进制 SHA-256（源码轨须检出锁定 40 位 SHA 本地 CGO_ENABLED=0 构建）后再运行；使用 GitHub 或 GitLab 在线 PR/MR 与工作项同步需对应 gh 或 glab 客户端；使用飞书在线工作项同步需自备符合协议的外部非 Agent 连接器。"
+      "detail": "支持原生 macOS、Linux（amd64/arm64）及 Windows WSL 2 Linux 用户态（不支持原生 Windows），需具备本地 POSIX shell 与 git 环境；无薄入口首次获取 mdf 二进制时须先核验 checksums.txt 与平台二进制 SHA-256（源码轨须检出锁定 40 位 SHA 本地 CGO_ENABLED=0 构建）后再运行；使用 GitHub 或 GitLab 在线 PR/MR 与工作项同步需对应 gh 或 glab 客户端；使用飞书在线工作项同步需自备符合协议的外部非 Agent 连接器。"
     },
     {
       "label": "旧版 v3 仓库迁移前置条件",
@@ -151,7 +151,7 @@
     },
     {
       "title": "目标业务仓测试分层与跨平台重型验收结论",
-      "reason": "quick / smoke / release 三档测试分层仅适用于 MDF 自身仓库研发与 CI，不改变目标业务仓行为；跨平台全量 release 测试、覆盖率、性能采样与三系统原生冷启动留待独立跨平台验收阶段实测，不在本候选归档中提前承诺结果。"
+      "reason": "quick / smoke / release 三档测试分层仅适用于 MDF 自身仓库研发与 CI，不改变目标业务仓行为；跨平台全量 release 测试、双覆盖率、6 项无插桩性能采样、macOS/Linux 冷启动及真实 WSL 2 环境均留待独立验收阶段实测，不在本候选归档中提前承诺结果。"
     },
     {
       "title": "内置 Agent 调度与飞书内置连接器",
@@ -175,7 +175,7 @@
       "title": "归档范围与 CR/FA 只读核查包核验",
       "priority": "P0",
       "steps": "检查尾提交及切点至候选提交的变更文件列表，导出只读 cr/fa 核查包并运行 mdf cr --check --candidate head 与 mdf fa --quick --candidate head。",
-      "expect": "尾提交仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；涉及非隔离测试改动时 cr 按实际非空范围交由独立复审后核录、严禁自签，fa 对空集直通且不签账。"
+      "expect": "尾提交及相对切点净差异仅包含 CHANGELOG.md 与 changes/4.0.0/ 归档文件；若涉及非隔离代码或测试改动则 cr 按实际非空范围交由独立复审后核录、严禁自签，cr/fa 空集直通且均不签账。"
     },
     {
       "title": "旧版 v3 客户端边界与一次性迁移核验",
@@ -203,7 +203,7 @@
     },
     {
       "term": "对称双端 Pin（二级 SHA-256 锁定）",
-      "definition": "目标仓在 .mdf/config.yaml 与 boot.{sh,ps1} 顶部锚点成对记录版本与校验摘要，运行前依次校验 checksums.txt 与平台二进制哈希，任一不匹配即拒绝执行。"
+      "definition": "目标仓在 .mdf/config.yaml 与 boot.sh 顶部唯一锚点成对记录版本与校验摘要，运行前依次校验 checksums.txt 与平台二进制哈希，任一不匹配即拒绝执行。"
     },
     {
       "term": "文档与代码硬隔离",
@@ -215,7 +215,7 @@
     },
     {
       "term": "MDF 自身三档测试分层（quick / smoke / release）",
-      "definition": "仅作用于 MDF 自身仓库研发与 CI 的分层验证模型：quick 按改动定向执行，唯一 smoke 通过 scripts/smoke.sh 覆盖日常 review 范围，release 覆盖发版候选全仓、三系统原生冷启动、全仓 -race、6 项无插桩性能测试与独立双覆盖。"
+      "definition": "仅作用于 MDF 自身仓库研发与 CI 的分层验证模型：quick 按改动定向执行，唯一 smoke 通过 scripts/smoke.sh 覆盖日常 review 范围，release 覆盖发版候选 4 平台预构建、macOS/Linux boot.sh 冷启动（Windows 通过 WSL 2 复用 Linux 用户态）、全仓回归与 -race、6 项无插桩性能测试与独立双覆盖。"
     },
     {
       "term": "工作区视图（W）与已提交视图（H）",
