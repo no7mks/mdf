@@ -47,6 +47,7 @@ type Options struct {
 	ModelHint         string
 	ExplicitAgainst   bool
 	BatchReader       BatchObjectReader
+	PreloadedState    *LoadedReviewState
 	Now               func() time.Time
 }
 
@@ -131,7 +132,16 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	resolved := resolveCandidateContext(opts, cand)
 	rep := newBaseReport("pack", cand, opts, resolved)
 
-	state, stateWarnings, err := loadReviewStateReadOnly(opts.Repo.CommonDir, opts.DeliverySlug)
+	var (
+		state         ReviewState
+		stateWarnings []string
+		err           error
+	)
+	if opts.PreloadedState != nil {
+		state, stateWarnings, err = opts.PreloadedState.State, opts.PreloadedState.Warnings, opts.PreloadedState.Err
+	} else {
+		state, stateWarnings, err = loadReviewStateReadOnly(opts.Repo.CommonDir, opts.DeliverySlug)
+	}
 	if err != nil {
 		return Report{}, nil, err
 	}

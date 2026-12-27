@@ -35,6 +35,20 @@ type ReviewState struct {
 	Findings     []Finding         `json:"findings,omitempty"`
 }
 
+// LoadedReviewState caches a single read-only load of the delivery review state so callers
+// checking prewarm eligibility and review.Run share one read with zero double I/O.
+type LoadedReviewState struct {
+	State    ReviewState
+	Warnings []string
+	Err      error
+}
+
+// LoadReviewStateReadOnly performs a single read-only load of the delivery review state.
+func LoadReviewStateReadOnly(commonDir, slug string) LoadedReviewState {
+	st, warns, err := loadReviewStateReadOnly(commonDir, slug)
+	return LoadedReviewState{State: st, Warnings: warns, Err: err}
+}
+
 // loadReviewStateReadOnly reads the "review" section without creating any directory or file.
 // Corrupted JSON falls back silently with a warning (Iron Law 2).
 func loadReviewStateReadOnly(commonDir, slug string) (ReviewState, []string, error) {

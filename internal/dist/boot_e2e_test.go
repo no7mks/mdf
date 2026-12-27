@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
 )
@@ -80,6 +81,20 @@ func getSharedRealSourceRepo(t *testing.T) (repoDir, commitSHA string) {
 			sharedRealSrcDir = srcRoot
 			sharedRealSrcSHA = sha
 			return
+		}
+		if wantRev, ok := os.LookupEnv("MDF_DIST_WANT_REVISION"); ok {
+			if !config.IsLowerHexLen(wantRev, 40) {
+				sharedRealSrcErr = fmt.Errorf("[ERR_INVALID_USAGE] MDF_DIST_WANT_REVISION must be 40-char lowercase hex, got %q", wantRev)
+				return
+			}
+			revCmd := exec.Command("git", "rev-parse", "--verify", "HEAD^{commit}")
+			revCmd.Dir = srcRoot
+			revCmd.Env = cleanGitEnv(os.Environ())
+			if revOut, revErr := revCmd.Output(); revErr == nil && strings.TrimSpace(string(revOut)) == wantRev {
+				sharedRealSrcDir = srcRoot
+				sharedRealSrcSHA = wantRev
+				return
+			}
 		}
 		tmpDir, err := os.MkdirTemp("", "mdf-4b-src-repo-*")
 		if err != nil {
@@ -181,11 +196,19 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	t.Parallel()
 
 	bin40 := getSharedHostMDFBin(t)
-	srv40 := startMockReleaseServer(t, bin40)
+	bin40Bytes, err := os.ReadFile(bin40)
+	if err != nil {
+		t.Fatal(err)
+	}
 	bin41 := getSharedV41VariantBin(t)
-	srv41 := startMockReleaseServer(t, bin41)
+	bin41Bytes, err := os.ReadFile(bin41)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("multi-interpreter sh/dash/bash + Level1-before-Level2 + hot-cache offline + spaces/quotes/CRLF", func(t *testing.T) {
+		t.Parallel()
+		srv40 := startMockReleaseServerFromBytes(t, bin40Bytes, bin40)
 		// Repo path intentionally includes spaces and single quote.
 		parent := t.TempDir()
 		repo := filepath.Join(parent, "repo 'with spaces'")
@@ -323,6 +346,8 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("minimal isolated PATH dual hash tools (shasum-only, sha256sum-only, neither)", func(t *testing.T) {
+		t.Parallel()
+		srv40 := startMockReleaseServerFromBytes(t, bin40Bytes, bin40)
 		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.0.0", srv40.checksumsSHA, srv40.server.URL, initCache)
@@ -379,6 +404,8 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("6-process concurrent cold start contention barrier", func(t *testing.T) {
+		t.Parallel()
+		srv40 := startMockReleaseServerFromBytes(t, bin40Bytes, bin40)
 		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.0.0", srv40.checksumsSHA, srv40.server.URL, initCache)
@@ -431,6 +458,8 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("shim delegation v4.0.0 -> pinned v4.1.0 + zero PATH fallback + pin mismatch recovery", func(t *testing.T) {
+		t.Parallel()
+		srv41 := startMockReleaseServerFromBytes(t, bin41Bytes, bin41)
 		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.1.0", srv41.checksumsSHA, srv41.server.URL, initCache)
@@ -515,6 +544,7 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("source track exact 40-hex commit build and wrong SHA rejection", func(t *testing.T) {
+		t.Parallel()
 		srcRepo, commitSHA := getSharedRealSourceRepo(t)
 		repo := testutil.InitTempGitRepo(t)
 		srcSum := "source:" + commitSHA
@@ -590,6 +620,8 @@ func TestBootShRealColdStartMatrixN4B5(t *testing.T) {
 	})
 
 	t.Run("slot digest collision, obstructed malformed .ready cleanup, and in-place recovery", func(t *testing.T) {
+		t.Parallel()
+		srv40 := startMockReleaseServerFromBytes(t, bin40Bytes, bin40)
 		repo := testutil.InitTempGitRepo(t)
 		initCache := filepath.Join(t.TempDir(), "init-cache")
 		initPinnedSampleRepo(t, repo, "v4.0.0", srv40.checksumsSHA, srv40.server.URL, initCache)

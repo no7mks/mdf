@@ -171,6 +171,7 @@ func (f *fakePRClientDelivery) MergePR(_ context.Context, num int, opts forge.Me
 
 // TestDeliveryPositiveMatrixP1ToP11 covers P1, P1b, P2, P3, P4, P5, P5b, P6, P7, P7b, P8, P9, P10, P11, P13.
 func TestDeliveryPositiveMatrixP1ToP13(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 
 	// P1 + P2 + P8: Unified route consistency, 3-domain cross-test (fu zero business rerun #116), amend/squash & cache wipe resume (#113).
@@ -728,6 +729,7 @@ modules:
 // TestDeliveryNegativeMatrixN1ToN17 covers all #103 paired negative cases N1-N17 with exact error codes,
 // stdout == "", SnapshotDir + AssertRepoUnchanged, and in-place recovery!
 func TestDeliveryNegativeMatrixN1ToN17(t *testing.T) {
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 
 	// N1: Invalid usage -> ERR_INVALID_USAGE (exit 2) + 0 writes + recovery.
@@ -1163,7 +1165,7 @@ func TestStatusP12AndP12bGitCallBudgetAndZeroDocScan(t *testing.T) {
 // TestDeliveryInProcessPRSubmitAndRemoteMerge covers formal `mdf pr` (create, already-merged, --body-file, --sudo)
 // and formal `mdf merge` (pr mode 6-guard N16 + successful remote MergePR) in-process via fakePRClientDelivery.
 func TestDeliveryInProcessPRSubmitAndRemoteMerge(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
@@ -1286,6 +1288,7 @@ func TestDeliveryInProcessPRSubmitAndRemoteMerge(t *testing.T) {
 
 // TestDeliveryArgParsersUnit exercises all valid & invalid flag combinations for pr, merge, close-out, next, deliver in-process (<5ms).
 func TestDeliveryArgParsersUnit(t *testing.T) {
+	t.Parallel()
 	bodyPath := filepath.Join(t.TempDir(), "b.md")
 	_ = os.WriteFile(bodyPath, []byte("hello body\n"), 0o644)
 
@@ -1455,7 +1458,6 @@ func TestE2ELocalMergeIgnoredGuardAndRecovery(t *testing.T) {
 func TestDeliveryStartFromOriginAndSHAPRCloseOut(t *testing.T) {
 	t.Parallel()
 	bin := getSharedDeliveryBin(t)
-	env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
 
 	cases := []struct {
@@ -1475,6 +1477,8 @@ func TestDeliveryStartFromOriginAndSHAPRCloseOut(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
 			_, repo, bare := initDeliveryRepoWithBare(t, cfg)
 			writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
 			writeFileDel(t, repo, "docs/system/a.md", "# a\n\n[a.go](../../pkg/a/a.go)\n")
@@ -1557,7 +1561,7 @@ func TestDeliveryStartFromOriginAndSHAPRCloseOut(t *testing.T) {
 }
 
 func TestDeliveryPRMoveBeforePushLocksReviewedOID(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
@@ -1673,7 +1677,7 @@ func TestDeliveryPRMoveBeforePushLocksReviewedOID(t *testing.T) {
 }
 
 func TestDeliveryPRBaselineAlignmentAndRecovery(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	envBase := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 
@@ -1707,7 +1711,8 @@ modules:
 		}
 		return out
 	}
-	seedTwoMods := func(repo, bare string) string {
+	seedTwoMods := func(t *testing.T, repo, bare string) string {
+		t.Helper()
 		for _, m := range []string{"a", "x"} {
 			writeFileDel(t, repo, "pkg/"+m+"/f.go", "package "+m+"\n")
 			writeFileDel(t, repo, "docs/system/"+m+".md", "# "+m+"\n\n[f.go](../../pkg/"+m+"/f.go)\n")
@@ -1737,9 +1742,10 @@ modules:
 	}
 
 	t.Run("pr_topologies_and_post_fetch_recovery", func(t *testing.T) {
+		t.Parallel()
 		countFile := filepath.Join(t.TempDir(), "counts.log")
 		_, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr", countFile))
-		seedOID := seedTwoMods(repo, bare)
+		seedOID := seedTwoMods(t, repo, bare)
 
 		// Local v4 advances ahead of origin/v4 by X (not pushed yet).
 		writeFileDel(t, repo, "pkg/x/f.go", "package x\nvar X = 1\n")
@@ -1889,9 +1895,10 @@ modules:
 	})
 
 	t.Run("remote_only_support_and_local_mode_control", func(t *testing.T) {
+		t.Parallel()
 		countFile := filepath.Join(t.TempDir(), "counts.log")
 		_, repo, bare := initDeliveryRepoWithBare(t, mkCfg("pr", countFile))
-		seedTwoMods(repo, bare)
+		seedTwoMods(t, repo, bare)
 
 		// Create support/1.0 on bare only; delete local refs/heads/support/1.0.
 		runGitDel(t, repo, "checkout", "-b", "support/1.0")
@@ -1977,7 +1984,7 @@ modules:
 }
 
 func TestDeliveryHeadMergeModeIsolationAndRecovery(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	envBase := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
 
@@ -2029,6 +2036,7 @@ modules:
 	// Formal deliver --yolo, merge --dry-run, and merge MUST follow H=pr (never move local v4),
 	// preserve the uncommitted W draft, fail cleanly without forge (#103), and recover in-place once committed.
 	t.Run("H_pr_W_local_draft_never_moves_local_target_and_recovers", func(t *testing.T) {
+		t.Parallel()
 		baseDir, repo, bare, seedOID := seedRepo(t, "local")
 		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/h-pr", FromRef: "v4"})
 		if err != nil {
@@ -2141,6 +2149,7 @@ modules:
 	// Case 2 (Reverse): H=local, uncommitted W draft switches merge_mode -> pr.
 	// Formal pr, merge --pr, deliver --yolo, and merge MUST NOT touch remote or forge; committing W recovers `pr`.
 	t.Run("H_local_W_pr_draft_never_touches_remote_and_recovers", func(t *testing.T) {
+		t.Parallel()
 		baseDir, repo, bare, seedOID := seedRepo(t, "pr")
 		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/h-local", FromRef: "v4"})
 		if err != nil {
@@ -2234,7 +2243,7 @@ modules:
 // in-place resume via `mdf merge` and `mdf deliver --yolo` reports already_merged + close-out
 // with 0 duplicate MergePR calls and 0 business test reruns.
 func TestDeliveryMergeAcceptedUnlandedAndInPlaceResume(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
 	countFile := filepath.Join(t.TempDir(), "test.count")
 	countRuns := func() int {
@@ -2437,9 +2446,9 @@ func (r *pushCountExecRunner) Run(ctx context.Context, dir string, env []string,
 // PR number (and URL only when provided) plus resume guidance, with paired in-place retry
 // reusing the original PR without duplicate creation, and pre-create failures emitting no PR number.
 func TestDeliveryPRWatchFailureReportsPRAndResumes(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	bin := getSharedDeliveryBin(t)
-	env := []string{"MDF_CONFIG_HOME=" + os.Getenv("MDF_CONFIG_HOME")}
+	env := []string{"MDF_CONFIG_HOME=" + t.TempDir()}
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n    docs:\n      - docs/system/a.md\n"
 	_, repo, bare := initDeliveryRepoWithBare(t, cfg)
 	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
@@ -2459,14 +2468,6 @@ func TestDeliveryPRWatchFailureReportsPRAndResumes(t *testing.T) {
 	h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
 	passAllThreeDomains(t, bin, st.WorktreePath, env)
 
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(st.WorktreePath); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(origWD) })
 	created, failResolve, failCreate, failWatch := false, true, true, true
 	prURL := ""
 	var watchErr error = errcode.New(errcode.ErrForgeUnavailable, "fake snapshot offline")
@@ -2507,7 +2508,7 @@ func TestDeliveryPRWatchFailureReportsPRAndResumes(t *testing.T) {
 	reg.Register(newPRCommand(prWatchDeps{Client: cli, Clock: &cliFakeClock{now: time.Date(2026, 12, 26, 0, 0, 0, 0, time.UTC)}}))
 	runPR := func(args ...string) (int, string, string) {
 		var outBuf, errBuf bytes.Buffer
-		rc := executeWithRegistry(reg, append([]string{"pr"}, args...), &outBuf, &errBuf)
+		rc := executeWithRegistryAt(reg, st.WorktreePath, append([]string{"pr"}, args...), &outBuf, &errBuf)
 		return rc, outBuf.String(), errBuf.String()
 	}
 

@@ -24,6 +24,7 @@ type checkCLIEnvelope struct {
 }
 
 func TestParseCheckArgs(t *testing.T) {
+	t.Parallel()
 	if m, ref, err := parseCheckArgs("check", nil); err != nil || m != check.ModeBranch || ref != "" {
 		t.Fatalf("parseCheckArgs(check, nil) = (%q, %q, %v)", m, ref, err)
 	}
@@ -60,7 +61,7 @@ func TestParseCheckArgs(t *testing.T) {
 }
 
 func TestRunCheckInProcessAndBrokenStdout(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	repo := testutil.InitTempGitRepo(t)
 	runGitStatusTest(t, repo, "branch", "-M", "v4")
 
@@ -104,7 +105,7 @@ func TestRunCheckInProcessAndBrokenStdout(t *testing.T) {
 }
 
 func TestSelfRepoCheckAndCheckFullZeroErrors(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)
@@ -464,6 +465,7 @@ func TestGitCheckPairedNegativesAndRecoveryE2E(t *testing.T) {
 
 func TestE2EReleaseCheckExtendedEdgeCases(t *testing.T) {
 	testutil.RequireReleaseTier(t)
+	t.Parallel()
 	bin := buildStaticBinary(t)
 	repo := testutil.InitTempGitRepo(t)
 	runGitE2E(t, repo, "branch", "-M", "v4")
@@ -481,7 +483,7 @@ func TestE2EReleaseCheckExtendedEdgeCases(t *testing.T) {
 }
 
 func TestGitDistSourceAndIgnoredArtifactsPaired(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 	repo := testutil.InitTempGitRepo(t)
 	runGitStatusTest(t, repo, "branch", "-M", "v4")
 
@@ -639,10 +641,12 @@ func TestGitDistSourceAndIgnoredArtifactsPaired(t *testing.T) {
 }
 
 func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
-	isolateUserConfig(t)
+	t.Parallel()
 
-	newInProc := func(repo string) func(args ...string) (int, string, string) {
+	newInProc := func(t *testing.T, repo string) func(args ...string) (int, string, string) {
+		t.Helper()
 		return func(args ...string) (int, string, string) {
+			t.Helper()
 			var out, errBuf bytes.Buffer
 			ctx := &Context{Stdout: &out, Stderr: &errBuf, WorkDir: repo, Registry: defaultRegistry}
 			cmd, ok := defaultRegistry.Lookup(args[0])
@@ -656,7 +660,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		}
 	}
 
-	writeFile := func(repo, rel, content string) {
+	writeFile := func(t *testing.T, repo, rel, content string) {
 		t.Helper()
 		full := filepath.Join(repo, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -671,19 +675,20 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		"  a:\n    path: pkg/a\n    test_cmd: \"true\"\n" +
 		"  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
 
-	seedRepo := func(cfg, readme string, extra map[string]string) string {
+	seedRepo := func(t *testing.T, cfg, readme string, extra map[string]string) string {
+		t.Helper()
 		repo := testutil.InitTempGitRepo(t)
 		runGitStatusTest(t, repo, "branch", "-M", "v4")
-		writeFile(repo, ".mdf/config.yaml", cfg)
-		writeFile(repo, "pkg/a/f.go", "package a\n")
-		writeFile(repo, "pkg/b/f.go", "package b\n")
-		writeFile(repo, "docs/system/a.md", "# a\n")
-		writeFile(repo, "docs/system/b.md", "# b\n")
-		writeFile(repo, "other/z.md", "# Other\n\n[track](../pkg/a/f.go)\n")
-		writeFile(repo, "docs/guide.md", "# Old\n")
-		writeFile(repo, "README.md", readme)
+		writeFile(t, repo, ".mdf/config.yaml", cfg)
+		writeFile(t, repo, "pkg/a/f.go", "package a\n")
+		writeFile(t, repo, "pkg/b/f.go", "package b\n")
+		writeFile(t, repo, "docs/system/a.md", "# a\n")
+		writeFile(t, repo, "docs/system/b.md", "# b\n")
+		writeFile(t, repo, "other/z.md", "# Other\n\n[track](../pkg/a/f.go)\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n")
+		writeFile(t, repo, "README.md", readme)
 		for k, v := range extra {
-			writeFile(repo, k, v)
+			writeFile(t, repo, k, v)
 		}
 		runGitStatusTest(t, repo, "add", ".")
 		runGitStatusTest(t, repo, "commit", "-m", "chore: seed")
@@ -694,12 +699,13 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 	// Item 23: fact_roots change losing module doc association across W, H, fa --record-clean, merge --dry-run,
 	// with historical undocumented_module isolation and paired recovery.
 	t.Run("item23_fact_roots_loss_wh_and_recovery", func(t *testing.T) {
+		t.Parallel()
 		cfgWithHist := baseCfg + "  legacy:\n    path: pkg/legacy\n    test_cmd: \"true\"\n"
-		repo := seedRepo(cfgWithHist, "[t](docs/guide.md#old)\n", map[string]string{"pkg/legacy/f.go": "package legacy\n"})
-		run := newInProc(repo)
+		repo := seedRepo(t, cfgWithHist, "[t](docs/guide.md#old)\n", map[string]string{"pkg/legacy/f.go": "package legacy\n"})
+		run := newInProc(t, repo)
 
 		// Uncommitted W edit.
-		writeFile(repo, ".mdf/config.yaml", strings.ReplaceAll(cfgWithHist, "docs/system", "other"))
+		writeFile(t, repo, ".mdf/config.yaml", strings.ReplaceAll(cfgWithHist, "docs/system", "other"))
 		snapW := testutil.SnapshotDir(t, repo)
 		rc, out, errStr := run("check")
 		testutil.AssertExitErrCode(t, rc, out, errStr, 1, errcode.ErrCheckFailed)
@@ -752,7 +758,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, snapDry)
 
 		// W-only revert passes W check while H merge --dry-run still fails (W/H isolation).
-		writeFile(repo, ".mdf/config.yaml", cfgWithHist)
+		writeFile(t, repo, ".mdf/config.yaml", cfgWithHist)
 		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
 			t.Fatalf("W-reverted check should pass, got rc=%d err=%s", rc, errStr)
 		}
@@ -764,7 +770,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 			"  a:\n    path: pkg/a\n    docs: [other/z.md]\n    test_cmd: \"true\"\n" +
 			"  b:\n    path: pkg/b\n    docs: none\n    test_cmd: \"true\"\n" +
 			"  legacy:\n    path: pkg/legacy\n    test_cmd: \"true\"\n"
-		writeFile(repo, ".mdf/config.yaml", fixedCfg)
+		writeFile(t, repo, ".mdf/config.yaml", fixedCfg)
 		runGitStatusTest(t, repo, "add", ".mdf/config.yaml")
 		runGitStatusTest(t, repo, "commit", "-m", "fix: restore module docs")
 		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
@@ -797,11 +803,12 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 	// Item 24: renamed heading breaks unchanged README anchor link while isolating historical dead links,
 	// preserving doc hard isolation and W/H isolation, and recovering in place.
 	t.Run("item24_anchor_breakage_stale_isolation_and_recovery", func(t *testing.T) {
-		repo := seedRepo(baseCfg, "[t](docs/guide.md#old)\n[broken](missing.md)\n[oldbad](docs/guide.md#never)\n", nil)
-		run := newInProc(repo)
+		t.Parallel()
+		repo := seedRepo(t, baseCfg, "[t](docs/guide.md#old)\n[broken](missing.md)\n[oldbad](docs/guide.md#never)\n", nil)
+		run := newInProc(t, repo)
 
 		// Uncommitted W edit.
-		writeFile(repo, "docs/guide.md", "# New\n")
+		writeFile(t, repo, "docs/guide.md", "# New\n")
 		snapW := testutil.SnapshotDir(t, repo)
 		rcW, outW, errW := run("check")
 		testutil.AssertExitErrCode(t, rcW, outW, errW, 1, errcode.ErrCheckFailed)
@@ -839,7 +846,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, snapH)
 
 		// W-only restore passes W check while H merge --dry-run stays blocked!
-		writeFile(repo, "docs/guide.md", "# Old\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n")
 		if rc, _, errStr := run("check"); rc != 0 || errStr != "" {
 			t.Fatalf("W-restored check failed: rc=%d err=%s", rc, errStr)
 		}
@@ -847,7 +854,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		testutil.AssertExitErrCode(t, rcM2, outM2, errM2, 1, errcode.ErrCheckFailed)
 
 		// Committed recovery keeping non-empty doc diff -> branch check & merge --dry-run pass even with historical debt!
-		writeFile(repo, "docs/guide.md", "# Old\n\n## Added\n\nProse.\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n\n## Added\n\nProse.\n")
 		runGitStatusTest(t, repo, "add", "docs/guide.md")
 		runGitStatusTest(t, repo, "commit", "-m", "docs: restore heading")
 		snapRec := testutil.SnapshotDir(t, repo)
@@ -862,23 +869,25 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 
 	// HTML <a id>/<a name> anchors: full/branch pass for valid anchors, reject deleted anchor on unchanged doc with zero side effects, and recover.
 	t.Run("html_anchor_deletion_breaks_unchanged_doc_and_recovers", func(t *testing.T) {
+		t.Parallel()
 		repo := seedRepo(
+			t,
 			baseCfg,
 			"[row](docs/guide.md#row-id)\n[list](docs/guide.md#list-name)\n[atx](docs/guide.md#old)\n",
 			nil,
 		)
-		writeFile(repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
 		runGitStatusTest(t, repo, "add", "docs/guide.md")
 		runGitStatusTest(t, repo, "commit", "--amend", "--no-edit")
 		runGitStatusTest(t, repo, "checkout", "-b", "feat/html-anchor-check")
-		run := newInProc(repo)
+		run := newInProc(t, repo)
 
 		if rc, _, errStr := run("check", "--full"); rc != 0 || errStr != "" {
 			t.Fatalf("valid HTML anchor check --full failed: rc=%d err=%s", rc, errStr)
 		}
 
 		// Delete <a id="row-id"> in W -> branch & full check both fail with ERR_CHECK_FAILED, stdout=="", zero repo side effects.
-		writeFile(repo, "docs/guide.md", "# Old\n\n| Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n\n| Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n")
 		snapFail := testutil.SnapshotDir(t, repo)
 		rcB, outB, errB := run("check", "--against", "v4")
 		testutil.AssertExitErrCode(t, rcB, outB, errB, 1, errcode.ErrCheckFailed)
@@ -893,7 +902,7 @@ func TestGitCheckImpactRootsAndAnchorPairedE2E(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, repo, snapFail)
 
 		// Paired recovery: restore <a id="row-id"> -> both branch & full checks pass.
-		writeFile(repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n\nNote.\n")
+		writeFile(t, repo, "docs/guide.md", "# Old\n\n| <a id=\"row-id\"></a>Row |\n- <a name=\"list-name\"></a>Item\n<!-- <a id=\"cmt-id\"></a> -->\n\nNote.\n")
 		snapRec := testutil.SnapshotDir(t, repo)
 		if rc, _, errStr := run("check", "--against", "v4"); rc != 0 || errStr != "" {
 			t.Fatalf("recovered branch check failed: rc=%d err=%s", rc, errStr)

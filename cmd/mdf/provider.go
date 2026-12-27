@@ -364,6 +364,71 @@ func resolveWorkItemClientForDelivery(
 	return wi
 }
 
+// resolveDeliveryClients resolves both PRClient and WorkItemClient within a single CLI request,
+// reading remote.origin.url at most once (zero cross-request caching) and reusing the
+// already-loaded feishuSpaceURI from LoadEffective instead of re-reading .mdf/config.yaml.
+func resolveDeliveryClients(
+	deps prWatchDeps,
+	gitRunner gitprobe.GitRunner,
+	execRunner forge.ExecRunner,
+	repoRoot, workDir, explicitSlug string,
+	explicitRef forge.RepoRef,
+	feishuSpaceURI string,
+) (forge.PRClient, error, forge.WorkItemClient) {
+	var (
+		prClient forge.PRClient
+		prErr    error
+	)
+	if deps.Client != nil {
+		prClient = deps.Client
+		// Preserve injected test mock clients that implement WorkItemClient.
+		switch deps.Client.(type) {
+		case *github.Client, *gitlab.Client:
+		default:
+			if wi, ok := deps.Client.(forge.WorkItemClient); ok && wi != nil {
+				return prClient, nil, wi
+			}
+		}
+	} else if explicitSlug != "" {
+		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, explicitSlug, explicitRef)
+		if err != nil {
+			return nil, err, nil
+		}
+		c := newForgeClient(prov, ref, execRunner, workDir)
+		return c, nil, c
+	} else {
+		ref, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot)
+		if err != nil {
+			prErr = err
+		} else if prov == "" {
+			prErr = errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub/GitLab remote.origin.url configured (pass --repo <owner/repo>)")
+		} else {
+			prClient = newForgeClient(prov, ref, execRunner, workDir)
+		}
+	}
+
+	if explicitSlug == "" && repoRoot != "" && feishuSpaceURI != "" {
+		return prClient, prErr, &feishu.Client{
+			SpaceURI: feishuSpaceURI,
+			Runner:   execRunner,
+			WorkDir:  workDir,
+		}
+	}
+	if wi, ok := prClient.(forge.WorkItemClient); ok && wi != nil {
+		return prClient, prErr, wi
+	}
+	if deps.Client != nil {
+		if explicitSlug != "" {
+			if ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, explicitSlug, explicitRef); err == nil {
+				return prClient, nil, newForgeClient(prov, ref, execRunner, workDir)
+			}
+		} else if ref, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot); err == nil && prov != "" {
+			return prClient, nil, newForgeClient(prov, ref, execRunner, workDir)
+		}
+	}
+	return prClient, prErr, nil
+}
+
 func syncWorkItemStatusBestEffort(ctx context.Context, client forge.WorkItemClient, itemID string, target forge.WorkItemStatus) []string {
 	if client == nil || strings.TrimSpace(itemID) == "" {
 		return nil

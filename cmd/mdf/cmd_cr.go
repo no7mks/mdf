@@ -277,11 +277,36 @@ func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 		return err
 	}
 
+	runCtx := context.Background()
+	var (
+		prewarmed         *review.PrewarmedBatchReader
+		preloadedState    *review.LoadedReviewState
+		onBeforeWave2Hash func(gitprobe.Wave1Snapshot)
+	)
+	if !cliArgs.recordMode && !cliArgs.checkMode && cliArgs.candidate != review.CandidateHead {
+		prewarmed = review.NewPrewarmedBatchReader()
+		defer prewarmed.Close()
+		onBeforeWave2Hash = func(snap gitprobe.Wave1Snapshot) {
+			if !hasGuaranteedBatchObject(snap, eff) {
+				return
+			}
+			if !cliArgs.readOnly && !cliArgs.full {
+				loaded := review.LoadReviewStateReadOnly(repo.CommonDir, deriveDeliverySlug(snap.Branch))
+				preloadedState = &loaded
+				if loaded.Err != nil || loaded.State.LastReviewed != nil {
+					return
+				}
+			}
+			_ = prewarmed.Start(runCtx, repo.Root)
+		}
+	}
+
 	probeRes, err := gitprobe.Probe(repo, gitprobe.Options{
 		TargetRef:            eff.TargetRef,
 		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.explicitAgainst),
 		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
 		HistoryPaths:         []string{".mdf/config.yaml"},
+		OnBeforeWave2Hash:    onBeforeWave2Hash,
 	})
 	if err != nil {
 		return err
@@ -313,6 +338,10 @@ func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 		ExplicitReviewers: cliArgs.explicitReviewers,
 		ModelHint:         cliArgs.modelHint,
 		ExplicitAgainst:   cliArgs.explicitAgainst,
+		PreloadedState:    preloadedState,
+	}
+	if prewarmed != nil {
+		opts.BatchReader = prewarmed
 	}
 
 	var (
@@ -322,11 +351,11 @@ func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 	)
 	switch {
 	case cliArgs.recordMode:
-		report, hint, runErr = review.Record(context.Background(), opts, recordInput)
+		report, hint, runErr = review.Record(runCtx, opts, recordInput)
 	case cliArgs.checkMode:
-		report, hint, runErr = review.CheckGate(context.Background(), opts)
+		report, hint, runErr = review.CheckGate(runCtx, opts)
 	default:
-		report, hint, runErr = review.Run(context.Background(), opts)
+		report, hint, runErr = review.Run(runCtx, opts)
 	}
 
 	warnings := mergeVerifyWarnings(
@@ -450,4 +479,47 @@ func prefetchDeliveryTargetRef(repo gitprobe.RepoInfo) string {
 // local refs/remotes/origin/<target_ref> over local refs/heads/<target_ref>.
 func preferRemoteTrackingTarget(eff config.EffectiveConfig, explicitAgainst bool) bool {
 	return !explicitAgainst && eff.Repo.MergeMode == "pr"
+}
+
+// hasGuaranteedBatchObject proves from Wave-1 facts alone that buildDiffs will require
+// git cat-file --batch for at least one valid non-zero blob object when prevSnap == nil.
+func hasGuaranteedBatchObject(snap gitprobe.Wave1Snapshot, eff config.EffectiveConfig) bool {
+	if snap.BaseState != gitprobe.BaseResolved || snap.NeedMultiBase || snap.AmbiguousEmptyDeletes {
+		return false
+	}
+	if _, cfgDirty := snap.StatusPaths[".mdf/config.yaml"]; cfgDirty {
+		return false
+	}
+	for _, d := range snap.DiffRecords {
+		if d.Path == ".mdf/config.yaml" {
+			return false
+		}
+	}
+	for _, d := range snap.DiffRecords {
+		if _, dirty := snap.StatusPaths[d.Path]; dirty {
+			continue
+		}
+		if !scope.MatchesAnyPrefix(d.Path, eff.Repo.Contracts) && scope.IsHardIsolated(d.Path, false) {
+			continue
+		}
+		if eff.NarrowDiagnostic && !scope.MatchesAnyPrefix(d.Path, eff.Overrides.NarrowPaths) {
+			continue
+		}
+		if isValidNonZeroBatchObject(d.BaseMode, d.BaseOID) || isValidNonZeroBatchObject(d.HeadMode, d.HeadOID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidNonZeroBatchObject(mode, oid string) bool {
+	if mode == "" || mode == "000000" || mode == "160000" || oid == "" {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		if oid[i] != '0' {
+			return true
+		}
+	}
+	return false
 }

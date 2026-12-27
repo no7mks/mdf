@@ -61,6 +61,7 @@ func decodeCREnvelope(t *testing.T, stdout string) (ok bool, rep review.Report, 
 }
 
 func TestParseCRArgsMatrix(t *testing.T) {
+	t.Parallel()
 	badArgs := [][]string{
 		{"--unknown"},
 		{"--against"},

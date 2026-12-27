@@ -123,6 +123,25 @@ func (r ExecGitRunner) RunStream(dir string, args []string, parse func(r io.Read
 	return 0, stderr.Bytes(), nil
 }
 
+// Wave1DiffRecord exposes a read-only B->H diff entry from Wave 1.
+type Wave1DiffRecord struct {
+	Path     string
+	BaseMode string
+	BaseOID  string
+	HeadMode string
+	HeadOID  string
+}
+
+// Wave1Snapshot exposes read-only Wave-1 facts right before Wave-2 hash-object runs.
+type Wave1Snapshot struct {
+	BaseState             BaseState
+	Branch                string
+	NeedMultiBase         bool
+	AmbiguousEmptyDeletes bool
+	StatusPaths           map[string]struct{}
+	DiffRecords           []Wave1DiffRecord
+}
+
 // Options configures a single read-only two-wave Probe execution.
 type Options struct {
 	TargetRef            string
@@ -130,6 +149,7 @@ type Options struct {
 	ManagedPrefixes      []string
 	HistoryPaths         []string
 	Runner               GitRunner
+	OnBeforeWave2Hash    func(Wave1Snapshot)
 }
 
 // ProbeResult contains the complete B/H/W TreeViews and branch/base metadata.
@@ -440,6 +460,33 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 
 	// Wave 2 Slot ③: Single batched read-only git hash-object --stdin-paths (no -w).
 	if len(regularToHash) > 0 {
+		if opts.OnBeforeWave2Hash != nil {
+			stPaths := make(map[string]struct{}, len(stData.Records)+len(untrackedPaths))
+			for _, rec := range stData.Records {
+				stPaths[rec.Path] = struct{}{}
+			}
+			for _, u := range untrackedPaths {
+				stPaths[strings.TrimSuffix(u, "/")] = struct{}{}
+			}
+			w1Diffs := make([]Wave1DiffRecord, len(diffRecs))
+			for i, d := range diffRecs {
+				w1Diffs[i] = Wave1DiffRecord{
+					Path:     d.Path,
+					BaseMode: d.MB,
+					BaseOID:  d.HB,
+					HeadMode: d.MH,
+					HeadOID:  d.HH,
+				}
+			}
+			opts.OnBeforeWave2Hash(Wave1Snapshot{
+				BaseState:             res.BaseState,
+				Branch:                res.Branch,
+				NeedMultiBase:         needMultiBaseLsTree,
+				AmbiguousEmptyDeletes: len(ambiguousEmptyDeletes) > 0,
+				StatusPaths:           stPaths,
+				DiffRecords:           w1Diffs,
+			})
+		}
 		ensureWOverlay()
 		oids, err := batchHashRegularFiles(runner, repo.Root, regularToHash)
 		if err != nil {
