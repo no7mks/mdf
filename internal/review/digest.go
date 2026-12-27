@@ -211,6 +211,54 @@ func pruneRelevantBaseContracts(
 	return out
 }
 
+type relevantRuleScope struct {
+	mOur map[string]struct{}
+	mods map[string]config.ModuleConfig
+}
+
+func buildRelevantRuleScope(entries []scope.CodeReviewEntry, mods map[string]config.ModuleConfig) relevantRuleScope {
+	mOur := make(map[string]struct{})
+	for _, e := range entries {
+		for _, m := range matchModulesByPath(e.Path, mods) {
+			mOur[m] = struct{}{}
+		}
+	}
+	return relevantRuleScope{mOur: mOur, mods: mods}
+}
+
+func (s relevantRuleScope) includes(rulePath string) bool {
+	owned := matchModulesByPath(rulePath, s.mods)
+	if len(owned) == 0 {
+		return true
+	}
+	return intersectsModules(owned, s.mOur)
+}
+
+// pruneRelevantReviewRules filters review_rules prefixes and matched files to
+// global unowned rules plus module-local rules owned by M_our.
+func pruneRelevantReviewRules(
+	entries []scope.CodeReviewEntry,
+	rulePrefixes []string,
+	reviewRules []scope.TreeRef,
+	mods map[string]config.ModuleConfig,
+) ([]string, []scope.TreeRef) {
+	rs := buildRelevantRuleScope(entries, mods)
+	var prefixes []string
+	for _, pref := range sortedUniqueStrings(rulePrefixes) {
+		if rs.includes(pref) {
+			prefixes = append(prefixes, pref)
+		}
+	}
+	var rules []scope.TreeRef
+	for _, r := range reviewRules {
+		if rs.includes(r.Path) {
+			rules = append(rules, r)
+		}
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].Path < rules[j].Path })
+	return prefixes, rules
+}
+
 // classifyIncremental performs orthogonal 3-way classification (changed D / reference R / unchanged)
 // relative to the last reviewed snapshot S_0. fullEntries is the un-narrowed current P_our used to
 // detect real path withdrawals and contract pruning scope even under narrow diagnostic filtering.
@@ -289,8 +337,11 @@ func classifyIncremental(
 		}
 	}
 
-	// Detect review_rules changes (content deltas + prefix list changes).
-	globalRuleChanged, localRuleMods, ruleDiffs := diffReviewRules(prevSnap.RulePrefixes, prevSnap.ReviewRules, candCfg.ReviewRules, curRules, candCfg.Modules)
+	// Detect review_rules changes (content deltas + prefix list changes) while ignoring cross-round pruning shifts.
+	prevRuleScope := buildRelevantRuleScope(prevSnap.Entries, candCfg.Modules)
+	curRuleScope := buildRelevantRuleScope(fullEntries, candCfg.Modules)
+	curRelRulePrefixes, curRelRules := pruneRelevantReviewRules(fullEntries, candCfg.ReviewRules, curRules, candCfg.Modules)
+	globalRuleChanged, localRuleMods, ruleDiffs := diffScopedReviewRules(prevSnap.RulePrefixes, prevSnap.ReviewRules, curRelRulePrefixes, curRelRules, prevRuleScope, curRuleScope, candCfg.Modules)
 
 	// Detect upstream BaseContracts changes while ignoring cross-round pruning scope shifts.
 	prevRelScope := buildRelevantContractScope(prevSnap.Entries, candCfg, baseCfg)
@@ -403,7 +454,8 @@ func classifyIncremental(
 		mods := matchModulesByPath(e.Path, candCfg.Modules)
 		refReason := ""
 		switch {
-		case globalUpstreamChanged || intersectsModules(mods, upstreamAffectedMods):
+		case globalUpstreamChanged || intersectsModules(mods, upstreamAffectedMods) ||
+			(len(mods) == 0 && len(upstreamChangedPaths) > 0 && !scope.MatchesAnyPrefix(e.Path, allContractPrefixes)):
 			refReason = "upstream_contract_changed"
 		case globalChangedContract || intersectsModules(mods, dContractAffected):
 			refReason = "contract_changed"
@@ -437,6 +489,18 @@ func diffReviewRules(
 	curRules []scope.TreeRef,
 	mods map[string]config.ModuleConfig,
 ) (globalChanged bool, localMods map[string]struct{}, deltas []RuleDelta) {
+	all := relevantRuleScope{}
+	return diffScopedReviewRules(prevPrefixes, prevRules, curPrefixes, curRules, all, all, mods)
+}
+
+func diffScopedReviewRules(
+	prevPrefixes []string,
+	prevRules []scope.TreeRef,
+	curPrefixes []string,
+	curRules []scope.TreeRef,
+	prevScope, curScope relevantRuleScope,
+	mods map[string]config.ModuleConfig,
+) (globalChanged bool, localMods map[string]struct{}, deltas []RuleDelta) {
 	localMods = make(map[string]struct{})
 	prevMap := make(map[string]scope.TreeRef, len(prevRules))
 	for _, r := range prevRules {
@@ -457,8 +521,18 @@ func diffReviewRules(
 	for _, p := range sortedMapKeys(allPaths) {
 		pr, pOK := prevMap[p]
 		cr, cOK := curMap[p]
-		if pOK && cOK && pr.Mode == cr.Mode && pr.OID == cr.OID {
-			continue
+		if pOK && cOK {
+			if pr.Mode == cr.Mode && pr.OID == cr.OID {
+				continue
+			}
+		} else if !pOK {
+			if !prevScope.includes(p) {
+				continue
+			}
+		} else {
+			if !curScope.includes(p) {
+				continue
+			}
 		}
 		deltas = append(deltas, RuleDelta{
 			Path:     p,
@@ -482,6 +556,9 @@ func diffReviewRules(
 	curPrefSet := toStringSet(curPrefixes)
 	for pref := range prevPrefSet {
 		if _, ok := curPrefSet[pref]; !ok {
+			if !curScope.includes(pref) {
+				continue
+			}
 			owned := matchModulesByPath(pref, mods)
 			if len(owned) == 0 {
 				globalChanged = true
@@ -494,6 +571,9 @@ func diffReviewRules(
 	}
 	for pref := range curPrefSet {
 		if _, ok := prevPrefSet[pref]; !ok {
+			if !prevScope.includes(pref) {
+				continue
+			}
 			owned := matchModulesByPath(pref, mods)
 			if len(owned) == 0 {
 				globalChanged = true
@@ -558,6 +638,9 @@ func diffBaseContracts(
 				affectedMods[m] = struct{}{}
 			}
 			for _, m := range reverseClosure(owned, mods) {
+				affectedMods[m] = struct{}{}
+			}
+			for _, m := range forwardClosure(owned, mods) {
 				affectedMods[m] = struct{}{}
 			}
 		}

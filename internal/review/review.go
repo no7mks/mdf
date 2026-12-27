@@ -175,7 +175,8 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = codeDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -269,7 +270,8 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	codeDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = codeDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -635,12 +637,20 @@ func buildDispatchHint(opts Options, candCfg config.RepoConfig, rep Report, scop
 		disclosure += " Prior deferred/disproved (do not re-raise without new facts): " + rep.DeferredDisprovedSummary
 	}
 	paths := append([]string(nil), scopePaths...)
-	if len(paths) == 0 && len(rep.Reference) > 0 {
+	if len(paths) == 0 {
+		seen := make(map[string]struct{}, len(rep.Reference)+len(rep.OpenFindings))
 		for _, r := range rep.Reference {
-			paths = append(paths, r.Path)
+			if r.Path != "" {
+				seen[r.Path] = struct{}{}
+			}
 		}
+		for _, p := range collectOpenFindingPaths(rep.OpenFindings) {
+			seen[p] = struct{}{}
+		}
+		paths = sortedMapKeys(seen)
+	} else {
+		sort.Strings(paths)
 	}
-	sort.Strings(paths)
 	return &dispatch.Hint{
 		Role:           "code_review",
 		Scope:          paths,

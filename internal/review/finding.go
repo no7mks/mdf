@@ -162,7 +162,8 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
-	currentDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules)
+	relRulePrefixes, relReviewRules := pruneRelevantReviewRules(resolved.candScope.Changed, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+	currentDigest := ComputeCodeDigest(resolved.candScope.Changed, relContracts, relRulePrefixes, relReviewRules)
 	rep.CodeDigest = currentDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
@@ -218,8 +219,8 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 		Candidate:     cand,
 		Entries:       append([]scope.CodeReviewEntry(nil), resolved.candScope.Changed...),
 		BaseContracts: relContracts,
-		ReviewRules:   append([]scope.TreeRef(nil), resolved.candScope.ReviewRules...),
-		RulePrefixes:  sortedUniqueStrings(resolved.candCfg.ReviewRules),
+		ReviewRules:   relReviewRules,
+		RulePrefixes:  relRulePrefixes,
 		UpdatedAt:     now,
 	}
 	merged, warns, err := persistReviewUpdate(opts.Repo.CommonDir, opts.DeliverySlug, input.Findings, snap, now)

@@ -455,6 +455,13 @@ func buildContractEdges(
 					}
 				}
 			}
+			for _, dep := range forwardClosure([]string{src}, candCfg.Modules) {
+				if dep != src {
+					if _, ok := touchedMods[dep]; ok {
+						add(ContractEdge{Kind: "upstream_contract_changed", Source: src, Target: dep, ContractPath: cp})
+					}
+				}
+			}
 		}
 	}
 
