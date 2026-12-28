@@ -150,7 +150,16 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	return runDeliverWithContext(ctx, args, forceOnce, deps, nil)
 }
 
+type deliverRestoreHook struct {
+	ShouldDeferFetch func(repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, wiClient forge.WorkItemClient) bool
+	Run              func(ctx context.Context, repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, slug string, wiClient forge.WorkItemClient) (restored bool, warnings []string, err error)
+}
+
 func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string) error {
+	return runDeliverWithContextHook(ctx, args, forceOnce, deps, initialWarnings, nil)
+}
+
+func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string, restoreBinding *deliverRestoreHook) error {
 	parsed, err := parseDeliverArgs(args, forceOnce)
 	if err != nil {
 		return err
@@ -312,21 +321,26 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 		var confirmedLanding *pr.LandingState
 		if !isAwaitingCommit && !unpublishedRelease && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
 			checkedLandHead = probeRes.HeadOID
+			deferFetch := false
+			if restoreBinding != nil && restoreBinding.ShouldDeferFetch != nil {
+				deferFetch = restoreBinding.ShouldDeferFetch(repo, probeRes, getWorkItemClient())
+			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
-				WorkDir:      repo.Root,
-				MergeMode:    headEff.Repo.MergeMode,
-				Remote:       "origin",
-				Branch:       probeRes.Branch,
-				TargetRef:    headEff.TargetRef,
-				LocalHeadOID: probeRes.HeadOID,
-				InitialBase:  meta.BaseOID,
-				IsShallow:    repo.IsShallow,
-				Probe:        probeRes,
-				Projection:   proj,
-				Exec:         execRunner,
-				GetPRClient:  getPRClient,
-				StrictRemote: false,
+				WorkDir:              repo.Root,
+				MergeMode:            headEff.Repo.MergeMode,
+				Remote:               "origin",
+				Branch:               probeRes.Branch,
+				TargetRef:            headEff.TargetRef,
+				LocalHeadOID:         probeRes.HeadOID,
+				InitialBase:          meta.BaseOID,
+				IsShallow:            repo.IsShallow,
+				Probe:                probeRes,
+				Projection:           proj,
+				Exec:                 execRunner,
+				GetPRClient:          getPRClient,
+				StrictRemote:         false,
+				DeferTipAdvanceFetch: deferFetch,
 			})
 			if lErr != nil {
 				return lErr
@@ -354,6 +368,25 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 					}
 					isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
 				}
+			}
+		}
+
+		// For bare `mdf fix` on an unmerged delivery branch with missing binding, restore binding
+		// strictly AFTER the landing check so already-merged branches short-circuit without GetWorkItem or reopen.
+		if restoreBinding != nil && plan.NextStage != route.StageCloseOut {
+			fn := restoreBinding.Run
+			restoreBinding = nil
+			restored, rWarnings, rErr := fn(bg, repo, probeRes, slug, getWorkItemClient())
+			if rErr != nil {
+				return rErr
+			}
+			initialWarnings = mergeUniqueWarnings(initialWarnings, rWarnings)
+			if restored {
+				probeRes, proj, plan, slug, activeEff, headEff, err = evalOnce(nil)
+				if err != nil {
+					return err
+				}
+				isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
 			}
 		}
 
@@ -492,15 +525,15 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			}
 
 		case route.StageVerify:
+			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			if plan.Verify.Status == route.GateBlocked && plan.Verify.Reason == "required_tests_unmet" {
-				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests, reqTests)
 			}
 			cand := verify.CandidateWorktree
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
 			isPrePublishRelease := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
-			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:                 repo,
 				EffectiveConfig:      activeEff,
@@ -516,7 +549,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			lastVerify = &vRep
 			if vErr != nil {
 				if vRep.Reason == "required_tests_unmet" {
-					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests)
+					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests, reqTests)
 				}
 				failCount, sig, excl := summarizeVerifyFailure(vRep, vErr)
 				if _, stallErr := route.RecordFailure(repo.CommonDir, slug, route.FailureObservation{
@@ -586,6 +619,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Eff:       activeEff,
 				Probe:     probeRes,
 				Slug:      slug,
+				RepoSlug:  parsed.repoSlug,
 				GitRunner: gitRunner,
 				Client:    getWorkItemClient(),
 			})
@@ -626,6 +660,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Eff:       activeEff,
 				Probe:     probeRes,
 				Slug:      slug,
+				RepoSlug:  parsed.repoSlug,
 				GitRunner: gitRunner,
 				Client:    wiClient,
 			})
@@ -715,19 +750,20 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 }
 
 type deliverLandingInput struct {
-	WorkDir      string
-	MergeMode    string
-	Remote       string
-	Branch       string
-	TargetRef    string
-	LocalHeadOID string
-	InitialBase  string
-	IsShallow    bool
-	Probe        gitprobe.ProbeResult
-	Projection   scope.Projection
-	Exec         forge.ExecRunner
-	GetPRClient  func() (forge.PRClient, error)
-	StrictRemote bool
+	WorkDir              string
+	MergeMode            string
+	Remote               string
+	Branch               string
+	TargetRef            string
+	LocalHeadOID         string
+	InitialBase          string
+	IsShallow            bool
+	Probe                gitprobe.ProbeResult
+	Projection           scope.Projection
+	Exec                 forge.ExecRunner
+	GetPRClient          func() (forge.PRClient, error)
+	StrictRemote         bool
+	DeferTipAdvanceFetch bool
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -848,7 +884,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			}
 		}
 	}
-	if !signaled {
+	if !signaled && !in.DeferTipAdvanceFetch {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
 			"git", "--no-optional-locks", "ls-remote", "--heads", in.Remote, "refs/heads/"+in.TargetRef)
 		if lsErr == nil && lsRes.ExitCode == 0 {

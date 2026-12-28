@@ -148,6 +148,7 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 	writeList("", "source_roots", cfg.SourceRoots)
 	writeList("", "fact_roots", cfg.FactRoots)
 	writeList("", "contracts", cfg.Contracts)
+	writeList("", "design_rules", cfg.DesignRules)
 	writeList("", "review_rules", cfg.ReviewRules)
 	writeList("", "disposable_ignored", cfg.DisposableIgnored)
 

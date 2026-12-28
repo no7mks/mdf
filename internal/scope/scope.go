@@ -158,7 +158,7 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 	for _, p := range []string{".mdf", ".agents/skills/mdf", "docs", "changes", ".github"} {
 		add(p)
 	}
-	for _, list := range [][]string{cfg.SourceRoots, cfg.FactRoots, cfg.Contracts, cfg.ReviewRules} {
+	for _, list := range [][]string{cfg.SourceRoots, cfg.FactRoots, cfg.Contracts, cfg.DesignRules, cfg.ReviewRules} {
 		for _, p := range list {
 			add(p)
 		}
@@ -423,6 +423,15 @@ func isContractPath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool)
 
 func isReviewRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
 	return matchesAnyPrefix(p, curCfg.ReviewRules) || (baseValid && matchesAnyPrefix(p, baseCfg.ReviewRules))
+}
+
+func isDesignRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
+	return matchesAnyPrefix(p, curCfg.DesignRules) || (baseValid && matchesAnyPrefix(p, baseCfg.DesignRules))
+}
+
+// CollectTreeRefs collects sorted unique tree entries matching any of prefixes.
+func CollectTreeRefs(tree gitprobe.TreeView, prefixes []string) []TreeRef {
+	return collectTreeRefs(tree, prefixes)
 }
 
 func collectTreeRefs(tree gitprobe.TreeView, prefixes []string) []TreeRef {
@@ -727,6 +736,7 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 		if (d.FromExist && !d.ToExist) ||
 			isContractPath(p, curCfg, baseCfg, baseValid) ||
 			isReviewRulePath(p, curCfg, baseCfg, baseValid) ||
+			isDesignRulePath(p, curCfg, baseCfg, baseValid) ||
 			isExplicitModuleDocPath(p, curCfg, baseCfg, baseValid) ||
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||

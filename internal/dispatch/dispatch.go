@@ -18,11 +18,13 @@ type AgentPref struct {
 
 // Hint describes a passive dispatch hint emitted by the CLI for the host agent.
 type Hint struct {
-	Role           string      `json:"role"`
-	Scope          []string    `json:"scope,omitempty"`
-	ReadOnly       bool        `json:"read_only"`
-	Agents         []AgentPref `json:"agents,omitempty"`
-	DisclosureRule string      `json:"disclosure_rule,omitempty"`
+	Role            string      `json:"role"`
+	Scope           []string    `json:"scope,omitempty"`
+	Rules           []string    `json:"rules,omitempty"`
+	TrustBoundaries []string    `json:"trust_boundaries,omitempty"`
+	ReadOnly        bool        `json:"read_only"`
+	Agents          []AgentPref `json:"agents,omitempty"`
+	DisclosureRule  string      `json:"disclosure_rule,omitempty"`
 }
 
 // Envelope is the deterministic JSON output wrapper emitted by MDF v4 commands.

@@ -213,7 +213,7 @@ func prepareStartWorkItem(
 	// State 1: No Forge remote and no explicit --repo.
 	if !hasForge {
 		if parsed.directItemID != "" {
-			return prep, errcode.New(errcode.ErrForgeUnavailable, fmt.Sprintf("mdf start %s requires a GitHub remote.origin.url or --repo <owner/repo>", parsed.directItemID))
+			return prep, errMissingWorkItemPlatform("mdf start "+parsed.directItemID, "mdf start <branch> --issue "+parsed.directItemID)
 		}
 		prep.warnings = append(prep.warnings, fmt.Sprintf("no forge remote configured; recorded issue %s offline without remote status sync", prep.issueRef))
 		prep.binding = &workitem.DeliveryBinding{

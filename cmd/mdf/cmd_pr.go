@@ -389,7 +389,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if err := gateHBlockErrorForPR(plan, parsed.draft); err != nil {
+		if err := gateHBlockErrorForPR(plan, parsed.draft, reqTests); err != nil {
 			return err
 		}
 		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -397,6 +397,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Eff:              eff,
 			Probe:            probeRes,
 			Slug:             slug,
+			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
 			CLIPartial:       parsed.partial,
@@ -473,7 +474,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
+	if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
 		// run zero-.git-write remote probe before deciding whether to fetch.
 		if plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
@@ -489,6 +490,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Eff:              eff,
 		Probe:            probeRes,
 		Slug:             slug,
+		RepoSlug:         parsed.repoSlug,
 		GitRunner:        gitRunner,
 		Client:           wiClient,
 		CLIPartial:       parsed.partial,
@@ -555,7 +557,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
+		if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 			return blockErr
 		}
 		wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -563,6 +565,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Eff:              eff,
 			Probe:            probeRes,
 			Slug:             slug,
+			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
 			CLIPartial:       parsed.partial,
@@ -713,7 +716,7 @@ func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReas
 	return route.Evaluate(ctx, in)
 }
 
-func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
+func gateHBlockErrorForPR(plan route.Plan, draft bool, fullReq ...map[string][]string) error {
 	if plan.Flow == "release" && (plan.BlockReason == "release_not_published" || plan.BlockReason == "release_manual_unconfirmed") {
 		if draft {
 			return nil
@@ -723,7 +726,7 @@ func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
 		}
 		return errcode.New(errcode.ErrDeliveryBlocked, "release branch must be published before submitting a non-draft PR into trunk (pass --draft for candidate review or run 'mdf publish')")
 	}
-	return gateHBlockError(plan)
+	return gateHBlockError(plan, fullReq...)
 }
 
 // guardSupportBackflow prevents support/* maintenance delivery branches (including after cache deletion)
@@ -818,22 +821,55 @@ func guardSupportBackflowGit(gitRunner gitprobe.GitRunner, repoRoot string, eff 
 	return nil
 }
 
-func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue) error {
+func specsFromRequiredMap(req map[string][]string) []workitem.RegressionSpec {
+	var out []workitem.RegressionSpec
+	for mod, tests := range req {
+		for _, t := range tests {
+			out = append(out, workitem.RegressionSpec{Module: mod, Test: t})
+		}
+	}
+	return workitem.MergeRegressionSpecs(out)
+}
+
+func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue, fullReq ...map[string][]string) error {
 	if len(issues) == 0 {
 		return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf("required regression test(s) blocked (%s)", reason))
 	}
-	parts := make([]string, 0, len(issues))
-	for _, iss := range issues {
+	sorted := slices.Clone(issues)
+	slices.SortFunc(sorted, func(a, b verify.RequiredTestIssue) int {
+		if a.Module != b.Module {
+			return strings.Compare(a.Module, b.Module)
+		}
+		return strings.Compare(a.Test, b.Test)
+	})
+	parts := make([]string, 0, len(sorted))
+	issueSpecs := make([]workitem.RegressionSpec, 0, len(sorted))
+	hasUnconfirmed := false
+	for _, iss := range sorted {
 		st := iss.Status
 		if st == "" {
 			st = "not_recorded"
 		}
-		parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, st))
+		if st == "unconfirmed" {
+			hasUnconfirmed = true
+		}
+		sp := workitem.RegressionSpec{Module: iss.Module, Test: iss.Test}
+		issueSpecs = append(issueSpecs, sp)
+		parts = append(parts, fmt.Sprintf("%s (%s)", workitem.FormatRegressionSpec(sp), st))
 	}
-	slices.Sort(parts)
+	recoverySpecs := issueSpecs
+	if len(fullReq) > 0 && len(fullReq[0]) > 0 {
+		if merged := specsFromRequiredMap(fullReq[0]); len(merged) > 0 {
+			recoverySpecs = merged
+		}
+	}
+	note := ""
+	if hasUnconfirmed {
+		note = "; unconfirmed means runner output lacked file/package metadata to distinguish the exact test"
+	}
 	return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
-		"required regression test(s) not verified as passed in full suite (%s): %s",
-		reason, strings.Join(parts, ", "),
+		"required regression test(s) not verified as passed in full suite (%s): %s%s; run '%s'",
+		reason, strings.Join(parts, ", "), note, workitem.FormatVerifyRecoveryCommand(recoverySpecs),
 	))
 }
 
@@ -844,9 +880,9 @@ func releaseManualBlockError(target string, items []string, followup string) err
 	return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s has unconfirmed release manual items (%s); review them and run '%s' before publishing", target, strings.Join(items, ", "), followup))
 }
 
-func gateHBlockError(plan route.Plan) error {
+func gateHBlockError(plan route.Plan, fullReq ...map[string][]string) error {
 	if plan.NextStage == route.StageVerify && (plan.Verify.Reason == "required_tests_unmet" || plan.Verify.Reason == "required_tests_not_recorded") {
-		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests, fullReq...)
 	}
 	switch plan.BlockReason {
 	case "":

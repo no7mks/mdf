@@ -694,11 +694,23 @@ func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
 	if !strings.Contains(prp4.Body, "satisfied (landed on `master`)") || !strings.Contains(prp4.Body, "in-flight on `develop`") || !strings.Contains(prp4.Body, prp3.ID) {
 		t.Fatalf("prp-0004 dependency body mismatch:\n%s", prp4.Body)
 	}
-	// Verify active + restored regression tests in bug-0002, and removed test note.
-	for _, want := range []string{"Regression: core:TestActiveA", "Regression: core:TestRestoredB", "Regression: api:Test With Space", "TestRemovedC"} {
+	// Verify active + restored regression tests preserve file/package identity and reversible quoting in bug-0002, and removed stays note-only.
+	for _, want := range []string{
+		"Regression: core:pkg/core/a/a_test.go::TestActiveA",
+		"Regression: core:pkg/core/b/b_test.go::TestRestoredB",
+		`Regression: "api:pkg/api/api_test.go::Test With Space"`,
+		"TestRemovedC",
+	} {
 		if !strings.Contains(bug2.Body, want) {
 			t.Errorf("bug-0002 body missing %q:\n%s", want, bug2.Body)
 		}
+	}
+	if strings.Contains(bug2.Body, "Regression: api:pkg/api/api_test.go::TestRemovedC") || strings.Contains(bug2.Body, "Regression: api:TestRemovedC") {
+		t.Fatalf("removed test must not emit Regression: line:\n%s", bug2.Body)
+	}
+	parsedBug2Specs, pErr := workitem.ParseBugRegressionSpecs(bug2.Body, nil)
+	if pErr != nil || len(parsedBug2Specs) != 3 {
+		t.Fatalf("imported bug-0002 body must round-trip cleanly via ParseBugRegressionSpecs: specs=%+v err=%v\nbody:\n%s", parsedBug2Specs, pErr, bug2.Body)
 	}
 
 	// Verify multi-category CHANGE.md split into deterministic added & fixed fragments while preserving original CHANGE.md.
@@ -1854,6 +1866,9 @@ modules:
 	if !strings.Contains(strings.Join(res1.Warnings, "\n"), "v9.9.9") {
 		t.Fatalf("expected missing tag warning for v9.9.9, got: %v", res1.Warnings)
 	}
+	if !strings.Contains(strings.Join(res1.UnmappedItems, "\n"), "manifest.rules.design missing path: missing/design.md") {
+		t.Fatalf("expected missing design rule unmapped item, got: %v", res1.UnmappedItems)
+	}
 	res2, err := Run(context.Background(), Options{
 		RepoRoot: repo, Apply: true, WithCI: true, Trunk: "trunk-main", MergeMode: "pr",
 		Version: "v4.0.0", ChecksumsSHA256: sum, ReleaseBaseURL: relURL, CacheRoot: cacheRoot,
@@ -1861,6 +1876,73 @@ modules:
 	})
 	if err != nil || !res2.Noop || res2.Applied {
 		t.Fatalf("pinned --with-ci 2nd run must be noop: res=%+v err=%v", res2, err)
+	}
+}
+
+func TestGitSplitDesignAndReviewRules(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/a.go", "package src\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntracks:\n  - src/a.go\n---\n# Overview\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+implementation_roots:
+  - "src/**"
+rules:
+  design: "docs/rules/design.md"
+  code-review: "docs/rules/cr.md"
+`)
+	writeFile(t, repo, "docs/rules/cr.md", "CR_ONLY_TOKEN\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "init missing design rule")
+
+	// Missing design rule -> unmapped_items + zero writes.
+	before := testutil.SnapshotDir(t, repo)
+	rInfo, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anMissing, err := analyzeV3Repo(rInfo, Options{RepoRoot: repo, Trunk: "main", MergeMode: "local"}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatalf("analyzeV3Repo with missing design rule failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+	if !strings.Contains(strings.Join(anMissing.UnmappedItems, "\n"), "manifest.rules.design missing path: docs/rules/design.md") {
+		t.Fatalf("expected missing design rule unmapped_items, got %v", anMissing.UnmappedItems)
+	}
+	if len(anMissing.TargetCfg.DesignRules) != 0 || strings.Join(anMissing.TargetCfg.ReviewRules, ",") != "docs/rules/cr.md" {
+		t.Fatalf("unexpected rule split when design missing: design=%v review=%v", anMissing.TargetCfg.DesignRules, anMissing.TargetCfg.ReviewRules)
+	}
+
+	// Recovery: create design rule -> split cleanly without mixing.
+	writeFile(t, repo, "docs/rules/design.md", "DESIGN_ONLY_TOKEN\n")
+	runGit(t, repo, "add", "docs/rules/design.md")
+	runGit(t, repo, "commit", "-m", "add design rule")
+
+	rInfoOK, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anOK, err := analyzeV3Repo(rInfoOK, Options{RepoRoot: repo, Trunk: "main", MergeMode: "local"}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatalf("analyzeV3Repo after recovery failed: %v", err)
+	}
+	if strings.Contains(strings.Join(anOK.UnmappedItems, "\n"), "manifest.rules.design") {
+		t.Fatalf("unexpected unmapped design rule after recovery: %v", anOK.UnmappedItems)
+	}
+	if strings.Join(anOK.TargetCfg.DesignRules, ",") != "docs/rules/design.md" {
+		t.Fatalf("design_rules = %v, want [docs/rules/design.md]", anOK.TargetCfg.DesignRules)
+	}
+	if strings.Join(anOK.TargetCfg.ReviewRules, ",") != "docs/rules/cr.md" {
+		t.Fatalf("review_rules = %v, want [docs/rules/cr.md]", anOK.TargetCfg.ReviewRules)
+	}
+	rendered, err := renderV4Config(anOK.TargetCfg)
+	if err != nil {
+		t.Fatalf("renderV4Config failed: %v", err)
+	}
+	text := string(rendered)
+	if strings.Index(text, "design_rules:") < 0 || strings.Index(text, "review_rules:") < strings.Index(text, "design_rules:") {
+		t.Fatalf("expected design_rules rendered before review_rules:\n%s", text)
 	}
 }
 
@@ -2450,7 +2532,7 @@ func TestGitIssue178PreserveEditsNoopDepsAndRecovery(t *testing.T) {
 	// V1: Plan zero remote calls + accurate DependencyPlan (satisfied / pending_sync / unresolved + milestone expansion).
 	native := newMockWorkItemClient()
 	native.hasDeps = true
-	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, RepoSlug: "synth/178", Client: native})
+	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
 	if err != nil {
 		t.Fatalf("V1 plan failed: %v", err)
 	}
@@ -2704,7 +2786,7 @@ func TestGitIssue178Review1Regressions(t *testing.T) {
 	}
 
 	// CR #7: milestone group g1 excludes archived rejected prp-0004 and resolves satisfied via prp-0003.
-	plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+	plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 	if err != nil {
 		t.Fatalf("plan failed: %v", err)
 	}
@@ -3082,5 +3164,146 @@ func TestImportV3ThirdPartyAgentSkillExclusion(t *testing.T) {
 	}
 	if _, chkErr := check.Run(check.Input{Mode: check.ModeFull, Config: eff.Repo, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(ri.Root, pr.W)}); chkErr != nil {
 		t.Fatalf("standalone check --full after v3 import failed: %v", chkErr)
+	}
+}
+
+func TestClassifyBugsGoFQNAndBracketQuote_177(t *testing.T) {
+	t.Parallel()
+	bugDoc := []byte("---\nid: bug-177\ntype: bug\nstatus: open\n---\n\n# Bug 177\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/a::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/a.TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/b::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "TestOuter/case::id", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "tests/a/test_ip.py", "test_id": "test_ip[[]", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	trunk := map[string][]byte{
+		"go.mod":               []byte("module example.org/case\n\ngo 1.23\n"),
+		"docs/bugs/bug-177.md": bugDoc,
+	}
+	var an v3Analysis
+	classifyBugs(trunk, nil, nil, &an)
+	if len(an.ActiveItems) != 1 {
+		t.Fatalf("expected 1 active bug item, got %d", len(an.ActiveItems))
+	}
+	body := "Regression: " + strings.Join(an.ActiveItems[0].RegSpecs, "\nRegression: ") + "\n"
+	parsed, err := workitem.ParseBugRegressionSpecs(body, nil)
+	if err != nil {
+		t.Fatalf("imported RegSpecs must parse cleanly: err=%v\nbody:\n%s", err, body)
+	}
+	want := []workitem.RegressionSpec{
+		{Module: "app", Test: "example.org/case/pkg/a.TestDup"},
+		{Module: "app", Test: "example.org/case/pkg/a::TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::TestOuter/case::id"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/b::TestDup"},
+		{Module: "app", Test: "tests/a/test_ip.py::test_ip[[]"},
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed=%+v, want=%+v\nbody:\n%s", parsed, want, body)
+	}
+	for i := range want {
+		if parsed[i] != want[i] {
+			t.Errorf("parsed[%d]=%+v, want %+v", i, parsed[i], want[i])
+		}
+	}
+
+	// Without go.mod, directory-suffix guessing must NOT strip file qualification from Go FQN/dot IDs or literals.
+	var anNoMod v3Analysis
+	classifyBugs(map[string][]byte{"docs/bugs/bug-177.md": bugDoc}, nil, nil, &anNoMod)
+	bodyNoMod := "Regression: " + strings.Join(anNoMod.ActiveItems[0].RegSpecs, "\nRegression: ") + "\n"
+	parsedNoMod, err := workitem.ParseBugRegressionSpecs(bodyNoMod, nil)
+	wantNoMod := []workitem.RegressionSpec{
+		{Module: "app", Test: "pkg/a/same_test.go::TestOuter/case::id"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/a.TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/a::TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/b::TestDup"},
+		{Module: "app", Test: "tests/a/test_ip.py::test_ip[[]"},
+	}
+	if err != nil || len(parsedNoMod) != len(wantNoMod) {
+		t.Fatalf("no-go.mod parsed=%+v err=%v", parsedNoMod, err)
+	}
+	for i := range wantNoMod {
+		if parsedNoMod[i] != wantNoMod[i] {
+			t.Errorf("no-go.mod parsed[%d]=%+v, want %+v", i, parsedNoMod[i], wantNoMod[i])
+		}
+	}
+
+	// With go.mod present, foreign module sharing the same dir suffix MUST keep file qualification (conflict preserved).
+	foreignDoc := []byte("---\nid: bug-178\ntype: bug\nstatus: open\n---\n\n# Foreign\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "other.org/x/pkg/a::TestDup", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	var anForeign v3Analysis
+	classifyBugs(map[string][]byte{"go.mod": []byte("module example.org/case\n"), "docs/bugs/bug-178.md": foreignDoc}, nil, nil, &anForeign)
+	if got := anForeign.ActiveItems[0].RegSpecs; len(got) != 1 || got[0] != "app:pkg/a/same_test.go::other.org/x/pkg/a::TestDup" {
+		t.Fatalf("foreign module conflict must be preserved, got %+v", got)
+	}
+
+	// Review-2 Finding 1: real Git & worktree loaders must load root go.mod so production importv3 preserves
+	// literal subtest "::" matching dir suffix, avoids double-qualifying root pkg FQN, and keeps foreign conflicts.
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "checkout", "-B", "master")
+	writeFile(t, repo, "go.mod", "module example.org/case\n\ngo 1.23\n")
+	writeFile(t, repo, "docs/bugs/bug-200.md", "---\nid: bug-200\ntype: bug\nstatus: open\n---\n\n# Real Git\n\n```mdf-test-links\n[\n"+
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "TestOuter/a::id", "suites": ["smoke"], "state": "active"},`+"\n"+
+		`  {"module": "app", "file": "same_test.go", "test_id": "example.org/case::TestDup", "suites": ["smoke"], "state": "active"},`+"\n"+
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "other.org/case/a::TestDup", "suites": ["smoke"], "state": "active"}`+"\n"+
+		"]\n```\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed")
+	ri, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := runGit(t, repo, "rev-parse", "HEAD")
+	loaded, err := loadV3TreeFiles(ri.Root, []string{oid}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(loaded["go.mod"]) == "" {
+		t.Fatalf("loadV3TreeFiles must load root go.mod")
+	}
+	// Working tree overlay must also pick up uncommitted go.mod edits.
+	writeFile(t, repo, "go.mod", "module example.org/overlay\n\ngo 1.23\n")
+	wtProbe, err := gitprobe.Probe(ri, gitprobe.Options{TargetRef: "master"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayWorkingTreeV3Files(ri.Root, wtProbe.W, loaded)
+	if !strings.Contains(string(loaded["go.mod"]), "example.org/overlay") {
+		t.Fatalf("overlayWorkingTreeV3Files must overlay go.mod, got %q", string(loaded["go.mod"]))
+	}
+	// Classify from committed go.mod (example.org/case).
+	loadedCommitted, err := loadV3TreeFiles(ri.Root, []string{oid}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anGit v3Analysis
+	classifyBugs(loadedCommitted, nil, nil, &anGit)
+	gotGit := strings.Join(anGit.ActiveItems[0].RegSpecs, "\n")
+	for _, wantSpec := range []string{
+		"app:a/same_test.go::TestOuter/a::id",
+		"app:a/same_test.go::other.org/case/a::TestDup",
+		"app:example.org/case::TestDup",
+	} {
+		if !strings.Contains(gotGit, wantSpec) {
+			t.Errorf("real git classifyBugs missing %q in:\n%s", wantSpec, gotGit)
+		}
+	}
+
+	// Review-4: repeated relative dir prefix "<dir>::" must be replaced with canonical file qualifier
+	// while preserving trailing literal "::" inside subtest names.
+	relDoc := []byte("---\nid: bug-201\ntype: bug\nstatus: open\n---\n\n# Rel Dir\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "a::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "a::TestOuter/case::id", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	var anRel v3Analysis
+	classifyBugs(map[string][]byte{"go.mod": []byte("module example.org/case\n"), "docs/bugs/bug-201.md": relDoc}, nil, nil, &anRel)
+	wantRel := []string{"app:a/same_test.go::TestDup", "app:a/same_test.go::TestOuter/case::id"}
+	if len(anRel.ActiveItems) != 1 || len(anRel.ActiveItems[0].RegSpecs) != len(wantRel) {
+		t.Fatalf("rel dir RegSpecs = %+v, want %+v", anRel.ActiveItems, wantRel)
+	}
+	for i, w := range wantRel {
+		if anRel.ActiveItems[0].RegSpecs[i] != w {
+			t.Errorf("rel dir RegSpecs[%d] = %q, want %q", i, anRel.ActiveItems[0].RegSpecs[i], w)
+		}
 	}
 }

@@ -61,12 +61,18 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 			{"squash"},
 			{"design"},
 			{"implement"},
-			{"clarify", "topic"},
+			{"clarify", "--against", "v4", "topic"},
 		} {
 			code, stdout, stderr := runCLI(t, bin, nonGit, args...)
 			testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrNotGitRepo)
 			testutil.AssertRepoUnchanged(t, nonGit, before)
 		}
+		// Standalone clarify without --against succeeds read-only outside Git.
+		soloCode, soloOut, soloErr := runCLI(t, bin, nonGit, "clarify", "topic")
+		if soloCode != 0 || soloErr != "" || !strings.Contains(soloOut, `"standalone": true`) || !strings.Contains(soloOut, `"read_only": true`) {
+			t.Fatalf("standalone clarify E2E failed: code=%d stderr=%q stdout=%q", soloCode, soloErr, soloOut)
+		}
+		testutil.AssertRepoUnchanged(t, nonGit, before)
 
 		// Recovery: init + commit -> design succeeds.
 		runGitE2E(t, nonGit, "init", "-b", "v4")

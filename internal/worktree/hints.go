@@ -1,7 +1,10 @@
 package worktree
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -27,16 +30,19 @@ type DesignOptions struct {
 
 // DesignResult summarizes repository context for host-driven design or design-review.
 type DesignResult struct {
-	Mode         string             `json:"mode"`
-	FinalRef     string             `json:"final_ref,omitempty"`
-	Branch       string             `json:"branch"`
-	BranchKind   scope.BranchKind   `json:"branch_kind"`
-	TargetRef    string             `json:"target_ref"`
-	BaseState    gitprobe.BaseState `json:"base_state"`
-	ChangedPaths []string           `json:"changed_paths,omitempty"`
-	NarrowPaths  []string           `json:"narrow_paths,omitempty"`
-	FactRoots    []string           `json:"fact_roots,omitempty"`
-	Contracts    []string           `json:"contracts,omitempty"`
+	Mode            string             `json:"mode"`
+	FinalRef        string             `json:"final_ref,omitempty"`
+	Branch          string             `json:"branch"`
+	BranchKind      scope.BranchKind   `json:"branch_kind"`
+	TargetRef       string             `json:"target_ref"`
+	BaseState       gitprobe.BaseState `json:"base_state"`
+	ChangedPaths    []string           `json:"changed_paths,omitempty"`
+	NarrowPaths     []string           `json:"narrow_paths,omitempty"`
+	FactRoots       []string           `json:"fact_roots,omitempty"`
+	Contracts       []string           `json:"contracts,omitempty"`
+	DesignRules     []string           `json:"design_rules,omitempty"`
+	TrustBoundaries []string           `json:"trust_boundaries,omitempty"`
+	Warnings        []string           `json:"-"`
 }
 
 // ImplementOptions configures passive read-only `mdf implement [--against <ref>] [--model <hint>] [<path>...]`.
@@ -61,14 +67,15 @@ type VerificationTarget struct {
 
 // ModuleTarget exposes an impacted module's verification/lint/build/coverage commands for host-driven TDD.
 type ModuleTarget struct {
-	Name          string `json:"name"`
-	Path          string `json:"path"`
-	TestCmd       string `json:"test_cmd,omitempty"`
-	LintCmd       string `json:"lint_cmd,omitempty"`
-	BuildCmd      string `json:"build_cmd,omitempty"`
-	CoverageCmd   string `json:"coverage_cmd,omitempty"`
-	Parallel      bool   `json:"parallel,omitempty"`
-	ExternalState bool   `json:"external_state,omitempty"`
+	Name          string   `json:"name"`
+	Path          string   `json:"path"`
+	Paths         []string `json:"paths,omitempty"`
+	TestCmd       string   `json:"test_cmd,omitempty"`
+	LintCmd       string   `json:"lint_cmd,omitempty"`
+	BuildCmd      string   `json:"build_cmd,omitempty"`
+	CoverageCmd   string   `json:"coverage_cmd,omitempty"`
+	Parallel      bool     `json:"parallel,omitempty"`
+	ExternalState bool     `json:"external_state,omitempty"`
 }
 
 // ImplementResult summarizes repository context and impacted module commands for host implementation.
@@ -87,6 +94,7 @@ type ImplementResult struct {
 type ClarifyOptions struct {
 	WorkDir    string
 	Topic      string
+	AgainstSet bool
 	AgainstRef string
 	ModelSet   bool
 	ModelHint  string
@@ -96,10 +104,11 @@ type ClarifyOptions struct {
 // ClarifyResult summarizes context for host-driven requirement stress-testing.
 type ClarifyResult struct {
 	Topic      string             `json:"topic"`
-	Branch     string             `json:"branch"`
-	BranchKind scope.BranchKind   `json:"branch_kind"`
-	TargetRef  string             `json:"target_ref"`
-	BaseState  gitprobe.BaseState `json:"base_state"`
+	Standalone bool               `json:"standalone,omitempty"`
+	Branch     string             `json:"branch,omitempty"`
+	BranchKind scope.BranchKind   `json:"branch_kind,omitempty"`
+	TargetRef  string             `json:"target_ref,omitempty"`
+	BaseState  gitprobe.BaseState `json:"base_state,omitempty"`
 }
 
 type probeContext struct {
@@ -114,6 +123,10 @@ func probeReadOnlyContext(workDir, againstRef, modelHint string, paths []string,
 	if err != nil {
 		return probeContext{}, err
 	}
+	return probeReadOnlyContextWithRepo(repo, againstRef, modelHint, paths, runner)
+}
+
+func probeReadOnlyContextWithRepo(repo gitprobe.RepoInfo, againstRef, modelHint string, paths []string, runner gitprobe.GitRunner) (probeContext, error) {
 	eff, err := config.LoadEffective(repo.Root, config.Overrides{
 		TargetRef:   againstRef,
 		ModelHint:   modelHint,
@@ -248,26 +261,111 @@ func PrepareDesign(opts DesignOptions) (DesignResult, *dispatch.Hint, error) {
 		disclosure = "Produce a minimal, contract-aligned design for the scoped change; disclose single-agent execution if no independent design reviewer is dispatched."
 	}
 
+	designRules, designWarnings := resolveApplicableDesignRules(pc.probe.W, pc.eff.Repo.DesignRules, hintScope, pc.eff.Repo.Modules)
+	trustBoundaries := append([]string(nil), pc.eff.Repo.TrustBoundaries...)
+
 	res := DesignResult{
-		Mode:         mode,
-		FinalRef:     finalRef,
-		Branch:       pc.probe.Branch,
-		BranchKind:   pc.proj.BranchKind,
-		TargetRef:    pc.eff.TargetRef,
-		BaseState:    pc.probe.BaseState,
-		ChangedPaths: changed,
-		NarrowPaths:  pc.eff.Overrides.NarrowPaths,
-		FactRoots:    pc.eff.Repo.FactRoots,
-		Contracts:    pc.eff.Repo.Contracts,
+		Mode:            mode,
+		FinalRef:        finalRef,
+		Branch:          pc.probe.Branch,
+		BranchKind:      pc.proj.BranchKind,
+		TargetRef:       pc.eff.TargetRef,
+		BaseState:       pc.probe.BaseState,
+		ChangedPaths:    changed,
+		NarrowPaths:     pc.eff.Overrides.NarrowPaths,
+		FactRoots:       pc.eff.Repo.FactRoots,
+		Contracts:       pc.eff.Repo.Contracts,
+		DesignRules:     designRules,
+		TrustBoundaries: trustBoundaries,
+		Warnings:        designWarnings,
 	}
 	hint := &dispatch.Hint{
-		Role:           role,
-		Scope:          hintScope,
-		ReadOnly:       readOnly,
-		Agents:         applyModelOverride(stagePrefs, modelHint),
-		DisclosureRule: disclosure,
+		Role:            role,
+		Scope:           hintScope,
+		Rules:           append([]string(nil), designRules...),
+		TrustBoundaries: append([]string(nil), trustBoundaries...),
+		ReadOnly:        readOnly,
+		Agents:          applyModelOverride(stagePrefs, modelHint),
+		DisclosureRule:  disclosure,
 	}
 	return res, hint, nil
+}
+
+func resolveApplicableDesignRules(tree gitprobe.TreeView, prefixes, scopePaths []string, mods map[string]config.ModuleConfig) ([]string, []string) {
+	if len(prefixes) == 0 {
+		return nil, nil
+	}
+	touched := make(map[string]struct{})
+	if len(scopePaths) > 0 && len(mods) > 0 {
+		for _, sp := range scopePaths {
+			for name, mod := range mods {
+				for _, mp := range mod.EffectivePaths() {
+					if scope.PathMatchesPrefix(sp, mp) || scope.PathMatchesPrefix(mp, sp) {
+						touched[name] = struct{}{}
+						break
+					}
+				}
+			}
+		}
+	}
+	included := func(p string) bool {
+		if len(scopePaths) == 0 || len(mods) == 0 {
+			return true
+		}
+		var owners []string
+		for name, mod := range mods {
+			if scope.MatchesAnyPrefix(p, mod.EffectivePaths()) {
+				owners = append(owners, name)
+			}
+		}
+		if len(owners) == 0 {
+			return true
+		}
+		for _, name := range owners {
+			if _, ok := touched[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	uniqPrefixes := make([]string, 0, len(prefixes))
+	seenPref := make(map[string]struct{}, len(prefixes))
+	for _, pref := range prefixes {
+		if _, dup := seenPref[pref]; dup {
+			continue
+		}
+		seenPref[pref] = struct{}{}
+		uniqPrefixes = append(uniqPrefixes, pref)
+	}
+	sort.Strings(uniqPrefixes)
+
+	seenFiles := make(map[string]struct{})
+	var warnings []string
+	for _, pref := range uniqPrefixes {
+		if !included(pref) {
+			continue
+		}
+		matched := 0
+		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
+			if (e.Mode == "100644" || e.Mode == "100755") && included(p) {
+				seenFiles[p] = struct{}{}
+				matched++
+			}
+		})
+		if matched == 0 {
+			warnings = append(warnings, fmt.Sprintf("design_rules entry %q matches no files", pref))
+		}
+	}
+	if len(seenFiles) == 0 {
+		return nil, warnings
+	}
+	files := make([]string, 0, len(seenFiles))
+	for f := range seenFiles {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return files, warnings
 }
 
 // PrepareImplement builds a 100% read-only passive dispatch hint and impacted module command map for host implementation.
@@ -342,6 +440,7 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 		impacted = append(impacted, ModuleTarget{
 			Name:          name,
 			Path:          mod.Path,
+			Paths:         append([]string(nil), mod.EffectivePaths()...),
 			TestCmd:       testCmd,
 			LintCmd:       lintCmd,
 			BuildCmd:      buildCmd,
@@ -380,6 +479,8 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 	return res, hint, nil
 }
 
+const clarifyDisclosureRule = "Prefer host grilling skill or an independent read-only challenger to stress-test requirements and ambiguities before coding; disclose single-agent execution truthfully when no subagent is available."
+
 // PrepareClarify builds a 100% read-only passive dispatch hint to stress-test requirements via grilling or independent challenger.
 func PrepareClarify(opts ClarifyOptions) (ClarifyResult, *dispatch.Hint, error) {
 	topic := strings.TrimSpace(opts.Topic)
@@ -390,10 +491,46 @@ func PrepareClarify(opts ClarifyOptions) (ClarifyResult, *dispatch.Hint, error) 
 		return ClarifyResult{}, nil, errcode.New(errcode.ErrInvalidUsage, "flag --model requires a non-empty <hint>")
 	}
 	modelHint := strings.TrimSpace(opts.ModelHint)
+	requireRepo := opts.AgainstSet || strings.TrimSpace(opts.AgainstRef) != ""
+	if opts.AgainstSet {
+		if err := config.ValidateTargetRef(opts.AgainstRef); err != nil {
+			return ClarifyResult{}, nil, err
+		}
+	}
 
-	pc, err := probeReadOnlyContext(opts.WorkDir, opts.AgainstRef, modelHint, nil, opts.Runner)
-	if err != nil {
-		return ClarifyResult{}, nil, err
+	var (
+		pc  probeContext
+		err error
+	)
+	if requireRepo {
+		pc, err = probeReadOnlyContext(opts.WorkDir, opts.AgainstRef, modelHint, nil, opts.Runner)
+		if err != nil {
+			return ClarifyResult{}, nil, err
+		}
+	} else {
+		repo, dErr := gitprobe.DiscoverRepo(opts.WorkDir)
+		if dErr != nil {
+			if code, ok := errcode.CodeOf(dErr); ok && code == errcode.ErrNotGitRepo && isConfirmedNonGitDir(opts.WorkDir) {
+				userCfg, uErr := config.LoadUserConfig()
+				if uErr != nil {
+					return ClarifyResult{}, nil, uErr
+				}
+				return ClarifyResult{
+						Topic:      topic,
+						Standalone: true,
+					}, &dispatch.Hint{
+						Role:           "clarify",
+						ReadOnly:       true,
+						Agents:         applyModelOverride(userCfg.Stages["clarify"], modelHint),
+						DisclosureRule: clarifyDisclosureRule,
+					}, nil
+			}
+			return ClarifyResult{}, nil, dErr
+		}
+		pc, err = probeReadOnlyContextWithRepo(repo, opts.AgainstRef, modelHint, nil, opts.Runner)
+		if err != nil {
+			return ClarifyResult{}, nil, err
+		}
 	}
 
 	hintScope := collectChangedPaths(pc.proj.Worktree)
@@ -413,7 +550,39 @@ func PrepareClarify(opts ClarifyOptions) (ClarifyResult, *dispatch.Hint, error) 
 		Scope:          hintScope,
 		ReadOnly:       true,
 		Agents:         applyModelOverride(pc.eff.User.Stages["clarify"], modelHint),
-		DisclosureRule: "Prefer host grilling skill or an independent read-only challenger to stress-test requirements and ambiguities before coding; disclose single-agent execution truthfully when no subagent is available.",
+		DisclosureRule: clarifyDisclosureRule,
 	}
 	return res, hint, nil
+}
+
+func isConfirmedNonGitDir(workDir string) bool {
+	dir := workDir
+	if dir == "" {
+		var err error
+		dir, err = os.Getwd()
+		if err != nil {
+			return false
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	st, err := os.Stat(abs)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	if resolved, rErr := filepath.EvalSymlinks(abs); rErr == nil {
+		abs = resolved
+	}
+	for cur := abs; ; {
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil || !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return true
+		}
+		cur = parent
+	}
 }

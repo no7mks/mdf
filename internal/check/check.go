@@ -281,6 +281,15 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 				})
 			}
 		}
+		for _, pref := range in.Config.DesignRules {
+			if anyPathMatchesPrefix(deletedPaths, pref) && !refExistsInTree(pref, in.TargetTree, idx.DirSet) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("design_rules entry %q does not match any file or directory", pref),
+				})
+			}
+		}
 		for _, pref := range in.Config.ReviewRules {
 			if anyPathMatchesPrefix(deletedPaths, pref) && !refExistsInTree(pref, in.TargetTree, idx.DirSet) {
 				findings = append(findings, Finding{
@@ -716,6 +725,15 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 					Rule:    RuleConfigRefMissing,
 					Path:    ".mdf/config.yaml",
 					Message: fmt.Sprintf("contracts entry %q does not match any file or directory", pref),
+				})
+			}
+		}
+		for _, pref := range cfg.DesignRules {
+			if !refExistsInTree(pref, tree, dirSet) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("design_rules entry %q does not match any file or directory", pref),
 				})
 			}
 		}

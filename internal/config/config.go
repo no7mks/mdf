@@ -192,6 +192,7 @@ type RepoConfig struct {
 	FactRoots          []string                `json:"fact_roots,omitempty"`
 	Contracts          []string                `json:"contracts,omitempty"`
 	TrustBoundaries    []string                `json:"trust_boundaries,omitempty"`
+	DesignRules        []string                `json:"design_rules,omitempty"`
 	ReviewRules        []string                `json:"review_rules,omitempty"`
 	DisposableIgnored  []string                `json:"disposable_ignored,omitempty"`
 	ReviewPolicy       ReviewPolicy            `json:"review_policy,omitempty"`
@@ -375,6 +376,7 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 		"source_roots":       &cfg.SourceRoots,
 		"fact_roots":         &cfg.FactRoots,
 		"contracts":          &cfg.Contracts,
+		"design_rules":       &cfg.DesignRules,
 		"review_rules":       &cfg.ReviewRules,
 		"disposable_ignored": &cfg.DisposableIgnored,
 	}
@@ -931,6 +933,7 @@ var repoOnlyKeys = map[string]struct{}{
 	"fact_roots":           {},
 	"contracts":            {},
 	"trust_boundaries":     {},
+	"design_rules":         {},
 	"review_rules":         {},
 	"disposable_ignored":   {},
 	"review_policy":        {},

@@ -216,9 +216,20 @@ func pruneRelevantReviewRules(entries []scope.CodeReviewEntry, rulePrefixes []st
 	if len(mods) == 0 || (len(rulePrefixes) == 0 && len(reviewRules) == 0) {
 		return rulePrefixes, reviewRules
 	}
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	return pruneReviewRulesForPaths(paths, rulePrefixes, reviewRules, mods)
+}
+
+func pruneReviewRulesForPaths(paths []string, rulePrefixes []string, reviewRules []scope.TreeRef, mods map[string]config.ModuleConfig) ([]string, []scope.TreeRef) {
+	if len(mods) == 0 || (len(rulePrefixes) == 0 && len(reviewRules) == 0) {
+		return rulePrefixes, reviewRules
+	}
 	touched := make(map[string]struct{})
-	for _, e := range entries {
-		for _, m := range matchModulesByPath(e.Path, mods) {
+	for _, p := range paths {
+		for _, m := range matchModulesByPath(p, mods) {
 			touched[m] = struct{}{}
 		}
 	}

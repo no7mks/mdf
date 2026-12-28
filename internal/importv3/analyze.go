@@ -115,6 +115,11 @@ type v3Analysis struct {
 	DocLostRemovedEvidence map[string]bool
 	PreEvidenceTracks      map[string][]string
 	UnknownThinEntries     []string
+	CandFiles              []string
+	CandDirs               map[string]struct{}
+	GlobFiles              []string
+	PathRecords            []v3PathRecord
+	GeneratedSources       []v3GeneratedSource
 }
 
 type branchRefOIDs struct {
@@ -274,6 +279,18 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	}
 	candTree := gitprobe.NewTreeView(candEntries)
 	candDirs := buildDirSet(candTree)
+	a.CandDirs = candDirs
+	excludeManagedGI := isPureManagedGitignore(repo.Root, candTree) && a.ExistingCfg.Present && !existingConfigReferencesPath(a.ExistingCfg, ".gitignore")
+	candTree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
+		if factindex.IsRegularMode(e.Mode) {
+			a.CandFiles = append(a.CandFiles, p)
+			if !isMigrationGeneratedPath(p, opts.WithCI, excludeManagedGI) {
+				a.GlobFiles = append(a.GlobFiles, p)
+			}
+		}
+	})
+	sort.Strings(a.CandFiles)
+	sort.Strings(a.GlobFiles)
 
 	// Warn if --unpinned keeps an existing SKILL.md still referencing mdf_entry.py.
 	if opts.Unpinned {
@@ -334,6 +351,16 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 		if genNode != nil {
 			if src := strings.TrimSpace(genNode.Get("source").Str()); src != "" {
 				candPaths = append(candPaths, src)
+				gs := v3GeneratedSource{
+					DocPath:    docPath,
+					SourcePath: src,
+				}
+				if norm, nErr := config.NormalizeRepoPath(src); nErr == nil && norm != "." {
+					gs.SourcePath = norm
+				} else {
+					gs.Invalid = true
+				}
+				a.GeneratedSources = append(a.GeneratedSources, gs)
 			}
 		}
 
@@ -684,17 +711,9 @@ func collectFactDocs(tree gitprobe.TreeView, factRoots []string) []string {
 }
 
 func stripTrailingGlobs(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
-		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
-	}
-	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
-		return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
-	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == ".." {
-			return "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
-		}
+	s, err := validateV3PatternPath(raw)
+	if err != nil {
+		return "", err
 	}
 	trimmed := s
 	for {
@@ -734,54 +753,15 @@ func validateAndStripGlob(raw string) (prefix string, hadMidGlob bool, err error
 }
 
 func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[string]struct{}) (prefixes []string, hadMidGlob bool, err error) {
-	trimmed, err := stripTrailingGlobs(raw)
-	if err != nil {
-		return nil, false, err
-	}
-	if trimmed == "" {
-		trimmed = "."
-	}
-	if !strings.ContainsAny(trimmed, "*?") {
-		norm, nErr := config.NormalizeRepoPath(trimmed)
-		if nErr != nil {
-			return nil, false, nErr
-		}
-		if refExists(norm, tree, dirs) {
-			return []string{norm}, false, nil
-		}
-		if !strings.ContainsRune(trimmed, '[') {
-			return nil, false, nil
-		}
-	}
-
-	// Expand mid-segment glob pattern strictly against existing directories/regular files in candTree.
-	cleanPat := path.Clean(trimmed)
-	patSegs := strings.Split(cleanPat, "/")
-	matchSegs := func(candidate string) bool {
-		segs := strings.Split(candidate, "/")
-		if len(segs) != len(patSegs) {
-			return false
-		}
-		for i, ps := range patSegs {
-			ok, mErr := path.Match(ps, segs[i])
-			if mErr != nil || !ok {
-				return false
-			}
-		}
-		return true
-	}
-	var matched []string
-	for d := range dirs {
-		if matchSegs(d) {
-			matched = append(matched, d)
-		}
-	}
+	var files []string
 	tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
-		if factindex.IsRegularMode(e.Mode) && matchSegs(p) {
-			matched = append(matched, p)
+		if factindex.IsRegularMode(e.Mode) {
+			files = append(files, p)
 		}
 	})
-	return config.CollapseModulePaths(matched), true, nil
+	sort.Strings(files)
+	mapped, _, _, snapshot, _, err := resolveV3ModulePattern(raw, "sourceset", tree, dirs, files, files)
+	return mapped, snapshot, err
 }
 
 type v3SuiteSpec struct {
@@ -856,61 +836,6 @@ func parseV3SuiteSpec(node *config.YAMLNode, fieldPath string, allowEmptyCmd boo
 	default:
 		return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s must be a string or mapping", fieldPath))
 	}
-}
-
-func resolveV3InputPattern(raw string, tree gitprobe.TreeView, dirs map[string]struct{}) (matched []string, nonEquivGlob bool, err error) {
-	s := strings.TrimSpace(raw)
-	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
-		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
-	}
-	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
-		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
-	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == ".." {
-			return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
-		}
-	}
-	trimmed := s
-	for strings.HasSuffix(trimmed, "/**") {
-		trimmed = strings.TrimSuffix(trimmed, "/**")
-	}
-	if trimmed == "" {
-		trimmed = "."
-	}
-	if !strings.ContainsAny(trimmed, "*?[") {
-		norm, nErr := config.NormalizeRepoPath(trimmed)
-		if nErr != nil {
-			return nil, false, nErr
-		}
-		if refExists(norm, tree, dirs) {
-			return []string{norm}, false, nil
-		}
-		return nil, false, nil
-	}
-	// Non-equivalent glob (single-level /*, suffix *.txt, recursive **/*.txt, mid-segment glob):
-	// reuse factindex.MatchSegmentGlob strictly against existing entries — never truncate docs/*.txt to docs.
-	cleanPat := path.Clean(trimmed)
-	seen := make(map[string]struct{})
-	for d := range dirs {
-		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, d); mErr == nil && ok {
-			seen[d] = struct{}{}
-		}
-	}
-	tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
-		if !factindex.IsRegularMode(e.Mode) {
-			return
-		}
-		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, p); mErr == nil && ok {
-			seen[p] = struct{}{}
-		}
-	})
-	out := make([]string, 0, len(seen))
-	for p := range seen {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out, true, nil
 }
 
 func isSimpleNativeGoTest(cmd string) bool {
@@ -1152,21 +1077,28 @@ func buildV4Config(
 	}
 	cfg.SourceRoots = dedupeSortedStrings(srcRoots)
 
-	// review_rules from manifest.rules.{design, code-review}.
-	var reviewRules []string
-	for _, key := range []string{"design", "code-review"} {
-		if p := strings.TrimSpace(manifest.Get("rules", key).Str()); p != "" {
+	// Keep stage identity: manifest.rules.design -> design_rules, manifest.rules.code-review -> review_rules.
+	var designRules, reviewRules []string
+	for _, spec := range []struct {
+		key string
+		dst *[]string
+	}{
+		{key: "design", dst: &designRules},
+		{key: "code-review", dst: &reviewRules},
+	} {
+		if p := strings.TrimSpace(manifest.Get("rules", spec.key).Str()); p != "" {
 			norm, err := config.NormalizeRepoPath(p)
 			if err != nil {
 				return config.RepoConfig{}, err
 			}
 			if refExists(norm, tree, dirs) {
-				reviewRules = append(reviewRules, norm)
+				*spec.dst = append(*spec.dst, norm)
 			} else {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("manifest.rules.%s missing path: %s", key, norm))
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("manifest.rules.%s missing path: %s", spec.key, norm))
 			}
 		}
 	}
+	cfg.DesignRules = dedupeSortedStrings(designRules)
 	cfg.ReviewRules = dedupeSortedStrings(reviewRules)
 
 	// Unmapped manifest sections disclosure.
@@ -1175,6 +1107,25 @@ func buildV4Config(
 	}
 	if manifest.Get("fast_lane") != nil {
 		a.UnmappedItems = append(a.UnmappedItems, "manifest.fast_lane")
+	}
+	if logo := strings.TrimSpace(manifest.Get("logo").Str()); logo != "" {
+		a.UnmappedItems = append(a.UnmappedItems, "manifest.logo")
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey: "manifest.logo",
+			Original:  logo,
+			Diff:      "v4 removed manifest.logo banner; ignore or remove from legacy manifest",
+			Status:    "needs_adaptation",
+		})
+	}
+	if tp := manifest.Get("closeout", "trivial_paths"); tp != nil {
+		items := tp.StrSlice()
+		a.UnmappedItems = append(a.UnmappedItems, "manifest.closeout.trivial_paths")
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey: "manifest.closeout.trivial_paths",
+			Original:  strings.Join(items, ", "),
+			Diff:      "v4 has no closeout.trivial_paths bypass; docs/changes/CHANGELOG/AGENTS/thin-entry are hard-isolated by default and other paths follow normal verify/review",
+			Status:    "needs_adaptation",
+		})
 	}
 
 	// Scan tests/playbooks/**/*.md for release manual items (suites containing "release" only).
@@ -1307,19 +1258,23 @@ func buildV4Config(
 		})
 	}
 
-	resolveSuiteInputs := func(sourceKey string, rawItems []string, excludePrefixes []string, excludeSet map[string]struct{}) ([]string, error) {
+	resolveSuiteInputs := func(sourceKey, moduleName string, rawItems []string, excludePrefixes []string, excludeSet map[string]struct{}) ([]string, error) {
 		var keptAll []string
 		for _, rawE := range rawItems {
-			matched, nonEquiv, eErr := resolveV3InputPattern(rawE, tree, dirs)
+			matched, v3Strict, kind, snapshot, hasIsoSupp, eErr := resolveV3ModulePattern(rawE, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
 			if eErr != nil {
 				return nil, eErr
 			}
 			if len(matched) == 0 {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("%s unmatched: %s", sourceKey, rawE))
+				unmatchedKey := sourceKey
+				if moduleName != "" && !strings.Contains(sourceKey, ".release.") {
+					unmatchedKey = fmt.Sprintf("modules.%s.extra_inputs", moduleName)
+				}
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("%s unmatched: %s", unmatchedKey, rawE))
 				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
 					SourceKey: sourceKey,
 					Original:  rawE,
-					Diff:      "pattern matched no existing repository path",
+					Diff:      fmt.Sprintf("pattern_kind=%s matched no existing repository path", kind),
 					Status:    "needs_adaptation",
 				})
 				continue
@@ -1337,16 +1292,18 @@ func buildV4Config(
 				kept = append(kept, mp)
 			}
 			keptAll = append(keptAll, kept...)
-			if nonEquiv {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("%s non-equivalent glob expanded (future matches must be added to extra_inputs): %s", sourceKey, rawE))
-				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-					SourceKey:   sourceKey,
-					Original:    rawE,
-					Replacement: strings.Join(kept, ", "),
-					Diff:        "non-equivalent glob expanded against current tree without widening hard-isolated directories; add future matching files to extra_inputs manually",
-					Status:      "needs_adaptation",
-				})
-			}
+			a.PathRecords = append(a.PathRecords, v3PathRecord{
+				SourceKey:             sourceKey,
+				Field:                 "extra_inputs",
+				Module:                moduleName,
+				Pattern:               rawE,
+				PatternKind:           kind,
+				V3StrictMatched:       v3Strict,
+				MappedPaths:           append([]string(nil), kept...),
+				ModulePrefixes:        append([]string(nil), excludePrefixes...),
+				Snapshot:              snapshot,
+				HasIsolatedSupplement: hasIsoSupp,
+			})
 		}
 		return dedupeSortedStrings(keptAll), nil
 	}
@@ -1392,7 +1349,7 @@ func buildV4Config(
 		rawRelInputs = append(rawRelInputs, overrideRelease.extraInputs...)
 		rawRelInputs = append(rawRelInputs, overrideRelease.tests...)
 		if len(rawRelInputs) > 0 {
-			inputs, rErr := resolveSuiteInputs("verification.release.extra_inputs", rawRelInputs, nil, nil)
+			inputs, rErr := resolveSuiteInputs("verification.release.extra_inputs", "", rawRelInputs, nil, nil)
 			if rErr != nil {
 				return config.RepoConfig{}, rErr
 			}
@@ -1427,18 +1384,25 @@ func buildV4Config(
 		}
 		var prefixes []string
 		for _, rs := range rawSets {
-			resolved, mid, rErr := resolveSourcesetPrefixes(rs, tree, dirs)
+			resolved, v3Strict, kind, snapshot, _, rErr := resolveV3ModulePattern(rs, "sourceset", tree, dirs, a.CandFiles, a.GlobFiles)
 			if rErr != nil {
 				return config.RepoConfig{}, rErr
-			}
-			if mid {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset mid-glob expanded (future matching directories must be added to paths): %s", name, rs))
 			}
 			if len(resolved) == 0 {
 				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.sourceset unmatched: %s", name, rs))
 				a.Warnings = append(a.Warnings, fmt.Sprintf("module %q sourceset %q matched no existing path; skipped", name, rs))
 				continue
 			}
+			a.PathRecords = append(a.PathRecords, v3PathRecord{
+				SourceKey:       fmt.Sprintf("modules.%s.sourceset", name),
+				Field:           "sourceset",
+				Module:          name,
+				Pattern:         rs,
+				PatternKind:     kind,
+				V3StrictMatched: v3Strict,
+				MappedPaths:     append([]string(nil), resolved...),
+				Snapshot:        snapshot,
+			})
 			prefixes = append(prefixes, resolved...)
 		}
 		collapsed := config.CollapseModulePaths(prefixes)
@@ -1569,17 +1533,51 @@ func buildV4Config(
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.named: %s", mi.name, strings.Join(named, ",")))
 		}
 
-		// contracts -> repo-level cfg.Contracts (converged to existing tree prefixes).
+		// contracts -> repo-level cfg.Contracts (exact v3 globutil.py semantics; never widen literal dirs or globs).
 		for _, rawC := range mn.Get("contracts").StrSlice() {
-			pref, _, cErr := validateAndStripGlob(rawC)
+			matched, kind, dirNote, cErr := expandContractsPattern(rawC, tree, dirs, a.GlobFiles)
 			if cErr != nil {
 				return config.RepoConfig{}, cErr
 			}
-			if refExists(pref, tree, dirs) {
-				contracts = append(contracts, pref)
-			} else {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.contracts unmatched: %s", mi.name, rawC))
+			if dirNote != "" {
+				a.PathRecords = append(a.PathRecords, v3PathRecord{
+					SourceKey:       fmt.Sprintf("modules.%s.contracts", mi.name),
+					Field:           "contracts",
+					Module:          mi.name,
+					Pattern:         rawC,
+					PatternKind:     kind,
+					DirNonMatchNote: dirNote,
+				})
+				continue
 			}
+			if len(matched) == 0 {
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.contracts unmatched: %s", mi.name, rawC))
+				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+					SourceKey: fmt.Sprintf("modules.%s.contracts", mi.name),
+					Original:  rawC,
+					Diff:      fmt.Sprintf("pattern_kind=%s matched no existing repository path", kind),
+					Status:    "needs_adaptation",
+				})
+				continue
+			}
+			contracts = append(contracts, matched...)
+			var v3Strict []string
+			snapshot := kind != "literal" && kind != "recursive_prefix"
+			if !snapshot {
+				v3Strict = collectPrefixFiles(a.CandFiles, matched)
+			} else {
+				v3Strict = matched
+			}
+			a.PathRecords = append(a.PathRecords, v3PathRecord{
+				SourceKey:       fmt.Sprintf("modules.%s.contracts", mi.name),
+				Field:           "contracts",
+				Module:          mi.name,
+				Pattern:         rawC,
+				PatternKind:     kind,
+				V3StrictMatched: v3Strict,
+				MappedPaths:     append([]string(nil), matched...),
+				Snapshot:        snapshot,
+			})
 		}
 
 		// Active-suite explicit tests + extra_inputs (never mixing release.* into daily extra_inputs).
@@ -1595,7 +1593,7 @@ func buildV4Config(
 			if len(grp.items) == 0 {
 				continue
 			}
-			kept, kErr := resolveSuiteInputs(grp.key, grp.items, mi.prefixes, nil)
+			kept, kErr := resolveSuiteInputs(grp.key, mi.name, grp.items, mi.prefixes, nil)
 			if kErr != nil {
 				return config.RepoConfig{}, kErr
 			}
@@ -1658,7 +1656,7 @@ func buildV4Config(
 				if !hasOverrideReleaseCmd {
 					excludeSet = dailyExtraSet
 				}
-				keptRel, kErr := resolveSuiteInputs(fmt.Sprintf("modules.%s.release.extra_inputs", mi.name), rawRelInputs, mi.prefixes, excludeSet)
+				keptRel, kErr := resolveSuiteInputs(fmt.Sprintf("modules.%s.release.extra_inputs", mi.name), mi.name, rawRelInputs, mi.prefixes, excludeSet)
 				if kErr != nil {
 					return config.RepoConfig{}, kErr
 				}
@@ -1732,7 +1730,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 		if oid == "" {
 			continue
 		}
-		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
+		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
 		if err != nil {
 			return nil, err
 		}
@@ -1767,7 +1765,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 }
 
 func overlayWorkingTreeV3Files(repoRoot string, tree gitprobe.TreeView, dst map[string][]byte) {
-	for _, pref := range []string{"docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
+	for _, pref := range []string{"go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
 		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
 			if !factindex.IsRegularMode(e.Mode) {
 				return
@@ -2286,6 +2284,66 @@ func parseMdfTestLinks(body string) []mdfTestLink {
 	return links
 }
 
+func normalizeTestFilePath(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean(strings.TrimPrefix(s, "./"))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}
+
+func readGoModulePathFromMaps(maps ...map[string][]byte) string {
+	for _, m := range maps {
+		data, ok := m["go.mod"]
+		if !ok {
+			continue
+		}
+		for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			line := strings.TrimSpace(raw)
+			if idx := strings.Index(line, "//"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			if strings.HasPrefix(line, "module ") {
+				mod := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`)
+				if mod != "" {
+					return mod
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func qualifyTestID(normFile, tid, goModPath string) string {
+	if normFile == "" {
+		return tid
+	}
+	if tid == normFile || strings.HasPrefix(tid, normFile+"::") {
+		return tid
+	}
+	if strings.HasSuffix(strings.ToLower(normFile), ".go") {
+		dir := strings.Trim(path.Dir(normFile), "/")
+		if dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") && len(tid) > len(dir)+2 {
+			return normFile + "::" + tid[len(dir)+2:]
+		}
+		if goModPath != "" {
+			pkgImport := goModPath
+			if dir != "" && dir != "." {
+				pkgImport = goModPath + "/" + dir
+			}
+			if (strings.HasPrefix(tid, pkgImport+"::") && len(tid) > len(pkgImport)+2) ||
+				(strings.HasPrefix(tid, pkgImport+".") && len(tid) > len(pkgImport)+1) {
+				return tid
+			}
+		}
+	}
+	return normFile + "::" + tid
+}
+
 func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *v3Analysis) {
 	paths := collectUnionPaths("docs/bugs/", trunkFiles, developFiles, planningFiles)
 	for _, p := range paths {
@@ -2318,9 +2376,13 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 			}
 		}
 
+		goModPath := readGoModulePathFromMaps(trunkFiles, developFiles, planningFiles)
+		if inFlight {
+			goModPath = readGoModulePathFromMaps(developFiles, trunkFiles, planningFiles)
+		}
+
 		links := parseMdfTestLinks(cur.body)
-		var cleanSpecs []workitem.RegressionSpec
-		var rawWithSep []string
+		var specs []workitem.RegressionSpec
 		var removed []RemovedBugTest
 
 		for _, lnk := range links {
@@ -2335,12 +2397,10 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 				if mod == "" || tid == "" {
 					continue
 				}
-				if strings.ContainsAny(tid, " \t,;") {
-					rawSpec := mod + ":" + tid
-					rawWithSep = append(rawWithSep, rawSpec)
-					a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s test_id %q contains whitespace/separator characters; pass --require-test %q explicitly in mdf verify/fix", cur.id, tid, rawSpec))
-				} else if sp, err := workitem.ParseSingleRegressionSpec(mod + ":" + tid); err == nil {
-					cleanSpecs = append(cleanSpecs, sp)
+				qualified := qualifyTestID(normalizeTestFilePath(lnk.File), tid, goModPath)
+				sp := workitem.RegressionSpec{Module: mod, Test: qualified}
+				if _, err := workitem.ParseSingleRegressionSpec(workitem.FormatRegressionSpec(sp)); err == nil {
+					specs = append(specs, sp)
 				}
 			case "removed":
 				rbt := RemovedBugTest{
@@ -2356,12 +2416,11 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 			}
 		}
 
-		merged := workitem.MergeRegressionSpecs(cleanSpecs)
-		regLines := make([]string, 0, len(merged)+len(rawWithSep))
+		merged := workitem.MergeRegressionSpecs(specs)
+		regLines := make([]string, 0, len(merged))
 		for _, sp := range merged {
-			regLines = append(regLines, sp.Module+":"+sp.Test)
+			regLines = append(regLines, workitem.FormatRegressionSpec(sp))
 		}
-		regLines = append(regLines, rawWithSep...)
 
 		a.ActiveItems = append(a.ActiveItems, activeSourceItem{
 			SourceKind: "bug",
