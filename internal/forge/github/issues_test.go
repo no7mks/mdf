@@ -1008,8 +1008,8 @@ func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		}},
 	}
 	utItem, err := cUpdTrunc.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
-	if err != nil || utItem.DependencyWrites != 1 || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
-		t.Fatalf("GitHub UpdateWorkItem with truncated readback must preserve DependencyWrites=1: item=%+v err=%v", utItem, err)
+	if err != nil || utItem.DependencyWrites != 1 || strings.Join(utItem.AcceptedBlockers, ",") != "#1" || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
+		t.Fatalf("GitHub UpdateWorkItem with truncated readback must preserve DependencyWrites=1 and AcceptedBlockers=[#1]: item=%+v err=%v", utItem, err)
 	}
 
 	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.

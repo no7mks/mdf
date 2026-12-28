@@ -44,7 +44,7 @@ disable-model-invocation: true
   - 当前修订版正文与远端一致且全员 `approve` 后，执行 `$mdf rfc <#id> --finalize --owner-confirmed`（或显式 `--yolo`）升为 `[FINAL]` + `Backlog`。
 - **依赖树与就绪视图（`$mdf tree` / 别名 `$mdf prp tree`、`"$mdf \"next?\""`）**：
   - `$mdf tree [--offline] [--kind <all|prp|bug|jot>] [--repo <o/r>]` 展示活跃工作项、阻塞关系与本地在途分支；POSIX/zsh 下 `"next?"` 需加引号或优先使用 `$mdf tree`。
-  - 全局未同步、认证失败或顶层列表不全仍整体标 `unknown`；单项读取不全或有效来源段含未核实依赖仅标关联项 `unknown` 且不影响无关项。`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项保持 `ready: false`，已满足或明确解除后 `tree`/`start` 一致放行。
+  - 全局未同步、认证失败或顶层列表不全仍整体标 `unknown`；单项读取不全或有效来源段含未核实依赖仅标关联项 `unknown`（未确认时无法区分未同步与已移除，可显式删除来源段对应缺口解除）且不影响无关项。`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项保持 `ready: false`，已满足或明确解除后 `tree`/`start` 一致放行。
 - **Bug 直启修复与回归核验（`$mdf fix`）**：
   - `$mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]` 校验待办无阻塞 `[Bug]` 后建树（或原位补齐已删交付绑定）并委托交付流推进。
   - 若 Bug 正文声明 `Regression: <mod>:<test>` 或传入 `--require-test <mod>:<test>`，`$mdf verify` 在原完整 suite 中单次顺带采集目标实跑状态并在 `pr`/`merge` 真实写动作前只读复核（`skip`/过滤/缺报告均拦截且不盲目重复跑测；缺采集时运行一次 `$mdf verify --no-cache --require-test <mod>:<test>` 并在 `W != H` 时提交后重试即可恢复）；未声明必测项时默认放行并在 `warnings` 中明示 `no_regression_test_declared`。

@@ -465,10 +465,10 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	}
 
 	var (
-		wantBlockers []string
-		degraded     bool
-		warnings     []string
-		depWrites    int
+		wantBlockers     []string
+		degraded         bool
+		warnings         []string
+		acceptedBlockers []string
 	)
 	if len(in.AddBlockedBy) > 0 {
 		var targetIIDs []int
@@ -537,7 +537,7 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 					}
 					return forge.WorkItem{}, lkErr
 				}
-				depWrites++
+				acceptedBlockers = append(acceptedBlockers, fmt.Sprintf("#%d", tNum))
 			}
 		}
 	}
@@ -556,14 +556,16 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 			degraded = true
 			warnings = forge.AppendUniqueWarning(warnings, err.Error())
 			out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)
-			out.DependencyWrites = depWrites
+			out.DependencyWrites = len(acceptedBlockers)
+			out.AcceptedBlockers = acceptedBlockers
 			return out, nil
 		}
 		return item, err
 	}
 	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)
 	out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
-	out.DependencyWrites = depWrites
+	out.DependencyWrites = len(acceptedBlockers)
+	out.AcceptedBlockers = acceptedBlockers
 	return out, nil
 }
 

@@ -96,6 +96,7 @@ type WorkItem struct {
 	Warnings         []string             `json:"warnings,omitempty"`
 	Capabilities     WorkItemCapabilities `json:"capabilities,omitempty"`
 	DependencyWrites int                  `json:"-"` // Number of blocker-write requests accepted remotely in this call (separate from readback confirmation).
+	AcceptedBlockers []string             `json:"-"` // Exact same-repo blocker IDs whose write requests were accepted remotely in this call.
 }
 
 // CreateWorkItemInput carries the fields to create a new remote work item.

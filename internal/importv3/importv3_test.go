@@ -174,7 +174,7 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 					have[b.ID] = true
 				}
 			}
-			writes := 0
+			var accepted []string
 			for _, bid := range in.AddBlockedBy {
 				if have[bid] {
 					continue
@@ -185,9 +185,10 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 				}
 				it.BlockedBy = append(it.BlockedBy, forge.BlockerRef{ID: bid, State: state})
 				have[bid] = true
-				writes++
+				accepted = append(accepted, bid)
 			}
-			it.DependencyWrites = writes
+			it.DependencyWrites = len(accepted)
+			it.AcceptedBlockers = accepted
 			it.DependencyState = forge.DepClear
 			for _, b := range it.BlockedBy {
 				if b.State != "closed" {
@@ -197,6 +198,7 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 			}
 		} else {
 			it.DependencyWrites = len(in.AddBlockedBy)
+			it.AcceptedBlockers = append([]string(nil), in.AddBlockedBy...)
 			it.Degraded = true
 			it.Warnings = forge.AppendUniqueWarning(it.Warnings, "simulated unconfirmed blockers")
 		}
@@ -2760,6 +2762,82 @@ func TestGitIssue178Review1Regressions(t *testing.T) {
 	r21_2 := findBySrc(mR21, "prp-0002")
 	if !strings.Contains(r21_2.Body, "Owner on create readback") || len(workitem.ParseProvenanceUnverifiedDeps(r21_2.Body)) != 0 {
 		t.Fatalf("R2-1 overwrote edit from create readback or left marker: %s", r21_2.Body)
+	}
+
+	// R2-2b & R3-1 (late-in-final-get): when a previously unconfirmed blocker appears in the
+	// post-PUT final complete readback, same run confirms it (added=1, clears :unconfirmed),
+	// so subsequent manual removal unblocks tree/start with 0 resends.
+	mLate := newMockWorkItemClient()
+	mLate.hasDeps = true
+	mLate.skipConfirmBlockers = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate}); err != nil {
+		t.Fatal(err)
+	}
+	l1 := findBySrc(mLate, "prp-0001")
+	l2 := findBySrc(mLate, "prp-0002")
+	l2.BlockedBy = nil
+	l2.DependencyState = forge.DepClear
+	l2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(l2.Body, []string{l1.ID + ":pending"})
+	mLate.items[l2.ID] = l2
+	mLate.onUpdateHook = func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem) {
+		if id == l2.ID && in.BodyTransform != nil && len(in.AddBlockedBy) == 0 {
+			// Blocker appears right on the post-PUT complete readback.
+			it.BlockedBy = []forge.BlockerRef{{ID: l1.ID, State: "open"}}
+			it.DependencyState = forge.DepBlocked
+		}
+	}
+	r31, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate})
+	if err != nil || r31.WorkItems.DependenciesAdded != 1 || r31.WorkItems.DependenciesWritten != 1 {
+		t.Fatalf("R3-1 must confirm blocker seen in final complete readback: res=%+v err=%v", r31, err)
+	}
+	l2After := mLate.items[l2.ID]
+	if len(workitem.ParseProvenanceUnverifiedDeps(l2After.Body)) != 0 {
+		t.Fatalf("R3-1 must clear :unconfirmed after final readback confirmed blocker: %s", l2After.Body)
+	}
+	// Native relation visible -> blocked; removed -> tree ready & start allowed, rerun noop=true.
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(l2After, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	l2After.BlockedBy = nil
+	l2After.DependencyState = forge.DepClear
+	mLate.items[l2.ID] = l2After
+	if err := workitem.ValidateStartReadiness(l2After, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("R3-1 start must succeed after explicit removal: %v", err)
+	}
+	depBLate := mLate.addBlockedByCalls
+	r31b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate})
+	if err != nil || !r31b.Noop || mLate.addBlockedByCalls != depBLate {
+		t.Fatalf("R3-1 rerun after explicit removal must be noop with 0 resends: res=%+v dep %d->%d err=%v", r31b, depBLate, mLate.addBlockedByCalls, err)
+	}
+
+	// R3-2 (truncated-remove): accepted write whose post-POST readback is SyncPaginationIncomplete
+	// converts ONLY the accepted target to :unconfirmed so recovery + removal never resends POST.
+	mTrunc := newMockWorkItemClient()
+	mTrunc.hasDeps = true
+	mTrunc.skipConfirmBlockers = true
+	mTrunc.onUpdateHook = func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem) {
+		if len(in.AddBlockedBy) > 0 {
+			it.SyncState = forge.SyncPaginationIncomplete
+			it.DependencyState = forge.DepUnknown
+		}
+	}
+	r32, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r32", Client: mTrunc})
+	if err != nil || !r32.Applied || r32.Noop || r32.WorkItems.DependenciesWritten != 1 || r32.WorkItems.DependenciesAdded != 0 {
+		t.Fatalf("R3-2 must retain accepted write count on truncated readback: res=%+v err=%v", r32, err)
+	}
+	t1 := findBySrc(mTrunc, "prp-0001")
+	t2 := findBySrc(mTrunc, "prp-0002")
+	if strings.Join(workitem.ParseProvenanceUnverifiedDeps(t2.Body), ",") != t1.ID+":unconfirmed" {
+		t.Fatalf("R3-2 must flip accepted target to :unconfirmed despite truncated readback: %s", t2.Body)
+	}
+	// Readback recovers showing native blocker, then user removes it -> rerun must NOT resend AddBlockedBy!
+	t2.SyncState = forge.SyncSynced
+	t2.BlockedBy = nil
+	t2.DependencyState = forge.DepClear
+	mTrunc.items[t2.ID] = t2
+	mTrunc.onUpdateHook = nil
+	depBTrunc := mTrunc.addBlockedByCalls
+	r32b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r32", Client: mTrunc})
+	if err != nil || !r32b.Noop || mTrunc.addBlockedByCalls != depBTrunc || len(mTrunc.items[t2.ID].BlockedBy) != 0 {
+		t.Fatalf("R3-2 rerun after removal must NOT resend AddBlockedBy: res=%+v dep %d->%d err=%v", r32b, depBTrunc, mTrunc.addBlockedByCalls, err)
 	}
 
 	// R2-2b: accepted write with unconfirmed readback converts :pending -> :unconfirmed so subsequent

@@ -831,13 +831,13 @@ func TestGitLabAddBlockedByAndSingleItemIsolation(t *testing.T) {
 	}
 
 	got, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1", "#3", "#3"}})
-	if err != nil || got.Degraded || postCalls != 1 || got.DependencyWrites != 1 || len(got.BlockedBy) != 2 {
+	if err != nil || got.Degraded || postCalls != 1 || got.DependencyWrites != 1 || strings.Join(got.AcceptedBlockers, ",") != "#3" || len(got.BlockedBy) != 2 {
 		t.Fatalf("AddBlockedBy happy path failed: postCalls=%d item=%+v err=%v", postCalls, got, err)
 	}
-	// 409 is idempotent (DependencyWrites==0), while silent relates_to downgrade for #5 records DependencyWrites==1 and is caught by readback!
+	// 409 is idempotent (DependencyWrites==0, excluded from AcceptedBlockers), while silent relates_to downgrade for #5 records AcceptedBlockers=[#5] and is caught by readback!
 	deg, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#4", "#5"}})
-	if err != nil || !deg.Degraded || deg.DependencyWrites != 1 || !strings.Contains(strings.Join(deg.Warnings, "\n"), "#5") {
-		t.Fatalf("expected relates_to downgrade caught by readback with DependencyWrites=1: item=%+v err=%v", deg, err)
+	if err != nil || !deg.Degraded || deg.DependencyWrites != 1 || strings.Join(deg.AcceptedBlockers, ",") != "#5" || !strings.Contains(strings.Join(deg.Warnings, "\n"), "#5") {
+		t.Fatalf("expected relates_to downgrade caught by readback with AcceptedBlockers=[#5]: item=%+v err=%v", deg, err)
 	}
 
 	// Cross-project closed #1 (project_id=77) must NOT mask local project 99 #1.
@@ -918,8 +918,8 @@ func TestGitLabAddBlockedByAndSingleItemIsolation(t *testing.T) {
 			return latest + "\npatched", true
 		},
 	})
-	if err != nil || utItem.DependencyWrites != 1 || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
-		t.Fatalf("UpdateWorkItem with truncated post-POST readback must preserve DependencyWrites=1: item=%+v err=%v", utItem, err)
+	if err != nil || utItem.DependencyWrites != 1 || strings.Join(utItem.AcceptedBlockers, ",") != "#1" || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
+		t.Fatalf("UpdateWorkItem with truncated post-POST readback must preserve DependencyWrites=1 and AcceptedBlockers=[#1]: item=%+v err=%v", utItem, err)
 	}
 
 	// 2) ListWorkItems isolates single-item /links truncation without poisoning healthy sibling #1.

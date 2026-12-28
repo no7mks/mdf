@@ -941,7 +941,7 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		}
 	}
 
-	depWrites := 0
+	var acceptedBlockers []string
 	if len(missingBlockers) > 0 {
 		if !cur.Capabilities.CanUpdate {
 			degraded = true
@@ -978,7 +978,7 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 					}
 					return forge.WorkItem{}, aErr
 				}
-				depWrites++
+				acceptedBlockers = append(acceptedBlockers, ref)
 			}
 		}
 	}
@@ -1008,7 +1008,7 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		if err := c.apiGraphQL(ctx, setIssueStatusMutation, map[string]any{"input": stInput}, nil); err != nil {
 			return forge.WorkItem{}, err
 		}
-	} else if depWrites == 0 {
+	} else if len(acceptedBlockers) == 0 {
 		// Nothing writable (e.g. status-only update without viewerCanSetStatus or preview).
 		out := forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings)
 		out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
@@ -1021,14 +1021,16 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 			degraded = true
 			warnings = forge.AppendUniqueWarning(warnings, err.Error())
 			out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
-			out.DependencyWrites = depWrites
+			out.DependencyWrites = len(acceptedBlockers)
+			out.AcceptedBlockers = acceptedBlockers
 			return out, nil
 		}
 		return item, err
 	}
 	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
 	out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
-	out.DependencyWrites = depWrites
+	out.DependencyWrites = len(acceptedBlockers)
+	out.AcceptedBlockers = acceptedBlockers
 	return out, nil
 }
 
