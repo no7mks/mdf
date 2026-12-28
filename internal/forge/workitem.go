@@ -105,10 +105,11 @@ type CreateWorkItemInput struct {
 
 // UpdateWorkItemInput carries optional field updates for an existing remote work item.
 type UpdateWorkItemInput struct {
-	Title  *string         `json:"title,omitempty"`
-	Body   *string         `json:"body,omitempty"`
-	Kind   *WorkItemKind   `json:"kind,omitempty"`
-	Status *WorkItemStatus `json:"status,omitempty"`
+	Title        *string         `json:"title,omitempty"`
+	Body         *string         `json:"body,omitempty"`
+	Kind         *WorkItemKind   `json:"kind,omitempty"`
+	Status       *WorkItemStatus `json:"status,omitempty"`
+	AddBlockedBy []string        `json:"add_blocked_by,omitempty"`
 }
 
 // CloseWorkItemInput carries the reason and optional duplicate target when closing a work item.
@@ -220,4 +221,35 @@ func VerifyWorkItemReadback(
 		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback issueType mismatch on %s: got %q, wanted %q", item.ID, actual, wantIssueType))
 	}
 	return item
+}
+
+// VerifyBlockersReadback checks whether every requested blocker ID is present in item.BlockedBy
+// after readback, returning the possibly-degraded item and any unconfirmed blocker IDs.
+func VerifyBlockersReadback(item WorkItem, wantBlockers []string) (WorkItem, []string) {
+	if len(wantBlockers) == 0 {
+		return item, nil
+	}
+	have := make(map[string]bool, len(item.BlockedBy))
+	for _, b := range item.BlockedBy {
+		if id := strings.TrimSpace(b.ID); id != "" {
+			have[id] = true
+		}
+	}
+	var missing []string
+	seen := make(map[string]bool, len(wantBlockers))
+	for _, raw := range wantBlockers {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !have[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		item.Degraded = true
+		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback missing blocker(s) on %s: %s", item.ID, strings.Join(missing, ", ")))
+	}
+	return item, missing
 }

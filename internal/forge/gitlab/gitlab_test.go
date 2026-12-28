@@ -784,3 +784,89 @@ func TestGitLabResolvePRSkipsCrossRepoForks(t *testing.T) {
 	_, err = clientForkOnly.ResolvePR(ctx, "feat/fork", 0)
 	testutil.AssertErrCode(t, err, errcode.ErrForgeNotFound)
 }
+
+func TestGitLabAddBlockedByAndSingleItemIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1) POST /links adds is_blocked_by with project_id, treats 409 as idempotent, and readback catches Free-tier relates_to downgrade.
+	var (
+		postCalls int
+		links     = []string{`{"iid":1,"title":"existing","state":"opened","link_type":"is_blocked_by"}`}
+		downgrade = false
+	)
+	c := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			method := argValue(call.args, "--method")
+			switch {
+			case method == "GET" && ep == "projects/acme%2Fapp/issues/2":
+				return httpResp(200, nil, `{"id":20,"project_id":99,"iid":2,"title":"[FINAL] two","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/2/links"):
+				return httpResp(200, nil, `[`+strings.Join(links, ",")+`]`), nil
+			case method == "POST" && ep == "projects/acme%2Fapp/issues/2/links":
+				postCalls++
+				if strings.Contains(string(call.stdin), `"target_issue_iid":4`) {
+					return httpErrResp(1, 409, `{"message":"Link already exists"}`, ""), nil
+				}
+				if strings.Contains(string(call.stdin), `"target_issue_iid":3`) {
+					if !strings.Contains(string(call.stdin), `"target_project_id":99`) || !strings.Contains(string(call.stdin), `"link_type":"is_blocked_by"`) {
+						t.Errorf("unexpected link payload: %s", string(call.stdin))
+					}
+					if downgrade {
+						links = append(links, `{"iid":3,"title":"rel","state":"opened","link_type":"relates_to"}`)
+					} else {
+						links = append(links, `{"iid":3,"title":"blk","state":"opened","link_type":"is_blocked_by"}`)
+					}
+					return httpResp(201, nil, `{}`), nil
+				}
+				if strings.Contains(string(call.stdin), `"target_issue_iid":5`) {
+					links = append(links, `{"iid":5,"title":"rel","state":"opened","link_type":"relates_to"}`)
+					return httpResp(201, nil, `{}`), nil
+				}
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+
+	got, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1", "#3", "#3"}})
+	if err != nil || got.Degraded || postCalls != 1 || len(got.BlockedBy) != 2 {
+		t.Fatalf("AddBlockedBy happy path failed: postCalls=%d item=%+v err=%v", postCalls, got, err)
+	}
+	// 409 is idempotent, while silent relates_to downgrade for #5 is caught by readback!
+	deg, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#4", "#5"}})
+	if err != nil || !deg.Degraded || !strings.Contains(strings.Join(deg.Warnings, "\n"), "#5") {
+		t.Fatalf("expected relates_to downgrade caught by readback: item=%+v err=%v", deg, err)
+	}
+
+	// 2) ListWorkItems isolates single-item /links truncation without poisoning healthy sibling #1.
+	cIso := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			switch {
+			case strings.HasPrefix(ep, "projects/acme%2Fapp/issues?"):
+				return httpResp(200, nil, `[
+					{"iid":1,"title":"[FINAL] healthy","state":"opened","labels":["type::prp","status::backlog"]},
+					{"iid":2,"title":"[FINAL] truncated","state":"opened","labels":["type::prp","status::backlog"]}
+				]`), nil
+			case strings.HasPrefix(ep, "projects/acme%2Fapp/issues/1/links"):
+				return httpResp(200, nil, `[]`), nil
+			case strings.HasPrefix(ep, "projects/acme%2Fapp/issues/2/links"):
+				return httpResp(200, map[string]string{"X-Total": "10"}, `[{"iid":9,"state":"opened","link_type":"is_blocked_by"}]`), nil
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+	res, err := cIso.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "open"})
+	if err != nil || res.SyncState != forge.SyncSynced || len(res.Items) != 2 || len(res.Warnings) == 0 {
+		t.Fatalf("ListWorkItems must isolate single-item links failure: res=%+v err=%v", res, err)
+	}
+	if res.Items[0].SyncState != forge.SyncSynced || res.Items[0].DependencyState != forge.DepClear {
+		t.Fatalf("healthy item #1 poisoned: %+v", res.Items[0])
+	}
+	if res.Items[1].SyncState != forge.SyncPaginationIncomplete || res.Items[1].DependencyState != forge.DepUnknown {
+		t.Fatalf("truncated item #2 not isolated: %+v", res.Items[1])
+	}
+}

@@ -625,22 +625,18 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 	}
 
 	all := make([]forge.WorkItem, 0, len(nodes))
-	var subIncomp error
 	for _, node := range nodes {
 		item, convErr := c.convertIssueNode(ctx, node, hasStatuses, hasTypes)
 		if convErr != nil {
-			if subIncomp == nil {
-				subIncomp = convErr
+			if item.ID == "" {
+				return forge.ListWorkItemsResult{SyncState: forge.SyncUnsynced}, convErr
 			}
-			warnings = append(warnings, convErr.Error())
+			warnings = forge.AppendUniqueWarning(warnings, convErr.Error())
 		}
 		all = append(all, item)
 	}
 	if pErr != nil {
 		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, pErr.Error()), Capabilities: caps}, pErr
-	}
-	if subIncomp != nil {
-		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: warnings, Capabilities: caps}, subIncomp
 	}
 	return forge.ListWorkItemsResult{
 		Items:        all,
@@ -674,6 +670,22 @@ const closeIssueMutation = `mutation($input: CloseIssueInput!) {
     issue { id number }
   }
 }`
+
+const addBlockedByMutation = `mutation($input: AddBlockedByInput!) {
+  addBlockedBy(input: $input) {
+    issue { id }
+  }
+}`
+
+func isGitHubDepsUnsupportedErr(err error) bool {
+	code, ok := errcode.CodeOf(err)
+	if !ok || code != errcode.ErrForgeResponse {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "addblockedby") &&
+		(strings.Contains(low, "doesn't exist") || strings.Contains(low, "unknown field") || strings.Contains(low, "not supported") || strings.Contains(low, "unsupported"))
+}
 
 func (c *Client) resolveStatusID(meta ghRepoMeta, st forge.WorkItemStatus) (id string, warning string, err error) {
 	name, err := githubStatusName(st)
@@ -852,6 +864,72 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("viewer lacks viewerCanUpdate permission on %s", cur.ID))
 	}
 
+	var wantBlockers []string
+	var missingBlockers []string
+	if len(in.AddBlockedBy) > 0 {
+		existingBlockers := make(map[string]bool, len(cur.BlockedBy))
+		for _, b := range cur.BlockedBy {
+			existingBlockers[b.ID] = true
+		}
+		seen := make(map[string]bool, len(in.AddBlockedBy))
+		for _, raw := range in.AddBlockedBy {
+			ref := c.FormatWorkItemRef(raw)
+			if ref == "" {
+				return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub blocker work item id %q", raw))
+			}
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			wantBlockers = append(wantBlockers, ref)
+			if !existingBlockers[ref] {
+				missingBlockers = append(missingBlockers, ref)
+			}
+		}
+	}
+
+	didWriteDep := false
+	if len(missingBlockers) > 0 {
+		if !cur.Capabilities.CanUpdate {
+			degraded = true
+			warnings = append(warnings, fmt.Sprintf("viewer lacks viewerCanUpdate on %s; dependencies not written", cur.ID))
+		} else {
+			for _, ref := range missingBlockers {
+				blocker, bErr := c.GetWorkItem(ctx, ref)
+				if bErr != nil {
+					if code, ok := errcode.CodeOf(bErr); ok && (code == errcode.ErrForgeNotFound || code == errcode.ErrForgeAuth) {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("could not resolve blocker %s for %s: %v", ref, cur.ID, bErr))
+						continue
+					}
+					return forge.WorkItem{}, bErr
+				}
+				if blocker.NodeID == "" {
+					degraded = true
+					warnings = append(warnings, fmt.Sprintf("blocker %s on %s missing GraphQL node id", ref, cur.ID))
+					continue
+				}
+				if aErr := c.apiGraphQL(ctx, addBlockedByMutation, map[string]any{
+					"input": map[string]any{
+						"issueId":         cur.NodeID,
+						"blockingIssueId": blocker.NodeID,
+					},
+				}, nil); aErr != nil {
+					if code, ok := errcode.CodeOf(aErr); ok && (code == errcode.ErrForgeAuth || isGitHubDepsUnsupportedErr(aErr)) {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("failed to add blocker %s on %s: %v", ref, cur.ID, aErr))
+						if isGitHubDepsUnsupportedErr(aErr) {
+							break
+						}
+						continue
+					}
+					return forge.WorkItem{}, aErr
+				}
+				didWriteDep = true
+			}
+		}
+	}
+
 	if needCoreUpdate {
 		updInput := map[string]any{"id": cur.NodeID}
 		if in.Title != nil {
@@ -877,16 +955,20 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		if err := c.apiGraphQL(ctx, setIssueStatusMutation, map[string]any{"input": stInput}, nil); err != nil {
 			return forge.WorkItem{}, err
 		}
-	} else {
+	} else if !didWriteDep {
 		// Nothing writable (e.g. status-only update without viewerCanSetStatus or preview).
-		return forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+		out := forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings)
+		out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
+		return out, nil
 	}
 
 	item, err := c.GetWorkItem(ctx, cur.ID)
 	if err != nil {
 		return item, err
 	}
-	return forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
+	out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
+	return out, nil
 }
 
 // CloseWorkItem closes a GitHub issue via CloseIssueInput (and SetIssueStatusInput if needed)

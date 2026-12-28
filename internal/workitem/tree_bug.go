@@ -2,6 +2,7 @@ package workitem
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -11,23 +12,24 @@ import (
 
 // TreeNode describes one work item and its computed readiness in `mdf tree`.
 type TreeNode struct {
-	ID              string                `json:"id"`
-	Title           string                `json:"title"`
-	Kind            forge.WorkItemKind    `json:"kind,omitempty"`
-	PrefixKind      PrefixKind            `json:"prefix_kind"`
-	RFCVersion      int                   `json:"rfc_version,omitempty"`
-	State           string                `json:"state"`
-	Status          forge.WorkItemStatus  `json:"status,omitempty"`
-	RawStatus       string                `json:"raw_status,omitempty"`
-	DependencyState forge.DependencyState `json:"dependency_state"`
-	SyncState       forge.SyncState       `json:"sync_state"`
-	Degraded        bool                  `json:"degraded,omitempty"`
-	BlockedBy       []forge.BlockerRef    `json:"blocked_by,omitempty"`
-	SubIssues       []forge.BlockerRef    `json:"sub_issues,omitempty"`
-	ActiveBranch    string                `json:"active_branch,omitempty"`
-	Ready           bool                  `json:"ready"`
-	BlockReasons    []string              `json:"block_reasons,omitempty"`
-	URL             string                `json:"url,omitempty"`
+	ID                     string                `json:"id"`
+	Title                  string                `json:"title"`
+	Kind                   forge.WorkItemKind    `json:"kind,omitempty"`
+	PrefixKind             PrefixKind            `json:"prefix_kind"`
+	RFCVersion             int                   `json:"rfc_version,omitempty"`
+	State                  string                `json:"state"`
+	Status                 forge.WorkItemStatus  `json:"status,omitempty"`
+	RawStatus              string                `json:"raw_status,omitempty"`
+	DependencyState        forge.DependencyState `json:"dependency_state"`
+	SyncState              forge.SyncState       `json:"sync_state"`
+	Degraded               bool                  `json:"degraded,omitempty"`
+	BlockedBy              []forge.BlockerRef    `json:"blocked_by,omitempty"`
+	UnverifiedDependencies []string              `json:"unverified_dependencies,omitempty"`
+	SubIssues              []forge.BlockerRef    `json:"sub_issues,omitempty"`
+	ActiveBranch           string                `json:"active_branch,omitempty"`
+	Ready                  bool                  `json:"ready"`
+	BlockReasons           []string              `json:"block_reasons,omitempty"`
+	URL                    string                `json:"url,omitempty"`
 }
 
 // TreeResult is the structured payload emitted by `mdf tree` / `mdf prp tree` / `mdf next?`.
@@ -74,6 +76,7 @@ func BuildTree(items []forge.WorkItem, activeDeliveries map[string]string, cache
 		if activeDeliveries != nil {
 			activeBranch = activeDeliveries[it.ID]
 		}
+		depEval := EvaluateDependencies(it)
 		var reasons []string
 		if it.State != "open" {
 			reasons = append(reasons, "closed")
@@ -81,10 +84,10 @@ func BuildTree(items []forge.WorkItem, activeDeliveries map[string]string, cache
 		if cacheSync != forge.SyncSynced || it.SyncState != forge.SyncSynced {
 			reasons = append(reasons, "sync_incomplete")
 		}
-		if it.DependencyState == forge.DepUnknown {
+		if depEval.State == forge.DepUnknown {
 			reasons = append(reasons, "dependency_unknown")
 		}
-		if it.DependencyState == forge.DepBlocked || hasOpenBlocker(it.BlockedBy) {
+		if depEval.State == forge.DepBlocked {
 			reasons = append(reasons, "blocked_by_open_issue")
 		}
 		if !parsed.Valid {
@@ -107,23 +110,24 @@ func BuildTree(items []forge.WorkItem, activeDeliveries map[string]string, cache
 
 		ready := len(reasons) == 0
 		node := TreeNode{
-			ID:              it.ID,
-			Title:           it.Title,
-			Kind:            effKind,
-			PrefixKind:      parsed.PrefixKind,
-			RFCVersion:      parsed.RFCVersion,
-			State:           it.State,
-			Status:          it.Status,
-			RawStatus:       it.RawStatus,
-			DependencyState: it.DependencyState,
-			SyncState:       it.SyncState,
-			Degraded:        it.Degraded,
-			BlockedBy:       it.BlockedBy,
-			SubIssues:       it.SubIssues,
-			ActiveBranch:    activeBranch,
-			Ready:           ready,
-			BlockReasons:    reasons,
-			URL:             it.URL,
+			ID:                     it.ID,
+			Title:                  it.Title,
+			Kind:                   effKind,
+			PrefixKind:             parsed.PrefixKind,
+			RFCVersion:             parsed.RFCVersion,
+			State:                  it.State,
+			Status:                 it.Status,
+			RawStatus:              it.RawStatus,
+			DependencyState:        depEval.State,
+			SyncState:              it.SyncState,
+			Degraded:               it.Degraded,
+			BlockedBy:              it.BlockedBy,
+			UnverifiedDependencies: depEval.Unverified,
+			SubIssues:              it.SubIssues,
+			ActiveBranch:           activeBranch,
+			Ready:                  ready,
+			BlockReasons:           reasons,
+			URL:                    it.URL,
 		}
 		res.Nodes = append(res.Nodes, node)
 		if ready {
@@ -140,13 +144,81 @@ func BuildTree(items []forge.WorkItem, activeDeliveries map[string]string, cache
 	return res
 }
 
-func hasOpenBlocker(blockers []forge.BlockerRef) bool {
-	for _, b := range blockers {
+var provenanceUnverifiedRe = regexp.MustCompile(`(?m)^<!-- mdf-v3-import: [^\r\n]*\bunverified_deps=([^\s>]+)[^\r\n]*-->$`)
+
+// DependencyEvaluation captures the shared dependency readiness verdict used by tree, start, and fix.
+type DependencyEvaluation struct {
+	State        forge.DependencyState
+	OpenBlockers []forge.BlockerRef
+	Unverified   []string
+}
+
+// ParseProvenanceUnverifiedDeps extracts unverified dependency tokens strictly from the
+// line-anchored `<!-- mdf-v3-import: ... unverified_deps=... -->` provenance marker.
+// Ordinary user body prose is never parsed as a dependency gate.
+func ParseProvenanceUnverifiedDeps(body string) []string {
+	if !strings.Contains(body, "unverified_deps=") {
+		return nil
+	}
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
+	matches := provenanceUnverifiedRe.FindAllStringSubmatch(norm, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	raw := matches[len(matches)-1][1]
+	seen := make(map[string]bool)
+	var out []string
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	return out
+}
+
+// EvaluateDependencies computes the single canonical dependency state for a work item.
+// Native BlockedBy relations are the sole truth for synced targets; unverified entries in
+// the import provenance marker block readiness only while the referenced target is absent
+// from native BlockedBy.
+func EvaluateDependencies(item forge.WorkItem) DependencyEvaluation {
+	nativeByID := make(map[string]bool, len(item.BlockedBy))
+	var openBlockers []forge.BlockerRef
+	for _, b := range item.BlockedBy {
+		if id := strings.TrimSpace(b.ID); id != "" {
+			nativeByID[id] = true
+		}
 		if b.State != "closed" {
-			return true
+			openBlockers = append(openBlockers, b)
 		}
 	}
-	return false
+
+	var unverified []string
+	for _, tok := range ParseProvenanceUnverifiedDeps(item.Body) {
+		target, _, _ := strings.Cut(tok, ":")
+		target = strings.TrimSpace(target)
+		if target != "" && nativeByID[target] {
+			continue
+		}
+		unverified = append(unverified, tok)
+	}
+
+	eval := DependencyEvaluation{
+		State:        item.DependencyState,
+		OpenBlockers: openBlockers,
+		Unverified:   unverified,
+	}
+	switch {
+	case item.SyncState != forge.SyncSynced || item.DependencyState == forge.DepUnknown:
+		eval.State = forge.DepUnknown
+	case len(unverified) > 0:
+		eval.State = forge.DepUnknown
+	case item.DependencyState == forge.DepBlocked || len(openBlockers) > 0:
+		eval.State = forge.DepBlocked
+	}
+	return eval
 }
 
 // StartCheckOptions configures readiness validation before creating a worktree via start or fix.
@@ -158,7 +230,14 @@ type StartCheckOptions struct {
 
 // ValidateStartReadiness enforces pre-start work item gates with zero disk side effects.
 func ValidateStartReadiness(item forge.WorkItem, opts StartCheckOptions) error {
-	if item.SyncState != forge.SyncSynced || item.DependencyState == forge.DepUnknown {
+	depEval := EvaluateDependencies(item)
+	if item.SyncState != forge.SyncSynced || depEval.State == forge.DepUnknown {
+		if len(depEval.Unverified) > 0 && item.SyncState == forge.SyncSynced && item.DependencyState != forge.DepUnknown {
+			return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("work item %s has unverified imported dependencies: %s; resolve, verify natively, or remove them from the import provenance marker before starting", item.ID, strings.Join(depEval.Unverified, ", ")))
+		}
+		if len(depEval.Unverified) > 0 {
+			return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("work item %s has incomplete sync or unknown dependencies (sync=%s, dep=%s, unverified=%s); refusing to start", item.ID, item.SyncState, depEval.State, strings.Join(depEval.Unverified, ", ")))
+		}
 		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("work item %s has incomplete sync or unknown dependencies (sync=%s, dep=%s); refusing to start", item.ID, item.SyncState, item.DependencyState))
 	}
 	if item.State != "open" {
@@ -178,12 +257,10 @@ func ValidateStartReadiness(item forge.WorkItem, opts StartCheckOptions) error {
 	} else if parsed.PrefixKind == PrefixRFC {
 		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("work item %s is still %s; complete 'mdf rfc' to reach [FINAL] before starting", item.ID, parsed.RawPrefix))
 	}
-	if item.DependencyState == forge.DepBlocked || hasOpenBlocker(item.BlockedBy) {
+	if depEval.State == forge.DepBlocked {
 		var openIDs []string
-		for _, b := range item.BlockedBy {
-			if b.State != "closed" {
-				openIDs = append(openIDs, b.ID)
-			}
+		for _, b := range depEval.OpenBlockers {
+			openIDs = append(openIDs, b.ID)
 		}
 		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("work item %s is blocked by open issue(s): %s", item.ID, strings.Join(openIDs, ", ")))
 	}

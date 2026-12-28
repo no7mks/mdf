@@ -464,4 +464,40 @@ func TestFeishuOpenPRsCheckDegradationAndRefs(t *testing.T) {
 	// GetWorkItem returning ok:true, item:null -> ErrForgeNotFound.
 	_, err = cList.GetWorkItem(ctx, "PRP-9999")
 	testutil.AssertErrCode(t, err, errcode.ErrForgeNotFound)
+
+	// UpdateWorkItem(AddBlockedBy) degrades honestly per item without fabricating add_blocked_by payload key.
+	updateCalls := 0
+	cNoDepWrite := &feishu.Client{
+		SpaceURI:  "https://acme.feishu.cn/wiki/spc_synth",
+		Connector: "fake-conn",
+		Runner: &fakeConnRunner{fn: func(_ context.Context, r recordedReq) (forge.ExecResult, error) {
+			if r.Req.Op == "update" {
+				updateCalls++
+				if _, exists := r.Req.Input["add_blocked_by"]; exists {
+					t.Errorf("feishu connector must not receive fabricated add_blocked_by field: %+v", r.Req.Input)
+				}
+			}
+			return jsonOut(map[string]any{
+				"ok":         true,
+				"sync_state": "synced",
+				"item": map[string]any{
+					"short_code": "PRP-0002",
+					"url":        "https://acme.feishu.cn/wiki/tok_2",
+					"title":      "[FINAL] PRP-0002: item",
+					"state":      "open",
+					"kind":       "prp",
+					"status":     "backlog",
+				},
+			}), nil
+		}},
+	}
+	degOnly, err := cNoDepWrite.UpdateWorkItem(ctx, "PRP-0002", forge.UpdateWorkItemInput{AddBlockedBy: []string{"PRP-0001"}})
+	if err != nil || !degOnly.Degraded || updateCalls != 0 || len(degOnly.Warnings) == 0 {
+		t.Fatalf("dep-only update on Feishu must degrade with 0 connector update calls: calls=%d item=%+v err=%v", updateCalls, degOnly, err)
+	}
+	newBody := "updated body"
+	degBoth, err := cNoDepWrite.UpdateWorkItem(ctx, "PRP-0002", forge.UpdateWorkItemInput{Body: &newBody, AddBlockedBy: []string{"PRP-0001"}})
+	if err != nil || !degBoth.Degraded || updateCalls != 1 {
+		t.Fatalf("body+dep update on Feishu must send body without add_blocked_by and degrade: calls=%d item=%+v err=%v", updateCalls, degBoth, err)
+	}
 }

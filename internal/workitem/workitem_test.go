@@ -740,3 +740,79 @@ func TestWorkItemEdgeBranchesAndErrorPaths(t *testing.T) {
 		t.Fatalf("SuggestBranchName empty slug = %q", got)
 	}
 }
+
+func TestEvaluateDependenciesProvenanceOnlyAndProseIgnored(t *testing.T) {
+	t.Parallel()
+	const provBase = "<!-- mdf-v3-import: repo_id=synth source_kind=prp source_id=prp-0002 source_path=docs/proposals/prp-0002.md"
+
+	items := []forge.WorkItem{
+		// Ordinary user prose with checkbox text MUST NOT be parsed as a dependency gate!
+		{
+			ID: "#1", Title: "[FINAL] user prose", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog,
+			Body:            "# Desc\n\n- [ ] Unverified dependency: #99\nBlocked by #88\n\n" + provBase + " -->",
+			SyncState:       forge.SyncSynced,
+			DependencyState: forge.DepClear,
+		},
+		// Provenance unverified_deps marker blocks both tree and start.
+		{
+			ID: "#2", Title: "[FINAL] unverified", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog,
+			Body:            "# Desc\n\n" + provBase + " unverified_deps=prp-9999:not_found,#10:pending -->",
+			SyncState:       forge.SyncSynced,
+			DependencyState: forge.DepClear,
+		},
+		// Native BlockedBy (closed) overrides matching provenance token -> ready!
+		{
+			ID: "#3", Title: "[FINAL] native closed", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog,
+			Body:            "# Desc\n\n" + provBase + " unverified_deps=#10:pending -->",
+			BlockedBy:       []forge.BlockerRef{{ID: "#10", State: "closed"}},
+			SyncState:       forge.SyncSynced,
+			DependencyState: forge.DepClear,
+		},
+		// Unsupported platform item WITHOUT unverified_deps stays ready!
+		{
+			ID: "#4", Title: "[FINAL] unsup clean", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog,
+			SyncState:       forge.SyncSynced,
+			DependencyState: forge.DepUnsupported,
+		},
+	}
+
+	tree := BuildTree(items, nil, forge.SyncSynced, "all", false, nil)
+	if strings.Join(tree.ReadyIDs, ",") != "#1,#3,#4" {
+		t.Fatalf("expected ready=#1,#3,#4, got %v (nodes=%+v)", tree.ReadyIDs, tree.Nodes)
+	}
+	var n2 TreeNode
+	for _, n := range tree.Nodes {
+		if n.ID == "#2" {
+			n2 = n
+		}
+	}
+	if n2.Ready || n2.DependencyState != forge.DepUnknown || strings.Join(n2.UnverifiedDependencies, ",") != "prp-9999:not_found,#10:pending" {
+		t.Fatalf("unexpected node #2: %+v", n2)
+	}
+
+	if err := ValidateStartReadiness(items[0], StartCheckOptions{}); err != nil {
+		t.Fatalf("user prose checkbox must not block start: %v", err)
+	}
+	err2 := ValidateStartReadiness(items[1], StartCheckOptions{})
+	testutil.AssertErrCode(t, err2, ErrWorkItemBlocked)
+	if !strings.Contains(err2.Error(), "prp-9999:not_found") {
+		t.Fatalf("blocked error should list unverified dep, got: %v", err2)
+	}
+	if err := ValidateStartReadiness(items[2], StartCheckOptions{}); err != nil {
+		t.Fatalf("native closed blocker should override provenance token: %v", err)
+	}
+	if err := ValidateStartReadiness(items[3], StartCheckOptions{}); err != nil {
+		t.Fatalf("DepUnsupported without unverified_deps should pass: %v", err)
+	}
+
+	// Clearing unverified_deps in provenance immediately restores ready=true.
+	cleared := items[1]
+	cleared.Body = "# Desc\n\n" + provBase + " -->"
+	if err := ValidateStartReadiness(cleared, StartCheckOptions{}); err != nil {
+		t.Fatalf("clearing unverified_deps should unblock start: %v", err)
+	}
+	trCleared := BuildTree([]forge.WorkItem{cleared}, nil, forge.SyncSynced, "all", false, nil)
+	if len(trCleared.ReadyIDs) != 1 || trCleared.ReadyIDs[0] != "#2" {
+		t.Fatalf("clearing unverified_deps should mark #2 ready: %+v", trCleared)
+	}
+}

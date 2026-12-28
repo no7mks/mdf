@@ -49,6 +49,7 @@ var (
 
 type glIssue struct {
 	ID          int64     `json:"id"`
+	ProjectID   int64     `json:"project_id"`
 	IID         int       `json:"iid"`
 	Title       string    `json:"title"`
 	Description string    `json:"description"`
@@ -294,9 +295,8 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 
 	all := make([]forge.WorkItem, 0, len(issues))
 	var (
-		linksUnsupported, degraded, linkIncomplete bool
-		warnings                                   []string
-		firstLinkErr                               error
+		linksUnsupported, degraded bool
+		warnings                   []string
 	)
 	for _, iss := range issues {
 		st, sErr := normalizeGitLabIssueState(iss.State)
@@ -315,12 +315,9 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 			case unsup:
 				linksUnsupported, degraded, depState = true, true, forge.DepUnsupported
 			case lErr != nil:
-				if firstLinkErr == nil {
-					firstLinkErr = lErr
-				}
 				depState, itemSync = forge.DepUnknown, forge.SyncUnsynced
 				if lInc {
-					linkIncomplete, itemSync = true, forge.SyncPaginationIncomplete
+					itemSync = forge.SyncPaginationIncomplete
 				}
 				warnings = forge.AppendUniqueWarning(warnings, lErr.Error())
 				itemWarns = forge.AppendUniqueWarning(itemWarns, lErr.Error())
@@ -349,13 +346,6 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 		res.SyncState = forge.SyncPaginationIncomplete
 		res.Warnings = forge.AppendUniqueWarning(res.Warnings, pErr.Error())
 		return res, pErr
-	}
-	if firstLinkErr != nil {
-		res.SyncState = forge.SyncUnsynced
-		if linkIncomplete {
-			res.SyncState = forge.SyncPaginationIncomplete
-		}
-		return res, firstLinkErr
 	}
 	return res, nil
 }
@@ -431,6 +421,80 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 			return forge.WorkItem{}, err
 		}
 	}
+
+	var (
+		wantBlockers []string
+		degraded     bool
+		warnings     []string
+	)
+	if len(in.AddBlockedBy) > 0 {
+		var targetIIDs []int
+		seen := make(map[int]bool, len(in.AddBlockedBy))
+		for _, raw := range in.AddBlockedBy {
+			tNum, pErr := parseGitLabIssueNumber(raw)
+			if pErr != nil {
+				return forge.WorkItem{}, pErr
+			}
+			if seen[tNum] {
+				continue
+			}
+			seen[tNum] = true
+			targetIIDs = append(targetIIDs, tNum)
+			wantBlockers = append(wantBlockers, fmt.Sprintf("#%d", tNum))
+		}
+		curBlockers, _, unsup, _, lWarn, lErr := c.fetchIssueLinks(ctx, num)
+		if lWarn != "" {
+			warnings = forge.AppendUniqueWarning(warnings, lWarn)
+		}
+		switch {
+		case unsup:
+			degraded = true
+		case lErr != nil:
+			if code, ok := errcode.CodeOf(lErr); ok && (code == errcode.ErrForgeAuth || code == errcode.ErrForgeResponse || code == errcode.ErrForgeNotFound) {
+				degraded = true
+				warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("could not read existing issue links on #%d: %v", num, lErr))
+			} else {
+				return forge.WorkItem{}, lErr
+			}
+		default:
+			have := make(map[int]bool, len(curBlockers))
+			for _, b := range curBlockers {
+				have[b.Number] = true
+			}
+			targetProjectID := any(c.Repo.Slug())
+			if rawCur.ProjectID > 0 {
+				targetProjectID = rawCur.ProjectID
+			}
+			for _, tNum := range targetIIDs {
+				if have[tNum] {
+					continue
+				}
+				linkPayload := map[string]any{
+					"target_project_id": targetProjectID,
+					"target_issue_iid":  tNum,
+					"link_type":         "is_blocked_by",
+				}
+				if _, _, lkErr := c.apiCall(ctx, "POST", fmt.Sprintf("%s/issues/%d/links", c.projectPrefix(), num), nil, linkPayload); lkErr != nil {
+					var apiErr glabAPIError
+					if errors.As(lkErr, &apiErr) && apiErr.status == 409 {
+						continue
+					}
+					if isConfirmableLinksUnsupported(lkErr) {
+						degraded = true
+						warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("GitLab issue links API unavailable on %s; dependency checks degraded", c.Repo.Slug()))
+						break
+					}
+					if code, ok := errcode.CodeOf(lkErr); ok && code == errcode.ErrForgeAuth {
+						degraded = true
+						warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("failed to add blocker #%d on #%d: %v", tNum, num, lkErr))
+						break
+					}
+					return forge.WorkItem{}, lkErr
+				}
+			}
+		}
+	}
+
 	var wantStatus forge.WorkItemStatus
 	if in.Status != nil {
 		wantStatus = *in.Status
@@ -443,7 +507,9 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	if err != nil {
 		return item, err
 	}
-	return forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, false, nil), nil
+	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)
+	out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
+	return out, nil
 }
 
 // CloseWorkItem closes a GitLab issue with state_event="close" and controlled status label diff, then reads back.

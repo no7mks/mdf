@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -800,6 +801,119 @@ func TestGitHubWorkItemEdgeCasesAndErrorClassification(t *testing.T) {
 	)
 	if !rb.Degraded || len(rb.Warnings) < 3 {
 		t.Fatalf("expected degraded + readback mismatch warnings, got %+v", rb)
+	}
+}
+
+func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1) UpdateWorkItem(AddBlockedBy) skips existing #1, adds #3 via addBlockedBy without calling updateIssue, and verifies readback.
+	blocked := map[string][]map[string]any{
+		"#2": {{"number": 1, "title": "existing", "state": "OPEN"}},
+	}
+	var addCalls, updCalls int
+	unsupportedAdd := false
+	c := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				addCalls++
+				if unsupportedAdd {
+					return forge.ExecResult{Stdout: []byte(`{"errors":[{"type":"UNPROCESSABLE","message":"Field 'addBlockedBy' doesn't exist on type 'Mutation'"}]}`)}, nil
+				}
+				inp := call.Variables["input"].(map[string]any)
+				if inp["issueId"] != "I_2" || inp["blockingIssueId"] != "I_3" {
+					t.Errorf("unexpected addBlockedBy input: %+v", inp)
+				}
+				blocked["#2"] = append(blocked["#2"], map[string]any{"number": 3, "title": "blocker", "state": "OPEN"})
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"addBlockedBy": map[string]any{"issue": map[string]any{"id": "I_2"}}},
+				})}, nil
+			}
+			if strings.Contains(call.Query, "updateIssue(") || strings.Contains(call.Query, "setIssueStatus(") {
+				updCalls++
+				return forge.ExecResult{Stdout: []byte(`{"data":{}}`)}, nil
+			}
+			if strings.Contains(call.Query, "issue(number:") {
+				num := int(call.Variables["number"].(float64))
+				key := fmt.Sprintf("#%d", num)
+				nodes := blocked[key]
+				if nodes == nil {
+					nodes = []map[string]any{}
+				}
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issue": map[string]any{
+							"id": fmt.Sprintf("I_%d", num), "number": num, "title": fmt.Sprintf("[FINAL] item %d", num), "state": "OPEN",
+							"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+							"blockedBy": map[string]any{"totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false}, "nodes": nodes},
+							"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					}},
+				})}, nil
+			}
+			return forge.ExecResult{Stdout: []byte(`{"data":{}}`)}, nil
+		}},
+	}
+
+	got, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1", "#3", "#3"}})
+	if err != nil {
+		t.Fatalf("UpdateWorkItem(AddBlockedBy) failed: %v", err)
+	}
+	if addCalls != 1 || updCalls != 0 || got.Degraded || len(got.BlockedBy) != 2 || got.DependencyState != forge.DepBlocked {
+		t.Fatalf("unexpected AddBlockedBy outcome: add=%d upd=%d item=%+v", addCalls, updCalls, got)
+	}
+
+	// Unsupported addBlockedBy mutation degrades honestly per item.
+	unsupportedAdd = true
+	deg, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#4"}})
+	if err != nil || !deg.Degraded || len(deg.Warnings) == 0 {
+		t.Fatalf("expected graceful degrade on unsupported addBlockedBy, got (%+v, %v)", deg, err)
+	}
+
+	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.
+	cIso := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"viewerCanCreateIssues": true,
+					"planningStatuses":      defaultPlanningStatuses(),
+					"issueTypes":            defaultIssueTypes(),
+					"issues": map[string]any{
+						"totalCount": 2,
+						"pageInfo":   map[string]any{"hasNextPage": false},
+						"nodes": []map[string]any{
+							{
+								"id": "I_1", "number": 1, "title": "[FINAL] healthy", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							},
+							{
+								"id": "I_2", "number": 2, "title": "[FINAL] truncated", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 3, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							},
+						},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	res, err := cIso.ListWorkItems(ctx, forge.ListWorkItemsOptions{State: "open"})
+	if err != nil || res.SyncState != forge.SyncSynced || len(res.Items) != 2 || len(res.Warnings) == 0 {
+		t.Fatalf("ListWorkItems must isolate single-item truncation: res=%+v err=%v", res, err)
+	}
+	if res.Items[0].SyncState != forge.SyncSynced || res.Items[0].DependencyState != forge.DepClear {
+		t.Fatalf("healthy item #1 was poisoned: %+v", res.Items[0])
+	}
+	if res.Items[1].SyncState != forge.SyncPaginationIncomplete || res.Items[1].DependencyState != forge.DepUnknown {
+		t.Fatalf("truncated item #2 not marked incomplete/unknown: %+v", res.Items[1])
 	}
 }
 
