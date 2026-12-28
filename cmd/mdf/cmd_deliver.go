@@ -441,6 +441,9 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 
 		// Handle single-stage !sudo skip (N4: consumes pendingSudo strictly once for current stage).
 		if pendingSudo != "" {
+			if plan.BlockReason == "release_manual_unconfirmed" {
+				return errcode.New(errcode.ErrInvalidUsage, "flag --sudo cannot bypass release manual confirmation; review manual items and run 'mdf verify --release --confirm-manual'")
+			}
 			var skipDigest string
 			switch plan.NextStage {
 			case route.StageVerify:
@@ -523,7 +526,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 
 		case route.StagePublish:
-			if !effectiveYolo {
+			if plan.BlockReason == "release_manual_unconfirmed" || !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
 			if plan.Release == nil {
@@ -571,14 +574,15 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
-			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
+			isPrePublishRelease := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
 			vCtx, stopSig := signal.NotifyContext(bg, os.Interrupt, syscall.SIGTERM)
 			vRep, vErr := verify.Run(vCtx, verify.Options{
 				Repo:                 repo,
 				EffectiveConfig:      activeEff,
 				Probe:                probeRes,
 				Candidate:            cand,
-				Full:                 fullVerify,
+				Full:                 isPrePublishRelease,
+				Release:              isPrePublishRelease,
 				PersistFailureLogs:   true,
 				RequiredTests:        reqTests,
 				RequireFreshExternal: true,
@@ -920,7 +924,7 @@ func buildDeliverNextActions(
 				args = append(args, "--candidate", "head")
 			}
 			if unpublishedRelease {
-				args = append(args, "--full")
+				args = append(args, "--release")
 			}
 			return args, nil
 		case route.StageCheck:
@@ -941,6 +945,9 @@ func buildDeliverNextActions(
 			}
 			return nil, []string{"consolidate"}
 		case route.StagePublish:
+			if plan.BlockReason == "release_manual_unconfirmed" {
+				return nil, []string{"verify", "--release", "--confirm-manual"}
+			}
 			args := []string{"publish"}
 			if plan.Release != nil && plan.Release.Version != "" {
 				args = append(args, plan.Release.Version)
@@ -1317,7 +1324,11 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 		msg += "; " + orig[idx:]
 	}
 	if !hasLogPath {
-		msg += "; run 'mdf verify' for details"
+		if rep.ReleaseMode {
+			msg += "; run 'mdf verify --release' for details"
+		} else {
+			msg += "; run 'mdf verify' for details"
+		}
 	}
 	return errcode.New(verify.ErrVerifyFailed, msg)
 }
@@ -1346,6 +1357,16 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 	switch {
 	case failedStep != nil && failedStep.ExitCode > 0:
 		metaParts = append(metaParts, fmt.Sprintf("exit %d", failedStep.ExitCode))
+	case len(m.UnmetCoverage) > 0:
+		parts := make([]string, 0, len(m.UnmetCoverage))
+		for _, iss := range m.UnmetCoverage {
+			if iss.Status == "below_threshold" {
+				parts = append(parts, fmt.Sprintf("%s: %.2f%% < %.2f%%", iss.Metric, iss.Actual, iss.Target))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (%s, target %.2f%%)", iss.Metric, iss.Status, iss.Target))
+			}
+		}
+		metaParts = append(metaParts, m.Reason+": "+strings.Join(parts, ", "))
 	case m.Reason == "coverage_below_threshold":
 		metaParts = append(metaParts, fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin))
 	case m.Reason != "":

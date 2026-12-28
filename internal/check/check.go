@@ -746,6 +746,26 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 				})
 			}
 		}
+		if cfg.Verification.Release != nil {
+			for _, extra := range cfg.Verification.Release.ExtraInputs {
+				if !refExistsInTree(extra, tree, dirSet) {
+					findings = append(findings, Finding{
+						Rule:    RuleConfigRefMissing,
+						Path:    ".mdf/config.yaml",
+						Message: fmt.Sprintf("verification.release.extra_inputs %q does not match any file or directory", extra),
+					})
+				}
+			}
+			for _, m := range cfg.Verification.Release.Manual {
+				if !refExistsInTree(m, tree, dirSet) {
+					findings = append(findings, Finding{
+						Rule:    RuleConfigRefMissing,
+						Path:    ".mdf/config.yaml",
+						Message: fmt.Sprintf("verification.release.manual %q does not match any file or directory", m),
+					})
+				}
+			}
+		}
 	}
 
 	modNames := make([]string, 0, len(cfg.Modules))
@@ -777,6 +797,17 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 					Path:    ".mdf/config.yaml",
 					Message: fmt.Sprintf("module %q extra_inputs %q does not match any file or directory", name, extra),
 				})
+			}
+		}
+		if mc.Release != nil {
+			for _, extra := range mc.Release.ExtraInputs {
+				if !refExistsInTree(extra, tree, dirSet) {
+					findings = append(findings, Finding{
+						Rule:    RuleConfigRefMissing,
+						Path:    ".mdf/config.yaml",
+						Message: fmt.Sprintf("module %q release.extra_inputs %q does not match any file or directory", name, extra),
+					})
+				}
 			}
 		}
 		for _, doc := range mc.Docs {

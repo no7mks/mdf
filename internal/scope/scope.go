@@ -175,8 +175,21 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 		for _, extra := range mod.ExtraInputs {
 			add(extra)
 		}
+		if mod.Release != nil {
+			for _, extra := range mod.Release.ExtraInputs {
+				add(extra)
+			}
+		}
 		for _, doc := range mod.Docs {
 			add(doc)
+		}
+	}
+	if cfg.Verification.Release != nil {
+		for _, extra := range cfg.Verification.Release.ExtraInputs {
+			add(extra)
+		}
+		for _, m := range cfg.Verification.Release.Manual {
+			add(m)
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -382,6 +395,18 @@ func equalModulesOnly(a, b config.RepoConfig) bool {
 	return reflect.DeepEqual(a, b)
 }
 
+func equalDailyVerifyGlobals(a, b config.RepoConfig) bool {
+	a.Verification.Release = nil
+	b.Verification.Release = nil
+	return equalModulesOnly(a, b)
+}
+
+func equalDailyModule(a, b config.ModuleConfig) bool {
+	a.Release = nil
+	b.Release = nil
+	return reflect.DeepEqual(a, b)
+}
+
 func projectCandidate(cand, base resolvedConfig, pinOnly bool, baseTree, candTree gitprobe.TreeView) CandidateScope {
 	diffs := gitprobe.DiffTree(baseTree, candTree)
 	return CandidateScope{
@@ -482,13 +507,13 @@ func projectVerify(curCfg, baseCfg config.RepoConfig, baseValid, pinOnly bool, d
 			conservative = true
 			unownedSet[".mdf/config.yaml"] = struct{}{}
 		} else {
-			if !equalModulesOnly(baseCfg, curCfg) {
+			if !equalDailyVerifyGlobals(baseCfg, curCfg) {
 				conservative = true
 				unownedSet[".mdf/config.yaml"] = struct{}{}
 			}
 			for name, curMod := range curCfg.Modules {
 				baseMod, ok := baseCfg.Modules[name]
-				if !ok || !reflect.DeepEqual(baseMod, curMod) {
+				if !ok || !equalDailyModule(baseMod, curMod) {
 					directSet[name] = struct{}{}
 					propagateSet[name] = struct{}{}
 				}

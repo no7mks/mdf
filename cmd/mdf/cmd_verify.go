@@ -15,6 +15,7 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/workitem"
@@ -24,8 +25,8 @@ func init() {
 	Register(Command{
 		Name:    "verify",
 		Group:   "core",
-		Summary: "按模块依赖与输入指纹执行增量验证、缓存复核或失败用例精准复跑",
-		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <duration>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
+		Summary: "按模块依赖与输入指纹执行增量验证、发版验收、缓存复核或失败用例精准复跑",
+		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--release [--if-declared]] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <duration>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
 		Run:     runVerify,
 	})
 }
@@ -34,6 +35,9 @@ type verifyCLIArgs struct {
 	plan           bool
 	against        string
 	full           bool
+	release        bool
+	ifDeclared     bool
+	confirmManual  bool
 	noCache        bool
 	modules        []string
 	jobs           int
@@ -77,6 +81,12 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 			out.plan = true
 		case arg == "--full":
 			out.full = true
+		case arg == "--release":
+			out.release = true
+		case arg == "--if-declared":
+			out.ifDeclared = true
+		case arg == "--confirm-manual":
+			out.confirmManual = true
 		case arg == "--no-cache":
 			out.noCache = true
 		case arg == "--no-fail-fast":
@@ -260,6 +270,23 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 	if seenJUnit && !out.rerunFailed {
 		return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --junit requires --rerun-failed")
 	}
+	if out.ifDeclared && !out.release {
+		return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --if-declared requires --release")
+	}
+	if out.confirmManual {
+		if !out.release {
+			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --confirm-manual requires --release")
+		}
+		if out.plan || out.rerunFailed || len(out.modules) > 0 {
+			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --confirm-manual cannot be combined with --plan, --rerun-failed, or --module")
+		}
+		if out.candidate == verify.CandidateWorktree {
+			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --confirm-manual cannot be combined with --candidate worktree")
+		}
+	}
+	if out.release && out.rerunFailed {
+		return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --release cannot be combined with --rerun-failed")
+	}
 	if out.rerunFailed {
 		if out.plan || out.full || out.candidate == verify.CandidateHead {
 			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --rerun-failed cannot be combined with --plan, --full, or --candidate head")
@@ -314,6 +341,19 @@ func runVerify(ctx *Context, args []string) error {
 
 	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, deriveDeliverySlug(probeRes.Branch), cliArgs.requireTests)
 
+	var fallbackSlugs []string
+	if cliArgs.release && !probeRes.Detached && !probeRes.Unborn {
+		if _, _, _, isSup := release.ParseSupportBranch(probeRes.Branch); !isSup {
+			if meta, ok := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch); ok {
+				if _, _, _, isSupTarget := release.ParseSupportBranch(meta.TargetRef); isSupTarget {
+					if mRes, mErr := (gitprobe.ExecGitRunner{}).Run(repo.Root, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/"+meta.TargetRef+"^{commit}"); mErr == nil && mRes.ExitCode == 0 && strings.TrimSpace(string(mRes.Stdout)) == probeRes.HeadOID {
+						fallbackSlugs = append(fallbackSlugs, deriveDeliverySlug(meta.TargetRef))
+					}
+				}
+			}
+		}
+	}
+
 	vCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	report, runErr := verify.Run(vCtx, verify.Options{
 		Repo:            repo,
@@ -321,6 +361,9 @@ func runVerify(ctx *Context, args []string) error {
 		Probe:           probeRes,
 		PlanOnly:        cliArgs.plan,
 		Full:            cliArgs.full,
+		Release:         cliArgs.release,
+		IfDeclared:      cliArgs.ifDeclared,
+		ConfirmManual:   cliArgs.confirmManual,
 		NoCache:         cliArgs.noCache,
 		Modules:         cliArgs.modules,
 		Jobs:            cliArgs.jobs,
@@ -332,6 +375,7 @@ func runVerify(ctx *Context, args []string) error {
 		JUnitPath:       cliArgs.junitPath,
 		Candidate:       cliArgs.candidate,
 		RequiredTests:   reqTests,
+		FallbackSlugs:   fallbackSlugs,
 	})
 	stopSig()
 

@@ -87,7 +87,7 @@ disable-model-invocation: true
 ### 3.1 确定性检查与增量验证（check / verify）
 
 - **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
-- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <d>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯；未完整展示的失败输出存私有日志供 `status` 只读查看，Unix 取消回收进程组，简单 `go test` 按包精准复跑）。
+- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--release [--if-declared]] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <d>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯；`--release` 按发版 suite 选择并仅在等价时跨档复用，禁 `statements` 顶替 `lines`/`branches`；失败输出存私有日志，Unix 取消回收进程组，简单 `go test` 按包精准复跑）。
 - **硬隔离与保守展开边界**：无额外必测义务时纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
 - **缓存与复跑防假绿纪律**：较新失败或有效 JUnit 明确失败（即使退出 0）立即判失败并覆盖旧绿灯，运行期变动不写缓存；`--rerun-failed` 与 `--module` 不冒充完整套件；无必测不强制产 XML、普通 skip 不当失败；必测须在原完整套件内按包实跑通过。
 
@@ -146,8 +146,8 @@ disable-model-invocation: true
 - **冻结切点建树（`$mdf start release <ver>`）**：从 `trunk` 冻结切点建发版分支与 worktree。`--from` 选切点，`--from-commit` 仅消除对账起点歧义，不放宽同线递增与切点防倒退校验。
 - **双基线对账与归档（`$mdf consolidate`）**：聚合 `changes/unreleased/*.md`、`## Unreleased` 与净变更至 `CHANGELOG.md` 和 `changes/<ver>/`，排除完整撤回并保留已润色条目。自动识别 `!`、`BREAKING CHANGE`/`BREAKING-CHANGE` footer、`breaking` 片段与 `Removed`，生成可确认条目与引用（不猜未知链接），并在 `version_advice`/`warnings` 提示最低增幅与来源（稳定版 `major`；`0.x` 项目建议 `minor` 或 `1.0.0`），最终版本由维护者确认；润色时运维/部署变更标 `[运维]`，仅在 URL 核实后补 `[pr#N](url)`/`[mr!N](url)`。
 - **离线版本说明与 4 态 QA（`$mdf release-notes`）**：`changes/<ver>/release-notes.json` 存在即自动校验渲染 `changes/<ver>/release-notes-<ver>.html`（缺失静默跳过；字段与覆盖校验见 CLI 报错 `ERR_RELEASE_NOTES_INVALID`）；可显式运行 `$mdf release-notes`（选项见 `$mdf help release-notes`）。
-- **全量验证与固定提交打标（`$mdf publish`）**：归档提交 `R` 须通过全量 `verify`、增量 `code-review`、`fact` 与 `check --full`（`pr` 模式另须 `R` 远端 CI），再执行 `$mdf publish [<ver>]` 对 `R` 创建并推送 annotated SemVer tag；同提交同正文幂等补齐，轻量 tag 或异提交拒绝不覆写。未 `publish` 前禁提非 `--draft` PR 或合入 `trunk`。
+- **发版验收与固定提交打标（`$mdf publish`）**：归档提交 `R` 须通过 `$mdf verify --release`、增量 `code-review`、`fact` 与 `check --full`（`pr` 模式另须 `R` 远端 CI）。若声明 `verification.release.manual`，宿主须逐项核对清单并取得用户针对当前候选的明确确认后运行 `$mdf verify --release --confirm-manual`（禁自动代签，HTML 展示不算验收，换候选自动失效）；再执行 `$mdf publish [<ver>]` 对 `R` 创建并推送 annotated SemVer tag；同提交同正文幂等补齐，轻量 tag 或异提交拒绝不覆写。未 `publish` 前禁提非 `--draft` PR 或合入 `trunk`。
 - **发布后合回主干与冲突续办**：`publish` 后 `R` 只读锁定，禁改归档或移 tag。合回已前进 `trunk` 并保 `R` 在祖先链内：纯文档合流仅跑 `check`，涉业务解冲突仅补受影响增量域，通过后合入并 `$mdf close-out`。
-- **维护线补丁与纯记录同步（`support/<M.m>`）**：`$mdf start <branch> --support <M.m>` 预检并安全快进后建树（普通 `--from support/<M.m>` 直通）；合入落点 `M` 并过检与远端 CI 后 `$mdf publish <ver> --target support/<M.m>` 打 patch tag。禁将 `support/*` 回灌 `trunk`；同步记录用 `$mdf consolidate --sync-tag v<ver>` 仅提取 `CHANGELOG.md` 与 `changes/<ver>/**`。
+- **维护线补丁与纯记录同步（`support/<M.m>`）**：`$mdf start <branch> --support <M.m>` 预检并安全快进后建树（普通 `--from support/<M.m>` 直通）；合入落点 `M` 并过 `verify --release`（含适用人工确认）、`check --full` 与远端 CI 后 `$mdf publish <ver> --target support/<M.m>` 打 patch tag（维护线不支持 `--sudo`）。禁将 `support/*` 回灌 `trunk`；同步记录用 `$mdf consolidate --sync-tag v<ver>` 仅提取 `CHANGELOG.md` 与 `changes/<ver>/**`。
 
 <!-- SLOT:5:END -->
