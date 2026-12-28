@@ -29,21 +29,28 @@ import (
 // --- Shared mock Forge WorkItemClient for deterministic unit, fault-injection & race tests ---
 
 type mockWorkItemClient struct {
-	mu               sync.Mutex
-	items            map[string]forge.WorkItem
-	nextID           int
-	listCalls        int
-	createCalls      int
-	updateCalls      int
-	lastUpdates      []forge.UpdateWorkItemInput
-	listErr          error
-	listSyncState    forge.SyncState
-	failCreateAt     int // 1-based call index to fail after persisting or before persisting
-	persistOnFail    bool
-	createErr        error
-	feishuPrefixMode bool // returns ID="PRP-01A2" and Title="[FINAL] PRP-01A2: <title>"
-	returnEmptyID    bool
-	degradedStatus   bool
+	mu                  sync.Mutex
+	items               map[string]forge.WorkItem
+	nextID              int
+	listCalls           int
+	createCalls         int
+	updateCalls         int
+	lastUpdates         []forge.UpdateWorkItemInput
+	listErr             error
+	listSyncState       forge.SyncState
+	failCreateAt        int // 1-based call index to fail after persisting or before persisting
+	persistOnFail       bool
+	createErr           error
+	feishuPrefixMode    bool // returns ID="PRP-01A2" and Title="[FINAL] PRP-01A2: <title>"
+	returnEmptyID       bool
+	degradedStatus      bool
+	hasDeps             bool
+	skipConfirmBlockers bool
+	addBlockedByCalls   int
+	onPreWriteHook      func(id string, it *forge.WorkItem)
+	onUpdateHook        func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem)
+	createSyncState     forge.SyncState
+	createBodyAppend    string
 }
 
 func newMockWorkItemClient() *mockWorkItemClient {
@@ -75,7 +82,11 @@ func (m *mockWorkItemClient) ListWorkItems(_ context.Context, _ forge.ListWorkIt
 	for _, it := range m.items {
 		out = append(out, it)
 	}
-	return forge.ListWorkItemsResult{Items: out, SyncState: m.listSyncState}, nil
+	return forge.ListWorkItemsResult{
+		Items:        out,
+		SyncState:    m.listSyncState,
+		Capabilities: forge.WorkItemCapabilities{HasDependencies: m.hasDeps, CanCreate: true, CanUpdate: true},
+	}, nil
 }
 
 func (m *mockWorkItemClient) CreateWorkItem(_ context.Context, in forge.CreateWorkItemInput) (forge.WorkItem, error) {
@@ -103,17 +114,25 @@ func (m *mockWorkItemClient) CreateWorkItem(_ context.Context, in forge.CreateWo
 	if m.degradedStatus {
 		st = ""
 	}
+	syncSt := forge.SyncSynced
+	if m.createSyncState != "" {
+		syncSt = m.createSyncState
+	}
+	body := in.Body
+	if m.createBodyAppend != "" {
+		body += m.createBodyAppend
+	}
 	it := forge.WorkItem{
 		ID:        id,
 		Number:    n,
 		Title:     title,
-		Body:      in.Body,
+		Body:      body,
 		State:     "open",
 		Kind:      in.Kind,
 		Status:    st,
-		Degraded:  m.degradedStatus,
+		Degraded:  m.degradedStatus || syncSt != forge.SyncSynced,
 		URL:       "https://mock.invalid/item/" + strings.TrimPrefix(id, "#"),
-		SyncState: forge.SyncSynced,
+		SyncState: syncSt,
 	}
 	m.items[id] = it
 	if m.failCreateAt > 0 && m.createCalls == m.failCreateAt && m.persistOnFail {
@@ -131,17 +150,71 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 	if !ok {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "not found: "+id)
 	}
+	it.AcceptedBlockers = nil
+	it.DependencyWrites = 0
+	if m.onPreWriteHook != nil {
+		m.onPreWriteHook(id, &it)
+	}
+	addBlockers := in.AddBlockedBy
+	if in.FilterBlockers != nil && len(addBlockers) > 0 {
+		addBlockers = in.FilterBlockers(it, addBlockers)
+	}
 	if in.Title != nil {
 		it.Title = *in.Title
 	}
 	if in.Body != nil {
 		it.Body = *in.Body
+	} else if in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(it.Body); ok && next != it.Body {
+			it.Body = next
+		}
 	}
 	if in.Kind != nil {
 		it.Kind = *in.Kind
 	}
 	if in.Status != nil {
 		it.Status = *in.Status
+	}
+	if len(addBlockers) > 0 {
+		m.addBlockedByCalls++
+		if !m.skipConfirmBlockers {
+			have := make(map[string]bool, len(it.BlockedBy))
+			for _, b := range it.BlockedBy {
+				if b.Repo == "" {
+					have[b.ID] = true
+				}
+			}
+			var accepted []string
+			for _, bid := range addBlockers {
+				if have[bid] {
+					continue
+				}
+				state := "open"
+				if target, ok := m.items[bid]; ok && target.State != "" {
+					state = target.State
+				}
+				it.BlockedBy = append(it.BlockedBy, forge.BlockerRef{ID: bid, State: state})
+				have[bid] = true
+				accepted = append(accepted, bid)
+			}
+			it.DependencyWrites = len(accepted)
+			it.AcceptedBlockers = accepted
+			it.DependencyState = forge.DepClear
+			for _, b := range it.BlockedBy {
+				if b.State != "closed" {
+					it.DependencyState = forge.DepBlocked
+					break
+				}
+			}
+		} else {
+			it.DependencyWrites = len(addBlockers)
+			it.AcceptedBlockers = append([]string(nil), addBlockers...)
+			it.Degraded = true
+			it.Warnings = forge.AppendUniqueWarning(it.Warnings, "simulated unconfirmed blockers")
+		}
+	}
+	if m.onUpdateHook != nil {
+		m.onUpdateHook(id, in, &it)
 	}
 	m.items[id] = it
 	return it, nil
@@ -1523,14 +1596,16 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 		t.Fatalf("expected diverged develop warning, got: %s", warnJoined)
 	}
 
-	// Apply with existing open item that has a stale title AND stale status -> Pass 2 updates both!
+	// Apply with existing open item that has a drifted title, body, AND status ->
+	// #178 requires preserving remote values and reporting drifted fields (0 remote overwrites).
 	repoInfo, _ := gitprobe.DiscoverRepo(repo)
 	repoID := workitem.RepoID("synth/rename", repoInfo.CommonDir)
 	mock := newMockWorkItemClient()
+	origBody77 := "old body\n\n" + formatProvenance(repoID, "prp", "prp-0005", "docs/proposals/prp-0005.md")
 	mock.items["#77"] = forge.WorkItem{
 		ID:        "#77",
 		Title:     "[RFC v1] Old Outdated Title",
-		Body:      "old body\n\n" + formatProvenance(repoID, "prp", "prp-0005", "docs/proposals/prp-0005.md"),
+		Body:      origBody77,
 		State:     "open",
 		Kind:      forge.KindPRP,
 		Status:    forge.StatusDraft,
@@ -1539,8 +1614,21 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 	applyRes, err := Run(context.Background(), Options{
 		RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/rename", Client: mock,
 	})
-	if err != nil || !applyRes.Applied || mock.items["#77"].Title != "[RFC v1] Draft RFC Idea" || mock.items["#77"].Status != forge.StatusBacklog {
-		t.Fatalf("expected reused item #77 title/status update: item=%+v err=%v", mock.items["#77"], err)
+	if err != nil || !applyRes.Applied {
+		t.Fatalf("expected apply success preserving #77: res=%+v err=%v", applyRes, err)
+	}
+	got77 := mock.items["#77"]
+	if got77.Title != "[RFC v1] Old Outdated Title" || got77.Body != origBody77 || got77.Status != forge.StatusDraft {
+		t.Fatalf("reused item #77 must preserve remote edits: %+v", got77)
+	}
+	var ref77 ImportedItemRef
+	for _, it := range applyRes.WorkItems.Items {
+		if it.RemoteID == "#77" {
+			ref77 = it
+		}
+	}
+	if strings.Join(ref77.DriftedFields, ",") != "title,status,body" {
+		t.Fatalf("expected drifted_fields title,status,body on #77, got %+v", ref77)
 	}
 
 	// 2) Duplicate multi-category CHANGE.md collision -> ERR_CONFIG_INVALID; half-damaged pin -> ERR_PIN_MISMATCH.
@@ -2243,6 +2331,630 @@ func TestGitR5PreexistingCase1OrphanAndNewOrphanBlockers(t *testing.T) {
 	outLostNav, err := classifyMigrationFindings(repo5, an5, an5.TargetCfg, ovLostNav, false, false, false)
 	if err != nil || len(outLostNav.Blocking) != 1 || outLostNav.Blocking[0].Rule != check.RuleOrphanFactDoc || outLostNav.Blocking[0].Path != "docs/system/app/leaf.md" {
 		t.Fatalf("lost-navigation leaf must be blocked: err=%v out=%+v", err, outLostNav)
+	}
+}
+
+// TestGitIssue178PreserveEditsNoopDepsAndRecovery verifies #178 end-to-end invariants (V1-V9):
+// human edit protection (even with --force), accurate 3-way noop & rollback distinction,
+// milestone/released dependency expansion, native AddBlockedBy + readback, single-item sync isolation,
+// unsupported platform degradation, and no re-adding explicitly removed dependencies.
+func TestGitIssue178PreserveEditsNoopDepsAndRecovery(t *testing.T) {
+	cfgHome := filepath.Join(t.TempDir(), "mdf-cfg")
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/core/app.go", "package core\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/core/app.go\"\n---\n# Overview\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo, "docs/proposals/archive/prp-0000.md", "---\nid: prp-0000\nstatus: released\nmilestone: doneMs\n---\n# Archived Released\n")
+	writeFile(t, repo, "docs/proposals/prp-0001.md", "---\nid: prp-0001\nstatus: ready\nmilestone: phaseA\n---\n# First Task\n")
+	writeFile(t, repo, "docs/proposals/prp-0002.md", "---\nid: prp-0002\nstatus: ready\ndepends_on:\n  - prp-0001\n  - prp-0000\n---\n# Direct Dep Task\n")
+	writeFile(t, repo, "docs/proposals/prp-0003.md", "---\nid: prp-0003\nstatus: ready\ndepends_on:\n  - phaseA\n---\n# Group Dep Task\n")
+	writeFile(t, repo, "docs/proposals/prp-0004.md", "---\nid: prp-0004\nstatus: ready\n---\n# Independent Task\n")
+	writeFile(t, repo, "docs/proposals/prp-0005.md", "---\nid: prp-0005\nstatus: ready\ndepends_on:\n  - prp-9999\n---\n# Unresolved Dep Task\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed #178 repo")
+
+	findBySource := func(m *mockWorkItemClient, srcID string) forge.WorkItem {
+		t.Helper()
+		for _, it := range m.items {
+			_, _, sid, _, ok := parseProvenance(it.Body)
+			if ok && sid == srcID {
+				return it
+			}
+		}
+		t.Fatalf("missing remote item for source_id=%s", srcID)
+		return forge.WorkItem{}
+	}
+	findItemRef := func(res Result, srcID string) ImportedItemRef {
+		t.Helper()
+		for _, it := range res.WorkItems.Items {
+			if it.SourceID == srcID {
+				return it
+			}
+		}
+		t.Fatalf("missing ImportedItemRef for source_id=%s", srcID)
+		return ImportedItemRef{}
+	}
+
+	// V1: Plan zero remote calls + accurate DependencyPlan (satisfied / pending_sync / unresolved + milestone expansion).
+	native := newMockWorkItemClient()
+	native.hasDeps = true
+	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, RepoSlug: "synth/178", Client: native})
+	if err != nil {
+		t.Fatalf("V1 plan failed: %v", err)
+	}
+	if native.listCalls != 0 || native.createCalls != 0 {
+		t.Fatalf("plan must make 0 remote calls")
+	}
+	p2 := findItemRef(planRes, "prp-0002")
+	if len(p2.Dependencies) != 2 || p2.Dependencies[0].Status != "pending_sync" || p2.Dependencies[1].Status != "satisfied" {
+		t.Fatalf("prp-0002 plan deps mismatch: %+v", p2.Dependencies)
+	}
+	p3 := findItemRef(planRes, "prp-0003")
+	if len(p3.Dependencies) != 1 || p3.Dependencies[0].ViaGroup != "phaseA" || p3.Dependencies[0].TargetSourceID != "prp-0001" || p3.Dependencies[0].Status != "pending_sync" {
+		t.Fatalf("prp-0003 milestone expansion mismatch: %+v", p3.Dependencies)
+	}
+	p5 := findItemRef(planRes, "prp-0005")
+	if len(p5.Dependencies) != 1 || p5.Dependencies[0].Status != "unresolved" || p5.Dependencies[0].Reason != "not_found" {
+		t.Fatalf("prp-0005 unresolved dep mismatch: %+v", p5.Dependencies)
+	}
+
+	// V5 (rollback distinction): Step 3 writes remote items, Step 4 fails -> ErrInternal, local 100% rolled back, LocalRolledBack=true!
+	snapClean := testutil.SnapshotDir(t, repo)
+	rbRes, rbErr := Run(context.Background(), Options{
+		RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native,
+		txWriteHook: func(step, rel string) error {
+			if step == "write" && rel == ".mdf/config.yaml" {
+				return errors.New("simulated disk error")
+			}
+			return nil
+		},
+	})
+	testutil.AssertErrCode(t, rbErr, errcode.ErrInternal)
+	testutil.AssertRepoUnchanged(t, repo, snapClean)
+	if !rbRes.LocalRolledBack || rbRes.WorkItems.Created != 5 || !strings.Contains(rbErr.Error(), "Step 3 persisted work items remain") {
+		t.Fatalf("rollback result/error must distinguish local rollback from remote persistence: res=%+v err=%v", rbRes, rbErr)
+	}
+
+	// Same-site retry after rollback succeeds with 0 duplicate creates and converges natively!
+	applyRes, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || !applyRes.Applied || applyRes.Noop || applyRes.WorkItems.Created != 0 || applyRes.WorkItems.Reused != 5 {
+		t.Fatalf("recovery apply failed: res=%+v err=%v", applyRes, err)
+	}
+	it1 := findBySource(native, "prp-0001")
+	it2 := findBySource(native, "prp-0002")
+	it3 := findBySource(native, "prp-0003")
+	it4 := findBySource(native, "prp-0004")
+	it5 := findBySource(native, "prp-0005")
+	if len(it2.BlockedBy) != 1 || it2.BlockedBy[0].ID != it1.ID || len(workitem.ParseProvenanceUnverifiedDeps(it2.Body)) != 0 {
+		t.Fatalf("prp-0002 should have native blocker %s and clean provenance: %+v", it1.ID, it2)
+	}
+	if len(it3.BlockedBy) != 1 || it3.BlockedBy[0].ID != it1.ID || len(workitem.ParseProvenanceUnverifiedDeps(it3.Body)) != 0 {
+		t.Fatalf("prp-0003 should have native blocker %s and clean provenance: %+v", it1.ID, it3)
+	}
+	if len(workitem.ParseProvenanceUnverifiedDeps(it5.Body)) != 1 {
+		t.Fatalf("prp-0005 should record unresolved dep in provenance: %+v", it5)
+	}
+	// Verify tree & start agree: only #1 and #4 are ready!
+	listAll := make([]forge.WorkItem, 0, len(native.items))
+	for _, it := range native.items {
+		listAll = append(listAll, it)
+	}
+	tree := workitem.BuildTree(listAll, nil, forge.SyncSynced, "all", false, nil)
+	wantReady := []string{it1.ID, it4.ID}
+	if len(wantReady) == 2 && wantReady[0] > wantReady[1] {
+		wantReady[0], wantReady[1] = wantReady[1], wantReady[0]
+	}
+	if strings.Join(tree.ReadyIDs, ",") != strings.Join(wantReady, ",") {
+		t.Fatalf("expected only %v ready, got %v", wantReady, tree.ReadyIDs)
+	}
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(it2, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(it5, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	if err := workitem.ValidateStartReadiness(it4, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("unrelated #4 must stay startable: %v", err)
+	}
+
+	// V2: Exact second rerun -> noop=true, applied=false, 0 remote writes!
+	updBefore := native.updateCalls
+	depBefore := native.addBlockedByCalls
+	res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || !res2.Noop || res2.Applied || native.updateCalls != updBefore || native.addBlockedByCalls != depBefore {
+		t.Fatalf("V2 rerun must be exact noop: res=%+v upd %d->%d dep %d->%d err=%v", res2, updBefore, native.updateCalls, depBefore, native.addBlockedByCalls, err)
+	}
+
+	// V3: Human edits open #1 (title, body, status) -> rerun WITH AND WITHOUT --force preserves all 3, noop=true!
+	it1Edited := native.items[it1.ID]
+	it1Edited.Title = "[FINAL] Human Edited Title"
+	it1Edited.Body = it1Edited.Body + "\n\nOwner note"
+	it1Edited.Status = forge.StatusInProgress
+	native.items[it1.ID] = it1Edited
+	for _, force := range []bool{false, true} {
+		updB := native.updateCalls
+		r3, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, Force: force, RepoSlug: "synth/178", Client: native})
+		if err != nil || !r3.Noop || r3.Applied || native.updateCalls != updB {
+			t.Fatalf("V3 (force=%v) must preserve edits with noop=true: res=%+v err=%v", force, r3, err)
+		}
+		got := native.items[it1.ID]
+		if got.Title != "[FINAL] Human Edited Title" || !strings.Contains(got.Body, "Owner note") || got.Status != forge.StatusInProgress {
+			t.Fatalf("V3 (force=%v) overwrote human edits: %+v", force, got)
+		}
+		ref1 := findItemRef(r3, "prp-0001")
+		if strings.Join(ref1.DriftedFields, ",") != "title,status,body" {
+			t.Fatalf("V3 (force=%v) drifted_fields=%v, want title,status,body", force, ref1.DriftedFields)
+		}
+	}
+
+	// V9a: User removes native blocker #1 from #2 -> rerun MUST NOT re-add #1!
+	it2Unblocked := native.items[it2.ID]
+	it2Unblocked.BlockedBy = nil
+	it2Unblocked.DependencyState = forge.DepClear
+	native.items[it2.ID] = it2Unblocked
+	if err := workitem.ValidateStartReadiness(it2Unblocked, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("unblocked #2 must be startable: %v", err)
+	}
+	updB9 := native.updateCalls
+	depB9 := native.addBlockedByCalls
+	r9, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || !r9.Noop || r9.Applied || native.updateCalls != updB9 || native.addBlockedByCalls != depB9 {
+		t.Fatalf("V9a must not re-add removed native blocker: res=%+v upd %d->%d dep %d->%d err=%v", r9, updB9, native.updateCalls, depB9, native.addBlockedByCalls, err)
+	}
+	if len(native.items[it2.ID].BlockedBy) != 0 {
+		t.Fatalf("V9a re-added removed blocker: %+v", native.items[it2.ID].BlockedBy)
+	}
+
+	// V7: Single-item incomplete sync on #3 leaves #3 untouched while #4 remains healthy.
+	it3Inc := native.items[it3.ID]
+	it3Inc.SyncState = forge.SyncPaginationIncomplete
+	it3Inc.DependencyState = forge.DepUnknown
+	native.items[it3.ID] = it3Inc
+	updB7 := native.updateCalls
+	r7, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || native.updateCalls != updB7 || !strings.Contains(strings.Join(r7.Warnings, "\n"), "incomplete sync") {
+		t.Fatalf("V7 single-item incomplete sync failed: res=%+v err=%v", r7, err)
+	}
+
+	// V5 (Pass 1 pending recovery): simulate Pass 1 interrupted before Pass 2 on #2 with unverified_deps=#1:pending!
+	repoID := workitem.RepoID("synth/178", filepath.Join(repo, ".git"))
+	it2Pend := native.items[it2.ID]
+	it2Pend.BlockedBy = nil
+	it2Pend.DependencyState = forge.DepClear
+	anTmp, _ := analyzeV3Repo(func() gitprobe.RepoInfo { r, _ := gitprobe.DiscoverRepo(repo); return r }(), Options{RepoRoot: repo, Apply: true, Unpinned: true}, gitprobe.ExecGitRunner{})
+	var src2 activeSourceItem
+	for _, s := range anTmp.ActiveItems {
+		if s.SourceID == "prp-0002" {
+			src2 = s
+		}
+	}
+	resolvedMap := map[string]string{"prp-0001": it1.ID, "prp-0002": it2.ID, "prp-0003": it3.ID, "prp-0004": it4.ID, "prp-0005": it5.ID}
+	p1Body, _ := renderItemBody(src2, repoID, anTmp, native, resolvedMap, native.items, true, nil, map[string]bool{it1.ID: true}, nil)
+	it2Pend.Body = p1Body
+	native.items[it2.ID] = it2Pend
+	// While interrupted, start #2 is blocked as unknown!
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(it2Pend, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	rPend, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || !rPend.Applied || rPend.Noop || rPend.WorkItems.DependenciesAdded != 1 {
+		t.Fatalf("V5 pending recovery must backfill blocker and report applied=true: res=%+v err=%v", rPend, err)
+	}
+	if len(native.items[it2.ID].BlockedBy) != 1 || len(workitem.ParseProvenanceUnverifiedDeps(native.items[it2.ID].Body)) != 0 {
+		t.Fatalf("V5 pending recovery did not converge #2: %+v", native.items[it2.ID])
+	}
+
+	// V4: Remote-only create (local already matches disk) -> noop=false, applied=true!
+	delete(native.items, it4.ID)
+	r4Remote, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
+	if err != nil || !r4Remote.Applied || r4Remote.Noop || r4Remote.WorkItems.Created != 1 || len(r4Remote.WrittenFiles) != 0 {
+		t.Fatalf("V4 remote-only create must set applied=true, noop=false: res=%+v err=%v", r4Remote, err)
+	}
+
+	// V4: Private-Jot-only create (local already matches disk) -> noop=false, applied=true!
+	writeFile(t, repo, "docs/JOTS.md", "<!-- jot: jot-NEW1 -->\n## New local jot\nBody\n<!-- /jot -->\n")
+	runGit(t, repo, "add", "docs/JOTS.md")
+	runGit(t, repo, "commit", "-m", "chore: add local jot")
+	r4Jot, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178-jot"})
+	if err != nil || !r4Jot.Applied || r4Jot.Noop || r4Jot.WorkItems.LocalJotsCreated != 1 || len(r4Jot.WrittenFiles) != 0 {
+		t.Fatalf("V4 private-jot-only write must set applied=true, noop=false: res=%+v err=%v", r4Jot, err)
+	}
+	r4Jot2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178-jot"})
+	if err != nil || r4Jot2.Applied || !r4Jot2.Noop || r4Jot2.WorkItems.LocalJotsCreated != 0 {
+		t.Fatalf("V4 second jot rerun must be exact noop: res=%+v err=%v", r4Jot2, err)
+	}
+
+	// V8 & V9b: Unsupported platform (hasDeps=false) marks :unsupported in provenance, keeps unrelated item ready,
+	// and never restores unverified_deps after manual removal!
+	unsup := newMockWorkItemClient()
+	unsup.hasDeps = false
+	r8, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178-unsup", Client: unsup})
+	if err != nil || unsup.addBlockedByCalls != 0 {
+		t.Fatalf("V8 must make 0 AddBlockedBy calls on unsupported platform: res=%+v err=%v", r8, err)
+	}
+	u2 := findBySource(unsup, "prp-0002")
+	u4 := findBySource(unsup, "prp-0004")
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(u2, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	if err := workitem.ValidateStartReadiness(u4, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("V8 unrelated #4 must stay ready: %v", err)
+	}
+	// Manually remove unverified_deps from u2 provenance -> rerun keeps it removed!
+	u2Cleared := u2
+	u2Cleared.Body = strings.Replace(u2.Body, " unverified_deps="+strings.Join(workitem.ParseProvenanceUnverifiedDeps(u2.Body), ","), "", 1)
+	unsup.items[u2.ID] = u2Cleared
+	updB9b := unsup.updateCalls
+	r9b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178-unsup", Client: unsup})
+	if err != nil || !r9b.Noop || r9b.Applied || unsup.updateCalls != updB9b {
+		t.Fatalf("V9b must not restore removed unverified_deps: res=%+v err=%v", r9b, err)
+	}
+	if len(workitem.ParseProvenanceUnverifiedDeps(unsup.items[u2.ID].Body)) != 0 {
+		t.Fatalf("V9b restored unverified_deps: %s", unsup.items[u2.ID].Body)
+	}
+
+	// V1 paired recovery: closing remote blocker #1 unlocks #2 and #3 in both tree and start.
+	closedClient := newMockWorkItemClient()
+	closedClient.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/178-closed", Client: closedClient}); err != nil {
+		t.Fatalf("closedClient apply failed: %v", err)
+	}
+	c1 := findBySource(closedClient, "prp-0001")
+	c2 := findBySource(closedClient, "prp-0002")
+	c1.State = "closed"
+	closedClient.items[c1.ID] = c1
+	c2.BlockedBy = []forge.BlockerRef{{ID: c1.ID, State: "closed"}}
+	c2.DependencyState = forge.DepClear
+	closedClient.items[c2.ID] = c2
+	if err := workitem.ValidateStartReadiness(c2, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("closing blocker #1 must unlock start #2: %v", err)
+	}
+}
+
+// TestGitIssue178Review1Regressions covers Astra 6.3 xhigh review-1 findings (CR #1-#7).
+func TestGitIssue178Review1Regressions(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/core/app.go", "package core\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/core/app.go\"\n---\n# Overview\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo, "docs/proposals/archive/prp-0003.md", "---\nid: prp-0003\nstatus: released\nmilestone: g1\n---\n# Released\n")
+	writeFile(t, repo, "docs/proposals/archive/prp-0004.md", "---\nid: prp-0004\nstatus: rejected\nmilestone: g1\n---\n# Rejected\n")
+	writeFile(t, repo, "docs/proposals/prp-0001.md", "---\nid: prp-0001\nstatus: ready\n---\n# First\n")
+	writeFile(t, repo, "docs/proposals/prp-0002.md", "---\nid: prp-0002\nstatus: ready\ndepends_on:\n  - prp-0001\n  - g1\n---\n# Second\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed review-1 fixture")
+
+	findBySrc := func(m *mockWorkItemClient, srcID string) forge.WorkItem {
+		t.Helper()
+		for _, it := range m.items {
+			_, _, sid, _, ok := parseProvenance(it.Body)
+			if ok && sid == srcID {
+				return it
+			}
+		}
+		t.Fatalf("missing source_id=%s", srcID)
+		return forge.WorkItem{}
+	}
+
+	// CR #7: milestone group g1 excludes archived rejected prp-0004 and resolves satisfied via prp-0003.
+	plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+	if err != nil {
+		t.Fatalf("plan failed: %v", err)
+	}
+	for _, ref := range plan.WorkItems.Items {
+		if ref.SourceID == "prp-0002" {
+			for _, dp := range ref.Dependencies {
+				if dp.TargetSourceID == "prp-0004" {
+					t.Fatalf("milestone group g1 must exclude rejected prp-0004: %+v", ref.Dependencies)
+				}
+			}
+		}
+	}
+
+	// CR #1: trailing spaces + newline note or inline prose after provenance marker must NOT duplicate items.
+	m1 := newMockWorkItemClient()
+	m1.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r1", Client: m1}); err != nil {
+		t.Fatal(err)
+	}
+	i1 := findBySrc(m1, "prp-0001")
+	i1.Body += "  \nOwner trailing note"
+	m1.items[i1.ID] = i1
+	i2 := findBySrc(m1, "prp-0002")
+	i2.Body += " inline owner note"
+	m1.items[i2.ID] = i2
+	rDup, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r1", Client: m1})
+	if err != nil || rDup.WorkItems.Created != 0 || len(m1.items) != 2 || !rDup.Noop {
+		t.Fatalf("CR#1 marker with trailing/inline prose must reuse without duplicates: res=%+v count=%d err=%v", rDup, len(m1.items), err)
+	}
+
+	// CR #2: newer readback note during AddBlockedBy is preserved while #1:pending is cleared;
+	// after Owner removes native #1, rerun stays noop without re-adding #1.
+	m2 := newMockWorkItemClient()
+	m2.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r2", Client: m2}); err != nil {
+		t.Fatal(err)
+	}
+	it1 := findBySrc(m2, "prp-0001")
+	it2 := findBySrc(m2, "prp-0002")
+	it2.BlockedBy = nil
+	it2.DependencyState = forge.DepClear
+	it2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(it2.Body, []string{it1.ID + ":pending"})
+	m2.items[it2.ID] = it2
+	m2.onUpdateHook = func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem) {
+		if id == it2.ID && len(in.AddBlockedBy) > 0 {
+			it.Body += "\n\nOwner during backfill"
+		}
+	}
+	r2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r2", Client: m2})
+	if err != nil || !r2.Applied || r2.WorkItems.DependenciesAdded != 1 {
+		t.Fatalf("CR#2 recovery failed: res=%+v err=%v", r2, err)
+	}
+	after2 := m2.items[it2.ID]
+	if !strings.Contains(after2.Body, "Owner during backfill") || len(workitem.ParseProvenanceUnverifiedDeps(after2.Body)) != 0 {
+		t.Fatalf("CR#2 must preserve newer readback note and clear #1:pending: %s", after2.Body)
+	}
+	// Remove native blocker and rerun -> must stay removed (0 AddBlockedBy, noop=true).
+	after2.BlockedBy = nil
+	after2.DependencyState = forge.DepClear
+	m2.items[it2.ID] = after2
+	depB := m2.addBlockedByCalls
+	r2b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r2", Client: m2})
+	if err != nil || !r2b.Noop || m2.addBlockedByCalls != depB || len(m2.items[it2.ID].BlockedBy) != 0 {
+		t.Fatalf("CR#2 manual unblock must persist: res=%+v dep %d->%d err=%v", r2b, depB, m2.addBlockedByCalls, err)
+	}
+
+	// CR #3: closing blocker clears :pending / :unsupported on rerun so tree/start unblock immediately.
+	m3 := newMockWorkItemClient()
+	m3.hasDeps = false
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r3", Client: m3}); err != nil {
+		t.Fatal(err)
+	}
+	u1 := findBySrc(m3, "prp-0001")
+	u1.State = "closed"
+	m3.items[u1.ID] = u1
+	r3, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r3", Client: m3})
+	if err != nil || !r3.Applied || r3.Noop {
+		t.Fatalf("CR#3 closing blocker on unsupported platform must clear marker: res=%+v err=%v", r3, err)
+	}
+	u2 := findBySrc(m3, "prp-0002")
+	if len(workitem.ParseProvenanceUnverifiedDeps(u2.Body)) != 0 {
+		t.Fatalf("CR#3 marker not cleared: %s", u2.Body)
+	}
+	if err := workitem.ValidateStartReadiness(u2, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("CR#3 start must succeed after blocker closed: %v", err)
+	}
+
+	// CR #4: remote accepted write with unconfirmed readback reports applied=true, noop=false,
+	// dependencies_written=1, dependencies_added=0 (and keeps item blocked).
+	m4 := newMockWorkItemClient()
+	m4.hasDeps = true
+	m4.skipConfirmBlockers = true
+	r4, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4", Client: m4})
+	if err != nil || !r4.Applied || r4.Noop || r4.WorkItems.DependenciesWritten != 1 || r4.WorkItems.DependenciesAdded != 0 {
+		t.Fatalf("CR#4 must separate written vs confirmed counts: res=%+v err=%v", r4, err)
+	}
+
+	// CR #5: post-create single-item SyncPaginationIncomplete does NOT abort batch creation of #2.
+	m5 := newMockWorkItemClient()
+	m5.hasDeps = true
+	m5.createSyncState = forge.SyncPaginationIncomplete
+	r5, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r5", Client: m5})
+	if err != nil || r5.WorkItems.Created != 2 || len(m5.items) != 2 {
+		t.Fatalf("CR#5 must finish creating sibling item despite single-item incomplete sync: res=%+v err=%v", r5, err)
+	}
+
+	// CR #6: foreign closed #1 must NOT suppress backfilling same-repo #1.
+	m6 := newMockWorkItemClient()
+	m6.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r6", Client: m6}); err != nil {
+		t.Fatal(err)
+	}
+	c6_1 := findBySrc(m6, "prp-0001")
+	c6_2 := findBySrc(m6, "prp-0002")
+	c6_2.BlockedBy = []forge.BlockerRef{{ID: "other/repo#1", Repo: "other/repo", Number: 1, State: "closed"}}
+	c6_2.DependencyState = forge.DepClear
+	c6_2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(c6_2.Body, []string{c6_1.ID + ":pending"})
+	m6.items[c6_2.ID] = c6_2
+	depB6 := m6.addBlockedByCalls
+	r6, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r6", Client: m6})
+	if err != nil || m6.addBlockedByCalls <= depB6 || r6.WorkItems.DependenciesAdded != 1 {
+		t.Fatalf("CR#6 foreign closed #1 must not mask same-repo #1: res=%+v dep %d->%d err=%v", r6, depB6, m6.addBlockedByCalls, err)
+	}
+
+	// R2-1: edit already present in first readback after CreateWorkItem must NOT be overwritten.
+	mR21 := newMockWorkItemClient()
+	mR21.hasDeps = true
+	mR21.createBodyAppend = "\n\nOwner on create readback"
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r21", Client: mR21}); err != nil {
+		t.Fatal(err)
+	}
+	r21_2 := findBySrc(mR21, "prp-0002")
+	if !strings.Contains(r21_2.Body, "Owner on create readback") || len(workitem.ParseProvenanceUnverifiedDeps(r21_2.Body)) != 0 {
+		t.Fatalf("R2-1 overwrote edit from create readback or left marker: %s", r21_2.Body)
+	}
+
+	// R2-2b & R3-1 (late-in-final-get): when a previously unconfirmed blocker appears in the
+	// post-PUT final complete readback, same run confirms it (added=1, clears :unconfirmed),
+	// so subsequent manual removal unblocks tree/start with 0 resends.
+	mLate := newMockWorkItemClient()
+	mLate.hasDeps = true
+	mLate.skipConfirmBlockers = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate}); err != nil {
+		t.Fatal(err)
+	}
+	l1 := findBySrc(mLate, "prp-0001")
+	l2 := findBySrc(mLate, "prp-0002")
+	l2.BlockedBy = nil
+	l2.DependencyState = forge.DepClear
+	l2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(l2.Body, []string{l1.ID + ":pending"})
+	mLate.items[l2.ID] = l2
+	mLate.onUpdateHook = func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem) {
+		if id == l2.ID && in.BodyTransform != nil && len(in.AddBlockedBy) == 0 {
+			// Blocker appears right on the post-PUT complete readback.
+			it.BlockedBy = []forge.BlockerRef{{ID: l1.ID, State: "open"}}
+			it.DependencyState = forge.DepBlocked
+		}
+	}
+	r31, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate})
+	if err != nil || r31.WorkItems.DependenciesAdded != 1 || r31.WorkItems.DependenciesWritten != 1 {
+		t.Fatalf("R3-1 must confirm blocker seen in final complete readback: res=%+v err=%v", r31, err)
+	}
+	l2After := mLate.items[l2.ID]
+	if len(workitem.ParseProvenanceUnverifiedDeps(l2After.Body)) != 0 {
+		t.Fatalf("R3-1 must clear :unconfirmed after final readback confirmed blocker: %s", l2After.Body)
+	}
+	// Native relation visible -> blocked; removed -> tree ready & start allowed, rerun noop=true.
+	testutil.AssertErrCode(t, workitem.ValidateStartReadiness(l2After, workitem.StartCheckOptions{}), workitem.ErrWorkItemBlocked)
+	l2After.BlockedBy = nil
+	l2After.DependencyState = forge.DepClear
+	mLate.items[l2.ID] = l2After
+	if err := workitem.ValidateStartReadiness(l2After, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("R3-1 start must succeed after explicit removal: %v", err)
+	}
+	depBLate := mLate.addBlockedByCalls
+	r31b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r31", Client: mLate})
+	if err != nil || !r31b.Noop || mLate.addBlockedByCalls != depBLate {
+		t.Fatalf("R3-1 rerun after explicit removal must be noop with 0 resends: res=%+v dep %d->%d err=%v", r31b, depBLate, mLate.addBlockedByCalls, err)
+	}
+
+	// R3-2 (truncated-remove): accepted write whose post-POST readback is SyncPaginationIncomplete
+	// converts ONLY the accepted target to :unconfirmed so recovery + removal never resends POST.
+	mTrunc := newMockWorkItemClient()
+	mTrunc.hasDeps = true
+	mTrunc.skipConfirmBlockers = true
+	mTrunc.onUpdateHook = func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem) {
+		if len(in.AddBlockedBy) > 0 {
+			it.SyncState = forge.SyncPaginationIncomplete
+			it.DependencyState = forge.DepUnknown
+		}
+	}
+	r32, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r32", Client: mTrunc})
+	if err != nil || !r32.Applied || r32.Noop || r32.WorkItems.DependenciesWritten != 1 || r32.WorkItems.DependenciesAdded != 0 {
+		t.Fatalf("R3-2 must retain accepted write count on truncated readback: res=%+v err=%v", r32, err)
+	}
+	t1 := findBySrc(mTrunc, "prp-0001")
+	t2 := findBySrc(mTrunc, "prp-0002")
+	if strings.Join(workitem.ParseProvenanceUnverifiedDeps(t2.Body), ",") != t1.ID+":unconfirmed" {
+		t.Fatalf("R3-2 must flip accepted target to :unconfirmed despite truncated readback: %s", t2.Body)
+	}
+	// Readback recovers showing native blocker, then user removes it -> rerun must NOT resend AddBlockedBy!
+	t2.SyncState = forge.SyncSynced
+	t2.BlockedBy = nil
+	t2.DependencyState = forge.DepClear
+	mTrunc.items[t2.ID] = t2
+	mTrunc.onUpdateHook = nil
+	depBTrunc := mTrunc.addBlockedByCalls
+	r32b, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r32", Client: mTrunc})
+	if err != nil || !r32b.Noop || mTrunc.addBlockedByCalls != depBTrunc || len(mTrunc.items[t2.ID].BlockedBy) != 0 {
+		t.Fatalf("R3-2 rerun after removal must NOT resend AddBlockedBy: res=%+v dep %d->%d err=%v", r32b, depBTrunc, mTrunc.addBlockedByCalls, err)
+	}
+
+	// R2-2b: accepted write with unconfirmed readback converts :pending -> :unconfirmed so subsequent
+	// explicit removal of a late-appearing native relation is NOT overridden on rerun.
+	if r4Ref := findBySrc(m4, "prp-0002"); !strings.Contains(strings.Join(workitem.ParseProvenanceUnverifiedDeps(r4Ref.Body), ","), ":unconfirmed") {
+		t.Fatalf("R2-2b expected :unconfirmed token after unconfirmed accepted write, got: %s", r4Ref.Body)
+	} else {
+		m4.skipConfirmBlockers = false
+		depB4 := m4.addBlockedByCalls
+		r4Retry, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4", Client: m4})
+		if err != nil || !r4Retry.Noop || m4.addBlockedByCalls != depB4 {
+			t.Fatalf("R2-2b must not resend AddBlockedBy for :unconfirmed token: res=%+v dep %d->%d err=%v", r4Retry, depB4, m4.addBlockedByCalls, err)
+		}
+	}
+
+	// R2-2: explicitly removing prp-0002:unresolved before prp-0002 exists must NOT re-add blocker when prp-0002 is created.
+	repoR22 := testutil.InitTempGitRepo(t)
+	runGit(t, repoR22, "branch", "-M", "main")
+	writeFile(t, repoR22, "src/core/app.go", "package core\n")
+	writeFile(t, repoR22, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/core/app.go\"\n---\n# Overview\n")
+	writeFile(t, repoR22, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repoR22, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repoR22, "docs/proposals/prp-0001.md", "---\nid: prp-0001\nstatus: ready\ndepends_on:\n  - prp-0002\n---\n# First\n")
+	runGit(t, repoR22, "add", ".")
+	runGit(t, repoR22, "commit", "-m", "chore: seed prp-0001")
+	mR22 := newMockWorkItemClient()
+	mR22.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repoR22, Apply: true, Unpinned: true, RepoSlug: "synth/r22", Client: mR22}); err != nil {
+		t.Fatal(err)
+	}
+	p22_1 := findBySrc(mR22, "prp-0001")
+	p22_1.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(p22_1.Body, nil)
+	mR22.items[p22_1.ID] = p22_1
+	writeFile(t, repoR22, "docs/proposals/prp-0002.md", "---\nid: prp-0002\nstatus: ready\n---\n# Second\n")
+	runGit(t, repoR22, "add", "docs/proposals/prp-0002.md")
+	runGit(t, repoR22, "commit", "-m", "chore: add prp-0002")
+	r22, err := Run(context.Background(), Options{RepoRoot: repoR22, Apply: true, Unpinned: true, RepoSlug: "synth/r22", Client: mR22})
+	if err != nil || r22.WorkItems.Created != 1 || r22.WorkItems.DependenciesAdded != 0 || len(mR22.items[p22_1.ID].BlockedBy) != 0 {
+		t.Fatalf("R2-2 must respect explicit token removal when target is later created: res=%+v item=%+v err=%v", r22, mR22.items[p22_1.ID], err)
+	}
+
+	// R4: latest pre-write GET wins (converged observed blocker is noop, explicit clear skips write,
+	// changed repo_id provenance skips both blocker and body patch).
+	for _, scenario := range []string{"converged", "explicit-clear", "changed-owner"} {
+		t.Run("R4/"+scenario, func(t *testing.T) {
+			mR4 := newMockWorkItemClient()
+			mR4.hasDeps = true
+			if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4-" + scenario, Client: mR4}); err != nil {
+				t.Fatal(err)
+			}
+			x1 := findBySrc(mR4, "prp-0001")
+			x2 := findBySrc(mR4, "prp-0002")
+			x2.BlockedBy = nil
+			x2.DependencyState = forge.DepClear
+			x2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(x2.Body, []string{x1.ID + ":pending"})
+			mR4.items[x2.ID] = x2
+			mR4.onPreWriteHook = func(id string, it *forge.WorkItem) {
+				if id != x2.ID {
+					return
+				}
+				switch scenario {
+				case "converged":
+					it.BlockedBy = []forge.BlockerRef{{ID: x1.ID, State: "open"}}
+					it.DependencyState = forge.DepBlocked
+					it.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(it.Body, nil)
+				case "explicit-clear":
+					it.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(it.Body, nil)
+				case "changed-owner":
+					it.Body = strings.Replace(it.Body, "repo_id=synth--r4-"+scenario, "repo_id=other--project", 1)
+				}
+			}
+			depB := mR4.addBlockedByCalls
+			r4, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4-" + scenario, Client: mR4})
+			if err != nil {
+				t.Fatalf("R4/%s err: %v", scenario, err)
+			}
+			if !r4.Noop || r4.Applied || r4.WorkItems.Updated != 0 || r4.WorkItems.DependenciesWritten != 0 || mR4.addBlockedByCalls != depB {
+				t.Fatalf("R4/%s must be zero-write noop: res=%+v dep %d->%d", scenario, r4, depB, mR4.addBlockedByCalls)
+			}
+			if scenario == "changed-owner" && !strings.Contains(mR4.items[x2.ID].Body, "repo_id=other--project") {
+				t.Fatalf("R4/changed-owner mutated other repo provenance: %s", mR4.items[x2.ID].Body)
+			}
+		})
+	}
+
+	// R2-4: moving prp-0001 to archive as released clears stale #1:unsupported marker on #2 so tree/start pass.
+	mR24 := newMockWorkItemClient()
+	mR24.hasDeps = false
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r24", Client: mR24}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "docs/proposals/prp-0001.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repo, "docs/proposals/archive/prp-0001.md", "---\nid: prp-0001\nstatus: released\n---\n# First Released\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "chore: archive released prp-0001")
+	r24, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r24", Client: mR24})
+	if err != nil || !r24.Applied || r24.Noop {
+		t.Fatalf("R2-4 rerun after archiving released prp-0001 must patch marker: res=%+v err=%v", r24, err)
+	}
+	p24_2 := findBySrc(mR24, "prp-0002")
+	if len(workitem.ParseProvenanceUnverifiedDeps(p24_2.Body)) != 0 {
+		t.Fatalf("R2-4 stale #1:unsupported not cleared: %s", p24_2.Body)
+	}
+	if err := workitem.ValidateStartReadiness(p24_2, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("R2-4 start must succeed after released target: %v", err)
 	}
 }
 
