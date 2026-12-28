@@ -361,7 +361,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			var validateOpenPR func(*forge.PullRequest) error
+			untilAllowsPreFinish := parsed.until == "" ||
+				route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
 			mayHitPreFinish := !plan.StoppedUntil &&
+				untilAllowsPreFinish &&
 				plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
 				plan.CodeReview.Status.IsSatisfied() &&
 				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)

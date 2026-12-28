@@ -1276,17 +1276,22 @@ modules:
 
 	t.Run("partial binding with safe open PR refreshes base before pre_finish and blocks unsafe Closes", func(t *testing.T) {
 		for _, tc := range []struct {
-			name    string
-			body    string
-			editDoc bool
-			wantErr bool
+			name          string
+			body          string
+			editDoc       bool
+			externalState bool
+			wantErr       bool
 		}{
 			{name: "safe_docs_only", body: "Ref #43", editDoc: true},
 			{name: "safe_code_edit", body: "Ref #43", editDoc: false},
-			{name: "unsafe_closes_blocked_zero_fetch", body: "Closes #43", editDoc: true, wantErr: true},
+			{name: "unsafe_closes_blocked_zero_fetch", body: "Closes #43", editDoc: true, externalState: true, wantErr: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
+				extLine := ""
+				if tc.externalState {
+					extLine = "\n    external_state: true"
+				}
 				cfg := fmt.Sprintf(`trunk: main
 merge_mode: pr
 source_roots:
@@ -1298,9 +1303,9 @@ hooks:
 modules:
   a:
     path: pkg/a
-    test_cmd: "sh -c 'echo x >> %s'"
+    test_cmd: "sh -c 'echo x >> %s'"%s
     docs: none
-`, cntFile)
+`, cntFile, extLine)
 				origin, repo := setupHookCLIOriginRepo(t, cfg, true)
 				client := newInMemForgeClient(map[string]forge.WorkItem{
 					"#43": {ID: "#43", Title: "[FINAL] Partial item", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
@@ -1352,8 +1357,33 @@ modules:
 				runGitDel(t, other, "push", "origin", "main")
 
 				if tc.wantErr {
+					// --until stopping at or before pre-finish must NOT prematurely reject on Closes; local verify still runs!
+					for i, untilStage := range []string{"code-review", "pre-finish"} {
+						uCode, uOut, uErr := runInProcCLI(reg, wtPath, "deliver", "--until", untilStage)
+						if uCode != 0 || uErr != "" {
+							t.Fatalf("deliver --until %s must not prematurely block on Closes: code=%d out=%q err=%q", untilStage, uCode, uOut, uErr)
+						}
+						_, uData := decodeHintEnvelope(t, uOut)
+						if uData["status"] != "stopped_until" {
+							t.Fatalf("deliver --until %s expected stopped_until, got %s", untilStage, uOut)
+						}
+						cntNow, _ := os.ReadFile(cntFile)
+						if got := strings.Count(string(cntNow), "x"); got != 2+i {
+							t.Fatalf("deliver --until %s expected verify count %d, got %d", untilStage, 2+i, got)
+						}
+					}
+
 					// Snapshot common parent directory (covers repo, linked worktree, shared .git, and bare origin).
 					snap := testutil.SnapshotDir(t, filepath.Dir(repo))
+					// --until fact strictly passes pre-finish -> must reject Closes before running verify!
+					code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--until", "fact")
+					testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+					testutil.AssertRepoUnchanged(t, filepath.Dir(repo), snap)
+					cntAfterFact, _ := os.ReadFile(cntFile)
+					if got := strings.Count(string(cntAfterFact), "x"); got != 3 {
+						t.Fatalf("deliver --until fact must block before verify (count=3), got %d", got)
+					}
+
 					code, out, errS = runInProcCLI(reg, wtPath, "deliver")
 					testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
 					testutil.AssertRepoUnchanged(t, filepath.Dir(repo), snap)
