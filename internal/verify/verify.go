@@ -1316,7 +1316,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		suiteErr      bool
 		covRes        coverageResult
 	}
-	runSingleStep := func(sCtx context.Context, st stepDef, junitOutPath, covOutPath string, modReq []string, repoReq map[string][]string) stepExecResult {
+	runSingleStep := func(sCtx context.Context, modName string, st stepDef, junitOutPath, covOutPath string, modReq []string, repoReq map[string][]string) stepExecResult {
 		hasReq := len(modReq) > 0 || len(repoReq) > 0
 		spec := CommandSpec{
 			Dir:      opts.Repo.Root,
@@ -1360,7 +1360,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			case len(repoReq) > 0 && collectGoJSON:
 				recordedTests = extractRepoRecordedTestsFromGoJSON(repoReq, summary, jErr, goModPath, rc.candCfg.Modules)
 			case len(repoReq) > 0 && insp.Valid:
-				recordedTests = extractRepoRecordedTestsFromParsedJUnit(repoReq, insp.Parsed, goModPath, rc.candCfg.Modules)
+				recordedTests = extractRepoRecordedTestsFromParsedJUnit(repoReq, insp.Parsed, goModPath, rc.candCfg.Modules, opts.Repo.Root)
 			case len(repoReq) > 0:
 				recordedTests = make(map[string]string)
 				for m, tests := range repoReq {
@@ -1369,9 +1369,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					}
 				}
 			case collectGoJSON:
-				recordedTests = extractRecordedTestsFromGoJSON(modReq, summary, jErr, goModPath)
+				recordedTests = extractRecordedTestsFromGoJSON(modReq, summary, jErr, goModPath, modName, rc.candCfg.Modules)
 			case insp.Valid:
-				recordedTests = extractRecordedTestsFromParsedJUnit(modReq, insp.Parsed, goModPath)
+				recordedTests = extractRecordedTestsFromParsedJUnit(modReq, insp.Parsed, goModPath, modName, rc.candCfg.Modules, opts.Repo.Root)
 			default:
 				recordedTests = make(map[string]string, len(modReq))
 				for _, t := range modReq {
@@ -1521,7 +1521,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 			oc.dispatched++
 			oc.report.Dispatched = true
-			srOut := runSingleStep(mCtx, st, junitOutPath, covOutPath, opts.RequiredTests[name], nil)
+			srOut := runSingleStep(mCtx, name, st, junitOutPath, covOutPath, opts.RequiredTests[name], nil)
 			if srOut.cancelled {
 				cancelled = true
 				break
@@ -1640,7 +1640,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				}
 				repoOutcome.dispatched++
 				repoOutcome.report.Dispatched = true
-				srOut := runSingleStep(ctx, st, repoTmp.junit, repoTmp.cov, nil, rReq)
+				srOut := runSingleStep(ctx, "", st, repoTmp.junit, repoTmp.cov, nil, rReq)
 				if srOut.cancelled {
 					repoCancel = true
 					continue
@@ -1709,7 +1709,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					if ph.name == "test" && !hasRepoTest {
 						modReq = opts.RequiredTests[name]
 					}
-					srOut := runSingleStep(mCtx, st, tp.junit, tp.cov, modReq, nil)
+					srOut := runSingleStep(mCtx, name, st, tp.junit, tp.cov, modReq, nil)
 					if srOut.cancelled {
 						return phaseRes{srOut: srOut, dispatched: 1}, false
 					}

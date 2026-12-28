@@ -907,6 +907,185 @@ func TestEvaluateDependenciesProvenanceOnlyAndProseIgnored(t *testing.T) {
 	testutil.AssertErrCode(t, ValidateStartReadiness(crossOpen, StartCheckOptions{}), ErrWorkItemBlocked)
 }
 
+func TestRegressionSpecCodecAndLegacy_177(t *testing.T) {
+	t.Parallel()
+
+	// Legacy valid lists must continue parsing cleanly.
+	for _, tc := range []struct {
+		name string
+		body string
+		want []RegressionSpec
+	}{
+		{
+			name: "comma_list",
+			body: "Regression: core:TestA, api:TestB\n",
+			want: []RegressionSpec{{Module: "api", Test: "TestB"}, {Module: "core", Test: "TestA"}},
+		},
+		{
+			name: "semicolon_list",
+			body: "Regression: core:TestA; api:TestB\n",
+			want: []RegressionSpec{{Module: "api", Test: "TestB"}, {Module: "core", Test: "TestA"}},
+		},
+		{
+			name: "backtick_list",
+			body: "- Regression: `core:TestA`, `api:TestB`\n",
+			want: []RegressionSpec{{Module: "api", Test: "TestB"}, {Module: "core", Test: "TestA"}},
+		},
+		{
+			name: "single_quoted_with_comma_and_space",
+			body: "Regression: 'app:test_x[1, 2]'\n",
+			want: []RegressionSpec{{Module: "app", Test: "test_x[1, 2]"}},
+		},
+		{
+			name: "double_quoted_escaped_quotes_and_separators",
+			body: "Regression: \"app:test_q[\\\"a\\\", 'b']\", \"api:pkg/api/api_test.go::Test With Space\"\n",
+			want: []RegressionSpec{
+				{Module: "api", Test: "pkg/api/api_test.go::Test With Space"},
+				{Module: "app", Test: `test_q["a", 'b']`},
+			},
+		},
+		{
+			name: "empty_regression_line_ignored",
+			body: "Regression:   \n",
+			want: nil,
+		},
+		{
+			name: "fenced_code_block_ignored",
+			body: "```md\nRegression: app:test_x[1, 2]\n```\nRegression: core:TestReal\n",
+			want: []RegressionSpec{{Module: "core", Test: "TestReal"}},
+		},
+		{
+			name: "simple_bracket_without_separators",
+			body: "Regression: app:tests/a/test_x.py::test_foo[bar]\n",
+			want: []RegressionSpec{{Module: "app", Test: "tests/a/test_x.py::test_foo[bar]"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseBugRegressionSpecs(tc.body, nil)
+			if err != nil {
+				t.Fatalf("ParseBugRegressionSpecs(%q) unexpected err: %v", tc.body, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("got[%d]=%+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+
+	// Ambiguous/truncated historical lines must fail with ErrWorkItemBlocked and quote the original line.
+	for _, badLine := range []string{
+		"Regression: app:test_x[1, 2]",
+		"Regression: app:test_x[1,2]",
+		"Regression: api:Test With Space",
+		`Regression: "app:broken`,
+		`Regression: app:test_q["a"]`,
+		`Regression: app:test_a[1:2, 3:4]`,
+		`Regression: app:test_a]b[`,
+		`Regression: app:tests/a/test_ip.py::test_ip[[]`,
+		`Regression: "core:TestA"trailing`,
+		`Regression: 'core:TestA'trailing`,
+	} {
+		t.Run("reject_"+badLine, func(t *testing.T) {
+			_, err := ParseBugRegressionSpecs(badLine+"\n", nil)
+			testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+			if err != nil && !strings.Contains(err.Error(), badLine) {
+				t.Fatalf("expected error to quote original line %q, got %q", badLine, err.Error())
+			}
+		})
+	}
+
+	// Reversible FormatRegressionSpec round-trip (simple stays bare; special gets double-quoted).
+	if got := FormatRegressionSpec(RegressionSpec{Module: "core", Test: "TestActiveA"}); got != "core:TestActiveA" {
+		t.Fatalf("simple spec should stay bare, got %q", got)
+	}
+	if got := FormatRegressionSpec(RegressionSpec{Module: "app", Test: "pkg/a/a_test.go::TestDup"}); got != "app:pkg/a/a_test.go::TestDup" {
+		t.Fatalf("file-qualified simple spec should stay bare, got %q", got)
+	}
+	roundTripCases := []RegressionSpec{
+		{Module: "core", Test: "TestActiveA"},
+		{Module: "app", Test: "pkg/a/a_test.go::TestDup"},
+		{Module: "app", Test: "test_x[1, 2]"},
+		{Module: "app", Test: `test_q["a", 'b']`},
+		{Module: "app", Test: "test_semi[a;b]"},
+		{Module: "api", Test: "pkg/api/api_test.go::Test With Space"},
+		{Module: "app", Test: `pkg/a/a_test.go::TestOuter/case::id`},
+		{Module: "app", Test: `test_bs\x`},
+		{Module: "app", Test: `tests/a/test_ip.py::test_ip[[]`},
+		{Module: "app", Test: `tests/a/test_ip.py::test_ip[::1, "a", 'b';c]`},
+	}
+	for _, sp := range roundTripCases {
+		encoded := FormatRegressionSpec(sp)
+		decoded, err := ParseBugRegressionSpecs("Regression: "+encoded+"\n", nil)
+		if err != nil || len(decoded) != 1 || decoded[0] != sp {
+			t.Fatalf("round-trip failed for %+v (encoded=%q): decoded=%+v err=%v", sp, encoded, decoded, err)
+		}
+		cliDecoded, err := ParseSingleRegressionSpec(encoded)
+		if err != nil || cliDecoded != sp {
+			t.Fatalf("CLI round-trip failed for %+v (encoded=%q): decoded=%+v err=%v", sp, encoded, cliDecoded, err)
+		}
+	}
+
+	// CLI --require-test accepts raw shell-unquoted specs and double-quoted escaped specs.
+	cliGot, err := ParseBugRegressionSpecs("", []string{
+		`app:test_x[1, 2]`,
+		`app:test_q["a", 'b']`,
+		`"api:pkg/api/api_test.go::Test With Space"`,
+		`"app:test_semi[a;b]"`,
+	})
+	if err != nil || len(cliGot) != 4 {
+		t.Fatalf("CLI ParseBugRegressionSpecs = (%+v, %v)", cliGot, err)
+	}
+	// Invalid quoted CLI spec fails with ErrInvalidUsage.
+	_, err = ParseSingleRegressionSpec(`"app:broken`)
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+	// ValidateBugRegression lists all unmet specs, explains unconfirmed, and quotes recovery args safely.
+	unmet := []RegressionSpec{
+		{Module: "app", Test: "pkg/a/a_test.go::TestDup"},
+		{Module: "app", Test: `test_q["a", 'b']`},
+	}
+	_, err = ValidateBugRegression(unmet, map[string]map[string]string{
+		"app": {"pkg/a/a_test.go::TestDup": "unconfirmed", `test_q["a", 'b']`: "missing"},
+	})
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	for _, want := range []string{
+		"app:pkg/a/a_test.go::TestDup (unconfirmed)",
+		FormatRegressionSpec(unmet[1]) + " (missing)",
+		"lacked file/package metadata",
+		"mdf verify --no-cache --require-test app:pkg/a/a_test.go::TestDup --require-test 'app:test_q[\"a\", '\\''b'\\'']'",
+	} {
+		if err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("ValidateBugRegression error missing %q:\n%s", want, err.Error())
+		}
+	}
+	if fixCmd := FormatFixRecoveryCommand("#88", "acme/repo"); fixCmd != "mdf fix '#88' --repo acme/repo" {
+		t.Fatalf("FormatFixRecoveryCommand = %q", fixCmd)
+	}
+
+	// Finding 6: error summary lists only unmet tests, while recovery command carries ALL required specs.
+	twoSpecs := []RegressionSpec{{Module: "app", Test: "one"}, {Module: "app", Test: "two"}}
+	_, err = ValidateBugRegression(twoSpecs, map[string]map[string]string{
+		"app": {"one": "passed"},
+	})
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err != nil {
+		if strings.Contains(err.Error(), "app:one (") {
+			t.Errorf("error summary must only list unmet test, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "app:two (not_recorded)") {
+			t.Errorf("error summary must list app:two (not_recorded), got %q", err.Error())
+		}
+		wantCmd := "mdf verify --no-cache --require-test app:one --require-test app:two"
+		if !strings.Contains(err.Error(), wantCmd) {
+			t.Errorf("recovery command must carry all specs %q, got %q", wantCmd, err.Error())
+		}
+	}
+}
+
 func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

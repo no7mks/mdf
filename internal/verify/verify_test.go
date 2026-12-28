@@ -3388,3 +3388,501 @@ func TestGitVerifyReview1ReproAndRecovery_170(t *testing.T) {
 		testutil.AssertErrCode(t, err, ErrVerifyFailed)
 	})
 }
+
+func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
+	t.Parallel()
+
+	newRepo := func(t *testing.T, cfgYAML string, withGoMod bool) (gitprobe.RepoInfo, config.EffectiveConfig, gitprobe.ProbeResult) {
+		t.Helper()
+		root := testutil.InitTempGitRepo(t)
+		runGit(t, root, "checkout", "-B", "v4")
+		writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
+		if withGoMod {
+			writeFileRel(t, root, "go.mod", "module example.org/case\n\ngo 1.23\n")
+		}
+		writeFileRel(t, root, "pkg/a/a.go", "package a\n")
+		writeFileRel(t, root, "pkg/b/b.go", "package b\n")
+		writeFileRel(t, root, "tests/a/test_dup.py", "def test_x(): pass\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "chore: base")
+		runGit(t, root, "checkout", "-b", "feat/177")
+		writeFileRel(t, root, "pkg/a/a.go", "package a\n// 1\n")
+		writeFileRel(t, root, "tests/a/test_dup.py", "def test_x(): pass\n# 1\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "fix: 177")
+		return probeAndOpts(t, root)
+	}
+
+	t.Run("go_file_qualifier_json_and_junit", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - pkg/a\n      - pkg/b\n    test_cmd: \"go test ./pkg/...\"\n", true)
+		// Only pkg/b TestDup passes in go test -json -> pkg/a/a_test.go::TestDup must be missing.
+		onlyB := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			RequiredTests: map[string][]string{"app": {"pkg/a/a_test.go::TestDup"}}, Runner: onlyB,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("only pkg/b passed must report pkg/a/a_test.go::TestDup missing, got %+v", rep.UnmetRequiredTests)
+		}
+		// Now pkg/a TestDup passes in go test -json -> must pass.
+		bothPass := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout: []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n" +
+					`{"Action":"pass","Package":"example.org/case/pkg/a","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		if repOK, rErr := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			RequiredTests: map[string][]string{"app": {"pkg/a/a_test.go::TestDup"}}, Runner: bothPass,
+		}); rErr != nil || !repOK.OK {
+			t.Fatalf("pkg/a/a_test.go::TestDup should pass when pkg/a passes: rep=%+v err=%v", repOK, rErr)
+		}
+
+		// Go JUnit XML without file attr but with package/classname metadata.
+		repoJ, effJ, probeJ := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - pkg/a\n      - pkg/b\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string, req string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
+			})
+		}
+		repJ, errJ := runXML(`<testsuite package="example.org/case/pkg/b" name="example.org/case/pkg/b"><testcase classname="example.org/case/pkg/b" name="TestDup"/></testsuite>`, "pkg/a/a_test.go::TestDup")
+		testutil.AssertErrCode(t, errJ, ErrVerifyFailed)
+		if len(repJ.UnmetRequiredTests) != 1 || repJ.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("JUnit wrong go pkg must be missing, got %+v", repJ.UnmetRequiredTests)
+		}
+		repBare, errBare := runXML(`<testsuite name="app"><testcase name="TestDup"/></testsuite>`, "pkg/a/a_test.go::TestDup")
+		testutil.AssertErrCode(t, errBare, ErrVerifyFailed)
+		if len(repBare.UnmetRequiredTests) != 1 || repBare.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("JUnit bare Go testcase must be unconfirmed, got %+v", repBare.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite package="example.org/case/pkg/a" name="example.org/case/pkg/a"><testcase classname="example.org/case/pkg/a" name="TestDup"/></testsuite>`, "pkg/a/a_test.go::TestDup"); rErr != nil || !repOK.OK {
+			t.Fatalf("JUnit matching go pkg must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		// Without go.mod, go test -json cannot map .go file to import path -> bare name yields unconfirmed.
+		repoNoMod, effNoMod, probeNoMod := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - pkg/a\n      - pkg/b\n    test_cmd: \"go test ./pkg/...\"\n", false)
+		repNoMod, errNoMod := Run(context.Background(), Options{
+			Repo: repoNoMod, EffectiveConfig: effNoMod, Probe: probeNoMod, NoCache: true,
+			RequiredTests: map[string][]string{"app": {"pkg/a/a_test.go::TestDup"}}, Runner: onlyB,
+		})
+		testutil.AssertErrCode(t, errNoMod, ErrVerifyFailed)
+		if len(repNoMod.UnmetRequiredTests) != 1 || repNoMod.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("go.mod absent must report unconfirmed when bare name seen, got %+v", repNoMod.UnmetRequiredTests)
+		}
+	})
+
+	t.Run("non_go_file_qualifier_suite_file_and_unconfirmed_bare", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: tests\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string, req string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
+			})
+		}
+
+		// Wrong file tests/b/test_dup.py passed -> missing.
+		rep, err := runXML(`<testsuite name="pytest" file="tests/b/test_dup.py"><testcase name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::test_x[1, 2]")
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("wrong suite file must be missing, got %+v", rep.UnmetRequiredTests)
+		}
+
+		// Bare testcase with no file/package/classname metadata -> unconfirmed (never pass on bare name).
+		rep, err = runXML(`<testsuite name="app"><testcase name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::test_x[1, 2]")
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("bare testcase without metadata must be unconfirmed, got %+v", rep.UnmetRequiredTests)
+		}
+
+		// Matching suite file (inherited by testcase) -> passed.
+		if repOK, rErr := runXML(`<testsuite name="pytest" file="tests/a/test_dup.py"><testcase name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::test_x[1, 2]"); rErr != nil || !repOK.OK {
+			t.Fatalf("matching suite file must pass: rep=%+v err=%v", repOK, rErr)
+		}
+
+		// Matching pytest dotted classname (without file attr) -> passed.
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_dup" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::test_x[1, 2]"); rErr != nil || !repOK.OK {
+			t.Fatalf("matching pytest dotted classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+
+		// Pytest class + method target: wrong class blocked, matching class passed.
+		_, errCls := runXML(`<testsuite name="pytest"><testcase classname="tests.b.test_dup.TestCls" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::TestCls::test_x[1, 2]")
+		testutil.AssertErrCode(t, errCls, ErrVerifyFailed)
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_dup.TestCls" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::TestCls::test_x[1, 2]"); rErr != nil || !repOK.OK {
+			t.Fatalf("matching pytest class dotted classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+
+		// Review-1 Finding 1: no generalized "::" stripping inside brackets, no classname=="" bypass, no language suffix enum.
+		repJSNoCls, errJSNoCls := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" name="child"/></testsuite>`, "tests/a/demo.test.js::parent::child")
+		testutil.AssertErrCode(t, errJSNoCls, ErrVerifyFailed)
+		if len(repJSNoCls.UnmetRequiredTests) != 1 || repJSNoCls.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("JS short child without classname must be unconfirmed, got %+v", repJSNoCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" name="parent::child"/></testsuite>`, "tests/a/demo.test.js::parent::child"); rErr != nil || !repOK.OK {
+			t.Fatalf("JS exact parent::child must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" classname="parent" name="child"/></testsuite>`, "tests/a/demo.test.js::parent::child"); rErr != nil || !repOK.OK {
+			t.Fatalf("JS matching classname+method must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		repPyNoCls, errPyNoCls := runXML(`<testsuite name="pytest"><testcase file="tests/a/test_ip.py" name="test_ip"/></testsuite>`, "tests/a/test_ip.py::TestOne::test_ip")
+		testutil.AssertErrCode(t, errPyNoCls, ErrVerifyFailed)
+		if len(repPyNoCls.UnmetRequiredTests) != 1 || repPyNoCls.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("pytest method without classname must be unconfirmed, got %+v", repPyNoCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_ip" name="test_ip[::1]"/></testsuite>`, "tests/a/test_ip.py::test_ip[::1]"); rErr != nil || !repOK.OK {
+			t.Fatalf("literal :: inside brackets must match dotted classname: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_ip" name="test_ip[::1, &quot;a&quot;, 'b';c]"/></testsuite>`, `tests/a/test_ip.py::test_ip[::1, "a", 'b';c]`); rErr != nil || !repOK.OK {
+			t.Fatalf("literal :: with quotes/comma inside brackets must match dotted classname: rep=%+v err=%v", repOK, rErr)
+		}
+		repSwWrong, errSwWrong := runXML(`<testsuite name="xctest"><testcase file="tests/b/IPTests.swift" name="testIP"/></testsuite>`, "tests/a/IPTests.swift::testIP")
+		testutil.AssertErrCode(t, errSwWrong, ErrVerifyFailed)
+		if len(repSwWrong.UnmetRequiredTests) != 1 || repSwWrong.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("swift wrong file must be missing, got %+v", repSwWrong.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="xctest"><testcase file="tests/a/IPTests.swift" name="testIP"/></testsuite>`, "tests/a/IPTests.swift::testIP"); rErr != nil || !repOK.OK {
+			t.Fatalf("swift exact file+name must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	t.Run("parameterized_short_name_no_spoof", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: tests\n    test_cmd: \"sh -c true\"\n", true)
+		xmlShort := `<testsuite name="pytest"><testcase classname="tests.a.test_dup" name="test_x[1"/></testsuite>`
+		xmlFull := `<testsuite name="pytest"><testcase classname="tests.a.test_dup" name="test_x[1, 2]"/></testsuite>`
+		run := func(xml string, req string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
+			})
+		}
+		_, errShort := run(xmlShort, "test_x[1, 2]")
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+		if rep, err := run(xmlFull, "test_x[1, 2]"); err != nil || !rep.OK {
+			t.Fatalf("exact full name must pass: rep=%+v err=%v", rep, err)
+		}
+	})
+
+	// Review-1 Finding 2: directory-qualified testsuite.file must not be shadowed by bare testcase.file or short classname.
+	t.Run("suite_file_precedence_and_short_classname_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - a\n      - pkg/a\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {"a/same_test.go::TestDup"}}, Runner: runner,
+			})
+		}
+		repWrong, errWrong := runXML(`<testsuite file="pkg/a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errWrong, ErrVerifyFailed)
+		if len(repWrong.UnmetRequiredTests) != 1 || repWrong.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("pkg/a suite file must beat bare file & short classname and report missing, got %+v", repWrong.UnmetRequiredTests)
+		}
+		repShort, errShort := runXML(`<testsuite name="app"><testcase classname="a" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+		if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("ambiguous short classname alone must be unconfirmed, got %+v", repShort.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite file="a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("matching suite file must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite package="a" name="a"><testcase classname="a" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("explicit package='a' must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		// Review-2 Finding 3: conflicting full suite name must beat short package="a".
+		repConflictPkg, errConflictPkg := runXML(`<testsuite package="a" name="example.org/case/pkg/a"><testcase classname="a" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errConflictPkg, ErrVerifyFailed)
+		if len(repConflictPkg.UnmetRequiredTests) != 1 || repConflictPkg.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("conflicting full suite name must beat short package='a' and report missing, got %+v", repConflictPkg.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite package="a" name="example.org/case/a"><testcase classname="a" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("matching full suite name must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// Review-2 Finding 2: dotted classname must stay exact and never be mistaken for a file path.
+	t.Run("dotted_classname_exact_no_file_confusion_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: tests\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {"tests.refunds.TestCard::test_refund"}}, Runner: runner,
+			})
+		}
+		repShort, errShort := runXML(`<testsuite name="pytest"><testcase classname="tests.refunds" name="test_refund"/></testsuite>`)
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+		if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("short dotted classname must be missing, got %+v", repShort.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.refunds.TestCard" name="test_refund"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("exact dotted classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// Review-3 Findings 2 & 3: confirmed Go FQN/dot package targets must reject bare short classname as unconfirmed;
+	// root-level files with repo or runner file evidence must match exact file/class/method.
+	t.Run("go_fqn_no_short_classname_and_root_file_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - a\n      - pkg/a\n      - test_ip.py\n    test_cmd: \"sh -c true\"\n", true)
+		writeFileRel(t, repo.Root, "test_ip.py", "def test_root(): pass\n")
+		runXML := func(xml string, req string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
+			})
+		}
+
+		for _, req := range []string{"example.org/case/a::TestDup", "example.org/case/a.TestDup"} {
+			repShort, errShort := runXML(`<testsuite name="app"><testcase classname="a" name="TestDup"/></testsuite>`, req)
+			testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+			if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "unconfirmed" {
+				t.Fatalf("%s with bare short classname must be unconfirmed, got %+v", req, repShort.UnmetRequiredTests)
+			}
+			if repOK, rErr := runXML(`<testsuite name="app"><testcase classname="example.org/case/a" name="TestDup"/></testsuite>`, req); rErr != nil || !repOK.OK {
+				t.Fatalf("%s with full classname must pass: rep=%+v err=%v", req, repOK, rErr)
+			}
+			if repOK, rErr := runXML(`<testsuite package="a" name="a"><testcase classname="a" name="TestDup"/></testsuite>`, req); rErr != nil || !repOK.OK {
+				t.Fatalf("%s with explicit package='a' must pass: rep=%+v err=%v", req, repOK, rErr)
+			}
+		}
+
+		// Root-level file class + method and root function.
+		repBadCls, errBadCls := runXML(`<testsuite name="pytest"><testcase file="test_ip.py" classname="test_ip.TestOther" name="test_v6"/></testsuite>`, "test_ip.py::TestIP::test_v6")
+		testutil.AssertErrCode(t, errBadCls, ErrVerifyFailed)
+		if len(repBadCls.UnmetRequiredTests) != 1 || repBadCls.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("root file wrong class must be missing, got %+v", repBadCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase file="test_ip.py" classname="test_ip.TestIP" name="test_v6"/></testsuite>`, "test_ip.py::TestIP::test_v6"); rErr != nil || !repOK.OK {
+			t.Fatalf("root file exact class+method must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		repBadRoot, errBadRoot := runXML(`<testsuite name="pytest"><testcase classname="other.test_ip" name="test_root"/></testsuite>`, "test_ip.py::test_root")
+		testutil.AssertErrCode(t, errBadRoot, ErrVerifyFailed)
+		if len(repBadRoot.UnmetRequiredTests) != 1 || repBadRoot.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("root file wrong func classname must be missing, got %+v", repBadRoot.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="test_ip" name="test_root"/></testsuite>`, "test_ip.py::test_root"); rErr != nil || !repOK.OK {
+			t.Fatalf("root file exact func classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// Review-1 Finding 3 & Review-2 Finding 4: cross-module file-qualified test (Go JSON and JUnit literal node ID)
+	// must not let module a claim module b's file.
+	t.Run("cross_module_file_ownership_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"go test ./pkg/...\"\n  b:\n    path: pkg/b\n    test_cmd: \"go test ./pkg/b\"\n", true)
+		onlyB := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		repCross, errCross := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			Modules:       []string{"a"},
+			RequiredTests: map[string][]string{"a": {"pkg/b/same_test.go::TestDup"}},
+			Runner:        onlyB,
+		})
+		testutil.AssertErrCode(t, errCross, ErrVerifyFailed)
+		if len(repCross.UnmetRequiredTests) != 1 || repCross.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("module a must not claim module b file, got %+v", repCross.UnmetRequiredTests)
+		}
+		if repB, errB := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			Modules:       []string{"b"},
+			RequiredTests: map[string][]string{"b": {"pkg/b/same_test.go::TestDup"}},
+			Runner:        onlyB,
+		}); errB != nil || !repB.OK {
+			t.Fatalf("module b must pass its own file: rep=%+v err=%v", repB, errB)
+		}
+
+		// Review-2 Finding 4: JUnit literal full node ID for module b's file must NOT bypass ownership check under module a.
+		repoJ, effJ, probeJ := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"sh -c true\"\n  b:\n    path: pkg/b\n    test_cmd: \"sh -c true\"\n", true)
+		junitRunner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(`<testsuite name="pytest"><testcase file="pkg/b/test_api.py" name="pkg/b/test_api.py::test_dup"/></testsuite>`), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		repCrossJ, errCrossJ := Run(context.Background(), Options{
+			Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+			Modules:       []string{"a"},
+			RequiredTests: map[string][]string{"a": {"pkg/b/test_api.py::test_dup"}},
+			Runner:        junitRunner,
+		})
+		testutil.AssertErrCode(t, errCrossJ, ErrVerifyFailed)
+		if len(repCrossJ.UnmetRequiredTests) != 1 || repCrossJ.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("module a must not claim module b JUnit node ID, got %+v", repCrossJ.UnmetRequiredTests)
+		}
+		if repBJ, errBJ := Run(context.Background(), Options{
+			Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+			Modules:       []string{"b"},
+			RequiredTests: map[string][]string{"b": {"pkg/b/test_api.py::test_dup"}},
+			Runner:        junitRunner,
+		}); errBJ != nil || !repBJ.OK {
+			t.Fatalf("module b must pass its own JUnit node ID: rep=%+v err=%v", repBJ, errBJ)
+		}
+	})
+
+	// Integration with #171: two-module repo-level override (verify.test_cmd) for both Go JSON and JUnit XML.
+	t.Run("repo_override_two_modules_gojson_and_junit_177", func(t *testing.T) {
+		t.Parallel()
+		// 1) Go JSON whole-repo override: only pkg/b passes TestDup -> a:pkg/b/same_test.go::TestDup and a:pkg/a/same_test.go::TestDup
+		//    must both fail as missing; b:pkg/b/same_test.go::TestDup passes; after pkg/a also passes, a passes!
+		cfgGo := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"go test ./pkg/...\"\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n"
+		repoG, effG, probeG := newRepo(t, cfgGo, true)
+		onlyBJSON := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		bothJSON := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout: []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n" +
+					`{"Action":"pass","Package":"example.org/case/pkg/a","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		for _, req := range []map[string][]string{
+			{"a": {"pkg/b/same_test.go::TestDup"}},
+			{"a": {"pkg/a/same_test.go::TestDup"}},
+		} {
+			rep, err := Run(context.Background(), Options{
+				Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+				RequiredTests: req, Runner: onlyBJSON,
+			})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+				t.Fatalf("repo-override Go JSON %+v must fail missing when only b passes, got %+v", req, rep.UnmetRequiredTests)
+			}
+		}
+		if repOK, errOK := Run(context.Background(), Options{
+			Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+			RequiredTests: map[string][]string{"b": {"pkg/b/same_test.go::TestDup"}}, Runner: onlyBJSON,
+		}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override Go JSON b must pass: rep=%+v err=%v", repOK, errOK)
+		}
+		if repOK, errOK := Run(context.Background(), Options{
+			Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+			RequiredTests: map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}}, Runner: bothJSON,
+		}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override Go JSON a must pass once pkg/a runs: rep=%+v err=%v", repOK, errOK)
+		}
+
+		// 2) JUnit whole-repo override: only pkg/b passes (both suite.file + bare testcase.file, and literal node ID).
+		cfgJ := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"sh -c true\"\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n"
+		repoJ, effJ, probeJ := newRepo(t, cfgJ, true)
+		runJ := func(xml string, req map[string][]string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+				RequiredTests: req, Runner: runner,
+			})
+		}
+		xmlOnlyB := `<testsuite file="pkg/b/same_test.go"><testcase classname="b" file="same_test.go" name="TestDup"/></testsuite>`
+		repJB, errJB := runJ(xmlOnlyB, map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}})
+		testutil.AssertErrCode(t, errJB, ErrVerifyFailed)
+		if len(repJB.UnmetRequiredTests) != 1 || repJB.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("repo-override JUnit only B must reject A as missing, got %+v", repJB.UnmetRequiredTests)
+		}
+		xmlNodeB := `<testsuite name="pytest"><testcase file="pkg/b/test_api.py" name="pkg/b/test_api.py::test_dup"/></testsuite>`
+		repJNode, errJNode := runJ(xmlNodeB, map[string][]string{"a": {"pkg/b/test_api.py::test_dup"}})
+		testutil.AssertErrCode(t, errJNode, ErrVerifyFailed)
+		if len(repJNode.UnmetRequiredTests) != 1 || repJNode.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("repo-override JUnit B literal node ID must reject A as missing, got %+v", repJNode.UnmetRequiredTests)
+		}
+		if repOK, errOK := runJ(xmlNodeB, map[string][]string{"b": {"pkg/b/test_api.py::test_dup"}}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override JUnit B literal node ID must pass for B: rep=%+v err=%v", repOK, errOK)
+		}
+		xmlBoth := `<testsuites><testsuite file="pkg/b/same_test.go"><testcase classname="b" file="same_test.go" name="TestDup"/></testsuite><testsuite file="pkg/a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite></testsuites>`
+		if repOK, errOK := runJ(xmlBoth, map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}, "b": {"pkg/b/same_test.go::TestDup"}}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override JUnit both must pass: rep=%+v err=%v", repOK, errOK)
+		}
+
+		// Review-4 upstream owner fix: A=a, B=pkg/a, suite package+name=example.org/case/pkg/a, testcase classname="a" (no file).
+		// Strong suite package must determine owner=b (never let short classname="a" credit a:TestDup or reject b's valid FQN/file).
+		cfgAB := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"sh -c true\"\nmodules:\n  a:\n    path: a\n  b:\n    path: pkg/a\n"
+		repoAB, effAB, probeAB := newRepo(t, cfgAB, true)
+		runAB := func(xml string, req map[string][]string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repoAB, EffectiveConfig: effAB, Probe: probeAB, NoCache: true,
+				RequiredTests: req, Runner: runner,
+			})
+		}
+		xmlShortCls := `<testsuite package="example.org/case/pkg/a" name="example.org/case/pkg/a"><testcase classname="a" name="TestDup"/></testsuite>`
+		for _, badReq := range []map[string][]string{
+			{"a": {"TestDup"}},
+			{"a": {"example.org/case/a::TestDup"}},
+		} {
+			rep, err := runAB(xmlShortCls, badReq)
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+				t.Fatalf("strong suite pkg/a must reject %+v as missing, got %+v", badReq, rep.UnmetRequiredTests)
+			}
+		}
+		for _, okReq := range []map[string][]string{
+			{"b": {"example.org/case/pkg/a::TestDup"}},
+			{"b": {"pkg/a/same_test.go::TestDup"}},
+		} {
+			if repOK, errOK := runAB(xmlShortCls, okReq); errOK != nil || !repOK.OK {
+				t.Fatalf("strong suite pkg/a must credit %+v: rep=%+v err=%v", okReq, repOK, errOK)
+			}
+		}
+	})
+}

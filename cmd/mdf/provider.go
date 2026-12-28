@@ -496,6 +496,7 @@ type preWriteWorkItemInput struct {
 	Eff              config.EffectiveConfig
 	Probe            gitprobe.ProbeResult
 	Slug             string
+	RepoSlug         string
 	GitRunner        gitprobe.GitRunner
 	Client           forge.WorkItemClient
 	CLIPartial       bool
@@ -516,6 +517,35 @@ type preWriteWorkItemResult struct {
 
 var fixBranchIssueRe = regexp.MustCompile(`^fix/([1-9][0-9]*|(?:jot|prp|bug)-[a-z0-9]{2,16})(?:-|$)`)
 
+// recoverUniqueWorkItemRef identifies a unique associated work item ref from
+// existing metadata, a fix/<id> branch name, or the HEAD commit message.
+// When multiple candidates are found, ref is empty and all candidates are returned.
+func recoverUniqueWorkItemRef(gitRunner gitprobe.GitRunner, repoRoot, branch, headOID, existingRef string, client forge.WorkItemClient) (string, []string) {
+	if r := strings.TrimSpace(existingRef); r != "" {
+		if norm, err := workitem.NormalizeRef(r); err == nil {
+			return norm, []string{norm}
+		}
+		return r, []string{r}
+	}
+	if m := fixBranchIssueRe.FindStringSubmatch(strings.ToLower(branch)); len(m) == 2 {
+		ref := "#" + m[1]
+		if strings.ContainsRune(m[1], '-') {
+			ref = strings.ToUpper(m[1])
+		}
+		return ref, []string{ref}
+	}
+	if headOID != "" && gitRunner != nil && client != nil {
+		if logRes, gErr := gitRunner.Run(repoRoot, nil, "--no-optional-locks", "log", "-1", "--format=%B", headOID); gErr == nil && logRes.ExitCode == 0 {
+			uID, unique, cands := workitem.RecoverUniqueItemRef(client, string(logRes.Stdout))
+			if unique {
+				return uID, cands
+			}
+			return "", cands
+		}
+	}
+	return "", nil
+}
+
 func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (preWriteWorkItemResult, error) {
 	binding, hasBinding, err := workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
 	if err != nil {
@@ -531,36 +561,40 @@ func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (pr
 	partial := binding.Partial || in.CLIPartial
 	specs := workitem.MergeRegressionSpecs(binding.RegressionSpecs, in.CLIRequireTests)
 
-	// If <slug>.json was deleted, recover remote Bug Regression specs when a unique ref is present.
+	// If <slug>.json was deleted and a unique associated work item is identified with Forge access,
+	// fail closed unless the remote work item is read completely and its Bug Regression specs parse cleanly.
 	if !hasBinding && in.Client != nil {
-		recID := itemID
-		if recID == "" {
-			if m := fixBranchIssueRe.FindStringSubmatch(in.Probe.Branch); len(m) == 2 {
-				if strings.ContainsRune(m[1], '-') {
-					recID = strings.ToUpper(m[1])
-				} else {
-					recID = "#" + m[1]
-				}
-			}
-		}
-		if recID == "" && in.Probe.HeadOID != "" && in.GitRunner != nil {
-			if logRes, gErr := in.GitRunner.Run(in.Repo.Root, nil, "--no-optional-locks", "log", "-1", "--format=%B", in.Probe.HeadOID); gErr == nil && logRes.ExitCode == 0 {
-				if uID, unique, _ := workitem.RecoverUniqueItemRef(in.Client, string(logRes.Stdout)); unique {
-					recID = uID
-				}
-			}
-		}
+		recID, _ := recoverUniqueWorkItemRef(in.GitRunner, in.Repo.Root, in.Probe.Branch, in.Probe.HeadOID, itemID, in.Client)
 		if recID != "" {
 			itemID = recID
-			if item, gErr := in.Client.GetWorkItem(ctx, recID); gErr == nil {
-				if kind == "" {
+			fixCmd := workitem.FormatFixRecoveryCommand(recID, in.RepoSlug)
+			item, gErr := in.Client.GetWorkItem(ctx, recID)
+			if gErr != nil {
+				return preWriteWorkItemResult{}, errcode.Wrap(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+					"cannot verify work item %s after missing local delivery binding (remote read failed; work item kind and Bug regression obligations unknown); restore Forge access and retry or run '%s'",
+					recID, fixCmd,
+				), gErr)
+			}
+			if item.SyncState != forge.SyncSynced {
+				return preWriteWorkItemResult{}, errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+					"cannot verify work item %s after missing local delivery binding (sync_state=%s; work item kind and Bug regression obligations incomplete); retry once sync completes or run '%s'",
+					recID, item.SyncState, fixCmd,
+				))
+			}
+			isBug := item.Kind == forge.KindBug || workitem.ParseTitle(item.Title).PrefixKind == workitem.PrefixBug
+			if kind == "" {
+				if isBug {
+					kind = forge.KindBug
+				} else {
 					kind = item.Kind
 				}
-				if item.Kind == forge.KindBug {
-					if parsedSpecs, pErr := workitem.ParseBugRegressionSpecs(item.Body, nil); pErr == nil {
-						specs = workitem.MergeRegressionSpecs(specs, parsedSpecs)
-					}
+			}
+			if isBug {
+				parsedSpecs, pErr := workitem.ParseBugRegressionSpecs(item.Body, nil)
+				if pErr != nil {
+					return preWriteWorkItemResult{}, pErr
 				}
+				specs = workitem.MergeRegressionSpecs(specs, parsedSpecs)
 			}
 		}
 	}

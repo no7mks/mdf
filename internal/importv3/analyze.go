@@ -1499,7 +1499,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 		if oid == "" {
 			continue
 		}
-		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
+		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
 		if err != nil {
 			return nil, err
 		}
@@ -1534,7 +1534,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 }
 
 func overlayWorkingTreeV3Files(repoRoot string, tree gitprobe.TreeView, dst map[string][]byte) {
-	for _, pref := range []string{"docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
+	for _, pref := range []string{"go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
 		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
 			if !factindex.IsRegularMode(e.Mode) {
 				return
@@ -2053,6 +2053,66 @@ func parseMdfTestLinks(body string) []mdfTestLink {
 	return links
 }
 
+func normalizeTestFilePath(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean(strings.TrimPrefix(s, "./"))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}
+
+func readGoModulePathFromMaps(maps ...map[string][]byte) string {
+	for _, m := range maps {
+		data, ok := m["go.mod"]
+		if !ok {
+			continue
+		}
+		for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			line := strings.TrimSpace(raw)
+			if idx := strings.Index(line, "//"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			if strings.HasPrefix(line, "module ") {
+				mod := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`)
+				if mod != "" {
+					return mod
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func qualifyTestID(normFile, tid, goModPath string) string {
+	if normFile == "" {
+		return tid
+	}
+	if tid == normFile || strings.HasPrefix(tid, normFile+"::") {
+		return tid
+	}
+	if strings.HasSuffix(strings.ToLower(normFile), ".go") {
+		dir := strings.Trim(path.Dir(normFile), "/")
+		if dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") && len(tid) > len(dir)+2 {
+			return normFile + "::" + tid[len(dir)+2:]
+		}
+		if goModPath != "" {
+			pkgImport := goModPath
+			if dir != "" && dir != "." {
+				pkgImport = goModPath + "/" + dir
+			}
+			if (strings.HasPrefix(tid, pkgImport+"::") && len(tid) > len(pkgImport)+2) ||
+				(strings.HasPrefix(tid, pkgImport+".") && len(tid) > len(pkgImport)+1) {
+				return tid
+			}
+		}
+	}
+	return normFile + "::" + tid
+}
+
 func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *v3Analysis) {
 	paths := collectUnionPaths("docs/bugs/", trunkFiles, developFiles, planningFiles)
 	for _, p := range paths {
@@ -2085,9 +2145,13 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 			}
 		}
 
+		goModPath := readGoModulePathFromMaps(trunkFiles, developFiles, planningFiles)
+		if inFlight {
+			goModPath = readGoModulePathFromMaps(developFiles, trunkFiles, planningFiles)
+		}
+
 		links := parseMdfTestLinks(cur.body)
-		var cleanSpecs []workitem.RegressionSpec
-		var rawWithSep []string
+		var specs []workitem.RegressionSpec
 		var removed []RemovedBugTest
 
 		for _, lnk := range links {
@@ -2102,12 +2166,10 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 				if mod == "" || tid == "" {
 					continue
 				}
-				if strings.ContainsAny(tid, " \t,;") {
-					rawSpec := mod + ":" + tid
-					rawWithSep = append(rawWithSep, rawSpec)
-					a.Warnings = append(a.Warnings, fmt.Sprintf("bug %s test_id %q contains whitespace/separator characters; pass --require-test %q explicitly in mdf verify/fix", cur.id, tid, rawSpec))
-				} else if sp, err := workitem.ParseSingleRegressionSpec(mod + ":" + tid); err == nil {
-					cleanSpecs = append(cleanSpecs, sp)
+				qualified := qualifyTestID(normalizeTestFilePath(lnk.File), tid, goModPath)
+				sp := workitem.RegressionSpec{Module: mod, Test: qualified}
+				if _, err := workitem.ParseSingleRegressionSpec(workitem.FormatRegressionSpec(sp)); err == nil {
+					specs = append(specs, sp)
 				}
 			case "removed":
 				rbt := RemovedBugTest{
@@ -2123,12 +2185,11 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 			}
 		}
 
-		merged := workitem.MergeRegressionSpecs(cleanSpecs)
-		regLines := make([]string, 0, len(merged)+len(rawWithSep))
+		merged := workitem.MergeRegressionSpecs(specs)
+		regLines := make([]string, 0, len(merged))
 		for _, sp := range merged {
-			regLines = append(regLines, sp.Module+":"+sp.Test)
+			regLines = append(regLines, workitem.FormatRegressionSpec(sp))
 		}
-		regLines = append(regLines, rawWithSep...)
 
 		a.ActiveItems = append(a.ActiveItems, activeSourceItem{
 			SourceKind: "bug",
