@@ -1409,3 +1409,101 @@ func TestSubmitWatchFailurePreservesPRContextAndRetry(t *testing.T) {
 		t.Fatalf("must not emit PR number for invalid pull number: %v", err)
 	}
 }
+
+func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
+	repo, bare := initTempRepoWithBareRemote(t)
+	runGitPR(t, repo, "checkout", "-b", "feat/partial-old-pr")
+	writeFilePR(t, repo, "p.go", "package p\nvar P = 1\n")
+	runGitPR(t, repo, "add", ".")
+	runGitPR(t, repo, "commit", "-m", "feat: part 2")
+	h1 := runGitPR(t, repo, "rev-parse", "HEAD")
+
+	existing := forge.PullRequest{
+		Number:   10,
+		State:    "open",
+		SameRepo: true,
+		HeadRef:  "feat/partial-old-pr",
+		BaseRef:  "v4",
+		HeadSHA:  h1,
+		Title:    "feat: part 1",
+		Body:     "Closes #42",
+	}
+	updateCalls, mergeCalls := 0, 0
+	cli := &fakeClient{
+		resolveFn: func(string, int) (forge.PullRequest, error) {
+			return existing, nil
+		},
+		updateFn: func(int, forge.UpdatePRInput) (forge.PullRequest, error) {
+			updateCalls++
+			return existing, nil
+		},
+		mergeFn: func(int, forge.MergePROptions) (forge.MergePRResult, error) {
+			mergeCalls++
+			return forge.MergePRResult{Merged: true, SHA: h1}, nil
+		},
+	}
+	validateExisting := func(prNum int, title, body string) error {
+		if strings.Contains(title, "Closes #42") || strings.Contains(body, "Closes #42") {
+			return errcode.New(errcode.Code("ERR_WORKITEM_BLOCKED"), "existing PR still closes #42")
+		}
+		return nil
+	}
+
+	// Submit with new safe body "Ref #42" while existing PR #10 still has "Closes #42":
+	// MUST block before git push and before UpdatePR!
+	_, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir:            repo,
+		Branch:             "feat/partial-old-pr",
+		Base:               "v4",
+		LocalHeadOID:       h1,
+		Title:              "feat: part 2",
+		ExplicitTitle:      true,
+		Body:               "Ref #42",
+		ExplicitBody:       true,
+		NoWatch:            true,
+		ValidateExistingPR: validateExisting,
+		Clock:              newFakeClock(),
+	})
+	testutil.AssertErrCode(t, err, errcode.Code("ERR_WORKITEM_BLOCKED"))
+	if updateCalls != 0 {
+		t.Fatalf("expected 0 UpdatePR calls, got %d", updateCalls)
+	}
+	if chk := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/feat/partial-old-pr").Run(); chk == nil {
+		t.Fatalf("expected branch NOT pushed to bare origin when existing PR body closes #42")
+	}
+
+	// Merge with existing PR #10 still closing #42: MUST block before MergePR!
+	_, err = pr.Merge(context.Background(), pr.MergeOptions{
+		WorkDir:            repo,
+		MergeMode:          "pr",
+		Branch:             "feat/partial-old-pr",
+		TargetRef:          "v4",
+		LocalHeadOID:       h1,
+		PRNumber:           10,
+		ValidateExistingPR: validateExisting,
+		Client:             cli,
+	})
+	testutil.AssertErrCode(t, err, errcode.Code("ERR_WORKITEM_BLOCKED"))
+	if mergeCalls != 0 {
+		t.Fatalf("expected 0 MergePR calls, got %d", mergeCalls)
+	}
+
+	// Paired recovery: existing PR body updated to "Ref #42" -> Submit pushes & updates cleanly.
+	existing.Body = "Ref #42"
+	res, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
+		WorkDir:            repo,
+		Branch:             "feat/partial-old-pr",
+		Base:               "v4",
+		LocalHeadOID:       h1,
+		Title:              "feat: part 2",
+		ExplicitTitle:      true,
+		Body:               "Ref #42",
+		ExplicitBody:       true,
+		NoWatch:            true,
+		ValidateExistingPR: validateExisting,
+		Clock:              newFakeClock(),
+	})
+	if err != nil || !res.Pushed || res.Action != "updated" || updateCalls != 1 {
+		t.Fatalf("paired recovery Submit failed: res=%+v err=%v updateCalls=%d", res, err, updateCalls)
+	}
+}

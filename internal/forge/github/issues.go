@@ -16,10 +16,11 @@ import (
 )
 
 var _ forge.WorkItemClient = (*Client)(nil)
+var _ forge.AutoCloseFinder = (*Client)(nil)
 
 var (
-	ghIssueRefRe   = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)`)
-	ghAutoCloseRe  = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)`)
+	ghIssueRefRe  = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#([1-9][0-9]*)`)
+	ghAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)|#([1-9][0-9]*)|https?://([^/\s?#]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]*))`)
 	ghGraphQLBatch = 50
 )
 
@@ -1236,32 +1237,69 @@ func isDigitByte(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
-// HasAutoCloseKeyword reports whether text contains a GitHub auto-closing keyword targeting itemID.
-func (c *Client) HasAutoCloseKeyword(text string, itemID string) bool {
-	targetNum, err := parseGitHubIssueNumber(itemID)
-	if err != nil {
-		return false
+// FindAutoCloseKeywords returns deduplicated same-repository GitHub auto-closing directives
+// found in text in order of first appearance (supports #N, owner/repo#N, and full issue URLs).
+func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
+	if text == "" {
+		return nil
 	}
-	targetStr := strconv.Itoa(targetNum)
 	repoSlug := c.Repo.Slug()
+	wantHost := c.Repo.Host
+	if wantHost == "" {
+		wantHost = "github.com"
+	}
+	seen := make(map[string]struct{})
+	var out []forge.AutoCloseMatch
 	for _, idx := range ghAutoCloseRe.FindAllStringSubmatchIndex(text, -1) {
-		if len(idx) < 6 {
+		if len(idx) < 14 {
 			continue
 		}
 		if idx[1] < len(text) && isDigitByte(text[idx[1]]) {
 			continue
 		}
-		numStr := text[idx[4]:idx[5]]
-		if numStr != targetStr {
-			continue
-		}
-		if idx[2] >= 0 && idx[3] >= 0 {
-			slug := text[idx[2]:idx[3]]
-			if repoSlug != "/" && !strings.EqualFold(slug, repoSlug) {
+		var slug, numStr string
+		switch {
+		case idx[2] >= 0 && idx[4] >= 0: // owner/repo#N
+			slug = text[idx[2]:idx[3]]
+			numStr = text[idx[4]:idx[5]]
+		case idx[6] >= 0: // #N
+			numStr = text[idx[6]:idx[7]]
+		case idx[8] >= 0 && idx[10] >= 0 && idx[12] >= 0: // full issue URL
+			host := strings.TrimPrefix(strings.ToLower(text[idx[8]:idx[9]]), "www.")
+			if !strings.EqualFold(host, strings.TrimPrefix(wantHost, "www.")) {
 				continue
 			}
+			slug = text[idx[10]:idx[11]]
+			numStr = text[idx[12]:idx[13]]
+		default:
+			continue
 		}
-		return true
+		if slug != "" && repoSlug != "/" && !strings.EqualFold(slug, repoSlug) {
+			continue
+		}
+		ref := "#" + numStr
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		out = append(out, forge.AutoCloseMatch{
+			Ref:   ref,
+			Match: strings.TrimSpace(text[idx[0]:idx[1]]),
+		})
+	}
+	return out
+}
+
+// HasAutoCloseKeyword reports whether text contains a GitHub auto-closing keyword targeting itemID.
+func (c *Client) HasAutoCloseKeyword(text string, itemID string) bool {
+	targetRef := c.FormatWorkItemRef(itemID)
+	if targetRef == "" {
+		return false
+	}
+	for _, m := range c.FindAutoCloseKeywords(text) {
+		if m.Ref == targetRef {
+			return true
+		}
 	}
 	return false
 }

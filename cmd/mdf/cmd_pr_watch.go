@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dispatch"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -24,18 +26,19 @@ type prWatchDeps struct {
 }
 
 type prWatchArgs struct {
-	prNumber      int
-	repoSlug      string
-	repoRef       forge.RepoRef
-	headSHA       string
-	originRuns    []int64
-	knownRuns     []pr.KnownRun
-	seenComments  []string
-	timeout       time.Duration
-	interval      time.Duration
-	allowSkipped  bool
-	waitMerge     bool
-	requireChecks bool
+	prNumber       int
+	repoSlug       string
+	repoRef        forge.RepoRef
+	headSHA        string
+	originRuns     []int64
+	knownRuns      []pr.KnownRun
+	seenComments   []string
+	handledReviews []int64
+	timeout        time.Duration
+	interval       time.Duration
+	allowSkipped   bool
+	waitMerge      bool
+	requireChecks  bool
 }
 
 func parsePRWatchArgs(args []string) (prWatchArgs, error) {
@@ -173,6 +176,16 @@ func parsePRWatchArgs(args []string) (prWatchArgs, error) {
 				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --seen-comment must not be empty")
 			}
 			out.seenComments = append(out.seenComments, val)
+		case "--handled-review":
+			val, err := nextVal(name, &i, inline, hasInline)
+			if err != nil {
+				return prWatchArgs{}, err
+			}
+			id, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || id <= 0 {
+				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --handled-review id %q (must be positive integer)", val))
+			}
+			out.handledReviews = append(out.handledReviews, id)
 		case "--allow-skipped":
 			if hasInline {
 				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --allow-skipped does not accept a value")
@@ -277,23 +290,26 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	res, err := pr.Watch(context.Background(), client, pr.WatchOptions{
-		PRNumber:      parsed.prNumber,
-		Branch:        branch,
-		ExpectedHead:  parsed.headSHA,
-		OriginRunIDs:  parsed.originRuns,
-		KnownRuns:     parsed.knownRuns,
-		SeenComments:  parsed.seenComments,
-		Timeout:       parsed.timeout,
-		InitialDelay:  parsed.interval,
-		AllowSkipped:  parsed.allowSkipped,
-		WaitMerge:     parsed.waitMerge,
-		RequireChecks: parsed.requireChecks,
-		Clock:         clock,
-	})
+	opts := pr.WatchOptions{
+		PRNumber:       parsed.prNumber,
+		Branch:         branch,
+		ExpectedHead:   parsed.headSHA,
+		OriginRunIDs:   parsed.originRuns,
+		KnownRuns:      parsed.knownRuns,
+		SeenComments:   parsed.seenComments,
+		HandledReviews: parsed.handledReviews,
+		Timeout:        parsed.timeout,
+		InitialDelay:   parsed.interval,
+		AllowSkipped:   parsed.allowSkipped,
+		WaitMerge:      parsed.waitMerge,
+		RequireChecks:  parsed.requireChecks,
+		Clock:          clock,
+	}
+	res, err := pr.Watch(context.Background(), client, opts)
 	if err != nil {
 		return err
 	}
+	attachPRWatchFollowup(&res, parsed.repoSlug, opts)
 
 	env := dispatch.Envelope{
 		SchemaVersion: dispatch.SchemaVersion,
@@ -305,4 +321,123 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
 	}
 	return nil
+}
+
+func mergeUniqueSortedInt64(groups ...[]int64) []int64 {
+	seen := make(map[int64]struct{})
+	var out []int64
+	for _, g := range groups {
+		for _, id := range g {
+			if id <= 0 {
+				continue
+			}
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				out = append(out, id)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func attachPRWatchFollowup(res *pr.WatchResult, repoSlug string, opts pr.WatchOptions) {
+	if res == nil {
+		return
+	}
+	res.FollowupArgs = nil
+	res.FollowupCommand = ""
+
+	if res.PRNumber <= 0 {
+		return
+	}
+	prStr := strconv.Itoa(res.PRNumber)
+
+	var args []string
+	switch res.Status {
+	case pr.StatusClosedWithoutMerge:
+		return
+	case pr.StatusChecksPassed:
+		args = []string{"merge", "--pr", prStr}
+		if repoSlug != "" {
+			args = append(args, "--repo", repoSlug)
+		}
+	case pr.StatusMerged:
+		args = []string{"close-out", "--pr", prStr}
+		if repoSlug != "" {
+			args = append(args, "--repo", repoSlug)
+		}
+	case pr.StatusHeadChanged:
+		if res.Merged {
+			args = []string{"close-out", "--pr", prStr}
+			if repoSlug != "" {
+				args = append(args, "--repo", repoSlug)
+			}
+			break
+		}
+		args = buildPRWatchResumeArgs(prStr, repoSlug, res.HeadSHA, nil, res.CommentCursor, opts.HandledReviews, opts)
+	case pr.StatusChangesRequested:
+		mergedHandled := mergeUniqueSortedInt64(opts.HandledReviews, res.ActiveReviewIDs)
+		args = buildPRWatchResumeArgs(prStr, repoSlug, opts.ExpectedHead, res.KnownRuns, res.CommentCursor, mergedHandled, opts)
+	case pr.StatusCommentsUpdated, pr.StatusTimeout, pr.StatusCIFailed, pr.StatusMergeConflict:
+		// Do NOT pre-populate ActiveReviewIDs on non-changes_requested pauses so unhandled reviews are never swallowed.
+		args = buildPRWatchResumeArgs(prStr, repoSlug, opts.ExpectedHead, res.KnownRuns, res.CommentCursor, opts.HandledReviews, opts)
+	default:
+		return
+	}
+
+	res.FollowupArgs = args
+	res.FollowupCommand = dist.FormatFollowupCommand(args)
+}
+
+func buildPRWatchResumeArgs(
+	prStr string,
+	repoSlug string,
+	headSHA string,
+	knownRuns []string,
+	seenComments []string,
+	handledReviews []int64,
+	opts pr.WatchOptions,
+) []string {
+	args := []string{"pr", "watch", "--pr", prStr}
+	if repoSlug != "" {
+		args = append(args, "--repo", repoSlug)
+	}
+	if headSHA != "" {
+		args = append(args, "--head", headSHA)
+	}
+	for _, id := range opts.OriginRunIDs {
+		if id > 0 {
+			args = append(args, "--origin-run", strconv.FormatInt(id, 10))
+		}
+	}
+	for _, kr := range knownRuns {
+		if kr != "" {
+			args = append(args, "--known-run", kr)
+		}
+	}
+	for _, sc := range seenComments {
+		if sc != "" {
+			args = append(args, "--seen-comment", sc)
+		}
+	}
+	for _, id := range mergeUniqueSortedInt64(handledReviews) {
+		args = append(args, "--handled-review", strconv.FormatInt(id, 10))
+	}
+	if opts.Timeout > 0 {
+		args = append(args, "--timeout", opts.Timeout.String())
+	}
+	if opts.InitialDelay > 0 {
+		args = append(args, "--interval", opts.InitialDelay.String())
+	}
+	if opts.AllowSkipped {
+		args = append(args, "--allow-skipped")
+	}
+	if opts.WaitMerge {
+		args = append(args, "--wait-merge")
+	}
+	if opts.RequireChecks {
+		args = append(args, "--require-checks")
+	}
+	return args
 }

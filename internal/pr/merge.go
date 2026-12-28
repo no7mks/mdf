@@ -68,9 +68,10 @@ type MergeOptions struct {
 	InitialBase  string
 	PRNumber     int
 	Method       string // "", "merge", "squash", "rebase" (pr mode only)
-	Message      string
-	IsShallow    bool
-	Client       forge.PRClient
+	Message            string
+	IsShallow          bool
+	ValidateExistingPR func(prNumber int, title, body string) error
+	Client             forge.PRClient
 	Exec         forge.ExecRunner
 }
 
@@ -569,6 +570,11 @@ func mergePR(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	}
 	if pull.HeadSHA != opts.LocalHeadOID {
 		return MergeResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("PR #%d head_sha %s does not match local HEAD %s (push local commits or reconcile remote changes first)", pull.Number, pull.HeadSHA, opts.LocalHeadOID))
+	}
+	if opts.ValidateExistingPR != nil {
+		if err := opts.ValidateExistingPR(pull.Number, pull.Title, pull.Body); err != nil {
+			return MergeResult{}, err
+		}
 	}
 
 	mRes, err := opts.Client.MergePR(ctx, pull.Number, forge.MergePROptions{

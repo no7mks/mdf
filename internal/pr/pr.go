@@ -31,9 +31,10 @@ type SubmitOptions struct {
 	Timeout           time.Duration
 	Interval          time.Duration
 	IsShallow         bool
-	DryRun            bool
-	ValidateTitleBody func(title, body string) error
-	Clock             Clock
+	DryRun             bool
+	ValidateTitleBody  func(title, body string) error
+	ValidateExistingPR func(prNumber int, title, body string) error
+	Clock              Clock
 	Exec              forge.ExecRunner
 }
 
@@ -103,6 +104,11 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 	}
 
 	title, body := resolvePRTitleAndBody(ctx, opts)
+	if existing != nil && opts.ValidateExistingPR != nil {
+		if err := opts.ValidateExistingPR(existing.Number, existing.Title, existing.Body); err != nil {
+			return SubmitResult{}, err
+		}
+	}
 	if opts.ValidateTitleBody != nil {
 		effTitle, effBody := title, body
 		if existing != nil {

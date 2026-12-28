@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dispatch"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/forge"
@@ -135,15 +137,17 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 }
 
 type deliverOutput struct {
-	Status        string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
-	StepsExecuted []string          `json:"steps_executed,omitempty"`
-	SkippedStage  route.Stage       `json:"skipped_stage,omitempty"`
-	Skip          *route.SkipRecord `json:"skip,omitempty"`
-	Verify        *verify.Report    `json:"verify,omitempty"`
-	Merge         *pr.MergeResult   `json:"merge,omitempty"`
-	Submit        *pr.SubmitResult  `json:"submit,omitempty"`
-	Landing       *pr.LandingState  `json:"landing,omitempty"`
-	Route         route.Plan        `json:"route"`
+	Status          string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
+	StepsExecuted   []string          `json:"steps_executed,omitempty"`
+	SkippedStage    route.Stage       `json:"skipped_stage,omitempty"`
+	Skip            *route.SkipRecord `json:"skip,omitempty"`
+	Verify          *verify.Report    `json:"verify,omitempty"`
+	Merge           *pr.MergeResult   `json:"merge,omitempty"`
+	Submit          *pr.SubmitResult  `json:"submit,omitempty"`
+	Landing         *pr.LandingState  `json:"landing,omitempty"`
+	FollowupArgs    []string          `json:"followup_args,omitempty"`
+	FollowupCommand string            `json:"followup_command,omitempty"`
+	Route           route.Plan        `json:"route"`
 }
 
 func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) error {
@@ -285,11 +289,19 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		return probeRes, proj, plan, slug, activeEff, headEff, nil
 	}
 
+	lastMergeMode := eff.Repo.MergeMode
+	lastSlug := ""
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
 		out.Status = status
 		out.StepsExecuted = stepsExecuted
 		out.Verify = lastVerify
 		out.Route = plan
+		bindingPartial := isPartialDelivery(repo.CommonDir, lastSlug, false)
+		fArgs := buildDeliverFollowupArgs(cmdName, parsed, status, plan, out, bindingPartial, lastMergeMode)
+		if len(fArgs) > 0 {
+			out.FollowupArgs = fArgs
+			out.FollowupCommand = dist.FormatFollowupCommand(fArgs)
+		}
 		env := dispatch.Envelope{
 			SchemaVersion: dispatch.SchemaVersion,
 			Command:       cmdName,
@@ -310,6 +322,8 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		if err != nil {
 			return err
 		}
+		lastMergeMode = activeEff.Repo.MergeMode
+		lastSlug = slug
 
 		// B2: When W passed all 3 domains and H is missing relevant uncommitted changes,
 		// pause cleanly at awaiting_commit without running verify(CandidateHead) or writing StallTracker.
@@ -610,14 +624,20 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			if !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
+			wiClient := getWorkItemClient()
+			var partialClient forge.WorkItemClient
+			if isPartialDelivery(repo.CommonDir, slug, false) {
+				partialClient = resolvePartialAutoCloseClient(nil, wiClient, gitRunner, execRunner, repo.Root, workDir)
+			}
 			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
-				Repo:      repo,
-				Eff:       activeEff,
-				Probe:     probeRes,
-				Slug:      slug,
-				RepoSlug:  parsed.repoSlug,
-				GitRunner: gitRunner,
-				Client:    getWorkItemClient(),
+				Repo:          repo,
+				Eff:           activeEff,
+				Probe:         probeRes,
+				Slug:          slug,
+				RepoSlug:      parsed.repoSlug,
+				GitRunner:     gitRunner,
+				Client:        wiClient,
+				PartialClient: partialClient,
 			})
 			if wiErr != nil {
 				return wiErr
@@ -651,19 +671,35 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
 			wiClient := getWorkItemClient()
+			client, cErr := getPRClient()
+			var (
+				partialClient forge.WorkItemClient
+				existingPR    *forge.PullRequest
+			)
+			if isPartialDelivery(repo.CommonDir, slug, false) {
+				partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
+				if client != nil {
+					var rErr error
+					existingPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, activeEff.TargetRef, 0)
+					if rErr != nil {
+						return rErr
+					}
+				}
+			}
 			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
-				Repo:      repo,
-				Eff:       activeEff,
-				Probe:     probeRes,
-				Slug:      slug,
-				RepoSlug:  parsed.repoSlug,
-				GitRunner: gitRunner,
-				Client:    wiClient,
+				Repo:          repo,
+				Eff:           activeEff,
+				Probe:         probeRes,
+				Slug:          slug,
+				RepoSlug:      parsed.repoSlug,
+				GitRunner:     gitRunner,
+				Client:        wiClient,
+				PartialClient: partialClient,
+				ExistingPR:    existingPR,
 			})
 			if wiErr != nil {
 				return wiErr
 			}
-			client, cErr := getPRClient()
 			if cErr != nil {
 				return cErr
 			}
@@ -711,18 +747,19 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				issueRef = meta.IssueRef
 			}
 			subRes, sErr := pr.Submit(bg, client, pr.SubmitOptions{
-				WorkDir:           repo.Root,
-				Remote:            "origin",
-				Branch:            probeRes.Branch,
-				Base:              activeEff.TargetRef,
-				LocalHeadOID:      probeRes.HeadOID,
-				InitialBase:       meta.BaseOID,
-				IssueRef:          issueRef,
-				NoWatch:           true,
-				IsShallow:         repo.IsShallow,
-				ValidateTitleBody: wiCheck.ValidateTitleBody,
-				Clock:             clock,
-				Exec:              execRunner,
+				WorkDir:            repo.Root,
+				Remote:             "origin",
+				Branch:             probeRes.Branch,
+				Base:               activeEff.TargetRef,
+				LocalHeadOID:       probeRes.HeadOID,
+				InitialBase:        meta.BaseOID,
+				IssueRef:           issueRef,
+				NoWatch:            true,
+				IsShallow:          repo.IsShallow,
+				ValidateTitleBody:  wiCheck.ValidateTitleBody,
+				ValidateExistingPR: wiCheck.ValidateExistingPR,
+				Clock:              clock,
+				Exec:               execRunner,
 			})
 			if sErr != nil {
 				return sErr
@@ -743,6 +780,164 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		return err
 	}
 	return writeDeliver("advanced", finalPlan, deliverOutput{})
+}
+
+func buildDeliverCloseOutArgs(landing *pr.LandingState, repoSlug string, bindingPartial bool, mergeMode string) []string {
+	args := []string{"close-out"}
+	if mergeMode == "pr" {
+		if landing != nil && landing.Pull != nil && landing.Pull.Number > 0 {
+			args = append(args, "--pr", strconv.Itoa(landing.Pull.Number))
+		}
+		if repoSlug != "" {
+			args = append(args, "--repo", repoSlug)
+		}
+	}
+	if bindingPartial {
+		args = append(args, "--partial")
+	}
+	return args
+}
+
+func buildDeliverResumeArgs(cmdName string, parsed deliverCLIArgs) []string {
+	args := []string{cmdName}
+	if cmdName == "deliver" && parsed.once {
+		args = append(args, "--once")
+	}
+	if cmdName == "deliver" && parsed.until != "" {
+		args = append(args, "--until", string(parsed.until))
+	}
+	if parsed.against != "" {
+		args = append(args, "--against", parsed.against)
+	}
+	if parsed.repoSlug != "" {
+		args = append(args, "--repo", parsed.repoSlug)
+	}
+	return args
+}
+
+func buildDeliverFollowupArgs(
+	cmdName string,
+	parsed deliverCLIArgs,
+	status string,
+	plan route.Plan,
+	out deliverOutput,
+	bindingPartial bool,
+	mergeMode string,
+) []string {
+	switch status {
+	case "submitted":
+		if out.Submit != nil && out.Submit.Pull.Number > 0 {
+			args := []string{"pr", "watch", "--pr", strconv.Itoa(out.Submit.Pull.Number)}
+			if parsed.repoSlug != "" {
+				args = append(args, "--repo", parsed.repoSlug)
+			}
+			if out.Submit.HeadSHA != "" {
+				args = append(args, "--head", out.Submit.HeadSHA)
+			}
+			return args
+		}
+		return nil
+	case "merged", "already_merged":
+		return buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
+	case "awaiting_commit":
+		return buildDeliverResumeArgs(cmdName, parsed)
+	case "awaiting_agent", "stopped_until", "advanced", "skipped", "awaiting_confirmation":
+		unpublishedRelease := plan.Flow == "release" && (plan.Release == nil || plan.Release.PublishedCommit == "")
+		switch plan.NextStage {
+		case route.StageCodeReview:
+			args := []string{"cr"}
+			if parsed.against != "" {
+				args = append(args, "--against", parsed.against)
+			}
+			if plan.Candidate == "head" {
+				args = append(args, "--candidate", "head")
+			}
+			return args
+		case route.StageFact:
+			args := []string{"fa"}
+			if parsed.against != "" {
+				args = append(args, "--against", parsed.against)
+			}
+			if plan.Candidate == "head" {
+				args = append(args, "--candidate", "head")
+			}
+			return args
+		case route.StageImplement:
+			args := []string{"implement"}
+			if parsed.against != "" {
+				args = append(args, "--against", parsed.against)
+			}
+			return args
+		case route.StageVerify:
+			args := []string{"verify"}
+			if parsed.against != "" {
+				args = append(args, "--against", parsed.against)
+			}
+			if plan.Candidate == "head" {
+				args = append(args, "--candidate", "head")
+			}
+			if unpublishedRelease {
+				args = append(args, "--full")
+			}
+			return args
+		case route.StageCheck:
+			if plan.BlockReason == "empty_delivery_commits" || plan.NextAction == "commit_verified_changes" {
+				return buildDeliverResumeArgs(cmdName, parsed)
+			}
+			args := []string{"check"}
+			if unpublishedRelease {
+				args = append(args, "--full")
+			}
+			if parsed.against != "" {
+				args = append(args, "--against", parsed.against)
+			}
+			return args
+		case route.StageConsolidate:
+			if plan.Flow == "release" && plan.Release != nil && plan.Release.Version != "" {
+				return []string{"consolidate", "--release", "--version", plan.Release.Version}
+			}
+			return []string{"consolidate"}
+		case route.StagePublish:
+			args := []string{"publish"}
+			if plan.Release != nil && plan.Release.Version != "" {
+				args = append(args, plan.Release.Version)
+			}
+			if mergeMode != "local" && parsed.repoSlug != "" {
+				args = append(args, "--repo", parsed.repoSlug)
+			}
+			return args
+		case route.StagePR:
+			args := []string{"pr"}
+			if parsed.against != "" {
+				args = append(args, "--base", parsed.against)
+			}
+			if bindingPartial {
+				args = append(args, "--partial")
+			}
+			if parsed.repoSlug != "" {
+				args = append(args, "--repo", parsed.repoSlug)
+			}
+			return args
+		case route.StageMerge:
+			args := []string{"merge"}
+			if parsed.against != "" {
+				args = append(args, "--into", parsed.against)
+			}
+			if bindingPartial {
+				args = append(args, "--partial")
+			}
+			if mergeMode == "pr" && parsed.repoSlug != "" {
+				args = append(args, "--repo", parsed.repoSlug)
+			}
+			return args
+		case route.StageCloseOut:
+			return buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
+		default:
+			return nil
+		}
+	default:
+		return nil
+	}
 }
 
 type deliverLandingInput struct {

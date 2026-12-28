@@ -17,10 +17,11 @@ import (
 )
 
 var _ forge.WorkItemClient = (*Client)(nil)
+var _ forge.AutoCloseFinder = (*Client)(nil)
 
 var (
 	glIssueRefRe  = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+))?#([1-9][0-9]*)`)
-	glAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement[sd]?)\b\s*:?\s*(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+))?#([1-9][0-9]*)`)
+	glAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement[sd]?)\b\s*:?\s*(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]*)|#([1-9][0-9]*)|https?://([^/\s?#]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/issues/([1-9][0-9]*))`)
 
 	statusToLabel = map[forge.WorkItemStatus]string{
 		forge.StatusDraft:      "Draft",
@@ -686,21 +687,69 @@ func isWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+// FindAutoCloseKeywords returns deduplicated same-project GitLab auto-closing directives
+// found in text in order of first appearance (supports #IID, group/sub/repo#IID, and full issue URLs).
+func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
+	if text == "" {
+		return nil
+	}
+	slug := c.Repo.Slug()
+	wantHost := c.Repo.Host
+	if wantHost == "" {
+		wantHost = "gitlab.com"
+	}
+	seen := make(map[string]struct{})
+	var out []forge.AutoCloseMatch
+	for _, idx := range glAutoCloseRe.FindAllStringSubmatchIndex(text, -1) {
+		if len(idx) < 14 {
+			continue
+		}
+		if idx[1] < len(text) && text[idx[1]] >= '0' && text[idx[1]] <= '9' {
+			continue
+		}
+		var proj, numStr string
+		switch {
+		case idx[2] >= 0 && idx[4] >= 0: // group/sub/repo#IID
+			proj = text[idx[2]:idx[3]]
+			numStr = text[idx[4]:idx[5]]
+		case idx[6] >= 0: // #IID
+			numStr = text[idx[6]:idx[7]]
+		case idx[8] >= 0 && idx[10] >= 0 && idx[12] >= 0: // full issue URL
+			host := text[idx[8]:idx[9]]
+			if !strings.EqualFold(host, wantHost) {
+				continue
+			}
+			proj = text[idx[10]:idx[11]]
+			numStr = text[idx[12]:idx[13]]
+		default:
+			continue
+		}
+		if proj != "" && slug != "/" && !strings.EqualFold(proj, slug) {
+			continue
+		}
+		ref := "#" + numStr
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		out = append(out, forge.AutoCloseMatch{
+			Ref:   ref,
+			Match: strings.TrimSpace(text[idx[0]:idx[1]]),
+		})
+	}
+	return out
+}
+
 // HasAutoCloseKeyword reports whether text contains a GitLab auto-closing keyword targeting itemID.
 func (c *Client) HasAutoCloseKeyword(text string, itemID string) bool {
-	targetNum, err := parseGitLabIssueNumber(itemID)
-	if err != nil {
+	targetRef := c.FormatWorkItemRef(itemID)
+	if targetRef == "" {
 		return false
 	}
-	targetStr, slug := strconv.Itoa(targetNum), c.Repo.Slug()
-	for _, idx := range glAutoCloseRe.FindAllStringSubmatchIndex(text, -1) {
-		if len(idx) < 6 || (idx[1] < len(text) && text[idx[1]] >= '0' && text[idx[1]] <= '9') || text[idx[4]:idx[5]] != targetStr {
-			continue
+	for _, m := range c.FindAutoCloseKeywords(text) {
+		if m.Ref == targetRef {
+			return true
 		}
-		if idx[2] >= 0 && slug != "/" && !strings.EqualFold(text[idx[2]:idx[3]], slug) {
-			continue
-		}
-		return true
 	}
 	return false
 }

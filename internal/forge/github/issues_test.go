@@ -571,6 +571,8 @@ func TestGitHubReferenceAndAutoCloseHelpers(t *testing.T) {
 		"fixes: #115",
 		"Resolved acme-test/synth#115 in part 1",
 		"Fix #115\nMore text",
+		"Closes https://github.com/acme-test/synth/issues/115",
+		"Fixes https://www.github.com/ACME-TEST/SYNTH/issues/115?from=pr",
 	} {
 		if !c.HasAutoCloseKeyword(yes, "#115") {
 			t.Errorf("expected HasAutoCloseKeyword(%q, #115) = true", yes)
@@ -580,11 +582,18 @@ func TestGitHubReferenceAndAutoCloseHelpers(t *testing.T) {
 		"Ref #115",
 		"Closes #1150",
 		"Closes other/repo#115",
+		"Closes https://github.com/other/repo/issues/115",
+		"Closes https://github.com/acme-test/synth/issues/1150",
 		"Discusses #115 without closing",
 	} {
 		if c.HasAutoCloseKeyword(no, "#115") {
 			t.Errorf("expected HasAutoCloseKeyword(%q, #115) = false", no)
 		}
+	}
+
+	found := c.FindAutoCloseKeywords("Closes #42, fixes #42 again, resolves acme-test/synth#43, closes other/repo#99, fixes https://github.com/acme-test/synth/issues/44, ref #45")
+	if len(found) != 3 || found[0].Ref != "#42" || found[1].Ref != "#43" || found[2].Ref != "#44" {
+		t.Fatalf("FindAutoCloseKeywords = %+v, want [#42 #43 #44]", found)
 	}
 
 	refs := c.ExtractReferencedWorkItems("Ref #1 #2, acme-test/synth#3 and #1 and word#4 and other/repo#5")

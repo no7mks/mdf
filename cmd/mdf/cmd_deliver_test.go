@@ -1607,3 +1607,140 @@ func TestDeliverGitLabPublishEmptyFailRetry(t *testing.T) {
 	}
 	assertAnnotatedTagLocalAndBare(t, repo, "v1.0.0", rSHA)
 }
+
+func TestDeliverFollowupArgsAndAntiEscalation_182(t *testing.T) {
+	t.Parallel()
+	const sha = "1111111111111111111111111111111111111111"
+
+	cases := []struct {
+		name           string
+		cmdName        string
+		parsed         deliverCLIArgs
+		status         string
+		plan           route.Plan
+		out            deliverOutput
+		bindingPartial bool
+		mergeMode      string
+		wantArgs       []string
+	}{
+		{
+			name:    "submitted pr returns read-only pr watch",
+			cmdName: "deliver",
+			parsed:  deliverCLIArgs{yolo: true, repoSlug: "acme/demo"},
+			status:  "submitted",
+			out:     deliverOutput{Submit: &pr.SubmitResult{HeadSHA: sha, Pull: forge.PullRequest{Number: 42}}},
+			wantArgs: []string{"pr", "watch", "--pr", "42", "--repo", "acme/demo", "--head", sha},
+		},
+		{
+			name:           "merged pr returns close-out with pr repo and partial",
+			cmdName:        "deliver",
+			parsed:         deliverCLIArgs{yolo: true, repoSlug: "acme/demo"},
+			status:         "merged",
+			out:            deliverOutput{Landing: &pr.LandingState{Pull: &forge.PullRequest{Number: 42}}},
+			bindingPartial: true,
+			mergeMode:      "pr",
+			wantArgs:       []string{"close-out", "--pr", "42", "--repo", "acme/demo", "--partial"},
+		},
+		{
+			name:      "local merged omits pr and repo",
+			cmdName:   "deliver",
+			parsed:    deliverCLIArgs{yolo: true, repoSlug: "acme/demo"},
+			status:    "merged",
+			out:       deliverOutput{Landing: &pr.LandingState{Pull: &forge.PullRequest{Number: 42}}},
+			mergeMode: "local",
+			wantArgs:  []string{"close-out"},
+		},
+		{
+			name:     "awaiting_commit resumes next without yolo/sudo/hypothesis",
+			cmdName:  "next",
+			parsed:   deliverCLIArgs{yolo: true, sudo: "reason", hypothesis: "hyp", against: "v4", repoSlug: "acme/demo"},
+			status:   "awaiting_commit",
+			wantArgs: []string{"next", "--against", "v4", "--repo", "acme/demo"},
+		},
+		{
+			name:     "awaiting_agent code-review on head candidate",
+			cmdName:  "deliver",
+			parsed:   deliverCLIArgs{against: "v4"},
+			status:   "awaiting_agent",
+			plan:     route.Plan{NextStage: route.StageCodeReview, Candidate: "head"},
+			wantArgs: []string{"cr", "--against", "v4", "--candidate", "head"},
+		},
+		{
+			name:     "awaiting_agent fact on head candidate",
+			cmdName:  "deliver",
+			parsed:   deliverCLIArgs{against: "v4"},
+			status:   "awaiting_agent",
+			plan:     route.Plan{NextStage: route.StageFact, Candidate: "head"},
+			wantArgs: []string{"fa", "--against", "v4", "--candidate", "head"},
+		},
+		{
+			name:     "awaiting_agent implement",
+			cmdName:  "deliver",
+			parsed:   deliverCLIArgs{against: "v4"},
+			status:   "awaiting_agent",
+			plan:     route.Plan{NextStage: route.StageImplement},
+			wantArgs: []string{"implement", "--against", "v4"},
+		},
+		{
+			name:     "stopped_until verify unpublished release adds --full",
+			cmdName:  "deliver",
+			parsed:   deliverCLIArgs{until: route.StageVerify},
+			status:   "stopped_until",
+			plan:     route.Plan{NextStage: route.StageVerify, Flow: "release", Candidate: "head", Release: &route.ReleaseRouteInfo{Version: "v4.1.0"}},
+			wantArgs: []string{"verify", "--candidate", "head", "--full"},
+		},
+		{
+			name:     "skipped lands on consolidate release",
+			cmdName:  "deliver",
+			parsed:   deliverCLIArgs{once: true, sudo: "why"},
+			status:   "skipped",
+			plan:     route.Plan{NextStage: route.StageConsolidate, Flow: "release", Release: &route.ReleaseRouteInfo{Version: "v4.1.0"}},
+			wantArgs: []string{"consolidate", "--release", "--version", "v4.1.0"},
+		},
+		{
+			name:           "awaiting_confirmation pr carries base partial and repo without yolo",
+			cmdName:        "deliver",
+			parsed:         deliverCLIArgs{against: "v4", repoSlug: "acme/demo"},
+			status:         "awaiting_confirmation",
+			plan:           route.Plan{NextStage: route.StagePR},
+			bindingPartial: true,
+			mergeMode:      "pr",
+			wantArgs:       []string{"pr", "--base", "v4", "--partial", "--repo", "acme/demo"},
+		},
+		{
+			name:           "awaiting_confirmation local merge omits repo",
+			cmdName:        "deliver",
+			parsed:         deliverCLIArgs{against: "v4", repoSlug: "acme/demo"},
+			status:         "awaiting_confirmation",
+			plan:           route.Plan{NextStage: route.StageMerge},
+			bindingPartial: true,
+			mergeMode:      "local",
+			wantArgs:       []string{"merge", "--into", "v4", "--partial"},
+		},
+		{
+			name:      "awaiting_confirmation publish on local omits repo",
+			cmdName:   "deliver",
+			parsed:    deliverCLIArgs{repoSlug: "acme/demo"},
+			status:    "awaiting_confirmation",
+			plan:      route.Plan{NextStage: route.StagePublish, Release: &route.ReleaseRouteInfo{Version: "v4.1.0"}},
+			mergeMode: "local",
+			wantArgs:  []string{"publish", "v4.1.0"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildDeliverFollowupArgs(tc.cmdName, tc.parsed, tc.status, tc.plan, tc.out, tc.bindingPartial, tc.mergeMode)
+			if strings.Join(got, "\x00") != strings.Join(tc.wantArgs, "\x00") {
+				t.Fatalf("got %v, want %v", got, tc.wantArgs)
+			}
+			for _, bad := range []string{"--yolo", "--sudo", "--owner-confirmed", "--hypothesis"} {
+				for _, a := range got {
+					if a == bad {
+						t.Errorf("followup args leaked forbidden flag %q: %v", bad, got)
+					}
+				}
+			}
+		})
+	}
+}

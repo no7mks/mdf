@@ -946,3 +946,241 @@ func TestWatchPriorityRulesAndOutcomes(t *testing.T) {
 		}
 	})
 }
+
+func TestWatchHandledReviewsContinueWaiting_182(t *testing.T) {
+	greenChecks := func(head string) []forge.CheckItem {
+		return []forge.CheckItem{
+			{Kind: "check", ID: 1, Name: "CI", Status: "completed", Conclusion: "success", HeadSHA: head, CorrelatedToHead: true},
+		}
+	}
+
+	t.Run("old changes_requested yields comment cursor then active_review_ids then waits until timeout", func(t *testing.T) {
+		clk := newFakeClock()
+		cli := &fakeClient{
+			snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				return forge.PRSnapshot{
+					Pull:    openPull(n, sha2),
+					Checks:  greenChecks(sha2),
+					Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					Comments: []forge.Comment{
+						{Version: "review:99:2026-12-28T00:00:00Z:abcd", Author: "alice", Body: "please fix nil check"},
+					},
+				}, nil
+			},
+		}
+
+		// 1) First call surfaces new comment and exposes active_review_ids: [99].
+		res1, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: sha2, Timeout: 30 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res1.Status != pr.StatusCommentsUpdated || !reflect.DeepEqual(res1.ActiveReviewIDs, []int64{99}) {
+			t.Fatalf("step 1 got (%+v, %v)", res1, err)
+		}
+
+		// 2) Second call passes SeenComments -> hits Rule #6 changes_requested with active_review_ids: [99].
+		res2, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: sha2, SeenComments: res1.CommentCursor, Timeout: 30 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res2.Status != pr.StatusChangesRequested || !reflect.DeepEqual(res2.ActiveReviewIDs, []int64{99}) {
+			t.Fatalf("step 2 got (%+v, %v)", res2, err)
+		}
+
+		// 3) Third call passes HandledReviews: [99] (without WaitMerge) -> suppresses duplicate handoff
+		//    yet MUST keep waiting (never checks_passed early) until timeout, preserving active_review_ids.
+		res3, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: sha2, SeenComments: res1.CommentCursor, HandledReviews: []int64{99},
+			Timeout: 25 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res3.Status != pr.StatusTimeout || res3.Polls < 2 || !reflect.DeepEqual(res3.ActiveReviewIDs, []int64{99}) {
+			t.Fatalf("step 3 got (%+v, %v), want timeout waiting for re-review", res3, err)
+		}
+		if len(clk.sleeps) == 0 {
+			t.Fatalf("step 3 must sleep and wait for re-review rather than returning immediately")
+		}
+	})
+
+	t.Run("handled review still responds to new review, comment, ci_failed, conflict, merged, closed, and final approve", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			poll2       func(n int) forge.PRSnapshot
+			wantStatus  pr.WatchStatus
+			wantReviews []int64
+		}{
+			{
+				name: "new changes_requested id",
+				poll2: func(n int) forge.PRSnapshot {
+					return forge.PRSnapshot{
+						Pull:    openPull(n, sha2),
+						Checks:  greenChecks(sha2),
+						Reviews: []forge.Review{{ID: 120, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}
+				},
+				wantStatus:  pr.StatusChangesRequested,
+				wantReviews: []int64{120},
+			},
+			{
+				name: "new comment",
+				poll2: func(n int) forge.PRSnapshot {
+					return forge.PRSnapshot{
+						Pull:     openPull(n, sha2),
+						Checks:   greenChecks(sha2),
+						Reviews:  []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+						Comments: []forge.Comment{{Version: "issue:2:t:h", Author: "bob", Body: "new note"}},
+					}
+				},
+				wantStatus:  pr.StatusCommentsUpdated,
+				wantReviews: []int64{99},
+			},
+			{
+				name: "ci failed",
+				poll2: func(n int) forge.PRSnapshot {
+					return forge.PRSnapshot{
+						Pull: openPull(n, sha2),
+						Checks: []forge.CheckItem{
+							{Kind: "check", ID: 1, Name: "CI", Status: "completed", Conclusion: "failure", HeadSHA: sha2, CorrelatedToHead: true},
+						},
+						Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}
+				},
+				wantStatus:  pr.StatusCIFailed,
+				wantReviews: []int64{99},
+			},
+			{
+				name: "merge conflict",
+				poll2: func(n int) forge.PRSnapshot {
+					p := openPull(n, sha2)
+					p.Mergeability = "conflicting"
+					return forge.PRSnapshot{
+						Pull:    p,
+						Checks:  greenChecks(sha2),
+						Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}
+				},
+				wantStatus:  pr.StatusMergeConflict,
+				wantReviews: []int64{99},
+			},
+			{
+				name: "merged",
+				poll2: func(n int) forge.PRSnapshot {
+					p := openPull(n, sha2)
+					p.State = "closed"
+					p.Merged = true
+					p.MergeCommitSHA = mSHA
+					return forge.PRSnapshot{
+						Pull:    p,
+						Checks:  greenChecks(sha2),
+						Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}
+				},
+				wantStatus:  pr.StatusMerged,
+				wantReviews: []int64{99},
+			},
+			{
+				name: "closed without merge",
+				poll2: func(n int) forge.PRSnapshot {
+					p := openPull(n, sha2)
+					p.State = "closed"
+					return forge.PRSnapshot{
+						Pull:    p,
+						Checks:  greenChecks(sha2),
+						Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}
+				},
+				wantStatus:  pr.StatusClosedWithoutMerge,
+				wantReviews: []int64{99},
+			},
+			{
+				name: "final approval passes",
+				poll2: func(n int) forge.PRSnapshot {
+					return forge.PRSnapshot{
+						Pull:    openPull(n, sha2),
+						Checks:  greenChecks(sha2),
+						Reviews: []forge.Review{{ID: 130, Author: "alice", State: "APPROVED"}},
+					}
+				},
+				wantStatus:  pr.StatusChecksPassed,
+				wantReviews: nil,
+			},
+		}
+
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				clk := newFakeClock()
+				poll := 0
+				cli := &fakeClient{
+					resolveFn: func(_ string, num int) (forge.PullRequest, error) {
+						return openPull(num, sha2), nil
+					},
+					snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+						poll++
+						if poll == 1 {
+							return forge.PRSnapshot{
+								Pull:    openPull(n, sha2),
+								Checks:  greenChecks(sha2),
+								Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+							}, nil
+						}
+						return tc.poll2(n), nil
+					},
+				}
+				res, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+					PRNumber: 12, ExpectedHead: sha2, HandledReviews: []int64{99},
+					Timeout: 1 * time.Minute, InitialDelay: 10 * time.Second, Clock: clk,
+				})
+				if err != nil || res.Status != tc.wantStatus || res.Polls != 2 || !reflect.DeepEqual(res.ActiveReviewIDs, tc.wantReviews) {
+					t.Fatalf("%s got (%+v, %v), want status=%s reviews=%v", tc.name, res, err, tc.wantStatus, tc.wantReviews)
+				}
+			})
+		}
+	})
+
+	t.Run("zero review ID can never be suppressed by handled list", func(t *testing.T) {
+		clk := newFakeClock()
+		cli := &fakeClient{
+			snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				return forge.PRSnapshot{
+					Pull:    openPull(n, sha1),
+					Reviews: []forge.Review{{ID: 0, Author: "alice", State: "CHANGES_REQUESTED"}},
+				}, nil
+			},
+		}
+		res, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, HandledReviews: []int64{0, 99}, Clock: clk,
+		})
+		if err != nil || res.Status != pr.StatusChangesRequested || res.Polls != 1 {
+			t.Fatalf("ID=0 must never be suppressed: got (%+v, %v)", res, err)
+		}
+	})
+
+	t.Run("unlocked head advance preserves handledReviews while resetting run cache", func(t *testing.T) {
+		clk := newFakeClock()
+		poll := 0
+		cli := &fakeClient{
+			resolveFn: func(_ string, num int) (forge.PullRequest, error) {
+				return openPull(num, sha2), nil
+			},
+			snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				poll++
+				if poll == 1 {
+					return forge.PRSnapshot{
+						Pull:    openPull(n, sha1),
+						Checks:  greenChecks(sha1),
+						Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+					}, nil
+				}
+				return forge.PRSnapshot{
+					Pull:    openPull(n, sha2),
+					Checks:  greenChecks(sha2),
+					Reviews: []forge.Review{{ID: 99, Author: "alice", State: "CHANGES_REQUESTED"}},
+				}, nil
+			},
+		}
+		res, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, HandledReviews: []int64{99}, Timeout: 25 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res.Status != pr.StatusTimeout || !reflect.DeepEqual(res.ActiveReviewIDs, []int64{99}) {
+			t.Fatalf("head advance lost handledReviews: got (%+v, %v)", res, err)
+		}
+	})
+}
