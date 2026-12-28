@@ -157,8 +157,11 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			rep.PassGate = true
 			return rep, nil, nil
 		}
+		openPaths := collectOpenFindingPaths(open)
+		allRuleRefs := scope.CollectTreeRefs(resolved.candTree, resolved.candCfg.ReviewRules)
+		attachScopeRules(&rep, cand, resolved, openPaths, resolved.candCfg.ReviewRules, allRuleRefs)
 		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
-			collectOpenFindingPaths(open), fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
+			openPaths, fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
@@ -178,7 +181,7 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 		applyFindingSummary(&rep, state.Findings)
 
 		cls := resolved.classify(resolved.candScope.Changed, relContracts, state.LastReviewed, state.Findings, currentDigest)
-		if err := populatePackDetails(ctx, opts, cand, resolved, state.LastReviewed, cls, &rep); err != nil {
+		if err := populatePackDetails(ctx, opts, cand, resolved, state.LastReviewed, cls, relRulePrefixes, relReviewRules, &rep); err != nil {
 			return Report{}, nil, err
 		}
 		rep.Action = "review_required"
@@ -205,10 +208,12 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			return Report{}, nil, err
 		}
 		rep.Warnings = append(rep.Warnings, warns...)
-		applyFindingSummary(&rep, merged.Findings)
+		open, _ := applyFindingSummary(&rep, merged.Findings)
+		cls := resolved.classify(resolved.candScope.Changed, relContracts, merged.LastReviewed, merged.Findings, currentDigest)
+		attachScopeRules(&rep, cand, resolved, activeRulePaths(cls.Changed, cls.Reference, open), relRulePrefixes, relReviewRules)
 		rep.Recorded = true
 		return blockedReport(opts, resolved.candCfg, rep, "submodule_dirty", "clean_or_commit_submodule_then_review",
-			nil, "review record blocked: submodule has dirty working tree")
+			cls.ChangedPaths(), "review record blocked: submodule has dirty working tree")
 	}
 
 	// R4 / R5: matching code_digest & !SubmoduleDirty -> upsert findings + update last_reviewed + prune stale snapshots.
@@ -241,8 +246,10 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	open, blocking := applyFindingSummary(&rep, merged.Findings)
 	rep.Recorded = true
 	if blocking > 0 {
+		openPaths := collectOpenFindingPaths(open)
+		attachScopeRules(&rep, cand, resolved, openPaths, relRulePrefixes, relReviewRules)
 		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
-			collectOpenFindingPaths(open), fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
+			openPaths, fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
 	}
 
 	rep.Action = "recorded"

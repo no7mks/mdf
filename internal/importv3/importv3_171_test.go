@@ -84,7 +84,7 @@ modules:
 	wrapBefore := readFileStr(t, repo, "scripts/wrap.sh")
 	snap := testutil.SnapshotDir(t, repo)
 
-	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 	if err != nil {
 		t.Fatalf("plan failed: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestImportV3Issue171WrapperAndComplexReportAdaptation(t *testing.T) {
       command: "sh run.sh --report-dir \"$MDF_REPORT_DIR\""
 `)
 	snap := testutil.SnapshotDir(t, repo)
-	res, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+	res, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 	if err != nil {
 		t.Fatalf("plan failed: %v", err)
 	}

@@ -25,7 +25,7 @@ disable-model-invocation: true
    - 目标仓通过 `.mdf/config.yaml` 与 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh}` 实施对称二级 SHA-256 锁定（发布轨 SemVer + 64 位小写 hex；源码轨 40 位 commit SHA + `source:<SHA>`），日常仅用本仓锁定版本、零远端轮询；无薄入口首次获取 `mdf` 须先核验 `checksums.txt` 与二进制 SHA-256（源码轨检出锁定 40 位 SHA 本地 `CGO_ENABLED=0` 构建）后再运行。
    - **首次接入（`$mdf init`）**：支持 `--unpinned` 或带 pin 模式（无 `--version` 时 `--plan` 取官方最新稳定 Release；仅显式 `--source-repo <repo>`、40 位 SHA 或已锁源码仓走源码轨；自定义 `--release-base-url` 缺稳定版元数据时须显式传 `--version`）。`--plan` 只读返回锁定目标、轨道、同源 `candidate_checksums_sha256`（不自证独立信任）与 `followup_args`/`followup_command`；核对独立可信摘要或获确认后，将 `followup_args` 原样交给同一已核验 binary（不假设全局 `mdf`）执行，不重猜 `latest`（可选 `--with-ci`）。已有非 v3 仓按 `init` → 在 `.mdf/config.yaml` 声明 `modules` → `$mdf check --full` 接入。
    - **一次性 v3 迁移（`$mdf init --from-v3`）**：用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认离线只读预览零写入（输出 `adaptation_diffs`/未映射项含旧报告目标适配；显式 `--plan`/`--version`/`--source-repo`/`--release-base-url` 时同源解析并返回 `followup_args`），确认后将 `followup_args` 原样交给同一已核验 binary（保留 `--source-repo`/`--release-base-url`/`--repo` 等来源与授权参数，或显式传 `$mdf init --from-v3 --apply [--repo <o/r>] (--unpinned | --version <ver> --checksums-sha256 <sum>)`），按 `(repo_id, source_id)` 幂等导入活跃项、映射 `paths:` 与 `tracks:`、移除 `mdf_entry.py` 并事务复验 `check --full`（仅已证无关存量允许续办，`check_full_ready=false`；重跑复用保留远端人工编辑并披露差异，本地/私有 Jot/远端均零写才报 `noop`；按原生能力补齐并回读依赖，缺口仅记于来源段并仅标关联项未知）。
-     - **迁移排障**：先用 `$mdf init --from-v3` 预览；遇 `ERR_CHECK_FAILED` 或 `check_findings` 按 `[rule] path:line` 做最小真实修正（归档中 `mdf_entry.py` 历史引用保留行内代码或固定链接），同参重跑 `--apply` 验证 `noop` 并跑 `$mdf check --full` 终验；`$mdf fu` 仅局部闭合 `check + fa`，不自动改写历史断链。
+     - **迁移排障**：先用 `$mdf init --from-v3` 预览并查看 `adaptation_diffs`、`unmapped_items`（路径匹配变化、不可达 `generated.source`、旧 `logo`/`closeout.trivial_paths`）与 `warnings` 中的 `[blocking]`/`[preexisting]` 分类；遇 `ERR_CHECK_FAILED` 或 `check_findings` 按 `[rule] path:line` 做最小真实修正（归档中 `mdf_entry.py` 历史引用改行内代码或固定链接），按 `followup_args` 或同参重跑 `--apply` 验证 `noop` 并跑 `$mdf check --full` 终验；`$mdf fu` 仅局部闭合 `check + fa`，不自动改写历史断链。
    - **显式升级（`$mdf upgrade`）**：新版先运行 `boot.sh upgrade --plan`（或已核验 binary，源码轨加 `--source-repo <repo>`）集中解析唯一目标、核验源码树（`go.mod` `module github.com/no7mks/mdf`、`cmd/mdf/` 与 v4 `SKILL.md`）并输出同源候选摘要与 `followup_args`；对该锁定目标单跳只读一次 `skills/mdf/SKILL.md`（禁递归跳转与未验脚本），确认后将 `followup_args` 原样交给同一已核验 binary 或 `sh .agents/skills/mdf/boot.sh`（不重猜 `latest`）。旧版无解析与 `followup_args` 时，用固定 SemVer 或已核验完整 SHA 显式跑 `upgrade --plan --version <ver|40-hex>`，确认后以同一来源、版本和 `--checksums-sha256` 执行。默认保留既有 `mdf-ci.yml`（显式 `--with-ci` 才更新），失败回滚保旧，半边损坏可用已验 `mdf` 一步恢复。
    - 薄入口：macOS、Linux 与 Windows WSL 统一使用 `sh .agents/skills/mdf/boot.sh <args...>`（不支持原生 Windows，WSL 直接复用 Linux Git、Agent 与 Linux 版 `mdf`）；优先委托已装 shim，裸机先验后放，校验失败绝不回退 `PATH` 任意版本。
 
@@ -64,11 +64,10 @@ disable-model-invocation: true
 
 - **`$mdf start <branch> [--from <ref>] [--issue <ref>]`**：从基线（默认 `trunk`，可用 `--from` 指定）创建独立交付分支与同级绝对路径 `<repo>-worktrees/<slug>`（支持普通仓、linked worktree 与 bare 仓，杜绝嵌套 `-worktrees`），并在 `<git-common-dir>/mdf/deliveries/<slug>.json` 的 `"worktree"` section 写入最小交付身份（损坏时自动重建，不阻塞）。禁止以常驻分支（`trunk`、`support/<M.m>`）或保留槽位 `deploy` 开树。
 - **`$mdf to <target>` 与 `$mdf to deploy`**：定位并复用已有分支或 worktree（已有本地分支缺树时补建同级树，永不新建分支；`trunk` 在无同名分支时映射到配置 `trunk`）。内置常驻 `$mdf to deploy` 维护 `<repo>-worktrees/deploy` 的 detached HEAD，重入零 `checkout`/零 `reset`、绝不随 `trunk` 漂移当前部署提交，完整保留 `.env*`/`*.key` 等私有配置；若误切具名分支，仅在干净非 unborn 时原位 `--detach`。
-- **被动开发准备（`clarify` / `design` / `implement`）**：全程 100% 只读且仅输出 `dispatch_hint`（零外部 Agent CLI 调用，`--model <hint>` 仅内存覆写）：
-  - `$mdf clarify [--against <ref>] [--model <hint>] <topic...>`：生成只读质疑提示，优先委托宿主 `grilling` 技能或独立质疑者压测需求。
-  - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
-  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：返回受波及模块的实跑验证命令（含 `build_cmd` 与整仓覆写），指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
-  - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
+- **被动开发准备（`clarify` / `design` / `implement`）**：只读输出 `dispatch_hint`（选项见 `$mdf help <cmd>`，`--model` 仅内存覆写）：
+  - `clarify`：无仓且不传 `--against` 返回只读澄清提示（传 `--against` 仍验仓），优先委托宿主 `grilling` 或独立质疑者。
+  - `design`（可选 `--review` / `--final <ref>`）：按 `dispatch_hint` 读取适用 `design_rules` 路径与 `trust_boundaries` 交执行者做语义判断，不把规则当脚本执行。
+  - `implement`：按模块完整 `paths`（兼容单路径 `path`）与实跑命令在单 worktree 执行 Red→Green（禁 `deploy` 树）。
 - **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前分支安全未共享线性尾段并强验 `tree` 一致；内置单次有界非交互只读核对明确同名上游，将可达远端 tip 与本地 refs/tags/worktree 纳入全父链保护，在 merge commit 与保护地板处停靠。离线/超时/缺对象/分叉如实告警且不自动 `fetch`。尾段 `< 2` 笔返回 `noop`，显式 `--base` 越界报 `ERR_SQUASH_UNSAFE`。零 `rebase`、零 `force-push`。
 - **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
@@ -98,11 +97,11 @@ disable-model-invocation: true
 
 ### 3.2 增量对抗代码审查（code-review / cr）
 
-- **命令入口**：`$mdf cr`（同义 `$mdf code-review`）支持 `[--against <ref>] [--read-only] [--output <path>] [--candidate <worktree|head>] [--reviewers <n>] [--model <hint>] [--full] [<path>...]`，以及结果落账 `$mdf cr --record <file|->` 与只读门禁核验 `$mdf cr --check`。
-- **增量正交与自动摘要回传**：打包自动输出确定性 `code_digest`（绑定 `P_our` 双端 blob、相关上游 `BaseContracts` 与候选生效 `review_rules`，严格隔离 `H` 与 `W`）供 `--record` 原样回传（不手抄、零回执锁）；纯普通文档/通用 `AGENTS.md`/薄入口变更无阻断项时 `0ms` 直通；`--ours` 冲突改 `base_blob`、改 `review_rules` 或上游依赖契约变更精准触发受影响子集补审，工作区漂移时 `--record` 不写假绿灯、直接返回最新未审差集无缝续办。
-- **纯只读分组与取证纪律**：大 diff 按模块拓扑与可用 reviewer 数输出只读均衡分组、超大单文件 `hunk_index`、静态 `contract_edges` 与客观遥测；独立 Reviewer 严格只读工作树（禁写文件、禁跑测试），按文件合并相邻行区间取证，宿主无独立 subagent 时如实披露单人审查。
-- **4 态 Finding 收敛门禁**：Finding 取 `open | resolved | deferred | disproved` × `P0..P3`（可选 `must_fix: true`）；**唯一阻断条件为 `open` 且（`P0`/`P1` 或显式 `must_fix`）**（子模块脏态亦不放行绿灯）；增量复审自动附 `deferred/disproved` 一行摘要，无新事实反证禁止重复立案阻断。
-- **只读承诺**：`--against <ref> --read-only [--output <external-path>]` 除指定仓外输出文件外，对工作树、`.git/**`、`<slug>.json` 与 `cr-snapshot/` 保证 100% 零写入副作用。
+- **命令入口**：`$mdf cr`（同义 `$mdf code-review`）支持打包、`--record <file|->`、`--check` 与 `--read-only`（完整选项见 `$mdf help cr`）。
+- **增量正交与规则下发**：`code_digest` 绑定 `P_our` 双端 blob、相关上游 `BaseContracts` 与候选生效 `review_rules`（严格隔离 `H` 与 `W`）供 `--record` 原样回传；纯隔离文档无阻断项 `0ms` 直通；`--ours` 改 `base_blob`、改 `review_rules` 或上游契约变更仅触发受影响子集补审；漂移时 `--record` 返回最新差集续办。首轮与增量均按 `dispatch_hint.rules` / `data.review_rules` 直接传递适用 `review_rules` 给只读 Reviewer 做语义审查，不手推范围、不把规则当脚本执行。
+- **纯只读分组与取证纪律**：大 diff 输出均衡分组、超大单文件 `hunk_index`、静态 `contract_edges` 与遥测；独立 Reviewer 严格只读（禁写文件、禁跑测试），按文件合并相邻行区间取证。
+- **4 态 Finding 收敛门禁**：取 `open | resolved | deferred | disproved` × `P0..P3`（可选 `must_fix: true`）；**唯一阻断条件为 `open` 且（`P0`/`P1` 或显式 `must_fix`）**（子模块脏态不放行）；增量复审附 `deferred/disproved` 摘要，无新事实反证禁重复阻断。
+- **只读承诺**：`--against <ref> --read-only [--output <external-path>]` 除指定仓外输出文件外，对工作树、`.git/**`、`<slug>.json` 与 `cr-snapshot/` 100% 零写入。
 
 <!-- SLOT:3.2:END -->
 
@@ -111,9 +110,8 @@ disable-model-invocation: true
 ### 3.3 双视图增量事实审阅与更新（fact-audit / fact-update）
 
 - **命令入口**：`$mdf fa`（同义 `$mdf fact-audit`）支持 `[--against <ref>] [--quick] [--read-only] [--record-clean [--note <text>]] [--candidate <worktree|head>] [--model <hint>] [--output <path>]`；`$mdf fu`（同义 `$mdf fact-update`）支持 `[--verify | --close [--note <text>]] [--against <ref>] [--candidate <worktree|head>] [--model <hint>] [<path>...]`；日常交付分支可选执行 `$mdf consolidate [--summary <text>]... [--category <cat>] [--issue <ref>]... [--breaking] [--slug <slug>] [--dry-run] [--check]` 幂等维护 `changes/unreleased/<slug>.md`。
-- **双视图 `index(B) ∪ index(W/H)` 与四级有序契约归属**：Stage 1 纯内存双端分类差集确保空集与无关配置 `0ms` 静默直通；Stage 2 以单轮局部 `BlobLoader` 严格隔离 `B/H/W` 视图（未入库 `W` 文件并发变更且对象 `missing` 时零副作用报 `ERR_FACT_FAILED` 提示原位重跑重算，普通 I/O 保持 `ERR_INTERNAL`），并按“非根模块路径 → 模块事实文档 `DocModules` → 根模块 `path: "."` → 去消费方且防跨版互删的外部契约精确引用”四级有序回退准确归属契约，捕获 4 类 `DELETED_SURFACE` 与配置增删契约。
-- **严格 1 跳传播与 `#35` 层 1 减噪**：上游契约变化仅沿 `B ∪ T` `depends_on` 传播 1 跳至直接消费方（绝不 2 跳扩散，私有实现修改零跨模块广播）；多页模块未链接私有实现变更/删除仅投递 `OverviewDocs ∪ ContractLinkedDocs` 并将无关叶页折叠入 `omitted_leaf_docs`（零 `.mdf/evidence.lock`）。
-- **文档事实原则与局部闭合**：一条可观察契约只住一页，当前事实不混写未来计划；`$mdf fu --verify` / `--close` 修订落盘后仅自动重检并闭合受影响 `check + fa`（写入 `"fact"` section 的跨视图 `fact_digest`，从 `W` 提交至 `H` 自动继承），物理不触发无关 `verify` 或 `cr`。
+- **双视图增量与故障语义**：`$mdf fa` 按基线与候选视图（`W`/`H`）隔离计算变更影响，空集与无关配置 `0ms` 静默直通，捕获 4 类 `DELETED_SURFACE` 与配置增删契约；未入库 `W` 文件并发变动且对象缺失时报 `ERR_FACT_FAILED`，原位重跑重算即可（普通 I/O 保持 `ERR_INTERNAL`）。
+- **文档事实原则与局部闭合**：一条可观察契约只住一页，当前事实不混写未来计划；宿主负责判断文档语义是否与代码行为一致；`$mdf fu --verify` / `--close` 修订落盘后仅自动重检并闭合受影响 `check + fa`（写入跨视图 `fact_digest`，从 `W` 提交至 `H` 自动继承），物理不触发无关 `verify` 或 `cr`。
 - **只读与幂等承诺**：`$mdf fa --against <ref> [--quick]` 与 `--read-only` 保证 100% 零本地状态副作用；日常 `$mdf consolidate` 对字节一致的现有片段零写盘、零改 `mtime` 幂等跳过，且 `changes/**` 保持硬隔离不击穿 `verify`/`cr`/`fa` 缓存。
 
 <!-- SLOT:3.3:END -->

@@ -119,6 +119,7 @@ func runDesign(ctx *Context, args []string) error {
 		OK:            true,
 		Data:          res,
 		DispatchHint:  hint,
+		Warnings:      res.Warnings,
 	}
 	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
 		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
