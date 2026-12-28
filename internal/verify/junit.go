@@ -1045,7 +1045,7 @@ func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
 			}
 		}
 		isGoModPkg := goModPath != "" && (norm == goModPath || strings.HasPrefix(norm, goModPath+"/"))
-		if norm != "" && !isGoModPkg && isLikelyFileExt(norm) {
+		if norm != "" && !isGoModPkg && strings.Contains(norm, "/") && isLikelyFileExt(norm) {
 			return testTargetQualifier{
 				RawQual:  rawQual,
 				NormFile: norm,
@@ -1114,6 +1114,11 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 		return summary.FailedByName[name] || summary.SkippedByName[name] || summary.PassedByName[name]
 	}
 	for _, t := range targets {
+		q := matchGoPkgQualifier(t, goModPath)
+		if (q.IsFile || q.IsGoFile) && fileOwnedByOtherModule(modName, q.NormFile, mods) {
+			out[t] = "missing"
+			continue
+		}
 		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
 		if sawBareName(t) {
 			switch {
@@ -1128,23 +1133,14 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 			}
 			continue
 		}
-		q := matchGoPkgQualifier(t, goModPath)
 		switch {
 		case q.IsFile:
-			if fileOwnedByOtherModule(modName, q.NormFile, mods) {
-				out[t] = "missing"
-				continue
-			}
 			if sawBareName(q.TestName) {
 				out[t] = "unconfirmed"
 			} else {
 				out[t] = "missing"
 			}
 		case q.IsGoFile:
-			if fileOwnedByOtherModule(modName, q.NormFile, mods) {
-				out[t] = "missing"
-				continue
-			}
 			if q.PkgImport == "" {
 				if sawBareName(q.TestName) {
 					out[t] = "unconfirmed"
@@ -1266,31 +1262,43 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	return ids
 }
 
-func explicitGoPkgMatch(c junitCaseStatus, goModPath, pkgImport, relDir string) bool {
-	// Never treat an ambiguous short classname without explicit package/dir identity as a Go package match.
-	if pkgImport != "" {
-		for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
-			if fullGoPkgID(cand, goModPath) == pkgImport || relGoPkgID(cand, goModPath) == pkgImport {
-				return true
-			}
+func strongGoPkgID(c junitCaseStatus, goModPath string) string {
+	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
+		if full := fullGoPkgID(cand, goModPath); full != "" {
+			return full
 		}
 	}
+	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
+		if rel := relGoPkgID(cand, goModPath); rel != "" {
+			return rel
+		}
+	}
+	return ""
+}
+
+func explicitGoPkgMatch(c junitCaseStatus, goModPath, pkgImport, relDir string) (matched bool, hasStrong bool) {
+	// Follow junitCasePkgIDs full/dir-qualified priority: never let a short package override a conflicting full path.
+	if strong := strongGoPkgID(c, goModPath); strong != "" {
+		return pkgImport != "" && strong == pkgImport, true
+	}
+	// Only fall back to explicit relative suite package when no strong package identity is present.
 	if relDir != "" && relDir != "." {
 		sp := strings.Trim(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(c.SuitePackage, "\\", "/")), "./"), "/")
 		if sp == relDir {
-			return true
-		}
-		sn := strings.Trim(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(c.SuiteName, "\\", "/")), "./"), "/")
-		if sn == relDir && strings.Contains(relDir, "/") {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath, modName string, mods map[string]config.ModuleConfig) map[string]string {
 	out := make(map[string]string, len(targets))
 	for _, t := range targets {
+		q := matchGoPkgQualifier(t, goModPath)
+		if (q.IsFile || q.IsGoFile) && fileOwnedByOtherModule(modName, q.NormFile, mods) {
+			out[t] = "missing"
+			continue
+		}
 		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
 		literalMatched := false
 		best := "missing"
@@ -1302,11 +1310,6 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 		}
 		if literalMatched {
 			out[t] = best
-			continue
-		}
-		q := matchGoPkgQualifier(t, goModPath)
-		if (q.IsFile || q.IsGoFile) && fileOwnedByOtherModule(modName, q.NormFile, mods) {
-			out[t] = "missing"
 			continue
 		}
 		anyMatched := false
@@ -1378,25 +1381,19 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 					}
 				} else {
 					relDir := strings.Trim(path.Dir(q.NormFile), "/")
-					if explicitGoPkgMatch(c, goModPath, q.PkgImport, relDir) {
+					if ok, hasStrong := explicitGoPkgMatch(c, goModPath, q.PkgImport, relDir); ok {
 						matched = true
-					} else if strings.TrimSpace(c.SuitePackage) == "" {
-						// Missing package/dir identity (including bare filename or ambiguous short classname).
-						hasFullOrDirPkg := false
-						for _, cand := range []string{c.Classname, c.SuiteName} {
-							if fullGoPkgID(cand, goModPath) != "" || relGoPkgID(cand, goModPath) != "" {
-								hasFullOrDirPkg = true
-								break
-							}
-						}
-						if !hasFullOrDirPkg {
-							sawUnconfirmed = true
-						}
+					} else if !hasStrong && strings.TrimSpace(c.SuitePackage) == "" {
+						sawUnconfirmed = true
 					}
 				}
 			case q.HasColon:
 				if c.Name != q.TestName {
 					continue
+				}
+				if !strings.Contains(q.RawQual, "/") && strings.Contains(q.RawQual, ".") && effectiveJUnitCaseFile(c) == q.RawQual {
+					matched = true
+					break
 				}
 				for _, id := range junitCasePkgIDs(c, goModPath) {
 					if id == q.PkgImport || id == q.RawQual {

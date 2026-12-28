@@ -1071,7 +1071,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 		if oid == "" {
 			continue
 		}
-		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
+		tree, err := gitprobe.LoadCommitTree(gitRunner, repoRoot, oid, "go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased")
 		if err != nil {
 			return nil, err
 		}
@@ -1106,7 +1106,7 @@ func loadV3TreeFiles(repoRoot string, oids []string, gitRunner gitprobe.GitRunne
 }
 
 func overlayWorkingTreeV3Files(repoRoot string, tree gitprobe.TreeView, dst map[string][]byte) {
-	for _, pref := range []string{"docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
+	for _, pref := range []string{"go.mod", "docs/proposals", "docs/bugs", "docs/JOTS.md", "changes/unreleased"} {
 		tree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
 			if !factindex.IsRegularMode(e.Mode) {
 				return
@@ -1659,24 +1659,6 @@ func readGoModulePathFromMaps(maps ...map[string][]byte) string {
 	return ""
 }
 
-func isSameGoDirQualified(dir, tid string) bool {
-	if dir == "" || dir == "." {
-		return false
-	}
-	if left, right, ok := strings.Cut(tid, "::"); ok && right != "" {
-		return !strings.ContainsAny(left, " \t") && strings.HasSuffix(left, "/"+dir)
-	}
-	limit := len(tid)
-	if br := strings.IndexByte(tid, '['); br >= 0 {
-		limit = br
-	}
-	if dot := strings.LastIndexByte(tid[:limit], '.'); dot > 0 && dot+1 < len(tid) {
-		left, right := tid[:dot], tid[dot+1:]
-		return !strings.ContainsAny(left, " \t") && !strings.ContainsAny(right, " \t/") && strings.HasSuffix(left, "/"+dir)
-	}
-	return false
-}
-
 func qualifyTestID(normFile, tid, goModPath string) string {
 	if normFile == "" {
 		return tid
@@ -1698,8 +1680,6 @@ func qualifyTestID(normFile, tid, goModPath string) string {
 				(strings.HasPrefix(tid, pkgImport+".") && len(tid) > len(pkgImport)+1) {
 				return tid
 			}
-		} else if isSameGoDirQualified(dir, tid) {
-			return tid
 		}
 	}
 	return normFile + "::" + tid

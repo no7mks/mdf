@@ -317,19 +317,20 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			checkedLandHead = probeRes.HeadOID
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
-				WorkDir:      repo.Root,
-				MergeMode:    headEff.Repo.MergeMode,
-				Remote:       "origin",
-				Branch:       probeRes.Branch,
-				TargetRef:    headEff.TargetRef,
-				LocalHeadOID: probeRes.HeadOID,
-				InitialBase:  meta.BaseOID,
-				IsShallow:    repo.IsShallow,
-				Probe:        probeRes,
-				Projection:   proj,
-				Exec:         execRunner,
-				GetPRClient:  getPRClient,
-				StrictRemote: false,
+				WorkDir:              repo.Root,
+				MergeMode:            headEff.Repo.MergeMode,
+				Remote:               "origin",
+				Branch:               probeRes.Branch,
+				TargetRef:            headEff.TargetRef,
+				LocalHeadOID:         probeRes.HeadOID,
+				InitialBase:          meta.BaseOID,
+				IsShallow:            repo.IsShallow,
+				Probe:                probeRes,
+				Projection:           proj,
+				Exec:                 execRunner,
+				GetPRClient:          getPRClient,
+				StrictRemote:         false,
+				DeferTipAdvanceFetch: restoreBinding != nil,
 			})
 			if lErr != nil {
 				return lErr
@@ -720,19 +721,20 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 }
 
 type deliverLandingInput struct {
-	WorkDir      string
-	MergeMode    string
-	Remote       string
-	Branch       string
-	TargetRef    string
-	LocalHeadOID string
-	InitialBase  string
-	IsShallow    bool
-	Probe        gitprobe.ProbeResult
-	Projection   scope.Projection
-	Exec         forge.ExecRunner
-	GetPRClient  func() (forge.PRClient, error)
-	StrictRemote bool
+	WorkDir              string
+	MergeMode            string
+	Remote               string
+	Branch               string
+	TargetRef            string
+	LocalHeadOID         string
+	InitialBase          string
+	IsShallow            bool
+	Probe                gitprobe.ProbeResult
+	Projection           scope.Projection
+	Exec                 forge.ExecRunner
+	GetPRClient          func() (forge.PRClient, error)
+	StrictRemote         bool
+	DeferTipAdvanceFetch bool
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -853,7 +855,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			}
 		}
 	}
-	if !signaled {
+	if !signaled && !in.DeferTipAdvanceFetch {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
 			"git", "--no-optional-locks", "ls-remote", "--heads", in.Remote, "refs/heads/"+in.TargetRef)
 		if lsErr == nil && lsRes.ExitCode == 0 {

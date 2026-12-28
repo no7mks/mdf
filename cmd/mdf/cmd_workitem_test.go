@@ -1892,7 +1892,17 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 		it88.DependencyState = forge.DepClear
 		mc.issues["#88"] = it88
 
-		// Multi-candidate HEAD commit must refuse to guess (both `mdf fix #88` and bare `mdf fix`).
+		// Multi-candidate HEAD commit must refuse to guess (both `mdf fix #88` and bare `mdf fix`),
+		// including when origin/v4 has unrelated new commits (zero fetch / zero .git writes!).
+		otherDir := filepath.Join(t.TempDir(), "other_adv")
+		runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
+		runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
+		runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
+		writeFileDel(t, otherDir, "unrelated.txt", "advance v4\n")
+		runGitDel(t, otherDir, "add", ".")
+		runGitDel(t, otherDir, "commit", "-m", "chore: unrelated advance on v4")
+		runGitDel(t, otherDir, "push", "origin", "v4")
+
 		writeFileDel(t, repoDir, "pkg/a/a.txt", "v3\n")
 		runGitDel(t, repoDir, "add", ".")
 		runGitDel(t, repoDir, "commit", "-m", "fix: Ref #88 and Ref #89")
@@ -1974,7 +1984,7 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 	t.Run("recovery_command_carries_full_specs_no_alternation_177", func(t *testing.T) {
 		t.Parallel()
 		cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  app:\n    path: pkg/a\n    docs: none\n    test_cmd: \"go test ./pkg/a\"\n"
-		_, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+		baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
 		writeFileDel(t, repoDir, "go.mod", "module example.org/two\n\ngo 1.23\n")
 		writeFileDel(t, repoDir, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestOne(t *testing.T) {}\nfunc TestTwo(t *testing.T) {}\n")
 		runGitDel(t, repoDir, "add", ".")
@@ -1995,6 +2005,7 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 			t.Fatalf("verify TestOne: %d %s %s", code, out, errS)
 		}
 		passAllCRFA(t, reg, repoDir)
+		snap := testutil.SnapshotDir(t, baseDir)
 		code, out, errS := runInProcCLI(reg, repoDir, "pr", "--no-watch", "--repo", "acme-test/synth")
 		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
 		if strings.Contains(errS, "app:TestOne (") || !strings.Contains(errS, "app:TestTwo (not_recorded)") {
@@ -2004,6 +2015,10 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 		if !strings.Contains(errS, wantCmd) {
 			t.Fatalf("recovery command must carry full specs %q, got %q", wantCmd, errS)
 		}
+		if mc.counts["createPR"] != 0 {
+			t.Fatalf("blocked pr must create 0 PRs")
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
 		// Executing the recovery command resolves BOTH in a single pass.
 		if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestOne", "--require-test", "app:TestTwo"); code != 0 || errS != "" {
 			t.Fatalf("full recovery verify failed: %d %s %s", code, out, errS)

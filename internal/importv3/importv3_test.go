@@ -3069,18 +3069,24 @@ func TestClassifyBugsGoFQNAndBracketQuote_177(t *testing.T) {
 		}
 	}
 
-	// Without go.mod (e.g. direct classifyBugs unit call), same-dir Go FQN/dot IDs still avoid double qualification
-	// while conflicting packages and literal subtest "::" keep file qualification.
+	// Without go.mod, directory-suffix guessing must NOT strip file qualification from Go FQN/dot IDs or literals.
 	var anNoMod v3Analysis
 	classifyBugs(map[string][]byte{"docs/bugs/bug-177.md": bugDoc}, nil, nil, &anNoMod)
 	bodyNoMod := "Regression: " + strings.Join(anNoMod.ActiveItems[0].RegSpecs, "\nRegression: ") + "\n"
 	parsedNoMod, err := workitem.ParseBugRegressionSpecs(bodyNoMod, nil)
-	if err != nil || len(parsedNoMod) != len(want) {
+	wantNoMod := []workitem.RegressionSpec{
+		{Module: "app", Test: "pkg/a/same_test.go::TestOuter/case::id"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/a.TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/a::TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/b::TestDup"},
+		{Module: "app", Test: "tests/a/test_ip.py::test_ip[[]"},
+	}
+	if err != nil || len(parsedNoMod) != len(wantNoMod) {
 		t.Fatalf("no-go.mod parsed=%+v err=%v", parsedNoMod, err)
 	}
-	for i := range want {
-		if parsedNoMod[i] != want[i] {
-			t.Errorf("no-go.mod parsed[%d]=%+v, want %+v", i, parsedNoMod[i], want[i])
+	for i := range wantNoMod {
+		if parsedNoMod[i] != wantNoMod[i] {
+			t.Errorf("no-go.mod parsed[%d]=%+v, want %+v", i, parsedNoMod[i], wantNoMod[i])
 		}
 	}
 
@@ -3092,5 +3098,57 @@ func TestClassifyBugsGoFQNAndBracketQuote_177(t *testing.T) {
 	classifyBugs(map[string][]byte{"go.mod": []byte("module example.org/case\n"), "docs/bugs/bug-178.md": foreignDoc}, nil, nil, &anForeign)
 	if got := anForeign.ActiveItems[0].RegSpecs; len(got) != 1 || got[0] != "app:pkg/a/same_test.go::other.org/x/pkg/a::TestDup" {
 		t.Fatalf("foreign module conflict must be preserved, got %+v", got)
+	}
+
+	// Review-2 Finding 1: real Git & worktree loaders must load root go.mod so production importv3 preserves
+	// literal subtest "::" matching dir suffix, avoids double-qualifying root pkg FQN, and keeps foreign conflicts.
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "checkout", "-B", "master")
+	writeFile(t, repo, "go.mod", "module example.org/case\n\ngo 1.23\n")
+	writeFile(t, repo, "docs/bugs/bug-200.md", "---\nid: bug-200\ntype: bug\nstatus: open\n---\n\n# Real Git\n\n```mdf-test-links\n[\n"+
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "TestOuter/a::id", "suites": ["smoke"], "state": "active"},`+"\n"+
+		`  {"module": "app", "file": "same_test.go", "test_id": "example.org/case::TestDup", "suites": ["smoke"], "state": "active"},`+"\n"+
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "other.org/case/a::TestDup", "suites": ["smoke"], "state": "active"}`+"\n"+
+		"]\n```\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed")
+	ri, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := runGit(t, repo, "rev-parse", "HEAD")
+	loaded, err := loadV3TreeFiles(ri.Root, []string{oid}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(loaded["go.mod"]) == "" {
+		t.Fatalf("loadV3TreeFiles must load root go.mod")
+	}
+	// Working tree overlay must also pick up uncommitted go.mod edits.
+	writeFile(t, repo, "go.mod", "module example.org/overlay\n\ngo 1.23\n")
+	wtProbe, err := gitprobe.Probe(ri, gitprobe.Options{TargetRef: "master"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlayWorkingTreeV3Files(ri.Root, wtProbe.W, loaded)
+	if !strings.Contains(string(loaded["go.mod"]), "example.org/overlay") {
+		t.Fatalf("overlayWorkingTreeV3Files must overlay go.mod, got %q", string(loaded["go.mod"]))
+	}
+	// Classify from committed go.mod (example.org/case).
+	loadedCommitted, err := loadV3TreeFiles(ri.Root, []string{oid}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var anGit v3Analysis
+	classifyBugs(loadedCommitted, nil, nil, &anGit)
+	gotGit := strings.Join(anGit.ActiveItems[0].RegSpecs, "\n")
+	for _, wantSpec := range []string{
+		"app:a/same_test.go::TestOuter/a::id",
+		"app:a/same_test.go::other.org/case/a::TestDup",
+		"app:example.org/case::TestDup",
+	} {
+		if !strings.Contains(gotGit, wantSpec) {
+			t.Errorf("real git classifyBugs missing %q in:\n%s", wantSpec, gotGit)
+		}
 	}
 }

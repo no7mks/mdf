@@ -3621,9 +3621,45 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 		if repOK, rErr := runXML(`<testsuite package="a" name="a"><testcase classname="a" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
 			t.Fatalf("explicit package='a' must pass: rep=%+v err=%v", repOK, rErr)
 		}
+		// Review-2 Finding 3: conflicting full suite name must beat short package="a".
+		repConflictPkg, errConflictPkg := runXML(`<testsuite package="a" name="example.org/case/pkg/a"><testcase classname="a" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errConflictPkg, ErrVerifyFailed)
+		if len(repConflictPkg.UnmetRequiredTests) != 1 || repConflictPkg.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("conflicting full suite name must beat short package='a' and report missing, got %+v", repConflictPkg.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite package="a" name="example.org/case/a"><testcase classname="a" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("matching full suite name must pass: rep=%+v err=%v", repOK, rErr)
+		}
 	})
 
-	// Review-1 Finding 3: cross-module file-qualified test must not let module a claim module b's file.
+	// Review-2 Finding 2: dotted classname must stay exact and never be mistaken for a file path.
+	t.Run("dotted_classname_exact_no_file_confusion_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: tests\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {"tests.refunds.TestCard::test_refund"}}, Runner: runner,
+			})
+		}
+		repShort, errShort := runXML(`<testsuite name="pytest"><testcase classname="tests.refunds" name="test_refund"/></testsuite>`)
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+		if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("short dotted classname must be missing, got %+v", repShort.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.refunds.TestCard" name="test_refund"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("exact dotted classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// Review-1 Finding 3 & Review-2 Finding 4: cross-module file-qualified test (Go JSON and JUnit literal node ID)
+	// must not let module a claim module b's file.
 	t.Run("cross_module_file_ownership_177", func(t *testing.T) {
 		t.Parallel()
 		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"go test ./pkg/...\"\n  b:\n    path: pkg/b\n    test_cmd: \"go test ./pkg/b\"\n", true)
@@ -3650,6 +3686,33 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 			Runner:        onlyB,
 		}); errB != nil || !repB.OK {
 			t.Fatalf("module b must pass its own file: rep=%+v err=%v", repB, errB)
+		}
+
+		// Review-2 Finding 4: JUnit literal full node ID for module b's file must NOT bypass ownership check under module a.
+		repoJ, effJ, probeJ := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"sh -c true\"\n  b:\n    path: pkg/b\n    test_cmd: \"sh -c true\"\n", true)
+		junitRunner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(`<testsuite name="pytest"><testcase file="pkg/b/test_api.py" name="pkg/b/test_api.py::test_dup"/></testsuite>`), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		repCrossJ, errCrossJ := Run(context.Background(), Options{
+			Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+			Modules:       []string{"a"},
+			RequiredTests: map[string][]string{"a": {"pkg/b/test_api.py::test_dup"}},
+			Runner:        junitRunner,
+		})
+		testutil.AssertErrCode(t, errCrossJ, ErrVerifyFailed)
+		if len(repCrossJ.UnmetRequiredTests) != 1 || repCrossJ.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("module a must not claim module b JUnit node ID, got %+v", repCrossJ.UnmetRequiredTests)
+		}
+		if repBJ, errBJ := Run(context.Background(), Options{
+			Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+			Modules:       []string{"b"},
+			RequiredTests: map[string][]string{"b": {"pkg/b/test_api.py::test_dup"}},
+			Runner:        junitRunner,
+		}); errBJ != nil || !repBJ.OK {
+			t.Fatalf("module b must pass its own JUnit node ID: rep=%+v err=%v", repBJ, errBJ)
 		}
 	})
 }

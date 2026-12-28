@@ -190,8 +190,6 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 	}
 
 	var restoreHook deliverRestoreBindingFunc
-	var preResolvedClient forge.WorkItemClient
-	var preResolvedHasForge bool
 	if parsed.itemID == "" && curKind == scope.BranchDelivery && curSlug != "" {
 		if _, hasBinding, _ := workitem.ReadDeliveryBinding(repo.CommonDir, curSlug); !hasBinding {
 			if parsed.repoSlug != "" {
@@ -268,14 +266,9 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 	}
 
 	if parsed.itemID != "" {
-		client := preResolvedClient
-		hasForge := preResolvedHasForge
-		if !hasForge || client == nil {
-			var cErr error
-			client, _, hasForge, cErr = resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
-			if cErr != nil {
-				return cErr
-			}
+		client, _, hasForge, cErr := resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+		if cErr != nil {
+			return cErr
 		}
 		if !hasForge {
 			return errcode.New(errcode.ErrForgeUnavailable, "mdf fix <#id> requires a GitHub remote.origin.url or --repo <owner/repo>")
