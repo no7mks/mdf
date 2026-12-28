@@ -45,8 +45,14 @@ func existingConfigReferencesPath(cfg config.RepoConfig, target string) bool {
 	if slices.Contains(cfg.Contracts, target) {
 		return true
 	}
+	if cfg.Verification.Release != nil && slices.Contains(cfg.Verification.Release.ExtraInputs, target) {
+		return true
+	}
 	for _, mc := range cfg.Modules {
 		if slices.Contains(mc.ExtraInputs, target) || slices.Contains(mc.EffectivePaths(), target) {
+			return true
+		}
+		if mc.Release != nil && slices.Contains(mc.Release.ExtraInputs, target) {
 			return true
 		}
 	}
@@ -804,7 +810,13 @@ func enrichWithCandidateIndex(
 			parts = append(parts, fmt.Sprintf("fix: after apply, update modules.%s.paths in .mdf/config.yaml when adding new matching files (or use a directory prefix only if the whole directory belongs to %s)", rec.Module, rec.Module))
 			outUnmapped = append(outUnmapped, fmt.Sprintf("%s (%s): %s", rec.SourceKey, rec.PatternKind, rec.Pattern))
 		case "extra_inputs":
-			parts = append(parts, fmt.Sprintf("fix: after apply, maintain modules.%s.extra_inputs manually for future matching files (hard-isolated files matched explicitly are preserved alongside directory prefixes; non-isolated paths already covered by the module are omitted)", rec.Module))
+			targetKey := fmt.Sprintf("modules.%s.extra_inputs", rec.Module)
+			if rec.Module == "" && rec.SourceKey == "verification.release.extra_inputs" {
+				targetKey = "verification.release.extra_inputs"
+			} else if rec.Module != "" && strings.Contains(rec.SourceKey, ".release.") {
+				targetKey = fmt.Sprintf("modules.%s.release.extra_inputs", rec.Module)
+			}
+			parts = append(parts, fmt.Sprintf("fix: after apply, maintain %s manually for future matching files (hard-isolated files matched explicitly are preserved alongside directory prefixes; non-isolated paths already covered by the module are omitted)", targetKey))
 			if rec.HasIsolatedSupplement {
 				outUnmapped = append(outUnmapped, fmt.Sprintf("%s directory prefix kept with explicit hard-isolated entries (add future new hard-isolated files manually): %s", rec.SourceKey, rec.Pattern))
 			} else {
