@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -1353,6 +1354,147 @@ func TestIssue172Review3Regressions(t *testing.T) {
 		})
 		if err != nil || !repCtrl.OK {
 			t.Fatalf("required-control: expected pass, got rep=%+v err=%v", repCtrl, err)
+		}
+	})
+}
+
+func TestIssue172DualRunnerRerunSuppliesCoverageOut(t *testing.T) {
+	for _, mode := range []string{"module", "repo"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := testutil.InitTempGitRepo(t)
+			runGitIn172(t, dir, "rm", "-f", "README.md")
+			failFlag := filepath.Join(t.TempDir(), "fail.flag")
+			poisonCov := filepath.Join(t.TempDir(), "poison.json")
+			writeFileRel(t, filepath.Dir(failFlag), filepath.Base(failFlag), "1\n")
+			writeFileRel(t, filepath.Dir(poisonCov), filepath.Base(poisonCov), "POISON\n")
+
+			dualScript := `#!/bin/sh
+set -eu
+if [ "$#" -ne 2 ] || [ -z "$1" ] || [ -z "$2" ]; then
+  echo "missing dual report paths: argc=$#" >&2
+  exit 42
+fi
+junit="$1"
+cov="$2"
+printf '{"metrics":{"lines":{"covered":95,"total":100}}}\n' > "$cov"
+if [ -f "` + failFlag + `" ]; then
+  printf '<testsuite name="pkg/app"><testcase classname="pkg/app" name="TestReceipt"><failure message="boom"/></testcase></testsuite>\n' > "$junit"
+else
+  printf '<testsuite name="pkg/app"><testcase classname="pkg/app" name="TestReceipt"/></testsuite>\n' > "$junit"
+fi
+exit 0
+`
+			writeFileRel(t, dir, "scripts/dual.sh", dualScript)
+			writeFileRel(t, dir, "pkg/app/a.go", "package app\n")
+			cfgYAML := `trunk: v4
+merge_mode: pr
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh scripts/dual.sh $MDF_JUNIT_XML $MDF_COVERAGE_OUT"
+    coverage_targets:
+      lines: 90
+`
+			if mode == "repo" {
+				cfgYAML = `trunk: v4
+merge_mode: pr
+verification:
+  test_cmd: "sh scripts/dual.sh $MDF_JUNIT_XML $MDF_COVERAGE_OUT"
+  coverage_targets:
+    lines: 90
+modules:
+  app:
+    path: pkg/app
+`
+			}
+			writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+			runGitIn172(t, dir, "branch", "-M", "v4")
+			runGitIn172(t, dir, "add", ".")
+			runGitIn172(t, dir, "commit", "-m", "base")
+			repo, _ := gitprobe.DiscoverRepo(dir)
+			cfg, _ := config.LoadRepoConfig(dir)
+			probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+			eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+
+			// 1) Initial full run exits 0 but JUnit reports TestReceipt failure -> junit_report_failed.
+			repFail, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if mode == "module" {
+				if len(repFail.Modules) != 1 || repFail.Modules[0].Reason != "junit_report_failed" {
+					t.Fatalf("module initial run expected junit_report_failed, got %+v", repFail.Modules)
+				}
+			} else if repFail.RepoVerification == nil || repFail.RepoVerification.Reason != "junit_report_failed" {
+				t.Fatalf("repo initial run expected junit_report_failed, got %+v", repFail.RepoVerification)
+			}
+
+			// 2) Poison parent MDF_COVERAGE_OUT and fix wrapper failure -> --rerun-failed must receive
+			//    a fresh isolated covOut (never poisonCov), succeed, and NOT promote full cache.
+			t.Setenv("MDF_COVERAGE_OUT", poisonCov)
+			if err := os.Remove(failFlag); err != nil {
+				t.Fatal(err)
+			}
+			repRerun, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
+			if err != nil || !repRerun.OK || repRerun.SuiteComplete || !repRerun.FullVerifyRequired {
+				t.Fatalf("%s --rerun-failed failed: rep=%+v err=%v", mode, repRerun, err)
+			}
+			gotPoison, pErr := os.ReadFile(poisonCov)
+			if pErr != nil || string(gotPoison) != "POISON\n" {
+				t.Fatalf("%s parent MDF_COVERAGE_OUT was touched during rerun: err=%v got=%q", mode, pErr, string(gotPoison))
+			}
+			if cc, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true}); cc.AllCached {
+				t.Fatalf("%s diagnostic rerun must NOT promote full-suite cache: %+v", mode, cc)
+			}
+
+			// 3) Full verify after rerun passes and populates green cache.
+			repFull, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true})
+			if err != nil || !repFull.OK || !repFull.SuiteComplete {
+				t.Fatalf("%s full verify after rerun failed: rep=%+v err=%v", mode, repFull, err)
+			}
+			if cc, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true}); !cc.AllCached {
+				t.Fatalf("%s expected full cache hit after full verify: %+v", mode, cc)
+			}
+		})
+	}
+
+	// Single-JUnit control: command NOT referencing MDF_COVERAGE_OUT must keep it unset during rerun.
+	t.Run("single_junit_unsets_parent_coverage_out", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		writeFileRel(t, dir, "pkg/app/a.go", "package app\n")
+		writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh scripts/single.sh $MDF_JUNIT_XML\"\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		cfg, _ := config.LoadRepoConfig(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+
+		var gotRerunCov string
+		var sawRerunCovSet bool
+		call := 0
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			call++
+			if call == 1 {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok {
+					_ = os.WriteFile(p, []byte(`<testsuite name="pkg/app"><testcase classname="pkg/app" name="TestOne"><failure/></testcase></testsuite>`), 0o600)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}
+			gotRerunCov, sawRerunCovSet = envLookup(spec.Env, "MDF_COVERAGE_OUT")
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok {
+				_ = os.WriteFile(p, []byte(`<testsuite name="pkg/app"><testcase classname="pkg/app" name="TestOne"/></testsuite>`), 0o600)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true, Runner: runner}); err == nil {
+			t.Fatal("expected initial junit_report_failed")
+		}
+		if rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true, Runner: runner}); err != nil || !rep.OK {
+			t.Fatalf("single junit rerun failed: rep=%+v err=%v", rep, err)
+		}
+		if sawRerunCovSet {
+			t.Fatalf("single junit rerun must leave MDF_COVERAGE_OUT unset, got %q", gotRerunCov)
 		}
 	})
 }

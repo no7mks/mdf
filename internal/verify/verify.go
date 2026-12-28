@@ -3034,7 +3034,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			return mr, 0
 		}
 
-		modTmp, junitOut, _, cleanup, err := prepareVerifyTmpDir("mdf-rerun-" + sanitizeSlug(name) + "-*")
+		modTmp, junitOut, covOut, cleanup, err := prepareVerifyTmpDir("mdf-rerun-" + sanitizeSlug(name) + "-*")
 		if err != nil {
 			mr.Status = "failed"
 			mr.Reason = "temp_dir_error"
@@ -3168,6 +3168,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		if !plan.SuiteError && len(rerunNames) > 0 {
 			rerunEnv = "MDF_RERUN_TESTS=" + strings.Join(rerunNames, "\n")
 		}
+		covEnv := "MDF_COVERAGE_OUT"
+		if cmdReferencesCoverageOut(effectiveTestCmd) {
+			covEnv = "MDF_COVERAGE_OUT=" + covOut
+		}
 		mr.Dispatched = true
 		res, runErr, timedOut, cancelled := runWithOptionalTimeout(mCtx, opts.Timeout, rc.runner, CommandSpec{
 			Dir:      opts.Repo.Root,
@@ -3175,7 +3179,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			Env: []string{
 				rerunEnv,
 				"MDF_JUNIT_XML=" + junitOut,
-				"MDF_COVERAGE_OUT",
+				covEnv,
 				"MDF_REPORT_DIR",
 			},
 		})
