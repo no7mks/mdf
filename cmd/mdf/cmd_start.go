@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -353,15 +352,7 @@ func runStartWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 		}
 	}
 
-	env := dispatch.Envelope{
-		SchemaVersion: dispatch.SchemaVersion,
-		Command:       "start",
-		OK:            true,
-		Data:          res,
-		Warnings:      mergeUniqueWarnings(warnings),
-	}
-	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-	}
-	return nil
+	postStartHint, psWarns := worktree.BuildPostStartHint(res)
+	warnings = append(warnings, psWarns...)
+	return writeEnvelopeWithHint(ctx.Stdout, "start", res, postStartHint, mergeUniqueWarnings(warnings))
 }

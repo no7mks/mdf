@@ -121,6 +121,18 @@ func CollapseModulePaths(raw []string) []string {
 	return kept
 }
 
+// HooksConfig declares optional repository-relative project rule paths for passive
+// host-agent handoff at worktree creation and pre-finish delivery boundaries.
+type HooksConfig struct {
+	PostStart string `json:"post_start,omitempty"`
+	PreFinish string `json:"pre_finish,omitempty"`
+}
+
+// IsEmpty reports whether no project hook rule path is configured.
+func (h HooksConfig) IsEmpty() bool {
+	return h.PostStart == "" && h.PreFinish == ""
+}
+
 // RepoConfig represents the repository-scoped configuration loaded from .mdf/config.yaml.
 type RepoConfig struct {
 	Present            bool                    `json:"present"`
@@ -136,6 +148,7 @@ type RepoConfig struct {
 	DesignRules        []string                `json:"design_rules,omitempty"`
 	ReviewRules        []string                `json:"review_rules,omitempty"`
 	DisposableIgnored  []string                `json:"disposable_ignored,omitempty"`
+	Hooks              HooksConfig             `json:"hooks,omitempty"`
 	ReviewPolicy       ReviewPolicy            `json:"review_policy,omitempty"`
 	Verification       RepoVerification        `json:"verification,omitempty"`
 	Modules            map[string]ModuleConfig `json:"modules,omitempty"`
@@ -375,6 +388,12 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 				return RepoConfig{}, err
 			}
 			cfg.Verification = rv
+		case "hooks":
+			hc, err := parseHooks(v)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.Hooks = hc
 		case "modules":
 			mods, err := parseModules(v)
 			if err != nil {
@@ -441,6 +460,40 @@ func parseReviewPolicy(n *yamlNode) (ReviewPolicy, error) {
 		}
 	}
 	return rp, nil
+}
+
+func parseHooks(n *yamlNode) (HooksConfig, error) {
+	if n.kind != yamlMap {
+		return HooksConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: hooks must be a mapping", n.line))
+	}
+	var hc HooksConfig
+	for _, k := range n.keys {
+		v := n.fields[k]
+		switch k {
+		case "harness", "model", "effort":
+			return HooksConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in hooks", v.line, k))
+		case "post_start", "pre_finish":
+			s, err := yamlAsString(v, "hooks."+k)
+			if err != nil {
+				return HooksConfig{}, err
+			}
+			norm, err := NormalizeRepoPath(s)
+			if err != nil {
+				return HooksConfig{}, err
+			}
+			if norm == "." {
+				return HooksConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: hooks.%s must be a file path, not '.'", v.line, k))
+			}
+			if k == "post_start" {
+				hc.PostStart = norm
+			} else {
+				hc.PreFinish = norm
+			}
+		default:
+			return HooksConfig{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown hooks key %q", v.line, k))
+		}
+	}
+	return hc, nil
 }
 
 func parseRepoVerification(n *yamlNode) (RepoVerification, error) {
@@ -703,6 +756,7 @@ var repoOnlyKeys = map[string]struct{}{
 	"design_rules":         {},
 	"review_rules":         {},
 	"disposable_ignored":   {},
+	"hooks":                {},
 	"review_policy":        {},
 	"verification":         {},
 	"modules":              {},

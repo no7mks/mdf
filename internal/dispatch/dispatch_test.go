@@ -79,8 +79,33 @@ func TestWriteJSONDeterministicAndNoHTMLEscape(t *testing.T) {
 	if !strings.Contains(buf2.String(), `"schema_version": "custom.v4"`) {
 		t.Errorf("expected custom schema_version preserved, got:\n%s", buf2.String())
 	}
-	if strings.Contains(buf2.String(), `"rules"`) || strings.Contains(buf2.String(), `"trust_boundaries"`) {
-		t.Errorf("expected empty rules/trust_boundaries omitted, got:\n%s", buf2.String())
+	if strings.Contains(buf2.String(), `"rules"`) || strings.Contains(buf2.String(), `"trust_boundaries"`) ||
+		strings.Contains(buf2.String(), `"source_worktree"`) || strings.Contains(buf2.String(), `"worktree_path"`) ||
+		strings.Contains(buf2.String(), `"followup_args"`) || strings.Contains(buf2.String(), `"followup_command"`) {
+		t.Errorf("expected empty optional hint fields omitted, got:\n%s", buf2.String())
+	}
+
+	var buf3 bytes.Buffer
+	env3 := dispatch.Envelope{
+		Command: "start",
+		OK:      true,
+		Data:    map[string]any{},
+		DispatchHint: &dispatch.Hint{
+			Role:            "post_start",
+			Rules:           []string{".mdf/hooks/post-start.md"},
+			SourceWorktree:  "/repo",
+			WorktreePath:    "/repo-worktrees/feat-a",
+			FollowupArgs:    []string{"fix", "--once"},
+			FollowupCommand: "mdf fix --once",
+		},
+	}
+	if err := dispatch.WriteJSON(&buf3, env3); err != nil {
+		t.Fatalf("WriteJSON(post_start) failed: %v", err)
+	}
+	for _, want := range []string{`"source_worktree": "/repo"`, `"worktree_path": "/repo-worktrees/feat-a"`, `"followup_args"`, `"followup_command": "mdf fix --once"`} {
+		if !strings.Contains(buf3.String(), want) {
+			t.Errorf("expected %s in post_start envelope, got:\n%s", want, buf3.String())
+		}
 	}
 }
 

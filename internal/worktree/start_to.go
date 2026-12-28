@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
@@ -57,15 +58,16 @@ type StartOptions struct {
 
 // StartResult reports the created delivery branch, sibling worktree path, and metadata.
 type StartResult struct {
-	Slug         string `json:"slug"`
-	Branch       string `json:"branch"`
-	TargetRef    string `json:"target_ref"`
-	BaseOID      string `json:"base_oid"`
-	WorktreePath string `json:"worktree_path"`
-	CommonDir    string `json:"common_dir"`
-	IssueRef     string `json:"issue_ref,omitempty"`
-	StorePath    string `json:"store_path"`
-	StoreRebuilt bool   `json:"store_rebuilt,omitempty"`
+	Slug               string `json:"slug"`
+	Branch             string `json:"branch"`
+	TargetRef          string `json:"target_ref"`
+	BaseOID            string `json:"base_oid"`
+	SourceWorktreePath string `json:"source_worktree_path,omitempty"`
+	WorktreePath       string `json:"worktree_path"`
+	CommonDir          string `json:"common_dir"`
+	IssueRef           string `json:"issue_ref,omitempty"`
+	StorePath          string `json:"store_path"`
+	StoreRebuilt       bool   `json:"store_rebuilt,omitempty"`
 }
 
 // ToOptions configures `mdf to <target>`.
@@ -304,17 +306,57 @@ func Start(opts StartOptions) (StartResult, error) {
 		return StartResult{}, err
 	}
 
+	srcWT := topo.CurrentRoot
+	if srcWT == "" && !topo.MainIsBare {
+		srcWT = topo.MainRoot
+	}
 	return StartResult{
-		Slug:         slug,
-		Branch:       opts.Branch,
-		TargetRef:    targetRef,
-		BaseOID:      baseOID,
-		WorktreePath: wtPath,
-		CommonDir:    topo.CommonDir,
-		IssueRef:     meta.IssueRef,
-		StorePath:    st.Path(),
-		StoreRebuilt: rebuilt,
+		Slug:               slug,
+		Branch:             opts.Branch,
+		TargetRef:          targetRef,
+		BaseOID:            baseOID,
+		SourceWorktreePath: CanonicalPath(srcWT),
+		WorktreePath:       wtPath,
+		CommonDir:          topo.CommonDir,
+		IssueRef:           meta.IssueRef,
+		StorePath:          st.Path(),
+		StoreRebuilt:       rebuilt,
 	}, nil
+}
+
+// BuildPostStartHint inspects the newly created worktree's .mdf/config.yaml and returns
+// a passive post_start dispatch hint when hooks.post_start is configured.
+// Core never reads/copies private files or executes rules.
+func BuildPostStartHint(res StartResult) (*dispatch.Hint, []string) {
+	cfg, err := config.LoadRepoConfig(res.WorktreePath)
+	if err != nil {
+		return nil, []string{fmt.Sprintf("post_start hook check skipped: %v", err)}
+	}
+	rulePath := cfg.Hooks.PostStart
+	if rulePath == "" {
+		return nil, nil
+	}
+	var warnings []string
+	srcWT := CanonicalPath(res.SourceWorktreePath)
+	wtPath := CanonicalPath(res.WorktreePath)
+	if srcWT == "" {
+		warnings = append(warnings, "post_start rule configured but source worktree is unavailable (bare repository)")
+	}
+	fullRule := filepath.Join(wtPath, filepath.FromSlash(rulePath))
+	if fi, statErr := os.Lstat(fullRule); statErr != nil {
+		warnings = append(warnings, fmt.Sprintf("post_start rule %q is missing in %s", rulePath, wtPath))
+	} else if !fi.Mode().IsRegular() {
+		warnings = append(warnings, fmt.Sprintf("post_start rule %q is not a regular file in %s", rulePath, wtPath))
+	}
+	return &dispatch.Hint{
+		Role:           "post_start",
+		Scope:          []string{wtPath},
+		Rules:          []string{rulePath},
+		SourceWorktree: srcWT,
+		WorktreePath:   wtPath,
+		ReadOnly:       false,
+		DisclosureRule: "Read and follow the post_start rule in the host agent; Core does not read or copy private files or execute rules; if handling fails, keep the created worktree for retry.",
+	}, warnings
 }
 
 // To locates and reuses an existing branch/worktree (creating a sibling worktree if an

@@ -131,8 +131,8 @@ func evaluateRelease(
 		plan.Check = DomainGate{Status: GateBlocked, Candidate: "worktree", Reason: "pin_mismatch"}
 	}
 
-	// Pre-Publish W gates: Full verify + incremental CR (C..W) + Fact.
-	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, false, &plan); err != nil {
+	// Pre-Publish W gates: Full verify + incremental CR (C..W) + PreFinish + Fact.
+	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, false, in.EffectiveConfig.Repo.Hooks.PreFinish, &plan); err != nil {
 		return Plan{}, err
 	} else if blocked {
 		return applyUntil(plan, in.Until), nil
@@ -149,13 +149,16 @@ func evalReleaseTripleGates(
 	loader *fact.BlobLoader,
 	routeState RouteState,
 	isHead bool,
+	preFinishRulePath string,
 	plan *Plan,
 ) (blocked bool, err error) {
 	vCand, crCand, faCand, candName := verify.CandidateWorktree, review.CandidateWorktree, fact.CandidateWorktree, "worktree"
 	vAct, crAct, faAct := "run_verify_full", "run_code_review", "run_fact_audit"
+	pfTree, pfScope := in.Probe.W, in.Projection.Worktree
 	if isHead {
 		vCand, crCand, faCand, candName = verify.CandidateHead, review.CandidateHead, fact.CandidateHead, "head"
 		vAct, crAct, faAct = "reconcile_head_verify", "reconcile_head_code_review", "reconcile_head_fact"
+		pfTree, pfScope = in.Probe.H, in.Projection.Head
 	}
 
 	vGate, err := evalVerifyGateWithFull(in, vCand, routeState, true)
@@ -171,6 +174,11 @@ func evalReleaseTripleGates(
 	plan.CodeReview = crGate
 	plan.Warnings = append(plan.Warnings, crWarns...)
 
+	pfGate, pfHint, pfWarns := evalPreFinishGate(in.Repo.Root, preFinishRulePath, pfTree, pfScope, candName, in.PreFinishHandled)
+	plan.PreFinish = pfGate
+	plan.Warnings = append(plan.Warnings, pfWarns...)
+	pfUnsatisfied := pfGate != nil && !pfGate.Status.IsSatisfied()
+
 	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, faCand, routeState)
 	if err != nil {
 		return false, err
@@ -178,7 +186,7 @@ func evalReleaseTripleGates(
 	plan.Fact = faGate
 	plan.Warnings = append(plan.Warnings, faWarns...)
 
-	if plan.Verify.Status.IsSatisfied() && plan.CodeReview.Status.IsSatisfied() && plan.Fact.Status.IsSatisfied() {
+	if plan.Verify.Status.IsSatisfied() && plan.CodeReview.Status.IsSatisfied() && !pfUnsatisfied && plan.Fact.Status.IsSatisfied() {
 		return false, nil
 	}
 	if plan.Check.Status == "" {
@@ -190,11 +198,14 @@ func evalReleaseTripleGates(
 		plan.NextStage, plan.NextAction = StageVerify, vAct
 	case !plan.CodeReview.Status.IsSatisfied():
 		plan.NextStage, plan.NextAction, hint = StageCodeReview, crAct, crHint
+	case pfUnsatisfied:
+		plan.NextStage, plan.NextAction, hint = StagePreFinish, "run_pre_finish", pfHint
+		plan.BlockReason = "pre_finish_required"
 	default:
 		plan.NextStage, plan.NextAction, hint = StageFact, faAct, faHint
 	}
 	plan.DispatchHint = hint
-	if isHead {
+	if isHead && plan.NextStage != StagePreFinish {
 		plan.BlockReason = "head_gate_unclosed"
 		if !in.Projection.HeadMatchesWorktree && len(in.Projection.WorktreeDivergedPath) > 0 {
 			plan.RelevantWHDiverged = append([]string(nil), in.Projection.WorktreeDivergedPath...)
@@ -250,7 +261,7 @@ func evaluateReleaseHeadGates(
 		plan.Check = DomainGate{Status: GateBlocked, Candidate: "head", Reason: "pin_mismatch"}
 	}
 
-	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, true, &plan); err != nil {
+	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, true, headCfg.Hooks.PreFinish, &plan); err != nil {
 		return Plan{}, err
 	} else if blocked {
 		return applyUntil(plan, in.Until), nil

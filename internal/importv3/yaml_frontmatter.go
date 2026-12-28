@@ -151,6 +151,15 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 	writeList("", "design_rules", cfg.DesignRules)
 	writeList("", "review_rules", cfg.ReviewRules)
 	writeList("", "disposable_ignored", cfg.DisposableIgnored)
+	if !cfg.Hooks.IsEmpty() {
+		b.WriteString("hooks:\n")
+		if cfg.Hooks.PostStart != "" {
+			writeStr("  ", "post_start", cfg.Hooks.PostStart)
+		}
+		if cfg.Hooks.PreFinish != "" {
+			writeStr("  ", "pre_finish", cfg.Hooks.PreFinish)
+		}
+	}
 
 	if !cfg.Verification.IsEmpty() {
 		rv := cfg.Verification

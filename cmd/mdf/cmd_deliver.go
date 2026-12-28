@@ -8,7 +8,6 @@ import (
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/forge"
@@ -33,7 +32,7 @@ func newDeliverCommand(deps prWatchDeps) Command {
 		Name:    "deliver",
 		Group:   "delivery",
 		Summary: "按唯一路由表推进普通交付流（支持 --once / --until / --yolo / --sudo / --hypothesis；pr 模式下 --yolo 提交 PR 后以 NoWatch 返回 submitted，需后续运行 mdf pr watch 与 mdf close-out）",
-		Usage:   "mdf deliver [--once] [--until <stage>] [--against <ref>] [--yolo] [--sudo <reason>] [--hypothesis <text>]",
+		Usage:   "mdf deliver [--once] [--until <stage>] [--against <ref>] [--yolo] [--pre-finish-handled] [--sudo <reason>] [--hypothesis <text>]",
 		Run: func(ctx *Context, args []string) error {
 			return runDeliver(ctx, args, false, deps)
 		},
@@ -41,11 +40,12 @@ func newDeliverCommand(deps prWatchDeps) Command {
 }
 
 type deliverCLIArgs struct {
-	once       bool
-	until      route.Stage
-	against    string
-	yolo       bool
-	sudo       string
+	once             bool
+	until            route.Stage
+	against          string
+	yolo             bool
+	preFinishHandled bool
+	sudo             string
 	hypothesis string
 	repoSlug   string
 	repoRef    forge.RepoRef
@@ -102,6 +102,11 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 				return deliverCLIArgs{}, err
 			}
 			out.yolo = true
+		case preFinishHandledFlag:
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return deliverCLIArgs{}, err
+			}
+			out.preFinishHandled = true
 		case "--sudo":
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
@@ -141,9 +146,11 @@ type deliverOutput struct {
 	Skip          *route.SkipRecord `json:"skip,omitempty"`
 	Verify        *verify.Report    `json:"verify,omitempty"`
 	Merge         *pr.MergeResult   `json:"merge,omitempty"`
-	Submit        *pr.SubmitResult  `json:"submit,omitempty"`
-	Landing       *pr.LandingState  `json:"landing,omitempty"`
-	Route         route.Plan        `json:"route"`
+	Submit          *pr.SubmitResult  `json:"submit,omitempty"`
+	Landing         *pr.LandingState  `json:"landing,omitempty"`
+	FollowupArgs    []string          `json:"followup_args,omitempty"`
+	FollowupCommand string            `json:"followup_command,omitempty"`
+	Route           route.Plan        `json:"route"`
 }
 
 func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) error {
@@ -241,6 +248,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			RequiredTests:        resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
 			RequireFreshExternal: true,
 			FreshExternalDigests: freshExternalDigests,
+			PreFinishHandled:     parsed.preFinishHandled,
 			GitRunner:            gitRunner,
 			Loader:               loader,
 		})
@@ -286,22 +294,12 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 	}
 
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
+		attachDeliverPreFinishFollowup(cmdName, parsed, status, &plan, &out)
 		out.Status = status
 		out.StepsExecuted = stepsExecuted
 		out.Verify = lastVerify
 		out.Route = plan
-		env := dispatch.Envelope{
-			SchemaVersion: dispatch.SchemaVersion,
-			Command:       cmdName,
-			OK:            true,
-			Data:          out,
-			DispatchHint:  plan.DispatchHint,
-			Warnings:      mergeUniqueWarnings(initialWarnings, plan.Warnings),
-		}
-		if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-		}
-		return nil
+		return writeEnvelopeWithHint(ctx.Stdout, cmdName, out, plan.DispatchHint, mergeUniqueWarnings(initialWarnings, plan.Warnings))
 	}
 
 	// Bounded deterministic advancement loop (at most 8 transitions in a single CLI invocation).
@@ -449,8 +447,8 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			return writeDeliver("already_merged", plan, deliverOutput{Landing: confirmedLanding})
 
-		case route.StageImplement, route.StageCodeReview, route.StageFact:
-			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM gates (N11).
+		case route.StageImplement, route.StageCodeReview, route.StagePreFinish, route.StageFact:
+			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM or pre_finish gates (N11).
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
 
 		case route.StageConsolidate:

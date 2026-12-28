@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/release"
@@ -158,17 +157,9 @@ func runStartRelease(ctx *Context, args []string) error {
 		return err
 	}
 
-	env := dispatch.Envelope{
-		SchemaVersion: dispatch.SchemaVersion,
-		Command:       "start",
-		OK:            true,
-		Data: startReleaseOutput{
-			StartResult: startRes,
-			Release:     meta,
-		},
-	}
-	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-	}
-	return nil
+	postStartHint, psWarns := worktree.BuildPostStartHint(startRes)
+	return writeEnvelopeWithHint(ctx.Stdout, "start", startReleaseOutput{
+		StartResult: startRes,
+		Release:     meta,
+	}, postStartHint, mergeUniqueWarnings(psWarns))
 }

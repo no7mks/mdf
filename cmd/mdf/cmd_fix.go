@@ -34,7 +34,7 @@ func newFixCommand(wiDeps workItemDeps, prDeps prWatchDeps) Command {
 		Name:    "fix",
 		Group:   "delivery",
 		Summary: "面向 Bug 工作项的一站式修复入口（校验 [Bug] 与阻塞、建树/补齐绑定并委托 deliver 推进）",
-		Usage:   "mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]",
+		Usage:   "mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--pre-finish-handled] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]",
 		Run: func(ctx *Context, args []string) error {
 			return runFix(ctx, args, wiDeps, prDeps)
 		},
@@ -48,9 +48,10 @@ type fixCLIArgs struct {
 	requireTests []workitem.RegressionSpec
 	partial      bool
 	until        string
-	once         bool
-	yolo         bool
-	sudo         string
+	once             bool
+	yolo             bool
+	preFinishHandled bool
+	sudo             string
 	hypothesis   string
 	repoSlug     string
 	repoRef      forge.RepoRef
@@ -116,6 +117,11 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 				return fixCLIArgs{}, err
 			}
 			out.yolo = true
+		case preFinishHandledFlag:
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return fixCLIArgs{}, err
+			}
+			out.preFinishHandled = true
 		case "--sudo":
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
@@ -411,6 +417,17 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 				return err
 			}
 			extraWarnings = append(extraWarnings, syncWorkItemStatusBestEffort(bg, client, item.ID, forge.StatusInProgress)...)
+			if postStartHint, psWarns := worktree.BuildPostStartHint(startRes); postStartHint != nil {
+				extraWarnings = append(extraWarnings, psWarns...)
+				fArgs := buildFixPostStartFollowupArgs(parsed)
+				hint, fCmd := attachFollowupToHint(postStartHint, fArgs)
+				return writeEnvelopeWithHint(ctx.Stdout, "fix", fixPostStartOutput{
+					Status:          "awaiting_agent",
+					Worktree:        startRes,
+					FollowupArgs:    fArgs,
+					FollowupCommand: fCmd,
+				}, hint, mergeUniqueWarnings(extraWarnings))
+			}
 			deliverWorkDir = startRes.WorktreePath
 		}
 	} else {
@@ -444,6 +461,9 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 	}
 	if parsed.yolo {
 		deliverArgs = append(deliverArgs, "--yolo")
+	}
+	if parsed.preFinishHandled {
+		deliverArgs = append(deliverArgs, preFinishHandledFlag)
 	}
 	if parsed.sudo != "" {
 		deliverArgs = append(deliverArgs, "--sudo", parsed.sudo)

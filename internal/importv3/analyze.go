@@ -973,10 +973,11 @@ func buildV4Config(
 	cfg.DesignRules = dedupeSortedStrings(designRules)
 	cfg.ReviewRules = dedupeSortedStrings(reviewRules)
 
-	// Unmapped manifest sections disclosure.
-	if manifest.Get("hooks") != nil {
-		a.UnmappedItems = append(a.UnmappedItems, "manifest.hooks")
+	// Project-level passive hook rules (only valid type: rule entries are migrated).
+	if err := parseImportV3Hooks(manifest, tree, &cfg, a); err != nil {
+		return config.RepoConfig{}, err
 	}
+	// Unmapped manifest sections disclosure.
 	if manifest.Get("fast_lane") != nil {
 		a.UnmappedItems = append(a.UnmappedItems, "manifest.fast_lane")
 	}

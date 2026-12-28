@@ -34,6 +34,7 @@ const (
 	StageImplement    Stage = "implement"
 	StageVerify       Stage = "verify"
 	StageCodeReview   Stage = "code-review"
+	StagePreFinish    Stage = "pre-finish"
 	StageFact         Stage = "fact"
 	StageConsolidate  Stage = "consolidate"
 	StageCheck        Stage = "check"
@@ -51,14 +52,15 @@ var stageOrder = map[Stage]int{
 	StageImplement:    3,
 	StageVerify:       4,
 	StageCodeReview:   5,
-	StageFact:         6,
-	StageConsolidate:  7,
-	StageCheck:        8,
-	StagePublish:      9,
-	StagePR:           9,
-	StageMerge:        9,
-	StageCloseOut:     10,
-	StageDone:         11,
+	StagePreFinish:    6,
+	StageFact:         7,
+	StageConsolidate:  8,
+	StageCheck:        9,
+	StagePublish:      10,
+	StagePR:           10,
+	StageMerge:        10,
+	StageCloseOut:     11,
+	StageDone:         12,
 }
 
 var releaseStageOrder = map[Stage]int{
@@ -66,13 +68,14 @@ var releaseStageOrder = map[Stage]int{
 	StageConsolidate: 1,
 	StageVerify:      2,
 	StageCodeReview:  3,
-	StageFact:        4,
-	StageCheck:       5,
-	StagePublish:     6,
-	StagePR:          7,
-	StageMerge:       7,
-	StageCloseOut:    8,
-	StageDone:        9,
+	StagePreFinish:   4,
+	StageFact:        5,
+	StageCheck:       6,
+	StagePublish:     7,
+	StagePR:          8,
+	StageMerge:       8,
+	StageCloseOut:    9,
+	StageDone:        10,
 }
 
 // NormalizeStage maps canonical stage names and familiar aliases to a Stage constant.
@@ -91,6 +94,8 @@ func NormalizeStage(raw string) (Stage, error) {
 		return StageVerify, nil
 	case "code-review", "code_review", "cr":
 		return StageCodeReview, nil
+	case "pre-finish", "pre_finish":
+		return StagePreFinish, nil
 	case "fact", "fa", "fact-audit", "fact_audit", "fu", "fact-update", "fact_update":
 		return StageFact, nil
 	case "consolidate":
@@ -189,6 +194,7 @@ type Input struct {
 	RequiredTests        map[string][]string
 	RequireFreshExternal bool
 	FreshExternalDigests map[string]string
+	PreFinishHandled     bool
 	GitRunner            gitprobe.GitRunner
 	Loader               *fact.BlobLoader
 }
@@ -220,6 +226,7 @@ type Plan struct {
 	RelevantWHDiverged []string          `json:"relevant_wh_diverged,omitempty"`
 	Verify             DomainGate        `json:"verify"`
 	CodeReview         DomainGate        `json:"code_review"`
+	PreFinish          *DomainGate       `json:"pre_finish,omitempty"`
 	Fact               DomainGate        `json:"fact"`
 	Check              DomainGate        `json:"check"`
 	CheckFindings      []check.Finding   `json:"check_findings,omitempty"`
@@ -293,6 +300,10 @@ func Evaluate(ctx context.Context, in Input) (Plan, error) {
 			bypass := DomainGate{Status: GateBypassedRM, Candidate: "head", Reason: "remote_merged"}
 			plan.Verify = bypass
 			plan.CodeReview = bypass
+			if in.EffectiveConfig.Repo.Hooks.PreFinish != "" {
+				pfBypass := bypass
+				plan.PreFinish = &pfBypass
+			}
 			plan.Fact = bypass
 			plan.Check = bypass
 			plan.NextStage = StageCloseOut
@@ -412,6 +423,11 @@ func evaluateNormalDelivery(
 	plan.CodeReview = crGate
 	plan.Warnings = append(plan.Warnings, crWarns...)
 
+	pfGate, pfHint, pfWarns := evalPreFinishGate(in.Repo.Root, in.EffectiveConfig.Repo.Hooks.PreFinish, in.Probe.W, in.Projection.Worktree, "worktree", in.PreFinishHandled)
+	plan.PreFinish = pfGate
+	plan.Warnings = append(plan.Warnings, pfWarns...)
+	pfUnsatisfied := pfGate != nil && !pfGate.Status.IsSatisfied()
+
 	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, fact.CandidateWorktree, routeState)
 	if err != nil {
 		return Plan{}, err
@@ -419,9 +435,9 @@ func evaluateNormalDelivery(
 	plan.Fact = faGate
 	plan.Warnings = append(plan.Warnings, faWarns...)
 
-	// If any of the 3 W domains is unsatisfied:
-	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || !plan.Fact.Status.IsSatisfied() {
-		// ModeStatus hot-path zero-doc-scan guard: NEVER call check.Run before all 3 domains pass!
+	// If any of the W domains is unsatisfied:
+	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || pfUnsatisfied || !plan.Fact.Status.IsSatisfied() {
+		// ModeStatus hot-path zero-doc-scan guard: NEVER call check.Run before all gates pass!
 		if plan.Check.Status == "" {
 			if in.Projection.Worktree.Check.EmptyScope && !hasDeletedTreeDiff(wDiffs) && !wPinActive {
 				plan.Check = DomainGate{Status: GateEmpty, Candidate: "worktree"}
@@ -437,22 +453,31 @@ func evaluateNormalDelivery(
 		case !plan.CodeReview.Status.IsSatisfied():
 			plan.NextStage = StageCodeReview
 			plan.NextAction = "run_code_review"
+		case pfUnsatisfied:
+			plan.NextStage = StagePreFinish
+			plan.NextAction = "run_pre_finish"
+			plan.BlockReason = "pre_finish_required"
 		default:
 			plan.NextStage = StageFact
 			plan.NextAction = "run_fact_audit"
 		}
 
-		// N1: ModeStatus DispatchHint points to first pending LLM Agent role (compatible with cmd_status_test.go:176).
+		// N1: ModeStatus DispatchHint points to first pending host/agent role (compatible with cmd_status_test.go:176).
 		if mode == ModeStatus {
 			if !plan.CodeReview.Status.IsSatisfied() {
 				plan.DispatchHint = crHint
+			} else if pfUnsatisfied {
+				plan.DispatchHint = pfHint
 			} else if !plan.Fact.Status.IsSatisfied() {
 				plan.DispatchHint = faHint
 			}
 		} else {
-			if plan.NextStage == StageCodeReview {
+			switch plan.NextStage {
+			case StageCodeReview:
 				plan.DispatchHint = crHint
-			} else if plan.NextStage == StageFact {
+			case StagePreFinish:
+				plan.DispatchHint = pfHint
+			case StageFact:
 				plan.DispatchHint = faHint
 			}
 		}
@@ -518,6 +543,11 @@ func evaluateHeadGates(
 	plan.CodeReview = crGate
 	plan.Warnings = append(plan.Warnings, crWarns...)
 
+	pfGate, pfHint, pfWarns := evalPreFinishGate(in.Repo.Root, headCfg.Hooks.PreFinish, in.Probe.H, in.Projection.Head, "head", in.PreFinishHandled)
+	plan.PreFinish = pfGate
+	plan.Warnings = append(plan.Warnings, pfWarns...)
+	pfUnsatisfied := pfGate != nil && !pfGate.Status.IsSatisfied()
+
 	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, fact.CandidateHead, routeState)
 	if err != nil {
 		return Plan{}, err
@@ -525,11 +555,7 @@ func evaluateHeadGates(
 	plan.Fact = faGate
 	plan.Warnings = append(plan.Warnings, faWarns...)
 
-	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || !plan.Fact.Status.IsSatisfied() {
-		if !in.Projection.HeadMatchesWorktree && len(in.Projection.WorktreeDivergedPath) > 0 {
-			plan.RelevantWHDiverged = append([]string(nil), in.Projection.WorktreeDivergedPath...)
-		}
-		plan.BlockReason = "head_gate_unclosed"
+	if !plan.Verify.Status.IsSatisfied() || !plan.CodeReview.Status.IsSatisfied() || pfUnsatisfied || !plan.Fact.Status.IsSatisfied() {
 		if plan.Check.Status == "" {
 			plan.Check = DomainGate{Status: GatePending, Candidate: "head", Reason: "deferred_until_gates_pass"}
 		}
@@ -541,13 +567,22 @@ func evaluateHeadGates(
 			plan.NextStage = StageCodeReview
 			plan.NextAction = "reconcile_head_code_review"
 			plan.DispatchHint = crHint
+		case pfUnsatisfied:
+			plan.NextStage = StagePreFinish
+			plan.NextAction = "run_pre_finish"
+			plan.BlockReason = "pre_finish_required"
+			plan.DispatchHint = pfHint
 		default:
 			plan.NextStage = StageFact
 			plan.NextAction = "reconcile_head_fact"
 			plan.DispatchHint = faHint
 		}
-		if len(plan.RelevantWHDiverged) > 0 {
-			plan.NextAction = "commit_verified_changes"
+		if plan.NextStage != StagePreFinish {
+			plan.BlockReason = "head_gate_unclosed"
+			if !in.Projection.HeadMatchesWorktree && len(in.Projection.WorktreeDivergedPath) > 0 {
+				plan.RelevantWHDiverged = append([]string(nil), in.Projection.WorktreeDivergedPath...)
+				plan.NextAction = "commit_verified_changes"
+			}
 		}
 		return applyUntil(plan, in.Until), nil
 	}
@@ -804,6 +839,39 @@ func evalReviewGate(ctx context.Context, in Input, slug string, cand review.Cand
 		Reason:        rep.Reason,
 		FindingsCount: rep.BlockingOpenCount,
 	}, hint, rep.Warnings, nil
+}
+
+func evalPreFinishGate(
+	repoRoot string,
+	rulePath string,
+	tree gitprobe.TreeView,
+	cand scope.CandidateScope,
+	candName string,
+	handled bool,
+) (*DomainGate, *dispatch.Hint, []string) {
+	if rulePath == "" {
+		return nil, nil, nil
+	}
+	hasBusiness := !cand.CodeReview.EmptyScope || !cand.Verify.EmptyScope
+	if !hasBusiness {
+		return &DomainGate{Status: GateEmpty, Candidate: candName}, nil, nil
+	}
+	if handled {
+		return &DomainGate{Status: GatePassed, Candidate: candName, Reason: "pre_finish_handled"}, nil, nil
+	}
+	var warnings []string
+	if e, ok := tree.Get(rulePath); !ok || !factindex.IsRegularMode(e.Mode) {
+		warnings = append(warnings, fmt.Sprintf("pre_finish rule %q is missing or not a regular file", rulePath))
+	}
+	wtPath := worktree.CanonicalPath(repoRoot)
+	hint := &dispatch.Hint{
+		Role:           "pre_finish",
+		Rules:          []string{rulePath},
+		WorktreePath:   wtPath,
+		ReadOnly:       false,
+		DisclosureRule: "Read and follow the pre_finish rule in the host agent at worktree_path; Core does not read private files or execute rules; on failure keep the workspace for retry; after handling, resume with the CLI-provided --pre-finish-handled flag for this delivery only.",
+	}
+	return &DomainGate{Status: GatePending, Candidate: candName, Reason: "pre_finish_required"}, hint, warnings
 }
 
 func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Candidate, st RouteState) (DomainGate, *dispatch.Hint, []string, error) {
