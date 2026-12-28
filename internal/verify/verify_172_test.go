@@ -946,3 +946,264 @@ verification:
 		testutil.AssertErrCode(t, err, ErrVerifyFailed)
 	})
 }
+
+func TestIssue172Review3Regressions(t *testing.T) {
+	t.Parallel()
+
+	// 1) Top-level release coverage_targets must still apply when a module declares an independent
+	// release test_cmd/coverage_cmd without its own release threshold (global-0..4 + lint-only repo),
+	// and replaced repo daily smoke thresholds must NOT leak onto a lint-only repo (v3-repo-smoke-lint).
+	t.Run("top_level_release_threshold_and_replaced_smoke_lint", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n")
+		writeFileRel(t, dir, "pkg/app/a.go", "package app\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+
+		makeGlobalCfg := func(lintCmd string, useCovCmd bool) config.RepoConfig {
+			rel := &config.ModuleReleaseVerification{TestCmd: "sh rel.sh $MDF_COVERAGE_OUT"}
+			if useCovCmd {
+				rel = &config.ModuleReleaseVerification{CoverageCmd: "sh rel-cov.sh $MDF_COVERAGE_OUT"}
+			}
+			return config.RepoConfig{
+				Present: true, Trunk: "v4", MergeMode: "pr",
+				Verification: config.RepoVerification{
+					LintCmd: lintCmd,
+					Release: &config.ReleaseVerification{
+						CoverageTargets: map[string]float64{"lines": 90},
+					},
+				},
+				Modules: map[string]config.ModuleConfig{
+					"app": {
+						Path:    "pkg/app",
+						TestCmd: "sh daily.sh",
+						Release: rel,
+					},
+				},
+			}
+		}
+
+		// global-0..3 + global-cov-cmd + global-with-lint
+		cases := []struct {
+			name      string
+			lintCmd   string
+			useCovCmd bool
+			covBody   string
+			wantErr   bool
+			wantRsn   string
+		}{
+			{name: "global-0_lines_85", covBody: `{"metrics":{"lines":{"covered":85,"total":100}}}`, wantErr: true, wantRsn: "coverage_below_threshold"},
+			{name: "global-1_statements_only", covBody: `mode: set` + "\n" + `pkg/app/a.go:1.1,10.2 10 1` + "\n", wantErr: true, wantRsn: "coverage_metric_missing"},
+			{name: "global-2_no_output", covBody: "", wantErr: true, wantRsn: "coverage_missing"},
+			{name: "global-3_lines_95", covBody: `{"metrics":{"lines":{"covered":95,"total":100}}}`, wantErr: false},
+			{name: "global-4_rel_cov_cmd_85", useCovCmd: true, covBody: `{"metrics":{"lines":{"covered":85,"total":100}}}`, wantErr: true, wantRsn: "coverage_below_threshold"},
+			{name: "global-with-lint_85", lintCmd: "echo lint", covBody: `{"metrics":{"lines":{"covered":85,"total":100}}}`, wantErr: true, wantRsn: "coverage_below_threshold"},
+			{name: "global-with-lint_95", lintCmd: "echo lint", covBody: `{"metrics":{"lines":{"covered":95,"total":100}}}`, wantErr: false},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := makeGlobalCfg(tc.lintCmd, tc.useCovCmd)
+				runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+					if tc.covBody != "" {
+						if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+							_ = os.WriteFile(p, []byte(tc.covBody), 0o600)
+						}
+					}
+					return CommandResult{ExitCode: 0}, nil
+				}}
+				rep, err := Run(context.Background(), Options{
+					Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+					Probe: probe, Release: true, NoCache: true, Runner: runner,
+				})
+				if tc.wantErr {
+					testutil.AssertErrCode(t, err, ErrVerifyFailed)
+					if len(rep.Modules) != 1 || rep.Modules[0].Reason != tc.wantRsn {
+						t.Fatalf("%s: want reason=%q, got modules=%+v repo=%+v", tc.name, tc.wantRsn, rep.Modules, rep.RepoVerification)
+					}
+					if rep.Modules[0].EffectiveCoverageTargets["lines"] != 90 {
+						t.Fatalf("%s: want effective lines=90, got %+v", tc.name, rep.Modules[0].EffectiveCoverageTargets)
+					}
+				} else if err != nil || !rep.OK {
+					t.Fatalf("%s: unexpected failure: rep=%+v err=%v", tc.name, rep, err)
+				}
+				if tc.lintCmd != "" && rep.RepoVerification != nil && len(rep.RepoVerification.EffectiveCoverageTargets) != 0 {
+					t.Fatalf("%s: lint-only repo must not carry coverage targets: %+v", tc.name, rep.RepoVerification)
+				}
+			})
+		}
+
+		// mixed repo daily smoke + top-level release 90 + app independent release runner without threshold:
+		// app must enforce 90 while repo covers other.
+		cfgMixedTop := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Verification: config.RepoVerification{
+				TestCmd: "sh smoke.sh $MDF_COVERAGE_OUT",
+				Release: &config.ReleaseVerification{CoverageTargets: map[string]float64{"lines": 90}},
+			},
+			Modules: map[string]config.ModuleConfig{
+				"app":   {Path: "pkg/app", Release: &config.ModuleReleaseVerification{TestCmd: "sh app-rel.sh $MDF_COVERAGE_OUT"}},
+				"other": {Path: "pkg/other"},
+			},
+		}
+		repMixTop, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgMixedTop, TargetRef: "v4"},
+			Probe: probe, Release: true, NoCache: true,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+					pct := 95
+					if strings.Contains(spec.ShellCmd, "app-rel.sh") {
+						pct = 85
+					}
+					_ = os.WriteFile(p, []byte(fmt.Sprintf(`{"metrics":{"lines":{"covered":%d,"total":100}}}`, pct)), 0o600)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		var appRep *ModuleReport
+		for i := range repMixTop.Modules {
+			if repMixTop.Modules[i].Name == "app" {
+				appRep = &repMixTop.Modules[i]
+			}
+		}
+		if appRep == nil || appRep.Reason != "coverage_below_threshold" || appRep.EffectiveCoverageTargets["lines"] != 90 {
+			t.Fatalf("mixed top-level release 90 must fail app at 85%%: %+v", repMixTop.Modules)
+		}
+
+		// v3-repo-smoke-lint: repo has lint + daily smoke 90, all modules have release runner 80 ->
+		// lint-only repo must NOT carry replaced smoke 90 or fail coverage_cmd_missing.
+		cfgSmokeLint := config.RepoConfig{
+			Present: true, Trunk: "v4", MergeMode: "pr",
+			Verification: config.RepoVerification{
+				LintCmd:         "echo lint",
+				TestCmd:         "sh smoke.sh $MDF_COVERAGE_OUT",
+				CoverageTargets: map[string]float64{"lines": 90},
+			},
+			Modules: map[string]config.ModuleConfig{
+				"app": {
+					Path: "pkg/app",
+					Release: &config.ModuleReleaseVerification{
+						TestCmd:         "sh app-rel.sh $MDF_COVERAGE_OUT",
+						CoverageTargets: map[string]float64{"lines": 80},
+					},
+				},
+			},
+		}
+		repSL, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgSmokeLint, TargetRef: "v4"},
+			Probe: probe, Release: true, NoCache: true,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+					_ = os.WriteFile(p, []byte(`{"metrics":{"lines":{"covered":85,"total":100}}}`), 0o600)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		if err != nil || !repSL.OK {
+			t.Fatalf("v3-repo-smoke-lint: expected pass with app 85 >= 80 and lint-only repo, got rep=%+v err=%v", repSL, err)
+		}
+		if repSL.RepoVerification == nil || len(repSL.RepoVerification.EffectiveCoverageTargets) != 0 {
+			t.Fatalf("v3-repo-smoke-lint: lint-only repo must have empty coverage targets: %+v", repSL.RepoVerification)
+		}
+	})
+
+	// 2) Mixed repo + module release execution must route --require-test strictly via modOwnTest
+	// in report consumption, cache reads, and final verdict.
+	t.Run("mixed_execution_required_tests_per_mod_own_test", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n  other:\n    path: pkg/other\n")
+		writeFileRel(t, dir, "pkg/app/a.go", "package app\n")
+		writeFileRel(t, dir, "pkg/other/o.go", "package other\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+
+		req := map[string][]string{"app": {"TestRelease"}}
+		makeCfg := func(otherOwn bool) config.RepoConfig {
+			other := config.ModuleConfig{Path: "pkg/other"}
+			if otherOwn {
+				other.Release = &config.ModuleReleaseVerification{TestCmd: "sh other-rel.sh"}
+			}
+			return config.RepoConfig{
+				Present: true, Trunk: "v4", MergeMode: "pr",
+				Verification: config.RepoVerification{TestCmd: "sh repo-t.sh"},
+				Modules: map[string]config.ModuleConfig{
+					"app":   {Path: "pkg/app", Release: &config.ModuleReleaseVerification{TestCmd: "sh app-rel.sh"}},
+					"other": other,
+				},
+			}
+		}
+		writeJUnit := func(env []string, pkg, name, body string) {
+			if p, ok := envLookup(env, "MDF_JUNIT_XML"); ok {
+				xml := fmt.Sprintf(`<testsuite name="%s"><testcase classname="%s" name="%s">%s</testcase></testsuite>`, pkg, pkg, name, body)
+				_ = os.WriteFile(p, []byte(xml), 0o600)
+			}
+		}
+
+		// required-mod: app passes TestRelease in its own report; repo report only has other:TestOther -> PASS (+ cache hit)!
+		cfgMixed := makeCfg(false)
+		effMixed := config.EffectiveConfig{Repo: cfgMixed, TargetRef: "v4"}
+		repMod, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: effMixed, Probe: probe, Release: true, NoCache: true, RequiredTests: req,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if strings.Contains(spec.ShellCmd, "app-rel.sh") {
+					writeJUnit(spec.Env, "pkg/app", "TestRelease", "")
+				} else {
+					writeJUnit(spec.Env, "pkg/other", "TestOther", "")
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		if err != nil || !repMod.OK || len(repMod.UnmetRequiredTests) != 0 {
+			t.Fatalf("required-mod: app own TestRelease pass must satisfy requirement: rep=%+v err=%v", repMod, err)
+		}
+		if cc, err := CheckCache(Options{Repo: repo, EffectiveConfig: effMixed, Probe: probe, Release: true, RequiredTests: req}); err != nil || !cc.AllCached || len(cc.UnmetRequiredTests) != 0 {
+			t.Fatalf("required-mod CheckCache must hit app slot: cc=%+v err=%v", cc, err)
+		}
+
+		// required-skip: repo report has app:TestRelease passed, but app's own release report skipped TestRelease -> FAIL (+ cache miss)!
+		repSkip, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: effMixed, Probe: probe, Release: true, NoCache: true, RequiredTests: req,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if strings.Contains(spec.ShellCmd, "app-rel.sh") {
+					writeJUnit(spec.Env, "pkg/app", "TestRelease", "<skipped/>")
+				} else {
+					writeJUnit(spec.Env, "pkg/app", "TestRelease", "")
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if len(repSkip.UnmetRequiredTests) == 0 || repSkip.UnmetRequiredTests[0].Module != "app" || repSkip.UnmetRequiredTests[0].Status != "skipped" {
+			t.Fatalf("required-skip: must reject app skipped TestRelease even when repo passed it: %+v", repSkip.UnmetRequiredTests)
+		}
+		if cc, _ := CheckCache(Options{Repo: repo, EffectiveConfig: effMixed, Probe: probe, Release: true, RequiredTests: req}); cc.AllCached || len(cc.UnmetRequiredTests) == 0 {
+			t.Fatalf("required-skip CheckCache must NOT accept repo pass for app: %+v", cc)
+		}
+
+		// required-control: both modules have own release runner -> app pass still succeeds.
+		cfgCtrl := makeCfg(true)
+		repCtrl, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgCtrl, TargetRef: "v4"}, Probe: probe, Release: true, NoCache: true, RequiredTests: req,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if strings.Contains(spec.ShellCmd, "app-rel.sh") {
+					writeJUnit(spec.Env, "pkg/app", "TestRelease", "")
+				} else {
+					writeJUnit(spec.Env, "pkg/other", "TestOther", "")
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		if err != nil || !repCtrl.OK {
+			t.Fatalf("required-control: expected pass, got rep=%+v err=%v", repCtrl, err)
+		}
+	})
+}

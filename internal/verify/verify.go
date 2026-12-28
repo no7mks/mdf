@@ -318,7 +318,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		forceRepoExt := repoExt && opts.RequireFreshExternal && opts.FreshExternalDigests[repoCacheKey] != repoDig.Digest
 		var repoReqKeys []string
 		if hasRepoTest {
-			repoReqKeys = collectRepoRequiredTestKeys(opts.RequiredTests, targets)
+			repoReqKeys = collectRepoRequiredTestKeys(opts.RequiredTests, filterRepoTestTargets(targets, rc.modOwnTest))
 		}
 		hit, missReason, covIssues := isCacheHitWithTargets(repoEntry, repoExists, repoDig, effRepoMin, effRepoTargets, opts.NoCache, forceRepoExt, repoReqKeys...)
 		rr := ModuleReport{
@@ -345,7 +345,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		repoRep = &rr
 		if hasRepoTest && !hit {
 			for _, name := range targets {
-				if len(opts.RequiredTests[name]) == 0 {
+				if !moduleUsesRepoTest(rv, rc.modOwnTest, name) || len(opts.RequiredTests[name]) == 0 {
 					continue
 				}
 				issues := requiredTestsIssues(name, opts.RequiredTests[name], repoEntry, repoExists, repoDig, true)
@@ -370,7 +370,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		effTargets := moduleEffectiveCoverageTargets(mod, rv, rc.modOwnCov[name])
 		if _, isUncov := uncoveredSet[name]; isUncov {
 			var issues []RequiredTestIssue
-			if !hasRepoTest {
+			if !moduleUsesRepoTest(rv, rc.modOwnTest, name) {
 				issues = requiredTestsIssues(name, opts.RequiredTests[name], ModuleCacheEntry{}, false, dig)
 				allUnmet = append(allUnmet, issues...)
 			}
@@ -392,7 +392,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		}
 		entry, exists := selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, false, name, dig)
 		modReqTests := opts.RequiredTests[name]
-		if hasRepoTest {
+		if moduleUsesRepoTest(rv, rc.modOwnTest, name) {
 			modReqTests = nil
 		}
 		forceModExt := mod.ExternalState && opts.RequireFreshExternal && opts.FreshExternalDigests[name] != dig.Digest
@@ -767,8 +767,11 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 		}
 	}
 
+	rvHadTest := strings.TrimSpace(rv.TestCmd) != ""
+	rvHadCov := strings.TrimSpace(rv.CoverageCmd) != ""
 	ownTest = make(map[string]bool, len(cfg.Modules))
 	ownCov = make(map[string]bool, len(cfg.Modules))
+	modRelCovDeclared := make(map[string]bool, len(cfg.Modules))
 	mods := make(map[string]config.ModuleConfig, len(cfg.Modules))
 	allModsOwnTest := len(cfg.Modules) > 0
 	allModsOwnCov := len(cfg.Modules) > 0
@@ -804,7 +807,8 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 
 		modRelTest := m.Release != nil && strings.TrimSpace(m.Release.TestCmd) != ""
 		modRelCovCmd := m.Release != nil && strings.TrimSpace(m.Release.CoverageCmd) != ""
-		modRelCovDeclared := m.Release != nil && (len(m.Release.CoverageTargets) > 0 || m.Release.CoverageMin > 0)
+		hasModRelCov := m.Release != nil && (len(m.Release.CoverageTargets) > 0 || m.Release.CoverageMin > 0)
+		modRelCovDeclared[name] = hasModRelCov
 
 		if modRelTest {
 			mc.TestCmd = m.Release.TestCmd
@@ -819,7 +823,7 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 			if rvHasRelCovDeclared {
 				mc.CoverageTargets = nil
 				mc.CoverageMin = 0
-			} else if modRelCovDeclared {
+			} else if hasModRelCov {
 				mc.CoverageTargets = mergeCoverageTargets(m.Release.CoverageTargets, nil)
 				mc.CoverageMin = m.Release.CoverageMin
 			}
@@ -827,14 +831,14 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 		case modRelCovCmd:
 			mc.CoverageCmd = m.Release.CoverageCmd
 			ownCov[name] = true
-			if modRelCovDeclared {
+			if hasModRelCov {
 				mc.CoverageTargets = mergeCoverageTargets(m.Release.CoverageTargets, nil)
 				mc.CoverageMin = m.Release.CoverageMin
 			} else if modRelTest {
 				mc.CoverageTargets = nil
 				mc.CoverageMin = 0
 			}
-		case modRelCovDeclared:
+		case hasModRelCov:
 			if modRelTest {
 				mc.CoverageCmd = ""
 			}
@@ -860,23 +864,42 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 	if !rvHasRelCovCmd && allModsOwnCov {
 		rv.CoverageCmd = ""
 	}
-	// When top-level release declares coverage targets/min without repo-level commands,
-	// propagate them to modules that do not declare their own release test/coverage suite.
-	if !rv.HasCommands() && (len(rv.CoverageTargets) > 0 || rv.CoverageMin > 0) {
+	// If all modules replaced repo-level daily smoke/coverage commands and top-level release
+	// did not declare its own threshold, clear replaced daily repo thresholds so lint/build
+	// only repo_verification does not inherit a dead smoke threshold.
+	rvClearedCmd := (rvHadTest && strings.TrimSpace(rv.TestCmd) == "") || (rvHadCov && strings.TrimSpace(rv.CoverageCmd) == "")
+	if rvClearedCmd && !rvHasRelCovDeclared && !repoHasCoverageSource(rv) {
+		rv.CoverageTargets = nil
+		rv.CoverageMin = 0
+	}
+	// Propagate top-level thresholds by actual coverage source ownership (not command presence):
+	// - Explicit top-level release thresholds apply to any module without its own explicit release
+	//   threshold whenever repo-level coverage does not cover that module.
+	// - Unreplaced daily top-level thresholds (without repo coverage source) apply only to modules
+	//   that did not replace their suite with independent release commands.
+	if !rvHasRelTest && !rvHasRelCovCmd && (len(rv.CoverageTargets) > 0 || rv.CoverageMin > 0) {
+		hasRepoCov := repoHasCoverageSource(rv)
 		for name, mc := range mods {
-			if ownCov[name] || ownTest[name] {
-				continue
-			}
 			if rvHasRelCovDeclared {
+				if modRelCovDeclared[name] || (hasRepoCov && !ownCov[name]) {
+					continue
+				}
 				mc.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, nil)
 				mc.CoverageMin = rv.CoverageMin
 			} else {
+				if hasRepoCov || ownCov[name] || ownTest[name] {
+					continue
+				}
 				mc.CoverageTargets = mergeCoverageTargets(mc.CoverageTargets, rv.CoverageTargets)
 				if rv.CoverageMin > mc.CoverageMin {
 					mc.CoverageMin = rv.CoverageMin
 				}
 			}
 			mods[name] = mc
+		}
+		if rvHasRelCovDeclared && !hasRepoCov && len(mods) > 0 {
+			rv.CoverageTargets = nil
+			rv.CoverageMin = 0
 		}
 	}
 
@@ -885,6 +908,23 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 		out.Modules = mods
 	}
 	return out, ownTest, ownCov
+}
+
+func moduleUsesRepoTest(rv config.RepoVerification, ownTest map[string]bool, modName string) bool {
+	return strings.TrimSpace(rv.TestCmd) != "" && !ownTest[modName]
+}
+
+func filterRepoTestTargets(targets []string, ownTest map[string]bool) []string {
+	if len(ownTest) == 0 {
+		return targets
+	}
+	out := make([]string, 0, len(targets))
+	for _, name := range targets {
+		if !ownTest[name] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func repoHasCoverageSource(rv config.RepoVerification) bool {
@@ -1277,7 +1317,6 @@ func classifyTargetCoverage(
 	mods := rc.candCfg.Modules
 	rv := rc.candCfg.Verification
 	repoActive := rv.HasCommands()
-	hasRepoTest := strings.TrimSpace(rv.TestCmd) != ""
 	hasRepoCov := repoHasCoverageSource(rv)
 	targetSet := make(map[string]struct{}, len(targets))
 	var runnable []string
@@ -1317,7 +1356,7 @@ func classifyTargetCoverage(
 			uncovered = append(uncovered, name)
 			continue
 		}
-		if !hasRepoTest && len(opts.RequiredTests[name]) > 0 {
+		if !moduleUsesRepoTest(rv, rc.modOwnTest, name) && len(opts.RequiredTests[name]) > 0 {
 			uncovered = append(uncovered, name)
 			continue
 		}
@@ -1566,8 +1605,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		forceRepoExt := repoExt && opts.FreshExternalDigests[repoCacheKey] != repoDig.Digest
 		var repoReqKeys []string
 		if hasRepoTest {
-			repoReqByMod = collectRepoRequiredByMod(opts.RequiredTests, targets)
-			repoReqKeys = collectRepoRequiredTestKeys(opts.RequiredTests, targets)
+			repoReqTargets := filterRepoTestTargets(targets, rc.modOwnTest)
+			repoReqByMod = collectRepoRequiredByMod(opts.RequiredTests, repoReqTargets)
+			repoReqKeys = collectRepoRequiredTestKeys(opts.RequiredTests, repoReqTargets)
 		}
 		hit, missReason, covIssues := isCacheHitWithTargets(repoEntry, repoExists, repoDig, effRepoMin, effRepoTargets, opts.NoCache, forceRepoExt, repoReqKeys...)
 		rr := ModuleReport{
@@ -1647,7 +1687,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 		entry, exists := selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, false, name, dig)
 		modReq := opts.RequiredTests[name]
-		if hasRepoTest {
+		if moduleUsesRepoTest(rv, rc.modOwnTest, name) {
 			modReq = nil
 		}
 		forceModExt := mod.ExternalState && opts.FreshExternalDigests[name] != dig.Digest
@@ -2186,7 +2226,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					modTestWritesCov := ph.name == "test" && strings.TrimSpace(rc.candCfg.Modules[name].CoverageCmd) == "" && cmdReferencesCoverageOut(cmd)
 					st := stepDef{name: ph.name, cmd: cmd, env: stepEnvForPhase(ph.name, tp.junit, tp.cov, modTestWritesCov), testWritesCov: modTestWritesCov}
 					var modReq []string
-					if ph.name == "test" && !hasRepoTest {
+					if ph.name == "test" && !moduleUsesRepoTest(rv, rc.modOwnTest, name) {
 						modReq = opts.RequiredTests[name]
 					}
 					srOut := runSingleStep(mCtx, st, tp.junit, tp.cov, modReq, nil)
@@ -2437,55 +2477,57 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	var allUnmet []RequiredTestIssue
-	if hasRepoTest {
-		// When repo test_cmd owns testing, only inspect repo outcome (never module lint-only outcomes).
-		if repoPending && repoOutcome != nil && (repoRep.Status == "passed" || len(repoOutcome.recordedTests) > 0) {
-			tmpEntry := ModuleCacheEntry{
-				Status:        repoRep.Status,
-				Selection:     "*",
-				InputDigest:   repoDig.Digest,
-				RecordedTests: repoOutcome.recordedTests,
-			}
-			for _, modName := range targets {
-				reqTests := opts.RequiredTests[modName]
-				if len(reqTests) == 0 {
-					continue
-				}
-				issues := requiredTestsIssues(modName, reqTests, tmpEntry, true, repoDig, true)
-				if len(issues) > 0 {
-					repoRep.UnmetRequiredTests = append(repoRep.UnmetRequiredTests, issues...)
-					allUnmet = append(allUnmet, issues...)
-					if repoRep.Status == "passed" {
-						repoRep.Status = "failed"
-						repoRep.Reason = "required_tests_unmet"
-					}
-				}
-			}
+	if hasRepoTest && repoPending && repoOutcome != nil && (repoRep.Status == "passed" || len(repoOutcome.recordedTests) > 0) {
+		tmpEntry := ModuleCacheEntry{
+			Status:        repoRep.Status,
+			Selection:     "*",
+			InputDigest:   repoDig.Digest,
+			RecordedTests: repoOutcome.recordedTests,
 		}
-	} else {
-		for _, name := range pending {
-			reqTests := opts.RequiredTests[name]
+		for _, modName := range targets {
+			if !moduleUsesRepoTest(rv, rc.modOwnTest, modName) {
+				continue
+			}
+			reqTests := opts.RequiredTests[modName]
 			if len(reqTests) == 0 {
 				continue
 			}
-			mr := modReports[name]
-			if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
-				continue
-			}
-			tmpEntry := ModuleCacheEntry{
-				Status:        mr.Status,
-				Selection:     "*",
-				InputDigest:   digests[name].Digest,
-				RecordedTests: outcomes[name].recordedTests,
-			}
-			issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
+			issues := requiredTestsIssues(modName, reqTests, tmpEntry, true, repoDig, true)
 			if len(issues) > 0 {
-				mr.UnmetRequiredTests = issues
+				repoRep.UnmetRequiredTests = append(repoRep.UnmetRequiredTests, issues...)
 				allUnmet = append(allUnmet, issues...)
-				if mr.Status == "passed" {
-					mr.Status = "failed"
-					mr.Reason = "required_tests_unmet"
+				if repoRep.Status == "passed" {
+					repoRep.Status = "failed"
+					repoRep.Reason = "required_tests_unmet"
 				}
+			}
+		}
+	}
+	for _, name := range pending {
+		if moduleUsesRepoTest(rv, rc.modOwnTest, name) {
+			continue
+		}
+		reqTests := opts.RequiredTests[name]
+		if len(reqTests) == 0 {
+			continue
+		}
+		mr := modReports[name]
+		if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
+			continue
+		}
+		tmpEntry := ModuleCacheEntry{
+			Status:        mr.Status,
+			Selection:     "*",
+			InputDigest:   digests[name].Digest,
+			RecordedTests: outcomes[name].recordedTests,
+		}
+		issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
+		if len(issues) > 0 {
+			mr.UnmetRequiredTests = issues
+			allUnmet = append(allUnmet, issues...)
+			if mr.Status == "passed" {
+				mr.Status = "failed"
+				mr.Reason = "required_tests_unmet"
 			}
 		}
 	}

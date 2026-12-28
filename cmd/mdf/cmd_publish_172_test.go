@@ -342,3 +342,129 @@ func TestCIHeadlessIssue172ReleaseCandidateVsArchiveMergeBack(t *testing.T) {
 		[]string{"EVENT_NAME=push", "REF_NAME=refs/heads/support/1.2", "PUSH_BEFORE_SHA=" + baseSHA},
 		"verify --against "+baseSHA, "verify --release")
 }
+
+func TestCLI172LocalBareGlobalReleaseThreshold85Vs90AndTag(t *testing.T) {
+	t.Parallel()
+	covPctFile := filepath.Join(t.TempDir(), "pct.txt")
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
+
+	runnerScript := `#!/bin/sh
+set -eu
+mode="${1:-daily}"
+out="${2:-}"
+pct=$(cat "` + covPctFile + `")
+if [ "$mode" = "rel" ] && [ -n "$out" ]; then
+  printf '{"metrics":{"lines":{"covered":%s,"total":100}}}\n' "$pct" > "$out"
+fi
+exit 0
+`
+	cfgYAML := `trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+verification:
+  release:
+    coverage_targets:
+      lines: 90
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh scripts/test.sh daily"
+    release:
+      test_cmd: "sh scripts/test.sh rel $MDF_COVERAGE_OUT"
+    docs:
+      - docs/system/app.md
+`
+	_, repo, bare := initDeliveryRepoWithBare(t, cfgYAML)
+	writeFileDel(t, repo, "scripts/test.sh", runnerScript)
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/app.md", "# app\n\nTracks [app.go](../../pkg/app/app.go).\n")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-29\n\n### Added\n\n- init\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat: init")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	// Start release/v1.1.0 with archive-only change.
+	code, out, errS := runInProc(repo, "start", "release", "1.1.0")
+	if code != 0 || errS != "" {
+		t.Fatalf("start release failed: %d %s %s", code, out, errS)
+	}
+	var startEnv struct {
+		Data struct {
+			WorktreePath string `json:"worktree_path"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &startEnv)
+	relWT := startEnv.Data.WorktreePath
+	writeFileDel(t, relWT, "changes/1.1.0/item.md", "---\ncategory: Added\n---\n\n- archive only\n")
+	runGitDel(t, relWT, "add", ".")
+	runGitDel(t, relWT, "commit", "-m", "chore: archive release 1.1.0")
+	candSHA := strings.TrimSpace(runGitDel(t, relWT, "rev-parse", "HEAD"))
+
+	// Daily passes first; deliver --yolo --once at 85% MUST fail against top-level release 90% with zero tag anywhere.
+	if c, o, e := runInProc(relWT, "verify"); c != 0 || e != "" {
+		t.Fatalf("daily verify failed: %d %s %s", c, o, e)
+	}
+	code, out, errS = runInProc(relWT, "deliver", "--yolo", "--once")
+	if code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
+		t.Fatalf("expected deliver --yolo --once blocked at 85%% < 90%%: code=%d out=%s err=%s", code, out, errS)
+	}
+	if tags := strings.TrimSpace(runGitDel(t, relWT, "tag", "-l", "v1.1.0")); tags != "" {
+		t.Fatalf("85%% candidate must NOT create local tag v1.1.0, got %q", tags)
+	}
+	if bareTags := strings.TrimSpace(runGitDel(t, bare, "tag", "-l", "v1.1.0")); bareTags != "" {
+		t.Fatalf("85%% candidate must NOT create bare tag v1.1.0, got %q", bareTags)
+	}
+
+	// Recover to 95% on the exact same candidate -> publish succeeds and local tag points to candSHA.
+	// Note: merge_mode: local creates annotated tag locally and does not push to bare.
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "95\n")
+	if c, o, e := runInProc(relWT, "verify", "--release"); c != 0 || e != "" {
+		t.Fatalf("recovery verify --release at 95%% failed: %d %s %s", c, o, e)
+	}
+	if c, o, e := runInProc(relWT, "publish", "1.1.0"); c != 0 || e != "" {
+		t.Fatalf("publish 1.1.0 after 95%% recovery failed: %d %s %s", c, o, e)
+	}
+	gotTagSHA := strings.TrimSpace(runGitDel(t, relWT, "rev-parse", "v1.1.0^{commit}"))
+	if gotTagSHA != candSHA {
+		t.Fatalf("expected local tag v1.1.0 at %s, got %s", candSHA, gotTagSHA)
+	}
+	if bareTags := strings.TrimSpace(runGitDel(t, bare, "tag", "-l", "v1.1.0")); bareTags != "" {
+		t.Fatalf("merge_mode=local should not push tag to bare, got %q", bareTags)
+	}
+
+	// Maintenance line support/1.1: 85% blocked (zero tag), 95% recovered -> tag points to exact support commit.
+	runGitDel(t, repo, "checkout", "-b", "support/1.1", candSHA)
+	runGitDel(t, repo, "push", "-u", "origin", "support/1.1")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.1] - 2026-12-29\n\n### Fixed\n\n- patch\n\n## [1.1.0] - 2026-12-29\n\n### Added\n\n- init\n")
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 2 }\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "fix: patch 1.1.1")
+	runGitDel(t, repo, "push", "origin", "support/1.1")
+	supSHA := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "HEAD"))
+
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
+	code, out, errS = runInProc(repo, "publish", "1.1.1", "--target", "support/1.1")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	if tags := strings.TrimSpace(runGitDel(t, repo, "tag", "-l", "v1.1.1")); tags != "" {
+		t.Fatalf("support 85%% must NOT create tag v1.1.1, got %q", tags)
+	}
+	if bareTags := strings.TrimSpace(runGitDel(t, bare, "tag", "-l", "v1.1.1")); bareTags != "" {
+		t.Fatalf("support 85%% must NOT push tag v1.1.1 to bare, got %q", bareTags)
+	}
+
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "95\n")
+	if c, o, e := runInProc(repo, "verify", "--release"); c != 0 || e != "" {
+		t.Fatalf("support recovery verify --release at 95%% failed: %d %s %s", c, o, e)
+	}
+	if c, o, e := runInProc(repo, "publish", "1.1.1", "--target", "support/1.1"); c != 0 || e != "" {
+		t.Fatalf("support publish 1.1.1 after 95%% recovery failed: %d %s %s", c, o, e)
+	}
+	gotSupTagSHA := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "v1.1.1^{commit}"))
+	if gotSupTagSHA != supSHA {
+		t.Fatalf("expected support tag v1.1.1 at %s, got %s", supSHA, gotSupTagSHA)
+	}
+}
