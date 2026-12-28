@@ -25,7 +25,7 @@ func init() {
 		Name:    "init",
 		Group:   "maintenance",
 		Summary: "初始化目标仓 MDF 配置与对称锁定薄入口（支持 --from-v3 一次性迁移）",
-		Usage:   "mdf init [--from-v3 [--apply] [--repo <owner/repo>]] [--plan] [--unpinned | --version <ver> [--checksums-sha256 <sum>]] [--trunk <branch>] [--merge-mode <pr|local>] [--with-ci] [--force] [--release-base-url <url>] [--source-repo <repo>]",
+		Usage:   "mdf init [--from-v3 [--apply] [--repo <owner/repo>]] [--plan] [--unpinned | --version <ver|ref> [--checksums-sha256 <sum>]] [--trunk <branch>] [--merge-mode <pr|local>] [--with-ci] [--force] [--release-base-url <url>] [--source-repo <repo>]",
 		Run:     runInit,
 	})
 }
@@ -175,8 +175,22 @@ func runInitWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 		srcRepo = strings.TrimSpace(os.Getenv("MDF_SOURCE_REPO"))
 	}
 
+	if parsed.sourceRepo != "" && parsed.releaseBaseURL != "" && (parsed.plan || (parsed.fromV3 && !parsed.apply)) {
+		return errcode.New(errcode.ErrInvalidUsage, "--source-repo and --release-base-url cannot be combined in plan mode")
+	}
+	var track dist.Track
+	if parsed.sourceRepo != "" {
+		track = dist.TrackSource
+		if parsed.releaseBaseURL == "" {
+			relBaseURL = ""
+		}
+	} else if parsed.releaseBaseURL != "" {
+		track = dist.TrackRelease
+		srcRepo = ""
+	}
+
 	if parsed.fromV3 {
-		return runInitFromV3(ctx, repo, workDir, parsed, relBaseURL, srcRepo, deps)
+		return runInitFromV3(ctx, repo, workDir, parsed, track, relBaseURL, srcRepo, deps)
 	}
 
 	var (
@@ -189,6 +203,7 @@ func runInitWithDeps(ctx *Context, args []string, deps workItemDeps) error {
 		RepoRoot:        repo.Root,
 		Plan:            parsed.plan,
 		Unpinned:        parsed.unpinned,
+		Track:           track,
 		Version:         parsed.version,
 		ChecksumsSHA256: parsed.checksums,
 		Trunk:           parsed.trunk,
@@ -234,6 +249,7 @@ func runInitFromV3(
 	repo gitprobe.RepoInfo,
 	workDir string,
 	parsed initCLIArgs,
+	track dist.Track,
 	relBaseURL, srcRepo string,
 	deps workItemDeps,
 ) error {
@@ -264,6 +280,7 @@ func runInitFromV3(
 		Plan:            parsed.plan,
 		Apply:           parsed.apply,
 		Unpinned:        parsed.unpinned,
+		Track:           track,
 		Version:         parsed.version,
 		ChecksumsSHA256: parsed.checksums,
 		Trunk:           parsed.trunk,
