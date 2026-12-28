@@ -1260,7 +1260,8 @@ func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
 	if err != nil || len(cfs) != 4 || len(rds) != 1 || !strings.Contains(cfs[0].IncrementalDiff, "+v3") {
 		t.Fatalf("buildDiffs branches failed: cfs=%+v rds=%+v err=%v", cfs, rds, err)
 	}
-	// Dirty applicable rule simulating editor save after hash-object: mismatched bytes must yield empty Content + warning; matching bytes recover.
+	// Dirty applicable rule + ruleDelta sharing the same path:
+	// 1) Editor save after hash-object -> Content empty, bogus diff omitted, single warning emitted.
 	if err := os.MkdirAll(filepath.Join(wt, "docs"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1270,13 +1271,36 @@ func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
 	beforeOID := gitBlobSHA1([]byte("BEFORE\n"))
 	afterOID := gitBlobSHA1([]byte("AFTER\n"))
 	wDirtyTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"docs/dirty.md": {Mode: "100644", OID: beforeOID}})
-	_, _, arMismatch, warnMismatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, nil, []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: beforeOID}}, nil)
-	if err != nil || len(arMismatch) != 1 || arMismatch[0].Content != "" || len(warnMismatch) != 1 || !strings.Contains(warnMismatch[0], beforeOID) {
-		t.Fatalf("dirty rule OID mismatch failed: rules=%+v warns=%v err=%v", arMismatch, warnMismatch, err)
+	mem.objs[beforeOID] = BatchObject{OID: beforeOID, Type: "blob", Data: []byte("BEFORE\n")}
+	dirtyDelta := []RuleDelta{{Path: "docs/dirty.md", BaseMode: "100644", BaseOID: beforeOID, CandMode: "100644", CandOID: beforeOID}}
+	dirtyRef := []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: beforeOID}}
+	_, rdsMismatch, arMismatch, warnMismatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, dirtyDelta, dirtyRef, nil)
+	if err != nil || len(rdsMismatch) != 0 || len(arMismatch) != 1 || arMismatch[0].Content != "" || len(warnMismatch) != 1 || !strings.Contains(warnMismatch[0], beforeOID) || !strings.Contains(warnMismatch[0], "Git attributes") {
+		t.Fatalf("dirty rule OID mismatch failed: rds=%+v rules=%+v warns=%v err=%v", rdsMismatch, arMismatch, warnMismatch, err)
 	}
-	_, _, arMatch, warnMatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, nil, []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: afterOID}}, nil)
-	if err != nil || len(arMatch) != 1 || arMatch[0].Content != "AFTER\n" || len(warnMatch) != 0 {
-		t.Fatalf("dirty rule matching OID recovery failed: rules=%+v warns=%v err=%v", arMatch, warnMatch, err)
+	// 2) File disappeared mid-run while CandOID != "" -> bogus deletion diff omitted, single warning emitted.
+	if err := os.Remove(filepath.Join(wt, "docs/dirty.md")); err != nil {
+		t.Fatal(err)
+	}
+	_, rdsGone, arGone, warnGone, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, dirtyDelta, dirtyRef, nil)
+	if err != nil || len(rdsGone) != 0 || len(arGone) != 1 || arGone[0].Content != "" || len(warnGone) != 1 || !strings.Contains(warnGone[0], "unreadable") {
+		t.Fatalf("disappeared dirty rule failed: rds=%+v rules=%+v warns=%v err=%v", rdsGone, arGone, warnGone, err)
+	}
+	// 3) Legitimate deletion (CandOID == "") -> normal deletion diff preserved, zero warnings.
+	delDelta := []RuleDelta{{Path: "docs/dirty.md", BaseMode: "100644", BaseOID: beforeOID}}
+	_, rdsDel, _, warnDel, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, hTree, "", nil, delDelta, nil, nil)
+	if err != nil || len(rdsDel) != 1 || !strings.Contains(rdsDel[0].Diff, "-BEFORE") || len(warnDel) != 0 {
+		t.Fatalf("legitimate rule deletion failed: rds=%+v warns=%v err=%v", rdsDel, warnDel, err)
+	}
+	// 4) Matching bytes recovery -> Content and diff restored, zero warnings.
+	if err := os.WriteFile(filepath.Join(wt, "docs/dirty.md"), []byte("AFTER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	matchDelta := []RuleDelta{{Path: "docs/dirty.md", BaseMode: "100644", BaseOID: beforeOID, CandMode: "100644", CandOID: afterOID}}
+	matchRef := []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: afterOID}}
+	_, rdsMatch, arMatch, warnMatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, matchDelta, matchRef, nil)
+	if err != nil || len(rdsMatch) != 1 || !strings.Contains(rdsMatch[0].Diff, "+AFTER") || len(arMatch) != 1 || arMatch[0].Content != "AFTER\n" || len(warnMatch) != 0 {
+		t.Fatalf("dirty rule matching OID recovery failed: rds=%+v rules=%+v warns=%v err=%v", rdsMatch, arMatch, warnMatch, err)
 	}
 	errReader := &memBatchReader{err: errcode.New(errcode.ErrInternal, "boom")}
 	if _, _, _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil, nil); err == nil {

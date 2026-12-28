@@ -296,8 +296,12 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 
 	attachIncrementalRules := func() []string {
 		cls := resolved.classify(resolved.candScope.Changed, relContracts, state.LastReviewed, state.Findings, codeDigest)
-		attachScopeRules(&rep, cand, resolved, activeRulePaths(cls.Changed, cls.Reference, openFindings), relRulePrefixes, relReviewRules)
-		return cls.ChangedPaths()
+		activePaths := activeRulePaths(cls.Changed, cls.Reference, openFindings)
+		attachScopeRules(&rep, cand, resolved, activePaths, relRulePrefixes, relReviewRules)
+		if scopePaths := cls.ChangedPaths(); len(scopePaths) > 0 {
+			return scopePaths
+		}
+		return activePaths
 	}
 
 	if opts.Projection.BranchKind == scope.BranchDetached {

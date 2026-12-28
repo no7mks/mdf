@@ -613,11 +613,14 @@ modules:
 
 	opts = probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
 	before := testutil.SnapshotDir(t, repo)
-	_, _, chkErr := review.CheckGate(context.Background(), opts)
+	_, chkHint, chkErr := review.CheckGate(context.Background(), opts)
 	testutil.AssertErrCode(t, chkErr, review.ErrReviewBlocked)
 	staleRep, staleHint, staleErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest})
 	testutil.AssertErrCode(t, staleErr, review.ErrReviewBlocked)
 	testutil.AssertRepoUnchanged(t, repo, before)
+	if chkHint == nil || len(chkHint.Scope) != 1 || chkHint.Scope[0] != "pkg/base/base.go" {
+		t.Fatalf("CheckGate reference-only hint must fallback to base Reference path: hint=%+v", chkHint)
+	}
 	if staleRep.ReferenceCount != 1 || len(staleRep.Groups) != 1 || staleHint == nil || len(staleHint.Scope) != 1 || staleHint.Scope[0] != "pkg/base/base.go" {
 		t.Fatalf("stale Record drift pack must surface base reference/group/hint: rep=%+v hint=%+v", staleRep, staleHint)
 	}
@@ -625,6 +628,9 @@ modules:
 	rep2, hint2, err := review.Run(context.Background(), opts)
 	if err != nil || rep2.Action != "review_required" || rep2.ReferenceCount != 1 || rep2.Reference[0].Path != "pkg/base/base.go" || rep2.UnchangedCount != 1 || hint2 == nil || len(hint2.Scope) != 1 || hint2.Scope[0] != "pkg/base/base.go" {
 		t.Fatalf("downstream contract change must surface only base as Reference: rep=%+v hint=%+v err=%v", rep2, hint2, err)
+	}
+	if strings.Join(chkHint.Rules, ",") != strings.Join(hint2.Rules, ",") {
+		t.Fatalf("CheckGate reference-only rules %v != pack rules %v", chkHint.Rules, hint2.Rules)
 	}
 	if rec, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest}); err != nil || !rec.PassGate {
 		t.Fatalf("in-place recovery after contract v2 failed: rec=%+v err=%v", rec, err)
@@ -931,6 +937,17 @@ modules:
 	}
 	if repWD2.CodeDigest != repWD1.CodeDigest || strings.Join(hintWD2.Rules, ",") != "docs/b/cr.md,docs/rev.md" {
 		t.Fatalf("withdrawn module rule must not leak or affect digest: d1=%s d2=%s rules=%v", repWD1.CodeDigest, repWD2.CodeDigest, hintWD2.Rules)
+	}
+	// Resolve F1 on the same site and confirm record + CheckGate pass cleanly.
+	recWD, _, err := review.Record(context.Background(), optsWD2, review.RecordInput{
+		CodeDigest: repWD2.CodeDigest,
+		Findings:   []review.Finding{{ID: "F1", Status: review.FindingResolved, Severity: review.SeverityP1, Path: "src/a/main", Summary: "withdrawn"}},
+	})
+	if err != nil || !recWD.PassGate {
+		t.Fatalf("resolving F1 after withdraw failed: rep=%+v err=%v", recWD, err)
+	}
+	if chkWD, _, err := review.CheckGate(context.Background(), optsWD2); err != nil || !chkWD.PassGate {
+		t.Fatalf("CheckGate after resolving F1 failed: rep=%+v err=%v", chkWD, err)
 	}
 
 	// Dirty rule with Git ident filter (two distinct disk contents sharing the same normalized OID):

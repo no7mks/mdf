@@ -667,25 +667,59 @@ func buildDiffs(
 		outChanged = append(outChanged, cf)
 	}
 
+	type checkedRuleCand struct {
+		obj      BatchObject
+		verified bool
+	}
+	checkedRules := make(map[string]checkedRuleCand, len(ruleDeltas)+len(applicableRules))
+	var ruleWarnings []string
+	loadVerifiedRuleCand := func(path, mode, oid string) (checkedRuleCand, error) {
+		if oid == "" {
+			return checkedRuleCand{obj: BatchObject{Missing: true}, verified: true}, nil
+		}
+		key := path + "\x00" + mode + "\x00" + oid
+		if cached, ok := checkedRules[key]; ok {
+			return cached, nil
+		}
+		obj, err := loadSide(path, mode, oid, true, false)
+		if err != nil {
+			return checkedRuleCand{}, err
+		}
+		res := checkedRuleCand{obj: obj, verified: true}
+		if isDirtyWorktree(path) && mode != "160000" {
+			if obj.Missing {
+				res.verified = false
+				ruleWarnings = append(ruleWarnings, fmt.Sprintf("review_rules entry %q became unreadable for oid %s; rerun mdf cr to refresh", path, oid))
+			} else if !obj.IsBinary && !obj.Oversized && gitBlobSHA1(obj.Data) != oid {
+				res.verified = false
+				ruleWarnings = append(ruleWarnings, fmt.Sprintf("review_rules entry %q content changed or normalized differently from oid %s; rerun mdf cr to refresh (if this repeats, check Git attributes and normalized content)", path, oid))
+			}
+		}
+		checkedRules[key] = res
+		return res, nil
+	}
+
 	var outRules []ChangedFile
 	for _, rd := range ruleDeltas {
+		candRes, err := loadVerifiedRuleCand(rd.Path, rd.CandMode, rd.CandOID)
+		if err != nil {
+			return nil, nil, nil, nil, 0, err
+		}
+		if !candRes.verified {
+			continue
+		}
 		baseObj, err := loadSide(rd.Path, rd.BaseMode, rd.BaseOID, false, false)
 		if err != nil {
 			return nil, nil, nil, nil, 0, err
 		}
-		candObj, err := loadSide(rd.Path, rd.CandMode, rd.CandOID, true, false)
-		if err != nil {
-			return nil, nil, nil, nil, 0, err
-		}
-		outRules = append(outRules, buildChangedFile(rd.Path, "", "review_rules_changed", rd.BaseMode, rd.BaseOID, rd.CandMode, rd.CandOID, false, baseObj, candObj))
+		outRules = append(outRules, buildChangedFile(rd.Path, "", "review_rules_changed", rd.BaseMode, rd.BaseOID, rd.CandMode, rd.CandOID, false, baseObj, candRes.obj))
 	}
 
 	var outApplicable []ApplicableRule
-	var ruleWarnings []string
 	if len(applicableRules) > 0 {
 		outApplicable = make([]ApplicableRule, 0, len(applicableRules))
 		for _, r := range applicableRules {
-			obj, err := loadSide(r.Path, r.Mode, r.OID, true, false)
+			candRes, err := loadVerifiedRuleCand(r.Path, r.Mode, r.OID)
 			if err != nil {
 				return nil, nil, nil, nil, 0, err
 			}
@@ -694,15 +728,11 @@ func buildDiffs(
 				Mode:      r.Mode,
 				OID:       r.OID,
 				Source:    cand,
-				IsBinary:  obj.IsBinary,
-				Oversized: obj.Oversized,
+				IsBinary:  candRes.obj.IsBinary,
+				Oversized: candRes.obj.Oversized,
 			}
-			if !obj.Missing && !obj.IsBinary && !obj.Oversized {
-				if isDirtyWorktree(r.Path) && r.OID != "" && r.Mode != "160000" && gitBlobSHA1(obj.Data) != r.OID {
-					ruleWarnings = append(ruleWarnings, fmt.Sprintf("review_rules entry %q content changed or normalized differently from oid %s; rerun mdf cr to refresh", r.Path, r.OID))
-				} else {
-					ar.Content = string(obj.Data)
-				}
+			if candRes.verified && !candRes.obj.Missing && !candRes.obj.IsBinary && !candRes.obj.Oversized {
+				ar.Content = string(candRes.obj.Data)
 			}
 			outApplicable = append(outApplicable, ar)
 		}
