@@ -221,6 +221,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
+	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -298,6 +299,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			Probe:           probeRes,
 			Projection:      proj,
 			DeliverySlug:    slug,
+			RequiredTests:   reqTests,
 			GitRunner:       gitRunner,
 			Loader:          loader,
 		})
@@ -382,6 +384,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		Probe:           probeRes,
 		Projection:      proj,
 		DeliverySlug:    slug,
+		RequiredTests:   reqTests,
 		GitRunner:       gitRunner,
 		Loader:          loader,
 	}, parsed.sudo)

@@ -283,13 +283,7 @@ func runVerify(ctx *Context, args []string) error {
 		}
 	}
 
-	var bindingSpecs []workitem.RegressionSpec
-	if slug := deriveDeliverySlug(probeRes.Branch); slug != "" {
-		if b, ok, _ := workitem.ReadDeliveryBinding(repo.CommonDir, slug); ok {
-			bindingSpecs = b.RegressionSpecs
-		}
-	}
-	mergedReqSpecs := workitem.MergeRegressionSpecs(bindingSpecs, cliArgs.requireTests)
+	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, deriveDeliverySlug(probeRes.Branch), cliArgs.requireTests)
 
 	report, runErr := verify.Run(context.Background(), verify.Options{
 		Repo:            repo,
@@ -306,7 +300,7 @@ func runVerify(ctx *Context, args []string) error {
 		RerunFailed:     cliArgs.rerunFailed,
 		JUnitPath:       cliArgs.junitPath,
 		Candidate:       cliArgs.candidate,
-		RequiredTests:   workitem.RequiredTestsMap(mergedReqSpecs),
+		RequiredTests:   reqTests,
 	})
 
 	warnings := mergeVerifyWarnings(

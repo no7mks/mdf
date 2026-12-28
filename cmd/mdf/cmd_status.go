@@ -150,6 +150,10 @@ func runStatus(ctx *Context, args []string) error {
 	})
 
 	delivery := inspectDeliveryState(repo.CommonDir, probeRes.Branch)
+	var reqTests map[string][]string
+	if delivery.Exists {
+		reqTests = resolveDeliveryRequiredTests(repo.CommonDir, delivery.Slug, nil)
+	}
 	plan, err := route.Evaluate(context.Background(), route.Input{
 		Mode:            route.ModeStatus,
 		Repo:            repo,
@@ -157,6 +161,7 @@ func runStatus(ctx *Context, args []string) error {
 		Probe:           probeRes,
 		Projection:      proj,
 		DeliverySlug:    delivery.Slug,
+		RequiredTests:   reqTests,
 	})
 	if err != nil {
 		return err
