@@ -3206,3 +3206,210 @@ func TestVerifyCommandlessModuleWithRequiredTestsNotCovered(t *testing.T) {
 		t.Fatalf("command-less module with RequiredTests must not be marked covered: %+v", cc)
 	}
 }
+
+func TestGitVerifyReview1ReproAndRecovery_170(t *testing.T) {
+	t.Parallel()
+	newRepo := func(t *testing.T, cfgYAML string) (gitprobe.RepoInfo, config.EffectiveConfig, gitprobe.ProbeResult) {
+		t.Helper()
+		root := testutil.InitTempGitRepo(t)
+		runGit := func(args ...string) {
+			t.Helper()
+			res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
+			if gErr != nil || res.ExitCode != 0 {
+				t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
+			}
+		}
+		runGit("checkout", "-B", "v4")
+		writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
+		writeFileRel(t, root, "go.mod", "module example.org/case\n\ngo 1.23\n")
+		writeFileRel(t, root, "pkg/a/a.go", "package a\n")
+		writeFileRel(t, root, "a/a.go", "package a\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "chore: base")
+		runGit("checkout", "-b", "feat/r1")
+		writeFileRel(t, root, "pkg/a/a.go", "package a\n// 1\n")
+		runGit("add", ".")
+		runGit("commit", "-m", "fix: a")
+		repo, err := gitprobe.DiscoverRepo(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe, err := gitprobe.Probe(repo, gitprobe.Options{
+			TargetRef:    eff.TargetRef,
+			HistoryPaths: []string{".mdf/config.yaml"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return repo, eff, probe
+	}
+
+	// P1-1: new full suite must replace recorded_tests (never keep stale passed for TestA when run 2 skips A).
+	t.Run("P1_no_stale_recorded_tests_merge", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - pkg\n      - a\n    test_cmd: \"sh -c true\"\n")
+		xml := `<testsuite name="example.org/case/pkg/a" tests="1" failures="0" errors="0"><testcase classname="example.org/case/pkg/a" name="TestA"/></testsuite>`
+		runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(xml), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		if rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			RequiredTests: map[string][]string{"app": {"TestA"}}, Runner: runner,
+		}); err != nil || !rep.OK {
+			t.Fatalf("run1 failed: err=%v rep=%+v", err, rep)
+		}
+		// Run 2 executes full suite where TestA is skipped and TestB passes.
+		xml = `<testsuite name="example.org/case/pkg/a" tests="2" failures="0" errors="0"><testcase classname="example.org/case/pkg/a" name="TestA"><skipped/></testcase><testcase classname="example.org/case/pkg/a" name="TestB"/></testsuite>`
+		if rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			RequiredTests: map[string][]string{"app": {"TestB"}}, Runner: runner,
+		}); err != nil || !rep.OK {
+			t.Fatalf("run2 failed: err=%v rep=%+v", err, rep)
+		}
+		// TestA MUST NOT remain passed in cache; re-checking TestA must miss as not_recorded and detect skipped on re-run.
+		cc, err := CheckCache(Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead,
+			RequiredTests: map[string][]string{"app": {"TestA"}},
+		})
+		if err != nil || cc.AllCached || len(cc.Modules) != 1 || cc.Modules[0].CacheMissReason != "required_tests_not_recorded" {
+			t.Fatalf("stale TestA passed leaked across full suite run: cc=%+v err=%v", cc, err)
+		}
+		rep3, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			RequiredTests: map[string][]string{"app": {"TestA"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep3.Reason != "required_tests_unmet" {
+			t.Fatalf("expected required_tests_unmet for newly skipped TestA, rep=%+v err=%v", rep3, err)
+		}
+	})
+
+	// P1-2: JUnit suite with explicit full Go package must NOT expand short classname="a" into module/a.
+	t.Run("P1_junit_short_classname_no_spoof", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - pkg\n      - a\n    test_cmd: \"sh -c true\"\n")
+		xml := `<testsuite name="example.org/case/pkg/a" package="example.org/case/pkg/a" tests="1" failures="0" errors="0"><testcase classname="a" name="TestDup"/></testsuite>`
+		runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(xml), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Reason != "required_tests_unmet" {
+			t.Fatalf("short classname='a' in pkg/a must NOT match example.org/case/a::TestDup: rep=%+v err=%v", rep, err)
+		}
+		// Mix: real example.org/case/a passed, pkg/a (classname=a) skipped -> a must be passed, pkg/a must be skipped.
+		xml = `<testsuites>` +
+			`<testsuite name="example.org/case/a" package="example.org/case/a" tests="1"><testcase classname="a" name="TestDup"/></testsuite>` +
+			`<testsuite name="example.org/case/pkg/a" package="example.org/case/pkg/a" tests="1"><testcase classname="a" name="TestDup"><skipped/></testcase></testsuite>` +
+			`</testsuites>`
+		_, err = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		rec, rErr := CheckRecordedTests(Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead,
+			RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}},
+		})
+		if rErr != nil || rec["app"]["example.org/case/a::TestDup"] != "passed" || rec["app"]["example.org/case/pkg/a::TestDup"] != "skipped" {
+			t.Fatalf("mix disambiguation failed: rec=%+v err=%v", rec, rErr)
+		}
+	})
+
+	// P2-3: when required test actually fails in suite, report actual failed test name and status (never not_recorded).
+	t.Run("P2_failed_required_test_reports_name_and_status", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/a\n    test_cmd: \"sh -c true\"\n")
+		xml := `<testsuite name="example.org/case/pkg/a" tests="1" failures="1" errors="0"><testcase classname="example.org/case/pkg/a" name="TestA"><failure message="boom"/></testcase></testsuite>`
+		runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(xml), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"TestA"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Reason != "junit_report_failed" || len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Test != "TestA" || rep.UnmetRequiredTests[0].Status != "failed" {
+			t.Fatalf("expected junit_report_failed with TestA (failed), got rep=%+v err=%v", rep, err)
+		}
+		if !strings.Contains(err.Error(), "app:TestA (failed)") {
+			t.Fatalf("expected error message to include app:TestA (failed), got %q", err.Error())
+		}
+		cc, cErr := CheckCache(Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead,
+			RequiredTests: map[string][]string{"app": {"TestA"}},
+		})
+		if cErr != nil || cc.AllCached || len(cc.UnmetRequiredTests) != 1 || cc.UnmetRequiredTests[0].Status != "failed" {
+			t.Fatalf("CheckCache on failed same-digest entry must report status=failed (not not_recorded): cc=%+v err=%v", cc, cErr)
+		}
+		// Recovery: TestA passes.
+		xml = `<testsuite name="example.org/case/pkg/a" tests="1" failures="0" errors="0"><testcase classname="example.org/case/pkg/a" name="TestA"/></testsuite>`
+		if repOK, rErr := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			RequiredTests: map[string][]string{"app": {"TestA"}}, Runner: runner,
+		}); rErr != nil || !repOK.OK {
+			t.Fatalf("recovery failed: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// P2-4: literal "::" inside a Go subtest name must still match exact full name (Go JSON & JUnit XML).
+	t.Run("P2_literal_double_colon_in_test_name", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  goapp:\n    path: pkg/a\n    test_cmd: \"go test ./pkg/a\"\n  japp:\n    path: a\n    test_cmd: \"sh -c true\"\n")
+		runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+			if len(spec.Argv) > 0 {
+				return CommandResult{
+					ExitCode: 0,
+					Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/a","Test":"TestOuter/case::id"}` + "\n"),
+				}, nil
+			}
+			if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+				_ = os.WriteFile(p, []byte(`<testsuite name="example.org/case/a" tests="1" failures="0" errors="0"><testcase classname="example.org/case/a" name="TestOuter/case::id"/></testsuite>`), 0o644)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		rep, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true,
+			Modules: []string{"goapp", "japp"},
+			RequiredTests: map[string][]string{
+				"goapp": {"TestOuter/case::id"},
+				"japp":  {"TestOuter/case::id"},
+			},
+			Runner: runner,
+		})
+		if err != nil || !rep.OK {
+			t.Fatalf("literal :: test name must match exactly in both Go JSON and JUnit: err=%v rep=%+v", err, rep)
+		}
+		// Never fall back to short name "id" when only "id" exists.
+		_, err = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache:       true,
+			Modules:       []string{"goapp"},
+			RequiredTests: map[string][]string{"goapp": {"TestOuter/missing::id"}},
+			Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+				return CommandResult{
+					ExitCode: 0,
+					Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/a","Test":"id"}` + "\n"),
+				}, nil
+			}},
+		})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	})
+}

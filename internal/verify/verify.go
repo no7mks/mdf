@@ -1333,7 +1333,6 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			} else {
 				mr.CacheGranted = true
 				needStoreUpdate = true
-				mergedRec := mergeRecordedTests(cache.Modules[name], dig.Digest, opts.NoCache, out.recordedTests)
 				decisions[name] = cacheDecision{
 					write: true,
 					entry: ModuleCacheEntry{
@@ -1344,7 +1343,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 						CoveragePct:    mr.CoveragePct,
 						CoverageFormat: mr.CoverageFormat,
 						UpdatedAt:      nowStr,
-						RecordedTests:  mergedRec,
+						RecordedTests:  out.recordedTests,
 					},
 				}
 			}
@@ -1361,25 +1360,29 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			continue
 		}
 		mr := modReports[name]
-		if mr.Status != "passed" {
+		if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
 			continue
 		}
 		recMap := outcomes[name].recordedTests
+		status := mr.Status
 		if d, ok := decisions[name]; ok && d.write && d.entry.Status == "passed" {
 			recMap = d.entry.RecordedTests
+			status = "passed"
 		}
 		tmpEntry := ModuleCacheEntry{
-			Status:        "passed",
+			Status:        status,
 			Selection:     "*",
 			InputDigest:   digests[name].Digest,
 			RecordedTests: recMap,
 		}
 		issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
 		if len(issues) > 0 {
-			mr.Status = "failed"
-			mr.Reason = "required_tests_unmet"
 			mr.UnmetRequiredTests = issues
 			allUnmet = append(allUnmet, issues...)
+			if mr.Status == "passed" {
+				mr.Status = "failed"
+				mr.Reason = "required_tests_unmet"
+			}
 		}
 	}
 
@@ -1433,6 +1436,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		rep.Reason = "no_runnable_verify_commands"
 		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
+	formatUnmet := func(issues []RequiredTestIssue) string {
+		parts := make([]string, 0, len(issues))
+		for _, iss := range issues {
+			parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, iss.Status))
+		}
+		sort.Strings(parts)
+		return strings.Join(parts, ", ")
+	}
 	if anyFailed {
 		rep.OK = false
 		rep.Reason = "verify_failed"
@@ -1442,17 +1453,16 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				break
 			}
 		}
-		return rep, errcode.New(ErrVerifyFailed, "one or more modules failed verification")
+		msg := "one or more modules failed verification"
+		if len(allUnmet) > 0 {
+			msg += "; required tests unmet: " + formatUnmet(allUnmet)
+		}
+		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
 	if len(allUnmet) > 0 {
 		rep.OK = false
 		rep.Reason = "required_tests_unmet"
-		parts := make([]string, 0, len(allUnmet))
-		for _, iss := range allUnmet {
-			parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, iss.Status))
-		}
-		sort.Strings(parts)
-		return rep, errcode.New(ErrVerifyFailed, fmt.Sprintf("required tests unmet: %s", strings.Join(parts, ", ")))
+		return rep, errcode.New(ErrVerifyFailed, fmt.Sprintf("required tests unmet: %s", formatUnmet(allUnmet)))
 	}
 	rep.OK = true
 	return rep, nil

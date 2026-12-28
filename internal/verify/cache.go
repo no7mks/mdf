@@ -170,10 +170,10 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 	}
 	sorted := append([]string(nil), required...)
 	sort.Strings(sorted)
-	validEntry := exists && entry.Status == "passed" && entry.Selection == "*" && entry.InputDigest == dig.Digest && !dig.SubmoduleDirty
+	sameSuiteEntry := exists && (entry.Status == "passed" || entry.Status == "failed") && entry.Selection == "*" && entry.InputDigest == dig.Digest && !dig.SubmoduleDirty
 	var issues []RequiredTestIssue
 	for _, tName := range sorted {
-		if !validEntry {
+		if !sameSuiteEntry {
 			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
 			continue
 		}
@@ -185,22 +185,6 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 		}
 	}
 	return issues
-}
-
-func mergeRecordedTests(prev ModuleCacheEntry, newDigest string, noCache bool, fresh map[string]string) map[string]string {
-	out := make(map[string]string)
-	if !noCache && prev.Status == "passed" && prev.InputDigest == newDigest {
-		for k, v := range prev.RecordedTests {
-			out[k] = v
-		}
-	}
-	for k, v := range fresh {
-		out[k] = v
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
 }
 
 func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool, requiredTests ...string) (bool, string) {

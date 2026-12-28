@@ -973,6 +973,18 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 	case m.Reason != "":
 		meta = m.Reason
 	}
+	if len(m.UnmetRequiredTests) > 0 {
+		parts := make([]string, 0, len(m.UnmetRequiredTests))
+		for _, iss := range m.UnmetRequiredTests {
+			parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, iss.Status))
+		}
+		sort.Strings(parts)
+		if meta != "" {
+			meta += "; " + strings.Join(parts, ", ")
+		} else {
+			meta = strings.Join(parts, ", ")
+		}
+	}
 
 	if meta != "" {
 		return loc + " (" + meta + ")"

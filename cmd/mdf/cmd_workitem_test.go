@@ -704,9 +704,25 @@ func TestBug(t *testing.T) {
 	runGitDel(t, wt42, "add", ".")
 	runGitDel(t, wt42, "commit", "-m", "Closes #42: partial test subject")
 	// Under #170, verify itself fails with ERR_VERIFY_FAILED (required_tests_unmet) while storing recorded skipped state.
+	assertVerifyFailJSON := func(t *testing.T, code int, out, errS, wantReason string) {
+		t.Helper()
+		if code != 1 || !strings.HasPrefix(errS, "mdf: [ERR_VERIFY_FAILED]") {
+			t.Fatalf("expected exit 1 ERR_VERIFY_FAILED prefix: code=%d out=%s err=%s", code, out, errS)
+		}
+		var env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Reason string `json:"reason"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK || env.Data.Reason != wantReason {
+			t.Fatalf("expected ok=false reason=%q, got err=%v out=%s", wantReason, err, out)
+		}
+	}
 	code, verSkipOut, verSkipErr := runInProcCLI(reg, wt42, "verify")
-	if code != 1 || !strings.Contains(verSkipErr, "ERR_VERIFY_FAILED") || !strings.Contains(verSkipOut, `"required_tests_unmet"`) || !strings.Contains(verSkipOut, `"cache_granted": true`) {
-		t.Fatalf("verify with skipped regression test: code=%d out=%s err=%s", code, verSkipOut, verSkipErr)
+	assertVerifyFailJSON(t, code, verSkipOut, verSkipErr, "required_tests_unmet")
+	if !strings.Contains(verSkipOut, `"cache_granted": true`) {
+		t.Fatalf("verify with skipped regression test must grant suite cache: out=%s", verSkipOut)
 	}
 	if strings.Contains(verSkipOut, `"recorded_tests"`) {
 		t.Fatalf("public verify JSON must NOT leak recorded_tests")
@@ -1310,8 +1326,17 @@ exit 0
 		// Inject exit-0 JUnit failure for unmentioned TestOther.
 		_ = os.WriteFile(junitModeFile, []byte("fail"), 0o644)
 		code, vOut, vErr := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestReq")
-		if code != 1 || !strings.Contains(vErr, "ERR_VERIFY_FAILED") || !strings.Contains(vOut, `"junit_report_failed"`) {
+		if code != 1 || !strings.HasPrefix(vErr, "mdf: [ERR_VERIFY_FAILED]") {
 			t.Fatalf("expected junit_report_failed: code=%d out=%s err=%s", code, vOut, vErr)
+		}
+		var v1Env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Reason string `json:"reason"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(vOut), &v1Env); err != nil || v1Env.OK || v1Env.Data.Reason != "junit_report_failed" {
+			t.Fatalf("expected ok=false reason=junit_report_failed: err=%v out=%s", err, vOut)
 		}
 
 		// status shows pending; merge --dry-run blocks with ERR_DELIVERY_BLOCKED and zero side effects.
@@ -1424,8 +1449,17 @@ func TestLib(t *testing.T) {
 		// V5: single-shot --require-test app:TestSkip fails verify, does NOT lock subsequent plain status/merge --dry-run,
 		// and DOES block merge --dry-run --require-test app:TestSkip with 0 dispatches.
 		code, vOut, vErr = runInProcCLI(reg, repoDir, "verify", "--require-test", "app:TestSkip")
-		if code != 1 || !strings.Contains(vErr, "ERR_VERIFY_FAILED") || !strings.Contains(vOut, `"required_tests_unmet"`) {
+		if code != 1 || !strings.HasPrefix(vErr, "mdf: [ERR_VERIFY_FAILED]") {
 			t.Fatalf("V5 verify --require-test skipped: code=%d out=%s err=%s", code, vOut, vErr)
+		}
+		var v5Env struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Reason string `json:"reason"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(vOut), &v5Env); err != nil || v5Env.OK || v5Env.Data.Reason != "required_tests_unmet" {
+			t.Fatalf("V5 expected ok=false reason=required_tests_unmet: err=%v out=%s", err, vOut)
 		}
 		appAfterV5 := countRuns(appCountFile)
 		code, sOut, sErr = runInProcCLI(reg, repoDir, "status")
@@ -1560,6 +1594,68 @@ func TestSkip(t *testing.T) {
 		}
 		if countRuns(appCountFile)-appBeforeRec != 1 {
 			t.Fatalf("V4 recovery must dispatch app once, got +%d", countRuns(appCountFile)-appBeforeRec)
+		}
+	})
+
+	// P2-3 CLI: bound required test actually fails (exit 0 + JUnit failure) -> deliver & status both report app:TestReq (failed), never not_recorded.
+	t.Run("P2_failed_required_test_status_and_deliver", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		junitModeFile := filepath.Join(tmp, "mode")
+		_ = os.WriteFile(junitModeFile, []byte("fail"), 0o644)
+		scriptPath := filepath.Join(tmp, "run.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+mode=$(cat %q)
+if [ "$mode" = "fail" ]; then
+  cat > "$MDF_JUNIT_XML" <<'EOF'
+<testsuite name="pkg/app" tests="1" failures="1" errors="0"><testcase classname="pkg/app" name="TestReq"><failure message="boom"/></testcase></testsuite>
+EOF
+else
+  cat > "$MDF_JUNIT_XML" <<'EOF'
+<testsuite name="pkg/app" tests="1" failures="0" errors="0"><testcase classname="pkg/app" name="TestReq"/></testsuite>
+EOF
+fi
+exit 0
+`, junitModeFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgYAML := fmt.Sprintf("trunk: v4\nmerge_mode: local\nmodules:\n  app:\n    path: pkg/app\n    docs: none\n    test_cmd: \"sh %s\"\n", scriptPath)
+		_, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: base")
+		runGitDel(t, repoDir, "checkout", "-b", "fix/170-reqfail")
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n// 1\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: app")
+
+		repo, err := gitprobe.DiscoverRepo(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := workitem.WriteDeliveryBinding(repo.CommonDir, deriveDeliverySlug("fix/170-reqfail"), workitem.DeliveryBinding{
+			ItemID:          "#170",
+			Kind:            forge.KindBug,
+			Title:           "[Bug] reqfail",
+			RegressionSpecs: []workitem.RegressionSpec{{Module: "app", Test: "TestReq"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		reg := newReg()
+		code, dOut, dErr := runInProcCLI(reg, repoDir, "deliver", "--once")
+		if code != 1 || dOut != "" || !strings.HasPrefix(dErr, "mdf: [ERR_VERIFY_FAILED]") || !strings.Contains(dErr, "app:TestReq (failed)") {
+			t.Fatalf("expected deliver to report app:TestReq (failed): code=%d out=%q err=%q", code, dOut, dErr)
+		}
+		code, sOut, sErr := runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "failed"`) || !strings.Contains(sOut, `"TestReq"`) || strings.Contains(sOut, `"not_recorded"`) {
+			t.Fatalf("expected status to report TestReq failed (never not_recorded): code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		// Recovery: TestReq passes and deliver --once succeeds.
+		_ = os.WriteFile(junitModeFile, []byte("pass"), 0o644)
+		code, dOut, dErr = runInProcCLI(reg, repoDir, "deliver", "--once")
+		if code != 0 || dErr != "" {
+			t.Fatalf("recovery deliver --once failed: code=%d out=%s err=%s", code, dOut, dErr)
 		}
 	})
 }

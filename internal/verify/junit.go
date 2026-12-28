@@ -992,6 +992,20 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 		}
 	}
 	for _, t := range targets {
+		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
+		if summary.FailedByName[t] || summary.SkippedByName[t] || summary.PassedByName[t] {
+			switch {
+			case summary.FailedByName[t]:
+				out[t] = "failed"
+			case summary.SkippedByName[t]:
+				out[t] = "skipped"
+			case summary.PassedByName[t] && !summary.BadByName[t]:
+				out[t] = "passed"
+			default:
+				out[t] = "missing"
+			}
+			continue
+		}
 		q := matchGoPkgQualifier(t, goModPath)
 		switch {
 		case q.HasColon:
@@ -1030,7 +1044,23 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 	return out
 }
 
+func fullGoPkgID(raw, goModPath string) string {
+	if goModPath == "" {
+		return ""
+	}
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == goModPath || (strings.HasPrefix(s, goModPath+"/") && !strings.ContainsAny(s, " \t")) {
+		return s
+	}
+	return ""
+}
+
 func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
+	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
+		if full := fullGoPkgID(cand, goModPath); full != "" {
+			return []string{full}
+		}
+	}
 	norm := func(raw string) string {
 		return strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	}
@@ -1050,10 +1080,6 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 		}
 	}
 	var ids []string
-	cls := norm(c.Classname)
-	if goModPath != "" && (cls == goModPath || strings.HasPrefix(cls, goModPath+"/")) {
-		return []string{cls}
-	}
 	addGoOrRaw(&ids, c.Classname)
 	addGoOrRaw(&ids, c.SuitePackage)
 	addGoOrRaw(&ids, c.SuiteName)
@@ -1067,8 +1093,20 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath string) map[string]string {
 	out := make(map[string]string, len(targets))
 	for _, t := range targets {
-		q := matchGoPkgQualifier(t, goModPath)
+		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
+		literalMatched := false
 		best := "missing"
+		for _, c := range parsed.Cases {
+			if c.Name == t {
+				literalMatched = true
+				best = worstTestStatus(best, c.Status)
+			}
+		}
+		if literalMatched {
+			out[t] = best
+			continue
+		}
+		q := matchGoPkgQualifier(t, goModPath)
 		for _, c := range parsed.Cases {
 			matched := false
 			switch {
