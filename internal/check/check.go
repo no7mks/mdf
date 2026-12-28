@@ -209,9 +209,15 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	_, cfgDeleted := deletedFileSet[".mdf/config.yaml"]
 	cfgTouched := cfgChanged || cfgDeleted
 
-	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, in.BaseTree, changedSet, deletedPaths, idx)
+	var baseIdx *factindex.Index
+	if cfgTouched && in.BaseConfig != nil && configFactDocMappingChanged(in.Config, *in.BaseConfig) {
+		baseIdx = factindex.BuildTreeOnly(*in.BaseConfig, in.BaseTree)
+	}
 
-	// Direct docs to fully check: changed/added checked Markdown + affected modules' FactDocs.
+	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, baseIdx, changedSet, deletedPaths, idx)
+
+	// Direct docs to fully check: changed/added checked Markdown + affected modules' FactDocs
+	// + docs newly admitted into checked Markdown by a .mdf/config.yaml mapping change.
 	directDocs := make(map[string]struct{})
 	for p := range changedSet {
 		if _, ok := idx.FactDocs[p]; ok {
@@ -225,6 +231,17 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 			directDocs[d] = struct{}{}
 		}
 	}
+	if baseIdx != nil {
+		for _, curSet := range []map[string]struct{}{idx.FactDocs, idx.OrdinaryCheckDocs} {
+			for d := range curSet {
+				if _, wasFact := baseIdx.FactDocs[d]; !wasFact {
+					if _, wasOrd := baseIdx.OrdinaryCheckDocs[d]; !wasOrd {
+						directDocs[d] = struct{}{}
+					}
+				}
+			}
+		}
+	}
 
 	if len(directDocs) > 0 {
 		if err := idx.PopulateDocs(in.ReadBlob, directDocs); err != nil {
@@ -232,7 +249,7 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		}
 	}
 
-	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBaseBlob)
+	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBlob, in.ReadBaseBlob)
 	if err != nil {
 		return Report{}, err
 	}
@@ -396,6 +413,7 @@ func collectRemovedAnchors(
 	baseTree gitprobe.TreeView,
 	targetTree gitprobe.TreeView,
 	idx *factindex.Index,
+	readBlob factindex.BlobReader,
 	readBaseBlob factindex.BlobReader,
 ) (map[string]map[string]struct{}, error) {
 	if readBaseBlob == nil {
@@ -406,7 +424,7 @@ func collectRemovedAnchors(
 		if !strings.HasSuffix(p, ".md") {
 			continue
 		}
-		if _, ok := directDocs[p]; !ok {
+		if _, isDirect := directDocs[p]; !isDirect && !scope.IsThirdPartyAgentSkillPath(p) {
 			continue
 		}
 		bEntry, bOK := baseTree.Get(p)
@@ -431,7 +449,19 @@ func collectRemovedAnchors(
 			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read base markdown %q", p), err)
 		}
 		basePM := factindex.ParseMarkdown(p, baseData)
-		curAnchors := idx.ParsedDocs[p].Anchors
+		var curAnchors map[string]struct{}
+		if pm, ok := idx.ParsedDocs[p]; ok {
+			curAnchors = pm.Anchors
+		} else {
+			if readBlob == nil {
+				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("check: nil BlobReader for modified markdown %q", p))
+			}
+			curData, err := readBlob(p)
+			if err != nil {
+				return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read markdown %q", p), err)
+			}
+			curAnchors = factindex.ParseMarkdown(p, curData).Anchors
+		}
 		for anchor := range basePM.Anchors {
 			if _, stillExists := curAnchors[anchor]; !stillExists {
 				if removed == nil {
@@ -590,7 +620,7 @@ func computeAffectedModules(
 	cfg config.RepoConfig,
 	baseCfg *config.RepoConfig,
 	cfgTouched bool,
-	baseTree gitprobe.TreeView,
+	baseIdx *factindex.Index,
 	changedSet map[string]struct{},
 	deletedPaths []string,
 	idx *factindex.Index,
@@ -607,8 +637,7 @@ func computeAffectedModules(
 					affected[name] = struct{}{}
 				}
 			}
-			if configFactDocMappingChanged(cfg, *baseCfg) {
-				baseIdx := factindex.BuildTreeOnly(*baseCfg, baseTree)
+			if baseIdx != nil {
 				for name := range cfg.Modules {
 					if len(baseIdx.ModuleFactDocs[name]) > 0 && len(idx.ModuleFactDocs[name]) == 0 {
 						affected[name] = struct{}{}

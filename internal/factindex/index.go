@@ -264,6 +264,15 @@ func (m prefixMatcher) match(p string) bool {
 	return m.trie.matchesAny(p)
 }
 
+func hasRootPrefix(prefixes []string) bool {
+	for _, pref := range prefixes {
+		if pref == "." {
+			return true
+		}
+	}
+	return false
+}
+
 func isADR(p string) bool {
 	return p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
 }
@@ -295,6 +304,16 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 	reviewRuleMatcher := newPrefixMatcher(cfg.ReviewRules)
 	ignoredMatcher := newPrefixMatcher(cfg.DisposableIgnored)
 	factRootMatcher := newPrefixMatcher(factRoots)
+	explicitFactRootMatcher := factRootMatcher
+	if hasRootPrefix(factRoots) {
+		var nonRoot []string
+		for _, r := range factRoots {
+			if r != "" && r != "." {
+				nonRoot = append(nonRoot, r)
+			}
+		}
+		explicitFactRootMatcher = newPrefixMatcher(nonRoot)
+	}
 	sourceRootMatcher := newPrefixMatcher(cfg.SourceRoots)
 
 	modTrie := newSegTrie()
@@ -376,7 +395,8 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			isReviewRule := reviewRuleMatcher.match(p)
 			isExplicitDoc := explicitModDocMatcher.match(p)
 			defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
-			if isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || !defaultExcluded)) {
+			isThirdPartySkill := scope.IsThirdPartyAgentSkillPath(p)
+			if isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || (!defaultExcluded && (!isThirdPartySkill || explicitFactRootMatcher.match(p))))) {
 				idx.FactDocs[p] = struct{}{}
 				if strings.HasPrefix(p, "docs/system/") {
 					rest := p[len("docs/system/"):]
@@ -388,7 +408,7 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 						docsSystemBuckets[seg] = append(docsSystemBuckets[seg], p)
 					}
 				}
-			} else if isContract || isReviewRule || !defaultExcluded {
+			} else if isContract || isReviewRule || (!defaultExcluded && !isThirdPartySkill) {
 				idx.OrdinaryCheckDocs[p] = struct{}{}
 			}
 			return

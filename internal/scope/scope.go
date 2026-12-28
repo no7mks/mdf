@@ -83,6 +83,14 @@ func IsManagedThinEntryPath(p string) bool {
 	}
 }
 
+// IsThirdPartyAgentSkillPath reports whether repo-relative POSIX path p resides under
+// .agents/skills/ outside MDF's own managed .agents/skills/mdf/ directory.
+func IsThirdPartyAgentSkillPath(p string) bool {
+	return strings.HasPrefix(p, ".agents/skills/") &&
+		p != ".agents/skills/mdf" &&
+		!strings.HasPrefix(p, ".agents/skills/mdf/")
+}
+
 // IsHardIsolated reports whether repo-relative POSIX path p belongs to the
 // hard-isolated narrative/maintenance domain excluded from code_digest and default verify.
 // Note: only the 3 managed downstream thin entry files under ".agents/skills/mdf/" are isolated,

@@ -1061,3 +1061,188 @@ func TestMarkdownInlineAngleBracketLinksWithSpaces(t *testing.T) {
 		t.Errorf("unexpected dead link detail (must not truncate at space): %+v", dl)
 	}
 }
+
+func TestThirdPartyAgentSkillMarkdownExclusionAndExplicitAdoption(t *testing.T) {
+	t.Parallel()
+
+	baseFiles := []string{
+		"pkg/app/app.go",
+		"docs/system/app.md",
+		".agents/skills/vendor-demo/SKILL.md",
+		".agents/skills/vendor-demo/run.sh",
+		".agents/skills/mdf-extra/SKILL.md",
+		".agents/skills/orphan.md",
+		".agents/skills/mdf/SKILL.md",
+		"skills/mdf/SKILL.md",
+	}
+	baseBlobs := map[string]string{
+		"docs/system/app.md":                  "---\ntracks:\n  - .agents/skills/vendor-demo/SKILL.md\n---\n# App\nSee [code](../../pkg/app/app.go) and [vendor](../../.agents/skills/vendor-demo/SKILL.md#api).\n",
+		".agents/skills/vendor-demo/SKILL.md": "# Vendor\n\n## API\n\n[Guide](missing.md) and [Bad](#no-such)\n",
+		".agents/skills/vendor-demo/run.sh":   "#!/bin/sh\necho hi\n",
+		".agents/skills/mdf-extra/SKILL.md":   "# Extra\n\n[Missing](nope.md)\n",
+		".agents/skills/orphan.md":            "# Top\n\n[Missing](nope.md)\n",
+		".agents/skills/mdf/SKILL.md":         "# MDF\n",
+		"skills/mdf/SKILL.md":                 "# Src\n",
+	}
+	tree := makeTree(baseFiles...)
+	defaultCfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+	}
+
+	idx, err := factindex.Build(defaultCfg, tree, memReader(baseBlobs))
+	if err != nil {
+		t.Fatalf("Build failed: %v", err)
+	}
+	for _, p := range []string{".agents/skills/vendor-demo/SKILL.md", ".agents/skills/mdf-extra/SKILL.md", ".agents/skills/orphan.md"} {
+		if _, ok := idx.FactDocs[p]; ok {
+			t.Errorf("unmanaged third-party %s must NOT enter FactDocs", p)
+		}
+		if _, ok := idx.OrdinaryCheckDocs[p]; ok {
+			t.Errorf("unmanaged third-party %s must NOT enter OrdinaryCheckDocs", p)
+		}
+	}
+	for _, p := range []string{".agents/skills/mdf/SKILL.md", "skills/mdf/SKILL.md"} {
+		if _, ok := idx.OrdinaryCheckDocs[p]; !ok {
+			t.Errorf("MDF-owned %s must stay in OrdinaryCheckDocs", p)
+		}
+	}
+	if _, ok := idx.DirSet[".agents/skills/vendor-demo"]; !ok {
+		t.Errorf("third-party directory must remain in DirSet for inbound target lookup")
+	}
+	if len(idx.DeadLinks) != 0 {
+		t.Errorf("expected 0 dead links when third-party skills are unmanaged, got %+v", idx.DeadLinks)
+	}
+	if len(idx.EmptyTracks) != 0 {
+		t.Errorf("expected 0 empty tracks for existing vendor SKILL.md, got %+v", idx.EmptyTracks)
+	}
+
+	// Inbound project link to missing file & missing anchor still fails.
+	inboundBad := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		inboundBad[k] = v
+	}
+	inboundBad["docs/system/app.md"] = "# App\n[Code](../../pkg/app/app.go) [MissFile](../../.agents/skills/vendor-demo/missing.md) [MissAnchor](../../.agents/skills/vendor-demo/SKILL.md#missing)\n"
+	idxIn, err := factindex.Build(defaultCfg, tree, memReader(inboundBad))
+	if err != nil {
+		t.Fatalf("Build inbound failed: %v", err)
+	}
+	if len(idxIn.DeadLinks) != 2 {
+		t.Fatalf("expected 2 inbound dead links on docs/system/app.md, got %+v", idxIn.DeadLinks)
+	}
+
+	// MDF own thin entry and repo source skills/mdf stay checked.
+	mdfBad := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		mdfBad[k] = v
+	}
+	mdfBad[".agents/skills/mdf/SKILL.md"] = "# MDF\n[Broken](gone.md)\n"
+	mdfBad["skills/mdf/SKILL.md"] = "# Src\n[Broken](gone.md)\n"
+	idxMDF, err := factindex.Build(defaultCfg, tree, memReader(mdfBad))
+	if err != nil {
+		t.Fatalf("Build MDF failed: %v", err)
+	}
+	if len(idxMDF.DeadLinks) != 2 {
+		t.Fatalf("expected 2 dead links for MDF-owned skills, got %+v", idxMDF.DeadLinks)
+	}
+
+	// fact_roots: ["."] must NOT implicitly adopt unmanaged third-party skill.
+	rootCfg := defaultCfg
+	rootCfg.FactRoots = []string{"."}
+	idxRoot, err := factindex.Build(rootCfg, tree, memReader(baseBlobs))
+	if err != nil {
+		t.Fatalf("Build root fact_roots failed: %v", err)
+	}
+	if _, ok := idxRoot.FactDocs[".agents/skills/vendor-demo/SKILL.md"]; ok {
+		t.Errorf("fact_roots: ['.'] must NOT adopt unmanaged third-party skill")
+	}
+	if len(idxRoot.DeadLinks) != 0 {
+		t.Errorf("fact_roots: ['.'] must report 0 dead links for unmanaged third-party skills, got %+v", idxRoot.DeadLinks)
+	}
+
+	// disposable_ignored overrides explicit fact_roots.
+	ignoredCfg := defaultCfg
+	ignoredCfg.FactRoots = []string{"docs/system", ".agents/skills/vendor-demo"}
+	ignoredCfg.DisposableIgnored = []string{".agents/skills/vendor-demo"}
+	idxIgn, err := factindex.Build(ignoredCfg, tree, memReader(baseBlobs))
+	if err != nil {
+		t.Fatalf("Build ignored failed: %v", err)
+	}
+	if _, ok := idxIgn.FactDocs[".agents/skills/vendor-demo/SKILL.md"]; ok {
+		t.Errorf("disposable_ignored must still override explicit fact_roots")
+	}
+
+	// All 4 explicit adoptions re-admit .agents/skills/vendor-demo/SKILL.md and surface its 2 dead links.
+	adoptions := []struct {
+		name     string
+		cfg      config.RepoConfig
+		wantFact bool
+	}{
+		{
+			name: "fact_roots",
+			cfg: config.RepoConfig{
+				Present: true, Trunk: "v4", SourceRoots: []string{"pkg"},
+				FactRoots: []string{"docs/system", ".agents/skills/vendor-demo"},
+				Modules:   map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+			},
+			wantFact: true,
+		},
+		{
+			name: "fact_roots_with_dot",
+			cfg: config.RepoConfig{
+				Present: true, Trunk: "v4", SourceRoots: []string{"pkg"},
+				FactRoots: []string{".", ".agents/skills/vendor-demo"},
+				Modules:   map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+			},
+			wantFact: true,
+		},
+		{
+			name: "module_docs",
+			cfg: config.RepoConfig{
+				Present: true, Trunk: "v4", SourceRoots: []string{"pkg"},
+				FactRoots: []string{"docs/system"},
+				Modules:   map[string]config.ModuleConfig{"app": {Path: "pkg/app", Docs: []string{"docs/system/app.md", ".agents/skills/vendor-demo/SKILL.md"}}},
+			},
+			wantFact: true,
+		},
+		{
+			name: "contracts",
+			cfg: config.RepoConfig{
+				Present: true, Trunk: "v4", SourceRoots: []string{"pkg"},
+				FactRoots: []string{"docs/system"},
+				Contracts: []string{".agents/skills/vendor-demo/SKILL.md"},
+				Modules:   map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+			},
+			wantFact: false,
+		},
+		{
+			name: "review_rules",
+			cfg: config.RepoConfig{
+				Present: true, Trunk: "v4", SourceRoots: []string{"pkg"},
+				FactRoots:   []string{"docs/system"},
+				ReviewRules: []string{".agents/skills/vendor-demo/SKILL.md"},
+				Modules:     map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+			},
+			wantFact: false,
+		},
+	}
+	for _, tc := range adoptions {
+		t.Run(tc.name, func(t *testing.T) {
+			adIdx, err := factindex.Build(tc.cfg, tree, memReader(baseBlobs))
+			if err != nil {
+				t.Fatalf("Build failed: %v", err)
+			}
+			_, inFact := adIdx.FactDocs[".agents/skills/vendor-demo/SKILL.md"]
+			_, inOrd := adIdx.OrdinaryCheckDocs[".agents/skills/vendor-demo/SKILL.md"]
+			if inFact != tc.wantFact || inOrd == tc.wantFact {
+				t.Fatalf("classification mismatch: inFact=%v inOrd=%v wantFact=%v", inFact, inOrd, tc.wantFact)
+			}
+			if len(adIdx.DeadLinks) != 2 {
+				t.Fatalf("expected 2 dead links on adopted vendor SKILL.md, got %+v", adIdx.DeadLinks)
+			}
+		})
+	}
+}

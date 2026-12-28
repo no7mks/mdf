@@ -968,3 +968,40 @@ func TestGitFactHeadProbeSkipsUnrelatedWorktreeContent(t *testing.T) {
 	}
 	testutil.AssertRepoUnchanged(t, repo, before)
 }
+
+func TestGitFactThirdPartyAgentSkillQuickCheck(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	repo := setupFactRepo(t)
+	writeRelFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n\n## API\n\n[Guide](missing.md)\n")
+	writeRelFile(t, repo, "docs/system/api/overview.md", "# API Overview\n\nCore API behavior. See [vendor](../../../.agents/skills/vendor-demo/SKILL.md#api).\n")
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "chore: seed unmanaged vendor skill")
+	runGitCmd(t, repo, "checkout", "-b", "feat/vendor-fa")
+
+	// 1) Pure-add new unmanaged third-party skill passes fa --quick.
+	writeRelFile(t, repo, ".agents/skills/vendor-other/SKILL.md", "# Other\n\n[Dead](nope.md)\n")
+	snap := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr := runCLI(t, bin, repo, "fa", "--quick")
+	if code != 0 || stderr != "" {
+		t.Fatalf("fa --quick must pass for unmanaged vendor skill: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// 2) Incremental heading deletion in unmanaged vendor SKILL.md triggers ERR_CHECK_FAILED on project doc only.
+	writeRelFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n\n## Moved\n\n[Guide](missing.md)\n")
+	snapDel := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr = runCLI(t, bin, repo, "fa", "--quick")
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrCheckFailed)
+	if !strings.Contains(stderr, "docs/system/api/overview.md") || strings.Contains(stderr, "missing.md") {
+		t.Fatalf("expected only inbound anchor dead_link on docs/system/api/overview.md, got stderr=%q", stderr)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapDel)
+
+	// Paired recovery: restore ## API heading.
+	writeRelFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n\n## API\n\n[Guide](missing.md)\n")
+	code, _, stderr = runCLI(t, bin, repo, "fa", "--quick")
+	if code != 0 || stderr != "" {
+		t.Fatalf("recovery fa --quick failed: code=%d stderr=%q", code, stderr)
+	}
+}
