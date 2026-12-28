@@ -12,29 +12,30 @@ import (
 
 // SubmitOptions configures non-force branch push, idempotent PR create/update, and optional pr.Watch.
 type SubmitOptions struct {
-	WorkDir           string
-	Remote            string // default "origin"
-	Branch            string
-	Base              string
-	LocalHeadOID      string
-	InitialBase       string
-	Title             string
-	ExplicitTitle     bool
-	Body              string
-	ExplicitBody      bool
-	IssueRef          string
-	Draft             bool
-	NoWatch           bool
-	WaitMerge         bool
-	RequireChecks     bool
-	AllowSkipped      bool
-	Timeout           time.Duration
-	Interval          time.Duration
-	IsShallow         bool
-	DryRun            bool
-	ValidateTitleBody func(title, body string) error
-	Clock             Clock
-	Exec              forge.ExecRunner
+	WorkDir            string
+	Remote             string // default "origin"
+	Branch             string
+	Base               string
+	LocalHeadOID       string
+	InitialBase        string
+	Title              string
+	ExplicitTitle      bool
+	Body               string
+	ExplicitBody       bool
+	IssueRef           string
+	Draft              bool
+	NoWatch            bool
+	WaitMerge          bool
+	RequireChecks      bool
+	AllowSkipped       bool
+	Timeout            time.Duration
+	Interval           time.Duration
+	IsShallow          bool
+	DryRun             bool
+	ValidateTitleBody  func(title, body string) error
+	ValidateExistingPR func(prNumber int, title, body string) error
+	Clock              Clock
+	Exec               forge.ExecRunner
 }
 
 // SubmitResult captures the structured result of pr.Submit.
@@ -103,6 +104,11 @@ func Submit(ctx context.Context, client forge.PRClient, opts SubmitOptions) (Sub
 	}
 
 	title, body := resolvePRTitleAndBody(ctx, opts)
+	if existing != nil && opts.ValidateExistingPR != nil {
+		if err := opts.ValidateExistingPR(existing.Number, existing.Title, existing.Body); err != nil {
+			return SubmitResult{}, err
+		}
+	}
 	if opts.ValidateTitleBody != nil {
 		effTitle, effBody := title, body
 		if existing != nil {

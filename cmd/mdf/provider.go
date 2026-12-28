@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -491,6 +492,73 @@ func syncWorkItemStatusBestEffort(ctx context.Context, client forge.WorkItemClie
 	return updated.Warnings
 }
 
+// resolvePartialAutoCloseClient selects the actual Git forge client for --partial
+// auto-close keyword checks (including unbound branches and Feishu paired with GitHub/GitLab).
+// Pure in-memory construction: zero network calls.
+func resolvePartialAutoCloseClient(
+	prClient forge.PRClient,
+	wiClient forge.WorkItemClient,
+	gitRunner gitprobe.GitRunner,
+	execRunner forge.ExecRunner,
+	repoRoot, workDir string,
+) forge.WorkItemClient {
+	if prClient != nil {
+		if wi, ok := prClient.(forge.WorkItemClient); ok && wi != nil {
+			return wi
+		}
+	}
+	if repoRoot != "" {
+		if ref, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot); err == nil && (prov == "github" || prov == "gitlab") {
+			return newForgeClient(prov, ref, execRunner, workDir)
+		}
+	}
+	return wiClient
+}
+
+func buildCloseOutArgs(branch string, prNumber int, repoSlug string, partial bool, includeRemote bool) []string {
+	args := []string{"close-out"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
+	if includeRemote {
+		if prNumber > 0 {
+			args = append(args, "--pr", strconv.Itoa(prNumber))
+		}
+		if repoSlug != "" {
+			args = append(args, "--repo", repoSlug)
+		}
+	}
+	if partial {
+		args = append(args, "--partial")
+	}
+	return args
+}
+
+func openMatchingPRForPartial(pull *forge.PullRequest, branch, targetRef string) *forge.PullRequest {
+	if pull == nil || pull.State != "open" || pull.Merged || !pull.SameRepo || pull.BaseRef != targetRef {
+		return nil
+	}
+	if branch != "" && pull.HeadRef != branch {
+		return nil
+	}
+	cp := *pull
+	return &cp
+}
+
+func resolveOpenExistingPRForPartial(ctx context.Context, client forge.PRClient, branch, targetRef string, prNumber int) (*forge.PullRequest, error) {
+	if client == nil {
+		return nil, nil
+	}
+	resolved, err := client.ResolvePR(ctx, branch, prNumber)
+	if err != nil {
+		if code, ok := errcode.CodeOf(err); ok && code == errcode.ErrForgeNotFound {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return openMatchingPRForPartial(&resolved, branch, targetRef), nil
+}
+
 type preWriteWorkItemInput struct {
 	Repo             gitprobe.RepoInfo
 	Eff              config.EffectiveConfig
@@ -499,6 +567,11 @@ type preWriteWorkItemInput struct {
 	RepoSlug         string
 	GitRunner        gitprobe.GitRunner
 	Client           forge.WorkItemClient
+	PartialClient    forge.WorkItemClient
+	ExistingPR       *forge.PullRequest
+	BindingLoaded    bool
+	HasBinding       bool
+	Binding          workitem.DeliveryBinding
 	CLIPartial       bool
 	CLIRequireTests  []workitem.RegressionSpec
 	CandidateTitle   string
@@ -508,11 +581,12 @@ type preWriteWorkItemInput struct {
 }
 
 type preWriteWorkItemResult struct {
-	ItemID            string
-	Kind              forge.WorkItemKind
-	Partial           bool
-	Warnings          []string
-	ValidateTitleBody func(title, body string) error
+	ItemID             string
+	Kind               forge.WorkItemKind
+	Partial            bool
+	Warnings           []string
+	ValidateTitleBody  func(title, body string) error
+	ValidateExistingPR func(prNumber int, title, body string) error
 }
 
 var fixBranchIssueRe = regexp.MustCompile(`^fix/([1-9][0-9]*|(?:jot|prp|bug)-[a-z0-9]{2,16})(?:-|$)`)
@@ -547,9 +621,19 @@ func recoverUniqueWorkItemRef(gitRunner gitprobe.GitRunner, repoRoot, branch, he
 }
 
 func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (preWriteWorkItemResult, error) {
-	binding, hasBinding, err := workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
-	if err != nil {
-		return preWriteWorkItemResult{}, err
+	var (
+		binding    workitem.DeliveryBinding
+		hasBinding bool
+		err        error
+	)
+	if in.BindingLoaded {
+		binding = in.Binding
+		hasBinding = in.HasBinding
+	} else {
+		binding, hasBinding, err = workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
+		if err != nil {
+			return preWriteWorkItemResult{}, err
+		}
 	}
 	meta, _ := readDeliveryMetaForBranch(in.Repo.CommonDir, in.Probe.Branch)
 
@@ -605,25 +689,42 @@ func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (pr
 		Partial: partial,
 	}
 
-	if partial && itemID != "" && in.Client != nil {
-		titleToCheck := in.CandidateTitle
-		if !in.HasExplicitTitle && strings.TrimSpace(titleToCheck) == "" && in.Probe.HeadOID != "" && in.GitRunner != nil {
-			if logRes, gErr := in.GitRunner.Run(in.Repo.Root, nil, "--no-optional-locks", "log", "-1", "--format=%s", in.Probe.HeadOID); gErr == nil && logRes.ExitCode == 0 {
-				titleToCheck = strings.TrimSpace(string(logRes.Stdout))
+	if partial {
+		partialClient := in.PartialClient
+		if partialClient == nil {
+			partialClient = in.Client
+		}
+		if partialClient != nil {
+			existingOpen := in.ExistingPR != nil && in.ExistingPR.State == "open" && !in.ExistingPR.Merged
+			if existingOpen {
+				if err := workitem.ValidatePartialExistingPR(partialClient, itemID, in.ExistingPR.Number, in.ExistingPR.Title, in.ExistingPR.Body); err != nil {
+					return preWriteWorkItemResult{}, err
+				}
 			}
-		}
-		if err := workitem.ValidatePartialTitleBody(in.Client, itemID, titleToCheck, in.CandidateBody); err != nil {
-			return preWriteWorkItemResult{}, err
-		}
-		if strings.TrimSpace(in.CandidateMessage) != "" {
-			if err := workitem.ValidatePartialTitleBody(in.Client, itemID, in.CandidateMessage, ""); err != nil {
+			titleToCheck := in.CandidateTitle
+			if existingOpen && !in.HasExplicitTitle {
+				titleToCheck = in.ExistingPR.Title
+			} else if !in.HasExplicitTitle && strings.TrimSpace(titleToCheck) == "" && in.Probe.HeadOID != "" && in.GitRunner != nil {
+				if logRes, gErr := in.GitRunner.Run(in.Repo.Root, nil, "--no-optional-locks", "log", "-1", "--format=%s", in.Probe.HeadOID); gErr == nil && logRes.ExitCode == 0 {
+					titleToCheck = strings.TrimSpace(string(logRes.Stdout))
+				}
+			}
+			if err := workitem.ValidatePartialTitleBody(partialClient, itemID, titleToCheck, in.CandidateBody); err != nil {
 				return preWriteWorkItemResult{}, err
 			}
-		}
-		capturedID := itemID
-		capturedClient := in.Client
-		out.ValidateTitleBody = func(title, body string) error {
-			return workitem.ValidatePartialTitleBody(capturedClient, capturedID, title, body)
+			if strings.TrimSpace(in.CandidateMessage) != "" {
+				if err := workitem.ValidatePartialMessage(partialClient, itemID, in.CandidateMessage); err != nil {
+					return preWriteWorkItemResult{}, err
+				}
+			}
+			capturedID := itemID
+			capturedClient := partialClient
+			out.ValidateTitleBody = func(title, body string) error {
+				return workitem.ValidatePartialTitleBody(capturedClient, capturedID, title, body)
+			}
+			out.ValidateExistingPR = func(prNumber int, title, body string) error {
+				return workitem.ValidatePartialExistingPR(capturedClient, capturedID, prNumber, title, body)
+			}
 		}
 	}
 

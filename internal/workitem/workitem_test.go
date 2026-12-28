@@ -1448,3 +1448,77 @@ func TestRFC179BodyTrimSpaceComparison(t *testing.T) {
 		t.Fatalf("removed trailing newline blocked first v2 vote: prog=%+v err=%v", prog, err)
 	}
 }
+
+type finderMemClient struct {
+	*memWorkItemClient
+	matches []forge.AutoCloseMatch
+}
+
+func (f *finderMemClient) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
+	var out []forge.AutoCloseMatch
+	for _, m := range f.matches {
+		if strings.Contains(text, m.Match) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func TestValidatePartialAutoCloseAllRefs_182(t *testing.T) {
+	t.Parallel()
+	mc := newMemClient()
+
+	// Bound #42, cross-issue auto-close keyword targeting #43.
+	err := ValidatePartialTitleBody(mc, "#42", "feat: part 1", "Fixes #43")
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err == nil || !strings.Contains(err.Error(), "body") || !strings.Contains(err.Error(), "#43") || !strings.Contains(err.Error(), "Ref #43") {
+		t.Fatalf("unexpected cross-issue error: %v", err)
+	}
+
+	// Unbound branch (itemID == ""), still forbids same-repo auto-close keywords.
+	err = ValidatePartialTitleBody(mc, "", "Closes #42: part 1", "")
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err == nil || !strings.Contains(err.Error(), "title") || !strings.Contains(err.Error(), "#42") || !strings.Contains(err.Error(), "Ref #42") {
+		t.Fatalf("unexpected unbound error: %v", err)
+	}
+
+	// Merge message check.
+	err = ValidatePartialMessage(mc, "#42", "Resolves #43 in part 1")
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err == nil || !strings.Contains(err.Error(), "merge message") || !strings.Contains(err.Error(), "Ref #43") {
+		t.Fatalf("unexpected merge message error: %v", err)
+	}
+
+	// Existing open PR active title/body check via AutoCloseFinder snippet formatting.
+	fc := &finderMemClient{
+		memWorkItemClient: mc,
+		matches:           []forge.AutoCloseMatch{{Ref: "#42", Match: "Closes #42"}},
+	}
+	err = ValidatePartialExistingPR(fc, "#42", 10, "feat: old", "Closes #42")
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err == nil || !strings.Contains(err.Error(), "PR #10 body") || !strings.Contains(err.Error(), "Closes #42") || !strings.Contains(err.Error(), "Ref #42") {
+		t.Fatalf("unexpected existing PR error: %v", err)
+	}
+	err = ValidatePartialExistingPR(fc, "#42", 10, "Closes #42: old", "Ref #42")
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err == nil || !strings.Contains(err.Error(), "PR #10 title") {
+		t.Fatalf("unexpected existing PR title error: %v", err)
+	}
+	if err := ValidatePartialExistingPR(fc, "#42", 10, "feat: part 1", "Ref #42"); err != nil {
+		t.Fatalf("clean existing PR should pass: %v", err)
+	}
+
+	// Ordinary Ref and nil client pass cleanly.
+	if err := ValidatePartialTitleBody(mc, "", "feat: part 1", "Ref #42\nRef #43"); err != nil {
+		t.Fatalf("expected Ref to pass: %v", err)
+	}
+	if err := ValidatePartialTitleBody(nil, "", "Closes #42", ""); err != nil {
+		t.Fatalf("nil client must pass: %v", err)
+	}
+	if err := ValidatePartialMessage(nil, "#42", "Closes #42"); err != nil {
+		t.Fatalf("nil client message must pass: %v", err)
+	}
+	if err := ValidatePartialExistingPR(nil, "#42", 10, "Closes #42", "Closes #42"); err != nil {
+		t.Fatalf("nil client existing PR must pass: %v", err)
+	}
+}
