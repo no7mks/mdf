@@ -18,6 +18,7 @@ type InitOptions struct {
 	RepoRoot        string
 	Plan            bool
 	Unpinned        bool
+	Track           Track
 	Version         string
 	ChecksumsSHA256 string
 	Trunk           string // defaults to "main" when config does not exist
@@ -49,6 +50,8 @@ type InitResult struct {
 	WithCI                   bool     `json:"with_ci,omitempty"`
 	PlannedFiles             []string `json:"planned_files,omitempty"`
 	WrittenFiles             []string `json:"written_files,omitempty"`
+	FollowupArgs             []string `json:"followup_args,omitempty"`
+	FollowupCommand          string   `json:"followup_command,omitempty"`
 	Warnings                 []string `json:"warnings,omitempty"`
 }
 
@@ -64,17 +67,20 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		if opts.WithCI {
 			return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with --with-ci")
 		}
+		if opts.Track != "" {
+			return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with explicit source/release track selection")
+		}
 		if strings.TrimSpace(opts.Version) != "" || strings.TrimSpace(opts.ChecksumsSHA256) != "" {
 			return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with --version or --checksums-sha256")
 		}
 		return initUnpinned(opts)
 	}
 
-	if strings.TrimSpace(opts.Version) == "" {
-		return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "init requires either --unpinned or --version <ver>")
+	if !opts.Plan && strings.TrimSpace(opts.Version) == "" {
+		return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "init requires either --unpinned or --version <ver> (run 'mdf init --plan' to resolve a target)")
 	}
 	if !opts.Plan && strings.TrimSpace(opts.ChecksumsSHA256) == "" {
-		return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "explicit --checksums-sha256 is required (run 'mdf init --plan --version <ver>' first to inspect candidate digest)")
+		return InitResult{}, errcode.New(errcode.ErrInvalidUsage, "explicit --checksums-sha256 is required (run 'mdf init --plan' first to inspect candidate digest)")
 	}
 
 	cfg, err := config.LoadRepoConfig(opts.RepoRoot)
@@ -87,7 +93,14 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 	}
 
 	if opts.Plan {
-		track, canonVer, candSum, err := resolveCandidateChecksums(ctx, opts.Version, opts.ReleaseBaseURL, opts.HTTPClient)
+		track, canonVer, candSum, err := resolvePlanTarget(ctx, planTargetOptions{
+			Track:          opts.Track,
+			Version:        opts.Version,
+			ReleaseBaseURL: opts.ReleaseBaseURL,
+			SourceRepo:     opts.SourceRepo,
+			HTTPClient:     opts.HTTPClient,
+			LookPath:       opts.LookPath,
+		})
 		if err != nil {
 			return InitResult{}, err
 		}
@@ -104,6 +117,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		if opts.WithCI {
 			planned = append(planned, ".github/workflows/mdf-ci.yml")
 		}
+		followupArgs := buildInitFollowupArgs(opts, track, canonVer, candSum)
 		return InitResult{
 			Mode:                     "plan",
 			Applied:                  false,
@@ -113,12 +127,17 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 			CandidateChecksumsSHA256: candSum,
 			WithCI:                   opts.WithCI,
 			PlannedFiles:             planned,
+			FollowupArgs:             followupArgs,
+			FollowupCommand:          FormatFollowupCommand(followupArgs),
 		}, nil
 	}
 
 	pin, err := ParsePin(opts.Version, opts.ChecksumsSHA256)
 	if err != nil {
 		return InitResult{}, err
+	}
+	if opts.Track != "" && opts.Track != pin.Track {
+		return InitResult{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("explicit track %q does not match pin track %q", opts.Track, pin.Track))
 	}
 	pin.RawVersion = pin.Version // canonical version in repo config & boot scripts
 
@@ -321,13 +340,19 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 		for _, op := range ops {
 			planned = append(planned, op.RelPath)
 		}
-		return InitResult{
+		res := InitResult{
 			Mode:         "plan",
 			Unpinned:     true,
 			Applied:      false,
 			Noop:         len(planned) == 0,
 			PlannedFiles: planned,
-		}, nil
+		}
+		if len(planned) > 0 {
+			followupArgs := buildInitFollowupArgs(opts, "", "", "")
+			res.FollowupArgs = followupArgs
+			res.FollowupCommand = FormatFollowupCommand(followupArgs)
+		}
+		return res, nil
 	}
 
 	if len(ops) == 0 {

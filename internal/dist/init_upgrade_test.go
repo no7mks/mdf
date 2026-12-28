@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -888,4 +889,469 @@ func TestSnapshotRepoPathsAtomicRollbackAndFileMatchesBytes(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(root, "nested")); !os.IsNotExist(err) {
 		t.Fatalf("expected newly created empty ancestor dir 'nested' removed on rollback, got err=%v", err)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func makeFakeHTTPResp(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func buildSynthPlanSourceRepo(t *testing.T) (repoDir, v4SHA1 string, commitFiles func(msg string, files map[string]string, symlinks map[string]string, resetBranch bool) string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	gitEnv := cleanGitEnv(os.Environ())
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = gitEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "v4")
+	run("config", "user.name", "MDF Tester")
+	run("config", "user.email", "tester@example.invalid")
+	run("config", "commit.gpgsign", "false")
+	run("config", "--local", "gc.auto", "0")
+	run("config", "--local", "maintenance.auto", "false")
+
+	commitFiles = func(msg string, files map[string]string, symlinks map[string]string, resetBranch bool) string {
+		t.Helper()
+		if resetBranch {
+			// Clear working tree files except .git to build clean negative trees on detached branches.
+			entries, err := os.ReadDir(repoDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if e.Name() == ".git" {
+					continue
+				}
+				_ = os.RemoveAll(filepath.Join(repoDir, e.Name()))
+			}
+		}
+		for rel, content := range files {
+			full := filepath.Join(repoDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for rel, target := range symlinks {
+			full := filepath.Join(repoDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, full); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run("add", "-A")
+		run("commit", "-m", msg)
+		return run("rev-parse", "--verify", "HEAD^{commit}")
+	}
+
+	validFiles := map[string]string{
+		"go.mod":                         "module github.com/no7mks/mdf\n\ngo 1.23\n",
+		"cmd/mdf/main.go":                "package main\nfunc main() {}\n",
+		"skills/mdf/SKILL.md":            "---\nname: mdf\ndescription: test\n---\n# MDF\n",
+		"skills/mdf/agents/openai.yaml":  "interface:\n  display_name: MDF\n",
+		"skills/mdf/boot.sh":             "#!/bin/sh\nMDF_VERSION=\"__MDF_VERSION__\"\nMDF_CHECKSUMS_SHA256=\"__MDF_CHECKSUMS_SHA256__\"\n",
+		".gitattributes":                 "* filter=evil\n",
+	}
+	v4SHA1 = commitFiles("feat: valid v4 tree", validFiles, nil, false)
+	return repoDir, v4SHA1, commitFiles
+}
+
+func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("release track follows official releases/latest contract and never drifts on apply", func(t *testing.T) {
+		t.Parallel()
+		bin40 := getSharedHostMDFBin(t)
+		bin40Bytes, err := os.ReadFile(bin40)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hostName := HostTarget().AssetName()
+		sum401 := formatSingleChecksums(t, hostName, bin40Bytes)
+		sum401SHA := SHA256Bytes([]byte(sum401))
+		sum420 := formatSingleChecksums(t, hostName, append(append([]byte(nil), bin40Bytes...), 'X'))
+
+		var latestRespStatus atomic.Int32
+		var latestRespBody atomic.Value
+		var latestHits atomic.Int32
+		latestRespStatus.Store(http.StatusOK)
+		latestRespBody.Store(`{"tag_name":"v4.0.1","draft":false,"prerelease":false}`)
+
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				full := r.URL.String()
+				if full == DefaultLatestReleaseAPIURL {
+					latestHits.Add(1)
+					if got := r.Header.Get("Accept"); got != "application/vnd.github+json" {
+						return nil, fmt.Errorf("unexpected Accept header %q", got)
+					}
+					if got := r.Header.Get("User-Agent"); got == "" {
+						return nil, errors.New("missing User-Agent header")
+					}
+					return makeFakeHTTPResp(int(latestRespStatus.Load()), latestRespBody.Load().(string)), nil
+				}
+				if strings.Contains(full, "/releases?") || strings.Contains(full, "per_page") {
+					return nil, fmt.Errorf("must use releases/latest contract, not list endpoint %q", full)
+				}
+				if full == DefaultReleaseURLPrefix+"/v4.0.1/"+ChecksumsFilename {
+					return makeFakeHTTPResp(http.StatusOK, sum401), nil
+				}
+				if full == DefaultReleaseURLPrefix+"/v4.0.1/"+hostName {
+					return makeFakeHTTPResp(http.StatusOK, string(bin40Bytes)), nil
+				}
+				if full == DefaultReleaseURLPrefix+"/v4.2.0/"+ChecksumsFilename {
+					return makeFakeHTTPResp(http.StatusOK, sum420), nil
+				}
+				return makeFakeHTTPResp(http.StatusNotFound, "not found"), nil
+			}),
+		}
+
+		repo := testutil.InitTempGitRepo(t)
+		cacheRoot := filepath.Join(t.TempDir(), "cache")
+		before := testutil.SnapshotDir(t, repo)
+
+		// Bare non-plan init/upgrade still reject with ERR_INVALID_USAGE and zero writes.
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, HTTPClient: client, CacheRoot: cacheRoot})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, before)
+		if latestHits.Load() != 0 {
+			t.Fatal("bare non-plan init must not query releases/latest")
+		}
+
+		// Positive: selects upstream-selected v4.0.1 even though v4.2.0 exists as a higher version.
+		planRes, err := Init(ctx, InitOptions{RepoRoot: repo, Plan: true, HTTPClient: client, CacheRoot: cacheRoot})
+		if err != nil || planRes.Track != TrackRelease || planRes.Version != "v4.0.1" || planRes.CandidateChecksumsSHA256 != sum401SHA {
+			t.Fatalf("init --plan latest = (%+v, %v)", planRes, err)
+		}
+		if len(planRes.FollowupArgs) == 0 || !strings.Contains(planRes.FollowupCommand, "v4.0.1") || !strings.Contains(planRes.FollowupCommand, sum401SHA) {
+			t.Fatalf("unexpected followup: args=%v cmd=%q", planRes.FollowupArgs, planRes.FollowupCommand)
+		}
+		testutil.AssertRepoUnchanged(t, repo, before)
+		if _, err := os.Stat(cacheRoot); !os.IsNotExist(err) {
+			t.Fatal("init --plan must not create cacheRoot")
+		}
+
+		// Negatives on releases/latest: 404, draft, prerelease, suffix without flag, non-SemVer, 500, malformed JSON.
+		for _, tc := range []struct {
+			name   string
+			status int
+			body   string
+			want   errcode.Code
+		}{
+			{"404 no stable", http.StatusNotFound, `{"message":"Not Found"}`, errcode.ErrTargetNotFound},
+			{"draft true", http.StatusOK, `{"tag_name":"v4.3.0","draft":true,"prerelease":false}`, errcode.ErrTargetNotFound},
+			{"prerelease true", http.StatusOK, `{"tag_name":"v4.1.1-rc.1","draft":false,"prerelease":true}`, errcode.ErrTargetNotFound},
+			{"prerelease suffix unflagged", http.StatusOK, `{"tag_name":"v4.1.1-beta.1","draft":false,"prerelease":false}`, errcode.ErrTargetNotFound},
+			{"non-semver branch", http.StatusOK, `{"tag_name":"v4","draft":false,"prerelease":false}`, errcode.ErrTargetNotFound},
+			{"http 500", http.StatusInternalServerError, "boom", ErrAssetFetchFailed},
+			{"malformed json", http.StatusOK, "{bad", ErrAssetFetchFailed},
+		} {
+			latestRespStatus.Store(int32(tc.status))
+			latestRespBody.Store(tc.body)
+			_, err := Init(ctx, InitOptions{RepoRoot: repo, Plan: true, HTTPClient: client, CacheRoot: cacheRoot})
+			testutil.AssertErrCode(t, err, tc.want)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
+
+		// Custom ReleaseBaseURL without --version -> ERR_INVALID_USAGE with zero HTTP requests (no releases.json!).
+		zeroHitClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, fmt.Errorf("custom base url without --version must not make HTTP request %s", r.URL.String())
+			}),
+		}
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, ReleaseBaseURL: "http://example.invalid/custom", HTTPClient: zeroHitClient, CacheRoot: cacheRoot})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, before)
+
+		// Implicit branch ref without TrackSource -> ERR_PIN_MISMATCH.
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, Version: "v4", HTTPClient: client, CacheRoot: cacheRoot})
+		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+		testutil.AssertRepoUnchanged(t, repo, before)
+
+		// Track conflicts.
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Track: TrackSource})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, Track: TrackSource, ReleaseBaseURL: "http://example.invalid"})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, Track: TrackRelease, Version: strings.Repeat("a", 40)})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+
+		// Paired recovery: upstream publishes v4.2.0 AFTER preview of v4.0.1; executing confirmed v4.0.1 does NOT query latest!
+		latestRespStatus.Store(http.StatusOK)
+		latestRespBody.Store(`{"tag_name":"v4.2.0","draft":false,"prerelease":false}`)
+		hitsBeforeApply := latestHits.Load()
+		applyRes, err := Init(ctx, InitOptions{
+			RepoRoot:        repo,
+			Version:         planRes.Version,
+			ChecksumsSHA256: planRes.CandidateChecksumsSHA256,
+			HTTPClient:      client,
+			CacheRoot:       cacheRoot,
+		})
+		if err != nil || !applyRes.Applied || applyRes.Version != "v4.0.1" {
+			t.Fatalf("apply confirmed v4.0.1 = (%+v, %v)", applyRes, err)
+		}
+		if latestHits.Load() != hitsBeforeApply {
+			t.Fatal("apply must not re-query releases/latest")
+		}
+
+		// Upgrade --plan with Track: TrackSource on a release-pinned repo with mismatched release pin in apply -> ERR_PIN_MISMATCH.
+		snapPinned := testutil.SnapshotDir(t, repo)
+		_, err = Upgrade(ctx, UpgradeOptions{
+			RepoRoot:        repo,
+			Track:           TrackSource,
+			Version:         "v4.0.1",
+			ChecksumsSHA256: sum401SHA,
+			HTTPClient:      client,
+			CacheRoot:       cacheRoot,
+		})
+		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+		testutil.AssertRepoUnchanged(t, repo, snapPinned)
+
+		// Bare non-plan upgrade rejects with ERR_INVALID_USAGE.
+		_, err = Upgrade(ctx, UpgradeOptions{RepoRoot: repo, HTTPClient: client, CacheRoot: cacheRoot})
+		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, snapPinned)
+
+		// Half-broken repo with conflicting tracks (config=SemVer, boot.sh=40-hex) -> ERR_PIN_MISMATCH without explicit version.
+		sha40 := strings.Repeat("b", 40)
+		bootPath := filepath.Join(repo, ".agents", "skills", "mdf", "boot.sh")
+		origBoot, err := os.ReadFile(bootPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(bootPath, []byte("#!/bin/sh\nMDF_VERSION=\""+sha40+"\"\nMDF_CHECKSUMS_SHA256=\"source:"+sha40+"\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		snapConflict := testutil.SnapshotDir(t, repo)
+		_, err = Upgrade(ctx, UpgradeOptions{RepoRoot: repo, Plan: true, HTTPClient: client, CacheRoot: cacheRoot})
+		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
+		testutil.AssertRepoUnchanged(t, repo, snapConflict)
+
+		// Explicit version resolves conflicting half-broken repo cleanly.
+		recPlan, err := Upgrade(ctx, UpgradeOptions{RepoRoot: repo, Plan: true, Version: "v4.0.1", HTTPClient: client, CacheRoot: cacheRoot})
+		if err != nil || !recPlan.PriorPinBroken || recPlan.Version != "v4.0.1" {
+			t.Fatalf("explicit upgrade --plan on conflicting pin = (%+v, %v)", recPlan, err)
+		}
+
+		// Half-broken repo with garbage boot.sh version inherits TrackRelease from config.yaml.
+		if err := os.WriteFile(bootPath, []byte("#!/bin/sh\nMDF_VERSION=\"garbage\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		inhPlan, err := Upgrade(ctx, UpgradeOptions{RepoRoot: repo, Plan: true, HTTPClient: client, CacheRoot: cacheRoot})
+		if err != nil || inhPlan.Track != TrackRelease || inhPlan.Version != "v4.2.0" {
+			t.Fatalf("upgrade --plan inherit release track = (%+v, %v)", inhPlan, err)
+		}
+		_ = os.WriteFile(bootPath, origBoot, 0o755)
+	})
+
+	t.Run("source track bare verification, zero script exec, negative trees, and ref movement", func(t *testing.T) {
+		t.Parallel()
+		srcRepo, sha1, commitFiles := buildSynthPlanSourceRepo(t)
+
+		// Register malicious smudge filter in the source repo config that writes a sentinel if executed.
+		sentinel := filepath.Join(t.TempDir(), "pwned-sentinel")
+		cfgCmd := exec.Command("git", "config", "filter.evil.smudge", "sh -c 'touch "+sentinel+"; cat'")
+		cfgCmd.Dir = srcRepo
+		cfgCmd.Env = cleanGitEnv(os.Environ())
+		if out, err := cfgCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config smudge failed: %v\n%s", err, out)
+		}
+
+		repo := testutil.InitTempGitRepo(t)
+		cacheRoot := filepath.Join(t.TempDir(), "cache")
+		before := testutil.SnapshotDir(t, repo)
+
+		// Flag injection rejected with ERR_INVALID_USAGE.
+		for _, bad := range []InitOptions{
+			{RepoRoot: repo, Plan: true, Track: TrackSource, SourceRepo: "-upload-pack=evil"},
+			{RepoRoot: repo, Plan: true, Track: TrackSource, SourceRepo: srcRepo, Version: "--upload-pack=evil"},
+		} {
+			_, err := Init(ctx, bad)
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
+
+		// Positive: resolves ref "v4" to exact SHA_1 and runs zero filters/scripts.
+		plan1, err := Init(ctx, InitOptions{
+			RepoRoot:   repo,
+			Plan:       true,
+			Track:      TrackSource,
+			SourceRepo: srcRepo,
+			Version:    "v4",
+			CacheRoot:  cacheRoot,
+		})
+		if err != nil || plan1.Track != TrackSource || plan1.Version != sha1 || plan1.CandidateChecksumsSHA256 != "source:"+sha1 {
+			t.Fatalf("source init --plan = (%+v, %v)", plan1, err)
+		}
+		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+			t.Fatal("source plan executed smudge filter / script inside source repo!")
+		}
+		testutil.AssertRepoUnchanged(t, repo, before)
+		if _, err := os.Stat(cacheRoot); !os.IsNotExist(err) {
+			t.Fatal("source init --plan must not create cacheRoot")
+		}
+
+		// Build negative commits on detached HEAD inside srcRepo so v4 stays valid at sha1.
+		runSrcGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = srcRepo
+			cmd.Env = cleanGitEnv(os.Environ())
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("src git %v: %v\n%s", args, err, out)
+			}
+		}
+		negCases := []struct {
+			name     string
+			files    map[string]string
+			symlinks map[string]string
+		}{
+			{
+				name: "v3 tree without go.mod",
+				files: map[string]string{
+					"skills/mdf/SKILL.md":      "---\nname: mdf\n---\n# v3\n",
+					"assets/host/mdf_entry.py": "print('v3')\n",
+				},
+			},
+			{
+				name: "wrong go.mod module",
+				files: map[string]string{
+					"go.mod":                        "module example.com/other\n\ngo 1.23\n",
+					"cmd/mdf/main.go":               "package main\n",
+					"skills/mdf/SKILL.md":           "---\nname: mdf\n---\n",
+					"skills/mdf/agents/openai.yaml": "x: 1\n",
+					"skills/mdf/boot.sh":            "__MDF_VERSION__\n__MDF_CHECKSUMS_SHA256__\n",
+				},
+			},
+			{
+				name: "only test file in cmd/mdf",
+				files: map[string]string{
+					"go.mod":                        "module github.com/no7mks/mdf\n\ngo 1.23\n",
+					"cmd/mdf/main_test.go":          "package main\n",
+					"skills/mdf/SKILL.md":           "---\nname: mdf\n---\n",
+					"skills/mdf/agents/openai.yaml": "x: 1\n",
+					"skills/mdf/boot.sh":            "__MDF_VERSION__\n__MDF_CHECKSUMS_SHA256__\n",
+				},
+			},
+			{
+				name: "missing boot.sh placeholder",
+				files: map[string]string{
+					"go.mod":                        "module github.com/no7mks/mdf\n\ngo 1.23\n",
+					"cmd/mdf/main.go":               "package main\n",
+					"skills/mdf/SKILL.md":           "---\nname: mdf\n---\n",
+					"skills/mdf/agents/openai.yaml": "x: 1\n",
+					"skills/mdf/boot.sh":            "#!/bin/sh\necho broken\n",
+				},
+			},
+			{
+				name: "SKILL.md missing frontmatter name mdf",
+				files: map[string]string{
+					"go.mod":                        "module github.com/no7mks/mdf\n\ngo 1.23\n",
+					"cmd/mdf/main.go":               "package main\n",
+					"skills/mdf/SKILL.md":           "---\nname: other\n---\n",
+					"skills/mdf/agents/openai.yaml": "x: 1\n",
+					"skills/mdf/boot.sh":            "__MDF_VERSION__\n__MDF_CHECKSUMS_SHA256__\n",
+				},
+			},
+			{
+				name: "go.mod is symlink",
+				files: map[string]string{
+					"real.mod":                      "module github.com/no7mks/mdf\n\ngo 1.23\n",
+					"cmd/mdf/main.go":               "package main\n",
+					"skills/mdf/SKILL.md":           "---\nname: mdf\n---\n",
+					"skills/mdf/agents/openai.yaml": "x: 1\n",
+					"skills/mdf/boot.sh":            "__MDF_VERSION__\n__MDF_CHECKSUMS_SHA256__\n",
+				},
+				symlinks: map[string]string{"go.mod": "real.mod"},
+			},
+		}
+
+		for _, tc := range negCases {
+			runSrcGit("checkout", "--detach", sha1)
+			badSHA := commitFiles("neg: "+tc.name, tc.files, tc.symlinks, true)
+			_, err := Init(ctx, InitOptions{
+				RepoRoot:   repo,
+				Plan:       true,
+				SourceRepo: srcRepo,
+				Version:    badSHA,
+				CacheRoot:  cacheRoot,
+			})
+			testutil.AssertErrCode(t, err, ErrSourceRevMismatch)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
+
+		// Unreachable SHA and nonexistent ref -> ErrSourceRevMismatch.
+		for _, badRef := range []string{strings.Repeat("f", 40), "no-such-ref"} {
+			_, err := Init(ctx, InitOptions{
+				RepoRoot:   repo,
+				Plan:       true,
+				Track:      TrackSource,
+				SourceRepo: srcRepo,
+				Version:    badRef,
+				CacheRoot:  cacheRoot,
+			})
+			testutil.AssertErrCode(t, err, ErrSourceRevMismatch)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
+
+		// Paired recovery: move v4 forward to sha2 and confirm preview resolves sha2 while sha1 plan stays locked to sha1.
+		runSrcGit("checkout", "v4")
+		sha2 := commitFiles("feat: move v4 forward", map[string]string{"cmd/mdf/extra.go": "package main\n"}, nil, false)
+		// Clear sentinel in case the test's own checkout above invoked the test fixture filter.
+		_ = os.Remove(sentinel)
+		plan2, err := Init(ctx, InitOptions{
+			RepoRoot:   repo,
+			Plan:       true,
+			Track:      TrackSource,
+			SourceRepo: srcRepo,
+			CacheRoot:  cacheRoot,
+		})
+		if err != nil || plan2.Version != sha2 || plan1.Version != sha1 {
+			t.Fatalf("after moving v4: plan1=%+v plan2=%+v err=%v", plan1, plan2, err)
+		}
+		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+			t.Fatal("smudge filter executed during source plan recovery!")
+		}
+	})
+}
+
+func formatSingleChecksums(t *testing.T, hostAsset string, hostBytes []byte) string {
+	t.Helper()
+	sums := make(map[string]string, 4)
+	for _, tgt := range SupportedTargets() {
+		name := tgt.AssetName()
+		if name == hostAsset {
+			sums[name] = SHA256Bytes(hostBytes)
+		} else {
+			sums[name] = SHA256Bytes([]byte("synth-" + name))
+		}
+	}
+	cs, err := FormatChecksums(sums)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cs
 }

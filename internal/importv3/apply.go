@@ -31,6 +31,7 @@ type Options struct {
 	Plan            bool
 	Apply           bool
 	Unpinned        bool
+	Track           dist.Track
 	Version         string
 	ChecksumsSHA256 string
 	Trunk           string
@@ -97,6 +98,8 @@ type Result struct {
 	PlannedFiles             []string               `json:"planned_files,omitempty"`
 	WrittenFiles             []string               `json:"written_files,omitempty"`
 	RemovedFiles             []string               `json:"removed_files,omitempty"`
+	FollowupArgs             []string               `json:"followup_args,omitempty"`
+	FollowupCommand          string                 `json:"followup_command,omitempty"`
 	WorkItems                WorkItemSummary        `json:"work_items"`
 	DevelopInFlight          []SourceRef            `json:"develop_in_flight,omitempty"`
 	TrunkLanded              []SourceRef            `json:"trunk_landed,omitempty"`
@@ -165,15 +168,27 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	// Step 1收口: Default / --plan read-only preview (100% zero writes).
 	if !opts.Apply {
 		res.RequiresConfirmation = true
-		if strings.TrimSpace(opts.Version) != "" {
+		switch {
+		case opts.Unpinned:
+			res.PlannedFiles = append(res.PlannedFiles, ".mdf/config.yaml", ".gitignore")
+			followupArgs := buildFromV3FollowupArgs(opts, "", "", "")
+			res.FollowupArgs = followupArgs
+			res.FollowupCommand = dist.FormatFollowupCommand(followupArgs)
+		case opts.Plan || strings.TrimSpace(opts.Version) != "" || opts.Track == dist.TrackSource:
 			distPlan, dErr := dist.Init(ctx, dist.InitOptions{
 				RepoRoot:        repo.Root,
 				Plan:            true,
+				Track:           opts.Track,
 				Version:         opts.Version,
 				ChecksumsSHA256: opts.ChecksumsSHA256,
+				Trunk:           opts.Trunk,
+				MergeMode:       opts.MergeMode,
 				WithCI:          opts.WithCI,
+				Force:           opts.Force,
 				ReleaseBaseURL:  opts.ReleaseBaseURL,
+				SourceRepo:      opts.SourceRepo,
 				HTTPClient:      opts.HTTPClient,
+				LookPath:        opts.LookPath,
 			})
 			if dErr != nil {
 				return Result{}, dErr
@@ -182,7 +197,10 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			res.Version = distPlan.Version
 			res.CandidateChecksumsSHA256 = distPlan.CandidateChecksumsSHA256
 			res.PlannedFiles = append(res.PlannedFiles, distPlan.PlannedFiles...)
-		} else {
+			followupArgs := buildFromV3FollowupArgs(opts, distPlan.Track, distPlan.Version, distPlan.CandidateChecksumsSHA256)
+			res.FollowupArgs = followupArgs
+			res.FollowupCommand = dist.FormatFollowupCommand(followupArgs)
+		default:
 			res.PlannedFiles = append(res.PlannedFiles, ".mdf/config.yaml", ".gitignore")
 		}
 		for p := range an.UpdatedDocs {
@@ -258,6 +276,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		pin, err = dist.ParsePin(opts.Version, opts.ChecksumsSHA256)
 		if err != nil {
 			return Result{}, err
+		}
+		if opts.Track != "" && opts.Track != pin.Track {
+			return Result{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("explicit track %q does not match pin track %q", opts.Track, pin.Track))
 		}
 		pin.RawVersion = pin.Version
 		if hasExistingPinOrThin && !opts.Force {
@@ -563,9 +584,15 @@ func validateOptions(opts Options) error {
 	if opts.Plan && opts.Apply {
 		return errcode.New(errcode.ErrInvalidUsage, "--plan and --apply are mutually exclusive")
 	}
+	if opts.Track != "" && opts.Track != dist.TrackRelease && opts.Track != dist.TrackSource {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid track %q (expected %q or %q)", opts.Track, dist.TrackRelease, dist.TrackSource))
+	}
 	if opts.Unpinned {
 		if opts.WithCI {
 			return errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with --with-ci")
+		}
+		if opts.Track != "" {
+			return errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with explicit source/release track selection")
 		}
 		if strings.TrimSpace(opts.Version) != "" || strings.TrimSpace(opts.ChecksumsSHA256) != "" {
 			return errcode.New(errcode.ErrInvalidUsage, "--unpinned cannot be combined with --version or --checksums-sha256")
@@ -583,6 +610,39 @@ func validateOptions(opts Options) error {
 		return errcode.New(errcode.ErrInvalidUsage, "--checksums-sha256 requires --version")
 	}
 	return nil
+}
+
+func buildFromV3FollowupArgs(opts Options, track dist.Track, canonVer, candSum string) []string {
+	args := []string{"init", "--from-v3", "--apply"}
+	if strings.TrimSpace(opts.RepoSlug) != "" {
+		args = append(args, "--repo", strings.TrimSpace(opts.RepoSlug))
+	}
+	if opts.Unpinned {
+		args = append(args, "--unpinned")
+	} else {
+		args = append(args, "--version", canonVer, "--checksums-sha256", candSum)
+	}
+	if strings.TrimSpace(opts.Trunk) != "" {
+		args = append(args, "--trunk", strings.TrimSpace(opts.Trunk))
+	}
+	if strings.TrimSpace(opts.MergeMode) != "" {
+		args = append(args, "--merge-mode", strings.TrimSpace(opts.MergeMode))
+	}
+	if opts.WithCI && !opts.Unpinned {
+		args = append(args, "--with-ci")
+	}
+	if opts.Force {
+		args = append(args, "--force")
+	}
+	if !opts.Unpinned {
+		if track == dist.TrackRelease && strings.TrimSpace(opts.ReleaseBaseURL) != "" {
+			args = append(args, "--release-base-url", strings.TrimSpace(opts.ReleaseBaseURL))
+		}
+		if track == dist.TrackSource && strings.TrimSpace(opts.SourceRepo) != "" {
+			args = append(args, "--source-repo", strings.TrimSpace(opts.SourceRepo))
+		}
+	}
+	return args
 }
 
 func collectBusinessOverlayFiles(an *v3Analysis, cfgBytes, giBytes []byte) map[string][]byte {
