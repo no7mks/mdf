@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -340,23 +341,213 @@ func ValidateStartReadiness(item forge.WorkItem, opts StartCheckOptions) error {
 	return nil
 }
 
-// ParseSingleRegressionSpec parses a single "<module>:<test>" specification.
+func needsRegressionQuoting(s string) bool {
+	return strings.ContainsAny(s, " \t\r\n,;\"'`\\")
+}
+
+// FormatRegressionSpec renders a RegressionSpec in the canonical reversible form:
+// simple "<module>:<test>" when free of whitespace, separators, quotes, or backslashes,
+// otherwise a double-quoted Go/JSON-escaped string.
+func FormatRegressionSpec(sp RegressionSpec) string {
+	raw := sp.Module + ":" + sp.Test
+	if needsRegressionQuoting(sp.Module) || needsRegressionQuoting(sp.Test) {
+		return strconv.Quote(raw)
+	}
+	return raw
+}
+
+func isSafePOSIXToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '+' || c == '=' || c == '@' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func shellQuotePOSIX(s string) string {
+	if isSafePOSIXToken(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// FormatVerifyRecoveryCommand builds a copy-pasteable POSIX shell command to rerun
+// full suites with all unmet required tests preserved verbatim.
+func FormatVerifyRecoveryCommand(specs []RegressionSpec) string {
+	var b strings.Builder
+	b.WriteString("mdf verify --no-cache")
+	for _, sp := range specs {
+		b.WriteString(" --require-test ")
+		b.WriteString(shellQuotePOSIX(sp.Module + ":" + sp.Test))
+	}
+	return b.String()
+}
+
+// FormatFixRecoveryCommand builds a copy-pasteable POSIX shell command to restore
+// a missing local delivery binding from Forge.
+func FormatFixRecoveryCommand(itemID, repoSlug string) string {
+	cmd := "mdf fix " + shellQuotePOSIX(strings.TrimSpace(itemID))
+	if slug := strings.TrimSpace(repoSlug); slug != "" {
+		cmd += " --repo " + shellQuotePOSIX(slug)
+	}
+	return cmd
+}
+
+func isValidRegressionModule(mod string) bool {
+	return mod != "" && !strings.ContainsAny(mod, " \t\r\n\"'`\\")
+}
+
+// ParseSingleRegressionSpec parses a single "<module>:<test>" specification,
+// accepting either the unambiguous double-quoted escaped form or raw "<module>:<test>"
+// (such as CLI --require-test after shell quote removal).
 func ParseSingleRegressionSpec(raw string) (RegressionSpec, error) {
 	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, `"`) {
+		unquoted, err := strconv.Unquote(s)
+		if err != nil {
+			return RegressionSpec{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid quoted regression test spec %q: %v", raw, err))
+		}
+		colon := strings.IndexByte(unquoted, ':')
+		if colon <= 0 || colon >= len(unquoted)-1 {
+			return RegressionSpec{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid regression test spec %q (expected <module>:<test>)", raw))
+		}
+		mod := unquoted[:colon]
+		test := unquoted[colon+1:]
+		if !isValidRegressionModule(mod) || test == "" || strings.ContainsAny(test, "\r\n") {
+			return RegressionSpec{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid regression test spec %q (expected <module>:<test>)", raw))
+		}
+		return RegressionSpec{Module: mod, Test: test}, nil
+	}
 	colon := strings.IndexByte(s, ':')
 	if colon <= 0 || colon >= len(s)-1 {
 		return RegressionSpec{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid regression test spec %q (expected <module>:<test>)", raw))
 	}
 	mod := strings.TrimSpace(s[:colon])
 	test := strings.TrimSpace(s[colon+1:])
-	if mod == "" || test == "" || strings.ContainsAny(mod, " \t\r\n") || strings.ContainsAny(test, "\r\n") {
+	if !isValidRegressionModule(mod) || test == "" || strings.ContainsAny(test, "\r\n") {
 		return RegressionSpec{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid regression test spec %q (expected <module>:<test>)", raw))
 	}
 	return RegressionSpec{Module: mod, Test: test}, nil
 }
 
+func isRegressionSep(b byte) bool {
+	return b == ' ' || b == '\t' || b == ',' || b == ';'
+}
+
+func scanRegressionLine(val, rawLine string) ([]RegressionSpec, error) {
+	badLine := func(reason string) error {
+		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf(
+			"invalid or ambiguous regression declaration line (%s): %s; rewrite using unambiguous double-quoted format (e.g. Regression: \"<module>:<test>\")",
+			rawLine, reason,
+		))
+	}
+	var out []RegressionSpec
+	for i := 0; i < len(val); {
+		for i < len(val) && isRegressionSep(val[i]) {
+			i++
+		}
+		if i >= len(val) {
+			break
+		}
+		start := i
+		switch val[i] {
+		case '"':
+			j := i + 1
+			escaped := false
+			closed := false
+			for j < len(val) {
+				ch := val[j]
+				if escaped {
+					escaped = false
+					j++
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					j++
+					continue
+				}
+				if ch == '"' {
+					j++
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				return nil, badLine("unclosed double quote")
+			}
+			if j < len(val) && !isRegressionSep(val[j]) {
+				return nil, badLine("unexpected trailing characters after closing double quote")
+			}
+			sp, err := ParseSingleRegressionSpec(val[start:j])
+			if err != nil {
+				return nil, badLine(err.Error())
+			}
+			out = append(out, sp)
+			i = j
+		case '\'', '`':
+			quote := val[i]
+			j := i + 1
+			for j < len(val) && val[j] != quote {
+				j++
+			}
+			if j >= len(val) {
+				return nil, badLine(fmt.Sprintf("unclosed %q quote", quote))
+			}
+			inner := val[start+1 : j]
+			j++
+			if j < len(val) && !isRegressionSep(val[j]) {
+				return nil, badLine(fmt.Sprintf("unexpected trailing characters after closing %q quote", quote))
+			}
+			sp, err := ParseSingleRegressionSpec(inner)
+			if err != nil {
+				return nil, badLine(err.Error())
+			}
+			out = append(out, sp)
+			i = j
+		default:
+			j := i
+			bracketDepth := 0
+			for j < len(val) && !isRegressionSep(val[j]) {
+				ch := val[j]
+				if ch == '"' || ch == '\'' || ch == '`' || ch == '\\' {
+					return nil, badLine(fmt.Sprintf("unquoted %q character in token", ch))
+				}
+				if ch == '[' {
+					bracketDepth++
+				} else if ch == ']' {
+					bracketDepth--
+					if bracketDepth < 0 {
+						return nil, badLine("unmatched ']' in token")
+					}
+				}
+				j++
+			}
+			if bracketDepth != 0 {
+				return nil, badLine("unbalanced '['/']' (likely truncated parameterized test ID)")
+			}
+			tok := val[start:j]
+			sp, err := ParseSingleRegressionSpec(tok)
+			if err != nil {
+				return nil, badLine(fmt.Sprintf("token %q is not a valid <module>:<test>", tok))
+			}
+			out = append(out, sp)
+			i = j
+		}
+	}
+	return out, nil
+}
+
 // ParseBugRegressionSpecs extracts explicit "Regression:" entries from an issue body
-// and merges them with explicit CLI --require-test <module>:<test> flags.
+// (skipping Markdown fenced code blocks) and merges them with explicit CLI --require-test flags.
 func ParseBugRegressionSpecs(body string, cliSpecs []string) ([]RegressionSpec, error) {
 	var specs []RegressionSpec
 	for _, raw := range cliSpecs {
@@ -367,25 +558,45 @@ func ParseBugRegressionSpecs(body string, cliSpecs []string) ([]RegressionSpec, 
 		specs = append(specs, sp)
 	}
 
+	fenceChar := byte(0)
+	fenceLen := 0
 	for _, rawLine := range strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n") {
-		line := strings.TrimSpace(rawLine)
-		line = strings.TrimLeft(line, "-* ")
+		trimmed := strings.TrimSpace(rawLine)
+		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			ch := trimmed[0]
+			n := 0
+			for n < len(trimmed) && trimmed[n] == ch {
+				n++
+			}
+			if n >= 3 {
+				if fenceChar == 0 {
+					fenceChar = ch
+					fenceLen = n
+					continue
+				} else if ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+					fenceChar = 0
+					fenceLen = 0
+					continue
+				}
+			}
+		}
+		if fenceChar != 0 {
+			continue
+		}
+		line := strings.TrimLeft(trimmed, "-* ")
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(strings.ToLower(line), "regression:") {
 			continue
 		}
 		val := strings.TrimSpace(line[len("regression:"):])
-		for _, tok := range strings.FieldsFunc(val, func(r rune) bool {
-			return r == ',' || r == ';' || r == ' ' || r == '\t'
-		}) {
-			tok = strings.Trim(tok, "`\"'")
-			if tok == "" {
-				continue
-			}
-			if sp, err := ParseSingleRegressionSpec(tok); err == nil {
-				specs = append(specs, sp)
-			}
+		if val == "" {
+			continue
 		}
+		lineSpecs, err := scanRegressionLine(val, trimmed)
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, lineSpecs...)
 	}
 
 	return MergeRegressionSpecs(specs), nil
@@ -435,7 +646,8 @@ func ValidateBugRegression(specs []RegressionSpec, recorded map[string]map[strin
 		return []string{"no_regression_test_declared"}, nil
 	}
 	var failures []string
-	var firstSpec RegressionSpec
+	var unmetSpecs []RegressionSpec
+	hasUnconfirmed := false
 	for _, sp := range specs {
 		status := ""
 		if modRec, ok := recorded[sp.Module]; ok {
@@ -444,18 +656,23 @@ func ValidateBugRegression(specs []RegressionSpec, recorded map[string]map[strin
 		if status == "passed" {
 			continue
 		}
-		if firstSpec.Module == "" {
-			firstSpec = sp
-		}
 		if status == "" {
 			status = "not_recorded"
 		}
-		failures = append(failures, fmt.Sprintf("%s:%s (%s)", sp.Module, sp.Test, status))
+		if status == "unconfirmed" {
+			hasUnconfirmed = true
+		}
+		unmetSpecs = append(unmetSpecs, sp)
+		failures = append(failures, fmt.Sprintf("%s (%s)", FormatRegressionSpec(sp), status))
 	}
 	if len(failures) > 0 {
+		note := ""
+		if hasUnconfirmed {
+			note = "; unconfirmed means runner output lacked file/package metadata to distinguish the exact test"
+		}
 		return nil, errcode.New(ErrWorkItemBlocked, fmt.Sprintf(
-			"required regression test(s) not verified as passed in full suite for HEAD: %s; run 'mdf verify --no-cache --require-test %s:%s' (commit if W!=H; if delivery state was deleted, run 'mdf fix #<id>')",
-			strings.Join(failures, ", "), firstSpec.Module, firstSpec.Test,
+			"required regression test(s) not verified as passed in full suite for HEAD: %s%s; run '%s' (commit if W!=H; if delivery state was deleted, run 'mdf fix #<id>')",
+			strings.Join(failures, ", "), note, FormatVerifyRecoveryCommand(unmetSpecs),
 		))
 	}
 	return nil, nil

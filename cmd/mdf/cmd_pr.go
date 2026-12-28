@@ -397,6 +397,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Eff:              eff,
 			Probe:            probeRes,
 			Slug:             slug,
+			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
 			CLIPartial:       parsed.partial,
@@ -489,6 +490,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Eff:              eff,
 		Probe:            probeRes,
 		Slug:             slug,
+		RepoSlug:         parsed.repoSlug,
 		GitRunner:        gitRunner,
 		Client:           wiClient,
 		CLIPartial:       parsed.partial,
@@ -563,6 +565,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Eff:              eff,
 			Probe:            probeRes,
 			Slug:             slug,
+			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
 			CLIPartial:       parsed.partial,
@@ -816,18 +819,35 @@ func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue)
 	if len(issues) == 0 {
 		return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf("required regression test(s) blocked (%s)", reason))
 	}
-	parts := make([]string, 0, len(issues))
-	for _, iss := range issues {
+	sorted := slices.Clone(issues)
+	slices.SortFunc(sorted, func(a, b verify.RequiredTestIssue) int {
+		if a.Module != b.Module {
+			return strings.Compare(a.Module, b.Module)
+		}
+		return strings.Compare(a.Test, b.Test)
+	})
+	parts := make([]string, 0, len(sorted))
+	specs := make([]workitem.RegressionSpec, 0, len(sorted))
+	hasUnconfirmed := false
+	for _, iss := range sorted {
 		st := iss.Status
 		if st == "" {
 			st = "not_recorded"
 		}
-		parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, st))
+		if st == "unconfirmed" {
+			hasUnconfirmed = true
+		}
+		sp := workitem.RegressionSpec{Module: iss.Module, Test: iss.Test}
+		specs = append(specs, sp)
+		parts = append(parts, fmt.Sprintf("%s (%s)", workitem.FormatRegressionSpec(sp), st))
 	}
-	slices.Sort(parts)
+	note := ""
+	if hasUnconfirmed {
+		note = "; unconfirmed means runner output lacked file/package metadata to distinguish the exact test"
+	}
 	return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
-		"required regression test(s) not verified as passed in full suite (%s): %s",
-		reason, strings.Join(parts, ", "),
+		"required regression test(s) not verified as passed in full suite (%s): %s%s; run '%s'",
+		reason, strings.Join(parts, ", "), note, workitem.FormatVerifyRecoveryCommand(specs),
 	))
 }
 

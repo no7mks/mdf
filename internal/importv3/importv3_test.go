@@ -682,11 +682,23 @@ func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
 	if !strings.Contains(prp4.Body, "satisfied (landed on `master`)") || !strings.Contains(prp4.Body, "in-flight on `develop`") || !strings.Contains(prp4.Body, prp3.ID) {
 		t.Fatalf("prp-0004 dependency body mismatch:\n%s", prp4.Body)
 	}
-	// Verify active + restored regression tests in bug-0002, and removed test note.
-	for _, want := range []string{"Regression: core:TestActiveA", "Regression: core:TestRestoredB", "Regression: api:Test With Space", "TestRemovedC"} {
+	// Verify active + restored regression tests preserve file/package identity and reversible quoting in bug-0002, and removed stays note-only.
+	for _, want := range []string{
+		"Regression: core:pkg/core/a/a_test.go::TestActiveA",
+		"Regression: core:pkg/core/b/b_test.go::TestRestoredB",
+		`Regression: "api:pkg/api/api_test.go::Test With Space"`,
+		"TestRemovedC",
+	} {
 		if !strings.Contains(bug2.Body, want) {
 			t.Errorf("bug-0002 body missing %q:\n%s", want, bug2.Body)
 		}
+	}
+	if strings.Contains(bug2.Body, "Regression: api:pkg/api/api_test.go::TestRemovedC") || strings.Contains(bug2.Body, "Regression: api:TestRemovedC") {
+		t.Fatalf("removed test must not emit Regression: line:\n%s", bug2.Body)
+	}
+	parsedBug2Specs, pErr := workitem.ParseBugRegressionSpecs(bug2.Body, nil)
+	if pErr != nil || len(parsedBug2Specs) != 3 {
+		t.Fatalf("imported bug-0002 body must round-trip cleanly via ParseBugRegressionSpecs: specs=%+v err=%v\nbody:\n%s", parsedBug2Specs, pErr, bug2.Body)
 	}
 
 	// Verify multi-category CHANGE.md split into deterministic added & fixed fragments while preserving original CHANGE.md.

@@ -15,7 +15,7 @@ const verifySectionName = "verify"
 type RequiredTestIssue struct {
 	Module string `json:"module"`
 	Test   string `json:"test"`
-	Status string `json:"status"` // "not_recorded" | "missing" | "skipped" | "failed"
+	Status string `json:"status"` // "not_recorded" | "missing" | "unconfirmed" | "skipped" | "failed"
 }
 
 // FailedTest identifies a single failing test target (with optional Go package import path).

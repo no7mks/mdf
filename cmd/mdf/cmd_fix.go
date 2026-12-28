@@ -182,10 +182,48 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 	var extraWarnings []string
 	bg := context.Background()
 
+	readHeadOID := func() string {
+		if hRes, hErr := gitRunner.Run(repo.Root, nil, "--no-optional-locks", "rev-parse", "--verify", "HEAD"); hErr == nil && hRes.ExitCode == 0 {
+			return strings.TrimSpace(string(hRes.Stdout))
+		}
+		return ""
+	}
+
+	var preResolvedClient forge.WorkItemClient
+	var preResolvedHasForge bool
+	if parsed.itemID == "" && curKind == scope.BranchDelivery && curSlug != "" {
+		if _, hasBinding, _ := workitem.ReadDeliveryBinding(repo.CommonDir, curSlug); !hasBinding {
+			client, _, hasForge, cErr := resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+			if cErr != nil && parsed.repoSlug != "" {
+				return cErr
+			}
+			if cErr == nil && hasForge && client != nil {
+				preResolvedClient = client
+				preResolvedHasForge = true
+				existingMeta, _ := readDeliveryMetaForBranch(repo.CommonDir, curBranch)
+				recID, cands := recoverUniqueWorkItemRef(gitRunner, repo.Root, curBranch, readHeadOID(), existingMeta.IssueRef, client)
+				if len(cands) > 1 {
+					return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+						"multiple work item references found on branch %q (%s); refusing to guess — specify 'mdf fix <#id>' explicitly",
+						curBranch, strings.Join(cands, ", "),
+					))
+				}
+				if recID != "" {
+					parsed.itemID = recID
+				}
+			}
+		}
+	}
+
 	if parsed.itemID != "" {
-		client, _, hasForge, cErr := resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
-		if cErr != nil {
-			return cErr
+		client := preResolvedClient
+		hasForge := preResolvedHasForge
+		if !hasForge || client == nil {
+			var cErr error
+			client, _, hasForge, cErr = resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+			if cErr != nil {
+				return cErr
+			}
 		}
 		if !hasForge {
 			return errcode.New(errcode.ErrForgeUnavailable, "mdf fix <#id> requires a GitHub remote.origin.url or --repo <owner/repo>")
@@ -208,27 +246,48 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 				inPlaceResume = true
 			case hasMeta && existingMeta.IssueRef == item.ID:
 				inPlaceResume = true
-			case !hasBinding && !hasMeta:
-				// Deleted <slug>.json recovery: match fix/<id>-* or current delivery branch when restoring in place.
+			case !hasBinding && (!hasMeta || existingMeta.IssueRef == ""):
+				// Deleted <slug>.json recovery: match fix/<id> branch or unique HEAD commit reference on custom delivery branch.
 				idToken := strings.ToLower(strings.TrimPrefix(item.ID, "#"))
-				if strings.HasPrefix(curBranch, "fix/"+idToken+"-") || curBranch == "fix/"+idToken {
+				curLower := strings.ToLower(curBranch)
+				if strings.HasPrefix(curLower, "fix/"+idToken+"-") || curLower == "fix/"+idToken {
 					inPlaceResume = true
+				} else {
+					recID, cands := recoverUniqueWorkItemRef(gitRunner, repo.Root, curBranch, readHeadOID(), "", client)
+					switch {
+					case recID == item.ID && len(cands) == 1:
+						inPlaceResume = true
+					case len(cands) > 1:
+						containsTarget := false
+						for _, c := range cands {
+							if c == item.ID {
+								containsTarget = true
+								break
+							}
+						}
+						if containsTarget || parsed.branch == curBranch {
+							return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+								"multiple work item references found in HEAD commit on branch %q (%s); refusing to guess for %s",
+								curBranch, strings.Join(cands, ", "), item.ID,
+							))
+						}
+					}
 				}
 			}
 		}
 
-		issueSpecs, sErr := workitem.ParseBugRegressionSpecs(item.Body, nil)
-		if sErr != nil {
-			return sErr
-		}
-
 		if inPlaceResume {
-			// Validate item is still an open [Bug] with known non-blocked dependencies (allow InProgress/InReview on own branch).
+			// Validate item is still an open [Bug] with known non-blocked dependencies (allow InProgress/InReview on own branch)
+			// before parsing Regression: specs so readiness errors take precedence.
 			if err := workitem.ValidateStartReadiness(item, workitem.StartCheckOptions{
 				RequireBug: true,
 				Partial:    true,
 			}); err != nil {
 				return err
+			}
+			issueSpecs, sErr := workitem.ParseBugRegressionSpecs(item.Body, nil)
+			if sErr != nil {
+				return sErr
 			}
 			prevBinding, _, _ := workitem.ReadDeliveryBinding(repo.CommonDir, curSlug)
 			mergedSpecs := workitem.MergeRegressionSpecs(prevBinding.RegressionSpecs, issueSpecs, parsed.requireTests)
@@ -254,6 +313,10 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 				ActiveBranch: active[item.ID],
 			}); err != nil {
 				return err
+			}
+			issueSpecs, sErr := workitem.ParseBugRegressionSpecs(item.Body, nil)
+			if sErr != nil {
+				return sErr
 			}
 			branchName := parsed.branch
 			if branchName == "" {

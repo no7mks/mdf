@@ -564,6 +564,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Eff:       activeEff,
 				Probe:     probeRes,
 				Slug:      slug,
+				RepoSlug:  parsed.repoSlug,
 				GitRunner: gitRunner,
 				Client:    getWorkItemClient(),
 			})
@@ -604,6 +605,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Eff:       activeEff,
 				Probe:     probeRes,
 				Slug:      slug,
+				RepoSlug:  parsed.repoSlug,
 				GitRunner: gitRunner,
 				Client:    wiClient,
 			})

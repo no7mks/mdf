@@ -62,6 +62,7 @@ type junitCaseStatus struct {
 	File         string
 	SuiteName    string
 	SuitePackage string
+	SuiteFile    string
 	Status       string // "passed" | "skipped" | "failed"
 }
 
@@ -377,6 +378,7 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 					File:         tc.File,
 					SuiteName:    s.Name,
 					SuitePackage: s.Package,
+					SuiteFile:    s.File,
 					Status:       "failed",
 				})
 				out.Failures = append(out.Failures, junitFailure{
@@ -399,6 +401,7 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 				File:         tc.File,
 				SuiteName:    s.Name,
 				SuitePackage: s.Package,
+				SuiteFile:    s.File,
 				Status:       st,
 			})
 		}
@@ -923,26 +926,97 @@ func inspectJUnitReport(repoRoot, junitPath string) junitInspection {
 
 type testTargetQualifier struct {
 	RawQual   string
+	NormFile  string
 	PkgImport string
 	TestName  string
 	HasColon  bool
+	IsGoFile  bool
+	IsFile    bool
 	IsGoDot   bool
+}
+
+func isNonGoTestFilePath(norm string) bool {
+	switch strings.ToLower(path.Ext(norm)) {
+	case ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".sh", ".spec":
+		return true
+	default:
+		return false
+	}
+}
+
+func normJUnitFile(raw string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	clean := path.Clean(strings.TrimPrefix(s, "./"))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return ""
+	}
+	return clean
+}
+
+func junitCaseHasIdentity(c junitCaseStatus) bool {
+	if normJUnitFile(c.File) != "" || normJUnitFile(c.SuiteFile) != "" {
+		return true
+	}
+	if strings.TrimSpace(c.Classname) != "" || strings.TrimSpace(c.SuitePackage) != "" {
+		return true
+	}
+	sn := strings.TrimSpace(strings.ReplaceAll(c.SuiteName, "\\", "/"))
+	return strings.ContainsAny(sn, "/.")
+}
+
+func splitPytestClass(testName string) (clsSuffix, bareName string) {
+	if idx := strings.LastIndex(testName, "::"); idx > 0 && idx+2 < len(testName) {
+		return testName[:idx], testName[idx+2:]
+	}
+	return "", testName
 }
 
 func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
 	if left, right, ok := strings.Cut(target, "::"); ok && strings.TrimSpace(left) != "" && right != "" {
 		rawQual := strings.TrimSpace(strings.ReplaceAll(left, "\\", "/"))
+		norm := normJUnitFile(rawQual)
+		if norm != "" && strings.HasSuffix(strings.ToLower(norm), ".go") {
+			pkgImport := ""
+			if goModPath != "" {
+				dir := strings.Trim(path.Dir(norm), "/")
+				if dir == "" || dir == "." {
+					pkgImport = goModPath
+				} else {
+					pkgImport = goModPath + "/" + dir
+				}
+			}
+			return testTargetQualifier{
+				RawQual:   rawQual,
+				NormFile:  norm,
+				PkgImport: pkgImport,
+				TestName:  right,
+				HasColon:  true,
+				IsGoFile:  true,
+			}
+		}
+		if norm != "" && isNonGoTestFilePath(norm) {
+			return testTargetQualifier{
+				RawQual:  rawQual,
+				NormFile: norm,
+				TestName: right,
+				HasColon: true,
+				IsFile:   true,
+			}
+		}
 		pkgImport := rawQual
 		if goModPath != "" {
-			norm := strings.TrimPrefix(rawQual, "./")
-			norm = strings.Trim(norm, "/")
+			clean := strings.TrimPrefix(rawQual, "./")
+			clean = strings.Trim(clean, "/")
 			switch {
-			case norm == "" || norm == ".":
+			case clean == "" || clean == ".":
 				pkgImport = goModPath
 			case rawQual == goModPath || strings.HasPrefix(rawQual, goModPath+"/"):
 				pkgImport = strings.TrimRight(rawQual, "/")
 			default:
-				pkgImport = goModPath + "/" + norm
+				pkgImport = goModPath + "/" + clean
 			}
 		}
 		return testTargetQualifier{
@@ -961,7 +1035,7 @@ func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
 }
 
 func worstTestStatus(cur, next string) string {
-	rank := map[string]int{"": 0, "missing": 1, "passed": 2, "skipped": 3, "failed": 4}
+	rank := map[string]int{"": 0, "missing": 1, "unconfirmed": 2, "passed": 3, "skipped": 4, "failed": 5}
 	if rank[next] > rank[cur] {
 		return next
 	}
@@ -988,9 +1062,12 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 			return "missing"
 		}
 	}
+	sawBareName := func(name string) bool {
+		return summary.FailedByName[name] || summary.SkippedByName[name] || summary.PassedByName[name]
+	}
 	for _, t := range targets {
 		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
-		if summary.FailedByName[t] || summary.SkippedByName[t] || summary.PassedByName[t] {
+		if sawBareName(t) {
 			switch {
 			case summary.FailedByName[t]:
 				out[t] = "failed"
@@ -1005,6 +1082,22 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 		}
 		q := matchGoPkgQualifier(t, goModPath)
 		switch {
+		case q.IsFile:
+			if sawBareName(q.TestName) {
+				out[t] = "unconfirmed"
+			} else {
+				out[t] = "missing"
+			}
+		case q.IsGoFile:
+			if q.PkgImport == "" {
+				if sawBareName(q.TestName) {
+					out[t] = "unconfirmed"
+				} else {
+					out[t] = "missing"
+				}
+				continue
+			}
+			out[t] = statusForKey(pkgTestKey{Pkg: q.PkgImport, Test: q.TestName})
 		case q.HasColon:
 			out[t] = statusForKey(pkgTestKey{Pkg: q.PkgImport, Test: q.TestName})
 		case q.IsGoDot:
@@ -1134,9 +1227,92 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 			continue
 		}
 		q := matchGoPkgQualifier(t, goModPath)
+		anyMatched := false
+		sawUnconfirmed := false
+		clsSuffix, bareName := "", q.TestName
+		baseDotted := ""
+		if q.IsFile {
+			clsSuffix, bareName = splitPytestClass(q.TestName)
+			baseDotted = strings.ReplaceAll(strings.TrimSuffix(q.NormFile, path.Ext(q.NormFile)), "/", ".")
+		}
 		for _, c := range parsed.Cases {
 			matched := false
+			caseFile := normJUnitFile(c.File)
+			if caseFile == "" {
+				caseFile = normJUnitFile(c.SuiteFile)
+			}
 			switch {
+			case q.IsFile:
+				dottedCls := strings.ReplaceAll(clsSuffix, "::", ".")
+				if caseFile != "" {
+					if caseFile == q.NormFile {
+						if c.Name == q.TestName {
+							matched = true
+						} else if clsSuffix != "" && c.Name == bareName {
+							if c.Classname == "" || c.Classname == clsSuffix || c.Classname == baseDotted+"."+dottedCls || strings.HasSuffix(c.Classname, "."+dottedCls) {
+								matched = true
+							}
+						}
+					} else if strings.Contains(caseFile, "/") || !strings.Contains(q.NormFile, "/") {
+						continue
+					} else if c.Name == q.TestName && c.Classname == baseDotted {
+						matched = true
+					} else if clsSuffix != "" && c.Name == bareName && c.Classname == baseDotted+"."+dottedCls {
+						matched = true
+					} else if (c.Name == q.TestName || c.Name == bareName) && c.Classname == "" && c.SuitePackage == "" {
+						sawUnconfirmed = true
+					}
+				} else {
+					if clsSuffix == "" && c.Name == q.TestName {
+						if c.Classname == baseDotted {
+							matched = true
+						} else if !junitCaseHasIdentity(c) {
+							sawUnconfirmed = true
+						}
+					} else if clsSuffix != "" && c.Name == bareName {
+						if c.Classname == baseDotted+"."+dottedCls {
+							matched = true
+						} else if !junitCaseHasIdentity(c) {
+							sawUnconfirmed = true
+						}
+					} else if c.Name == q.TestName && !junitCaseHasIdentity(c) {
+						sawUnconfirmed = true
+					}
+				}
+			case q.IsGoFile:
+				if c.Name != q.TestName {
+					continue
+				}
+				if caseFile != "" && strings.Contains(caseFile, "/") {
+					if caseFile == q.NormFile {
+						matched = true
+					} else {
+						continue
+					}
+				} else {
+					relDir := strings.Trim(path.Dir(q.NormFile), "/")
+					if q.PkgImport != "" {
+						for _, id := range junitCasePkgIDs(c, goModPath) {
+							if id == q.PkgImport {
+								matched = true
+								break
+							}
+						}
+					} else if relDir != "" && relDir != "." {
+						if c.SuitePackage == relDir || c.Classname == relDir || c.SuiteName == relDir {
+							matched = true
+						}
+					} else if caseFile == q.NormFile && !junitCaseHasIdentity(c) {
+						matched = true
+					}
+					if !matched {
+						if caseFile != "" && !strings.Contains(caseFile, "/") && c.Classname == "" && c.SuitePackage == "" && !strings.Contains(c.SuiteName, "/") {
+							sawUnconfirmed = true
+						} else if !junitCaseHasIdentity(c) {
+							sawUnconfirmed = true
+						}
+					}
+				}
 			case q.HasColon:
 				if c.Name != q.TestName {
 					continue
@@ -1146,6 +1322,9 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 						matched = true
 						break
 					}
+				}
+				if !matched && !junitCaseHasIdentity(c) {
+					sawUnconfirmed = true
 				}
 			case q.IsGoDot:
 				for _, id := range junitCasePkgIDs(c, goModPath) {
@@ -1159,8 +1338,12 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 					(c.Classname != "" && (c.Classname+"."+c.Name == t || c.Classname+"::"+c.Name == t))
 			}
 			if matched {
+				anyMatched = true
 				best = worstTestStatus(best, c.Status)
 			}
+		}
+		if !anyMatched && sawUnconfirmed {
+			best = "unconfirmed"
 		}
 		out[t] = best
 	}
