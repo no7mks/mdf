@@ -532,3 +532,46 @@ func TestEvaluateNoCommandVerifySkipInvalidation(t *testing.T) {
 		"changes/unreleased/n2.md",
 	)
 }
+
+func TestEvaluateRequiredTestsSkipDigestInvalidation(t *testing.T) {
+	t.Setenv("MDF_CONFIG_HOME", t.TempDir())
+	repo := testutil.InitTempGitRepo(t)
+	runGitRoute(t, repo, "branch", "-M", "v4")
+	cfg := "trunk: v4\nmerge_mode: local\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n    test_cmd: \"true\"\n"
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(".mdf/config.yaml", cfg)
+	mustWrite("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "base")
+	runGitRoute(t, repo, "checkout", "-b", "feat/req-skip")
+	mustWrite("pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGitRoute(t, repo, "add", ".")
+	runGitRoute(t, repo, "commit", "-m", "feat: a")
+
+	inNoReq := makeRouteInput(t, repo, route.ModeStatus)
+	pNoReq, err := route.Evaluate(context.Background(), inNoReq)
+	if err != nil || pNoReq.Verify.Digest == "" {
+		t.Fatalf("no-req plan failed: %+v err=%v", pNoReq, err)
+	}
+	if _, err := route.RecordSkip(inNoReq.Repo.CommonDir, "feat-req-skip", route.StageVerify, pNoReq.Verify.Digest, "r1", nil); err != nil {
+		t.Fatal(err)
+	}
+	inWithReq := makeRouteInput(t, repo, route.ModeStatus)
+	inWithReq.RequiredTests = map[string][]string{"a": {"TestReg"}}
+	pWithReq, err := route.Evaluate(context.Background(), inWithReq)
+	if err != nil {
+		t.Fatalf("with-req plan failed: %v", err)
+	}
+	if pWithReq.Verify.Status != route.GatePending || pWithReq.Verify.Reason != "verify_required" || pWithReq.Verify.Digest == pNoReq.Verify.Digest || len(pWithReq.Verify.UnmetRequiredTests) != 1 || pWithReq.Verify.UnmetRequiredTests[0].Status != "not_recorded" {
+		t.Fatalf("adding required test must invalidate old !sudo skip digest: noReq=%+v withReq=%+v", pNoReq.Verify, pWithReq.Verify)
+	}
+}
