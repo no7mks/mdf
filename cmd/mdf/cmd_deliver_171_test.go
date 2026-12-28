@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -127,20 +128,35 @@ modules:
 	if env.Data.Status != "awaiting_agent" || env.Data.Route.NextStage != "code-review" {
 		t.Fatalf("expected deliver to advance to code-review, got %+v", env.Data)
 	}
-	// 6. On a docs-extra-only commit (no CR/FA needed), consecutive `next` / `deliver --once` with
-	// external_state=true must run verify once as precheck and reach awaiting_confirmation(merge), never loop on advanced(verify).
+	// 6. On a docs-extra-only commit (no CR/FA needed), cold-start `next --yolo` and post-failure `next --yolo`
+	// must consume the single step (advanced/merge, zero Git write attempt), while consecutive calls with an
+	// already-green cache on the same digest treat external_state as a precheck and reach awaiting_confirmation/merge.
 	repoExt := testutil.InitTempGitRepo(t)
 	runGitDel(t, repoExt, "branch", "-M", "master")
+	extFlag2 := filepath.Join(t.TempDir(), "ext2.flag")
+	_ = os.WriteFile(extFlag2, []byte("ok"), 0o644)
 	writeFileDel(t, repoExt, "a/a.go", "package a\n")
+	writeFileDel(t, repoExt, "b/b.go", "package b\n")
+	writeFileDel(t, repoExt, "b/data/x.txt", "test\n")
 	writeFileDel(t, repoExt, "docs/vector.txt", "ok\n")
 	writeFileDel(t, repoExt, ".mdf/config.yaml", `trunk: master
 merge_mode: local
-verification:
-  test_cmd: "echo x >> `+filepath.Join(cntDir, "repoloop")+`"
-  external_state: true
 modules:
   a:
     path: a
+    external_state: true
+    extra_inputs:
+      - docs/vector.txt
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "ext_a")+` && grep -qx ok `+extFlag2+`"
+    docs: none
+  b:
+    path: b
+    extra_inputs:
+      - docs/vector.txt
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "ext_b")+`"
+    docs: none
+  assets:
+    path: b/data
     extra_inputs:
       - docs/vector.txt
     docs: none
@@ -152,26 +168,83 @@ modules:
 	runGitDel(t, repoExt, "add", ".")
 	runGitDel(t, repoExt, "commit", "-m", "update vector")
 
-	code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, nil, "next")
+	// Build a Git write-blocking shim to confirm next --yolo never attempts merge on cold start or post-red recovery.
+	shimDir := t.TempDir()
+	attemptsFile := filepath.Join(shimDir, "attempts")
+	shimPath := filepath.Join(shimDir, "git")
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git not found in PATH: %v", err)
+	}
+	shimBody := "#!/bin/sh\ncase \" $* \" in\n  *\" commit-tree \"*|*\" update-ref \"*|*\" merge \"*|*\" commit \"*|*\" fetch \"*|*\" push \"*|*\" checkout \"*|*\" switch \"*)\n    printf '%s\\n' \"$*\" >> " + strconv.Quote(attemptsFile) + "\n    echo blocked-git-write >&2\n    exit 95\n    ;;\nesac\nexec " + strconv.Quote(gitBin) + " \"$@\"\n"
+	if err := os.WriteFile(shimPath, []byte(shimBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shimEnv := []string{"PATH=" + shimDir + ":" + os.Getenv("PATH")}
+	parseNext := func(raw string) (status, nextStage string) {
+		var ne struct {
+			Data struct {
+				Status string `json:"status"`
+				Route  struct {
+					NextStage string `json:"next_stage"`
+				} `json:"route"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace([]byte(raw)), &ne); err != nil {
+			t.Fatalf("parse next json: %v\n%s", err, raw)
+		}
+		return ne.Data.Status, ne.Data.Route.NextStage
+	}
+
+	// 6a. Cold start: next --yolo consumes the single verify step (advanced/merge, zero Git write attempt).
+	refsBefore := runGitDel(t, repoExt, "show-ref")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, shimEnv, "next", "--yolo")
 	if code != 0 {
-		t.Fatalf("next with external_state failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+		t.Fatalf("cold next --yolo failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
-	var nextEnv struct {
-		Data struct {
-			Status string `json:"status"`
-			Route  struct {
-				NextStage string `json:"next_stage"`
-			} `json:"route"`
-		} `json:"data"`
+	if st, ns := parseNext(stdout); st != "advanced" || ns != "merge" {
+		t.Fatalf("cold next --yolo = (%q, %q), want (advanced, merge)", st, ns)
 	}
-	if err := json.Unmarshal(bytes.TrimSpace([]byte(stdout)), &nextEnv); err != nil {
-		t.Fatalf("parse next json: %v\n%s", err, stdout)
+	if _, err := os.Stat(attemptsFile); err == nil {
+		t.Fatal("cold next --yolo must not attempt git write/merge")
 	}
-	if nextEnv.Data.Status != "awaiting_confirmation" || nextEnv.Data.Route.NextStage != "merge" {
-		t.Fatalf("expected next to reach awaiting_confirmation/merge after external precheck, got %+v", nextEnv.Data)
+	if runGitDel(t, repoExt, "show-ref") != refsBefore {
+		t.Fatal("refs changed during cold next --yolo")
 	}
-	if readCnt("repoloop") != 1 {
-		t.Fatalf("expected repoloop=1 in single next call, got %d", readCnt("repoloop"))
+	if readCnt("ext_a") != 1 || readCnt("ext_b") != 1 {
+		t.Fatalf("cold next want a=1 b=1, got a=%d b=%d", readCnt("ext_a"), readCnt("ext_b"))
+	}
+
+	// 6b. Consecutive next & deliver --once with real green cache + covered assets: only re-run a, reach awaiting_confirmation/merge.
+	for i, args := range [][]string{{"next"}, {"deliver", "--once"}} {
+		code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, nil, args...)
+		if code != 0 {
+			t.Fatalf("step %d %v failed: code=%d stdout=%s stderr=%s", i, args, code, stdout, stderr)
+		}
+		if st, ns := parseNext(stdout); st != "awaiting_confirmation" || ns != "merge" {
+			t.Fatalf("step %d %v = (%q, %q), want (awaiting_confirmation, merge)", i, args, st, ns)
+		}
+		if readCnt("ext_a") != 2+i || readCnt("ext_b") != 1 {
+			t.Fatalf("step %d %v want a=%d b=1, got a=%d b=%d", i, args, 2+i, readCnt("ext_a"), readCnt("ext_b"))
+		}
+	}
+
+	// 6c. Previous red recovery: fail external verify, restore flag, next --yolo must stop at advanced/merge with zero write attempt.
+	_ = os.WriteFile(extFlag2, []byte("bad"), 0o644)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, nil, "verify")
+	if code != 1 || !strings.Contains(stderr, string(verify.ErrVerifyFailed)) || !strings.Contains(stdout, `"reason": "verify_failed"`) {
+		t.Fatalf("expected verify failure JSON + ERR_VERIFY_FAILED: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	_ = os.WriteFile(extFlag2, []byte("ok"), 0o644)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, shimEnv, "next", "--yolo")
+	if code != 0 {
+		t.Fatalf("post-red next --yolo failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	if st, ns := parseNext(stdout); st != "advanced" || ns != "merge" {
+		t.Fatalf("post-red next --yolo = (%q, %q), want (advanced, merge)", st, ns)
+	}
+	if _, err := os.Stat(attemptsFile); err == nil {
+		t.Fatal("post-red next --yolo must not attempt git write/merge")
 	}
 }
 

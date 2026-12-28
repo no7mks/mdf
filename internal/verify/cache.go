@@ -200,9 +200,6 @@ func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effective
 	if noCache {
 		return false, "no_cache_flag"
 	}
-	if forceExternalMiss {
-		return false, "external_state"
-	}
 	if dig.SubmoduleDirty {
 		return false, "dirty_submodule_input"
 	}
@@ -238,6 +235,9 @@ func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effective
 		if hasUnmet {
 			return false, "required_tests_unmet"
 		}
+	}
+	if forceExternalMiss {
+		return false, "external_state"
 	}
 	return true, ""
 }

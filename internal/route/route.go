@@ -691,12 +691,25 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
 		}, nil
 	}
+	forEachRealMiss := func(fn func(miss string)) {
+		if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit && vRes.RepoVerification.Status != "covered" {
+			if vRes.RepoVerification.CacheMissReason != "covering_module_uncached" {
+				fn(vRes.RepoVerification.CacheMissReason)
+			}
+		}
+		for _, m := range vRes.Modules {
+			if m.CacheHit || m.Status == "covered" || m.CacheMissReason == "covering_module_uncached" {
+				continue
+			}
+			fn(m.CacheMissReason)
+		}
+	}
 	if len(vRes.UnmetRequiredTests) > 0 {
 		hasNotRecorded := false
 		hasUnmet := false
 		hasOtherMiss := false
-		if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit {
-			switch vRes.RepoVerification.CacheMissReason {
+		forEachRealMiss(func(miss string) {
+			switch miss {
 			case "required_tests_not_recorded":
 				hasNotRecorded = true
 			case "required_tests_unmet":
@@ -704,22 +717,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			default:
 				hasOtherMiss = true
 			}
-		}
-		for _, m := range vRes.Modules {
-			if m.CacheHit {
-				continue
-			}
-			switch m.CacheMissReason {
-			case "covering_module_uncached":
-				// Derived from covering module or repo_verification, already inspected above.
-			case "required_tests_not_recorded":
-				hasNotRecorded = true
-			case "required_tests_unmet":
-				hasUnmet = true
-			default:
-				hasOtherMiss = true
-			}
-		}
+		})
 		if hasUnmet && !hasNotRecorded && !hasOtherMiss {
 			return DomainGate{
 				Status:             GateBlocked,
@@ -744,23 +742,13 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 	reason := "verify_required"
 	sawExternal := false
 	sawNonExternal := false
-	checkMiss := func(miss string) {
-		switch miss {
-		case "covering_module_uncached":
-		case "external_state":
+	forEachRealMiss(func(miss string) {
+		if miss == "external_state" {
 			sawExternal = true
-		default:
+		} else {
 			sawNonExternal = true
 		}
-	}
-	if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit {
-		checkMiss(vRes.RepoVerification.CacheMissReason)
-	}
-	for _, m := range vRes.Modules {
-		if !m.CacheHit {
-			checkMiss(m.CacheMissReason)
-		}
-	}
+	})
 	if sawExternal && !sawNonExternal {
 		reason = "external_state"
 	}
