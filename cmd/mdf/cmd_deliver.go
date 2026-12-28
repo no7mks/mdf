@@ -537,7 +537,8 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if denyErr := verifyCacheDeniedError(vRep); denyErr != nil {
 				return denyErr
 			}
-			if parsed.once {
+			externalPrecheckOnly := plan.Verify.Reason == "external_state"
+			if parsed.once && !externalPrecheckOnly {
 				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr

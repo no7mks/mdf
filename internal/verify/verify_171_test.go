@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/testutil"
 )
 
@@ -260,11 +261,11 @@ modules:
     path: pkg/b
 `)
 	writeFileRel(t, repo, "repo-req.sh", "#!/bin/sh\necho x >> "+strconv.Quote(filepath.Join(cntDir, "repo"))+"\n"+
-		"if grep -q '^ok$' "+strconv.Quote(flagFile)+"; then\n"+
-		"  printf '<testsuite name=\"repo\"><testcase name=\"TestReqA\"/></testsuite>' > \"$MDF_JUNIT_XML\"\n"+
-		"else\n"+
-		"  printf '<testsuite name=\"repo\" skipped=\"1\"><testcase name=\"TestReqA\"><skipped/></testcase></testsuite>' > \"$MDF_JUNIT_XML\"\n"+
-		"fi\n")
+		"case \"$(cat "+strconv.Quote(flagFile)+")\" in\n"+
+		"  ok) printf '<testsuite name=\"repo\"><testcase name=\"TestReqA\"/></testsuite>' > \"$MDF_JUNIT_XML\" ;;\n"+
+		"  fail) printf '<testsuite name=\"repo\" failures=\"1\"><testcase name=\"TestReqA\"><failure/></testcase></testsuite>' > \"$MDF_JUNIT_XML\" ;;\n"+
+		"  *) printf '<testsuite name=\"repo\" skipped=\"1\"><testcase name=\"TestReqA\"><skipped/></testcase></testsuite>' > \"$MDF_JUNIT_XML\" ;;\n"+
+		"esac\n")
 	runGit(t, repo, "add", ".")
 	runGit(t, repo, "commit", "-m", "add repo required test script")
 
@@ -307,19 +308,22 @@ modules:
 	runGit(t, repo, "add", ".")
 	runGit(t, repo, "commit", "-m", "edit b only")
 	ri, eff, pr = probeAndOpts(t, repo)
-	// First run on feat/mod-b-only succeeds and writes real green cache.Repo.
-	repB1, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RequiredTests: req})
+	// First run on feat/mod-b-only (NO RequiredTests so only pkg/b selects mod-b!) succeeds and writes green cache.Repo.
+	repB1, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr})
 	if err != nil || !repB1.OK || readCounter171(t, cntDir, "repo") != 4 {
 		t.Fatalf("mod-b-only initial run failed: rep=%+v repo=%d err=%v", repB1, readCounter171(t, cntDir, "repo"), err)
 	}
-	// Now break external flag with zero Git change -> incremental verify MUST re-run repo and fail!
-	if err := os.WriteFile(flagFile, []byte("skip"), 0o644); err != nil {
+	if len(repB1.RequiredModules) != 1 || repB1.RequiredModules[0] != "mod-b" {
+		t.Fatalf("expected only mod-b selected on feat/mod-b-only, got %v", repB1.RequiredModules)
+	}
+	// Now break external flag with explicit failure XML (zero Git change, no RequiredTests) -> repo MUST re-run and fail!
+	if err := os.WriteFile(flagFile, []byte("fail"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repB2, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RequiredTests: req})
+	repB2, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
-	if repB2.Reason != "required_tests_unmet" || readCounter171(t, cntDir, "repo") != 5 {
-		t.Fatalf("mod-b-only broken external must re-run repo and fail required_tests_unmet: rep=%+v repo=%d", repB2, readCounter171(t, cntDir, "repo"))
+	if repB2.Reason != "junit_report_failed" || readCounter171(t, cntDir, "repo") != 5 {
+		t.Fatalf("mod-b-only broken external must re-run repo and fail junit_report_failed: rep=%+v repo=%d", repB2, readCounter171(t, cntDir, "repo"))
 	}
 }
 
@@ -377,6 +381,7 @@ verification:
 modules:
   mod-a:
     path: pkg/a
+    lint_cmd: "echo x >> `+filepath.Join(cntDir, "lint_a")+`"
     build_cmd: "echo x >> `+filepath.Join(cntDir, "build_a")+` && grep -qx ok `+buildFlag+`"
   mod-b:
     path: pkg/b
@@ -386,10 +391,14 @@ modules:
 	runGit(t, repo, "add", ".")
 	runGit(t, repo, "commit", "-m", "edit a")
 
-	// 1. Initial full pass with global build override.
+	// 1. Initial full pass with global build override: assert mod-a already holds a real green cache entry!
 	ri, eff, pr := probeAndOpts(t, repo)
 	if _, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil {
 		t.Fatalf("initial full pass failed: %v", err)
+	}
+	cacheBefore, exists, _, err := readVerifyCache(ri.CommonDir, deriveVerifySlug(pr))
+	if err != nil || !exists || cacheBefore.Modules["mod-a"].Status != "passed" {
+		t.Fatalf("expected real passed cache.Modules[mod-a] before dropping override, got %+v err=%v", cacheBefore.Modules["mod-a"], err)
 	}
 	// 2. Drop top-level build_cmd override -> mod-a digest MUST change and catch failing build_a!
 	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
@@ -397,6 +406,7 @@ merge_mode: local
 modules:
   mod-a:
     path: pkg/a
+    lint_cmd: "echo x >> `+filepath.Join(cntDir, "lint_a")+`"
     build_cmd: "echo x >> `+filepath.Join(cntDir, "build_a")+` && grep -qx ok `+buildFlag+`"
   mod-b:
     path: pkg/b
@@ -413,43 +423,98 @@ modules:
 		t.Fatalf("recovery failed: %v", err)
 	}
 
-	// 3. Repo-level --rerun-failed folds two-module XML failures into ONE repo execution and overwrites cache.Repo on failure.
+	// 3. Repo-level --rerun-failed folds two-module XML failures into ONE repo execution even when
+	// modules retain shadowed test_cmd, and overwrites cache.Repo at the SAME InputDigest via external flag.
+	rerunFlag := filepath.Join(t.TempDir(), "rerun.flag")
+	_ = os.WriteFile(rerunFlag, []byte("ok"), 0o644)
 	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
 merge_mode: local
 verification:
-  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo_rerun")+`; printf '<testsuite name=\"r\"><testcase name=\"T\"/></testsuite>' > \"$MDF_JUNIT_XML\""
+  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo_rerun")+`; if grep -qx ok `+rerunFlag+`; then printf '<testsuite name=\"r\"><testcase name=\"T\"/></testsuite>' > \"$MDF_JUNIT_XML\"; else printf '<testsuite name=\"r\" failures=\"1\"><testcase name=\"T\"><failure/></testcase></testsuite>' > \"$MDF_JUNIT_XML\"; fi"
 modules:
   mod-a:
     path: pkg/a
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "shadow_a")+`"
   mod-b:
     path: pkg/b
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "shadow_b")+`"
 `)
 	ri, eff, pr = probeAndOpts(t, repo)
-	if _, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil {
-		t.Fatalf("repo full pass failed: %v", err)
+	repGreen, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true})
+	if err != nil || repGreen.RepoVerification == nil {
+		t.Fatalf("repo full pass failed: rep=%+v err=%v", repGreen, err)
 	}
+	sameDigest := repGreen.RepoVerification.InputDigest
+
 	bothXML := filepath.Join(t.TempDir(), "both.xml")
 	_ = os.WriteFile(bothXML, []byte(`<testsuite><testcase name="TA" file="pkg/a/a.go"><failure/></testcase><testcase name="TB" file="pkg/b/b.go"><failure/></testcase></testsuite>`), 0o644)
 	rRep, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RerunFailed: true, JUnitPath: bothXML})
-	if err != nil || !rRep.OK || readCounter171(t, cntDir, "repo_rerun") != 2 {
-		t.Fatalf("expected single folded repo rerun (count=2), got count=%d rep=%+v err=%v", readCounter171(t, cntDir, "repo_rerun"), rRep, err)
+	if err != nil || !rRep.OK || readCounter171(t, cntDir, "repo_rerun") != 2 || readCounter171(t, cntDir, "shadow_a") != 0 || readCounter171(t, cntDir, "shadow_b") != 0 {
+		t.Fatalf("expected single folded repo rerun (count=2, shadows=0), got repo=%d sa=%d sb=%d rep=%+v err=%v",
+			readCounter171(t, cntDir, "repo_rerun"), readCounter171(t, cntDir, "shadow_a"), readCounter171(t, cntDir, "shadow_b"), rRep, err)
 	}
-	// Failing rerun must overwrite cache.Repo to failed.
-	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
-merge_mode: local
-verification:
-  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo_rerun")+`; printf '<testsuite name=\"r\" failures=\"1\"><testcase name=\"T\"><failure/></testcase></testsuite>' > \"$MDF_JUNIT_XML\""
-modules:
-  mod-a:
-    path: pkg/a
-  mod-b:
-    path: pkg/b
-`)
-	ri, eff, pr = probeAndOpts(t, repo)
+	// Flip external flag ONLY (identical config/digest!) -> failing rerun MUST overwrite cache.Repo to failed.
+	_ = os.WriteFile(rerunFlag, []byte("bad"), 0o644)
 	_, err = Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RerunFailed: true, JUnitPath: bothXML})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	cacheAfter, _, _, _ := readVerifyCache(ri.CommonDir, deriveVerifySlug(pr))
+	if cacheAfter.Repo == nil || cacheAfter.Repo.Status != "failed" || cacheAfter.Repo.InputDigest != sameDigest {
+		t.Fatalf("failed repo rerun must overwrite cache.Repo at same digest %s, got %+v", sameDigest, cacheAfter.Repo)
+	}
 	cc, _ := CheckCache(Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true})
 	if cc.AllCached {
 		t.Fatal("failed repo rerun must invalidate cache.Repo")
+	}
+	// Bare --rerun-failed --module mod-a must NOT be empty!
+	_, err = Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RerunFailed: true, Modules: []string{"mod-a"}})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	// Restore flag and run full verify to recover.
+	_ = os.WriteFile(rerunFlag, []byte("ok"), 0o644)
+	if repOK, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil || !repOK.OK {
+		t.Fatalf("full recovery after rerun failure failed: rep=%+v err=%v", repOK, err)
+	}
+}
+
+func TestVerify171GoQualifiedOwnershipAndCLICoverageFloor(t *testing.T) {
+	// 1. Go qualified names (:: and .) must obey module ownership, matching JUnit behavior.
+	summary := newGoTestJSONSummary()
+	bKey := pkgTestKey{Pkg: "example.com/repro/b", Test: "TestReq"}
+	summary.PassedByPkgTest[bKey] = true
+	summary.PassedByName["TestReq"] = true
+	mods := map[string]config.ModuleConfig{
+		"a": {Path: "a"},
+		"b": {Path: "b"},
+	}
+	req := map[string][]string{
+		"a": {"TestReq", "example.com/repro/b::TestReq", "example.com/repro/b.TestReq"},
+		"b": {"example.com/repro/b::TestReq"},
+	}
+	got := extractRepoRecordedTestsFromGoJSON(req, summary, nil, "example.com/repro", mods)
+	for _, bad := range []string{"TestReq", "example.com/repro/b::TestReq", "example.com/repro/b.TestReq"} {
+		if st := got[repoRecordedTestKey("a", bad)]; st != "missing" {
+			t.Errorf("a:%s = %q, want missing (must not credit b's package)", bad, st)
+		}
+	}
+	if st := got[repoRecordedTestKey("b", "example.com/repro/b::TestReq")]; st != "passed" {
+		t.Errorf("b:example.com/repro/b::TestReq = %q, want passed", st)
+	}
+
+	// 2. Lower CLI --coverage-min must NOT weaken module coverage_min under repo coverage_cmd.
+	rv := config.RepoVerification{CoverageCmd: "cat lcov"}
+	modCov := map[string]config.ModuleConfig{
+		"a": {Path: "a", CoverageMin: 80},
+	}
+	if m := effectiveRepoCoverageMin(rv, modCov, 20, true); m != 80 {
+		t.Fatalf("CLI 20 must not lower module 80, got %v", m)
+	}
+	if m := effectiveRepoCoverageMin(rv, modCov, 0, true); m != 80 {
+		t.Fatalf("CLI 0 must not lower module 80, got %v", m)
+	}
+	if m := effectiveRepoCoverageMin(rv, modCov, 90, true); m != 90 {
+		t.Fatalf("CLI 90 should raise threshold to 90, got %v", m)
+	}
+	// Lint-only repo override still enforces 0 on repo itself.
+	if m := effectiveRepoCoverageMin(config.RepoVerification{LintCmd: "echo l"}, modCov, 85, true); m != 0 {
+		t.Fatalf("lint-only repo must return 0 coverage min, got %v", m)
 	}
 }

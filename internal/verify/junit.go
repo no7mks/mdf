@@ -1243,28 +1243,30 @@ func extractRepoRecordedTestsFromGoJSON(
 			}
 			switch {
 			case q.HasColon:
-				key := pkgTestKey{Pkg: q.PkgImport, Test: q.TestName}
-				switch {
-				case summary.FailedByPkgTest[key]:
-					best = "failed"
-				case summary.SkippedByPkgTest[key]:
-					best = "skipped"
-				case summary.PassedByPkgTest[key] && !summary.BadByPkgTest[key]:
-					best = "passed"
+				if !ownedByOther(q.PkgImport) {
+					key := pkgTestKey{Pkg: q.PkgImport, Test: q.TestName}
+					switch {
+					case summary.FailedByPkgTest[key]:
+						best = "failed"
+					case summary.SkippedByPkgTest[key]:
+						best = "skipped"
+					case summary.PassedByPkgTest[key] && !summary.BadByPkgTest[key]:
+						best = "passed"
+					}
 				}
 			case q.IsGoDot:
 				for k := range summary.FailedByPkgTest {
-					if k.Pkg+"."+k.Test == t {
+					if k.Pkg+"."+k.Test == t && !ownedByOther(k.Pkg) {
 						best = worstTestStatus(best, "failed")
 					}
 				}
 				for k := range summary.SkippedByPkgTest {
-					if k.Pkg+"."+k.Test == t {
+					if k.Pkg+"."+k.Test == t && !ownedByOther(k.Pkg) {
 						best = worstTestStatus(best, "skipped")
 					}
 				}
 				for k := range summary.PassedByPkgTest {
-					if k.Pkg+"."+k.Test == t && !summary.BadByPkgTest[k] {
+					if k.Pkg+"."+k.Test == t && !summary.BadByPkgTest[k] && !ownedByOther(k.Pkg) {
 						best = worstTestStatus(best, "passed")
 					}
 				}

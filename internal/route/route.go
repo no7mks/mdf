@@ -741,11 +741,34 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			}, nil
 		}
 	}
+	reason := "verify_required"
+	sawExternal := false
+	sawNonExternal := false
+	checkMiss := func(miss string) {
+		switch miss {
+		case "covering_module_uncached":
+		case "external_state":
+			sawExternal = true
+		default:
+			sawNonExternal = true
+		}
+	}
+	if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit {
+		checkMiss(vRes.RepoVerification.CacheMissReason)
+	}
+	for _, m := range vRes.Modules {
+		if !m.CacheHit {
+			checkMiss(m.CacheMissReason)
+		}
+	}
+	if sawExternal && !sawNonExternal {
+		reason = "external_state"
+	}
 	return DomainGate{
 		Status:             GatePending,
 		Candidate:          string(cand),
 		Digest:             dig,
-		Reason:             "verify_required",
+		Reason:             reason,
 		MissingModules:     vRes.MissingModules,
 		UnmetRequiredTests: vRes.UnmetRequiredTests,
 	}, nil

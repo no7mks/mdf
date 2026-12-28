@@ -741,7 +741,7 @@ func effectiveRepoCoverageMin(rv config.RepoVerification, mods map[string]config
 		return 0
 	}
 	min := effectiveCoverageMin(rv.CoverageMin, cliMin, hasCLI)
-	if !hasCLI && hasRepoCov {
+	if hasRepoCov {
 		for _, m := range mods {
 			if m.CoverageMin > min {
 				min = m.CoverageMin
@@ -2186,8 +2186,8 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				continue
 			}
 		}
-		if hasRepoTest && strings.TrimSpace(rc.candCfg.Modules[modName].TestCmd) == "" {
-			// Fold repo-covered module failures into a single repo_verification execution.
+		if hasRepoTest {
+			// Repo test_cmd owns testing for all modules even if a module retains a shadowed test_cmd.
 			mergeIntoRepoPlan(p)
 			repoContribs = append(repoContribs, modName)
 			runRepoPlan = true
@@ -2196,16 +2196,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		targetModules = append(targetModules, modName)
 	}
 	if repoAdded && repoPlan != nil {
-		if len(filterSet) == 0 {
-			runRepoPlan = true
-		} else {
-			for m := range filterSet {
-				if strings.TrimSpace(rc.candCfg.Modules[m].TestCmd) == "" {
-					runRepoPlan = true
-					break
-				}
-			}
-		}
+		runRepoPlan = true
 	}
 	sort.Strings(targetModules)
 	sort.Strings(repoContribs)

@@ -127,6 +127,52 @@ modules:
 	if env.Data.Status != "awaiting_agent" || env.Data.Route.NextStage != "code-review" {
 		t.Fatalf("expected deliver to advance to code-review, got %+v", env.Data)
 	}
+	// 6. On a docs-extra-only commit (no CR/FA needed), consecutive `next` / `deliver --once` with
+	// external_state=true must run verify once as precheck and reach awaiting_confirmation(merge), never loop on advanced(verify).
+	repoExt := testutil.InitTempGitRepo(t)
+	runGitDel(t, repoExt, "branch", "-M", "master")
+	writeFileDel(t, repoExt, "a/a.go", "package a\n")
+	writeFileDel(t, repoExt, "docs/vector.txt", "ok\n")
+	writeFileDel(t, repoExt, ".mdf/config.yaml", `trunk: master
+merge_mode: local
+verification:
+  test_cmd: "echo x >> `+filepath.Join(cntDir, "repoloop")+`"
+  external_state: true
+modules:
+  a:
+    path: a
+    extra_inputs:
+      - docs/vector.txt
+    docs: none
+`)
+	runGitDel(t, repoExt, "add", ".")
+	runGitDel(t, repoExt, "commit", "-m", "init")
+	runGitDel(t, repoExt, "checkout", "-b", "feat/ext-step")
+	writeFileDel(t, repoExt, "docs/vector.txt", "ok\nok\n")
+	runGitDel(t, repoExt, "add", ".")
+	runGitDel(t, repoExt, "commit", "-m", "update vector")
+
+	code, stdout, stderr = runCLIWithEnv(t, bin, repoExt, nil, "next")
+	if code != 0 {
+		t.Fatalf("next with external_state failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var nextEnv struct {
+		Data struct {
+			Status string `json:"status"`
+			Route  struct {
+				NextStage string `json:"next_stage"`
+			} `json:"route"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace([]byte(stdout)), &nextEnv); err != nil {
+		t.Fatalf("parse next json: %v\n%s", err, stdout)
+	}
+	if nextEnv.Data.Status != "awaiting_confirmation" || nextEnv.Data.Route.NextStage != "merge" {
+		t.Fatalf("expected next to reach awaiting_confirmation/merge after external precheck, got %+v", nextEnv.Data)
+	}
+	if readCnt("repoloop") != 1 {
+		t.Fatalf("expected repoloop=1 in single next call, got %d", readCnt("repoloop"))
+	}
 }
 
 func TestCLI171RepoVerificationNarrowBlocksMergeDryRunAndInvalidConfig(t *testing.T) {
