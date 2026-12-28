@@ -1110,6 +1110,155 @@ func TestIssue172Review3Regressions(t *testing.T) {
 		if repSL.RepoVerification == nil || len(repSL.RepoVerification.EffectiveCoverageTargets) != 0 {
 			t.Fatalf("v3-repo-smoke-lint: lint-only repo must have empty coverage targets: %+v", repSL.RepoVerification)
 		}
+
+		// Disjoint per-metric inheritance within the same release suite (Review 4 P1):
+		// top-level explicit release target must NOT be masked by a different module metric or scalar min;
+		// same-key module override keeps module value; daily smoke isolation remains intact.
+		disjointCases := []struct {
+			name        string
+			topTargets  map[string]float64
+			topMin      float64
+			modTargets  map[string]float64
+			modMin      float64
+			covBody     string
+			wantTargets map[string]float64
+			wantMin     float64
+			wantErr     bool
+			wantRsn     string
+		}{
+			{
+				name:        "top_lines_90_mod_branches_80_missing_line",
+				topTargets:  map[string]float64{"lines": 90},
+				modTargets:  map[string]float64{"branches": 80},
+				covBody:     `{"metrics":{"branches":{"covered":95,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 90, "branches": 80},
+				wantErr:     true, wantRsn: "coverage_metric_missing",
+			},
+			{
+				name:        "top_lines_90_mod_branches_80_lines_85",
+				topTargets:  map[string]float64{"lines": 90},
+				modTargets:  map[string]float64{"branches": 80},
+				covBody:     `{"metrics":{"lines":{"covered":85,"total":100},"branches":{"covered":95,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 90, "branches": 80},
+				wantErr:     true, wantRsn: "coverage_below_threshold",
+			},
+			{
+				name:        "top_lines_90_mod_branches_80_lines_95",
+				topTargets:  map[string]float64{"lines": 90},
+				modTargets:  map[string]float64{"branches": 80},
+				covBody:     `{"metrics":{"lines":{"covered":95,"total":100},"branches":{"covered":95,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 90, "branches": 80},
+				wantErr:     false,
+			},
+			{
+				name:        "swapped_top_branches_90_mod_lines_80_missing_branch",
+				topTargets:  map[string]float64{"branches": 90},
+				modTargets:  map[string]float64{"lines": 80},
+				covBody:     `{"metrics":{"lines":{"covered":95,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 80, "branches": 90},
+				wantErr:     true, wantRsn: "coverage_metric_missing",
+			},
+			{
+				name:        "swapped_top_branches_90_mod_lines_80_branches_85",
+				topTargets:  map[string]float64{"branches": 90},
+				modTargets:  map[string]float64{"lines": 80},
+				covBody:     `{"metrics":{"lines":{"covered":95,"total":100},"branches":{"covered":85,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 80, "branches": 90},
+				wantErr:     true, wantRsn: "coverage_below_threshold",
+			},
+			{
+				name:        "top_lines_90_mod_coverage_min_80_lines_85",
+				topTargets:  map[string]float64{"lines": 90},
+				modMin:      80,
+				covBody:     `{"metrics":{"lines":{"covered":85,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 90},
+				wantMin:     80,
+				wantErr:     true, wantRsn: "coverage_below_threshold",
+			},
+			{
+				name:        "top_branches_90_mod_coverage_min_80_branches_85",
+				topTargets:  map[string]float64{"branches": 90},
+				modMin:      80,
+				covBody:     `{"metrics":{"lines":{"covered":95,"total":100},"branches":{"covered":85,"total":100}}}`,
+				wantTargets: map[string]float64{"branches": 90},
+				wantMin:     80,
+				wantErr:     true, wantRsn: "coverage_below_threshold",
+			},
+			{
+				name:        "same_key_module_lower_override_lines_80_vs_top_90",
+				topTargets:  map[string]float64{"lines": 90, "branches": 85},
+				modTargets:  map[string]float64{"lines": 80},
+				covBody:     `{"metrics":{"lines":{"covered":85,"total":100},"branches":{"covered":90,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 80, "branches": 85},
+				wantErr:     false,
+			},
+			{
+				name:        "same_key_module_zero_override_lines_0_vs_top_90",
+				topTargets:  map[string]float64{"lines": 90},
+				modTargets:  map[string]float64{"lines": 0},
+				covBody:     `{"metrics":{"lines":{"covered":50,"total":100}}}`,
+				wantTargets: map[string]float64{"lines": 0},
+				wantErr:     false,
+			},
+		}
+		for _, tc := range disjointCases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := config.RepoConfig{
+					Present: true, Trunk: "v4", MergeMode: "pr",
+					Verification: config.RepoVerification{
+						Release: &config.ReleaseVerification{
+							CoverageTargets: tc.topTargets,
+							CoverageMin:     tc.topMin,
+						},
+					},
+					Modules: map[string]config.ModuleConfig{
+						"app": {
+							Path:    "pkg/app",
+							TestCmd: "sh daily.sh",
+							Release: &config.ModuleReleaseVerification{
+								TestCmd:         "sh rel.sh $MDF_COVERAGE_OUT",
+								CoverageTargets: tc.modTargets,
+								CoverageMin:     tc.modMin,
+							},
+						},
+					},
+				}
+				runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+					if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+						_ = os.WriteFile(p, []byte(tc.covBody), 0o600)
+					}
+					return CommandResult{ExitCode: 0}, nil
+				}}
+				rep, err := Run(context.Background(), Options{
+					Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"},
+					Probe: probe, Release: true, NoCache: true, Runner: runner,
+				})
+				if tc.wantErr {
+					testutil.AssertErrCode(t, err, ErrVerifyFailed)
+					if len(rep.Modules) != 1 || rep.Modules[0].Reason != tc.wantRsn {
+						t.Fatalf("%s: want reason=%q, got modules=%+v", tc.name, tc.wantRsn, rep.Modules)
+					}
+				} else if err != nil || !rep.OK {
+					t.Fatalf("%s: unexpected failure: rep=%+v err=%v", tc.name, rep, err)
+				}
+				if len(rep.Modules) != 1 {
+					t.Fatalf("%s: expected 1 module, got %+v", tc.name, rep.Modules)
+				}
+				gotTargets := rep.Modules[0].EffectiveCoverageTargets
+				if len(gotTargets) != len(tc.wantTargets) {
+					t.Fatalf("%s: effective targets mismatch: got=%+v want=%+v", tc.name, gotTargets, tc.wantTargets)
+				}
+				for k, wv := range tc.wantTargets {
+					if gv, ok := gotTargets[k]; !ok || gv != wv {
+						t.Fatalf("%s: effective target %q mismatch: got=%v(ok=%v) want=%v", tc.name, k, gv, ok, wv)
+					}
+				}
+				if rep.Modules[0].EffectiveCoverageMin != tc.wantMin {
+					t.Fatalf("%s: effective min mismatch: got=%v want=%v", tc.name, rep.Modules[0].EffectiveCoverageMin, tc.wantMin)
+				}
+			})
+		}
 	})
 
 	// 2) Mixed repo + module release execution must route --require-test strictly via modOwnTest

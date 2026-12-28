@@ -409,9 +409,16 @@ modules:
 		t.Fatalf("daily verify failed: %d %s %s", c, o, e)
 	}
 	code, out, errS = runInProc(relWT, "deliver", "--yolo", "--once")
-	if code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
-		t.Fatalf("expected deliver --yolo --once blocked at 85%% < 90%%: code=%d out=%s err=%s", code, out, errS)
+	testutil.AssertExitErrCode(t, code, out, errS, 1, verify.ErrVerifyFailed)
+	if !strings.Contains(errS, "coverage_below_threshold") || !strings.Contains(errS, "85") || !strings.Contains(errS, "90") {
+		t.Fatalf("expected deliver --yolo --once error to report 85 < 90 coverage_below_threshold, got %q", errS)
 	}
+	snapRel := testutil.SnapshotDir(t, relWT)
+	snapBare := testutil.SnapshotDir(t, bare)
+	code, out, errS = runInProc(relWT, "publish", "--dry-run")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, relWT, snapRel)
+	testutil.AssertRepoUnchanged(t, bare, snapBare)
 	if tags := strings.TrimSpace(runGitDel(t, relWT, "tag", "-l", "v1.1.0")); tags != "" {
 		t.Fatalf("85%% candidate must NOT create local tag v1.1.0, got %q", tags)
 	}
@@ -436,7 +443,9 @@ modules:
 		t.Fatalf("merge_mode=local should not push tag to bare, got %q", bareTags)
 	}
 
-	// Maintenance line support/1.1: 85% blocked (zero tag), 95% recovered -> tag points to exact support commit.
+	// Maintenance line support/1.1: actually run verify --release at 85% and verify 85 < 90,
+	// then assert publish rejection leaves repo & bare unchanged with zero tag (#103),
+	// then recover to 95% on the exact same support commit and verify annotated tag.
 	runGitDel(t, repo, "checkout", "-b", "support/1.1", candSHA)
 	runGitDel(t, repo, "push", "-u", "origin", "support/1.1")
 	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.1] - 2026-12-29\n\n### Fixed\n\n- patch\n\n## [1.1.0] - 2026-12-29\n\n### Added\n\n- init\n")
@@ -447,8 +456,29 @@ modules:
 	supSHA := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "HEAD"))
 
 	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
+	code, out, errS = runInProc(repo, "verify", "--release")
+	if code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
+		t.Fatalf("support verify --release at 85%% must fail ERR_VERIFY_FAILED: code=%d out=%s err=%s", code, out, errS)
+	}
+	var supFail struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ReleaseMode bool                  `json:"release_mode"`
+			Modules     []verify.ModuleReport `json:"modules"`
+		} `json:"data"`
+	}
+	if jErr := json.Unmarshal([]byte(out), &supFail); jErr != nil || supFail.OK || !supFail.Data.ReleaseMode ||
+		len(supFail.Data.Modules) != 1 || supFail.Data.Modules[0].Reason != "coverage_below_threshold" ||
+		len(supFail.Data.Modules[0].UnmetCoverage) != 1 || supFail.Data.Modules[0].UnmetCoverage[0].Actual != 85 ||
+		supFail.Data.Modules[0].UnmetCoverage[0].Target != 90 {
+		t.Fatalf("unexpected support verify --release 85%% failure JSON: err=%v out=%s", jErr, out)
+	}
+	snapSup := testutil.SnapshotDir(t, repo)
+	snapSupBare := testutil.SnapshotDir(t, bare)
 	code, out, errS = runInProc(repo, "publish", "1.1.1", "--target", "support/1.1")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, repo, snapSup)
+	testutil.AssertRepoUnchanged(t, bare, snapSupBare)
 	if tags := strings.TrimSpace(runGitDel(t, repo, "tag", "-l", "v1.1.1")); tags != "" {
 		t.Fatalf("support 85%% must NOT create tag v1.1.1, got %q", tags)
 	}
@@ -466,5 +496,8 @@ modules:
 	gotSupTagSHA := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "v1.1.1^{commit}"))
 	if gotSupTagSHA != supSHA {
 		t.Fatalf("expected support tag v1.1.1 at %s, got %s", supSHA, gotSupTagSHA)
+	}
+	if bareTags := strings.TrimSpace(runGitDel(t, bare, "tag", "-l", "v1.1.1")); bareTags != "" {
+		t.Fatalf("merge_mode=local should not push support tag v1.1.1 to bare, got %q", bareTags)
 	}
 }

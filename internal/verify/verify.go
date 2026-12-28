@@ -881,11 +881,29 @@ func resolveSuiteConfig(cfg config.RepoConfig, releaseMode bool) (eff config.Rep
 		hasRepoCov := repoHasCoverageSource(rv)
 		for name, mc := range mods {
 			if rvHasRelCovDeclared {
-				if modRelCovDeclared[name] || (hasRepoCov && !ownCov[name]) {
+				if hasRepoCov && !ownCov[name] {
 					continue
 				}
-				mc.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, nil)
-				mc.CoverageMin = rv.CoverageMin
+				if modRelCovDeclared[name] {
+					// Per-key inheritance within the same release suite: module overrides same key,
+					// while distinct explicit top-level release metrics and scalar min are preserved.
+					merged := mergeCoverageTargets(mc.CoverageTargets, nil)
+					for k, v := range rv.CoverageTargets {
+						if _, exists := merged[k]; !exists && v >= 0 {
+							if merged == nil {
+								merged = make(map[string]float64, len(rv.CoverageTargets))
+							}
+							merged[k] = v
+						}
+					}
+					mc.CoverageTargets = merged
+					if mc.CoverageMin == 0 && rv.CoverageMin > 0 {
+						mc.CoverageMin = rv.CoverageMin
+					}
+				} else {
+					mc.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, nil)
+					mc.CoverageMin = rv.CoverageMin
+				}
 			} else {
 				if hasRepoCov || ownCov[name] || ownTest[name] {
 					continue
