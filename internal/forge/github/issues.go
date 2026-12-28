@@ -1237,6 +1237,15 @@ func isDigitByte(b byte) bool {
 	return b >= '0' && b <= '9'
 }
 
+func insideRefSpan(spans [][]int, pos int) bool {
+	for _, s := range spans {
+		if pos >= s[0] && pos < s[1] {
+			return true
+		}
+	}
+	return false
+}
+
 // FindAutoCloseKeywords returns deduplicated same-repository GitHub auto-closing directives
 // found in text in order of first appearance (supports #N, owner/repo#N, and full issue URLs).
 func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
@@ -1248,10 +1257,11 @@ func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
 	if wantHost == "" {
 		wantHost = "github.com"
 	}
+	refSpans := ghIssueRefRe.FindAllStringIndex(text, -1)
 	seen := make(map[string]struct{})
 	var out []forge.AutoCloseMatch
 	for _, idx := range ghAutoCloseRe.FindAllStringSubmatchIndex(text, -1) {
-		if len(idx) < 14 {
+		if len(idx) < 14 || insideRefSpan(refSpans, idx[0]) {
 			continue
 		}
 		if idx[1] < len(text) && isDigitByte(text[idx[1]]) {

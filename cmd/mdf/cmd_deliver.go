@@ -821,7 +821,7 @@ func buildDeliverCloseOutArgs(landing *pr.LandingState, repoSlug string, binding
 	if landing != nil && landing.Pull != nil {
 		prNum = landing.Pull.Number
 	}
-	return buildCloseOutArgs(prNum, repoSlug, bindingPartial, mergeMode == "pr")
+	return buildCloseOutArgs("", prNum, repoSlug, bindingPartial, mergeMode == "pr")
 }
 
 func buildDeliverResumeArgs(cmdName string, parsed deliverCLIArgs) []string {
@@ -1118,12 +1118,12 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			openPRResolved = true
 		}
 	}
-	// When binding.Partial is set and an open matching PR exists (or resolve succeeded),
-	// defer tip-advance git fetch until StagePR validates existing PR active text against auto-close keywords.
+	// Only defer tip-advance git fetch when a matching open PR exists so StagePR validates active text
+	// with zero .git writes; when no PR matches (or no Forge is configured), retain native Git landing check.
 	if in.BindingPartial && !signaled && openPR != nil {
 		return nil, "", false, openPR, openPRResolved, nil
 	}
-	if !signaled && !in.DeferTipAdvanceFetch && !in.BindingPartial {
+	if !signaled && !in.DeferTipAdvanceFetch {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
 			"git", "--no-optional-locks", "ls-remote", "--heads", in.Remote, "refs/heads/"+in.TargetRef)
 		if lsErr == nil && lsRes.ExitCode == 0 {

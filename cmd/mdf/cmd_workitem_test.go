@@ -2439,8 +2439,13 @@ modules:
 `
 	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
 	writeFileDel(t, repoDir, "go.mod", "module example.com/synth\n\ngo 1.23\n")
+	testCountFile := filepath.Join(t.TempDir(), "test-runs.log")
 	writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc Val() int { return 1 }\n")
-	writeFileDel(t, repoDir, "pkg/app/app_test.go", "package app\nimport \"testing\"\nfunc TestVal(t *testing.T) { if Val() < 1 { t.Fatal() } }\n")
+	writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf("package app\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc TestVal(t *testing.T) {\n\tif f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil { _, _ = f.WriteString(\"run\\n\"); _ = f.Close() }\n\tif Val() < 1 { t.Fatal() }\n}\n", testCountFile))
+	readRunCount := func() int {
+		b, _ := os.ReadFile(testCountFile)
+		return strings.Count(string(b), "run\n")
+	}
 	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.go` exposes Val().\n")
 	runGitDel(t, repoDir, "add", ".")
 	runGitDel(t, repoDir, "commit", "-m", "chore: initial app")
@@ -2597,8 +2602,11 @@ modules:
 		safeBody  string
 	}{
 		{"feishu_plus_github", "https://github.com/acme/demo.git", "Ref PRP-1A2B\nCloses #42", "Ref PRP-1A2B\nRef #42"},
+		{"feishu_plus_github_slug_ref", "https://github.com/acme/demo.git", "Closes #42", "Ref acme/bug-fix#42"},
 		{"feishu_plus_gitlab_subgroup", "https://gitlab.example.com/org/sub/repo.git", "Ref PRP-1A2B\nImplemented #7", "Ref PRP-1A2B\nRef #7"},
 		{"feishu_plus_gitlab_multiref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5, #7", "Closes other/repo#5, other/repo#7"},
+		{"feishu_plus_gitlab_space_multiref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5 #7", "Closes other/repo#5 other/repo#7"},
+		{"feishu_plus_gitlab_slug_ref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5 #7", "Ref acme/bug-fix#7"},
 		{"feishu_plus_gitlab_url", "https://gitlab.example.com/org/sub/repo.git", "Fixes https://gitlab.example.com/org/sub/repo/-/work_items/7", "Ref https://gitlab.example.com/org/sub/repo/-/work_items/7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2637,5 +2645,53 @@ modules:
 	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
 		t.Fatalf("already-merged PR must short-circuit cleanly under --partial: %d %s %s", code, out, errS)
+	}
+
+	// --- #182 Round-2 Finding 2: binding.Partial with NO matching PR (and with NO Forge) still short-circuits stale bare merge with 0 test runs ---
+	for _, tc := range []struct {
+		name      string
+		useClient bool
+	}{
+		{"empty_forge_prs", true},
+		{"no_forge_bare_only", false},
+	} {
+		t.Run("partial_stale_landed_"+tc.name, func(t *testing.T) {
+			branch := "feat/land-" + tc.name
+			code, out, errS := runInProcCLI(reg, repoDir, "start", "#42", branch, "--partial", "--repo", "acme-test/synth")
+			if code != 0 || errS != "" {
+				t.Fatalf("start %s: %d %s %s", branch, code, out, errS)
+			}
+			slug := strings.ReplaceAll(branch, "/", "-")
+			wtLand := filepath.Join(baseDir, "repo-worktrees", slug)
+			writeFileDel(t, wtLand, "pkg/app/app.go", "package app\n\nfunc Val() int { return 9 }\n")
+			runGitDel(t, wtLand, "add", ".")
+			runGitDel(t, wtLand, "commit", "-m", "feat: landed "+tc.name)
+			hLand := runGitDel(t, wtLand, "rev-parse", "HEAD")
+
+			// Merge hLand into bare origin/v4 from an external clone WITHOUT fetching in wtLand (stale tracking ref).
+			extDir := t.TempDir()
+			runGitDel(t, extDir, "clone", "-b", "v4", bareDir, "ext")
+			extRepo := filepath.Join(extDir, "ext")
+			runGitDel(t, extRepo, "fetch", wtLand, hLand)
+			runGitDel(t, extRepo, "merge", "--no-ff", hLand, "-m", "Merge "+branch)
+			runGitDel(t, extRepo, "push", "origin", "v4")
+
+			localReg := reg
+			deliverArgs := []string{"deliver", "--yolo", "--repo", "acme-test/synth"}
+			if !tc.useClient {
+				localReg = NewRegistry()
+				noClientDeps := prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}
+				localReg.Register(newDeliverCommand(noClientDeps))
+				deliverArgs = []string{"deliver", "--yolo"}
+			}
+			runsBefore := readRunCount()
+			code, out, errS = runInProcCLI(localReg, wtLand, deliverArgs...)
+			if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_merged"`) {
+				t.Fatalf("%s expected already_merged, got code=%d out=%s err=%s", tc.name, code, out, errS)
+			}
+			if got := readRunCount() - runsBefore; got != 0 {
+				t.Fatalf("%s expected 0 test_cmd runs on landed partial branch, got %d", tc.name, got)
+			}
+		})
 	}
 }

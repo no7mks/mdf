@@ -2253,18 +2253,38 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 		t.Fatalf("checks_passed confirmation_command = %q", res5.ConfirmationCommand)
 	}
 
-	// 6) Merged, merged head_changed, local/non-git context guards, closed_without_merge, POSIX escaping.
-	prCtx := prWatchContext{repoSlug: "acme/demo", inGitRepo: true, mergeMode: "pr"}
-	mergedRes := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true}
+	// 6) Merged, merged head_changed, cross-branch/target close-out checks, local/non-git context guards, closed_without_merge, POSIX escaping.
+	prCtx := prWatchContext{repoSlug: "acme/demo", inGitRepo: true, mergeMode: "pr", commonDir: filepath.Join(repo, ".git"), trunk: "v4"}
+	mergedRes := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true, HeadRef: "feat/watch", BaseRef: "v4"}
 	attachPRWatchFollowup(&mergedRes, prCtx, pr.WatchOptions{PRNumber: 42, Partial: true})
-	if mergedRes.FollowupCommand != "" || mergedRes.ConfirmationCommand != "mdf close-out --pr 42 --repo acme/demo --partial" {
-		t.Fatalf("merged mismatch: followup=%q confirm=%q", mergedRes.FollowupCommand, mergedRes.ConfirmationCommand)
+	if mergedRes.FollowupCommand != "" || mergedRes.ConfirmationCommand != "mdf close-out --branch feat/watch --pr 42 --repo acme/demo --partial" {
+		t.Fatalf("merged mismatch: followup=%q confirm=%q note=%q", mergedRes.FollowupCommand, mergedRes.ConfirmationCommand, mergedRes.TargetNote)
 	}
-	headMerged := pr.WatchResult{Status: pr.StatusHeadChanged, PRNumber: 42, Merged: true, HeadSHA: head2}
+	headMerged := pr.WatchResult{Status: pr.StatusHeadChanged, PRNumber: 42, Merged: true, HeadRef: "feat/watch", BaseRef: "v4", HeadSHA: head2}
 	attachPRWatchFollowup(&headMerged, prCtx, pr.WatchOptions{PRNumber: 42, ExpectedHead: testHeadSHA1})
-	if headMerged.FollowupCommand != "" || headMerged.ConfirmationCommand != "mdf close-out --pr 42 --repo acme/demo" {
-		t.Fatalf("merged head_changed mismatch: followup=%q confirm=%q", headMerged.FollowupCommand, headMerged.ConfirmationCommand)
+	if headMerged.FollowupCommand != "" || headMerged.ConfirmationCommand != "mdf close-out --branch feat/watch --pr 42 --repo acme/demo" {
+		t.Fatalf("merged head_changed mismatch: followup=%q confirm=%q note=%q", headMerged.FollowupCommand, headMerged.ConfirmationCommand, headMerged.TargetNote)
 	}
+	// Explicit PR merged into "stable" while local delivery target is "v4" -> omit close-out command & emit TargetNote.
+	mismatchMerged := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true, HeadRef: "feat/watch", BaseRef: "stable"}
+	attachPRWatchFollowup(&mismatchMerged, prCtx, pr.WatchOptions{PRNumber: 42, Partial: true})
+	if mismatchMerged.FollowupCommand != "" || mismatchMerged.ConfirmationCommand != "" || !strings.Contains(mismatchMerged.TargetNote, "stable") || !strings.Contains(mismatchMerged.TargetNote, "v4") || !strings.Contains(mismatchMerged.TargetNote, "feat/watch") {
+		t.Fatalf("target-mismatched merged must omit close-out and emit clear TargetNote: %+v", mismatchMerged)
+	}
+	// Matching metadata target_ref "stable" -> emits close-out --branch feat/watch --pr 42 --repo acme/demo --partial.
+	metaDir := filepath.Join(repo, ".git", "mdf", "deliveries")
+	if err := os.MkdirAll(metaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metaDir, "feat-watch.json"), []byte(`{"worktree":{"branch":"feat/watch","target_ref":"stable"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stableMerged := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true, HeadRef: "feat/watch", BaseRef: "stable"}
+	attachPRWatchFollowup(&stableMerged, prCtx, pr.WatchOptions{PRNumber: 42, Partial: true})
+	if stableMerged.ConfirmationCommand != "mdf close-out --branch feat/watch --pr 42 --repo acme/demo --partial" || stableMerged.TargetNote != "" {
+		t.Fatalf("matching stable target metadata should emit close-out --branch: confirm=%q note=%q", stableMerged.ConfirmationCommand, stableMerged.TargetNote)
+	}
+	_ = os.RemoveAll(filepath.Join(repo, ".git", "mdf"))
 	// merge_mode: local and non-git dir must NOT emit doomed merge/close-out --pr commands.
 	for _, badCtx := range []prWatchContext{
 		{repoSlug: "acme/demo", inGitRepo: true, mergeMode: "local"},

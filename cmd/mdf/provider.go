@@ -515,8 +515,11 @@ func resolvePartialAutoCloseClient(
 	return wiClient
 }
 
-func buildCloseOutArgs(prNumber int, repoSlug string, partial bool, includeRemote bool) []string {
+func buildCloseOutArgs(branch string, prNumber int, repoSlug string, partial bool, includeRemote bool) []string {
 	args := []string{"close-out"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
 	if includeRemote {
 		if prNumber > 0 {
 			args = append(args, "--pr", strconv.Itoa(prNumber))

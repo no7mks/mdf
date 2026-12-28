@@ -1357,14 +1357,27 @@ func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
 			"Fixes issue #7",
 			"Closes issues #5, #7",
 			"Closes other/repo#5, #7",
+			"Closes other/repo#5 #7",
 			"Resolves other/repo#5 and #7",
+			"Fixes #1 issue #7",
+			"Part 1.Closes #7",
 			"Fixes https://gitlab.com/org/sub/repo/-/work_items/7",
 		} {
 			if !c.HasAutoCloseKeyword(yes, "#7") {
 				t.Errorf("HasAutoCloseKeyword missed GitLab default pattern %q", yes)
 			}
 		}
-		if c.HasAutoCloseKeyword("Closes other/repo#7", "#7") || c.HasAutoCloseKeyword("Closes other/repo#5, other/repo#7", "#7") || c.HasAutoCloseKeyword("Ref #7", "#7") || c.HasAutoCloseKeyword("Closes #70", "#7") || c.HasAutoCloseKeyword("Closes https://other.example/org/sub/repo/-/issues/7", "#7") || c.HasAutoCloseKeyword("Closes https://gitlab.com/org/other/repo/-/issues/7", "#7") || c.HasAutoCloseKeyword("Fixes https://other.example/org/sub/repo/-/work_items/7", "#7") {
+		if c.HasAutoCloseKeyword("Closes other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5, other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5 other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5 ordinary #7", "#7") ||
+			c.HasAutoCloseKeyword("Ref acme/bug-fix#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes acme/bug-fix#7", "#7") ||
+			c.HasAutoCloseKeyword("Ref #7", "#7") ||
+			c.HasAutoCloseKeyword("Closes #70", "#7") ||
+			c.HasAutoCloseKeyword("Closes https://other.example/org/sub/repo/-/issues/7", "#7") ||
+			c.HasAutoCloseKeyword("Closes https://gitlab.com/org/other/repo/-/issues/7", "#7") ||
+			c.HasAutoCloseKeyword("Fixes https://other.example/org/sub/repo/-/work_items/7", "#7") {
 			t.Errorf("HasAutoCloseKeyword false positive")
 		}
 		glSelf := &gitlab.Client{Repo: forge.RepoRef{Host: "gitlab.example.com", Owner: "org/sub", Name: "repo"}}

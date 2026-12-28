@@ -23,7 +23,7 @@ var (
 	glIssueRefRe           = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+))?#([1-9][0-9]*)`)
 	glAutoCloseLeadRe      = regexp.MustCompile(`(?i)\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)\b\s*:?\s*(?:issues?\b\s+)?`)
 	glAutoCloseRefPrefixRe = regexp.MustCompile(`^(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]*)|#([1-9][0-9]*)|https?://([^/\s?#]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/(?:issues|work_items)/([1-9][0-9]*))`)
-	glAutoCloseSepPrefixRe = regexp.MustCompile(`(?i)^\s*(?:,\s*(?:(?:and|&)\s+)?|\band\b\s+|&\s*)(?:issues?\b\s+)?`)
+	glAutoCloseSepPrefixRe = regexp.MustCompile(`(?i)^(?:\s*(?:,\s*(?:(?:and|&)\s+)?|\band\b\s+|&\s*)|\s+)(?:issues?\b\s+)?`)
 
 	statusToLabel = map[forge.WorkItemStatus]string{
 		forge.StatusDraft:      "Draft",
@@ -689,9 +689,18 @@ func isWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func insideRefSpan(spans [][]int, pos int) bool {
+	for _, s := range spans {
+		if pos >= s[0] && pos < s[1] {
+			return true
+		}
+	}
+	return false
+}
+
 // FindAutoCloseKeywords returns deduplicated same-project GitLab auto-closing directives
 // found in text in order of first appearance using GitLab's default closing pattern
-// (supports all verb forms, optional "issue(s)", comma/"and"/"&" lists, #IID, subgroups,
+// (supports all verb forms, optional "issue(s)", space/comma/"and"/"&" lists, #IID, subgroups,
 // and full /-/issues/<IID> or /-/work_items/<IID> URLs).
 func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
 	if text == "" {
@@ -702,9 +711,13 @@ func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
 	if wantHost == "" {
 		wantHost = "gitlab.com"
 	}
+	refSpans := glIssueRefRe.FindAllStringIndex(text, -1)
 	seen := make(map[string]struct{})
 	var out []forge.AutoCloseMatch
 	for _, lead := range glAutoCloseLeadRe.FindAllStringIndex(text, -1) {
+		if insideRefSpan(refSpans, lead[0]) {
+			continue
+		}
 		leadStart := lead[0]
 		pos := lead[1]
 		for pos < len(text) {

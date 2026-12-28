@@ -89,6 +89,7 @@ type WatchOptions struct {
 type WatchResult struct {
 	Status               WatchStatus       `json:"status"`
 	PRNumber             int               `json:"pr_number"`
+	HeadRef              string            `json:"head_ref,omitempty"`
 	BaseRef              string            `json:"base_ref,omitempty"`
 	HeadSHA              string            `json:"head_sha"`
 	MergeCommitSHA       string            `json:"merge_commit_sha,omitempty"`
@@ -264,6 +265,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		return WatchResult{
 			Status:              status,
 			PRNumber:            p.Number,
+			HeadRef:             p.HeadRef,
 			BaseRef:             p.BaseRef,
 			HeadSHA:             p.HeadSHA,
 			Polls:               polls,

@@ -29,6 +29,9 @@ type prWatchContext struct {
 	repoSlug  string
 	inGitRepo bool
 	mergeMode string
+	commonDir string
+	branch    string
+	trunk     string
 }
 
 type prWatchArgs struct {
@@ -280,11 +283,13 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 	if discoverErr == nil {
 		repoRoot = repoInfo.Root
 		wctx.inGitRepo = true
+		wctx.commonDir = repoInfo.CommonDir
 		eff, err := config.LoadEffective(repoInfo.Root, config.Overrides{})
 		if err != nil {
 			return err
 		}
 		wctx.mergeMode = eff.Repo.MergeMode
+		wctx.trunk = eff.Repo.Trunk
 		if parsed.prNumber == 0 {
 			res, gErr := gitRunner.Run(repoInfo.Root, nil, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD")
 			if gErr != nil {
@@ -294,6 +299,7 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 			if res.ExitCode != 0 || branch == "" {
 				return errcode.New(errcode.ErrInvalidUsage, "detached HEAD: pass --pr <num> explicitly")
 			}
+			wctx.branch = branch
 		}
 	} else {
 		if parsed.repoSlug == "" || parsed.prNumber == 0 {
@@ -364,6 +370,9 @@ func mergeUniqueSortedInt64(groups ...[]int64) []int64 {
 func formatTargetNote(action string, res *pr.WatchResult, wctx prWatchContext, partial bool) string {
 	var parts []string
 	parts = append(parts, fmt.Sprintf("PR #%d", res.PRNumber))
+	if res.HeadRef != "" {
+		parts = append(parts, fmt.Sprintf("branch %s", res.HeadRef))
+	}
 	if res.BaseRef != "" {
 		parts = append(parts, fmt.Sprintf("base %s", res.BaseRef))
 	}
@@ -378,6 +387,38 @@ func formatTargetNote(action string, res *pr.WatchResult, wctx prWatchContext, p
 		where = "a pr-mode repository checkout (current repo uses merge_mode: local)"
 	}
 	return fmt.Sprintf("%s requires explicit confirmation and cannot run here (%s); run %s from %s", action, strings.Join(parts, ", "), action, where)
+}
+
+func attachWatchCloseOutConfirmation(res *pr.WatchResult, wctx prWatchContext, partial bool) {
+	if !wctx.inGitRepo || wctx.mergeMode != "pr" {
+		res.TargetNote = formatTargetNote("close-out", res, wctx, partial)
+		return
+	}
+	targetBranch := res.HeadRef
+	if targetBranch == "" {
+		targetBranch = wctx.branch
+	}
+	if targetBranch != "" && res.BaseRef != "" && wctx.commonDir != "" {
+		expectedTarget := wctx.trunk
+		if meta, hasMeta := readDeliveryMetaForBranch(wctx.commonDir, targetBranch); hasMeta && meta.TargetRef != "" && config.ValidateTargetRef(meta.TargetRef) == nil {
+			expectedTarget = meta.TargetRef
+		}
+		if expectedTarget != "" && res.BaseRef != expectedTarget {
+			var parts []string
+			parts = append(parts, fmt.Sprintf("PR #%d", res.PRNumber), fmt.Sprintf("branch %s", targetBranch), fmt.Sprintf("base %s", res.BaseRef))
+			if wctx.repoSlug != "" {
+				parts = append(parts, fmt.Sprintf("repo %s", wctx.repoSlug))
+			}
+			if partial {
+				parts = append(parts, "--partial")
+			}
+			res.TargetNote = fmt.Sprintf("close-out requires explicit confirmation and PR target differs from local close-out target %q (%s); reconcile target metadata or close out manually", expectedTarget, strings.Join(parts, ", "))
+			return
+		}
+	}
+	args := buildCloseOutArgs(res.HeadRef, res.PRNumber, wctx.repoSlug, partial, true)
+	res.ConfirmationArgs = args
+	res.ConfirmationCommand = dist.FormatFollowupCommand(args)
 }
 
 func attachPRWatchFollowup(res *pr.WatchResult, wctx prWatchContext, opts pr.WatchOptions) {
@@ -421,22 +462,10 @@ func attachPRWatchFollowup(res *pr.WatchResult, wctx prWatchContext, opts pr.Wat
 		res.ConfirmationArgs = args
 		res.ConfirmationCommand = dist.FormatFollowupCommand(args)
 	case pr.StatusMerged:
-		if !canRunRemoteWrite {
-			res.TargetNote = formatTargetNote("close-out", res, wctx, opts.Partial)
-			return
-		}
-		args := buildCloseOutArgs(res.PRNumber, wctx.repoSlug, opts.Partial, true)
-		res.ConfirmationArgs = args
-		res.ConfirmationCommand = dist.FormatFollowupCommand(args)
+		attachWatchCloseOutConfirmation(res, wctx, opts.Partial)
 	case pr.StatusHeadChanged:
 		if res.Merged {
-			if !canRunRemoteWrite {
-				res.TargetNote = formatTargetNote("close-out", res, wctx, opts.Partial)
-				return
-			}
-			args := buildCloseOutArgs(res.PRNumber, wctx.repoSlug, opts.Partial, true)
-			res.ConfirmationArgs = args
-			res.ConfirmationCommand = dist.FormatFollowupCommand(args)
+			attachWatchCloseOutConfirmation(res, wctx, opts.Partial)
 			return
 		}
 		args := buildPRWatchResumeArgs(prStr, wctx.repoSlug, res.HeadSHA, nil, res.CommentCursor, opts.HandledReviews, opts)

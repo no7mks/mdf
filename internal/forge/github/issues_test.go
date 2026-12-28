@@ -571,6 +571,7 @@ func TestGitHubReferenceAndAutoCloseHelpers(t *testing.T) {
 		"fixes: #115",
 		"Resolved acme-test/synth#115 in part 1",
 		"Fix #115\nMore text",
+		"Part 1.Closes #115",
 		"Closes https://github.com/acme-test/synth/issues/115",
 		"Fixes https://www.github.com/ACME-TEST/SYNTH/issues/115?from=pr",
 	} {
@@ -580,6 +581,8 @@ func TestGitHubReferenceAndAutoCloseHelpers(t *testing.T) {
 	}
 	for _, no := range []string{
 		"Ref #115",
+		"Ref acme/bug-fix#115",
+		"Closes acme/bug-fix#115",
 		"Closes #1150",
 		"Closes other/repo#115",
 		"Closes https://github.com/other/repo/issues/115",

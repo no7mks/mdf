@@ -659,6 +659,9 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			repoSlug:  parsed.repoSlug,
 			inGitRepo: true,
 			mergeMode: eff.Repo.MergeMode,
+			commonDir: repo.CommonDir,
+			branch:    probeRes.Branch,
+			trunk:     eff.Repo.Trunk,
 		}, pr.WatchOptions{
 			PRNumber:      subRes.Pull.Number,
 			Branch:        probeRes.Branch,
