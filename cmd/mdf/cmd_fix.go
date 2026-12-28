@@ -42,19 +42,20 @@ func newFixCommand(wiDeps workItemDeps, prDeps prWatchDeps) Command {
 }
 
 type fixCLIArgs struct {
-	itemID       string
-	branch       string
-	fromRef      string
-	requireTests []workitem.RegressionSpec
-	partial      bool
-	until        string
+	itemID           string
+	branch           string
+	fromRef          string
+	requireTests     []workitem.RegressionSpec
+	partial          bool
+	until            string
 	once             bool
 	yolo             bool
 	preFinishHandled bool
 	sudo             string
-	hypothesis   string
-	repoSlug     string
-	repoRef      forge.RepoRef
+	sudoSpan         argSpan
+	hypothesis       string
+	repoSlug         string
+	repoRef          forge.RepoRef
 }
 
 func parseFixArgs(args []string) (fixCLIArgs, error) {
@@ -123,6 +124,7 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 			}
 			out.preFinishHandled = true
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return fixCLIArgs{}, err
@@ -131,6 +133,7 @@ func parseFixArgs(args []string) (fixCLIArgs, error) {
 				return fixCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--hypothesis":
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
@@ -419,7 +422,7 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 			extraWarnings = append(extraWarnings, syncWorkItemStatusBestEffort(bg, client, item.ID, forge.StatusInProgress)...)
 			if postStartHint, psWarns := worktree.BuildPostStartHint(startRes); postStartHint != nil {
 				extraWarnings = append(extraWarnings, psWarns...)
-				fArgs := buildFixPostStartFollowupArgs(parsed)
+				fArgs := rebuildArgsStrippingSpan("fix", args, parsed.sudoSpan, true, "")
 				hint, fCmd := attachFollowupToHint(postStartHint, fArgs)
 				return writeEnvelopeWithHint(ctx.Stdout, "fix", fixPostStartOutput{
 					Status:          "awaiting_agent",

@@ -38,17 +38,18 @@ func newMergeCommand(deps prWatchDeps) Command {
 }
 
 type mergeCLIArgs struct {
-	into         string
-	message      string
-	prNumber     int
-	repoSlug     string
-	repoRef      forge.RepoRef
-	method       string
+	into             string
+	message          string
+	prNumber         int
+	repoSlug         string
+	repoRef          forge.RepoRef
+	method           string
 	sudo             string
+	sudoSpan         argSpan
 	dryRun           bool
 	preFinishHandled bool
 	partial          bool
-	requireTests []workitem.RegressionSpec
+	requireTests     []workitem.RegressionSpec
 }
 
 func parseMergeArgs(args []string) (mergeCLIArgs, error) {
@@ -109,6 +110,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.method = val
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
@@ -117,6 +119,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--dry-run":
 			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
@@ -146,15 +149,15 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 }
 
 type mergeCommandOutput struct {
-	Status        string           `json:"status"` // "merged", "already_merged", "dry_run"
-	DryRun        bool             `json:"dry_run,omitempty"`
-	FetchSkipped  bool             `json:"fetch_skipped,omitempty"`
-	AlreadyMerged bool             `json:"already_merged,omitempty"`
-	FinalCheckMs  int64            `json:"final_check_ms,omitempty"`
-	NextStage     route.Stage      `json:"next_stage,omitempty"`
-	Branch        string           `json:"branch"`
-	TargetRef     string           `json:"target_ref"`
-	HeadOID       string           `json:"head_oid"`
+	Status          string           `json:"status"` // "merged", "already_merged", "dry_run"
+	DryRun          bool             `json:"dry_run,omitempty"`
+	FetchSkipped    bool             `json:"fetch_skipped,omitempty"`
+	AlreadyMerged   bool             `json:"already_merged,omitempty"`
+	FinalCheckMs    int64            `json:"final_check_ms,omitempty"`
+	NextStage       route.Stage      `json:"next_stage,omitempty"`
+	Branch          string           `json:"branch"`
+	TargetRef       string           `json:"target_ref"`
+	HeadOID         string           `json:"head_oid"`
 	Merge           *pr.MergeResult  `json:"merge,omitempty"`
 	Landing         *pr.LandingState `json:"landing,omitempty"`
 	FollowupArgs    []string         `json:"followup_args,omitempty"`
@@ -316,7 +319,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			return err
 		}
 		if plan.NextStage == route.StagePreFinish {
-			return writeMergePreFinishOutput(ctx.Stdout, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
+			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
 		}
 		if err := gateHBlockError(plan, reqTests); err != nil {
 			return err
@@ -408,11 +411,26 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 
 	if plan.NextStage == route.StagePreFinish {
 		if eff.Repo.MergeMode == "pr" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
-				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+			land, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				WorkDir:      repo.Root,
+				MergeMode:    "pr",
+				Remote:       "origin",
+				Branch:       probeRes.Branch,
+				TargetRef:    eff.TargetRef,
+				LocalHeadOID: probeRes.HeadOID,
+				InitialBase:  meta.BaseOID,
+				PRNumber:     parsed.prNumber,
+				IsShallow:    repo.IsShallow,
+				Probe:        probeRes,
+				Projection:   proj,
+				Exec:         execRunner,
+				GetPRClient:  func() (forge.PRClient, error) { return client, clientErr },
+			})
+			if lErr == nil && land != nil && canShortCircuit(*land) {
+				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
 			}
 		}
-		return writeMergePreFinishOutput(ctx.Stdout, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
+		return writeMergePreFinishOutput(ctx.Stdout, args, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
 	}
 	if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
 		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {

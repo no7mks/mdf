@@ -48,26 +48,27 @@ func newPRCommand(deps prWatchDeps) Command {
 }
 
 type prSubmitArgs struct {
-	base          string
-	title         string
-	explicitTitle bool
-	body          string
-	bodyFile      string
-	explicitBody  bool
-	draft         bool
-	noWatch       bool
-	waitMerge     bool
-	requireChecks bool
-	allowSkipped  bool
-	timeout       time.Duration
-	interval      time.Duration
-	repoSlug      string
-	repoRef       forge.RepoRef
+	base             string
+	title            string
+	explicitTitle    bool
+	body             string
+	bodyFile         string
+	explicitBody     bool
+	draft            bool
+	noWatch          bool
+	waitMerge        bool
+	requireChecks    bool
+	allowSkipped     bool
+	timeout          time.Duration
+	interval         time.Duration
+	repoSlug         string
+	repoRef          forge.RepoRef
 	sudo             string
+	sudoSpan         argSpan
 	dryRun           bool
 	preFinishHandled bool
 	partial          bool
-	requireTests  []workitem.RegressionSpec
+	requireTests     []workitem.RegressionSpec
 }
 
 func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
@@ -144,6 +145,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 			}
 			out.interval = d
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return prSubmitArgs{}, err
@@ -152,6 +154,7 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 				return prSubmitArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--draft":
 			if err := fc.boolFlag(name, hasInline); err != nil {
 				return prSubmitArgs{}, err
@@ -217,14 +220,14 @@ func parsePRSubmitArgs(args []string) (prSubmitArgs, error) {
 }
 
 type prCommandOutput struct {
-	Status       string           `json:"status"` // "created", "reused", "updated", "merged", "dry_run"
-	DryRun       bool             `json:"dry_run,omitempty"`
-	FetchSkipped bool             `json:"fetch_skipped,omitempty"`
-	FinalCheckMs int64            `json:"final_check_ms,omitempty"`
-	NextStage    route.Stage      `json:"next_stage,omitempty"`
-	Branch       string           `json:"branch"`
-	TargetRef    string           `json:"target_ref"`
-	HeadOID      string           `json:"head_oid"`
+	Status          string           `json:"status"` // "created", "reused", "updated", "merged", "dry_run"
+	DryRun          bool             `json:"dry_run,omitempty"`
+	FetchSkipped    bool             `json:"fetch_skipped,omitempty"`
+	FinalCheckMs    int64            `json:"final_check_ms,omitempty"`
+	NextStage       route.Stage      `json:"next_stage,omitempty"`
+	Branch          string           `json:"branch"`
+	TargetRef       string           `json:"target_ref"`
+	HeadOID         string           `json:"head_oid"`
 	Submit          *pr.SubmitResult `json:"submit,omitempty"`
 	Landing         *pr.LandingState `json:"landing,omitempty"`
 	FollowupArgs    []string         `json:"followup_args,omitempty"`
@@ -399,7 +402,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			return err
 		}
 		if plan.NextStage == route.StagePreFinish {
-			return writePRPreFinishOutput(ctx.Stdout, parsed, probeRes, eff.TargetRef, plan)
+			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
 		}
 		if err := gateHBlockErrorForPR(plan, parsed.draft, reqTests); err != nil {
 			return err
@@ -489,11 +492,25 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 
 	if plan.NextStage == route.StagePreFinish {
 		if len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
-				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+			land, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				WorkDir:      repo.Root,
+				MergeMode:    "pr",
+				Remote:       "origin",
+				Branch:       probeRes.Branch,
+				TargetRef:    eff.TargetRef,
+				LocalHeadOID: probeRes.HeadOID,
+				InitialBase:  meta.BaseOID,
+				IsShallow:    repo.IsShallow,
+				Probe:        probeRes,
+				Projection:   proj,
+				Exec:         execRunner,
+				GetPRClient:  func() (forge.PRClient, error) { return client, clientErr },
+			})
+			if lErr == nil && land != nil && canShortCircuit(*land) {
+				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
 			}
 		}
-		return writePRPreFinishOutput(ctx.Stdout, parsed, probeRes, eff.TargetRef, plan)
+		return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
 	}
 	if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
@@ -580,7 +597,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			return err
 		}
 		if plan.NextStage == route.StagePreFinish {
-			return writePRPreFinishOutput(ctx.Stdout, parsed, probeRes, eff.TargetRef, plan)
+			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
 		}
 		if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 			return blockErr

@@ -2,17 +2,21 @@ package main
 
 import (
 	"io"
-	"strconv"
 
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/route"
-	"github.com/no7mks/mdf/internal/workitem"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
 const preFinishHandledFlag = "--pre-finish-handled"
+
+type argSpan struct {
+	set   bool
+	start int
+	end   int
+}
 
 type fixPostStartOutput struct {
 	Status          string               `json:"status"`
@@ -34,13 +38,6 @@ type publishPreFinishOutput struct {
 	Route           route.Plan  `json:"route"`
 }
 
-func appendRegressionSpecs(args []string, specs []workitem.RegressionSpec) []string {
-	for _, sp := range specs {
-		args = append(args, "--require-test", workitem.FormatRegressionSpec(sp))
-	}
-	return args
-}
-
 func attachFollowupToHint(hint *dispatch.Hint, args []string) (*dispatch.Hint, string) {
 	cmd := dist.FormatFollowupCommand(args)
 	if hint == nil {
@@ -52,55 +49,24 @@ func attachFollowupToHint(hint *dispatch.Hint, args []string) (*dispatch.Hint, s
 	return &cp, cmd
 }
 
-func buildFixPostStartFollowupArgs(parsed fixCLIArgs) []string {
-	args := []string{"fix"}
-	if parsed.once {
-		args = append(args, "--once")
+// rebuildArgsStrippingSpan reconstructs argv from the original raw tokens, removing only
+// the parser-located single-shot flag span (e.g. --sudo) without matching option values.
+func rebuildArgsStrippingSpan(cmdName string, rawArgs []string, skip argSpan, hasExtra bool, extraFlag string) []string {
+	out := make([]string, 0, len(rawArgs)+2)
+	out = append(out, cmdName)
+	for i, tok := range rawArgs {
+		if skip.set && i >= skip.start && i < skip.end {
+			continue
+		}
+		out = append(out, tok)
 	}
-	if parsed.until != "" {
-		args = append(args, "--until", parsed.until)
+	if extraFlag != "" && !hasExtra {
+		out = append(out, extraFlag)
 	}
-	if parsed.yolo {
-		args = append(args, "--yolo")
-	}
-	if parsed.hypothesis != "" {
-		args = append(args, "--hypothesis", parsed.hypothesis)
-	}
-	if parsed.repoSlug != "" {
-		args = append(args, "--repo", parsed.repoSlug)
-	}
-	return args
+	return out
 }
 
-func buildDeliverFollowupArgs(cmdName string, parsed deliverCLIArgs, withPreFinishHandled bool) []string {
-	args := []string{cmdName}
-	if cmdName != "next" {
-		if parsed.once {
-			args = append(args, "--once")
-		}
-		if parsed.until != "" {
-			args = append(args, "--until", string(parsed.until))
-		}
-	}
-	if parsed.against != "" {
-		args = append(args, "--against", parsed.against)
-	}
-	if parsed.yolo {
-		args = append(args, "--yolo")
-	}
-	if parsed.hypothesis != "" {
-		args = append(args, "--hypothesis", parsed.hypothesis)
-	}
-	if parsed.repoSlug != "" {
-		args = append(args, "--repo", parsed.repoSlug)
-	}
-	if withPreFinishHandled {
-		args = append(args, preFinishHandledFlag)
-	}
-	return args
-}
-
-func buildConfirmActionFollowupArgs(nextStage route.Stage, parsed deliverCLIArgs, mergeMode string, withPreFinishHandled bool) []string {
+func buildConfirmActionArgs(nextStage route.Stage, parsed deliverCLIArgs, mergeMode string) []string {
 	var args []string
 	switch nextStage {
 	case route.StagePR:
@@ -127,148 +93,39 @@ func buildConfirmActionFollowupArgs(nextStage route.Stage, parsed deliverCLIArgs
 	default:
 		return nil
 	}
-	if withPreFinishHandled {
-		args = append(args, preFinishHandledFlag)
-	}
-	return args
+	return append(args, preFinishHandledFlag)
 }
 
-func attachDeliverPreFinishFollowup(cmdName string, parsed deliverCLIArgs, status string, plan *route.Plan, out *deliverOutput) {
-	var args []string
+func attachDeliverPreFinishFollowup(cmdName string, rawArgs []string, parsed deliverCLIArgs, status string, plan *route.Plan, out *deliverOutput) {
 	if status == "awaiting_agent" && plan.NextStage == route.StagePreFinish {
-		args = buildDeliverFollowupArgs(cmdName, parsed, true)
-	} else if parsed.preFinishHandled {
-		switch status {
-		case "awaiting_agent", "awaiting_commit", "advanced":
-			args = buildDeliverFollowupArgs(cmdName, parsed, true)
-		case "awaiting_confirmation":
-			args = buildConfirmActionFollowupArgs(plan.NextStage, parsed, plan.MergeMode, true)
-		}
-	}
-	if len(args) == 0 {
+		args := rebuildArgsStrippingSpan(cmdName, rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
+		hint, cmd := attachFollowupToHint(plan.DispatchHint, args)
+		plan.DispatchHint = hint
+		out.FollowupArgs = args
+		out.FollowupCommand = cmd
 		return
 	}
-	hint, cmd := attachFollowupToHint(plan.DispatchHint, args)
-	plan.DispatchHint = hint
-	out.FollowupArgs = args
-	out.FollowupCommand = cmd
+	if !parsed.preFinishHandled {
+		return
+	}
+	switch status {
+	case "awaiting_agent", "awaiting_commit", "advanced":
+		args := rebuildArgsStrippingSpan(cmdName, rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
+		hint, cmd := attachFollowupToHint(plan.DispatchHint, args)
+		plan.DispatchHint = hint
+		out.FollowupArgs = args
+		out.FollowupCommand = cmd
+	case "awaiting_confirmation":
+		args := buildConfirmActionArgs(plan.NextStage, parsed, plan.MergeMode)
+		if len(args) > 0 {
+			out.ConfirmationArgs = args
+			out.ConfirmationCommand = dist.FormatFollowupCommand(args)
+		}
+	}
 }
 
-func buildPRFollowupArgs(parsed prSubmitArgs) []string {
-	args := []string{"pr"}
-	if parsed.base != "" {
-		args = append(args, "--base", parsed.base)
-	}
-	if parsed.explicitTitle && parsed.title != "" {
-		args = append(args, "--title", parsed.title)
-	}
-	if parsed.bodyFile != "" {
-		args = append(args, "--body-file", parsed.bodyFile)
-	} else if parsed.explicitBody {
-		args = append(args, "--body", parsed.body)
-	}
-	if parsed.draft {
-		args = append(args, "--draft")
-	}
-	if parsed.partial {
-		args = append(args, "--partial")
-	}
-	args = appendRegressionSpecs(args, parsed.requireTests)
-	if parsed.noWatch {
-		args = append(args, "--no-watch")
-	}
-	if parsed.waitMerge {
-		args = append(args, "--wait-merge")
-	}
-	if parsed.requireChecks {
-		args = append(args, "--require-checks")
-	}
-	if parsed.allowSkipped {
-		args = append(args, "--allow-skipped")
-	}
-	if parsed.timeout > 0 {
-		args = append(args, "--timeout", parsed.timeout.String())
-	}
-	if parsed.interval > 0 {
-		args = append(args, "--interval", parsed.interval.String())
-	}
-	if parsed.repoSlug != "" {
-		args = append(args, "--repo", parsed.repoSlug)
-	}
-	if parsed.dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args, preFinishHandledFlag)
-	return args
-}
-
-func buildMergeFollowupArgs(parsed mergeCLIArgs) []string {
-	args := []string{"merge"}
-	if parsed.into != "" {
-		args = append(args, "--into", parsed.into)
-	}
-	if parsed.message != "" {
-		args = append(args, "-m", parsed.message)
-	}
-	if parsed.prNumber > 0 {
-		args = append(args, "--pr", strconv.Itoa(parsed.prNumber))
-	}
-	if parsed.repoSlug != "" {
-		args = append(args, "--repo", parsed.repoSlug)
-	}
-	if parsed.method != "" {
-		args = append(args, "--method", parsed.method)
-	}
-	if parsed.partial {
-		args = append(args, "--partial")
-	}
-	args = appendRegressionSpecs(args, parsed.requireTests)
-	if parsed.dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args, preFinishHandledFlag)
-	return args
-}
-
-func buildPublishFollowupArgs(parsed publishCLIArgs, bareVer string) []string {
-	args := []string{"publish"}
-	ver := parsed.version
-	if ver == "" {
-		ver = bareVer
-	}
-	if ver != "" {
-		args = append(args, ver)
-	}
-	if parsed.target != "" {
-		args = append(args, "--target", parsed.target)
-	}
-	if parsed.repoSlug != "" {
-		args = append(args, "--repo", parsed.repoSlug)
-	}
-	if parsed.noWatch {
-		args = append(args, "--no-watch")
-	}
-	if parsed.requireChecks {
-		args = append(args, "--require-checks")
-	}
-	if parsed.allowSkipped {
-		args = append(args, "--allow-skipped")
-	}
-	if parsed.timeout > 0 {
-		args = append(args, "--timeout", parsed.timeout.String())
-	}
-	if parsed.interval > 0 {
-		args = append(args, "--interval", parsed.interval.String())
-	}
-	if parsed.dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args, preFinishHandledFlag)
-	return args
-}
-
-func writePRPreFinishOutput(w io.Writer, parsed prSubmitArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
-	fArgs := buildPRFollowupArgs(parsed)
+func writePRPreFinishOutput(w io.Writer, rawArgs []string, parsed prSubmitArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
+	fArgs := rebuildArgsStrippingSpan("pr", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)
 	plan.DispatchHint = hint
 	return writeEnvelopeWithHint(w, "pr", prCommandOutput{
@@ -285,8 +142,8 @@ func writePRPreFinishOutput(w io.Writer, parsed prSubmitArgs, probeRes gitprobe.
 	}, hint, plan.Warnings)
 }
 
-func writeMergePreFinishOutput(w io.Writer, parsed mergeCLIArgs, mergeMode string, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
-	fArgs := buildMergeFollowupArgs(parsed)
+func writeMergePreFinishOutput(w io.Writer, rawArgs []string, parsed mergeCLIArgs, mergeMode string, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
+	fArgs := rebuildArgsStrippingSpan("merge", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)
 	plan.DispatchHint = hint
 	return writeEnvelopeWithHint(w, "merge", mergeCommandOutput{
@@ -303,8 +160,8 @@ func writeMergePreFinishOutput(w io.Writer, parsed mergeCLIArgs, mergeMode strin
 	}, hint, plan.Warnings)
 }
 
-func writePublishPreFinishOutput(w io.Writer, parsed publishCLIArgs, bareVer string, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
-	fArgs := buildPublishFollowupArgs(parsed, bareVer)
+func writePublishPreFinishOutput(w io.Writer, rawArgs []string, parsed publishCLIArgs, bareVer string, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
+	fArgs := rebuildArgsStrippingSpan("publish", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)
 	plan.DispatchHint = hint
 	return writeEnvelopeWithHint(w, "publish", publishPreFinishOutput{

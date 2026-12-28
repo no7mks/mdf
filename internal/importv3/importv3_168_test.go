@@ -167,7 +167,7 @@ hooks:
 		for _, tc := range manifestCases {
 			manifest := "schema_version: 3\nworkflow:\n  model: github-flow\n  trunk: master\nimplementation_roots:\n  - pkg/**\n" + tc.hooks
 			writeFile(t, repo, ".mdf/manifest.yaml", manifest)
-			res, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+			res, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 			if err != nil {
 				t.Fatalf("%s: plan failed: %v", tc.name, err)
 			}
@@ -177,6 +177,38 @@ hooks:
 					t.Errorf("%s: unmapped_items missing %q:\n%s", tc.name, want, joined)
 				}
 			}
+		}
+
+		// Mixed slot apply: valid post_start is persisted, invalid pre_finish is NOT written.
+		writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+workflow:
+  model: github-flow
+  trunk: master
+implementation_roots:
+  - pkg/**
+hooks:
+  post-start:
+    type: rule
+    path: ".mdf/hooks/a.md"
+  pre-finish:
+    type: command
+    command: "echo skip"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "mixed hooks")
+		mixedRes, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("mixed apply failed: %v", err)
+		}
+		if !mixedRes.CheckFullReady {
+			t.Fatalf("expected mixed apply check_full_ready=true, got %+v", mixedRes.CheckFindings)
+		}
+		mixedCfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig mixed failed: %v", err)
+		}
+		if mixedCfg.Hooks.PostStart != ".mdf/hooks/a.md" || mixedCfg.Hooks.PreFinish != "" {
+			t.Fatalf("unexpected mixed migrated hooks: %+v", mixedCfg.Hooks)
 		}
 
 		// Path traversal returns ERR_CONFIG_INVALID with zero repo side effects (#103).
@@ -192,7 +224,7 @@ hooks:
     path: "../escape.md"
 `)
 		snap := testutil.SnapshotDir(t, repo)
-		_, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+		_, err = Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 		testutil.AssertRepoUnchanged(t, repo, snap)
 

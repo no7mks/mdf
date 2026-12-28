@@ -810,6 +810,66 @@ modules:
 		}
 	})
 
+	t.Run("pure doc listed in extra_inputs runs verify but does not trigger pre_finish", func(t *testing.T) {
+		repo := testutil.InitTempGitRepo(t)
+		writeFile := func(rel, content string) {
+			p := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(".mdf/config.yaml", `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    extra_inputs:
+      - docs/note.md
+    test_cmd: "true"
+    docs: none
+`)
+		writeFile("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFile("docs/note.md", "# Note\n")
+		writeFile(".mdf/hooks/pre-finish.md", "# Pre Finish\n")
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "base")
+		runGitRoute(t, repo, "branch", "-M", "main")
+
+		runGitRoute(t, repo, "checkout", "-b", "docs/extra-input-note")
+		writeFile("docs/note.md", "# Note Updated\n")
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "docs: update note")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		if _, err := verify.Run(context.Background(), verify.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Candidate:       verify.CandidateWorktree,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.PreFinish == nil || p.PreFinish.Status != route.GateEmpty {
+			t.Fatalf("extra_inputs pure doc must not trigger pre_finish, got %+v", p.PreFinish)
+		}
+		if p.NextStage == route.StagePreFinish {
+			t.Fatalf("unexpected StagePreFinish for pure doc extra_inputs: %+v", p)
+		}
+	})
+
 	t.Run("missing pre_finish rule emits warning but still stops pending", func(t *testing.T) {
 		repo := makeHookRepo(t, true, false)
 		runGitRoute(t, repo, "checkout", "-b", "feat/pf-missing")

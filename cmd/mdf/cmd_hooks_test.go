@@ -174,12 +174,10 @@ modules:
 	}
 	assertPostStart(t, out, canonRepo)
 
-	// T6: failed start (#103 exact code + zero side effects).
+	// T6: failed start (#103 exact code + empty stdout + zero side effects).
 	snap := testutil.SnapshotDir(t, repo)
 	code, out, errS = runInProcCLI(reg, repo, "start", "feat/a")
-	if code == 0 || out != "" || !strings.Contains(errS, string(errcode.ErrWorktreeConflict)) {
-		t.Fatalf("expected conflict error with empty stdout, got code=%d out=%q err=%q", code, out, errS)
-	}
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrWorktreeConflict)
 	testutil.AssertRepoUnchanged(t, repo, snap)
 
 	// T6: `to` existing wt, `to` local branch without wt, `to deploy` NEVER emit post_start.
@@ -488,11 +486,11 @@ modules:
 	runGitDel(t, repo, "add", ".")
 	runGitDel(t, repo, "commit", "-m", "feat: a")
 
-	// Strong-pass --pre-finish-handled while verify/CR missing MUST NOT skip checks!
+	// Strong-pass --pre-finish-handled while verify/CR missing MUST NOT skip checks (#103).
+	snapBlocked := testutil.SnapshotDir(t, repo)
 	code, out, errS := runInProcCLI(reg, repo, "merge", "--pre-finish-handled")
-	if code == 0 || out != "" || !strings.Contains(errS, string(errcode.ErrDeliveryBlocked)) {
-		t.Fatalf("expected blocked merge when checks missing even with --pre-finish-handled, got code=%d out=%q err=%q", code, out, errS)
-	}
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, repo, snapBlocked)
 
 	passVerifyAndCRInProc(t, reg, repo)
 
@@ -520,7 +518,7 @@ modules:
 		t.Fatalf("expected --pre-finish-handled preserved at fact stop: %v", factFollow)
 	}
 
-	// 3) Record clean fact -> stops at awaiting_confirmation with `merge --pre-finish-handled` (no --yolo/--sudo)!
+	// 3) Record clean fact -> stops at awaiting_confirmation with confirmation_args (NOT followup_args), no --yolo/--sudo!
 	if code, out, errS = runInProcCLI(reg, repo, "fa", "--record-clean"); code != 0 || errS != "" {
 		t.Fatalf("fa --record-clean failed: code=%d out=%q err=%q", code, out, errS)
 	}
@@ -532,9 +530,12 @@ modules:
 	if d3["status"] != "awaiting_confirmation" {
 		t.Fatalf("expected awaiting_confirmation, got %s", out)
 	}
-	confirmArgs := jsonStrSlice(d3["followup_args"])
+	if len(jsonStrSlice(d3["followup_args"])) != 0 {
+		t.Fatalf("awaiting_confirmation must use confirmation_args, not followup_args: %s", out)
+	}
+	confirmArgs := jsonStrSlice(d3["confirmation_args"])
 	if len(confirmArgs) == 0 || confirmArgs[0] != "merge" || !slices.Contains(confirmArgs, "--pre-finish-handled") || slices.Contains(confirmArgs, "--yolo") || slices.Contains(confirmArgs, "--sudo") {
-		t.Fatalf("unexpected confirm followup_args: %v", confirmArgs)
+		t.Fatalf("unexpected confirm confirmation_args: %v", confirmArgs)
 	}
 	code, out, errS = runInProcCLI(reg, repo, confirmArgs...)
 	if code != 0 || errS != "" {
@@ -709,6 +710,269 @@ modules:
 		code, out, errS = runInProcCLI(reg, repo, fArgs...)
 		if code != 0 || errS != "" {
 			t.Fatalf("publish followup failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		envPub, dataPub := decodeHintEnvelope(t, out)
+		if dataPub["status"] != "dry_run" || envPub.DispatchHint != nil {
+			t.Fatalf("expected publish followup status=dry_run with no repeated hint, got %s", out)
+		}
+	})
+}
+
+func TestHooksCLI_Review1Regressions(t *testing.T) {
+	t.Run("stale tracking ref no-ff merge short-circuits direct pr and merge", func(t *testing.T) {
+		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
+		cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs: none
+`, cntFile)
+		origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+		client := newInMemForgeClient(nil)
+		reg := buildHookTestRegistry(client)
+
+		runGitDel(t, repo, "checkout", "-b", "feat/stale-merged")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 21 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: a21")
+		runGitDel(t, repo, "push", "-u", "origin", "feat/stale-merged")
+		passVerifyAndCRInProc(t, reg, repo)
+
+		// Anti-case: unmerged local-ahead branch still stops at pre_finish!
+		code, out, errS := runInProcCLI(reg, repo, "pr", "--no-watch")
+		if code != 0 || errS != "" {
+			t.Fatalf("pr unmerged failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		envUn, dataUn := decodeHintEnvelope(t, out)
+		if dataUn["status"] != "awaiting_agent" || envUn.DispatchHint == nil || envUn.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("unmerged branch must still stop at pre_finish, got %s", out)
+		}
+
+		// Another clone performs real --no-ff merge into bare origin; no PR record exists; local tracking ref stays stale!
+		other := filepath.Join(t.TempDir(), "clone")
+		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, other, "config", "--local", "user.name", "Other")
+		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
+		runGitDel(t, other, "checkout", "main")
+		runGitDel(t, other, "merge", "--no-ff", "origin/feat/stale-merged", "-m", "merge feat")
+		runGitDel(t, other, "push", "origin", "main")
+
+		// Direct `pr --no-watch` and `merge` must short-circuit without dispatching pre_finish or rerunning verify.
+		code, out, errS = runInProcCLI(reg, repo, "pr", "--no-watch")
+		if code != 0 || errS != "" {
+			t.Fatalf("pr stale merged failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dPR := decodeHintEnvelope(t, out)
+		if dPR["status"] != "merged" {
+			t.Fatalf("expected direct pr merged on stale tracking ref, got %s", out)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "merge")
+		if code != 0 || errS != "" {
+			t.Fatalf("merge stale merged failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dMerge := decodeHintEnvelope(t, out)
+		if dMerge["status"] != "already_merged" {
+			t.Fatalf("expected direct merge already_merged on stale tracking ref, got %s", out)
+		}
+		cnt, _ := os.ReadFile(cntFile)
+		if strings.Count(string(cnt), "x") != 1 {
+			t.Fatalf("expected verify count == 1, got %q", string(cnt))
+		}
+	})
+
+	t.Run("next arriving at pre_finish after verify returns awaiting_agent and followup_args", func(t *testing.T) {
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		reg := buildHookTestRegistry(nil)
+
+		runGitDel(t, repo, "checkout", "-b", "feat/next-pf")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 33 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: a33")
+
+		// Record CR first so verify is the only missing step before pre_finish.
+		code, out, errS := runInProcCLI(reg, repo, "cr")
+		if code != 0 || errS != "" {
+			t.Fatalf("cr failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(out), &crEnv)
+		rec := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(rec, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		if code, out, errS = runInProcCLI(reg, repo, "cr", "--record", rec); code != 0 || errS != "" {
+			t.Fatalf("cr --record failed: code=%d out=%q err=%q", code, out, errS)
+		}
+
+		code, out, errS = runInProcCLI(reg, repo, "next", "--yolo")
+		if code != 0 || errS != "" {
+			t.Fatalf("next --yolo failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		env, data := decodeHintEnvelope(t, out)
+		if data["status"] != "awaiting_agent" || env.DispatchHint == nil || env.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("next arriving at pre_finish must return awaiting_agent + pre_finish hint, got %s", out)
+		}
+		steps := jsonStrSlice(data["steps_executed"])
+		if !slices.Contains(steps, "verify") {
+			t.Fatalf("expected steps_executed to retain verify, got %v", steps)
+		}
+		fArgs := jsonStrSlice(data["followup_args"])
+		if len(fArgs) == 0 || fArgs[0] != "next" || !slices.Contains(fArgs, "--pre-finish-handled") {
+			t.Fatalf("expected next followup_args with --pre-finish-handled, got %v", fArgs)
+		}
+		code, out, errS = runInProcCLI(reg, repo, fArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("next followup failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dMerged := decodeHintEnvelope(t, out)
+		if dMerged["status"] != "merged" {
+			t.Fatalf("expected merged on next followup, got %s", out)
+		}
+	})
+
+	t.Run("fix post_start followup preserves partial and require-test across binding loss", func(t *testing.T) {
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  post_start: .mdf/hooks/post-start.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		client := newInMemForgeClient(map[string]forge.WorkItem{
+			"#42": {ID: "#42", Title: "[Bug] Widget glitch", Kind: forge.KindBug, State: "open", Status: forge.StatusBacklog},
+		})
+		reg := buildHookTestRegistry(client)
+
+		code, out, errS := runInProcCLI(reg, repo, "fix", "#42", "--partial", "--require-test", "a:TestWidget", "--repo", "acme-test/synth", "--sudo", "dropme")
+		if code != 0 || errS != "" {
+			t.Fatalf("fix #42 failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, data := decodeHintEnvelope(t, out)
+		fArgs := jsonStrSlice(data["followup_args"])
+		for _, want := range []string{"fix", "#42", "--partial", "--require-test", "a:TestWidget", "--repo", "acme-test/synth"} {
+			if !slices.Contains(fArgs, want) {
+				t.Fatalf("fix followup_args missing %q: %v", want, fArgs)
+			}
+		}
+		if slices.Contains(fArgs, "--sudo") || slices.Contains(fArgs, "dropme") {
+			t.Fatalf("fix followup_args must strip --sudo: %v", fArgs)
+		}
+
+		wtMap, _ := data["worktree"].(map[string]any)
+		wtPath, _ := wtMap["worktree_path"].(string)
+		slug, _ := wtMap["slug"].(string)
+		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 42 }\n")
+		runGitDel(t, wtPath, "add", ".")
+		runGitDel(t, wtPath, "commit", "-m", "fix: #42 widget")
+
+		// Remove binding cache to confirm replay restores partial + required test!
+		_ = os.Remove(filepath.Join(repo, ".git", "mdf", "deliveries", slug+".json"))
+		code, out, errS = runInProcCLI(reg, wtPath, fArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+		if !strings.Contains(errS, "a:TestWidget") {
+			t.Fatalf("expected missing required test a:TestWidget in error, got %q", errS)
+		}
+	})
+
+	t.Run("direct disclosure and parser-position sudo stripping", func(t *testing.T) {
+		cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		client := newInMemForgeClient(nil)
+		reg := buildHookTestRegistry(client)
+
+		runGitDel(t, repo, "checkout", "-b", "feat/sudo-pos")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 10 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: a10")
+		passVerifyAndCRInProc(t, reg, repo)
+
+		// Literal "--sudo" inside --body must NOT be stripped; real --sudo must be stripped.
+		code, out, errS := runInProcCLI(reg, repo, "pr", "--dry-run", "--body", "--sudo", "--sudo", "drop-real")
+		if code != 0 || errS != "" {
+			t.Fatalf("pr failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		env, data := decodeHintEnvelope(t, out)
+		if env.DispatchHint == nil || !strings.Contains(env.DispatchHint.DisclosureRule, "incorporate them into the candidate") {
+			t.Fatalf("missing candidate-update disclosure rule in hint: %+v", env.DispatchHint)
+		}
+		wantArgs := []string{"pr", "--dry-run", "--body", "--sudo", "--pre-finish-handled"}
+		if got := jsonStrSlice(data["followup_args"]); !slices.Equal(got, wantArgs) {
+			t.Fatalf("followup_args = %v, want %v", got, wantArgs)
+		}
+
+		// Literal "--pre-finish-handled" as --body value must still append real --pre-finish-handled flag.
+		code, out, errS = runInProcCLI(reg, repo, "pr", "--dry-run", "--body", "--pre-finish-handled")
+		if code != 0 || errS != "" {
+			t.Fatalf("pr literal flag value failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dataLit := decodeHintEnvelope(t, out)
+		wantLit := []string{"pr", "--dry-run", "--body", "--pre-finish-handled", "--pre-finish-handled"}
+		if got := jsonStrSlice(dataLit["followup_args"]); !slices.Equal(got, wantLit) {
+			t.Fatalf("followup_args = %v, want %v", got, wantLit)
+		}
+
+		// Rule edits committed into new H -> direct command blocks on missing verify -> re-verify & replay succeeds!
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 11 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: pre_finish edit")
+		snap := testutil.SnapshotDir(t, repo)
+		code, out, errS = runInProcCLI(reg, repo, wantArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, repo, snap)
+
+		passVerifyAndCRInProc(t, reg, repo)
+		code, out, errS = runInProcCLI(reg, repo, wantArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery pr failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "dry_run" {
+			t.Fatalf("expected dry_run after committing and re-verifying rule edit, got %s", out)
 		}
 	})
 }

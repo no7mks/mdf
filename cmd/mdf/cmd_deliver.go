@@ -46,9 +46,10 @@ type deliverCLIArgs struct {
 	yolo             bool
 	preFinishHandled bool
 	sudo             string
-	hypothesis string
-	repoSlug   string
-	repoRef    forge.RepoRef
+	sudoSpan         argSpan
+	hypothesis       string
+	repoSlug         string
+	repoRef          forge.RepoRef
 }
 
 func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
@@ -108,6 +109,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 			}
 			out.preFinishHandled = true
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
@@ -116,6 +118,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--hypothesis":
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
@@ -140,17 +143,19 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 }
 
 type deliverOutput struct {
-	Status        string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
-	StepsExecuted []string          `json:"steps_executed,omitempty"`
-	SkippedStage  route.Stage       `json:"skipped_stage,omitempty"`
-	Skip          *route.SkipRecord `json:"skip,omitempty"`
-	Verify        *verify.Report    `json:"verify,omitempty"`
-	Merge         *pr.MergeResult   `json:"merge,omitempty"`
-	Submit          *pr.SubmitResult  `json:"submit,omitempty"`
-	Landing         *pr.LandingState  `json:"landing,omitempty"`
-	FollowupArgs    []string          `json:"followup_args,omitempty"`
-	FollowupCommand string            `json:"followup_command,omitempty"`
-	Route           route.Plan        `json:"route"`
+	Status              string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
+	StepsExecuted       []string          `json:"steps_executed,omitempty"`
+	SkippedStage        route.Stage       `json:"skipped_stage,omitempty"`
+	Skip                *route.SkipRecord `json:"skip,omitempty"`
+	Verify              *verify.Report    `json:"verify,omitempty"`
+	Merge               *pr.MergeResult   `json:"merge,omitempty"`
+	Submit              *pr.SubmitResult  `json:"submit,omitempty"`
+	Landing             *pr.LandingState  `json:"landing,omitempty"`
+	FollowupArgs        []string          `json:"followup_args,omitempty"`
+	FollowupCommand     string            `json:"followup_command,omitempty"`
+	ConfirmationArgs    []string          `json:"confirmation_args,omitempty"`
+	ConfirmationCommand string            `json:"confirmation_command,omitempty"`
+	Route               route.Plan        `json:"route"`
 }
 
 func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) error {
@@ -294,7 +299,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 	}
 
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
-		attachDeliverPreFinishFollowup(cmdName, parsed, status, &plan, &out)
+		if !plan.StoppedUntil && plan.NextStage == route.StagePreFinish && (status == "advanced" || status == "skipped") {
+			status = "awaiting_agent"
+		}
+		attachDeliverPreFinishFollowup(cmdName, args, parsed, status, &plan, &out)
 		out.Status = status
 		out.StepsExecuted = stepsExecuted
 		out.Verify = lastVerify
@@ -751,6 +759,7 @@ type deliverLandingInput struct {
 	TargetRef            string
 	LocalHeadOID         string
 	InitialBase          string
+	PRNumber             int
 	IsShallow            bool
 	Probe                gitprobe.ProbeResult
 	Projection           scope.Projection
@@ -803,6 +812,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		TargetRef:    in.TargetRef,
 		LocalHeadOID: in.LocalHeadOID,
 		InitialBase:  in.InitialBase,
+		PRNumber:     in.PRNumber,
 		IsShallow:    in.IsShallow,
 		SkipFetch:    true,
 		Client:       nil,
@@ -833,6 +843,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			TargetRef:    in.TargetRef,
 			LocalHeadOID: in.LocalHeadOID,
 			InitialBase:  in.InitialBase,
+			PRNumber:     in.PRNumber,
 			IsShallow:    in.IsShallow,
 			SkipFetch:    false,
 			Client:       client,
@@ -872,8 +883,8 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 
 	signaled := false
 	if client != nil {
-		if pull, err := client.ResolvePR(ctx, in.Branch, 0); err == nil {
-			if pull.SameRepo && pull.BaseRef == in.TargetRef && pull.HeadRef == in.Branch && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
+		if pull, err := client.ResolvePR(ctx, in.Branch, in.PRNumber); err == nil {
+			if pull.SameRepo && pull.BaseRef == in.TargetRef && (in.Branch == "" || pull.HeadRef == in.Branch) && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
 				signaled = true
 			}
 		}

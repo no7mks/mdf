@@ -45,16 +45,17 @@ func newPublishCommand(deps publishDeps) Command {
 }
 
 type publishCLIArgs struct {
-	version       string
-	target        string
-	repoSlug      string
-	repoRef       forge.RepoRef
-	noWatch       bool
-	requireChecks bool
-	allowSkipped  bool
-	timeout       time.Duration
-	interval      time.Duration
+	version          string
+	target           string
+	repoSlug         string
+	repoRef          forge.RepoRef
+	noWatch          bool
+	requireChecks    bool
+	allowSkipped     bool
+	timeout          time.Duration
+	interval         time.Duration
 	sudo             string
+	sudoSpan         argSpan
 	dryRun           bool
 	preFinishHandled bool
 }
@@ -66,8 +67,8 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		pos  []string
 	)
 	boolFlags := map[string]*bool{
-		"--no-watch":       &out.noWatch,
-		"--require-checks": &out.requireChecks,
+		"--no-watch":         &out.noWatch,
+		"--require-checks":   &out.requireChecks,
 		"--allow-skipped":    &out.allowSkipped,
 		"--dry-run":          &out.dryRun,
 		preFinishHandledFlag: &out.preFinishHandled,
@@ -103,6 +104,7 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		}
 		switch name {
 		case "--target", "--repo", "--timeout", "--interval", "--sudo":
+			start := i
 			seen[name] = true
 			val, err := extractFlagValue(args, raw, name, &i)
 			if err != nil {
@@ -133,6 +135,7 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 					return out, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 				}
 				out.sudo = strings.TrimSpace(val)
+				out.sudoSpan = argSpan{set: true, start: start, end: i + 1}
 			}
 		default:
 			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for publish", raw))
@@ -289,7 +292,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	// Already published on exact commit R -> fall through to release.Publish for idempotent already_published check!
 	alreadyLockedAtHead := plan.Release != nil && plan.Release.PublishedCommit != "" && plan.Release.PublishedCommit == probeRes.HeadOID
 	if !alreadyLockedAtHead && plan.NextStage == route.StagePreFinish {
-		return writePublishPreFinishOutput(ctx.Stdout, parsed, bareVer, probeRes, eff.TargetRef, plan)
+		return writePublishPreFinishOutput(ctx.Stdout, args, parsed, bareVer, probeRes, eff.TargetRef, plan)
 	}
 	if !alreadyLockedAtHead && plan.NextStage != route.StagePublish {
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate %s blocked at stage %q (%s) before publish", probeRes.HeadOID, plan.NextStage, plan.BlockReason))

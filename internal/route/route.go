@@ -852,7 +852,7 @@ func evalPreFinishGate(
 	if rulePath == "" {
 		return nil, nil, nil
 	}
-	hasBusiness := !cand.CodeReview.EmptyScope || !cand.Verify.EmptyScope
+	hasBusiness := !cand.CodeReview.EmptyScope
 	if !hasBusiness {
 		return &DomainGate{Status: GateEmpty, Candidate: candName}, nil, nil
 	}
@@ -869,7 +869,7 @@ func evalPreFinishGate(
 		Rules:          []string{rulePath},
 		WorktreePath:   wtPath,
 		ReadOnly:       false,
-		DisclosureRule: "Read and follow the pre_finish rule in the host agent at worktree_path; Core does not read private files or execute rules; on failure keep the workspace for retry; after handling, resume with the CLI-provided --pre-finish-handled flag for this delivery only.",
+		DisclosureRule: "Read and follow the pre_finish rule in the host agent at worktree_path; Core does not read private files or execute rules; on failure keep the workspace for retry. If the rule makes intended delivery changes, incorporate them into the candidate (re-run affected checks and commit) before replaying direct pr/merge/publish. After handling, resume with the CLI-provided --pre-finish-handled flag for this delivery only.",
 	}
 	return &DomainGate{Status: GatePending, Candidate: candName, Reason: "pre_finish_required"}, hint, warnings
 }

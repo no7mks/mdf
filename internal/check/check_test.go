@@ -2022,10 +2022,10 @@ func TestCheckHooksRulesMissingDeletedAndRecovery(t *testing.T) {
 
 	// ModeFull rejects directory path in hooks.post_start.
 	dirBlobs := map[string]string{
-		"pkg/a/a.go":                     "package a\n",
-		"docs/system/a.md":               "# A\n",
-		".mdf/hooks/post-start.md/sub":   "x\n",
-		".mdf/hooks/pre-finish.md":       "# Pre Finish\n",
+		"pkg/a/a.go":                   "package a\n",
+		"docs/system/a.md":             "# A\n",
+		".mdf/hooks/post-start.md/sub": "x\n",
+		".mdf/hooks/pre-finish.md":     "# Pre Finish\n",
 	}
 	dirRep, dirErr := check.Run(check.Input{
 		Mode:       check.ModeFull,
