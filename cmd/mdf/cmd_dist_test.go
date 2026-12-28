@@ -813,10 +813,18 @@ func TestGitPlanResolveAndFollowupNoDriftCLIE2E(t *testing.T) {
 		t.Fatalf("apply drifted from confirmed %s to %s:\ncfg:\n%s\nboot:\n%s", sha1, sha2, cfgText, bootText)
 	}
 
-	// 6) Source-pinned repo running upgrade --plan AND init --plan [--force] with BOTH ambient MDF_SOURCE_REPO + MDF_RELEASE_BASE_URL
-	//    inherits source track, ignores unrelated MDF_RELEASE_BASE_URL, and resolves SHA_2.
+	// 6) Source-pinned repo: reject explicit CLI --release-base-url + 40-hex SHA first (#103), then recover in the same repo.
+	//    Running upgrade --plan AND init --plan [--force] with BOTH ambient MDF_SOURCE_REPO + MDF_RELEASE_BASE_URL
+	//    inherits source track, ignores unrelated MDF_RELEASE_BASE_URL, and resolves exact target SHA and digest.
 	ambSrcEnv := []string{"MDF_CACHE_HOME=" + cacheRoot, "MDF_SOURCE_REPO=" + srcRepo, "MDF_RELEASE_BASE_URL=" + url40}
 	snapPin1 := testutil.SnapshotDir(t, repo)
+
+	// Explicit CLI --release-base-url with 40-hex SHA still rejects with exit 2 ERR_INVALID_USAGE and zero writes.
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "init", "--plan", "--release-base-url", url40, "--version", sha1)
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, repo, snapPin1)
+
+	// Same-repo recovery & exact JSON target/digest assertions (so prior_version=sha1 cannot mask wrong data.version=sha2).
 	for _, cmdArgs := range [][]string{
 		{"upgrade", "--plan"},
 		{"init", "--plan"},
@@ -832,19 +840,27 @@ func TestGitPlanResolveAndFollowupNoDriftCLIE2E(t *testing.T) {
 		if len(cmdArgs) >= 4 && cmdArgs[2] == "--version" {
 			wantSHA = sha1
 		}
-		if !strings.Contains(stdout, wantSHA) || !strings.Contains(stdout, `"track": "source"`) {
-			t.Fatalf("%v expected track=source version=%s, got:\n%s", cmdArgs, wantSHA, stdout)
+		got := struct {
+			Data struct {
+				Track                    string   `json:"track"`
+				Version                  string   `json:"version"`
+				CandidateChecksumsSHA256 string   `json:"candidate_checksums_sha256"`
+				FollowupArgs             []string `json:"followup_args"`
+				FollowupCommand          string   `json:"followup_command"`
+			} `json:"data"`
+		}{}
+		if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+			t.Fatalf("%v unmarshal stdout: %v\n%s", cmdArgs, err, stdout)
+		}
+		if got.Data.Track != "source" || got.Data.Version != wantSHA || got.Data.CandidateChecksumsSHA256 != "source:"+wantSHA {
+			t.Fatalf("%v got track=%q version=%q candidate=%q, want track=source version=%s candidate=source:%s\n%s",
+				cmdArgs, got.Data.Track, got.Data.Version, got.Data.CandidateChecksumsSHA256, wantSHA, wantSHA, stdout)
 		}
 		if strings.Contains(stdout, "--release-base-url") {
 			t.Fatalf("%v leaked ambient --release-base-url into source plan:\n%s", cmdArgs, stdout)
 		}
 		testutil.AssertRepoUnchanged(t, repo, snapPin1)
 	}
-
-	// Explicit CLI --release-base-url with 40-hex SHA still rejects with exit 2 ERR_INVALID_USAGE.
-	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "init", "--plan", "--release-base-url", url40, "--version", sha1)
-	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
-	testutil.AssertRepoUnchanged(t, repo, snapPin1)
 
 	// 7) Release-pinned repo with ambient MDF_SOURCE_REPO + MDF_RELEASE_BASE_URL stays on release track (never hijacks to source).
 	relRepo := testutil.InitTempGitRepo(t)
