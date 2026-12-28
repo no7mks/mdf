@@ -448,25 +448,31 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if plan.Release == nil {
 				return errcode.New(errcode.ErrDeliveryBlocked, "missing release metadata for StagePublish")
 			}
-			cClient, hasForge, cErr := resolveCommitChecksClient(publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+			pubDeps := publishDeps{Runner: execRunner, Git: gitRunner, Clock: clock}
+			if cc, ok := deps.Client.(forge.CommitChecksClient); ok && cc != nil {
+				pubDeps.CommitsClient = cc
+			}
+			cClient, hasForge, forgeProvider, cErr := resolveCommitChecksClient(pubDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 			if cErr != nil {
 				return cErr
 			}
 			watchFn := buildCommitWatchFn(cClient, clock, 0, 0, false, false)
 			if _, pErr := release.Publish(bg, release.PublishOptions{
-				RepoRoot:     repo.Root,
-				CommonDir:    repo.CommonDir,
-				Branch:       probeRes.Branch,
-				TargetRef:    activeEff.TargetRef,
-				Slug:         slug,
-				Version:      plan.Release.Version,
-				TargetCommit: probeRes.HeadOID,
-				MergeMode:    activeEff.Repo.MergeMode,
-				Remote:       "origin",
-				HasForge:     hasForge,
-				PersistMeta:  true,
-				Runner:       gitRunner,
-				WatchChecks:  watchFn,
+				RepoRoot:      repo.Root,
+				CommonDir:     repo.CommonDir,
+				Branch:        probeRes.Branch,
+				TargetRef:     activeEff.TargetRef,
+				Slug:          slug,
+				Version:       plan.Release.Version,
+				TargetCommit:  probeRes.HeadOID,
+				MergeMode:     activeEff.Repo.MergeMode,
+				Remote:        "origin",
+				HasForge:      hasForge,
+				RepoSlug:      parsed.repoSlug,
+				ForgeProvider: forgeProvider,
+				PersistMeta:   true,
+				Runner:        gitRunner,
+				WatchChecks:   watchFn,
 			}); pErr != nil {
 				return pErr
 			}

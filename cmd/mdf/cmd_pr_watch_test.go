@@ -1884,3 +1884,141 @@ func TestPRWatchStaleHeadRegressionMatrix(t *testing.T) {
 		testutil.AssertRepoUnchanged(t, work, before)
 	})
 }
+
+type glabFuncExecRunner func(name string, args ...string) (forge.ExecResult, error)
+
+func (f glabFuncExecRunner) Run(_ context.Context, _ string, _ []string, _ []byte, name string, args ...string) (forge.ExecResult, error) {
+	return f(name, args...)
+}
+
+func TestCLIPRWatchGitLabPipelines(t *testing.T) {
+	t.Parallel()
+	const (
+		headSHA   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		mergedSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		pipeURL   = "https://gitlab.com/org/app/-/pipelines/42"
+	)
+
+	glResp := func(status int, body string) (forge.ExecResult, error) {
+		return forge.ExecResult{
+			ExitCode: 0,
+			Stdout:   []byte(fmt.Sprintf("HTTP/1.1 %d Status\r\nX-Next-Page: \r\n\r\n%s", status, body)),
+		}, nil
+	}
+
+	runWatch := func(runner forge.ExecRunner, clk *cliFakeClock, extra ...string) (int, pr.WatchResult, string) {
+		reg := NewRegistry()
+		reg.Register(newPRCommand(prWatchDeps{Runner: runner, Git: gitprobe.ExecGitRunner{}, Clock: clk}))
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"pr", "watch", "--repo", "gitlab.com/org/app", "--pr", "12"}, extra...)
+		code := executeWithRegistryAt(reg, t.TempDir(), args, &stdout, &stderr)
+		if code != 0 {
+			if stdout.Len() != 0 {
+				t.Fatalf("error path must keep stdout empty, got %q", stdout.String())
+			}
+			return code, pr.WatchResult{}, stderr.String()
+		}
+		var env struct {
+			Data pr.WatchResult `json:"data"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal watch result: %v\nraw:\n%s", err, stdout.String())
+		}
+		return code, env.Data, stderr.String()
+	}
+
+	// 1) head_pipeline failed + empty statuses without --require-checks -> ci_failed.
+	t.Run("head_pipeline_failed_empty_statuses", func(t *testing.T) {
+		t.Parallel()
+		runner := glabFuncExecRunner(func(name string, args ...string) (forge.ExecResult, error) {
+			if name != "glab" {
+				t.Fatalf("expected glab, got %q", name)
+			}
+			ep := args[len(args)-1]
+			switch {
+			case ep == "projects/org%2Fapp/merge_requests/12":
+				return glResp(200, fmt.Sprintf(`{"iid":12,"state":"opened","source_branch":"feat/gl","target_branch":"v4","sha":%q,"source_project_id":1,"target_project_id":1,"head_pipeline":{"id":42,"project_id":1,"sha":%q,"ref":"feat/gl","status":"failed","source":"push","web_url":%q}}`, headSHA, headSHA, pipeURL))
+			default:
+				return glResp(200, `[]`)
+			}
+		})
+		code, res, errS := runWatch(runner, &cliFakeClock{now: time.Now()})
+		if code != 0 || errS != "" || res.Status != pr.StatusCIFailed || len(res.Failures) != 1 ||
+			res.Failures[0].Kind != "pipeline" || res.Failures[0].Event != "push" || res.Failures[0].HeadSHA != headSHA || res.Failures[0].URL != pipeURL {
+			t.Fatalf("got code=%d err=%q res=%+v", code, errS, res)
+		}
+		if len(res.KnownRuns) != 0 {
+			t.Fatalf("KnownRuns must not contain pipeline :0 entries, got %v", res.KnownRuns)
+		}
+	})
+
+	// 2) merged-results pipeline (D != H) failed + H status success -> ci_failed (with and without --require-checks).
+	for _, req := range []bool{false, true} {
+		t.Run(fmt.Sprintf("merged_results_failed_req=%v", req), func(t *testing.T) {
+			t.Parallel()
+			runner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+				ep := args[len(args)-1]
+				switch {
+				case ep == "projects/org%2Fapp/merge_requests/12":
+					return glResp(200, fmt.Sprintf(`{"iid":12,"state":"opened","source_branch":"feat/gl","target_branch":"v4","sha":%q,"source_project_id":1,"target_project_id":1,"head_pipeline":{"id":42,"project_id":1,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"failed","source":"merge_request_event","web_url":%q}}`, headSHA, mergedSHA, pipeURL))
+				case strings.Contains(ep, "/statuses"):
+					return glResp(200, fmt.Sprintf(`[{"id":1,"name":"unit","status":"success","sha":%q}]`, headSHA))
+				default:
+					return glResp(200, `[]`)
+				}
+			})
+			var extra []string
+			if req {
+				extra = []string{"--require-checks"}
+			}
+			code, res, errS := runWatch(runner, &cliFakeClock{now: time.Now()}, extra...)
+			if code != 0 || errS != "" || res.Status != pr.StatusCIFailed || len(res.Failures) != 1 || res.Failures[0].HeadSHA != mergedSHA {
+				t.Fatalf("got code=%d err=%q res=%+v", code, errS, res)
+			}
+		})
+	}
+
+	// 3) waiting_for_callback -> canceling -> success via FakeClock (zero real sleep).
+	t.Run("pending_to_success_recovery", func(t *testing.T) {
+		t.Parallel()
+		poll := 0
+		states := []string{"waiting_for_callback", "canceling", "success"}
+		runner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+			ep := args[len(args)-1]
+			if ep == "projects/org%2Fapp/merge_requests/12" {
+				idx := poll
+				if idx >= len(states) {
+					idx = len(states) - 1
+				}
+				st := states[idx]
+				poll++
+				return glResp(200, fmt.Sprintf(`{"iid":12,"state":"opened","source_branch":"feat/gl","target_branch":"v4","sha":%q,"source_project_id":1,"target_project_id":1,"head_pipeline":{"id":42,"project_id":1,"sha":%q,"ref":"feat/gl","status":%q,"source":"push"}}`, headSHA, headSHA, st))
+			}
+			return glResp(200, `[]`)
+		})
+		code, res, errS := runWatch(runner, &cliFakeClock{now: time.Now()}, "--interval", "1s", "--timeout", "1m")
+		if code != 0 || errS != "" || res.Status != pr.StatusChecksPassed || res.Polls != 3 {
+			t.Fatalf("got code=%d err=%q res=%+v", code, errS, res)
+		}
+	})
+
+	// 4) True empty set: default passes immediately; explicit --require-checks waits until timeout.
+	t.Run("true_empty_set", func(t *testing.T) {
+		t.Parallel()
+		runner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+			ep := args[len(args)-1]
+			if ep == "projects/org%2Fapp/merge_requests/12" {
+				return glResp(200, fmt.Sprintf(`{"iid":12,"state":"opened","source_branch":"feat/gl","target_branch":"v4","sha":%q,"source_project_id":1,"target_project_id":1,"head_pipeline":null}`, headSHA))
+			}
+			return glResp(200, `[]`)
+		})
+		code, res, errS := runWatch(runner, &cliFakeClock{now: time.Now()})
+		if code != 0 || errS != "" || res.Status != pr.StatusChecksPassed || res.Polls != 1 || len(res.Checks) != 0 {
+			t.Fatalf("default empty set got code=%d err=%q res=%+v", code, errS, res)
+		}
+		code2, res2, errS2 := runWatch(runner, &cliFakeClock{now: time.Now()}, "--require-checks", "--interval", "10s", "--timeout", "20s")
+		if code2 != 0 || errS2 != "" || res2.Status != pr.StatusTimeout || res2.Polls < 2 {
+			t.Fatalf("--require-checks empty set got code=%d err=%q res=%+v", code2, errS2, res2)
+		}
+	})
+}

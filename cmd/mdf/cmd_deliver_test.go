@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -1559,4 +1560,125 @@ exit 7
 			}
 		}
 	})
+}
+
+func TestDeliverGitLabPublishEmptyFailRetry(t *testing.T) {
+	t.Parallel()
+
+	glResp := func(status int, body string) (forge.ExecResult, error) {
+		return forge.ExecResult{
+			ExitCode: 0,
+			Stdout:   []byte(fmt.Sprintf("HTTP/1.1 %d Status\r\nX-Next-Page: \r\n\r\n%s", status, body)),
+		}, nil
+	}
+
+	_, repo, bare := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh -c 'true'\"\n    docs: none\n")
+	writeFileDel(t, repo, ".gitlab-ci.yml", "stages: [test]\n")
+	writeFileDel(t, repo, "pkg/app/a.go", "package app\n")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.0] - 2026-12-28\n\n### Added\n\n- Initial GitLab release\n")
+	runGitDel(t, repo, "add", "-A")
+	runGitDel(t, repo, "commit", "-m", "feat: gitlab base")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	runGitDel(t, repo, "checkout", "-b", "release/v1.0.0")
+	writeFileDel(t, repo, "changes/1.0.0/note.md", "---\ncategory: Added\n---\n\n- Release\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore(release): v1.0.0")
+	rSHA := runGitDel(t, repo, "rev-parse", "HEAD")
+
+	// Pre-verify R so `deliver --yolo` reaches StagePublish directly.
+	code, out, errS := runInProc(repo, "verify", "--full", "--candidate", "head")
+	if code != 0 || errS != "" {
+		t.Fatalf("verify --full failed: code=%d out=%q err=%q", code, out, errS)
+	}
+
+	runDeliverWithRunner := func(runner forge.ExecRunner) (deliverEnvelope, error) {
+		deps := prWatchDeps{
+			Runner: runner,
+			Git:    gitprobe.ExecGitRunner{},
+			Clock:  &cliFakeClock{now: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)},
+		}
+		reg := NewRegistry()
+		cmd := newDeliverCommand(deps)
+		reg.Register(cmd)
+		var outBuf, errBuf bytes.Buffer
+		err := cmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: repo, Registry: reg}, []string{"--yolo", "--once", "--repo", "gitlab.com/org/repo"})
+		if err != nil {
+			if outBuf.Len() != 0 {
+				t.Fatalf("error path must keep stdout empty, got %q (err=%v)", outBuf.String(), err)
+			}
+			return deliverEnvelope{}, err
+		}
+		var env deliverEnvelope
+		if uErr := json.Unmarshal(outBuf.Bytes(), &env); uErr != nil {
+			t.Fatalf("unmarshal deliver output: %v\nraw:\n%s", uErr, outBuf.String())
+		}
+		return env, nil
+	}
+
+	assertNoTags := func(stage string) {
+		t.Helper()
+		if localTags := runGitDel(t, repo, "tag", "-l"); localTags != "" {
+			t.Fatalf("%s: expected zero local tags, got %q", stage, localTags)
+		}
+		if remoteTags := runGitDel(t, repo, "ls-remote", "--tags", "origin"); remoteTags != "" {
+			t.Fatalf("%s: expected zero remote tags, got %q", stage, remoteTags)
+		}
+	}
+
+	// 1) First poll empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
+	poll := 0
+	seqRunner := glabFuncExecRunner(func(name string, args ...string) (forge.ExecResult, error) {
+		if name != "glab" {
+			t.Fatalf("expected glab, got %q", name)
+		}
+		ep := args[len(args)-1]
+		if strings.Contains(ep, "/pipelines?") {
+			poll++
+			switch poll {
+			case 1:
+				return glResp(200, `[]`)
+			case 2:
+				return glResp(200, fmt.Sprintf(`[{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, rSHA))
+			default:
+				return glResp(200, fmt.Sprintf(`[{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, rSHA))
+			}
+		}
+		return glResp(200, `[]`)
+	})
+	_, err := runDeliverWithRunner(seqRunner)
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if poll != 3 {
+		t.Fatalf("expected 3 polls (empty -> running -> failed), got %d", poll)
+	}
+	assertNoTags("deliver-empty-running-failed")
+
+	// 2) Paired recovery on exact commit R: [#300 failed, #301 success] + stale pipeline_id:300 status -> published & pushed tag v1.0.0.
+	retryRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+		ep := args[len(args)-1]
+		if strings.Contains(ep, "/pipelines?") {
+			return glResp(200, fmt.Sprintf(`[
+				{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
+				{"id":301,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
+			]`, rSHA, rSHA))
+		}
+		if strings.Contains(ep, "/statuses") {
+			return glResp(200, fmt.Sprintf(`[
+				{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":300},
+				{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":301}
+			]`, rSHA, rSHA))
+		}
+		return glResp(200, `[]`)
+	})
+	env, err := runDeliverWithRunner(retryRunner)
+	if err != nil || env.Data.Status != "advanced" || len(env.Data.StepsExecuted) != 1 || env.Data.StepsExecuted[0] != "publish" {
+		t.Fatalf("deliver gitlab publish recovery failed: env=%+v err=%v", env, err)
+	}
+	if gotCommit := runGitDel(t, repo, "rev-list", "-n", "1", "v1.0.0"); gotCommit != rSHA {
+		t.Fatalf("local tag v1.0.0 points to %s, want %s", gotCommit, rSHA)
+	}
+	if remOut := runGitDel(t, repo, "ls-remote", "--tags", "origin", "refs/tags/v1.0.0^{}"); !strings.HasPrefix(remOut, rSHA+"\t") {
+		t.Fatalf("remote tag v1.0.0^{} = %q, want %s", remOut, rSHA)
+	}
 }

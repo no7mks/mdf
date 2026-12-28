@@ -535,8 +535,9 @@ type PublishOptions struct {
 	Remote        string // default "origin"
 	TagMessage    string // optional; defaults to DefaultTagMessage(version)
 	RequireChecks bool
-	HasForge      bool   // true when GitHub remote or explicit --repo is configured
+	HasForge      bool   // true when GitHub/GitLab remote or explicit --repo is configured
 	RepoSlug      string // explicit --repo if set
+	ForgeProvider string // "github" (default when empty) or "gitlab"
 	DryRun        bool
 	PersistMeta   bool // true for trunk release branches
 	Runner        gitprobe.GitRunner
@@ -601,18 +602,48 @@ func ValidateTargetCommitArtifacts(r gitprobe.GitRunner, repoDir, targetCommit, 
 
 // CommitHasWorkflows reports whether commitSHA's tree contains any .github/workflows/*.yml or *.yaml file.
 func CommitHasWorkflows(r gitprobe.GitRunner, repoDir, commitSHA string) bool {
+	return CommitHasWorkflowsForProvider(r, repoDir, commitSHA, "github")
+}
+
+// CommitHasWorkflowsForProvider reports whether commitSHA's tree contains the CI workflow file
+// recognized by provider ("gitlab" checks root blob .gitlab-ci.yml; "github" or "" checks .github/workflows/*.y(a)ml).
+func CommitHasWorkflowsForProvider(r gitprobe.GitRunner, repoDir, commitSHA, provider string) bool {
 	r = defaultGitRunner(r)
-	res, err := r.Run(repoDir, nil, "--no-optional-locks", "ls-tree", "-r", "--name-only", "-z", commitSHA, "--", ".github/workflows")
-	if err != nil || res.ExitCode != 0 {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "gitlab":
+		res, err := r.Run(repoDir, nil, "--no-optional-locks", "ls-tree", "-z", commitSHA, "--", ".gitlab-ci.yml")
+		if err != nil || res.ExitCode != 0 {
+			return false
+		}
+		for _, entry := range bytes.Split(res.Stdout, []byte{0}) {
+			if len(entry) == 0 {
+				continue
+			}
+			meta, path, ok := bytes.Cut(entry, []byte{'\t'})
+			if !ok || string(path) != ".gitlab-ci.yml" {
+				continue
+			}
+			fields := bytes.Fields(meta)
+			if len(fields) >= 2 && string(fields[1]) == "blob" {
+				return true
+			}
+		}
+		return false
+	case "", "github":
+		res, err := r.Run(repoDir, nil, "--no-optional-locks", "ls-tree", "-r", "--name-only", "-z", commitSHA, "--", ".github/workflows")
+		if err != nil || res.ExitCode != 0 {
+			return false
+		}
+		for _, raw := range bytes.Split(res.Stdout, []byte{0}) {
+			p := strings.ToLower(string(raw))
+			if strings.HasSuffix(p, ".yml") || strings.HasSuffix(p, ".yaml") {
+				return true
+			}
+		}
+		return false
+	default:
 		return false
 	}
-	for _, raw := range bytes.Split(res.Stdout, []byte{0}) {
-		p := strings.ToLower(string(raw))
-		if strings.HasSuffix(p, ".yml") || strings.HasSuffix(p, ".yaml") {
-			return true
-		}
-	}
-	return false
 }
 
 // Publish verifies release artifacts, inspects remote/local tags for idempotency or conflict,
@@ -762,13 +793,13 @@ func Publish(ctx context.Context, opts PublishOptions) (PublishResult, error) {
 	}
 
 	// Remote CI enforcement (zero silent downgrade!).
-	hasWorkflows := CommitHasWorkflows(r, opts.RepoRoot, opts.TargetCommit)
+	hasWorkflows := CommitHasWorkflowsForProvider(r, opts.RepoRoot, opts.TargetCommit, opts.ForgeProvider)
 	needCI := opts.RequireChecks || ((opts.HasForge || opts.RepoSlug != "") && hasWorkflows)
 	ciStatus := "skipped_no_workflows"
 	if needCI {
 		if opts.WatchChecks == nil {
 			if opts.RequireChecks || opts.RepoSlug != "" {
-				return PublishResult{}, errcode.New(errcode.ErrForgeUnavailable, "remote commit CI verification requires a configured GitHub remote or --repo")
+				return PublishResult{}, errcode.New(errcode.ErrForgeUnavailable, "remote commit CI verification requires a configured GitHub/GitLab remote or --repo")
 			}
 			ciStatus = "skipped_non_forge_remote"
 		} else {

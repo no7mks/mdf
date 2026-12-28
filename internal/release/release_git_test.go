@@ -556,6 +556,88 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 	if err != nil || locRes2.Status != "already_published" {
 		t.Fatalf("local idempotent publish = %+v err=%v", locRes2, err)
 	}
+
+	// 8) Provider-isolated workflow detection (#180):
+	//    - gitlab checks ONLY root blob .gitlab-ci.yml (ignores subdir, directory, .github/workflows/*).
+	//    - github (and empty default) checks ONLY .github/workflows/*.y(a)ml (ignores .gitlab-ci.yml).
+	glRepo, _ := initRelRepoWithBare(t)
+	writeRelFile(t, glRepo, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- GitLab release\n")
+	writeRelFile(t, glRepo, ".gitlab-ci.yml", "stages: [test]\n")
+	runGitRel(t, glRepo, "add", ".")
+	runGitRel(t, glRepo, "commit", "-m", "chore: add root .gitlab-ci.yml")
+	glCommit := runGitRel(t, glRepo, "rev-parse", "HEAD")
+
+	if !CommitHasWorkflowsForProvider(nil, glRepo, glCommit, "gitlab") {
+		t.Fatalf("expected gitlab provider to detect root .gitlab-ci.yml blob")
+	}
+	if CommitHasWorkflowsForProvider(nil, glRepo, glCommit, "github") || CommitHasWorkflows(nil, glRepo, glCommit) {
+		t.Fatalf("github provider must ignore .gitlab-ci.yml")
+	}
+
+	// GitHub-only repo with .gitlab-ci.yml skips CI (zero change to GitHub behavior).
+	ghOnlyRes, err := Publish(context.Background(), PublishOptions{
+		RepoRoot:      glRepo,
+		Branch:        "v4",
+		Version:       "2.0.0",
+		TargetCommit:  glCommit,
+		MergeMode:     "pr",
+		HasForge:      true,
+		ForgeProvider: "github",
+		WatchChecks: func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+			t.Fatalf("github provider must not invoke WatchChecks for .gitlab-ci.yml-only repo")
+			return CommitCIOutcome{}, nil
+		},
+	})
+	if err != nil || ghOnlyRes.CIStatus != "skipped_no_workflows" {
+		t.Fatalf("github-only publish with .gitlab-ci.yml = (%+v, %v)", ghOnlyRes, err)
+	}
+
+	// Subdirectory sub/.gitlab-ci.yml, directory .gitlab-ci.yml/, and .github/workflows/ci.yml must NOT trigger gitlab.
+	glNegRepo, _ := initRelRepoWithBare(t)
+	writeRelFile(t, glNegRepo, "sub/.gitlab-ci.yml", "stages: [test]\n")
+	writeRelFile(t, glNegRepo, ".gitlab-ci.yml/nested.yml", "stages: [test]\n")
+	writeRelFile(t, glNegRepo, ".github/workflows/ci.yml", "name: CI\n")
+	runGitRel(t, glNegRepo, "add", ".")
+	runGitRel(t, glNegRepo, "commit", "-m", "chore: non-root gitlab and github workflow")
+	glNegCommit := runGitRel(t, glNegRepo, "rev-parse", "HEAD")
+	if CommitHasWorkflowsForProvider(nil, glNegRepo, glNegCommit, "gitlab") {
+		t.Fatalf("gitlab provider must reject subdir, directory .gitlab-ci.yml/, and .github/workflows/*")
+	}
+	if !CommitHasWorkflowsForProvider(nil, glNegRepo, glNegCommit, "github") {
+		t.Fatalf("github provider must still detect .github/workflows/ci.yml")
+	}
+
+	// GitLab publish on root .gitlab-ci.yml requires CI even when RequireChecks=false.
+	glRepo2, _ := initRelRepoWithBare(t)
+	writeRelFile(t, glRepo2, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- GitLab release\n")
+	writeRelFile(t, glRepo2, ".gitlab-ci.yml", "stages: [test]\n")
+	runGitRel(t, glRepo2, "add", ".")
+	runGitRel(t, glRepo2, "commit", "-m", "chore: gitlab release")
+	glCommit2 := runGitRel(t, glRepo2, "rev-parse", "HEAD")
+	calledReqChecks := false
+	_, err = Publish(context.Background(), PublishOptions{
+		RepoRoot:      glRepo2,
+		Branch:        "v4",
+		Version:       "2.0.0",
+		TargetCommit:  glCommit2,
+		MergeMode:     "pr",
+		HasForge:      true,
+		ForgeProvider: "gitlab",
+		WatchChecks: func(_ context.Context, sha string, reqChecks bool) (CommitCIOutcome, error) {
+			calledReqChecks = reqChecks
+			if sha != glCommit2 {
+				t.Fatalf("WatchChecks sha=%s, want %s", sha, glCommit2)
+			}
+			return CommitCIOutcome{Status: "ci_failed", Detail: "pipeline:push"}, nil
+		},
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if !calledReqChecks {
+		t.Fatalf("gitlab publish with root .gitlab-ci.yml must pass requireChecks=true")
+	}
+	if tags := runGitRel(t, glRepo2, "tag", "-l"); tags != "" {
+		t.Fatalf("no tags should be created on blocked gitlab publish, got %q", tags)
+	}
 }
 
 func TestSupportLineDivergenceDirtyTreeAndRemoteOnlyFailure(t *testing.T) {
