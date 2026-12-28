@@ -319,7 +319,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			return err
 		}
 		if plan.NextStage == route.StagePreFinish {
-			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
+			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, eff.Repo.MergeMode == "pr")
 		}
 		if err := gateHBlockError(plan, reqTests); err != nil {
 			return err
@@ -409,9 +409,10 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
+	didFresh := false
 	if plan.NextStage == route.StagePreFinish {
 		if eff.Repo.MergeMode == "pr" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			land, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+			land, freshTip, fetched, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:      repo.Root,
 				MergeMode:    "pr",
 				Remote:       "origin",
@@ -426,11 +427,39 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 				Exec:         execRunner,
 				GetPRClient:  func() (forge.PRClient, error) { return client, clientErr },
 			})
+			didFresh = fetched
 			if lErr == nil && land != nil && canShortCircuit(*land) {
 				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
 			}
+			if lErr == nil && didFresh {
+				if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip); cbErr != nil {
+					return cbErr
+				} else if changed {
+					probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+					if err != nil {
+						return err
+					}
+					plan, err = route.Evaluate(bg, route.Input{
+						Mode:             route.ModeGateH,
+						Repo:             repo,
+						EffectiveConfig:  eff,
+						Probe:            probeRes,
+						Projection:       proj,
+						DeliverySlug:     slug,
+						RequiredTests:    reqTests,
+						PreFinishHandled: parsed.preFinishHandled,
+						GitRunner:        gitRunner,
+						Loader:           loader,
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
-		return writeMergePreFinishOutput(ctx.Stdout, args, parsed, eff.Repo.MergeMode, probeRes, eff.TargetRef, plan)
+		if plan.NextStage == route.StagePreFinish {
+			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, eff.Repo.MergeMode == "pr" && !didFresh)
+		}
 	}
 	if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
 		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
@@ -482,7 +511,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			InitialBase:  meta.BaseOID,
 			PRNumber:     parsed.prNumber,
 			IsShallow:    repo.IsShallow,
-			SkipFetch:    false,
+			SkipFetch:    didFresh,
 			Client:       client,
 			Exec:         execRunner,
 		})

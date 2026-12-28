@@ -402,7 +402,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			return err
 		}
 		if plan.NextStage == route.StagePreFinish {
-			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
+			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, true)
 		}
 		if err := gateHBlockErrorForPR(plan, parsed.draft, reqTests); err != nil {
 			return err
@@ -490,9 +490,10 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
+	didFresh := false
 	if plan.NextStage == route.StagePreFinish {
 		if len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			land, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+			land, freshTip, fetched, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:      repo.Root,
 				MergeMode:    "pr",
 				Remote:       "origin",
@@ -506,11 +507,39 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 				Exec:         execRunner,
 				GetPRClient:  func() (forge.PRClient, error) { return client, clientErr },
 			})
+			didFresh = fetched
 			if lErr == nil && land != nil && canShortCircuit(*land) {
 				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
 			}
+			if lErr == nil && didFresh {
+				if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip); cbErr != nil {
+					return cbErr
+				} else if changed {
+					probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+					if err != nil {
+						return err
+					}
+					plan, err = route.Evaluate(bg, route.Input{
+						Mode:             route.ModeGateH,
+						Repo:             repo,
+						EffectiveConfig:  eff,
+						Probe:            probeRes,
+						Projection:       proj,
+						DeliverySlug:     slug,
+						RequiredTests:    reqTests,
+						PreFinishHandled: parsed.preFinishHandled,
+						GitRunner:        gitRunner,
+						Loader:           loader,
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
 		}
-		return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
+		if plan.NextStage == route.StagePreFinish {
+			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, !didFresh)
+		}
 	}
 	if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
@@ -563,7 +592,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		LocalHeadOID: probeRes.HeadOID,
 		InitialBase:  meta.BaseOID,
 		IsShallow:    repo.IsShallow,
-		SkipFetch:    false,
+		SkipFetch:    didFresh,
 		Client:       client,
 		Exec:         execRunner,
 	})
@@ -574,50 +603,52 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 	}
 
-	if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
-		return cbErr
-	} else if changed {
-		probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
-		if err != nil {
-			return err
-		}
-		plan, err = route.Evaluate(bg, route.Input{
-			Mode:             route.ModeGateH,
-			Repo:             repo,
-			EffectiveConfig:  eff,
-			Probe:            probeRes,
-			Projection:       proj,
-			DeliverySlug:     slug,
-			RequiredTests:    reqTests,
-			PreFinishHandled: parsed.preFinishHandled,
-			GitRunner:        gitRunner,
-			Loader:           loader,
-		})
-		if err != nil {
-			return err
-		}
-		if plan.NextStage == route.StagePreFinish {
-			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan)
-		}
-		if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
-			return blockErr
-		}
-		wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
-			Repo:             repo,
-			Eff:              eff,
-			Probe:            probeRes,
-			Slug:             slug,
-			RepoSlug:         parsed.repoSlug,
-			GitRunner:        gitRunner,
-			Client:           wiClient,
-			CLIPartial:       parsed.partial,
-			CLIRequireTests:  parsed.requireTests,
-			CandidateTitle:   parsed.title,
-			HasExplicitTitle: parsed.explicitTitle,
-			CandidateBody:    parsed.body,
-		})
-		if wiErr != nil {
-			return wiErr
+	if !didFresh {
+		if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
+			return cbErr
+		} else if changed {
+			probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+			if err != nil {
+				return err
+			}
+			plan, err = route.Evaluate(bg, route.Input{
+				Mode:             route.ModeGateH,
+				Repo:             repo,
+				EffectiveConfig:  eff,
+				Probe:            probeRes,
+				Projection:       proj,
+				DeliverySlug:     slug,
+				RequiredTests:    reqTests,
+				PreFinishHandled: parsed.preFinishHandled,
+				GitRunner:        gitRunner,
+				Loader:           loader,
+			})
+			if err != nil {
+				return err
+			}
+			if plan.NextStage == route.StagePreFinish {
+				return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, false)
+			}
+			if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
+				return blockErr
+			}
+			wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+				Repo:             repo,
+				Eff:              eff,
+				Probe:            probeRes,
+				Slug:             slug,
+				RepoSlug:         parsed.repoSlug,
+				GitRunner:        gitRunner,
+				Client:           wiClient,
+				CLIPartial:       parsed.partial,
+				CLIRequireTests:  parsed.requireTests,
+				CandidateTitle:   parsed.title,
+				HasExplicitTitle: parsed.explicitTitle,
+				CandidateBody:    parsed.body,
+			})
+			if wiErr != nil {
+				return wiErr
+			}
 		}
 	}
 

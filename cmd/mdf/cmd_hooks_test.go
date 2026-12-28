@@ -898,11 +898,23 @@ modules:
 		runGitDel(t, wtPath, "commit", "-m", "fix: #42 widget")
 
 		// Remove binding cache to confirm replay restores partial + required test!
-		_ = os.Remove(filepath.Join(repo, ".git", "mdf", "deliveries", slug+".json"))
+		bindingFile := filepath.Join(repo, ".git", "mdf", "deliveries", slug+".json")
+		_ = os.Remove(bindingFile)
 		code, out, errS = runInProcCLI(reg, wtPath, fArgs...)
 		testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
 		if !strings.Contains(errS, "a:TestWidget") {
 			t.Fatalf("expected missing required test a:TestWidget in error, got %q", errS)
+		}
+		// Explicitly assert restored delivery binding kept partial=true and required test.
+		rawBinding, rErr := os.ReadFile(bindingFile)
+		if rErr != nil {
+			t.Fatalf("expected restored binding file: %v", rErr)
+		}
+		if !strings.Contains(string(rawBinding), `"partial":true`) && !strings.Contains(string(rawBinding), `"partial": true`) {
+			t.Fatalf("expected restored binding partial=true, got %s", rawBinding)
+		}
+		if !strings.Contains(string(rawBinding), "TestWidget") {
+			t.Fatalf("expected restored binding required test TestWidget, got %s", rawBinding)
 		}
 	})
 
@@ -973,6 +985,141 @@ modules:
 		_, dataRec := decodeHintEnvelope(t, out)
 		if dataRec["status"] != "dry_run" {
 			t.Fatalf("expected dry_run after committing and re-verifying rule edit, got %s", out)
+		}
+	})
+
+	t.Run("partial merge-base refresh recomputes plan for direct pr and merge", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			cmdArgs []string
+			editDoc bool
+		}{
+			{name: "pr_docs_only_after_A", cmdArgs: []string{"pr", "--no-watch"}, editDoc: true},
+			{name: "merge_docs_only_after_A", cmdArgs: []string{"merge"}, editDoc: true},
+			{name: "pr_code_edit_after_A", cmdArgs: []string{"pr", "--no-watch"}, editDoc: false},
+			{name: "merge_code_edit_after_A", cmdArgs: []string{"merge"}, editDoc: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
+				cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs: none
+`, cntFile)
+				origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+				client := newInMemForgeClient(nil)
+				reg := buildHookTestRegistry(client)
+
+				// B -> A (business edit) -> H (either pure doc or another code edit).
+				runGitDel(t, repo, "checkout", "-b", "feat/refresh-base")
+				writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+				runGitDel(t, repo, "add", ".")
+				runGitDel(t, repo, "commit", "-m", "feat: A")
+				commitA := runGitDel(t, repo, "rev-parse", "HEAD")
+
+				if tc.editDoc {
+					writeFileDel(t, repo, "docs/note.md", "# Note after A\n")
+				} else {
+					writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+				}
+				runGitDel(t, repo, "add", ".")
+				runGitDel(t, repo, "commit", "-m", "feat: H")
+				runGitDel(t, repo, "push", "-u", "origin", "feat/refresh-base")
+
+				// Verify + CR pass against stale B.
+				passVerifyAndCRInProc(t, reg, repo)
+
+				// Another clone merges ONLY A into main (not H); local tracking ref stays stale at B.
+				other := filepath.Join(t.TempDir(), "clone")
+				runGitDel(t, filepath.Dir(other), "clone", origin, other)
+				runGitDel(t, other, "config", "--local", "user.name", "Other")
+				runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
+				runGitDel(t, other, "checkout", "main")
+				runGitDel(t, other, "fetch", "origin", "feat/refresh-base")
+				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
+				runGitDel(t, other, "push", "origin", "main")
+
+				code, out, errS := runInProcCLI(reg, repo, tc.cmdArgs...)
+				if tc.editDoc {
+					// After refreshing merge-base to A, net diff is only docs/note.md -> no pre_finish, no CR mismatch!
+					if tc.cmdArgs[0] == "pr" {
+						if code != 0 || errS != "" {
+							t.Fatalf("expected pr to proceed past empty pre_finish on docs-only net diff: code=%d out=%q err=%q", code, out, errS)
+						}
+						env, data := decodeHintEnvelope(t, out)
+						if data["status"] == "awaiting_agent" || (env.DispatchHint != nil && env.DispatchHint.Role == "pre_finish") {
+							t.Fatalf("docs-only net diff after base refresh must not dispatch pre_finish: %s", out)
+						}
+					} else {
+						// Direct merge in pr mode without an open PR fails at platform PR lookup, NOT at pre_finish!
+						if code == 0 {
+							t.Fatalf("expected merge without open PR to fail after passing empty pre_finish, got: %s", out)
+						}
+					}
+				} else {
+					// After refreshing merge-base to A, CR is stale (code_digest_mismatch) -> blocked BEFORE pre_finish!
+					testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+				}
+				cnt, _ := os.ReadFile(cntFile)
+				if strings.Count(string(cnt), "x") != 1 {
+					t.Fatalf("expected verify count == 1, got %q", string(cnt))
+				}
+			})
+		}
+
+		// Unrelated target advance still emits pre_finish AND reports fetch_skipped=false when fetch actually ran.
+		cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+		client := newInMemForgeClient(nil)
+		reg := buildHookTestRegistry(client)
+		runGitDel(t, repo, "checkout", "-b", "feat/unrelated-tip")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 99 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: 99")
+		passVerifyAndCRInProc(t, reg, repo)
+
+		other := filepath.Join(t.TempDir(), "clone-unrelated")
+		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, other, "config", "--local", "user.name", "Other")
+		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
+		runGitDel(t, other, "checkout", "main")
+		writeFileDel(t, other, "README.md", "# Unrelated\n")
+		runGitDel(t, other, "add", "README.md")
+		runGitDel(t, other, "commit", "-m", "unrelated")
+		runGitDel(t, other, "push", "origin", "main")
+
+		code, out, errS := runInProcCLI(reg, repo, "pr", "--no-watch")
+		if code != 0 || errS != "" {
+			t.Fatalf("pr unrelated tip failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		env, data := decodeHintEnvelope(t, out)
+		if data["status"] != "awaiting_agent" || env.DispatchHint == nil || env.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("expected pre_finish stop on unrelated target advance, got %s", out)
+		}
+		if fs, ok := data["fetch_skipped"].(bool); ok && fs {
+			t.Fatalf("expected fetch_skipped=false when fetch ran for unrelated tip advance, got %s", out)
 		}
 	})
 }

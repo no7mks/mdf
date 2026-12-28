@@ -124,14 +124,14 @@ func attachDeliverPreFinishFollowup(cmdName string, rawArgs []string, parsed del
 	}
 }
 
-func writePRPreFinishOutput(w io.Writer, rawArgs []string, parsed prSubmitArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
+func writePRPreFinishOutput(w io.Writer, rawArgs []string, parsed prSubmitArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan, fetchSkipped bool) error {
 	fArgs := rebuildArgsStrippingSpan("pr", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)
 	plan.DispatchHint = hint
 	return writeEnvelopeWithHint(w, "pr", prCommandOutput{
 		Status:          "awaiting_agent",
 		DryRun:          parsed.dryRun,
-		FetchSkipped:    true,
+		FetchSkipped:    fetchSkipped,
 		NextStage:       plan.NextStage,
 		Branch:          probeRes.Branch,
 		TargetRef:       targetRef,
@@ -142,14 +142,14 @@ func writePRPreFinishOutput(w io.Writer, rawArgs []string, parsed prSubmitArgs, 
 	}, hint, plan.Warnings)
 }
 
-func writeMergePreFinishOutput(w io.Writer, rawArgs []string, parsed mergeCLIArgs, mergeMode string, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan) error {
+func writeMergePreFinishOutput(w io.Writer, rawArgs []string, parsed mergeCLIArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan, fetchSkipped bool) error {
 	fArgs := rebuildArgsStrippingSpan("merge", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)
 	plan.DispatchHint = hint
 	return writeEnvelopeWithHint(w, "merge", mergeCommandOutput{
 		Status:          "awaiting_agent",
 		DryRun:          parsed.dryRun,
-		FetchSkipped:    mergeMode == "pr",
+		FetchSkipped:    fetchSkipped,
 		NextStage:       plan.NextStage,
 		Branch:          probeRes.Branch,
 		TargetRef:       targetRef,
