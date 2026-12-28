@@ -1958,4 +1958,31 @@ func TestWorkItemCLI_JotSanitizeAndPlatformHints_179(t *testing.T) {
 	if code != 0 || errS != "" || !strings.Contains(out, `"version": 2`) || !strings.Contains(out, `"recorded_count": 0`) {
 		t.Fatalf("v2 recovery inspect failed: code=%d out=%s err=%s", code, out, errS)
 	}
+	// Trailing newline alone on an already-staged v2 round must not block inspect/second vote/publish/finalize.
+	rfOneV2 := filepath.Join(t.TempDir(), "one-v2.json")
+	_ = os.WriteFile(rfOneV2, []byte(`{"reviewer":"one","verdict":"approve","summary":"v2 ok"}`), 0o644)
+	rfTwoV2 := filepath.Join(t.TempDir(), "two-v2.json")
+	_ = os.WriteFile(rfTwoV2, []byte(`{"reviewer":"two","verdict":"approve","summary":"v2 ok"}`), 0o644)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--record-review", rfOneV2, "--reviewers", "one,two", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"recorded_count": 1`) {
+		t.Fatalf("v2 first vote failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	it71.Body = it71.Body + "\n"
+	mc.issues["#71"] = it71
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--reviewers", "one,two", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"recorded_count": 1`) {
+		t.Fatalf("trailing newline blocked v2 inspect: code=%d out=%s err=%s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--record-review", rfTwoV2, "--reviewers", "one,two", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"recorded_count": 2`) {
+		t.Fatalf("trailing newline blocked v2 second vote: code=%d out=%s err=%s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--publish-round", "--reviewers", "one,two", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"ready_to_finalize": true`) {
+		t.Fatalf("trailing newline blocked v2 publish: code=%d out=%s err=%s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--finalize", "--owner-confirmed", "--reviewers", "one,two", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"[FINAL] explicit reviewers"`) {
+		t.Fatalf("trailing newline blocked v2 finalize: code=%d out=%s err=%s", code, out, errS)
+	}
 }

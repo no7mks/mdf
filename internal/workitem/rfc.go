@@ -301,7 +301,7 @@ func loadOrRebuildRFCStaging(
 	if err != nil {
 		return RFCStaging{}, false, false, err
 	}
-	if exists && st.Version == parsed.RFCVersion && st.BodySnapshot != item.Body {
+	if exists && st.Version == parsed.RFCVersion && strings.TrimSpace(st.BodySnapshot) != strings.TrimSpace(item.Body) {
 		return RFCStaging{}, true, false, errSameVersionBodyDrift(item.ID, st.Version)
 	}
 	if !exists || st.Version != parsed.RFCVersion {
@@ -451,7 +451,7 @@ func loadVerifiedRFCStaging(commonDir string, item forge.WorkItem, parsed Parsed
 	if !exists {
 		return RFCStaging{}, RFCProgress{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("no local blind reviews staged for %s v%d; record all expected reviews first", item.ID, parsed.RFCVersion))
 	}
-	if st.Version == parsed.RFCVersion && st.BodySnapshot != item.Body {
+	if st.Version == parsed.RFCVersion && strings.TrimSpace(st.BodySnapshot) != strings.TrimSpace(item.Body) {
 		return RFCStaging{}, RFCProgress{}, errSameVersionBodyDrift(item.ID, st.Version)
 	}
 	if st.Version != parsed.RFCVersion {

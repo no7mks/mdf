@@ -1181,3 +1181,91 @@ func TestRFC179SanitizePublicTextMatrix(t *testing.T) {
 		t.Errorf("SanitizePublicText not idempotent:\nfirst:\n%s\nsecond:\n%s", out, again)
 	}
 }
+
+func TestRFC179BodyTrimSpaceComparison(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	commonDir := t.TempDir()
+	client := newMemClient()
+	client.items["#91"] = forge.WorkItem{
+		ID: "#91", Number: 91, Title: "[RFC v1] ws", Body: "draft",
+		State: "open", Kind: forge.KindPRP, Status: forge.StatusInReview, SyncState: forge.SyncSynced,
+	}
+	eff := config.EffectiveConfig{
+		Repo: config.RepoConfig{ReviewPolicy: config.ReviewPolicy{MinReviewers: 2}},
+		User: config.UserConfig{Stages: map[string][]config.AgentPref{
+			"rfc_review": {{Harness: "a", Model: "1"}, {Harness: "b", Model: "2"}},
+		}},
+	}
+	if _, _, err := RFCRecordReview(ctx, client, commonDir, "#91", RFCReviewRecord{Reviewer: "a/1", Verdict: "approve", Summary: "ok"}, nil, eff, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := RFCRecordReview(ctx, client, commonDir, "#91", RFCReviewRecord{Reviewer: "b/2", Verdict: "approve", Summary: "ok"}, nil, eff, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RFCPublishRound(ctx, client, commonDir, "#91", PublishRoundOptions{}, eff, time.Now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing newline on remote body must NOT block inspect/resubmit/publish/finalize.
+	it := client.items["#91"]
+	it.Body = "draft\n"
+	client.items["#91"] = it
+	if _, _, prog, _, err := RFCInspect(ctx, client, commonDir, "#91", nil, eff, time.Now); err != nil || !prog.ReadyToFinalize {
+		t.Fatalf("trailing newline blocked inspect: prog=%+v err=%v", prog, err)
+	}
+	if _, prog, err := RFCRecordReview(ctx, client, commonDir, "#91", RFCReviewRecord{Reviewer: "a/1", Verdict: "approve", Summary: "ok"}, nil, eff, time.Now); err != nil || !prog.ReadyToFinalize {
+		t.Fatalf("trailing newline blocked identical resubmit: prog=%+v err=%v", prog, err)
+	}
+	if pub, err := RFCPublishRound(ctx, client, commonDir, "#91", PublishRoundOptions{}, eff, time.Now); err != nil || !pub.AlreadyPublished || client.commentCalls != 1 {
+		t.Fatalf("trailing newline broke idempotent publish: pub=%+v comments=%d err=%v", pub, client.commentCalls, err)
+	}
+
+	// Substantive body edit still blocks all 4 entrypoints with #103 snapshot + zero writes.
+	it.Body = "draft changed"
+	client.items["#91"] = it
+	snap := testutil.SnapshotDir(t, commonDir)
+	uBefore, cBefore := client.updateCalls, client.commentCalls
+	_, _, _, _, err := RFCInspect(ctx, client, commonDir, "#91", nil, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, _, err = RFCRecordReview(ctx, client, commonDir, "#91", RFCReviewRecord{Reviewer: "a/1", Verdict: "approve"}, nil, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, err = RFCPublishRound(ctx, client, commonDir, "#91", PublishRoundOptions{}, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, err = RFCFinalize(ctx, client, commonDir, "#91", true, false, nil, eff)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snap)
+	if client.updateCalls != uBefore || client.commentCalls != cBefore {
+		t.Fatalf("substantive drift mutated remote")
+	}
+
+	// Paired recovery: restore trailing-newline variant and finalize cleanly.
+	it.Body = "draft\n"
+	client.items["#91"] = it
+	if fin, err := RFCFinalize(ctx, client, commonDir, "#91", true, false, nil, eff); err != nil || fin.Title != "[FINAL] ws" {
+		t.Fatalf("finalize with trailing newline failed: fin=%+v err=%v", fin, err)
+	}
+
+	// New v2 round (0/2 votes) with "new design\n" -> removing trailing newline must not block inspect or first vote.
+	client.items["#92"] = forge.WorkItem{
+		ID: "#92", Number: 92, Title: "[RFC v2] ws2", Body: "new design\n",
+		State: "open", Kind: forge.KindPRP, Status: forge.StatusInReview, SyncState: forge.SyncSynced,
+	}
+	if _, _, _, _, err := RFCInspect(ctx, client, commonDir, "#92", nil, eff, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteRFCStaging(commonDir, "#92", RFCStaging{
+		ItemID: "#92", Version: 2, BodySnapshot: "new design\n", ExpectedReviewers: []string{"a/1", "b/2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	it92 := client.items["#92"]
+	it92.Body = "new design"
+	client.items["#92"] = it92
+	if _, _, prog, _, err := RFCInspect(ctx, client, commonDir, "#92", nil, eff, time.Now); err != nil || prog.RecordedCount != 0 {
+		t.Fatalf("removed trailing newline blocked v2 inspect: prog=%+v err=%v", prog, err)
+	}
+	if _, prog, err := RFCRecordReview(ctx, client, commonDir, "#92", RFCReviewRecord{Reviewer: "a/1", Verdict: "approve"}, nil, eff, time.Now); err != nil || prog.RecordedCount != 1 {
+		t.Fatalf("removed trailing newline blocked first v2 vote: prog=%+v err=%v", prog, err)
+	}
+}
