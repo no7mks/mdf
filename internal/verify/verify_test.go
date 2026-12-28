@@ -2538,6 +2538,7 @@ func TestVerifyPartitionPrefixBoundariesAndNestedModules(t *testing.T) {
 		Modules: map[string]config.ModuleConfig{
 			"root":     {Path: "."},
 			"auth":     {Path: "pkg/auth"},
+			"shared":   {Paths: []string{"pkg/auth", "pkg/core/sub", "Makefile"}},
 			"authz":    {Path: "pkg/authz"},
 			"core":     {Path: "pkg/core"},
 			"core_sub": {Path: "pkg/core/sub"},
@@ -2566,6 +2567,7 @@ func TestVerifyPartitionPrefixBoundariesAndNestedModules(t *testing.T) {
 	}
 	wantMod := map[string][]string{
 		"auth":     {"pkg/auth/a.go"},
+		"shared":   {"Makefile", "pkg/auth/a.go", "pkg/core/sub/s.go"},
 		"authz":    {"pkg/authz/z.go"},
 		"core":     {"pkg/core/c.go", "pkg/core/sub/s.go"},
 		"core_sub": {"pkg/core/sub/s.go"},

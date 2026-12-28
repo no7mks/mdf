@@ -102,24 +102,12 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 	}
 	p.contractPrefix = sortedUniqueStrings(contractPrefixes)
 
-	type modMatcher struct {
-		name string
-		path string
-	}
-	// Index modules by first path segment for fast O(1) lookup on large trees.
-	bySeg := make(map[string][]modMatcher)
-	var rootMods []modMatcher
+	// Index the full module paths. Shared top-level directories (e.g. pkg/)
+	// must not turn each file lookup into a scan of all sibling modules.
+	owners := make(map[string][]string, len(candCfg.Modules))
 	for name, m := range candCfg.Modules {
-		for _, mp := range m.EffectivePaths() {
-			if mp == "." {
-				rootMods = append(rootMods, modMatcher{name: name, path: mp})
-			} else {
-				seg := mp
-				if idx := strings.IndexByte(seg, '/'); idx >= 0 {
-					seg = seg[:idx]
-				}
-				bySeg[seg] = append(bySeg[seg], modMatcher{name: name, path: mp})
-			}
+		for _, prefix := range m.EffectivePaths() {
+			owners[prefix] = append(owners[prefix], name)
 		}
 	}
 
@@ -161,12 +149,18 @@ func partitionTree(tree gitprobe.TreeView, candCfg, baseCfg config.RepoConfig, b
 				}
 				ownedByMod = true
 			}
-			for _, mm := range rootMods {
-				appendModFile(mm.name)
-			}
-			for _, mm := range bySeg[seg] {
-				if scope.PathMatchesPrefix(filePath, mm.path) {
-					appendModFile(mm.name)
+			// Include exact-file owners, every ancestor and the repository root.
+			for prefix := filePath; ; {
+				for _, name := range owners[prefix] {
+					appendModFile(name)
+				}
+				if prefix == "." {
+					break
+				}
+				if i := strings.LastIndexByte(prefix, '/'); i >= 0 {
+					prefix = prefix[:i]
+				} else {
+					prefix = "."
 				}
 			}
 		}

@@ -38,6 +38,21 @@ type stage1Result struct {
 	reviewRulesChanged bool
 }
 
+// With stable configuration, only changed paths can gain or lose a module.
+// Configuration changes can reassign unchanged files, so keep the full scan.
+func (s *stage1Result) sourceCandidates() []string {
+	if _, changed := s.diffSet[".mdf/config.yaml"]; changed || !s.baseValid {
+		return unionMapKeys(s.idxB.SourceModule, s.idxT.SourceModule)
+	}
+	var paths []string
+	for _, d := range s.diffs {
+		if s.idxB.SourceModule[d.Path] != "" || s.idxT.SourceModule[d.Path] != "" {
+			paths = append(paths, d.Path)
+		}
+	}
+	return paths
+}
+
 func runStage1(opts Options) (stage1Result, error) {
 	cand := normalizeCandidate(opts.Candidate)
 	loader := opts.ensureLoader()
@@ -200,7 +215,7 @@ func isStage2GuaranteedNonEmpty(s1 stage1Result) bool {
 	for _, m := range s1.idxT.SourceModule {
 		candModSources[m]++
 	}
-	for _, p := range unionMapKeys(s1.idxB.SourceModule, s1.idxT.SourceModule) {
+	for _, p := range s1.sourceCandidates() {
 		if _, isCB := s1.idxB.Contracts[p]; isCB {
 			continue
 		}
@@ -711,8 +726,7 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 	}
 
 	// === Dimension 4: PRIVATE_IMPL_FALLBACK (#35) & deleted unlinked private fallback ===
-	sourceUnion := unionMapKeys(idxB.SourceModule, idxT.SourceModule)
-	for _, p := range sourceUnion {
+	for _, p := range s1.sourceCandidates() {
 		if _, isCB := idxB.Contracts[p]; isCB {
 			continue
 		}
