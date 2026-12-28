@@ -763,19 +763,24 @@ modules:
 	}
 }
 
-func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
-	t.Parallel()
+func glTestResp(status int, body string) (forge.ExecResult, error) {
+	return forge.ExecResult{
+		ExitCode: 0,
+		Stdout:   []byte(fmt.Sprintf("HTTP/1.1 %d Status\r\nX-Next-Page: \r\n\r\n%s", status, body)),
+	}, nil
+}
 
-	glResp := func(status int, body string) (forge.ExecResult, error) {
-		return forge.ExecResult{
-			ExitCode: 0,
-			Stdout:   []byte(fmt.Sprintf("HTTP/1.1 %d Status\r\nX-Next-Page: \r\n\r\n%s", status, body)),
-		}, nil
-	}
+func glMatchesPipelinesSHA(ep, projectSlug, wantSHA string) bool {
+	prefix := "projects/" + strings.ReplaceAll(projectSlug, "/", "%2F") + "/pipelines?"
+	return strings.HasPrefix(ep, prefix) && strings.Contains(ep, "sha="+wantSHA)
+}
 
-	// Setup repo with root .gitlab-ci.yml and bare remote.
+func setupGitLabReleaseRepo(t *testing.T, withRootCI bool) (repo, rSHA string) {
+	t.Helper()
 	_, repo, bare := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh -c 'true'\"\n    docs: none\n")
-	writeFileDel(t, repo, ".gitlab-ci.yml", "stages: [test]\n")
+	if withRootCI {
+		writeFileDel(t, repo, ".gitlab-ci.yml", "stages: [test]\n")
+	}
 	writeFileDel(t, repo, "pkg/app/a.go", "package app\n")
 	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.0] - 2026-12-28\n\n### Added\n\n- Initial GitLab release\n")
 	runGitDel(t, repo, "add", "-A")
@@ -787,14 +792,47 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	writeFileDel(t, repo, "changes/1.0.0/note.md", "---\ncategory: Added\n---\n\n- Release\n")
 	runGitDel(t, repo, "add", ".")
 	runGitDel(t, repo, "commit", "-m", "chore(release): v1.0.0")
-	rSHA := runGitDel(t, repo, "rev-parse", "HEAD")
+	rSHA = runGitDel(t, repo, "rev-parse", "HEAD")
 
 	c, o, e := runInProc(repo, "verify", "--full", "--candidate", "head")
 	if c != 0 || e != "" {
 		t.Fatalf("verify --full failed: code=%d out=%q err=%q", c, o, e)
 	}
+	return repo, rSHA
+}
 
-	runPublish := func(runner forge.ExecRunner, args ...string) (int, string, string) {
+func assertNoTagsLocalAndBare(t *testing.T, repo, tagPattern, stage string) {
+	t.Helper()
+	args := []string{"tag", "-l"}
+	remArgs := []string{"ls-remote", "--tags", "origin"}
+	if tagPattern != "" {
+		args = append(args, tagPattern)
+		remArgs = append(remArgs, "refs/tags/"+tagPattern, "refs/tags/"+tagPattern+"^{}")
+	}
+	if localTags := runGitDel(t, repo, args...); localTags != "" {
+		t.Fatalf("%s: expected zero local tags, got %q", stage, localTags)
+	}
+	if remoteTags := runGitDel(t, repo, remArgs...); remoteTags != "" {
+		t.Fatalf("%s: expected zero remote tags, got %q", stage, remoteTags)
+	}
+}
+
+func assertAnnotatedTagLocalAndBare(t *testing.T, repo, tagName, wantSHA string) {
+	t.Helper()
+	if gotCommit := runGitDel(t, repo, "rev-list", "-n", "1", tagName); gotCommit != wantSHA {
+		t.Fatalf("local tag %s points to %s, want %s", tagName, gotCommit, wantSHA)
+	}
+	if remOut := runGitDel(t, repo, "ls-remote", "--tags", "origin", "refs/tags/"+tagName+"^{}"); !strings.HasPrefix(remOut, wantSHA+"\t") {
+		t.Fatalf("remote tag %s^{} = %q, want %s", tagName, remOut, wantSHA)
+	}
+}
+
+func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
+	t.Parallel()
+	const slug = "org/repo"
+
+	repo, rSHA := setupGitLabReleaseRepo(t, true)
+	runPublish := func(targetRepo string, runner forge.ExecRunner, args ...string) (int, string, string) {
 		reg := NewRegistry()
 		reg.Register(newPublishCommand(publishDeps{
 			Runner: runner,
@@ -803,103 +841,85 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 		}))
 		var so, se bytes.Buffer
 		cmd, _ := reg.Lookup("publish")
-		err := cmd.Run(&Context{WorkDir: repo, Stdout: &so, Stderr: &se, Registry: reg}, args)
+		err := cmd.Run(&Context{WorkDir: targetRepo, Stdout: &so, Stderr: &se, Registry: reg}, args)
 		if err != nil {
 			return writeError(&se, err), so.String(), se.String()
 		}
 		return 0, so.String(), se.String()
 	}
 
-	assertNoTags := func(stage string) {
-		t.Helper()
-		if localTags := runGitDel(t, repo, "tag", "-l"); localTags != "" {
-			t.Fatalf("%s: expected zero local tags, got %q", stage, localTags)
-		}
-		if remoteTags := runGitDel(t, repo, "ls-remote", "--tags", "origin"); remoteTags != "" {
-			t.Fatalf("%s: expected zero remote tags, got %q", stage, remoteTags)
-		}
-	}
-
-	// 1) GitHub repo with ONLY .gitlab-ci.yml skips CI (zero change to GitHub behavior).
-	// (Verified on a separate copy? Here we verify GitLab first, then a separate GitHub-only repo below.)
-
-	// 2) First poll empty -> timeout (no --require-checks flag!) -> ERR_DELIVERY_BLOCKED, zero tags.
+	// 1) First poll empty -> timeout (no --require-checks flag!) -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
 	emptyPolls := 0
 	emptyRunner := glabFuncExecRunner(func(name string, args ...string) (forge.ExecResult, error) {
 		if name != "glab" {
 			t.Fatalf("expected glab, got %q", name)
 		}
-		if strings.Contains(args[len(args)-1], "/pipelines?") {
+		if glMatchesPipelinesSHA(args[len(args)-1], slug, rSHA) {
 			emptyPolls++
 		}
-		return glResp(200, `[]`)
+		return glTestResp(200, `[]`)
 	})
-	c, o, e = runPublish(emptyRunner, "--repo", "gitlab.com/org/repo", "--interval", "1s", "--timeout", "3s")
+	c, o, e := runPublish(repo, emptyRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "3s")
 	testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
 	if emptyPolls < 2 {
 		t.Fatalf("expected publish to keep polling empty pipeline results until timeout, polls=%d", emptyPolls)
 	}
-	assertNoTags("empty-timeout")
+	assertNoTagsLocalAndBare(t, repo, "", "empty-timeout")
 
-	// 3) Same commit R: empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags.
+	// 2) Same commit R: empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
 	seqPoll := 0
 	seqRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
 		ep := args[len(args)-1]
-		if strings.Contains(ep, "/pipelines?") {
+		if glMatchesPipelinesSHA(ep, slug, rSHA) {
 			seqPoll++
 			switch seqPoll {
 			case 1:
-				return glResp(200, `[]`)
+				return glTestResp(200, `[]`)
 			case 2:
-				return glResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, rSHA))
+				return glTestResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, rSHA))
 			default:
-				return glResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, rSHA))
+				return glTestResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, rSHA))
 			}
 		}
-		return glResp(200, `[]`)
+		return glTestResp(200, `[]`)
 	})
-	c, o, e = runPublish(seqRunner, "--repo", "gitlab.com/org/repo", "--interval", "1s", "--timeout", "1m")
+	c, o, e = runPublish(repo, seqRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
 	testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
 	if seqPoll != 3 {
 		t.Fatalf("expected 3 polls (empty -> running -> failed), got %d", seqPoll)
 	}
-	assertNoTags("empty-running-failed")
+	assertNoTagsLocalAndBare(t, repo, "", "empty-running-failed")
 
-	// 4) Recovery: same commit R retried [#100 failed, #101 success] + stale pipeline_id:100 status -> published & pushed tag v1.0.0^{commit} == R.
+	// 3) Recovery: same commit R retried [#100 failed, #101 success] + stale pipeline_id:100 status -> published & pushed tag v1.0.0^{commit} == R.
 	retryRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
 		ep := args[len(args)-1]
-		if strings.Contains(ep, "/pipelines?") {
-			return glResp(200, fmt.Sprintf(`[
+		if glMatchesPipelinesSHA(ep, slug, rSHA) {
+			return glTestResp(200, fmt.Sprintf(`[
 				{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
 				{"id":101,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
 			]`, rSHA, rSHA))
 		}
-		if strings.Contains(ep, "/statuses") {
-			return glResp(200, fmt.Sprintf(`[
+		if strings.Contains(ep, "projects/org%2Frepo/repository/commits/"+rSHA+"/statuses") {
+			return glTestResp(200, fmt.Sprintf(`[
 				{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":100},
 				{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":101}
 			]`, rSHA, rSHA))
 		}
-		return glResp(200, `[]`)
+		return glTestResp(200, `[]`)
 	})
-	c, o, e = runPublish(retryRunner, "--repo", "gitlab.com/org/repo", "--interval", "1s", "--timeout", "1m")
+	c, o, e = runPublish(repo, retryRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
 	if c != 0 || e != "" || !strings.Contains(o, `"status": "published"`) || !strings.Contains(o, `"ci_status": "passed"`) || !strings.Contains(o, `"tag_pushed": true`) {
 		t.Fatalf("gitlab publish recovery failed: code=%d out=%q err=%q", c, o, e)
 	}
-	if gotCommit := runGitDel(t, repo, "rev-list", "-n", "1", "v1.0.0"); gotCommit != rSHA {
-		t.Fatalf("local tag v1.0.0 points to %s, want %s", gotCommit, rSHA)
-	}
-	if remOut := runGitDel(t, repo, "ls-remote", "--tags", "origin", "refs/tags/v1.0.0^{}"); !strings.HasPrefix(remOut, rSHA+"\t") {
-		t.Fatalf("remote tag v1.0.0^{} = %q, want %s", remOut, rSHA)
-	}
+	assertAnnotatedTagLocalAndBare(t, repo, "v1.0.0", rSHA)
 
 	// Idempotent re-run returns already_published.
-	c, o, e = runPublish(retryRunner, "--repo", "gitlab.com/org/repo")
+	c, o, e = runPublish(repo, retryRunner, "--repo", "gitlab.com/"+slug)
 	if c != 0 || e != "" || !strings.Contains(o, `"status": "already_published"`) {
 		t.Fatalf("idempotent gitlab publish failed: code=%d out=%q err=%q", c, o, e)
 	}
 
-	// 5) Maintenance line publish --target support/1.0 --repo gitlab.com/org/repo propagates ForgeProvider: "gitlab".
+	// 4) Maintenance line publish --target support/1.0 --repo gitlab.com/org/repo: fail (zero local+bare tags) -> retry success.
 	runGitDel(t, repo, "checkout", "-b", "support/1.0", rSHA)
 	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.1] - 2026-12-28\n\n### Fixed\n\n- Patch fix\n\n## [v1.0.0] - 2026-12-28\n\n### Added\n\n- Initial GitLab release\n")
 	runGitDel(t, repo, "add", "CHANGELOG.md")
@@ -909,19 +929,50 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	if c != 0 || e != "" {
 		t.Fatalf("support verify --full failed: code=%d out=%q err=%q", c, o, e)
 	}
-	supFailRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
-		if strings.Contains(args[len(args)-1], "/pipelines?") {
-			return glResp(200, fmt.Sprintf(`[{"id":200,"project_id":1,"sha":%q,"ref":"support/1.0","status":"failed","source":"push"}]`, mSHA))
+	supStatus := "failed"
+	supRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+		if glMatchesPipelinesSHA(args[len(args)-1], slug, mSHA) {
+			return glTestResp(200, fmt.Sprintf(`[{"id":200,"project_id":1,"sha":%q,"ref":"support/1.0","status":%q,"source":"push"}]`, mSHA, supStatus))
 		}
-		return glResp(200, `[]`)
+		return glTestResp(200, `[]`)
 	})
-	c, o, e = runPublish(supFailRunner, "1.0.1", "--target", "support/1.0", "--repo", "gitlab.com/org/repo")
+	c, o, e = runPublish(repo, supRunner, "1.0.1", "--target", "support/1.0", "--repo", "gitlab.com/"+slug)
 	testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
-	if tags := runGitDel(t, repo, "tag", "-l", "v1.0.1"); tags != "" {
-		t.Fatalf("blocked support publish must not create v1.0.1 tag, got %q", tags)
-	}
+	assertNoTagsLocalAndBare(t, repo, "v1.0.1", "support-failed")
 
-	// 6) GitHub repo with ONLY .gitlab-ci.yml keeps skipped_no_workflows.
+	supStatus = "success"
+	c, o, e = runPublish(repo, supRunner, "1.0.1", "--target", "support/1.0", "--repo", "gitlab.com/"+slug)
+	if c != 0 || e != "" || !strings.Contains(o, `"status": "published"`) || !strings.Contains(o, `"ci_status": "passed"`) {
+		t.Fatalf("support publish recovery failed: code=%d out=%q err=%q", c, o, e)
+	}
+	assertAnnotatedTagLocalAndBare(t, repo, "v1.0.1", mSHA)
+
+	// 5) GitLab repo WITHOUT root .gitlab-ci.yml and without --require-checks:
+	//    failed external pipeline blocks with zero tags; empty checks pass on poll 1 without timeout wait.
+	noRootRepo, noRootSHA := setupGitLabReleaseRepo(t, false)
+	extPolls := 0
+	extFail := true
+	extRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+		if glMatchesPipelinesSHA(args[len(args)-1], slug, noRootSHA) {
+			extPolls++
+			if extFail {
+				return glTestResp(200, fmt.Sprintf(`[{"id":400,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"external"}]`, noRootSHA))
+			}
+		}
+		return glTestResp(200, `[]`)
+	})
+	c, o, e = runPublish(noRootRepo, extRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
+	testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
+	assertNoTagsLocalAndBare(t, noRootRepo, "", "no-root-external-failed")
+
+	extPolls, extFail = 0, false
+	c, o, e = runPublish(noRootRepo, extRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
+	if c != 0 || e != "" || extPolls != 1 || !strings.Contains(o, `"status": "published"`) {
+		t.Fatalf("no-root empty checks should pass on poll 1: code=%d polls=%d out=%q err=%q", c, extPolls, o, e)
+	}
+	assertAnnotatedTagLocalAndBare(t, noRootRepo, "v1.0.0", noRootSHA)
+
+	// 6) GitHub repo with ONLY .gitlab-ci.yml keeps skipped_no_workflows (zero glab/gh calls).
 	_, ghRepo, ghBare := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh -c 'true'\"\n    docs: none\n")
 	writeFileDel(t, ghRepo, ".gitlab-ci.yml", "stages: [test]\n")
 	writeFileDel(t, ghRepo, "pkg/app/a.go", "package app\n")
@@ -938,21 +989,11 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	if c != 0 || e != "" {
 		t.Fatalf("gh verify --full failed: code=%d out=%q err=%q", c, o, e)
 	}
-	ghReg := NewRegistry()
-	ghReg.Register(newPublishCommand(publishDeps{
-		Runner: glabFuncExecRunner(func(name string, _ ...string) (forge.ExecResult, error) {
-			t.Fatalf("github publish with only .gitlab-ci.yml must not call %s", name)
-			return forge.ExecResult{}, nil
-		}),
-		Git:   gitprobe.ExecGitRunner{},
-		Clock: &cliFakeClock{now: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)},
-	}))
-	var gso, gse bytes.Buffer
-	gcmd, _ := ghReg.Lookup("publish")
-	if err := gcmd.Run(&Context{WorkDir: ghRepo, Stdout: &gso, Stderr: &gse, Registry: ghReg}, []string{"--repo", "github.com/org/repo"}); err != nil {
-		t.Fatalf("gh publish failed: %v stderr=%q", err, gse.String())
-	}
-	if !strings.Contains(gso.String(), `"ci_status": "skipped_no_workflows"`) {
-		t.Fatalf("expected skipped_no_workflows on github repo with only .gitlab-ci.yml, got %s", gso.String())
+	c, o, e = runPublish(ghRepo, glabFuncExecRunner(func(name string, _ ...string) (forge.ExecResult, error) {
+		t.Fatalf("github publish with only .gitlab-ci.yml must not call %s", name)
+		return forge.ExecResult{}, nil
+	}), "--repo", "github.com/"+slug)
+	if c != 0 || e != "" || !strings.Contains(o, `"ci_status": "skipped_no_workflows"`) {
+		t.Fatalf("expected skipped_no_workflows on github repo with only .gitlab-ci.yml, got code=%d out=%q err=%q", c, o, e)
 	}
 }

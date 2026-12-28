@@ -520,11 +520,17 @@ func (c *Client) MergePR(ctx context.Context, prNumber int, opts forge.MergePROp
 
 var mrPipelineRefRe = regexp.MustCompile(`^refs/merge-requests/([1-9][0-9]*)/(head|merge|train)$`)
 
+type glCommit struct {
+	ID        string   `json:"id"`
+	ParentIDs []string `json:"parent_ids"`
+}
+
 type glCommitStatus struct {
 	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	SHA        string `json:"sha"`
+	Ref        string `json:"ref"`
 	PipelineID int64  `json:"pipeline_id"`
 	TargetURL  string `json:"target_url"`
 }
@@ -553,32 +559,73 @@ func validatePipelineIdentity(p glPipeline, path string) error {
 	return nil
 }
 
-func isMRPipelineAttributable(p glPipeline, mr glMergeRequest, headSHA string, fromHeadPipeline bool) bool {
+func mrRefIID(ref string) (iid int, refKind string, matched bool) {
+	m := mrPipelineRefRe.FindStringSubmatch(strings.TrimSpace(ref))
+	if len(m) != 3 {
+		return 0, "", false
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, "", false
+	}
+	return n, m[2], true
+}
+
+func isMRPipelineStructurallyEligible(p glPipeline, mr glMergeRequest, headSHA string) bool {
 	if p.ProjectID > 0 && mr.TargetProjectID > 0 && p.ProjectID != mr.TargetProjectID && p.ProjectID != mr.SourceProjectID {
 		return false
 	}
 	ref := strings.TrimSpace(p.Ref)
 	source := strings.ToLower(strings.TrimSpace(p.Source))
 	refKind := ""
-	if m := mrPipelineRefRe.FindStringSubmatch(ref); len(m) == 3 {
-		refIID, err := strconv.Atoi(m[1])
-		if err != nil || refIID != mr.IID {
+	if refIID, kind, matched := mrRefIID(ref); matched {
+		if refIID != mr.IID {
 			return false
 		}
-		refKind = m[2]
+		refKind = kind
 	}
 	if p.SHA == headSHA {
 		return true
 	}
-	// /merge_requests/:iid/pipelines lacks source_sha; never attribute historical or old merged-results SHA to current headSHA.
-	if !fromHeadPipeline {
-		return false
-	}
-	// From current mr.HeadPipeline: reject provably stale head pipelines.
+	// Reject provably non-merged-results stale pipelines (branch ref, detached head ref, or push source).
 	if refKind == "head" || (ref != "" && refKind == "") || source == "push" {
 		return false
 	}
 	return true
+}
+
+// verifySyntheticCommitForHead checks whether a different-SHA merged-results/train commit
+// includes headSHA in its parent_ids. Both head_pipeline and MR pipeline fallback use this
+// single helper so direct and fallback attribution never disagree.
+// Returns (true, nil) when headSHA is a parent, (false, nil) for a confirmed stale merge commit
+// (>=2 parents without headSHA), and an error when attribution cannot be confirmed.
+func (c *Client) verifySyntheticCommitForHead(ctx context.Context, sha, headSHA string, cache map[string]bool) (bool, error) {
+	if attributed, cached := cache[sha]; cached {
+		return attributed, nil
+	}
+	path := fmt.Sprintf("%s/repository/commits/%s", c.projectPrefix(), sha)
+	body, _, err := c.apiCall(ctx, "GET", path, nil, nil)
+	if err != nil {
+		return false, err
+	}
+	var cm glCommit
+	if err := json.Unmarshal(body, &cm); err != nil {
+		return false, errcode.Wrap(errcode.ErrForgeResponse, fmt.Sprintf("decode commit %s from %s", sha, path), err)
+	}
+	if cm.ID != "" && cm.ID != sha {
+		return false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("mismatched commit id %q on %s", cm.ID, path))
+	}
+	for _, pid := range cm.ParentIDs {
+		if pid == headSHA {
+			cache[sha] = true
+			return true, nil
+		}
+	}
+	if len(cm.ParentIDs) >= 2 {
+		cache[sha] = false
+		return false, nil
+	}
+	return false, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("cannot confirm whether pipeline commit %s belongs to MR head %s (parent_ids count=%d)", sha, headSHA, len(cm.ParentIDs)))
 }
 
 func pipelineToCheckItem(p glPipeline, status, conclusion string) forge.CheckItem {
@@ -663,8 +710,10 @@ func sortCheckItems(checks []forge.CheckItem) {
 	})
 }
 
-func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSHA string) ([]forge.CheckItem, map[int64]bool, error) {
+func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSHA string, rawStatuses []glCommitStatus) ([]forge.CheckItem, map[int64]bool, error) {
+	commitCache := make(map[string]bool)
 	var candidates []glPipeline
+
 	if mr.HeadPipeline != nil {
 		mrPath := fmt.Sprintf("%s/merge_requests/%d", c.projectPrefix(), mr.IID)
 		if err := validatePipelineIdentity(*mr.HeadPipeline, mrPath); err != nil {
@@ -673,12 +722,34 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 		if _, _, err := mapGitLabCIStatus(mr.HeadPipeline.Status); err != nil {
 			return nil, nil, err
 		}
-		if isMRPipelineAttributable(*mr.HeadPipeline, mr, headSHA, true) {
-			if !strings.EqualFold(strings.TrimSpace(mr.HeadPipeline.Source), "parent_pipeline") {
-				items, superseded, err := selectEffectivePipelines([]glPipeline{*mr.HeadPipeline})
-				return items, superseded, err
+		if isMRPipelineStructurallyEligible(*mr.HeadPipeline, mr, headSHA) {
+			attributed := mr.HeadPipeline.SHA == headSHA
+			if !attributed {
+				var vErr error
+				attributed, vErr = c.verifySyntheticCommitForHead(ctx, mr.HeadPipeline.SHA, headSHA, commitCache)
+				if vErr != nil {
+					return nil, nil, vErr
+				}
 			}
-			candidates = append(candidates, *mr.HeadPipeline)
+			if attributed {
+				isChild := strings.EqualFold(strings.TrimSpace(mr.HeadPipeline.Source), "parent_pipeline")
+				hasOtherPipelineStatus := false
+				for _, st := range rawStatuses {
+					if refIID, _, matched := mrRefIID(st.Ref); matched && refIID != mr.IID {
+						continue
+					}
+					if st.PipelineID > 0 && st.PipelineID != mr.HeadPipeline.ID {
+						hasOtherPipelineStatus = true
+						break
+					}
+				}
+				if !isChild && !hasOtherPipelineStatus {
+					items, superseded, err := selectEffectivePipelines([]glPipeline{*mr.HeadPipeline})
+					return items, superseded, err
+				}
+				candidates = append(candidates, *mr.HeadPipeline)
+				// Still fetch MR pipelines list to disambiguate child or other pipeline_id statuses.
+			}
 		}
 	}
 
@@ -691,11 +762,60 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 	for _, p := range candidates {
 		seenID[p.ID] = true
 	}
+
+	// Same-SHA pipelines are added directly; for different-SHA merged-results/train candidates,
+	// pick only the latest (highest ID) per (project, source, ref) to avoid unbounded per-item commit lookups.
+	type sourceRefKey struct {
+		projectID int64
+		source    string
+		ref       string
+	}
+	latestSynthetic := make(map[sourceRefKey]glPipeline)
 	for _, p := range rawPipes {
 		if err := validatePipelineIdentity(p, path); err != nil {
 			return nil, nil, err
 		}
-		if !seenID[p.ID] && isMRPipelineAttributable(p, mr, headSHA, false) {
+		if seenID[p.ID] || !isMRPipelineStructurallyEligible(p, mr, headSHA) {
+			continue
+		}
+		if p.SHA == headSHA {
+			seenID[p.ID] = true
+			candidates = append(candidates, p)
+			continue
+		}
+		srk := sourceRefKey{
+			projectID: p.ProjectID,
+			source:    strings.ToLower(strings.TrimSpace(p.Source)),
+			ref:       strings.TrimSpace(p.Ref),
+		}
+		if prev, ok := latestSynthetic[srk]; !ok || p.ID > prev.ID {
+			latestSynthetic[srk] = p
+		}
+	}
+
+	synKeys := make([]sourceRefKey, 0, len(latestSynthetic))
+	for k := range latestSynthetic {
+		synKeys = append(synKeys, k)
+	}
+	sort.Slice(synKeys, func(i, j int) bool {
+		if synKeys[i].projectID != synKeys[j].projectID {
+			return synKeys[i].projectID < synKeys[j].projectID
+		}
+		if synKeys[i].source != synKeys[j].source {
+			return synKeys[i].source < synKeys[j].source
+		}
+		return synKeys[i].ref < synKeys[j].ref
+	})
+	for _, k := range synKeys {
+		p := latestSynthetic[k]
+		if seenID[p.ID] {
+			continue
+		}
+		attributed, vErr := c.verifySyntheticCommitForHead(ctx, p.SHA, headSHA, commitCache)
+		if vErr != nil {
+			return nil, nil, vErr
+		}
+		if attributed {
 			seenID[p.ID] = true
 			candidates = append(candidates, p)
 		}
@@ -703,19 +823,32 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 	return selectEffectivePipelines(candidates)
 }
 
-func (c *Client) fetchCommitStatuses(ctx context.Context, targetSHA string, supersededPipelineIDs map[int64]bool) ([]forge.CheckItem, error) {
+func (c *Client) fetchRawCommitStatuses(ctx context.Context, targetSHA string) ([]glCommitStatus, string, error) {
 	if !forge.IsValidSHA40(targetSHA) {
-		return nil, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid commit SHA %q", targetSHA))
+		return nil, "", errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid commit SHA %q", targetSHA))
 	}
 	path := fmt.Sprintf("%s/repository/commits/%s/statuses", c.projectPrefix(), targetSHA)
 	rawStatuses, _, err := paginateArray[glCommitStatus](ctx, c, path, nil)
 	if err != nil {
-		return nil, err
+		return nil, path, err
 	}
-	latest := make(map[string]forge.CheckItem, len(rawStatuses))
+	return rawStatuses, path, nil
+}
+
+func filterCommitStatuses(rawStatuses []glCommitStatus, targetSHA, path string, mrIID int, supersededPipelineIDs map[int64]bool) ([]forge.CheckItem, error) {
+	type statusKey struct {
+		name       string
+		pipelineID int64
+	}
+	latest := make(map[statusKey]forge.CheckItem, len(rawStatuses))
 	for _, st := range rawStatuses {
 		if strings.TrimSpace(st.Name) == "" || (st.SHA != "" && st.SHA != targetSHA) {
 			return nil, errcode.New(errcode.ErrForgeResponse, fmt.Sprintf("invalid commit status name/sha on %s", path))
+		}
+		if mrIID > 0 {
+			if refIID, _, matched := mrRefIID(st.Ref); matched && refIID != mrIID {
+				continue
+			}
 		}
 		if st.PipelineID > 0 && supersededPipelineIDs[st.PipelineID] {
 			continue
@@ -725,15 +858,15 @@ func (c *Client) fetchCommitStatuses(ctx context.Context, targetSHA string, supe
 			return nil, mErr
 		}
 		it := forge.CheckItem{Kind: "commit_status", ID: st.ID, Name: st.Name, Status: ns, Conclusion: nc, HeadSHA: targetSHA, CorrelatedToHead: true, URL: st.TargetURL}
-		if prev, exists := latest[st.Name]; !exists || st.ID > prev.ID {
-			latest[st.Name] = it
+		key := statusKey{name: st.Name, pipelineID: st.PipelineID}
+		if prev, exists := latest[key]; !exists || st.ID > prev.ID {
+			latest[key] = it
 		}
 	}
 	checks := make([]forge.CheckItem, 0, len(latest))
 	for _, it := range latest {
 		checks = append(checks, it)
 	}
-	sortCheckItems(checks)
 	return checks, nil
 }
 
@@ -757,11 +890,15 @@ func (c *Client) FetchSnapshot(ctx context.Context, prNumber int, _ forge.Snapsh
 	if err != nil {
 		return forge.PRSnapshot{}, err
 	}
-	pipeChecks, superseded, err := c.fetchMRPipelines(ctx, mr, pull.HeadSHA)
+	rawStatuses, statusPath, err := c.fetchRawCommitStatuses(ctx, pull.HeadSHA)
 	if err != nil {
 		return forge.PRSnapshot{}, err
 	}
-	statusChecks, err := c.fetchCommitStatuses(ctx, pull.HeadSHA, superseded)
+	pipeChecks, superseded, err := c.fetchMRPipelines(ctx, mr, pull.HeadSHA, rawStatuses)
+	if err != nil {
+		return forge.PRSnapshot{}, err
+	}
+	statusChecks, err := filterCommitStatuses(rawStatuses, pull.HeadSHA, statusPath, mr.IID, superseded)
 	if err != nil {
 		return forge.PRSnapshot{}, err
 	}
@@ -815,7 +952,11 @@ func (c *Client) FetchCommitChecks(ctx context.Context, commitSHA string) (forge
 	if err != nil {
 		return forge.CommitCheckSummary{}, err
 	}
-	statusChecks, err := c.fetchCommitStatuses(ctx, commitSHA, superseded)
+	rawStatuses, statusPath, err := c.fetchRawCommitStatuses(ctx, commitSHA)
+	if err != nil {
+		return forge.CommitCheckSummary{}, err
+	}
+	statusChecks, err := filterCommitStatuses(rawStatuses, commitSHA, statusPath, 0, superseded)
 	if err != nil {
 		return forge.CommitCheckSummary{}, err
 	}

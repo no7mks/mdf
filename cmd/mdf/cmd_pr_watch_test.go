@@ -1961,6 +1961,8 @@ func TestCLIPRWatchGitLabPipelines(t *testing.T) {
 				switch {
 				case ep == "projects/org%2Fapp/merge_requests/12":
 					return glResp(200, fmt.Sprintf(`{"iid":12,"state":"opened","source_branch":"feat/gl","target_branch":"v4","sha":%q,"source_project_id":1,"target_project_id":1,"head_pipeline":{"id":42,"project_id":1,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"failed","source":"merge_request_event","web_url":%q}}`, headSHA, mergedSHA, pipeURL))
+				case ep == "projects/org%2Fapp/repository/commits/"+mergedSHA:
+					return glResp(200, fmt.Sprintf(`{"id":%q,"parent_ids":["%s",%q]}`, mergedSHA, strings.Repeat("c", 40), headSHA))
 				case strings.Contains(ep, "/statuses"):
 					return glResp(200, fmt.Sprintf(`[{"id":1,"name":"unit","status":"success","sha":%q}]`, headSHA))
 				default:

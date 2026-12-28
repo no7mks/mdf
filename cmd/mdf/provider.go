@@ -275,19 +275,6 @@ func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, exe
 
 func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool, string, error) {
 	if deps.CommitsClient != nil {
-		switch deps.CommitsClient.(type) {
-		case *gitlab.Client:
-			return deps.CommitsClient, true, "gitlab", nil
-		case *github.Client:
-			return deps.CommitsClient, true, "github", nil
-		}
-		if repoSlug != "" {
-			if _, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, repoSlug, repoRef); err == nil {
-				return deps.CommitsClient, true, prov, nil
-			}
-		} else if _, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot); err == nil && prov != "" {
-			return deps.CommitsClient, true, prov, nil
-		}
 		return deps.CommitsClient, true, "", nil
 	}
 	if repoSlug != "" {

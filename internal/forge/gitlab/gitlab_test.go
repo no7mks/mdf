@@ -264,12 +264,17 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 		}
 
 		// MaxPages exceeded & X-Total truncation & unknown status & sha mismatch & non-merged MergePR.
+		var truncStatusCalls int
 		cTrunc := &gitlab.Client{
 			Repo:     forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
 			MaxPages: 2,
 			Runner: &fakeRunner{fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
 				ep := lastArg(c.args)
+				if strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?") {
+					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[]`), nil
+				}
 				if strings.Contains(ep, "statuses") {
+					truncStatusCalls++
 					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[{"id":1,"name":"ci","status":"bogus_status","sha":"`+sampleSHA40+`"}]`), nil
 				}
 				if strings.Contains(ep, "/merge") {
@@ -282,6 +287,9 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
 		_, err = cTrunc.FetchCommitChecks(ctx, sampleSHA40)
 		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		if truncStatusCalls != 1 {
+			t.Fatalf("expected cTrunc FetchCommitChecks to hit /statuses exactly once, got %d", truncStatusCalls)
+		}
 		_, err = cTrunc.MergePR(ctx, 1, forge.MergePROptions{HeadSHA: sampleSHA40})
 		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
 
@@ -297,14 +305,26 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
 
 		// SHA mismatch in commit statuses.
+		var mismatchStatusCalls int
 		cMismatch := &gitlab.Client{
 			Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
-			Runner: &fakeRunner{fn: func(context.Context, fakeCall) (forge.ExecResult, error) {
-				return httpResp(200, nil, `[{"id":1,"name":"ci","status":"success","sha":"`+mergeSHA40+`"}]`), nil
+			Runner: &fakeRunner{fn: func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				if strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?") {
+					return httpResp(200, map[string]string{"X-Next-Page": ""}, `[]`), nil
+				}
+				if strings.Contains(ep, "/statuses") {
+					mismatchStatusCalls++
+					return httpResp(200, nil, `[{"id":1,"name":"ci","status":"success","sha":"`+mergeSHA40+`"}]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
 			}},
 		}
 		_, err = cMismatch.FetchCommitChecks(ctx, sampleSHA40)
 		testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		if mismatchStatusCalls != 1 {
+			t.Fatalf("expected cMismatch FetchCommitChecks to hit /statuses exactly once, got %d", mismatchStatusCalls)
+		}
 	})
 
 	t.Run("MR head_pipeline, merged-results, attribution, independent sources, retries, and child pipeline guards", func(t *testing.T) {
@@ -386,6 +406,10 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 					switch {
 					case ep == "projects/acme%2Fapp/merge_requests/12":
 						return httpResp(200, nil, mrJSON(tc.headPipe)), nil
+					case ep == "projects/acme%2Fapp/repository/commits/"+mergedSHA40:
+						return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[%q,%q]}`, mergedSHA40, oldHeadSHA40, sampleSHA40)), nil
+					case strings.Contains(ep, "/merge_requests/12/pipelines"):
+						return httpResp(200, nil, `[]`), nil
 					case strings.Contains(ep, "/repository/commits/"+sampleSHA40+"/statuses"):
 						// Status on H with an older pipeline_id must NOT be dropped just because merged-results pipeline ID 11 is larger.
 						return httpResp(200, nil, fmt.Sprintf(`[
@@ -452,6 +476,8 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 					switch {
 					case ep == "projects/acme%2Fapp/merge_requests/12":
 						return httpResp(200, nil, mrJSON(tc.headPipe)), nil
+					case ep == "projects/acme%2Fapp/repository/commits/"+mergedSHA40:
+						return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":["%s",%q]}`, mergedSHA40, strings.Repeat("3", 40), oldHeadSHA40)), nil
 					case strings.Contains(ep, "/merge_requests/12/pipelines"):
 						// Historical list contains only old SHA / old merged-results SHA -> none attributable to sampleSHA40.
 						return httpResp(200, nil, fmt.Sprintf(`[
@@ -502,38 +528,284 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 			t.Fatalf("child head_pipeline success must not hide parent failure #100, got %+v", snapChild.Checks)
 		}
 
-		// 6) FetchCommitChecks: independent sources are NOT dropped by larger pipeline ID; same-(source, ref, sha) retries supersede old pipeline & its residual statuses.
-		// Test both API orderings to verify order independence.
-		for _, rev := range []bool{false, true} {
-			t.Run(fmt.Sprintf("commit-checks-sources-and-retry/rev=%v", rev), func(t *testing.T) {
-				pipes := fmt.Sprintf(`[
+		// 5b) MR status disambiguation (#180 review findings #3 & #4):
+		//     - Same-name "unit" from independent push #100 (failed) vs MR #101 (success) keeps failure.
+		//     - Foreign MR ref status (refs/merge-requests/99/head) is excluded.
+		//     - Real same-source retry (#100 -> #101 via head_pipeline) fetches MR pipelines & drops old-only residual failure.
+		//     - Unknown pipeline_id status (not in MR pipelines) is preserved.
+		t.Run("mr-status-disambiguation", func(t *testing.T) {
+			cases := []struct {
+				name       string
+				headPipe   string
+				mrPipes    string
+				statuses   string
+				wantFailed bool
+			}{
+				{
+					name:     "same-name unit independent push fail vs MR success",
+					headPipe: fmt.Sprintf(`{"id":101,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/head","status":"success","source":"merge_request_event"}`, sampleSHA40),
+					mrPipes: fmt.Sprintf(`[
+						{"id":100,"project_id":5,"sha":%q,"ref":"feat/x","status":"failed","source":"push"},
+						{"id":101,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/head","status":"success","source":"merge_request_event"}
+					]`, sampleSHA40, sampleSHA40),
+					statuses: fmt.Sprintf(`[
+						{"id":1,"name":"unit","status":"failed","sha":%q,"ref":"feat/x","pipeline_id":100},
+						{"id":2,"name":"unit","status":"success","sha":%q,"ref":"refs/merge-requests/12/head","pipeline_id":101}
+					]`, sampleSHA40, sampleSHA40),
+					wantFailed: true,
+				},
+				{
+					name:       "foreign MR ref status excluded",
+					headPipe:   fmt.Sprintf(`{"id":101,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/head","status":"success","source":"merge_request_event"}`, sampleSHA40),
+					mrPipes:    `[]`,
+					statuses:   fmt.Sprintf(`[{"id":1,"name":"unit","status":"failed","sha":%q,"ref":"refs/merge-requests/99/head","pipeline_id":999}]`, sampleSHA40),
+					wantFailed: false,
+				},
+				{
+					name:     "same-source retry drops old-only residual status on head_pipeline fast path",
+					headPipe: fmt.Sprintf(`{"id":101,"project_id":5,"sha":%q,"ref":"feat/x","status":"success","source":"push"}`, sampleSHA40),
+					mrPipes: fmt.Sprintf(`[
+						{"id":100,"project_id":5,"sha":%q,"ref":"feat/x","status":"failed","source":"push"},
+						{"id":101,"project_id":5,"sha":%q,"ref":"feat/x","status":"success","source":"push"}
+					]`, sampleSHA40, sampleSHA40),
+					statuses: fmt.Sprintf(`[
+						{"id":1,"name":"old-only","status":"failed","sha":%q,"ref":"feat/x","pipeline_id":100},
+						{"id":2,"name":"build","status":"success","sha":%q,"ref":"feat/x","pipeline_id":101}
+					]`, sampleSHA40, sampleSHA40),
+					wantFailed: false,
+				},
+				{
+					name:       "unknown pipeline_id status preserved",
+					headPipe:   fmt.Sprintf(`{"id":101,"project_id":5,"sha":%q,"ref":"feat/x","status":"success","source":"push"}`, sampleSHA40),
+					mrPipes:    fmt.Sprintf(`[{"id":101,"project_id":5,"sha":%q,"ref":"feat/x","status":"success","source":"push"}]`, sampleSHA40),
+					statuses:   fmt.Sprintf(`[{"id":1,"name":"ext-gate","status":"failed","sha":%q,"pipeline_id":999}]`, sampleSHA40),
+					wantFailed: true,
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					cm := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+						ep := lastArg(c.args)
+						switch {
+						case ep == "projects/acme%2Fapp/merge_requests/12":
+							return httpResp(200, nil, mrJSON(tc.headPipe)), nil
+						case strings.Contains(ep, "/merge_requests/12/pipelines"):
+							return httpResp(200, nil, tc.mrPipes), nil
+						case strings.Contains(ep, "/statuses"):
+							return httpResp(200, nil, tc.statuses), nil
+						case strings.Contains(ep, "/notes"):
+							return httpResp(200, nil, `[]`), nil
+						}
+						return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+					})
+					sn, err := cm.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+					if err != nil {
+						t.Fatalf("FetchSnapshot err: %v", err)
+					}
+					hasFail := false
+					for _, ch := range sn.Checks {
+						if ch.Status == "completed" && ch.Conclusion == "failure" {
+							hasFail = true
+						}
+					}
+					if hasFail != tc.wantFailed {
+						t.Fatalf("hasFail=%v, want %v, checks=%+v", hasFail, tc.wantFailed, sn.Checks)
+					}
+				})
+			}
+		})
+
+		// 5c) Consistent merged-results generation check via bounded commit parent_ids lookup (#180 review finding #4).
+		t.Run("merged-results-generation-consistency", func(t *testing.T) {
+			const (
+				baseSHA      = "3333333333333333333333333333333333333333"
+				staleMerge   = "4444444444444444444444444444444444444444"
+				currentMerge = "5555555555555555555555555555555555555555"
+				olderMerge   = "6666666666666666666666666666666666666666"
+			)
+			// Stale head_pipeline merged-results success must NOT mask current H failure.
+			commitLookups := 0
+			cStaleDirect := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				switch {
+				case ep == "projects/acme%2Fapp/merge_requests/12":
+					return httpResp(200, nil, mrJSON(fmt.Sprintf(`{"id":20,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"success","source":"merge_request_event"}`, staleMerge))), nil
+				case ep == "projects/acme%2Fapp/repository/commits/"+staleMerge:
+					commitLookups++
+					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[%q,%q]}`, staleMerge, baseSHA, oldHeadSHA40)), nil
+				case strings.Contains(ep, "/merge_requests/12/pipelines"):
+					return httpResp(200, nil, fmt.Sprintf(`[
+						{"id":10,"project_id":5,"sha":%q,"ref":"feat/x","status":"failed","source":"push"},
+						{"id":20,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"success","source":"merge_request_event"}
+					]`, sampleSHA40, staleMerge)), nil
+				case strings.Contains(ep, "/statuses"), strings.Contains(ep, "/notes"):
+					return httpResp(200, nil, `[]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+			})
+			snStale, err := cStaleDirect.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+			if err != nil || commitLookups != 1 {
+				t.Fatalf("stale direct got err=%v commitLookups=%d (want 1)", err, commitLookups)
+			}
+			if len(snStale.Checks) != 1 || snStale.Checks[0].ID != 10 || snStale.Checks[0].Conclusion != "failure" {
+				t.Fatalf("stale direct merged-results must not hide current H failure #10, got %+v", snStale.Checks)
+			}
+
+			// Fallback list with current merged-results failure MUST be attributed, checking ONLY latest synthetic commit.
+			fbLookups := 0
+			cFBCurrent := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				switch {
+				case ep == "projects/acme%2Fapp/merge_requests/12":
+					return httpResp(200, nil, mrJSON("")), nil
+				case ep == "projects/acme%2Fapp/repository/commits/"+currentMerge:
+					fbLookups++
+					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[%q,%q]}`, currentMerge, baseSHA, sampleSHA40)), nil
+				case ep == "projects/acme%2Fapp/repository/commits/"+olderMerge:
+					t.Fatalf("older synthetic commit must not be scanned")
+					return httpErrResp(1, 500, `{}`, ""), nil
+				case strings.Contains(ep, "/merge_requests/12/pipelines"):
+					return httpResp(200, nil, fmt.Sprintf(`[
+						{"id":19,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"success","source":"merge_request_event"},
+						{"id":21,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"failed","source":"merge_request_event"}
+					]`, olderMerge, currentMerge)), nil
+				case strings.Contains(ep, "/statuses"), strings.Contains(ep, "/notes"):
+					return httpResp(200, nil, `[]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+			})
+			snFB, err := cFBCurrent.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+			if err != nil || fbLookups != 1 || len(snFB.Checks) != 1 || snFB.Checks[0].ID != 21 || snFB.Checks[0].Conclusion != "failure" {
+				t.Fatalf("fallback current merged-results got err=%v lookups=%d checks=%+v", err, fbLookups, snFB.Checks)
+			}
+
+			// Fallback list with stale merged-results failure is rejected.
+			cFBStale := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				switch {
+				case ep == "projects/acme%2Fapp/merge_requests/12":
+					return httpResp(200, nil, mrJSON("")), nil
+				case ep == "projects/acme%2Fapp/repository/commits/"+staleMerge:
+					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[%q,%q]}`, staleMerge, baseSHA, oldHeadSHA40)), nil
+				case strings.Contains(ep, "/merge_requests/12/pipelines"):
+					return httpResp(200, nil, fmt.Sprintf(`[{"id":22,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"failed","source":"merge_request_event"}]`, staleMerge)), nil
+				case strings.Contains(ep, "/statuses"), strings.Contains(ep, "/notes"):
+					return httpResp(200, nil, `[]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+			})
+			snFBStale, err := cFBStale.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+			if err != nil || len(snFBStale.Checks) != 0 {
+				t.Fatalf("fallback stale merged-results must be rejected, got err=%v checks=%+v", err, snFBStale.Checks)
+			}
+
+			// Unconfirmed synthetic commit (parent_ids empty) returns ERR_FORGE_RESPONSE (never silent pass/skip).
+			cUnconf := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				ep := lastArg(c.args)
+				switch {
+				case ep == "projects/acme%2Fapp/merge_requests/12":
+					return httpResp(200, nil, mrJSON(fmt.Sprintf(`{"id":23,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"success","source":"merge_request_event"}`, staleMerge))), nil
+				case ep == "projects/acme%2Fapp/repository/commits/"+staleMerge:
+					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[]}`, staleMerge)), nil
+				case strings.Contains(ep, "/statuses"), strings.Contains(ep, "/notes"):
+					return httpResp(200, nil, `[]`), nil
+				}
+				return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+			})
+			_, err = cUnconf.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+			testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+		})
+
+		// 6) FetchCommitChecks: independent sources, same-(source, ref, sha) retry superseding residual statuses, order independence, and explicit parent/child grouping.
+		// Note: GitLab's default /pipelines?sha= endpoint excludes child pipelines unless present in the response;
+		// this verifies local grouping when both are returned, NOT default child scanning.
+		commitGroupCases := []struct {
+			name     string
+			pipes    string
+			statuses string
+			wantFail []int64
+			wantDrop string
+			wantKeep string
+		}{
+			{
+				name: "independent-web-and-retried-push-forward",
+				pipes: fmt.Sprintf(`[
 					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
 					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"},
 					{"id":102,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"web"}
-				]`, sampleSHA40, sampleSHA40, sampleSHA40)
-				if rev {
-					pipes = fmt.Sprintf(`[
-						{"id":102,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"web"},
-						{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"},
-						{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}
-					]`, sampleSHA40, sampleSHA40, sampleSHA40)
-				}
-				cInd := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+				]`, sampleSHA40, sampleSHA40, sampleSHA40),
+				statuses: fmt.Sprintf(`[
+					{"id":1,"name":"old-push-job","status":"failed","sha":%q,"pipeline_id":100},
+					{"id":2,"name":"new-push-job","status":"success","sha":%q,"pipeline_id":101},
+					{"id":3,"name":"web-job","status":"failed","sha":%q,"pipeline_id":102},
+					{"id":4,"name":"ext-check","status":"failed","sha":%q}
+				]`, sampleSHA40, sampleSHA40, sampleSHA40, sampleSHA40),
+				wantFail: []int64{102, 3, 4},
+				wantDrop: "commit_status:old-push-job",
+				wantKeep: "pipeline:pipeline:web",
+			},
+			{
+				name: "independent-web-and-retried-push-reverse",
+				pipes: fmt.Sprintf(`[
+					{"id":102,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"web"},
+					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"},
+					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}
+				]`, sampleSHA40, sampleSHA40, sampleSHA40),
+				statuses: fmt.Sprintf(`[
+					{"id":1,"name":"old-push-job","status":"failed","sha":%q,"pipeline_id":100},
+					{"id":2,"name":"new-push-job","status":"success","sha":%q,"pipeline_id":101},
+					{"id":3,"name":"web-job","status":"failed","sha":%q,"pipeline_id":102},
+					{"id":4,"name":"ext-check","status":"failed","sha":%q}
+				]`, sampleSHA40, sampleSHA40, sampleSHA40, sampleSHA40),
+				wantFail: []int64{102, 3, 4},
+				wantDrop: "commit_status:old-push-job",
+				wantKeep: "pipeline:pipeline:web",
+			},
+			{
+				name: "same-source-retry-recovers",
+				pipes: fmt.Sprintf(`[
+					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
+					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
+				]`, sampleSHA40, sampleSHA40),
+				statuses: fmt.Sprintf(`[
+					{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":100},
+					{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":101}
+				]`, sampleSHA40, sampleSHA40),
+				wantFail: nil,
+				wantDrop: "commit_status:old-job",
+			},
+			{
+				name: "grouping-keeps-child-failure-when-returned",
+				pipes: fmt.Sprintf(`[
+					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"},
+					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"parent_pipeline"}
+				]`, sampleSHA40, sampleSHA40),
+				statuses: `[]`,
+				wantFail: []int64{101},
+			},
+			{
+				name: "grouping-keeps-parent-failure-when-child-returned",
+				pipes: fmt.Sprintf(`[
+					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
+					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"parent_pipeline"}
+				]`, sampleSHA40, sampleSHA40),
+				statuses: `[]`,
+				wantFail: []int64{100},
+			},
+		}
+		for _, tc := range commitGroupCases {
+			t.Run("commit-checks-grouping/"+tc.name, func(t *testing.T) {
+				cg := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
 					ep := lastArg(c.args)
 					switch {
 					case strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?"):
-						return httpResp(200, nil, pipes), nil
+						return httpResp(200, nil, tc.pipes), nil
 					case strings.Contains(ep, "/statuses"):
-						return httpResp(200, nil, fmt.Sprintf(`[
-							{"id":1,"name":"old-push-job","status":"failed","sha":%q,"pipeline_id":100},
-							{"id":2,"name":"new-push-job","status":"success","sha":%q,"pipeline_id":101},
-							{"id":3,"name":"web-job","status":"failed","sha":%q,"pipeline_id":102},
-							{"id":4,"name":"ext-check","status":"failed","sha":%q}
-						]`, sampleSHA40, sampleSHA40, sampleSHA40, sampleSHA40)), nil
+						return httpResp(200, nil, tc.statuses), nil
 					}
 					return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
 				})
-				sum, err := cInd.FetchCommitChecks(ctx, sampleSHA40)
+				sum, err := cg.FetchCommitChecks(ctx, sampleSHA40)
 				if err != nil {
 					t.Fatalf("FetchCommitChecks err: %v", err)
 				}
@@ -541,81 +813,32 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 				for _, ch := range sum.Checks {
 					byKey[ch.Kind+":"+ch.Name] = ch
 				}
-				if _, dropped := byKey["commit_status:old-push-job"]; dropped {
-					t.Fatalf("superseded push pipeline #100 residual status should be dropped, got %+v", sum.Checks)
+				if tc.wantDrop != "" {
+					if _, exists := byKey[tc.wantDrop]; exists {
+						t.Fatalf("expected %s to be dropped, got %+v", tc.wantDrop, sum.Checks)
+					}
 				}
-				if p := byKey["pipeline:pipeline:push"]; p.ID != 101 || p.Conclusion != "success" {
-					t.Fatalf("expected retried push pipeline #101 success, got %+v", p)
+				if tc.wantKeep != "" {
+					if _, exists := byKey[tc.wantKeep]; !exists {
+						t.Fatalf("expected %s to be kept, got %+v", tc.wantKeep, sum.Checks)
+					}
 				}
-				if p := byKey["pipeline:pipeline:web"]; p.ID != 102 || p.Conclusion != "failure" {
-					t.Fatalf("independent web pipeline #102 failure must remain, got %+v", p)
+				if len(sum.Failures) != len(tc.wantFail) {
+					t.Fatalf("failures=%+v, want ids %v", sum.Failures, tc.wantFail)
 				}
-				if st := byKey["commit_status:ext-check"]; st.Conclusion != "failure" {
-					t.Fatalf("external status failure must remain, got %+v", st)
+				gotIDs := map[int64]bool{}
+				for _, f := range sum.Failures {
+					gotIDs[f.ID] = true
+				}
+				for _, id := range tc.wantFail {
+					if !gotIDs[id] {
+						t.Fatalf("missing expected failure id %d in %+v", id, sum.Failures)
+					}
 				}
 			})
 		}
 
-		// 7) Same-source retry recovery with zero residual failures passes cleanly, and child failure is NOT masked by parent success.
-		cRetryOK := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
-			ep := lastArg(c.args)
-			switch {
-			case strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?"):
-				return httpResp(200, nil, fmt.Sprintf(`[
-					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
-					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
-				]`, sampleSHA40, sampleSHA40)), nil
-			case strings.Contains(ep, "/statuses"):
-				return httpResp(200, nil, fmt.Sprintf(`[
-					{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":100},
-					{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":101}
-				]`, sampleSHA40, sampleSHA40)), nil
-			}
-			return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
-		})
-		sumOK, err := cRetryOK.FetchCommitChecks(ctx, sampleSHA40)
-		if err != nil || sumOK.HasPending || len(sumOK.Failures) != 0 {
-			t.Fatalf("expected retried commit checks to pass cleanly, got (%+v, %v)", sumOK, err)
-		}
-
-		cChildFail := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
-			ep := lastArg(c.args)
-			switch {
-			case strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?"):
-				return httpResp(200, nil, fmt.Sprintf(`[
-					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"},
-					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"parent_pipeline"}
-				]`, sampleSHA40, sampleSHA40)), nil
-			case strings.Contains(ep, "/statuses"):
-				return httpResp(200, nil, `[]`), nil
-			}
-			return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
-		})
-		sumCF, err := cChildFail.FetchCommitChecks(ctx, sampleSHA40)
-		if err != nil || len(sumCF.Failures) != 1 || sumCF.Failures[0].ID != 101 {
-			t.Fatalf("child pipeline failure must not be hidden by parent success, got (%+v, %v)", sumCF, err)
-		}
-
-		// 8) Parent failure must NOT be masked by child success.
-		cParentFail := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
-			ep := lastArg(c.args)
-			switch {
-			case strings.HasPrefix(ep, "projects/acme%2Fapp/pipelines?"):
-				return httpResp(200, nil, fmt.Sprintf(`[
-					{"id":100,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
-					{"id":101,"project_id":5,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"parent_pipeline"}
-				]`, sampleSHA40, sampleSHA40)), nil
-			case strings.Contains(ep, "/statuses"):
-				return httpResp(200, nil, `[]`), nil
-			}
-			return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
-		})
-		sumPF, err := cParentFail.FetchCommitChecks(ctx, sampleSHA40)
-		if err != nil || len(sumPF.Failures) != 1 || sumPF.Failures[0].ID != 100 {
-			t.Fatalf("parent pipeline failure must not be hidden by child success, got (%+v, %v)", sumPF, err)
-		}
-
-		// 9) Unreadable / truncated / invalid SHA / unknown status must return ERR_FORGE_* (never empty set).
+		// 9) Unreadable / truncated / invalid SHA / unknown status must return ERR_FORGE_* (never empty set) with paired recovery.
 		errMatrix := []struct {
 			name string
 			resp forge.ExecResult
@@ -629,14 +852,20 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 		}
 		for _, tc := range errMatrix {
 			t.Run("commit-pipeline-err/"+tc.name, func(t *testing.T) {
+				resp := tc.resp
 				ce := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
 					if strings.HasPrefix(lastArg(c.args), "projects/acme%2Fapp/pipelines?") {
-						return tc.resp, nil
+						return resp, nil
 					}
 					return httpResp(200, nil, `[]`), nil
 				})
 				_, err := ce.FetchCommitChecks(ctx, sampleSHA40)
 				testutil.AssertErrCode(t, err, tc.want)
+				resp = httpResp(200, nil, `[]`)
+				okSum, okErr := ce.FetchCommitChecks(ctx, sampleSHA40)
+				if okErr != nil || len(okSum.Checks) != 0 || okSum.HasPending || len(okSum.Failures) != 0 {
+					t.Fatalf("paired recovery failed: (%+v, %v)", okSum, okErr)
+				}
 			})
 		}
 

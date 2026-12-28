@@ -600,20 +600,19 @@ func ValidateTargetCommitArtifacts(r gitprobe.GitRunner, repoDir, targetCommit, 
 	return nil
 }
 
-// CommitHasWorkflows reports whether commitSHA's tree contains any .github/workflows/*.yml or *.yaml file.
-func CommitHasWorkflows(r gitprobe.GitRunner, repoDir, commitSHA string) bool {
-	return CommitHasWorkflowsForProvider(r, repoDir, commitSHA, "github")
-}
-
-// CommitHasWorkflowsForProvider reports whether commitSHA's tree contains the CI workflow file
-// recognized by provider ("gitlab" checks root blob .gitlab-ci.yml; "github" or "" checks .github/workflows/*.y(a)ml).
-func CommitHasWorkflowsForProvider(r gitprobe.GitRunner, repoDir, commitSHA, provider string) bool {
+// CommitHasWorkflows reports whether commitSHA's tree contains the CI workflow file recognized
+// by provider ("gitlab" checks root blob .gitlab-ci.yml; "github" or "" checks .github/workflows/*.y(a)ml).
+// Git read failures are returned explicitly and never treated as an absent workflow.
+func CommitHasWorkflows(r gitprobe.GitRunner, repoDir, commitSHA, provider string) (bool, error) {
 	r = defaultGitRunner(r)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "gitlab":
 		res, err := r.Run(repoDir, nil, "--no-optional-locks", "ls-tree", "-z", commitSHA, "--", ".gitlab-ci.yml")
-		if err != nil || res.ExitCode != 0 {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if res.ExitCode != 0 {
+			return false, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("read .gitlab-ci.yml at %s failed: %s", commitSHA, strings.TrimSpace(string(res.Stderr))))
 		}
 		for _, entry := range bytes.Split(res.Stdout, []byte{0}) {
 			if len(entry) == 0 {
@@ -625,24 +624,27 @@ func CommitHasWorkflowsForProvider(r gitprobe.GitRunner, repoDir, commitSHA, pro
 			}
 			fields := bytes.Fields(meta)
 			if len(fields) >= 2 && string(fields[1]) == "blob" {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	case "", "github":
 		res, err := r.Run(repoDir, nil, "--no-optional-locks", "ls-tree", "-r", "--name-only", "-z", commitSHA, "--", ".github/workflows")
-		if err != nil || res.ExitCode != 0 {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if res.ExitCode != 0 {
+			return false, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("read .github/workflows at %s failed: %s", commitSHA, strings.TrimSpace(string(res.Stderr))))
 		}
 		for _, raw := range bytes.Split(res.Stdout, []byte{0}) {
 			p := strings.ToLower(string(raw))
 			if strings.HasSuffix(p, ".yml") || strings.HasSuffix(p, ".yaml") {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -793,17 +795,26 @@ func Publish(ctx context.Context, opts PublishOptions) (PublishResult, error) {
 	}
 
 	// Remote CI enforcement (zero silent downgrade!).
-	hasWorkflows := CommitHasWorkflowsForProvider(r, opts.RepoRoot, opts.TargetCommit, opts.ForgeProvider)
-	needCI := opts.RequireChecks || ((opts.HasForge || opts.RepoSlug != "") && hasWorkflows)
+	// GitLab may report external or custom-path CI checks even without a root .gitlab-ci.yml,
+	// so resolved GitLab candidates always query WatchChecks while only root workflow or
+	// explicit --require-checks waits when the first result is empty.
+	hasWorkflows, wfErr := CommitHasWorkflows(r, opts.RepoRoot, opts.TargetCommit, opts.ForgeProvider)
+	if wfErr != nil {
+		return PublishResult{}, wfErr
+	}
+	isGitLab := strings.EqualFold(strings.TrimSpace(opts.ForgeProvider), "gitlab")
+	hasRemoteForge := opts.HasForge || opts.RepoSlug != ""
+	waitIfEmpty := opts.RequireChecks || hasWorkflows
+	needCI := opts.RequireChecks || (hasRemoteForge && (hasWorkflows || isGitLab))
 	ciStatus := "skipped_no_workflows"
 	if needCI {
 		if opts.WatchChecks == nil {
-			if opts.RequireChecks || opts.RepoSlug != "" {
+			if opts.RequireChecks || opts.RepoSlug != "" || isGitLab {
 				return PublishResult{}, errcode.New(errcode.ErrForgeUnavailable, "remote commit CI verification requires a configured GitHub/GitLab remote or --repo")
 			}
 			ciStatus = "skipped_non_forge_remote"
 		} else {
-			ciRes, ciErr := opts.WatchChecks(ctx, opts.TargetCommit, true)
+			ciRes, ciErr := opts.WatchChecks(ctx, opts.TargetCommit, waitIfEmpty)
 			if ciErr != nil {
 				// Propagate ERR_FORGE_* verbatim — NEVER downgrade!
 				return PublishResult{}, ciErr
