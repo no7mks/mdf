@@ -545,7 +545,7 @@ func buildDiffs(
 	ruleDeltas []RuleDelta,
 	applicableRules []scope.TreeRef,
 	prevSnap *ReviewedSnapshot,
-) ([]ChangedFile, []ChangedFile, []ApplicableRule, int, error) {
+) ([]ChangedFile, []ChangedFile, []ApplicableRule, []string, int, error) {
 	prevMap := make(map[string]scope.CodeReviewEntry)
 	if prevSnap != nil {
 		for _, pe := range prevSnap.Entries {
@@ -602,7 +602,7 @@ func buildDiffs(
 
 	batchMap, err := reader.ReadBatch(ctx, repoRoot, batchOIDs)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return nil, nil, nil, nil, 0, err
 	}
 
 	loadSide := func(path, mode, oid string, isCand bool, subDirty bool) (BatchObject, error) {
@@ -640,11 +640,11 @@ func buildDiffs(
 		e := ch.Entry
 		baseObj, err := loadSide(e.Path, e.BaseMode, e.BaseOID, false, false)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, nil, nil, nil, 0, err
 		}
 		candObj, err := loadSide(e.Path, e.CandMode, e.CandOID, true, e.SubmoduleDirty)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, nil, nil, nil, 0, err
 		}
 
 		cf := buildChangedFile(e.Path, ch.Module, ch.Reason, e.BaseMode, e.BaseOID, e.CandMode, e.CandOID, e.SubmoduleDirty, baseObj, candObj)
@@ -671,22 +671,23 @@ func buildDiffs(
 	for _, rd := range ruleDeltas {
 		baseObj, err := loadSide(rd.Path, rd.BaseMode, rd.BaseOID, false, false)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, nil, nil, nil, 0, err
 		}
 		candObj, err := loadSide(rd.Path, rd.CandMode, rd.CandOID, true, false)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, nil, nil, nil, 0, err
 		}
 		outRules = append(outRules, buildChangedFile(rd.Path, "", "review_rules_changed", rd.BaseMode, rd.BaseOID, rd.CandMode, rd.CandOID, false, baseObj, candObj))
 	}
 
 	var outApplicable []ApplicableRule
+	var ruleWarnings []string
 	if len(applicableRules) > 0 {
 		outApplicable = make([]ApplicableRule, 0, len(applicableRules))
 		for _, r := range applicableRules {
 			obj, err := loadSide(r.Path, r.Mode, r.OID, true, false)
 			if err != nil {
-				return nil, nil, nil, 0, err
+				return nil, nil, nil, nil, 0, err
 			}
 			ar := ApplicableRule{
 				Path:      r.Path,
@@ -697,13 +698,17 @@ func buildDiffs(
 				Oversized: obj.Oversized,
 			}
 			if !obj.Missing && !obj.IsBinary && !obj.Oversized {
-				ar.Content = string(obj.Data)
+				if isDirtyWorktree(r.Path) && r.OID != "" && r.Mode != "160000" && gitBlobSHA1(obj.Data) != r.OID {
+					ruleWarnings = append(ruleWarnings, fmt.Sprintf("review_rules entry %q content changed or normalized differently from oid %s; rerun mdf cr to refresh", r.Path, r.OID))
+				} else {
+					ar.Content = string(obj.Data)
+				}
 			}
 			outApplicable = append(outApplicable, ar)
 		}
 	}
 
-	return outChanged, outRules, outApplicable, totalBytes, nil
+	return outChanged, outRules, outApplicable, ruleWarnings, totalBytes, nil
 }
 
 func canComputeIncremental(prev, cur scope.CodeReviewEntry) bool {

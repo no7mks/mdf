@@ -300,7 +300,7 @@ func resolveApplicableDesignRules(tree gitprobe.TreeView, prefixes, scopePaths [
 		for _, sp := range scopePaths {
 			for name, mod := range mods {
 				for _, mp := range mod.EffectivePaths() {
-					if mp == "." || sp == mp || strings.HasPrefix(sp, mp+"/") || strings.HasPrefix(mp, sp+"/") {
+					if scope.PathMatchesPrefix(sp, mp) || scope.PathMatchesPrefix(mp, sp) {
 						touched[name] = struct{}{}
 						break
 					}

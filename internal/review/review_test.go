@@ -1256,12 +1256,30 @@ func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
 	}
 	ruleDeltas := []RuleDelta{{Path: "docs/rules.md", BaseMode: "100644", BaseOID: "ruleOld", CandMode: "100644", CandOID: "ruleNew"}}
 
-	cfs, rds, _, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wTree, "", changed, ruleDeltas, nil, prevSnap)
+	cfs, rds, _, _, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wTree, "", changed, ruleDeltas, nil, prevSnap)
 	if err != nil || len(cfs) != 4 || len(rds) != 1 || !strings.Contains(cfs[0].IncrementalDiff, "+v3") {
 		t.Fatalf("buildDiffs branches failed: cfs=%+v rds=%+v err=%v", cfs, rds, err)
 	}
+	// Dirty applicable rule simulating editor save after hash-object: mismatched bytes must yield empty Content + warning; matching bytes recover.
+	if err := os.MkdirAll(filepath.Join(wt, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "docs/dirty.md"), []byte("AFTER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeOID := gitBlobSHA1([]byte("BEFORE\n"))
+	afterOID := gitBlobSHA1([]byte("AFTER\n"))
+	wDirtyTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{"docs/dirty.md": {Mode: "100644", OID: beforeOID}})
+	_, _, arMismatch, warnMismatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, nil, []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: beforeOID}}, nil)
+	if err != nil || len(arMismatch) != 1 || arMismatch[0].Content != "" || len(warnMismatch) != 1 || !strings.Contains(warnMismatch[0], beforeOID) {
+		t.Fatalf("dirty rule OID mismatch failed: rules=%+v warns=%v err=%v", arMismatch, warnMismatch, err)
+	}
+	_, _, arMatch, warnMatch, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wDirtyTree, "", nil, nil, []scope.TreeRef{{Path: "docs/dirty.md", Mode: "100644", OID: afterOID}}, nil)
+	if err != nil || len(arMatch) != 1 || arMatch[0].Content != "AFTER\n" || len(warnMatch) != 0 {
+		t.Fatalf("dirty rule matching OID recovery failed: rules=%+v warns=%v err=%v", arMatch, warnMatch, err)
+	}
 	errReader := &memBatchReader{err: errcode.New(errcode.ErrInternal, "boom")}
-	if _, _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil, nil); err == nil {
+	if _, _, _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil, nil); err == nil {
 		t.Error("expected ReadBatch error propagation")
 	}
 

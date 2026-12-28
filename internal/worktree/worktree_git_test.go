@@ -2065,6 +2065,25 @@ modules:
 		t.Fatalf("design --review mismatch: hint=%+v err=%v", drHint, err)
 	}
 
+	// Root scope "." (and clean default with source_roots: ["."]) must include all module design rules.
+	rootCfg := strings.Replace(cfgYAML, "  - pkg\n", "  - .\n", 1)
+	writeWT(".mdf/config.yaml", rootCfg)
+	runGitWT(t, repo, "add", ".mdf/config.yaml")
+	runGitWT(t, repo, "commit", "-m", "chore: root source_roots")
+	for _, tc := range []worktree.DesignOptions{
+		{WorkDir: repo},
+		{WorkDir: repo, Paths: []string{"."}},
+		{WorkDir: repo, Review: true, Paths: []string{"."}},
+	} {
+		_, rHint, err := worktree.PrepareDesign(tc)
+		if err != nil || strings.Join(rHint.Rules, ",") != "docs/rules/design.md,pkg/api/design.md,pkg/core/a/design.md" {
+			t.Fatalf("root design scope %+v mismatch: hint=%+v err=%v", tc.Paths, rHint, err)
+		}
+	}
+	writeWT(".mdf/config.yaml", cfgYAML)
+	runGitWT(t, repo, "add", ".mdf/config.yaml")
+	runGitWT(t, repo, "commit", "-m", "chore: restore source_roots")
+
 	// Missing design rule emits warning without blocking design.
 	if err := os.Remove(filepath.Join(repo, "docs/rules/design.md")); err != nil {
 		t.Fatal(err)
@@ -2115,11 +2134,21 @@ modules:
 	}
 	testutil.AssertRepoUnchanged(t, migRepo, beforeMig)
 
-	// Corrupted .git file outside repo must still reject clarify with ERR_NOT_GIT_REPO.
+	// Corrupted .git file outside repo must still reject clarify with ERR_NOT_GIT_REPO, zero side effects, and recover when removed.
 	corruptDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(corruptDir, ".git"), []byte("gitdir: /nonexistent/path\n"), 0o644); err != nil {
+	corruptGit := filepath.Join(corruptDir, ".git")
+	if err := os.WriteFile(corruptGit, []byte("gitdir: /nonexistent/path\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	beforeCorrupt := testutil.SnapshotDir(t, corruptDir)
 	_, _, err = worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: corruptDir, Topic: "x"})
 	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
+	testutil.AssertRepoUnchanged(t, corruptDir, beforeCorrupt)
+	if err := os.Remove(corruptGit); err != nil {
+		t.Fatal(err)
+	}
+	recSolo, recHint, err := worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: corruptDir, Topic: "x"})
+	if err != nil || !recSolo.Standalone || !recHint.ReadOnly {
+		t.Fatalf("same-dir recovery after removing corrupt .git failed: res=%+v hint=%+v err=%v", recSolo, recHint, err)
+	}
 }

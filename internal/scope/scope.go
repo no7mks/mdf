@@ -404,6 +404,11 @@ func isDesignRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid boo
 	return matchesAnyPrefix(p, curCfg.DesignRules) || (baseValid && matchesAnyPrefix(p, baseCfg.DesignRules))
 }
 
+// CollectTreeRefs collects sorted unique tree entries matching any of prefixes.
+func CollectTreeRefs(tree gitprobe.TreeView, prefixes []string) []TreeRef {
+	return collectTreeRefs(tree, prefixes)
+}
+
 func collectTreeRefs(tree gitprobe.TreeView, prefixes []string) []TreeRef {
 	if len(prefixes) == 0 {
 		return nil
