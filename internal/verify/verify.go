@@ -2676,7 +2676,9 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				if mr.Status == "failed" {
 					entry := c.Modules[name]
 					entry.Status = "failed"
-					entry.FailedStep = "test"
+					if entry.FailedStep == "" {
+						entry.FailedStep = "test"
+					}
 					entry.FailedTests = allPlans[name].Targets
 					entry.SuiteError = allPlans[name].SuiteError
 					entry.UpdatedAt = nowStr
@@ -2704,7 +2706,9 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 						entry = *c.Repo
 					}
 					entry.Status = "failed"
-					entry.FailedStep = "test"
+					if entry.FailedStep == "" {
+						entry.FailedStep = "test"
+					}
 					entry.FailedTests = repoPlan.Targets
 					entry.SuiteError = repoPlan.SuiteError
 					entry.UpdatedAt = nowStr

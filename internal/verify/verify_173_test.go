@@ -674,40 +674,74 @@ func TestIssue173GoJSONSafetyAndRerunMatrix(t *testing.T) {
 	})
 
 	t.Run("unknown_flag_falls_back_honestly", func(t *testing.T) {
-		t.Parallel()
-		root := testutil.InitTempGitRepo(t)
-		runLog := filepath.Join(t.TempDir(), "runs.log")
-		writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: \"go test -count=1 ./pkg/... -customflag val\"\n")
-		writeFileRel(t, root, "go.mod", "module example.com/u173\n\ngo 1.23\n")
-		writeFileRel(t, root, "pkg/a/a_test.go", fmt.Sprintf("package a\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\nvar _ = flag.String(\"customflag\", \"\", \"\")\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"a:TestSame\\n\"); _ = f.Close() }\n", runLog))
-		writeB := func(fail bool) {
-			fLine := ""
-			if fail {
-				fLine = `t.Fatalf("BOOM_U_173")`
-			}
-			writeFileRel(t, root, "pkg/b/b_test.go", fmt.Sprintf("package b\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\nvar _ = flag.String(\"customflag\", \"\", \"\")\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"b:TestSame\\n\"); _ = f.Close(); %s }\n", runLog, fLine))
-		}
-		writeB(true)
-		runGit(t, root, "add", ".")
-		runGit(t, root, "commit", "-m", "init")
-		runGit(t, root, "branch", "-M", "v4")
-		runGit(t, root, "checkout", "-b", "feat/u173")
-		writeFileRel(t, root, "pkg/b/touch.go", "package b\n")
-		runGit(t, root, "add", "pkg/b/touch.go")
-		runGit(t, root, "commit", "-m", "feat: touch")
+		for _, tc := range []struct {
+			name      string
+			flagArg   string
+			repoLevel bool
+		}{
+			{name: "separate_value", flagArg: "-customflag val"},
+			{name: "equals_value", flagArg: "-customflag=value"},
+			{name: "bool_flag", flagArg: "-update", repoLevel: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				root := testutil.InitTempGitRepo(t)
+				runLog := filepath.Join(t.TempDir(), "runs.log")
+				testCmd := fmt.Sprintf("go test -count=1 ./pkg/... %s", tc.flagArg)
+				cfgText := fmt.Sprintf("trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: %q\n", testCmd)
+				if tc.repoLevel {
+					cfgText = fmt.Sprintf("trunk: v4\nverification:\n  test_cmd: %q\nmodules:\n  app:\n    path: pkg\n", testCmd)
+				}
+				writeFileRel(t, root, ".mdf/config.yaml", cfgText)
+				writeFileRel(t, root, "go.mod", "module example.com/u173\n\ngo 1.23\n")
+				flagDecl := `var _ = flag.String("customflag", "", "")`
+				if tc.flagArg == "-update" {
+					flagDecl = `var _ = flag.Bool("update", false, "")`
+				}
+				writeFileRel(t, root, "pkg/a/a_test.go", fmt.Sprintf("package a\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\n%s\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"a:TestSame\\n\"); _ = f.Close() }\nfunc TestOther(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"a:TestOther\\n\"); _ = f.Close() }\n", flagDecl, runLog, runLog))
+				writeB := func(fail bool) {
+					fLine := ""
+					if fail {
+						fLine = `t.Fatalf("BOOM_U_173")`
+					}
+					writeFileRel(t, root, "pkg/b/b_test.go", fmt.Sprintf("package b\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\n%s\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"b:TestSame\\n\"); _ = f.Close(); %s }\nfunc TestOther(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"b:TestOther\\n\"); _ = f.Close() }\n", flagDecl, runLog, fLine, runLog))
+				}
+				writeB(true)
+				runGit(t, root, "add", ".")
+				runGit(t, root, "commit", "-m", "init")
+				runGit(t, root, "branch", "-M", "v4")
+				runGit(t, root, "checkout", "-b", "feat/u173")
+				writeFileRel(t, root, "pkg/b/touch.go", "package b\n")
+				runGit(t, root, "add", "pkg/b/touch.go")
+				runGit(t, root, "commit", "-m", "feat: touch")
 
-		repo, eff, probe := probeAndOpts(t, root)
-		_, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
-		testutil.AssertErrCode(t, err, ErrVerifyFailed)
-		writeB(false)
-		repo, eff, probe = probeAndOpts(t, root)
-		repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
-		if err != nil || !repR.OK {
-			t.Fatalf("rerun failed: rep=%+v err=%v", repR, err)
-		}
-		mr := repR.Modules[0]
-		if mr.RerunStrategy != "module_full_test_cmd" || mr.PreciseFilter == nil || *mr.PreciseFilter {
-			t.Fatalf("unknown flag must fall back with precise_filter=false, got %+v", mr)
+				repo, eff, probe := probeAndOpts(t, root)
+				_, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+				testutil.AssertErrCode(t, err, ErrVerifyFailed)
+				writeB(false)
+				_ = os.Remove(runLog)
+				repo, eff, probe = probeAndOpts(t, root)
+				repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
+				if err != nil || !repR.OK {
+					t.Fatalf("rerun failed: rep=%+v err=%v", repR, err)
+				}
+				var mr ModuleReport
+				if tc.repoLevel {
+					mr = *repR.RepoVerification
+				} else {
+					mr = repR.Modules[0]
+				}
+				if mr.RerunStrategy != "module_full_test_cmd" || mr.PreciseFilter == nil || *mr.PreciseFilter {
+					t.Fatalf("unknown flag %q must fall back with precise_filter=false, got %+v", tc.flagArg, mr)
+				}
+				runsBytes, _ := os.ReadFile(runLog)
+				runs := string(runsBytes)
+				for _, want := range []string{"a:TestSame", "a:TestOther", "b:TestSame", "b:TestOther"} {
+					if !strings.Contains(runs, want) {
+						t.Fatalf("fallback for %q should run full suite (missing %q), got:\n%s", tc.flagArg, want, runs)
+					}
+				}
+			})
 		}
 	})
 
@@ -821,30 +855,97 @@ func TestIssue173InRepoTmpDirAndRerunLogAttribution(t *testing.T) {
 		t.Fatalf("repo worktree must remain clean, got: %s", string(stOut))
 	}
 
-	// 2) A -> B -> A: failed rerun on B must NOT attach B's log P2 to A's full InputDigest.
-	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
-	repoB, effB, probeB := probeAndOpts(t, root)
-	repB, err := Run(context.Background(), Options{
-		Repo: repoB, EffectiveConfig: effB, Probe: probeB,
-		RerunFailed: true, PersistFailureLogs: true,
-		Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
-			return CommandResult{ExitCode: 1, Stderr: []byte("LOG_B_RERUN_173")}, nil
-		}},
-	})
-	testutil.AssertErrCode(t, err, ErrVerifyFailed)
-	p2 := repB.Modules[0].LogPath
-	if p2 == "" || p2 == p1 {
-		t.Fatalf("expected distinct rerun failure log P2, got p1=%q p2=%q", p1, p2)
-	}
-	t.Cleanup(func() { _ = os.Remove(p2) })
-	chkB, _ := CheckCache(Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Candidate: CandidateWorktree})
-	if len(chkB.FailureLogs) != 0 {
-		t.Fatalf("status on B must not surface A's digest log, got %+v", chkB.FailureLogs)
-	}
-	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
-	repoA2, effA2, probeA2 := probeAndOpts(t, root)
-	chkA2, _ := CheckCache(Options{Repo: repoA2, EffectiveConfig: effA2, Probe: probeA2, Candidate: CandidateWorktree})
-	if len(chkA2.FailureLogs) != 1 || chkA2.FailureLogs[0].Path != p1 {
-		t.Fatalf("status restored on A must still point to P1=%q, got %+v", p1, chkA2.FailureLogs)
+	// 2) A (lint fail P1) -> B (rerun test fail P2) -> A (status must still report (lint, P1)), for both module and repo scopes.
+	for _, repoLevel := range []bool{false, true} {
+		label := "module"
+		if repoLevel {
+			label = "repo"
+		}
+		t.Run("preserve_failed_step_"+label, func(t *testing.T) {
+			r := testutil.InitTempGitRepo(t)
+			cfg := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    lint_cmd: \"echo lint\"\n    test_cmd: \"echo test\"\n"
+			if repoLevel {
+				cfg = "trunk: v4\nverification:\n  lint_cmd: \"echo lint\"\n  test_cmd: \"echo test\"\nmodules:\n  a:\n    path: pkg/a\n"
+			}
+			writeFileRel(t, r, ".mdf/config.yaml", cfg)
+			writeFileRel(t, r, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+			runGit(t, r, "add", ".")
+			runGit(t, r, "commit", "-m", "init")
+			runGit(t, r, "branch", "-M", "v4")
+			runGit(t, r, "checkout", "-b", "feat/lintstep-"+label)
+			writeFileRel(t, r, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+			runGit(t, r, "add", "pkg/a/a.go")
+			runGit(t, r, "commit", "-m", "feat: A")
+
+			rpA, efA, prA := probeAndOpts(t, r)
+			repA, err := Run(context.Background(), Options{
+				Repo: rpA, EffectiveConfig: efA, Probe: prA,
+				PersistFailureLogs: true,
+				Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+					return CommandResult{ExitCode: 7, Stderr: []byte("LINT_ERR_173")}, nil
+				}},
+			})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			var p1 string
+			if repoLevel {
+				p1 = repA.RepoVerification.LogPath
+			} else {
+				p1 = repA.Modules[0].LogPath
+			}
+			if p1 == "" {
+				t.Fatalf("expected P1 lint log path")
+			}
+			t.Cleanup(func() { _ = os.Remove(p1) })
+
+			writeFileRel(t, r, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+			rpB, efB, prB := probeAndOpts(t, r)
+			repB, err := Run(context.Background(), Options{
+				Repo: rpB, EffectiveConfig: efB, Probe: prB,
+				RerunFailed: true, PersistFailureLogs: true,
+				Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+					return CommandResult{ExitCode: 9, Stderr: []byte("TEST_RERUN_ERR_173")}, nil
+				}},
+			})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			var p2 string
+			if repoLevel {
+				p2 = repB.RepoVerification.LogPath
+			} else {
+				p2 = repB.Modules[0].LogPath
+			}
+			if p2 == "" || p2 == p1 {
+				t.Fatalf("expected distinct P2 rerun log path, got p1=%q p2=%q", p1, p2)
+			}
+			t.Cleanup(func() { _ = os.Remove(p2) })
+			chkB, _ := CheckCache(Options{Repo: rpB, EffectiveConfig: efB, Probe: prB, Candidate: CandidateWorktree})
+			if len(chkB.FailureLogs) != 0 {
+				t.Fatalf("status on B must not surface A's digest log, got %+v", chkB.FailureLogs)
+			}
+
+			writeFileRel(t, r, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+			rpA2, efA2, prA2 := probeAndOpts(t, r)
+			chkA2, _ := CheckCache(Options{Repo: rpA2, EffectiveConfig: efA2, Probe: prA2, Candidate: CandidateWorktree})
+			if len(chkA2.FailureLogs) != 1 || chkA2.FailureLogs[0].Path != p1 || chkA2.FailureLogs[0].Step != "lint" {
+				t.Fatalf("status restored on A must keep (lint, P1=%q), got %+v", p1, chkA2.FailureLogs)
+			}
+			if body, _ := os.ReadFile(p1); !strings.Contains(string(body), "LINT_ERR_173") {
+				t.Fatalf("P1 should still contain original lint error, got %q", string(body))
+			}
+
+			// Recovery clears failure logs.
+			repRec, err := Run(context.Background(), Options{
+				Repo: rpA2, EffectiveConfig: efA2, Probe: prA2,
+				Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+					return CommandResult{ExitCode: 0}, nil
+				}},
+			})
+			if err != nil || !repRec.OK {
+				t.Fatalf("recovery failed: rep=%+v err=%v", repRec, err)
+			}
+			chkRec, _ := CheckCache(Options{Repo: rpA2, EffectiveConfig: efA2, Probe: prA2, Candidate: CandidateWorktree})
+			if !chkRec.AllCached || len(chkRec.FailureLogs) != 0 {
+				t.Fatalf("recovery should clear failure logs: %+v", chkRec)
+			}
+		})
 	}
 }

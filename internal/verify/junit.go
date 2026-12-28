@@ -652,52 +652,17 @@ func isValidEnvAssignment(tok string) bool {
 	return true
 }
 
-// parseSimpleGoTest verifies whether testCmd is eligible for shell-free targeted_argv execution (B1).
-func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
-	env, rest, _, ok = parseGoTestCmd(testCmd, false)
-	return env, rest, ok
-}
-
 // parseGoTestForJSON verifies whether testCmd is a plain, unfiltered `go test` command
 // suitable for JSON test-event collection (either already emitting -json or safe to append -json).
 func parseGoTestForJSON(testCmd string) (env []string, rest []string, hasJSON bool, ok bool) {
-	return parseGoTestCmd(testCmd, true)
+	return parseGoTestCmd(testCmd, false)
 }
 
 // parseGoTestForRerun verifies whether testCmd is eligible for targeted `go test -json -count=1` rerun,
 // sharing the exact PATH/-C/shell-metachar safety rules as parseGoTestForJSON while rejecting non-1 -count.
 func parseGoTestForRerun(testCmd string) (env []string, rest []string, ok bool) {
 	env, rest, _, ok = parseGoTestCmd(testCmd, true)
-	if !ok {
-		return nil, nil, false
-	}
-	for j := 0; j < len(rest); j++ {
-		tok := rest[j]
-		if !strings.HasPrefix(tok, "-") || tok == "-" {
-			continue
-		}
-		norm := tok
-		if strings.HasPrefix(norm, "--") {
-			norm = norm[1:]
-		}
-		flagName, flagVal, hasEq := norm, "", false
-		if eq := strings.IndexByte(norm, '='); eq >= 0 {
-			flagName, flagVal, hasEq = norm[:eq], norm[eq+1:], true
-		}
-		if flagName == "-count" || flagName == "-test.count" {
-			if hasEq {
-				if flagVal != "1" {
-					return nil, nil, false
-				}
-			} else {
-				if j+1 >= len(rest) || rest[j+1] != "1" {
-					return nil, nil, false
-				}
-				j++
-			}
-		}
-	}
-	return env, rest, true
+	return env, rest, ok
 }
 
 func isPathEnvOverride(entry string) bool {
@@ -712,7 +677,7 @@ func isPathEnvOverride(entry string) bool {
 	return key == "PATH"
 }
 
-func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string, hasJSON bool, ok bool) {
+func parseGoTestCmd(testCmd string, requireUnitCount bool) (env []string, rest []string, hasJSON bool, ok bool) {
 	if strings.TrimSpace(testCmd) == "" || strings.ContainsAny(testCmd, forbiddenShellChars) {
 		return nil, nil, false, false
 	}
@@ -755,9 +720,6 @@ func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string
 			return nil, nil, false, false
 		}
 		if flagName == "-json" || flagName == "-test.json" {
-			if !allowJSON {
-				return nil, nil, false, false
-			}
 			if hasEq {
 				b, err := strconv.ParseBool(flagVal)
 				if err != nil || !b {
@@ -770,7 +732,7 @@ func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string
 		if incompatibleGoTestFlags[flagName] {
 			return nil, nil, false, false
 		}
-		if !allowJSON && (flagName == "-count" || flagName == "-test.count") {
+		if requireUnitCount && (flagName == "-count" || flagName == "-test.count") {
 			if hasEq {
 				if flagVal != "1" {
 					return nil, nil, false, false
@@ -906,42 +868,41 @@ func splitGoTestFlagsAndPkgs(rest []string) (flags []string, origPkgs []string, 
 		if strings.HasPrefix(norm, "--") {
 			norm = norm[1:]
 		}
+		flagName, flagVal, hasEq := norm, "", false
 		if eq := strings.IndexByte(norm, '='); eq >= 0 {
-			flagName := norm[:eq]
-			flagVal := norm[eq+1:]
-			if (flagName == "-json" || flagName == "-test.json") && flagVal == "true" {
-				continue
+			flagName, flagVal, hasEq = norm[:eq], norm[eq+1:], true
+		}
+		if flagName == "-json" || flagName == "-test.json" {
+			if hasEq {
+				if b, err := strconv.ParseBool(flagVal); err != nil || !b {
+					return nil, nil, false
+				}
 			}
-			if (flagName == "-count" || flagName == "-test.count") && flagVal == "1" {
-				continue
-			}
+			continue
+		}
+		if goTestBoolFlags[flagName] {
 			flags = append(flags, tok)
 			continue
 		}
-		if norm == "-json" || norm == "-test.json" {
-			continue
-		}
-		if goTestBoolFlags[norm] {
-			flags = append(flags, tok)
-			continue
-		}
-		if goTestValueFlags[norm] {
-			if (norm == "-count" || norm == "-test.count") && i+1 < len(rest) && rest[i+1] == "1" {
-				i++
-				continue
+		if goTestValueFlags[flagName] {
+			if flagName == "-count" || flagName == "-test.count" {
+				if hasEq && flagVal == "1" {
+					continue
+				}
+				if !hasEq && i+1 < len(rest) && rest[i+1] == "1" {
+					i++
+					continue
+				}
 			}
 			flags = append(flags, tok)
-			if i+1 < len(rest) {
+			if !hasEq && i+1 < len(rest) {
 				i++
 				flags = append(flags, rest[i])
 			}
 			continue
 		}
-		// Unknown flag without '=': if followed by a non-flag token, conservatively refuse rewrite.
-		if i+1 < len(rest) && !strings.HasPrefix(rest[i+1], "-") {
-			return nil, nil, false
-		}
-		flags = append(flags, tok)
+		// Any unrecognized flag (value, =value, or boolean) must not be reordered before package args.
+		return nil, nil, false
 	}
 	return flags, origPkgs, canReplace
 }
