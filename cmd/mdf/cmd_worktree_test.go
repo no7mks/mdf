@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -248,5 +249,12 @@ func TestWorktreeCommandsRegisteredAndInProcessPaths(t *testing.T) {
 	testutil.AssertErrCode(t, runImplement(nonGitCtx, []string{"--bogus"}), errcode.ErrInvalidUsage)
 	testutil.AssertErrCode(t, runImplement(nonGitCtx, nil), errcode.ErrNotGitRepo)
 	testutil.AssertErrCode(t, runClarify(nonGitCtx, nil), errcode.ErrInvalidUsage)
-	testutil.AssertErrCode(t, runClarify(nonGitCtx, []string{"topic"}), errcode.ErrNotGitRepo)
+	testutil.AssertErrCode(t, runClarify(nonGitCtx, []string{"--against", "v4", "topic"}), errcode.ErrNotGitRepo)
+	var soloOut bytes.Buffer
+	if err := runClarify(&Context{Stdout: &soloOut, Stderr: &bytes.Buffer{}, WorkDir: nonGitCtx.WorkDir, Registry: defaultRegistry}, []string{"topic"}); err != nil {
+		t.Fatalf("standalone clarify failed: %v", err)
+	}
+	if !strings.Contains(soloOut.String(), `"standalone": true`) {
+		t.Fatalf("expected standalone true in clarify JSON, got:\n%s", soloOut.String())
+	}
 }

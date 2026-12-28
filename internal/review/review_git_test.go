@@ -613,11 +613,14 @@ modules:
 
 	opts = probeAndOpts(t, repo, "feat-base", review.CandidateWorktree)
 	before := testutil.SnapshotDir(t, repo)
-	_, _, chkErr := review.CheckGate(context.Background(), opts)
+	_, chkHint, chkErr := review.CheckGate(context.Background(), opts)
 	testutil.AssertErrCode(t, chkErr, review.ErrReviewBlocked)
 	staleRep, staleHint, staleErr := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep1.CodeDigest})
 	testutil.AssertErrCode(t, staleErr, review.ErrReviewBlocked)
 	testutil.AssertRepoUnchanged(t, repo, before)
+	if chkHint == nil || len(chkHint.Scope) != 1 || chkHint.Scope[0] != "pkg/base/base.go" {
+		t.Fatalf("CheckGate reference-only hint must fallback to base Reference path: hint=%+v", chkHint)
+	}
 	if staleRep.ReferenceCount != 1 || len(staleRep.Groups) != 1 || staleHint == nil || len(staleHint.Scope) != 1 || staleHint.Scope[0] != "pkg/base/base.go" {
 		t.Fatalf("stale Record drift pack must surface base reference/group/hint: rep=%+v hint=%+v", staleRep, staleHint)
 	}
@@ -625,6 +628,9 @@ modules:
 	rep2, hint2, err := review.Run(context.Background(), opts)
 	if err != nil || rep2.Action != "review_required" || rep2.ReferenceCount != 1 || rep2.Reference[0].Path != "pkg/base/base.go" || rep2.UnchangedCount != 1 || hint2 == nil || len(hint2.Scope) != 1 || hint2.Scope[0] != "pkg/base/base.go" {
 		t.Fatalf("downstream contract change must surface only base as Reference: rep=%+v hint=%+v err=%v", rep2, hint2, err)
+	}
+	if strings.Join(chkHint.Rules, ",") != strings.Join(hint2.Rules, ",") {
+		t.Fatalf("CheckGate reference-only rules %v != pack rules %v", chkHint.Rules, hint2.Rules)
 	}
 	if rec, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: rep2.CodeDigest}); err != nil || !rec.PassGate {
 		t.Fatalf("in-place recovery after contract v2 failed: rec=%+v err=%v", rec, err)
@@ -649,5 +655,320 @@ modules:
 	}
 	if rec, _, err := review.Record(context.Background(), opts, review.RecordInput{CodeDigest: repG.CodeDigest}); err != nil || !rec.PassGate {
 		t.Fatalf("recovery after global rule failed: rec=%+v err=%v", rec, err)
+	}
+}
+
+func TestGitCRApplicableRulesHeadVsWorktreeAndIncremental(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+design_rules:
+  - docs/rules/design.md
+review_rules:
+  - docs/review/global.md
+  - pkg/a/rules.md
+  - pkg/b/rules.md
+modules:
+  a:
+    path: pkg/a
+  b:
+    path: pkg/b
+`
+	writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+	writeFile(t, repo, "docs/rules/design.md", "DESIGN_ONLY_V1\n")
+	writeFile(t, repo, "docs/review/global.md", "RULE_IN_HEAD_V1\n")
+	writeFile(t, repo, "pkg/a/rules.md", "PKG_A_RULE_V1\n")
+	writeFile(t, repo, "pkg/b/rules.md", "PKG_B_RULE_V1\n")
+	writeFile(t, repo, "pkg/a/a.go", "package a\nfunc A() int { return 1 }\n")
+	writeFile(t, repo, "pkg/b/b.go", "package b\nfunc B() int { return 1 }\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: baseline")
+
+	runGit(t, repo, "checkout", "-b", "feat/rules-sync")
+	// Round 1: modify only pkg/a/a.go and commit (H1).
+	writeFile(t, repo, "pkg/a/a.go", "package a\nfunc A() int { return 2 }\n")
+	runGit(t, repo, "add", "pkg/a/a.go")
+	runGit(t, repo, "commit", "-m", "feat: update a")
+
+	// Diverge worktree global rule from HEAD (W has RULE_IN_WT_V2, H has RULE_IN_HEAD_V1).
+	writeFile(t, repo, "docs/review/global.md", "RULE_IN_WT_V2\n")
+	headGlobalOID := runGit(t, repo, "rev-parse", "HEAD:docs/review/global.md")
+	wtGlobalOID := runGit(t, repo, "hash-object", "docs/review/global.md")
+
+	findRule := func(rules []review.ApplicableRule, p string) (review.ApplicableRule, bool) {
+		for _, r := range rules {
+			if r.Path == p {
+				return r, true
+			}
+		}
+		return review.ApplicableRule{}, false
+	}
+
+	// Round 1 HEAD view: must deliver global (H version) + pkg/a, NOT pkg/b, NOT design_rules.
+	optsH1 := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateHead)
+	repH1, hintH1, err := review.Run(context.Background(), optsH1)
+	if err != nil {
+		t.Fatalf("round 1 head pack failed: %v", err)
+	}
+	if len(repH1.ReviewRuleDiffs) != 0 {
+		t.Fatalf("round 1 should have empty ReviewRuleDiffs, got %+v", repH1.ReviewRuleDiffs)
+	}
+	if gr, ok := findRule(repH1.ReviewRules, "docs/review/global.md"); !ok || gr.Source != review.CandidateHead || gr.OID != headGlobalOID || strings.TrimSpace(gr.Content) != "RULE_IN_HEAD_V1" {
+		t.Fatalf("round 1 HEAD global rule mismatch: found=%v rule=%+v wantOID=%s", ok, gr, headGlobalOID)
+	}
+	if _, ok := findRule(repH1.ReviewRules, "pkg/a/rules.md"); !ok {
+		t.Fatalf("round 1 HEAD missing pkg/a/rules.md: %+v", repH1.ReviewRules)
+	}
+	if _, ok := findRule(repH1.ReviewRules, "pkg/b/rules.md"); ok {
+		t.Fatalf("round 1 HEAD must exclude unrelated pkg/b/rules.md: %+v", repH1.ReviewRules)
+	}
+	if _, ok := findRule(repH1.ReviewRules, "docs/rules/design.md"); ok {
+		t.Fatalf("design_rules must never enter CR ReviewRules: %+v", repH1.ReviewRules)
+	}
+	if hintH1 == nil || strings.Join(hintH1.Rules, ",") != "docs/review/global.md,pkg/a/rules.md" {
+		t.Fatalf("round 1 HEAD hint.Rules = %+v", hintH1)
+	}
+
+	// CheckGate blocked delivers metadata-only rules (no Content), hint.Rules, and zero repo side effects.
+	beforeChk := testutil.SnapshotDir(t, repo)
+	chkRep, chkHint, chkErr := review.CheckGate(context.Background(), optsH1)
+	testutil.AssertErrCode(t, chkErr, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, beforeChk)
+	if chkHint == nil || strings.Join(chkHint.Rules, ",") != "docs/review/global.md,pkg/a/rules.md" {
+		t.Fatalf("CheckGate hint.Rules mismatch: %+v", chkHint)
+	}
+	for _, r := range chkRep.ReviewRules {
+		if r.Content != "" {
+			t.Fatalf("CheckGate must not load rule body content, got %+v", r)
+		}
+	}
+
+	// Round 1 Worktree view: must deliver W version matching W's code_digest.
+	optsW1 := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateWorktree)
+	repW1, hintW1, err := review.Run(context.Background(), optsW1)
+	if err != nil {
+		t.Fatalf("round 1 worktree pack failed: %v", err)
+	}
+	if gr, ok := findRule(repW1.ReviewRules, "docs/review/global.md"); !ok || gr.Source != review.CandidateWorktree || gr.OID != wtGlobalOID || strings.TrimSpace(gr.Content) != "RULE_IN_WT_V2" {
+		t.Fatalf("round 1 WT global rule mismatch: found=%v rule=%+v wantOID=%s", ok, gr, wtGlobalOID)
+	}
+	if repW1.CodeDigest == repH1.CodeDigest {
+		t.Fatalf("HEAD and WT digests must differ when rule content differs")
+	}
+	if hintW1 == nil || strings.Join(hintW1.Rules, ",") != "docs/review/global.md,pkg/a/rules.md" {
+		t.Fatalf("round 1 WT hint.Rules = %+v", hintW1)
+	}
+
+	// Record round 1 HEAD, then verify editing design_rules keeps BOTH H gate and W digest/rules isolated.
+	if _, _, err := review.Record(context.Background(), optsH1, review.RecordInput{CodeDigest: repH1.CodeDigest}); err != nil {
+		t.Fatalf("record round 1 HEAD failed: %v", err)
+	}
+	writeFile(t, repo, "docs/rules/design.md", "DESIGN_ONLY_V2\n")
+	optsH1AfterDesign := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateHead)
+	if chkAfter, _, err := review.CheckGate(context.Background(), optsH1AfterDesign); err != nil || !chkAfter.PassGate || chkAfter.CodeDigest != repH1.CodeDigest {
+		t.Fatalf("design_rules edit must not invalidate CR HEAD gate/digest: rep=%+v err=%v", chkAfter, err)
+	}
+	optsW1AfterDesign := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateWorktree)
+	repW1AfterDesign, hintW1AfterDesign, err := review.Run(context.Background(), optsW1AfterDesign)
+	if err != nil || repW1AfterDesign.CodeDigest != repW1.CodeDigest || strings.Join(hintW1AfterDesign.Rules, ",") != strings.Join(hintW1.Rules, ",") {
+		t.Fatalf("design_rules edit must not pollute CR worktree digest/rules: before=%s after=%s hint=%+v err=%v", repW1.CodeDigest, repW1AfterDesign.CodeDigest, hintW1AfterDesign, err)
+	}
+
+	// Round 2 incremental: modify pkg/b/b.go and commit as H2 (global rule in H2 becomes RULE_IN_HEAD_V2, W stays RULE_IN_WT_V3).
+	writeFile(t, repo, "pkg/b/b.go", "package b\nfunc B() int { return 2 }\n")
+	writeFile(t, repo, "docs/review/global.md", "RULE_IN_HEAD_V2\n")
+	runGit(t, repo, "add", "pkg/b/b.go", "docs/review/global.md")
+	runGit(t, repo, "commit", "-m", "feat: update b and head rule v2")
+	head2GlobalOID := runGit(t, repo, "rev-parse", "HEAD:docs/review/global.md")
+
+	// Delete global rule from worktree to verify CandidateHead still reads H2 object cleanly.
+	if err := os.Remove(filepath.Join(repo, "docs/review/global.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	// R2 drift response carries applicable rules, hint.Rules, zero repo side effects, and recovers with new digest.
+	optsH2 := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateHead)
+	beforeR2 := testutil.SnapshotDir(t, repo)
+	r2Rep, r2Hint, r2Err := review.Record(context.Background(), optsH2, review.RecordInput{CodeDigest: repH1.CodeDigest})
+	testutil.AssertErrCode(t, r2Err, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, beforeR2)
+	if r2Rep.Reason != "code_digest_mismatch" || r2Hint == nil || len(r2Hint.Rules) == 0 {
+		t.Fatalf("R2 drift must carry rules: rep=%+v hint=%+v", r2Rep, r2Hint)
+	}
+	if gr, ok := findRule(r2Rep.ReviewRules, "docs/review/global.md"); !ok || gr.Source != review.CandidateHead || gr.OID != head2GlobalOID || strings.TrimSpace(gr.Content) != "RULE_IN_HEAD_V2" {
+		t.Fatalf("round 2 HEAD global rule mismatch with deleted W file: found=%v rule=%+v wantOID=%s", ok, gr, head2GlobalOID)
+	}
+	if _, ok := findRule(r2Rep.ReviewRules, "pkg/b/rules.md"); !ok {
+		t.Fatalf("round 2 HEAD missing pkg/b/rules.md: %+v", r2Rep.ReviewRules)
+	}
+	if recH2, _, err := review.Record(context.Background(), optsH2, review.RecordInput{CodeDigest: r2Rep.CodeDigest}); err != nil || !recH2.PassGate {
+		t.Fatalf("R2 same-site recovery failed: rep=%+v err=%v", recH2, err)
+	}
+
+	// Worktree view with deleted global rule emits missing rule warning while preserving MISSING tombstone digest.
+	optsW2 := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateWorktree)
+	repW2, _, err := review.Run(context.Background(), optsW2)
+	if err != nil {
+		t.Fatalf("round 2 WT pack with deleted rule failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(repW2.Warnings, "\n"), `review_rules entry "docs/review/global.md" matches no files`) {
+		t.Fatalf("expected missing rule warning for deleted W rule, got %v", repW2.Warnings)
+	}
+	if len(repW2.ReviewRuleDiffs) == 0 {
+		t.Fatalf("expected review_rule_diffs when W deleted rule")
+	}
+
+	// Restore W to RULE_IN_WT_V3 and confirm WT reads W content.
+	writeFile(t, repo, "docs/review/global.md", "RULE_IN_WT_V3\n")
+	wt3OID := runGit(t, repo, "hash-object", "docs/review/global.md")
+	optsW3 := probeAndOpts(t, repo, "feat-rules-sync", review.CandidateWorktree)
+	repW3, _, err := review.Run(context.Background(), optsW3)
+	if err != nil {
+		t.Fatalf("round 2 WT v3 pack failed: %v", err)
+	}
+	if gr, ok := findRule(repW3.ReviewRules, "docs/review/global.md"); !ok || gr.Source != review.CandidateWorktree || gr.OID != wt3OID || strings.TrimSpace(gr.Content) != "RULE_IN_WT_V3" {
+		t.Fatalf("round 2 WT v3 global rule mismatch: found=%v rule=%+v wantOID=%s", ok, gr, wt3OID)
+	}
+}
+
+func TestGitCRScopeConsistencyWithdrawAndDirtyOIDMismatch(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "v4")
+
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - src
+review_rules:
+  - docs/rev.md
+  - docs/a/cr.md
+  - docs/b/cr.md
+modules:
+  a:
+    paths:
+      - src/a
+      - docs/a
+  b:
+    paths:
+      - src/b
+      - docs/b
+`
+	writeFile(t, repo, ".mdf/config.yaml", cfgYAML)
+	writeFile(t, repo, "docs/rev.md", "GLOBAL_V1\n")
+	writeFile(t, repo, "docs/a/cr.md", "A_RULE_V1\n")
+	writeFile(t, repo, "docs/b/cr.md", "B_RULE_V1\n")
+	writeFile(t, repo, "src/a/main", "a1\n")
+	writeFile(t, repo, "src/b/main", "b1\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: baseline")
+
+	runGit(t, repo, "checkout", "-b", "feat/scope-sync")
+	writeFile(t, repo, "src/a/main", "a2\n")
+	writeFile(t, repo, "src/b/main", "b2\n")
+	runGit(t, repo, "add", "src/a/main", "src/b/main")
+	runGit(t, repo, "commit", "-m", "feat: update a and b")
+
+	// Initial pack + record for both modules.
+	opts0 := probeAndOpts(t, repo, "feat-scope-sync", review.CandidateHead)
+	rep0, _, err := review.Run(context.Background(), opts0)
+	if err != nil {
+		t.Fatalf("initial pack failed: %v", err)
+	}
+	if _, _, err := review.Record(context.Background(), opts0, review.RecordInput{CodeDigest: rep0.CodeDigest}); err != nil {
+		t.Fatalf("initial record failed: %v", err)
+	}
+
+	// Modify only module A's rule -> pack and CheckGate (used by next/status/cr --check) must emit identical scope & rules.
+	writeFile(t, repo, "docs/a/cr.md", "A_RULE_V2\n")
+	optsW := probeAndOpts(t, repo, "feat-scope-sync", review.CandidateWorktree)
+	repPack, hintPack, err := review.Run(context.Background(), optsW)
+	if err != nil {
+		t.Fatalf("pack after A rule change failed: %v", err)
+	}
+	beforeGate := testutil.SnapshotDir(t, repo)
+	_, hintGate, gateErr := review.CheckGate(context.Background(), optsW)
+	testutil.AssertErrCode(t, gateErr, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, beforeGate)
+	if strings.Join(hintPack.Scope, ",") != "src/a/main" || strings.Join(hintPack.Rules, ",") != "docs/a/cr.md,docs/rev.md" {
+		t.Fatalf("pack hint mismatch: scope=%v rules=%v", hintPack.Scope, hintPack.Rules)
+	}
+	if strings.Join(hintGate.Scope, ",") != strings.Join(hintPack.Scope, ",") || strings.Join(hintGate.Rules, ",") != strings.Join(hintPack.Rules, ",") {
+		t.Fatalf("CheckGate/next hint diverged from pack: gate=%+v pack=%+v", hintGate, hintPack)
+	}
+
+	// Record P1 blocking finding on A -> R4 and CheckGate blocking_findings must only emit A + global (no B rule).
+	_, hintRec, recErr := review.Record(context.Background(), optsW, review.RecordInput{
+		CodeDigest: repPack.CodeDigest,
+		Findings:   []review.Finding{{ID: "F1", Status: review.FindingOpen, Severity: review.SeverityP1, Path: "src/a/main", Summary: "fix a"}},
+	})
+	testutil.AssertErrCode(t, recErr, review.ErrReviewBlocked)
+	if strings.Join(hintRec.Scope, ",") != "src/a/main" || strings.Join(hintRec.Rules, ",") != "docs/a/cr.md,docs/rev.md" {
+		t.Fatalf("R4 blocking hint mismatch: %+v", hintRec)
+	}
+	beforeBlk := testutil.SnapshotDir(t, repo)
+	_, hintBlk, blkErr := review.CheckGate(context.Background(), optsW)
+	testutil.AssertErrCode(t, blkErr, review.ErrReviewBlocked)
+	testutil.AssertRepoUnchanged(t, repo, beforeBlk)
+	if strings.Join(hintBlk.Scope, ",") != "src/a/main" || strings.Join(hintBlk.Rules, ",") != "docs/a/cr.md,docs/rev.md" {
+		t.Fatalf("CheckGate blocking hint mismatch: %+v", hintBlk)
+	}
+
+	// Withdraw A's code while keeping F1 open -> CR pack must NOT send withdrawn A's rule, and editing A's rule keeps B digest stable.
+	writeFile(t, repo, "src/a/main", "a1\n")
+	optsWD1 := probeAndOpts(t, repo, "feat-scope-sync", review.CandidateWorktree)
+	repWD1, hintWD1, err := review.Run(context.Background(), optsWD1)
+	if err != nil {
+		t.Fatalf("withdraw pack failed: %v", err)
+	}
+	if strings.Join(hintWD1.Scope, ",") != "src/b/main" || strings.Join(hintWD1.Rules, ",") != "docs/b/cr.md,docs/rev.md" {
+		t.Fatalf("withdraw hint must exclude withdrawn A rule: scope=%v rules=%v", hintWD1.Scope, hintWD1.Rules)
+	}
+	writeFile(t, repo, "docs/a/cr.md", "A_RULE_V3\n")
+	optsWD2 := probeAndOpts(t, repo, "feat-scope-sync", review.CandidateWorktree)
+	repWD2, hintWD2, err := review.Run(context.Background(), optsWD2)
+	if err != nil {
+		t.Fatalf("withdraw pack 2 failed: %v", err)
+	}
+	if repWD2.CodeDigest != repWD1.CodeDigest || strings.Join(hintWD2.Rules, ",") != "docs/b/cr.md,docs/rev.md" {
+		t.Fatalf("withdrawn module rule must not leak or affect digest: d1=%s d2=%s rules=%v", repWD1.CodeDigest, repWD2.CodeDigest, hintWD2.Rules)
+	}
+	// Resolve F1 on the same site and confirm record + CheckGate pass cleanly.
+	recWD, _, err := review.Record(context.Background(), optsWD2, review.RecordInput{
+		CodeDigest: repWD2.CodeDigest,
+		Findings:   []review.Finding{{ID: "F1", Status: review.FindingResolved, Severity: review.SeverityP1, Path: "src/a/main", Summary: "withdrawn"}},
+	})
+	if err != nil || !recWD.PassGate {
+		t.Fatalf("resolving F1 after withdraw failed: rep=%+v err=%v", recWD, err)
+	}
+	if chkWD, _, err := review.CheckGate(context.Background(), optsWD2); err != nil || !chkWD.PassGate {
+		t.Fatalf("CheckGate after resolving F1 failed: rep=%+v err=%v", chkWD, err)
+	}
+
+	// Dirty rule with Git ident filter (two distinct disk contents sharing the same normalized OID):
+	// must NOT attach misattributed Content and must emit an explicit warning.
+	writeFile(t, repo, ".gitattributes", "docs/rev.md ident\n")
+	writeFile(t, repo, "docs/rev.md", "Review $Id: OLD $\n")
+	optsID := probeAndOpts(t, repo, "feat-scope-sync", review.CandidateWorktree)
+	repID, _, err := review.Run(context.Background(), optsID)
+	if err != nil {
+		t.Fatalf("ident pack failed: %v", err)
+	}
+	foundRev := false
+	for _, r := range repID.ReviewRules {
+		if r.Path == "docs/rev.md" {
+			foundRev = true
+			if r.Content != "" {
+				t.Fatalf("expected empty Content when dirty rule bytes differ from normalized OID %s, got %q", r.OID, r.Content)
+			}
+		}
+	}
+	if !foundRev || !strings.Contains(strings.Join(repID.Warnings, "\n"), "content changed or normalized differently from oid") {
+		t.Fatalf("expected ident mismatch warning, foundRev=%v warnings=%v", foundRev, repID.Warnings)
 	}
 }

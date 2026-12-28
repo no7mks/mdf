@@ -1907,3 +1907,71 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 		t.Fatalf("recovery after fixing .agents/skills/mdf/SKILL.md failed: %v", recErr)
 	}
 }
+
+func TestCheckDesignRulesMissingAndRecovery(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		DesignRules: []string{"docs/rules/design.md"},
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a", Docs: []string{"docs/system/a.md"}},
+		},
+	}
+	baseBlobs := map[string]string{
+		"pkg/a/a.go":           "package a\n",
+		"docs/system/a.md":     "# A\n",
+		"docs/rules/design.md": "# Design\n",
+	}
+	targetBlobs := map[string]string{
+		"pkg/a/a.go":       "package a\n",
+		"docs/system/a.md": "# A\n",
+	}
+
+	// ModeFull catches missing design_rules.
+	fullRep, fullErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: treeOf(targetBlobs),
+		ReadBlob:   memBlobs(targetBlobs),
+	})
+	testutil.AssertErrCode(t, fullErr, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(fullRep.Findings, check.RuleConfigRefMissing, ".mdf/config.yaml") {
+		t.Fatalf("expected ModeFull config.missing_ref for design_rules, got %+v", fullRep.Findings)
+	}
+	foundMsg := false
+	for _, f := range fullRep.Findings {
+		if f.Rule == check.RuleConfigRefMissing && strings.Contains(f.Message, "design_rules entry") {
+			foundMsg = true
+		}
+	}
+	if !foundMsg {
+		t.Fatalf("expected design_rules entry message, got %+v", fullRep.Findings)
+	}
+
+	// ModeBranch catches deleted design_rules file.
+	brRep, brErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   treeOf(baseBlobs),
+		TargetTree: treeOf(targetBlobs),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"docs/rules/design.md"}},
+		ReadBlob:   memBlobs(targetBlobs),
+	})
+	testutil.AssertErrCode(t, brErr, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(brRep.Findings, check.RuleConfigRefMissing, ".mdf/config.yaml") {
+		t.Fatalf("expected ModeBranch config.missing_ref for deleted design_rules, got %+v", brRep.Findings)
+	}
+
+	// Recovery passes.
+	if _, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: treeOf(baseBlobs),
+		ReadBlob:   memBlobs(baseBlobs),
+	}); err != nil {
+		t.Fatalf("recovery after restoring design_rules failed: %v", err)
+	}
+}
