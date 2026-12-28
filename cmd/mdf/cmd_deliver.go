@@ -424,7 +424,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if plan.Flow != "release" || plan.Release == nil {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
-			if _, cErr := release.Reconcile(release.ReconcileOptions{
+			recRes, cErr := release.Reconcile(release.ReconcileOptions{
 				RepoRoot:  repo.Root,
 				CommonDir: repo.CommonDir,
 				Branch:    probeRes.Branch,
@@ -432,8 +432,12 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Slug:      slug,
 				Version:   plan.Release.Version,
 				Runner:    gitRunner,
-			}); cErr != nil {
+			})
+			if cErr != nil {
 				return cErr
+			}
+			if recRes.VersionAdvice != nil && recRes.VersionAdvice.Warning != "" {
+				initialWarnings = mergeUniqueWarnings(initialWarnings, []string{recRes.VersionAdvice.Warning})
 			}
 			stepsExecuted = append(stepsExecuted, "consolidate")
 			if parsed.once {

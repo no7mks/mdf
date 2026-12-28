@@ -48,20 +48,31 @@ type PrecisionWidenedItem struct {
 	Reason string `json:"reason"`
 }
 
+// DependencyPlan captures one resolved v3 depends_on entry or expanded milestone member.
+type DependencyPlan struct {
+	RawRef         string `json:"raw_ref"`
+	ViaGroup       string `json:"via_group,omitempty"`
+	TargetSourceID string `json:"target_source_id,omitempty"`
+	TargetRemoteID string `json:"target_remote_id,omitempty"`
+	Status         string `json:"status"` // "satisfied" | "pending_sync" | "unresolved"
+	Reason         string `json:"reason,omitempty"`
+}
+
 type activeSourceItem struct {
-	SourceKind string // "prp" | "bug" | "jot"
-	SourceID   string
-	SourcePath string
-	Title      string
-	PrefixKind workitem.PrefixKind
-	RFCVersion int
-	ForgeKind  forge.WorkItemKind
-	WantStatus forge.WorkItemStatus
-	DependsOn  []string
-	RawBody    string
-	InFlight   bool
-	RegSpecs   []string
-	Removed    []RemovedBugTest
+	SourceKind   string // "prp" | "bug" | "jot"
+	SourceID     string
+	SourcePath   string
+	Title        string
+	PrefixKind   workitem.PrefixKind
+	RFCVersion   int
+	ForgeKind    forge.WorkItemKind
+	WantStatus   forge.WorkItemStatus
+	DependsOn    []string
+	Dependencies []DependencyPlan
+	RawBody      string
+	InFlight     bool
+	RegSpecs     []string
+	Removed      []RemovedBugTest
 }
 
 // AdaptationDiff discloses how a v3 verification setting was mapped or requires manual adaptation.
@@ -1665,6 +1676,7 @@ func extractMarkdownHeading(body []byte, fallback string) string {
 type v3DocMeta struct {
 	id        string
 	status    string
+	milestone string
 	title     string
 	dependsOn []string
 	body      string
@@ -1679,6 +1691,11 @@ func parseV3DocMeta(relPath string, data []byte) v3DocMeta {
 				meta.id = v
 			}
 			meta.status = strings.ToLower(strings.TrimSpace(fm.Get("status").Str()))
+			if mn := fm.Get("milestone"); mn != nil && mn.Kind() == config.YAMLScalar {
+				if mv := strings.TrimSpace(mn.Str()); mv != "" && !strings.EqualFold(mv, "null") && mv != "~" {
+					meta.milestone = mv
+				}
+			}
 			meta.dependsOn = fm.Get("depends_on").StrSlice()
 		}
 	}
@@ -1751,20 +1768,112 @@ func resolveV3DocEntry(
 }
 
 func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte, a *v3Analysis) {
+	type proposalInfo struct {
+		id           string
+		status       string
+		milestone    string
+		satisfied    bool
+		active       bool
+		planningOnly bool
+		reason       string
+	}
+	proposalByID := make(map[string]proposalInfo)
+	milestoneMembers := make(map[string][]string)
+	registerProposal := func(info proposalInfo) {
+		if info.id == "" {
+			return
+		}
+		if prev, exists := proposalByID[info.id]; exists {
+			// Prefer trunk/satisfied/active classification over archive/planning duplicates.
+			if prev.satisfied && !info.satisfied {
+				return
+			}
+			if prev.active && !info.active && !info.satisfied {
+				return
+			}
+			if info.milestone == "" {
+				info.milestone = prev.milestone
+			}
+		}
+		proposalByID[info.id] = info
+		if info.milestone != "" {
+			milestoneMembers[info.milestone] = append(milestoneMembers[info.milestone], info.id)
+		}
+	}
+
 	paths := collectUnionPaths("docs/proposals/", trunkFiles, developFiles, planningFiles)
 	for _, p := range paths {
 		cur, trunk, dev, onTrunk, onDev, keep := resolveV3DocEntry("prp", "proposal", "docs/proposals/archive/", p, trunkFiles, developFiles, planningFiles, a)
 		if !keep {
+			tData, inTrunk := trunkFiles[p]
+			dData, inDev := developFiles[p]
+			if !inTrunk && !inDev {
+				if pData, ok := planningFiles[p]; ok {
+					pm := parseV3DocMeta(p, pData)
+					registerProposal(proposalInfo{
+						id:           pm.id,
+						status:       pm.status,
+						milestone:    pm.milestone,
+						planningOnly: true,
+						reason:       "planning_only",
+					})
+				}
+			} else if strings.HasPrefix(p, "docs/proposals/archive/") {
+				raw := tData
+				if !inTrunk {
+					raw = dData
+				}
+				am := parseV3DocMeta(p, raw)
+				satisfied := inTrunk && am.status == "released"
+				if satisfied {
+					a.TrunkLandedIDs[am.id] = true
+				}
+				reason := am.status
+				if satisfied {
+					reason = fmt.Sprintf("released on `%s`", a.TargetCfg.Trunk)
+				}
+				registerProposal(proposalInfo{
+					id:        am.id,
+					status:    am.status,
+					milestone: am.milestone,
+					satisfied: satisfied,
+					reason:    reason,
+				})
+			}
 			continue
 		}
 		if onTrunk {
 			switch trunk.status {
-			case "released", "rejected", "replaced":
+			case "released":
+				a.TrunkLandedIDs[trunk.id] = true
 				a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "prp", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
+				registerProposal(proposalInfo{
+					id:        trunk.id,
+					status:    trunk.status,
+					milestone: trunk.milestone,
+					satisfied: true,
+					reason:    fmt.Sprintf("released on `%s`", a.TargetCfg.Trunk),
+				})
+				continue
+			case "rejected", "replaced":
+				a.ArchivedRetained = append(a.ArchivedRetained, SourceRef{Kind: "prp", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
+				registerProposal(proposalInfo{
+					id:        trunk.id,
+					status:    trunk.status,
+					milestone: trunk.milestone,
+					reason:    trunk.status,
+				})
 				continue
 			case "implemented":
 				a.TrunkLandedIDs[trunk.id] = true
 				a.TrunkLanded = append(a.TrunkLanded, SourceRef{Kind: "prp", ID: trunk.id, Path: p, Status: trunk.status, Title: trunk.title})
+				registerProposal(proposalInfo{
+					id:        trunk.id,
+					status:    trunk.status,
+					milestone: trunk.milestone,
+					satisfied: true,
+					reason:    fmt.Sprintf("landed on `%s`", a.TargetCfg.Trunk),
+				})
 				continue
 			}
 		}
@@ -1795,6 +1904,12 @@ func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte
 				RawBody:    cur.body,
 				InFlight:   true,
 			})
+			registerProposal(proposalInfo{
+				id:        cur.id,
+				status:    cur.status,
+				milestone: cur.milestone,
+				active:    true,
+			})
 			continue
 		}
 
@@ -1816,6 +1931,103 @@ func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte
 			DependsOn:  cur.dependsOn,
 			RawBody:    cur.body,
 		})
+		registerProposal(proposalInfo{
+			id:        cur.id,
+			status:    cur.status,
+			milestone: cur.milestone,
+			active:    true,
+		})
+	}
+
+	// Expand direct depends_on references and milestone groups into deterministic DependencyPlan entries.
+	for ms, members := range milestoneMembers {
+		milestoneMembers[ms] = dedupeSortedStrings(members)
+	}
+	resolveProposalInfo := func(rawRef, viaGroup string, info proposalInfo) DependencyPlan {
+		dp := DependencyPlan{
+			RawRef:         rawRef,
+			ViaGroup:       viaGroup,
+			TargetSourceID: info.id,
+		}
+		switch {
+		case info.satisfied:
+			dp.Status = "satisfied"
+			dp.Reason = info.reason
+		case info.active:
+			dp.Status = "pending_sync"
+		case info.planningOnly:
+			dp.Status = "unresolved"
+			dp.Reason = "planning_only"
+		case info.status == "rejected" || info.status == "replaced":
+			dp.Status = "unresolved"
+			dp.Reason = info.status
+		default:
+			dp.Status = "unresolved"
+			dp.Reason = "unresolved"
+		}
+		return dp
+	}
+	for i := range a.ActiveItems {
+		item := &a.ActiveItems[i]
+		if item.SourceKind != "prp" || len(item.DependsOn) == 0 {
+			continue
+		}
+		type depKey struct {
+			rawRef, viaGroup, target, status string
+		}
+		seen := make(map[depKey]bool)
+		addPlan := func(dp DependencyPlan) {
+			k := depKey{dp.RawRef, dp.ViaGroup, dp.TargetSourceID, dp.Status}
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+			item.Dependencies = append(item.Dependencies, dp)
+		}
+		for _, raw := range item.DependsOn {
+			ref := strings.TrimSpace(raw)
+			if ref == "" {
+				continue
+			}
+			if ref == item.SourceID {
+				addPlan(DependencyPlan{RawRef: ref, Status: "unresolved", Reason: "self_reference"})
+				continue
+			}
+			if info, ok := proposalByID[ref]; ok {
+				addPlan(resolveProposalInfo(ref, "", info))
+				continue
+			}
+			if members, ok := milestoneMembers[ref]; ok {
+				var nonSelf []string
+				skippedTerminal := 0
+				for _, mid := range members {
+					if mid == item.SourceID {
+						continue
+					}
+					info := proposalByID[mid]
+					// Per v3 object-contract.md, rejected/replaced members do not block a milestone group;
+					// direct depends_on references still report them as unresolved.
+					if !info.satisfied && !info.active && !info.planningOnly && (info.status == "rejected" || info.status == "replaced") {
+						skippedTerminal++
+						continue
+					}
+					nonSelf = append(nonSelf, mid)
+				}
+				if len(nonSelf) == 0 {
+					if skippedTerminal > 0 {
+						addPlan(DependencyPlan{RawRef: ref, ViaGroup: ref, Status: "satisfied", Reason: "no deliverable members (only rejected/replaced)"})
+					} else {
+						addPlan(DependencyPlan{RawRef: ref, ViaGroup: ref, Status: "unresolved", Reason: "empty_group"})
+					}
+					continue
+				}
+				for _, mid := range nonSelf {
+					addPlan(resolveProposalInfo(ref, ref, proposalByID[mid]))
+				}
+				continue
+			}
+			addPlan(DependencyPlan{RawRef: ref, Status: "unresolved", Reason: "not_found"})
+		}
 	}
 }
 

@@ -489,28 +489,53 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 
 // UpdateWorkItem updates an existing Feishu work item in-place at its persistent URL,
 // preserving birth short_code and persisting *in.Title verbatim for idempotent rename/promote readback.
+// The external connector protocol does not define a dependency-write field; AddBlockedBy requests
+// degrade honestly per item without fabricating unsupported connector payload keys.
 func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
 	cur, err := c.GetWorkItem(ctx, id)
 	if err != nil {
 		return cur, err
 	}
-	var wantStatus forge.WorkItemStatus
-	wantType := ""
+	var (
+		wantStatus forge.WorkItemStatus
+		wantType   string
+		degraded   bool
+		warnings   []string
+	)
+	hasCoreUpdate := false
 	updInput := map[string]any{"url": cur.URL, "node_id": cur.NodeID, "short_code": cur.ID}
 	if in.Title != nil {
 		updInput["title"] = *in.Title
+		hasCoreUpdate = true
 	}
 	if in.Body != nil {
 		updInput["body"] = *in.Body
+		hasCoreUpdate = true
+	} else if in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(cur.Body); ok && next != cur.Body {
+			updInput["body"] = next
+			hasCoreUpdate = true
+		}
 	}
 	if in.Kind != nil {
 		updInput["kind"], wantType = string(*in.Kind), kindToIssueType(*in.Kind)
+		hasCoreUpdate = true
 	}
 	if in.Status != nil {
 		if !validWriteStatuses[*in.Status] {
 			return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unsupported work item status %q for write", *in.Status))
 		}
 		updInput["status"], wantStatus = string(*in.Status), *in.Status
+		hasCoreUpdate = true
+	}
+	if len(in.AddBlockedBy) > 0 {
+		degraded = true
+		warnings = append(warnings, fmt.Sprintf("feishu connector does not support writing native dependencies on %s; skipped add_blocked_by (%s)", cur.ID, strings.Join(in.AddBlockedBy, ", ")))
+	}
+	if !hasCoreUpdate {
+		out := forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantType, degraded, warnings)
+		out, _ = forge.VerifyBlockersReadback(out, in.AddBlockedBy)
+		return out, nil
 	}
 	if _, _, err := c.call(ctx, connectorRequest{Op: "update", ID: cur.ID, Input: updInput}); err != nil {
 		return forge.WorkItem{}, err
@@ -519,7 +544,9 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	if err != nil {
 		return item, err
 	}
-	return forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, false, nil), nil
+	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)
+	out, _ = forge.VerifyBlockersReadback(out, in.AddBlockedBy)
+	return out, nil
 }
 
 // CloseWorkItem closes a Feishu work item and performs mandatory readback.
