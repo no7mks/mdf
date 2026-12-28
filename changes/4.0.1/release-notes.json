@@ -1,0 +1,116 @@
+{
+  "project": "Mars Development Flow (MDF)",
+  "audience": "使用 MDF v4 的开发者、审查者和仓库维护者",
+  "title": "MDF v4.0.1 版本说明",
+  "subtitle": "保护未发布的工作，修复增量检查漏检，减少无关文件读取",
+  "summary": "此补丁优先处理交付状态误判、比较基准错误和增量复审中断。日常工作区检查保留原有范围，显式审阅 HEAD 时减少对本地未提交文件的处理。",
+  "groups": [
+    {
+      "id": "delivery",
+      "label": "交付与恢复",
+      "cards": [
+        {
+          "title": "未发布的工作树受到保护",
+          "analogy": "分支停在创建时的提交上，也可能还有待交付的工作。",
+          "before": "缺少本地交付记录时，部分命令会把仍有修改或尚未发布的分支误判为已合入。",
+          "after": "合入判断会检查工作区变化和发布状态。GitLab 按分支选择 MR 时排除同名 fork。",
+          "tip": "清理前用 mdf status 核对当前分支和下一步。",
+          "entries": [
+            "Fixed#1",
+            "Fixed#2"
+          ],
+          "hot": true
+        }
+      ]
+    },
+    {
+      "id": "review",
+      "label": "检查与复审",
+      "cards": [
+        {
+          "title": "明确报告无效的比较基准",
+          "analogy": "输入的分支名拼错时，应先修正分支名。",
+          "before": "错误的比较目标可能让审计漏掉已删除的文件。",
+          "after": "显式指定无效目标时返回 ERR_TARGET_NOT_FOUND。未指定目标时保留原有行为。",
+          "tip": "核对本地是否存在目标 ref，并确认与 HEAD 有共同祖先。",
+          "entries": [
+            "Fixed#3"
+          ],
+          "hot": true
+        },
+        {
+          "title": "复审能找到受影响的文件",
+          "analogy": "只改某个模块的审查规则时，其他模块无需陪审。",
+          "before": "部分规则或契约变化会产生空的审查任务，带空格的链接也可能误报断链。",
+          "after": "复审范围保留相关文件和历史问题。文档索引识别尖括号内的完整路径。",
+          "tip": "旧摘要无法解释差异时，按当前净变更继续审阅。",
+          "entries": [
+            "Fixed#4",
+            "Fixed#5"
+          ],
+          "hot": false
+        }
+      ]
+    },
+    {
+      "id": "speed",
+      "label": "执行效率",
+      "cards": [
+        {
+          "title": "减少多模块仓库中的重复读取",
+          "analogy": "只审阅已提交的文件时，可以跳过与本次审查无关的本地文件。",
+          "before": "模块匹配扫描大量同级目录，审阅 HEAD 也会给未提交文件计算散列。",
+          "after": "Verify 按完整路径查找模块。配置稳定时，Fact 只从变更中筛选候选源码。HEAD 审阅跳过无关的工作区内容。",
+          "tip": "需要审阅本地未提交改动时，使用默认工作区模式。",
+          "entries": [
+            "Changed#1",
+            "Changed#2"
+          ],
+          "hot": false
+        },
+        {
+          "title": "发布与归档 CI 更可靠",
+          "analogy": "相同的发布归档可以复用已完成的验证。",
+          "before": "发布步骤缺少仓库上下文，合入后还可能重复跑测试。",
+          "after": "明确指定发布仓库。归档提交和已测内容一致时可复用 CI，否则完整运行 smoke。",
+          "tip": "这两项调整只影响 MDF 自身的 GitHub 工作流。",
+          "entries": [
+            "Changed#3",
+            "Fixed#6"
+          ],
+          "hot": false
+        }
+      ]
+    }
+  ],
+  "prerequisites": [
+    {
+      "label": "从 v4 升级",
+      "detail": "核验正式发布的 checksums.txt 摘要，先执行 mdf upgrade --plan --version 4.0.1。"
+    },
+    {
+      "label": "从 v3 迁移",
+      "detail": "使用已核验的 v4.0.1 二进制运行 mdf init --from-v3 --version 4.0.1 预览，确认范围和摘要后再显式应用。"
+    }
+  ],
+  "checklist": [
+    {
+      "title": "核对未发布分支",
+      "priority": "P0",
+      "steps": "在隔离仓库检查尚未发布的 release 分支，尝试 close-out。",
+      "expect": "操作被阻止，原分支和工作树保留。"
+    },
+    {
+      "title": "核对无效基准",
+      "priority": "P0",
+      "steps": "传入不存在的 ref 执行 mdf fa --against，再改为有效基准。",
+      "expect": "第一次明确报错，修正后能继续审计。"
+    },
+    {
+      "title": "核对工作区隔离",
+      "priority": "P1",
+      "steps": "保留未提交文件，比较默认 cr 与 cr --candidate head --read-only。",
+      "expect": "默认模式包括工作区变更，HEAD 模式只审阅已提交版本。"
+    }
+  ]
+}
