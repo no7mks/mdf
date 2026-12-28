@@ -113,6 +113,7 @@ type Result struct {
 	PlanningOnly             []SourceRef            `json:"planning_only,omitempty"`
 	RemovedBugTests          []RemovedBugTest       `json:"removed_bug_tests,omitempty"`
 	PrecisionWidened         []PrecisionWidenedItem `json:"precision_widened,omitempty"`
+	AdaptationDiffs          []AdaptationDiff       `json:"adaptation_diffs,omitempty"`
 	UnmappedItems            []string               `json:"unmapped_items,omitempty"`
 	CheckFullReady           bool                   `json:"check_full_ready"`
 	CheckFindings            []check.Finding        `json:"check_findings,omitempty"`
@@ -161,6 +162,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		PlanningOnly:     an.PlanningOnly,
 		RemovedBugTests:  an.RemovedBugTests,
 		PrecisionWidened: an.PrecisionWidened,
+		AdaptationDiffs:  an.AdaptationDiffs,
 		UnmappedItems:    an.UnmappedItems,
 		Warnings:         append([]string(nil), an.Warnings...),
 	}

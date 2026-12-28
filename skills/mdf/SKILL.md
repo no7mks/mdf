@@ -24,7 +24,7 @@ disable-model-invocation: true
 5. **目标仓薄入口初始化与升级（`$mdf init` / `$mdf upgrade`）**：
    - 目标仓通过 `.mdf/config.yaml` 与 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh}` 实施对称二级 SHA-256 锁定（发布轨 SemVer + 64 位小写 hex；源码轨 40 位 commit SHA + `source:<SHA>`），日常仅用本仓锁定版本、零远端轮询；无薄入口首次获取 `mdf` 须先核验 `checksums.txt` 与二进制 SHA-256（源码轨检出锁定 40 位 SHA 本地 `CGO_ENABLED=0` 构建）后再运行。
    - **首次接入（`$mdf init`）**：支持 `--unpinned` 或带 pin 模式（无 `--version` 时 `--plan` 取官方最新稳定 Release；仅显式 `--source-repo <repo>`、40 位 SHA 或已锁源码仓走源码轨；自定义 `--release-base-url` 缺稳定版元数据时须显式传 `--version`）。`--plan` 只读返回锁定目标、轨道、同源 `candidate_checksums_sha256`（不自证独立信任）与 `followup_args`/`followup_command`；核对独立可信摘要或获确认后，将 `followup_args` 原样交给同一已核验 binary（不假设全局 `mdf`）执行，不重猜 `latest`（可选 `--with-ci`）。已有非 v3 仓按 `init` → 在 `.mdf/config.yaml` 声明 `modules` → `$mdf check --full` 接入。
-   - **一次性 v3 迁移（`$mdf init --from-v3`）**：用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认离线只读预览零写入（显式 `--plan`/`--version`/`--source-repo`/`--release-base-url` 时同源解析并返回 `followup_args`），确认后将 `followup_args` 原样交给同一已核验 binary（保留 `--source-repo`/`--release-base-url`/`--repo` 等来源与授权参数，或显式传 `$mdf init --from-v3 --apply [--repo <o/r>] (--unpinned | --version <ver> --checksums-sha256 <sum>)`），按 `(repo_id, source_id)` 幂等导入活跃项、映射 `paths:` 与 `tracks:`、移除 `mdf_entry.py` 并事务复验 `check --full`（仅已证无关存量允许续办，`check_full_ready=false`；重跑复用保留远端人工编辑并披露差异，本地/私有 Jot/远端均零写才报 `noop`；按原生能力补齐并回读依赖，缺口仅记于来源段并仅标关联项未知）。
+   - **一次性 v3 迁移（`$mdf init --from-v3`）**：用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认离线只读预览零写入（输出 `adaptation_diffs`/未映射项含旧报告目标适配；显式 `--plan`/`--version`/`--source-repo`/`--release-base-url` 时同源解析并返回 `followup_args`），确认后将 `followup_args` 原样交给同一已核验 binary（保留 `--source-repo`/`--release-base-url`/`--repo` 等来源与授权参数，或显式传 `$mdf init --from-v3 --apply [--repo <o/r>] (--unpinned | --version <ver> --checksums-sha256 <sum>)`），按 `(repo_id, source_id)` 幂等导入活跃项、映射 `paths:` 与 `tracks:`、移除 `mdf_entry.py` 并事务复验 `check --full`（仅已证无关存量允许续办，`check_full_ready=false`；重跑复用保留远端人工编辑并披露差异，本地/私有 Jot/远端均零写才报 `noop`；按原生能力补齐并回读依赖，缺口仅记于来源段并仅标关联项未知）。
      - **迁移排障**：先用 `$mdf init --from-v3` 预览；遇 `ERR_CHECK_FAILED` 或 `check_findings` 按 `[rule] path:line` 做最小真实修正（归档中 `mdf_entry.py` 历史引用保留行内代码或固定链接），同参重跑 `--apply` 验证 `noop` 并跑 `$mdf check --full` 终验；`$mdf fu` 仅局部闭合 `check + fa`，不自动改写历史断链。
    - **显式升级（`$mdf upgrade`）**：新版先运行 `boot.sh upgrade --plan`（或已核验 binary，源码轨加 `--source-repo <repo>`）集中解析唯一目标、核验源码树（`go.mod` `module github.com/no7mks/mdf`、`cmd/mdf/` 与 v4 `SKILL.md`）并输出同源候选摘要与 `followup_args`；对该锁定目标单跳只读一次 `skills/mdf/SKILL.md`（禁递归跳转与未验脚本），确认后将 `followup_args` 原样交给同一已核验 binary 或 `sh .agents/skills/mdf/boot.sh`（不重猜 `latest`）。旧版无解析与 `followup_args` 时，用固定 SemVer 或已核验完整 SHA 显式跑 `upgrade --plan --version <ver|40-hex>`，确认后以同一来源、版本和 `--checksums-sha256` 执行。默认保留既有 `mdf-ci.yml`（显式 `--with-ci` 才更新），失败回滚保旧，半边损坏可用已验 `mdf` 一步恢复。
    - 薄入口：macOS、Linux 与 Windows WSL 统一使用 `sh .agents/skills/mdf/boot.sh <args...>`（不支持原生 Windows，WSL 直接复用 Linux Git、Agent 与 Linux 版 `mdf`）；优先委托已装 shim，裸机先验后放，校验失败绝不回退 `PATH` 任意版本。
@@ -67,9 +67,9 @@ disable-model-invocation: true
 - **被动开发准备（`clarify` / `design` / `implement`）**：全程 100% 只读且仅输出 `dispatch_hint`（零外部 Agent CLI 调用，`--model <hint>` 仅内存覆写）：
   - `$mdf clarify [--against <ref>] [--model <hint>] <topic...>`：生成只读质疑提示，优先委托宿主 `grilling` 技能或独立质疑者压测需求。
   - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
-  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：列出受波及模块的 `test_cmd`/`lint_cmd`，指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
+  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：返回受波及模块的实跑验证命令（含 `build_cmd` 与整仓覆写），指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
   - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
-- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前本地交付分支的安全未共享第一父线性尾段，使用 `git commit-tree -F -` + CAS `git update-ref` 并强验 `HEAD^{tree}` 一致。通过 Git 原生全父链可达性区分已发布历史（`refs/remotes/**`、peeled `refs/tags/**`）与本地共享引用（其他 `refs/heads/*`、其他 worktree `HEAD`），在 merge commit 与保护地板 `P` 处停靠。安全尾段 `< 2` 笔时默认零写入返回 `ok: true, noop: true` 并附原因；显式 `--base` 越界拒绝返回 `ERR_SQUASH_UNSAFE`。全程零 `git rebase`、零 `force-push`、禁非同名分支 `ff-only` merge。
+- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前分支安全未共享线性尾段并强验 `tree` 一致；内置单次有界非交互只读核对明确同名上游，将可达远端 tip 与本地 refs/tags/worktree 纳入全父链保护，在 merge commit 与保护地板处停靠。离线/超时/缺对象/分叉如实告警且不自动 `fetch`。尾段 `< 2` 笔返回 `noop`，显式 `--base` 越界报 `ERR_SQUASH_UNSAFE`。零 `rebase`、零 `force-push`。
 - **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
 <!-- SLOT:2:END -->
@@ -88,7 +88,7 @@ disable-model-invocation: true
 ### 3.1 确定性检查与增量验证（check / verify）
 
 - **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
-- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包计算受影响模块并按拓扑波次执行 `test_cmd`/`lint_cmd`。
+- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯）。
 - **硬隔离与保守展开边界**：无额外必测义务时纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
 - **缓存与复跑防假绿纪律**：较新失败或有效 JUnit 明确失败（即使退出 0）立即判失败并覆盖旧绿灯，运行期变动不写缓存；`--rerun-failed` 与 `--module` 不冒充完整套件；无必测不强制产 XML、普通 skip 不当失败；必测须在原完整套件内按包实跑通过。
 
@@ -136,7 +136,8 @@ disable-model-invocation: true
   - 正式 `CheckLanding` 每次 fresh `fetch` 刷新 `target_tip`：Merge/FF/手动合入按 `is-ancestor(local_head, target_tip)` 确证；Squash/Rebase 按同仓同目标 + `MERGED && head_sha==local_head && is-ancestor(merge_commit, target_tip)` 三条件确证；本地存在领先未推提交 `H2` 时报 `ERR_NOT_MERGED` 严禁删除。
   - 远端已合入即终局（`#42`）：即便删光 `<git-common-dir>/mdf/deliveries/*`，`$mdf close-out` **零次重跑** `verify`/`cr`/`fa`/`check`。
   - 仅自动清理 `$mdf start` 所建且可确认归属的干净同级交付树（含脏文件或 `.env*`/`*.key` 先报 `ERR_WORKTREE_UNCLEAN`）。手工建树、`$mdf to` 建树、重建树或旧版无法确认归属的树会报 `ERR_WORKTREE_PROTECTED`：保留原树并告知用户，不擅自删树或强制清理；仅经用户确认并安全移除后可按原参数续办。
-  - 若在待删树内执行：传入 `--keep-remote-branch` 或 `--dry-run` 时不删远端（否则在 `pr` 模式下先清理远端分支），脚下目录、本地分支与交付状态均保留以继承原目标分支；转到指定的外部目录 `switch_to_dir` 后直接运行原 `followup_command`（已保留 `--branch`、`--pr`、`--repo`、`--keep-remote-branch`、`--keep-local-branch` 与 `--dry-run` 等原选项，不手拼丢参）。
+  - 若在待删树内执行：除 `--keep-remote-branch` 或 `--dry-run` 外在 `pr` 模式下先清远端分支，保留脚下目录、本地分支与交付状态以继承原目标分支；转至 `switch_to_dir` 后直接运行 `followup_command`（保留原选项，不手拼）。
+  - PR 收口复用本次 fresh fetch 结果，按落后/分叉/领先分别提示本地主干状态与安全同步指引（一致时无提示）；零新增联网、不动主树。
 
 <!-- SLOT:4:END -->
 

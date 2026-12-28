@@ -75,6 +75,15 @@ type activeSourceItem struct {
 	Removed      []RemovedBugTest
 }
 
+// AdaptationDiff discloses how a v3 verification setting was mapped or requires manual adaptation.
+type AdaptationDiff struct {
+	SourceKey   string `json:"source_key"`
+	Original    string `json:"original,omitempty"`
+	Replacement string `json:"replacement,omitempty"`
+	Diff        string `json:"diff"`
+	Status      string `json:"status"` // "mapped" | "needs_adaptation" | "partial"
+}
+
 type v3Analysis struct {
 	Repo             gitprobe.RepoInfo
 	Probe            gitprobe.ProbeResult
@@ -92,6 +101,7 @@ type v3Analysis struct {
 	PlanningOnly     []SourceRef
 	RemovedBugTests  []RemovedBugTest
 	PrecisionWidened []PrecisionWidenedItem
+	AdaptationDiffs  []AdaptationDiff
 	UnmappedItems    []string
 	Warnings         []string
 
@@ -773,6 +783,212 @@ func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[strin
 	return config.CollapseModulePaths(matched), true, nil
 }
 
+type v3SmokeSpec struct {
+	present         bool
+	cmd             string
+	covMin          float64
+	otherCovTargets []string
+	externalState   bool
+	extraInputs     []string
+	tests           []string
+}
+
+func parseV3SmokeSpec(node *config.YAMLNode, fieldPath string) (v3SmokeSpec, error) {
+	if node == nil {
+		return v3SmokeSpec{}, nil
+	}
+	switch node.Kind() {
+	case config.YAMLScalar:
+		return v3SmokeSpec{
+			present: true,
+			cmd:     strings.TrimSpace(node.Str()),
+		}, nil
+	case config.YAMLMap:
+		spec := v3SmokeSpec{present: true}
+		for _, k := range node.Keys() {
+			v := node.Get(k)
+			switch k {
+			case "command":
+				if v.Kind() != config.YAMLScalar {
+					return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.command must be a string", fieldPath))
+				}
+				spec.cmd = strings.TrimSpace(v.Str())
+			case "coverage":
+				if v.Kind() != config.YAMLMap {
+					return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage must be a mapping", fieldPath))
+				}
+				if targets := v.Get("targets"); targets != nil {
+					if targets.Kind() != config.YAMLMap {
+						return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets must be a mapping", fieldPath))
+					}
+					for _, tk := range targets.Keys() {
+						if tk == "lines" {
+							f, ok := targets.Get(tk).FloatVal()
+							if !ok || f < 0 || f > 100 {
+								return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets.lines must be a number in [0, 100]", fieldPath))
+							}
+							spec.covMin = f
+						} else {
+							spec.otherCovTargets = append(spec.otherCovTargets, tk)
+						}
+					}
+				}
+			case "external_state":
+				spec.externalState = v.BoolVal()
+			case "extra_inputs":
+				spec.extraInputs = v.StrSlice()
+			case "tests":
+				spec.tests = v.StrSlice()
+			case "parallel":
+				// Recognized v3 suite key.
+			default:
+				return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("unknown key %q in %s", k, fieldPath))
+			}
+		}
+		if spec.cmd == "" {
+			return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s mapping must declare a non-empty command", fieldPath))
+		}
+		return spec, nil
+	default:
+		return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s must be a string or mapping", fieldPath))
+	}
+}
+
+func resolveV3InputPattern(raw string, tree gitprobe.TreeView, dirs map[string]struct{}) (matched []string, nonEquivGlob bool, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsRune(s, '\x00') || strings.ContainsRune(s, '\\') {
+		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 path pattern %q", raw))
+	}
+	if strings.HasPrefix(s, "/") || (len(s) >= 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
+		return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q must be repository-relative", raw))
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return nil, false, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("v3 path pattern %q escapes repository root", raw))
+		}
+	}
+	trimmed := s
+	for strings.HasSuffix(trimmed, "/**") {
+		trimmed = strings.TrimSuffix(trimmed, "/**")
+	}
+	if trimmed == "" {
+		trimmed = "."
+	}
+	if !strings.ContainsAny(trimmed, "*?[") {
+		norm, nErr := config.NormalizeRepoPath(trimmed)
+		if nErr != nil {
+			return nil, false, nErr
+		}
+		if refExists(norm, tree, dirs) {
+			return []string{norm}, false, nil
+		}
+		return nil, false, nil
+	}
+	// Non-equivalent glob (single-level /*, suffix *.txt, recursive **/*.txt, mid-segment glob):
+	// reuse factindex.MatchSegmentGlob strictly against existing entries — never truncate docs/*.txt to docs.
+	cleanPat := path.Clean(trimmed)
+	seen := make(map[string]struct{})
+	for d := range dirs {
+		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, d); mErr == nil && ok {
+			seen[d] = struct{}{}
+		}
+	}
+	tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
+		if !factindex.IsRegularMode(e.Mode) {
+			return
+		}
+		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, p); mErr == nil && ok {
+			seen[p] = struct{}{}
+		}
+	})
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out, true, nil
+}
+
+func isSimpleNativeGoTest(cmd string) bool {
+	s := strings.TrimSpace(cmd)
+	if !strings.HasPrefix(s, "go test ") && s != "go test" {
+		return false
+	}
+	return !strings.ContainsAny(s, ";|&><\n\r")
+}
+
+func isReportIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isReportFileChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+}
+
+func isReportEndBoundary(b byte) bool {
+	return b == '"' || b == '\'' || b == ' ' || b == '\t' || b == ';' || b == '&' || b == '|' || b == ')'
+}
+
+// adaptV3ReportCommand deterministically maps a single unambiguous $MDF_REPORT_DIR/<name>.xml
+// output target to $MDF_JUNIT_XML without modifying any script on disk.
+func adaptV3ReportCommand(sourceKey, cmd string) (mapped string, diff *AdaptationDiff, unmappedMsg string) {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" {
+		return "", nil, ""
+	}
+	count := strings.Count(trimmed, "MDF_REPORT_DIR")
+	if count == 0 {
+		if strings.Contains(trimmed, "MDF_JUNIT_XML") || isSimpleNativeGoTest(trimmed) {
+			return trimmed, nil, ""
+		}
+		d := &AdaptationDiff{
+			SourceKey:   sourceKey,
+			Original:    trimmed,
+			Replacement: trimmed,
+			Diff:        "command does not reference $MDF_JUNIT_XML; v4 does not inject $MDF_REPORT_DIR, so adapt it to write JUnit XML to $MDF_JUNIT_XML if report failure detection or required-test collection is needed",
+			Status:      "needs_adaptation",
+		}
+		return trimmed, d, fmt.Sprintf("%s needs report output adaptation to $MDF_JUNIT_XML: %s", sourceKey, trimmed)
+	}
+	if count == 1 {
+		for _, prefix := range []string{"$MDF_REPORT_DIR/", "${MDF_REPORT_DIR}/"} {
+			idx := strings.Index(trimmed, prefix)
+			if idx < 0 {
+				continue
+			}
+			if idx > 0 && isReportIdentChar(trimmed[idx-1]) {
+				continue
+			}
+			fileStart := idx + len(prefix)
+			end := fileStart
+			for end < len(trimmed) && isReportFileChar(trimmed[end]) {
+				end++
+			}
+			fileName := trimmed[fileStart:end]
+			if len(fileName) > len(".xml") && strings.HasSuffix(fileName, ".xml") &&
+				(end == len(trimmed) || isReportEndBoundary(trimmed[end])) {
+				mapped = trimmed[:idx] + "$MDF_JUNIT_XML" + trimmed[end:]
+				d := &AdaptationDiff{
+					SourceKey:   sourceKey,
+					Original:    trimmed,
+					Replacement: mapped,
+					Diff:        "mapped single $MDF_REPORT_DIR/*.xml output target to $MDF_JUNIT_XML",
+					Status:      "mapped",
+				}
+				return mapped, d, ""
+			}
+		}
+	}
+	d := &AdaptationDiff{
+		SourceKey:   sourceKey,
+		Original:    trimmed,
+		Replacement: trimmed,
+		Diff:        "v4 does not inject $MDF_REPORT_DIR and cannot deterministically map this usage; adapt command to write its single JUnit XML report to $MDF_JUNIT_XML",
+		Status:      "needs_adaptation",
+	}
+	return trimmed, d, fmt.Sprintf("%s uses non-mappable $MDF_REPORT_DIR (target $MDF_JUNIT_XML): %s", sourceKey, trimmed)
+}
+
 func buildV4Config(
 	repoRoot string,
 	manifest *config.YAMLNode,
@@ -849,10 +1065,109 @@ func buildV4Config(
 		return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, ".mdf/modules.yaml root must be a YAML mapping")
 	}
 
-	// Top-level verification overrides.
-	overrideLint := strings.TrimSpace(modRoot.Get("verification", "lint").Str())
-	overrideBuild := strings.TrimSpace(modRoot.Get("verification", "build").Str())
-	overrideSmoke := strings.TrimSpace(modRoot.Get("verification", "smoke").Str())
+	// Top-level verification overrides (never copied into individual modules).
+	parseOptionalScalarOverride := func(node *config.YAMLNode, fieldPath string) (present bool, val string, err error) {
+		if node == nil {
+			return false, "", nil
+		}
+		if node.Kind() != config.YAMLScalar {
+			return false, "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s must be a string", fieldPath))
+		}
+		s := strings.TrimSpace(node.Str())
+		if s == "true" {
+			s = ""
+		}
+		return true, s, nil
+	}
+	hasOverrideLint, overrideLint, err := parseOptionalScalarOverride(modRoot.Get("verification", "lint"), "verification.lint")
+	if err != nil {
+		return config.RepoConfig{}, err
+	}
+	hasOverrideBuild, overrideBuild, err := parseOptionalScalarOverride(modRoot.Get("verification", "build"), "verification.build")
+	if err != nil {
+		return config.RepoConfig{}, err
+	}
+	overrideSmoke, err := parseV3SmokeSpec(modRoot.Get("verification", "smoke"), "verification.smoke")
+	if err != nil {
+		return config.RepoConfig{}, err
+	}
+	hasOverrideSmoke := overrideSmoke.present
+	if hasOverrideLint {
+		cfg.Verification.LintCmd = overrideLint
+	}
+	if hasOverrideBuild {
+		cfg.Verification.BuildCmd = overrideBuild
+	}
+	if hasOverrideSmoke {
+		sCmd := overrideSmoke.cmd
+		if sCmd == "true" {
+			sCmd = ""
+		}
+		if sCmd != "" {
+			mappedCmd, diff, unmapped := adaptV3ReportCommand("verification.smoke", sCmd)
+			sCmd = mappedCmd
+			if diff != nil {
+				a.AdaptationDiffs = append(a.AdaptationDiffs, *diff)
+			}
+			if unmapped != "" {
+				a.UnmappedItems = append(a.UnmappedItems, unmapped)
+			}
+		}
+		cfg.Verification.TestCmd = sCmd
+		cfg.Verification.CoverageMin = overrideSmoke.covMin
+		cfg.Verification.ExternalState = overrideSmoke.externalState
+		if overrideSmoke.covMin > 0 {
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey:   "verification.smoke.coverage.targets.lines",
+				Original:    fmt.Sprintf("%v", overrideSmoke.covMin),
+				Replacement: fmt.Sprintf("verification.coverage_min: %v", overrideSmoke.covMin),
+				Diff:        "coverage threshold preserved; configure verification.coverage_cmd to enforce it",
+				Status:      "needs_adaptation",
+			})
+		}
+		for _, tk := range overrideSmoke.otherCovTargets {
+			a.UnmappedItems = append(a.UnmappedItems, "verification.smoke.coverage.targets."+tk)
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey: "verification.smoke.coverage.targets." + tk,
+				Diff:      "non-line coverage metric not mapped to v4 daily verify; handle in release verification",
+				Status:    "needs_adaptation",
+			})
+		}
+		if len(overrideSmoke.tests) > 0 || len(overrideSmoke.extraInputs) > 0 {
+			a.UnmappedItems = append(a.UnmappedItems, "verification.smoke.extra_inputs/tests")
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey: "verification.smoke",
+				Diff:      "repo-level suite tests/extra_inputs have no top-level v4 slot; move them to relevant modules.<name>.extra_inputs",
+				Status:    "needs_adaptation",
+			})
+		}
+	}
+	hasOverrideQuick := false
+	overrideQuickCmd := ""
+	if qNode := modRoot.Get("verification", "quick"); qNode != nil {
+		hasOverrideQuick = true
+		if qNode.Kind() == config.YAMLScalar {
+			overrideQuickCmd = strings.TrimSpace(qNode.Str())
+		} else if qNode.Kind() == config.YAMLMap {
+			overrideQuickCmd = strings.TrimSpace(qNode.Get("command").Str())
+		}
+		a.UnmappedItems = append(a.UnmappedItems, "verification.quick")
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey:   "verification.quick",
+			Original:    overrideQuickCmd,
+			Replacement: cfg.Verification.TestCmd,
+			Diff:        "repo-level quick suite is not mapped to v4 daily verify",
+			Status:      "needs_adaptation",
+		})
+	}
+	if rNode := modRoot.Get("verification", "release"); rNode != nil {
+		a.UnmappedItems = append(a.UnmappedItems, "verification.release")
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey: "verification.release",
+			Diff:      "repo-level release suite is isolated from daily verify; handle in release acceptance",
+			Status:    "needs_adaptation",
+		})
+	}
 
 	modsNode := modRoot.Get("modules")
 	if modsNode == nil || modsNode.Kind() != config.YAMLMap {
@@ -925,51 +1240,123 @@ func buildV4Config(
 			modPaths = mi.prefixes
 		}
 
-		// lint + build -> lint_cmd.
-		lintCmd := strings.TrimSpace(mn.Get("lint").Str())
-		if overrideLint != "" {
-			lintCmd = overrideLint
-		}
-		buildCmd := strings.TrimSpace(mn.Get("build").Str())
-		if overrideBuild != "" {
-			buildCmd = overrideBuild
-		}
-		var lintParts []string
-		if lintCmd != "" && lintCmd != "true" {
-			lintParts = append(lintParts, lintCmd)
-		}
-		if buildCmd != "" && buildCmd != "true" {
-			lintParts = append(lintParts, buildCmd)
-		}
-
-		// smoke.command -> test_cmd.
-		smokeCmd := strings.TrimSpace(mn.Get("smoke", "command").Str())
-		if overrideSmoke != "" {
-			smokeCmd = overrideSmoke
-		}
-		if smokeCmd == "" || smokeCmd == "true" {
-			qCmd := strings.TrimSpace(mn.Get("quick", "command").Str())
-			if qCmd != "" && qCmd != "true" {
-				smokeCmd = qCmd
+		// Independent lint_cmd and build_cmd (only when not overridden at repo level).
+		lintCmd := ""
+		if !hasOverrideLint {
+			lintCmd = strings.TrimSpace(mn.Get("lint").Str())
+			if lintCmd == "true" {
+				lintCmd = ""
 			}
 		}
-		if smokeCmd == "true" {
-			smokeCmd = ""
+		buildCmd := ""
+		if !hasOverrideBuild {
+			buildCmd = strings.TrimSpace(mn.Get("build").Str())
+			if buildCmd == "true" {
+				buildCmd = ""
+			}
 		}
 
-		// release command difference disclosure.
-		relCmd := strings.TrimSpace(mn.Get("release", "command").Str())
-		if relCmd != "" && relCmd != "true" && relCmd != smokeCmd {
-			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.release.command: %s", mi.name, relCmd))
-		}
-
-		// coverage_min & branches disclosure.
+		// Determine active daily suite ("smoke", or "quick" fallback only when smoke is unset and not repo-overridden).
+		activeSuite := "smoke"
+		testCmd := ""
 		covMin := 0.0
-		if v, ok := mn.Get("smoke", "coverage", "targets", "lines").FloatVal(); ok {
-			covMin = v
+		qCmd := strings.TrimSpace(mn.Get("quick", "command").Str())
+		if qCmd == "true" {
+			qCmd = ""
 		}
-		if mn.Get("smoke", "coverage", "targets", "branches") != nil {
-			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.smoke.coverage.targets.branches", mi.name))
+		if !hasOverrideSmoke {
+			smokeCmd := strings.TrimSpace(mn.Get("smoke", "command").Str())
+			if smokeCmd == "" || smokeCmd == "true" {
+				if qCmd != "" {
+					activeSuite = "quick"
+					testCmd = qCmd
+				}
+			} else {
+				testCmd = smokeCmd
+			}
+			if testCmd != "" {
+				mappedCmd, diff, unmapped := adaptV3ReportCommand("modules."+mi.name+"."+activeSuite+".command", testCmd)
+				testCmd = mappedCmd
+				if diff != nil {
+					a.AdaptationDiffs = append(a.AdaptationDiffs, *diff)
+				}
+				if unmapped != "" {
+					a.UnmappedItems = append(a.UnmappedItems, unmapped)
+				}
+			}
+			if activeSuite == "smoke" {
+				if v, ok := mn.Get("smoke", "coverage", "targets", "lines").FloatVal(); ok {
+					covMin = v
+				}
+				if covMin > 0 {
+					a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+						SourceKey:   fmt.Sprintf("modules.%s.smoke.coverage.targets.lines", mi.name),
+						Original:    fmt.Sprintf("%v", covMin),
+						Replacement: fmt.Sprintf("modules.%s.coverage_min: %v", mi.name, covMin),
+						Diff:        "coverage threshold preserved; configure coverage_cmd to enforce it",
+						Status:      "needs_adaptation",
+					})
+				}
+				if targets := mn.Get("smoke", "coverage", "targets"); targets != nil && targets.Kind() == config.YAMLMap {
+					for _, tk := range targets.Keys() {
+						if tk == "lines" {
+							continue
+						}
+						a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.smoke.coverage.targets.%s", mi.name, tk))
+						a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+							SourceKey: fmt.Sprintf("modules.%s.smoke.coverage.targets.%s", mi.name, tk),
+							Diff:      "non-line coverage metric not mapped to v4 daily verify; handle in release acceptance",
+							Status:    "needs_adaptation",
+						})
+					}
+				}
+			}
+		}
+
+		// Disclose quick.command when it differs from the effective daily verify command.
+		effectiveDailyCmd := testCmd
+		if hasOverrideSmoke {
+			effectiveDailyCmd = cfg.Verification.TestCmd
+		}
+		if activeSuite == "smoke" && qCmd != "" && qCmd != effectiveDailyCmd && !hasOverrideQuick {
+			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.quick.command: %s", mi.name, qCmd))
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey:   fmt.Sprintf("modules.%s.quick.command", mi.name),
+				Original:    qCmd,
+				Replacement: effectiveDailyCmd,
+				Diff:        "quick command differs from daily verify command and is not automatically executed",
+				Status:      "needs_adaptation",
+			})
+		}
+
+		// Pure release settings are never mixed into daily verify; disclose for release acceptance.
+		relCmd := strings.TrimSpace(mn.Get("release", "command").Str())
+		if relCmd != "" && relCmd != "true" && relCmd != effectiveDailyCmd {
+			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.release.command: %s", mi.name, relCmd))
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey: fmt.Sprintf("modules.%s.release.command", mi.name),
+				Original:  relCmd,
+				Diff:      "release command is isolated from daily verify; handle in release acceptance",
+				Status:    "needs_adaptation",
+			})
+		}
+		if mn.Get("release", "tests") != nil || mn.Get("release", "extra_inputs") != nil ||
+			mn.Get("release", "external_state").BoolVal() || mn.Get("release", "coverage") != nil {
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey: fmt.Sprintf("modules.%s.release", mi.name),
+				Diff:      "release-only inputs/external_state/coverage are isolated from daily verify",
+				Status:    "needs_adaptation",
+			})
+		}
+
+		// build_artifacts disclosure.
+		if ba := mn.Get("build_artifacts"); ba != nil && ((ba.Kind() == config.YAMLSeq && len(ba.Items()) > 0) || (ba.Kind() == config.YAMLScalar && strings.TrimSpace(ba.Str()) != "")) {
+			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.build_artifacts", mi.name))
+			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+				SourceKey: fmt.Sprintf("modules.%s.build_artifacts", mi.name),
+				Diff:      "build_artifacts has no direct v4 verify field; verify artifact outputs in build_cmd or release acceptance",
+				Status:    "needs_adaptation",
+			})
 		}
 
 		// Unmapped module keys.
@@ -996,30 +1383,71 @@ func buildV4Config(
 			}
 		}
 
-		// extra_inputs (module + smoke.extra_inputs) converged to existing tree prefixes.
+		// Active-suite explicit tests + extra_inputs (never mixing release.*).
 		var extraInputs []string
-		rawExtras := append(mn.Get("extra_inputs").StrSlice(), mn.Get("smoke", "extra_inputs").StrSlice()...)
-		for _, rawE := range rawExtras {
-			pref, _, eErr := validateAndStripGlob(rawE)
+		type rawInputEntry struct {
+			sourceKey string
+			raw       string
+		}
+		var rawInputEntries []rawInputEntry
+		for _, rawE := range mn.Get("extra_inputs").StrSlice() {
+			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.extra_inputs", mi.name), rawE})
+		}
+		for _, rawE := range mn.Get(activeSuite, "extra_inputs").StrSlice() {
+			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.extra_inputs", mi.name, activeSuite), rawE})
+		}
+		for _, rawE := range mn.Get(activeSuite, "tests").StrSlice() {
+			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.tests", mi.name, activeSuite), rawE})
+		}
+		for _, ie := range rawInputEntries {
+			matched, nonEquiv, eErr := resolveV3InputPattern(ie.raw, tree, dirs)
 			if eErr != nil {
 				return config.RepoConfig{}, eErr
 			}
-			if refExists(pref, tree, dirs) {
-				extraInputs = append(extraInputs, pref)
-			} else {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.extra_inputs unmatched: %s", mi.name, rawE))
+			if len(matched) == 0 {
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.extra_inputs unmatched: %s", mi.name, ie.raw))
+				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+					SourceKey: ie.sourceKey,
+					Original:  ie.raw,
+					Diff:      "pattern matched no existing repository path",
+					Status:    "needs_adaptation",
+				})
+				continue
+			}
+			var kept []string
+			for _, mp := range matched {
+				if !scope.IsHardIsolated(mp, false) && mp != ".mdf/config.yaml" && scope.MatchesAnyPrefix(mp, mi.prefixes) {
+					continue
+				}
+				kept = append(kept, mp)
+			}
+			extraInputs = append(extraInputs, kept...)
+			if nonEquiv {
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("%s non-equivalent glob expanded (future matches must be added to extra_inputs): %s", ie.sourceKey, ie.raw))
+				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+					SourceKey:   ie.sourceKey,
+					Original:    ie.raw,
+					Replacement: strings.Join(kept, ", "),
+					Diff:        "non-equivalent glob expanded against current tree without widening hard-isolated directories; add future matching files to extra_inputs manually",
+					Status:      "needs_adaptation",
+				})
 			}
 		}
 
+		// external_state from module or active daily suite (never release.external_state).
+		extState := mn.Get("external_state").BoolVal() || mn.Get(activeSuite, "external_state").BoolVal()
+
 		mc := config.ModuleConfig{
-			Path:        modPath,
-			Paths:       modPaths,
-			DependsOn:   mn.Get("depends_on").StrSlice(),
-			ExtraInputs: dedupeSortedStrings(extraInputs),
-			TestCmd:     smokeCmd,
-			LintCmd:     strings.Join(lintParts, " && "),
-			CoverageMin: covMin,
-			Parallel:    mn.Get("smoke", "parallel").BoolVal(),
+			Path:          modPath,
+			Paths:         modPaths,
+			DependsOn:     mn.Get("depends_on").StrSlice(),
+			ExtraInputs:   dedupeSortedStrings(extraInputs),
+			TestCmd:       testCmd,
+			LintCmd:       lintCmd,
+			BuildCmd:      buildCmd,
+			CoverageMin:   covMin,
+			Parallel:      mn.Get(activeSuite, "parallel").BoolVal(),
+			ExternalState: extState,
 		}
 
 		// Module fact doc association (guarantee no undocumented_module finding).

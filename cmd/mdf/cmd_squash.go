@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/worktree"
 )
@@ -123,14 +122,5 @@ func runSquash(ctx *Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	env := dispatch.Envelope{
-		SchemaVersion: dispatch.SchemaVersion,
-		Command:       "squash",
-		OK:            true,
-		Data:          res,
-	}
-	if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-		return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-	}
-	return nil
+	return writeEnvelopeJSON(ctx.Stdout, "squash", res, res.Warnings)
 }

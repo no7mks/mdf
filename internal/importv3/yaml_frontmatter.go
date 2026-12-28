@@ -151,6 +151,29 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 	writeList("", "review_rules", cfg.ReviewRules)
 	writeList("", "disposable_ignored", cfg.DisposableIgnored)
 
+	if !cfg.Verification.IsEmpty() {
+		rv := cfg.Verification
+		b.WriteString("verification:\n")
+		if rv.LintCmd != "" {
+			writeStr("  ", "lint_cmd", rv.LintCmd)
+		}
+		if rv.BuildCmd != "" {
+			writeStr("  ", "build_cmd", rv.BuildCmd)
+		}
+		if rv.TestCmd != "" {
+			writeStr("  ", "test_cmd", rv.TestCmd)
+		}
+		if rv.CoverageCmd != "" {
+			writeStr("  ", "coverage_cmd", rv.CoverageCmd)
+		}
+		if rv.CoverageMin > 0 {
+			fmt.Fprintf(&b, "  coverage_min: %s\n", strconv.FormatFloat(rv.CoverageMin, 'f', -1, 64))
+		}
+		if rv.ExternalState {
+			b.WriteString("  external_state: true\n")
+		}
+	}
+
 	if len(cfg.Modules) > 0 {
 		b.WriteString("modules:\n")
 		names := make([]string, 0, len(cfg.Modules))
@@ -174,6 +197,9 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 			if mc.LintCmd != "" {
 				writeStr("    ", "lint_cmd", mc.LintCmd)
 			}
+			if mc.BuildCmd != "" {
+				writeStr("    ", "build_cmd", mc.BuildCmd)
+			}
 			if mc.CoverageMin > 0 {
 				fmt.Fprintf(&b, "    coverage_min: %s\n", strconv.FormatFloat(mc.CoverageMin, 'f', -1, 64))
 			}
@@ -184,6 +210,9 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 			}
 			if mc.Parallel {
 				b.WriteString("    parallel: true\n")
+			}
+			if mc.ExternalState {
+				b.WriteString("    external_state: true\n")
 			}
 		}
 	}
