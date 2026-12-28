@@ -166,6 +166,7 @@ func evalReleaseTripleGates(
 		return false, err
 	}
 	plan.Verify = vGate
+	plan.Warnings = append(plan.Warnings, collectFailureLogWarnings(vGate.FailureLogs)...)
 
 	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, crCand, routeState)
 	if err != nil {

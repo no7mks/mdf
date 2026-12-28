@@ -60,6 +60,7 @@ func (ExecCommandRunner) Run(ctx context.Context, spec CommandSpec) (CommandResu
 
 	cmd.Dir = spec.Dir
 	cmd.Env = mergeProcessEnv(os.Environ(), spec.Env)
+	configureCommandProcessGroup(cmd)
 	cmd.WaitDelay = 200 * time.Millisecond
 
 	var stdout, stderr bytes.Buffer
@@ -215,20 +216,8 @@ func defaultJobs(req int) int {
 }
 
 func tailOutput(stdout, stderr []byte, maxBytes int) string {
-	var combined []byte
-	if len(stderr) > 0 && len(stdout) > 0 {
-		combined = append(append([]byte(nil), stdout...), '\n')
-		combined = append(combined, stderr...)
-	} else if len(stderr) > 0 {
-		combined = stderr
-	} else {
-		combined = stdout
-	}
-	s := strings.TrimSpace(string(combined))
-	if maxBytes > 0 && len(s) > maxBytes {
-		s = s[len(s)-maxBytes:]
-	}
-	return s
+	_, tail, _ := formatFailureOutput(stdout, stderr, maxBytes)
+	return tail
 }
 
 // executeWaves schedules waves sequentially; within each wave, parallel:true modules

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,8 @@ type pkgTestKey struct {
 
 type goTestJSONSummary struct {
 	SawAnyFail       bool
+	FailedPkgs       map[string]bool
+	ReadableOut      bytes.Buffer
 	PassedByPkgTest  map[pkgTestKey]bool
 	BadByPkgTest     map[pkgTestKey]bool
 	SkippedByPkgTest map[pkgTestKey]bool
@@ -118,6 +121,7 @@ type goTestJSONSummary struct {
 
 func newGoTestJSONSummary() goTestJSONSummary {
 	return goTestJSONSummary{
+		FailedPkgs:       make(map[string]bool),
 		PassedByPkgTest:  make(map[pkgTestKey]bool),
 		BadByPkgTest:     make(map[pkgTestKey]bool),
 		SkippedByPkgTest: make(map[pkgTestKey]bool),
@@ -648,25 +652,42 @@ func isValidEnvAssignment(tok string) bool {
 	return true
 }
 
-// parseSimpleGoTest verifies whether testCmd is eligible for shell-free targeted_argv execution (B1).
-func parseSimpleGoTest(testCmd string) (env []string, rest []string, ok bool) {
-	env, rest, _, ok = parseGoTestCmd(testCmd, false)
-	return env, rest, ok
-}
-
 // parseGoTestForJSON verifies whether testCmd is a plain, unfiltered `go test` command
 // suitable for JSON test-event collection (either already emitting -json or safe to append -json).
 func parseGoTestForJSON(testCmd string) (env []string, rest []string, hasJSON bool, ok bool) {
-	return parseGoTestCmd(testCmd, true)
+	return parseGoTestCmd(testCmd, false)
 }
 
-func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string, hasJSON bool, ok bool) {
+// parseGoTestForRerun verifies whether testCmd is eligible for targeted `go test -json -count=1` rerun,
+// sharing the exact PATH/-C/shell-metachar safety rules as parseGoTestForJSON while rejecting non-1 -count.
+func parseGoTestForRerun(testCmd string) (env []string, rest []string, ok bool) {
+	env, rest, _, ok = parseGoTestCmd(testCmd, true)
+	return env, rest, ok
+}
+
+func isPathEnvOverride(entry string) bool {
+	eq := strings.IndexByte(entry, '=')
+	if eq <= 0 {
+		return false
+	}
+	key := entry[:eq]
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(key, "PATH")
+	}
+	return key == "PATH"
+}
+
+func parseGoTestCmd(testCmd string, requireUnitCount bool) (env []string, rest []string, hasJSON bool, ok bool) {
 	if strings.TrimSpace(testCmd) == "" || strings.ContainsAny(testCmd, forbiddenShellChars) {
 		return nil, nil, false, false
 	}
 	fields := strings.Fields(testCmd)
 	i := 0
 	for i < len(fields) && isValidEnvAssignment(fields[i]) {
+		if isPathEnvOverride(fields[i]) {
+			// exec.Command resolves "go" via host PATH, so PATH overrides must stay in the original shell.
+			return nil, nil, false, false
+		}
 		env = append(env, fields[i])
 		i++
 	}
@@ -694,10 +715,11 @@ func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string
 			flagVal = norm[eq+1:]
 			hasEq = true
 		}
+		if flagName == "-C" {
+			// -C must remain the first flag and changes package resolution base directory.
+			return nil, nil, false, false
+		}
 		if flagName == "-json" || flagName == "-test.json" {
-			if !allowJSON {
-				return nil, nil, false, false
-			}
 			if hasEq {
 				b, err := strconv.ParseBool(flagVal)
 				if err != nil || !b {
@@ -710,7 +732,7 @@ func parseGoTestCmd(testCmd string, allowJSON bool) (env []string, rest []string
 		if incompatibleGoTestFlags[flagName] {
 			return nil, nil, false, false
 		}
-		if !allowJSON && (flagName == "-count" || flagName == "-test.count") {
+		if requireUnitCount && (flagName == "-count" || flagName == "-test.count") {
 			if hasEq {
 				if flagVal != "1" {
 					return nil, nil, false, false
@@ -743,7 +765,201 @@ func validTargetTestNames(targets []FailedTest) bool {
 	return true
 }
 
-func buildTargetedGoTestInvocations(env, rest []string, targets []FailedTest) []targetedInvocation {
+var goTestBoolFlags = map[string]bool{
+	"-a":          true,
+	"-n":          true,
+	"-x":          true,
+	"-v":          true,
+	"-race":       true,
+	"-msan":       true,
+	"-asan":       true,
+	"-cover":      true,
+	"-short":      true,
+	"-failfast":   true,
+	"-fullpath":   true,
+	"-json":       true,
+	"-linkshared": true,
+	"-trimpath":   true,
+	"-work":       true,
+	"-buildvcs":   true,
+	"-i":          true,
+	"-c":          true,
+	"-benchmem":   true,
+	"-modcacherw": true,
+	"-artifacts":  true,
+	// test. prefixed boolean flags
+	"-test.v":        true,
+	"-test.short":    true,
+	"-test.failfast": true,
+	"-test.fullpath": true,
+	"-test.json":     true,
+	"-test.benchmem": true,
+}
+
+var goTestValueFlags = map[string]bool{
+	"-C":                    true,
+	"-p":                    true,
+	"-asmflags":             true,
+	"-buildmode":            true,
+	"-compiler":             true,
+	"-gccgoflags":           true,
+	"-gcflags":              true,
+	"-installsuffix":        true,
+	"-ldflags":              true,
+	"-mod":                  true,
+	"-modfile":              true,
+	"-overlay":              true,
+	"-pgo":                  true,
+	"-pkgdir":               true,
+	"-tags":                 true,
+	"-toolexec":             true,
+	"-count":                true,
+	"-timeout":              true,
+	"-cpu":                  true,
+	"-parallel":             true,
+	"-shuffle":              true,
+	"-vet":                  true,
+	"-covermode":            true,
+	"-coverpkg":             true,
+	"-coverprofile":         true,
+	"-outputdir":            true,
+	"-benchtime":            true,
+	"-fuzztime":             true,
+	"-fuzzminimizetime":     true,
+	"-blockprofile":         true,
+	"-blockprofilerate":     true,
+	"-cpuprofile":           true,
+	"-memprofile":           true,
+	"-memprofilerate":       true,
+	"-mutexprofile":         true,
+	"-mutexprofilefraction": true,
+	"-trace":                true,
+	// test. prefixed value flags
+	"-test.count":                true,
+	"-test.timeout":              true,
+	"-test.cpu":                  true,
+	"-test.parallel":             true,
+	"-test.shuffle":              true,
+	"-test.coverprofile":         true,
+	"-test.outputdir":            true,
+	"-test.blockprofile":         true,
+	"-test.blockprofilerate":     true,
+	"-test.cpuprofile":           true,
+	"-test.memprofile":           true,
+	"-test.memprofilerate":       true,
+	"-test.mutexprofile":         true,
+	"-test.mutexprofilefraction": true,
+	"-test.trace":                true,
+}
+
+func splitGoTestFlagsAndPkgs(rest []string) (flags []string, origPkgs []string, canReplace bool) {
+	canReplace = true
+	for i := 0; i < len(rest); i++ {
+		tok := rest[i]
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			if strings.HasSuffix(tok, ".go") {
+				// File-list invocations emit synthetic package "command-line-arguments"; keep original command.
+				return nil, nil, false
+			}
+			origPkgs = append(origPkgs, tok)
+			continue
+		}
+		norm := tok
+		if strings.HasPrefix(norm, "--") {
+			norm = norm[1:]
+		}
+		flagName, flagVal, hasEq := norm, "", false
+		if eq := strings.IndexByte(norm, '='); eq >= 0 {
+			flagName, flagVal, hasEq = norm[:eq], norm[eq+1:], true
+		}
+		if flagName == "-json" || flagName == "-test.json" {
+			if hasEq {
+				if b, err := strconv.ParseBool(flagVal); err != nil || !b {
+					return nil, nil, false
+				}
+			}
+			continue
+		}
+		if goTestBoolFlags[flagName] {
+			flags = append(flags, tok)
+			continue
+		}
+		if goTestValueFlags[flagName] {
+			if flagName == "-count" || flagName == "-test.count" {
+				if hasEq && flagVal == "1" {
+					continue
+				}
+				if !hasEq && i+1 < len(rest) && rest[i+1] == "1" {
+					i++
+					continue
+				}
+			}
+			flags = append(flags, tok)
+			if !hasEq && i+1 < len(rest) {
+				i++
+				flags = append(flags, rest[i])
+			}
+			continue
+		}
+		// Any unrecognized flag (value, =value, or boolean) must not be reordered before package args.
+		return nil, nil, false
+	}
+	return flags, origPkgs, canReplace
+}
+
+func resolveGoTestPkgArg(pkg, goModPath, repoRoot string) (string, bool) {
+	if pkg == "" || pkg == "command-line-arguments" || strings.HasPrefix(pkg, "-") || strings.ContainsAny(pkg, " \t\r\n") {
+		return "", false
+	}
+	if goModPath != "" {
+		if pkg == goModPath {
+			return ".", true
+		}
+		if strings.HasPrefix(pkg, goModPath+"/") {
+			rel := strings.TrimPrefix(pkg, goModPath+"/")
+			if repoRoot == "" {
+				return "./" + rel, true
+			}
+			if info, err := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(rel))); err == nil && info.IsDir() {
+				return "./" + rel, true
+			}
+		}
+	}
+	return pkg, true
+}
+
+func extractFailedTestsFromGoJSON(summary goTestJSONSummary) (targets []FailedTest, suiteErr bool) {
+	if len(summary.FailedByPkgTest) == 0 {
+		return nil, true
+	}
+	countByPkg := make(map[string]int)
+	hasSyntheticPkg := false
+	targets = make([]FailedTest, 0, len(summary.FailedByPkgTest))
+	for k := range summary.FailedByPkgTest {
+		if k.Pkg == "command-line-arguments" {
+			hasSyntheticPkg = true
+		}
+		targets = append(targets, FailedTest{Pkg: k.Pkg, Name: k.Test})
+		countByPkg[k.Pkg]++
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		if targets[i].Pkg != targets[j].Pkg {
+			return targets[i].Pkg < targets[j].Pkg
+		}
+		return targets[i].Name < targets[j].Name
+	})
+	if hasSyntheticPkg {
+		return targets, true
+	}
+	for pkg := range summary.FailedPkgs {
+		if countByPkg[pkg] == 0 {
+			return targets, true
+		}
+	}
+	return targets, false
+}
+
+func buildTargetedGoTestInvocations(env, rest []string, targets []FailedTest, goModPath, repoRoot string) ([]targetedInvocation, bool) {
 	// Fold ancestor tests only when constructing -run patterns (retaining all original targets for pass verification).
 	var runTargets []FailedTest
 	for _, t := range targets {
@@ -760,94 +976,146 @@ func buildTargetedGoTestInvocations(env, rest []string, targets []FailedTest) []
 		}
 	}
 
-	topSet := make(map[string]struct{})
-	subSet := make(map[string]struct{})
+	flags, origPkgs, canReplace := splitGoTestFlagsAndPkgs(rest)
+	if !canReplace {
+		return nil, false
+	}
+
+	// Group by package (sorted for deterministic execution).
+	type pkgGroup struct {
+		top map[string]struct{}
+		sub map[string]struct{}
+	}
+	byPkg := make(map[string]*pkgGroup)
 	for _, t := range runTargets {
+		g := byPkg[t.Pkg]
+		if g == nil {
+			g = &pkgGroup{top: make(map[string]struct{}), sub: make(map[string]struct{})}
+			byPkg[t.Pkg] = g
+		}
 		if strings.Contains(t.Name, "/") {
-			subSet[t.Name] = struct{}{}
+			g.sub[t.Name] = struct{}{}
 		} else {
-			topSet[t.Name] = struct{}{}
+			g.top[t.Name] = struct{}{}
 		}
 	}
-
-	var topNames []string
-	for n := range topSet {
-		topNames = append(topNames, n)
+	pkgs := make([]string, 0, len(byPkg))
+	for pkg := range byPkg {
+		pkgs = append(pkgs, pkg)
 	}
-	sort.Strings(topNames)
-
-	var subNames []string
-	for n := range subSet {
-		subNames = append(subNames, n)
-	}
-	sort.Strings(subNames)
+	sort.Strings(pkgs)
 
 	var invs []targetedInvocation
-	makeInv := func(pattern string) targetedInvocation {
-		argv := make([]string, 0, 6+len(rest))
-		argv = append(argv, "go", "test", "-json", "-count=1", "-run", pattern)
-		argv = append(argv, rest...)
-		cpEnv := append([]string(nil), env...)
-		return targetedInvocation{Argv: argv, Env: cpEnv}
-	}
-
-	if len(topNames) > 0 {
-		var pattern string
-		if len(topNames) == 1 {
-			pattern = "^" + regexp.QuoteMeta(topNames[0]) + "$"
-		} else {
-			escaped := make([]string, len(topNames))
-			for i, n := range topNames {
-				escaped[i] = regexp.QuoteMeta(n)
+	for _, pkg := range pkgs {
+		g := byPkg[pkg]
+		var tailArgs []string
+		if pkg != "" {
+			pkgArg, ok := resolveGoTestPkgArg(pkg, goModPath, repoRoot)
+			if !ok {
+				return nil, false
 			}
-			pattern = "^(?:" + strings.Join(escaped, "|") + ")$"
+			tailArgs = make([]string, 0, len(flags)+1)
+			tailArgs = append(tailArgs, flags...)
+			tailArgs = append(tailArgs, pkgArg)
+		} else {
+			tailArgs = make([]string, 0, len(flags)+len(origPkgs))
+			tailArgs = append(tailArgs, flags...)
+			tailArgs = append(tailArgs, origPkgs...)
 		}
-		invs = append(invs, makeInv(pattern))
+
+		makeInv := func(pattern string) targetedInvocation {
+			argv := make([]string, 0, 6+len(tailArgs))
+			argv = append(argv, "go", "test", "-json", "-count=1", "-run", pattern)
+			argv = append(argv, tailArgs...)
+			cpEnv := append([]string(nil), env...)
+			return targetedInvocation{Argv: argv, Env: cpEnv}
+		}
+
+		var topNames []string
+		for n := range g.top {
+			topNames = append(topNames, n)
+		}
+		sort.Strings(topNames)
+
+		var subNames []string
+		for n := range g.sub {
+			subNames = append(subNames, n)
+		}
+		sort.Strings(subNames)
+
+		if len(topNames) > 0 {
+			var pattern string
+			if len(topNames) == 1 {
+				pattern = "^" + regexp.QuoteMeta(topNames[0]) + "$"
+			} else {
+				escaped := make([]string, len(topNames))
+				for i, n := range topNames {
+					escaped[i] = regexp.QuoteMeta(n)
+				}
+				pattern = "^(?:" + strings.Join(escaped, "|") + ")$"
+			}
+			invs = append(invs, makeInv(pattern))
+		}
+
+		for _, sub := range subNames {
+			segs := strings.Split(sub, "/")
+			for i, seg := range segs {
+				segs[i] = "^" + regexp.QuoteMeta(seg) + "$"
+			}
+			invs = append(invs, makeInv(strings.Join(segs, "/")))
+		}
 	}
 
-	for _, sub := range subNames {
-		segs := strings.Split(sub, "/")
-		for i, seg := range segs {
-			segs[i] = "^" + regexp.QuoteMeta(seg) + "$"
-		}
-		invs = append(invs, makeInv(strings.Join(segs, "/")))
+	if len(invs) == 0 {
+		return nil, false
 	}
-
-	return invs
+	return invs, true
 }
 
 func mergeGoTestJSONEvents(dst *goTestJSONSummary, stdout []byte) error {
 	rd := bufio.NewReader(bytes.NewReader(stdout))
+	var firstErr error
 	for {
 		line, err := rd.ReadBytes('\n')
 		trimmed := bytes.TrimSpace(line)
 		if len(trimmed) > 0 {
 			var ev goTestEvent
 			if uErr := json.Unmarshal(trimmed, &ev); uErr != nil {
-				return fmt.Errorf("invalid go test -json event line: %w", uErr)
-			}
-			switch ev.Action {
-			case "fail":
-				dst.SawAnyFail = true
-				if ev.Test != "" {
-					key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
-					dst.BadByPkgTest[key] = true
-					dst.FailedByPkgTest[key] = true
-					dst.BadByName[ev.Test] = true
-					dst.FailedByName[ev.Test] = true
+				dst.ReadableOut.Write(line)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("invalid go test -json event line: %w", uErr)
 				}
-			case "skip":
-				if ev.Test != "" {
-					key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
-					dst.BadByPkgTest[key] = true
-					dst.SkippedByPkgTest[key] = true
-					dst.BadByName[ev.Test] = true
-					dst.SkippedByName[ev.Test] = true
-				}
-			case "pass":
-				if ev.Test != "" {
-					dst.PassedByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
-					dst.PassedByName[ev.Test] = true
+			} else {
+				switch ev.Action {
+				case "output", "build-output":
+					dst.ReadableOut.WriteString(ev.Output)
+				case "build-fail":
+					dst.SawAnyFail = true
+					dst.FailedPkgs[ev.Package] = true
+				case "fail":
+					dst.SawAnyFail = true
+					if ev.Test != "" {
+						key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
+						dst.BadByPkgTest[key] = true
+						dst.FailedByPkgTest[key] = true
+						dst.BadByName[ev.Test] = true
+						dst.FailedByName[ev.Test] = true
+					} else {
+						dst.FailedPkgs[ev.Package] = true
+					}
+				case "skip":
+					if ev.Test != "" {
+						key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
+						dst.BadByPkgTest[key] = true
+						dst.SkippedByPkgTest[key] = true
+						dst.BadByName[ev.Test] = true
+						dst.SkippedByName[ev.Test] = true
+					}
+				case "pass":
+					if ev.Test != "" {
+						dst.PassedByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+						dst.PassedByName[ev.Test] = true
+					}
 				}
 			}
 		}
@@ -855,10 +1123,13 @@ func mergeGoTestJSONEvents(dst *goTestJSONSummary, stdout []byte) error {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func findUnpassedTargets(targets []FailedTest, summary goTestJSONSummary) []FailedTest {
