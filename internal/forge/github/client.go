@@ -143,6 +143,15 @@ func classifyGHFailure(path string, res forge.ExecResult) error {
 	if res.ExitCode == 4 || strings.Contains(combined, "gh auth login") || strings.Contains(combined, "not logged into") {
 		return errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("gh CLI is not authenticated for %s (run 'gh auth login'): %s", path, stderr))
 	}
+	// Real `gh api graphql` exits non-zero on HTTP 200 responses that contain GraphQL errors,
+	// preserving the JSON envelope on stdout. Classify those errors directly before falling back
+	// to ErrForgeUnavailable.
+	if strings.EqualFold(strings.TrimPrefix(path, "/"), "graphql") && status == 0 {
+		var env graphQLEnvelope
+		if json.Unmarshal(res.Stdout, &env) == nil && len(env.Errors) > 0 {
+			return classifyGraphQLErrors(env.Errors)
+		}
+	}
 	switch status {
 	case 401:
 		return errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("unauthorized (HTTP 401) calling %s: %s", path, firstNonEmpty(apiMsg.Message, stderr)))

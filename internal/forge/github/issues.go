@@ -152,7 +152,7 @@ const (
     issueTypes(first: 20) { nodes { id name isEnabled } }`
 	ghRelatedConnFields = `totalCount
         pageInfo { hasNextPage endCursor }
-        nodes { number title state url status { id name } }`
+        nodes { number title state url status { id name } repository { nameWithOwner } }`
 	ghIssueNodeFields = `id number title body state stateReason url updatedAt
       status { id name category { key } }
       issueType { id name isEnabled }
@@ -191,11 +191,14 @@ func (c *Client) fetchRepoMeta(ctx context.Context) (ghRepoMeta, error) {
 }
 
 type ghRelatedNode struct {
-	Number int               `json:"number"`
-	Title  string            `json:"title"`
-	State  string            `json:"state"`
-	URL    string            `json:"url"`
-	Status *ghPlanningStatus `json:"status"`
+	Number     int               `json:"number"`
+	Title      string            `json:"title"`
+	State      string            `json:"state"`
+	URL        string            `json:"url"`
+	Status     *ghPlanningStatus `json:"status"`
+	Repository *struct {
+		NameWithOwner string `json:"nameWithOwner"`
+	} `json:"repository"`
 }
 
 type ghIssueNode struct {
@@ -407,6 +410,7 @@ func (c *Client) finishRelatedPages(
 	})
 
 	refs := make([]forge.BlockerRef, 0, len(all))
+	selfSlug := c.Repo.Slug()
 	for _, n := range all {
 		st := ""
 		if n.Status != nil {
@@ -416,8 +420,21 @@ func (c *Client) finishRelatedPages(
 		if state == "" {
 			state = "open"
 		}
+		extRepo := ""
+		if n.Repository != nil && strings.TrimSpace(n.Repository.NameWithOwner) != "" {
+			if !strings.EqualFold(strings.TrimSpace(n.Repository.NameWithOwner), selfSlug) {
+				extRepo = strings.TrimSpace(n.Repository.NameWithOwner)
+			}
+		} else if slug := extractGitHubRepoFromURL(n.URL); slug != "" && selfSlug != "/" && !strings.EqualFold(slug, selfSlug) {
+			extRepo = slug
+		}
+		id := fmt.Sprintf("#%d", n.Number)
+		if extRepo != "" {
+			id = fmt.Sprintf("%s#%d", extRepo, n.Number)
+		}
 		refs = append(refs, forge.BlockerRef{
-			ID:     fmt.Sprintf("#%d", n.Number),
+			ID:     id,
+			Repo:   extRepo,
 			Number: n.Number,
 			Title:  n.Title,
 			State:  state,
@@ -625,22 +642,18 @@ func (c *Client) ListWorkItems(ctx context.Context, opts forge.ListWorkItemsOpti
 	}
 
 	all := make([]forge.WorkItem, 0, len(nodes))
-	var subIncomp error
 	for _, node := range nodes {
 		item, convErr := c.convertIssueNode(ctx, node, hasStatuses, hasTypes)
 		if convErr != nil {
-			if subIncomp == nil {
-				subIncomp = convErr
+			if item.ID == "" {
+				return forge.ListWorkItemsResult{SyncState: forge.SyncUnsynced}, convErr
 			}
-			warnings = append(warnings, convErr.Error())
+			warnings = forge.AppendUniqueWarning(warnings, convErr.Error())
 		}
 		all = append(all, item)
 	}
 	if pErr != nil {
 		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: append(warnings, pErr.Error()), Capabilities: caps}, pErr
-	}
-	if subIncomp != nil {
-		return forge.ListWorkItemsResult{Items: all, SyncState: forge.SyncPaginationIncomplete, Degraded: degraded, Warnings: warnings, Capabilities: caps}, subIncomp
 	}
 	return forge.ListWorkItemsResult{
 		Items:        all,
@@ -674,6 +687,40 @@ const closeIssueMutation = `mutation($input: CloseIssueInput!) {
     issue { id number }
   }
 }`
+
+const addBlockedByMutation = `mutation($input: AddBlockedByInput!) {
+  addBlockedBy(input: $input) {
+    issue { id }
+  }
+}`
+
+func extractGitHubRepoFromURL(raw string) string {
+	const marker = "://"
+	idx := strings.Index(raw, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := raw[idx+len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(rest[slash+1:], "/"), "/")
+	if len(parts) >= 4 && (parts[2] == "issues" || parts[2] == "pull") {
+		return parts[0] + "/" + parts[1]
+	}
+	return ""
+}
+
+func isGitHubDepsUnsupportedErr(err error) bool {
+	code, ok := errcode.CodeOf(err)
+	if !ok || code != errcode.ErrForgeResponse {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "addblockedby") &&
+		(strings.Contains(low, "doesn't exist") || strings.Contains(low, "unknown field") || strings.Contains(low, "not supported") || strings.Contains(low, "unsupported"))
+}
 
 func (c *Client) resolveStatusID(meta ghRepoMeta, st forge.WorkItemStatus) (id string, warning string, err error) {
 	name, err := githubStatusName(st)
@@ -766,6 +813,11 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 	// Mandatory readback to observe real persisted fields (e.g. silent Draft -> Backlog fallback).
 	item, err := c.GetWorkItem(ctx, fmt.Sprintf("#%d", resp.CreateIssue.Issue.Number))
 	if err != nil {
+		if item.ID != "" && item.SyncState != forge.SyncSynced {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+			return forge.VerifyWorkItemReadback(item, &in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+		}
 		return item, err
 	}
 	item = forge.VerifyWorkItemReadback(item, &in.Title, wantStatus, wantIssueType, degraded, warnings)
@@ -775,11 +827,6 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 // UpdateWorkItem updates an existing GitHub issue using UpdateIssueInput / SetIssueStatusInput
 // after checking viewer capabilities, then reads back the real state.
 func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
-	cur, err := c.GetWorkItem(ctx, id)
-	if err != nil {
-		return cur, err
-	}
-
 	var (
 		meta          ghRepoMeta
 		metaLoaded    bool
@@ -790,6 +837,19 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		statusID      string
 		issueTypeID   string
 	)
+	cur, err := c.GetWorkItem(ctx, id)
+	if err != nil {
+		// Allow managed provenance-only BodyTransform when ONLY sub-relations are truncated
+		// and identity, body, and update capability are intact.
+		if cur.ID != "" && cur.NodeID != "" && cur.SyncState != forge.SyncSynced &&
+			in.Title == nil && in.Body == nil && in.Kind == nil && in.Status == nil &&
+			len(in.AddBlockedBy) == 0 && in.BodyTransform != nil {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+		} else {
+			return cur, err
+		}
+	}
 	loadMeta := func() error {
 		if metaLoaded {
 			return nil
@@ -847,9 +907,99 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		}
 	}
 
-	needCoreUpdate := in.Title != nil || in.Body != nil || issueTypeID != ""
-	if (in.Title != nil || in.Body != nil) && !cur.Capabilities.CanUpdate {
+	var transformedBody *string
+	if in.Body == nil && in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(cur.Body); ok && next != cur.Body {
+			transformedBody = &next
+		}
+	}
+	effBody := in.Body
+	if effBody == nil {
+		effBody = transformedBody
+	}
+	needCoreUpdate := in.Title != nil || effBody != nil || issueTypeID != ""
+	if (in.Title != nil || effBody != nil) && !cur.Capabilities.CanUpdate {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("viewer lacks viewerCanUpdate permission on %s", cur.ID))
+	}
+
+	addBlockers := in.AddBlockedBy
+	if in.FilterBlockers != nil && len(addBlockers) > 0 {
+		addBlockers = in.FilterBlockers(cur, addBlockers)
+	}
+	var wantBlockers []string
+	var missingBlockers []string
+	if len(addBlockers) > 0 {
+		existingBlockers := make(map[string]bool, len(cur.BlockedBy))
+		for _, b := range cur.BlockedBy {
+			if b.Repo != "" {
+				continue
+			}
+			existingBlockers[b.ID] = true
+		}
+		seen := make(map[string]bool, len(addBlockers))
+		for _, raw := range addBlockers {
+			ref := c.FormatWorkItemRef(raw)
+			if ref == "" {
+				return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub blocker work item id %q", raw))
+			}
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			wantBlockers = append(wantBlockers, ref)
+			if !existingBlockers[ref] {
+				missingBlockers = append(missingBlockers, ref)
+			}
+		}
+	}
+
+	var acceptedBlockers []string
+	if len(missingBlockers) > 0 {
+		if !cur.Capabilities.CanUpdate {
+			degraded = true
+			warnings = append(warnings, fmt.Sprintf("viewer lacks viewerCanUpdate on %s; dependencies not written", cur.ID))
+		} else {
+			for _, ref := range missingBlockers {
+				blocker, bErr := c.GetWorkItem(ctx, ref)
+				if bErr != nil {
+					if code, ok := errcode.CodeOf(bErr); ok && (code == errcode.ErrForgeNotFound || code == errcode.ErrForgeAuth) {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("could not resolve blocker %s for %s: %v", ref, cur.ID, bErr))
+						continue
+					}
+					// If the blocker's identity is complete and only its own nested relations are
+					// truncated, isolate per item so unrelated work items can still proceed.
+					if blocker.ID != "" && blocker.NodeID != "" && blocker.SyncState != forge.SyncSynced {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("blocker %s has incomplete nested relations; skipped adding dependency on %s: %v", ref, cur.ID, bErr))
+						continue
+					}
+					return forge.WorkItem{}, bErr
+				}
+				if blocker.NodeID == "" {
+					degraded = true
+					warnings = append(warnings, fmt.Sprintf("blocker %s on %s missing GraphQL node id", ref, cur.ID))
+					continue
+				}
+				if aErr := c.apiGraphQL(ctx, addBlockedByMutation, map[string]any{
+					"input": map[string]any{
+						"issueId":         cur.NodeID,
+						"blockingIssueId": blocker.NodeID,
+					},
+				}, nil); aErr != nil {
+					if code, ok := errcode.CodeOf(aErr); ok && (code == errcode.ErrForgeAuth || isGitHubDepsUnsupportedErr(aErr)) {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("failed to add blocker %s on %s: %v", ref, cur.ID, aErr))
+						if isGitHubDepsUnsupportedErr(aErr) {
+							break
+						}
+						continue
+					}
+					return forge.WorkItem{}, aErr
+				}
+				acceptedBlockers = append(acceptedBlockers, ref)
+			}
+		}
 	}
 
 	if needCoreUpdate {
@@ -857,8 +1007,8 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		if in.Title != nil {
 			updInput["title"] = *in.Title
 		}
-		if in.Body != nil {
-			updInput["body"] = *in.Body
+		if effBody != nil {
+			updInput["body"] = *effBody
 		}
 		if issueTypeID != "" {
 			updInput["issueTypeId"] = issueTypeID
@@ -877,16 +1027,30 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		if err := c.apiGraphQL(ctx, setIssueStatusMutation, map[string]any{"input": stInput}, nil); err != nil {
 			return forge.WorkItem{}, err
 		}
-	} else {
+	} else if len(acceptedBlockers) == 0 {
 		// Nothing writable (e.g. status-only update without viewerCanSetStatus or preview).
-		return forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+		out := forge.VerifyWorkItemReadback(cur, in.Title, wantStatus, wantIssueType, degraded, warnings)
+		out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
+		return out, nil
 	}
 
 	item, err := c.GetWorkItem(ctx, cur.ID)
 	if err != nil {
+		if item.ID != "" && item.SyncState != forge.SyncSynced {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+			out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
+			out.DependencyWrites = len(acceptedBlockers)
+			out.AcceptedBlockers = acceptedBlockers
+			return out, nil
+		}
 		return item, err
 	}
-	return forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings), nil
+	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
+	out, _ = forge.VerifyBlockersReadback(out, wantBlockers)
+	out.DependencyWrites = len(acceptedBlockers)
+	out.AcceptedBlockers = acceptedBlockers
+	return out, nil
 }
 
 // CloseWorkItem closes a GitHub issue via CloseIssueInput (and SetIssueStatusInput if needed)

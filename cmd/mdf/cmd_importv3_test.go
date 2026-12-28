@@ -165,6 +165,7 @@ STATUS_BY_ID = {s["id"]: s for s in STATUSES}
 TYPE_BY_ID = {t["id"]: t for t in TYPES}
 
 def to_node(iss):
+    blk_nodes = [{"number": n, "title": f"blk-{n}", "state": "OPEN"} for n in iss.get("blocked_by", [])]
     return {
         "id": f"I_{iss['number']}",
         "number": iss["number"],
@@ -180,7 +181,7 @@ def to_node(iss):
         "viewerCanSetStatus": True,
         "viewerCanType": True,
         "viewerCanClose": True,
-        "blockedBy": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        "blockedBy": {"totalCount": len(blk_nodes), "nodes": blk_nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}},
         "subIssues": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
     }
 
@@ -251,6 +252,21 @@ if endpoint == "graphql":
                 iss["statusId"] = inp.get("statusId")
                 save()
                 print(json.dumps({"data": {"setIssueStatus": {"issue": {"id": target_id, "number": iss["number"]}}}}))
+                sys.exit(0)
+        sys.exit(1)
+    if "addBlockedBy(" in q:
+        inp = v.get("input", {})
+        st["update_calls"] += 1
+        target_id = inp.get("issueId", "")
+        blk_id = inp.get("blockingIssueId", "")
+        blk_num = int(blk_id.split("_")[1]) if "_" in blk_id else 0
+        for iss in st["issues"]:
+            if f"I_{iss['number']}" == target_id:
+                blks = iss.setdefault("blocked_by", [])
+                if blk_num > 0 and blk_num not in blks:
+                    blks.append(blk_num)
+                save()
+                print(json.dumps({"data": {"addBlockedBy": {"issue": {"id": target_id}}}}))
                 sys.exit(0)
         sys.exit(1)
     if "issue(number:" in q:
