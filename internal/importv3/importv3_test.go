@@ -1595,17 +1595,72 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 	runGit(t, repo, "commit", "-m", "feat: local diverged develop")
 	runGit(t, repo, "checkout", "master")
 
-	// Source-track --version <40-hex> preview -> TrackSource, zero writes.
-	sha40 := strings.Repeat("a", 40)
+	// Source-track preview: offline default makes zero remote/git calls; unreachable SHA rejects with ERR_DIST_SOURCE_REV_MISMATCH;
+	// valid custom local SourceRepo resolves ref "v4" to exact SHA_1 and emits followup_args locking SHA_1 even after v4 moves to SHA_2.
 	snap := testutil.SnapshotDir(t, repo)
-	srcPlan, err := Run(context.Background(), Options{RepoRoot: repo, Version: sha40})
-	if err != nil || srcPlan.Track != dist.TrackSource || srcPlan.CandidateChecksumsSHA256 != "source:"+sha40 {
+	offlinePlan, err := Run(context.Background(), Options{RepoRoot: repo})
+	if err != nil || offlinePlan.CandidateChecksumsSHA256 != "" || offlinePlan.Track != "" {
+		t.Fatalf("default offline migration preview altered: res=%+v err=%v", offlinePlan, err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	srcRepo := t.TempDir()
+	runGit(t, srcRepo, "init", "-b", "v4")
+	writeFile(t, srcRepo, "go.mod", "module github.com/no7mks/mdf\n\ngo 1.23\n")
+	writeFile(t, srcRepo, "cmd/mdf/main.go", "package main\nfunc main() {}\n")
+	writeFile(t, srcRepo, "skills/mdf/SKILL.md", "---\nname: mdf\ndescription: v4\n---\n# MDF\n")
+	writeFile(t, srcRepo, "skills/mdf/agents/openai.yaml", "interface:\n  display_name: MDF\n")
+	writeFile(t, srcRepo, "skills/mdf/boot.sh", "#!/bin/sh\nMDF_VERSION=\"__MDF_VERSION__\"\nMDF_CHECKSUMS_SHA256=\"__MDF_CHECKSUMS_SHA256__\"\n")
+	runGit(t, srcRepo, "add", ".")
+	runGit(t, srcRepo, "commit", "-m", "feat: valid v4 source tree")
+	sha1 := strings.TrimSpace(runGit(t, srcRepo, "rev-parse", "--verify", "HEAD^{commit}"))
+
+	// Unreachable SHA against local SourceRepo -> exact ERR_DIST_SOURCE_REV_MISMATCH + zero writes.
+	fakeSHA := strings.Repeat("a", 40)
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Version: fakeSHA, SourceRepo: srcRepo})
+	testutil.AssertErrCode(t, err, dist.ErrSourceRevMismatch)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Invalid track / unpinned+track -> exact ERR_INVALID_USAGE + zero writes.
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Unpinned: true, Track: dist.TrackSource})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Unqualified 40-hex SHA positive preview (no explicit Track) -> derived TrackSource, ignores unrelated ambient ReleaseBaseURL.
+	shaPlan, err := Run(context.Background(), Options{RepoRoot: repo, Version: sha1, SourceRepo: srcRepo, ReleaseBaseURL: "http://example.invalid/ambient"})
+	if err != nil || shaPlan.Track != dist.TrackSource || shaPlan.Version != sha1 || shaPlan.CandidateChecksumsSHA256 != "source:"+sha1 {
+		t.Fatalf("unqualified SHA source-track plan failed: res=%+v err=%v", shaPlan, err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Explicit custom ReleaseBaseURL without --version must delegate to resolver and return ERR_INVALID_USAGE (not silently stay offline).
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Track: dist.TrackRelease, ReleaseBaseURL: "file:///nonexistent/custom"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Valid custom SourceRepo ref "v4" preview -> exact SHA_1 and followup_args locking SHA_1 + --source-repo.
+	srcPlan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Track: dist.TrackSource, Version: "v4", SourceRepo: srcRepo, RepoSlug: "synth/rename"})
+	if err != nil || srcPlan.Track != dist.TrackSource || srcPlan.Version != sha1 || srcPlan.CandidateChecksumsSHA256 != "source:"+sha1 {
 		t.Fatalf("source-track plan failed: res=%+v err=%v", srcPlan, err)
+	}
+	wantFollowup := fmt.Sprintf("mdf init --from-v3 --apply --repo synth/rename --version %s --checksums-sha256 source:%s --source-repo %s", sha1, sha1, srcRepo)
+	if srcPlan.FollowupCommand != wantFollowup {
+		t.Fatalf("srcPlan.FollowupCommand = %q, want %q", srcPlan.FollowupCommand, wantFollowup)
 	}
 	testutil.AssertRepoUnchanged(t, repo, snap)
 	warnJoined := strings.Join(srcPlan.Warnings, "\n")
 	if !strings.Contains(warnJoined, "diverged between local") {
 		t.Fatalf("expected diverged develop warning, got: %s", warnJoined)
+	}
+
+	// Move v4 in srcRepo to sha2; new preview resolves sha2 while earlier confirmed followup remains pinned to sha1.
+	writeFile(t, srcRepo, "cmd/mdf/extra.go", "package main\n")
+	runGit(t, srcRepo, "add", ".")
+	runGit(t, srcRepo, "commit", "-m", "feat: move v4 to sha2")
+	sha2 := strings.TrimSpace(runGit(t, srcRepo, "rev-parse", "--verify", "HEAD^{commit}"))
+	srcPlan2, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Track: dist.TrackSource, Version: "v4", SourceRepo: srcRepo})
+	if err != nil || srcPlan2.Version != sha2 || srcPlan.Version != sha1 || !strings.Contains(srcPlan.FollowupCommand, sha1) || strings.Contains(srcPlan.FollowupCommand, sha2) {
+		t.Fatalf("after moving v4: plan1=%+v plan2=%+v err=%v", srcPlan, srcPlan2, err)
 	}
 
 	// Apply with existing open item that has a drifted title, body, AND status ->

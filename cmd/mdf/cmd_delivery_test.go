@@ -2672,3 +2672,262 @@ func TestDeliveryUncommittedZeroCommitBranchNoFalseMerged(t *testing.T) {
 		t.Fatalf("local mode recovery merge failed: rc=%d err=%q out=%s", rc, errBuf.String(), outBuf.String())
 	}
 }
+
+func TestDeliveryCloseOutTargetSync(t *testing.T) {
+	cfgPR := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n"
+
+	seedPRWithMergedRemote := func(t *testing.T, branch string) (baseDir, repo, bare, h1, remoteTip string) {
+		t.Helper()
+		baseDir, repo, bare = initDeliveryRepoWithBare(t, cfgPR)
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: seed")
+		runGitDel(t, repo, "remote", "add", "origin", bare)
+		runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: branch})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, st.WorktreePath, "add", ".")
+		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: update a")
+		h1 = runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
+		runGitDel(t, st.WorktreePath, "push", "-u", "origin", branch)
+
+		clone2 := filepath.Join(baseDir, "clone2")
+		runGitDel(t, baseDir, "clone", bare, clone2)
+		runGitDel(t, clone2, "config", "user.name", "MDF Clone")
+		runGitDel(t, clone2, "config", "user.email", "clone@example.com")
+		runGitDel(t, clone2, "checkout", "v4")
+		runGitDel(t, clone2, "merge", "--no-ff", "-m", "merge "+branch, "origin/"+branch)
+		runGitDel(t, clone2, "push", "origin", "v4")
+		remoteTip = runGitDel(t, clone2, "rev-parse", "v4")
+		return baseDir, repo, bare, h1, remoteTip
+	}
+
+	type coEnvelope struct {
+		OK       bool     `json:"ok"`
+		Warnings []string `json:"warnings"`
+		Data     struct {
+			TargetSync *struct {
+				Status       string `json:"status"`
+				AheadCount   int    `json:"ahead_count"`
+				BehindCount  int    `json:"behind_count"`
+				CheckedOut   bool   `json:"checked_out"`
+				WorktreePath string `json:"worktree_path"`
+				SyncCommand  string `json:"sync_command"`
+			} `json:"target_sync"`
+			Landing struct {
+				TargetTipOID string `json:"target_tip_oid"`
+			} `json:"landing"`
+		} `json:"data"`
+	}
+
+	runCloseOutJSON := func(t *testing.T, workDir, branch, h1 string, args ...string) coEnvelope {
+		t.Helper()
+		cli := &fakePRClientDelivery{
+			resolveFn: func(b string, _ int) (forge.PullRequest, error) {
+				return forge.PullRequest{Number: 1, State: "merged", Merged: true, SameRepo: true, HeadRef: b, BaseRef: "v4", HeadSHA: h1}, nil
+			},
+		}
+		reg := NewRegistry()
+		reg.Register(newCloseOutCommand(prWatchDeps{Client: cli}))
+		var outBuf, errBuf bytes.Buffer
+		fullArgs := append([]string{"close-out", "--branch", branch, "--keep-remote-branch"}, args...)
+		rc := executeWithRegistryAt(reg, workDir, fullArgs, &outBuf, &errBuf)
+		if rc != 0 || errBuf.Len() != 0 {
+			t.Fatalf("close-out %v failed: rc=%d err=%q out=%s", fullArgs, rc, errBuf.String(), outBuf.String())
+		}
+		var env coEnvelope
+		if err := json.Unmarshal(outBuf.Bytes(), &env); err != nil {
+			t.Fatalf("unmarshal close-out: %v\n%s", err, outBuf.String())
+		}
+		return env
+	}
+
+	t.Run("C1 behind checked-out preserves main dirty files and C6 sync command recovers", func(t *testing.T) {
+		_, repo, _, h1, remoteTip := seedPRWithMergedRemote(t, "feat/co-lag")
+		// Put modified tracked, untracked draft, and ignored .env in main worktree.
+		writeFileDel(t, repo, "README.md", "# dirty main edit\n")
+		writeFileDel(t, repo, "draft.txt", "keep draft\n")
+		writeFileDel(t, repo, ".env", "SECRET=keep\n")
+		origMainHead := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		counter := testutil.NewGitCallCounter(t)
+		var env coEnvelope
+		counter.WithPATH(t, func() {
+			env = runCloseOutJSON(t, repo, "feat/co-lag", h1)
+		})
+		fetchCount := 0
+		for _, c := range counter.ReadAndReset() {
+			fields := strings.Fields(c)
+			for _, f := range fields {
+				if f == "fetch" {
+					fetchCount++
+				} else if f == "ls-remote" || f == "pull" {
+					t.Fatalf("unexpected extra network git call in close-out: %s", c)
+				}
+			}
+		}
+		if fetchCount != 1 {
+			t.Fatalf("expected exactly 1 fresh fetch from CheckLanding, got %d", fetchCount)
+		}
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "behind" || !env.Data.TargetSync.CheckedOut || env.Data.TargetSync.BehindCount < 1 {
+			t.Fatalf("unexpected behind target_sync: %+v", env.Data.TargetSync)
+		}
+		if !strings.Contains(env.Data.TargetSync.SyncCommand, "merge --ff-only") || len(env.Warnings) == 0 {
+			t.Fatalf("missing ff-only hint or warning: sync=%+v warns=%v", env.Data.TargetSync, env.Warnings)
+		}
+		// Main worktree HEAD and dirty/untracked/ignored files must be byte-identical.
+		if got := runGitDel(t, repo, "rev-parse", "HEAD"); got != origMainHead {
+			t.Fatalf("main worktree HEAD moved: %s -> %s", origMainHead, got)
+		}
+		for rel, want := range map[string]string{"README.md": "# dirty main edit\n", "draft.txt": "keep draft\n", ".env": "SECRET=keep\n"} {
+			got, err := os.ReadFile(filepath.Join(repo, rel))
+			if err != nil || string(got) != want {
+				t.Fatalf("main file %s corrupted: got=%q err=%v", rel, string(got), err)
+			}
+		}
+
+		// C6 paired recovery: revert conflicting README edit then run suggested sync command.
+		runGitDel(t, repo, "checkout", "--", "README.md")
+		cmd := exec.Command("sh", "-c", env.Data.TargetSync.SyncCommand)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("sync_command %q failed: %v\n%s", env.Data.TargetSync.SyncCommand, err, out)
+		}
+		if got := runGitDel(t, repo, "rev-parse", "v4"); got != remoteTip || got != env.Data.Landing.TargetTipOID {
+			t.Fatalf("v4 after sync = %s, want %s", got, remoteTip)
+		}
+	})
+
+	t.Run("R3 sync_command refuses to overwrite ignored private file colliding with new tracked file", func(t *testing.T) {
+		baseDir, repo, bare, h1, remoteTip := seedPRWithMergedRemote(t, "feat/co-ign")
+		// Add a tracked .env.local template on remote v4 while main worktree already has an ignored private .env.local.
+		clone2 := filepath.Join(baseDir, "clone2")
+		writeFileDel(t, clone2, ".env.local", "TEMPLATE=1\n")
+		runGitDel(t, clone2, "add", "-f", ".env.local")
+		runGitDel(t, clone2, "commit", "-m", "feat: add env template")
+		runGitDel(t, clone2, "push", "origin", "v4")
+		_ = bare
+		_ = remoteTip
+
+		const secretContent = "LOCAL_SECRET=keep-me\n"
+		writeFileDel(t, repo, ".env.local", secretContent)
+		origHead := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		env := runCloseOutJSON(t, repo, "feat/co-ign", h1)
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "behind" || !env.Data.TargetSync.CheckedOut {
+			t.Fatalf("unexpected R3 target_sync: %+v", env.Data.TargetSync)
+		}
+		if !strings.Contains(env.Data.TargetSync.SyncCommand, "--no-overwrite-ignore") {
+			t.Fatalf("R3 sync_command must include --no-overwrite-ignore, got: %q", env.Data.TargetSync.SyncCommand)
+		}
+		// Running the suggested sync_command must fail safely and preserve ignored .env.local & HEAD.
+		cmd := exec.Command("sh", "-c", env.Data.TargetSync.SyncCommand)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("R3 sync_command unexpectedly overwrote ignored .env.local: %s", out)
+		}
+		if got, err := os.ReadFile(filepath.Join(repo, ".env.local")); err != nil || string(got) != secretContent {
+			t.Fatalf("R3 ignored .env.local corrupted: got=%q err=%v", string(got), err)
+		}
+		if got := runGitDel(t, repo, "rev-parse", "HEAD"); got != origHead {
+			t.Fatalf("R3 main HEAD moved after refused sync: %s -> %s", origHead, got)
+		}
+	})
+
+	t.Run("C2 diverged distinguishes from behind with empty sync_command", func(t *testing.T) {
+		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-div")
+		writeFileDel(t, repo, "local.txt", "local commit\n")
+		runGitDel(t, repo, "add", "local.txt")
+		runGitDel(t, repo, "commit", "-m", "feat: local main commit")
+		writeFileDel(t, repo, "draft.txt", "keep\n")
+		origHead := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		env := runCloseOutJSON(t, repo, "feat/co-div", h1)
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "diverged" || env.Data.TargetSync.AheadCount != 1 || env.Data.TargetSync.BehindCount < 1 {
+			t.Fatalf("unexpected diverged target_sync: %+v", env.Data.TargetSync)
+		}
+		if env.Data.TargetSync.SyncCommand != "" {
+			t.Fatalf("diverged target_sync must not suggest sync_command, got %q", env.Data.TargetSync.SyncCommand)
+		}
+		if len(env.Warnings) == 0 || !strings.Contains(env.Warnings[0], "diverged") || strings.Contains(env.Warnings[0], "--ff-only") {
+			t.Fatalf("unexpected diverged warning: %v", env.Warnings)
+		}
+		if got := runGitDel(t, repo, "rev-parse", "HEAD"); got != origHead {
+			t.Fatalf("main worktree HEAD moved on diverged close-out")
+		}
+		if got, err := os.ReadFile(filepath.Join(repo, "draft.txt")); err != nil || string(got) != "keep\n" {
+			t.Fatalf("main draft.txt altered: %q %v", string(got), err)
+		}
+	})
+
+	t.Run("C3 ahead distinguishes cleanly without sync_command", func(t *testing.T) {
+		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-ahead")
+
+		// Sync main v4 to remote, then add 1 unpushed local commit on v4 so local is strictly ahead.
+		runGitDel(t, repo, "fetch", "origin", "v4")
+		runGitDel(t, repo, "merge", "--ff-only", "origin/v4")
+		writeFileDel(t, repo, "ahead.txt", "ahead\n")
+		runGitDel(t, repo, "add", "ahead.txt")
+		runGitDel(t, repo, "commit", "-m", "feat: local ahead")
+
+		env := runCloseOutJSON(t, repo, "feat/co-ahead", h1)
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "ahead" || env.Data.TargetSync.AheadCount != 1 || env.Data.TargetSync.BehindCount != 0 || env.Data.TargetSync.SyncCommand != "" {
+			t.Fatalf("unexpected ahead target_sync: %+v", env.Data.TargetSync)
+		}
+		if len(env.Warnings) == 0 || !strings.Contains(env.Warnings[0], "ahead") {
+			t.Fatalf("unexpected ahead warning: %v", env.Warnings)
+		}
+	})
+
+	t.Run("C4 up-to-date emits no target_sync and C5 unchecked-out/dry-run/local", func(t *testing.T) {
+		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-dry")
+
+		// Pre-fetch tracking ref so --dry-run (SkipFetch: true) can confirm merged without writing.
+		runGitDel(t, repo, "fetch", "origin", "v4")
+		dryEnv := runCloseOutJSON(t, repo, "feat/co-dry", h1, "--dry-run")
+		if dryEnv.Data.TargetSync != nil || len(dryEnv.Warnings) != 0 {
+			t.Fatalf("dry-run must omit target_sync/warnings: %+v", dryEnv)
+		}
+
+		// Main checked out on another branch -> checked_out=false with update-ref CAS command.
+		runGitDel(t, repo, "checkout", "-b", "ops/scratch")
+		writeFileDel(t, repo, "keep.txt", "keep\n")
+		env := runCloseOutJSON(t, repo, "feat/co-dry", h1)
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "behind" || env.Data.TargetSync.CheckedOut || !strings.Contains(env.Data.TargetSync.SyncCommand, "update-ref") {
+			t.Fatalf("unexpected unchecked-out target_sync: %+v", env.Data.TargetSync)
+		}
+
+		// Up-to-date target produces nil target_sync and zero warnings.
+		_, repo2, _, h2, _ := seedPRWithMergedRemote(t, "feat/co-eq")
+		runGitDel(t, repo2, "fetch", "origin", "v4")
+		runGitDel(t, repo2, "merge", "--ff-only", "origin/v4")
+		eqEnv := runCloseOutJSON(t, repo2, "feat/co-eq", h2)
+		if eqEnv.Data.TargetSync != nil || len(eqEnv.Warnings) != 0 {
+			t.Fatalf("up-to-date close-out must omit target_sync/warnings: %+v", eqEnv)
+		}
+
+		// Local merge_mode omits target_sync.
+		cfgLocal := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n"
+		_, lRepo, _ := initDeliveryRepoWithBare(t, cfgLocal)
+		writeFileDel(t, lRepo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		runGitDel(t, lRepo, "add", ".")
+		runGitDel(t, lRepo, "commit", "-m", "chore: seed")
+		lSt, err := worktree.Start(worktree.StartOptions{WorkDir: lRepo, Branch: "feat/local-co"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFileDel(t, lSt.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, lSt.WorktreePath, "add", ".")
+		runGitDel(t, lSt.WorktreePath, "commit", "-m", "feat: local")
+		runGitDel(t, lRepo, "merge", "--no-ff", "-m", "merge local", "feat/local-co")
+		reg := NewRegistry()
+		reg.Register(newCloseOutCommand(prWatchDeps{}))
+		var outBuf, errBuf bytes.Buffer
+		rc := executeWithRegistryAt(reg, lRepo, []string{"close-out", "--branch", "feat/local-co"}, &outBuf, &errBuf)
+		if rc != 0 || errBuf.Len() != 0 || strings.Contains(outBuf.String(), `"target_sync"`) {
+			t.Fatalf("local close-out unexpected: rc=%d err=%q out=%s", rc, errBuf.String(), outBuf.String())
+		}
+	})
+}

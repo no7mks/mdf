@@ -226,3 +226,158 @@ func TestFormatCommitEntryCategories(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCommitFootersAndVersionAdvice(t *testing.T) {
+	// True positives: trailing BREAKING CHANGE / BREAKING-CHANGE with co-trailers, continuation, and explicit #N refs.
+	posCases := []struct {
+		name     string
+		body     string
+		wantDesc string
+		wantRefs []string
+	}{
+		{
+			name:     "standard breaking change",
+			body:     "Adjust response envelope.\n\nBREAKING CHANGE: drop legacy field",
+			wantDesc: "drop legacy field",
+		},
+		{
+			name:     "hyphenated with co-trailers and issue refs",
+			body:     "Switch env naming.\r\n\r\nBREAKING-CHANGE: drop OLD_ENV\r\nSigned-off-by: Alice <a@example.com>\r\nFixes #42\r\nCloses #42\r\nRef #99",
+			wantDesc: "drop OLD_ENV",
+			wantRefs: []string{"#42", "#99"},
+		},
+		{
+			name:     "multiline continuation stopped by next trailer",
+			body:     "BREAKING CHANGE: drop v1\nendpoint completely\nReviewed-by: Bob <b@example.com>",
+			wantDesc: "drop v1 endpoint completely",
+		},
+		{
+			name:     "multiple trailing trailer blocks",
+			body:     "Details here.\n\nBREAKING CHANGE: rename option\n\nSigned-off-by: Carol <c@example.com>",
+			wantDesc: "rename option",
+		},
+	}
+	for _, tc := range posCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDesc, gotRefs := parseCommitFooters(tc.body)
+			if gotDesc != tc.wantDesc {
+				t.Fatalf("desc = %q, want %q", gotDesc, tc.wantDesc)
+			}
+			if strings.Join(gotRefs, ",") != strings.Join(tc.wantRefs, ",") {
+				t.Fatalf("refs = %v, want %v", gotRefs, tc.wantRefs)
+			}
+		})
+	}
+
+	// False positives MUST be ignored.
+	negBodies := []struct {
+		name string
+		body string
+	}{
+		{"prose mention", "This does not cause a BREAKING CHANGE in callers."},
+		{"mid-body followed by prose", "BREAKING CHANGE: not really a footer\n\nStill ordinary prose paragraph."},
+		{"lowercase token", "breaking change: lowercase should not match"},
+		{"empty description", "BREAKING CHANGE:   "},
+		{"fenced code block", "Example:\n```\nBREAKING CHANGE: demo\n```"},
+		{"fenced code block before trailer", "```\nBREAKING CHANGE: demo\n```\n\nSigned-off-by: Alice <a@example.com>"},
+		{"trailer-like line before fenced code block", "Example: sample message\n```text\nBREAKING CHANGE: not a real change\nFixes #999\n```"},
+		{"multiline fenced code block across blank line", "Example: sample message\n```text\nline 1\n\nBREAKING CHANGE: not a real change\n```"},
+		{"header label without space", "Some text:\nBREAKING CHANGE: demo"},
+	}
+	for _, tc := range negBodies {
+		t.Run(tc.name, func(t *testing.T) {
+			if desc, refs := parseCommitFooters(tc.body); desc != "" || len(refs) != 0 {
+				t.Fatalf("expected zero footer match for %q, got desc=%q refs=%v", tc.body, desc, refs)
+			}
+		})
+	}
+
+	// parseCommitEntry marks non-conventional & conventional footer-only breaking commits and appends #N without duplicating.
+	cat, sum, hdr, ftr := parseCommitEntry(commitRecord{
+		Subject: "feat(api): adjust response",
+		Body:    "BREAKING CHANGE: drop legacy field\nCloses #123",
+	}, nil)
+	if cat != "Added" || sum != "**BREAKING**: api: adjust response (#123)" || hdr || !ftr {
+		t.Fatalf("unexpected conv footer entry: cat=%q sum=%q hdr=%v ftr=%v", cat, sum, hdr, ftr)
+	}
+	cat, sum, hdr, ftr = parseCommitEntry(commitRecord{
+		Subject: "adjust api (#123)",
+		Body:    "BREAKING-CHANGE: drop env\nFixes #123",
+	}, nil)
+	if cat != "Changed" || sum != "**BREAKING**: adjust api (#123)" || hdr || !ftr {
+		t.Fatalf("unexpected non-conv footer entry: cat=%q sum=%q hdr=%v ftr=%v", cat, sum, hdr, ftr)
+	}
+	// Already marked with ! must not double-prefix **BREAKING**:
+	_, sum, hdr, ftr = parseCommitEntry(commitRecord{
+		Subject: "feat(api)!: break v2",
+		Body:    "BREAKING CHANGE: remove v1",
+	}, nil)
+	if sum != "**BREAKING**: api: break v2" || !hdr || !ftr {
+		t.Fatalf("double prefix or flags mismatch: sum=%q hdr=%v ftr=%v", sum, hdr, ftr)
+	}
+	// Prose starting with "breaking" (without colon) MUST still receive **BREAKING**: prefix.
+	_, sum, hdr, ftr = parseCommitEntry(commitRecord{
+		Subject: "feat!: breaking up the configuration file",
+	}, nil)
+	if sum != "**BREAKING**: breaking up the configuration file" || !hdr || ftr {
+		t.Fatalf("breaking prose prefix mismatch: sum=%q hdr=%v ftr=%v", sum, hdr, ftr)
+	}
+	// Exact issue ref matching must not drop #42 when #420 is already in summary.
+	_, sum, _, _ = parseCommitEntry(commitRecord{
+		Subject: "fix: 修改 (#420)",
+		Body:    "Fixes #42",
+	}, nil)
+	if sum != "修改 (#420) (#42)" {
+		t.Fatalf("issue ref dedupe dropped #42: sum=%q", sum)
+	}
+	// Empty ref against digit-leading text MUST terminate immediately and be ignored.
+	if !containsIssueRef("404 页面修复", "") {
+		t.Fatalf("containsIssueRef with empty ref should return true")
+	}
+	if containsIssueRef("修改 (#420)", "#42") {
+		t.Fatalf("containsIssueRef should distinguish #42 from #420")
+	}
+	if !containsIssueRef("修改 (#420) (#42)", "#42") {
+		t.Fatalf("containsIssueRef should match exact #42")
+	}
+	// Real footer after fenced code block MUST still be parsed.
+	desc, refs := parseCommitFooters("Example: sample message\n```text\nBREAKING CHANGE: fake\nFixes #999\n```\n\nBREAKING CHANGE: real change\nCloses #123")
+	if desc != "real change" || strings.Join(refs, ",") != "#123" {
+		t.Fatalf("real footer after fence mismatch: desc=%q refs=%v", desc, refs)
+	}
+
+	// computeVersionAdvice: nil when no sources; initial / stable / 0.x semantics.
+	sv := func(s string) SemVer {
+		v, ok := ParseStrictSemVer(s)
+		if !ok {
+			t.Fatalf("bad semver %q", s)
+		}
+		return v
+	}
+	src := []BreakingSource{{Kind: "commit_footer", Ref: "12345678"}}
+
+	if adv := computeVersionAdvice(sv("1.1.1"), "v1.1.0", nil); adv != nil {
+		t.Fatalf("expected nil advice with zero sources, got %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("0.1.0"), "", src); adv == nil || adv.MinimumBump != "initial" || !adv.Sufficient || adv.Warning != "" {
+		t.Fatalf("initial advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("1.1.1"), "v1.1.0", src); adv == nil || adv.ActualBump != "patch" || adv.MinimumBump != "major" || adv.Sufficient || !strings.Contains(adv.Warning, "major") {
+		t.Fatalf("stable patch advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("1.2.0"), "v1.1.0", src); adv == nil || adv.ActualBump != "minor" || adv.MinimumBump != "major" || adv.Sufficient || adv.Warning == "" {
+		t.Fatalf("stable minor advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("2.0.0"), "v1.1.0", src); adv == nil || adv.ActualBump != "major" || adv.MinimumBump != "major" || !adv.Sufficient || adv.Warning != "" {
+		t.Fatalf("stable major advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("0.4.1"), "v0.4.0", src); adv == nil || adv.ActualBump != "patch" || adv.MinimumBump != "minor" || adv.Sufficient || !strings.Contains(adv.Warning, "项目建议") || !strings.Contains(adv.Warning, "非 SemVer 强制") {
+		t.Fatalf("0.x patch advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("0.5.0"), "v0.4.0", src); adv == nil || adv.ActualBump != "minor" || adv.MinimumBump != "minor" || !adv.Sufficient || adv.Warning != "" {
+		t.Fatalf("0.x minor advice mismatch: %+v", adv)
+	}
+	if adv := computeVersionAdvice(sv("1.0.0"), "v0.4.0", src); adv == nil || adv.ActualBump != "major" || adv.MinimumBump != "minor" || !adv.Sufficient || adv.Warning != "" {
+		t.Fatalf("0.x to 1.0.0 advice mismatch: %+v", adv)
+	}
+}

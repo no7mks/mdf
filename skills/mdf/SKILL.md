@@ -23,10 +23,10 @@ disable-model-invocation: true
 4. **正常返工与止损**：不设总轮数账本；仅在**同一输入与同一根因假设连续 3 轮无实质进展**时止损汇报（更换已证伪的根因假设或缩小失败用例范围视为有实质进展；等待 CI 或外部授权不计轮次）。`!sudo` 单次直通豁免须如实标记 `skipped (!sudo)`，绝不伪造绿灯。
 5. **目标仓薄入口初始化与升级（`$mdf init` / `$mdf upgrade`）**：
    - 目标仓通过 `.mdf/config.yaml` 与 `.agents/skills/mdf/{SKILL.md,agents/openai.yaml,boot.sh}` 实施对称二级 SHA-256 锁定（发布轨 SemVer + 64 位小写 hex；源码轨 40 位 commit SHA + `source:<SHA>`），日常仅用本仓锁定版本、零远端轮询；无薄入口首次获取 `mdf` 须先核验 `checksums.txt` 与二进制 SHA-256（源码轨检出锁定 40 位 SHA 本地 `CGO_ENABLED=0` 构建）后再运行。
-   - `$mdf init` 支持 `--unpinned` 或带 pin 模式：`--plan` 输出的 `candidate_checksums_sha256` 仅为当前配置源同源候选摘要（不自行构成独立信任），须核对独立可信摘要或经用户确认来源与摘要后，绑定同一 `--version` 与 `--checksums-sha256` 落盘（可选 `--with-ci`）。
-   - **一次性 v3 迁移（`$mdf init --from-v3`）**：用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认只读预览零写入（展示 `develop` 在途 vs `trunk` 落地、`planning_only`、未映射项与 `check --full` 预检），确认同一目标与摘要后显式传 `$mdf init --from-v3 --apply [--repo <o/r>] (--unpinned | --version <ver> --checksums-sha256 <sum>)`，按 `(repo_id, source_id)` 幂等导入活跃项、生成 `.mdf/config.yaml`（多 `sourceset` 映射为 `paths:`）与 `tracks:`、移除 `mdf_entry.py`、保留原件与 tag 并在快照事务内复验 `check --full`（仅已证无关历史存量允许续办并输出 `check_findings` 与 `check_full_ready=false`，独立 `mdf check --full` 保持严格；重跑复用保留远端人工编辑并披露差异，本地/私有 Jot/远端均零写才报 `noop`；按原生能力补齐并回读依赖，缺口仅记于来源段并仅标关联项未知）。
-     - **迁移排障**：先用 `$mdf init --from-v3` 预览；遇 `ERR_CHECK_FAILED` 或 `check_findings` 按 `[rule] path:line` 逐项定位并做最小真实修正（归档中指向已退役 `.agents/skills/mdf/mdf_entry.py` 的历史引用保留为行内代码或改指准确固定链接），修正后同参重跑 `$mdf init --from-v3 --apply`（验证幂等 `noop`）并跑 `$mdf check --full` 终验；`$mdf fu` 仅负责代码对应事实页更新与局部闭合 `check + fa`，不自动改写历史断链或归档格式。
-   - **显式升级（`$mdf upgrade` → CLI `upgrade --version <ver>`）**：先解析并锁定单一目标 `<ver>`（发布轨查最新稳定 Release，尚无正式版且用户未显式请求试用源码目标则如实报告停止，禁自动切开发分支；源码轨仅在用户显式指定源码 ref/SHA，或仓内已锁 40 位 SHA 且配置源 `HEAD` 经核实为合法 v4 树时解析唯一 40 位 SHA，否则停问目标版本、不猜分支，并只读核实提交可达且含 `go.mod` `module github.com/no7mks/mdf`、`cmd/mdf/` 与 v4 `SKILL.md`），对该锁定 `<ver>` 单跳只读一次 `skills/mdf/SKILL.md` 指引（禁递归跳转与未验脚本），再对同一 `<ver>` 跑 `upgrade --plan --version "<ver>"` 预览同源候选摘要，核对独立可信摘要或获用户确认后执行 `upgrade --version "<ver>" --checksums-sha256 "<sum>"`；默认保留既有 `mdf-ci.yml` 使纯升级留在硬隔离域、仅跑轻量分支增量 `check`（显式 `--with-ci` 才更新 workflow 触发 `verify`/`code-review`），新版先验后写、受管失败回滚保旧、既有无关违例仅告警，半边损坏可用已验 `mdf` 一步恢复。
+   - **首次接入（`$mdf init`）**：支持 `--unpinned` 或带 pin 模式（无 `--version` 时 `--plan` 取官方最新稳定 Release；仅显式 `--source-repo <repo>`、40 位 SHA 或已锁源码仓走源码轨；自定义 `--release-base-url` 缺稳定版元数据时须显式传 `--version`）。`--plan` 只读返回锁定目标、轨道、同源 `candidate_checksums_sha256`（不自证独立信任）与 `followup_args`/`followup_command`；核对独立可信摘要或获确认后，将 `followup_args` 原样交给同一已核验 binary（不假设全局 `mdf`）执行，不重猜 `latest`（可选 `--with-ci`）。已有非 v3 仓按 `init` → 在 `.mdf/config.yaml` 声明 `modules` → `$mdf check --full` 接入。
+   - **一次性 v3 迁移（`$mdf init --from-v3`）**：用已核验 v4 `mdf` 执行（不走 `mdf_launcher.py`）；默认离线只读预览零写入（输出 `adaptation_diffs`/未映射项含旧报告目标适配；显式 `--plan`/`--version`/`--source-repo`/`--release-base-url` 时同源解析并返回 `followup_args`），确认后将 `followup_args` 原样交给同一已核验 binary（保留 `--source-repo`/`--release-base-url`/`--repo` 等来源与授权参数，或显式传 `$mdf init --from-v3 --apply [--repo <o/r>] (--unpinned | --version <ver> --checksums-sha256 <sum>)`），按 `(repo_id, source_id)` 幂等导入活跃项、映射 `paths:` 与 `tracks:`、移除 `mdf_entry.py` 并事务复验 `check --full`（仅已证无关存量允许续办，`check_full_ready=false`；重跑复用保留远端人工编辑并披露差异，本地/私有 Jot/远端均零写才报 `noop`；按原生能力补齐并回读依赖，缺口仅记于来源段并仅标关联项未知）。
+     - **迁移排障**：先用 `$mdf init --from-v3` 预览；遇 `ERR_CHECK_FAILED` 或 `check_findings` 按 `[rule] path:line` 做最小真实修正（归档中 `mdf_entry.py` 历史引用保留行内代码或固定链接），同参重跑 `--apply` 验证 `noop` 并跑 `$mdf check --full` 终验；`$mdf fu` 仅局部闭合 `check + fa`，不自动改写历史断链。
+   - **显式升级（`$mdf upgrade`）**：新版先运行 `boot.sh upgrade --plan`（或已核验 binary，源码轨加 `--source-repo <repo>`）集中解析唯一目标、核验源码树（`go.mod` `module github.com/no7mks/mdf`、`cmd/mdf/` 与 v4 `SKILL.md`）并输出同源候选摘要与 `followup_args`；对该锁定目标单跳只读一次 `skills/mdf/SKILL.md`（禁递归跳转与未验脚本），确认后将 `followup_args` 原样交给同一已核验 binary 或 `sh .agents/skills/mdf/boot.sh`（不重猜 `latest`）。旧版无解析与 `followup_args` 时，用固定 SemVer 或已核验完整 SHA 显式跑 `upgrade --plan --version <ver|40-hex>`，确认后以同一来源、版本和 `--checksums-sha256` 执行。默认保留既有 `mdf-ci.yml`（显式 `--with-ci` 才更新），失败回滚保旧，半边损坏可用已验 `mdf` 一步恢复。
    - 薄入口：macOS、Linux 与 Windows WSL 统一使用 `sh .agents/skills/mdf/boot.sh <args...>`（不支持原生 Windows，WSL 直接复用 Linux Git、Agent 与 Linux 版 `mdf`）；优先委托已装 shim，裸机先验后放，校验失败绝不回退 `PATH` 任意版本。
 
 <!-- SLOT:1:BEGIN -->
@@ -67,9 +67,9 @@ disable-model-invocation: true
 - **被动开发准备（`clarify` / `design` / `implement`）**：全程 100% 只读且仅输出 `dispatch_hint`（零外部 Agent CLI 调用，`--model <hint>` 仅内存覆写）：
   - `$mdf clarify [--against <ref>] [--model <hint>] <topic...>`：生成只读质疑提示，优先委托宿主 `grilling` 技能或独立质疑者压测需求。
   - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
-  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：列出受波及模块的 `test_cmd`/`lint_cmd`，指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
+  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：返回受波及模块的实跑验证命令（含 `build_cmd` 与整仓覆写），指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
   - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
-- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前本地交付分支的安全未共享第一父线性尾段，使用 `git commit-tree -F -` + CAS `git update-ref` 并强验 `HEAD^{tree}` 一致。通过 Git 原生全父链可达性区分已发布历史（`refs/remotes/**`、peeled `refs/tags/**`）与本地共享引用（其他 `refs/heads/*`、其他 worktree `HEAD`），在 merge commit 与保护地板 `P` 处停靠。安全尾段 `< 2` 笔时默认零写入返回 `ok: true, noop: true` 并附原因；显式 `--base` 越界拒绝返回 `ERR_SQUASH_UNSAFE`。全程零 `git rebase`、零 `force-push`、禁非同名分支 `ff-only` merge。
+- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前分支安全未共享线性尾段并强验 `tree` 一致；内置单次有界非交互只读核对明确同名上游，将可达远端 tip 与本地 refs/tags/worktree 纳入全父链保护，在 merge commit 与保护地板处停靠。离线/超时/缺对象/分叉如实告警且不自动 `fetch`。尾段 `< 2` 笔返回 `noop`，显式 `--base` 越界报 `ERR_SQUASH_UNSAFE`。零 `rebase`、零 `force-push`。
 - **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
 <!-- SLOT:2:END -->
@@ -88,7 +88,7 @@ disable-model-invocation: true
 ### 3.1 确定性检查与增量验证（check / verify）
 
 - **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
-- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包计算受影响模块并按拓扑波次执行 `test_cmd`/`lint_cmd`。
+- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯）。
 - **硬隔离与保守展开边界**：无额外必测义务时纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
 - **缓存与复跑防假绿纪律**：较新失败或有效 JUnit 明确失败（即使退出 0）立即判失败并覆盖旧绿灯，运行期变动不写缓存；`--rerun-failed` 与 `--module` 不冒充完整套件；无必测不强制产 XML、普通 skip 不当失败；必测须在原完整套件内按包实跑通过。
 
@@ -136,7 +136,8 @@ disable-model-invocation: true
   - 正式 `CheckLanding` 每次 fresh `fetch` 刷新 `target_tip`：Merge/FF/手动合入按 `is-ancestor(local_head, target_tip)` 确证；Squash/Rebase 按同仓同目标 + `MERGED && head_sha==local_head && is-ancestor(merge_commit, target_tip)` 三条件确证；本地存在领先未推提交 `H2` 时报 `ERR_NOT_MERGED` 严禁删除。
   - 远端已合入即终局（`#42`）：即便删光 `<git-common-dir>/mdf/deliveries/*`，`$mdf close-out` **零次重跑** `verify`/`cr`/`fa`/`check`。
   - 仅自动清理 `$mdf start` 所建且可确认归属的干净同级交付树（含脏文件或 `.env*`/`*.key` 先报 `ERR_WORKTREE_UNCLEAN`）。手工建树、`$mdf to` 建树、重建树或旧版无法确认归属的树会报 `ERR_WORKTREE_PROTECTED`：保留原树并告知用户，不擅自删树或强制清理；仅经用户确认并安全移除后可按原参数续办。
-  - 若在待删树内执行：传入 `--keep-remote-branch` 或 `--dry-run` 时不删远端（否则在 `pr` 模式下先清理远端分支），脚下目录、本地分支与交付状态均保留以继承原目标分支；转到指定的外部目录 `switch_to_dir` 后直接运行原 `followup_command`（已保留 `--branch`、`--pr`、`--repo`、`--keep-remote-branch`、`--keep-local-branch` 与 `--dry-run` 等原选项，不手拼丢参）。
+  - 若在待删树内执行：除 `--keep-remote-branch` 或 `--dry-run` 外在 `pr` 模式下先清远端分支，保留脚下目录、本地分支与交付状态以继承原目标分支；转至 `switch_to_dir` 后直接运行 `followup_command`（保留原选项，不手拼）。
+  - PR 收口复用本次 fresh fetch 结果，按落后/分叉/领先分别提示本地主干状态与安全同步指引（一致时无提示）；零新增联网、不动主树。
 
 <!-- SLOT:4:END -->
 
@@ -144,11 +145,11 @@ disable-model-invocation: true
 
 ## 5. 冻结切点发布与维护线（Release & Support）
 
-- **冻结切点建树（`$mdf start release <ver>`）**：执行 `$mdf start release <ver> [--from <ref>] [--from-commit <ref>]`（或 `release/<ver>`）从 `trunk` 冻结切点创建独立发版分支与 worktree。切点不得倒退到已有发布 tag 之前，也不得为空切点；出现多不可比历史基线时须显式传入 `--from-commit <ref>`。
-- **双基线对账与归档（`$mdf consolidate`）**：在发版分支上运行 `$mdf consolidate [--release] [--version <ver>] [--from-commit <ref>] [--date <YYYY-MM-DD>] [--dry-run] [--check]`，按上版稳定 tag 与当前切点对账聚合 `changes/unreleased/*.md`、`## Unreleased` 与净业务变更至 `CHANGELOG.md` 及 `changes/<ver>/`，自动排除完整撤回提交并幂等保留已润色条目。
-- **离线版本说明与 4 态 QA（`$mdf release-notes`）**：若存在 `changes/<ver>/release-notes.json`（必填 `project`/`audience`/`title`/`subtitle`/`summary`/`groups`；可选 `prerequisites`/`excluded`/`checklist` 含 `P0`/`P1`/`P2`、`glossary`；每条 `CHANGELOG.md` 一级条目以 `Category#N` 100% 不重不漏引用），`consolidate` 会自动校验并渲染零外链离线 HTML `changes/<ver>/release-notes-<ver>.html`（不存在该 JSON 时静默跳过）。也可显式运行 `$mdf release-notes [--version <ver>] [--date <d>] [--previous <v>] [--dry-run] [--check]` 生成或校验离线页面（无 JSON 时产出简洁单条卡片页）。
-- **全量验证与固定提交打标（`$mdf publish`）**：归档提交 `R` 须通过全量 `verify`、增量 `code-review`（如有稳定化改码）、`fact` 与 `check --full`，在 `pr` 模式下还须完成精确指向 `R` 的远端 CI 检查后，再执行 `$mdf publish [<ver>] [--repo <o/r>] [--no-watch] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--dry-run]` 对 `R` 创建并推送 annotated SemVer tag；远端已存在同提交同正文 tag 时幂等补齐本地状态，轻量 tag 或异提交直接拒绝且绝不强制覆盖。未完成 `publish` 前禁止提交非 `--draft` PR 或合入 `trunk`。
-- **发布后合回主干与冲突续办**：`publish` 成功后 `R` 即只读锁定，禁止再改写 `consolidate`/`release-notes` 或移动已发 tag。将已前进的 `trunk` 合回发版分支并保持 `R` 在祖先链内：纯归档与隔离文档合流仅执行 `< 20ms` 增量 `check`；解冲突涉及业务代码时仅补跑受影响的增量 `verify`/`code-review`/`fact`，通过后提交 PR/合入并执行 `$mdf close-out`。
-- **维护线补丁与纯记录同步（`support/<M.m>`）**：执行 `$mdf start <branch> --support <M.m>` 先只读预检并在确认可安全快进后对齐 `support/<M.m>` 再建树（普通 `--from support/<M.m>` 保持直通）；补丁按常规流合入维护线落点 `M` 后，先确认 `M` 通过全量检查与远端 CI，再执行 `$mdf publish <ver> --target support/<M.m>` 对 `M` 打 patch tag。严禁将 `support/*` 补丁分支直接合入或提 PR 回灌 `trunk`；如需同步版本记录，从 `trunk` 新建分支运行 `$mdf consolidate --sync-tag v<ver>` 仅提取 `CHANGELOG.md` 与 `changes/<ver>/**` 合入主干。
+- **冻结切点建树（`$mdf start release <ver>`）**：从 `trunk` 冻结切点建发版分支与 worktree。`--from` 选切点，`--from-commit` 仅消除对账起点歧义，不放宽同线递增与切点防倒退校验。
+- **双基线对账与归档（`$mdf consolidate`）**：聚合 `changes/unreleased/*.md`、`## Unreleased` 与净变更至 `CHANGELOG.md` 和 `changes/<ver>/`，排除完整撤回并保留已润色条目。自动识别 `!`、`BREAKING CHANGE`/`BREAKING-CHANGE` footer、`breaking` 片段与 `Removed`，生成可确认条目与引用（不猜未知链接），并在 `version_advice`/`warnings` 提示最低增幅与来源（稳定版 `major`；`0.x` 项目建议 `minor` 或 `1.0.0`），最终版本由维护者确认；润色时运维/部署变更标 `[运维]`，仅在 URL 核实后补 `[pr#N](url)`/`[mr!N](url)`。
+- **离线版本说明与 4 态 QA（`$mdf release-notes`）**：`changes/<ver>/release-notes.json` 存在即自动校验渲染 `changes/<ver>/release-notes-<ver>.html`（缺失静默跳过；字段与覆盖校验见 CLI 报错 `ERR_RELEASE_NOTES_INVALID`）；可显式运行 `$mdf release-notes`（选项见 `$mdf help release-notes`）。
+- **全量验证与固定提交打标（`$mdf publish`）**：归档提交 `R` 须通过全量 `verify`、增量 `code-review`、`fact` 与 `check --full`（`pr` 模式另须 `R` 远端 CI），再执行 `$mdf publish [<ver>]` 对 `R` 创建并推送 annotated SemVer tag；同提交同正文幂等补齐，轻量 tag 或异提交拒绝不覆写。未 `publish` 前禁提非 `--draft` PR 或合入 `trunk`。
+- **发布后合回主干与冲突续办**：`publish` 后 `R` 只读锁定，禁改归档或移 tag。合回已前进 `trunk` 并保 `R` 在祖先链内：纯文档合流仅跑 `check`，涉业务解冲突仅补受影响增量域，通过后合入并 `$mdf close-out`。
+- **维护线补丁与纯记录同步（`support/<M.m>`）**：`$mdf start <branch> --support <M.m>` 预检并安全快进后建树（普通 `--from support/<M.m>` 直通）；合入落点 `M` 并过检与远端 CI 后 `$mdf publish <ver> --target support/<M.m>` 打 patch tag。禁将 `support/*` 回灌 `trunk`；同步记录用 `$mdf consolidate --sync-tag v<ver>` 仅提取 `CHANGELOG.md` 与 `changes/<ver>/**`。
 
 <!-- SLOT:5:END -->

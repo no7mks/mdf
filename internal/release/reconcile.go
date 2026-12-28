@@ -20,10 +20,14 @@ import (
 )
 
 var (
-	revertBodyRe = regexp.MustCompile(`This reverts commit ([0-9a-f]{40})`)
-	revertSubjRe = regexp.MustCompile(`^Revert "(.+)"$`)
-	prNumberRe   = regexp.MustCompile(`#([1-9][0-9]*)`)
-	convCommitRe = regexp.MustCompile(`^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$`)
+	revertBodyRe     = regexp.MustCompile(`This reverts commit ([0-9a-f]{40})`)
+	revertSubjRe     = regexp.MustCompile(`^Revert "(.+)"$`)
+	prNumberRe       = regexp.MustCompile(`#([1-9][0-9]*)`)
+	convCommitRe     = regexp.MustCompile(`^([a-zA-Z]+)(?:\(([^)]+)\))?(!)?:\s*(.+)$`)
+	footerTrailerRe  = regexp.MustCompile(`^(?:BREAKING CHANGE|BREAKING-CHANGE):\s+\S|^[A-Za-z0-9-]+(?::\s|\s+#)\S`)
+	breakingFooterRe = regexp.MustCompile(`^(?:BREAKING CHANGE|BREAKING-CHANGE):\s+(\S.*)$`)
+	issueFooterRefRe = regexp.MustCompile(`(?i)^(?:closes|fixes|resolves|ref)\s+#([1-9][0-9]*)\b`)
+	breakingPrefixRe = regexp.MustCompile(`^(?:\*\*)?BREAKING(?:(?:\s+|-)CHANGE)?(?:\*\*)?:\s*\S`)
 )
 
 // ResolveLastTagOptions configures ResolveLastTag for trunk or support/<M.m> cutpoint validation.
@@ -42,6 +46,7 @@ type LastTagResult struct {
 	CutpointOID string `json:"cutpoint_oid"`
 	LastTag     string `json:"last_tag,omitempty"`
 	LastTagOID  string `json:"last_tag_oid,omitempty"`
+	FloorTag    string `json:"floor_tag,omitempty"`
 	DiffBaseOID string `json:"diff_base_oid"`
 	EnumBaseOID string `json:"enum_base_oid,omitempty"`
 	IsInitial   bool   `json:"is_initial,omitempty"`
@@ -79,9 +84,14 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		}
 	}
 
-	// Explicit --from-commit bypasses fork-ambiguity guessing and validates strict ancestry of C.
+	// Explicit --from-commit only disambiguates the reconciliation baseline; it still goes through
+	// same-line version ordering and cutpoint regression checks below.
+	var (
+		hasExplicitFrom bool
+		fromOID         string
+	)
 	if strings.TrimSpace(opts.FromCommit) != "" {
-		fromOID, err := resolveCommitOID(r, opts.RepoDir, strings.TrimSpace(opts.FromCommit))
+		fromOID, err = resolveCommitOID(r, opts.RepoDir, strings.TrimSpace(opts.FromCommit))
 		if err != nil {
 			return LastTagResult{}, errcode.Wrap(ErrReleaseInvalid, fmt.Sprintf("invalid --from-commit %q", opts.FromCommit), err)
 		}
@@ -95,12 +105,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		if !anc {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("--from-commit %s is not an ancestor of cutpoint %s", fromOID, cutOID))
 		}
-		return LastTagResult{
-			Version:     targetSV.Bare,
-			CutpointOID: cutOID,
-			DiffBaseOID: fromOID,
-			EnumBaseOID: fromOID,
-		}, nil
+		hasExplicitFrom = true
 	}
 
 	tags, err := listLocalStableTags(r, opts.RepoDir)
@@ -109,10 +114,21 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 	}
 
 	if isSupport {
-		var best *localTagInfo
+		var (
+			best        *localTagInfo
+			cutConflict *localTagInfo
+			forkedTag   *localTagInfo
+		)
 		for i := range tags {
 			t := tags[i]
 			if t.SemVer.Major != supMaj || t.SemVer.Minor != supMin {
+				continue
+			}
+			if cutOID == t.CommitOID {
+				if cutConflict == nil || CompareSemVer(t.SemVer, cutConflict.SemVer) > 0 {
+					cp := t
+					cutConflict = &cp
+				}
 				continue
 			}
 			anc, err := IsAncestor(r, opts.RepoDir, t.CommitOID, cutOID)
@@ -120,14 +136,43 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 				return LastTagResult{}, err
 			}
 			if !anc {
-				return LastTagResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("published tag %s (%s) on %s is not an ancestor of %s (forked or missing tag)", t.Name, t.CommitOID, opts.TargetRef, cutOID))
+				cAncT, err := IsAncestor(r, opts.RepoDir, cutOID, t.CommitOID)
+				if err != nil {
+					return LastTagResult{}, err
+				}
+				if cAncT {
+					if cutConflict == nil || CompareSemVer(t.SemVer, cutConflict.SemVer) > 0 {
+						cp := t
+						cutConflict = &cp
+					}
+					continue
+				}
+				if forkedTag == nil {
+					cp := t
+					forkedTag = &cp
+				}
+				continue
 			}
 			if best == nil || CompareSemVer(t.SemVer, best.SemVer) > 0 {
 				cp := t
 				best = &cp
 			}
 		}
+		if cutConflict != nil {
+			return LastTagResult{}, errcode.New(ErrReleaseInvalid, cutpointConflictMessage(cutOID, cutConflict.Name, cutConflict.CommitOID, hasExplicitFrom))
+		}
+		if forkedTag != nil {
+			return LastTagResult{}, errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("published tag %s (%s) on %s is not an ancestor of %s (forked or missing tag)", forkedTag.Name, forkedTag.CommitOID, opts.TargetRef, cutOID))
+		}
 		if best == nil {
+			if hasExplicitFrom {
+				return LastTagResult{
+					Version:     targetSV.Bare,
+					CutpointOID: cutOID,
+					DiffBaseOID: fromOID,
+					EnumBaseOID: fromOID,
+				}, nil
+			}
 			return LastTagResult{
 				Version:     targetSV.Bare,
 				CutpointOID: cutOID,
@@ -136,20 +181,27 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 			}, nil
 		}
 		if CompareSemVer(targetSV, best.SemVer) <= 0 {
-			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("target version %s must be strictly greater than latest %s tag %s", targetSV.Bare, opts.TargetRef, best.Name))
+			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("target version %s must be strictly greater than latest %s tag %s (adjust <ver> or --version)", targetSV.Bare, opts.TargetRef, best.Name))
+		}
+		diffBase, enumBase := best.CommitOID, best.CommitOID
+		if hasExplicitFrom {
+			diffBase, enumBase = fromOID, fromOID
 		}
 		return LastTagResult{
 			Version:     targetSV.Bare,
 			CutpointOID: cutOID,
 			LastTag:     best.Name,
 			LastTagOID:  best.CommitOID,
-			DiffBaseOID: best.CommitOID,
-			EnumBaseOID: best.CommitOID,
+			DiffBaseOID: diffBase,
+			EnumBaseOID: enumBase,
 		}, nil
 	}
 
 	// Trunk release line: topological merge-base maximal element + SemVer disambiguation.
-	var cands []tagCandidate
+	var (
+		cands        []tagCandidate
+		sawMultiBase bool
+	)
 	for _, t := range tags {
 		bases, err := resolveMergeBasesAll(r, opts.RepoDir, t.CommitOID, cutOID)
 		if err != nil {
@@ -164,23 +216,36 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 			return LastTagResult{}, err
 		}
 		if cAncT {
-			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("cutpoint %s is an ancestor of existing release tag %s (%s); refusing historical regression or duplicate cutpoint", cutOID, t.Name, t.CommitOID))
+			return LastTagResult{}, errcode.New(ErrReleaseInvalid, cutpointConflictMessage(cutOID, t.Name, t.CommitOID, hasExplicitFrom))
 		}
 		if len(bases) > 1 {
-			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s has multiple incomparable merge-bases with cutpoint %s; pass --from-commit to disambiguate", t.Name, cutOID))
+			if !hasExplicitFrom {
+				return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s has multiple incomparable merge-bases with cutpoint %s; pass --from-commit to disambiguate", t.Name, cutOID))
+			}
+			sawMultiBase = true
 		}
 		inC, err := IsAncestor(r, opts.RepoDir, t.CommitOID, cutOID)
 		if err != nil {
 			return LastTagResult{}, err
 		}
-		cands = append(cands, tagCandidate{
-			tag:     t,
-			baseOID: bases[0],
-			inC:     inC,
-		})
+		for _, b := range bases {
+			cands = append(cands, tagCandidate{
+				tag:     t,
+				baseOID: b,
+				inC:     inC,
+			})
+		}
 	}
 
 	if len(cands) == 0 {
+		if hasExplicitFrom {
+			return LastTagResult{
+				Version:     targetSV.Bare,
+				CutpointOID: cutOID,
+				DiffBaseOID: fromOID,
+				EnumBaseOID: fromOID,
+			}, nil
+		}
 		return LastTagResult{
 			Version:     targetSV.Bare,
 			CutpointOID: cutOID,
@@ -189,86 +254,271 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		}, nil
 	}
 
-	// Compute unique topological maximal merge-base B(T).
-	uniqueBs := make(map[string]struct{}, len(cands))
-	for _, c := range cands {
-		uniqueBs[c.baseOID] = struct{}{}
-	}
-	bList := make([]string, 0, len(uniqueBs))
-	for b := range uniqueBs {
-		bList = append(bList, b)
-	}
-	sort.Strings(bList)
-
-	bMax, okMax, err := findUniqueBound(r, opts.RepoDir, bList, true)
-	if err != nil {
-		return LastTagResult{}, err
-	}
-	if !okMax {
-		return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: incomparable maximal merge-bases across existing tags; pass --from-commit to disambiguate")
-	}
-
-	var inCGroup, outCGroup []tagCandidate
-	for _, c := range cands {
-		if c.baseOID != bMax {
-			continue
-		}
-		if c.inC {
-			inCGroup = append(inCGroup, c)
-		} else {
-			outCGroup = append(outCGroup, c)
-		}
-	}
-
-	var winCommit string
-	var winCandidates []tagCandidate
-	if len(inCGroup) > 0 {
-		// Merge/FF history: restrict to tags reachable from C (excludes side support/* patch tags off R_0).
-		winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(inCGroup), true)
-		if err != nil {
-			return LastTagResult{}, err
-		}
-		if !okMax {
-			return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: multiple incomparable reachable release commits; pass --from-commit to disambiguate")
-		}
-		winCandidates = inCGroup
-	} else {
-		// Squash history: select unique ancestor minimal root R_min (excludes support/* patches; refuses divergent forks).
-		winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(outCGroup), false)
-		if err != nil {
-			return LastTagResult{}, err
-		}
-		if !okMax {
-			return LastTagResult{}, errcode.New(ErrReleaseInvalid, "ambiguous release baseline: divergent side-branch tags share merge-base without a unique root commit; pass --from-commit to disambiguate")
-		}
-		winCandidates = outCGroup
-	}
-
+	// Resolve a unique winner when topology is unambiguous; otherwise require --from-commit
+	// and still enforce the same-line floor version check.
+	ambigMsg := ""
 	var winner *localTagInfo
-	for _, c := range winCandidates {
-		if c.tag.CommitOID != winCommit {
-			continue
+	var enumBase string
+	var winCandidates []tagCandidate
+	if sawMultiBase {
+		ambigMsg = "ambiguous release baseline: incomparable merge-bases across existing tags; pass --from-commit to disambiguate"
+	} else {
+		// Compute unique topological maximal merge-base B(T).
+		uniqueBs := make(map[string]struct{}, len(cands))
+		for _, c := range cands {
+			uniqueBs[c.baseOID] = struct{}{}
 		}
-		if winner == nil || CompareSemVer(c.tag.SemVer, winner.SemVer) > 0 {
-			cp := c.tag
-			winner = &cp
+		bList := make([]string, 0, len(uniqueBs))
+		for b := range uniqueBs {
+			bList = append(bList, b)
 		}
-	}
-	if winner == nil {
-		return LastTagResult{}, errcode.New(ErrReleaseInvalid, "failed to resolve winning release tag")
-	}
-	if CompareSemVer(targetSV, winner.SemVer) <= 0 {
-		return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("target version %s must be strictly greater than previous release tag %s", targetSV.Bare, winner.Name))
+		sort.Strings(bList)
+
+		bMax, okMax, err := findUniqueBound(r, opts.RepoDir, bList, true)
+		if err != nil {
+			return LastTagResult{}, err
+		}
+		if !okMax {
+			ambigMsg = "ambiguous release baseline: incomparable maximal merge-bases across existing tags; pass --from-commit to disambiguate"
+		} else {
+			enumBase = bMax
+			var inCGroup, outCGroup []tagCandidate
+			for _, c := range cands {
+				if c.baseOID != bMax {
+					continue
+				}
+				if c.inC {
+					inCGroup = append(inCGroup, c)
+				} else {
+					outCGroup = append(outCGroup, c)
+				}
+			}
+
+			var winCommit string
+			if len(inCGroup) > 0 {
+				// Merge/FF history: restrict to tags reachable from C (excludes side support/* patch tags off R_0).
+				winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(inCGroup), true)
+				if err != nil {
+					return LastTagResult{}, err
+				}
+				if !okMax {
+					ambigMsg = "ambiguous release baseline: multiple incomparable reachable release commits; pass --from-commit to disambiguate"
+				}
+				winCandidates = inCGroup
+			} else {
+				// Squash history: select unique ancestor minimal root R_min (excludes support/* patches; refuses divergent forks).
+				winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(outCGroup), false)
+				if err != nil {
+					return LastTagResult{}, err
+				}
+				if !okMax {
+					ambigMsg = "ambiguous release baseline: divergent side-branch tags share merge-base without a unique root commit; pass --from-commit to disambiguate"
+				}
+				winCandidates = outCGroup
+			}
+			if ambigMsg == "" {
+				for _, c := range winCandidates {
+					if c.tag.CommitOID != winCommit {
+						continue
+					}
+					if winner == nil || CompareSemVer(c.tag.SemVer, winner.SemVer) > 0 {
+						cp := c.tag
+						winner = &cp
+					}
+				}
+				if winner == nil {
+					return LastTagResult{}, errcode.New(ErrReleaseInvalid, "failed to resolve winning release tag")
+				}
+			}
+		}
 	}
 
+	if ambigMsg != "" {
+		if !hasExplicitFrom {
+			return LastTagResult{}, errcode.New(ErrReleaseInvalid, ambigMsg)
+		}
+		floorCands := cands
+		if len(winCandidates) > 0 {
+			floorCands = winCandidates
+		}
+		floorTag, err := resolveAmbiguousFloorTag(r, opts.RepoDir, floorCands, len(winCandidates) > 0)
+		if err != nil {
+			return LastTagResult{}, err
+		}
+		if floorTag != nil && CompareSemVer(targetSV, floorTag.SemVer) <= 0 {
+			return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("target version %s must be strictly greater than existing same-line release tag %s (adjust <ver> or --version)", targetSV.Bare, floorTag.Name))
+		}
+		var fromTag *localTagInfo
+		for i := range cands {
+			if cands[i].tag.CommitOID != fromOID {
+				continue
+			}
+			if fromTag == nil || CompareSemVer(cands[i].tag.SemVer, fromTag.SemVer) > 0 {
+				cp := cands[i].tag
+				fromTag = &cp
+			}
+		}
+		res := LastTagResult{
+			Version:     targetSV.Bare,
+			CutpointOID: cutOID,
+			DiffBaseOID: fromOID,
+			EnumBaseOID: fromOID,
+		}
+		if fromTag != nil {
+			res.LastTag = fromTag.Name
+			res.LastTagOID = fromTag.CommitOID
+		}
+		if floorTag != nil {
+			res.FloorTag = floorTag.Name
+		}
+		return res, nil
+	}
+
+	if CompareSemVer(targetSV, winner.SemVer) <= 0 {
+		return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("target version %s must be strictly greater than previous release tag %s (adjust <ver> or --version)", targetSV.Bare, winner.Name))
+	}
+
+	diffBase := winner.CommitOID
+	if hasExplicitFrom {
+		diffBase = fromOID
+		enumBase = fromOID
+	}
 	return LastTagResult{
 		Version:     targetSV.Bare,
 		CutpointOID: cutOID,
 		LastTag:     winner.Name,
 		LastTagOID:  winner.CommitOID,
-		DiffBaseOID: winner.CommitOID,
-		EnumBaseOID: bMax,
+		DiffBaseOID: diffBase,
+		EnumBaseOID: enumBase,
 	}, nil
+}
+
+func cutpointConflictMessage(cutOID, tagName, tagOID string, hasExplicitFrom bool) string {
+	msg := fmt.Sprintf("cutpoint %s is an ancestor of or equals existing release tag %s (%s); refusing historical regression or duplicate cutpoint (adjust --from)", cutOID, tagName, tagOID)
+	if hasExplicitFrom {
+		msg += "; --from-commit only sets the reconciliation baseline and cannot replace --from"
+	}
+	return msg
+}
+
+func filterExtremeCommits(r gitprobe.GitRunner, dir string, oids []string, wantMax bool) ([]string, error) {
+	if len(oids) <= 1 {
+		return oids, nil
+	}
+	var out []string
+	for _, cand := range oids {
+		dominated := false
+		for _, other := range oids {
+			if cand == other {
+				continue
+			}
+			a, b := other, cand
+			if wantMax {
+				a, b = cand, other
+			}
+			anc, err := IsAncestor(r, dir, a, b)
+			if err != nil {
+				return nil, err
+			}
+			if anc {
+				dominated = true
+				break
+			}
+		}
+		if !dominated {
+			out = append(out, cand)
+		}
+	}
+	return out, nil
+}
+
+func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandidate, alreadyScoped bool) (*localTagInfo, error) {
+	selected := cands
+	if !alreadyScoped {
+		// Scope to maximal merge-bases first so an older reachable tag never masks closer forks.
+		baseSet := make(map[string]struct{})
+		for _, c := range cands {
+			if c.baseOID != "" {
+				baseSet[c.baseOID] = struct{}{}
+			}
+		}
+		if len(baseSet) > 1 {
+			bList := make([]string, 0, len(baseSet))
+			for b := range baseSet {
+				bList = append(bList, b)
+			}
+			sort.Strings(bList)
+			maxBases, err := filterExtremeCommits(r, dir, bList, true)
+			if err != nil {
+				return nil, err
+			}
+			maxSet := make(map[string]bool, len(maxBases))
+			for _, b := range maxBases {
+				maxSet[b] = true
+			}
+			var filtered []tagCandidate
+			for _, c := range cands {
+				if maxSet[c.baseOID] {
+					filtered = append(filtered, c)
+				}
+			}
+			if len(filtered) > 0 {
+				selected = filtered
+			}
+		}
+	}
+
+	// Evaluate reachable-tag precedence independently per maximal merge-base group so an older
+	// reachable tag in group X never hides a newer tag/root in group Y.
+	groups := make(map[string][]tagCandidate)
+	var groupKeys []string
+	for _, c := range selected {
+		if _, ok := groups[c.baseOID]; !ok {
+			groupKeys = append(groupKeys, c.baseOID)
+		}
+		groups[c.baseOID] = append(groups[c.baseOID], c)
+	}
+	sort.Strings(groupKeys)
+
+	var floor *localTagInfo
+	for _, key := range groupKeys {
+		grp := groups[key]
+		var inC, outC []tagCandidate
+		for _, c := range grp {
+			if c.inC {
+				inC = append(inC, c)
+			} else {
+				outC = append(outC, c)
+			}
+		}
+		var effective []tagCandidate
+		if len(inC) > 0 {
+			effective = inC
+		} else {
+			// For divergent outC tags, take minimal root commits so side support/* patch tags off a
+			// divergent release branch do not inflate the floor.
+			roots, err := filterExtremeCommits(r, dir, uniqueCandidateCommits(outC), false)
+			if err != nil {
+				return nil, err
+			}
+			rootSet := make(map[string]bool, len(roots))
+			for _, oid := range roots {
+				rootSet[oid] = true
+			}
+			for _, c := range outC {
+				if rootSet[c.tag.CommitOID] {
+					effective = append(effective, c)
+				}
+			}
+		}
+		for i := range effective {
+			if floor == nil || CompareSemVer(effective[i].tag.SemVer, floor.SemVer) > 0 {
+				cp := effective[i].tag
+				floor = &cp
+			}
+		}
+	}
+	return floor, nil
 }
 
 func uniqueCandidateCommits(cands []tagCandidate) []string {
@@ -346,22 +596,40 @@ type ReconcileOptions struct {
 	PRTitleLookup func(prNumber int) (string, bool)
 }
 
+// BreakingSource identifies a net breaking or Removed signal contributing to VersionAdvice.
+type BreakingSource struct {
+	Kind string `json:"kind"` // commit_footer | commit_header | commit_removed | fragment_breaking | fragment_removed | changelog_breaking | changelog_removed
+	Ref  string `json:"ref"`
+}
+
+// VersionAdvice reports non-blocking minimum SemVer bump guidance derived from net breaking/Removed changes.
+type VersionAdvice struct {
+	PreviousVersion string           `json:"previous_version,omitempty"`
+	TargetVersion   string           `json:"target_version"`
+	ActualBump      string           `json:"actual_bump"`  // initial | major | minor | patch
+	MinimumBump     string           `json:"minimum_bump"` // initial | major | minor
+	Sufficient      bool             `json:"sufficient"`
+	Sources         []BreakingSource `json:"sources,omitempty"`
+	Warning         string           `json:"warning,omitempty"`
+}
+
 // ReconcileResult reports the deterministic reconciliation outcome.
 type ReconcileResult struct {
-	Status            string   `json:"status"`
-	Version           string   `json:"version"`
-	Tag               string   `json:"tag"`
-	LastTag           string   `json:"last_tag,omitempty"`
-	DiffBaseOID       string   `json:"diff_base_oid"`
-	EnumBaseOID       string   `json:"enum_base_oid,omitempty"`
-	ChangelogPath     string   `json:"changelog_path"`
-	MigratedFragments []string `json:"migrated_fragments,omitempty"`
-	ExcludedReverts   []string `json:"excluded_reverts,omitempty"`
-	ReleaseNotesHTML  string   `json:"release_notes_html,omitempty"`
-	EntriesCount      int      `json:"entries_count"`
-	Written           bool     `json:"written"`
-	Noop              bool     `json:"noop"`
-	DryRun            bool     `json:"dry_run,omitempty"`
+	Status            string         `json:"status"`
+	Version           string         `json:"version"`
+	Tag               string         `json:"tag"`
+	LastTag           string         `json:"last_tag,omitempty"`
+	DiffBaseOID       string         `json:"diff_base_oid"`
+	EnumBaseOID       string         `json:"enum_base_oid,omitempty"`
+	ChangelogPath     string         `json:"changelog_path"`
+	MigratedFragments []string       `json:"migrated_fragments,omitempty"`
+	ExcludedReverts   []string       `json:"excluded_reverts,omitempty"`
+	ReleaseNotesHTML  string         `json:"release_notes_html,omitempty"`
+	VersionAdvice     *VersionAdvice `json:"version_advice,omitempty"`
+	EntriesCount      int            `json:"entries_count"`
+	Written           bool           `json:"written"`
+	Noop              bool           `json:"noop"`
+	DryRun            bool           `json:"dry_run,omitempty"`
 }
 
 type commitRecord struct {
@@ -498,26 +766,47 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 	}
 
 	// 4a) From changes/unreleased/*.md fragments.
+	var (
+		breakingSources     []BreakingSource
+		trackedBreakingKeys = make(map[string]bool)
+		trackedRemovedKeys  = make(map[string]bool)
+	)
 	for _, pf := range pendingFrags {
 		cat := pf.parsed.Category
 		if cat == "" {
 			cat = "Changed"
 		}
+		if pf.parsed.Breaking {
+			breakingSources = append(breakingSources, BreakingSource{Kind: "fragment_breaking", Ref: pf.slug})
+		}
+		if cat == "Removed" {
+			breakingSources = append(breakingSources, BreakingSource{Kind: "fragment_removed", Ref: pf.slug})
+		}
 		for _, s := range pf.parsed.Summaries {
 			item := strings.TrimSpace(s)
-			if pf.parsed.Breaking && !strings.HasPrefix(strings.ToUpper(item), "BREAKING") {
+			if pf.parsed.Breaking && !breakingPrefixRe.MatchString(item) {
 				item = "**BREAKING**: " + item
 			}
 			if len(pf.parsed.Issues) > 0 {
 				var missingRefs []string
 				for _, iss := range pf.parsed.Issues {
-					if !strings.Contains(item, iss) {
+					if strings.TrimSpace(iss) == "" {
+						continue
+					}
+					if !containsIssueRef(item, iss) {
 						missingRefs = append(missingRefs, iss)
 					}
 				}
 				if len(missingRefs) > 0 {
 					item += " (" + strings.Join(missingRefs, ", ") + ")"
 				}
+			}
+			normItem := normalizeChangelogKey(item)
+			if pf.parsed.Breaking {
+				trackedBreakingKeys[normItem] = true
+			}
+			if cat == "Removed" {
+				trackedRemovedKeys[normItem] = true
 			}
 			addItem(cat, item)
 		}
@@ -591,9 +880,26 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		if !hasNetBiz {
 			continue
 		}
-		cat, summary := formatCommitEntry(c, opts.PRTitleLookup)
+		cat, summary, hasHeaderBreak, hasFooterBreak := parseCommitEntry(c, opts.PRTitleLookup)
 		if summary == "" {
 			continue
+		}
+		shortSHA := c.SHA
+		if len(shortSHA) > 8 {
+			shortSHA = shortSHA[:8]
+		}
+		if hasHeaderBreak {
+			breakingSources = append(breakingSources, BreakingSource{Kind: "commit_header", Ref: shortSHA})
+		}
+		if hasFooterBreak {
+			breakingSources = append(breakingSources, BreakingSource{Kind: "commit_footer", Ref: shortSHA})
+		}
+		if cat == "Removed" {
+			breakingSources = append(breakingSources, BreakingSource{Kind: "commit_removed", Ref: shortSHA})
+			trackedRemovedKeys[normalizeChangelogKey(summary)] = true
+		}
+		if hasHeaderBreak || hasFooterBreak {
+			trackedBreakingKeys[normalizeChangelogKey(summary)] = true
 		}
 		addItem(cat, summary)
 	}
@@ -681,6 +987,64 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		migratedList = append(migratedList, pf.dstRel)
 	}
 
+	// Derive normalized keys of completely reverted commits from already-loaded fullWindowCommits
+	// (zero extra Git queries) so stale archived entries do not re-trigger advice warnings.
+	revertedAutoBreakKeys := make(map[string]bool)
+	revertedAutoRemovedKeys := make(map[string]bool)
+	if len(excludedReverts) > 0 {
+		for _, c := range fullWindowCommits {
+			if !excludedSHAs[c.SHA] {
+				continue
+			}
+			if revertSubjRe.MatchString(strings.TrimSpace(c.Subject)) || revertBodyRe.MatchString(c.Body) {
+				continue
+			}
+			rcat, rsum, rhdr, rftr := parseCommitEntry(c, opts.PRTitleLookup)
+			if rsum == "" {
+				continue
+			}
+			rkey := normalizeChangelogKey(rsum)
+			if rhdr || rftr {
+				revertedAutoBreakKeys[rkey] = true
+			}
+			if rcat == "Removed" {
+				revertedAutoRemovedKeys[rkey] = true
+			}
+		}
+	}
+
+	// Capture manual ## Unreleased or previously polished CHANGELOG breaking/Removed entries
+	// without issuing extra Git queries.
+	addedCLRemoved := false
+	for _, sub := range targetSec.Subsections {
+		if len(sub.Items) == 0 {
+			continue
+		}
+		isRemovedSub := strings.EqualFold(sub.Name, "Removed")
+		for _, it := range sub.Items {
+			trimmed := strings.TrimSpace(it)
+			key := normalizeChangelogKey(trimmed)
+			if isRemovedSub && !addedCLRemoved && !trackedRemovedKeys[key] && !revertedAutoRemovedKeys[key] {
+				breakingSources = append(breakingSources, BreakingSource{Kind: "changelog_removed", Ref: "CHANGELOG.md#Removed"})
+				addedCLRemoved = true
+			}
+			if !breakingPrefixRe.MatchString(trimmed) {
+				continue
+			}
+			if trackedBreakingKeys[key] || revertedAutoBreakKeys[key] {
+				continue
+			}
+			trackedBreakingKeys[key] = true
+			breakingSources = append(breakingSources, BreakingSource{Kind: "changelog_breaking", Ref: "CHANGELOG.md#" + sub.Name})
+		}
+	}
+
+	prevTag := baseline.FloorTag
+	if prevTag == "" {
+		prevTag = baseline.LastTag
+	}
+	advice := computeVersionAdvice(sv, prevTag, breakingSources)
+
 	res := ReconcileResult{
 		Version:           bareVer,
 		Tag:               TagName(bareVer),
@@ -690,6 +1054,7 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		ChangelogPath:     "CHANGELOG.md",
 		MigratedFragments: migratedList,
 		ExcludedReverts:   excludedReverts,
+		VersionAdvice:     advice,
 		EntriesCount:      entriesCount,
 		DryRun:            opts.DryRun,
 	}
@@ -1158,10 +1523,104 @@ func canonicalizeUnifiedPatch(raw []byte) []byte {
 	return out.Bytes()
 }
 
+// parseCommitFooters extracts Conventional Commits 1.0.0 BREAKING CHANGE / BREAKING-CHANGE
+// footer text and explicit issue/PR #N references strictly from the trailing footer paragraph block.
+func parseCommitFooters(body string) (breakingDesc string, issueRefs []string) {
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
+	norm = strings.TrimRight(norm, "\n ")
+	if norm == "" {
+		return "", nil
+	}
+
+	// Split into blank-line-delimited paragraphs while tracking fenced code blocks (``` or ~~~).
+	// Any block touched by a fence is never treated as a trailing footer block.
+	lines := strings.Split(norm, "\n")
+	var (
+		blocks      [][]string
+		blockFenced []bool
+		cur         []string
+		curFenced   bool
+		inFence     bool
+	)
+	flush := func() {
+		if len(cur) > 0 {
+			blocks = append(blocks, cur)
+			blockFenced = append(blockFenced, curFenced)
+			cur = nil
+			curFenced = false
+		}
+	}
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmedLeft, "```") || strings.HasPrefix(trimmedLeft, "~~~") {
+			curFenced = true
+			inFence = !inFence
+		} else if inFence {
+			curFenced = true
+		}
+		cur = append(cur, line)
+	}
+	flush()
+
+	firstFooterBlock := len(blocks)
+	for i := len(blocks) - 1; i >= 0; i-- {
+		if blockFenced[i] || !footerTrailerRe.MatchString(blocks[i][0]) {
+			break
+		}
+		firstFooterBlock = i
+	}
+	if firstFooterBlock == len(blocks) {
+		return "", nil
+	}
+	var footerLines []string
+	for i := firstFooterBlock; i < len(blocks); i++ {
+		footerLines = append(footerLines, blocks[i]...)
+	}
+
+	seenRef := make(map[string]bool)
+	var breakingParts []string
+	inBreaking := false
+	for _, line := range footerLines {
+		trimmed := strings.TrimSpace(line)
+		if m := breakingFooterRe.FindStringSubmatch(trimmed); len(m) == 2 {
+			breakingParts = append(breakingParts, strings.TrimSpace(m[1]))
+			inBreaking = true
+			continue
+		}
+		if footerTrailerRe.MatchString(line) {
+			inBreaking = false
+			if m := issueFooterRefRe.FindStringSubmatch(trimmed); len(m) == 2 {
+				ref := "#" + m[1]
+				if !seenRef[ref] {
+					seenRef[ref] = true
+					issueRefs = append(issueRefs, ref)
+				}
+			}
+			continue
+		}
+		if inBreaking && trimmed != "" {
+			breakingParts = append(breakingParts, trimmed)
+		}
+	}
+	if len(breakingParts) > 0 {
+		breakingDesc = strings.Join(strings.Fields(strings.Join(breakingParts, " ")), " ")
+	}
+	return breakingDesc, issueRefs
+}
+
 func formatCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat string, summary string) {
+	cat, summary, _, _ = parseCommitEntry(c, prLookup)
+	return cat, summary
+}
+
+func parseCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat, summary string, hasHeaderBreak, hasFooterBreak bool) {
 	subj := strings.TrimSpace(c.Subject)
 	if subj == "" {
-		return "", ""
+		return "", "", false, false
 	}
 	// Skip pure release/delivery merge commits unless PR lookup resolves a human PR title.
 	if strings.HasPrefix(subj, "Merge branch ") || strings.HasPrefix(subj, "Merge pull request ") {
@@ -1177,16 +1636,19 @@ func formatCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat s
 			}
 		}
 		if !resolved {
-			return "", ""
+			return "", "", false, false
 		}
 	}
+
+	breakingDesc, issueRefs := parseCommitFooters(c.Body)
+	hasFooterBreak = breakingDesc != ""
 
 	cat = "Changed"
 	text := subj
 	if m := convCommitRe.FindStringSubmatch(subj); len(m) == 5 {
 		typ := strings.ToLower(m[1])
 		scopeName := strings.TrimSpace(m[2])
-		breaking := m[3] == "!"
+		hasHeaderBreak = m[3] == "!"
 		desc := strings.TrimSpace(m[4])
 		switch typ {
 		case "feat":
@@ -1207,11 +1669,92 @@ func formatCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat s
 		} else {
 			text = desc
 		}
-		if breaking {
-			text = "**BREAKING**: " + text
+	}
+	if (hasHeaderBreak || hasFooterBreak) && !breakingPrefixRe.MatchString(text) {
+		text = "**BREAKING**: " + text
+	}
+	if len(issueRefs) > 0 {
+		var missingRefs []string
+		for _, ref := range issueRefs {
+			if !containsIssueRef(text, ref) {
+				missingRefs = append(missingRefs, ref)
+			}
+		}
+		if len(missingRefs) > 0 {
+			text += " (" + strings.Join(missingRefs, ", ") + ")"
 		}
 	}
-	return cat, text
+	return cat, text, hasHeaderBreak, hasFooterBreak
+}
+
+func containsIssueRef(text, ref string) bool {
+	if ref == "" {
+		return true
+	}
+	start := 0
+	for {
+		idx := strings.Index(text[start:], ref)
+		if idx < 0 {
+			return false
+		}
+		end := start + idx + len(ref)
+		if end >= len(text) || text[end] < '0' || text[end] > '9' {
+			return true
+		}
+		start = end
+	}
+}
+
+func computeVersionAdvice(targetSV SemVer, prevTag string, sources []BreakingSource) *VersionAdvice {
+	if len(sources) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(prevTag) == "" {
+		return &VersionAdvice{
+			TargetVersion: targetSV.Canonical,
+			ActualBump:    "initial",
+			MinimumBump:   "initial",
+			Sufficient:    true,
+			Sources:       sources,
+		}
+	}
+	prevSV, ok := ParseStrictSemVer(prevTag)
+	if !ok {
+		return nil
+	}
+
+	actualBump := "patch"
+	switch {
+	case targetSV.Major > prevSV.Major:
+		actualBump = "major"
+	case targetSV.Minor > prevSV.Minor:
+		actualBump = "minor"
+	}
+
+	srcLabels := make([]string, 0, len(sources))
+	for _, s := range sources {
+		srcLabels = append(srcLabels, s.Kind+":"+s.Ref)
+	}
+	advice := &VersionAdvice{
+		PreviousVersion: prevSV.Canonical,
+		TargetVersion:   targetSV.Canonical,
+		ActualBump:      actualBump,
+		Sources:         sources,
+	}
+	if prevSV.Major >= 1 {
+		advice.MinimumBump = "major"
+		advice.Sufficient = actualBump == "major"
+		if !advice.Sufficient {
+			advice.Warning = fmt.Sprintf("候选版本 %s 相对 %s 为 %s 增幅，净变更含破坏性或移除项（%s），建议至少升至 major（语义取舍由维护者确认）", targetSV.Canonical, prevSV.Canonical, actualBump, strings.Join(srcLabels, ", "))
+		}
+	} else {
+		advice.MinimumBump = "minor"
+		advice.Sufficient = actualBump != "patch"
+		if !advice.Sufficient {
+			advice.Warning = fmt.Sprintf("候选版本 %s 相对 %s 为 %s 增幅，净变更含破坏性或移除项（%s）；0.x 阶段建议至少升至 minor（项目建议，非 SemVer 强制）或按需升至 1.0.0（语义取舍由维护者确认）", targetSV.Canonical, prevSV.Canonical, actualBump, strings.Join(srcLabels, ", "))
+		}
+	}
+	return advice
 }
 
 func normalizeChangelogKey(s string) string {

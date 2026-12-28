@@ -17,7 +17,7 @@ func init() {
 		Name:    "upgrade",
 		Group:   "maintenance",
 		Summary: "将目标仓锁定版本原子升级至已确认的新版本",
-		Usage:   "mdf upgrade [--plan] --version <ver> [--checksums-sha256 <sum>] [--with-ci] [--release-base-url <url>] [--source-repo <repo>]",
+		Usage:   "mdf upgrade [--plan] [--version <ver|ref>] [--checksums-sha256 <sum>] [--with-ci] [--release-base-url <url>] [--source-repo <repo>]",
 		Run:     runUpgrade,
 	})
 }
@@ -123,6 +123,20 @@ func runUpgrade(ctx *Context, args []string) error {
 		srcRepo = strings.TrimSpace(os.Getenv("MDF_SOURCE_REPO"))
 	}
 
+	if parsed.sourceRepo != "" && parsed.releaseBaseURL != "" && parsed.plan {
+		return errcode.New(errcode.ErrInvalidUsage, "--source-repo and --release-base-url cannot be combined in plan mode")
+	}
+	var track dist.Track
+	if parsed.sourceRepo != "" {
+		track = dist.TrackSource
+		if parsed.releaseBaseURL == "" {
+			relBaseURL = ""
+		}
+	} else if parsed.releaseBaseURL != "" {
+		track = dist.TrackRelease
+		srcRepo = ""
+	}
+
 	var (
 		checkWarnings   []string
 		checkElapsedMS  float64
@@ -132,6 +146,7 @@ func runUpgrade(ctx *Context, args []string) error {
 	res, err := dist.Upgrade(context.Background(), dist.UpgradeOptions{
 		RepoRoot:        repo.Root,
 		Plan:            parsed.plan,
+		Track:           track,
 		Version:         parsed.version,
 		ChecksumsSHA256: parsed.checksums,
 		WithCI:          parsed.withCI,

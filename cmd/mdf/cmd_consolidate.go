@@ -294,7 +294,11 @@ func runConsolidate(ctx *Context, args []string) error {
 		if rErr != nil {
 			return rErr
 		}
-		return writeEnvelopeJSON(ctx.Stdout, "consolidate", recRes, collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted))
+		warnings := collectStatusWarnings(probeRes.BaseState, eff.TargetRef, proj.BaseConfigCorrupted)
+		if recRes.VersionAdvice != nil && recRes.VersionAdvice.Warning != "" {
+			warnings = append(warnings, recRes.VersionAdvice.Warning)
+		}
+		return writeEnvelopeJSON(ctx.Stdout, "consolidate", recRes, warnings)
 	}
 
 	slug := cliArgs.slug

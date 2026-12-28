@@ -1530,7 +1530,7 @@ func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
 	if got := sanitizeSlug("..."); got != "" {
 		t.Fatalf("invalid slug = %q", got)
 	}
-	if hit, reason := isCacheHit(ModuleCacheEntry{Status: "passed", Selection: "partial"}, true, moduleDigest{Digest: "d"}, 0, false); hit || reason != "selection_incomplete" {
+	if hit, reason := isCacheHit(ModuleCacheEntry{Status: "passed", Selection: "partial"}, true, moduleDigest{Digest: "d"}, 0, false, false); hit || reason != "selection_incomplete" {
 		t.Fatalf("expected selection_incomplete, got (%v, %q)", hit, reason)
 	}
 
@@ -3765,6 +3765,88 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 			Runner:        junitRunner,
 		}); errBJ != nil || !repBJ.OK {
 			t.Fatalf("module b must pass its own JUnit node ID: rep=%+v err=%v", repBJ, errBJ)
+		}
+	})
+
+	// Integration with #171: two-module repo-level override (verify.test_cmd) for both Go JSON and JUnit XML.
+	t.Run("repo_override_two_modules_gojson_and_junit_177", func(t *testing.T) {
+		t.Parallel()
+		// 1) Go JSON whole-repo override: only pkg/b passes TestDup -> a:pkg/b/same_test.go::TestDup and a:pkg/a/same_test.go::TestDup
+		//    must both fail as missing; b:pkg/b/same_test.go::TestDup passes; after pkg/a also passes, a passes!
+		cfgGo := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"go test ./pkg/...\"\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n"
+		repoG, effG, probeG := newRepo(t, cfgGo, true)
+		onlyBJSON := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		bothJSON := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout: []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n" +
+					`{"Action":"pass","Package":"example.org/case/pkg/a","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		for _, req := range []map[string][]string{
+			{"a": {"pkg/b/same_test.go::TestDup"}},
+			{"a": {"pkg/a/same_test.go::TestDup"}},
+		} {
+			rep, err := Run(context.Background(), Options{
+				Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+				RequiredTests: req, Runner: onlyBJSON,
+			})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+				t.Fatalf("repo-override Go JSON %+v must fail missing when only b passes, got %+v", req, rep.UnmetRequiredTests)
+			}
+		}
+		if repOK, errOK := Run(context.Background(), Options{
+			Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+			RequiredTests: map[string][]string{"b": {"pkg/b/same_test.go::TestDup"}}, Runner: onlyBJSON,
+		}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override Go JSON b must pass: rep=%+v err=%v", repOK, errOK)
+		}
+		if repOK, errOK := Run(context.Background(), Options{
+			Repo: repoG, EffectiveConfig: effG, Probe: probeG, NoCache: true,
+			RequiredTests: map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}}, Runner: bothJSON,
+		}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override Go JSON a must pass once pkg/a runs: rep=%+v err=%v", repOK, errOK)
+		}
+
+		// 2) JUnit whole-repo override: only pkg/b passes (both suite.file + bare testcase.file, and literal node ID).
+		cfgJ := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"sh -c true\"\nmodules:\n  a:\n    path: pkg/a\n  b:\n    path: pkg/b\n"
+		repoJ, effJ, probeJ := newRepo(t, cfgJ, true)
+		runJ := func(xml string, req map[string][]string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repoJ, EffectiveConfig: effJ, Probe: probeJ, NoCache: true,
+				RequiredTests: req, Runner: runner,
+			})
+		}
+		xmlOnlyB := `<testsuite file="pkg/b/same_test.go"><testcase classname="b" file="same_test.go" name="TestDup"/></testsuite>`
+		repJB, errJB := runJ(xmlOnlyB, map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}})
+		testutil.AssertErrCode(t, errJB, ErrVerifyFailed)
+		if len(repJB.UnmetRequiredTests) != 1 || repJB.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("repo-override JUnit only B must reject A as missing, got %+v", repJB.UnmetRequiredTests)
+		}
+		xmlNodeB := `<testsuite name="pytest"><testcase file="pkg/b/test_api.py" name="pkg/b/test_api.py::test_dup"/></testsuite>`
+		repJNode, errJNode := runJ(xmlNodeB, map[string][]string{"a": {"pkg/b/test_api.py::test_dup"}})
+		testutil.AssertErrCode(t, errJNode, ErrVerifyFailed)
+		if len(repJNode.UnmetRequiredTests) != 1 || repJNode.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("repo-override JUnit B literal node ID must reject A as missing, got %+v", repJNode.UnmetRequiredTests)
+		}
+		if repOK, errOK := runJ(xmlNodeB, map[string][]string{"b": {"pkg/b/test_api.py::test_dup"}}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override JUnit B literal node ID must pass for B: rep=%+v err=%v", repOK, errOK)
+		}
+		xmlBoth := `<testsuites><testsuite file="pkg/b/same_test.go"><testcase classname="b" file="same_test.go" name="TestDup"/></testsuite><testsuite file="pkg/a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite></testsuites>`
+		if repOK, errOK := runJ(xmlBoth, map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}, "b": {"pkg/b/same_test.go::TestDup"}}); errOK != nil || !repOK.OK {
+			t.Fatalf("repo-override JUnit both must pass: rep=%+v err=%v", repOK, errOK)
 		}
 	})
 }

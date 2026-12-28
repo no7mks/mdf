@@ -993,3 +993,133 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 		t.Fatalf("expected skipped_no_workflows on github repo with only .gitlab-ci.yml, got code=%d out=%q err=%q", c, o, e)
 	}
 }
+
+func TestReleaseE2E_FromCommitOrderingAndBreakingWarnings(t *testing.T) {
+	t.Parallel()
+	cfg := `trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh -c 'true'"
+    docs:
+      - docs/system/app.md
+`
+	_, repo, bare := initDeliveryRepoWithBare(t, cfg)
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc Ver() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/app.md", "# app\n\nTracks [app.go](../../pkg/app/app.go).\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat(app): base")
+	bCommit := runGitDel(t, repo, "rev-parse", "HEAD")
+
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc Ver() int { return 2 }\n")
+	runGitDel(t, repo, "add", "pkg/app/app.go")
+	runGitDel(t, repo, "commit", "-m", "feat(app): c")
+	cCommit := runGitDel(t, repo, "rev-parse", "HEAD")
+
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc Ver() int { return 3 }\n")
+	runGitDel(t, repo, "add", "pkg/app/app.go")
+	runGitDel(t, repo, "commit", "-m", "feat(app): v1.1.0")
+	dCommit := runGitDel(t, repo, "rev-parse", "HEAD")
+	runGitDel(t, repo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0", dCommit)
+
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc Ver() int { return 4 }\n")
+	runGitDel(t, repo, "add", "pkg/app/app.go")
+	runGitDel(t, repo, "commit", "-m", "feat(app): change response shape\n\nBREAKING CHANGE: drop legacy field")
+	eCommit := runGitDel(t, repo, "rev-parse", "HEAD")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4", "refs/tags/v1.1.0")
+
+	// 1) #103: start release with --from-commit rejects older/equal version and regressed cutpoint with zero repo writes.
+	snap := testutil.SnapshotDir(t, repo)
+	for _, args := range [][]string{
+		{"start", "release", "1.0.9", "--from-commit", "v1.1.0"},
+		{"start", "release", "1.1.0", "--from-commit", "v1.1.0"},
+		{"start", "release", "1.3.0", "--from", cCommit, "--from-commit", bCommit},
+	} {
+		code, out, errS := runInProc(repo, args...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseInvalid)
+		if !strings.Contains(errS, "v1.1.0") {
+			t.Fatalf("args %v stderr %q missing conflicting tag v1.1.0", args, errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap)
+	}
+
+	// 2) #103: consolidate --release --version 1.0.9 --from-commit v1.1.0 rejects before writing.
+	runGitDel(t, repo, "checkout", "-b", "chore/manual-rel")
+	snapMan := testutil.SnapshotDir(t, repo)
+	code, out, errS := runInProc(repo, "consolidate", "--release", "--version", "1.0.9", "--from-commit", "v1.1.0")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, release.ErrReleaseInvalid)
+	testutil.AssertRepoUnchanged(t, repo, snapMan)
+
+	// Recovery on same repo: consolidate --release --version 1.1.1 --from-commit v1.1.0 exits 0 with version_advice & warnings.
+	code, out, errS = runInProc(repo, "consolidate", "--release", "--version", "1.1.1", "--from-commit", "v1.1.0", "--date", "2026-12-28", "--dry-run")
+	if code != 0 || errS != "" {
+		t.Fatalf("consolidate recovery failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var consEnv struct {
+		OK       bool     `json:"ok"`
+		Warnings []string `json:"warnings"`
+		Data     struct {
+			VersionAdvice *release.VersionAdvice `json:"version_advice"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &consEnv); err != nil {
+		t.Fatalf("unmarshal consolidate: %v\n%s", err, out)
+	}
+	if !consEnv.OK || consEnv.Data.VersionAdvice == nil || consEnv.Data.VersionAdvice.MinimumBump != "major" || consEnv.Data.VersionAdvice.Sufficient || len(consEnv.Warnings) == 0 {
+		t.Fatalf("expected non-blocking major advice warning, got %+v", consEnv)
+	}
+
+	// 3) Paired recovery with start release 1.2.0 --from E --from-commit v1.1.0, then deliver --once surfaces warning at StageConsolidate.
+	runGitDel(t, repo, "checkout", "v4")
+	code, out, errS = runInProc(repo, "start", "release", "1.2.0", "--from", eCommit, "--from-commit", "v1.1.0")
+	if code != 0 || errS != "" {
+		t.Fatalf("start release 1.2.0 recovery failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var startOut struct {
+		Data struct {
+			WorktreePath string `json:"worktree_path"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &startOut)
+	relWT := startOut.Data.WorktreePath
+
+	// Run deliver --once: advances StageConsolidate and emits version_advice warning in envelope warnings.
+	code, out, errS = runInProc(relWT, "deliver", "--once")
+	if code != 0 || errS != "" {
+		t.Fatalf("deliver --once at StageConsolidate failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var delEnv struct {
+		Warnings []string `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(out), &delEnv); err != nil {
+		t.Fatalf("unmarshal deliver: %v\n%s", err, out)
+	}
+	joined := strings.Join(delEnv.Warnings, "\n")
+	if !strings.Contains(joined, "major") || !strings.Contains(joined, "commit_footer") {
+		t.Fatalf("expected deliver warnings to surface breaking advice, got %v", delEnv.Warnings)
+	}
+
+	// Major release 2.0.0 dry-run clears warning.
+	code, out, errS = runInProc(repo, "consolidate", "--release", "--version", "2.0.0", "--from-commit", "v1.1.0", "--date", "2026-12-28", "--dry-run")
+	if code != 0 || errS != "" {
+		t.Fatalf("consolidate 2.0.0 dry-run failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	var majEnv struct {
+		Warnings []string `json:"warnings"`
+		Data     struct {
+			VersionAdvice *release.VersionAdvice `json:"version_advice"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &majEnv); err != nil {
+		t.Fatal(err)
+	}
+	if majEnv.Data.VersionAdvice == nil || !majEnv.Data.VersionAdvice.Sufficient || len(majEnv.Warnings) != 0 {
+		t.Fatalf("expected no warning for 2.0.0 major bump, got %+v", majEnv)
+	}
+}
