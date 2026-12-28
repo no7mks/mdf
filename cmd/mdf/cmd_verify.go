@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dispatch"
@@ -22,7 +23,7 @@ func init() {
 		Name:    "verify",
 		Group:   "core",
 		Summary: "按模块依赖与输入指纹执行增量验证、缓存复核或失败用例精准复跑",
-		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
+		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <duration>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
 		Run:     runVerify,
 	})
 }
@@ -35,6 +36,7 @@ type verifyCLIArgs struct {
 	modules        []string
 	jobs           int
 	noFailFast     bool
+	timeout        time.Duration
 	coverageMin    float64
 	hasCoverageMin bool
 	rerunFailed    bool
@@ -48,11 +50,13 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 		out          verifyCLIArgs
 		seenAgainst  bool
 		seenJobs     bool
+		seenTimeout  bool
 		seenCovMin   bool
 		seenJUnit    bool
 		seenCand     bool
 		rawCovMin    string
 		rawJobs      string
+		rawTimeout   string
 		rawCandidate string
 	)
 
@@ -140,6 +144,22 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 			}
 			rawJobs = val
 			seenJobs = true
+		case arg == "--timeout" || strings.HasPrefix(arg, "--timeout="):
+			if seenTimeout {
+				return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --timeout")
+			}
+			var val string
+			var err error
+			if arg == "--timeout" {
+				val, err = readValue("--timeout", &i)
+				if err != nil {
+					return verifyCLIArgs{}, err
+				}
+			} else {
+				val = strings.TrimPrefix(arg, "--timeout=")
+			}
+			rawTimeout = val
+			seenTimeout = true
 		case arg == "--coverage-min" || strings.HasPrefix(arg, "--coverage-min="):
 			if seenCovMin {
 				return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --coverage-min")
@@ -209,6 +229,13 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag --jobs must be an integer >= 1, got %q", rawJobs))
 		}
 		out.jobs = n
+	}
+	if seenTimeout {
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("flag --timeout must be a positive duration, got %q", rawTimeout))
+		}
+		out.timeout = d
 	}
 	if seenCovMin {
 		f, err := strconv.ParseFloat(rawCovMin, 64)
@@ -295,6 +322,7 @@ func runVerify(ctx *Context, args []string) error {
 		Modules:         cliArgs.modules,
 		Jobs:            cliArgs.jobs,
 		NoFailFast:      cliArgs.noFailFast,
+		Timeout:         cliArgs.timeout,
 		CoverageMin:     cliArgs.coverageMin,
 		HasCoverageMin:  cliArgs.hasCoverageMin,
 		RerunFailed:     cliArgs.rerunFailed,

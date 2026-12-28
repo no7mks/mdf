@@ -171,6 +171,7 @@ type DomainGate struct {
 	Reason             string                     `json:"reason,omitempty"`
 	MissingModules     []string                   `json:"missing_modules,omitempty"`
 	UnmetRequiredTests []verify.RequiredTestIssue `json:"unmet_required_tests,omitempty"`
+	FailureLogs        []verify.FailureLogRef     `json:"failure_logs,omitempty"`
 	FindingsCount      int                        `json:"findings_count,omitempty"`
 	DurationMs         int64                      `json:"duration_ms,omitempty"`
 	Skip               *SkipRecord                `json:"skip,omitempty"`
@@ -404,6 +405,7 @@ func evaluateNormalDelivery(
 		return Plan{}, err
 	}
 	plan.Verify = vGate
+	plan.Warnings = append(plan.Warnings, collectFailureLogWarnings(vGate.FailureLogs)...)
 
 	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, review.CandidateWorktree, routeState)
 	if err != nil {
@@ -510,6 +512,7 @@ func evaluateHeadGates(
 		return Plan{}, err
 	}
 	plan.Verify = vGate
+	plan.Warnings = append(plan.Warnings, collectFailureLogWarnings(vGate.FailureLogs)...)
 
 	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, review.CandidateHead, routeState)
 	if err != nil {
@@ -644,6 +647,21 @@ func evaluateHeadGates(
 	return applyUntil(plan, in.Until), nil
 }
 
+func collectFailureLogWarnings(refs []verify.FailureLogRef) []string {
+	var warns []string
+	for _, ref := range refs {
+		if ref.Available {
+			continue
+		}
+		loc := ref.Module
+		if ref.Step != "" {
+			loc += ":" + ref.Step
+		}
+		warns = append(warns, fmt.Sprintf("verify failure log for %s is unavailable (cleaned up or missing): %s", loc, ref.Path))
+	}
+	return warns
+}
+
 func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate, error) {
 	return evalVerifyGateWithFull(in, cand, st, false)
 }
@@ -678,6 +696,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			Reason:             "skipped (!sudo)",
 			MissingModules:     vRes.MissingModules,
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
+			FailureLogs:        vRes.FailureLogs,
 			Skip:               &skip,
 		}, nil
 	}
@@ -689,6 +708,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			Reason:             "no_runnable_verify_commands",
 			MissingModules:     vRes.MissingModules,
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
+			FailureLogs:        vRes.FailureLogs,
 		}, nil
 	}
 	forEachRealMiss := func(fn func(miss string)) {
@@ -726,6 +746,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 				Reason:             "required_tests_unmet",
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
+				FailureLogs:        vRes.FailureLogs,
 			}, nil
 		}
 		if hasNotRecorded && !hasOtherMiss {
@@ -736,6 +757,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 				Reason:             "required_tests_not_recorded",
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
+				FailureLogs:        vRes.FailureLogs,
 			}, nil
 		}
 	}
@@ -759,6 +781,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 		Reason:             reason,
 		MissingModules:     vRes.MissingModules,
 		UnmetRequiredTests: vRes.UnmetRequiredTests,
+		FailureLogs:        vRes.FailureLogs,
 	}, nil
 }
 
