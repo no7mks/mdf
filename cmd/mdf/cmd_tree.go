@@ -115,7 +115,7 @@ func runTree(ctx *Context, args []string, deps workItemDeps) error {
 			return cErr
 		}
 		if !hasForge {
-			return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo> or --offline)")
+			return errMissingWorkItemPlatform("mdf tree", "--offline (read local workitems-cache.json)")
 		}
 		refreshed, rErr := workitem.RefreshCache(context.Background(), rt.repo.CommonDir, repoSlug, client, rt.nowFn)
 		cf = refreshed

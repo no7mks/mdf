@@ -188,7 +188,7 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 			return cErr
 		}
 		if !hasForge {
-			return errcode.New(errcode.ErrForgeUnavailable, "mdf fix <#id> requires a GitHub remote.origin.url or --repo <owner/repo>")
+			return errMissingWorkItemPlatform("mdf fix <#id>", "mdf start <branch> --issue <#id> or run 'mdf fix' on an existing delivery branch without <#id>")
 		}
 
 		item, gErr := client.GetWorkItem(bg, parsed.itemID)
