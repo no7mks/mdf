@@ -17,18 +17,18 @@ import (
 
 var (
 	sanitizeFileURIRe     = regexp.MustCompile("file:///[^\\s)\\]\"'>`]+")
-	sanitizeMacHomeRe     = regexp.MustCompile("/Users/[^/\\s)\\]\"'>`]+(?:/[^\\s)\\]\"'>`]*)?")
-	sanitizeLinuxHomeRe   = regexp.MustCompile("/home/[^/\\s)\\]\"'>`]+(?:/[^\\s)\\]\"'>`]*)?")
-	sanitizePrivTmpRe     = regexp.MustCompile("/private/tmp/[^\\s)\\]\"'>`]*")
+	sanitizeMacHomeRe     = regexp.MustCompile("(^|[^\\w/.\\-])(/Users/[^/\\s)\\]\"'>`]+(?:/[^\\s)\\]\"'>`]*)?)")
+	sanitizeLinuxHomeRe   = regexp.MustCompile("(^|[^\\w/.\\-])(/home/[^/\\s)\\]\"'>`]+(?:/[^\\s)\\]\"'>`]*)?)")
+	sanitizePrivTmpRe     = regexp.MustCompile("(^|[^\\w/.\\-])(/private/tmp/[^\\s)\\]\"'>`]*)")
 	sanitizeWinHomeRe     = regexp.MustCompile("[A-Za-z]:\\\\Users\\\\[^\\\\\\s)\\]\"'>`]+(?:\\\\[^\\s)\\]\"'>`]*)?")
 	sanitizeGHTokenRe     = regexp.MustCompile(`\b(?:ghp|gho|ghs|ghu)_[A-Za-z0-9]{10,}\b`)
 	sanitizeGHPATRe       = regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{10,}\b`)
 	sanitizeGLTokenRe     = regexp.MustCompile(`\b(?:glpat|glrt|gldt|gloas|glptt|glcbt|glimt|glft|glsoat|glagent)-[A-Za-z0-9._-]{9,}[A-Za-z0-9_-]`)
 	sanitizeAWSAccessRe   = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	sanitizeURLUserInfoRe = regexp.MustCompile("(?i)(https?://)([^/\\s:@\"'<>`]+):([^/\\s@\"'<>`]+)@")
-	sanitizePrivTokenRe   = regexp.MustCompile("(?i)\\b((?:private|job)-token\\s*[:=]\\s*[\"']?)([^\\s\"'`,;<>]*[^\\s\"'`,;<>.])")
-	sanitizeAuthHdrRe     = regexp.MustCompile("(?i)\\b(authorization\\s*[:=]\\s*[\"']?(?:bearer|basic)\\s+)([^\\s\"'`,;<>]*[^\\s\"'`,;<>.])")
-	sanitizeBearerBasicRe = regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)([A-Za-z0-9._~+/-]{7,}[A-Za-z0-9_~+/-=]=*)`)
+	sanitizePrivTokenRe   = regexp.MustCompile("(?i)\\b((?:private|job)-token[\"'`]?\\s*[:=]\\s*[\"'`]?)([A-Za-z0-9._~+/=!@#$%^&*:-]*[A-Za-z0-9_~+/=!@#$%^&*-])")
+	sanitizeAuthHdrRe     = regexp.MustCompile("(?i)\\b(authorization[\"'`]?\\s*[:=]\\s*[\"'`]?(?:bearer|basic)\\s+[\"'`]?)([A-Za-z0-9._~+/=!@#$%^&*:-]*[A-Za-z0-9_~+/=!@#$%^&*-])")
+	sanitizeBearerBasicRe = regexp.MustCompile("(?i)\\b((?:bearer|basic)\\s+[\"'`]?)([A-Za-z0-9._~+/-]{7,}[A-Za-z0-9_~+/=-]=*)")
 	sanitizePlainWordRe   = regexp.MustCompile(`^[A-Za-z][a-z]+$`)
 	sanitizePrivKeyBlkRe  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	sanitizePrivKeyHdrRe  = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
@@ -37,17 +37,18 @@ var (
 // SanitizePublicText redacts local filesystem paths, private keys, and common credentials/auth
 // headers (GitHub/GitLab tokens, AWS access keys, URL userinfo, PRIVATE-TOKEN/JOB-TOKEN,
 // Authorization Bearer/Basic, and standalone Bearer/Basic token values) before public output,
-// while preserving normal Markdown links, inline code closing backticks, API paths (e.g.
-// /api/v1/users), and plain English prose (e.g. "Basic Authentication").
+// while preserving normal Markdown links, inline code closing backticks, URL/API path segments
+// (e.g. https://example.test/home/guide, /api/v1/home/feed), Chinese prose, and plain English
+// words (e.g. "Basic Authentication").
 // Automatic redaction only covers these common patterns and local prefixes; callers must still
 // review public output before posting.
 func SanitizePublicText(text string, localPrefixes []string) string {
 	out := text
 	// Run full-path regexes before localPrefixes so e.g. HOME=/Users/alice doesn't leave /repo/a.go behind.
 	out = sanitizeFileURIRe.ReplaceAllString(out, "<LOCAL_URI>")
-	out = sanitizePrivTmpRe.ReplaceAllString(out, "<LOCAL_PATH>")
-	out = sanitizeMacHomeRe.ReplaceAllString(out, "<LOCAL_PATH>")
-	out = sanitizeLinuxHomeRe.ReplaceAllString(out, "<LOCAL_PATH>")
+	out = sanitizePrivTmpRe.ReplaceAllString(out, "${1}<LOCAL_PATH>")
+	out = sanitizeMacHomeRe.ReplaceAllString(out, "${1}<LOCAL_PATH>")
+	out = sanitizeLinuxHomeRe.ReplaceAllString(out, "${1}<LOCAL_PATH>")
 	out = sanitizeWinHomeRe.ReplaceAllString(out, "<LOCAL_PATH>")
 	prefixes := make([]string, 0, len(localPrefixes))
 	for _, p := range localPrefixes {
@@ -263,6 +264,30 @@ func isSubstantiveReviewChange(prev, next RFCReviewRecord) bool {
 		strings.TrimSpace(prev.Body) != strings.TrimSpace(next.Body)
 }
 
+func filterReviewsToExpected(reviews []RFCReviewRecord, expected []string) []RFCReviewRecord {
+	allowed := make(map[string]struct{}, len(expected))
+	for _, exp := range expected {
+		allowed[exp] = struct{}{}
+	}
+	var out []RFCReviewRecord
+	for _, rec := range reviews {
+		if _, ok := allowed[rec.Reviewer]; ok {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func errSameVersionBodyDrift(itemID string, version int) error {
+	return errcode.New(
+		ErrWorkItemBlocked,
+		fmt.Sprintf(
+			"remote %s body changed while title stayed [RFC v%d]; verify the substantive edit and bump the remote title to [RFC v%d] before re-recording reviews (or restore the v%d body)",
+			itemID, version, version+1, version,
+		),
+	)
+}
+
 func loadOrRebuildRFCStaging(
 	commonDir string,
 	item forge.WorkItem,
@@ -276,7 +301,10 @@ func loadOrRebuildRFCStaging(
 	if err != nil {
 		return RFCStaging{}, false, false, err
 	}
-	if !exists || st.Version != parsed.RFCVersion || st.BodySnapshot != item.Body {
+	if exists && st.Version == parsed.RFCVersion && st.BodySnapshot != item.Body {
+		return RFCStaging{}, true, false, errSameVersionBodyDrift(item.ID, st.Version)
+	}
+	if !exists || st.Version != parsed.RFCVersion {
 		reviewers, rErr := ResolveExpectedReviewers(explicitReviewers, userCfg, policy)
 		if rErr != nil {
 			return RFCStaging{}, false, false, rErr
@@ -297,6 +325,7 @@ func loadOrRebuildRFCStaging(
 		}
 		if !sameReviewerSet(st.ExpectedReviewers, reviewers) {
 			st.PublishedRound = 0
+			st.Reviews = filterReviewsToExpected(st.Reviews, reviewers)
 			reviewersChanged = true
 		}
 		st.ExpectedReviewers = reviewers
@@ -307,6 +336,7 @@ func loadOrRebuildRFCStaging(
 		}
 		if !sameReviewerSet(st.ExpectedReviewers, reviewers) {
 			st.PublishedRound = 0
+			st.Reviews = filterReviewsToExpected(st.Reviews, reviewers)
 			reviewersChanged = true
 		}
 		st.ExpectedReviewers = reviewers
@@ -413,7 +443,7 @@ func fetchRemoteRFCItem(ctx context.Context, client forge.WorkItemClient, itemID
 	return item, parsed, nil
 }
 
-func loadVerifiedRFCStaging(commonDir string, item forge.WorkItem, parsed ParsedTitle, policy config.ReviewPolicy) (RFCStaging, RFCProgress, error) {
+func loadVerifiedRFCStaging(commonDir string, item forge.WorkItem, parsed ParsedTitle, explicitReviewers []string, userCfg config.UserConfig, policy config.ReviewPolicy) (RFCStaging, RFCProgress, error) {
 	st, exists, err := ReadRFCStaging(commonDir, item.ID)
 	if err != nil {
 		return RFCStaging{}, RFCProgress{}, err
@@ -421,8 +451,22 @@ func loadVerifiedRFCStaging(commonDir string, item forge.WorkItem, parsed Parsed
 	if !exists {
 		return RFCStaging{}, RFCProgress{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("no local blind reviews staged for %s v%d; record all expected reviews first", item.ID, parsed.RFCVersion))
 	}
-	if st.Version != parsed.RFCVersion || st.BodySnapshot != item.Body {
+	if st.Version == parsed.RFCVersion && st.BodySnapshot != item.Body {
+		return RFCStaging{}, RFCProgress{}, errSameVersionBodyDrift(item.ID, st.Version)
+	}
+	if st.Version != parsed.RFCVersion {
 		return RFCStaging{}, RFCProgress{}, errcode.New(ErrWorkItemBlocked, fmt.Sprintf("remote %s content or version drifted from staged blind review (remote v%d vs staged v%d); re-review current version", item.ID, parsed.RFCVersion, st.Version))
+	}
+	if len(explicitReviewers) > 0 {
+		reviewers, rErr := ResolveExpectedReviewers(explicitReviewers, userCfg, policy)
+		if rErr != nil {
+			return RFCStaging{}, RFCProgress{}, rErr
+		}
+		if !sameReviewerSet(st.ExpectedReviewers, reviewers) {
+			st.PublishedRound = 0
+			st.Reviews = filterReviewsToExpected(st.Reviews, reviewers)
+		}
+		st.ExpectedReviewers = reviewers
 	}
 	prog, err := EvaluateRFCProgress(st, policy)
 	if err != nil {
@@ -544,10 +588,11 @@ func RFCRecordReview(
 
 // PublishRoundOptions configures sanitized publication of a completed blind-review round.
 type PublishRoundOptions struct {
-	Adjudication  string
-	ReviseBody    string
-	HasReviseBody bool
-	LocalPrefixes []string
+	Adjudication      string
+	ReviseBody        string
+	HasReviseBody     bool
+	ExplicitReviewers []string
+	LocalPrefixes     []string
 }
 
 // PublishRoundResult summarizes the published comment and whether the RFC bumped to v<N+1>.
@@ -582,7 +627,7 @@ func RFCPublishRound(
 	if err != nil {
 		return PublishRoundResult{}, err
 	}
-	st, prog, err := loadVerifiedRFCStaging(commonDir, item, parsed, eff.Repo.ReviewPolicy)
+	st, prog, err := loadVerifiedRFCStaging(commonDir, item, parsed, opts.ExplicitReviewers, eff.User, eff.Repo.ReviewPolicy)
 	if err != nil {
 		return PublishRoundResult{}, err
 	}
@@ -705,6 +750,7 @@ func RFCFinalize(
 	commonDir, itemID string,
 	ownerConfirmed bool,
 	explicitYolo bool,
+	explicitReviewers []string,
 	eff config.EffectiveConfig,
 ) (forge.WorkItem, error) {
 	if !ownerConfirmed && !explicitYolo {
@@ -714,7 +760,7 @@ func RFCFinalize(
 	if err != nil {
 		return forge.WorkItem{}, err
 	}
-	st, prog, err := loadVerifiedRFCStaging(commonDir, item, parsed, eff.Repo.ReviewPolicy)
+	st, prog, err := loadVerifiedRFCStaging(commonDir, item, parsed, explicitReviewers, eff.User, eff.Repo.ReviewPolicy)
 	if err != nil {
 		return forge.WorkItem{}, err
 	}

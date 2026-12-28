@@ -252,10 +252,11 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 
 	case parsed.publishRound:
 		res, err := workitem.RFCPublishRound(bg, client, rt.repo.CommonDir, parsed.itemID, workitem.PublishRoundOptions{
-			Adjudication:  parsed.adjudication,
-			ReviseBody:    parsed.reviseBody,
-			HasReviseBody: parsed.hasReviseBody,
-			LocalPrefixes: collectLocalSanitizePrefixes(rt),
+			Adjudication:      parsed.adjudication,
+			ReviseBody:        parsed.reviseBody,
+			HasReviseBody:     parsed.hasReviseBody,
+			ExplicitReviewers: parsed.reviewers,
+			LocalPrefixes:     collectLocalSanitizePrefixes(rt),
 		}, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
@@ -273,7 +274,7 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		}, hint, res.Item.Warnings)
 
 	case parsed.finalize:
-		item, err := workitem.RFCFinalize(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.ownerConfirmed, parsed.explicitYolo, rt.eff)
+		item, err := workitem.RFCFinalize(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.ownerConfirmed, parsed.explicitYolo, parsed.reviewers, rt.eff)
 		if err != nil {
 			return err
 		}
@@ -305,7 +306,7 @@ func attachRFCFollowup(prog *workitem.RFCProgress, parsed rfcCLIArgs) {
 	if parsed.repoSlug != "" {
 		args = append(args, "--repo", parsed.repoSlug)
 	}
-	if prog.NextStep == workitem.RFCNextRecordReview && len(parsed.reviewers) > 0 {
+	if len(parsed.reviewers) > 0 {
 		args = append(args, "--reviewers", strings.Join(parsed.reviewers, ","))
 	}
 	prog.FollowupArgs = args

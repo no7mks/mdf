@@ -381,7 +381,7 @@ func TestRFCBlindReviewSanitizationAndFinalize_N5A03(t *testing.T) {
 	// Publish & Finalize blocked while only 1/2 reviewers returned
 	_, err = RFCPublishRound(ctx, client, commonDir, "#50", PublishRoundOptions{}, eff, time.Now)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, eff)
+	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
 	if client.commentCalls != 0 || client.updateCalls != 0 {
 		t.Fatalf("blocked publish/finalize must do 0 remote writes")
@@ -432,10 +432,17 @@ func TestRFCBlindReviewSanitizationAndFinalize_N5A03(t *testing.T) {
 	if !progV2.AllApproved || progV2.RoundPublished || progV2.ReadyToFinalize || progV2.NextStep != RFCNextPublishRound {
 		t.Fatalf("unpublished v2 must point to publish_round, got %+v", progV2)
 	}
-	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, eff)
+	snap := testutil.SnapshotDir(t, commonDir)
+	uBefore := client.updateCalls
+	cBefore := client.commentCalls
+	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	_, err = RFCFinalize(ctx, client, commonDir, "#50", false, true, eff)
+	_, err = RFCFinalize(ctx, client, commonDir, "#50", false, true, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snap)
+	if client.updateCalls != uBefore || client.commentCalls != cBefore {
+		t.Fatalf("blocked finalize mutated remote: updates=%d->%d comments=%d->%d", uBefore, client.updateCalls, cBefore, client.commentCalls)
+	}
 
 	// Publish unanimous v2 round -> ready_to_finalize=true, requires_confirmation=true
 	pubV2, err := RFCPublishRound(ctx, client, commonDir, "#50", PublishRoundOptions{Adjudication: "unanimous"}, eff, time.Now)
@@ -452,23 +459,35 @@ func TestRFCBlindReviewSanitizationAndFinalize_N5A03(t *testing.T) {
 	}
 
 	// Missing --owner-confirmed / --yolo blocked
-	_, err = RFCFinalize(ctx, client, commonDir, "#50", false, false, eff)
+	_, err = RFCFinalize(ctx, client, commonDir, "#50", false, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
 
-	// Remote body edited silently after blind review without version bump -> finalize blocked!
+	// Remote body edited silently after blind review without version bump -> inspect/record/publish/finalize ALL blocked!
 	edited := client.items["#50"]
 	edited.Body = "body v2 stealth edit"
 	client.items["#50"] = edited
-	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, eff)
+	snapDrift := testutil.SnapshotDir(t, commonDir)
+	uDrift, cDrift := client.updateCalls, client.commentCalls
+	_, _, _, _, err = RFCInspect(ctx, client, commonDir, "#50", nil, eff, time.Now)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	if client.items["#50"].Title != "[RFC v2] design workitems" {
-		t.Fatalf("remote title must remain [RFC v2] on rejected finalize")
+	if !strings.Contains(err.Error(), "[RFC v3]") {
+		t.Fatalf("same-version drift should guide bumping to [RFC v3]: %v", err)
+	}
+	_, _, err = RFCRecordReview(ctx, client, commonDir, "#50", RFCReviewRecord{Reviewer: "codex/helium", Verdict: "approve"}, nil, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, err = RFCPublishRound(ctx, client, commonDir, "#50", PublishRoundOptions{}, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, err = RFCFinalize(ctx, client, commonDir, "#50", true, false, nil, eff)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snapDrift)
+	if client.updateCalls != uDrift || client.commentCalls != cDrift || client.items["#50"].Title != "[RFC v2] design workitems" {
+		t.Fatalf("remote must remain untouched on same-version drift")
 	}
 
 	// Paired recovery: restore reviewed body and finalize with --owner-confirmed -> [FINAL] + Backlog
 	edited.Body = "body v2 clean"
 	client.items["#50"] = edited
-	finalItem, err := RFCFinalize(ctx, client, commonDir, "#50", true, false, eff)
+	finalItem, err := RFCFinalize(ctx, client, commonDir, "#50", true, false, nil, eff)
 	if err != nil {
 		t.Fatalf("RFCFinalize recovery: %v", err)
 	}
@@ -731,7 +750,7 @@ func TestWorkItemEdgeBranchesAndErrorPaths(t *testing.T) {
 	// Missing staging on publish / finalize
 	_, err = RFCPublishRound(ctx, mc, cDir, "#60", PublishRoundOptions{}, config.EffectiveConfig{}, nil)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	_, err = RFCFinalize(ctx, mc, cDir, "#60", false, true, config.EffectiveConfig{})
+	_, err = RFCFinalize(ctx, mc, cDir, "#60", false, true, nil, config.EffectiveConfig{})
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
 	// Approve + publish (no bump) + finalize via explicit --yolo
 	_, _, err = RFCRecordReview(ctx, mc, cDir, "#60", RFCReviewRecord{Reviewer: "rev1", Verdict: "approve", Summary: "ok"}, []string{"rev1"}, config.EffectiveConfig{}, nil)
@@ -742,7 +761,7 @@ func TestWorkItemEdgeBranchesAndErrorPaths(t *testing.T) {
 	if err != nil || !pub60.AllApproved || pub60.VersionBumped || !pub60.Progress.ReadyToFinalize {
 		t.Fatalf("RFCPublishRound all-approved: (%+v, %v)", pub60, err)
 	}
-	fin60, err := RFCFinalize(ctx, mc, cDir, "#60", false, true, config.EffectiveConfig{})
+	fin60, err := RFCFinalize(ctx, mc, cDir, "#60", false, true, nil, config.EffectiveConfig{})
 	if err != nil || fin60.Title != "[FINAL] yolo" {
 		t.Fatalf("RFCFinalize --yolo: (%+v, %v)", fin60, err)
 	}
@@ -932,12 +951,15 @@ func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 		t.Fatal(err)
 	}
 	// V4: unpublished unanimous round blocks finalize (both --owner-confirmed and --yolo).
-	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, eff)
+	snapV4 := testutil.SnapshotDir(t, commonDir)
+	uV4, cV4 := client.updateCalls, client.commentCalls
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	_, err = RFCFinalize(ctx, client, commonDir, "#90", false, true, eff)
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", false, true, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
-	if client.updateCalls != 0 {
-		t.Fatalf("blocked finalize must do 0 updates, got %d", client.updateCalls)
+	testutil.AssertRepoUnchanged(t, commonDir, snapV4)
+	if client.updateCalls != uV4 || client.commentCalls != cV4 {
+		t.Fatalf("blocked finalize must do 0 remote writes, got updates=%d->%d comments=%d->%d", uV4, client.updateCalls, cV4, client.commentCalls)
 	}
 
 	// Inspect once complete has nil dispatch_hint and next_step=publish_round.
@@ -991,15 +1013,33 @@ func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 	if progEdit.RoundPublished || progEdit.ReadyToFinalize || progEdit.NextStep != RFCNextPublishRound {
 		t.Fatalf("substantive edit must invalidate published round: %+v", progEdit)
 	}
-	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, eff)
+	snapV6a := testutil.SnapshotDir(t, commonDir)
+	uV6a, cV6a := client.updateCalls, client.commentCalls
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snapV6a)
+	if client.updateCalls != uV6a || client.commentCalls != cV6a {
+		t.Fatalf("blocked finalize after edit mutated remote")
+	}
 	// Re-publish updated round -> finalize gate opens again.
 	pubRepub, err := RFCPublishRound(ctx, client, commonDir, "#90", PublishRoundOptions{}, eff, time.Now)
 	if err != nil || pubRepub.AlreadyPublished || !pubRepub.Progress.ReadyToFinalize || client.commentCalls != 2 {
 		t.Fatalf("re-publish after substantive edit failed: %+v comments=%d err=%v", pubRepub, client.commentCalls, err)
 	}
 
-	// V6b: changing expected reviewer list invalidates PublishedRound.
+	// V6b: explicit reviewer list change on publish/finalize rejects with 0 local/remote writes.
+	snapList := testutil.SnapshotDir(t, commonDir)
+	uList, cList := client.updateCalls, client.commentCalls
+	_, err = RFCPublishRound(ctx, client, commonDir, "#90", PublishRoundOptions{ExplicitReviewers: []string{"a/1", "c/3"}}, eff, time.Now)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, []string{"a/1", "c/3"}, eff)
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snapList)
+	if client.updateCalls != uList || client.commentCalls != cList {
+		t.Fatalf("reviewer list mismatch on publish/finalize must do 0 remote writes")
+	}
+
+	// Recording with new expected reviewer list invalidates PublishedRound and prunes removed reviewer b/2.
 	_, progListChg, err := RFCRecordReview(ctx, client, commonDir, "#90", RFCReviewRecord{Reviewer: "a/1", Verdict: "approve", Summary: "revised note"}, []string{"a/1", "c/3"}, eff, time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -1007,8 +1047,14 @@ func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 	if progListChg.RoundPublished || progListChg.NextStep != RFCNextRecordReview || len(progListChg.MissingReviewers) != 1 || progListChg.MissingReviewers[0] != "c/3" {
 		t.Fatalf("reviewer list change must invalidate published round and report missing c/3: %+v", progListChg)
 	}
-	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, eff)
+	snapV6b := testutil.SnapshotDir(t, commonDir)
+	uV6b, cV6b := client.updateCalls, client.commentCalls
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snapV6b)
+	if client.updateCalls != uV6b || client.commentCalls != cV6b {
+		t.Fatalf("blocked finalize after list change mutated remote")
+	}
 
 	// Restore original reviewers with c/3 replaced by b/2; still unpublished until re-publish.
 	_, progRestored, err := RFCRecordReview(ctx, client, commonDir, "#90", RFCReviewRecord{Reviewer: "b/2", Verdict: "approve", Summary: "ok"}, []string{"a/1", "b/2"}, eff, time.Now)
@@ -1041,8 +1087,14 @@ func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 	if progFlip.AllApproved || progFlip.RoundPublished || progFlip.NextStep != RFCNextPublishRound {
 		t.Fatalf("vote flip must invalidate publish: %+v", progFlip)
 	}
-	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, eff)
+	snapV6c := testutil.SnapshotDir(t, commonDir)
+	uV6c, cV6c := client.updateCalls, client.commentCalls
+	_, err = RFCFinalize(ctx, client, commonDir, "#90", true, false, nil, eff)
 	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, commonDir, snapV6c)
+	if client.updateCalls != uV6c || client.commentCalls != cV6c {
+		t.Fatalf("blocked finalize after vote flip mutated remote")
+	}
 	pubV4, err := RFCPublishRound(ctx, client, commonDir, "#90", PublishRoundOptions{}, eff, time.Now)
 	if err != nil || !pubV4.VersionBumped || pubV4.CurrentVersion != 4 {
 		t.Fatalf("expected bump to v4: %+v err=%v", pubV4, err)
@@ -1052,7 +1104,7 @@ func TestRFC179ProgressInvalidationDedupAndFinalize(t *testing.T) {
 	if _, err := RFCPublishRound(ctx, client, commonDir, "#90", PublishRoundOptions{}, eff, time.Now); err != nil {
 		t.Fatal(err)
 	}
-	fin, err := RFCFinalize(ctx, client, commonDir, "#90", true, false, eff)
+	fin, err := RFCFinalize(ctx, client, commonDir, "#90", true, false, nil, eff)
 	if err != nil || fin.Title != "[FINAL] repro" || fin.Status != forge.StatusBacklog {
 		t.Fatalf("final recovery failed: %+v err=%v", fin, err)
 	}
@@ -1069,10 +1121,15 @@ func TestRFC179SanitizePublicTextMatrix(t *testing.T) {
 		"hdr1 Authorization: Bearer eyJsynth.payload.sig.",
 		"hdr2 Authorization: Basic dXNlcjpwYXNz",
 		"hdr3 PRIVATE-TOKEN: synth_priv_12345 and JOB-TOKEN=synth_job_67890",
+		"md1 PRIVATE-TOKEN: `demo_PRIVATE_12345`",
+		"md2 Authorization: Bearer `demo_AUTH_012345`",
+		`json {"PRIVATE-TOKEN": "demo_JSON_12345"}`,
+		"zh Authorization: Bearer demo_BEARER_123，必须修复鉴权后再合并。",
 		"plain pass PRIVATE-TOKEN header",
 		"standalone Bearer synth_tok_987654 and Basic QWxhZGRpbjpvcGVu==",
 		"prose Basic Authentication and Bearer authentication and Basic workflow",
-		"url https://bot:synthpass@gitlab.example.com/g/r",
+		"url https://bot:synthpass@gitlab.example.com/g/r and https://example.test/home/guide and GET /api/v1/home/feed",
+		"zhpath 路径：/Users/alice/repo/a.go",
 		"key -----BEGIN RSA PRIVATE KEY-----synth-key-----END RSA PRIVATE KEY-----",
 	}, "\n")
 
@@ -1083,6 +1140,7 @@ func TestRFC179SanitizePublicTextMatrix(t *testing.T) {
 		"glpat-synth1234567890", "glrt-synth1234567890", "gldt-synth.12345678", "gloas-synth1234567890",
 		"ghp_1234567890abcdef", "github_pat_1234567890_abc", "AKIA1234567890ABCDEF",
 		"eyJsynth.payload.sig", "dXNlcjpwYXNz", "synth_priv_12345", "synth_job_67890",
+		"demo_PRIVATE_12345", "demo_AUTH_012345", "demo_JSON_12345", "demo_BEARER_123",
 		"synth_tok_987654", "QWxhZGRpbjpvcGVu==", "synthpass", "RSA PRIVATE KEY", "synth-key",
 	} {
 		if strings.Contains(out, leak) {
@@ -1095,6 +1153,8 @@ func TestRFC179SanitizePublicTextMatrix(t *testing.T) {
 		"[issue](https://github.com/no7mks/mdf/issues/179)",
 		"/api/v1/users",
 		"/api/v4/projects/1",
+		"https://example.test/home/guide",
+		"GET /api/v1/home/feed",
 		"git@github.com:org/repo.git",
 		"pass PRIVATE-TOKEN header",
 		"Basic Authentication",
@@ -1102,6 +1162,11 @@ func TestRFC179SanitizePublicTextMatrix(t *testing.T) {
 		"Basic workflow",
 		"gl <REDACTED_SECRET>.",
 		"Authorization: Bearer <REDACTED_SECRET>.",
+		"md1 PRIVATE-TOKEN: `<REDACTED_SECRET>`",
+		"md2 Authorization: Bearer `<REDACTED_SECRET>`",
+		`json {"PRIVATE-TOKEN": "<REDACTED_SECRET>"}`,
+		"zh Authorization: Bearer <REDACTED_SECRET>，必须修复鉴权后再合并。",
+		"zhpath 路径：<LOCAL_PATH>",
 		"Basic <REDACTED_SECRET>",
 		"https://<REDACTED_SECRET>@gitlab.example.com/g/r",
 	} {
