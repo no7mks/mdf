@@ -1262,18 +1262,51 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	return ids
 }
 
+func isRootRepoFile(repoRoot, norm string) bool {
+	if repoRoot == "" || norm == "" || strings.Contains(norm, "/") || norm == "." || norm == ".." {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(repoRoot, norm))
+	return err == nil && !info.IsDir()
+}
+
 func strongGoPkgID(c junitCaseStatus, goModPath string) string {
 	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
 		if full := fullGoPkgID(cand, goModPath); full != "" {
 			return full
 		}
 	}
-	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
-		if rel := relGoPkgID(cand, goModPath); rel != "" {
-			return rel
+	for _, cand := range []string{
+		relGoPkgID(c.Classname, goModPath),
+		relGoPkgID(c.SuitePackage, goModPath),
+		goFilePkgID(effectiveJUnitCaseFile(c), goModPath),
+		relGoPkgID(c.SuiteName, goModPath),
+	} {
+		if cand != "" {
+			return cand
 		}
 	}
 	return ""
+}
+
+func isConfirmedGoPkgTarget(q testTargetQualifier, goModPath string) bool {
+	if goModPath == "" {
+		return false
+	}
+	if q.IsGoDot {
+		return true
+	}
+	if q.HasColon && !q.IsFile && !q.IsGoFile {
+		return q.RawQual == goModPath || strings.HasPrefix(q.RawQual, goModPath+"/")
+	}
+	return false
+}
+
+func goPkgRelDir(pkgImport, goModPath string) string {
+	if goModPath == "" || pkgImport == "" || pkgImport == goModPath {
+		return ""
+	}
+	return strings.TrimPrefix(pkgImport, goModPath+"/")
 }
 
 func explicitGoPkgMatch(c junitCaseStatus, goModPath, pkgImport, relDir string) (matched bool, hasStrong bool) {
@@ -1291,10 +1324,32 @@ func explicitGoPkgMatch(c junitCaseStatus, goModPath, pkgImport, relDir string) 
 	return false, false
 }
 
-func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath, modName string, mods map[string]config.ModuleConfig) map[string]string {
+func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath, modName string, mods map[string]config.ModuleConfig, repoRoot ...string) map[string]string {
+	rootDir := ""
+	if len(repoRoot) > 0 {
+		rootDir = repoRoot[0]
+	}
 	out := make(map[string]string, len(targets))
 	for _, t := range targets {
 		q := matchGoPkgQualifier(t, goModPath)
+		if !q.IsFile && !q.IsGoFile && q.HasColon && !strings.Contains(q.RawQual, "/") && !isConfirmedGoPkgTarget(q, goModPath) {
+			norm := normJUnitFile(q.RawQual)
+			if norm != "" && norm != "." && norm != ".." {
+				isRootFile := isRootRepoFile(rootDir, norm)
+				if !isRootFile {
+					for _, c := range parsed.Cases {
+						if effectiveJUnitCaseFile(c) == norm {
+							isRootFile = true
+							break
+						}
+					}
+				}
+				if isRootFile {
+					q.IsFile = true
+					q.NormFile = norm
+				}
+			}
+		}
 		if (q.IsFile || q.IsGoFile) && fileOwnedByOtherModule(modName, q.NormFile, mods) {
 			out[t] = "missing"
 			continue
@@ -1391,8 +1446,13 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 				if c.Name != q.TestName {
 					continue
 				}
-				if !strings.Contains(q.RawQual, "/") && strings.Contains(q.RawQual, ".") && effectiveJUnitCaseFile(c) == q.RawQual {
-					matched = true
+				if isConfirmedGoPkgTarget(q, goModPath) {
+					relDir := goPkgRelDir(q.PkgImport, goModPath)
+					if ok, hasStrong := explicitGoPkgMatch(c, goModPath, q.PkgImport, relDir); ok {
+						matched = true
+					} else if !hasStrong && strings.TrimSpace(c.SuitePackage) == "" {
+						sawUnconfirmed = true
+					}
 					break
 				}
 				for _, id := range junitCasePkgIDs(c, goModPath) {
@@ -1405,6 +1465,19 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 					sawUnconfirmed = true
 				}
 			case q.IsGoDot:
+				if !strings.HasSuffix(t, "."+c.Name) {
+					continue
+				}
+				pkgPart := strings.TrimSuffix(t, "."+c.Name)
+				if goModPath != "" && (pkgPart == goModPath || strings.HasPrefix(pkgPart, goModPath+"/")) {
+					relDir := goPkgRelDir(pkgPart, goModPath)
+					if ok, hasStrong := explicitGoPkgMatch(c, goModPath, pkgPart, relDir); ok {
+						matched = true
+					} else if !hasStrong && strings.TrimSpace(c.SuitePackage) == "" {
+						sawUnconfirmed = true
+					}
+					break
+				}
 				for _, id := range junitCasePkgIDs(c, goModPath) {
 					if id+"."+c.Name == t {
 						matched = true

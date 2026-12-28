@@ -1793,6 +1793,17 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 		if mc.counts["getWorkItem"] != 0 {
 			t.Fatalf("already-merged bare fix must make 0 GetWorkItem calls, got %d", mc.counts["getWorkItem"])
 		}
+		// Review-3 Finding 1: Git-only already-merged (no matching PR) with deleted binding and stale tracking ref
+		// must also short-circuit to already_merged with 0 GetWorkItem calls (both no-PR truncated Forge & nil client).
+		mc.prs = nil
+		mc.counts["getWorkItem"] = 0
+		code, out, errS = runInProcCLI(reg, wt, "fix", "--once", "--yolo", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_merged"`) {
+			t.Fatalf("Git-only merged bare fix --once --yolo with truncated issue must short-circuit to already_merged: code=%d out=%s err=%s", code, out, errS)
+		}
+		if mc.counts["getWorkItem"] != 0 {
+			t.Fatalf("Git-only merged bare fix must make 0 GetWorkItem calls, got %d", mc.counts["getWorkItem"])
+		}
 		mc.truncateBlockedBy = false
 		mc.prs = nil
 

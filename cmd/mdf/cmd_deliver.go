@@ -150,13 +150,16 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	return runDeliverWithContext(ctx, args, forceOnce, deps, nil)
 }
 
-type deliverRestoreBindingFunc func(ctx context.Context, repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, slug string, wiClient forge.WorkItemClient) (restored bool, warnings []string, err error)
+type deliverRestoreHook struct {
+	ShouldDeferFetch func(repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, wiClient forge.WorkItemClient) bool
+	Run              func(ctx context.Context, repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, slug string, wiClient forge.WorkItemClient) (restored bool, warnings []string, err error)
+}
 
 func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string) error {
 	return runDeliverWithContextHook(ctx, args, forceOnce, deps, initialWarnings, nil)
 }
 
-func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string, restoreBinding deliverRestoreBindingFunc) error {
+func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string, restoreBinding *deliverRestoreHook) error {
 	parsed, err := parseDeliverArgs(args, forceOnce)
 	if err != nil {
 		return err
@@ -315,6 +318,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		var confirmedLanding *pr.LandingState
 		if !isAwaitingCommit && !unpublishedRelease && checkedLandHead != probeRes.HeadOID && !probeRes.Unborn && forge.IsValidSHA40(probeRes.HeadOID) {
 			checkedLandHead = probeRes.HeadOID
+			deferFetch := false
+			if restoreBinding != nil && restoreBinding.ShouldDeferFetch != nil {
+				deferFetch = restoreBinding.ShouldDeferFetch(repo, probeRes, getWorkItemClient())
+			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:              repo.Root,
@@ -330,7 +337,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Exec:                 execRunner,
 				GetPRClient:          getPRClient,
 				StrictRemote:         false,
-				DeferTipAdvanceFetch: restoreBinding != nil,
+				DeferTipAdvanceFetch: deferFetch,
 			})
 			if lErr != nil {
 				return lErr
@@ -364,7 +371,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		// For bare `mdf fix` on an unmerged delivery branch with missing binding, restore binding
 		// strictly AFTER the landing check so already-merged branches short-circuit without GetWorkItem or reopen.
 		if restoreBinding != nil && plan.NextStage != route.StageCloseOut {
-			fn := restoreBinding
+			fn := restoreBinding.Run
 			restoreBinding = nil
 			restored, rWarnings, rErr := fn(bg, repo, probeRes, slug, getWorkItemClient())
 			if rErr != nil {

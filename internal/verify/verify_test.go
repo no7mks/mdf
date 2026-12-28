@@ -3658,6 +3658,58 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 		}
 	})
 
+	// Review-3 Findings 2 & 3: confirmed Go FQN/dot package targets must reject bare short classname as unconfirmed;
+	// root-level files with repo or runner file evidence must match exact file/class/method.
+	t.Run("go_fqn_no_short_classname_and_root_file_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - a\n      - pkg/a\n      - test_ip.py\n    test_cmd: \"sh -c true\"\n", true)
+		writeFileRel(t, repo.Root, "test_ip.py", "def test_root(): pass\n")
+		runXML := func(xml string, req string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
+			})
+		}
+
+		for _, req := range []string{"example.org/case/a::TestDup", "example.org/case/a.TestDup"} {
+			repShort, errShort := runXML(`<testsuite name="app"><testcase classname="a" name="TestDup"/></testsuite>`, req)
+			testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+			if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "unconfirmed" {
+				t.Fatalf("%s with bare short classname must be unconfirmed, got %+v", req, repShort.UnmetRequiredTests)
+			}
+			if repOK, rErr := runXML(`<testsuite name="app"><testcase classname="example.org/case/a" name="TestDup"/></testsuite>`, req); rErr != nil || !repOK.OK {
+				t.Fatalf("%s with full classname must pass: rep=%+v err=%v", req, repOK, rErr)
+			}
+			if repOK, rErr := runXML(`<testsuite package="a" name="a"><testcase classname="a" name="TestDup"/></testsuite>`, req); rErr != nil || !repOK.OK {
+				t.Fatalf("%s with explicit package='a' must pass: rep=%+v err=%v", req, repOK, rErr)
+			}
+		}
+
+		// Root-level file class + method and root function.
+		repBadCls, errBadCls := runXML(`<testsuite name="pytest"><testcase file="test_ip.py" classname="test_ip.TestOther" name="test_v6"/></testsuite>`, "test_ip.py::TestIP::test_v6")
+		testutil.AssertErrCode(t, errBadCls, ErrVerifyFailed)
+		if len(repBadCls.UnmetRequiredTests) != 1 || repBadCls.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("root file wrong class must be missing, got %+v", repBadCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase file="test_ip.py" classname="test_ip.TestIP" name="test_v6"/></testsuite>`, "test_ip.py::TestIP::test_v6"); rErr != nil || !repOK.OK {
+			t.Fatalf("root file exact class+method must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		repBadRoot, errBadRoot := runXML(`<testsuite name="pytest"><testcase classname="other.test_ip" name="test_root"/></testsuite>`, "test_ip.py::test_root")
+		testutil.AssertErrCode(t, errBadRoot, ErrVerifyFailed)
+		if len(repBadRoot.UnmetRequiredTests) != 1 || repBadRoot.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("root file wrong func classname must be missing, got %+v", repBadRoot.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="test_ip" name="test_root"/></testsuite>`, "test_ip.py::test_root"); rErr != nil || !repOK.OK {
+			t.Fatalf("root file exact func classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
 	// Review-1 Finding 3 & Review-2 Finding 4: cross-module file-qualified test (Go JSON and JUnit literal node ID)
 	// must not let module a claim module b's file.
 	t.Run("cross_module_file_ownership_177", func(t *testing.T) {
