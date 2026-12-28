@@ -187,10 +187,20 @@ func selectCacheEntry(cache VerifyCache, isRelease, isRepo bool, modName string,
 	return ModuleCacheEntry{}, false
 }
 
-// selectCacheEntryWithFallbacks checks the primary slug cache first, then ordered fallback slugs
-// strictly for full passed entries with identical InputDigest (never masking a primary failure).
+// selectCacheEntryWithFallbacks checks the primary slug cache and all fallback slugs for the
+// exact same InputDigest. Any known failure for dig.Digest across primary or fallback slugs
+// immediately wins so a stale green entry can never mask a newer failure on the same commit.
 func selectCacheEntryWithFallbacks(primaryCache VerifyCache, fallbackCaches []VerifyCache, isRelease, isRepo bool, modName string, dig moduleDigest) (ModuleCacheEntry, bool) {
 	entry, exists := selectCacheEntry(primaryCache, isRelease, isRepo, modName, dig)
+	if exists && entry.InputDigest == dig.Digest && entry.Status != "passed" {
+		return entry, true
+	}
+	for _, fc := range fallbackCaches {
+		fe, ok := selectCacheEntry(fc, isRelease, isRepo, modName, dig)
+		if ok && fe.InputDigest == dig.Digest && fe.Status != "passed" {
+			return fe, true
+		}
+	}
 	if exists && entry.InputDigest == dig.Digest {
 		return entry, true
 	}

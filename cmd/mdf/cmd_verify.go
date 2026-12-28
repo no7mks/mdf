@@ -22,7 +22,7 @@ func init() {
 		Name:    "verify",
 		Group:   "core",
 		Summary: "按模块依赖与输入指纹执行增量验证、发版验收、缓存复核或失败用例精准复跑",
-		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--release] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
+		Usage:   "mdf verify [--plan] [--against <ref>] [--full] [--release [--if-declared]] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]",
 		Run:     runVerify,
 	})
 }
@@ -32,6 +32,7 @@ type verifyCLIArgs struct {
 	against        string
 	full           bool
 	release        bool
+	ifDeclared     bool
 	confirmManual  bool
 	noCache        bool
 	modules        []string
@@ -75,6 +76,8 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 			out.full = true
 		case arg == "--release":
 			out.release = true
+		case arg == "--if-declared":
+			out.ifDeclared = true
 		case arg == "--confirm-manual":
 			out.confirmManual = true
 		case arg == "--no-cache":
@@ -237,6 +240,9 @@ func parseVerifyArgs(args []string) (verifyCLIArgs, error) {
 	if seenJUnit && !out.rerunFailed {
 		return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --junit requires --rerun-failed")
 	}
+	if out.ifDeclared && !out.release {
+		return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --if-declared requires --release")
+	}
 	if out.confirmManual {
 		if !out.release {
 			return verifyCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --confirm-manual requires --release")
@@ -312,6 +318,7 @@ func runVerify(ctx *Context, args []string) error {
 		PlanOnly:        cliArgs.plan,
 		Full:            cliArgs.full,
 		Release:         cliArgs.release,
+		IfDeclared:      cliArgs.ifDeclared,
 		ConfirmManual:   cliArgs.confirmManual,
 		NoCache:         cliArgs.noCache,
 		Modules:         cliArgs.modules,

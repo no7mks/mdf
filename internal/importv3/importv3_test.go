@@ -654,6 +654,14 @@ func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
 	if !res1.Applied || res1.Noop || !res1.CheckFullReady {
 		t.Fatalf("unexpected P-2 apply run 1 result: %+v", res1)
 	}
+	appliedCfg, cfgErr := config.LoadRepoConfig(repo)
+	if cfgErr != nil {
+		t.Fatalf("LoadRepoConfig after apply failed: %v", cfgErr)
+	}
+	coreMod := appliedCfg.Modules["core"]
+	if coreMod.CoverageTargets["branches"] != 75 || coreMod.Release == nil || coreMod.Release.TestCmd == "" {
+		t.Fatalf("expected generated config to preserve core release.test_cmd and branches=75, got %+v", coreMod)
+	}
 	// Active items = prp-0003, prp-0004, prp-0005 (reused!), bug-0002, bug-0003, jot-A1B2 -> 5 created, 1 reused!
 	if res1.WorkItems.Created != 5 || res1.WorkItems.Reused != 1 {
 		t.Fatalf("run 1 workitems = %+v, want created=5 reused=1", res1.WorkItems)

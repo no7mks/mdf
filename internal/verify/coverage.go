@@ -48,13 +48,15 @@ func mergeCoverageTargets(a, b map[string]float64) map[string]float64 {
 	}
 	out := make(map[string]float64, len(a)+len(b))
 	for k, v := range a {
-		if v > 0 {
+		if v >= 0 {
 			out[k] = v
 		}
 	}
 	for k, v := range b {
-		if v > out[k] {
-			out[k] = v
+		if prev, exists := out[k]; !exists || v > prev {
+			if v >= 0 {
+				out[k] = v
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -83,7 +85,7 @@ func metricMeetsTarget(metric string, counts map[string]CoverageCount, metrics m
 func sortedTargetMetrics(targets map[string]float64) []string {
 	keys := make([]string, 0, len(targets))
 	for k, v := range targets {
-		if v > 0 {
+		if v >= 0 {
 			keys = append(keys, k)
 		}
 	}
@@ -94,12 +96,12 @@ func sortedTargetMetrics(targets map[string]float64) []string {
 func coverageFixHint(metric, format, status string) string {
 	switch status {
 	case "missing_cmd":
-		return "configure coverage_cmd in .mdf/config.yaml, or have test_cmd write LCOV/Cobertura/coverage.json to $MDF_COVERAGE_OUT (or enforce via required CI with publish --require-checks)"
+		return "configure coverage_cmd in .mdf/config.yaml, or have test_cmd write LCOV/Cobertura/coverage.json to $MDF_COVERAGE_OUT"
 	case "missing_output":
 		return "ensure coverage_cmd (or test_cmd referencing $MDF_COVERAGE_OUT) writes a valid coverage.json, LCOV, Cobertura XML, or Go coverprofile to $MDF_COVERAGE_OUT"
 	case "missing_metric":
 		if (metric == "lines" || metric == "branches" || metric == "functions") && (format == "go_coverprofile" || format == "go_cover_output") {
-			return fmt.Sprintf("Go statements coverage cannot substitute for %s; emit %s via LCOV, Cobertura XML, or coverage.json to $MDF_COVERAGE_OUT (or enforce via required CI)", metric, metric)
+			return fmt.Sprintf("Go statements coverage cannot substitute for %s; emit %s via LCOV, Cobertura XML, or coverage.json to $MDF_COVERAGE_OUT", metric, metric)
 		}
 		return fmt.Sprintf("coverage output format %q lacks metric %q; emit %q via LCOV, Cobertura XML, or coverage.json to $MDF_COVERAGE_OUT", format, metric, metric)
 	default:

@@ -980,7 +980,11 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 	if idx := strings.Index(orig, "no runnable verify commands"); idx >= 0 {
 		msg += "; " + orig[idx:]
 	}
-	msg += "; run 'mdf verify' for details"
+	if rep.ReleaseMode {
+		msg += "; run 'mdf verify --release' for details"
+	} else {
+		msg += "; run 'mdf verify' for details"
+	}
 	return errcode.New(verify.ErrVerifyFailed, msg)
 }
 

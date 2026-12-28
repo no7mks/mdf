@@ -206,8 +206,22 @@ jobs:
             fi
           fi
           if [ "$IS_RELEASE_CANDIDATE" -eq 1 ]; then
-            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --full
-            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --release
+            if [ -n "$BASE_SHA" ]; then
+              VERIFY_RC=0
+              VERIFY_OUT="$(MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --release --if-declared --against "$BASE_SHA")" || VERIFY_RC=$?
+              if [ -n "$VERIFY_OUT" ]; then
+                printf '%s\n' "$VERIFY_OUT"
+              fi
+              [ "$VERIFY_RC" -eq 0 ] || exit "$VERIFY_RC"
+              if printf '%s\n' "$VERIFY_OUT" | grep -Eq '"release_mode"[[:space:]]*:[[:space:]]*true'; then
+                MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --full
+              else
+                MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --against "$BASE_SHA"
+              fi
+            else
+              MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --full
+              MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --release --if-declared
+            fi
           elif [ -n "$BASE_SHA" ]; then
             MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --against "$BASE_SHA"
             MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --against "$BASE_SHA"

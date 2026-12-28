@@ -37,6 +37,7 @@ type Options struct {
 	PlanOnly             bool
 	Full                 bool
 	Release              bool
+	IfDeclared           bool
 	ConfirmManual        bool
 	NoCache              bool
 	Modules              []string
@@ -159,7 +160,6 @@ type resolvedContext struct {
 	candidate       Candidate
 	releaseMode     bool
 	candCfg         config.RepoConfig
-	rawCandCfg      config.RepoConfig
 	manualItems     []string
 	repoExtraInputs []string
 	candTree        gitprobe.TreeView
@@ -185,6 +185,11 @@ func Plan(opts Options) (Report, error) {
 func CheckCache(opts Options) (CacheCheckResult, error) {
 	if opts.Candidate == "" {
 		opts.Candidate = CandidateHead
+	}
+	if opts.Release && opts.IfDeclared {
+		if cfg := peekCandidateConfig(opts); !hasDeclaredReleaseConfig(cfg) {
+			opts.Release = false
+		}
 	}
 	if opts.Release && len(opts.Modules) == 0 {
 		opts.Full = true
@@ -551,6 +556,11 @@ func Run(ctx context.Context, opts Options) (Report, error) {
 	if opts.ConfirmManual && opts.Candidate == "" {
 		opts.Candidate = CandidateHead
 	}
+	if opts.Release && opts.IfDeclared {
+		if cfg := peekCandidateConfig(opts); !hasDeclaredReleaseConfig(cfg) {
+			opts.Release = false
+		}
+	}
 	if opts.Release && len(opts.Modules) == 0 {
 		opts.Full = true
 	}
@@ -684,6 +694,47 @@ func loadFallbackCaches(commonDir, primarySlug string, fallbackSlugs []string) (
 	return out, nil
 }
 
+func hasDeclaredReleaseConfig(cfg config.RepoConfig) bool {
+	if cfg.Verification.Release != nil && !cfg.Verification.Release.IsEmpty() {
+		return true
+	}
+	for _, m := range cfg.Modules {
+		if m.Release != nil && !m.Release.IsEmpty() {
+			return true
+		}
+	}
+	return false
+}
+
+func peekCandidateConfig(opts Options) config.RepoConfig {
+	cand := opts.Candidate
+	if cand == "" {
+		cand = CandidateWorktree
+	}
+	if cand == CandidateHead {
+		if hc, err := resolveHeadConfigStrict(opts.Probe, opts.EffectiveConfig.Repo); err == nil {
+			return hc
+		}
+	}
+	return opts.EffectiveConfig.Repo
+}
+
+func repoHasReleaseTestOverride(rv config.RepoVerification) bool {
+	return rv.Release != nil && strings.TrimSpace(rv.Release.TestCmd) != ""
+}
+
+func repoHasReleaseCovOverride(rv config.RepoVerification) bool {
+	return rv.Release != nil && strings.TrimSpace(rv.Release.CoverageCmd) != ""
+}
+
+func modHasOwnReleaseTest(m config.ModuleConfig) bool {
+	return m.Release != nil && strings.TrimSpace(m.Release.TestCmd) != ""
+}
+
+func modReleaseOverridesRepoTest(m config.ModuleConfig, rv config.RepoVerification) bool {
+	return strings.TrimSpace(rv.TestCmd) != "" && !repoHasReleaseTestOverride(rv) && modHasOwnReleaseTest(m)
+}
+
 func effectiveRepoConfig(cfg config.RepoConfig, releaseMode bool) config.RepoConfig {
 	if !releaseMode {
 		return cfg
@@ -691,53 +742,91 @@ func effectiveRepoConfig(cfg config.RepoConfig, releaseMode bool) config.RepoCon
 	out := cfg
 	rv := cfg.Verification
 	rv.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, nil)
+	rvHasRelTest := repoHasReleaseTestOverride(rv)
+	rvHasRelCovCmd := repoHasReleaseCovOverride(rv)
+	rvHasRelCovTargets := rv.Release != nil && (len(rv.Release.CoverageTargets) > 0 || rv.Release.CoverageMin > 0)
 	if rv.Release != nil {
 		rr := rv.Release
-		if strings.TrimSpace(rr.TestCmd) != "" {
+		if rvHasRelTest {
 			rv.TestCmd = rr.TestCmd
 		}
-		if strings.TrimSpace(rr.CoverageCmd) != "" {
+		if rvHasRelCovCmd {
 			rv.CoverageCmd = rr.CoverageCmd
 		}
-		if rr.CoverageMin > rv.CoverageMin {
+		if rvHasRelCovTargets {
+			// Independent suite override: replace daily thresholds instead of taking max/union.
+			rv.CoverageTargets = mergeCoverageTargets(rr.CoverageTargets, nil)
 			rv.CoverageMin = rr.CoverageMin
 		}
-		rv.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, rr.CoverageTargets)
 		if rr.ExternalState {
 			rv.ExternalState = true
 		}
 	}
+
+	mods := make(map[string]config.ModuleConfig, len(cfg.Modules))
+	allModsHaveOwnRelTest := len(cfg.Modules) > 0
+	for name, m := range cfg.Modules {
+		mc := m
+		mc.CoverageTargets = mergeCoverageTargets(m.CoverageTargets, nil)
+		if !modHasOwnReleaseTest(m) {
+			allModsHaveOwnRelTest = false
+		}
+		if m.Release != nil {
+			mr := m.Release
+			if strings.TrimSpace(mr.TestCmd) != "" {
+				mc.TestCmd = mr.TestCmd
+			}
+			if strings.TrimSpace(mr.CoverageCmd) != "" {
+				mc.CoverageCmd = mr.CoverageCmd
+			}
+			if len(mr.CoverageTargets) > 0 || mr.CoverageMin > 0 {
+				// Independent suite override: replace daily thresholds instead of taking max/union.
+				mc.CoverageTargets = mergeCoverageTargets(mr.CoverageTargets, nil)
+				mc.CoverageMin = mr.CoverageMin
+			}
+			if len(mr.ExtraInputs) > 0 {
+				combined := append(append([]string(nil), mc.ExtraInputs...), mr.ExtraInputs...)
+				mc.ExtraInputs = sortedUniqueStrings(combined)
+			}
+			if mr.ExternalState {
+				mc.ExternalState = true
+			}
+			if mr.Parallel {
+				mc.Parallel = true
+			}
+		}
+		mods[name] = mc
+	}
+
+	// Daily repo-level smoke test_cmd must never shadow module release commands.
+	// When every module defines its own release test_cmd (and repo has no release test_cmd),
+	// clear daily rv.TestCmd so smoke does not run redundantly.
+	if !rvHasRelTest && allModsHaveOwnRelTest {
+		rv.TestCmd = ""
+	}
+	// When top-level release declares coverage targets/min without repo-level commands,
+	// propagate them to modules that do not define their own release coverage thresholds
+	// so declared release thresholds are never silently ignored.
+	if !rv.HasCommands() && (len(rv.CoverageTargets) > 0 || rv.CoverageMin > 0) {
+		for name, mc := range mods {
+			mHasRelCov := mc.Release != nil && (len(mc.Release.CoverageTargets) > 0 || mc.Release.CoverageMin > 0)
+			if !mHasRelCov {
+				if rvHasRelCovTargets {
+					mc.CoverageTargets = mergeCoverageTargets(rv.CoverageTargets, nil)
+					mc.CoverageMin = rv.CoverageMin
+				} else {
+					mc.CoverageTargets = mergeCoverageTargets(mc.CoverageTargets, rv.CoverageTargets)
+					if rv.CoverageMin > mc.CoverageMin {
+						mc.CoverageMin = rv.CoverageMin
+					}
+				}
+				mods[name] = mc
+			}
+		}
+	}
+
 	out.Verification = rv
 	if len(cfg.Modules) > 0 {
-		mods := make(map[string]config.ModuleConfig, len(cfg.Modules))
-		for name, m := range cfg.Modules {
-			mc := m
-			mc.CoverageTargets = mergeCoverageTargets(m.CoverageTargets, nil)
-			if m.Release != nil {
-				mr := m.Release
-				if strings.TrimSpace(mr.TestCmd) != "" {
-					mc.TestCmd = mr.TestCmd
-				}
-				if strings.TrimSpace(mr.CoverageCmd) != "" {
-					mc.CoverageCmd = mr.CoverageCmd
-				}
-				if mr.CoverageMin > mc.CoverageMin {
-					mc.CoverageMin = mr.CoverageMin
-				}
-				mc.CoverageTargets = mergeCoverageTargets(mc.CoverageTargets, mr.CoverageTargets)
-				if len(mr.ExtraInputs) > 0 {
-					combined := append(append([]string(nil), mc.ExtraInputs...), mr.ExtraInputs...)
-					mc.ExtraInputs = sortedUniqueStrings(combined)
-				}
-				if mr.ExternalState {
-					mc.ExternalState = true
-				}
-				if mr.Parallel {
-					mc.Parallel = true
-				}
-			}
-			mods[name] = mc
-		}
 		out.Modules = mods
 	}
 	return out
@@ -762,7 +851,7 @@ func effectiveRepoCoverageTargets(rv config.RepoVerification, mods map[string]co
 }
 
 func moduleEffectiveCoverageTargets(m config.ModuleConfig, rv config.RepoVerification) map[string]float64 {
-	if repoHasCoverageSource(rv) {
+	if repoHasCoverageSource(rv) && !(modReleaseOverridesRepoTest(m, rv) && !repoHasReleaseCovOverride(rv)) {
 		return nil
 	}
 	return mergeCoverageTargets(m.CoverageTargets, nil)
@@ -887,7 +976,6 @@ func resolveContext(opts Options) (resolvedContext, error) {
 		candidate:       cand,
 		releaseMode:     opts.Release,
 		candCfg:         candCfg,
-		rawCandCfg:      rawCandCfg,
 		manualItems:     manualItems,
 		repoExtraInputs: repoExtraInputs,
 		candTree:        candTree,
@@ -956,10 +1044,10 @@ func moduleEffectiveCommands(m config.ModuleConfig, rv config.RepoVerification) 
 	if strings.TrimSpace(rv.BuildCmd) == "" {
 		build = m.BuildCmd
 	}
-	if strings.TrimSpace(rv.TestCmd) == "" {
+	if strings.TrimSpace(rv.TestCmd) == "" || modReleaseOverridesRepoTest(m, rv) {
 		test = m.TestCmd
 	}
-	if strings.TrimSpace(rv.CoverageCmd) == "" {
+	if strings.TrimSpace(rv.CoverageCmd) == "" || (modReleaseOverridesRepoTest(m, rv) && !repoHasReleaseCovOverride(rv)) {
 		cov = m.CoverageCmd
 	}
 	return lint, build, test, cov
@@ -1081,22 +1169,6 @@ func stepEnvForPhase(phase, junitOut, covOut string, testWritesCov ...bool) []st
 		return []string{"MDF_COVERAGE_OUT=" + covOut, "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}
 	default:
 		return []string{"MDF_COVERAGE_OUT", "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}
-	}
-}
-
-func evaluateCoverageGate(hasCovCmd, hasCov bool, pct, effMin float64) (failedStep, reason string) {
-	if effMin <= 0 {
-		return "", ""
-	}
-	switch {
-	case !hasCovCmd:
-		return "coverage", "coverage_cmd_missing"
-	case !hasCov:
-		return "coverage", "coverage_missing"
-	case pct < effMin:
-		return "coverage", "coverage_below_threshold"
-	default:
-		return "", ""
 	}
 }
 
@@ -1338,7 +1410,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		Warnings:           append([]string(nil), rc.warnings...),
 	}
 	if rc.releaseMode && len(rc.manualItems) > 0 {
-		confirmed, manDig, mErr := CheckReleaseManual(opts.Repo.CommonDir, rc.slug, opts.Probe.HeadOID, rc.manualItems, opts.Probe.H)
+		confirmed, manDig, mErr := CheckReleaseManual(opts.Repo.CommonDir, rc.slug, opts.Probe.HeadOID, rc.manualItems, rc.candTree)
 		if mErr != nil {
 			return Report{}, mErr
 		}
@@ -1791,6 +1863,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			return
 		}
 		if oc.report.Status != "failed" {
+			oc.report.UnmetCoverage = nil
 			covRes := coverageResult{
 				HasCoverage: oc.report.HasCoverage,
 				Pct:         oc.report.CoveragePct,
@@ -1952,62 +2025,67 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 
 		for _, ph := range phases {
-			if strings.TrimSpace(ph.repoCmd) != "" {
-				if !repoPending {
-					continue
-				}
+			runRepoStep := strings.TrimSpace(ph.repoCmd) != ""
+			if runRepoStep && repoPending {
 				if repoFailed {
 					repoOutcome.report.Steps = append(repoOutcome.report.Steps, StepResult{Name: ph.name, Command: ph.repoCmd, Status: "not_run"})
-					continue
-				}
-				if (failFast && phaseFailed) || ctx.Err() != nil {
+				} else if (failFast && phaseFailed) || ctx.Err() != nil {
 					repoCancel = true
-					continue
-				}
-				repoTestWritesCov := ph.name == "test" && strings.TrimSpace(rv.CoverageCmd) == "" && cmdReferencesCoverageOut(ph.repoCmd)
-				st := stepDef{name: ph.name, cmd: ph.repoCmd, env: stepEnvForPhase(ph.name, repoTmp.junit, repoTmp.cov, repoTestWritesCov), testWritesCov: repoTestWritesCov}
-				var rReq map[string][]string
-				if ph.name == "test" {
-					rReq = repoReqByMod
-				}
-				repoOutcome.dispatched++
-				repoOutcome.report.Dispatched = true
-				srOut := runSingleStep(ctx, st, repoTmp.junit, repoTmp.cov, nil, rReq)
-				if srOut.cancelled {
-					repoCancel = true
-					continue
-				}
-				if len(srOut.recordedTests) > 0 {
-					repoOutcome.recordedTests = srOut.recordedTests
-				}
-				repoOutcome.report.Steps = append(repoOutcome.report.Steps, srOut.sr)
-				if srOut.failed {
-					repoOutcome.report.Status = "failed"
-					repoOutcome.report.FailedStep = ph.name
-					repoOutcome.report.Reason = srOut.reason
-					repoFailed = true
-					phaseFailed = true
+				} else {
+					repoTestWritesCov := ph.name == "test" && strings.TrimSpace(rv.CoverageCmd) == "" && cmdReferencesCoverageOut(ph.repoCmd)
+					st := stepDef{name: ph.name, cmd: ph.repoCmd, env: stepEnvForPhase(ph.name, repoTmp.junit, repoTmp.cov, repoTestWritesCov), testWritesCov: repoTestWritesCov}
+					var rReq map[string][]string
 					if ph.name == "test" {
-						repoOutcome.failedTests = srOut.failedTests
-						repoOutcome.suiteError = srOut.suiteErr
-						repoOutcome.report.FailedTestCount = len(srOut.failedTests)
+						rReq = repoReqByMod
 					}
-					continue
+					repoOutcome.dispatched++
+					repoOutcome.report.Dispatched = true
+					srOut := runSingleStep(ctx, st, repoTmp.junit, repoTmp.cov, nil, rReq)
+					if srOut.cancelled {
+						repoCancel = true
+					} else {
+						if len(srOut.recordedTests) > 0 {
+							repoOutcome.recordedTests = srOut.recordedTests
+						}
+						repoOutcome.report.Steps = append(repoOutcome.report.Steps, srOut.sr)
+						if srOut.failed {
+							repoOutcome.report.Status = "failed"
+							repoOutcome.report.FailedStep = ph.name
+							repoOutcome.report.Reason = srOut.reason
+							repoFailed = true
+							phaseFailed = true
+							if ph.name == "test" {
+								repoOutcome.failedTests = srOut.failedTests
+								repoOutcome.suiteError = srOut.suiteErr
+								repoOutcome.report.FailedTestCount = len(srOut.failedTests)
+							}
+						} else if ph.name == "coverage" || repoTestWritesCov {
+							repoOutcome.report.HasCoverage = srOut.covRes.HasCoverage
+							repoOutcome.report.CoveragePct = srOut.covRes.Pct
+							repoOutcome.report.CoverageFormat = srOut.covRes.Format
+							repoOutcome.report.CoverageMetrics = srOut.covRes.Metrics
+							repoOutcome.report.CoverageCounts = srOut.covRes.Counts
+						}
+					}
 				}
-				if ph.name == "coverage" || repoTestWritesCov {
-					repoOutcome.report.HasCoverage = srOut.covRes.HasCoverage
-					repoOutcome.report.CoveragePct = srOut.covRes.Pct
-					repoOutcome.report.CoverageFormat = srOut.covRes.Format
-					repoOutcome.report.CoverageMetrics = srOut.covRes.Metrics
-					repoOutcome.report.CoverageCounts = srOut.covRes.Counts
-				}
-				continue
 			}
 
-			// Non-overridden module step for this phase.
+			// Non-overridden module step for this phase (including module release.command not shadowed by daily repo smoke).
+			if runRepoStep && ph.name != "test" && ph.name != "coverage" {
+				continue
+			}
 			var phaseMods []string
 			for _, name := range pending {
-				cmd := ph.modCmd(rc.candCfg.Modules[name])
+				mod := rc.candCfg.Modules[name]
+				if runRepoStep {
+					if ph.name == "test" && !modReleaseOverridesRepoTest(mod, rv) {
+						continue
+					}
+					if ph.name == "coverage" && !(modReleaseOverridesRepoTest(mod, rv) && !repoHasReleaseCovOverride(rv)) {
+						continue
+					}
+				}
+				cmd := ph.modCmd(mod)
 				if strings.TrimSpace(cmd) == "" {
 					continue
 				}
@@ -2121,11 +2199,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		postTree     gitprobe.TreeView
 		postProbeErr error
 	)
-	needPostProbe := repoPending && repoOutcome != nil && repoOutcome.report.Status == "passed" && !repoDig.SubmoduleDirty && !narrow
+	isCacheableMeasured := func(r ModuleReport) bool {
+		return r.Status == "passed" || (r.Status == "failed" && r.Reason == "coverage_below_threshold" && r.HasCoverage)
+	}
+	needPostProbe := repoPending && repoOutcome != nil && isCacheableMeasured(repoOutcome.report) && !repoDig.SubmoduleDirty && !narrow
 	if !needPostProbe {
 		for _, name := range pending {
 			out := outcomes[name]
-			if out.report.Status == "passed" && !digests[name].SubmoduleDirty {
+			if isCacheableMeasured(out.report) && !digests[name].SubmoduleDirty {
 				needPostProbe = true
 				break
 			}
@@ -2151,9 +2232,10 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	anyFailed := false
 	needStoreUpdate := false
 	type cacheDecision struct {
-		write   bool
-		clearOk bool
-		entry   ModuleCacheEntry
+		write      bool
+		clearOk    bool
+		covOnlyLow bool
+		entry      ModuleCacheEntry
 	}
 	decideCache := func(oc execOutcome, dig moduleDigest, prev ModuleCacheEntry, hasPrev, denyNarrow bool, postDigFn func() moduleDigest) (cacheDecision, ModuleReport) {
 		rep.DispatchedCommands += oc.dispatched
@@ -2162,8 +2244,13 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		case "failed":
 			anyFailed = true
 			needStoreUpdate = true
+			// Keep Status="failed" in the current tier's slot (preserving #171 coverage_below_threshold
+			// cache contract), while flagging pure measured coverage_below_threshold so syncOther*
+			// can refresh the other tier's measurement without masking a command/report failure.
+			covOnlyLow := mr.Reason == "coverage_below_threshold" && mr.HasCoverage && !denyNarrow && !dig.SubmoduleDirty && oc.snapErr == nil && postProbeErr == nil && postPart != nil && equalDiskSnap(oc.preSnap, oc.postSnap) && postDigFn().Digest == dig.Digest
 			return cacheDecision{
-				write: true,
+				write:      true,
+				covOnlyLow: covOnlyLow,
 				entry: ModuleCacheEntry{
 					Status:          "failed",
 					Selection:       "*",
@@ -2370,6 +2457,39 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 	if needStoreUpdate && rc.slug != "" {
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
+			syncOtherEntry := func(d cacheDecision) ModuleCacheEntry {
+				if d.covOnlyLow {
+					cp := d.entry
+					cp.Status = "passed"
+					cp.FailedStep = ""
+					cp.FailedTests = nil
+					cp.SuiteError = false
+					return cp
+				}
+				return d.entry
+			}
+			syncOtherRepo := func(other **ModuleCacheEntry, d cacheDecision, dig string) {
+				if d.write {
+					if (*other != nil && (*other).InputDigest == dig) || (d.covOnlyLow && (*other == nil || (*other).InputDigest != dig)) {
+						cp := syncOtherEntry(d)
+						*other = &cp
+					}
+				} else if d.clearOk && *other != nil && (*other).InputDigest == dig && (*other).Status == "passed" {
+					*other = nil
+				}
+			}
+			syncOtherMod := func(other map[string]ModuleCacheEntry, name string, d cacheDecision, dig string) {
+				if d.write {
+					prev, ok := other[name]
+					if (ok && prev.InputDigest == dig) || (d.covOnlyLow && (!ok || prev.InputDigest != dig)) {
+						other[name] = syncOtherEntry(d)
+					}
+				} else if d.clearOk {
+					if prev, ok := other[name]; ok && prev.InputDigest == dig && prev.Status == "passed" {
+						delete(other, name)
+					}
+				}
+			}
 			if rc.releaseMode {
 				if repoDecision.write {
 					cp := repoDecision.entry
@@ -2377,6 +2497,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				} else if repoDecision.clearOk && c.ReleaseRepo != nil && c.ReleaseRepo.Status == "passed" {
 					c.ReleaseRepo = nil
 				}
+				syncOtherRepo(&c.Repo, repoDecision, repoDig.Digest)
 				for name, d := range decisions {
 					if d.write {
 						c.ReleaseModules[name] = d.entry
@@ -2385,6 +2506,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 							delete(c.ReleaseModules, name)
 						}
 					}
+					syncOtherMod(c.Modules, name, d, digests[name].Digest)
 				}
 				return
 			}
@@ -2394,6 +2516,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			} else if repoDecision.clearOk && c.Repo != nil && c.Repo.Status == "passed" {
 				c.Repo = nil
 			}
+			syncOtherRepo(&c.ReleaseRepo, repoDecision, repoDig.Digest)
 			for name, d := range decisions {
 				if d.write {
 					c.Modules[name] = d.entry
@@ -2402,6 +2525,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 						delete(c.Modules, name)
 					}
 				}
+				syncOtherMod(c.ReleaseModules, name, d, digests[name].Digest)
 			}
 		}); err != nil {
 			return Report{}, err
@@ -2995,17 +3119,18 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 }
 
 // isFullTreeEmpty reports whether a --full/--release verification candidate contains zero modules,
-// zero repo-level verification/release commands or manual items, and consists exclusively of
+// zero runnable verification/release commands or coverage thresholds, and consists exclusively of
 // .mdf/config.yaml and hard-isolated paths outside configured contracts.
+// Manual-only release checklists do NOT make automatic verification non-empty.
 func isFullTreeEmpty(candTree gitprobe.TreeView, candCfg config.RepoConfig, releaseMode bool) bool {
 	if len(candCfg.Modules) > 0 {
 		return false
 	}
-	if candCfg.Verification.HasCommands() {
+	if candCfg.Verification.HasCommands() || candCfg.Verification.CoverageMin > 0 || len(candCfg.Verification.CoverageTargets) > 0 {
 		return false
 	}
 	if releaseMode && candCfg.Verification.Release != nil &&
-		(candCfg.Verification.Release.HasCommands() || len(candCfg.Verification.Release.Manual) > 0) {
+		(candCfg.Verification.Release.HasCommands() || candCfg.Verification.Release.CoverageMin > 0 || len(candCfg.Verification.Release.CoverageTargets) > 0) {
 		return false
 	}
 	nonIsolated := false

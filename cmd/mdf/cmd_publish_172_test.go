@@ -167,8 +167,28 @@ modules:
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
 	testutil.AssertRepoUnchanged(t, relWT, snapPub)
 	code, out, errS = runInProc(relWT, "verify", "--release")
-	if code == 0 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) || !strings.Contains(out, "coverage_below_threshold") {
-		t.Fatalf("expected verify --release fail on 85%% < 90%%: code=%d out=%s err=%s", code, out, errS)
+	if code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
+		t.Fatalf("expected verify --release exit 1 ERR_VERIFY_FAILED on 85%% < 90%%: code=%d out=%s err=%s", code, out, errS)
+	}
+	var failEnv struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ReleaseMode bool                  `json:"release_mode"`
+			Modules     []verify.ModuleReport `json:"modules"`
+		} `json:"data"`
+	}
+	if jErr := json.Unmarshal([]byte(out), &failEnv); jErr != nil || failEnv.OK || !failEnv.Data.ReleaseMode ||
+		len(failEnv.Data.Modules) != 1 || failEnv.Data.Modules[0].Reason != "coverage_below_threshold" ||
+		len(failEnv.Data.Modules[0].UnmetCoverage) != 1 || failEnv.Data.Modules[0].UnmetCoverage[0].Actual != 85 ||
+		failEnv.Data.Modules[0].UnmetCoverage[0].Target != 90 {
+		t.Fatalf("unexpected structured verify --release failure JSON: err=%v out=%s", jErr, out)
+	}
+	// Same-R recovery: raise coverage to 92% on the EXACT SAME commit R1 -> verify --release passes & clears unmet_coverage!
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "92\n")
+	if code, out, errS := runInProc(relWT, "verify", "--release"); code != 0 || errS != "" {
+		t.Fatalf("same-R recovery verify --release failed: %d %s %s", code, out, errS)
+	} else if strings.Contains(out, `"unmet_coverage"`) {
+		t.Fatalf("expected passed verify --release to clear stale unmet_coverage: %s", out)
 	}
 
 	// 3) Improve to 92% on new candidate R2: daily verify runs 1, verify --release reuses cache (still 1!).
@@ -199,6 +219,7 @@ modules:
 	snapMan := testutil.SnapshotDir(t, relWT)
 	code, out, errS = runInProc(relWT, "publish", "--dry-run")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, relWT, snapMan)
 	code, out, errS = runInProc(relWT, "publish", "--sudo", "bypass", "--dry-run")
 	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, relWT, snapMan)
@@ -284,14 +305,14 @@ func TestCIHeadlessIssue172ReleaseCandidateVsArchiveMergeBack(t *testing.T) {
 		}
 	}
 
-	// 1) Pre-publish release/v1.1.0 with archive-only diff -> verify --release (NEVER --confirm-manual!).
+	// 1) Pre-publish release/v1.1.0 with archive-only diff -> verify --release --if-declared (NEVER --confirm-manual!).
 	runGitDel(t, repo, "checkout", "-b", "release/v1.1.0")
 	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n")
 	runGitDel(t, repo, "add", ".")
 	runGitDel(t, repo, "commit", "-m", "chore: archive")
 	runCase("pre-publish release PR",
 		[]string{"EVENT_NAME=pull_request", "HEAD_REF=release/v1.1.0", "REF_NAME=refs/pull/1/merge", "PR_BASE_SHA=" + baseSHA},
-		"verify --release", "--confirm-manual")
+		"verify --release --if-declared", "--confirm-manual")
 
 	// 2) After annotated tag v1.1.0 is created on R and R_sync descends from R -> incremental path (NOT verify --release)!
 	runGitDel(t, repo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0")

@@ -286,15 +286,13 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	// Already published on exact commit R -> fall through to release.Publish for idempotent already_published check!
 	alreadyLockedAtHead := plan.Release != nil && plan.Release.PublishedCommit != "" && plan.Release.PublishedCommit == probeRes.HeadOID
 	if !alreadyLockedAtHead && plan.BlockReason == "release_manual_unconfirmed" {
-		items := ""
-		followup := "mdf verify --release --confirm-manual"
+		var items []string
+		followup := ""
 		if plan.Release != nil {
-			items = strings.Join(plan.Release.ManualItems, ", ")
-			if plan.Release.ManualFollowupCommand != "" {
-				followup = plan.Release.ManualFollowupCommand
-			}
+			items = plan.Release.ManualItems
+			followup = plan.Release.ManualFollowupCommand
 		}
-		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate %s has unconfirmed manual items (%s); review them and run '%s' before publishing", probeRes.HeadOID, items, followup))
+		return releaseManualBlockError("release candidate "+probeRes.HeadOID, items, followup)
 	}
 	if !alreadyLockedAtHead && plan.NextStage != route.StagePublish {
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate %s blocked at stage %q (%s) before publish", probeRes.HeadOID, plan.NextStage, plan.BlockReason))
@@ -517,16 +515,13 @@ func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) has unverified modules for release verify (%s); run 'mdf verify --release' on %s before publishing", supportBranch, mOID, strings.Join(cc.MissingModules, ", "), supportBranch))
 	}
 
-	// 3) Check candidate-bound manual release items on exact M.
-	if mCfg.Verification.Release != nil && len(mCfg.Verification.Release.Manual) > 0 {
-		allSlugs := append([]string{deriveDeliverySlug(supportBranch)}, fallbackSlugs...)
-		confirmed, _, mErr := verify.CheckReleaseManualInSlugs(repo.CommonDir, allSlugs, mOID, mCfg.Verification.Release.Manual, mTree)
-		if mErr != nil {
-			return errcode.Wrap(errcode.ErrDeliveryBlocked, fmt.Sprintf("release manual check failed for %s (%s)", supportBranch, mOID), mErr)
+	// 3) Reuse candidate-bound manual release confirmation from CheckCache (zero duplicate disk reads).
+	if cc.ReleaseManual != nil && len(cc.ReleaseManual.Items) > 0 && !cc.ReleaseManual.Confirmed {
+		followup := cc.ReleaseManual.FollowupCommand
+		if followup == "" {
+			followup = "mdf verify --release --confirm-manual"
 		}
-		if !confirmed {
-			return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) has unconfirmed release manual items (%s); review them and run 'mdf verify --release --confirm-manual' on %s before publishing", supportBranch, mOID, strings.Join(mCfg.Verification.Release.Manual, ", "), supportBranch))
-		}
+		return releaseManualBlockError(fmt.Sprintf("%s (%s)", supportBranch, mOID), cc.ReleaseManual.Items, followup+" on "+supportBranch)
 	}
 	return nil
 }

@@ -66,7 +66,7 @@ func TestImportV3Issue172ReleaseCoveragePlaybooksAndDualMapping(t *testing.T) {
           branches: 75
 `
 	repo := buildTwoModuleV3VerifyRepo(t, modulesYAML)
-	writeFile(t, repo, "tests/playbooks/README.md", "# Playbooks\n")
+	writeFile(t, repo, "tests/playbooks/README.md", "---\nsuites: [release]\n---\n\nCheck S01.\n")
 	writeFile(t, repo, "tests/playbooks/release-smoke.md", "---\nsuites: [release]\n---\n\nCheck billing.\n")
 	writeFile(t, repo, "tests/playbooks/perf-only.md", "---\nsuites: [perf]\n---\n\nPerf checklist.\n")
 	writeFile(t, repo, "tests/playbooks/broken.md", "---\nsuites: [unterminated\n---\n\nBad.\n")
@@ -137,8 +137,36 @@ func TestImportV3Issue172ReleaseCoveragePlaybooksAndDualMapping(t *testing.T) {
 	if mb.CoverageTargets["lines"] != 80 || mb.Release == nil || mb.Release.TestCmd != "sh scripts/wrap-rel.sh" || mb.Release.CoverageTargets["branches"] != 75 {
 		t.Fatalf("mod-b release/targets not preserved: %+v", mb)
 	}
-	// Playbooks: ONLY suites containing "release" included; perf-only and README excluded.
-	if cfg.Verification.Release == nil || strings.Join(cfg.Verification.Release.Manual, ",") != "tests/playbooks/release-smoke.md" {
+	// Playbooks: ONLY suites containing "release" included (including README.md when it declares suites: [release]); perf-only excluded.
+	if cfg.Verification.Release == nil || strings.Join(cfg.Verification.Release.Manual, ",") != "tests/playbooks/README.md,tests/playbooks/release-smoke.md" {
 		t.Fatalf("unexpected verification.release.manual: %+v", cfg.Verification.Release)
+	}
+}
+
+func TestImportV3Issue172RepoSmokeSameNameKeepsModuleRelease(t *testing.T) {
+	t.Parallel()
+	modulesYAML := `verification:
+  smoke: "echo shared-cmd"
+modules:
+  mod-a:
+    sourceset: ["mod-a/**"]
+    release:
+      command: "echo shared-cmd"
+  mod-b:
+    sourceset: ["mod-b/**"]
+    smoke: "echo b-smoke"
+`
+	repo := buildTwoModuleV3VerifyRepo(t, modulesYAML)
+	res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+	if err != nil || !res.Applied {
+		t.Fatalf("apply failed: res=%+v err=%v", res, err)
+	}
+	cfg, err := config.LoadRepoConfig(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Module release command must NOT be omitted merely because it equals top-level verification.smoke.
+	if cfg.Modules["mod-a"].Release == nil || cfg.Modules["mod-a"].Release.TestCmd != "echo shared-cmd" {
+		t.Fatalf("expected mod-a.release.test_cmd preserved despite matching top-level smoke, got %+v", cfg.Modules["mod-a"].Release)
 	}
 }

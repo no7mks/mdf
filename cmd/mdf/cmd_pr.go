@@ -837,6 +837,13 @@ func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue)
 	))
 }
 
+func releaseManualBlockError(target string, items []string, followup string) error {
+	if followup == "" {
+		followup = "mdf verify --release --confirm-manual"
+	}
+	return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s has unconfirmed release manual items (%s); review them and run '%s' before publishing", target, strings.Join(items, ", "), followup))
+}
+
 func gateHBlockError(plan route.Plan) error {
 	if plan.NextStage == route.StageVerify && (plan.Verify.Reason == "required_tests_unmet" || plan.Verify.Reason == "required_tests_not_recorded") {
 		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
@@ -854,15 +861,13 @@ func gateHBlockError(plan route.Plan) error {
 	case "empty_delivery_commits":
 		return errcode.New(errcode.ErrDeliveryBlocked, "cannot deliver branch with zero commits ahead of target (commit verified changes first)")
 	case "release_manual_unconfirmed":
-		items := ""
-		followup := "mdf verify --release --confirm-manual"
+		var items []string
+		followup := ""
 		if plan.Release != nil {
-			items = strings.Join(plan.Release.ManualItems, ", ")
-			if plan.Release.ManualFollowupCommand != "" {
-				followup = plan.Release.ManualFollowupCommand
-			}
+			items = plan.Release.ManualItems
+			followup = plan.Release.ManualFollowupCommand
 		}
-		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate has unconfirmed manual items (%s); review them and run '%s' before publishing", items, followup))
+		return releaseManualBlockError("release candidate", items, followup)
 	default:
 		msg := fmt.Sprintf("delivery blocked at stage %q on Candidate H", plan.NextStage)
 		if len(plan.RelevantWHDiverged) > 0 {

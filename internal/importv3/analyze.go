@@ -1062,15 +1062,14 @@ func adaptV3ReportCommand(sourceKey, cmd string) (mapped string, diff *Adaptatio
 	return trimmed, d, fmt.Sprintf("%s uses non-mappable $MDF_REPORT_DIR (target $MDF_JUNIT_XML): %s", sourceKey, trimmed)
 }
 
-// collectV3ReleaseManualPlaybooks collects tracked tests/playbooks/**/*.md files (excluding README.md)
-// whose YAML frontmatter suites list explicitly includes "release". Named-only playbooks are excluded.
+// collectV3ReleaseManualPlaybooks collects tracked tests/playbooks/**/*.md files whose YAML
+// frontmatter suites list explicitly includes "release". Named-only playbooks are excluded.
+// README.md is NOT skipped by basename: if it declares suites: [release] it is included;
+// only a README.md without frontmatter is treated silently as ordinary documentation.
 func collectV3ReleaseManualPlaybooks(repoRoot string, tree gitprobe.TreeView, a *v3Analysis) []string {
 	var candidates []string
 	tree.ForEachPrefix("tests/playbooks", func(p string, e gitprobe.TreeEntry) {
 		if !factindex.IsRegularMode(e.Mode) || !strings.HasSuffix(p, ".md") {
-			return
-		}
-		if path.Base(p) == "README.md" {
 			return
 		}
 		candidates = append(candidates, p)
@@ -1086,8 +1085,10 @@ func collectV3ReleaseManualPlaybooks(repoRoot string, tree gitprobe.TreeView, a 
 		}
 		fmRaw, _, hasFM, _, _ := splitFrontmatter(raw)
 		if !hasFM {
-			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: missing YAML frontmatter 'suites'; excluded from verification.release.manual", p))
-			a.UnmappedItems = append(a.UnmappedItems, p)
+			if path.Base(p) != "README.md" {
+				a.Warnings = append(a.Warnings, fmt.Sprintf("%s: missing YAML frontmatter 'suites'; excluded from verification.release.manual", p))
+				a.UnmappedItems = append(a.UnmappedItems, p)
+			}
 			continue
 		}
 		fm, pErr := config.ParseYAML(fmRaw)
@@ -1219,7 +1220,7 @@ func buildV4Config(
 			SourceKey:   sourceKey + ".coverage.targets",
 			Original:    strings.Join(parts, ", "),
 			Replacement: "coverage_targets preserved (" + strings.Join(parts, ", ") + ")",
-			Diff:        "coverage_targets preserved without lowering; emit coverage to $MDF_COVERAGE_OUT, configure coverage_cmd, or enforce via required CI (publish --require-checks)",
+			Diff:        "coverage_targets preserved without lowering; emit coverage to $MDF_COVERAGE_OUT or configure coverage_cmd",
 			Status:      "needs_adaptation",
 		})
 	}
@@ -1610,18 +1611,21 @@ func buildV4Config(
 		extState := mn.Get("external_state").BoolVal() || mn.Get(activeSuite, "external_state").BoolVal()
 		dailyParallel := mn.Get(activeSuite, "parallel").BoolVal()
 
-		// Module-level release configuration (only when not overridden by top-level verification.release command).
+		// Module-level release configuration: always preserve tests/extra_inputs/external_state
+		// even when top-level verification.release overrides command and coverage thresholds.
 		var modRel *config.ModuleReleaseVerification
-		if !hasOverrideReleaseCmd {
-			if relNode := mn.Get("release"); relNode != nil {
-				relSpec, rErr := parseV3SuiteSpec(relNode, fmt.Sprintf("modules.%s.release", mi.name), true)
-				if rErr != nil {
-					return config.RepoConfig{}, rErr
-				}
-				mr := &config.ModuleReleaseVerification{}
+		if relNode := mn.Get("release"); relNode != nil {
+			relSpec, rErr := parseV3SuiteSpec(relNode, fmt.Sprintf("modules.%s.release", mi.name), true)
+			if rErr != nil {
+				return config.RepoConfig{}, rErr
+			}
+			mr := &config.ModuleReleaseVerification{}
+			if !hasOverrideReleaseCmd {
 				if relSpec.cmd != "" && relSpec.cmd != "true" {
 					mappedCmd, diff, unmapped := adaptV3ReportCommand(fmt.Sprintf("modules.%s.release.command", mi.name), relSpec.cmd)
-					if mappedCmd != effectiveDailyCmd {
+					// Only omit redundant release.test_cmd when it equals the module's own daily command
+					// (never drop a module-scoped command merely because it matches top-level verification.smoke).
+					if hasOverrideSmoke || mappedCmd != effectiveDailyCmd {
 						if diff != nil {
 							a.AdaptationDiffs = append(a.AdaptationDiffs, *diff)
 						}
@@ -1639,25 +1643,29 @@ func buildV4Config(
 					}
 					recordCoverageTargetAdaptation(fmt.Sprintf("modules.%s.release", mi.name), effRelCmd, relSpec.covTargets)
 				}
-				if relSpec.externalState && !extState {
-					mr.ExternalState = true
+			}
+			if relSpec.externalState && !extState {
+				mr.ExternalState = true
+			}
+			if relSpec.parallel && !dailyParallel {
+				mr.Parallel = true
+			}
+			var rawRelInputs []string
+			rawRelInputs = append(rawRelInputs, relSpec.extraInputs...)
+			rawRelInputs = append(rawRelInputs, relSpec.tests...)
+			if len(rawRelInputs) > 0 {
+				var excludeSet map[string]struct{}
+				if !hasOverrideReleaseCmd {
+					excludeSet = dailyExtraSet
 				}
-				if relSpec.parallel && !dailyParallel {
-					mr.Parallel = true
+				keptRel, kErr := resolveSuiteInputs(fmt.Sprintf("modules.%s.release.extra_inputs", mi.name), rawRelInputs, mi.prefixes, excludeSet)
+				if kErr != nil {
+					return config.RepoConfig{}, kErr
 				}
-				var rawRelInputs []string
-				rawRelInputs = append(rawRelInputs, relSpec.extraInputs...)
-				rawRelInputs = append(rawRelInputs, relSpec.tests...)
-				if len(rawRelInputs) > 0 {
-					keptRel, kErr := resolveSuiteInputs(fmt.Sprintf("modules.%s.release.extra_inputs", mi.name), rawRelInputs, mi.prefixes, dailyExtraSet)
-					if kErr != nil {
-						return config.RepoConfig{}, kErr
-					}
-					mr.ExtraInputs = keptRel
-				}
-				if !mr.IsEmpty() {
-					modRel = mr
-				}
+				mr.ExtraInputs = keptRel
+			}
+			if !mr.IsEmpty() {
+				modRel = mr
 			}
 		}
 

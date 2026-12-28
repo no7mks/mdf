@@ -361,4 +361,279 @@ modules:
 	if err != nil || okMod {
 		t.Fatalf("modified playbook blob must invalidate manual confirmation: ok=%v err=%v", okMod, err)
 	}
+	// Worktree-only playbook edit: verify --release --plan reports Confirmed=false!
+	writeFileRel(t, dir, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nEdited in W.\n")
+	wModProbe, err := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	planW, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: wModProbe, Release: true, PlanOnly: true})
+	if err != nil || planW.ReleaseManual == nil || planW.ReleaseManual.Confirmed {
+		t.Fatalf("expected --plan on dirty playbook W to report confirmed=false, got %+v err=%v", planW.ReleaseManual, err)
+	}
+}
+
+func TestIssue172Review1Regressions(t *testing.T) {
+	t.Parallel()
+
+	// 1) Repo-level daily smoke MUST NOT shadow module release.command; un-overridden lint/build kept.
+	t.Run("repo_smoke_does_not_shadow_module_release", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		cfgYAML := `trunk: v4
+merge_mode: pr
+verification:
+  lint_cmd: "echo repo-lint"
+  test_cmd: "echo top-smoke"
+modules:
+  a:
+    path: pkg/a
+    release:
+      test_cmd: "echo mod-a-rel"
+  b:
+    path: pkg/b
+`
+		writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+		writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+		writeFileRel(t, dir, "pkg/b/b.go", "package b\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, err := gitprobe.DiscoverRepo(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe, err := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cmds []string
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			cmds = append(cmds, spec.ShellCmd)
+			if spec.ShellCmd == "echo mod-a-rel" {
+				return CommandResult{ExitCode: 23}, nil
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Release: true, Runner: runner})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if !strings.Contains(strings.Join(cmds, ","), "echo repo-lint") || !strings.Contains(strings.Join(cmds, ","), "echo mod-a-rel") {
+			t.Fatalf("expected repo-lint and mod-a-rel to run, got cmds=%v rep=%+v", cmds, rep)
+		}
+		// Unconfigured --if-declared stays on incremental path (release_mode=false).
+		cfgNoRel := cfg
+		cfgNoRel.Modules = map[string]config.ModuleConfig{"a": {Path: "pkg/a"}, "b": {Path: "pkg/b"}}
+		repIf, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgNoRel, TargetRef: "v4"}, Probe: probe, Release: true, IfDeclared: true, Runner: runner})
+		if err != nil || !repIf.EmptyScope || repIf.ReleaseMode {
+			t.Fatalf("expected --if-declared without release config to stay incremental/empty, got %+v err=%v", repIf, err)
+		}
+	})
+
+	// 2) Same-input newer failure kills old green across tiers; newer 85% overwrites old 95%; fallback slug failure wins.
+	t.Run("same_input_newer_failure_and_downgrade_invalidate_old_green", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		cfgYAML := `trunk: v4
+merge_mode: pr
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "run-single $MDF_COVERAGE_OUT"
+    coverage_targets:
+      lines: 80
+    release:
+      coverage_targets:
+        lines: 90
+`
+		writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+		writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		cfg, _ := config.LoadRepoConfig(dir)
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+
+		covVal := 95
+		exitCode := 0
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			if exitCode != 0 {
+				return CommandResult{ExitCode: exitCode}, nil
+			}
+			if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+				_ = os.WriteFile(p, []byte(fmt.Sprintf(`{"metrics":{"lines":{"covered":%d,"total":100}}}`, covVal)), 0o600)
+			}
+			return CommandResult{ExitCode: 0}, nil
+		}}
+
+		// Release passes with 95%.
+		if rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, Runner: runner}); err != nil || !rep.OK {
+			t.Fatalf("initial 95%% release failed: %+v err=%v", rep, err)
+		}
+		// Rerun drops to 85% (below 90%, still >= 80%): old 95% must be overwritten!
+		covVal = 85
+		if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, NoCache: true, Runner: runner}); err == nil {
+			t.Fatal("expected 85% < 90% release failure")
+		}
+		if ccRel, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true}); ccRel.AllCached {
+			t.Fatalf("stale 95%% must not survive 85%% rerun: %+v", ccRel)
+		}
+		if ccDaily, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe}); !ccDaily.AllCached {
+			t.Fatalf("85%% measurement should still satisfy 80%% daily: %+v", ccDaily)
+		}
+		// Rerun back to 95% clears stale UnmetCoverage!
+		covVal = 95
+		repPass, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, Runner: runner})
+		if err != nil || !repPass.OK || len(repPass.Modules[0].UnmetCoverage) != 0 {
+			t.Fatalf("rerun pass must clear stale UnmetCoverage: %+v err=%v", repPass.Modules[0], err)
+		}
+		// Full daily command failure on same input kills release green!
+		exitCode = 7
+		if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true, NoCache: true, Runner: runner}); err == nil {
+			t.Fatal("expected full daily failure")
+		}
+		if ccRel, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true}); ccRel.AllCached {
+			t.Fatalf("release green must be invalidated by same-input daily failure: %+v", ccRel)
+		}
+		// Fallback slug failure overrides primary green for exact same commit M!
+		exitCode = 0
+		covVal = 95
+		if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, Runner: runner}); err != nil {
+			t.Fatalf("restore green failed: %v", err)
+		}
+		patchProbe := probe
+		patchProbe.Branch = "fix/patch"
+		exitCode = 9
+		if _, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: patchProbe, Release: true, NoCache: true, Runner: runner}); err == nil {
+			t.Fatal("expected patch failure")
+		}
+		if ccSup, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, FallbackSlugs: []string{deriveVerifySlug(patchProbe)}}); ccSup.AllCached {
+			t.Fatalf("fallback patch failure must not be masked by primary green: %+v", ccSup)
+		}
+	})
+
+	// 3) Coverage: top-level release target without repo command applies to modules; 0 threshold requires metric; release lower than smoke is allowed.
+	t.Run("coverage_targets_top_level_zero_and_lower_release", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		cfgYAML := `trunk: v4
+merge_mode: pr
+verification:
+  release:
+    coverage_targets:
+      lines: 90
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "echo ok"
+`
+		writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+		writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		cfg, _ := config.LoadRepoConfig(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		repTop, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Release: true, Runner: runner})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if repTop.Modules[0].Reason != "coverage_cmd_missing" {
+			t.Fatalf("top-level release coverage_targets without repo cmd must fail module: %+v", repTop.Modules[0])
+		}
+
+		// Zero threshold still requires the declared metric to exist (go statements cannot satisfy lines: 0).
+		goProf := ParseCoverage([]byte("mode: set\npkg/a/a.go:1.1,10.2 10 1\n"))
+		if _, reason, _ := evaluateCoverageTargets(true, goProf, 0, map[string]float64{"lines": 0}); reason != "coverage_metric_missing" {
+			t.Fatalf("lines: 0 must require lines metric, got reason=%q", reason)
+		}
+
+		// Smoke 90, release 80, actual 85 -> release PASSES (no cross-suite max!).
+		cfgLower := cfg
+		cfgLower.Verification.Release = nil
+		cfgLower.Modules = map[string]config.ModuleConfig{
+			"a": {
+				Path:            "pkg/a",
+				TestCmd:         "run-single $MDF_COVERAGE_OUT",
+				CoverageTargets: map[string]float64{"lines": 90},
+				Release:         &config.ModuleReleaseVerification{CoverageTargets: map[string]float64{"lines": 80}},
+			},
+		}
+		repLow, err := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfgLower, TargetRef: "v4"}, Probe: probe, Release: true, NoCache: true,
+			Runner: &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok {
+					_ = os.WriteFile(p, []byte(`{"metrics":{"lines":{"covered":85,"total":100}}}`), 0o600)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}},
+		})
+		if err != nil || !repLow.OK {
+			t.Fatalf("release 80%% with 85%% actual must pass even when smoke is 90%%: %+v err=%v", repLow, err)
+		}
+	})
+
+	// 4) Manual-only pure-doc repo passes auto empty scope and allows --confirm-manual!
+	t.Run("manual_only_repo_allows_confirm_manual", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		runGitIn172(t, dir, "rm", "-f", "README.md")
+		cfgYAML := `trunk: v4
+merge_mode: pr
+verification:
+  release:
+    manual:
+      - docs/manual.md
+`
+		writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+		writeFileRel(t, dir, "docs/manual.md", "# Manual\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		cfg, _ := config.LoadRepoConfig(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+		eff := config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}
+
+		repAuto, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true})
+		if err != nil || !repAuto.OK || !repAuto.EmptyScope || repAuto.ReleaseManual == nil || repAuto.ReleaseManual.Confirmed {
+			t.Fatalf("manual-only repo auto verify should pass empty scope with unconfirmed manual: %+v err=%v", repAuto, err)
+		}
+		repConf, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, ConfirmManual: true})
+		if err != nil || !repConf.OK || repConf.ReleaseManual == nil || !repConf.ReleaseManual.Confirmed {
+			t.Fatalf("manual-only repo --confirm-manual should succeed: %+v err=%v", repConf, err)
+		}
+	})
+
+	// 5) Editing ONLY release config leaves daily verify EmptyScope (0 dispatches).
+	t.Run("release_only_config_change_is_empty_for_daily_verify", func(t *testing.T) {
+		dir := testutil.InitTempGitRepo(t)
+		writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo daily\"\n")
+		writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+		runGitIn172(t, dir, "branch", "-M", "v4")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "base")
+		runGitIn172(t, dir, "checkout", "-b", "feat/rel-cfg")
+		writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nverification:\n  release:\n    test_cmd: \"echo rel-all\"\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo daily\"\n    release:\n      extra_inputs:\n        - pkg/a/a.go\n")
+		runGitIn172(t, dir, "add", ".")
+		runGitIn172(t, dir, "commit", "-m", "chore: edit release only")
+		repo, _ := gitprobe.DiscoverRepo(dir)
+		cfg, _ := config.LoadRepoConfig(dir)
+		probe, _ := gitprobe.Probe(repo, gitprobe.Options{TargetRef: "v4", HistoryPaths: []string{".mdf/config.yaml"}})
+		calls := 0
+		runner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
+			calls++
+			return CommandResult{ExitCode: 0}, nil
+		}}
+		rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: config.EffectiveConfig{Repo: cfg, TargetRef: "v4"}, Probe: probe, Runner: runner})
+		if err != nil || !rep.OK || !rep.EmptyScope || calls != 0 {
+			t.Fatalf("release-only config change must stay empty for daily verify: ok=%v empty=%v calls=%d err=%v", rep.OK, rep.EmptyScope, calls, err)
+		}
+	})
 }

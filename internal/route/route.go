@@ -649,10 +649,11 @@ func evaluateHeadGates(
 }
 
 func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate, error) {
-	return evalVerifyGateWithOptions(in, cand, st, false, false)
+	g, _, err := evalVerifyGateWithOptions(in, cand, st, false, false)
+	return g, err
 }
 
-func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, full, releaseMode bool) (DomainGate, error) {
+func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, full, releaseMode bool) (DomainGate, *verify.ReleaseManualReport, error) {
 	vRes, err := verify.CheckCache(verify.Options{
 		Repo:                 in.Repo,
 		EffectiveConfig:      in.EffectiveConfig,
@@ -666,14 +667,14 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 		GitRunner:            in.GitRunner,
 	})
 	if err != nil {
-		return DomainGate{}, err
+		return DomainGate{}, nil, err
 	}
 	if vRes.EmptyScope {
-		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil
+		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, vRes.ReleaseManual, nil
 	}
 	dig := computeVerifySkipDigest(vRes, in.RequiredTests)
 	if vRes.AllCached {
-		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, nil
+		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, vRes.ReleaseManual, nil
 	}
 	if skip, ok := matchSkip(st, StageVerify, dig); ok {
 		return DomainGate{
@@ -684,7 +685,7 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 			MissingModules:     vRes.MissingModules,
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
 			Skip:               &skip,
-		}, nil
+		}, vRes.ReleaseManual, nil
 	}
 	if vRes.NoRunnableCommands {
 		return DomainGate{
@@ -694,7 +695,7 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 			Reason:             "no_runnable_verify_commands",
 			MissingModules:     vRes.MissingModules,
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
-		}, nil
+		}, vRes.ReleaseManual, nil
 	}
 	forEachRealMiss := func(fn func(miss string)) {
 		if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit && vRes.RepoVerification.Status != "covered" {
@@ -731,7 +732,7 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 				Reason:             "required_tests_unmet",
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
-			}, nil
+			}, vRes.ReleaseManual, nil
 		}
 		if hasNotRecorded && !hasOtherMiss {
 			return DomainGate{
@@ -741,7 +742,7 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 				Reason:             "required_tests_not_recorded",
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
-			}, nil
+			}, vRes.ReleaseManual, nil
 		}
 	}
 	reason := "verify_required"
@@ -764,7 +765,7 @@ func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, f
 		Reason:             reason,
 		MissingModules:     vRes.MissingModules,
 		UnmetRequiredTests: vRes.UnmetRequiredTests,
-	}, nil
+	}, vRes.ReleaseManual, nil
 }
 
 func evalReviewGate(ctx context.Context, in Input, slug string, cand review.Candidate, st RouteState) (DomainGate, *dispatch.Hint, []string, error) {

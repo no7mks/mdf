@@ -141,8 +141,9 @@ modules:
 	if ma.CoverageMin != 0 || len(ma.CoverageTargets) != 0 {
 		t.Fatalf("overridden mod-a smoke.coverage must not leak into mod-a, got min=%v targets=%+v", ma.CoverageMin, ma.CoverageTargets)
 	}
-	if mb.Release != nil {
-		t.Fatalf("overridden mod-b release must not leak when top-level verification.release sets command, got %+v", mb.Release)
+	if mb.Release == nil || mb.Release.TestCmd != "" || len(mb.Release.CoverageTargets) != 0 ||
+		!mb.Release.ExternalState || strings.Join(mb.Release.ExtraInputs, ",") != "rel-only/release.txt" {
+		t.Fatalf("expected mod-b release to keep extra_inputs & external_state while dropping overridden cmd/coverage, got %+v", mb.Release)
 	}
 	if mb.BuildCmd != "sh build-b.sh" || mb.TestCmd != "" {
 		t.Fatalf("mod-b commands not preserved/overridden properly: %+v", mb)
