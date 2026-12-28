@@ -66,64 +66,6 @@ func rebuildArgsStrippingSpan(cmdName string, rawArgs []string, skip argSpan, ha
 	return out
 }
 
-func buildConfirmActionArgs(nextStage route.Stage, parsed deliverCLIArgs, mergeMode string) []string {
-	var args []string
-	switch nextStage {
-	case route.StagePR:
-		args = []string{"pr"}
-		if parsed.against != "" {
-			args = append(args, "--base", parsed.against)
-		}
-		if parsed.repoSlug != "" {
-			args = append(args, "--repo", parsed.repoSlug)
-		}
-	case route.StageMerge:
-		args = []string{"merge"}
-		if parsed.against != "" {
-			args = append(args, "--into", parsed.against)
-		}
-		if mergeMode == "pr" && parsed.repoSlug != "" {
-			args = append(args, "--repo", parsed.repoSlug)
-		}
-	case route.StagePublish:
-		args = []string{"publish"}
-		if parsed.repoSlug != "" {
-			args = append(args, "--repo", parsed.repoSlug)
-		}
-	default:
-		return nil
-	}
-	return append(args, preFinishHandledFlag)
-}
-
-func attachDeliverPreFinishFollowup(cmdName string, rawArgs []string, parsed deliverCLIArgs, status string, plan *route.Plan, out *deliverOutput) {
-	if status == "awaiting_agent" && plan.NextStage == route.StagePreFinish {
-		args := rebuildArgsStrippingSpan(cmdName, rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
-		hint, cmd := attachFollowupToHint(plan.DispatchHint, args)
-		plan.DispatchHint = hint
-		out.FollowupArgs = args
-		out.FollowupCommand = cmd
-		return
-	}
-	if !parsed.preFinishHandled {
-		return
-	}
-	switch status {
-	case "awaiting_agent", "awaiting_commit", "advanced":
-		args := rebuildArgsStrippingSpan(cmdName, rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
-		hint, cmd := attachFollowupToHint(plan.DispatchHint, args)
-		plan.DispatchHint = hint
-		out.FollowupArgs = args
-		out.FollowupCommand = cmd
-	case "awaiting_confirmation":
-		args := buildConfirmActionArgs(plan.NextStage, parsed, plan.MergeMode)
-		if len(args) > 0 {
-			out.ConfirmationArgs = args
-			out.ConfirmationCommand = dist.FormatFollowupCommand(args)
-		}
-	}
-}
-
 func writePRPreFinishOutput(w io.Writer, rawArgs []string, parsed prSubmitArgs, probeRes gitprobe.ProbeResult, targetRef string, plan route.Plan, fetchSkipped bool) error {
 	fArgs := rebuildArgsStrippingSpan("pr", rawArgs, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 	hint, fCmd := attachFollowupToHint(plan.DispatchHint, fArgs)

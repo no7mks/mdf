@@ -302,7 +302,12 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
+	binding, hasBinding, err := workitem.ReadDeliveryBinding(repo.CommonDir, slug)
+	if err != nil {
+		return err
+	}
+	effPartial := binding.Partial || parsed.partial
+	reqTests := workitem.RequiredTestsMap(workitem.MergeRegressionSpecs(binding.RegressionSpecs, parsed.requireTests))
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -407,6 +412,14 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err := gateHBlockErrorForPR(plan, parsed.draft, reqTests); err != nil {
 			return err
 		}
+		var (
+			partialClient forge.WorkItemClient
+			existingPR    *forge.PullRequest
+		)
+		if effPartial {
+			partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
+			existingPR = openMatchingPRForPartial(dryLanding.Pull, probeRes.Branch, eff.TargetRef)
+		}
 		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
 			Repo:             repo,
 			Eff:              eff,
@@ -415,6 +428,11 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
+			PartialClient:    partialClient,
+			ExistingPR:       existingPR,
+			BindingLoaded:    true,
+			HasBinding:       hasBinding,
+			Binding:          binding,
 			CLIPartial:       parsed.partial,
 			CLIRequireTests:  parsed.requireTests,
 			CandidateTitle:   parsed.title,
@@ -493,7 +511,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	didFresh := false
 	if plan.NextStage == route.StagePreFinish {
 		if len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			land, freshTip, fetched, lErr := detectDeliverLanding(bg, deliverLandingInput{
+			land, freshTip, fetched, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:      repo.Root,
 				MergeMode:    "pr",
 				Remote:       "origin",
@@ -552,6 +570,19 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return blockErr
 	}
 
+	var (
+		partialClient forge.WorkItemClient
+		existingPR    *forge.PullRequest
+	)
+	if effPartial {
+		partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
+		var rErr error
+		existingPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, eff.TargetRef, 0)
+		if rErr != nil {
+			return rErr
+		}
+	}
+
 	wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
 		Repo:             repo,
 		Eff:              eff,
@@ -560,6 +591,11 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		RepoSlug:         parsed.repoSlug,
 		GitRunner:        gitRunner,
 		Client:           wiClient,
+		PartialClient:    partialClient,
+		ExistingPR:       existingPR,
+		BindingLoaded:    true,
+		HasBinding:       hasBinding,
+		Binding:          binding,
 		CLIPartial:       parsed.partial,
 		CLIRequireTests:  parsed.requireTests,
 		CandidateTitle:   parsed.title,
@@ -567,9 +603,11 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		CandidateBody:    parsed.body,
 	})
 	if wiErr != nil {
-		if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
-				return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+		if existingPR == nil {
+			if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+				if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, 0, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
+					return writeMergedPROutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
+				}
 			}
 		}
 		return wiErr
@@ -640,6 +678,11 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 				RepoSlug:         parsed.repoSlug,
 				GitRunner:        gitRunner,
 				Client:           wiClient,
+				PartialClient:    partialClient,
+				ExistingPR:       existingPR,
+				BindingLoaded:    true,
+				HasBinding:       hasBinding,
+				Binding:          binding,
 				CLIPartial:       parsed.partial,
 				CLIRequireTests:  parsed.requireTests,
 				CandidateTitle:   parsed.title,
@@ -657,31 +700,52 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		issueRef = meta.IssueRef
 	}
 	subRes, err := pr.Submit(bg, client, pr.SubmitOptions{
-		WorkDir:           repo.Root,
-		Remote:            "origin",
-		Branch:            probeRes.Branch,
-		Base:              eff.TargetRef,
-		LocalHeadOID:      probeRes.HeadOID,
-		InitialBase:       meta.BaseOID,
-		Title:             parsed.title,
-		ExplicitTitle:     parsed.explicitTitle,
-		Body:              parsed.body,
-		ExplicitBody:      parsed.explicitBody,
-		IssueRef:          issueRef,
-		Draft:             parsed.draft,
-		NoWatch:           parsed.noWatch,
-		WaitMerge:         parsed.waitMerge,
-		RequireChecks:     parsed.requireChecks,
-		AllowSkipped:      parsed.allowSkipped,
-		Timeout:           parsed.timeout,
-		Interval:          parsed.interval,
-		IsShallow:         repo.IsShallow,
-		ValidateTitleBody: wiCheck.ValidateTitleBody,
-		Clock:             clock,
-		Exec:              execRunner,
+		WorkDir:            repo.Root,
+		Remote:             "origin",
+		Branch:             probeRes.Branch,
+		Base:               eff.TargetRef,
+		LocalHeadOID:       probeRes.HeadOID,
+		InitialBase:        meta.BaseOID,
+		Title:              parsed.title,
+		ExplicitTitle:      parsed.explicitTitle,
+		Body:               parsed.body,
+		ExplicitBody:       parsed.explicitBody,
+		IssueRef:           issueRef,
+		Draft:              parsed.draft,
+		NoWatch:            parsed.noWatch,
+		WaitMerge:          parsed.waitMerge,
+		RequireChecks:      parsed.requireChecks,
+		AllowSkipped:       parsed.allowSkipped,
+		Timeout:            parsed.timeout,
+		Interval:           parsed.interval,
+		IsShallow:          repo.IsShallow,
+		ValidateTitleBody:  wiCheck.ValidateTitleBody,
+		ValidateExistingPR: wiCheck.ValidateExistingPR,
+		Clock:              clock,
+		Exec:               execRunner,
 	})
 	if err != nil {
 		return err
+	}
+	if subRes.Watch != nil {
+		attachPRWatchFollowup(subRes.Watch, prWatchContext{
+			repoSlug:  parsed.repoSlug,
+			inGitRepo: true,
+			mergeMode: eff.Repo.MergeMode,
+			commonDir: repo.CommonDir,
+			branch:    probeRes.Branch,
+			trunk:     eff.Repo.Trunk,
+		}, pr.WatchOptions{
+			PRNumber:      subRes.Pull.Number,
+			Branch:        probeRes.Branch,
+			ExpectedHead:  probeRes.HeadOID,
+			Partial:       effPartial,
+			Timeout:       parsed.timeout,
+			InitialDelay:  parsed.interval,
+			AllowSkipped:  parsed.allowSkipped,
+			WaitMerge:     parsed.waitMerge,
+			RequireChecks: parsed.requireChecks,
+		})
 	}
 
 	inReviewWarnings := syncWorkItemStatusBestEffort(bg, wiClient, issueRef, forge.StatusInReview)
