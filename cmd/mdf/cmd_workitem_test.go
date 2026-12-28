@@ -703,7 +703,37 @@ func TestBug(t *testing.T) {
 	writeFileDel(t, wt42, "pkg/app/app.go", "package app\n\nfunc Val() int { return 2 }\n")
 	runGitDel(t, wt42, "add", ".")
 	runGitDel(t, wt42, "commit", "-m", "Closes #42: partial test subject")
-	passAllThreeInProc(t, reg, wt42)
+	// Under #170, verify itself fails with ERR_VERIFY_FAILED (required_tests_unmet) while storing recorded skipped state.
+	code, verSkipOut, verSkipErr := runInProcCLI(reg, wt42, "verify")
+	if code != 1 || !strings.Contains(verSkipErr, "ERR_VERIFY_FAILED") || !strings.Contains(verSkipOut, `"required_tests_unmet"`) || !strings.Contains(verSkipOut, `"cache_granted": true`) {
+		t.Fatalf("verify with skipped regression test: code=%d out=%s err=%s", code, verSkipOut, verSkipErr)
+	}
+	if strings.Contains(verSkipOut, `"recorded_tests"`) {
+		t.Fatalf("public verify JSON must NOT leak recorded_tests")
+	}
+	code, crOut, errS := runInProcCLI(reg, wt42, "cr")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc cr failed: code=%d out=%q err=%q", code, crOut, errS)
+	}
+	var crEnv struct {
+		Data struct {
+			CodeDigest string `json:"code_digest"`
+			EmptyScope bool   `json:"empty_scope"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(crOut), &crEnv)
+	if !crEnv.Data.EmptyScope && crEnv.Data.CodeDigest != "" {
+		recFile := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		code, out, errS = runInProcCLI(reg, wt42, "cr", "--record", recFile)
+		if code != 0 || errS != "" {
+			t.Fatalf("in-proc cr --record failed: code=%d out=%q err=%q", code, out, errS)
+		}
+	}
+	code, out, errS = runInProcCLI(reg, wt42, "fa", "--record-clean")
+	if code != 0 || errS != "" {
+		t.Fatalf("in-proc fa --record-clean failed: code=%d out=%q err=%q", code, out, errS)
+	}
 	mc.headSHA = runGitDel(t, wt42, "rev-parse", "HEAD")
 
 	// N-5A-07: skipped subtest -> pr, merge, and cached fix --yolo ALL blocked with 0 dispatches & 0 .git writes!
@@ -1229,4 +1259,307 @@ func TestWorkItemCLI_FlagParsersAndProviderResolution(t *testing.T) {
 			t.Errorf("parseStartCLIArgs(%v) expected error", bad)
 		}
 	}
+}
+
+func TestWorkItemCLI_RequiredTestsUnifiedAndJUnitExitZero_170(t *testing.T) {
+	t.Parallel()
+
+	newReg := func() *Registry {
+		r := buildTestWorkItemRegistry(newInMemForgeClient(nil))
+		r.Register(Command{Name: "status", Group: "core", Summary: "status", Usage: "mdf status", Run: runStatus})
+		r.Register(newNextCommand(prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}))
+		return r
+	}
+
+	// V1 CLI: green cache -> exit 0 with unmentioned JUnit failure -> verify fails, cache overwritten, status/merge/pr block -> recovery.
+	t.Run("V1_junit_exit0_cli_blocks_delivery", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		junitModeFile := filepath.Join(tmp, "junit-mode")
+		_ = os.WriteFile(junitModeFile, []byte("pass"), 0o644)
+		scriptPath := filepath.Join(tmp, "run-test.sh")
+		script := fmt.Sprintf(`#!/bin/sh
+mode=$(cat %q)
+if [ "$mode" = "pass" ]; then
+  cat > "$MDF_JUNIT_XML" <<'EOF'
+<testsuite name="pkg/app" tests="1" failures="0" errors="0"><testcase classname="pkg/app" name="TestReq"/></testsuite>
+EOF
+else
+  cat > "$MDF_JUNIT_XML" <<'EOF'
+<testsuite name="pkg/app" tests="2" failures="1" errors="0"><testcase classname="pkg/app" name="TestReq"/><testcase classname="pkg/app" name="TestOther"><failure message="boom"/></testcase></testsuite>
+EOF
+fi
+exit 0
+`, junitModeFile)
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfgYAML := fmt.Sprintf("trunk: v4\nmerge_mode: local\nmodules:\n  app:\n    path: pkg/app\n    docs: none\n    test_cmd: \"sh %s\"\n", scriptPath)
+		baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: base")
+		runGitDel(t, repoDir, "checkout", "-b", "feat/v1-junit")
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n// 1\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: app")
+
+		reg := newReg()
+		passAllThreeInProc(t, reg, repoDir)
+
+		// Inject exit-0 JUnit failure for unmentioned TestOther.
+		_ = os.WriteFile(junitModeFile, []byte("fail"), 0o644)
+		code, vOut, vErr := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestReq")
+		if code != 1 || !strings.Contains(vErr, "ERR_VERIFY_FAILED") || !strings.Contains(vOut, `"junit_report_failed"`) {
+			t.Fatalf("expected junit_report_failed: code=%d out=%s err=%s", code, vOut, vErr)
+		}
+
+		// status shows pending; merge --dry-run blocks with ERR_DELIVERY_BLOCKED and zero side effects.
+		snap := testutil.SnapshotDir(t, baseDir)
+		code, sOut, sErr := runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "pending"`) {
+			t.Fatalf("expected pending status after junit fail: code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		code, mOut, mErr := runInProcCLI(reg, repoDir, "merge", "--dry-run")
+		testutil.AssertExitErrCode(t, code, mOut, mErr, 1, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// Recovery: green JUnit restores verify, status, and merge --dry-run.
+		_ = os.WriteFile(junitModeFile, []byte("pass"), 0o644)
+		passAllThreeInProc(t, reg, repoDir)
+		code, mOut, mErr = runInProcCLI(reg, repoDir, "merge", "--dry-run")
+		if code != 0 || mErr != "" || !strings.Contains(mOut, `"status": "dry_run"`) {
+			t.Fatalf("recovery merge --dry-run failed: code=%d out=%s err=%s", code, mOut, mErr)
+		}
+	})
+
+	// V3, V4, V5, V7: empty code diff + old cache missing collection + single backfill + stop repeat dispatch + single-shot --require-test.
+	t.Run("V3_V4_V5_V7_unified_required_tests", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		appCountFile := filepath.Join(tmp, "app-runs.log")
+		libCountFile := filepath.Join(tmp, "lib-runs.log")
+		cfgYAML := `trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+modules:
+  app:
+    path: pkg/app
+    docs: none
+    test_cmd: "go test ./pkg/app"
+  lib:
+    path: pkg/lib
+    docs: none
+    test_cmd: "go test ./pkg/lib"
+`
+		baseDir, repoDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "go.mod", "module example.com/u170\n\ngo 1.23\n")
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n")
+		writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf(`package app
+
+import (
+	"os"
+	"testing"
+)
+
+func TestReq(t *testing.T) {
+	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		_, _ = f.WriteString("run\n")
+		_ = f.Close()
+	}
+}
+func TestSkip(t *testing.T) { t.Skip("not fixed yet") }
+`, appCountFile))
+		writeFileDel(t, repoDir, "pkg/lib/lib.go", "package lib\n")
+		writeFileDel(t, repoDir, "pkg/lib/lib_test.go", fmt.Sprintf(`package lib
+
+import (
+	"os"
+	"testing"
+)
+
+func TestLib(t *testing.T) {
+	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		_, _ = f.WriteString("run\n")
+		_ = f.Close()
+	}
+}
+`, libCountFile))
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: base")
+		runGitDel(t, repoDir, "checkout", "-b", "fix/170-docs")
+		writeFileDel(t, repoDir, "docs/note.md", "# Note\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "docs: note only")
+
+		countRuns := func(p string) int {
+			b, _ := os.ReadFile(p)
+			return strings.Count(string(b), "run\n")
+		}
+		reg := newReg()
+
+		// V7: docs-only commit with NO required tests -> empty verify scope, 0 dispatches.
+		code, sOut, sErr := runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "empty"`) {
+			t.Fatalf("V7 expected empty verify status: code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		code, vOut, vErr := runInProcCLI(reg, repoDir, "verify")
+		if code != 0 || vErr != "" || !strings.Contains(vOut, `"empty_scope": true`) {
+			t.Fatalf("V7 expected empty verify: code=%d out=%s err=%s", code, vOut, vErr)
+		}
+		if countRuns(appCountFile) != 0 || countRuns(libCountFile) != 0 {
+			t.Fatalf("V7 docs-only with no required tests must dispatch 0 tests")
+		}
+
+		// Seed old green cache for app & lib (no RecordedTests).
+		code, out, errS := runInProcCLI(reg, repoDir, "verify", "--module", "app", "--module", "lib")
+		if code != 0 || errS != "" {
+			t.Fatalf("seed green cache: code=%d out=%s err=%s", code, out, errS)
+		}
+		if countRuns(appCountFile) != 1 || countRuns(libCountFile) != 1 {
+			t.Fatalf("seed expected app=1 lib=1, got app=%d lib=%d", countRuns(appCountFile), countRuns(libCountFile))
+		}
+
+		// V5: single-shot --require-test app:TestSkip fails verify, does NOT lock subsequent plain status/merge --dry-run,
+		// and DOES block merge --dry-run --require-test app:TestSkip with 0 dispatches.
+		code, vOut, vErr = runInProcCLI(reg, repoDir, "verify", "--require-test", "app:TestSkip")
+		if code != 1 || !strings.Contains(vErr, "ERR_VERIFY_FAILED") || !strings.Contains(vOut, `"required_tests_unmet"`) {
+			t.Fatalf("V5 verify --require-test skipped: code=%d out=%s err=%s", code, vOut, vErr)
+		}
+		appAfterV5 := countRuns(appCountFile)
+		code, sOut, sErr = runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "empty"`) {
+			t.Fatalf("V5 plain status must stay unaffected: code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		code, mOut, mErr := runInProcCLI(reg, repoDir, "merge", "--dry-run")
+		if code != 0 || mErr != "" || !strings.Contains(mOut, `"status": "dry_run"`) {
+			t.Fatalf("V5 plain merge --dry-run must stay unaffected: code=%d out=%s err=%s", code, mOut, mErr)
+		}
+		snap := testutil.SnapshotDir(t, baseDir)
+		code, mOut, mErr = runInProcCLI(reg, repoDir, "merge", "--dry-run", "--require-test", "app:TestSkip")
+		testutil.AssertExitErrCode(t, code, mOut, mErr, 1, workitem.ErrWorkItemBlocked)
+		if countRuns(appCountFile) != appAfterV5 {
+			t.Fatalf("V5 blocked merge --dry-run must dispatch 0 tests")
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// V3: bind app:TestReq (not recorded in cache yet) -> status pending (0 dispatch), merge --dry-run blocked (0 dispatch),
+		// single deliver --once dispatches ONLY app once (lib 0 dispatches) and passes!
+		repo, err := gitprobe.DiscoverRepo(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slug := deriveDeliverySlug("fix/170-docs")
+		if err := workitem.WriteDeliveryBinding(repo.CommonDir, slug, workitem.DeliveryBinding{
+			ItemID:          "#170",
+			Kind:            forge.KindBug,
+			Title:           "[Bug] docs+req",
+			RegressionSpecs: []workitem.RegressionSpec{{Module: "app", Test: "TestReq"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		appBeforeV3 := countRuns(appCountFile)
+		libBeforeV3 := countRuns(libCountFile)
+		snap = testutil.SnapshotDir(t, baseDir)
+		code, sOut, sErr = runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"required_tests_not_recorded"`) || !strings.Contains(sOut, `"next_stage": "verify"`) {
+			t.Fatalf("V3 status expected required_tests_not_recorded: code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		code, mOut, mErr = runInProcCLI(reg, repoDir, "merge", "--dry-run")
+		testutil.AssertExitErrCode(t, code, mOut, mErr, 1, workitem.ErrWorkItemBlocked)
+		if countRuns(appCountFile) != appBeforeV3 || countRuns(libCountFile) != libBeforeV3 {
+			t.Fatalf("V3 read-only status/merge --dry-run must dispatch 0 tests")
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		code, dOut, dErr := runInProcCLI(reg, repoDir, "deliver", "--once")
+		if code != 0 || dErr != "" {
+			t.Fatalf("V3 deliver --once backfill failed: code=%d out=%s err=%s", code, dOut, dErr)
+		}
+		var v3Env struct {
+			Data struct {
+				Verify struct {
+					DispatchedCommands int        `json:"dispatched_commands"`
+					Waves              [][]string `json:"waves"`
+				} `json:"verify"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(dOut), &v3Env); err != nil {
+			t.Fatalf("V3 parse deliver output: %v out=%s", err, dOut)
+		}
+		if v3Env.Data.Verify.DispatchedCommands != 1 || len(v3Env.Data.Verify.Waves) != 1 || len(v3Env.Data.Verify.Waves[0]) != 1 || v3Env.Data.Verify.Waves[0][0] != "app" {
+			t.Fatalf("V3 deliver must dispatch ONLY app once (lib 0), got verify=%+v out=%s", v3Env.Data.Verify, dOut)
+		}
+		if countRuns(libCountFile)-libBeforeV3 != 0 {
+			t.Fatalf("V3 deliver must not run lib, got +lib=%d", countRuns(libCountFile)-libBeforeV3)
+		}
+
+		// V4: bind app:TestSkip on a new commit (so old recorded TestSkip is cleared by InputDigest change)
+		// -> status pending (not_recorded) -> single deliver dispatches ONCE and stops with ERR_WORKITEM_BLOCKED
+		// -> repeat status shows blocked (required_tests_unmet) -> repeat deliver/next/merge --dry-run ALL 0 dispatches & 0 writes!
+		writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc V() int { return 2 }\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: app change")
+		if err := workitem.WriteDeliveryBinding(repo.CommonDir, slug, workitem.DeliveryBinding{
+			ItemID:          "#170",
+			Kind:            forge.KindBug,
+			Title:           "[Bug] skipped",
+			RegressionSpecs: []workitem.RegressionSpec{{Module: "app", Test: "TestSkip"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		appBeforeV4 := countRuns(appCountFile)
+		code, dOut, dErr = runInProcCLI(reg, repoDir, "deliver")
+		testutil.AssertExitErrCode(t, code, dOut, dErr, 1, workitem.ErrWorkItemBlocked)
+		if !strings.Contains(dErr, "app:TestSkip (skipped)") {
+			t.Fatalf("V4 expected app:TestSkip (skipped) in error, got %q", dErr)
+		}
+		if countRuns(appCountFile)-appBeforeV4 != 1 {
+			t.Fatalf("V4 first deliver must dispatch app exactly once, got +%d", countRuns(appCountFile)-appBeforeV4)
+		}
+
+		snap = testutil.SnapshotDir(t, baseDir)
+		code, sOut, sErr = runInProcCLI(reg, repoDir, "status")
+		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "blocked"`) || !strings.Contains(sOut, `"required_tests_unmet"`) {
+			t.Fatalf("V4 status expected blocked/required_tests_unmet: code=%d out=%s err=%s", code, sOut, sErr)
+		}
+		code, dOut, dErr = runInProcCLI(reg, repoDir, "deliver")
+		testutil.AssertExitErrCode(t, code, dOut, dErr, 1, workitem.ErrWorkItemBlocked)
+		code, nOut, nErr := runInProcCLI(reg, repoDir, "next")
+		testutil.AssertExitErrCode(t, code, nOut, nErr, 1, workitem.ErrWorkItemBlocked)
+		code, mOut, mErr = runInProcCLI(reg, repoDir, "merge", "--dry-run")
+		testutil.AssertExitErrCode(t, code, mOut, mErr, 1, workitem.ErrWorkItemBlocked)
+		if countRuns(appCountFile)-appBeforeV4 != 1 {
+			t.Fatalf("V4 repeat deliver/next/merge must dispatch 0 extra tests, got total +%d", countRuns(appCountFile)-appBeforeV4)
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// Recovery: unskip TestSkip and commit -> InputDigest changes -> deliver runs once and succeeds!
+		writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf(`package app
+
+import (
+	"os"
+	"testing"
+)
+
+func TestReq(t *testing.T) {}
+func TestSkip(t *testing.T) {
+	if f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+		_, _ = f.WriteString("run\n")
+		_ = f.Close()
+	}
+}
+`, appCountFile))
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "test: unskip TestSkip")
+		appBeforeRec := countRuns(appCountFile)
+		code, dOut, dErr = runInProcCLI(reg, repoDir, "deliver", "--once")
+		if code != 0 || dErr != "" {
+			t.Fatalf("V4 recovery deliver --once failed: code=%d out=%s err=%s", code, dOut, dErr)
+		}
+		if countRuns(appCountFile)-appBeforeRec != 1 {
+			t.Fatalf("V4 recovery must dispatch app once, got +%d", countRuns(appCountFile)-appBeforeRec)
+		}
+	})
 }

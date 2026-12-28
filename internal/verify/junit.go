@@ -57,9 +57,20 @@ type junitSuiteError struct {
 }
 
 type junitCaseStatus struct {
-	Name      string
-	Classname string
-	Status    string // "passed" | "skipped" | "failed"
+	Name         string
+	Classname    string
+	File         string
+	SuiteName    string
+	SuitePackage string
+	Status       string // "passed" | "skipped" | "failed"
+}
+
+type junitInspection struct {
+	Valid              bool
+	Parsed             junitParseResult
+	HasExplicitFailure bool
+	FailedTests        []FailedTest
+	SuiteError         bool
 }
 
 type junitParseResult struct {
@@ -93,23 +104,27 @@ type pkgTestKey struct {
 }
 
 type goTestJSONSummary struct {
-	SawAnyFail      bool
-	PassedByPkgTest map[pkgTestKey]bool
-	BadByPkgTest    map[pkgTestKey]bool
-	PassedByName    map[string]bool
-	BadByName       map[string]bool
-	SkippedByName   map[string]bool
-	FailedByName    map[string]bool
+	SawAnyFail       bool
+	PassedByPkgTest  map[pkgTestKey]bool
+	BadByPkgTest     map[pkgTestKey]bool
+	SkippedByPkgTest map[pkgTestKey]bool
+	FailedByPkgTest  map[pkgTestKey]bool
+	PassedByName     map[string]bool
+	BadByName        map[string]bool
+	SkippedByName    map[string]bool
+	FailedByName     map[string]bool
 }
 
 func newGoTestJSONSummary() goTestJSONSummary {
 	return goTestJSONSummary{
-		PassedByPkgTest: make(map[pkgTestKey]bool),
-		BadByPkgTest:    make(map[pkgTestKey]bool),
-		PassedByName:    make(map[string]bool),
-		BadByName:       make(map[string]bool),
-		SkippedByName:   make(map[string]bool),
-		FailedByName:    make(map[string]bool),
+		PassedByPkgTest:  make(map[pkgTestKey]bool),
+		BadByPkgTest:     make(map[pkgTestKey]bool),
+		SkippedByPkgTest: make(map[pkgTestKey]bool),
+		FailedByPkgTest:  make(map[pkgTestKey]bool),
+		PassedByName:     make(map[string]bool),
+		BadByName:        make(map[string]bool),
+		SkippedByName:    make(map[string]bool),
+		FailedByName:     make(map[string]bool),
 	}
 }
 
@@ -356,7 +371,14 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 			if strings.TrimSpace(tc.Name) == "" {
 				hasBlankFailure = true
 			} else {
-				out.Cases = append(out.Cases, junitCaseStatus{Name: tc.Name, Classname: tc.Classname, Status: "failed"})
+				out.Cases = append(out.Cases, junitCaseStatus{
+					Name:         tc.Name,
+					Classname:    tc.Classname,
+					File:         tc.File,
+					SuiteName:    s.Name,
+					SuitePackage: s.Package,
+					Status:       "failed",
+				})
 				out.Failures = append(out.Failures, junitFailure{
 					Name:         tc.Name,
 					Classname:    tc.Classname,
@@ -371,7 +393,14 @@ func accountSuite(s *junitTestSuite, out *junitParseResult) (accountedErr int, a
 			if tc.HasSkipped {
 				st = "skipped"
 			}
-			out.Cases = append(out.Cases, junitCaseStatus{Name: tc.Name, Classname: tc.Classname, Status: st})
+			out.Cases = append(out.Cases, junitCaseStatus{
+				Name:         tc.Name,
+				Classname:    tc.Classname,
+				File:         tc.File,
+				SuiteName:    s.Name,
+				SuitePackage: s.Package,
+				Status:       st,
+			})
 		}
 	}
 
@@ -798,13 +827,17 @@ func mergeGoTestJSONEvents(dst *goTestJSONSummary, stdout []byte) error {
 			case "fail":
 				dst.SawAnyFail = true
 				if ev.Test != "" {
-					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+					key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
+					dst.BadByPkgTest[key] = true
+					dst.FailedByPkgTest[key] = true
 					dst.BadByName[ev.Test] = true
 					dst.FailedByName[ev.Test] = true
 				}
 			case "skip":
 				if ev.Test != "" {
-					dst.BadByPkgTest[pkgTestKey{Pkg: ev.Package, Test: ev.Test}] = true
+					key := pkgTestKey{Pkg: ev.Package, Test: ev.Test}
+					dst.BadByPkgTest[key] = true
+					dst.SkippedByPkgTest[key] = true
 					dst.BadByName[ev.Test] = true
 					dst.SkippedByName[ev.Test] = true
 				}
@@ -842,7 +875,103 @@ func findUnpassedTargets(targets []FailedTest, summary goTestJSONSummary) []Fail
 	return unpassed
 }
 
-func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary, parseErr error) map[string]string {
+// inspectJUnitReport parses junitPath once and surfaces explicit failures/errors/suite errors
+// regardless of process exit code. Missing, empty, or malformed reports return Valid=false.
+func inspectJUnitReport(repoRoot, junitPath string) junitInspection {
+	info, err := os.Stat(junitPath)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return junitInspection{}
+	}
+	parsed, err := ParseJUnitFile(junitPath)
+	if err != nil {
+		return junitInspection{}
+	}
+	hasExplicitFailure := len(parsed.Failures) > 0 || len(parsed.SuiteErrors) > 0 || parsed.RootUnownedError
+	res := junitInspection{
+		Valid:              true,
+		Parsed:             parsed,
+		HasExplicitFailure: hasExplicitFailure,
+	}
+	if !hasExplicitFailure {
+		return res
+	}
+	if len(parsed.SuiteErrors) > 0 || parsed.RootUnownedError || len(parsed.Failures) == 0 {
+		res.SuiteError = true
+		return res
+	}
+	goModPath := readGoModulePath(repoRoot)
+	seen := make(map[FailedTest]struct{}, len(parsed.Failures))
+	for _, f := range parsed.Failures {
+		pkgHint := ""
+		if goModPath != "" {
+			for _, id := range []string{f.Classname, f.SuitePackage, f.SuiteName} {
+				s := strings.TrimSpace(strings.ReplaceAll(id, "\\", "/"))
+				if s == goModPath || (strings.HasPrefix(s, goModPath+"/") && !strings.ContainsAny(s, " \t")) {
+					pkgHint = s
+					break
+				}
+			}
+		}
+		ft := FailedTest{Pkg: pkgHint, Name: f.Name}
+		if _, dup := seen[ft]; !dup {
+			seen[ft] = struct{}{}
+			res.FailedTests = append(res.FailedTests, ft)
+		}
+	}
+	return res
+}
+
+type testTargetQualifier struct {
+	RawQual   string
+	PkgImport string
+	TestName  string
+	HasColon  bool
+	IsGoDot   bool
+	Qualified bool
+}
+
+func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
+	if left, right, ok := strings.Cut(target, "::"); ok && strings.TrimSpace(left) != "" && right != "" {
+		rawQual := strings.TrimSpace(strings.ReplaceAll(left, "\\", "/"))
+		pkgImport := rawQual
+		if goModPath != "" {
+			norm := strings.TrimPrefix(rawQual, "./")
+			norm = strings.Trim(norm, "/")
+			switch {
+			case norm == "" || norm == ".":
+				pkgImport = goModPath
+			case rawQual == goModPath || strings.HasPrefix(rawQual, goModPath+"/"):
+				pkgImport = strings.TrimRight(rawQual, "/")
+			default:
+				pkgImport = goModPath + "/" + norm
+			}
+		}
+		return testTargetQualifier{
+			RawQual:   rawQual,
+			PkgImport: pkgImport,
+			TestName:  right,
+			HasColon:  true,
+			Qualified: true,
+		}
+	}
+	if goModPath != "" && (strings.HasPrefix(target, goModPath+".") || strings.HasPrefix(target, goModPath+"/")) {
+		return testTargetQualifier{
+			IsGoDot:   true,
+			Qualified: true,
+		}
+	}
+	return testTargetQualifier{TestName: target}
+}
+
+func worstTestStatus(cur, next string) string {
+	rank := map[string]int{"": 0, "missing": 1, "passed": 2, "skipped": 3, "failed": 4}
+	if rank[next] > rank[cur] {
+		return next
+	}
+	return cur
+}
+
+func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary, parseErr error, goModPath string) map[string]string {
 	out := make(map[string]string, len(targets))
 	if parseErr != nil {
 		for _, t := range targets {
@@ -850,38 +979,122 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 		}
 		return out
 	}
-	for _, t := range targets {
+	statusForKey := func(key pkgTestKey) string {
 		switch {
-		case summary.FailedByName[t]:
-			out[t] = "failed"
-		case summary.SkippedByName[t]:
-			out[t] = "skipped"
-		case summary.PassedByName[t] && !summary.BadByName[t]:
-			out[t] = "passed"
+		case summary.FailedByPkgTest[key]:
+			return "failed"
+		case summary.SkippedByPkgTest[key]:
+			return "skipped"
+		case summary.PassedByPkgTest[key] && !summary.BadByPkgTest[key]:
+			return "passed"
 		default:
-			out[t] = "missing"
+			return "missing"
+		}
+	}
+	for _, t := range targets {
+		q := matchGoPkgQualifier(t, goModPath)
+		switch {
+		case q.HasColon:
+			out[t] = statusForKey(pkgTestKey{Pkg: q.PkgImport, Test: q.TestName})
+		case q.IsGoDot:
+			best := "missing"
+			for k := range summary.FailedByPkgTest {
+				if k.Pkg+"."+k.Test == t {
+					best = worstTestStatus(best, "failed")
+				}
+			}
+			for k := range summary.SkippedByPkgTest {
+				if k.Pkg+"."+k.Test == t {
+					best = worstTestStatus(best, "skipped")
+				}
+			}
+			for k := range summary.PassedByPkgTest {
+				if k.Pkg+"."+k.Test == t && !summary.BadByPkgTest[k] {
+					best = worstTestStatus(best, "passed")
+				}
+			}
+			out[t] = best
+		default:
+			switch {
+			case summary.FailedByName[t]:
+				out[t] = "failed"
+			case summary.SkippedByName[t]:
+				out[t] = "skipped"
+			case summary.PassedByName[t] && !summary.BadByName[t]:
+				out[t] = "passed"
+			default:
+				out[t] = "missing"
+			}
 		}
 	}
 	return out
 }
 
-func extractRecordedTestsFromJUnit(targets []string, junitPath string) map[string]string {
-	out := make(map[string]string, len(targets))
-	parsed, err := ParseJUnitFile(junitPath)
-	if err != nil {
-		for _, t := range targets {
-			out[t] = "missing"
-		}
-		return out
+func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
+	norm := func(raw string) string {
+		return strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	}
-	rank := map[string]int{"": 0, "missing": 1, "passed": 2, "skipped": 3, "failed": 4}
+	addGoOrRaw := func(out *[]string, raw string) {
+		s := norm(raw)
+		if s == "" {
+			return
+		}
+		*out = append(*out, s)
+		if goModPath != "" && !strings.HasPrefix(s, goModPath+"/") && s != goModPath {
+			rel := strings.Trim(strings.TrimPrefix(s, "./"), "/")
+			if rel == "" || rel == "." {
+				*out = append(*out, goModPath)
+			} else if !strings.ContainsAny(rel, " \t") {
+				*out = append(*out, goModPath+"/"+rel)
+			}
+		}
+	}
+	var ids []string
+	cls := norm(c.Classname)
+	if goModPath != "" && (cls == goModPath || strings.HasPrefix(cls, goModPath+"/")) {
+		return []string{cls}
+	}
+	addGoOrRaw(&ids, c.Classname)
+	addGoOrRaw(&ids, c.SuitePackage)
+	addGoOrRaw(&ids, c.SuiteName)
+	if f := norm(c.File); f != "" && strings.HasSuffix(f, ".go") {
+		dir := path.Dir(strings.TrimPrefix(f, "./"))
+		addGoOrRaw(&ids, dir)
+	}
+	return ids
+}
+
+func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath string) map[string]string {
+	out := make(map[string]string, len(targets))
 	for _, t := range targets {
+		q := matchGoPkgQualifier(t, goModPath)
 		best := "missing"
 		for _, c := range parsed.Cases {
-			matched := c.Name == t ||
-				(c.Classname != "" && (c.Classname+"."+c.Name == t || c.Classname+"::"+c.Name == t))
-			if matched && rank[c.Status] > rank[best] {
-				best = c.Status
+			matched := false
+			switch {
+			case q.HasColon:
+				if c.Name != q.TestName {
+					continue
+				}
+				for _, id := range junitCasePkgIDs(c, goModPath) {
+					if id == q.PkgImport || id == q.RawQual {
+						matched = true
+						break
+					}
+				}
+			case q.IsGoDot:
+				for _, id := range junitCasePkgIDs(c, goModPath) {
+					if id+"."+c.Name == t {
+						matched = true
+						break
+					}
+				}
+			default:
+				matched = c.Name == t ||
+					(c.Classname != "" && (c.Classname+"."+c.Name == t || c.Classname+"::"+c.Name == t))
+			}
+			if matched {
+				best = worstTestStatus(best, c.Status)
 			}
 		}
 		out[t] = best

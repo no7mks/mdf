@@ -2,6 +2,7 @@ package verify
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -9,6 +10,13 @@ import (
 )
 
 const verifySectionName = "verify"
+
+// RequiredTestIssue describes one required test that is not currently verified as passed.
+type RequiredTestIssue struct {
+	Module string `json:"module"`
+	Test   string `json:"test"`
+	Status string `json:"status"` // "not_recorded" | "missing" | "skipped" | "failed"
+}
 
 // FailedTest identifies a single failing test target (with optional Go package import path).
 type FailedTest struct {
@@ -147,6 +155,54 @@ func updateVerifyCache(commonDir, slug string, mutate func(c *VerifyCache)) erro
 	return err
 }
 
+func hasRequiredTests(req map[string][]string) bool {
+	for _, tests := range req {
+		if len(tests) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func requiredTestsIssues(modName string, required []string, entry ModuleCacheEntry, exists bool, dig moduleDigest) []RequiredTestIssue {
+	if len(required) == 0 {
+		return nil
+	}
+	sorted := append([]string(nil), required...)
+	sort.Strings(sorted)
+	validEntry := exists && entry.Status == "passed" && entry.Selection == "*" && entry.InputDigest == dig.Digest && !dig.SubmoduleDirty
+	var issues []RequiredTestIssue
+	for _, tName := range sorted {
+		if !validEntry {
+			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
+			continue
+		}
+		st, ok := entry.RecordedTests[tName]
+		if !ok || st == "" {
+			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
+		} else if st != "passed" {
+			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: st})
+		}
+	}
+	return issues
+}
+
+func mergeRecordedTests(prev ModuleCacheEntry, newDigest string, noCache bool, fresh map[string]string) map[string]string {
+	out := make(map[string]string)
+	if !noCache && prev.Status == "passed" && prev.InputDigest == newDigest {
+		for k, v := range prev.RecordedTests {
+			out[k] = v
+		}
+	}
+	for k, v := range fresh {
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool, requiredTests ...string) (bool, string) {
 	if noCache {
 		return false, "no_cache_flag"
@@ -169,9 +225,22 @@ func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effective
 	if effectiveMin > 0 && (!entry.HasCoverage || entry.CoveragePct < effectiveMin) {
 		return false, "coverage_threshold_unmet"
 	}
-	for _, tName := range requiredTests {
-		if entry.RecordedTests[tName] != "passed" {
-			return false, "missing_required_tests"
+	if len(requiredTests) > 0 {
+		hasNotRecorded := false
+		hasUnmet := false
+		for _, tName := range requiredTests {
+			st, ok := entry.RecordedTests[tName]
+			if !ok || st == "" {
+				hasNotRecorded = true
+			} else if st != "passed" {
+				hasUnmet = true
+			}
+		}
+		if hasNotRecorded {
+			return false, "required_tests_not_recorded"
+		}
+		if hasUnmet {
+			return false, "required_tests_unmet"
 		}
 	}
 	return true, ""
