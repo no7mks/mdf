@@ -18,7 +18,6 @@ import (
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
-	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -229,6 +228,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			DeliverySlug:    slug,
 			Until:           parsed.until,
 			RemoteLanding:   remoteLanding,
+			RequiredTests:   resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
 			GitRunner:       gitRunner,
 			Loader:          loader,
 		})
@@ -482,15 +482,15 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			}
 
 		case route.StageVerify:
+			if plan.Verify.Status == route.GateBlocked && plan.Verify.Reason == "required_tests_unmet" {
+				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+			}
 			cand := verify.CandidateWorktree
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
 			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
-			var reqTests map[string][]string
-			if b, ok, _ := workitem.ReadDeliveryBinding(repo.CommonDir, slug); ok && len(b.RegressionSpecs) > 0 {
-				reqTests = workitem.RequiredTestsMap(b.RegressionSpecs)
-			}
+			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:            repo,
 				EffectiveConfig: activeEff,
@@ -502,6 +502,9 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			})
 			lastVerify = &vRep
 			if vErr != nil {
+				if vRep.Reason == "required_tests_unmet" {
+					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests)
+				}
 				failCount, sig, excl := summarizeVerifyFailure(vRep, vErr)
 				if _, stallErr := route.RecordFailure(repo.CommonDir, slug, route.FailureObservation{
 					Stage:            route.StageVerify,
@@ -971,6 +974,18 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 		meta = fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin)
 	case m.Reason != "":
 		meta = m.Reason
+	}
+	if len(m.UnmetRequiredTests) > 0 {
+		parts := make([]string, 0, len(m.UnmetRequiredTests))
+		for _, iss := range m.UnmetRequiredTests {
+			parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, iss.Status))
+		}
+		sort.Strings(parts)
+		if meta != "" {
+			meta += "; " + strings.Join(parts, ", ")
+		} else {
+			meta = strings.Join(parts, ", ")
+		}
 	}
 
 	if meta != "" {

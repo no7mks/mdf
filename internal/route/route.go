@@ -164,15 +164,16 @@ func (g GateStatus) IsSatisfied() bool {
 
 // DomainGate captures one domain's evaluated gate state.
 type DomainGate struct {
-	Status         GateStatus  `json:"status"`
-	Candidate      string      `json:"candidate,omitempty"`
-	Cached         bool        `json:"cached,omitempty"`
-	Digest         string      `json:"digest,omitempty"`
-	Reason         string      `json:"reason,omitempty"`
-	MissingModules []string    `json:"missing_modules,omitempty"`
-	FindingsCount  int         `json:"findings_count,omitempty"`
-	DurationMs     int64       `json:"duration_ms,omitempty"`
-	Skip           *SkipRecord `json:"skip,omitempty"`
+	Status             GateStatus                 `json:"status"`
+	Candidate          string                     `json:"candidate,omitempty"`
+	Cached             bool                       `json:"cached,omitempty"`
+	Digest             string                     `json:"digest,omitempty"`
+	Reason             string                     `json:"reason,omitempty"`
+	MissingModules     []string                   `json:"missing_modules,omitempty"`
+	UnmetRequiredTests []verify.RequiredTestIssue `json:"unmet_required_tests,omitempty"`
+	FindingsCount      int                        `json:"findings_count,omitempty"`
+	DurationMs         int64                      `json:"duration_ms,omitempty"`
+	Skip               *SkipRecord                `json:"skip,omitempty"`
 }
 
 // Input configures a single pure read-only route.Evaluate call.
@@ -185,6 +186,7 @@ type Input struct {
 	DeliverySlug    string
 	Until           Stage
 	RemoteLanding   *pr.LandingState
+	RequiredTests   map[string][]string
 	GitRunner       gitprobe.GitRunner
 	Loader          *fact.BlobLoader
 }
@@ -651,6 +653,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 		Probe:           in.Probe,
 		Candidate:       cand,
 		Full:            full,
+		RequiredTests:   in.RequiredTests,
 		GitRunner:       in.GitRunner,
 	})
 	if err != nil {
@@ -659,35 +662,76 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 	if vRes.EmptyScope {
 		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil
 	}
-	dig := computeVerifySkipDigest(vRes)
+	dig := computeVerifySkipDigest(vRes, in.RequiredTests)
 	if vRes.AllCached {
 		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, nil
 	}
 	if skip, ok := matchSkip(st, StageVerify, dig); ok {
 		return DomainGate{
-			Status:         GateSkipped,
-			Candidate:      string(cand),
-			Digest:         dig,
-			Reason:         "skipped (!sudo)",
-			MissingModules: vRes.MissingModules,
-			Skip:           &skip,
+			Status:             GateSkipped,
+			Candidate:          string(cand),
+			Digest:             dig,
+			Reason:             "skipped (!sudo)",
+			MissingModules:     vRes.MissingModules,
+			UnmetRequiredTests: vRes.UnmetRequiredTests,
+			Skip:               &skip,
 		}, nil
 	}
 	if vRes.NoRunnableCommands {
 		return DomainGate{
-			Status:         GatePending,
-			Candidate:      string(cand),
-			Digest:         dig,
-			Reason:         "no_runnable_verify_commands",
-			MissingModules: vRes.MissingModules,
+			Status:             GatePending,
+			Candidate:          string(cand),
+			Digest:             dig,
+			Reason:             "no_runnable_verify_commands",
+			MissingModules:     vRes.MissingModules,
+			UnmetRequiredTests: vRes.UnmetRequiredTests,
 		}, nil
 	}
+	if len(vRes.UnmetRequiredTests) > 0 {
+		hasNotRecorded := false
+		hasUnmet := false
+		hasOtherMiss := false
+		for _, m := range vRes.Modules {
+			if m.CacheHit {
+				continue
+			}
+			switch m.CacheMissReason {
+			case "required_tests_not_recorded":
+				hasNotRecorded = true
+			case "required_tests_unmet":
+				hasUnmet = true
+			default:
+				hasOtherMiss = true
+			}
+		}
+		if hasUnmet && !hasNotRecorded && !hasOtherMiss {
+			return DomainGate{
+				Status:             GateBlocked,
+				Candidate:          string(cand),
+				Digest:             dig,
+				Reason:             "required_tests_unmet",
+				MissingModules:     vRes.MissingModules,
+				UnmetRequiredTests: vRes.UnmetRequiredTests,
+			}, nil
+		}
+		if hasNotRecorded && !hasOtherMiss {
+			return DomainGate{
+				Status:             GatePending,
+				Candidate:          string(cand),
+				Digest:             dig,
+				Reason:             "required_tests_not_recorded",
+				MissingModules:     vRes.MissingModules,
+				UnmetRequiredTests: vRes.UnmetRequiredTests,
+			}, nil
+		}
+	}
 	return DomainGate{
-		Status:         GatePending,
-		Candidate:      string(cand),
-		Digest:         dig,
-		Reason:         "verify_required",
-		MissingModules: vRes.MissingModules,
+		Status:             GatePending,
+		Candidate:          string(cand),
+		Digest:             dig,
+		Reason:             "verify_required",
+		MissingModules:     vRes.MissingModules,
+		UnmetRequiredTests: vRes.UnmetRequiredTests,
 	}, nil
 }
 
@@ -840,7 +884,7 @@ func baseStateError(bs gitprobe.BaseState, targetRef string, isShallow bool) err
 	}
 }
 
-func computeVerifySkipDigest(res verify.CacheCheckResult) string {
+func computeVerifySkipDigest(res verify.CacheCheckResult, requiredTests map[string][]string) string {
 	h := sha256.New()
 	h.Write([]byte("verify-skip-v1\n"))
 	if len(res.Modules) > 0 {
@@ -851,6 +895,20 @@ func computeVerifySkipDigest(res verify.CacheCheckResult) string {
 		}
 	} else {
 		fmt.Fprintf(h, "scope=%s\n", res.InputDigest)
+	}
+	if len(requiredTests) > 0 {
+		modNames := make([]string, 0, len(requiredTests))
+		for m, tests := range requiredTests {
+			if len(tests) > 0 {
+				modNames = append(modNames, m)
+			}
+		}
+		sort.Strings(modNames)
+		for _, m := range modNames {
+			ts := append([]string(nil), requiredTests[m]...)
+			sort.Strings(ts)
+			fmt.Fprintf(h, "req:%s=%s\n", m, strings.Join(ts, ","))
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

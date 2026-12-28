@@ -19,6 +19,7 @@ import (
 	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
+	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/workitem"
 	"github.com/no7mks/mdf/internal/worktree"
 )
@@ -290,6 +291,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
+	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -380,6 +382,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Probe:           probeRes,
 			Projection:      proj,
 			DeliverySlug:    slug,
+			RequiredTests:   reqTests,
 			GitRunner:       gitRunner,
 			Loader:          loader,
 		})
@@ -462,6 +465,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Probe:           probeRes,
 		Projection:      proj,
 		DeliverySlug:    slug,
+		RequiredTests:   reqTests,
 		GitRunner:       gitRunner,
 		Loader:          loader,
 	}, parsed.sudo)
@@ -544,6 +548,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Probe:           probeRes,
 			Projection:      proj,
 			DeliverySlug:    slug,
+			RequiredTests:   reqTests,
 			GitRunner:       gitRunner,
 			Loader:          loader,
 		})
@@ -807,7 +812,29 @@ func guardSupportBackflowGit(gitRunner gitprobe.GitRunner, repoRoot string, eff 
 	return nil
 }
 
+func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue) error {
+	if len(issues) == 0 {
+		return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf("required regression test(s) blocked (%s)", reason))
+	}
+	parts := make([]string, 0, len(issues))
+	for _, iss := range issues {
+		st := iss.Status
+		if st == "" {
+			st = "not_recorded"
+		}
+		parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, st))
+	}
+	slices.Sort(parts)
+	return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+		"required regression test(s) not verified as passed in full suite (%s): %s",
+		reason, strings.Join(parts, ", "),
+	))
+}
+
 func gateHBlockError(plan route.Plan) error {
+	if plan.NextStage == route.StageVerify && (plan.Verify.Reason == "required_tests_unmet" || plan.Verify.Reason == "required_tests_not_recorded") {
+		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+	}
 	switch plan.BlockReason {
 	case "":
 		return nil

@@ -86,46 +86,49 @@ type ModuleReport struct {
 	RerunStrategy        string       `json:"rerun_strategy,omitempty"`
 	PreciseFilter        *bool        `json:"precise_filter,omitempty"`
 	FallbackReason       string       `json:"fallback_reason,omitempty"`
-	RerunTargets         []FailedTest `json:"rerun_targets,omitempty"`
-	UnpassedTargets      []FailedTest `json:"unpassed_targets,omitempty"`
+	RerunTargets         []FailedTest        `json:"rerun_targets,omitempty"`
+	UnpassedTargets      []FailedTest        `json:"unpassed_targets,omitempty"`
+	UnmetRequiredTests   []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
 }
 
 // Report is the structured JSON output payload emitted by mdf verify.
 type Report struct {
-	Mode               string         `json:"mode"`
-	Candidate          Candidate      `json:"candidate"`
-	TargetRef          string         `json:"target_ref"`
-	Branch             string         `json:"branch"`
-	DeliverySlug       string         `json:"delivery_slug,omitempty"`
-	OK                 bool           `json:"ok"`
-	EmptyScope         bool           `json:"empty_scope"`
-	NarrowDiagnostic   bool           `json:"narrow_diagnostic,omitempty"`
-	SuiteComplete      bool           `json:"suite_complete"`
-	FullVerifyRequired bool           `json:"full_verify_required,omitempty"`
-	ConservativeAll    bool           `json:"conservative_all,omitempty"`
-	ExpansionReason    string         `json:"expansion_reason,omitempty"`
-	UnownedPaths       []string       `json:"unowned_paths,omitempty"`
-	DirectModules      []string       `json:"direct_modules,omitempty"`
-	RequiredModules    []string       `json:"required_modules,omitempty"`
-	Waves              [][]string     `json:"waves,omitempty"`
-	DispatchedCommands int            `json:"dispatched_commands"`
-	RerunModules       []string       `json:"rerun_modules,omitempty"`
-	Modules            []ModuleReport `json:"modules,omitempty"`
-	Reason             string         `json:"reason,omitempty"`
-	DivergedPaths      []string       `json:"diverged_paths,omitempty"`
-	Warnings           []string       `json:"warnings,omitempty"`
+	Mode               string              `json:"mode"`
+	Candidate          Candidate           `json:"candidate"`
+	TargetRef          string              `json:"target_ref"`
+	Branch             string              `json:"branch"`
+	DeliverySlug       string              `json:"delivery_slug,omitempty"`
+	OK                 bool                `json:"ok"`
+	EmptyScope         bool                `json:"empty_scope"`
+	NarrowDiagnostic   bool                `json:"narrow_diagnostic,omitempty"`
+	SuiteComplete      bool                `json:"suite_complete"`
+	FullVerifyRequired bool                `json:"full_verify_required,omitempty"`
+	ConservativeAll    bool                `json:"conservative_all,omitempty"`
+	ExpansionReason    string              `json:"expansion_reason,omitempty"`
+	UnownedPaths       []string            `json:"unowned_paths,omitempty"`
+	DirectModules      []string            `json:"direct_modules,omitempty"`
+	RequiredModules    []string            `json:"required_modules,omitempty"`
+	Waves              [][]string          `json:"waves,omitempty"`
+	DispatchedCommands int                 `json:"dispatched_commands"`
+	RerunModules       []string            `json:"rerun_modules,omitempty"`
+	Modules            []ModuleReport      `json:"modules,omitempty"`
+	UnmetRequiredTests []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
+	Reason             string              `json:"reason,omitempty"`
+	DivergedPaths      []string            `json:"diverged_paths,omitempty"`
+	Warnings           []string            `json:"warnings,omitempty"`
 }
 
 // CacheCheckResult is the read-only cache evaluation returned by CheckCache (for Step 4A).
 type CacheCheckResult struct {
-	Candidate          Candidate      `json:"candidate"`
-	EmptyScope         bool           `json:"empty_scope"`
-	AllCached          bool           `json:"all_cached"`
-	NoRunnableCommands bool           `json:"no_runnable_commands,omitempty"`
-	InputDigest        string         `json:"input_digest,omitempty"`
-	RequiredModules    []string       `json:"required_modules,omitempty"`
-	MissingModules     []string       `json:"missing_modules,omitempty"`
-	Modules            []ModuleReport `json:"modules,omitempty"`
+	Candidate          Candidate           `json:"candidate"`
+	EmptyScope         bool                `json:"empty_scope"`
+	AllCached          bool                `json:"all_cached"`
+	NoRunnableCommands bool                `json:"no_runnable_commands,omitempty"`
+	InputDigest        string              `json:"input_digest,omitempty"`
+	RequiredModules    []string            `json:"required_modules,omitempty"`
+	MissingModules     []string            `json:"missing_modules,omitempty"`
+	UnmetRequiredTests []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
+	Modules            []ModuleReport      `json:"modules,omitempty"`
 }
 
 type resolvedContext struct {
@@ -165,12 +168,23 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			return CacheCheckResult{}, err
 		}
 	}
-	if len(opts.Modules) == 0 && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
+	if len(opts.Modules) == 0 && !hasRequiredTests(opts.RequiredTests) && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
 		return CacheCheckResult{
 			Candidate:  rc.candidate,
 			EmptyScope: true,
 			AllCached:  true,
 		}, nil
+	}
+	var unknownReqIssues []RequiredTestIssue
+	for modName, tests := range opts.RequiredTests {
+		if len(tests) == 0 {
+			continue
+		}
+		if _, ok := rc.candCfg.Modules[modName]; !ok {
+			for _, tName := range tests {
+				unknownReqIssues = append(unknownReqIssues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
+			}
+		}
 	}
 	targets := selectTargetModules(opts, rc)
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
@@ -182,6 +196,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			NoRunnableCommands: true,
 			RequiredModules:    targets,
 			MissingModules:     targets,
+			UnmetRequiredTests: unknownReqIssues,
 		}
 		if len(targets) == 0 {
 			res.InputDigest = computeUnownedScopeDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
@@ -192,6 +207,8 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		for _, name := range targets {
 			mod := rc.candCfg.Modules[name]
 			dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
+			issues := requiredTestsIssues(name, opts.RequiredTests[name], ModuleCacheEntry{}, false, dig)
+			res.UnmetRequiredTests = append(res.UnmetRequiredTests, issues...)
 			res.Modules = append(res.Modules, ModuleReport{
 				Name:                 name,
 				Path:                 mod.Path,
@@ -202,6 +219,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 				EffectiveCoverageMin: effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin),
 				CacheHit:             false,
 				CacheMissReason:      "no_runnable_verify_commands",
+				UnmetRequiredTests:   issues,
 			})
 		}
 		return res, nil
@@ -218,6 +236,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 	levels := computeTopoLevels(rc.candCfg.Modules)
 	modByName := make(map[string]ModuleReport, len(targets))
 	var missing []string
+	allUnmet := append([]RequiredTestIssue(nil), unknownReqIssues...)
 	for _, name := range targets {
 		if _, isCovered := coveredBy[name]; isCovered {
 			continue
@@ -226,6 +245,8 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
 		effMin := effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
 		if _, isUncov := uncoveredSet[name]; isUncov {
+			issues := requiredTestsIssues(name, opts.RequiredTests[name], ModuleCacheEntry{}, false, dig)
+			allUnmet = append(allUnmet, issues...)
 			modByName[name] = ModuleReport{
 				Name:                 name,
 				Path:                 mod.Path,
@@ -236,12 +257,18 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 				EffectiveCoverageMin: effMin,
 				CacheHit:             false,
 				CacheMissReason:      "no_runnable_verify_commands",
+				UnmetRequiredTests:   issues,
 			}
 			missing = append(missing, name)
 			continue
 		}
 		entry, exists := cache.Modules[name]
 		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, opts.RequiredTests[name]...)
+		var issues []RequiredTestIssue
+		if !hit && len(opts.RequiredTests[name]) > 0 {
+			issues = requiredTestsIssues(name, opts.RequiredTests[name], entry, exists, dig)
+			allUnmet = append(allUnmet, issues...)
+		}
 		mr := ModuleReport{
 			Name:                 name,
 			Path:                 mod.Path,
@@ -251,6 +278,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			EffectiveCoverageMin: effMin,
 			CacheHit:             hit,
 			CacheMissReason:      missReason,
+			UnmetRequiredTests:   issues,
 		}
 		if hit {
 			mr.Status = "cached"
@@ -300,10 +328,11 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 	return CacheCheckResult{
 		Candidate:          rc.candidate,
 		EmptyScope:         false,
-		AllCached:          len(missing) == 0,
+		AllCached:          len(missing) == 0 && len(unknownReqIssues) == 0,
 		NoRunnableCommands: len(uncovered) > 0,
 		RequiredModules:    targets,
 		MissingModules:     missing,
+		UnmetRequiredTests: allUnmet,
 		Modules:            modReps,
 	}, nil
 }
@@ -643,7 +672,7 @@ func classifyTargetCoverage(
 		if moduleHasRunnableCommands(mod) {
 			continue
 		}
-		if effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin) > 0 {
+		if effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin) > 0 || len(opts.RequiredTests[name]) > 0 {
 			uncovered = append(uncovered, name)
 			continue
 		}
@@ -809,7 +838,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	// Iron Rule 1 & 3: Empty scope -> 0ms silent pass, zero subprocesses, zero store touch.
-	if !narrow && len(opts.RequiredTests) == 0 && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
+	if !narrow && !hasRequiredTests(opts.RequiredTests) && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg))) {
 		rep.OK = true
 		rep.EmptyScope = true
 		return rep, nil
@@ -1065,13 +1094,27 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				cancelled = true
 				break
 			}
+			var summary goTestJSONSummary
+			var jErr error
+			if st.name == "test" && collectGoJSON {
+				summary = newGoTestJSONSummary()
+				jErr = mergeGoTestJSONEvents(&summary, res.Stdout)
+			}
+			var insp junitInspection
+			if st.name == "test" {
+				insp = inspectJUnitReport(opts.Repo.Root, junitOutPath)
+			}
 			if st.name == "test" && len(reqTests) > 0 {
+				goModPath := readGoModulePath(opts.Repo.Root)
 				if collectGoJSON {
-					summary := newGoTestJSONSummary()
-					jErr := mergeGoTestJSONEvents(&summary, res.Stdout)
-					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr)
+					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr, goModPath)
+				} else if insp.Valid {
+					recordedTests = extractRecordedTestsFromParsedJUnit(reqTests, insp.Parsed, goModPath)
 				} else {
-					recordedTests = extractRecordedTestsFromJUnit(reqTests, junitOutPath)
+					recordedTests = make(map[string]string, len(reqTests))
+					for _, t := range reqTests {
+						recordedTests[t] = "missing"
+					}
 				}
 			}
 			sr := StepResult{
@@ -1089,9 +1132,36 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				mr.Reason = st.name + "_failed"
 				failed = true
 				if st.name == "test" {
-					failedTests, suiteErr = collectFailureJUnit(opts.Repo.Root, junitOutPath)
+					if insp.Valid && insp.HasExplicitFailure {
+						failedTests, suiteErr = insp.FailedTests, insp.SuiteError
+					} else {
+						suiteErr = true
+					}
 					mr.FailedTestCount = len(failedTests)
 				}
+				continue
+			}
+			if st.name == "test" && insp.HasExplicitFailure {
+				sr.Status = "failed"
+				sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+				mr.Steps = append(mr.Steps, sr)
+				mr.Status = "failed"
+				mr.FailedStep = st.name
+				mr.Reason = "junit_report_failed"
+				failed = true
+				failedTests, suiteErr = insp.FailedTests, insp.SuiteError
+				mr.FailedTestCount = len(failedTests)
+				continue
+			}
+			if st.name == "test" && collectGoJSON && summary.SawAnyFail {
+				sr.Status = "failed"
+				sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+				mr.Steps = append(mr.Steps, sr)
+				mr.Status = "failed"
+				mr.FailedStep = st.name
+				mr.Reason = "test_failed"
+				failed = true
+				suiteErr = true
 				continue
 			}
 			sr.Status = "passed"
@@ -1283,6 +1353,33 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		modReports[name] = &mrCopy
 	}
 
+	var allUnmet []RequiredTestIssue
+	for _, name := range pending {
+		reqTests := opts.RequiredTests[name]
+		if len(reqTests) == 0 {
+			continue
+		}
+		mr := modReports[name]
+		if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
+			continue
+		}
+		tmpEntry := ModuleCacheEntry{
+			Status:        mr.Status,
+			Selection:     "*",
+			InputDigest:   digests[name].Digest,
+			RecordedTests: outcomes[name].recordedTests,
+		}
+		issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
+		if len(issues) > 0 {
+			mr.UnmetRequiredTests = issues
+			allUnmet = append(allUnmet, issues...)
+			if mr.Status == "passed" {
+				mr.Status = "failed"
+				mr.Reason = "required_tests_unmet"
+			}
+		}
+	}
+
 	for name, coverers := range coveredBy {
 		allOK := true
 		for _, c := range coverers {
@@ -1321,6 +1418,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	rep.Modules = collectModuleReports(targets, modReports)
+	rep.UnmetRequiredTests = allUnmet
 	if len(uncovered) > 0 {
 		msg := noRunnableVerifyMessage(uncovered)
 		rep.Warnings = append(rep.Warnings, msg)
@@ -1332,48 +1430,36 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		rep.Reason = "no_runnable_verify_commands"
 		return rep, errcode.New(ErrVerifyFailed, msg)
 	}
+	formatUnmet := func(issues []RequiredTestIssue) string {
+		parts := make([]string, 0, len(issues))
+		for _, iss := range issues {
+			parts = append(parts, fmt.Sprintf("%s:%s (%s)", iss.Module, iss.Test, iss.Status))
+		}
+		sort.Strings(parts)
+		return strings.Join(parts, ", ")
+	}
 	if anyFailed {
 		rep.OK = false
 		rep.Reason = "verify_failed"
-		return rep, errcode.New(ErrVerifyFailed, "one or more modules failed verification")
+		for _, m := range rep.Modules {
+			if m.Reason == "junit_report_failed" {
+				rep.Reason = "junit_report_failed"
+				break
+			}
+		}
+		msg := "one or more modules failed verification"
+		if len(allUnmet) > 0 {
+			msg += "; required tests unmet: " + formatUnmet(allUnmet)
+		}
+		return rep, errcode.New(ErrVerifyFailed, msg)
+	}
+	if len(allUnmet) > 0 {
+		rep.OK = false
+		rep.Reason = "required_tests_unmet"
+		return rep, errcode.New(ErrVerifyFailed, fmt.Sprintf("required tests unmet: %s", formatUnmet(allUnmet)))
 	}
 	rep.OK = true
 	return rep, nil
-}
-
-func collectFailureJUnit(repoRoot, junitPath string) ([]FailedTest, bool) {
-	info, err := os.Stat(junitPath)
-	if err != nil || info.IsDir() || info.Size() == 0 {
-		return nil, true
-	}
-	parsed, err := ParseJUnitFile(junitPath)
-	if err != nil {
-		return nil, true
-	}
-	if len(parsed.SuiteErrors) > 0 || parsed.RootUnownedError || len(parsed.Failures) == 0 {
-		return nil, true
-	}
-	goModPath := readGoModulePath(repoRoot)
-	seen := make(map[FailedTest]struct{}, len(parsed.Failures))
-	var out []FailedTest
-	for _, f := range parsed.Failures {
-		pkgHint := ""
-		if goModPath != "" {
-			for _, id := range []string{f.Classname, f.SuitePackage, f.SuiteName} {
-				s := strings.TrimSpace(strings.ReplaceAll(id, "\\", "/"))
-				if s == goModPath || (strings.HasPrefix(s, goModPath+"/") && !strings.ContainsAny(s, " \t")) {
-					pkgHint = s
-					break
-				}
-			}
-		}
-		ft := FailedTest{Pkg: pkgHint, Name: f.Name}
-		if _, dup := seen[ft]; !dup {
-			seen[ft] = struct{}{}
-			out = append(out, ft)
-		}
-	}
-	return out, false
 }
 
 func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Report, error) {
@@ -1548,9 +1634,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			summary := newGoTestJSONSummary()
 			dispatched := 0
 			anyCmdFailed := false
+			anyJUnitFailed := false
 			var jsonErr error
 
-			for _, inv := range invs {
+			for invIdx, inv := range invs {
 				if mCtx.Err() != nil {
 					mr.Status = "not_run"
 					mr.Reason = "fail_fast_aborted"
@@ -1558,10 +1645,11 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				}
 				dispatched++
 				mr.Dispatched = true
+				invJUnit := filepath.Join(modTmp, fmt.Sprintf("junit-%d.xml", invIdx))
 				invEnv := append(append([]string(nil), inv.Env...),
 					"MDF_RERUN_TESTS", // unset inherited MDF_RERUN_TESTS
 					"MDF_COVERAGE_OUT",
-					"MDF_JUNIT_XML="+junitOut,
+					"MDF_JUNIT_XML="+invJUnit,
 				)
 				res, runErr := rc.runner.Run(mCtx, CommandSpec{
 					Dir:  opts.Repo.Root,
@@ -1582,10 +1670,16 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				if err := mergeGoTestJSONEvents(&summary, res.Stdout); err != nil {
 					jsonErr = err
 				}
-				if runErr != nil || res.ExitCode != 0 {
+				insp := inspectJUnitReport(opts.Repo.Root, invJUnit)
+				if insp.HasExplicitFailure {
+					anyJUnitFailed = true
+				}
+				if runErr != nil || res.ExitCode != 0 || insp.HasExplicitFailure {
 					sr.Status = "failed"
 					sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
-					anyCmdFailed = true
+					if runErr != nil || res.ExitCode != 0 {
+						anyCmdFailed = true
+					}
 				} else {
 					sr.Status = "passed"
 				}
@@ -1594,12 +1688,15 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 
 			unpassed := findUnpassedTargets(plan.Targets, summary)
 			mr.UnpassedTargets = unpassed
-			if anyCmdFailed || summary.SawAnyFail || jsonErr != nil || len(unpassed) > 0 {
+			if anyCmdFailed || anyJUnitFailed || summary.SawAnyFail || jsonErr != nil || len(unpassed) > 0 {
 				mr.Status = "failed"
 				mr.FailedStep = "test"
-				if len(unpassed) > 0 || jsonErr != nil {
+				switch {
+				case anyJUnitFailed && !anyCmdFailed && !summary.SawAnyFail && jsonErr == nil:
+					mr.Reason = "junit_report_failed"
+				case len(unpassed) > 0 || jsonErr != nil:
 					mr.Reason = "rerun_target_not_passed"
-				} else {
+				default:
 					mr.Reason = "test_failed"
 				}
 				return mr, dispatched
@@ -1652,6 +1749,15 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			mr.Status = "failed"
 			mr.FailedStep = "test"
 			mr.Reason = "test_failed"
+			return mr, 1
+		}
+		if insp := inspectJUnitReport(opts.Repo.Root, junitOut); insp.HasExplicitFailure {
+			sr.Status = "failed"
+			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			mr.Steps = append(mr.Steps, sr)
+			mr.Status = "failed"
+			mr.FailedStep = "test"
+			mr.Reason = "junit_report_failed"
 			return mr, 1
 		}
 		sr.Status = "passed"
@@ -1746,9 +1852,17 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		rep.OK = false
 		rep.Reason = "rerun_failed"
 		for _, m := range rep.Modules {
-			if m.Reason == "rerun_target_not_passed" {
-				rep.Reason = "rerun_target_not_passed"
+			if m.Reason == "junit_report_failed" {
+				rep.Reason = "junit_report_failed"
 				break
+			}
+		}
+		if rep.Reason == "rerun_failed" {
+			for _, m := range rep.Modules {
+				if m.Reason == "rerun_target_not_passed" {
+					rep.Reason = "rerun_target_not_passed"
+					break
+				}
 			}
 		}
 		return rep, errcode.New(ErrVerifyFailed, "targeted rerun failed")

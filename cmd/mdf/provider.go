@@ -571,3 +571,13 @@ func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (pr
 
 	return out, nil
 }
+
+func resolveDeliveryRequiredTests(commonDir, slug string, cliSpecs []workitem.RegressionSpec) map[string][]string {
+	var bindingSpecs []workitem.RegressionSpec
+	if slug != "" {
+		if b, ok, _ := workitem.ReadDeliveryBinding(commonDir, slug); ok {
+			bindingSpecs = b.RegressionSpecs
+		}
+	}
+	return workitem.RequiredTestsMap(workitem.MergeRegressionSpecs(bindingSpecs, cliSpecs))
+}
