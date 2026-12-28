@@ -933,6 +933,7 @@ func TestRegressionSpecCodecAndLegacy_177(t *testing.T) {
 		`Regression: app:test_q["a"]`,
 		`Regression: app:test_a[1:2, 3:4]`,
 		`Regression: app:test_a]b[`,
+		`Regression: app:tests/a/test_ip.py::test_ip[[]`,
 		`Regression: "core:TestA"trailing`,
 		`Regression: 'core:TestA'trailing`,
 	} {
@@ -961,6 +962,8 @@ func TestRegressionSpecCodecAndLegacy_177(t *testing.T) {
 		{Module: "api", Test: "pkg/api/api_test.go::Test With Space"},
 		{Module: "app", Test: `pkg/a/a_test.go::TestOuter/case::id`},
 		{Module: "app", Test: `test_bs\x`},
+		{Module: "app", Test: `tests/a/test_ip.py::test_ip[[]`},
+		{Module: "app", Test: `tests/a/test_ip.py::test_ip[::1, "a", 'b';c]`},
 	}
 	for _, sp := range roundTripCases {
 		encoded := FormatRegressionSpec(sp)
@@ -1009,5 +1012,24 @@ func TestRegressionSpecCodecAndLegacy_177(t *testing.T) {
 	}
 	if fixCmd := FormatFixRecoveryCommand("#88", "acme/repo"); fixCmd != "mdf fix '#88' --repo acme/repo" {
 		t.Fatalf("FormatFixRecoveryCommand = %q", fixCmd)
+	}
+
+	// Finding 6: error summary lists only unmet tests, while recovery command carries ALL required specs.
+	twoSpecs := []RegressionSpec{{Module: "app", Test: "one"}, {Module: "app", Test: "two"}}
+	_, err = ValidateBugRegression(twoSpecs, map[string]map[string]string{
+		"app": {"one": "passed"},
+	})
+	testutil.AssertErrCode(t, err, ErrWorkItemBlocked)
+	if err != nil {
+		if strings.Contains(err.Error(), "app:one (") {
+			t.Errorf("error summary must only list unmet test, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "app:two (not_recorded)") {
+			t.Errorf("error summary must list app:two (not_recorded), got %q", err.Error())
+		}
+		wantCmd := "mdf verify --no-cache --require-test app:one --require-test app:two"
+		if !strings.Contains(err.Error(), wantCmd) {
+			t.Errorf("recovery command must carry all specs %q, got %q", wantCmd, err.Error())
+		}
 	}
 }

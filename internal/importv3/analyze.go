@@ -1637,7 +1637,47 @@ func normalizeTestFilePath(raw string) string {
 	return clean
 }
 
-func qualifyTestID(normFile, tid string) string {
+func readGoModulePathFromMaps(maps ...map[string][]byte) string {
+	for _, m := range maps {
+		data, ok := m["go.mod"]
+		if !ok {
+			continue
+		}
+		for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+			line := strings.TrimSpace(raw)
+			if idx := strings.Index(line, "//"); idx >= 0 {
+				line = strings.TrimSpace(line[:idx])
+			}
+			if strings.HasPrefix(line, "module ") {
+				mod := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "module ")), `"`)
+				if mod != "" {
+					return mod
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isSameGoDirQualified(dir, tid string) bool {
+	if dir == "" || dir == "." {
+		return false
+	}
+	if left, right, ok := strings.Cut(tid, "::"); ok && right != "" {
+		return !strings.ContainsAny(left, " \t") && strings.HasSuffix(left, "/"+dir)
+	}
+	limit := len(tid)
+	if br := strings.IndexByte(tid, '['); br >= 0 {
+		limit = br
+	}
+	if dot := strings.LastIndexByte(tid[:limit], '.'); dot > 0 && dot+1 < len(tid) {
+		left, right := tid[:dot], tid[dot+1:]
+		return !strings.ContainsAny(left, " \t") && !strings.ContainsAny(right, " \t/") && strings.HasSuffix(left, "/"+dir)
+	}
+	return false
+}
+
+func qualifyTestID(normFile, tid, goModPath string) string {
 	if normFile == "" {
 		return tid
 	}
@@ -1645,7 +1685,20 @@ func qualifyTestID(normFile, tid string) string {
 		return tid
 	}
 	if strings.HasSuffix(strings.ToLower(normFile), ".go") {
-		if dir := path.Dir(normFile); dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") {
+		dir := strings.Trim(path.Dir(normFile), "/")
+		if dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") {
+			return tid
+		}
+		if goModPath != "" {
+			pkgImport := goModPath
+			if dir != "" && dir != "." {
+				pkgImport = goModPath + "/" + dir
+			}
+			if (strings.HasPrefix(tid, pkgImport+"::") && len(tid) > len(pkgImport)+2) ||
+				(strings.HasPrefix(tid, pkgImport+".") && len(tid) > len(pkgImport)+1) {
+				return tid
+			}
+		} else if isSameGoDirQualified(dir, tid) {
 			return tid
 		}
 	}
@@ -1684,6 +1737,11 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 			}
 		}
 
+		goModPath := readGoModulePathFromMaps(trunkFiles, developFiles, planningFiles)
+		if inFlight {
+			goModPath = readGoModulePathFromMaps(developFiles, trunkFiles, planningFiles)
+		}
+
 		links := parseMdfTestLinks(cur.body)
 		var specs []workitem.RegressionSpec
 		var removed []RemovedBugTest
@@ -1700,7 +1758,7 @@ func classifyBugs(trunkFiles, developFiles, planningFiles map[string][]byte, a *
 				if mod == "" || tid == "" {
 					continue
 				}
-				qualified := qualifyTestID(normalizeTestFilePath(lnk.File), tid)
+				qualified := qualifyTestID(normalizeTestFilePath(lnk.File), tid, goModPath)
 				sp := workitem.RegressionSpec{Module: mod, Test: qualified}
 				if _, err := workitem.ParseSingleRegressionSpec(workitem.FormatRegressionSpec(sp)); err == nil {
 					specs = append(specs, sp)

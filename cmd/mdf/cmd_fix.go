@@ -189,28 +189,80 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 		return ""
 	}
 
+	var restoreHook deliverRestoreBindingFunc
 	var preResolvedClient forge.WorkItemClient
 	var preResolvedHasForge bool
 	if parsed.itemID == "" && curKind == scope.BranchDelivery && curSlug != "" {
 		if _, hasBinding, _ := workitem.ReadDeliveryBinding(repo.CommonDir, curSlug); !hasBinding {
-			client, _, hasForge, cErr := resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
-			if cErr != nil && parsed.repoSlug != "" {
-				return cErr
+			if parsed.repoSlug != "" {
+				if _, _, _, cErr := resolveWorkItemClient(wiDeps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef); cErr != nil {
+					return cErr
+				}
 			}
-			if cErr == nil && hasForge && client != nil {
-				preResolvedClient = client
-				preResolvedHasForge = true
-				existingMeta, _ := readDeliveryMetaForBranch(repo.CommonDir, curBranch)
-				recID, cands := recoverUniqueWorkItemRef(gitRunner, repo.Root, curBranch, readHeadOID(), existingMeta.IssueRef, client)
-				if len(cands) > 1 {
-					return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
-						"multiple work item references found on branch %q (%s); refusing to guess — specify 'mdf fix <#id>' explicitly",
-						curBranch, strings.Join(cands, ", "),
-					))
+			restoreHook = func(rCtx context.Context, rRepo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, rSlug string, wiClient forge.WorkItemClient) (bool, []string, error) {
+				if _, stillMissing := func() (workitem.DeliveryBinding, bool) {
+					b, ok, _ := workitem.ReadDeliveryBinding(rRepo.CommonDir, rSlug)
+					return b, !ok
+				}(); !stillMissing {
+					return false, nil, nil
 				}
-				if recID != "" {
-					parsed.itemID = recID
+				if wiClient != nil {
+					existingMeta, _ := readDeliveryMetaForBranch(rRepo.CommonDir, probeRes.Branch)
+					recID, cands := recoverUniqueWorkItemRef(gitRunner, rRepo.Root, probeRes.Branch, probeRes.HeadOID, existingMeta.IssueRef, wiClient)
+					if len(cands) > 1 {
+						return false, nil, errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
+							"multiple work item references found on branch %q (%s); refusing to guess — leave a single reference in HEAD commit or start an explicit branch",
+							probeRes.Branch, strings.Join(cands, ", "),
+						))
+					}
+					if recID != "" {
+						item, gErr := wiClient.GetWorkItem(rCtx, recID)
+						if gErr != nil {
+							return false, nil, errcode.Wrap(workitem.ErrWorkItemBlocked, fmt.Sprintf("cannot verify work item %s readiness (dependency state unknown)", recID), gErr)
+						}
+						if err := workitem.ValidateStartReadiness(item, workitem.StartCheckOptions{
+							RequireBug: true,
+							Partial:    true,
+						}); err != nil {
+							return false, nil, err
+						}
+						issueSpecs, sErr := workitem.ParseBugRegressionSpecs(item.Body, nil)
+						if sErr != nil {
+							return false, nil, sErr
+						}
+						binding := workitem.DeliveryBinding{
+							ItemID:          item.ID,
+							Kind:            forge.KindBug,
+							Title:           item.Title,
+							Partial:         parsed.partial,
+							RegressionSpecs: workitem.MergeRegressionSpecs(issueSpecs, parsed.requireTests),
+							Degraded:        item.Degraded,
+						}
+						if err := workitem.WriteDeliveryBinding(rRepo.CommonDir, rSlug, binding); err != nil {
+							return false, nil, err
+						}
+						var warns []string
+						warns = append(warns, item.Warnings...)
+						if item.Status == forge.StatusBacklog {
+							warns = append(warns, syncWorkItemStatusBestEffort(rCtx, wiClient, item.ID, forge.StatusInProgress)...)
+						}
+						return true, warns, nil
+					}
 				}
+				if parsed.partial || len(parsed.requireTests) > 0 {
+					var prevBinding workitem.DeliveryBinding
+					if meta, ok := readDeliveryMetaForBranch(rRepo.CommonDir, probeRes.Branch); ok {
+						prevBinding.ItemID = meta.IssueRef
+					}
+					prevBinding.Kind = forge.KindBug
+					prevBinding.Partial = parsed.partial
+					prevBinding.RegressionSpecs = workitem.MergeRegressionSpecs(parsed.requireTests)
+					if err := workitem.WriteDeliveryBinding(rRepo.CommonDir, rSlug, prevBinding); err != nil {
+						return false, nil, err
+					}
+					return true, nil, nil
+				}
+				return false, nil, nil
 			}
 		}
 	}
@@ -351,7 +403,7 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 		if curKind != scope.BranchDelivery || curSlug == "" {
 			return errcode.New(errcode.ErrInvalidUsage, "mdf fix requires <#id> when not on an active delivery branch")
 		}
-		if parsed.partial || len(parsed.requireTests) > 0 {
+		if restoreHook == nil && (parsed.partial || len(parsed.requireTests) > 0) {
 			prevBinding, _, _ := workitem.ReadDeliveryBinding(repo.CommonDir, curSlug)
 			if prevBinding.ItemID == "" {
 				if meta, ok := readDeliveryMetaForBranch(repo.CommonDir, curBranch); ok {
@@ -395,5 +447,5 @@ func runFix(ctx *Context, args []string, wiDeps workItemDeps, prDeps prWatchDeps
 		WorkDir:  deliverWorkDir,
 		Registry: ctx.Registry,
 	}
-	return runDeliverWithContext(deliverCtx, deliverArgs, false, prDeps, extraWarnings)
+	return runDeliverWithContextHook(deliverCtx, deliverArgs, false, prDeps, extraWarnings, restoreHook)
 }

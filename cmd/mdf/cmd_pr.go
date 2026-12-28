@@ -389,7 +389,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if err := gateHBlockErrorForPR(plan, parsed.draft); err != nil {
+		if err := gateHBlockErrorForPR(plan, parsed.draft, reqTests); err != nil {
 			return err
 		}
 		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -474,7 +474,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
+	if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 		// Only when cache might be absent (W == H and only missing domain cache, NOT B==H / W!=H / check_failed),
 		// run zero-.git-write remote probe before deciding whether to fetch.
 		if plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
@@ -557,7 +557,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if blockErr := gateHBlockErrorForPR(plan, parsed.draft); blockErr != nil {
+		if blockErr := gateHBlockErrorForPR(plan, parsed.draft, reqTests); blockErr != nil {
 			return blockErr
 		}
 		wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -713,14 +713,14 @@ func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReas
 	return route.Evaluate(ctx, in)
 }
 
-func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
+func gateHBlockErrorForPR(plan route.Plan, draft bool, fullReq ...map[string][]string) error {
 	if plan.Flow == "release" && plan.BlockReason == "release_not_published" {
 		if draft {
 			return nil
 		}
 		return errcode.New(errcode.ErrDeliveryBlocked, "release branch must be published before submitting a non-draft PR into trunk (pass --draft for candidate review or run 'mdf publish')")
 	}
-	return gateHBlockError(plan)
+	return gateHBlockError(plan, fullReq...)
 }
 
 // guardSupportBackflow prevents support/* maintenance delivery branches (including after cache deletion)
@@ -815,7 +815,17 @@ func guardSupportBackflowGit(gitRunner gitprobe.GitRunner, repoRoot string, eff 
 	return nil
 }
 
-func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue) error {
+func specsFromRequiredMap(req map[string][]string) []workitem.RegressionSpec {
+	var out []workitem.RegressionSpec
+	for mod, tests := range req {
+		for _, t := range tests {
+			out = append(out, workitem.RegressionSpec{Module: mod, Test: t})
+		}
+	}
+	return workitem.MergeRegressionSpecs(out)
+}
+
+func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue, fullReq ...map[string][]string) error {
 	if len(issues) == 0 {
 		return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf("required regression test(s) blocked (%s)", reason))
 	}
@@ -827,7 +837,7 @@ func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue)
 		return strings.Compare(a.Test, b.Test)
 	})
 	parts := make([]string, 0, len(sorted))
-	specs := make([]workitem.RegressionSpec, 0, len(sorted))
+	issueSpecs := make([]workitem.RegressionSpec, 0, len(sorted))
 	hasUnconfirmed := false
 	for _, iss := range sorted {
 		st := iss.Status
@@ -838,8 +848,14 @@ func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue)
 			hasUnconfirmed = true
 		}
 		sp := workitem.RegressionSpec{Module: iss.Module, Test: iss.Test}
-		specs = append(specs, sp)
+		issueSpecs = append(issueSpecs, sp)
 		parts = append(parts, fmt.Sprintf("%s (%s)", workitem.FormatRegressionSpec(sp), st))
+	}
+	recoverySpecs := issueSpecs
+	if len(fullReq) > 0 && len(fullReq[0]) > 0 {
+		if merged := specsFromRequiredMap(fullReq[0]); len(merged) > 0 {
+			recoverySpecs = merged
+		}
 	}
 	note := ""
 	if hasUnconfirmed {
@@ -847,13 +863,13 @@ func requiredTestsBlockedError(reason string, issues []verify.RequiredTestIssue)
 	}
 	return errcode.New(workitem.ErrWorkItemBlocked, fmt.Sprintf(
 		"required regression test(s) not verified as passed in full suite (%s): %s%s; run '%s'",
-		reason, strings.Join(parts, ", "), note, workitem.FormatVerifyRecoveryCommand(specs),
+		reason, strings.Join(parts, ", "), note, workitem.FormatVerifyRecoveryCommand(recoverySpecs),
 	))
 }
 
-func gateHBlockError(plan route.Plan) error {
+func gateHBlockError(plan route.Plan, fullReq ...map[string][]string) error {
 	if plan.NextStage == route.StageVerify && (plan.Verify.Reason == "required_tests_unmet" || plan.Verify.Reason == "required_tests_not_recorded") {
-		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+		return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests, fullReq...)
 	}
 	switch plan.BlockReason {
 	case "":

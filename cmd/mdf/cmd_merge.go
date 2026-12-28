@@ -306,7 +306,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if err != nil {
 			return err
 		}
-		if err := gateHBlockError(plan); err != nil {
+		if err := gateHBlockError(plan, reqTests); err != nil {
 			return err
 		}
 		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -393,7 +393,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 
-	if blockErr := gateHBlockError(plan); blockErr != nil {
+	if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
 		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
 			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)

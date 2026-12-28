@@ -1107,9 +1107,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			if st.name == "test" && len(reqTests) > 0 {
 				goModPath := readGoModulePath(opts.Repo.Root)
 				if collectGoJSON {
-					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr, goModPath)
+					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr, goModPath, name, rc.candCfg.Modules)
 				} else if insp.Valid {
-					recordedTests = extractRecordedTestsFromParsedJUnit(reqTests, insp.Parsed, goModPath)
+					recordedTests = extractRecordedTestsFromParsedJUnit(reqTests, insp.Parsed, goModPath, name, rc.candCfg.Modules)
 				} else {
 					recordedTests = make(map[string]string, len(reqTests))
 					for _, t := range reqTests {

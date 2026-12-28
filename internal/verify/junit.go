@@ -935,13 +935,28 @@ type testTargetQualifier struct {
 	IsGoDot   bool
 }
 
-func isNonGoTestFilePath(norm string) bool {
-	switch strings.ToLower(path.Ext(norm)) {
-	case ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".sh", ".spec":
-		return true
-	default:
+func isDigits(s string) bool {
+	if s == "" {
 		return false
 	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLikelyFileExt(norm string) bool {
+	ext := path.Ext(norm)
+	if ext == "" || len(ext) == 1 {
+		return false
+	}
+	suf := ext[1:]
+	if isDigits(suf) || (suf[0] == 'v' && isDigits(suf[1:])) {
+		return false
+	}
+	return true
 }
 
 func normJUnitFile(raw string) string {
@@ -956,8 +971,25 @@ func normJUnitFile(raw string) string {
 	return clean
 }
 
+// effectiveJUnitCaseFile prefers a directory-qualified path from either testcase.file or
+// testsuite.file so a bare testcase basename never shadows a directory-qualified suite file.
+func effectiveJUnitCaseFile(c junitCaseStatus) string {
+	cf := normJUnitFile(c.File)
+	sf := normJUnitFile(c.SuiteFile)
+	if strings.Contains(cf, "/") {
+		return cf
+	}
+	if strings.Contains(sf, "/") {
+		return sf
+	}
+	if cf != "" {
+		return cf
+	}
+	return sf
+}
+
 func junitCaseHasIdentity(c junitCaseStatus) bool {
-	if normJUnitFile(c.File) != "" || normJUnitFile(c.SuiteFile) != "" {
+	if effectiveJUnitCaseFile(c) != "" {
 		return true
 	}
 	if strings.TrimSpace(c.Classname) != "" || strings.TrimSpace(c.SuitePackage) != "" {
@@ -967,11 +999,26 @@ func junitCaseHasIdentity(c junitCaseStatus) bool {
 	return strings.ContainsAny(sn, "/.")
 }
 
-func splitPytestClass(testName string) (clsSuffix, bareName string) {
-	if idx := strings.LastIndex(testName, "::"); idx > 0 && idx+2 < len(testName) {
-		return testName[:idx], testName[idx+2:]
+// splitClassAndMethodOutsideBrackets splits "Class::method" or "A::B::method" ONLY when "::"
+// appears before the first '[' so literal "::" inside parameterized IDs (e.g. test_ip[::1]) is never split.
+func splitClassAndMethodOutsideBrackets(testName string) (cls, method string, ok bool) {
+	limit := len(testName)
+	if br := strings.IndexByte(testName, '['); br >= 0 {
+		limit = br
 	}
-	return "", testName
+	idx := strings.LastIndex(testName[:limit], "::")
+	if idx <= 0 || idx+2 >= len(testName) {
+		return "", "", false
+	}
+	return testName[:idx], testName[idx+2:], true
+}
+
+func fileOwnedByOtherModule(modName, normFile string, mods map[string]config.ModuleConfig) bool {
+	if modName == "" || normFile == "" || len(mods) == 0 {
+		return false
+	}
+	owner, _, ok := longestModuleMatch(normFile, mods)
+	return ok && owner != modName
 }
 
 func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
@@ -997,7 +1044,8 @@ func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
 				IsGoFile:  true,
 			}
 		}
-		if norm != "" && isNonGoTestFilePath(norm) {
+		isGoModPkg := goModPath != "" && (norm == goModPath || strings.HasPrefix(norm, goModPath+"/"))
+		if norm != "" && !isGoModPkg && isLikelyFileExt(norm) {
 			return testTargetQualifier{
 				RawQual:  rawQual,
 				NormFile: norm,
@@ -1042,7 +1090,7 @@ func worstTestStatus(cur, next string) string {
 	return cur
 }
 
-func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary, parseErr error, goModPath string) map[string]string {
+func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary, parseErr error, goModPath, modName string, mods map[string]config.ModuleConfig) map[string]string {
 	out := make(map[string]string, len(targets))
 	if parseErr != nil {
 		for _, t := range targets {
@@ -1083,12 +1131,20 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 		q := matchGoPkgQualifier(t, goModPath)
 		switch {
 		case q.IsFile:
+			if fileOwnedByOtherModule(modName, q.NormFile, mods) {
+				out[t] = "missing"
+				continue
+			}
 			if sawBareName(q.TestName) {
 				out[t] = "unconfirmed"
 			} else {
 				out[t] = "missing"
 			}
 		case q.IsGoFile:
+			if fileOwnedByOtherModule(modName, q.NormFile, mods) {
+				out[t] = "missing"
+				continue
+			}
 			if q.PkgImport == "" {
 				if sawBareName(q.TestName) {
 					out[t] = "unconfirmed"
@@ -1178,7 +1234,7 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	for _, cand := range []string{
 		relGoPkgID(c.Classname, goModPath),
 		relGoPkgID(c.SuitePackage, goModPath),
-		goFilePkgID(c.File, goModPath),
+		goFilePkgID(effectiveJUnitCaseFile(c), goModPath),
 		relGoPkgID(c.SuiteName, goModPath),
 	} {
 		if cand != "" {
@@ -1210,7 +1266,29 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	return ids
 }
 
-func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath string) map[string]string {
+func explicitGoPkgMatch(c junitCaseStatus, goModPath, pkgImport, relDir string) bool {
+	// Never treat an ambiguous short classname without explicit package/dir identity as a Go package match.
+	if pkgImport != "" {
+		for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
+			if fullGoPkgID(cand, goModPath) == pkgImport || relGoPkgID(cand, goModPath) == pkgImport {
+				return true
+			}
+		}
+	}
+	if relDir != "" && relDir != "." {
+		sp := strings.Trim(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(c.SuitePackage, "\\", "/")), "./"), "/")
+		if sp == relDir {
+			return true
+		}
+		sn := strings.Trim(strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(c.SuiteName, "\\", "/")), "./"), "/")
+		if sn == relDir && strings.Contains(relDir, "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResult, goModPath, modName string, mods map[string]config.ModuleConfig) map[string]string {
 	out := make(map[string]string, len(targets))
 	for _, t := range targets {
 		// Preserve literal full test names (including "::" inside Go subtest names) before package-qualifier parsing.
@@ -1227,57 +1305,66 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 			continue
 		}
 		q := matchGoPkgQualifier(t, goModPath)
+		if (q.IsFile || q.IsGoFile) && fileOwnedByOtherModule(modName, q.NormFile, mods) {
+			out[t] = "missing"
+			continue
+		}
 		anyMatched := false
 		sawUnconfirmed := false
-		clsSuffix, bareName := "", q.TestName
+		clsPart, methodPart, hasClsMethod := "", "", false
 		baseDotted := ""
 		if q.IsFile {
-			clsSuffix, bareName = splitPytestClass(q.TestName)
+			clsPart, methodPart, hasClsMethod = splitClassAndMethodOutsideBrackets(q.TestName)
 			baseDotted = strings.ReplaceAll(strings.TrimSuffix(q.NormFile, path.Ext(q.NormFile)), "/", ".")
 		}
 		for _, c := range parsed.Cases {
 			matched := false
-			caseFile := normJUnitFile(c.File)
-			if caseFile == "" {
-				caseFile = normJUnitFile(c.SuiteFile)
-			}
+			caseFile := effectiveJUnitCaseFile(c)
 			switch {
 			case q.IsFile:
-				dottedCls := strings.ReplaceAll(clsSuffix, "::", ".")
+				dottedCls := strings.ReplaceAll(clsPart, "::", ".")
+				// Priority 1: exact verbatim name comparison (never strip "::" inside "[...]").
+				if c.Name == q.TestName {
+					if caseFile != "" {
+						if caseFile == q.NormFile {
+							matched = true
+						} else if strings.Contains(caseFile, "/") || !strings.Contains(q.NormFile, "/") {
+							continue
+						} else if c.Classname == baseDotted {
+							matched = true
+						} else if c.Classname == "" && c.SuitePackage == "" {
+							sawUnconfirmed = true
+						}
+					} else if c.Classname == baseDotted {
+						matched = true
+					} else if !junitCaseHasIdentity(c) {
+						sawUnconfirmed = true
+					}
+					break
+				}
+				// Priority 2: class + method ONLY when "::" sits outside "[...]" and explicit classname confirms it.
+				if !hasClsMethod || c.Name != methodPart {
+					continue
+				}
 				if caseFile != "" {
 					if caseFile == q.NormFile {
-						if c.Name == q.TestName {
+						switch {
+						case c.Classname == clsPart || c.Classname == dottedCls || c.Classname == baseDotted+"."+dottedCls:
 							matched = true
-						} else if clsSuffix != "" && c.Name == bareName {
-							if c.Classname == "" || c.Classname == clsSuffix || c.Classname == baseDotted+"."+dottedCls || strings.HasSuffix(c.Classname, "."+dottedCls) {
-								matched = true
-							}
+						case c.Classname == "":
+							sawUnconfirmed = true
 						}
 					} else if strings.Contains(caseFile, "/") || !strings.Contains(q.NormFile, "/") {
 						continue
-					} else if c.Name == q.TestName && c.Classname == baseDotted {
+					} else if c.Classname == baseDotted+"."+dottedCls {
 						matched = true
-					} else if clsSuffix != "" && c.Name == bareName && c.Classname == baseDotted+"."+dottedCls {
-						matched = true
-					} else if (c.Name == q.TestName || c.Name == bareName) && c.Classname == "" && c.SuitePackage == "" {
+					} else if c.Classname == "" && c.SuitePackage == "" {
 						sawUnconfirmed = true
 					}
-				} else {
-					if clsSuffix == "" && c.Name == q.TestName {
-						if c.Classname == baseDotted {
-							matched = true
-						} else if !junitCaseHasIdentity(c) {
-							sawUnconfirmed = true
-						}
-					} else if clsSuffix != "" && c.Name == bareName {
-						if c.Classname == baseDotted+"."+dottedCls {
-							matched = true
-						} else if !junitCaseHasIdentity(c) {
-							sawUnconfirmed = true
-						}
-					} else if c.Name == q.TestName && !junitCaseHasIdentity(c) {
-						sawUnconfirmed = true
-					}
+				} else if c.Classname == baseDotted+"."+dottedCls {
+					matched = true
+				} else if !junitCaseHasIdentity(c) {
+					sawUnconfirmed = true
 				}
 			case q.IsGoFile:
 				if c.Name != q.TestName {
@@ -1291,24 +1378,18 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 					}
 				} else {
 					relDir := strings.Trim(path.Dir(q.NormFile), "/")
-					if q.PkgImport != "" {
-						for _, id := range junitCasePkgIDs(c, goModPath) {
-							if id == q.PkgImport {
-								matched = true
+					if explicitGoPkgMatch(c, goModPath, q.PkgImport, relDir) {
+						matched = true
+					} else if strings.TrimSpace(c.SuitePackage) == "" {
+						// Missing package/dir identity (including bare filename or ambiguous short classname).
+						hasFullOrDirPkg := false
+						for _, cand := range []string{c.Classname, c.SuiteName} {
+							if fullGoPkgID(cand, goModPath) != "" || relGoPkgID(cand, goModPath) != "" {
+								hasFullOrDirPkg = true
 								break
 							}
 						}
-					} else if relDir != "" && relDir != "." {
-						if c.SuitePackage == relDir || c.Classname == relDir || c.SuiteName == relDir {
-							matched = true
-						}
-					} else if caseFile == q.NormFile && !junitCaseHasIdentity(c) {
-						matched = true
-					}
-					if !matched {
-						if caseFile != "" && !strings.Contains(caseFile, "/") && c.Classname == "" && c.SuitePackage == "" && !strings.Contains(c.SuiteName, "/") {
-							sawUnconfirmed = true
-						} else if !junitCaseHasIdentity(c) {
+						if !hasFullOrDirPkg {
 							sawUnconfirmed = true
 						}
 					}

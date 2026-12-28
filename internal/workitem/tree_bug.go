@@ -345,12 +345,27 @@ func needsRegressionQuoting(s string) bool {
 	return strings.ContainsAny(s, " \t\r\n,;\"'`\\")
 }
 
+func hasUnbalancedBrackets(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '[' {
+			depth++
+		} else if s[i] == ']' {
+			depth--
+			if depth < 0 {
+				return true
+			}
+		}
+	}
+	return depth != 0
+}
+
 // FormatRegressionSpec renders a RegressionSpec in the canonical reversible form:
-// simple "<module>:<test>" when free of whitespace, separators, quotes, or backslashes,
+// simple "<module>:<test>" when unambiguous for the bare grammar,
 // otherwise a double-quoted Go/JSON-escaped string.
 func FormatRegressionSpec(sp RegressionSpec) string {
 	raw := sp.Module + ":" + sp.Test
-	if needsRegressionQuoting(sp.Module) || needsRegressionQuoting(sp.Test) {
+	if needsRegressionQuoting(sp.Module) || needsRegressionQuoting(sp.Test) || hasUnbalancedBrackets(raw) {
 		return strconv.Quote(raw)
 	}
 	return raw
@@ -646,7 +661,6 @@ func ValidateBugRegression(specs []RegressionSpec, recorded map[string]map[strin
 		return []string{"no_regression_test_declared"}, nil
 	}
 	var failures []string
-	var unmetSpecs []RegressionSpec
 	hasUnconfirmed := false
 	for _, sp := range specs {
 		status := ""
@@ -662,7 +676,6 @@ func ValidateBugRegression(specs []RegressionSpec, recorded map[string]map[strin
 		if status == "unconfirmed" {
 			hasUnconfirmed = true
 		}
-		unmetSpecs = append(unmetSpecs, sp)
 		failures = append(failures, fmt.Sprintf("%s (%s)", FormatRegressionSpec(sp), status))
 	}
 	if len(failures) > 0 {
@@ -672,7 +685,7 @@ func ValidateBugRegression(specs []RegressionSpec, recorded map[string]map[strin
 		}
 		return nil, errcode.New(ErrWorkItemBlocked, fmt.Sprintf(
 			"required regression test(s) not verified as passed in full suite for HEAD: %s%s; run '%s' (commit if W!=H; if delivery state was deleted, run 'mdf fix #<id>')",
-			strings.Join(failures, ", "), note, FormatVerifyRecoveryCommand(unmetSpecs),
+			strings.Join(failures, ", "), note, FormatVerifyRecoveryCommand(specs),
 		))
 	}
 	return nil, nil

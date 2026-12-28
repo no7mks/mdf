@@ -3029,3 +3029,68 @@ func TestImportV3ThirdPartyAgentSkillExclusion(t *testing.T) {
 		t.Fatalf("standalone check --full after v3 import failed: %v", chkErr)
 	}
 }
+
+func TestClassifyBugsGoFQNAndBracketQuote_177(t *testing.T) {
+	t.Parallel()
+	bugDoc := []byte("---\nid: bug-177\ntype: bug\nstatus: open\n---\n\n# Bug 177\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/a::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/a.TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "example.org/case/pkg/b::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "TestOuter/case::id", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "tests/a/test_ip.py", "test_id": "test_ip[[]", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	trunk := map[string][]byte{
+		"go.mod":               []byte("module example.org/case\n\ngo 1.23\n"),
+		"docs/bugs/bug-177.md": bugDoc,
+	}
+	var an v3Analysis
+	classifyBugs(trunk, nil, nil, &an)
+	if len(an.ActiveItems) != 1 {
+		t.Fatalf("expected 1 active bug item, got %d", len(an.ActiveItems))
+	}
+	body := "Regression: " + strings.Join(an.ActiveItems[0].RegSpecs, "\nRegression: ") + "\n"
+	parsed, err := workitem.ParseBugRegressionSpecs(body, nil)
+	if err != nil {
+		t.Fatalf("imported RegSpecs must parse cleanly: err=%v\nbody:\n%s", err, body)
+	}
+	want := []workitem.RegressionSpec{
+		{Module: "app", Test: "example.org/case/pkg/a.TestDup"},
+		{Module: "app", Test: "example.org/case/pkg/a::TestDup"},
+		{Module: "app", Test: "pkg/a/same_test.go::TestOuter/case::id"},
+		{Module: "app", Test: "pkg/a/same_test.go::example.org/case/pkg/b::TestDup"},
+		{Module: "app", Test: "tests/a/test_ip.py::test_ip[[]"},
+	}
+	if len(parsed) != len(want) {
+		t.Fatalf("parsed=%+v, want=%+v\nbody:\n%s", parsed, want, body)
+	}
+	for i := range want {
+		if parsed[i] != want[i] {
+			t.Errorf("parsed[%d]=%+v, want %+v", i, parsed[i], want[i])
+		}
+	}
+
+	// Without go.mod (e.g. direct classifyBugs unit call), same-dir Go FQN/dot IDs still avoid double qualification
+	// while conflicting packages and literal subtest "::" keep file qualification.
+	var anNoMod v3Analysis
+	classifyBugs(map[string][]byte{"docs/bugs/bug-177.md": bugDoc}, nil, nil, &anNoMod)
+	bodyNoMod := "Regression: " + strings.Join(anNoMod.ActiveItems[0].RegSpecs, "\nRegression: ") + "\n"
+	parsedNoMod, err := workitem.ParseBugRegressionSpecs(bodyNoMod, nil)
+	if err != nil || len(parsedNoMod) != len(want) {
+		t.Fatalf("no-go.mod parsed=%+v err=%v", parsedNoMod, err)
+	}
+	for i := range want {
+		if parsedNoMod[i] != want[i] {
+			t.Errorf("no-go.mod parsed[%d]=%+v, want %+v", i, parsedNoMod[i], want[i])
+		}
+	}
+
+	// With go.mod present, foreign module sharing the same dir suffix MUST keep file qualification (conflict preserved).
+	foreignDoc := []byte("---\nid: bug-178\ntype: bug\nstatus: open\n---\n\n# Foreign\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "pkg/a/same_test.go", "test_id": "other.org/x/pkg/a::TestDup", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	var anForeign v3Analysis
+	classifyBugs(map[string][]byte{"go.mod": []byte("module example.org/case\n"), "docs/bugs/bug-178.md": foreignDoc}, nil, nil, &anForeign)
+	if got := anForeign.ActiveItems[0].RegSpecs; len(got) != 1 || got[0] != "app:pkg/a/same_test.go::other.org/x/pkg/a::TestDup" {
+		t.Fatalf("foreign module conflict must be preserved, got %+v", got)
+	}
+}

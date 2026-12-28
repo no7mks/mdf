@@ -150,7 +150,13 @@ func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) e
 	return runDeliverWithContext(ctx, args, forceOnce, deps, nil)
 }
 
+type deliverRestoreBindingFunc func(ctx context.Context, repo gitprobe.RepoInfo, probeRes gitprobe.ProbeResult, slug string, wiClient forge.WorkItemClient) (restored bool, warnings []string, err error)
+
 func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string) error {
+	return runDeliverWithContextHook(ctx, args, forceOnce, deps, initialWarnings, nil)
+}
+
+func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps prWatchDeps, initialWarnings []string, restoreBinding deliverRestoreBindingFunc) error {
 	parsed, err := parseDeliverArgs(args, forceOnce)
 	if err != nil {
 		return err
@@ -354,6 +360,25 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			}
 		}
 
+		// For bare `mdf fix` on an unmerged delivery branch with missing binding, restore binding
+		// strictly AFTER the landing check so already-merged branches short-circuit without GetWorkItem or reopen.
+		if restoreBinding != nil && plan.NextStage != route.StageCloseOut {
+			fn := restoreBinding
+			restoreBinding = nil
+			restored, rWarnings, rErr := fn(bg, repo, probeRes, slug, getWorkItemClient())
+			if rErr != nil {
+				return rErr
+			}
+			initialWarnings = mergeUniqueWarnings(initialWarnings, rWarnings)
+			if restored {
+				probeRes, proj, plan, slug, activeEff, headEff, err = evalOnce(nil)
+				if err != nil {
+					return err
+				}
+				isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
+			}
+		}
+
 		if plan.StoppedUntil {
 			return writeDeliver("stopped_until", plan, deliverOutput{Landing: confirmedLanding})
 		}
@@ -482,15 +507,15 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			}
 
 		case route.StageVerify:
+			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			if plan.Verify.Status == route.GateBlocked && plan.Verify.Reason == "required_tests_unmet" {
-				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests)
+				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests, reqTests)
 			}
 			cand := verify.CandidateWorktree
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
 			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
-			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:            repo,
 				EffectiveConfig: activeEff,
@@ -503,7 +528,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			lastVerify = &vRep
 			if vErr != nil {
 				if vRep.Reason == "required_tests_unmet" {
-					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests)
+					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests, reqTests)
 				}
 				failCount, sig, excl := summarizeVerifyFailure(vRep, vErr)
 				if _, stallErr := route.RecordFailure(repo.CommonDir, slug, route.FailureObservation{

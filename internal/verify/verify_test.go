@@ -3526,11 +3526,42 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 		}
 
 		// Pytest class + method target: wrong class blocked, matching class passed.
-		if _, errCls := runXML(`<testsuite name="pytest"><testcase classname="tests.b.test_dup.TestCls" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::TestCls::test_x[1, 2]"); errCls == nil {
-			t.Fatal("wrong pytest class must not match")
-		}
+		_, errCls := runXML(`<testsuite name="pytest"><testcase classname="tests.b.test_dup.TestCls" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::TestCls::test_x[1, 2]")
+		testutil.AssertErrCode(t, errCls, ErrVerifyFailed)
 		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_dup.TestCls" name="test_x[1, 2]"/></testsuite>`, "tests/a/test_dup.py::TestCls::test_x[1, 2]"); rErr != nil || !repOK.OK {
 			t.Fatalf("matching pytest class dotted classname must pass: rep=%+v err=%v", repOK, rErr)
+		}
+
+		// Review-1 Finding 1: no generalized "::" stripping inside brackets, no classname=="" bypass, no language suffix enum.
+		repJSNoCls, errJSNoCls := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" name="child"/></testsuite>`, "tests/a/demo.test.js::parent::child")
+		testutil.AssertErrCode(t, errJSNoCls, ErrVerifyFailed)
+		if len(repJSNoCls.UnmetRequiredTests) != 1 || repJSNoCls.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("JS short child without classname must be unconfirmed, got %+v", repJSNoCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" name="parent::child"/></testsuite>`, "tests/a/demo.test.js::parent::child"); rErr != nil || !repOK.OK {
+			t.Fatalf("JS exact parent::child must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite name="jest"><testcase file="tests/a/demo.test.js" classname="parent" name="child"/></testsuite>`, "tests/a/demo.test.js::parent::child"); rErr != nil || !repOK.OK {
+			t.Fatalf("JS matching classname+method must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		repPyNoCls, errPyNoCls := runXML(`<testsuite name="pytest"><testcase file="tests/a/test_ip.py" name="test_ip"/></testsuite>`, "tests/a/test_ip.py::TestOne::test_ip")
+		testutil.AssertErrCode(t, errPyNoCls, ErrVerifyFailed)
+		if len(repPyNoCls.UnmetRequiredTests) != 1 || repPyNoCls.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("pytest method without classname must be unconfirmed, got %+v", repPyNoCls.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_ip" name="test_ip[::1]"/></testsuite>`, "tests/a/test_ip.py::test_ip[::1]"); rErr != nil || !repOK.OK {
+			t.Fatalf("literal :: inside brackets must match dotted classname: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite name="pytest"><testcase classname="tests.a.test_ip" name="test_ip[::1, &quot;a&quot;, 'b';c]"/></testsuite>`, `tests/a/test_ip.py::test_ip[::1, "a", 'b';c]`); rErr != nil || !repOK.OK {
+			t.Fatalf("literal :: with quotes/comma inside brackets must match dotted classname: rep=%+v err=%v", repOK, rErr)
+		}
+		repSwWrong, errSwWrong := runXML(`<testsuite name="xctest"><testcase file="tests/b/IPTests.swift" name="testIP"/></testsuite>`, "tests/a/IPTests.swift::testIP")
+		testutil.AssertErrCode(t, errSwWrong, ErrVerifyFailed)
+		if len(repSwWrong.UnmetRequiredTests) != 1 || repSwWrong.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("swift wrong file must be missing, got %+v", repSwWrong.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite name="xctest"><testcase file="tests/a/IPTests.swift" name="testIP"/></testsuite>`, "tests/a/IPTests.swift::testIP"); rErr != nil || !repOK.OK {
+			t.Fatalf("swift exact file+name must pass: rep=%+v err=%v", repOK, rErr)
 		}
 	})
 
@@ -3551,11 +3582,74 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 				RequiredTests: map[string][]string{"app": {req}}, Runner: runner,
 			})
 		}
-		if _, err := run(xmlShort, "test_x[1, 2]"); err == nil {
-			t.Fatal("short name test_x[1 must not satisfy test_x[1, 2]")
-		}
+		_, errShort := run(xmlShort, "test_x[1, 2]")
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
 		if rep, err := run(xmlFull, "test_x[1, 2]"); err != nil || !rep.OK {
 			t.Fatalf("exact full name must pass: rep=%+v err=%v", rep, err)
+		}
+	})
+
+	// Review-1 Finding 2: directory-qualified testsuite.file must not be shadowed by bare testcase.file or short classname.
+	t.Run("suite_file_precedence_and_short_classname_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    paths:\n      - a\n      - pkg/a\n    test_cmd: \"sh -c true\"\n", true)
+		runXML := func(xml string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+				RequiredTests: map[string][]string{"app": {"a/same_test.go::TestDup"}}, Runner: runner,
+			})
+		}
+		repWrong, errWrong := runXML(`<testsuite file="pkg/a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errWrong, ErrVerifyFailed)
+		if len(repWrong.UnmetRequiredTests) != 1 || repWrong.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("pkg/a suite file must beat bare file & short classname and report missing, got %+v", repWrong.UnmetRequiredTests)
+		}
+		repShort, errShort := runXML(`<testsuite name="app"><testcase classname="a" name="TestDup"/></testsuite>`)
+		testutil.AssertErrCode(t, errShort, ErrVerifyFailed)
+		if len(repShort.UnmetRequiredTests) != 1 || repShort.UnmetRequiredTests[0].Status != "unconfirmed" {
+			t.Fatalf("ambiguous short classname alone must be unconfirmed, got %+v", repShort.UnmetRequiredTests)
+		}
+		if repOK, rErr := runXML(`<testsuite file="a/same_test.go"><testcase classname="a" file="same_test.go" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("matching suite file must pass: rep=%+v err=%v", repOK, rErr)
+		}
+		if repOK, rErr := runXML(`<testsuite package="a" name="a"><testcase classname="a" name="TestDup"/></testsuite>`); rErr != nil || !repOK.OK {
+			t.Fatalf("explicit package='a' must pass: rep=%+v err=%v", repOK, rErr)
+		}
+	})
+
+	// Review-1 Finding 3: cross-module file-qualified test must not let module a claim module b's file.
+	t.Run("cross_module_file_ownership_177", func(t *testing.T) {
+		t.Parallel()
+		repo, eff, probe := newRepo(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"go test ./pkg/...\"\n  b:\n    path: pkg/b\n    test_cmd: \"go test ./pkg/b\"\n", true)
+		onlyB := &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{
+				ExitCode: 0,
+				Stdout:   []byte(`{"Action":"pass","Package":"example.org/case/pkg/b","Test":"TestDup"}` + "\n"),
+			}, nil
+		}}
+		repCross, errCross := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			Modules:       []string{"a"},
+			RequiredTests: map[string][]string{"a": {"pkg/b/same_test.go::TestDup"}},
+			Runner:        onlyB,
+		})
+		testutil.AssertErrCode(t, errCross, ErrVerifyFailed)
+		if len(repCross.UnmetRequiredTests) != 1 || repCross.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("module a must not claim module b file, got %+v", repCross.UnmetRequiredTests)
+		}
+		if repB, errB := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true,
+			Modules:       []string{"b"},
+			RequiredTests: map[string][]string{"b": {"pkg/b/same_test.go::TestDup"}},
+			Runner:        onlyB,
+		}); errB != nil || !repB.OK {
+			t.Fatalf("module b must pass its own file: rep=%+v err=%v", repB, errB)
 		}
 	})
 }
