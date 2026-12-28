@@ -330,6 +330,16 @@ func TestParseCommitFootersAndVersionAdvice(t *testing.T) {
 	if sum != "修改 (#420) (#42)" {
 		t.Fatalf("issue ref dedupe dropped #42: sum=%q", sum)
 	}
+	// Empty ref against digit-leading text MUST terminate immediately and be ignored.
+	if !containsIssueRef("404 页面修复", "") {
+		t.Fatalf("containsIssueRef with empty ref should return true")
+	}
+	if containsIssueRef("修改 (#420)", "#42") {
+		t.Fatalf("containsIssueRef should distinguish #42 from #420")
+	}
+	if !containsIssueRef("修改 (#420) (#42)", "#42") {
+		t.Fatalf("containsIssueRef should match exact #42")
+	}
 	// Real footer after fenced code block MUST still be parsed.
 	desc, refs := parseCommitFooters("Example: sample message\n```text\nBREAKING CHANGE: fake\nFixes #999\n```\n\nBREAKING CHANGE: real change\nCloses #123")
 	if desc != "real change" || strings.Join(refs, ",") != "#123" {

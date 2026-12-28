@@ -1550,4 +1550,93 @@ func TestReconcileBreakingFooterAndFalsePositiveGuards(t *testing.T) {
 			t.Fatalf("expected both fragment_removed and changelog_removed, got %+v", mixRes.VersionAdvice.Sources)
 		}
 	})
+
+	t.Run("criss-cross multi merge-base with older ancestor tag and empty issue ref on digit summary", func(t *testing.T) {
+		t.Parallel()
+		// A) Criss-cross merge: O forks X and Y, each merges the other; one merge carries v1.1.0,
+		// the other advances trunk with a footer-only breaking commit. Adding older v0.9.0 on O
+		// must NOT weaken the v1.1.0 floor or mask the patch -> major warning.
+		repo, _ := initRelRepoWithBare(t)
+		oCommit := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		runGitRel(t, repo, "checkout", "-b", "branch-x", oCommit)
+		writeRelFile(t, repo, "x.go", "package main\nfunc X() {}\n")
+		runGitRel(t, repo, "add", "x.go")
+		runGitRel(t, repo, "commit", "-m", "feat: X")
+		xCommit := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		runGitRel(t, repo, "checkout", "-b", "branch-y", oCommit)
+		writeRelFile(t, repo, "y.go", "package main\nfunc Y() {}\n")
+		runGitRel(t, repo, "add", "y.go")
+		runGitRel(t, repo, "commit", "-m", "feat: Y")
+		yCommit := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		// Side criss-cross merge tagged v1.1.0.
+		runGitRel(t, repo, "checkout", "-b", "rel-cross", xCommit)
+		runGitRel(t, repo, "merge", "--no-ff", yCommit, "-m", "Merge Y into rel-cross")
+		runGitRel(t, repo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0", "HEAD")
+
+		// Trunk criss-cross merge + footer-only breaking commit.
+		runGitRel(t, repo, "checkout", "v4")
+		runGitRel(t, repo, "merge", "--no-ff", yCommit, "-m", "Merge Y into v4")
+		runGitRel(t, repo, "merge", "--no-ff", xCommit, "-m", "Merge X into v4")
+		writeRelFile(t, repo, "brk.go", "package main\nfunc Brk() {}\n")
+		runGitRel(t, repo, "add", "brk.go")
+		runGitRel(t, repo, "commit", "-m", "fix: modify output\n\nBREAKING CHANGE: drop field")
+		headCross := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		// Verify real multi merge-base topology (X and Y).
+		mbOut := runGitRel(t, repo, "merge-base", "--all", "v1.1.0", headCross)
+		if len(strings.Fields(mbOut)) < 2 {
+			t.Fatalf("expected criss-cross multi merge-base, got %q", mbOut)
+		}
+
+		// Without --from-commit: still refuses ambiguity.
+		snapNoFrom := testutil.SnapshotDir(t, repo)
+		_, err := ResolveLastTag(ResolveLastTagOptions{RepoDir: repo, TargetRef: "v4", Cutpoint: headCross, Version: "1.1.1"})
+		testutil.AssertErrCode(t, err, ErrReleaseInvalid)
+		testutil.AssertRepoUnchanged(t, repo, snapNoFrom)
+
+		// Add strictly older reachable tag v0.9.0 on O.
+		runGitRel(t, repo, "tag", "-a", "v0.9.0", "-m", "Release v0.9.0", oCommit)
+		snapOld := testutil.SnapshotDir(t, repo)
+		for _, badVer := range []string{"1.0.9", "1.1.0"} {
+			_, err = ResolveLastTag(ResolveLastTagOptions{
+				RepoDir: repo, TargetRef: "v4", Cutpoint: headCross, Version: badVer, FromCommit: xCommit,
+			})
+			testutil.AssertErrCode(t, err, ErrReleaseInvalid)
+			if err != nil && !strings.Contains(err.Error(), "v1.1.0") {
+				t.Fatalf("version %s error %q should name v1.1.0", badVer, err.Error())
+			}
+			testutil.AssertRepoUnchanged(t, repo, snapOld)
+		}
+
+		// Paired recovery on same repo: 1.1.1 passes with FloorTag=v1.1.0 and warns patch -> major.
+		info, _ := gitprobe.DiscoverRepo(repo)
+		resPatch, err := Reconcile(ReconcileOptions{
+			RepoRoot: repo, CommonDir: info.CommonDir, Branch: "release/v1.1.1",
+			TargetRef: "v4", Slug: "release-v1.1.1", Version: "1.1.1", FromCommit: xCommit, Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("criss-cross 1.1.1 Reconcile failed: %v", err)
+		}
+		if resPatch.VersionAdvice == nil || resPatch.VersionAdvice.PreviousVersion != "v1.1.0" || resPatch.VersionAdvice.ActualBump != "patch" || resPatch.VersionAdvice.Sufficient {
+			t.Fatalf("expected patch warning against v1.1.0, got %+v", resPatch.VersionAdvice)
+		}
+
+		// B) Fragment with empty issue ref `issues: ""` and digit-leading summary must terminate cleanly.
+		fragRepo, _ := initRelRepoWithBare(t)
+		runGitRel(t, fragRepo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0", "HEAD")
+		writeRelFile(t, fragRepo, "changes/unreleased/empty-ref.md", "---\ncategory: Fixed\nissues: \"\"\n---\n\n- 404 页面修复\n")
+		runGitRel(t, fragRepo, "add", ".")
+		runGitRel(t, fragRepo, "commit", "-m", "docs: add empty-issue fragment")
+		fragInfo, _ := gitprobe.DiscoverRepo(fragRepo)
+		resEmpty, err := Reconcile(ReconcileOptions{
+			RepoRoot: fragRepo, CommonDir: fragInfo.CommonDir, Branch: "release/v1.1.1",
+			TargetRef: "v4", Slug: "release-v1.1.1", Version: "1.1.1", Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil || resEmpty.Status != "dry_run" {
+			t.Fatalf("empty issue ref on digit summary failed: res=%+v err=%v", resEmpty, err)
+		}
+	})
 }

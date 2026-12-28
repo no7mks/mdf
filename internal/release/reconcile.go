@@ -218,24 +218,23 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		if cAncT {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, cutpointConflictMessage(cutOID, t.Name, t.CommitOID, hasExplicitFrom))
 		}
-		baseOID := ""
 		if len(bases) > 1 {
 			if !hasExplicitFrom {
 				return LastTagResult{}, errcode.New(ErrReleaseInvalid, fmt.Sprintf("tag %s has multiple incomparable merge-bases with cutpoint %s; pass --from-commit to disambiguate", t.Name, cutOID))
 			}
 			sawMultiBase = true
-		} else {
-			baseOID = bases[0]
 		}
 		inC, err := IsAncestor(r, opts.RepoDir, t.CommitOID, cutOID)
 		if err != nil {
 			return LastTagResult{}, err
 		}
-		cands = append(cands, tagCandidate{
-			tag:     t,
-			baseOID: baseOID,
-			inC:     inC,
-		})
+		for _, b := range bases {
+			cands = append(cands, tagCandidate{
+				tag:     t,
+				baseOID: b,
+				inC:     inC,
+			})
+		}
 	}
 
 	if len(cands) == 0 {
@@ -260,7 +259,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 	ambigMsg := ""
 	var winner *localTagInfo
 	var enumBase string
-	var scopedAmbigCands []tagCandidate
+	var winCandidates []tagCandidate
 	if sawMultiBase {
 		ambigMsg = "ambiguous release baseline: incomparable merge-bases across existing tags; pass --from-commit to disambiguate"
 	} else {
@@ -296,7 +295,6 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 			}
 
 			var winCommit string
-			var winCandidates []tagCandidate
 			if len(inCGroup) > 0 {
 				// Merge/FF history: restrict to tags reachable from C (excludes side support/* patch tags off R_0).
 				winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(inCGroup), true)
@@ -307,7 +305,6 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 					ambigMsg = "ambiguous release baseline: multiple incomparable reachable release commits; pass --from-commit to disambiguate"
 				}
 				winCandidates = inCGroup
-				scopedAmbigCands = inCGroup
 			} else {
 				// Squash history: select unique ancestor minimal root R_min (excludes support/* patches; refuses divergent forks).
 				winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(outCGroup), false)
@@ -318,7 +315,6 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 					ambigMsg = "ambiguous release baseline: divergent side-branch tags share merge-base without a unique root commit; pass --from-commit to disambiguate"
 				}
 				winCandidates = outCGroup
-				scopedAmbigCands = outCGroup
 			}
 			if ambigMsg == "" {
 				for _, c := range winCandidates {
@@ -342,10 +338,10 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, ambigMsg)
 		}
 		floorCands := cands
-		if len(scopedAmbigCands) > 0 {
-			floorCands = scopedAmbigCands
+		if len(winCandidates) > 0 {
+			floorCands = winCandidates
 		}
-		floorTag, err := resolveAmbiguousFloorTag(r, opts.RepoDir, floorCands, len(scopedAmbigCands) > 0)
+		floorTag, err := resolveAmbiguousFloorTag(r, opts.RepoDir, floorCands, len(winCandidates) > 0)
 		if err != nil {
 			return LastTagResult{}, err
 		}
@@ -439,7 +435,7 @@ func filterExtremeCommits(r gitprobe.GitRunner, dir string, oids []string, wantM
 func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandidate, alreadyScoped bool) (*localTagInfo, error) {
 	selected := cands
 	if !alreadyScoped {
-		// Scope to maximal single merge-bases first so an older reachable tag never masks closer forks.
+		// Scope to maximal merge-bases first so an older reachable tag never masks closer forks.
 		baseSet := make(map[string]struct{})
 		for _, c := range cands {
 			if c.baseOID != "" {
@@ -462,7 +458,7 @@ func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandi
 			}
 			var filtered []tagCandidate
 			for _, c := range cands {
-				if c.baseOID == "" || maxSet[c.baseOID] {
+				if maxSet[c.baseOID] {
 					filtered = append(filtered, c)
 				}
 			}
@@ -786,6 +782,9 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 			if len(pf.parsed.Issues) > 0 {
 				var missingRefs []string
 				for _, iss := range pf.parsed.Issues {
+					if strings.TrimSpace(iss) == "" {
+						continue
+					}
 					if !containsIssueRef(item, iss) {
 						missingRefs = append(missingRefs, iss)
 					}
@@ -1681,6 +1680,9 @@ func parseCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat, s
 }
 
 func containsIssueRef(text, ref string) bool {
+	if ref == "" {
+		return true
+	}
 	start := 0
 	for {
 		idx := strings.Index(text[start:], ref)
