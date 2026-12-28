@@ -886,6 +886,42 @@ func TestGitLabAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		t.Fatalf("CreateWorkItem with truncated /links must return created item: item=%+v err=%v", crItem, err)
 	}
 
+	// UpdateWorkItem(AddBlockedBy) with truncated post-POST /links readback preserves DependencyWrites=1 and SyncPaginationIncomplete.
+	cUpdTrunc := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			method := argValue(call.args, "--method")
+			switch {
+			case method == "GET" && ep == "projects/acme%2Fapp/issues/2":
+				return httpResp(200, nil, `{"id":20,"project_id":99,"iid":2,"title":"[FINAL] two","description":"Base\nOwner @ get","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/2/links") && postCalls == 0:
+				return httpResp(200, nil, `[]`), nil
+			case method == "POST" && ep == "projects/acme%2Fapp/issues/2/links":
+				postCalls = 99
+				return httpResp(201, nil, `{}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/2/links"):
+				return httpResp(200, map[string]string{"X-Total": "1"}, `[]`), nil
+			case method == "PUT" && ep == "projects/acme%2Fapp/issues/2":
+				if !strings.Contains(string(call.stdin), "Owner @ get") {
+					t.Errorf("BodyTransform did not run on latest pre-PUT description: %s", string(call.stdin))
+				}
+				return httpResp(200, nil, `{"id":20,"project_id":99,"iid":2}`), nil
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+	postCalls = 0
+	utItem, err := cUpdTrunc.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{
+		AddBlockedBy: []string{"#1"},
+		BodyTransform: func(latest string) (string, bool) {
+			return latest + "\npatched", true
+		},
+	})
+	if err != nil || utItem.DependencyWrites != 1 || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
+		t.Fatalf("UpdateWorkItem with truncated post-POST readback must preserve DependencyWrites=1: item=%+v err=%v", utItem, err)
+	}
+
 	// 2) ListWorkItems isolates single-item /links truncation without poisoning healthy sibling #1.
 	cIso := &gitlab.Client{
 		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},

@@ -511,6 +511,11 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	if in.Body != nil {
 		updInput["body"] = *in.Body
 		hasCoreUpdate = true
+	} else if in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(cur.Body); ok && next != cur.Body {
+			updInput["body"] = next
+			hasCoreUpdate = true
+		}
 	}
 	if in.Kind != nil {
 		updInput["kind"], wantType = string(*in.Kind), kindToIssueType(*in.Kind)

@@ -447,6 +447,10 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	}
 	if in.Body != nil {
 		payload["description"] = *in.Body
+	} else if in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(rawCur.Description); ok && next != rawCur.Description {
+			payload["description"] = next
+		}
 	}
 	if len(addLabels) > 0 {
 		payload["add_labels"] = strings.Join(addLabels, ",")
@@ -548,6 +552,13 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 	}
 	item, err := c.GetWorkItem(ctx, fmt.Sprintf("#%d", num))
 	if err != nil {
+		if item.ID != "" && item.SyncState != forge.SyncSynced {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+			out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)
+			out.DependencyWrites = depWrites
+			return out, nil
+		}
 		return item, err
 	}
 	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantType, degraded, warnings)

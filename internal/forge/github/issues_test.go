@@ -979,6 +979,39 @@ func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		t.Fatalf("CreateWorkItem with truncated readback must return created item: item=%+v err=%v", createdTrunc, err)
 	}
 
+	// UpdateWorkItem(AddBlockedBy) with truncated post-mutation readback preserves DependencyWrites=1 and SyncPaginationIncomplete.
+	mutated := false
+	cUpdTrunc := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				mutated = true
+				return forge.ExecResult{Stdout: []byte(`{"data":{"addBlockedBy":{"issue":{"id":"I_2"}}}}`)}, nil
+			}
+			num := int(call.Variables["number"].(float64))
+			total := 0
+			if num == 2 && mutated {
+				total = 1
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": fmt.Sprintf("I_%d", num), "number": num, "title": "[FINAL] item", "state": "OPEN",
+						"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy": map[string]any{"totalCount": total, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	utItem, err := cUpdTrunc.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
+	if err != nil || utItem.DependencyWrites != 1 || utItem.SyncState != forge.SyncPaginationIncomplete || !utItem.Degraded {
+		t.Fatalf("GitHub UpdateWorkItem with truncated readback must preserve DependencyWrites=1: item=%+v err=%v", utItem, err)
+	}
+
 	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.
 	cIso := &Client{
 		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},

@@ -49,6 +49,7 @@ type mockWorkItemClient struct {
 	addBlockedByCalls   int
 	onUpdateHook        func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem)
 	createSyncState     forge.SyncState
+	createBodyAppend    string
 }
 
 func newMockWorkItemClient() *mockWorkItemClient {
@@ -116,11 +117,15 @@ func (m *mockWorkItemClient) CreateWorkItem(_ context.Context, in forge.CreateWo
 	if m.createSyncState != "" {
 		syncSt = m.createSyncState
 	}
+	body := in.Body
+	if m.createBodyAppend != "" {
+		body += m.createBodyAppend
+	}
 	it := forge.WorkItem{
 		ID:        id,
 		Number:    n,
 		Title:     title,
-		Body:      in.Body,
+		Body:      body,
 		State:     "open",
 		Kind:      in.Kind,
 		Status:    st,
@@ -149,6 +154,10 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 	}
 	if in.Body != nil {
 		it.Body = *in.Body
+	} else if in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(it.Body); ok && next != it.Body {
+			it.Body = next
+		}
 	}
 	if in.Kind != nil {
 		it.Kind = *in.Kind
@@ -2739,5 +2748,80 @@ func TestGitIssue178Review1Regressions(t *testing.T) {
 	r6, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r6", Client: m6})
 	if err != nil || m6.addBlockedByCalls <= depB6 || r6.WorkItems.DependenciesAdded != 1 {
 		t.Fatalf("CR#6 foreign closed #1 must not mask same-repo #1: res=%+v dep %d->%d err=%v", r6, depB6, m6.addBlockedByCalls, err)
+	}
+
+	// R2-1: edit already present in first readback after CreateWorkItem must NOT be overwritten.
+	mR21 := newMockWorkItemClient()
+	mR21.hasDeps = true
+	mR21.createBodyAppend = "\n\nOwner on create readback"
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r21", Client: mR21}); err != nil {
+		t.Fatal(err)
+	}
+	r21_2 := findBySrc(mR21, "prp-0002")
+	if !strings.Contains(r21_2.Body, "Owner on create readback") || len(workitem.ParseProvenanceUnverifiedDeps(r21_2.Body)) != 0 {
+		t.Fatalf("R2-1 overwrote edit from create readback or left marker: %s", r21_2.Body)
+	}
+
+	// R2-2b: accepted write with unconfirmed readback converts :pending -> :unconfirmed so subsequent
+	// explicit removal of a late-appearing native relation is NOT overridden on rerun.
+	if r4Ref := findBySrc(m4, "prp-0002"); !strings.Contains(strings.Join(workitem.ParseProvenanceUnverifiedDeps(r4Ref.Body), ","), ":unconfirmed") {
+		t.Fatalf("R2-2b expected :unconfirmed token after unconfirmed accepted write, got: %s", r4Ref.Body)
+	} else {
+		m4.skipConfirmBlockers = false
+		depB4 := m4.addBlockedByCalls
+		r4Retry, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4", Client: m4})
+		if err != nil || !r4Retry.Noop || m4.addBlockedByCalls != depB4 {
+			t.Fatalf("R2-2b must not resend AddBlockedBy for :unconfirmed token: res=%+v dep %d->%d err=%v", r4Retry, depB4, m4.addBlockedByCalls, err)
+		}
+	}
+
+	// R2-2: explicitly removing prp-0002:unresolved before prp-0002 exists must NOT re-add blocker when prp-0002 is created.
+	repoR22 := testutil.InitTempGitRepo(t)
+	runGit(t, repoR22, "branch", "-M", "main")
+	writeFile(t, repoR22, "src/core/app.go", "package core\n")
+	writeFile(t, repoR22, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/core/app.go\"\n---\n# Overview\n")
+	writeFile(t, repoR22, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repoR22, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repoR22, "docs/proposals/prp-0001.md", "---\nid: prp-0001\nstatus: ready\ndepends_on:\n  - prp-0002\n---\n# First\n")
+	runGit(t, repoR22, "add", ".")
+	runGit(t, repoR22, "commit", "-m", "chore: seed prp-0001")
+	mR22 := newMockWorkItemClient()
+	mR22.hasDeps = true
+	if _, err := Run(context.Background(), Options{RepoRoot: repoR22, Apply: true, Unpinned: true, RepoSlug: "synth/r22", Client: mR22}); err != nil {
+		t.Fatal(err)
+	}
+	p22_1 := findBySrc(mR22, "prp-0001")
+	p22_1.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(p22_1.Body, nil)
+	mR22.items[p22_1.ID] = p22_1
+	writeFile(t, repoR22, "docs/proposals/prp-0002.md", "---\nid: prp-0002\nstatus: ready\n---\n# Second\n")
+	runGit(t, repoR22, "add", "docs/proposals/prp-0002.md")
+	runGit(t, repoR22, "commit", "-m", "chore: add prp-0002")
+	r22, err := Run(context.Background(), Options{RepoRoot: repoR22, Apply: true, Unpinned: true, RepoSlug: "synth/r22", Client: mR22})
+	if err != nil || r22.WorkItems.Created != 1 || r22.WorkItems.DependenciesAdded != 0 || len(mR22.items[p22_1.ID].BlockedBy) != 0 {
+		t.Fatalf("R2-2 must respect explicit token removal when target is later created: res=%+v item=%+v err=%v", r22, mR22.items[p22_1.ID], err)
+	}
+
+	// R2-4: moving prp-0001 to archive as released clears stale #1:unsupported marker on #2 so tree/start pass.
+	mR24 := newMockWorkItemClient()
+	mR24.hasDeps = false
+	if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r24", Client: mR24}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "docs/proposals/prp-0001.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, repo, "docs/proposals/archive/prp-0001.md", "---\nid: prp-0001\nstatus: released\n---\n# First Released\n")
+	runGit(t, repo, "add", "-A")
+	runGit(t, repo, "commit", "-m", "chore: archive released prp-0001")
+	r24, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r24", Client: mR24})
+	if err != nil || !r24.Applied || r24.Noop {
+		t.Fatalf("R2-4 rerun after archiving released prp-0001 must patch marker: res=%+v err=%v", r24, err)
+	}
+	p24_2 := findBySrc(mR24, "prp-0002")
+	if len(workitem.ParseProvenanceUnverifiedDeps(p24_2.Body)) != 0 {
+		t.Fatalf("R2-4 stale #1:unsupported not cleared: %s", p24_2.Body)
+	}
+	if err := workitem.ValidateStartReadiness(p24_2, workitem.StartCheckOptions{}); err != nil {
+		t.Fatalf("R2-4 start must succeed after released target: %v", err)
 	}
 }

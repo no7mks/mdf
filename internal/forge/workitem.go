@@ -108,11 +108,12 @@ type CreateWorkItemInput struct {
 
 // UpdateWorkItemInput carries optional field updates for an existing remote work item.
 type UpdateWorkItemInput struct {
-	Title        *string         `json:"title,omitempty"`
-	Body         *string         `json:"body,omitempty"`
-	Kind         *WorkItemKind   `json:"kind,omitempty"`
-	Status       *WorkItemStatus `json:"status,omitempty"`
-	AddBlockedBy []string        `json:"add_blocked_by,omitempty"`
+	Title         *string                                    `json:"title,omitempty"`
+	Body          *string                                    `json:"body,omitempty"`
+	BodyTransform func(latest string) (next string, ok bool) `json:"-"` // Optional patch applied directly to the adapter's pre-write GET body.
+	Kind          *WorkItemKind                              `json:"kind,omitempty"`
+	Status        *WorkItemStatus                            `json:"status,omitempty"`
+	AddBlockedBy  []string                                   `json:"add_blocked_by,omitempty"`
 }
 
 // CloseWorkItemInput carries the reason and optional duplicate target when closing a work item.

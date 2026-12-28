@@ -899,8 +899,18 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		}
 	}
 
-	needCoreUpdate := in.Title != nil || in.Body != nil || issueTypeID != ""
-	if (in.Title != nil || in.Body != nil) && !cur.Capabilities.CanUpdate {
+	var transformedBody *string
+	if in.Body == nil && in.BodyTransform != nil {
+		if next, ok := in.BodyTransform(cur.Body); ok && next != cur.Body {
+			transformedBody = &next
+		}
+	}
+	effBody := in.Body
+	if effBody == nil {
+		effBody = transformedBody
+	}
+	needCoreUpdate := in.Title != nil || effBody != nil || issueTypeID != ""
+	if (in.Title != nil || effBody != nil) && !cur.Capabilities.CanUpdate {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("viewer lacks viewerCanUpdate permission on %s", cur.ID))
 	}
 
@@ -978,8 +988,8 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		if in.Title != nil {
 			updInput["title"] = *in.Title
 		}
-		if in.Body != nil {
-			updInput["body"] = *in.Body
+		if effBody != nil {
+			updInput["body"] = *effBody
 		}
 		if issueTypeID != "" {
 			updInput["issueTypeId"] = issueTypeID
@@ -1007,6 +1017,13 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 
 	item, err := c.GetWorkItem(ctx, cur.ID)
 	if err != nil {
+		if item.ID != "" && item.SyncState != forge.SyncSynced {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+			out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
+			out.DependencyWrites = depWrites
+			return out, nil
+		}
 		return item, err
 	}
 	out := forge.VerifyWorkItemReadback(item, in.Title, wantStatus, wantIssueType, degraded, warnings)
