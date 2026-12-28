@@ -87,7 +87,7 @@ disable-model-invocation: true
 ### 3.1 确定性检查与增量验证（check / verify）
 
 - **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
-- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--release [--if-declared]] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯；`--release` 独立按发版 suite 选择并仅在命令/输入/外部状态等价时跨档复用，禁以 `statements` 顶替 `lines`/`branches`）。
+- **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--release [--if-declared]] [--confirm-manual] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--timeout <d>] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包独立执行 `lint`/`build`/`test`/`coverage`（整仓覆写单次运行，`external_state` 项新验证不复用旧绿灯；`--release` 按发版 suite 选择并仅在等价时跨档复用，禁 `statements` 顶替 `lines`/`branches`；失败输出存私有日志，Unix 取消回收进程组，简单 `go test` 按包精准复跑）。
 - **硬隔离与保守展开边界**：无额外必测义务时纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
 - **缓存与复跑防假绿纪律**：较新失败或有效 JUnit 明确失败（即使退出 0）立即判失败并覆盖旧绿灯，运行期变动不写缓存；`--rerun-failed` 与 `--module` 不冒充完整套件；无必测不强制产 XML、普通 skip 不当失败；必测须在原完整套件内按包实跑通过。
 

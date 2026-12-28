@@ -1288,14 +1288,17 @@ modules:
 
 		writeScript(fmt.Sprintf("echo a >> %q\necho SENTINEL_PLAIN_LOG_9421 >&2\necho R3_MARKER >&2\nexit 7\n", filepath.ToSlash(cntFile)))
 
-		// 1) next (E2E): exit 1, stdout=="", ERR_VERIFY_FAILED, structured module/step/exit + mdf verify guidance, zero raw log or command echo.
+		// 1) next (E2E): exit 1, stdout=="", ERR_VERIFY_FAILED, structured module/step/exit + private log path, zero raw log or command echo, no rerun guidance.
 		before := countRuns()
 		rcN, outN, errN := runCLIWithEnv(t, bin, repo, env, "next")
 		testutil.AssertExitErrCode(t, rcN, outN, errN, 1, verify.ErrVerifyFailed)
-		for _, want := range []string{"a:test (exit 7)", "run 'mdf verify' for details"} {
+		for _, want := range []string{"a:test (exit 7", "log: "} {
 			if !strings.Contains(errN, want) {
 				t.Fatalf("next stderr missing %q: %q", want, errN)
 			}
+		}
+		if strings.Contains(errN, "run 'mdf verify' for details") {
+			t.Fatalf("next stderr with log path must not tell user to rerun verify: %q", errN)
 		}
 		for _, forbidden := range []string{"SENTINEL_PLAIN_LOG_9421", "R3_MARKER", filepath.ToSlash(scriptPath)} {
 			if strings.Contains(errN, forbidden) {
@@ -1310,10 +1313,13 @@ modules:
 		before = countRuns()
 		rcD, outD, errD := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h2")
 		testutil.AssertExitErrCode(t, rcD, outD, errD, 1, verify.ErrVerifyFailed)
-		for _, want := range []string{"a:test (exit 7)", "run 'mdf verify' for details"} {
+		for _, want := range []string{"a:test (exit 7", "log: "} {
 			if !strings.Contains(errD, want) {
 				t.Fatalf("deliver stderr missing %q: %q", want, errD)
 			}
+		}
+		if strings.Contains(errD, "run 'mdf verify' for details") {
+			t.Fatalf("deliver stderr with log path must not tell user to rerun verify: %q", errD)
 		}
 		for _, forbidden := range []string{"SENTINEL_PLAIN_LOG_9421", "R3_MARKER", filepath.ToSlash(scriptPath)} {
 			if strings.Contains(errD, forbidden) {
@@ -1345,7 +1351,7 @@ exit 7
 
 		rcS, outS, errS := runCLIWithEnv(t, bin, repo, env, "deliver", "--hypothesis", "h3")
 		testutil.AssertExitErrCode(t, rcS, outS, errS, 1, verify.ErrVerifyFailed)
-		if len(errS) > 256 || !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "run 'mdf verify' for details") {
+		if len(errS) > 320 || !strings.Contains(errS, "a:test (exit 7") || !strings.Contains(errS, "log: ") || strings.Contains(errS, "run 'mdf verify' for details") {
 			t.Fatalf("bounded failure stderr invalid (len=%d): %q", len(errS), errS)
 		}
 		for _, forbidden := range []string{"NOISE_000", "SENTINEL_LARGE_LOG_TAIL_7319", filepath.ToSlash(scriptPath)} {
@@ -1378,7 +1384,8 @@ exit 7
 		before = countRuns()
 		_, err = runDeliverInProc(t, repo, false, nil)
 		testutil.AssertErrCode(t, err, verify.ErrVerifyFailed)
-		if !strings.Contains(err.Error(), "a:test (exit 7)") || !strings.Contains(err.Error(), "run 'mdf verify' for details") ||
+		if !strings.Contains(err.Error(), "a:test (exit 7") || !strings.Contains(err.Error(), "log: ") ||
+			strings.Contains(err.Error(), "run 'mdf verify' for details") ||
 			strings.Contains(err.Error(), "R3_DELIVER_SENTINEL") || countRuns()-before != 1 {
 			t.Fatalf("deliver failure localization invalid or wrong runs: err=%v runs=%d", err, countRuns()-before)
 		}
@@ -1457,14 +1464,16 @@ exit 7
 				// Round 3 via E2E subprocess to assert exit 1, stdout=="", structured stderr, and zero raw log echo.
 				rc, out, errS := runCLIWithEnv(t, bin, repo, env, "next")
 				testutil.AssertExitErrCode(t, rc, out, errS, 1, verify.ErrVerifyFailed)
-				if !strings.Contains(errS, "a:test (exit 7)") || !strings.Contains(errS, "run 'mdf verify' for details") ||
+				if !strings.Contains(errS, "a:test (exit 7") || !strings.Contains(errS, "log: ") ||
+					strings.Contains(errS, "run 'mdf verify' for details") ||
 					strings.Contains(errS, "R3_MARKER") || strings.Contains(errS, filepath.ToSlash(scriptPath)) {
 					t.Fatalf("narrow round 3 stderr contract violated: %q", errS)
 				}
 			} else {
 				_, runErr := runDeliverInProc(t, repo, true, nil)
 				testutil.AssertErrCode(t, runErr, verify.ErrVerifyFailed)
-				if !strings.Contains(runErr.Error(), "a:test (exit 7)") || !strings.Contains(runErr.Error(), "run 'mdf verify' for details") ||
+				if !strings.Contains(runErr.Error(), "a:test (exit 7") || !strings.Contains(runErr.Error(), "log: ") ||
+					strings.Contains(runErr.Error(), "run 'mdf verify' for details") ||
 					strings.Contains(runErr.Error(), "R3_MARKER") {
 					t.Fatalf("narrow round %d err contract violated: %v", idx+1, runErr)
 				}

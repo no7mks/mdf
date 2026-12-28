@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -43,6 +44,9 @@ type Options struct {
 	Modules              []string
 	Jobs                 int
 	NoFailFast           bool
+	Timeout              time.Duration
+	PersistFailureLogs   bool
+	FailureLogDir        string
 	CoverageMin          float64
 	HasCoverageMin       bool
 	RerunFailed          bool
@@ -76,6 +80,15 @@ type StepResult struct {
 	ExitCode   int      `json:"exit_code"`
 	DurationMs int64    `json:"duration_ms"`
 	OutputTail string   `json:"output_tail,omitempty"`
+	LogPath    string   `json:"log_path,omitempty"`
+}
+
+// FailureLogRef exposes a read-only reference to a persisted private failure log.
+type FailureLogRef struct {
+	Module    string `json:"module"`
+	Step      string `json:"step,omitempty"`
+	Path      string `json:"path"`
+	Available bool   `json:"available"`
 }
 
 // ModuleReport summarizes planning, cache status, and execution outcome for one module.
@@ -100,6 +113,7 @@ type ModuleReport struct {
 	UnmetCoverage            []CoverageIssue          `json:"unmet_coverage,omitempty"`
 	FailedStep               string                   `json:"failed_step,omitempty"`
 	FailedTestCount          int                      `json:"-"`
+	LogPath                  string                   `json:"log_path,omitempty"`
 	Reason                   string                   `json:"reason,omitempty"`
 	Dispatched               bool                     `json:"dispatched"`
 	Steps                    []StepResult             `json:"steps,omitempty"`
@@ -152,6 +166,7 @@ type CacheCheckResult struct {
 	MissingModules     []string             `json:"missing_modules,omitempty"`
 	UnmetRequiredTests []RequiredTestIssue  `json:"unmet_required_tests,omitempty"`
 	ReleaseManual      *ReleaseManualReport `json:"release_manual,omitempty"`
+	FailureLogs        []FailureLogRef      `json:"failure_logs,omitempty"`
 	RepoVerification   *ModuleReport        `json:"repo_verification,omitempty"`
 	Modules            []ModuleReport       `json:"modules,omitempty"`
 }
@@ -175,6 +190,42 @@ type resolvedContext struct {
 	warnings        []string
 	now             func() time.Time
 	runner          CommandRunner
+}
+
+func runWithOptionalTimeout(parent context.Context, timeout time.Duration, runner CommandRunner, spec CommandSpec) (res CommandResult, runErr error, timedOut bool, cancelled bool) {
+	cmdCtx := parent
+	var cmdCancel context.CancelFunc
+	if timeout > 0 {
+		cmdCtx, cmdCancel = context.WithTimeout(parent, timeout)
+	}
+	res, runErr = runner.Run(cmdCtx, spec)
+	cmdCtxErr := cmdCtx.Err()
+	if cmdCancel != nil {
+		cmdCancel()
+	}
+	timedOut = (timeout > 0 && errors.Is(cmdCtxErr, context.DeadlineExceeded) && parent.Err() == nil) || errors.Is(parent.Err(), context.DeadlineExceeded)
+	if !timedOut && runErr != nil && parent.Err() != nil {
+		cancelled = true
+	}
+	return res, runErr, timedOut, cancelled
+}
+
+func recordFailureOutputWithWarn(persist bool, baseDir, repoRoot, targetName string, sr *StepResult, stdout, stderr []byte, addWarn func(string)) {
+	full, tail, truncated := formatFailureOutput(stdout, stderr, maxOutputTailBytes)
+	sr.OutputTail = tail
+	if len(full) == 0 || (!persist && !truncated) {
+		return
+	}
+	p, wErr := writePrivateFailureLog(baseDir, repoRoot, targetName, sr.Name, full)
+	if wErr != nil {
+		label := targetName
+		if label == "" {
+			label = "repo_verification"
+		}
+		addWarn(fmt.Sprintf("failed to save failure log for %s:%s: %v", label, sr.Name, wErr))
+		return
+	}
+	sr.LogPath = p
 }
 
 // Plan previews verification scope, cache hits, and topological execution waves without running commands.
@@ -302,16 +353,25 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		return CacheCheckResult{}, err
 	}
 	var (
-		repoRep    *ModuleReport
-		repoDig    moduleDigest
-		repoEntry  ModuleCacheEntry
-		repoExists bool
-		missing    []string
-		allUnmet   = append([]RequiredTestIssue(nil), unknownReqIssues...)
+		repoRep     *ModuleReport
+		repoDig     moduleDigest
+		repoEntry   ModuleCacheEntry
+		repoExists  bool
+		missing     []string
+		failureLogs []FailureLogRef
+		allUnmet    = append([]RequiredTestIssue(nil), unknownReqIssues...)
 	)
 	if repoActive {
 		repoDig = computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, part, rc.digestUnowned, rc.candTree, rc.repoExtraInputs)
 		repoEntry, repoExists = selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, true, "", repoDig)
+		if repoExists && repoEntry.Status == "failed" && repoEntry.InputDigest == repoDig.Digest && repoEntry.LogPath != "" {
+			failureLogs = append(failureLogs, FailureLogRef{
+				Module:    "repo_verification",
+				Step:      repoEntry.FailedStep,
+				Path:      repoEntry.LogPath,
+				Available: isRegularFile(repoEntry.LogPath),
+			})
+		}
 		effRepoMin := effectiveRepoCoverageMinForSuite(rv, rc.candCfg.Modules, rc.modOwnCov, opts.CoverageMin, opts.HasCoverageMin)
 		effRepoTargets := effectiveRepoCoverageTargets(rv, rc.candCfg.Modules, rc.modOwnCov)
 		repoExt := repoExternalState(rv, rc.candCfg.Modules)
@@ -391,6 +451,14 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			continue
 		}
 		entry, exists := selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, false, name, dig)
+		if exists && entry.Status == "failed" && entry.InputDigest == dig.Digest && entry.LogPath != "" {
+			failureLogs = append(failureLogs, FailureLogRef{
+				Module:    name,
+				Step:      entry.FailedStep,
+				Path:      entry.LogPath,
+				Available: isRegularFile(entry.LogPath),
+			})
+		}
 		modReqTests := opts.RequiredTests[name]
 		if moduleUsesRepoTest(rv, rc.modOwnTest, name) {
 			modReqTests = nil
@@ -478,6 +546,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		MissingModules:     missing,
 		UnmetRequiredTests: allUnmet,
 		ReleaseManual:      manualRep,
+		FailureLogs:        failureLogs,
 		RepoVerification:   repoRep,
 		Modules:            modReps,
 	}, nil
@@ -634,6 +703,9 @@ func validateOptions(opts Options) error {
 	}
 	if opts.Jobs < 0 {
 		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("--jobs must be >= 1, got %d", opts.Jobs))
+	}
+	if opts.Timeout < 0 {
+		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("--timeout must be > 0, got %s", opts.Timeout))
 	}
 	if opts.HasCoverageMin {
 		if math.IsNaN(opts.CoverageMin) || math.IsInf(opts.CoverageMin, 0) || opts.CoverageMin < 0 || opts.CoverageMin > 100 {
@@ -1806,6 +1878,15 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	// Execute waves with bounded concurrency and fail-fast.
 	failFast := !opts.NoFailFast
 	jobs := defaultJobs(opts.Jobs)
+	var warnMu sync.Mutex
+	addWarn := func(w string) {
+		warnMu.Lock()
+		rep.Warnings = append(rep.Warnings, w)
+		warnMu.Unlock()
+	}
+	recordStepFailureOutput := func(targetName string, sr *StepResult, stdout, stderr []byte) {
+		recordFailureOutputWithWarn(opts.PersistFailureLogs, opts.FailureLogDir, opts.Repo.Root, targetName, sr, stdout, stderr, addWarn)
+	}
 
 	type stepDef struct {
 		name          string
@@ -1831,7 +1912,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			Env:      st.env,
 		}
 		collectGoJSON := false
-		if st.name == "test" && hasReq {
+		if st.name == "test" {
 			if envPrefix, restArgs, hasJSON, canGoJSON := parseGoTestForJSON(st.cmd); canGoJSON {
 				if !hasJSON {
 					argv := make([]string, 0, 3+len(restArgs))
@@ -1846,8 +1927,8 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				collectGoJSON = true
 			}
 		}
-		res, runErr := rc.runner.Run(sCtx, spec)
-		if runErr != nil && sCtx.Err() != nil {
+		res, runErr, timedOut, cancelled := runWithOptionalTimeout(sCtx, opts.Timeout, rc.runner, spec)
+		if cancelled {
 			return stepExecResult{cancelled: true}
 		}
 		var summary goTestJSONSummary
@@ -1886,25 +1967,39 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				}
 			}
 		}
+		effStdout := res.Stdout
+		if st.name == "test" && collectGoJSON && summary.ReadableOut.Len() > 0 {
+			effStdout = summary.ReadableOut.Bytes()
+		}
 		sr := StepResult{
 			Name:       st.name,
 			Command:    st.cmd,
 			ExitCode:   res.ExitCode,
 			DurationMs: res.DurationMs,
 		}
-		if runErr != nil || res.ExitCode != 0 {
+		if timedOut || runErr != nil || res.ExitCode != 0 {
 			sr.Status = "failed"
-			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			reason := st.name + "_failed"
+			if timedOut {
+				sr.ExitCode = -1
+				reason = "command_timeout"
+			}
+			recordStepFailureOutput(modName, &sr, effStdout, res.Stderr)
 			out := stepExecResult{
 				sr:            sr,
 				failed:        true,
-				reason:        st.name + "_failed",
+				reason:        reason,
 				recordedTests: recordedTests,
 			}
 			if st.name == "test" {
-				if insp.Valid && insp.HasExplicitFailure {
+				switch {
+				case timedOut:
+					out.suiteErr = true
+				case insp.Valid && insp.HasExplicitFailure:
 					out.failedTests, out.suiteErr = insp.FailedTests, insp.SuiteError
-				} else {
+				case collectGoJSON && jErr == nil:
+					out.failedTests, out.suiteErr = extractFailedTestsFromGoJSON(summary)
+				default:
 					out.suiteErr = true
 				}
 			}
@@ -1912,7 +2007,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 		if st.name == "test" && insp.HasExplicitFailure {
 			sr.Status = "failed"
-			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			recordStepFailureOutput(modName, &sr, effStdout, res.Stderr)
 			return stepExecResult{
 				sr:            sr,
 				failed:        true,
@@ -1924,13 +2019,19 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 		if st.name == "test" && collectGoJSON && summary.SawAnyFail {
 			sr.Status = "failed"
-			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			recordStepFailureOutput(modName, &sr, effStdout, res.Stderr)
+			var fTests []FailedTest
+			suiteErr := true
+			if jErr == nil {
+				fTests, suiteErr = extractFailedTestsFromGoJSON(summary)
+			}
 			return stepExecResult{
 				sr:            sr,
 				failed:        true,
 				reason:        "test_failed",
 				recordedTests: recordedTests,
-				suiteErr:      true,
+				failedTests:   fTests,
+				suiteErr:      suiteErr,
 			}
 		}
 		sr.Status = "passed"
@@ -2061,6 +2162,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				oc.report.Status = "failed"
 				oc.report.FailedStep = st.name
 				oc.report.Reason = srOut.reason
+				oc.report.LogPath = srOut.sr.LogPath
 				failed = true
 				if st.name == "test" {
 					oc.failedTests = srOut.failedTests
@@ -2177,6 +2279,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 							repoOutcome.report.Status = "failed"
 							repoOutcome.report.FailedStep = ph.name
 							repoOutcome.report.Reason = srOut.reason
+							repoOutcome.report.LogPath = srOut.sr.LogPath
 							repoFailed = true
 							phaseFailed = true
 							if ph.name == "test" {
@@ -2277,6 +2380,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					oc.report.Status = "failed"
 					oc.report.FailedStep = ph.name
 					oc.report.Reason = pr.srOut.reason
+					oc.report.LogPath = pr.srOut.sr.LogPath
 					modFailed[name] = true
 					phaseFailed = true
 					if ph.name == "test" {
@@ -2390,6 +2494,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					FailedStep:      mr.FailedStep,
 					FailedTests:     oc.failedTests,
 					SuiteError:      oc.suiteError,
+					LogPath:         mr.LogPath,
 					RecordedTests:   oc.recordedTests,
 				},
 			}, mr
@@ -2705,6 +2810,14 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		rep.Reason = "required_tests_unmet"
 		return rep, errcode.New(ErrVerifyFailed, fmt.Sprintf("required tests unmet: %s", formatUnmet(allUnmet)))
 	}
+	if !anyFailed && ctx.Err() != nil {
+		rep.OK = false
+		rep.Reason = "verify_cancelled"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			rep.Reason = "command_timeout"
+		}
+		return rep, errcode.Wrap(ErrVerifyFailed, "verification interrupted", ctx.Err())
+	}
 	rep.OK = true
 	return rep, nil
 }
@@ -2902,6 +3015,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		rep.Warnings = append(rep.Warnings, w)
 		warnMu.Unlock()
 	}
+	recordRerunFailureOutput := func(targetName string, sr *StepResult, stdout, stderr []byte) {
+		recordFailureOutputWithWarn(opts.PersistFailureLogs, opts.FailureLogDir, opts.Repo.Root, targetName, sr, stdout, stderr, addWarn)
+	}
+	goModPath := readGoModulePath(opts.Repo.Root)
 
 	runRerunTarget := func(mCtx context.Context, name, modPath string, level int, parallel bool, effectiveTestCmd string, plan *moduleRerunPlan) (ModuleReport, int) {
 		mr := ModuleReport{
@@ -2925,15 +3042,19 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		}
 		defer cleanup()
 
-		envPrefix, restArgs, simpleGo := parseSimpleGoTest(effectiveTestCmd)
-		useTargeted := !plan.SuiteError && simpleGo && validTargetTestNames(plan.Targets)
+		envPrefix, restArgs, simpleGo := parseGoTestForRerun(effectiveTestCmd)
+		var invs []targetedInvocation
+		canTarget := false
+		if !plan.SuiteError && simpleGo && validTargetTestNames(plan.Targets) {
+			invs, canTarget = buildTargetedGoTestInvocations(envPrefix, restArgs, plan.Targets, goModPath, opts.Repo.Root)
+		}
+		useTargeted := canTarget && len(invs) > 0
 
 		if useTargeted {
 			tTrue := true
 			mr.RerunStrategy = "targeted_argv"
 			mr.PreciseFilter = &tTrue
 
-			invs := buildTargetedGoTestInvocations(envPrefix, restArgs, plan.Targets)
 			summary := newGoTestJSONSummary()
 			dispatched := 0
 			anyCmdFailed := false
@@ -2955,12 +3076,12 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					"MDF_REPORT_DIR",
 					"MDF_JUNIT_XML="+invJUnit,
 				)
-				res, runErr := rc.runner.Run(mCtx, CommandSpec{
+				res, runErr, timedOut, cancelled := runWithOptionalTimeout(mCtx, opts.Timeout, rc.runner, CommandSpec{
 					Dir:  opts.Repo.Root,
 					Argv: inv.Argv,
 					Env:  invEnv,
 				})
-				if runErr != nil && mCtx.Err() != nil {
+				if cancelled {
 					mr.Status = "not_run"
 					mr.Reason = "fail_fast_aborted"
 					return mr, dispatched
@@ -2971,16 +3092,28 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					ExitCode:   res.ExitCode,
 					DurationMs: res.DurationMs,
 				}
+				summary.ReadableOut.Reset()
 				if err := mergeGoTestJSONEvents(&summary, res.Stdout); err != nil {
 					jsonErr = err
+				}
+				effStdout := res.Stdout
+				if summary.ReadableOut.Len() > 0 {
+					effStdout = summary.ReadableOut.Bytes()
 				}
 				insp := inspectJUnitReport(opts.Repo.Root, invJUnit)
 				if insp.HasExplicitFailure {
 					anyJUnitFailed = true
 				}
-				if runErr != nil || res.ExitCode != 0 || insp.HasExplicitFailure {
+				if timedOut || runErr != nil || res.ExitCode != 0 || insp.HasExplicitFailure {
 					sr.Status = "failed"
-					sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+					if timedOut {
+						sr.ExitCode = -1
+						anyCmdFailed = true
+					}
+					recordRerunFailureOutput(name, &sr, effStdout, res.Stderr)
+					if mr.LogPath == "" && sr.LogPath != "" {
+						mr.LogPath = sr.LogPath
+					}
 					if runErr != nil || res.ExitCode != 0 {
 						anyCmdFailed = true
 					}
@@ -2988,6 +3121,12 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					sr.Status = "passed"
 				}
 				mr.Steps = append(mr.Steps, sr)
+				if timedOut {
+					mr.Status = "failed"
+					mr.FailedStep = "test"
+					mr.Reason = "command_timeout"
+					return mr, dispatched
+				}
 			}
 
 			unpassed := findUnpassedTargets(plan.Targets, summary)
@@ -3025,18 +3164,22 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		for _, t := range plan.Targets {
 			rerunNames = append(rerunNames, t.Name)
 		}
+		rerunEnv := "MDF_RERUN_TESTS"
+		if !plan.SuiteError && len(rerunNames) > 0 {
+			rerunEnv = "MDF_RERUN_TESTS=" + strings.Join(rerunNames, "\n")
+		}
 		mr.Dispatched = true
-		res, runErr := rc.runner.Run(mCtx, CommandSpec{
+		res, runErr, timedOut, cancelled := runWithOptionalTimeout(mCtx, opts.Timeout, rc.runner, CommandSpec{
 			Dir:      opts.Repo.Root,
 			ShellCmd: effectiveTestCmd,
 			Env: []string{
-				"MDF_RERUN_TESTS=" + strings.Join(rerunNames, "\n"),
+				rerunEnv,
 				"MDF_JUNIT_XML=" + junitOut,
 				"MDF_COVERAGE_OUT",
 				"MDF_REPORT_DIR",
 			},
 		})
-		if runErr != nil && mCtx.Err() != nil {
+		if cancelled {
 			mr.Status = "not_run"
 			mr.Reason = "fail_fast_aborted"
 			return mr, 1
@@ -3047,18 +3190,25 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			ExitCode:   res.ExitCode,
 			DurationMs: res.DurationMs,
 		}
-		if runErr != nil || res.ExitCode != 0 {
+		if timedOut || runErr != nil || res.ExitCode != 0 {
 			sr.Status = "failed"
-			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			reason := "test_failed"
+			if timedOut {
+				sr.ExitCode = -1
+				reason = "command_timeout"
+			}
+			recordRerunFailureOutput(name, &sr, res.Stdout, res.Stderr)
+			mr.LogPath = sr.LogPath
 			mr.Steps = append(mr.Steps, sr)
 			mr.Status = "failed"
 			mr.FailedStep = "test"
-			mr.Reason = "test_failed"
+			mr.Reason = reason
 			return mr, 1
 		}
 		if insp := inspectJUnitReport(opts.Repo.Root, junitOut); insp.HasExplicitFailure {
 			sr.Status = "failed"
-			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			recordRerunFailureOutput(name, &sr, res.Stdout, res.Stderr)
+			mr.LogPath = sr.LogPath
 			mr.Steps = append(mr.Steps, sr)
 			mr.Status = "failed"
 			mr.FailedStep = "test"
@@ -3161,12 +3311,15 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					Status:    mr.Status,
 					Strategy:  mr.RerunStrategy,
 					Targets:   mr.RerunTargets,
+					LogPath:   mr.LogPath,
 					UpdatedAt: nowStr,
 				}
 				if mr.Status == "failed" {
 					entry := c.Modules[name]
 					entry.Status = "failed"
-					entry.FailedStep = "test"
+					if entry.FailedStep == "" {
+						entry.FailedStep = "test"
+					}
 					entry.FailedTests = allPlans[name].Targets
 					entry.SuiteError = allPlans[name].SuiteError
 					entry.UpdatedAt = nowStr
@@ -3185,6 +3338,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					Status:    repoRerunRep.Status,
 					Strategy:  repoRerunRep.RerunStrategy,
 					Targets:   repoRerunRep.RerunTargets,
+					LogPath:   repoRerunRep.LogPath,
 					UpdatedAt: nowStr,
 				}
 				if repoRerunRep.Status == "failed" {
@@ -3193,7 +3347,9 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 						entry = *c.Repo
 					}
 					entry.Status = "failed"
-					entry.FailedStep = "test"
+					if entry.FailedStep == "" {
+						entry.FailedStep = "test"
+					}
 					entry.FailedTests = repoPlan.Targets
 					entry.SuiteError = repoPlan.SuiteError
 					entry.UpdatedAt = nowStr
@@ -3242,6 +3398,14 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		rep.OK = false
 		rep.Reason = "no_runnable_verify_commands"
 		return rep, errcode.New(ErrVerifyFailed, "no commands dispatched during non-empty rerun")
+	}
+	if !anyFailed && ctx.Err() != nil {
+		rep.OK = false
+		rep.Reason = "rerun_cancelled"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			rep.Reason = "command_timeout"
+		}
+		return rep, errcode.Wrap(ErrVerifyFailed, "targeted rerun interrupted", ctx.Err())
 	}
 	rep.OK = true
 	return rep, nil

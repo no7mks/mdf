@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
@@ -571,20 +575,27 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				cand = verify.CandidateHead
 			}
 			isPrePublishRelease := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
-			vRep, vErr := verify.Run(bg, verify.Options{
+			vCtx, stopSig := signal.NotifyContext(bg, os.Interrupt, syscall.SIGTERM)
+			vRep, vErr := verify.Run(vCtx, verify.Options{
 				Repo:                 repo,
 				EffectiveConfig:      activeEff,
 				Probe:                probeRes,
 				Candidate:            cand,
 				Full:                 isPrePublishRelease,
 				Release:              isPrePublishRelease,
+				PersistFailureLogs:   true,
 				RequiredTests:        reqTests,
 				RequireFreshExternal: true,
 				FreshExternalDigests: freshExternalDigests,
 				GitRunner:            gitRunner,
 			})
+			vCtxErr := vCtx.Err()
+			stopSig()
 			lastVerify = &vRep
 			if vErr != nil {
+				if errors.Is(vCtxErr, context.Canceled) {
+					return errcode.Wrap(verify.ErrVerifyFailed, "verification interrupted", vCtxErr)
+				}
 				if vRep.Reason == "required_tests_unmet" {
 					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests, reqTests)
 				}
@@ -597,7 +608,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 					FailureCount:     failCount,
 					ExcludedPath:     excl,
 				}, nil); stallErr != nil {
-					return stallErr
+					return enrichStallErrorWithFailureLogs(vRep, stallErr)
 				}
 				return enrichVerifyFailureError(vRep, vErr)
 			}
@@ -1213,14 +1224,24 @@ func verifyCacheDeniedError(rep verify.Report) error {
 	)
 }
 
-const maxVerifyErrorDetailBytes = 512
+const (
+	maxVerifyErrorDetailBytes        = 512
+	maxVerifyErrorDetailBytesWithLog = 768
+)
 
-func enrichVerifyFailureError(rep verify.Report, err error) error {
-	code, ok := errcode.CodeOf(err)
-	if !ok || code != verify.ErrVerifyFailed {
-		return err
+func failedVerifyLogPath(m verify.ModuleReport) string {
+	stepName := m.FailedStep
+	for i := range m.Steps {
+		if m.Steps[i].Status == "failed" && m.Steps[i].LogPath != "" {
+			if stepName == "" || m.Steps[i].Name == stepName {
+				return m.Steps[i].LogPath
+			}
+		}
 	}
+	return m.LogPath
+}
 
+func collectFailedVerifyModules(rep verify.Report) []verify.ModuleReport {
 	var failedMods []verify.ModuleReport
 	if rep.RepoVerification != nil && rep.RepoVerification.Status == "failed" &&
 		rep.RepoVerification.Reason != "no_runnable_verify_commands" &&
@@ -1236,10 +1257,50 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 		}
 		failedMods = append(failedMods, m)
 	}
+	sort.Slice(failedMods, func(i, j int) bool { return failedMods[i].Name < failedMods[j].Name })
+	return failedMods
+}
+
+func enrichStallErrorWithFailureLogs(rep verify.Report, err error) error {
+	code, ok := errcode.CodeOf(err)
+	if !ok || code != errcode.ErrNoProgress {
+		return err
+	}
+	var logs []string
+	for _, m := range collectFailedVerifyModules(rep) {
+		if p := failedVerifyLogPath(m); p != "" {
+			logs = append(logs, p)
+		}
+	}
+	if len(logs) == 0 {
+		return err
+	}
+	msg := strings.TrimPrefix(err.Error(), fmt.Sprintf("[%s] ", code))
+	return errcode.New(code, msg+"; log: "+strings.Join(logs, ", "))
+}
+
+func enrichVerifyFailureError(rep verify.Report, err error) error {
+	code, ok := errcode.CodeOf(err)
+	if !ok || code != verify.ErrVerifyFailed {
+		return err
+	}
+
+	failedMods := collectFailedVerifyModules(rep)
 	if len(failedMods) == 0 {
 		return err
 	}
-	sort.Slice(failedMods, func(i, j int) bool { return failedMods[i].Name < failedMods[j].Name })
+
+	hasLogPath := false
+	for _, m := range failedMods {
+		if failedVerifyLogPath(m) != "" {
+			hasLogPath = true
+			break
+		}
+	}
+	budget := maxVerifyErrorDetailBytes
+	if hasLogPath {
+		budget = maxVerifyErrorDetailBytesWithLog
+	}
 
 	var details []string
 	used := 0
@@ -1249,7 +1310,7 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 		if len(details) > 0 {
 			addLen += 2 // "; "
 		}
-		if len(details) > 0 && used+addLen > maxVerifyErrorDetailBytes {
+		if len(details) > 0 && used+addLen > budget {
 			details = append(details, fmt.Sprintf("... (+%d more)", len(failedMods)-i))
 			break
 		}
@@ -1262,10 +1323,12 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 	if idx := strings.Index(orig, "no runnable verify commands"); idx >= 0 {
 		msg += "; " + orig[idx:]
 	}
-	if rep.ReleaseMode {
-		msg += "; run 'mdf verify --release' for details"
-	} else {
-		msg += "; run 'mdf verify' for details"
+	if !hasLogPath {
+		if rep.ReleaseMode {
+			msg += "; run 'mdf verify --release' for details"
+		} else {
+			msg += "; run 'mdf verify' for details"
+		}
 	}
 	return errcode.New(verify.ErrVerifyFailed, msg)
 }
@@ -1290,10 +1353,10 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 		loc += ":" + stepName
 	}
 
-	var meta string
+	var metaParts []string
 	switch {
 	case failedStep != nil && failedStep.ExitCode > 0:
-		meta = fmt.Sprintf("exit %d", failedStep.ExitCode)
+		metaParts = append(metaParts, fmt.Sprintf("exit %d", failedStep.ExitCode))
 	case len(m.UnmetCoverage) > 0:
 		parts := make([]string, 0, len(m.UnmetCoverage))
 		for _, iss := range m.UnmetCoverage {
@@ -1303,12 +1366,16 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 				parts = append(parts, fmt.Sprintf("%s (%s, target %.2f%%)", iss.Metric, iss.Status, iss.Target))
 			}
 		}
-		meta = m.Reason + ": " + strings.Join(parts, ", ")
+		metaParts = append(metaParts, m.Reason+": "+strings.Join(parts, ", "))
 	case m.Reason == "coverage_below_threshold":
-		meta = fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin)
+		metaParts = append(metaParts, fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin))
 	case m.Reason != "":
-		meta = m.Reason
+		metaParts = append(metaParts, m.Reason)
 	}
+	if logPath := failedVerifyLogPath(m); logPath != "" {
+		metaParts = append(metaParts, "log: "+logPath)
+	}
+	meta := strings.Join(metaParts, ", ")
 	if len(m.UnmetRequiredTests) > 0 {
 		parts := make([]string, 0, len(m.UnmetRequiredTests))
 		for _, iss := range m.UnmetRequiredTests {

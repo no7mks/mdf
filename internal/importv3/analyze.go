@@ -1136,6 +1136,39 @@ func buildV4Config(
 		}
 		cfg.Verification.Release.Manual = releaseManual
 	}
+	recordUnmappedBudgets := func(sourceKey string, node *config.YAMLNode) {
+		if node == nil {
+			return
+		}
+		var orig string
+		if node.Kind() == config.YAMLMap {
+			keys := append([]string(nil), node.Keys()...)
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				v := node.Get(k)
+				if v == nil {
+					continue
+				}
+				if s := strings.TrimSpace(v.Str()); s != "" {
+					parts = append(parts, k+"="+s)
+				} else {
+					parts = append(parts, k)
+				}
+			}
+			orig = strings.Join(parts, ", ")
+		} else {
+			orig = strings.TrimSpace(node.Str())
+		}
+		a.UnmappedItems = append(a.UnmappedItems, sourceKey)
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey: sourceKey,
+			Original:  orig,
+			Diff:      "v4 does not restore v3 budgets; use mdf verify --timeout <duration> when a single-run limit is needed (no default hard limit)",
+			Status:    "needs_adaptation",
+		})
+	}
+	recordUnmappedBudgets("manifest.budgets", manifest.Get("budgets"))
 
 	// Parse .mdf/modules.yaml if present.
 	modRaw, err := readRegularRepoFile(repoRoot, ".mdf/modules.yaml", false)
@@ -1359,6 +1392,8 @@ func buildV4Config(
 			cfg.Verification.Release = relCfg
 		}
 	}
+	recordUnmappedBudgets("budgets", modRoot.Get("budgets"))
+	recordUnmappedBudgets("verification.budgets", modRoot.Get("verification", "budgets"))
 
 	modsNode := modRoot.Get("modules")
 	if modsNode == nil || modsNode.Kind() != config.YAMLMap {
