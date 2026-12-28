@@ -1066,7 +1066,7 @@ func goFilePkgID(raw, goModPath string) string {
 		return ""
 	}
 	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
-	if !strings.HasSuffix(s, ".go") || strings.ContainsAny(s, " \t") {
+	if !strings.HasSuffix(s, ".go") || strings.ContainsAny(s, " \t") || !strings.Contains(s, "/") {
 		return ""
 	}
 	dir := strings.Trim(path.Dir(strings.TrimPrefix(s, "./")), "/")

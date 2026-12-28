@@ -3270,13 +3270,37 @@ func TestGitVerifyReview1ReproAndRecovery_170(t *testing.T) {
 		if rErr != nil || recRel["app"]["example.org/case/a::TestDup"] != "passed" || recRel["app"]["example.org/case/pkg/a::TestDup"] != "skipped" {
 			t.Fatalf("relative mix disambiguation failed: rec=%+v err=%v", recRel, rErr)
 		}
-		// Recovery: only real a passed.
+		// Recovery: only real a passed (both with directory file="a/app_test.go" and bare file="app_test.go").
 		xml = `<testsuite package="a" name="a" tests="1"><testcase name="TestDup" classname="a" file="a/app_test.go"/></testsuite>`
 		if repOK, rErr := Run(context.Background(), Options{
 			Repo: repo, EffectiveConfig: eff, Probe: probe,
 			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup"}}, Runner: runner,
 		}); rErr != nil || !repOK.OK {
 			t.Fatalf("relative recovery failed: rep=%+v err=%v", repOK, rErr)
+		}
+		// Bare filename file="app_test.go" must NOT override explicit package="a" / classname="a".
+		xml = `<testsuites>` +
+			`<testsuite package="pkg/a" name="pkg/a" tests="1"><testcase name="TestDup" classname="a" file="app_test.go"><skipped/></testcase></testsuite>` +
+			`<testsuite package="a" name="a" tests="1"><testcase name="TestDup" classname="a" file="app_test.go"/></testsuite>` +
+			`</testsuites>`
+		_, relErr = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, relErr, ErrVerifyFailed)
+		recBare, rErr := CheckRecordedTests(Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead,
+			RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}},
+		})
+		if rErr != nil || recBare["app"]["example.org/case/a::TestDup"] != "passed" || recBare["app"]["example.org/case/pkg/a::TestDup"] != "skipped" {
+			t.Fatalf("bare filename mix disambiguation failed: rec=%+v err=%v", recBare, rErr)
+		}
+		xml = `<testsuite package="a" name="a" tests="1"><testcase name="TestDup" classname="a" file="app_test.go"/></testsuite>`
+		if repOK, rErr := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup"}}, Runner: runner,
+		}); rErr != nil || !repOK.OK {
+			t.Fatalf("bare filename recovery failed: rep=%+v err=%v", repOK, rErr)
 		}
 	})
 
