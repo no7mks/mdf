@@ -1041,7 +1041,7 @@ func TestGitCheckThirdPartyAgentSkillExclusionAndRecovery(t *testing.T) {
 		snap := testutil.SnapshotDir(t, repo)
 		c, o, e := runCLI(t, bin, repo, "check", "--against", "v4")
 		testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrCheckFailed)
-		if !strings.Contains(e, ".agents/skills/vendor-demo/SKILL.md") {
+		if !strings.Contains(e, "[dead_link] .agents/skills/vendor-demo/SKILL.md:") {
 			t.Fatalf("%s: expected dead_link on vendor SKILL.md, got stderr=%q", tc.name, e)
 		}
 		testutil.AssertRepoUnchanged(t, repo, snap)
@@ -1090,6 +1090,14 @@ func TestGitCheckThirdPartySkillReviewFixes(t *testing.T) {
 	bin := buildStaticBinary(t)
 
 	// Case A: First-time config added (no config on v4) adopting existing vendor skill via fact_roots / contracts / review_rules.
+	repoFirst := testutil.InitTempGitRepo(t)
+	runGitE2E(t, repoFirst, "branch", "-M", "v4")
+	writeRelFile(t, repoFirst, "pkg/a/a.go", "package a\n")
+	writeRelFile(t, repoFirst, "docs/system/a/overview.md", "# A\nSee [code](../../../pkg/a/a.go) and [vendor](../../../.agents/skills/vendor-demo/SKILL.md).\n")
+	writeRelFile(t, repoFirst, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n[Guide](missing.md)\n")
+	runGitE2E(t, repoFirst, "add", ".")
+	runGitE2E(t, repoFirst, "commit", "-m", "base without config")
+	runGitE2E(t, repoFirst, "checkout", "-b", "feat/first-cfg")
 	for _, tc := range []struct {
 		name string
 		cfg  string
@@ -1099,26 +1107,23 @@ func TestGitCheckThirdPartySkillReviewFixes(t *testing.T) {
 		{"review_rules", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nreview_rules:\n  - .agents/skills/vendor-demo/SKILL.md\nmodules:\n  a:\n    path: pkg/a\n"},
 	} {
 		t.Run("first_config_"+tc.name, func(t *testing.T) {
-			repo := testutil.InitTempGitRepo(t)
-			runGitE2E(t, repo, "branch", "-M", "v4")
-			writeRelFile(t, repo, "pkg/a/a.go", "package a\n")
-			writeRelFile(t, repo, "docs/system/a/overview.md", "# A\nSee [code](../../../pkg/a/a.go) and [vendor](../../../.agents/skills/vendor-demo/SKILL.md).\n")
-			writeRelFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n[Guide](missing.md)\n")
-			runGitE2E(t, repo, "add", ".")
-			runGitE2E(t, repo, "commit", "-m", "base without config")
-			runGitE2E(t, repo, "checkout", "-b", "feat/first-cfg")
-			writeRelFile(t, repo, ".mdf/config.yaml", tc.cfg)
-			snap := testutil.SnapshotDir(t, repo)
-			c, o, e := runCLI(t, bin, repo, "check", "--against", "v4")
+			writeRelFile(t, repoFirst, ".mdf/config.yaml", tc.cfg)
+			snap := testutil.SnapshotDir(t, repoFirst)
+			c, o, e := runCLI(t, bin, repoFirst, "check", "--against", "v4")
 			testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrCheckFailed)
-			if !strings.Contains(e, ".agents/skills/vendor-demo/SKILL.md") {
+			if !strings.Contains(e, "[dead_link] .agents/skills/vendor-demo/SKILL.md:") {
 				t.Fatalf("expected dead_link on vendor SKILL.md, got stderr=%q", e)
 			}
-			testutil.AssertRepoUnchanged(t, repo, snap)
-			writeRelFile(t, repo, ".agents/skills/vendor-demo/missing.md", "# Guide\nSee [overview](../../../docs/system/a/overview.md).\n")
-			rc, _, re := runCLI(t, bin, repo, "check", "--against", "v4")
+			testutil.AssertRepoUnchanged(t, repoFirst, snap)
+			missingPath := filepath.Join(repoFirst, ".agents", "skills", "vendor-demo", "missing.md")
+			writeRelFile(t, repoFirst, ".agents/skills/vendor-demo/missing.md", "# Guide\nSee [overview](../../../docs/system/a/overview.md).\n")
+			t.Cleanup(func() { _ = os.Remove(missingPath) })
+			rc, _, re := runCLI(t, bin, repoFirst, "check", "--against", "v4")
 			if rc != 0 || re != "" {
 				t.Fatalf("recovery failed: rc=%d stderr=%q", rc, re)
+			}
+			if err := os.Remove(missingPath); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -1172,6 +1177,15 @@ func TestGitCheckThirdPartySkillReviewFixes(t *testing.T) {
 	}
 
 	// Case D: Corrupted historical config repaired to explicitly adopt vendor skill via fact_roots / review_rules.
+	repoCorrupt := testutil.InitTempGitRepo(t)
+	runGitE2E(t, repoCorrupt, "branch", "-M", "v4")
+	writeRelFile(t, repoCorrupt, ".mdf/config.yaml", "model: forbidden_broken_key\n")
+	writeRelFile(t, repoCorrupt, "pkg/a/a.go", "package a\n")
+	writeRelFile(t, repoCorrupt, "docs/system/a/overview.md", "# A\nSee [code](../../../pkg/a/a.go) and [vendor](../../../.agents/skills/vendor-demo/SKILL.md).\n")
+	writeRelFile(t, repoCorrupt, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n[Guide](missing.md)\n")
+	runGitE2E(t, repoCorrupt, "add", ".")
+	runGitE2E(t, repoCorrupt, "commit", "-m", "base with corrupted config")
+	runGitE2E(t, repoCorrupt, "checkout", "-b", "feat/fix-cfg")
 	for _, tc := range []struct {
 		name string
 		cfg  string
@@ -1180,31 +1194,27 @@ func TestGitCheckThirdPartySkillReviewFixes(t *testing.T) {
 		{"review_rules", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nreview_rules:\n  - .agents/skills/vendor-demo/SKILL.md\nmodules:\n  a:\n    path: pkg/a\n"},
 	} {
 		t.Run("corrupted_base_config_"+tc.name, func(t *testing.T) {
-			repo := testutil.InitTempGitRepo(t)
-			runGitE2E(t, repo, "branch", "-M", "v4")
-			writeRelFile(t, repo, ".mdf/config.yaml", "model: forbidden_broken_key\n")
-			writeRelFile(t, repo, "pkg/a/a.go", "package a\n")
-			writeRelFile(t, repo, "docs/system/a/overview.md", "# A\nSee [code](../../../pkg/a/a.go) and [vendor](../../../.agents/skills/vendor-demo/SKILL.md).\n")
-			writeRelFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n[Guide](missing.md)\n")
-			runGitE2E(t, repo, "add", ".")
-			runGitE2E(t, repo, "commit", "-m", "base with corrupted config")
-			runGitE2E(t, repo, "checkout", "-b", "feat/fix-cfg")
-			writeRelFile(t, repo, ".mdf/config.yaml", tc.cfg)
-			snap := testutil.SnapshotDir(t, repo)
+			writeRelFile(t, repoCorrupt, ".mdf/config.yaml", tc.cfg)
+			snap := testutil.SnapshotDir(t, repoCorrupt)
 			for _, args := range [][]string{{"check", "--against", "v4"}, {"fa", "--quick", "--against", "v4"}} {
-				c, o, e := runCLI(t, bin, repo, args...)
+				c, o, e := runCLI(t, bin, repoCorrupt, args...)
 				testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrCheckFailed)
-				if !strings.Contains(e, ".agents/skills/vendor-demo/SKILL.md") {
+				if !strings.Contains(e, "[dead_link] .agents/skills/vendor-demo/SKILL.md:") {
 					t.Fatalf("%v expected dead_link on vendor SKILL.md, got stderr=%q", args, e)
 				}
-				testutil.AssertRepoUnchanged(t, repo, snap)
+				testutil.AssertRepoUnchanged(t, repoCorrupt, snap)
 			}
-			writeRelFile(t, repo, ".agents/skills/vendor-demo/missing.md", "# Guide\nSee [overview](../../../docs/system/a/overview.md).\n")
+			missingPath := filepath.Join(repoCorrupt, ".agents", "skills", "vendor-demo", "missing.md")
+			writeRelFile(t, repoCorrupt, ".agents/skills/vendor-demo/missing.md", "# Guide\nSee [overview](../../../docs/system/a/overview.md).\n")
+			t.Cleanup(func() { _ = os.Remove(missingPath) })
 			for _, args := range [][]string{{"check", "--against", "v4"}, {"fa", "--quick", "--against", "v4"}} {
-				rc, _, re := runCLI(t, bin, repo, args...)
+				rc, _, re := runCLI(t, bin, repoCorrupt, args...)
 				if rc != 0 || re != "" {
 					t.Fatalf("%v recovery failed: rc=%d stderr=%q", args, rc, re)
 				}
+			}
+			if err := os.Remove(missingPath); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
