@@ -88,6 +88,9 @@ case "$ep" in
   projects/org%2Fsub%2Frepo/merge_requests/42)
     printf 'HTTP/1.1 200 OK\r\n\r\n{"iid":42,"state":"opened","draft":false,"title":"gl mr","source_branch":"feat/gl","target_branch":"main","sha":"`+headSHA+`","source_project_id":1,"target_project_id":1,"detailed_merge_status":"mergeable","web_url":"https://%s/org/sub/repo/-/merge_requests/42"}\n' "$host"
     ;;
+  projects/org%2Fsub%2Frepo/merge_requests/42/pipelines*)
+    printf 'HTTP/1.1 200 OK\r\nX-Next-Page: \r\n\r\n[]\n'
+    ;;
   projects/org%2Fsub%2Frepo/repository/commits/*/statuses*)
     printf 'HTTP/1.1 200 OK\r\n\r\n[{"id":1,"name":"ci","status":"success","sha":"`+headSHA+`"}]\n'
     ;;
