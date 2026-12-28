@@ -1363,17 +1363,11 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
 			continue
 		}
-		recMap := outcomes[name].recordedTests
-		status := mr.Status
-		if d, ok := decisions[name]; ok && d.write && d.entry.Status == "passed" {
-			recMap = d.entry.RecordedTests
-			status = "passed"
-		}
 		tmpEntry := ModuleCacheEntry{
-			Status:        status,
+			Status:        mr.Status,
 			Selection:     "*",
 			InputDigest:   digests[name].Digest,
-			RecordedTests: recMap,
+			RecordedTests: outcomes[name].recordedTests,
 		}
 		issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
 		if len(issues) > 0 {

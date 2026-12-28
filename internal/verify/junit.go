@@ -927,7 +927,6 @@ type testTargetQualifier struct {
 	TestName  string
 	HasColon  bool
 	IsGoDot   bool
-	Qualified bool
 }
 
 func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
@@ -951,13 +950,11 @@ func matchGoPkgQualifier(target, goModPath string) testTargetQualifier {
 			PkgImport: pkgImport,
 			TestName:  right,
 			HasColon:  true,
-			Qualified: true,
 		}
 	}
 	if goModPath != "" && (strings.HasPrefix(target, goModPath+".") || strings.HasPrefix(target, goModPath+"/")) {
 		return testTargetQualifier{
-			IsGoDot:   true,
-			Qualified: true,
+			IsGoDot: true,
 		}
 	}
 	return testTargetQualifier{TestName: target}
@@ -1029,16 +1026,7 @@ func extractRecordedTestsFromGoJSON(targets []string, summary goTestJSONSummary,
 			}
 			out[t] = best
 		default:
-			switch {
-			case summary.FailedByName[t]:
-				out[t] = "failed"
-			case summary.SkippedByName[t]:
-				out[t] = "skipped"
-			case summary.PassedByName[t] && !summary.BadByName[t]:
-				out[t] = "passed"
-			default:
-				out[t] = "missing"
-			}
+			out[t] = "missing"
 		}
 	}
 	return out
@@ -1055,10 +1043,53 @@ func fullGoPkgID(raw, goModPath string) string {
 	return ""
 }
 
+func relGoPkgID(raw, goModPath string) string {
+	if goModPath == "" {
+		return ""
+	}
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if s == "" || strings.ContainsAny(s, " \t") {
+		return ""
+	}
+	rel := strings.Trim(strings.TrimPrefix(s, "./"), "/")
+	if rel == "" || rel == "." {
+		return goModPath
+	}
+	if strings.Contains(rel, "/") {
+		return goModPath + "/" + rel
+	}
+	return ""
+}
+
+func goFilePkgID(raw, goModPath string) string {
+	if goModPath == "" {
+		return ""
+	}
+	s := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if !strings.HasSuffix(s, ".go") || strings.ContainsAny(s, " \t") {
+		return ""
+	}
+	dir := strings.Trim(path.Dir(strings.TrimPrefix(s, "./")), "/")
+	if dir == "" || dir == "." {
+		return goModPath
+	}
+	return goModPath + "/" + dir
+}
+
 func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	for _, cand := range []string{c.Classname, c.SuitePackage, c.SuiteName} {
 		if full := fullGoPkgID(cand, goModPath); full != "" {
 			return []string{full}
+		}
+	}
+	for _, cand := range []string{
+		relGoPkgID(c.Classname, goModPath),
+		relGoPkgID(c.SuitePackage, goModPath),
+		goFilePkgID(c.File, goModPath),
+		relGoPkgID(c.SuiteName, goModPath),
+	} {
+		if cand != "" {
+			return []string{cand}
 		}
 	}
 	norm := func(raw string) string {
@@ -1083,10 +1114,6 @@ func junitCasePkgIDs(c junitCaseStatus, goModPath string) []string {
 	addGoOrRaw(&ids, c.Classname)
 	addGoOrRaw(&ids, c.SuitePackage)
 	addGoOrRaw(&ids, c.SuiteName)
-	if f := norm(c.File); f != "" && strings.HasSuffix(f, ".go") {
-		dir := path.Dir(strings.TrimPrefix(f, "./"))
-		addGoOrRaw(&ids, dir)
-	}
 	return ids
 }
 

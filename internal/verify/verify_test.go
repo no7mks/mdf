@@ -2780,38 +2780,17 @@ modules:
     coverage_cmd: "sh -c 'echo coverage: 90.0% of statements'"
 `
 	root := testutil.InitTempGitRepo(t)
-	runGit := func(args ...string) {
-		t.Helper()
-		res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
-		if gErr != nil || res.ExitCode != 0 {
-			t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
-		}
-	}
-	runGit("checkout", "-B", "v4")
+	runGit(t, root, "checkout", "-B", "v4")
 	writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
 	writeFileRel(t, root, "pkg/app/app.go", "package app\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "chore: base")
-	runGit("checkout", "-b", "feat/junit-exit0")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "chore: base")
+	runGit(t, root, "checkout", "-b", "feat/junit-exit0")
 	writeFileRel(t, root, "pkg/app/app.go", "package app\n// change\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "fix: app")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "fix: app")
 
-	repo, err := gitprobe.DiscoverRepo(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:    eff.TargetRef,
-		HistoryPaths: []string{".mdf/config.yaml"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	repo, eff, probe := probeAndOpts(t, root)
 
 	junitXML := ""
 	covCalls := 0
@@ -2944,41 +2923,20 @@ modules:
     test_cmd: "sh -c true"
 `
 	root := testutil.InitTempGitRepo(t)
-	runGit := func(args ...string) {
-		t.Helper()
-		res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
-		if gErr != nil || res.ExitCode != 0 {
-			t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
-		}
-	}
-	runGit("checkout", "-B", "v4")
+	runGit(t, root, "checkout", "-B", "v4")
 	writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
 	writeFileRel(t, root, "go.mod", "module example.com/rr\n\ngo 1.23\n")
 	writeFileRel(t, root, "pkg/goapp/a.go", "package goapp\n")
 	writeFileRel(t, root, "pkg/shapp/s.go", "package shapp\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "chore: base")
-	runGit("checkout", "-b", "feat/rerun-junit")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "chore: base")
+	runGit(t, root, "checkout", "-b", "feat/rerun-junit")
 	writeFileRel(t, root, "pkg/goapp/a.go", "package goapp\n// ch\n")
 	writeFileRel(t, root, "pkg/shapp/s.go", "package shapp\n// ch\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "fix: ch")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "fix: ch")
 
-	repo, err := gitprobe.DiscoverRepo(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:    eff.TargetRef,
-		HistoryPaths: []string{".mdf/config.yaml"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	repo, eff, probe := probeAndOpts(t, root)
 
 	// Seed failed verify_cache for both modules (targeted_argv for goapp, module_full_test_cmd for shapp).
 	seedRunner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
@@ -2991,7 +2949,7 @@ modules:
 		}
 		return CommandResult{ExitCode: 1}, nil
 	}}
-	_, err = Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true, NoFailFast: true, Runner: seedRunner})
+	_, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true, NoFailFast: true, Runner: seedRunner})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
 
 	for _, tc := range []struct {
@@ -3068,42 +3026,21 @@ modules:
     test_cmd: "sh -c true"
 `
 	root := testutil.InitTempGitRepo(t)
-	runGit := func(args ...string) {
-		t.Helper()
-		res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
-		if gErr != nil || res.ExitCode != 0 {
-			t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
-		}
-	}
-	runGit("checkout", "-B", "v4")
+	runGit(t, root, "checkout", "-B", "v4")
 	writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
 	writeFileRel(t, root, "go.mod", "module example.com/dup\n\ngo 1.23\n")
 	writeFileRel(t, root, "pkg/a/a.go", "package a\n")
 	writeFileRel(t, root, "pkg/b/b.go", "package b\n")
 	writeFileRel(t, root, "jpkg/j.go", "package jpkg\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "chore: base")
-	runGit("checkout", "-b", "feat/dup")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "chore: base")
+	runGit(t, root, "checkout", "-b", "feat/dup")
 	writeFileRel(t, root, "pkg/a/a.go", "package a\n// 1\n")
 	writeFileRel(t, root, "jpkg/j.go", "package jpkg\n// 1\n")
-	runGit("add", ".")
-	runGit("commit", "-m", "fix: dup")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "fix: dup")
 
-	repo, err := gitprobe.DiscoverRepo(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe, err := gitprobe.Probe(repo, gitprobe.Options{
-		TargetRef:    eff.TargetRef,
-		HistoryPaths: []string{".mdf/config.yaml"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	repo, eff, probe := probeAndOpts(t, root)
 
 	runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
 		if len(spec.Argv) > 0 {
@@ -3212,40 +3149,18 @@ func TestGitVerifyReview1ReproAndRecovery_170(t *testing.T) {
 	newRepo := func(t *testing.T, cfgYAML string) (gitprobe.RepoInfo, config.EffectiveConfig, gitprobe.ProbeResult) {
 		t.Helper()
 		root := testutil.InitTempGitRepo(t)
-		runGit := func(args ...string) {
-			t.Helper()
-			res, gErr := (gitprobe.ExecGitRunner{}).Run(root, nil, args...)
-			if gErr != nil || res.ExitCode != 0 {
-				t.Fatalf("git %v failed: err=%v exit=%d stderr=%s", args, gErr, res.ExitCode, res.Stderr)
-			}
-		}
-		runGit("checkout", "-B", "v4")
+		runGit(t, root, "checkout", "-B", "v4")
 		writeFileRel(t, root, ".mdf/config.yaml", cfgYAML)
 		writeFileRel(t, root, "go.mod", "module example.org/case\n\ngo 1.23\n")
 		writeFileRel(t, root, "pkg/a/a.go", "package a\n")
 		writeFileRel(t, root, "a/a.go", "package a\n")
-		runGit("add", ".")
-		runGit("commit", "-m", "chore: base")
-		runGit("checkout", "-b", "feat/r1")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "chore: base")
+		runGit(t, root, "checkout", "-b", "feat/r1")
 		writeFileRel(t, root, "pkg/a/a.go", "package a\n// 1\n")
-		runGit("add", ".")
-		runGit("commit", "-m", "fix: a")
-		repo, err := gitprobe.DiscoverRepo(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		eff, err := config.LoadEffective(repo.Root, config.Overrides{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		probe, err := gitprobe.Probe(repo, gitprobe.Options{
-			TargetRef:    eff.TargetRef,
-			HistoryPaths: []string{".mdf/config.yaml"},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return repo, eff, probe
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "fix: a")
+		return probeAndOpts(t, root)
 	}
 
 	// P1-1: new full suite must replace recorded_tests (never keep stale passed for TestA when run 2 skips A).
@@ -3326,6 +3241,42 @@ func TestGitVerifyReview1ReproAndRecovery_170(t *testing.T) {
 		})
 		if rErr != nil || rec["app"]["example.org/case/a::TestDup"] != "passed" || rec["app"]["example.org/case/pkg/a::TestDup"] != "skipped" {
 			t.Fatalf("mix disambiguation failed: rec=%+v err=%v", rec, rErr)
+		}
+
+		// Relative package/name + file pointing to pkg/a with short classname="a" must NOT spoof example.org/case/a::TestDup.
+		xml = `<testsuite package="pkg/a" name="pkg/a" tests="1"><testcase name="TestDup" classname="a" file="pkg/a/app_test.go"/></testsuite>`
+		repRel, relErr := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, relErr, ErrVerifyFailed)
+		if repRel.Reason != "required_tests_unmet" || len(repRel.UnmetRequiredTests) != 1 || repRel.UnmetRequiredTests[0].Status != "missing" {
+			t.Fatalf("relative pkg/a with short classname='a' must report example.org/case/a::TestDup missing: rep=%+v err=%v", repRel, relErr)
+		}
+		// Mixed relative: pkg/a skipped, real a passed -> a passed, pkg/a skipped.
+		xml = `<testsuites>` +
+			`<testsuite package="pkg/a" name="pkg/a" tests="1"><testcase name="TestDup" classname="a" file="pkg/a/app_test.go"><skipped/></testcase></testsuite>` +
+			`<testsuite package="a" name="a" tests="1"><testcase name="TestDup" classname="a" file="a/app_test.go"/></testsuite>` +
+			`</testsuites>`
+		_, relErr = Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}}, Runner: runner,
+		})
+		testutil.AssertErrCode(t, relErr, ErrVerifyFailed)
+		recRel, rErr := CheckRecordedTests(Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead,
+			RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup", "example.org/case/pkg/a::TestDup"}},
+		})
+		if rErr != nil || recRel["app"]["example.org/case/a::TestDup"] != "passed" || recRel["app"]["example.org/case/pkg/a::TestDup"] != "skipped" {
+			t.Fatalf("relative mix disambiguation failed: rec=%+v err=%v", recRel, rErr)
+		}
+		// Recovery: only real a passed.
+		xml = `<testsuite package="a" name="a" tests="1"><testcase name="TestDup" classname="a" file="a/app_test.go"/></testsuite>`
+		if repOK, rErr := Run(context.Background(), Options{
+			Repo: repo, EffectiveConfig: eff, Probe: probe,
+			NoCache: true, RequiredTests: map[string][]string{"app": {"example.org/case/a::TestDup"}}, Runner: runner,
+		}); rErr != nil || !repOK.OK {
+			t.Fatalf("relative recovery failed: rep=%+v err=%v", repOK, rErr)
 		}
 	})
 

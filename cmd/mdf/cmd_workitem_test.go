@@ -625,6 +625,22 @@ func TestWorkItemCLI_StartThreeStatesAndFix_N5A04_N5A05_N5A06(t *testing.T) {
 	}
 }
 
+func assertVerifyFailJSON(t *testing.T, code int, out, errS, wantReason string) {
+	t.Helper()
+	if code != 1 || !strings.HasPrefix(errS, "mdf: [ERR_VERIFY_FAILED]") {
+		t.Fatalf("expected exit 1 ERR_VERIFY_FAILED prefix: code=%d out=%s err=%s", code, out, errS)
+	}
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Reason string `json:"reason"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK || env.Data.Reason != wantReason {
+		t.Fatalf("expected ok=false reason=%q, got err=%v out=%s", wantReason, err, out)
+	}
+}
+
 func TestWorkItemCLI_BugRegressionPartialAndCloseOut_N5A07_N5A08_N5A09(t *testing.T) {
 	t.Parallel()
 	bin := getSharedDeliveryBin(t)
@@ -704,21 +720,6 @@ func TestBug(t *testing.T) {
 	runGitDel(t, wt42, "add", ".")
 	runGitDel(t, wt42, "commit", "-m", "Closes #42: partial test subject")
 	// Under #170, verify itself fails with ERR_VERIFY_FAILED (required_tests_unmet) while storing recorded skipped state.
-	assertVerifyFailJSON := func(t *testing.T, code int, out, errS, wantReason string) {
-		t.Helper()
-		if code != 1 || !strings.HasPrefix(errS, "mdf: [ERR_VERIFY_FAILED]") {
-			t.Fatalf("expected exit 1 ERR_VERIFY_FAILED prefix: code=%d out=%s err=%s", code, out, errS)
-		}
-		var env struct {
-			OK   bool `json:"ok"`
-			Data struct {
-				Reason string `json:"reason"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK || env.Data.Reason != wantReason {
-			t.Fatalf("expected ok=false reason=%q, got err=%v out=%s", wantReason, err, out)
-		}
-	}
 	code, verSkipOut, verSkipErr := runInProcCLI(reg, wt42, "verify")
 	assertVerifyFailJSON(t, code, verSkipOut, verSkipErr, "required_tests_unmet")
 	if !strings.Contains(verSkipOut, `"cache_granted": true`) {
@@ -1326,18 +1327,7 @@ exit 0
 		// Inject exit-0 JUnit failure for unmentioned TestOther.
 		_ = os.WriteFile(junitModeFile, []byte("fail"), 0o644)
 		code, vOut, vErr := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestReq")
-		if code != 1 || !strings.HasPrefix(vErr, "mdf: [ERR_VERIFY_FAILED]") {
-			t.Fatalf("expected junit_report_failed: code=%d out=%s err=%s", code, vOut, vErr)
-		}
-		var v1Env struct {
-			OK   bool `json:"ok"`
-			Data struct {
-				Reason string `json:"reason"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(vOut), &v1Env); err != nil || v1Env.OK || v1Env.Data.Reason != "junit_report_failed" {
-			t.Fatalf("expected ok=false reason=junit_report_failed: err=%v out=%s", err, vOut)
-		}
+		assertVerifyFailJSON(t, code, vOut, vErr, "junit_report_failed")
 
 		// status shows pending; merge --dry-run blocks with ERR_DELIVERY_BLOCKED and zero side effects.
 		snap := testutil.SnapshotDir(t, baseDir)
@@ -1449,18 +1439,7 @@ func TestLib(t *testing.T) {
 		// V5: single-shot --require-test app:TestSkip fails verify, does NOT lock subsequent plain status/merge --dry-run,
 		// and DOES block merge --dry-run --require-test app:TestSkip with 0 dispatches.
 		code, vOut, vErr = runInProcCLI(reg, repoDir, "verify", "--require-test", "app:TestSkip")
-		if code != 1 || !strings.HasPrefix(vErr, "mdf: [ERR_VERIFY_FAILED]") {
-			t.Fatalf("V5 verify --require-test skipped: code=%d out=%s err=%s", code, vOut, vErr)
-		}
-		var v5Env struct {
-			OK   bool `json:"ok"`
-			Data struct {
-				Reason string `json:"reason"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(vOut), &v5Env); err != nil || v5Env.OK || v5Env.Data.Reason != "required_tests_unmet" {
-			t.Fatalf("V5 expected ok=false reason=required_tests_unmet: err=%v out=%s", err, vOut)
-		}
+		assertVerifyFailJSON(t, code, vOut, vErr, "required_tests_unmet")
 		appAfterV5 := countRuns(appCountFile)
 		code, sOut, sErr = runInProcCLI(reg, repoDir, "status")
 		if code != 0 || sErr != "" || !strings.Contains(sOut, `"status": "empty"`) {
