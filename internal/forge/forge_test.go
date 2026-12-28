@@ -318,3 +318,23 @@ func TestVerifyWorkItemReadback(t *testing.T) {
 		t.Fatalf("expected degraded with 4 unique warnings, got %+v", deg)
 	}
 }
+
+func TestVerifyBlockersReadback(t *testing.T) {
+	t.Parallel()
+	base := forge.WorkItem{
+		ID:        "#2",
+		BlockedBy: []forge.BlockerRef{{ID: "#1", State: "open"}},
+	}
+	okItem, missing := forge.VerifyBlockersReadback(base, []string{"#1", " #1 ", ""})
+	if okItem.Degraded || len(missing) != 0 || len(okItem.Warnings) != 0 {
+		t.Fatalf("expected clean blocker readback, got item=%+v missing=%v", okItem, missing)
+	}
+	degItem, missing := forge.VerifyBlockersReadback(base, []string{"#1", "#3", "#3", "#4"})
+	if !degItem.Degraded || strings.Join(missing, ",") != "#3,#4" || len(degItem.Warnings) != 1 {
+		t.Fatalf("expected degraded missing=#3,#4, got item=%+v missing=%v", degItem, missing)
+	}
+	emptyItem, missing := forge.VerifyBlockersReadback(base, nil)
+	if emptyItem.Degraded || len(missing) != 0 {
+		t.Fatalf("empty wantBlockers must be noop, got item=%+v missing=%v", emptyItem, missing)
+	}
+}

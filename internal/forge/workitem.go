@@ -62,8 +62,10 @@ type WorkItemCapabilities struct {
 }
 
 // BlockerRef identifies a blocking issue or child sub-issue.
+// Repo is empty for same-repository blockers and populated for cross-repository/cross-project blockers.
 type BlockerRef struct {
 	ID     string         `json:"id"`
+	Repo   string         `json:"repo,omitempty"`
 	Number int            `json:"number,omitempty"`
 	Title  string         `json:"title,omitempty"`
 	State  string         `json:"state,omitempty"` // "open" | "closed"
@@ -73,26 +75,28 @@ type BlockerRef struct {
 
 // WorkItem is the normalized platform-neutral representation of a work item.
 type WorkItem struct {
-	ID              string               `json:"id"`
-	NodeID          string               `json:"node_id,omitempty"`
-	Number          int                  `json:"number,omitempty"`
-	Title           string               `json:"title"`
-	Body            string               `json:"body,omitempty"`
-	State           string               `json:"state"` // "open" | "closed"
-	StateReason     string               `json:"state_reason,omitempty"`
-	Kind            WorkItemKind         `json:"kind,omitempty"`
-	IssueType       string               `json:"issue_type,omitempty"`
-	Status          WorkItemStatus       `json:"status,omitempty"`
-	RawStatus       string               `json:"raw_status,omitempty"`
-	URL             string               `json:"url,omitempty"`
-	UpdatedAt       time.Time            `json:"updated_at,omitempty"`
-	BlockedBy       []BlockerRef         `json:"blocked_by,omitempty"`
-	SubIssues       []BlockerRef         `json:"sub_issues,omitempty"`
-	DependencyState DependencyState      `json:"dependency_state"`
-	SyncState       SyncState            `json:"sync_state"`
-	Degraded        bool                 `json:"degraded,omitempty"`
-	Warnings        []string             `json:"warnings,omitempty"`
-	Capabilities    WorkItemCapabilities `json:"capabilities,omitempty"`
+	ID               string               `json:"id"`
+	NodeID           string               `json:"node_id,omitempty"`
+	Number           int                  `json:"number,omitempty"`
+	Title            string               `json:"title"`
+	Body             string               `json:"body,omitempty"`
+	State            string               `json:"state"` // "open" | "closed"
+	StateReason      string               `json:"state_reason,omitempty"`
+	Kind             WorkItemKind         `json:"kind,omitempty"`
+	IssueType        string               `json:"issue_type,omitempty"`
+	Status           WorkItemStatus       `json:"status,omitempty"`
+	RawStatus        string               `json:"raw_status,omitempty"`
+	URL              string               `json:"url,omitempty"`
+	UpdatedAt        time.Time            `json:"updated_at,omitempty"`
+	BlockedBy        []BlockerRef         `json:"blocked_by,omitempty"`
+	SubIssues        []BlockerRef         `json:"sub_issues,omitempty"`
+	DependencyState  DependencyState      `json:"dependency_state"`
+	SyncState        SyncState            `json:"sync_state"`
+	Degraded         bool                 `json:"degraded,omitempty"`
+	Warnings         []string             `json:"warnings,omitempty"`
+	Capabilities     WorkItemCapabilities `json:"capabilities,omitempty"`
+	DependencyWrites int                  `json:"-"` // Number of blocker-write requests accepted remotely in this call (separate from readback confirmation).
+	AcceptedBlockers []string             `json:"-"` // Exact same-repo blocker IDs whose write requests were accepted remotely in this call.
 }
 
 // CreateWorkItemInput carries the fields to create a new remote work item.
@@ -105,10 +109,13 @@ type CreateWorkItemInput struct {
 
 // UpdateWorkItemInput carries optional field updates for an existing remote work item.
 type UpdateWorkItemInput struct {
-	Title  *string         `json:"title,omitempty"`
-	Body   *string         `json:"body,omitempty"`
-	Kind   *WorkItemKind   `json:"kind,omitempty"`
-	Status *WorkItemStatus `json:"status,omitempty"`
+	Title          *string                                    `json:"title,omitempty"`
+	Body           *string                                    `json:"body,omitempty"`
+	BodyTransform  func(latest string) (next string, ok bool) `json:"-"` // Optional patch applied directly to the adapter's pre-write GET body.
+	FilterBlockers func(cur WorkItem, req []string) []string  `json:"-"` // Optional guard evaluated on the adapter's pre-write GET before sending blocker mutations.
+	Kind           *WorkItemKind                              `json:"kind,omitempty"`
+	Status         *WorkItemStatus                            `json:"status,omitempty"`
+	AddBlockedBy   []string                                   `json:"add_blocked_by,omitempty"`
 }
 
 // CloseWorkItemInput carries the reason and optional duplicate target when closing a work item.
@@ -220,4 +227,38 @@ func VerifyWorkItemReadback(
 		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback issueType mismatch on %s: got %q, wanted %q", item.ID, actual, wantIssueType))
 	}
 	return item
+}
+
+// VerifyBlockersReadback checks whether every requested same-repository blocker ID is present
+// in item.BlockedBy after readback, returning the possibly-degraded item and any unconfirmed blocker IDs.
+func VerifyBlockersReadback(item WorkItem, wantBlockers []string) (WorkItem, []string) {
+	if len(wantBlockers) == 0 {
+		return item, nil
+	}
+	have := make(map[string]bool, len(item.BlockedBy))
+	for _, b := range item.BlockedBy {
+		if b.Repo != "" {
+			continue
+		}
+		if id := strings.TrimSpace(b.ID); id != "" {
+			have[id] = true
+		}
+	}
+	var missing []string
+	seen := make(map[string]bool, len(wantBlockers))
+	for _, raw := range wantBlockers {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !have[id] {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) > 0 {
+		item.Degraded = true
+		item.Warnings = AppendUniqueWarning(item.Warnings, fmt.Sprintf("readback missing blocker(s) on %s: %s", item.ID, strings.Join(missing, ", ")))
+	}
+	return item, missing
 }
