@@ -115,6 +115,7 @@ type v3Analysis struct {
 	PreEvidenceTracks      map[string][]string
 	UnknownThinEntries     []string
 	CandFiles              []string
+	CandDirs               map[string]struct{}
 	GlobFiles              []string
 	PathRecords            []v3PathRecord
 	GeneratedSources       []v3GeneratedSource
@@ -277,10 +278,12 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	}
 	candTree := gitprobe.NewTreeView(candEntries)
 	candDirs := buildDirSet(candTree)
+	a.CandDirs = candDirs
+	pureManagedGI := isPureManagedGitignore(repo.Root, candTree)
 	candTree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
 		if factindex.IsRegularMode(e.Mode) {
 			a.CandFiles = append(a.CandFiles, p)
-			if !isMigrationGeneratedPath(p, opts.WithCI) {
+			if !isMigrationGeneratedPath(p, opts.WithCI, pureManagedGI) {
 				a.GlobFiles = append(a.GlobFiles, p)
 			}
 		}
@@ -756,7 +759,7 @@ func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[strin
 		}
 	})
 	sort.Strings(files)
-	mapped, _, _, snapshot, err := resolveSourcesetPattern(raw, tree, dirs, files, files)
+	mapped, _, _, snapshot, err := resolveV3ModulePattern(raw, "sourceset", tree, dirs, files, files)
 	return mapped, snapshot, err
 }
 
@@ -1134,7 +1137,7 @@ func buildV4Config(
 		}
 		var prefixes []string
 		for _, rs := range rawSets {
-			resolved, v3Strict, kind, snapshot, rErr := resolveSourcesetPattern(rs, tree, dirs, a.CandFiles, a.GlobFiles)
+			resolved, v3Strict, kind, snapshot, rErr := resolveV3ModulePattern(rs, "sourceset", tree, dirs, a.CandFiles, a.GlobFiles)
 			if rErr != nil {
 				return config.RepoConfig{}, rErr
 			}
@@ -1382,7 +1385,7 @@ func buildV4Config(
 			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.tests", mi.name, activeSuite), rawE})
 		}
 		for _, ie := range rawInputEntries {
-			matched, v3Strict, kind, snapshot, eErr := expandInputPattern(ie.raw, tree, dirs, a.CandFiles, a.GlobFiles)
+			matched, v3Strict, kind, snapshot, eErr := resolveV3ModulePattern(ie.raw, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
 			if eErr != nil {
 				return config.RepoConfig{}, eErr
 			}

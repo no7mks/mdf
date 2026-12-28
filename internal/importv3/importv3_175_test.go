@@ -442,12 +442,18 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".mdf/manifest.yaml,.mdf/modules.yaml,ops/settings.yaml" {
 			t.Fatalf("extra_inputs = %q, want %q (must exclude migration-generated .mdf/config.yaml)", got, ".mdf/manifest.yaml,.mdf/modules.yaml,ops/settings.yaml")
 		}
-		// Manual edit protection must remain intact.
-		writeFile(t, repo, ".mdf/config.yaml", readFileStr(t, repo, ".mdf/config.yaml")+"# manual edit\n")
+		// Manual edit protection must remain intact (#103: error + zero write + same-site recovery).
+		origCfg := readFileStr(t, repo, ".mdf/config.yaml")
+		writeFile(t, repo, ".mdf/config.yaml", origCfg+"# manual edit\n")
 		snap := testutil.SnapshotDir(t, repo)
 		_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
 		testutil.AssertErrCode(t, err, dist.ErrAlreadyInitialized)
 		testutil.AssertRepoUnchanged(t, repo, snap)
+		writeFile(t, repo, ".mdf/config.yaml", origCfg)
+		rec, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !rec.Noop || rec.Applied {
+			t.Fatalf("restored config rerun expected noop: res=%+v err=%v", rec, err)
+		}
 	})
 
 	t.Run("generated_source_actionable_reasons", func(t *testing.T) {
@@ -489,6 +495,200 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 		}
 		if strings.Contains(trDiff.Diff, "to contracts:") {
 			t.Fatalf("already-contract generated.source must NOT suggest re-adding to contracts: %+v", trDiff)
+		}
+	})
+
+	t.Run("review2_ops_isolated_extra_input", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "ops/ci.sh", "#!/bin/sh\necho ok\n")
+		writeFile(t, repo, "ops/AGENTS.md", "# Ops rules\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    extra_inputs:
+      - "ops/*"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed ops with AGENTS.md")
+
+		res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", res, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extras := strings.Join(cfg.Modules["app"].ExtraInputs, ",")
+		if !strings.Contains(extras, "ops") || !strings.Contains(extras, "ops/AGENTS.md") {
+			t.Fatalf("extra_inputs = %v, want both ops and ops/AGENTS.md preserved", cfg.Modules["app"].ExtraInputs)
+		}
+	})
+
+	t.Run("review2_contract_colliding_char_class", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "api/[id].proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/i.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/d.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n  - \"api/i.proto\"\n  - \"api/d.proto\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    contracts:
+      - "api/[id].proto"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed colliding bracket contract filename")
+
+		res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", res, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Contracts, ","); got != "api/d.proto,api/i.proto" {
+			t.Fatalf("cfg.Contracts = %q, want %q (must not short-circuit to literal [id].proto)", got, "api/d.proto,api/i.proto")
+		}
+	})
+
+	t.Run("review2_external_contract_pruned_and_independent_doc", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/core/core.go", "package core\n")
+		writeFile(t, repo, "src/app/app.go", "package app\n")
+		writeFile(t, repo, "src/web/web.go", "package web\n")
+		writeFile(t, repo, "schema/x.json", "{\"v\":1}\n")
+		writeFile(t, repo, "schema/shared.json", "{\"v\":1}\n")
+		writeFile(t, repo, "docs/system/core/overview.md", "---\ntitle: Core\nevidence:\n  - \"src/core/core.go\"\n  - \"schema/x.json\"\n---\n# Core\n")
+		writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: App\nevidence:\n  - \"src/app/app.go\"\n  - \"schema/x.json\"\n---\n# App\n")
+		writeFile(t, repo, "docs/system/web/overview.md", "---\ntitle: Web\nevidence:\n  - \"src/web/web.go\"\n---\n# Web\n")
+		writeFile(t, repo, "docs/system/shared_ref.md", "---\ntitle: Shared\nevidence:\n  - \"schema/shared.json\"\n---\n# Shared\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\n---\n# Overview\nSee [Core](core/overview.md), [App](app/overview.md), [Web](web/overview.md), and [Shared](shared_ref.md).\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  core:
+    sourceset:
+      - "src/core/**"
+    smoke:
+      command: "true"
+  app:
+    sourceset:
+      - "src/app/**"
+    depends_on:
+      - core
+    contracts:
+      - "schema/x.json"
+      - "schema/shared.json"
+    smoke:
+      command: "true"
+  web:
+    sourceset:
+      - "src/web/**"
+    depends_on:
+      - app
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed pruned external contract and independent fact doc")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "schema/x.json", "core", "pruned"); !ok {
+			t.Fatalf("missing pruned external contract warning for schema/x.json: %+v", plan.AdaptationDiffs)
+		}
+		sharedDiff, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "schema/shared.json", "shared_ref.md")
+		if !ok {
+			t.Fatalf("missing independent fact doc diff for schema/shared.json: %+v", plan.AdaptationDiffs)
+		}
+		if strings.Contains(sharedDiff.Diff, "FA will report UNMAPPED_CONTRACT") {
+			t.Fatalf("shared.json referenced by non-module fact doc must NOT claim FA reports UNMAPPED_CONTRACT: %+v", sharedDiff)
+		}
+	})
+
+	t.Run("review2_generated_doc_with_other_tracks_and_other_doc_link", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "schema/x.json", "{\"v\":1}\n")
+		writeFile(t, repo, "docs/system/gen.md", "---\ntitle: Gen\ngenerated:\n  source: \"schema/x.json\"\ntracks:\n  - \"src/app.go\"\n---\n# Gen\n")
+		writeFile(t, repo, "docs/system/app.md", "---\ntitle: App\nevidence:\n  - \"src/app.go\"\n  - \"schema/x.json\"\n---\n# App\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\n---\n# Overview\nSee [App](app.md) and [Gen](gen.md).\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed gen.md with other tracks and app.md linking same source")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "generated.source (docs/system/gen.md)", "needs_adaptation", "contracts:", "tracks:", "docs/system/gen.md"); !ok {
+			t.Fatalf("generated.source advice must require both contracts: and adding source to gen.md tracks/link: %+v", plan.AdaptationDiffs)
+		}
+	})
+
+	t.Run("review2_gitignore_generated_rerun_noop", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, ".gitattributes", "* text=auto\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    extra_inputs:
+      - ".git*"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed .gitattributes with extra_inputs .git*")
+
+		res1, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res1.Applied {
+			t.Fatalf("apply 1 failed: res=%+v err=%v", res1, err)
+		}
+		res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res2.Noop || res2.Applied {
+			t.Fatalf("apply 2 expected noop without capturing auto-generated .gitignore: res=%+v err=%v", res2, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".gitattributes" {
+			t.Fatalf("extra_inputs = %q, want %q", got, ".gitattributes")
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package importv3
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -25,7 +27,7 @@ type v3PathRecord struct {
 	V3StrictMatched []string
 	MappedPaths     []string
 	ModulePrefixes  []string // effective module paths for extra_inputs coverage dedup
-	Snapshot        bool     // true only when mapped to a finite snapshot (future new files won't auto-match)
+	Snapshot        bool     // true only when mapped/supplemented with finite file entries
 	DirNonMatchNote string   // non-empty for contracts literal dir without /**
 }
 
@@ -35,8 +37,27 @@ type v3GeneratedSource struct {
 	Invalid    bool
 }
 
-func isMigrationGeneratedPath(p string, withCI bool) bool {
-	return p == ".mdf/config.yaml" || scope.IsManagedThinEntryPath(p) || (withCI && p == ".github/workflows/mdf-ci.yml")
+func isMigrationGeneratedPath(p string, withCI, pureManagedGI bool) bool {
+	if p == ".mdf/config.yaml" || scope.IsManagedThinEntryPath(p) {
+		return true
+	}
+	if withCI && p == ".github/workflows/mdf-ci.yml" {
+		return true
+	}
+	return pureManagedGI && p == ".gitignore"
+}
+
+func isPureManagedGitignore(repoRoot string, tree gitprobe.TreeView) bool {
+	if !isRegularInTree(tree, ".gitignore") {
+		return false
+	}
+	raw, err := readRegularRepoFile(repoRoot, ".gitignore", false)
+	if err != nil {
+		return false
+	}
+	normRaw := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	normManaged := bytes.ReplaceAll(dist.EnsureManagedGitignore(nil), []byte("\r\n"), []byte("\n"))
+	return bytes.Equal(normRaw, normManaged)
 }
 
 func validateV3PatternPath(raw string) (string, error) {
@@ -71,6 +92,53 @@ func appendFnmatchClass(reBuf *strings.Builder, content string) {
 		reBuf.WriteByte(c)
 	}
 	reBuf.WriteByte(']')
+}
+
+// translateContractPatternForFactIndex converts Python fnmatchcase [!...] negation to Go path.Match [^...]
+// so factindex.MatchSegmentGlob can be reused directly. Returns needsRE=true for classes with literal '^' or ']'
+// (since factindex rejects '\' escapes).
+func translateContractPatternForFactIndex(raw string) (goPat string, needsRE bool) {
+	clean := path.Clean(strings.TrimPrefix(raw, "./"))
+	var out strings.Builder
+	for i := 0; i < len(clean); {
+		if clean[i] != '[' {
+			out.WriteByte(clean[i])
+			i++
+			continue
+		}
+		end := i + 1
+		if end < len(clean) && clean[end] == '!' {
+			end++
+		}
+		if end < len(clean) && clean[end] == ']' {
+			return "", true
+		}
+		for end < len(clean) && clean[end] != ']' && clean[end] != '/' {
+			end++
+		}
+		if end >= len(clean) || clean[end] != ']' {
+			return "", true
+		}
+		content := clean[i+1 : end]
+		if strings.HasPrefix(content, "!") {
+			content = content[1:]
+			if strings.ContainsAny(content, "^]") {
+				return "", true
+			}
+			out.WriteString("[^")
+			out.WriteString(content)
+			out.WriteByte(']')
+		} else {
+			if strings.ContainsAny(content, "^]") {
+				return "", true
+			}
+			out.WriteByte('[')
+			out.WriteString(content)
+			out.WriteByte(']')
+		}
+		i = end + 1
+	}
+	return out.String(), false
 }
 
 // compileFnmatchRE translates a Python fnmatchcase pattern into an anchored RE2 regexp.
@@ -121,69 +189,48 @@ func compileFnmatchRE(pat string, allowZeroDir bool) (*regexp.Regexp, error) {
 	return regexp.Compile(reBuf.String())
 }
 
-// compileV3ContractGlob compiles a v3 contracts segment glob matching mdf_core/foundation/globutil.py:
-// splits on '/', '**' matches 0..N segments, other segments use Python fnmatchcase semantics.
-func compileV3ContractGlob(raw string) (func(string) bool, error) {
-	type segMatcher struct {
-		isStarStar bool
-		lit        string
-		re         *regexp.Regexp
+// compileV3ContractMatcher matches mdf_core/foundation/globutil.py:6-15, reusing factindex.MatchSegmentGlob
+// whenever no literal '^'/']' class escape is required.
+func compileV3ContractMatcher(raw string) (func(string) bool, error) {
+	if goPat, needsRE := translateContractPatternForFactIndex(raw); !needsRE {
+		if _, err := factindex.MatchSegmentGlob(goPat, ""); err != nil {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 contract glob %q: %v", raw, err))
+		}
+		return func(filePath string) bool {
+			ok, err := factindex.MatchSegmentGlob(goPat, filePath)
+			return err == nil && ok
+		}, nil
 	}
+	// Fallback only for Python classes containing literal '^', ']', or unclosed '[': compile segment REs once.
 	clean := path.Clean(strings.TrimPrefix(raw, "./"))
-	rawTokens := strings.Split(clean, "/")
-	tokens := make([]segMatcher, 0, len(rawTokens))
-	for _, tok := range rawTokens {
-		if tok == "**" {
-			if len(tokens) > 0 && tokens[len(tokens)-1].isStarStar {
-				continue
-			}
-			tokens = append(tokens, segMatcher{isStarStar: true})
+	var reBuf strings.Builder
+	reBuf.WriteString("^")
+	segs := strings.Split(clean, "/")
+	for idx, seg := range segs {
+		if idx > 0 {
+			reBuf.WriteByte('/')
+		}
+		if seg == "**" {
+			reBuf.WriteString(".*")
 			continue
 		}
-		if !strings.ContainsAny(tok, "*?[") {
-			tokens = append(tokens, segMatcher{lit: tok})
-			continue
-		}
-		re, err := compileFnmatchRE(tok, false)
+		segRE, err := compileFnmatchRE(seg, false)
 		if err != nil {
 			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 contract glob %q: %v", raw, err))
 		}
-		tokens = append(tokens, segMatcher{re: re})
+		inner := strings.TrimSuffix(strings.TrimPrefix(segRE.String(), "(?s)^"), "$")
+		inner = strings.ReplaceAll(inner, ".*", "[^/]*")
+		inner = strings.ReplaceAll(inner, "(?:", "(?:")
+		reBuf.WriteString(inner)
 	}
-	return func(filePath string) bool {
-		parts := strings.Split(filePath, "/")
-		var match func(i, j int) bool
-		match = func(i, j int) bool {
-			for j < len(tokens) {
-				tok := tokens[j]
-				if tok.isStarStar {
-					if j == len(tokens)-1 {
-						return true
-					}
-					for k := i; k <= len(parts); k++ {
-						if match(k, j+1) {
-							return true
-						}
-					}
-					return false
-				}
-				if i >= len(parts) {
-					return false
-				}
-				if tok.re != nil {
-					if !tok.re.MatchString(parts[i]) {
-						return false
-					}
-				} else if parts[i] != tok.lit {
-					return false
-				}
-				i++
-				j++
-			}
-			return i == len(parts)
-		}
-		return match(0, 0)
-	}, nil
+	reBuf.WriteByte('$')
+	// Handle 0-segment "/**/" cleanly by allowing "/.*/" -> "(?:/|/.*/)".
+	patStr := strings.ReplaceAll(reBuf.String(), "/.*/", "(?:/|/.*/)")
+	re, err := regexp.Compile(patStr)
+	if err != nil {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 contract glob %q: %v", raw, err))
+	}
+	return re.MatchString, nil
 }
 
 // compileV3ModuleMatchers compiles strict (mdf_core/execution/modules.py:314-322) and optional
@@ -288,18 +335,14 @@ func literalDirForTrailingStar(s string, tree gitprobe.TreeView, dirs map[string
 	if dirPart == "" {
 		dirPart = "."
 	}
+	norm, err := config.NormalizeRepoPath(dirPart)
+	if err != nil {
+		return "", false
+	}
 	if strings.ContainsAny(dirPart, "*?[") {
-		norm, err := config.NormalizeRepoPath(dirPart)
-		if err != nil {
-			return "", false
-		}
 		if _, ok := dirs[norm]; ok && !isRegularInTree(tree, norm) {
 			return norm, true
 		}
-		return "", false
-	}
-	norm, err := config.NormalizeRepoPath(dirPart)
-	if err != nil {
 		return "", false
 	}
 	if _, ok := dirs[norm]; ok || (norm == "." && tree.Len() > 0) {
@@ -312,10 +355,8 @@ func classifyContractGlobKind(s string) string {
 	if strings.Contains(s, "**") {
 		return "recursive_glob"
 	}
-	if sl := strings.LastIndexByte(s, '/'); sl >= 0 {
-		if strings.ContainsAny(s[:sl], "*?[") {
-			return "mid_glob"
-		}
+	if sl := strings.LastIndexByte(s, '/'); sl >= 0 && strings.ContainsAny(s[:sl], "*?[") {
+		return "mid_glob"
 	}
 	return "single_level_glob"
 }
@@ -325,31 +366,30 @@ func expandContractsPattern(raw string, tree gitprobe.TreeView, dirs map[string]
 	if err != nil {
 		return nil, "", "", err
 	}
-	// Literal regular file (including bracket dirs/files like src/[id]).
-	if norm, nErr := config.NormalizeRepoPath(s); nErr == nil && isRegularInTree(tree, norm) {
-		return []string{norm}, "literal", "", nil
-	}
-	// Explicit trailing /** on a literal (or existing) directory.
-	if trimmed, hadRec := stripRecursiveSuffix(s); hadRec {
-		if norm, nErr := config.NormalizeRepoPath(trimmed); nErr == nil && (!strings.ContainsAny(trimmed, "*?[") || refExists(norm, tree, dirs)) {
-			if refExists(norm, tree, dirs) {
-				return []string{norm}, "recursive_prefix", "", nil
-			}
-			return nil, "recursive_prefix", "", nil
-		}
-	}
-	// Literal directory without /** — v3 globutil.py does NOT recurse into directory children!
+	// True literal (no glob metacharacters): never let a colliding bracket filename short-circuit a glob!
 	if !strings.ContainsAny(s, "*?[") {
-		if norm, nErr := config.NormalizeRepoPath(s); nErr == nil {
-			if _, isDir := dirs[norm]; isDir {
-				return nil, "literal_dir", fmt.Sprintf("literal %q is a directory (not a regular file); v3 contracts does not match children without /**, so it was not expanded to avoid widening; list explicit contract files or use %q only if every file inside is a contract", raw, norm+"/**"), nil
-			}
+		norm, nErr := config.NormalizeRepoPath(s)
+		if nErr != nil {
+			return nil, "literal", "", nErr
+		}
+		if isRegularInTree(tree, norm) {
+			return []string{norm}, "literal", "", nil
+		}
+		if _, isDir := dirs[norm]; isDir {
+			return nil, "literal_dir", fmt.Sprintf("literal %q is a directory (not a regular file); v3 contracts does not match children without /**, so it was not expanded to avoid widening; list explicit contract files or use %q only if every file inside is a contract", raw, norm+"/**"), nil
 		}
 		return nil, "literal", "", nil
 	}
+	// Explicit trailing /** on a literal (no glob chars before /**) directory.
+	if trimmed, hadRec := stripRecursiveSuffix(s); hadRec && !strings.ContainsAny(trimmed, "*?[") {
+		if norm, nErr := config.NormalizeRepoPath(trimmed); nErr == nil && refExists(norm, tree, dirs) {
+			return []string{norm}, "recursive_prefix", "", nil
+		}
+		return nil, "recursive_prefix", "", nil
+	}
 
 	kind = classifyContractGlobKind(s)
-	matchFn, cErr := compileV3ContractGlob(s)
+	matchFn, cErr := compileV3ContractMatcher(s)
 	if cErr != nil {
 		return nil, kind, "", cErr
 	}
@@ -362,9 +402,34 @@ func expandContractsPattern(raw string, tree gitprobe.TreeView, dirs map[string]
 	return matched, kind, "", nil
 }
 
-// resolveSourcesetPattern resolves a v3 sourceset entry in a single pass over globFiles/candFiles.
-func resolveSourcesetPattern(
+// supplementExtraInputIsolatedFiles retains explicit hard-isolated files (e.g. ops/AGENTS.md)
+// that scope.ExtraInputMatches excludes under a non-isolated directory prefix (e.g. ops).
+func supplementExtraInputIsolatedFiles(prefix string, v3Strict, globFiles []string) (mapped []string, hadIsolatedSupplement bool) {
+	mapped = []string{prefix}
+	if scope.IsHardIsolated(prefix, false) {
+		return mapped, false
+	}
+	// Restrict to non-migration-generated files so re-running doesn't pick up generated outputs.
+	globSet := make(map[string]struct{}, len(globFiles))
+	for _, f := range globFiles {
+		globSet[f] = struct{}{}
+	}
+	for _, f := range v3Strict {
+		if _, ok := globSet[f]; !ok {
+			continue
+		}
+		if !scope.ExtraInputMatches(f, prefix) {
+			mapped = append(mapped, f)
+			hadIsolatedSupplement = true
+		}
+	}
+	return mapped, hadIsolatedSupplement
+}
+
+// resolveV3ModulePattern unifies v3 sourceset and extra_inputs/tests pattern resolution in a single pass.
+func resolveV3ModulePattern(
 	raw string,
+	field string, // "sourceset" | "extra_inputs"
 	tree gitprobe.TreeView,
 	dirs map[string]struct{},
 	candFiles, globFiles []string,
@@ -374,58 +439,72 @@ func resolveSourcesetPattern(
 		return nil, nil, "", false, err
 	}
 	clean := strings.TrimPrefix(s, "./")
+	collapse := field == "sourceset"
 
 	// 1. Explicit trailing /** on a literal (or existing bracket-named) directory.
 	if trimmed, hadRec := stripRecursiveSuffix(clean); hadRec {
 		if norm, nErr := config.NormalizeRepoPath(trimmed); nErr == nil && (!strings.ContainsAny(trimmed, "*?[") || refExists(norm, tree, dirs)) {
-			if refExists(norm, tree, dirs) {
-				return []string{norm}, collectPrefixFiles(candFiles, []string{norm}), "recursive_prefix", false, nil
+			if !refExists(norm, tree, dirs) {
+				return nil, nil, "recursive_prefix", false, nil
 			}
-			return nil, nil, "recursive_prefix", false, nil
+			v3Strict = collectPrefixFiles(candFiles, []string{norm})
+			if field == "extra_inputs" {
+				out, supp := supplementExtraInputIsolatedFiles(norm, v3Strict, globFiles)
+				return out, v3Strict, "recursive_prefix", supp, nil
+			}
+			return []string{norm}, v3Strict, "recursive_prefix", false, nil
 		}
-		// Preserved P5 compatibility: directory-level expansion for <mid-glob>/** (e.g. packages/*/lib/**).
-		cleanPat := path.Clean(trimmed)
-		patSegs := strings.Split(cleanPat, "/")
-		matchSegs := func(candidate string) bool {
-			segs := strings.Split(candidate, "/")
-			if len(segs) != len(patSegs) {
-				return false
-			}
-			for i, ps := range patSegs {
-				ok, mErr := path.Match(ps, segs[i])
-				if mErr != nil || !ok {
+		// Preserved P5 compatibility for sourceset <mid-glob>/** (e.g. packages/*/lib/**).
+		if field == "sourceset" {
+			cleanPat := path.Clean(trimmed)
+			patSegs := strings.Split(cleanPat, "/")
+			matchSegs := func(candidate string) bool {
+				segs := strings.Split(candidate, "/")
+				if len(segs) != len(patSegs) {
 					return false
 				}
+				for i, ps := range patSegs {
+					ok, mErr := path.Match(ps, segs[i])
+					if mErr != nil || !ok {
+						return false
+					}
+				}
+				return true
 			}
-			return true
-		}
-		var dirMatches []string
-		for d := range dirs {
-			if matchSegs(d) {
-				dirMatches = append(dirMatches, d)
+			var dirMatches []string
+			for d := range dirs {
+				if matchSegs(d) {
+					dirMatches = append(dirMatches, d)
+				}
 			}
-		}
-		strictFn, _, sErr := compileV3ModuleMatchers(clean)
-		if sErr != nil {
-			return nil, nil, "mid_glob", true, sErr
-		}
-		for _, f := range globFiles {
-			if matchSegs(f) {
-				dirMatches = append(dirMatches, f)
+			strictFn, _, sErr := compileV3ModuleMatchers(clean)
+			if sErr != nil {
+				return nil, nil, "mid_glob", true, sErr
 			}
-			if strictFn(f) {
-				v3Strict = append(v3Strict, f)
+			for _, f := range globFiles {
+				if matchSegs(f) {
+					dirMatches = append(dirMatches, f)
+				}
+				if strictFn(f) {
+					v3Strict = append(v3Strict, f)
+				}
 			}
+			return config.CollapseModulePaths(dirMatches), v3Strict, "mid_glob", true, nil
 		}
-		return config.CollapseModulePaths(dirMatches), v3Strict, "mid_glob", true, nil
 	}
 
-	// 2. Trailing /* on an existing literal directory (v3 fnmatch '*' crosses '/' -> equivalent to v4 prefix).
+	// 2. Trailing /* on an existing literal directory (v3 fnmatch '*' crosses '/' -> equivalent to v4 prefix,
+	//    plus explicit preservation of hard-isolated files for extra_inputs).
 	if dirNorm, ok := literalDirForTrailingStar(clean, tree, dirs); ok {
-		return []string{dirNorm}, collectPrefixFiles(candFiles, []string{dirNorm}), "equiv_dir_glob", false, nil
+		v3Strict = collectPrefixFiles(candFiles, []string{dirNorm})
+		if field == "extra_inputs" {
+			out, supp := supplementExtraInputIsolatedFiles(dirNorm, v3Strict, globFiles)
+			return out, v3Strict, "equiv_dir_glob", supp, nil
+		}
+		return []string{dirNorm}, v3Strict, "equiv_dir_glob", false, nil
 	}
 
-	// 3. Pattern containing '/' with no glob characters.
+	// 3. Path containing '/' with no glob chars (preserves explicit literal .mdf/config.yaml / .gitignore).
 	if strings.Contains(clean, "/") && !strings.ContainsAny(clean, "*?[") {
 		norm, nErr := config.NormalizeRepoPath(clean)
 		if nErr != nil {
@@ -435,13 +514,12 @@ func resolveSourcesetPattern(
 			return []string{norm}, []string{norm}, "literal", false, nil
 		}
 		if _, isDir := dirs[norm]; isDir {
-			// Literal directory without /** (legacy compatibility prefix).
 			return []string{norm}, nil, "literal_dir", false, nil
 		}
 		return nil, nil, "literal", false, nil
 	}
 
-	// 4. Bare filename without '/' and without glob chars: v3 matches basename across entire repo!
+	// 4. Bare filename without '/' and without glob chars: v3 matches basename across entire repo.
 	if !strings.Contains(clean, "/") && !strings.ContainsAny(clean, "*?[") {
 		norm, nErr := config.NormalizeRepoPath(clean)
 		if nErr != nil {
@@ -462,10 +540,13 @@ func resolveSourcesetPattern(
 		if len(v3Strict) == 0 {
 			return nil, nil, "basename", true, nil
 		}
-		return config.CollapseModulePaths(v3Strict), v3Strict, "basename", true, nil
+		if collapse {
+			return config.CollapseModulePaths(v3Strict), v3Strict, "basename", true, nil
+		}
+		return v3Strict, v3Strict, "basename", true, nil
 	}
 
-	// 5. General fnmatch glob (including *.py, src/app/*.py, lib/**/*.py): single pass over globFiles.
+	// 5. General fnmatch glob (including *.yaml, .git*, src/app/*.py, lib/**/*.py, docs/**/*.txt): single pass.
 	strictFn, compatFn, sErr := compileV3ModuleMatchers(clean)
 	if sErr != nil {
 		return nil, nil, "fnmatch_glob", true, sErr
@@ -482,93 +563,57 @@ func resolveSourcesetPattern(
 			v3Strict = append(v3Strict, f)
 		}
 	}
-	return config.CollapseModulePaths(matched), v3Strict, "fnmatch_glob", true, nil
-}
-
-// expandInputPattern resolves a v3 extra_inputs or active-suite tests entry in a single pass.
-func expandInputPattern(
-	raw string,
-	tree gitprobe.TreeView,
-	dirs map[string]struct{},
-	candFiles, globFiles []string,
-) (matched, v3Strict []string, kind string, snapshot bool, err error) {
-	s, err := validateV3PatternPath(raw)
-	if err != nil {
-		return nil, nil, "", false, err
-	}
-	clean := strings.TrimPrefix(s, "./")
-
-	// 1. Explicit trailing /** on a literal (or existing bracket-named) directory.
-	if trimmed, hadRec := stripRecursiveSuffix(clean); hadRec {
-		if norm, nErr := config.NormalizeRepoPath(trimmed); nErr == nil && (!strings.ContainsAny(trimmed, "*?[") || refExists(norm, tree, dirs)) {
-			if refExists(norm, tree, dirs) {
-				return []string{norm}, collectPrefixFiles(candFiles, []string{norm}), "recursive_prefix", false, nil
-			}
-			return nil, nil, "recursive_prefix", false, nil
-		}
-	}
-
-	// 2. Trailing /* on an existing literal directory (v3 fnmatch '*' crosses '/' -> equivalent to v4 prefix).
-	if dirNorm, ok := literalDirForTrailingStar(clean, tree, dirs); ok {
-		return []string{dirNorm}, collectPrefixFiles(candFiles, []string{dirNorm}), "equiv_dir_glob", false, nil
-	}
-
-	// 3. Path containing '/' with no glob characters (preserves explicit literal .mdf/config.yaml).
-	if strings.Contains(clean, "/") && !strings.ContainsAny(clean, "*?[") {
-		norm, nErr := config.NormalizeRepoPath(clean)
-		if nErr != nil {
-			return nil, nil, "", false, nErr
-		}
-		if isRegularInTree(tree, norm) {
-			return []string{norm}, []string{norm}, "literal", false, nil
-		}
-		if _, isDir := dirs[norm]; isDir {
-			return []string{norm}, nil, "literal_dir", false, nil
-		}
-		return nil, nil, "literal", false, nil
-	}
-
-	// 4. Bare filename without '/' and without glob chars: v3 matches basename across repo!
-	if !strings.Contains(clean, "/") && !strings.ContainsAny(clean, "*?[") {
-		norm, nErr := config.NormalizeRepoPath(clean)
-		if nErr != nil {
-			return nil, nil, "", false, nErr
-		}
-		if _, isDir := dirs[norm]; isDir && !isRegularInTree(tree, norm) {
-			return []string{norm}, nil, "literal_dir", false, nil
-		}
-		strictFn, _, sErr := compileV3ModuleMatchers(clean)
-		if sErr != nil {
-			return nil, nil, "basename", true, sErr
-		}
-		for _, f := range globFiles {
-			if strictFn(f) {
-				v3Strict = append(v3Strict, f)
-			}
-		}
-		if len(v3Strict) == 0 {
-			return nil, nil, "basename", true, nil
-		}
-		return v3Strict, v3Strict, "basename", true, nil
-	}
-
-	// 5. General fnmatch glob (including *.yaml, shared/*.proto, docs/**/*.txt): single pass over globFiles.
-	strictFn, compatFn, sErr := compileV3ModuleMatchers(clean)
-	if sErr != nil {
-		return nil, nil, "fnmatch_glob", true, sErr
-	}
-	sameMatcher := !strings.Contains(clean, "/**/")
-	for _, f := range globFiles {
-		if compatFn(f) {
-			matched = append(matched, f)
-			if sameMatcher || strictFn(f) {
-				v3Strict = append(v3Strict, f)
-			}
-		} else if !sameMatcher && strictFn(f) {
-			v3Strict = append(v3Strict, f)
-		}
+	if collapse {
+		return config.CollapseModulePaths(matched), v3Strict, "fnmatch_glob", true, nil
 	}
 	return matched, v3Strict, "fnmatch_glob", true, nil
+}
+
+func buildModuleReachability(cfg config.RepoConfig) map[string]map[string]bool {
+	reach := make(map[string]map[string]bool, len(cfg.Modules))
+	var visit func(root, cur string)
+	visit = func(root, cur string) {
+		mc, ok := cfg.Modules[cur]
+		if !ok {
+			return
+		}
+		for _, dep := range mc.DependsOn {
+			if reach[root][dep] || dep == root {
+				continue
+			}
+			if _, exists := cfg.Modules[dep]; !exists {
+				continue
+			}
+			reach[root][dep] = true
+			visit(root, dep)
+		}
+	}
+	for name := range cfg.Modules {
+		reach[name] = make(map[string]bool)
+		visit(name, name)
+	}
+	return reach
+}
+
+func docHasDirectRef(idx *factindex.Index, docPath, targetPath string) bool {
+	if idx == nil {
+		return false
+	}
+	pm, ok := idx.ParsedDocs[docPath]
+	if !ok {
+		return false
+	}
+	for _, l := range pm.Links {
+		if !l.IsExternal && !l.IsLocalOnly && l.InvalidReason == "" && l.TargetPath == targetPath {
+			return true
+		}
+	}
+	for _, pat := range pm.Tracks {
+		if ok, err := factindex.MatchSegmentGlob(pat, targetPath); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 func enrichWithCandidateIndex(
@@ -585,10 +630,12 @@ func enrichWithCandidateIndex(
 	outWarnings := append([]string(nil), warnings...)
 
 	unownedSet := make(map[string]struct{})
+	var reach map[string]map[string]bool
 	if candIdx != nil {
 		for _, p := range candIdx.UnownedSources {
 			unownedSet[p] = struct{}{}
 		}
+		reach = buildModuleReachability(targetCfg)
 	}
 
 	// 1. Evaluate path match records against strict v3 sets, effective v4 coverage, and candidate index ownership.
@@ -606,7 +653,6 @@ func enrichWithCandidateIndex(
 
 		isEquiv := (rec.PatternKind == "literal" || rec.PatternKind == "recursive_prefix" || rec.PatternKind == "equiv_dir_glob") && !rec.Snapshot
 		var (
-			v4Matched      []string
 			widened        []string
 			omitted        []string
 			ownershipDiffs []string
@@ -615,7 +661,7 @@ func enrichWithCandidateIndex(
 		switch rec.Field {
 		case "contracts":
 			if !isEquiv {
-				v4Matched = collectPrefixFiles(an.CandFiles, rec.MappedPaths)
+				v4Matched := collectPrefixFiles(an.CandFiles, rec.MappedPaths)
 				widened = diffStringSlices(v4Matched, rec.V3StrictMatched)
 				omitted = diffStringSlices(rec.V3StrictMatched, v4Matched)
 			}
@@ -631,14 +677,15 @@ func enrichWithCandidateIndex(
 						}
 						continue
 					}
-					// External contract (not under any module paths): verify declarer still owns it via DocModules or SourceExactDocs.
+					// External contract (not under any module paths): mirror fact/analyze.go Tier 2 / Tier 4 pruning.
 					refModsSet := make(map[string]struct{})
 					for _, m := range candIdx.DocModules[f] {
 						if _, exists := targetCfg.Modules[m]; exists {
 							refModsSet[m] = struct{}{}
 						}
 					}
-					for _, d := range candIdx.SourceExactDocs[f] {
+					exactDocs := candIdx.SourceExactDocs[f]
+					for _, d := range exactDocs {
 						for _, m := range candIdx.DocModules[d] {
 							if _, exists := targetCfg.Modules[m]; exists {
 								refModsSet[m] = struct{}{}
@@ -646,22 +693,37 @@ func enrichWithCandidateIndex(
 						}
 					}
 					if _, hasDeclarer := refModsSet[rec.Module]; !hasDeclarer {
-						if len(refModsSet) > 0 {
+						switch {
+						case len(refModsSet) > 0:
 							refMods := make([]string, 0, len(refModsSet))
 							for m := range refModsSet {
 								refMods = append(refMods, m)
 							}
 							sort.Strings(refMods)
 							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s external contract lost declarer %q (exact refs belong to [%s]; link/track it from a %q fact doc or place under %q paths)", f, rec.Module, strings.Join(refMods, ", "), rec.Module, rec.Module))
-						} else {
+						case len(exactDocs) > 0:
+							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s external contract has no owning module for declarer %q (referenced only by non-module fact doc(s) [%s]; FA selects those doc(s) without UNMAPPED_CONTRACT, but module propagation from %q is lost; link/track from a %q fact doc or place under %q paths)", f, rec.Module, compactPathList(exactDocs, 3), rec.Module, rec.Module, rec.Module))
+						default:
 							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s external contract has no owning module or fact doc link for declarer %q (FA will report UNMAPPED_CONTRACT; link/track it from a %q fact doc or place under %q paths)", f, rec.Module, rec.Module, rec.Module))
 						}
+						continue
+					}
+					// Check Tier 4 downstream pruning: if declarer depends directly/transitively on another referencing module.
+					var upstreams []string
+					for m := range refModsSet {
+						if m != rec.Module && reach[rec.Module][m] {
+							upstreams = append(upstreams, m)
+						}
+					}
+					if len(upstreams) > 0 {
+						sort.Strings(upstreams)
+						ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s external contract declarer %q is pruned as downstream of [%s] in FA (may drop downstream propagation from %q; place %q under %q paths if %q owns it)", f, rec.Module, strings.Join(upstreams, ", "), rec.Module, f, rec.Module, rec.Module))
 					}
 				}
 			}
 		case "sourceset":
 			if !isEquiv {
-				v4Matched = collectPrefixFiles(an.CandFiles, rec.MappedPaths)
+				v4Matched := collectPrefixFiles(an.CandFiles, rec.MappedPaths)
 				widened = diffStringSlices(v4Matched, rec.V3StrictMatched)
 				omitted = diffStringSlices(rec.V3StrictMatched, v4Matched)
 			}
@@ -676,27 +738,50 @@ func enrichWithCandidateIndex(
 			}
 		case "extra_inputs":
 			if !isEquiv {
+				// Pure exact-file mappings compare via sets without rescanning globFiles.
+				var prefixes []string
 				mappedSet := make(map[string]struct{}, len(rec.MappedPaths))
 				for _, mp := range rec.MappedPaths {
 					mappedSet[mp] = struct{}{}
-				}
-				strictSet := make(map[string]struct{}, len(rec.V3StrictMatched))
-				for _, f := range rec.V3StrictMatched {
-					strictSet[f] = struct{}{}
-				}
-				for _, f := range an.GlobFiles {
-					if _, ok := mappedSet[f]; ok || scope.MatchesAnyExtraInput(f, rec.MappedPaths) {
-						v4Matched = append(v4Matched, f)
-						continue
+					if _, isDir := an.CandDirs[mp]; isDir {
+						prefixes = append(prefixes, mp)
 					}
-					if len(rec.ModulePrefixes) > 0 && !scope.IsHardIsolated(f, false) && f != ".mdf/config.yaml" && scope.MatchesAnyPrefix(f, rec.ModulePrefixes) {
-						if _, ok := strictSet[f]; ok {
+				}
+				if len(prefixes) == 0 {
+					v4Set := make(map[string]struct{}, len(rec.MappedPaths))
+					for _, mp := range rec.MappedPaths {
+						v4Set[mp] = struct{}{}
+					}
+					for _, f := range rec.V3StrictMatched {
+						if _, ok := v4Set[f]; ok {
+							continue
+						}
+						if len(rec.ModulePrefixes) > 0 && !scope.IsHardIsolated(f, false) && f != ".mdf/config.yaml" && scope.MatchesAnyPrefix(f, rec.ModulePrefixes) {
+							continue
+						}
+						omitted = append(omitted, f)
+					}
+					widened = diffStringSlices(rec.MappedPaths, rec.V3StrictMatched)
+				} else {
+					var v4Matched []string
+					strictSet := make(map[string]struct{}, len(rec.V3StrictMatched))
+					for _, f := range rec.V3StrictMatched {
+						strictSet[f] = struct{}{}
+					}
+					for _, f := range an.GlobFiles {
+						if _, ok := mappedSet[f]; ok || scope.MatchesAnyExtraInput(f, prefixes) {
 							v4Matched = append(v4Matched, f)
+							continue
+						}
+						if len(rec.ModulePrefixes) > 0 && !scope.IsHardIsolated(f, false) && f != ".mdf/config.yaml" && scope.MatchesAnyPrefix(f, rec.ModulePrefixes) {
+							if _, ok := strictSet[f]; ok {
+								v4Matched = append(v4Matched, f)
+							}
 						}
 					}
+					widened = diffStringSlices(v4Matched, rec.V3StrictMatched)
+					omitted = diffStringSlices(rec.V3StrictMatched, v4Matched)
 				}
-				widened = diffStringSlices(v4Matched, rec.V3StrictMatched)
-				omitted = diffStringSlices(rec.V3StrictMatched, v4Matched)
 			}
 		}
 
@@ -708,7 +793,7 @@ func enrichWithCandidateIndex(
 		var parts []string
 		parts = append(parts, fmt.Sprintf("pattern_kind=%s", rec.PatternKind))
 		if rec.Snapshot {
-			parts = append(parts, "snapshot expanded from current tree; future new files will NOT match automatically")
+			parts = append(parts, "this expanded entry itself will not auto-match future new files")
 		}
 		if len(widened) > 0 {
 			parts = append(parts, fmt.Sprintf("widened: %s", compactPathList(widened, 5)))
@@ -730,7 +815,7 @@ func enrichWithCandidateIndex(
 			parts = append(parts, fmt.Sprintf("fix: after apply, update modules.%s.paths in .mdf/config.yaml when adding new matching files (or use a directory prefix only if the whole directory belongs to %s)", rec.Module, rec.Module))
 			outUnmapped = append(outUnmapped, fmt.Sprintf("%s (%s): %s", rec.SourceKey, rec.PatternKind, rec.Pattern))
 		case "extra_inputs":
-			parts = append(parts, fmt.Sprintf("fix: after apply, maintain modules.%s.extra_inputs manually for future matching files (non-isolated paths already covered by the module are omitted)", rec.Module))
+			parts = append(parts, fmt.Sprintf("fix: after apply, maintain modules.%s.extra_inputs manually for future matching files (hard-isolated files matched explicitly are preserved alongside directory prefixes; non-isolated paths already covered by the module are omitted)", rec.Module))
 			outUnmapped = append(outUnmapped, fmt.Sprintf("%s non-equivalent glob expanded (future matches must be added to extra_inputs): %s", rec.SourceKey, rec.Pattern))
 		}
 
@@ -765,6 +850,11 @@ func enrichWithCandidateIndex(
 					break
 				}
 			}
+			hasDocRef := !gs.Invalid && docHasDirectRef(candIdx, gs.DocPath, gs.SourcePath)
+			docRefClause := ""
+			if !hasDocRef {
+				docRefClause = fmt.Sprintf(" and add %q to tracks: (or link it) in %s", gs.SourcePath, gs.DocPath)
+			}
 			switch {
 			case gs.Invalid:
 				reason = fmt.Sprintf("generated.source %q is not a valid repo-relative path", gs.SourcePath)
@@ -777,16 +867,16 @@ func enrichWithCandidateIndex(
 				return !ok
 			}():
 				reason = fmt.Sprintf("fact doc %q is not indexed under fact_roots; tracks alone will not trigger fa", gs.DocPath)
-				action = fmt.Sprintf("after apply, add %s (or its directory) to fact_roots: in .mdf/config.yaml and verify with mdf check --full && mdf fa --quick", gs.DocPath)
+				action = fmt.Sprintf("after apply, add %s (or its directory) to fact_roots: in .mdf/config.yaml%s, then verify with mdf check --full && mdf fa --against HEAD --quick", gs.DocPath, docRefClause)
 			case inContracts || inSourceMod:
 				reason = fmt.Sprintf("%q is already indexed, but tracks in %q did not link it in candidate index", gs.SourcePath, gs.DocPath)
-				action = fmt.Sprintf("add %q to tracks: (or link it) in %s, then verify with mdf fa --quick", gs.SourcePath, gs.DocPath)
+				action = fmt.Sprintf("add %q to tracks: (or link it) in %s, then verify with mdf fa --against HEAD --quick", gs.SourcePath, gs.DocPath)
 			case inModulePrefix:
 				reason = fmt.Sprintf("%q falls under a module path but is excluded from source indexing by default rules (generated/test/hard-isolated/disposable_ignored/.md); tracks alone will not trigger fa", gs.SourcePath)
-				action = fmt.Sprintf("after apply, add %q to contracts: in .mdf/config.yaml (do not re-run init --from-v3 --apply after editing .mdf/config.yaml), then verify with mdf check --full && mdf fa --quick", gs.SourcePath)
+				action = fmt.Sprintf("after apply, add %q to contracts: in .mdf/config.yaml%s (do not re-run init --from-v3 --apply after editing .mdf/config.yaml), then verify with mdf check --full && confirm mdf fa --against HEAD --quick selects %s when only %q changes", gs.SourcePath, docRefClause, gs.DocPath, gs.SourcePath)
 			default:
 				reason = fmt.Sprintf("%q is outside both contracts: and all modules.<name>.paths:; tracks alone will not trigger fa", gs.SourcePath)
-				action = fmt.Sprintf("after apply, add %q to contracts: (or the owning modules.<name>.paths: if normal source) in .mdf/config.yaml (do not re-run init --from-v3 --apply after editing .mdf/config.yaml), then verify with mdf check --full && mdf fa --quick", gs.SourcePath)
+				action = fmt.Sprintf("after apply, add %q to contracts: (or the owning modules.<name>.paths: if normal source) in .mdf/config.yaml%s (do not re-run init --from-v3 --apply after editing .mdf/config.yaml), then verify with mdf check --full && confirm mdf fa --against HEAD --quick selects %s when only %q changes", gs.SourcePath, docRefClause, gs.DocPath, gs.SourcePath)
 			}
 
 			srcKey := fmt.Sprintf("generated.source (%s)", gs.DocPath)
