@@ -619,7 +619,7 @@ func TestSquashUpstreamHelpersAndMockCheck(t *testing.T) {
 		"remote.fork.pushurl\nhttps://example.invalid/fork.git",
 		"branch.feat/a.b+c.remote\norigin",
 		"branch.feat/a.b+c.pushremote\nfork",
-		"branch.feat/only-rem.remote\nfork",
+		"branch.feat/only-rem.remote\norigin",
 	}, "\x00") + "\x00"
 	cfg := parseUpstreamConfig([]byte(cfgRaw))
 	if !cfg.hasSSHCommand || cfg.pushDefault != "fork" || len(cfg.remotes) != 2 {
@@ -629,13 +629,19 @@ func TestSquashUpstreamHelpersAndMockCheck(t *testing.T) {
 		t.Fatalf("pushRemote should win, got (%q, %q)", got, st)
 	}
 	if got, st := resolveUpstreamRemote(cfg, "feat/only-rem", nil); got != "fork" || st != "" {
-		t.Fatalf("branch remote should win, got (%q, %q)", got, st)
+		t.Fatalf("pushDefault should beat branch.remote, got (%q, %q)", got, st)
 	}
 	if got, st := resolveUpstreamRemote(cfg, "feat/default", nil); got != "fork" || st != "" {
 		t.Fatalf("pushDefault should win, got (%q, %q)", got, st)
 	}
-	// No pushDefault -> origin fallback.
-	cfgNoPD := upstreamConfig{remotes: map[string]struct{}{"origin": {}, "fork": {}}}
+	// No pushDefault -> branch.remote beats origin.
+	cfgNoPD := upstreamConfig{
+		remotes:       map[string]struct{}{"origin": {}, "fork": {}},
+		branchRemotes: map[string]string{"feat/br": "fork"},
+	}
+	if got, st := resolveUpstreamRemote(cfgNoPD, "feat/br", nil); got != "fork" || st != "" {
+		t.Fatalf("branch.remote should beat origin, got (%q, %q)", got, st)
+	}
 	if got, st := resolveUpstreamRemote(cfgNoPD, "feat/x", nil); got != "origin" || st != "" {
 		t.Fatalf("origin fallback failed, got (%q, %q)", got, st)
 	}

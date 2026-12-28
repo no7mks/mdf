@@ -2801,6 +2801,41 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 		}
 	})
 
+	t.Run("R3 sync_command refuses to overwrite ignored private file colliding with new tracked file", func(t *testing.T) {
+		baseDir, repo, bare, h1, remoteTip := seedPRWithMergedRemote(t, "feat/co-ign")
+		// Add a tracked .env.local template on remote v4 while main worktree already has an ignored private .env.local.
+		clone2 := filepath.Join(baseDir, "clone2")
+		writeFileDel(t, clone2, ".env.local", "TEMPLATE=1\n")
+		runGitDel(t, clone2, "add", "-f", ".env.local")
+		runGitDel(t, clone2, "commit", "-m", "feat: add env template")
+		runGitDel(t, clone2, "push", "origin", "v4")
+		_ = bare
+		_ = remoteTip
+
+		const secretContent = "LOCAL_SECRET=keep-me\n"
+		writeFileDel(t, repo, ".env.local", secretContent)
+		origHead := runGitDel(t, repo, "rev-parse", "HEAD")
+
+		env := runCloseOutJSON(t, repo, "feat/co-ign", h1)
+		if env.Data.TargetSync == nil || env.Data.TargetSync.Status != "behind" || !env.Data.TargetSync.CheckedOut {
+			t.Fatalf("unexpected R3 target_sync: %+v", env.Data.TargetSync)
+		}
+		if !strings.Contains(env.Data.TargetSync.SyncCommand, "--no-overwrite-ignore") {
+			t.Fatalf("R3 sync_command must include --no-overwrite-ignore, got: %q", env.Data.TargetSync.SyncCommand)
+		}
+		// Running the suggested sync_command must fail safely and preserve ignored .env.local & HEAD.
+		cmd := exec.Command("sh", "-c", env.Data.TargetSync.SyncCommand)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("R3 sync_command unexpectedly overwrote ignored .env.local: %s", out)
+		}
+		if got, err := os.ReadFile(filepath.Join(repo, ".env.local")); err != nil || string(got) != secretContent {
+			t.Fatalf("R3 ignored .env.local corrupted: got=%q err=%v", string(got), err)
+		}
+		if got := runGitDel(t, repo, "rev-parse", "HEAD"); got != origHead {
+			t.Fatalf("R3 main HEAD moved after refused sync: %s -> %s", origHead, got)
+		}
+	})
+
 	t.Run("C2 diverged distinguishes from behind with empty sync_command", func(t *testing.T) {
 		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-div")
 		writeFileDel(t, repo, "local.txt", "local commit\n")
@@ -2828,30 +2863,7 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 	})
 
 	t.Run("C3 ahead distinguishes cleanly without sync_command", func(t *testing.T) {
-		baseDir, repo, bare := initDeliveryRepoWithBare(t, cfgPR)
-		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
-		runGitDel(t, repo, "add", ".")
-		runGitDel(t, repo, "commit", "-m", "chore: seed")
-		runGitDel(t, repo, "remote", "add", "origin", bare)
-		runGitDel(t, repo, "push", "-u", "origin", "v4")
-
-		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/co-ahead"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		writeFileDel(t, st.WorktreePath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
-		runGitDel(t, st.WorktreePath, "add", ".")
-		runGitDel(t, st.WorktreePath, "commit", "-m", "feat: update a")
-		h1 := runGitDel(t, st.WorktreePath, "rev-parse", "HEAD")
-		runGitDel(t, st.WorktreePath, "push", "-u", "origin", "feat/co-ahead")
-
-		clone2 := filepath.Join(baseDir, "clone2")
-		runGitDel(t, baseDir, "clone", bare, clone2)
-		runGitDel(t, clone2, "config", "user.name", "MDF Clone")
-		runGitDel(t, clone2, "config", "user.email", "clone@example.com")
-		runGitDel(t, clone2, "checkout", "v4")
-		runGitDel(t, clone2, "merge", "--no-ff", "-m", "merge feat/co-ahead", "origin/feat/co-ahead")
-		runGitDel(t, clone2, "push", "origin", "v4")
+		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-ahead")
 
 		// Sync main v4 to remote, then add 1 unpushed local commit on v4 so local is strictly ahead.
 		runGitDel(t, repo, "fetch", "origin", "v4")

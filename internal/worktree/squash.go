@@ -202,7 +202,7 @@ func Squash(opts SquashOptions) (SquashResult, error) {
 			timeout = defaultUpstreamTimeout
 		}
 		var err error
-		upstream, warnings, err = checkSameNameUpstream(r, topo.CommonDir, stInfo.Branch, stInfo.HeadOID, ferRes.Stdout, publishedOIDs, timeout)
+		upstream, warnings, err = checkSameNameUpstream(r, topo.CurrentRoot, stInfo.Branch, stInfo.HeadOID, ferRes.Stdout, publishedOIDs, timeout)
 		if err != nil {
 			return SquashResult{}, err
 		}
@@ -654,13 +654,13 @@ func resolveUpstreamRemote(cfg upstreamConfig, branch string, forEachRefRaw []by
 	if r := cfg.branchPushRemotes[branch]; r != "" && r != "." {
 		return r, ""
 	}
-	if r := cfg.branchRemotes[branch]; r != "" && r != "." {
-		return r, ""
-	}
 	if cfg.pushDefault != "" && cfg.pushDefault != "." {
 		if _, ok := cfg.remotes[cfg.pushDefault]; ok {
 			return cfg.pushDefault, ""
 		}
+	}
+	if r := cfg.branchRemotes[branch]; r != "" && r != "." {
+		return r, ""
 	}
 	if _, ok := cfg.remotes["origin"]; ok {
 		return "origin", ""
@@ -768,16 +768,17 @@ func mergeLSRemoteEnv(base []string, overrides ...string) []string {
 	return append(out, overrides...)
 }
 
-func runBoundedLSRemote(dir string, timeout time.Duration, hasSSHCommand bool, remote, remoteRef string) (res gitprobe.GitResult, timedOut bool, err error) {
+func runUpstreamGit(dir string, timeout time.Duration, hasSSHCommand, withSSH bool, gitArgs ...string) (res gitprobe.GitResult, timedOut bool, err error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return gitprobe.GitResult{}, false, errcode.Wrap(errcode.ErrInternal, "locate git in PATH", err)
 	}
-	args := make([]string, 0, 8)
-	if !hasSSHCommand && os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
+	args := make([]string, 0, len(gitArgs)+5)
+	args = append(args, "-c", "core.askPass=")
+	if withSSH && !hasSSHCommand && os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
 		args = append(args, "-c", "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=5")
 	}
-	args = append(args, "--no-optional-locks", "ls-remote", "--heads", "--", remote, remoteRef)
+	args = append(args, gitArgs...)
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -787,8 +788,11 @@ func runBoundedLSRemote(dir string, timeout time.Duration, hasSSHCommand bool, r
 	cmd.Stdin = nil
 	cmd.Env = mergeLSRemoteEnv(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_ASKPASS=",
+		"SSH_ASKPASS=",
 		"GCM_INTERACTIVE=never",
 		"SSH_ASKPASS_REQUIRE=never",
+		"GIT_NO_LAZY_FETCH=1",
 		"LC_ALL=C",
 	)
 	cmd.WaitDelay = 200 * time.Millisecond
@@ -811,14 +815,22 @@ func runBoundedLSRemote(dir string, timeout time.Duration, hasSSHCommand bool, r
 	return gitprobe.GitResult{ExitCode: -1, Stderr: []byte(runErr.Error())}, false, nil
 }
 
+func runLocalNoLazyGit(r gitprobe.GitRunner, dir string, timeout time.Duration, args ...string) (gitprobe.GitResult, bool, error) {
+	if isExecGitRunner(r) {
+		return runUpstreamGit(dir, timeout, true, false, args...)
+	}
+	res, err := r.Run(dir, nil, args...)
+	return res, false, err
+}
+
 func checkSameNameUpstream(
 	r gitprobe.GitRunner,
-	commonDir, branch, headOID string,
+	workDir, branch, headOID string,
 	forEachRefRaw []byte,
 	publishedOIDs map[string]struct{},
 	timeout time.Duration,
 ) (*UpstreamCheck, []string, error) {
-	cfgRes, err := r.Run(commonDir, nil,
+	cfgRes, err := r.Run(workDir, nil,
 		"--no-optional-locks", "config", "--null", "--get-regexp",
 		`^(core\.sshcommand|remote\.pushdefault|remote\..+\.(url|pushurl)|branch\..+\.(remote|pushremote))$`,
 	)
@@ -854,12 +866,12 @@ func checkSameNameUpstream(
 		timedOut bool
 	)
 	if isExecGitRunner(r) {
-		lsRes, timedOut, err = runBoundedLSRemote(commonDir, timeout, cfg.hasSSHCommand, remote, remoteRef)
+		lsRes, timedOut, err = runUpstreamGit(workDir, timeout, cfg.hasSSHCommand, true, "--no-optional-locks", "ls-remote", "--heads", "--", remote, remoteRef)
 		if err != nil {
 			return nil, nil, err
 		}
 	} else {
-		lsRes, err = r.Run(commonDir, nil, "--no-optional-locks", "ls-remote", "--heads", "--", remote, remoteRef)
+		lsRes, err = r.Run(workDir, nil, "--no-optional-locks", "ls-remote", "--heads", "--", remote, remoteRef)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -883,12 +895,12 @@ func checkSameNameUpstream(
 		return &UpstreamCheck{Status: "verified_absent", Remote: remote, RemoteRef: remoteRef, Verified: true}, nil, nil
 	}
 
-	// Verify remote tip exists as a commit object locally before passing it to rev-list --stdin.
-	objRes, err := r.Run(commonDir, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", remoteOID+"^{commit}")
+	// Verify remote tip exists as a commit object locally (with lazy fetch disabled) before passing it to rev-list --stdin.
+	objRes, objTimedOut, err := runLocalNoLazyGit(r, workDir, timeout, "--no-optional-locks", "rev-parse", "--verify", "--quiet", remoteOID+"^{commit}")
 	if err != nil {
 		return nil, nil, err
 	}
-	if objRes.ExitCode != 0 || strings.TrimSpace(string(objRes.Stdout)) != remoteOID {
+	if objTimedOut || objRes.ExitCode != 0 || strings.TrimSpace(string(objRes.Stdout)) != remoteOID {
 		msg := fmt.Sprintf("upstream %s/%s points to commit %s missing from local object store; could not verify remote pushed boundary (run 'git fetch %s' manually; no auto-fetch performed)", remote, branch, shortOID(remoteOID), remote)
 		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
 	}
@@ -898,39 +910,39 @@ func checkSameNameUpstream(
 		return &UpstreamCheck{Status: "verified_ancestor", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: true}, nil, nil
 	}
 
-	ancRes, err := r.Run(commonDir, nil, "--no-optional-locks", "merge-base", "--is-ancestor", remoteOID, headOID)
+	ancRes, ancTimedOut, err := runLocalNoLazyGit(r, workDir, timeout, "--no-optional-locks", "merge-base", "--is-ancestor", remoteOID, headOID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if ancTimedOut || ancRes.ExitCode > 1 {
+		msg := fmt.Sprintf("could not inspect ancestry of upstream %s/%s (%s) against HEAD; kept known local protection (no auto-fetch performed)", remote, branch, shortOID(remoteOID))
+		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
 	}
 	if ancRes.ExitCode == 0 {
 		publishedOIDs[remoteOID] = struct{}{}
 		return &UpstreamCheck{Status: "verified_ancestor", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: true}, nil, nil
 	}
-	if ancRes.ExitCode > 1 {
-		msg := fmt.Sprintf("could not inspect ancestry of upstream %s/%s (%s) against HEAD; kept known local protection (no auto-fetch performed)", remote, branch, shortOID(remoteOID))
-		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
-	}
 
-	aheadRes, err := r.Run(commonDir, nil, "--no-optional-locks", "merge-base", "--is-ancestor", headOID, remoteOID)
+	aheadRes, aheadTimedOut, err := runLocalNoLazyGit(r, workDir, timeout, "--no-optional-locks", "merge-base", "--is-ancestor", headOID, remoteOID)
 	if err != nil {
 		return nil, nil, err
+	}
+	if aheadTimedOut || aheadRes.ExitCode > 1 {
+		msg := fmt.Sprintf("could not inspect ancestry of upstream %s/%s (%s) against HEAD; kept known local protection (no auto-fetch performed)", remote, branch, shortOID(remoteOID))
+		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
 	}
 	if aheadRes.ExitCode == 0 {
 		publishedOIDs[remoteOID] = struct{}{}
 		msg := fmt.Sprintf("upstream %s/%s (%s) is ahead of local HEAD; no unshared commits left to squash", remote, branch, shortOID(remoteOID))
 		return &UpstreamCheck{Status: "verified_remote_ahead", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: true, Detail: msg}, []string{msg}, nil
 	}
-	if aheadRes.ExitCode > 1 {
-		msg := fmt.Sprintf("could not inspect ancestry of upstream %s/%s (%s) against HEAD; kept known local protection (no auto-fetch performed)", remote, branch, shortOID(remoteOID))
-		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
-	}
 
 	// Diverged: protect known common ancestors via ^remoteOID only when a merge-base exists.
-	mbRes, err := r.Run(commonDir, nil, "--no-optional-locks", "merge-base", remoteOID, headOID)
+	mbRes, mbTimedOut, err := runLocalNoLazyGit(r, workDir, timeout, "--no-optional-locks", "merge-base", remoteOID, headOID)
 	if err != nil {
 		return nil, nil, err
 	}
-	if mbRes.ExitCode == 0 {
+	if !mbTimedOut && mbRes.ExitCode == 0 {
 		mbOID := strings.TrimSpace(string(mbRes.Stdout))
 		if isValidHexOID(mbOID) {
 			publishedOIDs[remoteOID] = struct{}{}
@@ -938,7 +950,7 @@ func checkSameNameUpstream(
 			return &UpstreamCheck{Status: "diverged", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
 		}
 	}
-	if mbRes.ExitCode > 1 {
+	if mbTimedOut || mbRes.ExitCode > 1 {
 		msg := fmt.Sprintf("could not inspect common ancestor with upstream %s/%s (%s); kept known local protection (no auto-fetch performed)", remote, branch, shortOID(remoteOID))
 		return &UpstreamCheck{Status: "missing_local_object", Remote: remote, RemoteRef: remoteRef, RemoteOID: remoteOID, Verified: false, Detail: msg}, []string{msg}, nil
 	}

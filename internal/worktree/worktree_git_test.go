@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1571,7 +1573,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 		c2 := writeCommit(t, wt.WorktreePath, "f.txt", "c2")
 		// Push without -u and delete local tracking ref to simulate untracked origin branch.
 		runGitWT(t, wt.WorktreePath, "push", "origin", c2+":refs/heads/feat/no-track")
-		_ = exec.Command("git", "-C", wt.WorktreePath, "update-ref", "-d", "refs/remotes/origin/feat/no-track").Run()
+		runGitWT(t, wt.WorktreePath, "update-ref", "-d", "refs/remotes/origin/feat/no-track")
 		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
 		writeCommit(t, wt.WorktreePath, "f.txt", "c4")
 
@@ -1822,6 +1824,171 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 		}
 		if !strings.Contains(res.Warnings[0], "diverged") || !strings.Contains(res.Warnings[0], c2[:12]) {
 			t.Fatalf("unexpected S7 warning text: %q", res.Warnings[0])
+		}
+	})
+
+	// R1a: remote.pushDefault takes precedence over branch.<B>.remote.
+	t.Run("R1a pushDefault takes precedence over branch remote", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "r1a")
+		originBare := filepath.Join(wsRoot, "origin.git")
+		forkBare := filepath.Join(wsRoot, "fork.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", originBare)
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", forkBare)
+		runGitWT(t, repo, "remote", "add", "origin", originBare)
+		runGitWT(t, repo, "remote", "add", "fork", forkBare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		runGitWT(t, repo, "push", "fork", "v4")
+		runGitWT(t, repo, "checkout", "-b", "feat/pd")
+
+		_ = writeCommit(t, repo, "f.txt", "c1")
+		runGitWT(t, repo, "push", "-u", "origin", "feat/pd")
+		c2 := writeCommit(t, repo, "f.txt", "c2")
+		// Advance fork to c2 while origin and local tracking ref stay at c1; set remote.pushDefault=fork.
+		runGitWT(t, repo, "push", forkBare, c2+":refs/heads/feat/pd")
+		runGitWT(t, repo, "config", "remote.pushDefault", "fork")
+		writeCommit(t, repo, "f.txt", "c3")
+
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: repo, DryRun: true})
+		if err != nil {
+			t.Fatalf("R1a Squash failed: %v", err)
+		}
+		if !res.Noop || res.FloorOID != c2 || res.Upstream == nil || res.Upstream.Remote != "fork" || res.Upstream.Status != "verified_ancestor" {
+			t.Fatalf("R1a expected fork c2 protected noop, got %+v", res)
+		}
+		// Paired recovery: add c4 -> squash only c3/c4 -> normal push (to pushDefault=fork) succeeds.
+		writeCommit(t, repo, "f.txt", "c4")
+		sq, err := worktree.Squash(worktree.SquashOptions{WorkDir: repo})
+		if err != nil || sq.Noop || sq.EffectiveBaseOID != c2 || sq.SquashedCount != 2 {
+			t.Fatalf("R1a recovery squash failed: %+v err=%v", sq, err)
+		}
+		runGitWT(t, repo, "push")
+	})
+
+	// R1b: relative remote URL (../origin.git) resolved from repo working root, not .git common dir.
+	t.Run("R1b relative remote URL resolved from CurrentRoot", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "r1b")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", "../origin.git")
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		runGitWT(t, repo, "checkout", "-b", "feat/rel")
+
+		c1 := writeCommit(t, repo, "f.txt", "c1")
+		runGitWT(t, repo, "push", "-u", "origin", "feat/rel")
+		c2 := writeCommit(t, repo, "f.txt", "c2")
+		runGitWT(t, repo, "push", bare, c2+":refs/heads/feat/rel")
+		runGitWT(t, repo, "update-ref", "refs/remotes/origin/feat/rel", c1)
+		writeCommit(t, repo, "f.txt", "c3")
+
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: repo, DryRun: true})
+		if err != nil {
+			t.Fatalf("R1b Squash failed: %v", err)
+		}
+		if !res.Noop || res.FloorOID != c2 || res.Upstream == nil || res.Upstream.Status != "verified_ancestor" {
+			t.Fatalf("R1b expected relative remote c2 protected noop, got %+v", res)
+		}
+	})
+
+	// R2: partial clone (--filter=blob:none) must NOT trigger promisor lazy fetch or write pack files.
+	t.Run("R2 partial clone unknown remote tip triggers zero lazy fetch and zero writes", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		seed := initV4Repo(t, wsRoot, "seed")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, bare, "config", "uploadpack.allowFilter", "true")
+		runGitWT(t, bare, "config", "uploadpack.allowAnySHA1InWant", "true")
+		runGitWT(t, seed, "remote", "add", "origin", bare)
+		runGitWT(t, seed, "push", "-u", "origin", "v4")
+		runGitWT(t, seed, "checkout", "-b", "feat/partial")
+		c1 := writeCommit(t, seed, "f.txt", "c1")
+		runGitWT(t, seed, "push", "-u", "origin", "feat/partial")
+
+		// Clone with --filter=blob:none as the local working repo.
+		partial := filepath.Join(wsRoot, "partial")
+		runGitWT(t, wsRoot, "clone", "--filter=blob:none", "-b", "feat/partial", "file://"+bare, partial)
+		runGitWT(t, partial, "config", "user.name", "MDF Test")
+		runGitWT(t, partial, "config", "user.email", "mdf-test@example.invalid")
+		runGitWT(t, partial, "config", "--local", "gc.auto", "0")
+		runGitWT(t, partial, "config", "--local", "maintenance.auto", "false")
+		runGitWT(t, partial, "branch", "v4", "origin/v4")
+		writeCommit(t, partial, "f.txt", "c2")
+		writeCommit(t, partial, "f.txt", "c3")
+
+		// Advance bare from seed with a commit absent in partial.
+		rExt := writeCommit(t, seed, "ext.txt", "remote-only")
+		runGitWT(t, seed, "push", "origin", "feat/partial")
+
+		traceFile := filepath.Join(wsRoot, "partial.trace")
+		t.Setenv("GIT_TRACE", traceFile)
+		before := testutil.SnapshotDir(t, partial)
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: partial, DryRun: true})
+		if err != nil {
+			t.Fatalf("R2 Squash failed: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, partial, before)
+		traceBytes, _ := os.ReadFile(traceFile)
+		for _, line := range strings.Split(string(traceBytes), "\n") {
+			if strings.Contains(line, "trace: built-in: git fetch") || strings.Contains(line, "trace: built-in: git index-pack") {
+				t.Fatalf("R2 inner git trace recorded unexpected lazy fetch/pack write: %s", line)
+			}
+		}
+		if res.FloorOID != c1 || res.Upstream == nil || res.Upstream.Status != "missing_local_object" || res.Upstream.Verified || res.Upstream.RemoteOID != rExt {
+			t.Fatalf("R2 expected missing_local_object preserving c1, got %+v", res)
+		}
+
+		// Recovery: manual fetch brings rExt locally -> transitions to diverged.
+		runGitWT(t, partial, "fetch", "origin", "feat/partial")
+		rec, err := worktree.Squash(worktree.SquashOptions{WorkDir: partial, DryRun: true})
+		if err != nil || rec.Upstream == nil || rec.Upstream.Status != "diverged" || rec.FloorOID != c1 {
+			t.Fatalf("R2 recovery after manual fetch failed: %+v err=%v", rec, err)
+		}
+	})
+
+	// R4: HTTP 401 with inherited GIT_ASKPASS must never invoke askpass helper.
+	t.Run("R4 HTTP 401 suppresses inherited GIT_ASKPASS", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "r4")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		runGitWT(t, repo, "checkout", "-b", "feat/http401")
+		writeCommit(t, repo, "f.txt", "c1")
+		writeCommit(t, repo, "f.txt", "c2")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="mdf-test"`)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		marker := filepath.Join(wsRoot, "askpass-called")
+		askpass := filepath.Join(wsRoot, "askpass.sh")
+		if err := os.WriteFile(askpass, []byte("#!/bin/sh\necho called >> '"+marker+"'\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_ASKPASS", askpass)
+		t.Setenv("SSH_ASKPASS", askpass)
+		runGitWT(t, repo, "remote", "set-url", "origin", srv.URL+"/r.git")
+
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: repo, DryRun: true})
+		if err != nil {
+			t.Fatalf("R4 Squash should degrade gracefully: %v", err)
+		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatalf("R4 inherited GIT_ASKPASS was invoked despite non-interactive check")
+		}
+		if res.Upstream == nil || res.Upstream.Status != "unavailable" || res.Upstream.Verified || len(res.Warnings) == 0 {
+			t.Fatalf("R4 expected unavailable warning, got %+v", res)
+		}
+
+		// Recovery: restore local bare URL.
+		runGitWT(t, repo, "remote", "set-url", "origin", bare)
+		rec, err := worktree.Squash(worktree.SquashOptions{WorkDir: repo, DryRun: true})
+		if err != nil || rec.Upstream == nil || !rec.Upstream.Verified {
+			t.Fatalf("R4 recovery failed: %+v err=%v", rec, err)
 		}
 	})
 }
