@@ -3206,4 +3206,22 @@ func TestClassifyBugsGoFQNAndBracketQuote_177(t *testing.T) {
 			t.Errorf("real git classifyBugs missing %q in:\n%s", wantSpec, gotGit)
 		}
 	}
+
+	// Review-4: repeated relative dir prefix "<dir>::" must be replaced with canonical file qualifier
+	// while preserving trailing literal "::" inside subtest names.
+	relDoc := []byte("---\nid: bug-201\ntype: bug\nstatus: open\n---\n\n# Rel Dir\n\n```mdf-test-links\n[\n" +
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "a::TestDup", "suites": ["smoke"], "state": "active"},` + "\n" +
+		`  {"module": "app", "file": "a/same_test.go", "test_id": "a::TestOuter/case::id", "suites": ["smoke"], "state": "active"}` + "\n" +
+		"]\n```\n")
+	var anRel v3Analysis
+	classifyBugs(map[string][]byte{"go.mod": []byte("module example.org/case\n"), "docs/bugs/bug-201.md": relDoc}, nil, nil, &anRel)
+	wantRel := []string{"app:a/same_test.go::TestDup", "app:a/same_test.go::TestOuter/case::id"}
+	if len(anRel.ActiveItems) != 1 || len(anRel.ActiveItems[0].RegSpecs) != len(wantRel) {
+		t.Fatalf("rel dir RegSpecs = %+v, want %+v", anRel.ActiveItems, wantRel)
+	}
+	for i, w := range wantRel {
+		if anRel.ActiveItems[0].RegSpecs[i] != w {
+			t.Errorf("rel dir RegSpecs[%d] = %q, want %q", i, anRel.ActiveItems[0].RegSpecs[i], w)
+		}
+	}
 }

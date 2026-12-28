@@ -1524,6 +1524,12 @@ func pkgOwnerModule(rawPkg, goModPath string, mods map[string]config.ModuleConfi
 }
 
 func junitCaseOwnerModule(c junitCaseStatus, goModPath string, mods map[string]config.ModuleConfig) string {
+	// Prefer unambiguous full/dir-qualified Go package or file identity over a short classname.
+	if strong := strongGoPkgID(c, goModPath); strong != "" {
+		if owner := pkgOwnerModule(strong, goModPath, mods); owner != "" {
+			return owner
+		}
+	}
 	for _, raw := range []string{effectiveJUnitCaseFile(c), c.Classname, c.SuitePackage, c.SuiteName} {
 		if owner := pkgOwnerModule(raw, goModPath, mods); owner != "" {
 			return owner

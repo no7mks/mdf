@@ -3848,5 +3848,41 @@ func TestRequiredTestsFileQualAndUnconfirmed_177(t *testing.T) {
 		if repOK, errOK := runJ(xmlBoth, map[string][]string{"a": {"pkg/a/same_test.go::TestDup"}, "b": {"pkg/b/same_test.go::TestDup"}}); errOK != nil || !repOK.OK {
 			t.Fatalf("repo-override JUnit both must pass: rep=%+v err=%v", repOK, errOK)
 		}
+
+		// Review-4 upstream owner fix: A=a, B=pkg/a, suite package+name=example.org/case/pkg/a, testcase classname="a" (no file).
+		// Strong suite package must determine owner=b (never let short classname="a" credit a:TestDup or reject b's valid FQN/file).
+		cfgAB := "trunk: v4\nmerge_mode: pr\nverification:\n  test_cmd: \"sh -c true\"\nmodules:\n  a:\n    path: a\n  b:\n    path: pkg/a\n"
+		repoAB, effAB, probeAB := newRepo(t, cfgAB, true)
+		runAB := func(xml string, req map[string][]string) (Report, error) {
+			runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+				if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+					_ = os.WriteFile(p, []byte(xml), 0o644)
+				}
+				return CommandResult{ExitCode: 0}, nil
+			}}
+			return Run(context.Background(), Options{
+				Repo: repoAB, EffectiveConfig: effAB, Probe: probeAB, NoCache: true,
+				RequiredTests: req, Runner: runner,
+			})
+		}
+		xmlShortCls := `<testsuite package="example.org/case/pkg/a" name="example.org/case/pkg/a"><testcase classname="a" name="TestDup"/></testsuite>`
+		for _, badReq := range []map[string][]string{
+			{"a": {"TestDup"}},
+			{"a": {"example.org/case/a::TestDup"}},
+		} {
+			rep, err := runAB(xmlShortCls, badReq)
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if len(rep.UnmetRequiredTests) != 1 || rep.UnmetRequiredTests[0].Status != "missing" {
+				t.Fatalf("strong suite pkg/a must reject %+v as missing, got %+v", badReq, rep.UnmetRequiredTests)
+			}
+		}
+		for _, okReq := range []map[string][]string{
+			{"b": {"example.org/case/pkg/a::TestDup"}},
+			{"b": {"pkg/a/same_test.go::TestDup"}},
+		} {
+			if repOK, errOK := runAB(xmlShortCls, okReq); errOK != nil || !repOK.OK {
+				t.Fatalf("strong suite pkg/a must credit %+v: rep=%+v err=%v", okReq, repOK, errOK)
+			}
+		}
 	})
 }

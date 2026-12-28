@@ -2096,8 +2096,8 @@ func qualifyTestID(normFile, tid, goModPath string) string {
 	}
 	if strings.HasSuffix(strings.ToLower(normFile), ".go") {
 		dir := strings.Trim(path.Dir(normFile), "/")
-		if dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") {
-			return tid
+		if dir != "" && dir != "." && strings.HasPrefix(tid, dir+"::") && len(tid) > len(dir)+2 {
+			return normFile + "::" + tid[len(dir)+2:]
 		}
 		if goModPath != "" {
 			pkgImport := goModPath
