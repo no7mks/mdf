@@ -1255,7 +1255,9 @@ func TestVerifyGoTestJSONTargetPassAndFallbacks(t *testing.T) {
 		fallbackCmds := []string{
 			"go test -run Foo ./pkg/a",
 			"go test -skip Bar ./pkg/a",
-			"go test -json ./pkg/a",
+			"go test -json=false ./pkg/a",
+			"go test -C pkg ./pkg/a",
+			"PATH=/tmp/x go test ./pkg/a",
 			"go test -count=2 ./pkg/a",
 			"go test -count 0 ./pkg/a",
 			"go test ./pkg/a -- -v",

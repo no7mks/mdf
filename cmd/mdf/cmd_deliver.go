@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"os/signal"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
@@ -531,7 +535,8 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				cand = verify.CandidateHead
 			}
 			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
-			vRep, vErr := verify.Run(bg, verify.Options{
+			vCtx, stopSig := signal.NotifyContext(bg, os.Interrupt, syscall.SIGTERM)
+			vRep, vErr := verify.Run(vCtx, verify.Options{
 				Repo:                 repo,
 				EffectiveConfig:      activeEff,
 				Probe:                probeRes,
@@ -543,8 +548,13 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				FreshExternalDigests: freshExternalDigests,
 				GitRunner:            gitRunner,
 			})
+			vCtxErr := vCtx.Err()
+			stopSig()
 			lastVerify = &vRep
 			if vErr != nil {
+				if errors.Is(vCtxErr, context.Canceled) {
+					return errcode.Wrap(verify.ErrVerifyFailed, "verification interrupted", vCtxErr)
+				}
 				if vRep.Reason == "required_tests_unmet" {
 					return requiredTestsBlockedError(vRep.Reason, vRep.UnmetRequiredTests, reqTests)
 				}
@@ -965,7 +975,7 @@ func verifyCacheDeniedError(rep verify.Report) error {
 }
 
 const (
-	maxVerifyErrorDetailBytes       = 512
+	maxVerifyErrorDetailBytes        = 512
 	maxVerifyErrorDetailBytesWithLog = 768
 )
 
@@ -1015,7 +1025,8 @@ func enrichStallErrorWithFailureLogs(rep verify.Report, err error) error {
 	if len(logs) == 0 {
 		return err
 	}
-	return errcode.New(code, err.Error()+"; log: "+strings.Join(logs, ", "))
+	msg := strings.TrimPrefix(err.Error(), fmt.Sprintf("[%s] ", code))
+	return errcode.New(code, msg+"; log: "+strings.Join(logs, ", "))
 }
 
 func enrichVerifyFailureError(rep verify.Report, err error) error {

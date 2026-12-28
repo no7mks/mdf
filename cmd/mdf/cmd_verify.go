@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -312,7 +314,8 @@ func runVerify(ctx *Context, args []string) error {
 
 	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, deriveDeliverySlug(probeRes.Branch), cliArgs.requireTests)
 
-	report, runErr := verify.Run(context.Background(), verify.Options{
+	vCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	report, runErr := verify.Run(vCtx, verify.Options{
 		Repo:            repo,
 		EffectiveConfig: eff,
 		Probe:           probeRes,
@@ -330,6 +333,7 @@ func runVerify(ctx *Context, args []string) error {
 		Candidate:       cliArgs.candidate,
 		RequiredTests:   reqTests,
 	})
+	stopSig()
 
 	warnings := mergeVerifyWarnings(
 		collectStatusWarnings(probeRes.BaseState, eff.TargetRef, false),

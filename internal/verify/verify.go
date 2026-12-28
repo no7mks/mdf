@@ -164,6 +164,42 @@ type resolvedContext struct {
 	runner    CommandRunner
 }
 
+func runWithOptionalTimeout(parent context.Context, timeout time.Duration, runner CommandRunner, spec CommandSpec) (res CommandResult, runErr error, timedOut bool, cancelled bool) {
+	cmdCtx := parent
+	var cmdCancel context.CancelFunc
+	if timeout > 0 {
+		cmdCtx, cmdCancel = context.WithTimeout(parent, timeout)
+	}
+	res, runErr = runner.Run(cmdCtx, spec)
+	cmdCtxErr := cmdCtx.Err()
+	if cmdCancel != nil {
+		cmdCancel()
+	}
+	timedOut = (timeout > 0 && errors.Is(cmdCtxErr, context.DeadlineExceeded) && parent.Err() == nil) || errors.Is(parent.Err(), context.DeadlineExceeded)
+	if !timedOut && runErr != nil && parent.Err() != nil {
+		cancelled = true
+	}
+	return res, runErr, timedOut, cancelled
+}
+
+func recordFailureOutputWithWarn(persist bool, baseDir, repoRoot, targetName string, sr *StepResult, stdout, stderr []byte, addWarn func(string)) {
+	full, tail, truncated := formatFailureOutput(stdout, stderr, maxOutputTailBytes)
+	sr.OutputTail = tail
+	if len(full) == 0 || (!persist && !truncated) {
+		return
+	}
+	p, wErr := writePrivateFailureLog(baseDir, repoRoot, targetName, sr.Name, full)
+	if wErr != nil {
+		label := targetName
+		if label == "" {
+			label = "repo_verification"
+		}
+		addWarn(fmt.Sprintf("failed to save failure log for %s:%s: %v", label, sr.Name, wErr))
+		return
+	}
+	sr.LogPath = p
+}
+
 // Plan previews verification scope, cache hits, and topological execution waves without running commands.
 func Plan(opts Options) (Report, error) {
 	opts.PlanOnly = true
@@ -1343,21 +1379,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		warnMu.Unlock()
 	}
 	recordStepFailureOutput := func(targetName string, sr *StepResult, stdout, stderr []byte) {
-		full, tail, truncated := formatFailureOutput(stdout, stderr, maxOutputTailBytes)
-		sr.OutputTail = tail
-		if len(full) == 0 || (!opts.PersistFailureLogs && !truncated) {
-			return
-		}
-		p, wErr := writePrivateFailureLog(opts.FailureLogDir, targetName, sr.Name, full)
-		if wErr != nil {
-			label := targetName
-			if label == "" {
-				label = "repo_verification"
-			}
-			addWarn(fmt.Sprintf("failed to save failure log for %s:%s: %v", label, sr.Name, wErr))
-			return
-		}
-		sr.LogPath = p
+		recordFailureOutputWithWarn(opts.PersistFailureLogs, opts.FailureLogDir, opts.Repo.Root, targetName, sr, stdout, stderr, addWarn)
 	}
 
 	type stepDef struct {
@@ -1383,7 +1405,6 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			Env:      st.env,
 		}
 		collectGoJSON := false
-		autoInjectedGoJSON := false
 		if st.name == "test" {
 			if envPrefix, restArgs, hasJSON, canGoJSON := parseGoTestForJSON(st.cmd); canGoJSON {
 				if !hasJSON {
@@ -1395,23 +1416,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 						Argv: argv,
 						Env:  append(append([]string(nil), envPrefix...), st.env...),
 					}
-					autoInjectedGoJSON = true
 				}
 				collectGoJSON = true
 			}
 		}
-		cmdCtx := sCtx
-		var cmdCancel context.CancelFunc
-		if opts.Timeout > 0 {
-			cmdCtx, cmdCancel = context.WithTimeout(sCtx, opts.Timeout)
-		}
-		res, runErr := rc.runner.Run(cmdCtx, spec)
-		cmdCtxErr := cmdCtx.Err()
-		if cmdCancel != nil {
-			cmdCancel()
-		}
-		timedOut := (opts.Timeout > 0 && errors.Is(cmdCtxErr, context.DeadlineExceeded) && sCtx.Err() == nil) || errors.Is(sCtx.Err(), context.DeadlineExceeded)
-		if !timedOut && runErr != nil && sCtx.Err() != nil {
+		res, runErr, timedOut, cancelled := runWithOptionalTimeout(sCtx, opts.Timeout, rc.runner, spec)
+		if cancelled {
 			return stepExecResult{cancelled: true}
 		}
 		var summary goTestJSONSummary
@@ -1451,7 +1461,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 		}
 		effStdout := res.Stdout
-		if st.name == "test" && collectGoJSON && autoInjectedGoJSON && summary.ReadableOut.Len() > 0 {
+		if st.name == "test" && collectGoJSON && summary.ReadableOut.Len() > 0 {
 			effStdout = summary.ReadableOut.Bytes()
 		}
 		sr := StepResult{
@@ -2365,17 +2375,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		warnMu.Unlock()
 	}
 	recordRerunFailureOutput := func(targetName string, sr *StepResult, stdout, stderr []byte) {
-		full, tail, truncated := formatFailureOutput(stdout, stderr, maxOutputTailBytes)
-		sr.OutputTail = tail
-		if len(full) == 0 || (!opts.PersistFailureLogs && !truncated) {
-			return
-		}
-		p, wErr := writePrivateFailureLog(opts.FailureLogDir, targetName, sr.Name, full)
-		if wErr != nil {
-			addWarn(fmt.Sprintf("failed to save failure log for %s:%s: %v", targetName, sr.Name, wErr))
-			return
-		}
-		sr.LogPath = p
+		recordFailureOutputWithWarn(opts.PersistFailureLogs, opts.FailureLogDir, opts.Repo.Root, targetName, sr, stdout, stderr, addWarn)
 	}
 	goModPath := readGoModulePath(opts.Repo.Root)
 
@@ -2401,20 +2401,23 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		}
 		defer cleanup()
 
-		envPrefix, restArgs, simpleGo := parseSimpleGoTest(effectiveTestCmd)
-		useTargeted := !plan.SuiteError && simpleGo && validTargetTestNames(plan.Targets)
+		envPrefix, restArgs, simpleGo := parseGoTestForRerun(effectiveTestCmd)
+		var invs []targetedInvocation
+		canTarget := false
+		if !plan.SuiteError && simpleGo && validTargetTestNames(plan.Targets) {
+			invs, canTarget = buildTargetedGoTestInvocations(envPrefix, restArgs, plan.Targets, goModPath, opts.Repo.Root)
+		}
+		useTargeted := canTarget && len(invs) > 0
 
 		if useTargeted {
 			tTrue := true
 			mr.RerunStrategy = "targeted_argv"
 			mr.PreciseFilter = &tTrue
 
-			invs := buildTargetedGoTestInvocations(envPrefix, restArgs, plan.Targets, goModPath, opts.Repo.Root)
 			summary := newGoTestJSONSummary()
 			dispatched := 0
 			anyCmdFailed := false
 			anyJUnitFailed := false
-			anyTimedOut := false
 			var jsonErr error
 
 			for invIdx, inv := range invs {
@@ -2432,22 +2435,12 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					"MDF_REPORT_DIR",
 					"MDF_JUNIT_XML="+invJUnit,
 				)
-				cmdCtx := mCtx
-				var cmdCancel context.CancelFunc
-				if opts.Timeout > 0 {
-					cmdCtx, cmdCancel = context.WithTimeout(mCtx, opts.Timeout)
-				}
-				res, runErr := rc.runner.Run(cmdCtx, CommandSpec{
+				res, runErr, timedOut, cancelled := runWithOptionalTimeout(mCtx, opts.Timeout, rc.runner, CommandSpec{
 					Dir:  opts.Repo.Root,
 					Argv: inv.Argv,
 					Env:  invEnv,
 				})
-				cmdCtxErr := cmdCtx.Err()
-				if cmdCancel != nil {
-					cmdCancel()
-				}
-				timedOut := (opts.Timeout > 0 && errors.Is(cmdCtxErr, context.DeadlineExceeded) && mCtx.Err() == nil) || errors.Is(mCtx.Err(), context.DeadlineExceeded)
-				if !timedOut && runErr != nil && mCtx.Err() != nil {
+				if cancelled {
 					mr.Status = "not_run"
 					mr.Reason = "fail_fast_aborted"
 					return mr, dispatched
@@ -2474,7 +2467,6 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					sr.Status = "failed"
 					if timedOut {
 						sr.ExitCode = -1
-						anyTimedOut = true
 						anyCmdFailed = true
 					}
 					recordRerunFailureOutput(name, &sr, effStdout, res.Stderr)
@@ -2498,12 +2490,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 
 			unpassed := findUnpassedTargets(plan.Targets, summary)
 			mr.UnpassedTargets = unpassed
-			if anyTimedOut || anyCmdFailed || anyJUnitFailed || summary.SawAnyFail || jsonErr != nil || len(unpassed) > 0 {
+			if anyCmdFailed || anyJUnitFailed || summary.SawAnyFail || jsonErr != nil || len(unpassed) > 0 {
 				mr.Status = "failed"
 				mr.FailedStep = "test"
 				switch {
-				case anyTimedOut:
-					mr.Reason = "command_timeout"
 				case anyJUnitFailed && !anyCmdFailed && !summary.SawAnyFail && jsonErr == nil:
 					mr.Reason = "junit_report_failed"
 				case len(unpassed) > 0 || jsonErr != nil:
@@ -2534,16 +2524,11 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			rerunNames = append(rerunNames, t.Name)
 		}
 		rerunEnv := "MDF_RERUN_TESTS"
-		if len(rerunNames) > 0 {
+		if !plan.SuiteError && len(rerunNames) > 0 {
 			rerunEnv = "MDF_RERUN_TESTS=" + strings.Join(rerunNames, "\n")
 		}
-		cmdCtx := mCtx
-		var cmdCancel context.CancelFunc
-		if opts.Timeout > 0 {
-			cmdCtx, cmdCancel = context.WithTimeout(mCtx, opts.Timeout)
-		}
 		mr.Dispatched = true
-		res, runErr := rc.runner.Run(cmdCtx, CommandSpec{
+		res, runErr, timedOut, cancelled := runWithOptionalTimeout(mCtx, opts.Timeout, rc.runner, CommandSpec{
 			Dir:      opts.Repo.Root,
 			ShellCmd: effectiveTestCmd,
 			Env: []string{
@@ -2553,12 +2538,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				"MDF_REPORT_DIR",
 			},
 		})
-		cmdCtxErr := cmdCtx.Err()
-		if cmdCancel != nil {
-			cmdCancel()
-		}
-		timedOut := (opts.Timeout > 0 && errors.Is(cmdCtxErr, context.DeadlineExceeded) && mCtx.Err() == nil) || errors.Is(mCtx.Err(), context.DeadlineExceeded)
-		if !timedOut && runErr != nil && mCtx.Err() != nil {
+		if cancelled {
 			mr.Status = "not_run"
 			mr.Reason = "fail_fast_aborted"
 			return mr, 1
@@ -2699,7 +2679,6 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					entry.FailedStep = "test"
 					entry.FailedTests = allPlans[name].Targets
 					entry.SuiteError = allPlans[name].SuiteError
-					entry.LogPath = mr.LogPath
 					entry.UpdatedAt = nowStr
 					entry.LastRerun = rec
 					c.Modules[name] = entry
@@ -2728,7 +2707,6 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					entry.FailedStep = "test"
 					entry.FailedTests = repoPlan.Targets
 					entry.SuiteError = repoPlan.SuiteError
-					entry.LogPath = repoRerunRep.LogPath
 					entry.UpdatedAt = nowStr
 					entry.LastRerun = rec
 					c.Repo = &entry

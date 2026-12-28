@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/testutil"
 )
 
@@ -545,10 +545,306 @@ modules:
 
 func TestIssue173ValidateOptionsNegativeTimeout(t *testing.T) {
 	t.Parallel()
-	if err := validateOptions(Options{Timeout: -time.Second}); err == nil {
-		t.Fatalf("expected invalid usage error for negative timeout")
+	testutil.AssertErrCode(t, validateOptions(Options{Timeout: -time.Second}), errcode.ErrInvalidUsage)
+	if err := validateOptions(Options{Timeout: time.Second}); err != nil {
+		t.Fatalf("expected valid positive timeout to pass, got %v", err)
 	}
-	if _, err := gitprobe.DiscoverRepo(t.TempDir()); err == nil {
-		t.Fatalf("sanity")
+}
+
+func TestIssue173GoJSONSafetyAndRerunMatrix(t *testing.T) {
+	t.Run("path_override_uses_mock_go_via_shell", func(t *testing.T) {
+		t.Parallel()
+		root := testutil.InitTempGitRepo(t)
+		tcDir := filepath.Join(t.TempDir(), "toolchain")
+		if err := os.MkdirAll(tcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		callsFile := filepath.Join(t.TempDir(), "mock-go.calls")
+		mockGo := filepath.Join(tcDir, "go")
+		if err := os.WriteFile(mockGo, []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexit 13\n", callsFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := fmt.Sprintf("PATH=%s:/usr/bin:/bin go test -count=1 ./pkg/...", tcDir)
+		writeFileRel(t, root, ".mdf/config.yaml", fmt.Sprintf("trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: %q\n", cmd))
+		writeFileRel(t, root, "go.mod", "module example.com/path173\n\ngo 1.23\n")
+		writeFileRel(t, root, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/path173")
+		writeFileRel(t, root, "pkg/a/touch.go", "package a\n")
+		runGit(t, root, "add", "pkg/a/touch.go")
+		runGit(t, root, "commit", "-m", "feat: touch")
+
+		repo, eff, probe := probeAndOpts(t, root)
+		rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if rep.Modules[0].Steps[0].ExitCode != 13 || rep.Modules[0].CacheGranted {
+			t.Fatalf("expected mock go exit 13 without green cache, got %+v", rep.Modules[0])
+		}
+		rawCalls, _ := os.ReadFile(callsFile)
+		if !strings.Contains(string(rawCalls), "test -count=1 ./pkg/...") {
+			t.Fatalf("mock go was not invoked via PATH override: %q", string(rawCalls))
+		}
+		chk, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateWorktree})
+		if chk.AllCached {
+			t.Fatalf("failed mock go must not grant cache")
+		}
+	})
+
+	t.Run("dash_C_stays_on_shell", func(t *testing.T) {
+		t.Parallel()
+		root := testutil.InitTempGitRepo(t)
+		writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: \"go test -C pkg -count=1 ./...\"\n")
+		writeFileRel(t, root, "pkg/go.mod", "module example.com/c173\n\ngo 1.23\n")
+		writeFileRel(t, root, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		writeFileRel(t, root, "pkg/b/b_test.go", "package b\nimport \"testing\"\nfunc TestOK(t *testing.T) {}\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/c173")
+		writeFileRel(t, root, "pkg/a/touch.go", "package a\n")
+		runGit(t, root, "add", "pkg/a/touch.go")
+		runGit(t, root, "commit", "-m", "feat: touch")
+
+		repo, eff, probe := probeAndOpts(t, root)
+		rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		if err != nil || !rep.OK {
+			t.Fatalf("go test -C must pass via shell without inserting -json before -C: rep=%+v err=%v", rep, err)
+		}
+	})
+
+	t.Run("explicit_json_readable_and_single_json_rerun", func(t *testing.T) {
+		t.Parallel()
+		root := testutil.InitTempGitRepo(t)
+		runLog := filepath.Join(t.TempDir(), "runs.log")
+		writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: \"go test -json -count=1 ./pkg/...\"\n")
+		writeFileRel(t, root, "go.mod", "module example.com/j173\n\ngo 1.23\n")
+		writeFileRel(t, root, "pkg/a/a_test.go", fmt.Sprintf("package a\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"a:TestSame\\n\"); _ = f.Close() }\n", runLog))
+		writeB := func(fail bool) {
+			fLine := ""
+			if fail {
+				fLine = `t.Fatalf("BOOM_JSON_173")`
+			}
+			writeFileRel(t, root, "pkg/b/b_test.go", fmt.Sprintf("package b\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"b:TestSame\\n\"); _ = f.Close(); %s }\n", runLog, fLine))
+		}
+		writeB(true)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/j173")
+		writeFileRel(t, root, "pkg/b/touch.go", "package b\n")
+		runGit(t, root, "add", "pkg/b/touch.go")
+		runGit(t, root, "commit", "-m", "feat: touch")
+
+		repo, eff, probe := probeAndOpts(t, root)
+		repF, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		if !strings.Contains(repF.Modules[0].Steps[0].OutputTail, "BOOM_JSON_173") || strings.Contains(repF.Modules[0].Steps[0].OutputTail, `"Action":`) {
+			t.Fatalf("explicit -json should produce readable tail, got %q", repF.Modules[0].Steps[0].OutputTail)
+		}
+
+		writeB(false)
+		_ = os.Remove(runLog)
+		repo, eff, probe = probeAndOpts(t, root)
+		repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
+		if err != nil || !repR.OK {
+			t.Fatalf("rerun failed: rep=%+v err=%v", repR, err)
+		}
+		mr := repR.Modules[0]
+		if mr.RerunStrategy != "targeted_argv" || mr.PreciseFilter == nil || !*mr.PreciseFilter {
+			t.Fatalf("expected targeted_argv for explicit -json, got %+v", mr)
+		}
+		jsonCnt, countCnt := 0, 0
+		for _, tok := range mr.Steps[0].Argv {
+			if tok == "-json" || tok == "-test.json" {
+				jsonCnt++
+			}
+			if strings.HasPrefix(tok, "-count") || strings.HasPrefix(tok, "-test.count") {
+				countCnt++
+			}
+		}
+		if jsonCnt != 1 || countCnt != 1 {
+			t.Fatalf("expected single -json and single -count=1, got argv=%v", mr.Steps[0].Argv)
+		}
+		runs, _ := os.ReadFile(runLog)
+		if !strings.Contains(string(runs), "b:TestSame") || strings.Contains(string(runs), "a:TestSame") {
+			t.Fatalf("expected ONLY b:TestSame, got %q", string(runs))
+		}
+	})
+
+	t.Run("unknown_flag_falls_back_honestly", func(t *testing.T) {
+		t.Parallel()
+		root := testutil.InitTempGitRepo(t)
+		runLog := filepath.Join(t.TempDir(), "runs.log")
+		writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: \"go test -count=1 ./pkg/... -customflag val\"\n")
+		writeFileRel(t, root, "go.mod", "module example.com/u173\n\ngo 1.23\n")
+		writeFileRel(t, root, "pkg/a/a_test.go", fmt.Sprintf("package a\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\nvar _ = flag.String(\"customflag\", \"\", \"\")\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"a:TestSame\\n\"); _ = f.Close() }\n", runLog))
+		writeB := func(fail bool) {
+			fLine := ""
+			if fail {
+				fLine = `t.Fatalf("BOOM_U_173")`
+			}
+			writeFileRel(t, root, "pkg/b/b_test.go", fmt.Sprintf("package b\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\nvar _ = flag.String(\"customflag\", \"\", \"\")\nfunc TestSame(t *testing.T) { f, _ := os.OpenFile(%q, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); _, _ = f.WriteString(\"b:TestSame\\n\"); _ = f.Close(); %s }\n", runLog, fLine))
+		}
+		writeB(true)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/u173")
+		writeFileRel(t, root, "pkg/b/touch.go", "package b\n")
+		runGit(t, root, "add", "pkg/b/touch.go")
+		runGit(t, root, "commit", "-m", "feat: touch")
+
+		repo, eff, probe := probeAndOpts(t, root)
+		_, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		writeB(false)
+		repo, eff, probe = probeAndOpts(t, root)
+		repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
+		if err != nil || !repR.OK {
+			t.Fatalf("rerun failed: rep=%+v err=%v", repR, err)
+		}
+		mr := repR.Modules[0]
+		if mr.RerunStrategy != "module_full_test_cmd" || mr.PreciseFilter == nil || *mr.PreciseFilter {
+			t.Fatalf("unknown flag must fall back with precise_filter=false, got %+v", mr)
+		}
+	})
+
+	t.Run("go_file_list_never_synthesizes_command_line_arguments", func(t *testing.T) {
+		t.Parallel()
+		root := testutil.InitTempGitRepo(t)
+		writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  app:\n    path: pkg\n    test_cmd: \"go test -count=1 ./pkg/b/example_test.go\"\n")
+		writeFileRel(t, root, "go.mod", "module example.com/f173\n\ngo 1.23\n")
+		writeEx := func(fail bool) {
+			fLine := ""
+			if fail {
+				fLine = `t.Fatalf("BOOM_FILE_173")`
+			}
+			writeFileRel(t, root, "pkg/b/example_test.go", fmt.Sprintf("package b\nimport \"testing\"\nfunc TestEx(t *testing.T) { %s }\n", fLine))
+		}
+		writeEx(true)
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/f173")
+		writeFileRel(t, root, "pkg/b/touch.go", "package b\n")
+		runGit(t, root, "add", "pkg/b/touch.go")
+		runGit(t, root, "commit", "-m", "feat: touch")
+
+		repo, eff, probe := probeAndOpts(t, root)
+		_, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe})
+		testutil.AssertErrCode(t, err, ErrVerifyFailed)
+		writeEx(false)
+		repo, eff, probe = probeAndOpts(t, root)
+		repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true})
+		if err != nil || !repR.OK {
+			t.Fatalf("file-list rerun failed: rep=%+v err=%v", repR, err)
+		}
+		mr := repR.Modules[0]
+		if mr.RerunStrategy != "module_full_test_cmd" || mr.PreciseFilter == nil || *mr.PreciseFilter {
+			t.Fatalf("file-list must fall back honestly, got %+v", mr)
+		}
+	})
+
+	t.Run("wrapper_mixed_junit_suite_error_unsets_mdf_rerun_tests", func(t *testing.T) {
+		root := testutil.InitTempGitRepo(t)
+		envDump := filepath.Join(t.TempDir(), "env.txt")
+		wrap := filepath.Join(t.TempDir(), "wrap.sh")
+		if err := os.WriteFile(wrap, []byte(fmt.Sprintf("#!/bin/sh\nif [ -z \"${MDF_RERUN_TESTS+x}\" ]; then echo UNSET > %q; else echo \"SET:$MDF_RERUN_TESTS\" > %q; fi\nexit 0\n", envDump, envDump)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFileRel(t, root, ".mdf/config.yaml", fmt.Sprintf("trunk: v4\nmodules:\n  wrap:\n    path: pkg/w\n    test_cmd: \"sh %s\"\n", wrap))
+		writeFileRel(t, root, "pkg/w/w.go", "package w\n")
+		runGit(t, root, "add", ".")
+		runGit(t, root, "commit", "-m", "init")
+		runGit(t, root, "branch", "-M", "v4")
+		runGit(t, root, "checkout", "-b", "feat/mixj173")
+		writeFileRel(t, root, "pkg/w/w.go", "package w\n// c\n")
+		runGit(t, root, "add", "pkg/w/w.go")
+		runGit(t, root, "commit", "-m", "feat: c")
+
+		junitPath := filepath.Join(t.TempDir(), "mixed.xml")
+		mixedXML := `<testsuite name="pkg/w" tests="2" failures="1" errors="1"><testcase classname="pkg/w" name="TestBroken"><failure/></testcase><testcase classname="pkg/w" name=" "><error/></testcase></testsuite>`
+		if err := os.WriteFile(junitPath, []byte(mixedXML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MDF_RERUN_TESTS", "STALE_VALUE")
+		repo, eff, probe := probeAndOpts(t, root)
+		repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true, JUnitPath: junitPath})
+		if err != nil || !repR.OK {
+			t.Fatalf("mixed junit rerun failed: rep=%+v err=%v", repR, err)
+		}
+		dumped, _ := os.ReadFile(envDump)
+		if strings.TrimSpace(string(dumped)) != "UNSET" {
+			t.Fatalf("mixed named+suite JUnit error must unset MDF_RERUN_TESTS, got %q", string(dumped))
+		}
+	})
+}
+
+func TestIssue173InRepoTmpDirAndRerunLogAttribution(t *testing.T) {
+	t.Parallel()
+	root := testutil.InitTempGitRepo(t)
+	writeFileRel(t, root, ".mdf/config.yaml", "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"echo ok\"\n")
+	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-m", "init")
+	runGit(t, root, "branch", "-M", "v4")
+	runGit(t, root, "checkout", "-b", "feat/attr173")
+	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	runGit(t, root, "add", "pkg/a/a.go")
+	runGit(t, root, "commit", "-m", "feat: A")
+
+	// 1) FailureLogDir inside repo worktree must fall back outside repo and keep git status clean.
+	inRepoTmp := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(inRepoTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repo, eff, probe := probeAndOpts(t, root)
+	repA, err := Run(context.Background(), Options{
+		Repo: repo, EffectiveConfig: eff, Probe: probe,
+		PersistFailureLogs: true, FailureLogDir: inRepoTmp,
+		Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 1, Stderr: []byte("LOG_A_173")}, nil
+		}},
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	p1 := repA.Modules[0].LogPath
+	if p1 == "" || isPathInsideDir(p1, root) {
+		t.Fatalf("failure log must be written outside repo worktree, got %q (root=%q)", p1, root)
+	}
+	t.Cleanup(func() { _ = os.Remove(p1) })
+	_ = os.RemoveAll(inRepoTmp)
+	stCmd := exec.Command("git", "status", "--porcelain")
+	stCmd.Dir = root
+	if stOut, _ := stCmd.Output(); strings.TrimSpace(string(stOut)) != "" {
+		t.Fatalf("repo worktree must remain clean, got: %s", string(stOut))
+	}
+
+	// 2) A -> B -> A: failed rerun on B must NOT attach B's log P2 to A's full InputDigest.
+	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+	repoB, effB, probeB := probeAndOpts(t, root)
+	repB, err := Run(context.Background(), Options{
+		Repo: repoB, EffectiveConfig: effB, Probe: probeB,
+		RerunFailed: true, PersistFailureLogs: true,
+		Runner: &mockRunner{fn: func(_ context.Context, _ CommandSpec) (CommandResult, error) {
+			return CommandResult{ExitCode: 1, Stderr: []byte("LOG_B_RERUN_173")}, nil
+		}},
+	})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	p2 := repB.Modules[0].LogPath
+	if p2 == "" || p2 == p1 {
+		t.Fatalf("expected distinct rerun failure log P2, got p1=%q p2=%q", p1, p2)
+	}
+	t.Cleanup(func() { _ = os.Remove(p2) })
+	chkB, _ := CheckCache(Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Candidate: CandidateWorktree})
+	if len(chkB.FailureLogs) != 0 {
+		t.Fatalf("status on B must not surface A's digest log, got %+v", chkB.FailureLogs)
+	}
+	writeFileRel(t, root, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+	repoA2, effA2, probeA2 := probeAndOpts(t, root)
+	chkA2, _ := CheckCache(Options{Repo: repoA2, EffectiveConfig: effA2, Probe: probeA2, Candidate: CandidateWorktree})
+	if len(chkA2.FailureLogs) != 1 || chkA2.FailureLogs[0].Path != p1 {
+		t.Fatalf("status restored on A must still point to P1=%q, got %+v", p1, chkA2.FailureLogs)
 	}
 }

@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -248,4 +255,160 @@ func TestIssue173VerifyTimeoutPairedNegatives(t *testing.T) {
 	if rcOK != 0 || errOK != "" || !strings.Contains(outOK, `"ok": true`) {
 		t.Fatalf("expected valid --timeout 5s recovery, rc=%d err=%q out=%q", rcOK, errOK, outOK)
 	}
+}
+
+func TestGitVerifyIssue173CLIInterruptInRepoTMPDIRAndStallError(t *testing.T) {
+	bin := getSharedVerifyBin(t)
+
+	// 1) Real CLI SIGINT propagation reaps child process group for both verify and next without touching external sentinel.
+	if runtime.GOOS != "windows" {
+		ext := exec.Command("sleep", "30")
+		if err := ext.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = ext.Process.Kill()
+			_, _ = ext.Process.Wait()
+		})
+
+		for _, subcmd := range []string{"verify", "next"} {
+			t.Run("interrupt_"+subcmd, func(t *testing.T) {
+				fx := newDeliverFixture173(t)
+				runGitDel(t, fx.repo, "checkout", "-B", "feat/int-"+subcmd, "v4")
+				writeFileDel(t, fx.repo, "pkg/a/a.go", "package a\nfunc F() int { return 99 }\n")
+				runGitDel(t, fx.repo, "add", "pkg/a/a.go")
+				runGitDel(t, fx.repo, "commit", "-m", "feat: int")
+				pidFile := filepath.Join(t.TempDir(), "child.pid")
+				fx.writeScript(fmt.Sprintf("sleep 30 & echo $! > %q; wait\n", pidFile))
+
+				var stdout, stderr bytes.Buffer
+				cmd := exec.Command(bin, subcmd)
+				cmd.Dir = fx.repo
+				cmd.Env = append(os.Environ(), fx.env...)
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				cmd.Stdout = &stdout
+				cmd.Stderr = &stderr
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.Now().Add(3 * time.Second)
+				childPID := 0
+				for time.Now().Before(deadline) {
+					if b, err := os.ReadFile(pidFile); err == nil {
+						if p, pErr := strconv.Atoi(strings.TrimSpace(string(b))); pErr == nil && p > 0 {
+							childPID = p
+							break
+						}
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+				if childPID == 0 {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					_, _ = cmd.Process.Wait()
+					t.Fatalf("child pid not created for %s; stderr=%s", subcmd, stderr.String())
+				}
+				if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGINT); err != nil {
+					t.Fatal(err)
+				}
+				waitDone := make(chan error, 1)
+				go func() { waitDone <- cmd.Wait() }()
+				select {
+				case <-waitDone:
+				case <-time.After(4 * time.Second):
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					_ = syscall.Kill(childPID, syscall.SIGKILL)
+					t.Fatalf("CLI %s did not exit promptly after SIGINT", subcmd)
+				}
+				exitDead := false
+				deadBy := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadBy) {
+					if errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH) {
+						exitDead = true
+						break
+					}
+					time.Sleep(15 * time.Millisecond)
+				}
+				if !exitDead {
+					_ = syscall.Kill(childPID, syscall.SIGKILL)
+					t.Fatalf("child pid %d survived SIGINT on mdf %s", childPID, subcmd)
+				}
+				if err := syscall.Kill(ext.Process.Pid, 0); err != nil {
+					t.Fatalf("external sentinel should remain alive, got %v", err)
+				}
+			})
+		}
+	}
+
+	// 2) In-repo TMPDIR keeps worktree clean for both 10 KiB verify failure and single-line next failure.
+	t.Run("in_repo_tmpdir_never_pollutes_worktree", func(t *testing.T) {
+		fx := newDeliverFixture173(t)
+		runGitDel(t, fx.repo, "checkout", "-B", "feat/tmpdir173", "v4")
+		writeFileDel(t, fx.repo, "pkg/a/a.go", "package a\nfunc F() int { return 88 }\n")
+		runGitDel(t, fx.repo, "add", "pkg/a/a.go")
+		runGitDel(t, fx.repo, "commit", "-m", "feat: tmpdir")
+
+		inRepoTmp := filepath.Join(fx.repo, "tmp")
+		if err := os.MkdirAll(inRepoTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(inRepoTmp) })
+		envTmp := append(append([]string(nil), fx.env...), "TMPDIR="+inRepoTmp)
+
+		// Single-line next failure
+		fx.writeScript("echo SECRET_TMP_173 >&2\nexit 1\n")
+		rcN, outN, errN := runCLIWithEnv(t, bin, fx.repo, envTmp, "next")
+		testutil.AssertExitErrCode(t, rcN, outN, errN, 1, verify.ErrVerifyFailed)
+		pN := extractLogPathFromStderr(t, errN)
+		t.Cleanup(func() { _ = os.Remove(pN) })
+		if strings.HasPrefix(pN, fx.repo) {
+			t.Fatalf("next failure log landed inside repo: %q", pN)
+		}
+		// 10 KiB verify failure
+		fx.writeScript("awk 'BEGIN{for(i=0;i<240;i++)print \"NOISE_LINE_0123456789abcdefghijklmnopqrstuvwxyz\"}'\nexit 1\n")
+		rcV, outV, _ := runCLIWithEnv(t, bin, fx.repo, envTmp, "verify")
+		if rcV != 1 {
+			t.Fatalf("expected verify exit 1, got %d", rcV)
+		}
+		if strings.Contains(outV, inRepoTmp) {
+			t.Fatalf("verify failure log landed inside repo tmp: %s", outV)
+		}
+		var vEnv struct {
+			Data verify.Report `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(outV), &vEnv); err == nil && vEnv.Data.Modules[0].LogPath != "" {
+			t.Cleanup(func() { _ = os.Remove(vEnv.Data.Modules[0].LogPath) })
+		}
+		stCmd := exec.Command("git", "status", "--porcelain")
+		stCmd.Dir = fx.repo
+		stOut, _ := stCmd.Output()
+		if strings.TrimSpace(string(stOut)) != "" {
+			t.Fatalf("repo must have zero untracked logs under in-repo TMPDIR, got:\n%s", string(stOut))
+		}
+	})
+
+	// 3) Round-3 ERR_NO_PROGRESS stderr carries log path and does NOT duplicate [ERR_NO_PROGRESS].
+	t.Run("stall_round3_no_duplicate_code_prefix", func(t *testing.T) {
+		fx := newDeliverFixture173(t)
+		runGitDel(t, fx.repo, "checkout", "-B", "feat/stall173", "v4")
+		writeFileDel(t, fx.repo, "pkg/a/a.go", "package a\nfunc F() int { return 77 }\n")
+		runGitDel(t, fx.repo, "add", "pkg/a/a.go")
+		runGitDel(t, fx.repo, "commit", "-m", "feat: stall")
+		fx.writeScript("echo SECRET_STALL_173 >&2\nexit 1\n")
+		for i := 0; i < 2; i++ {
+			rc, out, errS := runCLIWithEnv(t, bin, fx.repo, fx.env, "next")
+			testutil.AssertExitErrCode(t, rc, out, errS, 1, verify.ErrVerifyFailed)
+			p := extractLogPathFromStderr(t, errS)
+			t.Cleanup(func() { _ = os.Remove(p) })
+		}
+		rc3, out3, err3 := runCLIWithEnv(t, bin, fx.repo, fx.env, "next")
+		testutil.AssertExitErrCode(t, rc3, out3, err3, 1, errcode.ErrNoProgress)
+		if strings.Count(err3, "[ERR_NO_PROGRESS]") != 1 {
+			t.Fatalf("stderr must not duplicate [ERR_NO_PROGRESS] prefix: %q", err3)
+		}
+		p3 := extractLogPathFromStderr(t, err3)
+		t.Cleanup(func() { _ = os.Remove(p3) })
+		if strings.Contains(err3, "SECRET_STALL_173") {
+			t.Fatalf("round 3 stderr leaked raw output: %q", err3)
+		}
+	})
 }

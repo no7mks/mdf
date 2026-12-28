@@ -3,6 +3,8 @@ package verify
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -62,14 +64,73 @@ func sanitizeLogToken(raw, fallback string) string {
 	return out
 }
 
-// writePrivateFailureLog persists full failure output to a new 0600 temp file outside the repository.
-func writePrivateFailureLog(baseDir, targetName, stepName string, content []byte) (string, error) {
-	if len(content) == 0 {
-		return "", nil
+func resolveCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
 	}
+	cur := abs
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathInsideDir(candidate, root string) bool {
+	if candidate == "" || root == "" {
+		return false
+	}
+	cAbs, err := resolveCanonicalPath(candidate)
+	if err != nil {
+		return false
+	}
+	rAbs, err := resolveCanonicalPath(root)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(rAbs, cAbs)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func selectExternalFailureLogDir(baseDir, repoRoot string) (string, error) {
 	dir := baseDir
 	if dir == "" {
 		dir = os.TempDir()
+	}
+	if repoRoot == "" || !isPathInsideDir(dir, repoRoot) {
+		return dir, nil
+	}
+	if runtime.GOOS != "windows" {
+		const fallback = "/tmp"
+		if info, err := os.Stat(fallback); err == nil && info.IsDir() && !isPathInsideDir(fallback, repoRoot) {
+			return fallback, nil
+		}
+	}
+	return "", fmt.Errorf("failure log directory %q is inside repository worktree and no external temp directory is available", dir)
+}
+
+// writePrivateFailureLog persists full failure output to a new 0600 temp file outside the repository.
+func writePrivateFailureLog(baseDir, repoRoot, targetName, stepName string, content []byte) (string, error) {
+	if len(content) == 0 {
+		return "", nil
+	}
+	dir, err := selectExternalFailureLogDir(baseDir, repoRoot)
+	if err != nil {
+		return "", err
 	}
 	safeTarget := sanitizeLogToken(targetName, "repo")
 	safeStep := sanitizeLogToken(stepName, "step")
@@ -90,7 +151,7 @@ func writePrivateFailureLog(baseDir, targetName, stepName string, content []byte
 		cleanup()
 		return "", err
 	}
-	if len(content) == 0 || content[len(content)-1] != '\n' {
+	if content[len(content)-1] != '\n' {
 		if _, err := f.WriteString("\n"); err != nil {
 			cleanup()
 			return "", err
