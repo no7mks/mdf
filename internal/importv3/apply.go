@@ -240,6 +240,9 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		overlayFiles := collectBusinessOverlayFiles(an, an.V3CfgBytes, giBytes)
 		planPinned := !opts.Unpinned && strings.TrimSpace(res.Version) != ""
 		outcome, checkErr := classifyMigrationFindings(repo.Root, an, an.TargetCfg, overlayFiles, planPinned, opts.WithCI, planPinned)
+		if outcome.CandIndex != nil {
+			res.AdaptationDiffs, res.UnmappedItems, res.Warnings = enrichWithCandidateIndex(an, an.TargetCfg, outcome.OverlayTree, outcome.CandIndex, res.AdaptationDiffs, res.UnmappedItems, res.Warnings)
+		}
 		if checkErr != nil {
 			res.CheckFullReady = false
 			res.CheckFindings = outcome.AllFindings
@@ -249,11 +252,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		} else {
 			res.CheckFullReady = false
 			res.CheckFindings = outcome.AllFindings
-			if len(outcome.Blocking) > 0 {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("check --full preview found %d blocking finding(s) (%d total) that will block --apply", len(outcome.Blocking), len(outcome.AllFindings)))
-			} else if len(outcome.Preexisting) > 0 {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("check --full preview found %d verified preexisting historical finding(s); --apply can continue with check_full_ready=false, while standalone 'mdf check --full' remains strict", len(outcome.Preexisting)))
-			}
+			res.Warnings = appendFindingClassificationWarnings(res.Warnings, outcome, res.FollowupCommand)
 		}
 		return res, nil
 	}
@@ -394,8 +393,12 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	if preflightErr != nil {
 		return Result{}, preflightErr
 	}
+	if preflightOutcome.CandIndex != nil {
+		res.AdaptationDiffs, res.UnmappedItems, res.Warnings = enrichWithCandidateIndex(an, targetCfg, preflightOutcome.OverlayTree, preflightOutcome.CandIndex, res.AdaptationDiffs, res.UnmappedItems, res.Warnings)
+	}
 	if len(preflightOutcome.Blocking) > 0 {
-		return Result{}, formatBlockingCheckError(preflightOutcome.Blocking, len(preflightOutcome.AllFindings))
+		retryArgs := buildFromV3FollowupArgs(opts, pin.Track, pin.Version, pin.ChecksumsSHA256)
+		return Result{}, formatBlockingCheckErrorWithRetry(preflightOutcome.Blocking, len(preflightOutcome.AllFindings), dist.FormatFollowupCommand(retryArgs))
 	}
 
 	// Step 3: Remote (repo_id, source_id) two-phase convergence (or local jots when Client == nil).
@@ -687,15 +690,12 @@ type migrationCheckOutcome struct {
 	Blocking     []check.Finding
 	Preexisting  []check.Finding
 	AllowedExact map[check.Finding]bool
+	CandIndex    *factindex.Index
+	OverlayTree  gitprobe.TreeView
 }
 
 func formatBlockingCheckError(blocking []check.Finding, total int) error {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%d blocking check finding(s) (%d total)", len(blocking), total)
-	for _, f := range blocking {
-		fmt.Fprintf(&b, "\n[%s] %s:%d: %s", f.Rule, f.Path, f.Line, f.Message)
-	}
-	return errcode.New(errcode.ErrCheckFailed, b.String())
+	return formatBlockingCheckErrorWithRetry(blocking, total, "")
 }
 
 func buildPreBaselineConfig(an *v3Analysis, baseTree gitprobe.TreeView) config.RepoConfig {
@@ -763,11 +763,16 @@ func classifyMigrationFindings(
 		return diskReader(p)
 	}
 
+	candIdx, idxErr := factindex.Build(targetCfg, overlayTree, overlayReader)
+	if idxErr != nil {
+		return migrationCheckOutcome{}, idxErr
+	}
 	candRep, candErr := check.Run(check.Input{
-		Mode:       check.ModeFull,
-		Config:     targetCfg,
-		TargetTree: overlayTree,
-		ReadBlob:   overlayReader,
+		Mode:        check.ModeFull,
+		Config:      targetCfg,
+		TargetTree:  overlayTree,
+		TargetIndex: candIdx,
+		ReadBlob:    overlayReader,
 	})
 	if candErr != nil {
 		if code, ok := errcode.CodeOf(candErr); !ok || code != errcode.ErrCheckFailed {
@@ -788,7 +793,10 @@ func classifyMigrationFindings(
 	}
 
 	if len(findings) == 0 {
-		return migrationCheckOutcome{}, nil
+		return migrationCheckOutcome{
+			CandIndex:   candIdx,
+			OverlayTree: overlayTree,
+		}, nil
 	}
 
 	// Only construct and execute Pre when Cand has >=1 finding.
@@ -857,6 +865,8 @@ func classifyMigrationFindings(
 	outcome := migrationCheckOutcome{
 		AllFindings:  findings,
 		AllowedExact: make(map[check.Finding]bool, len(findings)),
+		CandIndex:    candIdx,
+		OverlayTree:  overlayTree,
 	}
 	for _, f := range findings {
 		k := findingKey{Rule: f.Rule, Path: f.Path, Message: f.Message}
