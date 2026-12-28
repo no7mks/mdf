@@ -124,10 +124,21 @@ type Index struct {
 	EmptyTracks         []EmptyTrack
 	OrphanFactDocs      []string
 
-	cfg         config.RepoConfig
-	tree        gitprobe.TreeView
-	dirFiles    map[string][]string
-	dirChildren map[string][]string
+	cfg               config.RepoConfig
+	tree              gitprobe.TreeView
+	dirFiles          map[string][]string
+	dirChildren       map[string][]string
+	skipOutboundLinks map[string]struct{}
+}
+
+// SkipsOutboundLinks reports whether p is an unmanaged third-party Agent Skill
+// Markdown document whose outbound link diagnostics are excluded by default.
+func (idx *Index) SkipsOutboundLinks(p string) bool {
+	if idx == nil || len(idx.skipOutboundLinks) == 0 {
+		return false
+	}
+	_, ok := idx.skipOutboundLinks[p]
+	return ok
 }
 
 // IsRegularMode reports whether a Git tree entry mode is a regular file.
@@ -371,12 +382,16 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 			idx.Contracts[p] = struct{}{}
 		}
 
-		// Markdown classification: FactDocs vs OrdinaryCheckDocs.
+		// Markdown classification: FactDocs vs OrdinaryCheckDocs (preserved to retain valid
+		// navigation edges and independent tracks checks). Unmanaged third-party Agent Skill
+		// Markdown only skips outbound link diagnostics.
 		if strings.HasSuffix(p, ".md") {
 			isReviewRule := reviewRuleMatcher.match(p)
 			isExplicitDoc := explicitModDocMatcher.match(p)
 			defaultExcluded := isADR(p) || ignoredMatcher.match(p) || scope.IsExcludedDirForConfig(p, cfg)
-			if isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || !defaultExcluded)) {
+			inFactDocs := isExplicitDoc || (factRootMatcher.match(p) && (isContract || isReviewRule || !defaultExcluded))
+			inOrdDocs := !inFactDocs && (isContract || isReviewRule || !defaultExcluded)
+			if inFactDocs {
 				idx.FactDocs[p] = struct{}{}
 				if strings.HasPrefix(p, "docs/system/") {
 					rest := p[len("docs/system/"):]
@@ -388,8 +403,18 @@ func BuildTreeOnly(cfg config.RepoConfig, tree gitprobe.TreeView) *Index {
 						docsSystemBuckets[seg] = append(docsSystemBuckets[seg], p)
 					}
 				}
-			} else if isContract || isReviewRule || !defaultExcluded {
+			} else if inOrdDocs {
 				idx.OrdinaryCheckDocs[p] = struct{}{}
+			}
+			if (inFactDocs || inOrdDocs) && scope.IsThirdPartyAgentSkillPath(p) {
+				matchedRoot, ok := factRootMatcher.trie.longestMatch(p)
+				explicitFactRoot := ok && matchedRoot != "."
+				if !isExplicitDoc && !isContract && !isReviewRule && !explicitFactRoot {
+					if idx.skipOutboundLinks == nil {
+						idx.skipOutboundLinks = make(map[string]struct{})
+					}
+					idx.skipOutboundLinks[p] = struct{}{}
+				}
 			}
 			return
 		}
@@ -596,6 +621,7 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 	for _, docPath := range toParse {
 		pm := idx.ParsedDocs[docPath]
 		_, isFactDoc := idx.FactDocs[docPath]
+		skipDeadLinks := idx.SkipsOutboundLinks(docPath)
 
 		// Layer 2: links & anchors.
 		for _, link := range pm.Links {
@@ -603,16 +629,18 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 				continue
 			}
 			if link.InvalidReason != "" {
-				idx.DeadLinks = append(idx.DeadLinks, DeadLink{
-					DocPath: docPath,
-					Line:    link.Line,
-					Dest:    link.RawDest,
-					Reason:  link.InvalidReason,
-				})
+				if !skipDeadLinks {
+					idx.DeadLinks = append(idx.DeadLinks, DeadLink{
+						DocPath: docPath,
+						Line:    link.Line,
+						Dest:    link.RawDest,
+						Reason:  link.InvalidReason,
+					})
+				}
 				continue
 			}
 			if link.IsLocalOnly {
-				if link.Anchor != "" {
+				if !skipDeadLinks && link.Anchor != "" {
 					if _, ok := pm.Anchors[link.Anchor]; !ok {
 						idx.DeadLinks = append(idx.DeadLinks, DeadLink{
 							DocPath: docPath,
@@ -634,17 +662,19 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 				dirExists = true
 			}
 			if !fileExists && !dirExists {
-				idx.DeadLinks = append(idx.DeadLinks, DeadLink{
-					DocPath: docPath,
-					Line:    link.Line,
-					Dest:    link.RawDest,
-					Reason:  fmt.Sprintf("target %q does not exist", target),
-				})
+				if !skipDeadLinks {
+					idx.DeadLinks = append(idx.DeadLinks, DeadLink{
+						DocPath: docPath,
+						Line:    link.Line,
+						Dest:    link.RawDest,
+						Reason:  fmt.Sprintf("target %q does not exist", target),
+					})
+				}
 				continue
 			}
 			if dirExists && !fileExists {
 				// Directory links validate existence only; never broadcast Layer 2 edges to children.
-				if link.Anchor != "" {
+				if !skipDeadLinks && link.Anchor != "" {
 					idx.DeadLinks = append(idx.DeadLinks, DeadLink{
 						DocPath: docPath,
 						Line:    link.Line,
@@ -655,7 +685,7 @@ func (idx *Index) PopulateDocs(readBlob BlobReader, docFilter map[string]struct{
 				continue
 			}
 			// Target is an existing file.
-			if link.Anchor != "" && strings.HasSuffix(target, ".md") {
+			if !skipDeadLinks && link.Anchor != "" && strings.HasSuffix(target, ".md") {
 				if anchors, ok := lookupAnchors(target); ok {
 					if _, found := anchors[link.Anchor]; !found {
 						idx.DeadLinks = append(idx.DeadLinks, DeadLink{

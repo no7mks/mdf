@@ -2245,3 +2245,63 @@ func TestGitR5PreexistingCase1OrphanAndNewOrphanBlockers(t *testing.T) {
 		t.Fatalf("lost-navigation leaf must be blocked: err=%v out=%+v", err, outLostNav)
 	}
 }
+
+func TestImportV3ThirdPartyAgentSkillExclusion(t *testing.T) {
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/core/app.ts", "export const ok = true;\n")
+	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# legacy\n")
+	writeFile(t, repo, ".agents/skills/vendor-demo/SKILL.md", "# Vendor\n\n[Missing](missing.md)\n[Anchor](#bad-anchor)\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: main}\ncloseout: {mode: pr, provider: github}\nimplementation_roots:\n  - \"src/**\"\n")
+	writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  app:\n    sourceset:\n      - \"src/core/**\"\n    smoke:\n      command: \"true\"\n")
+	writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "chore: seed v3 repo with third-party skill")
+
+	// 1) --plan succeeds with check_full_ready=true and 0 check_findings despite vendor dead links.
+	snap := testutil.SnapshotDir(t, repo)
+	plan, err := Run(context.Background(), Options{RepoRoot: repo, Apply: false, Unpinned: true, RepoSlug: "synth/vendor"})
+	if err != nil {
+		t.Fatalf("plan failed: %v", err)
+	}
+	if !plan.CheckFullReady || len(plan.CheckFindings) != 0 {
+		t.Fatalf("expected check_full_ready=true and 0 findings, got ready=%v findings=%+v", plan.CheckFullReady, plan.CheckFindings)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// 2) Contrast: project doc linking to missing file under vendor skill marks check_full_ready=false.
+	writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\nSee [bad](../../../.agents/skills/vendor-demo/missing.md).\n")
+	runGit(t, repo, "add", "docs/system/app/overview.md")
+	runGit(t, repo, "commit", "-m", "docs: add broken inbound link")
+	badPlan, err := Run(context.Background(), Options{RepoRoot: repo, Apply: false, Unpinned: true, RepoSlug: "synth/vendor"})
+	if err != nil {
+		t.Fatalf("bad plan failed: %v", err)
+	}
+	if badPlan.CheckFullReady || len(badPlan.CheckFindings) != 1 || badPlan.CheckFindings[0].Path != "docs/system/app/overview.md" {
+		t.Fatalf("expected inbound dead_link on docs/system/app/overview.md, got ready=%v findings=%+v", badPlan.CheckFullReady, badPlan.CheckFindings)
+	}
+
+	// 3) Paired recovery: fix project inbound link -> --apply + standalone check --full pass.
+	writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: \"App\"\nevidence:\n  - path: \"src/core/app.ts\"\n---\n# App\nSee [vendor](../../../.agents/skills/vendor-demo/SKILL.md).\n")
+	runGit(t, repo, "add", "docs/system/app/overview.md")
+	runGit(t, repo, "commit", "-m", "docs: fix inbound link")
+	res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/vendor"})
+	if err != nil || !res.Applied || !res.CheckFullReady || len(res.CheckFindings) != 0 {
+		t.Fatalf("apply recovery failed: err=%v res=%+v", err, res)
+	}
+	ri, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := config.LoadEffective(ri.Root, config.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, err := gitprobe.Probe(ri, gitprobe.Options{TargetRef: eff.TargetRef})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, chkErr := check.Run(check.Input{Mode: check.ModeFull, Config: eff.Repo, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(ri.Root, pr.W)}); chkErr != nil {
+		t.Fatalf("standalone check --full after v3 import failed: %v", chkErr)
+	}
+}

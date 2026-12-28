@@ -1117,3 +1117,32 @@ func TestScopeFactAndCheckAlignedWithFactIndex(t *testing.T) {
 		t.Errorf("ordinary .md under source_roots must still enter CheckScope")
 	}
 }
+
+func TestScopeThirdPartyAgentSkillNoVerifyOrCRExemption(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		MergeMode:   "pr",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Modules:     map[string]config.ModuleConfig{"app": {Path: "pkg/app"}},
+	}
+	base := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"pkg/app/app.go": {Mode: "100644", OID: "1"},
+	})
+	work := base.Entries()
+	work[".agents/skills/vendor-demo/run.sh"] = gitprobe.TreeEntry{Mode: "100755", OID: "2"}
+	work[".agents/skills/vendor-demo/SKILL.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "3"}
+	workTree := gitprobe.NewTreeView(work)
+	proj := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/vendor", B: base, H: workTree, W: workTree},
+	})
+	if proj.Worktree.Verify.EmptyScope || !proj.Worktree.Verify.ConservativeAll {
+		t.Errorf("third-party skill script must NOT be exempted from verify: %+v", proj.Worktree.Verify)
+	}
+	if proj.Worktree.CodeReview.EmptyScope || len(proj.Worktree.CodeReview.Changed) != 2 {
+		t.Errorf("third-party skill files must NOT be exempted from code review: %+v", proj.Worktree.CodeReview)
+	}
+}
