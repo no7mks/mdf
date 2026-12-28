@@ -288,6 +288,7 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 		runGitRel(t, repo, "commit", "-m", "fix: next support commit")
 		supHead := runGitRel(t, repo, "rev-parse", "HEAD")
 
+		supSnap := testutil.SnapshotDir(t, repo)
 		_, err = ResolveLastTag(ResolveLastTagOptions{
 			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: supHead, Version: "1.1.5", FromCommit: dCommit,
 		})
@@ -295,14 +296,9 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 		if !strings.Contains(err.Error(), "v1.1.5") {
 			t.Fatalf("support error %q should name v1.1.5", err.Error())
 		}
-		supOK, err := ResolveLastTag(ResolveLastTagOptions{
-			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: supHead, Version: "1.1.6", FromCommit: dCommit,
-		})
-		if err != nil || supOK.LastTag != "v1.1.5" || supOK.DiffBaseOID != dCommit {
-			t.Fatalf("support 1.1.6 recovery = %+v err=%v", supOK, err)
-		}
+		testutil.AssertRepoUnchanged(t, repo, supSnap)
 
-		// 5) Support line cutpoint equal to or earlier than published tag MUST fail ErrReleaseInvalid naming --from.
+		// 5) Support line cutpoint equal to or earlier than published tag MUST fail ErrReleaseInvalid naming --from (zero writes).
 		_, err = ResolveLastTag(ResolveLastTagOptions{
 			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: runGitRel(t, repo, "rev-parse", "v1.1.5^{commit}"), Version: "1.1.6", FromCommit: dCommit,
 		})
@@ -310,6 +306,7 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 		if !strings.Contains(err.Error(), "v1.1.5") || !strings.Contains(err.Error(), "--from") {
 			t.Fatalf("support duplicate cutpoint error %q should name v1.1.5 and --from", err.Error())
 		}
+		testutil.AssertRepoUnchanged(t, repo, supSnap)
 		_, err = ResolveLastTag(ResolveLastTagOptions{
 			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: dCommit, Version: "1.1.6", FromCommit: bCommit,
 		})
@@ -317,15 +314,28 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 		if !strings.Contains(err.Error(), "v1.1.5") || !strings.Contains(err.Error(), "--from") {
 			t.Fatalf("support regressed cutpoint error %q should name v1.1.5 and --from", err.Error())
 		}
-		// True support divergence (unrelated sibling commit off dCommit) stays ErrDeliveryBlocked.
+		testutil.AssertRepoUnchanged(t, repo, supSnap)
+
+		// True support divergence (unrelated sibling commit off dCommit) stays ErrDeliveryBlocked with zero writes,
+		// then recovers cleanly on the same support/1.1 line with supHead and 1.1.6.
 		runGitRel(t, repo, "checkout", "-b", "support/1.1-div", dCommit)
 		writeRelFile(t, repo, "div.go", "package main\n")
 		runGitRel(t, repo, "add", "div.go")
 		runGitRel(t, repo, "commit", "-m", "fix: diverged")
+		divHead := runGitRel(t, repo, "rev-parse", "HEAD")
+		divSnap := testutil.SnapshotDir(t, repo)
 		_, err = ResolveLastTag(ResolveLastTagOptions{
-			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: runGitRel(t, repo, "rev-parse", "HEAD"), Version: "1.1.6", FromCommit: dCommit,
+			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: divHead, Version: "1.1.6", FromCommit: dCommit,
 		})
 		testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+		testutil.AssertRepoUnchanged(t, repo, divSnap)
+
+		supOK, err := ResolveLastTag(ResolveLastTagOptions{
+			RepoDir: repo, TargetRef: "support/1.1", Cutpoint: supHead, Version: "1.1.6", FromCommit: dCommit,
+		})
+		if err != nil || supOK.LastTag != "v1.1.5" || supOK.DiffBaseOID != dCommit {
+			t.Fatalf("support 1.1.6 recovery = %+v err=%v", supOK, err)
+		}
 
 		// 6) Support line initial zero-tag with explicit --from-commit still succeeds.
 		supInit, err := ResolveLastTag(ResolveLastTagOptions{
@@ -335,16 +345,23 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 			t.Fatalf("support initial with --from-commit = %+v err=%v", supInit, err)
 		}
 
-		// 7) Fork ambiguity with explicit --from-commit still enforces floorTag (excluding side patch off branch-a).
+		// 7) Fork ambiguity with explicit --from-commit still enforces floorTag (excluding side patch off branch-a),
+		// even when an older reachable tag (v0.9.0) sits on forkBase's parent!
 		forkRepo, _ := initRelRepoWithBare(t)
+		oldCommit := runGitRel(t, forkRepo, "rev-parse", "HEAD")
+		runGitRel(t, forkRepo, "tag", "-a", "v0.9.0", "-m", "Release v0.9.0", oldCommit)
+		writeRelFile(t, forkRepo, "f.go", "package main\n")
+		runGitRel(t, forkRepo, "add", "f.go")
+		runGitRel(t, forkRepo, "commit", "-m", "feat: fork base F")
 		forkBase := runGitRel(t, forkRepo, "rev-parse", "HEAD")
+
 		runGitRel(t, forkRepo, "checkout", "-b", "branch-a", forkBase)
 		writeRelFile(t, forkRepo, "a.go", "package main\n")
 		runGitRel(t, forkRepo, "add", "a.go")
 		runGitRel(t, forkRepo, "commit", "-m", "feat: branch A")
 		aHead := runGitRel(t, forkRepo, "rev-parse", "HEAD")
 		runGitRel(t, forkRepo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", aHead)
-		// Side patch off branch-a (v1.0.5) must NOT beat v1.1.0, and even if branch-a had v1.9.0 patch it must be excluded as non-minimal root.
+		// Side patch off branch-a (v1.9.0) must be excluded as non-minimal root.
 		writeRelFile(t, forkRepo, "apatch.go", "package main\n")
 		runGitRel(t, forkRepo, "add", "apatch.go")
 		runGitRel(t, forkRepo, "commit", "-m", "fix: patch off A")
@@ -360,21 +377,37 @@ func TestResolveLastTagTopologiesAndEmptyCutpoints(t *testing.T) {
 		runGitRel(t, forkRepo, "checkout", "v4")
 		writeRelFile(t, forkRepo, "c.go", "package main\n")
 		runGitRel(t, forkRepo, "add", "c.go")
-		runGitRel(t, forkRepo, "commit", "-m", "feat: trunk C")
+		runGitRel(t, forkRepo, "commit", "-m", "feat: trunk C\n\nBREAKING CHANGE: fork breaking")
 		cFork := runGitRel(t, forkRepo, "rev-parse", "HEAD")
 
-		_, err = ResolveLastTag(ResolveLastTagOptions{
-			RepoDir: forkRepo, TargetRef: "v4", Cutpoint: cFork, Version: "1.1.0", FromCommit: forkBase,
-		})
-		testutil.AssertErrCode(t, err, ErrReleaseInvalid)
-		if !strings.Contains(err.Error(), "v1.1.0") {
-			t.Fatalf("fork floor error %q should name v1.1.0", err.Error())
+		forkSnap := testutil.SnapshotDir(t, forkRepo)
+		for _, badVer := range []string{"1.0.9", "1.1.0"} {
+			_, err = ResolveLastTag(ResolveLastTagOptions{
+				RepoDir: forkRepo, TargetRef: "v4", Cutpoint: cFork, Version: badVer, FromCommit: forkBase,
+			})
+			testutil.AssertErrCode(t, err, ErrReleaseInvalid)
+			if !strings.Contains(err.Error(), "v1.1.0") {
+				t.Fatalf("fork floor error for %s: %q should name v1.1.0", badVer, err.Error())
+			}
+			testutil.AssertRepoUnchanged(t, forkRepo, forkSnap)
 		}
 		forkOK, err := ResolveLastTag(ResolveLastTagOptions{
-			RepoDir: forkRepo, TargetRef: "v4", Cutpoint: cFork, Version: "1.2.0", FromCommit: forkBase,
+			RepoDir: forkRepo, TargetRef: "v4", Cutpoint: cFork, Version: "1.1.1", FromCommit: forkBase,
 		})
-		if err != nil || forkOK.DiffBaseOID != forkBase || forkOK.LastTag != "" {
-			t.Fatalf("fork disambiguation 1.2.0 (excluding non-minimal v1.9.0) = %+v err=%v", forkOK, err)
+		if err != nil || forkOK.DiffBaseOID != forkBase || forkOK.LastTag != "" || forkOK.FloorTag != "v1.1.0" {
+			t.Fatalf("fork disambiguation 1.1.1 (with older v0.9.0 and non-minimal v1.9.0) = %+v err=%v", forkOK, err)
+		}
+		// Reconcile 1.1.1 must compute advice relative to FloorTag v1.1.0 (patch -> warn major), NOT v0.9.0!
+		forkInfo, _ := gitprobe.DiscoverRepo(forkRepo)
+		forkRec, err := Reconcile(ReconcileOptions{
+			RepoRoot: forkRepo, CommonDir: forkInfo.CommonDir, Branch: "release/v1.1.1",
+			TargetRef: "v4", Slug: "release-v1.1.1", Version: "1.1.1", FromCommit: forkBase, Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("fork Reconcile 1.1.1 failed: %v", err)
+		}
+		if forkRec.VersionAdvice == nil || forkRec.VersionAdvice.PreviousVersion != "v1.1.0" || forkRec.VersionAdvice.ActualBump != "patch" || forkRec.VersionAdvice.Sufficient {
+			t.Fatalf("fork Reconcile 1.1.1 advice should compare against v1.1.0 as patch, got %+v", forkRec.VersionAdvice)
 		}
 	})
 }
@@ -1404,6 +1437,117 @@ func TestReconcileBreakingFooterAndFalsePositiveGuards(t *testing.T) {
 		cl := string(clBytes)
 		if strings.Contains(cl, "drop api") || strings.Contains(cl, "update guide") || strings.Contains(cl, "**BREAKING**") {
 			t.Fatalf("reverted or docs-only breaking leaked into CHANGELOG:\n%s", cl)
+		}
+	})
+
+	t.Run("FloorTag beats older LastTag for advice and post-archive revert clears stale warning", func(t *testing.T) {
+		t.Parallel()
+		// A) Two incomparable inC tags v1.0.0 and v2.0.0 merged into v4, disambiguated with --from-commit v1.0.0.
+		repo, _ := initRelRepoWithBare(t)
+		base := runGitRel(t, repo, "rev-parse", "HEAD")
+
+		runGitRel(t, repo, "checkout", "-b", "rel-1", base)
+		writeRelFile(t, repo, "r1.go", "package main\n")
+		runGitRel(t, repo, "add", "r1.go")
+		runGitRel(t, repo, "commit", "-m", "feat: r1")
+		r1 := runGitRel(t, repo, "rev-parse", "HEAD")
+		runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", r1)
+
+		runGitRel(t, repo, "checkout", "-b", "rel-2", base)
+		writeRelFile(t, repo, "r2.go", "package main\n")
+		runGitRel(t, repo, "add", "r2.go")
+		runGitRel(t, repo, "commit", "-m", "feat!: r2")
+		r2 := runGitRel(t, repo, "rev-parse", "HEAD")
+		runGitRel(t, repo, "tag", "-a", "v2.0.0", "-m", "Release v2.0.0", r2)
+
+		runGitRel(t, repo, "checkout", "v4")
+		runGitRel(t, repo, "merge", "--no-ff", "rel-1", "-m", "Merge rel-1")
+		runGitRel(t, repo, "merge", "--no-ff", "rel-2", "-m", "Merge rel-2")
+		writeRelFile(t, repo, "fix.go", "package main\n")
+		runGitRel(t, repo, "add", "fix.go")
+		runGitRel(t, repo, "commit", "-m", "fix!: post merge breaking")
+
+		info, _ := gitprobe.DiscoverRepo(repo)
+		resPatch, err := Reconcile(ReconcileOptions{
+			RepoRoot: repo, CommonDir: info.CommonDir, Branch: "release/v2.0.1",
+			TargetRef: "v4", Slug: "release-v2.0.1", Version: "2.0.1", FromCommit: r1, Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("FloorTag reconcile 2.0.1 failed: %v", err)
+		}
+		if resPatch.LastTag != "v1.0.0" {
+			t.Fatalf("LastTag = %q, want v1.0.0 (from explicit --from-commit)", resPatch.LastTag)
+		}
+		if resPatch.VersionAdvice == nil || resPatch.VersionAdvice.PreviousVersion != "v2.0.0" || resPatch.VersionAdvice.ActualBump != "patch" || resPatch.VersionAdvice.Sufficient {
+			t.Fatalf("advice must use FloorTag v2.0.0 (not older LastTag v1.0.0), got %+v", resPatch.VersionAdvice)
+		}
+
+		// B) Post-archive complete revert must NOT re-introduce stale changelog_breaking warning.
+		revRepo, _ := initRelRepoWithBare(t)
+		runGitRel(t, revRepo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
+		writeRelFile(t, revRepo, "brk.go", "package main\nfunc B() int { return 1 }\n")
+		runGitRel(t, revRepo, "add", "brk.go")
+		runGitRel(t, revRepo, "commit", "-m", "fix: temp breaking\n\nBREAKING CHANGE: temporary break")
+		brkSHA := runGitRel(t, revRepo, "rev-parse", "HEAD")
+
+		runGitRel(t, revRepo, "checkout", "-b", "release/v1.0.1")
+		revInfo, _ := gitprobe.DiscoverRepo(revRepo)
+		res1, err := Reconcile(ReconcileOptions{
+			RepoRoot: revRepo, CommonDir: revInfo.CommonDir, Branch: "release/v1.0.1",
+			TargetRef: "v4", Slug: "release-v1.0.1", Version: "1.0.1", Date: "2026-12-28",
+		})
+		if err != nil || res1.VersionAdvice == nil || res1.VersionAdvice.Sufficient {
+			t.Fatalf("expected breaking warning before revert, got res=%+v err=%v", res1, err)
+		}
+		runGitRel(t, revRepo, "add", "CHANGELOG.md")
+		runGitRel(t, revRepo, "commit", "-m", "chore(release): consolidate v1.0.1")
+
+		// Completely revert the archived breaking commit and add an unrelated ordinary fix.
+		runGitRel(t, revRepo, "revert", "--no-edit", brkSHA)
+		writeRelFile(t, revRepo, "ok.go", "package main\nfunc OK() int { return 2 }\n")
+		runGitRel(t, revRepo, "add", "ok.go")
+		runGitRel(t, revRepo, "commit", "-m", "fix: ordinary follow-up")
+
+		res2, err := Reconcile(ReconcileOptions{
+			RepoRoot: revRepo, CommonDir: revInfo.CommonDir, Branch: "release/v1.0.1",
+			TargetRef: "v4", Slug: "release-v1.0.1", Version: "1.0.1", Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("post-archive revert Reconcile failed: %v", err)
+		}
+		if len(res2.ExcludedReverts) != 1 || res2.ExcludedReverts[0] != brkSHA[:8] {
+			t.Fatalf("expected excluded revert %s, got %v", brkSHA[:8], res2.ExcludedReverts)
+		}
+		if res2.VersionAdvice != nil {
+			t.Fatalf("stale breaking warning survived complete revert after archive: %+v", res2.VersionAdvice)
+		}
+
+		// C) Distinct manual Removed entry alongside Removed fragment must still be reported as changelog_removed.
+		mixRepo, _ := initRelRepoWithBare(t)
+		runGitRel(t, mixRepo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", "HEAD")
+		writeRelFile(t, mixRepo, "changes/unreleased/rem-frag.md", "---\ncategory: Removed\n---\n\n- Fragment removal\n")
+		writeRelFile(t, mixRepo, "CHANGELOG.md", "# Changelog\n\n## Unreleased\n\n### Removed\n\n- Manual removal\n")
+		runGitRel(t, mixRepo, "add", ".")
+		runGitRel(t, mixRepo, "commit", "-m", "docs: mixed removed")
+		mixInfo, _ := gitprobe.DiscoverRepo(mixRepo)
+		mixRes, err := Reconcile(ReconcileOptions{
+			RepoRoot: mixRepo, CommonDir: mixInfo.CommonDir, Branch: "release/v1.0.1",
+			TargetRef: "v4", Slug: "release-v1.0.1", Version: "1.0.1", Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil || mixRes.VersionAdvice == nil {
+			t.Fatalf("mixed removed failed: res=%+v err=%v", mixRes, err)
+		}
+		var sawFrag, sawCL bool
+		for _, s := range mixRes.VersionAdvice.Sources {
+			if s.Kind == "fragment_removed" {
+				sawFrag = true
+			}
+			if s.Kind == "changelog_removed" {
+				sawCL = true
+			}
+		}
+		if !sawFrag || !sawCL {
+			t.Fatalf("expected both fragment_removed and changelog_removed, got %+v", mixRes.VersionAdvice.Sources)
 		}
 	})
 }

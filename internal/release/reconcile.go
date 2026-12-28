@@ -260,6 +260,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 	ambigMsg := ""
 	var winner *localTagInfo
 	var enumBase string
+	var scopedAmbigCands []tagCandidate
 	if sawMultiBase {
 		ambigMsg = "ambiguous release baseline: incomparable merge-bases across existing tags; pass --from-commit to disambiguate"
 	} else {
@@ -306,6 +307,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 					ambigMsg = "ambiguous release baseline: multiple incomparable reachable release commits; pass --from-commit to disambiguate"
 				}
 				winCandidates = inCGroup
+				scopedAmbigCands = inCGroup
 			} else {
 				// Squash history: select unique ancestor minimal root R_min (excludes support/* patches; refuses divergent forks).
 				winCommit, okMax, err = findUniqueBound(r, opts.RepoDir, uniqueCandidateCommits(outCGroup), false)
@@ -316,6 +318,7 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 					ambigMsg = "ambiguous release baseline: divergent side-branch tags share merge-base without a unique root commit; pass --from-commit to disambiguate"
 				}
 				winCandidates = outCGroup
+				scopedAmbigCands = outCGroup
 			}
 			if ambigMsg == "" {
 				for _, c := range winCandidates {
@@ -338,7 +341,11 @@ func ResolveLastTag(opts ResolveLastTagOptions) (LastTagResult, error) {
 		if !hasExplicitFrom {
 			return LastTagResult{}, errcode.New(ErrReleaseInvalid, ambigMsg)
 		}
-		floorTag, err := resolveAmbiguousFloorTag(r, opts.RepoDir, cands)
+		floorCands := cands
+		if len(scopedAmbigCands) > 0 {
+			floorCands = scopedAmbigCands
+		}
+		floorTag, err := resolveAmbiguousFloorTag(r, opts.RepoDir, floorCands, len(scopedAmbigCands) > 0)
 		if err != nil {
 			return LastTagResult{}, err
 		}
@@ -429,9 +436,44 @@ func filterExtremeCommits(r gitprobe.GitRunner, dir string, oids []string, wantM
 	return out, nil
 }
 
-func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandidate) (*localTagInfo, error) {
+func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandidate, alreadyScoped bool) (*localTagInfo, error) {
+	selected := cands
+	if !alreadyScoped {
+		// Scope to maximal single merge-bases first so an older reachable tag never masks closer forks.
+		baseSet := make(map[string]struct{})
+		for _, c := range cands {
+			if c.baseOID != "" {
+				baseSet[c.baseOID] = struct{}{}
+			}
+		}
+		if len(baseSet) > 1 {
+			bList := make([]string, 0, len(baseSet))
+			for b := range baseSet {
+				bList = append(bList, b)
+			}
+			sort.Strings(bList)
+			maxBases, err := filterExtremeCommits(r, dir, bList, true)
+			if err != nil {
+				return nil, err
+			}
+			maxSet := make(map[string]bool, len(maxBases))
+			for _, b := range maxBases {
+				maxSet[b] = true
+			}
+			var filtered []tagCandidate
+			for _, c := range cands {
+				if c.baseOID == "" || maxSet[c.baseOID] {
+					filtered = append(filtered, c)
+				}
+			}
+			if len(filtered) > 0 {
+				selected = filtered
+			}
+		}
+	}
+
 	var inC, outC []tagCandidate
-	for _, c := range cands {
+	for _, c := range selected {
 		if c.inC {
 			inC = append(inC, c)
 		} else {
@@ -452,41 +494,9 @@ func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandi
 		return nil, nil
 	}
 
-	// Restrict outC tags to maximal single merge-bases when present, then take minimal root commits
-	// so side support/* patch tags off a divergent release branch do not inflate the floor.
-	baseSet := make(map[string]struct{})
-	for _, c := range outC {
-		if c.baseOID != "" {
-			baseSet[c.baseOID] = struct{}{}
-		}
-	}
-	selected := outC
-	if len(baseSet) > 0 {
-		bList := make([]string, 0, len(baseSet))
-		for b := range baseSet {
-			bList = append(bList, b)
-		}
-		sort.Strings(bList)
-		maxBases, err := filterExtremeCommits(r, dir, bList, true)
-		if err != nil {
-			return nil, err
-		}
-		maxSet := make(map[string]bool, len(maxBases))
-		for _, b := range maxBases {
-			maxSet[b] = true
-		}
-		var filtered []tagCandidate
-		for _, c := range outC {
-			if maxSet[c.baseOID] {
-				filtered = append(filtered, c)
-			}
-		}
-		if len(filtered) > 0 {
-			selected = filtered
-		}
-	}
-
-	roots, err := filterExtremeCommits(r, dir, uniqueCandidateCommits(selected), false)
+	// For divergent outC tags, take minimal root commits so side support/* patch tags off a
+	// divergent release branch do not inflate the floor.
+	roots, err := filterExtremeCommits(r, dir, uniqueCandidateCommits(outC), false)
 	if err != nil {
 		return nil, err
 	}
@@ -495,12 +505,12 @@ func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandi
 		rootSet[oid] = true
 	}
 	var floor *localTagInfo
-	for i := range selected {
-		if !rootSet[selected[i].tag.CommitOID] {
+	for i := range outC {
+		if !rootSet[outC[i].tag.CommitOID] {
 			continue
 		}
-		if floor == nil || CompareSemVer(selected[i].tag.SemVer, floor.SemVer) > 0 {
-			cp := selected[i].tag
+		if floor == nil || CompareSemVer(outC[i].tag.SemVer, floor.SemVer) > 0 {
+			cp := outC[i].tag
 			floor = &cp
 		}
 	}
@@ -755,7 +765,7 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 	var (
 		breakingSources     []BreakingSource
 		trackedBreakingKeys = make(map[string]bool)
-		hasRemovedSource    bool
+		trackedRemovedKeys  = make(map[string]bool)
 	)
 	for _, pf := range pendingFrags {
 		cat := pf.parsed.Category
@@ -767,17 +777,16 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		}
 		if cat == "Removed" {
 			breakingSources = append(breakingSources, BreakingSource{Kind: "fragment_removed", Ref: pf.slug})
-			hasRemovedSource = true
 		}
 		for _, s := range pf.parsed.Summaries {
 			item := strings.TrimSpace(s)
-			if pf.parsed.Breaking && !strings.HasPrefix(strings.ToUpper(item), "BREAKING") {
+			if pf.parsed.Breaking && !breakingPrefixRe.MatchString(item) {
 				item = "**BREAKING**: " + item
 			}
 			if len(pf.parsed.Issues) > 0 {
 				var missingRefs []string
 				for _, iss := range pf.parsed.Issues {
-					if !strings.Contains(item, iss) {
+					if !containsIssueRef(item, iss) {
 						missingRefs = append(missingRefs, iss)
 					}
 				}
@@ -785,8 +794,12 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 					item += " (" + strings.Join(missingRefs, ", ") + ")"
 				}
 			}
+			normItem := normalizeChangelogKey(item)
 			if pf.parsed.Breaking {
-				trackedBreakingKeys[normalizeChangelogKey(item)] = true
+				trackedBreakingKeys[normItem] = true
+			}
+			if cat == "Removed" {
+				trackedRemovedKeys[normItem] = true
 			}
 			addItem(cat, item)
 		}
@@ -876,7 +889,7 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		}
 		if cat == "Removed" {
 			breakingSources = append(breakingSources, BreakingSource{Kind: "commit_removed", Ref: shortSHA})
-			hasRemovedSource = true
+			trackedRemovedKeys[normalizeChangelogKey(summary)] = true
 		}
 		if hasHeaderBreak || hasFooterBreak {
 			trackedBreakingKeys[normalizeChangelogKey(summary)] = true
@@ -967,23 +980,51 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		migratedList = append(migratedList, pf.dstRel)
 	}
 
+	// Derive normalized keys of completely reverted commits from already-loaded fullWindowCommits
+	// (zero extra Git queries) so stale archived entries do not re-trigger advice warnings.
+	revertedAutoBreakKeys := make(map[string]bool)
+	revertedAutoRemovedKeys := make(map[string]bool)
+	if len(excludedReverts) > 0 {
+		for _, c := range fullWindowCommits {
+			if !excludedSHAs[c.SHA] {
+				continue
+			}
+			if revertSubjRe.MatchString(strings.TrimSpace(c.Subject)) || revertBodyRe.MatchString(c.Body) {
+				continue
+			}
+			rcat, rsum, rhdr, rftr := parseCommitEntry(c, opts.PRTitleLookup)
+			if rsum == "" {
+				continue
+			}
+			rkey := normalizeChangelogKey(rsum)
+			if rhdr || rftr {
+				revertedAutoBreakKeys[rkey] = true
+			}
+			if rcat == "Removed" {
+				revertedAutoRemovedKeys[rkey] = true
+			}
+		}
+	}
+
 	// Capture manual ## Unreleased or previously polished CHANGELOG breaking/Removed entries
 	// without issuing extra Git queries.
+	addedCLRemoved := false
 	for _, sub := range targetSec.Subsections {
 		if len(sub.Items) == 0 {
 			continue
 		}
-		if strings.EqualFold(sub.Name, "Removed") && !hasRemovedSource {
-			breakingSources = append(breakingSources, BreakingSource{Kind: "changelog_removed", Ref: "CHANGELOG.md#Removed"})
-			hasRemovedSource = true
-		}
+		isRemovedSub := strings.EqualFold(sub.Name, "Removed")
 		for _, it := range sub.Items {
 			trimmed := strings.TrimSpace(it)
+			key := normalizeChangelogKey(trimmed)
+			if isRemovedSub && !addedCLRemoved && !trackedRemovedKeys[key] && !revertedAutoRemovedKeys[key] {
+				breakingSources = append(breakingSources, BreakingSource{Kind: "changelog_removed", Ref: "CHANGELOG.md#Removed"})
+				addedCLRemoved = true
+			}
 			if !breakingPrefixRe.MatchString(trimmed) {
 				continue
 			}
-			key := normalizeChangelogKey(trimmed)
-			if trackedBreakingKeys[key] {
+			if trackedBreakingKeys[key] || revertedAutoBreakKeys[key] {
 				continue
 			}
 			trackedBreakingKeys[key] = true
@@ -991,9 +1032,9 @@ func Reconcile(opts ReconcileOptions) (ReconcileResult, error) {
 		}
 	}
 
-	prevTag := baseline.LastTag
+	prevTag := baseline.FloorTag
 	if prevTag == "" {
-		prevTag = baseline.FloorTag
+		prevTag = baseline.LastTag
 	}
 	advice := computeVersionAdvice(sv, prevTag, breakingSources)
 
@@ -1484,27 +1525,43 @@ func parseCommitFooters(body string) (breakingDesc string, issueRefs []string) {
 		return "", nil
 	}
 
-	// Split into blank-line-delimited paragraphs and scan trailing trailer blocks backwards.
+	// Split into blank-line-delimited paragraphs while tracking fenced code blocks (``` or ~~~).
+	// Any block touched by a fence is never treated as a trailing footer block.
 	lines := strings.Split(norm, "\n")
-	var blocks [][]string
-	var cur []string
+	var (
+		blocks      [][]string
+		blockFenced []bool
+		cur         []string
+		curFenced   bool
+		inFence     bool
+	)
+	flush := func() {
+		if len(cur) > 0 {
+			blocks = append(blocks, cur)
+			blockFenced = append(blockFenced, curFenced)
+			cur = nil
+			curFenced = false
+		}
+	}
 	for _, line := range lines {
 		if strings.TrimSpace(line) == "" {
-			if len(cur) > 0 {
-				blocks = append(blocks, cur)
-				cur = nil
-			}
+			flush()
 			continue
+		}
+		trimmedLeft := strings.TrimLeft(line, " \t")
+		if strings.HasPrefix(trimmedLeft, "```") || strings.HasPrefix(trimmedLeft, "~~~") {
+			curFenced = true
+			inFence = !inFence
+		} else if inFence {
+			curFenced = true
 		}
 		cur = append(cur, line)
 	}
-	if len(cur) > 0 {
-		blocks = append(blocks, cur)
-	}
+	flush()
 
 	firstFooterBlock := len(blocks)
 	for i := len(blocks) - 1; i >= 0; i-- {
-		if !footerTrailerRe.MatchString(blocks[i][0]) {
+		if blockFenced[i] || !footerTrailerRe.MatchString(blocks[i][0]) {
 			break
 		}
 		firstFooterBlock = i
@@ -1606,13 +1663,13 @@ func parseCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat, s
 			text = desc
 		}
 	}
-	if (hasHeaderBreak || hasFooterBreak) && !strings.HasPrefix(strings.ToUpper(text), "BREAKING") {
+	if (hasHeaderBreak || hasFooterBreak) && !breakingPrefixRe.MatchString(text) {
 		text = "**BREAKING**: " + text
 	}
 	if len(issueRefs) > 0 {
 		var missingRefs []string
 		for _, ref := range issueRefs {
-			if !strings.Contains(text, ref) {
+			if !containsIssueRef(text, ref) {
 				missingRefs = append(missingRefs, ref)
 			}
 		}
@@ -1621,6 +1678,21 @@ func parseCommitEntry(c commitRecord, prLookup func(int) (string, bool)) (cat, s
 		}
 	}
 	return cat, text, hasHeaderBreak, hasFooterBreak
+}
+
+func containsIssueRef(text, ref string) bool {
+	start := 0
+	for {
+		idx := strings.Index(text[start:], ref)
+		if idx < 0 {
+			return false
+		}
+		end := start + idx + len(ref)
+		if end >= len(text) || text[end] < '0' || text[end] > '9' {
+			return true
+		}
+		start = end
+	}
 }
 
 func computeVersionAdvice(targetSV SemVer, prevTag string, sources []BreakingSource) *VersionAdvice {

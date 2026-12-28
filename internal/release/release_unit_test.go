@@ -280,6 +280,8 @@ func TestParseCommitFootersAndVersionAdvice(t *testing.T) {
 		{"empty description", "BREAKING CHANGE:   "},
 		{"fenced code block", "Example:\n```\nBREAKING CHANGE: demo\n```"},
 		{"fenced code block before trailer", "```\nBREAKING CHANGE: demo\n```\n\nSigned-off-by: Alice <a@example.com>"},
+		{"trailer-like line before fenced code block", "Example: sample message\n```text\nBREAKING CHANGE: not a real change\nFixes #999\n```"},
+		{"multiline fenced code block across blank line", "Example: sample message\n```text\nline 1\n\nBREAKING CHANGE: not a real change\n```"},
 		{"header label without space", "Some text:\nBREAKING CHANGE: demo"},
 	}
 	for _, tc := range negBodies {
@@ -312,6 +314,26 @@ func TestParseCommitFootersAndVersionAdvice(t *testing.T) {
 	}, nil)
 	if sum != "**BREAKING**: api: break v2" || !hdr || !ftr {
 		t.Fatalf("double prefix or flags mismatch: sum=%q hdr=%v ftr=%v", sum, hdr, ftr)
+	}
+	// Prose starting with "breaking" (without colon) MUST still receive **BREAKING**: prefix.
+	_, sum, hdr, ftr = parseCommitEntry(commitRecord{
+		Subject: "feat!: breaking up the configuration file",
+	}, nil)
+	if sum != "**BREAKING**: breaking up the configuration file" || !hdr || ftr {
+		t.Fatalf("breaking prose prefix mismatch: sum=%q hdr=%v ftr=%v", sum, hdr, ftr)
+	}
+	// Exact issue ref matching must not drop #42 when #420 is already in summary.
+	_, sum, _, _ = parseCommitEntry(commitRecord{
+		Subject: "fix: 修改 (#420)",
+		Body:    "Fixes #42",
+	}, nil)
+	if sum != "修改 (#420) (#42)" {
+		t.Fatalf("issue ref dedupe dropped #42: sum=%q", sum)
+	}
+	// Real footer after fenced code block MUST still be parsed.
+	desc, refs := parseCommitFooters("Example: sample message\n```text\nBREAKING CHANGE: fake\nFixes #999\n```\n\nBREAKING CHANGE: real change\nCloses #123")
+	if desc != "real change" || strings.Join(refs, ",") != "#123" {
+		t.Fatalf("real footer after fence mismatch: desc=%q refs=%v", desc, refs)
 	}
 
 	// computeVersionAdvice: nil when no sources; initial / stable / 0.x semantics.
