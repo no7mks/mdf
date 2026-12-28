@@ -12,6 +12,7 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/release"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/workitem"
@@ -311,6 +312,19 @@ func runVerify(ctx *Context, args []string) error {
 
 	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, deriveDeliverySlug(probeRes.Branch), cliArgs.requireTests)
 
+	var fallbackSlugs []string
+	if cliArgs.release && !probeRes.Detached && !probeRes.Unborn {
+		if _, _, _, isSup := release.ParseSupportBranch(probeRes.Branch); !isSup {
+			if meta, ok := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch); ok {
+				if _, _, _, isSupTarget := release.ParseSupportBranch(meta.TargetRef); isSupTarget {
+					if mRes, mErr := (gitprobe.ExecGitRunner{}).Run(repo.Root, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/"+meta.TargetRef+"^{commit}"); mErr == nil && mRes.ExitCode == 0 && strings.TrimSpace(string(mRes.Stdout)) == probeRes.HeadOID {
+						fallbackSlugs = append(fallbackSlugs, deriveDeliverySlug(meta.TargetRef))
+					}
+				}
+			}
+		}
+	}
+
 	report, runErr := verify.Run(context.Background(), verify.Options{
 		Repo:            repo,
 		EffectiveConfig: eff,
@@ -330,6 +344,7 @@ func runVerify(ctx *Context, args []string) error {
 		JUnitPath:       cliArgs.junitPath,
 		Candidate:       cliArgs.candidate,
 		RequiredTests:   reqTests,
+		FallbackSlugs:   fallbackSlugs,
 	})
 
 	warnings := mergeVerifyWarnings(

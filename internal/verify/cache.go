@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/store"
@@ -55,6 +56,7 @@ type ModuleCacheEntry struct {
 	CoverageFormat  string                   `json:"coverage_format,omitempty"`
 	CoverageMetrics map[string]float64       `json:"coverage_metrics,omitempty"`
 	CoverageCounts  map[string]CoverageCount `json:"coverage_counts,omitempty"`
+	CovOnlyLow      bool                     `json:"cov_only_low,omitempty"`
 	UpdatedAt       string                   `json:"updated_at,omitempty"`
 	FailedStep      string                   `json:"failed_step,omitempty"`
 	FailedTests     []FailedTest             `json:"failed_tests,omitempty"`
@@ -140,15 +142,56 @@ func CheckReleaseManualInSlugs(commonDir string, slugs []string, commitOID strin
 	return false, wantDigest, nil
 }
 
-// selectCacheEntry picks the authoritative cache entry for a daily or release lookup.
-// Same-digest primary entries always win (preventing a known failure from falling back to the other tier);
-// otherwise a full passed entry with the exact same InputDigest may be reused cross-tier.
+func parseEntryTime(ts string) (time.Time, bool) {
+	if ts == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// isEntryNewer reports whether cand was recorded strictly later than cur.
+func isEntryNewer(cand, cur ModuleCacheEntry) bool {
+	ct, cOK := parseEntryTime(cand.UpdatedAt)
+	ut, uOK := parseEntryTime(cur.UpdatedAt)
+	if cOK && uOK {
+		return ct.After(ut)
+	}
+	if cOK != uOK {
+		return cOK
+	}
+	return false
+}
+
+// projectCrossTierEntry adapts a same-digest entry recorded by the opposite suite:
+// a valid measurement that only missed the opposite suite's threshold (CovOnlyLow)
+// is projected as "passed" so isCacheHitWithTargets re-evaluates it against the current
+// suite's own thresholds, while any command/report/missing-metric failure remains failed.
+func projectCrossTierEntry(e ModuleCacheEntry, fromOtherTier bool) ModuleCacheEntry {
+	if fromOtherTier && e.Status == "failed" && e.CovOnlyLow && e.HasCoverage {
+		e.Status = "passed"
+		e.FailedStep = ""
+		e.FailedTests = nil
+		e.SuiteError = false
+		e.CovOnlyLow = false
+	}
+	return e
+}
+
+// selectCacheEntry picks the latest authoritative cache entry for dig.Digest across the
+// primary and opposite tier slots. When both slots carry dig.Digest, the newer UpdatedAt wins
+// (ties prefer primary). Different-digest entries never leak cross-tier.
 func selectCacheEntry(cache VerifyCache, isRelease, isRepo bool, modName string, dig moduleDigest) (entry ModuleCacheEntry, exists bool) {
 	var (
-		primary     ModuleCacheEntry
-		hasPrimary  bool
-		secondary   ModuleCacheEntry
-		hasSecond   bool
+		primary    ModuleCacheEntry
+		hasPrimary bool
+		secondary  ModuleCacheEntry
+		hasSecond  bool
 	)
 	if isRepo {
 		if isRelease {
@@ -175,42 +218,42 @@ func selectCacheEntry(cache VerifyCache, isRelease, isRepo bool, modName string,
 			secondary, hasSecond = cache.ReleaseModules[modName]
 		}
 	}
-	if hasPrimary && primary.InputDigest == dig.Digest {
+
+	pMatch := hasPrimary && primary.InputDigest == dig.Digest
+	sMatch := hasSecond && secondary.InputDigest == dig.Digest && (secondary.Status == "passed" || secondary.Selection == "*")
+	switch {
+	case pMatch && sMatch:
+		if isEntryNewer(secondary, primary) {
+			return projectCrossTierEntry(secondary, true), true
+		}
 		return primary, true
-	}
-	if hasSecond && secondary.Status == "passed" && secondary.Selection == "*" && secondary.InputDigest == dig.Digest {
-		return secondary, true
-	}
-	if hasPrimary {
+	case pMatch:
 		return primary, true
+	case sMatch:
+		return projectCrossTierEntry(secondary, true), true
+	case hasPrimary:
+		return primary, true
+	default:
+		return ModuleCacheEntry{}, false
 	}
-	return ModuleCacheEntry{}, false
 }
 
-// selectCacheEntryWithFallbacks checks the primary slug cache and all fallback slugs for the
-// exact same InputDigest. Any known failure for dig.Digest across primary or fallback slugs
-// immediately wins so a stale green entry can never mask a newer failure on the same commit.
+// selectCacheEntryWithFallbacks compares the latest matching dig.Digest measurement across
+// primaryCache and all fallbackCaches so neither stale green nor stale red overrides a newer run
+// on the exact same commit M / equivalent inputs (ties prefer primaryCache).
 func selectCacheEntryWithFallbacks(primaryCache VerifyCache, fallbackCaches []VerifyCache, isRelease, isRepo bool, modName string, dig moduleDigest) (ModuleCacheEntry, bool) {
-	entry, exists := selectCacheEntry(primaryCache, isRelease, isRepo, modName, dig)
-	if exists && entry.InputDigest == dig.Digest && entry.Status != "passed" {
-		return entry, true
-	}
+	best, hasBest := selectCacheEntry(primaryCache, isRelease, isRepo, modName, dig)
+	bestMatch := hasBest && best.InputDigest == dig.Digest
 	for _, fc := range fallbackCaches {
 		fe, ok := selectCacheEntry(fc, isRelease, isRepo, modName, dig)
-		if ok && fe.InputDigest == dig.Digest && fe.Status != "passed" {
-			return fe, true
+		if !ok || fe.InputDigest != dig.Digest {
+			continue
+		}
+		if !bestMatch || isEntryNewer(fe, best) {
+			best, hasBest, bestMatch = fe, true, true
 		}
 	}
-	if exists && entry.InputDigest == dig.Digest {
-		return entry, true
-	}
-	for _, fc := range fallbackCaches {
-		fe, ok := selectCacheEntry(fc, isRelease, isRepo, modName, dig)
-		if ok && fe.Status == "passed" && fe.Selection == "*" && fe.InputDigest == dig.Digest {
-			return fe, true
-		}
-	}
-	return entry, exists
+	return best, hasBest
 }
 
 // deriveVerifySlug maps named branches to delivery slugs, detached HEAD to detached-<oid[:12]>,

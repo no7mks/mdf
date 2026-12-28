@@ -220,7 +220,10 @@ func computeModuleDigest(
 	bTree gitprobe.TreeView,
 	part *treePartition,
 	unownedPaths []string,
+	ownership ...bool,
 ) moduleDigest {
+	ownTest := len(ownership) > 0 && ownership[0]
+	ownCov := len(ownership) > 1 && ownership[1]
 	mod := candCfg.Modules[modName]
 	fwdDeps := forwardClosureNames(modName, candCfg.Modules)
 
@@ -250,7 +253,7 @@ func computeModuleDigest(
 			hashStr(h, mp)
 		}
 	}
-	effLint, effBuild, effTest, effCov := moduleEffectiveCommands(mod, candCfg.Verification)
+	effLint, effBuild, effTest, effCov := moduleEffectiveCommands(mod, candCfg.Verification, ownTest, ownCov)
 	hashStr(h, effLint)
 	if effBuild != "" {
 		hashStr(h, "build_cmd")
