@@ -527,9 +527,8 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		extras := strings.Join(cfg.Modules["app"].ExtraInputs, ",")
-		if !strings.Contains(extras, "ops") || !strings.Contains(extras, "ops/AGENTS.md") {
-			t.Fatalf("extra_inputs = %v, want both ops and ops/AGENTS.md preserved", cfg.Modules["app"].ExtraInputs)
+		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != "ops,ops/AGENTS.md" {
+			t.Fatalf("extra_inputs = %q, want %q", got, "ops,ops/AGENTS.md")
 		}
 	})
 
@@ -689,6 +688,138 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 		}
 		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".gitattributes" {
 			t.Fatalf("extra_inputs = %q, want %q", got, ".gitattributes")
+		}
+	})
+
+	t.Run("review3_contract_non_translatable_class_no_widen", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "api/xy.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/x/deep.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "a.yaml", "k: 1\n")
+		writeFile(t, repo, "cfg/a.yaml", "k: 2\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    contracts:
+      - "api/[^x]?*.proto"
+      - "**/[^a].yaml"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed literal caret contract classes")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "api/[^x]?*.proto", "explicit"); !ok {
+			t.Fatalf("expected non-translatable class disclosure for api/[^x]?*.proto: %+v", plan.AdaptationDiffs)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "**/[^a].yaml", "explicit"); !ok {
+			t.Fatalf("expected non-translatable class disclosure for **/[^a].yaml: %+v", plan.AdaptationDiffs)
+		}
+		res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", res, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Contracts) != 0 {
+			t.Fatalf("non-translatable Python class contracts must not widen or guess, got %v", cfg.Contracts)
+		}
+	})
+
+	t.Run("review3_dir_with_metachar_extra_inputs", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "docs/routes/i/rules.txt", "i\n")
+		writeFile(t, repo, "docs/routes/d/rules.txt", "d\n")
+		writeFile(t, repo, "docs/routes/[id]/rules.txt", "lit\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    extra_inputs:
+      - "docs/routes/[id]/*"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed dir with bracket metacharacter")
+
+		res, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", res, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != "docs/routes/d/rules.txt,docs/routes/i/rules.txt" {
+			t.Fatalf("extra_inputs = %q, want %q", got, "docs/routes/d/rules.txt,docs/routes/i/rules.txt")
+		}
+	})
+
+	t.Run("review3_empty_and_partial_gitignore_rerun_noop", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{name: "empty", body: ""},
+			{name: "partial_managed", body: "/.mdf/tmp/\n"},
+		} {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repo := testutil.InitTempGitRepo(t)
+				runGit(t, repo, "branch", "-M", "master")
+				writeFile(t, repo, "src/app.go", "package app\n")
+				writeFile(t, repo, ".gitattributes", "* text=auto\n")
+				writeFile(t, repo, ".gitignore", tc.body)
+				writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+				writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+				writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    extra_inputs:
+      - ".git*"
+    smoke:
+      command: "true"
+`)
+				runGit(t, repo, "add", ".")
+				runGit(t, repo, "commit", "-m", "seed "+tc.name+" gitignore")
+
+				res1, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+				if err != nil || !res1.Applied {
+					t.Fatalf("apply 1 failed: res=%+v err=%v", res1, err)
+				}
+				res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+				if err != nil || !res2.Noop || res2.Applied {
+					t.Fatalf("apply 2 expected noop for %s gitignore: res=%+v err=%v", tc.name, res2, err)
+				}
+				cfg, err := config.LoadRepoConfig(repo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".gitattributes,.gitignore" {
+					t.Fatalf("extra_inputs = %q, want %q", got, ".gitattributes,.gitignore")
+				}
+			})
 		}
 	})
 }

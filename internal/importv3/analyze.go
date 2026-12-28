@@ -279,11 +279,11 @@ func analyzeV3Repo(repo gitprobe.RepoInfo, opts Options, gitRunner gitprobe.GitR
 	candTree := gitprobe.NewTreeView(candEntries)
 	candDirs := buildDirSet(candTree)
 	a.CandDirs = candDirs
-	pureManagedGI := isPureManagedGitignore(repo.Root, candTree)
+	excludeManagedGI := isPureManagedGitignore(repo.Root, candTree) && a.ExistingCfg.Present && !existingConfigReferencesPath(a.ExistingCfg, ".gitignore")
 	candTree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
 		if factindex.IsRegularMode(e.Mode) {
 			a.CandFiles = append(a.CandFiles, p)
-			if !isMigrationGeneratedPath(p, opts.WithCI, pureManagedGI) {
+			if !isMigrationGeneratedPath(p, opts.WithCI, excludeManagedGI) {
 				a.GlobFiles = append(a.GlobFiles, p)
 			}
 		}
@@ -759,7 +759,7 @@ func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[strin
 		}
 	})
 	sort.Strings(files)
-	mapped, _, _, snapshot, err := resolveV3ModulePattern(raw, "sourceset", tree, dirs, files, files)
+	mapped, _, _, snapshot, _, err := resolveV3ModulePattern(raw, "sourceset", tree, dirs, files, files)
 	return mapped, snapshot, err
 }
 
@@ -1137,7 +1137,7 @@ func buildV4Config(
 		}
 		var prefixes []string
 		for _, rs := range rawSets {
-			resolved, v3Strict, kind, snapshot, rErr := resolveV3ModulePattern(rs, "sourceset", tree, dirs, a.CandFiles, a.GlobFiles)
+			resolved, v3Strict, kind, snapshot, _, rErr := resolveV3ModulePattern(rs, "sourceset", tree, dirs, a.CandFiles, a.GlobFiles)
 			if rErr != nil {
 				return config.RepoConfig{}, rErr
 			}
@@ -1385,7 +1385,7 @@ func buildV4Config(
 			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.tests", mi.name, activeSuite), rawE})
 		}
 		for _, ie := range rawInputEntries {
-			matched, v3Strict, kind, snapshot, eErr := resolveV3ModulePattern(ie.raw, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
+			matched, v3Strict, kind, snapshot, hasIsoSupp, eErr := resolveV3ModulePattern(ie.raw, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
 			if eErr != nil {
 				return config.RepoConfig{}, eErr
 			}
@@ -1408,15 +1408,16 @@ func buildV4Config(
 			}
 			extraInputs = append(extraInputs, kept...)
 			a.PathRecords = append(a.PathRecords, v3PathRecord{
-				SourceKey:       ie.sourceKey,
-				Field:           "extra_inputs",
-				Module:          mi.name,
-				Pattern:         ie.raw,
-				PatternKind:     kind,
-				V3StrictMatched: v3Strict,
-				MappedPaths:     append([]string(nil), kept...),
-				ModulePrefixes:  append([]string(nil), mi.prefixes...),
-				Snapshot:        snapshot,
+				SourceKey:             ie.sourceKey,
+				Field:                 "extra_inputs",
+				Module:                mi.name,
+				Pattern:               ie.raw,
+				PatternKind:           kind,
+				V3StrictMatched:       v3Strict,
+				MappedPaths:           append([]string(nil), kept...),
+				ModulePrefixes:        append([]string(nil), mi.prefixes...),
+				Snapshot:              snapshot,
+				HasIsolatedSupplement: hasIsoSupp,
 			})
 		}
 
