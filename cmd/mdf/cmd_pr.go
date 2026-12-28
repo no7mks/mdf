@@ -965,7 +965,7 @@ func gateHBlockError(plan route.Plan, fullReq ...map[string][]string) error {
 		followup := ""
 		if plan.Release != nil {
 			items = plan.Release.ManualItems
-			followup = plan.Release.ManualFollowupCommand
+			followup = plan.Release.ManualConfirmationCommand
 		}
 		return releaseManualBlockError("release candidate", items, followup)
 	default:

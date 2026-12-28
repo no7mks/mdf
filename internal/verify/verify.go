@@ -64,7 +64,7 @@ type ReleaseManualReport struct {
 	Items           []string `json:"items,omitempty"`
 	Confirmed       bool     `json:"confirmed"`
 	ConfirmedAt     string   `json:"confirmed_at,omitempty"`
-	FollowupCommand string   `json:"followup_command,omitempty"`
+	ConfirmationCommand string   `json:"confirmation_command,omitempty"`
 }
 
 // StepResult records one command step (lint/test/coverage) inside a module execution.
@@ -222,7 +222,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			Confirmed:    confirmed,
 		}
 		if !confirmed {
-			manualRep.FollowupCommand = "mdf verify --release --confirm-manual"
+			manualRep.ConfirmationCommand = "mdf verify --release --confirm-manual"
 		}
 	}
 	if len(opts.Modules) == 0 && !hasRequiredTests(opts.RequiredTests) && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg, rc.releaseMode, rc.manualItems))) {
@@ -1545,7 +1545,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			Confirmed:    confirmed,
 		}
 		if !confirmed {
-			mr.FollowupCommand = "mdf verify --release --confirm-manual"
+			mr.ConfirmationCommand = "mdf verify --release --confirm-manual"
 		}
 		rep.ReleaseManual = mr
 	}

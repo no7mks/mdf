@@ -202,7 +202,7 @@ type ReleaseRouteInfo struct {
 	ManualItems           []string `json:"manual_items,omitempty"`
 	ManualConfirmed       bool     `json:"manual_confirmed,omitempty"`
 	ManualDigest          string   `json:"manual_digest,omitempty"`
-	ManualFollowupCommand string   `json:"manual_followup_command,omitempty"`
+	ManualConfirmationCommand string   `json:"manual_confirmation_command,omitempty"`
 }
 
 // Plan is the unified deterministic routing output consumed by status, next, deliver, pr, and merge.

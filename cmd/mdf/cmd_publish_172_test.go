@@ -173,8 +173,9 @@ modules:
 	var failEnv struct {
 		OK   bool `json:"ok"`
 		Data struct {
-			ReleaseMode bool                  `json:"release_mode"`
-			Modules     []verify.ModuleReport `json:"modules"`
+			ReleaseMode   bool                        `json:"release_mode"`
+			Modules       []verify.ModuleReport       `json:"modules"`
+			ReleaseManual map[string]any              `json:"release_manual"`
 		} `json:"data"`
 	}
 	if jErr := json.Unmarshal([]byte(out), &failEnv); jErr != nil || failEnv.OK || !failEnv.Data.ReleaseMode ||
@@ -183,12 +184,23 @@ modules:
 		failEnv.Data.Modules[0].UnmetCoverage[0].Target != 90 {
 		t.Fatalf("unexpected structured verify --release failure JSON: err=%v out=%s", jErr, out)
 	}
+	if _, hasFU := failEnv.Data.ReleaseManual["followup_command"]; hasFU {
+		t.Fatalf("verify --release 85%% must NOT expose manual confirmation under followup_command: %s", out)
+	}
+	if got, _ := failEnv.Data.ReleaseManual["confirmation_command"].(string); got != "mdf verify --release --confirm-manual" {
+		t.Fatalf("verify --release 85%% expected release_manual.confirmation_command, got %+v", failEnv.Data.ReleaseManual)
+	}
 	// Same-R recovery: raise coverage to 92% on the EXACT SAME commit R1 -> verify --release passes & clears unmet_coverage!
 	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "92\n")
 	if code, out, errS := runInProc(relWT, "verify", "--release"); code != 0 || errS != "" {
 		t.Fatalf("same-R recovery verify --release failed: %d %s %s", code, out, errS)
-	} else if strings.Contains(out, `"unmet_coverage"`) {
-		t.Fatalf("expected passed verify --release to clear stale unmet_coverage: %s", out)
+	} else {
+		if strings.Contains(out, `"unmet_coverage"`) {
+			t.Fatalf("expected passed verify --release to clear stale unmet_coverage: %s", out)
+		}
+		if strings.Contains(out, `"followup_command"`) {
+			t.Fatalf("passed verify --release must NOT expose followup_command for manual confirmation: %s", out)
+		}
 	}
 
 	// 3) Improve to 92% on new candidate R2: daily verify runs 1, verify --release reuses cache (still 1!).
@@ -211,11 +223,59 @@ modules:
 	}
 	recordCleanCR(relWT)
 
-	// 4) Unconfirmed manual item: deliver --yolo stops at awaiting_confirmation, publish blocks (zero tag), --sudo rejected!
+	// 4) Unconfirmed manual item: next & deliver --yolo keep confirmation command strictly out of followup_command
+	//    (both top-level and nested verify.release_manual / route.release), publish blocks (zero tag), --sudo rejected!
+	assertManualConfirmOnly := func(label, out string, wantVerifyNested bool) {
+		t.Helper()
+		if strings.Contains(out, `"followup_command"`) || strings.Contains(out, `"manual_followup_command"`) {
+			t.Fatalf("%s must NOT classify manual confirmation as followup_command/manual_followup_command: %s", label, out)
+		}
+		var env struct {
+			Data struct {
+				Status              string   `json:"status"`
+				FollowupArgs        []string `json:"followup_args"`
+				FollowupCommand     string   `json:"followup_command"`
+				ConfirmationArgs    []string `json:"confirmation_args"`
+				ConfirmationCommand string   `json:"confirmation_command"`
+				Verify              *struct {
+					ReleaseManual map[string]any `json:"release_manual"`
+				} `json:"verify"`
+				Route struct {
+					Release map[string]any `json:"release"`
+				} `json:"route"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatalf("%s invalid JSON: %v\n%s", label, err, out)
+		}
+		if env.Data.FollowupCommand != "" || len(env.Data.FollowupArgs) != 0 {
+			t.Fatalf("%s must have empty followup_*: %+v", label, env.Data)
+		}
+		if env.Data.ConfirmationCommand != "mdf verify --release --confirm-manual" || strings.Join(env.Data.ConfirmationArgs, " ") != "verify --release --confirm-manual" {
+			t.Fatalf("%s unexpected confirmation_*: %+v", label, env.Data)
+		}
+		if got, _ := env.Data.Route.Release["manual_confirmation_command"].(string); got != "mdf verify --release --confirm-manual" {
+			t.Fatalf("%s expected route.release.manual_confirmation_command, got %+v", label, env.Data.Route.Release)
+		}
+		if env.Data.Verify != nil && env.Data.Verify.ReleaseManual != nil {
+			if got, _ := env.Data.Verify.ReleaseManual["confirmation_command"].(string); got != "mdf verify --release --confirm-manual" {
+				t.Fatalf("%s expected verify.release_manual.confirmation_command, got %+v", label, env.Data.Verify.ReleaseManual)
+			}
+		} else if wantVerifyNested {
+			t.Fatalf("%s expected nested verify.release_manual: %s", label, out)
+		}
+	}
+	code, out, errS = runInProc(relWT, "next")
+	if code != 0 || errS != "" || !strings.Contains(out, "release_manual_unconfirmed") {
+		t.Fatalf("next on unconfirmed manual items failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	assertManualConfirmOnly("next", out, false)
+
 	code, out, errS = runInProc(relWT, "deliver", "--yolo")
 	if code != 0 || errS != "" || !strings.Contains(out, `"awaiting_confirmation"`) || !strings.Contains(out, "release_manual_unconfirmed") {
 		t.Fatalf("deliver --yolo must stop at awaiting_confirmation for manual items: code=%d out=%s err=%s", code, out, errS)
 	}
+	assertManualConfirmOnly("deliver --yolo", out, false)
 	snapMan := testutil.SnapshotDir(t, relWT)
 	code, out, errS = runInProc(relWT, "publish", "--dry-run")
 	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
@@ -224,12 +284,19 @@ modules:
 	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, relWT, snapMan)
 
-	// Confirm manual reuses auto cache (calls stays 1!) -> publish succeeds!
+	// Confirm manual reuses auto cache (calls stays 1!), omits confirmation_command, and next points to publish!
 	if code, out, errS := runInProc(relWT, "verify", "--release", "--confirm-manual"); code != 0 || errS != "" {
 		t.Fatalf("confirm-manual failed: %d %s %s", code, out, errS)
+	} else if strings.Contains(out, `"confirmation_command"`) || strings.Contains(out, `"followup_command"`) {
+		t.Fatalf("confirmed verify --release must omit confirmation_command/followup_command: %s", out)
 	}
 	if n := readCounterFile(t, countFile); n != 1 {
 		t.Fatalf("expected confirm-manual to reuse auto cache (calls=1), got %d", n)
+	}
+	if code, out, errS := runInProc(relWT, "next"); code != 0 || errS != "" {
+		t.Fatalf("post-confirm next failed: %d %s %s", code, out, errS)
+	} else if strings.Contains(out, `"manual_confirmation_command"`) || strings.Contains(out, `"followup_command"`) || !strings.Contains(out, `"mdf publish 1.1.0"`) {
+		t.Fatalf("post-confirm next expected publish confirmation and no manual confirm/followup command: %s", out)
 	}
 	if code, out, errS := runInProc(relWT, "publish", "1.1.0"); code != 0 || errS != "" {
 		t.Fatalf("publish 1.1.0 failed: %d %s %s", code, out, errS)

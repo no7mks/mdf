@@ -290,7 +290,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 		followup := ""
 		if plan.Release != nil {
 			items = plan.Release.ManualItems
-			followup = plan.Release.ManualFollowupCommand
+			followup = plan.Release.ManualConfirmationCommand
 		}
 		return releaseManualBlockError("release candidate "+probeRes.HeadOID, items, followup)
 	}
@@ -517,7 +517,7 @@ func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig
 
 	// 3) Reuse candidate-bound manual release confirmation from CheckCache (zero duplicate disk reads).
 	if cc.ReleaseManual != nil && len(cc.ReleaseManual.Items) > 0 && !cc.ReleaseManual.Confirmed {
-		followup := cc.ReleaseManual.FollowupCommand
+		followup := cc.ReleaseManual.ConfirmationCommand
 		if followup == "" {
 			followup = "mdf verify --release --confirm-manual"
 		}

@@ -107,7 +107,7 @@ modules:
 	}
 	if plan2.NextStage != StagePublish || plan2.BlockReason != "release_manual_unconfirmed" ||
 		plan2.Release == nil || plan2.Release.ManualConfirmed ||
-		plan2.Release.ManualFollowupCommand != "mdf verify --release --confirm-manual" ||
+		plan2.Release.ManualConfirmationCommand != "mdf verify --release --confirm-manual" ||
 		plan2.DispatchHint == nil || len(plan2.DispatchHint.Scope) != 1 {
 		t.Fatalf("expected release_manual_unconfirmed with followup command & hint, got %+v", plan2)
 	}

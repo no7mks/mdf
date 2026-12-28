@@ -342,11 +342,11 @@ func evaluateReleaseHeadGates(
 		plan.Release.ManualConfirmed = manualRep.Confirmed
 		plan.Release.ManualDigest = manualRep.ManualDigest
 		if !manualRep.Confirmed {
-			followup := manualRep.FollowupCommand
-			if followup == "" {
-				followup = "mdf verify --release --confirm-manual"
+			confirmCmd := manualRep.ConfirmationCommand
+			if confirmCmd == "" {
+				confirmCmd = "mdf verify --release --confirm-manual"
 			}
-			plan.Release.ManualFollowupCommand = followup
+			plan.Release.ManualConfirmationCommand = confirmCmd
 			plan.NextStage = StagePublish
 			plan.NextAction = "confirm_release_manual"
 			plan.BlockReason = "release_manual_unconfirmed"
