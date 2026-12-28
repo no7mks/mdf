@@ -20,8 +20,10 @@ var _ forge.WorkItemClient = (*Client)(nil)
 var _ forge.AutoCloseFinder = (*Client)(nil)
 
 var (
-	glIssueRefRe  = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+))?#([1-9][0-9]*)`)
-	glAutoCloseRe = regexp.MustCompile(`(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|implement[sd]?)\b\s*:?\s*(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]*)|#([1-9][0-9]*)|https?://([^/\s?#]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/issues/([1-9][0-9]*))`)
+	glIssueRefRe           = regexp.MustCompile(`(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+))?#([1-9][0-9]*)`)
+	glAutoCloseLeadRe      = regexp.MustCompile(`(?i)\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)\b\s*:?\s*(?:issues?\b\s+)?`)
+	glAutoCloseRefPrefixRe = regexp.MustCompile(`^(?i)(?:([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9][0-9]*)|#([1-9][0-9]*)|https?://([^/\s?#]+)/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/(?:issues|work_items)/([1-9][0-9]*))`)
+	glAutoCloseSepPrefixRe = regexp.MustCompile(`(?i)^\s*(?:,\s*(?:(?:and|&)\s+)?|\band\b\s+|&\s*)(?:issues?\b\s+)?`)
 
 	statusToLabel = map[forge.WorkItemStatus]string{
 		forge.StatusDraft:      "Draft",
@@ -688,7 +690,9 @@ func isWordByte(b byte) bool {
 }
 
 // FindAutoCloseKeywords returns deduplicated same-project GitLab auto-closing directives
-// found in text in order of first appearance (supports #IID, group/sub/repo#IID, and full issue URLs).
+// found in text in order of first appearance using GitLab's default closing pattern
+// (supports all verb forms, optional "issue(s)", comma/"and"/"&" lists, #IID, subgroups,
+// and full /-/issues/<IID> or /-/work_items/<IID> URLs).
 func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
 	if text == "" {
 		return nil
@@ -700,42 +704,50 @@ func (c *Client) FindAutoCloseKeywords(text string) []forge.AutoCloseMatch {
 	}
 	seen := make(map[string]struct{})
 	var out []forge.AutoCloseMatch
-	for _, idx := range glAutoCloseRe.FindAllStringSubmatchIndex(text, -1) {
-		if len(idx) < 14 {
-			continue
-		}
-		if idx[1] < len(text) && text[idx[1]] >= '0' && text[idx[1]] <= '9' {
-			continue
-		}
-		var proj, numStr string
-		switch {
-		case idx[2] >= 0 && idx[4] >= 0: // group/sub/repo#IID
-			proj = text[idx[2]:idx[3]]
-			numStr = text[idx[4]:idx[5]]
-		case idx[6] >= 0: // #IID
-			numStr = text[idx[6]:idx[7]]
-		case idx[8] >= 0 && idx[10] >= 0 && idx[12] >= 0: // full issue URL
-			host := text[idx[8]:idx[9]]
-			if !strings.EqualFold(host, wantHost) {
-				continue
+	for _, lead := range glAutoCloseLeadRe.FindAllStringIndex(text, -1) {
+		leadStart := lead[0]
+		pos := lead[1]
+		for pos < len(text) {
+			idx := glAutoCloseRefPrefixRe.FindStringSubmatchIndex(text[pos:])
+			if len(idx) < 14 {
+				break
 			}
-			proj = text[idx[10]:idx[11]]
-			numStr = text[idx[12]:idx[13]]
-		default:
-			continue
+			refEnd := pos + idx[1]
+			if refEnd < len(text) && text[refEnd] >= '0' && text[refEnd] <= '9' {
+				break
+			}
+			var host, proj, numStr string
+			switch {
+			case idx[2] >= 0 && idx[4] >= 0: // group/sub/repo#IID
+				proj = text[pos+idx[2] : pos+idx[3]]
+				numStr = text[pos+idx[4] : pos+idx[5]]
+			case idx[6] >= 0: // #IID
+				numStr = text[pos+idx[6] : pos+idx[7]]
+			case idx[8] >= 0 && idx[10] >= 0 && idx[12] >= 0: // full issues / work_items URL
+				host = text[pos+idx[8] : pos+idx[9]]
+				proj = text[pos+idx[10] : pos+idx[11]]
+				numStr = text[pos+idx[12] : pos+idx[13]]
+			default:
+				break
+			}
+			sameTarget := (host == "" || strings.EqualFold(host, wantHost)) &&
+				(proj == "" || slug == "/" || strings.EqualFold(proj, slug))
+			if sameTarget && numStr != "" {
+				ref := "#" + numStr
+				if _, dup := seen[ref]; !dup {
+					seen[ref] = struct{}{}
+					out = append(out, forge.AutoCloseMatch{
+						Ref:   ref,
+						Match: strings.TrimSpace(text[leadStart:refEnd]),
+					})
+				}
+			}
+			sep := glAutoCloseSepPrefixRe.FindStringIndex(text[refEnd:])
+			if len(sep) < 2 {
+				break
+			}
+			pos = refEnd + sep[1]
 		}
-		if proj != "" && slug != "/" && !strings.EqualFold(proj, slug) {
-			continue
-		}
-		ref := "#" + numStr
-		if _, dup := seen[ref]; dup {
-			continue
-		}
-		seen[ref] = struct{}{}
-		out = append(out, forge.AutoCloseMatch{
-			Ref:   ref,
-			Match: strings.TrimSpace(text[idx[0]:idx[1]]),
-		})
 	}
 	return out
 }

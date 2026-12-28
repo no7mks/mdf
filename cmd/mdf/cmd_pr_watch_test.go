@@ -2027,35 +2027,61 @@ func TestCLIPRWatchGitLabPipelines(t *testing.T) {
 
 func TestParsePRWatchHandledReview_182(t *testing.T) {
 	t.Parallel()
-	cfg, err := parsePRWatchArgs([]string{"watch", "--pr", "42", "--handled-review", "99", "--handled-review=120"})
-	if err != nil {
-		t.Fatalf("valid --handled-review failed: %v", err)
-	}
-	if !reflect.DeepEqual(cfg.handledReviews, []int64{99, 120}) {
-		t.Fatalf("handledReviews = %v, want [99 120]", cfg.handledReviews)
-	}
-
 	repo := testutil.InitTempGitRepo(t)
+	runGitE2E(t, repo, "remote", "add", "origin", "https://github.com/acme/demo.git")
 	before := testutil.SnapshotDir(t, repo)
+
+	okJSON := func(v any) forge.ExecResult {
+		b, _ := json.Marshal(v)
+		return forge.ExecResult{ExitCode: 0, Stdout: b}
+	}
+	allowForge := false
 	reg := NewRegistry()
 	reg.Register(newPRCommand(prWatchDeps{
-		Runner: cliFakeExecRunner{fn: func(string, url.Values) (forge.ExecResult, error) {
-			t.Fatal("invalid --handled-review must not invoke forge")
-			return forge.ExecResult{}, nil
+		Runner: cliFakeExecRunner{fn: func(path string, _ url.Values) (forge.ExecResult, error) {
+			if !allowForge {
+				t.Fatal("invalid --handled-review/--partial must not invoke forge")
+			}
+			switch path {
+			case "/repos/acme/demo/pulls/42":
+				return okJSON(map[string]any{
+					"number": 42, "state": "open", "merged": false, "mergeable": true, "mergeable_state": "clean",
+					"created_at": testPRTime,
+					"head":       map[string]any{"sha": testHeadSHA1, "ref": "feat/x"},
+					"base":       map[string]any{"sha": testBaseSHA, "ref": "v4"},
+				}), nil
+			case "/repos/acme/demo/commits/" + testHeadSHA1 + "/check-runs":
+				return okJSON(map[string]any{"total_count": 0, "check_runs": []any{}}), nil
+			case "/repos/acme/demo/actions/runs":
+				return okJSON(map[string]any{"total_count": 0, "workflow_runs": []any{}}), nil
+			default:
+				return okJSON([]any{}), nil
+			}
 		}},
 		Git:   gitprobe.ExecGitRunner{},
 		Clock: &cliFakeClock{now: time.Now()},
 	}))
 
+	// Negative calls first with zero forge calls and zero repo mutations.
 	for _, bad := range [][]string{
 		{"pr", "watch", "--pr", "42", "--handled-review"},
 		{"pr", "watch", "--pr", "42", "--handled-review", "0"},
 		{"pr", "watch", "--pr", "42", "--handled-review", "-1"},
 		{"pr", "watch", "--pr", "42", "--handled-review", "abc"},
+		{"pr", "watch", "--pr", "42", "--partial=true"},
 	} {
 		var stdout, stderr bytes.Buffer
 		code := executeWithRegistryAt(reg, repo, bad, &stdout, &stderr)
 		testutil.AssertExitErrCode(t, code, stdout.String(), stderr.String(), 2, errcode.ErrInvalidUsage)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// Paired valid CLI recovery in the same repo scene.
+	allowForge = true
+	var stdout, stderr bytes.Buffer
+	code := executeWithRegistryAt(reg, repo, []string{"pr", "watch", "--pr", "42", "--handled-review", "99", "--handled-review=120", "--partial"}, &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), `"status": "checks_passed"`) || !strings.Contains(stdout.String(), `"confirmation_command": "mdf merge --pr 42 --into v4 --partial"`) {
+		t.Fatalf("paired valid recovery failed: code=%d out=%s err=%s", code, stdout.String(), stderr.String())
 	}
 	testutil.AssertRepoUnchanged(t, repo, before)
 }
@@ -2094,17 +2120,19 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 		for _, bad := range []string{"--yolo", "--sudo", "--owner-confirmed"} {
 			for _, a := range args {
 				if a == bad {
-					t.Errorf("followup_args contains forbidden flag %q: %v", bad, args)
+					t.Errorf("args contains forbidden flag %q: %v", bad, args)
 				}
 			}
 			if strings.Contains(cmd, bad) {
-				t.Errorf("followup_command contains forbidden flag %q: %q", bad, cmd)
+				t.Errorf("command contains forbidden flag %q: %q", bad, cmd)
 			}
 		}
 	}
 
-	// 1) Special char comment cursor + active review 99 -> comments_updated MUST NOT pre-add --handled-review 99.
+	// 1) Unset --head initially + special char comment + active review 99 + --partial ->
+	//    comments_updated pins observed head, preserves --partial, does NOT pre-add --handled-review 99.
 	curHead := testHeadSHA1
+	curBase := "stable"
 	reviews := []any{map[string]any{"id": 99, "user": map[string]any{"login": "alice"}, "state": "CHANGES_REQUESTED", "body": "fix it", "submitted_at": testPRTime}}
 	comments := []any{map[string]any{"id": 1, "user": map[string]any{"login": "alice"}, "body": "note with 'quote' $var", "created_at": testPRTime, "updated_at": testPRTime}}
 	runner := cliFakeExecRunner{fn: func(path string, _ url.Values) (forge.ExecResult, error) {
@@ -2114,7 +2142,7 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 				"number": 42, "state": "open", "merged": false, "mergeable": true, "mergeable_state": "clean",
 				"created_at": testPRTime,
 				"head":       map[string]any{"sha": curHead, "ref": "feat/followup"},
-				"base":       map[string]any{"sha": testBaseSHA, "ref": "v4"},
+				"base":       map[string]any{"sha": testBaseSHA, "ref": curBase},
 			}), nil
 		case "/repos/acme/demo/commits/" + curHead + "/check-runs":
 			return okJSON(map[string]any{"total_count": 1, "check_runs": []any{
@@ -2148,7 +2176,7 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 	}}
 
 	code, res1, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()},
-		"pr", "watch", "--repo", "acme/demo", "--pr", "42", "--head", testHeadSHA1,
+		"pr", "watch", "--repo", "acme/demo", "--pr", "42", "--partial",
 		"--origin-run", "10", "--timeout", "30s", "--interval", "10s",
 	)
 	if code != 0 || errS != "" || res1.Status != pr.StatusCommentsUpdated || !reflect.DeepEqual(res1.ActiveReviewIDs, []int64{99}) {
@@ -2158,36 +2186,35 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 	if strings.Contains(strings.Join(res1.FollowupArgs, " "), "--handled-review") {
 		t.Fatalf("comments_updated must NOT pre-populate --handled-review: %v", res1.FollowupArgs)
 	}
-	if !strings.Contains(res1.FollowupCommand, "mdf pr watch --pr 42 --repo acme/demo --head "+testHeadSHA1) {
-		t.Fatalf("unexpected step 1 followup_command: %q", res1.FollowupCommand)
+	if !strings.Contains(res1.FollowupCommand, "mdf pr watch --pr 42 --repo acme/demo --head "+testHeadSHA1) || !strings.Contains(res1.FollowupCommand, "--partial") {
+		t.Fatalf("step 1 followup must pin observed head and carry --partial: %q", res1.FollowupCommand)
 	}
 
-	// 2) Execute generated followup_args directly -> lands on changes_requested with --handled-review 99!
+	// 2) Execute generated followup_args directly -> lands on changes_requested with --handled-review 99 and --partial!
 	code, res2, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()}, res1.FollowupArgs...)
 	if code != 0 || errS != "" || res2.Status != pr.StatusChangesRequested || !reflect.DeepEqual(res2.ActiveReviewIDs, []int64{99}) {
 		t.Fatalf("step 2 got code=%d err=%q res=%+v", code, errS, res2)
 	}
 	assertNoEscalation(t, res2.FollowupArgs, res2.FollowupCommand)
-	if !strings.Contains(res2.FollowupCommand, "--handled-review 99") {
-		t.Fatalf("changes_requested followup must include --handled-review 99: %q", res2.FollowupCommand)
+	if !strings.Contains(res2.FollowupCommand, "--handled-review 99") || !strings.Contains(res2.FollowupCommand, "--partial") {
+		t.Fatalf("changes_requested followup must include --handled-review 99 and --partial: %q", res2.FollowupCommand)
 	}
 
-	// 3) Execute generated followup_args directly -> waits until timeout (never checks_passed early) and retains --handled-review 99.
+	// 3) Execute generated followup_args directly -> waits until timeout and retains --handled-review 99 and --partial.
 	code, res3, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()}, res2.FollowupArgs...)
 	if code != 0 || errS != "" || res3.Status != pr.StatusTimeout || !reflect.DeepEqual(res3.ActiveReviewIDs, []int64{99}) {
 		t.Fatalf("step 3 got code=%d err=%q res=%+v", code, errS, res3)
 	}
 	assertNoEscalation(t, res3.FollowupArgs, res3.FollowupCommand)
-	if !strings.Contains(res3.FollowupCommand, "--handled-review 99") {
-		t.Fatalf("timeout followup must retain --handled-review 99: %q", res3.FollowupCommand)
+	if !strings.Contains(res3.FollowupCommand, "--handled-review 99") || !strings.Contains(res3.FollowupCommand, "--partial") {
+		t.Fatalf("timeout followup must retain --handled-review 99 and --partial: %q", res3.FollowupCommand)
 	}
 
-	// 4) Head changed (testHeadSHA1 -> head2) -> updates --head to head2 and drops old --known-run.
+	// 4) Head changed (testHeadSHA1 -> head2) WITH new comment 53 on same snapshot ->
+	//    updates --head to head2, drops old --known-run, AND preserves prior cursor so comment 53 surfaces!
 	curHead = head2
-	code, res4, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()},
-		"pr", "watch", "--repo", "acme/demo", "--pr", "42", "--head", testHeadSHA1,
-		"--known-run", "100:1", "--handled-review", "99", "--timeout", "30s", "--interval", "10s",
-	)
+	comments = append(comments, map[string]any{"id": 53, "user": map[string]any{"login": "bob"}, "body": "new on head2", "created_at": testPRTime, "updated_at": testPRTime})
+	code, res4, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()}, res3.FollowupArgs...)
 	if code != 0 || errS != "" || res4.Status != pr.StatusHeadChanged {
 		t.Fatalf("step 4 got code=%d err=%q res=%+v", code, errS, res4)
 	}
@@ -2196,45 +2223,76 @@ func TestCLIPRWatchFollowupAndHandledReview_182(t *testing.T) {
 		t.Fatalf("head_changed followup must update head and drop known-run: %q", res4.FollowupCommand)
 	}
 
-	// 5) Approval with body "lgtm" -> surfaces comments_updated (with active_review_ids cleared),
-	//    then executing generated followup_args directly -> checks_passed -> merge --pr 42 --repo acme/demo (no --yolo/--sudo).
+	// 5) Approval with body "lgtm" -> surfaces BOTH unsurfaced comment 53 and lgtm comment (not swallowed!),
+	//    then executing generated followup_args directly -> checks_passed puts merge into confirmation_command (NOT followup_command!)
+	//    with --into stable and --partial!
 	reviews = []any{map[string]any{"id": 130, "user": map[string]any{"login": "alice"}, "state": "APPROVED", "body": "lgtm", "submitted_at": testPRTime}}
 	code, res5a, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()}, res4.FollowupArgs...)
 	if code != 0 || errS != "" || res5a.Status != pr.StatusCommentsUpdated || len(res5a.ActiveReviewIDs) != 0 {
 		t.Fatalf("step 5a got code=%d err=%q res=%+v", code, errS, res5a)
+	}
+	saw53 := false
+	for _, c := range res5a.NewComments {
+		if c.ID == 53 {
+			saw53 = true
+		}
+	}
+	if !saw53 {
+		t.Fatalf("comment 53 from head_changed snapshot was swallowed! new_comments=%+v", res5a.NewComments)
 	}
 	assertNoEscalation(t, res5a.FollowupArgs, res5a.FollowupCommand)
 	code, res5, errS := runWatchArgs(runner, &cliFakeClock{now: time.Now()}, res5a.FollowupArgs...)
 	if code != 0 || errS != "" || res5.Status != pr.StatusChecksPassed {
 		t.Fatalf("step 5 got code=%d err=%q res=%+v", code, errS, res5)
 	}
-	assertNoEscalation(t, res5.FollowupArgs, res5.FollowupCommand)
-	if res5.FollowupCommand != "mdf merge --pr 42 --repo acme/demo" {
-		t.Fatalf("checks_passed followup = %q, want merge --pr 42 --repo acme/demo", res5.FollowupCommand)
+	if res5.FollowupCommand != "" || len(res5.FollowupArgs) != 0 {
+		t.Fatalf("checks_passed must NOT place write command in followup: %q", res5.FollowupCommand)
+	}
+	assertNoEscalation(t, res5.ConfirmationArgs, res5.ConfirmationCommand)
+	if res5.ConfirmationCommand != "mdf merge --pr 42 --into stable --repo acme/demo --partial" {
+		t.Fatalf("checks_passed confirmation_command = %q", res5.ConfirmationCommand)
 	}
 
-	// 6) Merged & closed_without_merge & POSIX escaping helper check.
+	// 6) Merged, merged head_changed, local/non-git context guards, closed_without_merge, POSIX escaping.
+	prCtx := prWatchContext{repoSlug: "acme/demo", inGitRepo: true, mergeMode: "pr"}
 	mergedRes := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true}
-	attachPRWatchFollowup(&mergedRes, "acme/demo", pr.WatchOptions{PRNumber: 42})
-	if mergedRes.FollowupCommand != "mdf close-out --pr 42 --repo acme/demo" {
-		t.Fatalf("merged followup = %q", mergedRes.FollowupCommand)
+	attachPRWatchFollowup(&mergedRes, prCtx, pr.WatchOptions{PRNumber: 42, Partial: true})
+	if mergedRes.FollowupCommand != "" || mergedRes.ConfirmationCommand != "mdf close-out --pr 42 --repo acme/demo --partial" {
+		t.Fatalf("merged mismatch: followup=%q confirm=%q", mergedRes.FollowupCommand, mergedRes.ConfirmationCommand)
 	}
 	headMerged := pr.WatchResult{Status: pr.StatusHeadChanged, PRNumber: 42, Merged: true, HeadSHA: head2}
-	attachPRWatchFollowup(&headMerged, "acme/demo", pr.WatchOptions{PRNumber: 42, ExpectedHead: testHeadSHA1})
-	if headMerged.FollowupCommand != "mdf close-out --pr 42 --repo acme/demo" {
-		t.Fatalf("merged head_changed followup = %q", headMerged.FollowupCommand)
+	attachPRWatchFollowup(&headMerged, prCtx, pr.WatchOptions{PRNumber: 42, ExpectedHead: testHeadSHA1})
+	if headMerged.FollowupCommand != "" || headMerged.ConfirmationCommand != "mdf close-out --pr 42 --repo acme/demo" {
+		t.Fatalf("merged head_changed mismatch: followup=%q confirm=%q", headMerged.FollowupCommand, headMerged.ConfirmationCommand)
+	}
+	// merge_mode: local and non-git dir must NOT emit doomed merge/close-out --pr commands.
+	for _, badCtx := range []prWatchContext{
+		{repoSlug: "acme/demo", inGitRepo: true, mergeMode: "local"},
+		{repoSlug: "acme/demo", inGitRepo: false},
+	} {
+		chk := pr.WatchResult{Status: pr.StatusChecksPassed, PRNumber: 42, BaseRef: "stable"}
+		attachPRWatchFollowup(&chk, badCtx, pr.WatchOptions{PRNumber: 42, Partial: true})
+		if chk.FollowupCommand != "" || chk.ConfirmationCommand != "" || chk.TargetNote == "" {
+			t.Fatalf("ctx %+v checks_passed must omit commands and emit TargetNote: %+v", badCtx, chk)
+		}
+		mg := pr.WatchResult{Status: pr.StatusMerged, PRNumber: 42, Merged: true}
+		attachPRWatchFollowup(&mg, badCtx, pr.WatchOptions{PRNumber: 42})
+		if mg.FollowupCommand != "" || mg.ConfirmationCommand != "" || mg.TargetNote == "" {
+			t.Fatalf("ctx %+v merged must omit commands and emit TargetNote: %+v", badCtx, mg)
+		}
 	}
 	closedRes := pr.WatchResult{Status: pr.StatusClosedWithoutMerge, PRNumber: 42}
-	attachPRWatchFollowup(&closedRes, "acme/demo", pr.WatchOptions{PRNumber: 42})
-	if closedRes.FollowupCommand != "" || len(closedRes.FollowupArgs) != 0 {
-		t.Fatalf("closed_without_merge must have empty followup, got %+v", closedRes)
+	attachPRWatchFollowup(&closedRes, prCtx, pr.WatchOptions{PRNumber: 42})
+	if closedRes.FollowupCommand != "" || closedRes.ConfirmationCommand != "" || closedRes.TargetNote != "" {
+		t.Fatalf("closed_without_merge must be completely empty, got %+v", closedRes)
 	}
 	escRes := pr.WatchResult{
 		Status:        pr.StatusCommentsUpdated,
 		PRNumber:      42,
+		HeadSHA:       testHeadSHA1,
 		CommentCursor: []string{"issue:1:t:a'b $c"},
 	}
-	attachPRWatchFollowup(&escRes, "acme/demo repo", pr.WatchOptions{PRNumber: 42})
+	attachPRWatchFollowup(&escRes, prWatchContext{repoSlug: "acme/demo repo", inGitRepo: true, mergeMode: "pr"}, pr.WatchOptions{PRNumber: 42})
 	if !strings.Contains(escRes.FollowupCommand, `'acme/demo repo'`) || !strings.Contains(escRes.FollowupCommand, `'issue:1:t:a'\''b $c'`) {
 		t.Fatalf("POSIX escaping missing in followup_command: %q", escRes.FollowupCommand)
 	}

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -514,14 +515,20 @@ func resolvePartialAutoCloseClient(
 	return wiClient
 }
 
-func isPartialDelivery(commonDir, slug string, cliPartial bool) bool {
-	if cliPartial {
-		return true
+func buildCloseOutArgs(prNumber int, repoSlug string, partial bool, includeRemote bool) []string {
+	args := []string{"close-out"}
+	if includeRemote {
+		if prNumber > 0 {
+			args = append(args, "--pr", strconv.Itoa(prNumber))
+		}
+		if repoSlug != "" {
+			args = append(args, "--repo", repoSlug)
+		}
 	}
-	if b, ok, err := workitem.ReadDeliveryBinding(commonDir, slug); err == nil && ok {
-		return b.Partial
+	if partial {
+		args = append(args, "--partial")
 	}
-	return false
+	return args
 }
 
 func openMatchingPRForPartial(pull *forge.PullRequest, branch, targetRef string) *forge.PullRequest {
@@ -559,6 +566,9 @@ type preWriteWorkItemInput struct {
 	Client           forge.WorkItemClient
 	PartialClient    forge.WorkItemClient
 	ExistingPR       *forge.PullRequest
+	BindingLoaded    bool
+	HasBinding       bool
+	Binding          workitem.DeliveryBinding
 	CLIPartial       bool
 	CLIRequireTests  []workitem.RegressionSpec
 	CandidateTitle   string
@@ -608,9 +618,19 @@ func recoverUniqueWorkItemRef(gitRunner gitprobe.GitRunner, repoRoot, branch, he
 }
 
 func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (preWriteWorkItemResult, error) {
-	binding, hasBinding, err := workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
-	if err != nil {
-		return preWriteWorkItemResult{}, err
+	var (
+		binding    workitem.DeliveryBinding
+		hasBinding bool
+		err        error
+	)
+	if in.BindingLoaded {
+		binding = in.Binding
+		hasBinding = in.HasBinding
+	} else {
+		binding, hasBinding, err = workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
+		if err != nil {
+			return preWriteWorkItemResult{}, err
+		}
 	}
 	meta, _ := readDeliveryMetaForBranch(in.Repo.CommonDir, in.Probe.Branch)
 

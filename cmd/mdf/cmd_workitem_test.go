@@ -290,6 +290,7 @@ func (m *inMemForgeClient) CreatePR(_ context.Context, in forge.CreatePRInput) (
 func (m *inMemForgeClient) UpdatePR(_ context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.counts["updatePR"]++
 	for i := range m.prs {
 		if m.prs[i].Number == prNumber {
 			if in.Title != nil {
@@ -2524,6 +2525,44 @@ modules:
 	if code != 0 || errS != "" || !strings.Contains(out, `"status": "updated"`) {
 		t.Fatalf("paired recovery pr --partial failed: %d %s %s", code, out, errS)
 	}
+	if mc.counts["updatePR"] != 1 {
+		t.Fatalf("expected UpdatePR count == 1 after recovery, got %d", mc.counts["updatePR"])
+	}
+
+	// --- #182 Finding 6: binding.Partial + stale refs/remotes/origin/v4 -> deliver --yolo MUST NOT fetch before rejecting ---
+	b42, ok42, bErr42 := workitem.ReadDeliveryBinding(filepath.Join(repoDir, ".git"), "feat-42-p1")
+	if bErr42 != nil || !ok42 {
+		t.Fatalf("read binding feat-42-p1: ok=%v err=%v", ok42, bErr42)
+	}
+	b42.Partial = true
+	if err := workitem.WriteDeliveryBinding(filepath.Join(repoDir, ".git"), "feat-42-p1", b42); err != nil {
+		t.Fatal(err)
+	}
+	// Advance bare origin/v4 by an unrelated commit without fetching in wt42.
+	advDir := t.TempDir()
+	runGitDel(t, advDir, "clone", "-b", "v4", bareDir, "adv")
+	advRepo := filepath.Join(advDir, "adv")
+	writeFileDel(t, advRepo, "UNRELATED.txt", "target moved\n")
+	runGitDel(t, advRepo, "add", "UNRELATED.txt")
+	runGitDel(t, advRepo, "commit", "-m", "chore: advance v4")
+	runGitDel(t, advRepo, "push", "origin", "v4")
+
+	mc.prs[0].Body = "Closes #42"
+	snapStale := testutil.SnapshotDir(t, baseDir)
+	execSpy.reset()
+	updBefore := mc.counts["updatePR"]
+	code, out, errS = runInProcCLI(reg, wt42, "deliver", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snapStale)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["updatePR"] != updBefore {
+		t.Fatalf("binding.Partial deliver with stale tracking ref wrote externally: fetches=%d pushes=%d updatePR=%d (before %d)", execSpy.fetches, execSpy.pushes, mc.counts["updatePR"], updBefore)
+	}
+	// Paired recovery: fix PR #10 body -> deliver --yolo succeeds with followup pr watch --partial.
+	mc.prs[0].Body = "Ref #42"
+	code, out, errS = runInProcCLI(reg, wt42, "deliver", "--yolo", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "submitted"`) || !strings.Contains(out, `"--partial"`) {
+		t.Fatalf("paired recovery deliver --yolo partial failed: %d %s %s", code, out, errS)
+	}
 
 	// Unbound branch with commit subject "Closes #42: part 1".
 	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/unbound-partial")
@@ -2550,7 +2589,7 @@ modules:
 		t.Fatalf("unbound recovery failed: %d %s %s", code, out, errS)
 	}
 
-	// --- P1-3: Feishu work item client paired with GitHub / GitLab origin ---
+	// --- P1-3: Feishu work item config + GitHub / GitLab subgroup origin through real resolveDeliveryClients & partial path ---
 	for _, tc := range []struct {
 		name      string
 		originURL string
@@ -2558,27 +2597,32 @@ modules:
 		safeBody  string
 	}{
 		{"feishu_plus_github", "https://github.com/acme/demo.git", "Ref PRP-1A2B\nCloses #42", "Ref PRP-1A2B\nRef #42"},
-		{"feishu_plus_gitlab_subgroup", "https://gitlab.example.com/org/sub/repo.git", "Ref PRP-1A2B\nImplements org/sub/repo#7", "Ref PRP-1A2B\nRef #7"},
-		{"feishu_plus_gitlab_url", "https://gitlab.example.com/org/sub/repo.git", "Fixes https://gitlab.example.com/org/sub/repo/-/issues/7", "Ref https://gitlab.example.com/org/sub/repo/-/issues/7"},
+		{"feishu_plus_gitlab_subgroup", "https://gitlab.example.com/org/sub/repo.git", "Ref PRP-1A2B\nImplemented #7", "Ref PRP-1A2B\nRef #7"},
+		{"feishu_plus_gitlab_multiref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5, #7", "Closes other/repo#5, other/repo#7"},
+		{"feishu_plus_gitlab_url", "https://gitlab.example.com/org/sub/repo.git", "Fixes https://gitlab.example.com/org/sub/repo/-/work_items/7", "Ref https://gitlab.example.com/org/sub/repo/-/work_items/7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fRepo := testutil.InitTempGitRepo(t)
+			writeFileDel(t, fRepo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nfeishu_space_uri: https://acme.feishu.cn/wiki/space\n")
+			runGitDel(t, fRepo, "add", ".mdf/config.yaml")
+			runGitDel(t, fRepo, "commit", "-m", "chore: feishu config")
 			runGitDel(t, fRepo, "remote", "add", "origin", tc.originURL)
-			fRef, fProv, _, err := readOriginForgeRepo(gitprobe.ExecGitRunner{}, fRepo)
-			if err != nil || fProv == "" {
-				t.Fatalf("readOriginForgeRepo(%s) = (%+v, %q, %v)", tc.originURL, fRef, fProv, err)
+			prCli, _, wiCli := resolveDeliveryClients(prWatchDeps{}, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo, "", forge.RepoRef{}, "https://acme.feishu.cn/wiki/space")
+			if wiCli == nil || wiCli.HasAutoCloseKeyword("Closes #42", "#42") {
+				t.Fatalf("expected Feishu wiClient to ignore git auto-close keywords, got %T", wiCli)
 			}
-			// Simulate Feishu wiClient (whose HasAutoCloseKeyword always returns false) + real Git Forge prClient.
-			gitClient := newForgeClient(fProv, fRef, forge.OSExecRunner{}, fRepo)
-			partialCli := resolvePartialAutoCloseClient(gitClient, nil, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
-			err = workitem.ValidatePartialTitleBody(partialCli, "PRP-1A2B", "feat: part 1", tc.badBody)
+			partialCli := resolvePartialAutoCloseClient(prCli, wiCli, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
+			err := workitem.ValidatePartialTitleBody(partialCli, "PRP-1A2B", "feat: part 1", tc.badBody)
 			testutil.AssertErrCode(t, err, workitem.ErrWorkItemBlocked)
 			if err := workitem.ValidatePartialTitleBody(partialCli, "PRP-1A2B", "feat: part 1", tc.safeBody); err != nil {
 				t.Fatalf("safe body %q rejected: %v", tc.safeBody, err)
 			}
-			// Also cover merge_mode: local where prClient is nil -> resolves from origin URL.
-			localCli := resolvePartialAutoCloseClient(nil, nil, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
+			// Local merge_mode (prClient == nil): message rejected then safe message recovers cleanly.
+			localCli := resolvePartialAutoCloseClient(nil, wiCli, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
 			testutil.AssertErrCode(t, workitem.ValidatePartialMessage(localCli, "PRP-1A2B", tc.badBody), workitem.ErrWorkItemBlocked)
+			if err := workitem.ValidatePartialMessage(localCli, "PRP-1A2B", tc.safeBody); err != nil {
+				t.Fatalf("safe local message %q rejected: %v", tc.safeBody, err)
+			}
 		})
 	}
 
@@ -2587,6 +2631,7 @@ modules:
 	mc.prs[0].Merged = true
 	mc.prs[0].Body = "Closes #42"
 	runGitDel(t, repoDir, "fetch", "origin")
+	runGitDel(t, repoDir, "merge", "--no-ff", "origin/v4", "-m", "chore: sync v4")
 	runGitDel(t, repoDir, "merge", "--no-ff", h42, "-m", "Merge feat/42-p1")
 	runGitDel(t, repoDir, "push", "origin", "v4")
 	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")

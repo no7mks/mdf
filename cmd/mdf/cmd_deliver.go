@@ -20,6 +20,7 @@ import (
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/workitem"
 )
 
 func init() {
@@ -137,17 +138,19 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 }
 
 type deliverOutput struct {
-	Status          string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
-	StepsExecuted   []string          `json:"steps_executed,omitempty"`
-	SkippedStage    route.Stage       `json:"skipped_stage,omitempty"`
-	Skip            *route.SkipRecord `json:"skip,omitempty"`
-	Verify          *verify.Report    `json:"verify,omitempty"`
-	Merge           *pr.MergeResult   `json:"merge,omitempty"`
-	Submit          *pr.SubmitResult  `json:"submit,omitempty"`
-	Landing         *pr.LandingState  `json:"landing,omitempty"`
-	FollowupArgs    []string          `json:"followup_args,omitempty"`
-	FollowupCommand string            `json:"followup_command,omitempty"`
-	Route           route.Plan        `json:"route"`
+	Status              string            `json:"status"` // "advanced", "awaiting_agent", "awaiting_commit", "awaiting_confirmation", "stopped_until", "skipped", "merged", "already_merged", "submitted"
+	StepsExecuted       []string          `json:"steps_executed,omitempty"`
+	SkippedStage        route.Stage       `json:"skipped_stage,omitempty"`
+	Skip                *route.SkipRecord `json:"skip,omitempty"`
+	Verify              *verify.Report    `json:"verify,omitempty"`
+	Merge               *pr.MergeResult   `json:"merge,omitempty"`
+	Submit              *pr.SubmitResult  `json:"submit,omitempty"`
+	Landing             *pr.LandingState  `json:"landing,omitempty"`
+	FollowupArgs        []string          `json:"followup_args,omitempty"`
+	FollowupCommand     string            `json:"followup_command,omitempty"`
+	ConfirmationArgs    []string          `json:"confirmation_args,omitempty"`
+	ConfirmationCommand string            `json:"confirmation_command,omitempty"`
+	Route               route.Plan        `json:"route"`
 }
 
 func runDeliver(ctx *Context, args []string, forceOnce bool, deps prWatchDeps) error {
@@ -214,6 +217,9 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		freshExternalDigests = make(map[string]string)
 		checkedLandHead      string
 		freshLandCheckedFor  string
+		cachedOpenPRHead     string
+		cachedOpenPRResolved bool
+		cachedOpenPR         *forge.PullRequest
 		cachedClient         forge.PRClient
 		cachedClientErr      error
 		clientResolved       bool
@@ -231,7 +237,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		return resolveWorkItemClientForDelivery(c, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	}
 
-	evalRoute := func(curEff config.EffectiveConfig, mode route.EvalMode, probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
+	evalRoute := func(curEff config.EffectiveConfig, mode route.EvalMode, probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, binding workitem.DeliveryBinding, remoteLanding *pr.LandingState) (route.Plan, error) {
 		loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
 		return route.Evaluate(bg, route.Input{
 			Mode:                 mode,
@@ -242,7 +248,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			DeliverySlug:         slug,
 			Until:                parsed.until,
 			RemoteLanding:        remoteLanding,
-			RequiredTests:        resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
+			RequiredTests:        workitem.RequiredTestsMap(binding.RegressionSpecs),
 			RequireFreshExternal: true,
 			FreshExternalDigests: freshExternalDigests,
 			GitRunner:            gitRunner,
@@ -250,22 +256,26 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		})
 	}
 
-	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, config.EffectiveConfig, config.EffectiveConfig, error) {
+	evalOnce := func(remoteLanding *pr.LandingState) (gitprobe.ProbeResult, scope.Projection, route.Plan, string, config.EffectiveConfig, config.EffectiveConfig, workitem.DeliveryBinding, bool, error) {
 		probeRes, proj, loader, pErr := probeAndProjectForConfig(repo, eff, parsed.against != "", gitRunner)
 		if pErr != nil {
-			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, pErr
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, pErr
 		}
 		if proj.BranchKind != scope.BranchDelivery {
-			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, proj.BranchKind, probeRes.Branch))
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, proj.BranchKind, probeRes.Branch))
 		}
 		headEff, hErr := resolveHeadEffectiveConfig(eff, probeRes, loader, targetOverride)
 		if hErr != nil {
 			headEff = eff
 		}
 		slug := deriveDeliverySlug(probeRes.Branch)
-		plan, rErr := evalRoute(eff, route.ModeAdvance, probeRes, proj, slug, remoteLanding)
+		binding, hasBinding, bErr := workitem.ReadDeliveryBinding(repo.CommonDir, slug)
+		if bErr != nil {
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, bErr
+		}
+		plan, rErr := evalRoute(eff, route.ModeAdvance, probeRes, proj, slug, binding, remoteLanding)
 		if rErr != nil {
-			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, rErr
+			return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, rErr
 		}
 		activeEff := eff
 		if plan.Candidate == "head" && remoteLanding == nil {
@@ -273,34 +283,37 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			if headEff.TargetRef != eff.TargetRef || preferRemoteTrackingTarget(headEff, parsed.against != "") != preferRemoteTrackingTarget(eff, parsed.against != "") {
 				hProbe, hProj, _, hpErr := probeAndProjectForConfig(repo, headEff, parsed.against != "", gitRunner)
 				if hpErr != nil {
-					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, hpErr
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, hpErr
 				}
 				if hProj.BranchKind != scope.BranchDelivery {
-					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, hProj.BranchKind, hProbe.Branch))
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, errcode.New(errcode.ErrWorktreeProtected, fmt.Sprintf("cannot run mdf %s on %s branch %q", cmdName, hProj.BranchKind, hProbe.Branch))
 				}
-				hPlan, hrErr := evalRoute(headEff, route.ModeGateH, hProbe, hProj, slug, nil)
+				hPlan, hrErr := evalRoute(headEff, route.ModeGateH, hProbe, hProj, slug, binding, nil)
 				if hrErr != nil {
-					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, hrErr
+					return gitprobe.ProbeResult{}, scope.Projection{}, route.Plan{}, "", config.EffectiveConfig{}, config.EffectiveConfig{}, workitem.DeliveryBinding{}, false, hrErr
 				}
 				hPlan.Mode = route.ModeAdvance
 				probeRes, proj, plan = hProbe, hProj, hPlan
 			}
 		}
-		return probeRes, proj, plan, slug, activeEff, headEff, nil
+		return probeRes, proj, plan, slug, activeEff, headEff, binding, hasBinding, nil
 	}
 
 	lastMergeMode := eff.Repo.MergeMode
-	lastSlug := ""
+	lastBindingPartial := false
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
 		out.Status = status
 		out.StepsExecuted = stepsExecuted
 		out.Verify = lastVerify
 		out.Route = plan
-		bindingPartial := isPartialDelivery(repo.CommonDir, lastSlug, false)
-		fArgs := buildDeliverFollowupArgs(cmdName, parsed, status, plan, out, bindingPartial, lastMergeMode)
+		fArgs, cArgs := buildDeliverNextActions(cmdName, parsed, status, plan, out, lastBindingPartial, lastMergeMode)
 		if len(fArgs) > 0 {
 			out.FollowupArgs = fArgs
 			out.FollowupCommand = dist.FormatFollowupCommand(fArgs)
+		}
+		if len(cArgs) > 0 {
+			out.ConfirmationArgs = cArgs
+			out.ConfirmationCommand = dist.FormatFollowupCommand(cArgs)
 		}
 		env := dispatch.Envelope{
 			SchemaVersion: dispatch.SchemaVersion,
@@ -318,12 +331,12 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 
 	// Bounded deterministic advancement loop (at most 8 transitions in a single CLI invocation).
 	for iter := 0; iter < 8; iter++ {
-		probeRes, proj, plan, slug, activeEff, headEff, err := evalOnce(nil)
+		probeRes, proj, plan, slug, activeEff, headEff, binding, hasBinding, err := evalOnce(nil)
 		if err != nil {
 			return err
 		}
 		lastMergeMode = activeEff.Repo.MergeMode
-		lastSlug = slug
+		lastBindingPartial = binding.Partial
 
 		// B2: When W passed all 3 domains and H is missing relevant uncommitted changes,
 		// pause cleanly at awaiting_commit without running verify(CandidateHead) or writing StallTracker.
@@ -340,7 +353,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				deferFetch = restoreBinding.ShouldDeferFetch(repo, probeRes, getWorkItemClient())
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-			land, freshTip, didFresh, lErr := detectDeliverLanding(bg, deliverLandingInput{
+			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:              repo.Root,
 				MergeMode:            headEff.Repo.MergeMode,
 				Remote:               "origin",
@@ -355,16 +368,22 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				GetPRClient:          getPRClient,
 				StrictRemote:         false,
 				DeferTipAdvanceFetch: deferFetch,
+				BindingPartial:       binding.Partial,
 			})
 			if lErr != nil {
 				return lErr
+			}
+			if openPRResolved {
+				cachedOpenPRHead = probeRes.HeadOID
+				cachedOpenPRResolved = true
+				cachedOpenPR = openPR
 			}
 			if didFresh {
 				freshLandCheckedFor = probeRes.HeadOID
 			}
 			if land != nil && land.Merged {
 				confirmedLanding = land
-				mergedPlan, mErr := evalRoute(headEff, route.ModeAdvance, probeRes, proj, slug, confirmedLanding)
+				mergedPlan, mErr := evalRoute(headEff, route.ModeAdvance, probeRes, proj, slug, binding, confirmedLanding)
 				if mErr != nil {
 					return mErr
 				}
@@ -376,10 +395,12 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 					return cbErr
 				}
 				if changed {
-					probeRes, proj, plan, slug, activeEff, headEff, err = evalOnce(nil)
+					probeRes, proj, plan, slug, activeEff, headEff, binding, hasBinding, err = evalOnce(nil)
 					if err != nil {
 						return err
 					}
+					lastMergeMode = activeEff.Repo.MergeMode
+					lastBindingPartial = binding.Partial
 					isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
 				}
 			}
@@ -396,10 +417,12 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			initialWarnings = mergeUniqueWarnings(initialWarnings, rWarnings)
 			if restored {
-				probeRes, proj, plan, slug, activeEff, headEff, err = evalOnce(nil)
+				probeRes, proj, plan, slug, activeEff, headEff, binding, hasBinding, err = evalOnce(nil)
 				if err != nil {
 					return err
 				}
+				lastMergeMode = activeEff.Repo.MergeMode
+				lastBindingPartial = binding.Partial
 				isAwaitingCommit = plan.Candidate == "head" && (plan.NextAction == "commit_verified_changes" || len(plan.RelevantWHDiverged) > 0)
 			}
 		}
@@ -435,7 +458,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				}
 				pendingSudo = ""
 				stepsExecuted = append(stepsExecuted, fmt.Sprintf("skip:%s", skippedStage))
-				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -488,7 +511,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			stepsExecuted = append(stepsExecuted, "consolidate")
 			if parsed.once {
-				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -528,7 +551,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			stepsExecuted = append(stepsExecuted, "publish")
 			if parsed.once {
-				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -536,7 +559,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 
 		case route.StageVerify:
-			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
+			reqTests := workitem.RequiredTestsMap(binding.RegressionSpecs)
 			if plan.Verify.Status == route.GateBlocked && plan.Verify.Reason == "required_tests_unmet" {
 				return requiredTestsBlockedError(plan.Verify.Reason, plan.Verify.UnmetRequiredTests, reqTests)
 			}
@@ -590,7 +613,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			externalPrecheckOnly := plan.Verify.Reason == "external_state"
 			if parsed.once && !externalPrecheckOnly {
-				_, _, nextPlan, _, _, _, rErr := evalOnce(nil)
+				_, _, nextPlan, _, _, _, _, _, rErr := evalOnce(nil)
 				if rErr != nil {
 					return rErr
 				}
@@ -626,7 +649,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			wiClient := getWorkItemClient()
 			var partialClient forge.WorkItemClient
-			if isPartialDelivery(repo.CommonDir, slug, false) {
+			if binding.Partial {
 				partialClient = resolvePartialAutoCloseClient(nil, wiClient, gitRunner, execRunner, repo.Root, workDir)
 			}
 			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -638,6 +661,9 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				GitRunner:     gitRunner,
 				Client:        wiClient,
 				PartialClient: partialClient,
+				BindingLoaded: true,
+				HasBinding:    hasBinding,
+				Binding:       binding,
 			})
 			if wiErr != nil {
 				return wiErr
@@ -676,14 +702,19 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				partialClient forge.WorkItemClient
 				existingPR    *forge.PullRequest
 			)
-			if isPartialDelivery(repo.CommonDir, slug, false) {
+			if binding.Partial {
 				partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
-				if client != nil {
+				if cachedOpenPRResolved && cachedOpenPRHead == probeRes.HeadOID {
+					existingPR = cachedOpenPR
+				} else if client != nil {
 					var rErr error
 					existingPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, activeEff.TargetRef, 0)
 					if rErr != nil {
 						return rErr
 					}
+					cachedOpenPRHead = probeRes.HeadOID
+					cachedOpenPRResolved = true
+					cachedOpenPR = existingPR
 				}
 			}
 			wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
@@ -696,6 +727,9 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Client:        wiClient,
 				PartialClient: partialClient,
 				ExistingPR:    existingPR,
+				BindingLoaded: true,
+				HasBinding:    hasBinding,
+				Binding:       binding,
 			})
 			if wiErr != nil {
 				return wiErr
@@ -704,7 +738,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				return cErr
 			}
 			if freshLandCheckedFor != probeRes.HeadOID {
-				land, freshTip, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				land, freshTip, _, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
 					WorkDir:      repo.Root,
 					MergeMode:    "pr",
 					Remote:       "origin",
@@ -724,7 +758,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				}
 				freshLandCheckedFor = probeRes.HeadOID
 				if land != nil && land.Merged {
-					mergedPlan, mErr := evalRoute(activeEff, route.ModeAdvance, probeRes, proj, slug, land)
+					mergedPlan, mErr := evalRoute(activeEff, route.ModeAdvance, probeRes, proj, slug, binding, land)
 					if mErr != nil {
 						return mErr
 					}
@@ -775,7 +809,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		}
 	}
 
-	_, _, finalPlan, _, _, _, err := evalOnce(nil)
+	_, _, finalPlan, _, _, _, _, _, err := evalOnce(nil)
 	if err != nil {
 		return err
 	}
@@ -783,19 +817,11 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 }
 
 func buildDeliverCloseOutArgs(landing *pr.LandingState, repoSlug string, bindingPartial bool, mergeMode string) []string {
-	args := []string{"close-out"}
-	if mergeMode == "pr" {
-		if landing != nil && landing.Pull != nil && landing.Pull.Number > 0 {
-			args = append(args, "--pr", strconv.Itoa(landing.Pull.Number))
-		}
-		if repoSlug != "" {
-			args = append(args, "--repo", repoSlug)
-		}
+	prNum := 0
+	if landing != nil && landing.Pull != nil {
+		prNum = landing.Pull.Number
 	}
-	if bindingPartial {
-		args = append(args, "--partial")
-	}
-	return args
+	return buildCloseOutArgs(prNum, repoSlug, bindingPartial, mergeMode == "pr")
 }
 
 func buildDeliverResumeArgs(cmdName string, parsed deliverCLIArgs) []string {
@@ -815,7 +841,10 @@ func buildDeliverResumeArgs(cmdName string, parsed deliverCLIArgs) []string {
 	return args
 }
 
-func buildDeliverFollowupArgs(
+// buildDeliverNextActions splits safe auto-runnable followup_args from confirmation-required
+// write commands (confirmation_args). Write milestones (pr/merge/publish/close-out/consolidate)
+// are never placed in followup_args regardless of stop status.
+func buildDeliverNextActions(
 	cmdName string,
 	parsed deliverCLIArgs,
 	status string,
@@ -823,7 +852,7 @@ func buildDeliverFollowupArgs(
 	out deliverOutput,
 	bindingPartial bool,
 	mergeMode string,
-) []string {
+) (followupArgs, confirmationArgs []string) {
 	switch status {
 	case "submitted":
 		if out.Submit != nil && out.Submit.Pull.Number > 0 {
@@ -834,13 +863,16 @@ func buildDeliverFollowupArgs(
 			if out.Submit.HeadSHA != "" {
 				args = append(args, "--head", out.Submit.HeadSHA)
 			}
-			return args
+			if bindingPartial {
+				args = append(args, "--partial")
+			}
+			return args, nil
 		}
-		return nil
+		return nil, nil
 	case "merged", "already_merged":
-		return buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
+		return nil, buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
 	case "awaiting_commit":
-		return buildDeliverResumeArgs(cmdName, parsed)
+		return buildDeliverResumeArgs(cmdName, parsed), nil
 	case "awaiting_agent", "stopped_until", "advanced", "skipped", "awaiting_confirmation":
 		unpublishedRelease := plan.Flow == "release" && (plan.Release == nil || plan.Release.PublishedCommit == "")
 		switch plan.NextStage {
@@ -852,7 +884,7 @@ func buildDeliverFollowupArgs(
 			if plan.Candidate == "head" {
 				args = append(args, "--candidate", "head")
 			}
-			return args
+			return args, nil
 		case route.StageFact:
 			args := []string{"fa"}
 			if parsed.against != "" {
@@ -861,13 +893,13 @@ func buildDeliverFollowupArgs(
 			if plan.Candidate == "head" {
 				args = append(args, "--candidate", "head")
 			}
-			return args
+			return args, nil
 		case route.StageImplement:
 			args := []string{"implement"}
 			if parsed.against != "" {
 				args = append(args, "--against", parsed.against)
 			}
-			return args
+			return args, nil
 		case route.StageVerify:
 			args := []string{"verify"}
 			if parsed.against != "" {
@@ -879,10 +911,10 @@ func buildDeliverFollowupArgs(
 			if unpublishedRelease {
 				args = append(args, "--full")
 			}
-			return args
+			return args, nil
 		case route.StageCheck:
 			if plan.BlockReason == "empty_delivery_commits" || plan.NextAction == "commit_verified_changes" {
-				return buildDeliverResumeArgs(cmdName, parsed)
+				return buildDeliverResumeArgs(cmdName, parsed), nil
 			}
 			args := []string{"check"}
 			if unpublishedRelease {
@@ -891,12 +923,12 @@ func buildDeliverFollowupArgs(
 			if parsed.against != "" {
 				args = append(args, "--against", parsed.against)
 			}
-			return args
+			return args, nil
 		case route.StageConsolidate:
 			if plan.Flow == "release" && plan.Release != nil && plan.Release.Version != "" {
-				return []string{"consolidate", "--release", "--version", plan.Release.Version}
+				return nil, []string{"consolidate", "--release", "--version", plan.Release.Version}
 			}
-			return []string{"consolidate"}
+			return nil, []string{"consolidate"}
 		case route.StagePublish:
 			args := []string{"publish"}
 			if plan.Release != nil && plan.Release.Version != "" {
@@ -905,7 +937,7 @@ func buildDeliverFollowupArgs(
 			if mergeMode != "local" && parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
 			}
-			return args
+			return nil, args
 		case route.StagePR:
 			args := []string{"pr"}
 			if parsed.against != "" {
@@ -917,7 +949,7 @@ func buildDeliverFollowupArgs(
 			if parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
 			}
-			return args
+			return nil, args
 		case route.StageMerge:
 			args := []string{"merge"}
 			if parsed.against != "" {
@@ -929,14 +961,14 @@ func buildDeliverFollowupArgs(
 			if mergeMode == "pr" && parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
 			}
-			return args
+			return nil, args
 		case route.StageCloseOut:
-			return buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
+			return nil, buildDeliverCloseOutArgs(out.Landing, parsed.repoSlug, bindingPartial, mergeMode)
 		default:
-			return nil
+			return nil, nil
 		}
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -955,6 +987,7 @@ type deliverLandingInput struct {
 	GetPRClient          func() (forge.PRClient, error)
 	StrictRemote         bool
 	DeferTipAdvanceFetch bool
+	BindingPartial       bool
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -991,7 +1024,7 @@ func isUnpublishedReleaseBranch(repo gitprobe.RepoInfo, branch, targetRef, slug 
 // local tracking refs first, skips network for zero-commit/uncommitted-base branches, and before
 // StagePR only fetches when ResolvePR reports a matching merged PR or ls-remote shows a stale tracking ref
 // (degrading gracefully when offline).
-func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.LandingState, string, bool, error) {
+func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.LandingState, string, bool, *forge.PullRequest, bool, error) {
 	localLanding, lErr := pr.CheckLanding(ctx, pr.CheckLandingOptions{
 		WorkDir:      in.WorkDir,
 		MergeMode:    in.MergeMode,
@@ -1008,12 +1041,12 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 
 	if in.MergeMode == "local" {
 		if lErr != nil {
-			return nil, "", false, lErr
+			return nil, "", false, nil, false, lErr
 		}
 		if localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
-			return &localLanding, localLanding.TargetTipOID, true, nil
+			return &localLanding, localLanding.TargetTipOID, true, nil, false, nil
 		}
-		return nil, "", false, nil
+		return nil, "", false, nil, false, nil
 	}
 
 	var client forge.PRClient
@@ -1047,35 +1080,50 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 	if lErr == nil && localLanding.Merged && !isAmbiguousUncommittedBase(localLanding, in.InitialBase, in.Probe, in.Projection) {
 		land, tip, fErr := runFresh()
 		if fErr != nil {
-			return nil, "", false, fErr
+			return nil, "", false, nil, false, fErr
 		}
-		return land, tip, true, nil
+		return land, tip, true, nil, false, nil
 	}
 
 	if lErr == nil && localLanding.ZeroCommitBranch {
-		return nil, "", false, nil
+		return nil, "", false, nil, false, nil
 	}
 	if !in.StrictRemote && in.Probe.BaseOID == in.Probe.HeadOID && !in.Projection.HeadMatchesWorktree {
-		return nil, "", false, nil
+		return nil, "", false, nil, false, nil
 	}
 
 	if in.StrictRemote {
 		land, tip, fErr := runFresh()
 		if fErr != nil {
-			return nil, "", false, fErr
+			return nil, "", false, nil, false, fErr
 		}
-		return land, tip, true, nil
+		return land, tip, true, nil, false, nil
 	}
 
-	signaled := false
+	var (
+		signaled       bool
+		openPR         *forge.PullRequest
+		openPRResolved bool
+	)
 	if client != nil {
-		if pull, err := client.ResolvePR(ctx, in.Branch, 0); err == nil {
+		pull, err := client.ResolvePR(ctx, in.Branch, 0)
+		if err == nil {
+			openPRResolved = true
 			if pull.SameRepo && pull.BaseRef == in.TargetRef && pull.HeadRef == in.Branch && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
 				signaled = true
+			} else if p := openMatchingPRForPartial(&pull, in.Branch, in.TargetRef); p != nil {
+				openPR = p
 			}
+		} else if code, ok := errcode.CodeOf(err); ok && code == errcode.ErrForgeNotFound {
+			openPRResolved = true
 		}
 	}
-	if !signaled && !in.DeferTipAdvanceFetch {
+	// When binding.Partial is set and an open matching PR exists (or resolve succeeded),
+	// defer tip-advance git fetch until StagePR validates existing PR active text against auto-close keywords.
+	if in.BindingPartial && !signaled && openPR != nil {
+		return nil, "", false, openPR, openPRResolved, nil
+	}
+	if !signaled && !in.DeferTipAdvanceFetch && !in.BindingPartial {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,
 			"git", "--no-optional-locks", "ls-remote", "--heads", in.Remote, "refs/heads/"+in.TargetRef)
 		if lsErr == nil && lsRes.ExitCode == 0 {
@@ -1086,17 +1134,17 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		}
 	}
 	if !signaled {
-		return nil, "", false, nil
+		return nil, "", false, openPR, openPRResolved, nil
 	}
 
 	land, tip, fErr := runFresh()
 	if fErr != nil {
 		if code, ok := errcode.CodeOf(fErr); ok && code == errcode.ErrShallowHistory {
-			return nil, "", false, fErr
+			return nil, "", false, openPR, openPRResolved, fErr
 		}
-		return nil, "", false, nil
+		return nil, "", false, openPR, openPRResolved, nil
 	}
-	return land, tip, true, nil
+	return land, tip, true, openPR, openPRResolved, nil
 }
 
 func summarizeVerifyFailure(rep verify.Report, err error) (int, string, string) {

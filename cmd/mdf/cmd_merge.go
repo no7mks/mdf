@@ -221,7 +221,12 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
+	binding, hasBinding, err := workitem.ReadDeliveryBinding(repo.CommonDir, slug)
+	if err != nil {
+		return err
+	}
+	effPartial := binding.Partial || parsed.partial
+	reqTests := workitem.RequiredTestsMap(workitem.MergeRegressionSpecs(binding.RegressionSpecs, parsed.requireTests))
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -313,7 +318,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			partialClient forge.WorkItemClient
 			existingPR    *forge.PullRequest
 		)
-		if isPartialDelivery(repo.CommonDir, slug, parsed.partial) {
+		if effPartial {
 			partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
 			if eff.Repo.MergeMode == "pr" {
 				existingPR = openMatchingPRForPartial(dryLanding.Pull, probeRes.Branch, eff.TargetRef)
@@ -329,6 +334,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			Client:           wiClient,
 			PartialClient:    partialClient,
 			ExistingPR:       existingPR,
+			BindingLoaded:    true,
+			HasBinding:       hasBinding,
+			Binding:          binding,
 			CLIPartial:       parsed.partial,
 			CLIRequireTests:  parsed.requireTests,
 			CandidateMessage: parsed.message,
@@ -418,7 +426,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		partialClient forge.WorkItemClient
 		existingPR    *forge.PullRequest
 	)
-	if isPartialDelivery(repo.CommonDir, slug, parsed.partial) {
+	if effPartial {
 		partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
 		if eff.Repo.MergeMode == "pr" {
 			var rErr error
@@ -439,6 +447,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		Client:           wiClient,
 		PartialClient:    partialClient,
 		ExistingPR:       existingPR,
+		BindingLoaded:    true,
+		HasBinding:       hasBinding,
+		Binding:          binding,
 		CLIPartial:       parsed.partial,
 		CLIRequireTests:  parsed.requireTests,
 		CandidateMessage: parsed.message,

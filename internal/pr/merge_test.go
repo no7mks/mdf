@@ -1450,7 +1450,9 @@ func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
 	}
 
 	// Submit with new safe body "Ref #42" while existing PR #10 still has "Closes #42":
-	// MUST block before git push and before UpdatePR!
+	// MUST block before git push and before UpdatePR with full repo+bare zero side effects!
+	repoBefore := testutil.SnapshotDir(t, repo)
+	bareBefore := testutil.SnapshotDir(t, bare)
 	_, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
 		WorkDir:            repo,
 		Branch:             "feat/partial-old-pr",
@@ -1465,14 +1467,13 @@ func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
 		Clock:              newFakeClock(),
 	})
 	testutil.AssertErrCode(t, err, errcode.Code("ERR_WORKITEM_BLOCKED"))
+	testutil.AssertRepoUnchanged(t, repo, repoBefore)
+	testutil.AssertRepoUnchanged(t, bare, bareBefore)
 	if updateCalls != 0 {
 		t.Fatalf("expected 0 UpdatePR calls, got %d", updateCalls)
 	}
-	if chk := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/feat/partial-old-pr").Run(); chk == nil {
-		t.Fatalf("expected branch NOT pushed to bare origin when existing PR body closes #42")
-	}
 
-	// Merge with existing PR #10 still closing #42: MUST block before MergePR!
+	// Merge with existing PR #10 still closing #42: MUST block before MergePR with zero side effects!
 	_, err = pr.Merge(context.Background(), pr.MergeOptions{
 		WorkDir:            repo,
 		MergeMode:          "pr",
@@ -1484,11 +1485,13 @@ func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
 		Client:             cli,
 	})
 	testutil.AssertErrCode(t, err, errcode.Code("ERR_WORKITEM_BLOCKED"))
+	testutil.AssertRepoUnchanged(t, repo, repoBefore)
+	testutil.AssertRepoUnchanged(t, bare, bareBefore)
 	if mergeCalls != 0 {
 		t.Fatalf("expected 0 MergePR calls, got %d", mergeCalls)
 	}
 
-	// Paired recovery: existing PR body updated to "Ref #42" -> Submit pushes & updates cleanly.
+	// Paired recovery: existing PR body updated to "Ref #42" -> Submit pushes & updates, Merge succeeds!
 	existing.Body = "Ref #42"
 	res, err := pr.Submit(context.Background(), cli, pr.SubmitOptions{
 		WorkDir:            repo,
@@ -1505,5 +1508,20 @@ func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
 	})
 	if err != nil || !res.Pushed || res.Action != "updated" || updateCalls != 1 {
 		t.Fatalf("paired recovery Submit failed: res=%+v err=%v updateCalls=%d", res, err, updateCalls)
+	}
+	// Land h1 on bare v4 so Merge's post-merge CheckLanding confirms landing.
+	runGitPR(t, repo, "push", "origin", h1+":refs/heads/v4")
+	mRes, err := pr.Merge(context.Background(), pr.MergeOptions{
+		WorkDir:            repo,
+		MergeMode:          "pr",
+		Branch:             "feat/partial-old-pr",
+		TargetRef:          "v4",
+		LocalHeadOID:       h1,
+		PRNumber:           10,
+		ValidateExistingPR: validateExisting,
+		Client:             cli,
+	})
+	if err != nil || !mRes.Merged || mergeCalls != 1 {
+		t.Fatalf("paired recovery Merge failed: mRes=%+v err=%v mergeCalls=%d", mRes, err, mergeCalls)
 	}
 }

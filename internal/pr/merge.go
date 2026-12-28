@@ -59,20 +59,20 @@ type LandingState struct {
 
 // MergeOptions configures local --no-ff merge or remote PR API merge.
 type MergeOptions struct {
-	WorkDir      string
-	MergeMode    string // "pr" | "local"
-	Remote       string // default "origin"
-	Branch       string
-	TargetRef    string
-	LocalHeadOID string
-	InitialBase  string
-	PRNumber     int
-	Method       string // "", "merge", "squash", "rebase" (pr mode only)
+	WorkDir            string
+	MergeMode          string // "pr" | "local"
+	Remote             string // default "origin"
+	Branch             string
+	TargetRef          string
+	LocalHeadOID       string
+	InitialBase        string
+	PRNumber           int
+	Method             string // "", "merge", "squash", "rebase" (pr mode only)
 	Message            string
 	IsShallow          bool
 	ValidateExistingPR func(prNumber int, title, body string) error
 	Client             forge.PRClient
-	Exec         forge.ExecRunner
+	Exec               forge.ExecRunner
 }
 
 // MergeResult reports the outcome of pr.Merge.

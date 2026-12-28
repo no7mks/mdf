@@ -76,6 +76,7 @@ type WatchOptions struct {
 	KnownRuns      []KnownRun
 	SeenComments   []string
 	HandledReviews []int64
+	Partial        bool
 	Timeout        time.Duration
 	InitialDelay   time.Duration
 	AllowSkipped   bool
@@ -88,6 +89,7 @@ type WatchOptions struct {
 type WatchResult struct {
 	Status               WatchStatus       `json:"status"`
 	PRNumber             int               `json:"pr_number"`
+	BaseRef              string            `json:"base_ref,omitempty"`
 	HeadSHA              string            `json:"head_sha"`
 	MergeCommitSHA       string            `json:"merge_commit_sha,omitempty"`
 	Merged               bool              `json:"merged"`
@@ -101,6 +103,9 @@ type WatchResult struct {
 	ActiveReviewIDs      []int64           `json:"active_review_ids,omitempty"`
 	FollowupArgs         []string          `json:"followup_args,omitempty"`
 	FollowupCommand      string            `json:"followup_command,omitempty"`
+	ConfirmationArgs     []string          `json:"confirmation_args,omitempty"`
+	ConfirmationCommand  string            `json:"confirmation_command,omitempty"`
+	TargetNote           string            `json:"target_note,omitempty"`
 	RemainingTimeoutSec  int               `json:"remaining_timeout_sec"`
 }
 
@@ -246,14 +251,24 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		pollDelay = bt.initialDelay
 	}
 
-	newResult := func(status WatchStatus, p forge.PullRequest, checks []forge.CheckItem, comments []forge.Comment, reviews []forge.Review, rem int) WatchResult {
+	preservedCursor := func() []string {
+		if len(opts.SeenComments) == 0 {
+			return nil
+		}
+		cp := make([]string, len(opts.SeenComments))
+		copy(cp, opts.SeenComments)
+		return cp
+	}
+
+	newResult := func(status WatchStatus, p forge.PullRequest, checks []forge.CheckItem, cursor []string, reviews []forge.Review, rem int) WatchResult {
 		return WatchResult{
 			Status:              status,
 			PRNumber:            p.Number,
+			BaseRef:             p.BaseRef,
 			HeadSHA:             p.HeadSHA,
 			Polls:               polls,
 			Checks:              checks,
-			CommentCursor:       commentCursor(comments),
+			CommentCursor:       cursor,
 			KnownRuns:           formatKnownRuns(maxSeenAttempt),
 			ActiveReviewIDs:     activeReviewIDs(reviews),
 			RemainingTimeoutSec: rem,
@@ -278,9 +293,9 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		pull := snap.Pull
 		remSec := bt.remainingSec()
 
-		// Rule #1: locked --head mismatch.
+		// Rule #1: locked --head mismatch (comments not handed off -> preserve SeenComments).
 		if opts.ExpectedHead != "" && pull.HeadSHA != opts.ExpectedHead {
-			res := newResult(StatusHeadChanged, pull, nil, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusHeadChanged, pull, nil, preservedCursor(), snap.Reviews, remSec)
 			res.Merged = pull.Merged
 			return res, nil
 		}
@@ -295,17 +310,17 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		checks := filterCurrentHeadChecks(snap.Checks, pull.HeadSHA)
 		pruneUnobservedKnownRuns(checks, maxSeenAttempt, knownRunIDs)
 
-		// Rule #2: merged.
+		// Rule #2: merged (comments not handed off -> preserve SeenComments).
 		if pull.Merged {
-			res := newResult(StatusMerged, pull, checks, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusMerged, pull, checks, preservedCursor(), snap.Reviews, remSec)
 			res.Merged = true
 			res.MergeCommitSHA = pull.MergeCommitSHA
 			return res, nil
 		}
 
-		// Rule #3: closed without merge.
+		// Rule #3: closed without merge (comments not handed off -> preserve SeenComments).
 		if pull.State == "closed" {
-			return newResult(StatusClosedWithoutMerge, pull, checks, snap.Comments, snap.Reviews, remSec), nil
+			return newResult(StatusClosedWithoutMerge, pull, checks, preservedCursor(), snap.Reviews, remSec), nil
 		}
 
 		// Stale attempt guard (independent counter from transient network errors).
@@ -319,7 +334,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 				return WatchResult{}, sleepErr
 			}
 			if timedOut {
-				return newResult(StatusTimeout, pull, checks, snap.Comments, snap.Reviews, 0), nil
+				return newResult(StatusTimeout, pull, checks, preservedCursor(), snap.Reviews, 0), nil
 			}
 			continue
 		}
@@ -327,10 +342,10 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		staleDelay = bt.initialDelay
 		recordObservedRuns(checks, maxSeenAttempt, knownRunIDs)
 
-		// Rule #4: comments_updated handoff.
+		// Rule #4: comments_updated handoff (advances CommentCursor to current snapshot).
 		newComments := unseenComments(snap.Comments, seenComments)
 		if len(newComments) > 0 {
-			res := newResult(StatusCommentsUpdated, pull, checks, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusCommentsUpdated, pull, checks, commentCursor(snap.Comments), snap.Reviews, remSec)
 			res.AwaitingIGDownstream = snap.AwaitingIGDownstream
 			res.NewComments = newComments
 			return res, nil
@@ -339,7 +354,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 		// Rule #5: completed failed check short-circuit.
 		failures := collectFailures(checks, opts.AllowSkipped)
 		if len(failures) > 0 {
-			res := newResult(StatusCIFailed, pull, checks, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusCIFailed, pull, checks, commentCursor(snap.Comments), snap.Reviews, remSec)
 			res.Failures = failures
 			res.AwaitingIGDownstream = snap.AwaitingIGDownstream
 			return res, nil
@@ -347,14 +362,14 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 
 		// Rule #6: active unhandled CHANGES_REQUESTED review.
 		if hasUnhandledChangesRequested(snap.Reviews, handledReviews) {
-			res := newResult(StatusChangesRequested, pull, checks, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusChangesRequested, pull, checks, commentCursor(snap.Comments), snap.Reviews, remSec)
 			res.AwaitingIGDownstream = snap.AwaitingIGDownstream
 			return res, nil
 		}
 
 		// Rule #7: merge conflict ("unknown" does NOT trigger conflict).
 		if pull.Mergeability == "conflicting" {
-			res := newResult(StatusMergeConflict, pull, checks, snap.Comments, snap.Reviews, remSec)
+			res := newResult(StatusMergeConflict, pull, checks, commentCursor(snap.Comments), snap.Reviews, remSec)
 			res.AwaitingIGDownstream = snap.AwaitingIGDownstream
 			return res, nil
 		}
@@ -367,7 +382,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 				return WatchResult{}, sleepErr
 			}
 			if timedOut {
-				res := newResult(StatusTimeout, pull, checks, snap.Comments, snap.Reviews, 0)
+				res := newResult(StatusTimeout, pull, checks, commentCursor(snap.Comments), snap.Reviews, 0)
 				res.AwaitingIGDownstream = snap.AwaitingIGDownstream
 				return res, nil
 			}
@@ -385,7 +400,7 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 			recheckRem := bt.remainingSec()
 			// H1: verify --head / concurrent advance BEFORE merged/closed/checks_passed.
 			if opts.ExpectedHead != "" && rechecked.HeadSHA != opts.ExpectedHead {
-				res := newResult(StatusHeadChanged, rechecked, checks, snap.Comments, snap.Reviews, recheckRem)
+				res := newResult(StatusHeadChanged, rechecked, checks, commentCursor(snap.Comments), snap.Reviews, recheckRem)
 				res.Merged = rechecked.Merged
 				return res, nil
 			}
@@ -394,17 +409,17 @@ func Watch(ctx context.Context, client forge.PRClient, opts WatchOptions) (Watch
 				continue
 			}
 			if rechecked.Merged {
-				res := newResult(StatusMerged, rechecked, checks, snap.Comments, snap.Reviews, recheckRem)
+				res := newResult(StatusMerged, rechecked, checks, commentCursor(snap.Comments), snap.Reviews, recheckRem)
 				res.Merged = true
 				res.MergeCommitSHA = rechecked.MergeCommitSHA
 				return res, nil
 			}
 			if rechecked.State == "closed" {
-				return newResult(StatusClosedWithoutMerge, rechecked, checks, snap.Comments, snap.Reviews, recheckRem), nil
+				return newResult(StatusClosedWithoutMerge, rechecked, checks, commentCursor(snap.Comments), snap.Reviews, recheckRem), nil
 			}
 		}
 
-		return newResult(StatusChecksPassed, pull, checks, snap.Comments, snap.Reviews, bt.remainingSec()), nil
+		return newResult(StatusChecksPassed, pull, checks, commentCursor(snap.Comments), snap.Reviews, bt.remainingSec()), nil
 	}
 }
 

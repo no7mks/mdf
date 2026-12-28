@@ -25,6 +25,12 @@ type prWatchDeps struct {
 	Client forge.PRClient
 }
 
+type prWatchContext struct {
+	repoSlug  string
+	inGitRepo bool
+	mergeMode string
+}
+
 type prWatchArgs struct {
 	prNumber       int
 	repoSlug       string
@@ -34,6 +40,7 @@ type prWatchArgs struct {
 	knownRuns      []pr.KnownRun
 	seenComments   []string
 	handledReviews []int64
+	partial        bool
 	timeout        time.Duration
 	interval       time.Duration
 	allowSkipped   bool
@@ -186,6 +193,14 @@ func parsePRWatchArgs(args []string) (prWatchArgs, error) {
 				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid --handled-review id %q (must be positive integer)", val))
 			}
 			out.handledReviews = append(out.handledReviews, id)
+		case "--partial":
+			if hasInline {
+				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --partial does not accept a value")
+			}
+			if err := markOnce(name); err != nil {
+				return prWatchArgs{}, err
+			}
+			out.partial = true
 		case "--allow-skipped":
 			if hasInline {
 				return prWatchArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --allow-skipped does not accept a value")
@@ -260,12 +275,16 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 
 	branch := ""
 	repoRoot := ""
+	wctx := prWatchContext{repoSlug: parsed.repoSlug}
 	repoInfo, discoverErr := gitprobe.DiscoverRepo(workDir)
 	if discoverErr == nil {
 		repoRoot = repoInfo.Root
-		if _, err := config.LoadEffective(repoInfo.Root, config.Overrides{}); err != nil {
+		wctx.inGitRepo = true
+		eff, err := config.LoadEffective(repoInfo.Root, config.Overrides{})
+		if err != nil {
 			return err
 		}
+		wctx.mergeMode = eff.Repo.MergeMode
 		if parsed.prNumber == 0 {
 			res, gErr := gitRunner.Run(repoInfo.Root, nil, "--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD")
 			if gErr != nil {
@@ -298,6 +317,7 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 		KnownRuns:      parsed.knownRuns,
 		SeenComments:   parsed.seenComments,
 		HandledReviews: parsed.handledReviews,
+		Partial:        parsed.partial,
 		Timeout:        parsed.timeout,
 		InitialDelay:   parsed.interval,
 		AllowSkipped:   parsed.allowSkipped,
@@ -309,7 +329,7 @@ func runPRWatch(ctx *Context, args []string, deps prWatchDeps) error {
 	if err != nil {
 		return err
 	}
-	attachPRWatchFollowup(&res, parsed.repoSlug, opts)
+	attachPRWatchFollowup(&res, wctx, opts)
 
 	env := dispatch.Envelope{
 		SchemaVersion: dispatch.SchemaVersion,
@@ -341,53 +361,98 @@ func mergeUniqueSortedInt64(groups ...[]int64) []int64 {
 	return out
 }
 
-func attachPRWatchFollowup(res *pr.WatchResult, repoSlug string, opts pr.WatchOptions) {
+func formatTargetNote(action string, res *pr.WatchResult, wctx prWatchContext, partial bool) string {
+	var parts []string
+	parts = append(parts, fmt.Sprintf("PR #%d", res.PRNumber))
+	if res.BaseRef != "" {
+		parts = append(parts, fmt.Sprintf("base %s", res.BaseRef))
+	}
+	if wctx.repoSlug != "" {
+		parts = append(parts, fmt.Sprintf("repo %s", wctx.repoSlug))
+	}
+	if partial {
+		parts = append(parts, "--partial")
+	}
+	where := "a pr-mode repository checkout"
+	if wctx.inGitRepo && wctx.mergeMode == "local" {
+		where = "a pr-mode repository checkout (current repo uses merge_mode: local)"
+	}
+	return fmt.Sprintf("%s requires explicit confirmation and cannot run here (%s); run %s from %s", action, strings.Join(parts, ", "), action, where)
+}
+
+func attachPRWatchFollowup(res *pr.WatchResult, wctx prWatchContext, opts pr.WatchOptions) {
 	if res == nil {
 		return
 	}
 	res.FollowupArgs = nil
 	res.FollowupCommand = ""
+	res.ConfirmationArgs = nil
+	res.ConfirmationCommand = ""
+	res.TargetNote = ""
 
 	if res.PRNumber <= 0 {
 		return
 	}
 	prStr := strconv.Itoa(res.PRNumber)
+	canRunRemoteWrite := wctx.inGitRepo && wctx.mergeMode == "pr"
+	resumeHead := opts.ExpectedHead
+	if resumeHead == "" {
+		resumeHead = res.HeadSHA
+	}
 
-	var args []string
 	switch res.Status {
 	case pr.StatusClosedWithoutMerge:
 		return
 	case pr.StatusChecksPassed:
-		args = []string{"merge", "--pr", prStr}
-		if repoSlug != "" {
-			args = append(args, "--repo", repoSlug)
+		if !canRunRemoteWrite {
+			res.TargetNote = formatTargetNote("merge", res, wctx, opts.Partial)
+			return
 		}
+		args := []string{"merge", "--pr", prStr}
+		if res.BaseRef != "" {
+			args = append(args, "--into", res.BaseRef)
+		}
+		if wctx.repoSlug != "" {
+			args = append(args, "--repo", wctx.repoSlug)
+		}
+		if opts.Partial {
+			args = append(args, "--partial")
+		}
+		res.ConfirmationArgs = args
+		res.ConfirmationCommand = dist.FormatFollowupCommand(args)
 	case pr.StatusMerged:
-		args = []string{"close-out", "--pr", prStr}
-		if repoSlug != "" {
-			args = append(args, "--repo", repoSlug)
+		if !canRunRemoteWrite {
+			res.TargetNote = formatTargetNote("close-out", res, wctx, opts.Partial)
+			return
 		}
+		args := buildCloseOutArgs(res.PRNumber, wctx.repoSlug, opts.Partial, true)
+		res.ConfirmationArgs = args
+		res.ConfirmationCommand = dist.FormatFollowupCommand(args)
 	case pr.StatusHeadChanged:
 		if res.Merged {
-			args = []string{"close-out", "--pr", prStr}
-			if repoSlug != "" {
-				args = append(args, "--repo", repoSlug)
+			if !canRunRemoteWrite {
+				res.TargetNote = formatTargetNote("close-out", res, wctx, opts.Partial)
+				return
 			}
-			break
+			args := buildCloseOutArgs(res.PRNumber, wctx.repoSlug, opts.Partial, true)
+			res.ConfirmationArgs = args
+			res.ConfirmationCommand = dist.FormatFollowupCommand(args)
+			return
 		}
-		args = buildPRWatchResumeArgs(prStr, repoSlug, res.HeadSHA, nil, res.CommentCursor, opts.HandledReviews, opts)
+		args := buildPRWatchResumeArgs(prStr, wctx.repoSlug, res.HeadSHA, nil, res.CommentCursor, opts.HandledReviews, opts)
+		res.FollowupArgs = args
+		res.FollowupCommand = dist.FormatFollowupCommand(args)
 	case pr.StatusChangesRequested:
 		mergedHandled := mergeUniqueSortedInt64(opts.HandledReviews, res.ActiveReviewIDs)
-		args = buildPRWatchResumeArgs(prStr, repoSlug, opts.ExpectedHead, res.KnownRuns, res.CommentCursor, mergedHandled, opts)
+		args := buildPRWatchResumeArgs(prStr, wctx.repoSlug, resumeHead, res.KnownRuns, res.CommentCursor, mergedHandled, opts)
+		res.FollowupArgs = args
+		res.FollowupCommand = dist.FormatFollowupCommand(args)
 	case pr.StatusCommentsUpdated, pr.StatusTimeout, pr.StatusCIFailed, pr.StatusMergeConflict:
 		// Do NOT pre-populate ActiveReviewIDs on non-changes_requested pauses so unhandled reviews are never swallowed.
-		args = buildPRWatchResumeArgs(prStr, repoSlug, opts.ExpectedHead, res.KnownRuns, res.CommentCursor, opts.HandledReviews, opts)
-	default:
-		return
+		args := buildPRWatchResumeArgs(prStr, wctx.repoSlug, resumeHead, res.KnownRuns, res.CommentCursor, opts.HandledReviews, opts)
+		res.FollowupArgs = args
+		res.FollowupCommand = dist.FormatFollowupCommand(args)
 	}
-
-	res.FollowupArgs = args
-	res.FollowupCommand = dist.FormatFollowupCommand(args)
 }
 
 func buildPRWatchResumeArgs(
@@ -423,6 +488,9 @@ func buildPRWatchResumeArgs(
 	}
 	for _, id := range mergeUniqueSortedInt64(handledReviews) {
 		args = append(args, "--handled-review", strconv.FormatInt(id, 10))
+	}
+	if opts.Partial {
+		args = append(args, "--partial")
 	}
 	if opts.Timeout > 0 {
 		args = append(args, "--timeout", opts.Timeout.String())

@@ -291,7 +291,12 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
+	binding, hasBinding, err := workitem.ReadDeliveryBinding(repo.CommonDir, slug)
+	if err != nil {
+		return err
+	}
+	effPartial := binding.Partial || parsed.partial
+	reqTests := workitem.RequiredTestsMap(workitem.MergeRegressionSpecs(binding.RegressionSpecs, parsed.requireTests))
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -396,7 +401,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			partialClient forge.WorkItemClient
 			existingPR    *forge.PullRequest
 		)
-		if isPartialDelivery(repo.CommonDir, slug, parsed.partial) {
+		if effPartial {
 			partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
 			existingPR = openMatchingPRForPartial(dryLanding.Pull, probeRes.Branch, eff.TargetRef)
 		}
@@ -410,6 +415,9 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Client:           wiClient,
 			PartialClient:    partialClient,
 			ExistingPR:       existingPR,
+			BindingLoaded:    true,
+			HasBinding:       hasBinding,
+			Binding:          binding,
 			CLIPartial:       parsed.partial,
 			CLIRequireTests:  parsed.requireTests,
 			CandidateTitle:   parsed.title,
@@ -499,7 +507,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		partialClient forge.WorkItemClient
 		existingPR    *forge.PullRequest
 	)
-	if isPartialDelivery(repo.CommonDir, slug, parsed.partial) {
+	if effPartial {
 		partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
 		var rErr error
 		existingPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, eff.TargetRef, 0)
@@ -518,6 +526,9 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Client:           wiClient,
 		PartialClient:    partialClient,
 		ExistingPR:       existingPR,
+		BindingLoaded:    true,
+		HasBinding:       hasBinding,
+		Binding:          binding,
 		CLIPartial:       parsed.partial,
 		CLIRequireTests:  parsed.requireTests,
 		CandidateTitle:   parsed.title,
@@ -597,6 +608,9 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Client:           wiClient,
 			PartialClient:    partialClient,
 			ExistingPR:       existingPR,
+			BindingLoaded:    true,
+			HasBinding:       hasBinding,
+			Binding:          binding,
 			CLIPartial:       parsed.partial,
 			CLIRequireTests:  parsed.requireTests,
 			CandidateTitle:   parsed.title,
@@ -641,10 +655,15 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		return err
 	}
 	if subRes.Watch != nil {
-		attachPRWatchFollowup(subRes.Watch, parsed.repoSlug, pr.WatchOptions{
+		attachPRWatchFollowup(subRes.Watch, prWatchContext{
+			repoSlug:  parsed.repoSlug,
+			inGitRepo: true,
+			mergeMode: eff.Repo.MergeMode,
+		}, pr.WatchOptions{
 			PRNumber:      subRes.Pull.Number,
 			Branch:        probeRes.Branch,
 			ExpectedHead:  probeRes.HeadOID,
+			Partial:       effPartial,
 			Timeout:       parsed.timeout,
 			InitialDelay:  parsed.interval,
 			AllowSkipped:  parsed.allowSkipped,

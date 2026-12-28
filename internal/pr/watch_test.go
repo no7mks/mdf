@@ -1183,4 +1183,70 @@ func TestWatchHandledReviewsContinueWaiting_182(t *testing.T) {
 			t.Fatalf("head advance lost handledReviews: got (%+v, %v)", res, err)
 		}
 	})
+
+	t.Run("head_changed and stale attempt timeout must not mark unsurfaced comments as read", func(t *testing.T) {
+		clk := newFakeClock()
+		seenInit := []string{"issue:1:t:old"}
+		curHead := sha2
+		cli := &fakeClient{
+			resolveFn: func(_ string, num int) (forge.PullRequest, error) {
+				return openPull(num, curHead), nil
+			},
+			snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				return forge.PRSnapshot{
+					Pull:   openPull(n, curHead),
+					Checks: greenChecks(curHead),
+					Comments: []forge.Comment{
+						{Version: "issue:1:t:old", Author: "alice", Body: "old"},
+						{Version: "issue:53:t:new", Author: "bob", Body: "new on head2"},
+					},
+				}, nil
+			},
+		}
+
+		// Locked sha1, remote already on sha2 with new comment 53 -> head_changed must preserve seenInit only.
+		res1, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: sha1, SeenComments: seenInit, Timeout: 30 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res1.Status != pr.StatusHeadChanged || res1.BaseRef != "v4" {
+			t.Fatalf("expected head_changed with base_ref=v4, got (%+v, %v)", res1, err)
+		}
+		if !reflect.DeepEqual(res1.CommentCursor, seenInit) {
+			t.Fatalf("head_changed leaked unsurfaced comment into cursor: got %v, want %v", res1.CommentCursor, seenInit)
+		}
+		// Replay on sha2 with res1.CommentCursor -> comment 53 MUST surface!
+		res2, err := pr.Watch(context.Background(), cli, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: res1.HeadSHA, SeenComments: res1.CommentCursor, Timeout: 30 * time.Second, InitialDelay: 10 * time.Second, Clock: clk,
+		})
+		if err != nil || res2.Status != pr.StatusCommentsUpdated || len(res2.NewComments) != 1 || res2.NewComments[0].Version != "issue:53:t:new" {
+			t.Fatalf("replayed watch swallowed comment 53: got (%+v, %v)", res2, err)
+		}
+
+		// Stale attempt timeout before Rule #4 must also preserve SeenComments only.
+		clkStale := newFakeClock()
+		cliStale := &fakeClient{
+			snapshotFn: func(n int, _ forge.SnapshotOptions) (forge.PRSnapshot, error) {
+				return forge.PRSnapshot{
+					Pull: openPull(n, sha2),
+					Checks: []forge.CheckItem{
+						{Kind: "workflow", ID: 200, RunID: 200, Attempt: 1, Name: "CI", Status: "completed", Conclusion: "success", HeadSHA: sha2, CorrelatedToHead: true},
+					},
+					Comments: []forge.Comment{
+						{Version: "issue:1:t:old", Author: "alice", Body: "old"},
+						{Version: "issue:54:t:stale", Author: "bob", Body: "new during stale"},
+					},
+				}, nil
+			},
+		}
+		resStale, err := pr.Watch(context.Background(), cliStale, pr.WatchOptions{
+			PRNumber: 12, ExpectedHead: sha2, KnownRuns: []pr.KnownRun{{RunID: 200, Attempt: 2}},
+			SeenComments: seenInit, Timeout: 10 * time.Second, InitialDelay: 10 * time.Second, Clock: clkStale,
+		})
+		if err != nil || resStale.Status != pr.StatusTimeout {
+			t.Fatalf("expected stale timeout, got (%+v, %v)", resStale, err)
+		}
+		if !reflect.DeepEqual(resStale.CommentCursor, seenInit) {
+			t.Fatalf("stale timeout leaked unsurfaced comment into cursor: got %v, want %v", resStale.CommentCursor, seenInit)
+		}
+	})
 }
