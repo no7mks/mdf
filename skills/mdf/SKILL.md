@@ -38,10 +38,10 @@ disable-model-invocation: true
   - `$mdf jot <text> [--body <t>|--body-file <p>] [--repo <o/r>] [--dry-run]` 创建远端 `Draft` 状态 `[Jot]`；加 `--local` 写入本机私有 `~/.config/mdf/jots/<repo-id>.md`（用 `$mdf jot list --local` 查看），私有随手记属用户原始数据，永不入业务仓、永不随缓存或 `close-out` 清理。
   - `$mdf jot promote <#id> --to <prp|rfc|bug> [--open-review] [--title <t>] [--body <t>|--body-file <p>]` 将同一单号原位升格为 `[RFC v1]`（`Feature` + `Backlog` / `--open-review` 时 `In review`）或 `[Bug]`（`Bug` + `Backlog`）；半途失败直接重跑原位补差，零重复建单。
 - **独立盲审与全票定稿（`$mdf rfc` / 别名 `$mdf prp review`）**：
-  - `$mdf rfc <#id> [--reviewers <id,...>]` 检视当前 `[RFC v<N>]` 并输出只读 `dispatch_hint`；本地暂存丢失可直接从远端重建续办。
-  - 按期望盲审名单（来自用户配置 `stages.rfc_review` 或显式 `--reviewers`，且满足 `review_policy.min_reviewers`）独立评审后，先以 `$mdf rfc <#id> --record-review <file|->` 本地落账（全员返回前零远端评论或状态写入，同 ID 重交仅覆盖本槽位）。
-  - 全员返回后执行 `$mdf rfc <#id> --publish-round [--adjudication <t|@f>] [--revise-body <f>]` 自动剥离本机路径与凭据后公开回填；任一 `changes_requested` 或改稿均强制升为 `[RFC v<N+1>]` 清空旧票继续复审。
-  - 当前修订版正文与远端一致且全员 `approve` 后，执行 `$mdf rfc <#id> --finalize --owner-confirmed`（或显式 `--yolo`）升为 `[FINAL]` + `Backlog`。
+  - `$mdf rfc <#id>`、`--record-review <file|->`、`--publish-round` 均在 `data.progress` 返回缺失名单、`next_step` 与 `followup_args`（缺票时附 `dispatch_hint`），直接消费免手算。
+  - 收齐前仅本地落账（同 ID 覆盖）；任一 `changes_requested` 或正文改动均升 `[RFC v<N+1>]` 清票；实质改票或名单变化使旧回填失效，同内容重交不重发。
+  - 公开写入脱敏本机路径、私钥及常见凭据/认证头（GitHub/GitLab、`Bearer`/`Basic`/`PRIVATE-TOKEN`），保留链接与 API 路径；公开前仍须复核。
+  - `next_step: finalize` 不授写权；同版全票且已回填并获确认后方可 `--finalize --owner-confirmed`（或 `--yolo`）升 `[FINAL]` + `Backlog`。
 - **依赖树与就绪视图（`$mdf tree` / 别名 `$mdf prp tree`、`"$mdf \"next?\""`）**：
   - `$mdf tree [--offline] [--kind <all|prp|bug|jot>] [--repo <o/r>]` 展示活跃工作项、阻塞关系与本地在途分支；POSIX/zsh 下 `"next?"` 需加引号或优先使用 `$mdf tree`。
   - 全局未同步、认证失败或顶层列表不全仍整体标 `unknown`；单项读取不全或有效来源段含未核实依赖仅标关联项 `unknown`（未确认时无法区分未同步与已移除，可显式删除来源段对应缺口解除）且不影响无关项。`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项保持 `ready: false`，已满足或明确解除后 `tree`/`start` 一致放行。

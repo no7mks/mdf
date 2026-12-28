@@ -286,12 +286,15 @@ func ListLocalJots(repoID string) (string, []LocalJotEntry, error) {
 	return p, entries, nil
 }
 
-// CreateJot creates a remote Draft [Jot] work item (or previews when dryRun is true).
-func CreateJot(ctx context.Context, client forge.WorkItemClient, title, body string, dryRun bool) (forge.WorkItem, error) {
+// CreateJot creates a sanitized remote Draft [Jot] work item (or previews when dryRun is true).
+// Private local jots (AppendLocalJot) are never passed through SanitizePublicText.
+func CreateJot(ctx context.Context, client forge.WorkItemClient, title, body string, dryRun bool, localPrefixes []string) (forge.WorkItem, error) {
 	clean := strings.TrimSpace(title)
 	if strings.HasPrefix(clean, "[Jot] ") {
 		clean = strings.TrimSpace(strings.TrimPrefix(clean, "[Jot] "))
 	}
+	clean = SanitizePublicText(clean, localPrefixes)
+	body = SanitizePublicText(body, localPrefixes)
 	formatted, err := FormatTitle(PrefixJot, 0, clean)
 	if err != nil {
 		return forge.WorkItem{}, err
@@ -318,12 +321,13 @@ func CreateJot(ctx context.Context, client forge.WorkItemClient, title, body str
 
 // PromoteOptions configures in-place same-ID promotion of a [Jot] work item.
 type PromoteOptions struct {
-	To         string // "prp" | "rfc" | "bug"
-	OpenReview bool
-	Title      string
-	Body       string
-	HasBody    bool
-	DryRun     bool
+	To            string // "prp" | "rfc" | "bug"
+	OpenReview    bool
+	Title         string
+	Body          string
+	HasBody       bool
+	DryRun        bool
+	LocalPrefixes []string
 }
 
 // PromoteJot promotes an existing open [Jot] in place (same ID, zero duplicate creates).
@@ -371,7 +375,11 @@ func PromoteJot(ctx context.Context, client forge.WorkItemClient, id string, opt
 	)
 	bodyTitle := parsed.BodyTitle
 	if strings.TrimSpace(opts.Title) != "" {
-		bodyTitle = strings.TrimSpace(opts.Title)
+		bodyTitle = SanitizePublicText(strings.TrimSpace(opts.Title), opts.LocalPrefixes)
+	}
+	sanitizedBody := opts.Body
+	if opts.HasBody {
+		sanitizedBody = SanitizePublicText(opts.Body, opts.LocalPrefixes)
 	}
 
 	if target == "prp" {
@@ -406,8 +414,8 @@ func PromoteJot(ctx context.Context, client forge.WorkItemClient, id string, opt
 		upd.Title = &t
 		changed = true
 	}
-	if opts.HasBody && cur.Body != opts.Body {
-		b := opts.Body
+	if opts.HasBody && cur.Body != sanitizedBody {
+		b := sanitizedBody
 		upd.Body = &b
 		changed = true
 	}
@@ -426,7 +434,7 @@ func PromoteJot(ctx context.Context, client forge.WorkItemClient, id string, opt
 		preview := cur
 		preview.Title = wantTitle
 		if opts.HasBody {
-			preview.Body = opts.Body
+			preview.Body = sanitizedBody
 		}
 		preview.Kind = wantKind
 		preview.Status = wantStatus

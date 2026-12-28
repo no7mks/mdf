@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/workitem"
+	"github.com/no7mks/mdf/internal/worktree"
 )
 
 type workItemDeps struct {
@@ -329,6 +331,51 @@ func resolveWorkItemClient(
 		return newForgeClient(prov, parsedRef, execRunner, workDir), parsedRef.Slug(), true, nil
 	}
 	return nil, "", false, nil
+}
+
+func errMissingWorkItemPlatform(command, localAlternative string) error {
+	msg := fmt.Sprintf(
+		"%s requires a work item platform (GitHub/GitLab remote.origin.url, --repo <owner/repo> or <host>/<group>/<repo> with optional GITLAB_HOST, or .mdf/config.yaml feishu_space_uri)",
+		command,
+	)
+	if strings.TrimSpace(localAlternative) != "" {
+		msg += "; local alternative: " + localAlternative
+	}
+	return errcode.New(errcode.ErrForgeUnavailable, msg)
+}
+
+func collectLocalSanitizePrefixes(rt workItemRuntime) []string {
+	var raw []string
+	raw = append(raw, rt.repo.Root, rt.repo.CommonDir)
+	if topo, err := worktree.ResolveTopology(rt.repo.Root, rt.gitRunner); err == nil && topo.WorktreesDir != "" {
+		raw = append(raw, topo.WorktreesDir)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		raw = append(raw, home)
+	}
+	if tmp := os.TempDir(); tmp != "" {
+		raw = append(raw, tmp)
+	}
+	if tmpEnv := os.Getenv("TMPDIR"); tmpEnv != "" {
+		raw = append(raw, tmpEnv)
+	}
+	seen := make(map[string]bool, len(raw)*2)
+	out := make([]string, 0, len(raw)*2)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, p := range raw {
+		add(p)
+		if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+			add(resolved)
+		}
+	}
+	return out
 }
 
 func resolveWorkItemClientForDelivery(

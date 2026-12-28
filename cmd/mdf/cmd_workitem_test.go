@@ -466,24 +466,46 @@ func TestWorkItemCLI_JotPromoteRFCAndTree_N5A02_N5A03(t *testing.T) {
 
 	// 4) N-5A-03: rfc (inspect + prp review alias + quorum + duplicate-ID guard + sanitize + v1->v2 + finalize)
 	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--repo", "acme-test/synth")
-	if code != 0 || errS != "" || !strings.Contains(out, `"rfc_review"`) {
+	if code != 0 || errS != "" || !strings.Contains(out, `"rfc_review"`) || !strings.Contains(out, `"progress"`) {
 		t.Fatalf("rfc inspect failed: %d %s %s", code, out, errS)
 	}
+	var inspEnv struct {
+		DispatchHint any `json:"dispatch_hint"`
+		Data         struct {
+			Progress struct {
+				NextStep         string   `json:"next_step"`
+				MissingReviewers []string `json:"missing_reviewers"`
+				FollowupArgs     []string `json:"followup_args"`
+				FollowupCommand  string   `json:"followup_command"`
+			} `json:"progress"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &inspEnv); err != nil {
+		t.Fatalf("decode inspect json: %v\n%s", err, out)
+	}
+	if inspEnv.DispatchHint == nil || inspEnv.Data.Progress.NextStep != "record_review" || len(inspEnv.Data.Progress.MissingReviewers) != 2 {
+		t.Fatalf("unexpected inspect progress/hint: %+v", inspEnv)
+	}
+	if !strings.Contains(inspEnv.Data.Progress.FollowupCommand, "--repo acme-test/synth") {
+		t.Fatalf("inspect followup_command should preserve --repo: %q", inspEnv.Data.Progress.FollowupCommand)
+	}
 	r1File := filepath.Join(t.TempDir(), "r1.json")
-	_ = os.WriteFile(r1File, []byte(`{"reviewer":"codex/helium","verdict":"approve","body":"saw /Users/dev/x /private/tmp/y ghp_secret12345678 and /api/v1/items"}`), 0o644)
+	_ = os.WriteFile(r1File, []byte(`{"reviewer":"codex/helium","verdict":"approve","body":"saw `+"`/Users/dev/x`"+` /private/tmp/y ghp_secret12345678 glpat-synth1234567890 Authorization: Bearer eyJsynth.payload.sig PRIVATE-TOKEN: synth_priv_12345 https://bot:synthpass@gitlab.example.com/g/r Basic Authentication and /api/v1/items"}`), 0o644)
 	r2ChgFile := filepath.Join(t.TempDir(), "r2chg.json")
 	_ = os.WriteFile(r2ChgFile, []byte(`{"reviewer":"claude/carbon","verdict":"changes_requested","summary":"tighten pagination"}`), 0o644)
 	r2OkFile := filepath.Join(t.TempDir(), "r2ok.json")
 	_ = os.WriteFile(r2OkFile, []byte(`{"reviewer":"claude/carbon","verdict":"approve","summary":"lgtm"}`), 0o644)
+	r2OkRevisedFile := filepath.Join(t.TempDir(), "r2ok2.json")
+	_ = os.WriteFile(r2OkRevisedFile, []byte(`{"reviewer":"claude/carbon","verdict":"approve","summary":"lgtm updated"}`), 0o644)
 	revBodyFile := filepath.Join(t.TempDir(), "v2.md")
-	_ = os.WriteFile(revBodyFile, []byte("revised v2 body"), 0o644)
+	_ = os.WriteFile(revBodyFile, []byte("revised v2 body with glrt-synth1234567890"), 0o644)
 	adjFile := filepath.Join(t.TempDir(), "adj.md")
 	_ = os.WriteFile(adjFile, []byte("adopted fixes"), 0o644)
 
 	// Record r1 twice -> still 1/2 -> publish-round & finalize blocked with 0 remote writes!
-	code, _, errS = runInProcCLI(reg, repoDir, "prp", "review", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
-	if code != 0 || errS != "" {
-		t.Fatalf("record r1 failed: %d %s", code, errS)
+	code, out, errS = runInProcCLI(reg, repoDir, "prp", "review", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"recorded_count": 1`) || !strings.Contains(out, `"next_step": "record_review"`) {
+		t.Fatalf("record r1 failed: %d %s %s", code, out, errS)
 	}
 	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
 	if code != 0 || errS != "" {
@@ -498,33 +520,117 @@ func TestWorkItemCLI_JotPromoteRFCAndTree_N5A02_N5A03(t *testing.T) {
 	}
 
 	// Record r2 changes_requested -> publish-round sanitizes & bumps to v2
-	code, _, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2ChgFile, "--repo", "acme-test/synth")
-	if code != 0 || errS != "" {
-		t.Fatalf("record r2 chg failed: %d %s", code, errS)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2ChgFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"next_step": "publish_round"`) {
+		t.Fatalf("record r2 chg failed: %d %s %s", code, out, errS)
 	}
 	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "@"+adjFile, "--revise-body", revBodyFile, "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"version_bumped": true`) {
 		t.Fatalf("publish-round v1->v2 failed: %d %s %s", code, out, errS)
 	}
+	// Verify NO duplicate progress inside data.result.
+	var pubEnv struct {
+		Data struct {
+			Result   map[string]any `json:"result"`
+			Progress struct {
+				NextStep         string   `json:"next_step"`
+				MissingReviewers []string `json:"missing_reviewers"`
+			} `json:"progress"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &pubEnv); err != nil {
+		t.Fatalf("decode publish json: %v\n%s", err, out)
+	}
+	if _, dup := pubEnv.Data.Result["progress"]; dup {
+		t.Fatalf("data.result must not duplicate data.progress: %s", out)
+	}
+	if pubEnv.Data.Progress.NextStep != "record_review" || len(pubEnv.Data.Progress.MissingReviewers) != 2 {
+		t.Fatalf("bumped publish progress mismatch: %+v", pubEnv.Data.Progress)
+	}
 	cBody := mc.comments[0]
-	for _, leak := range []string{"/Users/dev", "/private/tmp/y", "ghp_secret12345678"} {
+	for _, leak := range []string{"/Users/dev", "/private/tmp/y", "ghp_secret12345678", "glpat-synth1234567890", "eyJsynth.payload.sig", "synth_priv_12345", "synthpass"} {
 		if strings.Contains(cBody, leak) {
 			t.Fatalf("published RFC comment leaked %q: %s", leak, cBody)
 		}
 	}
-	if !strings.Contains(cBody, "/api/v1/items") {
-		t.Fatalf("sanitization damaged normal API path: %s", cBody)
+	for _, keep := range []string{"`<LOCAL_PATH>`", "Basic Authentication", "/api/v1/items"} {
+		if !strings.Contains(cBody, keep) {
+			t.Fatalf("sanitization damaged %q in: %s", keep, cBody)
+		}
+	}
+	if strings.Contains(mc.issues["#50"].Body, "glrt-synth1234567890") {
+		t.Fatalf("revise-body leaked GitLab token: %s", mc.issues["#50"].Body)
 	}
 
-	// Unanimous approve on v2 + missing --owner-confirmed blocked + recovery with --owner-confirmed
+	// Unanimous approve on v2: inspect has nil dispatch_hint; unpublished round blocks finalize;
+	// publish-round returns non-authorizing followup_args; bare followup_args is blocked;
+	// duplicate resubmit & re-publish are idempotent; substantive edit invalidates publish;
+	// re-publish + --owner-confirmed succeeds.
 	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r1File, "--repo", "acme-test/synth")
 	runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2OkFile, "--repo", "acme-test/synth")
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("inspect complete v2 failed: %d %s %s", code, out, errS)
+	}
+	var inspFull struct {
+		DispatchHint any `json:"dispatch_hint"`
+		Data         struct {
+			Progress struct {
+				NextStep string `json:"next_step"`
+			} `json:"progress"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &inspFull)
+	if inspFull.DispatchHint != nil || inspFull.Data.Progress.NextStep != "publish_round" {
+		t.Fatalf("complete unpublished inspect should omit dispatch_hint and point to publish_round: %s", out)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+
 	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--adjudication", "unanimous", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"all_approved": true`) {
 		t.Fatalf("publish-round v2 failed: %d %s %s", code, out, errS)
 	}
-	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--repo", "acme-test/synth")
+	var pubFinEnv struct {
+		Data struct {
+			Progress struct {
+				NextStep             string   `json:"next_step"`
+				RequiresConfirmation bool     `json:"requires_confirmation"`
+				FollowupArgs         []string `json:"followup_args"`
+			} `json:"progress"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &pubFinEnv)
+	if pubFinEnv.Data.Progress.NextStep != "finalize" || !pubFinEnv.Data.Progress.RequiresConfirmation {
+		t.Fatalf("expected finalize with requires_confirmation: %s", out)
+	}
+	// Running returned followup_args verbatim MUST still fail without Owner confirmation!
+	code, out, errS = runInProcCLI(reg, repoDir, pubFinEnv.Data.Progress.FollowupArgs...)
 	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+
+	// Identical resubmit + second publish-round do not add comments.
+	commentsBefore := mc.counts["addComment"]
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2OkFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"round_published": true`) {
+		t.Fatalf("identical resubmit should preserve round_published: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"already_published": true`) || mc.counts["addComment"] != commentsBefore {
+		t.Fatalf("duplicate publish-round should skip remote write: %d %s %s comments=%d", code, out, errS, mc.counts["addComment"])
+	}
+
+	// Substantive edit after publish invalidates round_published and blocks finalize until re-published.
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--record-review", r2OkRevisedFile, "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"round_published": false`) || !strings.Contains(out, `"next_step": "publish_round"`) {
+		t.Fatalf("substantive edit must invalidate round_published: %d %s %s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--publish-round", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"ready_to_finalize": true`) || mc.counts["addComment"] != commentsBefore+1 {
+		t.Fatalf("re-publish after edit failed: %d %s %s", code, out, errS)
+	}
+
 	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#50", "--finalize", "--owner-confirmed", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"[FINAL] unify api"`) {
 		t.Fatalf("finalize recovery failed: %d %s %s", code, out, errS)
@@ -1637,4 +1743,120 @@ exit 0
 			t.Fatalf("recovery deliver --once failed: code=%d out=%s err=%s", code, dOut, dErr)
 		}
 	})
+}
+
+func TestWorkItemCLI_JotSanitizeAndPlatformHints_179(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("MDF_CONFIG_HOME", cfgHome)
+
+	baseDir, repoDir, _ := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: init")
+
+	// V8: All 6 missing-platform entrypoints return ERR_FORGE_UNAVAILABLE, stdout=="", 0 FS side effects,
+	// mention GitHub/GitLab/GITLAB_HOST/feishu_space_uri, and list only real local alternatives.
+	regNoForge := buildTestWorkItemRegistry(nil)
+	snap := testutil.SnapshotDir(t, baseDir)
+	cases := []struct {
+		argv    []string
+		wantAlt []string
+		banAlt  []string
+	}{
+		{[]string{"rfc", "#50"}, nil, []string{"--local", "--offline"}},
+		{[]string{"jot", "idea"}, []string{"--local", "--dry-run"}, nil},
+		{[]string{"jot", "promote", "#50", "--to", "bug"}, nil, []string{"--local", "--offline"}},
+		{[]string{"tree"}, []string{"--offline"}, nil},
+		{[]string{"start", "#50"}, []string{"mdf start <branch> --issue #50"}, nil},
+		{[]string{"fix", "#50"}, []string{"mdf start <branch> --issue <#id>", "without <#id>"}, nil},
+	}
+	for _, tc := range cases {
+		code, out, errS := runInProcCLI(regNoForge, repoDir, tc.argv...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeUnavailable)
+		for _, must := range []string{"GitHub", "GitLab", "GITLAB_HOST", "feishu_space_uri"} {
+			if !strings.Contains(errS, must) {
+				t.Errorf("%v stderr missing %q: %s", tc.argv, must, errS)
+			}
+		}
+		for _, must := range tc.wantAlt {
+			if !strings.Contains(errS, must) {
+				t.Errorf("%v stderr missing local alternative %q: %s", tc.argv, must, errS)
+			}
+		}
+		for _, ban := range tc.banAlt {
+			if strings.Contains(errS, ban) {
+				t.Errorf("%v stderr must not invent %q: %s", tc.argv, ban, errS)
+			}
+		}
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+	// Paired recovery: local alternatives succeed and private jot --local keeps raw user text untouched.
+	rawSecret := "check `/Users/alice/priv.go` glpat-synth1234567890 PRIVATE-TOKEN: synth_priv_12345"
+	code, out, errS := runInProcCLI(regNoForge, repoDir, "jot", "--local", "--body", rawSecret, "private note")
+	if code != 0 || errS != "" || !strings.Contains(out, rawSecret) {
+		// Note: json.Marshal escapes quotes/backticks normally? Backticks are not escaped by encoding/json.
+		t.Fatalf("jot --local should preserve private text: code=%d out=%s err=%s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "tree", "--offline")
+	if code != 0 || errS != "" {
+		t.Fatalf("tree --offline recovery failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	code, out, errS = runInProcCLI(regNoForge, repoDir, "start", "feat/50", "--issue", "#50")
+	if code != 0 || errS != "" {
+		t.Fatalf("offline start --issue recovery failed: code=%d out=%s err=%s", code, out, errS)
+	}
+
+	// V7: Remote jot (dry-run & live) and jot promote sanitize public title/body while preserving Markdown & API paths.
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#70": {ID: "#70", Number: 70, Title: "[Jot] raw", Body: "old", State: "open", Kind: forge.KindJot, Status: forge.StatusDraft},
+		"#71": {ID: "#71", Number: 71, Title: "[RFC v1] explicit reviewers", Body: "body", State: "open", Kind: forge.KindPRP, IssueType: "Feature", Status: forge.StatusInReview},
+	})
+	reg := buildTestWorkItemRegistry(mc)
+	pubInput := "fix `/Users/alice/a.go` glpat-synth1234567890 Authorization: Bearer eyJsynth.payload.sig https://bot:synthpass@gitlab.example.com/g/r Basic Authentication /api/v4/projects/1"
+
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--dry-run", "--body", pubInput, "title glrt-synth1234567890")
+	if code != 0 || errS != "" {
+		t.Fatalf("jot --dry-run failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	for _, leak := range []string{"/Users/alice", "glpat-synth1234567890", "glrt-synth1234567890", "eyJsynth.payload.sig", "synthpass"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("jot --dry-run leaked %q: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"`<LOCAL_PATH>`", "Basic Authentication", "/api/v4/projects/1"} {
+		if !strings.Contains(out, keep) {
+			t.Fatalf("jot --dry-run lost %q: %s", keep, out)
+		}
+	}
+
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "--repo", "acme-test/synth", "--body", pubInput, "title glrt-synth1234567890")
+	if code != 0 || errS != "" {
+		t.Fatalf("remote jot failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	created := mc.issues["#100"]
+	for _, leak := range []string{"/Users/alice", "glpat-synth1234567890", "glrt-synth1234567890", "eyJsynth.payload.sig", "synthpass"} {
+		if strings.Contains(created.Title+"\n"+created.Body, leak) {
+			t.Fatalf("remote jot stored secret %q: title=%q body=%q", leak, created.Title, created.Body)
+		}
+	}
+
+	code, out, errS = runInProcCLI(reg, repoDir, "jot", "promote", "#70", "--to", "bug", "--repo", "acme-test/synth", "--title", "bug PRIVATE-TOKEN: synth_priv_12345", "--body", pubInput)
+	if code != 0 || errS != "" {
+		t.Fatalf("jot promote failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	promoted := mc.issues["#70"]
+	for _, leak := range []string{"/Users/alice", "glpat-synth1234567890", "synth_priv_12345", "eyJsynth.payload.sig", "synthpass"} {
+		if strings.Contains(promoted.Title+"\n"+promoted.Body, leak) {
+			t.Fatalf("jot promote leaked %q: title=%q body=%q", leak, promoted.Title, promoted.Body)
+		}
+	}
+
+	// Explicit --reviewers preserved in record_review followup_args.
+	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--reviewers", "r1,r2", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("rfc explicit reviewers inspect failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	if !strings.Contains(out, `"--reviewers"`) || !strings.Contains(out, `"r1,r2"`) {
+		t.Fatalf("inspect followup_args should preserve explicit --reviewers: %s", out)
+	}
 }

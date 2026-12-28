@@ -10,11 +10,11 @@ import (
 	"time"
 
 	"github.com/no7mks/mdf/internal/dispatch"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/workitem"
-	"github.com/no7mks/mdf/internal/worktree"
 )
 
 func init() {
@@ -220,7 +220,7 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		return err
 	}
 	if !hasForge {
-		return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
+		return errMissingWorkItemPlatform("mdf rfc", "")
 	}
 	bg := context.Background()
 
@@ -239,46 +239,37 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return errcode.Wrap(errcode.ErrInvalidUsage, "decode --record-review JSON payload", err)
 		}
-		st, err := workitem.RFCRecordReview(bg, client, rt.repo.CommonDir, parsed.itemID, rec, parsed.reviewers, rt.eff, rt.nowFn)
+		st, prog, err := workitem.RFCRecordReview(bg, client, rt.repo.CommonDir, parsed.itemID, rec, parsed.reviewers, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
+		attachRFCFollowup(&prog, parsed)
 		return writeEnvelopeJSON(ctx.Stdout, "rfc", map[string]any{
-			"action":  "recorded_local",
-			"staging": st,
+			"action":   "recorded_local",
+			"staging":  st,
+			"progress": prog,
 		}, nil)
 
 	case parsed.publishRound:
-		var prefixes []string
-		prefixes = append(prefixes, rt.repo.Root, rt.repo.CommonDir)
-		if topo, tErr := worktree.ResolveTopology(rt.repo.Root, rt.gitRunner); tErr == nil && topo.WorktreesDir != "" {
-			prefixes = append(prefixes, topo.WorktreesDir)
-		}
-		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
-			prefixes = append(prefixes, home)
-		}
-		if tmp := os.TempDir(); tmp != "" {
-			prefixes = append(prefixes, tmp)
-		}
-		if tmpEnv := os.Getenv("TMPDIR"); tmpEnv != "" {
-			prefixes = append(prefixes, tmpEnv)
-		}
 		res, err := workitem.RFCPublishRound(bg, client, rt.repo.CommonDir, parsed.itemID, workitem.PublishRoundOptions{
 			Adjudication:  parsed.adjudication,
 			ReviseBody:    parsed.reviseBody,
 			HasReviseBody: parsed.hasReviseBody,
-			LocalPrefixes: prefixes,
+			LocalPrefixes: collectLocalSanitizePrefixes(rt),
 		}, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
+		prog := res.Progress
+		attachRFCFollowup(&prog, parsed)
 		var hint *dispatch.Hint
 		if res.VersionBumped {
 			hint = workitem.BuildRFCDispatchHint(res.Item.ID, res.CurrentVersion, rt.eff.User)
 		}
 		return writeEnvelopeWithHint(ctx.Stdout, "rfc", map[string]any{
-			"action": "published_round",
-			"result": res,
+			"action":   "published_round",
+			"result":   res,
+			"progress": prog,
 		}, hint, res.Item.Warnings)
 
 	case parsed.finalize:
@@ -292,16 +283,33 @@ func runRFC(ctx *Context, args []string, deps workItemDeps) error {
 		}, item.Warnings)
 
 	default:
-		item, st, hint, err := workitem.RFCInspect(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.reviewers, rt.eff, rt.nowFn)
+		item, st, prog, hint, err := workitem.RFCInspect(bg, client, rt.repo.CommonDir, parsed.itemID, parsed.reviewers, rt.eff, rt.nowFn)
 		if err != nil {
 			return err
 		}
+		attachRFCFollowup(&prog, parsed)
 		return writeEnvelopeWithHint(ctx.Stdout, "rfc", map[string]any{
-			"action":  "inspect",
-			"item":    item,
-			"staging": st,
+			"action":   "inspect",
+			"item":     item,
+			"staging":  st,
+			"progress": prog,
 		}, hint, item.Warnings)
 	}
+}
+
+func attachRFCFollowup(prog *workitem.RFCProgress, parsed rfcCLIArgs) {
+	if prog == nil || len(prog.FollowupArgs) == 0 {
+		return
+	}
+	args := append([]string(nil), prog.FollowupArgs...)
+	if parsed.repoSlug != "" {
+		args = append(args, "--repo", parsed.repoSlug)
+	}
+	if prog.NextStep == workitem.RFCNextRecordReview && len(parsed.reviewers) > 0 {
+		args = append(args, "--reviewers", strings.Join(parsed.reviewers, ","))
+	}
+	prog.FollowupArgs = args
+	prog.FollowupCommand = dist.FormatFollowupCommand(args)
 }
 
 func writeEnvelopeWithHint(w io.Writer, cmd string, data any, hint *dispatch.Hint, warnings []string) error {
