@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/errcode"
@@ -1459,4 +1460,368 @@ func TestGitStartFromTargetResolution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitSquashUpstreamChecks(t *testing.T) {
+	isolateUserCfgWT(t)
+
+	writeCommit := func(t *testing.T, dir, file, val string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(val+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitWT(t, dir, "add", file)
+		runGitWT(t, dir, "commit", "-m", "feat: "+val)
+		return runGitWT(t, dir, "rev-parse", "HEAD")
+	}
+	assertNoForbiddenGitOps := func(t *testing.T, calls []string) {
+		t.Helper()
+		for _, c := range calls {
+			for _, f := range strings.Fields(c) {
+				if f == "fetch" || f == "rebase" || f == "push" {
+					t.Fatalf("forbidden git subcommand %q invoked: %v", f, calls)
+				}
+			}
+		}
+	}
+
+	// S1: c1 (stale tracking) -> c2 (on bare remote) -> c3 -> c4.
+	t.Run("S1 stale tracking ref protects remote c2 and allows normal push", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s1")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/s1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1 := writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		runGitWT(t, wt.WorktreePath, "push", "-u", "origin", "feat/s1")
+		c2 := writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		runGitWT(t, wt.WorktreePath, "push", "origin", c2+":refs/heads/feat/s1")
+		runGitWT(t, wt.WorktreePath, "update-ref", "refs/remotes/origin/feat/s1", c1)
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+
+		// With only c3 unshared -> zero-write noop with floor=c2, verified_ancestor.
+		beforeNoop := testutil.SnapshotDir(t, wsRoot)
+		counter := testutil.NewGitCallCounter(t)
+		var noopRes worktree.SquashResult
+		counter.WithPATH(t, func() {
+			noopRes, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		})
+		if err != nil {
+			t.Fatalf("noop Squash failed: %v", err)
+		}
+		assertNoForbiddenGitOps(t, counter.ReadAndReset())
+		testutil.AssertRepoUnchanged(t, wsRoot, beforeNoop)
+		if !noopRes.Noop || noopRes.FloorOID != c2 || noopRes.FloorReason != "published_ref" || noopRes.NoopReason != "blocked_by_published_ref" {
+			t.Fatalf("unexpected noopRes: %+v", noopRes)
+		}
+		if noopRes.Upstream == nil || noopRes.Upstream.Status != "verified_ancestor" || !noopRes.Upstream.Verified || noopRes.Upstream.RemoteOID != c2 {
+			t.Fatalf("unexpected upstream check: %+v", noopRes.Upstream)
+		}
+
+		// #103: explicit --base c1 crossing remote c2 rejected with ERR_SQUASH_UNSAFE and zero writes.
+		beforeBad := testutil.SnapshotDir(t, wsRoot)
+		_, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, BaseRef: c1})
+		testutil.AssertErrCode(t, err, errcode.ErrSquashUnsafe)
+		testutil.AssertRepoUnchanged(t, wsRoot, beforeBad)
+
+		// Paired recovery: add c4 -> squash only c3 and c4 -> normal push succeeds without --force.
+		writeCommit(t, wt.WorktreePath, "f.txt", "c4")
+		oldTree := runGitWT(t, wt.WorktreePath, "rev-parse", "HEAD^{tree}")
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		if err != nil {
+			t.Fatalf("recovery Squash failed: %v", err)
+		}
+		if res.Noop || res.SquashedCount != 2 || res.EffectiveBaseOID != c2 || res.TreeOID != oldTree {
+			t.Fatalf("unexpected recovery SquashResult: %+v", res)
+		}
+		if gotParent := runGitWT(t, wt.WorktreePath, "rev-parse", "HEAD^1"); gotParent != c2 {
+			t.Fatalf("HEAD^1 = %s, want remote c2 %s", gotParent, c2)
+		}
+		if gotTree := runGitWT(t, wt.WorktreePath, "rev-parse", "HEAD^{tree}"); gotTree != oldTree {
+			t.Fatalf("tree mismatch after squash")
+		}
+		// Local tracking ref must NOT have been mutated by squash.
+		if gotTrack := runGitWT(t, wt.WorktreePath, "rev-parse", "refs/remotes/origin/feat/s1"); gotTrack != c1 {
+			t.Fatalf("squash mutated tracking ref: got %s, want %s", gotTrack, c1)
+		}
+		// Ordinary push (no --force) must succeed.
+		runGitWT(t, wt.WorktreePath, "push", "origin", "feat/s1")
+	})
+
+	// S2: No tracking config, only origin remote (like mdf start + mdf pr without -u) + explicit non-origin branch remote.
+	t.Run("S2 untracked origin same-name push and explicit non-origin remote", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s2")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/no-track"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		c2 := writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		// Push without -u and delete local tracking ref to simulate untracked origin branch.
+		runGitWT(t, wt.WorktreePath, "push", "origin", c2+":refs/heads/feat/no-track")
+		_ = exec.Command("git", "-C", wt.WorktreePath, "update-ref", "-d", "refs/remotes/origin/feat/no-track").Run()
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c4")
+
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		if err != nil {
+			t.Fatalf("untracked origin Squash failed: %v", err)
+		}
+		if res.FloorOID != c2 || res.SquashedCount != 2 || res.Upstream == nil || res.Upstream.Remote != "origin" || res.Upstream.Status != "verified_ancestor" {
+			t.Fatalf("unexpected S2 result: %+v", res)
+		}
+		runGitWT(t, wt.WorktreePath, "push", "origin", "feat/no-track")
+
+		// Explicit non-origin remote (fork) takes precedence over origin.
+		forkBare := filepath.Join(wsRoot, "fork.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", forkBare)
+		runGitWT(t, repo, "remote", "add", "fork", forkBare)
+		wt2, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/forked"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runGitWT(t, wt2.WorktreePath, "config", "branch.feat/forked.remote", "fork")
+		writeCommit(t, wt2.WorktreePath, "g.txt", "f1")
+		f2 := writeCommit(t, wt2.WorktreePath, "g.txt", "f2")
+		runGitWT(t, wt2.WorktreePath, "push", "fork", f2+":refs/heads/feat/forked")
+		writeCommit(t, wt2.WorktreePath, "g.txt", "f3")
+		res2, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt2.WorktreePath})
+		if err != nil {
+			t.Fatalf("fork Squash failed: %v", err)
+		}
+		if !res2.Noop || res2.FloorOID != f2 || res2.Upstream == nil || res2.Upstream.Remote != "fork" || res2.Upstream.Status != "verified_ancestor" {
+			t.Fatalf("unexpected S2 fork result: %+v", res2)
+		}
+	})
+
+	// S3: No remote configured -> zero ls-remote, zero warnings, normal squash; single commit shorts out ls-remote.
+	t.Run("S3 no remote and single-commit short circuit", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s3")
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/local-only"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+
+		// Single commit skips ls-remote even if a remote were present.
+		counter := testutil.NewGitCallCounter(t)
+		var singleRes worktree.SquashResult
+		counter.WithPATH(t, func() {
+			singleRes, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		})
+		if err != nil || !singleRes.Noop || singleRes.Upstream != nil {
+			t.Fatalf("unexpected single commit result: %+v err=%v", singleRes, err)
+		}
+		for _, c := range counter.ReadAndReset() {
+			if strings.Contains(c, "ls-remote") {
+				t.Fatalf("single commit must skip ls-remote, got: %s", c)
+			}
+		}
+
+		writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		if err != nil {
+			t.Fatalf("no_remote Squash failed: %v", err)
+		}
+		if res.Noop || res.SquashedCount != 3 || res.Upstream == nil || res.Upstream.Status != "no_remote" || len(res.Warnings) != 0 {
+			t.Fatalf("unexpected S3 result: %+v", res)
+		}
+	})
+
+	// S4: Offline / unreachable remote -> non-blocking unavailable warning, local c1 preserved, recovery after restoring URL.
+	t.Run("S4 offline remote degrades gracefully and recovers", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s4")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/offline"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1 := writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		runGitWT(t, wt.WorktreePath, "push", "-u", "origin", "feat/offline")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+
+		// Point origin at a nonexistent path.
+		runGitWT(t, repo, "remote", "set-url", "origin", "file://"+filepath.Join(wsRoot, "missing.git"))
+		counter := testutil.NewGitCallCounter(t)
+		var res worktree.SquashResult
+		counter.WithPATH(t, func() {
+			res, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath})
+		})
+		if err != nil {
+			t.Fatalf("offline Squash should not fail: %v", err)
+		}
+		assertNoForbiddenGitOps(t, counter.ReadAndReset())
+		if res.FloorOID != c1 || res.SquashedCount != 2 || res.Upstream == nil || res.Upstream.Status != "unavailable" || res.Upstream.Verified || len(res.Warnings) == 0 {
+			t.Fatalf("unexpected S4 offline result: %+v", res)
+		}
+
+		// Restore URL and dry-run recovers verified status.
+		runGitWT(t, repo, "remote", "set-url", "origin", bare)
+		rec, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, DryRun: true})
+		if err != nil || rec.Upstream == nil || rec.Upstream.Status != "verified_ancestor" || !rec.Upstream.Verified {
+			t.Fatalf("S4 recovery failed: %+v err=%v", rec, err)
+		}
+	})
+
+	// S5: Timeout kills hanging uploadpack subprocess group without blocking.
+	t.Run("S5 timeout terminates hanging uploadpack and recovers", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s5")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/timeout"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1 := writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		runGitWT(t, wt.WorktreePath, "push", "-u", "origin", "feat/timeout")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+
+		runGitWT(t, repo, "config", "remote.origin.uploadpack", "sh -c 'sleep 30'")
+		start := time.Now()
+		res, err := worktree.Squash(worktree.SquashOptions{
+			WorkDir:         wt.WorktreePath,
+			DryRun:          true,
+			UpstreamTimeout: 200 * time.Millisecond,
+		})
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("timeout Squash should not fail: %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("timeout Squash hung too long: %s", elapsed)
+		}
+		if res.FloorOID != c1 || res.Upstream == nil || res.Upstream.Status != "timeout" || res.Upstream.Verified || len(res.Warnings) == 0 {
+			t.Fatalf("unexpected S5 timeout result: %+v", res)
+		}
+
+		// Recovery: remove hanging uploadpack config.
+		runGitWT(t, repo, "config", "--unset", "remote.origin.uploadpack")
+		rec, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, DryRun: true})
+		if err != nil || rec.Upstream == nil || rec.Upstream.Status != "verified_ancestor" || !rec.Upstream.Verified {
+			t.Fatalf("S5 recovery failed: %+v err=%v", rec, err)
+		}
+	})
+
+	// S6: Remote commit missing from local object store -> warns without auto-fetch, preserves local c1.
+	t.Run("S6 missing local object does not fetch or crash", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s6")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/missing"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1 := writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		runGitWT(t, wt.WorktreePath, "push", "-u", "origin", "feat/missing")
+
+		// Push an external commit from a second clone so repo's object store lacks rExt.
+		clone2 := filepath.Join(wsRoot, "clone2")
+		runGitWT(t, wsRoot, "clone", bare, clone2)
+		runGitWT(t, clone2, "config", "user.name", "MDF Clone")
+		runGitWT(t, clone2, "config", "user.email", "clone@example.invalid")
+		runGitWT(t, clone2, "checkout", "feat/missing")
+		rExt := writeCommit(t, clone2, "ext.txt", "external")
+		runGitWT(t, clone2, "push", "origin", "feat/missing")
+
+		writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+
+		counter := testutil.NewGitCallCounter(t)
+		var res worktree.SquashResult
+		counter.WithPATH(t, func() {
+			res, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, DryRun: true})
+		})
+		if err != nil {
+			t.Fatalf("missing local object Squash failed: %v", err)
+		}
+		assertNoForbiddenGitOps(t, counter.ReadAndReset())
+		if res.FloorOID != c1 || res.Upstream == nil || res.Upstream.Status != "missing_local_object" || res.Upstream.Verified || res.Upstream.RemoteOID != rExt || len(res.Warnings) == 0 {
+			t.Fatalf("unexpected S6 result: %+v", res)
+		}
+
+		// Recovery: manual fetch brings rExt into local object store -> transitions to diverged protecting c1.
+		runGitWT(t, repo, "fetch", "origin", "feat/missing")
+		rec, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, DryRun: true})
+		if err != nil || rec.Upstream == nil || rec.Upstream.Status != "diverged" || rec.FloorOID != c1 {
+			t.Fatalf("S6 recovery after fetch failed: %+v err=%v", rec, err)
+		}
+	})
+
+	// S7: Diverged remote tip present locally -> protects known common ancestor c2.
+	t.Run("S7 diverged remote protects known common ancestor c2", func(t *testing.T) {
+		wsRoot := t.TempDir()
+		repo := initV4Repo(t, wsRoot, "s7")
+		bare := filepath.Join(wsRoot, "origin.git")
+		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
+		runGitWT(t, repo, "remote", "add", "origin", bare)
+		runGitWT(t, repo, "push", "-u", "origin", "v4")
+
+		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/div"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1 := writeCommit(t, wt.WorktreePath, "f.txt", "c1")
+		runGitWT(t, wt.WorktreePath, "push", "-u", "origin", "feat/div")
+		c2 := writeCommit(t, wt.WorktreePath, "f.txt", "c2")
+		// Build remote branch tip r1 on top of c2 while keeping local tracking ref stale at c1.
+		runGitWT(t, wt.WorktreePath, "checkout", "-b", "tmp/r1", c2)
+		r1 := writeCommit(t, wt.WorktreePath, "remote.txt", "r1")
+		runGitWT(t, wt.WorktreePath, "push", "origin", r1+":refs/heads/feat/div")
+		runGitWT(t, wt.WorktreePath, "checkout", "feat/div")
+		runGitWT(t, wt.WorktreePath, "branch", "-D", "tmp/r1")
+		runGitWT(t, wt.WorktreePath, "update-ref", "refs/remotes/origin/feat/div", c1)
+
+		writeCommit(t, wt.WorktreePath, "f.txt", "c3")
+		writeCommit(t, wt.WorktreePath, "f.txt", "c4")
+
+		// #103: crossing common ancestor c2 via --base c1 rejected with zero writes.
+		beforeBad := testutil.SnapshotDir(t, wsRoot)
+		_, err = worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, BaseRef: c1})
+		testutil.AssertErrCode(t, err, errcode.ErrSquashUnsafe)
+		testutil.AssertRepoUnchanged(t, wsRoot, beforeBad)
+
+		// Default squash protects c2 and compresses only c3 and c4.
+		res, err := worktree.Squash(worktree.SquashOptions{WorkDir: wt.WorktreePath, BaseRef: c2})
+		if err != nil {
+			t.Fatalf("S7 diverged Squash failed: %v", err)
+		}
+		if res.FloorOID != c2 || res.FloorReason != "published_ref" || res.SquashedCount != 2 {
+			t.Fatalf("unexpected S7 floor/count: %+v", res)
+		}
+		if res.Upstream == nil || res.Upstream.Status != "diverged" || res.Upstream.Verified || len(res.Warnings) == 0 {
+			t.Fatalf("unexpected S7 upstream/warnings: %+v", res)
+		}
+		if !strings.Contains(res.Warnings[0], "diverged") || !strings.Contains(res.Warnings[0], c2[:12]) {
+			t.Fatalf("unexpected S7 warning text: %q", res.Warnings[0])
+		}
+	})
 }

@@ -610,6 +610,213 @@ func TestPrepareHintsUnit(t *testing.T) {
 	}
 }
 
+func TestSquashUpstreamHelpersAndMockCheck(t *testing.T) {
+	// 1) Config parsing & remote resolution priority.
+	cfgRaw := strings.Join([]string{
+		"core.sshcommand\nssh -i /custom",
+		"remote.pushdefault\nfork",
+		"remote.origin.url\nhttps://example.invalid/origin.git",
+		"remote.fork.pushurl\nhttps://example.invalid/fork.git",
+		"branch.feat/a.b+c.remote\norigin",
+		"branch.feat/a.b+c.pushremote\nfork",
+		"branch.feat/only-rem.remote\nfork",
+	}, "\x00") + "\x00"
+	cfg := parseUpstreamConfig([]byte(cfgRaw))
+	if !cfg.hasSSHCommand || cfg.pushDefault != "fork" || len(cfg.remotes) != 2 {
+		t.Fatalf("unexpected parsed upstreamConfig: %+v", cfg)
+	}
+	if got, st := resolveUpstreamRemote(cfg, "feat/a.b+c", nil); got != "fork" || st != "" {
+		t.Fatalf("pushRemote should win, got (%q, %q)", got, st)
+	}
+	if got, st := resolveUpstreamRemote(cfg, "feat/only-rem", nil); got != "fork" || st != "" {
+		t.Fatalf("branch remote should win, got (%q, %q)", got, st)
+	}
+	if got, st := resolveUpstreamRemote(cfg, "feat/default", nil); got != "fork" || st != "" {
+		t.Fatalf("pushDefault should win, got (%q, %q)", got, st)
+	}
+	// No pushDefault -> origin fallback.
+	cfgNoPD := upstreamConfig{remotes: map[string]struct{}{"origin": {}, "fork": {}}}
+	if got, st := resolveUpstreamRemote(cfgNoPD, "feat/x", nil); got != "origin" || st != "" {
+		t.Fatalf("origin fallback failed, got (%q, %q)", got, st)
+	}
+	// No remotes -> no_remote.
+	if got, st := resolveUpstreamRemote(upstreamConfig{}, "feat/x", nil); got != "" || st != "no_remote" {
+		t.Fatalf("no_remote failed, got (%q, %q)", got, st)
+	}
+	// Non-origin remotes: unique refs/remotes/<r>/<branch> matches; multiple -> ambiguous_remote.
+	cfgNonOrigin := upstreamConfig{remotes: map[string]struct{}{"r1": {}, "r2": {}}}
+	ferOne := []byte("1111111111111111111111111111111111111111\t\tcommit\t\trefs/remotes/r1/feat/x\n")
+	if got, st := resolveUpstreamRemote(cfgNonOrigin, "feat/x", ferOne); got != "r1" || st != "" {
+		t.Fatalf("unique non-origin match failed, got (%q, %q)", got, st)
+	}
+	ferTwo := append(ferOne, []byte("2222222222222222222222222222222222222222\t\tcommit\t\trefs/remotes/r2/feat/x\n")...)
+	if got, st := resolveUpstreamRemote(cfgNonOrigin, "feat/x", ferTwo); got != "" || st != "ambiguous_remote" {
+		t.Fatalf("ambiguous_remote failed, got (%q, %q)", got, st)
+	}
+	if isSafeRemoteName("-inject") || isSafeRemoteName(".") || isSafeRemoteName("a b") || !isSafeRemoteName("origin") {
+		t.Fatalf("isSafeRemoteName check failed")
+	}
+
+	// 2) Strict ls-remote parsing.
+	oidA := strings.Repeat("a", 40)
+	oidB := strings.Repeat("b", 40)
+	lsOut := strings.Join([]string{
+		strings.Repeat("0", 40) + "\trefs/heads/feat/x",
+		"not-a-sha\trefs/heads/feat/x",
+		oidB + "\trefs/heads/feat/x-extra",
+		oidA + "\trefs/heads/feat/x",
+	}, "\n")
+	if got, ok := parseLSRemoteBranchTip([]byte(lsOut), "refs/heads/feat/x"); !ok || got != oidA {
+		t.Fatalf("parseLSRemoteBranchTip got (%q, %v), want (%q, true)", got, ok, oidA)
+	}
+
+	// 3) Mock runner coverage for checkSameNameUpstream branches.
+	headOID := strings.Repeat("c", 40)
+	mbOID := strings.Repeat("d", 40)
+	mkCfgRunner := func(extra func(args []string) (gitprobe.GitResult, error)) *fakeGitRunner {
+		return &fakeGitRunner{
+			handler: func(dir string, stdin []byte, args []string) (gitprobe.GitResult, error) {
+				joined := strings.Join(args, " ")
+				if strings.Contains(joined, "config --null --get-regexp") {
+					return gitprobe.GitResult{Stdout: []byte("remote.origin.url\nhttps://example.invalid/r.git\x00")}, nil
+				}
+				return extra(args)
+			},
+		}
+	}
+
+	// verified_absent
+	pub := map[string]struct{}{}
+	up, warns, err := checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "verified_absent" || !up.Verified || len(warns) != 0 {
+		t.Fatalf("verified_absent failed: up=%+v warns=%v err=%v", up, warns, err)
+	}
+
+	// remoteOID == headOID -> verified_ancestor
+	pub = map[string]struct{}{}
+	up, warns, err = checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		joined := strings.Join(args, " ")
+		if strings.Contains(joined, "ls-remote") {
+			return gitprobe.GitResult{Stdout: []byte(headOID + "\trefs/heads/feat/x\n")}, nil
+		}
+		if strings.Contains(joined, "rev-parse --verify") {
+			return gitprobe.GitResult{Stdout: []byte(headOID + "\n")}, nil
+		}
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "verified_ancestor" || !up.Verified || len(warns) != 0 {
+		t.Fatalf("remote==head failed: up=%+v warns=%v err=%v", up, warns, err)
+	}
+	if _, ok := pub[headOID]; !ok {
+		t.Fatalf("expected headOID in publishedOIDs")
+	}
+
+	// verified_remote_ahead
+	pub = map[string]struct{}{}
+	up, warns, err = checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ls-remote"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\trefs/heads/feat/x\n")}, nil
+		case strings.Contains(joined, "rev-parse --verify"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\n")}, nil
+		case strings.Contains(joined, "is-ancestor "+oidA+" "+headOID):
+			return gitprobe.GitResult{ExitCode: 1}, nil
+		case strings.Contains(joined, "is-ancestor "+headOID+" "+oidA):
+			return gitprobe.GitResult{ExitCode: 0}, nil
+		}
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "verified_remote_ahead" || !up.Verified || len(warns) != 1 {
+		t.Fatalf("verified_remote_ahead failed: up=%+v warns=%v err=%v", up, warns, err)
+	}
+	if _, ok := pub[oidA]; !ok {
+		t.Fatalf("expected remoteOID in publishedOIDs when remote ahead")
+	}
+
+	// diverged WITH no common ancestor (shallow/disjoint) -> must NOT add remoteOID to publishedOIDs.
+	pub = map[string]struct{}{}
+	up, warns, err = checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ls-remote"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\trefs/heads/feat/x\n")}, nil
+		case strings.Contains(joined, "rev-parse --verify"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\n")}, nil
+		case strings.Contains(joined, "is-ancestor"):
+			return gitprobe.GitResult{ExitCode: 1}, nil
+		case strings.Contains(joined, "merge-base "+oidA+" "+headOID):
+			return gitprobe.GitResult{ExitCode: 1}, nil
+		}
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "diverged" || up.Verified || len(warns) != 1 || len(pub) != 0 {
+		t.Fatalf("diverged disjoint failed: up=%+v warns=%v pub=%v err=%v", up, warns, pub, err)
+	}
+	if !strings.Contains(warns[0], "no common ancestor") {
+		t.Fatalf("expected disjoint warning, got %q", warns[0])
+	}
+
+	// diverged WITH common ancestor -> MUST add remoteOID to publishedOIDs.
+	pub = map[string]struct{}{}
+	up, warns, err = checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ls-remote"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\trefs/heads/feat/x\n")}, nil
+		case strings.Contains(joined, "rev-parse --verify"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\n")}, nil
+		case strings.Contains(joined, "is-ancestor"):
+			return gitprobe.GitResult{ExitCode: 1}, nil
+		case strings.Contains(joined, "merge-base "+oidA+" "+headOID):
+			return gitprobe.GitResult{Stdout: []byte(mbOID + "\n")}, nil
+		}
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "diverged" || up.Verified || len(warns) != 1 {
+		t.Fatalf("diverged with mb failed: up=%+v warns=%v err=%v", up, warns, err)
+	}
+	if _, ok := pub[oidA]; !ok {
+		t.Fatalf("expected remoteOID in publishedOIDs when common ancestor exists")
+	}
+
+	// missing_local_object when merge-base exits > 1.
+	pub = map[string]struct{}{}
+	up, warns, err = checkSameNameUpstream(mkCfgRunner(func(args []string) (gitprobe.GitResult, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ls-remote"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\trefs/heads/feat/x\n")}, nil
+		case strings.Contains(joined, "rev-parse --verify"):
+			return gitprobe.GitResult{Stdout: []byte(oidA + "\n")}, nil
+		case strings.Contains(joined, "is-ancestor"):
+			return gitprobe.GitResult{ExitCode: 128}, nil
+		}
+		return gitprobe.GitResult{}, nil
+	}), ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "missing_local_object" || up.Verified || len(warns) != 1 || len(pub) != 0 {
+		t.Fatalf("merge-base rc>1 failed: up=%+v warns=%v pub=%v err=%v", up, warns, pub, err)
+	}
+
+	// invalid remote name rejected without running ls-remote.
+	badRunner := &fakeGitRunner{
+		handler: func(dir string, stdin []byte, args []string) (gitprobe.GitResult, error) {
+			joined := strings.Join(args, " ")
+			if strings.Contains(joined, "config --null --get-regexp") {
+				return gitprobe.GitResult{Stdout: []byte("branch.feat/x.remote\n-bad\x00")}, nil
+			}
+			t.Fatalf("unexpected git call for invalid remote: %v", args)
+			return gitprobe.GitResult{}, nil
+		},
+	}
+	up, warns, err = checkSameNameUpstream(badRunner, ".", "feat/x", headOID, nil, pub, 0)
+	if err != nil || up.Status != "unavailable" || up.Verified || len(warns) != 1 {
+		t.Fatalf("invalid remote failed: up=%+v warns=%v err=%v", up, warns, err)
+	}
+}
+
 func TestWorktreeLayerDAGImports(t *testing.T) {
 	const modPrefix = "github.com/no7mks/mdf/"
 	cmd := exec.Command("go", "list", "-json", modPrefix+"internal/worktree")

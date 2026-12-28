@@ -147,6 +147,15 @@ func parseCloseOutArgs(args []string) (closeOutArgs, error) {
 	return out, nil
 }
 
+type targetSyncHint struct {
+	Status       string `json:"status"`
+	AheadCount   int    `json:"ahead_count,omitempty"`
+	BehindCount  int    `json:"behind_count,omitempty"`
+	CheckedOut   bool   `json:"checked_out"`
+	WorktreePath string `json:"worktree_path,omitempty"`
+	SyncCommand  string `json:"sync_command,omitempty"`
+}
+
 type closeOutOutput struct {
 	DryRun              bool                  `json:"dry_run,omitempty"`
 	FetchSkipped        bool                  `json:"fetch_skipped,omitempty"`
@@ -166,6 +175,7 @@ type closeOutOutput struct {
 	Reason              string                `json:"reason,omitempty"`
 	SwitchToDir         string                `json:"switch_to_dir,omitempty"`
 	FollowupCommand     string                `json:"followup_command,omitempty"`
+	TargetSync          *targetSyncHint       `json:"target_sync,omitempty"`
 	Landing             pr.LandingState       `json:"landing"`
 }
 
@@ -453,6 +463,14 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 	wiClient := resolveWorkItemClientForDelivery(client, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	issueRef, issueClosed, issueStatus, closeWarnings := closeOutWorkItemConservative(bg, wiClient, binding, meta.IssueRef, landing.Pull, parsed)
 
+	var (
+		targetSync   *targetSyncHint
+		syncWarnings []string
+	)
+	if eff.Repo.MergeMode == "pr" && !landing.FetchSkipped && forge.IsValidSHA40(landing.TargetTipOID) {
+		targetSync, syncWarnings = inspectTargetSync(gitRunner, topo, targetRef, landing.TargetTipOID)
+	}
+
 	return writeEnvelopeJSON(ctx.Stdout, "close-out", closeOutOutput{
 		DeliveryMerged:      true,
 		Branch:              branch,
@@ -467,8 +485,87 @@ func runCloseOut(ctx *Context, args []string, deps prWatchDeps) error {
 		IssueRef:            issueRef,
 		IssueClosed:         issueClosed,
 		IssueStatus:         issueStatus,
+		TargetSync:          targetSync,
 		Landing:             landing,
-	}, mergeUniqueWarnings(closeWarnings))
+	}, mergeUniqueWarnings(closeWarnings, syncWarnings))
+}
+
+func inspectTargetSync(gitRunner gitprobe.GitRunner, topo worktree.Topology, targetRef, remoteTipOID string) (*targetSyncHint, []string) {
+	lRes, err := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/"+targetRef+"^{commit}")
+	if err != nil || lRes.ExitCode != 0 {
+		return nil, nil
+	}
+	localOID := strings.TrimSpace(string(lRes.Stdout))
+	if !forge.IsValidSHA40(localOID) || localOID == remoteTipOID {
+		return nil, nil
+	}
+	cntRes, err := gitRunner.Run(topo.CommonDir, nil, "--no-optional-locks", "rev-list", "--left-right", "--count", localOID+"..."+remoteTipOID)
+	if err != nil || cntRes.ExitCode != 0 {
+		return nil, nil
+	}
+	fields := strings.Fields(strings.TrimSpace(string(cntRes.Stdout)))
+	if len(fields) != 2 {
+		return nil, nil
+	}
+	ahead, errA := strconv.Atoi(fields[0])
+	behind, errB := strconv.Atoi(fields[1])
+	if errA != nil || errB != nil || (ahead == 0 && behind == 0) {
+		return nil, nil
+	}
+
+	checkedOut := false
+	wtPath := ""
+	for _, wt := range topo.Worktrees {
+		if wt.Branch == targetRef && !wt.Bare {
+			checkedOut = true
+			wtPath = worktree.CanonicalPath(wt.Path)
+			break
+		}
+	}
+	baseDir := worktree.CanonicalPath(topo.MainRoot)
+	if baseDir == "" {
+		baseDir = worktree.CanonicalPath(topo.CommonDir)
+	}
+	dir := baseDir
+	if checkedOut {
+		dir = wtPath
+	}
+
+	switch {
+	case ahead == 0 && behind > 0:
+		var syncCmd, warn string
+		if checkedOut {
+			syncCmd = fmt.Sprintf("git -C %s merge --ff-only %s", quoteShellArg(wtPath), quoteShellArg("origin/"+targetRef))
+			warn = fmt.Sprintf("local %s in %s is behind origin/%s by %d commit(s); run `%s` to fast-forward safely (main worktree untouched)", targetRef, wtPath, targetRef, behind, syncCmd)
+		} else {
+			syncCmd = fmt.Sprintf("git -C %s update-ref %s %s %s", quoteShellArg(baseDir), quoteShellArg("refs/heads/"+targetRef), remoteTipOID, localOID)
+			warn = fmt.Sprintf("local %s (not checked out) is behind origin/%s by %d commit(s); run `%s` to fast-forward safely (main worktree untouched)", targetRef, targetRef, behind, syncCmd)
+		}
+		return &targetSyncHint{
+			Status:       "behind",
+			BehindCount:  behind,
+			CheckedOut:   checkedOut,
+			WorktreePath: dir,
+			SyncCommand:  syncCmd,
+		}, []string{warn}
+	case ahead > 0 && behind > 0:
+		warn := fmt.Sprintf("local %s in %s has diverged from origin/%s (ahead %d, behind %d; cannot fast-forward); inspect local commits with `git -C %s log --oneline %s` before syncing (main worktree untouched)", targetRef, dir, targetRef, ahead, behind, quoteShellArg(dir), quoteShellArg("origin/"+targetRef+".."+targetRef))
+		return &targetSyncHint{
+			Status:       "diverged",
+			AheadCount:   ahead,
+			BehindCount:  behind,
+			CheckedOut:   checkedOut,
+			WorktreePath: dir,
+		}, []string{warn}
+	default:
+		warn := fmt.Sprintf("local %s in %s is ahead of origin/%s by %d commit(s); main worktree untouched", targetRef, dir, targetRef, ahead)
+		return &targetSyncHint{
+			Status:       "ahead",
+			AheadCount:   ahead,
+			CheckedOut:   checkedOut,
+			WorktreePath: dir,
+		}, []string{warn}
+	}
 }
 
 func closeOutWorkItemConservative(

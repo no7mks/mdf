@@ -255,6 +255,53 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 			t.Fatalf("unexpected squash output: %s", sqOut)
 		}
 	})
+
+	t.Run("squash CLI surfaces upstream warning in envelope", func(t *testing.T) {
+		t.Parallel()
+		wsRoot := t.TempDir()
+		repo := initWorktreeE2ERepo(t, wsRoot, "sqwarn")
+		runGitE2E(t, repo, "remote", "add", "origin", "file://"+filepath.Join(wsRoot, "nonexistent.git"))
+		code, stOut, stderr := runCLI(t, bin, repo, "start", "feat/off")
+		if code != 0 || stderr != "" {
+			t.Fatalf("start failed: %d %s", code, stderr)
+		}
+		var stEnv struct {
+			Data struct {
+				WorktreePath string `json:"worktree_path"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(stOut), &stEnv); err != nil {
+			t.Fatal(err)
+		}
+		wtPath := stEnv.Data.WorktreePath
+		for _, v := range []string{"1", "2"} {
+			if err := os.WriteFile(filepath.Join(wtPath, "a.txt"), []byte(v+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitE2E(t, wtPath, "add", "a.txt")
+			runGitE2E(t, wtPath, "commit", "-m", "feat: "+v)
+		}
+		code, out, stderr := runCLI(t, bin, wtPath, "squash", "--dry-run")
+		if code != 0 || stderr != "" {
+			t.Fatalf("squash --dry-run failed: code=%d stderr=%q", code, stderr)
+		}
+		var sqEnv struct {
+			OK       bool     `json:"ok"`
+			Warnings []string `json:"warnings"`
+			Data     struct {
+				Upstream struct {
+					Status   string `json:"status"`
+					Verified bool   `json:"verified"`
+				} `json:"upstream"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &sqEnv); err != nil {
+			t.Fatalf("unmarshal squash output: %v\n%s", err, out)
+		}
+		if !sqEnv.OK || sqEnv.Data.Upstream.Status != "unavailable" || sqEnv.Data.Upstream.Verified || len(sqEnv.Warnings) == 0 {
+			t.Fatalf("expected unavailable upstream warning in envelope, got: %s", out)
+		}
+	})
 }
 
 func TestGitHintsReadOnlyAndZeroExecE2E(t *testing.T) {
