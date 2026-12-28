@@ -2520,7 +2520,7 @@ func TestGitIssue178PreserveEditsNoopDepsAndRecovery(t *testing.T) {
 	// V1: Plan zero remote calls + accurate DependencyPlan (satisfied / pending_sync / unresolved + milestone expansion).
 	native := newMockWorkItemClient()
 	native.hasDeps = true
-	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, RepoSlug: "synth/178", Client: native})
+	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true, RepoSlug: "synth/178", Client: native})
 	if err != nil {
 		t.Fatalf("V1 plan failed: %v", err)
 	}
@@ -2774,7 +2774,7 @@ func TestGitIssue178Review1Regressions(t *testing.T) {
 	}
 
 	// CR #7: milestone group g1 excludes archived rejected prp-0004 and resolves satisfied via prp-0003.
-	plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true})
+	plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 	if err != nil {
 		t.Fatalf("plan failed: %v", err)
 	}
