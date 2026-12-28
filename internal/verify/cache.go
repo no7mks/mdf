@@ -9,7 +9,10 @@ import (
 	"github.com/no7mks/mdf/internal/store"
 )
 
-const verifySectionName = "verify"
+const (
+	verifySectionName = "verify"
+	repoCacheKey      = "*"
+)
 
 // RequiredTestIssue describes one required test that is not currently verified as passed.
 type RequiredTestIssue struct {
@@ -51,6 +54,7 @@ type ModuleCacheEntry struct {
 // VerifyCache is the JSON payload stored under the "verify" section of <slug>.json.
 type VerifyCache struct {
 	Version int                         `json:"version"`
+	Repo    *ModuleCacheEntry           `json:"repo,omitempty"`
 	Modules map[string]ModuleCacheEntry `json:"modules"`
 }
 
@@ -164,10 +168,11 @@ func hasRequiredTests(req map[string][]string) bool {
 	return false
 }
 
-func requiredTestsIssues(modName string, required []string, entry ModuleCacheEntry, exists bool, dig moduleDigest) []RequiredTestIssue {
+func requiredTestsIssues(modName string, required []string, entry ModuleCacheEntry, exists bool, dig moduleDigest, repoKeyed ...bool) []RequiredTestIssue {
 	if len(required) == 0 {
 		return nil
 	}
+	useRepoKey := len(repoKeyed) > 0 && repoKeyed[0]
 	sorted := append([]string(nil), required...)
 	sort.Strings(sorted)
 	sameSuiteEntry := exists && (entry.Status == "passed" || entry.Status == "failed") && entry.Selection == "*" && entry.InputDigest == dig.Digest && !dig.SubmoduleDirty
@@ -177,7 +182,11 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
 			continue
 		}
-		st, ok := entry.RecordedTests[tName]
+		lookupKey := tName
+		if useRepoKey {
+			lookupKey = repoRecordedTestKey(modName, tName)
+		}
+		st, ok := entry.RecordedTests[lookupKey]
 		if !ok || st == "" {
 			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
 		} else if st != "passed" {
@@ -187,7 +196,7 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 	return issues
 }
 
-func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool, requiredTests ...string) (bool, string) {
+func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache, forceExternalMiss bool, requiredTests ...string) (bool, string) {
 	if noCache {
 		return false, "no_cache_flag"
 	}
@@ -226,6 +235,9 @@ func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effective
 		if hasUnmet {
 			return false, "required_tests_unmet"
 		}
+	}
+	if forceExternalMiss {
+		return false, "external_state"
 	}
 	return true, ""
 }
