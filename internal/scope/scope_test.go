@@ -259,6 +259,97 @@ func TestScopeVerifyClosuresExtraInputsAndUnownedRoot(t *testing.T) {
 	}
 }
 
+func TestScopeDesignRulesIsolationAndManagedPrefixes(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		DesignRules: []string{"docs/rules/design.md", "rules/design.txt"},
+		ReviewRules: []string{"docs/rules/cr.md"},
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a"},
+		},
+	}
+
+	// ManagedPrefixes includes design_rules.
+	foundDesignDoc, foundDesignTxt := false, false
+	for _, p := range scope.ManagedPrefixes(cfg) {
+		if p == "docs/rules/design.md" {
+			foundDesignDoc = true
+		}
+		if p == "rules/design.txt" {
+			foundDesignTxt = true
+		}
+	}
+	if !foundDesignDoc || !foundDesignTxt {
+		t.Fatalf("ManagedPrefixes missing design_rules: %v", scope.ManagedPrefixes(cfg))
+	}
+
+	baseTree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"docs/rules/design.md": {Mode: "100644", OID: "d1"},
+		"docs/rules/cr.md":     {Mode: "100644", OID: "c1"},
+		"rules/design.txt":     {Mode: "100644", OID: "t1"},
+		"pkg/a/a.go":           {Mode: "100644", OID: "a1"},
+	})
+
+	// 1) Modifying only docs/rules/design.md -> verify/cr/fa empty, check triggered.
+	wDoc := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"docs/rules/design.md": {Mode: "100644", OID: "d2"},
+		"docs/rules/cr.md":     {Mode: "100644", OID: "c1"},
+		"rules/design.txt":     {Mode: "100644", OID: "t1"},
+		"pkg/a/a.go":           {Mode: "100644", OID: "a1"},
+	})
+	projDoc := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/d", B: baseTree, H: wDoc, W: wDoc},
+	})
+	if !projDoc.Worktree.Verify.EmptyScope || !projDoc.Worktree.CodeReview.EmptyScope || !projDoc.Worktree.Fact.EmptyScope {
+		t.Fatalf("docs design_rules edit must stay isolated: verify=%+v cr=%+v fact=%+v",
+			projDoc.Worktree.Verify, projDoc.Worktree.CodeReview, projDoc.Worktree.Fact)
+	}
+	if projDoc.Worktree.Check.EmptyScope {
+		t.Fatalf("docs design_rules edit must trigger check")
+	}
+
+	// 2) Modifying non-.md design_rules triggers check, does not enter ReviewRules/ChangedReviewRules.
+	wTxt := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
+		"docs/rules/design.md": {Mode: "100644", OID: "d1"},
+		"docs/rules/cr.md":     {Mode: "100644", OID: "c1"},
+		"rules/design.txt":     {Mode: "100644", OID: "t2"},
+		"pkg/a/a.go":           {Mode: "100644", OID: "a1"},
+	})
+	projTxt := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfg,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/d", B: baseTree, H: wTxt, W: wTxt},
+	})
+	if projTxt.Worktree.Check.EmptyScope {
+		t.Fatalf("non-.md design_rules edit must trigger check")
+	}
+	if len(projTxt.Worktree.CodeReview.ReviewRules) != 1 || projTxt.Worktree.CodeReview.ReviewRules[0].Path != "docs/rules/cr.md" {
+		t.Fatalf("design_rules must never enter CodeReview.ReviewRules: %+v", projTxt.Worktree.CodeReview.ReviewRules)
+	}
+	if len(projTxt.Worktree.Fact.ChangedReviewRules) != 0 {
+		t.Fatalf("design_rules must never enter Fact.ChangedReviewRules: %+v", projTxt.Worktree.Fact.ChangedReviewRules)
+	}
+
+	// 3) Reverse control: design rule explicitly declared as extra_inputs still triggers module verify.
+	cfgExtra := cfg
+	cfgExtra.Modules = map[string]config.ModuleConfig{
+		"a": {Path: "pkg/a", ExtraInputs: []string{"docs/rules/design.md"}},
+	}
+	projExtra := scope.Project(scope.ProjectInput{
+		RepoRoot: "/repo",
+		Config:   cfgExtra,
+		Probe:    gitprobe.ProbeResult{Branch: "feat/d", B: baseTree, H: wDoc, W: wDoc},
+	})
+	if projExtra.Worktree.Verify.EmptyScope || len(projExtra.Worktree.Verify.RequiredModules) != 1 || projExtra.Worktree.Verify.RequiredModules[0] != "a" {
+		t.Fatalf("design rule in extra_inputs must still trigger verify for module a: %+v", projExtra.Worktree.Verify)
+	}
+}
+
 func TestScopeTwoVersionConfigDiffAndEdgeBranches(t *testing.T) {
 	baseYAML := []byte(`trunk: v4
 merge_mode: pr

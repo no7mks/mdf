@@ -82,6 +82,18 @@ type OutputSummary struct {
 	RecordSkeleton    *RecordSkeleton  `json:"record_skeleton,omitempty"`
 }
 
+// ApplicableRule describes a project review_rules file effective for the current review scope,
+// loaded from the same candidate view (worktree W or HEAD H) hashed into code_digest.
+type ApplicableRule struct {
+	Path      string    `json:"path"`
+	Mode      string    `json:"mode,omitempty"`
+	OID       string    `json:"oid,omitempty"`
+	Source    Candidate `json:"source,omitempty"`
+	IsBinary  bool      `json:"is_binary,omitempty"`
+	Oversized bool      `json:"oversized,omitempty"`
+	Content   string    `json:"content,omitempty"`
+}
+
 // Report is the deterministic structured payload for mdf cr / code-review.
 type Report struct {
 	Mode                     string           `json:"mode"`
@@ -108,6 +120,7 @@ type Report struct {
 	BlockingOpenCount        int              `json:"blocking_open_count"`
 	Changed                  []ChangedFile    `json:"changed,omitempty"`
 	Reference                []ReferenceFile  `json:"reference,omitempty"`
+	ReviewRules              []ApplicableRule `json:"review_rules,omitempty"`
 	ReviewRuleDiffs          []ChangedFile    `json:"review_rule_diffs,omitempty"`
 	Groups                   []ReviewGroup    `json:"groups,omitempty"`
 	ContractEdges            []ContractEdge   `json:"contract_edges,omitempty"`
@@ -164,13 +177,16 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 		rep.PassGate = false
 		rep.Reason = "blocking_findings"
 		rep.NextAction = "fix_blocking_findings"
+		openPaths := collectOpenFindingPaths(openFindings)
+		allRuleRefs := scope.CollectTreeRefs(resolved.candTree, resolved.candCfg.ReviewRules)
+		attachScopeRules(&rep, cand, resolved, openPaths, resolved.candCfg.ReviewRules, allRuleRefs)
 		rep.Groups = []ReviewGroup{{
 			ID:     "g01-recheck",
 			Mode:   "recheck",
 			Reason: "historical blocking open findings remain despite empty code delta",
-			Paths:  collectOpenFindingPaths(openFindings),
+			Paths:  openPaths,
 		}}
-		hint := buildDispatchHint(opts, resolved.candCfg, rep, nil)
+		hint := buildDispatchHint(opts, resolved.candCfg, rep, openPaths)
 		return rep, hint, nil
 	}
 
@@ -203,7 +219,7 @@ func Run(ctx context.Context, opts Options) (Report, *dispatch.Hint, error) {
 	}
 
 	cls := resolved.classify(entries, relContracts, prevSnap, state.Findings, codeDigest)
-	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, &rep); err != nil {
+	if err := populatePackDetails(ctx, opts, cand, resolved, prevSnap, cls, relRulePrefixes, relReviewRules, &rep); err != nil {
 		return Report{}, nil, err
 	}
 
@@ -265,7 +281,10 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 		rep.PassGate = false
 		rep.Reason = "blocking_findings"
 		rep.NextAction = "fix_blocking_findings"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, collectOpenFindingPaths(openFindings)),
+		openPaths := collectOpenFindingPaths(openFindings)
+		allRuleRefs := scope.CollectTreeRefs(resolved.candTree, resolved.candCfg.ReviewRules)
+		attachScopeRules(&rep, cand, resolved, openPaths, resolved.candCfg.ReviewRules, allRuleRefs)
+		return rep, buildDispatchHint(opts, resolved.candCfg, rep, openPaths),
 			errcode.New(ErrReviewBlocked, fmt.Sprintf("review gate blocked: %d blocking open finding(s)", blockingCount))
 	}
 
@@ -275,12 +294,23 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 	rep.CodeDigest = codeDigest
 	rep.SubmoduleDirty = hasSubmoduleDirty(resolved.candScope.Changed)
 
+	attachIncrementalRules := func() []string {
+		cls := resolved.classify(resolved.candScope.Changed, relContracts, state.LastReviewed, state.Findings, codeDigest)
+		activePaths := activeRulePaths(cls.Changed, cls.Reference, openFindings)
+		attachScopeRules(&rep, cand, resolved, activePaths, relRulePrefixes, relReviewRules)
+		if scopePaths := cls.ChangedPaths(); len(scopePaths) > 0 {
+			return scopePaths
+		}
+		return activePaths
+	}
+
 	if opts.Projection.BranchKind == scope.BranchDetached {
 		rep.Action = "blocked"
 		rep.PassGate = false
 		rep.Reason = "detached_head_unreviewed"
 		rep.NextAction = "checkout_delivery_branch_and_review"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, nil),
+		scopePaths := attachIncrementalRules()
+		return rep, buildDispatchHint(opts, resolved.candCfg, rep, scopePaths),
 			errcode.New(ErrReviewBlocked, "review gate blocked: detached HEAD has non-empty changes without branch review record")
 	}
 
@@ -289,7 +319,8 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 		rep.PassGate = false
 		rep.Reason = "submodule_dirty"
 		rep.NextAction = "clean_or_commit_submodule_then_review"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, nil),
+		scopePaths := attachIncrementalRules()
+		return rep, buildDispatchHint(opts, resolved.candCfg, rep, scopePaths),
 			errcode.New(ErrReviewBlocked, "review gate blocked: submodule has dirty working tree")
 	}
 
@@ -302,7 +333,8 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 			rep.Reason = "code_digest_mismatch"
 		}
 		rep.NextAction = "review_unreviewed_delta"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, nil),
+		scopePaths := attachIncrementalRules()
+		return rep, buildDispatchHint(opts, resolved.candCfg, rep, scopePaths),
 			errcode.New(ErrReviewBlocked, fmt.Sprintf("review gate blocked: %s", rep.Reason))
 	}
 
@@ -311,7 +343,9 @@ func CheckGate(ctx context.Context, opts Options) (Report, *dispatch.Hint, error
 		rep.PassGate = false
 		rep.Reason = "blocking_findings"
 		rep.NextAction = "fix_blocking_findings"
-		return rep, buildDispatchHint(opts, resolved.candCfg, rep, collectOpenFindingPaths(openFindings)),
+		openPaths := collectOpenFindingPaths(openFindings)
+		attachScopeRules(&rep, cand, resolved, openPaths, relRulePrefixes, relReviewRules)
+		return rep, buildDispatchHint(opts, resolved.candCfg, rep, openPaths),
 			errcode.New(ErrReviewBlocked, fmt.Sprintf("review gate blocked: %d blocking open finding(s)", blockingCount))
 	}
 
@@ -566,6 +600,8 @@ func populatePackDetails(
 	resolved candidateContext,
 	prevSnap *ReviewedSnapshot,
 	cls classificationResult,
+	relRulePrefixes []string,
+	relReviewRules []scope.TreeRef,
 	rep *Report,
 ) error {
 	reader := opts.BatchReader
@@ -577,7 +613,11 @@ func populatePackDetails(
 		snapDir = crSnapshotDir(opts.Repo.CommonDir, opts.DeliverySlug)
 	}
 
-	changedFiles, ruleDiffs, totalDiffBytes, err := buildDiffs(
+	activePaths := activeRulePaths(cls.Changed, cls.Reference, rep.OpenFindings)
+	appPrefixes, appRules := pruneReviewRulesForPaths(activePaths, relRulePrefixes, relReviewRules, resolved.candCfg.Modules)
+	rep.Warnings = append(rep.Warnings, missingRuleWarnings(appPrefixes, appRules)...)
+
+	changedFiles, ruleDiffs, applicableOut, ruleWarnings, totalDiffBytes, err := buildDiffs(
 		ctx,
 		reader,
 		opts.Repo.Root,
@@ -587,14 +627,17 @@ func populatePackDetails(
 		snapDir,
 		cls.Changed,
 		cls.ChangedRuleDiffs,
+		appRules,
 		prevSnap,
 	)
 	if err != nil {
 		return err
 	}
 
+	rep.Warnings = append(rep.Warnings, ruleWarnings...)
 	rep.Changed = changedFiles
 	rep.Reference = cls.Reference
+	rep.ReviewRules = applicableOut
 	rep.ReviewRuleDiffs = ruleDiffs
 	rep.ChangedCount = len(changedFiles)
 	rep.ReferenceCount = len(cls.Reference)
@@ -664,10 +707,83 @@ func buildDispatchHint(opts Options, candCfg config.RepoConfig, rep Report, scop
 	return &dispatch.Hint{
 		Role:           "code_review",
 		Scope:          paths,
+		Rules:          applicableRulePaths(rep.ReviewRules),
 		ReadOnly:       true,
 		Agents:         agents,
 		DisclosureRule: disclosure,
 	}
+}
+
+func attachScopeRules(rep *Report, cand Candidate, resolved candidateContext, scopePaths, rulePrefixes []string, rules []scope.TreeRef) {
+	appPrefixes, appRules := pruneReviewRulesForPaths(scopePaths, rulePrefixes, rules, resolved.candCfg.Modules)
+	rep.Warnings = append(rep.Warnings, missingRuleWarnings(appPrefixes, appRules)...)
+	rep.ReviewRules = applicableRuleMetadata(appRules, cand)
+}
+
+func missingRuleWarnings(prefixes []string, rules []scope.TreeRef) []string {
+	var warnings []string
+	for _, pref := range sortedUniqueStrings(prefixes) {
+		matched := false
+		for _, r := range rules {
+			if scope.PathMatchesPrefix(r.Path, pref) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			warnings = append(warnings, fmt.Sprintf("review_rules entry %q matches no files", pref))
+		}
+	}
+	return warnings
+}
+
+func activeRulePaths(changed []classifiedEntry, refs []ReferenceFile, openFindings []Finding) []string {
+	seen := make(map[string]struct{}, len(changed)+len(refs)+len(openFindings))
+	for _, ch := range changed {
+		if ch.Entry.Path != "" {
+			seen[ch.Entry.Path] = struct{}{}
+		}
+	}
+	for _, r := range refs {
+		if r.Path != "" {
+			seen[r.Path] = struct{}{}
+		}
+	}
+	for _, f := range openFindings {
+		if f.Path != "" {
+			seen[f.Path] = struct{}{}
+		}
+	}
+	return sortedMapKeys(seen)
+}
+
+func applicableRuleMetadata(rules []scope.TreeRef, cand Candidate) []ApplicableRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]ApplicableRule, len(rules))
+	for i, r := range rules {
+		out[i] = ApplicableRule{
+			Path:   r.Path,
+			Mode:   r.Mode,
+			OID:    r.OID,
+			Source: cand,
+		}
+	}
+	return out
+}
+
+func applicableRulePaths(rules []ApplicableRule) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		if r.Path != "" {
+			seen[r.Path] = struct{}{}
+		}
+	}
+	return sortedMapKeys(seen)
 }
 
 func collectOpenFindingPaths(open []Finding) []string {

@@ -1854,6 +1854,9 @@ modules:
 	if !strings.Contains(strings.Join(res1.Warnings, "\n"), "v9.9.9") {
 		t.Fatalf("expected missing tag warning for v9.9.9, got: %v", res1.Warnings)
 	}
+	if !strings.Contains(strings.Join(res1.UnmappedItems, "\n"), "manifest.rules.design missing path: missing/design.md") {
+		t.Fatalf("expected missing design rule unmapped item, got: %v", res1.UnmappedItems)
+	}
 	res2, err := Run(context.Background(), Options{
 		RepoRoot: repo, Apply: true, WithCI: true, Trunk: "trunk-main", MergeMode: "pr",
 		Version: "v4.0.0", ChecksumsSHA256: sum, ReleaseBaseURL: relURL, CacheRoot: cacheRoot,
@@ -1861,6 +1864,73 @@ modules:
 	})
 	if err != nil || !res2.Noop || res2.Applied {
 		t.Fatalf("pinned --with-ci 2nd run must be noop: res=%+v err=%v", res2, err)
+	}
+}
+
+func TestGitSplitDesignAndReviewRules(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGit(t, repo, "branch", "-M", "main")
+	writeFile(t, repo, "src/a.go", "package src\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntracks:\n  - src/a.go\n---\n# Overview\n")
+	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+implementation_roots:
+  - "src/**"
+rules:
+  design: "docs/rules/design.md"
+  code-review: "docs/rules/cr.md"
+`)
+	writeFile(t, repo, "docs/rules/cr.md", "CR_ONLY_TOKEN\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "init missing design rule")
+
+	// Missing design rule -> unmapped_items + zero writes.
+	before := testutil.SnapshotDir(t, repo)
+	rInfo, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anMissing, err := analyzeV3Repo(rInfo, Options{RepoRoot: repo, Trunk: "main", MergeMode: "local"}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatalf("analyzeV3Repo with missing design rule failed: %v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+	if !strings.Contains(strings.Join(anMissing.UnmappedItems, "\n"), "manifest.rules.design missing path: docs/rules/design.md") {
+		t.Fatalf("expected missing design rule unmapped_items, got %v", anMissing.UnmappedItems)
+	}
+	if len(anMissing.TargetCfg.DesignRules) != 0 || strings.Join(anMissing.TargetCfg.ReviewRules, ",") != "docs/rules/cr.md" {
+		t.Fatalf("unexpected rule split when design missing: design=%v review=%v", anMissing.TargetCfg.DesignRules, anMissing.TargetCfg.ReviewRules)
+	}
+
+	// Recovery: create design rule -> split cleanly without mixing.
+	writeFile(t, repo, "docs/rules/design.md", "DESIGN_ONLY_TOKEN\n")
+	runGit(t, repo, "add", "docs/rules/design.md")
+	runGit(t, repo, "commit", "-m", "add design rule")
+
+	rInfoOK, err := gitprobe.DiscoverRepo(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anOK, err := analyzeV3Repo(rInfoOK, Options{RepoRoot: repo, Trunk: "main", MergeMode: "local"}, gitprobe.ExecGitRunner{})
+	if err != nil {
+		t.Fatalf("analyzeV3Repo after recovery failed: %v", err)
+	}
+	if strings.Contains(strings.Join(anOK.UnmappedItems, "\n"), "manifest.rules.design") {
+		t.Fatalf("unexpected unmapped design rule after recovery: %v", anOK.UnmappedItems)
+	}
+	if strings.Join(anOK.TargetCfg.DesignRules, ",") != "docs/rules/design.md" {
+		t.Fatalf("design_rules = %v, want [docs/rules/design.md]", anOK.TargetCfg.DesignRules)
+	}
+	if strings.Join(anOK.TargetCfg.ReviewRules, ",") != "docs/rules/cr.md" {
+		t.Fatalf("review_rules = %v, want [docs/rules/cr.md]", anOK.TargetCfg.ReviewRules)
+	}
+	rendered, err := renderV4Config(anOK.TargetCfg)
+	if err != nil {
+		t.Fatalf("renderV4Config failed: %v", err)
+	}
+	text := string(rendered)
+	if strings.Index(text, "design_rules:") < 0 || strings.Index(text, "review_rules:") < strings.Index(text, "design_rules:") {
+		t.Fatalf("expected design_rules rendered before review_rules:\n%s", text)
 	}
 }
 

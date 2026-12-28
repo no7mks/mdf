@@ -28,9 +28,11 @@ func TestWriteJSONDeterministicAndNoHTMLEscape(t *testing.T) {
 			"count":   2,
 		},
 		DispatchHint: &dispatch.Hint{
-			Role:     "reviewer",
-			Scope:    []string{"internal/config"},
-			ReadOnly: true,
+			Role:            "reviewer",
+			Scope:           []string{"internal/config"},
+			Rules:           []string{"docs/rules/cr.md"},
+			TrustBoundaries: []string{"cli-args"},
+			ReadOnly:        true,
 			Agents: []dispatch.AgentPref{
 				{Harness: "codex", Model: "gpt-5", Effort: "high"},
 			},
@@ -57,20 +59,28 @@ func TestWriteJSONDeterministicAndNoHTMLEscape(t *testing.T) {
 	if decoded["command"] != "status" || decoded["ok"] != true {
 		t.Errorf("unexpected envelope header: %+v", decoded)
 	}
+	hintMap, _ := decoded["dispatch_hint"].(map[string]any)
+	if hintMap == nil || hintMap["rules"] == nil || hintMap["trust_boundaries"] == nil {
+		t.Fatalf("expected rules and trust_boundaries serialized, got %+v", decoded["dispatch_hint"])
+	}
 
-	// Explicit schema version is preserved.
+	// Explicit schema version is preserved and empty optional hint fields are omitted.
 	var buf2 bytes.Buffer
 	env2 := dispatch.Envelope{
 		SchemaVersion: "custom.v4",
 		Command:       "status",
 		OK:            true,
 		Data:          map[string]any{},
+		DispatchHint:  &dispatch.Hint{Role: "clarify", ReadOnly: true},
 	}
 	if err := dispatch.WriteJSON(&buf2, env2); err != nil {
 		t.Fatalf("WriteJSON(custom) failed: %v", err)
 	}
 	if !strings.Contains(buf2.String(), `"schema_version": "custom.v4"`) {
 		t.Errorf("expected custom schema_version preserved, got:\n%s", buf2.String())
+	}
+	if strings.Contains(buf2.String(), `"rules"`) || strings.Contains(buf2.String(), `"trust_boundaries"`) {
+		t.Errorf("expected empty rules/trust_boundaries omitted, got:\n%s", buf2.String())
 	}
 }
 
