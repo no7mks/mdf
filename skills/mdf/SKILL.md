@@ -47,7 +47,7 @@ disable-model-invocation: true
   - 全局未同步、认证失败或顶层列表不全仍整体标 `unknown`；单项读取不全或有效来源段含未核实依赖仅标关联项 `unknown`（未确认时无法区分未同步与已移除，可显式删除来源段对应缺口解除）且不影响无关项。`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项保持 `ready: false`，已满足或明确解除后 `tree`/`start` 一致放行。
 - **Bug 直启修复与回归核验（`$mdf fix`）**：
   - `$mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]` 校验待办无阻塞 `[Bug]` 后建树（或原位补齐已删交付绑定）并委托交付流推进。
-  - 若 Bug 正文声明 `Regression: <mod>:<test>` 或传入 `--require-test <mod>:<test>`，`$mdf verify` 在原完整 suite 中单次顺带采集目标实跑状态并在 `pr`/`merge` 真实写动作前只读复核（`skip`/过滤/缺报告均拦截且不盲目重复跑测；缺采集时运行一次 `$mdf verify --no-cache --require-test <mod>:<test>` 并在 `W != H` 时提交后重试即可恢复）；未声明必测项时默认放行并在 `warnings` 中明示 `no_regression_test_declared`。
+  - 若 Bug 正文声明 `Regression: <mod>:<test>` 或传入 `--require-test <mod>:<test>`，`verify`/`status`/`next`/`deliver`/`pr`/`merge` 共用必测判定（`verify`/`pr`/`merge` 传入仅当次生效，`fix` 会写入绑定）；缺采集时交付流自动定向补跑一次所属完整 suite，失败/跳过/缺失即列测试与原因并停止；未声明必测项时默认放行并在 `warnings` 中明示 `no_regression_test_declared`。
 - **开工绑定、分片交付与防误关收口**：
   - `$mdf start <#id> [<branch>]` 直接按远端状态校验开工，`$mdf start <branch> [--from support/<M.m>] --issue <#id>` 保留目标基线与单号绑定；无 Forge 远端本地仓离线记单并在 JSON `warnings` 明示未同步（`stderr` 为空）；缺少 Preview 状态或写权限时诚实降级为 `Open/Closed + 左前缀` 放行。
   - 同一工作项拆多 PR 分片交付时传 `--partial`：PR 标题/正文与合并消息仅用 `Ref #<id>`，自动拦截 `Closes`/`Fixes`/`Resolves` 等自动关单关键字。
@@ -89,8 +89,8 @@ disable-model-invocation: true
 
 - **确定性静态检查（`$mdf check`）**：`$mdf check [--full|--strict] [--against <ref>]` 默认按分支增量校验并隔离历史旧账（别名 `$mdf validate` 默认 `--full`），`--full`/`--strict` 覆盖全仓 7 类规则（`config.missing_ref`、`dead_link`、`changelog.invalid`、`unowned_source`、`undocumented_module`、`tracks.empty`、`orphan_fact_doc`）及激活态对称双端 Pin 核验。
 - **增量模块验证（`$mdf verify`）**：`$mdf verify [--plan] [--against <ref>] [--full] [--no-cache] [--module <name>...] [--require-test <mod>:<test>...] [--jobs <n>] [--no-fail-fast] [--coverage-min <pct>] [--rerun-failed [--junit <path>]] [--candidate <worktree|head>]` 按前后配置、外部契约与正反向 `depends_on` 闭包计算受影响模块并按拓扑波次执行 `test_cmd`/`lint_cmd`。
-- **硬隔离与保守展开边界**：纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
-- **缓存与复跑防假绿纪律**：较新失败立即覆盖旧绿灯、运行期文件变动不写缓存；`--rerun-failed` 与窄范围 `--module` 仅用于定位复测，不冒充完整套件通过；Bug `Regression:` 与 `--require-test` 须在原完整套件内实跑通过，跳过或过滤即拦截。
+- **硬隔离与保守展开边界**：无额外必测义务时纯文档与受管薄入口改动零应用测试派发；未归属模块的非隔离根文件（如 `Makefile`、`.github/workflows/*`）自动保守展开全模块验证；配置了 `extra_inputs` 的路径变更仅重算对应模块。
+- **缓存与复跑防假绿纪律**：较新失败或有效 JUnit 明确失败（即使退出 0）立即判失败并覆盖旧绿灯，运行期变动不写缓存；`--rerun-failed` 与 `--module` 不冒充完整套件；无必测不强制产 XML、普通 skip 不当失败；必测须在原完整套件内按包实跑通过。
 
 <!-- SLOT:3.1:END -->
 

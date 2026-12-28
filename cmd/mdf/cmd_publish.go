@@ -234,7 +234,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 		return errcode.New(errcode.ErrInvalidUsage, "flag --require-checks is forbidden when merge_mode is 'local'")
 	}
 
-	commitsClient, hasForge, err := resolveCommitChecksClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
+	commitsClient, hasForge, forgeProvider, err := resolveCommitChecksClient(deps, gitRunner, execRunner, repo.Root, workDir, parsed.repoSlug, parsed.repoRef)
 	if err != nil {
 		return err
 	}
@@ -255,7 +255,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	}
 
 	if supportTarget != "" {
-		return runPublishSupport(ctx, bg, repo, eff, probeRes, supportTarget, parsed, hasForge, gitRunner, watchFn)
+		return runPublishSupport(ctx, bg, repo, eff, probeRes, supportTarget, parsed, hasForge, forgeProvider, gitRunner, watchFn)
 	}
 
 	// Trunk release mode: must be on a release/* branch.
@@ -302,6 +302,7 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 		RequireChecks: parsed.requireChecks,
 		HasForge:      hasForge,
 		RepoSlug:      parsed.repoSlug,
+		ForgeProvider: forgeProvider,
 		DryRun:        parsed.dryRun,
 		PersistMeta:   true,
 		Runner:        gitRunner,
@@ -322,6 +323,7 @@ func runPublishSupport(
 	supportTarget string,
 	parsed publishCLIArgs,
 	hasForge bool,
+	forgeProvider string,
 	gitRunner gitprobe.GitRunner,
 	watchFn func(context.Context, string, bool) (release.CommitCIOutcome, error),
 ) error {
@@ -401,6 +403,7 @@ func runPublishSupport(
 		RequireChecks: parsed.requireChecks,
 		HasForge:      hasForge,
 		RepoSlug:      parsed.repoSlug,
+		ForgeProvider: forgeProvider,
 		DryRun:        parsed.dryRun,
 		PersistMeta:   false,
 		Runner:        gitRunner,

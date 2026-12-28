@@ -209,9 +209,15 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	_, cfgDeleted := deletedFileSet[".mdf/config.yaml"]
 	cfgTouched := cfgChanged || cfgDeleted
 
-	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, in.BaseTree, changedSet, deletedPaths, idx)
+	var baseIdx *factindex.Index
+	if cfgTouched && in.BaseConfig != nil && configFactDocMappingChanged(in.Config, *in.BaseConfig) {
+		baseIdx = factindex.BuildTreeOnly(*in.BaseConfig, in.BaseTree)
+	}
 
-	// Direct docs to fully check: changed/added checked Markdown + affected modules' FactDocs.
+	affectedModules := computeAffectedModules(in.Config, in.BaseConfig, cfgTouched, baseIdx, changedSet, deletedPaths, idx)
+
+	// Direct docs to fully check: changed/added checked Markdown + affected modules' FactDocs
+	// + docs newly admitted into checked Markdown by a .mdf/config.yaml mapping change.
 	directDocs := make(map[string]struct{})
 	for p := range changedSet {
 		if _, ok := idx.FactDocs[p]; ok {
@@ -223,6 +229,26 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 	for mod := range affectedModules {
 		for _, d := range idx.ModuleFactDocs[mod] {
 			directDocs[d] = struct{}{}
+		}
+	}
+	if cfgTouched && (baseIdx != nil || in.BaseConfig == nil) {
+		for _, curSet := range []map[string]struct{}{idx.FactDocs, idx.OrdinaryCheckDocs} {
+			for d := range curSet {
+				if !scope.IsThirdPartyAgentSkillPath(d) || idx.SkipsOutboundLinks(d) {
+					continue
+				}
+				if baseIdx == nil {
+					directDocs[d] = struct{}{}
+					continue
+				}
+				_, wasChecked := baseIdx.FactDocs[d]
+				if !wasChecked {
+					_, wasChecked = baseIdx.OrdinaryCheckDocs[d]
+				}
+				if !wasChecked || baseIdx.SkipsOutboundLinks(d) {
+					directDocs[d] = struct{}{}
+				}
+			}
 		}
 	}
 
@@ -414,7 +440,7 @@ func collectRemovedAnchors(
 			continue
 		}
 		tEntry, tOK := targetTree.Get(p)
-		if !tOK || bEntry.OID == tEntry.OID {
+		if !tOK || !factindex.IsRegularMode(tEntry.Mode) || bEntry.OID == tEntry.OID {
 			continue
 		}
 		modDocs = append(modDocs, p)
@@ -511,45 +537,47 @@ func scanUnchangedDocsForBranchBreakages(
 				var local []Finding
 
 				// 1) Links newly broken by deleted files, emptied directories, or removed heading anchors (zero historical leaks).
-				for _, link := range pm.Links {
-					if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
-						continue
-					}
-					target := link.TargetPath
-					if target == "" || target == "." {
-						continue
-					}
-					_, fileSurvives := targetTree.Get(target)
-					_, dirSurvives := idx.DirSet[target]
-					if fileSurvives || dirSurvives {
-						if fileSurvives && link.Anchor != "" {
-							if rem := removedAnchors[target]; rem != nil {
-								if _, wasRemoved := rem[link.Anchor]; wasRemoved {
-									local = append(local, Finding{
-										Rule:    RuleDeadLink,
-										Path:    docPath,
-										Line:    link.Line,
-										Message: fmt.Sprintf("broken link %q: heading anchor #%s not found in %s", link.RawDest, link.Anchor, target),
-									})
+				if !idx.SkipsOutboundLinks(docPath) {
+					for _, link := range pm.Links {
+						if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
+							continue
+						}
+						target := link.TargetPath
+						if target == "" || target == "." {
+							continue
+						}
+						_, fileSurvives := targetTree.Get(target)
+						_, dirSurvives := idx.DirSet[target]
+						if fileSurvives || dirSurvives {
+							if fileSurvives && link.Anchor != "" {
+								if rem := removedAnchors[target]; rem != nil {
+									if _, wasRemoved := rem[link.Anchor]; wasRemoved {
+										local = append(local, Finding{
+											Rule:    RuleDeadLink,
+											Path:    docPath,
+											Line:    link.Line,
+											Message: fmt.Sprintf("broken link %q: heading anchor #%s not found in %s", link.RawDest, link.Anchor, target),
+										})
+									}
 								}
 							}
+							continue
 						}
-						continue
-					}
-					if _, wasDeletedFile := deletedFileSet[target]; wasDeletedFile {
-						local = append(local, Finding{
-							Rule:    RuleDeadLink,
-							Path:    docPath,
-							Line:    link.Line,
-							Message: fmt.Sprintf("broken link %q: target file %q was deleted on this branch", link.RawDest, target),
-						})
-					} else if _, wasDeletedDir := deletedAncestorDirs[target]; wasDeletedDir {
-						local = append(local, Finding{
-							Rule:    RuleDeadLink,
-							Path:    docPath,
-							Line:    link.Line,
-							Message: fmt.Sprintf("broken link %q: target directory %q became empty on this branch", link.RawDest, target),
-						})
+						if _, wasDeletedFile := deletedFileSet[target]; wasDeletedFile {
+							local = append(local, Finding{
+								Rule:    RuleDeadLink,
+								Path:    docPath,
+								Line:    link.Line,
+								Message: fmt.Sprintf("broken link %q: target file %q was deleted on this branch", link.RawDest, target),
+							})
+						} else if _, wasDeletedDir := deletedAncestorDirs[target]; wasDeletedDir {
+							local = append(local, Finding{
+								Rule:    RuleDeadLink,
+								Path:    docPath,
+								Line:    link.Line,
+								Message: fmt.Sprintf("broken link %q: target directory %q became empty on this branch", link.RawDest, target),
+							})
+						}
 					}
 				}
 
@@ -590,7 +618,7 @@ func computeAffectedModules(
 	cfg config.RepoConfig,
 	baseCfg *config.RepoConfig,
 	cfgTouched bool,
-	baseTree gitprobe.TreeView,
+	baseIdx *factindex.Index,
 	changedSet map[string]struct{},
 	deletedPaths []string,
 	idx *factindex.Index,
@@ -607,8 +635,7 @@ func computeAffectedModules(
 					affected[name] = struct{}{}
 				}
 			}
-			if configFactDocMappingChanged(cfg, *baseCfg) {
-				baseIdx := factindex.BuildTreeOnly(*baseCfg, baseTree)
+			if baseIdx != nil {
 				for name := range cfg.Modules {
 					if len(baseIdx.ModuleFactDocs[name]) > 0 && len(idx.ModuleFactDocs[name]) == 0 {
 						affected[name] = struct{}{}
