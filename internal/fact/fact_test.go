@@ -871,6 +871,23 @@ modules:
 	}
 }
 
+func TestFactSourceCandidatesFollowOwnership(t *testing.T) {
+	t.Parallel()
+	cfg := "trunk: v4\nmodules:\n  app:\n    path: pkg/app\n"
+	files := map[string]string{"pkg/app/main.go": "package app", "pkg/app/keep.go": "package app"}
+	// A config-only rename changes ownership even when all source blobs match.
+	rep, err := runMemAudit(t, newMemGitRunner(), cfg, strings.Replace(cfg, "  app:", "  renamed:", 1), files, files)
+	if err != nil || !slices.Equal(rep.ImpactedSources, []string{"pkg/app/keep.go", "pkg/app/main.go"}) {
+		t.Fatalf("config-only reassignment: sources=%v err=%v", rep.ImpactedSources, err)
+	}
+	// A file move must keep both endpoints and exclude incidental documentation.
+	moved := map[string]string{"pkg/app/new.go": "package app", "pkg/app/keep.go": "package app", "docs/guide.md": "# Guide"}
+	rep, err = runMemAudit(t, newMemGitRunner(), cfg, cfg, files, moved)
+	if err != nil || !slices.Equal(rep.ImpactedSources, []string{"pkg/app/main.go", "pkg/app/new.go"}) {
+		t.Fatalf("source move: sources=%v err=%v", rep.ImpactedSources, err)
+	}
+}
+
 func TestDeletedSurfaceWholeModuleAndSilentStrip(t *testing.T) {
 	t.Parallel()
 
