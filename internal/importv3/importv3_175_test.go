@@ -736,6 +736,83 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 		if len(cfg.Contracts) != 0 {
 			t.Fatalf("non-translatable Python class contracts must not widen or guess, got %v", cfg.Contracts)
 		}
+		if strings.Contains(strings.Join(plan.UnmappedItems, "\n"), "literal directory not expanded") {
+			t.Fatalf("unmapped_items mislabeled non-translatable class as literal directory: %v", plan.UnmappedItems)
+		}
+	})
+
+	t.Run("review4_contract_trailing_hyphen_class_degrades", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "api/a.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/123.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/-version.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/sub/deep.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/note.txt", "note\n")
+		writeFile(t, repo, "api/control.json", "{\"ok\":true}\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n  - \"api/control.json\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    contracts:
+      - "api/[a-zA-Z0-9_-]*.proto"
+      - "api/[!0-9-]*.proto"
+      - "api/control.json"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed trailing hyphen contract classes")
+
+		// Plan must NOT abort with ERR_CONFIG_INVALID; valid api/control.json stays mapped.
+		snap := testutil.SnapshotDir(t, repo)
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed on valid v3 trailing-hyphen contract class: %v", err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap)
+		for _, pat := range []string{"api/[a-zA-Z0-9_-]*.proto", "api/[!0-9-]*.proto"} {
+			if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", pat, "explicit"); !ok {
+				t.Fatalf("missing needs_adaptation diff for %s: %+v", pat, plan.AdaptationDiffs)
+			}
+			um := strings.Join(plan.UnmappedItems, "\n")
+			if !strings.Contains(um, "not expanded: "+pat) || strings.Contains(um, "literal directory not expanded: "+pat) {
+				t.Fatalf("unmapped_items should neutrally say 'not expanded' for %s: %v", pat, plan.UnmappedItems)
+			}
+		}
+		// Apply succeeds keeping valid api/control.json without widening contracts; 2nd run noop.
+		res1, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res1.Applied {
+			t.Fatalf("apply 1 failed: res=%+v err=%v", res1, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Contracts, ","); got != "api/control.json" {
+			t.Fatalf("cfg.Contracts = %q, want %q", got, "api/control.json")
+		}
+		res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res2.Noop || res2.Applied {
+			t.Fatalf("apply 2 expected noop: res=%+v err=%v", res2, err)
+		}
+
+		// Path-safety negative (#103): escaping path still fails with ERR_CONFIG_INVALID and zero writes.
+		origMod := readFileStr(t, repo, ".mdf/modules.yaml")
+		writeFile(t, repo, ".mdf/modules.yaml", strings.Replace(origMod, `"api/control.json"`, `"../escape.proto"`, 1))
+		snapBad := testutil.SnapshotDir(t, repo)
+		_, err = Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+		testutil.AssertRepoUnchanged(t, repo, snapBad)
+		writeFile(t, repo, ".mdf/modules.yaml", origMod)
+		rec, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !rec.Noop || rec.Applied {
+			t.Fatalf("recovery rerun expected noop: res=%+v err=%v", rec, err)
+		}
 	})
 
 	t.Run("review3_dir_with_metachar_extra_inputs", func(t *testing.T) {

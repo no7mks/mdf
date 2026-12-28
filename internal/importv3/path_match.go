@@ -241,7 +241,7 @@ func expandContractsPattern(raw string, tree gitprobe.TreeView, dirs map[string]
 		return nil, kind, fmt.Sprintf("contracts pattern %q uses Python fnmatchcase character class syntax (literal '^', leading ']', or unclosed '[') that cannot be translated equivalently to Go segment glob; not expanded to avoid widening or omission—list explicit contract file paths in .mdf/config.yaml contracts:", raw), nil
 	}
 	if _, err := factindex.MatchSegmentGlob(goPat, ""); err != nil {
-		return nil, kind, "", errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("invalid v3 contract glob %q: %v", raw, err))
+		return nil, kind, fmt.Sprintf("contracts pattern %q cannot be matched equivalently by Go segment glob (%v); not expanded to avoid widening or omission—list explicit contract file paths in .mdf/config.yaml contracts:", raw, err), nil
 	}
 	for _, f := range globFiles {
 		if ok, mErr := factindex.MatchSegmentGlob(goPat, f); mErr == nil && ok {
@@ -606,7 +606,7 @@ func enrichWithCandidateIndex(
 	// 1. Evaluate path match records against strict v3 sets, effective v4 coverage, and candidate index ownership.
 	for _, rec := range an.PathRecords {
 		if rec.DirNonMatchNote != "" {
-			outUnmapped = append(outUnmapped, fmt.Sprintf("%s literal directory not expanded: %s", rec.SourceKey, rec.Pattern))
+			outUnmapped = append(outUnmapped, fmt.Sprintf("%s not expanded: %s", rec.SourceKey, rec.Pattern))
 			outDiffs = append(outDiffs, AdaptationDiff{
 				SourceKey: rec.SourceKey,
 				Original:  rec.Pattern,
@@ -805,7 +805,11 @@ func enrichWithCandidateIndex(
 			outUnmapped = append(outUnmapped, fmt.Sprintf("%s (%s): %s", rec.SourceKey, rec.PatternKind, rec.Pattern))
 		case "extra_inputs":
 			parts = append(parts, fmt.Sprintf("fix: after apply, maintain modules.%s.extra_inputs manually for future matching files (hard-isolated files matched explicitly are preserved alongside directory prefixes; non-isolated paths already covered by the module are omitted)", rec.Module))
-			outUnmapped = append(outUnmapped, fmt.Sprintf("%s non-equivalent glob expanded (future matches must be added to extra_inputs): %s", rec.SourceKey, rec.Pattern))
+			if rec.HasIsolatedSupplement {
+				outUnmapped = append(outUnmapped, fmt.Sprintf("%s directory prefix kept with explicit hard-isolated entries (add future new hard-isolated files manually): %s", rec.SourceKey, rec.Pattern))
+			} else {
+				outUnmapped = append(outUnmapped, fmt.Sprintf("%s non-equivalent glob expanded (future matches must be added to extra_inputs): %s", rec.SourceKey, rec.Pattern))
+			}
 		}
 
 		outDiffs = append(outDiffs, AdaptationDiff{
