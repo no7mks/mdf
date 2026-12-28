@@ -1624,6 +1624,31 @@ func TestReconcileBreakingFooterAndFalsePositiveGuards(t *testing.T) {
 			t.Fatalf("expected patch warning against v1.1.0, got %+v", resPatch.VersionAdvice)
 		}
 
+		// Adding reachable v1.0.0 directly on X must NOT let group X mask group Y's newer v1.1.0
+		// when disambiguating with explicit --from-commit Y.
+		runGitRel(t, repo, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", xCommit)
+		snapX := testutil.SnapshotDir(t, repo)
+		for _, badVer := range []string{"1.0.9", "1.1.0"} {
+			_, err = ResolveLastTag(ResolveLastTagOptions{
+				RepoDir: repo, TargetRef: "v4", Cutpoint: headCross, Version: badVer, FromCommit: yCommit,
+			})
+			testutil.AssertErrCode(t, err, ErrReleaseInvalid)
+			if err != nil && !strings.Contains(err.Error(), "v1.1.0") {
+				t.Fatalf("with v1.0.0 on X, version %s error %q should name v1.1.0", badVer, err.Error())
+			}
+			testutil.AssertRepoUnchanged(t, repo, snapX)
+		}
+		resPatchY, err := Reconcile(ReconcileOptions{
+			RepoRoot: repo, CommonDir: info.CommonDir, Branch: "release/v1.1.1",
+			TargetRef: "v4", Slug: "release-v1.1.1", Version: "1.1.1", FromCommit: yCommit, Date: "2026-12-28", DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("criss-cross 1.1.1 from Y Reconcile failed: %v", err)
+		}
+		if resPatchY.VersionAdvice == nil || resPatchY.VersionAdvice.PreviousVersion != "v1.1.0" || resPatchY.VersionAdvice.ActualBump != "patch" || resPatchY.VersionAdvice.Sufficient {
+			t.Fatalf("with v1.0.0 on X, 1.1.1 from Y must warn patch against v1.1.0, got %+v", resPatchY.VersionAdvice)
+		}
+
 		// B) Fragment with empty issue ref `issues: ""` and digit-leading summary must terminate cleanly.
 		fragRepo, _ := initRelRepoWithBare(t)
 		runGitRel(t, fragRepo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0", "HEAD")

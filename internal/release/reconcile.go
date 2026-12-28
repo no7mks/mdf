@@ -468,46 +468,54 @@ func resolveAmbiguousFloorTag(r gitprobe.GitRunner, dir string, cands []tagCandi
 		}
 	}
 
-	var inC, outC []tagCandidate
+	// Evaluate reachable-tag precedence independently per maximal merge-base group so an older
+	// reachable tag in group X never hides a newer tag/root in group Y.
+	groups := make(map[string][]tagCandidate)
+	var groupKeys []string
 	for _, c := range selected {
-		if c.inC {
-			inC = append(inC, c)
-		} else {
-			outC = append(outC, c)
+		if _, ok := groups[c.baseOID]; !ok {
+			groupKeys = append(groupKeys, c.baseOID)
 		}
+		groups[c.baseOID] = append(groups[c.baseOID], c)
 	}
-	if len(inC) > 0 {
-		var floor *localTagInfo
-		for i := range inC {
-			if floor == nil || CompareSemVer(inC[i].tag.SemVer, floor.SemVer) > 0 {
-				cp := inC[i].tag
-				floor = &cp
+	sort.Strings(groupKeys)
+
+	var floor *localTagInfo
+	for _, key := range groupKeys {
+		grp := groups[key]
+		var inC, outC []tagCandidate
+		for _, c := range grp {
+			if c.inC {
+				inC = append(inC, c)
+			} else {
+				outC = append(outC, c)
 			}
 		}
-		return floor, nil
-	}
-	if len(outC) == 0 {
-		return nil, nil
-	}
-
-	// For divergent outC tags, take minimal root commits so side support/* patch tags off a
-	// divergent release branch do not inflate the floor.
-	roots, err := filterExtremeCommits(r, dir, uniqueCandidateCommits(outC), false)
-	if err != nil {
-		return nil, err
-	}
-	rootSet := make(map[string]bool, len(roots))
-	for _, oid := range roots {
-		rootSet[oid] = true
-	}
-	var floor *localTagInfo
-	for i := range outC {
-		if !rootSet[outC[i].tag.CommitOID] {
-			continue
+		var effective []tagCandidate
+		if len(inC) > 0 {
+			effective = inC
+		} else {
+			// For divergent outC tags, take minimal root commits so side support/* patch tags off a
+			// divergent release branch do not inflate the floor.
+			roots, err := filterExtremeCommits(r, dir, uniqueCandidateCommits(outC), false)
+			if err != nil {
+				return nil, err
+			}
+			rootSet := make(map[string]bool, len(roots))
+			for _, oid := range roots {
+				rootSet[oid] = true
+			}
+			for _, c := range outC {
+				if rootSet[c.tag.CommitOID] {
+					effective = append(effective, c)
+				}
+			}
 		}
-		if floor == nil || CompareSemVer(outC[i].tag.SemVer, floor.SemVer) > 0 {
-			cp := outC[i].tag
-			floor = &cp
+		for i := range effective {
+			if floor == nil || CompareSemVer(effective[i].tag.SemVer, floor.SemVer) > 0 {
+				cp := effective[i].tag
+				floor = &cp
+			}
 		}
 	}
 	return floor, nil
