@@ -290,6 +290,7 @@ func (m *inMemForgeClient) CreatePR(_ context.Context, in forge.CreatePRInput) (
 func (m *inMemForgeClient) UpdatePR(_ context.Context, prNumber int, in forge.UpdatePRInput) (forge.PullRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.counts["updatePR"]++
 	for i := range m.prs {
 		if m.prs[i].Number == prNumber {
 			if in.Title != nil {
@@ -2386,5 +2387,311 @@ func TestWorkItemCLI_JotSanitizeAndPlatformHints_179(t *testing.T) {
 	code, out, errS = runInProcCLI(reg, repoDir, "rfc", "#71", "--finalize", "--owner-confirmed", "--reviewers", "one,two", "--repo", "acme-test/synth")
 	if code != 0 || errS != "" || !strings.Contains(out, `"[FINAL] explicit reviewers"`) {
 		t.Fatalf("trailing newline blocked v2 finalize: code=%d out=%s err=%s", code, out, errS)
+	}
+}
+
+type countingExecRunner struct {
+	mu      sync.Mutex
+	fetches int
+	pushes  int
+	base    forge.ExecRunner
+}
+
+func (c *countingExecRunner) Run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	if name == "git" {
+		c.mu.Lock()
+		for _, a := range args {
+			if a == "fetch" {
+				c.fetches++
+				break
+			}
+			if a == "push" {
+				c.pushes++
+				break
+			}
+		}
+		c.mu.Unlock()
+	}
+	return c.base.Run(ctx, dir, env, stdin, name, args...)
+}
+
+func (c *countingExecRunner) reset() {
+	c.mu.Lock()
+	c.fetches, c.pushes = 0, 0
+	c.mu.Unlock()
+}
+
+func TestWorkItemCLI_PartialAutoCloseMatrix_182(t *testing.T) {
+	t.Parallel()
+
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "go test ./pkg/app"
+    docs:
+      - docs/system/app.md
+`
+	baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+	writeFileDel(t, repoDir, "go.mod", "module example.com/synth\n\ngo 1.23\n")
+	testCountFile := filepath.Join(t.TempDir(), "test-runs.log")
+	writeFileDel(t, repoDir, "pkg/app/app.go", "package app\n\nfunc Val() int { return 1 }\n")
+	writeFileDel(t, repoDir, "pkg/app/app_test.go", fmt.Sprintf("package app\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc TestVal(t *testing.T) {\n\tif f, err := os.OpenFile(%q, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil { _, _ = f.WriteString(\"run\\n\"); _ = f.Close() }\n\tif Val() < 1 { t.Fatal() }\n}\n", testCountFile))
+	readRunCount := func() int {
+		b, _ := os.ReadFile(testCountFile)
+		return strings.Count(string(b), "run\n")
+	}
+	writeFileDel(t, repoDir, "docs/system/app.md", "# App\n\n`pkg/app/app.go` exposes Val().\n")
+	runGitDel(t, repoDir, "add", ".")
+	runGitDel(t, repoDir, "commit", "-m", "chore: initial app")
+	runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+	runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+	mc := newInMemForgeClient(map[string]forge.WorkItem{
+		"#42": {ID: "#42", Number: 42, Title: "[FINAL] main task", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog},
+		"#43": {ID: "#43", Number: 43, Title: "[FINAL] other task", State: "open", Kind: forge.KindPRP, Status: forge.StatusBacklog},
+	})
+	execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+	prDeps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: mc}
+	reg := NewRegistry()
+	reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: mc}))
+	reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+	reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+	reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+	reg.Register(newPRCommand(prDeps))
+	reg.Register(newMergeCommand(prDeps))
+	reg.Register(newDeliverCommand(prDeps))
+
+	// --- P1-1: Bound #42 cross-issue + unbound branch + merge message ---
+	code, out, errS := runInProcCLI(reg, repoDir, "start", "#42", "feat/42-p1", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("start #42: %d %s %s", code, out, errS)
+	}
+	wt42 := filepath.Join(baseDir, "repo-worktrees", "feat-42-p1")
+	writeFileDel(t, wt42, "pkg/app/app.go", "package app\n\nfunc Val() int { return 2 }\n")
+	runGitDel(t, wt42, "add", ".")
+	runGitDel(t, wt42, "commit", "-m", "feat: part 1")
+	passAllThreeInProc(t, reg, wt42)
+	h42 := runGitDel(t, wt42, "rev-parse", "HEAD")
+
+	snap42 := testutil.SnapshotDir(t, baseDir)
+	execSpy.reset()
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: part 1", "--body", "Fixes #43", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if !strings.Contains(errS, "#43") || !strings.Contains(errS, "Ref #43") {
+		t.Fatalf("cross-issue error missing details: %s", errS)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap42)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["createPR"] != 0 || mc.counts["updatePR"] != 0 {
+		t.Fatalf("cross-issue partial wrote externally: fetches=%d pushes=%d create=%d update=%d", execSpy.fetches, execSpy.pushes, mc.counts["createPR"], mc.counts["updatePR"])
+	}
+
+	// Merge message with cross-issue keyword.
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--partial", "-m", "Resolves #43", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snap42)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["mergePR"] != 0 {
+		t.Fatalf("merge --partial wrote externally")
+	}
+
+	// --- P1-2: Existing open PR #10 active body closes #42 while draft body uses Ref #42 ---
+	mc.prs = append(mc.prs, forge.PullRequest{
+		Number: 10, State: "open", SameRepo: true, HeadRef: "feat/42-p1", BaseRef: "v4",
+		HeadSHA: h42, Title: "feat: part 1", Body: "Closes #42",
+	})
+	execSpy.reset()
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	if !strings.Contains(errS, "PR #10") || !strings.Contains(errS, "Ref #42") {
+		t.Fatalf("existing PR error missing PR #10 guidance: %s", errS)
+	}
+	testutil.AssertRepoUnchanged(t, baseDir, snap42)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["updatePR"] != 0 || mc.counts["createPR"] != 0 {
+		t.Fatalf("existing PR partial wrote externally: fetches=%d pushes=%d update=%d create=%d", execSpy.fetches, execSpy.pushes, mc.counts["updatePR"], mc.counts["createPR"])
+	}
+	// Also --dry-run and merge --partial must block with zero fetch/write.
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--dry-run", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	code, out, errS = runInProcCLI(reg, wt42, "merge", "--partial", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snap42)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["mergePR"] != 0 {
+		t.Fatalf("dry-run/merge existing PR partial wrote externally")
+	}
+
+	// Paired recovery: update PR #10 body to Ref #42 -> same command pushes & updates!
+	mc.prs[0].Body = "Ref #42"
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "updated"`) {
+		t.Fatalf("paired recovery pr --partial failed: %d %s %s", code, out, errS)
+	}
+	if mc.counts["updatePR"] != 1 {
+		t.Fatalf("expected UpdatePR count == 1 after recovery, got %d", mc.counts["updatePR"])
+	}
+
+	// --- #182 Finding 6: binding.Partial + stale refs/remotes/origin/v4 -> deliver --yolo MUST NOT fetch before rejecting ---
+	b42, ok42, bErr42 := workitem.ReadDeliveryBinding(filepath.Join(repoDir, ".git"), "feat-42-p1")
+	if bErr42 != nil || !ok42 {
+		t.Fatalf("read binding feat-42-p1: ok=%v err=%v", ok42, bErr42)
+	}
+	b42.Partial = true
+	if err := workitem.WriteDeliveryBinding(filepath.Join(repoDir, ".git"), "feat-42-p1", b42); err != nil {
+		t.Fatal(err)
+	}
+	// Advance bare origin/v4 by an unrelated commit without fetching in wt42.
+	advDir := t.TempDir()
+	runGitDel(t, advDir, "clone", "-b", "v4", bareDir, "adv")
+	advRepo := filepath.Join(advDir, "adv")
+	writeFileDel(t, advRepo, "UNRELATED.txt", "target moved\n")
+	runGitDel(t, advRepo, "add", "UNRELATED.txt")
+	runGitDel(t, advRepo, "commit", "-m", "chore: advance v4")
+	runGitDel(t, advRepo, "push", "origin", "v4")
+
+	mc.prs[0].Body = "Closes #42"
+	snapStale := testutil.SnapshotDir(t, baseDir)
+	execSpy.reset()
+	updBefore := mc.counts["updatePR"]
+	code, out, errS = runInProcCLI(reg, wt42, "deliver", "--yolo", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snapStale)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["updatePR"] != updBefore {
+		t.Fatalf("binding.Partial deliver with stale tracking ref wrote externally: fetches=%d pushes=%d updatePR=%d (before %d)", execSpy.fetches, execSpy.pushes, mc.counts["updatePR"], updBefore)
+	}
+	// Paired recovery: fix PR #10 body -> deliver --yolo succeeds with followup pr watch --partial.
+	mc.prs[0].Body = "Ref #42"
+	code, out, errS = runInProcCLI(reg, wt42, "deliver", "--yolo", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "submitted"`) || !strings.Contains(out, `"--partial"`) {
+		t.Fatalf("paired recovery deliver --yolo partial failed: %d %s %s", code, out, errS)
+	}
+
+	// Unbound branch with commit subject "Closes #42: part 1".
+	code, out, errS = runInProcCLI(reg, repoDir, "start", "feat/unbound-partial")
+	if code != 0 || errS != "" {
+		t.Fatalf("start unbound: %d %s %s", code, out, errS)
+	}
+	wtUnbound := filepath.Join(baseDir, "repo-worktrees", "feat-unbound-partial")
+	writeFileDel(t, wtUnbound, "pkg/app/app.go", "package app\n\nfunc Val() int { return 3 }\n")
+	runGitDel(t, wtUnbound, "add", ".")
+	runGitDel(t, wtUnbound, "commit", "-m", "Closes #42: unbound part 1")
+	passAllThreeInProc(t, reg, wtUnbound)
+
+	snapUnb := testutil.SnapshotDir(t, baseDir)
+	execSpy.reset()
+	code, out, errS = runInProcCLI(reg, wtUnbound, "pr", "--partial", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+	testutil.AssertRepoUnchanged(t, baseDir, snapUnb)
+	if execSpy.fetches != 0 || execSpy.pushes != 0 || mc.counts["createPR"] != 0 {
+		t.Fatalf("unbound partial wrote externally")
+	}
+	// Paired recovery: explicit safe title passes!
+	code, out, errS = runInProcCLI(reg, wtUnbound, "pr", "--partial", "--title", "feat: unbound part 1", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "created"`) {
+		t.Fatalf("unbound recovery failed: %d %s %s", code, out, errS)
+	}
+
+	// --- P1-3: Feishu work item config + GitHub / GitLab subgroup origin through real resolveDeliveryClients & partial path ---
+	for _, tc := range []struct {
+		name      string
+		originURL string
+		badBody   string
+		safeBody  string
+	}{
+		{"feishu_plus_github", "https://github.com/acme/demo.git", "Ref PRP-1A2B\nCloses #42", "Ref PRP-1A2B\nRef #42"},
+		{"feishu_plus_github_slug_ref", "https://github.com/acme/demo.git", "Closes #42", "Ref acme/bug-fix#42"},
+		{"feishu_plus_gitlab_subgroup", "https://gitlab.example.com/org/sub/repo.git", "Ref PRP-1A2B\nImplemented #7", "Ref PRP-1A2B\nRef #7"},
+		{"feishu_plus_gitlab_multiref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5, #7", "Closes other/repo#5, other/repo#7"},
+		{"feishu_plus_gitlab_space_multiref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5 #7", "Closes other/repo#5 other/repo#7"},
+		{"feishu_plus_gitlab_slug_ref", "https://gitlab.example.com/org/sub/repo.git", "Closes other/repo#5 #7", "Ref acme/bug-fix#7"},
+		{"feishu_plus_gitlab_url", "https://gitlab.example.com/org/sub/repo.git", "Fixes https://gitlab.example.com/org/sub/repo/-/work_items/7", "Ref https://gitlab.example.com/org/sub/repo/-/work_items/7"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fRepo := testutil.InitTempGitRepo(t)
+			writeFileDel(t, fRepo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nfeishu_space_uri: https://acme.feishu.cn/wiki/space\n")
+			runGitDel(t, fRepo, "add", ".mdf/config.yaml")
+			runGitDel(t, fRepo, "commit", "-m", "chore: feishu config")
+			runGitDel(t, fRepo, "remote", "add", "origin", tc.originURL)
+			prCli, _, wiCli := resolveDeliveryClients(prWatchDeps{}, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo, "", forge.RepoRef{}, "https://acme.feishu.cn/wiki/space")
+			if wiCli == nil || wiCli.HasAutoCloseKeyword("Closes #42", "#42") {
+				t.Fatalf("expected Feishu wiClient to ignore git auto-close keywords, got %T", wiCli)
+			}
+			partialCli := resolvePartialAutoCloseClient(prCli, wiCli, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
+			err := workitem.ValidatePartialTitleBody(partialCli, "PRP-1A2B", "feat: part 1", tc.badBody)
+			testutil.AssertErrCode(t, err, workitem.ErrWorkItemBlocked)
+			if err := workitem.ValidatePartialTitleBody(partialCli, "PRP-1A2B", "feat: part 1", tc.safeBody); err != nil {
+				t.Fatalf("safe body %q rejected: %v", tc.safeBody, err)
+			}
+			// Local merge_mode (prClient == nil): message rejected then safe message recovers cleanly.
+			localCli := resolvePartialAutoCloseClient(nil, wiCli, gitprobe.ExecGitRunner{}, forge.OSExecRunner{}, fRepo, fRepo)
+			testutil.AssertErrCode(t, workitem.ValidatePartialMessage(localCli, "PRP-1A2B", tc.badBody), workitem.ErrWorkItemBlocked)
+			if err := workitem.ValidatePartialMessage(localCli, "PRP-1A2B", tc.safeBody); err != nil {
+				t.Fatalf("safe local message %q rejected: %v", tc.safeBody, err)
+			}
+		})
+	}
+
+	// --- P1-4: Already-merged PR short-circuits cleanly even if old PR text contained Closes #42 ---
+	mc.prs[0].State = "closed"
+	mc.prs[0].Merged = true
+	mc.prs[0].Body = "Closes #42"
+	runGitDel(t, repoDir, "fetch", "origin")
+	runGitDel(t, repoDir, "merge", "--no-ff", "origin/v4", "-m", "chore: sync v4")
+	runGitDel(t, repoDir, "merge", "--no-ff", h42, "-m", "Merge feat/42-p1")
+	runGitDel(t, repoDir, "push", "origin", "v4")
+	code, out, errS = runInProcCLI(reg, wt42, "pr", "--partial", "--title", "feat: p2", "--body", "Ref #42", "--no-watch", "--repo", "acme-test/synth")
+	if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
+		t.Fatalf("already-merged PR must short-circuit cleanly under --partial: %d %s %s", code, out, errS)
+	}
+
+	// --- #182 Round-2 Finding 2: binding.Partial with NO matching PR (and with NO Forge) still short-circuits stale bare merge with 0 test runs ---
+	for _, tc := range []struct {
+		name      string
+		useClient bool
+	}{
+		{"empty_forge_prs", true},
+		{"no_forge_bare_only", false},
+	} {
+		t.Run("partial_stale_landed_"+tc.name, func(t *testing.T) {
+			branch := "feat/land-" + tc.name
+			code, out, errS := runInProcCLI(reg, repoDir, "start", "#42", branch, "--partial", "--repo", "acme-test/synth")
+			if code != 0 || errS != "" {
+				t.Fatalf("start %s: %d %s %s", branch, code, out, errS)
+			}
+			slug := strings.ReplaceAll(branch, "/", "-")
+			wtLand := filepath.Join(baseDir, "repo-worktrees", slug)
+			writeFileDel(t, wtLand, "pkg/app/app.go", "package app\n\nfunc Val() int { return 9 }\n")
+			runGitDel(t, wtLand, "add", ".")
+			runGitDel(t, wtLand, "commit", "-m", "feat: landed "+tc.name)
+			hLand := runGitDel(t, wtLand, "rev-parse", "HEAD")
+
+			// Merge hLand into bare origin/v4 from an external clone WITHOUT fetching in wtLand (stale tracking ref).
+			extDir := t.TempDir()
+			runGitDel(t, extDir, "clone", "-b", "v4", bareDir, "ext")
+			extRepo := filepath.Join(extDir, "ext")
+			runGitDel(t, extRepo, "fetch", wtLand, hLand)
+			runGitDel(t, extRepo, "merge", "--no-ff", hLand, "-m", "Merge "+branch)
+			runGitDel(t, extRepo, "push", "origin", "v4")
+
+			localReg := reg
+			deliverArgs := []string{"deliver", "--yolo", "--repo", "acme-test/synth"}
+			if !tc.useClient {
+				localReg = NewRegistry()
+				noClientDeps := prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}
+				localReg.Register(newDeliverCommand(noClientDeps))
+				deliverArgs = []string{"deliver", "--yolo"}
+			}
+			runsBefore := readRunCount()
+			code, out, errS = runInProcCLI(localReg, wtLand, deliverArgs...)
+			if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_merged"`) {
+				t.Fatalf("%s expected already_merged, got code=%d out=%s err=%s", tc.name, code, out, errS)
+			}
+			if got := readRunCount() - runsBefore; got != 0 {
+				t.Fatalf("%s expected 0 test_cmd runs on landed partial branch, got %d", tc.name, got)
+			}
+		})
 	}
 }

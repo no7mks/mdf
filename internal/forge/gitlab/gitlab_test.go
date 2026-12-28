@@ -1345,11 +1345,45 @@ func TestGitLabWorkItemsLabelsReadbackAndBlockingBoundary(t *testing.T) {
 		if c.FormatWorkItemRef("7") != "#7" || c.FormatWorkItemRef("bad") != "" {
 			t.Errorf("FormatWorkItemRef mismatch")
 		}
-		if !c.HasAutoCloseKeyword("Implements org/sub/repo#7", "#7") || !c.HasAutoCloseKeyword("Fixes #7", "#7") {
+		if !c.HasAutoCloseKeyword("Implements org/sub/repo#7", "#7") || !c.HasAutoCloseKeyword("Fixes #7", "#7") || !c.HasAutoCloseKeyword("Closes https://gitlab.com/org/sub/repo/-/issues/7", "#7") {
 			t.Errorf("HasAutoCloseKeyword missed valid keyword")
 		}
-		if c.HasAutoCloseKeyword("Closes other/repo#7", "#7") || c.HasAutoCloseKeyword("Ref #7", "#7") || c.HasAutoCloseKeyword("Closes #70", "#7") {
+		for _, yes := range []string{
+			"Implemented #7",
+			"Closing #7",
+			"Fixing #7",
+			"Resolving #7",
+			"Implementing #7",
+			"Fixes issue #7",
+			"Closes issues #5, #7",
+			"Closes other/repo#5, #7",
+			"Closes other/repo#5 #7",
+			"Resolves other/repo#5 and #7",
+			"Fixes #1 issue #7",
+			"Part 1.Closes #7",
+			"Fixes https://gitlab.com/org/sub/repo/-/work_items/7",
+		} {
+			if !c.HasAutoCloseKeyword(yes, "#7") {
+				t.Errorf("HasAutoCloseKeyword missed GitLab default pattern %q", yes)
+			}
+		}
+		if c.HasAutoCloseKeyword("Closes other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5, other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5 other/repo#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes other/repo#5 ordinary #7", "#7") ||
+			c.HasAutoCloseKeyword("Ref acme/bug-fix#7", "#7") ||
+			c.HasAutoCloseKeyword("Closes acme/bug-fix#7", "#7") ||
+			c.HasAutoCloseKeyword("Ref #7", "#7") ||
+			c.HasAutoCloseKeyword("Closes #70", "#7") ||
+			c.HasAutoCloseKeyword("Closes https://other.example/org/sub/repo/-/issues/7", "#7") ||
+			c.HasAutoCloseKeyword("Closes https://gitlab.com/org/other/repo/-/issues/7", "#7") ||
+			c.HasAutoCloseKeyword("Fixes https://other.example/org/sub/repo/-/work_items/7", "#7") {
 			t.Errorf("HasAutoCloseKeyword false positive")
+		}
+		glSelf := &gitlab.Client{Repo: forge.RepoRef{Host: "gitlab.example.com", Owner: "org/sub", Name: "repo"}}
+		foundGL := glSelf.FindAutoCloseKeywords("Implements org/sub/repo#7, closes #7, fixes https://gitlab.example.com/org/sub/repo/-/issues/8, fixes https://gitlab.com/org/sub/repo/-/issues/9, ref #10")
+		if len(foundGL) != 2 || foundGL[0].Ref != "#7" || foundGL[1].Ref != "#8" {
+			t.Errorf("FindAutoCloseKeywords = %+v, want [#7 #8]", foundGL)
 		}
 		gotRefs := c.ExtractReferencedWorkItems("Ref #7, org/sub/repo#7, other/repo#8, foo#9, #10")
 		if strings.Join(gotRefs, ",") != "#7,#10" {

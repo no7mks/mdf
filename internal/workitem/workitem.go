@@ -267,17 +267,107 @@ func ListActiveDeliveries(commonDir string) map[string]string {
 	return out
 }
 
-// ValidatePartialTitleBody delegates platform-specific auto-close keyword detection to client
-// so --partial PRs/merges never accidentally close a multi-PR work item.
-func ValidatePartialTitleBody(client forge.WorkItemClient, itemID, title, body string) error {
-	if client == nil || strings.TrimSpace(itemID) == "" {
+func findAutoCloseMatches(client forge.WorkItemClient, itemID, text string) []forge.AutoCloseMatch {
+	if client == nil || text == "" {
 		return nil
 	}
-	if client.HasAutoCloseKeyword(title, itemID) {
-		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("partial delivery for %s forbids auto-closing keywords in title %q; use %q instead", itemID, strings.TrimSpace(title), "Ref "+client.FormatWorkItemRef(itemID)))
+	if finder, ok := client.(forge.AutoCloseFinder); ok {
+		return finder.FindAutoCloseKeywords(text)
 	}
-	if client.HasAutoCloseKeyword(body, itemID) {
-		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf("partial delivery for %s forbids auto-closing keywords in body; use %q instead", itemID, "Ref "+client.FormatWorkItemRef(itemID)))
+	cands := client.ExtractReferencedWorkItems(text)
+	if id := strings.TrimSpace(itemID); id != "" {
+		cands = append(cands, id)
+	}
+	seen := make(map[string]struct{}, len(cands))
+	var out []forge.AutoCloseMatch
+	for _, raw := range cands {
+		ref := strings.TrimSpace(raw)
+		if ref == "" {
+			continue
+		}
+		if norm := client.FormatWorkItemRef(ref); norm != "" {
+			ref = norm
+		}
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		if client.HasAutoCloseKeyword(text, ref) {
+			out = append(out, forge.AutoCloseMatch{Ref: ref, Match: ref})
+		}
+	}
+	return out
+}
+
+func formatAutoCloseMatches(matches []forge.AutoCloseMatch) (hits, suggestions string) {
+	hParts := make([]string, 0, len(matches))
+	sParts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if m.Match != "" && m.Match != m.Ref {
+			hParts = append(hParts, fmt.Sprintf("%q (%s)", m.Match, m.Ref))
+		} else {
+			hParts = append(hParts, m.Ref)
+		}
+		sParts = append(sParts, "Ref "+m.Ref)
+	}
+	return strings.Join(hParts, ", "), strings.Join(sParts, ", ")
+}
+
+func partialDeliveryError(field, itemID string, matches []forge.AutoCloseMatch, existingPR int) error {
+	hits, suggestions := formatAutoCloseMatches(matches)
+	target := "partial delivery"
+	if id := strings.TrimSpace(itemID); id != "" {
+		target = fmt.Sprintf("partial delivery for %s", id)
+	}
+	if existingPR > 0 {
+		return errcode.New(ErrWorkItemBlocked, fmt.Sprintf(
+			"%s blocked: existing open PR #%d %s still contains auto-closing keyword(s) %s; update PR #%d separately to use %s instead before resuming (even if the new draft uses Ref)",
+			target, existingPR, field, hits, existingPR, suggestions,
+		))
+	}
+	return errcode.New(ErrWorkItemBlocked, fmt.Sprintf(
+		"%s forbids auto-closing keywords in %s: %s; use %s instead",
+		target, field, hits, suggestions,
+	))
+}
+
+// ValidatePartialTitleBody delegates platform-specific auto-close keyword detection to client
+// so --partial PRs never accidentally close any same-repository work item (including unbound or cross-issue).
+func ValidatePartialTitleBody(client forge.WorkItemClient, itemID, title, body string) error {
+	if client == nil {
+		return nil
+	}
+	if matches := findAutoCloseMatches(client, itemID, title); len(matches) > 0 {
+		return partialDeliveryError("title", itemID, matches, 0)
+	}
+	if matches := findAutoCloseMatches(client, itemID, body); len(matches) > 0 {
+		return partialDeliveryError("body", itemID, matches, 0)
+	}
+	return nil
+}
+
+// ValidatePartialMessage validates a merge message under --partial against any same-repository auto-close keyword.
+func ValidatePartialMessage(client forge.WorkItemClient, itemID, message string) error {
+	if client == nil {
+		return nil
+	}
+	if matches := findAutoCloseMatches(client, itemID, message); len(matches) > 0 {
+		return partialDeliveryError("merge message", itemID, matches, 0)
+	}
+	return nil
+}
+
+// ValidatePartialExistingPR verifies that an existing open PR's currently active title and body
+// do not contain same-repository auto-closing keywords before pushing or merging under --partial.
+func ValidatePartialExistingPR(client forge.WorkItemClient, itemID string, prNumber int, title, body string) error {
+	if client == nil {
+		return nil
+	}
+	if matches := findAutoCloseMatches(client, itemID, title); len(matches) > 0 {
+		return partialDeliveryError("title", itemID, matches, prNumber)
+	}
+	if matches := findAutoCloseMatches(client, itemID, body); len(matches) > 0 {
+		return partialDeliveryError("body", itemID, matches, prNumber)
 	}
 	return nil
 }

@@ -146,6 +146,18 @@ type ReferencingPRsResult struct {
 	Warnings  []string  `json:"warnings,omitempty"`
 }
 
+// AutoCloseMatch describes a same-repository auto-closing directive detected in text.
+type AutoCloseMatch struct {
+	Ref   string // Normalized same-repository work item reference, e.g. "#42"
+	Match string // Matched directive snippet, e.g. "Fixes #42"
+}
+
+// AutoCloseFinder is an optional extension implemented by Git forge clients to locate
+// all same-repository auto-closing directives regardless of any single bound work item.
+type AutoCloseFinder interface {
+	FindAutoCloseKeywords(text string) []AutoCloseMatch
+}
+
 // WorkItemClient defines the platform-neutral work item and reference contract
 // (implemented by GitHub in Step 5A; GitLab and Feishu attach here in Step 6A).
 type WorkItemClient interface {
