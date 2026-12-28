@@ -1530,7 +1530,7 @@ func TestVerifySpecialBranchesRunnerAndEdgeParsers(t *testing.T) {
 	if got := sanitizeSlug("..."); got != "" {
 		t.Fatalf("invalid slug = %q", got)
 	}
-	if hit, reason := isCacheHit(ModuleCacheEntry{Status: "passed", Selection: "partial"}, true, moduleDigest{Digest: "d"}, 0, false); hit || reason != "selection_incomplete" {
+	if hit, reason := isCacheHit(ModuleCacheEntry{Status: "passed", Selection: "partial"}, true, moduleDigest{Digest: "d"}, 0, false, false); hit || reason != "selection_incomplete" {
 		t.Fatalf("expected selection_incomplete, got (%v, %q)", hit, reason)
 	}
 
