@@ -711,8 +711,22 @@ func sortCheckItems(checks []forge.CheckItem) {
 }
 
 func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSHA string, rawStatuses []glCommitStatus) ([]forge.CheckItem, map[int64]bool, error) {
+	type sourceRefKey struct {
+		projectID int64
+		source    string
+		ref       string
+	}
+	srkOf := func(p glPipeline) sourceRefKey {
+		return sourceRefKey{
+			projectID: p.ProjectID,
+			source:    strings.ToLower(strings.TrimSpace(p.Source)),
+			ref:       strings.TrimSpace(p.Ref),
+		}
+	}
+
 	commitCache := make(map[string]bool)
 	var candidates []glPipeline
+	latestSynthetic := make(map[sourceRefKey]glPipeline)
 
 	if mr.HeadPipeline != nil {
 		mrPath := fmt.Sprintf("%s/merge_requests/%d", c.projectPrefix(), mr.IID)
@@ -747,7 +761,12 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 					items, superseded, err := selectEffectivePipelines([]glPipeline{*mr.HeadPipeline})
 					return items, superseded, err
 				}
-				candidates = append(candidates, *mr.HeadPipeline)
+				if mr.HeadPipeline.SHA == headSHA {
+					candidates = append(candidates, *mr.HeadPipeline)
+				} else {
+					// Seed the synthetic (project, source, ref) race so older generations in the list cannot beat or trigger GETs behind head_pipeline.
+					latestSynthetic[srkOf(*mr.HeadPipeline)] = *mr.HeadPipeline
+				}
 				// Still fetch MR pipelines list to disambiguate child or other pipeline_id statuses.
 			}
 		}
@@ -765,12 +784,6 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 
 	// Same-SHA pipelines are added directly; for different-SHA merged-results/train candidates,
 	// pick only the latest (highest ID) per (project, source, ref) to avoid unbounded per-item commit lookups.
-	type sourceRefKey struct {
-		projectID int64
-		source    string
-		ref       string
-	}
-	latestSynthetic := make(map[sourceRefKey]glPipeline)
 	for _, p := range rawPipes {
 		if err := validatePipelineIdentity(p, path); err != nil {
 			return nil, nil, err
@@ -783,11 +796,7 @@ func (c *Client) fetchMRPipelines(ctx context.Context, mr glMergeRequest, headSH
 			candidates = append(candidates, p)
 			continue
 		}
-		srk := sourceRefKey{
-			projectID: p.ProjectID,
-			source:    strings.ToLower(strings.TrimSpace(p.Source)),
-			ref:       strings.TrimSpace(p.Ref),
-		}
+		srk := srkOf(p)
 		if prev, ok := latestSynthetic[srk]; !ok || p.ID > prev.ID {
 			latestSynthetic[srk] = p
 		}

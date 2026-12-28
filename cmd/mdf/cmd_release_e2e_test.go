@@ -827,6 +827,47 @@ func assertAnnotatedTagLocalAndBare(t *testing.T, repo, tagName, wantSHA string)
 	}
 }
 
+func newGLSeqRunner(t *testing.T, slug, sha string, pipeID int64, polls *int) forge.ExecRunner {
+	t.Helper()
+	return glabFuncExecRunner(func(name string, args ...string) (forge.ExecResult, error) {
+		if name != "glab" {
+			t.Fatalf("expected glab, got %q", name)
+		}
+		if glMatchesPipelinesSHA(args[len(args)-1], slug, sha) {
+			*polls++
+			switch *polls {
+			case 1:
+				return glTestResp(200, `[]`)
+			case 2:
+				return glTestResp(200, fmt.Sprintf(`[{"id":%d,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, pipeID, sha))
+			default:
+				return glTestResp(200, fmt.Sprintf(`[{"id":%d,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, pipeID, sha))
+			}
+		}
+		return glTestResp(200, `[]`)
+	})
+}
+
+func newGLRetryRunner(slug, sha string, failID, okID int64) forge.ExecRunner {
+	statusPrefix := "projects/" + strings.ReplaceAll(slug, "/", "%2F") + "/repository/commits/" + sha + "/statuses"
+	return glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
+		ep := args[len(args)-1]
+		if glMatchesPipelinesSHA(ep, slug, sha) {
+			return glTestResp(200, fmt.Sprintf(`[
+				{"id":%d,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
+				{"id":%d,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
+			]`, failID, sha, okID, sha))
+		}
+		if strings.Contains(ep, statusPrefix) {
+			return glTestResp(200, fmt.Sprintf(`[
+				{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":%d},
+				{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":%d}
+			]`, sha, failID, sha, okID))
+		}
+		return glTestResp(200, `[]`)
+	})
+}
+
 func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	t.Parallel()
 	const slug = "org/repo"
@@ -868,22 +909,7 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 
 	// 2) Same commit R: empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
 	seqPoll := 0
-	seqRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
-		ep := args[len(args)-1]
-		if glMatchesPipelinesSHA(ep, slug, rSHA) {
-			seqPoll++
-			switch seqPoll {
-			case 1:
-				return glTestResp(200, `[]`)
-			case 2:
-				return glTestResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, rSHA))
-			default:
-				return glTestResp(200, fmt.Sprintf(`[{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, rSHA))
-			}
-		}
-		return glTestResp(200, `[]`)
-	})
-	c, o, e = runPublish(repo, seqRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
+	c, o, e = runPublish(repo, newGLSeqRunner(t, slug, rSHA, 100, &seqPoll), "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
 	testutil.AssertExitErrCode(t, c, o, e, 1, errcode.ErrDeliveryBlocked)
 	if seqPoll != 3 {
 		t.Fatalf("expected 3 polls (empty -> running -> failed), got %d", seqPoll)
@@ -891,22 +917,7 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	assertNoTagsLocalAndBare(t, repo, "", "empty-running-failed")
 
 	// 3) Recovery: same commit R retried [#100 failed, #101 success] + stale pipeline_id:100 status -> published & pushed tag v1.0.0^{commit} == R.
-	retryRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
-		ep := args[len(args)-1]
-		if glMatchesPipelinesSHA(ep, slug, rSHA) {
-			return glTestResp(200, fmt.Sprintf(`[
-				{"id":100,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
-				{"id":101,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
-			]`, rSHA, rSHA))
-		}
-		if strings.Contains(ep, "projects/org%2Frepo/repository/commits/"+rSHA+"/statuses") {
-			return glTestResp(200, fmt.Sprintf(`[
-				{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":100},
-				{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":101}
-			]`, rSHA, rSHA))
-		}
-		return glTestResp(200, `[]`)
-	})
+	retryRunner := newGLRetryRunner(slug, rSHA, 100, 101)
 	c, o, e = runPublish(repo, retryRunner, "--repo", "gitlab.com/"+slug, "--interval", "1s", "--timeout", "1m")
 	if c != 0 || e != "" || !strings.Contains(o, `"status": "published"`) || !strings.Contains(o, `"ci_status": "passed"`) || !strings.Contains(o, `"tag_pushed": true`) {
 		t.Fatalf("gitlab publish recovery failed: code=%d out=%q err=%q", c, o, e)
@@ -973,22 +984,7 @@ func TestReleaseE2E_GitLabPublishEmptyFailRetryAndSupport(t *testing.T) {
 	assertAnnotatedTagLocalAndBare(t, noRootRepo, "v1.0.0", noRootSHA)
 
 	// 6) GitHub repo with ONLY .gitlab-ci.yml keeps skipped_no_workflows (zero glab/gh calls).
-	_, ghRepo, ghBare := initDeliveryRepoWithBare(t, "trunk: v4\nmerge_mode: pr\nmodules:\n  app:\n    path: pkg/app\n    test_cmd: \"sh -c 'true'\"\n    docs: none\n")
-	writeFileDel(t, ghRepo, ".gitlab-ci.yml", "stages: [test]\n")
-	writeFileDel(t, ghRepo, "pkg/app/a.go", "package app\n")
-	writeFileDel(t, ghRepo, "CHANGELOG.md", "# Changelog\n\n## [v1.0.0] - 2026-12-28\n\n### Added\n\n- GH release\n")
-	runGitDel(t, ghRepo, "add", "-A")
-	runGitDel(t, ghRepo, "commit", "-m", "feat: gh base")
-	runGitDel(t, ghRepo, "remote", "add", "origin", ghBare)
-	runGitDel(t, ghRepo, "push", "-u", "origin", "v4")
-	runGitDel(t, ghRepo, "checkout", "-b", "release/v1.0.0")
-	writeFileDel(t, ghRepo, "changes/1.0.0/note.md", "---\ncategory: Added\n---\n\n- GH release\n")
-	runGitDel(t, ghRepo, "add", ".")
-	runGitDel(t, ghRepo, "commit", "-m", "chore(release): v1.0.0")
-	c, o, e = runInProc(ghRepo, "verify", "--full", "--candidate", "head")
-	if c != 0 || e != "" {
-		t.Fatalf("gh verify --full failed: code=%d out=%q err=%q", c, o, e)
-	}
+	ghRepo, _ := setupGitLabReleaseRepo(t, true)
 	c, o, e = runPublish(ghRepo, glabFuncExecRunner(func(name string, _ ...string) (forge.ExecResult, error) {
 		t.Fatalf("github publish with only .gitlab-ci.yml must not call %s", name)
 		return forge.ExecResult{}, nil

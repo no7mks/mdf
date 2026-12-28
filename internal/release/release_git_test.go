@@ -576,8 +576,7 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 	// GitLab ls-tree exit 128 MUST fail ERR_DELIVERY_BLOCKED with zero repo writes, then recover cleanly on same commit.
 	failLSTree := true
 	lsRunner := &lsTreeFailRunner{GitRunner: gitprobe.ExecGitRunner{}, shouldFail: &failLSTree}
-	snapLS := testutil.SnapshotDir(t, glRepo)
-	_, err = Publish(context.Background(), PublishOptions{
+	glBaseOpts := PublishOptions{
 		RepoRoot:      glRepo,
 		Branch:        "v4",
 		Version:       "2.0.0",
@@ -586,34 +585,44 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 		HasForge:      true,
 		ForgeProvider: "gitlab",
 		Runner:        lsRunner,
-		WatchChecks: func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
-			t.Fatalf("WatchChecks must not run when workflow ls-tree fails")
-			return CommitCIOutcome{}, nil
-		},
-	})
+	}
+	snapLS := testutil.SnapshotDir(t, glRepo)
+	optsFail := glBaseOpts
+	optsFail.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		t.Fatalf("WatchChecks must not run when workflow ls-tree fails")
+		return CommitCIOutcome{}, nil
+	}
+	_, err = Publish(context.Background(), optsFail)
 	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
 	testutil.AssertRepoUnchanged(t, glRepo, snapLS)
 
-	// Paired recovery on same commit: ls-tree readable -> WatchChecks called with requireChecks=true -> fail -> pass.
+	// GitHub-only repo with .gitlab-ci.yml skips CI (still ignores standalone .gitlab-ci.yml), checked before tagging glRepo.
 	failLSTree = false
+	optsGHOnly := glBaseOpts
+	optsGHOnly.ForgeProvider = "github"
+	optsGHOnly.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		t.Fatalf("github provider must not invoke WatchChecks for .gitlab-ci.yml-only repo")
+		return CommitCIOutcome{}, nil
+	}
+	ghOnlyRes, err := Publish(context.Background(), optsGHOnly)
+	if err != nil || ghOnlyRes.CIStatus != "skipped_no_workflows" {
+		t.Fatalf("github-only publish with .gitlab-ci.yml = (%+v, %v)", ghOnlyRes, err)
+	}
+	// Remove the tag created by the GitHub-only dry-check so the GitLab recovery runs on clean untagged glCommit.
+	runGitRel(t, glRepo, "tag", "-d", "v2.0.0")
+	runGitRel(t, glRepo, "push", "origin", ":refs/tags/v2.0.0")
+
+	// Paired recovery on same commit: ls-tree readable -> WatchChecks called with requireChecks=true -> fail -> pass.
 	var seenReqChecks bool
-	_, err = Publish(context.Background(), PublishOptions{
-		RepoRoot:      glRepo,
-		Branch:        "v4",
-		Version:       "2.0.0",
-		TargetCommit:  glCommit,
-		MergeMode:     "pr",
-		HasForge:      true,
-		ForgeProvider: "gitlab",
-		Runner:        lsRunner,
-		WatchChecks: func(_ context.Context, sha string, reqChecks bool) (CommitCIOutcome, error) {
-			seenReqChecks = reqChecks
-			if sha != glCommit {
-				t.Fatalf("WatchChecks sha=%s, want %s", sha, glCommit)
-			}
-			return CommitCIOutcome{Status: "ci_failed", Detail: "pipeline:push"}, nil
-		},
-	})
+	optsGLFail := glBaseOpts
+	optsGLFail.WatchChecks = func(_ context.Context, sha string, reqChecks bool) (CommitCIOutcome, error) {
+		seenReqChecks = reqChecks
+		if sha != glCommit {
+			t.Fatalf("WatchChecks sha=%s, want %s", sha, glCommit)
+		}
+		return CommitCIOutcome{Status: "ci_failed", Detail: "pipeline:push"}, nil
+	}
+	_, err = Publish(context.Background(), optsGLFail)
 	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
 	if !seenReqChecks {
 		t.Fatalf("gitlab publish with root .gitlab-ci.yml must pass requireChecks=true")
@@ -621,45 +630,13 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 	if tags := runGitRel(t, glRepo, "tag", "-l"); tags != "" {
 		t.Fatalf("no tags should be created on blocked gitlab publish, got %q", tags)
 	}
-	okGL, err := Publish(context.Background(), PublishOptions{
-		RepoRoot:      glRepo,
-		Branch:        "v4",
-		Version:       "2.0.0",
-		TargetCommit:  glCommit,
-		MergeMode:     "pr",
-		HasForge:      true,
-		ForgeProvider: "gitlab",
-		Runner:        lsRunner,
-		WatchChecks: func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
-			return CommitCIOutcome{Status: "checks_passed"}, nil
-		},
-	})
+	optsGLPass := glBaseOpts
+	optsGLPass.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		return CommitCIOutcome{Status: "checks_passed"}, nil
+	}
+	okGL, err := Publish(context.Background(), optsGLPass)
 	if err != nil || okGL.Status != "published" || okGL.CIStatus != "passed" {
 		t.Fatalf("gitlab publish recovery failed: (%+v, %v)", okGL, err)
-	}
-
-	// GitHub-only repo with .gitlab-ci.yml skips CI (zero change to GitHub behavior).
-	ghOnlyRepo, _ := initRelRepoWithBare(t)
-	writeRelFile(t, ghOnlyRepo, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- GH only\n")
-	writeRelFile(t, ghOnlyRepo, ".gitlab-ci.yml", "stages: [test]\n")
-	runGitRel(t, ghOnlyRepo, "add", ".")
-	runGitRel(t, ghOnlyRepo, "commit", "-m", "chore: github repo with .gitlab-ci.yml")
-	ghOnlyCommit := runGitRel(t, ghOnlyRepo, "rev-parse", "HEAD")
-	ghOnlyRes, err := Publish(context.Background(), PublishOptions{
-		RepoRoot:      ghOnlyRepo,
-		Branch:        "v4",
-		Version:       "2.0.0",
-		TargetCommit:  ghOnlyCommit,
-		MergeMode:     "pr",
-		HasForge:      true,
-		ForgeProvider: "github",
-		WatchChecks: func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
-			t.Fatalf("github provider must not invoke WatchChecks for .gitlab-ci.yml-only repo")
-			return CommitCIOutcome{}, nil
-		},
-	})
-	if err != nil || ghOnlyRes.CIStatus != "skipped_no_workflows" {
-		t.Fatalf("github-only publish with .gitlab-ci.yml = (%+v, %v)", ghOnlyRes, err)
 	}
 
 	// Subdirectory sub/.gitlab-ci.yml, directory .gitlab-ci.yml/, and .github/workflows/ci.yml must NOT trigger gitlab hasWorkflows;

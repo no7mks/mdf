@@ -611,6 +611,17 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 					if hasFail != tc.wantFailed {
 						t.Fatalf("hasFail=%v, want %v, checks=%+v", hasFail, tc.wantFailed, sn.Checks)
 					}
+					if tc.name == "same-name unit independent push fail vs MR success" {
+						gotStatus := map[int64]string{}
+						for _, ch := range sn.Checks {
+							if ch.Kind == "commit_status" && ch.Name == "unit" {
+								gotStatus[ch.ID] = ch.Conclusion
+							}
+						}
+						if gotStatus[1] != "failure" || gotStatus[2] != "success" {
+							t.Fatalf("expected both unit statuses preserved (1=failure, 2=success), got %v (checks=%+v)", gotStatus, sn.Checks)
+						}
+					}
 				})
 			}
 		})
@@ -699,14 +710,16 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 				t.Fatalf("fallback stale merged-results must be rejected, got err=%v checks=%+v", err, snFBStale.Checks)
 			}
 
-			// Unconfirmed synthetic commit (parent_ids empty) returns ERR_FORGE_RESPONSE (never silent pass/skip).
+			// Unconfirmed synthetic commit (parent_ids empty) returns ERR_FORGE_RESPONSE (never silent pass/skip),
+			// then recovers on the same client once parent_ids includes headSHA.
+			unconfParents := `[]`
 			cUnconf := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
 				ep := lastArg(c.args)
 				switch {
 				case ep == "projects/acme%2Fapp/merge_requests/12":
 					return httpResp(200, nil, mrJSON(fmt.Sprintf(`{"id":23,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":"success","source":"merge_request_event"}`, staleMerge))), nil
 				case ep == "projects/acme%2Fapp/repository/commits/"+staleMerge:
-					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[]}`, staleMerge)), nil
+					return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":%s}`, staleMerge, unconfParents)), nil
 				case strings.Contains(ep, "/statuses"), strings.Contains(ep, "/notes"):
 					return httpResp(200, nil, `[]`), nil
 				}
@@ -714,6 +727,92 @@ func TestGitLabPRAndCommitChecks(t *testing.T) {
 			})
 			_, err = cUnconf.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
 			testutil.AssertErrCode(t, err, errcode.ErrForgeResponse)
+			unconfParents = fmt.Sprintf(`[%q,%q]`, baseSHA, sampleSHA40)
+			recUnconf, err := cUnconf.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+			if err != nil || len(recUnconf.Checks) != 1 || recUnconf.Checks[0].ID != 23 || recUnconf.Checks[0].Conclusion != "success" {
+				t.Fatalf("unconfirmed synthetic commit recovery failed: err=%v checks=%+v", err, recUnconf.Checks)
+			}
+
+			// Multi-generation merged-results for the SAME source HEAD (B1,H) vs (B2,H) with an independent push status on H:
+			// older generation must neither veto newer success nor trigger an extra commit GET (even if older D1 is 404).
+			const base2SHA = "7777777777777777777777777777777777777777"
+			for _, tc := range []struct {
+				name       string
+				withHead   bool
+				oldStatus  string
+				newStatus  string
+				wantFailed bool
+				wantFailID int64
+			}{
+				{"with-head-new-success-old-fail", true, "failed", "success", false, 0},
+				{"without-head-new-success-old-fail", false, "failed", "success", false, 0},
+				{"with-head-new-fail-old-success", true, "success", "failed", true, 202},
+			} {
+				t.Run("same-head-multi-gen/"+tc.name, func(t *testing.T) {
+					var commitGETs []string
+					headPipe := ""
+					if tc.withHead {
+						headPipe = fmt.Sprintf(`{"id":202,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":%q,"source":"merge_request_event"}`, currentMerge, tc.newStatus)
+					}
+					cMG := makeClient(func(_ context.Context, c fakeCall) (forge.ExecResult, error) {
+						ep := lastArg(c.args)
+						switch {
+						case ep == "projects/acme%2Fapp/merge_requests/12":
+							return httpResp(200, nil, mrJSON(headPipe)), nil
+						case ep == "projects/acme%2Fapp/repository/commits/"+currentMerge:
+							commitGETs = append(commitGETs, currentMerge)
+							return httpResp(200, nil, fmt.Sprintf(`{"id":%q,"parent_ids":[%q,%q]}`, currentMerge, base2SHA, sampleSHA40)), nil
+						case ep == "projects/acme%2Fapp/repository/commits/"+olderMerge:
+							commitGETs = append(commitGETs, olderMerge)
+							return httpErrResp(1, 404, `{"message":"404 Commit Not Found"}`, ""), nil
+						case strings.Contains(ep, "/merge_requests/12/pipelines"):
+							return httpResp(200, nil, fmt.Sprintf(`[
+								{"id":150,"project_id":5,"sha":%q,"ref":"feat/x","status":"success","source":"push"},
+								{"id":201,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":%q,"source":"merge_request_event"},
+								{"id":202,"project_id":5,"sha":%q,"ref":"refs/merge-requests/12/merge","status":%q,"source":"merge_request_event"}
+							]`, sampleSHA40, olderMerge, tc.oldStatus, currentMerge, tc.newStatus)), nil
+						case strings.Contains(ep, "/statuses"):
+							return httpResp(200, nil, fmt.Sprintf(`[{"id":1,"name":"push-unit","status":"success","sha":%q,"ref":"feat/x","pipeline_id":150}]`, sampleSHA40)), nil
+						case strings.Contains(ep, "/notes"):
+							return httpResp(200, nil, `[]`), nil
+						}
+						return httpErrResp(1, 404, `{"message":"not found"}`, ""), nil
+					})
+					sn, err := cMG.FetchSnapshot(ctx, 12, forge.SnapshotOptions{})
+					if err != nil {
+						t.Fatalf("FetchSnapshot err: %v", err)
+					}
+					if len(commitGETs) != 1 || commitGETs[0] != currentMerge {
+						t.Fatalf("expected exactly 1 commit GET for %s, got %v", currentMerge, commitGETs)
+					}
+					var failIDs []int64
+					var sawPush, sawNew bool
+					for _, ch := range sn.Checks {
+						if ch.Kind == "pipeline" && ch.ID == 150 {
+							sawPush = true
+						}
+						if ch.Kind == "pipeline" && ch.ID == 202 {
+							sawNew = true
+						}
+						if ch.Kind == "pipeline" && ch.ID == 201 {
+							t.Fatalf("older merged-results generation #201 must not appear alongside #202: %+v", sn.Checks)
+						}
+						if ch.Status == "completed" && ch.Conclusion == "failure" {
+							failIDs = append(failIDs, ch.ID)
+						}
+					}
+					if !sawPush || !sawNew {
+						t.Fatalf("expected independent push #150 and latest merge #202, got %+v", sn.Checks)
+					}
+					if tc.wantFailed {
+						if len(failIDs) != 1 || failIDs[0] != tc.wantFailID {
+							t.Fatalf("expected failure ID [%d], got %v (checks=%+v)", tc.wantFailID, failIDs, sn.Checks)
+						}
+					} else if len(failIDs) != 0 {
+						t.Fatalf("expected no failures, got %v (checks=%+v)", failIDs, sn.Checks)
+					}
+				})
+			}
 		})
 
 		// 6) FetchCommitChecks: independent sources, same-(source, ref, sha) retry superseding residual statuses, order independence, and explicit parent/child grouping.

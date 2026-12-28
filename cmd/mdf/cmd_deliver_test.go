@@ -1593,24 +1593,7 @@ func TestDeliverGitLabPublishEmptyFailRetry(t *testing.T) {
 
 	// 1) First poll empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
 	poll := 0
-	seqRunner := glabFuncExecRunner(func(name string, args ...string) (forge.ExecResult, error) {
-		if name != "glab" {
-			t.Fatalf("expected glab, got %q", name)
-		}
-		if glMatchesPipelinesSHA(args[len(args)-1], slug, rSHA) {
-			poll++
-			switch poll {
-			case 1:
-				return glTestResp(200, `[]`)
-			case 2:
-				return glTestResp(200, fmt.Sprintf(`[{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"running","source":"push"}]`, rSHA))
-			default:
-				return glTestResp(200, fmt.Sprintf(`[{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"}]`, rSHA))
-			}
-		}
-		return glTestResp(200, `[]`)
-	})
-	_, err := runDeliverWithRunner(seqRunner)
+	_, err := runDeliverWithRunner(newGLSeqRunner(t, slug, rSHA, 300, &poll))
 	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
 	if poll != 3 {
 		t.Fatalf("expected 3 polls (empty -> running -> failed), got %d", poll)
@@ -1618,23 +1601,7 @@ func TestDeliverGitLabPublishEmptyFailRetry(t *testing.T) {
 	assertNoTagsLocalAndBare(t, repo, "", "deliver-empty-running-failed")
 
 	// 2) Paired recovery on exact commit R: [#300 failed, #301 success] + stale pipeline_id:300 status -> published & pushed tag v1.0.0.
-	retryRunner := glabFuncExecRunner(func(_ string, args ...string) (forge.ExecResult, error) {
-		ep := args[len(args)-1]
-		if glMatchesPipelinesSHA(ep, slug, rSHA) {
-			return glTestResp(200, fmt.Sprintf(`[
-				{"id":300,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"failed","source":"push"},
-				{"id":301,"project_id":1,"sha":%q,"ref":"release/v1.0.0","status":"success","source":"push"}
-			]`, rSHA, rSHA))
-		}
-		if strings.Contains(ep, "projects/org%2Frepo/repository/commits/"+rSHA+"/statuses") {
-			return glTestResp(200, fmt.Sprintf(`[
-				{"id":1,"name":"old-job","status":"failed","sha":%q,"pipeline_id":300},
-				{"id":2,"name":"build","status":"success","sha":%q,"pipeline_id":301}
-			]`, rSHA, rSHA))
-		}
-		return glTestResp(200, `[]`)
-	})
-	env, err := runDeliverWithRunner(retryRunner)
+	env, err := runDeliverWithRunner(newGLRetryRunner(slug, rSHA, 300, 301))
 	if err != nil || env.Data.Status != "advanced" || len(env.Data.StepsExecuted) != 1 || env.Data.StepsExecuted[0] != "publish" {
 		t.Fatalf("deliver gitlab publish recovery failed: env=%+v err=%v", env, err)
 	}
