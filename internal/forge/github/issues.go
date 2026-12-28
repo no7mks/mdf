@@ -967,6 +967,13 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 						warnings = append(warnings, fmt.Sprintf("could not resolve blocker %s for %s: %v", ref, cur.ID, bErr))
 						continue
 					}
+					// If the blocker's identity is complete and only its own nested relations are
+					// truncated, isolate per item so unrelated work items can still proceed.
+					if blocker.ID != "" && blocker.NodeID != "" && blocker.SyncState != forge.SyncSynced {
+						degraded = true
+						warnings = append(warnings, fmt.Sprintf("blocker %s has incomplete nested relations; skipped adding dependency on %s: %v", ref, cur.ID, bErr))
+						continue
+					}
 					return forge.WorkItem{}, bErr
 				}
 				if blocker.NodeID == "" {

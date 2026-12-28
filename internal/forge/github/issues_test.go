@@ -1077,6 +1077,41 @@ func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		t.Fatalf("FilterBlockers returning nil must skip write without degradation: calls=%d item=%+v err=%v", addFilteredCalls, fOut, err)
 	}
 
+	// Blocker lookup whose own nested blockedBy is truncated (identity complete) isolates per item
+	// instead of aborting the whole UpdateWorkItem batch.
+	blkTruncAddCalls := 0
+	cBlkTrunc := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				blkTruncAddCalls++
+				return forge.ExecResult{Stdout: []byte(`{"data":{"addBlockedBy":{"issue":{"id":"I_2"}}}}`)}, nil
+			}
+			num := int(call.Variables["number"].(float64))
+			blkTotal := 0
+			if num == 1 {
+				blkTotal = 1 // only blocker #1 has truncated blockedBy
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": fmt.Sprintf("I_%d", num), "number": num, "title": "[FINAL] item", "state": "OPEN",
+						"viewerCanUpdate": true,
+						"status":          map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy":       map[string]any{"totalCount": blkTotal, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						"subIssues":       map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	btOut, err := cBlkTrunc.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
+	if err != nil || blkTruncAddCalls != 0 || !btOut.Degraded || len(btOut.AcceptedBlockers) != 0 || !strings.Contains(strings.Join(btOut.Warnings, "\n"), "incomplete nested relations") {
+		t.Fatalf("truncated blocker NodeID lookup must degrade per item without aborting: calls=%d item=%+v err=%v", blkTruncAddCalls, btOut, err)
+	}
+
 	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.
 	cIso := &Client{
 		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},

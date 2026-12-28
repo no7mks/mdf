@@ -1566,31 +1566,23 @@ func convergeWorkItems(
 		}
 
 		finalBody, finalUnv := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
-		if !identityChanged {
-			if rec.remote.SyncState == forge.SyncSynced {
-				bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, finalBody, allowFullOverwrite)
-				if pErr != nil {
-					return summary, warnings, pErr
-				}
-				identityChanged = idCh
-				if bodyWrote {
-					didUpdate = true
-				}
-				if !identityChanged && rec.createdThisRun && len(rec.unverifiedDeps) == 0 && len(finalUnv) > 0 && allowFullOverwrite != "" && rec.remote.Body == allowFullOverwrite {
-					rec.unverifiedDeps = finalUnv
-				}
-			} else if len(writtenUnconfirmed) > 0 {
+		if !identityChanged && (rec.remote.SyncState == forge.SyncSynced || len(writtenUnconfirmed) > 0) {
+			patchFinalBody, patchAllowFull := finalBody, allowFullOverwrite
+			if rec.remote.SyncState != forge.SyncSynced {
 				// Even when /links or blockedBy readback truncated right after write acceptance,
-				// mark ONLY the accepted targets as :unconfirmed on the adapter's fresh pre-PUT body
-				// so later explicit removal of those blockers is never undone by a blind resend.
-				bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, "", "")
-				if pErr != nil {
-					return summary, warnings, pErr
-				}
-				identityChanged = idCh
-				if bodyWrote {
-					didUpdate = true
-				}
+				// mark ONLY the accepted targets as :unconfirmed on the adapter's fresh pre-PUT body.
+				patchFinalBody, patchAllowFull = "", ""
+			}
+			bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, patchFinalBody, patchAllowFull)
+			if pErr != nil {
+				return summary, warnings, pErr
+			}
+			identityChanged = idCh
+			if bodyWrote {
+				didUpdate = true
+			}
+			if !identityChanged && rec.remote.SyncState == forge.SyncSynced && rec.createdThisRun && len(rec.unverifiedDeps) == 0 && len(finalUnv) > 0 && allowFullOverwrite != "" && rec.remote.Body == allowFullOverwrite {
+				rec.unverifiedDeps = finalUnv
 			}
 		}
 
