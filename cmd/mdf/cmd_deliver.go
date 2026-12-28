@@ -361,26 +361,20 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			var validateOpenPR func(*forge.PullRequest) error
-			if plan.NextStage == route.StagePreFinish && binding.Partial {
+			mayHitPreFinish := !plan.StoppedUntil &&
+				plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
+				plan.CodeReview.Status.IsSatisfied() &&
+				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)
+			if mayHitPreFinish && binding.Partial {
+				itemID := binding.ItemID
+				if itemID == "" {
+					itemID = meta.IssueRef
+				}
 				validateOpenPR = func(openPR *forge.PullRequest) error {
 					wiClient := getWorkItemClient()
 					prClient, _ := getPRClient()
 					partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
-					_, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
-						Repo:          repo,
-						Eff:           headEff,
-						Probe:         probeRes,
-						Slug:          slug,
-						RepoSlug:      parsed.repoSlug,
-						GitRunner:     gitRunner,
-						Client:        wiClient,
-						PartialClient: partialClient,
-						ExistingPR:    openPR,
-						BindingLoaded: true,
-						HasBinding:    hasBinding,
-						Binding:       binding,
-					})
-					return wiErr
+					return workitem.ValidatePartialExistingPR(partialClient, itemID, openPR.Number, openPR.Title, openPR.Body)
 				}
 			}
 			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{

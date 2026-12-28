@@ -1352,10 +1352,31 @@ modules:
 				runGitDel(t, other, "push", "origin", "main")
 
 				if tc.wantErr {
-					snap := testutil.SnapshotDir(t, wtPath)
+					// Snapshot common parent directory (covers repo, linked worktree, shared .git, and bare origin).
+					snap := testutil.SnapshotDir(t, filepath.Dir(repo))
 					code, out, errS = runInProcCLI(reg, wtPath, "deliver")
 					testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
-					testutil.AssertRepoUnchanged(t, wtPath, snap)
+					testutil.AssertRepoUnchanged(t, filepath.Dir(repo), snap)
+
+					// Paired recovery: update PR body to safe "Ref #43" -> refreshes base and enters PR confirmation with --partial.
+					client.mu.Lock()
+					for i := range client.prs {
+						if client.prs[i].Number == 43 {
+							client.prs[i].Body = "Ref #43"
+						}
+					}
+					client.mu.Unlock()
+					code, out, errS = runInProcCLI(reg, wtPath, "deliver")
+					if code != 0 || errS != "" {
+						t.Fatalf("recovery deliver failed: code=%d out=%q err=%q", code, out, errS)
+					}
+					envRec, dataRec := decodeHintEnvelope(t, out)
+					if dataRec["status"] != "awaiting_confirmation" || (envRec.DispatchHint != nil && envRec.DispatchHint.Role == "pre_finish") {
+						t.Fatalf("expected recovery PR confirmation without pre_finish, got %s", out)
+					}
+					if !slices.Contains(jsonStrSlice(dataRec["confirmation_args"]), "--partial") {
+						t.Fatalf("expected recovery confirmation_args to keep --partial: %s", out)
+					}
 					return
 				}
 
