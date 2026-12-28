@@ -1255,7 +1255,9 @@ func TestVerifyGoTestJSONTargetPassAndFallbacks(t *testing.T) {
 		fallbackCmds := []string{
 			"go test -run Foo ./pkg/a",
 			"go test -skip Bar ./pkg/a",
-			"go test -json ./pkg/a",
+			"go test -json=false ./pkg/a",
+			"go test -C pkg ./pkg/a",
+			"PATH=/tmp/x go test ./pkg/a",
 			"go test -count=2 ./pkg/a",
 			"go test -count 0 ./pkg/a",
 			"go test ./pkg/a -- -v",
@@ -1424,13 +1426,14 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 
 	// 2. Test failure writes MDF_JUNIT_XML -> saved in verify_cache -> bare --rerun-failed reads cache & targets exact test!
 	testFail := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
-		if spec.ShellCmd == "go test ./pkg/a" {
+		argvStr := strings.Join(spec.Argv, " ")
+		if spec.ShellCmd == "go test ./pkg/a" || argvStr == "go test -json ./pkg/a" {
 			if jp, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok {
 				_ = os.WriteFile(jp, []byte(`<testsuite name="example.com/flow/pkg/a" failures="1"><testcase classname="example.com/flow/pkg/a" name="TestBroken"><failure/></testcase></testsuite>`), 0o644)
 			}
 			return CommandResult{ExitCode: 1, Stderr: []byte("fail")}, nil
 		}
-		if spec.ShellCmd == "go test ./pkg/b" {
+		if spec.ShellCmd == "go test ./pkg/b" || argvStr == "go test -json ./pkg/b" {
 			return CommandResult{ExitCode: 1, Stderr: []byte("fail b")}, nil
 		}
 		return CommandResult{ExitCode: 0}, nil
@@ -2941,7 +2944,7 @@ modules:
 	// Seed failed verify_cache for both modules (targeted_argv for goapp, module_full_test_cmd for shapp).
 	seedRunner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
 		if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
-			if strings.Contains(spec.ShellCmd, "goapp") {
+			if strings.Contains(spec.ShellCmd, "goapp") || strings.Contains(strings.Join(spec.Argv, " "), "goapp") {
 				_ = os.WriteFile(p, []byte(`<testsuite name="example.com/rr/pkg/goapp" tests="1" failures="1" errors="0"><testcase classname="example.com/rr/pkg/goapp" name="TestA"><failure message="x"/></testcase></testsuite>`), 0o644)
 			} else {
 				_ = os.WriteFile(p, []byte(`<testsuite name="pkg/shapp" tests="1" failures="1" errors="0"><testcase classname="pkg/shapp" name="TestS"><failure message="x"/></testcase></testsuite>`), 0o644)

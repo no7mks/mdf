@@ -32,6 +32,7 @@ type RerunRecord struct {
 	Status    string       `json:"status"`
 	Strategy  string       `json:"strategy,omitempty"`
 	Targets   []FailedTest `json:"targets,omitempty"`
+	LogPath   string       `json:"log_path,omitempty"`
 	UpdatedAt string       `json:"updated_at"`
 }
 
@@ -47,6 +48,7 @@ type ModuleCacheEntry struct {
 	FailedStep     string            `json:"failed_step,omitempty"`
 	FailedTests    []FailedTest      `json:"failed_tests,omitempty"`
 	SuiteError     bool              `json:"suite_error,omitempty"`
+	LogPath        string            `json:"log_path,omitempty"`
 	LastRerun      *RerunRecord      `json:"last_rerun,omitempty"`
 	RecordedTests  map[string]string `json:"recorded_tests,omitempty"`
 }
