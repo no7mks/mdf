@@ -1541,6 +1541,18 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, repo, snap)
 
+	// Unqualified 40-hex SHA positive preview (no explicit Track) -> derived TrackSource, ignores unrelated ambient ReleaseBaseURL.
+	shaPlan, err := Run(context.Background(), Options{RepoRoot: repo, Version: sha1, SourceRepo: srcRepo, ReleaseBaseURL: "http://example.invalid/ambient"})
+	if err != nil || shaPlan.Track != dist.TrackSource || shaPlan.Version != sha1 || shaPlan.CandidateChecksumsSHA256 != "source:"+sha1 {
+		t.Fatalf("unqualified SHA source-track plan failed: res=%+v err=%v", shaPlan, err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
+	// Explicit custom ReleaseBaseURL without --version must delegate to resolver and return ERR_INVALID_USAGE (not silently stay offline).
+	_, err = Run(context.Background(), Options{RepoRoot: repo, Track: dist.TrackRelease, ReleaseBaseURL: "file:///nonexistent/custom"})
+	testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, repo, snap)
+
 	// Valid custom SourceRepo ref "v4" preview -> exact SHA_1 and followup_args locking SHA_1 + --source-repo.
 	srcPlan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Track: dist.TrackSource, Version: "v4", SourceRepo: srcRepo, RepoSlug: "synth/rename"})
 	if err != nil || srcPlan.Track != dist.TrackSource || srcPlan.Version != sha1 || srcPlan.CandidateChecksumsSHA256 != "source:"+sha1 {

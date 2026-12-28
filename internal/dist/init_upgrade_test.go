@@ -1091,13 +1091,16 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 		testutil.AssertErrCode(t, err, errcode.ErrPinMismatch)
 		testutil.AssertRepoUnchanged(t, repo, before)
 
-		// Track conflicts.
-		_, err = Init(ctx, InitOptions{RepoRoot: repo, Unpinned: true, Track: TrackSource})
-		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
-		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, Track: TrackSource, ReleaseBaseURL: "http://example.invalid"})
-		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
-		_, err = Init(ctx, InitOptions{RepoRoot: repo, Plan: true, Track: TrackRelease, Version: strings.Repeat("a", 40)})
-		testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+		// Track conflicts (each rejection verified zero-side-effect per #103).
+		for _, bad := range []InitOptions{
+			{RepoRoot: repo, Unpinned: true, Track: TrackSource},
+			{RepoRoot: repo, Plan: true, Track: TrackSource, ReleaseBaseURL: "http://example.invalid"},
+			{RepoRoot: repo, Plan: true, Track: TrackRelease, Version: strings.Repeat("a", 40)},
+		} {
+			_, err = Init(ctx, bad)
+			testutil.AssertErrCode(t, err, errcode.ErrInvalidUsage)
+			testutil.AssertRepoUnchanged(t, repo, before)
+		}
 
 		// Paired recovery: upstream publishes v4.2.0 AFTER preview of v4.0.1; executing confirmed v4.0.1 does NOT query latest!
 		latestRespStatus.Store(http.StatusOK)
@@ -1167,18 +1170,9 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 		_ = os.WriteFile(bootPath, origBoot, 0o755)
 	})
 
-	t.Run("source track bare verification, zero script exec, negative trees, and ref movement", func(t *testing.T) {
+	t.Run("source track bare verification, negative trees, and ref movement", func(t *testing.T) {
 		t.Parallel()
 		srcRepo, sha1, commitFiles := buildSynthPlanSourceRepo(t)
-
-		// Register malicious smudge filter in the source repo config that writes a sentinel if executed.
-		sentinel := filepath.Join(t.TempDir(), "pwned-sentinel")
-		cfgCmd := exec.Command("git", "config", "filter.evil.smudge", "sh -c 'touch "+sentinel+"; cat'")
-		cfgCmd.Dir = srcRepo
-		cfgCmd.Env = cleanGitEnv(os.Environ())
-		if out, err := cfgCmd.CombinedOutput(); err != nil {
-			t.Fatalf("git config smudge failed: %v\n%s", err, out)
-		}
 
 		repo := testutil.InitTempGitRepo(t)
 		cacheRoot := filepath.Join(t.TempDir(), "cache")
@@ -1194,7 +1188,7 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 			testutil.AssertRepoUnchanged(t, repo, before)
 		}
 
-		// Positive: resolves ref "v4" to exact SHA_1 and runs zero filters/scripts.
+		// Positive: resolves ref "v4" to exact SHA_1 with zero repo/cache writes.
 		plan1, err := Init(ctx, InitOptions{
 			RepoRoot:   repo,
 			Plan:       true,
@@ -1205,9 +1199,6 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 		})
 		if err != nil || plan1.Track != TrackSource || plan1.Version != sha1 || plan1.CandidateChecksumsSHA256 != "source:"+sha1 {
 			t.Fatalf("source init --plan = (%+v, %v)", plan1, err)
-		}
-		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
-			t.Fatal("source plan executed smudge filter / script inside source repo!")
 		}
 		testutil.AssertRepoUnchanged(t, repo, before)
 		if _, err := os.Stat(cacheRoot); !os.IsNotExist(err) {
@@ -1320,8 +1311,6 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 		// Paired recovery: move v4 forward to sha2 and confirm preview resolves sha2 while sha1 plan stays locked to sha1.
 		runSrcGit("checkout", "v4")
 		sha2 := commitFiles("feat: move v4 forward", map[string]string{"cmd/mdf/extra.go": "package main\n"}, nil, false)
-		// Clear sentinel in case the test's own checkout above invoked the test fixture filter.
-		_ = os.Remove(sentinel)
 		plan2, err := Init(ctx, InitOptions{
 			RepoRoot:   repo,
 			Plan:       true,
@@ -1332,10 +1321,116 @@ func TestPlanResolveLatestAndSourceTreeVerification(t *testing.T) {
 		if err != nil || plan2.Version != sha2 || plan1.Version != sha1 {
 			t.Fatalf("after moving v4: plan1=%+v plan2=%+v err=%v", plan1, plan2, err)
 		}
-		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
-			t.Fatal("smudge filter executed during source plan recovery!")
+
+		// Derived source track (Track=="") must ignore unrelated ambient ReleaseBaseURL, while explicit TrackRelease rejects 40-hex.
+		planWithAmbientRel, err := Init(ctx, InitOptions{
+			RepoRoot:       repo,
+			Plan:           true,
+			Version:        sha1,
+			SourceRepo:     srcRepo,
+			ReleaseBaseURL: "http://example.invalid/ambient-release",
+			CacheRoot:      cacheRoot,
+		})
+		if err != nil || planWithAmbientRel.Track != TrackSource || planWithAmbientRel.Version != sha1 {
+			t.Fatalf("derived source plan with ambient ReleaseBaseURL failed: res=%+v err=%v", planWithAmbientRel, err)
+		}
+		if strings.Contains(planWithAmbientRel.FollowupCommand, "ambient-release") {
+			t.Fatalf("source followup leaked ambient ReleaseBaseURL: %q", planWithAmbientRel.FollowupCommand)
+		}
+
+		// Re-init on a source-pinned repo must inherit TrackSource instead of falling back to releases/latest.
+		if err := os.MkdirAll(filepath.Join(repo, ".mdf"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"),
+			[]byte(fmt.Sprintf("mdf_version: %q\nmdf_checksums_sha256: %q\ntrunk: main\nmerge_mode: pr\n", sha1, "source:"+sha1)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snapSrcPin := testutil.SnapshotDir(t, repo)
+		for _, force := range []bool{false, true} {
+			reInitPlan, err := Init(ctx, InitOptions{
+				RepoRoot:       repo,
+				Plan:           true,
+				Force:          force,
+				SourceRepo:     srcRepo,
+				ReleaseBaseURL: "http://example.invalid/ambient-release",
+				CacheRoot:      cacheRoot,
+			})
+			if err != nil || reInitPlan.Track != TrackSource || reInitPlan.Version != sha2 {
+				t.Fatalf("source-pinned init --plan (force=%v) = (%+v, %v)", force, reInitPlan, err)
+			}
+			testutil.AssertRepoUnchanged(t, repo, snapSrcPin)
 		}
 	})
+}
+
+func TestSourcePlanDoesNotTriggerGlobalSmudgeFilter(t *testing.T) {
+	// Non-parallel: isolates HOME / XDG_CONFIG_HOME so the target git process sees filter.evil.smudge.
+	srcRepo, sha1, commitFiles := buildSynthPlanSourceRepo(t)
+	isoHome := t.TempDir()
+	isoXDG := filepath.Join(isoHome, ".config")
+	if err := os.MkdirAll(isoXDG, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", isoHome)
+	t.Setenv("XDG_CONFIG_HOME", isoXDG)
+	sentinel := filepath.Join(t.TempDir(), "global-smudge-sentinel")
+	globalCfg := fmt.Sprintf("[filter \"evil\"]\n\tsmudge = touch %s && cat\n\trequired = false\n", quotePOSIX(sentinel))
+	if err := os.WriteFile(filepath.Join(isoHome, ".gitconfig"), []byte(globalCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Positive control: a normal clone + checkout under the same isolated HOME MUST fire filter.evil.smudge.
+	ctrlDir := filepath.Join(t.TempDir(), "ctrl")
+	ctrlCmd := exec.Command("git", "clone", "--no-tags", srcRepo, ctrlDir)
+	ctrlCmd.Env = cleanGitEnv(os.Environ())
+	if out, err := ctrlCmd.CombinedOutput(); err != nil {
+		t.Fatalf("control clone failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("positive control failed: global smudge filter did not fire on normal clone+checkout (%v)", err)
+	}
+	if err := os.Remove(sentinel); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := testutil.InitTempGitRepo(t)
+	cacheRoot := filepath.Join(t.TempDir(), "cache")
+	before := testutil.SnapshotDir(t, repo)
+
+	plan1, err := Init(context.Background(), InitOptions{
+		RepoRoot:   repo,
+		Plan:       true,
+		Track:      TrackSource,
+		SourceRepo: srcRepo,
+		Version:    "v4",
+		CacheRoot:  cacheRoot,
+	})
+	if err != nil || plan1.Version != sha1 {
+		t.Fatalf("source plan1 failed: res=%+v err=%v", plan1, err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("source plan triggered global smudge filter! err=%v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+
+	// Advance v4 to sha2 without triggering checkout in test setup (write-tree/commit-tree not needed; commit directly after clearing sentinel).
+	sha2 := commitFiles("feat: advance v4 under global smudge", map[string]string{"cmd/mdf/extra.go": "package main\n"}, nil, false)
+	_ = os.Remove(sentinel)
+	plan2, err := Init(context.Background(), InitOptions{
+		RepoRoot:   repo,
+		Plan:       true,
+		Track:      TrackSource,
+		SourceRepo: srcRepo,
+		CacheRoot:  cacheRoot,
+	})
+	if err != nil || plan2.Version != sha2 {
+		t.Fatalf("source plan2 failed: res=%+v err=%v", plan2, err)
+	}
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("source plan recovery triggered global smudge filter! err=%v", err)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
 }
 
 func formatSingleChecksums(t *testing.T, hostAsset string, hostBytes []byte) string {

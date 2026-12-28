@@ -778,7 +778,7 @@ func resolvePlanTarget(ctx context.Context, opts planTargetOptions) (Track, stri
 	}
 
 	if track == TrackSource {
-		if relBase != "" {
+		if opts.Track == TrackSource && relBase != "" {
 			return "", "", "", errcode.New(errcode.ErrInvalidUsage, "--release-base-url cannot be combined with source track target")
 		}
 		sha, err := resolveSourcePlanTarget(ctx, rawVer, opts.SourceRepo, opts.LookPath)

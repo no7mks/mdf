@@ -45,17 +45,18 @@ CGO_ENABLED=0 go build -o "$OUT/mdf" ./cmd/mdf
 - **平台支持（macOS / Linux 四包；Windows 仅支持 WSL）**：官方发布固定提供 macOS 与 Linux（`amd64`/`arm64`）4 个静态二进制包（不支持原生 Windows）。Windows 用户请在 WSL 内使用 Linux Git、Agent、`sh .agents/skills/mdf/boot.sh` 与 Linux 版 `mdf-linux-{amd64,arm64}`。
 - **已接入 v4 的仓库（克隆即用，日常零轮询）**：克隆业务仓后直接使用 `$mdf <command>`；macOS、Linux 与 Windows WSL 统一通过薄入口 `sh .agents/skills/mdf/boot.sh` 首次自动完成二级 SHA-256（或固定 40 位源码 SHA）核验入缓存 `~/.cache/mdf`，日常仅运行仓内已锁定版本。
 - **全新仓库首次接入 v4（首次获取二进制须先核验后运行）**：
-  - **正式发版后（发布轨，目标机器免 Go、免 Python）**：从 `https://github.com/no7mks/mdf/releases/latest` 获取 `checksums.txt`（核对官方发布独立可信 SHA-256）与对应平台 `mdf-{darwin,linux}-{amd64,arm64}`（WSL 直接使用 Linux 版），在本机校验二进制 SHA-256 通过后再赋权运行；执行 `mdf init --plan`（或指定 `--version <ver>`；自定义 `--release-base-url` 缺稳定版元数据时须显式传 `--version`）解析唯一目标与同源 `candidate_checksums_sha256`（不自行构成独立信任），核对确认后执行返回的 `followup_command`（不重猜 `latest`，可选 `--with-ci`）。
-  - **未切 `master` / 无正式 Release 显式试用期（源码轨，需 `git` + `go >= 1.23`）**：未显式请求试用时不自动切 `v4`；显式试用时检出 `https://github.com/no7mks/mdf.git` 的 `v4` 分支精确 40 位 `SHA` 并以 `CGO_ENABLED=0 go build` 构建临时 `mdf`，运行 `mdf init --plan --source-repo https://github.com/no7mks/mdf.git --version v4`（或传 40 位 `SHA`）核验 v4 源码树并获得固定 `followup_command`，确认后执行落盘（离线可用 `--source-repo /path/to/mdf.git` 或 `MDF_RELEASE_BASE_URL=file:///path/to/bundle`）。
+  - **正式发版后（发布轨，目标机器免 Go、免 Python）**：从 `https://github.com/no7mks/mdf/releases/latest` 获取 `checksums.txt`（核对官方发布独立可信 SHA-256）与对应平台 `mdf-{darwin,linux}-{amd64,arm64}`（WSL 直接使用 Linux 版），在本机校验二进制 SHA-256 通过后再赋权运行；执行 `./mdf init --plan`（或指定 `--version <ver>`；自定义 `--release-base-url` 缺稳定版元数据时须显式传 `--version`）解析唯一目标与同源 `candidate_checksums_sha256`（不自行构成独立信任），核对确认后将返回的 `followup_args` 原样交给同一已核验 binary 执行（不假设全局 `mdf`，不重猜 `latest`，可选 `--with-ci`）。
+  - **未切 `master` / 无正式 Release 显式试用期（源码轨，需 `git` + `go >= 1.23`）**：未显式请求试用时不自动切 `v4`；显式试用时检出 `https://github.com/no7mks/mdf.git` 的 `v4` 分支精确 40 位 `SHA` 并以 `CGO_ENABLED=0 go build` 构建临时 `mdf`，运行 `./mdf init --plan --source-repo https://github.com/no7mks/mdf.git --version v4`（或传 40 位 `SHA`）核验 v4 源码树并获得固定 `followup_args`，确认后原样交给同一已核验 binary 执行落盘（离线可用 `--source-repo /path/to/mdf.git` 或 `MDF_RELEASE_BASE_URL=file:///path/to/bundle`）。
 - **已有非 v3 存量仓接入（3 步）**：
-  1. **初始化**：裸 `mdf init` 会报错退出；运行 `mdf init --unpinned` 或按上款 `mdf init --plan` 确认后执行返回的 `followup_command` 完成配置与可选薄入口落盘。
+  1. **初始化**：裸 `init` 会报错退出；运行 `./mdf init --unpinned` 或按上款 `./mdf init --plan` 确认后将返回的 `followup_args` 原样交给同一已核验 binary 完成配置与可选薄入口落盘。
   2. **声明模块**：在 `.mdf/config.yaml` 中补充 `source_roots`、`fact_roots` 与 `modules`（含 `path`/`paths`、`test_cmd` 与 `docs`）。
-  3. **检查**：运行 `mdf check --full` 与 `mdf verify --plan` 确认全仓静态检查与增量验证范围就绪。
-- **既有 v3 仓库一次性迁移（`mdf init --from-v3`）**：
+  3. **检查**：运行 `check --full` 与 `verify --plan`（经同一 binary 或 `sh .agents/skills/mdf/boot.sh`）确认全仓静态检查与增量验证范围就绪。
+- **既有 v3 仓库一次性迁移（`init --from-v3`）**：
   - 存量未改旧 v3 客户端锁死在本地 `.mdf/cache/mdf-core/<rev>`，首次既不会自动读到远端新规则，对 v4 源运行旧 `mdf_launcher.py upgrade --expected-commit` 也会在 `upgrade_missing_skill` 处零副作用拒绝并保旧停止（旧入口不会自动恢复或自动转入迁移）；已升级至含跨代探测补丁的 v3 仓在运行 `$mdf upgrade` 时会先锁定目标 `SHA`、核验 v4 证据并单跳只读读取目标版指引转入迁移预览。
-  - 每仓仅需 1 人按上款获取先核验的 v4 `mdf`，运行 `mdf init --from-v3 [--repo <owner/repo>]`（默认离线预览；显式传 `--plan`、`--version <ver>` 或 `--source-repo <repo>` 时同源解析并输出 `followup_command`），核对摘要与工作项分类确认后执行 `mdf init --from-v3 --apply [--repo <owner/repo>] --version <ver> --checksums-sha256 <sum> [--with-ci]`，同参重跑验证 `noop: true` 并跑 `sh .agents/skills/mdf/boot.sh check --full` 后合入 `trunk`，其余协作者 `git pull` 即完成切换。
+  - 每仓仅需 1 人按上款获取先核验的 v4 `mdf`，运行 `./mdf init --from-v3 [--repo <owner/repo>]`（默认离线预览；显式传 `--plan`、`--version <ver>`、`--source-repo <repo>` 或 `--release-base-url <url>` 时同源解析并返回 `followup_args`），核对摘要与工作项分类确认后将 `followup_args` 原样交给同一已核验 binary（保留 `--source-repo`/`--release-base-url`/`--repo` 等来源与授权参数），同参重跑验证 `noop: true` 并跑 `sh .agents/skills/mdf/boot.sh check --full` 后合入 `trunk`，其余协作者 `git pull` 即完成切换。
 - **后续常规升级（`$mdf upgrade`）与离线/回退**：
-  - 用户输入 `$mdf upgrade`：先运行 `boot.sh upgrade --plan`（旧版/显式版本加 `--version <ver>`，源码轨加 `--source-repo <repo>`）集中解析唯一目标、核验源码树并输出同源候选摘要与 `followup_command`；对该锁定目标单跳只读读取一次 `skills/mdf/SKILL.md` 升级指引（禁递归跳转、严禁执行未核验远端脚本），经独立可信摘要核对或用户确认后执行同一固定目标的 `followup_command`（不重猜 `latest`，失败自动回滚保旧，多版本缓存槽位并存支持 `git revert` 快速回退）。
+  - **新版（支持 `--plan` 自动解析与 `followup_args`）**：运行 `sh .agents/skills/mdf/boot.sh upgrade --plan`（源码轨加 `--source-repo <repo>`）集中解析唯一目标、核验源码树并输出同源候选摘要与 `followup_args`；对该锁定目标单跳只读读取一次 `skills/mdf/SKILL.md` 升级指引（禁递归跳转、严禁执行未核验远端脚本），经独立可信摘要核对或用户确认后将 `followup_args` 原样交给同一已核验 binary 或 `sh .agents/skills/mdf/boot.sh`（不假设全局 `mdf`，不重猜 `latest`，失败自动回滚保旧，多版本缓存槽位并存支持 `git revert` 快速回退）。
+  - **旧版（无自动解析与 `followup_args`）**：用固定 SemVer 或已核验完整 40 位 SHA 显式运行 `sh .agents/skills/mdf/boot.sh upgrade --plan --version <ver|40-hex>`（或同一已核验 binary），单跳核对目标版指引并确认摘要后，使用同一来源、同一版本和 `--checksums-sha256 <sum>` 执行升级。
 
 ## 文档导航
 

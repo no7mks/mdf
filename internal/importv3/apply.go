@@ -174,7 +174,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			followupArgs := buildFromV3FollowupArgs(opts, "", "", "")
 			res.FollowupArgs = followupArgs
 			res.FollowupCommand = dist.FormatFollowupCommand(followupArgs)
-		case opts.Plan || strings.TrimSpace(opts.Version) != "" || opts.Track == dist.TrackSource:
+		case opts.Plan || strings.TrimSpace(opts.Version) != "" || opts.Track != "":
 			distPlan, dErr := dist.Init(ctx, dist.InitOptions{
 				RepoRoot:        repo.Root,
 				Plan:            true,
@@ -229,7 +229,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 
 		// In-memory check --full preview (zero disk/cache writes).
 		overlayFiles := collectBusinessOverlayFiles(an, an.V3CfgBytes, giBytes)
-		planPinned := !opts.Unpinned && strings.TrimSpace(opts.Version) != ""
+		planPinned := !opts.Unpinned && strings.TrimSpace(res.Version) != ""
 		outcome, checkErr := classifyMigrationFindings(repo.Root, an, an.TargetCfg, overlayFiles, planPinned, opts.WithCI, planPinned)
 		if checkErr != nil {
 			res.CheckFullReady = false

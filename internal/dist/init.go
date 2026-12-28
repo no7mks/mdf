@@ -93,8 +93,13 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 	}
 
 	if opts.Plan {
+		existingTrack, ambiguous := inferExistingTrack(cfg, thin)
+		if ambiguous {
+			existingTrack = ""
+		}
 		track, canonVer, candSum, err := resolvePlanTarget(ctx, planTargetOptions{
 			Track:          opts.Track,
+			DefaultTrack:   existingTrack,
 			Version:        opts.Version,
 			ReleaseBaseURL: opts.ReleaseBaseURL,
 			SourceRepo:     opts.SourceRepo,

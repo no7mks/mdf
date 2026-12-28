@@ -813,16 +813,37 @@ func TestGitPlanResolveAndFollowupNoDriftCLIE2E(t *testing.T) {
 		t.Fatalf("apply drifted from confirmed %s to %s:\ncfg:\n%s\nboot:\n%s", sha1, sha2, cfgText, bootText)
 	}
 
-	// 6) Source-pinned repo running upgrade --plan with ambient MDF_SOURCE_REPO inherits source track and resolves SHA_2.
-	srcEnv := []string{"MDF_CACHE_HOME=" + cacheRoot, "MDF_SOURCE_REPO=" + srcRepo}
+	// 6) Source-pinned repo running upgrade --plan AND init --plan [--force] with BOTH ambient MDF_SOURCE_REPO + MDF_RELEASE_BASE_URL
+	//    inherits source track, ignores unrelated MDF_RELEASE_BASE_URL, and resolves SHA_2.
+	ambSrcEnv := []string{"MDF_CACHE_HOME=" + cacheRoot, "MDF_SOURCE_REPO=" + srcRepo, "MDF_RELEASE_BASE_URL=" + url40}
 	snapPin1 := testutil.SnapshotDir(t, repo)
-	code, stdout, stderr = runCLIWithEnv(t, bin, repo, srcEnv, "upgrade", "--plan")
-	if code != 0 || stderr != "" {
-		t.Fatalf("source-pinned upgrade --plan failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	for _, cmdArgs := range [][]string{
+		{"upgrade", "--plan"},
+		{"init", "--plan"},
+		{"init", "--plan", "--force"},
+		{"init", "--plan", "--version", sha1},
+		{"upgrade", "--plan", "--version", sha1},
+	} {
+		code, stdout, stderr = runCLIWithEnv(t, bin, repo, ambSrcEnv, cmdArgs...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("%v with ambient env failed: code=%d stdout=%q stderr=%q", cmdArgs, code, stdout, stderr)
+		}
+		wantSHA := sha2
+		if len(cmdArgs) >= 4 && cmdArgs[2] == "--version" {
+			wantSHA = sha1
+		}
+		if !strings.Contains(stdout, wantSHA) || !strings.Contains(stdout, `"track": "source"`) {
+			t.Fatalf("%v expected track=source version=%s, got:\n%s", cmdArgs, wantSHA, stdout)
+		}
+		if strings.Contains(stdout, "--release-base-url") {
+			t.Fatalf("%v leaked ambient --release-base-url into source plan:\n%s", cmdArgs, stdout)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapPin1)
 	}
-	if !strings.Contains(stdout, sha2) || !strings.Contains(stdout, `"track": "source"`) {
-		t.Fatalf("expected upgrade --plan to inherit source track and resolve %s, got:\n%s", sha2, stdout)
-	}
+
+	// Explicit CLI --release-base-url with 40-hex SHA still rejects with exit 2 ERR_INVALID_USAGE.
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, "init", "--plan", "--release-base-url", url40, "--version", sha1)
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, repo, snapPin1)
 
 	// 7) Release-pinned repo with ambient MDF_SOURCE_REPO + MDF_RELEASE_BASE_URL stays on release track (never hijacks to source).
@@ -831,9 +852,8 @@ func TestGitPlanResolveAndFollowupNoDriftCLIE2E(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("relRepo followup apply failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	ambEnv := []string{"MDF_CACHE_HOME=" + cacheRoot, "MDF_SOURCE_REPO=" + srcRepo, "MDF_RELEASE_BASE_URL=" + url40}
 	snapRel := testutil.SnapshotDir(t, relRepo)
-	code, stdout, stderr = runCLIWithEnv(t, bin, relRepo, ambEnv, "upgrade", "--plan")
+	code, stdout, stderr = runCLIWithEnv(t, bin, relRepo, ambSrcEnv, "upgrade", "--plan")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
 	testutil.AssertRepoUnchanged(t, relRepo, snapRel)
 
@@ -843,19 +863,59 @@ func TestGitPlanResolveAndFollowupNoDriftCLIE2E(t *testing.T) {
 		t.Fatalf("explicit upgrade --plan --version failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 
-	// 9) v3 migration preview with explicit --source-repo & --version v4 reads the same source and emits --from-v3 --apply followup_args.
+	// 9) v3 migration preview:
+	//    - bare init --from-v3 with ambient MDF_RELEASE_BASE_URL stays offline (exit 0, no track/version);
+	//    - explicit --release-base-url without --version rejects exit 2 ERR_INVALID_USAGE;
+	//    - --source-repo without --version catches .agents/skills/mdf/custom.sh (thin_entry.invalid, check_full_ready=false);
+	//    - --version <sha1> with both ambient envs succeeds;
+	//    - after removing custom.sh, --source-repo --version v4 preview is ready and emits --from-v3 --apply followup_args.
 	v3Repo := testutil.InitTempGitRepo(t)
 	writeRelFile(t, v3Repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow:\n  model: github-flow\n  trunk: main\n")
 	writeRelFile(t, v3Repo, ".agents/skills/mdf/mdf_entry.py", "# legacy v3\n")
+	writeRelFile(t, v3Repo, ".agents/skills/mdf/custom.sh", "# custom unmanaged script\n")
 	runGitInDir(t, v3Repo, "add", ".")
-	runGitInDir(t, v3Repo, "commit", "-m", "chore: minimal v3 repo")
+	runGitInDir(t, v3Repo, "commit", "-m", "chore: minimal v3 repo with custom.sh")
 	snapV3 := testutil.SnapshotDir(t, v3Repo)
+
+	// Bare --from-v3 with ambient MDF_RELEASE_BASE_URL stays offline.
+	code, stdout, stderr = runCLIWithEnv(t, bin, v3Repo, []string{"MDF_CACHE_HOME=" + cacheRoot, "MDF_RELEASE_BASE_URL=" + url40}, "init", "--from-v3")
+	if code != 0 || stderr != "" || strings.Contains(stdout, `"candidate_checksums_sha256"`) || strings.Contains(stdout, `"track"`) {
+		t.Fatalf("bare init --from-v3 with ambient env must stay offline: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	testutil.AssertRepoUnchanged(t, v3Repo, snapV3)
+
+	// Explicit custom --release-base-url without --version rejects exit 2 ERR_INVALID_USAGE.
+	code, stdout, stderr = runCLIWithEnv(t, bin, v3Repo, env, "init", "--from-v3", "--release-base-url", url40)
+	testutil.AssertExitErrCode(t, code, stdout, stderr, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, v3Repo, snapV3)
+
+	// --from-v3 --source-repo without --version must compute check_full_ready against RESOLVED version and flag custom.sh!
+	code, stdout, stderr = runCLIWithEnv(t, bin, v3Repo, env, "init", "--from-v3", "--source-repo", srcRepo)
+	if code != 0 || stderr != "" {
+		t.Fatalf("init --from-v3 --source-repo with custom.sh failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, `"check_full_ready": false`) || !strings.Contains(stdout, "thin_entry.invalid") {
+		t.Fatalf("expected check_full_ready=false with thin_entry.invalid for custom.sh, got:\n%s", stdout)
+	}
+	testutil.AssertRepoUnchanged(t, v3Repo, snapV3)
+
+	// --from-v3 --version <sha1> with BOTH ambient envs succeeds and ignores unrelated MDF_RELEASE_BASE_URL.
+	code, stdout, stderr = runCLIWithEnv(t, bin, v3Repo, ambSrcEnv, "init", "--from-v3", "--version", sha1)
+	if code != 0 || stderr != "" || !strings.Contains(stdout, sha1) || !strings.Contains(stdout, `"track": "source"`) {
+		t.Fatalf("init --from-v3 --version <sha1> with ambient envs failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	testutil.AssertRepoUnchanged(t, v3Repo, snapV3)
+
+	// Remove custom.sh and confirm --from-v3 --plan --source-repo --version v4 succeeds cleanly.
+	runGitInDir(t, v3Repo, "rm", ".agents/skills/mdf/custom.sh")
+	runGitInDir(t, v3Repo, "commit", "-m", "chore: remove custom.sh")
+	snapV3Clean := testutil.SnapshotDir(t, v3Repo)
 	code, stdout, stderr = runCLIWithEnv(t, bin, v3Repo, env, "init", "--from-v3", "--plan", "--source-repo", srcRepo, "--version", "v4")
 	if code != 0 || stderr != "" {
 		t.Fatalf("init --from-v3 --plan failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if !strings.Contains(stdout, sha2) || !strings.Contains(stdout, "--from-v3") || !strings.Contains(stdout, "--apply") || !strings.Contains(stdout, srcRepo) {
+	if !strings.Contains(stdout, sha2) || !strings.Contains(stdout, `"check_full_ready": true`) || !strings.Contains(stdout, "--from-v3") || !strings.Contains(stdout, "--apply") || !strings.Contains(stdout, srcRepo) {
 		t.Fatalf("unexpected init --from-v3 --plan output:\n%s", stdout)
 	}
-	testutil.AssertRepoUnchanged(t, v3Repo, snapV3)
+	testutil.AssertRepoUnchanged(t, v3Repo, snapV3Clean)
 }
