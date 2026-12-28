@@ -18,6 +18,7 @@ import (
 type UpgradeOptions struct {
 	RepoRoot        string
 	Plan            bool
+	Track           Track
 	Version         string
 	ChecksumsSHA256 string
 	WithCI          bool
@@ -48,6 +49,8 @@ type UpgradeResult struct {
 	CITemplateOutdated       bool     `json:"ci_template_outdated,omitempty"`
 	PlannedFiles             []string `json:"planned_files,omitempty"`
 	WrittenFiles             []string `json:"written_files,omitempty"`
+	FollowupArgs             []string `json:"followup_args,omitempty"`
+	FollowupCommand          string   `json:"followup_command,omitempty"`
 	Warnings                 []string `json:"warnings,omitempty"`
 }
 
@@ -59,11 +62,11 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	if strings.TrimSpace(opts.RepoRoot) == "" {
 		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "RepoRoot must be non-empty")
 	}
-	if strings.TrimSpace(opts.Version) == "" {
-		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "upgrade requires --version <ver>")
+	if !opts.Plan && strings.TrimSpace(opts.Version) == "" {
+		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "upgrade requires --version <ver> (run 'mdf upgrade --plan' first to resolve target)")
 	}
 	if !opts.Plan && strings.TrimSpace(opts.ChecksumsSHA256) == "" {
-		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "explicit --checksums-sha256 is required (run 'mdf upgrade --plan --version <ver>' first to inspect candidate digest)")
+		return UpgradeResult{}, errcode.New(errcode.ErrInvalidUsage, "explicit --checksums-sha256 is required (run 'mdf upgrade --plan' first to inspect candidate digest)")
 	}
 
 	cfg, err := config.LoadRepoConfig(opts.RepoRoot)
@@ -87,7 +90,24 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	}
 
 	if opts.Plan {
-		track, canonVer, candSum, err := resolveCandidateChecksums(ctx, opts.Version, opts.ReleaseBaseURL, opts.HTTPClient)
+		existingTrack, ambiguous := inferExistingTrack(cfg, thin)
+		rawVer := strings.TrimSpace(opts.Version)
+		explicitVerTrack := config.IsLowerHexLen(rawVer, 40)
+		if !explicitVerTrack && rawVer != "" {
+			_, explicitVerTrack = config.ParseStrictSemVer(rawVer)
+		}
+		if opts.Track == "" && !explicitVerTrack && ambiguous {
+			return UpgradeResult{}, errcode.New(errcode.ErrPinMismatch, "cannot determine existing repository track (conflicting or invalid pin anchors); pass explicit --version <ver> or --source-repo <repo>")
+		}
+		track, canonVer, candSum, err := resolvePlanTarget(ctx, planTargetOptions{
+			Track:          opts.Track,
+			DefaultTrack:   existingTrack,
+			Version:        opts.Version,
+			ReleaseBaseURL: opts.ReleaseBaseURL,
+			SourceRepo:     opts.SourceRepo,
+			HTTPClient:     opts.HTTPClient,
+			LookPath:       opts.LookPath,
+		})
 		if err != nil {
 			return UpgradeResult{}, err
 		}
@@ -103,6 +123,7 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 		if opts.WithCI {
 			planned = append(planned, ".github/workflows/mdf-ci.yml")
 		}
+		followupArgs := buildUpgradeFollowupArgs(opts, track, canonVer, candSum)
 		return UpgradeResult{
 			Mode:                     "plan",
 			Applied:                  false,
@@ -114,6 +135,8 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 			CandidateChecksumsSHA256: candSum,
 			WithCI:                   opts.WithCI,
 			PlannedFiles:             planned,
+			FollowupArgs:             followupArgs,
+			FollowupCommand:          FormatFollowupCommand(followupArgs),
 			Warnings:                 warnings,
 		}, nil
 	}
@@ -121,6 +144,9 @@ func Upgrade(ctx context.Context, opts UpgradeOptions) (UpgradeResult, error) {
 	pin, err := ParsePin(opts.Version, opts.ChecksumsSHA256)
 	if err != nil {
 		return UpgradeResult{}, err
+	}
+	if opts.Track != "" && opts.Track != pin.Track {
+		return UpgradeResult{}, errcode.New(errcode.ErrPinMismatch, fmt.Sprintf("explicit track %q does not match pin track %q", opts.Track, pin.Track))
 	}
 	pin.RawVersion = pin.Version
 
