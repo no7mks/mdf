@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
@@ -1060,9 +1062,29 @@ modules:
 							t.Fatalf("docs-only net diff after base refresh must not dispatch pre_finish: %s", out)
 						}
 					} else {
-						// Direct merge in pr mode without an open PR fails at platform PR lookup, NOT at pre_finish!
-						if code == 0 {
-							t.Fatalf("expected merge without open PR to fail after passing empty pre_finish, got: %s", out)
+						// Direct merge in pr mode without an open PR fails at platform PR lookup (#103 exact code), NOT at pre_finish!
+						testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeNotFound)
+						// Recovery: adding matching open PR allows dry-run cleanly with no pre_finish hint.
+						headSHA := runGitDel(t, repo, "rev-parse", "HEAD")
+						client.mu.Lock()
+						client.prs = append(client.prs, forge.PullRequest{
+							Number:   77,
+							State:    "open",
+							BaseRef:  "main",
+							HeadRef:  "feat/refresh-base",
+							HeadSHA:  headSHA,
+							Title:    "feat: docs only",
+							Body:     "docs update",
+							SameRepo: true,
+						})
+						client.mu.Unlock()
+						codeRec, outRec, errRec := runInProcCLI(reg, repo, "merge", "--dry-run", "--pr", "77")
+						if codeRec != 0 || errRec != "" {
+							t.Fatalf("merge recovery dry-run failed: code=%d out=%q err=%q", codeRec, outRec, errRec)
+						}
+						envRec, dataRec := decodeHintEnvelope(t, outRec)
+						if dataRec["status"] != "dry_run" || envRec.DispatchHint != nil {
+							t.Fatalf("expected dry_run without pre_finish hint after recovery, got %s", outRec)
 						}
 					}
 				} else {
@@ -1120,6 +1142,246 @@ modules:
 		}
 		if fs, ok := data["fetch_skipped"].(bool); ok && fs {
 			t.Fatalf("expected fetch_skipped=false when fetch ran for unrelated tip advance, got %s", out)
+		}
+	})
+}
+
+type realMergePRClient struct {
+	*inMemForgeClient
+	bareDir string
+	t       *testing.T
+	calls   int
+}
+
+func (c *realMergePRClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
+	c.calls++
+	clone := filepath.Join(c.t.TempDir(), "merge-clone")
+	runGitDel(c.t, filepath.Dir(clone), "clone", c.bareDir, clone)
+	runGitDel(c.t, clone, "config", "--local", "user.name", "Forge Merge")
+	runGitDel(c.t, clone, "config", "--local", "user.email", "forge@example.com")
+	runGitDel(c.t, clone, "checkout", "main")
+	runGitDel(c.t, clone, "merge", "--no-ff", opts.HeadSHA, "-m", fmt.Sprintf("merge PR #%d", prNumber))
+	runGitDel(c.t, clone, "push", "origin", "main")
+	sha := runGitDel(c.t, clone, "rev-parse", "HEAD")
+	return forge.MergePRResult{SHA: sha, Merged: true}, nil
+}
+
+func TestHooksCLI_Review3Regressions(t *testing.T) {
+	t.Run("merge handled recomputes GateH after target advances during pre_finish pause", func(t *testing.T) {
+		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
+		cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs: none
+`, cntFile)
+		origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+		baseClient := newInMemForgeClient(map[string]forge.WorkItem{
+			"#43": {ID: "#43", Title: "[FINAL] Part feature", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+		})
+		rc := &realMergePRClient{inMemForgeClient: baseClient, bareDir: origin, t: t}
+		reg := NewRegistry()
+		wiDeps := workItemDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Client: rc, Now: time.Now}
+		prDeps := prWatchDeps{Runner: forge.OSExecRunner{}, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: rc}
+		reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+		reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+		reg.Register(newStartCommand(wiDeps))
+		reg.Register(newMergeCommand(prDeps))
+
+		code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/part")
+		if code != 0 || errS != "" {
+			t.Fatalf("start failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dStart := decodeHintEnvelope(t, out)
+		wtPath, _ := dStart["worktree_path"].(string)
+
+		// B -> A -> H on same business file.
+		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+		runGitDel(t, wtPath, "add", ".")
+		runGitDel(t, wtPath, "commit", "-m", "feat: A")
+		commitA := runGitDel(t, wtPath, "rev-parse", "HEAD")
+
+		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+		runGitDel(t, wtPath, "add", ".")
+		runGitDel(t, wtPath, "commit", "-m", "feat: H")
+		commitH := runGitDel(t, wtPath, "rev-parse", "HEAD")
+		runGitDel(t, wtPath, "push", "-u", "origin", "feat/part")
+
+		baseClient.prs = append(baseClient.prs, forge.PullRequest{
+			Number:   43,
+			State:    "open",
+			BaseRef:  "main",
+			HeadRef:  "feat/part",
+			HeadSHA:  commitH,
+			Title:    "feat: part",
+			Body:     "Ref #43",
+			SameRepo: true,
+		})
+		passVerifyAndCRInProc(t, reg, wtPath)
+
+		// 1) Initial direct merge stops at pre_finish.
+		code, out, errS = runInProcCLI(reg, wtPath, "merge", "--repo", "acme-test/synth", "--pr", "43")
+		if code != 0 || errS != "" {
+			t.Fatalf("initial merge failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dPF := decodeHintEnvelope(t, out)
+		if dPF["status"] != "awaiting_agent" {
+			t.Fatalf("expected awaiting_agent, got %s", out)
+		}
+		fArgs := jsonStrSlice(dPF["followup_args"])
+
+		// 2) While paused at pre_finish, another clone merges ONLY A into main.
+		other := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, other, "config", "--local", "user.name", "Other")
+		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
+		runGitDel(t, other, "checkout", "main")
+		runGitDel(t, other, "fetch", "origin", "feat/part")
+		runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
+		runGitDel(t, other, "push", "origin", "main")
+
+		// 3) Replay handled merge command -> MUST block BEFORE MergePR (0 calls, remote does NOT contain H)!
+		code, out, errS = runInProcCLI(reg, wtPath, fArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(errS, string(route.StageCodeReview)) {
+			t.Fatalf("expected code-review block after base refresh, got %q", errS)
+		}
+		if rc.calls != 0 {
+			t.Fatalf("expected 0 MergePR calls before fresh CR, got %d", rc.calls)
+		}
+
+		// 4) Record fresh CR and replay EXACT SAME handled args -> merges once without re-stopping at pre_finish!
+		passVerifyAndCRInProc(t, reg, wtPath)
+		code, out, errS = runInProcCLI(reg, wtPath, fArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery merge failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dMerged := decodeHintEnvelope(t, out)
+		if dMerged["status"] != "merged" || rc.calls != 1 {
+			t.Fatalf("expected merged with exactly 1 MergePR call, got calls=%d out=%s", rc.calls, out)
+		}
+		cnt, _ := os.ReadFile(cntFile)
+		if strings.Count(string(cnt), "x") != 1 {
+			t.Fatalf("expected verify count == 1, got %q", string(cnt))
+		}
+	})
+
+	t.Run("partial binding with safe open PR refreshes base before pre_finish and blocks unsafe Closes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			body    string
+			editDoc bool
+			wantErr bool
+		}{
+			{name: "safe_docs_only", body: "Ref #43", editDoc: true},
+			{name: "safe_code_edit", body: "Ref #43", editDoc: false},
+			{name: "unsafe_closes_blocked_zero_fetch", body: "Closes #43", editDoc: true, wantErr: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
+				cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs: none
+`, cntFile)
+				origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+				client := newInMemForgeClient(map[string]forge.WorkItem{
+					"#43": {ID: "#43", Title: "[FINAL] Partial item", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+				})
+				reg := buildHookTestRegistry(client)
+
+				code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/part", "--partial")
+				if code != 0 || errS != "" {
+					t.Fatalf("start --partial failed: code=%d out=%q err=%q", code, out, errS)
+				}
+				_, dStart := decodeHintEnvelope(t, out)
+				wtPath, _ := dStart["worktree_path"].(string)
+
+				writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+				runGitDel(t, wtPath, "add", ".")
+				runGitDel(t, wtPath, "commit", "-m", "feat: A")
+				commitA := runGitDel(t, wtPath, "rev-parse", "HEAD")
+
+				if tc.editDoc {
+					writeFileDel(t, wtPath, "docs/note.md", "# Note\n")
+				} else {
+					writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+				}
+				runGitDel(t, wtPath, "add", ".")
+				runGitDel(t, wtPath, "commit", "-m", "feat: H")
+				commitH := runGitDel(t, wtPath, "rev-parse", "HEAD")
+				runGitDel(t, wtPath, "push", "-u", "origin", "feat/part")
+
+				client.prs = append(client.prs, forge.PullRequest{
+					Number:   43,
+					State:    "open",
+					BaseRef:  "main",
+					HeadRef:  "feat/part",
+					HeadSHA:  commitH,
+					Title:    "feat: part",
+					Body:     tc.body,
+					SameRepo: true,
+				})
+				passVerifyAndCRInProc(t, reg, wtPath)
+
+				// Merge only A on remote; local tracking ref stays stale.
+				other := filepath.Join(t.TempDir(), "other")
+				runGitDel(t, filepath.Dir(other), "clone", origin, other)
+				runGitDel(t, other, "config", "--local", "user.name", "Other")
+				runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
+				runGitDel(t, other, "checkout", "main")
+				runGitDel(t, other, "fetch", "origin", "feat/part")
+				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
+				runGitDel(t, other, "push", "origin", "main")
+
+				if tc.wantErr {
+					snap := testutil.SnapshotDir(t, wtPath)
+					code, out, errS = runInProcCLI(reg, wtPath, "deliver")
+					testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+					testutil.AssertRepoUnchanged(t, wtPath, snap)
+					return
+				}
+
+				code, out, errS = runInProcCLI(reg, wtPath, "deliver")
+				if code != 0 || errS != "" {
+					t.Fatalf("deliver failed: code=%d out=%q err=%q", code, out, errS)
+				}
+				env, data := decodeHintEnvelope(t, out)
+				if tc.editDoc {
+					if data["status"] != "awaiting_confirmation" || (env.DispatchHint != nil && env.DispatchHint.Role == "pre_finish") {
+						t.Fatalf("docs-only net diff after base refresh must enter PR confirmation without pre_finish: %s", out)
+					}
+					if !slices.Contains(jsonStrSlice(data["confirmation_args"]), "--partial") {
+						t.Fatalf("confirmation_args must preserve --partial: %s", out)
+					}
+				} else {
+					routeMap, _ := data["route"].(map[string]any)
+					if routeMap["next_stage"] != string(route.StageCodeReview) || (env.DispatchHint != nil && env.DispatchHint.Role == "pre_finish") {
+						t.Fatalf("code-edit net diff after base refresh must stop at code-review before pre_finish: %s", out)
+					}
+				}
+				cnt, _ := os.ReadFile(cntFile)
+				if strings.Count(string(cnt), "x") != 1 {
+					t.Fatalf("expected verify count == 1, got %q", string(cnt))
+				}
+			})
 		}
 	})
 }

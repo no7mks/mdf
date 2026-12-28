@@ -360,6 +360,29 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				deferFetch = restoreBinding.ShouldDeferFetch(repo, probeRes, getWorkItemClient())
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			var validateOpenPR func(*forge.PullRequest) error
+			if plan.NextStage == route.StagePreFinish && binding.Partial {
+				validateOpenPR = func(openPR *forge.PullRequest) error {
+					wiClient := getWorkItemClient()
+					prClient, _ := getPRClient()
+					partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
+					_, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+						Repo:          repo,
+						Eff:           headEff,
+						Probe:         probeRes,
+						Slug:          slug,
+						RepoSlug:      parsed.repoSlug,
+						GitRunner:     gitRunner,
+						Client:        wiClient,
+						PartialClient: partialClient,
+						ExistingPR:    openPR,
+						BindingLoaded: true,
+						HasBinding:    hasBinding,
+						Binding:       binding,
+					})
+					return wiErr
+				}
+			}
 			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:              repo.Root,
 				MergeMode:            headEff.Repo.MergeMode,
@@ -376,6 +399,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				StrictRemote:         false,
 				DeferTipAdvanceFetch: deferFetch,
 				BindingPartial:       binding.Partial,
+				ValidateOpenPR:       validateOpenPR,
 			})
 			if lErr != nil {
 				return lErr
@@ -1005,6 +1029,7 @@ type deliverLandingInput struct {
 	StrictRemote         bool
 	DeferTipAdvanceFetch bool
 	BindingPartial       bool
+	ValidateOpenPR       func(*forge.PullRequest) error
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -1140,7 +1165,12 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 	// Only defer tip-advance git fetch when a matching open PR exists so StagePR validates active text
 	// with zero .git writes; when no PR matches (or no Forge is configured), retain native Git landing check.
 	if in.BindingPartial && !signaled && openPR != nil {
-		return nil, "", false, openPR, openPRResolved, nil
+		if in.ValidateOpenPR == nil {
+			return nil, "", false, openPR, openPRResolved, nil
+		}
+		if err := in.ValidateOpenPR(openPR); err != nil {
+			return nil, "", false, openPR, openPRResolved, err
+		}
 	}
 	if !signaled && !in.DeferTipAdvanceFetch {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,

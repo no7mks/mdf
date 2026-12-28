@@ -561,6 +561,57 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if canShortCircuit(freshLanding) {
 			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
 		}
+		if !didFresh {
+			if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
+				return cbErr
+			} else if changed {
+				probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+				if err != nil {
+					return err
+				}
+				plan, err = route.Evaluate(bg, route.Input{
+					Mode:             route.ModeGateH,
+					Repo:             repo,
+					EffectiveConfig:  eff,
+					Probe:            probeRes,
+					Projection:       proj,
+					DeliverySlug:     slug,
+					RequiredTests:    reqTests,
+					PreFinishHandled: parsed.preFinishHandled,
+					GitRunner:        gitRunner,
+					Loader:           loader,
+				})
+				if err != nil {
+					return err
+				}
+				if plan.NextStage == route.StagePreFinish {
+					return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, false)
+				}
+				if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
+					return blockErr
+				}
+				wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+					Repo:             repo,
+					Eff:              eff,
+					Probe:            probeRes,
+					Slug:             slug,
+					RepoSlug:         parsed.repoSlug,
+					GitRunner:        gitRunner,
+					Client:           wiClient,
+					PartialClient:    partialClient,
+					ExistingPR:       existingPR,
+					BindingLoaded:    true,
+					HasBinding:       hasBinding,
+					Binding:          binding,
+					CLIPartial:       parsed.partial,
+					CLIRequireTests:  parsed.requireTests,
+					CandidateMessage: parsed.message,
+				})
+				if wiErr != nil {
+					return wiErr
+				}
+			}
+		}
 	}
 
 	mRes, err := pr.Merge(bg, pr.MergeOptions{
