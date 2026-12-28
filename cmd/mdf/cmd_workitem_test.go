@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,6 +39,7 @@ type inMemForgeClient struct {
 	truncateBlockedBy   bool
 	truncatePRs         bool
 	viewerCanCloseFalse bool
+	getSyncIncomplete   bool
 }
 
 func newInMemForgeClient(issues map[string]forge.WorkItem) *inMemForgeClient {
@@ -75,6 +77,7 @@ func newInMemForgeClient(issues map[string]forge.WorkItem) *inMemForgeClient {
 func (m *inMemForgeClient) GetWorkItem(_ context.Context, id string) (forge.WorkItem, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.counts["getWorkItem"]++
 	it, ok := m.issues[id]
 	if !ok {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "issue not found: "+id)
@@ -83,6 +86,11 @@ func (m *inMemForgeClient) GetWorkItem(_ context.Context, id string) (forge.Work
 		it.SyncState = forge.SyncPaginationIncomplete
 		it.DependencyState = forge.DepUnknown
 		return it, errcode.New(errcode.ErrForgeResponse, "truncated blockedBy")
+	}
+	if m.getSyncIncomplete {
+		it.SyncState = forge.SyncPaginationIncomplete
+		it.DependencyState = forge.DepUnknown
+		return it, nil
 	}
 	if m.viewerCanCloseFalse {
 		it.Capabilities.CanClose = false
@@ -1759,6 +1767,400 @@ exit 0
 		code, dOut, dErr = runInProcCLI(reg, repoDir, "deliver", "--once")
 		if code != 0 || dErr != "" {
 			t.Fatalf("recovery deliver --once failed: code=%d out=%s err=%s", code, dOut, dErr)
+		}
+	})
+}
+
+func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
+	t.Parallel()
+
+	passAllCRFA := func(t *testing.T, reg *Registry, dir string) {
+		t.Helper()
+		code, crOut, errS := runInProcCLI(reg, dir, "cr")
+		if code != 0 || errS != "" {
+			t.Fatalf("cr: %d %s %s", code, crOut, errS)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(crOut), &crEnv)
+		recFile := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(recFile, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		if code, out, errS := runInProcCLI(reg, dir, "cr", "--record", recFile); code != 0 || errS != "" {
+			t.Fatalf("cr --record: %d %s %s", code, out, errS)
+		}
+		if code, out, errS := runInProcCLI(reg, dir, "fa", "--record-clean"); code != 0 || errS != "" {
+			t.Fatalf("fa --record-clean: %d %s %s", code, out, errS)
+		}
+	}
+
+	// Scenario 1 + 6 + 8: Standard branch & two-pkg TestDup, deleted <slug>.json, fail-closed on Forge error/truncation, recovery, and already-merged shortcut.
+	t.Run("standard_deleted_binding_fail_closed_dup_pkg_and_controls", func(t *testing.T) {
+		t.Parallel()
+		cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  app:\n    paths:\n      - pkg/a\n      - pkg/b\n    docs: none\n    test_cmd: \"go test ./pkg/...\"\n"
+		baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "go.mod", "module example.org/dup\n\ngo 1.23\n")
+		writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
+		writeFileDel(t, repoDir, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestDup(t *testing.T) {}\n")
+		writeFileDel(t, repoDir, "pkg/b/b.go", "package b\n")
+		writeFileDel(t, repoDir, "pkg/b/b_test.go", "package b\nimport \"testing\"\nfunc TestDup(t *testing.T) {}\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: init")
+		runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+		runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+		mc := newInMemForgeClient(map[string]forge.WorkItem{
+			"#88": {ID: "#88", Number: 88, Title: "[Bug] dup pkg", Body: "Regression: app:pkg/a/a_test.go::TestDup\n", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+		})
+		reg := buildTestWorkItemRegistry(mc)
+
+		code, out, errS := runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("fix #88 start: %d %s %s", code, out, errS)
+		}
+		wt := filepath.Join(baseDir, "repo-worktrees", "fix-88-dup-pkg")
+		writeFileDel(t, wt, "pkg/a/a.go", "package a\n// fixed\n")
+		runGitDel(t, wt, "add", ".")
+		runGitDel(t, wt, "commit", "-m", "fix: dup pkg")
+		headOID := runGitDel(t, wt, "rev-parse", "HEAD")
+
+		// Run full suite verify (with binding active, so RecordedTests is captured) + cr + fa.
+		if code, out, errS := runInProcCLI(reg, wt, "verify", "--no-cache"); code != 0 || errS != "" {
+			t.Fatalf("verify: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, wt)
+
+		// Control: with binding present, pr --dry-run makes 0 GetWorkItem calls!
+		mc.counts["getWorkItem"] = 0
+		code, out, errS = runInProcCLI(reg, wt, "pr", "--dry-run", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || mc.counts["getWorkItem"] != 0 {
+			t.Fatalf("expected pr --dry-run with binding to succeed with 0 GetWorkItem calls: code=%d gets=%d out=%s err=%s", code, mc.counts["getWorkItem"], out, errS)
+		}
+
+		// Delete <slug>.json to simulate lost local delivery binding, then re-run ordinary verify/cr/fa
+		// (leaving no "workitem" section so ModeGateH passes and checkWorkItemBeforeWrite must guard pre-write).
+		repo, err := gitprobe.DiscoverRepo(wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bindingPath := filepath.Join(repo.CommonDir, "mdf", "deliveries", deriveDeliverySlug("fix/88-dup-pkg")+".json")
+		if err := os.Remove(bindingPath); err != nil {
+			t.Fatal(err)
+		}
+		if code, out, errS := runInProcCLI(reg, wt, "verify", "--no-cache"); code != 0 || errS != "" {
+			t.Fatalf("ordinary verify after deleted binding: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, wt)
+
+		// Fail-closed on Forge read error AND SyncPaginationIncomplete (with nil err).
+		for _, tc := range []struct {
+			name     string
+			truncErr bool
+			syncInc  bool
+		}{
+			{name: "read_error", truncErr: true},
+			{name: "sync_incomplete_nil_err", syncInc: true},
+		} {
+			mc.truncateBlockedBy = tc.truncErr
+			mc.getSyncIncomplete = tc.syncInc
+			snap := testutil.SnapshotDir(t, baseDir)
+			for _, cmdArgs := range [][]string{
+				{"pr", "--dry-run", "--repo", "acme-test/synth"},
+				{"pr", "--no-watch", "--repo", "acme-test/synth"},
+				{"merge", "--dry-run", "--repo", "acme-test/synth"},
+				{"deliver", "--yolo", "--repo", "acme-test/synth"},
+			} {
+				code, out, errS = runInProcCLI(reg, wt, cmdArgs...)
+				testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+				if !strings.Contains(errS, "#88") || !strings.Contains(errS, "mdf fix '#88'") {
+					t.Errorf("[%s %v] error must reference #88 and mdf fix recovery cmd, got %q", tc.name, cmdArgs, errS)
+				}
+			}
+			if mc.counts["createPR"] != 0 {
+				t.Fatalf("[%s] fail-closed must create 0 PRs", tc.name)
+			}
+			testutil.AssertRepoUnchanged(t, baseDir, snap)
+		}
+		mc.truncateBlockedBy = false
+		mc.getSyncIncomplete = false
+
+		// Control: remote already merged + deleted binding + Forge GetWorkItem failure -> still short-circuits to status=merged!
+		otherDir := filepath.Join(t.TempDir(), "other")
+		runGitDel(t, wt, "push", "origin", "fix/88-dup-pkg")
+		runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
+		runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
+		runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
+		runGitDel(t, otherDir, "merge", "--no-ff", "origin/fix/88-dup-pkg", "-m", "Remote merge #88")
+		runGitDel(t, otherDir, "push", "origin", "v4")
+		mergeCommit := runGitDel(t, otherDir, "rev-parse", "HEAD")
+		mc.prs = []forge.PullRequest{{
+			Number: 881, State: "closed", SameRepo: true, Merged: true, MergeCommitSHA: mergeCommit,
+			Title: "Fix 88", Body: "Ref #88", HeadSHA: headOID, HeadRef: "fix/88-dup-pkg", BaseRef: "v4",
+		}}
+		mc.truncateBlockedBy = true
+		code, out, errS = runInProcCLI(reg, wt, "pr", "--no-watch", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, `"status": "merged"`) {
+			t.Fatalf("already-merged with deleted binding and Forge read error must short-circuit to merged: code=%d out=%s err=%s", code, out, errS)
+		}
+		// Review-1 Finding 4: bare `mdf fix --once --yolo` and `mdf fix --once` must also short-circuit without GetWorkItem or ERR_WORKITEM_BLOCKED.
+		mc.counts["getWorkItem"] = 0
+		code, out, errS = runInProcCLI(reg, wt, "fix", "--once", "--yolo", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_merged"`) {
+			t.Fatalf("already-merged bare fix --once --yolo must short-circuit to already_merged: code=%d out=%s err=%s", code, out, errS)
+		}
+		code, out, errS = runInProcCLI(reg, wt, "fix", "--once", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, `"status": "awaiting_confirmation"`) {
+			t.Fatalf("already-merged bare fix --once must short-circuit to awaiting_confirmation: code=%d out=%s err=%s", code, out, errS)
+		}
+		if mc.counts["getWorkItem"] != 0 {
+			t.Fatalf("already-merged bare fix must make 0 GetWorkItem calls, got %d", mc.counts["getWorkItem"])
+		}
+		// Review-3 Finding 1: Git-only already-merged (no matching PR) with deleted binding and stale tracking ref
+		// must also short-circuit to already_merged with 0 GetWorkItem calls (both no-PR truncated Forge & nil client).
+		mc.prs = nil
+		mc.counts["getWorkItem"] = 0
+		code, out, errS = runInProcCLI(reg, wt, "fix", "--once", "--yolo", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, `"status": "already_merged"`) {
+			t.Fatalf("Git-only merged bare fix --once --yolo with truncated issue must short-circuit to already_merged: code=%d out=%s err=%s", code, out, errS)
+		}
+		if mc.counts["getWorkItem"] != 0 {
+			t.Fatalf("Git-only merged bare fix must make 0 GetWorkItem calls, got %d", mc.counts["getWorkItem"])
+		}
+		mc.truncateBlockedBy = false
+		mc.prs = nil
+
+		// Two-pkg TestDup: only pkg/b passes (pkg/a skipped) with deleted binding -> pr --no-watch must block (0 PRs, #103 zero side effects)!
+		writeFileDel(t, wt, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestDup(t *testing.T) { t.Skip(\"skip a\") }\n")
+		runGitDel(t, wt, "add", ".")
+		runGitDel(t, wt, "commit", "-m", "test: only pkg/b passes")
+		if code, out, errS := runInProcCLI(reg, wt, "verify", "--no-cache"); code != 0 || errS != "" {
+			t.Fatalf("verify go only pkg/b: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, wt)
+		// Run `verify --no-cache --require-test app:pkg/a/a_test.go::TestDup` -> must fail (pkg/a skipped, even though pkg/b passed!).
+		code, vOut, vErr := runInProcCLI(reg, wt, "verify", "--no-cache", "--require-test", "app:pkg/a/a_test.go::TestDup")
+		assertVerifyFailJSON(t, code, vOut, vErr, "required_tests_unmet")
+		snapDup := testutil.SnapshotDir(t, baseDir)
+		code, out, errS = runInProcCLI(reg, wt, "pr", "--no-watch", "--repo", "acme-test/synth")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+		if mc.counts["createPR"] != 0 {
+			t.Fatalf("only pkg/b TestDup passing must create 0 PRs")
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snapDup)
+		// Now fix pkg/a TestDup, commit, verify full suite + cr + fa, then `pr --no-watch` succeeds!
+		writeFileDel(t, wt, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestDup(t *testing.T) {}\n")
+		runGitDel(t, wt, "add", ".")
+		runGitDel(t, wt, "commit", "-m", "test: fix pkg/a TestDup")
+		if code, out, errS := runInProcCLI(reg, wt, "verify", "--no-cache", "--require-test", "app:pkg/a/a_test.go::TestDup"); code != 0 || errS != "" {
+			t.Fatalf("verify pkg/a fixed failed: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, wt)
+		code, out, errS = runInProcCLI(reg, wt, "pr", "--no-watch", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || mc.counts["createPR"] != 1 {
+			t.Fatalf("expected pr --no-watch to succeed once pkg/a TestDup passes: code=%d out=%s err=%s prs=%d", code, out, errS, mc.counts["createPR"])
+		}
+	})
+
+	// Scenario 2 & 3 & 5 & 8: Custom branch unique ref in-place recovery, multi-candidate refusal, [FINAL]/blocked readiness, corrupt Regression: line, and controls.
+	t.Run("custom_branch_inplace_recovery_multicand_and_controls", func(t *testing.T) {
+		t.Parallel()
+		cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  app:\n    path: pkg/a\n    docs: none\n    test_cmd: \"sh -c true\"\n"
+		baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "pkg/a/a.txt", "v1\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: init")
+		runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+		runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+
+		// Create custom delivery branch with unique Ref #88.
+		runGitDel(t, repoDir, "checkout", "-b", "custom/repair")
+		writeFileDel(t, repoDir, "pkg/a/a.txt", "v2\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: repair Ref #88")
+
+		mc := newInMemForgeClient(map[string]forge.WorkItem{
+			"#88": {ID: "#88", Number: 88, Title: "[Bug] custom", Body: "No regression declared", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+			"#89": {ID: "#89", Number: 89, Title: "[Bug] other", Body: "", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+		})
+		reg := buildTestWorkItemRegistry(mc)
+
+		// Corrupt Regression: line blocks fix with original line quoted & zero side effects.
+		it88 := mc.issues["#88"]
+		it88.Body = "Regression: app:test_x[1, 2]\n"
+		mc.issues["#88"] = it88
+		snap := testutil.SnapshotDir(t, baseDir)
+		code, out, errS := runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+		if !strings.Contains(errS, "Regression: app:test_x[1, 2]") {
+			t.Fatalf("expected corrupt line quoted in error, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// [FINAL] non-bug item on custom branch must fail ValidateStartReadiness (not parse error).
+		it88.Title = "[FINAL] not a bug"
+		it88.Kind = forge.KindPRP
+		mc.issues["#88"] = it88
+		snap = testutil.SnapshotDir(t, baseDir)
+		code, out, errS = runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+		if !strings.Contains(errS, "requires a [Bug]") {
+			t.Fatalf("expected [Bug] readiness error before Regression parse, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// Blocked [Bug] must also be refused with zero new worktree.
+		it88.Title = "[Bug] custom"
+		it88.Kind = forge.KindBug
+		it88.Body = ""
+		it88.BlockedBy = []forge.BlockerRef{{ID: "#89", Number: 89, State: "open"}}
+		it88.DependencyState = forge.DepBlocked
+		mc.issues["#88"] = it88
+		snap = testutil.SnapshotDir(t, baseDir)
+		code, out, errS = runInProcCLI(reg, repoDir, "fix", "#88", "--once", "--repo", "acme-test/synth")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// Restore legal open unblocked [Bug] without Regression:.
+		it88.BlockedBy = nil
+		it88.DependencyState = forge.DepClear
+		mc.issues["#88"] = it88
+
+		// Multi-candidate HEAD commit must refuse to guess (both `mdf fix #88` and bare `mdf fix`),
+		// including when origin/v4 has unrelated new commits (zero fetch / zero .git writes!).
+		otherDir := filepath.Join(t.TempDir(), "other_adv")
+		runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
+		runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
+		runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
+		writeFileDel(t, otherDir, "unrelated.txt", "advance v4\n")
+		runGitDel(t, otherDir, "add", ".")
+		runGitDel(t, otherDir, "commit", "-m", "chore: unrelated advance on v4")
+		runGitDel(t, otherDir, "push", "origin", "v4")
+
+		writeFileDel(t, repoDir, "pkg/a/a.txt", "v3\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: Ref #88 and Ref #89")
+		snap = testutil.SnapshotDir(t, baseDir)
+		for _, args := range [][]string{
+			{"fix", "#88", "--once", "--repo", "acme-test/synth"},
+			{"fix", "--once", "--repo", "acme-test/synth"},
+		} {
+			code, out, errS = runInProcCLI(reg, repoDir, args...)
+			testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+			if !strings.Contains(errS, "#88") || !strings.Contains(errS, "#89") {
+				t.Errorf("multi-candidate error must list both #88 and #89, got %q", errS)
+			}
+		}
+		if !strings.Contains(errS, "leave a single reference") {
+			t.Errorf("bare fix multi-candidate hint should avoid suggesting doomed explicit fix <#id>, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+
+		// Single candidate HEAD commit -> bare `mdf fix --once` restores binding IN PLACE (no new worktree!).
+		writeFileDel(t, repoDir, "pkg/a/a.txt", "v4\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: unique Ref #88")
+		code, out, errS = runInProcCLI(reg, repoDir, "fix", "--once", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("bare fix in-place recovery failed: %d %s %s", code, out, errS)
+		}
+		if _, statErr := os.Stat(filepath.Join(baseDir, "repo-worktrees")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("in-place recovery must not create new worktree, statErr=%v", statErr)
+		}
+		repo, _ := gitprobe.DiscoverRepo(repoDir)
+		b, hasB, _ := workitem.ReadDeliveryBinding(repo.CommonDir, deriveDeliverySlug("custom/repair"))
+		if !hasB || b.ItemID != "#88" || b.Kind != forge.KindBug {
+			t.Fatalf("expected restored binding for #88, got (%+v, %v)", b, hasB)
+		}
+		// Control: Bug without Regression: passes pr --dry-run with no_regression_test_declared warning!
+		passAllCRFA(t, reg, repoDir)
+		code, out, errS = runInProcCLI(reg, repoDir, "pr", "--dry-run", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || !strings.Contains(out, "no_regression_test_declared") {
+			t.Fatalf("bug without Regression: must pass with no_regression_test_declared warning: code=%d out=%s err=%s", code, out, errS)
+		}
+
+		// Control: unassociated normal delivery branch calls GetWorkItem 0 times.
+		runGitDel(t, repoDir, "checkout", "-b", "feat/unrelated", "v4")
+		writeFileDel(t, repoDir, "pkg/a/a.txt", "unrelated\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "feat: unrelated")
+		if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--no-cache"); code != 0 || errS != "" {
+			t.Fatalf("verify unrelated: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, repoDir)
+		mc.counts["getWorkItem"] = 0
+		code, out, errS = runInProcCLI(reg, repoDir, "pr", "--dry-run", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || mc.counts["getWorkItem"] != 0 {
+			t.Fatalf("unassociated branch must succeed with 0 GetWorkItem calls: code=%d gets=%d out=%s err=%s", code, mc.counts["getWorkItem"], out, errS)
+		}
+
+		// Control: pure offline repo (no remote, no --repo, nil client) succeeds on pr --dry-run.
+		_, offDir, _ := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, offDir, "pkg/a/a.txt", "off1\n")
+		runGitDel(t, offDir, "add", ".")
+		runGitDel(t, offDir, "commit", "-m", "chore: init")
+		runGitDel(t, offDir, "checkout", "-b", "fix/88-offline")
+		writeFileDel(t, offDir, "pkg/a/a.txt", "off2\n")
+		runGitDel(t, offDir, "add", ".")
+		runGitDel(t, offDir, "commit", "-m", "fix: offline")
+		offReg := buildTestWorkItemRegistry(nil)
+		if code, out, errS := runInProcCLI(offReg, offDir, "verify", "--no-cache"); code != 0 || errS != "" {
+			t.Fatalf("verify offline: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, offReg, offDir)
+		code, out, errS = runInProcCLI(offReg, offDir, "pr", "--dry-run")
+		if code != 0 || errS != "" {
+			t.Fatalf("pure offline pr --dry-run must succeed: code=%d out=%s err=%s", code, out, errS)
+		}
+	})
+
+	// Review-1 Finding 6: error summary lists only unmet test while recovery command carries ALL specs (one-shot recovery).
+	t.Run("recovery_command_carries_full_specs_no_alternation_177", func(t *testing.T) {
+		t.Parallel()
+		cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  app:\n    path: pkg/a\n    docs: none\n    test_cmd: \"go test ./pkg/a\"\n"
+		baseDir, repoDir, bareDir := initDeliveryRepoWithBare(t, cfgYAML)
+		writeFileDel(t, repoDir, "go.mod", "module example.org/two\n\ngo 1.23\n")
+		writeFileDel(t, repoDir, "pkg/a/a_test.go", "package a\nimport \"testing\"\nfunc TestOne(t *testing.T) {}\nfunc TestTwo(t *testing.T) {}\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "chore: init")
+		runGitDel(t, repoDir, "remote", "add", "origin", bareDir)
+		runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+		runGitDel(t, repoDir, "checkout", "-b", "custom/two")
+		writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
+		runGitDel(t, repoDir, "add", ".")
+		runGitDel(t, repoDir, "commit", "-m", "fix: Ref #88")
+
+		mc := newInMemForgeClient(map[string]forge.WorkItem{
+			"#88": {ID: "#88", Number: 88, Title: "[Bug] two tests", Body: "Regression: app:TestOne, app:TestTwo\n", State: "open", Kind: forge.KindBug, IssueType: "Bug", Status: forge.StatusBacklog},
+		})
+		reg := buildTestWorkItemRegistry(mc)
+
+		if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestOne"); code != 0 || errS != "" {
+			t.Fatalf("verify TestOne: %d %s %s", code, out, errS)
+		}
+		passAllCRFA(t, reg, repoDir)
+		snap := testutil.SnapshotDir(t, baseDir)
+		code, out, errS := runInProcCLI(reg, repoDir, "pr", "--no-watch", "--repo", "acme-test/synth")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, workitem.ErrWorkItemBlocked)
+		if strings.Contains(errS, "app:TestOne (") || !strings.Contains(errS, "app:TestTwo (not_recorded)") {
+			t.Fatalf("error summary must list only unmet app:TestTwo: %q", errS)
+		}
+		wantCmd := "mdf verify --no-cache --require-test app:TestOne --require-test app:TestTwo"
+		if !strings.Contains(errS, wantCmd) {
+			t.Fatalf("recovery command must carry full specs %q, got %q", wantCmd, errS)
+		}
+		if mc.counts["createPR"] != 0 {
+			t.Fatalf("blocked pr must create 0 PRs")
+		}
+		testutil.AssertRepoUnchanged(t, baseDir, snap)
+		// Executing the recovery command resolves BOTH in a single pass.
+		if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--no-cache", "--require-test", "app:TestOne", "--require-test", "app:TestTwo"); code != 0 || errS != "" {
+			t.Fatalf("full recovery verify failed: %d %s %s", code, out, errS)
+		}
+		code, out, errS = runInProcCLI(reg, repoDir, "pr", "--no-watch", "--repo", "acme-test/synth")
+		if code != 0 || errS != "" || mc.counts["createPR"] != 1 {
+			t.Fatalf("expected pr --no-watch to succeed in one pass after full recovery cmd: code=%d out=%s err=%s prs=%d", code, out, errS, mc.counts["createPR"])
 		}
 	})
 }

@@ -46,8 +46,8 @@ disable-model-invocation: true
   - `$mdf tree [--offline] [--kind <all|prp|bug|jot>] [--repo <o/r>]` 展示活跃工作项、阻塞关系与本地在途分支；POSIX/zsh 下 `"next?"` 需加引号或优先使用 `$mdf tree`。
   - 全局未同步、认证失败或顶层列表不全仍整体标 `unknown`；单项读取不全或有效来源段含未核实依赖仅标关联项 `unknown`（未确认时无法区分未同步与已移除，可显式删除来源段对应缺口解除）且不影响无关项。`[Jot]`、未定稿 `[RFC v<N>]` 与存在未完阻塞项的工作项保持 `ready: false`，已满足或明确解除后 `tree`/`start` 一致放行。
 - **Bug 直启修复与回归核验（`$mdf fix`）**：
-  - `$mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]` 校验待办无阻塞 `[Bug]` 后建树（或原位补齐已删交付绑定）并委托交付流推进。
-  - 若 Bug 正文声明 `Regression: <mod>:<test>` 或传入 `--require-test <mod>:<test>`，`verify`/`status`/`next`/`deliver`/`pr`/`merge` 共用必测判定（`verify`/`pr`/`merge` 传入仅当次生效，`fix` 会写入绑定）；缺采集时交付流自动定向补跑一次所属完整 suite，失败/跳过/缺失即列测试与原因并停止；未声明必测项时默认放行并在 `warnings` 中明示 `no_regression_test_declared`。
+  - `$mdf fix [#<id>] [--branch <name>] [--from <ref>] [--require-test <mod>:<test>]... [--partial] [--until <stage>] [--once] [--yolo] [--sudo <reason>] [--hypothesis <text>] [--repo <o/r>]` 校验待办无阻塞 `[Bug]` 后建树（或按标准分支/当前提交唯一引用原位恢复已删绑定）并委托交付流推进。
+  - 若 Bug 正文声明 `Regression: <mod>:<test>`（含分隔符或引号时用双引号转义）或传 `--require-test`，`verify`/`status`/`next`/`deliver`/`pr`/`merge` 共用完整必测与文件/包判定；回读不全或未通过时直接复用 CLI 输出的恢复参数，不手拆 ID 或手改状态；未声明必测放行并提示 `no_regression_test_declared`。
 - **开工绑定、分片交付与防误关收口**：
   - `$mdf start <#id> [<branch>]` 直接按远端状态校验开工，`$mdf start <branch> [--from support/<M.m>] --issue <#id>` 保留目标基线与单号绑定；无 Forge 远端本地仓离线记单并在 JSON `warnings` 明示未同步（`stderr` 为空）；缺少 Preview 状态或写权限时诚实降级为 `Open/Closed + 左前缀` 放行。
   - 同一工作项拆多 PR 分片交付时传 `--partial`：PR 标题/正文与合并消息仅用 `Ref #<id>`，自动拦截 `Closes`/`Fixes`/`Resolves` 等自动关单关键字。
