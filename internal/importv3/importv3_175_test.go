@@ -7,6 +7,7 @@ import (
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
@@ -68,8 +69,9 @@ func TestImportV3Issue175ContractsVsSourcesetAndExtraInputsSemantics(t *testing.
 	writeFile(t, repo, "src/app/deep/source.py", "def deep(): pass\n")
 	writeFile(t, repo, "src/app/note.txt", "note\n")
 
-	// Docs so modules are documented.
-	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app/a.py\"\n  - \"src/app/deep/source.py\"\n  - \"shared/top.proto\"\n  - \"shared/sub/deep.proto\"\n---\n\n# Overview\n")
+	// Docs so modules are documented and app explicitly links its external api3 contracts.
+	writeFile(t, repo, "docs/system/app.md", "---\ntitle: App\nevidence:\n  - \"src/app/a.py\"\n  - \"api3/a.proto\"\n  - \"api3/sub/b.proto\"\n---\n\n# App\n")
+	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app/a.py\"\n  - \"src/app/deep/source.py\"\n  - \"shared/top.proto\"\n  - \"shared/sub/deep.proto\"\n---\n\n# Overview\nSee [App](app.md).\n")
 
 	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
 workflow:
@@ -112,21 +114,15 @@ implementation_roots:
 	runGit(t, repo, "commit", "-m", "seed v3 glob semantics repo")
 
 	snap := testutil.SnapshotDir(t, repo)
-	planRes, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: false})
-	if err != nil {
-		t.Fatalf("plan failed: %v", err)
-	}
-	testutil.AssertRepoUnchanged(t, repo, snap)
-
-	// Unpinned plan so FollowupArgs/FollowupCommand are also populated.
+	// Single offline unpinned plan (no real GitHub network calls; covers FollowupArgs/FollowupCommand too).
 	planUnpinned, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
 	if err != nil {
 		t.Fatalf("unpinned plan failed: %v", err)
 	}
+	testutil.AssertRepoUnchanged(t, repo, snap)
 	if len(planUnpinned.FollowupArgs) == 0 || planUnpinned.FollowupCommand == "" {
 		t.Fatalf("expected FollowupArgs/FollowupCommand in unpinned plan, got %+v", planUnpinned.FollowupArgs)
 	}
-	_ = planRes
 
 	// Check contracts disclosures: api/**/*.proto, shared/*.proto, api2/* (single_level_glob), NOT api3/** (equivalent).
 	if _, ok := hasDiffContaining(planUnpinned.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "api/**/*.proto", "api/v1/schema.proto", "future"); !ok {
@@ -192,7 +188,9 @@ implementation_roots:
 	}
 
 	// T3: adding a new file src/app/new.py after apply must NOT be auto-matched (proving snapshot != future glob).
+	// #103: verify ERR_CHECK_FAILED, zero mutation, and same-site paired recovery.
 	writeFile(t, repo, "src/app/new.py", "def new(): pass\n")
+	snapNew := testutil.SnapshotDir(t, repo)
 	ri, err := gitprobe.DiscoverRepo(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +199,9 @@ implementation_roots:
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, _ := check.Run(check.Input{Mode: check.ModeFull, Config: cfg, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(repo, pr.W)})
+	rep, chkErr := check.Run(check.Input{Mode: check.ModeFull, Config: cfg, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(repo, pr.W)})
+	testutil.AssertErrCode(t, chkErr, errcode.ErrCheckFailed)
+	testutil.AssertRepoUnchanged(t, repo, snapNew)
 	foundUnowned := false
 	for _, f := range rep.Findings {
 		if f.Rule == check.RuleUnownedSource && f.Path == "src/app/new.py" {
@@ -211,6 +211,286 @@ implementation_roots:
 	if !foundUnowned {
 		t.Fatalf("expected src/app/new.py to be unowned after snapshot apply, findings=%+v", rep.Findings)
 	}
+	// Paired recovery: explicitly add src/app/new.py to app paths -> check --full passes.
+	recoveredCfg := cfg
+	appMod := recoveredCfg.Modules["app"]
+	appMod.Paths = append(append([]string(nil), appMod.Paths...), "src/app/new.py")
+	recoveredCfg.Modules = make(map[string]config.ModuleConfig, len(cfg.Modules))
+	for k, v := range cfg.Modules {
+		recoveredCfg.Modules[k] = v
+	}
+	recoveredCfg.Modules["app"] = appMod
+	recRep, recErr := check.Run(check.Input{Mode: check.ModeFull, Config: recoveredCfg, TargetTree: pr.W, ReadBlob: factindex.FSBlobReader(repo, pr.W)})
+	if recErr != nil || len(recRep.Findings) != 0 {
+		t.Fatalf("paired recovery check --full failed: err=%v findings=%+v", recErr, recRep.Findings)
+	}
+}
+
+func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
+	t.Parallel()
+	// Reproduces all Astra Review 1 findings:
+	// 1. contracts [!x] negation + literal dir without /** must not invert or silently widen.
+	// 2. sourceset/extra_inputs basename matching (main.py, vector.txt), equivalent dir/* (src/app/*, docs/*),
+	//    and strict v3 widening disclosures (lib/**/*.py -> lib/one.py, packages/*/lib/** -> packages/p1/lib/x.py).
+	// 3. external contract missing declarer (app declares schema/x.json, web depends on app and links it) & unowned contract.
+	// 4. extra_inputs: ["*.yaml"] rerun must NOT capture migration-generated .mdf/config.yaml -> 2nd run noop.
+	// 5. generated.source recovery guidance differentiates missing file vs already-contract-missing-tracks.
+	t.Run("contracts_negation_and_literal_dir", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "api/a.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/x.proto", "syntax = \"proto3\";\n")
+		writeFile(t, repo, "api/note.txt", "note\n")
+		writeFile(t, repo, "litdir/file.txt", "note\n")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    contracts:
+      - "api/[!x].proto"
+      - "litdir"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed negation and literal dir contracts")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "api/[!x].proto", "api/a.proto"); !ok {
+			t.Fatalf("expected api/[!x].proto to match api/a.proto, got %+v", plan.AdaptationDiffs)
+		}
+		for _, d := range plan.AdaptationDiffs {
+			if d.SourceKey == "modules.app.contracts" && d.Original == "api/[!x].proto" && strings.Contains(d.Replacement, "api/x.proto") {
+				t.Fatalf("api/[!x].proto inverted and matched api/x.proto: %+v", d)
+			}
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "litdir", "directory"); !ok {
+			t.Fatalf("expected literal dir contract warning for litdir, got %+v", plan.AdaptationDiffs)
+		}
+		applyRes, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !applyRes.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", applyRes, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Contracts, ","); got != "api/a.proto" {
+			t.Fatalf("cfg.Contracts = %q, want %q (must exclude api/x.proto and litdir)", got, "api/a.proto")
+		}
+	})
+
+	t.Run("basename_equiv_dir_and_strict_widening", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app/a.py", "def a(): pass\n")
+		writeFile(t, repo, "src/lib/main.py", "def m(): pass\n")
+		writeFile(t, repo, "vector.txt", "root\n")
+		writeFile(t, repo, "docs/deep/vector.txt", "deep\n")
+		writeFile(t, repo, "docs/a.txt", "a\n")
+		writeFile(t, repo, "lib/one.py", "one\n")
+		writeFile(t, repo, "lib/sub/two.py", "two\n")
+		writeFile(t, repo, "packages/p1/lib/x.py", "x\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app/a.py\"\n  - \"src/lib/main.py\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/app/*"
+      - "main.py"
+      - "lib/**/*.py"
+      - "packages/*/lib/**"
+    extra_inputs:
+      - "vector.txt"
+      - "docs/*"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed basename equiv dir and widening")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		// src/app/* and docs/* are equivalent dir prefixes: must NOT falsely claim future files won't match.
+		for _, d := range plan.AdaptationDiffs {
+			if (d.Original == "src/app/*" || d.Original == "docs/*") && strings.Contains(d.Diff, "future new files will NOT match") {
+				t.Fatalf("equivalent dir glob %q falsely warned about future files: %+v", d.Original, d)
+			}
+		}
+		// Basename matching must include docs/deep/vector.txt and src/lib/main.py.
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.extra_inputs", "needs_adaptation", "vector.txt", "docs/deep/vector.txt"); !ok {
+			t.Fatalf("extra_inputs vector.txt missed nested docs/deep/vector.txt: %+v", plan.AdaptationDiffs)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.sourceset", "needs_adaptation", "main.py", "src/lib/main.py"); !ok {
+			t.Fatalf("sourceset main.py missed nested src/lib/main.py: %+v", plan.AdaptationDiffs)
+		}
+		// Strict v3 widening must be disclosed for lib/**/*.py and packages/*/lib/**.
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.sourceset", "needs_adaptation", "lib/**/*.py", "widened", "lib/one.py"); !ok {
+			t.Fatalf("sourceset lib/**/*.py missing strict widening disclosure for lib/one.py: %+v", plan.AdaptationDiffs)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.sourceset", "needs_adaptation", "packages/*/lib/**", "widened", "packages/p1/lib/x.py"); !ok {
+			t.Fatalf("sourceset packages/*/lib/** missing strict widening disclosure for packages/p1/lib/x.py: %+v", plan.AdaptationDiffs)
+		}
+		// Apply and verify equivalent docs prefix + basename nested files landed in v4 config.
+		applyRes, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !applyRes.Applied {
+			t.Fatalf("apply failed: res=%+v err=%v", applyRes, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := cfg.Modules["app"]
+		if !strings.Contains(strings.Join(app.EffectivePaths(), ","), "src/app") || !strings.Contains(strings.Join(app.EffectivePaths(), ","), "src/lib/main.py") {
+			t.Fatalf("app paths missing src/app or src/lib/main.py: %v", app.EffectivePaths())
+		}
+		extras := strings.Join(app.ExtraInputs, ",")
+		if !strings.Contains(extras, "docs/deep/vector.txt") || !strings.Contains(extras, "vector.txt") || !strings.Contains(extras, "docs") {
+			t.Fatalf("app extra_inputs missing basename or equiv docs prefix: %v", app.ExtraInputs)
+		}
+		// Ensure docs/* future file is matched by extra_inputs prefix "docs".
+		if got := strings.Join(app.ExtraInputs, ","); !strings.Contains(","+got+",", ",docs,") {
+			t.Fatalf("expected equivalent prefix 'docs' in extra_inputs, got %v", app.ExtraInputs)
+		}
+	})
+
+	t.Run("external_contract_declarer_and_unowned", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app/app.go", "package app\n")
+		writeFile(t, repo, "src/web/web.go", "package web\n")
+		writeFile(t, repo, "schema/x.json", "{\"v\":1}\n")
+		writeFile(t, repo, "schema/unowned.json", "{\"v\":1}\n")
+		writeFile(t, repo, "docs/system/app/overview.md", "---\ntitle: App\nevidence:\n  - \"src/app/app.go\"\n---\n# App\n")
+		writeFile(t, repo, "docs/system/web/gen.md", "---\ntitle: Web\nevidence:\n  - \"src/web/web.go\"\n  - \"schema/x.json\"\n---\n# Web\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/app/**"
+    contracts:
+      - "schema/x.json"
+      - "schema/unowned.json"
+    smoke:
+      command: "true"
+  web:
+    sourceset:
+      - "src/web/**"
+    depends_on:
+      - app
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed external contract declarer loss")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "schema/x.json", "app", "web"); !ok {
+			t.Fatalf("missing external contract lost-declarer diff for schema/x.json: %+v", plan.AdaptationDiffs)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.app.contracts", "needs_adaptation", "schema/unowned.json", "UNMAPPED_CONTRACT"); !ok {
+			t.Fatalf("missing unowned external contract diff for schema/unowned.json: %+v", plan.AdaptationDiffs)
+		}
+	})
+
+	t.Run("extra_inputs_yaml_rerun_noop", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "ops/settings.yaml", "k: v\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    extra_inputs:
+      - "*.yaml"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed extra_inputs yaml glob")
+
+		res1, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res1.Applied {
+			t.Fatalf("apply 1 failed: res=%+v err=%v", res1, err)
+		}
+		res2, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		if err != nil || !res2.Noop || res2.Applied {
+			t.Fatalf("apply 2 expected noop without capturing .mdf/config.yaml: res=%+v err=%v", res2, err)
+		}
+		cfg, err := config.LoadRepoConfig(repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".mdf/manifest.yaml,.mdf/modules.yaml,ops/settings.yaml" {
+			t.Fatalf("extra_inputs = %q, want %q (must exclude migration-generated .mdf/config.yaml)", got, ".mdf/manifest.yaml,.mdf/modules.yaml,ops/settings.yaml")
+		}
+		// Manual edit protection must remain intact.
+		writeFile(t, repo, ".mdf/config.yaml", readFileStr(t, repo, ".mdf/config.yaml")+"# manual edit\n")
+		snap := testutil.SnapshotDir(t, repo)
+		_, err = Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+		testutil.AssertErrCode(t, err, dist.ErrAlreadyInitialized)
+		testutil.AssertRepoUnchanged(t, repo, snap)
+	})
+
+	t.Run("generated_source_actionable_reasons", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/app.go", "package app\n")
+		writeFile(t, repo, "schema/existing.json", "{\"ok\":true}\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\nSee [Missing](missing_gen.md) and [Tracks](tracks_gen.md).\n")
+		writeFile(t, repo, "docs/system/missing_gen.md", "---\ntitle: Missing\ngenerated:\n  source: \"schema/missing.json\"\n  generator: \"gen.sh\"\n---\n# Missing\n")
+		writeFile(t, repo, "docs/system/tracks_gen.md", "---\ntitle: Tracks\ngenerated:\n  source: \"schema/existing.json\"\n  generator: \"gen.sh\"\ntracks:\n  - \"src/app.go\"\n---\n# Tracks\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		writeFile(t, repo, ".mdf/modules.yaml", `modules:
+  app:
+    sourceset:
+      - "src/**"
+    contracts:
+      - "schema/existing.json"
+    smoke:
+      command: "true"
+`)
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed generated source missing vs missing tracks")
+
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		missDiff, ok := hasDiffContaining(plan.AdaptationDiffs, "generated.source (docs/system/missing_gen.md)", "needs_adaptation", "missing")
+		if !ok {
+			t.Fatalf("missing generated.source missing-file diff: %+v", plan.AdaptationDiffs)
+		}
+		if strings.Contains(missDiff.Diff, "to contracts:") {
+			t.Fatalf("missing generated.source must NOT suggest adding missing file to contracts: %+v", missDiff)
+		}
+		trDiff, ok := hasDiffContaining(plan.AdaptationDiffs, "generated.source (docs/system/tracks_gen.md)", "needs_adaptation", "tracks:")
+		if !ok {
+			t.Fatalf("missing generated.source existing-contract missing-tracks diff: %+v", plan.AdaptationDiffs)
+		}
+		if strings.Contains(trDiff.Diff, "to contracts:") {
+			t.Fatalf("already-contract generated.source must NOT suggest re-adding to contracts: %+v", trDiff)
+		}
+	})
 }
 
 func TestImportV3Issue175AllUnmatchedSourcesetPairedRecovery(t *testing.T) {
