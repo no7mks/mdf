@@ -175,8 +175,21 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 		for _, extra := range mod.ExtraInputs {
 			add(extra)
 		}
+		if mod.Release != nil {
+			for _, extra := range mod.Release.ExtraInputs {
+				add(extra)
+			}
+		}
 		for _, doc := range mod.Docs {
 			add(doc)
+		}
+	}
+	if cfg.Verification.Release != nil {
+		for _, extra := range cfg.Verification.Release.ExtraInputs {
+			add(extra)
+		}
+		for _, m := range cfg.Verification.Release.Manual {
+			add(m)
 		}
 	}
 	out := make([]string, 0, len(seen))

@@ -193,12 +193,16 @@ type Input struct {
 	Loader               *fact.BlobLoader
 }
 
-// ReleaseRouteInfo exposes release-branch cutpoint and publish-lock metadata on Plan.
+// ReleaseRouteInfo exposes release-branch cutpoint, publish-lock, and manual confirmation metadata on Plan.
 type ReleaseRouteInfo struct {
-	Version         string `json:"version"`
-	CutpointOID     string `json:"cutpoint_oid,omitempty"`
-	PublishedCommit string `json:"published_commit,omitempty"`
-	PublishedTagOID string `json:"published_tag_oid,omitempty"`
+	Version               string   `json:"version"`
+	CutpointOID           string   `json:"cutpoint_oid,omitempty"`
+	PublishedCommit       string   `json:"published_commit,omitempty"`
+	PublishedTagOID       string   `json:"published_tag_oid,omitempty"`
+	ManualItems           []string `json:"manual_items,omitempty"`
+	ManualConfirmed       bool     `json:"manual_confirmed,omitempty"`
+	ManualDigest          string   `json:"manual_digest,omitempty"`
+	ManualFollowupCommand string   `json:"manual_followup_command,omitempty"`
 }
 
 // Plan is the unified deterministic routing output consumed by status, next, deliver, pr, and merge.
@@ -645,16 +649,17 @@ func evaluateHeadGates(
 }
 
 func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate, error) {
-	return evalVerifyGateWithFull(in, cand, st, false)
+	return evalVerifyGateWithOptions(in, cand, st, false, false)
 }
 
-func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full bool) (DomainGate, error) {
+func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, full, releaseMode bool) (DomainGate, error) {
 	vRes, err := verify.CheckCache(verify.Options{
 		Repo:                 in.Repo,
 		EffectiveConfig:      in.EffectiveConfig,
 		Probe:                in.Probe,
 		Candidate:            cand,
 		Full:                 full,
+		Release:              releaseMode,
 		RequiredTests:        in.RequiredTests,
 		RequireFreshExternal: in.RequireFreshExternal,
 		FreshExternalDigests: in.FreshExternalDigests,

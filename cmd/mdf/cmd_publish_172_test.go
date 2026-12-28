@@ -1,0 +1,323 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/verify"
+	skillassets "github.com/no7mks/mdf/skills/mdf"
+)
+
+func readCounterFile(t *testing.T, p string) int {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		t.Fatal(err)
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("invalid counter %q in %s: %v", s, p, err)
+	}
+	return n
+}
+
+func resetCounterFile(t *testing.T, p string) {
+	t.Helper()
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestCLI172VerifyPublishDeliverAndSupportAcceptance(t *testing.T) {
+	t.Parallel()
+	countFile := filepath.Join(t.TempDir(), "calls.txt")
+	covPctFile := filepath.Join(t.TempDir(), "pct.txt")
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
+
+	runnerScript := `#!/bin/sh
+set -eu
+c=0
+if [ -f "` + countFile + `" ]; then c=$(cat "` + countFile + `"); fi
+c=$((c + 1))
+printf '%s\n' "$c" > "` + countFile + `"
+pct=$(cat "` + covPctFile + `")
+if [ -n "${MDF_COVERAGE_OUT:-}" ]; then
+  printf '{"metrics":{"lines":{"covered":%s,"total":100}}}\n' "$pct" > "$MDF_COVERAGE_OUT"
+fi
+exit 0
+`
+	cfgYAML := `trunk: v4
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+verification:
+  release:
+    manual:
+      - tests/playbooks/rel.md
+modules:
+  app:
+    path: pkg/app
+    test_cmd: "sh scripts/run.sh $MDF_COVERAGE_OUT"
+    coverage_targets:
+      lines: 80
+    release:
+      coverage_targets:
+        lines: 90
+    docs:
+      - docs/system/app.md
+`
+	_, repo, bare := initDeliveryRepoWithBare(t, cfgYAML)
+	writeFileDel(t, repo, "scripts/run.sh", runnerScript)
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 1 }\n")
+	writeFileDel(t, repo, "docs/system/app.md", "# app\n\nTracks [app.go](../../pkg/app/app.go).\n")
+	writeFileDel(t, repo, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nManual check.\n")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-29\n\n### Added\n\n- init\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "feat: init")
+	runGitDel(t, repo, "remote", "add", "origin", bare)
+	runGitDel(t, repo, "push", "-u", "origin", "v4")
+
+	// 1) Invalid verify flags (#103: ERR_INVALID_USAGE, stdout == "", zero mutation).
+	snapBad := testutil.SnapshotDir(t, repo)
+	for _, badArgs := range [][]string{
+		{"verify", "--confirm-manual"},
+		{"verify", "--release", "--plan", "--confirm-manual"},
+		{"verify", "--release", "--rerun-failed"},
+		{"verify", "--release", "--module", "app", "--confirm-manual"},
+		{"verify", "--release", "--confirm-manual", "--candidate", "worktree"},
+	} {
+		code, out, errS := runInProc(repo, badArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	}
+	testutil.AssertRepoUnchanged(t, repo, snapBad)
+
+	// Start release/v1.1.0 and make a business commit so daily verify runs too (85% vs 80%/90%).
+	code, out, errS := runInProc(repo, "start", "release", "1.1.0")
+	if code != 0 || errS != "" {
+		t.Fatalf("start release failed: %d %s %s", code, out, errS)
+	}
+	var startEnv struct {
+		Data struct {
+			WorktreePath string `json:"worktree_path"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &startEnv)
+	relWT := startEnv.Data.WorktreePath
+
+	writeFileDel(t, relWT, "pkg/app/app.go", "package app\nfunc V() int { return 2 }\n")
+	writeFileDel(t, relWT, "changes/1.1.0/item.md", "---\ncategory: Added\n---\n\n- release item\n")
+	runGitDel(t, relWT, "add", ".")
+	runGitDel(t, relWT, "commit", "-m", "fix: release change")
+
+	// Helper to record clean CR & FA on relWT when testing Publish/Deliver gates.
+	recordCleanCR := func(dir string) {
+		t.Helper()
+		c, o, e := runInProc(dir, "cr", "--candidate", "head")
+		if c != 0 || e != "" {
+			t.Fatalf("cr failed: %d %s %s", c, o, e)
+		}
+		var env struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(o), &env)
+		if env.Data.CodeDigest == "" {
+			return
+		}
+		recFile := filepath.Join(t.TempDir(), "cr.json")
+		rec := `{"code_digest":"` + env.Data.CodeDigest + `","findings":[]}`
+		if err := os.WriteFile(recFile, []byte(rec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if c, o, e := runInProc(dir, "cr", "--candidate", "head", "--record", recFile); c != 0 || e != "" {
+			t.Fatalf("cr --record failed: %d %s %s", c, o, e)
+		}
+		// Record clean fact-audit too so route advances past fact to StagePublish.
+		if c, o, e := runInProc(dir, "fa", "--candidate", "head", "--record-clean"); c != 0 || e != "" {
+			t.Fatalf("fa --record-clean failed: %d %s %s", c, o, e)
+		}
+	}
+
+	// 2) 85% passes daily verify (1 call), blocks publish --dry-run (zero tag), fails verify --release!
+	resetCounterFile(t, countFile)
+	if code, out, errS := runInProc(relWT, "verify"); code != 0 || errS != "" {
+		t.Fatalf("daily verify 85%% failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected daily verify calls=1, got %d", n)
+	}
+	snapPub := testutil.SnapshotDir(t, relWT)
+	code, out, errS = runInProc(relWT, "publish", "--dry-run")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, relWT, snapPub)
+	code, out, errS = runInProc(relWT, "verify", "--release")
+	if code == 0 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) || !strings.Contains(out, "coverage_below_threshold") {
+		t.Fatalf("expected verify --release fail on 85%% < 90%%: code=%d out=%s err=%s", code, out, errS)
+	}
+
+	// 3) Improve to 92% on new candidate R2: daily verify runs 1, verify --release reuses cache (still 1!).
+	writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "92\n")
+	writeFileDel(t, relWT, "pkg/app/app.go", "package app\nfunc V() int { return 3 }\n")
+	runGitDel(t, relWT, "add", ".")
+	runGitDel(t, relWT, "commit", "-m", "fix: bump R2")
+	resetCounterFile(t, countFile)
+	if code, out, errS := runInProc(relWT, "verify"); code != 0 || errS != "" {
+		t.Fatalf("daily R2 verify failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected daily R2 calls=1, got %d", n)
+	}
+	if code, out, errS := runInProc(relWT, "verify", "--release"); code != 0 || errS != "" {
+		t.Fatalf("release R2 verify failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected release R2 to reuse daily cache (calls=1), got %d", n)
+	}
+	recordCleanCR(relWT)
+
+	// 4) Unconfirmed manual item: deliver --yolo stops at awaiting_confirmation, publish blocks (zero tag), --sudo rejected!
+	code, out, errS = runInProc(relWT, "deliver", "--yolo")
+	if code != 0 || errS != "" || !strings.Contains(out, `"awaiting_confirmation"`) || !strings.Contains(out, "release_manual_unconfirmed") {
+		t.Fatalf("deliver --yolo must stop at awaiting_confirmation for manual items: code=%d out=%s err=%s", code, out, errS)
+	}
+	snapMan := testutil.SnapshotDir(t, relWT)
+	code, out, errS = runInProc(relWT, "publish", "--dry-run")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	code, out, errS = runInProc(relWT, "publish", "--sudo", "bypass", "--dry-run")
+	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, relWT, snapMan)
+
+	// Confirm manual reuses auto cache (calls stays 1!) -> publish succeeds!
+	if code, out, errS := runInProc(relWT, "verify", "--release", "--confirm-manual"); code != 0 || errS != "" {
+		t.Fatalf("confirm-manual failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected confirm-manual to reuse auto cache (calls=1), got %d", n)
+	}
+	if code, out, errS := runInProc(relWT, "publish", "1.1.0"); code != 0 || errS != "" {
+		t.Fatalf("publish 1.1.0 failed: %d %s %s", code, out, errS)
+	}
+
+	// 5) Maintenance line support/1.2: reject --sudo, block unverified / unconfirmed, recover after verify --release + --confirm-manual!
+	runGitDel(t, repo, "checkout", "-b", "support/1.2")
+	runGitDel(t, repo, "push", "-u", "origin", "support/1.2")
+	writeFileDel(t, repo, "pkg/app/app.go", "package app\nfunc V() int { return 9 }\n")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.2.1] - 2026-12-29\n\n### Fixed\n\n- patch 1.2.1\n\n## [1.1.0] - 2026-12-29\n\n### Added\n\n- init\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "fix: patch 1.2.1")
+	runGitDel(t, repo, "push", "origin", "support/1.2")
+
+	snapSup := testutil.SnapshotDir(t, repo)
+	code, out, errS = runInProc(repo, "publish", "1.2.1", "--target", "support/1.2", "--sudo", "bypass")
+	testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+	testutil.AssertRepoUnchanged(t, repo, snapSup)
+
+	code, out, errS = runInProc(repo, "publish", "1.2.1", "--target", "support/1.2")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	if !strings.Contains(errS, "mdf verify --release") {
+		t.Fatalf("expected maintenance line block hint for verify --release, got %q", errS)
+	}
+	resetCounterFile(t, countFile)
+	if code, out, errS := runInProc(repo, "verify", "--release"); code != 0 || errS != "" {
+		t.Fatalf("support verify --release failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected support verify --release calls=1, got %d", n)
+	}
+	code, out, errS = runInProc(repo, "publish", "1.2.1", "--target", "support/1.2")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+	if !strings.Contains(errS, "mdf verify --release --confirm-manual") {
+		t.Fatalf("expected maintenance line manual confirm hint, got %q", errS)
+	}
+	if code, out, errS := runInProc(repo, "verify", "--release", "--confirm-manual"); code != 0 || errS != "" {
+		t.Fatalf("support confirm-manual failed: %d %s %s", code, out, errS)
+	}
+	if n := readCounterFile(t, countFile); n != 1 {
+		t.Fatalf("expected support confirm-manual to reuse cache (calls=1), got %d", n)
+	}
+	if code, out, errS := runInProc(repo, "publish", "1.2.1", "--target", "support/1.2"); code != 0 || errS != "" {
+		t.Fatalf("support publish 1.2.1 failed: %d %s %s", code, out, errS)
+	}
+}
+
+func TestCIHeadlessIssue172ReleaseCandidateVsArchiveMergeBack(t *testing.T) {
+	t.Parallel()
+	_, step2 := extractCIRunScripts(t, skillassets.CIHeadlessYML)
+	repo := testutil.InitTempGitRepo(t)
+	logFile := filepath.Join(t.TempDir(), "boot.log")
+	writeFileDel(t, repo, ".agents/skills/mdf/boot.sh", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \""+logFile+"\"\nexit 0\n")
+	writeFileDel(t, repo, "a.txt", "v1\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "init")
+	baseSHA := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "HEAD"))
+
+	runCase := func(name string, env []string, wantSub, forbidSub string) {
+		t.Helper()
+		_ = os.Remove(logFile)
+		rc, out, errS := runBashScript(t, repo, env, step2)
+		if rc != 0 {
+			t.Fatalf("%s failed: rc=%d out=%s err=%s", name, rc, out, errS)
+		}
+		gotB, _ := os.ReadFile(logFile)
+		got := string(gotB)
+		if !strings.Contains(got, wantSub) {
+			t.Fatalf("%s: expected %q in boot log, got:\n%s", name, wantSub, got)
+		}
+		if forbidSub != "" && strings.Contains(got, forbidSub) {
+			t.Fatalf("%s: forbidden %q in boot log, got:\n%s", name, forbidSub, got)
+		}
+	}
+
+	// 1) Pre-publish release/v1.1.0 with archive-only diff -> verify --release (NEVER --confirm-manual!).
+	runGitDel(t, repo, "checkout", "-b", "release/v1.1.0")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore: archive")
+	runCase("pre-publish release PR",
+		[]string{"EVENT_NAME=pull_request", "HEAD_REF=release/v1.1.0", "REF_NAME=refs/pull/1/merge", "PR_BASE_SHA=" + baseSHA},
+		"verify --release", "--confirm-manual")
+
+	// 2) After annotated tag v1.1.0 is created on R and R_sync descends from R -> incremental path (NOT verify --release)!
+	runGitDel(t, repo, "tag", "-a", "v1.1.0", "-m", "Release v1.1.0")
+	writeFileDel(t, repo, "changes/1.1.0/sync.md", "sync\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore: post-publish sync")
+	runCase("post-publish R_sync PR",
+		[]string{"EVENT_NAME=pull_request", "HEAD_REF=release/v1.1.0", "REF_NAME=refs/pull/1/merge", "PR_BASE_SHA=" + baseSHA},
+		"verify --against "+baseSHA, "verify --release")
+
+	// 3) Ordinary branch -> incremental path.
+	runGitDel(t, repo, "checkout", "-b", "feat/normal", baseSHA)
+	runCase("ordinary branch PR",
+		[]string{"EVENT_NAME=pull_request", "HEAD_REF=feat/normal", "REF_NAME=refs/pull/2/merge", "PR_BASE_SHA=" + baseSHA},
+		"verify --against "+baseSHA, "verify --release")
+
+	// 4) Maintenance line push without tag -> verify --release; after annotated v1.2.1 tag at HEAD -> incremental!
+	runGitDel(t, repo, "checkout", "-b", "support/1.2", baseSHA)
+	writeFileDel(t, repo, "a.txt", "v1.2.1\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "fix: patch")
+	runCase("support push pre-tag",
+		[]string{"EVENT_NAME=push", "REF_NAME=refs/heads/support/1.2", "PUSH_BEFORE_SHA=" + baseSHA},
+		"verify --release", "--confirm-manual")
+	runGitDel(t, repo, "tag", "-a", "v1.2.1", "-m", "Release v1.2.1")
+	runCase("support push post-tag",
+		[]string{"EVENT_NAME=push", "REF_NAME=refs/heads/support/1.2", "PUSH_BEFORE_SHA=" + baseSHA},
+		"verify --against "+baseSHA, "verify --release")
+}

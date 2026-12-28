@@ -612,10 +612,14 @@ func TestGitP1PreviewAndP2ApplyPinnedIdempotentAndTitleNeutral(t *testing.T) {
 		t.Fatalf("expected >=2 precision_widened items (overview region/keys + stale all-missing), got %+v", planRes.PrecisionWidened)
 	}
 	unmappedJoined := strings.Join(planRes.UnmappedItems, "\n")
-	for _, want := range []string{"manifest.hooks", "manifest.fast_lane", "size_limits", "ignore", "named", "release.command", "branches", "generated.generator", "legacy.yml"} {
+	for _, want := range []string{"manifest.hooks", "manifest.fast_lane", "size_limits", "ignore", "named", "generated.generator", "legacy.yml"} {
 		if !strings.Contains(unmappedJoined, want) {
 			t.Errorf("unmapped_items missing %q:\n%s", want, unmappedJoined)
 		}
+	}
+	// #172: release.command and branches coverage targets are now preserved in .mdf/config.yaml rather than dropped as unmapped.
+	if strings.Contains(unmappedJoined, "release.command") || strings.Contains(unmappedJoined, "coverage.targets.branches") {
+		t.Errorf("expected release.command and branches mapped instead of unmapped:\n%s", unmappedJoined)
 	}
 
 	// P-2: Pinned --apply with simulated 6A Feishu short-code prefix mode + pre-existing partial-create item (Re-review §3.3).

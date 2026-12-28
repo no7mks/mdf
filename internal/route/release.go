@@ -152,13 +152,13 @@ func evalReleaseTripleGates(
 	plan *Plan,
 ) (blocked bool, err error) {
 	vCand, crCand, faCand, candName := verify.CandidateWorktree, review.CandidateWorktree, fact.CandidateWorktree, "worktree"
-	vAct, crAct, faAct := "run_verify_full", "run_code_review", "run_fact_audit"
+	vAct, crAct, faAct := "run_verify_release", "run_code_review", "run_fact_audit"
 	if isHead {
 		vCand, crCand, faCand, candName = verify.CandidateHead, review.CandidateHead, fact.CandidateHead, "head"
 		vAct, crAct, faAct = "reconcile_head_verify", "reconcile_head_code_review", "reconcile_head_fact"
 	}
 
-	vGate, err := evalVerifyGateWithFull(in, vCand, routeState, true)
+	vGate, err := evalVerifyGateWithOptions(in, vCand, routeState, true, true)
 	if err != nil {
 		return false, err
 	}
@@ -328,6 +328,33 @@ func evaluateReleaseHeadGates(
 			Candidate:  "head",
 			Digest:     in.Probe.HeadOID,
 			DurationMs: elapsedMs,
+		}
+	}
+
+	// Check candidate-bound manual release items (HTML release notes never count as manual acceptance).
+	if headCfg.Verification.Release != nil && len(headCfg.Verification.Release.Manual) > 0 {
+		manualItems := append([]string(nil), headCfg.Verification.Release.Manual...)
+		confirmed, manDig, mErr := verify.CheckReleaseManual(in.Repo.CommonDir, slug, in.Probe.HeadOID, manualItems, in.Probe.H)
+		if mErr != nil {
+			return Plan{}, mErr
+		}
+		if plan.Release == nil {
+			plan.Release = &ReleaseRouteInfo{Version: meta.Version}
+		}
+		plan.Release.ManualItems = manualItems
+		plan.Release.ManualConfirmed = confirmed
+		plan.Release.ManualDigest = manDig
+		if !confirmed {
+			plan.Release.ManualFollowupCommand = "mdf verify --release --confirm-manual"
+			plan.NextStage = StagePublish
+			plan.NextAction = "confirm_release_manual"
+			plan.BlockReason = "release_manual_unconfirmed"
+			plan.DispatchHint = &dispatch.Hint{
+				Role:     "release_manual_confirmation",
+				Scope:    manualItems,
+				ReadOnly: true,
+			}
+			return applyUntil(plan, in.Until), nil
 		}
 	}
 

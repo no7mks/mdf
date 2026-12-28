@@ -367,6 +367,9 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 
 		// Handle single-stage !sudo skip (N4: consumes pendingSudo strictly once for current stage).
 		if pendingSudo != "" {
+			if plan.BlockReason == "release_manual_unconfirmed" {
+				return errcode.New(errcode.ErrInvalidUsage, "flag --sudo cannot bypass release manual confirmation; review manual items and run 'mdf verify --release --confirm-manual'")
+			}
 			var skipDigest string
 			switch plan.NextStage {
 			case route.StageVerify:
@@ -449,7 +452,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			}
 
 		case route.StagePublish:
-			if !effectiveYolo {
+			if plan.BlockReason == "release_manual_unconfirmed" || !effectiveYolo {
 				return writeDeliver("awaiting_confirmation", plan, deliverOutput{})
 			}
 			if plan.Release == nil {
@@ -496,14 +499,15 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			if plan.Candidate == "head" {
 				cand = verify.CandidateHead
 			}
-			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
+			isPrePublishRelease := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
 			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			vRep, vErr := verify.Run(bg, verify.Options{
 				Repo:                 repo,
 				EffectiveConfig:      activeEff,
 				Probe:                probeRes,
 				Candidate:            cand,
-				Full:                 fullVerify,
+				Full:                 isPrePublishRelease,
+				Release:              isPrePublishRelease,
 				RequiredTests:        reqTests,
 				RequireFreshExternal: true,
 				FreshExternalDigests: freshExternalDigests,
@@ -1004,6 +1008,16 @@ func formatFailedVerifyModule(m verify.ModuleReport) string {
 	switch {
 	case failedStep != nil && failedStep.ExitCode > 0:
 		meta = fmt.Sprintf("exit %d", failedStep.ExitCode)
+	case len(m.UnmetCoverage) > 0:
+		parts := make([]string, 0, len(m.UnmetCoverage))
+		for _, iss := range m.UnmetCoverage {
+			if iss.Status == "below_threshold" {
+				parts = append(parts, fmt.Sprintf("%s: %.2f%% < %.2f%%", iss.Metric, iss.Actual, iss.Target))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s (%s, target %.2f%%)", iss.Metric, iss.Status, iss.Target))
+			}
+		}
+		meta = m.Reason + ": " + strings.Join(parts, ", ")
 	case m.Reason == "coverage_below_threshold":
 		meta = fmt.Sprintf("coverage_below_threshold: %.2f%% < %.2f%%", m.CoveragePct, m.EffectiveCoverageMin)
 	case m.Reason != "":

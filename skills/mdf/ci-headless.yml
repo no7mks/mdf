@@ -158,6 +158,9 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          HEAD_REF: ${{ github.head_ref }}
         run: |
           set -euo pipefail
           BASE_SHA="${MDF_CI_BASE_SHA:-}"
@@ -168,7 +171,44 @@ jobs:
               BASE_SHA="$PUSH_BEFORE_SHA"
             fi
           fi
-          if [ -n "$BASE_SHA" ]; then
+          EV="${EVENT_NAME:-${GITHUB_EVENT_NAME:-}}"
+          REF="${REF_NAME:-${GITHUB_REF:-}}"
+          HREF="${HEAD_REF:-${GITHUB_HEAD_REF:-}}"
+          CUR_BRANCH=""
+          if [ "$EV" = "pull_request" ] && [ -n "$HREF" ]; then
+            CUR_BRANCH="$HREF"
+          elif [[ "$REF" == refs/heads/* ]]; then
+            CUR_BRANCH="${REF#refs/heads/}"
+          fi
+          IS_RELEASE_CANDIDATE=0
+          if [[ "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            IS_RELEASE_CANDIDATE=1
+          elif [[ "$CUR_BRANCH" =~ ^release/v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            TAG="v${BASH_REMATCH[1]}"
+            if [ "$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || true)" = "tag" ] && \
+               git merge-base --is-ancestor "refs/tags/${TAG}^{commit}" HEAD 2>/dev/null; then
+              IS_RELEASE_CANDIDATE=0
+            else
+              IS_RELEASE_CANDIDATE=1
+            fi
+          elif [ "$EV" = "push" ] && [[ "$CUR_BRANCH" =~ ^support/([0-9]+\.[0-9]+)$ ]]; then
+            LINE="${BASH_REMATCH[1]}"
+            HAS_STABLE_TAG=0
+            while IFS= read -r t; do
+              [ -n "$t" ] || continue
+              if [[ "$t" =~ ^v${LINE//./\\.}\.[0-9]+$ ]] && [ "$(git cat-file -t "refs/tags/$t" 2>/dev/null || true)" = "tag" ]; then
+                HAS_STABLE_TAG=1
+                break
+              fi
+            done < <(git tag --points-at HEAD "v${LINE}.*" 2>/dev/null || true)
+            if [ "$HAS_STABLE_TAG" -eq 0 ]; then
+              IS_RELEASE_CANDIDATE=1
+            fi
+          fi
+          if [ "$IS_RELEASE_CANDIDATE" -eq 1 ]; then
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --full
+            MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --release
+          elif [ -n "$BASE_SHA" ]; then
             MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh check --against "$BASE_SHA"
             MDF_NO_SHIM=1 sh .agents/skills/mdf/boot.sh verify --against "$BASE_SHA"
           else

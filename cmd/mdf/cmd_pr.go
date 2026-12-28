@@ -687,6 +687,9 @@ func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReas
 	if sudoReason == "" || plan.BlockReason == "" {
 		return plan, nil
 	}
+	if plan.BlockReason == "release_manual_unconfirmed" {
+		return route.Plan{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo cannot bypass release manual confirmation; review manual items and run 'mdf verify --release --confirm-manual'")
+	}
 	// Single-stage !sudo skip (never skips empty_delivery_commits, pin_mismatch, or multiple stages at once).
 	var digest string
 	switch plan.NextStage {
@@ -711,9 +714,12 @@ func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReas
 }
 
 func gateHBlockErrorForPR(plan route.Plan, draft bool) error {
-	if plan.Flow == "release" && plan.BlockReason == "release_not_published" {
+	if plan.Flow == "release" && (plan.BlockReason == "release_not_published" || plan.BlockReason == "release_manual_unconfirmed") {
 		if draft {
 			return nil
+		}
+		if plan.BlockReason == "release_manual_unconfirmed" {
+			return gateHBlockError(plan)
 		}
 		return errcode.New(errcode.ErrDeliveryBlocked, "release branch must be published before submitting a non-draft PR into trunk (pass --draft for candidate review or run 'mdf publish')")
 	}
@@ -847,6 +853,16 @@ func gateHBlockError(plan route.Plan) error {
 		return errcode.New(errcode.ErrCheckFailed, b.String())
 	case "empty_delivery_commits":
 		return errcode.New(errcode.ErrDeliveryBlocked, "cannot deliver branch with zero commits ahead of target (commit verified changes first)")
+	case "release_manual_unconfirmed":
+		items := ""
+		followup := "mdf verify --release --confirm-manual"
+		if plan.Release != nil {
+			items = strings.Join(plan.Release.ManualItems, ", ")
+			if plan.Release.ManualFollowupCommand != "" {
+				followup = plan.Release.ManualFollowupCommand
+			}
+		}
+		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate has unconfirmed manual items (%s); review them and run '%s' before publishing", items, followup))
 	default:
 		msg := fmt.Sprintf("delivery blocked at stage %q on Candidate H", plan.NextStage)
 		if len(plan.RelevantWHDiverged) > 0 {

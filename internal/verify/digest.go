@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -252,7 +251,6 @@ func computeModuleDigest(
 		}
 	}
 	effLint, effBuild, effTest, effCov := moduleEffectiveCommands(mod, candCfg.Verification)
-	effCovMin := moduleEffectiveCoverageMin(mod, candCfg.Verification)
 	hashStr(h, effLint)
 	if effBuild != "" {
 		hashStr(h, "build_cmd")
@@ -260,11 +258,9 @@ func computeModuleDigest(
 	}
 	hashStr(h, effTest)
 	hashStr(h, effCov)
-	covMin := effCovMin
-	if covMin == 0 {
-		covMin = 0 // normalize -0.0
-	}
-	hashStr(h, strconv.FormatFloat(covMin, 'g', -1, 64))
+	// Threshold numbers (coverage_min / coverage_targets) are intentionally excluded from
+	// InputDigest and verified independently in isCacheHitWithTargets so identical commands/inputs
+	// can share cached measurements across smoke (e.g. 80%) and release (e.g. 90%).
 	if mod.ExternalState {
 		hashStr(h, "external_state")
 	}
@@ -344,6 +340,18 @@ func computeRepoVerifyDigest(
 	bTree gitprobe.TreeView,
 	part *treePartition,
 	unownedPaths []string,
+	repoExtraInputs ...string,
+) moduleDigest {
+	return computeRepoVerifyDigestWithExtras(candCfg, bTree, part, unownedPaths, bTree, repoExtraInputs)
+}
+
+func computeRepoVerifyDigestWithExtras(
+	candCfg config.RepoConfig,
+	bTree gitprobe.TreeView,
+	part *treePartition,
+	unownedPaths []string,
+	extraTree gitprobe.TreeView,
+	repoExtraInputs []string,
 ) moduleDigest {
 	rv := candCfg.Verification
 	h := sha256.New()
@@ -365,13 +373,28 @@ func computeRepoVerifyDigest(
 	hashStr(h, rv.BuildCmd)
 	hashStr(h, rv.TestCmd)
 	hashStr(h, rv.CoverageCmd)
-	covMin := rv.CoverageMin
-	if covMin == 0 {
-		covMin = 0 // normalize -0.0
-	}
-	hashStr(h, strconv.FormatFloat(covMin, 'g', -1, 64))
+	// Threshold numbers (coverage_min / coverage_targets) are checked independently in
+	// isCacheHitWithTargets so identical commands/inputs reuse across daily and release.
 	if rv.ExternalState {
 		hashStr(h, "external_state")
+	}
+	if sortedExtras := sortedUniqueStrings(repoExtraInputs); len(sortedExtras) > 0 {
+		hashStr(h, "repo_extra_inputs")
+		hashInt(h, len(sortedExtras))
+		for _, pref := range sortedExtras {
+			hashStr(h, pref)
+			var matched []treeItem
+			extraTree.ForEachPrefix(pref, func(p string, e gitprobe.TreeEntry) {
+				if scope.ExtraInputMatches(p, pref) {
+					matched = append(matched, treeItem{Path: p, Entry: e})
+				}
+			})
+			sort.Slice(matched, func(i, j int) bool { return matched[i].Path < matched[j].Path })
+			hashInt(h, len(matched))
+			for _, it := range matched {
+				recordEntry(it.Path, it.Entry)
+			}
+		}
 	}
 
 	hashVerifyGlobals(h, candCfg)
@@ -401,10 +424,6 @@ func computeRepoVerifyDigest(
 		hashInt(h, len(deps))
 		for _, d := range deps {
 			hashStr(h, d)
-		}
-		if strings.TrimSpace(rv.CoverageCmd) != "" && mod.CoverageMin > 0 {
-			hashStr(h, "coverage_min")
-			hashStr(h, strconv.FormatFloat(mod.CoverageMin, 'g', -1, 64))
 		}
 		items := part.modFiles[name]
 		hashInt(h, len(items))
