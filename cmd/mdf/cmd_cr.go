@@ -305,6 +305,7 @@ func runCRWithStdin(ctx *Context, args []string, stdin io.Reader) error {
 		TargetRef:            eff.TargetRef,
 		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.explicitAgainst),
 		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		CommittedOnly:        cliArgs.candidate == review.CandidateHead,
 		HistoryPaths:         []string{".mdf/config.yaml"},
 		OnBeforeWave2Hash:    onBeforeWave2Hash,
 	})

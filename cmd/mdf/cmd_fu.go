@@ -200,6 +200,7 @@ func runFUWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 		TargetRef:            eff.TargetRef,
 		PreferRemoteTracking: preferRemoteTrackingTarget(eff, cliArgs.explicitAgainst),
 		ManagedPrefixes:      scope.ManagedPrefixes(eff.Repo),
+		CommittedOnly:        cliArgs.candidate == fact.CandidateHead,
 		HistoryPaths:         []string{".mdf/config.yaml"},
 	})
 	if err != nil {

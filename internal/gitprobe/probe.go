@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -166,9 +167,13 @@ type Options struct {
 	HistoryPaths         []string
 	Runner               GitRunner
 	OnBeforeWave2Hash    func(Wave1Snapshot)
+	// CommittedOnly is for HEAD readers that never evaluate W. Keep HistoryPaths
+	// for configuration resolution and omit other unstaged/untracked contents.
+	CommittedOnly bool
 }
 
-// ProbeResult contains the complete B/H/W TreeViews and branch/base metadata.
+// ProbeResult contains B/H/W TreeViews and branch/base metadata.
+// In CommittedOnly mode W is only a disk reuse hint, not a worktree snapshot.
 type ProbeResult struct {
 	Repo         RepoInfo
 	Branch       string
@@ -379,6 +384,13 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 			continue
 		}
 
+		// HEAD readers can reuse clean disk blobs, never a dirty index entry.
+		// Keep deletions below so file-to-directory replacements are detected.
+		if opts.CommittedOnly && rec.MW != "000000" && !slices.Contains(opts.HistoryPaths, rec.Path) {
+			ensureWOverlay()
+			wOverlay[rec.Path] = treeDelta{present: false}
+			continue
+		}
 		fullPath := filepath.Join(repo.Root, filepath.FromSlash(rec.Path))
 		switch rec.MW {
 		case "000000":
@@ -415,7 +427,14 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 
 	// Wave 2 Slot ②: Narrowed expansion for folded untracked dirs (and file->dir replacements).
 	untrackedPaths := append([]string(nil), stData.Untracked...)
-	narrowedDirs := narrowFoldedDirs(repo.Root, foldedCandidates, opts.ManagedPrefixes)
+	prefixes := opts.ManagedPrefixes
+	if opts.CommittedOnly {
+		prefixes = opts.HistoryPaths
+		if len(prefixes) == 0 {
+			foldedCandidates = nil
+		}
+	}
+	narrowedDirs := narrowFoldedDirs(repo.Root, foldedCandidates, prefixes)
 	if len(narrowedDirs) > 0 {
 		args := append([]string{"--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--"}, narrowedDirs...)
 		var unfolded []string
@@ -439,7 +458,7 @@ func Probe(repo RepoInfo, opts Options) (ProbeResult, error) {
 	for _, rawU := range untrackedPaths {
 		isTrailingSlash := strings.HasSuffix(rawU, "/")
 		u := strings.TrimSuffix(rawU, "/")
-		if u == "" {
+		if u == "" || (opts.CommittedOnly && !slices.Contains(opts.HistoryPaths, u)) {
 			continue
 		}
 		fullPath := filepath.Join(repo.Root, filepath.FromSlash(u))
