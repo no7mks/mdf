@@ -178,17 +178,19 @@ type DomainGate struct {
 
 // Input configures a single pure read-only route.Evaluate call.
 type Input struct {
-	Mode            EvalMode
-	Repo            gitprobe.RepoInfo
-	EffectiveConfig config.EffectiveConfig
-	Probe           gitprobe.ProbeResult
-	Projection      scope.Projection
-	DeliverySlug    string
-	Until           Stage
-	RemoteLanding   *pr.LandingState
-	RequiredTests   map[string][]string
-	GitRunner       gitprobe.GitRunner
-	Loader          *fact.BlobLoader
+	Mode                 EvalMode
+	Repo                 gitprobe.RepoInfo
+	EffectiveConfig      config.EffectiveConfig
+	Probe                gitprobe.ProbeResult
+	Projection           scope.Projection
+	DeliverySlug         string
+	Until                Stage
+	RemoteLanding        *pr.LandingState
+	RequiredTests        map[string][]string
+	RequireFreshExternal bool
+	FreshExternalDigests map[string]string
+	GitRunner            gitprobe.GitRunner
+	Loader               *fact.BlobLoader
 }
 
 // ReleaseRouteInfo exposes release-branch cutpoint and publish-lock metadata on Plan.
@@ -648,13 +650,15 @@ func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate,
 
 func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full bool) (DomainGate, error) {
 	vRes, err := verify.CheckCache(verify.Options{
-		Repo:            in.Repo,
-		EffectiveConfig: in.EffectiveConfig,
-		Probe:           in.Probe,
-		Candidate:       cand,
-		Full:            full,
-		RequiredTests:   in.RequiredTests,
-		GitRunner:       in.GitRunner,
+		Repo:                 in.Repo,
+		EffectiveConfig:      in.EffectiveConfig,
+		Probe:                in.Probe,
+		Candidate:            cand,
+		Full:                 full,
+		RequiredTests:        in.RequiredTests,
+		RequireFreshExternal: in.RequireFreshExternal,
+		FreshExternalDigests: in.FreshExternalDigests,
+		GitRunner:            in.GitRunner,
 	})
 	if err != nil {
 		return DomainGate{}, err
@@ -691,6 +695,16 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 		hasNotRecorded := false
 		hasUnmet := false
 		hasOtherMiss := false
+		if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit {
+			switch vRes.RepoVerification.CacheMissReason {
+			case "required_tests_not_recorded":
+				hasNotRecorded = true
+			case "required_tests_unmet":
+				hasUnmet = true
+			default:
+				hasOtherMiss = true
+			}
+		}
 		for _, m := range vRes.Modules {
 			if m.CacheHit {
 				continue
@@ -887,6 +901,9 @@ func baseStateError(bs gitprobe.BaseState, targetRef string, isShallow bool) err
 func computeVerifySkipDigest(res verify.CacheCheckResult, requiredTests map[string][]string) string {
 	h := sha256.New()
 	h.Write([]byte("verify-skip-v1\n"))
+	if res.RepoVerification != nil {
+		fmt.Fprintf(h, "repo=%s\n", res.RepoVerification.InputDigest)
+	}
 	if len(res.Modules) > 0 {
 		mods := append([]verify.ModuleReport(nil), res.Modules...)
 		sort.Slice(mods, func(i, j int) bool { return mods[i].Name < mods[j].Name })

@@ -23,19 +23,50 @@ type ReviewPolicy struct {
 	RequireIndependent bool `json:"require_independent,omitempty"`
 }
 
+// RepoVerification declares optional repository-level verification step overrides
+// under Repo-Scope .mdf/config.yaml.
+type RepoVerification struct {
+	LintCmd       string  `json:"lint_cmd,omitempty"`
+	BuildCmd      string  `json:"build_cmd,omitempty"`
+	TestCmd       string  `json:"test_cmd,omitempty"`
+	CoverageCmd   string  `json:"coverage_cmd,omitempty"`
+	CoverageMin   float64 `json:"coverage_min,omitempty"`
+	ExternalState bool    `json:"external_state,omitempty"`
+}
+
+// IsEmpty reports whether no repository-level verification field is configured.
+func (v RepoVerification) IsEmpty() bool {
+	return strings.TrimSpace(v.LintCmd) == "" &&
+		strings.TrimSpace(v.BuildCmd) == "" &&
+		strings.TrimSpace(v.TestCmd) == "" &&
+		strings.TrimSpace(v.CoverageCmd) == "" &&
+		v.CoverageMin == 0 &&
+		!v.ExternalState
+}
+
+// HasCommands reports whether at least one repository-level verification command is configured.
+func (v RepoVerification) HasCommands() bool {
+	return strings.TrimSpace(v.LintCmd) != "" ||
+		strings.TrimSpace(v.BuildCmd) != "" ||
+		strings.TrimSpace(v.TestCmd) != "" ||
+		strings.TrimSpace(v.CoverageCmd) != ""
+}
+
 // ModuleConfig declares a single repository module under Repo-Scope .mdf/config.yaml.
 type ModuleConfig struct {
-	Path        string   `json:"path"`
-	Paths       []string `json:"paths,omitempty"`
-	DependsOn   []string `json:"depends_on,omitempty"`
-	ExtraInputs []string `json:"extra_inputs,omitempty"`
-	TestCmd     string   `json:"test_cmd,omitempty"`
-	LintCmd     string   `json:"lint_cmd,omitempty"`
-	CoverageCmd string   `json:"coverage_cmd,omitempty"`
-	CoverageMin float64  `json:"coverage_min,omitempty"`
-	DocsNone    bool     `json:"docs_none,omitempty"`
-	Docs        []string `json:"docs,omitempty"`
-	Parallel    bool     `json:"parallel,omitempty"`
+	Path          string   `json:"path"`
+	Paths         []string `json:"paths,omitempty"`
+	DependsOn     []string `json:"depends_on,omitempty"`
+	ExtraInputs   []string `json:"extra_inputs,omitempty"`
+	TestCmd       string   `json:"test_cmd,omitempty"`
+	LintCmd       string   `json:"lint_cmd,omitempty"`
+	BuildCmd      string   `json:"build_cmd,omitempty"`
+	CoverageCmd   string   `json:"coverage_cmd,omitempty"`
+	CoverageMin   float64  `json:"coverage_min,omitempty"`
+	DocsNone      bool     `json:"docs_none,omitempty"`
+	Docs          []string `json:"docs,omitempty"`
+	Parallel      bool     `json:"parallel,omitempty"`
+	ExternalState bool     `json:"external_state,omitempty"`
 }
 
 // EffectivePaths returns the normalized module path prefixes (single or multi-path).
@@ -105,6 +136,7 @@ type RepoConfig struct {
 	ReviewRules        []string                `json:"review_rules,omitempty"`
 	DisposableIgnored  []string                `json:"disposable_ignored,omitempty"`
 	ReviewPolicy       ReviewPolicy            `json:"review_policy,omitempty"`
+	Verification       RepoVerification        `json:"verification,omitempty"`
 	Modules            map[string]ModuleConfig `json:"modules,omitempty"`
 }
 
@@ -335,6 +367,12 @@ func ParseRepoConfigBytes(data []byte) (RepoConfig, error) {
 				return RepoConfig{}, err
 			}
 			cfg.ReviewPolicy = rp
+		case "verification":
+			rv, err := parseRepoVerification(v)
+			if err != nil {
+				return RepoConfig{}, err
+			}
+			cfg.Verification = rv
 		case "modules":
 			mods, err := parseModules(v)
 			if err != nil {
@@ -403,6 +441,53 @@ func parseReviewPolicy(n *yamlNode) (ReviewPolicy, error) {
 	return rp, nil
 }
 
+func parseRepoVerification(n *yamlNode) (RepoVerification, error) {
+	if n.kind != yamlMap {
+		return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: verification must be a mapping", n.line))
+	}
+	var rv RepoVerification
+	strFields := map[string]*string{
+		"lint_cmd":     &rv.LintCmd,
+		"build_cmd":    &rv.BuildCmd,
+		"test_cmd":     &rv.TestCmd,
+		"coverage_cmd": &rv.CoverageCmd,
+	}
+	for _, k := range n.keys {
+		v := n.fields[k]
+		fieldPath := "verification." + k
+		if dst, ok := strFields[k]; ok {
+			s, err := yamlAsString(v, fieldPath)
+			if err != nil {
+				return RepoVerification{}, err
+			}
+			*dst = s
+			continue
+		}
+		switch k {
+		case "harness", "model", "effort":
+			return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in verification", v.line, k))
+		case "coverage_min":
+			f, err := yamlAsFloat(v, fieldPath)
+			if err != nil {
+				return RepoVerification{}, err
+			}
+			if f < 0 || f > 100 {
+				return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
+			}
+			rv.CoverageMin = f
+		case "external_state":
+			b, err := yamlAsBool(v, fieldPath)
+			if err != nil {
+				return RepoVerification{}, err
+			}
+			rv.ExternalState = b
+		default:
+			return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown verification key %q", v.line, k))
+		}
+	}
+	return rv, nil
+}
+
 func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 	if n.kind != yamlMap {
 		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: modules must be a mapping", n.line))
@@ -421,6 +506,7 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 			"path":         &mc.Path,
 			"test_cmd":     &mc.TestCmd,
 			"lint_cmd":     &mc.LintCmd,
+			"build_cmd":    &mc.BuildCmd,
 			"coverage_cmd": &mc.CoverageCmd,
 		}
 		for _, k := range mv.keys {
@@ -485,6 +571,12 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 					return nil, err
 				}
 				mc.Parallel = b
+			case "external_state":
+				b, err := yamlAsBool(v, fieldPath)
+				if err != nil {
+					return nil, err
+				}
+				mc.ExternalState = b
 			case "coverage_min":
 				f, err := yamlAsFloat(v, fieldPath)
 				if err != nil {
@@ -609,6 +701,7 @@ var repoOnlyKeys = map[string]struct{}{
 	"review_rules":         {},
 	"disposable_ignored":   {},
 	"review_policy":        {},
+	"verification":         {},
 	"modules":              {},
 }
 

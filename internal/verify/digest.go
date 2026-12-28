@@ -252,6 +252,10 @@ func computeModuleDigest(
 		}
 	}
 	hashStr(h, mod.LintCmd)
+	if mod.BuildCmd != "" {
+		hashStr(h, "build_cmd")
+		hashStr(h, mod.BuildCmd)
+	}
 	hashStr(h, mod.TestCmd)
 	hashStr(h, mod.CoverageCmd)
 	covMin := mod.CoverageMin
@@ -259,6 +263,9 @@ func computeModuleDigest(
 		covMin = 0 // normalize -0.0
 	}
 	hashStr(h, strconv.FormatFloat(covMin, 'g', -1, 64))
+	if mod.ExternalState {
+		hashStr(h, "external_state")
+	}
 
 	// Forward dependency closure module names.
 	hashStr(h, "forward_deps")
@@ -315,6 +322,103 @@ func computeModuleDigest(
 	}, recordEntry, addWatch)
 
 	// 5. Global unowned non-isolated files in T + deleted UnownedPaths tombstones.
+	hashGlobalUnowned(h, part, unownedPaths, recordEntry, addWatch)
+
+	watched := make([]string, 0, len(watchedSet))
+	for p := range watchedSet {
+		watched = append(watched, p)
+	}
+	sort.Strings(watched)
+
+	return moduleDigest{
+		Digest:         hex.EncodeToString(h.Sum(nil)),
+		SubmoduleDirty: subDirty,
+		WatchedPaths:   watched,
+	}
+}
+
+func computeRepoVerifyDigest(
+	candCfg config.RepoConfig,
+	bTree gitprobe.TreeView,
+	part *treePartition,
+	unownedPaths []string,
+) moduleDigest {
+	rv := candCfg.Verification
+	h := sha256.New()
+	subDirty := false
+	watchedSet := make(map[string]struct{})
+	addWatch := func(p string) {
+		watchedSet[p] = struct{}{}
+	}
+	recordEntry := func(p string, e gitprobe.TreeEntry) {
+		if hashTreeEntry(h, p, e) {
+			subDirty = true
+		}
+		addWatch(p)
+	}
+
+	hashStr(h, digestAlgoVersion)
+	hashStr(h, "repo_verification")
+	hashStr(h, rv.LintCmd)
+	hashStr(h, rv.BuildCmd)
+	hashStr(h, rv.TestCmd)
+	hashStr(h, rv.CoverageCmd)
+	covMin := rv.CoverageMin
+	if covMin == 0 {
+		covMin = 0 // normalize -0.0
+	}
+	hashStr(h, strconv.FormatFloat(covMin, 'g', -1, 64))
+	if rv.ExternalState {
+		hashStr(h, "external_state")
+	}
+
+	hashVerifyGlobals(h, candCfg)
+
+	modNames := make([]string, 0, len(candCfg.Modules))
+	for name := range candCfg.Modules {
+		modNames = append(modNames, name)
+	}
+	sort.Strings(modNames)
+
+	hashStr(h, "all_modules")
+	hashInt(h, len(modNames))
+	for _, name := range modNames {
+		mod := candCfg.Modules[name]
+		hashStr(h, name)
+		hashStr(h, mod.Path)
+		if len(mod.Paths) > 1 {
+			hashStr(h, "paths")
+			sortedPaths := config.CollapseModulePaths(mod.Paths)
+			hashInt(h, len(sortedPaths))
+			for _, mp := range sortedPaths {
+				hashStr(h, mp)
+			}
+		}
+		deps := sortedUniqueStrings(mod.DependsOn)
+		hashStr(h, "deps")
+		hashInt(h, len(deps))
+		for _, d := range deps {
+			hashStr(h, d)
+		}
+		items := part.modFiles[name]
+		hashInt(h, len(items))
+		for _, it := range items {
+			recordEntry(it.Path, it.Entry)
+		}
+		extraPrefixes := sortedUniqueStrings(mod.ExtraInputs)
+		hashStr(h, "extra_inputs")
+		hashInt(h, len(extraPrefixes))
+		for _, pref := range extraPrefixes {
+			hashStr(h, pref)
+			eItems := part.extraFiles[name][pref]
+			hashInt(h, len(eItems))
+			for _, it := range eItems {
+				recordEntry(it.Path, it.Entry)
+			}
+		}
+	}
+
+	hashContractsState(h, bTree, part, nil, recordEntry, addWatch)
 	hashGlobalUnowned(h, part, unownedPaths, recordEntry, addWatch)
 
 	watched := make([]string, 0, len(watchedSet))

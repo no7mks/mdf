@@ -9,7 +9,10 @@ import (
 	"github.com/no7mks/mdf/internal/store"
 )
 
-const verifySectionName = "verify"
+const (
+	verifySectionName = "verify"
+	repoCacheKey      = "*"
+)
 
 // RequiredTestIssue describes one required test that is not currently verified as passed.
 type RequiredTestIssue struct {
@@ -51,6 +54,7 @@ type ModuleCacheEntry struct {
 // VerifyCache is the JSON payload stored under the "verify" section of <slug>.json.
 type VerifyCache struct {
 	Version int                         `json:"version"`
+	Repo    *ModuleCacheEntry           `json:"repo,omitempty"`
 	Modules map[string]ModuleCacheEntry `json:"modules"`
 }
 
@@ -187,9 +191,12 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 	return issues
 }
 
-func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache bool, requiredTests ...string) (bool, string) {
+func isCacheHit(entry ModuleCacheEntry, exists bool, dig moduleDigest, effectiveMin float64, noCache, forceExternalMiss bool, requiredTests ...string) (bool, string) {
 	if noCache {
 		return false, "no_cache_flag"
+	}
+	if forceExternalMiss {
+		return false, "external_state"
 	}
 	if dig.SubmoduleDirty {
 		return false, "dirty_submodule_input"

@@ -31,24 +31,26 @@ const (
 
 // Options configures a verify Plan, Run, or CheckCache invocation.
 type Options struct {
-	Repo            gitprobe.RepoInfo
-	EffectiveConfig config.EffectiveConfig
-	Probe           gitprobe.ProbeResult
-	PlanOnly        bool
-	Full            bool
-	NoCache         bool
-	Modules         []string
-	Jobs            int
-	NoFailFast      bool
-	CoverageMin     float64
-	HasCoverageMin  bool
-	RerunFailed     bool
-	JUnitPath       string
-	Candidate       Candidate
-	RequiredTests   map[string][]string
-	Runner          CommandRunner
-	GitRunner       gitprobe.GitRunner
-	Now             func() time.Time
+	Repo                 gitprobe.RepoInfo
+	EffectiveConfig      config.EffectiveConfig
+	Probe                gitprobe.ProbeResult
+	PlanOnly             bool
+	Full                 bool
+	NoCache              bool
+	Modules              []string
+	Jobs                 int
+	NoFailFast           bool
+	CoverageMin          float64
+	HasCoverageMin       bool
+	RerunFailed          bool
+	JUnitPath            string
+	Candidate            Candidate
+	RequiredTests        map[string][]string
+	RequireFreshExternal bool
+	FreshExternalDigests map[string]string
+	Runner               CommandRunner
+	GitRunner            gitprobe.GitRunner
+	Now                  func() time.Time
 }
 
 // StepResult records one command step (lint/test/coverage) inside a module execution.
@@ -64,28 +66,28 @@ type StepResult struct {
 
 // ModuleReport summarizes planning, cache status, and execution outcome for one module.
 type ModuleReport struct {
-	Name                 string       `json:"name"`
-	Path                 string       `json:"path"`
-	Status               string       `json:"status"`
-	Level                int          `json:"level"`
-	Parallel             bool         `json:"parallel"`
-	InputDigest          string       `json:"input_digest,omitempty"`
-	EffectiveCoverageMin float64      `json:"effective_coverage_min,omitempty"`
-	CacheHit             bool         `json:"cache_hit"`
-	CacheMissReason      string       `json:"cache_miss_reason,omitempty"`
-	CacheGranted         bool         `json:"cache_granted"`
-	CacheDenyReason      string       `json:"cache_deny_reason,omitempty"`
-	HasCoverage          bool         `json:"has_coverage"`
-	CoveragePct          float64      `json:"coverage_pct,omitempty"`
-	CoverageFormat       string       `json:"coverage_format,omitempty"`
-	FailedStep           string       `json:"failed_step,omitempty"`
-	FailedTestCount      int          `json:"-"`
-	Reason               string       `json:"reason,omitempty"`
-	Dispatched           bool         `json:"dispatched"`
-	Steps                []StepResult `json:"steps,omitempty"`
-	RerunStrategy        string       `json:"rerun_strategy,omitempty"`
-	PreciseFilter        *bool        `json:"precise_filter,omitempty"`
-	FallbackReason       string       `json:"fallback_reason,omitempty"`
+	Name                 string              `json:"name"`
+	Path                 string              `json:"path"`
+	Status               string              `json:"status"`
+	Level                int                 `json:"level"`
+	Parallel             bool                `json:"parallel"`
+	InputDigest          string              `json:"input_digest,omitempty"`
+	EffectiveCoverageMin float64             `json:"effective_coverage_min,omitempty"`
+	CacheHit             bool                `json:"cache_hit"`
+	CacheMissReason      string              `json:"cache_miss_reason,omitempty"`
+	CacheGranted         bool                `json:"cache_granted"`
+	CacheDenyReason      string              `json:"cache_deny_reason,omitempty"`
+	HasCoverage          bool                `json:"has_coverage"`
+	CoveragePct          float64             `json:"coverage_pct,omitempty"`
+	CoverageFormat       string              `json:"coverage_format,omitempty"`
+	FailedStep           string              `json:"failed_step,omitempty"`
+	FailedTestCount      int                 `json:"-"`
+	Reason               string              `json:"reason,omitempty"`
+	Dispatched           bool                `json:"dispatched"`
+	Steps                []StepResult        `json:"steps,omitempty"`
+	RerunStrategy        string              `json:"rerun_strategy,omitempty"`
+	PreciseFilter        *bool               `json:"precise_filter,omitempty"`
+	FallbackReason       string              `json:"fallback_reason,omitempty"`
 	RerunTargets         []FailedTest        `json:"rerun_targets,omitempty"`
 	UnpassedTargets      []FailedTest        `json:"unpassed_targets,omitempty"`
 	UnmetRequiredTests   []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
@@ -111,6 +113,7 @@ type Report struct {
 	Waves              [][]string          `json:"waves,omitempty"`
 	DispatchedCommands int                 `json:"dispatched_commands"`
 	RerunModules       []string            `json:"rerun_modules,omitempty"`
+	RepoVerification   *ModuleReport       `json:"repo_verification,omitempty"`
 	Modules            []ModuleReport      `json:"modules,omitempty"`
 	UnmetRequiredTests []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
 	Reason             string              `json:"reason,omitempty"`
@@ -128,6 +131,7 @@ type CacheCheckResult struct {
 	RequiredModules    []string            `json:"required_modules,omitempty"`
 	MissingModules     []string            `json:"missing_modules,omitempty"`
 	UnmetRequiredTests []RequiredTestIssue `json:"unmet_required_tests,omitempty"`
+	RepoVerification   *ModuleReport       `json:"repo_verification,omitempty"`
 	Modules            []ModuleReport      `json:"modules,omitempty"`
 }
 
@@ -187,8 +191,11 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		}
 	}
 	targets := selectTargetModules(opts, rc)
+	rv := rc.candCfg.Verification
+	repoActive := rv.HasCommands()
+	hasRepoTest := strings.TrimSpace(rv.TestCmd) != ""
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
-	if len(targets) == 0 || countRunnableCommands(targets, rc.candCfg.Modules) == 0 {
+	if !repoActive && (len(targets) == 0 || countRunnableCommandsWithRepo(targets, rc.candCfg.Modules, rv) == 0) {
 		res := CacheCheckResult{
 			Candidate:          rc.candidate,
 			EmptyScope:         false,
@@ -233,10 +240,59 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 	if err != nil {
 		return CacheCheckResult{}, err
 	}
+	var (
+		repoRep    *ModuleReport
+		repoDig    moduleDigest
+		repoEntry  ModuleCacheEntry
+		repoExists bool
+		missing    []string
+		allUnmet   = append([]RequiredTestIssue(nil), unknownReqIssues...)
+	)
+	if repoActive {
+		repoDig = computeRepoVerifyDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
+		if cache.Repo != nil {
+			repoEntry = *cache.Repo
+			repoExists = true
+		}
+		effRepoMin := effectiveCoverageMin(rv.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
+		repoExt := repoExternalState(rv, targets, rc.candCfg.Modules)
+		forceRepoExt := repoExt && opts.RequireFreshExternal && opts.FreshExternalDigests[repoCacheKey] != repoDig.Digest
+		var repoReqTests []string
+		if hasRepoTest {
+			repoReqTests = collectCombinedRequiredTests(opts.RequiredTests, targets)
+		}
+		hit, missReason := isCacheHit(repoEntry, repoExists, repoDig, effRepoMin, opts.NoCache, forceRepoExt, repoReqTests...)
+		rr := ModuleReport{
+			Name:                 "repo_verification",
+			Path:                 ".",
+			InputDigest:          repoDig.Digest,
+			EffectiveCoverageMin: effRepoMin,
+			CacheHit:             hit,
+			CacheMissReason:      missReason,
+		}
+		if hit {
+			rr.Status = "cached"
+			rr.HasCoverage = repoEntry.HasCoverage
+			rr.CoveragePct = repoEntry.CoveragePct
+			rr.CoverageFormat = repoEntry.CoverageFormat
+		} else {
+			rr.Status = "missing"
+			missing = append(missing, "repo_verification")
+		}
+		repoRep = &rr
+		if hasRepoTest && !hit {
+			for _, name := range targets {
+				if len(opts.RequiredTests[name]) == 0 {
+					continue
+				}
+				issues := requiredTestsIssues(name, opts.RequiredTests[name], repoEntry, repoExists, repoDig)
+				allUnmet = append(allUnmet, issues...)
+				rr.UnmetRequiredTests = append(rr.UnmetRequiredTests, issues...)
+			}
+		}
+	}
 	levels := computeTopoLevels(rc.candCfg.Modules)
 	modByName := make(map[string]ModuleReport, len(targets))
-	var missing []string
-	allUnmet := append([]RequiredTestIssue(nil), unknownReqIssues...)
 	for _, name := range targets {
 		if _, isCovered := coveredBy[name]; isCovered {
 			continue
@@ -245,8 +301,11 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
 		effMin := effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
 		if _, isUncov := uncoveredSet[name]; isUncov {
-			issues := requiredTestsIssues(name, opts.RequiredTests[name], ModuleCacheEntry{}, false, dig)
-			allUnmet = append(allUnmet, issues...)
+			var issues []RequiredTestIssue
+			if !hasRepoTest {
+				issues = requiredTestsIssues(name, opts.RequiredTests[name], ModuleCacheEntry{}, false, dig)
+				allUnmet = append(allUnmet, issues...)
+			}
 			modByName[name] = ModuleReport{
 				Name:                 name,
 				Path:                 mod.Path,
@@ -263,10 +322,19 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			continue
 		}
 		entry, exists := cache.Modules[name]
-		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, opts.RequiredTests[name]...)
+		modReqTests := opts.RequiredTests[name]
+		if hasRepoTest {
+			modReqTests = nil
+		}
+		modCovMin := effMin
+		if strings.TrimSpace(rv.CoverageCmd) != "" {
+			modCovMin = 0
+		}
+		forceModExt := mod.ExternalState && opts.RequireFreshExternal && opts.FreshExternalDigests[name] != dig.Digest
+		hit, missReason := isCacheHit(entry, exists, dig, modCovMin, opts.NoCache, forceModExt, modReqTests...)
 		var issues []RequiredTestIssue
-		if !hit && len(opts.RequiredTests[name]) > 0 {
-			issues = requiredTestsIssues(name, opts.RequiredTests[name], entry, exists, dig)
+		if !hit && len(modReqTests) > 0 {
+			issues = requiredTestsIssues(name, modReqTests, entry, exists, dig)
 			allUnmet = append(allUnmet, issues...)
 		}
 		mr := ModuleReport{
@@ -275,7 +343,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			Level:                levels[name],
 			Parallel:             mod.Parallel,
 			InputDigest:          dig.Digest,
-			EffectiveCoverageMin: effMin,
+			EffectiveCoverageMin: modCovMin,
 			CacheHit:             hit,
 			CacheMissReason:      missReason,
 			UnmetRequiredTests:   issues,
@@ -300,6 +368,13 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
 		allCoverersCached := true
 		for _, c := range coverers {
+			if c == "repo_verification" {
+				if repoRep == nil || !repoRep.CacheHit {
+					allCoverersCached = false
+					break
+				}
+				continue
+			}
 			if !modByName[c].CacheHit {
 				allCoverersCached = false
 				break
@@ -333,6 +408,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 		RequiredModules:    targets,
 		MissingModules:     missing,
 		UnmetRequiredTests: allUnmet,
+		RepoVerification:   repoRep,
 		Modules:            modReps,
 	}, nil
 }
@@ -359,6 +435,15 @@ func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 		return nil, err
 	}
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
+	hasRepoTest := strings.TrimSpace(rc.candCfg.Verification.TestCmd) != ""
+	var (
+		repoDig   moduleDigest
+		repoValid bool
+	)
+	if hasRepoTest && cache.Repo != nil {
+		repoDig = computeRepoVerifyDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
+		repoValid = cache.Repo.Status == "passed" && cache.Repo.Selection == "*" && cache.Repo.InputDigest == repoDig.Digest && !repoDig.SubmoduleDirty
+	}
 	out := make(map[string]map[string]string, len(opts.RequiredTests))
 	for modName, tests := range opts.RequiredTests {
 		if len(tests) == 0 {
@@ -367,14 +452,23 @@ func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 		if _, exists := rc.candCfg.Modules[modName]; !exists {
 			continue
 		}
-		dig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
-		entry, ok := cache.Modules[modName]
-		if !ok || entry.Status != "passed" || entry.Selection != "*" || entry.InputDigest != dig.Digest || dig.SubmoduleDirty {
-			continue
+		var rec map[string]string
+		if hasRepoTest {
+			if !repoValid {
+				continue
+			}
+			rec = cache.Repo.RecordedTests
+		} else {
+			dig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
+			entry, ok := cache.Modules[modName]
+			if !ok || entry.Status != "passed" || entry.Selection != "*" || entry.InputDigest != dig.Digest || dig.SubmoduleDirty {
+				continue
+			}
+			rec = entry.RecordedTests
 		}
 		modOut := make(map[string]string, len(tests))
 		for _, tName := range tests {
-			if st, found := entry.RecordedTests[tName]; found {
+			if st, found := rec[tName]; found {
 				modOut[tName] = st
 			}
 		}
@@ -586,13 +680,41 @@ func selectTargetModules(opts Options, rc resolvedContext) []string {
 	return out
 }
 
+func moduleEffectiveCommands(m config.ModuleConfig, rv config.RepoVerification) (lint, build, test, cov string) {
+	if strings.TrimSpace(rv.LintCmd) == "" {
+		lint = m.LintCmd
+	}
+	if strings.TrimSpace(rv.BuildCmd) == "" {
+		build = m.BuildCmd
+	}
+	if strings.TrimSpace(rv.TestCmd) == "" {
+		test = m.TestCmd
+	}
+	if strings.TrimSpace(rv.CoverageCmd) == "" {
+		cov = m.CoverageCmd
+	}
+	return lint, build, test, cov
+}
+
 func moduleHasRunnableCommands(m config.ModuleConfig) bool {
 	return strings.TrimSpace(m.LintCmd) != "" ||
+		strings.TrimSpace(m.BuildCmd) != "" ||
 		strings.TrimSpace(m.TestCmd) != "" ||
 		strings.TrimSpace(m.CoverageCmd) != ""
 }
 
-func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig) int {
+func moduleHasRunnableCommandsWithRepo(m config.ModuleConfig, rv config.RepoVerification) bool {
+	lint, build, test, cov := moduleEffectiveCommands(m, rv)
+	return strings.TrimSpace(lint) != "" ||
+		strings.TrimSpace(build) != "" ||
+		strings.TrimSpace(test) != "" ||
+		strings.TrimSpace(cov) != ""
+}
+
+func countRunnableCommandsWithRepo(targets []string, mods map[string]config.ModuleConfig, rv config.RepoVerification) int {
+	if rv.HasCommands() {
+		return 1
+	}
 	n := 0
 	for _, name := range targets {
 		if moduleHasRunnableCommands(mods[name]) {
@@ -600,6 +722,48 @@ func countRunnableCommands(targets []string, mods map[string]config.ModuleConfig
 		}
 	}
 	return n
+}
+
+func repoExternalState(rv config.RepoVerification, targets []string, mods map[string]config.ModuleConfig) bool {
+	if rv.ExternalState {
+		return true
+	}
+	for _, name := range targets {
+		if mods[name].ExternalState {
+			return true
+		}
+	}
+	return false
+}
+
+func collectCombinedRequiredTests(req map[string][]string, targets []string) []string {
+	if len(req) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(list []string) {
+		for _, t := range list {
+			if t == "" {
+				continue
+			}
+			if _, ok := seen[t]; !ok {
+				seen[t] = struct{}{}
+				out = append(out, t)
+			}
+		}
+	}
+	if len(targets) > 0 {
+		for _, m := range targets {
+			add(req[m])
+		}
+	} else {
+		for _, list := range req {
+			add(list)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func extraInputsCoveredBy(m, coverer config.ModuleConfig) bool {
@@ -638,11 +802,15 @@ func classifyTargetCoverage(
 	targets []string,
 ) (coveredBy map[string][]string, uncovered []string) {
 	mods := rc.candCfg.Modules
+	rv := rc.candCfg.Verification
+	repoActive := rv.HasCommands()
+	hasRepoTest := strings.TrimSpace(rv.TestCmd) != ""
+	hasRepoCov := strings.TrimSpace(rv.CoverageCmd) != ""
 	targetSet := make(map[string]struct{}, len(targets))
 	var runnable []string
 	for _, name := range targets {
 		targetSet[name] = struct{}{}
-		if moduleHasRunnableCommands(mods[name]) {
+		if moduleHasRunnableCommandsWithRepo(mods[name], rv) {
 			runnable = append(runnable, name)
 		}
 	}
@@ -669,11 +837,19 @@ func classifyTargetCoverage(
 	coveredBy = make(map[string][]string)
 	for _, name := range targets {
 		mod := mods[name]
-		if moduleHasRunnableCommands(mod) {
+		if moduleHasRunnableCommandsWithRepo(mod, rv) {
 			continue
 		}
-		if effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin) > 0 || len(opts.RequiredTests[name]) > 0 {
+		if !hasRepoCov && effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin) > 0 {
 			uncovered = append(uncovered, name)
+			continue
+		}
+		if !hasRepoTest && len(opts.RequiredTests[name]) > 0 {
+			uncovered = append(uncovered, name)
+			continue
+		}
+		if repoActive {
+			coveredBy[name] = []string{"repo_verification"}
 			continue
 		}
 		var coverers []string
@@ -846,8 +1022,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 	targets := selectTargetModules(opts, rc)
 	rep.RequiredModules = targets
+	rv := rc.candCfg.Verification
+	repoActive := rv.HasCommands()
+	hasRepoTest := strings.TrimSpace(rv.TestCmd) != ""
+	hasRepoCov := strings.TrimSpace(rv.CoverageCmd) != ""
 
-	if countRunnableCommands(targets, rc.candCfg.Modules) == 0 {
+	if countRunnableCommandsWithRepo(targets, rc.candCfg.Modules, rv) == 0 {
 		msg := noRunnableVerifyMessage(targets)
 		rep.OK = false
 		rep.Reason = "no_runnable_verify_commands"
@@ -873,6 +1053,49 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
 	levels := computeTopoLevels(rc.candCfg.Modules)
 
+	var (
+		repoDig     moduleDigest
+		repoRep     *ModuleReport
+		repoPending bool
+		effRepoMin  float64
+		repoReq     []string
+	)
+	if repoActive {
+		repoDig = computeRepoVerifyDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
+		effRepoMin = effectiveCoverageMin(rv.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
+		var repoEntry ModuleCacheEntry
+		repoExists := false
+		if cache.Repo != nil {
+			repoEntry = *cache.Repo
+			repoExists = true
+		}
+		repoExt := repoExternalState(rv, targets, rc.candCfg.Modules)
+		forceRepoExt := repoExt && opts.FreshExternalDigests[repoCacheKey] != repoDig.Digest
+		if hasRepoTest {
+			repoReq = collectCombinedRequiredTests(opts.RequiredTests, targets)
+		}
+		hit, missReason := isCacheHit(repoEntry, repoExists, repoDig, effRepoMin, opts.NoCache, forceRepoExt, repoReq...)
+		rr := ModuleReport{
+			Name:                 "repo_verification",
+			Path:                 ".",
+			InputDigest:          repoDig.Digest,
+			EffectiveCoverageMin: effRepoMin,
+			CacheHit:             hit,
+			CacheMissReason:      missReason,
+		}
+		if hit {
+			rr.Status = "cached"
+			rr.HasCoverage = repoEntry.HasCoverage
+			rr.CoveragePct = repoEntry.CoveragePct
+			rr.CoverageFormat = repoEntry.CoverageFormat
+		} else {
+			rr.Status = "planned"
+			repoPending = true
+		}
+		repoRep = &rr
+		rep.RepoVerification = repoRep
+	}
+
 	digests := make(map[string]moduleDigest, len(targets))
 	effMins := make(map[string]float64, len(targets))
 	modReports := make(map[string]*ModuleReport, len(targets))
@@ -883,6 +1106,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		dig := computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
 		digests[name] = dig
 		effMin := effectiveCoverageMin(mod.CoverageMin, opts.CoverageMin, opts.HasCoverageMin)
+		if hasRepoCov {
+			effMin = 0
+		}
 		effMins[name] = effMin
 
 		if _, isUncov := uncoveredSet[name]; isUncov {
@@ -915,7 +1141,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		}
 
 		entry, exists := cache.Modules[name]
-		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, opts.RequiredTests[name]...)
+		modReq := opts.RequiredTests[name]
+		if hasRepoTest {
+			modReq = nil
+		}
+		forceModExt := mod.ExternalState && opts.FreshExternalDigests[name] != dig.Digest
+		hit, missReason := isCacheHit(entry, exists, dig, effMin, opts.NoCache, forceModExt, modReq...)
 		mr := &ModuleReport{
 			Name:                 name,
 			Path:                 mod.Path,
@@ -941,10 +1172,18 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	waves := buildWaves(pending, levels)
 	rep.Waves = waves
 
-	// CandidateHead: check W vs H divergence for all uncached pending modules before dispatching.
-	if rc.candidate == CandidateHead && len(pending) > 0 {
+	// CandidateHead: check W vs H divergence for all uncached pending modules (and repo verification) before dispatching.
+	if rc.candidate == CandidateHead && (len(pending) > 0 || repoPending) {
 		wPart := partitionTree(opts.Probe.W, opts.EffectiveConfig.Repo, rc.baseCfg, rc.baseValid)
 		var divergedMods []string
+		if repoPending {
+			wRepoDig := computeRepoVerifyDigest(opts.EffectiveConfig.Repo, opts.Probe.B, wPart, rc.proj.Worktree.Verify.UnownedPaths)
+			if wRepoDig.Digest != repoDig.Digest || wRepoDig.SubmoduleDirty != repoDig.SubmoduleDirty {
+				divergedMods = append(divergedMods, "repo_verification")
+				repoRep.Status = "failed"
+				repoRep.Reason = "worktree_diverged_from_head"
+			}
+		}
 		for _, name := range pending {
 			_, inW := opts.EffectiveConfig.Repo.Modules[name]
 			diverged := !inW
@@ -984,7 +1223,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		return rep, nil
 	}
 
-	if len(pending) == 0 && len(uncovered) == 0 {
+	if len(pending) == 0 && !repoPending && len(uncovered) == 0 {
 		rep.OK = true
 		rep.Modules = collectModuleReports(targets, modReports)
 		return rep, nil
@@ -993,6 +1232,143 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	// Execute waves with bounded concurrency and fail-fast.
 	failFast := !opts.NoFailFast
 	jobs := defaultJobs(opts.Jobs)
+
+	type stepDef struct {
+		name string
+		cmd  string
+		env  []string
+	}
+	type stepExecResult struct {
+		sr            StepResult
+		failed        bool
+		cancelled     bool
+		reason        string
+		recordedTests map[string]string
+		failedTests   []FailedTest
+		suiteErr      bool
+		covRes        coverageResult
+	}
+	runSingleStep := func(sCtx context.Context, st stepDef, junitOutPath, covOutPath string, reqTests []string) stepExecResult {
+		spec := CommandSpec{
+			Dir:      opts.Repo.Root,
+			ShellCmd: st.cmd,
+			Env:      st.env,
+		}
+		collectGoJSON := false
+		if st.name == "test" && len(reqTests) > 0 {
+			if envPrefix, restArgs, hasJSON, canGoJSON := parseGoTestForJSON(st.cmd); canGoJSON {
+				if !hasJSON {
+					argv := make([]string, 0, 3+len(restArgs))
+					argv = append(argv, "go", "test", "-json")
+					argv = append(argv, restArgs...)
+					spec = CommandSpec{
+						Dir:  opts.Repo.Root,
+						Argv: argv,
+						Env:  append(append([]string(nil), envPrefix...), st.env...),
+					}
+				}
+				collectGoJSON = true
+			}
+		}
+		res, runErr := rc.runner.Run(sCtx, spec)
+		if runErr != nil && sCtx.Err() != nil {
+			return stepExecResult{cancelled: true}
+		}
+		var summary goTestJSONSummary
+		var jErr error
+		if st.name == "test" && collectGoJSON {
+			summary = newGoTestJSONSummary()
+			jErr = mergeGoTestJSONEvents(&summary, res.Stdout)
+		}
+		var insp junitInspection
+		if st.name == "test" {
+			insp = inspectJUnitReport(opts.Repo.Root, junitOutPath)
+		}
+		var recordedTests map[string]string
+		if st.name == "test" && len(reqTests) > 0 {
+			goModPath := readGoModulePath(opts.Repo.Root)
+			if collectGoJSON {
+				recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr, goModPath)
+			} else if insp.Valid {
+				recordedTests = extractRecordedTestsFromParsedJUnit(reqTests, insp.Parsed, goModPath)
+			} else {
+				recordedTests = make(map[string]string, len(reqTests))
+				for _, t := range reqTests {
+					recordedTests[t] = "missing"
+				}
+			}
+		}
+		sr := StepResult{
+			Name:       st.name,
+			Command:    st.cmd,
+			ExitCode:   res.ExitCode,
+			DurationMs: res.DurationMs,
+		}
+		if runErr != nil || res.ExitCode != 0 {
+			sr.Status = "failed"
+			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			out := stepExecResult{
+				sr:            sr,
+				failed:        true,
+				reason:        st.name + "_failed",
+				recordedTests: recordedTests,
+			}
+			if st.name == "test" {
+				if insp.Valid && insp.HasExplicitFailure {
+					out.failedTests, out.suiteErr = insp.FailedTests, insp.SuiteError
+				} else {
+					out.suiteErr = true
+				}
+			}
+			return out
+		}
+		if st.name == "test" && insp.HasExplicitFailure {
+			sr.Status = "failed"
+			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			return stepExecResult{
+				sr:            sr,
+				failed:        true,
+				reason:        "junit_report_failed",
+				recordedTests: recordedTests,
+				failedTests:   insp.FailedTests,
+				suiteErr:      insp.SuiteError,
+			}
+		}
+		if st.name == "test" && collectGoJSON && summary.SawAnyFail {
+			sr.Status = "failed"
+			sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
+			return stepExecResult{
+				sr:            sr,
+				failed:        true,
+				reason:        "test_failed",
+				recordedTests: recordedTests,
+				suiteErr:      true,
+			}
+		}
+		sr.Status = "passed"
+		out := stepExecResult{sr: sr, recordedTests: recordedTests}
+		if st.name == "coverage" {
+			out.covRes = extractModuleCoverage(covOutPath, res.Stdout)
+		}
+		return out
+	}
+
+	buildStepDefs := func(lintCmd, buildCmd, testCmd, covCmd, junitOutPath, covOutPath string) []stepDef {
+		var steps []stepDef
+		if strings.TrimSpace(lintCmd) != "" {
+			steps = append(steps, stepDef{name: "lint", cmd: lintCmd, env: []string{"MDF_COVERAGE_OUT", "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}})
+		}
+		if strings.TrimSpace(buildCmd) != "" {
+			steps = append(steps, stepDef{name: "build", cmd: buildCmd, env: []string{"MDF_COVERAGE_OUT", "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}})
+		}
+		if strings.TrimSpace(testCmd) != "" {
+			steps = append(steps, stepDef{name: "test", cmd: testCmd, env: []string{"MDF_JUNIT_XML=" + junitOutPath, "MDF_COVERAGE_OUT", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}})
+		}
+		if strings.TrimSpace(covCmd) != "" {
+			steps = append(steps, stepDef{name: "coverage", cmd: covCmd, env: []string{"MDF_COVERAGE_OUT=" + covOutPath, "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}})
+		}
+		return steps
+	}
 
 	type execOutcome struct {
 		report        ModuleReport
@@ -1036,28 +1412,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		suiteErr := false
 		reqTests := opts.RequiredTests[name]
 
-		// Build ordered non-empty step sequence: lint -> test -> coverage.
-		type stepDef struct {
-			name string
-			cmd  string
-			env  []string
-		}
-		var steps []stepDef
-		if strings.TrimSpace(mod.LintCmd) != "" {
-			steps = append(steps, stepDef{name: "lint", cmd: mod.LintCmd, env: []string{"MDF_COVERAGE_OUT", "MDF_JUNIT_XML", "MDF_RERUN_TESTS"}})
-		}
-		if strings.TrimSpace(mod.TestCmd) != "" {
-			steps = append(steps, stepDef{name: "test", cmd: mod.TestCmd, env: []string{"MDF_JUNIT_XML=" + junitOutPath, "MDF_COVERAGE_OUT", "MDF_RERUN_TESTS"}})
-		}
-		if strings.TrimSpace(mod.CoverageCmd) != "" {
-			steps = append(steps, stepDef{name: "coverage", cmd: mod.CoverageCmd, env: []string{"MDF_COVERAGE_OUT=" + covOutPath, "MDF_JUNIT_XML", "MDF_RERUN_TESTS"}})
-		}
+		steps := buildStepDefs(mod.LintCmd, mod.BuildCmd, mod.TestCmd, mod.CoverageCmd, junitOutPath, covOutPath)
 
 		failed := false
 		cancelled := false
-		var covRes coverageResult
 
-		for idx, st := range steps {
+		for _, st := range steps {
 			if failed {
 				mr.Steps = append(mr.Steps, StepResult{Name: st.name, Command: st.cmd, Status: "not_run"})
 				continue
@@ -1068,111 +1428,32 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 			dispatched++
 			mr.Dispatched = true
-			spec := CommandSpec{
-				Dir:      opts.Repo.Root,
-				ShellCmd: st.cmd,
-				Env:      st.env,
-			}
-			collectGoJSON := false
-			if st.name == "test" && len(reqTests) > 0 {
-				if envPrefix, restArgs, hasJSON, canGoJSON := parseGoTestForJSON(st.cmd); canGoJSON {
-					if !hasJSON {
-						argv := make([]string, 0, 3+len(restArgs))
-						argv = append(argv, "go", "test", "-json")
-						argv = append(argv, restArgs...)
-						spec = CommandSpec{
-							Dir:  opts.Repo.Root,
-							Argv: argv,
-							Env:  append(append([]string(nil), envPrefix...), st.env...),
-						}
-					}
-					collectGoJSON = true
-				}
-			}
-			res, runErr := rc.runner.Run(mCtx, spec)
-			if runErr != nil && mCtx.Err() != nil {
+			srOut := runSingleStep(mCtx, st, junitOutPath, covOutPath, reqTests)
+			if srOut.cancelled {
 				cancelled = true
 				break
 			}
-			var summary goTestJSONSummary
-			var jErr error
-			if st.name == "test" && collectGoJSON {
-				summary = newGoTestJSONSummary()
-				jErr = mergeGoTestJSONEvents(&summary, res.Stdout)
+			if len(srOut.recordedTests) > 0 {
+				recordedTests = srOut.recordedTests
 			}
-			var insp junitInspection
-			if st.name == "test" {
-				insp = inspectJUnitReport(opts.Repo.Root, junitOutPath)
-			}
-			if st.name == "test" && len(reqTests) > 0 {
-				goModPath := readGoModulePath(opts.Repo.Root)
-				if collectGoJSON {
-					recordedTests = extractRecordedTestsFromGoJSON(reqTests, summary, jErr, goModPath)
-				} else if insp.Valid {
-					recordedTests = extractRecordedTestsFromParsedJUnit(reqTests, insp.Parsed, goModPath)
-				} else {
-					recordedTests = make(map[string]string, len(reqTests))
-					for _, t := range reqTests {
-						recordedTests[t] = "missing"
-					}
-				}
-			}
-			sr := StepResult{
-				Name:       st.name,
-				Command:    st.cmd,
-				ExitCode:   res.ExitCode,
-				DurationMs: res.DurationMs,
-			}
-			if runErr != nil || res.ExitCode != 0 {
-				sr.Status = "failed"
-				sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
-				mr.Steps = append(mr.Steps, sr)
+			mr.Steps = append(mr.Steps, srOut.sr)
+			if srOut.failed {
 				mr.Status = "failed"
 				mr.FailedStep = st.name
-				mr.Reason = st.name + "_failed"
+				mr.Reason = srOut.reason
 				failed = true
 				if st.name == "test" {
-					if insp.Valid && insp.HasExplicitFailure {
-						failedTests, suiteErr = insp.FailedTests, insp.SuiteError
-					} else {
-						suiteErr = true
-					}
+					failedTests = srOut.failedTests
+					suiteErr = srOut.suiteErr
 					mr.FailedTestCount = len(failedTests)
 				}
 				continue
 			}
-			if st.name == "test" && insp.HasExplicitFailure {
-				sr.Status = "failed"
-				sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
-				mr.Steps = append(mr.Steps, sr)
-				mr.Status = "failed"
-				mr.FailedStep = st.name
-				mr.Reason = "junit_report_failed"
-				failed = true
-				failedTests, suiteErr = insp.FailedTests, insp.SuiteError
-				mr.FailedTestCount = len(failedTests)
-				continue
-			}
-			if st.name == "test" && collectGoJSON && summary.SawAnyFail {
-				sr.Status = "failed"
-				sr.OutputTail = tailOutput(res.Stdout, res.Stderr, 2048)
-				mr.Steps = append(mr.Steps, sr)
-				mr.Status = "failed"
-				mr.FailedStep = st.name
-				mr.Reason = "test_failed"
-				failed = true
-				suiteErr = true
-				continue
-			}
-			sr.Status = "passed"
-			mr.Steps = append(mr.Steps, sr)
 			if st.name == "coverage" {
-				covRes = extractModuleCoverage(covOutPath, res.Stdout)
-				mr.HasCoverage = covRes.HasCoverage
-				mr.CoveragePct = covRes.Pct
-				mr.CoverageFormat = covRes.Format
+				mr.HasCoverage = srOut.covRes.HasCoverage
+				mr.CoveragePct = srOut.covRes.Pct
+				mr.CoverageFormat = srOut.covRes.Format
 			}
-			_ = idx
 		}
 
 		if cancelled {
@@ -1224,11 +1505,300 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	var outcomes map[string]execOutcome
+	var repoOutcome *execOutcome
 	var (
 		postPart     *treePartition
 		postProbeErr error
 	)
-	if len(pending) > 0 {
+	if repoActive {
+		// Phased execution (lint -> build -> test -> coverage): repo-overridden steps execute
+		// once globally while non-overridden module steps execute in topological waves.
+		outcomes = make(map[string]execOutcome, len(pending))
+		modTmps := make(map[string]string, len(pending))
+		modFailed := make(map[string]bool, len(pending))
+		modCancelled := make(map[string]bool, len(pending))
+		modPreSnap := make(map[string]map[string]diskStat, len(pending))
+		modPreErr := make(map[string]error, len(pending))
+		for _, name := range pending {
+			outcomes[name] = execOutcome{report: *modReports[name]}
+			modPreSnap[name], modPreErr[name] = captureDiskSnap(opts.Repo.Root, digests[name].WatchedPaths)
+			if td, tErr := os.MkdirTemp("", "mdf-verify-"+sanitizeSlug(name)+"-*"); tErr == nil {
+				modTmps[name] = td
+				defer func(dir string) { _ = os.RemoveAll(dir) }(td)
+			}
+		}
+
+		var (
+			repoTmp    string
+			repoPre    map[string]diskStat
+			repoPreErr error
+			repoFailed bool
+			repoCancel bool
+		)
+		if repoPending {
+			ro := execOutcome{report: *repoRep}
+			repoOutcome = &ro
+			repoPre, repoPreErr = captureDiskSnap(opts.Repo.Root, repoDig.WatchedPaths)
+			if td, tErr := os.MkdirTemp("", "mdf-verify-repo-*"); tErr == nil {
+				repoTmp = td
+				defer func() { _ = os.RemoveAll(repoTmp) }()
+			}
+		}
+
+		phaseFailed := false
+		phases := []struct {
+			name    string
+			repoCmd string
+			modCmd  func(config.ModuleConfig) string
+		}{
+			{"lint", rv.LintCmd, func(m config.ModuleConfig) string { return m.LintCmd }},
+			{"build", rv.BuildCmd, func(m config.ModuleConfig) string { return m.BuildCmd }},
+			{"test", rv.TestCmd, func(m config.ModuleConfig) string { return m.TestCmd }},
+			{"coverage", rv.CoverageCmd, func(m config.ModuleConfig) string { return m.CoverageCmd }},
+		}
+
+		makeEnv := func(phase, junitOut, covOut string) []string {
+			switch phase {
+			case "test":
+				return []string{"MDF_JUNIT_XML=" + junitOut, "MDF_COVERAGE_OUT", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}
+			case "coverage":
+				return []string{"MDF_COVERAGE_OUT=" + covOut, "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}
+			default:
+				return []string{"MDF_COVERAGE_OUT", "MDF_JUNIT_XML", "MDF_RERUN_TESTS", "MDF_REPORT_DIR"}
+			}
+		}
+
+		for _, ph := range phases {
+			if strings.TrimSpace(ph.repoCmd) != "" {
+				if !repoPending {
+					continue
+				}
+				if repoFailed {
+					repoOutcome.report.Steps = append(repoOutcome.report.Steps, StepResult{Name: ph.name, Command: ph.repoCmd, Status: "not_run"})
+					continue
+				}
+				if (failFast && phaseFailed) || ctx.Err() != nil {
+					repoCancel = true
+					continue
+				}
+				junitOut := filepath.Join(repoTmp, "junit.xml")
+				covOut := filepath.Join(repoTmp, "coverage.out")
+				st := stepDef{name: ph.name, cmd: ph.repoCmd, env: makeEnv(ph.name, junitOut, covOut)}
+				var reqTests []string
+				if ph.name == "test" {
+					reqTests = repoReq
+				}
+				repoOutcome.dispatched++
+				repoOutcome.report.Dispatched = true
+				srOut := runSingleStep(ctx, st, junitOut, covOut, reqTests)
+				if srOut.cancelled {
+					repoCancel = true
+					continue
+				}
+				if len(srOut.recordedTests) > 0 {
+					repoOutcome.recordedTests = srOut.recordedTests
+				}
+				repoOutcome.report.Steps = append(repoOutcome.report.Steps, srOut.sr)
+				if srOut.failed {
+					repoOutcome.report.Status = "failed"
+					repoOutcome.report.FailedStep = ph.name
+					repoOutcome.report.Reason = srOut.reason
+					repoFailed = true
+					phaseFailed = true
+					if ph.name == "test" {
+						repoOutcome.failedTests = srOut.failedTests
+						repoOutcome.suiteError = srOut.suiteErr
+						repoOutcome.report.FailedTestCount = len(srOut.failedTests)
+					}
+					continue
+				}
+				if ph.name == "coverage" {
+					repoOutcome.report.HasCoverage = srOut.covRes.HasCoverage
+					repoOutcome.report.CoveragePct = srOut.covRes.Pct
+					repoOutcome.report.CoverageFormat = srOut.covRes.Format
+				}
+				continue
+			}
+
+			// Non-overridden module step for this phase.
+			var phaseMods []string
+			for _, name := range pending {
+				cmd := ph.modCmd(rc.candCfg.Modules[name])
+				if strings.TrimSpace(cmd) == "" {
+					continue
+				}
+				if modFailed[name] {
+					oc := outcomes[name]
+					oc.report.Steps = append(oc.report.Steps, StepResult{Name: ph.name, Command: cmd, Status: "not_run"})
+					outcomes[name] = oc
+					continue
+				}
+				if failFast && phaseFailed {
+					modCancelled[name] = true
+					continue
+				}
+				phaseMods = append(phaseMods, name)
+			}
+			if len(phaseMods) == 0 {
+				continue
+			}
+			phaseWaves := buildWaves(phaseMods, levels)
+			type phaseRes struct {
+				srOut      stepExecResult
+				dispatched int
+			}
+			resMap := executeWaves(ctx, phaseWaves, rc.candCfg.Modules, jobs, failFast,
+				func(mCtx context.Context, name string) (phaseRes, bool) {
+					cmd := ph.modCmd(rc.candCfg.Modules[name])
+					if mCtx.Err() != nil {
+						return phaseRes{srOut: stepExecResult{cancelled: true}}, false
+					}
+					junitOut := filepath.Join(modTmps[name], "junit.xml")
+					covOut := filepath.Join(modTmps[name], "coverage.out")
+					st := stepDef{name: ph.name, cmd: cmd, env: makeEnv(ph.name, junitOut, covOut)}
+					var reqTests []string
+					if ph.name == "test" && !hasRepoTest {
+						reqTests = opts.RequiredTests[name]
+					}
+					srOut := runSingleStep(mCtx, st, junitOut, covOut, reqTests)
+					if srOut.cancelled {
+						return phaseRes{srOut: srOut, dispatched: 1}, false
+					}
+					return phaseRes{srOut: srOut, dispatched: 1}, srOut.failed
+				},
+				func(name string) phaseRes {
+					return phaseRes{srOut: stepExecResult{cancelled: true}}
+				},
+			)
+			for _, name := range phaseMods {
+				pr := resMap[name]
+				oc := outcomes[name]
+				oc.dispatched += pr.dispatched
+				if pr.dispatched > 0 {
+					oc.report.Dispatched = true
+				}
+				if pr.srOut.cancelled {
+					modCancelled[name] = true
+					outcomes[name] = oc
+					continue
+				}
+				if len(pr.srOut.recordedTests) > 0 {
+					oc.recordedTests = pr.srOut.recordedTests
+				}
+				oc.report.Steps = append(oc.report.Steps, pr.srOut.sr)
+				if pr.srOut.failed {
+					oc.report.Status = "failed"
+					oc.report.FailedStep = ph.name
+					oc.report.Reason = pr.srOut.reason
+					modFailed[name] = true
+					phaseFailed = true
+					if ph.name == "test" {
+						oc.failedTests = pr.srOut.failedTests
+						oc.suiteError = pr.srOut.suiteErr
+						oc.report.FailedTestCount = len(pr.srOut.failedTests)
+					}
+				} else if ph.name == "coverage" {
+					oc.report.HasCoverage = pr.srOut.covRes.HasCoverage
+					oc.report.CoveragePct = pr.srOut.covRes.Pct
+					oc.report.CoverageFormat = pr.srOut.covRes.Format
+				}
+				outcomes[name] = oc
+			}
+		}
+
+		// Finalize module statuses and snapshots.
+		for _, name := range pending {
+			oc := outcomes[name]
+			if modCancelled[name] {
+				oc.report.Status = "not_run"
+				oc.report.Reason = "fail_fast_aborted"
+				outcomes[name] = oc
+				continue
+			}
+			if !modFailed[name] && effMins[name] > 0 {
+				switch {
+				case strings.TrimSpace(rc.candCfg.Modules[name].CoverageCmd) == "":
+					oc.report.Status = "failed"
+					oc.report.FailedStep = "coverage"
+					oc.report.Reason = "coverage_cmd_missing"
+				case !oc.report.HasCoverage:
+					oc.report.Status = "failed"
+					oc.report.FailedStep = "coverage"
+					oc.report.Reason = "coverage_missing"
+				case oc.report.CoveragePct < effMins[name]:
+					oc.report.Status = "failed"
+					oc.report.FailedStep = "coverage"
+					oc.report.Reason = "coverage_below_threshold"
+				}
+			}
+			if oc.report.Status != "failed" {
+				oc.report.Status = "passed"
+			}
+			oc.preSnap = modPreSnap[name]
+			oc.postSnap, oc.snapErr = captureDiskSnap(opts.Repo.Root, digests[name].WatchedPaths)
+			if modPreErr[name] != nil {
+				oc.snapErr = modPreErr[name]
+			}
+			outcomes[name] = oc
+		}
+
+		// Finalize repo outcome and snapshot.
+		if repoPending {
+			if repoCancel {
+				repoOutcome.report.Status = "not_run"
+				repoOutcome.report.Reason = "fail_fast_aborted"
+			} else {
+				if !repoFailed && effRepoMin > 0 {
+					switch {
+					case !hasRepoCov:
+						repoOutcome.report.Status = "failed"
+						repoOutcome.report.FailedStep = "coverage"
+						repoOutcome.report.Reason = "coverage_cmd_missing"
+					case !repoOutcome.report.HasCoverage:
+						repoOutcome.report.Status = "failed"
+						repoOutcome.report.FailedStep = "coverage"
+						repoOutcome.report.Reason = "coverage_missing"
+					case repoOutcome.report.CoveragePct < effRepoMin:
+						repoOutcome.report.Status = "failed"
+						repoOutcome.report.FailedStep = "coverage"
+						repoOutcome.report.Reason = "coverage_below_threshold"
+					}
+				}
+				if repoOutcome.report.Status != "failed" {
+					repoOutcome.report.Status = "passed"
+				}
+				repoOutcome.preSnap = repoPre
+				repoOutcome.postSnap, repoOutcome.snapErr = captureDiskSnap(opts.Repo.Root, repoDig.WatchedPaths)
+				if repoPreErr != nil {
+					repoOutcome.snapErr = repoPreErr
+				}
+			}
+		}
+
+		needPostProbe := repoPending && repoOutcome.report.Status == "passed" && !repoDig.SubmoduleDirty && !narrow
+		if !needPostProbe {
+			for _, name := range pending {
+				out := outcomes[name]
+				if out.report.Status == "passed" && !digests[name].SubmoduleDirty {
+					needPostProbe = true
+					break
+				}
+			}
+		}
+		if needPostProbe {
+			postProbe, pErr := gitprobe.Probe(opts.Repo, gitprobe.Options{
+				TargetRef:       opts.EffectiveConfig.TargetRef,
+				ManagedPrefixes: scope.ManagedPrefixes(rc.candCfg),
+				HistoryPaths:    []string{".mdf/config.yaml"},
+				Runner:          opts.GitRunner,
+			})
+			if pErr != nil {
+				postProbeErr = pErr
+			} else {
+				postPart = partitionTree(postProbe.W, rc.candCfg, rc.baseCfg, rc.baseValid)
+			}
+		}
+	} else if len(pending) > 0 {
 		outcomes = executeWaves(ctx, waves, rc.candCfg.Modules, jobs, failFast,
 			func(mCtx context.Context, name string) (execOutcome, bool) {
 				out := runOneModule(mCtx, name)
@@ -1277,6 +1847,80 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		entry   ModuleCacheEntry
 	}
 	decisions := make(map[string]cacheDecision, len(pending))
+	var repoDecision cacheDecision
+
+	if repoPending && repoOutcome != nil {
+		rep.DispatchedCommands += repoOutcome.dispatched
+		mr := repoOutcome.report
+		switch mr.Status {
+		case "failed":
+			anyFailed = true
+			needStoreUpdate = true
+			repoDecision = cacheDecision{
+				write: true,
+				entry: ModuleCacheEntry{
+					Status:         "failed",
+					Selection:      "*",
+					InputDigest:    repoDig.Digest,
+					HasCoverage:    mr.HasCoverage,
+					CoveragePct:    mr.CoveragePct,
+					CoverageFormat: mr.CoverageFormat,
+					UpdatedAt:      nowStr,
+					FailedStep:     mr.FailedStep,
+					FailedTests:    repoOutcome.failedTests,
+					SuiteError:     repoOutcome.suiteError,
+					RecordedTests:  repoOutcome.recordedTests,
+				},
+			}
+		case "passed":
+			denyReason := ""
+			switch {
+			case narrow:
+				denyReason = "narrow_diagnostic"
+			case repoDig.SubmoduleDirty:
+				denyReason = "dirty_submodule_input"
+			case repoOutcome.snapErr != nil || postProbeErr != nil:
+				denyReason = "post_probe_error"
+			case !equalDiskSnap(repoOutcome.preSnap, repoOutcome.postSnap):
+				denyReason = "input_changed_during_run"
+			default:
+				postDig := computeRepoVerifyDigest(rc.candCfg, opts.Probe.B, postPart, rc.candScope.UnownedPaths)
+				if postDig.Digest != repoDig.Digest || postDig.SubmoduleDirty {
+					denyReason = "input_changed_during_run"
+				}
+			}
+			if denyReason != "" {
+				mr.CacheGranted = false
+				mr.CacheDenyReason = denyReason
+				if denyReason != "narrow_diagnostic" && cache.Repo != nil && cache.Repo.Status == "passed" {
+					needStoreUpdate = true
+					repoDecision = cacheDecision{clearOk: true}
+				}
+			} else if rc.slug == "" {
+				mr.CacheGranted = false
+				mr.CacheDenyReason = "no_delivery_slug"
+			} else {
+				mr.CacheGranted = true
+				needStoreUpdate = true
+				repoDecision = cacheDecision{
+					write: true,
+					entry: ModuleCacheEntry{
+						Status:         "passed",
+						Selection:      "*",
+						InputDigest:    repoDig.Digest,
+						HasCoverage:    mr.HasCoverage,
+						CoveragePct:    mr.CoveragePct,
+						CoverageFormat: mr.CoverageFormat,
+						UpdatedAt:      nowStr,
+						RecordedTests:  repoOutcome.recordedTests,
+					},
+				}
+			}
+		}
+		repoCopy := mr
+		repoRep = &repoCopy
+		rep.RepoVerification = repoRep
+	}
 
 	for _, name := range pending {
 		out := outcomes[name]
@@ -1354,28 +1998,54 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	var allUnmet []RequiredTestIssue
-	for _, name := range pending {
-		reqTests := opts.RequiredTests[name]
-		if len(reqTests) == 0 {
-			continue
+	if hasRepoTest && repoPending && repoOutcome != nil {
+		if repoRep.Status == "passed" || len(repoOutcome.recordedTests) > 0 {
+			tmpEntry := ModuleCacheEntry{
+				Status:        repoRep.Status,
+				Selection:     "*",
+				InputDigest:   repoDig.Digest,
+				RecordedTests: repoOutcome.recordedTests,
+			}
+			for _, modName := range targets {
+				reqTests := opts.RequiredTests[modName]
+				if len(reqTests) == 0 {
+					continue
+				}
+				issues := requiredTestsIssues(modName, reqTests, tmpEntry, true, repoDig)
+				if len(issues) > 0 {
+					repoRep.UnmetRequiredTests = append(repoRep.UnmetRequiredTests, issues...)
+					allUnmet = append(allUnmet, issues...)
+					if repoRep.Status == "passed" {
+						repoRep.Status = "failed"
+						repoRep.Reason = "required_tests_unmet"
+					}
+				}
+			}
 		}
-		mr := modReports[name]
-		if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
-			continue
-		}
-		tmpEntry := ModuleCacheEntry{
-			Status:        mr.Status,
-			Selection:     "*",
-			InputDigest:   digests[name].Digest,
-			RecordedTests: outcomes[name].recordedTests,
-		}
-		issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
-		if len(issues) > 0 {
-			mr.UnmetRequiredTests = issues
-			allUnmet = append(allUnmet, issues...)
-			if mr.Status == "passed" {
-				mr.Status = "failed"
-				mr.Reason = "required_tests_unmet"
+	} else {
+		for _, name := range pending {
+			reqTests := opts.RequiredTests[name]
+			if len(reqTests) == 0 {
+				continue
+			}
+			mr := modReports[name]
+			if mr.Status != "passed" && len(outcomes[name].recordedTests) == 0 {
+				continue
+			}
+			tmpEntry := ModuleCacheEntry{
+				Status:        mr.Status,
+				Selection:     "*",
+				InputDigest:   digests[name].Digest,
+				RecordedTests: outcomes[name].recordedTests,
+			}
+			issues := requiredTestsIssues(name, reqTests, tmpEntry, true, digests[name])
+			if len(issues) > 0 {
+				mr.UnmetRequiredTests = issues
+				allUnmet = append(allUnmet, issues...)
+				if mr.Status == "passed" {
+					mr.Status = "failed"
+					mr.Reason = "required_tests_unmet"
+				}
 			}
 		}
 	}
@@ -1383,6 +2053,13 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	for name, coverers := range coveredBy {
 		allOK := true
 		for _, c := range coverers {
+			if c == "repo_verification" {
+				if repoRep == nil || (repoRep.Status != "passed" && repoRep.Status != "cached") {
+					allOK = false
+					break
+				}
+				continue
+			}
 			st := modReports[c].Status
 			if st != "passed" && st != "cached" {
 				allOK = false
@@ -1403,6 +2080,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 	if needStoreUpdate && rc.slug != "" {
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
+			if repoDecision.write {
+				cp := repoDecision.entry
+				c.Repo = &cp
+			} else if repoDecision.clearOk && c.Repo != nil && c.Repo.Status == "passed" {
+				c.Repo = nil
+			}
 			for name, d := range decisions {
 				if d.write {
 					c.Modules[name] = d.entry
@@ -1441,6 +2124,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	if anyFailed {
 		rep.OK = false
 		rep.Reason = "verify_failed"
+		if repoRep != nil && repoRep.Reason == "junit_report_failed" {
+			rep.Reason = "junit_report_failed"
+		}
 		for _, m := range rep.Modules {
 			if m.Reason == "junit_report_failed" {
 				rep.Reason = "junit_report_failed"
@@ -1572,9 +2258,9 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 	waves := buildWaves(targetModules, levels)
 	rep.Waves = waves
 
-	// Check every target module has a non-empty test_cmd.
+	// Check every target module has a non-empty test_cmd (or repo-level fallback).
 	for _, name := range targetModules {
-		if strings.TrimSpace(rc.candCfg.Modules[name].TestCmd) == "" {
+		if strings.TrimSpace(rc.candCfg.Modules[name].TestCmd) == "" && strings.TrimSpace(rc.candCfg.Verification.TestCmd) == "" {
 			rep.OK = false
 			rep.Reason = "no_runnable_verify_commands"
 			rep.Modules = []ModuleReport{{
@@ -1599,6 +2285,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 
 	runRerunModule := func(mCtx context.Context, name string) (ModuleReport, int) {
 		mod := rc.candCfg.Modules[name]
+		effectiveTestCmd := mod.TestCmd
+		if strings.TrimSpace(effectiveTestCmd) == "" {
+			effectiveTestCmd = rc.candCfg.Verification.TestCmd
+		}
 		plan := allPlans[name]
 		mr := ModuleReport{
 			Name:         name,
@@ -1622,7 +2312,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		defer func() { _ = os.RemoveAll(modTmp) }()
 		junitOut := filepath.Join(modTmp, "junit.xml")
 
-		envPrefix, restArgs, simpleGo := parseSimpleGoTest(mod.TestCmd)
+		envPrefix, restArgs, simpleGo := parseSimpleGoTest(effectiveTestCmd)
 		useTargeted := !plan.SuiteError && simpleGo && validTargetTestNames(plan.Targets)
 
 		if useTargeted {
@@ -1649,6 +2339,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				invEnv := append(append([]string(nil), inv.Env...),
 					"MDF_RERUN_TESTS", // unset inherited MDF_RERUN_TESTS
 					"MDF_COVERAGE_OUT",
+					"MDF_REPORT_DIR",
 					"MDF_JUNIT_XML="+invJUnit,
 				)
 				res, runErr := rc.runner.Run(mCtx, CommandSpec{
@@ -1724,11 +2415,12 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		mr.Dispatched = true
 		res, runErr := rc.runner.Run(mCtx, CommandSpec{
 			Dir:      opts.Repo.Root,
-			ShellCmd: mod.TestCmd,
+			ShellCmd: effectiveTestCmd,
 			Env: []string{
 				"MDF_RERUN_TESTS=" + strings.Join(rerunNames, "\n"),
 				"MDF_JUNIT_XML=" + junitOut,
 				"MDF_COVERAGE_OUT",
+				"MDF_REPORT_DIR",
 			},
 		})
 		if runErr != nil && mCtx.Err() != nil {
@@ -1738,7 +2430,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		}
 		sr := StepResult{
 			Name:       "test",
-			Command:    mod.TestCmd,
+			Command:    effectiveTestCmd,
 			ExitCode:   res.ExitCode,
 			DurationMs: res.DurationMs,
 		}

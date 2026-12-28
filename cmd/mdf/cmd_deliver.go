@@ -196,13 +196,14 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 	bg := context.Background()
 
 	var (
-		stepsExecuted       []string
-		lastVerify          *verify.Report
-		checkedLandHead     string
-		freshLandCheckedFor string
-		cachedClient        forge.PRClient
-		cachedClientErr     error
-		clientResolved      bool
+		stepsExecuted        []string
+		lastVerify           *verify.Report
+		freshExternalDigests = make(map[string]string)
+		checkedLandHead      string
+		freshLandCheckedFor  string
+		cachedClient         forge.PRClient
+		cachedClientErr      error
+		clientResolved       bool
 	)
 
 	getPRClient := func() (forge.PRClient, error) {
@@ -220,17 +221,19 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 	evalRoute := func(curEff config.EffectiveConfig, mode route.EvalMode, probeRes gitprobe.ProbeResult, proj scope.Projection, slug string, remoteLanding *pr.LandingState) (route.Plan, error) {
 		loader := fact.NewBlobLoader(repo.Root, probeRes, gitRunner)
 		return route.Evaluate(bg, route.Input{
-			Mode:            mode,
-			Repo:            repo,
-			EffectiveConfig: curEff,
-			Probe:           probeRes,
-			Projection:      proj,
-			DeliverySlug:    slug,
-			Until:           parsed.until,
-			RemoteLanding:   remoteLanding,
-			RequiredTests:   resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
-			GitRunner:       gitRunner,
-			Loader:          loader,
+			Mode:                 mode,
+			Repo:                 repo,
+			EffectiveConfig:      curEff,
+			Probe:                probeRes,
+			Projection:           proj,
+			DeliverySlug:         slug,
+			Until:                parsed.until,
+			RemoteLanding:        remoteLanding,
+			RequiredTests:        resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
+			RequireFreshExternal: !parsed.once,
+			FreshExternalDigests: freshExternalDigests,
+			GitRunner:            gitRunner,
+			Loader:               loader,
 		})
 	}
 
@@ -492,13 +495,15 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			fullVerify := plan.Flow == "release" && plan.Release != nil && plan.Release.PublishedCommit == ""
 			reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, nil)
 			vRep, vErr := verify.Run(bg, verify.Options{
-				Repo:            repo,
-				EffectiveConfig: activeEff,
-				Probe:           probeRes,
-				Candidate:       cand,
-				Full:            fullVerify,
-				RequiredTests:   reqTests,
-				GitRunner:       gitRunner,
+				Repo:                 repo,
+				EffectiveConfig:      activeEff,
+				Probe:                probeRes,
+				Candidate:            cand,
+				Full:                 fullVerify,
+				RequiredTests:        reqTests,
+				RequireFreshExternal: !parsed.once,
+				FreshExternalDigests: freshExternalDigests,
+				GitRunner:            gitRunner,
 			})
 			lastVerify = &vRep
 			if vErr != nil {
@@ -517,6 +522,14 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 					return stallErr
 				}
 				return enrichVerifyFailureError(vRep, vErr)
+			}
+			for _, m := range vRep.Modules {
+				if m.Dispatched && m.Status == "passed" && m.InputDigest != "" {
+					freshExternalDigests[m.Name] = m.InputDigest
+				}
+			}
+			if vRep.RepoVerification != nil && vRep.RepoVerification.Dispatched && vRep.RepoVerification.Status == "passed" && vRep.RepoVerification.InputDigest != "" {
+				freshExternalDigests["*"] = vRep.RepoVerification.InputDigest
 			}
 			_ = route.ResetStall(repo.CommonDir, slug)
 			freshLandCheckedFor = ""
@@ -853,6 +866,14 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 func summarizeVerifyFailure(rep verify.Report, err error) (int, string, string) {
 	var parts []string
 	count := 0
+	if rep.RepoVerification != nil && rep.RepoVerification.Status == "failed" {
+		if rep.RepoVerification.FailedTestCount > 0 {
+			count += rep.RepoVerification.FailedTestCount
+		} else {
+			count++
+		}
+		parts = append(parts, rep.RepoVerification.Name+":"+rep.RepoVerification.FailedStep)
+	}
 	for _, m := range rep.Modules {
 		if m.Status == "failed" {
 			if m.FailedTestCount > 0 {
@@ -883,6 +904,9 @@ func summarizeCheckFailure(findings []check.Finding) string {
 
 func verifyCacheDeniedError(rep verify.Report) error {
 	var parts []string
+	if rep.RepoVerification != nil && rep.RepoVerification.CacheDenyReason != "" {
+		parts = append(parts, fmt.Sprintf("%s (%s)", rep.RepoVerification.Name, rep.RepoVerification.CacheDenyReason))
+	}
 	for _, m := range rep.Modules {
 		if m.CacheDenyReason != "" {
 			parts = append(parts, fmt.Sprintf("%s (%s)", m.Name, m.CacheDenyReason))
@@ -907,6 +931,11 @@ func enrichVerifyFailureError(rep verify.Report, err error) error {
 	}
 
 	var failedMods []verify.ModuleReport
+	if rep.RepoVerification != nil && rep.RepoVerification.Status == "failed" &&
+		rep.RepoVerification.Reason != "no_runnable_verify_commands" &&
+		rep.RepoVerification.Reason != "worktree_diverged_from_head" {
+		failedMods = append(failedMods, *rep.RepoVerification)
+	}
 	for _, m := range rep.Modules {
 		if m.Status != "failed" {
 			continue

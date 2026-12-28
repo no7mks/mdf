@@ -49,24 +49,37 @@ type ImplementOptions struct {
 	Runner     gitprobe.GitRunner
 }
 
-// ModuleTarget exposes an impacted module's verification/lint commands for host-driven TDD.
+// VerificationTarget exposes repository-level verification override commands.
+type VerificationTarget struct {
+	LintCmd       string  `json:"lint_cmd,omitempty"`
+	BuildCmd      string  `json:"build_cmd,omitempty"`
+	TestCmd       string  `json:"test_cmd,omitempty"`
+	CoverageCmd   string  `json:"coverage_cmd,omitempty"`
+	CoverageMin   float64 `json:"coverage_min,omitempty"`
+	ExternalState bool    `json:"external_state,omitempty"`
+}
+
+// ModuleTarget exposes an impacted module's verification/lint/build commands for host-driven TDD.
 type ModuleTarget struct {
-	Name     string `json:"name"`
-	Path     string `json:"path"`
-	TestCmd  string `json:"test_cmd,omitempty"`
-	LintCmd  string `json:"lint_cmd,omitempty"`
-	Parallel bool   `json:"parallel,omitempty"`
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	TestCmd       string `json:"test_cmd,omitempty"`
+	LintCmd       string `json:"lint_cmd,omitempty"`
+	BuildCmd      string `json:"build_cmd,omitempty"`
+	Parallel      bool   `json:"parallel,omitempty"`
+	ExternalState bool   `json:"external_state,omitempty"`
 }
 
 // ImplementResult summarizes repository context and impacted module commands for host implementation.
 type ImplementResult struct {
-	Branch          string             `json:"branch"`
-	BranchKind      scope.BranchKind   `json:"branch_kind"`
-	TargetRef       string             `json:"target_ref"`
-	BaseState       gitprobe.BaseState `json:"base_state"`
-	ImpactedModules []ModuleTarget     `json:"impacted_modules,omitempty"`
-	ChangedPaths    []string           `json:"changed_paths,omitempty"`
-	NarrowPaths     []string           `json:"narrow_paths,omitempty"`
+	Branch          string              `json:"branch"`
+	BranchKind      scope.BranchKind    `json:"branch_kind"`
+	TargetRef       string              `json:"target_ref"`
+	BaseState       gitprobe.BaseState  `json:"base_state"`
+	Verification    *VerificationTarget `json:"verification,omitempty"`
+	ImpactedModules []ModuleTarget      `json:"impacted_modules,omitempty"`
+	ChangedPaths    []string            `json:"changed_paths,omitempty"`
+	NarrowPaths     []string            `json:"narrow_paths,omitempty"`
 }
 
 // ClarifyOptions configures passive read-only `mdf clarify [--against <ref>] [--model <hint>] <topic...>`.
@@ -291,18 +304,44 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 	}
 	sort.Strings(sortedMods)
 
+	rv := pc.eff.Repo.Verification
+	var verTarget *VerificationTarget
+	if !rv.IsEmpty() {
+		verTarget = &VerificationTarget{
+			LintCmd:       rv.LintCmd,
+			BuildCmd:      rv.BuildCmd,
+			TestCmd:       rv.TestCmd,
+			CoverageCmd:   rv.CoverageCmd,
+			CoverageMin:   rv.CoverageMin,
+			ExternalState: rv.ExternalState,
+		}
+	}
 	impacted := make([]ModuleTarget, 0, len(sortedMods))
 	for _, name := range sortedMods {
 		mod, ok := pc.eff.Repo.Modules[name]
 		if !ok {
 			continue
 		}
+		testCmd := mod.TestCmd
+		if strings.TrimSpace(rv.TestCmd) != "" {
+			testCmd = ""
+		}
+		lintCmd := mod.LintCmd
+		if strings.TrimSpace(rv.LintCmd) != "" {
+			lintCmd = ""
+		}
+		buildCmd := mod.BuildCmd
+		if strings.TrimSpace(rv.BuildCmd) != "" {
+			buildCmd = ""
+		}
 		impacted = append(impacted, ModuleTarget{
-			Name:     name,
-			Path:     mod.Path,
-			TestCmd:  mod.TestCmd,
-			LintCmd:  mod.LintCmd,
-			Parallel: mod.Parallel,
+			Name:          name,
+			Path:          mod.Path,
+			TestCmd:       testCmd,
+			LintCmd:       lintCmd,
+			BuildCmd:      buildCmd,
+			Parallel:      mod.Parallel,
+			ExternalState: mod.ExternalState,
 		})
 	}
 
@@ -320,6 +359,7 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 		BranchKind:      pc.proj.BranchKind,
 		TargetRef:       pc.eff.TargetRef,
 		BaseState:       pc.probe.BaseState,
+		Verification:    verTarget,
 		ImpactedModules: impacted,
 		ChangedPaths:    changed,
 		NarrowPaths:     pc.eff.Overrides.NarrowPaths,
