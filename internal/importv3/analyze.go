@@ -1571,13 +1571,26 @@ func classifyProposals(trunkFiles, developFiles, planningFiles map[string][]byte
 			}
 			if members, ok := milestoneMembers[ref]; ok {
 				var nonSelf []string
+				skippedTerminal := 0
 				for _, mid := range members {
-					if mid != item.SourceID {
-						nonSelf = append(nonSelf, mid)
+					if mid == item.SourceID {
+						continue
 					}
+					info := proposalByID[mid]
+					// Per v3 object-contract.md, rejected/replaced members do not block a milestone group;
+					// direct depends_on references still report them as unresolved.
+					if !info.satisfied && !info.active && !info.planningOnly && (info.status == "rejected" || info.status == "replaced") {
+						skippedTerminal++
+						continue
+					}
+					nonSelf = append(nonSelf, mid)
 				}
 				if len(nonSelf) == 0 {
-					addPlan(DependencyPlan{RawRef: ref, ViaGroup: ref, Status: "unresolved", Reason: "empty_group"})
+					if skippedTerminal > 0 {
+						addPlan(DependencyPlan{RawRef: ref, ViaGroup: ref, Status: "satisfied", Reason: "no deliverable members (only rejected/replaced)"})
+					} else {
+						addPlan(DependencyPlan{RawRef: ref, ViaGroup: ref, Status: "unresolved", Reason: "empty_group"})
+					}
 					continue
 				}
 				for _, mid := range nonSelf {

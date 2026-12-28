@@ -144,31 +144,24 @@ func BuildTree(items []forge.WorkItem, activeDeliveries map[string]string, cache
 	return res
 }
 
-var provenanceUnverifiedRe = regexp.MustCompile(`(?m)^<!-- mdf-v3-import: [^\r\n]*\bunverified_deps=([^\s>]+)[^\r\n]*-->$`)
+var provenanceMarkerRe = regexp.MustCompile(`<!-- mdf-v3-import: repo_id=([^\s>]+) source_kind=([^\s>]+) source_id=([^\s>]+) source_path=([^\s>]+)(?: unverified_deps=([^\s>]+))? -->`)
 
-// DependencyEvaluation captures the shared dependency readiness verdict used by tree, start, and fix.
-type DependencyEvaluation struct {
-	State        forge.DependencyState
-	OpenBlockers []forge.BlockerRef
-	Unverified   []string
+// ImportProvenance captures the validated identity keys and optional unverified dependency tokens
+// from an imported work item's `<!-- mdf-v3-import: ... -->` provenance marker.
+type ImportProvenance struct {
+	RepoID         string
+	SourceKind     string
+	SourceID       string
+	SourcePath     string
+	UnverifiedDeps []string
+	Start          int
+	End            int
 }
 
-// ParseProvenanceUnverifiedDeps extracts unverified dependency tokens strictly from the
-// line-anchored `<!-- mdf-v3-import: ... unverified_deps=... -->` provenance marker.
-// Ordinary user body prose is never parsed as a dependency gate.
-func ParseProvenanceUnverifiedDeps(body string) []string {
-	if !strings.Contains(body, "unverified_deps=") {
-		return nil
-	}
-	norm := strings.ReplaceAll(body, "\r\n", "\n")
-	matches := provenanceUnverifiedRe.FindAllStringSubmatch(norm, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	raw := matches[len(matches)-1][1]
-	seen := make(map[string]bool)
+func dedupePreservingOrder(tokens []string) []string {
+	seen := make(map[string]bool, len(tokens))
 	var out []string
-	for _, tok := range strings.Split(raw, ",") {
+	for _, tok := range tokens {
 		tok = strings.TrimSpace(tok)
 		if tok == "" || seen[tok] {
 			continue
@@ -179,16 +172,86 @@ func ParseProvenanceUnverifiedDeps(body string) []string {
 	return out
 }
 
+// ParseImportProvenance locates the last complete provenance marker containing all four identity
+// keys (repo_id, source_kind, source_id, source_path). Trailing spaces or user prose outside the
+// comment are permitted; incomplete comment fragments lacking identity keys are ignored.
+func ParseImportProvenance(body string) (ImportProvenance, bool) {
+	if !strings.Contains(body, "<!-- mdf-v3-import:") {
+		return ImportProvenance{}, false
+	}
+	idxs := provenanceMarkerRe.FindAllStringSubmatchIndex(body, -1)
+	if len(idxs) == 0 {
+		return ImportProvenance{}, false
+	}
+	m := idxs[len(idxs)-1]
+	p := ImportProvenance{
+		RepoID:     body[m[2]:m[3]],
+		SourceKind: body[m[4]:m[5]],
+		SourceID:   body[m[6]:m[7]],
+		SourcePath: body[m[8]:m[9]],
+		Start:      m[0],
+		End:        m[1],
+	}
+	if m[10] >= 0 && m[11] > m[10] {
+		p.UnverifiedDeps = dedupePreservingOrder(strings.Split(body[m[10]:m[11]], ","))
+	}
+	return p, true
+}
+
+// FormatImportProvenance formats the canonical single-comment provenance marker.
+func FormatImportProvenance(repoID, kind, id, srcPath string, unverified []string) string {
+	clean := dedupePreservingOrder(unverified)
+	sort.Strings(clean)
+	if len(clean) == 0 {
+		return fmt.Sprintf("<!-- mdf-v3-import: repo_id=%s source_kind=%s source_id=%s source_path=%s -->", repoID, kind, id, srcPath)
+	}
+	return fmt.Sprintf("<!-- mdf-v3-import: repo_id=%s source_kind=%s source_id=%s source_path=%s unverified_deps=%s -->",
+		repoID, kind, id, srcPath, strings.Join(clean, ","))
+}
+
+// ReplaceProvenanceUnverifiedDeps updates only the managed provenance comment span in body,
+// leaving every byte outside the comment completely unchanged.
+func ReplaceProvenanceUnverifiedDeps(body string, unverified []string) (string, bool) {
+	p, ok := ParseImportProvenance(body)
+	if !ok {
+		return body, false
+	}
+	replacement := FormatImportProvenance(p.RepoID, p.SourceKind, p.SourceID, p.SourcePath, unverified)
+	if body[p.Start:p.End] == replacement {
+		return body, false
+	}
+	return body[:p.Start] + replacement + body[p.End:], true
+}
+
+// DependencyEvaluation captures the shared dependency readiness verdict used by tree, start, and fix.
+type DependencyEvaluation struct {
+	State        forge.DependencyState
+	OpenBlockers []forge.BlockerRef
+	Unverified   []string
+}
+
+// ParseProvenanceUnverifiedDeps extracts unverified dependency tokens strictly from a complete
+// `<!-- mdf-v3-import: ... -->` provenance marker. Ordinary user body prose and incomplete
+// comment examples without all four identity keys are never parsed as a dependency gate.
+func ParseProvenanceUnverifiedDeps(body string) []string {
+	p, ok := ParseImportProvenance(body)
+	if !ok {
+		return nil
+	}
+	return p.UnverifiedDeps
+}
+
 // EvaluateDependencies computes the single canonical dependency state for a work item.
-// Native BlockedBy relations are the sole truth for synced targets; unverified entries in
-// the import provenance marker block readiness only while the referenced target is absent
-// from native BlockedBy.
+// Same-repository native BlockedBy relations are the sole truth for synced targets; cross-repo
+// open blockers still block readiness but never satisfy or suppress local unverified tokens.
 func EvaluateDependencies(item forge.WorkItem) DependencyEvaluation {
-	nativeByID := make(map[string]bool, len(item.BlockedBy))
+	sameRepoByID := make(map[string]bool, len(item.BlockedBy))
 	var openBlockers []forge.BlockerRef
 	for _, b := range item.BlockedBy {
-		if id := strings.TrimSpace(b.ID); id != "" {
-			nativeByID[id] = true
+		if b.Repo == "" {
+			if id := strings.TrimSpace(b.ID); id != "" {
+				sameRepoByID[id] = true
+			}
 		}
 		if b.State != "closed" {
 			openBlockers = append(openBlockers, b)
@@ -199,7 +262,7 @@ func EvaluateDependencies(item forge.WorkItem) DependencyEvaluation {
 	for _, tok := range ParseProvenanceUnverifiedDeps(item.Body) {
 		target, _, _ := strings.Cut(tok, ":")
 		target = strings.TrimSpace(target)
-		if target != "" && nativeByID[target] {
+		if target != "" && sameRepoByID[target] {
 			continue
 		}
 		unverified = append(unverified, tok)

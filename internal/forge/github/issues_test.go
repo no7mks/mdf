@@ -874,6 +874,111 @@ func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		t.Fatalf("expected graceful degrade on unsupported addBlockedBy, got (%+v, %v)", deg, err)
 	}
 
+	// Real `gh api graphql` exits non-zero (exit 1) with HTTP 200 GraphQL errors on stdout.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"unsupported_exit1", `{"errors":[{"type":"UNPROCESSABLE","message":"Field 'addBlockedBy' doesn't exist on type 'Mutation'"}]}`},
+		{"forbidden_exit1", `{"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by integration"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cExit1 := &Client{
+				Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+				Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+					if strings.Contains(call.Query, "addBlockedBy(") {
+						return forge.ExecResult{ExitCode: 1, Stdout: []byte(tc.body), Stderr: []byte("gh: graphql error")}, nil
+					}
+					num := int(call.Variables["number"].(float64))
+					return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+						"data": map[string]any{"repository": map[string]any{
+							"planningStatuses": defaultPlanningStatuses(),
+							"issueTypes":       defaultIssueTypes(),
+							"issue": map[string]any{
+								"id": fmt.Sprintf("I_%d", num), "number": num, "title": "[FINAL] item", "state": "OPEN",
+								"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+								"blockedBy": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+								"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							},
+						}},
+					})}, nil
+				}},
+			}
+			got, err := cExit1.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
+			if err != nil || !got.Degraded || got.DependencyWrites != 0 {
+				t.Fatalf("%s must degrade per item without ErrForgeUnavailable: item=%+v err=%v", tc.name, got, err)
+			}
+		})
+	}
+
+	// Cross-repo blocker (detected via URL fallback even when repository field omitted) must NOT satisfy local #1.
+	addOtherCalls := 0
+	cCross := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				addOtherCalls++
+				return forge.ExecResult{Stdout: []byte(`{"data":{"addBlockedBy":{"issue":{"id":"I_2"}}}}`)}, nil
+			}
+			num := int(call.Variables["number"].(float64))
+			nodes := []map[string]any{}
+			if num == 2 {
+				nodes = []map[string]any{{"number": 1, "title": "other", "state": "CLOSED", "url": "https://github.com/other/repo/issues/1"}}
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": fmt.Sprintf("I_%d", num), "number": num, "title": "[FINAL] item", "state": "OPEN",
+						"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy": map[string]any{"totalCount": len(nodes), "pageInfo": map[string]any{"hasNextPage": false}, "nodes": nodes},
+						"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	crossOut, err := cCross.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
+	if err != nil || addOtherCalls != 1 || !crossOut.Degraded || crossOut.BlockedBy[0].Repo != "other/repo" || crossOut.BlockedBy[0].ID != "other/repo#1" {
+		t.Fatalf("cross-repo closed #1 must not satisfy local #1: calls=%d item=%+v err=%v", addOtherCalls, crossOut, err)
+	}
+
+	// CreateWorkItem tolerates post-create single-item blockedBy truncation and returns the created item as incomplete.
+	cCreateTrunc := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "createIssue(") {
+				return forge.ExecResult{Stdout: []byte(`{"data":{"createIssue":{"issue":{"id":"I_9","number":9}}}}`)}, nil
+			}
+			if strings.Contains(call.Query, "issue(number:") {
+				return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+					"data": map[string]any{"repository": map[string]any{
+						"planningStatuses": defaultPlanningStatuses(),
+						"issueTypes":       defaultIssueTypes(),
+						"issue": map[string]any{
+							"id": "I_9", "number": 9, "title": "[FINAL] created", "state": "OPEN",
+							"status":    map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+							"blockedBy": map[string]any{"totalCount": 2, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+							"subIssues": map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						},
+					}},
+				})}, nil
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"id": "R_1", "viewerCanCreateIssues": true,
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+				}},
+			})}, nil
+		}},
+	}
+	createdTrunc, err := cCreateTrunc.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "[FINAL] created", Kind: forge.KindPRP, Status: forge.StatusBacklog})
+	if err != nil || createdTrunc.ID != "#9" || createdTrunc.SyncState != forge.SyncPaginationIncomplete || !createdTrunc.Degraded {
+		t.Fatalf("CreateWorkItem with truncated readback must return created item: item=%+v err=%v", createdTrunc, err)
+	}
+
 	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.
 	cIso := &Client{
 		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},

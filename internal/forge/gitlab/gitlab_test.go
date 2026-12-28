@@ -831,13 +831,59 @@ func TestGitLabAddBlockedByAndSingleItemIsolation(t *testing.T) {
 	}
 
 	got, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1", "#3", "#3"}})
-	if err != nil || got.Degraded || postCalls != 1 || len(got.BlockedBy) != 2 {
+	if err != nil || got.Degraded || postCalls != 1 || got.DependencyWrites != 1 || len(got.BlockedBy) != 2 {
 		t.Fatalf("AddBlockedBy happy path failed: postCalls=%d item=%+v err=%v", postCalls, got, err)
 	}
-	// 409 is idempotent, while silent relates_to downgrade for #5 is caught by readback!
+	// 409 is idempotent (DependencyWrites==0), while silent relates_to downgrade for #5 records DependencyWrites==1 and is caught by readback!
 	deg, err := c.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#4", "#5"}})
-	if err != nil || !deg.Degraded || !strings.Contains(strings.Join(deg.Warnings, "\n"), "#5") {
-		t.Fatalf("expected relates_to downgrade caught by readback: item=%+v err=%v", deg, err)
+	if err != nil || !deg.Degraded || deg.DependencyWrites != 1 || !strings.Contains(strings.Join(deg.Warnings, "\n"), "#5") {
+		t.Fatalf("expected relates_to downgrade caught by readback with DependencyWrites=1: item=%+v err=%v", deg, err)
+	}
+
+	// Cross-project closed #1 (project_id=77) must NOT mask local project 99 #1.
+	crossPost := 0
+	cCross := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			method := argValue(call.args, "--method")
+			switch {
+			case method == "GET" && ep == "projects/acme%2Fapp/issues/2":
+				return httpResp(200, nil, `{"id":20,"project_id":99,"iid":2,"title":"[FINAL] two","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/2/links"):
+				return httpResp(200, nil, `[{"iid":1,"project_id":77,"title":"other","state":"closed","web_url":"https://gitlab.com/other/proj/-/issues/1","link_type":"is_blocked_by"}]`), nil
+			case method == "POST" && ep == "projects/acme%2Fapp/issues/2/links":
+				crossPost++
+				return httpResp(201, nil, `{}`), nil
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+	crossRes, err := cCross.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{AddBlockedBy: []string{"#1"}})
+	if err != nil || crossPost != 1 || crossRes.DependencyWrites != 1 || !crossRes.Degraded || crossRes.BlockedBy[0].Repo != "other/proj" {
+		t.Fatalf("cross-project closed #1 must not satisfy local #1: post=%d item=%+v err=%v", crossPost, crossRes, err)
+	}
+
+	// CreateWorkItem tolerates post-create /links truncation and preserves created item as incomplete.
+	cCreateTrunc := &gitlab.Client{
+		Repo: forge.RepoRef{Host: "gitlab.com", Owner: "acme", Name: "app"},
+		Runner: &fakeRunner{fn: func(_ context.Context, call fakeCall) (forge.ExecResult, error) {
+			ep := lastArg(call.args)
+			method := argValue(call.args, "--method")
+			switch {
+			case method == "POST" && ep == "projects/acme%2Fapp/issues":
+				return httpResp(201, nil, `{"id":101,"project_id":99,"iid":1,"title":"[FINAL] one","state":"opened"}`), nil
+			case method == "GET" && ep == "projects/acme%2Fapp/issues/1":
+				return httpResp(200, nil, `{"id":101,"project_id":99,"iid":1,"title":"[FINAL] one","state":"opened","labels":["type::prp","status::backlog"]}`), nil
+			case method == "GET" && strings.HasPrefix(ep, "projects/acme%2Fapp/issues/1/links"):
+				return httpResp(200, map[string]string{"X-Total": "10"}, `[{"iid":9,"state":"opened","link_type":"is_blocked_by"}]`), nil
+			}
+			return httpErrResp(1, 404, `{"message":"404 Not Found"}`, ""), nil
+		}},
+	}
+	crItem, err := cCreateTrunc.CreateWorkItem(ctx, forge.CreateWorkItemInput{Title: "[FINAL] one", Kind: forge.KindPRP, Status: forge.StatusBacklog})
+	if err != nil || crItem.ID != "#1" || crItem.SyncState != forge.SyncPaginationIncomplete || !crItem.Degraded {
+		t.Fatalf("CreateWorkItem with truncated /links must return created item: item=%+v err=%v", crItem, err)
 	}
 
 	// 2) ListWorkItems isolates single-item /links truncation without poisoning healthy sibling #1.

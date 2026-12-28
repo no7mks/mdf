@@ -62,8 +62,10 @@ type WorkItemCapabilities struct {
 }
 
 // BlockerRef identifies a blocking issue or child sub-issue.
+// Repo is empty for same-repository blockers and populated for cross-repository/cross-project blockers.
 type BlockerRef struct {
 	ID     string         `json:"id"`
+	Repo   string         `json:"repo,omitempty"`
 	Number int            `json:"number,omitempty"`
 	Title  string         `json:"title,omitempty"`
 	State  string         `json:"state,omitempty"` // "open" | "closed"
@@ -73,26 +75,27 @@ type BlockerRef struct {
 
 // WorkItem is the normalized platform-neutral representation of a work item.
 type WorkItem struct {
-	ID              string               `json:"id"`
-	NodeID          string               `json:"node_id,omitempty"`
-	Number          int                  `json:"number,omitempty"`
-	Title           string               `json:"title"`
-	Body            string               `json:"body,omitempty"`
-	State           string               `json:"state"` // "open" | "closed"
-	StateReason     string               `json:"state_reason,omitempty"`
-	Kind            WorkItemKind         `json:"kind,omitempty"`
-	IssueType       string               `json:"issue_type,omitempty"`
-	Status          WorkItemStatus       `json:"status,omitempty"`
-	RawStatus       string               `json:"raw_status,omitempty"`
-	URL             string               `json:"url,omitempty"`
-	UpdatedAt       time.Time            `json:"updated_at,omitempty"`
-	BlockedBy       []BlockerRef         `json:"blocked_by,omitempty"`
-	SubIssues       []BlockerRef         `json:"sub_issues,omitempty"`
-	DependencyState DependencyState      `json:"dependency_state"`
-	SyncState       SyncState            `json:"sync_state"`
-	Degraded        bool                 `json:"degraded,omitempty"`
-	Warnings        []string             `json:"warnings,omitempty"`
-	Capabilities    WorkItemCapabilities `json:"capabilities,omitempty"`
+	ID               string               `json:"id"`
+	NodeID           string               `json:"node_id,omitempty"`
+	Number           int                  `json:"number,omitempty"`
+	Title            string               `json:"title"`
+	Body             string               `json:"body,omitempty"`
+	State            string               `json:"state"` // "open" | "closed"
+	StateReason      string               `json:"state_reason,omitempty"`
+	Kind             WorkItemKind         `json:"kind,omitempty"`
+	IssueType        string               `json:"issue_type,omitempty"`
+	Status           WorkItemStatus       `json:"status,omitempty"`
+	RawStatus        string               `json:"raw_status,omitempty"`
+	URL              string               `json:"url,omitempty"`
+	UpdatedAt        time.Time            `json:"updated_at,omitempty"`
+	BlockedBy        []BlockerRef         `json:"blocked_by,omitempty"`
+	SubIssues        []BlockerRef         `json:"sub_issues,omitempty"`
+	DependencyState  DependencyState      `json:"dependency_state"`
+	SyncState        SyncState            `json:"sync_state"`
+	Degraded         bool                 `json:"degraded,omitempty"`
+	Warnings         []string             `json:"warnings,omitempty"`
+	Capabilities     WorkItemCapabilities `json:"capabilities,omitempty"`
+	DependencyWrites int                  `json:"-"` // Number of blocker-write requests accepted remotely in this call (separate from readback confirmation).
 }
 
 // CreateWorkItemInput carries the fields to create a new remote work item.
@@ -223,14 +226,17 @@ func VerifyWorkItemReadback(
 	return item
 }
 
-// VerifyBlockersReadback checks whether every requested blocker ID is present in item.BlockedBy
-// after readback, returning the possibly-degraded item and any unconfirmed blocker IDs.
+// VerifyBlockersReadback checks whether every requested same-repository blocker ID is present
+// in item.BlockedBy after readback, returning the possibly-degraded item and any unconfirmed blocker IDs.
 func VerifyBlockersReadback(item WorkItem, wantBlockers []string) (WorkItem, []string) {
 	if len(wantBlockers) == 0 {
 		return item, nil
 	}
 	have := make(map[string]bool, len(item.BlockedBy))
 	for _, b := range item.BlockedBy {
+		if b.Repo != "" {
+			continue
+		}
 		if id := strings.TrimSpace(b.ID); id != "" {
 			have[id] = true
 		}

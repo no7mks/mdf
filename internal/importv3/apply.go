@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -68,16 +67,17 @@ type ImportedItemRef struct {
 
 // WorkItemSummary reports counts and per-item outcomes of v3 work item convergence.
 type WorkItemSummary struct {
-	Planned           int               `json:"planned"`
-	Created           int               `json:"created"`
-	Reused            int               `json:"reused"`
-	Updated           int               `json:"updated"`
-	DependenciesAdded int               `json:"dependencies_added,omitempty"`
-	LocalJotsCreated  int               `json:"local_jots_created,omitempty"`
-	LocalJotsReused   int               `json:"local_jots_reused,omitempty"`
-	SkippedClosed     int               `json:"skipped_closed,omitempty"`
-	SkippedSupport    int               `json:"skipped_support,omitempty"`
-	Items             []ImportedItemRef `json:"items,omitempty"`
+	Planned             int               `json:"planned"`
+	Created             int               `json:"created"`
+	Reused              int               `json:"reused"`
+	Updated             int               `json:"updated"`
+	DependenciesAdded   int               `json:"dependencies_added,omitempty"`
+	DependenciesWritten int               `json:"dependencies_written,omitempty"`
+	LocalJotsCreated    int               `json:"local_jots_created,omitempty"`
+	LocalJotsReused     int               `json:"local_jots_reused,omitempty"`
+	SkippedClosed       int               `json:"skipped_closed,omitempty"`
+	SkippedSupport      int               `json:"skipped_support,omitempty"`
+	Items               []ImportedItemRef `json:"items,omitempty"`
 }
 
 // Result is the structured JSON payload emitted by `mdf init --from-v3`.
@@ -387,7 +387,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 
-	hasExternalWrites := wiSummary.LocalJotsCreated > 0 || wiSummary.Created > 0 || wiSummary.Updated > 0 || wiSummary.DependenciesAdded > 0
+	hasExternalWrites := wiSummary.LocalJotsCreated > 0 || wiSummary.Created > 0 || wiSummary.Updated > 0 || wiSummary.DependenciesAdded > 0 || wiSummary.DependenciesWritten > 0
 	rollbackWithStatus := func(rollback func(), cause error) (Result, error) {
 		rollback()
 		res.LocalRolledBack = true
@@ -399,8 +399,8 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 			code = errcode.ErrInternal
 		}
 		note := fmt.Sprintf(
-			"local repository file writes rolled back, but Step 3 persisted work items remain (created=%d updated=%d dependencies_added=%d local_jots_created=%d; no cross-system transaction, rerun with same args to reuse)",
-			wiSummary.Created, wiSummary.Updated, wiSummary.DependenciesAdded, wiSummary.LocalJotsCreated,
+			"local repository file writes rolled back, but Step 3 persisted work items remain (created=%d updated=%d dependencies_written=%d dependencies_added=%d local_jots_created=%d; no cross-system transaction, rerun with same args to reuse)",
+			wiSummary.Created, wiSummary.Updated, wiSummary.DependenciesWritten, wiSummary.DependenciesAdded, wiSummary.LocalJotsCreated,
 		)
 		return res, errcode.Wrap(code, note, cause)
 	}
@@ -847,33 +847,21 @@ func verifyPostWriteOnDisk(repo gitprobe.RepoInfo, trunk string, gitRunner gitpr
 
 // --- Step 3: Two-phase (repo_id, source_id) work item convergence ---
 
-var provenanceRe = regexp.MustCompile(`(?m)^<!-- mdf-v3-import: repo_id=([^\s]+) source_kind=([^\s]+) source_id=([^\s]+) source_path=([^\s]+)(?: unverified_deps=([^\s>]+))? -->$`)
-
 func sanitizeProvToken(raw string) string {
 	r := strings.NewReplacer(" ", "_", "\t", "_", "\r", "_", "\n", "_", ",", "_", ">", "_")
 	return r.Replace(strings.TrimSpace(raw))
 }
 
-func formatProvenanceWithDeps(repoID, kind, id, srcPath string, unverified []string) string {
-	clean := dedupeSortedStrings(unverified)
-	if len(clean) == 0 {
-		return fmt.Sprintf("<!-- mdf-v3-import: repo_id=%s source_kind=%s source_id=%s source_path=%s -->", repoID, kind, id, srcPath)
-	}
-	return fmt.Sprintf("<!-- mdf-v3-import: repo_id=%s source_kind=%s source_id=%s source_path=%s unverified_deps=%s -->",
-		repoID, kind, id, srcPath, strings.Join(clean, ","))
-}
-
 func formatProvenance(repoID, kind, id, srcPath string) string {
-	return formatProvenanceWithDeps(repoID, kind, id, srcPath, nil)
+	return workitem.FormatImportProvenance(repoID, kind, id, srcPath, nil)
 }
 
 func parseProvenance(body string) (repoID, kind, id, srcPath string, ok bool) {
-	norm := strings.ReplaceAll(body, "\r\n", "\n")
-	m := provenanceRe.FindStringSubmatch(norm)
-	if len(m) < 5 {
+	p, ok := workitem.ParseImportProvenance(body)
+	if !ok {
 		return "", "", "", "", false
 	}
-	return m[1], m[2], m[3], m[4], true
+	return p.RepoID, p.SourceKind, p.SourceID, p.SourcePath, true
 }
 
 func renderItemBody(
@@ -995,18 +983,91 @@ func renderItemBody(
 	}
 	cleanUnverified := dedupeSortedStrings(unverified)
 	b.WriteByte('\n')
-	b.WriteString(formatProvenanceWithDeps(repoID, item.SourceKind, item.SourceID, item.SourcePath, cleanUnverified))
+	b.WriteString(workitem.FormatImportProvenance(repoID, item.SourceKind, item.SourceID, item.SourcePath, cleanUnverified))
 	return strings.TrimSpace(b.String()), cleanUnverified
 }
 
 func blockedByIDSet(item forge.WorkItem) map[string]bool {
 	set := make(map[string]bool, len(item.BlockedBy))
 	for _, b := range item.BlockedBy {
+		if b.Repo != "" {
+			continue
+		}
 		if id := strings.TrimSpace(b.ID); id != "" {
 			set[id] = true
 		}
 	}
 	return set
+}
+
+func sameStringSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sa := dedupeSortedStrings(append([]string(nil), a...))
+	sb := dedupeSortedStrings(append([]string(nil), b...))
+	if len(sa) != len(sb) {
+		return false
+	}
+	for i := range sa {
+		if sa[i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func reconcileUnverifiedDeps(
+	existing []string,
+	confirmed map[string]bool,
+	unconfirmed map[string]bool,
+	resolvedIDs map[string]string,
+	remoteByID map[string]forge.WorkItem,
+	an *v3Analysis,
+	srcDeps []DependencyPlan,
+) []string {
+	if len(existing) == 0 {
+		return nil
+	}
+	satisfiedSources := make(map[string]bool, len(srcDeps))
+	for _, dp := range srcDeps {
+		if dp.Status == "satisfied" && dp.TargetSourceID != "" {
+			satisfiedSources[dp.TargetSourceID] = true
+		}
+	}
+	var out []string
+	for _, tok := range existing {
+		target, reason, _ := strings.Cut(tok, ":")
+		target = strings.TrimSpace(target)
+		if target == "" {
+			continue
+		}
+		// Directly matched same-repo remote ID token (e.g. #1:pending, #1:unsupported, #1:unconfirmed).
+		if confirmed[target] {
+			continue
+		}
+		if rm, ok := remoteByID[target]; ok && strings.EqualFold(rm.State, "closed") {
+			continue
+		}
+		// Source ID token (e.g. prp-0003:not_found, prp-0003:planning_only).
+		if an.TrunkLandedIDs[target] || satisfiedSources[target] {
+			continue
+		}
+		if rid := resolvedIDs[target]; rid != "" {
+			if confirmed[rid] {
+				continue
+			}
+			if rm, ok := remoteByID[rid]; ok && strings.EqualFold(rm.State, "closed") {
+				continue
+			}
+			if unconfirmed[rid] && (reason == "not_found" || reason == "planning_only" || reason == "unresolved") {
+				out = append(out, sanitizeProvToken(rid)+":unconfirmed")
+				continue
+			}
+		}
+		out = append(out, tok)
+	}
+	return dedupeSortedStrings(out)
 }
 
 func hasProvenanceToken(tokens []string, wantTarget, wantReason string) bool {
@@ -1150,13 +1211,11 @@ func convergeWorkItems(
 		unverifiedDeps      []string
 	}
 	records := make([]passRecord, len(an.ActiveItems))
-	resolvedBeforeRun := make(map[string]string, len(remoteBySource))
 	resolvedIDs := make(map[string]string, len(an.ActiveItems))
 	createdSourceIDs := make(map[string]bool)
 
 	// Pre-populate resolvedIDs from all existing remote matches (including closed items).
 	for srcID, rm := range remoteBySource {
-		resolvedBeforeRun[srcID] = rm.item.ID
 		resolvedIDs[srcID] = rm.item.ID
 	}
 
@@ -1231,6 +1290,11 @@ func convergeWorkItems(
 		if created.Body == "" {
 			created.Body = initBody
 		}
+		if len(created.Warnings) > 0 {
+			for _, w := range created.Warnings {
+				warnings = forge.AppendUniqueWarning(warnings, w)
+			}
+		}
 		records[i] = passRecord{
 			src:            item,
 			wantTitle:      wantTitle,
@@ -1243,6 +1307,42 @@ func convergeWorkItems(
 		remoteByID[created.ID] = created
 		createdSourceIDs[item.SourceID] = true
 		summary.Created++
+	}
+
+	syncNativeBlockers := func(rec *passRecord, blockers []string, plansByRemote map[string]DependencyPlan) (confirmed map[string]bool, unconfirmed map[string]bool, wrote bool, err error) {
+		confirmed = blockedByIDSet(rec.remote)
+		unconfirmed = make(map[string]bool)
+		if len(blockers) == 0 {
+			return confirmed, unconfirmed, false, nil
+		}
+		updated, uErr := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{AddBlockedBy: blockers})
+		if uErr != nil {
+			return confirmed, unconfirmed, false, uErr
+		}
+		rec.remote = updated
+		remoteByID[updated.ID] = updated
+		confirmed = blockedByIDSet(updated)
+		confirmedCount := 0
+		for _, tid := range blockers {
+			if confirmed[tid] {
+				confirmedCount++
+			} else {
+				unconfirmed[tid] = true
+				dp := plansByRemote[tid]
+				dp.Reason = "unconfirmed"
+				rec.pendingDependencies = append(rec.pendingDependencies, dp)
+			}
+		}
+		summary.DependenciesAdded += confirmedCount
+		summary.DependenciesWritten += updated.DependencyWrites
+		wrote = updated.DependencyWrites > 0 || confirmedCount > 0
+		for _, w := range updated.Warnings {
+			warnings = forge.AppendUniqueWarning(warnings, w)
+		}
+		if len(unconfirmed) > 0 {
+			warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("native dependency readback did not confirm %d blocker(s) on %s (source_id=%s)", len(unconfirmed), rec.remote.ID, rec.src.SourceID))
+		}
+		return confirmed, unconfirmed, wrote, nil
 	}
 
 	// Pass 2: Safe cross-item link backfill, native dependency sync & readback,
@@ -1263,7 +1363,7 @@ func convergeWorkItems(
 		}
 
 		// Isolate individual items with incomplete remote sync (never blind-write or poison siblings).
-		if !rec.createdThisRun && rec.remote.SyncState != forge.SyncSynced {
+		if rec.remote.SyncState != forge.SyncSynced {
 			warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("remote work item %s (source_id=%s) has incomplete sync (%s); preserved remote unchanged", rec.remote.ID, rec.src.SourceID, rec.remote.SyncState))
 			for _, dep := range rec.src.Dependencies {
 				if dep.Status != "satisfied" {
@@ -1283,34 +1383,14 @@ func convergeWorkItems(
 					missingBlockers = append(missingBlockers, tid)
 				}
 			}
+			bodyBeforeDepWrite := rec.remote.Body
 			unconfirmedIDs := make(map[string]bool)
 			didUpdate := false
 			if supportsNativeDeps && len(missingBlockers) > 0 {
-				updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{AddBlockedBy: missingBlockers})
-				if err != nil {
-					return summary, warnings, err
-				}
-				rec.remote = updated
-				remoteByID[updated.ID] = updated
-				confirmed = blockedByIDSet(updated)
-				addedCount := 0
-				for _, tid := range missingBlockers {
-					if confirmed[tid] {
-						addedCount++
-					} else {
-						unconfirmedIDs[tid] = true
-						dp := plansByRemote[tid]
-						dp.Reason = "unconfirmed"
-						rec.pendingDependencies = append(rec.pendingDependencies, dp)
-					}
-				}
-				summary.DependenciesAdded += addedCount
-				if addedCount > 0 {
-					didUpdate = true
-				}
-				warnings = append(warnings, updated.Warnings...)
-				if len(unconfirmedIDs) > 0 {
-					warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("native dependency readback did not confirm %d blocker(s) on %s (source_id=%s)", len(unconfirmedIDs), rec.remote.ID, rec.src.SourceID))
+				var syncErr error
+				confirmed, unconfirmedIDs, didUpdate, syncErr = syncNativeBlockers(rec, missingBlockers, plansByRemote)
+				if syncErr != nil {
+					return summary, warnings, syncErr
 				}
 			} else if !supportsNativeDeps {
 				for _, tid := range missingBlockers {
@@ -1321,16 +1401,35 @@ func convergeWorkItems(
 			}
 
 			finalBody, finalUnv := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
-			rec.unverifiedDeps = finalUnv
-			if finalBody != rec.remote.Body {
-				b := finalBody
-				updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{Body: &b})
-				if err != nil {
-					return summary, warnings, err
+			if rec.remote.Body == bodyBeforeDepWrite {
+				rec.unverifiedDeps = finalUnv
+				if finalBody != rec.remote.Body {
+					b := finalBody
+					updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{Body: &b})
+					if err != nil {
+						return summary, warnings, err
+					}
+					rec.remote = updated
+					remoteByID[updated.ID] = updated
+					didUpdate = true
 				}
-				rec.remote = updated
-				remoteByID[updated.ID] = updated
-				didUpdate = true
+			} else {
+				// Concurrent edit arrived in latest readback: touch ONLY the managed provenance marker span.
+				latestUnv := workitem.ParseProvenanceUnverifiedDeps(rec.remote.Body)
+				nextUnv := reconcileUnverifiedDeps(latestUnv, confirmed, unconfirmedIDs, resolvedIDs, remoteByID, an, rec.src.Dependencies)
+				rec.unverifiedDeps = latestUnv
+				if !sameStringSlice(latestUnv, nextUnv) {
+					if patched, changed := workitem.ReplaceProvenanceUnverifiedDeps(rec.remote.Body, nextUnv); changed {
+						updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{Body: &patched})
+						if err != nil {
+							return summary, warnings, err
+						}
+						rec.remote = updated
+						remoteByID[updated.ID] = updated
+						rec.unverifiedDeps = nextUnv
+						didUpdate = true
+					}
+				}
 			}
 			if didUpdate {
 				summary.Updated++
@@ -1339,7 +1438,7 @@ func convergeWorkItems(
 		}
 
 		// Reused open non-support work item:
-		// NEVER overwrite human edits to title, status, or body (even with --force).
+		// NEVER overwrite human edits to title, status, or body prose (even with --force).
 		// Only backfill native blockers that are newly created this run OR provably pending/unresolved in provenance.
 		existingUnv := workitem.ParseProvenanceUnverifiedDeps(rec.remote.Body)
 		if !isTitleConverged(rec.remote.ID, rec.remote.Title, rec.wantTitle) {
@@ -1350,7 +1449,6 @@ func convergeWorkItems(
 		}
 
 		var backfillBlockers []string
-		unconfirmedIDs := make(map[string]bool)
 		var reportedMissing []string
 		for _, tid := range wantTargets {
 			if confirmed[tid] {
@@ -1373,69 +1471,40 @@ func convergeWorkItems(
 			}
 		}
 
+		unconfirmedIDs := make(map[string]bool)
 		didUpdate := false
-		bodyBeforeDepWrite := rec.remote.Body
 		if len(backfillBlockers) > 0 {
-			updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{AddBlockedBy: backfillBlockers})
-			if err != nil {
-				return summary, warnings, err
+			var syncErr error
+			confirmed, unconfirmedIDs, didUpdate, syncErr = syncNativeBlockers(rec, backfillBlockers, plansByRemote)
+			if syncErr != nil {
+				return summary, warnings, syncErr
 			}
-			rec.remote = updated
-			remoteByID[updated.ID] = updated
-			confirmed = blockedByIDSet(updated)
-			addedCount := 0
-			for _, tid := range backfillBlockers {
-				if confirmed[tid] {
-					addedCount++
-				} else {
-					unconfirmedIDs[tid] = true
-					dp := plansByRemote[tid]
-					dp.Reason = "unconfirmed"
-					rec.pendingDependencies = append(rec.pendingDependencies, dp)
-				}
-			}
-			summary.DependenciesAdded += addedCount
-			if addedCount > 0 {
-				didUpdate = true
-			}
-			warnings = append(warnings, updated.Warnings...)
 		}
 
-		// Compute canonical body and provably untouched pre-backfill baselines.
-		finalBody, finalUnv := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
-		rec.unverifiedDeps = existingUnv
-		if bodyBeforeDepWrite != finalBody {
-			// Check whether remote body matches a provably untouched generated baseline before backfill
-			// (e.g. Pass 1 created before Pass 2 ran, or an unresolved link before the target was created).
-			pendingAll := make(map[string]bool)
-			for _, tid := range wantTargets {
-				pendingAll[tid] = true
-			}
-			unresolvedBaselineIDs := make(map[string]string, len(resolvedBeforeRun))
-			for srcID, rid := range resolvedBeforeRun {
-				if hasUnverifiedSourceToken(existingUnv, srcID) {
-					continue
-				}
-				unresolvedBaselineIDs[srcID] = rid
-			}
-			pass1Baseline, _ := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, nil, pendingAll, nil)
-			preRunBaseline, _ := renderItemBody(rec.src, repoID, an, client, unresolvedBaselineIDs, remoteByID, supportsNativeDeps, nil, pendingAll, nil)
-			preRunUnconfirmed, _ := renderItemBody(rec.src, repoID, an, client, unresolvedBaselineIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
-			if bodyBeforeDepWrite == pass1Baseline || bodyBeforeDepWrite == preRunBaseline || bodyBeforeDepWrite == preRunUnconfirmed {
-				b := finalBody
-				updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{Body: &b})
+		// Patch ONLY the managed provenance marker span using the latest readback body;
+		// never reconstruct or overwrite user prose outside the marker.
+		latestUnv := workitem.ParseProvenanceUnverifiedDeps(rec.remote.Body)
+		nextUnv := reconcileUnverifiedDeps(latestUnv, confirmed, unconfirmedIDs, resolvedIDs, remoteByID, an, rec.src.Dependencies)
+		rec.unverifiedDeps = latestUnv
+		patchedProvenance := false
+		if !sameStringSlice(latestUnv, nextUnv) {
+			if patched, changed := workitem.ReplaceProvenanceUnverifiedDeps(rec.remote.Body, nextUnv); changed {
+				updated, err := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{Body: &patched})
 				if err != nil {
 					return summary, warnings, err
 				}
 				rec.remote = updated
 				remoteByID[updated.ID] = updated
-				rec.unverifiedDeps = finalUnv
+				rec.unverifiedDeps = nextUnv
+				patchedProvenance = true
 				didUpdate = true
-			} else {
+			}
+		}
+		if !patchedProvenance {
+			finalBody, _ := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
+			if rec.remote.Body != finalBody {
 				rec.driftedFields = append(rec.driftedFields, "body")
 			}
-		} else {
-			rec.unverifiedDeps = finalUnv
 		}
 
 		if didUpdate {
