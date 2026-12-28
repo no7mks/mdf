@@ -927,3 +927,44 @@ func TestGitFactExplicitAgainstTargetNotFoundAndRecovery(t *testing.T) {
 		t.Fatalf("unborn implicit fa must degrade gracefully: code=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestGitFactHeadProbeSkipsUnrelatedWorktreeContent(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	repo := setupFactRepo(t)
+	runGitCmd(t, repo, "checkout", "-b", "feat/head")
+	writeRelFile(t, repo, "pkg/api/api.go", "package api\nconst V = 2\n")
+	runGitCmd(t, repo, "commit", "-am", "feat: 更新接口")
+	cmds := [][]string{{"cr", "--read-only"}, {"fa", "--read-only"}, {"fu", "--against", "v4"}}
+	counter := testutil.NewGitCallCounter(t)
+	run := func(args []string) (string, string) {
+		t.Helper()
+		rc, out, stderr := runCLIWithEnv(t, bin, repo, []string{"PATH=" + counter.EnvPath()}, args...)
+		if rc != 0 || stderr != "" || out == "" {
+			t.Fatalf("%v: rc=%d stderr=%q output=%q", args, rc, stderr, out)
+		}
+		return out, strings.Join(counter.ReadAndReset(), "\n")
+	}
+	want := make([]string, len(cmds))
+	for i, cmd := range cmds {
+		want[i], _ = run(append(cmd, "--candidate", "head"))
+	}
+	writeRelFile(t, repo, "pkg/api/api.go", "package api\nconst V = 3\n")
+	runGitCmd(t, repo, "add", "pkg/api/api.go")
+	writeRelFile(t, repo, "pkg/api/api.go", "package api\nconst V = 4\n")
+	writeRelFile(t, repo, "pkg/api/new.go", "package api\n")
+	writeRelFile(t, repo, "pkg/api/newdir/more.go", "package newdir\n")
+	before := testutil.SnapshotDir(t, repo)
+	for i, cmd := range cmds {
+		got, calls := run(append(cmd, "--candidate", "head"))
+		if got != want[i] || !strings.Contains(calls, " status ") || strings.Contains(calls, " hash-object ") || strings.Contains(calls, "ls-files --others") {
+			t.Errorf("%v: same HEAD must give the same output without hashing or expanding W, calls=%s", cmd, calls)
+		}
+	}
+	out, calls := run(cmds[0])
+	ok, rep, _ := decodeCREnvelope(t, out)
+	if !ok || rep.ChangedCount != 3 || !strings.Contains(calls, " hash-object ") || !strings.Contains(calls, "ls-files --others") {
+		t.Fatalf("worktree review must include all three files: %s, calls=%s", out, calls)
+	}
+	testutil.AssertRepoUnchanged(t, repo, before)
+}
