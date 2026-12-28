@@ -69,7 +69,7 @@ disable-model-invocation: true
   - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
   - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：返回受波及模块的实跑验证命令（含 `build_cmd` 与整仓覆写），指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
   - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
-- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前本地交付分支的安全未共享第一父线性尾段，使用 `git commit-tree -F -` + CAS `git update-ref` 并强验 `HEAD^{tree}` 一致。通过 Git 原生全父链可达性区分已发布历史（`refs/remotes/**`、peeled `refs/tags/**`）与本地共享引用（其他 `refs/heads/*`、其他 worktree `HEAD`），在 merge commit 与保护地板 `P` 处停靠。安全尾段 `< 2` 笔时默认零写入返回 `ok: true, noop: true` 并附原因；显式 `--base` 越界拒绝返回 `ERR_SQUASH_UNSAFE`。全程零 `git rebase`、零 `force-push`、禁非同名分支 `ff-only` merge。
+- **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前分支安全未共享线性尾段并强验 `tree` 一致；内置单次有界非交互只读核对明确同名上游，将可达远端 tip 与本地 refs/tags/worktree 纳入全父链保护，在 merge commit 与保护地板处停靠。离线/超时/缺对象/分叉如实告警且不自动 `fetch`。尾段 `< 2` 笔返回 `noop`，显式 `--base` 越界报 `ERR_SQUASH_UNSAFE`。零 `rebase`、零 `force-push`。
 - **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
 <!-- SLOT:2:END -->
@@ -136,7 +136,8 @@ disable-model-invocation: true
   - 正式 `CheckLanding` 每次 fresh `fetch` 刷新 `target_tip`：Merge/FF/手动合入按 `is-ancestor(local_head, target_tip)` 确证；Squash/Rebase 按同仓同目标 + `MERGED && head_sha==local_head && is-ancestor(merge_commit, target_tip)` 三条件确证；本地存在领先未推提交 `H2` 时报 `ERR_NOT_MERGED` 严禁删除。
   - 远端已合入即终局（`#42`）：即便删光 `<git-common-dir>/mdf/deliveries/*`，`$mdf close-out` **零次重跑** `verify`/`cr`/`fa`/`check`。
   - 仅自动清理 `$mdf start` 所建且可确认归属的干净同级交付树（含脏文件或 `.env*`/`*.key` 先报 `ERR_WORKTREE_UNCLEAN`）。手工建树、`$mdf to` 建树、重建树或旧版无法确认归属的树会报 `ERR_WORKTREE_PROTECTED`：保留原树并告知用户，不擅自删树或强制清理；仅经用户确认并安全移除后可按原参数续办。
-  - 若在待删树内执行：传入 `--keep-remote-branch` 或 `--dry-run` 时不删远端（否则在 `pr` 模式下先清理远端分支），脚下目录、本地分支与交付状态均保留以继承原目标分支；转到指定的外部目录 `switch_to_dir` 后直接运行原 `followup_command`（已保留 `--branch`、`--pr`、`--repo`、`--keep-remote-branch`、`--keep-local-branch` 与 `--dry-run` 等原选项，不手拼丢参）。
+  - 若在待删树内执行：除 `--keep-remote-branch` 或 `--dry-run` 外在 `pr` 模式下先清远端分支，保留脚下目录、本地分支与交付状态以继承原目标分支；转至 `switch_to_dir` 后直接运行 `followup_command`（保留原选项，不手拼）。
+  - PR 收口复用本次 fresh fetch 结果，按落后/分叉/领先分别提示本地主干状态与安全同步指引（一致时无提示）；零新增联网、不动主树。
 
 <!-- SLOT:4:END -->
 
