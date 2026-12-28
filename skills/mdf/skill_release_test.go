@@ -57,6 +57,10 @@ func TestSkillMDSlot5UserActionableOnly(t *testing.T) {
 		"--sync-tag",
 		"release-notes.json",
 		"annotated SemVer tag",
+		"--from-commit",
+		"BREAKING CHANGE",
+		"[运维]",
+		"项目建议",
 	} {
 		if !strings.Contains(slot5, required) {
 			t.Errorf("SLOT:5 missing required user instruction %q", required)
@@ -72,6 +76,8 @@ func TestSkillMDSlot5UserActionableOnly(t *testing.T) {
 		"internal/",
 		"R_sync",
 		"占位",
+		"Category#N",
+		"audience",
 	} {
 		if strings.Contains(slot5, forbidden) {
 			t.Errorf("SLOT:5 must not contain internal maintenance/stage text %q", forbidden)
