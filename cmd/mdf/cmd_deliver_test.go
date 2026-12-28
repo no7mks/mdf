@@ -1684,12 +1684,12 @@ func TestDeliverFollowupArgsAndAntiEscalation_182(t *testing.T) {
 			wantFollowup: []string{"implement", "--against", "v4"},
 		},
 		{
-			name:         "stopped_until verify unpublished release adds --full",
+			name:         "stopped_until verify unpublished release adds --release",
 			cmdName:      "deliver",
 			parsed:       deliverCLIArgs{until: route.StageVerify},
 			status:       "stopped_until",
 			plan:         route.Plan{NextStage: route.StageVerify, Flow: "release", Candidate: "head", Release: &route.ReleaseRouteInfo{Version: "v4.1.0"}},
-			wantFollowup: []string{"verify", "--candidate", "head", "--full"},
+			wantFollowup: []string{"verify", "--candidate", "head", "--release"},
 		},
 		{
 			name:        "skipped lands on consolidate release in confirmation_args",
@@ -1736,6 +1736,15 @@ func TestDeliverFollowupArgsAndAntiEscalation_182(t *testing.T) {
 			plan:        route.Plan{NextStage: route.StagePublish, Release: &route.ReleaseRouteInfo{Version: "v4.1.0"}},
 			mergeMode:   "local",
 			wantConfirm: []string{"publish", "v4.1.0"},
+		},
+		{
+			name:        "awaiting_confirmation publish with unconfirmed manual items asks verify --release --confirm-manual",
+			cmdName:     "deliver",
+			parsed:      deliverCLIArgs{yolo: true, repoSlug: "acme/demo"},
+			status:      "awaiting_confirmation",
+			plan:        route.Plan{NextStage: route.StagePublish, Flow: "release", BlockReason: "release_manual_unconfirmed", Release: &route.ReleaseRouteInfo{Version: "v4.1.0", ManualItems: []string{"tests/playbooks/rel.md"}}},
+			mergeMode:   "local",
+			wantConfirm: []string{"verify", "--release", "--confirm-manual"},
 		},
 	}
 

@@ -913,7 +913,7 @@ func buildDeliverNextActions(
 				args = append(args, "--candidate", "head")
 			}
 			if unpublishedRelease {
-				args = append(args, "--full")
+				args = append(args, "--release")
 			}
 			return args, nil
 		case route.StageCheck:
@@ -934,6 +934,9 @@ func buildDeliverNextActions(
 			}
 			return nil, []string{"consolidate"}
 		case route.StagePublish:
+			if plan.BlockReason == "release_manual_unconfirmed" {
+				return nil, []string{"verify", "--release", "--confirm-manual"}
+			}
 			args := []string{"publish"}
 			if plan.Release != nil && plan.Release.Version != "" {
 				args = append(args, plan.Release.Version)
