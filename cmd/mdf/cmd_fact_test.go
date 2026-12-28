@@ -1004,4 +1004,23 @@ func TestGitFactThirdPartyAgentSkillQuickCheck(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("recovery fa --quick failed: code=%d stderr=%q", code, stderr)
 	}
+
+	// 3) Unmanaged vendor skill's own tracks: under fact_roots: ["."] stays active in fa --read-only.
+	repoDot := testutil.InitTempGitRepo(t)
+	runGitCmd(t, repoDot, "branch", "-M", "v4")
+	writeRelFile(t, repoDot, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - .\nmodules:\n  a:\n    path: pkg/a\n")
+	writeRelFile(t, repoDot, "pkg/a/a.go", "package a\n")
+	writeRelFile(t, repoDot, ".agents/skills/vendor-demo/SKILL.md", "---\ntracks:\n  - pkg/a/a.go\n---\n# Vendor\n\n[Guide](missing.md)\n")
+	runGitCmd(t, repoDot, "add", ".")
+	runGitCmd(t, repoDot, "commit", "-m", "base dot fact_roots")
+	runGitCmd(t, repoDot, "checkout", "-b", "feat/skill-tracks")
+	writeRelFile(t, repoDot, ".agents/skills/vendor-demo/SKILL.md", "---\ntracks:\n  - pkg/a/a.go\n---\n# Vendor v2\n\n[Guide](missing.md)\n")
+	rc, out, errS := runCLI(t, bin, repoDot, "fa", "--read-only", "--against", "v4")
+	if rc != 0 || errS != "" {
+		t.Fatalf("fa --read-only failed: rc=%d stderr=%q", rc, errS)
+	}
+	ok, faRep := decodeFAEnvelope(t, out)
+	if !ok || faRep.Status != fact.StatusNeedsAudit {
+		t.Fatalf("expected needs_audit for tracked vendor skill under fact_roots: ['.'], got status=%q rep=%+v", faRep.Status, faRep)
+	}
 }

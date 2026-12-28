@@ -1514,20 +1514,23 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 	if err != nil {
 		t.Fatalf("ModeFull must ignore unmanaged third-party dead links: %v", err)
 	}
-	if fullRep.OrdinaryDocsCount != 1 {
-		t.Errorf("OrdinaryDocsCount = %d, want 1 (.agents/skills/mdf/SKILL.md only)", fullRep.OrdinaryDocsCount)
+	if fullRep.OrdinaryDocsCount != 3 {
+		t.Errorf("OrdinaryDocsCount = %d, want 3 (classification preserved)", fullRep.OrdinaryDocsCount)
 	}
 
-	// 2) Pure-add branch with new unmanaged third-party skill reads 0 blobs and passes.
+	// 2) Pure-add branch with new unmanaged third-party skill reads only the changed file (to check tracks),
+	//    reads 0 unchanged project docs, ignores dead links, and still catches empty tracks.
 	addBlobs := make(map[string]string, len(baseBlobs)+1)
 	for k, v := range baseBlobs {
 		addBlobs[k] = v
 	}
 	addBlobs[".agents/skills/another/SKILL.md"] = "# Another\n[Dead](gone.md)\n"
 	addTree := treeOf(addBlobs)
-	var addReads int
+	var addUnchangedReads int
 	addReader := func(p string) ([]byte, error) {
-		addReads++
+		if p != ".agents/skills/another/SKILL.md" {
+			addUnchangedReads++
+		}
 		return memBlobs(addBlobs)(p)
 	}
 	if _, err := check.Run(check.Input{
@@ -1542,8 +1545,105 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 	}); err != nil {
 		t.Fatalf("pure-add unmanaged third-party skill must pass: %v", err)
 	}
-	if addReads != 0 {
-		t.Errorf("expected 0 disk reads on pure-add unmanaged third-party skill, got %d", addReads)
+	if addUnchangedReads != 0 {
+		t.Errorf("expected 0 reads of unchanged docs on pure-add unmanaged third-party skill, got %d", addUnchangedReads)
+	}
+
+	// 2b) Pure-add unmanaged third-party skill with empty tracks fails (and recovers when target exists).
+	addTracksBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		addTracksBlobs[k] = v
+	}
+	addTracksBlobs[".agents/skills/another/SKILL.md"] = "---\ntracks:\n  - support/missing.txt\n---\n# Another\n[Dead](gone.md)\n"
+	addTracksRep, addTracksErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       baseCfg,
+		BaseConfig:   &baseCfg,
+		BaseTree:     baseTree,
+		TargetTree:   treeOf(addTracksBlobs),
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".agents/skills/another/SKILL.md"}},
+		ReadBlob:     memBlobs(addTracksBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	})
+	testutil.AssertErrCode(t, addTracksErr, errcode.ErrCheckFailed)
+	if len(addTracksRep.Findings) != 1 || addTracksRep.Findings[0].Rule != check.RuleTracksEmpty || addTracksRep.Findings[0].Path != ".agents/skills/another/SKILL.md" {
+		t.Fatalf("expected exactly 1 tracks.empty on unmanaged skill, got %+v", addTracksRep.Findings)
+	}
+	addTracksBlobs["support/missing.txt"] = "ok\n"
+	if _, recErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       baseCfg,
+		BaseConfig:   &baseCfg,
+		BaseTree:     baseTree,
+		TargetTree:   treeOf(addTracksBlobs),
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".agents/skills/another/SKILL.md", "support/missing.txt"}},
+		ReadBlob:     memBlobs(addTracksBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	}); recErr != nil {
+		t.Fatalf("recovery after adding skill tracks target failed: %v", recErr)
+	}
+
+	// 2c) Deleting a file tracked by an unchanged unmanaged third-party skill triggers tracks.empty
+	//     (NOT dead_link for the skill's own outbound link to that file).
+	skillTracksBase := make(map[string]string, len(baseBlobs)+2)
+	for k, v := range baseBlobs {
+		skillTracksBase[k] = v
+	}
+	skillTracksBase["support/ok.txt"] = "ok\n"
+	skillTracksBase["support/linkonly.txt"] = "linkonly\n"
+	skillTracksBase[".agents/skills/vendor-demo/SKILL.md"] = "---\ntracks:\n  - support/ok.txt\n---\n# Vendor\n\n## API\n\n[LinkOnly](../../../support/linkonly.txt)\n"
+	skillTracksTarget := make(map[string]string, len(skillTracksBase))
+	for k, v := range skillTracksBase {
+		skillTracksTarget[k] = v
+	}
+	delete(skillTracksTarget, "support/ok.txt")
+	delete(skillTracksTarget, "support/linkonly.txt")
+	stRep, stErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     baseCfg,
+		BaseConfig: &baseCfg,
+		BaseTree:   treeOf(skillTracksBase),
+		TargetTree: treeOf(skillTracksTarget),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{"support/ok.txt", "support/linkonly.txt"}},
+		ReadBlob:   memBlobs(skillTracksTarget),
+	})
+	testutil.AssertErrCode(t, stErr, errcode.ErrCheckFailed)
+	if len(stRep.Findings) != 1 || stRep.Findings[0].Rule != check.RuleTracksEmpty || stRep.Findings[0].Path != ".agents/skills/vendor-demo/SKILL.md" {
+		t.Fatalf("expected exactly 1 tracks.empty (no dead_link) on unchanged vendor skill, got %+v", stRep.Findings)
+	}
+	if _, recErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     baseCfg,
+		BaseConfig: &baseCfg,
+		BaseTree:   treeOf(skillTracksBase),
+		TargetTree: treeOf(skillTracksBase),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{}},
+		ReadBlob:   memBlobs(skillTracksBase),
+	}); recErr != nil {
+		t.Fatalf("recovery after restoring tracked target failed: %v", recErr)
+	}
+
+	// 2d) Replacing a regular third-party skill Markdown file with an intra-repo symlink (mode 120000)
+	//     MUST NOT return ERR_INTERNAL from collectRemovedAnchors.
+	symEntries := treeOf(baseBlobs).Entries()
+	symEntries[".agents/skills/vendor-demo/SKILL.md"] = gitprobe.TreeEntry{Mode: "120000", OID: "deadbeef"}
+	symBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		symBlobs[k] = v
+	}
+	symBlobs["support/target.md"] = "# Target\n\n## API\n"
+	symEntries["support/target.md"] = gitprobe.TreeEntry{Mode: "100644", OID: "cafebabe"}
+	if _, symErr := check.Run(check.Input{
+		Mode:         check.ModeBranch,
+		Config:       baseCfg,
+		BaseConfig:   &baseCfg,
+		BaseTree:     baseTree,
+		TargetTree:   gitprobe.NewTreeView(symEntries),
+		CheckScope:   scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".agents/skills/vendor-demo/SKILL.md"}},
+		ReadBlob:     memBlobs(symBlobs),
+		ReadBaseBlob: memBlobs(baseBlobs),
+	}); symErr != nil {
+		t.Fatalf("replacing regular skill markdown with intra-repo symlink must not fail: %v", symErr)
 	}
 
 	// 3) Branch ONLY deletes ## API heading from unmanaged vendor SKILL.md (project doc untouched).
@@ -1695,7 +1795,62 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 		})
 	}
 
-	// 6) Deleting vendor SKILL.md still triggers both inbound dead_link and tracks.empty on docs/system/app.md.
+	// 5b) First-time config added (BaseConfig == nil) adopting vendor SKILL.md via fact_roots/contracts/review_rules
+	//     must still catch dead_link in ModeBranch (without pulling unrelated historical debt).
+	noCfgBlobs := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		noCfgBlobs[k] = v
+	}
+	delete(noCfgBlobs, ".mdf/config.yaml")
+	noCfgTree := treeOf(noCfgBlobs)
+	for _, tc := range adoptions {
+		if tc.name == "module_docs" {
+			continue
+		}
+		t.Run("first_config_"+tc.name, func(t *testing.T) {
+			rep, err := check.Run(check.Input{
+				Mode:       check.ModeBranch,
+				Config:     tc.cfg,
+				BaseConfig: nil,
+				BaseTree:   noCfgTree,
+				TargetTree: cfgOnlyTree,
+				CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+				ReadBlob:   memBlobs(cfgOnlyBlobs),
+			})
+			testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
+			if !hasRuleOnPath(rep.Findings, check.RuleDeadLink, ".agents/skills/vendor-demo/SKILL.md") {
+				t.Fatalf("first_config_%s: expected dead_link on adopted vendor SKILL.md, got %+v", tc.name, rep.Findings)
+			}
+		})
+	}
+
+	// 5c) P2 scope guard: removing disposable_ignored for a non-skill directory must NOT pull in unchanged old/broken.md.
+	ignBaseCfg := baseCfg
+	ignBaseCfg.DisposableIgnored = []string{"old"}
+	ignBaseBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		ignBaseBlobs[k] = v
+	}
+	ignBaseBlobs["old/broken.md"] = "# Old\n[Dead](nope.md)\n"
+	ignTargetBlobs := make(map[string]string, len(ignBaseBlobs))
+	for k, v := range ignBaseBlobs {
+		ignTargetBlobs[k] = v
+	}
+	ignTargetBlobs[".mdf/config.yaml"] = "trunk: v4\nupdated: true\n"
+	if _, ignErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     baseCfg,
+		BaseConfig: &ignBaseCfg,
+		BaseTree:   treeOf(ignBaseBlobs),
+		TargetTree: treeOf(ignTargetBlobs),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/config.yaml"}},
+		ReadBlob:   memBlobs(ignTargetBlobs),
+	}); ignErr != nil {
+		t.Fatalf("removing disposable_ignored for non-skill doc must not pull historical old/broken.md: %v", ignErr)
+	}
+
+	// 6) Deleting vendor SKILL.md still triggers both inbound dead_link and tracks.empty on docs/system/app.md,
+	//    and recovers when restored.
 	delFileBlobs := make(map[string]string, len(baseBlobs))
 	for k, v := range baseBlobs {
 		delFileBlobs[k] = v
@@ -1715,8 +1870,19 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 		!hasRuleOnPath(delFileRep.Findings, check.RuleTracksEmpty, "docs/system/app.md") {
 		t.Fatalf("expected dead_link and tracks.empty on docs/system/app.md, got %+v", delFileRep.Findings)
 	}
+	if _, recErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     baseCfg,
+		BaseConfig: &baseCfg,
+		BaseTree:   baseTree,
+		TargetTree: baseTree,
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{}},
+		ReadBlob:   memBlobs(baseBlobs),
+	}); recErr != nil {
+		t.Fatalf("recovery after restoring vendor SKILL.md failed: %v", recErr)
+	}
 
-	// 7) MDF thin entry SKILL.md dead link is still detected.
+	// 7) MDF thin entry SKILL.md dead link is still detected, and recovers when fixed.
 	badMDF := make(map[string]string, len(baseBlobs))
 	for k, v := range baseBlobs {
 		badMDF[k] = v
@@ -1731,5 +1897,13 @@ func TestCheckThirdPartyAgentSkillExclusionAndIncrementalBreakages(t *testing.T)
 	testutil.AssertErrCode(t, badMDFErr, errcode.ErrCheckFailed)
 	if !hasRuleOnPath(badMDFRep.Findings, check.RuleDeadLink, ".agents/skills/mdf/SKILL.md") {
 		t.Fatalf("expected dead_link on .agents/skills/mdf/SKILL.md, got %+v", badMDFRep.Findings)
+	}
+	if _, recErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     baseCfg,
+		TargetTree: baseTree,
+		ReadBlob:   memBlobs(baseBlobs),
+	}); recErr != nil {
+		t.Fatalf("recovery after fixing .agents/skills/mdf/SKILL.md failed: %v", recErr)
 	}
 }

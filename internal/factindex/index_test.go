@@ -1098,11 +1098,8 @@ func TestThirdPartyAgentSkillMarkdownExclusionAndExplicitAdoption(t *testing.T) 
 		t.Fatalf("Build failed: %v", err)
 	}
 	for _, p := range []string{".agents/skills/vendor-demo/SKILL.md", ".agents/skills/mdf-extra/SKILL.md", ".agents/skills/orphan.md"} {
-		if _, ok := idx.FactDocs[p]; ok {
-			t.Errorf("unmanaged third-party %s must NOT enter FactDocs", p)
-		}
-		if _, ok := idx.OrdinaryCheckDocs[p]; ok {
-			t.Errorf("unmanaged third-party %s must NOT enter OrdinaryCheckDocs", p)
+		if _, ok := idx.OrdinaryCheckDocs[p]; !ok {
+			t.Errorf("unmanaged third-party %s must stay in OrdinaryCheckDocs to preserve tracks and navigation", p)
 		}
 	}
 	for _, p := range []string{".agents/skills/mdf/SKILL.md", "skills/mdf/SKILL.md"} {
@@ -1118,6 +1115,23 @@ func TestThirdPartyAgentSkillMarkdownExclusionAndExplicitAdoption(t *testing.T) 
 	}
 	if len(idx.EmptyTracks) != 0 {
 		t.Errorf("expected 0 empty tracks for existing vendor SKILL.md, got %+v", idx.EmptyTracks)
+	}
+
+	// Unmanaged third-party skill's OWN frontmatter tracks: must still be validated even alongside dead links!
+	tracksBad := make(map[string]string, len(baseBlobs))
+	for k, v := range baseBlobs {
+		tracksBad[k] = v
+	}
+	tracksBad[".agents/skills/vendor-demo/SKILL.md"] = "---\ntracks:\n  - support/missing.txt\n---\n# Vendor\n\n## API\n\n[Guide](missing.md)\n"
+	idxTrk, err := factindex.Build(defaultCfg, tree, memReader(tracksBad))
+	if err != nil {
+		t.Fatalf("Build skill tracks failed: %v", err)
+	}
+	if len(idxTrk.DeadLinks) != 0 {
+		t.Errorf("unmanaged skill dead link must still be suppressed alongside tracks, got %+v", idxTrk.DeadLinks)
+	}
+	if len(idxTrk.EmptyTracks) != 1 || idxTrk.EmptyTracks[0].DocPath != ".agents/skills/vendor-demo/SKILL.md" {
+		t.Fatalf("expected 1 empty_tracks on vendor SKILL.md, got %+v", idxTrk.EmptyTracks)
 	}
 
 	// Inbound project link to missing file & missing anchor still fails.
@@ -1149,18 +1163,31 @@ func TestThirdPartyAgentSkillMarkdownExclusionAndExplicitAdoption(t *testing.T) 
 		t.Fatalf("expected 2 dead links for MDF-owned skills, got %+v", idxMDF.DeadLinks)
 	}
 
-	// fact_roots: ["."] must NOT implicitly adopt unmanaged third-party skill.
+	// fact_roots: ["."] keeps third-party skill in FactDocs for valid navigation/tracks,
+	// but MUST NOT enable outbound dead_link checks on unmanaged third-party skills.
 	rootCfg := defaultCfg
 	rootCfg.FactRoots = []string{"."}
-	idxRoot, err := factindex.Build(rootCfg, tree, memReader(baseBlobs))
+	rootBlobs := make(map[string]string, len(baseBlobs)+1)
+	for k, v := range baseBlobs {
+		rootBlobs[k] = v
+	}
+	rootBlobs["README.md"] = "# Root\nSee [Skill](.agents/skills/vendor-demo/SKILL.md#api).\n"
+	rootBlobs[".agents/skills/vendor-demo/SKILL.md"] = "---\ntracks:\n  - pkg/app/app.go\n---\n# Vendor\n\n## API\n\n[Guide](missing.md) and [Bad](#no-such)\n"
+	rootTree := makeTree(append(append([]string(nil), baseFiles...), "README.md")...)
+	idxRoot, err := factindex.Build(rootCfg, rootTree, memReader(rootBlobs))
 	if err != nil {
 		t.Fatalf("Build root fact_roots failed: %v", err)
 	}
-	if _, ok := idxRoot.FactDocs[".agents/skills/vendor-demo/SKILL.md"]; ok {
-		t.Errorf("fact_roots: ['.'] must NOT adopt unmanaged third-party skill")
+	if _, ok := idxRoot.FactDocs[".agents/skills/vendor-demo/SKILL.md"]; !ok {
+		t.Errorf("fact_roots: ['.'] must preserve FactDocs classification for valid navigation/tracks")
 	}
 	if len(idxRoot.DeadLinks) != 0 {
 		t.Errorf("fact_roots: ['.'] must report 0 dead links for unmanaged third-party skills, got %+v", idxRoot.DeadLinks)
+	}
+	for _, orph := range idxRoot.OrphanFactDocs {
+		if orph == "README.md" {
+			t.Errorf("README.md linking to valid vendor SKILL.md under fact_roots: ['.'] must NOT become orphan_fact_doc")
+		}
 	}
 
 	// disposable_ignored overrides explicit fact_roots.

@@ -231,13 +231,22 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 			directDocs[d] = struct{}{}
 		}
 	}
-	if baseIdx != nil {
+	if cfgTouched && (baseIdx != nil || in.BaseConfig == nil) {
 		for _, curSet := range []map[string]struct{}{idx.FactDocs, idx.OrdinaryCheckDocs} {
 			for d := range curSet {
-				if _, wasFact := baseIdx.FactDocs[d]; !wasFact {
-					if _, wasOrd := baseIdx.OrdinaryCheckDocs[d]; !wasOrd {
-						directDocs[d] = struct{}{}
-					}
+				if !scope.IsThirdPartyAgentSkillPath(d) || idx.SkipsOutboundLinks(d) {
+					continue
+				}
+				if baseIdx == nil {
+					directDocs[d] = struct{}{}
+					continue
+				}
+				_, wasChecked := baseIdx.FactDocs[d]
+				if !wasChecked {
+					_, wasChecked = baseIdx.OrdinaryCheckDocs[d]
+				}
+				if !wasChecked || baseIdx.SkipsOutboundLinks(d) {
+					directDocs[d] = struct{}{}
 				}
 			}
 		}
@@ -249,7 +258,7 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		}
 	}
 
-	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBlob, in.ReadBaseBlob)
+	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBaseBlob)
 	if err != nil {
 		return Report{}, err
 	}
@@ -413,7 +422,6 @@ func collectRemovedAnchors(
 	baseTree gitprobe.TreeView,
 	targetTree gitprobe.TreeView,
 	idx *factindex.Index,
-	readBlob factindex.BlobReader,
 	readBaseBlob factindex.BlobReader,
 ) (map[string]map[string]struct{}, error) {
 	if readBaseBlob == nil {
@@ -424,7 +432,7 @@ func collectRemovedAnchors(
 		if !strings.HasSuffix(p, ".md") {
 			continue
 		}
-		if _, isDirect := directDocs[p]; !isDirect && !scope.IsThirdPartyAgentSkillPath(p) {
+		if _, ok := directDocs[p]; !ok {
 			continue
 		}
 		bEntry, bOK := baseTree.Get(p)
@@ -432,7 +440,7 @@ func collectRemovedAnchors(
 			continue
 		}
 		tEntry, tOK := targetTree.Get(p)
-		if !tOK || bEntry.OID == tEntry.OID {
+		if !tOK || !factindex.IsRegularMode(tEntry.Mode) || bEntry.OID == tEntry.OID {
 			continue
 		}
 		modDocs = append(modDocs, p)
@@ -449,19 +457,7 @@ func collectRemovedAnchors(
 			return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read base markdown %q", p), err)
 		}
 		basePM := factindex.ParseMarkdown(p, baseData)
-		var curAnchors map[string]struct{}
-		if pm, ok := idx.ParsedDocs[p]; ok {
-			curAnchors = pm.Anchors
-		} else {
-			if readBlob == nil {
-				return nil, errcode.New(errcode.ErrInternal, fmt.Sprintf("check: nil BlobReader for modified markdown %q", p))
-			}
-			curData, err := readBlob(p)
-			if err != nil {
-				return nil, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("read markdown %q", p), err)
-			}
-			curAnchors = factindex.ParseMarkdown(p, curData).Anchors
-		}
+		curAnchors := idx.ParsedDocs[p].Anchors
 		for anchor := range basePM.Anchors {
 			if _, stillExists := curAnchors[anchor]; !stillExists {
 				if removed == nil {
@@ -541,45 +537,47 @@ func scanUnchangedDocsForBranchBreakages(
 				var local []Finding
 
 				// 1) Links newly broken by deleted files, emptied directories, or removed heading anchors (zero historical leaks).
-				for _, link := range pm.Links {
-					if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
-						continue
-					}
-					target := link.TargetPath
-					if target == "" || target == "." {
-						continue
-					}
-					_, fileSurvives := targetTree.Get(target)
-					_, dirSurvives := idx.DirSet[target]
-					if fileSurvives || dirSurvives {
-						if fileSurvives && link.Anchor != "" {
-							if rem := removedAnchors[target]; rem != nil {
-								if _, wasRemoved := rem[link.Anchor]; wasRemoved {
-									local = append(local, Finding{
-										Rule:    RuleDeadLink,
-										Path:    docPath,
-										Line:    link.Line,
-										Message: fmt.Sprintf("broken link %q: heading anchor #%s not found in %s", link.RawDest, link.Anchor, target),
-									})
+				if !idx.SkipsOutboundLinks(docPath) {
+					for _, link := range pm.Links {
+						if link.IsExternal || link.IsLocalOnly || link.InvalidReason != "" {
+							continue
+						}
+						target := link.TargetPath
+						if target == "" || target == "." {
+							continue
+						}
+						_, fileSurvives := targetTree.Get(target)
+						_, dirSurvives := idx.DirSet[target]
+						if fileSurvives || dirSurvives {
+							if fileSurvives && link.Anchor != "" {
+								if rem := removedAnchors[target]; rem != nil {
+									if _, wasRemoved := rem[link.Anchor]; wasRemoved {
+										local = append(local, Finding{
+											Rule:    RuleDeadLink,
+											Path:    docPath,
+											Line:    link.Line,
+											Message: fmt.Sprintf("broken link %q: heading anchor #%s not found in %s", link.RawDest, link.Anchor, target),
+										})
+									}
 								}
 							}
+							continue
 						}
-						continue
-					}
-					if _, wasDeletedFile := deletedFileSet[target]; wasDeletedFile {
-						local = append(local, Finding{
-							Rule:    RuleDeadLink,
-							Path:    docPath,
-							Line:    link.Line,
-							Message: fmt.Sprintf("broken link %q: target file %q was deleted on this branch", link.RawDest, target),
-						})
-					} else if _, wasDeletedDir := deletedAncestorDirs[target]; wasDeletedDir {
-						local = append(local, Finding{
-							Rule:    RuleDeadLink,
-							Path:    docPath,
-							Line:    link.Line,
-							Message: fmt.Sprintf("broken link %q: target directory %q became empty on this branch", link.RawDest, target),
-						})
+						if _, wasDeletedFile := deletedFileSet[target]; wasDeletedFile {
+							local = append(local, Finding{
+								Rule:    RuleDeadLink,
+								Path:    docPath,
+								Line:    link.Line,
+								Message: fmt.Sprintf("broken link %q: target file %q was deleted on this branch", link.RawDest, target),
+							})
+						} else if _, wasDeletedDir := deletedAncestorDirs[target]; wasDeletedDir {
+							local = append(local, Finding{
+								Rule:    RuleDeadLink,
+								Path:    docPath,
+								Line:    link.Line,
+								Message: fmt.Sprintf("broken link %q: target directory %q became empty on this branch", link.RawDest, target),
+							})
+						}
 					}
 				}
 
