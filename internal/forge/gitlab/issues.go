@@ -470,10 +470,14 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		warnings         []string
 		acceptedBlockers []string
 	)
-	if len(in.AddBlockedBy) > 0 {
+	addBlockers := in.AddBlockedBy
+	if in.FilterBlockers != nil && len(addBlockers) > 0 {
+		addBlockers = in.FilterBlockers(forge.WorkItem{ID: fmt.Sprintf("#%d", rawCur.IID), Body: rawCur.Description}, addBlockers)
+	}
+	if len(addBlockers) > 0 {
 		var targetIIDs []int
-		seen := make(map[int]bool, len(in.AddBlockedBy))
-		for _, raw := range in.AddBlockedBy {
+		seen := make(map[int]bool, len(addBlockers))
+		for _, raw := range addBlockers {
 			tNum, pErr := parseGitLabIssueNumber(raw)
 			if pErr != nil {
 				return forge.WorkItem{}, pErr

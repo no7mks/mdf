@@ -827,11 +827,6 @@ func (c *Client) CreateWorkItem(ctx context.Context, in forge.CreateWorkItemInpu
 // UpdateWorkItem updates an existing GitHub issue using UpdateIssueInput / SetIssueStatusInput
 // after checking viewer capabilities, then reads back the real state.
 func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateWorkItemInput) (forge.WorkItem, error) {
-	cur, err := c.GetWorkItem(ctx, id)
-	if err != nil {
-		return cur, err
-	}
-
 	var (
 		meta          ghRepoMeta
 		metaLoaded    bool
@@ -842,6 +837,19 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		statusID      string
 		issueTypeID   string
 	)
+	cur, err := c.GetWorkItem(ctx, id)
+	if err != nil {
+		// Allow managed provenance-only BodyTransform when ONLY sub-relations are truncated
+		// and identity, body, and update capability are intact.
+		if cur.ID != "" && cur.NodeID != "" && cur.SyncState != forge.SyncSynced &&
+			in.Title == nil && in.Body == nil && in.Kind == nil && in.Status == nil &&
+			len(in.AddBlockedBy) == 0 && in.BodyTransform != nil {
+			degraded = true
+			warnings = forge.AppendUniqueWarning(warnings, err.Error())
+		} else {
+			return cur, err
+		}
+	}
 	loadMeta := func() error {
 		if metaLoaded {
 			return nil
@@ -914,9 +922,13 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeAuth, fmt.Sprintf("viewer lacks viewerCanUpdate permission on %s", cur.ID))
 	}
 
+	addBlockers := in.AddBlockedBy
+	if in.FilterBlockers != nil && len(addBlockers) > 0 {
+		addBlockers = in.FilterBlockers(cur, addBlockers)
+	}
 	var wantBlockers []string
 	var missingBlockers []string
-	if len(in.AddBlockedBy) > 0 {
+	if len(addBlockers) > 0 {
 		existingBlockers := make(map[string]bool, len(cur.BlockedBy))
 		for _, b := range cur.BlockedBy {
 			if b.Repo != "" {
@@ -924,8 +936,8 @@ func (c *Client) UpdateWorkItem(ctx context.Context, id string, in forge.UpdateW
 			}
 			existingBlockers[b.ID] = true
 		}
-		seen := make(map[string]bool, len(in.AddBlockedBy))
-		for _, raw := range in.AddBlockedBy {
+		seen := make(map[string]bool, len(addBlockers))
+		for _, raw := range addBlockers {
 			ref := c.FormatWorkItemRef(raw)
 			if ref == "" {
 				return forge.WorkItem{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("invalid GitHub blocker work item id %q", raw))

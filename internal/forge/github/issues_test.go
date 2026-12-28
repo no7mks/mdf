@@ -1012,6 +1012,71 @@ func TestGitHubAddBlockedByAndSingleItemIsolation(t *testing.T) {
 		t.Fatalf("GitHub UpdateWorkItem with truncated readback must preserve DependencyWrites=1 and AcceptedBlockers=[#1]: item=%+v err=%v", utItem, err)
 	}
 
+	// Managed provenance-only BodyTransform proceeds on single-item truncated blockedBy when identity/body/permissions are intact,
+	// while FilterBlockers returning nil skips addBlockedBy cleanly without false readback degradation.
+	updBodyCalls := 0
+	addFilteredCalls := 0
+	cTruncPatch := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				addFilteredCalls++
+				return forge.ExecResult{Stdout: []byte(`{"data":{"addBlockedBy":{"issue":{"id":"I_2"}}}}`)}, nil
+			}
+			if strings.Contains(call.Query, "updateIssue(") {
+				updBodyCalls++
+				return forge.ExecResult{Stdout: []byte(`{"data":{"updateIssue":{"issue":{"id":"I_2","number":2}}}}`)}, nil
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": "I_2", "number": 2, "title": "[FINAL] item", "body": "base\n", "state": "OPEN",
+						"viewerCanUpdate": true,
+						"status":          map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy":       map[string]any{"totalCount": 1, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						"subIssues":       map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	tpOut, err := cTruncPatch.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{
+		BodyTransform: func(latest string) (string, bool) { return latest + "patched", true },
+	})
+	if err != nil || updBodyCalls != 1 || tpOut.SyncState != forge.SyncPaginationIncomplete || !tpOut.Degraded {
+		t.Fatalf("truncated BodyTransform patch must succeed with degraded readback: calls=%d item=%+v err=%v", updBodyCalls, tpOut, err)
+	}
+	cFilter := &Client{
+		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},
+		Runner: &mockGQLRunner{handler: func(call gqlCall, _ int) (forge.ExecResult, error) {
+			if strings.Contains(call.Query, "addBlockedBy(") {
+				addFilteredCalls++
+			}
+			return forge.ExecResult{Stdout: mustJSON(t, map[string]any{
+				"data": map[string]any{"repository": map[string]any{
+					"planningStatuses": defaultPlanningStatuses(),
+					"issueTypes":       defaultIssueTypes(),
+					"issue": map[string]any{
+						"id": "I_2", "number": 2, "title": "[FINAL] item", "body": "no pending", "state": "OPEN",
+						"viewerCanUpdate": true,
+						"status":          map[string]any{"id": "IS_BACKLOG", "name": "Backlog"},
+						"blockedBy":       map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+						"subIssues":       map[string]any{"totalCount": 0, "pageInfo": map[string]any{"hasNextPage": false}, "nodes": []any{}},
+					},
+				}},
+			})}, nil
+		}},
+	}
+	fOut, err := cFilter.UpdateWorkItem(ctx, "#2", forge.UpdateWorkItemInput{
+		AddBlockedBy:   []string{"#1"},
+		FilterBlockers: func(forge.WorkItem, []string) []string { return nil },
+	})
+	if err != nil || addFilteredCalls != 0 || fOut.Degraded || len(fOut.AcceptedBlockers) != 0 {
+		t.Fatalf("FilterBlockers returning nil must skip write without degradation: calls=%d item=%+v err=%v", addFilteredCalls, fOut, err)
+	}
+
 	// 2) ListWorkItems isolates single-item blockedBy truncation without poisoning healthy items.
 	cIso := &Client{
 		Repo: forge.RepoRef{Host: "github.com", Owner: "acme-test", Name: "synth"},

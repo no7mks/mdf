@@ -47,6 +47,7 @@ type mockWorkItemClient struct {
 	hasDeps             bool
 	skipConfirmBlockers bool
 	addBlockedByCalls   int
+	onPreWriteHook      func(id string, it *forge.WorkItem)
 	onUpdateHook        func(id string, in forge.UpdateWorkItemInput, it *forge.WorkItem)
 	createSyncState     forge.SyncState
 	createBodyAppend    string
@@ -149,6 +150,15 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 	if !ok {
 		return forge.WorkItem{}, errcode.New(errcode.ErrForgeNotFound, "not found: "+id)
 	}
+	it.AcceptedBlockers = nil
+	it.DependencyWrites = 0
+	if m.onPreWriteHook != nil {
+		m.onPreWriteHook(id, &it)
+	}
+	addBlockers := in.AddBlockedBy
+	if in.FilterBlockers != nil && len(addBlockers) > 0 {
+		addBlockers = in.FilterBlockers(it, addBlockers)
+	}
 	if in.Title != nil {
 		it.Title = *in.Title
 	}
@@ -165,7 +175,7 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 	if in.Status != nil {
 		it.Status = *in.Status
 	}
-	if len(in.AddBlockedBy) > 0 {
+	if len(addBlockers) > 0 {
 		m.addBlockedByCalls++
 		if !m.skipConfirmBlockers {
 			have := make(map[string]bool, len(it.BlockedBy))
@@ -175,7 +185,7 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 				}
 			}
 			var accepted []string
-			for _, bid := range in.AddBlockedBy {
+			for _, bid := range addBlockers {
 				if have[bid] {
 					continue
 				}
@@ -197,8 +207,8 @@ func (m *mockWorkItemClient) UpdateWorkItem(_ context.Context, id string, in for
 				}
 			}
 		} else {
-			it.DependencyWrites = len(in.AddBlockedBy)
-			it.AcceptedBlockers = append([]string(nil), in.AddBlockedBy...)
+			it.DependencyWrites = len(addBlockers)
+			it.AcceptedBlockers = append([]string(nil), addBlockers...)
 			it.Degraded = true
 			it.Warnings = forge.AppendUniqueWarning(it.Warnings, "simulated unconfirmed blockers")
 		}
@@ -2877,6 +2887,50 @@ func TestGitIssue178Review1Regressions(t *testing.T) {
 	r22, err := Run(context.Background(), Options{RepoRoot: repoR22, Apply: true, Unpinned: true, RepoSlug: "synth/r22", Client: mR22})
 	if err != nil || r22.WorkItems.Created != 1 || r22.WorkItems.DependenciesAdded != 0 || len(mR22.items[p22_1.ID].BlockedBy) != 0 {
 		t.Fatalf("R2-2 must respect explicit token removal when target is later created: res=%+v item=%+v err=%v", r22, mR22.items[p22_1.ID], err)
+	}
+
+	// R4: latest pre-write GET wins (converged observed blocker is noop, explicit clear skips write,
+	// changed repo_id provenance skips both blocker and body patch).
+	for _, scenario := range []string{"converged", "explicit-clear", "changed-owner"} {
+		t.Run("R4/"+scenario, func(t *testing.T) {
+			mR4 := newMockWorkItemClient()
+			mR4.hasDeps = true
+			if _, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4-" + scenario, Client: mR4}); err != nil {
+				t.Fatal(err)
+			}
+			x1 := findBySrc(mR4, "prp-0001")
+			x2 := findBySrc(mR4, "prp-0002")
+			x2.BlockedBy = nil
+			x2.DependencyState = forge.DepClear
+			x2.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(x2.Body, []string{x1.ID + ":pending"})
+			mR4.items[x2.ID] = x2
+			mR4.onPreWriteHook = func(id string, it *forge.WorkItem) {
+				if id != x2.ID {
+					return
+				}
+				switch scenario {
+				case "converged":
+					it.BlockedBy = []forge.BlockerRef{{ID: x1.ID, State: "open"}}
+					it.DependencyState = forge.DepBlocked
+					it.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(it.Body, nil)
+				case "explicit-clear":
+					it.Body, _ = workitem.ReplaceProvenanceUnverifiedDeps(it.Body, nil)
+				case "changed-owner":
+					it.Body = strings.Replace(it.Body, "repo_id=synth--r4-"+scenario, "repo_id=other--project", 1)
+				}
+			}
+			depB := mR4.addBlockedByCalls
+			r4, err := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true, RepoSlug: "synth/r4-" + scenario, Client: mR4})
+			if err != nil {
+				t.Fatalf("R4/%s err: %v", scenario, err)
+			}
+			if !r4.Noop || r4.Applied || r4.WorkItems.Updated != 0 || r4.WorkItems.DependenciesWritten != 0 || mR4.addBlockedByCalls != depB {
+				t.Fatalf("R4/%s must be zero-write noop: res=%+v dep %d->%d", scenario, r4, depB, mR4.addBlockedByCalls)
+			}
+			if scenario == "changed-owner" && !strings.Contains(mR4.items[x2.ID].Body, "repo_id=other--project") {
+				t.Fatalf("R4/changed-owner mutated other repo provenance: %s", mR4.items[x2.ID].Body)
+			}
+		})
 	}
 
 	// R2-4: moving prp-0001 to archive as released clears stale #1:unsupported marker on #2 so tree/start pass.

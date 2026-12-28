@@ -387,7 +387,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 
-	hasExternalWrites := wiSummary.LocalJotsCreated > 0 || wiSummary.Created > 0 || wiSummary.Updated > 0 || wiSummary.DependenciesAdded > 0 || wiSummary.DependenciesWritten > 0
+	hasExternalWrites := wiSummary.LocalJotsCreated > 0 || wiSummary.Created > 0 || wiSummary.Updated > 0 || wiSummary.DependenciesWritten > 0
 	rollbackWithStatus := func(rollback func(), cause error) (Result, error) {
 		rollback()
 		res.LocalRolledBack = true
@@ -1032,10 +1032,7 @@ func reconcileUnverifiedDeps(
 		return nil
 	}
 	satisfiedSources := make(map[string]bool, len(srcDeps))
-	satisfiedRemoteIDs := make(map[string]bool, len(landedRemoteIDs)+len(srcDeps))
-	for rid := range landedRemoteIDs {
-		satisfiedRemoteIDs[rid] = true
-	}
+	satisfiedRemoteIDs := make(map[string]bool, len(srcDeps))
 	for _, dp := range srcDeps {
 		if dp.Status == "satisfied" && dp.TargetSourceID != "" {
 			satisfiedSources[dp.TargetSourceID] = true
@@ -1052,7 +1049,7 @@ func reconcileUnverifiedDeps(
 			continue
 		}
 		// Directly matched same-repo remote ID token (e.g. #1:pending, #1:unsupported, #1:unconfirmed).
-		if confirmed[target] || satisfiedRemoteIDs[target] {
+		if confirmed[target] || landedRemoteIDs[target] || satisfiedRemoteIDs[target] {
 			continue
 		}
 		if rm, ok := remoteByID[target]; ok && strings.EqualFold(rm.State, "closed") {
@@ -1330,21 +1327,49 @@ func convergeWorkItems(
 		}
 	}
 
-	syncNativeBlockers := func(rec *passRecord, blockers []string, plansByRemote map[string]DependencyPlan) (confirmed, unconfirmed, writtenUnconfirmed map[string]bool, wrote bool, err error) {
-		updated, uErr := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{AddBlockedBy: blockers})
+	hasSameIdentity := func(rec *passRecord, body string) bool {
+		p, ok := workitem.ParseImportProvenance(body)
+		return ok && p.RepoID == repoID && p.SourceKind == rec.src.SourceKind && p.SourceID == rec.src.SourceID
+	}
+
+	syncNativeBlockers := func(rec *passRecord, blockers []string, plansByRemote map[string]DependencyPlan) (confirmed, unconfirmed, writtenUnconfirmed map[string]bool, wrote, identityChanged bool, err error) {
+		in := forge.UpdateWorkItemInput{AddBlockedBy: blockers}
+		activeBlockers := blockers
+		if !rec.createdThisRun {
+			in.FilterBlockers = func(cur forge.WorkItem, req []string) []string {
+				if !hasSameIdentity(rec, cur.Body) {
+					identityChanged = true
+					activeBlockers = nil
+					return nil
+				}
+				curUnv := workitem.ParseProvenanceUnverifiedDeps(cur.Body)
+				var keep []string
+				for _, tid := range req {
+					dp := plansByRemote[tid]
+					if hasProvenanceToken(curUnv, tid, "pending") || hasUnverifiedSourceToken(curUnv, dp.TargetSourceID) {
+						keep = append(keep, tid)
+					}
+				}
+				activeBlockers = keep
+				return keep
+			}
+		}
+		updated, uErr := client.UpdateWorkItem(ctx, rec.remote.ID, in)
 		if uErr != nil {
-			return nil, nil, nil, false, uErr
+			return nil, nil, nil, false, false, uErr
 		}
 		rec.remote = updated
 		remoteByID[updated.ID] = updated
+		if identityChanged {
+			rec.driftedFields = append(rec.driftedFields, "provenance")
+			warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("remote work item %s provenance changed (expected %s/%s/%s); skipped blocker write", rec.remote.ID, repoID, rec.src.SourceKind, rec.src.SourceID))
+			return blockedByIDSet(updated), nil, nil, false, true, nil
+		}
 		accepted := make(map[string]bool, len(updated.AcceptedBlockers))
 		for _, id := range updated.AcceptedBlockers {
 			accepted[id] = true
 		}
 		writtenCount := len(updated.AcceptedBlockers)
-		if updated.DependencyWrites > writtenCount {
-			writtenCount = updated.DependencyWrites
-		}
 		summary.DependenciesWritten += writtenCount
 		for _, w := range updated.Warnings {
 			warnings = forge.AppendUniqueWarning(warnings, w)
@@ -1355,7 +1380,7 @@ func convergeWorkItems(
 		unconfirmed = make(map[string]bool)
 		writtenUnconfirmed = make(map[string]bool)
 		confirmedCount := 0
-		for _, tid := range blockers {
+		for _, tid := range activeBlockers {
 			if !incomplete && confirmed[tid] {
 				confirmedCount++
 				continue
@@ -1380,21 +1405,30 @@ func convergeWorkItems(
 				warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("native dependency readback did not confirm %d blocker(s) on %s (source_id=%s)", len(unconfirmed), rec.remote.ID, rec.src.SourceID))
 			}
 		}
-		return confirmed, unconfirmed, writtenUnconfirmed, writtenCount > 0 || confirmedCount > 0, nil
+		return confirmed, unconfirmed, writtenUnconfirmed, writtenCount > 0, false, nil
 	}
 
-	patchManagedBody := func(rec *passRecord, confirmed, unconfirmed, writtenUnconfirmed map[string]bool, finalBody string, allowFullOverwriteIfMatches string) (wrote bool, err error) {
+	patchManagedBody := func(rec *passRecord, confirmed, unconfirmed, writtenUnconfirmed map[string]bool, finalBody string, allowFullOverwriteIfMatches string) (wrote, identityChanged bool, err error) {
+		if !hasSameIdentity(rec, rec.remote.Body) {
+			rec.driftedFields = append(rec.driftedFields, "provenance")
+			warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("remote work item %s provenance changed (expected %s/%s/%s); skipped managed marker patch", rec.remote.ID, repoID, rec.src.SourceKind, rec.src.SourceID))
+			return false, true, nil
+		}
 		latestUnv := workitem.ParseProvenanceUnverifiedDeps(rec.remote.Body)
 		nextUnv := reconcileUnverifiedDeps(latestUnv, confirmed, unconfirmed, writtenUnconfirmed, resolvedIDs, landedRemoteIDs, remoteByID, an, rec.src.Dependencies)
 		rec.unverifiedDeps = latestUnv
 		needTransform := !sameStringSlice(latestUnv, nextUnv) || (allowFullOverwriteIfMatches != "" && rec.remote.Body == allowFullOverwriteIfMatches && finalBody != rec.remote.Body)
 		if !needTransform {
-			return false, nil
+			return false, false, nil
 		}
 		appliedTransform := false
 		var appliedUnv []string
 		updated, uErr := client.UpdateWorkItem(ctx, rec.remote.ID, forge.UpdateWorkItemInput{
 			BodyTransform: func(latest string) (string, bool) {
+				if !hasSameIdentity(rec, latest) {
+					identityChanged = true
+					return "", false
+				}
 				if allowFullOverwriteIfMatches != "" && latest == allowFullOverwriteIfMatches {
 					if finalBody == latest {
 						return "", false
@@ -1417,16 +1451,21 @@ func convergeWorkItems(
 			},
 		})
 		if uErr != nil {
-			return false, uErr
+			return false, false, uErr
 		}
 		rec.remote = updated
 		remoteByID[updated.ID] = updated
+		if identityChanged {
+			rec.driftedFields = append(rec.driftedFields, "provenance")
+			warnings = forge.AppendUniqueWarning(warnings, fmt.Sprintf("remote work item %s provenance changed (expected %s/%s/%s); skipped managed marker patch", rec.remote.ID, repoID, rec.src.SourceKind, rec.src.SourceID))
+			return false, true, nil
+		}
 		if appliedTransform {
 			rec.unverifiedDeps = appliedUnv
-			return true, nil
+			return true, false, nil
 		}
 		rec.unverifiedDeps = workitem.ParseProvenanceUnverifiedDeps(updated.Body)
-		return false, nil
+		return false, false, nil
 	}
 
 	// Pass 2: Safe cross-item link backfill, native dependency sync & readback,
@@ -1516,42 +1555,47 @@ func convergeWorkItems(
 			unconfirmedIDs     map[string]bool
 			writtenUnconfirmed map[string]bool
 			didUpdate          bool
+			identityChanged    bool
 		)
 		if len(blockersToSync) > 0 {
 			var syncErr error
-			confirmed, unconfirmedIDs, writtenUnconfirmed, didUpdate, syncErr = syncNativeBlockers(rec, blockersToSync, plansByRemote)
+			confirmed, unconfirmedIDs, writtenUnconfirmed, didUpdate, identityChanged, syncErr = syncNativeBlockers(rec, blockersToSync, plansByRemote)
 			if syncErr != nil {
 				return summary, warnings, syncErr
 			}
 		}
 
 		finalBody, finalUnv := renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
-		if rec.remote.SyncState == forge.SyncSynced {
-			bodyWrote, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, finalBody, allowFullOverwrite)
-			if pErr != nil {
-				return summary, warnings, pErr
-			}
-			if bodyWrote {
-				didUpdate = true
-			}
-			if rec.createdThisRun && len(rec.unverifiedDeps) == 0 && len(finalUnv) > 0 && allowFullOverwrite != "" && rec.remote.Body == allowFullOverwrite {
-				rec.unverifiedDeps = finalUnv
-			}
-		} else if len(writtenUnconfirmed) > 0 {
-			// Even when /links readback truncated right after POST 201, mark ONLY the accepted
-			// targets as :unconfirmed on the adapter's fresh pre-PUT body so later explicit
-			// removal of those blockers is never undone by a blind resend.
-			bodyWrote, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, "", "")
-			if pErr != nil {
-				return summary, warnings, pErr
-			}
-			if bodyWrote {
-				didUpdate = true
+		if !identityChanged {
+			if rec.remote.SyncState == forge.SyncSynced {
+				bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, finalBody, allowFullOverwrite)
+				if pErr != nil {
+					return summary, warnings, pErr
+				}
+				identityChanged = idCh
+				if bodyWrote {
+					didUpdate = true
+				}
+				if !identityChanged && rec.createdThisRun && len(rec.unverifiedDeps) == 0 && len(finalUnv) > 0 && allowFullOverwrite != "" && rec.remote.Body == allowFullOverwrite {
+					rec.unverifiedDeps = finalUnv
+				}
+			} else if len(writtenUnconfirmed) > 0 {
+				// Even when /links or blockedBy readback truncated right after write acceptance,
+				// mark ONLY the accepted targets as :unconfirmed on the adapter's fresh pre-PUT body
+				// so later explicit removal of those blockers is never undone by a blind resend.
+				bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, "", "")
+				if pErr != nil {
+					return summary, warnings, pErr
+				}
+				identityChanged = idCh
+				if bodyWrote {
+					didUpdate = true
+				}
 			}
 		}
 
 		// Reconcile if the final complete readback after PUT now confirms previously unconfirmed blocker(s).
-		if rec.remote.SyncState == forge.SyncSynced && len(unconfirmedIDs) > 0 {
+		if !identityChanged && rec.remote.SyncState == forge.SyncSynced && len(unconfirmedIDs) > 0 {
 			finalConfirmed := blockedByIDSet(rec.remote)
 			var newlyConfirmed []string
 			for tid := range unconfirmedIDs {
@@ -1575,17 +1619,18 @@ func convergeWorkItems(
 				rec.pendingDependencies = filtered
 				summary.DependenciesAdded += len(newlyConfirmed)
 				confirmed = finalConfirmed
-				bodyWrote, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, "", "")
+				bodyWrote, idCh, pErr := patchManagedBody(rec, confirmed, unconfirmedIDs, writtenUnconfirmed, "", "")
 				if pErr != nil {
 					return summary, warnings, pErr
 				}
+				identityChanged = idCh
 				if bodyWrote {
 					didUpdate = true
 				}
 				finalBody, _ = renderItemBody(rec.src, repoID, an, client, resolvedIDs, remoteByID, supportsNativeDeps, confirmed, nil, unconfirmedIDs)
 			}
 		}
-		if !rec.createdThisRun && rec.remote.SyncState == forge.SyncSynced && rec.remote.Body != finalBody {
+		if !identityChanged && !rec.createdThisRun && rec.remote.SyncState == forge.SyncSynced && rec.remote.Body != finalBody {
 			rec.driftedFields = append(rec.driftedFields, "body")
 		}
 
