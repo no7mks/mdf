@@ -291,7 +291,8 @@ modules:
 		t.Fatalf("expected required_tests_unmet and repo=2, got reason=%q repo=%d", rep2.Reason, readCounter171(t, cntDir, "repo"))
 	}
 
-	// 3. Only mod-b changed (not external_state) and no flag reset: repo uses non-external scope once restored.
+	// 3. Only mod-b changed (not external_state): repo MUST still be treated as external_state
+	// because repo verification consumes the entire repo including mod-a (which has external_state=true).
 	if err := os.WriteFile(flagFile, []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -299,16 +300,156 @@ modules:
 	if err != nil || !rep3.OK || readCounter171(t, cntDir, "repo") != 3 {
 		t.Fatalf("recovery failed: rep=%+v repo=%d err=%v", rep3, readCounter171(t, cntDir, "repo"), err)
 	}
-	// Advance base so mod-b alone changes -> repo hits cache because mod-b has external_state=false and rv.ExternalState=false.
 	runGit(t, repo, "checkout", "v4")
 	runGit(t, repo, "merge", "--no-ff", "-m", "merge base", "feat/test")
 	runGit(t, repo, "checkout", "-b", "feat/mod-b-only")
+	writeFileRel(t, repo, "pkg/b/b.go", "package b\n// edit b only\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "edit b only")
 	ri, eff, pr = probeAndOpts(t, repo)
-	cc, err := CheckCache(Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Modules: []string{"mod-b"}})
-	if err != nil {
-		t.Fatalf("CheckCache mod-b failed: %v", err)
+	// First run on feat/mod-b-only succeeds and writes real green cache.Repo.
+	repB1, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RequiredTests: req})
+	if err != nil || !repB1.OK || readCounter171(t, cntDir, "repo") != 4 {
+		t.Fatalf("mod-b-only initial run failed: rep=%+v repo=%d err=%v", repB1, readCounter171(t, cntDir, "repo"), err)
 	}
-	if cc.RepoVerification == nil || cc.RepoVerification.CacheMissReason == "external_state" {
-		t.Fatalf("mod-b-only check must not treat repo as external_state: %+v", cc.RepoVerification)
+	// Now break external flag with zero Git change -> incremental verify MUST re-run repo and fail!
+	if err := os.WriteFile(flagFile, []byte("skip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repB2, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RequiredTests: req})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if repB2.Reason != "required_tests_unmet" || readCounter171(t, cntDir, "repo") != 5 {
+		t.Fatalf("mod-b-only broken external must re-run repo and fail required_tests_unmet: rep=%+v repo=%d", repB2, readCounter171(t, cntDir, "repo"))
+	}
+}
+
+func TestVerify171MkdirTempFailureProtectsRepoRootAndRecovers(t *testing.T) {
+	cntDir := t.TempDir()
+	repo := initTwoModRepo(t, `trunk: v4
+merge_mode: local
+verification:
+  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo")+`; printf '<testsuite name=\"a\"><testcase name=\"T\"/></testsuite>' > \"$MDF_JUNIT_XML\""
+modules:
+  mod-a:
+    path: pkg/a
+  mod-b:
+    path: pkg/b
+`)
+	writeFileRel(t, repo, "junit.xml", "original\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "track root junit.xml")
+	writeFileRel(t, repo, "pkg/a/a.go", "package a\n// edit\n")
+
+	origTmp := os.Getenv("TMPDIR")
+	absentTmp := filepath.Join(t.TempDir(), "does-not-exist")
+	t.Setenv("TMPDIR", absentTmp)
+
+	ri, eff, pr := probeAndOpts(t, repo)
+	repFail, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if readCounter171(t, cntDir, "repo") != 0 {
+		t.Fatalf("must not dispatch command when MkdirTemp fails, got count=%d", readCounter171(t, cntDir, "repo"))
+	}
+	if repFail.RepoVerification == nil || repFail.RepoVerification.Reason != "temp_dir_error" {
+		t.Fatalf("expected temp_dir_error, got %+v", repFail.RepoVerification)
+	}
+	gotXML, _ := os.ReadFile(filepath.Join(repo, "junit.xml"))
+	if string(gotXML) != "original\n" {
+		t.Fatalf("tracked repo-root junit.xml was overwritten: %q", string(gotXML))
+	}
+
+	// Restore TMPDIR -> recovers cleanly in place.
+	t.Setenv("TMPDIR", origTmp)
+	repOK, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr})
+	if err != nil || !repOK.OK || readCounter171(t, cntDir, "repo") != 1 {
+		t.Fatalf("recovery after restoring TMPDIR failed: rep=%+v cnt=%d err=%v", repOK, readCounter171(t, cntDir, "repo"), err)
+	}
+}
+
+func TestVerify171DropOverrideInvalidatesDigestAndRepoRerunFoldsOnce(t *testing.T) {
+	cntDir := t.TempDir()
+	buildFlag := filepath.Join(t.TempDir(), "build.flag")
+	_ = os.WriteFile(buildFlag, []byte("bad"), 0o644)
+	repo := initTwoModRepo(t, `trunk: v4
+merge_mode: local
+verification:
+  build_cmd: "echo x >> `+filepath.Join(cntDir, "global_build")+`"
+modules:
+  mod-a:
+    path: pkg/a
+    build_cmd: "echo x >> `+filepath.Join(cntDir, "build_a")+` && grep -qx ok `+buildFlag+`"
+  mod-b:
+    path: pkg/b
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "test_b")+`"
+`)
+	writeFileRel(t, repo, "pkg/a/a.go", "package a\n// edit\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "edit a")
+
+	// 1. Initial full pass with global build override.
+	ri, eff, pr := probeAndOpts(t, repo)
+	if _, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil {
+		t.Fatalf("initial full pass failed: %v", err)
+	}
+	// 2. Drop top-level build_cmd override -> mod-a digest MUST change and catch failing build_a!
+	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
+merge_mode: local
+modules:
+  mod-a:
+    path: pkg/a
+    build_cmd: "echo x >> `+filepath.Join(cntDir, "build_a")+` && grep -qx ok `+buildFlag+`"
+  mod-b:
+    path: pkg/b
+    test_cmd: "echo x >> `+filepath.Join(cntDir, "test_b")+`"
+`)
+	ri, eff, pr = probeAndOpts(t, repo)
+	repFail, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	if readCounter171(t, cntDir, "build_a") != 1 {
+		t.Fatalf("dropping override must invalidate digest and run build_a, got %d (rep=%+v)", readCounter171(t, cntDir, "build_a"), repFail)
+	}
+	_ = os.WriteFile(buildFlag, []byte("ok"), 0o644)
+	if _, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil {
+		t.Fatalf("recovery failed: %v", err)
+	}
+
+	// 3. Repo-level --rerun-failed folds two-module XML failures into ONE repo execution and overwrites cache.Repo on failure.
+	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
+merge_mode: local
+verification:
+  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo_rerun")+`; printf '<testsuite name=\"r\"><testcase name=\"T\"/></testsuite>' > \"$MDF_JUNIT_XML\""
+modules:
+  mod-a:
+    path: pkg/a
+  mod-b:
+    path: pkg/b
+`)
+	ri, eff, pr = probeAndOpts(t, repo)
+	if _, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true}); err != nil {
+		t.Fatalf("repo full pass failed: %v", err)
+	}
+	bothXML := filepath.Join(t.TempDir(), "both.xml")
+	_ = os.WriteFile(bothXML, []byte(`<testsuite><testcase name="TA" file="pkg/a/a.go"><failure/></testcase><testcase name="TB" file="pkg/b/b.go"><failure/></testcase></testsuite>`), 0o644)
+	rRep, err := Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RerunFailed: true, JUnitPath: bothXML})
+	if err != nil || !rRep.OK || readCounter171(t, cntDir, "repo_rerun") != 2 {
+		t.Fatalf("expected single folded repo rerun (count=2), got count=%d rep=%+v err=%v", readCounter171(t, cntDir, "repo_rerun"), rRep, err)
+	}
+	// Failing rerun must overwrite cache.Repo to failed.
+	writeFileRel(t, repo, ".mdf/config.yaml", `trunk: v4
+merge_mode: local
+verification:
+  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo_rerun")+`; printf '<testsuite name=\"r\" failures=\"1\"><testcase name=\"T\"><failure/></testcase></testsuite>' > \"$MDF_JUNIT_XML\""
+modules:
+  mod-a:
+    path: pkg/a
+  mod-b:
+    path: pkg/b
+`)
+	ri, eff, pr = probeAndOpts(t, repo)
+	_, err = Run(context.Background(), Options{Repo: ri, EffectiveConfig: eff, Probe: pr, RerunFailed: true, JUnitPath: bothXML})
+	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	cc, _ := CheckCache(Options{Repo: ri, EffectiveConfig: eff, Probe: pr, Full: true})
+	if cc.AllCached {
+		t.Fatal("failed repo rerun must invalidate cache.Repo")
 	}
 }

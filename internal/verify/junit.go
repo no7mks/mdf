@@ -1166,3 +1166,137 @@ func extractRecordedTestsFromParsedJUnit(targets []string, parsed junitParseResu
 	}
 	return out
 }
+
+func repoRecordedTestKey(modName, testName string) string {
+	return modName + "\x00" + testName
+}
+
+func pkgOwnerModule(rawPkg, goModPath string, mods map[string]config.ModuleConfig) string {
+	bestMod := ""
+	bestLen := -1
+	s := strings.TrimSpace(strings.ReplaceAll(rawPkg, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	for _, cand := range candidateRepoPaths(s, goModPath) {
+		if m, mlen, matched := longestModuleMatch(cand, mods); matched {
+			if mlen > bestLen || (mlen == bestLen && (bestMod == "" || m < bestMod)) {
+				bestMod = m
+				bestLen = mlen
+			}
+		}
+	}
+	return bestMod
+}
+
+func junitCaseOwnerModule(c junitCaseStatus, goModPath string, mods map[string]config.ModuleConfig) string {
+	for _, raw := range []string{c.File, c.Classname, c.SuitePackage, c.SuiteName} {
+		if owner := pkgOwnerModule(raw, goModPath, mods); owner != "" {
+			return owner
+		}
+	}
+	return ""
+}
+
+func extractRepoRecordedTestsFromGoJSON(
+	reqByMod map[string][]string,
+	summary goTestJSONSummary,
+	parseErr error,
+	goModPath string,
+	mods map[string]config.ModuleConfig,
+) map[string]string {
+	out := make(map[string]string)
+	for modName, tests := range reqByMod {
+		for _, t := range tests {
+			if parseErr != nil {
+				out[repoRecordedTestKey(modName, t)] = "missing"
+				continue
+			}
+			q := matchGoPkgQualifier(t, goModPath)
+			ownedByOther := func(pkg string) bool {
+				owner := pkgOwnerModule(pkg, goModPath, mods)
+				return owner != "" && owner != modName
+			}
+			litFound := false
+			best := "missing"
+			for k := range summary.FailedByPkgTest {
+				if k.Test == t && !ownedByOther(k.Pkg) {
+					litFound = true
+					best = worstTestStatus(best, "failed")
+				}
+			}
+			for k := range summary.SkippedByPkgTest {
+				if k.Test == t && !ownedByOther(k.Pkg) {
+					litFound = true
+					best = worstTestStatus(best, "skipped")
+				}
+			}
+			for k := range summary.PassedByPkgTest {
+				if k.Test == t && !summary.BadByPkgTest[k] && !ownedByOther(k.Pkg) {
+					litFound = true
+					best = worstTestStatus(best, "passed")
+				}
+			}
+			if litFound {
+				out[repoRecordedTestKey(modName, t)] = best
+				continue
+			}
+			switch {
+			case q.HasColon:
+				key := pkgTestKey{Pkg: q.PkgImport, Test: q.TestName}
+				switch {
+				case summary.FailedByPkgTest[key]:
+					best = "failed"
+				case summary.SkippedByPkgTest[key]:
+					best = "skipped"
+				case summary.PassedByPkgTest[key] && !summary.BadByPkgTest[key]:
+					best = "passed"
+				}
+			case q.IsGoDot:
+				for k := range summary.FailedByPkgTest {
+					if k.Pkg+"."+k.Test == t {
+						best = worstTestStatus(best, "failed")
+					}
+				}
+				for k := range summary.SkippedByPkgTest {
+					if k.Pkg+"."+k.Test == t {
+						best = worstTestStatus(best, "skipped")
+					}
+				}
+				for k := range summary.PassedByPkgTest {
+					if k.Pkg+"."+k.Test == t && !summary.BadByPkgTest[k] {
+						best = worstTestStatus(best, "passed")
+					}
+				}
+			}
+			out[repoRecordedTestKey(modName, t)] = best
+		}
+	}
+	return out
+}
+
+func extractRepoRecordedTestsFromParsedJUnit(
+	reqByMod map[string][]string,
+	parsed junitParseResult,
+	goModPath string,
+	mods map[string]config.ModuleConfig,
+) map[string]string {
+	out := make(map[string]string)
+	for modName, tests := range reqByMod {
+		if len(tests) == 0 {
+			continue
+		}
+		var eligible []junitCaseStatus
+		for _, c := range parsed.Cases {
+			owner := junitCaseOwnerModule(c, goModPath, mods)
+			if owner == "" || owner == modName {
+				eligible = append(eligible, c)
+			}
+		}
+		modRes := extractRecordedTestsFromParsedJUnit(tests, junitParseResult{Cases: eligible}, goModPath)
+		for _, t := range tests {
+			out[repoRecordedTestKey(modName, t)] = modRes[t]
+		}
+	}
+	return out
+}

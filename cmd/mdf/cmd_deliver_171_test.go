@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,26 +13,6 @@ import (
 	"github.com/no7mks/mdf/internal/testutil"
 	"github.com/no7mks/mdf/internal/verify"
 )
-
-func runMdfCLI171(t *testing.T, bin, dir string, args ...string) (stdout, stderr string, exitCode int) {
-	t.Helper()
-	cmd := exec.Command(bin, args...)
-	cmd.Dir = dir
-	cfgHome := filepath.Join(t.TempDir(), "mdf-cfg")
-	cmd.Env = append(os.Environ(), "MDF_CONFIG_HOME="+cfgHome, "XDG_CONFIG_HOME="+cfgHome, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	err := cmd.Run()
-	if err != nil {
-		if ee, ok := err.(*exec.ExitError); ok {
-			exitCode = ee.ExitCode()
-		} else {
-			t.Fatalf("exec mdf %v failed: %v", args, err)
-		}
-	}
-	return outBuf.String(), errBuf.String(), exitCode
-}
 
 func TestCLI171DeliverExternalStateNoLoopAndNarrowBlock(t *testing.T) {
 	bin := getSharedDeliveryBin(t)
@@ -87,7 +66,7 @@ modules:
 	}
 
 	// 1. First verify --full succeeds (a=1, b=1).
-	stdout, stderr, code := runMdfCLI171(t, bin, repo, "verify", "--full")
+	code, stdout, stderr := runCLIWithEnv(t, bin, repo, nil, "verify", "--full")
 	if code != 0 {
 		t.Fatalf("verify --full failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
@@ -99,31 +78,35 @@ modules:
 	if err := os.WriteFile(flagFile, []byte("bad"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "status")
+	snapStatus := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "status")
 	if code != 0 {
 		t.Fatalf("status failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
+	testutil.AssertRepoUnchanged(t, repo, snapStatus)
 	if readCnt("a") != 1 || readCnt("b") != 1 {
 		t.Fatalf("status must not execute tests: got a=%d b=%d", readCnt("a"), readCnt("b"))
 	}
 
-	// 3. `deliver --yolo` MUST re-run mod-a (external_state) and block, while mod-b hits cache (a=2, b=1).
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "deliver", "--yolo")
+	// 3. `next` / `deliver --once` MUST also re-run mod-a (external_state) and block, while mod-b stays cached (a=2, b=1).
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "next")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, verify.ErrVerifyFailed)
 	if readCnt("a") != 2 || readCnt("b") != 1 {
-		t.Fatalf("want a=2 b=1 after broken external deliver, got a=%d b=%d", readCnt("a"), readCnt("b"))
+		t.Fatalf("want a=2 b=1 after broken external next, got a=%d b=%d", readCnt("a"), readCnt("b"))
 	}
 
-	// 4. `merge --dry-run` is blocked (failed cache) with stdout == "".
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "merge", "--dry-run")
+	// 4. `merge --dry-run` is blocked (failed cache) with stdout == "" and zero repo mutation.
+	snapMerge := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "merge", "--dry-run")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, repo, snapMerge)
 
 	// 5. Fix external flag: `deliver --yolo` runs mod-a EXACTLY ONCE (a=3, b=1), passes both W and H in same invocation,
 	// and advances past verify to awaiting_agent (code-review) with ZERO loop rerun!
 	if err := os.WriteFile(flagFile, []byte("ok"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "deliver", "--yolo")
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "deliver", "--yolo")
 	if code != 0 {
 		t.Fatalf("deliver recovery failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
@@ -153,16 +136,17 @@ func TestCLI171RepoVerificationNarrowBlocksMergeDryRunAndInvalidConfig(t *testin
 	runGitDel(t, repo, "branch", "-M", "master")
 	writeFileDel(t, repo, "mod-a/a.go", "package moda\n")
 	writeFileDel(t, repo, "mod-b/b.go", "package modb\n")
-	writeFileDel(t, repo, ".mdf/config.yaml", `trunk: master
+	validCfg := `trunk: master
 merge_mode: local
 verification:
-  test_cmd: "echo x >> `+filepath.Join(cntDir, "repo")+`"
+  test_cmd: "echo x >> ` + filepath.Join(cntDir, "repo") + `"
 modules:
   mod-a:
     path: mod-a
   mod-b:
     path: mod-b
-`)
+`
+	writeFileDel(t, repo, ".mdf/config.yaml", validCfg)
 	runGitDel(t, repo, "add", ".")
 	runGitDel(t, repo, "commit", "-m", "init")
 	runGitDel(t, repo, "checkout", "-b", "feat/narrow-171")
@@ -171,17 +155,26 @@ modules:
 	runGitDel(t, repo, "commit", "-m", "feat: edit mod-a")
 
 	// Narrow verify passes visually but does not grant repo green.
-	stdout, stderr, code := runMdfCLI171(t, bin, repo, "verify", "--module", "mod-a")
+	code, stdout, stderr := runCLIWithEnv(t, bin, repo, nil, "verify", "--module", "mod-a")
 	if code != 0 {
 		t.Fatalf("narrow verify failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
 	}
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "merge", "--dry-run")
+	snapNarrow := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "merge", "--dry-run")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, repo, snapNarrow)
 
-	// Invalid config returns ERR_CONFIG_INVALID, stdout == "", zero mutation.
+	// #103 paired negative: invalid config returns ERR_CONFIG_INVALID, stdout == "", zero mutation,
+	// then restoring valid config succeeds in the same repo.
 	writeFileDel(t, repo, ".mdf/config.yaml", "verification:\n  bad_key: 1\n")
-	snap := testutil.SnapshotDir(t, repo)
-	stdout, stderr, code = runMdfCLI171(t, bin, repo, "verify")
+	snapBad := testutil.SnapshotDir(t, repo)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "verify")
 	testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrConfigInvalid)
-	testutil.AssertRepoUnchanged(t, repo, snap)
+	testutil.AssertRepoUnchanged(t, repo, snapBad)
+
+	writeFileDel(t, repo, ".mdf/config.yaml", validCfg)
+	code, stdout, stderr = runCLIWithEnv(t, bin, repo, nil, "verify", "--full")
+	if code != 0 {
+		t.Fatalf("paired valid config recovery failed: code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
 }

@@ -59,13 +59,14 @@ type VerificationTarget struct {
 	ExternalState bool    `json:"external_state,omitempty"`
 }
 
-// ModuleTarget exposes an impacted module's verification/lint/build commands for host-driven TDD.
+// ModuleTarget exposes an impacted module's verification/lint/build/coverage commands for host-driven TDD.
 type ModuleTarget struct {
 	Name          string `json:"name"`
 	Path          string `json:"path"`
 	TestCmd       string `json:"test_cmd,omitempty"`
 	LintCmd       string `json:"lint_cmd,omitempty"`
 	BuildCmd      string `json:"build_cmd,omitempty"`
+	CoverageCmd   string `json:"coverage_cmd,omitempty"`
 	Parallel      bool   `json:"parallel,omitempty"`
 	ExternalState bool   `json:"external_state,omitempty"`
 }
@@ -334,12 +335,17 @@ func PrepareImplement(opts ImplementOptions) (ImplementResult, *dispatch.Hint, e
 		if strings.TrimSpace(rv.BuildCmd) != "" {
 			buildCmd = ""
 		}
+		covCmd := mod.CoverageCmd
+		if strings.TrimSpace(rv.CoverageCmd) != "" {
+			covCmd = ""
+		}
 		impacted = append(impacted, ModuleTarget{
 			Name:          name,
 			Path:          mod.Path,
 			TestCmd:       testCmd,
 			LintCmd:       lintCmd,
 			BuildCmd:      buildCmd,
+			CoverageCmd:   covCmd,
 			Parallel:      mod.Parallel,
 			ExternalState: mod.ExternalState,
 		})

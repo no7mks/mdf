@@ -33,6 +33,7 @@ modules:
     path: mod-a
     lint_cmd: "echo lint-a"
     build_cmd: "echo build-a"
+    coverage_cmd: "echo cov-a"
     test_cmd: "echo shadowed-a"
     external_state: true
   mod-b:
@@ -55,7 +56,7 @@ modules:
 		t.Fatalf("expected 1 impacted module, got %+v", res.ImpactedModules)
 	}
 	m := res.ImpactedModules[0]
-	if m.Name != "mod-a" || m.LintCmd != "echo lint-a" || m.BuildCmd != "echo build-a" || m.TestCmd != "" || !m.ExternalState {
+	if m.Name != "mod-a" || m.LintCmd != "echo lint-a" || m.BuildCmd != "echo build-a" || m.CoverageCmd != "echo cov-a" || m.TestCmd != "" || !m.ExternalState {
 		t.Fatalf("unexpected module target: %+v", m)
 	}
 }

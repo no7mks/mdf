@@ -251,14 +251,16 @@ func computeModuleDigest(
 			hashStr(h, mp)
 		}
 	}
-	hashStr(h, mod.LintCmd)
-	if mod.BuildCmd != "" {
+	effLint, effBuild, effTest, effCov := moduleEffectiveCommands(mod, candCfg.Verification)
+	effCovMin := moduleEffectiveCoverageMin(mod, candCfg.Verification)
+	hashStr(h, effLint)
+	if effBuild != "" {
 		hashStr(h, "build_cmd")
-		hashStr(h, mod.BuildCmd)
+		hashStr(h, effBuild)
 	}
-	hashStr(h, mod.TestCmd)
-	hashStr(h, mod.CoverageCmd)
-	covMin := mod.CoverageMin
+	hashStr(h, effTest)
+	hashStr(h, effCov)
+	covMin := effCovMin
 	if covMin == 0 {
 		covMin = 0 // normalize -0.0
 	}
@@ -399,6 +401,10 @@ func computeRepoVerifyDigest(
 		hashInt(h, len(deps))
 		for _, d := range deps {
 			hashStr(h, d)
+		}
+		if strings.TrimSpace(rv.CoverageCmd) != "" && mod.CoverageMin > 0 {
+			hashStr(h, "coverage_min")
+			hashStr(h, strconv.FormatFloat(mod.CoverageMin, 'g', -1, 64))
 		}
 		items := part.modFiles[name]
 		hashInt(h, len(items))

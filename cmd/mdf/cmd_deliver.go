@@ -230,7 +230,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 			Until:                parsed.until,
 			RemoteLanding:        remoteLanding,
 			RequiredTests:        resolveDeliveryRequiredTests(repo.CommonDir, slug, nil),
-			RequireFreshExternal: !parsed.once,
+			RequireFreshExternal: true,
 			FreshExternalDigests: freshExternalDigests,
 			GitRunner:            gitRunner,
 			Loader:               loader,
@@ -501,7 +501,7 @@ func runDeliverWithContext(ctx *Context, args []string, forceOnce bool, deps prW
 				Candidate:            cand,
 				Full:                 fullVerify,
 				RequiredTests:        reqTests,
-				RequireFreshExternal: !parsed.once,
+				RequireFreshExternal: true,
 				FreshExternalDigests: freshExternalDigests,
 				GitRunner:            gitRunner,
 			})

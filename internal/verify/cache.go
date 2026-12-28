@@ -168,10 +168,11 @@ func hasRequiredTests(req map[string][]string) bool {
 	return false
 }
 
-func requiredTestsIssues(modName string, required []string, entry ModuleCacheEntry, exists bool, dig moduleDigest) []RequiredTestIssue {
+func requiredTestsIssues(modName string, required []string, entry ModuleCacheEntry, exists bool, dig moduleDigest, repoKeyed ...bool) []RequiredTestIssue {
 	if len(required) == 0 {
 		return nil
 	}
+	useRepoKey := len(repoKeyed) > 0 && repoKeyed[0]
 	sorted := append([]string(nil), required...)
 	sort.Strings(sorted)
 	sameSuiteEntry := exists && (entry.Status == "passed" || entry.Status == "failed") && entry.Selection == "*" && entry.InputDigest == dig.Digest && !dig.SubmoduleDirty
@@ -181,7 +182,11 @@ func requiredTestsIssues(modName string, required []string, entry ModuleCacheEnt
 			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
 			continue
 		}
-		st, ok := entry.RecordedTests[tName]
+		lookupKey := tName
+		if useRepoKey {
+			lookupKey = repoRecordedTestKey(modName, tName)
+		}
+		st, ok := entry.RecordedTests[lookupKey]
 		if !ok || st == "" {
 			issues = append(issues, RequiredTestIssue{Module: modName, Test: tName, Status: "not_recorded"})
 		} else if st != "passed" {

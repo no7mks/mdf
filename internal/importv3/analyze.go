@@ -873,31 +873,20 @@ func resolveV3InputPattern(raw string, tree gitprobe.TreeView, dirs map[string]s
 		}
 		return nil, false, nil
 	}
-	// Non-equivalent glob (single-level /*, suffix *.txt, mid-segment glob): expand strictly
-	// against existing entries at exact segment depth — never truncate docs/*.txt to docs.
+	// Non-equivalent glob (single-level /*, suffix *.txt, recursive **/*.txt, mid-segment glob):
+	// reuse factindex.MatchSegmentGlob strictly against existing entries — never truncate docs/*.txt to docs.
 	cleanPat := path.Clean(trimmed)
-	patSegs := strings.Split(cleanPat, "/")
-	matchSegs := func(candidate string) bool {
-		segs := strings.Split(candidate, "/")
-		if len(segs) != len(patSegs) {
-			return false
-		}
-		for i, ps := range patSegs {
-			ok, mErr := path.Match(ps, segs[i])
-			if mErr != nil || !ok {
-				return false
-			}
-		}
-		return true
-	}
 	seen := make(map[string]struct{})
 	for d := range dirs {
-		if matchSegs(d) {
+		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, d); mErr == nil && ok {
 			seen[d] = struct{}{}
 		}
 	}
 	tree.ForEachPrefix(".", func(p string, e gitprobe.TreeEntry) {
-		if factindex.IsRegularMode(e.Mode) && matchSegs(p) {
+		if !factindex.IsRegularMode(e.Mode) {
+			return
+		}
+		if ok, mErr := factindex.MatchSegmentGlob(cleanPat, p); mErr == nil && ok {
 			seen[p] = struct{}{}
 		}
 	})
@@ -1142,12 +1131,22 @@ func buildV4Config(
 			})
 		}
 	}
+	hasOverrideQuick := false
+	overrideQuickCmd := ""
 	if qNode := modRoot.Get("verification", "quick"); qNode != nil {
+		hasOverrideQuick = true
+		if qNode.Kind() == config.YAMLScalar {
+			overrideQuickCmd = strings.TrimSpace(qNode.Str())
+		} else if qNode.Kind() == config.YAMLMap {
+			overrideQuickCmd = strings.TrimSpace(qNode.Get("command").Str())
+		}
 		a.UnmappedItems = append(a.UnmappedItems, "verification.quick")
 		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-			SourceKey: "verification.quick",
-			Diff:      "repo-level quick suite is not mapped to v4 daily verify",
-			Status:    "needs_adaptation",
+			SourceKey:   "verification.quick",
+			Original:    overrideQuickCmd,
+			Replacement: cfg.Verification.TestCmd,
+			Diff:        "repo-level quick suite is not mapped to v4 daily verify",
+			Status:      "needs_adaptation",
 		})
 	}
 	if rNode := modRoot.Get("verification", "release"); rNode != nil {
@@ -1308,7 +1307,7 @@ func buildV4Config(
 		if hasOverrideSmoke {
 			effectiveDailyCmd = cfg.Verification.TestCmd
 		}
-		if activeSuite == "smoke" && qCmd != "" && qCmd != effectiveDailyCmd {
+		if activeSuite == "smoke" && qCmd != "" && qCmd != effectiveDailyCmd && !hasOverrideQuick {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.quick.command: %s", mi.name, qCmd))
 			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
 				SourceKey:   fmt.Sprintf("modules.%s.quick.command", mi.name),

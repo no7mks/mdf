@@ -710,6 +710,8 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 				continue
 			}
 			switch m.CacheMissReason {
+			case "covering_module_uncached":
+				// Derived from covering module or repo_verification, already inspected above.
 			case "required_tests_not_recorded":
 				hasNotRecorded = true
 			case "required_tests_unmet":

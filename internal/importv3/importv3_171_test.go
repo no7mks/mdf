@@ -19,8 +19,9 @@ func buildTwoModuleV3VerifyRepo(t *testing.T, modulesYAML string) string {
 	writeFile(t, repo, "mod-a/a.go", "package moda\n")
 	writeFile(t, repo, "mod-b/b.go", "package modb\n")
 	writeFile(t, repo, "docs/vector.txt", "ok\n")
+	writeFile(t, repo, "docs/dir/sub/deep.txt", "ok\n")
 	writeFile(t, repo, "docs/unrelated.md", "# unrelated\n")
-	writeFile(t, repo, "docs/release/rel-only.txt", "rel\n")
+	writeFile(t, repo, "rel-only/release.txt", "rel\n")
 	writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"mod-a/a.go\"\n  - \"mod-b/b.go\"\n---\n\n# Overview\n")
 	writeFile(t, repo, "scripts/wrap.sh", "#!/bin/sh\necho wrapped\n")
 	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
@@ -61,7 +62,7 @@ modules:
           lines: 80
           branches: 70
       tests:
-        - "docs/*.txt"
+        - "docs/**/*.txt"
       external_state: true
     quick:
       command: "echo quick-a"
@@ -74,9 +75,9 @@ modules:
     release:
       command: "echo rel-b"
       tests:
-        - "docs/release/rel-only.txt"
+        - "rel-only/release.txt"
       extra_inputs:
-        - "docs/release/rel-only.txt"
+        - "rel-only/release.txt"
       external_state: true
 `
 	repo := buildTwoModuleV3VerifyRepo(t, modulesYAML)
@@ -103,13 +104,17 @@ modules:
 		t.Fatalf("expected mapped verification.smoke XML diff, got %+v", planRes.AdaptationDiffs)
 	}
 	globDiff, ok := findDiff("modules.mod-a.smoke.tests", "needs_adaptation")
-	if !ok || !strings.Contains(globDiff.Replacement, "docs/vector.txt") || strings.Contains(globDiff.Replacement, "docs/unrelated.md") {
-		t.Fatalf("expected non-equivalent glob diff expanding only docs/vector.txt, got %+v", globDiff)
+	if !ok || !strings.Contains(globDiff.Replacement, "docs/vector.txt") || !strings.Contains(globDiff.Replacement, "docs/dir/sub/deep.txt") || strings.Contains(globDiff.Replacement, "docs/unrelated.md") {
+		t.Fatalf("expected recursive glob diff expanding docs/vector.txt and docs/dir/sub/deep.txt, got %+v", globDiff)
 	}
-	for _, key := range []string{"verification.quick", "verification.release", "modules.mod-a.quick.command", "modules.mod-a.build_artifacts", "modules.mod-b.release.command", "modules.mod-b.release"} {
+	for _, key := range []string{"verification.quick", "verification.release", "modules.mod-a.build_artifacts", "modules.mod-b.release.command", "modules.mod-b.release"} {
 		if _, found := findDiff(key, "needs_adaptation"); !found {
 			t.Errorf("missing adaptation_diff for %s in %+v", key, planRes.AdaptationDiffs)
 		}
+	}
+	qDiff, _ := findDiff("verification.quick", "needs_adaptation")
+	if qDiff.Original != "echo repo-quick" || !strings.Contains(qDiff.Replacement, "$MDF_JUNIT_XML") {
+		t.Fatalf("unexpected verification.quick diff: %+v", qDiff)
 	}
 
 	// Apply unpinned and parse resulting .mdf/config.yaml.
@@ -140,8 +145,8 @@ modules:
 		t.Fatalf("external_state mismatch: mod-a=%v mod-b=%v (release.external_state must not leak)", ma.ExternalState, mb.ExternalState)
 	}
 	// mod-a extra_inputs must contain docs/vector.txt and docs/rel-only.txt? No, only docs/vector.txt!
-	if strings.Join(ma.ExtraInputs, ",") != "docs/vector.txt" {
-		t.Fatalf("mod-a.extra_inputs = %v, want [docs/vector.txt]", ma.ExtraInputs)
+	if strings.Join(ma.ExtraInputs, ",") != "docs/dir/sub/deep.txt,docs/vector.txt" {
+		t.Fatalf("mod-a.extra_inputs = %v, want [docs/dir/sub/deep.txt docs/vector.txt]", ma.ExtraInputs)
 	}
 	if len(mb.ExtraInputs) != 0 {
 		t.Fatalf("mod-b.extra_inputs = %v, want empty (release.* must not leak)", mb.ExtraInputs)
