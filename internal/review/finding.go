@@ -157,8 +157,13 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			rep.PassGate = true
 			return rep, nil, nil
 		}
+		openPaths := collectOpenFindingPaths(open)
+		allRuleRefs := collectRuleRefs(resolved.candTree, resolved.candCfg.ReviewRules)
+		appPrefixes, appRules := pruneReviewRulesForPaths(openPaths, resolved.candCfg.ReviewRules, allRuleRefs, resolved.candCfg.Modules)
+		rep.Warnings = append(rep.Warnings, missingRuleWarnings(appPrefixes, appRules)...)
+		rep.ReviewRules = applicableRuleMetadata(appRules, cand)
 		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
-			collectOpenFindingPaths(open), fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
+			openPaths, fmt.Sprintf("review record blocked: %d blocking open finding(s)", blocking))
 	}
 
 	relContracts := pruneRelevantBaseContracts(resolved.candScope.Changed, resolved.candScope.BaseContracts, resolved.candCfg, resolved.baseCfg)
@@ -205,7 +210,11 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 			return Report{}, nil, err
 		}
 		rep.Warnings = append(rep.Warnings, warns...)
-		applyFindingSummary(&rep, merged.Findings)
+		open, _ := applyFindingSummary(&rep, merged.Findings)
+		paths := unionPaths(entryPaths(resolved.candScope.Changed), collectOpenFindingPaths(open))
+		appPrefixes, appRules := pruneReviewRulesForPaths(paths, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+		rep.Warnings = append(rep.Warnings, missingRuleWarnings(appPrefixes, appRules)...)
+		rep.ReviewRules = applicableRuleMetadata(appRules, cand)
 		rep.Recorded = true
 		return blockedReport(opts, resolved.candCfg, rep, "submodule_dirty", "clean_or_commit_submodule_then_review",
 			nil, "review record blocked: submodule has dirty working tree")
@@ -241,8 +250,13 @@ func Record(ctx context.Context, opts Options, input RecordInput) (Report, *disp
 	open, blocking := applyFindingSummary(&rep, merged.Findings)
 	rep.Recorded = true
 	if blocking > 0 {
+		openPaths := collectOpenFindingPaths(open)
+		paths := unionPaths(entryPaths(resolved.candScope.Changed), openPaths)
+		appPrefixes, appRules := pruneReviewRulesForPaths(paths, resolved.candCfg.ReviewRules, resolved.candScope.ReviewRules, resolved.candCfg.Modules)
+		rep.Warnings = append(rep.Warnings, missingRuleWarnings(appPrefixes, appRules)...)
+		rep.ReviewRules = applicableRuleMetadata(appRules, cand)
 		return blockedReport(opts, resolved.candCfg, rep, "blocking_findings", "fix_blocking_findings",
-			collectOpenFindingPaths(open), fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
+			openPaths, fmt.Sprintf("review recorded with %d blocking open finding(s)", blocking))
 	}
 
 	rep.Action = "recorded"

@@ -1256,12 +1256,12 @@ func TestDiffSnapshotTelemetryAdditionalBranches(t *testing.T) {
 	}
 	ruleDeltas := []RuleDelta{{Path: "docs/rules.md", BaseMode: "100644", BaseOID: "ruleOld", CandMode: "100644", CandOID: "ruleNew"}}
 
-	cfs, rds, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wTree, "", changed, ruleDeltas, prevSnap)
+	cfs, rds, _, _, err := buildDiffs(context.Background(), mem, wt, CandidateWorktree, hTree, wTree, "", changed, ruleDeltas, nil, prevSnap)
 	if err != nil || len(cfs) != 4 || len(rds) != 1 || !strings.Contains(cfs[0].IncrementalDiff, "+v3") {
 		t.Fatalf("buildDiffs branches failed: cfs=%+v rds=%+v err=%v", cfs, rds, err)
 	}
 	errReader := &memBatchReader{err: errcode.New(errcode.ErrInternal, "boom")}
-	if _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil); err == nil {
+	if _, _, _, _, err := buildDiffs(context.Background(), errReader, wt, CandidateWorktree, hTree, wTree, "", changed, nil, nil, nil); err == nil {
 		t.Error("expected ReadBatch error propagation")
 	}
 

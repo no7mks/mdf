@@ -934,14 +934,18 @@ func TestGitPrepareHintsInPackage(t *testing.T) {
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "hintpkg")
 
-	// Non-git error paths.
+	// Non-git error paths (clarify requires --against to reject non-git; without --against it runs standalone).
 	nonGit := t.TempDir()
 	_, _, err := worktree.PrepareDesign(worktree.DesignOptions{WorkDir: nonGit})
 	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
 	_, _, err = worktree.PrepareImplement(worktree.ImplementOptions{WorkDir: nonGit})
 	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
-	_, _, err = worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: nonGit, Topic: "t"})
+	_, _, err = worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: nonGit, Topic: "t", AgainstSet: true, AgainstRef: "v4"})
 	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
+	cSolo, cSoloHint, err := worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: nonGit, Topic: "standalone-t", ModelSet: true, ModelHint: "neon"})
+	if err != nil || !cSolo.Standalone || cSolo.Branch != "" || !cSoloHint.ReadOnly || len(cSoloHint.Agents) != 1 || cSoloHint.Agents[0].Model != "neon" {
+		t.Fatalf("standalone PrepareClarify failed: res=%+v hint=%+v err=%v", cSolo, cSoloHint, err)
+	}
 
 	// Path escape returns ERR_CONFIG_INVALID.
 	_, _, err = worktree.PrepareDesign(worktree.DesignOptions{WorkDir: repo, Paths: []string{"../escape"}})
@@ -1991,4 +1995,131 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 			t.Fatalf("R4 recovery failed: %+v err=%v", rec, err)
 		}
 	})
+}
+
+func TestGitStageRulesMultiPathAndStandaloneClarify(t *testing.T) {
+	t.Parallel()
+	repo := testutil.InitTempGitRepo(t)
+	runGitWT(t, repo, "branch", "-M", "v4")
+
+	cfgYAML := `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+trust_boundaries:
+  - cli-args
+  - external-http
+design_rules:
+  - docs/rules/design.md
+  - pkg/core/a/design.md
+  - pkg/api/design.md
+review_rules:
+  - docs/rules/cr.md
+modules:
+  core:
+    paths:
+      - pkg/core/a
+      - pkg/core/b
+  api:
+    path: pkg/api
+`
+	if err := os.MkdirAll(filepath.Join(repo, ".mdf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeWT := func(rel, body string) {
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeWT(".mdf/config.yaml", cfgYAML)
+	writeWT("docs/rules/design.md", "DESIGN_ONLY\n")
+	writeWT("docs/rules/cr.md", "CR_ONLY\n")
+	writeWT("pkg/core/a/design.md", "CORE_DESIGN\n")
+	writeWT("pkg/core/a/a.go", "package a\n")
+	writeWT("pkg/core/b/b.go", "package b\n")
+	writeWT("pkg/api/design.md", "API_DESIGN\n")
+	writeWT("pkg/api/api.go", "package api\n")
+	runGitWT(t, repo, "add", ".")
+	runGitWT(t, repo, "commit", "-m", "chore: baseline")
+
+	// design narrow to pkg/core/b -> global + core design rules, excludes api and review_rules.
+	dRes, dHint, err := worktree.PrepareDesign(worktree.DesignOptions{WorkDir: repo, Paths: []string{"pkg/core/b"}})
+	if err != nil {
+		t.Fatalf("PrepareDesign failed: %v", err)
+	}
+	if strings.Join(dHint.Rules, ",") != "docs/rules/design.md,pkg/core/a/design.md" ||
+		strings.Join(dRes.DesignRules, ",") != "docs/rules/design.md,pkg/core/a/design.md" {
+		t.Fatalf("unexpected design rules: data=%v hint=%v", dRes.DesignRules, dHint.Rules)
+	}
+	if strings.Join(dHint.TrustBoundaries, ",") != "cli-args,external-http" {
+		t.Fatalf("unexpected trust_boundaries: %v", dHint.TrustBoundaries)
+	}
+
+	// design --review shares same applicable design_rules & trust_boundaries.
+	_, drHint, err := worktree.PrepareDesign(worktree.DesignOptions{WorkDir: repo, Review: true, Paths: []string{"pkg/core/b"}})
+	if err != nil || strings.Join(drHint.Rules, ",") != "docs/rules/design.md,pkg/core/a/design.md" || strings.Join(drHint.TrustBoundaries, ",") != "cli-args,external-http" {
+		t.Fatalf("design --review mismatch: hint=%+v err=%v", drHint, err)
+	}
+
+	// Missing design rule emits warning without blocking design.
+	if err := os.Remove(filepath.Join(repo, "docs/rules/design.md")); err != nil {
+		t.Fatal(err)
+	}
+	dWarn, _, err := worktree.PrepareDesign(worktree.DesignOptions{WorkDir: repo, Paths: []string{"pkg/core/b"}})
+	if err != nil || !strings.Contains(strings.Join(dWarn.Warnings, "\n"), `design_rules entry "docs/rules/design.md" matches no files`) {
+		t.Fatalf("expected missing design_rules warning, got warnings=%v err=%v", dWarn.Warnings, err)
+	}
+
+	// implement dual-path module (narrow on second path) + single-path module.
+	imp, _, err := worktree.PrepareImplement(worktree.ImplementOptions{WorkDir: repo, Paths: []string{"pkg/core/b", "pkg/api"}})
+	if err != nil || len(imp.ImpactedModules) != 2 {
+		t.Fatalf("PrepareImplement failed: imp=%+v err=%v", imp, err)
+	}
+	byName := map[string]worktree.ModuleTarget{}
+	for _, m := range imp.ImpactedModules {
+		byName[m.Name] = m
+	}
+	if byName["core"].Path != "pkg/core/a" || strings.Join(byName["core"].Paths, ",") != "pkg/core/a,pkg/core/b" {
+		t.Fatalf("core ModuleTarget mismatch: %+v", byName["core"])
+	}
+	if byName["api"].Path != "pkg/api" || strings.Join(byName["api"].Paths, ",") != "pkg/api" {
+		t.Fatalf("api ModuleTarget mismatch: %+v", byName["api"])
+	}
+
+	// Migrated v4 repo with only review_rules: ["docs/rules/design.md"] must NOT be guessed or rewritten.
+	migRepo := testutil.InitTempGitRepo(t)
+	runGitWT(t, migRepo, "branch", "-M", "v4")
+	if err := os.MkdirAll(filepath.Join(migRepo, ".mdf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(migRepo, "docs/rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgOnlyRev := "trunk: v4\nreview_rules:\n  - docs/rules/design.md\n"
+	if err := os.WriteFile(filepath.Join(migRepo, ".mdf/config.yaml"), []byte(cfgOnlyRev), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(migRepo, "docs/rules/design.md"), []byte("LEGACY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitWT(t, migRepo, "add", ".")
+	runGitWT(t, migRepo, "commit", "-m", "chore: migrated v4")
+	beforeMig := testutil.SnapshotDir(t, migRepo)
+	dMig, dMigHint, err := worktree.PrepareDesign(worktree.DesignOptions{WorkDir: migRepo})
+	if err != nil || len(dMig.DesignRules) != 0 || len(dMigHint.Rules) != 0 {
+		t.Fatalf("must not guess design_rules from review_rules: data=%+v hint=%+v err=%v", dMig, dMigHint, err)
+	}
+	testutil.AssertRepoUnchanged(t, migRepo, beforeMig)
+
+	// Corrupted .git file outside repo must still reject clarify with ERR_NOT_GIT_REPO.
+	corruptDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(corruptDir, ".git"), []byte("gitdir: /nonexistent/path\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = worktree.PrepareClarify(worktree.ClarifyOptions{WorkDir: corruptDir, Topic: "x"})
+	testutil.AssertErrCode(t, err, errcode.ErrNotGitRepo)
 }

@@ -22,6 +22,8 @@ fact_roots:
 contracts:
   - "docs/contracts/api.yaml"
 trust_boundaries: [cli-args, "file:paths"]
+design_rules:
+  - docs/rules/design.md
 review_rules:
   - docs/review/rules.md
 disposable_ignored:
@@ -55,6 +57,9 @@ modules:
 		}
 		if len(cfg.FactRoots) != 1 || cfg.FactRoots[0] != "docs/system" {
 			t.Errorf("unexpected fact_roots: %v", cfg.FactRoots)
+		}
+		if len(cfg.DesignRules) != 1 || cfg.DesignRules[0] != "docs/rules/design.md" {
+			t.Errorf("unexpected design_rules: %v", cfg.DesignRules)
 		}
 		if cfg.ReviewPolicy.MinReviewers != 2 || !cfg.ReviewPolicy.RequireIndependent {
 			t.Errorf("unexpected review_policy: %+v", cfg.ReviewPolicy)
@@ -444,6 +449,11 @@ func TestConfigAdditionalValidationAndYAMLBranches(t *testing.T) {
 		t.Fatalf("ParseUserConfigBytes(nested) failed: %v", err)
 	}
 
+	if _, err := ParseUserConfigBytes([]byte("design_rules: [docs/rules/design.md]\n")); err == nil {
+		t.Fatal("expected User-Scope design_rules to be rejected")
+	} else {
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
 	// Additional invalid Repo-Scope field types & cross-scope keys.
 	badRepoCases := []string{
 		"stages: {}\n",
@@ -454,6 +464,7 @@ func TestConfigAdditionalValidationAndYAMLBranches(t *testing.T) {
 		"fact_roots: docs\n",
 		"contracts: [../x]\n",
 		"trust_boundaries: cli\n",
+		"design_rules: [../d]\n",
 		"review_rules: [../r]\n",
 		"disposable_ignored: [../d]\n",
 		"review_policy:\n  harness: codex\n",

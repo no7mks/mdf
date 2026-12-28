@@ -38,12 +38,14 @@ func parseClarifyArgs(args []string) (worktree.ClarifyOptions, error) {
 			}
 			i++
 			opts.AgainstRef = args[i]
+			opts.AgainstSet = true
 			seenAgainst = true
 		case strings.HasPrefix(arg, "--against="):
 			if seenAgainst {
 				return opts, errcode.New(errcode.ErrInvalidUsage, "duplicate flag --against")
 			}
 			opts.AgainstRef = strings.TrimPrefix(arg, "--against=")
+			opts.AgainstSet = true
 			seenAgainst = true
 		case arg == "--model":
 			if opts.ModelSet {

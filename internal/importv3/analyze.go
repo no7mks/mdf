@@ -1024,21 +1024,28 @@ func buildV4Config(
 	}
 	cfg.SourceRoots = dedupeSortedStrings(srcRoots)
 
-	// review_rules from manifest.rules.{design, code-review}.
-	var reviewRules []string
-	for _, key := range []string{"design", "code-review"} {
-		if p := strings.TrimSpace(manifest.Get("rules", key).Str()); p != "" {
+	// Keep stage identity: manifest.rules.design -> design_rules, manifest.rules.code-review -> review_rules.
+	var designRules, reviewRules []string
+	for _, spec := range []struct {
+		key string
+		dst *[]string
+	}{
+		{key: "design", dst: &designRules},
+		{key: "code-review", dst: &reviewRules},
+	} {
+		if p := strings.TrimSpace(manifest.Get("rules", spec.key).Str()); p != "" {
 			norm, err := config.NormalizeRepoPath(p)
 			if err != nil {
 				return config.RepoConfig{}, err
 			}
 			if refExists(norm, tree, dirs) {
-				reviewRules = append(reviewRules, norm)
+				*spec.dst = append(*spec.dst, norm)
 			} else {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("manifest.rules.%s missing path: %s", key, norm))
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("manifest.rules.%s missing path: %s", spec.key, norm))
 			}
 		}
 	}
+	cfg.DesignRules = dedupeSortedStrings(designRules)
 	cfg.ReviewRules = dedupeSortedStrings(reviewRules)
 
 	// Unmapped manifest sections disclosure.

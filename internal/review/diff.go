@@ -543,8 +543,9 @@ func buildDiffs(
 	snapDir string,
 	changed []classifiedEntry,
 	ruleDeltas []RuleDelta,
+	applicableRules []scope.TreeRef,
 	prevSnap *ReviewedSnapshot,
-) ([]ChangedFile, []ChangedFile, int, error) {
+) ([]ChangedFile, []ChangedFile, []ApplicableRule, int, error) {
 	prevMap := make(map[string]scope.CodeReviewEntry)
 	if prevSnap != nil {
 		for _, pe := range prevSnap.Entries {
@@ -553,7 +554,7 @@ func buildDiffs(
 	}
 
 	// Collect all OIDs that must be fetched from git cat-file --batch.
-	batchOIDs := make([]string, 0, len(changed)*2+len(ruleDeltas)*2)
+	batchOIDs := make([]string, 0, len(changed)*2+len(ruleDeltas)*2+len(applicableRules))
 	snapObjs := make(map[string]BatchObject)
 	isDirtyWorktree := func(path string) bool {
 		if cand != CandidateWorktree {
@@ -593,10 +594,15 @@ func buildDiffs(
 			addOID(rd.CandMode, rd.CandOID)
 		}
 	}
+	for _, ar := range applicableRules {
+		if ar.OID != "" && ar.Mode != "160000" && !isDirtyWorktree(ar.Path) {
+			addOID(ar.Mode, ar.OID)
+		}
+	}
 
 	batchMap, err := reader.ReadBatch(ctx, repoRoot, batchOIDs)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, nil, 0, err
 	}
 
 	loadSide := func(path, mode, oid string, isCand bool, subDirty bool) (BatchObject, error) {
@@ -634,11 +640,11 @@ func buildDiffs(
 		e := ch.Entry
 		baseObj, err := loadSide(e.Path, e.BaseMode, e.BaseOID, false, false)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		candObj, err := loadSide(e.Path, e.CandMode, e.CandOID, true, e.SubmoduleDirty)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 
 		cf := buildChangedFile(e.Path, ch.Module, ch.Reason, e.BaseMode, e.BaseOID, e.CandMode, e.CandOID, e.SubmoduleDirty, baseObj, candObj)
@@ -665,16 +671,39 @@ func buildDiffs(
 	for _, rd := range ruleDeltas {
 		baseObj, err := loadSide(rd.Path, rd.BaseMode, rd.BaseOID, false, false)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		candObj, err := loadSide(rd.Path, rd.CandMode, rd.CandOID, true, false)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, nil, nil, 0, err
 		}
 		outRules = append(outRules, buildChangedFile(rd.Path, "", "review_rules_changed", rd.BaseMode, rd.BaseOID, rd.CandMode, rd.CandOID, false, baseObj, candObj))
 	}
 
-	return outChanged, outRules, totalBytes, nil
+	var outApplicable []ApplicableRule
+	if len(applicableRules) > 0 {
+		outApplicable = make([]ApplicableRule, 0, len(applicableRules))
+		for _, r := range applicableRules {
+			obj, err := loadSide(r.Path, r.Mode, r.OID, true, false)
+			if err != nil {
+				return nil, nil, nil, 0, err
+			}
+			ar := ApplicableRule{
+				Path:      r.Path,
+				Mode:      r.Mode,
+				OID:       r.OID,
+				Source:    cand,
+				IsBinary:  obj.IsBinary,
+				Oversized: obj.Oversized,
+			}
+			if !obj.Missing && !obj.IsBinary && !obj.Oversized {
+				ar.Content = string(obj.Data)
+			}
+			outApplicable = append(outApplicable, ar)
+		}
+	}
+
+	return outChanged, outRules, outApplicable, totalBytes, nil
 }
 
 func canComputeIncremental(prev, cur scope.CodeReviewEntry) bool {

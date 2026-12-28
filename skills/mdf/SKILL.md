@@ -64,11 +64,10 @@ disable-model-invocation: true
 
 - **`$mdf start <branch> [--from <ref>] [--issue <ref>]`**：从基线（默认 `trunk`，可用 `--from` 指定）创建独立交付分支与同级绝对路径 `<repo>-worktrees/<slug>`（支持普通仓、linked worktree 与 bare 仓，杜绝嵌套 `-worktrees`），并在 `<git-common-dir>/mdf/deliveries/<slug>.json` 的 `"worktree"` section 写入最小交付身份（损坏时自动重建，不阻塞）。禁止以常驻分支（`trunk`、`support/<M.m>`）或保留槽位 `deploy` 开树。
 - **`$mdf to <target>` 与 `$mdf to deploy`**：定位并复用已有分支或 worktree（已有本地分支缺树时补建同级树，永不新建分支；`trunk` 在无同名分支时映射到配置 `trunk`）。内置常驻 `$mdf to deploy` 维护 `<repo>-worktrees/deploy` 的 detached HEAD，重入零 `checkout`/零 `reset`、绝不随 `trunk` 漂移当前部署提交，完整保留 `.env*`/`*.key` 等私有配置；若误切具名分支，仅在干净非 unborn 时原位 `--detach`。
-- **被动开发准备（`clarify` / `design` / `implement`）**：全程 100% 只读且仅输出 `dispatch_hint`（零外部 Agent CLI 调用，`--model <hint>` 仅内存覆写）：
-  - `$mdf clarify [--against <ref>] [--model <hint>] <topic...>`：生成只读质疑提示，优先委托宿主 `grilling` 技能或独立质疑者压测需求。
-  - `$mdf design [--review] [--final <ref>] [--against <ref>] [--model <hint>] [<path>...]`：默认产出设计提示；`--review` 切换只读对抗设计审查；`--final <ref>` 核对范围并直接映射已定稿 `[FINAL]` PRP（可与 `--review` 组合）。
-  - `$mdf implement [--against <ref>] [--model <hint>] [<path>...]`：返回受波及模块的实跑验证命令（含 `build_cmd` 与整仓覆写），指引单 worktree 先写有效失败断言（Red）再做最小实现（Green），CLI 零历史红灯硬锁；禁止在 `deploy` 树上执行。
-  - 宿主无独立 subagent 能力时须如实披露单人执行，绝不伪造多模型批准。
+- **被动开发准备（`clarify` / `design` / `implement`）**：只读输出 `dispatch_hint`（选项见 `$mdf help <cmd>`，`--model` 仅内存覆写）：
+  - `clarify`：无仓且不传 `--against` 返回只读澄清提示（传 `--against` 仍验仓），优先委托宿主 `grilling` 或独立质疑者。
+  - `design`（可选 `--review` / `--final <ref>`）：按 `dispatch_hint` 读取适用 `design_rules` 路径与 `trust_boundaries` 交执行者做语义判断，不把规则当脚本执行。
+  - `implement`：按模块完整 `paths`（兼容单路径 `path`）与实跑命令在单 worktree 执行 Red→Green（禁 `deploy` 树）。
 - **`$mdf squash [--dry-run] [--against <ref>] [--base <ref>] [-m <msg>]`**：仅整理当前分支安全未共享线性尾段并强验 `tree` 一致；内置单次有界非交互只读核对明确同名上游，将可达远端 tip 与本地 refs/tags/worktree 纳入全父链保护，在 merge commit 与保护地板处停靠。离线/超时/缺对象/分叉如实告警且不自动 `fetch`。尾段 `< 2` 笔返回 `noop`，显式 `--base` 越界报 `ERR_SQUASH_UNSAFE`。零 `rebase`、零 `force-push`。
 - **安全 Worktree 清理边界（`CleanWorktree`）**：仅使用无 `--force` 的 `git worktree remove`；严格保留主树、`deploy` 树、常驻分支、锁树、调用方所在目录树、身份不符或未合入分支、未完 Git 操作（`MERGE_HEAD`/`rebase-merge` 等）、脏工作树/子模块，以及非 `disposable_ignored` 白名单忽略文件与内嵌的 `.env*`/`*.key`/`*.pem`/`id_*` 等大小写不敏感私密凭证。
 
@@ -98,11 +97,11 @@ disable-model-invocation: true
 
 ### 3.2 增量对抗代码审查（code-review / cr）
 
-- **命令入口**：`$mdf cr`（同义 `$mdf code-review`）支持 `[--against <ref>] [--read-only] [--output <path>] [--candidate <worktree|head>] [--reviewers <n>] [--model <hint>] [--full] [<path>...]`，以及结果落账 `$mdf cr --record <file|->` 与只读门禁核验 `$mdf cr --check`。
-- **增量正交与自动摘要回传**：打包自动输出确定性 `code_digest`（绑定 `P_our` 双端 blob、相关上游 `BaseContracts` 与候选生效 `review_rules`，严格隔离 `H` 与 `W`）供 `--record` 原样回传（不手抄、零回执锁）；纯普通文档/通用 `AGENTS.md`/薄入口变更无阻断项时 `0ms` 直通；`--ours` 冲突改 `base_blob`、改 `review_rules` 或上游依赖契约变更精准触发受影响子集补审，工作区漂移时 `--record` 不写假绿灯、直接返回最新未审差集无缝续办。
-- **纯只读分组与取证纪律**：大 diff 按模块拓扑与可用 reviewer 数输出只读均衡分组、超大单文件 `hunk_index`、静态 `contract_edges` 与客观遥测；独立 Reviewer 严格只读工作树（禁写文件、禁跑测试），按文件合并相邻行区间取证，宿主无独立 subagent 时如实披露单人审查。
-- **4 态 Finding 收敛门禁**：Finding 取 `open | resolved | deferred | disproved` × `P0..P3`（可选 `must_fix: true`）；**唯一阻断条件为 `open` 且（`P0`/`P1` 或显式 `must_fix`）**（子模块脏态亦不放行绿灯）；增量复审自动附 `deferred/disproved` 一行摘要，无新事实反证禁止重复立案阻断。
-- **只读承诺**：`--against <ref> --read-only [--output <external-path>]` 除指定仓外输出文件外，对工作树、`.git/**`、`<slug>.json` 与 `cr-snapshot/` 保证 100% 零写入副作用。
+- **命令入口**：`$mdf cr`（同义 `$mdf code-review`）支持打包、`--record <file|->`、`--check` 与 `--read-only`（完整选项见 `$mdf help cr`）。
+- **增量正交与规则下发**：`code_digest` 绑定 `P_our` 双端 blob、相关上游 `BaseContracts` 与候选生效 `review_rules`（严格隔离 `H` 与 `W`）供 `--record` 原样回传；纯隔离文档无阻断项 `0ms` 直通；`--ours` 改 `base_blob`、改 `review_rules` 或上游契约变更仅触发受影响子集补审；漂移时 `--record` 返回最新差集续办。首轮与增量均按 `dispatch_hint.rules` / `data.review_rules` 直接传递适用 `review_rules` 给只读 Reviewer 做语义审查，不手推范围、不把规则当脚本执行。
+- **纯只读分组与取证纪律**：大 diff 输出均衡分组、超大单文件 `hunk_index`、静态 `contract_edges` 与遥测；独立 Reviewer 严格只读（禁写文件、禁跑测试），按文件合并相邻行区间取证。
+- **4 态 Finding 收敛门禁**：取 `open | resolved | deferred | disproved` × `P0..P3`（可选 `must_fix: true`）；**唯一阻断条件为 `open` 且（`P0`/`P1` 或显式 `must_fix`）**（子模块脏态不放行）；增量复审附 `deferred/disproved` 摘要，无新事实反证禁重复阻断。
+- **只读承诺**：`--against <ref> --read-only [--output <external-path>]` 除指定仓外输出文件外，对工作树、`.git/**`、`<slug>.json` 与 `cr-snapshot/` 100% 零写入。
 
 <!-- SLOT:3.2:END -->
 
