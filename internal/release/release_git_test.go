@@ -556,6 +556,161 @@ func TestPublishTagConflictAndCIZeroDowngrade(t *testing.T) {
 	if err != nil || locRes2.Status != "already_published" {
 		t.Fatalf("local idempotent publish = %+v err=%v", locRes2, err)
 	}
+
+	// 8) Provider-isolated workflow detection, read-error propagation, and GitLab no-root-file check (#180):
+	glRepo, _ := initRelRepoWithBare(t)
+	writeRelFile(t, glRepo, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- GitLab release\n")
+	writeRelFile(t, glRepo, ".gitlab-ci.yml", "stages: [test]\n")
+	runGitRel(t, glRepo, "add", ".")
+	runGitRel(t, glRepo, "commit", "-m", "chore: add root .gitlab-ci.yml")
+	runGitRel(t, glRepo, "push", "-u", "origin", "v4")
+	glCommit := runGitRel(t, glRepo, "rev-parse", "HEAD")
+
+	if has, err := CommitHasWorkflows(nil, glRepo, glCommit, "gitlab"); err != nil || !has {
+		t.Fatalf("expected gitlab provider to detect root .gitlab-ci.yml blob, got (%v, %v)", has, err)
+	}
+	if has, err := CommitHasWorkflows(nil, glRepo, glCommit, "github"); err != nil || has {
+		t.Fatalf("github provider must ignore .gitlab-ci.yml, got (%v, %v)", has, err)
+	}
+
+	// GitLab ls-tree exit 128 MUST fail ERR_DELIVERY_BLOCKED with zero repo writes, then recover cleanly on same commit.
+	failLSTree := true
+	lsRunner := &lsTreeFailRunner{GitRunner: gitprobe.ExecGitRunner{}, shouldFail: &failLSTree}
+	glBaseOpts := PublishOptions{
+		RepoRoot:      glRepo,
+		Branch:        "v4",
+		Version:       "2.0.0",
+		TargetCommit:  glCommit,
+		MergeMode:     "pr",
+		HasForge:      true,
+		ForgeProvider: "gitlab",
+		Runner:        lsRunner,
+	}
+	snapLS := testutil.SnapshotDir(t, glRepo)
+	optsFail := glBaseOpts
+	optsFail.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		t.Fatalf("WatchChecks must not run when workflow ls-tree fails")
+		return CommitCIOutcome{}, nil
+	}
+	_, err = Publish(context.Background(), optsFail)
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	testutil.AssertRepoUnchanged(t, glRepo, snapLS)
+
+	// GitHub-only repo with .gitlab-ci.yml skips CI (still ignores standalone .gitlab-ci.yml), checked before tagging glRepo.
+	failLSTree = false
+	optsGHOnly := glBaseOpts
+	optsGHOnly.ForgeProvider = "github"
+	optsGHOnly.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		t.Fatalf("github provider must not invoke WatchChecks for .gitlab-ci.yml-only repo")
+		return CommitCIOutcome{}, nil
+	}
+	ghOnlyRes, err := Publish(context.Background(), optsGHOnly)
+	if err != nil || ghOnlyRes.CIStatus != "skipped_no_workflows" {
+		t.Fatalf("github-only publish with .gitlab-ci.yml = (%+v, %v)", ghOnlyRes, err)
+	}
+	// Remove the tag created by the GitHub-only dry-check so the GitLab recovery runs on clean untagged glCommit.
+	runGitRel(t, glRepo, "tag", "-d", "v2.0.0")
+	runGitRel(t, glRepo, "push", "origin", ":refs/tags/v2.0.0")
+
+	// Paired recovery on same commit: ls-tree readable -> WatchChecks called with requireChecks=true -> fail -> pass.
+	var seenReqChecks bool
+	optsGLFail := glBaseOpts
+	optsGLFail.WatchChecks = func(_ context.Context, sha string, reqChecks bool) (CommitCIOutcome, error) {
+		seenReqChecks = reqChecks
+		if sha != glCommit {
+			t.Fatalf("WatchChecks sha=%s, want %s", sha, glCommit)
+		}
+		return CommitCIOutcome{Status: "ci_failed", Detail: "pipeline:push"}, nil
+	}
+	_, err = Publish(context.Background(), optsGLFail)
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if !seenReqChecks {
+		t.Fatalf("gitlab publish with root .gitlab-ci.yml must pass requireChecks=true")
+	}
+	if tags := runGitRel(t, glRepo, "tag", "-l"); tags != "" {
+		t.Fatalf("no tags should be created on blocked gitlab publish, got %q", tags)
+	}
+	optsGLPass := glBaseOpts
+	optsGLPass.WatchChecks = func(_ context.Context, _ string, _ bool) (CommitCIOutcome, error) {
+		return CommitCIOutcome{Status: "checks_passed"}, nil
+	}
+	okGL, err := Publish(context.Background(), optsGLPass)
+	if err != nil || okGL.Status != "published" || okGL.CIStatus != "passed" {
+		t.Fatalf("gitlab publish recovery failed: (%+v, %v)", okGL, err)
+	}
+
+	// Subdirectory sub/.gitlab-ci.yml, directory .gitlab-ci.yml/, and .github/workflows/ci.yml must NOT trigger gitlab hasWorkflows;
+	// yet GitLab publish without root file still invokes WatchChecks with requireChecks=false (no wait on empty, blocks on failure).
+	glNegRepo, _ := initRelRepoWithBare(t)
+	writeRelFile(t, glNegRepo, "CHANGELOG.md", "# Changelog\n\n## [v2.0.0] - 2026-12-26\n\n### Added\n\n- No root gitlab ci\n")
+	writeRelFile(t, glNegRepo, "sub/.gitlab-ci.yml", "stages: [test]\n")
+	writeRelFile(t, glNegRepo, ".gitlab-ci.yml/nested.yml", "stages: [test]\n")
+	writeRelFile(t, glNegRepo, ".github/workflows/ci.yml", "name: CI\n")
+	runGitRel(t, glNegRepo, "add", ".")
+	runGitRel(t, glNegRepo, "commit", "-m", "chore: non-root gitlab and github workflow")
+	glNegCommit := runGitRel(t, glNegRepo, "rev-parse", "HEAD")
+	if has, err := CommitHasWorkflows(nil, glNegRepo, glNegCommit, "gitlab"); err != nil || has {
+		t.Fatalf("gitlab provider must reject subdir, directory .gitlab-ci.yml/, and .github/workflows/*, got (%v, %v)", has, err)
+	}
+	if has, err := CommitHasWorkflows(nil, glNegRepo, glNegCommit, "github"); err != nil || !has {
+		t.Fatalf("github provider must still detect .github/workflows/ci.yml, got (%v, %v)", has, err)
+	}
+	var negReqChecks bool
+	_, err = Publish(context.Background(), PublishOptions{
+		RepoRoot:      glNegRepo,
+		Branch:        "v4",
+		Version:       "2.0.0",
+		TargetCommit:  glNegCommit,
+		MergeMode:     "pr",
+		HasForge:      true,
+		ForgeProvider: "gitlab",
+		WatchChecks: func(_ context.Context, _ string, reqChecks bool) (CommitCIOutcome, error) {
+			negReqChecks = reqChecks
+			return CommitCIOutcome{Status: "ci_failed", Detail: "pipeline:external"}, nil
+		},
+	})
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if negReqChecks {
+		t.Fatalf("gitlab publish without root .gitlab-ci.yml must pass requireChecks=false")
+	}
+	if tags := runGitRel(t, glNegRepo, "tag", "-l"); tags != "" {
+		t.Fatalf("no tags should be created when external pipeline fails, got %q", tags)
+	}
+	// Paired recovery when checks truly empty (WatchChecks returns checks_passed on first poll with reqChecks=false).
+	okNoRoot, err := Publish(context.Background(), PublishOptions{
+		RepoRoot:      glNegRepo,
+		Branch:        "v4",
+		Version:       "2.0.0",
+		TargetCommit:  glNegCommit,
+		MergeMode:     "pr",
+		HasForge:      true,
+		ForgeProvider: "gitlab",
+		WatchChecks: func(_ context.Context, _ string, reqChecks bool) (CommitCIOutcome, error) {
+			if reqChecks {
+				t.Fatalf("expected requireChecks=false for no-root-file recovery")
+			}
+			return CommitCIOutcome{Status: "checks_passed"}, nil
+		},
+	})
+	if err != nil || okNoRoot.Status != "published" {
+		t.Fatalf("no-root-file recovery failed: (%+v, %v)", okNoRoot, err)
+	}
+}
+
+type lsTreeFailRunner struct {
+	gitprobe.GitRunner
+	shouldFail *bool
+}
+
+func (r *lsTreeFailRunner) Run(dir string, stdin []byte, args ...string) (gitprobe.GitResult, error) {
+	if r.shouldFail != nil && *r.shouldFail {
+		for _, a := range args {
+			if a == "ls-tree" {
+				return gitprobe.GitResult{ExitCode: 128, Stderr: []byte("fatal: simulated ls-tree error")}, nil
+			}
+		}
+	}
+	return r.GitRunner.Run(dir, stdin, args...)
 }
 
 func TestSupportLineDivergenceDirtyTreeAndRemoteOnlyFailure(t *testing.T) {
