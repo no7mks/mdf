@@ -221,7 +221,12 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	slug := deriveDeliverySlug(probeRes.Branch)
-	reqTests := resolveDeliveryRequiredTests(repo.CommonDir, slug, parsed.requireTests)
+	binding, hasBinding, err := workitem.ReadDeliveryBinding(repo.CommonDir, slug)
+	if err != nil {
+		return err
+	}
+	effPartial := binding.Partial || parsed.partial
+	reqTests := workitem.RequiredTestsMap(workitem.MergeRegressionSpecs(binding.RegressionSpecs, parsed.requireTests))
 	meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 	unpublishedRelease := isUnpublishedReleaseBranch(repo, probeRes.Branch, eff.TargetRef, slug, gitRunner, false)
 	canShortCircuit := func(l pr.LandingState) bool {
@@ -309,6 +314,16 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		if err := gateHBlockError(plan, reqTests); err != nil {
 			return err
 		}
+		var (
+			partialClient forge.WorkItemClient
+			existingPR    *forge.PullRequest
+		)
+		if effPartial {
+			partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
+			if eff.Repo.MergeMode == "pr" {
+				existingPR = openMatchingPRForPartial(dryLanding.Pull, probeRes.Branch, eff.TargetRef)
+			}
+		}
 		wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
 			Repo:             repo,
 			Eff:              eff,
@@ -317,6 +332,11 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			RepoSlug:         parsed.repoSlug,
 			GitRunner:        gitRunner,
 			Client:           wiClient,
+			PartialClient:    partialClient,
+			ExistingPR:       existingPR,
+			BindingLoaded:    true,
+			HasBinding:       hasBinding,
+			Binding:          binding,
 			CLIPartial:       parsed.partial,
 			CLIRequireTests:  parsed.requireTests,
 			CandidateMessage: parsed.message,
@@ -402,6 +422,21 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		return blockErr
 	}
 
+	var (
+		partialClient forge.WorkItemClient
+		existingPR    *forge.PullRequest
+	)
+	if effPartial {
+		partialClient = resolvePartialAutoCloseClient(client, wiClient, gitRunner, execRunner, repo.Root, workDir)
+		if eff.Repo.MergeMode == "pr" {
+			var rErr error
+			existingPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, eff.TargetRef, parsed.prNumber)
+			if rErr != nil {
+				return rErr
+			}
+		}
+	}
+
 	wiCheck, wiErr := checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
 		Repo:             repo,
 		Eff:              eff,
@@ -410,12 +445,17 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		RepoSlug:         parsed.repoSlug,
 		GitRunner:        gitRunner,
 		Client:           wiClient,
+		PartialClient:    partialClient,
+		ExistingPR:       existingPR,
+		BindingLoaded:    true,
+		HasBinding:       hasBinding,
+		Binding:          binding,
 		CLIPartial:       parsed.partial,
 		CLIRequireTests:  parsed.requireTests,
 		CandidateMessage: parsed.message,
 	})
 	if wiErr != nil {
-		if eff.Repo.MergeMode == "pr" {
+		if eff.Repo.MergeMode == "pr" && existingPR == nil {
 			if code, ok := errcode.CodeOf(wiErr); ok && code == workitem.ErrWorkItemBlocked && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
 				if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
 					return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, fLanding)
@@ -456,19 +496,20 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	mRes, err := pr.Merge(bg, pr.MergeOptions{
-		WorkDir:      repo.Root,
-		MergeMode:    eff.Repo.MergeMode,
-		Remote:       "origin",
-		Branch:       probeRes.Branch,
-		TargetRef:    eff.TargetRef,
-		LocalHeadOID: probeRes.HeadOID,
-		InitialBase:  meta.BaseOID,
-		PRNumber:     parsed.prNumber,
-		Method:       parsed.method,
-		Message:      parsed.message,
-		IsShallow:    repo.IsShallow,
-		Client:       client,
-		Exec:         execRunner,
+		WorkDir:            repo.Root,
+		MergeMode:          eff.Repo.MergeMode,
+		Remote:             "origin",
+		Branch:             probeRes.Branch,
+		TargetRef:          eff.TargetRef,
+		LocalHeadOID:       probeRes.HeadOID,
+		InitialBase:        meta.BaseOID,
+		PRNumber:           parsed.prNumber,
+		Method:             parsed.method,
+		Message:            parsed.message,
+		IsShallow:          repo.IsShallow,
+		ValidateExistingPR: wiCheck.ValidateExistingPR,
+		Client:             client,
+		Exec:               execRunner,
 	})
 	if err != nil {
 		return err
