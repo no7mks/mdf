@@ -252,9 +252,9 @@ func runJot(ctx *Context, args []string, deps workItemDeps) error {
 			}, nil)
 		}
 		if !parsed.dryRun && !hasForge {
-			return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo> or --local)")
+			return errMissingWorkItemPlatform("mdf jot", "--local (private jot) or --dry-run (local preview)")
 		}
-		item, err := workitem.CreateJot(context.Background(), client, parsed.text, parsed.body, parsed.dryRun)
+		item, err := workitem.CreateJot(context.Background(), client, parsed.text, parsed.body, parsed.dryRun, collectLocalSanitizePrefixes(rt))
 		if err != nil {
 			return err
 		}
@@ -270,15 +270,16 @@ func runJot(ctx *Context, args []string, deps workItemDeps) error {
 
 	case "promote":
 		if !hasForge {
-			return errcode.New(errcode.ErrForgeUnavailable, "no valid GitHub remote.origin.url configured (pass --repo <owner/repo>)")
+			return errMissingWorkItemPlatform("mdf jot promote", "")
 		}
 		item, err := workitem.PromoteJot(context.Background(), client, parsed.itemID, workitem.PromoteOptions{
-			To:         parsed.to,
-			OpenReview: parsed.openReview,
-			Title:      parsed.title,
-			Body:       parsed.body,
-			HasBody:    parsed.hasBody,
-			DryRun:     parsed.dryRun,
+			To:            parsed.to,
+			OpenReview:    parsed.openReview,
+			Title:         parsed.title,
+			Body:          parsed.body,
+			HasBody:       parsed.hasBody,
+			DryRun:        parsed.dryRun,
+			LocalPrefixes: collectLocalSanitizePrefixes(rt),
 		})
 		if err != nil {
 			return err
