@@ -273,22 +273,25 @@ func resolveCloseOutPRClient(deps prWatchDeps, gitRunner gitprobe.GitRunner, exe
 	return nil, nil
 }
 
-func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool, error) {
+func resolveCommitChecksClient(deps publishDeps, gitRunner gitprobe.GitRunner, execRunner forge.ExecRunner, repoRoot, workDir, repoSlug string, repoRef forge.RepoRef) (forge.CommitChecksClient, bool, string, error) {
 	if deps.CommitsClient != nil {
-		return deps.CommitsClient, true, nil
+		return deps.CommitsClient, true, "", nil
 	}
 	if repoSlug != "" {
 		ref, prov, err := finalizeExplicitRepoRef(gitRunner, repoRoot, repoSlug, repoRef)
 		if err != nil {
-			return nil, false, err
+			return nil, false, "", err
 		}
-		return newForgeClient(prov, ref, execRunner, workDir), true, nil
+		return newForgeClient(prov, ref, execRunner, workDir), true, prov, nil
 	}
 	parsedRef, prov, _, err := readOriginForgeRepo(gitRunner, repoRoot)
-	if err != nil || prov == "" {
-		return nil, false, nil
+	if err != nil {
+		return nil, false, "", err
 	}
-	return newForgeClient(prov, parsedRef, execRunner, workDir), true, nil
+	if prov == "" {
+		return nil, false, "", nil
+	}
+	return newForgeClient(prov, parsedRef, execRunner, workDir), true, prov, nil
 }
 
 // resolveWorkItemClient is the single provider mount point for work item backends (GitHub, GitLab, Feishu).

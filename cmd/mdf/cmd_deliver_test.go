@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/forge"
@@ -1559,4 +1560,50 @@ exit 7
 			}
 		}
 	})
+}
+
+func TestDeliverGitLabPublishEmptyFailRetry(t *testing.T) {
+	t.Parallel()
+	const slug = "org/repo"
+
+	repo, rSHA := setupGitLabReleaseRepo(t, true)
+	runDeliverWithRunner := func(runner forge.ExecRunner) (deliverEnvelope, error) {
+		deps := prWatchDeps{
+			Runner: runner,
+			Git:    gitprobe.ExecGitRunner{},
+			Clock:  &cliFakeClock{now: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)},
+		}
+		reg := NewRegistry()
+		cmd := newDeliverCommand(deps)
+		reg.Register(cmd)
+		var outBuf, errBuf bytes.Buffer
+		err := cmd.Run(&Context{Stdout: &outBuf, Stderr: &errBuf, WorkDir: repo, Registry: reg}, []string{"--yolo", "--once", "--repo", "gitlab.com/" + slug})
+		if err != nil {
+			if outBuf.Len() != 0 {
+				t.Fatalf("error path must keep stdout empty, got %q (err=%v)", outBuf.String(), err)
+			}
+			return deliverEnvelope{}, err
+		}
+		var env deliverEnvelope
+		if uErr := json.Unmarshal(outBuf.Bytes(), &env); uErr != nil {
+			t.Fatalf("unmarshal deliver output: %v\nraw:\n%s", uErr, outBuf.String())
+		}
+		return env, nil
+	}
+
+	// 1) First poll empty -> running -> failed -> ERR_DELIVERY_BLOCKED, zero tags on local & bare remote.
+	poll := 0
+	_, err := runDeliverWithRunner(newGLSeqRunner(t, slug, rSHA, 300, &poll))
+	testutil.AssertErrCode(t, err, errcode.ErrDeliveryBlocked)
+	if poll != 3 {
+		t.Fatalf("expected 3 polls (empty -> running -> failed), got %d", poll)
+	}
+	assertNoTagsLocalAndBare(t, repo, "", "deliver-empty-running-failed")
+
+	// 2) Paired recovery on exact commit R: [#300 failed, #301 success] + stale pipeline_id:300 status -> published & pushed tag v1.0.0.
+	env, err := runDeliverWithRunner(newGLRetryRunner(slug, rSHA, 300, 301))
+	if err != nil || env.Data.Status != "advanced" || len(env.Data.StepsExecuted) != 1 || env.Data.StepsExecuted[0] != "publish" {
+		t.Fatalf("deliver gitlab publish recovery failed: env=%+v err=%v", env, err)
+	}
+	assertAnnotatedTagLocalAndBare(t, repo, "v1.0.0", rSHA)
 }
