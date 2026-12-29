@@ -92,6 +92,10 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	if err := buildOne("link/escape/secret.md"); err != nil {
 		t.Fatalf("recovered BuildSubset(link/escape/secret.md) failed: %v", err)
 	}
+	fresh := factindex.FSBlobReader(repo, tree)
+	if data, err := fresh("link/escape/secret.md"); err != nil || string(data) != "safe\n" {
+		t.Fatalf("recovered read = %q, %v", data, err)
+	}
 
 	// #103 paired recovery 2: replace regular file notdir with directory and re-read same path.
 	if err := os.Remove(notdirPath); err != nil {
