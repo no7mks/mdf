@@ -1500,14 +1500,44 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 		}
 	}
 
+	type upstreamBaseSeed struct {
+		bare string
+		repo string
+	}
+	var (
+		baseSeedOnce sync.Once
+		baseSeed     upstreamBaseSeed
+		baseSeedRoot = t.TempDir()
+	)
+	initUpstreamBase := func(t *testing.T, wsRoot, name string) (string, string) {
+		t.Helper()
+		baseSeedOnce.Do(func() {
+			sRepo := initV4Repo(t, baseSeedRoot, "base")
+			sBare := filepath.Join(baseSeedRoot, "origin.git")
+			runGitWT(t, baseSeedRoot, "init", "--bare", "-b", "v4", sBare)
+			runGitWT(t, sRepo, "remote", "add", "origin", sBare)
+			runGitWT(t, sRepo, "push", "-u", "origin", "v4")
+			baseSeed = upstreamBaseSeed{bare: sBare, repo: sRepo}
+		})
+		if baseSeed.bare == "" || baseSeed.repo == "" {
+			t.Fatal("upstream base seed initialization failed")
+		}
+		bare := filepath.Join(wsRoot, "origin.git")
+		repo := filepath.Join(wsRoot, name)
+		if err := os.CopyFS(bare, os.DirFS(baseSeed.bare)); err != nil {
+			t.Fatalf("CopyFS bare: %v", err)
+		}
+		if err := os.CopyFS(repo, os.DirFS(baseSeed.repo)); err != nil {
+			t.Fatalf("CopyFS repo: %v", err)
+		}
+		runGitWT(t, repo, "remote", "set-url", "origin", bare)
+		return repo, bare
+	}
+
 	// S1: c1 (stale tracking) -> c2 (on bare remote) -> c3 -> c4.
 	t.Run("S1 stale tracking ref protects remote c2 and allows normal push", func(t *testing.T) {
 		wsRoot := t.TempDir()
-		repo := initV4Repo(t, wsRoot, "s1")
-		bare := filepath.Join(wsRoot, "origin.git")
-		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
-		runGitWT(t, repo, "remote", "add", "origin", bare)
-		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		repo, _ := initUpstreamBase(t, wsRoot, "s1")
 
 		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/s1"})
 		if err != nil {
@@ -1571,6 +1601,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 
 	// S2: No tracking config, only origin remote (like mdf start + mdf pr without -u) + explicit non-origin branch remote.
 	t.Run("S2 untracked origin same-name push and explicit non-origin remote", func(t *testing.T) {
+		t.Parallel()
 		wsRoot := t.TempDir()
 		repo := initV4Repo(t, wsRoot, "s2")
 		bare := filepath.Join(wsRoot, "origin.git")
@@ -1660,11 +1691,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 	// S4: Offline / unreachable remote -> non-blocking unavailable warning, local c1 preserved, recovery after restoring URL.
 	t.Run("S4 offline remote degrades gracefully and recovers", func(t *testing.T) {
 		wsRoot := t.TempDir()
-		repo := initV4Repo(t, wsRoot, "s4")
-		bare := filepath.Join(wsRoot, "origin.git")
-		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
-		runGitWT(t, repo, "remote", "add", "origin", bare)
-		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		repo, bare := initUpstreamBase(t, wsRoot, "s4")
 
 		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/offline"})
 		if err != nil {
@@ -1701,11 +1728,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 	// S5: Timeout kills hanging uploadpack subprocess group without blocking.
 	t.Run("S5 timeout terminates hanging uploadpack and recovers", func(t *testing.T) {
 		wsRoot := t.TempDir()
-		repo := initV4Repo(t, wsRoot, "s5")
-		bare := filepath.Join(wsRoot, "origin.git")
-		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
-		runGitWT(t, repo, "remote", "add", "origin", bare)
-		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		repo, _ := initUpstreamBase(t, wsRoot, "s5")
 
 		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/timeout"})
 		if err != nil {
@@ -1745,11 +1768,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 	// S6: Remote commit missing from local object store -> warns without auto-fetch, preserves local c1.
 	t.Run("S6 missing local object does not fetch or crash", func(t *testing.T) {
 		wsRoot := t.TempDir()
-		repo := initV4Repo(t, wsRoot, "s6")
-		bare := filepath.Join(wsRoot, "origin.git")
-		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
-		runGitWT(t, repo, "remote", "add", "origin", bare)
-		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		repo, bare := initUpstreamBase(t, wsRoot, "s6")
 
 		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/missing"})
 		if err != nil {
@@ -1793,12 +1812,9 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 
 	// S7: Diverged remote tip present locally -> protects known common ancestor c2.
 	t.Run("S7 diverged remote protects known common ancestor c2", func(t *testing.T) {
+		t.Parallel()
 		wsRoot := t.TempDir()
-		repo := initV4Repo(t, wsRoot, "s7")
-		bare := filepath.Join(wsRoot, "origin.git")
-		runGitWT(t, wsRoot, "init", "--bare", "-b", "v4", bare)
-		runGitWT(t, repo, "remote", "add", "origin", bare)
-		runGitWT(t, repo, "push", "-u", "origin", "v4")
+		repo, _ := initUpstreamBase(t, wsRoot, "s7")
 
 		wt, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: "feat/div"})
 		if err != nil {
@@ -1842,6 +1858,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 
 	// R1a: remote.pushDefault takes precedence over branch.<B>.remote.
 	t.Run("R1a pushDefault takes precedence over branch remote", func(t *testing.T) {
+		t.Parallel()
 		wsRoot := t.TempDir()
 		repo := initV4Repo(t, wsRoot, "r1a")
 		originBare := filepath.Join(wsRoot, "origin.git")
@@ -1880,6 +1897,7 @@ func TestGitSquashUpstreamChecks(t *testing.T) {
 
 	// R1b: relative remote URL (../origin.git) resolved from repo working root, not .git common dir.
 	t.Run("R1b relative remote URL resolved from CurrentRoot", func(t *testing.T) {
+		t.Parallel()
 		wsRoot := t.TempDir()
 		repo := initV4Repo(t, wsRoot, "r1b")
 		bare := filepath.Join(wsRoot, "origin.git")
