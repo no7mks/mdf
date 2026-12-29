@@ -243,7 +243,7 @@ func runFUWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 		return cErr
 	}
 
-	chkRep, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader)
+	chkRep, chkIdx, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader)
 
 	opts := fact.Options{
 		Repo:            repo,
@@ -257,6 +257,7 @@ func runFUWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 		ModelHint:       cliArgs.modelHint,
 		NarrowPaths:     cliArgs.narrowPaths,
 		Loader:          loader,
+		TargetTreeIndex: chkIdx,
 	}
 
 	var (

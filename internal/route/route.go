@@ -555,7 +555,7 @@ func evaluateHeadGates(
 	plan.Warnings = append(plan.Warnings, pfWarns...)
 	pfUnsatisfied := pfGate != nil && !pfGate.Status.IsSatisfied()
 
-	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, fact.CandidateHead, routeState)
+	faGate, faHint, faWarns, faIdx, err := evalFactGateWithIndex(in, slug, loader, fact.CandidateHead, routeState)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -622,6 +622,7 @@ func evaluateHeadGates(
 		BaseConfig:   baseCfgPtr,
 		BaseTree:     in.Probe.B,
 		TargetTree:   in.Probe.H,
+		TargetIndex:  faIdx,
 		CheckScope:   in.Projection.Head.Check,
 		ReadBlob:     loader.HeadReader(),
 		ReadBaseBlob: loader.BaseReader(),
@@ -904,6 +905,11 @@ func evalPreFinishGate(
 }
 
 func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Candidate, st RouteState) (DomainGate, *dispatch.Hint, []string, error) {
+	g, h, w, _, err := evalFactGateWithIndex(in, slug, loader, cand, st)
+	return g, h, w, err
+}
+
+func evalFactGateWithIndex(in Input, slug string, loader *fact.BlobLoader, cand fact.Candidate, st RouteState) (DomainGate, *dispatch.Hint, []string, *factindex.Index, error) {
 	res, hint, err := fact.CheckGate(fact.Options{
 		Repo:            in.Repo,
 		EffectiveConfig: in.EffectiveConfig,
@@ -915,10 +921,10 @@ func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Cand
 		Runner:          in.GitRunner,
 	})
 	if err != nil {
-		return DomainGate{}, nil, nil, err
+		return DomainGate{}, nil, nil, nil, err
 	}
 	if res.EmptyScope {
-		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil, res.Warnings, nil
+		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil, res.Warnings, res.TargetIndex, nil
 	}
 	dig := res.FactDigest
 	if dig == "" {
@@ -929,7 +935,7 @@ func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Cand
 		dig = computeTreeDiffDigest(in.Probe.B, treeT)
 	}
 	if res.Passed {
-		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: res.Cached, Digest: dig}, nil, res.Warnings, nil
+		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: res.Cached, Digest: dig}, nil, res.Warnings, res.TargetIndex, nil
 	}
 	if skip, ok := matchSkip(st, StageFact, dig); ok {
 		return DomainGate{
@@ -938,7 +944,7 @@ func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Cand
 			Digest:    dig,
 			Reason:    "skipped (!sudo)",
 			Skip:      &skip,
-		}, nil, res.Warnings, nil
+		}, nil, res.Warnings, res.TargetIndex, nil
 	}
 	status := GatePending
 	if res.SubmoduleDirty {
@@ -949,7 +955,7 @@ func evalFactGate(in Input, slug string, loader *fact.BlobLoader, cand fact.Cand
 		Candidate: string(cand),
 		Digest:    dig,
 		Reason:    res.Reason,
-	}, hint, res.Warnings, nil
+	}, hint, res.Warnings, res.TargetIndex, nil
 }
 
 func verifyCandidatePin(tree gitprobe.TreeView, cfg config.RepoConfig, loader *fact.BlobLoader, cand fact.Candidate) (error, bool) {

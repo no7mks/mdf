@@ -16,6 +16,7 @@ type analysisResult struct {
 	report AuditReport
 	cfgB   config.RepoConfig
 	cfgT   config.RepoConfig
+	idxT   *factindex.Index
 }
 
 type stage1Result struct {
@@ -28,6 +29,7 @@ type stage1Result struct {
 	baseValid          bool
 	report             AuditReport
 	emptyScope         bool
+	sharedPopulated    bool
 	diffs              []gitprobe.TreeDiff
 	diffSet            map[string]gitprobe.TreeDiff
 	dirtySubmodules    []string
@@ -130,19 +132,54 @@ func runStage1(opts Options) (stage1Result, error) {
 		return res, nil
 	}
 
-	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check (concurrent B & T scans).
+	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check.
+	// When cfgB == cfgT and every diff modifies an existing regular file in place,
+	// both views share identical Pass-1 structure so BuildTreeOnly runs at most once.
+	// Pass-3 edges are shared only when no Markdown path changed (avoiding lookupAnchors drift).
 	var idxB, idxT *factindex.Index
-	var wgBuild sync.WaitGroup
-	wgBuild.Add(2)
-	go func() {
-		defer wgBuild.Done()
+	sameStructure := !cfgChanged && baseValid && diffsPreserveFactStructure(diffs)
+	if sameStructure {
+		if opts.TargetTreeIndex != nil {
+			idxT = opts.TargetTreeIndex.ShallowCloneTreeOnly(true)
+		} else {
+			idxT = factindex.BuildTreeOnly(cfgT, treeT)
+		}
+		mdChanged := false
+		for _, d := range diffs {
+			if strings.HasSuffix(d.Path, ".md") {
+				mdChanged = true
+				break
+			}
+		}
+		if mdChanged {
+			idxB = idxT.ShallowCloneTreeOnly(false)
+			for d, pm := range idxT.ParsedDocs {
+				bEntry, bOK := treeB.Get(d)
+				tEntry, tOK := treeT.Get(d)
+				if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
+					idxB.ParsedDocs[d] = pm
+				}
+			}
+		} else {
+			idxB = idxT
+			res.sharedPopulated = true
+		}
+	} else if opts.TargetTreeIndex != nil {
 		idxB = factindex.BuildTreeOnly(cfgB, treeB)
-	}()
-	go func() {
-		defer wgBuild.Done()
-		idxT = factindex.BuildTreeOnly(cfgT, treeT)
-	}()
-	wgBuild.Wait()
+		idxT = opts.TargetTreeIndex.ShallowCloneTreeOnly(true)
+	} else {
+		var wgBuild sync.WaitGroup
+		wgBuild.Add(2)
+		go func() {
+			defer wgBuild.Done()
+			idxB = factindex.BuildTreeOnly(cfgB, treeB)
+		}()
+		go func() {
+			defer wgBuild.Done()
+			idxT = factindex.BuildTreeOnly(cfgT, treeT)
+		}()
+		wgBuild.Wait()
+	}
 
 	rulesB := collectTreeRefs(treeB, cfgB.ReviewRules)
 	rulesT := collectTreeRefs(treeT, cfgT.ReviewRules)
@@ -293,22 +330,24 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		return analysisResult{}, errB
 	}
 
-	for d := range idxT.FactDocs {
-		if pm, ok := idxB.ParsedDocs[d]; ok {
-			bEntry, bOK := treeB.Get(d)
-			tEntry, tOK := treeT.Get(d)
-			if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
-				idxT.ParsedDocs[d] = pm
+	if !s1.sharedPopulated {
+		for d := range idxT.FactDocs {
+			if pm, ok := idxB.ParsedDocs[d]; ok {
+				bEntry, bOK := treeB.Get(d)
+				tEntry, tOK := treeT.Get(d)
+				if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
+					idxT.ParsedDocs[d] = pm
+				}
 			}
 		}
-	}
 
-	errT := idxT.PopulateDocs(loader.CandidateReader(cand), idxT.FactDocs)
-	if cErr := loader.ConcurrentErr(); cErr != nil {
-		return analysisResult{}, cErr
-	}
-	if errT != nil {
-		return analysisResult{}, errT
+		errT := idxT.PopulateDocs(loader.CandidateReader(cand), idxT.FactDocs)
+		if cErr := loader.ConcurrentErr(); cErr != nil {
+			return analysisResult{}, cErr
+		}
+		if errT != nil {
+			return analysisResult{}, errT
+		}
 	}
 
 	// Prepare reachability tables & consumer maps on B and T.
@@ -863,7 +902,7 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		len(rep.Signals) == 0 && !rep.SubmoduleDirty {
 		rep.EmptyScope = true
 		rep.Status = StatusPassed
-		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT, idxT: idxT}, nil
 	}
 
 	allImpactedDocs := make([]string, 0, len(rep.PrimaryDocs)+len(rep.RelatedDocs)+len(rep.DeletedFactDocs))
@@ -884,7 +923,19 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		rulesT:          rulesT,
 	})
 
-	return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT, idxT: idxT}, nil
+}
+
+// diffsPreserveFactStructure reports whether every diff modifies an existing regular file
+// in place (no additions, deletions, or non-regular mode transitions), guaranteeing identical
+// Pass-1 directory sets, ownership, and document classification on B and T when cfgB == cfgT.
+func diffsPreserveFactStructure(diffs []gitprobe.TreeDiff) bool {
+	for _, d := range diffs {
+		if !d.FromExist || !d.ToExist || !factindex.IsRegularMode(d.From.Mode) || !factindex.IsRegularMode(d.To.Mode) {
+			return false
+		}
+	}
+	return true
 }
 
 // diffsMayTouchFactDomain conservatively checks in O(|diffs|) whether any changed path

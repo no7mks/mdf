@@ -131,6 +131,43 @@ type Index struct {
 	skipOutboundLinks map[string]struct{}
 }
 
+// ShallowCloneTreeOnly returns a fresh Index sharing immutable Pass-1 fields
+// with fresh Pass-2/3 edge and diagnostic collections. When copyParsedDocs is true,
+// already-parsed Markdown entries are copied into the clone's ParsedDocs map.
+func (idx *Index) ShallowCloneTreeOnly(copyParsedDocs bool) *Index {
+	if idx == nil {
+		return nil
+	}
+	parsed := make(map[string]ParsedMarkdown, len(idx.ParsedDocs))
+	if copyParsedDocs {
+		for k, v := range idx.ParsedDocs {
+			parsed[k] = v
+		}
+	}
+	return &Index{
+		DirSet:              idx.DirSet,
+		Contracts:           idx.Contracts,
+		FactDocs:            idx.FactDocs,
+		OrdinaryCheckDocs:   idx.OrdinaryCheckDocs,
+		SourceModule:        idx.SourceModule,
+		UnownedSources:      idx.UnownedSources,
+		ModuleFactDocs:      idx.ModuleFactDocs,
+		OverviewDocs:        idx.OverviewDocs,
+		UndocumentedModules: idx.UndocumentedModules,
+		DocModules:          idx.DocModules,
+		DocExactSources:     make(map[string][]string),
+		SourceExactDocs:     make(map[string][]string),
+		InboundDocs:         make(map[string][]string),
+		OutboundFactDocs:    make(map[string][]string),
+		ParsedDocs:          parsed,
+		cfg:                 idx.cfg,
+		tree:                idx.tree,
+		dirFiles:            idx.dirFiles,
+		dirChildren:         idx.dirChildren,
+		skipOutboundLinks:   idx.skipOutboundLinks,
+	}
+}
+
 // SkipsOutboundLinks reports whether p is an unmanaged third-party Agent Skill
 // Markdown document whose outbound link diagnostics are excluded by default.
 func (idx *Index) SkipsOutboundLinks(p string) bool {

@@ -566,6 +566,49 @@ func TestCheckBranchCrossModuleAndNavInboundProtectsLeafDoc(t *testing.T) {
 			t.Errorf("B1: lazy guarantee violated: %q was read %d times despite 0 orphan candidates", unparsed, counts3[unparsed])
 		}
 	}
+
+	// 4) Hot TargetIndex (pre-populated with all FactDocs, as returned by fact.CheckGate):
+	//    ModeBranch reuses Pass-1 only (ShallowCloneTreeOnly(false)), so results must match
+	//    the cold path identically (protected leaves pass with zero history leak; real orphan fails).
+	preIdx1, err := factindex.Build(cfg, targetTree, memBlobs(targetBlobs))
+	if err != nil {
+		t.Fatalf("factindex.Build(targetTree) failed: %v", err)
+	}
+	repHot1, errHot1 := check.Run(check.Input{
+		Mode:        check.ModeBranch,
+		Config:      cfg,
+		BaseConfig:  &cfg,
+		BaseTree:    baseTree,
+		TargetTree:  targetTree,
+		TargetIndex: preIdx1,
+		CheckScope:  proj.Worktree.Check,
+		ReadBlob:    memBlobs(targetBlobs),
+	})
+	if errHot1 != nil || len(repHot1.Findings) != 0 {
+		t.Fatalf("hot TargetIndex must match cold ModeBranch (0 findings): err=%v findings=%+v", errHot1, repHot1.Findings)
+	}
+	if !reflect.DeepEqual(repHot1, rep1) {
+		t.Fatalf("hot report mismatch vs cold: hot=%+v cold=%+v", repHot1, rep1)
+	}
+
+	preIdx2, err := factindex.Build(cfg, treeOrph, memBlobs(targetWithOrphan))
+	if err != nil {
+		t.Fatalf("factindex.Build(treeOrph) failed: %v", err)
+	}
+	repHot2, errHot2 := check.Run(check.Input{
+		Mode:        check.ModeBranch,
+		Config:      cfg,
+		BaseConfig:  &cfg,
+		BaseTree:    baseTree,
+		TargetTree:  treeOrph,
+		TargetIndex: preIdx2,
+		CheckScope:  projOrph.Worktree.Check,
+		ReadBlob:    memBlobs(targetWithOrphan),
+	})
+	testutil.AssertErrCode(t, errHot2, errcode.ErrCheckFailed)
+	if !reflect.DeepEqual(repHot2, rep2) {
+		t.Fatalf("hot orphan report mismatch vs cold: hot=%+v cold=%+v", repHot2, rep2)
+	}
 }
 
 func TestCheckBranchZeroIndentTracksDeletionAndConfigDiffIsolation(t *testing.T) {
