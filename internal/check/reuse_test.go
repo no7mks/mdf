@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/check"
@@ -51,11 +52,15 @@ modules:
     path: pkg/b
     docs:
       - docs/system/b.md
+  pay:
+    path: pkg/pay
 `)
 	write("pkg/a/a.go", "package a\n")
 	write("pkg/b/b.go", "package b\n")
+	write("pkg/pay/pay.go", "package pay\n")
 	write("docs/system/a.md", "# A\n")
 	write("docs/system/b.md", "# B\n\nHistorical [dead](./gone.md).\n")
+	write("docs/system/pay/overview.md", "# Pay\nTracks [pay](../../../pkg/pay/pay.go).\n")
 	runGit("add", ".")
 	runGit("commit", "-m", "base")
 
@@ -158,4 +163,53 @@ modules:
 	if err != nil || len(rep2.Findings) != 0 {
 		t.Fatalf("recovered ModeBranch failed: err=%v findings=%+v", err, rep2.Findings)
 	}
+
+	// #103 real-Git hot TargetIndex orphan leaf check + recovery on the same fixture:
+	// - Genuine orphan leaf under affected module (linked only by README.md) fails identically on cold and hot;
+	// - Repo snapshot including .git/** stays unchanged;
+	// - Adding a valid code link and rebuilding the hot TargetIndex restores 0 findings on both cold and hot.
+	orphanRel := "docs/system/pay/stray.md"
+	write(orphanRel, "# Stray Leaf\nNo FactDoc or code links.\n")
+	write("README.md", "# Root\nSee [stray]("+orphanRel+").\n")
+	write("pkg/pay/pay.go", "package pay\n// touched\n")
+	checkColdHot := func(wantOrphan bool) {
+		t.Helper()
+		c, p, pj := probeRepo()
+		rd := factindex.FSBlobReader(repoDir, p.W)
+		hotIdx, bErr := factindex.Build(c, p.W, rd)
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		snap := testutil.SnapshotDir(t, repoDir)
+		in := check.Input{
+			Mode:       check.ModeBranch,
+			Config:     c,
+			BaseConfig: &c,
+			BaseTree:   p.B,
+			TargetTree: p.W,
+			CheckScope: pj.Worktree.Check,
+			ReadBlob:   rd,
+		}
+		coldRep, coldErr := check.Run(in)
+		in.TargetIndex = hotIdx
+		hotRep, hotErr := check.Run(in)
+		testutil.AssertRepoUnchanged(t, repoDir, snap)
+		if !reflect.DeepEqual(coldRep, hotRep) {
+			t.Fatalf("cold/hot mismatch: cold=%+v hot=%+v", coldRep, hotRep)
+		}
+		if wantOrphan {
+			testutil.AssertErrCode(t, coldErr, errcode.ErrCheckFailed)
+			testutil.AssertErrCode(t, hotErr, errcode.ErrCheckFailed)
+			if len(hotRep.Findings) != 1 || hotRep.Findings[0].Rule != check.RuleOrphanFactDoc || hotRep.Findings[0].Path != orphanRel {
+				t.Fatalf("expected only orphan_fact_doc on %s, got %+v", orphanRel, hotRep.Findings)
+			}
+			return
+		}
+		if coldErr != nil || hotErr != nil || len(hotRep.Findings) != 0 {
+			t.Fatalf("expected 0 findings after recovery: coldErr=%v hotErr=%v findings=%+v", coldErr, hotErr, hotRep.Findings)
+		}
+	}
+	checkColdHot(true)
+	write(orphanRel, "# Stray Leaf\nSee [code](../../../pkg/pay/pay.go).\n")
+	checkColdHot(false)
 }

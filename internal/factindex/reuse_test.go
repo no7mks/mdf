@@ -1,19 +1,23 @@
 package factindex_test
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/config"
+	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
+	"github.com/no7mks/mdf/internal/testutil"
 )
 
 func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	base := t.TempDir()
-	repo := filepath.Join(base, "repo")
+	repo := testutil.InitTempGitRepo(t)
 	outside := filepath.Join(base, "outside")
 	if err := os.MkdirAll(filepath.Join(repo, "real", "sub"), 0o755); err != nil {
 		t.Fatal(err)
@@ -33,32 +37,49 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(repo, "link", "escape")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "notdir"), []byte("x"), 0o644); err != nil {
+	notdirPath := filepath.Join(repo, "notdir")
+	if err := os.WriteFile(notdirPath, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	tree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		"real/sub/ok.md":         {Mode: "100644", OID: "1"},
-		"link/sub/ok.md":         {Mode: "100644", OID: "1"},
-		"link/escape/secret.md":  {Mode: "100644", OID: "2"},
-		"notdir/child/bad.md":    {Mode: "100644", OID: "3"},
+		"real/sub/ok.md":        {Mode: "100644", OID: "1"},
+		"link/sub/ok.md":        {Mode: "100644", OID: "1"},
+		"link/escape/secret.md": {Mode: "100644", OID: "2"},
+		"notdir/child/bad.md":   {Mode: "100644", OID: "3"},
 	})
-	reader := factindex.FSBlobReader(repo, tree)
+	buildOne := func(p string) error {
+		_, err := factindex.BuildSubset(config.DefaultRepoConfig(), tree, factindex.FSBlobReader(repo, tree), map[string]struct{}{p: {}})
+		return err
+	}
 
+	reader := factindex.FSBlobReader(repo, tree)
 	if data, err := reader("real/sub/ok.md"); err != nil || string(data) != "# ok\n" {
 		t.Fatalf("real/sub/ok.md = %q, %v", data, err)
 	}
 	if data, err := reader("link/sub/ok.md"); err != nil || string(data) != "# ok\n" {
 		t.Fatalf("intra-repo symlink link/sub/ok.md = %q, %v", data, err)
 	}
-	if _, err := reader("link/escape/secret.md"); err == nil || !strings.Contains(err.Error(), "escapes repository root via symlink") {
-		t.Fatalf("expected symlink escape error for existing link/escape/secret.md, got %v", err)
-	}
-	if _, err := reader("notdir/child/bad.md"); err == nil || os.IsNotExist(err) || !strings.Contains(err.Error(), "not a directory") {
-		t.Fatalf("expected ENOTDIR error when parent component is a regular file, got %v", err)
+
+	// #103 negative 1: symlink escape on existing secret.md -> ERR_INTERNAL + zero repo writes.
+	snapEsc := testutil.SnapshotDir(t, repo)
+	escErr := buildOne("link/escape/secret.md")
+	testutil.AssertRepoUnchanged(t, repo, snapEsc)
+	testutil.AssertErrCode(t, escErr, errcode.ErrInternal)
+	if !strings.Contains(escErr.Error(), "escapes repository root via symlink") {
+		t.Fatalf("expected symlink escape reason for link/escape/secret.md, got %v", escErr)
 	}
 
-	// Replace escaping symlink with a real directory and confirm a fresh reader succeeds (zero global cache).
+	// #103 negative 2: regular file parent component -> ERR_INTERNAL + syscall.ENOTDIR + zero repo writes.
+	snapND := testutil.SnapshotDir(t, repo)
+	ndErr := buildOne("notdir/child/bad.md")
+	testutil.AssertRepoUnchanged(t, repo, snapND)
+	testutil.AssertErrCode(t, ndErr, errcode.ErrInternal)
+	if !errors.Is(ndErr, syscall.ENOTDIR) {
+		t.Fatalf("expected syscall.ENOTDIR for notdir/child/bad.md, got %v", ndErr)
+	}
+
+	// #103 paired recovery 1: replace escaping symlink with a real directory and re-read same path.
 	if err := os.Remove(filepath.Join(repo, "link", "escape")); err != nil {
 		t.Fatal(err)
 	}
@@ -68,9 +89,22 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "link", "escape", "secret.md"), []byte("safe\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fresh := factindex.FSBlobReader(repo, tree)
-	if data, err := fresh("link/escape/secret.md"); err != nil || string(data) != "safe\n" {
-		t.Fatalf("recovered read = %q, %v", data, err)
+	if err := buildOne("link/escape/secret.md"); err != nil {
+		t.Fatalf("recovered BuildSubset(link/escape/secret.md) failed: %v", err)
+	}
+
+	// #103 paired recovery 2: replace regular file notdir with directory and re-read same path.
+	if err := os.Remove(notdirPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, "notdir/child/bad.md")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "notdir/child/bad.md"), []byte("# OK\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := buildOne("notdir/child/bad.md"); err != nil {
+		t.Fatalf("recovered BuildSubset(notdir/child/bad.md) failed: %v", err)
 	}
 }
 
