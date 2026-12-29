@@ -30,52 +30,32 @@ func FSBlobReader(repoRoot string, tree gitprobe.TreeView) BlobReader {
 		realRoot = filepath.Clean(realRoot)
 	}
 	rootPrefix := realRoot + string(os.PathSeparator)
-	type fsDirEntry struct {
-		realDir string
-		err     error
-	}
 	var dirCache sync.Map
-	if rootErr == nil {
-		dirCache.Store(".", fsDirEntry{realDir: realRoot})
-		dirCache.Store("", fsDirEntry{realDir: realRoot})
-	}
 
-	var resolveParentDir func(relDir string) (string, error)
-	resolveParentDir = func(relDir string) (string, error) {
-		if relDir == "" {
-			relDir = "."
-		}
+	checkParentDir := func(relDir string) error {
 		if v, ok := dirCache.Load(relDir); ok {
-			e := v.(fsDirEntry)
-			return e.realDir, e.err
+			if err, _ := v.(error); err != nil {
+				return err
+			}
+			return nil
 		}
-		parentReal, err := resolveParentDir(path.Dir(relDir))
+		fullDir := repoRoot
+		if relDir != "." && relDir != "" {
+			fullDir = filepath.Join(repoRoot, filepath.FromSlash(relDir))
+		}
+		resolved, err := filepath.EvalSymlinks(fullDir)
 		if err != nil {
-			return "", err
-		}
-		cand := filepath.Join(parentReal, path.Base(relDir))
-		info, err := os.Lstat(cand)
-		if err != nil {
-			dirCache.Store(relDir, fsDirEntry{err: err})
-			return "", err
-		}
-		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			dirCache.Store(relDir, fsDirEntry{realDir: cand})
-			return cand, nil
-		}
-		resolved, err := filepath.EvalSymlinks(cand)
-		if err != nil {
-			dirCache.Store(relDir, fsDirEntry{err: err})
-			return "", err
+			dirCache.Store(relDir, err)
+			return err
 		}
 		resolved = filepath.Clean(resolved)
 		if resolved != realRoot && !strings.HasPrefix(resolved, rootPrefix) {
 			escErr := fmt.Errorf("directory %q escapes repository root via symlink", relDir)
-			dirCache.Store(relDir, fsDirEntry{err: escErr})
-			return "", escErr
+			dirCache.Store(relDir, escErr)
+			return escErr
 		}
-		dirCache.Store(relDir, fsDirEntry{realDir: resolved})
-		return resolved, nil
+		dirCache.Store(relDir, nil)
+		return nil
 	}
 
 	return func(p string) ([]byte, error) {
@@ -93,11 +73,10 @@ func FSBlobReader(repoRoot string, tree gitprobe.TreeView) BlobReader {
 		if !IsRegularMode(entry.Mode) {
 			return nil, fmt.Errorf("path %q is not a regular file (mode %s)", p, entry.Mode)
 		}
-		parentReal, err := resolveParentDir(path.Dir(p))
-		if err != nil {
+		if err := checkParentDir(path.Dir(p)); err != nil {
 			return nil, err
 		}
-		fullPath := filepath.Join(parentReal, path.Base(p))
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(p))
 		info, err := os.Lstat(fullPath)
 		if err != nil {
 			return nil, err

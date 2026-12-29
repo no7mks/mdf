@@ -3,6 +3,7 @@ package factindex_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -37,10 +38,10 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	}
 
 	tree := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		"real/sub/ok.md":      {Mode: "100644", OID: "1"},
-		"link/sub/ok.md":      {Mode: "100644", OID: "1"},
-		"link/escape/sec.md":  {Mode: "100644", OID: "2"},
-		"notdir/child/bad.md": {Mode: "100644", OID: "3"},
+		"real/sub/ok.md":         {Mode: "100644", OID: "1"},
+		"link/sub/ok.md":         {Mode: "100644", OID: "1"},
+		"link/escape/secret.md":  {Mode: "100644", OID: "2"},
+		"notdir/child/bad.md":    {Mode: "100644", OID: "3"},
 	})
 	reader := factindex.FSBlobReader(repo, tree)
 
@@ -50,11 +51,11 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	if data, err := reader("link/sub/ok.md"); err != nil || string(data) != "# ok\n" {
 		t.Fatalf("intra-repo symlink link/sub/ok.md = %q, %v", data, err)
 	}
-	if _, err := reader("link/escape/sec.md"); err == nil {
-		t.Fatalf("expected symlink escape error for link/escape/sec.md")
+	if _, err := reader("link/escape/secret.md"); err == nil || !strings.Contains(err.Error(), "escapes repository root via symlink") {
+		t.Fatalf("expected symlink escape error for existing link/escape/secret.md, got %v", err)
 	}
-	if _, err := reader("notdir/child/bad.md"); err == nil {
-		t.Fatalf("expected error when parent component is a regular file")
+	if _, err := reader("notdir/child/bad.md"); err == nil || os.IsNotExist(err) || !strings.Contains(err.Error(), "not a directory") {
+		t.Fatalf("expected ENOTDIR error when parent component is a regular file, got %v", err)
 	}
 
 	// Replace escaping symlink with a real directory and confirm a fresh reader succeeds (zero global cache).
@@ -64,11 +65,11 @@ func TestFSBlobReaderNestedSymlinkContainmentAndRecovery(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(repo, "link", "escape"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "link", "escape", "sec.md"), []byte("safe\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "link", "escape", "secret.md"), []byte("safe\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	fresh := factindex.FSBlobReader(repo, tree)
-	if data, err := fresh("link/escape/sec.md"); err != nil || string(data) != "safe\n" {
+	if data, err := fresh("link/escape/secret.md"); err != nil || string(data) != "safe\n" {
 		t.Fatalf("recovered read = %q, %v", data, err)
 	}
 }

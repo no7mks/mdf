@@ -21,7 +21,7 @@ func TestBlobLoaderNestedSymlinkAndNotExistRecovery(t *testing.T) {
 	if err := os.MkdirAll(outside, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(outside, "escape.md"), []byte("secret\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(outside, "secret.md"), []byte("secret\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -56,15 +56,16 @@ func TestBlobLoaderNestedSymlinkAndNotExistRecovery(t *testing.T) {
 
 	bOID := gitHashBlob(t, repoDir, "docs/a.md", "# base a\n")
 	docOID := gitHashBlob(t, repoDir, "real/sub/doc.md", "# doc\n")
+	escOID := gitHashBlob(t, repoDir, "link/esc/secret.md", "secret\n")
 	treeB := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
 		"docs/a.md":       {Mode: "100644", OID: bOID},
 		"real/sub/doc.md": {Mode: "100644", OID: docOID},
 	})
 	treeW := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		"docs/a.md":       {Mode: "100644", OID: bOID},
-		"real/sub/doc.md": {Mode: "100644", OID: docOID},
-		"link/sub/doc.md": {Mode: "100644", OID: docOID},
-		"link/esc/x.md":   {Mode: "100644", OID: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"},
+		"docs/a.md":          {Mode: "100644", OID: bOID},
+		"real/sub/doc.md":    {Mode: "100644", OID: docOID},
+		"link/sub/doc.md":    {Mode: "100644", OID: docOID},
+		"link/esc/secret.md": {Mode: "100644", OID: escOID},
 	})
 	pr := gitprobe.ProbeResult{B: treeB, H: treeB, W: treeW}
 	loader := fact.NewBlobLoader(repoDir, pr, nil)
@@ -73,32 +74,62 @@ func TestBlobLoaderNestedSymlinkAndNotExistRecovery(t *testing.T) {
 	if data, err := loader.WorktreeReader()("link/sub/doc.md"); err != nil || string(data) != "# doc\n" {
 		t.Fatalf("intra-repo symlink read = %q, %v", data, err)
 	}
-	// 2) Escaping symlink on W returns ERR_INTERNAL without poisoning ConcurrentErr.
-	if _, err := loader.WorktreeReader()("link/esc/x.md"); err == nil {
-		t.Fatalf("expected symlink escape error on W")
-	} else {
-		testutil.AssertErrCode(t, err, errcode.ErrInternal)
-	}
+	// 2) #103 negative: escaping symlink on existing secret.md returns ERR_INTERNAL, zero repo writes, ConcurrentErr == nil.
+	snap1 := testutil.SnapshotDir(t, repoDir)
+	_, escErr := loader.WorktreeReader()("link/esc/secret.md")
+	testutil.AssertRepoUnchanged(t, repoDir, snap1)
+	testutil.AssertErrCode(t, escErr, errcode.ErrInternal)
 	if cErr := loader.ConcurrentErr(); cErr != nil {
 		t.Fatalf("symlink escape must not set ConcurrentErr, got %v", cErr)
 	}
-	// 3) Committed B view safely falls back to Git object store despite W symlink escape.
+	// Committed B view still safely falls back to Git object store despite W symlink escape.
 	if data, err := loader.BaseReader()("docs/a.md"); err != nil || string(data) != "# base a\n" {
 		t.Fatalf("base fallback read = %q, %v", data, err)
 	}
+	// #103 paired recovery on the exact same W path after replacing escaping symlink with a real directory.
+	if err := os.Remove(filepath.Join(repoDir, "link", "esc")); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite("link/esc/secret.md", "secret\n")
+	freshEsc := fact.NewBlobLoader(repoDir, pr, nil)
+	if data, err := freshEsc.WorktreeReader()("link/esc/secret.md"); err != nil || string(data) != "secret\n" {
+		t.Fatalf("recovered same W path link/esc/secret.md = %q, %v", data, err)
+	}
 
-	// 4) Transient missing directory on W is not cached as fatal OS error; missing unstored blob triggers ERR_FACT_FAILED.
+	// 3) #103 negative: transient missing unstored blob (real git hash-object OID, never written to object store)
+	//    returns ERR_FACT_FAILED with zero repo writes and sets sticky ConcurrentErr.
+	goneBody := "# transient unstored\n"
+	goneOID := gitHashBlob(t, repoDir, "real/sub/gone.md", goneBody)
 	if err := os.RemoveAll(filepath.Join(repoDir, "real")); err != nil {
 		t.Fatal(err)
 	}
-	missingOID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	treeW2 := gitprobe.NewTreeView(map[string]gitprobe.TreeEntry{
-		"real/sub/gone.md": {Mode: "100644", OID: missingOID},
+		"real/sub/gone.md": {Mode: "100644", OID: goneOID},
 	})
-	loader2 := fact.NewBlobLoader(repoDir, gitprobe.ProbeResult{B: treeB, H: treeB, W: treeW2}, nil)
+	pr2 := gitprobe.ProbeResult{B: treeB, H: treeB, W: treeW2}
+	loader2 := fact.NewBlobLoader(repoDir, pr2, nil)
+	snap2 := testutil.SnapshotDir(t, repoDir)
 	_, err := loader2.WorktreeReader()("real/sub/gone.md")
+	testutil.AssertRepoUnchanged(t, repoDir, snap2)
 	testutil.AssertErrCode(t, err, errcode.ErrFactFailed)
 	testutil.AssertErrCode(t, loader2.ConcurrentErr(), errcode.ErrFactFailed)
+
+	// Restore exact bytes at the exact same path:
+	// - same loader re-reads successfully (os.ErrNotExist was not cached), while its sticky ConcurrentErr stays set;
+	// - fresh loader reads successfully AND reports ConcurrentErr == nil.
+	mustWrite("real/sub/gone.md", goneBody)
+	if data, rErr := loader2.WorktreeReader()("real/sub/gone.md"); rErr != nil || string(data) != goneBody {
+		t.Fatalf("same loader re-read after restore = %q, %v", data, rErr)
+	}
+	testutil.AssertErrCode(t, loader2.ConcurrentErr(), errcode.ErrFactFailed)
+
+	loader3 := fact.NewBlobLoader(repoDir, pr2, nil)
+	if data, rErr := loader3.WorktreeReader()("real/sub/gone.md"); rErr != nil || string(data) != goneBody {
+		t.Fatalf("fresh loader read after restore = %q, %v", data, rErr)
+	}
+	if cErr := loader3.ConcurrentErr(); cErr != nil {
+		t.Fatalf("fresh loader must have nil ConcurrentErr, got %v", cErr)
+	}
 }
 
 func gitHashBlob(t *testing.T, repoDir, name, content string) string {
@@ -115,7 +146,7 @@ func gitHashBlob(t *testing.T, repoDir, name, content string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func TestCheckGateFastShortCircuitAndEmptyScopeNoStateIO(t *testing.T) {
+func TestCheckGateEquivalenceAndEmptyScopeNoStateIO(t *testing.T) {
 	repo := testutil.InitTempGitRepo(t)
 	runGitPerf(t, repo, "branch", "-M", "v4")
 
@@ -164,7 +195,7 @@ modules:
 	runGitPerf(t, repo, "add", ".")
 	runGitPerf(t, repo, "commit", "-m", "base")
 
-	// 1) EmptyScope: even when delivery state path is a directory (unreadable as JSON), CheckGate returns EmptyScope without touching it.
+	// EmptyScope: even when delivery state path is a directory (unreadable as JSON), CheckGate returns EmptyScope without touching it.
 	runGitPerf(t, repo, "checkout", "-b", "feat/empty-no-io")
 	optsEmpty := probeFactOpts(t, repo)
 	stPath, err := store.DeliveryPath(optsEmpty.Repo.CommonDir, fact.DeriveDeliverySlug("feat/empty-no-io"))
@@ -180,15 +211,15 @@ modules:
 	}
 
 	cases := []struct {
-		name         string
-		branch       string
-		mutate       func()
-		wantPassed   bool
-		wantEmpty    bool
-		wantFastPath bool
+		name               string
+		branch             string
+		mutate             func()
+		wantPassed         bool
+		wantEmpty          bool
+		wantShortCircuited bool
 	}{
 		{
-			name:   "docs_none_source_edit_not_short_circuited",
+			name:   "docs_none_source_edit",
 			branch: "feat/dn-edit",
 			mutate: func() {
 				mustWrite("internal/util/u.go", "package util\nfunc U() int { return 2 }\n")
@@ -197,7 +228,7 @@ modules:
 			wantEmpty:  true,
 		},
 		{
-			name:   "modify_contract_not_deleted_falls_back_to_audit_equiv",
+			name:   "modify_contract_not_deleted",
 			branch: "feat/contract-mod",
 			mutate: func() {
 				mustWrite("contracts/api.json", "{\"v\":2}\n")
@@ -206,26 +237,26 @@ modules:
 			wantEmpty:  false,
 		},
 		{
-			name:   "delete_contract_fast_short_circuits",
+			name:   "delete_contract_short_circuits_stage1b",
 			branch: "feat/contract-del",
 			mutate: func() {
 				if err := os.Remove(filepath.Join(repo, "contracts/api.json")); err != nil {
 					t.Fatal(err)
 				}
 			},
-			wantPassed:   false,
-			wantEmpty:    false,
-			wantFastPath: true,
+			wantPassed:         false,
+			wantEmpty:          false,
+			wantShortCircuited: true,
 		},
 		{
-			name:   "review_rule_edit_fast_short_circuits",
+			name:   "review_rule_edit_short_circuits_stage1b",
 			branch: "feat/review-rule",
 			mutate: func() {
 				mustWrite(".mdf/review.md", "# rule v2\n")
 			},
-			wantPassed:   false,
-			wantEmpty:    false,
-			wantFastPath: true,
+			wantPassed:         false,
+			wantEmpty:          false,
+			wantShortCircuited: true,
 		},
 		{
 			name:   "delete_source_with_surviving_sibling_short_circuits_stage1b",
@@ -235,9 +266,9 @@ modules:
 					t.Fatal(err)
 				}
 			},
-			wantPassed:   false,
-			wantEmpty:    false,
-			wantFastPath: true,
+			wantPassed:         false,
+			wantEmpty:          false,
+			wantShortCircuited: true,
 		},
 		{
 			name:   "delete_last_source_falls_back_to_stage2",
@@ -251,16 +282,16 @@ modules:
 			wantEmpty:  false,
 		},
 		{
-			name:   "mode_change_regular_exec_keeps_equivalence",
+			name:   "mode_change_regular_exec_short_circuits_stage1b",
 			branch: "feat/mode-exec",
 			mutate: func() {
 				if err := os.Chmod(filepath.Join(repo, "internal/core/core.go"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			},
-			wantPassed:   false,
-			wantEmpty:    false,
-			wantFastPath: true,
+			wantPassed:         false,
+			wantEmpty:          false,
+			wantShortCircuited: true,
 		},
 	}
 
@@ -286,10 +317,10 @@ modules:
 			if gate.EmptyScope != audit.EmptyScope {
 				t.Fatalf("CheckGate.EmptyScope=%v != Audit.EmptyScope=%v", gate.EmptyScope, audit.EmptyScope)
 			}
-			if tc.wantFastPath && gate.FactDigest != "" {
-				t.Fatalf("expected fast short-circuit (FactDigest==\"\"), got %q", gate.FactDigest)
+			if tc.wantShortCircuited && gate.FactDigest != "" {
+				t.Fatalf("expected Stage 1b short-circuit (FactDigest==\"\"), got %q", gate.FactDigest)
 			}
-			if !tc.wantFastPath && !gate.EmptyScope && gate.FactDigest != audit.FactDigest {
+			if !tc.wantShortCircuited && !gate.EmptyScope && gate.FactDigest != audit.FactDigest {
 				t.Fatalf("FactDigest mismatch: gate=%q audit=%q", gate.FactDigest, audit.FactDigest)
 			}
 		})
@@ -330,6 +361,7 @@ modules:
 	runGitPerf(t, repo, "commit", "-m", "base")
 
 	// Branch modifies ADR (non-FactDoc .md) in place and core.go.
+	// Pass-3 must NOT be shared from B, so T's index observes the removed #decision anchor.
 	runGitPerf(t, repo, "checkout", "-b", "feat/adr-anchor")
 	mustWrite("internal/core/core.go", "package core\nfunc A() int { return 2 }\n")
 	mustWrite("docs/context/adr/001.md", "# ADR\n\n## Renamed\n\nKeep.\n")
@@ -342,12 +374,22 @@ modules:
 	if rep.EmptyScope || len(rep.PrimaryDocs)+len(rep.RelatedDocs) == 0 {
 		t.Fatalf("expected non-empty core report, got %+v", rep)
 	}
-	// RecordClean followed by CheckGate must hit cache cleanly.
+	// RecordClean followed by CheckGate hits cache and exposes T's populated TargetIndex.
 	if _, err := fact.RecordClean(opts, "reviewed"); err != nil {
 		t.Fatalf("RecordClean err: %v", err)
 	}
 	gate, _, err := fact.CheckGate(opts)
 	if err != nil || !gate.Passed || !gate.Cached || gate.TargetIndex == nil {
 		t.Fatalf("CheckGate(cached) = %+v err=%v", gate, err)
+	}
+	sawBrokenAnchor := false
+	for _, dl := range gate.TargetIndex.DeadLinks {
+		if dl.DocPath == "docs/system/core.md" && dl.Line == 3 &&
+			dl.Dest == "../context/adr/001.md#decision" && strings.Contains(dl.Reason, "#decision") {
+			sawBrokenAnchor = true
+		}
+	}
+	if !sawBrokenAnchor {
+		t.Fatalf("expected TargetIndex.DeadLinks to report removed #decision anchor on docs/system/core.md:3, got %+v", gate.TargetIndex.DeadLinks)
 	}
 }

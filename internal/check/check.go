@@ -203,10 +203,11 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		})
 	}
 
-	// Single Pass-1 scan over TargetTree (reusing caller-supplied TargetIndex via ShallowCloneTreeOnly).
+	// Single Pass-1 scan over TargetTree (reusing caller-supplied TargetIndex Pass-1 only,
+	// so cross-module and root-navigation inbound scans still inspect unparsed FactDocs).
 	var idx *factindex.Index
 	if in.TargetIndex != nil {
-		idx = in.TargetIndex.ShallowCloneTreeOnly(true)
+		idx = in.TargetIndex.ShallowCloneTreeOnly(false)
 	} else {
 		idx = factindex.BuildTreeOnly(in.Config, in.TargetTree)
 	}

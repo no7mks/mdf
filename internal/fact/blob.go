@@ -26,11 +26,6 @@ import (
 // BlobLoader manages single-invocation view-isolated blob reads across B, H, and W.
 // Each CLI invocation or analysis call constructs a fresh local instance (zero package-level state,
 // zero persistent disk locks, zero cross-call error carryover).
-type dirCacheEntry struct {
-	realDir string
-	err     error
-}
-
 type BlobLoader struct {
 	repoRoot   string
 	realRoot   string
@@ -41,7 +36,7 @@ type BlobLoader struct {
 
 	mu                 sync.Mutex
 	oidCache           map[string][]byte
-	dirCache           map[string]dirCacheEntry
+	dirCache           map[string]error
 	prefetchedFor      map[Candidate]bool
 	firstConcurrentErr error
 }
@@ -56,7 +51,7 @@ func NewBlobLoader(repoRoot string, probe gitprobe.ProbeResult, runner gitprobe.
 		probe:         probe,
 		runner:        runner,
 		oidCache:      make(map[string][]byte, 32),
-		dirCache:      make(map[string]dirCacheEntry, 32),
+		dirCache:      make(map[string]error, 32),
 		prefetchedFor: make(map[Candidate]bool, 2),
 	}
 	if repoRoot != "" {
@@ -66,8 +61,6 @@ func NewBlobLoader(repoRoot string, probe gitprobe.ProbeResult, runner gitprobe.
 		} else {
 			l.realRoot = filepath.Clean(realRoot)
 			l.rootPrefix = l.realRoot + string(os.PathSeparator)
-			l.dirCache["."] = dirCacheEntry{realDir: l.realRoot}
-			l.dirCache[""] = dirCacheEntry{realDir: l.realRoot}
 		}
 	}
 	// Seed oidCache with any HistoryBlobs already fetched by Probe (zero extra git calls).
@@ -279,8 +272,7 @@ func (l *BlobLoader) readVerifiedDiskBlob(p, wantOID string, isWorktree bool) ([
 		return nil, false, errcode.Wrap(errcode.ErrInternal, fmt.Sprintf("resolve repository root %q", l.repoRoot), l.rootErr)
 	}
 
-	parentReal, err := l.resolveParentDir(path.Dir(p))
-	if err != nil {
+	if err := l.checkParentDir(path.Dir(p)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, true, nil
 		}
@@ -291,7 +283,7 @@ func (l *BlobLoader) readVerifiedDiskBlob(p, wantOID string, isWorktree bool) ([
 		return nil, false, err
 	}
 
-	fullPath := filepath.Join(parentReal, path.Base(p))
+	fullPath := filepath.Join(l.repoRoot, filepath.FromSlash(p))
 	info, err := os.Lstat(fullPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -323,59 +315,37 @@ func (l *BlobLoader) readVerifiedDiskBlob(p, wantOID string, isWorktree bool) ([
 	return nil, true, nil
 }
 
-func (l *BlobLoader) resolveParentDir(relDir string) (string, error) {
-	if relDir == "" {
-		relDir = "."
-	}
+func (l *BlobLoader) checkParentDir(relDir string) error {
 	l.mu.Lock()
-	if cached, seen := l.dirCache[relDir]; seen {
+	if cachedErr, seen := l.dirCache[relDir]; seen {
 		l.mu.Unlock()
-		return cached.realDir, cached.err
+		return cachedErr
 	}
 	l.mu.Unlock()
 
-	parentReal, err := l.resolveParentDir(path.Dir(relDir))
-	if err != nil {
-		return "", err
+	fullDir := l.repoRoot
+	if relDir != "." && relDir != "" {
+		fullDir = filepath.Join(l.repoRoot, filepath.FromSlash(relDir))
 	}
-	cand := filepath.Join(parentReal, path.Base(relDir))
-	info, err := os.Lstat(cand)
+	resolved, err := filepath.EvalSymlinks(fullDir)
 	if err != nil {
 		// Do not cache transient os.ErrNotExist in case a sibling checks differently.
 		if !errors.Is(err, os.ErrNotExist) {
 			l.mu.Lock()
-			l.dirCache[relDir] = dirCacheEntry{err: err}
+			l.dirCache[relDir] = err
 			l.mu.Unlock()
 		}
-		return "", err
-	}
-	if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-		l.mu.Lock()
-		l.dirCache[relDir] = dirCacheEntry{realDir: cand}
-		l.mu.Unlock()
-		return cand, nil
-	}
-	resolved, err := filepath.EvalSymlinks(cand)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			l.mu.Lock()
-			l.dirCache[relDir] = dirCacheEntry{err: err}
-			l.mu.Unlock()
-		}
-		return "", err
+		return err
 	}
 	resolved = filepath.Clean(resolved)
+	var checkErr error
 	if resolved != l.realRoot && !strings.HasPrefix(resolved, l.rootPrefix) {
-		checkErr := errcode.New(errcode.ErrInternal, fmt.Sprintf("directory %q escapes repository root via symlink", relDir))
-		l.mu.Lock()
-		l.dirCache[relDir] = dirCacheEntry{err: checkErr}
-		l.mu.Unlock()
-		return "", checkErr
+		checkErr = errcode.New(errcode.ErrInternal, fmt.Sprintf("directory %q escapes repository root via symlink", relDir))
 	}
 	l.mu.Lock()
-	l.dirCache[relDir] = dirCacheEntry{realDir: resolved}
+	l.dirCache[relDir] = checkErr
 	l.mu.Unlock()
-	return resolved, nil
+	return checkErr
 }
 
 type catBatchItem struct {

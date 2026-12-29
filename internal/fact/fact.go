@@ -302,42 +302,7 @@ type GateResult struct {
 // When no PassedDigest is cached and Stage 1 in-memory structures guarantee a non-empty Stage 2 scope, it short-circuits
 // with zero document reads; all docs:none and ambiguous cases fall through to Stage 2 so CheckGate is 100% equivalent to Audit.
 func CheckGate(opts Options) (GateResult, *dispatch.Hint, error) {
-	var (
-		st           FactState
-		passedDigest string
-		warns        []string
-		stateLoaded  bool
-	)
-	loadState := func() error {
-		if stateLoaded || opts.ReadOnly || opts.ExplicitAgainst || opts.Quick {
-			stateLoaded = true
-			return nil
-		}
-		stateLoaded = true
-		readSt, exists, corrupted, rErr := readFactState(opts.Repo.CommonDir, opts.slug())
-		if rErr != nil {
-			return rErr
-		}
-		if corrupted {
-			warns = append(warns, "delivery state file is corrupted; ignoring cached fact state and recomputing")
-		} else if exists {
-			st = readSt
-			passedDigest = readSt.PassedDigest
-		}
-		return nil
-	}
-
-	var isUncached func() (bool, error)
-	if !opts.ReadOnly && !opts.ExplicitAgainst && !opts.Quick {
-		isUncached = func() (bool, error) {
-			if err := loadState(); err != nil {
-				return false, err
-			}
-			return passedDigest == "", nil
-		}
-	}
-
-	s1, err := runStage1WithFastShortCircuit(opts, isUncached)
+	s1, err := runStage1(opts)
 	if err != nil {
 		return GateResult{}, nil, err
 	}
@@ -360,11 +325,25 @@ func CheckGate(opts Options) (GateResult, *dispatch.Hint, error) {
 		}, buildAuditHint(opts, rep), nil
 	}
 
-	if err := loadState(); err != nil {
-		return GateResult{}, nil, err
+	var (
+		st           FactState
+		passedDigest string
+		warns        []string
+	)
+	if !opts.ReadOnly && !opts.ExplicitAgainst && !opts.Quick {
+		readSt, exists, corrupted, rErr := readFactState(opts.Repo.CommonDir, opts.slug())
+		if rErr != nil {
+			return GateResult{}, nil, rErr
+		}
+		if corrupted {
+			warns = append(warns, "delivery state file is corrupted; ignoring cached fact state and recomputing")
+		} else if exists {
+			st = readSt
+			passedDigest = readSt.PassedDigest
+		}
 	}
 
-	if passedDigest == "" && (s1.fastGuaranteedNonEmpty || isStage2GuaranteedNonEmpty(s1)) {
+	if passedDigest == "" && isStage2GuaranteedNonEmpty(s1) {
 		scopePaths := make([]string, 0, len(s1.diffs))
 		for _, d := range s1.diffs {
 			scopePaths = append(scopePaths, d.Path)

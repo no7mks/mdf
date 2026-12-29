@@ -2,6 +2,8 @@ package check_test
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/check"
@@ -14,48 +16,86 @@ import (
 )
 
 func TestBranchCheckTargetIndexIsolationAndChangesDeadLink(t *testing.T) {
-	cfg := config.DefaultRepoConfig()
-	cfg.Present = true
-	cfg.FactRoots = []string{"docs/system"}
-	cfg.SourceRoots = []string{"pkg"}
-	cfg.Modules = map[string]config.ModuleConfig{
-		"a": {Path: "pkg/a", Docs: []string{"docs/system/a.md"}},
-		"b": {Path: "pkg/b", Docs: []string{"docs/system/b.md"}},
-	}
-
-	baseFiles := map[string]string{
-		"pkg/a/a.go":       "package a\n",
-		"pkg/b/b.go":       "package b\n",
-		"docs/system/a.md": "# A\n",
-		"docs/system/b.md": "# B\n\nHistorical [dead](./gone.md).\n",
-	}
-	targetFiles := map[string]string{
-		"pkg/a/a.go":              "package a\n",
-		"pkg/b/b.go":              "package b\n",
-		"docs/system/a.md":        "# A\n",
-		"docs/system/b.md":        "# B\n\nHistorical [dead](./gone.md).\n",
-		"changes/unreleased/x.md": "- ok\n\nBroken [link](./nope.md).\n",
-	}
-
-	toTree := func(m map[string]string) gitprobe.TreeView {
-		entries := make(map[string]gitprobe.TreeEntry, len(m))
-		for p, c := range m {
-			entries[p] = gitprobe.TreeEntry{Mode: "100644", OID: c}
+	repoDir := testutil.InitTempGitRepo(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, out)
 		}
-		return gitprobe.NewTreeView(entries)
 	}
-	readTarget := func(p string) ([]byte, error) {
-		c, ok := targetFiles[p]
-		if !ok {
-			return nil, os.ErrNotExist
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		return []byte(c), nil
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	baseTree := toTree(baseFiles)
-	targetTree := toTree(targetFiles)
 
-	// Pre-populate full TargetIndex containing historical dead_link on docs/system/b.md.
-	preIdx, err := factindex.Build(cfg, targetTree, readTarget)
+	runGit("branch", "-M", "v4")
+	write(".mdf/config.yaml", `trunk: v4
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+modules:
+  a:
+    path: pkg/a
+    docs:
+      - docs/system/a.md
+  b:
+    path: pkg/b
+    docs:
+      - docs/system/b.md
+`)
+	write("pkg/a/a.go", "package a\n")
+	write("pkg/b/b.go", "package b\n")
+	write("docs/system/a.md", "# A\n")
+	write("docs/system/b.md", "# B\n\nHistorical [dead](./gone.md).\n")
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+
+	runGit("checkout", "-b", "feat/changes-dead")
+	changeRel := "changes/unreleased/x.md"
+	write(changeRel, "---\ncategory: Changed\n---\n\n- ok\n\nBroken [link](./nope.md).\n")
+
+	probeRepo := func() (config.RepoConfig, gitprobe.ProbeResult, scope.Projection) {
+		t.Helper()
+		repo, err := gitprobe.DiscoverRepo(repoDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eff, err := config.LoadEffective(repo.Root, config.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr, err := gitprobe.Probe(repo, gitprobe.Options{
+			TargetRef:       eff.TargetRef,
+			ManagedPrefixes: scope.ManagedPrefixes(eff.Repo),
+			HistoryPaths:    []string{".mdf/config.yaml"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proj := scope.Project(scope.ProjectInput{
+			RepoRoot:         repo.Root,
+			Config:           eff.Repo,
+			BaseConfigBytes:  pr.HistoryBlobs["B:.mdf/config.yaml"],
+			BaseConfigExists: len(pr.HistoryBlobs["B:.mdf/config.yaml"]) > 0,
+			HeadConfigBytes:  pr.HistoryBlobs["H:.mdf/config.yaml"],
+			HeadConfigExists: len(pr.HistoryBlobs["H:.mdf/config.yaml"]) > 0,
+			Probe:            pr,
+		})
+		return eff.Repo, pr, proj
+	}
+
+	cfg, pr, proj := probeRepo()
+	reader := factindex.FSBlobReader(repoDir, pr.W)
+	preIdx, err := factindex.Build(cfg, pr.W, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,21 +103,21 @@ func TestBranchCheckTargetIndexIsolationAndChangesDeadLink(t *testing.T) {
 		t.Fatalf("expected preIdx to carry historical dead links")
 	}
 
+	// #103 negative: full repo snapshot zero side effects, historical debt isolated, changes/** dead_link reported.
+	snap := testutil.SnapshotDir(t, repoDir)
 	var outIdx *factindex.Index
 	rep, err := check.Run(check.Input{
 		Mode:         check.ModeBranch,
 		Config:       cfg,
 		BaseConfig:   &cfg,
-		BaseTree:     baseTree,
-		TargetTree:   targetTree,
+		BaseTree:     pr.B,
+		TargetTree:   pr.W,
 		TargetIndex:  preIdx,
 		OutTreeIndex: &outIdx,
-		CheckScope: scope.CheckScope{
-			EmptyScope:   false,
-			ChangedPaths: []string{"changes/unreleased/x.md"},
-		},
-		ReadBlob: readTarget,
+		CheckScope:   proj.Worktree.Check,
+		ReadBlob:     reader,
 	})
+	testutil.AssertRepoUnchanged(t, repoDir, snap)
 	testutil.AssertErrCode(t, err, errcode.ErrCheckFailed)
 	if outIdx == nil {
 		t.Fatalf("expected OutTreeIndex to be returned on ModeBranch")
@@ -87,11 +127,35 @@ func TestBranchCheckTargetIndexIsolationAndChangesDeadLink(t *testing.T) {
 		if f.Path == "docs/system/b.md" {
 			t.Fatalf("historical dead link from preIdx leaked into ModeBranch: %+v", f)
 		}
-		if f.Path == "changes/unreleased/x.md" && f.Rule == check.RuleDeadLink {
+		if f.Path == changeRel && f.Rule == check.RuleDeadLink {
 			sawChangesDeadLink = true
 		}
 	}
 	if !sawChangesDeadLink {
-		t.Fatalf("expected dead_link finding on changes/unreleased/x.md, got %+v", rep.Findings)
+		t.Fatalf("expected dead_link finding on %s, got %+v", changeRel, rep.Findings)
+	}
+
+	// #103 paired recovery in the same repo: fix dead link and confirm ModeBranch succeeds.
+	write(changeRel, "---\ncategory: Changed\n---\n\n- fixed\n")
+	cfg2, pr2, proj2 := probeRepo()
+	reader2 := factindex.FSBlobReader(repoDir, pr2.W)
+	preIdx2, err := factindex.Build(cfg2, pr2.W, reader2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap2 := testutil.SnapshotDir(t, repoDir)
+	rep2, err := check.Run(check.Input{
+		Mode:        check.ModeBranch,
+		Config:      cfg2,
+		BaseConfig:  &cfg2,
+		BaseTree:    pr2.B,
+		TargetTree:  pr2.W,
+		TargetIndex: preIdx2,
+		CheckScope:  proj2.Worktree.Check,
+		ReadBlob:    reader2,
+	})
+	testutil.AssertRepoUnchanged(t, repoDir, snap2)
+	if err != nil || len(rep2.Findings) != 0 {
+		t.Fatalf("recovered ModeBranch failed: err=%v findings=%+v", err, rep2.Findings)
 	}
 }
