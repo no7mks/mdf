@@ -94,6 +94,7 @@ func passVerifyAndCRInProc(t *testing.T, reg *Registry, workDir string) {
 }
 
 func TestHooksCLI_PostStartAllTriggersAndBoundaries(t *testing.T) {
+	t.Parallel()
 	cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -212,6 +213,7 @@ modules:
 }
 
 func TestHooksCLI_FixPostStartPreservesTreeAndResumes(t *testing.T) {
+	t.Parallel()
 	cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -278,6 +280,7 @@ modules:
 }
 
 func TestHooksCLI_PreFinishFactEmptyYoloAndIncrementalRerun(t *testing.T) {
+	t.Parallel()
 	t.Run("fact empty yolo stops once then zero reruns completes delivery", func(t *testing.T) {
 		countFile := filepath.Join(t.TempDir(), "modA.count")
 		cfg := fmt.Sprintf(`trunk: main
@@ -463,6 +466,7 @@ modules:
 }
 
 func TestHooksCLI_FactCarryConfirmAndNoCrossDeliveryLeak(t *testing.T) {
+	t.Parallel()
 	cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -562,6 +566,7 @@ modules:
 }
 
 func TestHooksCLI_DirectPRMergePublishPreFinishAndZeroWrite(t *testing.T) {
+	t.Parallel()
 	t.Run("direct pr preserves body-file and zero writes before handled", func(t *testing.T) {
 		cfg := `trunk: main
 merge_mode: pr
@@ -722,6 +727,7 @@ modules:
 }
 
 func TestHooksCLI_Review1Regressions(t *testing.T) {
+	t.Parallel()
 	t.Run("stale tracking ref no-ff merge short-circuits direct pr and merge", func(t *testing.T) {
 		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 		cfg := fmt.Sprintf(`trunk: main
@@ -1168,6 +1174,7 @@ func (c *realMergePRClient) MergePR(_ context.Context, prNumber int, opts forge.
 }
 
 func TestHooksCLI_Review3Regressions(t *testing.T) {
+	t.Parallel()
 	t.Run("merge handled recomputes GateH after target advances during pre_finish pause", func(t *testing.T) {
 		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 		cfg := fmt.Sprintf(`trunk: main
@@ -1439,6 +1446,7 @@ modules:
 }
 
 func TestHooksCLI_Release172Integration(t *testing.T) {
+	t.Parallel()
 	recordCRAndFA := func(t *testing.T, reg *Registry, dir string) {
 		t.Helper()
 		c, o, e := runInProcCLI(reg, dir, "cr", "--candidate", "head")
