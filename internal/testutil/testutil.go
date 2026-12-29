@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,13 +88,51 @@ func SnapshotDir(tb TB, root string) DirSnapshot {
 type snapshotFile struct {
 	path string
 	rel  string
-	mode fs.FileMode
 }
 
 const (
 	snapshotConcurrentThreshold = 64
 	snapshotMaxWorkers          = 4
 )
+
+func snapshotRegularFile(path string) (Entry, error) {
+	fp, err := os.Open(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	info, err := fp.Stat()
+	if err != nil {
+		_ = fp.Close()
+		return Entry{}, err
+	}
+	mode := info.Mode()
+	if !mode.IsRegular() {
+		_ = fp.Close()
+		info, err = os.Lstat(path)
+		if err != nil {
+			return Entry{}, err
+		}
+		mode = info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return Entry{}, err
+			}
+			return Entry{Mode: mode, LinkTarget: target}, nil
+		}
+		return Entry{Mode: mode}, nil
+	}
+	data, err := io.ReadAll(fp)
+	closeErr := fp.Close()
+	if err != nil {
+		return Entry{}, err
+	}
+	if closeErr != nil {
+		return Entry{}, closeErr
+	}
+	sum := sha256.Sum256(data)
+	return Entry{Mode: mode, SHA256: hex.EncodeToString(sum[:])}, nil
+}
 
 func snapshotDir(root string) (DirSnapshot, error) {
 	entries := make(map[string]Entry)
@@ -105,19 +145,19 @@ func snapshotDir(root string) (DirSnapshot, error) {
 		if err != nil {
 			return err
 		}
+		relSlash := filepath.ToSlash(rel)
+		if d.Type().IsRegular() {
+			files = append(files, snapshotFile{path: path, rel: relSlash})
+			return nil
+		}
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
 		mode := info.Mode()
-		relSlash := filepath.ToSlash(rel)
 		switch {
 		case mode.IsRegular():
-			files = append(files, snapshotFile{
-				path: path,
-				rel:  relSlash,
-				mode: mode,
-			})
+			files = append(files, snapshotFile{path: path, rel: relSlash})
 		case mode&os.ModeSymlink != 0:
 			target, err := os.Readlink(path)
 			if err != nil {
@@ -135,25 +175,24 @@ func snapshotDir(root string) (DirSnapshot, error) {
 	if len(files) == 0 {
 		return DirSnapshot{Entries: entries}, nil
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers > snapshotMaxWorkers {
 		workers = snapshotMaxWorkers
 	}
 	if len(files) < snapshotConcurrentThreshold || workers <= 1 {
+		sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 		for _, f := range files {
-			data, err := os.ReadFile(f.path)
+			e, err := snapshotRegularFile(f.path)
 			if err != nil {
 				return DirSnapshot{}, err
 			}
-			sum := sha256.Sum256(data)
-			entries[f.rel] = Entry{Mode: f.mode, SHA256: hex.EncodeToString(sum[:])}
+			entries[f.rel] = e
 		}
 		return DirSnapshot{Entries: entries}, nil
 	}
 
-	hashes := make([]string, len(files))
+	results := make([]Entry, len(files))
 	errs := make([]error, len(files))
 	var next atomic.Int64
 	var wg sync.WaitGroup
@@ -166,23 +205,30 @@ func snapshotDir(root string) (DirSnapshot, error) {
 				if i >= len(files) {
 					return
 				}
-				data, err := os.ReadFile(files[i].path)
+				e, err := snapshotRegularFile(files[i].path)
 				if err != nil {
 					errs[i] = err
 					continue
 				}
-				sum := sha256.Sum256(data)
-				hashes[i] = hex.EncodeToString(sum[:])
+				results[i] = e
 			}
 		}()
 	}
 	wg.Wait()
 
+	var firstErr error
+	firstErrRel := ""
 	for i, f := range files {
-		if errs[i] != nil {
-			return DirSnapshot{}, errs[i]
+		if errs[i] != nil && (firstErr == nil || f.rel < firstErrRel) {
+			firstErr = errs[i]
+			firstErrRel = f.rel
 		}
-		entries[f.rel] = Entry{Mode: f.mode, SHA256: hashes[i]}
+	}
+	if firstErr != nil {
+		return DirSnapshot{}, firstErr
+	}
+	for i, f := range files {
+		entries[f.rel] = results[i]
 	}
 	return DirSnapshot{Entries: entries}, nil
 }
@@ -194,6 +240,9 @@ func AssertRepoUnchanged(tb TB, root string, before DirSnapshot) {
 	after, err := snapshotDir(root)
 	if err != nil {
 		tb.Errorf("AssertRepoUnchanged(%q) snapshot failed: %v", root, err)
+		return
+	}
+	if maps.Equal(before.Entries, after.Entries) {
 		return
 	}
 

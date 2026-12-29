@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -81,6 +83,52 @@ func writeSynthFile(t *testing.T, path string, data []byte, mtime time.Time) {
 	}
 }
 
+const (
+	synthPrehashThreshold = 256
+	synthPrehashWorkers   = 4
+)
+
+// prehashSynthBlobs pre-populates loose blob objects for large synthetic repos
+// using up to 4 native git hash-object shards before the standard git add . call.
+func prehashSynthBlobs(t *testing.T, repoDir string, relPaths []string) {
+	t.Helper()
+	workers := runtime.GOMAXPROCS(0)
+	if workers > synthPrehashWorkers {
+		workers = synthPrehashWorkers
+	}
+	if len(relPaths) < synthPrehashThreshold || workers <= 1 {
+		return
+	}
+	shards := make([][]string, workers)
+	for i, p := range relPaths {
+		shards[i%workers] = append(shards[i%workers], p)
+	}
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(w int) {
+			defer wg.Done()
+			cmd := exec.Command("git", "hash-object", "-w", "--stdin-paths")
+			cmd.Dir = repoDir
+			cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+			cmd.Stdin = strings.NewReader(strings.Join(shards[w], "\n") + "\n")
+			cmd.Stdout = io.Discard
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				errs[w] = fmt.Errorf("git hash-object failed: %v\n%s", err, stderr.String())
+			}
+		}(w)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // BuildSynthRepo constructs an isolated synthetic Git repository with
 // dirs*filesPerDir managed Go files, core.fsmonitor=false, core.untrackedCache=true,
 // gc.auto=0, maintenance.auto=false, and a refreshed hot index on a feature branch
@@ -105,15 +153,18 @@ func BuildSynthRepo(t *testing.T, repoDir string, dirs, filesPerDir int) {
 	cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\n"
 	writeSynthFile(t, filepath.Join(repoDir, ".mdf", "config.yaml"), []byte(cfgYAML), baseMTime)
 
+	goPaths := make([]string, 0, dirs*filesPerDir)
 	for d := 0; d < dirs; d++ {
 		dir := filepath.Join(repoDir, "pkg", fmt.Sprintf("m%03d", d))
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		for f := 0; f < filesPerDir; f++ {
-			file := filepath.Join(dir, fmt.Sprintf("f%03d.go", f))
+			rel := fmt.Sprintf("pkg/m%03d/f%03d.go", d, f)
+			file := filepath.Join(repoDir, filepath.FromSlash(rel))
 			body := fmt.Sprintf("package m%03d\n\nfunc F%03d() int { return %d }\n", d, f, d*filesPerDir+f)
 			writeSynthFile(t, file, []byte(body), baseMTime)
+			goPaths = append(goPaths, rel)
 		}
 		if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
 			t.Fatal(err)
@@ -131,6 +182,7 @@ func BuildSynthRepo(t *testing.T, repoDir string, dirs, filesPerDir int) {
 		}
 	}
 
+	prehashSynthBlobs(t, repoDir, goPaths)
 	runGit(t, repoDir, "add", ".")
 	runGit(t, repoDir, "commit", "-m", "chore: seed baseline on v4")
 
@@ -270,6 +322,7 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 	cfgBuf.WriteString("trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n")
 	var dirsToBackdate []string
 
+	goPaths := make([]string, 0, numModules*filesPerModule)
 	for m := 0; m < numModules; m++ {
 		modName := fmt.Sprintf("m%03d", m)
 		fmt.Fprintf(&cfgBuf, "  %s:\n    path: pkg/%s\n", modName, modName)
@@ -278,9 +331,11 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 			t.Fatal(err)
 		}
 		for f := 0; f < filesPerModule; f++ {
-			file := filepath.Join(dir, fmt.Sprintf("f%03d.go", f))
+			rel := fmt.Sprintf("pkg/%s/f%03d.go", modName, f)
+			file := filepath.Join(repoDir, filepath.FromSlash(rel))
 			body := fmt.Sprintf("package %s\n\nfunc F%03d() int { return %d }\n", modName, f, m*filesPerModule+f)
 			writeSynthFile(t, file, []byte(body), baseMTime)
+			goPaths = append(goPaths, rel)
 		}
 		dirsToBackdate = append(dirsToBackdate, dir)
 	}
@@ -330,6 +385,7 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 		}
 	}
 
+	prehashSynthBlobs(t, repoDir, goPaths)
 	runGit(t, repoDir, "add", ".")
 	runGit(t, repoDir, "commit", "-m", "chore: seed synth check baseline on v4")
 

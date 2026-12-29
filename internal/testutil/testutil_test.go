@@ -511,6 +511,98 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 		}
 	})
 
+	t.Run("empty file and large streaming file equivalence", func(t *testing.T) {
+		emptyPath := filepath.Join(subDir, "empty.bin")
+		if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		largePath := filepath.Join(subDir, "large.bin")
+		largeData := make([]byte, 70*1024+13)
+		for i := range largeData {
+			largeData[i] = byte(i*31 + 7)
+		}
+		if err := os.WriteFile(largePath, largeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Stat(largePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Remove(emptyPath)
+			_ = os.Remove(largePath)
+		}()
+
+		gotLarge := testutil.SnapshotDir(t, repo)
+		wantLarge := serialSnapshotRef(t, repo)
+		if !reflect.DeepEqual(gotLarge, wantLarge) {
+			t.Fatalf("SnapshotDir diverged from serial reference with empty/large files")
+		}
+
+		// Flip 1 byte near EOF with identical size and exact mtime.
+		mutLarge := append([]byte(nil), largeData...)
+		mutLarge[len(mutLarge)-5] ^= 0x01
+		if err := os.WriteFile(largePath, mutLarge, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(largePath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, gotLarge)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/large.bin"`) {
+			t.Fatalf("expected large same-size same-mtime mutation failure, got %v", rec.errors)
+		}
+
+		if err := os.WriteFile(largePath, largeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(largePath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, gotLarge)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery after restoring large file, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("same-size same-mtime mutation and recovery", func(t *testing.T) {
+		target := filepath.Join(subDir, "f043.txt")
+		orig, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mut := append([]byte(nil), orig...)
+		mut[len(mut)-2] ^= 0x01
+		if err := os.WriteFile(target, mut, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f043.txt"`) {
+			t.Fatalf("expected same-size same-mtime mutation failure, got %v", rec.errors)
+		}
+		if err := os.WriteFile(target, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
 	t.Run("deterministic first error in sorted path order", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 			t.Skip("chmod 0000 permission error test requires non-root POSIX user")
@@ -549,4 +641,55 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 			t.Fatalf("expected clean recovery after restoring permissions, got %v", recOK.errors)
 		}
 	})
+}
+
+func TestSnapshotDirRootSemantics(t *testing.T) {
+	if dir := os.Getenv("TESTUTIL_SNAPSHOT_ROOT_DIR"); dir != "" {
+		for _, root := range []string{".", "./", dir, dir + string(os.PathSeparator), ""} {
+			rec := &recordingTB{}
+			snap := testutil.SnapshotDir(rec, root)
+			if root == "" {
+				if len(rec.fatals) != 1 {
+					t.Fatalf("SnapshotDir(\"\") expected fatal error, got fatals=%v entries=%d", rec.fatals, len(snap.Entries))
+				}
+				continue
+			}
+			if len(rec.fatals) != 0 {
+				t.Fatalf("SnapshotDir(%q) unexpected fatal: %v", root, rec.fatals)
+			}
+			want := serialSnapshotRef(t, root)
+			if !reflect.DeepEqual(snap, want) {
+				t.Fatalf("SnapshotDir(%q) diverged from serialSnapshotRef: got=%v want=%v", root, snap.Entries, want.Entries)
+			}
+			for _, wantKey := range []string{".", "ab", "cb", "ln"} {
+				if _, ok := snap.Entries[wantKey]; !ok {
+					t.Fatalf("SnapshotDir(%q) missing key %q", root, wantKey)
+				}
+			}
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"ab": "payload-ab\n",
+		"cb": "payload-cb\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/nonexistent/rel-link", filepath.Join(dir, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestSnapshotDirRootSemantics$")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "TESTUTIL_SNAPSHOT_ROOT_DIR="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("root semantics subprocess failed: %v\n%s", err, out)
+	}
 }
