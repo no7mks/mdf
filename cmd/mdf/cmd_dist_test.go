@@ -710,9 +710,8 @@ func buildRealTempV4SourceRepo(t *testing.T, marker string) (repoDir, sha1 strin
 		t.Fatal(err)
 	}
 	runGitInDir(t, repoDir, "init", "-b", "v4")
-	runGitInDir(t, repoDir, "config", "user.name", "MDF Tester")
-	runGitInDir(t, repoDir, "config", "user.email", "tester@example.invalid")
-	runGitInDir(t, repoDir, "config", "commit.gpgsign", "false")
+	testutil.AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Tester\n\temail = tester@example.invalid\n[commit]\n\tgpgsign = false\n")
 	runGitInDir(t, repoDir, "add", ".")
 	runGitInDir(t, repoDir, "commit", "-m", "feat: "+marker)
 	return repoDir, runGitInDir(t, repoDir, "rev-parse", "--verify", "HEAD^{commit}")

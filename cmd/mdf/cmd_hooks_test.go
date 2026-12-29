@@ -282,6 +282,7 @@ modules:
 func TestHooksCLI_PreFinishFactEmptyYoloAndIncrementalRerun(t *testing.T) {
 	t.Parallel()
 	t.Run("fact empty yolo stops once then zero reruns completes delivery", func(t *testing.T) {
+		t.Parallel()
 		countFile := filepath.Join(t.TempDir(), "modA.count")
 		cfg := fmt.Sprintf(`trunk: main
 merge_mode: local
@@ -372,6 +373,7 @@ modules:
 	})
 
 	t.Run("dual module rule editing isolated docs vs modA business code", func(t *testing.T) {
+		t.Parallel()
 		tmp := t.TempDir()
 		cntA := filepath.Join(tmp, "a.cnt")
 		cntB := filepath.Join(tmp, "b.cnt")
@@ -568,6 +570,7 @@ modules:
 func TestHooksCLI_DirectPRMergePublishPreFinishAndZeroWrite(t *testing.T) {
 	t.Parallel()
 	t.Run("direct pr preserves body-file and zero writes before handled", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: pr
 source_roots:
@@ -623,6 +626,7 @@ modules:
 	})
 
 	t.Run("direct merge local zero write then recovers", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -672,6 +676,7 @@ modules:
 	})
 
 	t.Run("direct publish release branch with business change stops before tag", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -729,6 +734,7 @@ modules:
 func TestHooksCLI_Review1Regressions(t *testing.T) {
 	t.Parallel()
 	t.Run("stale tracking ref no-ff merge short-circuits direct pr and merge", func(t *testing.T) {
+		t.Parallel()
 		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 		cfg := fmt.Sprintf(`trunk: main
 merge_mode: pr
@@ -767,10 +773,7 @@ modules:
 
 		// Another clone performs real --no-ff merge into bare origin; no PR record exists; local tracking ref stays stale!
 		other := filepath.Join(t.TempDir(), "clone")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
-		runGitDel(t, other, "config", "--local", "user.name", "Other")
-		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
-		runGitDel(t, other, "checkout", "main")
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		runGitDel(t, other, "merge", "--no-ff", "origin/feat/stale-merged", "-m", "merge feat")
 		runGitDel(t, other, "push", "origin", "main")
 
@@ -798,6 +801,7 @@ modules:
 	})
 
 	t.Run("next arriving at pre_finish after verify returns awaiting_agent and followup_args", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -864,6 +868,7 @@ modules:
 	})
 
 	t.Run("fix post_start followup preserves partial and require-test across binding loss", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -928,6 +933,7 @@ modules:
 	})
 
 	t.Run("direct disclosure and parser-position sudo stripping", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: pr
 source_roots:
@@ -998,6 +1004,7 @@ modules:
 	})
 
 	t.Run("partial merge-base refresh recomputes plan for direct pr and merge", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name    string
 			cmdArgs []string
@@ -1009,6 +1016,7 @@ modules:
 			{name: "merge_code_edit_after_A", cmdArgs: []string{"merge"}, editDoc: false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 				cfg := fmt.Sprintf(`trunk: main
 merge_mode: pr
@@ -1049,10 +1057,7 @@ modules:
 
 				// Another clone merges ONLY A into main (not H); local tracking ref stays stale at B.
 				other := filepath.Join(t.TempDir(), "clone")
-				runGitDel(t, filepath.Dir(other), "clone", origin, other)
-				runGitDel(t, other, "config", "--local", "user.name", "Other")
-				runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
-				runGitDel(t, other, "checkout", "main")
+				runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 				runGitDel(t, other, "fetch", "origin", "feat/refresh-base")
 				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 				runGitDel(t, other, "push", "origin", "main")
@@ -1130,10 +1135,7 @@ modules:
 		passVerifyAndCRInProc(t, reg, repo)
 
 		other := filepath.Join(t.TempDir(), "clone-unrelated")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
-		runGitDel(t, other, "config", "--local", "user.name", "Other")
-		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
-		runGitDel(t, other, "checkout", "main")
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		writeFileDel(t, other, "README.md", "# Unrelated\n")
 		runGitDel(t, other, "add", "README.md")
 		runGitDel(t, other, "commit", "-m", "unrelated")
@@ -1163,10 +1165,7 @@ type realMergePRClient struct {
 func (c *realMergePRClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
 	c.calls++
 	clone := filepath.Join(c.t.TempDir(), "merge-clone")
-	runGitDel(c.t, filepath.Dir(clone), "clone", c.bareDir, clone)
-	runGitDel(c.t, clone, "config", "--local", "user.name", "Forge Merge")
-	runGitDel(c.t, clone, "config", "--local", "user.email", "forge@example.com")
-	runGitDel(c.t, clone, "checkout", "main")
+	runGitDel(c.t, filepath.Dir(clone), "clone", "-b", "main", c.bareDir, clone)
 	runGitDel(c.t, clone, "merge", "--no-ff", opts.HeadSHA, "-m", fmt.Sprintf("merge PR #%d", prNumber))
 	runGitDel(c.t, clone, "push", "origin", "main")
 	sha := runGitDel(c.t, clone, "rev-parse", "HEAD")
@@ -1176,6 +1175,7 @@ func (c *realMergePRClient) MergePR(_ context.Context, prNumber int, opts forge.
 func TestHooksCLI_Review3Regressions(t *testing.T) {
 	t.Parallel()
 	t.Run("merge handled recomputes GateH after target advances during pre_finish pause", func(t *testing.T) {
+		t.Parallel()
 		cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 		cfg := fmt.Sprintf(`trunk: main
 merge_mode: pr
@@ -1248,10 +1248,7 @@ modules:
 
 		// 2) While paused at pre_finish, another clone merges ONLY A into main.
 		other := filepath.Join(t.TempDir(), "other")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
-		runGitDel(t, other, "config", "--local", "user.name", "Other")
-		runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
-		runGitDel(t, other, "checkout", "main")
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		runGitDel(t, other, "fetch", "origin", "feat/part")
 		runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 		runGitDel(t, other, "push", "origin", "main")
@@ -1283,6 +1280,7 @@ modules:
 	})
 
 	t.Run("partial binding with safe open PR refreshes base before pre_finish and blocks unsafe Closes", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name          string
 			body          string
@@ -1295,6 +1293,7 @@ modules:
 			{name: "unsafe_closes_blocked_zero_fetch", body: "Closes #43", editDoc: true, externalState: true, wantErr: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
 				extLine := ""
 				if tc.externalState {
@@ -1356,10 +1355,7 @@ modules:
 
 				// Merge only A on remote; local tracking ref stays stale.
 				other := filepath.Join(t.TempDir(), "other")
-				runGitDel(t, filepath.Dir(other), "clone", origin, other)
-				runGitDel(t, other, "config", "--local", "user.name", "Other")
-				runGitDel(t, other, "config", "--local", "user.email", "other@example.com")
-				runGitDel(t, other, "checkout", "main")
+				runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 				runGitDel(t, other, "fetch", "origin", "feat/part")
 				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 				runGitDel(t, other, "push", "origin", "main")
@@ -1475,6 +1471,7 @@ func TestHooksCLI_Release172Integration(t *testing.T) {
 	}
 
 	t.Run("release pre_finish and manual order plus new candidate H invalidation", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -1638,6 +1635,7 @@ modules:
 	})
 
 	t.Run("pure archive release runs 172 checks without pre_finish stop", func(t *testing.T) {
+		t.Parallel()
 		covPctFile := filepath.Join(t.TempDir(), "pct.txt")
 		writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
 		script := "#!/bin/sh\nset -eu\npct=$(cat \"" + covPctFile + "\")\n" +
@@ -1709,6 +1707,7 @@ modules:
 	})
 
 	t.Run("support maintenance line ignores pre_finish and enforces 172 guards", func(t *testing.T) {
+		t.Parallel()
 		cfg := `trunk: main
 merge_mode: local
 source_roots:
@@ -1773,6 +1772,7 @@ modules:
 	})
 
 	t.Run("until stage ordinals on release and daily flows", func(t *testing.T) {
+		t.Parallel()
 		if !(route.StageOrdinalForFlow("release", route.StagePreFinish) < route.StageOrdinalForFlow("release", route.StageFact) &&
 			route.StageOrdinalForFlow("release", route.StageFact) < route.StageOrdinalForFlow("release", route.StagePublish)) {
 			t.Fatalf("expected release ordinals pre-finish < fact < publish")

@@ -348,11 +348,8 @@ func TestGitCRPairedNegativesN1ToN10(t *testing.T) {
 			t.Fatal(err)
 		}
 		runGitCmd(t, repo, "init", "-b", "v4")
-		runGitCmd(t, repo, "config", "user.name", "T")
-		runGitCmd(t, repo, "config", "user.email", "t@e.invalid")
-		runGitCmd(t, repo, "config", "commit.gpgsign", "false")
-		runGitCmd(t, repo, "config", "--local", "gc.auto", "0")
-		runGitCmd(t, repo, "config", "--local", "maintenance.auto", "false")
+		testutil.AppendGitConfig(t, filepath.Join(repo, ".git", "config"),
+			"\n[user]\n\tname = T\n\temail = t@e.invalid\n[commit]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 		if got := runGitCmd(t, repo, "config", "--local", "--get", "gc.auto"); got != "0" {
 			t.Fatalf("local gc.auto = %q, want %q", got, "0")
 		}

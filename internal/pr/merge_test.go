@@ -47,14 +47,11 @@ func initTempRepoWithBareRemote(t *testing.T) (repoDir, bareDir string) {
 		t.Fatal(err)
 	}
 	runGitPR(t, bareDir, "init", "--bare", "-b", "v4")
-	runGitPR(t, bareDir, "config", "--local", "gc.auto", "0")
-	runGitPR(t, bareDir, "config", "--local", "maintenance.auto", "false")
+	testutil.AppendGitConfig(t, filepath.Join(bareDir, "config"), "\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	runGitPR(t, repoDir, "init", "-b", "v4")
-	runGitPR(t, repoDir, "config", "--local", "user.name", "MDF Test")
-	runGitPR(t, repoDir, "config", "--local", "user.email", "mdf@example.com")
-	runGitPR(t, repoDir, "config", "--local", "gc.auto", "0")
-	runGitPR(t, repoDir, "config", "--local", "maintenance.auto", "false")
+	testutil.AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +63,9 @@ func initTempRepoWithBareRemote(t *testing.T) (repoDir, bareDir string) {
 }
 
 func TestCheckLandingP5P5bP6N6N7N13(t *testing.T) {
+	t.Parallel()
 	t.Run("P5 parallel PR lands first then --no-ff merge confirmed via fresh fetch", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		baseOID := runGitPR(t, repo, "rev-parse", "HEAD")
 
@@ -131,6 +130,7 @@ func TestCheckLandingP5P5bP6N6N7N13(t *testing.T) {
 	})
 
 	t.Run("P5b pr mode FF manual merge without cache and local mode L1-L3c exhaustive table", func(t *testing.T) {
+		t.Parallel()
 		repo, _ := initTempRepoWithBareRemote(t)
 		baseOID := runGitPR(t, repo, "rev-parse", "HEAD")
 
@@ -241,6 +241,7 @@ func TestCheckLandingP5P5bP6N6N7N13(t *testing.T) {
 	})
 
 	t.Run("P6 Squash/Rebase 3-condition confirmation + N6 unpushed H2 + N7 closed unmerged & fork", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/squash")
 		if err := os.WriteFile(filepath.Join(repo, "sq.txt"), []byte("sq1\n"), 0o644); err != nil {
@@ -330,6 +331,7 @@ func TestCheckLandingP5P5bP6N6N7N13(t *testing.T) {
 	})
 
 	t.Run("N13 shallow history truncation returns ERR_SHALLOW_HISTORY and recovers after unshallow", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/sh")
 		if err := os.WriteFile(filepath.Join(repo, "s.txt"), []byte("1\n"), 0o644); err != nil {
@@ -382,7 +384,9 @@ func TestCheckLandingP5P5bP6N6N7N13(t *testing.T) {
 }
 
 func TestSubmitMergeAndCleanRemoteBranch(t *testing.T) {
+	t.Parallel()
 	t.Run("Submit NB5 checks PR before push, guards Draft+--wait-merge, creates/reuses/updates, and rejects non-FF", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/sub")
 		if err := os.WriteFile(filepath.Join(repo, "sub.txt"), []byte("1\n"), 0o644); err != nil {
@@ -457,6 +461,7 @@ func TestSubmitMergeAndCleanRemoteBranch(t *testing.T) {
 	})
 
 	t.Run("Merge N16 6 identity and Draft guards + local --no-ff + N9 conflict abort", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/m16")
 		if err := os.WriteFile(filepath.Join(repo, "m.txt"), []byte("1\n"), 0o644); err != nil {
@@ -528,6 +533,7 @@ func TestSubmitMergeAndCleanRemoteBranch(t *testing.T) {
 	})
 
 	t.Run("CleanRemoteBranch N3/N12 local skip, lease delete, already deleted, and stale-info rejection", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/clean-rem")
 		if err := os.WriteFile(filepath.Join(repo, "c.txt"), []byte("1\n"), 0o644); err != nil {
@@ -598,10 +604,8 @@ func initLocalMergePair(t *testing.T, gitignore string) (mainDir, featDir string
 		t.Fatal(err)
 	}
 	runGitPR(t, mainDir, "init", "-b", "v4")
-	runGitPR(t, mainDir, "config", "--local", "user.name", "MDF Test")
-	runGitPR(t, mainDir, "config", "--local", "user.email", "mdf@example.com")
-	runGitPR(t, mainDir, "config", "--local", "gc.auto", "0")
-	runGitPR(t, mainDir, "config", "--local", "maintenance.auto", "false")
+	testutil.AppendGitConfig(t, filepath.Join(mainDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 	writeFilePR(t, mainDir, ".gitignore", gitignore)
 	writeFilePR(t, mainDir, "README.md", "# base\n")
 	runGitPR(t, mainDir, "add", ".")
@@ -623,6 +627,7 @@ func (r *interceptExecRunner) Run(ctx context.Context, dir string, env []string,
 }
 
 func TestMergeLocalOverwriteGuardAndRecovery(t *testing.T) {
+	t.Parallel()
 	type blockCase struct {
 		name           string
 		gitignore      string
@@ -773,6 +778,7 @@ func TestMergeLocalOverwriteGuardAndRecovery(t *testing.T) {
 
 	for _, tc := range blockCases {
 		t.Run("block_"+tc.name, func(t *testing.T) {
+			t.Parallel()
 			mainDir, featDir := initLocalMergePair(t, tc.gitignore)
 			if tc.dirRenamesMode != "" {
 				runGitPR(t, mainDir, "config", "--local", "merge.directoryRenames", tc.dirRenamesMode)
@@ -818,6 +824,7 @@ func TestMergeLocalOverwriteGuardAndRecovery(t *testing.T) {
 	}
 
 	t.Run("allow_unrelated_ignored_single_file_moves_glob_literal_rev_false_and_clean_dir_to_file", func(t *testing.T) {
+		t.Parallel()
 		// 1) Root + subdir single-file moves, unrelated .env, glob literal a[0].txt vs ignored a0.txt, clean tracked dir->file.
 		mainDir, featDir := initLocalMergePair(t, ".env\na0.txt\ndocs/notes.md\ndocs/newfile.md\n")
 		writeFilePR(t, mainDir, "pkg/README.md", "# pkg\n")
@@ -892,6 +899,7 @@ func TestMergeLocalOverwriteGuardAndRecovery(t *testing.T) {
 }
 
 func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
+	t.Parallel()
 	setupConflict := func(t *testing.T) (mainDir, featDir, headOID string) {
 		t.Helper()
 		mainDir, featDir = initLocalMergePair(t, ".env\n")
@@ -906,6 +914,7 @@ func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
 	}
 
 	t.Run("abort_nonzero_and_silent_noop_report_unclean_and_recover", func(t *testing.T) {
+		t.Parallel()
 		for _, tc := range []struct {
 			name     string
 			exitCode int
@@ -954,6 +963,7 @@ func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
 	})
 
 	t.Run("merge_failure_without_MERGE_HEAD_skips_abort", func(t *testing.T) {
+		t.Parallel()
 		mainDir, featDir := initLocalMergePair(t, ".env\n")
 		writeFilePR(t, featDir, "ok.txt", "ok\n")
 		runGitPR(t, featDir, "add", ".")
@@ -985,6 +995,7 @@ func TestMergeLocalAbortFailureReportingAndRecovery(t *testing.T) {
 }
 
 func TestSubmitPushesExactReviewedOID(t *testing.T) {
+	t.Parallel()
 	setupMovedBranch := func(t *testing.T) (repo, bare, baseOID, h1, h2 string) {
 		t.Helper()
 		repo, bare = initTempRepoWithBareRemote(t)
@@ -1012,6 +1023,7 @@ func TestSubmitPushesExactReviewedOID(t *testing.T) {
 	}
 
 	t.Run("create_reuse_update_and_watch_push_exact_H1_not_moved_H2", func(t *testing.T) {
+		t.Parallel()
 		cases := []struct {
 			name          string
 			seedBareBase  bool
@@ -1090,6 +1102,7 @@ func TestSubmitPushesExactReviewedOID(t *testing.T) {
 	})
 
 	t.Run("preserves_platform_pull_head_rework_retry_and_non_ff_paired_negative", func(t *testing.T) {
+		t.Parallel()
 		repo, bare, _, h1, h2 := setupMovedBranch(t)
 		// 1) Platform returns a distinct concurrent remote SHA -> Submit must not overwrite pull.HeadSHA, and Watch detects head_changed.
 		cliRemoteAdvance := &fakeClient{
@@ -1149,7 +1162,9 @@ func TestSubmitPushesExactReviewedOID(t *testing.T) {
 }
 
 func TestMergeLandingConfirmationGuards(t *testing.T) {
+	t.Parallel()
 	t.Run("pr_merged_false_unpropagated_squash_retry_and_recovery", func(t *testing.T) {
+		t.Parallel()
 		repo, bare := initTempRepoWithBareRemote(t)
 		runGitPR(t, repo, "checkout", "-b", "feat/lag")
 		writeFilePR(t, repo, "lag.txt", "1\n")
@@ -1270,6 +1285,7 @@ func TestMergeLandingConfirmationGuards(t *testing.T) {
 	})
 
 	t.Run("local_merge_post_landing_false_returns_err_not_merged", func(t *testing.T) {
+		t.Parallel()
 		mainDir, featDir := initLocalMergePair(t, "")
 		writeFilePR(t, featDir, "ok.txt", "ok\n")
 		runGitPR(t, featDir, "add", ".")
@@ -1294,6 +1310,7 @@ func TestMergeLandingConfirmationGuards(t *testing.T) {
 }
 
 func TestSubmitWatchFailurePreservesPRContextAndRetry(t *testing.T) {
+	t.Parallel()
 	repo, bare := initTempRepoWithBareRemote(t)
 	runGitPR(t, repo, "checkout", "-b", "feat/wf")
 	writeFilePR(t, repo, "a.go", "package a\nvar A = 1\n")
@@ -1411,6 +1428,7 @@ func TestSubmitWatchFailurePreservesPRContextAndRetry(t *testing.T) {
 }
 
 func TestSubmitAndMergePartialExistingPRGuard_182(t *testing.T) {
+	t.Parallel()
 	repo, bare := initTempRepoWithBareRemote(t)
 	runGitPR(t, repo, "checkout", "-b", "feat/partial-old-pr")
 	writeFilePR(t, repo, "p.go", "package p\nvar P = 1\n")
