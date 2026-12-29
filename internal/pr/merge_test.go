@@ -35,21 +35,6 @@ func runGitPR(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func appendGitConfigPR(t *testing.T, cfgPath, extra string) {
-	t.Helper()
-	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		t.Fatalf("open %s: %v", cfgPath, err)
-	}
-	if _, err := f.WriteString(extra); err != nil {
-		_ = f.Close()
-		t.Fatalf("append %s: %v", cfgPath, err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close %s: %v", cfgPath, err)
-	}
-}
-
 func initTempRepoWithBareRemote(t *testing.T) (repoDir, bareDir string) {
 	t.Helper()
 	base := t.TempDir()
@@ -62,16 +47,17 @@ func initTempRepoWithBareRemote(t *testing.T) (repoDir, bareDir string) {
 		t.Fatal(err)
 	}
 	runGitPR(t, bareDir, "init", "--bare", "-b", "v4")
-	appendGitConfigPR(t, filepath.Join(bareDir, "config"), "\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
+	testutil.AppendGitConfig(t, filepath.Join(bareDir, "config"), "\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	runGitPR(t, repoDir, "init", "-b", "v4")
-	appendGitConfigPR(t, filepath.Join(repoDir, ".git", "config"),
-		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[remote \"origin\"]\n\turl = "+bareDir+"\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+	testutil.AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# base\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runGitPR(t, repoDir, "add", ".")
 	runGitPR(t, repoDir, "commit", "-m", "chore: init")
+	runGitPR(t, repoDir, "remote", "add", "origin", bareDir)
 	runGitPR(t, repoDir, "push", "-u", "origin", "v4")
 	return repoDir, bareDir
 }
@@ -618,7 +604,7 @@ func initLocalMergePair(t *testing.T, gitignore string) (mainDir, featDir string
 		t.Fatal(err)
 	}
 	runGitPR(t, mainDir, "init", "-b", "v4")
-	appendGitConfigPR(t, filepath.Join(mainDir, ".git", "config"),
+	testutil.AppendGitConfig(t, filepath.Join(mainDir, ".git", "config"),
 		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 	writeFilePR(t, mainDir, ".gitignore", gitignore)
 	writeFilePR(t, mainDir, "README.md", "# base\n")

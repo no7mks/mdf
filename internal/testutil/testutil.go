@@ -235,7 +235,7 @@ func InitTempGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	runGit(t, dir, "init")
-	appendGitConfig(t, filepath.Join(dir, ".git", "config"),
+	AppendGitConfig(t, filepath.Join(dir, ".git", "config"),
 		"\n[user]\n\tname = MDF Test\n\temail = mdf-test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	readme := filepath.Join(dir, "README.md")
@@ -247,7 +247,9 @@ func InitTempGitRepo(t *testing.T) string {
 	return dir
 }
 
-func appendGitConfig(t *testing.T, cfgPath, extra string) {
+// AppendGitConfig appends static INI configuration lines directly to an
+// existing local Git config file without spawning extra git config subprocesses.
+func AppendGitConfig(t *testing.T, cfgPath, extra string) {
 	t.Helper()
 	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {

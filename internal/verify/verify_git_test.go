@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -30,6 +31,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "mdf-verify-test-cfg-*")
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir temp cfg: %v\n", err)
 		os.Exit(1)
 	}
 	_ = os.Setenv("MDF_CONFIG_HOME", dir)

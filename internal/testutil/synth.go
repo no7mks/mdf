@@ -91,7 +91,7 @@ func BuildSynthRepo(t *testing.T, repoDir string, dirs, filesPerDir int) {
 		t.Fatalf("mkdir synth repo: %v", err)
 	}
 	runGit(t, repoDir, "init", "-b", "v4")
-	appendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
+	AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
 		"\n[core]\n\tfsmonitor = false\n\tuntrackedCache = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[user]\n\tname = MDF Synth\n\temail = mdf-synth@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n")
 
 	// Backdate synthetic working-tree files (and their parent directories) before
@@ -254,7 +254,7 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 		t.Fatalf("mkdir synth check repo: %v", err)
 	}
 	runGit(t, repoDir, "init", "-b", "v4")
-	appendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
+	AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
 		"\n[core]\n\tfsmonitor = false\n\tuntrackedCache = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n[user]\n\tname = MDF Synth\n\temail = mdf-synth@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n")
 
 	baseMTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)

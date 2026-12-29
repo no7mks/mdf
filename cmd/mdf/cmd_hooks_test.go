@@ -24,16 +24,16 @@ import (
 
 func setupHookCLIOriginRepo(t *testing.T, cfgYAML string, withHookFiles bool) (origin, repo string) {
 	t.Helper()
-	_, repo, origin = initDeliveryRepoWithBareBranch(t, cfgYAML, "main")
+	_, repo, origin = initDeliveryRepoWithBare(t, cfgYAML)
 	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
 	if withHookFiles {
 		writeFileDel(t, repo, ".mdf/hooks/post-start.md", "# Post Start\nCopy example local config.\n")
 		writeFileDel(t, repo, ".mdf/hooks/pre-finish.md", "# Pre Finish\nPrepare local state.\n")
 	}
-	appendGitConfigDel(t, filepath.Join(repo, ".git", "config"),
-		fmt.Sprintf("\n[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", origin))
+	runGitDel(t, repo, "remote", "add", "origin", origin)
 	runGitDel(t, repo, "add", ".")
 	runGitDel(t, repo, "commit", "-m", "base")
+	runGitDel(t, repo, "branch", "-M", "main")
 	runGitDel(t, repo, "push", "-u", "origin", "main")
 	return origin, repo
 }
@@ -773,7 +773,7 @@ modules:
 
 		// Another clone performs real --no-ff merge into bare origin; no PR record exists; local tracking ref stays stale!
 		other := filepath.Join(t.TempDir(), "clone")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		runGitDel(t, other, "merge", "--no-ff", "origin/feat/stale-merged", "-m", "merge feat")
 		runGitDel(t, other, "push", "origin", "main")
 
@@ -1057,7 +1057,7 @@ modules:
 
 				// Another clone merges ONLY A into main (not H); local tracking ref stays stale at B.
 				other := filepath.Join(t.TempDir(), "clone")
-				runGitDel(t, filepath.Dir(other), "clone", origin, other)
+				runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 				runGitDel(t, other, "fetch", "origin", "feat/refresh-base")
 				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 				runGitDel(t, other, "push", "origin", "main")
@@ -1135,7 +1135,7 @@ modules:
 		passVerifyAndCRInProc(t, reg, repo)
 
 		other := filepath.Join(t.TempDir(), "clone-unrelated")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		writeFileDel(t, other, "README.md", "# Unrelated\n")
 		runGitDel(t, other, "add", "README.md")
 		runGitDel(t, other, "commit", "-m", "unrelated")
@@ -1165,7 +1165,7 @@ type realMergePRClient struct {
 func (c *realMergePRClient) MergePR(_ context.Context, prNumber int, opts forge.MergePROptions) (forge.MergePRResult, error) {
 	c.calls++
 	clone := filepath.Join(c.t.TempDir(), "merge-clone")
-	runGitDel(c.t, filepath.Dir(clone), "clone", c.bareDir, clone)
+	runGitDel(c.t, filepath.Dir(clone), "clone", "-b", "main", c.bareDir, clone)
 	runGitDel(c.t, clone, "merge", "--no-ff", opts.HeadSHA, "-m", fmt.Sprintf("merge PR #%d", prNumber))
 	runGitDel(c.t, clone, "push", "origin", "main")
 	sha := runGitDel(c.t, clone, "rev-parse", "HEAD")
@@ -1248,7 +1248,7 @@ modules:
 
 		// 2) While paused at pre_finish, another clone merges ONLY A into main.
 		other := filepath.Join(t.TempDir(), "other")
-		runGitDel(t, filepath.Dir(other), "clone", origin, other)
+		runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 		runGitDel(t, other, "fetch", "origin", "feat/part")
 		runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 		runGitDel(t, other, "push", "origin", "main")
@@ -1355,7 +1355,7 @@ modules:
 
 				// Merge only A on remote; local tracking ref stays stale.
 				other := filepath.Join(t.TempDir(), "other")
-				runGitDel(t, filepath.Dir(other), "clone", origin, other)
+				runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
 				runGitDel(t, other, "fetch", "origin", "feat/part")
 				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
 				runGitDel(t, other, "push", "origin", "main")

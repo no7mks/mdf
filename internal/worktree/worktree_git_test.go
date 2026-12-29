@@ -51,21 +51,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func appendGitConfigWT(t *testing.T, cfgPath, extra string) {
-	t.Helper()
-	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		t.Fatalf("open %s: %v", cfgPath, err)
-	}
-	if _, err := f.WriteString(extra); err != nil {
-		_ = f.Close()
-		t.Fatalf("append %s: %v", cfgPath, err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("close %s: %v", cfgPath, err)
-	}
-}
-
 func isolateUserCfgWT(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -81,7 +66,7 @@ func initV4Repo(t *testing.T, wsRoot, name string) string {
 		t.Fatal(err)
 	}
 	runGitWT(t, repo, "init", "-b", "v4")
-	appendGitConfigWT(t, filepath.Join(repo, ".git", "config"),
+	testutil.AppendGitConfig(t, filepath.Join(repo, ".git", "config"),
 		"\n[user]\n\tname = MDF Test\n\temail = mdf-test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	cfg := "trunk: v4\nmerge_mode: pr\ndisposable_ignored:\n  - build\n  - dist/*.tmp\nsource_roots:\n  - pkg\nmodules:\n  core:\n    path: pkg/core\n    test_cmd: \"go test ./pkg/core\"\n    lint_cmd: \"go vet ./pkg/core\"\n    parallel: true\n"

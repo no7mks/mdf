@@ -21,7 +21,7 @@ func TestCheckWorktreeCleanInsideWorktreeB4(t *testing.T) {
 		t.Fatal(err)
 	}
 	runGitWT(t, repoDir, "init", "-b", "v4")
-	appendGitConfigWT(t, filepath.Join(repoDir, ".git", "config"),
+	testutil.AppendGitConfig(t, filepath.Join(repoDir, ".git", "config"),
 		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 	if err := os.MkdirAll(filepath.Join(repoDir, ".mdf"), 0o755); err != nil {
 		t.Fatal(err)
