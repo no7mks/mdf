@@ -654,6 +654,7 @@ modules:
 			case <-ctx.Done():
 				return CommandResult{ExitCode: -1}, ctx.Err()
 			case <-timer.C:
+				t.Error("timed out waiting for p2 to enter runner")
 				return CommandResult{ExitCode: -1}, errors.New("timed out waiting for p2 to enter runner")
 			}
 			return CommandResult{ExitCode: 1, Stderr: []byte("p1 fail")}, nil
@@ -1503,6 +1504,7 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 			case <-ctx.Done():
 				return CommandResult{ExitCode: -1}, ctx.Err()
 			case <-timer.C:
+				t.Error("timed out waiting for b fallback runner")
 				return CommandResult{ExitCode: -1}, errors.New("timed out waiting for b fallback runner")
 			}
 			return CommandResult{ExitCode: 1, Stdout: []byte(`{"Action":"fail","Package":"example.com/flow/pkg/a","Test":"TestBroken"}` + "\n")}, nil
