@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -81,6 +83,110 @@ func writeSynthFile(t *testing.T, path string, data []byte, mtime time.Time) {
 	}
 }
 
+type synthFile struct {
+	rel  string
+	body []byte
+}
+
+const (
+	synthParallelThreshold = 256
+	synthParallelWorkers   = 4
+)
+
+func seedSynthFiles(t *testing.T, repoDir string, specs []synthFile, dirsToMk, dirsToBackdate []string, baseMTime time.Time) {
+	t.Helper()
+	for _, relDir := range dirsToMk {
+		if err := os.MkdirAll(filepath.Join(repoDir, filepath.FromSlash(relDir)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > synthParallelWorkers {
+		workers = synthParallelWorkers
+	}
+	if len(specs) < synthParallelThreshold || workers <= 1 {
+		for _, sp := range specs {
+			writeSynthFile(t, filepath.Join(repoDir, filepath.FromSlash(sp.rel)), sp.body, baseMTime)
+		}
+	} else {
+		errs := make([]error, workers)
+		ch := make(chan int, len(specs))
+		for i := range specs {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(w int) {
+				defer wg.Done()
+				for i := range ch {
+					sp := specs[i]
+					fp := filepath.Join(repoDir, filepath.FromSlash(sp.rel))
+					if err := os.WriteFile(fp, sp.body, 0o644); err != nil {
+						errs[w] = err
+						return
+					}
+					if err := os.Chtimes(fp, baseMTime, baseMTime); err != nil {
+						errs[w] = err
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for _, relDir := range dirsToBackdate {
+		dir := filepath.Join(repoDir, filepath.FromSlash(relDir))
+		if _, err := os.Stat(dir); err == nil {
+			if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Pre-populate loose blobs via real git hash-object shards before standard git add.
+	if len(specs) >= synthParallelThreshold && workers > 1 {
+		shards := make([][]string, workers)
+		for i, sp := range specs {
+			shards[i%workers] = append(shards[i%workers], sp.rel)
+		}
+		errs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(w int) {
+				defer wg.Done()
+				cmd := exec.Command("git", "hash-object", "-w", "--stdin-paths")
+				cmd.Dir = repoDir
+				cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+				cmd.Stdin = strings.NewReader(strings.Join(shards[w], "\n") + "\n")
+				cmd.Stdout = io.Discard
+				var stderr bytes.Buffer
+				cmd.Stderr = &stderr
+				if err := cmd.Run(); err != nil {
+					errs[w] = fmt.Errorf("git hash-object failed: %v\n%s", err, stderr.String())
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	runGit(t, repoDir, "add", ".")
+}
+
 // BuildSynthRepo constructs an isolated synthetic Git repository with
 // dirs*filesPerDir managed Go files, core.fsmonitor=false, core.untrackedCache=true,
 // gc.auto=0, maintenance.auto=false, and a refreshed hot index on a feature branch
@@ -100,38 +206,27 @@ func BuildSynthRepo(t *testing.T, repoDir string, dirs, filesPerDir int) {
 	baseMTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
 	branchMTime := baseMTime.Add(time.Second)
 
-	writeSynthFile(t, filepath.Join(repoDir, ".gitignore"), []byte("*.tmp\n"), baseMTime)
-	writeSynthFile(t, filepath.Join(repoDir, "README.md"), []byte("# Synth Repo\n"), baseMTime)
-	cfgYAML := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\n"
-	writeSynthFile(t, filepath.Join(repoDir, ".mdf", "config.yaml"), []byte(cfgYAML), baseMTime)
-
+	specs := make([]synthFile, 0, dirs*filesPerDir+3)
+	specs = append(specs,
+		synthFile{rel: ".gitignore", body: []byte("*.tmp\n")},
+		synthFile{rel: "README.md", body: []byte("# Synth Repo\n")},
+		synthFile{rel: ".mdf/config.yaml", body: []byte("trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\n")},
+	)
+	dirsToMk := make([]string, 0, dirs+2)
+	dirsToMk = append(dirsToMk, ".mdf", "pkg")
+	dirsToBackdate := make([]string, 0, dirs+3)
 	for d := 0; d < dirs; d++ {
-		dir := filepath.Join(repoDir, "pkg", fmt.Sprintf("m%03d", d))
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		relDir := fmt.Sprintf("pkg/m%03d", d)
+		dirsToMk = append(dirsToMk, relDir)
+		dirsToBackdate = append(dirsToBackdate, relDir)
 		for f := 0; f < filesPerDir; f++ {
-			file := filepath.Join(dir, fmt.Sprintf("f%03d.go", f))
+			rel := fmt.Sprintf("%s/f%03d.go", relDir, f)
 			body := fmt.Sprintf("package m%03d\n\nfunc F%03d() int { return %d }\n", d, f, d*filesPerDir+f)
-			writeSynthFile(t, file, []byte(body), baseMTime)
-		}
-		if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
-			t.Fatal(err)
+			specs = append(specs, synthFile{rel: rel, body: []byte(body)})
 		}
 	}
-	for _, dir := range []string{
-		filepath.Join(repoDir, ".mdf"),
-		filepath.Join(repoDir, "pkg"),
-		repoDir,
-	} {
-		if _, err := os.Stat(dir); err == nil {
-			if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	runGit(t, repoDir, "add", ".")
+	dirsToBackdate = append(dirsToBackdate, ".mdf", "pkg", ".")
+	seedSynthFiles(t, repoDir, specs, dirsToMk, dirsToBackdate, baseMTime)
 	runGit(t, repoDir, "commit", "-m", "chore: seed baseline on v4")
 
 	runGit(t, repoDir, "checkout", "-b", "feat/synth")
@@ -260,41 +355,40 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 	baseMTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
 	branchMTime := baseMTime.Add(time.Second)
 
-	writeSynthFile(t, filepath.Join(repoDir, ".gitignore"), []byte("*.tmp\n"), baseMTime)
-	writeSynthFile(t, filepath.Join(repoDir, "README.md"),
-		[]byte("# Synth Check Repo\n\n- [Changelog](CHANGELOG.md)\n- [Module 0](docs/system/m000/overview.md)\n"), baseMTime)
-	writeSynthFile(t, filepath.Join(repoDir, "CHANGELOG.md"),
-		[]byte("# Changelog\n\n## Unreleased\n\n- Initial synthetic baseline.\n"), baseMTime)
+	specs := make([]synthFile, 0, numModules*filesPerModule+numDocs+4)
+	specs = append(specs,
+		synthFile{rel: ".gitignore", body: []byte("*.tmp\n")},
+		synthFile{rel: "README.md", body: []byte("# Synth Check Repo\n\n- [Changelog](CHANGELOG.md)\n- [Module 0](docs/system/m000/overview.md)\n")},
+		synthFile{rel: "CHANGELOG.md", body: []byte("# Changelog\n\n## Unreleased\n\n- Initial synthetic baseline.\n")},
+	)
 
 	var cfgBuf strings.Builder
 	cfgBuf.WriteString("trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nfact_roots:\n  - docs/system\nmodules:\n")
-	var dirsToBackdate []string
+	dirsToMk := make([]string, 0, numModules*2+4)
+	dirsToMk = append(dirsToMk, ".mdf", "pkg", "docs", "docs/system")
+	dirsToBackdate := make([]string, 0, numModules*2+5)
 
 	for m := 0; m < numModules; m++ {
 		modName := fmt.Sprintf("m%03d", m)
 		fmt.Fprintf(&cfgBuf, "  %s:\n    path: pkg/%s\n", modName, modName)
-		dir := filepath.Join(repoDir, "pkg", modName)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		relDir := "pkg/" + modName
+		dirsToMk = append(dirsToMk, relDir)
+		dirsToBackdate = append(dirsToBackdate, relDir)
 		for f := 0; f < filesPerModule; f++ {
-			file := filepath.Join(dir, fmt.Sprintf("f%03d.go", f))
+			rel := fmt.Sprintf("%s/f%03d.go", relDir, f)
 			body := fmt.Sprintf("package %s\n\nfunc F%03d() int { return %d }\n", modName, f, m*filesPerModule+f)
-			writeSynthFile(t, file, []byte(body), baseMTime)
+			specs = append(specs, synthFile{rel: rel, body: []byte(body)})
 		}
-		dirsToBackdate = append(dirsToBackdate, dir)
 	}
-	writeSynthFile(t, filepath.Join(repoDir, ".mdf", "config.yaml"), []byte(cfgBuf.String()), baseMTime)
+	specs = append(specs, synthFile{rel: ".mdf/config.yaml", body: []byte(cfgBuf.String())})
 
 	// Distribute numDocs across modules so every module has an overview.md plus detail leaves.
 	docsRoot := filepath.Join(repoDir, "docs", "system")
 	docCount := 0
 	for m := 0; m < numModules && docCount < numDocs; m++ {
 		modName := fmt.Sprintf("m%03d", m)
-		modDocDir := filepath.Join(docsRoot, modName)
-		if err := os.MkdirAll(modDocDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		modDocRel := "docs/system/" + modName
+		dirsToMk = append(dirsToMk, modDocRel)
 		perMod := numDocs / numModules
 		if m < numDocs%numModules {
 			perMod++
@@ -307,30 +401,16 @@ func BuildSynthCheckRepo(t *testing.T, repoDir string, numModules, filesPerModul
 			fmt.Fprintf(&ov, "- [Detail %02d](%s)\n", l, leafName)
 			leafBody := fmt.Sprintf("# %s Detail %02d\n\nSee [impl](../../../pkg/%s/f%03d.go) and [overview](overview.md#module-%s).\n",
 				modName, l, modName, l%filesPerModule, modName)
-			writeSynthFile(t, filepath.Join(modDocDir, leafName), []byte(leafBody), baseMTime)
+			specs = append(specs, synthFile{rel: modDocRel + "/" + leafName, body: []byte(leafBody)})
 			docCount++
 		}
-		writeSynthFile(t, filepath.Join(modDocDir, "overview.md"), []byte(ov.String()), baseMTime)
+		specs = append(specs, synthFile{rel: modDocRel + "/overview.md", body: []byte(ov.String())})
 		docCount++
-		dirsToBackdate = append(dirsToBackdate, modDocDir)
+		dirsToBackdate = append(dirsToBackdate, modDocRel)
 	}
 
-	dirsToBackdate = append(dirsToBackdate,
-		docsRoot,
-		filepath.Join(repoDir, "docs"),
-		filepath.Join(repoDir, ".mdf"),
-		filepath.Join(repoDir, "pkg"),
-		repoDir,
-	)
-	for _, dir := range dirsToBackdate {
-		if _, err := os.Stat(dir); err == nil {
-			if err := os.Chtimes(dir, baseMTime, baseMTime); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	runGit(t, repoDir, "add", ".")
+	dirsToBackdate = append(dirsToBackdate, "docs/system", "docs", ".mdf", "pkg", ".")
+	seedSynthFiles(t, repoDir, specs, dirsToMk, dirsToBackdate, baseMTime)
 	runGit(t, repoDir, "commit", "-m", "chore: seed synth check baseline on v4")
 
 	// Branch with real source + doc changes so ModeBranch is non-empty (empty_scope == false) and green.
