@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -346,9 +347,22 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 
 	bg := context.Background()
 
+	gateIn := route.Input{
+		Mode:             route.ModeGateH,
+		Repo:             repo,
+		EffectiveConfig:  eff,
+		Probe:            probeRes,
+		Projection:       proj,
+		DeliverySlug:     slug,
+		RequiredTests:    reqTests,
+		PreFinishHandled: parsed.preFinishHandled,
+		GitRunner:        gitRunner,
+		Loader:           loader,
+	}
+
 	// Step ③: --dry-run (strictly 0 git fetch, 0 push, 0 .git writes).
 	if parsed.dryRun {
-		dryLanding, lErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
+		landingOpts := pr.CheckLandingOptions{
 			WorkDir:      repo.Root,
 			MergeMode:    "pr",
 			Remote:       "origin",
@@ -360,9 +374,13 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			SkipFetch:    true,
 			Client:       client,
 			Exec:         execRunner,
-		})
+		}
+		dryLanding, lErr, plan, planErr, ranGate := runPRLandingAndOptionalGateH(
+			bg, landingOpts, gateIn,
+			canOverlapPRLandingAndGateH(repo, eff.TargetRef, probeRes, client != nil),
+		)
 		if lErr == nil && canShortCircuit(dryLanding) {
-			plan, pErr := route.Evaluate(bg, route.Input{
+			mPlan, pErr := route.Evaluate(bg, route.Input{
 				Mode:            route.ModeGateH,
 				Repo:            repo,
 				EffectiveConfig: eff,
@@ -376,35 +394,26 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			if pErr != nil {
 				return pErr
 			}
-			if plan.RemoteMerged {
+			if mPlan.RemoteMerged {
 				return writeEnvelopeJSON(ctx.Stdout, "pr", prCommandOutput{
 					Status:       "merged",
 					DryRun:       true,
 					FetchSkipped: true,
-					NextStage:    plan.NextStage,
+					NextStage:    mPlan.NextStage,
 					Branch:       probeRes.Branch,
 					TargetRef:    eff.TargetRef,
 					HeadOID:      probeRes.HeadOID,
 					Landing:      &dryLanding,
-					Route:        plan,
-				}, plan.Warnings)
+					Route:        mPlan,
+				}, mPlan.Warnings)
 			}
 		}
 
-		plan, err := route.Evaluate(bg, route.Input{
-			Mode:             route.ModeGateH,
-			Repo:             repo,
-			EffectiveConfig:  eff,
-			Probe:            probeRes,
-			Projection:       proj,
-			DeliverySlug:     slug,
-			RequiredTests:    reqTests,
-			PreFinishHandled: parsed.preFinishHandled,
-			GitRunner:        gitRunner,
-			Loader:           loader,
-		})
-		if err != nil {
-			return err
+		if !ranGate {
+			plan, planErr = route.Evaluate(bg, gateIn)
+		}
+		if planErr != nil {
+			return planErr
 		}
 		if plan.NextStage == route.StagePreFinish {
 			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, true)
@@ -457,7 +466,7 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	// Step ④: Formal mode — zero-write local fast check + ModeGateH BEFORE any git fetch (B3).
-	localLanding, lErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
+	localLandingOpts := pr.CheckLandingOptions{
 		WorkDir:      repo.Root,
 		MergeMode:    "pr",
 		Remote:       "origin",
@@ -469,7 +478,11 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		SkipFetch:    true,
 		Client:       nil,
 		Exec:         execRunner,
-	})
+	}
+	localLanding, lErr, prePlan, prePlanErr, ranGate := runPRLandingAndOptionalGateH(
+		bg, localLandingOpts, gateIn,
+		canOverlapPRLandingAndGateH(repo, eff.TargetRef, probeRes, false),
+	)
 	if lErr == nil && canShortCircuit(localLanding) {
 		freshLanding, fErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
 			WorkDir:      repo.Root,
@@ -492,18 +505,15 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		}
 	}
 
-	plan, err := evaluateGateHWithOptionalSudo(bg, route.Input{
-		Mode:             route.ModeGateH,
-		Repo:             repo,
-		EffectiveConfig:  eff,
-		Probe:            probeRes,
-		Projection:       proj,
-		DeliverySlug:     slug,
-		RequiredTests:    reqTests,
-		PreFinishHandled: parsed.preFinishHandled,
-		GitRunner:        gitRunner,
-		Loader:           loader,
-	}, parsed.sudo)
+	var plan route.Plan
+	if ranGate {
+		if prePlanErr != nil {
+			return prePlanErr
+		}
+		plan, err = applyOptionalSudoGateH(bg, gateIn, prePlan, parsed.sudo)
+	} else {
+		plan, err = evaluateGateHWithOptionalSudo(bg, gateIn, parsed.sudo)
+	}
 	if err != nil {
 		return err
 	}
@@ -819,11 +829,78 @@ func resolveWorkDir(ctx *Context) (string, error) {
 	return wd, nil
 }
 
+// canOverlapPRLandingAndGateH reports whether SkipFetch CheckLanding cannot short-circuit
+// as already_merged (#42), allowing read-only route.Evaluate(ModeGateH) to overlap Wave 3
+// with zero speculative doc reads, zero extra cat-file calls, and preserved error priority.
+func canOverlapPRLandingAndGateH(repo gitprobe.RepoInfo, targetRef string, probeRes gitprobe.ProbeResult, hasClient bool) bool {
+	if repo.CommonDir == "" || targetRef == "" || targetRef == "HEAD" ||
+		strings.HasPrefix(targetRef, "refs/") || strings.HasPrefix(targetRef, "/") || strings.HasSuffix(targetRef, "/") ||
+		strings.ContainsAny(targetRef, "\\:~^?*[ \t\r\n") || strings.Contains(targetRef, "..") || strings.Contains(targetRef, "@{") {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(repo.CommonDir, "reftable")); err == nil {
+		return false
+	}
+	fullRef := "refs/remotes/origin/" + targetRef
+	refPresent := false
+	if info, err := os.Stat(filepath.Join(repo.CommonDir, filepath.FromSlash(fullRef))); err == nil && !info.IsDir() && info.Size() > 0 {
+		refPresent = true
+	} else if data, err := os.ReadFile(filepath.Join(repo.CommonDir, "packed-refs")); err == nil {
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			line := strings.TrimSpace(rawLine)
+			if line == "" || line[0] == '#' || line[0] == '^' {
+				continue
+			}
+			if sp := strings.IndexByte(line, ' '); sp > 0 && line[sp+1:] == fullRef {
+				refPresent = true
+				break
+			}
+		}
+	}
+	if !refPresent {
+		return true
+	}
+	return !hasClient && probeRes.BaseState == gitprobe.BaseResolved && probeRes.BaseOID != "" && probeRes.BaseOID != probeRes.HeadOID
+}
+
+func runPRLandingAndOptionalGateH(
+	ctx context.Context,
+	landingOpts pr.CheckLandingOptions,
+	gateIn route.Input,
+	overlap bool,
+) (pr.LandingState, error, route.Plan, error, bool) {
+	if !overlap {
+		landing, lErr := pr.CheckLanding(ctx, landingOpts)
+		return landing, lErr, route.Plan{}, nil, false
+	}
+	var (
+		landing pr.LandingState
+		lErr    error
+		plan    route.Plan
+		planErr error
+		wg      sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		landing, lErr = pr.CheckLanding(ctx, landingOpts)
+	}()
+	func() {
+		defer wg.Wait()
+		plan, planErr = route.Evaluate(ctx, gateIn)
+	}()
+	return landing, lErr, plan, planErr, true
+}
+
 func evaluateGateHWithOptionalSudo(ctx context.Context, in route.Input, sudoReason string) (route.Plan, error) {
 	plan, err := route.Evaluate(ctx, in)
 	if err != nil {
 		return route.Plan{}, err
 	}
+	return applyOptionalSudoGateH(ctx, in, plan, sudoReason)
+}
+
+func applyOptionalSudoGateH(ctx context.Context, in route.Input, plan route.Plan, sudoReason string) (route.Plan, error) {
 	if sudoReason == "" || plan.BlockReason == "" {
 		return plan, nil
 	}
