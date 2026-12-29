@@ -181,6 +181,7 @@ func snapshotDir(root string) (DirSnapshot, error) {
 		workers = snapshotMaxWorkers
 	}
 	if len(files) < snapshotConcurrentThreshold || workers <= 1 {
+		sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 		for _, f := range files {
 			e, err := snapshotRegularFile(f.path)
 			if err != nil {

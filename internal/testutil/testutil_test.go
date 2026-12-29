@@ -568,7 +568,7 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 	})
 
 	t.Run("same-size same-mtime mutation and recovery", func(t *testing.T) {
-		target := filepath.Join(subDir, "f042.txt")
+		target := filepath.Join(subDir, "f043.txt")
 		orig, err := os.ReadFile(target)
 		if err != nil {
 			t.Fatal(err)
@@ -587,7 +587,7 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 		}
 		rec := &recordingTB{}
 		testutil.AssertRepoUnchanged(rec, repo, got)
-		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f042.txt"`) {
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f043.txt"`) {
 			t.Fatalf("expected same-size same-mtime mutation failure, got %v", rec.errors)
 		}
 		if err := os.WriteFile(target, orig, 0o644); err != nil {
