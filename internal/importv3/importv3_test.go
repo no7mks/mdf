@@ -353,32 +353,57 @@ func readFileStr(t *testing.T, root, rel string) string {
 	return string(b)
 }
 
+var (
+	gitflowSeedOnce sync.Once
+	gitflowSeedRoot string
+	gitflowSeedDir  string
+	gitflowSeedTag  string
+
+	ghflowSeedOnce sync.Once
+	ghflowSeedRoot string
+	ghflowSeedDir  string
+	ghflowSeedTag  string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	for _, d := range []string{gitflowSeedRoot, ghflowSeedRoot} {
+		if d != "" {
+			_ = os.RemoveAll(d)
+		}
+	}
+	os.Exit(code)
+}
+
 // buildGitflowClonedV3Repo creates a full-featured Gitflow v3 repository in a bare remote
 // and clones it so the working clone has ONLY refs/remotes/origin/{develop,planning} (no local develop/planning!).
+// The immutable parent history is built once per process; each caller gets its own fresh mirror and --no-hardlinks clone.
 func buildGitflowClonedV3Repo(t *testing.T) (workRepo string, bareRemote string, v1TagOID string) {
 	t.Helper()
-	tmp := t.TempDir()
-	seed := filepath.Join(tmp, "seed")
-	bareRemote = filepath.Join(tmp, "origin.git")
-	workRepo = filepath.Join(tmp, "clone")
+	gitflowSeedOnce.Do(func() {
+		root, err := os.MkdirTemp("", "mdf-importv3-gitflow-seed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitflowSeedRoot = root
+		seed := filepath.Join(root, "seed")
+		if err := os.MkdirAll(seed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, seed, "init", "-b", "master")
+		testutil.AppendGitConfig(t, filepath.Join(seed, ".git", "config"),
+			"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
-	if err := os.MkdirAll(seed, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, seed, "init", "-b", "master")
-	testutil.AppendGitConfig(t, filepath.Join(seed, ".git", "config"),
-		"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n")
+		// Core sources & contracts.
+		writeFile(t, seed, "pkg/core/a/a.go", "package a\nfunc A() int { return 1 }\n")
+		writeFile(t, seed, "pkg/core/b/b.go", "package b\nfunc B() int { return 2 }\n")
+		writeFile(t, seed, "pkg/api/api.go", "package api\nfunc Serve() {}\n")
+		writeFile(t, seed, "pkg/extra/extra.go", "package extra\nfunc Extra() {}\n")
+		writeFile(t, seed, "api/v1/schema.proto", "syntax = \"proto3\";\n")
+		writeFile(t, seed, "scripts/check.sh", "#!/bin/sh\nexit 0\n")
 
-	// Core sources & contracts.
-	writeFile(t, seed, "pkg/core/a/a.go", "package a\nfunc A() int { return 1 }\n")
-	writeFile(t, seed, "pkg/core/b/b.go", "package b\nfunc B() int { return 2 }\n")
-	writeFile(t, seed, "pkg/api/api.go", "package api\nfunc Serve() {}\n")
-	writeFile(t, seed, "pkg/extra/extra.go", "package extra\nfunc Extra() {}\n")
-	writeFile(t, seed, "api/v1/schema.proto", "syntax = \"proto3\";\n")
-	writeFile(t, seed, "scripts/check.sh", "#!/bin/sh\nexit 0\n")
-
-	// v3 manifest & modules (multi-sourceset: safe LCP for core, sibling-swallowing fallback for api).
-	writeFile(t, seed, ".mdf/manifest.yaml", `schema_version: 3
+		// v3 manifest & modules (multi-sourceset: safe LCP for core, sibling-swallowing fallback for api).
+		writeFile(t, seed, ".mdf/manifest.yaml", `schema_version: 3
 state: active
 versioning:
   strategy: semver
@@ -403,9 +428,9 @@ baselines:
     status: documented
     path: "docs/system/overview.md"
 `)
-	writeFile(t, seed, ".mdf/rules/design.md", "# Design Rules\n")
-	writeFile(t, seed, ".mdf/rules/code-review.md", "# CR Rules\n")
-	writeFile(t, seed, ".mdf/modules.yaml", `modules:
+		writeFile(t, seed, ".mdf/rules/design.md", "# Design Rules\n")
+		writeFile(t, seed, ".mdf/rules/code-review.md", "# CR Rules\n")
+		writeFile(t, seed, ".mdf/modules.yaml", `modules:
   core:
     sourceset:
       - "pkg/core/a/**"
@@ -448,81 +473,103 @@ baselines:
       command: "go test ./pkg/extra/..."
 `)
 
-	// Legacy v3 entry & CI workflow.
-	writeFile(t, seed, ".agents/skills/mdf/mdf_entry.py", "#!/usr/bin/env python3\nprint('legacy v3')\n")
-	writeFile(t, seed, ".github/workflows/legacy.yml", "name: old\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 .agents/skills/mdf/mdf_entry.py check\n")
+		// Legacy v3 entry & CI workflow.
+		writeFile(t, seed, ".agents/skills/mdf/mdf_entry.py", "#!/usr/bin/env python3\nprint('legacy v3')\n")
+		writeFile(t, seed, ".github/workflows/legacy.yml", "name: old\non: push\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: python3 .agents/skills/mdf/mdf_entry.py check\n")
 
-	// AGENTS.md with custom outside content + managed block.
-	writeFile(t, seed, "AGENTS.md", "# Project Custom Header\nKeep me 100%.\n\n<!-- MDF:BEGIN -->\nOld mdf.py and develop ASD-STE100 text\n<!-- MDF:END -->\n\n## Custom Footer\nDo not touch footer.\n")
+		// AGENTS.md with custom outside content + managed block.
+		writeFile(t, seed, "AGENTS.md", "# Project Custom Header\nKeep me 100%.\n\n<!-- MDF:BEGIN -->\nOld mdf.py and develop ASD-STE100 text\n<!-- MDF:END -->\n\n## Custom Footer\nDo not touch footer.\n")
 
-	// Fact docs: docs/README.md linking to system docs (incl. multi-page api leaf with all-missing evidence),
-	// overview with valid evidence+region/keys, generated api index doc.
-	writeFile(t, seed, "docs/README.md", "# Docs\n\n- [Overview](system/overview.md)\n- [API](system/api/index.md)\n- [Stale](system/api/stale.md)\n")
-	writeFile(t, seed, "docs/system/overview.md", "---\ntitle: \"System Overview\"\ndoc_type: system-boundary\nevidence:\n  - path: \"pkg/core/a/a.go\"\n    region: \"L1-L2\"\n  - path: \"pkg/core/b/b.go\"\n    keys: [\"B\"]\n---\n\n# System Overview\n\nLinks: [API](api/index.md).\n")
-	writeFile(t, seed, "docs/system/api/index.md", "---\ntitle: \"API\"\ndoc_type: interfaces\ngenerated:\n  source: \"pkg/api/api.go\"\n  generator: \"scripts/gen.py\"\n---\n\n# API\n\nGenerated API fact page.\n")
-	writeFile(t, seed, "docs/system/api/stale.md", "---\ntitle: \"Stale Evidence\"\ndoc_type: operations\nevidence:\n  - path: \"pkg/deleted/missing.go\"\n---\n\n# Stale Evidence\n\nAll evidence paths are missing.\n")
+		// Fact docs: docs/README.md linking to system docs (incl. multi-page api leaf with all-missing evidence),
+		// overview with valid evidence+region/keys, generated api index doc.
+		writeFile(t, seed, "docs/README.md", "# Docs\n\n- [Overview](system/overview.md)\n- [API](system/api/index.md)\n- [Stale](system/api/stale.md)\n")
+		writeFile(t, seed, "docs/system/overview.md", "---\ntitle: \"System Overview\"\ndoc_type: system-boundary\nevidence:\n  - path: \"pkg/core/a/a.go\"\n    region: \"L1-L2\"\n  - path: \"pkg/core/b/b.go\"\n    keys: [\"B\"]\n---\n\n# System Overview\n\nLinks: [API](api/index.md).\n")
+		writeFile(t, seed, "docs/system/api/index.md", "---\ntitle: \"API\"\ndoc_type: interfaces\ngenerated:\n  source: \"pkg/api/api.go\"\n  generator: \"scripts/gen.py\"\n---\n\n# API\n\nGenerated API fact page.\n")
+		writeFile(t, seed, "docs/system/api/stale.md", "---\ntitle: \"Stale Evidence\"\ndoc_type: operations\nevidence:\n  - path: \"pkg/deleted/missing.go\"\n---\n\n# Stale Evidence\n\nAll evidence paths are missing.\n")
 
-	// Proposals on trunk: archived, trunk_landed, active ready depending on trunk_landed + develop_in_flight, active draft.
-	writeFile(t, seed, "docs/proposals/archive/prp-0001.md", "---\nid: prp-0001\ntype: proposal\nstatus: released\n---\n\n# Archived Proposal\n")
-	writeFile(t, seed, "docs/proposals/prp-0002.md", "---\nid: prp-0002\ntype: proposal\nstatus: implemented\n---\n\n# Landed On Trunk\n")
-	writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: ready\n---\n\n# In Flight Feature\n\nWill be implemented on develop only.\n")
-	writeFile(t, seed, "docs/proposals/prp-0004.md", "---\nid: prp-0004\ntype: proposal\nstatus: ready\ndepends_on:\n  - prp-0002\n  - prp-0003\n---\n\n# Downstream Feature\n\nDepends on prp-0002 and prp-0003.\n")
-	writeFile(t, seed, "docs/proposals/prp-0005.md", "---\nid: prp-0005\ntype: proposal\nstatus: draft\n---\n\n# Draft RFC Idea\n\nNeeds blind review.\n")
+		// Proposals on trunk: archived, trunk_landed, active ready depending on trunk_landed + develop_in_flight, active draft.
+		writeFile(t, seed, "docs/proposals/archive/prp-0001.md", "---\nid: prp-0001\ntype: proposal\nstatus: released\n---\n\n# Archived Proposal\n")
+		writeFile(t, seed, "docs/proposals/prp-0002.md", "---\nid: prp-0002\ntype: proposal\nstatus: implemented\n---\n\n# Landed On Trunk\n")
+		writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: ready\n---\n\n# In Flight Feature\n\nWill be implemented on develop only.\n")
+		writeFile(t, seed, "docs/proposals/prp-0004.md", "---\nid: prp-0004\ntype: proposal\nstatus: ready\ndepends_on:\n  - prp-0002\n  - prp-0003\n---\n\n# Downstream Feature\n\nDepends on prp-0002 and prp-0003.\n")
+		writeFile(t, seed, "docs/proposals/prp-0005.md", "---\nid: prp-0005\ntype: proposal\nstatus: draft\n---\n\n# Draft RFC Idea\n\nNeeds blind review.\n")
 
-	// Bugs on trunk: closed (retained) + open with active, restored, removed, and whitespace test_id.
-	writeFile(t, seed, "docs/bugs/bug-0001.md", "---\nid: bug-0001\ntype: bug\nstatus: closed\n---\n\n# Closed Bug\n")
-	writeFile(t, seed, "docs/bugs/bug-0002.md", "---\nid: bug-0002\ntype: bug\nstatus: open\n---\n\n# Active Regression Bug\n\n```mdf-test-links\n[\n  {\"module\": \"core\", \"file\": \"pkg/core/a/a_test.go\", \"test_id\": \"TestActiveA\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"core\", \"file\": \"pkg/core/b/b_test.go\", \"test_id\": \"TestRestoredB\", \"suites\": [\"smoke\"], \"state\": \"restored\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"Test With Space\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"TestRemovedC\", \"suites\": [\"quick\", \"smoke\"], \"state\": \"removed\"}\n]\n```\n")
+		// Bugs on trunk: closed (retained) + open with active, restored, removed, and whitespace test_id.
+		writeFile(t, seed, "docs/bugs/bug-0001.md", "---\nid: bug-0001\ntype: bug\nstatus: closed\n---\n\n# Closed Bug\n")
+		writeFile(t, seed, "docs/bugs/bug-0002.md", "---\nid: bug-0002\ntype: bug\nstatus: open\n---\n\n# Active Regression Bug\n\n```mdf-test-links\n[\n  {\"module\": \"core\", \"file\": \"pkg/core/a/a_test.go\", \"test_id\": \"TestActiveA\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"core\", \"file\": \"pkg/core/b/b_test.go\", \"test_id\": \"TestRestoredB\", \"suites\": [\"smoke\"], \"state\": \"restored\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"Test With Space\", \"suites\": [\"smoke\"], \"state\": \"active\"},\n  {\"module\": \"api\", \"file\": \"pkg/api/api_test.go\", \"test_id\": \"TestRemovedC\", \"suites\": [\"quick\", \"smoke\"], \"state\": \"removed\"}\n]\n```\n")
 
-	// Jots on trunk.
-	writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n")
+		// Jots on trunk.
+		writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n")
 
-	// Multi-category CHANGE.md landed on trunk.
-	writeFile(t, seed, "changes/unreleased/feat-multi/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0002\nrelease_notes:\n  Fixed:\n    - \"Fixed core race\"\n  Added:\n    - \"Added core endpoint\"\nbreaking: false\n---\n\n# Change\n\nDelivered on trunk.\n")
+		// Multi-category CHANGE.md landed on trunk.
+		writeFile(t, seed, "changes/unreleased/feat-multi/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0002\nrelease_notes:\n  Fixed:\n    - \"Fixed core race\"\n  Added:\n    - \"Added core endpoint\"\nbreaking: false\n---\n\n# Change\n\nDelivered on trunk.\n")
 
-	runGit(t, seed, "add", ".")
-	runGit(t, seed, "commit", "-m", "chore: initial v3 trunk")
-	runGit(t, seed, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
-	v1TagOID = runGit(t, seed, "rev-parse", "v1.0.0")
+		runGit(t, seed, "add", ".")
+		runGit(t, seed, "commit", "-m", "chore: initial v3 trunk")
+		runGit(t, seed, "tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+		tag := runGit(t, seed, "rev-parse", "v1.0.0")
 
-	// Create develop branch with prp-0003 implemented + develop-only CHANGE.md + bug-0003 fixed on develop.
-	runGit(t, seed, "checkout", "-b", "develop")
-	writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: implemented\n---\n\n# In Flight Feature\n\nImplemented on develop only.\n")
-	writeFile(t, seed, "changes/unreleased/dev-only/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0003\nrelease_notes:\n  Added:\n    - \"In-flight develop change\"\n---\n\n# Change\n")
-	writeFile(t, seed, "docs/bugs/bug-0003.md", "---\nid: bug-0003\ntype: bug\nstatus: fixed\n---\n\n# Fixed On Develop Bug\n")
-	runGit(t, seed, "add", ".")
-	runGit(t, seed, "commit", "-m", "feat: develop in-flight work")
+		// Create develop branch with prp-0003 implemented + develop-only CHANGE.md + bug-0003 fixed on develop.
+		runGit(t, seed, "checkout", "-b", "develop")
+		writeFile(t, seed, "docs/proposals/prp-0003.md", "---\nid: prp-0003\ntype: proposal\nstatus: implemented\n---\n\n# In Flight Feature\n\nImplemented on develop only.\n")
+		writeFile(t, seed, "changes/unreleased/dev-only/CHANGE.md", "---\nchange_kind: feature\nproposals:\n  - prp-0003\nrelease_notes:\n  Added:\n    - \"In-flight develop change\"\n---\n\n# Change\n")
+		writeFile(t, seed, "docs/bugs/bug-0003.md", "---\nid: bug-0003\ntype: bug\nstatus: fixed\n---\n\n# Fixed On Develop Bug\n")
+		runGit(t, seed, "add", ".")
+		runGit(t, seed, "commit", "-m", "feat: develop in-flight work")
 
-	// Create planning branch with planning-only PRP, Bug, and Jot.
-	runGit(t, seed, "checkout", "-b", "planning", "master")
-	writeFile(t, seed, "docs/proposals/prp-0099.md", "---\nid: prp-0099\ntype: proposal\nstatus: draft\n---\n\n# Planning Only Proposal\n")
-	writeFile(t, seed, "docs/bugs/bug-0099.md", "---\nid: bug-0099\ntype: bug\nstatus: open\n---\n\n# Planning Only Bug\n")
-	writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n\n<!-- jot: jot-P999 -->\n## Planning Only Jot\nNot yet landed.\n<!-- /jot -->\n")
-	runGit(t, seed, "add", ".")
-	runGit(t, seed, "commit", "-m", "docs: planning-only items")
+		// Create planning branch with planning-only PRP, Bug, and Jot.
+		runGit(t, seed, "checkout", "-b", "planning", "master")
+		writeFile(t, seed, "docs/proposals/prp-0099.md", "---\nid: prp-0099\ntype: proposal\nstatus: draft\n---\n\n# Planning Only Proposal\n")
+		writeFile(t, seed, "docs/bugs/bug-0099.md", "---\nid: bug-0099\ntype: bug\nstatus: open\n---\n\n# Planning Only Bug\n")
+		writeFile(t, seed, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-A1B2 -->\n## Trunk Jot Idea\nRemember to check cache limits.\n<!-- /jot -->\n\n<!-- jot: jot-P999 -->\n## Planning Only Jot\nNot yet landed.\n<!-- /jot -->\n")
+		runGit(t, seed, "add", ".")
+		runGit(t, seed, "commit", "-m", "docs: planning-only items")
 
-	// Return seed to master, mirror to bare remote, and clone fresh working copy (only origin/develop, origin/planning!).
-	runGit(t, seed, "checkout", "master")
-	runGit(t, tmp, "clone", "--mirror", "--no-hardlinks", seed, bareRemote)
+		// Return seed to master before marking it ready for per-test mirrors and clones.
+		runGit(t, seed, "checkout", "master")
+		gitflowSeedTag = tag
+		gitflowSeedDir = seed
+	})
+	if gitflowSeedDir == "" {
+		t.Fatal("gitflow v3 seed initialization failed")
+	}
+
+	tmp := t.TempDir()
+	bareRemote = filepath.Join(tmp, "origin.git")
+	workRepo = filepath.Join(tmp, "clone")
+	runGit(t, tmp, "clone", "--mirror", "--no-hardlinks", gitflowSeedDir, bareRemote)
 	runGit(t, tmp, "clone", "--no-hardlinks", bareRemote, workRepo)
 	testutil.AppendGitConfig(t, filepath.Join(workRepo, ".git", "config"),
 		"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n")
-	return workRepo, bareRemote, v1TagOID
+	return workRepo, bareRemote, gitflowSeedTag
 }
 
 // buildGitHubFlowLocalV3Repo creates a minimal GitHub Flow v3 repo (closeout omitted -> local).
+// The immutable seed is built once per process and copied into each caller's fresh TempDir via os.CopyFS.
 func buildGitHubFlowLocalV3Repo(t *testing.T) (repo string, tagOID string) {
 	t.Helper()
-	repo = testutil.InitTempGitRepo(t)
-	runGit(t, repo, "branch", "-M", "main")
-	writeFile(t, repo, "src/app.go", "package src\nfunc Run() {}\n")
-	writeFile(t, repo, ".mdf/manifest.yaml", `schema_version: 3
+	ghflowSeedOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "mdf-importv3-ghflow-seed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ghflowSeedRoot = dir
+		runGit(t, dir, "init")
+		testutil.AppendGitConfig(t, filepath.Join(dir, ".git", "config"),
+			"\n[user]\n\tname = MDF Test\n\temail = mdf-test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
+		writeFile(t, dir, "README.md", "# temp repo\n")
+		runGit(t, dir, "add", "README.md")
+		runGit(t, dir, "commit", "-m", "init")
+		runGit(t, dir, "branch", "-M", "main")
+		writeFile(t, dir, "src/app.go", "package src\nfunc Run() {}\n")
+		writeFile(t, dir, ".mdf/manifest.yaml", `schema_version: 3
 workflow: {model: github-flow, trunk: main}
 versioning:
   latest_release: "v0.1.0"
 implementation_roots:
   - "src/**"
 `)
-	writeFile(t, repo, ".mdf/modules.yaml", `modules:
+		writeFile(t, dir, ".mdf/modules.yaml", `modules:
   app:
     sourceset:
       - "src/**"
@@ -531,13 +578,22 @@ implementation_roots:
     smoke:
       command: "go test ./src/..."
 `)
-	writeFile(t, repo, ".agents/skills/mdf/mdf_entry.py", "# old v3\n")
-	writeFile(t, repo, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-LOC1 -->\n## Local Private Jot\nStay private in user config.\n<!-- /jot -->\n")
-	runGit(t, repo, "add", ".")
-	runGit(t, repo, "commit", "-m", "chore: initial github-flow v3")
-	runGit(t, repo, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
-	tagOID = runGit(t, repo, "rev-parse", "v0.1.0")
-	return repo, tagOID
+		writeFile(t, dir, ".agents/skills/mdf/mdf_entry.py", "# old v3\n")
+		writeFile(t, dir, "docs/JOTS.md", "# 随手记录\n\n<!-- jot: jot-LOC1 -->\n## Local Private Jot\nStay private in user config.\n<!-- /jot -->\n")
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-m", "chore: initial github-flow v3")
+		runGit(t, dir, "tag", "-a", "v0.1.0", "-m", "v0.1.0")
+		ghflowSeedTag = runGit(t, dir, "rev-parse", "v0.1.0")
+		ghflowSeedDir = dir
+	})
+	if ghflowSeedDir == "" {
+		t.Fatal("github-flow v3 seed initialization failed")
+	}
+	repo = t.TempDir()
+	if err := os.CopyFS(repo, os.DirFS(ghflowSeedDir)); err != nil {
+		t.Fatalf("copy github-flow v3 seed: %v", err)
+	}
+	return repo, ghflowSeedTag
 }
 
 // --- P-1 & P-2: Gitflow origin/* fallback preview, pinned apply, Feishu title neutrality, partial-create resume, pin-preserving 2nd-run noop ---
