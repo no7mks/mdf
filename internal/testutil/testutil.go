@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/errcode"
@@ -83,108 +84,290 @@ func SnapshotDir(tb TB, root string) DirSnapshot {
 	return snap
 }
 
-type snapshotFile struct {
-	path string
-	rel  string
-	mode fs.FileMode
+type snapshotEntry struct {
+	rel   string
+	entry Entry
+}
+
+type snapshotShard struct {
+	items  []snapshotEntry
+	errRel string
+	err    error
+}
+
+func (s *snapshotShard) recordErr(rel string, err error) {
+	if err != nil && (s.err == nil || rel < s.errRel) {
+		s.err = err
+		s.errRel = rel
+	}
 }
 
 const (
 	snapshotConcurrentThreshold = 64
 	snapshotMaxWorkers          = 4
+	snapshotReadBufSize         = 32 * 1024
 )
 
-func snapshotDir(root string) (DirSnapshot, error) {
-	entries := make(map[string]Entry)
-	var files []snapshotFile
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+func readAndHashRegular(path string, buf []byte, h hash.Hash, sumBuf *[sha256.Size]byte) (fs.FileMode, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return 0, "", err
+	}
+	mode := info.Mode()
+	if !mode.IsRegular() {
+		_ = f.Close()
+		return mode, "", nil
+	}
+
+	n := 0
+	for n < len(buf) {
+		m, rerr := f.Read(buf[n:])
+		n += m
+		if rerr == io.EOF {
+			if err := f.Close(); err != nil {
+				return 0, "", err
+			}
+			sum := sha256.Sum256(buf[:n])
+			return mode, hex.EncodeToString(sum[:]), nil
 		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
+		if rerr != nil {
+			_ = f.Close()
+			return 0, "", rerr
 		}
-		info, err := d.Info()
+	}
+
+	h.Reset()
+	_, _ = h.Write(buf[:n])
+	for {
+		m, rerr := f.Read(buf)
+		if m > 0 {
+			_, _ = h.Write(buf[:m])
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f.Close()
+			return 0, "", rerr
+		}
+	}
+	if err := f.Close(); err != nil {
+		return 0, "", err
+	}
+	return mode, hex.EncodeToString(h.Sum(sumBuf[:0])), nil
+}
+
+func snapshotDirEntries(root, relDir string, shard *snapshotShard, buf []byte, h hash.Hash, sumBuf *[sha256.Size]byte, subdirs []string) []string {
+	fullDir := root
+	errRel := "."
+	if relDir != "" {
+		fullDir = filepath.Join(root, filepath.FromSlash(relDir))
+		errRel = relDir
+	}
+	df, err := os.Open(fullDir)
+	if err != nil {
+		shard.recordErr(errRel, err)
+		return subdirs
+	}
+	des, err := df.ReadDir(-1)
+	if closeErr := df.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	if err != nil {
+		shard.recordErr(errRel, err)
+		return subdirs
+	}
+
+	for _, de := range des {
+		name := de.Name()
+		rel := name
+		if relDir != "" {
+			rel = relDir + "/" + name
+		}
+		fullPath := filepath.Join(fullDir, name)
+		if de.Type().IsRegular() {
+			mode, sha, err := readAndHashRegular(fullPath, buf, h, sumBuf)
+			if err != nil {
+				shard.recordErr(rel, err)
+				continue
+			}
+			if mode.IsRegular() {
+				shard.items = append(shard.items, snapshotEntry{rel: rel, entry: Entry{Mode: mode, SHA256: sha}})
+				continue
+			}
+		}
+
+		info, err := os.Lstat(fullPath)
 		if err != nil {
-			return err
+			shard.recordErr(rel, err)
+			continue
 		}
 		mode := info.Mode()
-		relSlash := filepath.ToSlash(rel)
 		switch {
+		case mode.IsDir():
+			shard.items = append(shard.items, snapshotEntry{rel: rel, entry: Entry{Mode: mode}})
+			subdirs = append(subdirs, rel)
 		case mode.IsRegular():
-			files = append(files, snapshotFile{
-				path: path,
-				rel:  relSlash,
-				mode: mode,
-			})
-		case mode&os.ModeSymlink != 0:
-			target, err := os.Readlink(path)
+			// Fallback for filesystems where DirEntry.Type returns ModeIrregular/unknown.
+			rmode, sha, err := readAndHashRegular(fullPath, buf, h, sumBuf)
 			if err != nil {
-				return err
+				shard.recordErr(rel, err)
+				continue
 			}
-			entries[relSlash] = Entry{Mode: mode, LinkTarget: target}
+			shard.items = append(shard.items, snapshotEntry{rel: rel, entry: Entry{Mode: rmode, SHA256: sha}})
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(fullPath)
+			if err != nil {
+				shard.recordErr(rel, err)
+				continue
+			}
+			shard.items = append(shard.items, snapshotEntry{rel: rel, entry: Entry{Mode: mode, LinkTarget: target}})
 		default:
-			entries[relSlash] = Entry{Mode: mode}
+			shard.items = append(shard.items, snapshotEntry{rel: rel, entry: Entry{Mode: mode}})
 		}
-		return nil
-	})
+	}
+	return subdirs
+}
+
+func snapshotDir(root string) (DirSnapshot, error) {
+	rootInfo, err := os.Lstat(root)
 	if err != nil {
 		return DirSnapshot{}, err
 	}
-	if len(files) == 0 {
-		return DirSnapshot{Entries: entries}, nil
+	rootMode := rootInfo.Mode()
+	if !rootMode.IsDir() {
+		entry := Entry{Mode: rootMode}
+		switch {
+		case rootMode.IsRegular():
+			buf := make([]byte, snapshotReadBufSize)
+			var sumBuf [sha256.Size]byte
+			mode, sha, err := readAndHashRegular(root, buf, sha256.New(), &sumBuf)
+			if err != nil {
+				return DirSnapshot{}, err
+			}
+			entry = Entry{Mode: mode, SHA256: sha}
+		case rootMode&os.ModeSymlink != 0:
+			target, err := os.Readlink(root)
+			if err != nil {
+				return DirSnapshot{}, err
+			}
+			entry.LinkTarget = target
+		}
+		return DirSnapshot{Entries: map[string]Entry{".": entry}}, nil
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 
 	workers := runtime.GOMAXPROCS(0)
 	if workers > snapshotMaxWorkers {
 		workers = snapshotMaxWorkers
 	}
-	if len(files) < snapshotConcurrentThreshold || workers <= 1 {
-		for _, f := range files {
-			data, err := os.ReadFile(f.path)
-			if err != nil {
-				return DirSnapshot{}, err
-			}
-			sum := sha256.Sum256(data)
-			entries[f.rel] = Entry{Mode: f.mode, SHA256: hex.EncodeToString(sum[:])}
-		}
-		return DirSnapshot{Entries: entries}, nil
+	if workers < 1 {
+		workers = 1
 	}
 
-	hashes := make([]string, len(files))
-	errs := make([]error, len(files))
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
+	shards := make([]snapshotShard, workers)
+	shards[0].items = append(shards[0].items, snapshotEntry{rel: ".", entry: Entry{Mode: rootMode}})
+	dirQ := []string{""}
+
+	// Fast serial path on the calling goroutine avoids worker setup on small repos.
+	buf := make([]byte, snapshotReadBufSize)
+	h := sha256.New()
+	var sumBuf [sha256.Size]byte
+	var subdirs []string
+	for len(dirQ) > 0 && (workers <= 1 || len(shards[0].items) < snapshotConcurrentThreshold) {
+		relDir := dirQ[len(dirQ)-1]
+		dirQ = dirQ[:len(dirQ)-1]
+		subdirs = snapshotDirEntries(root, relDir, &shards[0], buf, h, &sumBuf, subdirs[:0])
+		if len(subdirs) > 0 {
+			dirQ = append(dirQ, subdirs...)
+		}
+	}
+
+	if len(dirQ) > 0 {
+		var qMu sync.Mutex
+		cond := sync.NewCond(&qMu)
+		inFlight := 0
+		runWorker := func(wid int, wbuf []byte, wh hash.Hash, wsum *[sha256.Size]byte, wsubdirs []string) {
+			shard := &shards[wid]
 			for {
-				i := int(next.Add(1) - 1)
-				if i >= len(files) {
+				qMu.Lock()
+				for len(dirQ) == 0 && inFlight > 0 {
+					cond.Wait()
+				}
+				if len(dirQ) == 0 {
+					cond.Broadcast()
+					qMu.Unlock()
 					return
 				}
-				data, err := os.ReadFile(files[i].path)
-				if err != nil {
-					errs[i] = err
-					continue
-				}
-				sum := sha256.Sum256(data)
-				hashes[i] = hex.EncodeToString(sum[:])
-			}
-		}()
-	}
-	wg.Wait()
+				relDir := dirQ[len(dirQ)-1]
+				dirQ = dirQ[:len(dirQ)-1]
+				inFlight++
+				qMu.Unlock()
 
-	for i, f := range files {
-		if errs[i] != nil {
-			return DirSnapshot{}, errs[i]
+				wsubdirs = snapshotDirEntries(root, relDir, shard, wbuf, wh, wsum, wsubdirs[:0])
+
+				qMu.Lock()
+				if len(wsubdirs) > 0 {
+					dirQ = append(dirQ, wsubdirs...)
+				}
+				inFlight--
+				if len(dirQ) > 0 || inFlight == 0 {
+					cond.Broadcast()
+				}
+				qMu.Unlock()
+			}
 		}
-		entries[f.rel] = Entry{Mode: f.mode, SHA256: hashes[i]}
+
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func(wid int) {
+				defer wg.Done()
+				var s [sha256.Size]byte
+				runWorker(wid, make([]byte, snapshotReadBufSize), sha256.New(), &s, nil)
+			}(w)
+		}
+		runWorker(0, buf, h, &sumBuf, subdirs)
+		wg.Wait()
+	}
+
+	total := 0
+	var firstErr error
+	firstErrRel := ""
+	for i := range shards {
+		if shards[i].err != nil && (firstErr == nil || shards[i].errRel < firstErrRel) {
+			firstErr = shards[i].err
+			firstErrRel = shards[i].errRel
+		}
+		total += len(shards[i].items)
+	}
+	if firstErr != nil {
+		return DirSnapshot{}, firstErr
+	}
+
+	entries := make(map[string]Entry, total)
+	for i := range shards {
+		for _, it := range shards[i].items {
+			entries[it.rel] = it.entry
+		}
 	}
 	return DirSnapshot{Entries: entries}, nil
+}
+
+func entriesEqual(before, after map[string]Entry) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for k, b := range before {
+		if a, ok := after[k]; !ok || a != b {
+			return false
+		}
+	}
+	return true
 }
 
 // AssertRepoUnchanged asserts that root matches before with zero filesystem
@@ -194,6 +377,9 @@ func AssertRepoUnchanged(tb TB, root string, before DirSnapshot) {
 	after, err := snapshotDir(root)
 	if err != nil {
 		tb.Errorf("AssertRepoUnchanged(%q) snapshot failed: %v", root, err)
+		return
+	}
+	if entriesEqual(before.Entries, after.Entries) {
 		return
 	}
 

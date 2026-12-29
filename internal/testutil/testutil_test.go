@@ -511,6 +511,98 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 		}
 	})
 
+	t.Run("empty file and large streaming file equivalence", func(t *testing.T) {
+		emptyPath := filepath.Join(subDir, "empty.bin")
+		if err := os.WriteFile(emptyPath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		largePath := filepath.Join(subDir, "large.bin")
+		largeData := make([]byte, 70*1024+13)
+		for i := range largeData {
+			largeData[i] = byte(i*31 + 7)
+		}
+		if err := os.WriteFile(largePath, largeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Stat(largePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Remove(emptyPath)
+			_ = os.Remove(largePath)
+		}()
+
+		gotLarge := testutil.SnapshotDir(t, repo)
+		wantLarge := serialSnapshotRef(t, repo)
+		if !reflect.DeepEqual(gotLarge, wantLarge) {
+			t.Fatalf("SnapshotDir diverged from serial reference with empty/large files")
+		}
+
+		// Flip 1 byte past the 32KiB buffer with identical size and exact mtime.
+		mutLarge := append([]byte(nil), largeData...)
+		mutLarge[len(mutLarge)-5] ^= 0x01
+		if err := os.WriteFile(largePath, mutLarge, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(largePath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, gotLarge)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/large.bin"`) {
+			t.Fatalf("expected large same-size same-mtime mutation failure, got %v", rec.errors)
+		}
+
+		if err := os.WriteFile(largePath, largeData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(largePath, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, gotLarge)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery after restoring large file, got %v", recOK.errors)
+		}
+	})
+
+	t.Run("same-size same-mtime mutation and recovery", func(t *testing.T) {
+		target := filepath.Join(subDir, "f042.txt")
+		orig, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origInfo, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mut := append([]byte(nil), orig...)
+		mut[len(mut)-2] ^= 0x01
+		if err := os.WriteFile(target, mut, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		rec := &recordingTB{}
+		testutil.AssertRepoUnchanged(rec, repo, got)
+		if len(rec.errors) == 0 || !strings.Contains(rec.errors[0], `modified "files/f042.txt"`) {
+			t.Fatalf("expected same-size same-mtime mutation failure, got %v", rec.errors)
+		}
+		if err := os.WriteFile(target, orig, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(target, origInfo.ModTime(), origInfo.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		recOK := &recordingTB{}
+		testutil.AssertRepoUnchanged(recOK, repo, got)
+		if len(recOK.errors) != 0 {
+			t.Fatalf("expected clean recovery, got %v", recOK.errors)
+		}
+	})
+
 	t.Run("deterministic first error in sorted path order", func(t *testing.T) {
 		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 			t.Skip("chmod 0000 permission error test requires non-root POSIX user")
