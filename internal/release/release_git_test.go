@@ -6,12 +6,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/testutil"
 )
+
+var (
+	relSeedOnce sync.Once
+	relSeedDir  string
+	relSeedBare string
+	relSeedRepo string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if relSeedDir != "" {
+		_ = os.RemoveAll(relSeedDir)
+	}
+	os.Exit(code)
+}
 
 func runGitRel(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -46,28 +62,49 @@ func writeRelFile(t *testing.T, repo, rel, content string) {
 
 func initRelRepoWithBare(t *testing.T) (repoDir, bareDir string) {
 	t.Helper()
+	relSeedOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "mdf-rel-seed-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		relSeedDir = dir
+		bare := filepath.Join(dir, "origin.git")
+		repo := filepath.Join(dir, "repo")
+		if err := os.MkdirAll(bare, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runGitRel(t, bare, "init", "--bare", "-b", "v4")
+		runGitRel(t, bare, "config", "--local", "gc.auto", "0")
+		runGitRel(t, repo, "init", "-b", "v4")
+		runGitRel(t, repo, "config", "--local", "user.name", "MDF Test")
+		runGitRel(t, repo, "config", "--local", "user.email", "mdf@example.com")
+		runGitRel(t, repo, "config", "--local", "gc.auto", "0")
+		runGitRel(t, repo, "remote", "add", "origin", bare)
+
+		writeRelFile(t, repo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\n")
+		writeRelFile(t, repo, "app.go", "package main\nfunc v() int { return 1 }\n")
+		runGitRel(t, repo, "add", ".")
+		runGitRel(t, repo, "commit", "-m", "feat: initial app")
+		runGitRel(t, repo, "push", "-u", "origin", "v4")
+		relSeedBare = bare
+		relSeedRepo = repo
+	})
+	if relSeedBare == "" || relSeedRepo == "" {
+		t.Fatal("initRelRepoWithBare seed initialization failed")
+	}
 	base := t.TempDir()
 	bareDir = filepath.Join(base, "origin.git")
 	repoDir = filepath.Join(base, "repo")
-	if err := os.MkdirAll(bareDir, 0o755); err != nil {
-		t.Fatal(err)
+	if err := os.CopyFS(bareDir, os.DirFS(relSeedBare)); err != nil {
+		t.Fatalf("copy seed bare: %v", err)
 	}
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatal(err)
+	if err := os.CopyFS(repoDir, os.DirFS(relSeedRepo)); err != nil {
+		t.Fatalf("copy seed repo: %v", err)
 	}
-	runGitRel(t, bareDir, "init", "--bare", "-b", "v4")
-	runGitRel(t, bareDir, "config", "--local", "gc.auto", "0")
-	runGitRel(t, repoDir, "init", "-b", "v4")
-	runGitRel(t, repoDir, "config", "--local", "user.name", "MDF Test")
-	runGitRel(t, repoDir, "config", "--local", "user.email", "mdf@example.com")
-	runGitRel(t, repoDir, "config", "--local", "gc.auto", "0")
-	runGitRel(t, repoDir, "remote", "add", "origin", bareDir)
-
-	writeRelFile(t, repoDir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\n")
-	writeRelFile(t, repoDir, "app.go", "package main\nfunc v() int { return 1 }\n")
-	runGitRel(t, repoDir, "add", ".")
-	runGitRel(t, repoDir, "commit", "-m", "feat: initial app")
-	runGitRel(t, repoDir, "push", "-u", "origin", "v4")
+	runGitRel(t, repoDir, "remote", "set-url", "origin", bareDir)
 	return repoDir, bareDir
 }
 
