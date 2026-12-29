@@ -235,12 +235,8 @@ func InitTempGitRepo(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	runGit(t, dir, "init")
-	runGit(t, dir, "config", "user.name", "MDF Test")
-	runGit(t, dir, "config", "user.email", "mdf-test@example.invalid")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
-	runGit(t, dir, "config", "tag.gpgsign", "false")
-	runGit(t, dir, "config", "--local", "gc.auto", "0")
-	runGit(t, dir, "config", "--local", "maintenance.auto", "false")
+	appendGitConfig(t, filepath.Join(dir, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf-test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	readme := filepath.Join(dir, "README.md")
 	if err := os.WriteFile(readme, []byte("# temp repo\n"), 0o644); err != nil {
@@ -249,6 +245,21 @@ func InitTempGitRepo(t *testing.T) string {
 	runGit(t, dir, "add", "README.md")
 	runGit(t, dir, "commit", "-m", "init")
 	return dir
+}
+
+func appendGitConfig(t *testing.T, cfgPath, extra string) {
+	t.Helper()
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", cfgPath, err)
+	}
+	if _, err := f.WriteString(extra); err != nil {
+		_ = f.Close()
+		t.Fatalf("append %s: %v", cfgPath, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", cfgPath, err)
+	}
 }
 
 func runGit(t *testing.T, dir string, args ...string) {

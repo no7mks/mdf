@@ -20,12 +20,8 @@ func initWorktreeE2ERepo(t *testing.T, wsRoot, name string) string {
 		t.Fatal(err)
 	}
 	runGitE2E(t, repo, "init", "-b", "v4")
-	runGitE2E(t, repo, "config", "user.name", "MDF E2E")
-	runGitE2E(t, repo, "config", "user.email", "mdf-e2e@example.invalid")
-	runGitE2E(t, repo, "config", "commit.gpgsign", "false")
-	runGitE2E(t, repo, "config", "tag.gpgsign", "false")
-	runGitE2E(t, repo, "config", "--local", "gc.auto", "0")
-	runGitE2E(t, repo, "config", "--local", "maintenance.auto", "false")
+	appendGitConfigDel(t, filepath.Join(repo, ".git", "config"),
+		"\n[user]\n\tname = MDF E2E\n\temail = mdf-e2e@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	cfg := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  core:\n    path: pkg/core\n    test_cmd: \"go test ./pkg/core\"\n    lint_cmd: \"go vet ./pkg/core\"\n"
 	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(cfg), 0o644); err != nil {
@@ -76,10 +72,8 @@ func TestGitWorktreeCLIFlowsE2E(t *testing.T) {
 
 		// Recovery: init + commit -> design succeeds.
 		runGitE2E(t, nonGit, "init", "-b", "v4")
-		runGitE2E(t, nonGit, "config", "user.name", "MDF")
-		runGitE2E(t, nonGit, "config", "user.email", "mdf@example.invalid")
-		runGitE2E(t, nonGit, "config", "--local", "gc.auto", "0")
-		runGitE2E(t, nonGit, "config", "--local", "maintenance.auto", "false")
+		appendGitConfigDel(t, filepath.Join(nonGit, ".git", "config"),
+			"\n[user]\n\tname = MDF\n\temail = mdf@example.invalid\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 		assertLocalAutoMaintenanceDisabled(t, nonGit)
 		if err := os.WriteFile(filepath.Join(nonGit, "README.md"), []byte("hi\n"), 0o644); err != nil {
 			t.Fatal(err)

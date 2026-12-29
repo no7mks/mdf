@@ -1203,8 +1203,6 @@ modules:
 	runGitDel(t, wt, "push", "origin", "fix/88-yolo-race")
 	otherDir := filepath.Join(t.TempDir(), "other")
 	runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
-	runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
-	runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
 	runGitDel(t, otherDir, "merge", "--no-ff", "origin/fix/88-yolo-race", "-m", "Remote merge #88")
 	runGitDel(t, otherDir, "push", "origin", "v4")
 	mergeCommit := runGitDel(t, otherDir, "rev-parse", "HEAD")
@@ -1891,8 +1889,6 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 		otherDir := filepath.Join(t.TempDir(), "other")
 		runGitDel(t, wt, "push", "origin", "fix/88-dup-pkg")
 		runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
-		runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
-		runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
 		runGitDel(t, otherDir, "merge", "--no-ff", "origin/fix/88-dup-pkg", "-m", "Remote merge #88")
 		runGitDel(t, otherDir, "push", "origin", "v4")
 		mergeCommit := runGitDel(t, otherDir, "rev-parse", "HEAD")
@@ -2032,8 +2028,6 @@ func TestWorkItemCLI_BindingLossFailClosedCustomFixAndDupPkg_177(t *testing.T) {
 		// including when origin/v4 has unrelated new commits (zero fetch / zero .git writes!).
 		otherDir := filepath.Join(t.TempDir(), "other_adv")
 		runGitDel(t, filepath.Dir(otherDir), "clone", bareDir, otherDir)
-		runGitDel(t, otherDir, "config", "--local", "user.name", "Other")
-		runGitDel(t, otherDir, "config", "--local", "user.email", "other@example.com")
 		writeFileDel(t, otherDir, "unrelated.txt", "advance v4\n")
 		runGitDel(t, otherDir, "add", ".")
 		runGitDel(t, otherDir, "commit", "-m", "chore: unrelated advance on v4")
@@ -2610,6 +2604,7 @@ modules:
 		{"feishu_plus_gitlab_url", "https://gitlab.example.com/org/sub/repo.git", "Fixes https://gitlab.example.com/org/sub/repo/-/work_items/7", "Ref https://gitlab.example.com/org/sub/repo/-/work_items/7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			fRepo := testutil.InitTempGitRepo(t)
 			writeFileDel(t, fRepo, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nfeishu_space_uri: https://acme.feishu.cn/wiki/space\n")
 			runGitDel(t, fRepo, "add", ".mdf/config.yaml")

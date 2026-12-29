@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,7 +60,27 @@ func writeFileDel(t *testing.T, repo, rel, content string) {
 	}
 }
 
+func appendGitConfigDel(t *testing.T, cfgPath, extra string) {
+	t.Helper()
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", cfgPath, err)
+	}
+	if _, err := f.WriteString(extra); err != nil {
+		_ = f.Close()
+		t.Fatalf("append %s: %v", cfgPath, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", cfgPath, err)
+	}
+}
+
 func initDeliveryRepoWithBare(t *testing.T, cfgYAML string) (baseDir, repoDir, bareDir string) {
+	t.Helper()
+	return initDeliveryRepoWithBareBranch(t, cfgYAML, "v4")
+}
+
+func initDeliveryRepoWithBareBranch(t *testing.T, cfgYAML, branch string) (baseDir, repoDir, bareDir string) {
 	t.Helper()
 	baseDir = t.TempDir()
 	bareDir = filepath.Join(baseDir, "origin.git")
@@ -69,15 +91,12 @@ func initDeliveryRepoWithBare(t *testing.T, cfgYAML string) (baseDir, repoDir, b
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGitDel(t, bareDir, "init", "--bare", "-b", "v4")
-	runGitDel(t, bareDir, "config", "--local", "gc.auto", "0")
-	runGitDel(t, bareDir, "config", "--local", "maintenance.auto", "false")
+	runGitDel(t, bareDir, "init", "--bare", "-b", branch)
+	appendGitConfigDel(t, filepath.Join(bareDir, "config"), "\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
-	runGitDel(t, repoDir, "init", "-b", "v4")
-	runGitDel(t, repoDir, "config", "--local", "user.name", "MDF Test")
-	runGitDel(t, repoDir, "config", "--local", "user.email", "mdf@example.com")
-	runGitDel(t, repoDir, "config", "--local", "gc.auto", "0")
-	runGitDel(t, repoDir, "config", "--local", "maintenance.auto", "false")
+	runGitDel(t, repoDir, "init", "-b", branch)
+	appendGitConfigDel(t, filepath.Join(repoDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf@example.com\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	writeFileDel(t, repoDir, ".mdf/config.yaml", cfgYAML)
 	writeFileDel(t, repoDir, ".gitignore", "dist/\n.env*\n*.key\n")
@@ -780,8 +799,6 @@ func TestDeliveryNegativeMatrixN1ToN17(t *testing.T) {
 			testutil.AssertRepoUnchanged(t, dir, before)
 		}
 		runGitDel(t, dir, "init", "-b", "v4")
-		runGitDel(t, dir, "config", "--local", "user.name", "MDF")
-		runGitDel(t, dir, "config", "--local", "user.email", "mdf@example.com")
 		writeFileDel(t, dir, "README.md", "ok\n")
 		runGitDel(t, dir, "add", ".")
 		runGitDel(t, dir, "commit", "-m", "init")
@@ -2673,7 +2690,46 @@ func TestDeliveryUncommittedZeroCommitBranchNoFalseMerged(t *testing.T) {
 	}
 }
 
+type closeOutGitSpy struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (s *closeOutGitSpy) record(args []string) {
+	s.mu.Lock()
+	s.calls = append(s.calls, strings.Join(args, " "))
+	s.mu.Unlock()
+}
+
+type spyGitRunnerDel struct {
+	base gitprobe.GitRunner
+	spy  *closeOutGitSpy
+}
+
+func (r spyGitRunnerDel) Run(dir string, stdin []byte, args ...string) (gitprobe.GitResult, error) {
+	r.spy.record(args)
+	return r.base.Run(dir, stdin, args...)
+}
+
+func (r spyGitRunnerDel) RunStream(dir string, args []string, parse func(r io.Reader) error) (int, []byte, error) {
+	r.spy.record(args)
+	return r.base.RunStream(dir, args, parse)
+}
+
+type spyExecRunnerDel struct {
+	base forge.ExecRunner
+	spy  *closeOutGitSpy
+}
+
+func (r spyExecRunnerDel) Run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
+	if name == "git" {
+		r.spy.record(args)
+	}
+	return r.base.Run(ctx, dir, env, stdin, name, args...)
+}
+
 func TestDeliveryCloseOutTargetSync(t *testing.T) {
+	t.Parallel()
 	cfgPR := "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n"
 
 	seedPRWithMergedRemote := func(t *testing.T, branch string) (baseDir, repo, bare, h1, remoteTip string) {
@@ -2682,7 +2738,8 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
 		runGitDel(t, repo, "add", ".")
 		runGitDel(t, repo, "commit", "-m", "chore: seed")
-		runGitDel(t, repo, "remote", "add", "origin", bare)
+		appendGitConfigDel(t, filepath.Join(repo, ".git", "config"),
+			fmt.Sprintf("\n[remote \"origin\"]\n\turl = %s\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", bare))
 		runGitDel(t, repo, "push", "-u", "origin", "v4")
 
 		st, err := worktree.Start(worktree.StartOptions{WorkDir: repo, Branch: branch})
@@ -2697,9 +2754,6 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 
 		clone2 := filepath.Join(baseDir, "clone2")
 		runGitDel(t, baseDir, "clone", bare, clone2)
-		runGitDel(t, clone2, "config", "user.name", "MDF Clone")
-		runGitDel(t, clone2, "config", "user.email", "clone@example.com")
-		runGitDel(t, clone2, "checkout", "v4")
 		runGitDel(t, clone2, "merge", "--no-ff", "-m", "merge "+branch, "origin/"+branch)
 		runGitDel(t, clone2, "push", "origin", "v4")
 		remoteTip = runGitDel(t, clone2, "rev-parse", "v4")
@@ -2724,15 +2778,20 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 		} `json:"data"`
 	}
 
-	runCloseOutJSON := func(t *testing.T, workDir, branch, h1 string, args ...string) coEnvelope {
+	runCloseOutJSONWithSpy := func(t *testing.T, workDir, branch, h1 string, spy *closeOutGitSpy, args ...string) coEnvelope {
 		t.Helper()
 		cli := &fakePRClientDelivery{
 			resolveFn: func(b string, _ int) (forge.PullRequest, error) {
 				return forge.PullRequest{Number: 1, State: "merged", Merged: true, SameRepo: true, HeadRef: b, BaseRef: "v4", HeadSHA: h1}, nil
 			},
 		}
+		deps := prWatchDeps{Client: cli}
+		if spy != nil {
+			deps.Git = spyGitRunnerDel{base: gitprobe.ExecGitRunner{}, spy: spy}
+			deps.Runner = spyExecRunnerDel{base: forge.OSExecRunner{}, spy: spy}
+		}
 		reg := NewRegistry()
-		reg.Register(newCloseOutCommand(prWatchDeps{Client: cli}))
+		reg.Register(newCloseOutCommand(deps))
 		var outBuf, errBuf bytes.Buffer
 		fullArgs := append([]string{"close-out", "--branch", branch, "--keep-remote-branch"}, args...)
 		rc := executeWithRegistryAt(reg, workDir, fullArgs, &outBuf, &errBuf)
@@ -2745,8 +2804,13 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 		}
 		return env
 	}
+	runCloseOutJSON := func(t *testing.T, workDir, branch, h1 string, args ...string) coEnvelope {
+		t.Helper()
+		return runCloseOutJSONWithSpy(t, workDir, branch, h1, nil, args...)
+	}
 
 	t.Run("C1 behind checked-out preserves main dirty files and C6 sync command recovers", func(t *testing.T) {
+		t.Parallel()
 		_, repo, _, h1, remoteTip := seedPRWithMergedRemote(t, "feat/co-lag")
 		// Put modified tracked, untracked draft, and ignored .env in main worktree.
 		writeFileDel(t, repo, "README.md", "# dirty main edit\n")
@@ -2754,13 +2818,10 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 		writeFileDel(t, repo, ".env", "SECRET=keep\n")
 		origMainHead := runGitDel(t, repo, "rev-parse", "HEAD")
 
-		counter := testutil.NewGitCallCounter(t)
-		var env coEnvelope
-		counter.WithPATH(t, func() {
-			env = runCloseOutJSON(t, repo, "feat/co-lag", h1)
-		})
+		spy := &closeOutGitSpy{}
+		env := runCloseOutJSONWithSpy(t, repo, "feat/co-lag", h1, spy)
 		fetchCount := 0
-		for _, c := range counter.ReadAndReset() {
+		for _, c := range spy.calls {
 			fields := strings.Fields(c)
 			for _, f := range fields {
 				if f == "fetch" {
@@ -2802,6 +2863,7 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 	})
 
 	t.Run("R3 sync_command refuses to overwrite ignored private file colliding with new tracked file", func(t *testing.T) {
+		t.Parallel()
 		baseDir, repo, bare, h1, remoteTip := seedPRWithMergedRemote(t, "feat/co-ign")
 		// Add a tracked .env.local template on remote v4 while main worktree already has an ignored private .env.local.
 		clone2 := filepath.Join(baseDir, "clone2")
@@ -2837,6 +2899,7 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 	})
 
 	t.Run("C2 diverged distinguishes from behind with empty sync_command", func(t *testing.T) {
+		t.Parallel()
 		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-div")
 		writeFileDel(t, repo, "local.txt", "local commit\n")
 		runGitDel(t, repo, "add", "local.txt")
@@ -2863,6 +2926,7 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 	})
 
 	t.Run("C3 ahead distinguishes cleanly without sync_command", func(t *testing.T) {
+		t.Parallel()
 		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-ahead")
 
 		// Sync main v4 to remote, then add 1 unpushed local commit on v4 so local is strictly ahead.
@@ -2882,6 +2946,7 @@ func TestDeliveryCloseOutTargetSync(t *testing.T) {
 	})
 
 	t.Run("C4 up-to-date emits no target_sync and C5 unchecked-out/dry-run/local", func(t *testing.T) {
+		t.Parallel()
 		_, repo, _, h1, _ := seedPRWithMergedRemote(t, "feat/co-dry")
 
 		// Pre-fetch tracking ref so --dry-run (SkipFetch: true) can confirm merged without writing.

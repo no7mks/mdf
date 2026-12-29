@@ -129,11 +129,17 @@ func buildVariantCLIBin(variantTag string) (string, error) {
 	if err := runGit("init"); err != nil {
 		return "", err
 	}
-	_ = runGit("config", "user.name", "MDF Builder")
-	_ = runGit("config", "user.email", "builder@example.invalid")
-	_ = runGit("config", "commit.gpgsign", "false")
-	_ = runGit("config", "--local", "gc.auto", "0")
-	_ = runGit("config", "--local", "maintenance.auto", "false")
+	cfgPath := filepath.Join(tmpSrc, ".git", "config")
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return "", err
+	}
+	_, wErr := f.WriteString("\n[user]\n\tname = MDF Builder\n\temail = builder@example.invalid\n[commit]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
+	if cErr := f.Close(); wErr != nil {
+		return "", wErr
+	} else if cErr != nil {
+		return "", cErr
+	}
 	if err := runGit("add", "."); err != nil {
 		return "", err
 	}
@@ -710,9 +716,8 @@ func buildRealTempV4SourceRepo(t *testing.T, marker string) (repoDir, sha1 strin
 		t.Fatal(err)
 	}
 	runGitInDir(t, repoDir, "init", "-b", "v4")
-	runGitInDir(t, repoDir, "config", "user.name", "MDF Tester")
-	runGitInDir(t, repoDir, "config", "user.email", "tester@example.invalid")
-	runGitInDir(t, repoDir, "config", "commit.gpgsign", "false")
+	appendGitConfigDel(t, filepath.Join(repoDir, ".git", "config"),
+		"\n[user]\n\tname = MDF Tester\n\temail = tester@example.invalid\n[commit]\n\tgpgsign = false\n")
 	runGitInDir(t, repoDir, "add", ".")
 	runGitInDir(t, repoDir, "commit", "-m", "feat: "+marker)
 	return repoDir, runGitInDir(t, repoDir, "rev-parse", "--verify", "HEAD^{commit}")

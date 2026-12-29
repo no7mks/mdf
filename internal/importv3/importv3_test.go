@@ -321,6 +321,21 @@ func startMockReleaseServer(t *testing.T, hostBinPath string) (baseURL, checksum
 	return srv.URL, dist.SHA256Bytes([]byte(csText))
 }
 
+func appendGitConfigImp(t *testing.T, cfgPath, extra string) {
+	t.Helper()
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", cfgPath, err)
+	}
+	if _, err := f.WriteString(extra); err != nil {
+		_ = f.Close()
+		t.Fatalf("append %s: %v", cfgPath, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", cfgPath, err)
+	}
+}
+
 func runGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -366,9 +381,8 @@ func buildGitflowClonedV3Repo(t *testing.T) (workRepo string, bareRemote string,
 		t.Fatal(err)
 	}
 	runGit(t, seed, "init", "-b", "master")
-	runGit(t, seed, "config", "user.name", "Test")
-	runGit(t, seed, "config", "user.email", "test@example.invalid")
-	runGit(t, seed, "config", "commit.gpgsign", "false")
+	appendGitConfigImp(t, filepath.Join(seed, ".git", "config"),
+		"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n")
 
 	// Core sources & contracts.
 	writeFile(t, seed, "pkg/core/a/a.go", "package a\nfunc A() int { return 1 }\n")
@@ -505,9 +519,8 @@ baselines:
 	runGit(t, seed, "checkout", "master")
 	runGit(t, tmp, "clone", "--mirror", "--no-hardlinks", seed, bareRemote)
 	runGit(t, tmp, "clone", "--no-hardlinks", bareRemote, workRepo)
-	runGit(t, workRepo, "config", "user.name", "Test")
-	runGit(t, workRepo, "config", "user.email", "test@example.invalid")
-	runGit(t, workRepo, "config", "commit.gpgsign", "false")
+	appendGitConfigImp(t, filepath.Join(workRepo, ".git", "config"),
+		"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n")
 	return workRepo, bareRemote, v1TagOID
 }
 
@@ -1050,9 +1063,8 @@ func TestGitN2NonGitAndN3ConfigErrorsWithRecovery(t *testing.T) {
 	testutil.AssertRepoUnchanged(t, dir, snap)
 
 	runGit(t, dir, "init", "-b", "main")
-	runGit(t, dir, "config", "user.name", "T")
-	runGit(t, dir, "config", "user.email", "t@example.invalid")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
+	appendGitConfigImp(t, filepath.Join(dir, ".git", "config"),
+		"\n[user]\n\tname = T\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n")
 	writeFile(t, dir, "src/x.go", "package src\n")
 	runGit(t, dir, "add", ".")
 	runGit(t, dir, "commit", "-m", "init")

@@ -38,6 +38,34 @@ func runGitWT(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(stdout.String())
 }
 
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "mdf-worktree-test-cfg-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir temp cfg: %v\n", err)
+		os.Exit(1)
+	}
+	_ = os.Setenv("MDF_CONFIG_HOME", dir)
+	_ = os.Setenv("XDG_CONFIG_HOME", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func appendGitConfigWT(t *testing.T, cfgPath, extra string) {
+	t.Helper()
+	f, err := os.OpenFile(cfgPath, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", cfgPath, err)
+	}
+	if _, err := f.WriteString(extra); err != nil {
+		_ = f.Close()
+		t.Fatalf("append %s: %v", cfgPath, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", cfgPath, err)
+	}
+}
+
 func isolateUserCfgWT(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -53,12 +81,8 @@ func initV4Repo(t *testing.T, wsRoot, name string) string {
 		t.Fatal(err)
 	}
 	runGitWT(t, repo, "init", "-b", "v4")
-	runGitWT(t, repo, "config", "user.name", "MDF Test")
-	runGitWT(t, repo, "config", "user.email", "mdf-test@example.invalid")
-	runGitWT(t, repo, "config", "commit.gpgsign", "false")
-	runGitWT(t, repo, "config", "tag.gpgsign", "false")
-	runGitWT(t, repo, "config", "--local", "gc.auto", "0")
-	runGitWT(t, repo, "config", "--local", "maintenance.auto", "false")
+	appendGitConfigWT(t, filepath.Join(repo, ".git", "config"),
+		"\n[user]\n\tname = MDF Test\n\temail = mdf-test@example.invalid\n[commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n")
 
 	cfg := "trunk: v4\nmerge_mode: pr\ndisposable_ignored:\n  - build\n  - dist/*.tmp\nsource_roots:\n  - pkg\nmodules:\n  core:\n    path: pkg/core\n    test_cmd: \"go test ./pkg/core\"\n    lint_cmd: \"go vet ./pkg/core\"\n    parallel: true\n"
 	if err := os.WriteFile(filepath.Join(repo, ".mdf", "config.yaml"), []byte(cfg), 0o644); err != nil {
@@ -219,7 +243,7 @@ func TestGitStartAndLinkedCommonDirTopology(t *testing.T) {
 }
 
 func TestGitToDeployIdempotentNoDrift(t *testing.T) {
-	isolateUserCfgWT(t)
+	t.Parallel()
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "app")
 	initialTrunkOID := runGitWT(t, repo, "rev-parse", "v4")
@@ -332,7 +356,7 @@ func TestGitToDeployIdempotentNoDrift(t *testing.T) {
 }
 
 func TestGitToNormalBranchAndPairedNegatives(t *testing.T) {
-	isolateUserCfgWT(t)
+	t.Parallel()
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "svc")
 
@@ -379,7 +403,7 @@ func TestGitToNormalBranchAndPairedNegatives(t *testing.T) {
 }
 
 func TestGitCleanWorktreePairedNegatives(t *testing.T) {
-	isolateUserCfgWT(t)
+	t.Parallel()
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "proj")
 
@@ -1019,7 +1043,7 @@ func TestGitPrepareHintsInPackage(t *testing.T) {
 }
 
 func TestGitStartToCleanSquashAdditionalEdges(t *testing.T) {
-	isolateUserCfgWT(t)
+	t.Parallel()
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "edges")
 
@@ -1263,8 +1287,8 @@ func TestGitStartToCleanSquashAdditionalEdges(t *testing.T) {
 }
 
 func TestGitReleaseExtendedMatrix(t *testing.T) {
+	t.Parallel()
 	testutil.RequireReleaseTier(t)
-	isolateUserCfgWT(t)
 
 	// 1) Spaces & Unicode path + symlinked bare repo + concurrent To/ResolveTopology reads.
 	wsRoot := t.TempDir()
@@ -1359,7 +1383,7 @@ func TestInitV4RepoDisablesLocalAutoMaintenanceAndDetectsLock(t *testing.T) {
 }
 
 func TestGitStartFromTargetResolution(t *testing.T) {
-	isolateUserCfgWT(t)
+	t.Parallel()
 	wsRoot := t.TempDir()
 	repo := initV4Repo(t, wsRoot, "fromrepo")
 	seedOID := runGitWT(t, repo, "rev-parse", "HEAD")

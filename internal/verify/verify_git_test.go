@@ -27,6 +27,18 @@ func runGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "mdf-verify-test-cfg-*")
+	if err != nil {
+		os.Exit(1)
+	}
+	_ = os.Setenv("MDF_CONFIG_HOME", dir)
+	_ = os.Setenv("XDG_CONFIG_HOME", dir)
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func isolateUserCfg(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -57,7 +69,6 @@ func probeAndOpts(t *testing.T, repoDir string) (gitprobe.RepoInfo, config.Effec
 
 func initTwoModRepo(t *testing.T, cfgYAML string) string {
 	t.Helper()
-	isolateUserCfg(t)
 	dir := testutil.InitTempGitRepo(t)
 	runGit(t, dir, "branch", "-M", "v4")
 	writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
@@ -71,6 +82,7 @@ func initTwoModRepo(t *testing.T, cfgYAML string) string {
 }
 
 func TestGitVerifyRootMakefileConservativeExpand(t *testing.T) {
+	t.Parallel()
 	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
 	dir := initTwoModRepo(t, cfgYAML)
 	writeFileRel(t, dir, "Makefile", "all:\n\techo hi\n")
@@ -146,6 +158,7 @@ func TestGitVerifyRootMakefileConservativeExpand(t *testing.T) {
 }
 
 func TestGitVerifyDocsAndThinEntryZeroDispatch(t *testing.T) {
+	t.Parallel()
 	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"false\"\n"
 	dir := initTwoModRepo(t, cfgYAML)
 	writeFileRel(t, dir, "docs/guide.md", "# guide\n")
@@ -168,6 +181,7 @@ func TestGitVerifyDocsAndThinEntryZeroDispatch(t *testing.T) {
 }
 
 func TestGitVerifyExtraInputsLocalRecompute(t *testing.T) {
+	t.Parallel()
 	cfgYAML := `trunk: v4
 modules:
   a:
@@ -252,6 +266,7 @@ modules:
 }
 
 func TestGitVerifyIsolatedEditsKeepHotCacheAcrossRootAndNested(t *testing.T) {
+	t.Parallel()
 	isolatedPaths := []string{
 		"docs/spec.md",
 		"changes/unreleased/n.md",
@@ -303,6 +318,7 @@ func TestGitVerifyIsolatedEditsKeepHotCacheAcrossRootAndNested(t *testing.T) {
 }
 
 func TestGitVerifyInFlightMutationSkipsCache(t *testing.T) {
+	t.Parallel()
 	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n"
 	dir := initTwoModRepo(t, cfgYAML)
 	writeFileRel(t, dir, "pkg/a/a.go", "package a\n// v2\n")
@@ -343,6 +359,7 @@ func TestGitVerifyInFlightMutationSkipsCache(t *testing.T) {
 }
 
 func TestGitVerifyHeadCandidateRealGit(t *testing.T) {
+	t.Parallel()
 	cfgYAML := "trunk: v4\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n    test_cmd: \"true\"\n"
 	dir := initTwoModRepo(t, cfgYAML)
 	writeFileRel(t, dir, "pkg/a/a.go", "package a\n// committed\n")
@@ -425,6 +442,7 @@ func TestGitVerifySynthGitCallBudgetAndReleaseBench(t *testing.T) {
 }
 
 func TestGitVerifyMixedNoCommandPairedRecovery(t *testing.T) {
+	t.Parallel()
 	cfgMix := "trunk: v4\nmerge_mode: local\nsource_roots:\n  - pkg\nmodules:\n  a:\n    path: pkg/a\n    test_cmd: \"true\"\n  b:\n    path: pkg/b\n"
 	cfgFixed := cfgMix + "    test_cmd: \"true\"\n"
 	dir := initTwoModRepo(t, cfgMix)
@@ -480,6 +498,7 @@ func TestGitVerifyMixedNoCommandPairedRecovery(t *testing.T) {
 }
 
 func TestGitVerifyCoverageInvalidReportOverwritesGreenCacheAndRecovers(t *testing.T) {
+	t.Parallel()
 	cfgYAML := "trunk: v4\nmerge_mode: local\nmodules:\n  a:\n    path: pkg/a\n    coverage_cmd: \"echo cov\"\n    coverage_min: 80\n"
 	dir := initTwoModRepo(t, cfgYAML)
 	writeFileRel(t, dir, "pkg/a/a.go", "package a\nvar A = 1\n")
@@ -564,8 +583,8 @@ func TestGitVerifyCoverageInvalidReportOverwritesGreenCacheAndRecovers(t *testin
 }
 
 func TestGitVerifyReleaseTierStress(t *testing.T) {
+	t.Parallel()
 	testutil.RequireReleaseTier(t)
-	isolateUserCfg(t)
 	dir := t.TempDir()
 	testutil.BuildSynthRepo(t, dir, 100, 100)
 	writeFileRel(t, dir, ".mdf/config.yaml", "trunk: v4\nmerge_mode: pr\nsource_roots:\n  - pkg\nmodules:\n  m000:\n    path: pkg/m000\n    test_cmd: \"true\"\n")
