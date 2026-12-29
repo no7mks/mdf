@@ -778,15 +778,25 @@ func TestPRPreflight_GuardSupportBackflowMetaBranches(t *testing.T) {
 }
 
 type delayedPRW3ExecRunner struct {
-	base    forge.OSExecRunner
-	delay   time.Duration
-	done    atomic.Bool
-	revSeen atomic.Int32
+	base       forge.OSExecRunner
+	delay      time.Duration
+	updateRef  string
+	updateTo   string
+	updateOnce atomic.Bool
+	done       atomic.Bool
+	revSeen    atomic.Int32
 }
 
 func (d *delayedPRW3ExecRunner) Run(ctx context.Context, dir string, env []string, stdin []byte, name string, args ...string) (forge.ExecResult, error) {
 	if name == "git" && strings.Contains(strings.Join(args, " "), "rev-parse") {
 		d.revSeen.Add(1)
+		if d.updateRef != "" && d.updateOnce.CompareAndSwap(false, true) {
+			c := exec.Command("git", "update-ref", d.updateRef, d.updateTo)
+			c.Dir = dir
+			if out, err := c.CombinedOutput(); err != nil {
+				panic(string(out) + err.Error())
+			}
+		}
 		if d.delay > 0 {
 			time.Sleep(d.delay)
 		}
@@ -812,7 +822,7 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	dir, isoCfg := prPreflightInitCompactRepo(t, "")
 	// Modify docs/system/a.md (valid link) and close verify/cr/fa gates, then break the
 	// changes/unreleased fragment (isolated from verify/cr/fa digests) in a follow-up commit
-	// so speculative route.Evaluate(ModeGateH) actually runs cat-file --batch (for
+	// so un-gated route.Evaluate(ModeGateH) actually runs cat-file --batch (for
 	// B:docs/system/a.md) AND fails with ERR_CHECK_FAILED if not short-circuited.
 	prPreflightWriteFile(t, dir, "docs/system/a.md", "# a\n\nUpdated.\n\n[a.go](../../pkg/a/a.go)\n")
 	prPreflightRunGit(t, dir, "add", "docs/system/a.md")
@@ -822,32 +832,46 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	prPreflightRunGit(t, dir, "add", "changes/unreleased/feat-g2-preflight.md")
 	prPreflightRunGit(t, dir, "commit", "-m", "chore: break fragment")
 	headOID := prPreflightRunGit(t, dir, "rev-parse", "HEAD")
+	v4OID := prPreflightRunGit(t, dir, "rev-parse", "v4")
 
-	// 1) Path A already_merged (origin/v4 == HEAD): status=merged, 0 cat-file calls, #103 zero writes.
+	assertMergedNoCatFile := func(label string, track *delayedTrackingGitRunner, out string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s failed: %v", label, err)
+		}
+		var env struct {
+			OK   bool            `json:"ok"`
+			Data prCommandOutput `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil || !env.OK || env.Data.Status != "merged" || !env.Data.Route.RemoteMerged {
+			t.Fatalf("%s: expected status=merged remote_merged=true, got: %s", label, out)
+		}
+		for _, c := range track.snapshotCalls() {
+			if strings.Contains(c, "cat-file") {
+				t.Fatalf("%s must not run speculative cat-file: %v", label, track.snapshotCalls())
+			}
+		}
+	}
+
+	// 1) Path A fixed already_merged (origin/v4 == HEAD): status=merged, 0 cat-file calls, #103 zero writes.
 	prPreflightRunGit(t, dir, "update-ref", "refs/remotes/origin/v4", headOID)
 	trackA := &delayedTrackingGitRunner{}
 	var outA, errA bytes.Buffer
 	snapA := testutil.SnapshotDir(t, dir)
 	cmdA := newPRCommand(prWatchDeps{Git: trackA, Runner: forge.OSExecRunner{}})
-	if err := cmdA.Run(&Context{Stdout: &outA, Stderr: &errA, WorkDir: dir}, []string{"--dry-run"}); err != nil {
-		t.Fatalf("already_merged Path A failed: %v", err)
-	}
+	err := cmdA.Run(&Context{Stdout: &outA, Stderr: &errA, WorkDir: dir}, []string{"--dry-run"})
 	testutil.AssertRepoUnchanged(t, dir, snapA)
-	var envA struct {
-		OK   bool            `json:"ok"`
-		Data prCommandOutput `json:"data"`
-	}
-	if err := json.Unmarshal(outA.Bytes(), &envA); err != nil || !envA.OK || envA.Data.Status != "merged" {
-		t.Fatalf("expected status=merged on Path A, got: %s", outA.String())
-	}
-	for _, c := range trackA.snapshotCalls() {
-		if strings.Contains(c, "cat-file") {
-			t.Fatalf("already_merged Path A must not run speculative cat-file: %v", trackA.snapshotCalls())
-		}
-	}
+	assertMergedNoCatFile("Path A fixed", trackA, outA.String(), err)
 
-	// 2) Path B squash already_merged (origin/v4 == squashOID != HEAD, client != nil):
-	// guard keeps execution serial -> status=merged, 0 cat-file calls, #103 zero writes.
+	// 2) Path A updated during CheckLanding rev-parse (origin/v4 advances v4 -> HEAD): still 0 cat-file calls.
+	prPreflightRunGit(t, dir, "update-ref", "refs/remotes/origin/v4", v4OID)
+	trackAU := &delayedTrackingGitRunner{}
+	var outAU, errAU bytes.Buffer
+	execAU := &delayedPRW3ExecRunner{updateRef: "refs/remotes/origin/v4", updateTo: headOID}
+	err = newPRCommand(prWatchDeps{Git: trackAU, Runner: execAU}).Run(&Context{Stdout: &outAU, Stderr: &errAU, WorkDir: dir}, []string{"--dry-run"})
+	assertMergedNoCatFile("Path A ref updated", trackAU, outAU.String(), err)
+
+	// 3) Path B squash already_merged (both fixed and created during rev-parse): 0 cat-file calls.
 	prPreflightRunGit(t, dir, "checkout", "v4")
 	prPreflightRunGit(t, dir, "checkout", "-b", "tmp-squash")
 	prPreflightWriteFile(t, dir, "pkg/a/squash.go", "package a\nfunc Squash() int { return 9 }\n")
@@ -856,11 +880,6 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	squashOID := prPreflightRunGit(t, dir, "rev-parse", "HEAD")
 	prPreflightRunGit(t, dir, "checkout", "feat/g2-preflight")
 	prPreflightRunGit(t, dir, "branch", "-D", "tmp-squash")
-	prPreflightRunGit(t, dir, "update-ref", "refs/remotes/origin/v4", squashOID)
-
-	trackB := &delayedTrackingGitRunner{}
-	var outB, errB bytes.Buffer
-	snapB := testutil.SnapshotDir(t, dir)
 	cliB := &fakeMergedPRW3Client{pull: forge.PullRequest{
 		Number:         7,
 		State:          "closed",
@@ -871,36 +890,34 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 		HeadSHA:        headOID,
 		MergeCommitSHA: squashOID,
 	}}
-	cmdB := newPRCommand(prWatchDeps{Git: trackB, Runner: forge.OSExecRunner{}, Client: cliB})
-	if err := cmdB.Run(&Context{Stdout: &outB, Stderr: &errB, WorkDir: dir}, []string{"--dry-run"}); err != nil {
-		t.Fatalf("already_merged Path B failed: %v", err)
-	}
+	prPreflightRunGit(t, dir, "update-ref", "refs/remotes/origin/v4", squashOID)
+	trackB := &delayedTrackingGitRunner{}
+	var outB, errB bytes.Buffer
+	snapB := testutil.SnapshotDir(t, dir)
+	err = newPRCommand(prWatchDeps{Git: trackB, Runner: forge.OSExecRunner{}, Client: cliB}).Run(&Context{Stdout: &outB, Stderr: &errB, WorkDir: dir}, []string{"--dry-run"})
 	testutil.AssertRepoUnchanged(t, dir, snapB)
-	var envB struct {
-		OK   bool            `json:"ok"`
-		Data prCommandOutput `json:"data"`
-	}
-	if err := json.Unmarshal(outB.Bytes(), &envB); err != nil || !envB.OK || envB.Data.Status != "merged" {
-		t.Fatalf("expected status=merged on Path B, got: %s", outB.String())
-	}
-	for _, c := range trackB.snapshotCalls() {
-		if strings.Contains(c, "cat-file") {
-			t.Fatalf("already_merged Path B must not run speculative cat-file: %v", trackB.snapshotCalls())
-		}
-	}
+	assertMergedNoCatFile("Path B fixed", trackB, outB.String(), err)
 
-	// 3) Formal mode (hasClient=false) with diverged loose origin/v4 allows overlap; removing origin/v4
-	// with closed verify/cr/fa gates & broken doc fails with ErrCheckFailed (empty stdout, zero writes),
-	// actually invokes cat-file (proving steps 1 & 2 are non-vacuous), and recovers once fixed.
-	repoInfoA, err := gitprobe.DiscoverRepo(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	v4OID := prPreflightRunGit(t, dir, "rev-parse", "v4")
-	if !canOverlapPRLandingAndGateH(repoInfoA, "v4", gitprobe.ProbeResult{BaseState: gitprobe.BaseResolved, BaseOID: v4OID, HeadOID: headOID}, false) {
-		t.Fatal("expected true when loose origin/v4 exists, hasClient=false, and BaseOID!=HeadOID")
-	}
 	prPreflightRunGit(t, dir, "update-ref", "-d", "refs/remotes/origin/v4")
+	trackBC := &delayedTrackingGitRunner{}
+	var outBC, errBC bytes.Buffer
+	execBC := &delayedPRW3ExecRunner{updateRef: "refs/remotes/origin/v4", updateTo: squashOID}
+	err = newPRCommand(prWatchDeps{Git: trackBC, Runner: execBC, Client: cliB}).Run(&Context{Stdout: &outBC, Stderr: &errBC, WorkDir: dir}, []string{"--dry-run"})
+	assertMergedNoCatFile("Path B ref created", trackBC, outBC.String(), err)
+
+	// 4) Static DWIM branch refs/heads/refs/remotes/origin/v4 (no tracking ref): still 0 cat-file calls, #103 zero writes.
+	prPreflightRunGit(t, dir, "update-ref", "-d", "refs/remotes/origin/v4")
+	prPreflightRunGit(t, dir, "branch", "refs/remotes/origin/v4", headOID)
+	trackD := &delayedTrackingGitRunner{}
+	var outD, errD bytes.Buffer
+	snapD := testutil.SnapshotDir(t, dir)
+	err = newPRCommand(prWatchDeps{Git: trackD, Runner: forge.OSExecRunner{}}).Run(&Context{Stdout: &outD, Stderr: &errD, WorkDir: dir}, []string{"--dry-run"})
+	testutil.AssertRepoUnchanged(t, dir, snapD)
+	assertMergedNoCatFile("Path A DWIM branch", trackD, outD.String(), err)
+	prPreflightRunGit(t, dir, "branch", "-D", "refs/remotes/origin/v4")
+
+	// 5) Unmerged dry-run with closed verify/cr/fa gates & broken fragment fails with ErrCheckFailed
+	// (empty stdout, zero writes), actually invokes cat-file (non-vacuous), and recovers once fixed.
 	trackNeg := &delayedTrackingGitRunner{}
 	cmdNeg := newPRCommand(prWatchDeps{Git: trackNeg, Runner: forge.OSExecRunner{}})
 	var outNeg, errNeg bytes.Buffer
@@ -932,11 +949,12 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	assertPRDryRunJSON(t, outRec.String(), "feat/g2-preflight", "v4")
 }
 
-func TestPRW3_OverlapReclamationErrorPriorityAndGuardEdges(t *testing.T) {
+func TestPRW3_OverlapReclamationErrorPriorityAnd103Recovery(t *testing.T) {
 	t.Parallel()
-	dir, _ := prPreflightInitCompactRepo(t, "")
+	bin := getSharedVerifyBin(t)
+	dir, isoCfg := prPreflightInitCompactRepo(t, "")
 	// No origin/v4 -> overlap active; gates unclosed -> ModeGateH fails fast with ErrDeliveryBlocked
-	// while CheckLanding is delayed 30ms -> goroutine must finish before Run returns.
+	// while CheckLanding is delayed 30ms -> goroutine must finish before Run returns, then recover in same repo.
 	delExec := &delayedPRW3ExecRunner{delay: 30 * time.Millisecond}
 	var out, errB bytes.Buffer
 	snap := testutil.SnapshotDir(t, dir)
@@ -951,27 +969,11 @@ func TestPRW3_OverlapReclamationErrorPriorityAndGuardEdges(t *testing.T) {
 		t.Fatalf("expected empty stdout on ErrDeliveryBlocked, got %q", out.String())
 	}
 
-	// Packed-refs & reftable guard edges.
-	repoInfo, err := gitprobe.DiscoverRepo(dir)
-	if err != nil {
-		t.Fatal(err)
+	// #103 paired legal recovery in the exact same repository.
+	prPreflightCloseGates(t, bin, dir, isoCfg)
+	var outRec, errRec bytes.Buffer
+	if err := cmd.Run(&Context{Stdout: &outRec, Stderr: &errRec, WorkDir: dir}, []string{"--dry-run"}); err != nil {
+		t.Fatalf("paired recovery dry-run failed: %v", err)
 	}
-	headOID := prPreflightRunGit(t, dir, "rev-parse", "HEAD")
-	v4OID := prPreflightRunGit(t, dir, "rev-parse", "v4")
-	prPreflightWriteFile(t, repoInfo.CommonDir, "packed-refs", "# pack-refs\n"+v4OID+" refs/remotes/origin/v4\n")
-	if canOverlapPRLandingAndGateH(repoInfo, "v4", gitprobe.ProbeResult{BaseState: gitprobe.BaseResolved, BaseOID: v4OID, HeadOID: headOID}, true) {
-		t.Fatal("expected false when packed origin/v4 exists and hasClient=true")
-	}
-	if canOverlapPRLandingAndGateH(repoInfo, "v4", gitprobe.ProbeResult{BaseState: gitprobe.BaseResolved, BaseOID: headOID, HeadOID: headOID}, false) {
-		t.Fatal("expected false when packed origin/v4 exists and BaseOID==HeadOID")
-	}
-	if !canOverlapPRLandingAndGateH(repoInfo, "v4", gitprobe.ProbeResult{BaseState: gitprobe.BaseResolved, BaseOID: v4OID, HeadOID: headOID}, false) {
-		t.Fatal("expected true when packed origin/v4 exists, hasClient=false, and BaseOID!=HeadOID")
-	}
-	if err := os.MkdirAll(filepath.Join(repoInfo.CommonDir, "reftable"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if canOverlapPRLandingAndGateH(repoInfo, "v4", gitprobe.ProbeResult{BaseState: gitprobe.BaseResolved, BaseOID: v4OID, HeadOID: headOID}, false) {
-		t.Fatal("expected conservative false on reftable repo")
-	}
+	assertPRDryRunJSON(t, outRec.String(), "feat/g2-preflight", "v4")
 }

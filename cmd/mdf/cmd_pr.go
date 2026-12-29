@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -376,8 +378,8 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 			Exec:         execRunner,
 		}
 		dryLanding, lErr, plan, planErr, ranGate := runPRLandingAndOptionalGateH(
-			bg, landingOpts, gateIn,
-			canOverlapPRLandingAndGateH(repo, eff.TargetRef, probeRes, client != nil),
+			bg, landingOpts, gateIn, canShortCircuit,
+			!release.IsReleaseBranch(probeRes.Branch) && probeRes.BaseOID != probeRes.HeadOID,
 		)
 		if lErr == nil && canShortCircuit(dryLanding) {
 			mPlan, pErr := route.Evaluate(bg, route.Input{
@@ -480,8 +482,8 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 		Exec:         execRunner,
 	}
 	localLanding, lErr, prePlan, prePlanErr, ranGate := runPRLandingAndOptionalGateH(
-		bg, localLandingOpts, gateIn,
-		canOverlapPRLandingAndGateH(repo, eff.TargetRef, probeRes, false),
+		bg, localLandingOpts, gateIn, canShortCircuit,
+		!release.IsReleaseBranch(probeRes.Branch) && probeRes.BaseOID != probeRes.HeadOID,
 	)
 	if lErr == nil && canShortCircuit(localLanding) {
 		freshLanding, fErr := pr.CheckLanding(bg, pr.CheckLandingOptions{
@@ -829,50 +831,55 @@ func resolveWorkDir(ctx *Context) (string, error) {
 	return wd, nil
 }
 
-// canOverlapPRLandingAndGateH reports whether SkipFetch CheckLanding cannot short-circuit
-// as already_merged (#42), allowing read-only route.Evaluate(ModeGateH) to overlap Wave 3
-// with zero speculative doc reads, zero extra cat-file calls, and preserved error priority.
-func canOverlapPRLandingAndGateH(repo gitprobe.RepoInfo, targetRef string, probeRes gitprobe.ProbeResult, hasClient bool) bool {
-	if repo.CommonDir == "" || targetRef == "" || targetRef == "HEAD" ||
-		strings.HasPrefix(targetRef, "refs/") || strings.HasPrefix(targetRef, "/") || strings.HasSuffix(targetRef, "/") ||
-		strings.ContainsAny(targetRef, "\\:~^?*[ \t\r\n") || strings.Contains(targetRef, "..") || strings.Contains(targetRef, "@{") {
-		return false
+var errPRLandingShortCircuited = errors.New("pr landing already merged")
+
+// landingGatedGitRunner blocks any Git call from concurrent ModeGateH evaluation until
+// the current SkipFetch CheckLanding finishes; if already_merged is confirmed, it aborts
+// without invoking Git (zero speculative cat-file / zero extra git calls).
+type landingGatedGitRunner struct {
+	base         gitprobe.GitRunner
+	done         <-chan struct{}
+	shortCircuit *atomic.Bool
+}
+
+func (g *landingGatedGitRunner) Run(dir string, stdin []byte, args ...string) (gitprobe.GitResult, error) {
+	<-g.done
+	if g.shortCircuit.Load() {
+		return gitprobe.GitResult{}, errPRLandingShortCircuited
 	}
-	if _, err := os.Stat(filepath.Join(repo.CommonDir, "reftable")); err == nil {
-		return false
+	return g.base.Run(dir, stdin, args...)
+}
+
+func (g *landingGatedGitRunner) RunStream(dir string, args []string, parse func(io.Reader) error) (int, []byte, error) {
+	<-g.done
+	if g.shortCircuit.Load() {
+		return 0, nil, errPRLandingShortCircuited
 	}
-	fullRef := "refs/remotes/origin/" + targetRef
-	refPresent := false
-	if info, err := os.Stat(filepath.Join(repo.CommonDir, filepath.FromSlash(fullRef))); err == nil && !info.IsDir() && info.Size() > 0 {
-		refPresent = true
-	} else if data, err := os.ReadFile(filepath.Join(repo.CommonDir, "packed-refs")); err == nil {
-		for _, rawLine := range strings.Split(string(data), "\n") {
-			line := strings.TrimSpace(rawLine)
-			if line == "" || line[0] == '#' || line[0] == '^' {
-				continue
-			}
-			if sp := strings.IndexByte(line, ' '); sp > 0 && line[sp+1:] == fullRef {
-				refPresent = true
-				break
-			}
-		}
-	}
-	if !refPresent {
-		return true
-	}
-	return !hasClient && probeRes.BaseState == gitprobe.BaseResolved && probeRes.BaseOID != "" && probeRes.BaseOID != probeRes.HeadOID
+	return g.base.RunStream(dir, args, parse)
 }
 
 func runPRLandingAndOptionalGateH(
 	ctx context.Context,
 	landingOpts pr.CheckLandingOptions,
 	gateIn route.Input,
+	canShortCircuit func(pr.LandingState) bool,
 	overlap bool,
 ) (pr.LandingState, error, route.Plan, error, bool) {
 	if !overlap {
 		landing, lErr := pr.CheckLanding(ctx, landingOpts)
 		return landing, lErr, route.Plan{}, nil, false
 	}
+	landingDone := make(chan struct{})
+	var shortCircuit atomic.Bool
+	gatedRunner := &landingGatedGitRunner{
+		base:         gateIn.GitRunner,
+		done:         landingDone,
+		shortCircuit: &shortCircuit,
+	}
+	gatedIn := gateIn
+	gatedIn.GitRunner = gatedRunner
+	gatedIn.Loader = fact.NewBlobLoader(gateIn.Repo.Root, gateIn.Probe, gatedRunner)
+
 	var (
 		landing pr.LandingState
 		lErr    error
@@ -883,12 +890,19 @@ func runPRLandingAndOptionalGateH(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer close(landingDone)
 		landing, lErr = pr.CheckLanding(ctx, landingOpts)
+		if lErr == nil && canShortCircuit(landing) {
+			shortCircuit.Store(true)
+		}
 	}()
 	func() {
 		defer wg.Wait()
-		plan, planErr = route.Evaluate(ctx, gateIn)
+		plan, planErr = route.Evaluate(ctx, gatedIn)
 	}()
+	if errors.Is(planErr, errPRLandingShortCircuited) {
+		return landing, lErr, route.Plan{}, nil, false
+	}
 	return landing, lErr, plan, planErr, true
 }
 
