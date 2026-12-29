@@ -1005,6 +1005,77 @@ modules:
 
 	t.Run("partial merge-base refresh recomputes plan for direct pr and merge", func(t *testing.T) {
 		t.Parallel()
+		type refreshSeed struct {
+			origin string
+			repo   string
+			cnt    []byte
+		}
+		const refreshCfg = `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> ../verify.cnt'"
+    docs: none
+`
+		buildSeed := func(editDoc bool) refreshSeed {
+			origin, repo := setupHookCLIOriginRepo(t, refreshCfg, true)
+			// B -> A (business edit) -> H (either pure doc or another code edit).
+			runGitDel(t, repo, "checkout", "-b", "feat/refresh-base")
+			writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
+			runGitDel(t, repo, "add", ".")
+			runGitDel(t, repo, "commit", "-m", "feat: A")
+			commitA := runGitDel(t, repo, "rev-parse", "HEAD")
+
+			if editDoc {
+				writeFileDel(t, repo, "docs/note.md", "# Note after A\n")
+			} else {
+				writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
+			}
+			runGitDel(t, repo, "add", ".")
+			runGitDel(t, repo, "commit", "-m", "feat: H")
+			runGitDel(t, repo, "push", "-u", "origin", "feat/refresh-base")
+
+			// Verify + CR pass against stale B (counter lives outside repo at ../verify.cnt).
+			passVerifyAndCRInProc(t, buildHookTestRegistry(newInMemForgeClient(nil)), repo)
+			cnt, err := os.ReadFile(filepath.Join(filepath.Dir(repo), "verify.cnt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Another clone merges ONLY A into main (not H); local tracking ref stays stale at B.
+			other := filepath.Join(t.TempDir(), "clone")
+			runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
+			runGitDel(t, other, "fetch", "origin", "feat/refresh-base")
+			runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
+			runGitDel(t, other, "push", "origin", "main")
+			return refreshSeed{origin: origin, repo: repo, cnt: cnt}
+		}
+		seeds := map[bool]refreshSeed{
+			true:  buildSeed(true),
+			false: buildSeed(false),
+		}
+		cloneSeed := func(t *testing.T, editDoc bool) (repo, cntFile string) {
+			t.Helper()
+			s := seeds[editDoc]
+			subBase := t.TempDir()
+			origin := filepath.Join(subBase, "origin.git")
+			repo = filepath.Join(subBase, "repo")
+			cntFile = filepath.Join(subBase, "verify.cnt")
+			copyDirDel(t, s.origin, origin)
+			copyDirDel(t, s.repo, repo)
+			if err := os.WriteFile(cntFile, s.cnt, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGitDel(t, repo, "remote", "set-url", "origin", origin)
+			return repo, cntFile
+		}
 		for _, tc := range []struct {
 			name    string
 			cmdArgs []string
@@ -1017,50 +1088,9 @@ modules:
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				cntFile := filepath.Join(t.TempDir(), "verify.cnt")
-				cfg := fmt.Sprintf(`trunk: main
-merge_mode: pr
-source_roots:
-  - pkg
-fact_roots:
-  - docs/system
-hooks:
-  pre_finish: .mdf/hooks/pre-finish.md
-modules:
-  a:
-    path: pkg/a
-    test_cmd: "sh -c 'echo x >> %s'"
-    docs: none
-`, cntFile)
-				origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+				repo, cntFile := cloneSeed(t, tc.editDoc)
 				client := newInMemForgeClient(nil)
 				reg := buildHookTestRegistry(client)
-
-				// B -> A (business edit) -> H (either pure doc or another code edit).
-				runGitDel(t, repo, "checkout", "-b", "feat/refresh-base")
-				writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 2 }\n")
-				runGitDel(t, repo, "add", ".")
-				runGitDel(t, repo, "commit", "-m", "feat: A")
-				commitA := runGitDel(t, repo, "rev-parse", "HEAD")
-
-				if tc.editDoc {
-					writeFileDel(t, repo, "docs/note.md", "# Note after A\n")
-				} else {
-					writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 3 }\n")
-				}
-				runGitDel(t, repo, "add", ".")
-				runGitDel(t, repo, "commit", "-m", "feat: H")
-				runGitDel(t, repo, "push", "-u", "origin", "feat/refresh-base")
-
-				// Verify + CR pass against stale B.
-				passVerifyAndCRInProc(t, reg, repo)
-
-				// Another clone merges ONLY A into main (not H); local tracking ref stays stale at B.
-				other := filepath.Join(t.TempDir(), "clone")
-				runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
-				runGitDel(t, other, "fetch", "origin", "feat/refresh-base")
-				runGitDel(t, other, "merge", "--no-ff", commitA, "-m", "merge A")
-				runGitDel(t, other, "push", "origin", "main")
 
 				code, out, errS := runInProcCLI(reg, repo, tc.cmdArgs...)
 				if tc.editDoc {
