@@ -392,4 +392,56 @@ modules:
 	if !sawBrokenAnchor {
 		t.Fatalf("expected TargetIndex.DeadLinks to report removed #decision anchor on docs/system/core.md:3, got %+v", gate.TargetIndex.DeadLinks)
 	}
+
+	// Commit H with distinct Markdown heading and broken #decision anchor, then diverge W with
+	// a distinct heading and restored #decision anchor. Verify CandidateHead reads H (not W or B).
+	mustWrite("docs/system/core.md", "# Core H\n\nSee [ADR](../context/adr/001.md#decision).\n")
+	runGitPerf(t, repo, "add", "internal/core/core.go", "docs/context/adr/001.md", "docs/system/core.md")
+	runGitPerf(t, repo, "commit", "-m", "docs: head version")
+	mustWrite("docs/system/core.md", "# Core W\n\nSee [ADR](../context/adr/001.md#decision).\n")
+	mustWrite("docs/context/adr/001.md", "# ADR\n\n## Decision\n\nRestored in W.\n")
+
+	optsH := probeFactOpts(t, repo)
+	optsH.Candidate = fact.CandidateHead
+	if _, err := fact.RecordClean(optsH, "reviewed head"); err != nil {
+		t.Fatalf("RecordClean(head) err: %v", err)
+	}
+	gateH, _, err := fact.CheckGate(optsH)
+	if err != nil || !gateH.Passed || !gateH.Cached || gateH.TargetIndex == nil {
+		t.Fatalf("CheckGate(head cached) = %+v err=%v", gateH, err)
+	}
+	hAnchors := gateH.TargetIndex.ParsedDocs["docs/system/core.md"].Anchors
+	if _, ok := hAnchors["core-h"]; !ok {
+		t.Fatalf("expected CandidateHead anchors to contain core-h (H), got %v", hAnchors)
+	}
+	if _, ok := hAnchors["core-w"]; ok {
+		t.Fatalf("CandidateHead leaked W heading core-w: %v", hAnchors)
+	}
+	if _, ok := hAnchors["core"]; ok {
+		t.Fatalf("CandidateHead leaked B heading core: %v", hAnchors)
+	}
+	sawHeadBrokenAnchor := false
+	for _, dl := range gateH.TargetIndex.DeadLinks {
+		if dl.DocPath == "docs/system/core.md" && dl.Line == 3 &&
+			dl.Dest == "../context/adr/001.md#decision" && strings.Contains(dl.Reason, "#decision") {
+			sawHeadBrokenAnchor = true
+		}
+	}
+	if !sawHeadBrokenAnchor {
+		t.Fatalf("expected CandidateHead DeadLinks to report broken #decision anchor from H, got %+v", gateH.TargetIndex.DeadLinks)
+	}
+
+	optsW := probeFactOpts(t, repo)
+	optsW.Candidate = fact.CandidateWorktree
+	gateW, _, err := fact.CheckGate(optsW)
+	if err != nil || gateW.Passed || gateW.Reason != "fact_digest_mismatch" || gateW.TargetIndex == nil {
+		t.Fatalf("CheckGate(worktree diverged) = %+v err=%v", gateW, err)
+	}
+	wAnchors := gateW.TargetIndex.ParsedDocs["docs/system/core.md"].Anchors
+	if _, ok := wAnchors["core-w"]; !ok {
+		t.Fatalf("expected CandidateWorktree anchors to contain core-w (W), got %v", wAnchors)
+	}
+	if len(gateW.TargetIndex.DeadLinks) != 0 {
+		t.Fatalf("expected 0 DeadLinks in restored W, got %+v", gateW.TargetIndex.DeadLinks)
+	}
 }
