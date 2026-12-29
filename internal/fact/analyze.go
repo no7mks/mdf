@@ -16,26 +16,29 @@ type analysisResult struct {
 	report AuditReport
 	cfgB   config.RepoConfig
 	cfgT   config.RepoConfig
+	idxT   *factindex.Index
 }
 
 type stage1Result struct {
-	cand               Candidate
-	loader             *BlobLoader
-	treeB              gitprobe.TreeView
-	treeT              gitprobe.TreeView
-	cfgB               config.RepoConfig
-	cfgT               config.RepoConfig
-	baseValid          bool
-	report             AuditReport
-	emptyScope         bool
-	diffs              []gitprobe.TreeDiff
-	diffSet            map[string]gitprobe.TreeDiff
-	dirtySubmodules    []string
-	idxB               *factindex.Index
-	idxT               *factindex.Index
-	rulesB             []scope.TreeRef
-	rulesT             []scope.TreeRef
-	reviewRulesChanged bool
+	cand                   Candidate
+	loader                 *BlobLoader
+	treeB                  gitprobe.TreeView
+	treeT                  gitprobe.TreeView
+	cfgB                   config.RepoConfig
+	cfgT                   config.RepoConfig
+	baseValid              bool
+	report                 AuditReport
+	emptyScope             bool
+	fastGuaranteedNonEmpty bool
+	sharedPopulated        bool
+	diffs                  []gitprobe.TreeDiff
+	diffSet                map[string]gitprobe.TreeDiff
+	dirtySubmodules        []string
+	idxB                   *factindex.Index
+	idxT                   *factindex.Index
+	rulesB                 []scope.TreeRef
+	rulesT                 []scope.TreeRef
+	reviewRulesChanged     bool
 }
 
 // With stable configuration, only changed paths can gain or lose a module.
@@ -54,6 +57,10 @@ func (s *stage1Result) sourceCandidates() []string {
 }
 
 func runStage1(opts Options) (stage1Result, error) {
+	return runStage1WithFastShortCircuit(opts, nil)
+}
+
+func runStage1WithFastShortCircuit(opts Options, isUncached func() (bool, error)) (stage1Result, error) {
 	cand := normalizeCandidate(opts.Candidate)
 	loader := opts.ensureLoader()
 
@@ -123,26 +130,73 @@ func runStage1(opts Options) (stage1Result, error) {
 	// Stage 1a+: O(|diffs|) zero-scan fast filter when .mdf/config.yaml is unchanged and base config is valid.
 	// Since cfgB == cfgT, any path outside diffSet has identical classification in B and T.
 	_, cfgChanged := diffSet[".mdf/config.yaml"]
-	if !cfgChanged && baseValid && len(dirtySubmodules) == 0 && !diffsMayTouchFactDomain(diffs, cfgT) {
-		res.report.EmptyScope = true
-		res.report.Status = StatusPassed
-		res.emptyScope = true
-		return res, nil
+	if !cfgChanged && baseValid && len(dirtySubmodules) == 0 {
+		if !diffsMayTouchFactDomain(diffs, cfgT) {
+			res.report.EmptyScope = true
+			res.report.Status = StatusPassed
+			res.emptyScope = true
+			return res, nil
+		}
+		if isUncached != nil && isDiffGuaranteedNonEmpty(diffs, cfgT) {
+			uncached, sErr := isUncached()
+			if sErr != nil {
+				return stage1Result{}, sErr
+			}
+			if uncached {
+				res.fastGuaranteedNonEmpty = true
+				return res, nil
+			}
+		}
 	}
 
-	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check (concurrent B & T scans).
+	// Stage 1b: Pure in-memory dual-view BuildTreeOnly classification delta check.
+	// When cfgB == cfgT and every diff modifies an existing regular file in place,
+	// both views share identical Pass-1 structure so BuildTreeOnly runs at most once.
+	// Pass-3 edges are shared only when no Markdown path changed (avoiding lookupAnchors drift).
 	var idxB, idxT *factindex.Index
-	var wgBuild sync.WaitGroup
-	wgBuild.Add(2)
-	go func() {
-		defer wgBuild.Done()
+	sameStructure := !cfgChanged && baseValid && diffsPreserveFactStructure(diffs)
+	if sameStructure {
+		if opts.TargetTreeIndex != nil {
+			idxT = opts.TargetTreeIndex.ShallowCloneTreeOnly(true)
+		} else {
+			idxT = factindex.BuildTreeOnly(cfgT, treeT)
+		}
+		mdChanged := false
+		for _, d := range diffs {
+			if strings.HasSuffix(d.Path, ".md") {
+				mdChanged = true
+				break
+			}
+		}
+		if mdChanged {
+			idxB = idxT.ShallowCloneTreeOnly(false)
+			for d, pm := range idxT.ParsedDocs {
+				bEntry, bOK := treeB.Get(d)
+				tEntry, tOK := treeT.Get(d)
+				if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
+					idxB.ParsedDocs[d] = pm
+				}
+			}
+		} else {
+			idxB = idxT
+			res.sharedPopulated = true
+		}
+	} else if opts.TargetTreeIndex != nil {
 		idxB = factindex.BuildTreeOnly(cfgB, treeB)
-	}()
-	go func() {
-		defer wgBuild.Done()
-		idxT = factindex.BuildTreeOnly(cfgT, treeT)
-	}()
-	wgBuild.Wait()
+		idxT = opts.TargetTreeIndex.ShallowCloneTreeOnly(true)
+	} else {
+		var wgBuild sync.WaitGroup
+		wgBuild.Add(2)
+		go func() {
+			defer wgBuild.Done()
+			idxB = factindex.BuildTreeOnly(cfgB, treeB)
+		}()
+		go func() {
+			defer wgBuild.Done()
+			idxT = factindex.BuildTreeOnly(cfgT, treeT)
+		}()
+		wgBuild.Wait()
+	}
 
 	rulesB := collectTreeRefs(treeB, cfgB.ReviewRules)
 	rulesT := collectTreeRefs(treeT, cfgT.ReviewRules)
@@ -293,22 +347,24 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		return analysisResult{}, errB
 	}
 
-	for d := range idxT.FactDocs {
-		if pm, ok := idxB.ParsedDocs[d]; ok {
-			bEntry, bOK := treeB.Get(d)
-			tEntry, tOK := treeT.Get(d)
-			if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
-				idxT.ParsedDocs[d] = pm
+	if !s1.sharedPopulated {
+		for d := range idxT.FactDocs {
+			if pm, ok := idxB.ParsedDocs[d]; ok {
+				bEntry, bOK := treeB.Get(d)
+				tEntry, tOK := treeT.Get(d)
+				if bOK && tOK && bEntry.OID == tEntry.OID && bEntry.Mode == tEntry.Mode {
+					idxT.ParsedDocs[d] = pm
+				}
 			}
 		}
-	}
 
-	errT := idxT.PopulateDocs(loader.CandidateReader(cand), idxT.FactDocs)
-	if cErr := loader.ConcurrentErr(); cErr != nil {
-		return analysisResult{}, cErr
-	}
-	if errT != nil {
-		return analysisResult{}, errT
+		errT := idxT.PopulateDocs(loader.CandidateReader(cand), idxT.FactDocs)
+		if cErr := loader.ConcurrentErr(); cErr != nil {
+			return analysisResult{}, cErr
+		}
+		if errT != nil {
+			return analysisResult{}, errT
+		}
 	}
 
 	// Prepare reachability tables & consumer maps on B and T.
@@ -863,7 +919,7 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		len(rep.Signals) == 0 && !rep.SubmoduleDirty {
 		rep.EmptyScope = true
 		rep.Status = StatusPassed
-		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+		return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT, idxT: idxT}, nil
 	}
 
 	allImpactedDocs := make([]string, 0, len(rep.PrimaryDocs)+len(rep.RelatedDocs)+len(rep.DeletedFactDocs))
@@ -884,7 +940,76 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 		rulesT:          rulesT,
 	})
 
-	return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT}, nil
+	return analysisResult{report: rep, cfgB: cfgB, cfgT: cfgT, idxT: idxT}, nil
+}
+
+// diffsPreserveFactStructure reports whether every diff modifies an existing regular file
+// in place (no additions, deletions, or non-regular mode transitions), guaranteeing identical
+// Pass-1 directory sets, ownership, and document classification on B and T when cfgB == cfgT.
+func diffsPreserveFactStructure(diffs []gitprobe.TreeDiff) bool {
+	for _, d := range diffs {
+		if !d.FromExist || !d.ToExist || !factindex.IsRegularMode(d.From.Mode) || !factindex.IsRegularMode(d.To.Mode) {
+			return false
+		}
+	}
+	return true
+}
+
+// isDiffGuaranteedNonEmpty checks O(|diffs|) sufficient conditions proving Stage 2 will emit
+// EmptyScope == false when cfgB == cfgT (strict subset of isStage2GuaranteedNonEmpty).
+func isDiffGuaranteedNonEmpty(diffs []gitprobe.TreeDiff, cfg config.RepoConfig) bool {
+	factRoots := cfg.FactRoots
+	if len(factRoots) == 0 && !cfg.Present {
+		factRoots = config.DefaultFactRoots
+	}
+	for _, d := range diffs {
+		p := d.Path
+		fromReg := d.FromExist && factindex.IsRegularMode(d.From.Mode)
+		toReg := d.ToExist && factindex.IsRegularMode(d.To.Mode)
+		if !fromReg && !toReg {
+			continue
+		}
+		if scope.MatchesAnyPrefix(p, cfg.ReviewRules) {
+			return true
+		}
+		isContract := scope.MatchesAnyPrefix(p, cfg.Contracts)
+		if strings.HasSuffix(p, ".md") {
+			isExplicitDoc := false
+			for _, mc := range cfg.Modules {
+				if scope.MatchesAnyPrefix(p, mc.Docs) {
+					isExplicitDoc = true
+					break
+				}
+			}
+			isADR := p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/")
+			defaultExcluded := isADR || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) || scope.IsExcludedDirForConfig(p, cfg)
+			if isExplicitDoc || (scope.MatchesAnyPrefix(p, factRoots) && (isContract || !defaultExcluded)) {
+				return true
+			}
+			continue
+		}
+		if isContract {
+			if fromReg && !d.ToExist {
+				return true
+			}
+			continue
+		}
+		if !toReg {
+			continue
+		}
+		if scope.IsHardIsolated(p, true) || scope.MatchesAnyPrefix(p, cfg.DisposableIgnored) ||
+			factindex.IsTestFile(p) || factindex.IsGeneratedFileForConfig(p, cfg) {
+			continue
+		}
+		if mod, ok := longestModulePathMatch(p, cfg.Modules, true); ok {
+			if mc, exists := cfg.Modules[mod]; exists && !mc.DocsNone {
+				return true
+			}
+		} else if scope.MatchesAnyPrefix(p, cfg.SourceRoots) {
+			return true
+		}
+	}
+	return false
 }
 
 // diffsMayTouchFactDomain conservatively checks in O(|diffs|) whether any changed path

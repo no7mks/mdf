@@ -65,6 +65,7 @@ type Input struct {
 	BaseTree     gitprobe.TreeView
 	TargetTree   gitprobe.TreeView
 	TargetIndex  *factindex.Index
+	OutTreeIndex **factindex.Index
 	CheckScope   scope.CheckScope
 	ReadBlob     factindex.BlobReader
 	ReadBaseBlob factindex.BlobReader
@@ -202,8 +203,13 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		})
 	}
 
-	// Single Pass-1 scan over TargetTree (in-memory, zero doc reads yet).
-	idx := factindex.BuildTreeOnly(in.Config, in.TargetTree)
+	// Single Pass-1 scan over TargetTree (reusing caller-supplied TargetIndex via ShallowCloneTreeOnly).
+	var idx *factindex.Index
+	if in.TargetIndex != nil {
+		idx = in.TargetIndex.ShallowCloneTreeOnly(true)
+	} else {
+		idx = factindex.BuildTreeOnly(in.Config, in.TargetTree)
+	}
 
 	_, cfgChanged := changedSet[".mdf/config.yaml"]
 	_, cfgDeleted := deletedFileSet[".mdf/config.yaml"]
@@ -256,6 +262,9 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 		if err := idx.PopulateDocs(in.ReadBlob, directDocs); err != nil {
 			return Report{}, err
 		}
+	}
+	if in.OutTreeIndex != nil {
+		*in.OutTreeIndex = idx
 	}
 
 	removedAnchors, err := collectRemovedAnchors(changedSet, directDocs, in.BaseTree, in.TargetTree, idx, in.ReadBaseBlob)

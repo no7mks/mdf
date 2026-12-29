@@ -10,6 +10,7 @@ import (
 	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
+	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
 )
@@ -299,17 +300,21 @@ func runFAWithHook(ctx *Context, args []string, afterProbe func(repoRoot string)
 	)
 	switch {
 	case cliArgs.quick:
-		if _, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader); chkErr != nil {
+		_, chkIdx, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader)
+		if chkErr != nil {
 			return chkErr
 		}
+		opts.TargetTreeIndex = chkIdx
 		report, err = fact.QuickAudit(opts)
 		if err != nil {
 			return err
 		}
 	case cliArgs.recordClean:
-		if _, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader); chkErr != nil {
+		_, chkIdx, chkErr := runCandidateModeBranchCheck(cfgT, cfgB, baseValid, probeRes, proj, cliArgs.candidate, loader)
+		if chkErr != nil {
 			return chkErr
 		}
+		opts.TargetTreeIndex = chkIdx
 		report, err = fact.RecordClean(opts, cliArgs.note)
 		if err != nil {
 			return err
@@ -378,9 +383,9 @@ func runCandidateModeBranchCheck(
 	proj scope.Projection,
 	cand fact.Candidate,
 	loader *fact.BlobLoader,
-) (check.Report, error) {
+) (check.Report, *factindex.Index, error) {
 	if err := loader.Prefetch(cand); err != nil {
-		return check.Report{}, err
+		return check.Report{}, nil, err
 	}
 	targetTree := probeRes.W
 	checkScope := proj.Worktree.Check
@@ -393,12 +398,14 @@ func runCandidateModeBranchCheck(
 		cp := cfgB
 		baseCfgPtr = &cp
 	}
+	var treeIdx *factindex.Index
 	chkRep, chkErr := check.Run(check.Input{
 		Mode:         check.ModeBranch,
 		Config:       cfgT,
 		BaseConfig:   baseCfgPtr,
 		BaseTree:     probeRes.B,
 		TargetTree:   targetTree,
+		OutTreeIndex: &treeIdx,
 		CheckScope:   checkScope,
 		ReadBlob:     loader.CandidateReader(cand),
 		ReadBaseBlob: loader.BaseReader(),
@@ -406,7 +413,7 @@ func runCandidateModeBranchCheck(
 	// R1 hard invariant: check loader.ConcurrentErr() FIRST even when check.Run returned nil (lookupAnchors swallow)
 	// or wrapped an inner error as ERR_INTERNAL.
 	if cErr := loader.ConcurrentErr(); cErr != nil {
-		return check.Report{}, cErr
+		return check.Report{}, nil, cErr
 	}
-	return chkRep, chkErr
+	return chkRep, treeIdx, chkErr
 }

@@ -148,13 +148,26 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 		}
 	}
 
-	var baseReader factindex.BlobReader
-	if mode == check.ModeBranch && !proj.Worktree.Check.EmptyScope && hasModifiedMarkdown(probeRes.B, probeRes.W) {
+	var (
+		baseReader   factindex.BlobReader
+		prefetchDone chan struct{}
+		prefetchErr  error
+	)
+	if mode == check.ModeBranch && !proj.Worktree.Check.EmptyScope && hasModifiedCheckedMarkdown(probeRes.B, probeRes.W, eff.Repo) {
 		loader := fact.NewBlobLoader(repo.Root, probeRes, nil)
-		if err := loader.Prefetch(fact.CandidateWorktree); err != nil {
-			return err
+		prefetchDone = make(chan struct{})
+		go func() {
+			defer close(prefetchDone)
+			prefetchErr = loader.Prefetch(fact.CandidateWorktree)
+		}()
+		rawBase := loader.BaseReader()
+		baseReader = func(p string) ([]byte, error) {
+			<-prefetchDone
+			if prefetchErr != nil {
+				return nil, prefetchErr
+			}
+			return rawBase(p)
 		}
-		baseReader = loader.BaseReader()
 	}
 
 	report, err := check.Run(check.Input{
@@ -167,6 +180,12 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 		ReadBlob:     factindex.FSBlobReader(repo.Root, probeRes.W),
 		ReadBaseBlob: baseReader,
 	})
+	if prefetchDone != nil {
+		<-prefetchDone
+		if prefetchErr != nil {
+			return prefetchErr
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -184,12 +203,28 @@ func runCheck(ctx *Context, cmdName string, args []string) error {
 	return nil
 }
 
-func hasModifiedMarkdown(baseTree, targetTree gitprobe.TreeView) bool {
+func hasModifiedCheckedMarkdown(baseTree, targetTree gitprobe.TreeView, cfg config.RepoConfig) bool {
 	for _, d := range gitprobe.DiffTree(baseTree, targetTree) {
 		if d.FromExist && d.ToExist &&
 			d.From.OID != d.To.OID &&
 			factindex.IsRegularMode(d.From.Mode) && factindex.IsRegularMode(d.To.Mode) &&
 			strings.HasSuffix(d.Path, ".md") {
+			p := d.Path
+			// Keep changes/** so removed anchors inside OrdinaryCheckDocs stay checked.
+			if p == "docs/context/adr" || strings.HasPrefix(p, "docs/context/adr/") {
+				if !scope.MatchesAnyPrefix(p, cfg.Contracts) && !scope.MatchesAnyPrefix(p, cfg.ReviewRules) {
+					explicit := false
+					for _, mc := range cfg.Modules {
+						if scope.MatchesAnyPrefix(p, mc.Docs) {
+							explicit = true
+							break
+						}
+					}
+					if !explicit {
+						continue
+					}
+				}
+			}
 			return true
 		}
 	}

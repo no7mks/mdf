@@ -30,32 +30,52 @@ func FSBlobReader(repoRoot string, tree gitprobe.TreeView) BlobReader {
 		realRoot = filepath.Clean(realRoot)
 	}
 	rootPrefix := realRoot + string(os.PathSeparator)
+	type fsDirEntry struct {
+		realDir string
+		err     error
+	}
 	var dirCache sync.Map
+	if rootErr == nil {
+		dirCache.Store(".", fsDirEntry{realDir: realRoot})
+		dirCache.Store("", fsDirEntry{realDir: realRoot})
+	}
 
-	checkParentDir := func(relDir string) error {
+	var resolveParentDir func(relDir string) (string, error)
+	resolveParentDir = func(relDir string) (string, error) {
+		if relDir == "" {
+			relDir = "."
+		}
 		if v, ok := dirCache.Load(relDir); ok {
-			if err, _ := v.(error); err != nil {
-				return err
-			}
-			return nil
+			e := v.(fsDirEntry)
+			return e.realDir, e.err
 		}
-		fullDir := repoRoot
-		if relDir != "." && relDir != "" {
-			fullDir = filepath.Join(repoRoot, filepath.FromSlash(relDir))
-		}
-		resolved, err := filepath.EvalSymlinks(fullDir)
+		parentReal, err := resolveParentDir(path.Dir(relDir))
 		if err != nil {
-			dirCache.Store(relDir, err)
-			return err
+			return "", err
+		}
+		cand := filepath.Join(parentReal, path.Base(relDir))
+		info, err := os.Lstat(cand)
+		if err != nil {
+			dirCache.Store(relDir, fsDirEntry{err: err})
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			dirCache.Store(relDir, fsDirEntry{realDir: cand})
+			return cand, nil
+		}
+		resolved, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			dirCache.Store(relDir, fsDirEntry{err: err})
+			return "", err
 		}
 		resolved = filepath.Clean(resolved)
 		if resolved != realRoot && !strings.HasPrefix(resolved, rootPrefix) {
 			escErr := fmt.Errorf("directory %q escapes repository root via symlink", relDir)
-			dirCache.Store(relDir, escErr)
-			return escErr
+			dirCache.Store(relDir, fsDirEntry{err: escErr})
+			return "", escErr
 		}
-		dirCache.Store(relDir, nil)
-		return nil
+		dirCache.Store(relDir, fsDirEntry{realDir: resolved})
+		return resolved, nil
 	}
 
 	return func(p string) ([]byte, error) {
@@ -73,10 +93,11 @@ func FSBlobReader(repoRoot string, tree gitprobe.TreeView) BlobReader {
 		if !IsRegularMode(entry.Mode) {
 			return nil, fmt.Errorf("path %q is not a regular file (mode %s)", p, entry.Mode)
 		}
-		if err := checkParentDir(path.Dir(p)); err != nil {
+		parentReal, err := resolveParentDir(path.Dir(p))
+		if err != nil {
 			return nil, err
 		}
-		fullPath := filepath.Join(repoRoot, filepath.FromSlash(p))
+		fullPath := filepath.Join(parentReal, path.Base(p))
 		info, err := os.Lstat(fullPath)
 		if err != nil {
 			return nil, err
@@ -129,6 +150,43 @@ type Index struct {
 	dirFiles          map[string][]string
 	dirChildren       map[string][]string
 	skipOutboundLinks map[string]struct{}
+}
+
+// ShallowCloneTreeOnly returns a fresh Index sharing immutable Pass-1 fields
+// with fresh Pass-2/3 edge and diagnostic collections. When copyParsedDocs is true,
+// already-parsed Markdown entries are copied into the clone's ParsedDocs map.
+func (idx *Index) ShallowCloneTreeOnly(copyParsedDocs bool) *Index {
+	if idx == nil {
+		return nil
+	}
+	parsed := make(map[string]ParsedMarkdown, len(idx.ParsedDocs))
+	if copyParsedDocs {
+		for k, v := range idx.ParsedDocs {
+			parsed[k] = v
+		}
+	}
+	return &Index{
+		DirSet:              idx.DirSet,
+		Contracts:           idx.Contracts,
+		FactDocs:            idx.FactDocs,
+		OrdinaryCheckDocs:   idx.OrdinaryCheckDocs,
+		SourceModule:        idx.SourceModule,
+		UnownedSources:      idx.UnownedSources,
+		ModuleFactDocs:      idx.ModuleFactDocs,
+		OverviewDocs:        idx.OverviewDocs,
+		UndocumentedModules: idx.UndocumentedModules,
+		DocModules:          idx.DocModules,
+		DocExactSources:     make(map[string][]string),
+		SourceExactDocs:     make(map[string][]string),
+		InboundDocs:         make(map[string][]string),
+		OutboundFactDocs:    make(map[string][]string),
+		ParsedDocs:          parsed,
+		cfg:                 idx.cfg,
+		tree:                idx.tree,
+		dirFiles:            idx.dirFiles,
+		dirChildren:         idx.dirChildren,
+		skipOutboundLinks:   idx.skipOutboundLinks,
+	}
 }
 
 // SkipsOutboundLinks reports whether p is an unmanaged third-party Agent Skill
