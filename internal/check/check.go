@@ -299,6 +299,25 @@ func runBranch(in Input, thinFindings []Finding) (Report, error) {
 				})
 			}
 		}
+		for _, hk := range []struct {
+			key  string
+			path string
+		}{
+			{key: "hooks.post_start", path: in.Config.Hooks.PostStart},
+			{key: "hooks.pre_finish", path: in.Config.Hooks.PreFinish},
+		} {
+			if hk.path == "" {
+				continue
+			}
+			_, isChanged := changedSet[hk.path]
+			if (isChanged || anyPathMatchesPrefix(deletedPaths, hk.path)) && !regularFileExistsInTree(hk.path, in.TargetTree) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("%s entry %q does not exist or is not a regular file", hk.key, hk.path),
+				})
+			}
+		}
 	}
 
 	// 2) Unowned sources: full TargetTree scan if config ownership fields changed (or BaseConfig unavailable/corrupted),
@@ -746,6 +765,21 @@ func checkConfigRefs(cfg config.RepoConfig, tree gitprobe.TreeView, dirSet map[s
 				})
 			}
 		}
+		for _, hk := range []struct {
+			key  string
+			path string
+		}{
+			{key: "hooks.post_start", path: cfg.Hooks.PostStart},
+			{key: "hooks.pre_finish", path: cfg.Hooks.PreFinish},
+		} {
+			if hk.path != "" && !regularFileExistsInTree(hk.path, tree) {
+				findings = append(findings, Finding{
+					Rule:    RuleConfigRefMissing,
+					Path:    ".mdf/config.yaml",
+					Message: fmt.Sprintf("%s entry %q does not exist or is not a regular file", hk.key, hk.path),
+				})
+			}
+		}
 		if cfg.Verification.Release != nil {
 			for _, extra := range cfg.Verification.Release.ExtraInputs {
 				if !refExistsInTree(extra, tree, dirSet) {
@@ -928,6 +962,14 @@ func refExistsInTree(ref string, tree gitprobe.TreeView, dirSet map[string]struc
 	}
 	_, ok := dirSet[ref]
 	return ok
+}
+
+func regularFileExistsInTree(ref string, tree gitprobe.TreeView) bool {
+	if ref == "" || ref == "." {
+		return false
+	}
+	e, ok := tree.Get(ref)
+	return ok && factindex.IsRegularMode(e.Mode)
 }
 
 func anyPathMatchesPrefix(paths []string, prefix string) bool {

@@ -13,7 +13,6 @@ import (
 
 	"github.com/no7mks/mdf/internal/check"
 	"github.com/no7mks/mdf/internal/config"
-	"github.com/no7mks/mdf/internal/dispatch"
 	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/fact"
@@ -40,7 +39,7 @@ func newDeliverCommand(deps prWatchDeps) Command {
 		Name:    "deliver",
 		Group:   "delivery",
 		Summary: "按唯一路由表推进普通交付流（支持 --once / --until / --yolo / --sudo / --hypothesis；pr 模式下 --yolo 提交 PR 后以 NoWatch 返回 submitted，需后续运行 mdf pr watch 与 mdf close-out）",
-		Usage:   "mdf deliver [--once] [--until <stage>] [--against <ref>] [--yolo] [--sudo <reason>] [--hypothesis <text>]",
+		Usage:   "mdf deliver [--once] [--until <stage>] [--against <ref>] [--yolo] [--pre-finish-handled] [--sudo <reason>] [--hypothesis <text>]",
 		Run: func(ctx *Context, args []string) error {
 			return runDeliver(ctx, args, false, deps)
 		},
@@ -48,14 +47,16 @@ func newDeliverCommand(deps prWatchDeps) Command {
 }
 
 type deliverCLIArgs struct {
-	once       bool
-	until      route.Stage
-	against    string
-	yolo       bool
-	sudo       string
-	hypothesis string
-	repoSlug   string
-	repoRef    forge.RepoRef
+	once             bool
+	until            route.Stage
+	against          string
+	yolo             bool
+	preFinishHandled bool
+	sudo             string
+	sudoSpan         argSpan
+	hypothesis       string
+	repoSlug         string
+	repoRef          forge.RepoRef
 }
 
 func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
@@ -109,7 +110,13 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 				return deliverCLIArgs{}, err
 			}
 			out.yolo = true
+		case preFinishHandledFlag:
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return deliverCLIArgs{}, err
+			}
+			out.preFinishHandled = true
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return deliverCLIArgs{}, err
@@ -118,6 +125,7 @@ func parseDeliverArgs(args []string, forceOnce bool) (deliverCLIArgs, error) {
 				return deliverCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--hypothesis":
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
@@ -255,6 +263,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			RequiredTests:        workitem.RequiredTestsMap(binding.RegressionSpecs),
 			RequireFreshExternal: true,
 			FreshExternalDigests: freshExternalDigests,
+			PreFinishHandled:     parsed.preFinishHandled,
 			GitRunner:            gitRunner,
 			Loader:               loader,
 		})
@@ -306,11 +315,20 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 	lastMergeMode := eff.Repo.MergeMode
 	lastBindingPartial := false
 	writeDeliver := func(status string, plan route.Plan, out deliverOutput) error {
+		if !plan.StoppedUntil && plan.NextStage == route.StagePreFinish && (status == "advanced" || status == "skipped") {
+			status = "awaiting_agent"
+		}
 		out.Status = status
 		out.StepsExecuted = stepsExecuted
 		out.Verify = lastVerify
 		out.Route = plan
 		fArgs, cArgs := buildDeliverNextActions(cmdName, parsed, status, plan, out, lastBindingPartial, lastMergeMode)
+		if (status == "awaiting_agent" && plan.NextStage == route.StagePreFinish) ||
+			(parsed.preFinishHandled && (status == "awaiting_agent" || status == "awaiting_commit" || status == "advanced")) {
+			fArgs = rebuildArgsStrippingSpan(cmdName, args, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
+			hint, _ := attachFollowupToHint(plan.DispatchHint, fArgs)
+			plan.DispatchHint = hint
+		}
 		if len(fArgs) > 0 {
 			out.FollowupArgs = fArgs
 			out.FollowupCommand = dist.FormatFollowupCommand(fArgs)
@@ -319,18 +337,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			out.ConfirmationArgs = cArgs
 			out.ConfirmationCommand = dist.FormatFollowupCommand(cArgs)
 		}
-		env := dispatch.Envelope{
-			SchemaVersion: dispatch.SchemaVersion,
-			Command:       cmdName,
-			OK:            true,
-			Data:          out,
-			DispatchHint:  plan.DispatchHint,
-			Warnings:      mergeUniqueWarnings(initialWarnings, plan.Warnings),
-		}
-		if err := dispatch.WriteJSON(ctx.Stdout, env); err != nil {
-			return errcode.Wrap(errcode.ErrInternal, "write json output", err)
-		}
-		return nil
+		return writeEnvelopeWithHint(ctx.Stdout, cmdName, out, plan.DispatchHint, mergeUniqueWarnings(initialWarnings, plan.Warnings))
 	}
 
 	// Bounded deterministic advancement loop (at most 8 transitions in a single CLI invocation).
@@ -357,6 +364,26 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				deferFetch = restoreBinding.ShouldDeferFetch(repo, probeRes, getWorkItemClient())
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+			var validateOpenPR func(*forge.PullRequest) error
+			untilAllowsPreFinish := parsed.until == "" ||
+				route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
+			mayHitPreFinish := !plan.StoppedUntil &&
+				untilAllowsPreFinish &&
+				plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
+				plan.CodeReview.Status.IsSatisfied() &&
+				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)
+			if mayHitPreFinish && binding.Partial {
+				itemID := binding.ItemID
+				if itemID == "" {
+					itemID = meta.IssueRef
+				}
+				validateOpenPR = func(openPR *forge.PullRequest) error {
+					wiClient := getWorkItemClient()
+					prClient, _ := getPRClient()
+					partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
+					return workitem.ValidatePartialExistingPR(partialClient, itemID, openPR.Number, openPR.Title, openPR.Body)
+				}
+			}
 			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{
 				WorkDir:              repo.Root,
 				MergeMode:            headEff.Repo.MergeMode,
@@ -373,6 +400,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				StrictRemote:         false,
 				DeferTipAdvanceFetch: deferFetch,
 				BindingPartial:       binding.Partial,
+				ValidateOpenPR:       validateOpenPR,
 			})
 			if lErr != nil {
 				return lErr
@@ -493,8 +521,8 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			return writeDeliver("already_merged", plan, deliverOutput{Landing: confirmedLanding})
 
-		case route.StageImplement, route.StageCodeReview, route.StageFact:
-			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM gates (N11).
+		case route.StageImplement, route.StageCodeReview, route.StagePreFinish, route.StageFact:
+			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM or pre_finish gates (N11).
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
 
 		case route.StageConsolidate:
@@ -955,6 +983,9 @@ func buildDeliverNextActions(
 			if mergeMode != "local" && parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
 			}
+			if parsed.preFinishHandled {
+				args = append(args, preFinishHandledFlag)
+			}
 			return nil, args
 		case route.StagePR:
 			args := []string{"pr"}
@@ -967,6 +998,9 @@ func buildDeliverNextActions(
 			if parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
 			}
+			if parsed.preFinishHandled {
+				args = append(args, preFinishHandledFlag)
+			}
 			return nil, args
 		case route.StageMerge:
 			args := []string{"merge"}
@@ -978,6 +1012,9 @@ func buildDeliverNextActions(
 			}
 			if mergeMode == "pr" && parsed.repoSlug != "" {
 				args = append(args, "--repo", parsed.repoSlug)
+			}
+			if parsed.preFinishHandled {
+				args = append(args, preFinishHandledFlag)
 			}
 			return nil, args
 		case route.StageCloseOut:
@@ -998,6 +1035,7 @@ type deliverLandingInput struct {
 	TargetRef            string
 	LocalHeadOID         string
 	InitialBase          string
+	PRNumber             int
 	IsShallow            bool
 	Probe                gitprobe.ProbeResult
 	Projection           scope.Projection
@@ -1006,6 +1044,7 @@ type deliverLandingInput struct {
 	StrictRemote         bool
 	DeferTipAdvanceFetch bool
 	BindingPartial       bool
+	ValidateOpenPR       func(*forge.PullRequest) error
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -1051,6 +1090,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		TargetRef:    in.TargetRef,
 		LocalHeadOID: in.LocalHeadOID,
 		InitialBase:  in.InitialBase,
+		PRNumber:     in.PRNumber,
 		IsShallow:    in.IsShallow,
 		SkipFetch:    true,
 		Client:       nil,
@@ -1081,6 +1121,7 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			TargetRef:    in.TargetRef,
 			LocalHeadOID: in.LocalHeadOID,
 			InitialBase:  in.InitialBase,
+			PRNumber:     in.PRNumber,
 			IsShallow:    in.IsShallow,
 			SkipFetch:    false,
 			Client:       client,
@@ -1124,10 +1165,10 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		openPRResolved bool
 	)
 	if client != nil {
-		pull, err := client.ResolvePR(ctx, in.Branch, 0)
+		pull, err := client.ResolvePR(ctx, in.Branch, in.PRNumber)
 		if err == nil {
 			openPRResolved = true
-			if pull.SameRepo && pull.BaseRef == in.TargetRef && pull.HeadRef == in.Branch && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
+			if pull.SameRepo && pull.BaseRef == in.TargetRef && (in.Branch == "" || pull.HeadRef == in.Branch) && pull.Merged && pull.HeadSHA == in.LocalHeadOID {
 				signaled = true
 			} else if p := openMatchingPRForPartial(&pull, in.Branch, in.TargetRef); p != nil {
 				openPR = p
@@ -1139,7 +1180,12 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 	// Only defer tip-advance git fetch when a matching open PR exists so StagePR validates active text
 	// with zero .git writes; when no PR matches (or no Forge is configured), retain native Git landing check.
 	if in.BindingPartial && !signaled && openPR != nil {
-		return nil, "", false, openPR, openPRResolved, nil
+		if in.ValidateOpenPR == nil {
+			return nil, "", false, openPR, openPRResolved, nil
+		}
+		if err := in.ValidateOpenPR(openPR); err != nil {
+			return nil, "", false, openPR, openPRResolved, err
+		}
 	}
 	if !signaled && !in.DeferTipAdvanceFetch {
 		lsRes, lsErr := in.Exec.Run(ctx, in.WorkDir, []string{"GIT_TERMINAL_PROMPT=0"}, nil,

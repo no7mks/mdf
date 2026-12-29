@@ -781,3 +781,52 @@ modules:
 		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
 	}
 }
+
+func TestHooksConfigParseAndReject(t *testing.T) {
+	// Positive: parses and normalizes post_start / pre_finish paths.
+	cfg, err := ParseRepoConfigBytes([]byte(`
+trunk: v4
+hooks:
+  post_start: "./.mdf/hooks/post-start.md"
+  pre_finish: ".mdf/hooks/sub/../pre-finish.md"
+`))
+	if err != nil {
+		t.Fatalf("ParseRepoConfigBytes(hooks) failed: %v", err)
+	}
+	if cfg.Hooks.PostStart != ".mdf/hooks/post-start.md" || cfg.Hooks.PreFinish != ".mdf/hooks/pre-finish.md" {
+		t.Fatalf("unexpected normalized hooks: %+v", cfg.Hooks)
+	}
+	if cfg.Hooks.IsEmpty() {
+		t.Fatalf("expected non-empty hooks")
+	}
+
+	// Positive: empty hooks config.
+	emptyCfg, err := ParseRepoConfigBytes([]byte("trunk: v4\nhooks: {}\n"))
+	if err != nil {
+		t.Fatalf("ParseRepoConfigBytes(empty hooks) failed: %v", err)
+	}
+	if !emptyCfg.Hooks.IsEmpty() {
+		t.Fatalf("expected empty hooks, got %+v", emptyCfg.Hooks)
+	}
+
+	// #103 negative: invalid repo-scope hooks entries.
+	for _, bad := range []string{
+		"trunk: v4\nhooks: not-a-map\n",
+		"trunk: v4\nhooks:\n  post_merge: .mdf/hooks/m.md\n",
+		"trunk: v4\nhooks:\n  model: opus\n",
+		"trunk: v4\nhooks:\n  harness: codex\n",
+		"trunk: v4\nhooks:\n  effort: high\n",
+		"trunk: v4\nhooks:\n  post_start: \"\"\n",
+		"trunk: v4\nhooks:\n  post_start: /abs/rule.md\n",
+		"trunk: v4\nhooks:\n  pre_finish: ../escape.md\n",
+		"trunk: v4\nhooks:\n  post_start: .\n",
+		"trunk: v4\nhooks:\n  post_start: .mdf\\\\rule.md\n",
+	} {
+		_, err := ParseRepoConfigBytes([]byte(bad))
+		testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+	}
+
+	// #103 negative: hooks forbidden in User-Scope config.
+	_, err = ParseUserConfigBytes([]byte("hooks:\n  post_start: .mdf/hooks/post-start.md\n"))
+	testutil.AssertErrCode(t, err, errcode.ErrConfigInvalid)
+}

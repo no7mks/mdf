@@ -30,7 +30,7 @@ func newMergeCommand(deps prWatchDeps) Command {
 		Name:    "merge",
 		Group:   "delivery",
 		Summary: "在 Candidate H 门禁全绿后执行本地 --no-ff 合入（local）或经 6 项身份核验的远端 PR 合入（pr）",
-		Usage:   "mdf merge [--into <ref>] [-m <msg>] [--pr <num>] [--repo <o/r>] [--method <merge|squash|rebase>] [--partial] [--require-test <mod>:<test>...] [--sudo <reason>] [--dry-run]",
+		Usage:   "mdf merge [--into <ref>] [-m <msg>] [--pr <num>] [--repo <o/r>] [--method <merge|squash|rebase>] [--partial] [--require-test <mod>:<test>...] [--pre-finish-handled] [--sudo <reason>] [--dry-run]",
 		Run: func(ctx *Context, args []string) error {
 			return runMerge(ctx, args, deps)
 		},
@@ -38,16 +38,18 @@ func newMergeCommand(deps prWatchDeps) Command {
 }
 
 type mergeCLIArgs struct {
-	into         string
-	message      string
-	prNumber     int
-	repoSlug     string
-	repoRef      forge.RepoRef
-	method       string
-	sudo         string
-	dryRun       bool
-	partial      bool
-	requireTests []workitem.RegressionSpec
+	into             string
+	message          string
+	prNumber         int
+	repoSlug         string
+	repoRef          forge.RepoRef
+	method           string
+	sudo             string
+	sudoSpan         argSpan
+	dryRun           bool
+	preFinishHandled bool
+	partial          bool
+	requireTests     []workitem.RegressionSpec
 }
 
 func parseMergeArgs(args []string) (mergeCLIArgs, error) {
@@ -108,6 +110,7 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 			}
 			out.method = val
 		case "--sudo":
+			start := fc.i
 			val, err := fc.valueOnce(name, inline, hasInline)
 			if err != nil {
 				return mergeCLIArgs{}, err
@@ -116,11 +119,17 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 				return mergeCLIArgs{}, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 			}
 			out.sudo = strings.TrimSpace(val)
+			out.sudoSpan = argSpan{set: true, start: start, end: fc.i + 1}
 		case "--dry-run":
 			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
 			}
 			out.dryRun = true
+		case preFinishHandledFlag:
+			if err := fc.boolFlag(name, hasInline); err != nil {
+				return mergeCLIArgs{}, err
+			}
+			out.preFinishHandled = true
 		case "--partial":
 			if err := fc.boolFlag(name, hasInline); err != nil {
 				return mergeCLIArgs{}, err
@@ -140,18 +149,20 @@ func parseMergeArgs(args []string) (mergeCLIArgs, error) {
 }
 
 type mergeCommandOutput struct {
-	Status        string           `json:"status"` // "merged", "already_merged", "dry_run"
-	DryRun        bool             `json:"dry_run,omitempty"`
-	FetchSkipped  bool             `json:"fetch_skipped,omitempty"`
-	AlreadyMerged bool             `json:"already_merged,omitempty"`
-	FinalCheckMs  int64            `json:"final_check_ms,omitempty"`
-	NextStage     route.Stage      `json:"next_stage,omitempty"`
-	Branch        string           `json:"branch"`
-	TargetRef     string           `json:"target_ref"`
-	HeadOID       string           `json:"head_oid"`
-	Merge         *pr.MergeResult  `json:"merge,omitempty"`
-	Landing       *pr.LandingState `json:"landing,omitempty"`
-	Route         route.Plan       `json:"route"`
+	Status          string           `json:"status"` // "merged", "already_merged", "dry_run"
+	DryRun          bool             `json:"dry_run,omitempty"`
+	FetchSkipped    bool             `json:"fetch_skipped,omitempty"`
+	AlreadyMerged   bool             `json:"already_merged,omitempty"`
+	FinalCheckMs    int64            `json:"final_check_ms,omitempty"`
+	NextStage       route.Stage      `json:"next_stage,omitempty"`
+	Branch          string           `json:"branch"`
+	TargetRef       string           `json:"target_ref"`
+	HeadOID         string           `json:"head_oid"`
+	Merge           *pr.MergeResult  `json:"merge,omitempty"`
+	Landing         *pr.LandingState `json:"landing,omitempty"`
+	FollowupArgs    []string         `json:"followup_args,omitempty"`
+	FollowupCommand string           `json:"followup_command,omitempty"`
+	Route           route.Plan       `json:"route"`
 }
 
 func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
@@ -298,18 +309,22 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		}
 
 		plan, err := route.Evaluate(bg, route.Input{
-			Mode:            route.ModeGateH,
-			Repo:            repo,
-			EffectiveConfig: eff,
-			Probe:           probeRes,
-			Projection:      proj,
-			DeliverySlug:    slug,
-			RequiredTests:   reqTests,
-			GitRunner:       gitRunner,
-			Loader:          loader,
+			Mode:             route.ModeGateH,
+			Repo:             repo,
+			EffectiveConfig:  eff,
+			Probe:            probeRes,
+			Projection:       proj,
+			DeliverySlug:     slug,
+			RequiredTests:    reqTests,
+			PreFinishHandled: parsed.preFinishHandled,
+			GitRunner:        gitRunner,
+			Loader:           loader,
 		})
 		if err != nil {
 			return err
+		}
+		if plan.NextStage == route.StagePreFinish {
+			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, eff.Repo.MergeMode == "pr")
 		}
 		if err := gateHBlockError(plan, reqTests); err != nil {
 			return err
@@ -399,20 +414,73 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 	}
 
 	plan, err := evaluateGateHWithOptionalSudo(bg, route.Input{
-		Mode:            route.ModeGateH,
-		Repo:            repo,
-		EffectiveConfig: eff,
-		Probe:           probeRes,
-		Projection:      proj,
-		DeliverySlug:    slug,
-		RequiredTests:   reqTests,
-		GitRunner:       gitRunner,
-		Loader:          loader,
+		Mode:             route.ModeGateH,
+		Repo:             repo,
+		EffectiveConfig:  eff,
+		Probe:            probeRes,
+		Projection:       proj,
+		DeliverySlug:     slug,
+		RequiredTests:    reqTests,
+		PreFinishHandled: parsed.preFinishHandled,
+		GitRunner:        gitRunner,
+		Loader:           loader,
 	}, parsed.sudo)
 	if err != nil {
 		return err
 	}
 
+	didFresh := false
+	if plan.NextStage == route.StagePreFinish {
+		if eff.Repo.MergeMode == "pr" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+			land, freshTip, fetched, _, _, lErr := detectDeliverLanding(bg, deliverLandingInput{
+				WorkDir:      repo.Root,
+				MergeMode:    "pr",
+				Remote:       "origin",
+				Branch:       probeRes.Branch,
+				TargetRef:    eff.TargetRef,
+				LocalHeadOID: probeRes.HeadOID,
+				InitialBase:  meta.BaseOID,
+				PRNumber:     parsed.prNumber,
+				IsShallow:    repo.IsShallow,
+				Probe:        probeRes,
+				Projection:   proj,
+				Exec:         execRunner,
+				GetPRClient:  func() (forge.PRClient, error) { return client, clientErr },
+			})
+			didFresh = fetched
+			if lErr == nil && land != nil && canShortCircuit(*land) {
+				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
+			}
+			if lErr == nil && didFresh {
+				if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip); cbErr != nil {
+					return cbErr
+				} else if changed {
+					probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+					if err != nil {
+						return err
+					}
+					plan, err = route.Evaluate(bg, route.Input{
+						Mode:             route.ModeGateH,
+						Repo:             repo,
+						EffectiveConfig:  eff,
+						Probe:            probeRes,
+						Projection:       proj,
+						DeliverySlug:     slug,
+						RequiredTests:    reqTests,
+						PreFinishHandled: parsed.preFinishHandled,
+						GitRunner:        gitRunner,
+						Loader:           loader,
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if plan.NextStage == route.StagePreFinish {
+			return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, eff.Repo.MergeMode == "pr" && !didFresh)
+		}
+	}
 	if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
 		if eff.Repo.MergeMode == "pr" && plan.BlockReason == "head_gate_unclosed" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
 			if merged, fLanding, probeErr := probeRemoteMergedZeroWrite(bg, execRunner, client, repo.Root, probeRes.Branch, eff.TargetRef, probeRes.HeadOID, meta.BaseOID, parsed.prNumber, repo.IsShallow); probeErr == nil && merged && canShortCircuit(fLanding) {
@@ -483,7 +551,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 			InitialBase:  meta.BaseOID,
 			PRNumber:     parsed.prNumber,
 			IsShallow:    repo.IsShallow,
-			SkipFetch:    false,
+			SkipFetch:    didFresh,
 			Client:       client,
 			Exec:         execRunner,
 		})
@@ -492,6 +560,57 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		}
 		if canShortCircuit(freshLanding) {
 			return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, freshLanding)
+		}
+		if !didFresh {
+			if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshLanding.TargetTipOID); cbErr != nil {
+				return cbErr
+			} else if changed {
+				probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+				if err != nil {
+					return err
+				}
+				plan, err = route.Evaluate(bg, route.Input{
+					Mode:             route.ModeGateH,
+					Repo:             repo,
+					EffectiveConfig:  eff,
+					Probe:            probeRes,
+					Projection:       proj,
+					DeliverySlug:     slug,
+					RequiredTests:    reqTests,
+					PreFinishHandled: parsed.preFinishHandled,
+					GitRunner:        gitRunner,
+					Loader:           loader,
+				})
+				if err != nil {
+					return err
+				}
+				if plan.NextStage == route.StagePreFinish {
+					return writeMergePreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, false)
+				}
+				if blockErr := gateHBlockError(plan, reqTests); blockErr != nil {
+					return blockErr
+				}
+				wiCheck, wiErr = checkWorkItemBeforeWrite(bg, preWriteWorkItemInput{
+					Repo:             repo,
+					Eff:              eff,
+					Probe:            probeRes,
+					Slug:             slug,
+					RepoSlug:         parsed.repoSlug,
+					GitRunner:        gitRunner,
+					Client:           wiClient,
+					PartialClient:    partialClient,
+					ExistingPR:       existingPR,
+					BindingLoaded:    true,
+					HasBinding:       hasBinding,
+					Binding:          binding,
+					CLIPartial:       parsed.partial,
+					CLIRequireTests:  parsed.requireTests,
+					CandidateMessage: parsed.message,
+				})
+				if wiErr != nil {
+					return wiErr
+				}
+			}
 		}
 	}
 

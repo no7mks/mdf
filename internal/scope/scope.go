@@ -163,6 +163,8 @@ func ManagedPrefixes(cfg config.RepoConfig) []string {
 			add(p)
 		}
 	}
+	add(cfg.Hooks.PostStart)
+	add(cfg.Hooks.PreFinish)
 	for _, tb := range cfg.TrustBoundaries {
 		if norm, err := config.NormalizeRepoPath(tb); err == nil && (strings.Contains(norm, "/") || strings.Contains(norm, ".")) {
 			add(norm)
@@ -427,6 +429,13 @@ func isReviewRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid boo
 
 func isDesignRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
 	return matchesAnyPrefix(p, curCfg.DesignRules) || (baseValid && matchesAnyPrefix(p, baseCfg.DesignRules))
+}
+
+func isHookRulePath(p string, curCfg, baseCfg config.RepoConfig, baseValid bool) bool {
+	if p != "" && (p == curCfg.Hooks.PostStart || p == curCfg.Hooks.PreFinish) {
+		return true
+	}
+	return baseValid && p != "" && (p == baseCfg.Hooks.PostStart || p == baseCfg.Hooks.PreFinish)
 }
 
 // CollectTreeRefs collects sorted unique tree entries matching any of prefixes.
@@ -737,6 +746,7 @@ func projectCheck(curCfg, baseCfg config.RepoConfig, baseValid bool, diffs []git
 			isContractPath(p, curCfg, baseCfg, baseValid) ||
 			isReviewRulePath(p, curCfg, baseCfg, baseValid) ||
 			isDesignRulePath(p, curCfg, baseCfg, baseValid) ||
+			isHookRulePath(p, curCfg, baseCfg, baseValid) ||
 			isExplicitModuleDocPath(p, curCfg, baseCfg, baseValid) ||
 			p == ".mdf/config.yaml" ||
 			p == ".agents/skills/mdf" || strings.HasPrefix(p, ".agents/skills/mdf/") ||

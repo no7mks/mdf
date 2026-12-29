@@ -37,7 +37,7 @@ func newPublishCommand(deps publishDeps) Command {
 		Name:    "publish",
 		Group:   "delivery",
 		Summary: "在全量检查与远端精确提交 CI 通过后对固定发布提交 R 或维护线落点 M 打 annotated SemVer tag 并推送",
-		Usage:   "mdf publish [<ver>] [--target <support/M.m>] [--repo <o/r>] [--no-watch] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--sudo <reason>] [--dry-run]",
+		Usage:   "mdf publish [<ver>] [--target <support/M.m>] [--repo <o/r>] [--no-watch] [--require-checks] [--allow-skipped] [--timeout <d>] [--interval <d>] [--pre-finish-handled] [--sudo <reason>] [--dry-run]",
 		Run: func(ctx *Context, args []string) error {
 			return runPublish(ctx, args, deps)
 		},
@@ -45,17 +45,19 @@ func newPublishCommand(deps publishDeps) Command {
 }
 
 type publishCLIArgs struct {
-	version       string
-	target        string
-	repoSlug      string
-	repoRef       forge.RepoRef
-	noWatch       bool
-	requireChecks bool
-	allowSkipped  bool
-	timeout       time.Duration
-	interval      time.Duration
-	sudo          string
-	dryRun        bool
+	version          string
+	target           string
+	repoSlug         string
+	repoRef          forge.RepoRef
+	noWatch          bool
+	requireChecks    bool
+	allowSkipped     bool
+	timeout          time.Duration
+	interval         time.Duration
+	sudo             string
+	sudoSpan         argSpan
+	dryRun           bool
+	preFinishHandled bool
 }
 
 func parsePublishArgs(args []string) (publishCLIArgs, error) {
@@ -65,10 +67,11 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		pos  []string
 	)
 	boolFlags := map[string]*bool{
-		"--no-watch":       &out.noWatch,
-		"--require-checks": &out.requireChecks,
-		"--allow-skipped":  &out.allowSkipped,
-		"--dry-run":        &out.dryRun,
+		"--no-watch":         &out.noWatch,
+		"--require-checks":   &out.requireChecks,
+		"--allow-skipped":    &out.allowSkipped,
+		"--dry-run":          &out.dryRun,
+		preFinishHandledFlag: &out.preFinishHandled,
 	}
 	parsePositiveDur := func(name, val string) (time.Duration, error) {
 		d, err := time.ParseDuration(val)
@@ -101,6 +104,7 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 		}
 		switch name {
 		case "--target", "--repo", "--timeout", "--interval", "--sudo":
+			start := i
 			seen[name] = true
 			val, err := extractFlagValue(args, raw, name, &i)
 			if err != nil {
@@ -131,6 +135,7 @@ func parsePublishArgs(args []string) (publishCLIArgs, error) {
 					return out, errcode.New(errcode.ErrInvalidUsage, "flag --sudo requires a non-empty reason")
 				}
 				out.sudo = strings.TrimSpace(val)
+				out.sudoSpan = argSpan{set: true, start: start, end: i + 1}
 			}
 		default:
 			return out, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unknown flag %q for publish", raw))
@@ -270,14 +275,15 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 
 	slug := deriveDeliverySlug(probeRes.Branch)
 	plan, err := evaluateGateHWithOptionalSudo(bg, route.Input{
-		Mode:            route.ModeGateH,
-		Repo:            repo,
-		EffectiveConfig: eff,
-		Probe:           probeRes,
-		Projection:      proj,
-		DeliverySlug:    slug,
-		GitRunner:       gitRunner,
-		Loader:          loader,
+		Mode:             route.ModeGateH,
+		Repo:             repo,
+		EffectiveConfig:  eff,
+		Probe:            probeRes,
+		Projection:       proj,
+		DeliverySlug:     slug,
+		PreFinishHandled: parsed.preFinishHandled,
+		GitRunner:        gitRunner,
+		Loader:           loader,
 	}, parsed.sudo)
 	if err != nil {
 		return err
@@ -285,6 +291,9 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 
 	// Already published on exact commit R -> fall through to release.Publish for idempotent already_published check!
 	alreadyLockedAtHead := plan.Release != nil && plan.Release.PublishedCommit != "" && plan.Release.PublishedCommit == probeRes.HeadOID
+	if !alreadyLockedAtHead && plan.NextStage == route.StagePreFinish {
+		return writePublishPreFinishOutput(ctx.Stdout, args, parsed, bareVer, probeRes, eff.TargetRef, plan)
+	}
 	if !alreadyLockedAtHead && plan.BlockReason == "release_manual_unconfirmed" {
 		var items []string
 		followup := ""

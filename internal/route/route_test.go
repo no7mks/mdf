@@ -2,6 +2,7 @@ package route_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,9 +14,12 @@ import (
 	"github.com/no7mks/mdf/internal/errcode"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/pr"
+	"github.com/no7mks/mdf/internal/review"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/scope"
 	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/worktree"
 )
 
 func runGitRoute(t *testing.T, dir string, args ...string) string {
@@ -574,4 +578,353 @@ func TestEvaluateRequiredTestsSkipDigestInvalidation(t *testing.T) {
 	if pWithReq.Verify.Status != route.GatePending || pWithReq.Verify.Reason != "verify_required" || pWithReq.Verify.Digest == pNoReq.Verify.Digest || len(pWithReq.Verify.UnmetRequiredTests) != 1 || pWithReq.Verify.UnmetRequiredTests[0].Status != "not_recorded" {
 		t.Fatalf("adding required test must invalidate old !sudo skip digest: noReq=%+v withReq=%+v", pNoReq.Verify, pWithReq.Verify)
 	}
+}
+
+func TestEvaluatePreFinishGateAndOrder(t *testing.T) {
+	if st, err := route.NormalizeStage("pre-finish"); err != nil || st != route.StagePreFinish {
+		t.Fatalf("NormalizeStage(pre-finish) = %q, %v", st, err)
+	}
+	if st, err := route.NormalizeStage("pre_finish"); err != nil || st != route.StagePreFinish {
+		t.Fatalf("NormalizeStage(pre_finish) = %q, %v", st, err)
+	}
+
+	makeHookRepo := func(t *testing.T, docsNone bool, includeRule bool) string {
+		t.Helper()
+		repo := testutil.InitTempGitRepo(t)
+		docsCfg := `docs:
+      - docs/system/a.md`
+		if docsNone {
+			docsCfg = `docs: none`
+		}
+		cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    %s
+`, docsCfg)
+		writeFile := func(rel, content string) {
+			p := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(".mdf/config.yaml", cfg)
+		writeFile("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		if !docsNone {
+			writeFile("docs/system/a.md", "---\ntitle: A\ntracks:\n  - pkg/a/a.go\n---\n\n# A\n")
+		}
+		if includeRule {
+			writeFile(".mdf/hooks/pre-finish.md", "# Pre Finish\n")
+		}
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "base")
+		runGitRoute(t, repo, "branch", "-M", "main")
+		return repo
+	}
+
+	t.Run("fact empty business change stops at pre-finish then handled advances", func(t *testing.T) {
+		repo := makeHookRepo(t, true, true)
+		runGitRoute(t, repo, "checkout", "-b", "feat/pf-empty")
+		if err := os.WriteFile(filepath.Join(repo, "pkg/a/a.go"), []byte("package a\nfunc F() int { return 2 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "feat: a")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		if _, err := verify.Run(context.Background(), verify.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Candidate:       verify.CandidateWorktree,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verify.Run(context.Background(), verify.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Candidate:       verify.CandidateHead,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		crPack, _, err := review.CheckGate(context.Background(), review.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Projection:      in.Projection,
+			DeliverySlug:    "feat-pf-empty",
+			Candidate:       review.CandidateWorktree,
+		})
+		if err != nil {
+			if code, ok := errcode.CodeOf(err); !ok || code != review.ErrReviewBlocked {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := review.Record(context.Background(), review.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Projection:      in.Projection,
+			DeliverySlug:    "feat-pf-empty",
+			Candidate:       review.CandidateWorktree,
+		}, review.RecordInput{
+			CodeDigest: crPack.CodeDigest,
+			Findings:   []review.Finding{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		crHeadPack, _, err := review.CheckGate(context.Background(), review.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Projection:      in.Projection,
+			DeliverySlug:    "feat-pf-empty",
+			Candidate:       review.CandidateHead,
+		})
+		if err != nil {
+			if code, ok := errcode.CodeOf(err); !ok || code != review.ErrReviewBlocked {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err := review.Record(context.Background(), review.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Projection:      in.Projection,
+			DeliverySlug:    "feat-pf-empty",
+			Candidate:       review.CandidateHead,
+		}, review.RecordInput{
+			CodeDigest: crHeadPack.CodeDigest,
+			Findings:   []review.Finding{},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// ModeAdvance without PreFinishHandled stops at StagePreFinish.
+		p1, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1.NextStage != route.StagePreFinish || p1.PreFinish == nil || p1.PreFinish.Status != route.GatePending {
+			t.Fatalf("expected StagePreFinish pending, got %+v", p1)
+		}
+		if p1.DispatchHint == nil || p1.DispatchHint.Role != "pre_finish" || p1.DispatchHint.ReadOnly || len(p1.DispatchHint.Rules) != 1 || p1.DispatchHint.Rules[0] != ".mdf/hooks/pre-finish.md" {
+			t.Fatalf("unexpected pre_finish hint: %+v", p1.DispatchHint)
+		}
+		if p1.DispatchHint.WorktreePath != worktree.CanonicalPath(repo) {
+			t.Fatalf("worktree_path = %q, want %q", p1.DispatchHint.WorktreePath, worktree.CanonicalPath(repo))
+		}
+
+		// --until pre-finish stops exclusively.
+		inUntil := in
+		inUntil.Until = route.StagePreFinish
+		pUntil, err := route.Evaluate(context.Background(), inUntil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pUntil.StoppedUntil || pUntil.NextAction != "stopped_until" {
+			t.Fatalf("expected StoppedUntil at pre-finish, got %+v", pUntil)
+		}
+
+		// ModeGateH with unrelated dirty file in W does NOT mask StagePreFinish.
+		if err := os.WriteFile(filepath.Join(repo, "pkg/a/draft.go"), []byte("package a\n// draft\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		inGateH := makeRouteInput(t, repo, route.ModeGateH)
+		pH, err := route.Evaluate(context.Background(), inGateH)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pH.NextStage != route.StagePreFinish || pH.NextAction != "run_pre_finish" || pH.BlockReason != "pre_finish_required" || len(pH.RelevantWHDiverged) != 0 {
+			t.Fatalf("unrelated W draft must not mask StagePreFinish on H: %+v", pH)
+		}
+		_ = os.Remove(filepath.Join(repo, "pkg/a/draft.go"))
+
+		// With PreFinishHandled=true, advances cleanly past PreFinish to StagePR!
+		inHandled := makeRouteInput(t, repo, route.ModeAdvance)
+		inHandled.PreFinishHandled = true
+		p2, err := route.Evaluate(context.Background(), inHandled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p2.PreFinish == nil || p2.PreFinish.Status != route.GatePassed || p2.NextStage != route.StagePR {
+			t.Fatalf("expected PreFinish passed and NextStage=pr, got %+v", p2)
+		}
+
+		// ModeStatus is read-only and returns pre_finish hint without consuming anything.
+		snap := testutil.SnapshotDir(t, repo)
+		inStatus := makeRouteInput(t, repo, route.ModeStatus)
+		pSt, err := route.Evaluate(context.Background(), inStatus)
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap)
+		if pSt.NextStage != route.StagePreFinish || pSt.DispatchHint == nil || pSt.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("expected ModeStatus to surface pre_finish hint, got stage=%q hint=%+v", pSt.NextStage, pSt.DispatchHint)
+		}
+
+		// Remote merged short-circuits pre_finish.
+		inMerged := makeRouteInput(t, repo, route.ModeAdvance)
+		inMerged.RemoteLanding = &pr.LandingState{Merged: true}
+		pM, err := route.Evaluate(context.Background(), inMerged)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pM.RemoteMerged || pM.NextStage != route.StageCloseOut || pM.PreFinish == nil || pM.PreFinish.Status != route.GateBypassedRM {
+			t.Fatalf("expected remote merged bypass for pre_finish, got %+v", pM)
+		}
+	})
+
+	t.Run("pure docs branch has empty pre_finish gate", func(t *testing.T) {
+		repo := makeHookRepo(t, false, true)
+		runGitRoute(t, repo, "checkout", "-b", "docs/only")
+		pDoc := filepath.Join(repo, "docs/notes.md")
+		if err := os.WriteFile(pDoc, []byte("# Notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "docs: notes")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		p, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.PreFinish == nil || p.PreFinish.Status != route.GateEmpty {
+			t.Fatalf("expected empty pre_finish gate for pure docs, got %+v", p.PreFinish)
+		}
+		if p.NextStage != route.StagePR {
+			t.Fatalf("expected pure docs branch to reach StagePR without pre_finish stop, got %+v", p)
+		}
+	})
+
+	t.Run("pure doc listed in extra_inputs runs verify but does not trigger pre_finish", func(t *testing.T) {
+		repo := testutil.InitTempGitRepo(t)
+		writeFile := func(rel, content string) {
+			p := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(".mdf/config.yaml", `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    extra_inputs:
+      - docs/note.md
+    test_cmd: "true"
+    docs: none
+`)
+		writeFile("pkg/a/a.go", "package a\nfunc F() int { return 1 }\n")
+		writeFile("docs/note.md", "# Note\n")
+		writeFile(".mdf/hooks/pre-finish.md", "# Pre Finish\n")
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "base")
+		runGitRoute(t, repo, "branch", "-M", "main")
+
+		runGitRoute(t, repo, "checkout", "-b", "docs/extra-input-note")
+		writeFile("docs/note.md", "# Note Updated\n")
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "docs: update note")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		if _, err := verify.Run(context.Background(), verify.Options{
+			Repo:            in.Repo,
+			EffectiveConfig: in.EffectiveConfig,
+			Probe:           in.Probe,
+			Candidate:       verify.CandidateWorktree,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.PreFinish == nil || p.PreFinish.Status != route.GateEmpty {
+			t.Fatalf("extra_inputs pure doc must not trigger pre_finish, got %+v", p.PreFinish)
+		}
+		if p.NextStage == route.StagePreFinish {
+			t.Fatalf("unexpected StagePreFinish for pure doc extra_inputs: %+v", p)
+		}
+	})
+
+	t.Run("missing pre_finish rule emits warning but still stops pending", func(t *testing.T) {
+		repo := makeHookRepo(t, true, false)
+		runGitRoute(t, repo, "checkout", "-b", "feat/pf-missing")
+		if err := os.WriteFile(filepath.Join(repo, "pkg/a/a.go"), []byte("package a\nfunc F() int { return 3 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "feat: a")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		if _, err := verify.Run(context.Background(), verify.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Candidate: verify.CandidateWorktree}); err != nil {
+			t.Fatal(err)
+		}
+		crPack, _, _ := review.CheckGate(context.Background(), review.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Projection: in.Projection, DeliverySlug: "feat-pf-missing", Candidate: review.CandidateWorktree})
+		if _, _, err := review.Record(context.Background(), review.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Projection: in.Projection, DeliverySlug: "feat-pf-missing", Candidate: review.CandidateWorktree}, review.RecordInput{CodeDigest: crPack.CodeDigest, Findings: []review.Finding{}}); err != nil {
+			t.Fatal(err)
+		}
+
+		p, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.NextStage != route.StagePreFinish || len(p.Warnings) == 0 || !strings.Contains(strings.Join(p.Warnings, "\n"), "pre_finish rule") {
+			t.Fatalf("expected StagePreFinish + missing rule warning, got stage=%q warnings=%v", p.NextStage, p.Warnings)
+		}
+	})
+
+	t.Run("release branch with business change triggers pre_finish", func(t *testing.T) {
+		repo := makeHookRepo(t, true, true)
+		runGitRoute(t, repo, "checkout", "-b", "release/v1.0.0")
+		cl := "# Changelog\n\n## [1.0.0] - 2026-12-29\n\n### Added\n- Feature A\n"
+		if err := os.WriteFile(filepath.Join(repo, "CHANGELOG.md"), []byte(cl), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "pkg/a/a.go"), []byte("package a\nfunc F() int { return 9 }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitRoute(t, repo, "add", ".")
+		runGitRoute(t, repo, "commit", "-m", "chore(release): 1.0.0")
+
+		in := makeRouteInput(t, repo, route.ModeAdvance)
+		if _, err := verify.Run(context.Background(), verify.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Candidate: verify.CandidateWorktree, Full: true}); err != nil {
+			t.Fatal(err)
+		}
+		crPack, _, _ := review.CheckGate(context.Background(), review.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Projection: in.Projection, DeliverySlug: "release-v1.0.0", Candidate: review.CandidateWorktree})
+		if _, _, err := review.Record(context.Background(), review.Options{Repo: in.Repo, EffectiveConfig: in.EffectiveConfig, Probe: in.Probe, Projection: in.Projection, DeliverySlug: "release-v1.0.0", Candidate: review.CandidateWorktree}, review.RecordInput{CodeDigest: crPack.CodeDigest, Findings: []review.Finding{}}); err != nil {
+			t.Fatal(err)
+		}
+
+		p, err := route.Evaluate(context.Background(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Flow != "release" || p.NextStage != route.StagePreFinish || p.PreFinish == nil || p.PreFinish.Status != route.GatePending {
+			t.Fatalf("expected release StagePreFinish pending, got %+v", p)
+		}
+	})
 }

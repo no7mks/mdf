@@ -22,6 +22,10 @@ type Hint struct {
 	Scope           []string    `json:"scope,omitempty"`
 	Rules           []string    `json:"rules,omitempty"`
 	TrustBoundaries []string    `json:"trust_boundaries,omitempty"`
+	SourceWorktree  string      `json:"source_worktree,omitempty"`
+	WorktreePath    string      `json:"worktree_path,omitempty"`
+	FollowupArgs    []string    `json:"followup_args,omitempty"`
+	FollowupCommand string      `json:"followup_command,omitempty"`
 	ReadOnly        bool        `json:"read_only"`
 	Agents          []AgentPref `json:"agents,omitempty"`
 	DisclosureRule  string      `json:"disclosure_rule,omitempty"`

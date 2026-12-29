@@ -1975,3 +1975,97 @@ func TestCheckDesignRulesMissingAndRecovery(t *testing.T) {
 		t.Fatalf("recovery after restoring design_rules failed: %v", err)
 	}
 }
+
+func TestCheckHooksRulesMissingDeletedAndRecovery(t *testing.T) {
+	cfg := config.RepoConfig{
+		Present:     true,
+		Trunk:       "v4",
+		SourceRoots: []string{"pkg"},
+		FactRoots:   []string{"docs/system"},
+		Hooks: config.HooksConfig{
+			PostStart: ".mdf/hooks/post-start.md",
+			PreFinish: ".mdf/hooks/pre-finish.md",
+		},
+		Modules: map[string]config.ModuleConfig{
+			"a": {Path: "pkg/a", Docs: []string{"docs/system/a.md"}},
+		},
+	}
+	baseBlobs := map[string]string{
+		"pkg/a/a.go":               "package a\n",
+		"docs/system/a.md":         "# A\n",
+		".mdf/hooks/post-start.md": "# Post Start\n",
+		".mdf/hooks/pre-finish.md": "# Pre Finish\n",
+	}
+	missingBlobs := map[string]string{
+		"pkg/a/a.go":               "package a\n",
+		"docs/system/a.md":         "# A\n",
+		".mdf/hooks/post-start.md": "# Post Start\n",
+	}
+
+	// ModeFull catches missing hooks.pre_finish.
+	fullRep, fullErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: treeOf(missingBlobs),
+		ReadBlob:   memBlobs(missingBlobs),
+	})
+	testutil.AssertErrCode(t, fullErr, errcode.ErrCheckFailed)
+	foundPF := false
+	for _, f := range fullRep.Findings {
+		if f.Rule == check.RuleConfigRefMissing && f.Path == ".mdf/config.yaml" && strings.Contains(f.Message, "hooks.pre_finish") {
+			foundPF = true
+		}
+	}
+	if !foundPF {
+		t.Fatalf("expected ModeFull config.missing_ref for hooks.pre_finish, got %+v", fullRep.Findings)
+	}
+
+	// ModeFull rejects directory path in hooks.post_start.
+	dirBlobs := map[string]string{
+		"pkg/a/a.go":                   "package a\n",
+		"docs/system/a.md":             "# A\n",
+		".mdf/hooks/post-start.md/sub": "x\n",
+		".mdf/hooks/pre-finish.md":     "# Pre Finish\n",
+	}
+	dirRep, dirErr := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: treeOf(dirBlobs),
+		ReadBlob:   memBlobs(dirBlobs),
+	})
+	testutil.AssertErrCode(t, dirErr, errcode.ErrCheckFailed)
+	foundDir := false
+	for _, f := range dirRep.Findings {
+		if f.Rule == check.RuleConfigRefMissing && strings.Contains(f.Message, "hooks.post_start") {
+			foundDir = true
+		}
+	}
+	if !foundDir {
+		t.Fatalf("expected ModeFull rejection for directory hooks.post_start, got %+v", dirRep.Findings)
+	}
+
+	// ModeBranch catches deleted hooks.pre_finish file.
+	brRep, brErr := check.Run(check.Input{
+		Mode:       check.ModeBranch,
+		Config:     cfg,
+		BaseConfig: &cfg,
+		BaseTree:   treeOf(baseBlobs),
+		TargetTree: treeOf(missingBlobs),
+		CheckScope: scope.CheckScope{EmptyScope: false, ChangedPaths: []string{".mdf/hooks/pre-finish.md"}},
+		ReadBlob:   memBlobs(missingBlobs),
+	})
+	testutil.AssertErrCode(t, brErr, errcode.ErrCheckFailed)
+	if !hasRuleOnPath(brRep.Findings, check.RuleConfigRefMissing, ".mdf/config.yaml") {
+		t.Fatalf("expected ModeBranch config.missing_ref for deleted hooks.pre_finish, got %+v", brRep.Findings)
+	}
+
+	// Recovery passes.
+	if _, err := check.Run(check.Input{
+		Mode:       check.ModeFull,
+		Config:     cfg,
+		TargetTree: treeOf(baseBlobs),
+		ReadBlob:   memBlobs(baseBlobs),
+	}); err != nil {
+		t.Fatalf("recovery after restoring hooks rules failed: %v", err)
+	}
+}
