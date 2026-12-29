@@ -642,16 +642,24 @@ modules:
 	}
 
 	// Test fail-fast cancellation marks in-flight & queued as not_run, genuine failure as failed.
-	started := make(chan struct{}, 2)
+	p2Started := make(chan struct{})
+	var p2Once sync.Once
 	failRunner := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
 		if spec.ShellCmd == "run-p1" {
-			started <- struct{}{}
-			// Wait until p2 is also in flight, then fail p1.
-			<-started
+			// Wait one-way until p2 is actually in flight, then fail p1.
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-p2Started:
+			case <-ctx.Done():
+				return CommandResult{ExitCode: -1}, ctx.Err()
+			case <-timer.C:
+				return CommandResult{ExitCode: -1}, errors.New("timed out waiting for p2 to enter runner")
+			}
 			return CommandResult{ExitCode: 1, Stderr: []byte("p1 fail")}, nil
 		}
 		if spec.ShellCmd == "run-p2" {
-			started <- struct{}{}
+			p2Once.Do(func() { close(p2Started) })
 			<-ctx.Done()
 			return CommandResult{ExitCode: -1}, ctx.Err()
 		}
@@ -666,12 +674,20 @@ modules:
 		NoCache:         true,
 	})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	select {
+	case <-p2Started:
+	default:
+		t.Fatalf("expected p2 to enter runner before p1 failed")
+	}
 	byName := map[string]ModuleReport{}
 	for _, m := range repFF.Modules {
 		byName[m.Name] = m
 	}
 	if byName["p1"].Status != "failed" {
 		t.Fatalf("expected p1 failed, got %+v", byName["p1"])
+	}
+	if !byName["p2"].Dispatched {
+		t.Fatalf("expected in-flight p2 to have Dispatched=true, got %+v", byName["p2"])
 	}
 	for _, k := range []string{"p2", "p3", "p4", "s1", "s2"} {
 		if byName[k].Status != "not_run" || byName[k].Reason != "fail_fast_aborted" {
@@ -1476,15 +1492,23 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 	}
 
 	// Parallel bare --rerun-failed across both a & b with fail-fast: a fails, b aborted/not_run.
-	started := make(chan struct{}, 2)
+	bStarted := make(chan struct{})
+	var bOnce sync.Once
 	rerunFF := &mockRunner{fn: func(ctx context.Context, spec CommandSpec) (CommandResult, error) {
 		if len(spec.Argv) > 0 { // module a targeted_argv
-			started <- struct{}{}
-			<-started
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-bStarted:
+			case <-ctx.Done():
+				return CommandResult{ExitCode: -1}, ctx.Err()
+			case <-timer.C:
+				return CommandResult{ExitCode: -1}, errors.New("timed out waiting for b fallback runner")
+			}
 			return CommandResult{ExitCode: 1, Stdout: []byte(`{"Action":"fail","Package":"example.com/flow/pkg/a","Test":"TestBroken"}` + "\n")}, nil
 		}
 		// module b fallback shell cmd
-		started <- struct{}{}
+		bOnce.Do(func() { close(bStarted) })
 		<-ctx.Done()
 		return CommandResult{ExitCode: -1}, ctx.Err()
 	}}
@@ -1493,12 +1517,17 @@ func TestVerifyLintStepJUnitCacheAndBareRerunFlow(t *testing.T) {
 		RerunFailed: true, Jobs: 2, Runner: rerunFF,
 	})
 	testutil.AssertErrCode(t, err, ErrVerifyFailed)
+	select {
+	case <-bStarted:
+	default:
+		t.Fatalf("expected module b to enter fallback shell runner before module a failed")
+	}
 	byName := map[string]ModuleReport{}
 	for _, m := range repRFF.Modules {
 		byName[m.Name] = m
 	}
-	if byName["a"].Status != "failed" || byName["b"].Status != "not_run" || byName["b"].Reason != "fail_fast_aborted" {
-		t.Fatalf("expected rerun fail-fast a=failed b=not_run, got a=%+v b=%+v", byName["a"], byName["b"])
+	if byName["a"].Status != "failed" || byName["b"].Status != "not_run" || byName["b"].Reason != "fail_fast_aborted" || !byName["b"].Dispatched {
+		t.Fatalf("expected rerun fail-fast a=failed b=not_run(dispatched), got a=%+v b=%+v", byName["a"], byName["b"])
 	}
 
 	// Module with empty test_cmd in --rerun-failed -> ErrVerifyFailed no_runnable_verify_commands.
