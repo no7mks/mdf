@@ -88,7 +88,6 @@ func SnapshotDir(tb TB, root string) DirSnapshot {
 type snapshotFile struct {
 	path string
 	rel  string
-	mode fs.FileMode
 }
 
 const (
@@ -96,18 +95,8 @@ const (
 	snapshotMaxWorkers          = 4
 )
 
-func snapshotRegularFile(f snapshotFile) (Entry, error) {
-	if f.mode != 0 {
-		// Fallback path for filesystems where DirEntry.Type returns unknown.
-		data, err := os.ReadFile(f.path)
-		if err != nil {
-			return Entry{}, err
-		}
-		sum := sha256.Sum256(data)
-		return Entry{Mode: f.mode, SHA256: hex.EncodeToString(sum[:])}, nil
-	}
-
-	fp, err := os.Open(f.path)
+func snapshotRegularFile(path string) (Entry, error) {
+	fp, err := os.Open(path)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -119,13 +108,13 @@ func snapshotRegularFile(f snapshotFile) (Entry, error) {
 	mode := info.Mode()
 	if !mode.IsRegular() {
 		_ = fp.Close()
-		info, err = os.Lstat(f.path)
+		info, err = os.Lstat(path)
 		if err != nil {
 			return Entry{}, err
 		}
 		mode = info.Mode()
 		if mode&os.ModeSymlink != 0 {
-			target, err := os.Readlink(f.path)
+			target, err := os.Readlink(path)
 			if err != nil {
 				return Entry{}, err
 			}
@@ -146,19 +135,19 @@ func snapshotRegularFile(f snapshotFile) (Entry, error) {
 }
 
 func snapshotDir(root string) (DirSnapshot, error) {
-	root = filepath.Clean(root)
 	entries := make(map[string]Entry)
 	var files []snapshotFile
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel := "."
-		if path != root {
-			rel = filepath.ToSlash(strings.TrimPrefix(path[len(root):], string(os.PathSeparator)))
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
 		}
+		relSlash := filepath.ToSlash(rel)
 		if d.Type().IsRegular() {
-			files = append(files, snapshotFile{path: path, rel: rel})
+			files = append(files, snapshotFile{path: path, rel: relSlash})
 			return nil
 		}
 		info, err := d.Info()
@@ -168,15 +157,15 @@ func snapshotDir(root string) (DirSnapshot, error) {
 		mode := info.Mode()
 		switch {
 		case mode.IsRegular():
-			files = append(files, snapshotFile{path: path, rel: rel, mode: mode})
+			files = append(files, snapshotFile{path: path, rel: relSlash})
 		case mode&os.ModeSymlink != 0:
 			target, err := os.Readlink(path)
 			if err != nil {
 				return err
 			}
-			entries[rel] = Entry{Mode: mode, LinkTarget: target}
+			entries[relSlash] = Entry{Mode: mode, LinkTarget: target}
 		default:
-			entries[rel] = Entry{Mode: mode}
+			entries[relSlash] = Entry{Mode: mode}
 		}
 		return nil
 	})
@@ -193,7 +182,7 @@ func snapshotDir(root string) (DirSnapshot, error) {
 	}
 	if len(files) < snapshotConcurrentThreshold || workers <= 1 {
 		for _, f := range files {
-			e, err := snapshotRegularFile(f)
+			e, err := snapshotRegularFile(f.path)
 			if err != nil {
 				return DirSnapshot{}, err
 			}
@@ -215,7 +204,7 @@ func snapshotDir(root string) (DirSnapshot, error) {
 				if i >= len(files) {
 					return
 				}
-				e, err := snapshotRegularFile(files[i])
+				e, err := snapshotRegularFile(files[i].path)
 				if err != nil {
 					errs[i] = err
 					continue

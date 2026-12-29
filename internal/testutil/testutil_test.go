@@ -642,3 +642,54 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 		}
 	})
 }
+
+func TestSnapshotDirRootSemantics(t *testing.T) {
+	if dir := os.Getenv("TESTUTIL_SNAPSHOT_ROOT_DIR"); dir != "" {
+		for _, root := range []string{".", "./", dir, dir + string(os.PathSeparator), ""} {
+			rec := &recordingTB{}
+			snap := testutil.SnapshotDir(rec, root)
+			if root == "" {
+				if len(rec.fatals) != 1 {
+					t.Fatalf("SnapshotDir(\"\") expected fatal error, got fatals=%v entries=%d", rec.fatals, len(snap.Entries))
+				}
+				continue
+			}
+			if len(rec.fatals) != 0 {
+				t.Fatalf("SnapshotDir(%q) unexpected fatal: %v", root, rec.fatals)
+			}
+			want := serialSnapshotRef(t, root)
+			if !reflect.DeepEqual(snap, want) {
+				t.Fatalf("SnapshotDir(%q) diverged from serialSnapshotRef: got=%v want=%v", root, snap.Entries, want.Entries)
+			}
+			for _, wantKey := range []string{".", "ab", "cb", "ln"} {
+				if _, ok := snap.Entries[wantKey]; !ok {
+					t.Fatalf("SnapshotDir(%q) missing key %q", root, wantKey)
+				}
+			}
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"ab": "payload-ab\n",
+		"cb": "payload-cb\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/nonexistent/rel-link", filepath.Join(dir, "ln")); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "-test.run=^TestSnapshotDirRootSemantics$")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "TESTUTIL_SNAPSHOT_ROOT_DIR="+dir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("root semantics subprocess failed: %v\n%s", err, out)
+	}
+}
