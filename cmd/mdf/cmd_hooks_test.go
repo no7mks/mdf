@@ -18,6 +18,7 @@ import (
 	"github.com/no7mks/mdf/internal/pr"
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/testutil"
+	"github.com/no7mks/mdf/internal/verify"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
@@ -689,8 +690,8 @@ modules:
 		runGitDel(t, repo, "add", ".")
 		runGitDel(t, repo, "commit", "-m", "chore(release): 1.2.0")
 
-		if code, out, errS := runInProcCLI(reg, repo, "verify", "--full"); code != 0 || errS != "" {
-			t.Fatalf("verify --full failed: code=%d out=%q err=%q", code, out, errS)
+		if code, out, errS := runInProcCLI(reg, repo, "verify", "--release"); code != 0 || errS != "" {
+			t.Fatalf("verify --release failed: code=%d out=%q err=%q", code, out, errS)
 		}
 		passVerifyAndCRInProc(t, reg, repo)
 
@@ -1433,6 +1434,448 @@ modules:
 					t.Fatalf("expected verify count == 1, got %q", string(cnt))
 				}
 			})
+		}
+	})
+}
+
+func TestHooksCLI_Release172Integration(t *testing.T) {
+	recordCRAndFA := func(t *testing.T, reg *Registry, dir string) {
+		t.Helper()
+		c, o, e := runInProcCLI(reg, dir, "cr", "--candidate", "head")
+		if c != 0 || e != "" {
+			t.Fatalf("cr --candidate head failed: code=%d out=%q err=%q", c, o, e)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+				EmptyScope bool   `json:"empty_scope"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(o), &crEnv)
+		if !crEnv.Data.EmptyScope && crEnv.Data.CodeDigest != "" {
+			rec := filepath.Join(t.TempDir(), "cr.json")
+			if err := os.WriteFile(rec, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if c, o, e = runInProcCLI(reg, dir, "cr", "--candidate", "head", "--record", rec); c != 0 || e != "" {
+				t.Fatalf("cr --record failed: code=%d out=%q err=%q", c, o, e)
+			}
+		}
+		if c, o, e = runInProcCLI(reg, dir, "fa", "--candidate", "head", "--record-clean"); c != 0 || e != "" {
+			t.Fatalf("fa --record-clean failed: code=%d out=%q err=%q", c, o, e)
+		}
+	}
+
+	t.Run("release pre_finish and manual order plus new candidate H invalidation", func(t *testing.T) {
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+verification:
+  release:
+    manual:
+      - tests/playbooks/rel.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+		writeFileDel(t, repo, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nManual check.\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: add manual playbook")
+		runGitDel(t, repo, "push", "origin", "main")
+		reg := buildHookTestRegistry(nil)
+
+		runGitDel(t, repo, "checkout", "-b", "release/v1.2.0")
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.2.0] - 2026-12-29\n\n### Added\n- A\n")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 12 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore(release): 1.2.0")
+
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		recordCRAndFA(t, reg, repo)
+
+		// 1) Un-handled publish --dry-run and deliver --yolo must stop at StagePreFinish FIRST (zero tag/push).
+		snapRepo := testutil.SnapshotDir(t, repo)
+		snapOrigin := testutil.SnapshotDir(t, origin)
+		code, out, errS := runInProcCLI(reg, repo, "publish", "--dry-run")
+		if code != 0 || errS != "" {
+			t.Fatalf("publish --dry-run pre_finish failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+		testutil.AssertRepoUnchanged(t, origin, snapOrigin)
+		envP, dataP := decodeHintEnvelope(t, out)
+		if dataP["status"] != "awaiting_agent" || envP.DispatchHint == nil || envP.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("expected publish to stop at pre_finish first, got %s", out)
+		}
+
+		code, out, errS = runInProcCLI(reg, repo, "deliver", "--yolo")
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver --yolo pre_finish failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+		testutil.AssertRepoUnchanged(t, origin, snapOrigin)
+		envD, dataD := decodeHintEnvelope(t, out)
+		if dataD["status"] != "awaiting_agent" || envD.DispatchHint == nil || envD.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("expected deliver --yolo to stop at pre_finish first, got %s", out)
+		}
+		fDeliver := jsonStrSlice(dataD["followup_args"])
+		if !slices.Contains(fDeliver, "--pre-finish-handled") {
+			t.Fatalf("expected deliver followup_args to contain --pre-finish-handled: %v", fDeliver)
+		}
+
+		// 2) Handled but NOT confirmed -> release_manual_unconfirmed, confirmation_args has NO --pre-finish-handled/--yolo/--sudo.
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--pre-finish-handled")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(errS, "mdf verify --release --confirm-manual") {
+			t.Fatalf("expected manual confirm guidance in publish error, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+		testutil.AssertRepoUnchanged(t, origin, snapOrigin)
+
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--sudo", "dropme", "--pre-finish-handled")
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+
+		code, out, errS = runInProcCLI(reg, repo, "deliver", "--yolo", "--sudo", "dropme", "--pre-finish-handled")
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, snapRepo)
+
+		code, out, errS = runInProcCLI(reg, repo, fDeliver...)
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver --yolo --pre-finish-handled failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dataM := decodeHintEnvelope(t, out)
+		routeM, _ := dataM["route"].(map[string]any)
+		if dataM["status"] != "awaiting_confirmation" || routeM["block_reason"] != "release_manual_unconfirmed" {
+			t.Fatalf("expected release_manual_unconfirmed awaiting_confirmation, got %s", out)
+		}
+		if len(jsonStrSlice(dataM["followup_args"])) != 0 {
+			t.Fatalf("release_manual_unconfirmed must not set followup_args: %s", out)
+		}
+		wantManualConfirm := []string{"verify", "--release", "--confirm-manual"}
+		if got := jsonStrSlice(dataM["confirmation_args"]); !slices.Equal(got, wantManualConfirm) {
+			t.Fatalf("confirmation_args = %v, want %v", got, wantManualConfirm)
+		}
+
+		// 3) Confirm manual -> resume with same --pre-finish-handled reaches publish confirmation / dry_run with no second pre_finish.
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release", "--confirm-manual"); c != 0 || e != "" {
+			t.Fatalf("verify --release --confirm-manual failed: code=%d out=%q err=%q", c, o, e)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "deliver", "--pre-finish-handled")
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver --pre-finish-handled after confirm failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		envPubConf, dataPubConf := decodeHintEnvelope(t, out)
+		if dataPubConf["status"] != "awaiting_confirmation" || envPubConf.DispatchHint != nil {
+			t.Fatalf("expected publish awaiting_confirmation without second pre_finish, got %s", out)
+		}
+		pubConfArgs := jsonStrSlice(dataPubConf["confirmation_args"])
+		if len(pubConfArgs) < 2 || pubConfArgs[0] != "publish" || !slices.Contains(pubConfArgs, "--pre-finish-handled") ||
+			slices.Contains(pubConfArgs, "--yolo") || slices.Contains(pubConfArgs, "--sudo") {
+			t.Fatalf("unexpected publish confirmation_args: %v", pubConfArgs)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--pre-finish-handled")
+		if code != 0 || errS != "" {
+			t.Fatalf("publish --dry-run --pre-finish-handled after confirm failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		envDry, dataDry := decodeHintEnvelope(t, out)
+		if dataDry["status"] != "dry_run" || envDry.DispatchHint != nil {
+			t.Fatalf("expected dry_run with no repeated hint, got %s", out)
+		}
+
+		// 4) pre_finish rule edits business code -> new candidate H2 invalidates BOTH verify --release cache and manual confirmation.
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 120 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: pre_finish edit H2")
+		snapH2 := testutil.SnapshotDir(t, repo)
+
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--pre-finish-handled")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(errS, `"verify"`) {
+			t.Fatalf("expected H2 publish blocked at verify, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapH2)
+
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("H2 verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		recordCRAndFA(t, reg, repo)
+		snapH2AfterV := testutil.SnapshotDir(t, repo)
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--pre-finish-handled")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrDeliveryBlocked)
+		if !strings.Contains(errS, "mdf verify --release --confirm-manual") {
+			t.Fatalf("expected H2 publish blocked at manual confirmation after old confirm invalidated, got %q", errS)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snapH2AfterV)
+
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release", "--confirm-manual"); c != 0 || e != "" {
+			t.Fatalf("H2 verify --release --confirm-manual failed: code=%d out=%q err=%q", c, o, e)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run", "--pre-finish-handled")
+		if code != 0 || errS != "" {
+			t.Fatalf("H2 publish --dry-run recovery failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		if _, d := decodeHintEnvelope(t, out); d["status"] != "dry_run" {
+			t.Fatalf("expected dry_run on H2 recovery, got %s", out)
+		}
+	})
+
+	t.Run("pure archive release runs 172 checks without pre_finish stop", func(t *testing.T) {
+		covPctFile := filepath.Join(t.TempDir(), "pct.txt")
+		writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "85\n")
+		script := "#!/bin/sh\nset -eu\npct=$(cat \"" + covPctFile + "\")\n" +
+			"if [ -n \"${MDF_COVERAGE_OUT:-}\" ]; then printf '{\"metrics\":{\"lines\":{\"covered\":%s,\"total\":100}}}\\n' \"$pct\" > \"$MDF_COVERAGE_OUT\"; fi\n"
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+verification:
+  release:
+    coverage_targets:
+      lines: 90
+    manual:
+      - tests/playbooks/rel.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh scripts/cov.sh $MDF_COVERAGE_OUT"
+    docs: none
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		writeFileDel(t, repo, "scripts/cov.sh", script)
+		writeFileDel(t, repo, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nManual check.\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: add cov and playbook")
+		runGitDel(t, repo, "push", "origin", "main")
+		reg := buildHookTestRegistry(nil)
+
+		runGitDel(t, repo, "checkout", "-b", "release/v1.3.0")
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.3.0] - 2026-12-29\n\n### Added\n- Archive\n")
+		writeFileDel(t, repo, "changes/1.3.0/item.md", "---\ncategory: Added\n---\n\n- archive item\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore(release): 1.3.0 archive")
+
+		code, out, errS := runInProcCLI(reg, repo, "verify", "--release")
+		if code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) || !strings.Contains(out, `"coverage_below_threshold"`) {
+			t.Fatalf("expected 85%% coverage_below_threshold verify --release failure, got code=%d out=%q err=%q", code, out, errS)
+		}
+		writeFileDel(t, filepath.Dir(covPctFile), filepath.Base(covPctFile), "92\n")
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("92%% verify --release recovery failed: code=%d out=%q err=%q", c, o, e)
+		}
+
+		// Without --pre-finish-handled, pure archive release must show pre_finish=empty and stop at manual confirmation.
+		code, out, errS = runInProcCLI(reg, repo, "deliver", "--yolo")
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver --yolo pure archive failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, data := decodeHintEnvelope(t, out)
+		routeMap, _ := data["route"].(map[string]any)
+		pfMap, _ := routeMap["pre_finish"].(map[string]any)
+		if pfMap["status"] != "empty" || routeMap["block_reason"] != "release_manual_unconfirmed" {
+			t.Fatalf("expected pure archive pre_finish=empty and block_reason=release_manual_unconfirmed, got %s", out)
+		}
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release", "--confirm-manual"); c != 0 || e != "" {
+			t.Fatalf("verify --release --confirm-manual failed: code=%d out=%q err=%q", c, o, e)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "publish", "--dry-run")
+		if code != 0 || errS != "" {
+			t.Fatalf("pure archive publish --dry-run failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		if env, d := decodeHintEnvelope(t, out); d["status"] != "dry_run" || env.DispatchHint != nil {
+			t.Fatalf("expected dry_run without pre_finish hint, got %s", out)
+		}
+	})
+
+	t.Run("support maintenance line ignores pre_finish and enforces 172 guards", func(t *testing.T) {
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-29\n\n### Added\n- init\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: changelog 1.1.0")
+		runGitDel(t, repo, "push", "origin", "main")
+		runGitDel(t, repo, "checkout", "-b", "support/1.1")
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.1.1] - 2026-12-29\n\n### Fixed\n- patch\n\n## [1.1.0] - 2026-12-29\n\n### Added\n- init\n")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 111 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "fix: patch 1.1.1")
+		runGitDel(t, repo, "push", "-u", "origin", "support/1.1")
+		supHead := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "HEAD"))
+		reg := buildHookTestRegistry(nil)
+
+		// Unmerged patch branch must be rejected with ERR_NOT_MERGED (zero tag/bare mutation).
+		runGitDel(t, repo, "checkout", "-b", "fix/unmerged-111")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 112 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "fix: unmerged")
+		snapPatch := testutil.SnapshotDir(t, repo)
+		snapOrigin := testutil.SnapshotDir(t, origin)
+		code, out, errS := runInProcCLI(reg, repo, "publish", "1.1.1", "--target", "support/1.1")
+		testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrNotMerged)
+		testutil.AssertRepoUnchanged(t, repo, snapPatch)
+		testutil.AssertRepoUnchanged(t, origin, snapOrigin)
+
+		// Switch back to support/1.1 (M): --sudo must be rejected by #172; verified M publishes dry_run without pre_finish!
+		runGitDel(t, repo, "checkout", "support/1.1")
+		if got := strings.TrimSpace(runGitDel(t, repo, "rev-parse", "HEAD")); got != supHead {
+			t.Fatalf("unexpected support HEAD %s != %s", got, supHead)
+		}
+		snapSup := testutil.SnapshotDir(t, repo)
+		code, out, errS = runInProcCLI(reg, repo, "publish", "1.1.1", "--target", "support/1.1", "--sudo", "nope")
+		testutil.AssertExitErrCode(t, code, out, errS, 2, errcode.ErrInvalidUsage)
+		testutil.AssertRepoUnchanged(t, repo, snapSup)
+		testutil.AssertRepoUnchanged(t, origin, snapOrigin)
+
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("support verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		code, out, errS = runInProcCLI(reg, repo, "publish", "1.1.1", "--target", "support/1.1", "--dry-run")
+		if code != 0 || errS != "" {
+			t.Fatalf("support publish --dry-run failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		if env, d := decodeHintEnvelope(t, out); d["status"] != "dry_run" || env.DispatchHint != nil {
+			t.Fatalf("support publish must not trigger pre_finish hook, got %s", out)
+		}
+	})
+
+	t.Run("until stage ordinals on release and daily flows", func(t *testing.T) {
+		if !(route.StageOrdinalForFlow("release", route.StagePreFinish) < route.StageOrdinalForFlow("release", route.StageFact) &&
+			route.StageOrdinalForFlow("release", route.StageFact) < route.StageOrdinalForFlow("release", route.StagePublish)) {
+			t.Fatalf("expected release ordinals pre-finish < fact < publish")
+		}
+		cfg := `trunk: main
+merge_mode: local
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+verification:
+  release:
+    manual:
+      - tests/playbooks/rel.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs:
+      - docs/system/a.md
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		writeFileDel(t, repo, "docs/system/a.md", "# a\n\nTracks [a.go](../../pkg/a/a.go).\n")
+		writeFileDel(t, repo, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nManual check.\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore: playbook")
+		runGitDel(t, repo, "push", "origin", "main")
+		reg := buildHookTestRegistry(nil)
+
+		// Daily flow --until verify / code-review / pre-finish / fact
+		runGitDel(t, repo, "checkout", "-b", "feat/until-daily")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 21 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: daily until")
+
+		for _, tc := range []struct {
+			until string
+			extra []string
+			want  route.Stage
+		}{
+			{until: "verify", want: route.StageVerify},
+			{until: "code-review", want: route.StageCodeReview},
+			{until: "pre-finish", want: route.StagePreFinish},
+			{until: "fact", extra: []string{"--pre-finish-handled"}, want: route.StageFact},
+		} {
+			if tc.until == "code-review" {
+				if c, o, e := runInProcCLI(reg, repo, "verify"); c != 0 || e != "" {
+					t.Fatalf("daily verify failed: code=%d out=%q err=%q", c, o, e)
+				}
+			}
+			if tc.until == "pre-finish" {
+				passVerifyAndCRInProc(t, reg, repo)
+			}
+			args := append([]string{"deliver", "--until", tc.until}, tc.extra...)
+			code, out, errS := runInProcCLI(reg, repo, args...)
+			if code != 0 || errS != "" {
+				t.Fatalf("daily deliver %v failed: code=%d out=%q err=%q", args, code, out, errS)
+			}
+			_, d := decodeHintEnvelope(t, out)
+			rm, _ := d["route"].(map[string]any)
+			if rm["stopped_until"] != true || rm["next_stage"] != string(tc.want) {
+				t.Fatalf("daily deliver %v expected stopped_until=true next_stage=%s, got %s", args, tc.want, out)
+			}
+		}
+
+		// Release flow --until pre-finish and --until fact
+		runGitDel(t, repo, "checkout", "-b", "release/v1.4.0", "main")
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.4.0] - 2026-12-29\n\n### Added\n- R\n")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 24 }\n")
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "chore(release): 1.4.0")
+		if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("release verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		// Record CR on W so pre-finish is reached.
+		c, o, e := runInProcCLI(reg, repo, "cr")
+		if c != 0 || e != "" {
+			t.Fatalf("release cr failed: code=%d out=%q err=%q", c, o, e)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(o), &crEnv)
+		rec := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(rec, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o600)
+		if c, o, e = runInProcCLI(reg, repo, "cr", "--record", rec); c != 0 || e != "" {
+			t.Fatalf("release cr --record failed: code=%d out=%q err=%q", c, o, e)
+		}
+
+		code, out, errS := runInProcCLI(reg, repo, "deliver", "--until", "pre-finish")
+		if code != 0 || errS != "" {
+			t.Fatalf("release deliver --until pre-finish failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dr1 := decodeHintEnvelope(t, out)
+		rm1, _ := dr1["route"].(map[string]any)
+		if rm1["stopped_until"] != true || rm1["next_stage"] != string(route.StagePreFinish) {
+			t.Fatalf("release --until pre-finish expected stopped_until=true next_stage=pre-finish, got %s", out)
+		}
+
+		code, out, errS = runInProcCLI(reg, repo, "deliver", "--until", "fact", "--pre-finish-handled")
+		if code != 0 || errS != "" {
+			t.Fatalf("release deliver --until fact failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dr2 := decodeHintEnvelope(t, out)
+		rm2, _ := dr2["route"].(map[string]any)
+		if rm2["stopped_until"] != true || rm2["next_stage"] != string(route.StageFact) {
+			t.Fatalf("release --until fact expected stopped_until=true next_stage=fact, got %s", out)
 		}
 	})
 }

@@ -200,12 +200,16 @@ type Input struct {
 	Loader               *fact.BlobLoader
 }
 
-// ReleaseRouteInfo exposes release-branch cutpoint and publish-lock metadata on Plan.
+// ReleaseRouteInfo exposes release-branch cutpoint, publish-lock, and manual confirmation metadata on Plan.
 type ReleaseRouteInfo struct {
-	Version         string `json:"version"`
-	CutpointOID     string `json:"cutpoint_oid,omitempty"`
-	PublishedCommit string `json:"published_commit,omitempty"`
-	PublishedTagOID string `json:"published_tag_oid,omitempty"`
+	Version               string   `json:"version"`
+	CutpointOID           string   `json:"cutpoint_oid,omitempty"`
+	PublishedCommit       string   `json:"published_commit,omitempty"`
+	PublishedTagOID       string   `json:"published_tag_oid,omitempty"`
+	ManualItems           []string `json:"manual_items,omitempty"`
+	ManualConfirmed       bool     `json:"manual_confirmed,omitempty"`
+	ManualDigest          string   `json:"manual_digest,omitempty"`
+	ManualConfirmationCommand string   `json:"manual_confirmation_command,omitempty"`
 }
 
 // Plan is the unified deterministic routing output consumed by status, next, deliver, pr, and merge.
@@ -698,30 +702,32 @@ func collectFailureLogWarnings(refs []verify.FailureLogRef) []string {
 }
 
 func evalVerifyGate(in Input, cand verify.Candidate, st RouteState) (DomainGate, error) {
-	return evalVerifyGateWithFull(in, cand, st, false)
+	g, _, err := evalVerifyGateWithOptions(in, cand, st, false, false)
+	return g, err
 }
 
-func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full bool) (DomainGate, error) {
+func evalVerifyGateWithOptions(in Input, cand verify.Candidate, st RouteState, full, releaseMode bool) (DomainGate, *verify.ReleaseManualReport, error) {
 	vRes, err := verify.CheckCache(verify.Options{
 		Repo:                 in.Repo,
 		EffectiveConfig:      in.EffectiveConfig,
 		Probe:                in.Probe,
 		Candidate:            cand,
 		Full:                 full,
+		Release:              releaseMode,
 		RequiredTests:        in.RequiredTests,
 		RequireFreshExternal: in.RequireFreshExternal,
 		FreshExternalDigests: in.FreshExternalDigests,
 		GitRunner:            in.GitRunner,
 	})
 	if err != nil {
-		return DomainGate{}, err
+		return DomainGate{}, nil, err
 	}
 	if vRes.EmptyScope {
-		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, nil
+		return DomainGate{Status: GateEmpty, Candidate: string(cand)}, vRes.ReleaseManual, nil
 	}
 	dig := computeVerifySkipDigest(vRes, in.RequiredTests)
 	if vRes.AllCached {
-		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, nil
+		return DomainGate{Status: GatePassed, Candidate: string(cand), Cached: true, Digest: dig}, vRes.ReleaseManual, nil
 	}
 	if skip, ok := matchSkip(st, StageVerify, dig); ok {
 		return DomainGate{
@@ -733,7 +739,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
 			FailureLogs:        vRes.FailureLogs,
 			Skip:               &skip,
-		}, nil
+		}, vRes.ReleaseManual, nil
 	}
 	if vRes.NoRunnableCommands {
 		return DomainGate{
@@ -744,7 +750,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 			MissingModules:     vRes.MissingModules,
 			UnmetRequiredTests: vRes.UnmetRequiredTests,
 			FailureLogs:        vRes.FailureLogs,
-		}, nil
+		}, vRes.ReleaseManual, nil
 	}
 	forEachRealMiss := func(fn func(miss string)) {
 		if vRes.RepoVerification != nil && !vRes.RepoVerification.CacheHit && vRes.RepoVerification.Status != "covered" {
@@ -782,7 +788,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
 				FailureLogs:        vRes.FailureLogs,
-			}, nil
+			}, vRes.ReleaseManual, nil
 		}
 		if hasNotRecorded && !hasOtherMiss {
 			return DomainGate{
@@ -793,7 +799,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 				MissingModules:     vRes.MissingModules,
 				UnmetRequiredTests: vRes.UnmetRequiredTests,
 				FailureLogs:        vRes.FailureLogs,
-			}, nil
+			}, vRes.ReleaseManual, nil
 		}
 	}
 	reason := "verify_required"
@@ -817,7 +823,7 @@ func evalVerifyGateWithFull(in Input, cand verify.Candidate, st RouteState, full
 		MissingModules:     vRes.MissingModules,
 		UnmetRequiredTests: vRes.UnmetRequiredTests,
 		FailureLogs:        vRes.FailureLogs,
-	}, nil
+	}, vRes.ReleaseManual, nil
 }
 
 func evalReviewGate(ctx context.Context, in Input, slug string, cand review.Candidate, st RouteState) (DomainGate, *dispatch.Hint, []string, error) {

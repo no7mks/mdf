@@ -294,6 +294,15 @@ func runPublish(ctx *Context, args []string, deps publishDeps) error {
 	if !alreadyLockedAtHead && plan.NextStage == route.StagePreFinish {
 		return writePublishPreFinishOutput(ctx.Stdout, args, parsed, bareVer, probeRes, eff.TargetRef, plan)
 	}
+	if !alreadyLockedAtHead && plan.BlockReason == "release_manual_unconfirmed" {
+		var items []string
+		followup := ""
+		if plan.Release != nil {
+			items = plan.Release.ManualItems
+			followup = plan.Release.ManualConfirmationCommand
+		}
+		return releaseManualBlockError("release candidate "+probeRes.HeadOID, items, followup)
+	}
 	if !alreadyLockedAtHead && plan.NextStage != route.StagePublish {
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("release candidate %s blocked at stage %q (%s) before publish", probeRes.HeadOID, plan.NextStage, plan.BlockReason))
 	}
@@ -336,6 +345,9 @@ func runPublishSupport(
 	gitRunner gitprobe.GitRunner,
 	watchFn func(context.Context, string, bool) (release.CommitCIOutcome, error),
 ) error {
+	if parsed.sudo != "" {
+		return errcode.New(errcode.ErrInvalidUsage, "flag --sudo is not supported for maintenance line publish (--target support/<M.m>)")
+	}
 	if parsed.version == "" {
 		return errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("mdf publish --target %s requires an explicit <ver> argument", supportTarget))
 	}
@@ -394,8 +406,8 @@ func runPublishSupport(
 			}
 		}
 
-		// Explicitly verify M: CHANGELOG/release-notes + M^{tree} check.ModeFull + verify.CheckCache(Full: true) for support-<M.m>.
-		if err := verifySupportCommitM(repo, eff, supportTarget, line, mOID, gitRunner); err != nil {
+		// Explicitly verify M: CHANGELOG/release-notes + M^{tree} check.ModeFull + verify.CheckCache(Release: true) + manual confirmation.
+		if err := verifySupportCommitM(repo, eff, probeRes, supportTarget, line, mOID, gitRunner); err != nil {
 			return err
 		}
 	}
@@ -424,9 +436,10 @@ func runPublishSupport(
 	return writeEnvelopeJSON(ctx.Stdout, "publish", pubRes, nil)
 }
 
-// verifySupportCommitM verifies M^{tree} deterministically via check.ModeFull and verify.CheckCache(Full: true)
-// under the maintenance line slug `support-<M.m>`, ensuring M is fully verified before tagging.
-func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig, supportBranch, line, mOID string, gitRunner gitprobe.GitRunner) error {
+// verifySupportCommitM verifies M^{tree} deterministically via check.ModeFull, verify.CheckCache(Release: true),
+// and exact candidate-bound manual release confirmation under `support-<M.m>` (plus the invoking patch
+// branch slug strictly when probeRes.HeadOID == mOID).
+func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig, probeRes gitprobe.ProbeResult, supportBranch, line, mOID string, gitRunner gitprobe.GitRunner) error {
 	mTree, err := gitprobe.LoadCommitTree(gitRunner, repo.Root, mOID)
 	if err != nil {
 		return err
@@ -472,7 +485,14 @@ func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig
 		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) failed full repository check (%d finding(s)): %v", supportBranch, mOID, len(chkRep.Findings), chkErr))
 	}
 
-	// 2) verify.CheckCache(Full: true) for slug support-<M.m> at M.
+	var fallbackSlugs []string
+	if probeRes.Branch != supportBranch && probeRes.HeadOID == mOID && !probeRes.Unborn && !probeRes.Detached {
+		if ps := deriveDeliverySlug(probeRes.Branch); ps != "" {
+			fallbackSlugs = append(fallbackSlugs, ps)
+		}
+	}
+
+	// 2) verify.CheckCache(Release: true) for slug support-<M.m> at exact M.
 	mProbe := gitprobe.ProbeResult{
 		Repo:      repo,
 		Branch:    supportBranch,
@@ -493,13 +513,24 @@ func verifySupportCommitM(repo gitprobe.RepoInfo, baseEff config.EffectiveConfig
 		Probe:           mProbe,
 		Candidate:       verify.CandidateHead,
 		Full:            true,
+		Release:         true,
+		FallbackSlugs:   fallbackSlugs,
 		GitRunner:       gitRunner,
 	})
 	if vErr != nil {
 		return errcode.Wrap(errcode.ErrDeliveryBlocked, fmt.Sprintf("verify cache check failed for %s (%s)", supportBranch, mOID), vErr)
 	}
 	if !cc.EmptyScope && !cc.AllCached {
-		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) has unverified modules for full verify (%s); run 'mdf verify --full' on %s before publishing", supportBranch, mOID, strings.Join(cc.MissingModules, ", "), supportBranch))
+		return errcode.New(errcode.ErrDeliveryBlocked, fmt.Sprintf("%s (%s) has unverified modules for release verify (%s); run 'mdf verify --release' on %s before publishing", supportBranch, mOID, strings.Join(cc.MissingModules, ", "), supportBranch))
+	}
+
+	// 3) Reuse candidate-bound manual release confirmation from CheckCache (zero duplicate disk reads).
+	if cc.ReleaseManual != nil && len(cc.ReleaseManual.Items) > 0 && !cc.ReleaseManual.Confirmed {
+		followup := cc.ReleaseManual.ConfirmationCommand
+		if followup == "" {
+			followup = "mdf verify --release --confirm-manual"
+		}
+		return releaseManualBlockError(fmt.Sprintf("%s (%s)", supportBranch, mOID), cc.ReleaseManual.Items, followup+" on "+supportBranch)
 	}
 	return nil
 }

@@ -853,11 +853,17 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 	t.Run("review3_empty_and_partial_gitignore_rerun_noop", func(t *testing.T) {
 		t.Parallel()
 		for _, tc := range []struct {
-			name string
-			body string
+			name        string
+			body        string
+			scope       string // "daily" | "module_release" | "repo_release"
+			wantDiffKey string
 		}{
-			{name: "empty", body: ""},
-			{name: "partial_managed", body: "/.mdf/tmp/\n"},
+			{name: "empty", body: "", scope: "daily", wantDiffKey: "modules.app.extra_inputs"},
+			{name: "partial_managed", body: "/.mdf/tmp/\n", scope: "daily", wantDiffKey: "modules.app.extra_inputs"},
+			{name: "module_release_empty", body: "", scope: "module_release", wantDiffKey: "modules.app.release.extra_inputs"},
+			{name: "module_release_partial_managed", body: "/.mdf/tmp/\n", scope: "module_release", wantDiffKey: "modules.app.release.extra_inputs"},
+			{name: "repo_release_empty", body: "", scope: "repo_release", wantDiffKey: "verification.release.extra_inputs"},
+			{name: "repo_release_partial_managed", body: "/.mdf/tmp/\n", scope: "repo_release", wantDiffKey: "verification.release.extra_inputs"},
 		} {
 			tc := tc
 			t.Run(tc.name, func(t *testing.T) {
@@ -869,7 +875,7 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 				writeFile(t, repo, ".gitignore", tc.body)
 				writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\nevidence:\n  - \"src/app.go\"\n---\n# Overview\n")
 				writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
-				writeFile(t, repo, ".mdf/modules.yaml", `modules:
+				modsYAML := `modules:
   app:
     sourceset:
       - "src/**"
@@ -877,7 +883,35 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
       - ".git*"
     smoke:
       command: "true"
-`)
+`
+				switch tc.scope {
+				case "module_release":
+					modsYAML = `modules:
+  app:
+    sourceset:
+      - "src/**"
+    smoke:
+      command: "true"
+    release:
+      command: "true"
+      extra_inputs:
+        - ".git*"
+`
+				case "repo_release":
+					modsYAML = `verification:
+  release:
+    command: "true"
+    extra_inputs:
+      - ".git*"
+modules:
+  app:
+    sourceset:
+      - "src/**"
+    smoke:
+      command: "true"
+`
+				}
+				writeFile(t, repo, ".mdf/modules.yaml", modsYAML)
 				runGit(t, repo, "add", ".")
 				runGit(t, repo, "commit", "-m", "seed "+tc.name+" gitignore")
 
@@ -889,12 +923,40 @@ func TestImportV3Issue175Review1SemanticsAndRerun(t *testing.T) {
 				if err != nil || !res2.Noop || res2.Applied {
 					t.Fatalf("apply 2 expected noop for %s gitignore: res=%+v err=%v", tc.name, res2, err)
 				}
+				if _, ok := hasDiffContaining(res1.AdaptationDiffs, tc.wantDiffKey, "needs_adaptation", "maintain "+tc.wantDiffKey+" manually"); !ok {
+					t.Fatalf("apply 1 expected adaptation hint referencing %q, got diffs=%+v", tc.wantDiffKey, res1.AdaptationDiffs)
+				}
 				cfg, err := config.LoadRepoConfig(repo)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".gitattributes,.gitignore" {
-					t.Fatalf("extra_inputs = %q, want %q", got, ".gitattributes,.gitignore")
+				switch tc.scope {
+				case "daily":
+					if got := strings.Join(cfg.Modules["app"].ExtraInputs, ","); got != ".gitattributes,.gitignore" {
+						t.Fatalf("extra_inputs = %q, want %q", got, ".gitattributes,.gitignore")
+					}
+				case "module_release":
+					if len(cfg.Modules["app"].ExtraInputs) != 0 {
+						t.Fatalf("module release extra_inputs leaked into daily: %+v", cfg.Modules["app"].ExtraInputs)
+					}
+					if cfg.Modules["app"].Release == nil || strings.Join(cfg.Modules["app"].Release.ExtraInputs, ",") != ".gitattributes,.gitignore" {
+						t.Fatalf("modules.app.release.extra_inputs mismatch: %+v", cfg.Modules["app"].Release)
+					}
+				case "repo_release":
+					if len(cfg.Modules["app"].ExtraInputs) != 0 {
+						t.Fatalf("repo release extra_inputs leaked into daily: %+v", cfg.Modules["app"].ExtraInputs)
+					}
+					if cfg.Verification.Release == nil || strings.Join(cfg.Verification.Release.ExtraInputs, ",") != ".gitattributes,.gitignore" {
+						t.Fatalf("verification.release.extra_inputs mismatch: %+v", cfg.Verification.Release)
+					}
+				}
+				// Manual edit to .mdf/config.yaml on release cases must remain protected (no silent overwrite).
+				if tc.scope != "daily" && tc.body == "" {
+					writeFile(t, repo, ".mdf/config.yaml", "# manual edit\n"+readFileStr(t, repo, ".mdf/config.yaml"))
+					snap := testutil.SnapshotDir(t, repo)
+					_, mErr := Run(context.Background(), Options{RepoRoot: repo, Apply: true, Unpinned: true})
+					testutil.AssertErrCode(t, mErr, dist.ErrAlreadyInitialized)
+					testutil.AssertRepoUnchanged(t, repo, snap)
 				}
 			})
 		}

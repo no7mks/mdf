@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -763,54 +764,57 @@ func resolveSourcesetPrefixes(raw string, tree gitprobe.TreeView, dirs map[strin
 	return mapped, snapshot, err
 }
 
-type v3SmokeSpec struct {
-	present         bool
-	cmd             string
-	covMin          float64
-	otherCovTargets []string
-	externalState   bool
-	extraInputs     []string
-	tests           []string
+type v3SuiteSpec struct {
+	present       bool
+	cmd           string
+	covTargets    map[string]float64
+	externalState bool
+	extraInputs   []string
+	tests         []string
+	parallel      bool
 }
 
-func parseV3SmokeSpec(node *config.YAMLNode, fieldPath string) (v3SmokeSpec, error) {
+func parseV3SuiteSpec(node *config.YAMLNode, fieldPath string, allowEmptyCmd bool) (v3SuiteSpec, error) {
 	if node == nil {
-		return v3SmokeSpec{}, nil
+		return v3SuiteSpec{}, nil
 	}
 	switch node.Kind() {
 	case config.YAMLScalar:
-		return v3SmokeSpec{
+		return v3SuiteSpec{
 			present: true,
 			cmd:     strings.TrimSpace(node.Str()),
 		}, nil
 	case config.YAMLMap:
-		spec := v3SmokeSpec{present: true}
+		spec := v3SuiteSpec{present: true}
 		for _, k := range node.Keys() {
 			v := node.Get(k)
 			switch k {
 			case "command":
 				if v.Kind() != config.YAMLScalar {
-					return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.command must be a string", fieldPath))
+					return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.command must be a string", fieldPath))
 				}
 				spec.cmd = strings.TrimSpace(v.Str())
 			case "coverage":
 				if v.Kind() != config.YAMLMap {
-					return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage must be a mapping", fieldPath))
+					return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage must be a mapping", fieldPath))
 				}
 				if targets := v.Get("targets"); targets != nil {
 					if targets.Kind() != config.YAMLMap {
-						return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets must be a mapping", fieldPath))
+						return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets must be a mapping", fieldPath))
 					}
 					for _, tk := range targets.Keys() {
-						if tk == "lines" {
-							f, ok := targets.Get(tk).FloatVal()
-							if !ok || f < 0 || f > 100 {
-								return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets.lines must be a number in [0, 100]", fieldPath))
-							}
-							spec.covMin = f
-						} else {
-							spec.otherCovTargets = append(spec.otherCovTargets, tk)
+						metric := strings.TrimSpace(tk)
+						if metric == "" || metric != tk || strings.ContainsAny(metric, " \t\r\n") {
+							return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets contains invalid metric name %q", fieldPath, tk))
 						}
+						f, ok := targets.Get(tk).FloatVal()
+						if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
+							return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s.coverage.targets.%s must be a finite number in [0, 100]", fieldPath, tk))
+						}
+						if spec.covTargets == nil {
+							spec.covTargets = make(map[string]float64)
+						}
+						spec.covTargets[metric] = f
 					}
 				}
 			case "external_state":
@@ -820,17 +824,17 @@ func parseV3SmokeSpec(node *config.YAMLNode, fieldPath string) (v3SmokeSpec, err
 			case "tests":
 				spec.tests = v.StrSlice()
 			case "parallel":
-				// Recognized v3 suite key.
+				spec.parallel = v.BoolVal()
 			default:
-				return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("unknown key %q in %s", k, fieldPath))
+				return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("unknown key %q in %s", k, fieldPath))
 			}
 		}
-		if spec.cmd == "" {
-			return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s mapping must declare a non-empty command", fieldPath))
+		if !allowEmptyCmd && spec.cmd == "" {
+			return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s mapping must declare a non-empty command", fieldPath))
 		}
 		return spec, nil
 	default:
-		return v3SmokeSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s must be a string or mapping", fieldPath))
+		return v3SuiteSpec{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("%s must be a string or mapping", fieldPath))
 	}
 }
 
@@ -854,8 +858,16 @@ func isReportEndBoundary(b byte) bool {
 	return b == '"' || b == '\'' || b == ' ' || b == '\t' || b == ';' || b == '&' || b == '|' || b == ')'
 }
 
-// adaptV3ReportCommand deterministically maps a single unambiguous $MDF_REPORT_DIR/<name>.xml
-// output target to $MDF_JUNIT_XML without modifying any script on disk.
+func isV3CoverageReportFile(fileName string) bool {
+	return fileName == "coverage.json" ||
+		fileName == "lcov.info" ||
+		(len(fileName) > len(".lcov") && strings.HasSuffix(fileName, ".lcov")) ||
+		fileName == "cobertura.xml"
+}
+
+// adaptV3ReportCommand deterministically maps at most one unambiguous $MDF_REPORT_DIR/<name>.xml
+// JUnit output to $MDF_JUNIT_XML and/or at most one coverage report file (coverage.json, lcov.info,
+// *.lcov, cobertura.xml) to $MDF_COVERAGE_OUT without modifying any script on disk.
 func adaptV3ReportCommand(sourceKey, cmd string) (mapped string, diff *AdaptationDiff, unmappedMsg string) {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
@@ -875,43 +887,159 @@ func adaptV3ReportCommand(sourceKey, cmd string) (mapped string, diff *Adaptatio
 		}
 		return trimmed, d, fmt.Sprintf("%s needs report output adaptation to $MDF_JUNIT_XML: %s", sourceKey, trimmed)
 	}
-	if count == 1 {
-		for _, prefix := range []string{"$MDF_REPORT_DIR/", "${MDF_REPORT_DIR}/"} {
-			idx := strings.Index(trimmed, prefix)
-			if idx < 0 {
-				continue
+
+	type reportRepl struct {
+		start       int
+		end         int
+		replacement string
+		isCov       bool
+	}
+	var repls []reportRepl
+	junitCount, covCount := 0, 0
+	validAll := true
+	pos := 0
+	for {
+		relIdx := strings.Index(trimmed[pos:], "MDF_REPORT_DIR")
+		if relIdx < 0 {
+			break
+		}
+		varIdx := pos + relIdx
+		pos = varIdx + len("MDF_REPORT_DIR")
+
+		start := -1
+		fileStart := -1
+		if varIdx >= 1 && trimmed[varIdx-1] == '$' && strings.HasPrefix(trimmed[varIdx:], "MDF_REPORT_DIR/") {
+			if varIdx == 1 || !isReportIdentChar(trimmed[varIdx-2]) {
+				start = varIdx - 1
+				fileStart = varIdx + len("MDF_REPORT_DIR/")
 			}
-			if idx > 0 && isReportIdentChar(trimmed[idx-1]) {
-				continue
-			}
-			fileStart := idx + len(prefix)
-			end := fileStart
-			for end < len(trimmed) && isReportFileChar(trimmed[end]) {
-				end++
-			}
-			fileName := trimmed[fileStart:end]
-			if len(fileName) > len(".xml") && strings.HasSuffix(fileName, ".xml") &&
-				(end == len(trimmed) || isReportEndBoundary(trimmed[end])) {
-				mapped = trimmed[:idx] + "$MDF_JUNIT_XML" + trimmed[end:]
-				d := &AdaptationDiff{
-					SourceKey:   sourceKey,
-					Original:    trimmed,
-					Replacement: mapped,
-					Diff:        "mapped single $MDF_REPORT_DIR/*.xml output target to $MDF_JUNIT_XML",
-					Status:      "mapped",
-				}
-				return mapped, d, ""
+		} else if varIdx >= 2 && trimmed[varIdx-2:varIdx] == "${" && strings.HasPrefix(trimmed[varIdx:], "MDF_REPORT_DIR}/") {
+			if varIdx == 2 || !isReportIdentChar(trimmed[varIdx-3]) {
+				start = varIdx - 2
+				fileStart = varIdx + len("MDF_REPORT_DIR}/")
 			}
 		}
+		if start < 0 {
+			validAll = false
+			break
+		}
+		end := fileStart
+		for end < len(trimmed) && isReportFileChar(trimmed[end]) {
+			end++
+		}
+		fileName := trimmed[fileStart:end]
+		if end < len(trimmed) && !isReportEndBoundary(trimmed[end]) {
+			validAll = false
+			break
+		}
+		switch {
+		case isV3CoverageReportFile(fileName):
+			covCount++
+			if covCount > 1 {
+				validAll = false
+			}
+			repls = append(repls, reportRepl{start: start, end: end, replacement: "$MDF_COVERAGE_OUT", isCov: true})
+		case len(fileName) > len(".xml") && strings.HasSuffix(fileName, ".xml"):
+			junitCount++
+			if junitCount > 1 {
+				validAll = false
+			}
+			repls = append(repls, reportRepl{start: start, end: end, replacement: "$MDF_JUNIT_XML"})
+		default:
+			validAll = false
+		}
+		if !validAll {
+			break
+		}
+		pos = end
+	}
+
+	if validAll && len(repls) > 0 && len(repls) == count {
+		out := trimmed
+		for i := len(repls) - 1; i >= 0; i-- {
+			r := repls[i]
+			out = out[:r.start] + r.replacement + out[r.end:]
+		}
+		var desc string
+		switch {
+		case junitCount == 1 && covCount == 1:
+			desc = "mapped single $MDF_REPORT_DIR/*.xml to $MDF_JUNIT_XML and single coverage file to $MDF_COVERAGE_OUT"
+		case covCount == 1:
+			desc = "mapped single $MDF_REPORT_DIR coverage file to $MDF_COVERAGE_OUT"
+		default:
+			desc = "mapped single $MDF_REPORT_DIR/*.xml output target to $MDF_JUNIT_XML"
+		}
+		return out, &AdaptationDiff{
+			SourceKey:   sourceKey,
+			Original:    trimmed,
+			Replacement: out,
+			Diff:        desc,
+			Status:      "mapped",
+		}, ""
 	}
 	d := &AdaptationDiff{
 		SourceKey:   sourceKey,
 		Original:    trimmed,
 		Replacement: trimmed,
-		Diff:        "v4 does not inject $MDF_REPORT_DIR and cannot deterministically map this usage; adapt command to write its single JUnit XML report to $MDF_JUNIT_XML",
+		Diff:        "v4 does not inject $MDF_REPORT_DIR and cannot deterministically map this usage; adapt command to write its single JUnit XML report to $MDF_JUNIT_XML and/or coverage report to $MDF_COVERAGE_OUT",
 		Status:      "needs_adaptation",
 	}
 	return trimmed, d, fmt.Sprintf("%s uses non-mappable $MDF_REPORT_DIR (target $MDF_JUNIT_XML): %s", sourceKey, trimmed)
+}
+
+// collectV3ReleaseManualPlaybooks collects tracked tests/playbooks/**/*.md files whose YAML
+// frontmatter suites list explicitly includes "release". Named-only playbooks are excluded.
+// README.md is NOT skipped by basename: if it declares suites: [release] it is included;
+// only a README.md without frontmatter is treated silently as ordinary documentation.
+func collectV3ReleaseManualPlaybooks(repoRoot string, tree gitprobe.TreeView, a *v3Analysis) []string {
+	var candidates []string
+	tree.ForEachPrefix("tests/playbooks", func(p string, e gitprobe.TreeEntry) {
+		if !factindex.IsRegularMode(e.Mode) || !strings.HasSuffix(p, ".md") {
+			return
+		}
+		candidates = append(candidates, p)
+	})
+	sort.Strings(candidates)
+	var manual []string
+	for _, p := range candidates {
+		raw, err := readRegularRepoFile(repoRoot, p, false)
+		if err != nil {
+			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: failed to read playbook: %v", p, err))
+			a.UnmappedItems = append(a.UnmappedItems, p)
+			continue
+		}
+		fmRaw, _, hasFM, _, _ := splitFrontmatter(raw)
+		if !hasFM {
+			if path.Base(p) != "README.md" {
+				a.Warnings = append(a.Warnings, fmt.Sprintf("%s: missing YAML frontmatter 'suites'; excluded from verification.release.manual", p))
+				a.UnmappedItems = append(a.UnmappedItems, p)
+			}
+			continue
+		}
+		fm, pErr := config.ParseYAML(fmRaw)
+		if pErr != nil {
+			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: invalid frontmatter YAML: %v", p, pErr))
+			a.UnmappedItems = append(a.UnmappedItems, p)
+			continue
+		}
+		suites := fm.Get("suites").StrSlice()
+		if len(suites) == 0 {
+			a.Warnings = append(a.Warnings, fmt.Sprintf("%s: missing 'suites' frontmatter list; excluded from verification.release.manual", p))
+			a.UnmappedItems = append(a.UnmappedItems, p)
+			continue
+		}
+		isRelease := false
+		for _, s := range suites {
+			if strings.TrimSpace(s) == "release" {
+				isRelease = true
+				break
+			}
+		}
+		if isRelease {
+			manual = append(manual, p)
+		}
+	}
+	return dedupeSortedStrings(manual)
 }
 
 func buildV4Config(
@@ -1001,6 +1129,14 @@ func buildV4Config(
 		})
 	}
 
+	// Scan tests/playbooks/**/*.md for release manual items (suites containing "release" only).
+	releaseManual := collectV3ReleaseManualPlaybooks(repoRoot, tree, a)
+	if len(releaseManual) > 0 {
+		if cfg.Verification.Release == nil {
+			cfg.Verification.Release = &config.ReleaseVerification{}
+		}
+		cfg.Verification.Release.Manual = releaseManual
+	}
 	recordUnmappedBudgets := func(sourceKey string, node *config.YAMLNode) {
 		if node == nil {
 			return
@@ -1051,6 +1187,29 @@ func buildV4Config(
 		return config.RepoConfig{}, errcode.New(errcode.ErrConfigInvalid, ".mdf/modules.yaml root must be a YAML mapping")
 	}
 
+	// Helper to disclose preserved coverage_targets when the runner does not emit $MDF_COVERAGE_OUT.
+	recordCoverageTargetAdaptation := func(sourceKey, effCmd string, targets map[string]float64) {
+		if len(targets) == 0 || strings.Contains(effCmd, "MDF_COVERAGE_OUT") {
+			return
+		}
+		keys := make([]string, 0, len(targets))
+		for k := range targets {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s=%v", k, targets[k]))
+		}
+		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+			SourceKey:   sourceKey + ".coverage.targets",
+			Original:    strings.Join(parts, ", "),
+			Replacement: "coverage_targets preserved (" + strings.Join(parts, ", ") + ")",
+			Diff:        "coverage_targets preserved without lowering; emit coverage to $MDF_COVERAGE_OUT or configure coverage_cmd",
+			Status:      "needs_adaptation",
+		})
+	}
+
 	// Top-level verification overrides (never copied into individual modules).
 	parseOptionalScalarOverride := func(node *config.YAMLNode, fieldPath string) (present bool, val string, err error) {
 		if node == nil {
@@ -1073,7 +1232,7 @@ func buildV4Config(
 	if err != nil {
 		return config.RepoConfig{}, err
 	}
-	overrideSmoke, err := parseV3SmokeSpec(modRoot.Get("verification", "smoke"), "verification.smoke")
+	overrideSmoke, err := parseV3SuiteSpec(modRoot.Get("verification", "smoke"), "verification.smoke", false)
 	if err != nil {
 		return config.RepoConfig{}, err
 	}
@@ -1100,25 +1259,11 @@ func buildV4Config(
 			}
 		}
 		cfg.Verification.TestCmd = sCmd
-		cfg.Verification.CoverageMin = overrideSmoke.covMin
+		if len(overrideSmoke.covTargets) > 0 {
+			cfg.Verification.CoverageTargets = overrideSmoke.covTargets
+			recordCoverageTargetAdaptation("verification.smoke", sCmd, overrideSmoke.covTargets)
+		}
 		cfg.Verification.ExternalState = overrideSmoke.externalState
-		if overrideSmoke.covMin > 0 {
-			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-				SourceKey:   "verification.smoke.coverage.targets.lines",
-				Original:    fmt.Sprintf("%v", overrideSmoke.covMin),
-				Replacement: fmt.Sprintf("verification.coverage_min: %v", overrideSmoke.covMin),
-				Diff:        "coverage threshold preserved; configure verification.coverage_cmd to enforce it",
-				Status:      "needs_adaptation",
-			})
-		}
-		for _, tk := range overrideSmoke.otherCovTargets {
-			a.UnmappedItems = append(a.UnmappedItems, "verification.smoke.coverage.targets."+tk)
-			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-				SourceKey: "verification.smoke.coverage.targets." + tk,
-				Diff:      "non-line coverage metric not mapped to v4 daily verify; handle in release verification",
-				Status:    "needs_adaptation",
-			})
-		}
 		if len(overrideSmoke.tests) > 0 || len(overrideSmoke.extraInputs) > 0 {
 			a.UnmappedItems = append(a.UnmappedItems, "verification.smoke.extra_inputs/tests")
 			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
@@ -1146,13 +1291,107 @@ func buildV4Config(
 			Status:      "needs_adaptation",
 		})
 	}
-	if rNode := modRoot.Get("verification", "release"); rNode != nil {
-		a.UnmappedItems = append(a.UnmappedItems, "verification.release")
-		a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-			SourceKey: "verification.release",
-			Diff:      "repo-level release suite is isolated from daily verify; handle in release acceptance",
-			Status:    "needs_adaptation",
-		})
+
+	resolveSuiteInputs := func(sourceKey, moduleName string, rawItems []string, excludePrefixes []string, excludeSet map[string]struct{}) ([]string, error) {
+		var keptAll []string
+		for _, rawE := range rawItems {
+			matched, v3Strict, kind, snapshot, hasIsoSupp, eErr := resolveV3ModulePattern(rawE, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
+			if eErr != nil {
+				return nil, eErr
+			}
+			if len(matched) == 0 {
+				unmatchedKey := sourceKey
+				if moduleName != "" && !strings.Contains(sourceKey, ".release.") {
+					unmatchedKey = fmt.Sprintf("modules.%s.extra_inputs", moduleName)
+				}
+				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("%s unmatched: %s", unmatchedKey, rawE))
+				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
+					SourceKey: sourceKey,
+					Original:  rawE,
+					Diff:      fmt.Sprintf("pattern_kind=%s matched no existing repository path", kind),
+					Status:    "needs_adaptation",
+				})
+				continue
+			}
+			var kept []string
+			for _, mp := range matched {
+				if len(excludePrefixes) > 0 && !scope.IsHardIsolated(mp, false) && mp != ".mdf/config.yaml" && scope.MatchesAnyPrefix(mp, excludePrefixes) {
+					continue
+				}
+				if excludeSet != nil {
+					if _, dup := excludeSet[mp]; dup {
+						continue
+					}
+				}
+				kept = append(kept, mp)
+			}
+			keptAll = append(keptAll, kept...)
+			a.PathRecords = append(a.PathRecords, v3PathRecord{
+				SourceKey:             sourceKey,
+				Field:                 "extra_inputs",
+				Module:                moduleName,
+				Pattern:               rawE,
+				PatternKind:           kind,
+				V3StrictMatched:       v3Strict,
+				MappedPaths:           append([]string(nil), kept...),
+				ModulePrefixes:        append([]string(nil), excludePrefixes...),
+				Snapshot:              snapshot,
+				HasIsolatedSupplement: hasIsoSupp,
+			})
+		}
+		return dedupeSortedStrings(keptAll), nil
+	}
+
+	overrideRelease, err := parseV3SuiteSpec(modRoot.Get("verification", "release"), "verification.release", true)
+	if err != nil {
+		return config.RepoConfig{}, err
+	}
+	hasOverrideReleaseCmd := false
+	if overrideRelease.present {
+		relCfg := cfg.Verification.Release
+		if relCfg == nil {
+			relCfg = &config.ReleaseVerification{}
+		}
+		rCmd := overrideRelease.cmd
+		if rCmd == "true" {
+			rCmd = ""
+		}
+		if rCmd != "" {
+			hasOverrideReleaseCmd = true
+			mappedCmd, diff, unmapped := adaptV3ReportCommand("verification.release", rCmd)
+			rCmd = mappedCmd
+			if diff != nil {
+				a.AdaptationDiffs = append(a.AdaptationDiffs, *diff)
+			}
+			if unmapped != "" {
+				a.UnmappedItems = append(a.UnmappedItems, unmapped)
+			}
+			relCfg.TestCmd = rCmd
+		}
+		if len(overrideRelease.covTargets) > 0 {
+			relCfg.CoverageTargets = overrideRelease.covTargets
+			effCmd := relCfg.TestCmd
+			if effCmd == "" {
+				effCmd = cfg.Verification.TestCmd
+			}
+			recordCoverageTargetAdaptation("verification.release", effCmd, overrideRelease.covTargets)
+		}
+		if overrideRelease.externalState {
+			relCfg.ExternalState = true
+		}
+		var rawRelInputs []string
+		rawRelInputs = append(rawRelInputs, overrideRelease.extraInputs...)
+		rawRelInputs = append(rawRelInputs, overrideRelease.tests...)
+		if len(rawRelInputs) > 0 {
+			inputs, rErr := resolveSuiteInputs("verification.release.extra_inputs", "", rawRelInputs, nil, nil)
+			if rErr != nil {
+				return config.RepoConfig{}, rErr
+			}
+			relCfg.ExtraInputs = inputs
+		}
+		if !relCfg.IsEmpty() {
+			cfg.Verification.Release = relCfg
+		}
 	}
 	recordUnmappedBudgets("budgets", modRoot.Get("budgets"))
 	recordUnmappedBudgets("verification.budgets", modRoot.Get("verification", "budgets"))
@@ -1254,7 +1493,7 @@ func buildV4Config(
 		// Determine active daily suite ("smoke", or "quick" fallback only when smoke is unset and not repo-overridden).
 		activeSuite := "smoke"
 		testCmd := ""
-		covMin := 0.0
+		var covTargets map[string]float64
 		qCmd := strings.TrimSpace(mn.Get("quick", "command").Str())
 		if qCmd == "true" {
 			qCmd = ""
@@ -1280,30 +1519,15 @@ func buildV4Config(
 				}
 			}
 			if activeSuite == "smoke" {
-				if v, ok := mn.Get("smoke", "coverage", "targets", "lines").FloatVal(); ok {
-					covMin = v
-				}
-				if covMin > 0 {
-					a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-						SourceKey:   fmt.Sprintf("modules.%s.smoke.coverage.targets.lines", mi.name),
-						Original:    fmt.Sprintf("%v", covMin),
-						Replacement: fmt.Sprintf("modules.%s.coverage_min: %v", mi.name, covMin),
-						Diff:        "coverage threshold preserved; configure coverage_cmd to enforce it",
-						Status:      "needs_adaptation",
-					})
-				}
-				if targets := mn.Get("smoke", "coverage", "targets"); targets != nil && targets.Kind() == config.YAMLMap {
-					for _, tk := range targets.Keys() {
-						if tk == "lines" {
-							continue
-						}
-						a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.smoke.coverage.targets.%s", mi.name, tk))
-						a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-							SourceKey: fmt.Sprintf("modules.%s.smoke.coverage.targets.%s", mi.name, tk),
-							Diff:      "non-line coverage metric not mapped to v4 daily verify; handle in release acceptance",
-							Status:    "needs_adaptation",
-						})
+				if smokeNode := mn.Get("smoke"); smokeNode != nil {
+					if sp, spErr := parseV3SuiteSpec(smokeNode, fmt.Sprintf("modules.%s.smoke", mi.name), true); spErr == nil {
+						covTargets = sp.covTargets
+					} else {
+						return config.RepoConfig{}, spErr
 					}
+				}
+				if len(covTargets) > 0 {
+					recordCoverageTargetAdaptation(fmt.Sprintf("modules.%s.smoke", mi.name), testCmd, covTargets)
 				}
 			}
 		}
@@ -1324,33 +1548,13 @@ func buildV4Config(
 			})
 		}
 
-		// Pure release settings are never mixed into daily verify; disclose for release acceptance.
-		relCmd := strings.TrimSpace(mn.Get("release", "command").Str())
-		if relCmd != "" && relCmd != "true" && relCmd != effectiveDailyCmd {
-			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.release.command: %s", mi.name, relCmd))
-			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-				SourceKey: fmt.Sprintf("modules.%s.release.command", mi.name),
-				Original:  relCmd,
-				Diff:      "release command is isolated from daily verify; handle in release acceptance",
-				Status:    "needs_adaptation",
-			})
-		}
-		if mn.Get("release", "tests") != nil || mn.Get("release", "extra_inputs") != nil ||
-			mn.Get("release", "external_state").BoolVal() || mn.Get("release", "coverage") != nil {
-			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-				SourceKey: fmt.Sprintf("modules.%s.release", mi.name),
-				Diff:      "release-only inputs/external_state/coverage are isolated from daily verify",
-				Status:    "needs_adaptation",
-			})
-		}
-
 		// build_artifacts disclosure.
 		if ba := mn.Get("build_artifacts"); ba != nil && ((ba.Kind() == config.YAMLSeq && len(ba.Items()) > 0) || (ba.Kind() == config.YAMLScalar && strings.TrimSpace(ba.Str()) != "")) {
 			a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.build_artifacts", mi.name))
 			a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
 				SourceKey: fmt.Sprintf("modules.%s.build_artifacts", mi.name),
 				Diff:      "build_artifacts has no direct v4 verify field; verify artifact outputs in build_cmd or release acceptance",
-				Status:    "needs_adaptation",
+				Status:      "needs_adaptation",
 			})
 		}
 
@@ -1412,73 +1616,105 @@ func buildV4Config(
 			})
 		}
 
-		// Active-suite explicit tests + extra_inputs (never mixing release.*).
+		// Active-suite explicit tests + extra_inputs (never mixing release.* into daily extra_inputs).
 		var extraInputs []string
-		type rawInputEntry struct {
-			sourceKey string
-			raw       string
-		}
-		var rawInputEntries []rawInputEntry
-		for _, rawE := range mn.Get("extra_inputs").StrSlice() {
-			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.extra_inputs", mi.name), rawE})
-		}
-		for _, rawE := range mn.Get(activeSuite, "extra_inputs").StrSlice() {
-			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.extra_inputs", mi.name, activeSuite), rawE})
-		}
-		for _, rawE := range mn.Get(activeSuite, "tests").StrSlice() {
-			rawInputEntries = append(rawInputEntries, rawInputEntry{fmt.Sprintf("modules.%s.%s.tests", mi.name, activeSuite), rawE})
-		}
-		for _, ie := range rawInputEntries {
-			matched, v3Strict, kind, snapshot, hasIsoSupp, eErr := resolveV3ModulePattern(ie.raw, "extra_inputs", tree, dirs, a.CandFiles, a.GlobFiles)
-			if eErr != nil {
-				return config.RepoConfig{}, eErr
-			}
-			if len(matched) == 0 {
-				a.UnmappedItems = append(a.UnmappedItems, fmt.Sprintf("modules.%s.extra_inputs unmatched: %s", mi.name, ie.raw))
-				a.AdaptationDiffs = append(a.AdaptationDiffs, AdaptationDiff{
-					SourceKey: ie.sourceKey,
-					Original:  ie.raw,
-					Diff:      fmt.Sprintf("pattern_kind=%s matched no existing repository path", kind),
-					Status:    "needs_adaptation",
-				})
+		for _, grp := range []struct {
+			key   string
+			items []string
+		}{
+			{fmt.Sprintf("modules.%s.extra_inputs", mi.name), mn.Get("extra_inputs").StrSlice()},
+			{fmt.Sprintf("modules.%s.%s.extra_inputs", mi.name, activeSuite), mn.Get(activeSuite, "extra_inputs").StrSlice()},
+			{fmt.Sprintf("modules.%s.%s.tests", mi.name, activeSuite), mn.Get(activeSuite, "tests").StrSlice()},
+		} {
+			if len(grp.items) == 0 {
 				continue
 			}
-			var kept []string
-			for _, mp := range matched {
-				if !scope.IsHardIsolated(mp, false) && mp != ".mdf/config.yaml" && scope.MatchesAnyPrefix(mp, mi.prefixes) {
-					continue
-				}
-				kept = append(kept, mp)
+			kept, kErr := resolveSuiteInputs(grp.key, mi.name, grp.items, mi.prefixes, nil)
+			if kErr != nil {
+				return config.RepoConfig{}, kErr
 			}
 			extraInputs = append(extraInputs, kept...)
-			a.PathRecords = append(a.PathRecords, v3PathRecord{
-				SourceKey:             ie.sourceKey,
-				Field:                 "extra_inputs",
-				Module:                mi.name,
-				Pattern:               ie.raw,
-				PatternKind:           kind,
-				V3StrictMatched:       v3Strict,
-				MappedPaths:           append([]string(nil), kept...),
-				ModulePrefixes:        append([]string(nil), mi.prefixes...),
-				Snapshot:              snapshot,
-				HasIsolatedSupplement: hasIsoSupp,
-			})
+		}
+		dailyExtraInputs := dedupeSortedStrings(extraInputs)
+		dailyExtraSet := make(map[string]struct{}, len(dailyExtraInputs))
+		for _, p := range dailyExtraInputs {
+			dailyExtraSet[p] = struct{}{}
 		}
 
 		// external_state from module or active daily suite (never release.external_state).
 		extState := mn.Get("external_state").BoolVal() || mn.Get(activeSuite, "external_state").BoolVal()
+		dailyParallel := mn.Get(activeSuite, "parallel").BoolVal()
+
+		// Module-level release configuration: always preserve tests/extra_inputs/external_state
+		// even when top-level verification.release overrides command and coverage thresholds.
+		var modRel *config.ModuleReleaseVerification
+		if relNode := mn.Get("release"); relNode != nil {
+			relSpec, rErr := parseV3SuiteSpec(relNode, fmt.Sprintf("modules.%s.release", mi.name), true)
+			if rErr != nil {
+				return config.RepoConfig{}, rErr
+			}
+			mr := &config.ModuleReleaseVerification{}
+			if !hasOverrideReleaseCmd {
+				if relSpec.cmd != "" && relSpec.cmd != "true" {
+					mappedCmd, diff, unmapped := adaptV3ReportCommand(fmt.Sprintf("modules.%s.release.command", mi.name), relSpec.cmd)
+					// Only omit redundant release.test_cmd when it equals the module's own daily command
+					// (never drop a module-scoped command merely because it matches top-level verification.smoke).
+					if hasOverrideSmoke || mappedCmd != effectiveDailyCmd {
+						if diff != nil {
+							a.AdaptationDiffs = append(a.AdaptationDiffs, *diff)
+						}
+						if unmapped != "" {
+							a.UnmappedItems = append(a.UnmappedItems, unmapped)
+						}
+						mr.TestCmd = mappedCmd
+					}
+				}
+				if len(relSpec.covTargets) > 0 {
+					mr.CoverageTargets = relSpec.covTargets
+					effRelCmd := mr.TestCmd
+					if effRelCmd == "" {
+						effRelCmd = effectiveDailyCmd
+					}
+					recordCoverageTargetAdaptation(fmt.Sprintf("modules.%s.release", mi.name), effRelCmd, relSpec.covTargets)
+				}
+			}
+			if relSpec.externalState && !extState {
+				mr.ExternalState = true
+			}
+			if relSpec.parallel && !dailyParallel {
+				mr.Parallel = true
+			}
+			var rawRelInputs []string
+			rawRelInputs = append(rawRelInputs, relSpec.extraInputs...)
+			rawRelInputs = append(rawRelInputs, relSpec.tests...)
+			if len(rawRelInputs) > 0 {
+				var excludeSet map[string]struct{}
+				if !hasOverrideReleaseCmd {
+					excludeSet = dailyExtraSet
+				}
+				keptRel, kErr := resolveSuiteInputs(fmt.Sprintf("modules.%s.release.extra_inputs", mi.name), mi.name, rawRelInputs, mi.prefixes, excludeSet)
+				if kErr != nil {
+					return config.RepoConfig{}, kErr
+				}
+				mr.ExtraInputs = keptRel
+			}
+			if !mr.IsEmpty() {
+				modRel = mr
+			}
+		}
 
 		mc := config.ModuleConfig{
-			Path:          modPath,
-			Paths:         modPaths,
-			DependsOn:     mn.Get("depends_on").StrSlice(),
-			ExtraInputs:   dedupeSortedStrings(extraInputs),
-			TestCmd:       testCmd,
-			LintCmd:       lintCmd,
-			BuildCmd:      buildCmd,
-			CoverageMin:   covMin,
-			Parallel:      mn.Get(activeSuite, "parallel").BoolVal(),
-			ExternalState: extState,
+			Path:            modPath,
+			Paths:           modPaths,
+			DependsOn:       mn.Get("depends_on").StrSlice(),
+			ExtraInputs:     dailyExtraInputs,
+			TestCmd:         testCmd,
+			LintCmd:         lintCmd,
+			BuildCmd:        buildCmd,
+			CoverageTargets: covTargets,
+			Parallel:        dailyParallel,
+			ExternalState:   extState,
+			Release:         modRel,
 		}
 
 		// Module fact doc association (guarantee no undocumented_module finding).

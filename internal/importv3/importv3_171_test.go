@@ -107,7 +107,7 @@ modules:
 	if !ok || !strings.Contains(globDiff.Replacement, "docs/vector.txt") || !strings.Contains(globDiff.Replacement, "docs/dir/sub/deep.txt") || strings.Contains(globDiff.Replacement, "docs/unrelated.md") {
 		t.Fatalf("expected recursive glob diff expanding docs/vector.txt and docs/dir/sub/deep.txt, got %+v", globDiff)
 	}
-	for _, key := range []string{"verification.quick", "verification.release", "modules.mod-a.build_artifacts", "modules.mod-b.release.command", "modules.mod-b.release"} {
+	for _, key := range []string{"verification.quick", "modules.mod-a.build_artifacts"} {
 		if _, found := findDiff(key, "needs_adaptation"); !found {
 			t.Errorf("missing adaptation_diff for %s in %+v", key, planRes.AdaptationDiffs)
 		}
@@ -131,12 +131,19 @@ modules:
 	if cfg.Verification.TestCmd != `python3 runner.py --junitxml="$MDF_JUNIT_XML"` {
 		t.Fatalf("unexpected verification.test_cmd = %q", cfg.Verification.TestCmd)
 	}
+	if cfg.Verification.Release == nil || cfg.Verification.Release.TestCmd != "echo repo-release" {
+		t.Fatalf("expected top-level verification.release.test_cmd preserved, got %+v", cfg.Verification.Release)
+	}
 	ma, mb := cfg.Modules["mod-a"], cfg.Modules["mod-b"]
 	if ma.LintCmd != "exit 0" || ma.BuildCmd != "sh build-a.sh" || ma.TestCmd != "" {
 		t.Fatalf("mod-a commands not split/overridden properly: %+v", ma)
 	}
-	if ma.CoverageMin != 0 {
-		t.Fatalf("overridden mod-a smoke.coverage must not leak into mod-a.coverage_min, got %v", ma.CoverageMin)
+	if ma.CoverageMin != 0 || len(ma.CoverageTargets) != 0 {
+		t.Fatalf("overridden mod-a smoke.coverage must not leak into mod-a, got min=%v targets=%+v", ma.CoverageMin, ma.CoverageTargets)
+	}
+	if mb.Release == nil || mb.Release.TestCmd != "" || len(mb.Release.CoverageTargets) != 0 ||
+		!mb.Release.ExternalState || strings.Join(mb.Release.ExtraInputs, ",") != "rel-only/release.txt" {
+		t.Fatalf("expected mod-b release to keep extra_inputs & external_state while dropping overridden cmd/coverage, got %+v", mb.Release)
 	}
 	if mb.BuildCmd != "sh build-b.sh" || mb.TestCmd != "" {
 		t.Fatalf("mod-b commands not preserved/overridden properly: %+v", mb)
@@ -270,7 +277,7 @@ modules:
 	if err != nil {
 		t.Fatalf("LoadRepoConfig failed: %v", err)
 	}
-	if cfg.Verification.TestCmd != "echo repo-smoke" || cfg.Verification.CoverageMin != 75 {
+	if cfg.Verification.TestCmd != "echo repo-smoke" || cfg.Verification.CoverageMin != 0 || cfg.Verification.CoverageTargets["lines"] != 75 {
 		t.Fatalf("unexpected recovered verification config: %+v", cfg.Verification)
 	}
 	// Quick check os.Stat just to verify config file exists.

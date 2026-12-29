@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path"
@@ -23,15 +24,69 @@ type ReviewPolicy struct {
 	RequireIndependent bool `json:"require_independent,omitempty"`
 }
 
+// ReleaseVerification declares optional repository-level release verification settings
+// under Repo-Scope .mdf/config.yaml (verification.release).
+type ReleaseVerification struct {
+	TestCmd         string             `json:"test_cmd,omitempty"`
+	CoverageCmd     string             `json:"coverage_cmd,omitempty"`
+	CoverageMin     float64            `json:"coverage_min,omitempty"`
+	CoverageTargets map[string]float64 `json:"coverage_targets,omitempty"`
+	ExtraInputs     []string           `json:"extra_inputs,omitempty"`
+	ExternalState   bool               `json:"external_state,omitempty"`
+	Manual          []string           `json:"manual,omitempty"`
+}
+
+// IsEmpty reports whether no repository-level release verification field is configured.
+func (r ReleaseVerification) IsEmpty() bool {
+	return strings.TrimSpace(r.TestCmd) == "" &&
+		strings.TrimSpace(r.CoverageCmd) == "" &&
+		r.CoverageMin == 0 &&
+		len(r.CoverageTargets) == 0 &&
+		len(r.ExtraInputs) == 0 &&
+		!r.ExternalState &&
+		len(r.Manual) == 0
+}
+
+// HasCommands reports whether at least one repository-level release command is configured.
+func (r ReleaseVerification) HasCommands() bool {
+	return strings.TrimSpace(r.TestCmd) != "" ||
+		strings.TrimSpace(r.CoverageCmd) != ""
+}
+
+// ModuleReleaseVerification declares optional module-level release verification overrides
+// under Repo-Scope .mdf/config.yaml (modules.<name>.release).
+type ModuleReleaseVerification struct {
+	TestCmd         string             `json:"test_cmd,omitempty"`
+	CoverageCmd     string             `json:"coverage_cmd,omitempty"`
+	CoverageMin     float64            `json:"coverage_min,omitempty"`
+	CoverageTargets map[string]float64 `json:"coverage_targets,omitempty"`
+	ExtraInputs     []string           `json:"extra_inputs,omitempty"`
+	ExternalState   bool               `json:"external_state,omitempty"`
+	Parallel        bool               `json:"parallel,omitempty"`
+}
+
+// IsEmpty reports whether no module-level release verification field is configured.
+func (r ModuleReleaseVerification) IsEmpty() bool {
+	return strings.TrimSpace(r.TestCmd) == "" &&
+		strings.TrimSpace(r.CoverageCmd) == "" &&
+		r.CoverageMin == 0 &&
+		len(r.CoverageTargets) == 0 &&
+		len(r.ExtraInputs) == 0 &&
+		!r.ExternalState &&
+		!r.Parallel
+}
+
 // RepoVerification declares optional repository-level verification step overrides
 // under Repo-Scope .mdf/config.yaml.
 type RepoVerification struct {
-	LintCmd       string  `json:"lint_cmd,omitempty"`
-	BuildCmd      string  `json:"build_cmd,omitempty"`
-	TestCmd       string  `json:"test_cmd,omitempty"`
-	CoverageCmd   string  `json:"coverage_cmd,omitempty"`
-	CoverageMin   float64 `json:"coverage_min,omitempty"`
-	ExternalState bool    `json:"external_state,omitempty"`
+	LintCmd         string               `json:"lint_cmd,omitempty"`
+	BuildCmd        string               `json:"build_cmd,omitempty"`
+	TestCmd         string               `json:"test_cmd,omitempty"`
+	CoverageCmd     string               `json:"coverage_cmd,omitempty"`
+	CoverageMin     float64              `json:"coverage_min,omitempty"`
+	CoverageTargets map[string]float64   `json:"coverage_targets,omitempty"`
+	ExternalState   bool                 `json:"external_state,omitempty"`
+	Release         *ReleaseVerification `json:"release,omitempty"`
 }
 
 // IsEmpty reports whether no repository-level verification field is configured.
@@ -41,7 +96,9 @@ func (v RepoVerification) IsEmpty() bool {
 		strings.TrimSpace(v.TestCmd) == "" &&
 		strings.TrimSpace(v.CoverageCmd) == "" &&
 		v.CoverageMin == 0 &&
-		!v.ExternalState
+		len(v.CoverageTargets) == 0 &&
+		!v.ExternalState &&
+		(v.Release == nil || v.Release.IsEmpty())
 }
 
 // HasCommands reports whether at least one repository-level verification command is configured.
@@ -54,19 +111,21 @@ func (v RepoVerification) HasCommands() bool {
 
 // ModuleConfig declares a single repository module under Repo-Scope .mdf/config.yaml.
 type ModuleConfig struct {
-	Path          string   `json:"path"`
-	Paths         []string `json:"paths,omitempty"`
-	DependsOn     []string `json:"depends_on,omitempty"`
-	ExtraInputs   []string `json:"extra_inputs,omitempty"`
-	TestCmd       string   `json:"test_cmd,omitempty"`
-	LintCmd       string   `json:"lint_cmd,omitempty"`
-	BuildCmd      string   `json:"build_cmd,omitempty"`
-	CoverageCmd   string   `json:"coverage_cmd,omitempty"`
-	CoverageMin   float64  `json:"coverage_min,omitempty"`
-	DocsNone      bool     `json:"docs_none,omitempty"`
-	Docs          []string `json:"docs,omitempty"`
-	Parallel      bool     `json:"parallel,omitempty"`
-	ExternalState bool     `json:"external_state,omitempty"`
+	Path            string                     `json:"path"`
+	Paths           []string                   `json:"paths,omitempty"`
+	DependsOn       []string                   `json:"depends_on,omitempty"`
+	ExtraInputs     []string                   `json:"extra_inputs,omitempty"`
+	TestCmd         string                     `json:"test_cmd,omitempty"`
+	LintCmd         string                     `json:"lint_cmd,omitempty"`
+	BuildCmd        string                     `json:"build_cmd,omitempty"`
+	CoverageCmd     string                     `json:"coverage_cmd,omitempty"`
+	CoverageMin     float64                    `json:"coverage_min,omitempty"`
+	CoverageTargets map[string]float64         `json:"coverage_targets,omitempty"`
+	DocsNone        bool                       `json:"docs_none,omitempty"`
+	Docs            []string                   `json:"docs,omitempty"`
+	Parallel        bool                       `json:"parallel,omitempty"`
+	ExternalState   bool                       `json:"external_state,omitempty"`
+	Release         *ModuleReleaseVerification `json:"release,omitempty"`
 }
 
 // EffectivePaths returns the normalized module path prefixes (single or multi-path).
@@ -496,6 +555,156 @@ func parseHooks(n *yamlNode) (HooksConfig, error) {
 	return hc, nil
 }
 
+func parseCoverageTargets(n *yamlNode, fieldPath string) (map[string]float64, error) {
+	if n.kind != yamlMap {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: %s must be a mapping", n.line, fieldPath))
+	}
+	if len(n.keys) == 0 {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: %s must not be empty", n.line, fieldPath))
+	}
+	out := make(map[string]float64, len(n.keys))
+	for _, k := range n.keys {
+		v := n.fields[k]
+		metric := strings.TrimSpace(k)
+		if metric == "" || metric != k || strings.ContainsAny(metric, " \t\r\n") {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: invalid coverage metric name %q in %s", v.line, k, fieldPath))
+		}
+		f, err := yamlAsFloat(v, fieldPath+"."+k)
+		if err != nil {
+			return nil, err
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be a finite number in [0, 100], got %v", v.line, fieldPath+"."+k, f))
+		}
+		out[metric] = f
+	}
+	return out, nil
+}
+
+func parseReleaseVerification(n *yamlNode) (*ReleaseVerification, error) {
+	if n.kind != yamlMap {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: verification.release must be a mapping", n.line))
+	}
+	rv := &ReleaseVerification{}
+	strFields := map[string]*string{
+		"test_cmd":     &rv.TestCmd,
+		"coverage_cmd": &rv.CoverageCmd,
+	}
+	for _, k := range n.keys {
+		v := n.fields[k]
+		fieldPath := "verification.release." + k
+		if dst, ok := strFields[k]; ok {
+			s, err := yamlAsString(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			*dst = s
+			continue
+		}
+		switch k {
+		case "harness", "model", "effort":
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in verification.release", v.line, k))
+		case "coverage_min":
+			f, err := yamlAsFloat(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
+			}
+			rv.CoverageMin = f
+		case "coverage_targets":
+			ct, err := parseCoverageTargets(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.CoverageTargets = ct
+		case "extra_inputs", "manual":
+			list, err := parseRepoPathList(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			if k == "extra_inputs" {
+				rv.ExtraInputs = list
+			} else {
+				rv.Manual = list
+			}
+		case "external_state":
+			b, err := yamlAsBool(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.ExternalState = b
+		default:
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown verification.release key %q", v.line, k))
+		}
+	}
+	return rv, nil
+}
+
+func parseModuleReleaseVerification(n *yamlNode, modName string) (*ModuleReleaseVerification, error) {
+	if n.kind != yamlMap {
+		return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: modules.%s.release must be a mapping", n.line, modName))
+	}
+	rv := &ModuleReleaseVerification{}
+	strFields := map[string]*string{
+		"test_cmd":     &rv.TestCmd,
+		"coverage_cmd": &rv.CoverageCmd,
+	}
+	for _, k := range n.keys {
+		v := n.fields[k]
+		fieldPath := "modules." + modName + ".release." + k
+		if dst, ok := strFields[k]; ok {
+			s, err := yamlAsString(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			*dst = s
+			continue
+		}
+		switch k {
+		case "harness", "model", "effort":
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: user-scope key %q is forbidden in modules.%s.release", v.line, k, modName))
+		case "coverage_min":
+			f, err := yamlAsFloat(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
+				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
+			}
+			rv.CoverageMin = f
+		case "coverage_targets":
+			ct, err := parseCoverageTargets(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.CoverageTargets = ct
+		case "extra_inputs":
+			list, err := parseRepoPathList(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.ExtraInputs = list
+		case "external_state":
+			b, err := yamlAsBool(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.ExternalState = b
+		case "parallel":
+			b, err := yamlAsBool(v, fieldPath)
+			if err != nil {
+				return nil, err
+			}
+			rv.Parallel = b
+		default:
+			return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown key %q in modules.%s.release", v.line, k, modName))
+		}
+	}
+	return rv, nil
+}
+
 func parseRepoVerification(n *yamlNode) (RepoVerification, error) {
 	if n.kind != yamlMap {
 		return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: verification must be a mapping", n.line))
@@ -526,16 +735,28 @@ func parseRepoVerification(n *yamlNode) (RepoVerification, error) {
 			if err != nil {
 				return RepoVerification{}, err
 			}
-			if f < 0 || f > 100 {
+			if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
 				return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
 			}
 			rv.CoverageMin = f
+		case "coverage_targets":
+			ct, err := parseCoverageTargets(v, fieldPath)
+			if err != nil {
+				return RepoVerification{}, err
+			}
+			rv.CoverageTargets = ct
 		case "external_state":
 			b, err := yamlAsBool(v, fieldPath)
 			if err != nil {
 				return RepoVerification{}, err
 			}
 			rv.ExternalState = b
+		case "release":
+			rel, err := parseReleaseVerification(v)
+			if err != nil {
+				return RepoVerification{}, err
+			}
+			rv.Release = rel
 		default:
 			return RepoVerification{}, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown verification key %q", v.line, k))
 		}
@@ -637,10 +858,22 @@ func parseModules(n *yamlNode) (map[string]ModuleConfig, error) {
 				if err != nil {
 					return nil, err
 				}
-				if f < 0 || f > 100 {
+				if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
 					return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: field %q must be in [0, 100], got %v", v.line, fieldPath, f))
 				}
 				mc.CoverageMin = f
+			case "coverage_targets":
+				ct, err := parseCoverageTargets(v, fieldPath)
+				if err != nil {
+					return nil, err
+				}
+				mc.CoverageTargets = ct
+			case "release":
+				rel, err := parseModuleReleaseVerification(v, modName)
+				if err != nil {
+					return nil, err
+				}
+				mc.Release = rel
 			default:
 				return nil, errcode.New(errcode.ErrConfigInvalid, fmt.Sprintf("line %d: unknown key %q in module %q", v.line, k, modName))
 			}

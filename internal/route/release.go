@@ -131,8 +131,8 @@ func evaluateRelease(
 		plan.Check = DomainGate{Status: GateBlocked, Candidate: "worktree", Reason: "pin_mismatch"}
 	}
 
-	// Pre-Publish W gates: Full verify + incremental CR (C..W) + PreFinish + Fact.
-	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, false, in.EffectiveConfig.Repo.Hooks.PreFinish, &plan); err != nil {
+	// Pre-Publish W gates: Release verify + incremental CR (C..W) + PreFinish + Fact.
+	if _, blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, false, in.EffectiveConfig.Repo.Hooks.PreFinish, &plan); err != nil {
 		return Plan{}, err
 	} else if blocked {
 		return applyUntil(plan, in.Until), nil
@@ -151,9 +151,9 @@ func evalReleaseTripleGates(
 	isHead bool,
 	preFinishRulePath string,
 	plan *Plan,
-) (blocked bool, err error) {
+) (manualRep *verify.ReleaseManualReport, blocked bool, err error) {
 	vCand, crCand, faCand, candName := verify.CandidateWorktree, review.CandidateWorktree, fact.CandidateWorktree, "worktree"
-	vAct, crAct, faAct := "run_verify_full", "run_code_review", "run_fact_audit"
+	vAct, crAct, faAct := "run_verify_release", "run_code_review", "run_fact_audit"
 	pfTree, pfScope := in.Probe.W, in.Projection.Worktree
 	if isHead {
 		vCand, crCand, faCand, candName = verify.CandidateHead, review.CandidateHead, fact.CandidateHead, "head"
@@ -161,16 +161,16 @@ func evalReleaseTripleGates(
 		pfTree, pfScope = in.Probe.H, in.Projection.Head
 	}
 
-	vGate, err := evalVerifyGateWithFull(in, vCand, routeState, true)
+	vGate, manualRep, err := evalVerifyGateWithOptions(in, vCand, routeState, true, true)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	plan.Verify = vGate
 	plan.Warnings = append(plan.Warnings, collectFailureLogWarnings(vGate.FailureLogs)...)
 
 	crGate, crHint, crWarns, err := evalReviewGate(ctx, in, slug, crCand, routeState)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	plan.CodeReview = crGate
 	plan.Warnings = append(plan.Warnings, crWarns...)
@@ -182,13 +182,13 @@ func evalReleaseTripleGates(
 
 	faGate, faHint, faWarns, err := evalFactGate(in, slug, loader, faCand, routeState)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	plan.Fact = faGate
 	plan.Warnings = append(plan.Warnings, faWarns...)
 
 	if plan.Verify.Status.IsSatisfied() && plan.CodeReview.Status.IsSatisfied() && !pfUnsatisfied && plan.Fact.Status.IsSatisfied() {
-		return false, nil
+		return manualRep, false, nil
 	}
 	if plan.Check.Status == "" {
 		plan.Check = DomainGate{Status: GatePending, Candidate: candName, Reason: "deferred_until_gates_pass"}
@@ -213,7 +213,7 @@ func evalReleaseTripleGates(
 			plan.NextAction = "commit_verified_changes"
 		}
 	}
-	return true, nil
+	return manualRep, true, nil
 }
 
 func evaluateReleaseHeadGates(
@@ -262,9 +262,11 @@ func evaluateReleaseHeadGates(
 		plan.Check = DomainGate{Status: GateBlocked, Candidate: "head", Reason: "pin_mismatch"}
 	}
 
-	if blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, true, headCfg.Hooks.PreFinish, &plan); err != nil {
+	manualRep, blocked, err := evalReleaseTripleGates(ctx, in, slug, loader, routeState, true, headCfg.Hooks.PreFinish, &plan)
+	if err != nil {
 		return Plan{}, err
-	} else if blocked {
+	}
+	if blocked {
 		return applyUntil(plan, in.Until), nil
 	}
 
@@ -340,6 +342,32 @@ func evaluateReleaseHeadGates(
 			Candidate:  "head",
 			Digest:     in.Probe.HeadOID,
 			DurationMs: elapsedMs,
+		}
+	}
+
+	// Reuse candidate-bound manual confirmation evaluated by verify.CheckCache (zero duplicate disk reads).
+	if manualRep != nil && len(manualRep.Items) > 0 {
+		if plan.Release == nil {
+			plan.Release = &ReleaseRouteInfo{Version: meta.Version}
+		}
+		plan.Release.ManualItems = append([]string(nil), manualRep.Items...)
+		plan.Release.ManualConfirmed = manualRep.Confirmed
+		plan.Release.ManualDigest = manualRep.ManualDigest
+		if !manualRep.Confirmed {
+			confirmCmd := manualRep.ConfirmationCommand
+			if confirmCmd == "" {
+				confirmCmd = "mdf verify --release --confirm-manual"
+			}
+			plan.Release.ManualConfirmationCommand = confirmCmd
+			plan.NextStage = StagePublish
+			plan.NextAction = "confirm_release_manual"
+			plan.BlockReason = "release_manual_unconfirmed"
+			plan.DispatchHint = &dispatch.Hint{
+				Role:     "release_manual_confirmation",
+				Scope:    append([]string(nil), manualRep.Items...),
+				ReadOnly: true,
+			}
+			return applyUntil(plan, in.Until), nil
 		}
 	}
 

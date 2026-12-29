@@ -161,6 +161,21 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 		}
 	}
 
+	writeFloatMap := func(indent, key string, m map[string]float64) {
+		if len(m) == 0 {
+			return
+		}
+		b.WriteString(indent + key + ":\n")
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%s  %s: %s\n", indent, formatYAMLScalar(k), strconv.FormatFloat(m[k], 'f', -1, 64))
+		}
+	}
+
 	if !cfg.Verification.IsEmpty() {
 		rv := cfg.Verification
 		b.WriteString("verification:\n")
@@ -179,8 +194,28 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 		if rv.CoverageMin > 0 {
 			fmt.Fprintf(&b, "  coverage_min: %s\n", strconv.FormatFloat(rv.CoverageMin, 'f', -1, 64))
 		}
+		writeFloatMap("  ", "coverage_targets", rv.CoverageTargets)
 		if rv.ExternalState {
 			b.WriteString("  external_state: true\n")
+		}
+		if rv.Release != nil && !rv.Release.IsEmpty() {
+			rr := rv.Release
+			b.WriteString("  release:\n")
+			if rr.TestCmd != "" {
+				writeStr("    ", "test_cmd", rr.TestCmd)
+			}
+			if rr.CoverageCmd != "" {
+				writeStr("    ", "coverage_cmd", rr.CoverageCmd)
+			}
+			if rr.CoverageMin > 0 {
+				fmt.Fprintf(&b, "    coverage_min: %s\n", strconv.FormatFloat(rr.CoverageMin, 'f', -1, 64))
+			}
+			writeFloatMap("    ", "coverage_targets", rr.CoverageTargets)
+			writeList("    ", "extra_inputs", rr.ExtraInputs)
+			if rr.ExternalState {
+				b.WriteString("    external_state: true\n")
+			}
+			writeList("    ", "manual", rr.Manual)
 		}
 	}
 
@@ -210,9 +245,13 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 			if mc.BuildCmd != "" {
 				writeStr("    ", "build_cmd", mc.BuildCmd)
 			}
+			if mc.CoverageCmd != "" {
+				writeStr("    ", "coverage_cmd", mc.CoverageCmd)
+			}
 			if mc.CoverageMin > 0 {
 				fmt.Fprintf(&b, "    coverage_min: %s\n", strconv.FormatFloat(mc.CoverageMin, 'f', -1, 64))
 			}
+			writeFloatMap("    ", "coverage_targets", mc.CoverageTargets)
 			if mc.DocsNone {
 				b.WriteString("    docs: none\n")
 			} else {
@@ -223,6 +262,27 @@ func renderV4Config(cfg config.RepoConfig) ([]byte, error) {
 			}
 			if mc.ExternalState {
 				b.WriteString("    external_state: true\n")
+			}
+			if mc.Release != nil && !mc.Release.IsEmpty() {
+				mr := mc.Release
+				b.WriteString("    release:\n")
+				if mr.TestCmd != "" {
+					writeStr("      ", "test_cmd", mr.TestCmd)
+				}
+				if mr.CoverageCmd != "" {
+					writeStr("      ", "coverage_cmd", mr.CoverageCmd)
+				}
+				if mr.CoverageMin > 0 {
+					fmt.Fprintf(&b, "      coverage_min: %s\n", strconv.FormatFloat(mr.CoverageMin, 'f', -1, 64))
+				}
+				writeFloatMap("      ", "coverage_targets", mr.CoverageTargets)
+				writeList("      ", "extra_inputs", mr.ExtraInputs)
+				if mr.ExternalState {
+					b.WriteString("      external_state: true\n")
+				}
+				if mr.Parallel {
+					b.WriteString("      parallel: true\n")
+				}
 			}
 		}
 	}
