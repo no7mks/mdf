@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -939,7 +943,26 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 		t.Fatalf("expected unmerged path to invoke cat-file for modified doc (calls=%v)", trackNeg.snapshotCalls())
 	}
 
-	// 6) Formal --sudo re-evaluation reuses the same BlobLoader cache (exact 1 cat-file, not 2).
+	// 6) Formal --sudo re-evaluation reuses the same BlobLoader cache (exact 1 cat-file, not 2),
+	//    persists only the authorized route.skips.check entry, and leaves the rest of the repo & .git/** unchanged.
+	deliveryRel := filepath.Join(".git", "mdf", "deliveries", deriveDeliverySlug("feat/g2-preflight")+".json")
+	deliveryPath := filepath.Join(dir, deliveryRel)
+	beforeDeliveryRaw, err := os.ReadFile(deliveryPath)
+	if err != nil {
+		t.Fatalf("read delivery state before --sudo: %v", err)
+	}
+	var beforeDelivery map[string]any
+	if err := json.Unmarshal(beforeDeliveryRaw, &beforeDelivery); err != nil {
+		t.Fatalf("decode delivery state before --sudo: %v", err)
+	}
+	if _, hasRoute := beforeDelivery["route"]; hasRoute {
+		t.Fatalf("expected no pre-existing route section before --sudo, got: %s", beforeDeliveryRaw)
+	}
+	origEntry, ok := snapNeg.Entries[filepath.ToSlash(deliveryRel)]
+	if !ok {
+		t.Fatalf("delivery state %q missing from snapNeg", deliveryRel)
+	}
+
 	trackSudo := &delayedTrackingGitRunner{}
 	var outSudo, errSudo bytes.Buffer
 	err = newPRCommand(prWatchDeps{Git: trackSudo, Runner: forge.OSExecRunner{}}).Run(
@@ -959,6 +982,47 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	if sudoCats != 1 {
 		t.Fatalf("expected formal --sudo re-evaluation to reuse BlobLoader (1 cat-file), got %d: %v", sudoCats, trackSudo.snapshotCalls())
 	}
+	afterDeliveryRaw, err := os.ReadFile(deliveryPath)
+	if err != nil {
+		t.Fatalf("read delivery state after --sudo: %v", err)
+	}
+	var afterDelivery map[string]any
+	if err := json.Unmarshal(afterDeliveryRaw, &afterDelivery); err != nil {
+		t.Fatalf("decode delivery state after --sudo: %v", err)
+	}
+	routeSec, ok := afterDelivery["route"].(map[string]any)
+	if !ok || len(routeSec) != 2 || routeSec["version"] != float64(1) {
+		t.Fatalf("unexpected route section after --sudo: %#v", afterDelivery["route"])
+	}
+	skipsMap, ok := routeSec["skips"].(map[string]any)
+	if !ok || len(skipsMap) != 1 {
+		t.Fatalf("expected only route.skips.check after --sudo, got: %#v", routeSec["skips"])
+	}
+	checkSkip, ok := skipsMap["check"].(map[string]any)
+	createdAt, _ := checkSkip["created_at"].(string)
+	if !ok ||
+		len(checkSkip) != 5 ||
+		checkSkip["stage"] != "check" ||
+		checkSkip["digest"] != headOID ||
+		checkSkip["reason"] != "prw3-reuse" ||
+		checkSkip["label"] != "skipped (!sudo)" ||
+		strings.TrimSpace(createdAt) == "" {
+		t.Fatalf("unexpected route.skips.check record after --sudo: %#v", skipsMap["check"])
+	}
+	if _, err := time.Parse(time.RFC3339, createdAt); err != nil {
+		t.Fatalf("expected RFC3339 created_at in route.skips.check, got %q: %v", createdAt, err)
+	}
+	delete(afterDelivery, "route")
+	if !reflect.DeepEqual(afterDelivery, beforeDelivery) {
+		t.Fatalf("unexpected non-route delivery state changes after --sudo:\nbefore=%#v\nafter=%#v", beforeDelivery, afterDelivery)
+	}
+	afterSum := sha256.Sum256(afterDeliveryRaw)
+	expectedSnap := testutil.DirSnapshot{Entries: maps.Clone(snapNeg.Entries)}
+	expectedSnap.Entries[filepath.ToSlash(deliveryRel)] = testutil.Entry{
+		Mode:   origEntry.Mode,
+		SHA256: hex.EncodeToString(afterSum[:]),
+	}
+	testutil.AssertRepoUnchanged(t, dir, expectedSnap)
 
 	prPreflightWriteFile(t, dir, "changes/unreleased/feat-g2-preflight.md", "---\ncategory: Added\nsummary: g2 preflight\n---\n\n- g2 preflight\n")
 	prPreflightRunGit(t, dir, "add", "changes/unreleased/feat-g2-preflight.md")
