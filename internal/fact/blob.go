@@ -39,6 +39,32 @@ type BlobLoader struct {
 	dirCache           map[string]error
 	prefetchedFor      map[Candidate]bool
 	firstConcurrentErr error
+	beforeRead         func() error
+}
+
+// SetBeforeRead installs a temporary single-invocation guard executed before the first
+// Prefetch or uncached readerFor I/O (covering both direct disk reads and Git cat-file).
+// Pass nil to clear it after the concurrent window ends.
+func (l *BlobLoader) SetBeforeRead(fn func() error) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.beforeRead = fn
+	l.mu.Unlock()
+}
+
+func (l *BlobLoader) waitBeforeRead() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	fn := l.beforeRead
+	l.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // NewBlobLoader creates a fresh single-invocation view-isolated BlobLoader.
@@ -125,6 +151,9 @@ func (l *BlobLoader) CandidateReader(cand Candidate) factindex.BlobReader {
 // Prefetch performs at most 1 batched git cat-file --batch call for committed B (and H when cand==head)
 // Markdown, changes/**, and .mdf/config.yaml blobs whose OIDs differ from W.
 func (l *BlobLoader) Prefetch(cand Candidate) error {
+	if err := l.waitBeforeRead(); err != nil {
+		return err
+	}
 	cand = normalizeCandidate(cand)
 	l.mu.Lock()
 	if l.prefetchedFor[cand] {
@@ -205,6 +234,10 @@ func (l *BlobLoader) readerFor(tree gitprobe.TreeView, isWorktree bool) factinde
 			return cached, nil
 		}
 		l.mu.Unlock()
+
+		if err := l.waitBeforeRead(); err != nil {
+			return nil, err
+		}
 
 		// Hot-disk reuse when repoRoot is set and W holds the exact same OID.
 		wMismatch := false

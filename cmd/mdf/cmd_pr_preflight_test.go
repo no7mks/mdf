@@ -938,6 +938,28 @@ func TestPRW3_AlreadyMergedEarlyExitZeroCatFileAnd103Recovery(t *testing.T) {
 	if !sawCatFile {
 		t.Fatalf("expected unmerged path to invoke cat-file for modified doc (calls=%v)", trackNeg.snapshotCalls())
 	}
+
+	// 6) Formal --sudo re-evaluation reuses the same BlobLoader cache (exact 1 cat-file, not 2).
+	trackSudo := &delayedTrackingGitRunner{}
+	var outSudo, errSudo bytes.Buffer
+	err = newPRCommand(prWatchDeps{Git: trackSudo, Runner: forge.OSExecRunner{}}).Run(
+		&Context{Stdout: &outSudo, Stderr: &errSudo, WorkDir: dir},
+		[]string{"--no-watch", "--sudo", "prw3-reuse"},
+	)
+	testutil.AssertErrCode(t, err, errcode.ErrForgeUnavailable)
+	if outSudo.Len() != 0 {
+		t.Fatalf("expected empty stdout on ErrForgeUnavailable, got %q", outSudo.String())
+	}
+	sudoCats := 0
+	for _, c := range trackSudo.snapshotCalls() {
+		if strings.Contains(c, "cat-file") {
+			sudoCats++
+		}
+	}
+	if sudoCats != 1 {
+		t.Fatalf("expected formal --sudo re-evaluation to reuse BlobLoader (1 cat-file), got %d: %v", sudoCats, trackSudo.snapshotCalls())
+	}
+
 	prPreflightWriteFile(t, dir, "changes/unreleased/feat-g2-preflight.md", "---\ncategory: Added\nsummary: g2 preflight\n---\n\n- g2 preflight\n")
 	prPreflightRunGit(t, dir, "add", "changes/unreleased/feat-g2-preflight.md")
 	prPreflightRunGit(t, dir, "commit", "-m", "docs: restore valid fragment")

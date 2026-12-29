@@ -4,12 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/no7mks/mdf/internal/config"
@@ -833,31 +831,6 @@ func resolveWorkDir(ctx *Context) (string, error) {
 
 var errPRLandingShortCircuited = errors.New("pr landing already merged")
 
-// landingGatedGitRunner blocks any Git call from concurrent ModeGateH evaluation until
-// the current SkipFetch CheckLanding finishes; if already_merged is confirmed, it aborts
-// without invoking Git (zero speculative cat-file / zero extra git calls).
-type landingGatedGitRunner struct {
-	base         gitprobe.GitRunner
-	done         <-chan struct{}
-	shortCircuit *atomic.Bool
-}
-
-func (g *landingGatedGitRunner) Run(dir string, stdin []byte, args ...string) (gitprobe.GitResult, error) {
-	<-g.done
-	if g.shortCircuit.Load() {
-		return gitprobe.GitResult{}, errPRLandingShortCircuited
-	}
-	return g.base.Run(dir, stdin, args...)
-}
-
-func (g *landingGatedGitRunner) RunStream(dir string, args []string, parse func(io.Reader) error) (int, []byte, error) {
-	<-g.done
-	if g.shortCircuit.Load() {
-		return 0, nil, errPRLandingShortCircuited
-	}
-	return g.base.RunStream(dir, args, parse)
-}
-
 func runPRLandingAndOptionalGateH(
 	ctx context.Context,
 	landingOpts pr.CheckLandingOptions,
@@ -865,40 +838,35 @@ func runPRLandingAndOptionalGateH(
 	canShortCircuit func(pr.LandingState) bool,
 	overlap bool,
 ) (pr.LandingState, error, route.Plan, error, bool) {
-	if !overlap {
+	if !overlap || gateIn.Loader == nil {
 		landing, lErr := pr.CheckLanding(ctx, landingOpts)
 		return landing, lErr, route.Plan{}, nil, false
 	}
-	landingDone := make(chan struct{})
-	var shortCircuit atomic.Bool
-	gatedRunner := &landingGatedGitRunner{
-		base:         gateIn.GitRunner,
-		done:         landingDone,
-		shortCircuit: &shortCircuit,
-	}
-	gatedIn := gateIn
-	gatedIn.GitRunner = gatedRunner
-	gatedIn.Loader = fact.NewBlobLoader(gateIn.Repo.Root, gateIn.Probe, gatedRunner)
-
 	var (
-		landing pr.LandingState
-		lErr    error
-		plan    route.Plan
-		planErr error
-		wg      sync.WaitGroup
+		landing      pr.LandingState
+		lErr         error
+		shortCircuit bool
+		plan         route.Plan
+		planErr      error
+		wg           sync.WaitGroup
 	)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer close(landingDone)
 		landing, lErr = pr.CheckLanding(ctx, landingOpts)
-		if lErr == nil && canShortCircuit(landing) {
-			shortCircuit.Store(true)
-		}
+		shortCircuit = lErr == nil && canShortCircuit(landing)
 	}()
+	gateIn.Loader.SetBeforeRead(func() error {
+		wg.Wait()
+		if shortCircuit {
+			return errPRLandingShortCircuited
+		}
+		return nil
+	})
+	defer gateIn.Loader.SetBeforeRead(nil)
 	func() {
 		defer wg.Wait()
-		plan, planErr = route.Evaluate(ctx, gatedIn)
+		plan, planErr = route.Evaluate(ctx, gateIn)
 	}()
 	if errors.Is(planErr, errPRLandingShortCircuited) {
 		return landing, lErr, route.Plan{}, nil, false
