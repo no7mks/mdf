@@ -539,7 +539,7 @@ func TestSnapshotDirConcurrentEquivalenceAndNegatives(t *testing.T) {
 			t.Fatalf("SnapshotDir diverged from serial reference with empty/large files")
 		}
 
-		// Flip 1 byte past the 32KiB buffer with identical size and exact mtime.
+		// Flip 1 byte near EOF with identical size and exact mtime.
 		mutLarge := append([]byte(nil), largeData...)
 		mutLarge[len(mutLarge)-5] ^= 0x01
 		if err := os.WriteFile(largePath, mutLarge, 0o644); err != nil {
