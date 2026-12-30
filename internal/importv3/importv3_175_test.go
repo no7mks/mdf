@@ -9,6 +9,7 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/testutil"
@@ -1126,4 +1127,150 @@ func TestImportV3Issue175BlockingVsPreexistingAndMdfEntryDeadLink(t *testing.T) 
 	if err != nil || !res2.Noop || res2.Applied || len(res2.WrittenFiles) != 0 || len(res2.RemovedFiles) != 0 {
 		t.Fatalf("2nd run expected noop, got err=%v res=%+v", err, res2)
 	}
+}
+
+// TestIssue195ContractOwnershipMatchesFA reproduces and verifies #195:
+// app depends_on core, core.md references app.md, and app.md is a literal contract.
+// FA classifies app.md via Tier 2 (DocModules["app.md"] = ["app"]).
+// Old path_match mixed DocModules[f] and SourceExactDocs[f]'s DocModules[d], causing:
+// - false positive pruning warning when app declares app.md;
+// - false negative (silent) when core declares app.md.
+func TestIssue195ContractOwnershipMatchesFA(t *testing.T) {
+	t.Parallel()
+
+	seedRepo := func(t *testing.T, ownerDecl string) string {
+		t.Helper()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "src/core/core.go", "package core\n")
+		writeFile(t, repo, "src/app/app.go", "package app\n")
+		writeFile(t, repo, "docs/system/app.md", "---\ntitle: App\nevidence:\n  - \"src/app/app.go\"\n---\n# App\n")
+		writeFile(t, repo, "docs/system/core.md", "---\ntitle: Core\nevidence:\n  - \"src/core/core.go\"\n---\n# Core\nSee [App](app.md).\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\n---\n# Overview\nSee [Core](core.md) and [App](app.md).\n")
+		writeFile(t, repo, ".mdf/manifest.yaml", "schema_version: 3\nworkflow: {model: github-flow, trunk: master}\nimplementation_roots:\n  - src/**\n")
+		coreContracts := ""
+		appContracts := ""
+		if ownerDecl == "core" {
+			coreContracts = "    contracts:\n      - \"docs/system/app.md\"\n"
+		} else {
+			appContracts = "    contracts:\n      - \"docs/system/app.md\"\n"
+		}
+		writeFile(t, repo, ".mdf/modules.yaml", "modules:\n  core:\n    sourceset:\n      - \"src/core/**\"\n"+coreContracts+"    smoke:\n      command: \"true\"\n  app:\n    sourceset:\n      - \"src/app/**\"\n    depends_on:\n      - core\n"+appContracts+"    smoke:\n      command: \"true\"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed literal fact-doc contract "+ownerDecl)
+		return repo
+	}
+
+	assertContractTier := func(t *testing.T, repo, contractPath string, wantTier int, wantOwners []string) *factindex.Index {
+		t.Helper()
+		repoInfo, err := gitprobe.DiscoverRepo(repo)
+		if err != nil {
+			t.Fatalf("discover repo: %v", err)
+		}
+		probe, err := gitprobe.Probe(repoInfo, gitprobe.Options{TargetRef: "master"})
+		if err != nil {
+			t.Fatalf("probe repo: %v", err)
+		}
+		an, err := analyzeV3Repo(repoInfo, Options{RepoRoot: repo, Plan: true, Unpinned: true}, gitprobe.ExecGitRunner{})
+		if err != nil {
+			t.Fatalf("analyze v3 repo: %v", err)
+		}
+		idx, err := factindex.Build(an.TargetCfg, probe.W, factindex.FSBlobReader(repo, probe.W))
+		if err != nil {
+			t.Fatalf("build factindex: %v", err)
+		}
+		owners, tier := fact.ContractModules(contractPath, an.TargetCfg, idx, fact.BuildReachability(an.TargetCfg.Modules))
+		if tier != wantTier || strings.Join(owners, ",") != strings.Join(wantOwners, ",") {
+			t.Fatalf("fact.ContractModules(%q) = (owners=%v, tier=%d), want (owners=%v, tier=%d)", contractPath, owners, tier, wantOwners, wantTier)
+		}
+		return idx
+	}
+
+	t.Run("declared_by_app_no_false_positive_pruning", func(t *testing.T) {
+		t.Parallel()
+		repo := seedRepo(t, "app")
+		idx := assertContractTier(t, repo, "docs/system/app.md", 2, []string{"app"})
+		exactDocs := strings.Join(idx.SourceExactDocs["docs/system/app.md"], ",")
+		if !strings.Contains(exactDocs, "docs/system/core.md") {
+			t.Fatalf("expected core.md in SourceExactDocs[docs/system/app.md], got %q", exactDocs)
+		}
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		for _, d := range plan.AdaptationDiffs {
+			if strings.Contains(d.SourceKey, "modules.app.contracts") && strings.Contains(d.Original, "docs/system/app.md") {
+				t.Fatalf("unexpected false-positive ownership diff when app declares its own Tier-2 doc contract: %+v", d)
+			}
+		}
+	})
+
+	t.Run("declared_by_core_reports_owned_by_app", func(t *testing.T) {
+		t.Parallel()
+		repo := seedRepo(t, "core")
+		assertContractTier(t, repo, "docs/system/app.md", 2, []string{"app"})
+		plan, err := Run(context.Background(), Options{RepoRoot: repo, Plan: true, Unpinned: true})
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		if _, ok := hasDiffContaining(plan.AdaptationDiffs, "modules.core.contracts", "needs_adaptation", "docs/system/app.md", `owned by module "app"`); !ok {
+			t.Fatalf("missing ownership mismatch diff when core declares app's Tier-2 doc contract (false negative): %+v", plan.AdaptationDiffs)
+		}
+	})
+
+	t.Run("root_module_tier3_matches_fa", func(t *testing.T) {
+		t.Parallel()
+		repo := testutil.InitTempGitRepo(t)
+		runGit(t, repo, "branch", "-M", "master")
+		writeFile(t, repo, "root.go", "package root\n")
+		writeFile(t, repo, "src/app/app.go", "package app\n")
+		writeFile(t, repo, "docs/notes/root_shared.md", "# Shared Contract\n")
+		writeFile(t, repo, "docs/system/root.md", "---\ntitle: Root\nevidence:\n  - \"root.go\"\n---\n# Root\n")
+		writeFile(t, repo, "docs/system/app.md", "---\ntitle: App\nevidence:\n  - \"src/app/app.go\"\n---\n# App\n")
+		writeFile(t, repo, "docs/system/overview.md", "---\ntitle: Overview\n---\n# Overview\nSee [Root](root.md) and [App](app.md).\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "seed root tier3 contract")
+
+		repoInfo, err := gitprobe.DiscoverRepo(repo)
+		if err != nil {
+			t.Fatalf("discover repo: %v", err)
+		}
+		probe, err := gitprobe.Probe(repoInfo, gitprobe.Options{TargetRef: "master"})
+		if err != nil {
+			t.Fatalf("probe repo: %v", err)
+		}
+		cfg := config.RepoConfig{
+			Trunk:       "master",
+			SourceRoots: []string{"."},
+			FactRoots:   []string{"docs/system"},
+			Contracts:   []string{"docs/notes/root_shared.md"},
+			Modules: map[string]config.ModuleConfig{
+				"root": {Path: ".", Docs: []string{"docs/system/root.md"}},
+				"app":  {Path: "src/app", Docs: []string{"docs/system/app.md"}},
+			},
+		}
+		idx, err := factindex.Build(cfg, probe.W, factindex.FSBlobReader(repo, probe.W))
+		if err != nil {
+			t.Fatalf("build factindex: %v", err)
+		}
+		owners, tier := fact.ContractModules("docs/notes/root_shared.md", cfg, idx, fact.BuildReachability(cfg.Modules))
+		if tier != 3 || strings.Join(owners, ",") != "root" {
+			t.Fatalf("fact.ContractModules(root_shared.md) = (owners=%v, tier=%d), want (owners=[root], tier=3)", owners, tier)
+		}
+		an := &v3Analysis{
+			PathRecords: []v3PathRecord{
+				{SourceKey: "modules.root.contracts", Field: "contracts", Module: "root", Pattern: "docs/notes/root_shared.md", PatternKind: "literal", V3StrictMatched: []string{"docs/notes/root_shared.md"}, MappedPaths: []string{"docs/notes/root_shared.md"}},
+				{SourceKey: "modules.app.contracts", Field: "contracts", Module: "app", Pattern: "docs/notes/root_shared.md", PatternKind: "literal", V3StrictMatched: []string{"docs/notes/root_shared.md"}, MappedPaths: []string{"docs/notes/root_shared.md"}},
+			},
+		}
+		diffs, _, _ := enrichWithCandidateIndex(an, cfg, probe.W, idx, nil, nil, nil)
+		for _, d := range diffs {
+			if strings.Contains(d.SourceKey, "modules.root.contracts") && strings.Contains(d.Original, "docs/notes/root_shared.md") {
+				t.Fatalf("unexpected diff when root owns Tier-3 contract: %+v", d)
+			}
+		}
+		if _, ok := hasDiffContaining(diffs, "modules.app.contracts", "needs_adaptation", "docs/notes/root_shared.md", `owned by module "root"`); !ok {
+			t.Fatalf("missing Tier-3 ownership mismatch diff when app declares root-owned contract: %+v", diffs)
+		}
+	})
 }

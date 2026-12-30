@@ -252,6 +252,7 @@ modules:
       - changelog
       - forge
       - check
+      - fact
       - dist
       - workitem
     test_cmd: "CGO_ENABLED=0 go test -count=1 ./internal/importv3"

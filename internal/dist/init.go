@@ -122,7 +122,7 @@ func Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		if opts.WithCI {
 			planned = append(planned, ".github/workflows/mdf-ci.yml")
 		}
-		followupArgs := buildInitFollowupArgs(opts, track, canonVer, candSum)
+		followupArgs := BuildInitFollowupArgs(opts, track, canonVer, candSum)
 		return InitResult{
 			Mode:                     "plan",
 			Applied:                  false,
@@ -353,7 +353,7 @@ func initUnpinned(opts InitOptions) (InitResult, error) {
 			PlannedFiles: planned,
 		}
 		if len(planned) > 0 {
-			followupArgs := buildInitFollowupArgs(opts, "", "", "")
+			followupArgs := BuildInitFollowupArgs(opts, "", "", "")
 			res.FollowupArgs = followupArgs
 			res.FollowupCommand = FormatFollowupCommand(followupArgs)
 		}
