@@ -1,0 +1,244 @@
+{
+  "project": "Mars Development Flow (MDF)",
+  "audience": "使用 MDF v4 的开发者、审查者、发布人员与仓库维护者",
+  "title": "MDF v4.1.0 版本说明",
+  "subtitle": "增强发版验收、被动 Hook、升级目标解析与交付可靠性，共 21 条净变更",
+  "summary": "MDF v4.1.0 为向后兼容的次版本更新，新增项目级被动 hook 规则提示、已声明的发版验收与候选人工确认、可选验证超时与进程组回收、阶段分离的 design_rules 上下文，以及 init/upgrade 的集中目标解析与后续命令拆分；同时集中修复 JUnit/覆盖率跨槽保留、GitLab pipeline 识别、部分交付防误关单、Bug 必测与 RFC 公开脱敏，以及旧版 init --from-v3 幂等迁移与契约归属等问题，并优化单次检查与 PR 预检性能。",
+  "groups": [
+    {
+      "id": "hooks-rules",
+      "label": "规则提示与被动 Hook",
+      "cards": [
+        {
+          "title": "项目级被动 Hook 与阶段规则下发",
+          "analogy": "在开工建树和提交收尾前递上对应阶段的检查卡片，不替你执行命令，也不留多余回执。",
+          "before": "项目级开工与收尾规则无法通过配置统一提示，设计与代码审查规则混用同一配置项，非 Git 目录运行 clarify 也会直接报错。",
+          "after": "支持 hooks.post_start 与 hooks.pre_finish 被动规则提示及无状态 --pre-finish-handled 续办；支持阶段分离的 design_rules，向 design / design --review 仅下发适用规则路径与 trust_boundaries（不含正文），向 cr 按范围及可读条件提供已入摘要审查规则正文；clarify 在非 Git 目录且未指定 --against 时返回 standalone 只读提示。",
+          "tip": "hooks 仅支持仓内常规规则文件，不支持自动执行任意脚本命令；design_rules 不进入代码审查规则摘要或默认验证。",
+          "hot": true,
+          "entries": [
+            "Added#1",
+            "Added#4"
+          ]
+        },
+        {
+          "title": "默认排除未纳管第三方 Skill 出链检查",
+          "analogy": "只校验本仓维护的文档链接，不把外部技能包内部说明当成本仓断链。",
+          "before": "第三方 Skill 目录中的 Markdown 出链容易触发与当前项目无关的断链误报。",
+          "after": "默认排除 .agents/skills/ 下未纳管第三方 Skill 的出链检查，仍保留显式纳管文档、项目入链、删标题反查、独立 tracks: 及 MDF 薄入口与对称 Pin 校验。",
+          "tip": "若需纳入检查，可在配置中显式将其列为模块文档、fact_roots 或契约路径。",
+          "hot": false,
+          "entries": [
+            "Changed#3"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "verify-release",
+      "label": "验证、发版验收与诊断",
+      "cards": [
+        {
+          "title": "已声明的发版验收与候选人工确认",
+          "analogy": "平时跑日常快检，发版前按项目自己的发版清单与覆盖率线核验，人工验收单据绑定到具体提交内容。",
+          "before": "发版专属命令、多指标覆盖率阈值与人工 Playbook 验收缺少统一声明与绑定机制。",
+          "after": "新增 coverage_targets、verification.release、modules.<name>.release 以及 mdf verify --release [--if-declared] 与 --confirm-manual；按 suite 独立判定指标（不以 Go statements 顶替 lines/branches/functions），人工签署绑定精确提交与 Playbook 内容，主线、维护线与无头 CI 复用同一判定并禁止以 --sudo 跳过。",
+          "tip": "更换候选提交或修改 Playbook 后需重新确认人工验收；HTML 展示页本身不构成验收签署。",
+          "hot": true,
+          "entries": [
+            "Added#2"
+          ]
+        },
+        {
+          "title": "验证超时、进程组回收与失败诊断日志",
+          "analogy": "给验证命令配独立急停开关和仓外诊断档案，既不留孤儿进程，也不刷屏或污染仓库。",
+          "before": "缺少可选超时参数，取消验证可能残留子进程，失败输出截断后难以定位，失败复跑也无法稳定按包收缩。",
+          "after": "mdf verify 新增可选 --timeout（超时记为 command_timeout 且禁写绿灯），Unix 下按独立进程组回收；被截断或未完整展示的非空失败输出写入仓外 0o600 私有临时日志并由 status 只读透传（短输出完整展示时不落盘，不可安全保存时仅告警）；简单 go test 单趟解析 Go JSON 保留可读输出并按失败包精准复跑。",
+          "tip": "诊断复跑通过仅用于排障定位，不会授予完整套件绿灯；完整绿灯仍需跑通原验证命令。",
+          "hot": true,
+          "entries": [
+            "Added#3",
+            "Fixed#3"
+          ]
+        },
+        {
+          "title": "严格 JUnit 判定、整仓覆写与跨槽缓存修复",
+          "analogy": "测试报告说失败就算失败，脏工作树或诊断复跑绝不会抹掉发版候选的真实记录。",
+          "before": "命令退出 0 但 JUnit 报告含失败时可能沿用旧绿灯；lint 与 build 耦合；先跑发版验证后做合并预检可能误拒；复跑或脏工作树可能覆盖候选最新测量。",
+          "after": "退出 0 但含有效 JUnit 失败时立即覆写旧绿灯并按完整 Go 包身份消歧；拆离 lint_cmd 与 build_cmd 并支持顶层整仓覆写与 external_state 语义；修复 CheckRecordedTests 跨槽复用、--rerun-failed 清除旧 CovOnlyLow、实际发版候选失败/覆盖率保护及人工签署缓存合并读取。",
+          "tip": "若运行 mdf verify --release --require-test <module>:<test> 后执行合并预检，CLI 会正确复用同输入摘要的实测记录。",
+          "hot": true,
+          "entries": [
+            "Fixed#1",
+            "Fixed#2",
+            "Fixed#4"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "delivery-safety",
+      "label": "交付安全、GitLab 与协作流",
+      "cards": [
+        {
+          "title": "GitLab 实际 Pipeline 识别与部分交付防误关单",
+          "analogy": "只看最新一代真实生效的流水线结果，分片提 PR 时先拦住可能提前关单的字眼。",
+          "before": "GitLab 空或旧 status 可能掩盖 merged-results/train pipeline 失败；部分交付时已有打开 PR 或合并消息可能误触自动关单；pr watch 重复交接已处理的评审意见。",
+          "after": "按 parent_ids 仅保留同源 HEAD 最新一代 GitLab merged-results/train pipeline（不含响应未返回的 child pipeline 全扫），按平台识别发布工作流并在读取失败时显式阻断；在部分交付（--partial 或绑定 partial）的推送与写操作前拦截同仓自动关单指令，并在可达待办 pre_finish 的 partial 路径前置只读校验；pr watch 新增 active_review_ids、--handled-review 与 --partial。",
+          "tip": "处理完某条 CHANGES_REQUESTED 意见后使用 --handled-review <id> 继续盯盘，不会提前误报检查通过。",
+          "hot": true,
+          "entries": [
+            "Fixed#5",
+            "Fixed#6"
+          ]
+        },
+        {
+          "title": "后续命令拆分与上游同步提示",
+          "analogy": "把待用户确认的交付写动作与当前阶段续办命令分开展示，执行写入前仍须核对授权。",
+          "before": "交付阶段待确认写动作与续办参数混杂；squash 前缺乏对同名远端上游的只读核对；close-out 未直接提示目标主干同步状态。",
+          "after": "在 next、deliver 与 pr watch 的待确认交付动作中，将需用户确认的写动作单列于 confirmation_args/confirmation_command（不自动带入豁免参数）；followup_args/followup_command 仅代表当前阶段续办命令（预览与直调写命令 pre_finish 中可能含写入动作，首次 hook 交接保留显式 --yolo）；squash 前执行单次有界非交互上游核对，close-out（PR 模式）输出 target_sync 与安全同步提示。",
+          "tip": "离线或超时时 squash 会如实告警而不自动执行 fetch、rebase 或 force-push；不要将 followup_args 视作无条件自动执行授权。",
+          "hot": false,
+          "entries": [
+            "Changed#2",
+            "Fixed#9"
+          ]
+        },
+        {
+          "title": "Bug 必测编码、RFC 进度统一与公开写入脱敏",
+          "analogy": "让缺陷必测项与提案盲审票据无损往返，并把可能混入的令牌和内嵌凭据挡在公开发布之前。",
+          "before": "含特殊字符的 Bug 必测项或绑定缺失可能导致漏验；RFC 进度判定口径不统一；公开评论中的部分凭据格式脱敏不全且路径正则可能误伤 URL。",
+          "after": "统一 Bug 必测项可逆编解码（历史截断或歧义行仅报 ERR_WORKITEM_BLOCKED、原行与改写示例，完整集合已解析但执行未满足时才给出 mdf verify --no-cache --require-test ...）；仅在有唯一关联且 Forge 回读失败或未同步时提示 mdf fix（绑定缺失不一概拒绝）；统一 rfc 盲审进度与 --reviewers 校验并阻断同版正文漂移；强化公开写入的 Token/Authorization/URL 凭据脱敏。",
+          "tip": "公开发布 RFC 评论或远端 Jot 前仍建议人工快速复核一次输出预览。",
+          "hot": true,
+          "entries": [
+            "Fixed#7",
+            "Fixed#8"
+          ]
+        },
+        {
+          "title": "发版对账递增校验与破坏性变更建议",
+          "analogy": "即便手动指定了对比起点，也照样守住版本号只增不退的底线。",
+          "before": "显式传入 --from-commit 时可能跳过同线版本递增与切点防倒退检查，多基线分叉与 footer 破坏性变更提示不够准确。",
+          "after": "显式 --from-commit 仍校验版本递增与防倒退；分叉按极大 merge-base 组判定可达 tag 优先级；识别 commit body 末尾标准 BREAKING CHANGE footer 并在净变更过滤后输出非阻断 version_advice。",
+          "tip": "本版 v4.1.0 无破坏性变更或移除项，从 v4.0.1 升级属于向后兼容的次版本更新。",
+          "hot": false,
+          "entries": [
+            "Fixed#10"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "upgrade-migration",
+      "label": "升级、v3 迁移与性能",
+      "cards": [
+        {
+          "title": "集中解析升级目标与 v3 迁移幂等增强",
+          "analogy": "先锁定唯一目标版本号和清单再执行升级；迁移重跑时认得已有条目，不覆盖远端人工编辑。",
+          "before": "init/upgrade 预览在发布轨与源码轨的目标锁定及重试参数上存在差异；init --from-v3 重跑、路径通配对照与契约归属偶有偏差。",
+          "after": "init --plan、upgrade --plan 与显式目标的 init --from-v3 集中解析唯一版本、轨道、候选摘要与 followup_args，执行态不再重猜 latest 或分支引用；init --from-v3 保留远端人工编辑与状态、区分写入与回读确认（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）、按真实语义对照 contracts/sourceset/extra_inputs、复用四层契约归属核验可达性并在重试时保留原始 --repo。",
+          "tip": "预览结果包含 requires_confirmation=true 且迁移续办参数已含 --apply；请核对目标与独立可信摘要并确认后，再原样交给同一个已核验二进制或 boot.sh。",
+          "hot": true,
+          "entries": [
+            "Changed#1",
+            "Fixed#11"
+          ]
+        },
+        {
+          "title": "单次检查加速与 PR 最终核验并发重叠",
+          "analogy": "同一趟检查里不再重复翻目录，也不等本地核验排长队才开始准备独立计算。",
+          "before": "fa/fu/check 与 pr --dry-run 在单次调用内存在重复索引扫描，pr 最终检查与本地落点核验串行等待。",
+          "after": "配置稳定且无 Markdown 变更时复用树分类与解析边并并发预取基线 Markdown；普通分支在守卫下并行执行只读本地落点核验与 Candidate H 计算，命中 already_merged 立即中止读取；--dry-run 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 --sudo 跳过项或刷新基线）。",
+          "tip": "优化均限定在单次命令请求内，零跨请求缓存且不改变错误优先级。",
+          "hot": false,
+          "entries": [
+            "Changed#4",
+            "Changed#5"
+          ]
+        },
+        {
+          "title": "MDF 本仓自测通知口径（维护性说明）",
+          "analogy": "保留原始数字和未达标记录，但不让参考性目标卡住无关交付。",
+          "before": "MDF 本仓文档对覆盖率优化目标与连续 full 500s 的未达标处理表述容易与硬门槛混淆。",
+          "after": "明确 MDF 本仓自测覆盖率目标与完整连续 full 的 500s 为仅通知指标，未达标时保留原始 UNMET 与通知并继续；真实执行失败、其他硬门槛与目标项目自身阈值不放宽。",
+          "tip": "本项仅影响 MDF 自身仓库研发与验收口径，不改变目标业务仓规则。",
+          "hot": false,
+          "entries": [
+            "Changed#6"
+          ]
+        }
+      ]
+    }
+  ],
+  "prerequisites": [
+    {
+      "label": "从 v4.0.x 升级",
+      "detail": "正式发布后从官方 Release 获取 checksums.txt 与对应平台静态包（macOS/Linux amd64/arm64；Windows 通过 WSL 复用 Linux 包），先核验独立可信清单摘要与对应二进制 SHA-256；随后用刚核验的 v4.1.0 二进制执行 ./mdf upgrade --plan --version 4.1.0，确认目标后将返回的 followup_args 原样传回同一二进制。旧版 v4.0.1 的 boot.sh upgrade --plan 仅返回摘要而不含 followup_args，旧入口按固定版本与 --checksums-sha256 执行升级。"
+    },
+    {
+      "label": "从旧版 v3 迁移",
+      "detail": "确认目标仓包含 schema_version: 3 的 .mdf/manifest.yaml 且工作树干净；使用已核验的 v4.1.0 二进制运行 ./mdf init --from-v3 --version 4.1.0 预览（--repo 仅指定工作项仓库，--source-repo 与 --release-base-url 分属两轨且预览时互斥），确认范围、unmapped_items 与 adaptation_diffs 后，原样执行返回的 followup_args（已包含 --apply，无需重复追加），并重跑验证 noop: true。"
+    }
+  ],
+  "excluded": [
+    {
+      "title": "破坏性变更与原生 Windows 支持",
+      "reason": "v4.1.0 为向后兼容的次版本更新，无破坏性变更或功能移除；Windows 仍统一通过 WSL 使用 Linux 版二进制与 POSIX boot.sh。"
+    },
+    {
+      "title": "自动执行任意 shell hook 与自动跨代迁移",
+      "reason": "项目级 hooks.post_start / hooks.pre_finish 仅作为被动规则提示，不自动运行外部命令；旧版 v3 仓库仍须由维护者核验预览后显式执行 --apply。"
+    }
+  ],
+  "checklist": [
+    {
+      "title": "归档完整性与离线版本说明核验",
+      "priority": "P0",
+      "steps": "在干净的 release/v4.1.0 提交上运行 mdf consolidate --release --version 4.1.0 --check、mdf release-notes --version 4.1.0 --previous v4.0.1 --check 与 mdf check --full。",
+      "expect": "consolidate --check 返回 valid 且 noop=true，release-notes --check 返回 valid 且零报错，check --full 输出 0 findings。"
+    },
+    {
+      "title": "发版验收、超时与诊断日志核验",
+      "priority": "P0",
+      "steps": "在隔离测试仓配置 verification.release 与 manual Playbook，验证 mdf verify --release、--confirm-manual、--timeout，并构造被截断或未完整展示的非空失败输出检查私有日志。",
+      "expect": "未签署前拒绝发布且拒收 --sudo，签署绑定精确提交与 Playbook 内容；超时返回 command_timeout 并回收子进程组；被截断失败输出落仓外 0o600 私有文件（短输出完整展示时不落盘，不可安全保存时仅告警）。"
+    },
+    {
+      "title": "升级路径与 v3 迁移幂等核验",
+      "priority": "P1",
+      "steps": "演练 mdf init --plan、mdf upgrade --plan，以及隔离 v3 副本上显式提供目标或 --plan 的 init --from-v3 预览、确认执行 --apply 与二次同参重跑。",
+      "expect": "预览零写入、标记 requires_confirmation=true 并返回锁定目标的 followup_args（迁移已含 --apply）；二次重跑返回 noop=true 且保留远端人工编辑与未映射披露。"
+    },
+    {
+      "title": "GitLab Pipeline 与部分交付防误关单核验",
+      "priority": "P1",
+      "steps": "检查多代 merged-results pipeline 归属判定，并在部分交付（--partial）分支验证含同仓自动关单字样的 PR 文案拦截与 pr watch --handled-review。",
+      "expect": "仅采信最新一代生效 pipeline；部分交付写操作前拦截同仓自动关单指令；已处理评审意见不会导致提前报绿。"
+    },
+    {
+      "title": "离线 HTML 页面与业务筛选审阅",
+      "priority": "P2",
+      "steps": "在断网浏览器打开 changes/4.1.0/release-notes-4.1.0.html，检查筛选（含“只看业务可感知项”）、搜索、原文展开与 4 态 QA 勾选导出。",
+      "expect": "零外部网络请求，21 条 CHANGELOG 原文完整对应，页首显示纯运维 1，勾选“只看业务可感知项”隐藏维护说明（显示 11 / 12），导出正常。"
+    }
+  ],
+  "glossary": [
+    {
+      "term": "hooks.post_start / hooks.pre_finish",
+      "definition": "项目级被动规则文件配置：分别在建树后与交付收尾前通过 dispatch_hint 提示对应规则路径，不自动执行脚本、不写过程回执。"
+    },
+    {
+      "term": "人工验收绑定（--confirm-manual）",
+      "definition": "将已完成的发版人工 Playbook 验收记录绑定到精确候选提交与 Playbook 内容摘要，换提交或改文档后自动失效，不可用 --sudo 跳过。"
+    },
+    {
+      "term": "followup_args 与 confirmation_args",
+      "definition": "在 next、deliver 与 pr watch 的待确认交付动作中，需用户确认的写动作单独放入 confirmation_args（不自动注入豁免参数）；followup_args 仅代表当前阶段续办命令（upgrade --plan、显式目标 init --from-v3 预览及直调写命令 pre_finish 中可能含写入命令或 --apply，next/deliver 首次 hook 交接保留显式 --yolo），执行前须核对命令、阶段与确认状态。"
+    },
+    {
+      "term": "仅通知指标（UNMET）",
+      "definition": "仅针对 MDF 自身仓库研发的参考目标（如覆盖率优化目标与完整连续 full 的 500s）：未达标时保留原始实测值与 UNMET 通知但不阻断；真实执行失败与其他硬门槛不变。"
+    }
+  ]
+}

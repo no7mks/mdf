@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [v4.1.0] - 2026-12-30
+
+### Added
+
+- 支持项目级被动 hook 规则提示（`hooks.post_start` 与 `hooks.pre_finish`）：`start`、`start release` 与新建工作树的 `fix` 在建树后通过 `dispatch_hint` 下发 `post_start` 规则路径与工作树路径；有业务改动且未合入时，交付与直调写命令（`pr`/`merge`/`publish`）在写前停靠 `awaiting_agent` 并返回无状态的 `--pre-finish-handled` 续办参数；`check` 校验规则文件有效性，`init --from-v3` 仅迁移合法的 `rule` 类型 hook 并披露其余未映射项。
+- 支持已声明的发版验收与候选人工确认：新增项目级与模块级 `coverage_targets`、`verification.release` 与 `modules.<name>.release` 配置，以及 `mdf verify --release [--if-declared]` 和 `--confirm-manual`。按当前 suite 独立解析执行范围、覆盖率指标（支持原生 JSON、LCOV `BRF/BRH/FNF/FNH` 与 Cobertura 分支指标）与阈值（严禁以 Go `statements` 顶替 `lines`/`branches`/`functions`）；人工验收按精确提交与 Playbook 内容绑定确认，主线、维护线与无头 CI 流程统一复用，且拒绝以 `--sudo` 跳过人工确认或维护线发布。
+- `mdf verify` 新增可选 `--timeout <duration>`（默认无硬限）：超时明确判定为 `command_timeout` 并禁写绿灯缓存；Unix 下以独立进程组运行命令并在取消或 `SIGINT`/`SIGTERM` 时回收整个进程组。
+- 支持阶段分离的 `design_rules` 配置与按范围下发规则上下文：`design` / `design --review` 仅下发适用的 `design_rules` 路径与 `trust_boundaries`（不含正文）；`cr` 按当前增量范围及可读条件提供已入摘要的审查规则正文（`design_rules` 不进入代码审查规则摘要或默认验证）；`implement` 补充多路径模块的完整 `paths` 列表；`clarify` 在非 Git 目录且未指定 `--against` 时返回 `standalone: true` 只读提示。
+
+### Changed
+
+- 集中解析唯一升级与初始化目标：`mdf init --plan`、`mdf upgrade --plan` 与显式目标的 `mdf init --from-v3` 统一解析版本、轨道、候选摘要与后续执行参数（`followup_args`/`followup_command`）；发布轨默认读取官方最新稳定版，源码轨只读解析为唯一 40 位 SHA 并校验仓库结构；执行态严格复用已确认的固定目标，不重新猜测 `latest` 或分支引用。同步精简文档与内嵌技能说明，明确原样消费 `followup_args`（不假设全局 `mdf`）。
+- 在 `next`、`deliver` 与 `pr watch` 的待确认交付动作中拆分后续命令输出：需要用户确认的交付写动作（`pr`/`merge`/`publish`/`close-out`/`consolidate`）单独放入 `confirmation_args`/`confirmation_command`（不自动附加 `--yolo`/`--sudo`/`--owner-confirmed`），在 `local` 模式、仓外或目标不一致时省略不可合法执行的远端写命令并改返提示说明；`followup_args`/`followup_command` 仅表示当前阶段续办命令（`upgrade --plan`、显式目标 `init --from-v3` 预览及直调 `pr`/`merge`/`publish` 的 `pre_finish` 续办中可包含写入命令或 `--apply`，`next`/`deliver` 首次 hook 交接保留显式 `--yolo`），执行前须核对命令、阶段与确认状态，确认预览或完成 hook 后再运行。
+- 默认排除 `.agents/skills/` 下未纳管第三方 Agent Skill 的 Markdown 出链检查，保留显式纳管文档、项目入链与删标题反查、独立 `tracks:`、代码脚本及 MDF 受管薄入口与对称 Pin 校验。
+- 加速单次 `fa`、`fu`、`check` 与 `pr --dry-run`：配置稳定且仅发生原地常规文件修改时复用树分类索引，无 Markdown 变更时复用解析边，并在分支 `check` 中并发预取基线 Markdown（保持原有检查边界与错误优先级）。
+- 并发重叠 `mdf pr` 最终检查阶段：对普通且存在差异的分支，在守卫下并行执行只读本地落点核验与 Candidate H 计算；命中 `already_merged` 短路时直接中止文档读取与额外 Git 调用，`--dry-run` 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 `--sudo` 跳过项或刷新基线）。
+- [运维] 维护性说明（仅影响 MDF 自身仓库研发）：调整 MDF 本仓自测覆盖率目标与完整连续 `full` 的 `500s` 为仅通知指标（未达标保留原始 `UNMET` 记录并继续，不放宽真实执行失败、其他硬门槛或目标项目自身阈值）。
+
+### Fixed
+
+- 识别退出码为 `0` 但包含有效 JUnit XML 明确失败的测试结果并覆写旧绿灯；统一 `verify`、`status`、`next`、`deliver`、`pr`、`merge` 的必测集合与空 diff 处理，区分旧缓存缺采集与已确认 `skipped`/`missing`/`failed`；Go 同名测试按完整包身份消歧，并保留测试名含 `::` 的字面精确匹配。
+- 拆离 `lint_cmd` 与 `build_cmd` 独立执行并支持顶层 `verification` 整仓覆写（整仓步骤单次执行、严格失效与缓存隔离）；`external_state: true` 在新交付中不复用旧绿灯，但同次交付内可复用本候选刚实跑的结果。`init --from-v3` 同步解析顶层与模块级命令、覆盖率目标及报告环境变量映射，并在运行期清除继承的 `MDF_REPORT_DIR`。
+- 优化验证失败诊断与按包精准复跑：仅在失败输出被截断或未完整展示时写入仓外私有临时日志（`0o600`），由 `deliver`/`next` 摘要与只读 `status` 透传路径；对可可靠识别的简单 `go test` 单趟解析 Go JSON 保留可读输出并按失败包精准复跑（无法可靠识别时保守回退原命令），诊断复跑通过不授予完整绿灯。
+- 修复发版验证缓存与跨槽保留问题：`--rerun-failed` 在退出 `0` 但 JUnit 明确失败时清除旧 `CovOnlyLow` 并防止被旧 fallback 绿灯掩盖；保护当前实际发布候选的未解决失败与最新覆盖率测量不被脏工作树或日常复跑抹掉；修复 `CheckRecordedTests` 只读日常缓存槽导致先跑 `verify --release --require-test` 后 `merge --dry-run` 误拒的问题；合并人工签署缓存的重复读取并统一按同提交与 Playbook 内容核验主 slug 与获准 fallback。
+- 修复 GitLab MR 盯盘与发布检查漏检：合并可归属的 pipeline 与 commit statuses，按 `parent_ids` 仅保留同一源 HEAD 最新一代 merged-results/train pipeline，避免旧代或空 status 掩盖真实失败（不含响应未返回的 child pipeline 全扫）；按平台识别发布工作流（GitLab 识别根 `.gitlab-ci.yml`，读取失败显式阻断），并在 `publish` 与 `deliver --yolo` 中统一透传仓库与平台信息。
+- 防止部分交付误关单并改进 PR 复审续办：在推送与平台写入前拦截最终 PR 标题/正文、合并消息及已有打开 PR 中的同仓自动关单指令（兼容 GitHub 与 GitLab 语法及多引用）；`pr watch` 输出活跃 `CHANGES_REQUESTED` 的 `active_review_ids` 并新增 `--handled-review <id>` 与 `--partial`，避免提前报绿或跳过未交接评论；统一在可达待办 `pre_finish` 的 partial 路径前置只读校验并透传认证失败，修复 `next --pre-finish-handled` 补完直达确认阶段时冗余返回 `followup_args` 的问题。
+- 统一 Bug 必测项可逆编解码（保留完整文件限定与包身份；历史截断或歧义行 fail-closed 返回 `ERR_WORKITEM_BLOCKED`、原行及改写示例而不构造完整测试命令，仅在完整必测集合已解析但执行记录不满足时输出 `mdf verify --no-cache --require-test ...`）；仅在已识别唯一关联且 Forge 回读失败或未同步时 fail-closed 报错并提示 `mdf fix`（绑定缺失本身不一概拒绝），并在 `mdf fix` 中复用已合入短路与唯一引用原位恢复。
+- 统一 `rfc`（`inspect`/`--record-review`/`--publish-round`/`--finalize`）的盲审进度计算与 `--reviewers` 校验，阻断同版正文实质漂移；公开写入路径（RFC 发布评论与改稿、远端 `jot` 与 `jot promote`）统一加强 Token、`Authorization` 与 URL 内嵌凭据脱敏并修复路径正则误伤；缺失平台上下文时统一提示 GitHub/GitLab/飞书与本地替代方案。
+- `mdf squash` 在计算保护地板前按真实 push 优先级对同名上游执行单次有界非交互只读核对（离线或超时如实告警且不自动 fetch/rebase/force-push）；`mdf close-out`（PR 模式）复用既有 fetch 结果输出 `data.target_sync` 主干同步状态与安全同步提示。
+- 修复指定 `--from-commit` 发版对账时绕过版本递增或切点防倒退校验的问题；多基线分叉按极大 merge-base 组准确判定可达 tag 优先级；识别 commit body 末尾标准 `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer 并在净变更过滤后输出非阻断 `version_advice` 与告警（稳定版提示 `major`，`0.x` 明示 `minor` 为项目建议）。
+- 完善旧版 `init --from-v3` 一次性迁移的幂等性、路径对照与重试契约：重跑时统一识别完整四键来源段并保留远端人工编辑与状态，区分远端已写入与写后回读确认，仅在本地与远端均零写入时返回 `noop`（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）；按真实字段语义分别对照 `contracts`、`sourceset` 与 `extra_inputs`（排除迁移自产模板并披露 `budgets`/`logo`/`closeout.trivial_paths` 待适配项）；复用事实审计四层契约归属核验 `contracts` 与 `generated.source` 可达性，消除误报裁剪与漏报；preflight 阻断重试命令保留原始 `--repo` 参数并复用统一初始化参数构建。
+
 ## [v4.0.1] - 2026-12-28
 
 ### Changed

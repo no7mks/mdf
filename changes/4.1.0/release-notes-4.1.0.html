@@ -1,0 +1,923 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mars Development Flow (MDF) v4.1.0 版本说明</title>
+  <style>
+    :root {
+      --bg: #f3ecdf;
+      --bg-elev: #fbf6ec;
+      --card: #fffaf3;
+      --border: #dfd0bc;
+      --text: #241c16;
+      --text-muted: #5c5147;
+      --accent: #0e6b5c;
+      --accent-soft: rgba(14, 107, 92, 0.09);
+      --hot: #9a520a;
+      --hot-soft: rgba(154, 82, 10, 0.10);
+      --danger: #a63429;
+      --danger-soft: #f8e9e6;
+      --before-bg: #f8ebe6;
+      --after-bg: #e7f3ee;
+      --code-bg: #f2e8d9;
+      --font-serif: Palatino, "Palatino Linotype", "Songti SC", "Noto Serif SC", Georgia, serif;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+    html[data-theme="dark"] {
+      --bg: #181411;
+      --bg-elev: #211c17;
+      --card: #26201b;
+      --border: #3d342b;
+      --text: #f3ecdf;
+      --text-muted: #bfb4a5;
+      --accent: #4db8a4;
+      --accent-soft: rgba(77, 184, 164, 0.14);
+      --hot: #e6a15c;
+      --hot-soft: rgba(230, 161, 92, 0.14);
+      --danger: #e57a70;
+      --danger-soft: rgba(229, 122, 112, 0.14);
+      --before-bg: rgba(229, 122, 112, 0.10);
+      --after-bg: rgba(77, 184, 164, 0.10);
+      --code-bg: #1c1713;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text); overflow-wrap: anywhere;
+      font: 15px/1.65 var(--font-sans); -webkit-font-smoothing: antialiased;
+    }
+    html[data-theme="dark"] { color-scheme: dark; }
+    h1, h2, h3, .brand, .term strong { font-family: var(--font-serif); line-height: 1.3; }
+    h1 { margin: 16px 0 6px; font-size: clamp(30px, 4vw, 52px); }
+    h2 { margin: 0 0 16px; font-size: 26px; }
+    h3 { margin: 0; font-size: 21px; }
+    a, summary { color: var(--accent); }
+    button, input, textarea { color: inherit; font: inherit; }
+    button, .search, .qa-note {
+      background: var(--card); border: 1px solid var(--border); padding: 6px 11px; border-radius: 2px;
+    }
+    button { font-size: 13px; cursor: pointer; }
+    button:hover, nav a:hover { color: var(--accent); border-color: var(--accent); }
+    button[aria-pressed="true"], .tab.is-on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    input, progress { accent-color: var(--accent); }
+    [hidden], .is-hidden { display: none !important; }
+    .shell {
+      display: grid; grid-template-columns: 216px minmax(0, 1fr); gap: 24px;
+      max-width: 1380px; margin: auto; padding: 22px clamp(12px, 2vw, 32px) 40px;
+    }
+    .sidebar, .sheet { background: var(--card); border: 1px solid var(--border); border-top: 3px solid var(--accent); }
+    .sidebar { position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow: auto; padding: 19px 15px; }
+    .brand { border-left: 5px solid var(--accent); padding-left: 9px; font-size: 20px; font-weight: 700; }
+    .brand small, .pill, .meta, .kpi b, .qa-id, .badge, .entry-text { font-family: var(--font-mono); }
+    .brand small { display: block; margin-top: 4px; color: var(--hot); font-size: 12px; }
+    nav, .actions { display: grid; gap: 5px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+    nav a { display: flex; justify-content: space-between; color: inherit; text-decoration: none; padding: 4px 8px; }
+    nav a:hover { background: var(--accent-soft); }
+    .pill, .badge, .meta span { display: inline-block; padding: 1px 7px; border: 1px solid var(--border); font-size: 12px; }
+    .pill { border-radius: 1em; }
+    #btn-export-md { background: var(--accent); color: var(--card); }
+    main { min-width: 0; display: grid; gap: 20px; }
+    .sheet { padding: clamp(16px, 2.5vw, 34px); }
+    .meta, .tabs, .controls, .qa-filters, .qa-head, .statuses { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+    .meta, .muted, .term p, .subtitle { color: var(--text-muted); }
+    .meta span:first-child, .badge-warn, .hot-flag { color: var(--hot); background: var(--hot-soft); }
+    .subtitle { margin: 0; font: 19px/1.5 var(--font-serif); }
+    .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .kpi, .card-item, .qa-item, .excluded-item { background: var(--bg-elev); border: 1px solid var(--border); padding: 14px; }
+    .kpi { display: grid; }
+    .kpi span, .controls, .note, .tech-drawer, .qa-item label, .filter-label { font-size: 13px; }
+    .kpi b { color: var(--accent); font-size: 24px; }
+    .controls { border-bottom: 1px solid var(--border); padding: 10px 0 16px; }
+    .search { max-width: 100%; }
+    #visible-count { margin-left: auto; }
+    .group-section > h3 { margin: 20px 0 10px; color: var(--accent); }
+    .cards-grid, .terms { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 12px; }
+    .card-item { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+    .card-item h4 { margin: 0; font: bold 20px/1.4 var(--font-serif); }
+    .flag { display: none; margin-right: 5px; }
+    [data-hot="true"] .hot-flag, [data-infra="true"] .infra-flag { display: inline-block; }
+    .split { display: grid; gap: 5px; }
+    .before, .after, .note { padding: 7px 10px; }
+    .before { background: var(--before-bg); }
+    .after { background: var(--after-bg); }
+    .split .muted { font-size: 12px; font-weight: 600; }
+    .note { border-left: 3px solid var(--hot); background: var(--card); }
+    .tech-drawer { margin-top: auto; border-top: 1px solid var(--border); padding-top: 9px; }
+    .tech-drawer summary { cursor: pointer; font-weight: 600; }
+    .tech-drawer ol, .tech-drawer ul { padding-left: 20px; }
+    .entry-text { white-space: pre-wrap; padding: 8px; background: var(--code-bg); }
+    #empty { margin-top: 14px; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { padding: 8px 12px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+    thead { background: var(--bg-elev); }
+    .excluded-item { border-style: dashed; margin-top: 10px; }
+    .excluded-item p, .term p { margin: 4px 0; }
+    .qa-filters { margin: 15px 0; }
+    .qa-item { margin: 10px 0; border-left-width: 3px; }
+    .qa-item[data-status="pass"] { border-left-color: var(--accent); }
+    .qa-item[data-status="fail"] { border-left-color: var(--danger); }
+    .qa-id { font-size: 13px; color: var(--hot); }
+    .badge-danger, [data-state="fail"][aria-pressed="true"] { color: var(--danger); background: var(--danger-soft); }
+    .badge-neutral { color: var(--text-muted); background: var(--card); }
+    .statuses { margin-left: auto; gap: 2px; }
+    .qa-title { font-size: 18px; }
+    .qa-body { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .qa-body p { white-space: pre-line; }
+    .qa-body strong { display: block; }
+    .qa-note { display: block; width: 100%; resize: vertical; }
+    #qa-progress { display: block; width: 100%; height: 8px; }
+    .term { border-top: 1px solid var(--border); padding-top: 8px; }
+    footer { color: var(--text-muted); text-align: center; font: italic 14px var(--font-serif); }
+    #toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: var(--card); padding: 8px 16px; }
+    #toast:empty { display: none; }
+    @media (max-width: 1024px) {
+      .shell { grid-template-columns: 1fr; gap: 14px; }
+      .sidebar { position: static; max-height: none; }
+      nav, .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      .kpis, .qa-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .qa-body { grid-template-columns: 1fr; gap: 0; }
+      .statuses { width: 100%; }
+    }
+    @media print {
+      .shell, main { display: block; padding: 0; }
+      .sidebar, .tabs, .controls, .qa-filters, #toast, #empty, .statuses button[aria-pressed="false"] { display: none !important; }
+      .sheet { margin-bottom: 1em; border-top-width: 1px; }
+      .qa-item, .card-item, .term { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body data-project="Mars Development Flow (MDF)" data-version="v4.1.0">
+<div class="shell">
+<aside class="sidebar">
+  <div class="brand">Mars Development Flow (MDF)<small>v4.1.0</small></div>
+  <nav aria-label="版本说明目录">
+    <a href="#overview">版本总览</a>
+    <a href="#updates">核心更新</a>
+    <a href="#prerequisites">发布前提</a>
+    <a href="#excluded">本版排除项</a>
+    <a href="#checklist">验收清单 <span class="pill" id="qa-count">0 / 5</span></a>
+    <a href="#glossary">术语表</a>
+  </nav>
+  <div class="actions">
+    <button id="btn-export-md" type="button">复制验收结论 Markdown</button>
+    <button id="btn-theme" type="button">切换到深色</button>
+    <button id="btn-reset-qa" type="button">重置验收勾选与备注</button>
+  </div>
+</aside>
+<main>
+  <header id="overview" class="sheet">
+    <div class="meta">
+      <span>Mars Development Flow (MDF) v4.1.0</span><span>2026-12-30</span>
+      <span>面向 使用 MDF v4 的开发者、审查者、发布人员与仓库维护者</span><span>上一版本 v4.0.1</span>
+    </div>
+    <h1>MDF v4.1.0 版本说明</h1>
+    <p class="subtitle">增强发版验收、被动 Hook、升级目标解析与交付可靠性，共 21 条净变更</p>
+    <p>MDF v4.1.0 为向后兼容的次版本更新，新增项目级被动 hook 规则提示、已声明的发版验收与候选人工确认、可选验证超时与进程组回收、阶段分离的 design_rules 上下文，以及 init/upgrade 的集中目标解析与后续命令拆分；同时集中修复 JUnit/覆盖率跨槽保留、GitLab pipeline 识别、部分交付防误关单、Bug 必测与 RFC 公开脱敏，以及旧版 init --from-v3 幂等迁移与契约归属等问题，并优化单次检查与 PR 预检性能。</p>
+    <div class="kpis">
+      <article class="kpi"><span>原版条目</span><b>21</b></article>
+      <article class="kpi"><span>业务卡片</span><b>12</b></article>
+      <article class="kpi"><span>重点必看</span><b>7</b></article>
+      <article class="kpi"><span>纯运维</span><b>1</b></article>
+    </div>
+  </header>
+  <section class="sheet" id="updates">
+    <h2>核心更新</h2>
+    <div id="category-tabs" class="tabs" role="tablist">
+      <button class="tab is-on" type="button" data-filter="all" role="tab" aria-selected="true">全部 12</button>
+      <button class="tab" type="button" data-filter="hot" role="tab" aria-selected="false">重点 7</button>
+      <button class="tab" type="button" data-filter="hooks-rules" role="tab" aria-selected="false">规则提示与被动 Hook 2</button>
+      <button class="tab" type="button" data-filter="verify-release" role="tab" aria-selected="false">验证、发版验收与诊断 3</button>
+      <button class="tab" type="button" data-filter="delivery-safety" role="tab" aria-selected="false">交付安全、GitLab 与协作流 4</button>
+      <button class="tab" type="button" data-filter="upgrade-migration" role="tab" aria-selected="false">升级、v3 迁移与性能 3</button>
+    </div>
+    <div class="controls">
+      <input id="search" class="search" type="search" aria-label="搜索更新" placeholder="搜索场景、原文或 PR 编号">
+      <label><input id="hide-infra" type="checkbox"> 只看业务可感知项</label>
+      <button id="toggle-tech" class="tab" type="button">展开全部技术原文</button>
+      <span id="visible-count" class="muted">显示 12 / 12 项</span>
+    </div>
+    <div id="cards">
+      <section class="group-section" data-group="hooks-rules">
+        <h3>规则提示与被动 Hook</h3>
+        <div class="cards-grid">
+          <article class="card-item"
+            data-category="hooks-rules"
+            data-hot="true"
+            data-infra="false"
+            data-search="项目级被动 hook 与阶段规则下发 在开工建树和提交收尾前递上对应阶段的检查卡片，不替你执行命令，也不留多余回执。 项目级开工与收尾规则无法通过配置统一提示，设计与代码审查规则混用同一配置项，非 git 目录运行 clarify 也会直接报错。 支持 hooks.post_start 与 hooks.pre_finish 被动规则提示及无状态 --pre-finish-handled 续办；支持阶段分离的 design_rules，向 design / design --review 仅下发适用规则路径与 trust_boundaries（不含正文），向 cr 按范围及可读条件提供已入摘要审查规则正文；clarify 在非 git 目录且未指定 --against 时返回 standalone 只读提示。 hooks 仅支持仓内常规规则文件，不支持自动执行任意脚本命令；design_rules 不进入代码审查规则摘要或默认验证。 支持项目级被动 hook 规则提示（`hooks.post_start` 与 `hooks.pre_finish`）：`start`、`start release` 与新建工作树的 `fix` 在建树后通过 `dispatch_hint` 下发 `post_start` 规则路径与工作树路径；有业务改动且未合入时，交付与直调写命令（`pr`/`merge`/`publish`）在写前停靠 `awaiting_agent` 并返回无状态的 `--pre-finish-handled` 续办参数；`check` 校验规则文件有效性，`init --from-v3` 仅迁移合法的 `rule` 类型 hook 并披露其余未映射项。 支持阶段分离的 `design_rules` 配置与按范围下发规则上下文：`design` / `design --review` 仅下发适用的 `design_rules` 路径与 `trust_boundaries`（不含正文）；`cr` 按当前增量范围及可读条件提供已入摘要的审查规则正文（`design_rules` 不进入代码审查规则摘要或默认验证）；`implement` 补充多路径模块的完整 `paths` 列表；`clarify` 在非 git 目录且未指定 `--against` 时返回 `standalone: true` 只读提示。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>项目级被动 Hook 与阶段规则下发</h4>
+            <div class="analogy"><strong>类比：</strong>在开工建树和提交收尾前递上对应阶段的检查卡片，不替你执行命令，也不留多余回执。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>项目级开工与收尾规则无法通过配置统一提示，设计与代码审查规则混用同一配置项，非 Git 目录运行 clarify 也会直接报错。</div>
+              <div class="after"><div class="muted">改之后</div>支持 hooks.post_start 与 hooks.pre_finish 被动规则提示及无状态 --pre-finish-handled 续办；支持阶段分离的 design_rules，向 design / design --review 仅下发适用规则路径与 trust_boundaries（不含正文），向 cr 按范围及可读条件提供已入摘要审查规则正文；clarify 在非 Git 目录且未指定 --against 时返回 standalone 只读提示。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>hooks 仅支持仓内常规规则文件，不支持自动执行任意脚本命令；design_rules 不进入代码审查规则摘要或默认验证。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Added#1">
+                  <p>[Added]</p>
+                  <pre class="entry-text">支持项目级被动 hook 规则提示（`hooks.post_start` 与 `hooks.pre_finish`）：`start`、`start release` 与新建工作树的 `fix` 在建树后通过 `dispatch_hint` 下发 `post_start` 规则路径与工作树路径；有业务改动且未合入时，交付与直调写命令（`pr`/`merge`/`publish`）在写前停靠 `awaiting_agent` 并返回无状态的 `--pre-finish-handled` 续办参数；`check` 校验规则文件有效性，`init --from-v3` 仅迁移合法的 `rule` 类型 hook 并披露其余未映射项。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Added#4">
+                  <p>[Added]</p>
+                  <pre class="entry-text">支持阶段分离的 `design_rules` 配置与按范围下发规则上下文：`design` / `design --review` 仅下发适用的 `design_rules` 路径与 `trust_boundaries`（不含正文）；`cr` 按当前增量范围及可读条件提供已入摘要的审查规则正文（`design_rules` 不进入代码审查规则摘要或默认验证）；`implement` 补充多路径模块的完整 `paths` 列表；`clarify` 在非 Git 目录且未指定 `--against` 时返回 `standalone: true` 只读提示。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="hooks-rules"
+            data-hot="false"
+            data-infra="false"
+            data-search="默认排除未纳管第三方 skill 出链检查 只校验本仓维护的文档链接，不把外部技能包内部说明当成本仓断链。 第三方 skill 目录中的 markdown 出链容易触发与当前项目无关的断链误报。 默认排除 .agents/skills/ 下未纳管第三方 skill 的出链检查，仍保留显式纳管文档、项目入链、删标题反查、独立 tracks: 及 mdf 薄入口与对称 pin 校验。 若需纳入检查，可在配置中显式将其列为模块文档、fact_roots 或契约路径。 默认排除 `.agents/skills/` 下未纳管第三方 agent skill 的 markdown 出链检查，保留显式纳管文档、项目入链与删标题反查、独立 `tracks:`、代码脚本及 mdf 受管薄入口与对称 pin 校验。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>默认排除未纳管第三方 Skill 出链检查</h4>
+            <div class="analogy"><strong>类比：</strong>只校验本仓维护的文档链接，不把外部技能包内部说明当成本仓断链。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>第三方 Skill 目录中的 Markdown 出链容易触发与当前项目无关的断链误报。</div>
+              <div class="after"><div class="muted">改之后</div>默认排除 .agents/skills/ 下未纳管第三方 Skill 的出链检查，仍保留显式纳管文档、项目入链、删标题反查、独立 tracks: 及 MDF 薄入口与对称 Pin 校验。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>若需纳入检查，可在配置中显式将其列为模块文档、fact_roots 或契约路径。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（1）</summary>
+              <ol>
+                <li data-entry="Changed#3">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">默认排除 `.agents/skills/` 下未纳管第三方 Agent Skill 的 Markdown 出链检查，保留显式纳管文档、项目入链与删标题反查、独立 `tracks:`、代码脚本及 MDF 受管薄入口与对称 Pin 校验。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+        </div>
+      </section>
+      <section class="group-section" data-group="verify-release">
+        <h3>验证、发版验收与诊断</h3>
+        <div class="cards-grid">
+          <article class="card-item"
+            data-category="verify-release"
+            data-hot="true"
+            data-infra="false"
+            data-search="已声明的发版验收与候选人工确认 平时跑日常快检，发版前按项目自己的发版清单与覆盖率线核验，人工验收单据绑定到具体提交内容。 发版专属命令、多指标覆盖率阈值与人工 playbook 验收缺少统一声明与绑定机制。 新增 coverage_targets、verification.release、modules.&lt;name&gt;.release 以及 mdf verify --release [--if-declared] 与 --confirm-manual；按 suite 独立判定指标（不以 go statements 顶替 lines/branches/functions），人工签署绑定精确提交与 playbook 内容，主线、维护线与无头 ci 复用同一判定并禁止以 --sudo 跳过。 更换候选提交或修改 playbook 后需重新确认人工验收；html 展示页本身不构成验收签署。 支持已声明的发版验收与候选人工确认：新增项目级与模块级 `coverage_targets`、`verification.release` 与 `modules.&lt;name&gt;.release` 配置，以及 `mdf verify --release [--if-declared]` 和 `--confirm-manual`。按当前 suite 独立解析执行范围、覆盖率指标（支持原生 json、lcov `brf/brh/fnf/fnh` 与 cobertura 分支指标）与阈值（严禁以 go `statements` 顶替 `lines`/`branches`/`functions`）；人工验收按精确提交与 playbook 内容绑定确认，主线、维护线与无头 ci 流程统一复用，且拒绝以 `--sudo` 跳过人工确认或维护线发布。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>已声明的发版验收与候选人工确认</h4>
+            <div class="analogy"><strong>类比：</strong>平时跑日常快检，发版前按项目自己的发版清单与覆盖率线核验，人工验收单据绑定到具体提交内容。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>发版专属命令、多指标覆盖率阈值与人工 Playbook 验收缺少统一声明与绑定机制。</div>
+              <div class="after"><div class="muted">改之后</div>新增 coverage_targets、verification.release、modules.&lt;name&gt;.release 以及 mdf verify --release [--if-declared] 与 --confirm-manual；按 suite 独立判定指标（不以 Go statements 顶替 lines/branches/functions），人工签署绑定精确提交与 Playbook 内容，主线、维护线与无头 CI 复用同一判定并禁止以 --sudo 跳过。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>更换候选提交或修改 Playbook 后需重新确认人工验收；HTML 展示页本身不构成验收签署。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（1）</summary>
+              <ol>
+                <li data-entry="Added#2">
+                  <p>[Added]</p>
+                  <pre class="entry-text">支持已声明的发版验收与候选人工确认：新增项目级与模块级 `coverage_targets`、`verification.release` 与 `modules.&lt;name&gt;.release` 配置，以及 `mdf verify --release [--if-declared]` 和 `--confirm-manual`。按当前 suite 独立解析执行范围、覆盖率指标（支持原生 JSON、LCOV `BRF/BRH/FNF/FNH` 与 Cobertura 分支指标）与阈值（严禁以 Go `statements` 顶替 `lines`/`branches`/`functions`）；人工验收按精确提交与 Playbook 内容绑定确认，主线、维护线与无头 CI 流程统一复用，且拒绝以 `--sudo` 跳过人工确认或维护线发布。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="verify-release"
+            data-hot="true"
+            data-infra="false"
+            data-search="验证超时、进程组回收与失败诊断日志 给验证命令配独立急停开关和仓外诊断档案，既不留孤儿进程，也不刷屏或污染仓库。 缺少可选超时参数，取消验证可能残留子进程，失败输出截断后难以定位，失败复跑也无法稳定按包收缩。 mdf verify 新增可选 --timeout（超时记为 command_timeout 且禁写绿灯），unix 下按独立进程组回收；被截断或未完整展示的非空失败输出写入仓外 0o600 私有临时日志并由 status 只读透传（短输出完整展示时不落盘，不可安全保存时仅告警）；简单 go test 单趟解析 go json 保留可读输出并按失败包精准复跑。 诊断复跑通过仅用于排障定位，不会授予完整套件绿灯；完整绿灯仍需跑通原验证命令。 `mdf verify` 新增可选 `--timeout &lt;duration&gt;`（默认无硬限）：超时明确判定为 `command_timeout` 并禁写绿灯缓存；unix 下以独立进程组运行命令并在取消或 `sigint`/`sigterm` 时回收整个进程组。 优化验证失败诊断与按包精准复跑：仅在失败输出被截断或未完整展示时写入仓外私有临时日志（`0o600`），由 `deliver`/`next` 摘要与只读 `status` 透传路径；对可可靠识别的简单 `go test` 单趟解析 go json 保留可读输出并按失败包精准复跑（无法可靠识别时保守回退原命令），诊断复跑通过不授予完整绿灯。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>验证超时、进程组回收与失败诊断日志</h4>
+            <div class="analogy"><strong>类比：</strong>给验证命令配独立急停开关和仓外诊断档案，既不留孤儿进程，也不刷屏或污染仓库。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>缺少可选超时参数，取消验证可能残留子进程，失败输出截断后难以定位，失败复跑也无法稳定按包收缩。</div>
+              <div class="after"><div class="muted">改之后</div>mdf verify 新增可选 --timeout（超时记为 command_timeout 且禁写绿灯），Unix 下按独立进程组回收；被截断或未完整展示的非空失败输出写入仓外 0o600 私有临时日志并由 status 只读透传（短输出完整展示时不落盘，不可安全保存时仅告警）；简单 go test 单趟解析 Go JSON 保留可读输出并按失败包精准复跑。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>诊断复跑通过仅用于排障定位，不会授予完整套件绿灯；完整绿灯仍需跑通原验证命令。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Added#3">
+                  <p>[Added]</p>
+                  <pre class="entry-text">`mdf verify` 新增可选 `--timeout &lt;duration&gt;`（默认无硬限）：超时明确判定为 `command_timeout` 并禁写绿灯缓存；Unix 下以独立进程组运行命令并在取消或 `SIGINT`/`SIGTERM` 时回收整个进程组。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#3">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">优化验证失败诊断与按包精准复跑：仅在失败输出被截断或未完整展示时写入仓外私有临时日志（`0o600`），由 `deliver`/`next` 摘要与只读 `status` 透传路径；对可可靠识别的简单 `go test` 单趟解析 Go JSON 保留可读输出并按失败包精准复跑（无法可靠识别时保守回退原命令），诊断复跑通过不授予完整绿灯。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="verify-release"
+            data-hot="true"
+            data-infra="false"
+            data-search="严格 junit 判定、整仓覆写与跨槽缓存修复 测试报告说失败就算失败，脏工作树或诊断复跑绝不会抹掉发版候选的真实记录。 命令退出 0 但 junit 报告含失败时可能沿用旧绿灯；lint 与 build 耦合；先跑发版验证后做合并预检可能误拒；复跑或脏工作树可能覆盖候选最新测量。 退出 0 但含有效 junit 失败时立即覆写旧绿灯并按完整 go 包身份消歧；拆离 lint_cmd 与 build_cmd 并支持顶层整仓覆写与 external_state 语义；修复 checkrecordedtests 跨槽复用、--rerun-failed 清除旧 covonlylow、实际发版候选失败/覆盖率保护及人工签署缓存合并读取。 若运行 mdf verify --release --require-test &lt;module&gt;:&lt;test&gt; 后执行合并预检，cli 会正确复用同输入摘要的实测记录。 识别退出码为 `0` 但包含有效 junit xml 明确失败的测试结果并覆写旧绿灯；统一 `verify`、`status`、`next`、`deliver`、`pr`、`merge` 的必测集合与空 diff 处理，区分旧缓存缺采集与已确认 `skipped`/`missing`/`failed`；go 同名测试按完整包身份消歧，并保留测试名含 `::` 的字面精确匹配。 拆离 `lint_cmd` 与 `build_cmd` 独立执行并支持顶层 `verification` 整仓覆写（整仓步骤单次执行、严格失效与缓存隔离）；`external_state: true` 在新交付中不复用旧绿灯，但同次交付内可复用本候选刚实跑的结果。`init --from-v3` 同步解析顶层与模块级命令、覆盖率目标及报告环境变量映射，并在运行期清除继承的 `mdf_report_dir`。 修复发版验证缓存与跨槽保留问题：`--rerun-failed` 在退出 `0` 但 junit 明确失败时清除旧 `covonlylow` 并防止被旧 fallback 绿灯掩盖；保护当前实际发布候选的未解决失败与最新覆盖率测量不被脏工作树或日常复跑抹掉；修复 `checkrecordedtests` 只读日常缓存槽导致先跑 `verify --release --require-test` 后 `merge --dry-run` 误拒的问题；合并人工签署缓存的重复读取并统一按同提交与 playbook 内容核验主 slug 与获准 fallback。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>严格 JUnit 判定、整仓覆写与跨槽缓存修复</h4>
+            <div class="analogy"><strong>类比：</strong>测试报告说失败就算失败，脏工作树或诊断复跑绝不会抹掉发版候选的真实记录。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>命令退出 0 但 JUnit 报告含失败时可能沿用旧绿灯；lint 与 build 耦合；先跑发版验证后做合并预检可能误拒；复跑或脏工作树可能覆盖候选最新测量。</div>
+              <div class="after"><div class="muted">改之后</div>退出 0 但含有效 JUnit 失败时立即覆写旧绿灯并按完整 Go 包身份消歧；拆离 lint_cmd 与 build_cmd 并支持顶层整仓覆写与 external_state 语义；修复 CheckRecordedTests 跨槽复用、--rerun-failed 清除旧 CovOnlyLow、实际发版候选失败/覆盖率保护及人工签署缓存合并读取。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>若运行 mdf verify --release --require-test &lt;module&gt;:&lt;test&gt; 后执行合并预检，CLI 会正确复用同输入摘要的实测记录。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（3）</summary>
+              <ol>
+                <li data-entry="Fixed#1">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">识别退出码为 `0` 但包含有效 JUnit XML 明确失败的测试结果并覆写旧绿灯；统一 `verify`、`status`、`next`、`deliver`、`pr`、`merge` 的必测集合与空 diff 处理，区分旧缓存缺采集与已确认 `skipped`/`missing`/`failed`；Go 同名测试按完整包身份消歧，并保留测试名含 `::` 的字面精确匹配。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#2">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">拆离 `lint_cmd` 与 `build_cmd` 独立执行并支持顶层 `verification` 整仓覆写（整仓步骤单次执行、严格失效与缓存隔离）；`external_state: true` 在新交付中不复用旧绿灯，但同次交付内可复用本候选刚实跑的结果。`init --from-v3` 同步解析顶层与模块级命令、覆盖率目标及报告环境变量映射，并在运行期清除继承的 `MDF_REPORT_DIR`。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#4">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">修复发版验证缓存与跨槽保留问题：`--rerun-failed` 在退出 `0` 但 JUnit 明确失败时清除旧 `CovOnlyLow` 并防止被旧 fallback 绿灯掩盖；保护当前实际发布候选的未解决失败与最新覆盖率测量不被脏工作树或日常复跑抹掉；修复 `CheckRecordedTests` 只读日常缓存槽导致先跑 `verify --release --require-test` 后 `merge --dry-run` 误拒的问题；合并人工签署缓存的重复读取并统一按同提交与 Playbook 内容核验主 slug 与获准 fallback。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+        </div>
+      </section>
+      <section class="group-section" data-group="delivery-safety">
+        <h3>交付安全、GitLab 与协作流</h3>
+        <div class="cards-grid">
+          <article class="card-item"
+            data-category="delivery-safety"
+            data-hot="true"
+            data-infra="false"
+            data-search="gitlab 实际 pipeline 识别与部分交付防误关单 只看最新一代真实生效的流水线结果，分片提 pr 时先拦住可能提前关单的字眼。 gitlab 空或旧 status 可能掩盖 merged-results/train pipeline 失败；部分交付时已有打开 pr 或合并消息可能误触自动关单；pr watch 重复交接已处理的评审意见。 按 parent_ids 仅保留同源 head 最新一代 gitlab merged-results/train pipeline（不含响应未返回的 child pipeline 全扫），按平台识别发布工作流并在读取失败时显式阻断；在部分交付（--partial 或绑定 partial）的推送与写操作前拦截同仓自动关单指令，并在可达待办 pre_finish 的 partial 路径前置只读校验；pr watch 新增 active_review_ids、--handled-review 与 --partial。 处理完某条 changes_requested 意见后使用 --handled-review &lt;id&gt; 继续盯盘，不会提前误报检查通过。 修复 gitlab mr 盯盘与发布检查漏检：合并可归属的 pipeline 与 commit statuses，按 `parent_ids` 仅保留同一源 head 最新一代 merged-results/train pipeline，避免旧代或空 status 掩盖真实失败（不含响应未返回的 child pipeline 全扫）；按平台识别发布工作流（gitlab 识别根 `.gitlab-ci.yml`，读取失败显式阻断），并在 `publish` 与 `deliver --yolo` 中统一透传仓库与平台信息。 防止部分交付误关单并改进 pr 复审续办：在推送与平台写入前拦截最终 pr 标题/正文、合并消息及已有打开 pr 中的同仓自动关单指令（兼容 github 与 gitlab 语法及多引用）；`pr watch` 输出活跃 `changes_requested` 的 `active_review_ids` 并新增 `--handled-review &lt;id&gt;` 与 `--partial`，避免提前报绿或跳过未交接评论；统一在可达待办 `pre_finish` 的 partial 路径前置只读校验并透传认证失败，修复 `next --pre-finish-handled` 补完直达确认阶段时冗余返回 `followup_args` 的问题。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>GitLab 实际 Pipeline 识别与部分交付防误关单</h4>
+            <div class="analogy"><strong>类比：</strong>只看最新一代真实生效的流水线结果，分片提 PR 时先拦住可能提前关单的字眼。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>GitLab 空或旧 status 可能掩盖 merged-results/train pipeline 失败；部分交付时已有打开 PR 或合并消息可能误触自动关单；pr watch 重复交接已处理的评审意见。</div>
+              <div class="after"><div class="muted">改之后</div>按 parent_ids 仅保留同源 HEAD 最新一代 GitLab merged-results/train pipeline（不含响应未返回的 child pipeline 全扫），按平台识别发布工作流并在读取失败时显式阻断；在部分交付（--partial 或绑定 partial）的推送与写操作前拦截同仓自动关单指令，并在可达待办 pre_finish 的 partial 路径前置只读校验；pr watch 新增 active_review_ids、--handled-review 与 --partial。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>处理完某条 CHANGES_REQUESTED 意见后使用 --handled-review &lt;id&gt; 继续盯盘，不会提前误报检查通过。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Fixed#5">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">修复 GitLab MR 盯盘与发布检查漏检：合并可归属的 pipeline 与 commit statuses，按 `parent_ids` 仅保留同一源 HEAD 最新一代 merged-results/train pipeline，避免旧代或空 status 掩盖真实失败（不含响应未返回的 child pipeline 全扫）；按平台识别发布工作流（GitLab 识别根 `.gitlab-ci.yml`，读取失败显式阻断），并在 `publish` 与 `deliver --yolo` 中统一透传仓库与平台信息。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#6">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">防止部分交付误关单并改进 PR 复审续办：在推送与平台写入前拦截最终 PR 标题/正文、合并消息及已有打开 PR 中的同仓自动关单指令（兼容 GitHub 与 GitLab 语法及多引用）；`pr watch` 输出活跃 `CHANGES_REQUESTED` 的 `active_review_ids` 并新增 `--handled-review &lt;id&gt;` 与 `--partial`，避免提前报绿或跳过未交接评论；统一在可达待办 `pre_finish` 的 partial 路径前置只读校验并透传认证失败，修复 `next --pre-finish-handled` 补完直达确认阶段时冗余返回 `followup_args` 的问题。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="delivery-safety"
+            data-hot="false"
+            data-infra="false"
+            data-search="后续命令拆分与上游同步提示 把待用户确认的交付写动作与当前阶段续办命令分开展示，执行写入前仍须核对授权。 交付阶段待确认写动作与续办参数混杂；squash 前缺乏对同名远端上游的只读核对；close-out 未直接提示目标主干同步状态。 在 next、deliver 与 pr watch 的待确认交付动作中，将需用户确认的写动作单列于 confirmation_args/confirmation_command（不自动带入豁免参数）；followup_args/followup_command 仅代表当前阶段续办命令（预览与直调写命令 pre_finish 中可能含写入动作，首次 hook 交接保留显式 --yolo）；squash 前执行单次有界非交互上游核对，close-out（pr 模式）输出 target_sync 与安全同步提示。 离线或超时时 squash 会如实告警而不自动执行 fetch、rebase 或 force-push；不要将 followup_args 视作无条件自动执行授权。 在 `next`、`deliver` 与 `pr watch` 的待确认交付动作中拆分后续命令输出：需要用户确认的交付写动作（`pr`/`merge`/`publish`/`close-out`/`consolidate`）单独放入 `confirmation_args`/`confirmation_command`（不自动附加 `--yolo`/`--sudo`/`--owner-confirmed`），在 `local` 模式、仓外或目标不一致时省略不可合法执行的远端写命令并改返提示说明；`followup_args`/`followup_command` 仅表示当前阶段续办命令（`upgrade --plan`、显式目标 `init --from-v3` 预览及直调 `pr`/`merge`/`publish` 的 `pre_finish` 续办中可包含写入命令或 `--apply`，`next`/`deliver` 首次 hook 交接保留显式 `--yolo`），执行前须核对命令、阶段与确认状态，确认预览或完成 hook 后再运行。 `mdf squash` 在计算保护地板前按真实 push 优先级对同名上游执行单次有界非交互只读核对（离线或超时如实告警且不自动 fetch/rebase/force-push）；`mdf close-out`（pr 模式）复用既有 fetch 结果输出 `data.target_sync` 主干同步状态与安全同步提示。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>后续命令拆分与上游同步提示</h4>
+            <div class="analogy"><strong>类比：</strong>把待用户确认的交付写动作与当前阶段续办命令分开展示，执行写入前仍须核对授权。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>交付阶段待确认写动作与续办参数混杂；squash 前缺乏对同名远端上游的只读核对；close-out 未直接提示目标主干同步状态。</div>
+              <div class="after"><div class="muted">改之后</div>在 next、deliver 与 pr watch 的待确认交付动作中，将需用户确认的写动作单列于 confirmation_args/confirmation_command（不自动带入豁免参数）；followup_args/followup_command 仅代表当前阶段续办命令（预览与直调写命令 pre_finish 中可能含写入动作，首次 hook 交接保留显式 --yolo）；squash 前执行单次有界非交互上游核对，close-out（PR 模式）输出 target_sync 与安全同步提示。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>离线或超时时 squash 会如实告警而不自动执行 fetch、rebase 或 force-push；不要将 followup_args 视作无条件自动执行授权。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Changed#2">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">在 `next`、`deliver` 与 `pr watch` 的待确认交付动作中拆分后续命令输出：需要用户确认的交付写动作（`pr`/`merge`/`publish`/`close-out`/`consolidate`）单独放入 `confirmation_args`/`confirmation_command`（不自动附加 `--yolo`/`--sudo`/`--owner-confirmed`），在 `local` 模式、仓外或目标不一致时省略不可合法执行的远端写命令并改返提示说明；`followup_args`/`followup_command` 仅表示当前阶段续办命令（`upgrade --plan`、显式目标 `init --from-v3` 预览及直调 `pr`/`merge`/`publish` 的 `pre_finish` 续办中可包含写入命令或 `--apply`，`next`/`deliver` 首次 hook 交接保留显式 `--yolo`），执行前须核对命令、阶段与确认状态，确认预览或完成 hook 后再运行。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#9">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">`mdf squash` 在计算保护地板前按真实 push 优先级对同名上游执行单次有界非交互只读核对（离线或超时如实告警且不自动 fetch/rebase/force-push）；`mdf close-out`（PR 模式）复用既有 fetch 结果输出 `data.target_sync` 主干同步状态与安全同步提示。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="delivery-safety"
+            data-hot="true"
+            data-infra="false"
+            data-search="bug 必测编码、rfc 进度统一与公开写入脱敏 让缺陷必测项与提案盲审票据无损往返，并把可能混入的令牌和内嵌凭据挡在公开发布之前。 含特殊字符的 bug 必测项或绑定缺失可能导致漏验；rfc 进度判定口径不统一；公开评论中的部分凭据格式脱敏不全且路径正则可能误伤 url。 统一 bug 必测项可逆编解码（历史截断或歧义行仅报 err_workitem_blocked、原行与改写示例，完整集合已解析但执行未满足时才给出 mdf verify --no-cache --require-test ...）；仅在有唯一关联且 forge 回读失败或未同步时提示 mdf fix（绑定缺失不一概拒绝）；统一 rfc 盲审进度与 --reviewers 校验并阻断同版正文漂移；强化公开写入的 token/authorization/url 凭据脱敏。 公开发布 rfc 评论或远端 jot 前仍建议人工快速复核一次输出预览。 统一 bug 必测项可逆编解码（保留完整文件限定与包身份；历史截断或歧义行 fail-closed 返回 `err_workitem_blocked`、原行及改写示例而不构造完整测试命令，仅在完整必测集合已解析但执行记录不满足时输出 `mdf verify --no-cache --require-test ...`）；仅在已识别唯一关联且 forge 回读失败或未同步时 fail-closed 报错并提示 `mdf fix`（绑定缺失本身不一概拒绝），并在 `mdf fix` 中复用已合入短路与唯一引用原位恢复。 统一 `rfc`（`inspect`/`--record-review`/`--publish-round`/`--finalize`）的盲审进度计算与 `--reviewers` 校验，阻断同版正文实质漂移；公开写入路径（rfc 发布评论与改稿、远端 `jot` 与 `jot promote`）统一加强 token、`authorization` 与 url 内嵌凭据脱敏并修复路径正则误伤；缺失平台上下文时统一提示 github/gitlab/飞书与本地替代方案。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>Bug 必测编码、RFC 进度统一与公开写入脱敏</h4>
+            <div class="analogy"><strong>类比：</strong>让缺陷必测项与提案盲审票据无损往返，并把可能混入的令牌和内嵌凭据挡在公开发布之前。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>含特殊字符的 Bug 必测项或绑定缺失可能导致漏验；RFC 进度判定口径不统一；公开评论中的部分凭据格式脱敏不全且路径正则可能误伤 URL。</div>
+              <div class="after"><div class="muted">改之后</div>统一 Bug 必测项可逆编解码（历史截断或歧义行仅报 ERR_WORKITEM_BLOCKED、原行与改写示例，完整集合已解析但执行未满足时才给出 mdf verify --no-cache --require-test ...）；仅在有唯一关联且 Forge 回读失败或未同步时提示 mdf fix（绑定缺失不一概拒绝）；统一 rfc 盲审进度与 --reviewers 校验并阻断同版正文漂移；强化公开写入的 Token/Authorization/URL 凭据脱敏。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>公开发布 RFC 评论或远端 Jot 前仍建议人工快速复核一次输出预览。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Fixed#7">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">统一 Bug 必测项可逆编解码（保留完整文件限定与包身份；历史截断或歧义行 fail-closed 返回 `ERR_WORKITEM_BLOCKED`、原行及改写示例而不构造完整测试命令，仅在完整必测集合已解析但执行记录不满足时输出 `mdf verify --no-cache --require-test ...`）；仅在已识别唯一关联且 Forge 回读失败或未同步时 fail-closed 报错并提示 `mdf fix`（绑定缺失本身不一概拒绝），并在 `mdf fix` 中复用已合入短路与唯一引用原位恢复。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#8">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">统一 `rfc`（`inspect`/`--record-review`/`--publish-round`/`--finalize`）的盲审进度计算与 `--reviewers` 校验，阻断同版正文实质漂移；公开写入路径（RFC 发布评论与改稿、远端 `jot` 与 `jot promote`）统一加强 Token、`Authorization` 与 URL 内嵌凭据脱敏并修复路径正则误伤；缺失平台上下文时统一提示 GitHub/GitLab/飞书与本地替代方案。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="delivery-safety"
+            data-hot="false"
+            data-infra="false"
+            data-search="发版对账递增校验与破坏性变更建议 即便手动指定了对比起点，也照样守住版本号只增不退的底线。 显式传入 --from-commit 时可能跳过同线版本递增与切点防倒退检查，多基线分叉与 footer 破坏性变更提示不够准确。 显式 --from-commit 仍校验版本递增与防倒退；分叉按极大 merge-base 组判定可达 tag 优先级；识别 commit body 末尾标准 breaking change footer 并在净变更过滤后输出非阻断 version_advice。 本版 v4.1.0 无破坏性变更或移除项，从 v4.0.1 升级属于向后兼容的次版本更新。 修复指定 `--from-commit` 发版对账时绕过版本递增或切点防倒退校验的问题；多基线分叉按极大 merge-base 组准确判定可达 tag 优先级；识别 commit body 末尾标准 `breaking change:` / `breaking-change:` footer 并在净变更过滤后输出非阻断 `version_advice` 与告警（稳定版提示 `major`，`0.x` 明示 `minor` 为项目建议）。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>发版对账递增校验与破坏性变更建议</h4>
+            <div class="analogy"><strong>类比：</strong>即便手动指定了对比起点，也照样守住版本号只增不退的底线。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>显式传入 --from-commit 时可能跳过同线版本递增与切点防倒退检查，多基线分叉与 footer 破坏性变更提示不够准确。</div>
+              <div class="after"><div class="muted">改之后</div>显式 --from-commit 仍校验版本递增与防倒退；分叉按极大 merge-base 组判定可达 tag 优先级；识别 commit body 末尾标准 BREAKING CHANGE footer 并在净变更过滤后输出非阻断 version_advice。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>本版 v4.1.0 无破坏性变更或移除项，从 v4.0.1 升级属于向后兼容的次版本更新。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（1）</summary>
+              <ol>
+                <li data-entry="Fixed#10">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">修复指定 `--from-commit` 发版对账时绕过版本递增或切点防倒退校验的问题；多基线分叉按极大 merge-base 组准确判定可达 tag 优先级；识别 commit body 末尾标准 `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer 并在净变更过滤后输出非阻断 `version_advice` 与告警（稳定版提示 `major`，`0.x` 明示 `minor` 为项目建议）。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+        </div>
+      </section>
+      <section class="group-section" data-group="upgrade-migration">
+        <h3>升级、v3 迁移与性能</h3>
+        <div class="cards-grid">
+          <article class="card-item"
+            data-category="upgrade-migration"
+            data-hot="true"
+            data-infra="false"
+            data-search="集中解析升级目标与 v3 迁移幂等增强 先锁定唯一目标版本号和清单再执行升级；迁移重跑时认得已有条目，不覆盖远端人工编辑。 init/upgrade 预览在发布轨与源码轨的目标锁定及重试参数上存在差异；init --from-v3 重跑、路径通配对照与契约归属偶有偏差。 init --plan、upgrade --plan 与显式目标的 init --from-v3 集中解析唯一版本、轨道、候选摘要与 followup_args，执行态不再重猜 latest 或分支引用；init --from-v3 保留远端人工编辑与状态、区分写入与回读确认（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）、按真实语义对照 contracts/sourceset/extra_inputs、复用四层契约归属核验可达性并在重试时保留原始 --repo。 预览结果包含 requires_confirmation=true 且迁移续办参数已含 --apply；请核对目标与独立可信摘要并确认后，再原样交给同一个已核验二进制或 boot.sh。 集中解析唯一升级与初始化目标：`mdf init --plan`、`mdf upgrade --plan` 与显式目标的 `mdf init --from-v3` 统一解析版本、轨道、候选摘要与后续执行参数（`followup_args`/`followup_command`）；发布轨默认读取官方最新稳定版，源码轨只读解析为唯一 40 位 sha 并校验仓库结构；执行态严格复用已确认的固定目标，不重新猜测 `latest` 或分支引用。同步精简文档与内嵌技能说明，明确原样消费 `followup_args`（不假设全局 `mdf`）。 完善旧版 `init --from-v3` 一次性迁移的幂等性、路径对照与重试契约：重跑时统一识别完整四键来源段并保留远端人工编辑与状态，区分远端已写入与写后回读确认，仅在本地与远端均零写入时返回 `noop`（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）；按真实字段语义分别对照 `contracts`、`sourceset` 与 `extra_inputs`（排除迁移自产模板并披露 `budgets`/`logo`/`closeout.trivial_paths` 待适配项）；复用事实审计四层契约归属核验 `contracts` 与 `generated.source` 可达性，消除误报裁剪与漏报；preflight 阻断重试命令保留原始 `--repo` 参数并复用统一初始化参数构建。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>集中解析升级目标与 v3 迁移幂等增强</h4>
+            <div class="analogy"><strong>类比：</strong>先锁定唯一目标版本号和清单再执行升级；迁移重跑时认得已有条目，不覆盖远端人工编辑。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>init/upgrade 预览在发布轨与源码轨的目标锁定及重试参数上存在差异；init --from-v3 重跑、路径通配对照与契约归属偶有偏差。</div>
+              <div class="after"><div class="muted">改之后</div>init --plan、upgrade --plan 与显式目标的 init --from-v3 集中解析唯一版本、轨道、候选摘要与 followup_args，执行态不再重猜 latest 或分支引用；init --from-v3 保留远端人工编辑与状态、区分写入与回读确认（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）、按真实语义对照 contracts/sourceset/extra_inputs、复用四层契约归属核验可达性并在重试时保留原始 --repo。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>预览结果包含 requires_confirmation=true 且迁移续办参数已含 --apply；请核对目标与独立可信摘要并确认后，再原样交给同一个已核验二进制或 boot.sh。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Changed#1">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">集中解析唯一升级与初始化目标：`mdf init --plan`、`mdf upgrade --plan` 与显式目标的 `mdf init --from-v3` 统一解析版本、轨道、候选摘要与后续执行参数（`followup_args`/`followup_command`）；发布轨默认读取官方最新稳定版，源码轨只读解析为唯一 40 位 SHA 并校验仓库结构；执行态严格复用已确认的固定目标，不重新猜测 `latest` 或分支引用。同步精简文档与内嵌技能说明，明确原样消费 `followup_args`（不假设全局 `mdf`）。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Fixed#11">
+                  <p>[Fixed]</p>
+                  <pre class="entry-text">完善旧版 `init --from-v3` 一次性迁移的幂等性、路径对照与重试契约：重跑时统一识别完整四键来源段并保留远端人工编辑与状态，区分远端已写入与写后回读确认，仅在本地与远端均零写入时返回 `noop`（跨仓未解决依赖仍阻塞，回读不完整按项标记待核）；按真实字段语义分别对照 `contracts`、`sourceset` 与 `extra_inputs`（排除迁移自产模板并披露 `budgets`/`logo`/`closeout.trivial_paths` 待适配项）；复用事实审计四层契约归属核验 `contracts` 与 `generated.source` 可达性，消除误报裁剪与漏报；preflight 阻断重试命令保留原始 `--repo` 参数并复用统一初始化参数构建。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="upgrade-migration"
+            data-hot="false"
+            data-infra="false"
+            data-search="单次检查加速与 pr 最终核验并发重叠 同一趟检查里不再重复翻目录，也不等本地核验排长队才开始准备独立计算。 fa/fu/check 与 pr --dry-run 在单次调用内存在重复索引扫描，pr 最终检查与本地落点核验串行等待。 配置稳定且无 markdown 变更时复用树分类与解析边并并发预取基线 markdown；普通分支在守卫下并行执行只读本地落点核验与 candidate h 计算，命中 already_merged 立即中止读取；--dry-run 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 --sudo 跳过项或刷新基线）。 优化均限定在单次命令请求内，零跨请求缓存且不改变错误优先级。 加速单次 `fa`、`fu`、`check` 与 `pr --dry-run`：配置稳定且仅发生原地常规文件修改时复用树分类索引，无 markdown 变更时复用解析边，并在分支 `check` 中并发预取基线 markdown（保持原有检查边界与错误优先级）。 并发重叠 `mdf pr` 最终检查阶段：对普通且存在差异的分支，在守卫下并行执行只读本地落点核验与 candidate h 计算；命中 `already_merged` 短路时直接中止文档读取与额外 git 调用，`--dry-run` 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 `--sudo` 跳过项或刷新基线）。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>单次检查加速与 PR 最终核验并发重叠</h4>
+            <div class="analogy"><strong>类比：</strong>同一趟检查里不再重复翻目录，也不等本地核验排长队才开始准备独立计算。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>fa/fu/check 与 pr --dry-run 在单次调用内存在重复索引扫描，pr 最终检查与本地落点核验串行等待。</div>
+              <div class="after"><div class="muted">改之后</div>配置稳定且无 Markdown 变更时复用树分类与解析边并并发预取基线 Markdown；普通分支在守卫下并行执行只读本地落点核验与 Candidate H 计算，命中 already_merged 立即中止读取；--dry-run 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 --sudo 跳过项或刷新基线）。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>优化均限定在单次命令请求内，零跨请求缓存且不改变错误优先级。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（2）</summary>
+              <ol>
+                <li data-entry="Changed#4">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">加速单次 `fa`、`fu`、`check` 与 `pr --dry-run`：配置稳定且仅发生原地常规文件修改时复用树分类索引，无 Markdown 变更时复用解析边，并在分支 `check` 中并发预取基线 Markdown（保持原有检查边界与错误优先级）。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+                <li data-entry="Changed#5">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">并发重叠 `mdf pr` 最终检查阶段：对普通且存在差异的分支，在守卫下并行执行只读本地落点核验与 Candidate H 计算；命中 `already_merged` 短路时直接中止文档读取与额外 Git 调用，`--dry-run` 与未获写授权的本地预检拒绝路径保持全树零副作用（正式调用仍可按原逻辑先记录已授权的 `--sudo` 跳过项或刷新基线）。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+          <article class="card-item"
+            data-category="upgrade-migration"
+            data-hot="false"
+            data-infra="true"
+            data-search="mdf 本仓自测通知口径（维护性说明） 保留原始数字和未达标记录，但不让参考性目标卡住无关交付。 mdf 本仓文档对覆盖率优化目标与连续 full 500s 的未达标处理表述容易与硬门槛混淆。 明确 mdf 本仓自测覆盖率目标与完整连续 full 的 500s 为仅通知指标，未达标时保留原始 unmet 与通知并继续；真实执行失败、其他硬门槛与目标项目自身阈值不放宽。 本项仅影响 mdf 自身仓库研发与验收口径，不改变目标业务仓规则。 [运维] 维护性说明（仅影响 mdf 自身仓库研发）：调整 mdf 本仓自测覆盖率目标与完整连续 `full` 的 `500s` 为仅通知指标（未达标保留原始 `unmet` 记录并继续，不放宽真实执行失败、其他硬门槛或目标项目自身阈值）。">
+
+            <h4><span class="flag badge hot-flag">重点</span><span class="flag badge infra-flag">运维</span>MDF 本仓自测通知口径（维护性说明）</h4>
+            <div class="analogy"><strong>类比：</strong>保留原始数字和未达标记录，但不让参考性目标卡住无关交付。</div>
+            <div class="split">
+              <div class="before"><div class="muted">改之前</div>MDF 本仓文档对覆盖率优化目标与连续 full 500s 的未达标处理表述容易与硬门槛混淆。</div>
+              <div class="after"><div class="muted">改之后</div>明确 MDF 本仓自测覆盖率目标与完整连续 full 的 500s 为仅通知指标，未达标时保留原始 UNMET 与通知并继续；真实执行失败、其他硬门槛与目标项目自身阈值不放宽。</div>
+            </div>
+            <div class="note"><strong>实操：</strong>本项仅影响 MDF 自身仓库研发与验收口径，不改变目标业务仓规则。</div>
+            <details class="tech-drawer">
+              <summary>技术原文（1）</summary>
+              <ol>
+                <li data-entry="Changed#6">
+                  <p>[Changed]</p>
+                  <pre class="entry-text">[运维] 维护性说明（仅影响 MDF 自身仓库研发）：调整 MDF 本仓自测覆盖率目标与完整连续 `full` 的 `500s` 为仅通知指标（未达标保留原始 `UNMET` 记录并继续，不放宽真实执行失败、其他硬门槛或目标项目自身阈值）。</pre>
+                  <ul>
+
+                  </ul>
+                </li>
+              </ol>
+            </details>
+          </article>
+        </div>
+      </section>
+    </div>
+    <div id="empty" class="is-hidden">没有匹配的条目 <button id="reset" class="tab is-on" type="button">重置筛选</button></div>
+  </section>
+  <section class="sheet" id="prerequisites">
+    <h2>发布前提</h2>
+    <table>
+      <thead><tr><th scope="col">条件</th><th scope="col">说明</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">从 v4.0.x 升级</th><td>正式发布后从官方 Release 获取 checksums.txt 与对应平台静态包（macOS/Linux amd64/arm64；Windows 通过 WSL 复用 Linux 包），先核验独立可信清单摘要与对应二进制 SHA-256；随后用刚核验的 v4.1.0 二进制执行 ./mdf upgrade --plan --version 4.1.0，确认目标后将返回的 followup_args 原样传回同一二进制。旧版 v4.0.1 的 boot.sh upgrade --plan 仅返回摘要而不含 followup_args，旧入口按固定版本与 --checksums-sha256 执行升级。</td></tr>
+        <tr><th scope="row">从旧版 v3 迁移</th><td>确认目标仓包含 schema_version: 3 的 .mdf/manifest.yaml 且工作树干净；使用已核验的 v4.1.0 二进制运行 ./mdf init --from-v3 --version 4.1.0 预览（--repo 仅指定工作项仓库，--source-repo 与 --release-base-url 分属两轨且预览时互斥），确认范围、unmapped_items 与 adaptation_diffs 后，原样执行返回的 followup_args（已包含 --apply，无需重复追加），并重跑验证 noop: true。</td></tr>
+      </tbody>
+    </table>
+  </section>
+  <section class="sheet" id="excluded">
+    <h2>本版排除项</h2>
+    <article class="excluded-item"><h3>破坏性变更与原生 Windows 支持</h3><p>v4.1.0 为向后兼容的次版本更新，无破坏性变更或功能移除；Windows 仍统一通过 WSL 使用 Linux 版二进制与 POSIX boot.sh。</p></article>
+    <article class="excluded-item"><h3>自动执行任意 shell hook 与自动跨代迁移</h3><p>项目级 hooks.post_start / hooks.pre_finish 仅作为被动规则提示，不自动运行外部命令；旧版 v3 仓库仍须由维护者核验预览后显式执行 --apply。</p></article>
+  </section>
+  <section id="checklist" class="sheet">
+    <h2>验收清单</h2>
+    <p id="checklist-progress" aria-live="polite">已完成 0 / 5 项 · 通过 0 · 不通过 0 · 跳过 0</p>
+    <progress id="qa-progress" aria-labelledby="checklist-progress" value="0"></progress>
+    <div class="qa-filters" hidden>
+      <span class="filter-label">优先级</span>
+      <button data-qa-filter="all" aria-pressed="true">全部</button>
+      <button data-qa-filter="P0" aria-pressed="false">P0</button>
+      <button data-qa-filter="P1" aria-pressed="false">P1</button>
+      <button data-qa-filter="P2" aria-pressed="false">P2</button>
+      <button id="qa-outstanding" aria-pressed="false">仅看待验 / 不通过</button>
+    </div>
+    <article class="qa-item" data-qa-id="QA-01" data-priority="P0" data-status="pending">
+      <div class="qa-head">
+        <span class="qa-id">QA-01</span><span class="badge badge-danger">P0</span>
+        <h3 class="qa-title">归档完整性与离线版本说明核验</h3>
+        <div class="statuses" role="group" aria-label="QA-01 验收状态">
+          <button data-state="pending" aria-pressed="true">待验</button>
+          <button data-state="pass" aria-pressed="false">通过</button>
+          <button data-state="fail" aria-pressed="false">不通过</button>
+          <button data-state="skip" aria-pressed="false">跳过</button>
+        </div>
+      </div>
+      <div class="qa-body">
+        <p><strong>步骤</strong>在干净的 release/v4.1.0 提交上运行 mdf consolidate --release --version 4.1.0 --check、mdf release-notes --version 4.1.0 --previous v4.0.1 --check 与 mdf check --full。</p>
+        <p><strong>预期</strong>consolidate --check 返回 valid 且 noop=true，release-notes --check 返回 valid 且零报错，check --full 输出 0 findings。</p>
+      </div>
+      <label>备注<textarea class="qa-note" rows="2" aria-label="QA-01 备注"></textarea></label>
+    </article>
+    <article class="qa-item" data-qa-id="QA-02" data-priority="P0" data-status="pending">
+      <div class="qa-head">
+        <span class="qa-id">QA-02</span><span class="badge badge-danger">P0</span>
+        <h3 class="qa-title">发版验收、超时与诊断日志核验</h3>
+        <div class="statuses" role="group" aria-label="QA-02 验收状态">
+          <button data-state="pending" aria-pressed="true">待验</button>
+          <button data-state="pass" aria-pressed="false">通过</button>
+          <button data-state="fail" aria-pressed="false">不通过</button>
+          <button data-state="skip" aria-pressed="false">跳过</button>
+        </div>
+      </div>
+      <div class="qa-body">
+        <p><strong>步骤</strong>在隔离测试仓配置 verification.release 与 manual Playbook，验证 mdf verify --release、--confirm-manual、--timeout，并构造被截断或未完整展示的非空失败输出检查私有日志。</p>
+        <p><strong>预期</strong>未签署前拒绝发布且拒收 --sudo，签署绑定精确提交与 Playbook 内容；超时返回 command_timeout 并回收子进程组；被截断失败输出落仓外 0o600 私有文件（短输出完整展示时不落盘，不可安全保存时仅告警）。</p>
+      </div>
+      <label>备注<textarea class="qa-note" rows="2" aria-label="QA-02 备注"></textarea></label>
+    </article>
+    <article class="qa-item" data-qa-id="QA-03" data-priority="P1" data-status="pending">
+      <div class="qa-head">
+        <span class="qa-id">QA-03</span><span class="badge badge-warn">P1</span>
+        <h3 class="qa-title">升级路径与 v3 迁移幂等核验</h3>
+        <div class="statuses" role="group" aria-label="QA-03 验收状态">
+          <button data-state="pending" aria-pressed="true">待验</button>
+          <button data-state="pass" aria-pressed="false">通过</button>
+          <button data-state="fail" aria-pressed="false">不通过</button>
+          <button data-state="skip" aria-pressed="false">跳过</button>
+        </div>
+      </div>
+      <div class="qa-body">
+        <p><strong>步骤</strong>演练 mdf init --plan、mdf upgrade --plan，以及隔离 v3 副本上显式提供目标或 --plan 的 init --from-v3 预览、确认执行 --apply 与二次同参重跑。</p>
+        <p><strong>预期</strong>预览零写入、标记 requires_confirmation=true 并返回锁定目标的 followup_args（迁移已含 --apply）；二次重跑返回 noop=true 且保留远端人工编辑与未映射披露。</p>
+      </div>
+      <label>备注<textarea class="qa-note" rows="2" aria-label="QA-03 备注"></textarea></label>
+    </article>
+    <article class="qa-item" data-qa-id="QA-04" data-priority="P1" data-status="pending">
+      <div class="qa-head">
+        <span class="qa-id">QA-04</span><span class="badge badge-warn">P1</span>
+        <h3 class="qa-title">GitLab Pipeline 与部分交付防误关单核验</h3>
+        <div class="statuses" role="group" aria-label="QA-04 验收状态">
+          <button data-state="pending" aria-pressed="true">待验</button>
+          <button data-state="pass" aria-pressed="false">通过</button>
+          <button data-state="fail" aria-pressed="false">不通过</button>
+          <button data-state="skip" aria-pressed="false">跳过</button>
+        </div>
+      </div>
+      <div class="qa-body">
+        <p><strong>步骤</strong>检查多代 merged-results pipeline 归属判定，并在部分交付（--partial）分支验证含同仓自动关单字样的 PR 文案拦截与 pr watch --handled-review。</p>
+        <p><strong>预期</strong>仅采信最新一代生效 pipeline；部分交付写操作前拦截同仓自动关单指令；已处理评审意见不会导致提前报绿。</p>
+      </div>
+      <label>备注<textarea class="qa-note" rows="2" aria-label="QA-04 备注"></textarea></label>
+    </article>
+    <article class="qa-item" data-qa-id="QA-05" data-priority="P2" data-status="pending">
+      <div class="qa-head">
+        <span class="qa-id">QA-05</span><span class="badge badge-neutral">P2</span>
+        <h3 class="qa-title">离线 HTML 页面与业务筛选审阅</h3>
+        <div class="statuses" role="group" aria-label="QA-05 验收状态">
+          <button data-state="pending" aria-pressed="true">待验</button>
+          <button data-state="pass" aria-pressed="false">通过</button>
+          <button data-state="fail" aria-pressed="false">不通过</button>
+          <button data-state="skip" aria-pressed="false">跳过</button>
+        </div>
+      </div>
+      <div class="qa-body">
+        <p><strong>步骤</strong>在断网浏览器打开 changes/4.1.0/release-notes-4.1.0.html，检查筛选（含“只看业务可感知项”）、搜索、原文展开与 4 态 QA 勾选导出。</p>
+        <p><strong>预期</strong>零外部网络请求，21 条 CHANGELOG 原文完整对应，页首显示纯运维 1，勾选“只看业务可感知项”隐藏维护说明（显示 11 / 12），导出正常。</p>
+      </div>
+      <label>备注<textarea class="qa-note" rows="2" aria-label="QA-05 备注"></textarea></label>
+    </article>
+
+  </section>
+  <section id="glossary" class="sheet">
+    <h2>术语表</h2>
+    <div class="terms">
+      <article class="term"><strong>hooks.post_start / hooks.pre_finish</strong><p>项目级被动规则文件配置：分别在建树后与交付收尾前通过 dispatch_hint 提示对应规则路径，不自动执行脚本、不写过程回执。</p></article>
+      <article class="term"><strong>人工验收绑定（--confirm-manual）</strong><p>将已完成的发版人工 Playbook 验收记录绑定到精确候选提交与 Playbook 内容摘要，换提交或改文档后自动失效，不可用 --sudo 跳过。</p></article>
+      <article class="term"><strong>followup_args 与 confirmation_args</strong><p>在 next、deliver 与 pr watch 的待确认交付动作中，需用户确认的写动作单独放入 confirmation_args（不自动注入豁免参数）；followup_args 仅代表当前阶段续办命令（upgrade --plan、显式目标 init --from-v3 预览及直调写命令 pre_finish 中可能含写入命令或 --apply，next/deliver 首次 hook 交接保留显式 --yolo），执行前须核对命令、阶段与确认状态。</p></article>
+      <article class="term"><strong>仅通知指标（UNMET）</strong><p>仅针对 MDF 自身仓库研发的参考目标（如覆盖率优化目标与完整连续 full 的 500s）：未达标时保留原始实测值与 UNMET 通知但不阻断；真实执行失败与其他硬门槛不变。</p></article>
+    </div>
+
+  </section>
+  <footer>覆盖全部 21 条原版更新</footer>
+</main>
+</div>
+<div role="status" id="toast"></div>
+<script>
+(function () {
+  var active = "all";
+  var tabs = Array.prototype.slice.call(document.querySelectorAll("#category-tabs .tab"));
+  var cards = Array.prototype.slice.call(document.querySelectorAll(".card-item"));
+  var groups = Array.prototype.slice.call(document.querySelectorAll(".group-section"));
+  var search = document.getElementById("search");
+  var hideInfra = document.getElementById("hide-infra");
+  var counter = document.getElementById("visible-count");
+  var empty = document.getElementById("empty");
+  function apply() {
+    var query = (search.value || "").trim().toLowerCase();
+    var shown = 0;
+    cards.forEach(function (card) {
+      var categoryOk = active === "all" || (active === "hot"
+        ? card.getAttribute("data-hot") === "true"
+        : card.getAttribute("data-category") === active);
+      var infraOk = !(hideInfra.checked && card.getAttribute("data-infra") === "true");
+      var blob = (card.getAttribute("data-search") || "") + " " + card.textContent;
+      var visible = categoryOk && infraOk && (!query || blob.toLowerCase().indexOf(query) !== -1);
+      card.classList.toggle("is-hidden", !visible);
+      if (visible) shown += 1;
+    });
+    groups.forEach(function (group) {
+      group.classList.toggle("is-hidden", !group.querySelector(".card-item:not(.is-hidden)"));
+    });
+    counter.textContent = "显示 " + shown + " / " + cards.length + " 项";
+    empty.classList.toggle("is-hidden", shown > 0);
+  }
+  tabs.forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      active = tab.getAttribute("data-filter");
+      tabs.forEach(function (item) {
+        var on = item === tab;
+        item.classList.toggle("is-on", on);
+        item.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      apply();
+    });
+  });
+  search.addEventListener("input", apply);
+  hideInfra.addEventListener("change", apply);
+  document.getElementById("reset").addEventListener("click", function () {
+    active = "all";
+    search.value = "";
+    hideInfra.checked = false;
+    tabs.forEach(function (item) {
+      var on = item.getAttribute("data-filter") === "all";
+      item.classList.toggle("is-on", on);
+      item.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    apply();
+  });
+  var toggle = document.getElementById("toggle-tech");
+  var opened = false;
+  toggle.addEventListener("click", function () {
+    opened = !opened;
+    Array.prototype.slice.call(
+      document.querySelectorAll(".card-item > details.tech-drawer")).forEach(function (drawer) {
+      drawer.open = opened;
+    });
+    toggle.textContent = opened ? "收起全部技术原文" : "展开全部技术原文";
+  });
+  apply();
+}());
+
+(function () {
+  const byId = id => document.getElementById(id);
+  const {project, version} = document.body.dataset;
+  const qaKey = "mdf.release-notes.qa." + JSON.stringify([project, version]);
+  const themeKey = "mdf.release-notes.theme";
+  const items = [...document.querySelectorAll(".qa-item")];
+  const filters = document.querySelectorAll("[data-qa-filter]");
+  const outstanding = byId("qa-outstanding");
+  const labels = {pending: "待验", pass: "通过", fail: "不通过", skip: "跳过"};
+  let priority = "all";
+  let toastTimer;
+
+  function toast(message) {
+    byId("toast").textContent = message;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { byId("toast").textContent = ""; }, 2500);
+  }
+
+  function read(key) {
+    try {
+      return JSON.parse(localStorage.getItem(key));
+    } catch {
+      return null;
+    }
+  }
+
+  function write(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      toast("浏览器未能保存本次更改");
+    }
+  }
+
+  function setTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    byId("btn-theme").textContent = theme === "dark" ? "切换到浅色" : "切换到深色";
+  }
+  setTheme(read(themeKey) === "dark" ? "dark" : "light");
+  byId("btn-theme").addEventListener("click", () => {
+    const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    setTheme(theme);
+    write(themeKey, theme);
+  });
+
+  function refresh() {
+    const counts = {pending: 0, pass: 0, fail: 0, skip: 0};
+    const onlyOutstanding = outstanding.getAttribute("aria-pressed") === "true";
+    for (const item of items) {
+      const {status, priority: itemPriority} = item.dataset;
+      counts[status]++;
+      item.hidden = (priority !== "all" && priority !== itemPriority) ||
+        (onlyOutstanding && status !== "pending" && status !== "fail");
+      for (const button of item.querySelectorAll("[data-state]")) {
+        button.setAttribute("aria-pressed", button.dataset.state === status);
+      }
+    }
+    const done = items.length - counts.pending;
+    const ratio = done + " / " + items.length;
+    byId("qa-count").textContent = ratio;
+    byId("qa-progress").max = items.length || 1;
+    byId("qa-progress").value = done;
+    byId("checklist-progress").textContent = "已完成 " + ratio + " 项 · 通过 " + counts.pass + " · 不通过 " + counts.fail + " · 跳过 " + counts.skip;
+  }
+
+  for (const filter of filters) {
+    filter.addEventListener("click", () => {
+      priority = filter.dataset.qaFilter;
+      for (const button of filters) button.setAttribute("aria-pressed", button === filter);
+      refresh();
+    });
+  }
+  outstanding.addEventListener("click", () => {
+    outstanding.setAttribute("aria-pressed", outstanding.getAttribute("aria-pressed") !== "true");
+    refresh();
+  });
+  document.querySelector(".qa-filters").hidden = items.length === 0;
+
+  function saveItem(item) {
+    write(qaKey + "." + item.dataset.qaId, {status: item.dataset.status, note: item.querySelector(".qa-note").value});
+  }
+  for (const item of items) {
+    const saved = read(qaKey + "." + item.dataset.qaId);
+    const note = item.querySelector(".qa-note");
+    if (saved && Object.hasOwn(labels, saved.status)) item.dataset.status = saved.status;
+    if (saved && typeof saved.note === "string") note.value = saved.note;
+    for (const button of item.querySelectorAll("[data-state]")) {
+      button.addEventListener("click", () => {
+        item.dataset.status = button.dataset.state;
+        saveItem(item);
+        refresh();
+      });
+    }
+    note.addEventListener("input", () => saveItem(item));
+  }
+  refresh();
+
+  byId("btn-reset-qa").addEventListener("click", () => {
+    for (const item of items) {
+      item.dataset.status = "pending";
+      item.querySelector(".qa-note").value = "";
+      saveItem(item);
+    }
+    refresh();
+  });
+
+  byId("btn-export-md").addEventListener("click", async () => {
+    const lines = ["# " + project + " " + version + " 验收结论", "", byId("checklist-progress").textContent, ""];
+    for (const item of items) {
+      const {qaId, priority, status} = item.dataset;
+      lines.push("- " + qaId + " · " + priority + " · " + labels[status] + " · " + item.querySelector(".qa-title").textContent);
+      const note = item.querySelector(".qa-note").value.trim() || "无";
+      lines.push("  - 备注：" + note.replace(/\n/g, "\n    "));
+    }
+    const markdown = lines.join("\n");
+    try {
+      await navigator.clipboard.writeText(markdown);
+      toast("验收结论已复制");
+    } catch {
+      window.prompt("请手动复制验收结论 Markdown", markdown);
+      toast("已提供手动复制文本");
+    }
+  });
+}());
+</script>
+</body>
+</html>
