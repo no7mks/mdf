@@ -32,11 +32,12 @@ type FailedTest struct {
 
 // RerunRecord stores diagnostic metadata from the most recent --rerun-failed execution.
 type RerunRecord struct {
-	Status    string       `json:"status"`
-	Strategy  string       `json:"strategy,omitempty"`
-	Targets   []FailedTest `json:"targets,omitempty"`
-	LogPath   string       `json:"log_path,omitempty"`
-	UpdatedAt string       `json:"updated_at"`
+	Status      string       `json:"status"`
+	Strategy    string       `json:"strategy,omitempty"`
+	InputDigest string       `json:"input_digest,omitempty"`
+	Targets     []FailedTest `json:"targets,omitempty"`
+	LogPath     string       `json:"log_path,omitempty"`
+	UpdatedAt   string       `json:"updated_at"`
 }
 
 // ManualConfirmation records an explicit candidate-bound confirmation for verification.release.manual.
@@ -75,6 +76,7 @@ type VerifyCache struct {
 	ReleaseRepo    *ModuleCacheEntry           `json:"release_repo,omitempty"`
 	ReleaseModules map[string]ModuleCacheEntry `json:"release_modules,omitempty"`
 	ReleaseManual  *ManualConfirmation         `json:"release_manual,omitempty"`
+	RerunFailures  map[string]RerunRecord      `json:"rerun_failures,omitempty"`
 }
 
 func newVerifyCache() VerifyCache {
@@ -205,6 +207,32 @@ func projectCrossTierEntry(e ModuleCacheEntry, fromOtherTier bool) ModuleCacheEn
 	return e
 }
 
+// applyRerunFailureVeto lets the latest explicit --rerun-failed failure for dig.Digest
+// veto an older passing entry in any slot or fallback slug, independent of whether either
+// daily/release slot happens to be empty, without masking historical slots' LogPath/FailedStep.
+func applyRerunFailureVeto(cache VerifyCache, key string, dig moduleDigest, entry ModuleCacheEntry, hasEntry bool) (ModuleCacheEntry, bool) {
+	if dig.Digest == "" || len(cache.RerunFailures) == 0 {
+		return entry, hasEntry
+	}
+	rf, ok := cache.RerunFailures[key]
+	if !ok || rf.InputDigest != dig.Digest {
+		return entry, hasEntry
+	}
+	failEntry := ModuleCacheEntry{
+		Status:      "failed",
+		InputDigest: rf.InputDigest,
+		UpdatedAt:   rf.UpdatedAt,
+		FailedStep:  "test",
+		FailedTests: rf.Targets,
+		SuiteError:  len(rf.Targets) == 0,
+		LastRerun:   &rf,
+	}
+	if !hasEntry || entry.InputDigest != dig.Digest || isEntryNewer(failEntry, entry) {
+		return failEntry, true
+	}
+	return entry, true
+}
+
 // selectCacheEntry picks the latest authoritative cache entry for dig.Digest across the
 // primary and opposite tier slots. When both slots carry dig.Digest, the newer UpdatedAt wins
 // (ties prefer primary). Different-digest entries never leak cross-tier.
@@ -243,21 +271,29 @@ func selectCacheEntry(cache VerifyCache, isRelease, isRepo bool, modName string,
 
 	pMatch := hasPrimary && primary.InputDigest == dig.Digest
 	sMatch := hasSecond && secondary.InputDigest == dig.Digest && (secondary.Status == "passed" || secondary.Status == "failed" || secondary.Selection == "*")
+	var (
+		best    ModuleCacheEntry
+		hasBest bool
+	)
 	switch {
 	case pMatch && sMatch:
 		if isEntryNewer(secondary, primary) {
-			return projectCrossTierEntry(secondary, true), true
+			best, hasBest = projectCrossTierEntry(secondary, true), true
+		} else {
+			best, hasBest = primary, true
 		}
-		return primary, true
 	case pMatch:
-		return primary, true
+		best, hasBest = primary, true
 	case sMatch:
-		return projectCrossTierEntry(secondary, true), true
+		best, hasBest = projectCrossTierEntry(secondary, true), true
 	case hasPrimary:
-		return primary, true
-	default:
-		return ModuleCacheEntry{}, false
+		best, hasBest = primary, true
 	}
+	key := modName
+	if isRepo {
+		key = repoCacheKey
+	}
+	return applyRerunFailureVeto(cache, key, dig, best, hasBest)
 }
 
 // selectCacheEntryWithFallbacks compares the latest matching dig.Digest measurement across

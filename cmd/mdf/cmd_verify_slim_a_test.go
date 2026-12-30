@@ -430,6 +430,98 @@ exit 0
 					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
 				}
 			})
+
+			t.Run("bare_cross_both_occupied", func(t *testing.T) {
+				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
+				supBefore, err := os.ReadFile(supCachePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Occupy BOTH daily and release slots with dirty B failure.
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
+				setState("95", "1")
+				bCode, bOut, bErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, bCode, bOut, bErr, "junit_report_failed", 1)
+				dCode, dOut, dErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, dCode, dOut, dErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("publish dry-run on M with isolated B slots must pass: code=%d out=%s err=%s", c, o, e)
+				}
+
+				code, rOut, rErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				snap := testutil.SnapshotDir(t, baseDir)
+				snapPatch := testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+				supAfter, _ := os.ReadFile(supCachePath)
+				if string(supAfter) != string(supBefore) {
+					t.Fatalf("support/1.1 cache file must not be modified by patch bare rerun failure")
+				}
+
+				// Diagnostic rerun pass must NOT clear veto!
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed"); c != 0 || e != "" {
+					t.Fatalf("diagnostic rerun pass failed: code=%d out=%s err=%s", c, o, e)
+				}
+				snapDiag := testutil.SnapshotDir(t, baseDir)
+				snapDiagPatch := testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr = runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snapDiag)
+				testutil.AssertRepoUnchanged(t, patchDir, snapDiagPatch)
+
+				// Release verify must re-run (dispatch 1) while runner fails; full verify recovers.
+				setState("95", "1")
+				rc, rvOut, rvErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, rc, rvOut, rvErr, "junit_report_failed", 1)
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" {
+					t.Fatalf("full recovery failed: code=%d out=%s err=%s", c, o, e)
+				}
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
+				}
+			})
+
+			t.Run("bare_cross_distinct_occupied", func(t *testing.T) {
+				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
+				supBefore, err := os.ReadFile(supCachePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Release slot holds B, daily slot holds C (two distinct non-M inputs).
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
+				setState("95", "1")
+				bCode, bOut, bErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, bCode, bOut, bErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty C\n")
+				cCode, cOut, cErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, cCode, cOut, cErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				code, rOut, rErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				snap := testutil.SnapshotDir(t, baseDir)
+				snapPatch := testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+				supAfter, _ := os.ReadFile(supCachePath)
+				if string(supAfter) != string(supBefore) {
+					t.Fatalf("support/1.1 cache file must not be modified")
+				}
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" {
+					t.Fatalf("full recovery failed: code=%d out=%s err=%s", c, o, e)
+				}
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
+				}
+			})
 		})
 	}
 }

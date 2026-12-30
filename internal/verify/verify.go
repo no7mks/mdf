@@ -798,16 +798,24 @@ func applyRerunFailure(entry *ModuleCacheEntry, plan *moduleRerunPlan, failedSte
 	entry.LastRerun = rec
 }
 
-func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig string, plan *moduleRerunPlan, mr *ModuleReport, nowStr string) {
+func updateRerunSlot(c *VerifyCache, key string, slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig string, plan *moduleRerunPlan, mr *ModuleReport, nowStr string) {
 	rec := &RerunRecord{
-		Status:    mr.Status,
-		Strategy:  mr.RerunStrategy,
-		Targets:   append([]FailedTest(nil), mr.RerunTargets...),
-		LogPath:   mr.LogPath,
-		UpdatedAt: nowStr,
+		Status:      mr.Status,
+		Strategy:    mr.RerunStrategy,
+		InputDigest: curDig,
+		Targets:     append([]FailedTest(nil), mr.RerunTargets...),
+		LogPath:     mr.LogPath,
+		UpdatedAt:   nowStr,
 	}
 	if mr.Status == "failed" {
-		slotDifferent := false
+		// Record the latest explicit failure independently of slot occupancy so selectCacheEntry
+		// vetoes older passing entries for curDig regardless of whether daily/release slots hold other inputs.
+		if curDig != "" {
+			if c.RerunFailures == nil {
+				c.RerunFailures = make(map[string]RerunRecord)
+			}
+			c.RerunFailures[key] = *rec
+		}
 		if *slot != nil {
 			entry := **slot
 			if curDig != "" && entry.InputDigest == curDig {
@@ -817,7 +825,6 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig s
 				// Different input (or empty slot digest): keep historical verdict, UpdatedAt,
 				// FailedStep, CovOnlyLow, and LogPath intact; record diagnostic LastRerun only.
 				entry.LastRerun = rec
-				slotDifferent = true
 			}
 			*slot = &entry
 		} else {
@@ -830,19 +837,11 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig s
 			oCopy := **other
 			applyRerunFailure(&oCopy, plan, mr.FailedStep, rec, nowStr)
 			*other = &oCopy
-		} else if slotDifferent && *other == nil && curDig != "" {
-			// Daily slot holds a different input while the local release slot is free:
-			// record curDig as a non-full failed entry so approved cross-slug/release reads
-			// cannot reuse an older fallback green for curDig without altering the daily entry.
-			var oEntry ModuleCacheEntry
-			oEntry.InputDigest = curDig
-			applyRerunFailure(&oEntry, plan, mr.FailedStep, rec, nowStr)
-			*other = &oEntry
 		}
 		return
 	}
 	if mr.Status == "passed" && *slot != nil {
-		// Never promote Status to "passed" or alter InputDigest/CoveragePct/Selection!
+		// Never promote Status to "passed" or alter InputDigest/CoveragePct/Selection or clear RerunFailures!
 		entry := **slot
 		entry.LastRerun = rec
 		*slot = &entry
@@ -2781,9 +2780,18 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 	if needStoreUpdate && rc.slug != "" {
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
+			clearSupersededRerunFailure := func(key, dig string) {
+				if dig == "" || len(c.RerunFailures) == 0 {
+					return
+				}
+				if rf, ok := c.RerunFailures[key]; ok && rf.InputDigest == dig {
+					delete(c.RerunFailures, key)
+				}
+			}
 			// Strictly sync ONLY when the opposite slot holds the exact same InputDigest (never overwrite a different digest).
 			syncOtherRepo := func(other **ModuleCacheEntry, d cacheDecision, dig string) {
 				if d.write {
+					clearSupersededRerunFailure(repoCacheKey, dig)
 					if *other != nil && (*other).InputDigest == dig {
 						cp := projectCrossTierEntry(d.entry, true)
 						*other = &cp
@@ -2794,6 +2802,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			}
 			syncOtherMod := func(other map[string]ModuleCacheEntry, name string, d cacheDecision, dig string) {
 				if d.write {
+					clearSupersededRerunFailure(name, dig)
 					if prev, ok := other[name]; ok && prev.InputDigest == dig {
 						other[name] = projectCrossTierEntry(d.entry, true)
 					}
@@ -3453,7 +3462,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					cp := prev
 					other = &cp
 				}
-				updateRerunSlot(&slot, &other, modDigests[name], allPlans[name], mr, nowStr)
+				updateRerunSlot(c, name, &slot, &other, modDigests[name], allPlans[name], mr, nowStr)
 				if slot != nil {
 					c.Modules[name] = *slot
 				}
@@ -3462,7 +3471,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				}
 			}
 			if repoRerunRep != nil && (repoRerunRep.Status == "failed" || repoRerunRep.Status == "passed") {
-				updateRerunSlot(&c.Repo, &c.ReleaseRepo, repoCurDig, repoPlan, repoRerunRep, nowStr)
+				updateRerunSlot(c, repoCacheKey, &c.Repo, &c.ReleaseRepo, repoCurDig, repoPlan, repoRerunRep, nowStr)
 			}
 		}); err != nil {
 			return Report{}, err
