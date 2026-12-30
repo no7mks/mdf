@@ -420,7 +420,7 @@ def freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, select
 def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selected=None, replaced=None):
     bindings = {}
     from .history import instance_pointer, predecessor, verify_parent
-    pred = predecessor(repo, data, base)
+    pred = predecessor(repo, data, base, current=frozen_snapshot)
     if pred and ('verification' in pred or 'replaced' in pred):
         initial = read_json(Path(pred['root']) / 'plan.json')
         snap = initial.get('review_snapshot') or {}
