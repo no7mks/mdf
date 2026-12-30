@@ -1208,7 +1208,8 @@ func isSimpleShellToken(s string) bool {
 	return true
 }
 
-func buildInitFollowupArgs(opts InitOptions, track Track, canonVer, candSum string) []string {
+// BuildInitFollowupArgs renders the canonical mdf init follow-up argument vector.
+func BuildInitFollowupArgs(opts InitOptions, track Track, canonVer, candSum string) []string {
 	var args []string
 	if opts.Unpinned {
 		args = []string{"init", "--unpinned"}

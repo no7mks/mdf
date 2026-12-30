@@ -13,6 +13,7 @@ import (
 	"github.com/no7mks/mdf/internal/config"
 	"github.com/no7mks/mdf/internal/dist"
 	"github.com/no7mks/mdf/internal/errcode"
+	"github.com/no7mks/mdf/internal/fact"
 	"github.com/no7mks/mdf/internal/factindex"
 	"github.com/no7mks/mdf/internal/gitprobe"
 	"github.com/no7mks/mdf/internal/scope"
@@ -540,32 +541,6 @@ func resolveV3ModulePattern(
 	return matched, v3Strict, "fnmatch_glob", true, false, nil
 }
 
-func buildModuleReachability(cfg config.RepoConfig) map[string]map[string]bool {
-	reach := make(map[string]map[string]bool, len(cfg.Modules))
-	var visit func(root, cur string)
-	visit = func(root, cur string) {
-		mc, ok := cfg.Modules[cur]
-		if !ok {
-			return
-		}
-		for _, dep := range mc.DependsOn {
-			if reach[root][dep] || dep == root {
-				continue
-			}
-			if _, exists := cfg.Modules[dep]; !exists {
-				continue
-			}
-			reach[root][dep] = true
-			visit(root, dep)
-		}
-	}
-	for name := range cfg.Modules {
-		reach[name] = make(map[string]bool)
-		visit(name, name)
-	}
-	return reach
-}
-
 func docHasDirectRef(idx *factindex.Index, docPath, targetPath string) bool {
 	if idx == nil {
 		return false
@@ -606,7 +581,6 @@ func enrichWithCandidateIndex(
 		for _, p := range candIdx.UnownedSources {
 			unownedSet[p] = struct{}{}
 		}
-		reach = buildModuleReachability(targetCfg)
 	}
 
 	// 1. Evaluate path match records against strict v3 sets, effective v4 coverage, and candidate index ownership.
@@ -654,20 +628,28 @@ func enrichWithCandidateIndex(
 						ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s not in v4 contracts index", f))
 						continue
 					}
-					if owner := candIdx.SourceModule[f]; owner != "" {
-						if owner != rec.Module {
-							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s owned by module %q (declared by %q)", f, owner, rec.Module))
+					owners, tier := fact.ContractModules(f, targetCfg, candIdx, reach)
+					if tier == 4 && reach == nil && len(owners) > 1 {
+						reach = fact.BuildReachability(targetCfg.Modules)
+						owners, tier = fact.ContractModules(f, targetCfg, candIdx, reach)
+					}
+					if tier >= 1 && tier <= 3 {
+						if slices.Contains(owners, rec.Module) {
+							continue
+						}
+						if len(owners) == 1 {
+							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s owned by module %q (declared by %q)", f, owners[0], rec.Module))
+						} else {
+							ownershipDiffs = append(ownershipDiffs, fmt.Sprintf("%s owned by module(s) [%s] (declared by %q)", f, strings.Join(owners, ", "), rec.Module))
 						}
 						continue
 					}
-					// External contract (not under any module paths): mirror fact/analyze.go Tier 2 / Tier 4 pruning.
-					refModsSet := make(map[string]struct{})
-					for _, m := range candIdx.DocModules[f] {
-						if _, exists := targetCfg.Modules[m]; exists {
-							refModsSet[m] = struct{}{}
-						}
+					// Tier 4 external contract (unowned under Tiers 1-3): distinguish exact refs from pruned owners.
+					if slices.Contains(owners, rec.Module) {
+						continue
 					}
 					exactDocs := candIdx.SourceExactDocs[f]
+					refModsSet := make(map[string]struct{})
 					for _, d := range exactDocs {
 						for _, m := range candIdx.DocModules[d] {
 							if _, exists := targetCfg.Modules[m]; exists {
@@ -691,7 +673,6 @@ func enrichWithCandidateIndex(
 						}
 						continue
 					}
-					// Check Tier 4 downstream pruning: if declarer depends directly/transitively on another referencing module.
 					var upstreams []string
 					for m := range refModsSet {
 						if m != rec.Module && reach[rec.Module][m] {

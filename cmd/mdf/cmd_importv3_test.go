@@ -453,3 +453,234 @@ func TestGitE2EInitFromV3FakeGHAndThinEntryColdStart(t *testing.T) {
 	// Guard compile-time use of forge import if refactored.
 	_ = forge.KindPRP
 }
+
+// TestGitE2EInitFromV3Issue189RetryPreservesRepoHost reproduces and verifies #189:
+//  1. Explicit --repo github.com/o/r on a GitLab origin preserves host in preflight retry command,
+//     so copying the retry command after fixing the blocker writes only to GitHub (never GitLab) and 2nd run is noop.
+//  2. Omitting --repo omits --repo from the retry command instead of leaking the resolved origin slug.
+func TestGitE2EInitFromV3Issue189RetryPreservesRepoHost(t *testing.T) {
+	t.Parallel()
+	bin := buildStaticBinary(t)
+	relURL, sum := startCLIMockReleaseServer(t, bin)
+
+	extractRetryArgs := func(t *testing.T, stderr string) []string {
+		t.Helper()
+		for _, line := range strings.Split(stderr, "\n") {
+			if idx := strings.Index(line, "then run: mdf "); idx >= 0 {
+				cmd := strings.TrimSpace(line[idx+len("then run: mdf "):])
+				// Parse POSIX single-quoted tokens produced by dist.FormatFollowupCommand.
+				var args []string
+				var cur strings.Builder
+				inSingle := false
+				for i := 0; i < len(cmd); i++ {
+					ch := cmd[i]
+					switch {
+					case inSingle:
+						if ch == '\'' {
+							inSingle = false
+						} else {
+							cur.WriteByte(ch)
+						}
+					case ch == '\'':
+						inSingle = true
+					case ch == ' ' || ch == '\t':
+						if cur.Len() > 0 {
+							args = append(args, cur.String())
+							cur.Reset()
+						}
+					default:
+						cur.WriteByte(ch)
+					}
+				}
+				if cur.Len() > 0 {
+					args = append(args, cur.String())
+				}
+				return args
+			}
+		}
+		t.Fatalf("stderr missing retry command line:\n%s", stderr)
+		return nil
+	}
+
+	t.Run("explicit_github_host_on_gitlab_origin", func(t *testing.T) {
+		t.Parallel()
+		repo := buildMinimalCLIV3Repo(t)
+		runGitInDir(t, repo, "remote", "add", "origin", "https://gitlab.example.com/o/r.git")
+		writeRelFile(t, repo, "changes/1.0.0/CHANGE.md", "# Release 1.0.0\n\nSee [entry](../../.agents/skills/mdf/mdf_entry.py).\n")
+		runGitInDir(t, repo, "add", ".")
+		runGitInDir(t, repo, "commit", "-m", "chore: seed blocking dead link")
+
+		sandbox := t.TempDir()
+		fakeBin := filepath.Join(sandbox, "fakebin")
+		ghState := filepath.Join(sandbox, "fake-gh.json")
+		glabLog := filepath.Join(sandbox, "glab-calls.log")
+		writePersistentFakeGH(t, fakeBin, ghState)
+		glabScript := "#!/bin/sh\necho \"$@\" >> \"" + glabLog + "\"\nexit 99\n"
+		if err := os.WriteFile(filepath.Join(fakeBin, "glab"), []byte(glabScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgHome := filepath.Join(sandbox, "cfg")
+		cacheHome := filepath.Join(sandbox, "cache")
+		env := []string{
+			"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"FAKE_GH_STATE=" + ghState,
+			"MDF_CONFIG_HOME=" + cfgHome,
+			"MDF_CACHE_HOME=" + cacheHome,
+			"XDG_CONFIG_HOME=" + cfgHome,
+			"XDG_CACHE_HOME=" + cacheHome,
+			"GH_TOKEN=",
+			"GITHUB_TOKEN=",
+			"GLAB_TOKEN=",
+			"GITLAB_TOKEN=",
+			"MDF_FEISHU_CONNECTOR=",
+			"GIT_TERMINAL_PROMPT=0",
+		}
+
+		// Step 1: Preflight blocked (#103: exact ERR_CHECK_FAILED, empty stdout, zero repo/.git mutation, zero forge calls).
+		snap0 := testutil.SnapshotDir(t, repo)
+		code, stdout, stderr := runCLIWithEnv(t, bin, repo, env,
+			"init", "--from-v3", "--apply", "--repo", "github.com/o/r",
+			"--version", "v4.0.0", "--checksums-sha256", sum, "--release-base-url", relURL,
+		)
+		testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrCheckFailed)
+		testutil.AssertRepoUnchanged(t, repo, snap0)
+		if _, err := os.Stat(ghState); !os.IsNotExist(err) {
+			t.Fatalf("preflight failure unexpectedly called gh")
+		}
+		if _, err := os.Stat(glabLog); !os.IsNotExist(err) {
+			t.Fatalf("preflight failure unexpectedly called glab")
+		}
+
+		retryArgs := extractRetryArgs(t, stderr)
+		joinedRetry := strings.Join(retryArgs, " ")
+		if !strings.Contains(joinedRetry, "--repo github.com/o/r") {
+			t.Fatalf("retry command lost explicit host: got %q, want --repo github.com/o/r", joinedRetry)
+		}
+		for _, want := range []string{"--version v4.0.0", "--checksums-sha256 " + sum, "--release-base-url " + relURL} {
+			if !strings.Contains(joinedRetry, want) {
+				t.Fatalf("retry command missing %q: got %q", want, joinedRetry)
+			}
+		}
+
+		// Step 2: Fix blocker and replay the EXACT retry command emitted by stderr.
+		writeRelFile(t, repo, "changes/1.0.0/CHANGE.md", "# Release 1.0.0\n\nSee `.agents/skills/mdf/mdf_entry.py`.\n")
+		code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, retryArgs...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("retry apply failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		if _, err := os.Stat(glabLog); !os.IsNotExist(err) {
+			raw, _ := os.ReadFile(glabLog)
+			t.Fatalf("retry apply selected GitLab instead of GitHub; glab calls: %s", string(raw))
+		}
+		var env1 struct {
+			OK   bool            `json:"ok"`
+			Data importv3.Result `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &env1); err != nil {
+			t.Fatalf("decode retry apply json: %v\n%s", err, stdout)
+		}
+		if !env1.OK || !env1.Data.Applied || env1.Data.WorkItems.Created != 3 || !env1.Data.CheckFullReady {
+			t.Fatalf("unexpected retry apply result: %+v", env1)
+		}
+
+		readGHState := func() (listCalls, createCalls, updateCalls int) {
+			raw, err := os.ReadFile(ghState)
+			if err != nil {
+				t.Fatalf("read fake-gh state: %v", err)
+			}
+			var st struct {
+				ListCalls   int `json:"list_calls"`
+				CreateCalls int `json:"create_calls"`
+				UpdateCalls int `json:"update_calls"`
+			}
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatalf("decode fake-gh state: %v", err)
+			}
+			return st.ListCalls, st.CreateCalls, st.UpdateCalls
+		}
+		l1, c1, u1 := readGHState()
+		if l1 <= 0 || c1 != 3 {
+			t.Fatalf("fake gh state after retry apply = (list=%d, create=%d, update=%d), want list>0 create=3", l1, c1, u1)
+		}
+
+		// Step 3: Replay exact retry command again -> strict noop, zero repo/.git mutation, zero forge writes.
+		snap1 := testutil.SnapshotDir(t, repo)
+		code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, retryArgs...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("2nd retry apply failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		var env2 struct {
+			OK   bool            `json:"ok"`
+			Data importv3.Result `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(stdout), &env2); err != nil {
+			t.Fatalf("decode 2nd retry json: %v\n%s", err, stdout)
+		}
+		if !env2.OK || env2.Data.Applied || !env2.Data.Noop || env2.Data.WorkItems.Created != 0 || env2.Data.WorkItems.Updated != 0 || len(env2.Data.WrittenFiles) != 0 {
+			t.Fatalf("2nd retry must be noop, got: %+v", env2)
+		}
+		testutil.AssertRepoUnchanged(t, repo, snap1)
+		l2, c2, u2 := readGHState()
+		if l2 <= l1 || c2 != c1 || u2 != u1 {
+			t.Fatalf("fake gh 2nd retry unexpected mutations: (%d,%d,%d) -> (%d,%d,%d)", l1, c1, u1, l2, c2, u2)
+		}
+		if _, err := os.Stat(glabLog); !os.IsNotExist(err) {
+			t.Fatalf("2nd retry unexpectedly called glab")
+		}
+	})
+
+	t.Run("omitted_repo_not_leaked_in_retry", func(t *testing.T) {
+		t.Parallel()
+		repo := buildMinimalCLIV3Repo(t)
+		runGitInDir(t, repo, "remote", "add", "origin", "https://github.com/o/r.git")
+		writeRelFile(t, repo, "changes/1.0.0/CHANGE.md", "# Release 1.0.0\n\nSee [entry](../../.agents/skills/mdf/mdf_entry.py).\n")
+		runGitInDir(t, repo, "add", ".")
+		runGitInDir(t, repo, "commit", "-m", "chore: seed blocking dead link")
+
+		sandbox := t.TempDir()
+		fakeBin := filepath.Join(sandbox, "fakebin")
+		ghState := filepath.Join(sandbox, "fake-gh.json")
+		writePersistentFakeGH(t, fakeBin, ghState)
+		cfgHome := filepath.Join(sandbox, "cfg")
+		cacheHome := filepath.Join(sandbox, "cache")
+		env := []string{
+			"PATH=" + fakeBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"FAKE_GH_STATE=" + ghState,
+			"MDF_CONFIG_HOME=" + cfgHome,
+			"MDF_CACHE_HOME=" + cacheHome,
+			"XDG_CONFIG_HOME=" + cfgHome,
+			"XDG_CACHE_HOME=" + cacheHome,
+			"GH_TOKEN=",
+			"GITHUB_TOKEN=",
+			"GLAB_TOKEN=",
+			"GITLAB_TOKEN=",
+			"MDF_FEISHU_CONNECTOR=",
+			"GIT_TERMINAL_PROMPT=0",
+		}
+
+		snap0 := testutil.SnapshotDir(t, repo)
+		code, stdout, stderr := runCLIWithEnv(t, bin, repo, env,
+			"init", "--from-v3", "--apply",
+			"--version", "v4.0.0", "--checksums-sha256", sum, "--release-base-url", relURL,
+		)
+		testutil.AssertExitErrCode(t, code, stdout, stderr, 1, errcode.ErrCheckFailed)
+		testutil.AssertRepoUnchanged(t, repo, snap0)
+		retryArgs := extractRetryArgs(t, stderr)
+		for _, arg := range retryArgs {
+			if arg == "--repo" {
+				t.Fatalf("retry command leaked resolved origin slug via --repo: %v", retryArgs)
+			}
+		}
+
+		// Recovery using exact emitted retry command writes cleanly to origin GitHub.
+		writeRelFile(t, repo, "changes/1.0.0/CHANGE.md", "# Release 1.0.0\n\nSee `.agents/skills/mdf/mdf_entry.py`.\n")
+		code, stdout, stderr = runCLIWithEnv(t, bin, repo, env, retryArgs...)
+		if code != 0 || stderr != "" {
+			t.Fatalf("retry apply failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, `"applied": true`) && !strings.Contains(stdout, `"applied":true`) {
+			t.Fatalf("expected applied=true on recovery, got:\n%s", stdout)
+		}
+	})
+}

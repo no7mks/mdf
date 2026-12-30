@@ -467,6 +467,7 @@ func TestProductionDepsExcludeTestutilAndTesting(t *testing.T) {
 		modPrefix + "internal/dist":      true,
 		modPrefix + "internal/workitem":  true,
 		modPrefix + "internal/check":     true,
+		modPrefix + "internal/fact":      true,
 		modPrefix + "internal/release":   true,
 	}
 	if impPkg, ok := pkgs[modPrefix+"internal/importv3"]; !ok {
