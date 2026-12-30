@@ -317,7 +317,7 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
             extra = dict(previous=prior, prior_plan=parent["plan"])
         elif snap:
             left = snap["base"]
-            anchor = saved["parent"] if historical else history.predecessor(repo, data, left)
+            anchor = saved["parent"] if historical else history.predecessor(repo, data, left, current=snap)
             if anchor and "replaced" in anchor:
                 replaced_plan = read_recorded_json(Path(anchor["last"]) / "plan.json", session, consumer="integration_bound")
                 require(ancestor(repo, replaced_plan["head"], snap["head"]), "被替换轮次不在本次历史中")
