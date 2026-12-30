@@ -813,8 +813,6 @@ type headDigestMatcher struct {
 	relExtraInputs []string
 	relPart        *treePartition
 	dailyCfg       config.RepoConfig
-	dailyOwnT      map[string]bool
-	dailyOwnC      map[string]bool
 	dailyPart      *treePartition
 }
 
@@ -843,74 +841,81 @@ func (m *headDigestMatcher) init() bool {
 	if raw.Verification.Release != nil {
 		m.relExtraInputs = sortedUniqueStrings(raw.Verification.Release.ExtraInputs)
 	}
-	m.relPart = partitionTree(m.probe.H, m.relCfg, m.baseCfg, m.baseValid)
-	m.dailyCfg, m.dailyOwnT, m.dailyOwnC = resolveSuiteConfig(raw, false)
-	m.dailyPart = partitionTree(m.probe.H, m.dailyCfg, m.baseCfg, m.baseValid)
+	m.dailyCfg = raw
 	m.ok = true
 	return true
 }
 
-// rank returns how strongly dig matches the committed HEAD candidate:
-// 2 = actual release HEAD suite digest (used by publish / verify --release),
-// 1 = daily HEAD suite digest, 0 = dirty worktree / stale commit.
-func (m *headDigestMatcher) rank(isRepo bool, modName, dig string) int {
-	if dig == "" || !m.init() {
-		return 0
+func (m *headDigestMatcher) releaseDigest(isRepo bool, modName string) (string, bool) {
+	if !isRepo {
+		if _, ok := m.relCfg.Modules[modName]; !ok {
+			return "", false
+		}
+	}
+	if m.relPart == nil {
+		m.relPart = partitionTree(m.probe.H, m.relCfg, m.baseCfg, m.baseValid)
 	}
 	if isRepo {
-		if computeRepoVerifyDigestWithExtras(m.relCfg, m.probe.H, m.relPart, nil, m.probe.H, m.relExtraInputs).Digest == dig {
-			return 2
-		}
-		if computeRepoVerifyDigestWithExtras(m.dailyCfg, m.probe.B, m.dailyPart, m.headUnowned, m.probe.H, nil).Digest == dig {
-			return 1
-		}
-		return 0
+		return computeRepoVerifyDigestWithExtras(m.relCfg, m.probe.H, m.relPart, nil, m.probe.H, m.relExtraInputs).Digest, true
 	}
-	if _, ok := m.relCfg.Modules[modName]; ok {
-		if computeModuleDigest(modName, m.relCfg, m.baseCfg, m.baseValid, m.probe.H, m.relPart, nil, m.relOwnT[modName], m.relOwnC[modName]).Digest == dig {
-			return 2
-		}
-	}
-	if _, ok := m.dailyCfg.Modules[modName]; ok {
-		if computeModuleDigest(modName, m.dailyCfg, m.baseCfg, m.baseValid, m.probe.B, m.dailyPart, m.headUnowned, m.dailyOwnT[modName], m.dailyOwnC[modName]).Digest == dig {
-			return 1
-		}
-	}
-	return 0
+	return computeModuleDigest(modName, m.relCfg, m.baseCfg, m.baseValid, m.probe.H, m.relPart, nil, m.relOwnT[modName], m.relOwnC[modName]).Digest, true
 }
 
-func (m *headDigestMatcher) preservePrevWithRank(isRepo bool, modName, prevDig, curDig string, curRank int) bool {
-	if prevDig == "" || prevDig == curDig {
-		return false
+func (m *headDigestMatcher) dailyDigest(isRepo bool, modName string) (string, bool) {
+	if !isRepo {
+		if _, ok := m.dailyCfg.Modules[modName]; !ok {
+			return "", false
+		}
 	}
-	return m.rank(isRepo, modName, prevDig) > curRank
+	if m.dailyPart == nil {
+		m.dailyPart = partitionTree(m.probe.H, m.dailyCfg, m.baseCfg, m.baseValid)
+	}
+	if isRepo {
+		return computeRepoVerifyDigestWithExtras(m.dailyCfg, m.probe.B, m.dailyPart, m.headUnowned, m.probe.H, nil).Digest, true
+	}
+	return computeModuleDigest(modName, m.dailyCfg, m.baseCfg, m.baseValid, m.probe.B, m.dailyPart, m.headUnowned).Digest, true
 }
 
+// preservePrev reports whether prevDig strictly outranks curDig:
+// 2 = release HEAD suite digest, 1 = daily HEAD suite digest, 0 = dirty worktree / stale commit.
 func (m *headDigestMatcher) preservePrev(isRepo bool, modName, prevDig, curDig string) bool {
-	if prevDig == "" || prevDig == curDig {
+	if prevDig == "" || prevDig == curDig || !m.init() {
 		return false
 	}
-	return m.preservePrevWithRank(isRepo, modName, prevDig, curDig, m.rank(isRepo, modName, curDig))
+	if relDig, ok := m.releaseDigest(isRepo, modName); ok {
+		if curDig == relDig {
+			return false
+		}
+		if prevDig == relDig {
+			return true
+		}
+	}
+	dailyDig, ok := m.dailyDigest(isRepo, modName)
+	return ok && curDig != dailyDig && prevDig == dailyDig
 }
 
 // shouldPreserveEvicted reports whether prev (about to be overwritten by curDig) must be
 // retained in RerunFailures so an older fallback/support green cannot resurface.
 // It reuses effective release coverage targets/min and isCacheHitWithTargets so hard failures
-// and measured coverage shortfalls (including daily-passed entries stricter than release)
-// share one authoritative decision while looser passing measurements stay reusable.
+// and measured coverage shortfalls (including daily passes that miss the stricter release
+// threshold) share one authoritative decision while looser passing measurements stay reusable.
 func (m *headDigestMatcher) shouldPreserveEvicted(isRepo bool, modName string, prev ModuleCacheEntry, curDig string) (int, bool) {
 	if prev.InputDigest == "" || prev.InputDigest == curDig {
 		return 0, false
 	}
-	r := m.rank(isRepo, modName, prev.InputDigest)
-	if r == 0 {
+	isHardFail := prev.Status == "failed" && !prev.CovOnlyLow
+	isMeas := prev.Selection == "*" && (prev.Status == "passed" || (prev.Status == "failed" && prev.CovOnlyLow))
+	if (!isHardFail && !isMeas) || !m.init() {
 		return 0, false
 	}
-	if prev.Status == "failed" && !prev.CovOnlyLow {
-		return r, true
-	}
-	if r != 2 || prev.Selection != "*" || (prev.Status != "passed" && !(prev.Status == "failed" && prev.CovOnlyLow)) {
-		return r, false
+	if isHardFail {
+		if relDig, ok := m.releaseDigest(isRepo, modName); ok && prev.InputDigest == relDig {
+			return 2, true
+		}
+		if dailyDig, ok := m.dailyDigest(isRepo, modName); ok && prev.InputDigest == dailyDig {
+			return 1, true
+		}
+		return 0, false
 	}
 	var (
 		effMin     float64
@@ -918,24 +923,28 @@ func (m *headDigestMatcher) shouldPreserveEvicted(isRepo bool, modName string, p
 	)
 	if isRepo {
 		if !repoHasCoverageSource(m.relCfg.Verification) {
-			return r, false
+			return 0, false
 		}
 		effMin = effectiveRepoCoverageMinForSuite(m.relCfg.Verification, m.relCfg.Modules, m.relOwnC, 0, false)
 		effTargets = effectiveRepoCoverageTargets(m.relCfg.Verification, m.relCfg.Modules, m.relOwnC)
 	} else {
 		mod, ok := m.relCfg.Modules[modName]
 		if !ok {
-			return r, false
+			return 0, false
 		}
 		effMin = moduleEffectiveCoverageMin(mod, m.relCfg.Verification, m.relOwnC[modName])
 		effTargets = moduleEffectiveCoverageTargets(mod, m.relCfg.Verification, m.relOwnC[modName])
 	}
 	if effMin == 0 && len(effTargets) == 0 {
-		return r, false
+		return 0, false
 	}
-	proj := projectCrossTierEntry(prev, true)
-	hit, _, _ := isCacheHitWithTargets(proj, true, moduleDigest{Digest: prev.InputDigest}, effMin, effTargets, false, false)
-	return r, !hit
+	if hit, _, _ := isCacheHitWithTargets(projectCrossTierEntry(prev, true), true, moduleDigest{Digest: prev.InputDigest}, effMin, effTargets, false, false); hit {
+		return 0, false
+	}
+	if relDig, ok := m.releaseDigest(isRepo, modName); ok && prev.InputDigest == relDig {
+		return 2, true
+	}
+	return 0, false
 }
 
 func recordCandidateFailure(c *VerifyCache, key string, rec RerunRecord, preservePrev func(prevDigest string) bool) {
@@ -2955,14 +2964,19 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				if prev.Status == "failed" && !prev.CovOnlyLow {
 					targets = append([]FailedTest(nil), prev.FailedTests...)
 				}
+				var preserveFn func(string) bool
+				if rank == 1 {
+					preserveFn = func(existingDig string) bool {
+						relDig, ok := matcher.releaseDigest(isRepo, modName)
+						return ok && existingDig == relDig
+					}
+				}
 				recordCandidateFailure(c, key, RerunRecord{
 					Status:      "failed",
 					InputDigest: prev.InputDigest,
 					Targets:     targets,
 					UpdatedAt:   prev.UpdatedAt,
-				}, func(existingDig string) bool {
-					return matcher.preservePrevWithRank(isRepo, modName, existingDig, prev.InputDigest, rank)
-				})
+				}, preserveFn)
 			}
 			applyDecision := func(isRepo bool, modName, key string, primary, other **ModuleCacheEntry, d cacheDecision, dig string) {
 				if d.write {

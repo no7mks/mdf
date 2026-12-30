@@ -338,16 +338,6 @@ func computeModuleDigest(
 	}
 }
 
-func computeRepoVerifyDigest(
-	candCfg config.RepoConfig,
-	bTree gitprobe.TreeView,
-	part *treePartition,
-	unownedPaths []string,
-	repoExtraInputs ...string,
-) moduleDigest {
-	return computeRepoVerifyDigestWithExtras(candCfg, bTree, part, unownedPaths, bTree, repoExtraInputs)
-}
-
 func computeRepoVerifyDigestWithExtras(
 	candCfg config.RepoConfig,
 	bTree gitprobe.TreeView,

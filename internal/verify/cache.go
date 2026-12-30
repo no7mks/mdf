@@ -116,7 +116,12 @@ func CheckReleaseManual(commonDir, slug, commitOID string, manualItems []string,
 	if len(manualItems) == 0 {
 		return true, "", nil
 	}
-	return CheckReleaseManualInSlugs(commonDir, []string{slug}, commitOID, manualItems, candTree)
+	wantDigest := ComputeManualDigest(commitOID, manualItems, candTree)
+	cache, _, _, err := readVerifyCache(commonDir, slug)
+	if err != nil {
+		return false, wantDigest, err
+	}
+	return isManualConfirmed(cache, commitOID, wantDigest), wantDigest, nil
 }
 
 func isManualConfirmed(cache VerifyCache, commitOID, wantDigest string) bool {
@@ -139,33 +144,6 @@ func checkReleaseManualInCaches(primary VerifyCache, fallbacks []VerifyCache, co
 		}
 	}
 	return false, wantDigest
-}
-
-// CheckReleaseManualInSlugs checks exact candidate-bound manual confirmation across ordered slugs
-// (used by maintenance-line publish when checking both support-<M.m> and a merged exact-HEAD patch slug).
-func CheckReleaseManualInSlugs(commonDir string, slugs []string, commitOID string, manualItems []string, candTree gitprobe.TreeView) (confirmed bool, digest string, err error) {
-	if len(manualItems) == 0 {
-		return true, "", nil
-	}
-	wantDigest := ComputeManualDigest(commitOID, manualItems, candTree)
-	seen := make(map[string]struct{}, len(slugs))
-	for _, slug := range slugs {
-		if slug == "" {
-			continue
-		}
-		if _, dup := seen[slug]; dup {
-			continue
-		}
-		seen[slug] = struct{}{}
-		cache, _, _, rErr := readVerifyCache(commonDir, slug)
-		if rErr != nil {
-			return false, wantDigest, rErr
-		}
-		if isManualConfirmed(cache, commitOID, wantDigest) {
-			return true, wantDigest, nil
-		}
-	}
-	return false, wantDigest, nil
 }
 
 func parseEntryTime(ts string) (time.Time, bool) {
