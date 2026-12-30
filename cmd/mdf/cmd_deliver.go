@@ -324,7 +324,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		out.Route = plan
 		fArgs, cArgs := buildDeliverNextActions(cmdName, parsed, status, plan, out, lastBindingPartial, lastMergeMode)
 		if (status == "awaiting_agent" && plan.NextStage == route.StagePreFinish) ||
-			(parsed.preFinishHandled && (status == "awaiting_agent" || status == "awaiting_commit" || status == "advanced")) {
+			(parsed.preFinishHandled && len(cArgs) == 0 && (status == "awaiting_agent" || status == "awaiting_commit" || status == "advanced")) {
 			fArgs = rebuildArgsStrippingSpan(cmdName, args, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 			hint, _ := attachFollowupToHint(plan.DispatchHint, fArgs)
 			plan.DispatchHint = hint
@@ -373,15 +373,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				plan.CodeReview.Status.IsSatisfied() &&
 				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)
 			if mayHitPreFinish && binding.Partial {
-				itemID := binding.ItemID
-				if itemID == "" {
-					itemID = meta.IssueRef
-				}
 				validateOpenPR = func(openPR *forge.PullRequest) error {
 					wiClient := getWorkItemClient()
 					prClient, _ := getPRClient()
-					partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
-					return workitem.ValidatePartialExistingPR(partialClient, itemID, openPR.Number, openPR.Title, openPR.Body)
+					return validatePartialOpenPR(openPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
 				}
 			}
 			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{
@@ -699,12 +694,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Repo:          repo,
 				Eff:           activeEff,
 				Probe:         probeRes,
-				Slug:          slug,
 				RepoSlug:      parsed.repoSlug,
 				GitRunner:     gitRunner,
 				Client:        wiClient,
 				PartialClient: partialClient,
-				BindingLoaded: true,
 				HasBinding:    hasBinding,
 				Binding:       binding,
 			})
@@ -764,13 +757,11 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Repo:          repo,
 				Eff:           activeEff,
 				Probe:         probeRes,
-				Slug:          slug,
 				RepoSlug:      parsed.repoSlug,
 				GitRunner:     gitRunner,
 				Client:        wiClient,
 				PartialClient: partialClient,
 				ExistingPR:    existingPR,
-				BindingLoaded: true,
 				HasBinding:    hasBinding,
 				Binding:       binding,
 			})

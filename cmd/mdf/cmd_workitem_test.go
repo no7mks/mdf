@@ -251,6 +251,7 @@ func (m *inMemForgeClient) ExtractReferencedWorkItems(text string) []string {
 func (m *inMemForgeClient) ResolvePR(_ context.Context, branch string, number int) (forge.PullRequest, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.counts["resolvePR"]++
 	for i := len(m.prs) - 1; i >= 0; i-- {
 		p := m.prs[i]
 		if number > 0 && p.Number == number {
