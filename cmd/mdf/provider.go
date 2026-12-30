@@ -559,17 +559,33 @@ func resolveOpenExistingPRForPartial(ctx context.Context, client forge.PRClient,
 	return openMatchingPRForPartial(&resolved, branch, targetRef), nil
 }
 
+func validatePartialOpenPR(
+	openPR *forge.PullRequest,
+	binding workitem.DeliveryBinding,
+	meta worktree.DeliveryMeta,
+	prClient forge.PRClient,
+	wiClient forge.WorkItemClient,
+	gitRunner gitprobe.GitRunner,
+	execRunner forge.ExecRunner,
+	repoRoot, workDir string,
+) error {
+	itemID := binding.ItemID
+	if itemID == "" {
+		itemID = meta.IssueRef
+	}
+	partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repoRoot, workDir)
+	return workitem.ValidatePartialExistingPR(partialClient, itemID, openPR.Number, openPR.Title, openPR.Body)
+}
+
 type preWriteWorkItemInput struct {
 	Repo             gitprobe.RepoInfo
 	Eff              config.EffectiveConfig
 	Probe            gitprobe.ProbeResult
-	Slug             string
 	RepoSlug         string
 	GitRunner        gitprobe.GitRunner
 	Client           forge.WorkItemClient
 	PartialClient    forge.WorkItemClient
 	ExistingPR       *forge.PullRequest
-	BindingLoaded    bool
 	HasBinding       bool
 	Binding          workitem.DeliveryBinding
 	CLIPartial       bool
@@ -621,20 +637,8 @@ func recoverUniqueWorkItemRef(gitRunner gitprobe.GitRunner, repoRoot, branch, he
 }
 
 func checkWorkItemBeforeWrite(ctx context.Context, in preWriteWorkItemInput) (preWriteWorkItemResult, error) {
-	var (
-		binding    workitem.DeliveryBinding
-		hasBinding bool
-		err        error
-	)
-	if in.BindingLoaded {
-		binding = in.Binding
-		hasBinding = in.HasBinding
-	} else {
-		binding, hasBinding, err = workitem.ReadDeliveryBinding(in.Repo.CommonDir, in.Slug)
-		if err != nil {
-			return preWriteWorkItemResult{}, err
-		}
-	}
+	binding := in.Binding
+	hasBinding := in.HasBinding
 	meta, _ := readDeliveryMetaForBranch(in.Repo.CommonDir, in.Probe.Branch)
 
 	itemID := strings.TrimSpace(binding.ItemID)
