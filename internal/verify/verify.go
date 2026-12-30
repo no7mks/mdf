@@ -259,33 +259,13 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			return CacheCheckResult{}, err
 		}
 	}
-	var (
-		cachesLoaded   bool
-		cache          VerifyCache
-		fallbackCaches []VerifyCache
-	)
-	loadCaches := func() error {
-		if cachesLoaded {
-			return nil
-		}
-		var rErr error
-		cache, _, _, rErr = readVerifyCache(opts.Repo.CommonDir, rc.slug)
-		if rErr != nil {
-			return rErr
-		}
-		fallbackCaches, rErr = loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
-		if rErr != nil {
-			return rErr
-		}
-		cachesLoaded = true
-		return nil
-	}
+	loader := verifyCacheLoader{commonDir: opts.Repo.CommonDir, slug: rc.slug, fallbackSlugs: opts.FallbackSlugs}
 	var manualRep *ReleaseManualReport
 	if rc.releaseMode && len(rc.manualItems) > 0 {
-		if err := loadCaches(); err != nil {
+		if err := loader.load(); err != nil {
 			return CacheCheckResult{}, err
 		}
-		manualRep = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, cache, fallbackCaches)
+		manualRep = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, loader.cache, loader.fallbacks)
 	}
 	if len(opts.Modules) == 0 && !hasRequiredTests(opts.RequiredTests) && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg, rc.releaseMode, rc.manualItems))) {
 		return CacheCheckResult{
@@ -355,9 +335,10 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 	for _, name := range uncovered {
 		uncoveredSet[name] = struct{}{}
 	}
-	if err := loadCaches(); err != nil {
+	if err := loader.load(); err != nil {
 		return CacheCheckResult{}, err
 	}
+	cache, fallbackCaches := loader.cache, loader.fallbacks
 	var (
 		repoRep     *ModuleReport
 		repoDig     moduleDigest
@@ -759,6 +740,32 @@ func validateOptions(opts Options) error {
 	return nil
 }
 
+type verifyCacheLoader struct {
+	commonDir     string
+	slug          string
+	fallbackSlugs []string
+	loaded        bool
+	cache         VerifyCache
+	fallbacks     []VerifyCache
+}
+
+func (l *verifyCacheLoader) load() error {
+	if l.loaded {
+		return nil
+	}
+	var err error
+	l.cache, _, _, err = readVerifyCache(l.commonDir, l.slug)
+	if err != nil {
+		return err
+	}
+	l.fallbacks, err = loadFallbackCaches(l.commonDir, l.slug, l.fallbackSlugs)
+	if err != nil {
+		return err
+	}
+	l.loaded = true
+	return nil
+}
+
 func buildReleaseManualReport(commitOID string, manualItems []string, candTree gitprobe.TreeView, primary VerifyCache, fallbacks []VerifyCache) *ReleaseManualReport {
 	confirmed, manDig := checkReleaseManualInCaches(primary, fallbacks, commitOID, manualItems, candTree)
 	mr := &ReleaseManualReport{
@@ -791,7 +798,7 @@ func applyRerunFailure(entry *ModuleCacheEntry, plan *moduleRerunPlan, failedSte
 	entry.LastRerun = rec
 }
 
-func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, plan *moduleRerunPlan, mr *ModuleReport, nowStr string) {
+func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig string, plan *moduleRerunPlan, mr *ModuleReport, nowStr string) {
 	rec := &RerunRecord{
 		Status:    mr.Status,
 		Strategy:  mr.RerunStrategy,
@@ -800,13 +807,24 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, plan *mo
 		UpdatedAt: nowStr,
 	}
 	if mr.Status == "failed" {
-		var entry ModuleCacheEntry
 		if *slot != nil {
-			entry = **slot
+			entry := **slot
+			if curDig != "" && entry.InputDigest == curDig {
+				// Same input: invalidate verdict and clear CovOnlyLow while preserving original LogPath.
+				applyRerunFailure(&entry, plan, mr.FailedStep, rec, nowStr)
+			} else {
+				// Different input (or empty slot digest): keep historical verdict, UpdatedAt,
+				// FailedStep, CovOnlyLow, and LogPath intact; record diagnostic LastRerun only.
+				entry.LastRerun = rec
+			}
+			*slot = &entry
+		} else {
+			var entry ModuleCacheEntry
+			entry.InputDigest = curDig
+			applyRerunFailure(&entry, plan, mr.FailedStep, rec, nowStr)
+			*slot = &entry
 		}
-		applyRerunFailure(&entry, plan, mr.FailedStep, rec, nowStr)
-		*slot = &entry
-		if *other != nil && entry.InputDigest != "" && (*other).InputDigest == entry.InputDigest {
+		if *other != nil && curDig != "" && (*other).InputDigest == curDig {
 			oCopy := **other
 			applyRerunFailure(&oCopy, plan, mr.FailedStep, rec, nowStr)
 			*other = &oCopy
@@ -1683,32 +1701,12 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		DirectModules:      rc.candScope.DirectModules,
 		Warnings:           append([]string(nil), rc.warnings...),
 	}
-	var (
-		cachesLoaded   bool
-		cache          VerifyCache
-		fallbackCaches []VerifyCache
-	)
-	loadCaches := func() error {
-		if cachesLoaded {
-			return nil
-		}
-		var rErr error
-		cache, _, _, rErr = readVerifyCache(opts.Repo.CommonDir, rc.slug)
-		if rErr != nil {
-			return rErr
-		}
-		fallbackCaches, rErr = loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
-		if rErr != nil {
-			return rErr
-		}
-		cachesLoaded = true
-		return nil
-	}
+	loader := verifyCacheLoader{commonDir: opts.Repo.CommonDir, slug: rc.slug, fallbackSlugs: opts.FallbackSlugs}
 	if rc.releaseMode && len(rc.manualItems) > 0 {
-		if err := loadCaches(); err != nil {
+		if err := loader.load(); err != nil {
 			return Report{}, err
 		}
-		rep.ReleaseManual = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, cache, fallbackCaches)
+		rep.ReleaseManual = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, loader.cache, loader.fallbacks)
 	}
 	switch {
 	case narrow:
@@ -1755,9 +1753,10 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		uncoveredSet[name] = struct{}{}
 	}
 
-	if err := loadCaches(); err != nil {
+	if err := loader.load(); err != nil {
 		return Report{}, err
 	}
+	cache, fallbackCaches := loader.cache, loader.fallbacks
 
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
 	levels := computeTopoLevels(rc.candCfg.Modules)
@@ -3378,6 +3377,21 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		}
 	}
 	if hasCacheUpdate && rc.slug != "" {
+		// Compute current rerun input digests lazily only when a target actually failed.
+		var part *treePartition
+		if anyFailed {
+			part = partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
+		}
+		modDigests := make(map[string]string, len(targetModules))
+		for _, name := range targetModules {
+			if modReports[name].Status == "failed" {
+				modDigests[name] = computeModuleDigest(name, rc.candCfg, rc.baseCfg, rc.baseValid, rc.digestBaseTree, part, rc.digestUnowned, rc.modOwnTest[name], rc.modOwnCov[name]).Digest
+			}
+		}
+		repoCurDig := ""
+		if repoRerunRep != nil && repoRerunRep.Status == "failed" {
+			repoCurDig = computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, part, rc.digestUnowned, rc.candTree, rc.repoExtraInputs).Digest
+		}
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
 			for _, name := range targetModules {
 				mr := modReports[name]
@@ -3393,7 +3407,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					cp := prev
 					other = &cp
 				}
-				updateRerunSlot(&slot, &other, allPlans[name], mr, nowStr)
+				updateRerunSlot(&slot, &other, modDigests[name], allPlans[name], mr, nowStr)
 				if slot != nil {
 					c.Modules[name] = *slot
 				}
@@ -3402,7 +3416,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				}
 			}
 			if repoRerunRep != nil && (repoRerunRep.Status == "failed" || repoRerunRep.Status == "passed") {
-				updateRerunSlot(&c.Repo, &c.ReleaseRepo, repoPlan, repoRerunRep, nowStr)
+				updateRerunSlot(&c.Repo, &c.ReleaseRepo, repoCurDig, repoPlan, repoRerunRep, nowStr)
 			}
 		}); err != nil {
 			return Report{}, err

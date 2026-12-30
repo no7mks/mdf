@@ -227,8 +227,9 @@ modules:
 			if e3.Status != "failed" || e3.CovOnlyLow || e3.LastRerun == nil || e3.LastRerun.Status != "passed" {
 				t.Fatalf("diagnostic pass must keep Status=failed, CovOnlyLow=false, LastRerun=passed: %+v", e3)
 			}
-			if ccRelDiag, _ := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true}); ccRelDiag.AllCached {
-				t.Fatalf("diagnostic rerun pass must NOT promote release cache: %+v", ccRelDiag)
+			ccRelDiag, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true})
+			if err != nil || ccRelDiag.AllCached {
+				t.Fatalf("diagnostic rerun pass must NOT promote release cache: cc=%+v err=%v", ccRelDiag, err)
 			}
 
 			// 5) Full re-verify recovers both daily and release.
@@ -351,34 +352,53 @@ modules:
 				t.Fatalf("CheckRecordedTests must reuse release slot via selectCacheEntry: rec=%+v err=%v", rec, err)
 			}
 
-			// 4) Negative: unrecorded test name must not match.
+			// 4) Negative (#103 read-only): unrecorded test name must not match and must leave repo unchanged.
+			snap := testutil.SnapshotDir(t, dir)
 			recWrong, err := CheckRecordedTests(Options{
 				Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead, RequiredTests: map[string][]string{"app": {"TestOther"}},
 			})
 			if err != nil || len(recWrong) != 0 {
 				t.Fatalf("wrong test name must not match: rec=%+v err=%v", recWrong, err)
 			}
+			testutil.AssertRepoUnchanged(t, dir, snap)
 
 			// 5) Negative: newer failure in daily slot must prevent reuse!
 			exitCode = 5
-			if _, err := Run(context.Background(), Options{
+			repFail, err := Run(context.Background(), Options{
 				Repo: repo, EffectiveConfig: eff, Probe: probe, NoCache: true, Runner: runner, Now: nowFn,
-			}); err == nil {
-				t.Fatal("expected failure")
+			})
+			testutil.AssertErrCode(t, err, ErrVerifyFailed)
+			if repFail.DispatchedCommands != 1 {
+				t.Fatalf("expected 1 dispatched command on failing run, got %+v", repFail)
 			}
+			if tc.name == "repo" {
+				if repFail.RepoVerification == nil || repFail.RepoVerification.Reason != "test_failed" {
+					t.Fatalf("expected repo test_failed, got %+v", repFail.RepoVerification)
+				}
+			} else if len(repFail.Modules) != 1 || repFail.Modules[0].Reason != "test_failed" {
+				t.Fatalf("expected module test_failed, got %+v", repFail.Modules)
+			}
+			snapFail := testutil.SnapshotDir(t, dir)
 			recFail, err := CheckRecordedTests(Options{
 				Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead, RequiredTests: req,
 			})
 			if err != nil || len(recFail) != 0 {
 				t.Fatalf("newer failure must block CheckRecordedTests reuse: rec=%+v err=%v", recFail, err)
 			}
+			testutil.AssertRepoUnchanged(t, dir, snapFail)
 
-			// 6) Restore green, then confirm Selection != "*" is rejected.
+			// 6) Restore green, confirm readback passes, then confirm Selection != "*" is rejected.
 			exitCode = 0
 			if _, err := Run(context.Background(), Options{
 				Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, NoCache: true, RequiredTests: req, Runner: runner, Now: nowFn,
 			}); err != nil {
 				t.Fatalf("restore release green failed: %v", err)
+			}
+			recRestored, err := CheckRecordedTests(Options{
+				Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead, RequiredTests: req,
+			})
+			if err != nil || recRestored["app"]["TestReq"] != "passed" {
+				t.Fatalf("restored green must read back TestReq=passed before Selection check: rec=%+v err=%v", recRestored, err)
 			}
 			slug := deriveVerifySlug(probe)
 			if err := updateVerifyCache(repo.CommonDir, slug, func(c *VerifyCache) {
@@ -537,5 +557,235 @@ modules:
 	})
 	if err != nil || repNew.ReleaseManual == nil || repNew.ReleaseManual.Confirmed {
 		t.Fatalf("new commit must invalidate fallback signature: rep=%+v err=%v", repNew, err)
+	}
+}
+
+func TestSlimARerunInvalidationByCurrentDigest(t *testing.T) {
+	t.Parallel()
+
+	for _, isRepo := range []bool{false, true} {
+		scopeName := "module"
+		cfgYAML := `trunk: v4
+merge_mode: local
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "run-single $MDF_COVERAGE_OUT"
+    coverage_targets:
+      lines: 90
+    release:
+      coverage_targets:
+        lines: 80
+`
+		if isRepo {
+			scopeName = "repo"
+			cfgYAML = `trunk: v4
+merge_mode: local
+verification:
+  test_cmd: "run-single $MDF_COVERAGE_OUT"
+  coverage_targets:
+    lines: 90
+  release:
+    coverage_targets:
+      lines: 80
+modules:
+  a:
+    path: pkg/a
+`
+		}
+		t.Run(scopeName, func(t *testing.T) {
+			t.Parallel()
+			modes := []string{"external_only_release", "switch_old_daily_A_release_B", "reverse_isolation_dirty_B"}
+			for _, mode := range modes {
+				mode := mode
+				t.Run(mode, func(t *testing.T) {
+					t.Parallel()
+					dir := testutil.InitTempGitRepo(t)
+					runGitIn172(t, dir, "rm", "-f", "README.md")
+					writeFileRel(t, dir, ".mdf/config.yaml", cfgYAML)
+					writeFileRel(t, dir, "pkg/a/a.go", "package a\n")
+					runGitIn172(t, dir, "branch", "-M", "v4")
+					runGitIn172(t, dir, "add", ".")
+					runGitIn172(t, dir, "commit", "-m", "base")
+					runGitIn172(t, dir, "checkout", "-b", "feat/dig-inv")
+					writeFileRel(t, dir, "pkg/a/a.go", "package a\n// A\n")
+					runGitIn172(t, dir, "add", ".")
+					runGitIn172(t, dir, "commit", "-m", "commit A")
+
+					covVal := 95
+					junitFail := false
+					runner := &mockRunner{fn: func(_ context.Context, spec CommandSpec) (CommandResult, error) {
+						if p, ok := envLookup(spec.Env, "MDF_COVERAGE_OUT"); ok && p != "" {
+							_ = os.WriteFile(p, []byte(fmt.Sprintf(`{"metrics":{"lines":{"covered":%d,"total":100}}}`, covVal)), 0o600)
+						}
+						if p, ok := envLookup(spec.Env, "MDF_JUNIT_XML"); ok && p != "" {
+							f := ""
+							if junitFail {
+								f = `<failure message="rerun failed"/>`
+							}
+							n := "0"
+							if junitFail {
+								n = "1"
+							}
+							_ = os.WriteFile(p, []byte(fmt.Sprintf(`<testsuite name="pkg/a" tests="1" failures="%s"><testcase classname="pkg/a" name="TestReq">%s</testcase></testsuite>`, n, f)), 0o600)
+						}
+						return CommandResult{ExitCode: 0}, nil
+					}}
+					tick := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+					nowFn := func() time.Time {
+						tick = tick.Add(time.Second)
+						return tick
+					}
+					req := map[string][]string{"a": {"TestReq"}}
+					slotPair := func(c VerifyCache) (daily, rel *ModuleCacheEntry) {
+						if isRepo {
+							return c.Repo, c.ReleaseRepo
+						}
+						if e, ok := c.Modules["a"]; ok {
+							cp := e
+							daily = &cp
+						}
+						if e, ok := c.ReleaseModules["a"]; ok {
+							cp := e
+							rel = &cp
+						}
+						return daily, rel
+					}
+
+					prevXML := filepath.Join(t.TempDir(), "previous.xml")
+					if err := os.WriteFile(prevXML, []byte(`<testsuite name="pkg/a" tests="1" failures="1"><testcase classname="pkg/a" name="TestReq"><failure message="prev"/></testcase></testsuite>`), 0o600); err != nil {
+						t.Fatal(err)
+					}
+
+					switch mode {
+					case "external_only_release":
+						repo, eff, probe := probeAndOpts(t, dir)
+						slug := deriveVerifySlug(probe)
+						if rep, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
+							t.Fatalf("seed release failed: %+v err=%v", rep, err)
+						}
+						junitFail = true
+						repR, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, RerunFailed: true, JUnitPath: prevXML, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						if repR.Reason != "junit_report_failed" {
+							t.Fatalf("expected junit_report_failed, got %+v", repR)
+						}
+						cache, _, _, err := readVerifyCache(repo.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						daily, rel := slotPair(cache)
+						if daily == nil || daily.Status != "failed" || daily.Selection != "" || rel == nil || rel.Status != "failed" || rel.InputDigest != daily.InputDigest {
+							t.Fatalf("expected matching release slot invalidated and daily failed without full selection: daily=%+v rel=%+v", daily, rel)
+						}
+						ccRel, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, RequiredTests: req})
+						if err != nil || ccRel.AllCached {
+							t.Fatalf("release must not stay green after rerun fail: cc=%+v err=%v", ccRel, err)
+						}
+						rec, err := CheckRecordedTests(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Candidate: CandidateHead, RequiredTests: req})
+						if err != nil || len(rec) != 0 {
+							t.Fatalf("CheckRecordedTests must reject invalidated release slot: rec=%+v err=%v", rec, err)
+						}
+						// Full recovery.
+						junitFail = false
+						if repOK, err := Run(context.Background(), Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Full: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !repOK.OK {
+							t.Fatalf("full recovery failed: %+v err=%v", repOK, err)
+						}
+						if ccOK, err := CheckCache(Options{Repo: repo, EffectiveConfig: eff, Probe: probe, Release: true, RequiredTests: req}); err != nil || !ccOK.AllCached {
+							t.Fatalf("release recovery failed: cc=%+v err=%v", ccOK, err)
+						}
+
+					case "switch_old_daily_A_release_B_green":
+						repoA, effA, probeA := probeAndOpts(t, dir)
+						slug := deriveVerifySlug(probeA)
+						covVal = 85
+						_, err := Run(context.Background(), Options{Repo: repoA, EffectiveConfig: effA, Probe: probeA, Full: true, RequiredTests: req, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						cA, _, _, err := readVerifyCache(repoA.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyA, _ := slotPair(cA)
+
+						writeFileRel(t, dir, "pkg/a/a.go", "package a\n// B\n")
+						runGitIn172(t, dir, "add", ".")
+						runGitIn172(t, dir, "commit", "-m", "commit B")
+						repoB, effB, probeB := probeAndOpts(t, dir)
+						covVal = 95
+						if rep, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Release: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
+							t.Fatalf("release B failed: %+v err=%v", rep, err)
+						}
+						junitFail = true
+						repR, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, RerunFailed: true, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						if repR.Reason != "junit_report_failed" {
+							t.Fatalf("expected junit_report_failed, got %+v", repR)
+						}
+						cAfter, _, _, err := readVerifyCache(repoB.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyAfter, relAfter := slotPair(cAfter)
+						if dailyAfter.InputDigest != dailyA.InputDigest || !dailyAfter.CovOnlyLow || dailyAfter.FailedStep != dailyA.FailedStep || dailyAfter.UpdatedAt != dailyA.UpdatedAt {
+							t.Fatalf("old daily A slot verdict/metadata must stay intact: before=%+v after=%+v", dailyA, dailyAfter)
+						}
+						if dailyAfter.LastRerun == nil || dailyAfter.LastRerun.Status != "failed" {
+							t.Fatalf("daily slot must record diagnostic LastRerun: %+v", dailyAfter)
+						}
+						if relAfter == nil || relAfter.Status != "failed" || relAfter.CovOnlyLow {
+							t.Fatalf("release B slot must be invalidated: %+v", relAfter)
+						}
+						ccB, err := CheckCache(Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Release: true, RequiredTests: req})
+						if err != nil || ccB.AllCached {
+							t.Fatalf("release B must not stay green: cc=%+v err=%v", ccB, err)
+						}
+						recB, err := CheckRecordedTests(Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Candidate: CandidateHead, RequiredTests: req})
+						if err != nil || len(recB) != 0 {
+							t.Fatalf("CheckRecordedTests B must be empty: rec=%+v err=%v", recB, err)
+						}
+
+					case "reverse_isolation_dirty_B_preserves_A":
+						repoA, effA, probeA := probeAndOpts(t, dir)
+						slug := deriveVerifySlug(probeA)
+						covVal = 85
+						if rep, err := Run(context.Background(), Options{Repo: repoA, EffectiveConfig: effA, Probe: probeA, Release: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
+							t.Fatalf("release A failed: %+v err=%v", rep, err)
+						}
+						_, err := Run(context.Background(), Options{Repo: repoA, EffectiveConfig: effA, Probe: probeA, Full: true, RequiredTests: req, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						cBefore, _, _, err := readVerifyCache(repoA.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyBefore, relBefore := slotPair(cBefore)
+
+						writeFileRel(t, dir, "pkg/a/a.go", "package a\n// dirty B\n")
+						repoB, effB, probeB := probeAndOpts(t, dir)
+						junitFail = true
+						_, err = Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, RerunFailed: true, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+
+						cAfter, _, _, err := readVerifyCache(repoB.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyAfter, relAfter := slotPair(cAfter)
+						if dailyAfter.InputDigest != dailyBefore.InputDigest || !dailyAfter.CovOnlyLow || dailyAfter.UpdatedAt != dailyBefore.UpdatedAt || dailyAfter.FailedStep != dailyBefore.FailedStep {
+							t.Fatalf("daily A slot must stay intact on dirty B rerun fail: before=%+v after=%+v", dailyBefore, dailyAfter)
+						}
+						if relAfter.Status != "passed" || relAfter.InputDigest != relBefore.InputDigest || relAfter.UpdatedAt != relBefore.UpdatedAt {
+							t.Fatalf("release A slot must stay intact on dirty B rerun fail: before=%+v after=%+v", relBefore, relAfter)
+						}
+						writeFileRel(t, dir, "pkg/a/a.go", "package a\n// A\n")
+						repoA2, effA2, probeA2 := probeAndOpts(t, dir)
+						junitFail = false
+						repHit, err := Run(context.Background(), Options{Repo: repoA2, EffectiveConfig: effA2, Probe: probeA2, Release: true, RequiredTests: req, Runner: runner, Now: nowFn})
+						if err != nil || !repHit.OK || repHit.DispatchedCommands != 0 {
+							t.Fatalf("revert to A must keep 0-dispatch release cache hit: rep=%+v err=%v", repHit, err)
+						}
+					}
+				})
+			}
+		})
 	}
 }
