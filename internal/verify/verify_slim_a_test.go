@@ -806,6 +806,17 @@ modules:
 						runGitIn172(t, dir, "add", ".")
 						runGitIn172(t, dir, "commit", "-m", "commit B")
 						repoB, effB, probeB := probeAndOpts(t, dir)
+						junitFail = true
+						beforeRelease := Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, RerunFailed: true, JUnitPath: prevXML, Runner: runner, Now: nowFn}
+						for _, source := range []string{prevXML, ""} {
+							beforeRelease.JUnitPath = source
+							rep, err := Run(context.Background(), beforeRelease)
+							testutil.AssertErrCode(t, err, ErrVerifyFailed)
+							if rep.EmptyScope || rep.DispatchedCommands != 1 || rep.Reason != "junit_report_failed" {
+								t.Errorf("before release, --junit=%q: empty=%v commands=%d reason=%q", source, rep.EmptyScope, rep.DispatchedCommands, rep.Reason)
+							}
+						}
+						junitFail = false
 						if rep, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Release: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
 							t.Fatalf("release B failed: %+v err=%v", rep, err)
 						}

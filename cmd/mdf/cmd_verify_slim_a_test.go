@@ -422,6 +422,21 @@ exit 0
 					t.Fatalf("support/1.1 cache file must not be modified by patch bare rerun failure")
 				}
 
+				// Dirty C rerun failure must NOT evict committed M's veto (nor alter support/1.1).
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty C\n")
+				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				// Bare rerun while still on dirty C must consume C's LastRerun failure too!
+				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				snap = testutil.SnapshotDir(t, baseDir)
+				snapPatch = testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr = runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+
 				setState("95", "0")
 				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" {
 					t.Fatalf("full recovery failed: code=%d out=%s err=%s", c, o, e)
