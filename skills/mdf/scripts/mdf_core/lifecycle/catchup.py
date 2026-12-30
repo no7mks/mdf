@@ -17,6 +17,31 @@ def pending_attempt(repo, source):
     return path.is_file() and not read_json(path).get("completed_head")
 
 
+_FROZEN = ("completed_head", "review_snapshot", "review_binding", "superseded",
+           "merge_input", "snapshot_sha256", "review_remote")
+
+
+def recoverable_pending(state):
+    """首次冻结失败且尚未同步时留下的 pending，不能锁住过期 base。"""
+    return (bool(state.get("base")) and "remote" in state and "previous_review" not in state
+            and not state.get("review_bound") and not any(state.get(key) for key in _FROZEN))
+
+
+def recover_unfrozen_pending(repo, path):
+    if not path.is_file():
+        return
+    state = read_json(path)
+    if recoverable_pending(state) and ancestor(repo, state["base"], "HEAD"):
+        path.unlink()
+
+
+def restore_pending(path, previous):
+    if previous is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_bytes(previous)
+
+
 def require_completed_attempt(repo, source):
     if pending_attempt(repo, source):
         raise MDFError("本轮 catch-up 尚未完成增量验收，先续办 catch-up", code="catchup_required",
@@ -87,12 +112,17 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
     item = prerequisite(items, "catch-up")
     consolidate = unique(items, "consolidate", required=False) if item["checked"] and not complete else None
     path = state_path(repo, source)
+    if complete:
+        recover_unfrozen_pending(repo, path)
     if complete and not path.is_file():
         raise MDFError("先执行 catch-up 取得增量验收计划", code="catchup_required")
     if complete:
         require_completion_worktree(repo, objectives, text, completion_text(text, item, sha(repo, "HEAD")))
     else:
         ensure_clean(repo)
+        recover_unfrozen_pending(repo, path)
+    previous = path.read_bytes() if path.is_file() else None
+    synced = False
     state = read_json(path) if path.is_file() else {"base": sha(repo, "HEAD")}
     if state.get("completed_head"):
         state["base"] = state["completed_head"]
@@ -131,8 +161,10 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
             git(repo, "add", "--", relative)
             git(repo, "commit", "-m", "docs(release): 重新核对远端同步")
             check_commit(repo, relative, reopened)
+        synced = False
         if remote and not ancestor(repo, remote, "HEAD"):
             attempt.begin(repo, path, state, remote, sha(repo, "HEAD"))
+            synced = True
             merged = git(repo, "merge", "--no-edit", "--ff", "-m", "chore(release): 同步远端同名分支", remote, check=False)
             if merged.returncode:
                 raise MDFError("远端同名工作分支 合并失败；解决冲突并提交后续办 catch-up", code="merge_conflict",
@@ -140,9 +172,16 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         root, data = locate(repo)
     review_head = head if complete else sha(repo, "HEAD")
     refs = attempt.inputs(repo, data, state, review_head)
-    plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=review_head, ref_oids=refs)
-    snap = None if complete else attempt.freeze_attempt(repo, path, "catch-up", state, data, plan, refs)
-    plan_integration_review(repo, plan, data, snap)
+    try:
+        plan = build_plan(repo, root, data, explicit_base=state["base"], explicit_head=review_head, ref_oids=refs)
+        snap = None if complete else attempt.freeze_attempt(repo, path, "catch-up", state, data, plan, refs)
+        plan_integration_review(repo, plan, data, snap)
+    except Exception:
+        current = read_json(path) if path.is_file() else {}
+        if (not complete and not synced and not current.get("review_snapshot")
+                and not current.get("merge_input")):
+            restore_pending(path, previous)
+        raise
     if complete:
         if sha(repo, "HEAD") != head or plan["head"] != head:
             raise MDFError("验收计划期间 HEAD 变化，重新核对增量后完成 catch-up", code="sync_review_required")
