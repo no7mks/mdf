@@ -242,13 +242,17 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 	canReachPreFinishHook := func(plan route.Plan, b workitem.DeliveryBinding, effCfg config.EffectiveConfig) bool {
 		untilAllows := parsed.until == "" ||
 			route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
+		verifyBlocked := plan.NextStage == route.StageVerify &&
+			plan.Verify.Status == route.GateBlocked &&
+			plan.Verify.Reason == "required_tests_unmet" &&
+			(pendingSudo == "" || plan.Verify.Digest == "")
 		return b.Partial &&
 			effCfg.Repo.MergeMode == "pr" &&
 			!plan.StoppedUntil &&
 			untilAllows &&
 			plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
 			(plan.NextStage == route.StagePreFinish ||
-				(plan.NextStage == route.StageVerify && plan.CodeReview.Status.IsSatisfied()) ||
+				(plan.NextStage == route.StageVerify && plan.CodeReview.Status.IsSatisfied() && !verifyBlocked) ||
 				(pendingSudo != "" && plan.NextStage == route.StageCodeReview && plan.CodeReview.Digest != ""))
 	}
 
@@ -1211,6 +1215,8 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			}
 		} else if code, ok := errcode.CodeOf(err); ok && code == errcode.ErrForgeNotFound {
 			openPRResolved = true
+		} else if in.ValidateOpenPR != nil {
+			return nil, "", false, nil, false, err
 		}
 	}
 	// Only defer tip-advance git fetch when a matching open PR exists so StagePR validates active text

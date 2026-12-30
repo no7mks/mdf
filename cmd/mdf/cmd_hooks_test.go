@@ -2659,9 +2659,16 @@ modules:
 		}
 	})
 
-	t.Run("normal_branch_auth_error_single_lookup", func(t *testing.T) {
+	t.Run("normal_branch_auth_error_fails_fast_single_lookup", func(t *testing.T) {
 		t.Parallel()
-		cfg := `trunk: main
+		for _, staleTarget := range []bool{false, true} {
+			name := "fresh_target"
+			if staleTarget {
+				name = "stale_target"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				cfg := `trunk: main
 merge_mode: pr
 source_roots:
   - pkg
@@ -2675,66 +2682,199 @@ modules:
     test_cmd: "true"
     docs: none
 `
+				origin, repo := setupHookCLIOriginRepo(t, cfg, true)
+				baseClient := newInMemForgeClient(map[string]forge.WorkItem{
+					"#43": {ID: "#43", Title: "[FINAL] Auth test", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+				})
+				authClient := &authFailPRClient{inMemForgeClient: baseClient, failAuth: true}
+				execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+				deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: authClient}
+				reg := NewRegistry()
+				reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: baseClient}))
+				reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+				reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+				reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+				reg.Register(newDeliverCommand(deps))
+				reg.Register(newNextCommand(deps))
+
+				code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/auth-single", "--partial")
+				if code != 0 || errS != "" {
+					t.Fatalf("start --partial failed: code=%d out=%q err=%q", code, out, errS)
+				}
+				_, dStart := decodeHintEnvelope(t, out)
+				wtPath, _ := dStart["worktree_path"].(string)
+				writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 44 }\n")
+				runGitDel(t, wtPath, "add", ".")
+				runGitDel(t, wtPath, "commit", "-m", "feat: auth single")
+				headOID := runGitDel(t, wtPath, "rev-parse", "HEAD")
+				passVerifyAndCRInProc(t, reg, wtPath)
+
+				if staleTarget {
+					other := filepath.Join(t.TempDir(), "other")
+					runGitDel(t, filepath.Dir(other), "clone", "-b", "main", origin, other)
+					writeFileDel(t, other, "UNRELATED.txt", "target moved\n")
+					runGitDel(t, other, "add", "UNRELATED.txt")
+					runGitDel(t, other, "commit", "-m", "chore: advance main")
+					runGitDel(t, other, "push", "origin", "main")
+				}
+
+				parentDir := filepath.Dir(repo)
+				snap := testutil.SnapshotDir(t, parentDir)
+				authClient.calls = 0
+				execSpy.reset()
+				cmdArgs := []string{"deliver", "--yolo", "--repo", "acme/synth"}
+				if staleTarget {
+					cmdArgs = []string{"next", "--repo", "acme/synth"}
+				}
+				code, out, errS = runInProcCLI(reg, wtPath, cmdArgs...)
+				testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeAuth)
+				testutil.AssertRepoUnchanged(t, parentDir, snap)
+				if authClient.calls != 1 {
+					t.Fatalf("expected exactly 1 ResolvePR call on auth failure (before fresh fetch), got %d", authClient.calls)
+				}
+				if execSpy.fetches != 0 || execSpy.pushes != 0 {
+					t.Fatalf("auth failure path violated zero fetch/push: fetches=%d pushes=%d", execSpy.fetches, execSpy.pushes)
+				}
+
+				// Recovery once auth succeeds with safe Ref PR -> reaches hook cleanly.
+				baseClient.prs = append(baseClient.prs, forge.PullRequest{
+					Number: 43, State: "open", BaseRef: "main", HeadRef: "feat/auth-single", HeadSHA: headOID,
+					Title: "feat: auth", Body: "Ref #43", SameRepo: true,
+				})
+				authClient.failAuth = false
+				authClient.calls = 0
+				code, out, errS = runInProcCLI(reg, wtPath, cmdArgs...)
+				if code != 0 || errS != "" {
+					t.Fatalf("recovery %v failed: code=%d out=%q err=%q", cmdArgs, code, out, errS)
+				}
+				envRec, dataRec := decodeHintEnvelope(t, out)
+				if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+					t.Fatalf("recovery expected awaiting_agent/pre_finish, got %s", out)
+				}
+				wantCalls := 1
+				if staleTarget {
+					wantCalls = 2 // initial ResolvePR + fresh landing ResolvePR after tracking ref update
+				}
+				if authClient.calls != wantCalls {
+					t.Fatalf("recovery expected %d ResolvePR call(s), got %d", wantCalls, authClient.calls)
+				}
+			})
+		}
+	})
+
+	t.Run("unpublished_release_required_tests_unmet_zero_pr_lookup", func(t *testing.T) {
+		t.Parallel()
+		passFile := filepath.Join(t.TempDir(), "pass")
+		cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "go test -count=1 ./pkg/a"
+    docs: none
+`
 		_, repo := setupHookCLIOriginRepo(t, cfg, true)
-		baseClient := newInMemForgeClient(map[string]forge.WorkItem{
-			"#43": {ID: "#43", Title: "[FINAL] Auth test", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+		client := newInMemForgeClient(map[string]forge.WorkItem{
+			"#9": {ID: "#9", Title: "[Bug] Skip test", Kind: forge.KindBug, State: "open", Status: forge.StatusBacklog},
 		})
-		authClient := &authFailPRClient{inMemForgeClient: baseClient, failAuth: true}
 		execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
-		deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: authClient}
+		deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: client}
 		reg := NewRegistry()
-		reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: baseClient}))
 		reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
 		reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
 		reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
-		reg.Register(newDeliverCommand(deps))
+		reg.Register(newNextCommand(deps))
 
-		code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/auth-single", "--partial")
-		if code != 0 || errS != "" {
-			t.Fatalf("start --partial failed: code=%d out=%q err=%q", code, out, errS)
-		}
-		_, dStart := decodeHintEnvelope(t, out)
-		wtPath, _ := dStart["worktree_path"].(string)
-		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 44 }\n")
-		runGitDel(t, wtPath, "add", ".")
-		runGitDel(t, wtPath, "commit", "-m", "feat: auth single")
-		headOID := runGitDel(t, wtPath, "rev-parse", "HEAD")
-		passVerifyAndCRInProc(t, reg, wtPath)
+		runGitDel(t, repo, "checkout", "-b", "release/v1.2.0")
+		writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.2.0] - 2026-12-30\n\n### Added\n- R\n")
+		writeFileDel(t, repo, "go.mod", "module example.org/fixture\n\ngo 1.23\n")
+		writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 12 }\n")
+		writeFileDel(t, repo, "pkg/a/a_test.go", fmt.Sprintf("package a\nimport (\n\t\"os\"\n\t\"testing\"\n)\nfunc TestSkip(t *testing.T){if _,err:=os.Stat(%q);err!=nil{t.Skip()}}\n", passFile))
+		runGitDel(t, repo, "add", ".")
+		runGitDel(t, repo, "commit", "-m", "feat: release")
+		headOID := runGitDel(t, repo, "rev-parse", "HEAD")
 
-		authClient.calls = 0
-		execSpy.reset()
-		code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--yolo", "--repo", "acme/synth")
-		if code != 0 || errS != "" {
-			t.Fatalf("deliver with auth failure should preserve landing degradation to pre_finish, got code=%d out=%q err=%q", code, out, errS)
-		}
-		if authClient.calls != 1 {
-			t.Fatalf("expected exactly 1 ResolvePR call on auth failure (no duplicate retry), got %d", authClient.calls)
-		}
-		envAuth, dataAuth := decodeHintEnvelope(t, out)
-		if dataAuth["status"] != "awaiting_agent" || envAuth.DispatchHint == nil || envAuth.DispatchHint.Role != "pre_finish" {
-			t.Fatalf("expected awaiting_agent/pre_finish under landing auth degradation, got %s", out)
-		}
-		if execSpy.fetches != 0 || execSpy.pushes != 0 {
-			t.Fatalf("auth failure path violated zero fetch/push: fetches=%d pushes=%d", execSpy.fetches, execSpy.pushes)
+		if err := workitem.WriteDeliveryBinding(filepath.Join(repo, ".git"), deriveDeliverySlug("release/v1.2.0"), workitem.DeliveryBinding{
+			ItemID:          "#9",
+			Kind:            forge.KindBug,
+			Partial:         true,
+			RegressionSpecs: []workitem.RegressionSpec{{Module: "a", Test: "TestSkip"}},
+		}); err != nil {
+			t.Fatal(err)
 		}
 
-		// Recovery once auth succeeds with safe Ref PR -> single lookup succeeds.
-		baseClient.prs = append(baseClient.prs, forge.PullRequest{
-			Number: 43, State: "open", BaseRef: "main", HeadRef: "feat/auth-single", HeadSHA: headOID,
-			Title: "feat: auth", Body: "Ref #43", SameRepo: true,
-		})
-		authClient.failAuth = false
-		authClient.calls = 0
-		code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--yolo", "--repo", "acme/synth")
-		if code != 0 || errS != "" {
-			t.Fatalf("recovery deliver failed: code=%d out=%q err=%q", code, out, errS)
+		// Record required_tests_unmet via verify --release --no-cache.
+		rc, out, e := runInProcCLI(reg, repo, "verify", "--release", "--no-cache")
+		assertVerifyFailJSON(t, rc, out, e, "required_tests_unmet")
+
+		// Record CR without running verify again.
+		rc, out, e = runInProcCLI(reg, repo, "cr")
+		if rc != 0 || e != "" {
+			t.Fatalf("cr failed: %d %s %s", rc, out, e)
 		}
-		if authClient.calls != 1 {
-			t.Fatalf("recovery deliver expected 1 ResolvePR call, got %d", authClient.calls)
+		_, dCR := decodeHintEnvelope(t, out)
+		rec := filepath.Join(t.TempDir(), "cr.json")
+		if err := os.WriteFile(rec, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, dCR["code_digest"])), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if rc, out, e = runInProcCLI(reg, repo, "cr", "--record", rec); rc != 0 || e != "" {
+			t.Fatalf("cr --record failed: %d %s %s", rc, out, e)
+		}
+
+		client.prs = []forge.PullRequest{{
+			Number: 82, State: "open", SameRepo: true, HeadRef: "release/v1.2.0", HeadSHA: headOID,
+			BaseRef: "main", Title: "draft", Body: "Closes #71",
+		}}
+		parentDir := filepath.Dir(repo)
+		snap := testutil.SnapshotDir(t, parentDir)
+		for _, body := range []string{"Closes #71", "Ref #71"} {
+			client.mu.Lock()
+			client.prs[0].Body = body
+			resBefore := client.counts["resolvePR"]
+			client.mu.Unlock()
+			rc, out, e = runInProcCLI(reg, repo, "next", "--repo", "acme/synth")
+			testutil.AssertExitErrCode(t, rc, out, e, 1, workitem.ErrWorkItemBlocked)
+			testutil.AssertRepoUnchanged(t, parentDir, snap)
+			client.mu.Lock()
+			resDiff := client.counts["resolvePR"] - resBefore
+			client.mu.Unlock()
+			if resDiff != 0 {
+				t.Fatalf("body=%s expected 0 ResolvePR calls while required_tests_unmet blocks StageVerify, got %d", body, resDiff)
+			}
+			if !strings.Contains(e, "a:TestSkip (skipped)") || !strings.Contains(e, "--require-test a:TestSkip") {
+				t.Fatalf("body=%s lost required-test recovery message: %q", body, e)
+			}
+		}
+
+		// Paired recovery: make TestSkip actually pass in full suite -> now next queries PR once and hits hook.
+		if err := os.WriteFile(passFile, []byte("ready\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if rc, out, e = runInProcCLI(reg, repo, "verify", "--release", "--no-cache"); rc != 0 || e != "" {
+			t.Fatalf("recovery verify --release failed: %d %s %s", rc, out, e)
+		}
+		client.mu.Lock()
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		rc, out, e = runInProcCLI(reg, repo, "next", "--repo", "acme/synth")
+		if rc != 0 || e != "" {
+			t.Fatalf("recovery next failed: %d %s %s", rc, out, e)
+		}
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("recovery next expected 1 ResolvePR call, got %d", resDiff)
 		}
 		envRec, dataRec := decodeHintEnvelope(t, out)
 		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
-			t.Fatalf("recovery deliver expected awaiting_agent/pre_finish, got %s", out)
+			t.Fatalf("recovery next expected awaiting_agent/pre_finish, got %s", out)
 		}
 	})
 }

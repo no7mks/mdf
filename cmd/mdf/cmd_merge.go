@@ -473,7 +473,7 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 					ValidateOpenPR: validateOpenPR,
 				})
 				didFresh = fetched
-				if code, ok := errcode.CodeOf(lErr); ok && code == workitem.ErrWorkItemBlocked {
+				if code, ok := errcode.CodeOf(lErr); ok && (code == workitem.ErrWorkItemBlocked || (validateOpenPR != nil && code == errcode.ErrForgeAuth)) {
 					return lErr
 				}
 				if lErr == nil && land != nil && canShortCircuit(*land) {
