@@ -357,6 +357,10 @@ exit 0
 				t.Fatalf("missing patch worktree_path: err=%v out=%s", err, sOut)
 			}
 			patchDir := sEnv.Data.WorktreePath
+			sourceBefore, err := os.ReadFile(filepath.Join(patchDir, "pkg", "a", "a.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			supCachePath := filepath.Join(repoDir, ".git", "mdf", "deliveries", "support-1.1.json")
 			patchCachePath := filepath.Join(repoDir, ".git", "mdf", "deliveries", "fix-p1.json")
 			supBefore, err := os.ReadFile(supCachePath)
@@ -383,7 +387,7 @@ exit 0
 					dirty = true
 					return
 				}
-				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				writeFileDel(t, patchDir, "pkg/a/a.go", string(sourceBefore))
 				if patchCacheErr == nil {
 					if err := os.WriteFile(patchCachePath, patchCacheBefore, patchCacheMode); err != nil {
 						t.Fatal(err)
