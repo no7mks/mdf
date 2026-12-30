@@ -441,54 +441,68 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		openPRResolved bool
 	)
 	if plan.NextStage == route.StagePreFinish {
-		if eff.Repo.MergeMode == "pr" && len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
-			var validateOpenPR func(*forge.PullRequest) error
-			if effPartial {
-				validateOpenPR = func(p *forge.PullRequest) error {
-					return validatePartialOpenPR(p, binding, meta, client, wiClient, gitRunner, execRunner, repo.Root, workDir)
-				}
-			}
-			var (
-				land     *pr.LandingState
-				freshTip string
-				fetched  bool
-				lErr     error
-			)
-			land, freshTip, fetched, openPR, openPRResolved, lErr = detectDeliverLanding(bg, deliverLandingInput{
-				WorkDir:        repo.Root,
-				MergeMode:      "pr",
-				Remote:         "origin",
-				Branch:         probeRes.Branch,
-				TargetRef:      eff.TargetRef,
-				LocalHeadOID:   probeRes.HeadOID,
-				InitialBase:    meta.BaseOID,
-				PRNumber:       parsed.prNumber,
-				IsShallow:      repo.IsShallow,
-				Probe:          probeRes,
-				Projection:     proj,
-				Exec:           execRunner,
-				GetPRClient:    func() (forge.PRClient, error) { return client, clientErr },
-				BindingPartial: effPartial,
-				ValidateOpenPR: validateOpenPR,
-			})
-			didFresh = fetched
-			if code, ok := errcode.CodeOf(lErr); ok && code == workitem.ErrWorkItemBlocked {
-				return lErr
-			}
-			if lErr == nil && land != nil && canShortCircuit(*land) {
-				return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
-			}
-			if lErr == nil && didFresh {
-				if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip); cbErr != nil {
-					return cbErr
-				} else if changed {
-					probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
-					if err != nil {
-						return err
+		if eff.Repo.MergeMode == "pr" {
+			if len(plan.RelevantWHDiverged) == 0 && !unpublishedRelease {
+				var validateOpenPR func(*forge.PullRequest) error
+				if effPartial {
+					validateOpenPR = func(p *forge.PullRequest) error {
+						return validatePartialOpenPR(p, binding, meta, client, wiClient, gitRunner, execRunner, repo.Root, workDir)
 					}
-					gateIn.Probe, gateIn.Projection, gateIn.Loader = probeRes, proj, loader
-					plan, err = route.Evaluate(bg, gateIn)
-					if err != nil {
+				}
+				var (
+					land     *pr.LandingState
+					freshTip string
+					fetched  bool
+					lErr     error
+				)
+				land, freshTip, fetched, openPR, openPRResolved, lErr = detectDeliverLanding(bg, deliverLandingInput{
+					WorkDir:        repo.Root,
+					MergeMode:      "pr",
+					Remote:         "origin",
+					Branch:         probeRes.Branch,
+					TargetRef:      eff.TargetRef,
+					LocalHeadOID:   probeRes.HeadOID,
+					InitialBase:    meta.BaseOID,
+					PRNumber:       parsed.prNumber,
+					IsShallow:      repo.IsShallow,
+					Probe:          probeRes,
+					Projection:     proj,
+					Exec:           execRunner,
+					GetPRClient:    func() (forge.PRClient, error) { return client, clientErr },
+					BindingPartial: effPartial,
+					ValidateOpenPR: validateOpenPR,
+				})
+				didFresh = fetched
+				if code, ok := errcode.CodeOf(lErr); ok && code == workitem.ErrWorkItemBlocked {
+					return lErr
+				}
+				if lErr == nil && land != nil && canShortCircuit(*land) {
+					return writeAlreadyMergedOutput(ctx, repo, eff, probeRes, proj, slug, gitRunner, loader, *land)
+				}
+				if lErr == nil && didFresh {
+					if changed, cbErr := mergeBaseChanged(gitRunner, repo.Root, probeRes, freshTip); cbErr != nil {
+						return cbErr
+					} else if changed {
+						probeRes, proj, loader, err = probeAndProjectForConfig(repo, eff, false, gitRunner)
+						if err != nil {
+							return err
+						}
+						gateIn.Probe, gateIn.Projection, gateIn.Loader = probeRes, proj, loader
+						plan, err = route.Evaluate(bg, gateIn)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			} else if effPartial && client != nil {
+				var rErr error
+				openPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, eff.TargetRef, parsed.prNumber)
+				if rErr != nil {
+					return rErr
+				}
+				openPRResolved = true
+				if openPR != nil {
+					if err := validatePartialOpenPR(openPR, binding, meta, client, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
 						return err
 					}
 				}

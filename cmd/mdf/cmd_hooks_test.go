@@ -19,6 +19,7 @@ import (
 	"github.com/no7mks/mdf/internal/route"
 	"github.com/no7mks/mdf/internal/testutil"
 	"github.com/no7mks/mdf/internal/verify"
+	"github.com/no7mks/mdf/internal/workitem"
 	"github.com/no7mks/mdf/internal/worktree"
 )
 
@@ -2139,5 +2140,272 @@ modules:
 				t.Fatalf("must NOT emit followup_command when confirmation_args is present: %s", out)
 			}
 		})
+	}
+}
+
+func TestHooksCLI_UnpublishedReleasePartialPreFinish_R1(t *testing.T) {
+	t.Parallel()
+	cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+	_, repo := setupHookCLIOriginRepo(t, cfg, true)
+	client := newInMemForgeClient(map[string]forge.WorkItem{
+		"#71": {ID: "#71", Title: "[FINAL] Release partial", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+	})
+	execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+	deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: client}
+	reg := NewRegistry()
+	reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+	reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+	reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+	reg.Register(newPRCommand(deps))
+	reg.Register(newMergeCommand(deps))
+	reg.Register(newDeliverCommand(deps))
+	reg.Register(newNextCommand(deps))
+
+	runGitDel(t, repo, "checkout", "-b", "release/v1.2.0")
+	writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.2.0] - 2026-12-30\n\n### Added\n- R\n")
+	writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 71 }\n")
+	runGitDel(t, repo, "add", ".")
+	runGitDel(t, repo, "commit", "-m", "chore(release): 1.2.0")
+	headOID := runGitDel(t, repo, "rev-parse", "HEAD")
+
+	if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+		t.Fatalf("verify --release failed: code=%d out=%q err=%q", c, o, e)
+	}
+	passVerifyAndCRInProc(t, reg, repo)
+
+	client.prs = append(client.prs, forge.PullRequest{
+		Number:   82,
+		State:    "open",
+		Draft:    true,
+		BaseRef:  "main",
+		HeadRef:  "release/v1.2.0",
+		HeadSHA:  headOID,
+		Title:    "Closes #71",
+		Body:     "Draft release notes",
+		SameRepo: true,
+	})
+
+	parentDir := filepath.Dir(repo)
+	directCases := [][]string{
+		{"pr", "--draft", "--no-watch", "--title", "Ref #71", "--partial", "--repo", "acme/synth"},
+		{"pr", "--draft", "--dry-run", "--no-watch", "--title", "Ref #71", "--partial", "--repo", "acme/synth"},
+		{"merge", "--pr", "82", "--partial", "--repo", "acme/synth"},
+		{"merge", "--pr", "82", "--dry-run", "--partial", "--repo", "acme/synth"},
+	}
+
+	snap := testutil.SnapshotDir(t, parentDir)
+	for _, cmdArgs := range directCases {
+		execSpy.reset()
+		client.mu.Lock()
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+		testutil.AssertRepoUnchanged(t, parentDir, snap)
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("%v expected exactly 1 ResolvePR call, got %d", cmdArgs, resDiff)
+		}
+		if execSpy.fetches != 0 || execSpy.pushes != 0 {
+			t.Fatalf("%v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+		}
+	}
+
+	// deliver/next with persisted DeliveryBinding{Partial:true} on unpublished release.
+	commonDir := runGitDel(t, repo, "rev-parse", "--git-common-dir")
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repo, commonDir)
+	}
+	if err := workitem.WriteDeliveryBinding(commonDir, deriveDeliverySlug("release/v1.2.0"), workitem.DeliveryBinding{
+		ItemID:  "#71",
+		Kind:    forge.KindPRP,
+		Partial: true,
+	}); err != nil {
+		t.Fatalf("write delivery binding: %v", err)
+	}
+	deliverCases := [][]string{
+		{"deliver", "--yolo", "--repo", "acme/synth"},
+		{"next", "--yolo", "--repo", "acme/synth"},
+	}
+	snapWithBinding := testutil.SnapshotDir(t, parentDir)
+	for _, cmdArgs := range deliverCases {
+		execSpy.reset()
+		client.mu.Lock()
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+		testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+		testutil.AssertRepoUnchanged(t, parentDir, snapWithBinding)
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("%v expected exactly 1 ResolvePR call, got %d", cmdArgs, resDiff)
+		}
+		if execSpy.fetches != 0 || execSpy.pushes != 0 {
+			t.Fatalf("%v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+		}
+	}
+
+	// Paired recovery: change PR #82 title to safe "Ref #71" -> all 6 calls reach pre_finish hook cleanly.
+	client.mu.Lock()
+	client.prs[0].Title = "Ref #71"
+	client.mu.Unlock()
+	for _, cmdArgs := range append(directCases, deliverCases...) {
+		execSpy.reset()
+		client.mu.Lock()
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery %v failed: code=%d out=%q err=%q", cmdArgs, code, out, errS)
+		}
+		envRec, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("recovery %v expected awaiting_agent/pre_finish, got %s", cmdArgs, out)
+		}
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("recovery %v expected 1 ResolvePR call, got %d", cmdArgs, resDiff)
+		}
+	}
+
+	// No matching PR still reaches pre_finish cleanly.
+	client.mu.Lock()
+	client.prs = nil
+	client.mu.Unlock()
+	code, out, errS := runInProcCLI(reg, repo, "pr", "--draft", "--no-watch", "--title", "Ref #71", "--partial", "--repo", "acme/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("no-PR pr --draft failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	envNoPR, dataNoPR := decodeHintEnvelope(t, out)
+	if dataNoPR["status"] != "awaiting_agent" || envNoPR.DispatchHint == nil || envNoPR.DispatchHint.Role != "pre_finish" {
+		t.Fatalf("no-PR pr --draft expected awaiting_agent/pre_finish, got %s", out)
+	}
+
+	// No Forge client degrades cleanly to pre_finish hook (zero fetch/push).
+	noForgeReg := NewRegistry()
+	noForgeReg.Register(newPRCommand(prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}))
+	noForgeReg.Register(newMergeCommand(prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}))
+	noForgeReg.Register(newDeliverCommand(prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}}))
+	for _, nfArgs := range [][]string{
+		{"pr", "--draft", "--no-watch", "--title", "Ref #71", "--partial"},
+		{"merge", "--partial"},
+		{"deliver", "--yolo"},
+	} {
+		code, out, errS = runInProcCLI(noForgeReg, repo, nfArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("no-Forge %v failed: code=%d out=%q err=%q", nfArgs, code, out, errS)
+		}
+		envNF, dataNF := decodeHintEnvelope(t, out)
+		if dataNF["status"] != "awaiting_agent" || envNF.DispatchHint == nil || envNF.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("no-Forge %v expected awaiting_agent/pre_finish, got %s", nfArgs, out)
+		}
+	}
+}
+
+func TestHooksCLI_DeliverSudoSkipCRPartialPreFinishZeroWrite(t *testing.T) {
+	t.Parallel()
+	cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+	_, repo := setupHookCLIOriginRepo(t, cfg, true)
+	client := newInMemForgeClient(map[string]forge.WorkItem{
+		"#43": {ID: "#43", Title: "[FINAL] Skip CR partial", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+	})
+	execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+	deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: client}
+	reg := NewRegistry()
+	reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: client}))
+	reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+	reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+	reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+	reg.Register(newDeliverCommand(deps))
+
+	code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/skip-cr-part", "--partial")
+	if code != 0 || errS != "" {
+		t.Fatalf("start --partial failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	_, dStart := decodeHintEnvelope(t, out)
+	wtPath, _ := dStart["worktree_path"].(string)
+
+	writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 43 }\n")
+	runGitDel(t, wtPath, "add", ".")
+	runGitDel(t, wtPath, "commit", "-m", "feat: skip cr partial")
+	headOID := runGitDel(t, wtPath, "rev-parse", "HEAD")
+	if code, out, errS = runInProcCLI(reg, wtPath, "verify"); code != 0 || errS != "" {
+		t.Fatalf("verify failed: code=%d out=%q err=%q", code, out, errS)
+	}
+
+	client.prs = append(client.prs, forge.PullRequest{
+		Number:   43,
+		State:    "open",
+		BaseRef:  "main",
+		HeadRef:  "feat/skip-cr-part",
+		HeadSHA:  headOID,
+		Title:    "feat: part",
+		Body:     "Closes #43",
+		SameRepo: true,
+	})
+
+	parentDir := filepath.Dir(repo)
+	snap := testutil.SnapshotDir(t, parentDir)
+	execSpy.reset()
+	client.mu.Lock()
+	resBefore := client.counts["resolvePR"]
+	client.mu.Unlock()
+
+	code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--sudo", "allow CR skip once", "--repo", "acme/synth")
+	testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+	testutil.AssertRepoUnchanged(t, parentDir, snap)
+	client.mu.Lock()
+	resDiff := client.counts["resolvePR"] - resBefore
+	client.mu.Unlock()
+	if resDiff != 1 {
+		t.Fatalf("deliver --sudo expected 1 ResolvePR call (reusing cachedOpenPR), got %d", resDiff)
+	}
+	if execSpy.fetches != 0 || execSpy.pushes != 0 {
+		t.Fatalf("deliver --sudo violated zero fetch/push: fetches=%d pushes=%d", execSpy.fetches, execSpy.pushes)
+	}
+
+	// Paired recovery: change PR body to safe "Ref #43" -> records skip:code-review and reaches pre_finish hook.
+	client.mu.Lock()
+	client.prs[0].Body = "Ref #43"
+	client.mu.Unlock()
+	code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--sudo", "allow CR skip once", "--repo", "acme/synth")
+	if code != 0 || errS != "" {
+		t.Fatalf("recovery deliver --sudo failed: code=%d out=%q err=%q", code, out, errS)
+	}
+	envRec, dataRec := decodeHintEnvelope(t, out)
+	if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+		t.Fatalf("recovery deliver --sudo expected awaiting_agent/pre_finish, got %s", out)
 	}
 }

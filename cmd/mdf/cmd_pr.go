@@ -580,6 +580,18 @@ func runPRSubmit(ctx *Context, args []string, deps prWatchDeps) error {
 					}
 				}
 			}
+		} else if effPartial && client != nil {
+			var rErr error
+			openPR, rErr = resolveOpenExistingPRForPartial(bg, client, probeRes.Branch, eff.TargetRef, 0)
+			if rErr != nil {
+				return rErr
+			}
+			openPRResolved = true
+			if openPR != nil {
+				if err := validatePartialOpenPR(openPR, binding, meta, client, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
+					return err
+				}
+			}
 		}
 		if plan.NextStage == route.StagePreFinish {
 			return writePRPreFinishOutput(ctx.Stdout, args, parsed, probeRes, eff.TargetRef, plan, !didFresh)
