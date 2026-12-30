@@ -232,15 +232,24 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		cachedOpenPRHead     string
 		cachedOpenPRResolved bool
 		cachedOpenPR         *forge.PullRequest
+		openPRAttemptedHead  string
 		validatedOpenPRHead  string
 		cachedClient         forge.PRClient
 		cachedClientErr      error
 		clientResolved       bool
 	)
 
-	untilAllowsPreFinish := func(plan route.Plan) bool {
-		return parsed.until == "" ||
+	canReachPreFinishHook := func(plan route.Plan, b workitem.DeliveryBinding, effCfg config.EffectiveConfig) bool {
+		untilAllows := parsed.until == "" ||
 			route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
+		return b.Partial &&
+			effCfg.Repo.MergeMode == "pr" &&
+			!plan.StoppedUntil &&
+			untilAllows &&
+			plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
+			(plan.NextStage == route.StagePreFinish ||
+				(plan.NextStage == route.StageVerify && plan.CodeReview.Status.IsSatisfied()) ||
+				(pendingSudo != "" && plan.NextStage == route.StageCodeReview && plan.CodeReview.Digest != ""))
 	}
 
 	getPRClient := func() (forge.PRClient, error) {
@@ -371,12 +380,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			var validateOpenPR func(*forge.PullRequest) error
-			mayHitPreFinish := !plan.StoppedUntil &&
-				untilAllowsPreFinish(plan) &&
-				plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
-				plan.CodeReview.Status.IsSatisfied() &&
-				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)
-			if mayHitPreFinish && binding.Partial {
+			if canReachPreFinishHook(plan, binding, headEff) {
 				validateOpenPR = func(openPR *forge.PullRequest) error {
 					wiClient := getWorkItemClient()
 					prClient, _ := getPRClient()
@@ -404,6 +408,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				DeferTipAdvanceFetch: deferFetch,
 				BindingPartial:       binding.Partial,
 				ValidateOpenPR:       validateOpenPR,
+				OnPRLookup:           func() { openPRAttemptedHead = probeRes.HeadOID },
 			})
 			if lErr != nil {
 				return lErr
@@ -470,6 +475,34 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			return writeDeliver("awaiting_commit", plan, deliverOutput{})
 		}
 
+		// Unified read-only partial open-PR check strictly BEFORE RecordSkip, verify.Run, or pre_finish dispatch.
+		// Only executes a fallback ResolvePR when no PR lookup has been attempted for this HeadOID (so auth/read
+		// failures from detectDeliverLanding preserve their single-call degradation without retrying immediately).
+		if canReachPreFinishHook(plan, binding, headEff) && validatedOpenPRHead != probeRes.HeadOID {
+			if openPRAttemptedHead != probeRes.HeadOID {
+				prClient, _ := getPRClient()
+				if prClient != nil {
+					openPRAttemptedHead = probeRes.HeadOID
+					openPR, rErr := resolveOpenExistingPRForPartial(bg, prClient, probeRes.Branch, headEff.TargetRef, 0)
+					if rErr != nil {
+						return rErr
+					}
+					cachedOpenPRHead = probeRes.HeadOID
+					cachedOpenPRResolved = true
+					cachedOpenPR = openPR
+				}
+			}
+			if cachedOpenPRResolved && cachedOpenPRHead == probeRes.HeadOID && cachedOpenPR != nil {
+				meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+				wiClient := getWorkItemClient()
+				prClient, _ := getPRClient()
+				if err := validatePartialOpenPR(cachedOpenPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
+					return err
+				}
+				validatedOpenPRHead = probeRes.HeadOID
+			}
+		}
+
 		// Handle single-stage !sudo skip (N4: consumes pendingSudo strictly once for current stage).
 		if pendingSudo != "" {
 			if plan.BlockReason == "release_manual_unconfirmed" {
@@ -490,22 +523,6 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			if skipDigest != "" {
 				skippedStage := plan.NextStage
-				if skippedStage == route.StageCodeReview &&
-					binding.Partial &&
-					headEff.Repo.MergeMode == "pr" &&
-					plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
-					!plan.StoppedUntil &&
-					untilAllowsPreFinish(plan) &&
-					cachedOpenPRResolved && cachedOpenPRHead == probeRes.HeadOID && cachedOpenPR != nil &&
-					validatedOpenPRHead != probeRes.HeadOID {
-					meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-					wiClient := getWorkItemClient()
-					prClient, _ := getPRClient()
-					if err := validatePartialOpenPR(cachedOpenPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
-						return err
-					}
-					validatedOpenPRHead = probeRes.HeadOID
-				}
 				rec, sErr := route.RecordSkip(repo.CommonDir, slug, skippedStage, skipDigest, pendingSudo, nil)
 				if sErr != nil {
 					return sErr
@@ -540,34 +557,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			return writeDeliver("already_merged", plan, deliverOutput{Landing: confirmedLanding})
 
-		case route.StagePreFinish:
-			if binding.Partial && headEff.Repo.MergeMode == "pr" && !plan.StoppedUntil && !isAwaitingCommit && validatedOpenPRHead != probeRes.HeadOID {
-				if !(cachedOpenPRResolved && cachedOpenPRHead == probeRes.HeadOID) {
-					prClient, _ := getPRClient()
-					if prClient != nil {
-						openPR, rErr := resolveOpenExistingPRForPartial(bg, prClient, probeRes.Branch, headEff.TargetRef, 0)
-						if rErr != nil {
-							return rErr
-						}
-						cachedOpenPRHead = probeRes.HeadOID
-						cachedOpenPRResolved = true
-						cachedOpenPR = openPR
-					}
-				}
-				if cachedOpenPR != nil {
-					meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
-					wiClient := getWorkItemClient()
-					prClient, _ := getPRClient()
-					if err := validatePartialOpenPR(cachedOpenPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
-						return err
-					}
-					validatedOpenPRHead = probeRes.HeadOID
-				}
-			}
-			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM or pre_finish gates (N11).
-			return writeDeliver("awaiting_agent", plan, deliverOutput{})
-
-		case route.StageImplement, route.StageCodeReview, route.StageFact:
+		case route.StageImplement, route.StageCodeReview, route.StagePreFinish, route.StageFact:
 			// Passive IoC: never invoke external Agent CLIs; --yolo NEVER bypasses LLM or pre_finish gates (N11).
 			return writeDeliver("awaiting_agent", plan, deliverOutput{})
 
@@ -1087,6 +1077,7 @@ type deliverLandingInput struct {
 	DeferTipAdvanceFetch bool
 	BindingPartial       bool
 	ValidateOpenPR       func(*forge.PullRequest) error
+	OnPRLookup           func()
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -1207,6 +1198,9 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		openPRResolved bool
 	)
 	if client != nil {
+		if in.OnPRLookup != nil {
+			in.OnPRLookup()
+		}
 		pull, err := client.ResolvePR(ctx, in.Branch, in.PRNumber)
 		if err == nil {
 			openPRResolved = true

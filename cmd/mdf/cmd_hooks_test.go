@@ -2226,7 +2226,35 @@ modules:
 		}
 	}
 
+	// Paired recovery for direct commands strictly WITHOUT any local delivery binding.
+	client.mu.Lock()
+	client.prs[0].Title = "Ref #71"
+	client.mu.Unlock()
+	for _, cmdArgs := range directCases {
+		execSpy.reset()
+		client.mu.Lock()
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+		if code != 0 || errS != "" {
+			t.Fatalf("unbound recovery %v failed: code=%d out=%q err=%q", cmdArgs, code, out, errS)
+		}
+		envRec, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("unbound recovery %v expected awaiting_agent/pre_finish, got %s", cmdArgs, out)
+		}
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("unbound recovery %v expected 1 ResolvePR call, got %d", cmdArgs, resDiff)
+		}
+	}
+
 	// deliver/next with persisted DeliveryBinding{Partial:true} on unpublished release.
+	client.mu.Lock()
+	client.prs[0].Title = "Closes #71"
+	client.mu.Unlock()
 	commonDir := runGitDel(t, repo, "rev-parse", "--git-common-dir")
 	if !filepath.IsAbs(commonDir) {
 		commonDir = filepath.Join(repo, commonDir)
@@ -2262,11 +2290,11 @@ modules:
 		}
 	}
 
-	// Paired recovery: change PR #82 title to safe "Ref #71" -> all 6 calls reach pre_finish hook cleanly.
+	// Paired recovery for deliver/next: change PR #82 title to safe "Ref #71".
 	client.mu.Lock()
 	client.prs[0].Title = "Ref #71"
 	client.mu.Unlock()
-	for _, cmdArgs := range append(directCases, deliverCases...) {
+	for _, cmdArgs := range deliverCases {
 		execSpy.reset()
 		client.mu.Lock()
 		resBefore := client.counts["resolvePR"]
@@ -2408,4 +2436,305 @@ modules:
 	if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
 		t.Fatalf("recovery deliver --sudo expected awaiting_agent/pre_finish, got %s", out)
 	}
+}
+
+type authFailPRClient struct {
+	*inMemForgeClient
+	failAuth bool
+	calls    int
+}
+
+func (c *authFailPRClient) ResolvePR(ctx context.Context, branch string, number int) (forge.PullRequest, error) {
+	c.calls++
+	if c.failAuth {
+		return forge.PullRequest{}, errcode.New(errcode.ErrForgeAuth, "not logged in")
+	}
+	return c.inMemForgeClient.ResolvePR(ctx, branch, number)
+}
+
+func TestHooksCLI_UnpublishedReleaseTransitionsAndAuthSingleLookup_R1_R2(t *testing.T) {
+	t.Parallel()
+	newRelFixture := func(t *testing.T) (repo, wtPath, headOID, cntFile string, client *inMemForgeClient, execSpy *countingExecRunner, reg *Registry) {
+		t.Helper()
+		cntFile = filepath.Join(t.TempDir(), "verify.cnt")
+		cfg := fmt.Sprintf(`trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "sh -c 'echo x >> %s'"
+    docs: none
+`, cntFile)
+		_, repo = setupHookCLIOriginRepo(t, cfg, true)
+		client = newInMemForgeClient(map[string]forge.WorkItem{
+			"#9":  {ID: "#9", Title: "[FINAL] Release owner", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+			"#71": {ID: "#71", Title: "[FINAL] Cross item", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+		})
+		execSpy = &countingExecRunner{base: forge.OSExecRunner{}}
+		deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: client}
+		reg = NewRegistry()
+		reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: client}))
+		reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+		reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+		reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+		reg.Register(newDeliverCommand(deps))
+		reg.Register(newNextCommand(deps))
+
+		code, out, errS := runInProcCLI(reg, repo, "start", "#9", "release/v1.2.0", "--partial")
+		if code != 0 || errS != "" {
+			t.Fatalf("start release --partial failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dStart := decodeHintEnvelope(t, out)
+		wtPath, _ = dStart["worktree_path"].(string)
+
+		writeFileDel(t, wtPath, "CHANGELOG.md", "# Changelog\n\n## [1.2.0] - 2026-12-30\n\n### Added\n- R\n")
+		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 71 }\n")
+		runGitDel(t, wtPath, "add", ".")
+		runGitDel(t, wtPath, "commit", "-m", "chore(release): 1.2.0")
+		headOID = runGitDel(t, wtPath, "rev-parse", "HEAD")
+		runGitDel(t, wtPath, "push", "-u", "origin", "release/v1.2.0")
+
+		client.prs = append(client.prs, forge.PullRequest{
+			Number:   82,
+			State:    "open",
+			Draft:    true,
+			BaseRef:  "main",
+			HeadRef:  "release/v1.2.0",
+			HeadSHA:  headOID,
+			Title:    "chore: release 1.2.0",
+			Body:     "Closes #71",
+			SameRepo: true,
+		})
+		return repo, wtPath, headOID, cntFile, client, execSpy, reg
+	}
+
+	t.Run("cr_skip_next_and_deliver", func(t *testing.T) {
+		t.Parallel()
+		repo, wtPath, _, _, client, execSpy, reg := newRelFixture(t)
+		if c, o, e := runInProcCLI(reg, wtPath, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		parentDir := filepath.Dir(repo)
+		snap := testutil.SnapshotDir(t, parentDir)
+
+		for _, cmdArgs := range [][]string{
+			{"next", "--sudo", "allow CR skip once", "--yolo", "--repo", "acme/synth"},
+			{"deliver", "--sudo", "allow CR skip once", "--yolo", "--repo", "acme/synth"},
+		} {
+			execSpy.reset()
+			client.mu.Lock()
+			resBefore := client.counts["resolvePR"]
+			client.mu.Unlock()
+			code, out, errS := runInProcCLI(reg, wtPath, cmdArgs...)
+			testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+			testutil.AssertRepoUnchanged(t, parentDir, snap)
+			client.mu.Lock()
+			resDiff := client.counts["resolvePR"] - resBefore
+			client.mu.Unlock()
+			if resDiff != 1 {
+				t.Fatalf("%v expected 1 ResolvePR call, got %d", cmdArgs, resDiff)
+			}
+			if execSpy.fetches != 0 || execSpy.pushes != 0 {
+				t.Fatalf("%v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+			}
+		}
+
+		// Paired recovery: change PR #82 body to safe "Ref #71" -> single call records skip:code-review and hits hook.
+		client.mu.Lock()
+		client.prs[0].Body = "Ref #71"
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS := runInProcCLI(reg, wtPath, "next", "--sudo", "allow CR skip once", "--yolo", "--repo", "acme/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery next --sudo failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("recovery next --sudo expected 1 ResolvePR call, got %d", resDiff)
+		}
+		envRec, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("recovery next --sudo expected awaiting_agent/pre_finish, got %s", out)
+		}
+		if steps := jsonStrSlice(dataRec["steps_executed"]); !slices.Equal(steps, []string{"skip:code-review"}) {
+			t.Fatalf("recovery next --sudo expected steps_executed=[skip:code-review], got %v", steps)
+		}
+	})
+
+	t.Run("cr_skip_until_pre_finish_preserves_stop", func(t *testing.T) {
+		t.Parallel()
+		_, wtPath, _, _, _, _, reg := newRelFixture(t)
+		if c, o, e := runInProcCLI(reg, wtPath, "verify", "--release"); c != 0 || e != "" {
+			t.Fatalf("verify --release failed: code=%d out=%q err=%q", c, o, e)
+		}
+		code, out, errS := runInProcCLI(reg, wtPath, "deliver", "--sudo", "allow CR skip once", "--until", "pre-finish", "--repo", "acme/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver --until pre-finish failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, data := decodeHintEnvelope(t, out)
+		rm, _ := data["route"].(map[string]any)
+		if data["status"] != "stopped_until" || rm["next_stage"] != string(route.StagePreFinish) {
+			t.Fatalf("expected stopped_until/pre-finish, got %s", out)
+		}
+	})
+
+	t.Run("verify_rerun_next_and_deliver", func(t *testing.T) {
+		t.Parallel()
+		repo, wtPath, _, cntFile, client, execSpy, reg := newRelFixture(t)
+		code, out, errS := runInProcCLI(reg, wtPath, "cr")
+		if code != 0 || errS != "" {
+			t.Fatalf("cr failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		var crEnv struct {
+			Data struct {
+				CodeDigest string `json:"code_digest"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal([]byte(out), &crEnv)
+		rec := filepath.Join(t.TempDir(), "cr.json")
+		_ = os.WriteFile(rec, []byte(fmt.Sprintf(`{"code_digest":%q,"findings":[]}`, crEnv.Data.CodeDigest)), 0o644)
+		if code, out, errS = runInProcCLI(reg, wtPath, "cr", "--record", rec); code != 0 || errS != "" {
+			t.Fatalf("cr --record failed: code=%d out=%q err=%q", code, out, errS)
+		}
+
+		parentDir := filepath.Dir(repo)
+		snap := testutil.SnapshotDir(t, parentDir)
+		for _, cmdArgs := range [][]string{
+			{"next", "--yolo", "--repo", "acme/synth"},
+			{"deliver", "--yolo", "--repo", "acme/synth"},
+		} {
+			execSpy.reset()
+			client.mu.Lock()
+			resBefore := client.counts["resolvePR"]
+			client.mu.Unlock()
+			code, out, errS = runInProcCLI(reg, wtPath, cmdArgs...)
+			testutil.AssertExitErrCode(t, code, out, errS, 1, "ERR_WORKITEM_BLOCKED")
+			testutil.AssertRepoUnchanged(t, parentDir, snap)
+			if cntNow, _ := os.ReadFile(cntFile); len(cntNow) != 0 {
+				t.Fatalf("%v must reject BEFORE running verify (got %q)", cmdArgs, string(cntNow))
+			}
+			client.mu.Lock()
+			resDiff := client.counts["resolvePR"] - resBefore
+			client.mu.Unlock()
+			if resDiff != 1 {
+				t.Fatalf("%v expected 1 ResolvePR call, got %d", cmdArgs, resDiff)
+			}
+			if execSpy.fetches != 0 || execSpy.pushes != 0 {
+				t.Fatalf("%v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+			}
+		}
+
+		// Paired recovery: change PR #82 body to safe "Ref #71" -> runs verify once and stops at pre_finish hook.
+		client.mu.Lock()
+		client.prs[0].Body = "Ref #71"
+		resBefore := client.counts["resolvePR"]
+		client.mu.Unlock()
+		code, out, errS = runInProcCLI(reg, wtPath, "next", "--yolo", "--repo", "acme/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery next --yolo failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		client.mu.Lock()
+		resDiff := client.counts["resolvePR"] - resBefore
+		client.mu.Unlock()
+		if resDiff != 1 {
+			t.Fatalf("recovery next --yolo expected 1 ResolvePR call, got %d", resDiff)
+		}
+		if cntNow, _ := os.ReadFile(cntFile); strings.Count(string(cntNow), "x") != 1 {
+			t.Fatalf("recovery next --yolo expected 1 verify run, got %q", string(cntNow))
+		}
+		envRec, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("recovery next --yolo expected awaiting_agent/pre_finish, got %s", out)
+		}
+		if steps := jsonStrSlice(dataRec["steps_executed"]); !slices.Equal(steps, []string{"verify"}) {
+			t.Fatalf("recovery next --yolo expected steps_executed=[verify], got %v", steps)
+		}
+	})
+
+	t.Run("normal_branch_auth_error_single_lookup", func(t *testing.T) {
+		t.Parallel()
+		cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+		_, repo := setupHookCLIOriginRepo(t, cfg, true)
+		baseClient := newInMemForgeClient(map[string]forge.WorkItem{
+			"#43": {ID: "#43", Title: "[FINAL] Auth test", Kind: forge.KindPRP, State: "open", Status: forge.StatusBacklog},
+		})
+		authClient := &authFailPRClient{inMemForgeClient: baseClient, failAuth: true}
+		execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+		deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: authClient}
+		reg := NewRegistry()
+		reg.Register(newStartCommand(workItemDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Client: baseClient}))
+		reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+		reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+		reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+		reg.Register(newDeliverCommand(deps))
+
+		code, out, errS := runInProcCLI(reg, repo, "start", "#43", "feat/auth-single", "--partial")
+		if code != 0 || errS != "" {
+			t.Fatalf("start --partial failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		_, dStart := decodeHintEnvelope(t, out)
+		wtPath, _ := dStart["worktree_path"].(string)
+		writeFileDel(t, wtPath, "pkg/a/a.go", "package a\nfunc F() int { return 44 }\n")
+		runGitDel(t, wtPath, "add", ".")
+		runGitDel(t, wtPath, "commit", "-m", "feat: auth single")
+		headOID := runGitDel(t, wtPath, "rev-parse", "HEAD")
+		passVerifyAndCRInProc(t, reg, wtPath)
+
+		authClient.calls = 0
+		execSpy.reset()
+		code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--yolo", "--repo", "acme/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("deliver with auth failure should preserve landing degradation to pre_finish, got code=%d out=%q err=%q", code, out, errS)
+		}
+		if authClient.calls != 1 {
+			t.Fatalf("expected exactly 1 ResolvePR call on auth failure (no duplicate retry), got %d", authClient.calls)
+		}
+		envAuth, dataAuth := decodeHintEnvelope(t, out)
+		if dataAuth["status"] != "awaiting_agent" || envAuth.DispatchHint == nil || envAuth.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("expected awaiting_agent/pre_finish under landing auth degradation, got %s", out)
+		}
+		if execSpy.fetches != 0 || execSpy.pushes != 0 {
+			t.Fatalf("auth failure path violated zero fetch/push: fetches=%d pushes=%d", execSpy.fetches, execSpy.pushes)
+		}
+
+		// Recovery once auth succeeds with safe Ref PR -> single lookup succeeds.
+		baseClient.prs = append(baseClient.prs, forge.PullRequest{
+			Number: 43, State: "open", BaseRef: "main", HeadRef: "feat/auth-single", HeadSHA: headOID,
+			Title: "feat: auth", Body: "Ref #43", SameRepo: true,
+		})
+		authClient.failAuth = false
+		authClient.calls = 0
+		code, out, errS = runInProcCLI(reg, wtPath, "deliver", "--yolo", "--repo", "acme/synth")
+		if code != 0 || errS != "" {
+			t.Fatalf("recovery deliver failed: code=%d out=%q err=%q", code, out, errS)
+		}
+		if authClient.calls != 1 {
+			t.Fatalf("recovery deliver expected 1 ResolvePR call, got %d", authClient.calls)
+		}
+		envRec, dataRec := decodeHintEnvelope(t, out)
+		if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+			t.Fatalf("recovery deliver expected awaiting_agent/pre_finish, got %s", out)
+		}
+	})
 }
