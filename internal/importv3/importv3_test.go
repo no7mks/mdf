@@ -1671,6 +1671,8 @@ func TestGitAdditionalBoundariesDivergedBranchCollisionRenameAndSourceTrack(t *t
 
 	srcRepo := t.TempDir()
 	runGit(t, srcRepo, "init", "-b", "v4")
+	testutil.AppendGitConfig(t, filepath.Join(srcRepo, ".git", "config"),
+		"\n[user]\n\tname = Test\n\temail = test@example.invalid\n[commit]\n\tgpgsign = false\n")
 	writeFile(t, srcRepo, "go.mod", "module github.com/no7mks/mdf\n\ngo 1.23\n")
 	writeFile(t, srcRepo, "cmd/mdf/main.go", "package main\nfunc main() {}\n")
 	writeFile(t, srcRepo, "skills/mdf/SKILL.md", "---\nname: mdf\ndescription: v4\n---\n# MDF\n")

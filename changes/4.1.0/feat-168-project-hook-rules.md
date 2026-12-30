@@ -1,5 +1,5 @@
 ---
-category: feat
+category: Added
 issues:
   - "#168"
 summary: 支持项目级 `hooks.post_start` 与 `hooks.pre_finish` 被动规则提示、v3 `manifest.hooks` 迁移与无状态 `--pre-finish-handled` 收尾续办
