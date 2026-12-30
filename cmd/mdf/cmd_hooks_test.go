@@ -2878,3 +2878,105 @@ modules:
 		}
 	})
 }
+
+func TestHooksCLI_DirectDryRunAuthError_R2(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		branch    string
+		isRelease bool
+	}{
+		{name: "normal_branch", branch: "feat/one", isRelease: false},
+		{name: "unpublished_release", branch: "release/v1.2.0", isRelease: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := `trunk: main
+merge_mode: pr
+source_roots:
+  - pkg
+fact_roots:
+  - docs/system
+hooks:
+  pre_finish: .mdf/hooks/pre-finish.md
+modules:
+  a:
+    path: pkg/a
+    test_cmd: "true"
+    docs: none
+`
+			_, repo := setupHookCLIOriginRepo(t, cfg, true)
+			baseClient := newInMemForgeClient(nil)
+			authClient := &authFailPRClient{inMemForgeClient: baseClient, failAuth: true}
+			execSpy := &countingExecRunner{base: forge.OSExecRunner{}}
+			deps := prWatchDeps{Runner: execSpy, Git: gitprobe.ExecGitRunner{}, Clock: pr.RealClock{}, Client: authClient}
+			reg := NewRegistry()
+			reg.Register(Command{Name: "verify", Group: "core", Summary: "verify", Usage: "mdf verify", Run: runVerify})
+			reg.Register(Command{Name: "cr", Group: "quality", Summary: "cr", Usage: "mdf cr", Run: runCR})
+			reg.Register(Command{Name: "fa", Group: "quality", Summary: "fa", Usage: "mdf fa", Run: runFA})
+			reg.Register(newPRCommand(deps))
+			reg.Register(newMergeCommand(deps))
+
+			runGitDel(t, repo, "checkout", "-b", tc.branch)
+			if tc.isRelease {
+				writeFileDel(t, repo, "CHANGELOG.md", "# Changelog\n\n## [1.2.0] - 2026-12-30\n\n### Added\n- R\n")
+			}
+			writeFileDel(t, repo, "pkg/a/a.go", "package a\nfunc F() int { return 82 }\n")
+			runGitDel(t, repo, "add", ".")
+			runGitDel(t, repo, "commit", "-m", "feat: auth dry-run")
+			headOID := runGitDel(t, repo, "rev-parse", "HEAD")
+
+			if tc.isRelease {
+				if c, o, e := runInProcCLI(reg, repo, "verify", "--release"); c != 0 || e != "" {
+					t.Fatalf("verify --release failed: code=%d out=%q err=%q", c, o, e)
+				}
+			}
+			passVerifyAndCRInProc(t, reg, repo)
+
+			cases := [][]string{
+				{"pr", "--draft", "--no-watch", "--partial", "--dry-run", "--repo", "acme/synth"},
+				{"merge", "--pr", "82", "--partial", "--dry-run", "--repo", "acme/synth"},
+			}
+			parentDir := filepath.Dir(repo)
+			snap := testutil.SnapshotDir(t, parentDir)
+			for _, cmdArgs := range cases {
+				authClient.calls = 0
+				execSpy.reset()
+				code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+				testutil.AssertExitErrCode(t, code, out, errS, 1, errcode.ErrForgeAuth)
+				testutil.AssertRepoUnchanged(t, parentDir, snap)
+				if authClient.calls != 1 {
+					t.Fatalf("%v expected 1 ResolvePR call on auth failure, got %d", cmdArgs, authClient.calls)
+				}
+				if execSpy.fetches != 0 || execSpy.pushes != 0 {
+					t.Fatalf("%v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+				}
+			}
+
+			// Paired recovery: restore auth with safe Ref PR -> both dry-run calls reach pre_finish hook (1 call each).
+			baseClient.prs = []forge.PullRequest{{
+				Number: 82, State: "open", Draft: true, BaseRef: "main", HeadRef: tc.branch, HeadSHA: headOID,
+				Title: "Ref #71", Body: "draft", SameRepo: true,
+			}}
+			authClient.failAuth = false
+			for _, cmdArgs := range cases {
+				authClient.calls = 0
+				execSpy.reset()
+				code, out, errS := runInProcCLI(reg, repo, cmdArgs...)
+				if code != 0 || errS != "" {
+					t.Fatalf("recovery %v failed: code=%d out=%q err=%q", cmdArgs, code, out, errS)
+				}
+				if authClient.calls != 1 {
+					t.Fatalf("recovery %v expected 1 ResolvePR call, got %d", cmdArgs, authClient.calls)
+				}
+				envRec, dataRec := decodeHintEnvelope(t, out)
+				if dataRec["status"] != "awaiting_agent" || envRec.DispatchHint == nil || envRec.DispatchHint.Role != "pre_finish" {
+					t.Fatalf("recovery %v expected awaiting_agent/pre_finish, got %s", cmdArgs, out)
+				}
+				if execSpy.fetches != 0 || execSpy.pushes != 0 {
+					t.Fatalf("recovery %v violated zero fetch/push: fetches=%d pushes=%d", cmdArgs, execSpy.fetches, execSpy.pushes)
+				}
+			}
+		})
+	}
+}

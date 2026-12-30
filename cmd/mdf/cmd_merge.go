@@ -325,6 +325,9 @@ func runMerge(ctx *Context, args []string, deps prWatchDeps) error {
 		}
 		if plan.NextStage == route.StagePreFinish {
 			if effPartial && eff.Repo.MergeMode == "pr" {
+				if code, ok := errcode.CodeOf(lErr); ok && code == errcode.ErrForgeAuth {
+					return lErr
+				}
 				if openPR := openMatchingPRForPartial(dryLanding.Pull, probeRes.Branch, eff.TargetRef); openPR != nil {
 					if err := validatePartialOpenPR(openPR, binding, meta, client, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
 						return err
