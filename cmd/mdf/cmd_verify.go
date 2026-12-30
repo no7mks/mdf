@@ -347,7 +347,9 @@ func runVerify(ctx *Context, args []string) error {
 			if meta, ok := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch); ok {
 				if _, _, _, isSupTarget := release.ParseSupportBranch(meta.TargetRef); isSupTarget {
 					if mRes, mErr := (gitprobe.ExecGitRunner{}).Run(repo.Root, nil, "--no-optional-locks", "rev-parse", "--verify", "--quiet", "refs/heads/"+meta.TargetRef+"^{commit}"); mErr == nil && mRes.ExitCode == 0 && strings.TrimSpace(string(mRes.Stdout)) == probeRes.HeadOID {
-						fallbackSlugs = append(fallbackSlugs, deriveDeliverySlug(meta.TargetRef))
+						if ds := deriveDeliverySlug(meta.TargetRef); ds != "" {
+							fallbackSlugs = append(fallbackSlugs, ds)
+						}
 					}
 				}
 			}

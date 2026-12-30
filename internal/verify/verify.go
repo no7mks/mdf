@@ -259,22 +259,33 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 			return CacheCheckResult{}, err
 		}
 	}
+	var (
+		cachesLoaded   bool
+		cache          VerifyCache
+		fallbackCaches []VerifyCache
+	)
+	loadCaches := func() error {
+		if cachesLoaded {
+			return nil
+		}
+		var rErr error
+		cache, _, _, rErr = readVerifyCache(opts.Repo.CommonDir, rc.slug)
+		if rErr != nil {
+			return rErr
+		}
+		fallbackCaches, rErr = loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
+		if rErr != nil {
+			return rErr
+		}
+		cachesLoaded = true
+		return nil
+	}
 	var manualRep *ReleaseManualReport
 	if rc.releaseMode && len(rc.manualItems) > 0 {
-		allSlugs := append([]string{rc.slug}, opts.FallbackSlugs...)
-		confirmed, manDig, mErr := CheckReleaseManualInSlugs(opts.Repo.CommonDir, allSlugs, opts.Probe.HeadOID, rc.manualItems, rc.candTree)
-		if mErr != nil {
-			return CacheCheckResult{}, mErr
+		if err := loadCaches(); err != nil {
+			return CacheCheckResult{}, err
 		}
-		manualRep = &ReleaseManualReport{
-			CommitOID:    opts.Probe.HeadOID,
-			ManualDigest: manDig,
-			Items:        rc.manualItems,
-			Confirmed:    confirmed,
-		}
-		if !confirmed {
-			manualRep.ConfirmationCommand = "mdf verify --release --confirm-manual"
-		}
+		manualRep = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, cache, fallbackCaches)
 	}
 	if len(opts.Modules) == 0 && !hasRequiredTests(opts.RequiredTests) && ((!opts.Full && rc.candScope.EmptyScope) || (opts.Full && isFullTreeEmpty(rc.candTree, rc.candCfg, rc.releaseMode, rc.manualItems))) {
 		return CacheCheckResult{
@@ -344,12 +355,7 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 	for _, name := range uncovered {
 		uncoveredSet[name] = struct{}{}
 	}
-	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
-	if err != nil {
-		return CacheCheckResult{}, err
-	}
-	fallbackCaches, err := loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
-	if err != nil {
+	if err := loadCaches(); err != nil {
 		return CacheCheckResult{}, err
 	}
 	var (
@@ -554,7 +560,8 @@ func CheckCache(opts Options) (CacheCheckResult, error) {
 
 // CheckRecordedTests reads RecordedTests from verify_cache for opts.RequiredTests strictly bound
 // to opts.Candidate (default CandidateHead), current InputDigest, and full suite Selection == "*".
-// It performs zero command executions and zero disk writes.
+// It reuses selectCacheEntryWithFallbacks so cross-tier cache hits and newer failures stay consistent
+// with CheckCache and Run. It performs zero command executions and zero disk writes.
 func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 	if len(opts.RequiredTests) == 0 {
 		return nil, nil
@@ -573,15 +580,23 @@ func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	fallbackCaches, err := loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
+	if err != nil {
+		return nil, err
+	}
 	part := partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
-	hasRepoTest := strings.TrimSpace(rc.candCfg.Verification.TestCmd) != ""
+	rv := rc.candCfg.Verification
+	hasRepoTest := strings.TrimSpace(rv.TestCmd) != ""
 	var (
 		repoDig   moduleDigest
+		repoEntry ModuleCacheEntry
 		repoValid bool
 	)
-	if hasRepoTest && cache.Repo != nil {
-		repoDig = computeRepoVerifyDigest(rc.candCfg, opts.Probe.B, part, rc.candScope.UnownedPaths)
-		repoValid = cache.Repo.Status == "passed" && cache.Repo.Selection == "*" && cache.Repo.InputDigest == repoDig.Digest && !repoDig.SubmoduleDirty
+	if hasRepoTest {
+		repoDig = computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, part, rc.digestUnowned, rc.candTree, rc.repoExtraInputs)
+		var ok bool
+		repoEntry, ok = selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, true, "", repoDig)
+		repoValid = ok && repoEntry.Status == "passed" && repoEntry.Selection == "*" && repoEntry.InputDigest == repoDig.Digest && !repoDig.SubmoduleDirty
 	}
 	out := make(map[string]map[string]string, len(opts.RequiredTests))
 	for modName, tests := range opts.RequiredTests {
@@ -591,15 +606,16 @@ func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 		if _, exists := rc.candCfg.Modules[modName]; !exists {
 			continue
 		}
+		useRepo := moduleUsesRepoTest(rv, rc.modOwnTest, modName)
 		var rec map[string]string
-		if hasRepoTest {
+		if useRepo {
 			if !repoValid {
 				continue
 			}
-			rec = cache.Repo.RecordedTests
+			rec = repoEntry.RecordedTests
 		} else {
-			dig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, part, rc.candScope.UnownedPaths)
-			entry, ok := cache.Modules[modName]
+			dig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, rc.digestBaseTree, part, rc.digestUnowned, rc.modOwnTest[modName], rc.modOwnCov[modName])
+			entry, ok := selectCacheEntryWithFallbacks(cache, fallbackCaches, rc.releaseMode, false, modName, dig)
 			if !ok || entry.Status != "passed" || entry.Selection != "*" || entry.InputDigest != dig.Digest || dig.SubmoduleDirty {
 				continue
 			}
@@ -608,7 +624,7 @@ func CheckRecordedTests(opts Options) (map[string]map[string]string, error) {
 		modOut := make(map[string]string, len(tests))
 		for _, tName := range tests {
 			key := tName
-			if hasRepoTest {
+			if useRepo {
 				key = repoRecordedTestKey(modName, tName)
 			}
 			if st, found := rec[key]; found {
@@ -741,6 +757,68 @@ func validateOptions(opts Options) error {
 		}
 	}
 	return nil
+}
+
+func buildReleaseManualReport(commitOID string, manualItems []string, candTree gitprobe.TreeView, primary VerifyCache, fallbacks []VerifyCache) *ReleaseManualReport {
+	confirmed, manDig := checkReleaseManualInCaches(primary, fallbacks, commitOID, manualItems, candTree)
+	mr := &ReleaseManualReport{
+		CommitOID:    commitOID,
+		ManualDigest: manDig,
+		Items:        manualItems,
+		Confirmed:    confirmed,
+	}
+	if !confirmed {
+		mr.ConfirmationCommand = "mdf verify --release --confirm-manual"
+	}
+	return mr
+}
+
+func applyRerunFailure(entry *ModuleCacheEntry, plan *moduleRerunPlan, failedStep string, rec *RerunRecord, nowStr string) {
+	if entry.CovOnlyLow && entry.FailedStep == "coverage" && failedStep != "" {
+		entry.FailedStep = failedStep
+	} else if entry.FailedStep == "" {
+		if failedStep != "" {
+			entry.FailedStep = failedStep
+		} else {
+			entry.FailedStep = "test"
+		}
+	}
+	entry.Status = "failed"
+	entry.CovOnlyLow = false
+	entry.FailedTests = append([]FailedTest(nil), plan.Targets...)
+	entry.SuiteError = plan.SuiteError
+	entry.UpdatedAt = nowStr
+	entry.LastRerun = rec
+}
+
+func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, plan *moduleRerunPlan, mr *ModuleReport, nowStr string) {
+	rec := &RerunRecord{
+		Status:    mr.Status,
+		Strategy:  mr.RerunStrategy,
+		Targets:   append([]FailedTest(nil), mr.RerunTargets...),
+		LogPath:   mr.LogPath,
+		UpdatedAt: nowStr,
+	}
+	if mr.Status == "failed" {
+		var entry ModuleCacheEntry
+		if *slot != nil {
+			entry = **slot
+		}
+		applyRerunFailure(&entry, plan, mr.FailedStep, rec, nowStr)
+		*slot = &entry
+		if *other != nil && entry.InputDigest != "" && (*other).InputDigest == entry.InputDigest {
+			oCopy := **other
+			applyRerunFailure(&oCopy, plan, mr.FailedStep, rec, nowStr)
+			*other = &oCopy
+		}
+		return
+	}
+	if mr.Status == "passed" && *slot != nil {
+		// Never promote Status to "passed" or alter InputDigest/CoveragePct/Selection!
+		entry := **slot
+		entry.LastRerun = rec
+		*slot = &entry
+	}
 }
 
 func loadFallbackCaches(commonDir, primarySlug string, fallbackSlugs []string) ([]VerifyCache, error) {
@@ -1605,21 +1683,32 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		DirectModules:      rc.candScope.DirectModules,
 		Warnings:           append([]string(nil), rc.warnings...),
 	}
+	var (
+		cachesLoaded   bool
+		cache          VerifyCache
+		fallbackCaches []VerifyCache
+	)
+	loadCaches := func() error {
+		if cachesLoaded {
+			return nil
+		}
+		var rErr error
+		cache, _, _, rErr = readVerifyCache(opts.Repo.CommonDir, rc.slug)
+		if rErr != nil {
+			return rErr
+		}
+		fallbackCaches, rErr = loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
+		if rErr != nil {
+			return rErr
+		}
+		cachesLoaded = true
+		return nil
+	}
 	if rc.releaseMode && len(rc.manualItems) > 0 {
-		confirmed, manDig, mErr := CheckReleaseManual(opts.Repo.CommonDir, rc.slug, opts.Probe.HeadOID, rc.manualItems, rc.candTree)
-		if mErr != nil {
-			return Report{}, mErr
+		if err := loadCaches(); err != nil {
+			return Report{}, err
 		}
-		mr := &ReleaseManualReport{
-			CommitOID:    opts.Probe.HeadOID,
-			ManualDigest: manDig,
-			Items:        rc.manualItems,
-			Confirmed:    confirmed,
-		}
-		if !confirmed {
-			mr.ConfirmationCommand = "mdf verify --release --confirm-manual"
-		}
-		rep.ReleaseManual = mr
+		rep.ReleaseManual = buildReleaseManualReport(opts.Probe.HeadOID, rc.manualItems, rc.candTree, cache, fallbackCaches)
 	}
 	switch {
 	case narrow:
@@ -1666,12 +1755,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 		uncoveredSet[name] = struct{}{}
 	}
 
-	cache, _, _, err := readVerifyCache(opts.Repo.CommonDir, rc.slug)
-	if err != nil {
-		return Report{}, err
-	}
-	fallbackCaches, err := loadFallbackCaches(opts.Repo.CommonDir, rc.slug, opts.FallbackSlugs)
-	if err != nil {
+	if err := loadCaches(); err != nil {
 		return Report{}, err
 	}
 
@@ -2461,10 +2545,9 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	anyFailed := false
 	needStoreUpdate := false
 	type cacheDecision struct {
-		write      bool
-		clearOk    bool
-		covOnlyLow bool
-		entry      ModuleCacheEntry
+		write   bool
+		clearOk bool
+		entry   ModuleCacheEntry
 	}
 	decideCache := func(oc execOutcome, dig moduleDigest, prev ModuleCacheEntry, hasPrev, denyNarrow bool, postDigFn func() moduleDigest) (cacheDecision, ModuleReport) {
 		rep.DispatchedCommands += oc.dispatched
@@ -2478,8 +2561,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			// can refresh the other tier's measurement without masking a command/report failure.
 			covOnlyLow := mr.Reason == "coverage_below_threshold" && mr.HasCoverage && !denyNarrow && !dig.SubmoduleDirty && oc.snapErr == nil && postProbeErr == nil && postPart != nil && equalDiskSnap(oc.preSnap, oc.postSnap) && postDigFn().Digest == dig.Digest
 			return cacheDecision{
-				write:      true,
-				covOnlyLow: covOnlyLow,
+				write: true,
 				entry: ModuleCacheEntry{
 					Status:          "failed",
 					Selection:       "*",
@@ -2690,23 +2772,11 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 
 	if needStoreUpdate && rc.slug != "" {
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
-			syncOtherEntry := func(d cacheDecision) ModuleCacheEntry {
-				if d.covOnlyLow {
-					cp := d.entry
-					cp.Status = "passed"
-					cp.FailedStep = ""
-					cp.FailedTests = nil
-					cp.SuiteError = false
-					cp.CovOnlyLow = false
-					return cp
-				}
-				return d.entry
-			}
 			// Strictly sync ONLY when the opposite slot holds the exact same InputDigest (never overwrite a different digest).
 			syncOtherRepo := func(other **ModuleCacheEntry, d cacheDecision, dig string) {
 				if d.write {
 					if *other != nil && (*other).InputDigest == dig {
-						cp := syncOtherEntry(d)
+						cp := projectCrossTierEntry(d.entry, true)
 						*other = &cp
 					}
 				} else if d.clearOk && *other != nil && (*other).InputDigest == dig && (*other).Status == "passed" {
@@ -2716,7 +2786,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 			syncOtherMod := func(other map[string]ModuleCacheEntry, name string, d cacheDecision, dig string) {
 				if d.write {
 					if prev, ok := other[name]; ok && prev.InputDigest == dig {
-						other[name] = syncOtherEntry(d)
+						other[name] = projectCrossTierEntry(d.entry, true)
 					}
 				} else if d.clearOk {
 					if prev, ok := other[name]; ok && prev.InputDigest == dig && prev.Status == "passed" {
@@ -3311,60 +3381,28 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
 			for _, name := range targetModules {
 				mr := modReports[name]
-				rec := &RerunRecord{
-					Status:    mr.Status,
-					Strategy:  mr.RerunStrategy,
-					Targets:   mr.RerunTargets,
-					LogPath:   mr.LogPath,
-					UpdatedAt: nowStr,
+				if mr.Status != "failed" && mr.Status != "passed" {
+					continue
 				}
-				if mr.Status == "failed" {
-					entry := c.Modules[name]
-					entry.Status = "failed"
-					if entry.FailedStep == "" {
-						entry.FailedStep = "test"
-					}
-					entry.FailedTests = allPlans[name].Targets
-					entry.SuiteError = allPlans[name].SuiteError
-					entry.UpdatedAt = nowStr
-					entry.LastRerun = rec
-					c.Modules[name] = entry
-				} else if mr.Status == "passed" {
-					// Never promote Status to "passed" or alter InputDigest/CoveragePct/Selection!
-					if entry, ok := c.Modules[name]; ok {
-						entry.LastRerun = rec
-						c.Modules[name] = entry
-					}
+				var slot, other *ModuleCacheEntry
+				if prev, ok := c.Modules[name]; ok {
+					cp := prev
+					slot = &cp
+				}
+				if prev, ok := c.ReleaseModules[name]; ok {
+					cp := prev
+					other = &cp
+				}
+				updateRerunSlot(&slot, &other, allPlans[name], mr, nowStr)
+				if slot != nil {
+					c.Modules[name] = *slot
+				}
+				if other != nil {
+					c.ReleaseModules[name] = *other
 				}
 			}
 			if repoRerunRep != nil && (repoRerunRep.Status == "failed" || repoRerunRep.Status == "passed") {
-				rec := &RerunRecord{
-					Status:    repoRerunRep.Status,
-					Strategy:  repoRerunRep.RerunStrategy,
-					Targets:   repoRerunRep.RerunTargets,
-					LogPath:   repoRerunRep.LogPath,
-					UpdatedAt: nowStr,
-				}
-				if repoRerunRep.Status == "failed" {
-					var entry ModuleCacheEntry
-					if c.Repo != nil {
-						entry = *c.Repo
-					}
-					entry.Status = "failed"
-					if entry.FailedStep == "" {
-						entry.FailedStep = "test"
-					}
-					entry.FailedTests = repoPlan.Targets
-					entry.SuiteError = repoPlan.SuiteError
-					entry.UpdatedAt = nowStr
-					entry.LastRerun = rec
-					c.Repo = &entry
-				} else if c.Repo != nil {
-					// Never promote c.Repo.Status to "passed" or alter InputDigest/CoveragePct/Selection!
-					entry := *c.Repo
-					entry.LastRerun = rec
-					c.Repo = &entry
-				}
+				updateRerunSlot(&c.Repo, &c.ReleaseRepo, repoPlan, repoRerunRep, nowStr)
 			}
 		}); err != nil {
 			return Report{}, err

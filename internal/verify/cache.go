@@ -115,6 +115,28 @@ func CheckReleaseManual(commonDir, slug, commitOID string, manualItems []string,
 	return CheckReleaseManualInSlugs(commonDir, []string{slug}, commitOID, manualItems, candTree)
 }
 
+func isManualConfirmed(cache VerifyCache, commitOID, wantDigest string) bool {
+	return cache.ReleaseManual != nil &&
+		cache.ReleaseManual.CommitOID == commitOID &&
+		cache.ReleaseManual.ManualDigest == wantDigest
+}
+
+func checkReleaseManualInCaches(primary VerifyCache, fallbacks []VerifyCache, commitOID string, manualItems []string, candTree gitprobe.TreeView) (confirmed bool, digest string) {
+	if len(manualItems) == 0 {
+		return true, ""
+	}
+	wantDigest := ComputeManualDigest(commitOID, manualItems, candTree)
+	if isManualConfirmed(primary, commitOID, wantDigest) {
+		return true, wantDigest
+	}
+	for _, fc := range fallbacks {
+		if isManualConfirmed(fc, commitOID, wantDigest) {
+			return true, wantDigest
+		}
+	}
+	return false, wantDigest
+}
+
 // CheckReleaseManualInSlugs checks exact candidate-bound manual confirmation across ordered slugs
 // (used by maintenance-line publish when checking both support-<M.m> and a merged exact-HEAD patch slug).
 func CheckReleaseManualInSlugs(commonDir string, slugs []string, commitOID string, manualItems []string, candTree gitprobe.TreeView) (confirmed bool, digest string, err error) {
@@ -135,9 +157,7 @@ func CheckReleaseManualInSlugs(commonDir string, slugs []string, commitOID strin
 		if rErr != nil {
 			return false, wantDigest, rErr
 		}
-		if cache.ReleaseManual != nil &&
-			cache.ReleaseManual.CommitOID == commitOID &&
-			cache.ReleaseManual.ManualDigest == wantDigest {
+		if isManualConfirmed(cache, commitOID, wantDigest) {
 			return true, wantDigest, nil
 		}
 	}
