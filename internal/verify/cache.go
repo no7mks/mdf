@@ -69,6 +69,8 @@ type ModuleCacheEntry struct {
 }
 
 // VerifyCache is the JSON payload stored under the "verify" section of <slug>.json.
+// RerunFailures stores at most 1 unresolved failure record per historical target key
+// (deleted module keys are not swept automatically).
 type VerifyCache struct {
 	Version        int                         `json:"version"`
 	Repo           *ModuleCacheEntry           `json:"repo,omitempty"`

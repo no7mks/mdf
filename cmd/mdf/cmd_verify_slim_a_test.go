@@ -382,6 +382,20 @@ exit 0
 				if string(supAfter) != string(supBefore) {
 					t.Fatalf("support/1.1 cache file must not be modified by patch rerun failure")
 				}
+				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" || !strings.Contains(o, `"dispatched_commands": 1`) {
+					t.Fatalf("expected full B pass: %d %s %s", c, o, e)
+				}
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				setState("95", "1")
+				snap, snapPatch = testutil.SnapshotDir(t, baseDir), testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr = runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
 				rc, rvOut, rvErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
 				assertVerifyErrJSON(t, rc, rvOut, rvErr, "junit_report_failed", 1)
 
@@ -426,7 +440,7 @@ exit 0
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty C\n")
 				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
 				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
-				// Bare rerun while still on dirty C must consume C's LastRerun failure too!
+				// Bare rerun while still on dirty C still dispatches and fails (daily slot holds failed).
 				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
 				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
@@ -537,6 +551,106 @@ exit 0
 					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
 				}
 			})
+		})
+	}
+}
+
+func TestCLISlimAIndependentReleaseCmdVeto(t *testing.T) {
+	tmp := t.TempDir()
+	runnerPath := filepath.Join(tmp, "runner.sh")
+	stateFile := filepath.Join(tmp, "fail.txt")
+	runnerScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+mode="$1"
+fail=$(cat %q)
+f=''
+if [ "$fail" = "1" ]; then f='<failure message="failed"/>'; fi
+printf '<testsuite name="pkg/a" tests="1" failures="%%s"><testcase classname="pkg/a" name="TestReq">%%s</testcase></testsuite>' "$fail" "$f" > "$MDF_JUNIT_XML"
+printf '{"mode":"%%s"}\n' "$mode" > /dev/null
+exit 0
+`, stateFile)
+	if err := os.WriteFile(runnerPath, []byte(runnerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setFail := func(v string) {
+		if err := os.WriteFile(stateFile, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, isRepo := range []bool{false, true} {
+		scopeName := "module"
+		dailyCfg := fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  release:\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n    test_cmd: \"sh %s daily\"\n    release:\n      test_cmd: \"sh %s release\"\n", runnerPath, runnerPath)
+		tempRelCfg := fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  release:\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n    test_cmd: \"sh %s release\"\n    release:\n      test_cmd: \"sh %s release\"\n", runnerPath, runnerPath)
+		if isRepo {
+			scopeName = "repo"
+			dailyCfg = fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  test_cmd: \"sh %s daily\"\n  release:\n    test_cmd: \"sh %s release\"\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n", runnerPath, runnerPath)
+			tempRelCfg = fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  test_cmd: \"sh %s release\"\n  release:\n    test_cmd: \"sh %s release\"\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n", runnerPath, runnerPath)
+		}
+		t.Run(scopeName, func(t *testing.T) {
+			baseDir, repoDir, bare := initDeliveryRepoWithBare(t, dailyCfg)
+			runGitDel(t, repoDir, "remote", "add", "origin", bare)
+			writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
+			writeFileDel(t, repoDir, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nCheck.\n")
+			writeFileDel(t, repoDir, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-30\n\n### Added\n\n- init\n")
+			runGitDel(t, repoDir, "add", ".")
+			runGitDel(t, repoDir, "commit", "-m", "chore: base")
+			runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+			runGitDel(t, repoDir, "checkout", "-b", "support/1.1")
+			runGitDel(t, repoDir, "push", "-u", "origin", "support/1.1")
+			setFail("0")
+			if c, o, e := runInProcCLI(defaultRegistry, repoDir, "verify", "--release", "--confirm-manual", "--require-test", "a:TestReq"); c != 0 || e != "" {
+				t.Fatalf("support verify failed: %d %s %s", c, o, e)
+			}
+			sc, sOut, sErr := runInProcCLI(defaultRegistry, repoDir, "start", "fix/p1", "--support", "1.1")
+			if sc != 0 || sErr != "" {
+				t.Fatalf("start fix/p1 failed: %d %s %s", sc, sOut, sErr)
+			}
+			var sEnv struct {
+				Data struct {
+					WorktreePath string `json:"worktree_path"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(sOut), &sEnv); err != nil || sEnv.Data.WorktreePath == "" {
+				t.Fatalf("missing patch worktree_path: err=%v out=%s", err, sOut)
+			}
+			patchDir := sEnv.Data.WorktreePath
+
+			// 1. Daily full failure must not block unrelated release.test_cmd.
+			setFail("1")
+			code, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+			assertVerifyErrJSON(t, code, o, e, "junit_report_failed", 1)
+			if c, po, pe := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || pe != "" {
+				t.Fatalf("daily failure must not block distinct release cmd: %d %s %s", c, po, pe)
+			}
+
+			// 2. Temporarily match declared release.test_cmd, bare rerun fails (records release HEAD digest).
+			writeFileDel(t, patchDir, ".mdf/config.yaml", tempRelCfg)
+			code, o, e = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+			assertVerifyErrJSON(t, code, o, e, "junit_report_failed", 1)
+			writeFileDel(t, patchDir, ".mdf/config.yaml", dailyCfg)
+			pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+			testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+
+			// 3. Subsequent daily bare rerun failure must NOT evict the release HEAD failure.
+			code, o, e = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+			assertVerifyErrJSON(t, code, o, e, "junit_report_failed", 1)
+			snap, snapPatch := testutil.SnapshotDir(t, baseDir), testutil.SnapshotDir(t, patchDir)
+			pCode, pOut, pErr = runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+			testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+			testutil.AssertRepoUnchanged(t, baseDir, snap)
+			testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+			rc, ro, re := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
+			assertVerifyErrJSON(t, rc, ro, re, "junit_report_failed", 1)
+
+			// 4. Full release recovery clears the veto and restores publish --dry-run.
+			setFail("0")
+			if c, fo, fe := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq"); c != 0 || fe != "" {
+				t.Fatalf("release recovery failed: %d %s %s", c, fo, fe)
+			}
+			if c, po, pe := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || pe != "" {
+				t.Fatalf("recovered publish failed: %d %s %s", c, po, pe)
+			}
 		})
 	}
 }

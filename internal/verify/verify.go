@@ -798,6 +798,114 @@ func applyRerunFailure(entry *ModuleCacheEntry, plan *moduleRerunPlan, failedSte
 	entry.LastRerun = rec
 }
 
+type headDigestMatcher struct {
+	probe       gitprobe.ProbeResult
+	worktreeCfg config.RepoConfig
+	headUnowned []string
+
+	ready          bool
+	ok             bool
+	baseCfg        config.RepoConfig
+	baseValid      bool
+	relCfg         config.RepoConfig
+	relOwnT        map[string]bool
+	relOwnC        map[string]bool
+	relExtraInputs []string
+	relPart        *treePartition
+	dailyCfg       config.RepoConfig
+	dailyOwnT      map[string]bool
+	dailyOwnC      map[string]bool
+	dailyPart      *treePartition
+}
+
+func newHeadDigestMatcher(probe gitprobe.ProbeResult, worktreeCfg config.RepoConfig, headUnowned []string) *headDigestMatcher {
+	return &headDigestMatcher{
+		probe:       probe,
+		worktreeCfg: worktreeCfg,
+		headUnowned: headUnowned,
+	}
+}
+
+func (m *headDigestMatcher) init() bool {
+	if m.ready {
+		return m.ok
+	}
+	m.ready = true
+	if m.probe.Unborn || len(m.probe.HeadOID) != 40 {
+		return false
+	}
+	raw, err := resolveHeadConfigStrict(m.probe, m.worktreeCfg)
+	if err != nil {
+		return false
+	}
+	m.baseCfg, m.baseValid = resolveBaseConfigForDigest(m.probe, m.worktreeCfg, raw)
+	m.relCfg, m.relOwnT, m.relOwnC = resolveSuiteConfig(raw, true)
+	if raw.Verification.Release != nil {
+		m.relExtraInputs = sortedUniqueStrings(raw.Verification.Release.ExtraInputs)
+	}
+	m.relPart = partitionTree(m.probe.H, m.relCfg, m.baseCfg, m.baseValid)
+	m.dailyCfg, m.dailyOwnT, m.dailyOwnC = resolveSuiteConfig(raw, false)
+	m.dailyPart = partitionTree(m.probe.H, m.dailyCfg, m.baseCfg, m.baseValid)
+	m.ok = true
+	return true
+}
+
+// rank returns how strongly dig matches the committed HEAD candidate:
+// 2 = actual release HEAD suite digest (used by publish / verify --release),
+// 1 = daily HEAD suite digest, 0 = dirty worktree / stale commit.
+func (m *headDigestMatcher) rank(isRepo bool, modName, dig string) int {
+	if dig == "" || !m.init() {
+		return 0
+	}
+	if isRepo {
+		if computeRepoVerifyDigestWithExtras(m.relCfg, m.probe.H, m.relPart, nil, m.probe.H, m.relExtraInputs).Digest == dig {
+			return 2
+		}
+		if computeRepoVerifyDigestWithExtras(m.dailyCfg, m.probe.B, m.dailyPart, m.headUnowned, m.probe.H, nil).Digest == dig {
+			return 1
+		}
+		return 0
+	}
+	if _, ok := m.relCfg.Modules[modName]; ok {
+		if computeModuleDigest(modName, m.relCfg, m.baseCfg, m.baseValid, m.probe.H, m.relPart, nil, m.relOwnT[modName], m.relOwnC[modName]).Digest == dig {
+			return 2
+		}
+	}
+	if _, ok := m.dailyCfg.Modules[modName]; ok {
+		if computeModuleDigest(modName, m.dailyCfg, m.baseCfg, m.baseValid, m.probe.B, m.dailyPart, m.headUnowned, m.dailyOwnT[modName], m.dailyOwnC[modName]).Digest == dig {
+			return 1
+		}
+	}
+	return 0
+}
+
+func (m *headDigestMatcher) preservePrev(isRepo bool, modName, prevDig, curDig string) bool {
+	if prevDig == "" || prevDig == curDig {
+		return false
+	}
+	return m.rank(isRepo, modName, prevDig) > m.rank(isRepo, modName, curDig)
+}
+
+func recordCandidateFailure(c *VerifyCache, key string, rec RerunRecord, preservePrev func(prevDigest string) bool) {
+	if rec.InputDigest == "" {
+		return
+	}
+	if c.RerunFailures == nil {
+		c.RerunFailures = make(map[string]RerunRecord)
+	}
+	prev, hasPrev := c.RerunFailures[key]
+	if hasPrev && prev.InputDigest == rec.InputDigest {
+		if isEntryNewer(ModuleCacheEntry{UpdatedAt: prev.UpdatedAt}, ModuleCacheEntry{UpdatedAt: rec.UpdatedAt}) {
+			return
+		}
+		c.RerunFailures[key] = rec
+		return
+	}
+	if !hasPrev || prev.InputDigest == "" || preservePrev == nil || !preservePrev(prev.InputDigest) {
+		c.RerunFailures[key] = rec
+	}
+}
+
 func updateRerunSlot(c *VerifyCache, key string, slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig string, plan *moduleRerunPlan, mr *ModuleReport, nowStr string, preservePrev func(prevDigest string) bool) {
 	rec := &RerunRecord{
 		Status:      mr.Status,
@@ -810,17 +918,9 @@ func updateRerunSlot(c *VerifyCache, key string, slot **ModuleCacheEntry, other 
 	if mr.Status == "failed" {
 		// Record the latest explicit failure independently of slot occupancy so selectCacheEntry
 		// vetoes older passing entries for curDig. On digest conflict, preserve an existing entry
-		// that still belongs to the committed HEAD candidate so dirty worktree failures on B/C
-		// cannot evict HEAD's un-superseded veto (still bounded to 1 entry per target).
-		if curDig != "" {
-			if c.RerunFailures == nil {
-				c.RerunFailures = make(map[string]RerunRecord)
-			}
-			prev, hasPrev := c.RerunFailures[key]
-			if !hasPrev || prev.InputDigest == "" || prev.InputDigest == curDig || preservePrev == nil || !preservePrev(prev.InputDigest) {
-				c.RerunFailures[key] = *rec
-			}
-		}
+		// with higher candidate rank (release HEAD > daily HEAD > dirty worktree), still bounded
+		// to at most 1 entry per target key.
+		recordCandidateFailure(c, key, *rec, preservePrev)
 		if *slot != nil {
 			entry := **slot
 			if curDig != "" && entry.InputDigest == curDig {
@@ -2784,6 +2884,7 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 	}
 
 	if needStoreUpdate && rc.slug != "" {
+		matcher := newHeadDigestMatcher(opts.Probe, opts.EffectiveConfig.Repo, rc.proj.Head.Verify.UnownedPaths)
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
 			clearSupersededRerunFailure := func(key, dig string) {
 				if dig == "" || len(c.RerunFailures) == 0 {
@@ -2793,66 +2894,89 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 					delete(c.RerunFailures, key)
 				}
 			}
-			// Strictly sync ONLY when the opposite slot holds the exact same InputDigest (never overwrite a different digest).
-			syncOtherRepo := func(other **ModuleCacheEntry, d cacheDecision, dig string) {
-				if d.write {
-					clearSupersededRerunFailure(repoCacheKey, dig)
-					if *other != nil && (*other).InputDigest == dig {
-						cp := projectCrossTierEntry(d.entry, true)
-						*other = &cp
-					}
-				} else if d.clearOk && *other != nil && (*other).InputDigest == dig && (*other).Status == "passed" {
-					*other = nil
+			preserveEvictedFailure := func(isRepo bool, modName, key string, prev ModuleCacheEntry, curDig string) {
+				if prev.Status != "failed" || prev.CovOnlyLow || prev.InputDigest == "" || prev.InputDigest == curDig {
+					return
 				}
+				if matcher.rank(isRepo, modName, prev.InputDigest) == 0 {
+					return
+				}
+				recordCandidateFailure(c, key, RerunRecord{
+					Status:      "failed",
+					InputDigest: prev.InputDigest,
+					Targets:     append([]FailedTest(nil), prev.FailedTests...),
+					UpdatedAt:   prev.UpdatedAt,
+				}, func(existingDig string) bool {
+					return matcher.preservePrev(isRepo, modName, existingDig, prev.InputDigest)
+				})
 			}
-			syncOtherMod := func(other map[string]ModuleCacheEntry, name string, d cacheDecision, dig string) {
+			applyDecision := func(isRepo bool, modName, key string, primary, other **ModuleCacheEntry, d cacheDecision, dig string) {
 				if d.write {
-					clearSupersededRerunFailure(name, dig)
-					if prev, ok := other[name]; ok && prev.InputDigest == dig {
-						other[name] = projectCrossTierEntry(d.entry, true)
+					if *primary != nil {
+						preserveEvictedFailure(isRepo, modName, key, **primary, dig)
+					}
+					if d.entry.Status == "passed" || d.entry.CovOnlyLow {
+						clearSupersededRerunFailure(key, dig)
+					} else if d.entry.Status == "failed" && dig != "" {
+						// Refresh only an existing same-digest RerunFailures entry so the full failure
+						// stays in the primary slot unless evicted by a different digest (zero churn on normal runs).
+						if rf, ok := c.RerunFailures[key]; ok && rf.InputDigest == dig {
+							recordCandidateFailure(c, key, RerunRecord{
+								Status:      "failed",
+								InputDigest: dig,
+								Targets:     append([]FailedTest(nil), d.entry.FailedTests...),
+								UpdatedAt:   d.entry.UpdatedAt,
+							}, nil)
+						}
+					}
+					cp := d.entry
+					*primary = &cp
+					// Strictly sync ONLY when the opposite slot holds the exact same InputDigest.
+					if *other != nil && (*other).InputDigest == dig {
+						oCopy := projectCrossTierEntry(d.entry, true)
+						*other = &oCopy
 					}
 				} else if d.clearOk {
-					if prev, ok := other[name]; ok && prev.InputDigest == dig && prev.Status == "passed" {
-						delete(other, name)
+					if *primary != nil && (*primary).Status == "passed" {
+						*primary = nil
 					}
+					if *other != nil && (*other).InputDigest == dig && (*other).Status == "passed" {
+						*other = nil
+					}
+				}
+			}
+			applyModDecision := func(primary, other map[string]ModuleCacheEntry, name string, d cacheDecision, dig string) {
+				var pPtr, oPtr *ModuleCacheEntry
+				if prev, ok := primary[name]; ok {
+					cp := prev
+					pPtr = &cp
+				}
+				if prev, ok := other[name]; ok {
+					cp := prev
+					oPtr = &cp
+				}
+				applyDecision(false, name, name, &pPtr, &oPtr, d, dig)
+				if pPtr == nil {
+					delete(primary, name)
+				} else if d.write {
+					primary[name] = *pPtr
+				}
+				if oPtr == nil {
+					delete(other, name)
+				} else if d.write && oPtr.InputDigest == dig {
+					other[name] = *oPtr
 				}
 			}
 			if rc.releaseMode {
-				if repoDecision.write {
-					cp := repoDecision.entry
-					c.ReleaseRepo = &cp
-				} else if repoDecision.clearOk && c.ReleaseRepo != nil && c.ReleaseRepo.Status == "passed" {
-					c.ReleaseRepo = nil
-				}
-				syncOtherRepo(&c.Repo, repoDecision, repoDig.Digest)
+				applyDecision(true, "", repoCacheKey, &c.ReleaseRepo, &c.Repo, repoDecision, repoDig.Digest)
 				for name, d := range decisions {
-					if d.write {
-						c.ReleaseModules[name] = d.entry
-					} else if d.clearOk {
-						if prev, ok := c.ReleaseModules[name]; ok && prev.Status == "passed" {
-							delete(c.ReleaseModules, name)
-						}
-					}
-					syncOtherMod(c.Modules, name, d, digests[name].Digest)
+					applyModDecision(c.ReleaseModules, c.Modules, name, d, digests[name].Digest)
 				}
 				return
 			}
-			if repoDecision.write {
-				cp := repoDecision.entry
-				c.Repo = &cp
-			} else if repoDecision.clearOk && c.Repo != nil && c.Repo.Status == "passed" {
-				c.Repo = nil
-			}
-			syncOtherRepo(&c.ReleaseRepo, repoDecision, repoDig.Digest)
+			applyDecision(true, "", repoCacheKey, &c.Repo, &c.ReleaseRepo, repoDecision, repoDig.Digest)
 			for name, d := range decisions {
-				if d.write {
-					c.Modules[name] = d.entry
-				} else if d.clearOk {
-					if prev, ok := c.Modules[name]; ok && prev.Status == "passed" {
-						delete(c.Modules, name)
-					}
-				}
-				syncOtherMod(c.ReleaseModules, name, d, digests[name].Digest)
+				applyModDecision(c.Modules, c.ReleaseModules, name, d, digests[name].Digest)
 			}
 		}); err != nil {
 			return Report{}, err
@@ -3039,10 +3163,11 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				cp := e
 				relPtr = &cp
 			}
-			if relPtr == nil && (dailyPtr == nil || dailyPtr.LastRerun == nil) {
-				if _, ok := cache.RerunFailures[modName]; !ok {
-					continue
-				}
+			hasRelFail := relPtr != nil && relPtr.Status == "failed" && !relPtr.CovOnlyLow
+			hasLastFail := dailyPtr != nil && dailyPtr.LastRerun != nil && dailyPtr.LastRerun.Status == "failed"
+			_, hasRF := cache.RerunFailures[modName]
+			if !hasRelFail && !hasLastFail && !hasRF {
+				continue
 			}
 			curDig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, rc.digestBaseTree, ensurePart(), rc.digestUnowned, rc.modOwnTest[modName], rc.modOwnCov[modName]).Digest
 			if p := fallbackRerunPlan(modName, modName, dailyPtr, relPtr, curDig); p != nil {
@@ -3057,8 +3182,10 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			}
 			repoAdded = true
 		} else if hasRepoTest {
+			hasRelFail := cache.ReleaseRepo != nil && cache.ReleaseRepo.Status == "failed" && !cache.ReleaseRepo.CovOnlyLow
+			hasLastFail := cache.Repo != nil && cache.Repo.LastRerun != nil && cache.Repo.LastRerun.Status == "failed"
 			_, hasRF := cache.RerunFailures[repoCacheKey]
-			if cache.ReleaseRepo != nil || (cache.Repo != nil && cache.Repo.LastRerun != nil) || hasRF {
+			if hasRelFail || hasLastFail || hasRF {
 				curDig := computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, ensurePart(), rc.digestUnowned, rc.candTree, rc.repoExtraInputs).Digest
 				if p := fallbackRerunPlan("repo_verification", repoCacheKey, cache.Repo, cache.ReleaseRepo, curDig); p != nil {
 					repoPlan = p
@@ -3490,49 +3617,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		if repoRerunRep != nil && repoRerunRep.Status == "failed" {
 			repoCurDig = computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, part, rc.digestUnowned, rc.candTree, rc.repoExtraInputs).Digest
 		}
-		var (
-			headReady bool
-			headOK    bool
-			headCfg   config.RepoConfig
-			headOwnT  map[string]bool
-			headOwnC  map[string]bool
-			headPart  *treePartition
-		)
-		ensureHead := func() bool {
-			if headReady {
-				return headOK
-			}
-			headReady = true
-			if opts.Probe.Unborn || len(opts.Probe.HeadOID) != 40 {
-				return false
-			}
-			raw, hErr := resolveHeadConfigStrict(opts.Probe, opts.EffectiveConfig.Repo)
-			if hErr != nil {
-				return false
-			}
-			headCfg, headOwnT, headOwnC = resolveSuiteConfig(raw, false)
-			headPart = partitionTree(opts.Probe.H, headCfg, rc.baseCfg, rc.baseValid)
-			headOK = true
-			return true
-		}
-		matchesHead := func(isRepo bool, modName, dig string) bool {
-			if dig == "" || !ensureHead() {
-				return false
-			}
-			if isRepo {
-				if computeRepoVerifyDigestWithExtras(headCfg, opts.Probe.B, headPart, rc.proj.Head.Verify.UnownedPaths, opts.Probe.H, nil).Digest == dig {
-					return true
-				}
-				return computeRepoVerifyDigestWithExtras(headCfg, opts.Probe.H, headPart, nil, opts.Probe.H, nil).Digest == dig
-			}
-			if _, ok := headCfg.Modules[modName]; !ok {
-				return false
-			}
-			if computeModuleDigest(modName, headCfg, rc.baseCfg, rc.baseValid, opts.Probe.B, headPart, rc.proj.Head.Verify.UnownedPaths, headOwnT[modName], headOwnC[modName]).Digest == dig {
-				return true
-			}
-			return computeModuleDigest(modName, headCfg, rc.baseCfg, rc.baseValid, opts.Probe.H, headPart, nil, headOwnT[modName], headOwnC[modName]).Digest == dig
-		}
+		matcher := newHeadDigestMatcher(opts.Probe, opts.EffectiveConfig.Repo, rc.proj.Head.Verify.UnownedPaths)
 		if err := updateVerifyCache(opts.Repo.CommonDir, rc.slug, func(c *VerifyCache) {
 			for _, name := range targetModules {
 				mr := modReports[name]
@@ -3549,8 +3634,9 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 					other = &cp
 				}
 				modName := name
-				updateRerunSlot(c, name, &slot, &other, modDigests[name], allPlans[name], mr, nowStr, func(prevDig string) bool {
-					return matchesHead(false, modName, prevDig)
+				curDig := modDigests[name]
+				updateRerunSlot(c, name, &slot, &other, curDig, allPlans[name], mr, nowStr, func(prevDig string) bool {
+					return matcher.preservePrev(false, modName, prevDig, curDig)
 				})
 				if slot != nil {
 					c.Modules[name] = *slot
@@ -3561,7 +3647,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			}
 			if repoRerunRep != nil && (repoRerunRep.Status == "failed" || repoRerunRep.Status == "passed") {
 				updateRerunSlot(c, repoCacheKey, &c.Repo, &c.ReleaseRepo, repoCurDig, repoPlan, repoRerunRep, nowStr, func(prevDig string) bool {
-					return matchesHead(true, "", prevDig)
+					return matcher.preservePrev(true, "", prevDig, repoCurDig)
 				})
 			}
 		}); err != nil {
