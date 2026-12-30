@@ -25,9 +25,10 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT"
 - 进入前提交本次改动，保持 clean；先完成必要 squash。
 - 远端同名分支存在时 fetch 后合入，线性历史允许 fast-forward，分歧使用 merge。
 - 无 origin 或远端同名分支时，以当前已验收内容继续。
-- 首轮 base 为同步前的本地 HEAD；未完成的同一轮一直保留 base。
+- 首轮 base 为同步前的本地 HEAD；已冻结或已同步的未完成轮一直保留 base。
 - 上轮完成后再同步，以 completed_head 为新 base。冲突、修复和本轮新增提交都纳入增量。
 - 同步前先校验基线与增量计划；计划无法建立时保留原完成记录。开始同步后若中断，保留 pending，续办后重新验收。
+- 首次冻结失败且尚未同步时，不保留仅含 base 与 remote 的 pending；重试从当前 HEAD 重新开始。已有此类记录由 catch-up 自动丢弃。
 - linked worktree 共享 Git common dir 中的本地记录；新 clone 不继承验收记录，不得从 Git 拓扑推导检查通过。
 - 按[增量验收](incremental-integration.md#增量验收)执行三路检查、报告对账与材料交接。
 - 同步前预检失败时保留原完成记录。同步后以实际 head 为审阅右端，未完成轮保持原 base。
