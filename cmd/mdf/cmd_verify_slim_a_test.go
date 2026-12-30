@@ -167,8 +167,8 @@ func TestCLISlimARerunReleaseOnlyInvalidatesMerge(t *testing.T) {
 	failFile := filepath.Join(stateDir, "fail.txt")
 	runnerScript := fmt.Sprintf(`#!/bin/sh
 set -eu
-cov=$(cat %q)
-fail=$(cat %q)
+IFS= read -r cov < %q
+IFS= read -r fail < %q
 printf '{"metrics":{"lines":{"covered":%%s,"total":100}}}' "$cov" > "$MDF_COVERAGE_OUT"
 f=''
 if [ "$fail" = "1" ]; then f='<failure message="rerun failed"/>'; fi
@@ -183,10 +183,10 @@ exit 0
 		t.Fatal(err)
 	}
 	setState := func(cov string, fail string) {
-		if err := os.WriteFile(covFile, []byte(cov), 0o600); err != nil {
+		if err := os.WriteFile(covFile, []byte(cov+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(failFile, []byte(fail), 0o600); err != nil {
+		if err := os.WriteFile(failFile, []byte(fail+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -297,8 +297,8 @@ func TestCLISlimAFallbackRerunInvalidatesPublish(t *testing.T) {
 	failFile := filepath.Join(stateDir, "fail.txt")
 	runnerScript := fmt.Sprintf(`#!/bin/sh
 set -eu
-cov=$(cat %q)
-fail=$(cat %q)
+IFS= read -r cov < %q
+IFS= read -r fail < %q
 printf '{"metrics":{"lines":{"covered":%%s,"total":100}}}' "$cov" > "$MDF_COVERAGE_OUT"
 f=''
 if [ "$fail" = "1" ]; then f='<failure message="rerun failed"/>'; fi
@@ -313,10 +313,10 @@ exit 0
 		t.Fatal(err)
 	}
 	setState := func(cov, fail string) {
-		if err := os.WriteFile(covFile, []byte(cov), 0o600); err != nil {
+		if err := os.WriteFile(covFile, []byte(cov+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(failFile, []byte(fail), 0o600); err != nil {
+		if err := os.WriteFile(failFile, []byte(fail+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -329,44 +329,79 @@ exit 0
 			cfgYAML = fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  test_cmd: \"sh %s $MDF_COVERAGE_OUT\"\n  coverage_targets:\n    lines: 90\n  release:\n    coverage_targets:\n      lines: 80\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n", runnerPath)
 		}
 		t.Run(scopeName, func(t *testing.T) {
-			setupSupportPatch := func(t *testing.T) (baseDir, repoDir, patchDir, supCachePath string) {
+			// Build support/1.1 + patch worktree once per scope and reset back to exact post-setup state before subsequent subtests.
+			baseDir, repoDir, bare := initDeliveryRepoWithBare(t, cfgYAML)
+			runGitDel(t, repoDir, "remote", "add", "origin", bare)
+			writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
+			writeFileDel(t, repoDir, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nCheck.\n")
+			writeFileDel(t, repoDir, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-30\n\n### Added\n\n- init\n")
+			runGitDel(t, repoDir, "add", ".")
+			runGitDel(t, repoDir, "commit", "-m", "chore: base")
+			runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+			runGitDel(t, repoDir, "checkout", "-b", "support/1.1")
+			runGitDel(t, repoDir, "push", "-u", "origin", "support/1.1")
+			setState("95", "0")
+			if code, out, errS := runInProcCLI(defaultRegistry, repoDir, "verify", "--release", "--confirm-manual", "--require-test", "a:TestReq"); code != 0 || errS != "" {
+				t.Fatalf("support verify --release --confirm-manual failed: code=%d out=%s err=%s", code, out, errS)
+			}
+			sc, sOut, sErr := runInProcCLI(defaultRegistry, repoDir, "start", "fix/p1", "--support", "1.1")
+			if sc != 0 || sErr != "" {
+				t.Fatalf("start fix/p1 failed: code=%d out=%s err=%s", sc, sOut, sErr)
+			}
+			var sEnv struct {
+				Data struct {
+					WorktreePath string `json:"worktree_path"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(sOut), &sEnv); err != nil || sEnv.Data.WorktreePath == "" {
+				t.Fatalf("missing patch worktree_path: err=%v out=%s", err, sOut)
+			}
+			patchDir := sEnv.Data.WorktreePath
+			sourceBefore, err := os.ReadFile(filepath.Join(patchDir, "pkg", "a", "a.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			supCachePath := filepath.Join(repoDir, ".git", "mdf", "deliveries", "support-1.1.json")
+			patchCachePath := filepath.Join(repoDir, ".git", "mdf", "deliveries", "fix-p1.json")
+			supBefore, err := os.ReadFile(supCachePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			patchCacheBefore, patchCacheErr := os.ReadFile(patchCachePath)
+			patchCacheMode := os.FileMode(0o600)
+			if patchCacheErr == nil {
+				fi, statErr := os.Stat(patchCachePath)
+				if statErr != nil {
+					t.Fatal(statErr)
+				}
+				patchCacheMode = fi.Mode().Perm()
+			} else if !os.IsNotExist(patchCacheErr) {
+				t.Fatal(patchCacheErr)
+			}
+			initBase := testutil.SnapshotDir(t, baseDir)
+			initPatch := testutil.SnapshotDir(t, patchDir)
+			dirty := false
+			resetFixture := func(t *testing.T) {
 				t.Helper()
-				baseDir, repoDir, bare := initDeliveryRepoWithBare(t, cfgYAML)
-				runGitDel(t, repoDir, "remote", "add", "origin", bare)
-				writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
-				writeFileDel(t, repoDir, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nCheck.\n")
-				writeFileDel(t, repoDir, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-30\n\n### Added\n\n- init\n")
-				runGitDel(t, repoDir, "add", ".")
-				runGitDel(t, repoDir, "commit", "-m", "chore: base")
-				runGitDel(t, repoDir, "push", "-u", "origin", "v4")
-				runGitDel(t, repoDir, "checkout", "-b", "support/1.1")
-				runGitDel(t, repoDir, "push", "-u", "origin", "support/1.1")
+				if !dirty {
+					dirty = true
+					return
+				}
+				writeFileDel(t, patchDir, "pkg/a/a.go", string(sourceBefore))
+				if patchCacheErr == nil {
+					if err := os.WriteFile(patchCachePath, patchCacheBefore, patchCacheMode); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := os.Remove(patchCachePath); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
 				setState("95", "0")
-				if code, out, errS := runInProcCLI(defaultRegistry, repoDir, "verify", "--release", "--confirm-manual", "--require-test", "a:TestReq"); code != 0 || errS != "" {
-					t.Fatalf("support verify --release --confirm-manual failed: code=%d out=%s err=%s", code, out, errS)
-				}
-				sc, sOut, sErr := runInProcCLI(defaultRegistry, repoDir, "start", "fix/p1", "--support", "1.1")
-				if sc != 0 || sErr != "" {
-					t.Fatalf("start fix/p1 failed: code=%d out=%s err=%s", sc, sOut, sErr)
-				}
-				var sEnv struct {
-					Data struct {
-						WorktreePath string `json:"worktree_path"`
-					} `json:"data"`
-				}
-				if err := json.Unmarshal([]byte(sOut), &sEnv); err != nil || sEnv.Data.WorktreePath == "" {
-					t.Fatalf("missing patch worktree_path: err=%v out=%s", err, sOut)
-				}
-				supCachePath = filepath.Join(repoDir, ".git", "mdf", "deliveries", "support-1.1.json")
-				return baseDir, repoDir, sEnv.Data.WorktreePath, supCachePath
+				testutil.AssertRepoUnchanged(t, baseDir, initBase)
+				testutil.AssertRepoUnchanged(t, patchDir, initPatch)
 			}
 
 			t.Run("external", func(t *testing.T) {
-				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
-				supBefore, err := os.ReadFile(supCachePath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				resetFixture(t)
 				setState("95", "1")
 				code, rOut, rErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed", "--junit", prevXML)
 				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
@@ -415,11 +450,7 @@ exit 0
 			})
 
 			t.Run("bare_cross", func(t *testing.T) {
-				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
-				supBefore, err := os.ReadFile(supCachePath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				resetFixture(t)
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
 				setState("95", "1")
 				code, dOut, dErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
@@ -467,11 +498,7 @@ exit 0
 			})
 
 			t.Run("bare_cross_both_occupied", func(t *testing.T) {
-				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
-				supBefore, err := os.ReadFile(supCachePath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				resetFixture(t)
 				// Occupy BOTH daily and release slots with dirty B failure.
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
 				setState("95", "1")
@@ -523,11 +550,7 @@ exit 0
 			})
 
 			t.Run("bare_cross_distinct_occupied", func(t *testing.T) {
-				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
-				supBefore, err := os.ReadFile(supCachePath)
-				if err != nil {
-					t.Fatal(err)
-				}
+				resetFixture(t)
 				// Release slot holds B, daily slot holds C (two distinct non-M inputs).
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
 				setState("95", "1")
@@ -568,7 +591,7 @@ func TestCLISlimAIndependentReleaseCmdVeto(t *testing.T) {
 	runnerScript := fmt.Sprintf(`#!/bin/sh
 set -eu
 mode="$1"
-fail=$(cat %q)
+IFS= read -r fail < %q
 f=''
 if [ "$fail" = "1" ]; then f='<failure message="failed"/>'; fi
 printf '<testsuite name="pkg/a" tests="1" failures="%%s"><testcase classname="pkg/a" name="TestReq">%%s</testcase></testsuite>' "$fail" "$f" > "$MDF_JUNIT_XML"
@@ -579,7 +602,7 @@ exit 0
 		t.Fatal(err)
 	}
 	setFail := func(v string) {
-		if err := os.WriteFile(stateFile, []byte(v), 0o600); err != nil {
+		if err := os.WriteFile(stateFile, []byte(v+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
