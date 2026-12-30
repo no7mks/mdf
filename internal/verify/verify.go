@@ -63,11 +63,11 @@ type Options struct {
 
 // ReleaseManualReport exposes candidate-bound manual release item status on verify reports.
 type ReleaseManualReport struct {
-	CommitOID       string   `json:"commit_oid,omitempty"`
-	ManualDigest    string   `json:"manual_digest,omitempty"`
-	Items           []string `json:"items,omitempty"`
-	Confirmed       bool     `json:"confirmed"`
-	ConfirmedAt     string   `json:"confirmed_at,omitempty"`
+	CommitOID           string   `json:"commit_oid,omitempty"`
+	ManualDigest        string   `json:"manual_digest,omitempty"`
+	Items               []string `json:"items,omitempty"`
+	Confirmed           bool     `json:"confirmed"`
+	ConfirmedAt         string   `json:"confirmed_at,omitempty"`
 	ConfirmationCommand string   `json:"confirmation_command,omitempty"`
 }
 
@@ -807,6 +807,7 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig s
 		UpdatedAt: nowStr,
 	}
 	if mr.Status == "failed" {
+		slotDifferent := false
 		if *slot != nil {
 			entry := **slot
 			if curDig != "" && entry.InputDigest == curDig {
@@ -816,6 +817,7 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig s
 				// Different input (or empty slot digest): keep historical verdict, UpdatedAt,
 				// FailedStep, CovOnlyLow, and LogPath intact; record diagnostic LastRerun only.
 				entry.LastRerun = rec
+				slotDifferent = true
 			}
 			*slot = &entry
 		} else {
@@ -828,6 +830,14 @@ func updateRerunSlot(slot **ModuleCacheEntry, other **ModuleCacheEntry, curDig s
 			oCopy := **other
 			applyRerunFailure(&oCopy, plan, mr.FailedStep, rec, nowStr)
 			*other = &oCopy
+		} else if slotDifferent && *other == nil && curDig != "" {
+			// Daily slot holds a different input while the local release slot is free:
+			// record curDig as a non-full failed entry so approved cross-slug/release reads
+			// cannot reuse an older fallback green for curDig without altering the daily entry.
+			var oEntry ModuleCacheEntry
+			oEntry.InputDigest = curDig
+			applyRerunFailure(&oEntry, plan, mr.FailedStep, rec, nowStr)
+			*other = &oEntry
 		}
 		return
 	}
@@ -2915,7 +2925,14 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		repoPlan  *moduleRerunPlan
 		cache     VerifyCache
 		repoAdded bool
+		part      *treePartition
 	)
+	ensurePart := func() *treePartition {
+		if part == nil {
+			part = partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
+		}
+		return part
+	}
 	if opts.JUnitPath != "" {
 		parsed, err := ParseJUnitFile(opts.JUnitPath)
 		if err != nil {
@@ -2936,7 +2953,7 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 		if err != nil {
 			return Report{}, err
 		}
-		if !exists || corrupted || (len(cache.Modules) == 0 && cache.Repo == nil) {
+		if !exists || corrupted || (len(cache.Modules) == 0 && cache.Repo == nil && len(cache.ReleaseModules) == 0 && cache.ReleaseRepo == nil) {
 			return Report{}, errcode.New(errcode.ErrInvalidUsage, "rerun_source_missing_or_corrupted: no valid verify_cache history found (pass --junit or run mdf verify first)")
 		}
 		allPlans = make(map[string]*moduleRerunPlan)
@@ -2959,6 +2976,26 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 			sort.Strings(unmapped)
 			return Report{}, errcode.New(errcode.ErrInvalidUsage, fmt.Sprintf("unmapped_junit_failure: verify_cache contains failed modules removed from config: %s", strings.Join(unmapped, ", ")))
 		}
+		for modName, entry := range cache.ReleaseModules {
+			if entry.Status != "failed" || entry.CovOnlyLow || entry.InputDigest == "" {
+				continue
+			}
+			if _, already := allPlans[modName]; already {
+				continue
+			}
+			if _, ok := rc.candCfg.Modules[modName]; !ok {
+				continue
+			}
+			curDig := computeModuleDigest(modName, rc.candCfg, rc.baseCfg, rc.baseValid, rc.digestBaseTree, ensurePart(), rc.digestUnowned, rc.modOwnTest[modName], rc.modOwnCov[modName]).Digest
+			if entry.InputDigest != curDig {
+				continue
+			}
+			allPlans[modName] = &moduleRerunPlan{
+				Module:     modName,
+				Targets:    append([]FailedTest(nil), entry.FailedTests...),
+				SuiteError: entry.SuiteError || len(entry.FailedTests) == 0,
+			}
+		}
 		if hasRepoTest && cache.Repo != nil && cache.Repo.Status == "failed" {
 			repoPlan = &moduleRerunPlan{
 				Module:     "repo_verification",
@@ -2966,6 +3003,16 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 				SuiteError: cache.Repo.SuiteError || len(cache.Repo.FailedTests) == 0,
 			}
 			repoAdded = true
+		} else if hasRepoTest && cache.ReleaseRepo != nil && cache.ReleaseRepo.Status == "failed" && !cache.ReleaseRepo.CovOnlyLow && cache.ReleaseRepo.InputDigest != "" {
+			curDig := computeRepoVerifyDigestWithExtras(rc.candCfg, rc.digestBaseTree, ensurePart(), rc.digestUnowned, rc.candTree, rc.repoExtraInputs).Digest
+			if cache.ReleaseRepo.InputDigest == curDig {
+				repoPlan = &moduleRerunPlan{
+					Module:     "repo_verification",
+					Targets:    append([]FailedTest(nil), cache.ReleaseRepo.FailedTests...),
+					SuiteError: cache.ReleaseRepo.SuiteError || len(cache.ReleaseRepo.FailedTests) == 0,
+				}
+				repoAdded = true
+			}
 		}
 	}
 
@@ -3378,9 +3425,8 @@ func runRerunFailed(ctx context.Context, opts Options, rc resolvedContext) (Repo
 	}
 	if hasCacheUpdate && rc.slug != "" {
 		// Compute current rerun input digests lazily only when a target actually failed.
-		var part *treePartition
 		if anyFailed {
-			part = partitionTree(rc.candTree, rc.candCfg, rc.baseCfg, rc.baseValid)
+			ensurePart()
 		}
 		modDigests := make(map[string]string, len(targetModules))
 		for _, name := range targetModules {

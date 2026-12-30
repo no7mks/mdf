@@ -595,7 +595,12 @@ modules:
 		}
 		t.Run(scopeName, func(t *testing.T) {
 			t.Parallel()
-			modes := []string{"external_only_release", "switch_old_daily_A_release_B", "reverse_isolation_dirty_B"}
+			modes := []string{
+				"external_only_release",
+				"switch_old_daily_A_release_B_green",
+				"reverse_isolation_dirty_B_preserves_A",
+				"green_A_release_B_bare_rerun",
+			}
 			for _, mode := range modes {
 				mode := mode
 				t.Run(mode, func(t *testing.T) {
@@ -783,6 +788,53 @@ modules:
 						if err != nil || !repHit.OK || repHit.DispatchedCommands != 0 {
 							t.Fatalf("revert to A must keep 0-dispatch release cache hit: rep=%+v err=%v", repHit, err)
 						}
+
+					case "green_A_release_B_bare_rerun":
+						repoA, effA, probeA := probeAndOpts(t, dir)
+						slug := deriveVerifySlug(probeA)
+						covVal = 95
+						if rep, err := Run(context.Background(), Options{Repo: repoA, EffectiveConfig: effA, Probe: probeA, Full: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
+							t.Fatalf("daily full A failed: %+v err=%v", rep, err)
+						}
+						cA, _, _, err := readVerifyCache(repoA.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyA, _ := slotPair(cA)
+
+						writeFileRel(t, dir, "pkg/a/a.go", "package a\n// B\n")
+						runGitIn172(t, dir, "add", ".")
+						runGitIn172(t, dir, "commit", "-m", "commit B")
+						repoB, effB, probeB := probeAndOpts(t, dir)
+						if rep, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, Release: true, RequiredTests: req, Runner: runner, Now: nowFn}); err != nil || !rep.OK {
+							t.Fatalf("release B failed: %+v err=%v", rep, err)
+						}
+						junitFail = true
+						repExt, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, RerunFailed: true, JUnitPath: prevXML, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						if repExt.Reason != "junit_report_failed" || repExt.DispatchedCommands != 1 {
+							t.Fatalf("expected external rerun junit_report_failed with 1 dispatch, got %+v", repExt)
+						}
+						// Bare rerun on B must pick up B's release failure (NOT return empty_scope=true, dispatched=0).
+						repBare, err := Run(context.Background(), Options{Repo: repoB, EffectiveConfig: effB, Probe: probeB, RerunFailed: true, Runner: runner, Now: nowFn})
+						testutil.AssertErrCode(t, err, ErrVerifyFailed)
+						if repBare.EmptyScope || repBare.DispatchedCommands != 1 || repBare.Reason != "junit_report_failed" {
+							t.Fatalf("bare rerun on B must dispatch 1 and fail junit_report_failed: rep=%+v", repBare)
+						}
+						cAfter, _, _, err := readVerifyCache(repoB.CommonDir, slug)
+						if err != nil {
+							t.Fatal(err)
+						}
+						dailyAfter, relAfter := slotPair(cAfter)
+						if dailyAfter.InputDigest != dailyA.InputDigest || dailyAfter.Status != "passed" || dailyAfter.UpdatedAt != dailyA.UpdatedAt {
+							t.Fatalf("daily A green must remain intact: before=%+v after=%+v", dailyA, dailyAfter)
+						}
+						if relAfter == nil || relAfter.Status != "failed" || relAfter.CovOnlyLow {
+							t.Fatalf("release B slot must stay failed: %+v", relAfter)
+						}
+
+					default:
+						t.Fatalf("unmatched mode %q", mode)
 					}
 				})
 			}

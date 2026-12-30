@@ -242,7 +242,7 @@ func selectCacheEntry(cache VerifyCache, isRelease, isRepo bool, modName string,
 	}
 
 	pMatch := hasPrimary && primary.InputDigest == dig.Digest
-	sMatch := hasSecond && secondary.InputDigest == dig.Digest && (secondary.Status == "passed" || secondary.Selection == "*")
+	sMatch := hasSecond && secondary.InputDigest == dig.Digest && (secondary.Status == "passed" || secondary.Status == "failed" || secondary.Selection == "*")
 	switch {
 	case pMatch && sMatch:
 		if isEntryNewer(secondary, primary) {

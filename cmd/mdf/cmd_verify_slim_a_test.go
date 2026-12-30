@@ -134,6 +134,30 @@ modules:
 	}
 }
 
+func assertVerifyErrJSON(t *testing.T, code int, out, errS, wantReason string, wantDispatched int) {
+	t.Helper()
+	wantPrefix := "mdf: [" + string(verify.ErrVerifyFailed) + "]"
+	if code != 1 || !strings.HasPrefix(errS, wantPrefix) {
+		t.Fatalf("expected exit 1 with prefix %q, got code=%d err=%q out=%s", wantPrefix, code, errS, out)
+	}
+	var env struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Reason             string `json:"reason"`
+			DispatchedCommands int    `json:"dispatched_commands"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &env); err != nil || env.OK {
+		t.Fatalf("expected valid ok=false verify JSON envelope: err=%v out=%s", err, out)
+	}
+	if wantReason != "" && env.Data.Reason != wantReason {
+		t.Fatalf("expected reason=%q, got %q (out=%s)", wantReason, env.Data.Reason, out)
+	}
+	if wantDispatched >= 0 && env.Data.DispatchedCommands != wantDispatched {
+		t.Fatalf("expected dispatched_commands=%d, got %d (out=%s)", wantDispatched, env.Data.DispatchedCommands, out)
+	}
+}
+
 func TestCLISlimARerunReleaseOnlyInvalidatesMerge(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -200,9 +224,7 @@ exit 0
 			// 1) external --junit rerun fails on A (only release green, daily empty).
 			setState("95", "1")
 			code, rOut, rErr := runInProcCLI(reg, repoDir, "verify", "--rerun-failed", "--junit", prevXML)
-			if code != 1 || !strings.Contains(rErr, string(verify.ErrVerifyFailed)) || !strings.Contains(rOut, `"reason": "junit_report_failed"`) {
-				t.Fatalf("expected ERR_VERIFY_FAILED junit_report_failed: code=%d out=%s err=%s", code, rOut, rErr)
-			}
+			assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
 			snapAfterFail := testutil.SnapshotDir(t, baseDir)
 			mCode, mOut, mErr := runInProcCLI(reg, repoDir, "merge", "--dry-run", "--require-test", "a:TestReq")
 			testutil.AssertExitErrCode(t, mCode, mOut, mErr, 1, errcode.ErrDeliveryBlocked)
@@ -219,9 +241,8 @@ exit 0
 
 			// 2) switch: daily A CovOnlyLow, commit B, release B green, bare rerun fails on B.
 			setState("85", "0")
-			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--full", "--no-cache", "--require-test", "a:TestReq"); code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
-				t.Fatalf("expected daily A 85%% failure: code=%d out=%s err=%s", code, out, errS)
-			}
+			code, dOut, dErr := runInProcCLI(reg, repoDir, "verify", "--full", "--no-cache", "--require-test", "a:TestReq")
+			assertVerifyErrJSON(t, code, dOut, dErr, "verify_failed", 1)
 			writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n// B\n")
 			runGitDel(t, repoDir, "add", ".")
 			runGitDel(t, repoDir, "commit", "-m", "fix: B")
@@ -232,32 +253,183 @@ exit 0
 			passAllThreeInProc(t, reg, repoDir)
 			setState("95", "1")
 			code, rOut, rErr = runInProcCLI(reg, repoDir, "verify", "--rerun-failed")
-			if code != 1 || !strings.Contains(rErr, string(verify.ErrVerifyFailed)) || !strings.Contains(rOut, `"reason": "junit_report_failed"`) {
-				t.Fatalf("expected bare rerun B junit_report_failed: code=%d out=%s err=%s", code, rOut, rErr)
-			}
+			assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
 			snapB := testutil.SnapshotDir(t, baseDir)
 			mCode, mOut, mErr = runInProcCLI(reg, repoDir, "merge", "--dry-run", "--require-test", "a:TestReq")
 			testutil.AssertExitErrCode(t, mCode, mOut, mErr, 1, errcode.ErrDeliveryBlocked)
 			testutil.AssertRepoUnchanged(t, baseDir, snapB)
+
+			// Full daily recovery on B + merge --dry-run before entering 85% scenario.
+			setState("95", "0")
+			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--full", "--require-test", "a:TestReq"); code != 0 || errS != "" {
+				t.Fatalf("full recovery on B failed: code=%d out=%s err=%s", code, out, errS)
+			}
+			if code, out, errS := runInProcCLI(reg, repoDir, "merge", "--dry-run", "--require-test", "a:TestReq"); code != 0 || errS != "" || !strings.Contains(out, `"status": "dry_run"`) {
+				t.Fatalf("recovered merge --dry-run on B failed: code=%d out=%s err=%s", code, out, errS)
+			}
 
 			// 3) return: both slots hold B (release 85%, daily 85% CovOnlyLow), dirty C rerun fails, revert to B keeps 0-dispatch release hit.
 			setState("85", "0")
 			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--release", "--no-cache", "--require-test", "a:TestReq"); code != 0 || errS != "" {
 				t.Fatalf("release B 85%% failed: code=%d out=%s err=%s", code, out, errS)
 			}
-			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--full", "--no-cache", "--require-test", "a:TestReq"); code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
-				t.Fatalf("daily B 85%% expected fail: code=%d out=%s err=%s", code, out, errS)
-			}
+			code, dOut, dErr = runInProcCLI(reg, repoDir, "verify", "--full", "--no-cache", "--require-test", "a:TestReq")
+			assertVerifyErrJSON(t, code, dOut, dErr, "verify_failed", 1)
 			writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n// dirty C\n")
 			setState("85", "1")
-			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--rerun-failed"); code != 1 || !strings.Contains(errS, string(verify.ErrVerifyFailed)) {
-				t.Fatalf("dirty C rerun expected fail: code=%d out=%s err=%s", code, out, errS)
-			}
+			code, rOut, rErr = runInProcCLI(reg, repoDir, "verify", "--rerun-failed")
+			assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
 			writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n// B\n")
 			setState("85", "0")
 			if code, out, errS := runInProcCLI(reg, repoDir, "verify", "--release", "--require-test", "a:TestReq"); code != 0 || errS != "" || !strings.Contains(out, `"dispatched_commands": 0`) {
 				t.Fatalf("revert to B must keep 0-dispatch release hit: code=%d out=%s err=%s", code, out, errS)
 			}
+		})
+	}
+}
+
+func TestCLISlimAFallbackRerunInvalidatesPublish(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	runnerPath := filepath.Join(tmp, "runner.sh")
+	stateDir := t.TempDir()
+	covFile := filepath.Join(stateDir, "cov.txt")
+	failFile := filepath.Join(stateDir, "fail.txt")
+	runnerScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+cov=$(cat %q)
+fail=$(cat %q)
+printf '{"metrics":{"lines":{"covered":%%s,"total":100}}}' "$cov" > "$MDF_COVERAGE_OUT"
+f=''
+if [ "$fail" = "1" ]; then f='<failure message="rerun failed"/>'; fi
+printf '<testsuite name="pkg/a" tests="1" failures="%%s"><testcase classname="pkg/a" name="TestReq">%%s</testcase></testsuite>' "$fail" "$f" > "$MDF_JUNIT_XML"
+exit 0
+`, covFile, failFile)
+	if err := os.WriteFile(runnerPath, []byte(runnerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prevXML := filepath.Join(tmp, "previous.xml")
+	if err := os.WriteFile(prevXML, []byte(`<testsuite name="pkg/a" tests="1" failures="1"><testcase classname="pkg/a" name="TestReq"><failure message="previous"/></testcase></testsuite>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setState := func(cov, fail string) {
+		if err := os.WriteFile(covFile, []byte(cov), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(failFile, []byte(fail), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, isRepo := range []bool{false, true} {
+		scopeName := "module"
+		cfgYAML := fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  release:\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n    test_cmd: \"sh %s $MDF_COVERAGE_OUT\"\n    coverage_targets:\n      lines: 90\n    release:\n      coverage_targets:\n        lines: 80\n", runnerPath)
+		if isRepo {
+			scopeName = "repo"
+			cfgYAML = fmt.Sprintf("trunk: v4\nmerge_mode: local\nverification:\n  test_cmd: \"sh %s $MDF_COVERAGE_OUT\"\n  coverage_targets:\n    lines: 90\n  release:\n    coverage_targets:\n      lines: 80\n    manual:\n      - tests/playbooks/rel.md\nmodules:\n  a:\n    path: pkg/a\n    docs: none\n", runnerPath)
+		}
+		t.Run(scopeName, func(t *testing.T) {
+			setupSupportPatch := func(t *testing.T) (baseDir, repoDir, patchDir, supCachePath string) {
+				t.Helper()
+				baseDir, repoDir, bare := initDeliveryRepoWithBare(t, cfgYAML)
+				runGitDel(t, repoDir, "remote", "add", "origin", bare)
+				writeFileDel(t, repoDir, "pkg/a/a.go", "package a\n")
+				writeFileDel(t, repoDir, "tests/playbooks/rel.md", "---\nsuites: [release]\n---\n\nCheck.\n")
+				writeFileDel(t, repoDir, "CHANGELOG.md", "# Changelog\n\n## [1.1.0] - 2026-12-30\n\n### Added\n\n- init\n")
+				runGitDel(t, repoDir, "add", ".")
+				runGitDel(t, repoDir, "commit", "-m", "chore: base")
+				runGitDel(t, repoDir, "push", "-u", "origin", "v4")
+				runGitDel(t, repoDir, "checkout", "-b", "support/1.1")
+				runGitDel(t, repoDir, "push", "-u", "origin", "support/1.1")
+				setState("95", "0")
+				if code, out, errS := runInProcCLI(defaultRegistry, repoDir, "verify", "--release", "--confirm-manual", "--require-test", "a:TestReq"); code != 0 || errS != "" {
+					t.Fatalf("support verify --release --confirm-manual failed: code=%d out=%s err=%s", code, out, errS)
+				}
+				sc, sOut, sErr := runInProcCLI(defaultRegistry, repoDir, "start", "fix/p1", "--support", "1.1")
+				if sc != 0 || sErr != "" {
+					t.Fatalf("start fix/p1 failed: code=%d out=%s err=%s", sc, sOut, sErr)
+				}
+				var sEnv struct {
+					Data struct {
+						WorktreePath string `json:"worktree_path"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal([]byte(sOut), &sEnv); err != nil || sEnv.Data.WorktreePath == "" {
+					t.Fatalf("missing patch worktree_path: err=%v out=%s", err, sOut)
+				}
+				supCachePath = filepath.Join(repoDir, ".git", "mdf", "deliveries", "support-1.1.json")
+				return baseDir, repoDir, sEnv.Data.WorktreePath, supCachePath
+			}
+
+			t.Run("external", func(t *testing.T) {
+				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
+				supBefore, err := os.ReadFile(supCachePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				setState("95", "1")
+				code, rOut, rErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed", "--junit", prevXML)
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+
+				snap := testutil.SnapshotDir(t, baseDir)
+				snapPatch := testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+
+				supAfter, _ := os.ReadFile(supCachePath)
+				if string(supAfter) != string(supBefore) {
+					t.Fatalf("support/1.1 cache file must not be modified by patch rerun failure")
+				}
+				rc, rvOut, rvErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, rc, rvOut, rvErr, "junit_report_failed", 1)
+
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" {
+					t.Fatalf("full recovery failed: code=%d out=%s err=%s", c, o, e)
+				}
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
+				}
+			})
+
+			t.Run("bare_cross", func(t *testing.T) {
+				baseDir, _, patchDir, supCachePath := setupSupportPatch(t)
+				supBefore, err := os.ReadFile(supCachePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
+				setState("95", "1")
+				code, dOut, dErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, code, dOut, dErr, "junit_report_failed", 1)
+				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("publish dry-run on M with isolated B failure must pass: code=%d out=%s err=%s", c, o, e)
+				}
+
+				code, rOut, rErr := runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
+				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				snap := testutil.SnapshotDir(t, baseDir)
+				snapPatch := testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				testutil.AssertRepoUnchanged(t, baseDir, snap)
+				testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+				supAfter, _ := os.ReadFile(supCachePath)
+				if string(supAfter) != string(supBefore) {
+					t.Fatalf("support/1.1 cache file must not be modified by patch bare rerun failure")
+				}
+
+				setState("95", "0")
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" {
+					t.Fatalf("full recovery failed: code=%d out=%s err=%s", c, o, e)
+				}
+				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run"); c != 0 || e != "" {
+					t.Fatalf("recovered publish --dry-run failed: code=%d out=%s err=%s", c, o, e)
+				}
+			})
 		})
 	}
 }

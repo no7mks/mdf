@@ -73,6 +73,7 @@ Agent 按真实调用链自主选测（零守护/扫描器、零状态锁、零�
 严禁以 Go 原生 `go tool cover -func` 的 `(statements)` 冒充 Line 或 Branch 覆盖率。Line 与 Branch 共用基于 Go import path 的全仓生产包列表（排除 `_test.go` 专用包 `internal/testutil`，零 `pwd` 依赖）：
 
 ```bash
+set -eo pipefail
 MOD="$(go list -m)"
 PROD_PKGS="$(go list ./... | grep -Fxv "${MOD}/internal/testutil")"
 PROD_COMMA="$(printf '%s\n' "$PROD_PKGS" | paste -sd, -)"
