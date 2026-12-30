@@ -351,8 +351,8 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 	}
 
 	// Prepare reachability tables & consumer maps on B and T.
-	reachB := buildReachability(cfgB.Modules)
-	reachT := buildReachability(cfgT.Modules)
+	reachB := BuildReachability(cfgB.Modules)
+	reachT := BuildReachability(cfgT.Modules)
 	reachUnion := buildUnionReachability(cfgB.Modules, cfgT.Modules)
 	consumers := buildDirectConsumers(cfgB.Modules, cfgT.Modules)
 
@@ -444,7 +444,7 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 	baseContractOwners := make(map[string][]string, len(idxB.Contracts))
 	baseContractTier := make(map[string]int, len(idxB.Contracts))
 	for p := range idxB.Contracts {
-		owners, tier := contractModules(p, cfgB, idxB, reachB)
+		owners, tier := ContractModules(p, cfgB, idxB, reachB)
 		baseContractOwners[p] = owners
 		baseContractTier[p] = tier
 		for _, m := range owners {
@@ -455,7 +455,7 @@ func runStage2(s1 stage1Result) (analysisResult, error) {
 	candContractOwners := make(map[string][]string, len(idxT.Contracts))
 	candContractTier := make(map[string]int, len(idxT.Contracts))
 	for p := range idxT.Contracts {
-		owners, tier := contractModules(p, cfgT, idxT, reachT)
+		owners, tier := ContractModules(p, cfgT, idxT, reachT)
 		candContractOwners[p] = owners
 		candContractTier[p] = tier
 		for _, m := range owners {
@@ -1071,13 +1071,13 @@ func hasStage1FactTrigger(
 	return false
 }
 
-// contractModules implements the R2 / R2-1 four-tier ordered fallback for a single view V:
+// ContractModules implements the R2 / R2-1 four-tier ordered fallback for a single view V:
 //
 //	Tier 1: Non-root module path longest exact-segment prefix (mc.Path != ".")
 //	Tier 2: idxV.DocModules[p] explicit module fact-doc ownership
 //	Tier 3: Root module mc.Path == "." fallback (sorted last-wins consistent with factindex)
 //	Tier 4: External contract SourceExactDocs fallback, pruning transitive downstream consumers on cfgV DAG
-func contractModules(
+func ContractModules(
 	p string,
 	cfgV config.RepoConfig,
 	idxV *factindex.Index,
@@ -1237,7 +1237,8 @@ func rootModuleMatch(mods map[string]config.ModuleConfig) (string, bool) {
 	return rootMod, found
 }
 
-func buildReachability(mods map[string]config.ModuleConfig) map[string]map[string]bool {
+// BuildReachability computes transitive depends_on reachability for each module.
+func BuildReachability(mods map[string]config.ModuleConfig) map[string]map[string]bool {
 	reach := make(map[string]map[string]bool, len(mods))
 	for m := range mods {
 		visited := make(map[string]bool)

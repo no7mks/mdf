@@ -232,10 +232,29 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		cachedOpenPRHead     string
 		cachedOpenPRResolved bool
 		cachedOpenPR         *forge.PullRequest
+		openPRAttemptedHead  string
+		validatedOpenPRHead  string
 		cachedClient         forge.PRClient
 		cachedClientErr      error
 		clientResolved       bool
 	)
+
+	canReachPreFinishHook := func(plan route.Plan, b workitem.DeliveryBinding, effCfg config.EffectiveConfig) bool {
+		untilAllows := parsed.until == "" ||
+			route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
+		verifyBlocked := plan.NextStage == route.StageVerify &&
+			plan.Verify.Status == route.GateBlocked &&
+			plan.Verify.Reason == "required_tests_unmet" &&
+			(pendingSudo == "" || plan.Verify.Digest == "")
+		return b.Partial &&
+			effCfg.Repo.MergeMode == "pr" &&
+			!plan.StoppedUntil &&
+			untilAllows &&
+			plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
+			(plan.NextStage == route.StagePreFinish ||
+				(plan.NextStage == route.StageVerify && plan.CodeReview.Status.IsSatisfied() && !verifyBlocked) ||
+				(pendingSudo != "" && plan.NextStage == route.StageCodeReview && plan.CodeReview.Digest != ""))
+	}
 
 	getPRClient := func() (forge.PRClient, error) {
 		if !clientResolved {
@@ -324,7 +343,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 		out.Route = plan
 		fArgs, cArgs := buildDeliverNextActions(cmdName, parsed, status, plan, out, lastBindingPartial, lastMergeMode)
 		if (status == "awaiting_agent" && plan.NextStage == route.StagePreFinish) ||
-			(parsed.preFinishHandled && (status == "awaiting_agent" || status == "awaiting_commit" || status == "advanced")) {
+			(parsed.preFinishHandled && len(cArgs) == 0 && (status == "awaiting_agent" || status == "awaiting_commit" || status == "advanced")) {
 			fArgs = rebuildArgsStrippingSpan(cmdName, args, parsed.sudoSpan, parsed.preFinishHandled, preFinishHandledFlag)
 			hint, _ := attachFollowupToHint(plan.DispatchHint, fArgs)
 			plan.DispatchHint = hint
@@ -365,23 +384,15 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 			}
 			meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
 			var validateOpenPR func(*forge.PullRequest) error
-			untilAllowsPreFinish := parsed.until == "" ||
-				route.StageOrdinalForFlow(plan.Flow, parsed.until) > route.StageOrdinalForFlow(plan.Flow, route.StagePreFinish)
-			mayHitPreFinish := !plan.StoppedUntil &&
-				untilAllowsPreFinish &&
-				plan.PreFinish != nil && !plan.PreFinish.Status.IsSatisfied() &&
-				plan.CodeReview.Status.IsSatisfied() &&
-				(plan.NextStage == route.StagePreFinish || plan.NextStage == route.StageVerify)
-			if mayHitPreFinish && binding.Partial {
-				itemID := binding.ItemID
-				if itemID == "" {
-					itemID = meta.IssueRef
-				}
+			if canReachPreFinishHook(plan, binding, headEff) {
 				validateOpenPR = func(openPR *forge.PullRequest) error {
 					wiClient := getWorkItemClient()
 					prClient, _ := getPRClient()
-					partialClient := resolvePartialAutoCloseClient(prClient, wiClient, gitRunner, execRunner, repo.Root, workDir)
-					return workitem.ValidatePartialExistingPR(partialClient, itemID, openPR.Number, openPR.Title, openPR.Body)
+					if err := validatePartialOpenPR(openPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
+						return err
+					}
+					validatedOpenPRHead = probeRes.HeadOID
+					return nil
 				}
 			}
 			land, freshTip, didFresh, openPR, openPRResolved, lErr := detectDeliverLanding(bg, deliverLandingInput{
@@ -401,6 +412,7 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				DeferTipAdvanceFetch: deferFetch,
 				BindingPartial:       binding.Partial,
 				ValidateOpenPR:       validateOpenPR,
+				OnPRLookup:           func() { openPRAttemptedHead = probeRes.HeadOID },
 			})
 			if lErr != nil {
 				return lErr
@@ -465,6 +477,34 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 
 		if isAwaitingCommit {
 			return writeDeliver("awaiting_commit", plan, deliverOutput{})
+		}
+
+		// Unified read-only partial open-PR check strictly BEFORE RecordSkip, verify.Run, or pre_finish dispatch.
+		// Only executes a fallback ResolvePR when no PR lookup has been attempted for this HeadOID (so auth/read
+		// failures from detectDeliverLanding preserve their single-call degradation without retrying immediately).
+		if canReachPreFinishHook(plan, binding, headEff) && validatedOpenPRHead != probeRes.HeadOID {
+			if openPRAttemptedHead != probeRes.HeadOID {
+				prClient, _ := getPRClient()
+				if prClient != nil {
+					openPRAttemptedHead = probeRes.HeadOID
+					openPR, rErr := resolveOpenExistingPRForPartial(bg, prClient, probeRes.Branch, headEff.TargetRef, 0)
+					if rErr != nil {
+						return rErr
+					}
+					cachedOpenPRHead = probeRes.HeadOID
+					cachedOpenPRResolved = true
+					cachedOpenPR = openPR
+				}
+			}
+			if cachedOpenPRResolved && cachedOpenPRHead == probeRes.HeadOID && cachedOpenPR != nil {
+				meta, _ := readDeliveryMetaForBranch(repo.CommonDir, probeRes.Branch)
+				wiClient := getWorkItemClient()
+				prClient, _ := getPRClient()
+				if err := validatePartialOpenPR(cachedOpenPR, binding, meta, prClient, wiClient, gitRunner, execRunner, repo.Root, workDir); err != nil {
+					return err
+				}
+				validatedOpenPRHead = probeRes.HeadOID
+			}
 		}
 
 		// Handle single-stage !sudo skip (N4: consumes pendingSudo strictly once for current stage).
@@ -699,12 +739,10 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Repo:          repo,
 				Eff:           activeEff,
 				Probe:         probeRes,
-				Slug:          slug,
 				RepoSlug:      parsed.repoSlug,
 				GitRunner:     gitRunner,
 				Client:        wiClient,
 				PartialClient: partialClient,
-				BindingLoaded: true,
 				HasBinding:    hasBinding,
 				Binding:       binding,
 			})
@@ -764,13 +802,11 @@ func runDeliverWithContextHook(ctx *Context, args []string, forceOnce bool, deps
 				Repo:          repo,
 				Eff:           activeEff,
 				Probe:         probeRes,
-				Slug:          slug,
 				RepoSlug:      parsed.repoSlug,
 				GitRunner:     gitRunner,
 				Client:        wiClient,
 				PartialClient: partialClient,
 				ExistingPR:    existingPR,
-				BindingLoaded: true,
 				HasBinding:    hasBinding,
 				Binding:       binding,
 			})
@@ -1045,6 +1081,7 @@ type deliverLandingInput struct {
 	DeferTipAdvanceFetch bool
 	BindingPartial       bool
 	ValidateOpenPR       func(*forge.PullRequest) error
+	OnPRLookup           func()
 }
 
 // isAmbiguousUncommittedBase prevents misclassifying an in-progress branch with uncommitted W edits
@@ -1165,6 +1202,9 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 		openPRResolved bool
 	)
 	if client != nil {
+		if in.OnPRLookup != nil {
+			in.OnPRLookup()
+		}
 		pull, err := client.ResolvePR(ctx, in.Branch, in.PRNumber)
 		if err == nil {
 			openPRResolved = true
@@ -1175,6 +1215,8 @@ func detectDeliverLanding(ctx context.Context, in deliverLandingInput) (*pr.Land
 			}
 		} else if code, ok := errcode.CodeOf(err); ok && code == errcode.ErrForgeNotFound {
 			openPRResolved = true
+		} else if in.ValidateOpenPR != nil {
+			return nil, "", false, nil, false, err
 		}
 	}
 	// Only defer tip-advance git fetch when a matching open PR exists so StagePR validates active text

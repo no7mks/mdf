@@ -41,6 +41,7 @@ type Options struct {
 	ReleaseBaseURL  string
 	SourceRepo      string
 	RepoSlug        string
+	FollowupRepo    *string // Optional raw CLI --repo for retry/followup commands; non-nil empty omits --repo, nil falls back to RepoSlug.
 	Client          forge.WorkItemClient
 	GitRunner       gitprobe.GitRunner
 	HTTPClient      *http.Client
@@ -634,35 +635,25 @@ func validateOptions(opts Options) error {
 }
 
 func buildFromV3FollowupArgs(opts Options, track dist.Track, canonVer, candSum string) []string {
-	args := []string{"init", "--from-v3", "--apply"}
-	if strings.TrimSpace(opts.RepoSlug) != "" {
-		args = append(args, "--repo", strings.TrimSpace(opts.RepoSlug))
+	base := dist.BuildInitFollowupArgs(dist.InitOptions{
+		Unpinned:       opts.Unpinned,
+		Trunk:          opts.Trunk,
+		MergeMode:      opts.MergeMode,
+		WithCI:         opts.WithCI,
+		Force:          opts.Force,
+		ReleaseBaseURL: opts.ReleaseBaseURL,
+		SourceRepo:     opts.SourceRepo,
+	}, track, canonVer, candSum)
+	args := make([]string, 0, len(base)+4)
+	args = append(args, base[0], "--from-v3", "--apply")
+	repoArg := opts.RepoSlug
+	if opts.FollowupRepo != nil {
+		repoArg = *opts.FollowupRepo
 	}
-	if opts.Unpinned {
-		args = append(args, "--unpinned")
-	} else {
-		args = append(args, "--version", canonVer, "--checksums-sha256", candSum)
+	if repoArg = strings.TrimSpace(repoArg); repoArg != "" {
+		args = append(args, "--repo", repoArg)
 	}
-	if strings.TrimSpace(opts.Trunk) != "" {
-		args = append(args, "--trunk", strings.TrimSpace(opts.Trunk))
-	}
-	if strings.TrimSpace(opts.MergeMode) != "" {
-		args = append(args, "--merge-mode", strings.TrimSpace(opts.MergeMode))
-	}
-	if opts.WithCI && !opts.Unpinned {
-		args = append(args, "--with-ci")
-	}
-	if opts.Force {
-		args = append(args, "--force")
-	}
-	if !opts.Unpinned {
-		if track == dist.TrackRelease && strings.TrimSpace(opts.ReleaseBaseURL) != "" {
-			args = append(args, "--release-base-url", strings.TrimSpace(opts.ReleaseBaseURL))
-		}
-		if track == dist.TrackSource && strings.TrimSpace(opts.SourceRepo) != "" {
-			args = append(args, "--source-repo", strings.TrimSpace(opts.SourceRepo))
-		}
-	}
+	args = append(args, base[1:]...)
 	return args
 }
 

@@ -275,6 +275,7 @@ func runInitFromV3(
 		repoSlug = parsed.repo
 	}
 
+	rawRepo := parsed.repo
 	res, err := importv3.Run(context.Background(), importv3.Options{
 		RepoRoot:        repo.Root,
 		Plan:            parsed.plan,
@@ -290,6 +291,7 @@ func runInitFromV3(
 		ReleaseBaseURL:  relBaseURL,
 		SourceRepo:      srcRepo,
 		RepoSlug:        repoSlug,
+		FollowupRepo:    &rawRepo,
 		Client:          client,
 		GitRunner:       gitRunner,
 		Now:             deps.Now,
