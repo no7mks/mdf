@@ -879,11 +879,63 @@ func (m *headDigestMatcher) rank(isRepo bool, modName, dig string) int {
 	return 0
 }
 
+func (m *headDigestMatcher) preservePrevWithRank(isRepo bool, modName, prevDig, curDig string, curRank int) bool {
+	if prevDig == "" || prevDig == curDig {
+		return false
+	}
+	return m.rank(isRepo, modName, prevDig) > curRank
+}
+
 func (m *headDigestMatcher) preservePrev(isRepo bool, modName, prevDig, curDig string) bool {
 	if prevDig == "" || prevDig == curDig {
 		return false
 	}
-	return m.rank(isRepo, modName, prevDig) > m.rank(isRepo, modName, curDig)
+	return m.preservePrevWithRank(isRepo, modName, prevDig, curDig, m.rank(isRepo, modName, curDig))
+}
+
+// shouldPreserveEvicted reports whether prev (about to be overwritten by curDig) must be
+// retained in RerunFailures so an older fallback/support green cannot resurface.
+// It reuses effective release coverage targets/min and isCacheHitWithTargets so hard failures
+// and measured coverage shortfalls (including daily-passed entries stricter than release)
+// share one authoritative decision while looser passing measurements stay reusable.
+func (m *headDigestMatcher) shouldPreserveEvicted(isRepo bool, modName string, prev ModuleCacheEntry, curDig string) (int, bool) {
+	if prev.InputDigest == "" || prev.InputDigest == curDig {
+		return 0, false
+	}
+	r := m.rank(isRepo, modName, prev.InputDigest)
+	if r == 0 {
+		return 0, false
+	}
+	if prev.Status == "failed" && !prev.CovOnlyLow {
+		return r, true
+	}
+	if r != 2 || prev.Selection != "*" || (prev.Status != "passed" && !(prev.Status == "failed" && prev.CovOnlyLow)) {
+		return r, false
+	}
+	var (
+		effMin     float64
+		effTargets map[string]float64
+	)
+	if isRepo {
+		if !repoHasCoverageSource(m.relCfg.Verification) {
+			return r, false
+		}
+		effMin = effectiveRepoCoverageMinForSuite(m.relCfg.Verification, m.relCfg.Modules, m.relOwnC, 0, false)
+		effTargets = effectiveRepoCoverageTargets(m.relCfg.Verification, m.relCfg.Modules, m.relOwnC)
+	} else {
+		mod, ok := m.relCfg.Modules[modName]
+		if !ok {
+			return r, false
+		}
+		effMin = moduleEffectiveCoverageMin(mod, m.relCfg.Verification, m.relOwnC[modName])
+		effTargets = moduleEffectiveCoverageTargets(mod, m.relCfg.Verification, m.relOwnC[modName])
+	}
+	if effMin == 0 && len(effTargets) == 0 {
+		return r, false
+	}
+	proj := projectCrossTierEntry(prev, true)
+	hit, _, _ := isCacheHitWithTargets(proj, true, moduleDigest{Digest: prev.InputDigest}, effMin, effTargets, false, false)
+	return r, !hit
 }
 
 func recordCandidateFailure(c *VerifyCache, key string, rec RerunRecord, preservePrev func(prevDigest string) bool) {
@@ -2895,19 +2947,21 @@ func runStandardVerify(ctx context.Context, opts Options, rc resolvedContext) (R
 				}
 			}
 			preserveEvictedFailure := func(isRepo bool, modName, key string, prev ModuleCacheEntry, curDig string) {
-				if prev.Status != "failed" || prev.CovOnlyLow || prev.InputDigest == "" || prev.InputDigest == curDig {
+				rank, block := matcher.shouldPreserveEvicted(isRepo, modName, prev, curDig)
+				if !block {
 					return
 				}
-				if matcher.rank(isRepo, modName, prev.InputDigest) == 0 {
-					return
+				var targets []FailedTest
+				if prev.Status == "failed" && !prev.CovOnlyLow {
+					targets = append([]FailedTest(nil), prev.FailedTests...)
 				}
 				recordCandidateFailure(c, key, RerunRecord{
 					Status:      "failed",
 					InputDigest: prev.InputDigest,
-					Targets:     append([]FailedTest(nil), prev.FailedTests...),
+					Targets:     targets,
 					UpdatedAt:   prev.UpdatedAt,
 				}, func(existingDig string) bool {
-					return matcher.preservePrev(isRepo, modName, existingDig, prev.InputDigest)
+					return matcher.preservePrevWithRank(isRepo, modName, existingDig, prev.InputDigest, rank)
 				})
 			}
 			applyDecision := func(isRepo bool, modName, key string, primary, other **ModuleCacheEntry, d cacheDecision, dig string) {

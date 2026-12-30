@@ -384,6 +384,12 @@ exit 0
 				}
 				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
 				assertVerifyErrJSON(t, code, rOut, rErr, "junit_report_failed", 1)
+				setState("75", "0")
+				code, rOut, rErr = runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq")
+				assertVerifyErrJSON(t, code, rOut, rErr, "verify_failed", 1)
+				if !strings.Contains(rOut, `"reason": "coverage_below_threshold"`) {
+					t.Fatalf("expected measured low coverage, got %s", rOut)
+				}
 				writeFileDel(t, patchDir, "pkg/a/a.go", "package a\n// dirty B\n")
 				setState("95", "0")
 				if c, o, e := runInProcCLI(defaultRegistry, patchDir, "verify", "--full", "--require-test", "a:TestReq"); c != 0 || e != "" || !strings.Contains(o, `"dispatched_commands": 1`) {
@@ -624,22 +630,29 @@ exit 0
 				t.Fatalf("daily failure must not block distinct release cmd: %d %s %s", c, po, pe)
 			}
 
+			assertPublishBlocked := func(label string) {
+				t.Helper()
+				sb, sp := testutil.SnapshotDir(t, baseDir), testutil.SnapshotDir(t, patchDir)
+				pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
+				testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+				if pCode != 1 {
+					t.Fatalf("%s: unexpected exit %d", label, pCode)
+				}
+				testutil.AssertRepoUnchanged(t, baseDir, sb)
+				testutil.AssertRepoUnchanged(t, patchDir, sp)
+			}
+
 			// 2. Temporarily match declared release.test_cmd, bare rerun fails (records release HEAD digest).
 			writeFileDel(t, patchDir, ".mdf/config.yaml", tempRelCfg)
 			code, o, e = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
 			assertVerifyErrJSON(t, code, o, e, "junit_report_failed", 1)
 			writeFileDel(t, patchDir, ".mdf/config.yaml", dailyCfg)
-			pCode, pOut, pErr := runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
-			testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
+			assertPublishBlocked("after_rel_rerun_fail")
 
 			// 3. Subsequent daily bare rerun failure must NOT evict the release HEAD failure.
 			code, o, e = runInProcCLI(defaultRegistry, patchDir, "verify", "--rerun-failed")
 			assertVerifyErrJSON(t, code, o, e, "junit_report_failed", 1)
-			snap, snapPatch := testutil.SnapshotDir(t, baseDir), testutil.SnapshotDir(t, patchDir)
-			pCode, pOut, pErr = runInProcCLI(defaultRegistry, patchDir, "publish", "1.1.0", "--target", "support/1.1", "--dry-run")
-			testutil.AssertExitErrCode(t, pCode, pOut, pErr, 1, errcode.ErrDeliveryBlocked)
-			testutil.AssertRepoUnchanged(t, baseDir, snap)
-			testutil.AssertRepoUnchanged(t, patchDir, snapPatch)
+			assertPublishBlocked("after_daily_rerun_fail")
 			rc, ro, re := runInProcCLI(defaultRegistry, patchDir, "verify", "--release", "--require-test", "a:TestReq")
 			assertVerifyErrJSON(t, rc, ro, re, "junit_report_failed", 1)
 
