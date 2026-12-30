@@ -30,9 +30,9 @@
 | **`quick`** | 开发与排障期按改动定向自测 | 无新硬限 | 受影响包 `CGO_ENABLED=0 go test -count=1 -v -run '^Test...$' ./<pkg>`（核对含 `--- PASS:` 且无 `no tests to run`）+ 增量 `mdf verify`；按需加 `MDF_TEST_TIER=release` 或 §2.4 定向无插桩 `MDF_PERF_10K=1` 用例 |
 | **唯一 `smoke`** | 每 Step、普通 PR、Mac 本地显式 `smoke`、CI `jobs.test`（含 IG Linux） | **原硬上限 `120s`**，日常目标 `≤ 60s`（基础套件优化目标 `20s`） | 以 [`scripts/smoke.sh`](scripts/smoke.sh) 为唯一入口：静态构建 + `help` + `go vet ./...` + 14 个 `internal/*` 纯 review 包 + `./skills/mdf`（仅 `base`）+ 6 个混合包正向锚定 review 范围及 19 个 `internal/*` 包 `-race`；不跑非 review 矩阵、性能或全仓双覆盖 |
 | **常规 `release`** | 普通 Wave 收尾、普通候选验收 | **单阶段参考目标 `≤ 250s`**（独立计单阶段耗时，**绝不冒充原 `500s` 连续全量口径提速**） | 单次预构建 4 平台静态包（`-dist.write-bundle="$BUNDLE_DIR"` + `MDF_DIST_PREBUILT_DIR` / `MDF_DIST_WANT_REVISION` 防伪复用）、macOS/Linux `boot.sh` 冷启动（Windows 经 WSL 2 Linux 用户态复用）、`MDF_TEST_TIER=release` 全仓功能/三端/迁移/发版（含 `TestReleaseWorkflowContract`）/`#103` 全量回归、全仓 `MDF_TEST_TIER=release CGO_ENABLED=1 go test -race -count=1 -timeout=120s ./...`、独立 Line/Branch 双覆盖（持续优化目标各 `≥ 95%`）**+ §2.3 的 3 项无插桩哨兵** |
-| **独立 `perf` / 完整 `full`** | 广域底座改动、重大版本候选、维护者显式要求、活跃周首次合适候选 | • **独立 `perf`**：单阶段独立计时，不冒充连续全量<br>• **完整 `full`**：**原硬上限 `500s`**（单外层秒表连续计全量；`wall_verdict` 与 `test_exit` 严格独立，超 `500s` 仍判未达标，严禁仅凭 `exit=0` 判通过） | • **独立 `perf`**：独占空闲窗口串行无插桩跑全量 6 项仓内 `MDF_PERF_10K=1` 用例（及仓外验收套件扩展采样项），保留全部原样本与断言<br>• **完整 `full`**：连续执行 `release` 主流程（跳过 3 项哨兵，零重复）+ 完整无插桩 `perf`（覆盖率持续优化目标同常规 `release`） |
+| **独立 `perf` / 完整 `full`** | 广域底座改动、重大版本候选、维护者显式要求、活跃周首次合适候选 | • **独立 `perf`**：单阶段独立计时，不冒充连续全量<br>• **完整 `full`**：**通知指标 `500s`**（单外层秒表连续计全量；`wall_verdict` 与 `test_exit` 独立记录，超 `500s` 时保留原目标、实测耗时、`UNMET` 与明显通知并继续，不作硬阻断、不要求豁免；真实测试/采集失败仍判失败） | • **独立 `perf`**：独占空闲窗口串行无插桩跑全量 6 项仓内 `MDF_PERF_10K=1` 用例（及仓外验收套件扩展采样项），保留全部原样本与断言<br>• **完整 `full`**：连续执行 `release` 主流程（跳过 3 项哨兵，零重复）+ 完整无插桩 `perf`（覆盖率持续优化目标同常规 `release`） |
 
-- **覆盖率、原硬限与耗时隔离**：覆盖率是持续优化目标，未达标如实记录缺口与改进计划；整套外部 wall time 原硬上限仅适用于 `smoke`（`120s`）与完整连续 `full`（`500s`），超限必须重构测试设计，严禁删减覆盖、放松断言、抬高硬限或仅凭 `exit=0` 判达标。常规 `release` 与独立 `perf` 的单阶段耗时与连续 `full` 物理隔离，禁止将分开跑的单阶段耗时或未经实测的分段相加估算冒充单秒表连续 `full` 总耗时。
+- **覆盖率、通知指标与硬上限隔离**：覆盖率目标与完整连续 `full` 的 `500s` 均为通知指标，未达标时保留原目标、实测数字、`UNMET` 与明显通知并继续（不作硬阻断、不要求豁免）；整套外部 wall time 原硬上限仅保留 `smoke`（`120s`）与既有 `-timeout` 防挂死（及产品自身对目标仓的 `coverage_targets` 等规则）。严禁删减覆盖、放松断言、抬高目标或吞掉真实测试/采集错误，也不得隐瞒 `UNMET` 或仅凭 `exit=0` 省略耗时结论。常规 `release` 与独立 `perf` 的单阶段耗时与连续 `full` 物理隔离，禁止将分开跑的单阶段耗时或未经实测的分段相加估算冒充单秒表连续 `full` 总耗时。
 - **同次 `full` 去重与追加 `perf` 取舍**：计划跑全量时直接执行一次完整 `full`（跳过常规 `release` 的 3 项哨兵，零重复采样、零状态机或回执锁）。若同提交（干净同 `HEAD`）已完成通过的常规 `release` 后需追加完整 `perf`，仅复用已严格核验的 4 平台预构建包与 `tier-release` 行为结果（免重跑常规主流程），无插桩采样段仍须整批连续独占实跑全部采样项、不拼凑局部哨兵旧日志；若常规 `release` 已失败，严禁作通过前置或覆写原失败记录。
 
 ### 2.3 仓内无插桩性能命令与常规 `release` 哨兵边界
@@ -73,6 +73,7 @@ Agent 按真实调用链自主选测（零守护/扫描器、零状态锁、零�
 严禁以 Go 原生 `go tool cover -func` 的 `(statements)` 冒充 Line 或 Branch 覆盖率。Line 与 Branch 共用基于 Go import path 的全仓生产包列表（排除 `_test.go` 专用包 `internal/testutil`，零 `pwd` 依赖）：
 
 ```bash
+set -eo pipefail
 MOD="$(go list -m)"
 PROD_PKGS="$(go list ./... | grep -Fxv "${MOD}/internal/testutil")"
 PROD_COMMA="$(printf '%s\n' "$PROD_PKGS" | paste -sd, -)"

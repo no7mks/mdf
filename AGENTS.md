@@ -35,8 +35,8 @@
   2. **全目录与 `.git/**` 零副作用**（`testutil.SnapshotDir` + `testutil.AssertRepoUnchanged`）；
   3. **成对合法恢复调用**在同一现场继续成功。
 - **覆盖率与测试分层纪律**：
-  - 按 `PROJECT.md` 执行四档验证并按真实影响自主选测（零状态锁、零新增 cron）：`quick`（按改动定向自测；触及性能敏感路径或 `*_perf_test.go` 时在 `smoke` 外独占串行无插桩加跑对应项）、唯一 `smoke`（[`scripts/smoke.sh`](scripts/smoke.sh)，Mac 日常与 CI `jobs.test` 共用，原硬限 `120s`）、常规 `release`（普通候选全仓功能/三端/迁移/四平台预构建与冷启动/全仓 `-race`/独立双覆盖 + 3 项无插桩哨兵，单阶段参考目标 `≤ 250s`，不冒充原 `500s` 连续全量）及独立 `perf` / 完整 `full`（广域底座、重大版、显式要求或活跃周首次合适候选直接跑一次完整 `full`，原硬限 `500s` 且 `wall_verdict` 与 `exit=0` 独立判定、跳过哨兵零重复；同提交通过常规 `release` 后追加 `perf` 仅复用已核验预构建与 `tier-release`，无插桩采样整批连续重采）。
-  - Line 与 Branch 覆盖率分别独立实测与披露，**严禁用 Go 原生 Statement 顶替 Line 或 Branch**，严禁删除测试凑绿、放松断言、抬高硬限或为刷覆盖率引入无用生产抽象。
+  - 按 `PROJECT.md` 执行四档验证并按真实影响自主选测（零状态锁、零新增 cron）：`quick`（按改动定向自测；触及性能敏感路径或 `*_perf_test.go` 时在 `smoke` 外独占串行无插桩加跑对应项）、唯一 `smoke`（[`scripts/smoke.sh`](scripts/smoke.sh)，Mac 日常与 CI `jobs.test` 共用，原硬限 `120s`）、常规 `release`（普通候选全仓功能/三端/迁移/四平台预构建与冷启动/全仓 `-race`/独立双覆盖 + 3 项无插桩哨兵，单阶段参考目标 `≤ 250s`，不冒充 `500s` 连续全量）及独立 `perf` / 完整 `full`（广域底座、重大版、显式要求或活跃周首次合适候选直接跑一次完整 `full`，`500s` 与覆盖率目标均为通知指标——未达标时保留原目标、实测数字、`UNMET` 与明显通知并继续，不要求豁免，`wall_verdict` 与 `exit=0` 独立记录、跳过哨兵零重复；同提交通过常规 `release` 后追加 `perf` 仅复用已核验预构建与 `tier-release`，无插桩采样整批连续重采）。
+  - Line 与 Branch 覆盖率分别独立实测与披露，**严禁用 Go 原生 Statement 顶替 Line 或 Branch**，严禁删除测试凑绿、放松断言、抬高硬限、吞掉真实测试/采集错误或为刷覆盖率引入无用生产抽象（既有 `-timeout` 防挂死及产品自身对目标仓的 `coverage_targets` 等规则不变）。
 - **日志与报告纪律**：
   - 每次验证命令均保留完整日志或报告（仓外临时目录或 `.test-reports/`）；失败时先读完整日志与报告，不为看输出而盲目重跑。
   - 构建产物与覆盖率中间文件默认落仓外临时目录，保持 Git 工作区干净。
