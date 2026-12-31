@@ -83,7 +83,7 @@ def pages(ctx, reviewers, submission=None, *, checked=None):
 
     if checked is not None:
         # base 包含本次重读的协议、回执摘要和交卷时间摘要。
-        inputs = digest([base, edges, assigned, plan['parent_adjudications']['boundary'], ctx['contract_diffs'],
+        inputs = digest([base, edges, assigned, plan['parent_adjudications']['boundary'], ctx['contract_diffs'], ctx.get('testing_repairs'),
                          limit, later, MAX_BOUNDARY_BYTES, bool(submission)])
         prior = checked.get('pages')
         if prior and prior[0] == inputs:
@@ -117,7 +117,12 @@ def _paginate(ctx, edges, assigned, base, digests, limit, later, submission):
                     row = selected.setdefault(slot, dict(boundary_hints=[], exported_changes=[]))
                     row[name].append(digests[slot][name][int(i)])
         prior = plan['parent_adjudications']['boundary']
-        return dict(**base, boundaries=group, contracts=patches, expected_boundary_ids=[e['boundary_id'] for e in group],
+        repairs = ctx.get('testing_repairs', {})
+        relevant = {f['path'] for f in previous} if repairs else set()
+        patches_for_page = [repairs[p] for p in sorted(relevant & repairs.keys())]
+        extra = dict(testing_diffs=patches_for_page) if patches_for_page else {}
+        return dict(**base, **extra, boundaries=group, contracts=patches,
+                    expected_boundary_ids=[e['boundary_id'] for e in group],
                     handoff_digest=selected if compact else digests,
                     parent_adjudications={f['id']: prior[f['id']] for f in previous if f['id'] in prior},
                     assigned_previous_findings=previous, page_index=bound, total_pages=bound)

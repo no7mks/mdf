@@ -6,7 +6,8 @@
 
 派发前先固定左端点、右端点、规则与待审路径。普通交付用 `review-prepare`，只读旁路直接用 `review-context`。
 
-- 普通交付和 against 只覆盖 sourceset 内未忽略的实现变更。先从全部变更提取 `contract_changes`，包括 sourceset 外的契约。
+- 普通交付和 against 默认覆盖 sourceset 内未忽略的实现变更。先从全部变更提取 `contract_changes`，包括 sourceset 外的契约。
+  - 本地 clean 交付另审[测试执行配置变化](incremental-integration.md#区分测试说明与执行配置)。说明页的修复范围见下文。
 - 合流与 catch-up 将 plan.review 原样另存为 JSON，用 `--paths-file` 传给 prepare 和 packet。
   - 保留无归属脚本、CI、lockfile、冲突解决、共享路径与交互面。净 patch 为空时核对 commit、merge 与规则证据。
   - 只补审固定范围，不退勾、不扩大到整条分支。
@@ -200,7 +201,8 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - [独立补审](code-review-repair.md#恢复与独立补审)核准的路径也计入本窗相关范围。
     实际净变化强制纳入分片与回执，含 sourceset 外或命中 ignore 的可审文件。专用根不享受此例外。
   - 本地交付 clean `repair` 另将直接父轮 finding 自身在本窗净变化、且原本未入选的可审路径补入本轮 `paths`。
-    规则路径、文档、收口材料与 module `ignore` 不自动补入。补入后对应旧项 `untouched_path=false`。
+    文档只补入符合上述条件的普通测试说明页。规则路径、收口材料与 module `ignore` 不自动补入。
+    补入后对应旧项 `untouched_path=false`。责任槽核对 testing_diffs 的 patch 和变化行，纯删除查左侧行号。
     `exact_moves` 按扩围后的入审路径计算路由；仅当发生补入时另记 `permission_moves`，准修仍按原选集，扩围映射不反向授权。
   - 仅可附带测试与收口记录。多轮在上轮目录继续追加 repair。未触及片不重派。验证只跑适用 module 的 smart。
 - 完整交付收口用 `review-record --run-dir <run>` 及 [Record 参数](code-review-repair.md)。保留首次目录至收口。

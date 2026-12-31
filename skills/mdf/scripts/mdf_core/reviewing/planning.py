@@ -8,6 +8,7 @@ from .incremental_route import old_findings, route
 from .repair_scope import added_paths, change_index
 from .scope import changed_paths, review_paths
 from .sharding import plan_review
+from .testing_inputs import testing_page
 
 
 def pointers(slot, config, files, contracts):
@@ -101,6 +102,10 @@ def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=
                 edge[side + '_path'] = anchors[name]
     for edge in plan['boundaries']:
         enforce(edge, LIMIT)
+    if frozen is None:
+        restored = sorted(p for p in set(paths) - changed if testing_page(p))
+        if restored:
+            plan['testing_restored'] = restored
     plan['assigned_previous_findings'] = route(plan, config, previous, moves)
     from .adjudication import summaries
     prior = summaries(previous)
@@ -125,4 +130,6 @@ def materialize(repo, plan, paths, rows, patches, contracts, added):
                   review_plan=plan, numstat=[{k: rows[p][k] for k in ('path', 'added', 'deleted')} for p in paths])
     if added:
         result.update(repair_added=added, repair_lines=change_index(repo, plan['left'], plan['head'], rows, patches))
+        result['testing_repairs'] = {p: dict(path=p, left=plan['left'], head=plan['head'], diff=patches[p],
+                                             lines=result['repair_lines'][p]) for p in added if testing_page(p)}
     return result

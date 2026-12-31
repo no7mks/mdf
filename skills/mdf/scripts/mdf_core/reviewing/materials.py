@@ -2,7 +2,7 @@
 import json
 import re
 
-from mdf_core.execution.modules import match, source_modules
+from mdf_core.execution.modules import source_modules
 from mdf_core.foundation.errors import MDFError
 from mdf_core.foundation.yamlutil import frontmatter_span, parse_yaml
 from mdf_core.lifecycle.delivery_state import digest, read_json
@@ -12,6 +12,7 @@ from mdf_core.workspace.merge_policy import ancestor
 from .attempt import delivery_at, identity
 from .evidence import current_session, read_recorded_json
 from .git_evidence import blob_contents, changes
+from .testing_inputs import description_only, testing_page, tool_input
 from .worktree import git
 
 MATERIAL = {'objectives.md', 'code-review.md', 'fact-audit.md', 'CHANGE.md', 'verification-report.json',
@@ -73,19 +74,10 @@ def _commits_between(repo, left, head):
     return commits
 
 
-def tool_input(config, path):
-    for module in config.modules.values():
-        for suite in (module.quick, module.smoke, module.release):
-            if any(match(path, pattern) for pattern in (*suite.tests, *suite.extra_inputs, *module.extra_inputs)):
-                return True
-        if any(match(path, pattern) for pattern in module.extra_inputs):
-            return True
-    return False
-
-
-def blocked_material(repo, ref, path, config, rules):
-    return (path in rules or config.fact_owns(path) or tool_input(config, path)
-            or path in config_paths([path]) or classify(path) == 'code' and config.owns(path))
+def check_config(repo, base, tip, path, row, left, head):
+    if not description_only(repo, base, tip, path, row):
+        action = '首次冻结前从已验父轮的 next 独立审查并 Record，补验后重试' if testing_page(path) else '未审配置须独立审查，无自动衔接入口'
+        fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config', next_action=action)
 
 
 def ordinary_text(row, path_exists):
@@ -265,12 +257,16 @@ def proven_material(repo, base, tip, path, row, data, left, head, *, proofs=None
     folder = folders[0][0]
     if not material_candidate(path, folder):
         return False
+    if testing_page(path):
+        check_config(repo, base, tip, path, row, left, head)
+        return True
     configs = [source_modules(repo, ref)[0] for ref in (base, tip)]
     rules = rule_paths(repo, base) | rule_paths(repo, tip)
     if not ordinary_text(row, row['new'] != '000000'):
         fail('材料区间含二进制或特殊类型', left=left, head=head, commit=tip, path=path, reason='mode',
              next_action='无自动衔接入口，停止并保留现场')
-    if any(blocked_material(repo, ref, path, config, rules) for ref, config in zip((base, tip), configs)):
+    if (path in rules or config_paths([path]) or any(c.fact_owns(path) or tool_input(c, path)
+                                                     or classify(path) == 'code' and c.owns(path) for c in configs)):
         fail('材料区间含实现、规则或契约', left=left, head=head, commit=tip, path=path, reason='implementation',
              next_action='未审代码或配置须独立审查，无自动衔接入口')
     if added_material(path, folder) and (row['new'] != '100644' or row['status'] not in {'A', 'M'}):
@@ -287,10 +283,10 @@ def material_gap(repo, left, head, data, *, proofs=None, reviewed=()):
     all_changes = changes(repo, {tip for tip, _ in commits}) if commits else {}
     for tip, base in commits:
         items = all_changes.get(tip, {})
-        if config_paths(items):
-            path = config_paths(items)[0]
-            fail('材料区间含验证配置', left=left, head=head, commit=tip, path=path, reason='config',
-                 next_action='未审配置须独立审查，无自动衔接入口')
+        for path in config_paths(items):
+            # 普通测试页在逐项证明中核对。已审路径也不能绕过配置检查。
+            if not testing_page(path) or (tip, path) in reviewed:
+                check_config(repo, base, tip, path, items[path], left, head)
         for path in sorted(items):
             if (tip, path) in reviewed:
                 continue
