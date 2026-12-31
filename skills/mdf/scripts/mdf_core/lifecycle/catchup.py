@@ -53,7 +53,7 @@ def reopen_attempt(repo, source, base):
     path = state_path(repo, source)
     state = read_json(path) if path.is_file() else {}
     if state.get("completed_head"):
-        state = {"base": state["completed_head"], "previous_review": attempt.previous(state)}
+        state = attempt.carried_attempt(state, state["completed_head"])
     state["base"] = state.get("base") or base
     state.pop("summary", None)
     write_json(path, state)
@@ -152,7 +152,7 @@ def catchup(repo, *, complete=False, reviewed_head=None, summary=None):
         from mdf_core.lifecycle.consolidation import mark_pending
         mark_pending(repo, source)
         if state.get("completed_head"):
-            state = {"base": state["base"], "previous_review": attempt.previous(state)}
+            state = attempt.carried_attempt(state, state["base"])
         state["remote"] = remote
         write_json(path, state)
         if item["checked"] and not (consolidate and consolidate["checked"]):

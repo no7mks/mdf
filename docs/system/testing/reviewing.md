@@ -9,6 +9,7 @@
 - delivery 的 test_review_recheck.py 验证 Verify Recheck 父链、交付材料与 PRP 证明、合流空 next 衔接。
 - delivery 的 `review/test_review_recheck_reject.py` 与 `review/test_review_recheck_chain.py` 覆盖材料拒绝、repair、规则重审与已验合流后续办。
 - delivery 的 `review/test_review_reentry.py` 验证重复绑定、未完工重派、并发竞争、两阶段旧项、超大 Git 证据和 Hub 完整载荷。
+- delivery 的 `review/test_review_merge_history.py` 验证连续两次合回时，未绑定完成与正常绑定都从已验端点续审，缺失边界或伪造回执仍拒绝。
 - gitflow 的 test_boundary_pages.py 模拟 reviewer backend，验证 CI controller 每页单独调用和总覆盖。
 - test_sharded_ci.py 对照本地与 CI 逐轮回放的 2B 义务。test_review_packets.py 验证验父、空路径旧项和完整交付 Record。
 - 跨流程用例归入 delivery 的本地回执与 Hub、gitflow 的 CI 发布与独立旁路、github_flow 的合流与同步。
