@@ -56,7 +56,7 @@ def prepare(repo, source, target, *, complete=False, reviewed_head=None, summary
         require_current_head(repo, source, head)
         return {"completed": True, "head": head, "target": target, "target_head": remote}
     if state.get("accepted_head"):
-        state = {"base": state["accepted_head"], "previous_review": attempt.previous(state)}
+        state = attempt.carried_attempt(state, state["accepted_head"])
     if not ancestor(repo, state["base"], head):
         if git(repo, "diff", "--name-only", state["base"], head).stdout.strip():
             raise MDFError("增量验收基线已被改写", code="invalid_integration_base")

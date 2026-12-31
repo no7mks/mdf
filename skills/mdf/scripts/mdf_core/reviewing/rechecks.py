@@ -469,7 +469,8 @@ def _freeze_parent(repo, data, base, *, proofs=None, frozen_snapshot=None, selec
     chain = load_chain(repo, data, pointer)
     parent = last_parent(repo, data, pointer)
     if proofs is None:
-        proofs = proofs_for_range(repo, pointer['head'], base, data)
+        from .history import accepted_gap_left
+        proofs = proofs_for_range(repo, accepted_gap_left(repo, data, pointer['head'], base), base, data)
     verify_parent(repo, Path(parent['last']), parent, base, data, proofs=proofs, frozen=frozen_snapshot, bindings=bindings)
     if selected is not None:
         selected.append(parent)

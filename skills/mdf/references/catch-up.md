@@ -48,6 +48,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" catch-up --repo "$REPO_ROOT" \
   - 已绑定 run 时须先通过 review-packet --stage verify。即使没有 reference 或边界也须重验到当前 HEAD。
   - 仅从未绑定的轮次保留人工确认入口。缺回执或记录时保留 pending，禁止换目录绕过。
   - 已验合流后的返工从原 accepted_head 或 completed_head 起审，父目录取已验目录的 next，不得把 Recheck 挂回完整根。
+  - 未绑定完成的上一轮仍以该已验端点为材料左端，从该端点检查本轮增量。
 - 验收通过后执行 complete，自勾 catch-up。CLI 核对当前 HEAD 与远端包含关系。
 - 阶段提交失败时，可续办本次精确的 objectives 改动；重复完成保持幂等。
   - 已绑定时仍复验原 clean HEAD 与全部回执。仅 --complete 的重试允许精确的勾选和基线文本，独立 verify 仍须 clean。

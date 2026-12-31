@@ -216,3 +216,14 @@ def previous(state):
     if state.get('review_binding'):
         return dict(state['review_binding'], verified_sha256=state['verified_sha256'])
     return state.get('previous_review')
+
+
+def carried_attempt(state, base):
+    nxt = {'base': base, 'previous_review': previous(state)}
+    if nxt['previous_review']:
+        return nxt
+    if state.get('accepted_head') == base or state.get('completed_head') == base:
+        nxt['unbound_head'] = base
+    elif state.get('unbound_head'):
+        nxt['unbound_head'] = state['unbound_head']
+    return nxt

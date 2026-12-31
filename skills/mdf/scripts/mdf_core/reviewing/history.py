@@ -152,6 +152,15 @@ def _merge_chain(repo, state, done):
     return ordered
 
 
+def accepted_gap_left(repo, data, checked, left):
+    start = checked
+    for _, _, item, done in states(repo, data):
+        head = item.get('unbound_head') or (done if done and not previous(item) else None)
+        if head and ancestor(repo, start, head) and ancestor(repo, head, left):
+            start = head
+    return start
+
+
 def predecessor(repo, data, left, *, current=None):
     from .record_publish import read_consistent
     return read_consistent(repo, lambda: _predecessor(repo, data, left, current=current))
@@ -355,7 +364,8 @@ def _parent(repo, parent, anchor, left, data, *, proofs, prefix, frozen, binding
                          reason='parent_dir', next_action='从末次已验目录的空 next 继续'))
     if 'replaced' not in anchor:
         checked = (anchor.get('verification') or anchor.get('link') or {}).get('checked_head') or anchor['head']
-        gap = reviewed_gap(repo, checked, left, data, proofs=proofs, frozen=frozen if bindings is not None else frozen or {})
+        gap = reviewed_gap(repo, accepted_gap_left(repo, data, checked, left), left, data, proofs=proofs,
+                           frozen=frozen if bindings is not None else frozen or {})
         if bindings is not None:
             bindings.update(gap)
         left = checked

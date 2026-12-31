@@ -48,6 +48,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
   - 逐段核 own、incoming、冲突解决、内部及未知 merge。固定 head 的配置决定三路分类，Fact 另核 base 规则。
   - 不接受删项副本、独立命令或过期计划。发现漂移时指出差项并保留原件，回原入口重取。target 再前进时先合回。
   - 未通过轮沿用原 base。已通过轮按 accepted_head 或 completed_head 开新轮。Review 摘要只证明原 plan.review。
+  - 未绑定完成的上一轮仍以该已验端点为材料左端，从该端点检查本轮增量；不得把已合回的上游 merge 再按纯材料区间拒绝。
 - 按[合流派发与验收](code-review-sharding.md#合流派发与验收)执行。已绑定 run 在 --complete 前须复核 verification.json 和当前 HEAD。
   - 先按[派发响应](code-review-sharding.md#派发响应)读 `result.skip_review`，不能只看 review.action。
     true 时不读包、不绑定、不做 packet 验收。继续适用的 Verify、Fact、增量收敛与目标核查，不产生新父轮。
