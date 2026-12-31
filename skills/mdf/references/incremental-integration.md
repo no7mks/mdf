@@ -59,6 +59,18 @@ python3 "$MDF_ROOT/scripts/mdf.py" incremental-integration --repo "$REPO_ROOT"
   - 父链缺证即停止。已绑定或 superseded 不得退成人工或未绑定完成。
 - incr-cr 将 plan.review 原样传给[分片规划](code-review-sharding.md)的 `--paths-file`，审查本轮改动与冲突修复，复核未解决项。
   主 Agent 汇总并复核修复，按 [code-review](code-review.md) 的增量规则追加结论。
+
+### 区分测试说明与执行配置
+
+- 材料证明和增量计划逐 commit 核对两端的 Git 对象。合流还核对实际结果。保留其他入口的固定验证输入。
+- `docs/system/testing/` 的普通 Markdown 只改正文或 evidence、其他输入不变时按 fact 检查。
+  仍核对目的、测试用例构成、锚点和适用 lint。未登记页无需提供 named suite 命令。
+- 登记页须核对 module 归属、有效命令顺序（commands 优先于 command）、parallel 和可用的 playbook 成员。
+  兼任规则、实现、契约、测试或额外输入的路径不豁免。重复键、特殊文件、解析失败或无法核实的声明须先修正。
+- 执行配置不能作为材料衔接。首次冻结前从已验父轮的 next 审查实际变化，完成 Record 并补验。
+  同步增量走 focused 和 smart。核对 testing_diffs 中的逐笔差异，改后还原也要审，不能作已修证据。
+  按下节执行 smart。命令、并发或成员变化时另执行受影响的 named suite，保留报告。
+
 ### 执行 Verify
 
 按 verify.action 分派，核对 verify.reasons 与固定配置，禁止靠解析中文理由决定动作。

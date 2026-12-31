@@ -9,7 +9,8 @@ from mdf_core.workspace.merge_policy import ancestor
 from .evidence import current_session
 from .fact_rules import declared_rule_paths, load_rule_at_tree, manifest_at_tree, tree_entry
 from .git_evidence import changes
-from .materials import fail, tool_input
+from .materials import fail
+from .testing_inputs import tool_input
 from .scope import selected_diff
 from .worktree import git
 

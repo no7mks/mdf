@@ -136,7 +136,7 @@ def findings(ctx, row, slot, assigned, *, packet_only=False, path="$"):
                 added = ctx.get('repair_added') or ()
                 if (added and old[key].get('path') in added) or old[key]['untouched_path']:
                     plan = ctx['review_plan']
-                    changed = ctx['paths']
+                    changed = [p for p in ctx['paths'] if p not in plan.get('testing_restored', ())]
                     if 'classification' in plan:
                         changed = [entry['path'] for entry in plan['classification']['paths'] if entry['kind'] == 'changed']
                     paths = (*changed, *plan.get('contract_changes', ()))

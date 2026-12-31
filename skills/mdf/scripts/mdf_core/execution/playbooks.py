@@ -47,13 +47,17 @@ def _tracked(repo: Path) -> list[str]:
 def parse_playbook(repo: Path, rel: str, named: set[str]) -> dict[str, Any]:
     from mdf_core.foundation.yamlutil import read_frontmatter
 
-    def invalid(message: str) -> MDFError:
-        return MDFError(f"playbook {rel} {message}", code="invalid_playbook")
-
     try:
         meta, body = read_frontmatter(repo / rel)
     except MDFError as exc:
-        raise invalid(f"frontmatter 无效: {exc}") from exc
+        raise MDFError(f"playbook {rel} frontmatter 无效: {exc}", code="invalid_playbook") from exc
+    return validate_playbook(rel, named, meta, body)
+
+
+def validate_playbook(rel: str, named: set[str], meta: dict, body: str) -> dict[str, Any]:
+    def invalid(message: str) -> MDFError:
+        return MDFError(f"playbook {rel} {message}", code="invalid_playbook")
+
     suites = meta.get("suites")
     if (
         not isinstance(suites, list)

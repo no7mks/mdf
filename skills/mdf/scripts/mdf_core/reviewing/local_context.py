@@ -16,7 +16,7 @@ from .context import context
 from .evidence import EvidenceSession, current_session, json_equal, read_recorded_json, require_same_evidence, verify_originals
 from .prepare import delivery_of, local, options, rule_changes
 from .report import receipts, references_path, require, validate_slot
-from .scope import changed_paths
+from .scope import changed_paths, selected_diff
 from .worktree import git, sha
 
 
@@ -68,6 +68,13 @@ def shard_packet(repo, ctx, slot, *, checked=None):
     for field in ('rule_diffs', 'policy_diffs'):
         if field in plan:
             body[field] = plan[field]
+    patches = [item for path, item in ctx.get('testing_repairs', {}).items() if path in paths]
+    source = plan['integration'] if ctx.get('review_snapshot') else plan
+    for item in source.get('testing_changes', []):
+        if item['path'] in paths:
+            patches.append(dict(item, diff=selected_diff(repo, item['left'], item['head'], [item['path']])))
+    if patches:
+        body['testing_diffs'] = patches
     if plan['dirty']:
         body.update(run_dir=ctx['run_dir'], layers={p: ctx['layers'][p] for p in paths})
     if 'target_ref_oids' in ctx:

@@ -24,6 +24,7 @@ def route(plan, config, previous, moves):
     if 'classification' in plan:
         changed = {p['path'] for p in plan['classification']['paths'] if p['kind'] == 'changed'}
     changed.update(plan.get('contract_changes', ()))
+    changed.difference_update(plan.get('testing_restored', ()))
     for key, finding in old_findings(previous).items():
         path = moves.get(finding['path'], finding['path'])
         recipient = None

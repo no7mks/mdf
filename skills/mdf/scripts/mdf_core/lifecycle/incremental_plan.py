@@ -266,6 +266,11 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     resolution = sorted({p for m in merges for p in m["resolution_paths"] if classify(p) != "material"})
     unknown = [m["commit"] for m in merges if not m["resolution_known"]]
     branch_paths = own_paths if branch_own == own else surface(repo, branch_own)
+    from mdf_core.reviewing.testing_inputs import integration_inputs, testing_page
+    touched = own_paths | up_paths | set(resolution)
+    inputs = integration_inputs(repo, touched, set(own) | incoming, merges)
+    testing = {path for _, _, path in inputs}
+    descriptions = {p for p in touched if testing_page(p)} - testing
     own_code, res_code, up_code = counted_code(own_paths), counted_code(resolution), counted_code(up_paths)
     branch_code = counted_code(branch_paths)
     shared = sorted(set(branch_code) & set(up_code))
@@ -278,14 +283,17 @@ def build_plan(repo, root, data, explicit_base=None, *, explicit_head=None, ref_
     fact_rules = sorted((own_paths | up_paths | raw_resolution) & endpoint_rules)
     reasons = [name for name, hit in (("conflict_resolution", resolution or unknown), ("post_base_code", own_code), ("upstream_code", up_code),
                                       ("interaction", shared), ("module_interaction", interaction_modules),
-                                      ("rules_or_contract_changed", contract)) if hit]
+                                      ("rules_or_contract_changed", contract), ("testing_inputs", testing)) if hit]
     review = {"action": "skip" if not reasons else "focused", "reasons": reasons, "diff_range": f"{base}..{head}",
-              "paths": sorted(set(own_code) | set(up_code) | set(res_code) | set(shared) | set(module_files)),
+              "paths": sorted(set(own_code) | set(up_code) | set(res_code) | set(shared) | set(module_files) | testing),
               "interaction": {"files": shared, "modules": interaction_modules, "unknown_merges": unknown, "upstream": up_code,
                               "branch_paths": sorted(p for p in branch_code if set(config.modules_for_paths(repo, [p]))
                                                      & set(interaction_modules))},
               "unknown_merges": unknown, "own_commits": own, "incoming_commits": sorted(incoming), "merges": merges}
-    verify = verify_scope(repo, config, own_paths | set(resolution), up_paths, branch_paths, set(contract))
+    if inputs:
+        review["testing_changes"] = [dict(left=a, head=b, path=p) for a, b, p in inputs]
+    verify = verify_scope(repo, config, (own_paths | set(resolution)) - descriptions, up_paths - descriptions,
+                          branch_paths - descriptions, set(contract))
     facts = sorted(p for p in own_paths | up_paths | set(resolution) if classify(p) == "fact")
     contract_paths = {p for p in own_paths | up_paths | raw_resolution
                       if any(module.contract(p) for module in config.modules.values())}

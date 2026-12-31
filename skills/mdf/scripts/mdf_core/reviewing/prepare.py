@@ -202,6 +202,16 @@ def _local(repo, against=None, force=False, initial_base=None, *, single=False, 
             from .rule_review import direct_input
             selected.update(d['path'] for d in evidence.get('policy_diffs', [])
                             if d['path'] in changed and direct_input(d['path'], [config]))
+    check_tail = anchor and not (against or single or frozen or dirty) and bool(anchor.get('link') or evidence)
+    if data and not dirty and frozen is None and (repair or not (against or single)):
+        from .rule_review import ordinary_changes
+        from .testing_inputs import input_changes
+        changes = input_changes(repo, ordinary_changes(repo, left, head))
+        if changes:
+            evidence['testing_changes'] = [dict(left=a, head=b, path=p) for a, b, p in changes]
+            if selected is None:
+                selected = review_paths(changed_paths(repo, left, head), config)
+            selected = set(selected) | {path for _, _, path in changes}
     required = force or bool(evidence.keys() & {'rule_diffs', 'policy_diffs'})
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
                     review_snapshot=snap, history_verified=history_verified,
@@ -215,7 +225,7 @@ def _local(repo, against=None, force=False, initial_base=None, *, single=False, 
         plan.pop('plan_sha256')
         plan.update(evidence)
         plan['plan_sha256'] = digest(plan)
-    if anchor and not (against or single or frozen or dirty) and (anchor.get('link') or evidence):
+    if check_tail:
         from .rechecks import ordinary_tail
         ordinary_tail(repo, checked, head, data, plan, covered)
     if special:

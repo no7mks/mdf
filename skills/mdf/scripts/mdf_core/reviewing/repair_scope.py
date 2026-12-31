@@ -5,6 +5,7 @@ from mdf_core.lifecycle.incremental_plan import classify
 from .fact_rules import rule_paths_at
 from .incremental_route import old_findings
 from .scope import review_document
+from .testing_inputs import testing_page
 from .worktree import git
 
 
@@ -13,7 +14,7 @@ def added_paths(repo, left, head, config, changed, selected, contracts, previous
     rules = rule_paths_at(repo, left, required=True) | rule_paths_at(repo, head, required=True)
     blocked = set(selected) | set(contracts) | rules
     return sorted(path for path in (set(changed) - blocked) & findings
-                  if classify(path) == 'code' and not review_document(path) and not config.is_ignored(path))
+                  if not config.is_ignored(path) and (testing_page(path) or classify(path) == 'code' and not review_document(path)))
 
 
 def _hunk_lines(patch):
@@ -80,6 +81,8 @@ def added_resolved_ok(evidence, finding_path, reviewed, lines):
     hits = [(path, line) for path in reviewed for line in cited_lines(evidence, path)]
     if not hits:
         return False
+    if testing_page(finding_path):
+        return any(path == finding_path and path in lines and _changed_line(lines[path], line) for path, line in hits)
     own = lines.get(finding_path) or {}
     if own.get('textless'):
         return any(_textless_hit(finding_path, path, line, lines) for path, line in hits)
