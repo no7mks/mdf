@@ -8,6 +8,7 @@
 
 - 普通交付和 against 默认覆盖 sourceset 内未忽略的实现变更。先从全部变更提取 `contract_changes`，包括 sourceset 外的契约。
   - 本地 clean 交付另审[测试执行配置变化](incremental-integration.md#区分测试说明与执行配置)。说明页的修复范围见下文。
+  - 已落盘轮次的历史重放沿用该轮 plan 记录的选集并核验证据；新派发使用当前测试说明页规则。
 - 合流与 catch-up 将 plan.review 原样另存为 JSON，用 `--paths-file` 传给 prepare 和 packet。
   - 保留无归属脚本、CI、lockfile、冲突解决、共享路径与交互面。净 patch 为空时核对 commit、merge 与规则证据。
   - 只补审固定范围，不退勾、不扩大到整条分支。

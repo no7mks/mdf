@@ -21,14 +21,15 @@ def pointers(slot, config, files, contracts):
 
 def freeze(repo, left, head, config, rules, *, roster=None, single=False, waive=False, dirty=False, required=False,
            frozen=None, previous=None, prior_plan=None, rules_changed=False, review_snapshot=None, history_verified=False,
-           selected=None, repair=False, planned=None):
+           selected=None, repair=False, planned=None, testing_pages=True):
     changed = changed_paths(repo, left, head, dirty)
     contracts = sorted(p for p in changed if any(m.contract(p) for m in config.modules.values()))
     selected_paths = sorted(set(selected)) if selected is not None else (
         sorted(set(frozen['paths'])) if frozen is not None else review_paths(changed, config))
     added = []
     if repair and not dirty and previous and frozen is None:
-        added = added_paths(repo, left, head, config, changed, selected_paths, contracts, previous)
+        added = added_paths(repo, left, head, config, changed, selected_paths, contracts, previous,
+                            testing_pages=testing_pages)
     paths = sorted(set(selected_paths) | set(added))
     rows, patches, files = measure_changes(repo, left, head, set(paths) | set(contracts), dirty)
     # 只复用普通历史层的纯计算。diff、属性、树项和补审范围必须先重新取证。
