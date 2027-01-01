@@ -59,15 +59,60 @@ def test_ci_defer_escalate_and_history(python_exe, tmp_path):
     row = latest['reviewers'][0]
     row['previous_findings'][0].update(state='reopened', evidence=path + ':2 新消费者破坏契约')
     row['findings'] = [b]
-    latest.update(decision='needs-review', adjudications=report['adjudications'])
-    assert validate(third, latest)['valid']
-    with pytest.raises(MDFError):
-        replay(repo, latest)
+    kept = deepcopy(latest)
+    kept.update(decision='pass', adjudications=report['adjudications'])
+    assert validate(third, kept)['decision'] == 'pass'
     latest.update(decision='changes_requested', adjudications=[dict(accept(b), impact_priority=1, impact_basis='新增消费者无回退')])
+    assert validate(third, latest)['decision'] == 'changes_requested'
     assert replay(repo, latest) == third['review_plan']
     latest['history'][0]['adjudications'][1]['disposition'] = 'must_fix'
     with pytest.raises(MDFError):
         replay(repo, latest)
+
+
+def test_ci_new_doc_id_keeps_deferred_p2(python_exe, tmp_path):
+    repo, base = feature_context(python_exe, tmp_path, local_repo(tmp_path))
+    path = 'src/value.py'
+    (repo / path).write_text('accept = n > 0\n')
+    commit(repo)
+    first = next_round(repo, base)
+    prior = passing(first)
+    old = dict(finding('r1-r1-f1', path), priority=2, trigger='默认标签重复', impact='局部维护成本')
+    prior['reviewers'][0]['findings'] = [old]
+    prior.update(decision='pass', adjudications=[dict(accept(old), disposition='follow_up')])
+    assert validate(first, prior)['decision'] == 'pass'
+    (repo / path).write_text('accept = n > 0\n# ADR 生效边界待写\n')
+    commit(repo)
+    second = next_round(repo, base, prior)
+    mid = passing(second)
+    row = mid['reviewers'][0]
+    row['previous_findings'][0].update(state='deferred', evidence=path + ':1 调用方与影响未变')
+    doc = dict(finding('r2-r1-f1', path), priority=2, trigger='ADR 生效边界不清', impact='文档口径冲突')
+    row['findings'] = [old, doc]
+    mid.update(decision='changes_requested', adjudications=[
+        dict(accept(old), disposition='follow_up'), dict(accept(doc), disposition='must_fix')])
+    assert validate(second, mid)['decision'] == 'changes_requested'
+    (repo / path).write_text('accept = n > 0\n# ADR 自本提交生效，旧调用仍待跟进\n')
+    commit(repo)
+    third = next_round(repo, base, mid)
+    done = passing(third)
+    row = done['reviewers'][0]
+    states = {item['id']: item for item in row['previous_findings']}
+    states[old['id']].update(state='deferred', evidence=path + ':1 调用未扩大，旧 P2 仍待跟进')
+    states[doc['id']].update(state='resolved', evidence=path + ':2 ADR 已写生效边界')
+    row['findings'] = [old]
+    done.update(decision='pass', adjudications=[dict(accept(old), disposition='follow_up')])
+    assert validate(third, done)['decision'] == 'pass'
+    assert states[old['id']]['state'] == 'deferred'
+    assert done['adjudications'][0]['disposition'] == 'follow_up'
+    waived = deepcopy(done)
+    for item in waived['reviewers'][0]['previous_findings']:
+        if item['id'] == old['id']:
+            item.update(state='not_applicable', evidence=path + ':1 文档已修')
+    waived['reviewers'][0]['findings'] = []
+    waived['adjudications'] = []
+    with pytest.raises(MDFError, match='反证核实'):
+        validate(third, waived)
 
 
 @pytest.mark.parametrize('priority', [0, 1, 2, 3])

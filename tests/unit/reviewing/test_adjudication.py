@@ -23,6 +23,16 @@ def accepted(key, level):
                 impact_basis='消费方已有回退', reason='只有可选标签受影响', disposition='follow_up', evidence=['src/tag.py:2'])
 
 
+def local_fields(item, original):
+    return dict(item, reproduction='static', reproduction_result='静态证据，未构造红测',
+                processing_priority=min(3, original + 1))
+
+
+def report_for(old, state, item, evidence):
+    row = dict(previous_findings=[dict(id=old['id'], state=state, evidence=evidence)], findings=[old])
+    return dict(reviewers=[row], boundary_review=dict(previous_findings=[], findings=[]), adjudications=[item], closures=[])
+
+
 def test_summary_limit_and_mixed_dispositions():
     item = accepted('r1-r1-f1', 2)
     report = dict(adjudications=[item])
@@ -35,7 +45,7 @@ def test_summary_limit_and_mixed_dispositions():
 
 @pytest.mark.parametrize('level', [2, 3])
 @pytest.mark.parametrize('state', ['deferred', 'reopened'])
-def test_prior_follow_up_is_not_permission_to_pass(level, state):
+def test_prior_follow_up_can_pass_when_deferred_or_reopened(level, state):
     key = 'r1-r1-f1'
     old = dict(id=key, priority=1, path='src/tag.py', line=2, trigger='无标签', evidence='src/tag.py:2', impact='局部')
     prior = accepted(key, level)
@@ -45,7 +55,7 @@ def test_prior_follow_up_is_not_permission_to_pass(level, state):
     row = dict(previous_findings=[dict(id=key, state=state, evidence='src/tag.py:2 新调用方有回退')], findings=[old])
     report = dict(reviewers=[row], boundary_review=dict(previous_findings=[], findings=[]), adjudications=[item], closures=[])
     assert findings(ctx, row, 'r1', [old]) == ({key} if state == 'reopened' else set())
-    assert outcome(plan, report) == ('needs-review' if state == 'reopened' else 'pass')
+    assert outcome(plan, report) == 'pass'
     item.update(disposition='must_fix', reason='本轮要求保留标签')
     assert outcome(plan, report) == 'changes_requested'
     if state == 'deferred':
@@ -54,6 +64,44 @@ def test_prior_follow_up_is_not_permission_to_pass(level, state):
             plan['parent_adjudications']['r1'][key] = invalid
             with pytest.raises(MDFError, match='父轮'):
                 findings(ctx, row, 'r1', [old])
+
+
+@pytest.mark.parametrize('local', [False, True])
+@pytest.mark.parametrize('level', [2, 3])
+@pytest.mark.parametrize('disposition', ['follow_up', 'disproved'])
+def test_reopened_p2_p3_can_follow_up_or_disprove(local, level, disposition):
+    key = 'r1-r1-f1'
+    old = dict(id=key, priority=level, path='src/tag.py', line=2, trigger='无标签', evidence='src/tag.py:2', impact='局部')
+    if disposition == 'follow_up':
+        item = dict(accepted(key, level), impact_basis='', reason='调用未扩大，继续延期')
+        expected = 'pass'
+    else:
+        item = dict(id=key, decision='rejected', needs_reproduction=False, impact_priority=None, impact_basis='',
+                    reason='调用方保证非空，原触发不成立', disposition='disproved', evidence=['src/tag.py:2'])
+        expected = 'pass'
+    if local:
+        item = local_fields(item, level)
+    plan = dict(parent_adjudications={'r1': {key: accepted(key, level)}}, round_number=2)
+    report = report_for(old, 'reopened', item, 'src/tag.py:2 文档未重述，调用未扩大')
+    assert outcome(plan, report, local=local) == expected
+    assert report['adjudications'][0]['disposition'] == disposition
+    assert report['adjudications'][0]['reason'] and report['adjudications'][0]['evidence']
+
+
+@pytest.mark.parametrize('local', [False, True])
+@pytest.mark.parametrize('level', [0, 1])
+def test_reopened_actual_p0_p1_must_fix(local, level):
+    key = 'r1-r1-f1'
+    old = dict(id=key, priority=level, path='src/tag.py', line=2, trigger='无标签', evidence='src/tag.py:2', impact='主路径失败')
+    item = dict(accepted(key, level), impact_basis='', disposition='follow_up', reason='试图延期')
+    if local:
+        item = local_fields(item, level)
+    plan = dict(parent_adjudications={'r1': {}}, round_number=2)
+    report = report_for(old, 'reopened', item, 'src/tag.py:2 主路径仍失败')
+    with pytest.raises(MDFError, match='高影响不能待跟进'):
+        outcome(plan, report, local=local)
+    item.update(disposition='must_fix', reason='实际高影响必须修复')
+    assert outcome(plan, report, local=local) == 'changes_requested'
 
 
 def test_cannot_close_accepted_finding_without_owner_counterevidence():

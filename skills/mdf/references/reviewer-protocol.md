@@ -86,8 +86,12 @@
 - resolved 须实际消除。not_applicable 须有反证推翻原前提。仅文件未改、未看到调用方、问题轻微或只有位置均不足以关闭。关闭项不重列。
 - deferred 仅限 parent_adjudications 已 accepted、impact_priority 为 2/3、follow_up 且无需复现。
   核实调用方、配置、共享状态、测试与契约后，说明为何仍可延后。变化后仍成立须解释。
-- reopened 用于未修、修复不完整、反证或影响变化使旧依据失效。说明当前触发路径。未纠正前不能 pass。
+  无新 diff、新调用路径或反证时，不得把已延期项标为 reopened。
+- reopened 用于未修、修复不完整、反证或影响变化使旧依据失效。说明当前触发路径。
+  新代码扩大调用或新证据推翻旧前提时，原 ID 可 reopened 并阻断。
+  新文档、过渡规则或配置口径义务另立本轮新 ID，修完即 resolved，不得并入已延期旧项。
 - 两种保留项均在 findings 保留原 ID、原 priority 和完整证据，不占新序号。驳回无新反证应核对旧决定后记不适用。
+  无新 diff、新调用路径或反证时，不得重开已证伪项。
 - 隔轮新事实使已关闭项复现，报本轮新 ID 并追溯原 ID、轮次与新证据。独立回归和重大遗漏照报。
 
 ## 独立报告
@@ -110,11 +114,15 @@ mode=against 使用 [独立报告 schema](../assets/templates/against-review-rep
 - accepted 按实际影响填 0–3。改级时 impact_basis 须解释原判断、核实后的触发边界、变化事实和证据，未改级填空字符串。
   无测试、未复现或其他人没提均不足以改级。原 P0/P1 真问题有据核实为局部影响时可采纳并直接待跟进。
 - 实际 P0/P1 必须 must_fix。P2/P3 有当轮必修依据也可 must_fix，否则说明 follow_up 去向。
+- 本地与 CI 使用同一套裁定规则。reopened 的实际 P2/P3 在完整理由和定位证据下可裁成 follow_up；
+  有反证且 rejected 时可裁成 disproved。裁定写入现有 adjudications。下轮继承最新留痕；
+  父轮重新成为合格 follow_up 后，调用未扩大的旧 P2/P3 仍可 deferred。
 - rejected 必须有反证，记 disproved。待核记 needs-review、pending。两者 impact_priority 为 null。
 - 曾采纳转 not_applicable 须在 closures 逐 ID 核实，给 id、reason、evidence 说明反证如何推翻原依据。不得伪造 finding。
-- 执行失败为 error。需复现、待核、incomplete 非空或状态错标优先 needs-review。reopened 与非必修、deferred 与驳回冲突时均待核。
+- 执行失败为 error。需复现、待核、incomplete 非空或状态错标优先 needs-review。deferred 与驳回冲突时待核。
   单次 CI 在 incomplete 列错标 ID、原状态、矛盾及证据，保留回执，退出非零，不循环。仅旧项误关也照此办理。
-- 其余任一 must_fix 则 changes_requested，包括有必修依据的 deferred。仅余有据延后、驳回或关闭则 pass，允许零项。
+- 其余任一 must_fix 则 changes_requested，包括有必修依据的 deferred 与 reopened。
+  仅余有据延后、驳回、关闭，或将 reopened 按上款裁成 follow_up / disproved 则 pass，允许零项。
 - CI 不做本地复现降级。复现和修复交开发侧。仅完整 pass 或 changes_requested 可作父轮，保留固定 delivery_base。
   CI 留 SHA，交付终稿正文无 SHA。父 PR 返工备注按 Record 保留。
 

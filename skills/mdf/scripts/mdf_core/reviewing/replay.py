@@ -222,6 +222,40 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
                 )
 
 
+def recorded_creation_rules(root: Path, ctx: dict, saved: dict, session: EvidenceSession | None):
+    """已落盘轮次的规则取自该轮 plan.json；缺记录的旧包才从同分片集合复原并核对其哈希与开销。"""
+    if "rules" in saved:
+        return saved["rules"]
+    from .capacity import serialized
+    from .prompts import remaining_rules
+
+    if not saved["plan"]["slots"]:
+        return ctx["rules"]
+    first = None
+    for slot in saved["plan"]["slots"]:
+        shard = read_recorded_json(root / f"shard-{slot['slot_id']}.json", session, consumer="shard_files")
+        if first is None:
+            first = shard
+            continue
+        require(shard.get("rules") == first.get("rules") and shard.get("rules_content_sha256") == first.get("rules_content_sha256"),
+                f"{root} 分片输入被修改，槽位 {slot['slot_id']}")
+    require(first is not None and isinstance(first.get("rules"), dict) and "mdf" in first["rules"], f"{root} 分片集合不符")
+    current = ctx["rules"]
+    if digest(current) == first.get("rules_content_sha256"):
+        return current
+    saved_mdf, current_mdf = first["rules"]["mdf"], current["mdf"]
+    trimmed = remaining_rules(current_mdf) if ctx.get("hub_overhead") else current_mdf
+    if saved_mdf in (current_mdf, trimmed):
+        rules = current
+    else:
+        require("## 执行边界" in current_mdf and "## 执行边界" in saved_mdf, f"{root} 分片输入被修改")
+        rules = dict(current, mdf=current_mdf.split("## 执行边界", 1)[0] + "## 执行边界" + saved_mdf.split("## 执行边界", 1)[1])
+    require(digest(rules) == first.get("rules_content_sha256"), f"{root} 分片输入被修改")
+    overhead = (saved["plan"].get("size") or {}).get("fixed_overhead_bytes")
+    require(overhead is None or serialized(rules) == overhead, f"{root} 审查计划或快照漂移")
+    return rules
+
+
 def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, session: EvidenceSession | None = None,
                          checked: dict | None = None, historical: bool = False, check_artifacts: bool = False,
                          run_dir: Path | None = None) -> None:
@@ -233,6 +267,7 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
         require(not any(p.is_symlink() for p in root.rglob("*")), f"派发输入不得含 symlink {root}")
     saved = read_recorded_json(root / "plan.json", session, consumer="plan_file")
     require(json_equal(record, saved), f'{root} 审查计划或快照漂移，轮次 {plan["round_number"]}，规则 {plan["rules_sha256"]}')
+    ctx["rules"] = recorded_creation_rules(root, ctx, saved, session)
     if plan.get("abandoned"):
         switch_body = read_recorded_json(root.parent / ".review-switch.json", session, consumer="preserved_switch")
         expected_switch = dict(abandoned=plan["abandoned"], plan_sha256=record["plan_sha256"], record_sha256=digest(record))
@@ -246,9 +281,9 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
     for slot in plan["slots"]:
         key = slot["slot_id"]
         expected_packet = local_context.shard_packet(repo, ctx, slot, checked=checked)
-        ctx["packets"][key] = expected_packet
         with validate_before_stamps(session) as pending:
             actual_shard = read_recorded_json(root / f"shard-{key}.json", session, consumer="shard_files", pending_stamps=pending)
+            ctx["packets"][key] = expected_packet
             require(json_equal(actual_shard, expected_packet), f'{root} 分片输入被修改，槽位 {key}')
     packet_files.index_files(root, ctx)
     index_files, shard_files = sorted(root.glob("index-*.json")), sorted(root.glob("shard-*.json"))
@@ -423,6 +458,14 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
 
     ctx["snapshot_digest"] = stamp
     plan = ctx["review_plan"]
+    if saved and plan.get("rules_sha256") == saved["plan"].get("rules_sha256"):
+        saved_overhead = (saved["plan"].get("size") or {}).get("fixed_overhead_bytes")
+        if saved_overhead is not None and plan.get("size", {}).get("fixed_overhead_bytes") != saved_overhead:
+            plan["size"] = dict(plan["size"], fixed_overhead_bytes=saved_overhead)
+            plan.pop("plan_sha256", None)
+            plan["plan_sha256"] = digest(plan)
+    if saved and "rules" in saved:
+        ctx["rules"] = saved["rules"]
     if not context_file:
         ctx["hub_overhead"] = local_context.review_overhead(repo, root, delivery, data["slug"] if data else "", plan, stamp)
     prior_clear = None if ctx.get("review_snapshot") or (request["single"] and request["against"]) else ctx.get("clear_commit")
@@ -430,6 +473,8 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
                   prior_clear=prior_clear, context_file=context_file, context_sha256=ctx.get("context_sha256"),
                   snapshot_digest=stamp, left=plan["left"], head=plan["head"], rules_sha256=plan["rules_sha256"],
                   plan_sha256=plan["plan_sha256"], dirty=plan["dirty"])
+    if plan.get("mode") != "skip" and (not saved or "rules" in saved):
+        record["rules"] = ctx["rules"]
     if delivery and not context_file:
         complete = not (request["against"] or request["single"] or request["frozen"])
         if root.name == "repair":
