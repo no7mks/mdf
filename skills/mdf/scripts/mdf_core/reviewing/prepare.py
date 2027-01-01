@@ -203,7 +203,9 @@ def _local(repo, against=None, force=False, initial_base=None, *, single=False, 
             selected.update(d['path'] for d in evidence.get('policy_diffs', [])
                             if d['path'] in changed and direct_input(d['path'], [config]))
     check_tail = anchor and not (against or single or frozen or dirty) and bool(anchor.get('link') or evidence)
-    if data and not dirty and frozen is None and (repair or not (against or single)):
+    from .testing_inputs import recorded_testing_selection
+    testing_pages = recorded_testing_selection(saved, repair=repair)
+    if data and not dirty and frozen is None and (repair or not (against or single)) and testing_pages:
         from .rule_review import ordinary_changes
         from .testing_inputs import input_changes
         changes = input_changes(repo, ordinary_changes(repo, left, head))
@@ -216,7 +218,7 @@ def _local(repo, against=None, force=False, initial_base=None, *, single=False, 
     review = freeze(repo, left, head, config, rules, roster=roster, dirty=dirty, required=required, single=single,
                     review_snapshot=snap, history_verified=history_verified,
                     waive=waive, frozen=frozen, rules_changed=changed_rules, previous=previous, prior_plan=prior_plan,
-                    selected=selected, repair=repair, planned=planned)
+                    selected=selected, repair=repair, planned=planned, testing_pages=testing_pages)
     plan = review['review_plan']
     if recovery:
         evidence['recovery'] = recovery

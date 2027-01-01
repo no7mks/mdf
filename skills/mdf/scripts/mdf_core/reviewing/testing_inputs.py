@@ -15,6 +15,18 @@ def testing_page(path):
     return path.startswith(SUITE_DOC_DIR + '/') and path.endswith('.md')
 
 
+def recorded_testing_selection(saved, *, repair=False):
+    """新派发用当前测试说明页规则；重放已落盘轮次时沿用该轮 plan 记录的选集。"""
+    if saved is None:
+        return True
+    plan = saved.get('plan') or {}
+    if 'testing_changes' in plan or 'testing_restored' in plan:
+        return True
+    if repair:
+        return any(testing_page(path) for slot in plan.get('slots') or [] for path in slot.get('paths') or [])
+    return False
+
+
 def tool_input(config, path):
     for module in config.modules.values():
         for suite in (module.quick, module.smoke, module.release):

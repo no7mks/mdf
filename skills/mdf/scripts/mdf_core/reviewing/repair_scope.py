@@ -9,12 +9,13 @@ from .testing_inputs import testing_page
 from .worktree import git
 
 
-def added_paths(repo, left, head, config, changed, selected, contracts, previous):
+def added_paths(repo, left, head, config, changed, selected, contracts, previous, *, testing_pages=True):
     findings = {item['path'] for item in old_findings(previous).values()}
     rules = rule_paths_at(repo, left, required=True) | rule_paths_at(repo, head, required=True)
     blocked = set(selected) | set(contracts) | rules
     return sorted(path for path in (set(changed) - blocked) & findings
-                  if not config.is_ignored(path) and (testing_page(path) or classify(path) == 'code' and not review_document(path)))
+                  if not config.is_ignored(path) and (
+                      (testing_pages and testing_page(path)) or classify(path) == 'code' and not review_document(path)))
 
 
 def _hunk_lines(patch):
