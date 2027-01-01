@@ -196,6 +196,7 @@ python3 "$MDF_ROOT/scripts/mdf.py" review-packet --repo "$REPO_ROOT" --stage ver
   - 真空 diff 仍有旧项时保留一个空路径、空 module 的 2A 槽。旧项全交 2B，不得判已修。
 - 每项恰好复核一次。resolved 或 not_applicable 要有可定位证据。untouched_path 解决须引用本轮变化路径，含 sourceset 外的契约。
   deferred 与 reopened 均保留原 ID、级别和完整证据，不占新序号。仅前者可按[裁定规则](reviewer-protocol.md#影响与复核)继续延后。
+  reopened 由裁定方按同一规则决定 must_fix、follow_up 或 disproved。
   各槽或页的 parent_adjudications 与旧项并列，按 ID 提供父裁定摘要，单条最多 512 B。未决和缺失不等于已延后。
 - 修复提交后用 `--against <原审查 HEAD> --single-incremental --output-dir <run>/repair` 重走两阶段，复核旧项并只审本轮变化及本轮边界。
   - 修复须触及上轮 finding 或结果为 finding 的边界所指文件，含证据引用、契约、边界两端和精确移动目标。

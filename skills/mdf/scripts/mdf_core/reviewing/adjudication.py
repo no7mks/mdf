@@ -38,8 +38,7 @@ def evidence(item, key):
 
 
 def conflict(state, item):
-    return ((state == 'reopened' and item['disposition'] in ('follow_up', 'disproved'))
-            or (state == 'deferred' and item['decision'] == 'rejected'))
+    return state == 'deferred' and item['decision'] == 'rejected'
 
 
 def outcome(plan, report, *, pending=False, local=False):

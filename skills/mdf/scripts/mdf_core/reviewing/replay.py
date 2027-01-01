@@ -222,6 +222,19 @@ def verify_existing_artifacts(repo: Path, root: Path, ctx: dict, *, record: dict
                 )
 
 
+def recorded_protocol_packet(expected, actual):
+    """已落盘分片沿用创建时的协议原文；当前 Core 协议只用于新派发。"""
+    if expected.get("rules") == actual.get("rules") and expected.get("rules_content_sha256") == actual.get("rules_content_sha256"):
+        return expected
+    body = {key: value for key, value in expected.items() if key != "packet_sha256"}
+    if "rules" in actual:
+        body["rules"] = actual["rules"]
+    if "rules_content_sha256" in actual:
+        body["rules_content_sha256"] = actual["rules_content_sha256"]
+    body["packet_sha256"] = digest(body)
+    return body
+
+
 def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, session: EvidenceSession | None = None,
                          checked: dict | None = None, historical: bool = False, check_artifacts: bool = False,
                          run_dir: Path | None = None) -> None:
@@ -246,9 +259,10 @@ def verify_existing_pack(repo: Path, root: Path, ctx: dict, record: dict, *, ses
     for slot in plan["slots"]:
         key = slot["slot_id"]
         expected_packet = local_context.shard_packet(repo, ctx, slot, checked=checked)
-        ctx["packets"][key] = expected_packet
         with validate_before_stamps(session) as pending:
             actual_shard = read_recorded_json(root / f"shard-{key}.json", session, consumer="shard_files", pending_stamps=pending)
+            expected_packet = recorded_protocol_packet(expected_packet, actual_shard)
+            ctx["packets"][key] = expected_packet
             require(json_equal(actual_shard, expected_packet), f'{root} 分片输入被修改，槽位 {key}')
     packet_files.index_files(root, ctx)
     index_files, shard_files = sorted(root.glob("index-*.json")), sorted(root.glob("shard-*.json"))
@@ -423,6 +437,12 @@ def prepare_layer(repo: Path, root: Path, request: dict, context_file: str | Non
 
     ctx["snapshot_digest"] = stamp
     plan = ctx["review_plan"]
+    if saved and plan.get("rules_sha256") == saved["plan"].get("rules_sha256"):
+        saved_overhead = (saved["plan"].get("size") or {}).get("fixed_overhead_bytes")
+        if saved_overhead is not None and plan.get("size", {}).get("fixed_overhead_bytes") != saved_overhead:
+            plan["size"] = dict(plan["size"], fixed_overhead_bytes=saved_overhead)
+            plan.pop("plan_sha256", None)
+            plan["plan_sha256"] = digest(plan)
     if not context_file:
         ctx["hub_overhead"] = local_context.review_overhead(repo, root, delivery, data["slug"] if data else "", plan, stamp)
     prior_clear = None if ctx.get("review_snapshot") or (request["single"] and request["against"]) else ctx.get("clear_commit")

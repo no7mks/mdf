@@ -142,3 +142,55 @@ def test_revision_cas_and_replay(python_exe, tmp_path):
     changed['revisions'][0]['request']['basis'] = '篡改'
     save(file, changed)
     assert packet(exe, repo, run / 'next').returncode
+
+
+def retain(exe, repo, run, item, state, evidence):
+    def reply(packet_row, row):
+        row['previous_findings'] = []
+        for old in packet_row['assigned_previous_findings']:
+            still = old['id'] == item['id']
+            row['previous_findings'].append(dict(id=old['id'], state=state if still else 'resolved',
+                                                 evidence=evidence if still else old['path'] + ':1 已关闭'))
+            if still:
+                row['findings'] = [item]
+        save(run / 'reports' / (row['id'] + '.json'), row)
+
+    shard = read(run / 'shard-r1.json')
+    reply(shard, answer(shard))
+    if payload(packet(exe, repo, run, '--stage', 'boundary'))['result']['boundary_required']:
+        page = read(run / 'boundary-packet.json')
+        reply(page, respond(page))
+
+
+def test_reopened_p2_follow_up_then_next_round_can_defer(python_exe, tmp_path):
+    exe = python_exe
+    _, repo, _ = started(exe, tmp_path)
+    path = 'src/own.py'
+    (repo / path).write_text('valid = value > 0; label = "x"; other = "x"\n')
+    commit(repo)
+    run = tmp_path / 'first'
+    payload(packet(exe, repo, run))
+    item = first(exe, repo, run, path, 'r1', 2)
+    assert adjudicate(exe, repo, run)['decision'] == 'changes_requested'
+    left = sha(repo)
+    (repo / path).write_text('valid = value >= 0; label = "x"; other = "x"\n')
+    commit(repo)
+    repair = run / 'repair'
+    payload(packet(exe, repo, repair, '--single-incremental', '--against', left))
+    follow(exe, repo, repair, item)
+    assert payload(record(exe, repo, run))['result']['recorded']
+    (repo / path).write_text('valid = value >= 0; label = "x"; other = "x"\n# ADR 待补\n')
+    commit(repo)
+    nxt = repair / 'next'
+    payload(packet(exe, repo, nxt))
+    retain(exe, repo, nxt, item, 'reopened', path + ':1 文档未写生效边界，调用未扩大')
+    assert adjudicate(exe, repo, nxt)['decision'] == 'pass'
+    saved = read(nxt / 'adjudications.json')['revisions'][-1]['request']['adjudications']
+    kept, = [row for row in saved if row['id'] == item['id']]
+    assert kept['disposition'] == 'follow_up' and kept['reason'] and kept['evidence']
+    assert payload(record(exe, repo, nxt))['result']['recorded']
+    later = nxt / 'next'
+    payload(packet(exe, repo, later))
+    retain(exe, repo, later, item, 'deferred', path + ':1 调用未扩大，继续延期')
+    assert adjudicate(exe, repo, later)['decision'] == 'pass'
+    assert payload(record(exe, repo, later))['result']['recorded']
