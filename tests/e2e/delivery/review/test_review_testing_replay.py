@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from mdf_core.foundation.errors import MDFError
+from mdf_core.lifecycle.delivery_state import digest
 from mdf_core.reviewing.replay import replay_repair_ancestry
 from mdf_test_support import payload
 from support_delivery import commit
@@ -222,3 +223,45 @@ def test_rule_change_still_requires_full_review(python_exe, tmp_path):
     assert saved_next['left'] == start and saved_next['plan']['rules_changed']
     finish(exe, repo, nxt)
     assert payload(record(exe, repo, nxt))['result']['recorded']
+
+
+def reseal(row):
+    body = {key: value for key, value in row.items() if key != 'packet_sha256'}
+    row['packet_sha256'] = digest(body)
+    return row
+
+
+def test_saved_shard_protocol_tamper_is_rejected(python_exe, tmp_path):
+    exe = python_exe
+    _, repo, _ = started(exe, tmp_path)
+    (repo / 'src/own.py').write_text('own = 1\n')
+    commit(repo)
+    full = (tmp_path / 'full').resolve()
+    payload(packet(exe, repo, full))
+    finish(exe, repo, full)
+    payload(record(exe, repo, full))
+    shard_path, receipt = full / 'shard-r1.json', full / 'reports/r1.json'
+    original_shard, original_receipt = read(shard_path), read(receipt)
+    replay(repo, full)
+
+    tampered = dict(original_shard, rules=dict(original_shard['rules'], mdf=original_shard['rules']['mdf'] + '\n篡改'))
+    save(shard_path, reseal(tampered))
+    save(receipt, dict(original_receipt, packet_sha256=tampered['packet_sha256']))
+    with pytest.raises(MDFError, match='分片|漂移'):
+        replay(repo, full)
+    save(shard_path, original_shard)
+    save(receipt, original_receipt)
+
+    tampered = dict(original_shard, rules_content_sha256='0' * 64)
+    save(shard_path, reseal(tampered))
+    save(receipt, dict(original_receipt, packet_sha256=tampered['packet_sha256']))
+    with pytest.raises(MDFError, match='分片|漂移'):
+        replay(repo, full)
+    save(shard_path, original_shard)
+    save(receipt, original_receipt)
+
+    save(shard_path, dict(original_shard, packet_sha256='0' * 64))
+    with pytest.raises(MDFError, match='分片|漂移'):
+        replay(repo, full)
+    save(shard_path, original_shard)
+    replay(repo, full)
