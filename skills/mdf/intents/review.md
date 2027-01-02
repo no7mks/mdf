@@ -1,15 +1,21 @@
 # Independent Review
 
 Use this Intent for a standalone request or a Review during delivery.
+If IG calls this Intent, follow [Independent Review for IG](../references/ig-review.md) as a standalone request.
 A standalone Review grants no permission to modify, merge or release anything.
 If the caller requests only Test or Fact Review, answer only that question.
 Do not claim a complete business CR on that basis.
+For a standalone Fact request, release facts or a Full Fact Review, use [Maintain and check facts](../references/fact.md).
 
 ## Prepare the request
+
+Before requesting Review, the author must [maintain the affected facts](../references/fact.md).
 
 As the lead Agent, obtain independent local CR for every business change.
 This includes `adhoc`, ports and rework, even with `--yolo`.
 For a port, include adaptations on the destination line.
+For an ordinary PR, complete the required local Review before you first mark it Ready.
+If earlier results or decisions exist, use [Recheck a change](../references/recheck.md) to prepare the request.
 
 1. Identify the subject, questions, reusable conclusions and open points.
 2. Select an independent Reviewer who did not write any of the content under review.
@@ -50,6 +56,7 @@ Limit your conclusions to what you actually examined at that time.
 
 After the author commits the changes, compare the actual delivery candidate with the work you reviewed.
 Reuse conclusions that still hold. Check differences and omissions, including earlier commits outside the `dirty` scope.
+To assess candidate changes and determine when to stop, follow [Recheck a change](../references/recheck.md).
 
 ## Examine the impact
 
@@ -59,8 +66,11 @@ For Module or capability declarations, read the [project Reference](../reference
 Use `paths`, `depends_on` and `docs` as clues. Never exclude a consumer because a declaration omits it.
 Even a one-line change to a shared default can affect many callers.
 
+For any change, report deviations from the effective Design. Design approval does not excuse implementation errors.
+If the confirmed Design must change, refer it back to the Design process.
+
 **Report real diagnostics immediately.** During CR, report any actual Notice, Deprecation, Warning or Error in existing evidence, including third-party diagnostics.
-Notify the lead Agent immediately. The lead Agent must send the evidence to verification for a FAIL result.
+Notify the lead Agent or caller immediately. The lead Agent must send the evidence to verification for a FAIL result.
 Do not wait for Test Review. Neither exit code zero nor a prior decision overrides the failure.
 Text such as `0 warnings` alone is no diagnostic.
 
@@ -83,6 +93,8 @@ For a standalone request, return the results to the caller for any further decis
 
 ## Decide on findings
 
+To assess IG reports or identify the subject of an external result, use [Independent Review for IG](../references/ig-review.md).
+
 As the lead Agent, consolidate duplicate findings. Judge each by its evidence and consequences.
 Explain why you require a fix, reject a finding, defer it within your authority or need more evidence.
 Refer substantive disagreements, changes of goal and trade-offs outside your authority to the Owner.
@@ -96,8 +108,10 @@ Never defer the following issues on your own to let delivery proceed.
 - A violation of a requirement that permits no waiver
 - A gap in required Review
 
-For each such problem except missing Review, require a fix and an independent recheck in this round.
 For missing Review, obtain independent coverage of the gap before proceeding.
+For the other problems, check whether the Owner explicitly accepted a waivable risk for later action.
+If so, follow that decision only within its scope. Otherwise, require a fix and an independent recheck in this round.
+On recheck, use [Recheck a change](../references/recheck.md) to decide whether earlier decisions still apply.
 Ask the Owner to decide on risks beyond your authority.
 Respect requirements that permit no waiver. Even after risk acceptance, keep failures visible as FAIL.
 
