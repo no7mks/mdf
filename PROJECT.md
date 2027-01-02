@@ -86,6 +86,9 @@ git log --oneline origin/v5
 若已合入但漏勾，先核实可达性和清理结果，再补填。
 每个 PR Step 交付一个 PR。`S11`、`S21`、`S23` 是检查点，不建空 PR。
 
+先把本步实现计划保存在本地，再交给实现者。
+在[总计划](https://github.com/no7mks/mdf/issues/231)中只保留授权、决策和进度。不要在那里发布每步的实现计划。
+
 ### 2. 建分支和 Draft PR
 
 选定 `B` 和 `WT`。若 Orca 已从最新 `origin/v5` 创建两者，跳过第一条命令。
@@ -101,7 +104,7 @@ mkdir -p .logs
 
 用中文写 Conventional Commit 描述。仅用 `Refs #...` 引用 Issue。
 禁用关闭关键词和界面关联。公开内容不得泄露私有仓信息、内部日志或非公开链接。
-在 `.logs/pr-body.md` 写明目的、范围、排除项、计划和授权链接以及 `Refs #231`。
+在 `.logs/pr-body.md` 写明目的、范围、排除项、授权链接和 `Refs #231`。
 准备好 PR 标题 `TITLE`、Commit 标题 `SUBJECT` 和本次文件列表 `FILES`（Bash 数组）。
 
 完成首个实质改动后立即提交、推送并建 Draft PR。不要创建空 Commit。
@@ -115,6 +118,9 @@ gh pr create -R "$REPO" --draft --base v5 --head "$B" \
 ```
 
 记下 PR 编号 `N`。若创建结果不明，先查已有 PR。
+建好 Draft PR 后，把本步实现计划作为一条 Comment 发到该 PR。
+保留计划作者的署名。在 PR Body 中补上这条 Comment 的链接。
+
 在原分支追加实现和修复。需要集成上游时用 `git merge --no-ff origin/v5`。
 禁用 rebase。非同名分支禁用 ff-only merge。
 
@@ -200,7 +206,7 @@ gh pr merge "$N" -R "$REPO" --merge --match-head-commit "$H" --subject "chore: �
 回读 PR。确认状态为 `MERGED` 且最终 Head 等于 `H`。
 首次自动合入时，确认 `gh pr view` 返回的 `mergedBy.login` 为 `app/github-actions`。
 取 `mergeCommit.oid` 为 `M`。确认 `M` 有两个 parent，第二个为 `H`。
-确认 `H` 从最新 `origin/v5` 可达。只在 `S01` 按[实现计划 §6.4](https://github.com/no7mks/mdf/issues/231#issuecomment-8303473708)探测直接 Push 保护。
+确认 `H` 从最新 `origin/v5` 可达。
 
 ```bash
 gh pr view "$N" -R "$REPO" --json state,mergedBy,mergeCommit,headRefOid
