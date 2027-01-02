@@ -66,7 +66,8 @@ Keep the existing IG and CI triggers, orchestration and merge policy.
 ## Handle a late report
 
 As the lead Agent, first identify the report's subject as above.
-If attribution is unclear, ask the delivery process to resolve it before applying the report.
+For an ordinary PR, [resolve unclear attribution](pr-watch.md#handle-ig-reports) before applying the report.
+For other work, ask the calling delivery process. In a standalone Review, return the evidence to the caller only.
 A report on an old candidate cannot establish coverage, success or failure for the current candidate.
 
 1. Check each substantive risk against the current candidate, including any new call paths.
@@ -75,6 +76,7 @@ A report on an old candidate cannot establish coverage, success or failure for t
 3. If the risk remains, follow “Decide on findings” in the Review Intent.
    If the risk no longer applies, explain the evidence.
 4. If the PR already merged, check the actual Target.
-   For a remaining defect, send its impact to the delivery process for separate action.
+   For a remaining defect on an ordinary PR, [handle it separately](pr-watch.md#handle-defects-after-merge).
+   Otherwise send the impact to the calling delivery process.
 
 IG decides whether to rerun after a report.

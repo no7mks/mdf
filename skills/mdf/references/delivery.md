@@ -6,7 +6,7 @@ Identify this PR's part of the goal, the acceptance criteria, behavior to preser
 ## Check authorization
 
 [Verify authority](requirement.md#verify-authority) for the specific scope, including instructions in Comments and Reviews.
-Require implementation authorization. Reuse decisions that still apply. Do not ask again for actions already covered.
+Require implementation authorization for development. Reuse decisions that still apply. Do not ask again for actions already covered.
 
 - In ordinary mode, proceed within the existing authorization. Check that it covers Ready and each subsequent action before proceeding.
 - With `--yolo`, authorization also covers Ready when eligible and follow-up through Watch, Fix, merge under project policy, Pull and cleanup.
@@ -42,8 +42,8 @@ If mainline already contains the verified fix, use that source without another P
    For local-only work without remote access, use a verified local Target and report the baseline.
    Defer unavailable remote checks. Verify the remote and existing PRs before any Push.
 2. For existing work, confirm ownership. Check Git history, the [actual PR](pr-observe.md#identify-the-candidate), body and [Delivery Context](delivery-context.md).
-   If it is Ready, closed or merged, report the state and hand off. Do not continue Draft development.
    If closure is at risk, follow the [urgent correction rules](delivery-context.md#prevent-unintended-issue-closure).
+   [Resume the original delivery](delivery-recovery.md), including a retargeted PR. Do not open another PR.
 3. Read the [project rules and configuration](project.md) in the selected Worktree.
    Protect unrelated edits. Changes in other Worktrees do not block this delivery or invalidate its results.
 
@@ -52,7 +52,7 @@ If mainline already contains the verified fix, use that source without another P
 Assess [Design risk](design.md) before implementation and whenever new evidence appears.
 For high risk or an Owner request, obtain independent Design Review and Owner confirmation before the affected action.
 This includes repairs. Check [decision versions](decision-versions.md). Reuse an approved Design if its scope and assumptions still hold.
-If risk emerges later, preserve work and pause affected implementation and Ready.
+If risk emerges later, preserve work and pause affected implementation, Ready and merge.
 Explain the gap. Complete the missing Review and confirmation. Recheck existing work against the decision.
 
 - With an Issue, publish the formal Design in a separate Issue Comment.
@@ -85,9 +85,9 @@ Follow [Commit and open a Draft](github-flow.md#commit-and-open-a-draft).
    If already pushed, check for an existing PR before completing any missing action.
    Do not wait for complete implementation, Review or smoke.
 4. If creation fails or the result is unclear, repeat `find-pr`. Match the Repo, source and Target.
-   Resume only a matching open Draft.
-   If the PR is Ready, closed, merged or retargeted, [recheck identity and state](#start-the-work).
-   If either is unclear, pause Draft actions and investigate. Do not infer absence.
+   For a matching open Draft, continue below.
+   For a Ready, closed, merged or retargeted PR, [recover the delivery](delivery-recovery.md). Do not retry creation.
+   If identity or state is unclear, pause Draft actions and investigate. Do not infer absence.
    Retry creation once only after confirming absence.
    If lookup or retry fails, report the known remote state and remaining work. Never duplicate the Commit.
 5. Once the Draft exists, check the actual body, Commit messages and closure links.
@@ -179,12 +179,8 @@ If already Ready, do not repeat the action. If still Draft, determine whether it
 Resolve uncertainty first. Repeat the readiness checks and perform only missing actions. Never repeat a completed Squash.
 Record confirmed Ready in the Context.
 
-## Hand over after Ready
+## Continue after Ready
 
-Report the PR link, actual status, remaining acceptance criteria and open items.
-Identify who manages merge under [Ready and merge](github-flow.md#ready-and-merge).
-With `merge_managed_externally` true by default, IG, GitHub or a person manages merge.
-With false, MDF can merge only with authorization, permissions and project conditions satisfied.
-
-List pending observation, fixes, merge, synchronization and cleanup. State which actions authorization covers.
-This procedure ends at handoff even with `--yolo`. Do not start those follow-up actions here.
+Within authorization, [follow the PR](pr-watch.md) through rework, merge, synchronization and cleanup.
+If follow-up lacks authorization, report the PR link, status, remaining acceptance criteria and open items.
+Identify [who manages the merge](github-flow.md#ready-and-merge). Explain what authorization is missing and stop.
