@@ -1,0 +1,42 @@
+name: v5 merge
+
+on:
+  pull_request:
+    branches: [v5]
+    types: [opened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.repository == 'no7mks/mdf' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'v5' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge PR into v5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          FILES=$(gh api --paginate "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          if grep -q '^\.github/workflows/' <<< "$FILES"; then
+            echo "::notice::PR #$PR_NUMBER changes workflow files. Merge with the owner account: gh pr merge $PR_NUMBER -R $GH_REPO --merge --match-head-commit $HEAD_SHA"
+            exit 0
+          fi
+          gh api -X PUT "repos/$GH_REPO/pulls/$PR_NUMBER/merge" \
+            -f merge_method=merge \
+            -f sha="$HEAD_SHA" \
+            -f commit_title="chore: 合入 PR #$PR_NUMBER"
