@@ -148,7 +148,7 @@ git log --first-parent --format='%H %P %an <%ae> %s' "${T}..${OLD}" --
 Use the unique [merge base](git-scope.md) with `T` as the earliest boundary.
 On the first-parent line, preserve the latest boundary, Merge Commit or Commit that belongs to others or shared history.
 Set `BASE` to that last preserved Commit. Preserve all its ancestors.
-Never cross published history. Author names alone cannot establish ownership.
+Keep released and shared Commits intact. Author names alone cannot establish ownership.
 If fewer than two eligible ordinary Commits remain after `BASE`, skip Squash. Continue toward Ready.
 
 ### Verify the remote before the local rewrite
@@ -224,6 +224,7 @@ Never substitute a tracking ref, an implicit lease, `--force` or a `+` refspec.
 # cmd: push-lease
 (
   test -n "$VERIFIED" && test -n "$NEW" &&
+  test "$(git branch --show-current)" = "$BRANCH" && test "$BRANCH" != "$TARGET" &&
   test "$(git rev-parse --verify --end-of-options "${VERIFIED}^{commit}")" = "$VERIFIED" &&
   test "$(git rev-parse --verify --end-of-options "${NEW}^{commit}")" = "$NEW" &&
   test "$(git rev-parse --verify HEAD)" = "$NEW" &&
@@ -232,6 +233,7 @@ Never substitute a tracking ref, an implicit lease, `--force` or a `+` refspec.
 ```
 
 If the push result is unclear, query `source-tip`. A match with `NEW` confirms the update.
+If the tip differs, investigate before any further write.
 On concurrent change or lease rejection, stop writes. Preserve both histories.
 Report `OLD` and local `NEW`. Investigate the difference. Never refresh the lease to retry blindly.
 Only if recovery is necessary and safe, restore the original local history in the idle Worktree.
@@ -431,9 +433,9 @@ Worktree removal can silently delete ignored files. If inspection fails, preserv
     cd "$WT" &&
     test "$(git branch --show-current)" = "$BRANCH" &&
     test "$(git rev-parse --verify HEAD)" = "$H" || exit 1
-  for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG sequencer; do
-    file=$(git rev-parse --git-path "$marker") && test ! -e "$file" || exit 1
-  done
+    for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG sequencer; do
+      file=$(git rev-parse --git-path "$marker") && test ! -e "$file" || exit 1
+    done
     changes=$(git status --porcelain --untracked-files=all --ignored --ignore-submodules=none) || exit 1
     test -z "$changes" || { printf '%s\n' "$changes" >&2; exit 1; }
   ) &&
@@ -452,9 +454,9 @@ If uncertain, keep the Worktree. Otherwise, recheck the contents immediately bef
     cd "$WT" &&
     test "$(git branch --show-current)" = "$BRANCH" &&
     test "$(git rev-parse --verify HEAD)" = "$H" || exit 1
-  for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG sequencer; do
-    file=$(git rev-parse --git-path "$marker") && test ! -e "$file" || exit 1
-  done
+    for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply BISECT_LOG sequencer; do
+      file=$(git rev-parse --git-path "$marker") && test ! -e "$file" || exit 1
+    done
     changes=$(git status --porcelain --untracked-files=all --ignore-submodules=none) || exit 1
     test -z "$changes" || { printf '%s\n' "$changes" >&2; exit 1; }
   ) &&

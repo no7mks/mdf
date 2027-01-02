@@ -1,0 +1,488 @@
+"""Run the Git examples from the distributed References in disposable repositories."""
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REFERENCES = Path(__file__).resolve().parents[1] / "skills/mdf/references"
+
+
+def examples():
+    commands = {}
+    for name in ("git-scope", "github-flow", "pr-observe"):
+        text = (REFERENCES / f"{name}.md").read_text(encoding="utf-8")
+        for block in re.findall(r"^```sh\n(.*?)^```$", text, re.M | re.S):
+            label = re.match(r"# cmd: ([\w-]+)\n", block)
+            if not label or label[1] in commands:
+                raise ValueError(f"Missing or duplicate command ID in {name}: {block}")
+            commands[label[1]] = block
+    return {k: v for k, v in commands.items() if "\ngh " not in v}
+
+
+class GitFlow(unittest.TestCase):
+    commands = examples()
+    used = set()
+
+    @classmethod
+    def tearDownClass(cls):
+        missing = cls.commands.keys() - cls.used
+        if missing:
+            raise AssertionError(f"Untested Git examples: {sorted(missing)}")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "local"
+        self.remote = self.root / "remote.git"
+        self.wt = self.root / "other worktree"
+        self.msg = self.root / "message"
+        self.msg.write_text("Combined change\n")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.update(
+            HOME=str(self.root), XDG_CONFIG_HOME=str(self.root),
+            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
+            GIT_TERMINAL_PROMPT="0", GIT_EDITOR="false", GIT_ALLOW_PROTOCOL="file", LC_ALL="C",
+            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+            GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org",
+        )
+        self.git("init", "-b", "trunk", self.repo, cwd=self.root)
+        self.git("init", "--bare", "-b", "trunk", self.remote)
+        self.git("remote", "add", "upstream", self.remote)
+        (self.repo / ".gitignore").write_text("cache\n")
+        self.base = self.change("fixed")
+        self.git("push", "upstream", "trunk")
+
+    def execute(self, args, cwd=None, fail=False, **variables):
+        env = self.env | {key: str(value) for key, value in variables.items()}
+        p = subprocess.run(args, cwd=cwd or self.repo, env=env, text=True, capture_output=True)
+        self.assertEqual(p.returncode != 0, fail, f"{args}\nexit {p.returncode}\n{p.stdout}\n{p.stderr}")
+        return p
+
+    def git(self, *args, **options):
+        return self.execute(["git", *args], **options).stdout.rstrip("\n")
+
+    def example(self, name, **options):
+        defaults = dict(REMOTE="upstream", TARGET="trunk", BRANCH="feature", WT=self.wt,
+                        TARGET_WT=self.repo, T=self.base, MSG_FILE=self.msg)
+        self.used.add(name)
+        return self.execute(["sh", "-c", self.commands[name]], **(defaults | options))
+
+    def cmd(self, name, **options):
+        return self.example(name, **options).stdout.rstrip("\n")
+
+    def rev(self, ref="HEAD", cwd=None):
+        return self.git("rev-parse", "--verify", ref, cwd=cwd)
+
+    def change(self, name, value=None, cwd=None):
+        cwd = cwd or self.repo
+        (cwd / name).write_text((value or name) + "\n")
+        self.git("add", ".", cwd=cwd)
+        self.git("commit", "-m", name, cwd=cwd)
+        return self.rev(cwd=cwd)
+
+    def clone(self, name, *args):
+        path = self.root / name
+        self.git("clone", "-o", "upstream", *args, self.remote.as_uri(), path)
+        return path
+
+    def snapshot(self, cwd):
+        fetch = cwd / ".git/FETCH_HEAD"
+        files = {f.name: f.read_bytes() for f in cwd.iterdir() if f.is_file()}
+        return (self.git("show-ref", cwd=cwd), self.git("ls-files", "-s", cwd=cwd),
+                fetch.read_bytes() if fetch.exists() else None, files)
+
+    def scope(self, name, **options):
+        cwd = options.get("cwd", self.repo)
+        before = self.snapshot(cwd)
+        result = self.cmd(name, **options)
+        self.assertEqual(before, self.snapshot(cwd))
+        return result
+
+    def test_a01_against(self):
+        self.git("switch", "-c", "feature")
+        tip = self.change("feature")
+        self.git("switch", "trunk")
+        target = self.change("target")
+        self.assertEqual(self.scope("resolve", REF="trunk"), target)
+        self.assertEqual(self.scope("resolve", REF="feature"), tip)
+        args = dict(BASE=target, HEAD_SHA=tip)
+        diff = self.scope("net-diff", **args)
+        self.assertIn("-target", diff)
+        self.assertIn("+feature", diff)
+        self.assertEqual(self.scope("history", **args), tip)
+        self.assertEqual(self.scope("local-messages", **args), f"{tip} feature")
+        self.scope("resolve", REF="missing", fail=True)
+        self.git("tag", "feature")
+        self.git("config", "core.warnAmbiguousRefs", "false")
+        self.scope("resolve", REF="feature", fail=True)
+
+    def test_a02_branch(self):
+        target = self.change("target")
+        self.git("switch", "-c", "feature", self.base)
+        first = self.change("first")
+        second = self.change("second")
+        base = self.scope("branch-base", TARGET_SHA=target, HEAD_SHA=second)
+        self.assertEqual(base, self.base)
+        args = dict(BASE=base, HEAD_SHA=second)
+        self.assertEqual(self.scope("history", **args).splitlines(), [second, first])
+        diff = self.scope("net-diff", **args)
+        self.assertIn("+first", diff)
+        self.assertIn("+second", diff)
+        self.assertNotIn("target", diff)
+        self.cmd("integrate", T=target)
+        merged = self.rev()
+        self.assertEqual(self.scope("branch-base", TARGET_SHA=target, HEAD_SHA=merged), target)
+        self.assertEqual(self.scope("net-diff", BASE=target, HEAD_SHA=merged), diff)
+        tree = self.rev("HEAD^{tree}")
+        other = self.git("commit-tree", tree, "-p", target, "-p", second, "-m", "opposite")
+        self.scope("branch-base", TARGET_SHA=other, HEAD_SHA=merged, fail=True)
+        unrelated = self.git("commit-tree", tree, "-m", "root")
+        self.scope("branch-base", TARGET_SHA=unrelated, HEAD_SHA=merged, fail=True)
+        self.git("switch", "-c", "undo", first)
+        self.git("revert", "--no-edit", first)
+        undo = self.rev()
+        base = self.scope("branch-base", TARGET_SHA=target, HEAD_SHA=undo)
+        self.assertEqual(self.scope("net-diff", BASE=base, HEAD_SHA=undo), "")
+        self.assertEqual(self.scope("history", BASE=base, HEAD_SHA=undo).splitlines(), [undo, first])
+
+    def test_a03_full(self):
+        tip = self.change("added")
+        (self.repo / "loose").touch()
+        (self.repo / "fixed").write_text("edited")
+        self.assertEqual(self.scope("full", HEAD_SHA=tip).splitlines(), [".gitignore", "added", "fixed"])
+        self.assertEqual(self.scope("read-file", HEAD_SHA=tip, FILE="fixed"), "fixed")
+        self.scope("read-file", HEAD_SHA=tip, FILE="loose", fail=True)
+
+    def test_a04_release(self):
+        self.git("tag", "-a", "line-1", "-m", "release")
+        tip = self.change("next")
+        self.git("tag", "line-2")
+        base = self.scope("release-base", TAG="line-1")
+        self.assertEqual(base, self.base)
+        self.assertEqual(self.scope("history", BASE=base, HEAD_SHA=tip), tip)
+        self.scope("release-base", TAG="missing", fail=True)
+        empty = self.scope("first-base")
+        diff = self.scope("net-diff", BASE=empty, HEAD_SHA=tip)
+        for name in (".gitignore", "fixed", "next"):
+            self.assertIn(f"+++ b/{name}", diff)
+        self.assertEqual(self.scope("first-history", HEAD_SHA=tip).splitlines(), [tip, base])
+
+    def test_a05_dirty(self):
+        (self.repo / "cache").touch()
+        for command in ("scope-status", "staged", "unstaged", "untracked"):
+            self.assertEqual(self.scope(command), "")
+        file = self.repo / "fixed"
+        file.write_text("staged\n")
+        self.git("add", "fixed")
+        file.write_text("fixed\n")
+        (self.repo / "loose").touch()
+        self.assertIn("+staged", self.scope("staged"))
+        self.assertIn("-staged", self.scope("unstaged"))
+        self.assertEqual(self.scope("untracked"), "loose")
+        self.assertIn("MM fixed", self.scope("scope-status"))
+        file.unlink()
+        self.assertIn("deleted file", self.scope("unstaged"))
+        self.git("switch", "--orphan", "new", cwd=self.clone("empty"))
+        unborn = self.root / "empty"
+        (unborn / "new").write_text("new\n")
+        self.git("add", "new", cwd=unborn)
+        (unborn / "new").write_text("edit\n")
+        self.assertIn("+new", self.scope("staged", cwd=unborn))
+        self.assertIn("+edit", self.scope("unstaged", cwd=unborn))
+
+    def test_a06_shallow(self):
+        base = self.change("before")
+        tip = self.change("after")
+        self.git("push", "upstream", "trunk")
+        shallow = self.clone("shallow", "--depth=2")
+        (shallow / "fixed").write_text("dirty\n")
+        before = self.snapshot(shallow)
+        self.assertIn("incomplete", self.example("scope-depth", cwd=shallow).stderr)
+        self.assertEqual(before, self.snapshot(shallow))
+        diff = self.scope("net-diff", BASE=base, HEAD_SHA=tip, cwd=shallow)
+        self.assertIn("+after", diff)
+        self.assertNotIn("dirty", diff)
+        self.scope("resolve", REF=self.base, cwd=shallow, fail=True)
+        self.assertEqual(self.example("scope-depth").stderr, "")
+
+    def test_a07_isolation(self):
+        (self.repo / "fixed").write_text("staged\n")
+        self.git("add", "fixed")
+        (self.repo / "fixed").write_text("edited\n")
+        refs, index, _, files = self.snapshot(self.repo)
+        self.assertEqual(self.cmd("index"), "fixed")
+        self.assertIn("upstream", self.cmd("identity"))
+        tip = self.cmd("target")
+        self.assertEqual(tip, self.base)
+        fetched = (self.repo / ".git/FETCH_HEAD").read_bytes()
+        self.assertEqual(fetched.split()[0].decode(), tip)
+        self.cmd("isolate", T=tip)
+        self.assertIn(str(self.wt), self.cmd("identity"))
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.wt), "")
+        self.git("rev-parse", "--verify", "@{u}", cwd=self.wt, fail=True)
+        self.cmd("isolate", WT=self.root / "duplicate", fail=True)
+        paths = self.root / "paths"
+        paths.write_bytes(b"mine [1]\0")
+        (self.wt / "mine [1]").touch()
+        (self.wt / "other").touch()
+        self.git("add", "other", cwd=self.wt)
+        self.cmd("commit", cwd=self.wt, PATHS_FILE=paths)
+        self.assertEqual(self.git("diff", "--name-only", self.base, "feature"), "mine [1]")
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.wt), "A  other")
+        expected = sorted([*refs.splitlines(), f"{self.rev('feature')} refs/heads/feature"])
+        after, *state = self.snapshot(self.repo)
+        self.assertEqual(sorted(after.splitlines()), expected)
+        self.assertEqual(state, [index, fetched, files])
+        self.assertEqual(self.rev(), self.base)
+
+    def test_a08_integration(self):
+        target = self.change("forward")
+        self.git("switch", "-c", "feature", self.base)
+        self.cmd("integrate", T=target)
+        self.assertEqual(self.git("show", "-s", "--format=%P"), f"{self.base} {target}")
+        self.cmd("push")
+        self.assertEqual(self.rev("feature", self.remote), self.rev())
+
+    def squash(self, base, old, target):
+        before = self.rev(f"{old}^{{tree}}")
+        self.assertIn(old, self.cmd("candidates", OLD=old, T=target))
+        new = self.cmd("squash", OLD=old, BASE=base, T=target).splitlines()[-1]
+        self.assertEqual(self.rev(), new)
+        self.assertEqual(self.git("show", "-s", "--format=%P"), base)
+        self.assertEqual(self.rev("HEAD^{tree}"), before)
+        return new
+
+    def source(self):
+        sha, ref = self.cmd("source-tip").split()
+        self.assertEqual(ref, "refs/heads/feature")
+        return sha
+
+    def test_a09_linear(self):
+        self.git("switch", "-c", "feature")
+        self.change("first")
+        old = self.change("second")
+        self.cmd("push")
+        verified = self.source()
+        self.cmd("source-in-history", VERIFIED=verified, OLD=old)
+        self.cmd("source-preserved", VERIFIED=verified, BASE=self.base, fail=True)
+        new = self.squash(self.base, old, self.base)
+        self.cmd("push-lease", VERIFIED=verified, NEW=new)
+        self.assertEqual(self.source(), new)
+        self.git("switch", "-c", "local")
+        self.git("push", "upstream", "local")
+        self.change("three")
+        tip = self.change("four")
+        self.cmd("source-preserved", VERIFIED=new, BASE=new)
+        combined = self.cmd("squash", BRANCH="local", OLD=tip, BASE=new).splitlines()[-1]
+        self.assertEqual(self.rev("HEAD^"), new)
+        self.assertEqual(self.rev("HEAD^{tree}"), self.rev(f"{tip}^{{tree}}"))
+        self.cmd("push", BRANCH="local")
+        self.assertEqual(self.rev("local", self.remote), combined)
+
+    def test_a10_partial(self):
+        target = self.change("target")
+        self.git("switch", "-c", "feature", self.base)
+        first = self.change("first")
+        self.cmd("integrate", T=target)
+        merge = self.rev()
+        second = self.change("second")
+        tip = self.change("third")
+        for base, old in ((first, tip), (second, tip), (merge, second)):
+            self.cmd("squash", BASE=base, OLD=old, T=target, fail=True)
+            self.assertEqual(self.rev(), tip)
+        new = self.squash(merge, tip, target)
+        self.assertEqual(self.rev(f"{new}^1^1"), first)
+        self.assertEqual(self.rev(f"{new}^1^2"), target)
+        self.git("revert", "--no-edit", new)
+        empty = self.rev()
+        self.cmd("squash", OLD=empty, BASE=merge, T=target, fail=True)
+        self.assertEqual(self.rev(), empty)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a11_lease(self):
+        self.git("switch", "-c", "feature")
+        self.change("first")
+        old = self.change("second")
+        self.cmd("push")
+        verified = self.source()
+        new = self.squash(self.base, old, self.base)
+        other = self.clone("collaborator", "-b", "feature")
+        advanced = self.change("concurrent", cwd=other)
+        self.git("push", "upstream", "feature", cwd=other)
+        self.git("fetch", "--no-tags", "upstream", "feature")
+        self.assertEqual(self.rev("upstream/feature"), advanced)
+        self.cmd("push-lease", VERIFIED=verified, NEW=new, fail=True)
+        self.assertEqual(self.source(), advanced)
+        self.assertEqual(self.rev(), new)
+        self.cmd("source-in-history", VERIFIED=advanced, OLD=old, fail=True)
+        self.cmd("source-tip", BRANCH="absent", fail=True)
+        self.git("switch", "-c", "absent")
+        self.cmd("push-lease", BRANCH="absent", VERIFIED="", NEW=new, fail=True)
+        self.git("show-ref", "--verify", "refs/heads/absent", cwd=self.remote, fail=True)
+        self.git("switch", "feature")
+        self.cmd("restore", OLD=self.base, NEW=new, fail=True)
+        self.cmd("restore", OLD=old, NEW=new)
+        self.assertEqual(self.rev(), old)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a12_reachable(self):
+        self.git("switch", "-c", "feature")
+        head = self.change("feature")
+        self.cmd("push")
+        self.git("switch", "trunk")
+        self.git("merge", "--no-ff", "--no-edit", "feature")
+        merged = self.rev()
+        self.git("push", "upstream", "trunk")
+        self.cmd("delete-remote", H=head)
+        fresh = self.clone("fresh")
+        self.git("rev-parse", "--verify", "upstream/feature", cwd=fresh, fail=True)
+        for h in (head, merged):
+            self.assertEqual(self.cmd("inclusion", H=h, cwd=fresh), "reachable")
+        self.git("revert", "--no-edit", "-m", "1", merged)
+        self.git("push", "upstream", "trunk")
+        self.assertEqual(self.cmd("inclusion", H=head, cwd=fresh), "reachable")
+
+    def test_a13_unreachable(self):
+        self.git("switch", "-c", "feature")
+        early = self.change("early")
+        head = self.change("late")
+        self.git("switch", "trunk")
+        self.git("merge", "--no-ff", "--no-edit", early)
+        self.git("push", "upstream", "trunk")
+        self.assertEqual(self.cmd("inclusion", H=head), "unreachable")
+        self.git("merge", "--squash", "feature")
+        self.git("commit", "-m", "squashed")
+        self.git("push", "upstream", "trunk")
+        self.assertEqual(self.rev("HEAD^{tree}"), self.rev("feature^{tree}"))
+        self.assertEqual(self.cmd("inclusion", H=head), "unreachable")
+        self.git("switch", "feature")
+        extra = self.change("extra")
+        self.git("switch", "trunk")
+        self.git("cherry-pick", extra)
+        self.git("push", "upstream", "trunk")
+        self.assertEqual(self.rev("HEAD^{tree}"), self.rev("feature^{tree}"))
+        self.assertEqual(self.cmd("inclusion", H=extra), "unreachable")
+
+    def test_a14_unknown(self):
+        self.git("remote", "set-url", "upstream", self.root / "missing")
+        self.assertEqual(self.rev("upstream/trunk"), self.base)
+        self.assertEqual(self.cmd("inclusion", H=self.base), "unknown")
+        self.git("remote", "set-url", "upstream", self.remote)
+        self.change("next")
+        self.git("push", "upstream", "trunk")
+        shallow = self.clone("shallow", "--depth=1")
+        self.git("fetch", "--no-tags", "upstream", self.base, cwd=shallow)
+        self.assertEqual(self.rev(self.base, shallow), self.base)
+        self.assertEqual(self.cmd("inclusion", H=self.base, cwd=shallow), "unknown")
+        self.cmd("deepen", cwd=shallow)
+        self.assertEqual(self.cmd("inclusion", H=self.base, cwd=shallow), "reachable")
+        other = self.change("other")
+        self.git("push", "upstream", "HEAD:refs/pull/7/head")
+        self.assertEqual(self.cmd("inclusion", H=other, cwd=shallow), "unknown")
+        self.cmd("fetch-head", PR=7, cwd=shallow)
+        self.assertEqual(self.cmd("inclusion", H=other, cwd=shallow), "unreachable")
+
+    def test_a15_sync(self):
+        other = self.clone("publisher")
+        tip = self.change("remote", cwd=other)
+        self.git("push", "upstream", "trunk", cwd=other)
+        self.assertEqual(self.cmd("target"), tip)
+        self.git("config", "pull.rebase", "true")
+        self.git("config", "merge.ff", "false")
+        self.git("config", "merge.autoStash", "true")
+
+        def blocked(target):
+            before = self.snapshot(self.repo)
+            self.cmd("sync", T=target, fail=True)
+            self.assertEqual(before, self.snapshot(self.repo))
+            self.assertEqual(self.git("stash", "list"), "")
+
+        file = self.repo / "fixed"
+        file.write_text("dirty")
+        blocked(tip)
+        file.write_text("fixed\n")
+        self.git("merge", "--no-commit", "--no-ff", "-s", "ours", tip)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        blocked(tip)
+        self.assertEqual(self.rev("MERGE_HEAD"), tip)
+        self.git("merge", "--abort")
+        self.cmd("sync", T=tip)
+        self.assertEqual(self.rev(), tip)
+        self.assertEqual((self.repo / "remote").read_text(), "remote\n")
+        self.change("local")
+        blocked(tip)
+        advanced = self.change("another", cwd=other)
+        self.git("push", "upstream", "trunk", cwd=other)
+        self.assertEqual(self.cmd("target"), advanced)
+        blocked(advanced)
+
+    def test_a16_delete_remote(self):
+        self.cmd("isolate")
+        self.cmd("push", cwd=self.wt)
+        head = self.source()
+        advanced = self.change("later", cwd=self.wt)
+        self.cmd("push", cwd=self.wt)
+        self.cmd("delete-remote", H=head, fail=True)
+        self.assertEqual(self.source(), advanced)
+        self.cmd("delete-remote", H=advanced)
+        self.cmd("source-tip", fail=True)
+
+    def test_a17_remove_worktree(self):
+        self.cmd("isolate")
+        self.git("config", "status.showUntrackedFiles", "no")
+        loose = self.wt / "loose"
+        loose.write_text("private")
+        for command in ("remove-worktree", "remove-disposable"):
+            self.cmd(command, H=self.base, fail=True)
+            self.assertEqual(loose.read_text(), "private")
+        loose.unlink()
+        cache = self.wt / "cache"
+        cache.write_text("generated")
+        self.assertIn("cache", self.example("remove-worktree", H=self.base, fail=True).stderr)
+        self.assertEqual(cache.read_text(), "generated")
+        self.cmd("remove-disposable", H=self.base)
+        self.assertFalse(self.wt.exists())
+        self.cmd("isolate", BRANCH="clean")
+        self.cmd("remove-worktree", H=self.base, BRANCH="clean")
+        self.assertFalse(self.wt.exists())
+        self.cmd("isolate", BRANCH="active")
+        tip = self.change("later", cwd=self.wt)
+        for command in ("remove-worktree", "remove-disposable"):
+            self.cmd(command, H=self.base, BRANCH="active", fail=True)
+            self.assertEqual(self.rev(cwd=self.wt), tip)
+
+    def test_a18_delete_local(self):
+        self.git("switch", "-c", "feature")
+        head = self.change("work")
+        self.git("switch", "trunk")
+        self.cmd("delete-local", H=head, fail=True)
+        self.git("merge", "--no-ff", "--no-edit", "feature")
+        target = self.rev()
+        self.git("switch", "-c", "unrelated", self.base)
+        self.change("unrelated")
+        self.cmd("delete-local", H=head, T=target)
+        self.git("show-ref", "--verify", "refs/heads/feature", fail=True)
+        self.git("branch", "feature", target)
+        self.cmd("delete-local", H=head, T=target, fail=True)
+        self.assertEqual(self.rev("feature"), target)
+
+    def test_a19_independent_cleanup(self):
+        self.cmd("isolate")
+        self.cmd("push", cwd=self.wt)
+        head = self.source()
+        local = self.change("unpublished", cwd=self.wt)
+        self.cmd("remove-worktree", H=head, fail=True)
+        self.cmd("delete-local", H=head, fail=True)
+        self.cmd("delete-remote", H=head)
+        self.cmd("source-tip", fail=True)
+        self.assertEqual(self.rev("feature"), local)
+        self.assertEqual(self.rev(cwd=self.wt), local)
+        self.assertEqual((self.wt / "unpublished").read_text(), "unpublished\n")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
