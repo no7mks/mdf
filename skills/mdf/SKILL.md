@@ -37,6 +37,7 @@ If the project does not specify a language, use `zh-CN`.
 | Name | Use when | File |
 | --- | --- | --- |
 | `github-flow` | Work with Git and GitHub. | Not available |
+| `git-scope` | Find the Git range of a change. | [git-scope](references/git-scope.md) |
 
 ## Guidelines
 
