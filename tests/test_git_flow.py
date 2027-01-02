@@ -267,6 +267,27 @@ class GitFlow(unittest.TestCase):
                     if code:
                         self.assertIn("Multiple merge bases", p.stderr)
 
+    def test_squash_range_after_revert(self):
+        self.git("switch", "-c", "feature")
+        base = self.change("kept")
+        for message in ("ordinary", "Closes " + "#42"):
+            with self.subTest(message=message):
+                (self.repo / "fixed").write_text("temporary")
+                self.git("commit", "-am", message)
+                change = self.rev()
+                self.git("revert", "--no-edit", change)
+                old = self.rev()
+                self.cmd("push")
+                self.assertEqual(self.rev(f"{base}^{{tree}}"), self.rev("HEAD^{tree}"))
+                result = self.cmd("squash-range", BASE=base, OLD=old)
+                self.assertEqual(result, "Same tree\n" + self.cmd("local-messages", BASE=base, HEAD_SHA=old))
+                self.assertIn(f"{change} {message}", result)
+                self.cmd("source-preserved", VERIFIED=self.source(), BASE=base, fail=True)
+                self.assertEqual(self.rev(), old)
+                self.assertEqual(self.source(), old)
+                base = old
+        self.cmd("squash-range", BASE="missing", OLD=old, fail=True)
+
     def test_a07_isolation(self):
         (self.repo / "fixed").write_text("staged\n")
         self.git("add", "fixed")
@@ -366,6 +387,7 @@ class GitFlow(unittest.TestCase):
     def squash(self, base, old, target):
         before = self.rev(f"{old}^{{tree}}")
         self.assertIn(old, self.cmd("candidates", OLD=old, T=target))
+        self.assertEqual(self.cmd("squash-range", BASE=base, OLD=old), "Different trees")
         new = self.cmd("squash", OLD=old, BASE=base, T=target).splitlines()[-1]
         self.assertEqual(self.rev(), new)
         self.assertEqual(self.git("show", "-s", "--format=%P"), base)

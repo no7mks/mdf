@@ -143,8 +143,11 @@ Conversion to Draft proves prior Ready even without a Ready event. A forced upda
 - If the PR was never Ready and no Squash occurred, use [Squash once before the first Ready](github-flow.md#squash-once-before-the-first-ready).
   Preserve Merge Commits and their ancestors, shared history and others' work.
   With fewer than two eligible Commits, skip Squash and continue.
+  Otherwise run `squash-range` first. If the trees match, follow the history checks there.
+  For matching trees, keep the Draft and report any unresolved history risk to the Owner.
+  Only if that history is safe to keep, record why you skipped Squash and continue the remaining Ready checks.
 
-Check the proposed message for closure. Verify the remote tip and ownership, including any collaborator updates.
+For different trees, check the proposed message for closure. Verify the remote tip and ownership, including any collaborator updates.
 For unpublished changes only, use ordinary Push after Squash.
 To rewrite pushed history, satisfy all six conditions in the linked procedure before rewriting.
 Use the exact freshly verified remote tip as the lease. Never use a tracking ref as the expectation.

@@ -258,6 +258,30 @@ Set `BASE` to that last preserved Commit. Preserve all its ancestors.
 Keep released and shared Commits intact. Author names alone cannot establish ownership.
 If fewer than two eligible ordinary Commits remain after `BASE`, skip Squash. Continue toward Ready.
 
+For two or more eligible Commits, compare the trees before planning a rewrite.
+If the trees match, inspect the full messages and the changes in the range.
+A Revert can cancel a change but leave an unintended Issue closure in history.
+
+```sh
+# cmd: squash-range
+(
+  base_tree=$(git rev-parse --verify "${BASE}^{tree}") &&
+  old_tree=$(git rev-parse --verify "${OLD}^{tree}") || exit 1
+  if test "$base_tree" = "$old_tree"; then
+    echo "Same tree"
+    git log --format='%H %B' "${BASE}..${OLD}" --
+  else
+    echo "Different trees"
+  fi
+)
+```
+
+- If the trees differ, follow the rewrite procedure below.
+- If the trees match, check for [unintended closure](delivery-context.md#prevent-unintended-issue-closure) and other history that must be removed.
+  If you cannot rule out a risk, keep the Draft. Report the blocker to the Owner. Do not rewrite history.
+  If the range is safe to keep, skip Squash. Record the reason in the Delivery Context.
+  Continue all other Ready checks, including closure checks for the entire PR.
+
 ### Verify the remote before the local rewrite
 
 ```sh
