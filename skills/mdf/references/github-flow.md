@@ -107,18 +107,44 @@ Inspect the index first. If it contains another task's changes, leave them intac
 
 ```sh
 # cmd: index
-git diff --cached --name-only
+git diff --cached --no-renames --name-only
 ```
 
 List only this task's exact file paths in `PATHS_FILE`, with a NUL after each path.
+Include both paths of each rename. For a deleted directory, include all its deleted files or the entire removed directory.
+Check the full list before staging. If a staged deletion still exists on disk, clarify the intended change first.
 Check all edits in those files. Never use an empty Commit as a placeholder.
 
 ```sh
 # cmd: commit
 (
-  test "$(git branch --show-current)" = "$BRANCH" &&
+  test -n "$BRANCH" && test "$(git branch --show-current)" = "$BRANCH" &&
   test -s "$PATHS_FILE" &&
-  git --literal-pathspecs add --pathspec-from-file="$PATHS_FILE" --pathspec-file-nul &&
+  add_list=$(mktemp) || exit 1
+  trap 'rm -f "$add_list"' EXIT
+  xargs -0 printf "%s\0" <"$PATHS_FILE" | cmp -s - "$PATHS_FILE" ||
+    { echo "Invalid NUL-separated path list." >&2; exit 1; }
+  xargs -0 sh -c '
+    for p do
+      test -n "$p" || { echo "Empty path." >&2; exit 1; }
+      if test -d "$p" && test ! -L "$p"; then
+        echo "List individual files in this directory: $p" >&2; exit 1
+      fi
+      indexed=$(git --literal-pathspecs ls-files -- "$p") || exit 1
+      if test -z "$indexed"; then
+        original=$(git --literal-pathspecs ls-tree --name-only HEAD -- "$p") || exit 1
+        if test ! -e "$p" && test ! -L "$p"; then
+          test -n "$original" || { echo "Unknown path: $p" >&2; exit 1; }
+          continue
+        fi
+        test -z "$original" ||
+          { echo "Staged deletion still present on disk: $p" >&2; exit 1; }
+      fi
+      printf "%s\0" "$p" || exit 1
+    done
+  ' sh <"$PATHS_FILE" >"$add_list" &&
+  { test ! -s "$add_list" ||
+    git --literal-pathspecs add --pathspec-from-file="$add_list" --pathspec-file-nul; } &&
   git --literal-pathspecs commit -F "$MSG_FILE" --pathspec-from-file="$PATHS_FILE" --pathspec-file-nul
 )
 ```

@@ -239,6 +239,64 @@ class GitFlow(unittest.TestCase):
         self.assertEqual(state, [index, fetched, files])
         self.assertEqual(self.rev(), self.base)
 
+    def test_commit_staged_deletions_and_rename(self):
+        (self.repo / "dir").mkdir()
+        self.change("dir/one")
+        self.change("dir/two")
+        self.change("remove")
+        self.change("edit")
+        old = self.rev()
+        self.git("switch", "-c", "feature")
+        self.git("rm", "-r", "dir", "remove")
+        self.git("mv", "fixed", "renamed")
+        self.assertEqual(self.cmd("index").splitlines(), ["dir/one", "dir/two", "fixed", "remove", "renamed"])
+        (self.repo / "new").touch()
+        (self.repo / "edit").write_text("edited")
+        (self.repo / "other").touch()
+        self.git("add", "other")
+        other = self.rev(":other")
+        paths = self.root / "paths"
+        paths.write_bytes(b"dir\0remove\0fixed\0renamed\0new\0edit\0")
+        self.cmd("commit", PATHS_FILE=paths)
+        self.assertEqual(self.git("diff", "--no-renames", "--name-status", old, "HEAD").splitlines(),
+                         ["D\tdir/one", "D\tdir/two", "M\tedit", "D\tfixed", "A\tnew", "D\tremove", "A\trenamed"])
+        self.assertEqual(self.cmd("index"), "other")
+        self.assertEqual(self.rev(":other"), other)
+
+    def test_commit_retry_deletion(self):
+        self.git("switch", "-c", "feature")
+        (self.repo / "fixed").unlink()
+        paths = self.root / "paths"
+        paths.write_bytes(b"fixed\0")
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho rejected >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("rejected", self.example("commit", PATHS_FILE=paths, fail=True).stderr)
+        self.assertEqual(self.cmd("index"), "fixed")
+        hook.unlink()
+        self.cmd("commit", PATHS_FILE=paths)
+        self.assertEqual(self.git("diff", "--name-status", self.base, "HEAD"), "D\tfixed")
+        self.assertEqual(self.cmd("index"), "")
+
+    def test_commit_preflight(self):
+        self.change("again")
+        old = self.rev()
+        self.git("switch", "-c", "feature")
+        self.git("rm", "--cached", "fixed")
+        self.git("rm", "again")
+        (self.repo / "again").touch()
+        (self.repo / "new").touch()
+        paths = self.root / "paths"
+        before = self.git("ls-files", "--stage")
+        for entry in (b"\0", b"typo\0", b"new", b"./fixed\0", b"again\0"):
+            with self.subTest(entry=entry):
+                paths.write_bytes(b"new\0" + entry)
+                result = self.example("commit", PATHS_FILE=paths, fail=True)
+                self.assertTrue(result.stderr)
+                self.assertEqual(self.git("ls-files", "--stage"), before)
+                self.assertEqual(self.rev(), old)
+
     def test_a08_integration(self):
         target = self.change("forward")
         self.git("switch", "-c", "feature", self.base)
